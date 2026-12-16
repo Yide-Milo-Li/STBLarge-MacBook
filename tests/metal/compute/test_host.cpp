@@ -4336,7 +4336,10 @@ void test_host_comparison_of_exp_stages() {
         const float flushed = 0.0f;
         for (const uint16_t gate : {uint16_t{0xc2afu}, uint16_t{0xc2b0u}, uint16_t{0xc2b1u}}) {  // -87.5, -88, -88.5
             const std::string tag = "combine_flushed_sig_" + std::to_string(bf16_to_f32(gate));
-            uint16_t out_host[4], gated_host[4], out_dev[4], gated_dev[4];
+            // A sentinel in every element, so one the combine skipped is a wrong value, not an
+            // uninitialised read.
+            uint16_t out_host[4] = {0xeeeeu, 0xeeeeu, 0xeeeeu, 0xeeeeu}, gated_host[4] = {0xeeeeu, 0xeeeeu, 0xeeeeu, 0xeeeeu};
+            uint16_t out_dev[4] = {0xeeeeu, 0xeeeeu, 0xeeeeu, 0xeeeeu}, gated_dev[4] = {0xeeeeu, 0xeeeeu, 0xeeeeu, 0xeeeeu};
             float sig_host = -7.0f, sig_dev = -7.0f;
             moe_combine_ref(gate, shared, routed, 4, out_host, gated_host, &sig_host);
             moe_combine_ref(gate, shared, routed, 4, out_dev, gated_dev, &sig_dev, &flushed);
@@ -4397,7 +4400,9 @@ void test_host_comparison_of_exp_stages() {
     {
         // Every gated value and every output from the anchor's BF16 word, written out here.
         const float across_bf16 = bf16_to_f32(f32_to_bf16_rne(near.across));
-        const bool sized = anchored.gated_bf16.size() == h && anchored.out_bf16.size() == h;
+        const bool sized = anchored.gated_bf16.size() == h && anchored.out_bf16.size() == h &&
+                           host.shared_down_bf16.size() == h && host.routed.routed_bf16.size() == h &&
+                           host.gated_bf16.size() == h;
         size_t bad_gated = 0, bad_out = 0, moved = 0;
         for (size_t d = 0; sized && d < h; ++d) {
             const uint16_t want_gated = f32_to_bf16_rne(across_bf16 * bf16_to_f32(host.shared_down_bf16[d]));
@@ -4424,6 +4429,7 @@ void test_host_comparison_of_exp_stages() {
     const auto device_run = [&](const fixtures::SublayerReference &ref, float traced_sig) {
         fixtures::SublayerImage img = reference_image(like, ref);
         memcpy(img.scratch.data() + img.layout.sig_f32, &traced_sig, 4);
+        img.sig_anchored = false;  // a run, not a reference
         return img;
     };
     const auto starts_with = [](const std::string &s, const char *prefix) { return s.rfind(prefix, 0) == 0; };
@@ -4486,6 +4492,12 @@ void test_host_comparison_of_exp_stages() {
                   (f32_bits(flush_host.sig_f32) & 0xff800000u) == 0u && f32_to_bf16_rne(flush_host.sig_f32) != 0u,
               "host_compare_flushed_gate", "gate -88 must give the host a positive subnormal sigmoid");
         if (host_ok) {
+            // The run below is written from these vectors element by element.
+            if (flush_host.shared_down_bf16.size() != h || flush_host.routed.routed_bf16.size() != h ||
+                flush_host.gated_bf16.size() != h) {
+                fail("host_compare_flushed_gate", "the host's reference does not have 512 words in each vector");
+                return;
+            }
             fixtures::SublayerImage flushed_run = reference_image(like, flush_host);
             const float zero = 0.0f;
             memcpy(flushed_run.scratch.data() + like.layout.sig_f32, &zero, 4);
@@ -4499,8 +4511,11 @@ void test_host_comparison_of_exp_stages() {
             CHECK(host_nonzero > 0, "host_compare_flushed_gate", "the host's subnormal sigmoid must reach its gated vector");
             const float traced = fixtures::traced_sig_f32(flushed_run);
             fixtures::SublayerReference flush_anchored;
-            CHECK(fixtures::moe_sublayer_ref(shape, router, flush_shared, experts, x.data(), nullptr, flush_anchored, &traced),
-                  "host_compare_flushed_sig", "reference failed");
+            // Every comparison below builds an image from the reference: without one the case ends.
+            if (!fixtures::moe_sublayer_ref(shape, router, flush_shared, experts, x.data(), nullptr, flush_anchored, &traced)) {
+                fail("host_compare_flushed_sig", "reference failed");
+                return;
+            }
             ExpStageDistance dist, unanchored;
             std::string where;
             CHECK(!first_image_difference(reference_image(flushed_run, flush_anchored), flushed_run, {}, {}, where, &dist) &&
@@ -4513,13 +4528,32 @@ void test_host_comparison_of_exp_stages() {
             CHECK(first_image_difference(reference_image(flushed_run, flush_anchored), flushed_run, {}, {}, where) &&
                       starts_with(where, "sig_f32 element 0:"),
                   "host_compare_flushed_exact", "without a distance rule the flushed sigmoid is a difference: " + where);
+            // The flush rule takes a zero for the host's subnormal, not any value: the smallest
+            // normal number traced for it is as far as its bits are, and refused at the sigmoid.
+            const float smallest_normal = f32_from_bits(0x00800000u);
+            fixtures::SublayerReference normal_anchored;
+            if (!fixtures::moe_sublayer_ref(shape, router, flush_shared, experts, x.data(), nullptr, normal_anchored,
+                                            &smallest_normal)) {
+                fail("host_compare_flushed_gate_normal", "reference failed");
+                return;
+            }
+            const fixtures::SublayerImage normal_run = device_run(normal_anchored, smallest_normal);
+            ExpStageDistance normal_dist;
+            const uint32_t far = ulp_diff_f32(smallest_normal, flush_host.sig_f32);
+            CHECK(first_image_difference(reference_image(normal_run, normal_anchored), normal_run, {}, {}, where, &normal_dist) &&
+                      starts_with(where, "sig_f32 element 0:") && far > kExpMaxUlp && normal_dist.sig_ulp == far,
+                  "host_compare_flushed_gate_normal",
+                  "a normal sigmoid for the host's subnormal must be refused at its distance of " + std::to_string(far) +
+                      ": " + where);
         }
         // The flush rule covers a subnormal on the host's side and nothing else: a device that
         // traces zero where the host's sigmoid is a normal number is as far off as it can be.
         const float zero = 0.0f;
         fixtures::SublayerReference at_zero;
-        CHECK(fixtures::moe_sublayer_ref(shape, router, shared, experts, x.data(), nullptr, at_zero, &zero),
-              "host_compare_zero_for_normal", "reference failed");
+        if (!fixtures::moe_sublayer_ref(shape, router, shared, experts, x.data(), nullptr, at_zero, &zero)) {
+            fail("host_compare_zero_for_normal", "reference failed");
+            return;
+        }
         const fixtures::SublayerImage zero_run = device_run(at_zero, zero);
         ExpStageDistance dist;
         std::string where;
@@ -4535,8 +4569,10 @@ void test_host_comparison_of_exp_stages() {
             const float far = f32_from_bits(up ? f32_bits(near.sig) + ulps : f32_bits(near.sig) - ulps);
             const std::string step = std::string(up ? "+" : "-") + std::to_string(ulps) + " ULP: ";
             fixtures::SublayerReference ref;
-            CHECK(fixtures::moe_sublayer_ref(shape, router, shared, experts, x.data(), nullptr, ref, &far),
-                  "host_compare_sig_bound", step + "reference failed");
+            if (!fixtures::moe_sublayer_ref(shape, router, shared, experts, x.data(), nullptr, ref, &far)) {
+                fail("host_compare_sig_bound", step + "reference failed");
+                continue;
+            }
             const fixtures::SublayerImage img = device_run(ref, far);
             ExpStageDistance dist;
             std::string where;
@@ -4641,8 +4677,10 @@ void test_host_comparison_of_exp_stages() {
         // here, and comes last.
         const float three_off = f32_from_bits(f32_bits(near.sig) + 3u);
         fixtures::SublayerReference ref;
-        CHECK(fixtures::moe_sublayer_ref(shape, router, shared, experts, x.data(), nullptr, ref, &three_off),
-              "host_compare_sig_and_silu", "reference failed");
+        if (!fixtures::moe_sublayer_ref(shape, router, shared, experts, x.data(), nullptr, ref, &three_off)) {
+            fail("host_compare_sig_and_silu", "reference failed");
+            return;
+        }
         const fixtures::SublayerImage run = device_run(ref, three_off);
         ExpStageDistance dist;
         std::string where;
@@ -4720,14 +4758,39 @@ void test_host_comparison_of_exp_stages() {
                       "host_compare_exact_stage", std::string(e.where) + " " + where);
             }
         }
-        // The output is compared last.
+        // +0.0 and -0.0 are different words: the gate's three pad rows hold +0.0 in both
+        // precisions, and each turned to -0.0 is a difference.
+        for (uint32_t row = 1; row < 4; ++row) {
+            for (const bool f32 : {false, true}) {
+                const uint64_t offset = f32 ? l.shared_gate_f32 + row * 4 : l.shared_gate_bf16 + row * 2;
+                const std::string at = std::string(f32 ? "shared_gate_f32" : "shared_gate_bf16") + " element " +
+                                       std::to_string(row) + ":";
+                fixtures::SublayerImage img = device;
+                const size_t sign_byte = offset + (f32 ? 3u : 1u);
+                bool zero = true;
+                for (size_t b = offset; b <= sign_byte; ++b) zero = zero && img.scratch[b] == 0u;
+                img.scratch[sign_byte] ^= 0x80u;
+                ExpStageDistance dist;
+                std::string where;
+                CHECK(zero && first_image_difference(want, img, {}, {}, where, &dist) && starts_with(where, at.c_str()),
+                      "host_compare_exact_signed_zero", at + (zero ? " " + where : std::string(" is not +0.0")));
+            }
+        }
+        // The output is compared last, its lowest bit and its sign each.
+        for (const uint16_t flip : {uint16_t{0x0001u}, uint16_t{0x8000u}}) {
+            fixtures::SublayerImage flipped = device;
+            flipped.out[77] ^= flip;
+            ExpStageDistance flipped_dist;
+            std::string flipped_where;
+            CHECK(first_image_difference(want, flipped, {}, {}, flipped_where, &flipped_dist) &&
+                      starts_with(flipped_where, "out element 77:") &&
+                      flipped_dist.sig_ulp == ulp_diff_f32(near.across, near.sig),
+                  "host_compare_exact_out", flipped_where);
+        }
         fixtures::SublayerImage img = device;
         img.out[77] ^= 0x0001u;
         ExpStageDistance dist;
         std::string where;
-        CHECK(first_image_difference(want, img, {}, {}, where, &dist) && starts_with(where, "out element 77:") &&
-                  dist.sig_ulp == ulp_diff_f32(near.across, near.sig),
-              "host_compare_exact_out", where);
         img.scratch[l.gated_bf16 + 333 * 2] ^= 0x01u;
         CHECK(first_image_difference(want, img, {}, {}, where, &dist) && starts_with(where, "gated_bf16 element 333:"),
               "host_compare_exact_out", "the gated vector comes before the output: " + where);
@@ -4785,8 +4848,10 @@ void test_host_comparison_of_exp_stages() {
         // An exp stage past its bound: the host's value is the expected one.
         const float far = f32_from_bits(f32_bits(near.sig) + kExpMaxUlp + 1u);
         fixtures::SublayerReference ref;
-        CHECK(fixtures::moe_sublayer_ref(shape, router, shared, experts, x.data(), nullptr, ref, &far), "difference_fields_exp",
-              "reference failed");
+        if (!fixtures::moe_sublayer_ref(shape, router, shared, experts, x.data(), nullptr, ref, &far)) {
+            fail("difference_fields_exp", "reference failed");
+            return;
+        }
         const fixtures::SublayerImage img = device_run(ref, far);
         ImageDifference diff;
         ExpStageDistance dist;
