@@ -74,6 +74,9 @@ enum class F11DecodeKind : uint8_t {
     kScalar = 0,     // one value at a time, a branch per exception, one exception byte per read
     kDec4Bytes = 1,  // four values at once without branches, exception bytes read one by one
     kDec4Words = 2,  // four values at once without branches, exception bytes from two aligned words
+    // As kDec4Words, with fewer loads of those two words:
+    kDec4Cached = 3,  // kept in registers, loaded again only when the cursor enters another word
+    kDec4Lazy = 4,    // loaded only for a block of four values that holds an exception
 };
 
 inline const char *f11_decode_kind_name(F11DecodeKind kind) {
@@ -81,6 +84,8 @@ inline const char *f11_decode_kind_name(F11DecodeKind kind) {
         case F11DecodeKind::kScalar: return "scalar";
         case F11DecodeKind::kDec4Bytes: return "dec4b";
         case F11DecodeKind::kDec4Words: return "dec4w";
+        case F11DecodeKind::kDec4Cached: return "dec4c";
+        case F11DecodeKind::kDec4Lazy: return "dec4l";
     }
     return "unknown";
 }
@@ -98,7 +103,8 @@ constexpr F11GemvVariant kF11ControlVariant{F11DecodeKind::kScalar, 256u};
 
 constexpr uint32_t kF11StageWordChoices[] = {0u, 32u, 64u, 96u, 128u, 256u};
 constexpr F11DecodeKind kF11DecodeKinds[] = {
-    F11DecodeKind::kScalar, F11DecodeKind::kDec4Bytes, F11DecodeKind::kDec4Words};
+    F11DecodeKind::kScalar, F11DecodeKind::kDec4Bytes, F11DecodeKind::kDec4Words,
+    F11DecodeKind::kDec4Cached, F11DecodeKind::kDec4Lazy};
 
 inline bool f11_gemv_variant_supported(const F11GemvVariant &v) {
     bool decode_ok = false;
