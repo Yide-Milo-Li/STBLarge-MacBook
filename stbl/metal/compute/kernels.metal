@@ -9,8 +9,6 @@ using namespace metal;
 #define STBL_F11_DECODE_SCALAR 0u
 #define STBL_F11_DECODE_DEC4_BYTES 1u
 #define STBL_F11_DECODE_DEC4_WORDS 2u
-#define STBL_F11_DECODE_DEC4_CACHED 3u
-#define STBL_F11_DECODE_DEC4_LAZY 4u
 
 // Set in a path word when the SIMD-group read the bound exception buffer directly.
 #define STBL_F11_PATH_DIRECT_BIT 0x80000000u
@@ -299,9 +297,7 @@ kernel void gemv_bf16_k_view(device const uchar* w_buf [[buffer(0)]],
 //                0, reads the bound exception buffer directly.
 //   decode_kind  STBL_F11_DECODE_SCALAR: one value at a time with a branch per exception;
 //                STBL_F11_DECODE_DEC4_BYTES / _WORDS: f11_dec4 on four exception bytes read one
-//                by one / taken from two aligned words;
-//                STBL_F11_DECODE_DEC4_CACHED / _LAZY: as _WORDS, loading the two words only
-//                when the cursor enters another word / when the four values hold an exception.
+//                by one / taken from two aligned words.
 // All variants feed the same BF16 words to the same accumulators in the same order, so their
 // outputs are those of gemv_bf16_k_view on the decoded matrix, bit for bit.
 inline void gemv_f11_k_core(device const uchar* w_buf,
@@ -369,11 +365,6 @@ inline void gemv_f11_k_core(device const uchar* w_buf,
     device const ushort4* x_vec = (device const ushort4*)(x_buf + p.x_offset_bytes);
     float4 acc = float4(0.0f);
 
-    // The two exception words last loaded and the word index they were loaded for (_CACHED).
-    uint ew0 = 0u;
-    uint ew1 = 0u;
-    uint ew_word = 0xffffffffu;
-
     for (uint s = 0u; s < segs; ++s) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const ushort4 x4 = x_vec[128u * s + tid_x];
@@ -422,28 +413,18 @@ inline void gemv_f11_k_core(device const uchar* w_buf,
                     // two words from the word of the group's last cursor, and a bound buffer
                     // ends with f11::kSlack zero bytes after an aligned two-word read.
                     uint win;
-                    if (decode_kind != STBL_F11_DECODE_DEC4_BYTES) {
-                        bool load = true;
-                        if (decode_kind == STBL_F11_DECODE_DEC4_CACHED) {
-                            load = ((cursor >> 2) != ew_word);
-                        } else if (decode_kind == STBL_F11_DECODE_DEC4_LAZY) {
-                            // A code is 7 when its three bits are all set.
-                            load = ((c12 & (c12 >> 1) & (c12 >> 2) & 0x249u) != 0u);
+                    if (decode_kind == STBL_F11_DECODE_DEC4_WORDS) {
+                        uint ew0;
+                        uint ew1;
+                        if (use_tg) {
+                            const uint wi = uint((ulong(cursor) - s0a) >> 2);
+                            ew0 = se[wi];
+                            ew1 = se[wi + 1u];
+                        } else {
+                            device const uint* ew = (device const uint*)(esc + (ulong(cursor) & ~3ul));
+                            ew0 = ew[0];
+                            ew1 = ew[1];
                         }
-                        if (load) {
-                            if (use_tg) {
-                                const uint wi = uint((ulong(cursor) - s0a) >> 2);
-                                ew0 = se[wi];
-                                ew1 = se[wi + 1u];
-                            } else {
-                                device const uint* ew = (device const uint*)(esc + (ulong(cursor) & ~3ul));
-                                ew0 = ew[0];
-                                ew1 = ew[1];
-                            }
-                            ew_word = cursor >> 2;
-                        }
-                        // Without a load the words are stale only when no value of the block
-                        // is an exception (_LAZY), and then f11_dec4 selects none of their bytes.
                         win = f11_window_from_words(ew0, ew1, cursor);
                     } else if (use_tg) {
                         threadgroup const uchar* b = se_bytes + (ulong(cursor) - s0a);
@@ -519,20 +500,6 @@ STBL_F11_GEMV_KERNEL(gemv_f11_k_dec4w_s64_view, 64u, 256, STBL_F11_DECODE_DEC4_W
 STBL_F11_GEMV_KERNEL(gemv_f11_k_dec4w_s96_view, 96u, 384, STBL_F11_DECODE_DEC4_WORDS)
 STBL_F11_GEMV_KERNEL(gemv_f11_k_dec4w_s128_view, 128u, 512, STBL_F11_DECODE_DEC4_WORDS)
 STBL_F11_GEMV_KERNEL(gemv_f11_k_dec4w_s256_view, 256u, 1024, STBL_F11_DECODE_DEC4_WORDS)
-
-STBL_F11_GEMV_KERNEL(gemv_f11_k_dec4c_s0_view, 0u, 4, STBL_F11_DECODE_DEC4_CACHED)
-STBL_F11_GEMV_KERNEL(gemv_f11_k_dec4c_s32_view, 32u, 128, STBL_F11_DECODE_DEC4_CACHED)
-STBL_F11_GEMV_KERNEL(gemv_f11_k_dec4c_s64_view, 64u, 256, STBL_F11_DECODE_DEC4_CACHED)
-STBL_F11_GEMV_KERNEL(gemv_f11_k_dec4c_s96_view, 96u, 384, STBL_F11_DECODE_DEC4_CACHED)
-STBL_F11_GEMV_KERNEL(gemv_f11_k_dec4c_s128_view, 128u, 512, STBL_F11_DECODE_DEC4_CACHED)
-STBL_F11_GEMV_KERNEL(gemv_f11_k_dec4c_s256_view, 256u, 1024, STBL_F11_DECODE_DEC4_CACHED)
-
-STBL_F11_GEMV_KERNEL(gemv_f11_k_dec4l_s0_view, 0u, 4, STBL_F11_DECODE_DEC4_LAZY)
-STBL_F11_GEMV_KERNEL(gemv_f11_k_dec4l_s32_view, 32u, 128, STBL_F11_DECODE_DEC4_LAZY)
-STBL_F11_GEMV_KERNEL(gemv_f11_k_dec4l_s64_view, 64u, 256, STBL_F11_DECODE_DEC4_LAZY)
-STBL_F11_GEMV_KERNEL(gemv_f11_k_dec4l_s96_view, 96u, 384, STBL_F11_DECODE_DEC4_LAZY)
-STBL_F11_GEMV_KERNEL(gemv_f11_k_dec4l_s128_view, 128u, 512, STBL_F11_DECODE_DEC4_LAZY)
-STBL_F11_GEMV_KERNEL(gemv_f11_k_dec4l_s256_view, 256u, 1024, STBL_F11_DECODE_DEC4_LAZY)
 
 // Qwen4 SwiGLU: silu(gate) rounded to BF16, then multiplied by up in FP32 and rounded to BF16.
 kernel void swiglu_bf16_view(device const uchar* gu_buf [[buffer(0)]],
