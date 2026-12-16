@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "metal/compute/reference.h"
@@ -41,6 +42,8 @@ struct Region {
     uint32_t vectors;  // 1 where the stage has no ranks
     uint32_t elem_bytes;
     uint64_t values;  // of each vector; what the stride holds after them is padding
+    // One vector per route, whatever top_k is: with top_k 1 the one vector is still rank 0's.
+    bool ranked;
 };
 
 // The regions of a layout stage by stage: no region depends on one listed after it, so the
@@ -57,10 +60,10 @@ inline std::vector<Region> sublayer_regions(const MoeSublayerLayout &l, const Mo
     const RoutedScratchLayout &r = l.routed_layout;
     std::vector<Region> out;
     const auto one = [&](const char *name, uint64_t offset, uint64_t bytes, uint32_t elem) {
-        if (offset != kNoScratchRegion) out.push_back({name, offset, (bytes + 15ull) & ~15ull, 1, elem, bytes / elem});
+        if (offset != kNoScratchRegion) out.push_back({name, offset, (bytes + 15ull) & ~15ull, 1, elem, bytes / elem, false});
     };
     const auto ranked = [&](const char *name, uint64_t offset, uint64_t stride, uint32_t elem) {
-        if (offset != kNoScratchRegion) out.push_back({name, l.routed + offset, stride, k, elem, stride / elem});
+        if (offset != kNoScratchRegion) out.push_back({name, l.routed + offset, stride, k, elem, stride / elem, true});
     };
     one("logits_f32", l.logits_f32, experts * 4, 4);
     one("logits_bf16", l.logits_bf16, experts * 2, 2);
@@ -72,7 +75,7 @@ inline std::vector<Region> sublayer_regions(const MoeSublayerLayout &l, const Mo
     ranked("routed_down_f32", r.down_f32, r.down_f32_stride, 4);
     ranked("routed_down_bf16", r.down_bf16, r.down_bf16_stride, 2);
     ranked("routed_terms_bf16", r.terms_bf16, r.terms_bf16_stride, 2);
-    if (r.sum_f32 != kNoScratchRegion) out.push_back({"routed_sum_f32", l.routed + r.sum_f32, hidden * 4, 1, 4, hidden});
+    if (r.sum_f32 != kNoScratchRegion) out.push_back({"routed_sum_f32", l.routed + r.sum_f32, hidden * 4, 1, 4, hidden, false});
     one("routed_sum_bf16", l.routed_sum_bf16, hidden * 2, 2);
     one("shared_gate_up_f32", l.shared_gate_up_f32, inter * 8, 4);
     one("shared_gate_up_bf16", l.shared_gate_up_bf16, inter * 4, 2);
@@ -144,6 +147,24 @@ inline std::string image_fault(const SublayerImage &img, std::vector<Region> reg
     if (at != size) {
         return "bytes " + std::to_string(at) + " to " + std::to_string(size) + " of " + run + "'s scratch are in no region";
     }
+    // Tiling alone takes a layout made for another shape, or one without a stage it must have,
+    // as long as the scratch matches it. The layout must be the one moe_sublayer_layout gives the
+    // image's shape with the traces the layout holds: every region where that puts it, with its
+    // stride and its number of values, and every stage the shape and those traces require.
+    static_assert(std::has_unique_object_representations<MoeSublayerLayout>::value, "layouts are compared as bytes");
+    namespace q = stbl::models::qwen4_moe::metal;
+    uint32_t trace = q::kMoeTraceNone;
+    if (img.layout.logits_f32 != kNoScratchRegion) trace |= q::kMoeTraceF32;
+    if (img.layout.routed_layout.terms_bf16 != kNoScratchRegion) trace |= q::kMoeTraceTerms;
+    if (img.layout.gated_bf16 != kNoScratchRegion) trace |= q::kMoeTraceGated;
+    MoeSublayerLayout from_shape;
+    ComputeError err;
+    if (!q::moe_sublayer_layout(img.shape, trace, from_shape, err)) {
+        return "the shape of " + run + " has no layout: " + err.format();
+    }
+    if (memcmp(&from_shape, &img.layout, sizeof(from_shape)) != 0) {
+        return "the layout of " + run + " is not the one its shape gives with its traces";
+    }
     return "";
 }
 
@@ -175,10 +196,12 @@ inline std::string comparison_fault(const SublayerImage &want,
     };
     const auto vectors_text = [](const Region &rg) {
         return std::to_string(rg.vectors) + " vectors of " + std::to_string(rg.stride) + " bytes in " +
-               std::to_string(rg.elem_bytes) + "-byte values";
+               std::to_string(rg.elem_bytes) + "-byte values (" + std::to_string(rg.values) + " of them)";
     };
+    // The values too: two regions of one stride can hold different numbers of values before
+    // their padding.
     const auto same_vectors = [](const Region &a, const Region &b) {
-        return a.stride == b.stride && a.vectors == b.vectors && a.elem_bytes == b.elem_bytes;
+        return a.stride == b.stride && a.vectors == b.vectors && a.elem_bytes == b.elem_bytes && a.values == b.values;
     };
     if (only.empty()) {
         const MoeSublayerShape &a = want.shape, &b = got.shape;
@@ -358,7 +381,7 @@ inline bool first_image_difference(const SublayerImage &want,
         if (named(skip, rg.name) || (!only.empty() && !named(only, rg.name))) continue;
         const bool by_distance = host_exp && named(kExpStages, rg.name);
         const bool is_sig = rg.name == "sig_f32";
-        const bool ranked = rg.vectors > 1;
+        const bool ranked = rg.ranked;
         const Region *other = nullptr;
         for (const Region &o : got_regions) {
             if (o.name == rg.name) other = &o;
@@ -454,11 +477,18 @@ inline float traced_sig_f32(const SublayerImage &run) {
     return sig;
 }
 
+// The byte a sublayer run's scratch is filled with before the run: test_sublayer's run_sublayer
+// and the runs of real_sublayer.h fill it so, and the host tests' runs do too.
+constexpr uint8_t kRunScratchCanary = 0xEE;
+
 // The host reference laid out like the fully traced run `like`, so that first_image_difference
 // can name a mismatch. The exp stages hold the host's own values: compare them by distance, with
-// an ExpStageDistance.
+// an ExpStageDistance. Only `like`'s shape, layout and sizes are taken, not its bytes: the bytes
+// between the values (after the gate's four words, after the one sigmoid, past a rank's vector)
+// are kRunScratchCanary, so a run that wrote there differs from the reference.
 inline SublayerImage reference_image(const SublayerImage &like, const SublayerReference &ref) {
     SublayerImage img = like;
+    img.scratch.assign(like.scratch.size(), kRunScratchCanary);
     const MoeSublayerLayout &l = like.layout;
     const RoutedScratchLayout &r = l.routed_layout;
     const size_t n = static_cast<size_t>(like.shape.routed.inter);

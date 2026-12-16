@@ -5772,6 +5772,17 @@ void test_sublayer_fixtures_and_compare() {
                                     select_routes(logits.data(), kQwen4RoutedShape, prod, prod_scores.data(), err);
                     CHECK(ok && same_selection(sel, prod), tag.c_str(), at + ": the reference and select_routes differ");
                     if (!ok) continue;
+                    // The checks below read the 256 logits at the routed ids and the first
+                    // sixteen rows of the ordered scenarios: ids past them, or fewer rows, end
+                    // the scenario here.
+                    bool readable = (name != "skewed" && name != "missing_slot") || sc.rows.size() >= 16;
+                    for (uint32_t t = 0; t < 8; ++t) readable = readable && sel.expert_ids[t] < 256u;
+                    for (const auto &row : sc.rows) readable = readable && row.expert_id < 256u;
+                    if (!readable) {
+                        fail(tag.c_str(), at + ": " + std::to_string(sc.rows.size()) + " rows, routes " +
+                                              ids_text(sel.expert_ids, 8) + ": an id past the 256 experts or too few rows");
+                        continue;
+                    }
                     ++checked;
                     const uint32_t *ids = sel.expert_ids;
                     const auto logit = [&](uint32_t expert) { return bf16_to_f32(logits[expert]); };
@@ -5840,6 +5851,11 @@ void test_sublayer_fixtures_and_compare() {
     const int32_t hidden = shape.routed.hidden;
     const size_t h = 512;
     const auto scenarios = fixtures::sublayer_scenarios(loaded, unloaded, 3401ull);
+    // The rows of the third scenario build the router below.
+    if (scenarios.size() < 3) {
+        fail("fixture_scenarios", std::to_string(scenarios.size()) + " scenarios, not the six there are");
+        return;
+    }
     const auto experts = fixtures::make_routed_experts(hidden, shape.routed.inter, loaded, 3402ull, 0.03);
     const auto x = fixtures::make_sublayer_input(hidden, 3403ull);
     const auto router = fixtures::make_router(hidden, 256, scenarios[2].rows, fixtures::kUnloadedBoost, 3404ull);
@@ -5918,6 +5934,15 @@ void test_sublayer_fixtures_and_compare() {
         img.out.assign(static_cast<size_t>(s.routed.hidden), 0xEEEEu);
         return img;
     };
+    // The two images below are written region by region into these layouts: a shape without
+    // them ends the case.
+    {
+        MoeSublayerLayout probe;
+        if (!moe_sublayer_layout(shape, trace_all, probe, err) || !moe_sublayer_layout(shape, kMoeTraceNone, probe, err)) {
+            fail("compare_layout", err.format());
+            return;
+        }
+    }
     const fixtures::SublayerImage run = fixtures::reference_image(blank(shape, trace_all), ref);
     fixtures::SublayerImage plain = blank(shape, kMoeTraceNone);
     for (const fixtures::Region &rg : fixtures::sublayer_regions(plain.layout, plain.shape)) {
@@ -5983,6 +6008,35 @@ void test_sublayer_fixtures_and_compare() {
         bad.layout.total_bytes -= 16;
         CHECK(differs(run, bad, {}, {"logits_bf16"}) && contains(where, "runs past"), "compare_region_past_end", where);
 
+        // Layouts that tile their scratch and are still not their shape's. A routed inter size of
+        // 1024 on the layout of 512: the ranked regions take their length from the stride alone.
+        bad = run;
+        bad.shape.routed.inter = 1024;
+        CHECK(differs(run, bad, {}, {"routed_mid_bf16"}) &&
+                  contains(where, "the layout of the actual run is not the one its shape gives"),
+              "compare_inter_not_layout", where);
+        // An untraced layout without its last stage, the routed sum, on both sides, the scratch
+        // shortened to match.
+        bad = plain;
+        bad.layout.routed_sum_bf16 = kNoScratchRegion;
+        bad.layout.total_bytes -= h * 2;
+        bad.scratch.resize(bad.layout.total_bytes);
+        CHECK(differs(bad, bad, {}, {}) && contains(where, "the layout of the expected run is not the one its shape gives"),
+              "compare_required_stage_missing", where);
+        // 255 experts: their logits fit the padded region of 256, and no layout has that shape.
+        bad = plain;
+        bad.shape.routed.num_experts = 255;
+        CHECK(differs(bad, plain, {}, {"logits_bf16"}) && contains(where, "the shape of the expected run has no layout"),
+              "compare_experts_without_layout", where);
+        // The FP32 trace without its last stage, the sigmoid, the scratch shortened to match.
+        bad = blank(shape, kMoeTraceF32 | kMoeTraceTerms);
+        bad.layout.sig_f32 = kNoScratchRegion;
+        bad.layout.total_bytes -= 16;
+        bad.scratch.resize(bad.layout.total_bytes);
+        CHECK(differs(bad, run, {}, {"logits_bf16"}) &&
+                  contains(where, "the layout of the expected run is not the one its shape gives"),
+              "compare_traced_stage_missing", where);
+
         // A region moved back into its neighbour: the sizes still add up to the scratch, and
         // with the same layout on both sides every value agrees.
         fixtures::SublayerImage moved = run;
@@ -6008,7 +6062,8 @@ void test_sublayer_fixtures_and_compare() {
         const fixtures::SublayerImage other = blank(wide, trace_all);
         CHECK(differs(run, other, {}, {}) && where == "runs have different shapes", "compare_shapes", where);
         CHECK(differs(run, other, {}, {"shared_mid_bf16"}) &&
-                  contains(where, "region shared_mid_bf16 is 1 vectors of 1024 bytes in 2-byte values in the expected run and 1 vectors of 2048"),
+                  contains(where, "region shared_mid_bf16 is 1 vectors of 1024 bytes in 2-byte values (512 of them) in the expected "
+                                  "run and 1 vectors of 2048"),
               "compare_stride", where);
         CHECK(differs(run, other, {}, {"logits_bf16"}) && starts_with(where, "logits_bf16 element 0:"), "compare_shapes_by_name", where);
         const fixtures::SublayerImage seven = blank(shape7, trace_all);
@@ -6030,6 +6085,42 @@ void test_sublayer_fixtures_and_compare() {
         bad.scratch[run.layout.shared_gate_up_bf16] ^= 0x01u;
         bad.scratch[run.layout.routed_sum_bf16 + 9 * 2] ^= 0x01u;
         CHECK(differs(run, bad, {}, {}) && starts_with(where, "routed_sum_bf16 element 9:"), "compare_order_stages", where);
+    }
+
+    // The reference's image takes the run's layout, not its bytes: a run that wrote between the
+    // values, after the one sigmoid or after the gate's four words, differs from it there.
+    {
+        const struct {
+            const char *name;
+            uint64_t offset;
+            const char *where;
+        } pads[] = {{"after_sig", run.layout.sig_f32 + 4, "sig_f32 element 1:"},
+                    {"last_after_sig", run.layout.sig_f32 + 15, "sig_f32 element 3:"},
+                    {"after_gate", run.layout.shared_gate_bf16 + 8, "shared_gate_bf16 element 4:"}};
+        for (const auto &p : pads) {
+            fixtures::SublayerImage wrote = run;
+            wrote.scratch[p.offset] = 0x00u;
+            const fixtures::SublayerImage want = fixtures::reference_image(wrote, ref);
+            CHECK(differs(want, wrote, {}, {}) && starts_with(where, p.where), (std::string("compare_padding_") + p.name).c_str(),
+                  where);
+        }
+    }
+
+    // With one route the routed stages still have ranks: a difference there is rank 0's, and
+    // names its expert.
+    {
+        MoeSublayerShape one_route = shape;
+        one_route.routed.top_k = 1;
+        const fixtures::SublayerImage single = blank(one_route, trace_all);
+        fixtures::SublayerImage bad = single;
+        bad.scratch[single.layout.routed + single.layout.routed_layout.mid_bf16 + 3 * 2] ^= 0x01u;
+        fixtures::ImageDifference diff;
+        const uint32_t route[1] = {77};
+        const bool found = first_image_difference(single, bad, {}, {}, diff);
+        fixtures::name_expert(diff, route, 1);
+        CHECK(found && diff.located && diff.stage == "routed_mid_bf16" && diff.ranked && diff.rank == 0u && diff.element == 3u &&
+                  diff.expert == 77u && starts_with(diff.text, "routed_mid_bf16 rank 0 element 3:"),
+              "compare_one_route_ranked", diff.text);
     }
 
     // ---- Phase 2.6.1: the exp stages and the sigmoid anchor ----
@@ -6199,8 +6290,11 @@ void test_sublayer_fixtures_and_compare() {
         // output are the anchored reference's, and the sigmoid is the difference.
         const float wrong = 0.25f;
         fixtures::SublayerReference wrong_ref;
-        CHECK(fixtures::moe_sublayer_ref(shape, router, shared, experts, x.data(), nullptr, wrong_ref, &wrong), "anchor_wrong_sigmoid",
-              "reference failed");
+        // The images below are built from this reference: without it the case ends.
+        if (!fixtures::moe_sublayer_ref(shape, router, shared, experts, x.data(), nullptr, wrong_ref, &wrong)) {
+            fail("anchor_wrong_sigmoid", "reference failed");
+            return;
+        }
         const fixtures::SublayerImage wrong_device = device_run(wrong_ref, wrong);
         const fixtures::SublayerImage wrong_want = fixtures::reference_image(wrong_device, wrong_ref);
         CHECK(wrong_ref.gated_bf16 != ref.gated_bf16 && first_image_difference(wrong_want, wrong_device, {}, {}, where = "", &d) &&

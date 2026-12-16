@@ -418,8 +418,10 @@ inline BoundaryGate find_boundary_gate(uint32_t max_ulp) {
 // within 1.25 FP32 steps of `boundary_bits`, the FP32 value halfway between the BF16 words
 // boundary_bits >> 16 and the next. They were found by evaluating the sigmoid of every finite
 // BF16 gate to 60 digits, not with moe_combine_ref; the distances, in FP32 steps, are +0.04,
-// +1.12, -0.17 and -0.42. An exp within kExpMaxUlp of the exact one puts the sigmoid on either
-// side.
+// +1.12, -0.17 and -0.42. A final FP32 sigmoid a few ULP from the exact one can fall on either
+// side of the boundary. That is not to say an exp a few ULP off moves it so far: for 0x3e69 the
+// largest sigmoid an expf 3 ULP off gives is 0x3f0e8000 itself, which rounds to the lower, even
+// BF16 word.
 struct FixedBoundaryGate {
     uint16_t gate;
     uint32_t boundary_bits;
