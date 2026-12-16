@@ -1177,6 +1177,42 @@ int main(int argc, char **argv) {
               "a batch with a failed encode took another request");
         CHECK(!disp.commit(poisoned, e) && e.field == "batch", tag, "a batch with a failed encode was committed");
         CHECK(all_canary(bytes_of(out), out_bytes), tag, "a batch that was never committed wrote its output");
+
+        // Mixed-layout F11/BF16 expert slots validate only the side(s) that actually use F11.
+        {
+            std::vector<ReadyExpertSlot> gu_f11_dn_bf16 = small_f11_global.slots;
+            std::vector<ReadyExpertSlot> gu_bf16_dn_f11 = small_bf16.slots;
+            for (size_t i = 0; i < gu_f11_dn_bf16.size(); ++i) {
+                gu_f11_dn_bf16[i].down = small_bf16.slots[i].down;
+                gu_bf16_dn_f11[i].down = small_f11_global.slots[i].down;
+            }
+            const F11GemvVariant bad_var{F11DecodeKind::kScalar, 100u};
+            CommandBatch mix_batch;
+            CHECK(disp.begin_batch(mix_batch, err), tag, err.format());
+            RoutedExpertsRequest rej_gu = good;
+            rej_gu.slots = gu_f11_dn_bf16.data();
+            rej_gu.slot_count = gu_f11_dn_bf16.size();
+            rej_gu.gate_up_variant = bad_var;
+            CHECK(!encode_routed_experts(disp, mix_batch, rej_gu, plan, e) && e.field == "f11_variant" &&
+                      mix_batch.dispatches() == 0,
+                  tag, "unsupported gate_up F11 variant was accepted");
+            RoutedExpertsRequest rej_dn = good;
+            rej_dn.slots = gu_bf16_dn_f11.data();
+            rej_dn.slot_count = gu_bf16_dn_f11.size();
+            rej_dn.down_variant = bad_var;
+            CHECK(!encode_routed_experts(disp, mix_batch, rej_dn, plan, e) && e.field == "f11_variant" &&
+                      mix_batch.dispatches() == 0,
+                  tag, "unsupported down F11 variant was accepted");
+
+            const RunOutput ok_gu_f11 = run_routed(disp, "mixed_gu_f11_dn_bf16", small, routes[1], gu_f11_dn_bf16,
+                                                   x_small, kTraceAll, kF11ControlVariant, bad_var);
+            expect_same(tag, "mixed gate_up F11 / down BF16 ignores unsupported down variant", bf16_runs[1],
+                        ok_gu_f11);
+            const RunOutput ok_dn_f11 = run_routed(disp, "mixed_gu_bf16_dn_f11", small, routes[1], gu_bf16_dn_f11,
+                                                   x_small, kTraceAll, bad_var, kF11ControlVariant);
+            expect_same(tag, "mixed gate_up BF16 / down F11 ignores unsupported gate_up variant", bf16_runs[1],
+                        ok_dn_f11);
+        }
         reports.push_back({"routed_rejections", g_failures == before});
     }
 
