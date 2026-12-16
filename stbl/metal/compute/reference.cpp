@@ -170,13 +170,17 @@ void weighted_sum_bf16_ref(const uint16_t *inputs_bf16,
                            float *sum_f32_opt,
                            uint16_t *terms_bf16_opt,
                            size_t terms_stride_elems) {
-    for (int32_t d = 0; d < dim; ++d) {
+    if (dim <= 0 || count == 0) return;
+    const size_t dim_u = static_cast<size_t>(dim);
+    const size_t in_stride = input_stride_elems != 0 ? input_stride_elems : dim_u;
+    const size_t out_terms_stride = terms_stride_elems != 0 ? terms_stride_elems : dim_u;
+    for (size_t d = 0; d < dim_u; ++d) {
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         for (uint32_t t = 0; t < count; ++t) {
-            const float y = bf16_to_f32(inputs_bf16[static_cast<size_t>(t) * input_stride_elems + d]);
+            const float y = bf16_to_f32(inputs_bf16[static_cast<size_t>(t) * in_stride + d]);
             const float w = bf16_to_f32(f32_to_bf16_rne(weights[t]));
             const uint16_t term = f32_to_bf16_rne(y * w);
-            if (terms_bf16_opt) terms_bf16_opt[static_cast<size_t>(t) * terms_stride_elems + d] = term;
+            if (terms_bf16_opt) terms_bf16_opt[static_cast<size_t>(t) * out_terms_stride + d] = term;
             acc[t & 3u] = acc[t & 3u] + bf16_to_f32(term);
         }
         float v = acc[0];

@@ -828,6 +828,47 @@ void test_weighted_sum_ref() {
     CHECK(terms[0] == 0x3f80u && terms[1] == 0x4000u && terms[5] == 0x3fc0u && terms[6] == 0xbf00u &&
               terms[10] == 0x3f80u && terms[11] == 0x3f80u && terms[2] == 0xeeeeu && terms[7] == 0xeeeeu,
           "wsum_terms", "strided terms mismatch or a write between the strides");
+
+    // Zero strides pack inputs and terms back to back (stride = dim), matching WeightedSumView.
+    const uint16_t in_packed[] = {0x3f80u, 0x4000u, 0x4040u, 0xbf80u, 0x3f00u, 0x3f00u};
+    uint16_t terms_packed[6] = {};
+    uint16_t sum16_packed[2] = {};
+    float sum32_packed[2] = {};
+    weighted_sum_bf16_ref(in_packed, 0, 3, 2, w3, sum16_packed, sum32_packed, terms_packed, 0);
+    CHECK(memcmp(sum16_packed, sum16, sizeof(sum16)) == 0 && memcmp(sum32_packed, sum32, sizeof(sum32)) == 0 &&
+              terms_packed[0] == 0x3f80u && terms_packed[1] == 0x4000u && terms_packed[2] == 0x3fc0u &&
+              terms_packed[3] == 0xbf00u && terms_packed[4] == 0x3f80u && terms_packed[5] == 0x3f80u,
+          "wsum_zero_strides", "zero stride did not pack vectors with stride = dim");
+
+    // dim <= 0 or count == 0 is a safe no-op that leaves outputs untouched; negative zero terms keep
+    // -0.0 while +0.0 accumulators sum to +0.0; IEEE FP32 subnormal products stay exact on the host.
+    uint16_t noop_sum16[2] = {0xbeefu, 0xcafeu};
+    float noop_sum32[2] = {1.25f, -3.5f};
+    uint16_t noop_terms[4] = {0x1111u, 0x2222u, 0x3333u, 0x4444u};
+    weighted_sum_bf16_ref(nullptr, 0, 3, 0, w3, noop_sum16, noop_sum32, noop_terms, 0);
+    weighted_sum_bf16_ref(nullptr, 0, 3, -4, w3, noop_sum16, noop_sum32, noop_terms, 0);
+    weighted_sum_bf16_ref(nullptr, 0, 0, 2, w3, noop_sum16, noop_sum32, noop_terms, 0);
+    CHECK(noop_sum16[0] == 0xbeefu && noop_sum16[1] == 0xcafeu &&
+              noop_sum32[0] == 1.25f && noop_sum32[1] == -3.5f &&
+              noop_terms[0] == 0x1111u && noop_terms[1] == 0x2222u &&
+              noop_terms[2] == 0x3333u && noop_terms[3] == 0x4444u,
+          "wsum_ref_noop", "dim <= 0 or count == 0 wrote sentinel outputs");
+    const uint16_t neg0_in[] = {0x8000u, 0x3f80u, 0xbf80u};
+    const float neg0_w[] = {1.0f, -0.0f, 0.0f};
+    uint16_t neg0_terms[3] = {};
+    uint16_t neg0_sum16 = 0xffffu;
+    float neg0_sum32 = -1.0f;
+    weighted_sum_bf16_ref(neg0_in, 0, 3, 1, neg0_w, &neg0_sum16, &neg0_sum32, neg0_terms, 0);
+    CHECK(neg0_terms[0] == 0x8000u && neg0_terms[1] == 0x8000u && neg0_terms[2] == 0x8000u &&
+              f32_bits(neg0_sum32) == 0x00000000u && neg0_sum16 == 0x0000u,
+          "wsum_ref_neg_zero", "negative zero term or sum mismatch");
+    const uint16_t sub_in[] = {0x1c80u};
+    const float sub_w[] = {bf16_to_f32(0x2180u)};
+    uint16_t sub_term = 0, sub_sum16 = 0;
+    float sub_sum32 = 0.0f;
+    weighted_sum_bf16_ref(sub_in, 0, 1, 1, sub_w, &sub_sum16, &sub_sum32, &sub_term, 0);
+    CHECK(sub_term == 0x0008u && f32_bits(sub_sum32) == 0x00080000u && sub_sum16 == 0x0008u,
+          "wsum_ref_subnormal", "host reference did not preserve IEEE subnormal product");
 }
 
 void test_batch_views_and_ledger() {

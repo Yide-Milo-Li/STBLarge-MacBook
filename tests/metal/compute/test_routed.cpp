@@ -104,7 +104,56 @@ struct RunOutput {
     GemvTiming timing;
 };
 
-uint64_t g_submissions = 0;
+uint64_t g_routed_submissions = 0;
+uint64_t g_weighted_sum_submissions = 0;
+uint64_t g_swiglu_submissions = 0;
+
+inline float flush_f32_subnormal(float x) {
+    const uint32_t u = f32_bits(x);
+    if (((u & 0x7f800000u) == 0u) && ((u & 0x007fffffu) != 0u)) {
+        return f32_from_bits(u & 0x80000000u);
+    }
+    return x;
+}
+
+void weighted_sum_bf16_ref_ftz(const uint16_t *inputs_bf16,
+                               size_t input_stride_elems,
+                               uint32_t count,
+                               int32_t dim,
+                               const float *weights,
+                               bool flush_inputs,
+                               uint16_t *sum_bf16,
+                               float *sum_f32_opt,
+                               uint16_t *terms_bf16_opt,
+                               size_t terms_stride_elems) {
+    if (dim <= 0 || count == 0) return;
+    const size_t dim_u = static_cast<size_t>(dim);
+    const size_t in_stride = input_stride_elems != 0 ? input_stride_elems : dim_u;
+    const size_t out_terms_stride = terms_stride_elems != 0 ? terms_stride_elems : dim_u;
+    for (size_t d = 0; d < dim_u; ++d) {
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint32_t t = 0; t < count; ++t) {
+            float y = bf16_to_f32(inputs_bf16[static_cast<size_t>(t) * in_stride + d]);
+            float w = bf16_to_f32(f32_to_bf16_rne(weights[t]));
+            if (flush_inputs) {
+                y = flush_f32_subnormal(y);
+                w = flush_f32_subnormal(w);
+            }
+            const float prod = flush_f32_subnormal(y * w);
+            const uint16_t term = f32_to_bf16_rne(prod);
+            if (terms_bf16_opt) terms_bf16_opt[static_cast<size_t>(t) * out_terms_stride + d] = term;
+            float term_f = bf16_to_f32(term);
+            if (flush_inputs) term_f = flush_f32_subnormal(term_f);
+            acc[t & 3u] = flush_f32_subnormal(acc[t & 3u] + term_f);
+        }
+        float v = acc[0];
+        v = flush_f32_subnormal(v + acc[1]);
+        v = flush_f32_subnormal(v + acc[2]);
+        v = flush_f32_subnormal(v + acc[3]);
+        if (sum_f32_opt) sum_f32_opt[d] = v;
+        if (sum_bf16) sum_bf16[d] = f32_to_bf16_rne(v);
+    }
+}
 
 // One request in a batch of its own, with canaries around its scratch and its output.
 RunOutput run_routed(const Dispatcher &disp,
@@ -147,7 +196,7 @@ RunOutput run_routed(const Dispatcher &disp,
         fail(tag.c_str(), err.format());
         return out;
     }
-    ++g_submissions;
+    ++g_routed_submissions;
     CHECK(batch.dispatches() == plan.dispatches && out.timing.dispatches == plan.dispatches, tag.c_str(),
           "dispatch count differs from the plan");
     CHECK(all_canary(bytes_of(scratch_buf), kGuardBytes) &&
@@ -342,6 +391,9 @@ int main(int argc, char **argv) {
     }
     const Dispatcher &disp = *disp_ptr;
     std::vector<CaseReport> reports;
+    uint64_t wsum_subnormal_checked = 0;
+    uint64_t wsum_subnormal_ftz_diffs = 0;
+    uint64_t wsum_subnormal_unexpected_diffs = 0;
 
     // 1. The weighted sum kernel against the host reference: the hand-computed cases that pin
     // the accumulator order and both roundings, then dense vectors for every term count, with
@@ -350,8 +402,10 @@ int main(int argc, char **argv) {
         const int before = g_failures;
         for (const auto &c : fixtures::weighted_sum_hand_cases()) {
             DeviceBuffer in, s16, s32;
-            CHECK(disp.alloc_shared(16, in, err) && disp.alloc_shared(2, s16, err) && disp.alloc_shared(4, s32, err),
-                  c.label, err.format());
+            const bool alloc_ok =
+                disp.alloc_shared(16, in, err) && disp.alloc_shared(2, s16, err) && disp.alloc_shared(4, s32, err);
+            CHECK(alloc_ok, c.label, err.format());
+            if (!alloc_ok) continue;
             memcpy(in.contents(), c.in, 16);
             memset(s16.contents(), kCanary, 2);
             memset(s32.contents(), kCanary, 4);
@@ -363,7 +417,10 @@ int main(int argc, char **argv) {
             v.sum_bf16 = s16.slice(0, 2);
             v.sum_f32 = s32.slice(0, 4);
             v.output_flags = kOutputBf16 | kOutputF32;
-            CHECK(disp.run_weighted_sum(v, {&in, &s16, &s32, nullptr}, err), c.label, err.format());
+            const bool ran_ws = disp.run_weighted_sum(v, {&in, &s16, &s32, nullptr}, err);
+            CHECK(ran_ws, c.label, err.format());
+            if (!ran_ws) continue;
+            ++g_weighted_sum_submissions;
             uint16_t got16 = 0;
             uint32_t got32 = 0;
             memcpy(&got16, s16.contents(), 2);
@@ -374,8 +431,174 @@ int main(int argc, char **argv) {
             CHECK(got32 == c.want_f32 && got16 == c.want_bf16, c.label, msg);
         }
 
+        // Normal-domain edge cases: smallest normals, exact cancellation to +0.0, signed-zero
+        // terms (-0.0 * +1, +0.0 * -1, -1 * +0, +1 * -0), normal*normal -> smallest normal, and
+        // large finite normals. Must agree bit for bit with the host reference.
+        {
+            struct NormalEdgeCase {
+                const char *label;
+                uint32_t count;
+                uint16_t in[8];
+                uint32_t w_bits[8];
+            };
+            const uint32_t one = 0x3f800000u;
+            const uint32_t n_one = 0xbf800000u;
+            const uint32_t p_zero = 0x00000000u;
+            const uint32_t n_zero = 0x80000000u;
+            const NormalEdgeCase norm_cases[] = {
+                {"wsum_norm_min_pos", 1, {0x0080u}, {one}},
+                {"wsum_norm_min_neg", 1, {0x8080u}, {one}},
+                {"wsum_norm_min_cancel", 2, {0x0080u, 0x8080u}, {one, one}},
+                {"wsum_norm_diff_stays_norm", 2, {0x0100u, 0x8080u}, {one, one}},
+                {"wsum_norm_neg_zero_terms", 4, {0x8000u, 0x0000u, 0xbf80u, 0x3f80u}, {one, n_one, p_zero, n_zero}},
+                {"wsum_norm_mul_min_pos", 1, {0x2000u}, {0x20000000u}},
+                {"wsum_norm_mul_min_cancel", 2, {0x2000u, 0xa000u}, {0x20000000u, 0x20000000u}},
+                {"wsum_norm_large_finite", 2, {0x7e00u, 0x7e00u}, {one, one}},
+            };
+            for (const auto &nc : norm_cases) {
+                float w[8] = {};
+                for (uint32_t t = 0; t < 8; ++t) w[t] = f32_from_bits(nc.w_bits[t]);
+                uint16_t ref16 = 0;
+                float ref32 = 0.0f;
+                std::vector<uint16_t> ref_terms(nc.count, 0);
+                weighted_sum_bf16_ref(nc.in, 0, nc.count, 1, w, &ref16, &ref32, ref_terms.data(), 0);
+                DeviceBuffer in, s16, s32, terms;
+                const bool alloc_ok = disp.alloc_shared(16, in, err) && disp.alloc_shared(2, s16, err) &&
+                                      disp.alloc_shared(4, s32, err) && disp.alloc_shared(nc.count * 2ull, terms, err);
+                CHECK(alloc_ok, nc.label, err.format());
+                if (!alloc_ok) continue;
+                memcpy(in.contents(), nc.in, 16);
+                memset(s16.contents(), kCanary, 2);
+                memset(s32.contents(), kCanary, 4);
+                memset(terms.contents(), kCanary, nc.count * 2ull);
+                WeightedSumView v;
+                v.dim = 1;
+                v.count = nc.count;
+                for (uint32_t t = 0; t < nc.count; ++t) v.weights[t] = w[t];
+                v.inputs_bf16 = in.slice(0, 16);
+                v.sum_bf16 = s16.slice(0, 2);
+                v.sum_f32 = s32.slice(0, 4);
+                v.terms_bf16 = terms.slice(0, nc.count * 2ull);
+                v.output_flags = kOutputBf16 | kOutputF32 | kOutputTerms;
+                const bool ran_ws = disp.run_weighted_sum(v, {&in, &s16, &s32, &terms}, err);
+                CHECK(ran_ws, nc.label, err.format());
+                if (!ran_ws) continue;
+                ++g_weighted_sum_submissions;
+                uint16_t got16 = 0;
+                uint32_t got32 = 0;
+                memcpy(&got16, s16.contents(), 2);
+                memcpy(&got32, s32.contents(), 4);
+                CHECK(got32 == f32_bits(ref32) && got16 == ref16 &&
+                          memcmp(terms.contents(), ref_terms.data(), nc.count * 2ull) == 0,
+                      nc.label, "normal-domain edge case differed from host reference");
+            }
+        }
+
+        // Subnormal / FTZ boundary cases: verify that any difference from the IEEE host
+        // reference matches Metal's FP32 subnormal FTZ/DAZ semantics and produces no
+        // unexpected divergence.
+        {
+            struct SubnormalCase {
+                const char *label;
+                uint32_t count;
+                uint16_t in[8];
+                uint32_t w_bits[8];
+            };
+            const uint32_t one = 0x3f800000u;
+            const uint32_t four = 0x40800000u;
+            const SubnormalCase sub_cases[] = {
+                {"wsum_sub_in_pos", 1, {0x0040u}, {one}},
+                {"wsum_sub_in_neg", 1, {0x8040u}, {one}},
+                {"wsum_sub_in_min_pos", 1, {0x0001u}, {one}},
+                {"wsum_sub_in_min_neg", 1, {0x8001u}, {one}},
+                {"wsum_sub_in_times_4", 1, {0x0040u}, {four}},
+                {"wsum_sub_prod_pos", 1, {0x1c80u}, {0x21800000u}},
+                {"wsum_sub_prod_neg", 1, {0x9c80u}, {0x21800000u}},
+                {"wsum_sub_prod_cancel", 2, {0x1c80u, 0x9c80u}, {0x21800000u, 0x21800000u}},
+                {"wsum_sub_diff_same_lane", 5, {0x0081u, 0, 0, 0, 0x8080u}, {one, one, one, one, one}},
+                {"wsum_sub_diff_cross_lane", 2, {0x0081u, 0x8080u}, {one, one}},
+                {"wsum_sub_plus_one", 2, {0x3f80u, 0x0040u}, {one, one}},
+                {"wsum_sub_weight_pos", 1, {0x4080u}, {0x00400000u}},
+                {"wsum_sub_weight_neg", 1, {0xc080u}, {0x00400000u}},
+                {"wsum_sub_cancel", 2, {0x0001u, 0x8001u}, {one, one}},
+                {"wsum_sub_daz_vs_ftz", 2, {0x0040u, 0x1c80u}, {four, 0x21800000u}},
+            };
+            bool saw_three_way_split = false;
+            for (const auto &sc : sub_cases) {
+                float w[8] = {};
+                for (uint32_t t = 0; t < 8; ++t) w[t] = f32_from_bits(sc.w_bits[t]);
+                uint16_t ieee16 = 0, ftz_daz16 = 0, ftz_nodaz16 = 0;
+                float ieee32 = 0.0f, ftz_daz32 = 0.0f, ftz_nodaz32 = 0.0f;
+                std::vector<uint16_t> ieee_terms(sc.count), ftz_daz_terms(sc.count), ftz_nodaz_terms(sc.count);
+                weighted_sum_bf16_ref(sc.in, 0, sc.count, 1, w, &ieee16, &ieee32, ieee_terms.data(), 0);
+                weighted_sum_bf16_ref_ftz(sc.in, 0, sc.count, 1, w, true, &ftz_daz16, &ftz_daz32,
+                                          ftz_daz_terms.data(), 0);
+                weighted_sum_bf16_ref_ftz(sc.in, 0, sc.count, 1, w, false, &ftz_nodaz16, &ftz_nodaz32,
+                                          ftz_nodaz_terms.data(), 0);
+                const bool diff_ieee_daz =
+                    (f32_bits(ieee32) != f32_bits(ftz_daz32) || ieee16 != ftz_daz16 || ieee_terms != ftz_daz_terms);
+                const bool diff_ieee_nodaz =
+                    (f32_bits(ieee32) != f32_bits(ftz_nodaz32) || ieee16 != ftz_nodaz16 || ieee_terms != ftz_nodaz_terms);
+                const bool diff_daz_nodaz =
+                    (f32_bits(ftz_daz32) != f32_bits(ftz_nodaz32) || ftz_daz16 != ftz_nodaz16 ||
+                     ftz_daz_terms != ftz_nodaz_terms);
+                if (diff_ieee_daz && diff_ieee_nodaz && diff_daz_nodaz) saw_three_way_split = true;
+
+                DeviceBuffer in, s16, s32, terms;
+                const bool alloc_ok = disp.alloc_shared(16, in, err) && disp.alloc_shared(2, s16, err) &&
+                                      disp.alloc_shared(4, s32, err) && disp.alloc_shared(sc.count * 2ull, terms, err);
+                CHECK(alloc_ok, sc.label, err.format());
+                if (!alloc_ok) continue;
+                memcpy(in.contents(), sc.in, 16);
+                memset(s16.contents(), kCanary, 2);
+                memset(s32.contents(), kCanary, 4);
+                memset(terms.contents(), kCanary, sc.count * 2ull);
+                WeightedSumView v;
+                v.dim = 1;
+                v.count = sc.count;
+                for (uint32_t t = 0; t < sc.count; ++t) v.weights[t] = w[t];
+                v.inputs_bf16 = in.slice(0, 16);
+                v.sum_bf16 = s16.slice(0, 2);
+                v.sum_f32 = s32.slice(0, 4);
+                v.terms_bf16 = terms.slice(0, sc.count * 2ull);
+                v.output_flags = kOutputBf16 | kOutputF32 | kOutputTerms;
+                const bool ran_ws = disp.run_weighted_sum(v, {&in, &s16, &s32, &terms}, err);
+                CHECK(ran_ws, sc.label, err.format());
+                if (!ran_ws) continue;
+                ++g_weighted_sum_submissions;
+
+                uint16_t got16 = 0;
+                uint32_t got32 = 0;
+                memcpy(&got16, s16.contents(), 2);
+                memcpy(&got32, s32.contents(), 4);
+                std::vector<uint16_t> got_terms(sc.count);
+                memcpy(got_terms.data(), terms.contents(), sc.count * 2ull);
+
+                ++wsum_subnormal_checked;
+                const bool eq_ieee = (got32 == f32_bits(ieee32) && got16 == ieee16 && got_terms == ieee_terms);
+                const bool eq_daz = (got32 == f32_bits(ftz_daz32) && got16 == ftz_daz16 && got_terms == ftz_daz_terms);
+                const bool eq_nodaz =
+                    (got32 == f32_bits(ftz_nodaz32) && got16 == ftz_nodaz16 && got_terms == ftz_nodaz_terms);
+                if (!eq_ieee) {
+                    if (eq_daz || eq_nodaz) {
+                        ++wsum_subnormal_ftz_diffs;
+                    } else {
+                        ++wsum_subnormal_unexpected_diffs;
+                        fail(sc.label, "GPU subnormal result matches neither IEEE nor FTZ/DAZ reference");
+                    }
+                }
+            }
+            const uint64_t expected_sub_cases = sizeof(sub_cases) / sizeof(sub_cases[0]);
+            CHECK(wsum_subnormal_checked == expected_sub_cases && saw_three_way_split &&
+                      wsum_subnormal_unexpected_diffs == 0,
+                  "wsum_subnormal_ftz",
+                  "unexpected or incomplete weighted_sum subnormal verification: checked=" +
+                      std::to_string(wsum_subnormal_checked) + ", unexpected=" +
+                      std::to_string(wsum_subnormal_unexpected_diffs));
+        }
+
         const int32_t dim = 2048;
-        for (uint32_t count : {1u, 2u, 3u, 4u, 5u, 7u, 8u}) {
+        for (uint32_t count : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u}) {
             for (uint64_t pad : {0ull, 24ull}) {
                 const std::string tag = "wsum_dense_count" + std::to_string(count) + "_pad" + std::to_string(pad);
                 const uint64_t stride = static_cast<uint64_t>(dim) + pad;
@@ -417,7 +640,9 @@ int main(int argc, char **argv) {
                 v.terms_bf16 = terms.slice(0, vec_elems * 2ull);
                 v.terms_stride_elems = pad ? stride : 0;
                 v.output_flags = kOutputBf16 | kOutputF32 | kOutputTerms;
-                CHECK(disp.run_weighted_sum(v, {&in, &s16, &s32, &terms}, err), tag.c_str(), err.format());
+                const bool ran_ws1 = disp.run_weighted_sum(v, {&in, &s16, &s32, &terms}, err);
+                CHECK(ran_ws1, tag.c_str(), err.format());
+                if (ran_ws1) ++g_weighted_sum_submissions;
                 CHECK(memcmp(s32.contents(), ref32.data(), dim * 4ull) == 0, tag.c_str(), "FP32 sum differs from host");
                 CHECK(memcmp(s16.contents(), ref16.data(), dim * 2ull) == 0, tag.c_str(), "BF16 sum differs from host");
                 CHECK(memcmp(terms.contents(), ref_terms.data(), vec_elems * 2ull) == 0, tag.c_str(),
@@ -427,7 +652,9 @@ int main(int argc, char **argv) {
                 // The sum alone must not depend on which outputs were asked for.
                 memset(s32.contents(), kCanary, dim * 4ull);
                 v.output_flags = kOutputF32;
-                CHECK(disp.run_weighted_sum(v, {&in, nullptr, &s32, nullptr}, err), tag.c_str(), err.format());
+                const bool ran_ws2 = disp.run_weighted_sum(v, {&in, nullptr, &s32, nullptr}, err);
+                CHECK(ran_ws2, tag.c_str(), err.format());
+                if (ran_ws2) ++g_weighted_sum_submissions;
                 CHECK(memcmp(s32.contents(), ref32.data(), dim * 4ull) == 0, tag.c_str(),
                       "FP32 sum without the other outputs differs from host");
             }
@@ -482,7 +709,9 @@ int main(int argc, char **argv) {
             batched.silu_f32 = s32.slice(0, mid_elems * 4ull);
             batched.mid_stride_elems = pad ? mid_stride : 0;
             batched.output_flags = kOutputBf16 | kOutputF32 | kOutputAuxF32;
-            CHECK(disp.run_swiglu(batched, {&gu_buf, &m16, &m32, &s32}, err), tag.c_str(), err.format());
+            const bool ran_sw_batched = disp.run_swiglu(batched, {&gu_buf, &m16, &m32, &s32}, err);
+            CHECK(ran_sw_batched, tag.c_str(), err.format());
+            if (ran_sw_batched) ++g_swiglu_submissions;
 
             for (uint32_t t = 0; t < count; ++t) {
                 SwiGluView single;
@@ -492,7 +721,9 @@ int main(int argc, char **argv) {
                 single.mid_f32 = one32.slice(t * mid_stride * 4ull, inter * 4ull);
                 single.silu_f32 = ones32.slice(t * mid_stride * 4ull, inter * 4ull);
                 single.output_flags = kOutputBf16 | kOutputF32 | kOutputAuxF32;
-                CHECK(disp.run_swiglu(single, {&gu_buf, &one16, &one32, &ones32}, err), tag.c_str(), err.format());
+                const bool ran_sw_single = disp.run_swiglu(single, {&gu_buf, &one16, &one32, &ones32}, err);
+                CHECK(ran_sw_single, tag.c_str(), err.format());
+                if (ran_sw_single) ++g_swiglu_submissions;
             }
             CHECK(memcmp(m16.contents(), one16.contents(), mid_elems * 2ull) == 0, tag.c_str(),
                   "batched mid BF16 differs from single dispatches (gaps included)");
@@ -776,11 +1007,14 @@ int main(int argc, char **argv) {
             CHECK(!disp.commit(a, again) && again.field == "batch", tag, "a batch was committed twice");
             CHECK(!encode_routed_experts(disp, a, req_a, plan, again) && again.field == "batch", tag,
                   "a committed batch took another dispatch");
-            CHECK(disp.wait(b, timing, err), tag, err.format());
-            CHECK(disp.wait(a, timing, err), tag, err.format());
+            const bool waited_b = disp.wait(b, timing, err);
+            CHECK(waited_b, tag, err.format());
+            if (waited_b) ++g_routed_submissions;
+            const bool waited_a = disp.wait(a, timing, err);
+            CHECK(waited_a, tag, err.format());
+            if (waited_a) ++g_routed_submissions;
             CHECK(!a.in_flight() && !b.in_flight(), tag, "a waited batch is still in flight");
             CHECK(!disp.wait(a, timing, again) && again.field == "batch", tag, "a batch was waited for twice");
-            g_submissions += 2;
             expect_same(tag, "submission A among two in flight", solo_a, collect(0, 0));
             expect_same(tag, "submission B among two in flight", solo_b, collect(total, out_bytes));
             CHECK(all_canary(bytes_of(outs) + 2 * out_bytes, out_bytes), tag, "the unused output slice was written");
@@ -790,11 +1024,12 @@ int main(int argc, char **argv) {
             memset(scratch.contents(), kCanary, 2 * total);
             memset(outs.contents(), kCanary, 3 * out_bytes);
             CommandBatch both;
-            CHECK(disp.begin_batch(both, err) && encode_routed_experts(disp, both, req_a, plan, err) &&
-                      encode_routed_experts(disp, both, req_b, plan, err) && both.dispatches() == 2 * plan.dispatches &&
-                      disp.commit(both, err) && disp.wait(both, timing, err),
-                  tag, err.format());
-            ++g_submissions;
+            const bool ran_both = disp.begin_batch(both, err) && encode_routed_experts(disp, both, req_a, plan, err) &&
+                                  encode_routed_experts(disp, both, req_b, plan, err) &&
+                                  both.dispatches() == 2 * plan.dispatches && disp.commit(both, err) &&
+                                  disp.wait(both, timing, err);
+            CHECK(ran_both, tag, err.format());
+            if (ran_both) ++g_routed_submissions;
             expect_same(tag, "request A sharing a batch", solo_a, collect(0, 0));
             expect_same(tag, "request B sharing a batch", solo_b, collect(total, out_bytes));
         }
@@ -812,29 +1047,34 @@ int main(int argc, char **argv) {
             ComputeError busy;
             CHECK(!disp.commit(c, busy) && busy.field == "in_flight" && !c.in_flight(), tag,
                   "a submission was admitted onto scratch another one is using");
-            CHECK(disp.wait(a, timing, err), tag, err.format());
+            const bool waited_a = disp.wait(a, timing, err);
+            CHECK(waited_a, tag, err.format());
+            if (waited_a) ++g_routed_submissions;
             expect_same(tag, "submission A before the refused one", solo_a, collect(0, 0));
             CHECK(all_canary(bytes_of(outs) + 2 * out_bytes, out_bytes), tag, "the refused submission wrote its output");
-            CHECK(disp.commit(c, err) && disp.wait(c, timing, err), tag, err.format());
-            g_submissions += 2;
+            const bool ran_c = disp.commit(c, err) && disp.wait(c, timing, err);
+            CHECK(ran_c, tag, err.format());
+            if (ran_c) ++g_routed_submissions;
             expect_same(tag, "the refused submission, committed after A completed", solo_b, collect(0, 2 * out_bytes));
         }
         {
             // A batch dropped while in flight completes before its buffers can go away.
             memset(outs.contents(), kCanary, 3 * out_bytes);
+            bool committed_dropped = false;
             {
                 CommandBatch dropped;
-                CHECK(disp.begin_batch(dropped, err) && encode_routed_experts(disp, dropped, req_a, plan, err) &&
-                          disp.commit(dropped, err),
-                      tag, err.format());
+                committed_dropped = disp.begin_batch(dropped, err) &&
+                                    encode_routed_experts(disp, dropped, req_a, plan, err) &&
+                                    disp.commit(dropped, err);
+                CHECK(committed_dropped, tag, err.format());
             }
-            ++g_submissions;
+            if (committed_dropped) ++g_routed_submissions;
             expect_same(tag, "a batch destroyed while in flight", solo_a, collect(0, 0));
             CommandBatch after;
-            CHECK(disp.begin_batch(after, err) && encode_routed_experts(disp, after, req_a, plan, err) &&
-                      disp.commit(after, err) && disp.wait(after, timing, err),
-                  tag, "the scratch of a destroyed batch was not released: " + err.format());
-            ++g_submissions;
+            const bool ran_after = disp.begin_batch(after, err) && encode_routed_experts(disp, after, req_a, plan, err) &&
+                                   disp.commit(after, err) && disp.wait(after, timing, err);
+            CHECK(ran_after, tag, "the scratch of a destroyed batch was not released: " + err.format());
+            if (ran_after) ++g_routed_submissions;
         }
         {
             ComputeError e;
@@ -910,10 +1150,10 @@ int main(int argc, char **argv) {
               "a refused request wrote something");
 
         // The batch that refused all of the above still takes the good request.
-        CHECK(encode_routed_experts(disp, batch, good, plan, err) && disp.commit(batch, err) &&
-                  disp.wait(batch, timing, err),
-              tag, err.format());
-        ++g_submissions;
+        const bool ran_good =
+            encode_routed_experts(disp, batch, good, plan, err) && disp.commit(batch, err) && disp.wait(batch, timing, err);
+        CHECK(ran_good, tag, err.format());
+        if (ran_good) ++g_routed_submissions;
         CHECK(memcmp(out.contents(), bf16_runs[1].routed.data(), out_bytes) == 0, tag,
               "the request encoded after the refused ones gave another result");
 
@@ -1003,6 +1243,7 @@ int main(int argc, char **argv) {
         reports.push_back({"routed_qwen4_shape", g_failures == before});
     }
 
+    const uint64_t total_submissions = g_routed_submissions + g_weighted_sum_submissions + g_swiglu_submissions;
     const bool all_passed = (g_failures == 0);
     const auto &caps = disp.device_caps();
     const auto &settings = disp.compiler_settings();
@@ -1012,7 +1253,12 @@ int main(int argc, char **argv) {
     js << "  \"kernel_sha256\": " << json_escape(settings.kernel_sha256) << ",\n";
     js << "  \"device\": " << json_escape(caps.name) << ",\n";
     js << "  \"math_mode\": " << json_escape(settings.math_mode) << ",\n";
-    js << "  \"submissions\": " << g_submissions << ",\n";
+    js << "  \"submissions\": " << total_submissions << ",\n";
+    js << "  \"submissions_by_kind\": {\"routed\": " << g_routed_submissions
+       << ", \"weighted_sum\": " << g_weighted_sum_submissions << ", \"swiglu\": " << g_swiglu_submissions << "},\n";
+    js << "  \"weighted_sum_subnormal\": {\"checked\": " << wsum_subnormal_checked
+       << ", \"ftz_diffs\": " << wsum_subnormal_ftz_diffs
+       << ", \"unexpected_diffs\": " << wsum_subnormal_unexpected_diffs << "},\n";
     js << "  \"qwen4_routed\": {\n";
     js << "    \"dispatches\": " << qwen4_dispatches << ",\n";
     js << "    \"scratch_bytes\": " << qwen4_layout.total_bytes << ",\n";
@@ -1032,8 +1278,13 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (all_passed) {
-        printf("test_routed: PASS (%s, %zu cases, %llu submissions, Qwen4 routed chain: %u dispatches, %llu scratch bytes)\n",
-               caps.name.c_str(), reports.size(), static_cast<unsigned long long>(g_submissions), qwen4_dispatches,
+        printf("test_routed: PASS (%s, %zu cases, %llu submissions [routed=%llu, weighted_sum=%llu, swiglu=%llu], "
+               "wsum_subnormal_ftz_diffs=%llu, Qwen4 routed chain: %u dispatches, %llu scratch bytes)\n",
+               caps.name.c_str(), reports.size(), static_cast<unsigned long long>(total_submissions),
+               static_cast<unsigned long long>(g_routed_submissions),
+               static_cast<unsigned long long>(g_weighted_sum_submissions),
+               static_cast<unsigned long long>(g_swiglu_submissions),
+               static_cast<unsigned long long>(wsum_subnormal_ftz_diffs), qwen4_dispatches,
                static_cast<unsigned long long>(qwen4_layout.total_bytes));
         return 0;
     }
