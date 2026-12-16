@@ -10,6 +10,7 @@ using StblMTLBuffer = id<MTLBuffer>;
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <vector>
 
@@ -260,8 +261,14 @@ bool wait_and_check_cmd(id<MTLCommandBuffer> cmd, const char *stage, ComputeErro
     return true;
 }
 
+struct DispatcherState {
+    std::mutex mu;
+    InFlightLedger ledger;
+    uint64_t next_submission = 1;
+};
+
 struct InFlightLease {
-    std::shared_ptr<InFlightLedger> ledger;
+    std::shared_ptr<DispatcherState> state;
     uint64_t submission = 0;
 
     InFlightLease() = default;
@@ -271,9 +278,12 @@ struct InFlightLease {
     InFlightLease &operator=(const InFlightLease &) = delete;
 
     void release() {
-        if (ledger) {
-            ledger->release(submission);
-            ledger.reset();
+        if (state) {
+            {
+                std::lock_guard<std::mutex> lock(state->mu);
+                state->ledger.release(submission);
+            }
+            state.reset();
         }
     }
 };
@@ -283,6 +293,21 @@ struct EncodedF11Binding {
     uint64_t offset_bytes = 0;
     F11KBindingToken token = kInvalidF11KBindingToken;
 };
+
+bool verify_f11_bindings_locked(const std::vector<EncodedF11Binding> &refs, ComputeError &err) {
+    for (const EncodedF11Binding &ref : refs) {
+        auto tbl = ref.bindings.lock();
+        if (!tbl) {
+            return set_err(err, "f11_binding",
+                           "weight DeviceBuffer for F11 K block at offset " + std::to_string(ref.offset_bytes) +
+                               " was destroyed before commit");
+        }
+        if (!tbl->has_token(ref.offset_bytes, ref.token, err)) {
+            return false;
+        }
+    }
+    return true;
+}
 
 void append_gemv_uses(const ProjectionView &view, const PathStatsTarget *stats, std::vector<SliceUse> &uses) {
     uses.push_back({view.weights, false});
@@ -303,7 +328,7 @@ struct F11VariantPipeline {
 struct DeviceBuffer::Impl {
     StblMTLBuffer mtl_buf = nil;
     uint64_t length = 0;
-    std::weak_ptr<InFlightLedger> owner_ledger;
+    std::weak_ptr<DispatcherState> owner_state;
     std::shared_ptr<F11KBindingTable> f11_k_bindings = std::make_shared<F11KBindingTable>();
 };
 
@@ -338,7 +363,7 @@ struct CommandBatch::Impl {
 
     id<MTLCommandBuffer> cmd = nil;
     id<MTLComputeCommandEncoder> enc = nil;  // nil once encoding has ended
-    std::shared_ptr<InFlightLedger> ledger;
+    std::shared_ptr<DispatcherState> dispatcher_state;
     uint64_t submission = 0;
     std::vector<SliceUse> uses;
     std::vector<EncodedF11Binding> f11_bindings;
@@ -362,7 +387,10 @@ struct CommandBatch::Impl {
         // A submission still running reads and writes its buffers; hold on until it is done.
         if (state == State::kInFlight) {
             [cmd waitUntilCompleted];
-            ledger->release(submission);
+            if (dispatcher_state) {
+                std::lock_guard<std::mutex> lock(dispatcher_state->mu);
+                dispatcher_state->ledger.release(submission);
+            }
         }
     }
 };
@@ -395,8 +423,7 @@ struct Dispatcher::Impl {
     id<MTLComputePipelineState> pso_weighted_sum = nil;
     id<MTLComputePipelineState> pso_combine = nil;
 
-    std::shared_ptr<InFlightLedger> ledger = std::make_shared<InFlightLedger>();
-    mutable uint64_t next_submission = 1;
+    std::shared_ptr<DispatcherState> state = std::make_shared<DispatcherState>();
 
     id<MTLComputePipelineState> pso_phase0_f11_decode = nil;
     id<MTLComputePipelineState> pso_phase0_gemv_bf16 = nil;
@@ -405,16 +432,29 @@ struct Dispatcher::Impl {
     DeviceCapabilities caps;
     CompilerSettings settings;
 
-    bool admit_sync(const std::vector<SliceUse> &uses, InFlightLease &lease, ComputeError &err) const {
-        const uint64_t sub = next_submission++;
-        if (!ledger->admit(sub, uses, err)) return false;
-        lease.ledger = ledger;
+    bool admit_sync(const std::vector<SliceUse> &uses,
+                    InFlightLease &lease,
+                    ComputeError &err,
+                    const std::vector<EncodedF11Binding> *f11_bindings = nullptr) const {
+        std::lock_guard<std::mutex> lock(state->mu);
+        if (f11_bindings && !verify_f11_bindings_locked(*f11_bindings, err)) {
+            return false;
+        }
+        if (state->next_submission == UINT64_MAX) {
+            return set_err(err, "in_flight", "submission counter exhausted");
+        }
+        const uint64_t sub = state->next_submission;
+        if (!state->ledger.admit(sub, uses, err)) {
+            return false;
+        }
+        ++state->next_submission;
+        lease.state = state;
         lease.submission = sub;
         return true;
     }
 
     bool check_buf_owner(const DeviceBuffer &buf, const char *field, ComputeError &err) const {
-        if (!buf.valid() || buf.impl_->owner_ledger.lock() != ledger) {
+        if (!buf.valid() || buf.impl_->owner_state.lock() != state) {
             return set_err(err, field, "DeviceBuffer belongs to another Dispatcher");
         }
         return true;
@@ -668,7 +708,7 @@ bool Dispatcher::alloc_shared(uint64_t bytes, DeviceBuffer &out, ComputeError &e
         auto b_impl = std::make_unique<DeviceBuffer::Impl>();
         b_impl->mtl_buf = buf;
         b_impl->length = bytes;
-        b_impl->owner_ledger = impl_->ledger;
+        b_impl->owner_state = impl_->state;
         out.impl_ = std::move(b_impl);
         return true;
     }
@@ -684,11 +724,39 @@ bool Dispatcher::bind_f11_k_block(DeviceBuffer &weights, const F11KBinding &bind
     }
     const uint64_t span = f11_k_binding_span_bytes(binding);
     const BufferSlice range{weights.id(), weights.bytes(), binding.offset_bytes, span};
-    if (!impl_->ledger->check_available({SliceUse{range, true}}, err)) {
+    const uint8_t *bytes_ptr = static_cast<const uint8_t *>(weights.contents());
+    const uint64_t buf_bytes = weights.bytes();
+    auto bindings = weights.impl_->f11_k_bindings;
+
+    // Protect the block range in the ledger and drop any overlapping binding under mu, then run
+    // the O(rows * k) record/code scan outside the mutex so unrelated requests are not blocked.
+    InFlightLease lease;
+    {
+        std::lock_guard<std::mutex> lock(impl_->state->mu);
+        if (impl_->state->next_submission == UINT64_MAX) {
+            return set_err(err, "in_flight", "submission counter exhausted");
+        }
+        const uint64_t sub = impl_->state->next_submission;
+        if (!impl_->state->ledger.admit(sub, {SliceUse{range, true}}, err)) {
+            return false;
+        }
+        ++impl_->state->next_submission;
+        lease.state = impl_->state;
+        lease.submission = sub;
+        bindings->erase_overlapping(binding);
+    }
+
+    if (!validate_f11_k_block(bytes_ptr, buf_bytes, binding, err)) {
         return false;
     }
-    return weights.impl_->f11_k_bindings->bind(static_cast<const uint8_t *>(weights.contents()),
-                                               weights.bytes(), binding, err);
+
+    {
+        std::lock_guard<std::mutex> lock(impl_->state->mu);
+        const bool ok = bindings->insert_validated(binding, err);
+        impl_->state->ledger.release(lease.submission);
+        lease.state.reset();
+        return ok;
+    }
 }
 
 bool Dispatcher::Impl::run_decode(const DecodeView &view,
@@ -705,13 +773,24 @@ bool Dispatcher::Impl::run_decode(const DecodeView &view,
         !check_buf_matches(bufs.output_bf16, view.output_bf16, "output_bf16", err)) {
         return false;
     }
-    if (!bufs.weights->impl_->f11_k_bindings->match(view.weights, view.rows, view.k,
-                                                    view.exception_base, view.exception_length, err)) {
-        return false;
-    }
     InFlightLease lease;
-    if (!admit_sync({{view.weights, false}, {view.exceptions, false}, {view.output_bf16, true}}, lease, err)) {
-        return false;
+    {
+        std::lock_guard<std::mutex> lock(state->mu);
+        if (!bufs.weights->impl_->f11_k_bindings->match(view.weights, view.rows, view.k,
+                                                        view.exception_base, view.exception_length, err)) {
+            return false;
+        }
+        if (state->next_submission == UINT64_MAX) {
+            return set_err(err, "in_flight", "submission counter exhausted");
+        }
+        const uint64_t sub = state->next_submission;
+        if (!state->ledger.admit(sub, {{view.weights, false}, {view.exceptions, false}, {view.output_bf16, true}},
+                                 err)) {
+            return false;
+        }
+        ++state->next_submission;
+        lease.state = state;
+        lease.submission = sub;
     }
 
     @autoreleasepool {
@@ -772,11 +851,16 @@ bool Dispatcher::Impl::check_gemv(const ProjectionView &view,
         return false;
     }
     if (view.layout == WeightLayout::kF11K) {
-        if (!check_buf_matches(bufs.exceptions, view.exceptions, "exceptions", err) ||
-            !bufs.weights->impl_->f11_k_bindings->match(view.weights, view.rows, view.k,
-                                                        view.exception_base, view.exception_length, err,
-                                                        out_f11_token)) {
+        if (!check_buf_matches(bufs.exceptions, view.exceptions, "exceptions", err)) {
             return false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(state->mu);
+            if (!bufs.weights->impl_->f11_k_bindings->match(view.weights, view.rows, view.k,
+                                                            view.exception_base, view.exception_length, err,
+                                                            out_f11_token)) {
+                return false;
+            }
         }
         if (f11_pso(f11_variant) == nil) {
             return set_err(err, "f11_variant",
@@ -876,13 +960,19 @@ bool Dispatcher::run_gemv_f11_or_bf16(const ProjectionView &view,
                                       const F11GemvVariant &f11_variant,
                                       const PathStatsTarget *stats,
                                       ComputeError &err) const {
-    if (!impl_->check_gemv(view, bufs, f11_variant, stats, err)) {
+    F11KBindingToken f11_token = kInvalidF11KBindingToken;
+    if (!impl_->check_gemv(view, bufs, f11_variant, stats, err, &f11_token)) {
         return false;
     }
     std::vector<SliceUse> uses;
     append_gemv_uses(view, stats, uses);
+    std::vector<EncodedF11Binding> f11_bindings;
+    if (view.layout == WeightLayout::kF11K) {
+        f11_bindings.push_back(
+            EncodedF11Binding{bufs.weights->impl_->f11_k_bindings, view.weights.offset_bytes, f11_token});
+    }
     InFlightLease lease;
-    if (!impl_->admit_sync(uses, lease, err)) {
+    if (!impl_->admit_sync(uses, lease, err, view.layout == WeightLayout::kF11K ? &f11_bindings : nullptr)) {
         return false;
     }
     @autoreleasepool {
@@ -911,9 +1001,15 @@ bool Dispatcher::time_gemv_batch(const ProjectionView *views,
     if (!validate_projection_batch(views, count, err)) {
         return false;
     }
+    std::vector<EncodedF11Binding> f11_bindings;
     for (size_t i = 0; i < count; ++i) {
-        if (!impl_->check_gemv(views[i], bufs[i], f11_variant, nullptr, err)) {
+        F11KBindingToken f11_token = kInvalidF11KBindingToken;
+        if (!impl_->check_gemv(views[i], bufs[i], f11_variant, nullptr, err, &f11_token)) {
             return false;
+        }
+        if (views[i].layout == WeightLayout::kF11K) {
+            f11_bindings.push_back(
+                EncodedF11Binding{bufs[i].weights->impl_->f11_k_bindings, views[i].weights.offset_bytes, f11_token});
         }
     }
     std::vector<SliceUse> uses;
@@ -922,7 +1018,7 @@ bool Dispatcher::time_gemv_batch(const ProjectionView *views,
         append_gemv_uses(views[i], nullptr, uses);
     }
     InFlightLease lease;
-    if (!impl_->admit_sync(uses, lease, err)) {
+    if (!impl_->admit_sync(uses, lease, err, f11_bindings.empty() ? nullptr : &f11_bindings)) {
         return false;
     }
     @autoreleasepool {
@@ -1030,7 +1126,7 @@ void Dispatcher::Impl::encode_weighted_sum(id<MTLComputeCommandEncoder> enc,
     params.sum_bf16_offset_bytes = has_bf16 ? view.sum_bf16.offset_bytes : 0ull;
     params.sum_f32_offset_bytes = has_f32 ? view.sum_f32.offset_bytes : 0ull;
     params.terms_offset_bytes = has_terms ? view.terms_bf16.offset_bytes : 0ull;
-    params.terms_stride_elems = view.terms_stride_elems != 0 ? view.terms_stride_elems : dim_u;
+    params.terms_stride_elems = has_terms ? (view.terms_stride_elems != 0 ? view.terms_stride_elems : dim_u) : 0ull;
     params.dim = static_cast<uint32_t>(view.dim);
     params.count = view.count;
     params.output_flags = view.output_flags;
@@ -1105,7 +1201,7 @@ CommandBatch::Impl *Dispatcher::Impl::open_batch(CommandBatch &batch, ComputeErr
         set_err(err, "batch", "batch was not opened with begin_batch");
         return nullptr;
     }
-    if (b->ledger != ledger) {
+    if (b->dispatcher_state != state) {
         set_err(err, "batch", "batch belongs to another Dispatcher");
         return nullptr;
     }
@@ -1134,8 +1230,14 @@ bool Dispatcher::begin_batch(CommandBatch &batch, ComputeError &err) const {
         if (!b->cmd) return set_err(err, "command_buffer", "failed creating command buffer");
         b->enc = [b->cmd computeCommandEncoder];
         if (!b->enc) return set_err(err, "command_encoder", "failed creating compute encoder");
-        b->ledger = impl_->ledger;
-        b->submission = impl_->next_submission++;
+        b->dispatcher_state = impl_->state;
+        {
+            std::lock_guard<std::mutex> lock(impl_->state->mu);
+            if (impl_->state->next_submission == UINT64_MAX) {
+                return set_err(err, "in_flight", "submission counter exhausted");
+            }
+            b->submission = impl_->state->next_submission++;
+        }
         batch.impl_ = std::move(b);
         return true;
     }
@@ -1230,20 +1332,17 @@ bool Dispatcher::commit(CommandBatch &batch, ComputeError &err) const {
     if (b->dispatches == 0) {
         return set_err(err, "batch", "batch has no dispatch to commit");
     }
-    for (const EncodedF11Binding &ref : b->f11_bindings) {
-        auto tbl = ref.bindings.lock();
-        if (!tbl) {
-            b->fail_encoding();
-            return set_err(err, "f11_binding",
-                           "weight DeviceBuffer for F11 K block at offset " + std::to_string(ref.offset_bytes) +
-                               " was destroyed before commit");
-        }
-        if (!tbl->has_token(ref.offset_bytes, ref.token, err)) {
-            b->fail_encoding();
+    bool binding_failed = false;
+    {
+        std::lock_guard<std::mutex> lock(b->dispatcher_state->mu);
+        if (!verify_f11_bindings_locked(b->f11_bindings, err)) {
+            binding_failed = true;
+        } else if (!b->dispatcher_state->ledger.admit(b->submission, b->uses, err)) {
             return false;
         }
     }
-    if (!b->ledger->admit(b->submission, b->uses, err)) {
+    if (binding_failed) {
+        b->fail_encoding();
         return false;
     }
     [b->enc endEncoding];
@@ -1261,7 +1360,7 @@ bool Dispatcher::wait(CommandBatch &batch, GemvTiming &timing, ComputeError &err
     if (!b) {
         return set_err(err, "batch", "batch is not in flight; commit it first");
     }
-    if (b->ledger != impl_->ledger) {
+    if (b->dispatcher_state != impl_->state) {
         return set_err(err, "batch", "batch belongs to another Dispatcher");
     }
     if (b->state != CommandBatch::Impl::State::kInFlight) {
@@ -1269,7 +1368,10 @@ bool Dispatcher::wait(CommandBatch &batch, GemvTiming &timing, ComputeError &err
     }
     [b->cmd waitUntilCompleted];
     const auto done_at = std::chrono::steady_clock::now();
-    b->ledger->release(b->submission);
+    {
+        std::lock_guard<std::mutex> lock(b->dispatcher_state->mu);
+        b->dispatcher_state->ledger.release(b->submission);
+    }
     b->state = CommandBatch::Impl::State::kDone;
     if (b->cmd.status != MTLCommandBufferStatusCompleted || b->cmd.error != nil) {
         return set_err(err, "command_batch",

@@ -54,18 +54,23 @@ bool encode_routed_experts(const Dispatcher &dispatcher,
         return false;
     }
     const uint32_t top_k = req.shape.top_k;
-    bool any_f11 = false;
+    bool any_gate_up_f11 = false;
+    bool any_down_f11 = false;
     for (uint32_t t = 0; t < top_k; ++t) {
         const ReadyExpertSlot &slot = req.slots[plan.slot_index[t]];
         if (!projection_buffers_match(slot.gate_up, err) || !projection_buffers_match(slot.down, err)) {
             return refuse_dispatch(err, "expert " + std::to_string(slot.expert_id));
         }
-        any_f11 = any_f11 || slot.gate_up.layout == WeightLayout::kF11K || slot.down.layout == WeightLayout::kF11K;
+        any_gate_up_f11 = any_gate_up_f11 || slot.gate_up.layout == WeightLayout::kF11K;
+        any_down_f11 = any_down_f11 || slot.down.layout == WeightLayout::kF11K;
     }
-    if (any_f11 && (!f11_gemv_variant_supported(req.gate_up_variant) || !f11_gemv_variant_supported(req.down_variant))) {
+    if (any_gate_up_f11 && !f11_gemv_variant_supported(req.gate_up_variant)) {
         return set_err(err, "f11_variant",
-                       "unsupported F11 GEMV variant: " + f11_gemv_variant_name(req.gate_up_variant) + " / " +
-                           f11_gemv_variant_name(req.down_variant));
+                       "unsupported gate_up F11 GEMV variant: " + f11_gemv_variant_name(req.gate_up_variant));
+    }
+    if (any_down_f11 && !f11_gemv_variant_supported(req.down_variant)) {
+        return set_err(err, "f11_variant",
+                       "unsupported down F11 GEMV variant: " + f11_gemv_variant_name(req.down_variant));
     }
 
     const bool trace_f32 = (req.trace_flags & kRoutedTraceF32) != 0;

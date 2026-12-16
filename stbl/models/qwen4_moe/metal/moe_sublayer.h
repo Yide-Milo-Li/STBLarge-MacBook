@@ -142,7 +142,9 @@ struct MoeSublayerRequest {
     uint32_t parts = kMoePartsAll;
 
     // kMoePartRouted: the routes in rank order and the slots of their experts, as
-    // RoutedExpertsRequest takes them.
+    // RoutedExpertsRequest takes them. Staged non-routed requests may also pass resident `slots`
+    // (or omit them with slot_count == 0) so plan_moe_sublayer protects them against scratch/output
+    // overlap; keeping omitted resident slots disjoint remains the caller's responsibility.
     uint32_t expert_ids[kMaxRoutedExperts] = {};
     float weights[kMaxRoutedExperts] = {};
     const ReadyExpertSlot *slots = nullptr;
@@ -203,8 +205,10 @@ struct MoeSublayerPlan {
 };
 
 // Everything that can refuse a request without a device: the parts ("parts"), the shape, the
-// shared expert ("shared"), the ranges ("input", "scratch", "output", "overlap"), whatever
-// plan_routed_experts refuses, and each dispatch's view. Fills `plan`.
+// shared expert ("shared"), the ranges ("input", "scratch", "output", "overlap"), basic slice
+// bounds and non-overlap against any passed resident `slots` (including for non-routed staged
+// requests when slot_count > 0), whatever plan_routed_experts refuses, and each dispatch's view.
+// Fills `plan`.
 bool plan_moe_sublayer(const MoeSublayerRequest &req,
                        MoeSublayerPlan &plan,
                        stbl::metal::compute::ComputeError &err);

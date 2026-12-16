@@ -194,6 +194,12 @@ constexpr uint32_t kWeightedSumLanes = 4;
 //   term[t][d] = B(input[t][d] * B(weights[t]))        t = 0 .. count - 1, in this order
 //   a[t % 4]  += term[t][d]                            four FP32 accumulators, each from +0.0
 //   sum[d]     = B(((a[0] + a[1]) + a[2]) + a[3])
+// Host reference (with IEEE-754 subnormals preserved) and Metal (MTLMathModeSafe) agree bit
+// for bit when inputs, rounded weights, products, and intermediate/final sums stay in the
+// normal FP32 domain or exact zero; Metal may flush FP32 subnormal values (0 < |x| < 2^-126)
+// to signed zero (FTZ/DAZ). On the same Metal device, F11 and BF16 produce identical decoded
+// inputs and follow the same operation order, so they agree bit for bit whenever inputs,
+// rounded weights, and intermediate products/sums remain finite.
 struct WeightedSumView {
     int32_t dim = 0;
     uint32_t count = 0;

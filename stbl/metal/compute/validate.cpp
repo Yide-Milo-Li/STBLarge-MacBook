@@ -300,6 +300,9 @@ bool validate_swiglu_view(const SwiGluView &view, ComputeError &err) {
     if (mid_stride < inter_u) {
         return set_err(err, "mid_stride", "mid_stride_elems must be >= inter");
     }
+    const bool has_bf16 = (view.output_flags & kOutputBf16) != 0;
+    const bool has_mid_f32 = (view.output_flags & kOutputF32) != 0;
+    const bool has_silu_f32 = (view.output_flags & kOutputAuxF32) != 0;
     // Elements from the first vector's start to the last vector's end.
     uint64_t gu_elems = 0;
     uint64_t mid_elems = 0;
@@ -311,17 +314,13 @@ bool validate_swiglu_view(const SwiGluView &view, ComputeError &err) {
         !checked_mul_u64(count_u - 1ull, mid_stride, mid_elems) ||
         !checked_add_u64(mid_elems, inter_u, mid_elems) ||
         !checked_mul_u64(gu_elems, 2ull, gu_bytes) ||
-        !checked_mul_u64(mid_elems, 2ull, mid16_bytes) ||
-        !checked_mul_u64(mid_elems, 4ull, f32_bytes)) {
+        (has_bf16 && !checked_mul_u64(mid_elems, 2ull, mid16_bytes)) ||
+        ((has_mid_f32 || has_silu_f32) && !checked_mul_u64(mid_elems, 4ull, f32_bytes))) {
         return set_err(err, "inter", "SwiGLU buffer sizes overflow uint64");
     }
     if (!validate_buffer_slice(view.gate_up_bf16, gu_bytes, 2ull, "gate_up_bf16", err)) {
         return false;
     }
-
-    const bool has_bf16 = (view.output_flags & kOutputBf16) != 0;
-    const bool has_mid_f32 = (view.output_flags & kOutputF32) != 0;
-    const bool has_silu_f32 = (view.output_flags & kOutputAuxF32) != 0;
 
     if (has_bf16 && !validate_buffer_slice(view.mid_bf16, mid16_bytes, 2ull, "mid_bf16", err)) return false;
     if (has_mid_f32 && !validate_buffer_slice(view.mid_f32, f32_bytes, 4ull, "mid_f32", err)) return false;
@@ -370,30 +369,35 @@ bool validate_weighted_sum_view(const WeightedSumView &view, ComputeError &err) 
             return set_err(err, "weights", "weight " + std::to_string(t) + " is not finite");
         }
     }
+    const bool has_bf16 = (view.output_flags & kOutputBf16) != 0;
+    const bool has_f32 = (view.output_flags & kOutputF32) != 0;
+    const bool has_terms = (view.output_flags & kOutputTerms) != 0;
     const uint64_t dim_u = static_cast<uint64_t>(view.dim);
     const uint64_t count_u = static_cast<uint64_t>(view.count);
     const uint64_t in_stride = view.input_stride_elems != 0 ? view.input_stride_elems : dim_u;
-    const uint64_t terms_stride = view.terms_stride_elems != 0 ? view.terms_stride_elems : dim_u;
     if (in_stride < dim_u) {
         return set_err(err, "input_stride", "input_stride_elems must be >= dim");
     }
-    if (terms_stride < dim_u) {
-        return set_err(err, "terms_stride", "terms_stride_elems must be >= dim");
-    }
     uint64_t in_bytes = 0;
-    uint64_t terms_bytes = 0;
     if (!checked_mul_u64(count_u - 1ull, in_stride, in_bytes) || !checked_add_u64(in_bytes, dim_u, in_bytes) ||
-        !checked_mul_u64(in_bytes, 2ull, in_bytes) ||
-        !checked_mul_u64(count_u - 1ull, terms_stride, terms_bytes) ||
-        !checked_add_u64(terms_bytes, dim_u, terms_bytes) || !checked_mul_u64(terms_bytes, 2ull, terms_bytes)) {
+        !checked_mul_u64(in_bytes, 2ull, in_bytes)) {
         return set_err(err, "dim", "weighted sum buffer sizes overflow uint64");
+    }
+    uint64_t terms_bytes = 0;
+    if (has_terms) {
+        const uint64_t terms_stride = view.terms_stride_elems != 0 ? view.terms_stride_elems : dim_u;
+        if (terms_stride < dim_u) {
+            return set_err(err, "terms_stride", "terms_stride_elems must be >= dim");
+        }
+        if (!checked_mul_u64(count_u - 1ull, terms_stride, terms_bytes) ||
+            !checked_add_u64(terms_bytes, dim_u, terms_bytes) ||
+            !checked_mul_u64(terms_bytes, 2ull, terms_bytes)) {
+            return set_err(err, "dim", "weighted sum buffer sizes overflow uint64");
+        }
     }
     if (!validate_buffer_slice(view.inputs_bf16, in_bytes, 2ull, "inputs_bf16", err)) {
         return false;
     }
-    const bool has_bf16 = (view.output_flags & kOutputBf16) != 0;
-    const bool has_f32 = (view.output_flags & kOutputF32) != 0;
-    const bool has_terms = (view.output_flags & kOutputTerms) != 0;
     if (has_bf16 && !validate_buffer_slice(view.sum_bf16, dim_u * 2ull, 2ull, "sum_bf16", err)) return false;
     if (has_f32 && !validate_buffer_slice(view.sum_f32, dim_u * 4ull, 4ull, "sum_f32", err)) return false;
     if (has_terms && !validate_buffer_slice(view.terms_bf16, terms_bytes, 2ull, "terms_bf16", err)) return false;
@@ -541,10 +545,7 @@ uint64_t f11_k_binding_span_bytes(const F11KBinding &binding) {
     return 1ull;
 }
 
-bool F11KBindingTable::bind(const uint8_t *buffer,
-                            uint64_t buffer_bytes,
-                            const F11KBinding &binding,
-                            ComputeError &err) {
+void F11KBindingTable::erase_overlapping(const F11KBinding &binding) {
     // An unsupported shape has no block size; it still drops a binding covering its offset.
     const uint64_t span = f11_k_binding_span_bytes(binding);
     uint64_t end = 0;
@@ -559,10 +560,18 @@ bool F11KBindingTable::bind(const uint8_t *buffer,
                                        return e.binding.offset_bytes < end && binding.offset_bytes < b_end;
                                    }),
                     bindings_.end());
+}
 
-    if (!validate_f11_k_block(buffer, buffer_bytes, binding, err)) {
+bool F11KBindingTable::insert_validated(const F11KBinding &binding, ComputeError &err) {
+    err = ComputeError{};
+    if (!validate_k512_shape(binding.rows, binding.k, err)) {
         return false;
     }
+    uint64_t end = 0;
+    if (!checked_add_u64(binding.offset_bytes, f11::expert_block_bytes(binding.rows, binding.k), end)) {
+        return set_err(err, "weights", "block offset + size overflows uint64");
+    }
+    erase_overlapping(binding);
     if (next_token_ == UINT64_MAX) {
         return set_err(err, "f11_binding", "F11 K binding token counter exhausted");
     }
@@ -570,6 +579,17 @@ bool F11KBindingTable::bind(const uint8_t *buffer,
                                       [](uint64_t off, const Entry &e) { return off < e.binding.offset_bytes; });
     bindings_.insert(pos, Entry{binding, next_token_++});
     return true;
+}
+
+bool F11KBindingTable::bind(const uint8_t *buffer,
+                            uint64_t buffer_bytes,
+                            const F11KBinding &binding,
+                            ComputeError &err) {
+    erase_overlapping(binding);
+    if (!validate_f11_k_block(buffer, buffer_bytes, binding, err)) {
+        return false;
+    }
+    return insert_validated(binding, err);
 }
 
 bool F11KBindingTable::match(const BufferSlice &weights,

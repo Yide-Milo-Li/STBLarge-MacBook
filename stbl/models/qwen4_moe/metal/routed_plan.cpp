@@ -27,9 +27,12 @@ bool validate_shape(const RoutedShape &shape, ComputeError &err) {
                        "hidden " + std::to_string(shape.hidden) + " and inter " + std::to_string(shape.inter) +
                            " must be positive multiples of 512");
     }
-    // gate_up has 2 * inter rows, and a view's row count is an int32.
-    if (shape.inter > INT32_MAX / 2) {
-        return set_err(err, "shape", "inter " + std::to_string(shape.inter) + " is too large: gate_up has 2 * inter rows");
+    if (shape.inter > INT32_MAX / 2 ||
+        static_cast<uint64_t>(shape.inter) * 16ull > UINT32_MAX ||
+        static_cast<uint64_t>(shape.hidden) * 8ull > UINT32_MAX) {
+        return set_err(err, "shape",
+                       "hidden " + std::to_string(shape.hidden) + " and inter " + std::to_string(shape.inter) +
+                           " exceed K-layout GEMV grid dimensions");
     }
     if (shape.top_k == 0 || shape.top_k > kMaxRoutedExperts || shape.top_k > shape.num_experts) {
         return set_err(err, "top_k",
@@ -161,7 +164,7 @@ bool plan_routed_experts(const RoutedExpertsRequest &req, RoutedExpertsPlan &pla
                            "expert " + std::to_string(req.expert_ids[t]) + " (rank " + std::to_string(t) +
                                ") has no ready slot");
         }
-        plan.slot_index[t] = static_cast<uint32_t>(found);
+        plan.slot_index[t] = found;
     }
 
     if (!validate_buffer_slice(req.input_slice, hidden * 2ull, 16ull, "input", err) ||
@@ -176,11 +179,27 @@ bool plan_routed_experts(const RoutedExpertsRequest &req, RoutedExpertsPlan &pla
         return set_err(err, "overlap", "output overlaps the input or the scratch");
     }
     // A dispatch only checks its own buffers; the routed output and the scratch are written by
-    // other dispatches than the ones reading a slot, so keep them clear of every slot here.
-    for (uint32_t t = 0; t < top_k; ++t) {
-        const ReadyExpertSlot &slot = req.slots[plan.slot_index[t]];
+    // other dispatches than the ones reading a slot, so check basic bounds on unselected slots
+    // and keep scratch/output clear of every resident slot passed in req.slots.
+    for (size_t i = 0; i < req.slot_count; ++i) {
+        bool selected = false;
+        for (uint32_t t = 0; t < top_k; ++t) {
+            if (plan.slot_index[t] == i) {
+                selected = true;
+                break;
+            }
+        }
+        const ReadyExpertSlot &slot = req.slots[i];
         for (const ReadyProjection *p : {&slot.gate_up, &slot.down}) {
             const bool f11 = p->layout == WeightLayout::kF11K;
+            if (!selected) {
+                if (!validate_buffer_slice(p->weights_slice, 1ull, 1ull, "slots", err)) {
+                    return false;
+                }
+                if (f11 && !validate_buffer_slice(p->exceptions_slice, 1ull, 1ull, "slots", err)) {
+                    return false;
+                }
+            }
             for (const BufferSlice *mine : {&req.scratch_slice, &req.output_slice}) {
                 if (slices_overlap(*mine, p->weights_slice) || (f11 && slices_overlap(*mine, p->exceptions_slice))) {
                     return set_err(err, "overlap",
@@ -200,7 +219,7 @@ bool plan_routed_experts(const RoutedExpertsRequest &req, RoutedExpertsPlan &pla
         gu.route_rank = t;
         gu.expert_id = slot.expert_id;
         gu.physical_slot = slot.physical_slot;
-        gu.rows = shape.inter * 2;
+        gu.rows = static_cast<int32_t>(inter * 2ull);
         gu.k = shape.hidden;
         fill_weights(slot.gate_up, gu);
         gu.input = req.input_slice;

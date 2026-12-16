@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "core/f11_format.h"
@@ -602,6 +603,36 @@ void test_f11_k_bindings() {
                   !table.has_token(blk_bytes, tok_b2, err) && err.field == "f11_binding",
               "tbl_tok_wide_evict", err.format());
     }
+    {
+        // Staged unlocked-validation helpers preserve disjoint bindings and assign fresh tokens.
+        CHECK(table.bind(buf.data(), buf.size(), bind_a, err) &&
+                  table.bind(buf.data(), buf.size(), bind_b, err),
+              "tbl_staged_setup", err.format());
+        F11KBindingToken tok_a0 = kInvalidF11KBindingToken;
+        F11KBindingToken tok_b0 = kInvalidF11KBindingToken;
+        CHECK(table.match(ws_a, rows, k, base_a, len_a, err, &tok_a0) &&
+                  table.match(ws_b, rows, k, base_b, len_b, err, &tok_b0),
+              "tbl_staged_tokens", err.format());
+
+        table.erase_overlapping(bind_a);
+        CHECK(!table.has_token(0ull, tok_a0, err) && err.field == "f11_binding" &&
+                  table.has_token(blk_bytes, tok_b0, err) && table.size() == 1,
+              "tbl_erase_overlapping", err.format());
+
+        F11KBinding bad_shape = bind_a;
+        bad_shape.rows = 3;
+        CHECK(!table.insert_validated(bad_shape, err) && err.field == "shape" && table.size() == 1 &&
+                  table.has_token(blk_bytes, tok_b0, err),
+              "tbl_insert_bad_shape", err.format());
+
+        F11KBindingToken tok_a1 = kInvalidF11KBindingToken;
+        CHECK(table.insert_validated(bind_a, err) &&
+                  table.match(ws_a, rows, k, base_a, len_a, err, &tok_a1) &&
+                  tok_a1 != kInvalidF11KBindingToken && tok_a1 != tok_a0 &&
+                  table.has_token(0ull, tok_a1, err) && table.has_token(blk_bytes, tok_b0, err) &&
+                  table.size() == 2,
+              "tbl_insert_validated", err.format());
+    }
 }
 
 // Reports must stay valid JSON on failure, mark skipped comparisons, and name no local path.
@@ -798,6 +829,47 @@ void test_weighted_sum_ref() {
     CHECK(terms[0] == 0x3f80u && terms[1] == 0x4000u && terms[5] == 0x3fc0u && terms[6] == 0xbf00u &&
               terms[10] == 0x3f80u && terms[11] == 0x3f80u && terms[2] == 0xeeeeu && terms[7] == 0xeeeeu,
           "wsum_terms", "strided terms mismatch or a write between the strides");
+
+    // Zero strides pack inputs and terms back to back (stride = dim), matching WeightedSumView.
+    const uint16_t in_packed[] = {0x3f80u, 0x4000u, 0x4040u, 0xbf80u, 0x3f00u, 0x3f00u};
+    uint16_t terms_packed[6] = {};
+    uint16_t sum16_packed[2] = {};
+    float sum32_packed[2] = {};
+    weighted_sum_bf16_ref(in_packed, 0, 3, 2, w3, sum16_packed, sum32_packed, terms_packed, 0);
+    CHECK(memcmp(sum16_packed, sum16, sizeof(sum16)) == 0 && memcmp(sum32_packed, sum32, sizeof(sum32)) == 0 &&
+              terms_packed[0] == 0x3f80u && terms_packed[1] == 0x4000u && terms_packed[2] == 0x3fc0u &&
+              terms_packed[3] == 0xbf00u && terms_packed[4] == 0x3f80u && terms_packed[5] == 0x3f80u,
+          "wsum_zero_strides", "zero stride did not pack vectors with stride = dim");
+
+    // dim <= 0 or count == 0 is a safe no-op that leaves outputs untouched; negative zero terms keep
+    // -0.0 while +0.0 accumulators sum to +0.0; IEEE FP32 subnormal products stay exact on the host.
+    uint16_t noop_sum16[2] = {0xbeefu, 0xcafeu};
+    float noop_sum32[2] = {1.25f, -3.5f};
+    uint16_t noop_terms[4] = {0x1111u, 0x2222u, 0x3333u, 0x4444u};
+    weighted_sum_bf16_ref(nullptr, 0, 3, 0, w3, noop_sum16, noop_sum32, noop_terms, 0);
+    weighted_sum_bf16_ref(nullptr, 0, 3, -4, w3, noop_sum16, noop_sum32, noop_terms, 0);
+    weighted_sum_bf16_ref(nullptr, 0, 0, 2, w3, noop_sum16, noop_sum32, noop_terms, 0);
+    CHECK(noop_sum16[0] == 0xbeefu && noop_sum16[1] == 0xcafeu &&
+              noop_sum32[0] == 1.25f && noop_sum32[1] == -3.5f &&
+              noop_terms[0] == 0x1111u && noop_terms[1] == 0x2222u &&
+              noop_terms[2] == 0x3333u && noop_terms[3] == 0x4444u,
+          "wsum_ref_noop", "dim <= 0 or count == 0 wrote sentinel outputs");
+    const uint16_t neg0_in[] = {0x8000u, 0x3f80u, 0xbf80u};
+    const float neg0_w[] = {1.0f, -0.0f, 0.0f};
+    uint16_t neg0_terms[3] = {};
+    uint16_t neg0_sum16 = 0xffffu;
+    float neg0_sum32 = -1.0f;
+    weighted_sum_bf16_ref(neg0_in, 0, 3, 1, neg0_w, &neg0_sum16, &neg0_sum32, neg0_terms, 0);
+    CHECK(neg0_terms[0] == 0x8000u && neg0_terms[1] == 0x8000u && neg0_terms[2] == 0x8000u &&
+              f32_bits(neg0_sum32) == 0x00000000u && neg0_sum16 == 0x0000u,
+          "wsum_ref_neg_zero", "negative zero term or sum mismatch");
+    const uint16_t sub_in[] = {0x1c80u};
+    const float sub_w[] = {bf16_to_f32(0x2180u)};
+    uint16_t sub_term = 0, sub_sum16 = 0;
+    float sub_sum32 = 0.0f;
+    weighted_sum_bf16_ref(sub_in, 0, 1, 1, sub_w, &sub_sum16, &sub_sum32, &sub_term, 0);
+    CHECK(sub_term == 0x0008u && f32_bits(sub_sum32) == 0x00080000u && sub_sum16 == 0x0008u,
+          "wsum_ref_subnormal", "host reference did not preserve IEEE subnormal product");
 }
 
 void test_batch_views_and_ledger() {
@@ -837,6 +909,21 @@ void test_batch_views_and_ledger() {
     bad = sv;
     bad.mid_bf16 = BufferSlice{1, 65536, 16382, 8 * 1024};
     CHECK(!validate_swiglu_view(bad, err) && err.field == "overlap", "swiglu_batch_overlap", err.format());
+    SwiGluView bf16_large;
+    bf16_large.inter = 1;
+    bf16_large.count = 2;
+    bf16_large.mid_stride_elems = (UINT64_MAX / 4ull) + 1ull;
+    bf16_large.gate_up_bf16 = BufferSlice{2, 64, 0, 8};
+    bf16_large.mid_bf16 = BufferSlice{3, UINT64_MAX, 0, (bf16_large.mid_stride_elems + 1ull) * 2ull};
+    bf16_large.output_flags = kOutputBf16;
+    CHECK(validate_swiglu_view(bf16_large, err), "swiglu_unused_f32_overflow", err.format());
+    bf16_large.output_flags = kOutputF32;
+    bf16_large.mid_f32 = BufferSlice{3, UINT64_MAX, 0, UINT64_MAX};
+    CHECK(!validate_swiglu_view(bf16_large, err) && err.field == "inter", "swiglu_enabled_f32_overflow", err.format());
+    bf16_large.output_flags = kOutputAuxF32;
+    bf16_large.silu_f32 = BufferSlice{3, UINT64_MAX, 0, UINT64_MAX};
+    CHECK(!validate_swiglu_view(bf16_large, err) && err.field == "inter", "swiglu_enabled_silu_overflow",
+          err.format());
 
     WeightedSumView wv;
     wv.dim = 2048;
@@ -892,6 +979,19 @@ void test_batch_views_and_ledger() {
     wb.output_flags = kOutputF32;
     wb.sum_f32 = BufferSlice{3, 65536, 2, 8192};
     CHECK(!validate_weighted_sum_view(wb, err) && err.field == "sum_f32", "wsum_view_f32_align", err.format());
+    wb = wv;
+    wb.output_flags = kOutputBf16;
+    wb.terms_stride_elems = 1;
+    CHECK(validate_weighted_sum_view(wb, err), "wsum_unused_terms_stride_small", err.format());
+    wb.terms_stride_elems = UINT64_MAX;
+    CHECK(validate_weighted_sum_view(wb, err), "wsum_unused_terms_stride_ov", err.format());
+    wb.output_flags = kOutputBf16 | kOutputTerms;
+    wb.terms_bf16 = BufferSlice{3, 65536, 0, 65536};
+    wb.terms_stride_elems = 1;
+    CHECK(!validate_weighted_sum_view(wb, err) && err.field == "terms_stride", "wsum_enabled_terms_stride_small",
+          err.format());
+    wb.terms_stride_elems = UINT64_MAX;
+    CHECK(!validate_weighted_sum_view(wb, err) && err.field == "dim", "wsum_enabled_terms_stride_ov", err.format());
 
     // Submissions in flight: writers exclude everyone on their range, readers share.
     InFlightLedger ledger;
@@ -980,6 +1080,8 @@ void test_routed_plan() {
     req.output_slice = BufferSlice{400, 1 << 20, 0, 4096};
 
     RoutedExpertsPlan plan;
+    static_assert(std::is_same_v<std::remove_extent_t<decltype(plan.slot_index)>, size_t>,
+                  "slot_index element type must be size_t");
     CHECK(plan_routed_experts(req, plan, err), "routed_plan_ok", err.format());
     CHECK(plan.dispatches == 18, "routed_plan_dispatches", "expected 8 + 1 + 8 + 1 dispatches");
     const uint32_t want_slot[8] = {2, 3, 0, 4, 7, 1, 9, 5};
@@ -1083,21 +1185,23 @@ void test_routed_plan() {
     r = req;
     r.shape.hidden = 1000;
     refused("routed_reject_shape", r, "shape");
-    // gate_up has 2 * inter rows: the first inter whose double leaves int32 is refused before
-    // anything multiplies it, and the largest one below it still gets a layout.
-    r = req;
-    r.shape.inter = 1 << 30;
-    refused("routed_reject_inter_doubling", r, "shape");
+    for (int32_t bad_inter : {1073741824, 2147483136, 268435456}) {
+        RoutedShape s = shape;
+        s.inter = bad_inter;
+        CHECK(!routed_scratch_layout(s, kRoutedTraceNone, lay, err) && err.field == "shape",
+              "routed_layout_inter_overflow", err.format());
+        r = req;
+        r.shape = s;
+        refused("routed_reject_inter_overflow", r, "shape");
+    }
     {
-        RoutedShape wide = req.shape;
-        RoutedScratchLayout wide_lay;
-        wide.inter = (1 << 30) - 512;
-        CHECK(routed_scratch_layout(wide, 0, wide_lay, err) &&
-                  wide_lay.gate_up_bf16_stride == (static_cast<uint64_t>(wide.inter) * 4ull),
-              "routed_layout_widest_inter", err.format());
-        wide.inter = 1 << 30;
-        CHECK(!routed_scratch_layout(wide, 0, wide_lay, err) && err.field == "shape", "routed_layout_inter_doubling",
-              err.format());
+        RoutedShape s = shape;
+        s.hidden = 536870912;
+        CHECK(!routed_scratch_layout(s, kRoutedTraceNone, lay, err) && err.field == "shape",
+              "routed_layout_hidden_overflow", err.format());
+        r = req;
+        r.shape = s;
+        refused("routed_reject_hidden_overflow", r, "shape");
     }
     r = req;
     r.scratch_slice.length_bytes = 57344 - 2;
@@ -1134,12 +1238,51 @@ void test_routed_plan() {
         plan_routed_experts(r, p, e);
         CHECK(e.message.find("rank 3 (expert 0) down") != std::string::npos, "routed_reject_names_dispatch", e.format());
     }
-    // A slot nobody routes is not looked at.
+    // A slot nobody routes is not looked at for projection metadata, but its slice bounds must
+    // still be valid and its weight and exception ranges are protected against scratch/output overlap.
     r = req;
     std::vector<ReadyExpertSlot> unused_bad = slots;
-    unused_bad[8].gate_up.weights_slice.length_bytes = 16;  // expert 42
+    unused_bad[8].gate_up.weights_slice.length_bytes = 16;  // expert 42, valid in-bounds slice
     r.slots = unused_bad.data();
     CHECK(plan_routed_experts(r, plan2, err), "routed_unused_slot_ignored", err.format());
+    unused_bad = slots;
+    unused_bad[8].gate_up.weights_slice.buffer_id = kInvalidBufferId;
+    r.slots = unused_bad.data();
+    refused("routed_reject_unselected_bad_buf", r, "slots");
+    unused_bad = slots;
+    unused_bad[8].down.weights_slice.length_bytes = 0;
+    r.slots = unused_bad.data();
+    refused("routed_reject_unselected_zero_len", r, "slots");
+    unused_bad = slots;
+    unused_bad[8].gate_up.weights_slice.offset_bytes = w_buf_bytes - 8ull;
+    unused_bad[8].gate_up.weights_slice.length_bytes = 16ull;
+    r.slots = unused_bad.data();
+    refused("routed_reject_unselected_oob", r, "slots");
+    unused_bad = slots;
+    unused_bad[8].down.exceptions_slice.length_bytes = 0;
+    r.slots = unused_bad.data();
+    refused("routed_reject_unselected_zero_exc", r, "slots");
+    r = req;
+    r.output_slice = slots[8].gate_up.weights_slice;  // expert 42, unselected
+    r.output_slice.length_bytes = 4096;
+    refused("routed_reject_output_in_unselected_slot", r, "overlap");
+    r = req;
+    r.scratch_slice = slots[6].down.weights_slice;  // expert 99, unselected
+    r.scratch_slice.length_bytes = 57344;
+    refused("routed_reject_scratch_in_unselected_slot", r, "overlap");
+    {
+        std::vector<ReadyExpertSlot> indep_exc = slots;
+        indep_exc[8].gate_up.exceptions_slice = BufferSlice{250, 1ull << 20, 4096, 65536};
+        r = req;
+        r.slots = indep_exc.data();
+        CHECK(plan_routed_experts(r, plan2, err), "routed_unselected_indep_exc_ok", err.format());
+        r.scratch_slice = BufferSlice{250, 1ull << 20, 4096, 57344};
+        refused("routed_reject_scratch_in_unselected_exc", r, "overlap");
+        r = req;
+        r.slots = indep_exc.data();
+        r.output_slice = BufferSlice{250, 1ull << 20, 8192, 4096};
+        refused("routed_reject_output_in_unselected_exc", r, "overlap");
+    }
 
     // Fewer routes than eight, and BF16 slots.
     r = req;
@@ -1714,18 +1857,12 @@ void test_sublayer_plan() {
     MoeSublayerShape bad_shape = shape;
     bad_shape.shared_inter = 500;
     CHECK(!moe_sublayer_layout(bad_shape, 0, lay, err) && err.field == "shape", "sublayer_layout_shared_inter", err.format());
-    // The merged gate/up matrix has 2 * shared_inter rows; the same bound holds for routed.inter.
-    bad_shape = shape;
-    bad_shape.shared_inter = 1 << 30;
-    CHECK(!moe_sublayer_layout(bad_shape, 0, lay, err) && err.field == "shape", "sublayer_layout_shared_inter_doubling",
-          err.format());
-    bad_shape = shape;
-    bad_shape.routed.inter = 1 << 30;
-    CHECK(!moe_sublayer_layout(bad_shape, 0, lay, err) && err.field == "shape", "sublayer_layout_inter_doubling",
-          err.format());
-    bad_shape = shape;
-    bad_shape.shared_inter = (1 << 30) - 512;
-    CHECK(moe_sublayer_layout(bad_shape, 0, lay, err), "sublayer_layout_widest_shared_inter", err.format());
+    for (int32_t bad_shared : {1073741824, 268435456}) {
+        bad_shape = shape;
+        bad_shape.shared_inter = bad_shared;
+        CHECK(!moe_sublayer_layout(bad_shape, 0, lay, err) && err.field == "shape",
+              "sublayer_layout_shared_overflow", err.format());
+    }
     bad_shape = shape;
     bad_shape.routed.num_experts = 250;
     CHECK(!moe_sublayer_layout(bad_shape, 0, lay, err) && err.field == "num_experts", "sublayer_layout_experts", err.format());
@@ -1947,6 +2084,43 @@ void test_sublayer_plan() {
     r = req;
     r.scratch_slice = BufferSlice{600, 1ull << 30, 9 * slot_bytes + 4096, 69136};  // expert 254's slot, routed
     refused("sublayer_reject_scratch_in_slot", r, "overlap");
+    r = req;
+    r.output_slice = BufferSlice{600, 1ull << 30, 8 * slot_bytes + 128, 4096};  // expert 42's slot, unselected
+    refused("sublayer_reject_output_in_unselected_slot", r, "overlap");
+    // Staged non-routed requests omit slots cleanly or check/protect any passed resident slots.
+    r = req;
+    r.parts = kMoePartShared;
+    r.output_slice = BufferSlice{};
+    r.slots = nullptr;
+    r.slot_count = 0;
+    CHECK(plan_moe_sublayer(r, plan, err), "sublayer_shared_only_no_slots", err.format());
+    r.slot_count = 1;
+    refused("sublayer_shared_only_null_slots", r, "slots");
+    {
+        std::vector<ReadyExpertSlot> bad_unselected = slots;
+        bad_unselected[8].down.weights_slice.length_bytes = 0;
+        r = req;
+        r.parts = kMoePartShared;
+        r.output_slice = BufferSlice{};
+        r.slots = bad_unselected.data();
+        r.slot_count = bad_unselected.size();
+        refused("sublayer_shared_only_bad_slot_slice", r, "slots");
+    }
+    r = req;
+    r.parts = kMoePartShared;
+    r.output_slice = BufferSlice{};
+    r.scratch_slice = BufferSlice{600, 1ull << 30, 8 * slot_bytes + 4096, 69136};  // overlaps unselected expert 42
+    refused("sublayer_shared_only_scratch_in_unselected_slot", r, "overlap");
+    {
+        std::vector<ReadyExpertSlot> f11_exc_slots = slots;
+        f11_exc_slots[8].gate_up.layout = WeightLayout::kF11K;
+        f11_exc_slots[8].gate_up.exceptions_slice = BufferSlice{650, 1ull << 20, 4096, 65536};
+        r = req;
+        r.slots = f11_exc_slots.data();
+        r.slot_count = f11_exc_slots.size();
+        r.output_slice = BufferSlice{650, 1ull << 20, 8192, 4096};
+        refused("sublayer_reject_output_in_unselected_exc", r, "overlap");
+    }
     r = req;
     r.input_slice = BufferSlice{400, 1 << 20, 65536 + 65040, 4096};
     refused("sublayer_reject_scratch_over_input", r, "overlap");

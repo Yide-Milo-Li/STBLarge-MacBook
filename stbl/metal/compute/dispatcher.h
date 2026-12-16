@@ -89,6 +89,9 @@ struct CombineBuffers {
 // those bytes is the caller's to avoid.
 // A batch belongs to the Dispatcher that opened it and must not outlive it; another Dispatcher
 // refuses encode, commit and wait calls on it. Destroying a committed batch waits for it.
+// A single CommandBatch instance is not thread-safe: callers must not invoke begin_batch,
+// encode_*, commit, wait, dispatches, in_flight, move, or destroy on the same CommandBatch
+// concurrently.
 class CommandBatch {
 public:
     CommandBatch();
@@ -109,6 +112,16 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Thread safety: Dispatcher serializes submission numbering, its in-flight ledger, and F11
+// binding table mutations internally (the lock is never held across GPU waits or full F11 block
+// scans), so concurrent calls on one Dispatcher using distinct CommandBatch instances and
+// non-conflicting buffer ranges are synchronized. Caller responsibilities:
+//   - Serialize DeviceBuffer moves, destruction, and reallocation (alloc_shared into the same
+//     object) against every concurrent Dispatcher call referencing that DeviceBuffer.
+//   - Synchronize host CPU reads/writes on DeviceBuffer::contents() against in-flight GPU work
+//     and bind_f11_k_block().
+//   - When rewriting a packed F11 weight block in place, do not submit commands relying on the
+//     old binding until bind_f11_k_block() succeeds for the new bytes.
 class Dispatcher {
 public:
     ~Dispatcher();

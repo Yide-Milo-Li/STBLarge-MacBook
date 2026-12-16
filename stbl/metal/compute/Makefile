@@ -25,9 +25,12 @@ SLOTS ?= 128
 SAMPLES ?= 40
 BENCH_SRC := ../../../metal/bench/phase2_bench.mm
 JSON ?=
-REPO_REV := $(shell git rev-parse --verify HEAD 2>/dev/null || echo unknown)
-
 quote = '$(subst ','"'"',$(1))'
+REPO_REV := $(shell git rev-parse --verify HEAD 2>/dev/null || echo unknown)
+REV_NEEDED := $(if $(MAKECMDGOALS),$(filter-out clean,$(MAKECMDGOALS)),all)
+REV_FORCE_IF_STALE = $(if $(REV_NEEDED),$(if $(wildcard $(1)),$(shell [ "$$(cat $(call quote,$(1).rev) 2>/dev/null || true)" = $(call quote,$(REPO_REV)) ] || echo force_repo_rev)))
+WRITE_REPO_REV = @printf '%s\n' $(call quote,$(REPO_REV)) > "$@.rev.tmp" && mv -f "$@.rev.tmp" "$@.rev"
+
 CKPT_CLEAN = $(shell printf '%s' $(call quote,$(CKPT)) | sed 's:/*$$::')
 F11_DIR ?= $(CKPT_CLEAN).f11
 F11RES_DIR ?= $(CKPT_CLEAN).f11res
@@ -40,7 +43,7 @@ METAL_HDRS := $(COMMON_HDRS) $(QWEN4_METAL_DIR)/expert_single.h
 SUBLAYER_HOST_SRCS := $(QWEN4_METAL_DIR)/route_select.cpp $(QWEN4_METAL_DIR)/moe_sublayer_plan.cpp $(QWEN4_METAL_DIR)/resident_stage.cpp
 HOST_SRCS := validate.cpp reference.cpp $(QWEN4_METAL_DIR)/routed_plan.cpp $(SUBLAYER_HOST_SRCS) $(WEIGHTS_DIR)/store.cpp $(WEIGHTS_DIR)/catalog.cpp $(STBL_DIR)/safetensors.cpp
 
-.PHONY: all test-host test-sanitize test-metal test-routed test-sublayer test-real test-real-negative stage-scan bench clean
+.PHONY: all test-host test-sanitize test-metal test-routed test-sublayer test-real test-real-negative stage-scan bench clean force_repo_rev
 
 all: $(BUILD_DIR)/test_host $(BUILD_DIR)/test_metal $(BUILD_DIR)/test_routed $(BUILD_DIR)/test_sublayer $(BUILD_DIR)/test_real $(BUILD_DIR)/stage_scan $(BUILD_DIR)/phase2_bench
 
@@ -53,6 +56,8 @@ $(BUILD_DIR)/san:
 $(BUILD_DIR)/runs:
 	@mkdir -p "$(BUILD_DIR)/runs"
 
+force_repo_rev:
+
 # Pure C++17 host tests (independent of Metal and Foundation).
 $(BUILD_DIR)/test_host: $(TEST_DIR)/test_host.cpp $(HOST_SRCS) $(COMMON_HDRS) | $(BUILD_DIR)
 	$(CXX) $(REF_CXXFLAGS) "$(TEST_DIR)/test_host.cpp" $(HOST_SRCS) -o "$@"
@@ -63,44 +68,50 @@ $(BUILD_DIR)/san/test_host: $(TEST_DIR)/test_host.cpp $(HOST_SRCS) $(COMMON_HDRS
 $(BUILD_DIR)/dispatcher.o: dispatcher.mm dispatcher.h types.h validate.h $(STBL_DIR)/core/f11_format.h | $(BUILD_DIR)
 	$(CXX) $(OBJCXX_FLAGS) -c dispatcher.mm -o "$@"
 
-$(BUILD_DIR)/test_metal: $(TEST_DIR)/test_metal.cpp $(BUILD_DIR)/dispatcher.o validate.cpp reference.cpp $(QWEN4_METAL_DIR)/expert_single.cpp $(WEIGHTS_DIR)/store.cpp $(WEIGHTS_DIR)/catalog.cpp $(STBL_DIR)/safetensors.cpp $(METAL_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/test_metal: $(TEST_DIR)/test_metal.cpp $(BUILD_DIR)/dispatcher.o validate.cpp reference.cpp $(QWEN4_METAL_DIR)/expert_single.cpp $(WEIGHTS_DIR)/store.cpp $(WEIGHTS_DIR)/catalog.cpp $(STBL_DIR)/safetensors.cpp $(METAL_HDRS) $(call REV_FORCE_IF_STALE,$(BUILD_DIR)/test_metal) | $(BUILD_DIR)
 	$(CXX) $(REF_CXXFLAGS) -DSTBL_REPO_REVISION='"$(REPO_REV)"' \
 		"$(TEST_DIR)/test_metal.cpp" "$(BUILD_DIR)/dispatcher.o" validate.cpp reference.cpp \
 		"$(QWEN4_METAL_DIR)/expert_single.cpp" "$(WEIGHTS_DIR)/store.cpp" "$(WEIGHTS_DIR)/catalog.cpp" \
 		"$(STBL_DIR)/safetensors.cpp" -framework Foundation -framework Metal -o "$@"
+	$(WRITE_REPO_REV)
 
 # The routed composition needs no weight store: its experts are synthetic.
 ROUTED_SRCS := validate.cpp reference.cpp $(QWEN4_METAL_DIR)/routed_plan.cpp $(QWEN4_METAL_DIR)/routed_experts.cpp \
 	$(WEIGHTS_DIR)/store.cpp $(WEIGHTS_DIR)/catalog.cpp $(STBL_DIR)/safetensors.cpp
 
-$(BUILD_DIR)/test_routed: $(TEST_DIR)/test_routed.cpp $(TEST_DIR)/device_experts.h $(BUILD_DIR)/dispatcher.o $(ROUTED_SRCS) $(METAL_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/test_routed: $(TEST_DIR)/test_routed.cpp $(TEST_DIR)/device_experts.h $(BUILD_DIR)/dispatcher.o $(ROUTED_SRCS) $(METAL_HDRS) $(call REV_FORCE_IF_STALE,$(BUILD_DIR)/test_routed) | $(BUILD_DIR)
 	$(CXX) $(REF_CXXFLAGS) -DSTBL_REPO_REVISION='"$(REPO_REV)"' \
 		"$(TEST_DIR)/test_routed.cpp" "$(BUILD_DIR)/dispatcher.o" $(ROUTED_SRCS) \
 		-framework Foundation -framework Metal -o "$@"
+	$(WRITE_REPO_REV)
 
 # The sublayer adds the router, the shared expert and the combine to the routed composition.
 SUBLAYER_SRCS := $(ROUTED_SRCS) $(SUBLAYER_HOST_SRCS) $(QWEN4_METAL_DIR)/moe_sublayer.cpp
 
-$(BUILD_DIR)/test_sublayer: $(TEST_DIR)/test_sublayer.cpp $(TEST_DIR)/device_experts.h $(TEST_DIR)/sublayer_compare.h $(BUILD_DIR)/dispatcher.o $(SUBLAYER_SRCS) $(METAL_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/test_sublayer: $(TEST_DIR)/test_sublayer.cpp $(TEST_DIR)/device_experts.h $(TEST_DIR)/sublayer_compare.h $(BUILD_DIR)/dispatcher.o $(SUBLAYER_SRCS) $(METAL_HDRS) $(call REV_FORCE_IF_STALE,$(BUILD_DIR)/test_sublayer) | $(BUILD_DIR)
 	$(CXX) $(REF_CXXFLAGS) -DSTBL_REPO_REVISION='"$(REPO_REV)"' \
 		"$(TEST_DIR)/test_sublayer.cpp" "$(BUILD_DIR)/dispatcher.o" $(SUBLAYER_SRCS) \
 		-framework Foundation -framework Metal -o "$@"
+	$(WRITE_REPO_REV)
 
-$(BUILD_DIR)/test_real: $(TEST_DIR)/test_real.cpp $(TEST_DIR)/real_sublayer.h $(TEST_DIR)/sublayer_compare.h $(BUILD_DIR)/dispatcher.o $(SUBLAYER_SRCS) $(QWEN4_METAL_DIR)/expert_single.cpp $(METAL_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/test_real: $(TEST_DIR)/test_real.cpp $(TEST_DIR)/real_sublayer.h $(TEST_DIR)/sublayer_compare.h $(BUILD_DIR)/dispatcher.o $(SUBLAYER_SRCS) $(QWEN4_METAL_DIR)/expert_single.cpp $(METAL_HDRS) $(call REV_FORCE_IF_STALE,$(BUILD_DIR)/test_real) | $(BUILD_DIR)
 	$(CXX) $(REF_CXXFLAGS) -DSTBL_REPO_REVISION='"$(REPO_REV)"' \
 		"$(TEST_DIR)/test_real.cpp" "$(BUILD_DIR)/dispatcher.o" $(SUBLAYER_SRCS) \
 		"$(QWEN4_METAL_DIR)/expert_single.cpp" -framework Foundation -framework Metal -o "$@"
+	$(WRITE_REPO_REV)
 
 # Host tool: reads index data and row records only, no Metal.
-$(BUILD_DIR)/stage_scan: $(TEST_DIR)/stage_scan.cpp $(HOST_SRCS) $(COMMON_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/stage_scan: $(TEST_DIR)/stage_scan.cpp $(HOST_SRCS) $(COMMON_HDRS) $(call REV_FORCE_IF_STALE,$(BUILD_DIR)/stage_scan) | $(BUILD_DIR)
 	$(CXX) $(REF_CXXFLAGS) -DSTBL_REPO_REVISION='"$(REPO_REV)"' "$(TEST_DIR)/stage_scan.cpp" $(HOST_SRCS) -o "$@"
+	$(WRITE_REPO_REV)
 
 # The benchmark is Objective-C++ by name only: all Metal use goes through dispatcher.o.
-$(BUILD_DIR)/phase2_bench: $(BENCH_SRC) $(BUILD_DIR)/dispatcher.o validate.cpp reference.cpp $(QWEN4_METAL_DIR)/expert_single.cpp $(WEIGHTS_DIR)/store.cpp $(WEIGHTS_DIR)/catalog.cpp $(STBL_DIR)/safetensors.cpp $(METAL_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/phase2_bench: $(BENCH_SRC) $(BUILD_DIR)/dispatcher.o validate.cpp reference.cpp $(QWEN4_METAL_DIR)/expert_single.cpp $(WEIGHTS_DIR)/store.cpp $(WEIGHTS_DIR)/catalog.cpp $(STBL_DIR)/safetensors.cpp $(METAL_HDRS) $(call REV_FORCE_IF_STALE,$(BUILD_DIR)/phase2_bench) | $(BUILD_DIR)
 	$(CXX) $(REF_CXXFLAGS) -I"$(TEST_DIR)" -DSTBL_REPO_REVISION='"$(REPO_REV)"' \
 		"$(BENCH_SRC)" "$(BUILD_DIR)/dispatcher.o" validate.cpp reference.cpp \
 		"$(QWEN4_METAL_DIR)/expert_single.cpp" "$(WEIGHTS_DIR)/store.cpp" "$(WEIGHTS_DIR)/catalog.cpp" \
 		"$(STBL_DIR)/safetensors.cpp" -framework Foundation -framework Metal -o "$@"
+	$(WRITE_REPO_REV)
 
 test-host: $(BUILD_DIR)/test_host
 	"$(BUILD_DIR)/test_host"

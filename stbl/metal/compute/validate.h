@@ -51,7 +51,8 @@ struct SliceUse {
 // The buffer ranges of the submissions that were committed and have not completed. Two
 // submissions in flight run in no defined order, so neither may write a range the other reads
 // or writes; admit() refuses the second one. Reads of the same range (weights, a shared input)
-// are free. Not synchronized: one thread commits and waits.
+// are free. Not synchronized: callers serialize access (Dispatcher guards its ledger with an
+// internal mutex).
 class InFlightLedger {
 public:
     // False with field "in_flight" when `uses` conflicts with an admitted submission. Leaves the
@@ -93,6 +94,13 @@ class F11KBindingTable {
 public:
     // Drops any binding overlapping the block first, so a failed bind leaves none behind.
     bool bind(const uint8_t *buffer, uint64_t buffer_bytes, const F11KBinding &binding, ComputeError &err);
+
+    // Drops any binding overlapping `binding`.
+    void erase_overlapping(const F11KBinding &binding);
+
+    // Records a binding already checked with validate_f11_k_block on the same buffer bytes,
+    // dropping any overlapping entries first.
+    bool insert_validated(const F11KBinding &binding, ComputeError &err);
 
     bool match(const BufferSlice &weights,
                int32_t rows,
