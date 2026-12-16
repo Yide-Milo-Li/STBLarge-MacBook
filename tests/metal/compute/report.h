@@ -130,6 +130,7 @@ struct RunHeader {
     std::string mode;  // left out of the report when empty
     uint64_t seed = 0;
     std::string repo_revision;
+    std::string part;  // full checkpoint runs only
 };
 
 // The opening fields of a report, shared by a full report and a failure report. Ends after a
@@ -144,6 +145,7 @@ inline std::string header_json(const RunHeader &h, bool passed) {
     js += "  \"status\": " + json_escape(passed ? "passed" : "failed") + ",\n";
     js += std::string("  \"passed\": ") + (passed ? "true" : "false") + ",\n";
     if (!h.mode.empty()) js += "  \"mode\": " + json_escape(h.mode) + ",\n";
+    if (!h.part.empty()) js += "  \"part\": " + json_escape(h.part) + ",\n";
     js += "  \"seed\": " + std::to_string(h.seed) + ",\n";
     js += "  \"repo_revision\": " + json_escape(h.repo_revision) + ",\n";
     return js;
@@ -156,6 +158,7 @@ inline std::string failure_report_json(const RunHeader &h,
                                        const std::string &field,
                                        const std::string &message) {
     std::string js = header_json(h, /*passed=*/false);
+    if (h.mode == "full") js += "  \"gate_closed\": false,\n";
     js += "  \"error\": {\"stage\": " + json_escape(stage) + ", \"field\": " + json_escape(field) +
           ", \"message\": " + json_escape(message) + "}\n";
     js += "}\n";

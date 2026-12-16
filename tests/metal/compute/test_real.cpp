@@ -405,7 +405,7 @@ struct SmokeSlot {
     fixtures::SweepSlotCost sweep;
 };
 
-struct SmokeSublayer {
+struct SublayerRun {
     uint32_t layer = 0;
     uint32_t input = 0;
     uint64_t input_seed = 0;
@@ -434,7 +434,7 @@ void write_smoke_slot_json(std::ostringstream &js, const SmokeSlot &s) {
        << "}}";
 }
 
-void write_smoke_sublayer_json(std::ostringstream &js, const SmokeSublayer &s) {
+void write_sublayer_json(std::ostringstream &js, const SublayerRun &s) {
     const fixtures::RealSublayerResult &r = s.result;
     const bool host = r.ran_host_reference;
     js << "    {\"group\": \"main\", \"layer\": " << s.layer << ", \"input\": " << s.input << ", \"input_seed\": "
@@ -572,11 +572,11 @@ int run_smoke(const ModeRun &run) {
         }
     }
 
-    std::vector<SmokeSublayer> sublayers;
+    std::vector<SublayerRun> sublayers;
     size_t sublayers_failed = 0;
     for (const uint32_t layer : fx::kSmokeMainLayers) {
         for (uint32_t n = 0; n < kSublayerInputs; ++n) {
-            SmokeSublayer s;
+            SublayerRun s;
             s.layer = layer;
             s.input = n;
             s.input_seed = fx::sublayer_input_seed(run.seed, layer, n);
@@ -664,7 +664,7 @@ int run_smoke(const ModeRun &run) {
     js << "  ],\n";
     js << "  \"sublayers\": [\n";
     for (size_t i = 0; i < sublayers.size(); ++i) {
-        write_smoke_sublayer_json(js, sublayers[i]);
+        write_sublayer_json(js, sublayers[i]);
         js << (i + 1 < sublayers.size() ? "," : "") << "\n";
     }
     js << "  ],\n";
@@ -695,6 +695,199 @@ int run_smoke(const ModeRun &run) {
     return 1;
 }
 
+struct FullRun {
+    fixtures::CoverageSummary coverage;
+    std::string coverage_error;
+    fixtures::FullFailures failures;
+    std::vector<fixtures::FullLayer> layers;
+    std::vector<SublayerRun> sublayers;
+    fixtures::CostStat load, host, device;
+    uint64_t buffer_bytes = 0;
+    uint64_t dispatches = 0;
+};
+
+void write_sweep_totals(std::ostringstream &js, const fixtures::SweepTotals &t) {
+    js << "\"slots\": " << t.slots << ", \"projections\": " << t.host_comparisons
+       << ", \"output_comparisons\": " << t.output_comparisons
+       << ", \"packed_bytes\": " << t.packed_bytes << ", \"exception_bytes\": " << t.exception_bytes
+       << ", \"highest_exception_rate\": [" << json_f64_sci(t.highest_rate[0]) << ", " << json_f64_sci(t.highest_rate[1])
+       << "], \"f32_diffs\": " << t.f32_diffs << ", \"bf16_diffs\": " << t.bf16_diffs << ", \"nonfinite\": " << t.nonfinite
+       << ", \"path_words\": [";
+    for (size_t i = 0; i < fixtures::kSweepPaths; ++i) {
+        const auto path = static_cast<fixtures::SweepPath>(i);
+        for (int p = 0; p < 2; ++p) {
+            const auto &v = t.paths[i][p];
+            js << (i || p ? ", " : "") << "{\"path\": " << json_escape(fixtures::sweep_path_name(path))
+               << ", \"projection\": " << p << ", \"variant\": " << json_escape(f11_gemv_variant_name(fixtures::sweep_path_variant(path, p)))
+               << ", \"checks\": " << v.checks << ", \"groups\": " << v.groups << ", \"max_words\": " << v.max_words
+               << ", \"exception_words\": " << v.exception_words
+               << ", \"predicted_direct\": " << v.predicted_direct << ", \"gpu_direct\": " << v.gpu_direct
+               << ", \"mismatches\": " << v.mismatches << "}";
+        }
+    }
+    js << "]";
+}
+
+void write_full_results(std::ostringstream &js, const FullRun &r, bool closed) {
+    namespace fx = fixtures;
+    fx::SweepTotals totals;
+    uint64_t unique_slots = 0, sublayer_layers = 0, failed = 0;
+    uint32_t silu_max = 0, sig_max = 0, rounds_apart = 0;
+    for (const auto &s : r.sublayers) {
+        silu_max = std::max(silu_max, s.result.exp_vs_host.silu_max_ulp);
+        sig_max = std::max(sig_max, s.result.exp_vs_host.sig_ulp);
+        rounds_apart += s.result.exp_vs_host.sig_rounds_apart;
+    }
+    std::set<uint32_t> ids;
+    for (const auto &row : r.layers) {
+        totals.add(row.projections);
+        unique_slots += row.experts.size();
+        ids.insert(row.experts.begin(), row.experts.end());
+        sublayer_layers += !row.inputs.empty();
+        failed += row.failed;
+    }
+    js << "  \"gate_closed\": " << (closed ? "true" : "false") << ",\n"
+       << "  \"coverage\": {\"closed\": " << (r.coverage.closed ? "true" : "false")
+       << ", \"error\": " << (r.coverage_error.empty() ? "null" : json_escape(r.coverage_error)) << ",\n";
+    for (size_t i = 0; i < fx::kSweepPaths; ++i) {
+        const auto &s = r.coverage.paths[i];
+        js << "    " << json_escape(fx::sweep_path_name(static_cast<fx::SweepPath>(i)))
+           << ": {\"main_comparisons\": " << s.main_comparisons << ", \"mtp_comparisons\": " << s.mtp_comparisons
+           << ", \"repeated\": " << s.repeated << ", \"unexpected\": " << s.unexpected
+           << ", \"packed_bytes\": " << s.packed_bytes << ", \"exception_bytes\": " << s.exception_bytes << "},\n";
+    }
+    js << "    \"host_comparisons\": " << totals.host_comparisons << ", \"dispatches\": " << r.dispatches
+       << ", \"sublayer_layers\": " << sublayer_layers << ", \"sublayers\": " << r.sublayers.size()
+       << ", \"sublayers_failed\": " << failed << ", \"unique_routed_slots\": " << unique_slots
+       << ", \"unique_expert_ids\": " << ids.size()
+       << ", \"silu_max_ulp_vs_host\": " << json_count(!r.sublayers.empty(), silu_max)
+       << ", \"sig_max_ulp_vs_host\": " << json_count(!r.sublayers.empty(), sig_max)
+       << ", \"sig_rounds_apart\": " << json_count(!r.sublayers.empty(), rounds_apart) << ",\n    ";
+    write_sweep_totals(js, totals);
+    js << "},\n  \"sweep_buffer_bytes\": " << r.buffer_bytes << ",\n  \"cost_per_slot_ms\": ";
+    if (!r.load.n) js << "null";
+    else js << "{\"load\": " << cost_json(r.load) << ", \"host_reference\": " << cost_json(r.host)
+            << ", \"device\": " << cost_json(r.device) << "}";
+    js << ",\n  \"layers\": [";
+    for (size_t i = 0; i < r.layers.size(); ++i) {
+        const auto &row = r.layers[i];
+        js << (i ? ",\n" : "\n") << "    {\"group\": " << json_escape(expert_group_name(row.group))
+           << ", \"layer\": " << row.layer << ", \"sublayers\": " << row.inputs.size()
+           << ", \"sublayers_failed\": " << row.failed << ", \"unique_experts\": " << row.experts.size() << ", ";
+        write_sweep_totals(js, row.projections);
+        js << "}";
+    }
+    js << "\n  ],\n  \"sublayers\": [";
+    for (size_t i = 0; i < r.sublayers.size(); ++i) {
+        js << (i ? ",\n" : "\n");
+        write_sublayer_json(js, r.sublayers[i]);
+    }
+    js << "\n  ],\n  \"failure_count\": " << r.failures.count << ",\n  \"failures\": [";
+    for (size_t i = 0; i < r.failures.first.size(); ++i) {
+        const auto &f = r.failures.first[i];
+        const auto &d = f.difference;
+        js << (i ? ",\n" : "\n") << "    {\"group\": " << json_escape(expert_group_name(f.target.group))
+           << ", \"layer\": " << f.target.layer << ", \"input\": " << (f.input < 0 ? "null" : std::to_string(f.input))
+           << ", \"expert\": " << (f.input < 0 || d.ranked ? std::to_string(f.target.expert) : "null")
+           << ", \"rank\": " << (d.ranked ? std::to_string(d.rank) : "null")
+           << ", \"projection\": " << (f.projection < 0 ? "null" : std::to_string(f.projection))
+           << ", \"comparison\": " << json_escape(f.comparison) << ", \"stage\": " << json_escape(d.stage)
+           << ", \"element\": " << (d.located ? std::to_string(d.element) : "null")
+           << ", \"expected_bits\": " << (d.located ? json_escape(hex8_str(d.expected_bits)) : "null")
+           << ", \"actual_bits\": " << (d.located ? json_escape(hex8_str(d.actual_bits)) : "null")
+           << ", \"message\": " << json_escape(d.text) << "}";
+    }
+    js << "\n  ]\n}\n";
+}
+
+int run_full(const ModeRun &run) {
+    namespace fx = fixtures;
+    const auto &es = run.store.catalog().expert_store;
+    const auto want = fx::qwen4_pinned_coverage();
+    const auto &part = run.header.part;
+    FullRun r;
+    for (const auto &layer : es.layers) r.layers.emplace_back(layer.group, layer.group_layer);
+    ComputeError err;
+    if (part != "sublayers") {
+        fx::SweepBuffers buffers;
+        if (!fx::alloc_sweep_buffers(run.disp, buffers, err)) {
+            return run.fail_run("alloc_sweep_buffers", err.field, err.format(), 1);
+        }
+        const auto ids = buffers.ids();
+        r.buffer_bytes = buffers.allocated_bytes;
+        fx::CoverageLedger ledger;
+        for (const auto &target : fx::enumerate_sweep_targets(es)) {
+            ValidatedExpertSlot slot;
+            const auto start = std::chrono::steady_clock::now();
+            if (!load_and_validate_expert_slot(run.store, target.group, target.layer, target.expert, kQwen4SlotBytes,
+                                               /*require_finite_weights=*/true, slot, err)) {
+                return run.fail_run("load_expert_slot", err.field, fx::target_name(target) + ": " + err.format(), 1);
+            }
+            r.load.add(seconds_since(start));
+            const auto row = std::find_if(r.layers.begin(), r.layers.end(), [&](const fx::FullLayer &l) {
+                return l.group == target.group && l.layer == target.layer;
+            });
+            if (row == r.layers.end() || !(target == fx::SweepTarget{slot.desc.group, slot.desc.group_layer, slot.desc.expert})) {
+                return run.fail_run("coverage", "slot", "wrong descriptor for " + fx::target_name(target), 1);
+            }
+            const auto gate = make_dense_bf16_vec(kQwen4HiddenSize, fx::projection_input_seed(run.seed, target, 0), 1.0f);
+            const auto down = make_dense_bf16_vec(kQwen4MoeInter, fx::projection_input_seed(run.seed, target, 1), 1.0f);
+            fx::SweepSlotCost cost;
+            fx::SweepChecks checks{ledger, row->projections, r.failures};
+            if (!fx::time_sweep_slot(run.disp, slot, run.global_exc, gate, down, buffers, cost, err, &checks)) {
+                return run.fail_run("sweep_unit", err.field, fx::target_name(target) + ": " + err.format(), 1);
+            }
+            if (buffers.ids() != ids || buffers.device_bytes() != r.buffer_bytes || cost.dispatches != 6) {
+                return run.fail_run("sweep_unit", "buffers", fx::target_name(target) + ": buffers changed or dispatch missing", 1);
+            }
+            r.host.add(cost.host_seconds);
+            r.device.add(cost.device_seconds);
+            r.dispatches += cost.dispatches;
+            if (target.expert + 1 == es.experts) {
+                printf("projections %s L%u: %llu slots, %llu failures so far\n", expert_group_name(target.group), target.layer,
+                       (unsigned long long)row->projections.slots, (unsigned long long)r.failures.count);
+                fflush(stdout);
+            }
+        }
+        if (!ledger.close(want, r.coverage, r.coverage_error)) {
+            fprintf(stderr, "FAIL [coverage]: %s\n", r.coverage_error.c_str());
+        }
+    }
+    if (part != "projections") {
+        for (auto &row : r.layers) {
+            if (row.group != ExpertGroup::kMain) continue;
+            for (uint32_t n = 0; n < fx::kFullInputs; ++n) {
+                SublayerRun s;
+                s.layer = row.layer;
+                s.input = n;
+                s.input_seed = fx::sublayer_input_seed(run.seed, row.layer, n);
+                const auto x = make_dense_bf16_vec(kQwen4HiddenSize, s.input_seed, 1.0f);
+                if (!fx::run_real_sublayer(run.disp, run.store, row.layer, run.global_exc, x, fx::RealSublayerOptions{},
+                                            s.result, err)) {
+                    return run.fail_run("sublayer", err.field, "main L" + std::to_string(row.layer) +
+                                        " input " + std::to_string(n) + ": " + err.format(), 1);
+                }
+                row.record(n, s.result, r.failures);
+                r.sublayers.push_back(std::move(s));
+            }
+            printf("sublayers main L%u: %zu inputs, %zu unique experts, %u failed\n", row.layer, row.inputs.size(),
+                   row.experts.size(), row.failed);
+            fflush(stdout);
+        }
+    }
+    const bool passed = fx::full_passed(part, want, r.coverage, r.layers, r.failures);
+    const bool closed = passed && part == "all";
+    std::ostringstream js;
+    js << header_json(run.header, passed) << "  \"error\": null,\n";
+    write_environment_json(js, run.spec, run.store, run.disp);
+    write_full_results(js, r, closed);
+    if (!write_run_reports(run.json_path, run.runs_dir, run.header.run_id, run.report_name, js.str())) return 1;
+    printf("test_real [full/%s]: %s (%u slots, %zu sublayers, %llu comparison failures, ledger=%s, gate_closed=%s)\n",
+           part.c_str(), passed ? "PASS" : "FAILED", r.load.n, r.sublayers.size(), (unsigned long long)r.failures.count,
+           part == "sublayers" ? "skipped" : r.coverage.closed ? "closed" : "open", closed ? "true" : "false");
+    return passed ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -704,6 +897,7 @@ int main(int argc, char **argv) {
     std::string kernels_path = "kernels.metal";
     std::string phase0_kernels_path = "../../../metal/bench/phase0_kernels.metal";
     std::string mode = "sample";
+    std::string part = "all";
     std::string json_path;
     std::string runs_dir;
     uint64_t seed = 1;
@@ -715,13 +909,16 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--kernels") == 0 && i + 1 < argc) kernels_path = argv[++i];
         else if (strcmp(argv[i], "--phase0-kernels") == 0 && i + 1 < argc) phase0_kernels_path = argv[++i];
         else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) mode = argv[++i];
+        else if (strcmp(argv[i], "--part") == 0) part = i + 1 < argc ? argv[++i] : "";
         else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) seed = strtoull(argv[++i], nullptr, 10);
         else if (strcmp(argv[i], "--json") == 0 && i + 1 < argc) json_path = argv[++i];
         else if (strcmp(argv[i], "--runs-dir") == 0 && i + 1 < argc) runs_dir = argv[++i];
     }
 
     RunHeader header;
-    header.kind = mode == "smoke" ? "real_checkpoint_smoke" : "real_checkpoint_sample";
+    header.kind = mode == "full" ? "real_checkpoint_full" :
+                  mode == "smoke" ? "real_checkpoint_smoke" : "real_checkpoint_sample";
+    if (mode == "full") header.part = part;
     header.run_id = make_run_id();
     header.started_utc = utc_now_iso();
     header.mode = mode;
@@ -749,7 +946,8 @@ int main(int argc, char **argv) {
                           c == '-' || c == '_';
         mode_tag += safe ? c : '_';
     }
-    const std::string report_name = "phase2-real-" + mode_tag + ".json";
+    const bool partial = part == "projections" || part == "sublayers";
+    const std::string report_name = "phase2-real-" + mode_tag + (mode == "full" && partial ? "-" + part : "") + ".json";
 
     // From here on a run ends either in fail_run or in the full report at the bottom. Both
     // overwrite the report at json_path, so a "passed" left by an earlier run cannot be read as
@@ -763,12 +961,14 @@ int main(int argc, char **argv) {
 
     if (ckpt.empty() || f11.empty() || f11res.empty()) {
         return fail_run("usage", "",
-                        "usage: test_real --ckpt DIR --f11 DIR --f11res DIR [--mode sample|smoke] [--seed N]", 2);
+                        "usage: test_real --ckpt DIR --f11 DIR --f11res DIR [--mode sample|smoke|full] "
+                        "[--part all|projections|sublayers] [--seed N]", 2);
     }
-    if (mode != "sample" && mode != "smoke") {
-        return fail_run("mode", "mode",
-                        "mode '" + mode + "' is not a mode of test_real (use MODE=sample or MODE=smoke; the full sweep is Phase 2.6.4)",
-                        2);
+    if (mode != "sample" && mode != "smoke" && mode != "full") {
+        return fail_run("mode", "mode", "unknown mode '" + mode + "' (use sample, smoke or full)", 2);
+    }
+    if (part != "all" && (mode != "full" || !partial)) {
+        return fail_run("part", "part", "use PART=all, or PART=projections or sublayers with MODE=full", 2);
     }
 
     // The dispatcher comes first: a missing or empty kernel file then fails before the
@@ -790,6 +990,12 @@ int main(int argc, char **argv) {
     const ExpectedSpec spec = qwen4_moe_production_spec();
     if (!WeightStore::open(ckpt, StorePaths{f11, f11res}, spec, store, werr) || !store) {
         return fail_run("weight_store_open", werr.field, "WeightStore::open failed: " + werr.format(), 1);
+    }
+
+    if (mode == "full") {
+        const auto diff = fixtures::coverage_difference(fixtures::qwen4_pinned_coverage(),
+                                                        fixtures::coverage_of_catalog(store->catalog().expert_store));
+        if (!diff.empty()) return fail_run("coverage", "expert_store", "unexpected checkpoint coverage: " + diff, 1);
     }
 
     SourceGateCheckResult gate_check;
@@ -825,6 +1031,9 @@ int main(int argc, char **argv) {
         return fail_run("read_global_exceptions", werr.field, "reading global exc.bin failed: " + werr.format(), 1);
     }
 
+    if (mode == "full") {
+        return run_full(ModeRun{header, json_path, runs_dir, report_name, fail_run, *disp, *store, global_exc_buf, spec, seed});
+    }
     if (mode == "smoke") {
         return run_smoke(ModeRun{header, json_path, runs_dir, report_name, fail_run, *disp, *store, global_exc_buf, spec, seed});
     }

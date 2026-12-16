@@ -20,6 +20,7 @@
 #include "models/qwen4_moe/metal/routed_experts.h"
 #include "f11_fixtures.h"
 #include "real_coverage.h"
+#include "real_full.h"
 #include "real_smoke.h"
 #include "report.h"
 #include "routed_fixtures.h"
@@ -2740,6 +2741,8 @@ void test_sweep_targets_and_coverage() {
     {
         const bool ok = close_visits(complete, want, sum, err);
         CHECK(ok && sum.closed && err.empty() && complete.size() == 64, "coverage_complete_closes", err);
+        // The cases below look up specific visits to alter. A broken enumeration may omit them.
+        if (!ok || !sum.closed || complete.size() != 64) return;
         for (const auto &p : sum.paths) {
             CHECK(p.main_comparisons == 24 && p.mtp_comparisons == 8 && p.repeated == 0 && p.unexpected == 0 &&
                       p.packed_bytes == want.packed_bytes && p.exception_bytes == want.exception_bytes,
@@ -3226,6 +3229,112 @@ void test_smoke_accounting() {
     CHECK(sweep_host_reference_stride(mixed) == 1u, "smoke_host_reference_stride_mean", "a mean of 4.5 ms is under the budget");
 }
 
+void test_full_walk() {
+    using namespace fixtures;
+    stbl::models::qwen4_moe::metal::RouteSelection host, device;
+    host.top_k = device.top_k = 8;
+    host.expert_ids[3] = device.expert_ids[3] = 77;
+    CHECK(!route_difference(host, device).found, "full_routes_match", "identical routes");
+    device.weights[3] = -0.0f;
+    auto route = route_difference(host, device);
+    CHECK(route.ranked && route.rank == 3 && route.expert == 77 && route.stage == "route_weight_f32" &&
+              route.actual_bits == 0x80000000u, "full_route_weight", "signed zero in a route weight");
+    device.expert_ids[3] = 21;
+    route = route_difference(host, device);
+    CHECK(route.ranked && route.rank == 3 && route.expert == 21 && route.stage == "routes" &&
+              route.expected_bits == 77 && route.actual_bits == 21, "full_route_id", "the expert differs before its weight");
+    CoverageLedger ledger;
+    SweepTotals totals;
+    FullFailures failures;
+    SweepChecks checks{ledger, totals, failures};
+    const SweepTarget target{ExpertGroup::kMtp, 0, 19};
+    const uint16_t a[] = {0, 1, 0x7f80};
+    const uint16_t b[] = {0, 0, 0x7f80};
+    const float x[] = {0.0f, 1.0f, INFINITY};
+    const float y[] = {-0.0f, 1.0f, INFINITY};
+    checks.outputs(target, 1, "candidate", 3, x, a, y, b);
+    CHECK(totals.f32_diffs == 1 && totals.bf16_diffs == 1 && totals.nonfinite == 2 && failures.count == 4 &&
+              failures.first.size() == 4 && failures.first[0].target == target && failures.first[0].projection == 1 &&
+              failures.first[0].difference.actual_bits == 0x80000000u && failures.first[1].difference.element == 1,
+          "full_exact", "signed zero, a BF16 bit and matching infinities");
+    const uint32_t paths[] = {2, 9 | kF11PathDirectBit, 3};
+    checks.path_words(target, 0, SweepPath::kControl, {}, {2, 9, 4}, paths);
+    const auto &t = totals.paths[0][0];
+    CHECK(t.groups == 3 && t.mismatches == 2 && t.predicted_direct == 0 && t.gpu_direct == 1 && t.max_words == 9 &&
+              t.exception_words == 14 &&
+              failures.count == 5 && failures.first.back().difference.element == 1 &&
+              failures.first.back().difference.expected_bits == 9 && failures.first.back().difference.actual_bits == paths[1],
+          "full_path_words", "both mismatches count and the first names its SIMD-group");
+    for (int i = 0; i < 5; ++i) checks.outputs(target, 0, "control", 3, x, a, y, b);
+    CHECK(failures.count == 25 && failures.first.size() == 16 && failures.first.front().projection == 1,
+          "full_failure_limit", "only the first 16 failures are retained");
+
+    const auto pinned = qwen4_pinned_coverage();
+    std::vector<FullLayer> layers;
+    CoverageSummary coverage;
+    FullFailures bad;
+    for (const auto &g : pinned.groups) {
+        for (uint32_t l = 0; l < g.layers; ++l) {
+            layers.emplace_back(g.group, l);
+            auto &row = layers.back();
+            row.projections.slots = 256;
+            row.projections.host_comparisons = 512;
+            row.projections.output_comparisons = 1536;
+            for (auto &path : row.projections.paths) {
+                path[0].checks = path[1].checks = 256;
+                path[0].groups = 256 * 256;
+                path[1].groups = 256 * 512;
+            }
+        }
+    }
+    const auto pass = [&](const char *part) { return full_passed(part, pinned, coverage, layers, bad); };
+    coverage.closed = true;
+    CHECK(pass("projections") && !pass("all") && !pass("sublayers"), "full_projections_only", "missing sublayers");
+    RealSublayerResult sub;
+    sub.passed = sub.ran_host_reference = sub.routes_match_host = true;
+    for (auto &row : layers) {
+        if (row.group != ExpertGroup::kMain) continue;
+        sub.layer = row.layer;
+        for (uint32_t n = 0; n < 2; ++n) {
+            for (uint32_t i = 0; i < 8; ++i) sub.expert_ids[i] = n + i;
+            row.record(n, sub, bad);
+        }
+    }
+    coverage.closed = false;
+    CHECK(!pass("all") && pass("sublayers") && !pass("projections"), "full_open_ledger", "no projection coverage");
+    coverage.closed = true;
+    CHECK(pass("all") && layers[0].experts.size() == 9 && !pass("unknown"), "full_complete", "40 layers, two inputs each");
+    --layers.back().projections.paths[1][1].groups;
+    CHECK(!pass("all"), "full_short_path", "MTP candidate missed a group");
+    ++layers.back().projections.paths[1][1].groups;
+    --layers[0].projections.host_comparisons;
+    CHECK(!pass("all"), "full_short_host", "a slot without its host check");
+    ++layers[0].projections.host_comparisons;
+    --layers[0].projections.output_comparisons;
+    CHECK(!pass("all"), "full_short_output", "path words cannot stand in for an output comparison");
+    ++layers[0].projections.output_comparisons;
+    layers[1].layer = 0;
+    CHECK(!pass("all"), "full_duplicate_layer", "80 inputs alone do not prove 40 distinct layers");
+    layers[1].layer = 1;
+    sub.layer = 0;
+    layers[0].record(1, sub, bad);
+    CHECK(!pass("all") && bad.count == 1, "full_duplicate_input", "repeated input");
+    FullLayer row(ExpertGroup::kMain, 0);
+    sub.ran_host_reference = false;
+    row.record(0, sub, bad);
+    CHECK(row.failed == 1 && bad.count == 2, "full_missing_anchor", "a sublayer without the host comparison");
+    auto &diff = sub.f11_candidate_vs_bf16;
+    diff.stage = "routed_down_f32";
+    diff.found = diff.ranked = diff.located = true;
+    diff.rank = 3;
+    diff.expert = 107;
+    diff.element = 35;
+    row.record(1, sub, bad);
+    CHECK(bad.count == 3 && bad.first.back().target.expert == 107 && bad.first.back().projection == 1 &&
+              bad.first.back().difference.rank == 3 && bad.first.back().difference.element == 35,
+          "full_ranked_failure", "rank, expert, projection and element");
+}
+
 }  // namespace
 
 int main() {
@@ -3249,6 +3358,7 @@ int main() {
     test_host_comparison_of_exp_stages();
     test_sweep_targets_and_coverage();
     test_smoke_accounting();
+    test_full_walk();
 
     if (g_failures == 0) {
         printf("test_host: PASS (all host compute reference and validator tests passed)\n");

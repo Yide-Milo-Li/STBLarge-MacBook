@@ -27,6 +27,7 @@
 #include "metal/compute/validate.h"
 #include "models/qwen4_moe/metal/expert_single.h"
 #include "f11_fixtures.h"
+#include "real_sweep.h"
 #include "report.h"
 
 namespace {
@@ -966,6 +967,50 @@ int main(int argc, char **argv) {
               "chain_parity", err.ok() ? "parity failure recorded" : err.format());
         reports.push_back({"synthetic_qwen4_chain", kQwen4GateUpRows, kQwen4HiddenSize,
                            chain_res.chained_gate_up.fallback_groups, chain_res.passed});
+
+        // Exercise the full walk's six dispatches and the same bindings twice. Changing just
+        // one source row must then distinguish both packed runs from the Metal BF16 baseline.
+        {
+            const int before = g_failures;
+            fixtures::SweepBuffers buffers;
+            if (!fixtures::alloc_sweep_buffers(*disp, buffers, err)) {
+                fail("sweep_alloc", err.format());
+            } else {
+                const auto ids = buffers.ids();
+                fixtures::CoverageLedger ledger;
+                fixtures::SweepTotals totals;
+                fixtures::FullFailures failures;
+                fixtures::SweepChecks checks{ledger, totals, failures};
+                fixtures::SweepSlotCost cost;
+                const auto sweep = [&]() {
+                    return fixtures::time_sweep_slot(*disp, slot, global_exc_buf, x_ffn, x_down, buffers, cost, err, &checks);
+                };
+                for (int i = 0; i < 2; ++i) {
+                    CHECK(sweep() && cost.dispatches == 6 && buffers.ids() == ids && buffers.device_bytes() == 8587264 &&
+                              buffers.allocated_bytes == buffers.device_bytes(), "sweep_reuse", err.format());
+                }
+                CHECK(!failures.count && totals.passed(2) && ledger.records() == 8 &&
+                          totals.packed_bytes == 2 * kQwen4SlotBytes && totals.exception_bytes == 2 * slot.combined_exceptions.size() &&
+                          totals.paths[1][0].gpu_direct == 512 && totals.paths[1][1].gpu_direct == 1024,
+                      "sweep_clean", "missing host, output or path comparisons");
+                const auto saved = slot.source_bf16[1];
+                std::fill_n(slot.source_bf16[1].begin() + 7 * kQwen4MoeInter, kQwen4MoeInter, 0);
+                CHECK(sweep() && failures.count == 4 && totals.f32_diffs == 2 && totals.bf16_diffs == 2 &&
+                          failures.first.size() == 4 && failures.first[0].comparison == "control" &&
+                          failures.first[2].comparison == "candidate" && !totals.passed(3),
+                      "sweep_wrong_source", "each F11 run must differ at both outputs");
+                for (const auto &f : failures.first) {
+                    CHECK(f.projection == 1 && f.difference.element == 7 && f.difference.expected_bits == 0 &&
+                              f.difference.actual_bits != 0, "sweep_wrong_row", f.difference.text);
+                }
+                slot.source_bf16[1] = saved;
+                slot.nonfinite_weight_count = 1;
+                CHECK(!sweep() && err.field == "nonfinite_weights" && cost.dispatches == 0,
+                      "sweep_nonfinite_weight", "nonfinite weights reached dispatch");
+                slot.nonfinite_weight_count = 0;
+            }
+            reports.push_back({"full_sweep_slot", kQwen4GateUpRows, kQwen4HiddenSize, 0, g_failures == before});
+        }
 
         // 8a. Each SwiGLU FP32 comparison between an F11 path and the BF16 path must fail on a
         // one-bit difference, and on nothing else: one failure, at the flipped word.

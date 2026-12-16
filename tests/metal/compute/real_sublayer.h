@@ -75,6 +75,31 @@ struct RealSublayerResult {
     std::vector<uint16_t> sample_out_bf16;
 };
 
+// A different set of routes can stop the reference before any routed output exists.
+inline ImageDifference route_difference(const stbl::models::qwen4_moe::metal::RouteSelection &host,
+                                        const stbl::models::qwen4_moe::metal::RouteSelection &device) {
+    ImageDifference d;
+    for (uint32_t t = 0; t < std::min(host.top_k, device.top_k); ++t) {
+        const bool id = host.expert_ids[t] != device.expert_ids[t];
+        if (!id && f32_bits(host.weights[t]) == f32_bits(device.weights[t])) continue;
+        d.found = d.located = d.ranked = true;
+        d.stage = id ? "routes" : "route_weight_f32";
+        d.rank = t;
+        d.expert = device.expert_ids[t];
+        d.element = t;
+        d.expected_bits = id ? host.expert_ids[t] : f32_bits(host.weights[t]);
+        d.actual_bits = id ? device.expert_ids[t] : f32_bits(device.weights[t]);
+        d.text = d.stage + " differs at rank " + std::to_string(t);
+        return d;
+    }
+    if (host.top_k != device.top_k) {
+        d.found = true;
+        d.stage = "routes";
+        d.text = "the host and device selected different numbers of experts";
+    }
+    return d;
+}
+
 // False with `err` set when the run could not be carried out. Otherwise out.passed says whether
 // every comparison held.
 inline bool run_real_sublayer(const Dispatcher &disp,
@@ -298,21 +323,30 @@ inline bool run_real_sublayer(const Dispatcher &disp,
     SublayerReference ref;
     const bool same_experts = moe_sublayer_ref(shape, res.router, host_shared, host_experts, x.data(), nullptr, ref, &device_sig);
     out.host_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_host).count();
+    out.bf16_vs_host = route_difference(ref.routes, routes);
+    if (out.bf16_vs_host.found) return true;
     if (!same_experts) {
-        // The reference selects its own routes. When they are not the device's, an expert it
-        // wants was not loaded.
         out.bf16_vs_host.found = true;
         out.bf16_vs_host.stage = "routes";
-        out.bf16_vs_host.text = "the host reference routes other experts than the device's logits gave";
+        out.bf16_vs_host.text = "the host reference could not run the selected experts";
         return true;
     }
     out.routes_match_host = true;
-    for (uint32_t t = 0; t < top_k; ++t) {
-        out.routes_match_host = out.routes_match_host && ref.routes.expert_ids[t] == routes.expert_ids[t] &&
-                                f32_bits(ref.routes.weights[t]) == f32_bits(routes.weights[t]);
-    }
     first_image_difference(reference_image(image[0], ref), image[0], {}, {}, out.bf16_vs_host, &out.exp_vs_host);
     name_expert(out.bf16_vs_host, out.expert_ids, top_k);
+    if (out.nonfinite_outputs && !out.bf16_vs_host.found) {
+        // An exact bit comparison can pass when both runs overflow at the same element.
+        for (size_t i = 0; i < image[0].out.size(); ++i) {
+            if (bf16_is_finite(image[0].out[i])) continue;
+            auto &d = out.bf16_vs_host;
+            d.found = d.located = true;
+            d.stage = "out";
+            d.element = i;
+            d.expected_bits = d.actual_bits = image[0].out[i];
+            d.text = "nonfinite sublayer output";
+            break;
+        }
+    }
     out.silu_values = static_cast<uint64_t>(top_k) * static_cast<uint64_t>(shape.routed.inter) +
                       static_cast<uint64_t>(shape.shared_inter);
     out.passed = out.routes_match_host && !out.bf16_vs_host.found && f11_equal && out.nonfinite_outputs == 0;

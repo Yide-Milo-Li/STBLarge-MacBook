@@ -19,6 +19,17 @@ SAN_ENV := ASAN_OPTIONS=halt_on_error=1:strict_string_checks=1 \
 	UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
 
 MODE ?= sample
+PART ?= all
+FULL_SUFFIX :=
+ifeq ($(MODE),full)
+ifeq ($(PART),projections)
+FULL_SUFFIX := -projections
+else ifeq ($(PART),sublayers)
+FULL_SUFFIX := -sublayers
+else ifneq ($(PART),all)
+FULL_SUFFIX := -invalid
+endif
+endif
 SEED ?= 1
 RUN ?= 1
 SLOTS ?= 128
@@ -38,6 +49,7 @@ F11RES_DIR ?= $(CKPT_CLEAN).f11res
 SUBLAYER_HDRS := $(QWEN4_METAL_DIR)/route_select.h $(QWEN4_METAL_DIR)/moe_sublayer.h $(QWEN4_METAL_DIR)/resident_stage.h $(STBL_DIR)/core/router.h
 COMMON_HDRS := types.h validate.h reference.h dispatcher.h $(STBL_DIR)/core/f11_format.h $(WEIGHTS_DIR)/store.h $(WEIGHTS_DIR)/catalog.h $(QWEN4_METAL_DIR)/routed_experts.h $(SUBLAYER_HDRS) $(TEST_DIR)/report.h $(TEST_DIR)/f11_fixtures.h $(TEST_DIR)/routed_fixtures.h $(TEST_DIR)/sublayer_fixtures.h
 METAL_HDRS := $(COMMON_HDRS) $(QWEN4_METAL_DIR)/expert_single.h
+SWEEP_HDRS := $(TEST_DIR)/real_coverage.h $(TEST_DIR)/real_smoke.h $(TEST_DIR)/real_sublayer.h $(TEST_DIR)/real_full.h $(TEST_DIR)/sublayer_compare.h
 # validate.cpp checks packed blocks with WeightStore::validate_k_codes, so the host tests link the store.
 # routed_plan.cpp and SUBLAYER_HOST_SRCS are the parts of the compositions that need no device.
 SUBLAYER_HOST_SRCS := $(QWEN4_METAL_DIR)/route_select.cpp $(QWEN4_METAL_DIR)/moe_sublayer_plan.cpp $(QWEN4_METAL_DIR)/resident_stage.cpp
@@ -59,16 +71,16 @@ $(BUILD_DIR)/runs:
 force_repo_rev:
 
 # Pure C++17 host tests (independent of Metal and Foundation).
-$(BUILD_DIR)/test_host: $(TEST_DIR)/test_host.cpp $(HOST_SRCS) $(METAL_HDRS) $(TEST_DIR)/sublayer_compare.h $(TEST_DIR)/real_coverage.h $(TEST_DIR)/real_smoke.h | $(BUILD_DIR)
+$(BUILD_DIR)/test_host: $(TEST_DIR)/test_host.cpp $(HOST_SRCS) $(METAL_HDRS) $(SWEEP_HDRS) | $(BUILD_DIR)
 	$(CXX) $(REF_CXXFLAGS) "$(TEST_DIR)/test_host.cpp" $(HOST_SRCS) -o "$@"
 
-$(BUILD_DIR)/san/test_host: $(TEST_DIR)/test_host.cpp $(HOST_SRCS) $(METAL_HDRS) $(TEST_DIR)/sublayer_compare.h $(TEST_DIR)/real_coverage.h $(TEST_DIR)/real_smoke.h | $(BUILD_DIR)/san
+$(BUILD_DIR)/san/test_host: $(TEST_DIR)/test_host.cpp $(HOST_SRCS) $(METAL_HDRS) $(SWEEP_HDRS) | $(BUILD_DIR)/san
 	$(CXX) $(SAN_CXXFLAGS) "$(TEST_DIR)/test_host.cpp" $(HOST_SRCS) -o "$@"
 
 $(BUILD_DIR)/dispatcher.o: dispatcher.mm dispatcher.h types.h validate.h $(STBL_DIR)/core/f11_format.h | $(BUILD_DIR)
 	$(CXX) $(OBJCXX_FLAGS) -c dispatcher.mm -o "$@"
 
-$(BUILD_DIR)/test_metal: $(TEST_DIR)/test_metal.cpp $(BUILD_DIR)/dispatcher.o validate.cpp reference.cpp $(QWEN4_METAL_DIR)/expert_single.cpp $(WEIGHTS_DIR)/store.cpp $(WEIGHTS_DIR)/catalog.cpp $(STBL_DIR)/safetensors.cpp $(METAL_HDRS) $(call REV_FORCE_IF_STALE,$(BUILD_DIR)/test_metal) | $(BUILD_DIR)
+$(BUILD_DIR)/test_metal: $(TEST_DIR)/test_metal.cpp $(SWEEP_HDRS) $(TEST_DIR)/real_sweep.h $(BUILD_DIR)/dispatcher.o validate.cpp reference.cpp $(QWEN4_METAL_DIR)/expert_single.cpp $(WEIGHTS_DIR)/store.cpp $(WEIGHTS_DIR)/catalog.cpp $(STBL_DIR)/safetensors.cpp $(METAL_HDRS) $(call REV_FORCE_IF_STALE,$(BUILD_DIR)/test_metal) | $(BUILD_DIR)
 	$(CXX) $(REF_CXXFLAGS) -DSTBL_REPO_REVISION='"$(REPO_REV)"' \
 		"$(TEST_DIR)/test_metal.cpp" "$(BUILD_DIR)/dispatcher.o" validate.cpp reference.cpp \
 		"$(QWEN4_METAL_DIR)/expert_single.cpp" "$(WEIGHTS_DIR)/store.cpp" "$(WEIGHTS_DIR)/catalog.cpp" \
@@ -94,7 +106,7 @@ $(BUILD_DIR)/test_sublayer: $(TEST_DIR)/test_sublayer.cpp $(TEST_DIR)/device_exp
 		-framework Foundation -framework Metal -o "$@"
 	$(WRITE_REPO_REV)
 
-$(BUILD_DIR)/test_real: $(TEST_DIR)/test_real.cpp $(TEST_DIR)/real_sublayer.h $(TEST_DIR)/real_coverage.h $(TEST_DIR)/real_smoke.h $(TEST_DIR)/real_sweep.h $(TEST_DIR)/sublayer_compare.h $(BUILD_DIR)/dispatcher.o $(SUBLAYER_SRCS) $(QWEN4_METAL_DIR)/expert_single.cpp $(METAL_HDRS) $(call REV_FORCE_IF_STALE,$(BUILD_DIR)/test_real) | $(BUILD_DIR)
+$(BUILD_DIR)/test_real: $(TEST_DIR)/test_real.cpp $(SWEEP_HDRS) $(TEST_DIR)/real_sweep.h $(BUILD_DIR)/dispatcher.o $(SUBLAYER_SRCS) $(QWEN4_METAL_DIR)/expert_single.cpp $(METAL_HDRS) $(call REV_FORCE_IF_STALE,$(BUILD_DIR)/test_real) | $(BUILD_DIR)
 	$(CXX) $(REF_CXXFLAGS) -DSTBL_REPO_REVISION='"$(REPO_REV)"' \
 		"$(TEST_DIR)/test_real.cpp" "$(BUILD_DIR)/dispatcher.o" $(SUBLAYER_SRCS) \
 		"$(QWEN4_METAL_DIR)/expert_single.cpp" -framework Foundation -framework Metal -o "$@"
@@ -161,8 +173,9 @@ test-real: $(BUILD_DIR)/test_real $(COMPUTE_KERNELS) $(PHASE0_KERNELS) | $(BUILD
 		--kernels "$(COMPUTE_KERNELS)" \
 		--phase0-kernels "$(PHASE0_KERNELS)" \
 		--mode "$(MODE)" \
+		--part $(call quote,$(PART)) \
 		--seed "$(SEED)" \
-		--json "$(if $(JSON),$(JSON),$(BUILD_DIR)/phase2-real-$(MODE).json)" \
+		--json "$(if $(JSON),$(JSON),$(BUILD_DIR)/phase2-real-$(MODE)$(FULL_SUFFIX).json)" \
 		--runs-dir "$(BUILD_DIR)/runs"
 
 # The smoke run of the pinned checkpoint for each seed of the Phase 2.6 plan. Every seed keeps
@@ -218,7 +231,7 @@ NEG_CHECK = python3 "$(TEST_DIR)/check_failure_report.py" --forbid "$(NEG_DIR)"
 test-real-negative: $(BUILD_DIR)/test_real $(COMPUTE_KERNELS) $(PHASE0_KERNELS)
 	@rm -rf "$(NEG_DIR)" && mkdir -p "$(NEG_DIR)"
 	@: > "$(NEG_DIR)/empty.metal"
-	@for c in missing-kernels empty-phase0 no-phase0 no-checkpoint bad-mode; do \
+	@for c in missing-kernels empty-phase0 no-phase0 no-checkpoint bad-mode bad-part full-no-checkpoint; do \
 		printf '{"status": "passed", "passed": true}\n' > "$(NEG_DIR)/$$c.json"; done
 	@echo "negative: missing kernel file"
 	@! $(NEG_RUN) --kernels "$(NEG_DIR)/missing.metal" --phase0-kernels "$(PHASE0_KERNELS)" \
@@ -245,7 +258,13 @@ test-real-negative: $(BUILD_DIR)/test_real $(COMPUTE_KERNELS) $(PHASE0_KERNELS)
 		--json "$(NEG_DIR)/bad-mode.json" 2>/dev/null
 	@$(NEG_CHECK) --json "$(NEG_DIR)/bad-mode.json" --runs-dir "$(NEG_DIR)/runs" \
 		--stage mode --field mode
-	@echo "test-real-negative: PASS (5 failing runs, each left a parseable failed report)"
+	@echo "negative: unknown part of a full run"
+	@! $(NEG_RUN) --mode full --part no-such-part --json "$(NEG_DIR)/bad-part.json" 2>/dev/null
+	@$(NEG_CHECK) --json "$(NEG_DIR)/bad-part.json" --runs-dir "$(NEG_DIR)/runs" --stage part --field part --part no-such-part
+	@echo "negative: full run without checkpoint"
+	@! $(NEG_RUN) --mode full --part projections --json "$(NEG_DIR)/full-no-checkpoint.json" 2>/dev/null
+	@$(NEG_CHECK) --json "$(NEG_DIR)/full-no-checkpoint.json" --runs-dir "$(NEG_DIR)/runs" --stage weight_store_open --part projections
+	@echo "test-real-negative: PASS (7 failing runs, each left a parseable failed report)"
 
 clean:
 	rm -rf "$(BUILD_DIR)"

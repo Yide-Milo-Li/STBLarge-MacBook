@@ -23,6 +23,7 @@ def main():
     ap.add_argument("--runs-dir", required=True, help="directory holding one subdirectory per run")
     ap.add_argument("--stage", required=True, help="expected error.stage")
     ap.add_argument("--field", help="expected error.field")
+    ap.add_argument("--part", help="expected part of a full run")
     ap.add_argument("--forbid", action="append", default=[], help="text that must not appear in the report")
     args = ap.parse_args()
 
@@ -33,6 +34,11 @@ def main():
         sys.exit(f"FAIL: {args.json} is not valid JSON: {e}")
 
     problems = []
+    if args.part is not None and (
+        report.get("kind") != "real_checkpoint_full" or report.get("mode") != "full"
+        or report.get("part") != args.part or report.get("gate_closed") is not False
+    ):
+        problems.append(f"expected full/{args.part} with gate_closed=false")
     if report.get("status") != "failed" or report.get("passed") is not False:
         problems.append(f"status={report.get('status')!r} passed={report.get('passed')!r}, want failed/false")
     error = report.get("error") or {}
