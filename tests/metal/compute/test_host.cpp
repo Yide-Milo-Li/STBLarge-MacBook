@@ -546,6 +546,62 @@ void test_f11_k_bindings() {
         CHECK(f11::expert_block_bytes(32, k) == 2 * blk_bytes, "tbl_wide_span", "unexpected block size");
         CHECK(!table.bind(buf.data(), buf.size(), wide, err) && table.size() == 0, "tbl_overlap_evicts", err.format());
     }
+    CHECK(f11_k_binding_span_bytes(bind_a) == blk_bytes &&
+              f11_k_binding_span_bytes(F11KBinding{0ull, 3, k, base_a, len_a}) == 1ull,
+          "tbl_span_bytes", "unexpected F11KBinding span");
+    {
+        CHECK(table.bind(buf.data(), buf.size(), bind_a, err) &&
+                  table.bind(buf.data(), buf.size(), bind_b, err),
+              "tbl_tok_setup", err.format());
+        F11KBindingToken tok_a = kInvalidF11KBindingToken;
+        F11KBindingToken tok_b = kInvalidF11KBindingToken;
+        CHECK(table.match(ws_a, rows, k, base_a, len_a, err, &tok_a) &&
+                  table.match(ws_b, rows, k, base_b, len_b, err, &tok_b) &&
+                  tok_a != kInvalidF11KBindingToken && tok_b != kInvalidF11KBindingToken && tok_a != tok_b,
+              "tbl_tok_match", err.format());
+        CHECK(table.has_token(0ull, tok_a, err) && table.has_token(blk_bytes, tok_b, err),
+              "tbl_tok_valid", err.format());
+        CHECK(!table.has_token(0ull, kInvalidF11KBindingToken, err) && err.field == "f11_binding" &&
+                  !table.has_token(0ull, tok_b, err) && err.field == "f11_binding" &&
+                  !table.has_token(16ull, tok_a, err) && err.field == "f11_binding",
+              "tbl_tok_reject", "invalid token or offset matched");
+
+        // Disjoint rebind rotates only slot B's token.
+        F11KBindingToken tok_b2 = kInvalidF11KBindingToken;
+        CHECK(table.bind(buf.data(), buf.size(), bind_b, err) &&
+                  table.match(ws_b, rows, k, base_b, len_b, err, &tok_b2) &&
+                  tok_b2 != kInvalidF11KBindingToken && tok_b2 != tok_b &&
+                  !table.has_token(blk_bytes, tok_b, err) && err.field == "f11_binding" &&
+                  table.has_token(blk_bytes, tok_b2, err) && table.has_token(0ull, tok_a, err),
+              "tbl_tok_disjoint_rebind", err.format());
+
+        // Identical-metadata rebind rotates slot A's token while preserving slot B.
+        F11KBindingToken tok_a2 = kInvalidF11KBindingToken;
+        CHECK(table.bind(buf.data(), buf.size(), bind_a, err) &&
+                  table.match(ws_a, rows, k, base_a, len_a, err, &tok_a2) &&
+                  tok_a2 != kInvalidF11KBindingToken && tok_a2 != tok_a &&
+                  !table.has_token(0ull, tok_a, err) && err.field == "f11_binding" &&
+                  table.has_token(0ull, tok_a2, err) && table.has_token(blk_bytes, tok_b2, err),
+              "tbl_tok_same_rebind", err.format());
+
+        // Failed rebind drops slot A's token while preserving slot B's token.
+        auto bad_a = bind_a;
+        bad_a.exception_base = base_a + 4;
+        CHECK(!table.bind(buf.data(), buf.size(), bad_a, err) &&
+                  !table.has_token(0ull, tok_a2, err) && err.field == "f11_binding" &&
+                  table.has_token(blk_bytes, tok_b2, err),
+              "tbl_tok_failed_rebind", err.format());
+
+        // Overlapping wide bind evicts both tokens.
+        F11KBindingToken tok_a3 = kInvalidF11KBindingToken;
+        const F11KBinding wide{0ull, 32, k, base_a, len_a + len_b};
+        CHECK(table.bind(buf.data(), buf.size(), bind_a, err) &&
+                  table.match(ws_a, rows, k, base_a, len_a, err, &tok_a3) &&
+                  !table.bind(buf.data(), buf.size(), wide, err) &&
+                  !table.has_token(0ull, tok_a3, err) && err.field == "f11_binding" &&
+                  !table.has_token(blk_bytes, tok_b2, err) && err.field == "f11_binding",
+              "tbl_tok_wide_evict", err.format());
+    }
 }
 
 // Reports must stay valid JSON on failure, mark skipped comparisons, and name no local path.
@@ -849,6 +905,13 @@ void test_batch_views_and_ledger() {
     const std::vector<SliceUse> writes_read = {{BufferSlice{2, 1000, 10, 4}, true}};
     CHECK(!ledger.admit(3, writes_read, err) && err.field == "in_flight", "ledger_write_of_read",
           "a write to a range in flight for reading was admitted");
+    CHECK(!ledger.check_available(reads_written, err) && err.field == "in_flight" && ledger.in_flight() == 2,
+          "ledger_check_reads_written", "check_available accepted read of written range");
+    CHECK(!ledger.check_available(writes_read, err) && err.field == "in_flight" && ledger.in_flight() == 2,
+          "ledger_check_writes_read", "check_available accepted write to read range");
+    CHECK(ledger.check_available({{BufferSlice{2, 1000, 0, 50}, false}, {BufferSlice{1, 1000, 200, 100}, true}}, err) &&
+              ledger.in_flight() == 2,
+          "ledger_check_available_ok", err.format());
     const std::vector<SliceUse> writes_written = {{BufferSlice{9, 10, 0, 10}, true}, {BufferSlice{1, 1000, 199, 1}, true}};
     CHECK(!ledger.admit(3, writes_written, err) && err.field == "in_flight" && ledger.in_flight() == 2,
           "ledger_write_of_written", "overlapping writes were admitted");

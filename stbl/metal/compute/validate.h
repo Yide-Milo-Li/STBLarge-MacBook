@@ -54,6 +54,9 @@ struct SliceUse {
 // are free. Not synchronized: one thread commits and waits.
 class InFlightLedger {
 public:
+    // False with field "in_flight" when `uses` conflicts with an admitted submission. Leaves the
+    // ledger unchanged.
+    bool check_available(const std::vector<SliceUse> &uses, ComputeError &err) const;
     // False with field "in_flight" when `uses` conflicts with an admitted submission. Nothing
     // is recorded then, so the caller can wait for the other submission and commit again.
     bool admit(uint64_t submission, const std::vector<SliceUse> &uses, ComputeError &err);
@@ -77,6 +80,12 @@ bool validate_f11_k_block(const uint8_t *buffer,
                           const F11KBinding &binding,
                           ComputeError &err);
 
+using F11KBindingToken = uint64_t;
+constexpr F11KBindingToken kInvalidF11KBindingToken = 0;
+
+// Byte span of `binding` inside its weight buffer when its shape is valid, or 1 otherwise.
+uint64_t f11_k_binding_span_bytes(const F11KBinding &binding);
+
 // The validated F11 K blocks of one weight buffer. bind() runs validate_f11_k_block once, at
 // load time; match() is the per-dispatch lookup and never reads the packed bytes. Rewriting
 // packed bytes after bind() leaves a stale binding: bind the block again.
@@ -90,12 +99,20 @@ public:
                int32_t k,
                uint64_t exception_base,
                uint64_t exception_length,
-               ComputeError &err) const;
+               ComputeError &err,
+               F11KBindingToken *out_token = nullptr) const;
+
+    bool has_token(uint64_t offset_bytes, F11KBindingToken token, ComputeError &err) const;
 
     size_t size() const { return bindings_.size(); }
 
 private:
-    std::vector<F11KBinding> bindings_;  // sorted by offset_bytes, blocks never overlap
+    struct Entry {
+        F11KBinding binding;
+        F11KBindingToken token = kInvalidF11KBindingToken;
+    };
+    std::vector<Entry> bindings_;  // sorted by binding.offset_bytes, blocks never overlap
+    F11KBindingToken next_token_ = 1;
 };
 
 // What a kernel subtracts from RecK::start before indexing the bound exception bytes.

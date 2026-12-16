@@ -602,6 +602,104 @@ int main(int argc, char **argv) {
             (memcmp(y16_f11g.contents(), y16_bf16.contents(), sc.rows * 2ull) == 0);
         CHECK(f32_match && bf16_match, sc.name, "parity mismatch against host/Phase 0");
         reports.push_back({sc.name, sc.rows, sc.k, fb_groups, f32_match && bf16_match});
+
+        // Keep a write outstanding until wait(), even if the GPU finishes the small GEMV first.
+        if (ci == 0) {
+            const int before = g_failures;
+            DeviceBuffer shared;
+            CHECK(disp->alloc_shared(nw * 2ull, shared, err), "sync_alloc", err.format());
+            ProjectionView pending = pv_bf16;
+            pending.output_flags = kOutputF32;
+            pending.output_f32 = shared.slice(0, sc.rows * 4ull);
+            const ProjectionBuffers pending_bufs{&w_bf16_buf, nullptr, &x_bf16_buf, nullptr, &shared};
+            const ProjectionBuffers bf_bufs{&w_bf16_buf, nullptr, &x_bf16_buf, &y16_bf16, &y32_bf16};
+            CommandBatch batch;
+            GemvTiming timing;
+            CHECK(disp->begin_batch(batch, err) &&
+                      disp->encode_gemv(batch, pending, pending_bufs, kF11ControlVariant, err) &&
+                      disp->commit(batch, err),
+                  "sync_pending", err.format());
+            // Shared reads and adjacent writes are legal. Completing a synchronous call must
+            // leave the pending batch's ranges protected.
+            ProjectionView adjacent = pending;
+            adjacent.output_f32.offset_bytes = pending.output_f32.length_bytes;
+            CHECK(disp->run_gemv(adjacent, pending_bufs, err), "sync_adjacent", err.format());
+
+            ComputeError busy;
+            ProjectionView read = pv_bf16;
+            read.input = shared.slice(0, sc.k * 2ull);
+            CHECK(!disp->run_gemv(read, {&w_bf16_buf, nullptr, &shared, &y16_bf16, &y32_bf16}, busy) &&
+                      busy.field == "in_flight",
+                  "sync_gemv_read", "GEMV read a pending output");
+            const PathStatsTarget stats{&shared, shared.slice(0, sc.rows)};
+            CHECK(!disp->run_gemv_f11(pv_f11b, {&w_f11_buf, &exc_b_buf, &x_bf16_buf, &y16_f11b, &y32_f11b},
+                                      kF11ControlVariant, &stats, busy) && busy.field == "in_flight",
+                  "sync_path_stats", "F11 path stats overwrote a pending output");
+            const ProjectionView views[] = {pv_bf16, pending};
+            const ProjectionBuffers bufs[] = {bf_bufs, pending_bufs};
+            memset(y16_bf16.contents(), 0x5a, sc.rows * 2ull);
+            CHECK(!disp->time_gemv_batch(views, bufs, 2, kF11ControlVariant, timing, busy) &&
+                      busy.field == "in_flight" && timing.dispatches == 0 &&
+                      *static_cast<const uint16_t *>(y16_bf16.contents()) == 0x5a5a,
+                  "sync_timed_batch", "a conflict in the last view allowed a partial submission");
+
+            DecodeView decode;
+            decode.rows = sc.rows;
+            decode.k = sc.k;
+            decode.weights = pv_f11b.weights;
+            decode.exception_mode = pv_f11b.exception_mode;
+            decode.exceptions = pv_f11b.exceptions;
+            decode.exception_base = exc_base;
+            decode.exception_length = esc.size();
+            decode.output_bf16 = shared.slice(0, nw * 2ull);
+            const DecodeBuffers dec_bufs{&w_f11_buf, &exc_b_buf, &shared};
+            CHECK(!disp->run_f11_decode(decode, dec_bufs, busy) && busy.field == "in_flight",
+                  "sync_decode", "decode overwrote a pending output");
+            CHECK(!disp->run_f11_decode_dec4(decode, dec_bufs, F11DecodeKind::kDec4Words, busy) &&
+                      busy.field == "in_flight",
+                  "sync_decode_dec4", "dec4 overwrote a pending output");
+            CHECK(!disp->run_phase0_f11_decode(reb_buf, exc_b_buf, shared, sc.rows, sc.k, esc.size(), busy) &&
+                      busy.field == "in_flight",
+                  "sync_phase0_decode", "Phase 0 decode overwrote a pending output");
+            CHECK(!disp->run_phase0_gemv_bf16(w_bf16_buf, x_f32_buf, shared, sc.rows, sc.k, busy) &&
+                      busy.field == "in_flight",
+                  "sync_phase0_bf16", "Phase 0 BF16 overwrote a pending output");
+            CHECK(!disp->run_phase0_gemv_f11(reb_buf, exc_b_buf, x_f32_buf, shared, sc.rows, sc.k, esc.size(), busy) &&
+                      busy.field == "in_flight",
+                  "sync_phase0_f11", "Phase 0 F11 overwrote a pending output");
+
+            SwiGluView sv;
+            sv.inter = 4;
+            sv.gate_up_bf16 = x_bf16_buf.slice(0, static_cast<uint64_t>(sv.inter) * 4ull);
+            sv.mid_bf16 = shared.slice(0, static_cast<uint64_t>(sv.inter) * 2ull);
+            sv.output_flags = kOutputBf16;
+            CHECK(!disp->run_swiglu(sv, {&x_bf16_buf, &shared, nullptr, nullptr}, busy) && busy.field == "in_flight",
+                  "sync_swiglu", "SwiGLU overwrote a pending output");
+
+            WeightedSumView wsv;
+            wsv.dim = sc.rows;
+            wsv.count = 1;
+            wsv.weights[0] = 1.0f;
+            wsv.inputs_bf16 = x_bf16_buf.slice(0, static_cast<uint64_t>(sc.rows) * 2ull);
+            wsv.sum_bf16 = shared.slice(0, static_cast<uint64_t>(sc.rows) * 2ull);
+            wsv.output_flags = kOutputBf16;
+            CHECK(!disp->run_weighted_sum(wsv, {&x_bf16_buf, &shared, nullptr, nullptr}, busy) &&
+                      busy.field == "in_flight",
+                  "sync_weighted_sum", "weighted sum overwrote a pending output");
+
+            CHECK(disp->wait(batch, timing, err) && memcmp(shared.contents(), ref_f32.data(), sc.rows * 4ull) == 0,
+                  "sync_pending_result", "the pending output changed");
+            CHECK(disp->time_gemv_batch(views, bufs, 2, kF11ControlVariant, timing, err) && timing.dispatches == 2 &&
+                      disp->run_f11_decode(decode, dec_bufs, err) && memcmp(shared.contents(), w.data(), nw * 2ull) == 0,
+                  "sync_after_wait", err.format());
+            CHECK(!disp->run_phase0_f11_decode(reb_buf, exc_b_buf, shared, sc.rows, sc.k, UINT64_MAX, busy) &&
+                      busy.field == "buffers" &&
+                      !disp->run_phase0_gemv_f11(reb_buf, exc_b_buf, x_f32_buf, shared, sc.rows, sc.k, UINT64_MAX,
+                                                 busy) &&
+                      busy.field == "buffers",
+                  "phase0_exc_overflow", "overflowing Phase 0 exception length was accepted");
+            reports.push_back({"synchronous_in_flight_conflicts", sc.rows, sc.k, 0, g_failures == before});
+        }
     }
 
     // 6. Non-contiguous slots in one shared buffer + boundary exception windows (empty, mod-4, exact kSlack).
@@ -1164,6 +1262,105 @@ int main(int argc, char **argv) {
         CHECK(memcmp(dec_out.contents(), w_a.data(), dec_bytes) == 0, "bind_ok_decode_a_cmp", "slot A decode mismatch");
 
         reports.push_back({"exception_binding_rejections", rows, k, 0, g_failures == before});
+
+        // A successful replacement (even with identical metadata) or a failed validation
+        // invalidates commands encoded against the old block. Slot B remains independent.
+        const int before_rebind = g_failures;
+        const F11KBinding bind_a{off_a, rows, k, base_a, len_a};
+        const F11KBinding bind_b{off_b, rows, k, base_b, len_b};
+        const ProjectionBuffers bufs_a{&w_buf, &win_a, &x_buf, &y16, &y32};
+        const auto encode_a = [&](CommandBatch &batch) {
+            return disp->begin_batch(batch, err) && disp->encode_gemv(batch, pv_a, bufs_a, kF11ControlVariant, err);
+        };
+        GemvTiming timing;
+        for (bool valid : {true, false}) {
+            fill_canaries();
+            CommandBatch stale;
+            CHECK(encode_a(stale), "rebind_encode", err.format());
+            F11KBinding replacement = bind_a;
+            if (!valid) ++replacement.exception_base;
+            CHECK(disp->bind_f11_k_block(w_buf, replacement, err) == valid, "rebind_replace", err.format());
+            CHECK(!disp->commit(stale, err) && err.field == "f11_binding" && !stale.in_flight(),
+                  "rebind_stale", "a batch used a replaced or invalidated binding");
+            if (stale.in_flight()) disp->wait(stale, timing, err);
+            CHECK(!disp->commit(stale, err) && err.field == "batch" && canaries_intact(),
+                  "rebind_failed_batch", "a stale batch wrote outputs or remained open");
+            CHECK(disp->bind_f11_k_block(w_buf, bind_a, err), "rebind_restore", err.format());
+        }
+        CommandBatch live;
+        CHECK(encode_a(live) && disp->bind_f11_k_block(w_buf, bind_b, err) && disp->commit(live, err),
+              "rebind_disjoint", err.format());
+        CHECK(!disp->bind_f11_k_block(w_buf, bind_a, err) && err.field == "in_flight",
+              "rebind_busy", "an in-flight block was rebound");
+        CHECK(disp->bind_f11_k_block(w_buf, bind_b, err), "rebind_other_slot", err.format());
+        {
+            std::unique_ptr<Dispatcher> other_disp;
+            CHECK(Dispatcher::create(kernels_path, phase0_kernels_path, other_disp, err) && other_disp,
+                  "rebind_other_disp_create", err.format());
+            if (other_disp) {
+                ComputeError other_err;
+                CHECK(!other_disp->wait(live, timing, other_err) && other_err.field == "batch" && live.in_flight(),
+                      "rebind_other_disp_wait", "another Dispatcher waited on a live batch");
+                CHECK(!other_disp->bind_f11_k_block(w_buf, bind_a, other_err) && other_err.field == "weights",
+                      "rebind_other_disp_bind", "another Dispatcher bound a foreign DeviceBuffer");
+                CHECK(!other_disp->run_gemv(pv_a, bufs_a, other_err) && other_err.field == "weights",
+                      "rebind_other_disp_gemv", "another Dispatcher ran a foreign DeviceBuffer");
+                CHECK(!other_disp->run_phase0_f11_decode(w_buf, win_a, dec_out, rows, k, len_a, other_err) &&
+                          other_err.field == "buffers",
+                      "rebind_other_disp_phase0", "another Dispatcher ran Phase 0 on a foreign DeviceBuffer");
+            }
+        }
+        CHECK(disp->wait(live, timing, err) && memcmp(y32.contents(), ref_a.data(), rows * 4ull) == 0 &&
+                  disp->run_gemv(pv_a, bufs_a, err) && disp->bind_f11_k_block(w_buf, bind_a, err),
+              "rebind_after_wait", err.format());
+        {
+            DeviceBuffer tmp_w;
+            CHECK(disp->alloc_shared(w_buf.bytes(), tmp_w, err), "rebind_tmp_alloc", err.format());
+            memcpy(tmp_w.contents(), w_buf.contents(), w_buf.bytes());
+            CHECK(disp->bind_f11_k_block(tmp_w, bind_a, err), "rebind_tmp_bind", err.format());
+
+            fill_canaries();
+            ProjectionView pv_tmp = pv_a;
+            pv_tmp.weights = tmp_w.slice(off_a, blk_bytes);
+            CommandBatch moved_ok_batch;
+            CHECK(disp->begin_batch(moved_ok_batch, err) &&
+                      disp->encode_gemv(moved_ok_batch, pv_tmp, {&tmp_w, &win_a, &x_buf, &y16, &y32},
+                                        kF11ControlVariant, err),
+                  "rebind_move_ok_encode", err.format());
+            DeviceBuffer moved_ok_w = std::move(tmp_w);
+            CHECK(disp->commit(moved_ok_batch, err) && disp->wait(moved_ok_batch, timing, err) &&
+                      memcmp(y32.contents(), ref_a.data(), rows * 4ull) == 0,
+                  "rebind_move_ok_commit", err.format());
+
+            fill_canaries();
+            pv_tmp.weights = moved_ok_w.slice(off_a, blk_bytes);
+            CommandBatch moved_batch;
+            CHECK(disp->begin_batch(moved_batch, err) &&
+                      disp->encode_gemv(moved_batch, pv_tmp, {&moved_ok_w, &win_a, &x_buf, &y16, &y32},
+                                        kF11ControlVariant, err),
+                  "rebind_move_encode", err.format());
+            DeviceBuffer moved_w = std::move(moved_ok_w);
+            CHECK(disp->bind_f11_k_block(moved_w, bind_a, err) && !disp->commit(moved_batch, err) &&
+                      err.field == "f11_binding" && !moved_batch.in_flight(),
+                  "rebind_move_commit", "a batch survived rebind after DeviceBuffer move");
+            CHECK(!disp->commit(moved_batch, err) && err.field == "batch" && canaries_intact(),
+                  "rebind_move_poisoned", "stale moved batch remained open or wrote outputs");
+
+            fill_canaries();
+            ProjectionView pv_dead = pv_a;
+            pv_dead.weights = moved_w.slice(off_a, blk_bytes);
+            CommandBatch dead_batch;
+            CHECK(disp->begin_batch(dead_batch, err) &&
+                      disp->encode_gemv(dead_batch, pv_dead, {&moved_w, &win_a, &x_buf, &y16, &y32},
+                                        kF11ControlVariant, err),
+                  "rebind_destroy_encode", err.format());
+            moved_w = DeviceBuffer{};
+            CHECK(!disp->commit(dead_batch, err) && err.field == "f11_binding" && !dead_batch.in_flight(),
+                  "rebind_destroy_commit", "a batch committed after its weight DeviceBuffer was destroyed");
+            CHECK(!disp->commit(dead_batch, err) && err.field == "batch" && canaries_intact(),
+                  "rebind_destroy_poisoned", "destroyed-weight batch remained open or wrote outputs");
+        }
+        reports.push_back({"f11_binding_lifetime", rows, k, 0, g_failures == before_rebind});
     }
 
     // 11. The branchless four-value decode, bit for bit: every BF16 pattern (nonfinite ones

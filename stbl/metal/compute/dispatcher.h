@@ -84,9 +84,11 @@ struct CombineBuffers {
 // add dispatches that run in the order they were encoded, commit() submits it without waiting
 // and wait() blocks until it has completed. Between commit() and wait() the submission is in
 // flight: every DeviceBuffer it uses must stay alive, and nothing else may write a range it
-// reads or read or write a range it writes. commit() enforces the second rule against other
-// submissions in flight; host code touching those bytes is the caller's to avoid.
-// A batch must not outlive its Dispatcher. Destroying a committed batch waits for it.
+// reads or read or write a range it writes. commit(), synchronous run_* / time_gemv_batch calls,
+// and bind_f11_k_block() enforce that rule against submissions in flight; host code touching
+// those bytes is the caller's to avoid.
+// A batch belongs to the Dispatcher that opened it and must not outlive it; another Dispatcher
+// refuses encode, commit and wait calls on it. Destroying a committed batch waits for it.
 class CommandBatch {
 public:
     CommandBatch();
@@ -123,13 +125,16 @@ public:
     const CompilerSettings &compiler_settings() const;
     bool has_phase0_controls() const;
 
+    // Allocates a shared buffer owned by this Dispatcher; another Dispatcher refuses operations on it.
     bool alloc_shared(uint64_t bytes, DeviceBuffer &out, ComputeError &err) const;
 
     // Validates a packed F11 K block already copied into `weights` against its exception range
     // and records the binding on the buffer. Call once per block at load time. run_f11_decode
     // and F11 run_gemv reject any view whose offset, shape or exception range has no matching
     // binding, so a kernel never follows row records the view's range was not checked against.
-    // Bind again after rewriting the block's bytes.
+    // Fails with field "in_flight" without dropping the existing binding if the block range is
+    // currently in flight. Replacing or invalidating a binding invalidates any batch already
+    // encoded against it. Bind again after rewriting the block's bytes.
     bool bind_f11_k_block(DeviceBuffer &weights, const F11KBinding &binding, ComputeError &err) const;
 
     bool run_f11_decode(const DecodeView &view, const DecodeBuffers &bufs, ComputeError &err) const;
@@ -181,11 +186,13 @@ public:
                              const WeightedSumBuffers &bufs,
                              ComputeError &err) const;
     bool encode_combine(CommandBatch &batch, const CombineView &view, const CombineBuffers &bufs, ComputeError &err) const;
-    // Submits the batch and returns at once. Fails with field "in_flight", leaving the batch
-    // open for another commit, when it would write a range a submission in flight uses or read
-    // one it writes.
+    // Submits the batch and returns at once. Fails with field "f11_binding" and invalidates the
+    // batch if an encoded F11 block was replaced, invalidated or destroyed after encode. Fails
+    // with field "in_flight", leaving the batch open for another commit, when it would write a
+    // range a submission in flight uses or read one it writes.
     bool commit(CommandBatch &batch, ComputeError &err) const;
-    // Blocks until the committed batch has completed. Wall time runs from commit().
+    // Blocks until the committed batch has completed. Wall time runs from commit(). Refuses
+    // batches opened by another Dispatcher.
     bool wait(CommandBatch &batch, GemvTiming &timing, ComputeError &err) const;
 
     // Unchanged Phase 0 kernel controls.
