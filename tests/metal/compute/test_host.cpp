@@ -2241,12 +2241,53 @@ void test_resident_stage_and_fixture() {
     bad.shared_down = inf_down.data();
     stage_refused("stage_reject_inf_down", bad, "nonfinite");
 
-    const LayerResidentOffsets at = layer_resident_offsets(shape);
+    LayerResidentOffsets at;
+    CHECK(layer_resident_offsets(shape, at, err), "stage_offsets_ok", err.format());
     CHECK(at.router == 0 && at.shared_gate_up == 256ull * 512 * 2 && at.shared_down == at.shared_gate_up + 1024ull * 512 * 2 &&
               at.gate_row == at.shared_down + 512ull * 512 * 2 && at.total_bytes == at.gate_row + 4096,
           "stage_offsets", "offsets of a 512-wide layer");
-    CHECK(layer_resident_offsets(kQwen4MoeSublayerShape).total_bytes == 7356416ull, "stage_offsets_qwen4",
-          "a Qwen4 layer's staged matrices are not 7,356,416 bytes");
+    {
+        LayerResidentOffsets q;
+        CHECK(layer_resident_offsets(kQwen4MoeSublayerShape, q, err) && q.router == 0 && q.shared_gate_up == 1048576ull &&
+                  q.shared_down == 5242880ull && q.gate_row == 7340032ull && q.total_bytes == 7356416ull,
+              "stage_offsets_qwen4", "a Qwen4 layer's staged matrices are not 7,356,416 bytes in the documented order");
+        // The largest dimensions the planner takes. Every size is a multiple of 16, so the
+        // regions follow each other without padding, and the total is far below 2^64.
+        MoeSublayerShape big = kQwen4MoeSublayerShape;
+        big.routed.num_experts = 1024;
+        big.routed.hidden = 536870400;  // 2^29 - 512
+        big.shared_inter = 268434944;   // 2^28 - 512
+        const uint64_t H = 536870400ull, S = 268434944ull;
+        CHECK(layer_resident_offsets(big, q, err) && q.router == 0 && q.shared_gate_up == 2048ull * H &&
+                  q.shared_down == 2048ull * H + 4ull * S * H && q.gate_row == 2048ull * H + 6ull * S * H &&
+                  q.total_bytes == 2056ull * H + 6ull * S * H,
+              "stage_offsets_largest", err.format());
+        // A refused shape leaves no offsets behind.
+        const auto offsets_refused = [&](const char *name, const MoeSublayerShape &s, const char *field) {
+            LayerResidentOffsets o;
+            o.router = o.shared_gate_up = o.shared_down = o.gate_row = o.total_bytes = 77;
+            ComputeError e;
+            const bool ok = layer_resident_offsets(s, o, e);
+            CHECK(!ok && e.field == field && o.router == 0 && o.shared_gate_up == 0 && o.shared_down == 0 &&
+                      o.gate_row == 0 && o.total_bytes == 0,
+                  name, ok ? std::string("shape was accepted") : e.format());
+        };
+        MoeSublayerShape bad = kQwen4MoeSublayerShape;
+        bad.routed.hidden = bad.shared_inter = 1879048192;  // 7 * 2^28: these sizes add up past 2^64
+        offsets_refused("stage_offsets_reject_wrap", bad, "shape");
+        bad = big;
+        bad.routed.hidden += 512;
+        offsets_refused("stage_offsets_reject_hidden", bad, "shape");
+        bad = big;
+        bad.shared_inter += 512;
+        offsets_refused("stage_offsets_reject_shared_inter", bad, "shape");
+        bad = kQwen4MoeSublayerShape;
+        bad.shared_inter = 0;
+        offsets_refused("stage_offsets_reject_zero", bad, "shape");
+        bad = kQwen4MoeSublayerShape;
+        bad.routed.num_experts = 250;
+        offsets_refused("stage_offsets_reject_experts", bad, "num_experts");
+    }
     std::vector<uint8_t> dst(at.total_bytes + 32, 0xEE);
     CHECK(copy_layer_residents(res, shape, dst.data() + 16, at.total_bytes, err), "stage_copy", err.format());
     CHECK(dst[15] == 0xEE && dst[16 + at.total_bytes] == 0xEE &&
@@ -2259,6 +2300,102 @@ void test_resident_stage_and_fixture() {
     wrong.gate_row.resize(h);
     CHECK(!copy_layer_residents(wrong, shape, dst.data(), at.total_bytes, err) && err.field == "residents",
           "stage_copy_one_row", err.format());
+
+    // Where a layer's staged matrices sit in a device buffer. Nothing is described unless the
+    // whole layer fits at the base, so no range can wrap around 2^64 into the buffer.
+    {
+        const MoeSublayerShape q4 = kQwen4MoeSublayerShape;
+        const uint64_t total = 7356416ull;
+        const BufferId id = 900;
+        const auto is = [](const ReadyProjection &p, BufferId buffer, uint64_t bytes, uint64_t offset, uint64_t length) {
+            return p.layout == WeightLayout::kBf16RowMajor && p.weights == nullptr && p.weights_slice.buffer_id == buffer &&
+                   p.weights_slice.buffer_bytes == bytes && p.weights_slice.offset_bytes == offset &&
+                   p.weights_slice.length_bytes == length;
+        };
+        const auto empty = [](const ReadyProjection &p) {
+            return p.weights == nullptr && p.weights_slice.buffer_id == kInvalidBufferId &&
+                   p.weights_slice.buffer_bytes == 0 && p.weights_slice.offset_bytes == 0 && p.weights_slice.length_bytes == 0;
+        };
+        ReadyRouter rt;
+        ReadySharedExpert sh;
+        // A buffer of exactly the layer's size, at its start.
+        CHECK(describe_layer_resident_ranges(id, total, 0, q4, rt, sh, err), "stage_describe_exact_fit", err.format());
+        CHECK(is(rt.weights, id, total, 0, 1048576) && is(sh.gate_up, id, total, 1048576, 4194304) &&
+                  is(sh.down, id, total, 5242880, 2097152) && is(sh.gate_row, id, total, 7340032, 16384),
+              "stage_describe_exact_fit_ranges", "the four matrices are not at their offsets with their own lengths");
+        // A base that is not zero: the last place a layer fits in a larger buffer.
+        const uint64_t room = total + 4096;
+        CHECK(describe_layer_resident_ranges(id, room, 4096, q4, rt, sh, err), "stage_describe_last_base", err.format());
+        CHECK(is(rt.weights, id, room, 4096, 1048576) && is(sh.gate_up, id, room, 4096 + 1048576, 4194304) &&
+                  is(sh.down, id, room, 4096 + 5242880, 2097152) && is(sh.gate_row, id, room, 4096 + 7340032, 16384) &&
+                  sh.gate_row.weights_slice.offset_bytes + sh.gate_row.weights_slice.length_bytes == room,
+              "stage_describe_last_base_ranges", "the four matrices are not at the base plus their offsets");
+
+        // The requests take what was described. The shared expert alone does not look at the
+        // router's range.
+        MoeSublayerRequest shared_only;
+        shared_only.shape = q4;
+        shared_only.parts = kMoePartShared;
+        shared_only.shared = &sh;
+        shared_only.input_slice = BufferSlice{300, 8192, 4096, 4096};
+        shared_only.scratch_slice = BufferSlice{400, 1 << 20, 65536, 69136};
+        {
+            RouterRequest rreq;
+            rreq.shape = q4;
+            rreq.router = &rt;
+            rreq.input_slice = shared_only.input_slice;
+            rreq.scratch_slice = shared_only.scratch_slice;
+            RouterPlan rplan;
+            CHECK(plan_router(rreq, rplan, err) && rplan.view.weights.offset_bytes == 4096 &&
+                      rplan.view.weights.length_bytes == 1048576,
+                  "stage_describe_router_plans", err.format());
+            const ReadyRouter no_router;
+            rt = no_router;
+            MoeSublayerPlan plan;
+            CHECK(plan_moe_sublayer(shared_only, plan, err) && plan.dispatches == 4 &&
+                      plan.shared.gate_up.weights.offset_bytes == 4096 + 1048576 &&
+                      plan.shared.down.weights.offset_bytes == 4096 + 5242880 &&
+                      plan.shared.gate_row.weights.offset_bytes == 4096 + 7340032,
+                  "stage_describe_shared_only_plans", err.format());
+        }
+
+        // Each refusal starts from descriptors a good call filled, and must leave all four empty.
+        const auto describe_refused = [&](const char *name, BufferId buffer, uint64_t bytes, uint64_t base,
+                                          const MoeSublayerShape &s, const char *field) {
+            ComputeError e;
+            const bool filled = describe_layer_resident_ranges(id, room, 4096, q4, rt, sh, e);
+            const bool ok = describe_layer_resident_ranges(buffer, bytes, base, s, rt, sh, e);
+            CHECK(filled && !ok && e.field == field, name, ok ? std::string("placement was accepted") : e.format());
+            CHECK(empty(rt.weights) && empty(sh.gate_up) && empty(sh.down) && empty(sh.gate_row), name,
+                  "a refused placement left a range described");
+        };
+        // base + 1048576 is 2^64: the router's range would be invalid, but the three shared
+        // ranges would wrap to offsets 0, 4194304 and 6291456, all inside the buffer.
+        const uint64_t wrapped = UINT64_MAX - 1048575ull;
+        describe_refused("stage_describe_reject_wrapped_base", id, total, wrapped, q4, "residents");
+        {
+            // What a wrapped base used to give: a shared expert the planner took, because a
+            // request without the router never looked at the one range that was out of bounds.
+            MoeSublayerPlan plan;
+            ComputeError e;
+            const bool planned = plan_moe_sublayer(shared_only, plan, e);
+            CHECK(!planned && e.field == "shared", "stage_describe_wrapped_base_not_planned",
+                  planned ? "a shared expert described at a wrapped base was planned with " +
+                                std::to_string(plan.dispatches) + " dispatches"
+                          : e.format());
+        }
+        describe_refused("stage_describe_reject_top_base", id, total, UINT64_MAX - 15ull, q4, "residents");
+        describe_refused("stage_describe_reject_unaligned_base", id, room, 4088, q4, "residents");
+        describe_refused("stage_describe_reject_base_past_last", id, room, 4096 + 16, q4, "residents");
+        describe_refused("stage_describe_reject_base_at_end", id, room, room, q4, "residents");
+        describe_refused("stage_describe_reject_base_past_end", id, room, room + 16, q4, "residents");
+        describe_refused("stage_describe_reject_short_buffer", id, total - 1, 0, q4, "residents");
+        describe_refused("stage_describe_reject_empty_buffer", id, 0, 0, q4, "residents");
+        describe_refused("stage_describe_reject_invalid_buffer", kInvalidBufferId, total, 0, q4, "residents");
+        MoeSublayerShape bad = q4;
+        bad.routed.hidden = bad.shared_inter = 1879048192;
+        describe_refused("stage_describe_reject_shape", id, total, 0, bad, "shape");
+    }
 
     // The scenarios route what they are built to route.
     for (const auto &sc : scenarios) {
