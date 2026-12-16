@@ -375,6 +375,13 @@ inline bool first_image_difference(const SublayerImage &want,
                 memcpy(&va, a + i * rg.elem_bytes, rg.elem_bytes);
                 memcpy(&vb, b + i * rg.elem_bytes, rg.elem_bytes);
                 const bool measured = by_distance && i < rg.values;
+                // The distance of a value no sigmoid or SiLU can have is recorded too, so that
+                // the statistics of a refused comparison do not read as within the bound.
+                if (measured && va != vb) {
+                    const uint32_t ulp = ulp_diff_f32_flushed(f32_from_bits(vb), f32_from_bits(va));
+                    uint32_t &worst = is_sig ? host_exp->sig_ulp : host_exp->silu_max_ulp;
+                    worst = std::max(worst, ulp);
+                }
                 if (measured && !exp_stage_value_possible(is_sig, vb)) {
                     snprintf(buf, sizeof buf, "%s%s element %llu: actual 0x%08x is not %s", rg.name.c_str(),
                              ranked ? (" rank " + std::to_string(t)).c_str() : "",
@@ -386,8 +393,6 @@ inline bool first_image_difference(const SublayerImage &want,
                 if (measured) {
                     const float host = f32_from_bits(va), device = f32_from_bits(vb);
                     const uint32_t ulp = ulp_diff_f32_flushed(device, host);
-                    uint32_t &worst = is_sig ? host_exp->sig_ulp : host_exp->silu_max_ulp;
-                    worst = std::max(worst, ulp);
                     if (is_sig && f32_to_bf16_rne(device) != f32_to_bf16_rne(host)) host_exp->sig_rounds_apart = true;
                     if (ulp <= host_exp->max_ulp) continue;
                     snprintf(buf, sizeof buf, "%s%s element %llu: expected 0x%08x, actual 0x%08x, %u ULP apart with %u allowed",

@@ -5785,7 +5785,14 @@ void test_sublayer_fixtures_and_compare() {
             put_word(got, c.offset, c.device);
             fixtures::ExpStageDistance d;
             const bool differs = compare(want, got, d);
-            CHECK(differs == c.differs && (!differs || contains(where, c.where)) && d.sig_ulp <= 1u && d.silu_max_ulp <= 1u,
+            // The distance is recorded for a refused value too, so a NaN beside a finite host
+            // word is as far as a distance goes; every other case here is at most one ULP.
+            const uint32_t distance =
+                c.host == c.device ? 0u : ulp_diff_f32_flushed(f32_from_bits(c.device), f32_from_bits(c.host));
+            const bool is_sig = c.offset == sig_at;
+            CHECK(differs == c.differs && (!differs || contains(where, c.where)) &&
+                      (is_sig ? d.sig_ulp : d.silu_max_ulp) == distance && (is_sig ? d.silu_max_ulp : d.sig_ulp) == 0u &&
+                      (distance <= 1u || std::string(c.name) == "silu_nan"),
                   (std::string("exp_value_") + c.name).c_str(), where);
         }
         // Bit for bit, as two runs of one device are compared, equal words stay equal.
