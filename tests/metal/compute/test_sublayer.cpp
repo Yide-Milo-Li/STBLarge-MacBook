@@ -563,6 +563,82 @@ SigmoidPopulation host_sigmoid_population() {
     return out;
 }
 
+// The combine kernel on its own for each of up to 256 gates, one dispatch a gate in one
+// submission: the FP32 sigmoid of each gate before its rounding.
+bool standalone_sigmoids(const Dispatcher &disp, const std::vector<uint16_t> &gates, std::vector<float> &sig, ComputeError &err) {
+    const size_t n = gates.size();
+    sig.assign(n, 0.0f);
+    if (n == 0 || n > 256) {
+        err.field = "fixture";
+        err.message = "standalone_sigmoids takes 1 to 256 gates";
+        return false;
+    }
+    DeviceBuffer gates_buf, shared_buf, gated_buf, sig_buf;
+    if (!disp.alloc_shared(n * 2, gates_buf, err) || !disp.alloc_shared(2, shared_buf, err) ||
+        !disp.alloc_shared(n * 2, gated_buf, err) || !disp.alloc_shared(n * 4, sig_buf, err)) {
+        return false;
+    }
+    const uint16_t one = 0x3f80u;
+    memcpy(gates_buf.contents(), gates.data(), n * 2);
+    memcpy(shared_buf.contents(), &one, 2);
+    memset(gated_buf.contents(), kCanary, n * 2);
+    memset(sig_buf.contents(), kCanary, n * 4);
+    CommandBatch batch;
+    GemvTiming timing;
+    if (!disp.begin_batch(batch, err)) return false;
+    for (size_t i = 0; i < n; ++i) {
+        CombineView v;
+        v.dim = 1;
+        v.gate_bf16 = gates_buf.slice(i * 2, 2);
+        v.shared_bf16 = shared_buf.slice(0, 2);
+        v.gated_bf16 = gated_buf.slice(i * 2, 2);
+        v.sig_f32 = sig_buf.slice(i * 4, 4);
+        v.output_flags = kOutputGated | kOutputAuxF32;
+        if (!disp.encode_combine(batch, v, {&gates_buf, &shared_buf, nullptr, nullptr, &gated_buf, &sig_buf}, err)) return false;
+    }
+    if (!disp.commit(batch, err) || !disp.wait(batch, timing, err)) return false;
+    ++g_submissions;
+    memcpy(sig.data(), sig_buf.contents(), n * 4);
+    return true;
+}
+
+// What the comparisons with the host would have found without the anchor at the device's
+// sigmoid, over the fully traced runs given to tally_unanchored.
+struct UnanchoredTally {
+    uint32_t runs = 0;
+    uint32_t runs_differing = 0;
+    uint64_t gated_elements = 0;
+    uint64_t out_elements = 0;
+};
+UnanchoredTally g_unanchored;
+
+// The gated vector and the output that the host's own sigmoid gives for the gate, the shared
+// output and the routed sum this run left, against the ones the run left. Those three are the
+// run's own: its comparison with the anchored reference checks them bit for bit, so the count
+// is the number of values the reference without an anchor differs in. Nothing fails here: a
+// difference is the device's sigmoid rounding to another BF16 word, which the anchor allows.
+void tally_unanchored(const fixtures::SublayerImage &run) {
+    const MoeSublayerLayout &l = run.layout;
+    const size_t h = static_cast<size_t>(run.shape.routed.hidden);
+    if (l.gated_bf16 == kNoScratchRegion || run.out.size() != h || run.scratch.size() != l.total_bytes) return;
+    uint16_t gate = 0;
+    std::vector<uint16_t> shared(h), routed(h), left_gated(h), want_gated(h), want_out(h);
+    memcpy(&gate, run.scratch.data() + l.shared_gate_bf16, 2);
+    memcpy(shared.data(), run.scratch.data() + l.shared_down_bf16, h * 2);
+    memcpy(routed.data(), run.scratch.data() + l.routed_sum_bf16, h * 2);
+    memcpy(left_gated.data(), run.scratch.data() + l.gated_bf16, h * 2);
+    moe_combine_ref(gate, shared.data(), routed.data(), run.shape.routed.hidden, want_out.data(), want_gated.data(), nullptr);
+    uint64_t gated_diffs = 0, out_diffs = 0;
+    for (size_t d = 0; d < h; ++d) {
+        gated_diffs += left_gated[d] != want_gated[d] ? 1u : 0u;
+        out_diffs += run.out[d] != want_out[d] ? 1u : 0u;
+    }
+    ++g_unanchored.runs;
+    g_unanchored.runs_differing += (gated_diffs != 0 || out_diffs != 0) ? 1u : 0u;
+    g_unanchored.gated_elements += gated_diffs;
+    g_unanchored.out_elements += out_diffs;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -910,12 +986,18 @@ int main(int argc, char **argv) {
                     CHECK(same_ids_and_weights(other_bf16.routes, other_bf16.selected, 8), tag,
                           "the routes used are not the ones selected for this input");
                     expect_host(tag, other_bf16, ref);
+                    tally_unanchored(other_bf16);
                     expect_same(tag, "F11 against the BF16 path", other_bf16, other);
                     CHECK(rounded_weights_differ(bf16_runs[0].routes, other_bf16.routes, 8), tag,
                           "the second input's weights round to the first input's BF16 words: a run that kept the "
                           "first input's routes would not be told apart");
                 }
             }
+        }
+        // The scenarios' BF16 runs above were compared with references anchored at their own
+        // sigmoid: what the host's sigmoid alone would have given is counted for the report.
+        for (size_t si = 0; si < kMissing; ++si) {
+            if (bf16_runs[si].ok) tally_unanchored(bf16_runs[si]);
         }
         reports.push_back({"sublayer_recomputed_routes", g_failures == before});
     }
@@ -929,28 +1011,57 @@ int main(int argc, char **argv) {
     // references match.
     bool boundary_gate_rounds_apart = false;
     uint16_t boundary_gate = 0;
+    // The FP32 sigmoid of that gate for the report: the host's, the combine kernel's on its own
+    // and the sublayer's. The last two are there once they were measured.
+    uint32_t boundary_sig_host = 0, boundary_sig_alone = 0, boundary_sig_composed = 0;
+    bool boundary_alone_measured = false, boundary_composed_measured = false;
+    // The output element that shows the gate's rounding in the final result.
+    bool controlled_ran = false;
+    uint16_t controlled_out = 0, controlled_out_unanchored = 0;
     {
         const int before = g_failures;
         const char *tag = "sigmoid_boundary_gate";
         const fixtures::BoundaryGate near = fixtures::find_boundary_gate(kExpMaxUlp);
         CHECK(near.found, tag, "no gate has a sigmoid within the exp bound of a rounding boundary");
         boundary_gate = rounds_apart_gate != kNoGate ? static_cast<uint16_t>(rounds_apart_gate) : near.gate;
+        // The host's sigmoid of the gate by the formula itself, not through the reference.
+        const float host_sig = 1.0f / (1.0f + std::exp(-bf16_to_f32(boundary_gate)));
+        boundary_sig_host = f32_bits(host_sig);
+        // The combine kernel on its own, as in the sweep, with its FP32 sigmoid kept.
+        std::vector<float> alone;
+        boundary_alone_measured = standalone_sigmoids(disp, {boundary_gate}, alone, err);
+        CHECK(boundary_alone_measured, tag, "the combine kernel on its own: " + err.format());
+        if (boundary_alone_measured) boundary_sig_alone = f32_bits(alone[0]);
+
         fixtures::SharedExpertWeights shared = shareds[0];
         shared.gate_row = fixtures::exact_gate_row(small.routed.hidden, boundary_gate);
         DeviceLayer layer;
-        CHECK(load_layer(disp, small, routers[0], shared, layer, err), tag, err.format());
+        const bool layer_loaded = load_layer(disp, small, routers[0], shared, layer, err);
+        CHECK(layer_loaded, tag, err.format());
         RunSpec spec;
         spec.slots = &set.bf16.slots;
         spec.trace_flags = kTraceAll;
-        const SublayerRun bf16 = run_sublayer(disp, std::string(tag) + "_bf16", small, layer, spec, x_small);
+        const SublayerRun bf16 =
+            layer_loaded ? run_sublayer(disp, std::string(tag) + "_bf16", small, layer, spec, x_small) : SublayerRun{};
         if (bf16.ok) {
             const float dev_sig = fixtures::traced_sig_f32(bf16);
+            boundary_composed_measured = true;
+            boundary_sig_composed = f32_bits(dev_sig);
             fixtures::SublayerReference anchored, unanchored;
             const bool ref_ok =
                 fixtures::moe_sublayer_ref(small, routers[0], shared, set.weights, x_small.data(), nullptr, anchored, &dev_sig) &&
                 fixtures::moe_sublayer_ref(small, routers[0], shared, set.weights, x_small.data(), nullptr, unanchored);
             CHECK(ref_ok && anchored.gate_bf16 == boundary_gate, tag, "the fixture's gate row does not give the gate");
             if (ref_ok) {
+                CHECK(f32_bits(anchored.sig_f32) == f32_bits(host_sig), tag,
+                      "the reference's own sigmoid is not the formula's");
+                // One kernel, one gate: the sublayer's sigmoid is the value the kernel gave on
+                // its own, not only a value that rounds the same way.
+                char sig_msg[128];
+                snprintf(sig_msg, sizeof sig_msg, "0x%08x in the sublayer, 0x%08x on its own", boundary_sig_composed,
+                         boundary_sig_alone);
+                CHECK(boundary_alone_measured && boundary_sig_composed == boundary_sig_alone, tag,
+                      std::string("the FP32 sigmoid of the gate is ") + sig_msg);
                 boundary_gate_rounds_apart = f32_to_bf16_rne(dev_sig) != f32_to_bf16_rne(anchored.sig_f32);
                 CHECK(boundary_gate_rounds_apart == (rounds_apart_gate != kNoGate), tag,
                       "the sublayer's sigmoid of this gate does not round as the combine kernel's did on its own");
@@ -964,6 +1075,7 @@ int main(int argc, char **argv) {
                     fixtures::first_image_difference(fixtures::reference_image(bf16, unanchored), bf16, {}, {}, where, &dist);
                 CHECK(differs == boundary_gate_rounds_apart && (!differs || where.rfind("gated_bf16", 0) == 0), tag,
                       "against the unanchored reference: " + (differs ? where : std::string("no difference")));
+                tally_unanchored(bf16);
                 RunSpec f = spec;
                 f.slots = &configs[1].experts->slots;
                 f.gate_up_variant = configs[1].gate_up;
@@ -972,7 +1084,123 @@ int main(int argc, char **argv) {
                             run_sublayer(disp, std::string(tag) + "_f11", small, layer, f, x_small));
             }
         }
+
+        // The same gate with one output element under control, to follow the sigmoid's
+        // rounding into the final result. Row kMidRow of the shared gate and up projections
+        // holds 32 and 1/32 in the column where the input is 1.0: SiLU of 32 is 32 whatever the
+        // last bits of exp are, since exp(-32) is far below half an ULP of 1, so the SwiGLU
+        // value of that row is exactly 1. Row kElem of the shared down projection holds 1.0 in
+        // column kMidRow and zeros elsewhere, and row kElem of every routed down projection is
+        // zero. Element kElem of the shared output is then 1.0 and of the routed sum +0.0, and
+        // the output there is the word the sigmoid rounds to: the device's with the anchor,
+        // the host's without.
+        const size_t kElem = 5, kMidRow = 3;
+        const size_t hid = static_cast<size_t>(small.routed.hidden), mid = static_cast<size_t>(small.shared_inter);
+        fixtures::SharedExpertWeights ctl_shared = shared;
+        for (size_t c = 0; c < hid; ++c) ctl_shared.gate[kMidRow * hid + c] = ctl_shared.up[kMidRow * hid + c] = 0x0000u;
+        ctl_shared.gate[kMidRow * hid + fixtures::kBoostColumn] = 0x4200u;  // 32
+        ctl_shared.up[kMidRow * hid + fixtures::kBoostColumn] = 0x3d00u;    // 1/32
+        for (size_t j = 0; j < mid; ++j) ctl_shared.down[kElem * mid + j] = 0x0000u;
+        ctl_shared.down[kElem * mid + kMidRow] = 0x3f80u;
+        std::vector<fixtures::RoutedExpertWeights> ctl_weights = set.weights;
+        for (fixtures::RoutedExpertWeights &e : ctl_weights) {
+            for (size_t j = 0; j < static_cast<size_t>(small.routed.inter); ++j) {
+                e.down[kElem * static_cast<size_t>(small.routed.inter) + j] = 0x0000u;
+            }
+        }
+        DeviceExperts ctl_experts;
+        DeviceLayer ctl_layer;
+        const bool ctl_loaded = load_bf16(disp, ctl_weights, identity_order(ctl_weights.size()), ctl_experts, err) &&
+                                load_layer(disp, small, routers[0], ctl_shared, ctl_layer, err);
+        CHECK(ctl_loaded, tag, "the controlled element's fixture: " + err.format());
+        spec.slots = &ctl_experts.slots;
+        const std::string ctl_tag = std::string(tag) + "_controlled";
+        const SublayerRun ctl = ctl_loaded ? run_sublayer(disp, ctl_tag, small, ctl_layer, spec, x_small) : SublayerRun{};
+        if (ctl.ok) {
+            const float dev_sig = fixtures::traced_sig_f32(ctl);
+            fixtures::SublayerReference anchored, unanchored;
+            const bool ref_ok = fixtures::moe_sublayer_ref(small, routers[0], ctl_shared, ctl_weights, x_small.data(), nullptr,
+                                                           anchored, &dev_sig) &&
+                                fixtures::moe_sublayer_ref(small, routers[0], ctl_shared, ctl_weights, x_small.data(), nullptr,
+                                                           unanchored);
+            CHECK(ref_ok, ctl_tag.c_str(), "reference failed");
+            if (ref_ok) {
+                const auto word_at = [&](uint64_t region) {
+                    uint16_t w = 0;
+                    memcpy(&w, ctl.scratch.data() + region + kElem * 2, 2);
+                    return w;
+                };
+                const uint16_t got_gated = word_at(ctl.layout.gated_bf16), got_out = ctl.out[kElem];
+                // What the element is by its construction, from the two sigmoids alone.
+                const uint16_t want_anchored = f32_to_bf16_rne(dev_sig), want_unanchored = f32_to_bf16_rne(host_sig);
+                char msg[200];
+                snprintf(msg, sizeof msg,
+                         "shared 0x%04x, routed sum 0x%04x, gated 0x%04x, out 0x%04x; the device's sigmoid rounds to "
+                         "0x%04x, the host's to 0x%04x",
+                         word_at(ctl.layout.shared_down_bf16), word_at(ctl.layout.routed_sum_bf16), got_gated, got_out,
+                         want_anchored, want_unanchored);
+                CHECK(word_at(ctl.layout.shared_down_bf16) == 0x3f80u && word_at(ctl.layout.routed_sum_bf16) == 0x0000u,
+                      ctl_tag.c_str(), std::string("the element is not under control: ") + msg);
+                CHECK(!boundary_composed_measured || f32_bits(dev_sig) == boundary_sig_composed, ctl_tag.c_str(),
+                      "the sigmoid of the gate changed between two sublayers");
+                expect_host(ctl_tag, ctl, anchored);
+                tally_unanchored(ctl);
+                CHECK(got_gated == want_anchored && got_out == want_anchored, ctl_tag.c_str(),
+                      std::string("the output does not follow the device's sigmoid: ") + msg);
+                CHECK(anchored.out_bf16[kElem] == want_anchored && unanchored.out_bf16[kElem] == want_unanchored,
+                      ctl_tag.c_str(), std::string("the references do not give the expected element: ") + msg);
+                // The rounding reaches the output exactly when the two sigmoids round apart.
+                const bool apart = want_anchored != want_unanchored;
+                std::string where;
+                const bool out_differs =
+                    fixtures::first_image_difference(fixtures::reference_image(ctl, unanchored), ctl, {}, {"out"}, where);
+                CHECK(apart == boundary_gate_rounds_apart && out_differs == apart, ctl_tag.c_str(),
+                      "the output against the unanchored reference: " + (out_differs ? where : std::string("no difference")));
+                controlled_ran = true;
+                controlled_out = got_out;
+                controlled_out_unanchored = unanchored.out_bf16[kElem];
+            }
+        }
         reports.push_back({"sublayer_sigmoid_boundary_gate", g_failures == before});
+    }
+
+    // 2c. The gates whose sigmoid is subnormal on the host: -87.5, -88 and -88.5, where exp is
+    // just short of overflowing. A device may flush such a value to zero, and the distance rule
+    // of the comparisons with the host counts that as no distance. What this device does with
+    // each is measured for the report.
+    bool flush_measured = false;
+    uint32_t flush_gates = 0, flush_zero = 0, flush_subnormal = 0, flush_normal = 0;
+    {
+        const int before = g_failures;
+        const char *tag = "sigmoid_flush_gates";
+        const uint16_t one = 0x3f80u;
+        std::vector<uint16_t> gates;
+        std::vector<float> host;
+        for (uint32_t b = 0; b < 65536u; ++b) {
+            if (!bf16_is_finite(static_cast<uint16_t>(b))) continue;
+            float sig = 0.0f;
+            moe_combine_ref(static_cast<uint16_t>(b), &one, nullptr, 1, nullptr, nullptr, &sig);
+            if ((f32_bits(sig) & 0x7f800000u) != 0u || f32_bits(sig) == 0u) continue;
+            gates.push_back(static_cast<uint16_t>(b));
+            host.push_back(sig);
+        }
+        flush_gates = static_cast<uint32_t>(gates.size());
+        CHECK(gates == std::vector<uint16_t>({0xc2afu, 0xc2b0u, 0xc2b1u}), tag,
+              "the host's subnormal sigmoids are not those of -87.5, -88 and -88.5: " + std::to_string(gates.size()) + " gates");
+        std::vector<float> device;
+        flush_measured = !gates.empty() && gates.size() <= 256 && standalone_sigmoids(disp, gates, device, err);
+        CHECK(flush_measured, tag, err.format());
+        for (size_t i = 0; flush_measured && i < gates.size(); ++i) {
+            const uint32_t bits = f32_bits(device[i]);
+            if ((bits & 0x7f800000u) != 0u) ++flush_normal;
+            else if ((bits & 0x7fffffffu) != 0u) ++flush_subnormal;
+            else ++flush_zero;
+            char msg[128];
+            snprintf(msg, sizeof msg, "gate 0x%04x: device 0x%08x, host 0x%08x", gates[i], bits, f32_bits(host[i]));
+            CHECK(ulp_diff_f32_flushed(device[i], host[i]) <= kExpMaxUlp, tag,
+                  std::string("further from the host's subnormal sigmoid than the exp bound: ") + msg);
+        }
+        reports.push_back({"combine_flush_sensitive_gates", g_failures == before});
     }
 
     // 3. Routes replayed: given, not chosen. Non-monotonic IDs with the lowest and the highest
@@ -1003,6 +1231,7 @@ int main(int argc, char **argv) {
             CHECK(ref_ok, tag.c_str(), "reference failed");
             if (!ref_ok) continue;
             expect_host(tag, bf16, ref);
+            tally_unanchored(bf16);
             // The router ran all the same and would have chosen otherwise: its selection is the
             // recomputed run's, the routes used are the replayed ones, and the two differ in
             // their IDs and in the words their weights round to. The replay carries no scores,
@@ -1713,6 +1942,7 @@ int main(int argc, char **argv) {
                   "routes from the device's logits are " + ids_text(bf16.selected.expert_ids, 8) + ", the host's " +
                       ids_text(ref.routes.expert_ids, 8));
             expect_host(name, bf16, ref);
+            tally_unanchored(bf16);
             uint32_t nonfinite = 0;
             for (uint16_t v : bf16.out) nonfinite += bf16_is_finite(v) ? 0u : 1u;
             CHECK(nonfinite == 0, name.c_str(), "the output holds nonfinite values");
@@ -1809,7 +2039,11 @@ int main(int argc, char **argv) {
     js << "      \"host_normal\": " << sigmoid_host.normal << ",\n";
     js << "      \"host_subnormal\": " << sigmoid_host.subnormal << ",\n";
     js << "      \"host_zero\": " << sigmoid_host.zero << ",\n";
-    js << "      \"left_out_by_host_value\": " << (sigmoid_host.subnormal + sigmoid_host.zero) << "\n";
+    js << "      \"left_out_by_host_value\": " << (sigmoid_host.subnormal + sigmoid_host.zero) << ",\n";
+    // What the device gives where the host's sigmoid is subnormal: null when not measured.
+    js << "      \"host_subnormal_on_device\": {\"gates\": " << flush_gates << ", \"zero\": "
+       << json_count(flush_measured, flush_zero) << ", \"subnormal\": " << json_count(flush_measured, flush_subnormal)
+       << ", \"normal\": " << json_count(flush_measured, flush_normal) << "}\n";
     js << "    }\n";
     js << "  },\n";
     js << "  \"sublayers_vs_host\": {\n";
@@ -1821,7 +2055,39 @@ int main(int argc, char **argv) {
     char boundary_gate_hex[8];
     snprintf(boundary_gate_hex, sizeof boundary_gate_hex, "0x%04x", boundary_gate);
     js << "    \"boundary_gate\": " << json_escape(boundary_gate_hex) << ",\n";
-    js << "    \"boundary_gate_rounds_apart\": " << (boundary_gate_rounds_apart ? "true" : "false") << "\n";
+    js << "    \"boundary_gate_rounds_apart\": " << (boundary_gate_rounds_apart ? "true" : "false") << ",\n";
+    // How to read the figures above: what the references were computed from, how the exp
+    // stages were measured, and what the references would have differed in without the anchor.
+    js << "    \"reference_anchor\": \"device_sigmoid\",\n";
+    js << "    \"anchor_policy\": "
+       << json_escape("each host reference computes its gated vector and its output from the FP32 sigmoid the device "
+                      "traced for that run; the sigmoid itself is compared with the host's by distance, every stage "
+                      "that does not come out of exp bit for bit")
+       << ",\n";
+    js << "    \"exp_distance_rule\": "
+       << json_escape("SiLU and the sigmoid before their rounding: FP32 ULP distance from the host's value, at most "
+                      "exp_max_ulp_allowed, and no distance where the device's and the host's value are both zero or "
+                      "subnormal, since a device may flush a subnormal to zero")
+       << ",\n";
+    js << "    \"unanchored\": {\"what\": "
+       << json_escape("the traced BF16 runs that were compared with a host reference, against the gated vector and the "
+                      "output the host's own sigmoid gives; a difference is not a failure")
+       << ", \"runs\": " << g_unanchored.runs << ", \"runs_differing\": " << g_unanchored.runs_differing
+       << ", \"gated_elements_differing\": " << g_unanchored.gated_elements << ", \"out_elements_differing\": "
+       << g_unanchored.out_elements << "},\n";
+    const auto hex_or_null = [](bool have, uint32_t bits, int digits) {
+        char buf[16];
+        snprintf(buf, sizeof buf, "0x%0*x", digits, bits);
+        return have ? json_escape(buf) : std::string("null");
+    };
+    js << "    \"boundary_gate_sigmoid_f32\": {\"host\": " << hex_or_null(true, boundary_sig_host, 8)
+       << ", \"combine_alone\": " << hex_or_null(boundary_alone_measured, boundary_sig_alone, 8) << ", \"in_sublayer\": "
+       << hex_or_null(boundary_composed_measured, boundary_sig_composed, 8) << "},\n";
+    js << "    \"boundary_gate_controlled_element\": {\"what\": "
+       << json_escape("an output element with a shared value of 1.0 and a routed sum of +0.0: the word the sigmoid "
+                      "rounds to, as the device left it and as the unanchored reference has it")
+       << ", \"out\": " << hex_or_null(controlled_ran, controlled_out, 4) << ", \"unanchored_reference_out\": "
+       << hex_or_null(controlled_ran, controlled_out_unanchored, 4) << "}\n";
     js << "  },\n";
     js << "  \"qwen4_sublayer\": {\n";
     js << "    \"router_dispatches\": " << qwen4_router_dispatches << ",\n";
@@ -1873,10 +2139,13 @@ int main(int argc, char **argv) {
     if (all_passed) {
         printf("test_sublayer: PASS (%s, %zu cases, %llu batches committed and waited for, Qwen4 sublayer: %u + %u "
                "dispatches, %llu scratch bytes, sigmoid of %u finite gates: within %u ULP of the host where both values "
-               "are normal (the host's is for %u gates, subnormal for %u, zero for %u), %u rounded differently)\n",
+               "are normal (the host's is for %u gates, subnormal for %u, zero for %u), %u rounded differently; "
+               "sublayers against host references anchored at the device's sigmoid, exp stages within %u ULP: %u of "
+               "%u runs differ from the unanchored reference)\n",
                caps.name.c_str(), reports.size(), static_cast<unsigned long long>(g_submissions), qwen4_router_dispatches,
                qwen4_dispatches, static_cast<unsigned long long>(qwen4_scratch), sigmoid_gates, sigmoid_max_ulp,
-               sigmoid_host.normal, sigmoid_host.subnormal, sigmoid_host.zero, sigmoid_bf16_diffs);
+               sigmoid_host.normal, sigmoid_host.subnormal, sigmoid_host.zero, sigmoid_bf16_diffs, kExpMaxUlp,
+               g_unanchored.runs_differing, g_unanchored.runs);
         return 0;
     }
     fprintf(stderr, "test_sublayer: FAILED (%d check(s) failed)\n", g_failures);
