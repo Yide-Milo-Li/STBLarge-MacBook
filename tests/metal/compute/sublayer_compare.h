@@ -29,6 +29,9 @@ struct SublayerImage {
     MoeSublayerLayout layout;
     std::vector<uint8_t> scratch;  // layout.total_bytes
     std::vector<uint16_t> out;
+    // The image of a host reference whose gated vector and output follow a device's sigmoid
+    // (SublayerReference::sig_anchored). False for a run.
+    bool sig_anchored = false;
 };
 
 struct Region {
@@ -37,6 +40,7 @@ struct Region {
     uint64_t stride;   // bytes from one rank's vector to the next, and compared per vector
     uint32_t vectors;  // 1 where the stage has no ranks
     uint32_t elem_bytes;
+    uint64_t values;  // of each vector; what the stride holds after them is padding
 };
 
 // The regions of a layout stage by stage: no region depends on one listed after it, so the
@@ -53,10 +57,10 @@ inline std::vector<Region> sublayer_regions(const MoeSublayerLayout &l, const Mo
     const RoutedScratchLayout &r = l.routed_layout;
     std::vector<Region> out;
     const auto one = [&](const char *name, uint64_t offset, uint64_t bytes, uint32_t elem) {
-        if (offset != kNoScratchRegion) out.push_back({name, offset, (bytes + 15ull) & ~15ull, 1, elem});
+        if (offset != kNoScratchRegion) out.push_back({name, offset, (bytes + 15ull) & ~15ull, 1, elem, bytes / elem});
     };
     const auto ranked = [&](const char *name, uint64_t offset, uint64_t stride, uint32_t elem) {
-        if (offset != kNoScratchRegion) out.push_back({name, l.routed + offset, stride, k, elem});
+        if (offset != kNoScratchRegion) out.push_back({name, l.routed + offset, stride, k, elem, stride / elem});
     };
     one("logits_f32", l.logits_f32, experts * 4, 4);
     one("logits_bf16", l.logits_bf16, experts * 2, 2);
@@ -68,7 +72,7 @@ inline std::vector<Region> sublayer_regions(const MoeSublayerLayout &l, const Mo
     ranked("routed_down_f32", r.down_f32, r.down_f32_stride, 4);
     ranked("routed_down_bf16", r.down_bf16, r.down_bf16_stride, 2);
     ranked("routed_terms_bf16", r.terms_bf16, r.terms_bf16_stride, 2);
-    if (r.sum_f32 != kNoScratchRegion) out.push_back({"routed_sum_f32", l.routed + r.sum_f32, hidden * 4, 1, 4});
+    if (r.sum_f32 != kNoScratchRegion) out.push_back({"routed_sum_f32", l.routed + r.sum_f32, hidden * 4, 1, 4, hidden});
     one("routed_sum_bf16", l.routed_sum_bf16, hidden * 2, 2);
     one("shared_gate_up_f32", l.shared_gate_up_f32, inter * 8, 4);
     one("shared_gate_up_bf16", l.shared_gate_up_bf16, inter * 4, 2);
@@ -227,7 +231,39 @@ inline std::string comparison_fault(const SublayerImage &want,
 // functions are a few ULP apart.
 inline const std::vector<std::string> kExpStages = {"routed_silu_f32", "shared_silu_f32", "sig_f32"};
 
-// How a device's exp stages are compared with the host's, and what the comparison found.
+// Whether an FP32 word can be a device's value of an exp stage at all, however near the host's
+// it is: a SiLU value is finite, and a sigmoid is a finite value in [0, 1], which -0.0 is not.
+// The host's 1.0 and a device's 0x3f800001 are one ULP apart and round to one BF16 word.
+inline bool exp_stage_value_possible(bool is_sig, uint32_t bits) {
+    if ((bits & 0x7f800000u) == 0x7f800000u) return false;
+    return !is_sig || bits <= 0x3f800000u;
+}
+
+// Why an anchored reference cannot be compared this way, or nothing. Its gated vector and its
+// output were computed from the device's own sigmoid, so they match a device that carries any
+// sigmoid through its combine consistently, a wrong one too. Only the comparison of the sigmoid
+// itself tells: a call that compares either of the two must compare sig_f32 with them.
+inline std::string anchor_fault(const SublayerImage &want,
+                                const std::vector<Region> &want_regions,
+                                const std::vector<std::string> &skip,
+                                const std::vector<std::string> &only) {
+    if (!want.sig_anchored) return "";
+    const auto compared = [&](const char *name) {
+        bool present = std::string(name) == "out";
+        for (const Region &rg : want_regions) present = present || rg.name == name;
+        return present && !named(skip, name) && (only.empty() || named(only, name));
+    };
+    if ((compared("gated_bf16") || compared("out")) && !compared("sig_f32")) {
+        return "the expected run is anchored at the device's sigmoid: its gated vector and output cannot be compared "
+               "without sig_f32";
+    }
+    return "";
+}
+
+// How a device's exp stages are compared with the host's, and what the comparison found. The
+// three fields after max_ulp describe one comparison: first_image_difference clears them on
+// entry, so an object that is used again holds nothing of the run before. A caller that wants
+// them over several runs adds them up itself.
 struct ExpStageDistance {
     uint32_t max_ulp = kExpMaxUlp;  // a value further from the host's is a difference
     uint32_t silu_max_ulp = 0;
@@ -243,6 +279,11 @@ struct ExpStageDistance {
 // compared last, as "out".
 // With `host_exp`, `want` is the host reference and `got` a device's run: the exp stages are
 // then compared by ULP distance against host_exp->max_ulp, every other region bit for bit.
+// The distance is for the values alone: the padding after the one sigmoid is compared bit for
+// bit, and a device's value that no sigmoid or SiLU can have (exp_stage_value_possible) is a
+// difference at any distance, also where the host's word is the same.
+// A reference anchored at the device's sigmoid must have its sig_f32 compared whenever its gated
+// vector or its output is (anchor_fault).
 // Images that cannot be compared value by value are a difference too, described as what it is
 // (comparison_fault) before any value is read: an image whose regions do not tile its scratch or
 // whose output is short, a name in `skip` or `only` that no region has, a region `only` names
@@ -255,7 +296,13 @@ inline bool first_image_difference(const SublayerImage &want,
                             ExpStageDistance *host_exp = nullptr) {
     const auto want_regions = sublayer_regions(want.layout, want.shape);
     const auto got_regions = sublayer_regions(got.layout, got.shape);
-    const std::string unfit = comparison_fault(want, got, want_regions, got_regions, skip, only);
+    if (host_exp) {
+        host_exp->silu_max_ulp = 0;
+        host_exp->sig_ulp = 0;
+        host_exp->sig_rounds_apart = false;
+    }
+    std::string unfit = comparison_fault(want, got, want_regions, got_regions, skip, only);
+    if (unfit.empty()) unfit = anchor_fault(want, want_regions, skip, only);
     if (!unfit.empty()) {
         where = unfit;
         return true;
@@ -282,13 +329,22 @@ inline bool first_image_difference(const SublayerImage &want,
         for (uint32_t t = 0; t < rg.vectors; ++t) {
             const uint8_t *a = want.scratch.data() + rg.offset + rg.stride * t;
             const uint8_t *b = got.scratch.data() + other->offset + rg.stride * t;
-            if (memcmp(a, b, rg.stride) == 0) continue;
+            if (!by_distance && memcmp(a, b, rg.stride) == 0) continue;
             for (uint64_t i = 0; i < rg.stride / rg.elem_bytes; ++i) {
                 uint32_t va = 0, vb = 0;
                 memcpy(&va, a + i * rg.elem_bytes, rg.elem_bytes);
                 memcpy(&vb, b + i * rg.elem_bytes, rg.elem_bytes);
+                const bool measured = by_distance && i < rg.values;
+                if (measured && !exp_stage_value_possible(is_sig, vb)) {
+                    snprintf(buf, sizeof buf, "%s%s element %llu: actual 0x%08x is not %s", rg.name.c_str(),
+                             rg.vectors > 1 ? (" rank " + std::to_string(t)).c_str() : "",
+                             static_cast<unsigned long long>(i), vb,
+                             is_sig ? "a sigmoid, a finite value in [0, 1]" : "a finite SiLU value");
+                    where = buf;
+                    return true;
+                }
                 if (va == vb) continue;
-                if (by_distance) {
+                if (measured) {
                     const float host = f32_from_bits(va), device = f32_from_bits(vb);
                     const uint32_t ulp = ulp_diff_f32_flushed(device, host);
                     uint32_t &worst = is_sig ? host_exp->sig_ulp : host_exp->silu_max_ulp;
@@ -336,10 +392,14 @@ inline void put(std::vector<uint8_t> &scratch, uint64_t offset, const void *src,
 }
 
 // The FP32 sigmoid a run traced with kMoeTraceF32 left in its scratch: the anchor of the run's
-// host reference (moe_sublayer_ref).
+// host reference (moe_sublayer_ref). NaN for a run without that trace or with a scratch that
+// does not hold it: no device's sigmoid, so a reference anchored at it matches no run.
 inline float traced_sig_f32(const SublayerImage &run) {
-    float sig = 0.0f;
-    memcpy(&sig, run.scratch.data() + run.layout.sig_f32, 4);
+    float sig = f32_from_bits(0x7fc00000u);
+    const uint64_t at = run.layout.sig_f32;
+    if (at != kNoScratchRegion && at <= run.scratch.size() && run.scratch.size() - at >= 4) {
+        memcpy(&sig, run.scratch.data() + at, 4);
+    }
     return sig;
 }
 
@@ -384,6 +444,7 @@ inline SublayerImage reference_image(const SublayerImage &like, const SublayerRe
     put(s, l.sig_f32, &ref.sig_f32, 4);
     put(s, l.gated_bf16, ref.gated_bf16.data(), h * 2);
     img.out = ref.out_bf16;
+    img.sig_anchored = ref.sig_anchored;
     return img;
 }
 

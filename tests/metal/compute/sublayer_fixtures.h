@@ -303,6 +303,11 @@ struct SublayerReference {
     float gate_f32 = 0.0f;
     uint16_t gate_bf16 = 0;  // s
     float sig_f32 = 0.0f;    // the host's own, also when the reference is anchored at another
+    // gated_bf16 and out_bf16 were computed from a sigmoid the caller gave, a device's. They then
+    // agree with that device whatever its sigmoid is, so they show nothing unless the device's
+    // sigmoid is compared with sig_f32 as well: first_image_difference refuses to compare them
+    // without it.
+    bool sig_anchored = false;
     std::vector<uint16_t> gated_bf16;
     std::vector<uint16_t> out_bf16;
 };
@@ -367,6 +372,7 @@ inline bool moe_sublayer_ref(const stbl::models::qwen4_moe::metal::MoeSublayerSh
     out.out_bf16.resize(h);
     moe_combine_ref(out.gate_bf16, out.shared_down_bf16.data(), out.routed.routed_bf16.data(), hidden,
                     out.out_bf16.data(), out.gated_bf16.data(), &out.sig_f32, sig_anchor);
+    out.sig_anchored = sig_anchor != nullptr;
     return true;
 }
 
@@ -379,24 +385,63 @@ struct BoundaryGate {
     float across = 0.0f;  // the nearest FP32 value that rounds to another BF16 word
 };
 
-// The first finite gate, in order of its BF16 word, whose sigmoid has such a value within
-// max_ulp FP32 steps.
-inline BoundaryGate find_boundary_gate(uint32_t max_ulp) {
+// Whether the host's sigmoid of `gate` has such a value within max_ulp FP32 steps, and the
+// nearest one. Not found for a nonfinite gate, and for a sigmoid of zero or a subnormal: a
+// device may flush those, which is another case than a rounding boundary (flush_sensitive_gates).
+inline BoundaryGate boundary_gate_at(uint16_t gate, uint32_t max_ulp) {
     const uint16_t one = 0x3f80u;
-    for (uint32_t b = 0; b < 65536u; ++b) {
-        const uint16_t gate = static_cast<uint16_t>(b);
-        if (!bf16_is_finite(gate)) continue;
-        float sig = 0.0f;
-        moe_combine_ref(gate, &one, nullptr, 1, nullptr, nullptr, &sig);
-        if ((f32_bits(sig) & 0x7f800000u) == 0u) continue;  // a device may flush a subnormal
-        for (uint32_t step = 1; step <= max_ulp; ++step) {
-            for (const uint32_t bits : {f32_bits(sig) + step, f32_bits(sig) - step}) {
-                const float across = f32_from_bits(bits);
-                if (f32_to_bf16_rne(across) != f32_to_bf16_rne(sig)) return {true, gate, sig, across};
-            }
+    if (!bf16_is_finite(gate)) return {};
+    float sig = 0.0f;
+    moe_combine_ref(gate, &one, nullptr, 1, nullptr, nullptr, &sig);
+    if ((f32_bits(sig) & 0x7f800000u) == 0u) return {};
+    for (uint32_t step = 1; step <= max_ulp; ++step) {
+        for (const uint32_t bits : {f32_bits(sig) + step, f32_bits(sig) - step}) {
+            const float across = f32_from_bits(bits);
+            if (f32_to_bf16_rne(across) != f32_to_bf16_rne(sig)) return {true, gate, sig, across};
         }
     }
     return {};
+}
+
+// The first finite gate, in order of its BF16 word, whose sigmoid has such a value within
+// max_ulp FP32 steps. Which gate that is depends on the last bits of the host's exp: the gates of
+// fixed_boundary_gates do not.
+inline BoundaryGate find_boundary_gate(uint32_t max_ulp) {
+    for (uint32_t b = 0; b < 65536u; ++b) {
+        const BoundaryGate at = boundary_gate_at(static_cast<uint16_t>(b), max_ulp);
+        if (at.found) return at;
+    }
+    return {};
+}
+
+// Gates at a rounding boundary of the sigmoid whatever the exp: the exact sigmoid of each is
+// within 1.25 FP32 steps of `boundary_bits`, the FP32 value halfway between the BF16 words
+// boundary_bits >> 16 and the next. They were found by evaluating the sigmoid of every finite
+// BF16 gate to 60 digits, not with moe_combine_ref; the distances, in FP32 steps, are +0.04,
+// +1.12, -0.17 and -0.42. An exp within kExpMaxUlp of the exact one puts the sigmoid on either
+// side.
+struct FixedBoundaryGate {
+    uint16_t gate;
+    uint32_t boundary_bits;
+};
+
+inline std::vector<FixedBoundaryGate> fixed_boundary_gates() {
+    return {
+        {0xbb80u, 0x3eff8000u},  // sigmoid(-0.00390625)
+        {0xbc40u, 0x3efe8000u},  // sigmoid(-0.01171875)
+        {0x3c00u, 0x3f008000u},  // sigmoid(0.0078125)
+        {0x3e69u, 0x3f0e8000u},  // sigmoid(0.22753906)
+    };
+}
+
+// The gates whose sigmoid is an FP32 subnormal on the host: -87.5, -88 and -88.5. exp(-s) is
+// finite and above 2^126 there, so 1 / (1 + exp(-s)) is below 2^-126; from -89 down exp
+// overflows and the sigmoid is exactly zero, and at -87 it is a normal number. A device may
+// flush the subnormal to zero (MTLMathModeSafe), and the host's own rounds to a nonzero BF16
+// word, so these are the gates where a correct device's gated vector differs from the
+// unanchored host's without any rounding boundary.
+inline std::vector<uint16_t> flush_sensitive_gates() {
+    return {0xc2afu, 0xc2b0u, 0xc2b1u};
 }
 
 // A shared expert's gate row that gives exactly `gate` as s on an input of make_sublayer_input:
