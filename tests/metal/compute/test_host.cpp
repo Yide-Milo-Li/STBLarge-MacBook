@@ -20,6 +20,7 @@
 #include "models/qwen4_moe/metal/routed_experts.h"
 #include "f11_fixtures.h"
 #include "real_coverage.h"
+#include "real_smoke.h"
 #include "report.h"
 #include "routed_fixtures.h"
 #include "sublayer_compare.h"
@@ -2501,6 +2502,74 @@ void test_host_comparison_of_exp_stages() {
                   starts_with(where, "routed_mid_bf16 rank 2 element 9:"),
               "host_compare_exact_after_rounding", where);
     }
+
+    // The same differences as fields: the stage, the rank where the stage has ranks, the
+    // element and both values. A report is built from these, not from the line.
+    using fixtures::ImageDifference;
+    const uint32_t routes[8] = {40, 41, 42, 43, 44, 45, 46, 47};
+    {
+        ImageDifference diff;
+        CHECK(!first_image_difference(device, device, {}, {}, diff) && !diff.found && diff.stage.empty() && diff.text.empty(),
+              "difference_fields_none", "two equal images must leave an empty difference");
+    }
+    {
+        fixtures::SublayerImage img = device;
+        const uint64_t at = like.layout.routed + r.mid_bf16 + 2 * r.mid_bf16_stride + 9 * 2;
+        img.scratch[at] ^= 0x01u;
+        uint16_t want_word = 0, got_word = 0;
+        memcpy(&want_word, device.scratch.data() + at, 2);
+        memcpy(&got_word, img.scratch.data() + at, 2);
+        ImageDifference diff;
+        std::string where;
+        ExpStageDistance dist;
+        const bool differs = first_image_difference(reference_image(img, anchored), img, {}, {}, diff, &dist);
+        first_image_difference(reference_image(img, anchored), img, {}, {}, where, &dist);
+        CHECK(differs && diff.found && diff.located && diff.stage == "routed_mid_bf16" && diff.ranked && diff.rank == 2u &&
+                  diff.element == 9u && diff.expected_bits == want_word && diff.actual_bits == got_word && diff.text == where,
+              "difference_fields_ranked", diff.text);
+        CHECK(diff.expert == 0u, "difference_fields_expert_unset", "the comparison does not know the routes");
+        fixtures::name_expert(diff, routes, 8);
+        CHECK(diff.expert == 42u, "difference_fields_expert", "rank 2 of the routes is expert 42");
+        // A rank the routes do not have names no expert.
+        ImageDifference beyond = diff;
+        beyond.expert = 0;
+        beyond.rank = 8;
+        fixtures::name_expert(beyond, routes, 8);
+        CHECK(beyond.expert == 0u, "difference_fields_expert_rank", "a rank past the routes must name no expert");
+    }
+    {
+        fixtures::SublayerImage img = device;
+        img.out[7] ^= 0x0100u;
+        ImageDifference diff;
+        CHECK(first_image_difference(device, img, {}, {}, diff) && diff.located && diff.stage == "out" && !diff.ranked &&
+                  diff.rank == 0u && diff.element == 7u && diff.expected_bits == device.out[7] && diff.actual_bits == img.out[7],
+              "difference_fields_out", diff.text);
+        fixtures::name_expert(diff, routes, 8);
+        CHECK(diff.expert == 0u, "difference_fields_out_expert", "the output has no rank and so no expert");
+    }
+    {
+        // An exp stage past its bound: the host's value is the expected one.
+        const float far = f32_from_bits(f32_bits(near.sig) + kExpMaxUlp + 1u);
+        fixtures::SublayerReference ref;
+        CHECK(fixtures::moe_sublayer_ref(shape, router, shared, experts, x.data(), nullptr, ref, &far), "difference_fields_exp",
+              "reference failed");
+        const fixtures::SublayerImage img = device_run(ref, far);
+        ImageDifference diff;
+        ExpStageDistance dist;
+        CHECK(first_image_difference(reference_image(img, ref), img, {}, {}, diff, &dist) && diff.located &&
+                  diff.stage == "sig_f32" && !diff.ranked && diff.element == 0u && diff.expected_bits == f32_bits(near.sig) &&
+                  diff.actual_bits == f32_bits(far),
+              "difference_fields_exp", diff.text);
+    }
+    {
+        // Images that cannot be compared value by value give a stage of their own and no value.
+        fixtures::SublayerImage img = device;
+        img.scratch.pop_back();
+        ImageDifference diff;
+        CHECK(first_image_difference(device, img, {}, {}, diff) && diff.found && diff.stage == "layout" && !diff.located &&
+                  !diff.ranked && !diff.text.empty(),
+              "difference_fields_layout", diff.text);
+    }
 }
 
 // An expert store catalog as open_catalog builds it, with no files behind it. Every exception
@@ -2606,6 +2675,15 @@ void test_sweep_targets_and_coverage() {
     using namespace fixtures;
     const ExpertGroup kMain = ExpertGroup::kMain, kMtp = ExpertGroup::kMtp;
     const SweepPath kControl = SweepPath::kControl, kCandidate = SweepPath::kCandidate;
+
+    // The kernels of the two paths: the Phase 0 kernel as control on both projections, and
+    // the Phase 2.3 candidates, which differ by projection.
+    CHECK(f11_gemv_variant_name(sweep_path_variant(kControl, 0)) == "scalar_s256" &&
+              f11_gemv_variant_name(sweep_path_variant(kControl, 1)) == "scalar_s256",
+          "sweep_variant_control", "the control path must run the Phase 0 kernel");
+    CHECK(f11_gemv_variant_name(sweep_path_variant(kCandidate, 0)) == "dec4w_s0" &&
+              f11_gemv_variant_name(sweep_path_variant(kCandidate, 1)) == "dec4b_s0",
+          "sweep_variant_candidate", "the candidate path must run dec4w_s0 on gate/up and dec4b_s0 on down");
     const auto u64 = [](uint64_t v) { return std::to_string(v); };
     // A target built by a call: braces inside CHECK would split its arguments.
     const auto slot = [](ExpertGroup group, uint32_t layer, uint32_t expert) {
@@ -3004,6 +3082,146 @@ void test_sweep_targets_and_coverage() {
     }
 }
 
+// The counts and cost figures of the smoke run of the pinned checkpoint.
+void test_smoke_accounting() {
+    using namespace fixtures;
+    using stbl::models::qwen4_moe::metal::F11VariantParity;
+
+    // A single-expert run as run_single_expert_parity leaves it with both exception bindings and
+    // the Phase 0 controls: decode checks on the standalone projections only.
+    const auto full_trace = [](bool decode_checks) {
+        ProjectionParityTrace t;
+        t.ran_decode_checks = decode_checks;
+        t.ran_global_exc = true;
+        t.ran_phase0_controls = true;
+        for (F11DecodeKind decode : kF11DecodeKinds) {
+            for (uint32_t stage_words : kF11StageWordChoices) {
+                if (decode == kF11ControlVariant.decode && stage_words == kF11ControlVariant.stage_words) continue;
+                F11VariantParity v;
+                v.variant = F11GemvVariant{decode, stage_words};
+                v.ran_global_exc = true;
+                t.variants.push_back(v);
+            }
+        }
+        return t;
+    };
+    SingleExpertRunResult full;
+    full.standalone_gate_up = full_trace(true);
+    full.chained_gate_up = full.standalone_gate_up;
+    full.standalone_down = full_trace(true);
+    full.chained_down = full_trace(false);
+    full.chained_swiglu.ran_global_exc = true;
+
+    const ParityTally complete = complete_parity_tally();
+    CHECK(complete.comparisons == 243u && complete.path_checks == 108u && complete.differing == 0u &&
+              complete.path_mismatches == 0u,
+          "smoke_tally_complete",
+          std::to_string(complete.comparisons) + " comparisons and " + std::to_string(complete.path_checks) + " path checks");
+    CHECK(tally_parity(full) == complete, "smoke_tally_full_run", "a run with everything on must count as the complete tally");
+
+    // Whatever did not run is not counted, so a run that left something out is short.
+    {
+        SingleExpertRunResult r = full;
+        r.standalone_down.variants.pop_back();
+        const ParityTally t = tally_parity(r);
+        CHECK(t.comparisons == complete.comparisons - 4u && t.path_checks == complete.path_checks - 2u,
+              "smoke_tally_variant_missing", "a missing variant is four comparisons and two path checks");
+    }
+    {
+        SingleExpertRunResult r = full;
+        r.chained_down.variants[3].ran_global_exc = false;
+        const ParityTally t = tally_parity(r);
+        CHECK(t.comparisons == complete.comparisons - 2u && t.path_checks == complete.path_checks - 1u,
+              "smoke_tally_variant_global_missing", "a variant without the global binding is two comparisons and a path check");
+    }
+    {
+        SingleExpertRunResult r = full;
+        r.standalone_gate_up.ran_global_exc = false;
+        const ParityTally t = tally_parity(r);
+        // The global decode, the control's two outputs and its path. The variants carry their own flag.
+        CHECK(t.comparisons == complete.comparisons - 3u && t.path_checks == complete.path_checks - 1u,
+              "smoke_tally_global_missing", "a projection without the global binding");
+    }
+    {
+        SingleExpertRunResult r = full;
+        r.standalone_down.ran_phase0_controls = false;
+        CHECK(tally_parity(r).comparisons == complete.comparisons - 3u, "smoke_tally_phase0_missing",
+              "the Phase 0 controls are a decode and two outputs");
+        r = full;
+        r.chained_down.ran_decode_checks = true;
+        CHECK(tally_parity(r).comparisons == complete.comparisons + 3u, "smoke_tally_decode_counted",
+              "decode checks count where they ran");
+        r = full;
+        r.chained_swiglu.ran_global_exc = false;
+        CHECK(tally_parity(r).comparisons == complete.comparisons - 3u, "smoke_tally_swiglu_global_missing",
+              "SwiGLU on the global binding is three comparisons");
+    }
+
+    // Differences: one per comparison that found any, and the path mismatches summed.
+    {
+        SingleExpertRunResult r = full;
+        r.standalone_gate_up.bf16_vs_ref_f32_diffs = 5;
+        r.standalone_down.variants[0].global_bf16_diffs = 1;
+        r.chained_down.phase0_f11_vs_bf16_f32_diffs = 2;
+        r.chained_swiglu.mid_bf16_diffs_f11_global_vs_bf16 = 7;
+        r.standalone_down.control_global_path.mismatches = 3;
+        r.chained_down.variants[5].bounded_path.mismatches = 4;
+        const ParityTally t = tally_parity(r);
+        CHECK(t.differing == 4u && t.path_mismatches == 7u && t.comparisons == complete.comparisons &&
+                  t.path_checks == complete.path_checks,
+              "smoke_tally_differences", std::to_string(t.differing) + " differing, " + std::to_string(t.path_mismatches) + " mismatches");
+    }
+    {
+        // A counter of a comparison that did not run says nothing, and the copy of the gate/up
+        // trace is not a second run.
+        SingleExpertRunResult r = full;
+        r.chained_down.decode_bounded_word_diffs = 9;
+        r.chained_gate_up.bf16_vs_ref_bf16_diffs = 9;
+        r.standalone_gate_up.ran_global_exc = false;
+        r.standalone_gate_up.f11_global_vs_bf16_f32_diffs = 9;
+        r.standalone_gate_up.control_global_path.mismatches = 9;
+        const ParityTally t = tally_parity(r);
+        CHECK(t.differing == 0u && t.path_mismatches == 0u, "smoke_tally_not_run", "a comparison that did not run cannot differ");
+    }
+    {
+        SingleExpertRunResult r = full;
+        r.chained_swiglu.silu_max_ulp_vs_host = kExpMaxUlp;
+        CHECK(tally_parity(r).differing == 0u, "smoke_tally_silu_bound", "SiLU at the bound is not a difference");
+        r.chained_swiglu.silu_max_ulp_vs_host = kExpMaxUlp + 1u;
+        CHECK(tally_parity(r).differing == 1u, "smoke_tally_silu_past_bound", "SiLU past the bound is a difference");
+    }
+
+    // The exception rate of the highest-rate gate/up projection of the pinned checkpoint.
+    CHECK(std::fabs(exception_rate(87570, 1024, 2048) - 87570.0 / 2097152.0) < 1e-15 && exception_rate(0, 2048, 512) == 0.0 &&
+              exception_rate(5, 0, 512) == 0.0,
+          "smoke_exception_rate", "exceptions over rows times k");
+
+    // The cost figures, and what they decide for the full sweep.
+    CostStat cost;
+    CHECK(cost.mean() == 0.0 && sweep_host_reference_stride(cost) == kSweepHostReferenceSparseStride, "smoke_cost_empty",
+          "no measurement must not put the host reference on every slot");
+    cost.add(0.002);
+    cost.add(0.004);
+    cost.add(0.003);
+    CHECK(cost.n == 3u && std::fabs(cost.mean() - 0.003) < 1e-12 && cost.max == 0.004, "smoke_cost_stat", "mean and max of three");
+    CHECK(kSweepHostReferenceBudgetMs == 5.0 && kSweepHostReferenceSparseStride == 16u, "smoke_host_reference_rule",
+          "the rule of the Phase 2.6 plan: under 5 ms on every slot, else on every 16th");
+    const auto stride_at = [](double seconds) {
+        CostStat c;
+        c.add(seconds);
+        return sweep_host_reference_stride(c);
+    };
+    CHECK(stride_at(0.0) == 1u && stride_at(0.0049) == 1u && stride_at(0.005) == 16u && stride_at(0.2) == 16u,
+          "smoke_host_reference_stride", "the budget is exclusive");
+    CHECK(stride_at(-0.001) == 16u && stride_at(std::nan("")) == 16u && stride_at(INFINITY) == 16u,
+          "smoke_host_reference_stride_invalid", "a mean that is not a time must give the sparse stride");
+    // The mean decides, not the slowest slot.
+    CostStat mixed;
+    mixed.add(0.001);
+    mixed.add(0.008);
+    CHECK(sweep_host_reference_stride(mixed) == 1u, "smoke_host_reference_stride_mean", "a mean of 4.5 ms is under the budget");
+}
+
 }  // namespace
 
 int main() {
@@ -3026,6 +3244,7 @@ int main() {
     test_resident_stage_and_fixture();
     test_host_comparison_of_exp_stages();
     test_sweep_targets_and_coverage();
+    test_smoke_accounting();
 
     if (g_failures == 0) {
         printf("test_host: PASS (all host compute reference and validator tests passed)\n");

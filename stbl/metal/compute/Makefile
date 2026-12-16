@@ -43,7 +43,7 @@ METAL_HDRS := $(COMMON_HDRS) $(QWEN4_METAL_DIR)/expert_single.h
 SUBLAYER_HOST_SRCS := $(QWEN4_METAL_DIR)/route_select.cpp $(QWEN4_METAL_DIR)/moe_sublayer_plan.cpp $(QWEN4_METAL_DIR)/resident_stage.cpp
 HOST_SRCS := validate.cpp reference.cpp $(QWEN4_METAL_DIR)/routed_plan.cpp $(SUBLAYER_HOST_SRCS) $(WEIGHTS_DIR)/store.cpp $(WEIGHTS_DIR)/catalog.cpp $(STBL_DIR)/safetensors.cpp
 
-.PHONY: all test-host test-sanitize test-metal test-routed test-sublayer test-real test-real-negative stage-scan bench clean force_repo_rev
+.PHONY: all test-host test-sanitize test-metal test-routed test-sublayer test-real test-real-smoke test-real-negative stage-scan bench clean force_repo_rev
 
 all: $(BUILD_DIR)/test_host $(BUILD_DIR)/test_metal $(BUILD_DIR)/test_routed $(BUILD_DIR)/test_sublayer $(BUILD_DIR)/test_real $(BUILD_DIR)/stage_scan $(BUILD_DIR)/phase2_bench
 
@@ -59,10 +59,10 @@ $(BUILD_DIR)/runs:
 force_repo_rev:
 
 # Pure C++17 host tests (independent of Metal and Foundation).
-$(BUILD_DIR)/test_host: $(TEST_DIR)/test_host.cpp $(HOST_SRCS) $(COMMON_HDRS) $(TEST_DIR)/sublayer_compare.h $(TEST_DIR)/real_coverage.h | $(BUILD_DIR)
+$(BUILD_DIR)/test_host: $(TEST_DIR)/test_host.cpp $(HOST_SRCS) $(METAL_HDRS) $(TEST_DIR)/sublayer_compare.h $(TEST_DIR)/real_coverage.h $(TEST_DIR)/real_smoke.h | $(BUILD_DIR)
 	$(CXX) $(REF_CXXFLAGS) "$(TEST_DIR)/test_host.cpp" $(HOST_SRCS) -o "$@"
 
-$(BUILD_DIR)/san/test_host: $(TEST_DIR)/test_host.cpp $(HOST_SRCS) $(COMMON_HDRS) $(TEST_DIR)/sublayer_compare.h $(TEST_DIR)/real_coverage.h | $(BUILD_DIR)/san
+$(BUILD_DIR)/san/test_host: $(TEST_DIR)/test_host.cpp $(HOST_SRCS) $(METAL_HDRS) $(TEST_DIR)/sublayer_compare.h $(TEST_DIR)/real_coverage.h $(TEST_DIR)/real_smoke.h | $(BUILD_DIR)/san
 	$(CXX) $(SAN_CXXFLAGS) "$(TEST_DIR)/test_host.cpp" $(HOST_SRCS) -o "$@"
 
 $(BUILD_DIR)/dispatcher.o: dispatcher.mm dispatcher.h types.h validate.h $(STBL_DIR)/core/f11_format.h | $(BUILD_DIR)
@@ -94,7 +94,7 @@ $(BUILD_DIR)/test_sublayer: $(TEST_DIR)/test_sublayer.cpp $(TEST_DIR)/device_exp
 		-framework Foundation -framework Metal -o "$@"
 	$(WRITE_REPO_REV)
 
-$(BUILD_DIR)/test_real: $(TEST_DIR)/test_real.cpp $(TEST_DIR)/real_sublayer.h $(TEST_DIR)/sublayer_compare.h $(BUILD_DIR)/dispatcher.o $(SUBLAYER_SRCS) $(QWEN4_METAL_DIR)/expert_single.cpp $(METAL_HDRS) $(call REV_FORCE_IF_STALE,$(BUILD_DIR)/test_real) | $(BUILD_DIR)
+$(BUILD_DIR)/test_real: $(TEST_DIR)/test_real.cpp $(TEST_DIR)/real_sublayer.h $(TEST_DIR)/real_coverage.h $(TEST_DIR)/real_smoke.h $(TEST_DIR)/real_sweep.h $(TEST_DIR)/sublayer_compare.h $(BUILD_DIR)/dispatcher.o $(SUBLAYER_SRCS) $(QWEN4_METAL_DIR)/expert_single.cpp $(METAL_HDRS) $(call REV_FORCE_IF_STALE,$(BUILD_DIR)/test_real) | $(BUILD_DIR)
 	$(CXX) $(REF_CXXFLAGS) -DSTBL_REPO_REVISION='"$(REPO_REV)"' \
 		"$(TEST_DIR)/test_real.cpp" "$(BUILD_DIR)/dispatcher.o" $(SUBLAYER_SRCS) \
 		"$(QWEN4_METAL_DIR)/expert_single.cpp" -framework Foundation -framework Metal -o "$@"
@@ -165,6 +165,24 @@ test-real: $(BUILD_DIR)/test_real $(COMPUTE_KERNELS) $(PHASE0_KERNELS) | $(BUILD
 		--json "$(if $(JSON),$(JSON),$(BUILD_DIR)/phase2-real-$(MODE).json)" \
 		--runs-dir "$(BUILD_DIR)/runs"
 
+# The smoke run of the pinned checkpoint for each seed of the Phase 2.6 plan. Every seed keeps
+# its own latest report.
+SMOKE_SEEDS ?= 1 2 42
+test-real-smoke: $(BUILD_DIR)/test_real $(COMPUTE_KERNELS) $(PHASE0_KERNELS) | $(BUILD_DIR)/runs
+	@test -n $(call quote,$(CKPT)) || (echo "CKPT is required" >&2; exit 2)
+	@for s in $(SMOKE_SEEDS); do \
+		"$(BUILD_DIR)/test_real" \
+			--ckpt $(call quote,$(CKPT_CLEAN)) \
+			--f11 $(call quote,$(F11_DIR)) \
+			--f11res $(call quote,$(F11RES_DIR)) \
+			--kernels "$(COMPUTE_KERNELS)" \
+			--phase0-kernels "$(PHASE0_KERNELS)" \
+			--mode smoke \
+			--seed "$$s" \
+			--json "$(BUILD_DIR)/phase2-real-smoke-seed$$s.json" \
+			--runs-dir "$(BUILD_DIR)/runs" || exit 1; \
+	done
+
 # Exception words per SIMD-group over every expert projection of the store, checked against the
 # planning scan of the pinned checkpoint (pass --no-expect by hand for another store).
 stage-scan: $(BUILD_DIR)/stage_scan | $(BUILD_DIR)/runs
@@ -222,8 +240,8 @@ test-real-negative: $(BUILD_DIR)/test_real $(COMPUTE_KERNELS) $(PHASE0_KERNELS)
 		--json "$(NEG_DIR)/no-checkpoint.json" 2>/dev/null
 	@$(NEG_CHECK) --json "$(NEG_DIR)/no-checkpoint.json" --runs-dir "$(NEG_DIR)/runs" \
 		--stage weight_store_open
-	@echo "negative: unsupported mode"
-	@! $(NEG_RUN) --kernels "$(COMPUTE_KERNELS)" --phase0-kernels "$(PHASE0_KERNELS)" --mode full \
+	@echo "negative: unknown mode"
+	@! $(NEG_RUN) --kernels "$(COMPUTE_KERNELS)" --phase0-kernels "$(PHASE0_KERNELS)" --mode no-such-mode \
 		--json "$(NEG_DIR)/bad-mode.json" 2>/dev/null
 	@$(NEG_CHECK) --json "$(NEG_DIR)/bad-mode.json" --runs-dir "$(NEG_DIR)/runs" \
 		--stage mode --field mode

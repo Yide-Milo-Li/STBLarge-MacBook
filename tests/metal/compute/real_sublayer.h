@@ -4,8 +4,7 @@
 // layer's router and shared expert staged from the store, the eight experts the router picks
 // loaded from it, and the F11 path compared with the Metal BF16 path at every stage. The BF16
 // path is compared with a host reference anchored at the device's sigmoid: SiLU and the sigmoid
-// by distance, every other stage bit for bit. A smoke test of one layer and one input; the sweep
-// over the layers is Phase 2.6.
+// by distance, every other stage bit for bit. One layer and one input per call.
 
 #include <stdint.h>
 #include <string.h>
@@ -24,10 +23,17 @@
 #include "models/qwen4_moe/metal/moe_sublayer.h"
 #include "models/qwen4_moe/metal/resident_stage.h"
 #include "models/qwen4_moe/metal/route_select.h"
+#include "real_coverage.h"
 #include "sublayer_compare.h"
 #include "sublayer_fixtures.h"
 
 namespace stbl::metal::compute::fixtures {
+
+struct RealSublayerOptions {
+    // Compare the BF16 run with the host reference. Without it only the two F11 runs are
+    // compared, with the BF16 run, and the result's host fields stay as they start.
+    bool host_reference = true;
+};
 
 struct RealSublayerResult {
     bool passed = false;
@@ -37,9 +43,15 @@ struct RealSublayerResult {
     uint64_t staged_bytes = 0;
     uint64_t store_bytes_read = 0;
     double stage_seconds = 0.0;
+    // Where the rest of the time went: loading and checking the eight routed experts, the
+    // router and the three sublayer runs with their read-back, and the host reference.
+    double load_seconds = 0.0;
+    double device_seconds = 0.0;
+    double host_seconds = 0.0;
 
     uint32_t expert_ids[8] = {};
     uint32_t weight_bits[8] = {};
+    bool ran_host_reference = false;
     bool routes_match_host = false;
     uint32_t router_dispatches = 0;
     uint32_t sublayer_dispatches = 0;
@@ -47,10 +59,12 @@ struct RealSublayerResult {
     uint64_t packed_bytes = 0;
     uint64_t exception_bytes = 0;
 
-    // The first difference of each comparison, empty when there is none.
-    std::string bf16_vs_host;
-    std::string f11_control_vs_bf16;
-    std::string f11_dec4_vs_bf16;
+    // The first difference of each comparison. A difference in a per-rank stage names the
+    // expert routed at that rank. bf16_vs_host has stage "routes" when the host reference
+    // selects other experts than the device's logits gave.
+    ImageDifference bf16_vs_host;
+    ImageDifference f11_control_vs_bf16;
+    ImageDifference f11_candidate_vs_bf16;
 
     uint16_t gate_bf16 = 0;
     uint32_t sig_f32_bits = 0;
@@ -68,6 +82,7 @@ inline bool run_real_sublayer(const Dispatcher &disp,
                               uint32_t layer,
                               const DeviceBuffer &global_exceptions,
                               const std::vector<uint16_t> &x,
+                              const RealSublayerOptions &options,
                               RealSublayerResult &out,
                               ComputeError &err) {
     using namespace stbl::models::qwen4_moe::metal;
@@ -83,7 +98,7 @@ inline bool run_real_sublayer(const Dispatcher &disp,
         return false;
     };
     if (x.size() != static_cast<size_t>(shape.routed.hidden) || top_k != 8u) {
-        return fail("input", "the sublayer smoke takes one input of hidden BF16 words and eight routes");
+        return fail("input", "a sublayer of the checkpoint takes one input of hidden BF16 words and eight routes");
     }
 
     // The router and the shared expert.
@@ -109,7 +124,7 @@ inline bool run_real_sublayer(const Dispatcher &disp,
     out.scratch_bytes = plain_lay.total_bytes;
 
     DeviceBuffer x_buf, scratch_buf, out_buf;
-    constexpr int kRuns = 3;  // BF16, F11 control kernels, F11 dec4w_s0 / dec4b_s0
+    constexpr int kRuns = 3;  // BF16, F11 on the control kernels, F11 on the candidate kernels
     if (!disp.alloc_shared(vec, x_buf, err) || !disp.alloc_shared(kRuns * lay.total_bytes, scratch_buf, err) ||
         !disp.alloc_shared(kRuns * vec, out_buf, err)) {
         return false;
@@ -120,6 +135,7 @@ inline bool run_real_sublayer(const Dispatcher &disp,
 
     // The router once per run, each into the scratch of its run, so that the runs' scratches
     // can be compared whole.
+    const auto t_router = std::chrono::steady_clock::now();
     RouterRequest rreq[kRuns];
     GemvTiming timing;
     for (int i = 0; i < kRuns; ++i) {
@@ -146,6 +162,7 @@ inline bool run_real_sublayer(const Dispatcher &disp,
         out.expert_ids[t] = routes.expert_ids[t];
         out.weight_bits[t] = f32_bits(routes.weights[t]);
     }
+    out.device_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_router).count();
 
     // The eight experts the router picked: their packed slots as they are in the store, bound
     // to the whole exception list, and their source BF16 weights for the control path.
@@ -153,6 +170,7 @@ inline bool run_real_sublayer(const Dispatcher &disp,
     const uint64_t gu_words = static_cast<uint64_t>(kQwen4GateUpRows) * kQwen4HiddenSize;
     const uint64_t dn_words = static_cast<uint64_t>(kQwen4DownRows) * kQwen4MoeInter;
     const uint64_t bf16_slot_bytes = (gu_words + dn_words) * 2ull;
+    const auto t_load = std::chrono::steady_clock::now();
     DeviceBuffer f11_buf, bf16_buf;
     if (!disp.alloc_shared(top_k * slot_bytes, f11_buf, err) || !disp.alloc_shared(top_k * bf16_slot_bytes, bf16_buf, err)) {
         return false;
@@ -209,10 +227,12 @@ inline bool run_real_sublayer(const Dispatcher &disp,
         host_experts[t].gate_up = std::move(slot.source_bf16[0]);
         host_experts[t].down = std::move(slot.source_bf16[1]);
     }
+    out.load_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count();
 
+    // A BF16 run takes no F11 kernel: the variants of run 0 are not used.
+    const auto t_runs = std::chrono::steady_clock::now();
     const std::vector<ReadyExpertSlot> *slots_of[kRuns] = {&bf16_slots, &f11_slots, &f11_slots};
-    const F11GemvVariant gate_up_of[kRuns] = {kF11ControlVariant, kF11ControlVariant, {F11DecodeKind::kDec4Words, 0u}};
-    const F11GemvVariant down_of[kRuns] = {kF11ControlVariant, kF11ControlVariant, {F11DecodeKind::kDec4Bytes, 0u}};
+    const SweepPath path_of[kRuns] = {SweepPath::kControl, SweepPath::kControl, SweepPath::kCandidate};
     SublayerImage image[kRuns];
     for (int i = 0; i < kRuns; ++i) {
         MoeSublayerRequest req;
@@ -220,8 +240,8 @@ inline bool run_real_sublayer(const Dispatcher &disp,
         if (!set_routes(req, routes, err)) return false;
         req.slots = slots_of[i]->data();
         req.slot_count = slots_of[i]->size();
-        req.gate_up_variant = gate_up_of[i];
-        req.down_variant = down_of[i];
+        req.gate_up_variant = sweep_path_variant(path_of[i], 0);
+        req.down_variant = sweep_path_variant(path_of[i], 1);
         req.shared = &shared;
         req.input = &x_buf;
         req.input_slice = rreq[i].input_slice;
@@ -245,7 +265,28 @@ inline bool run_real_sublayer(const Dispatcher &disp,
         memcpy(image[i].out.data(), static_cast<const uint8_t *>(out_buf.contents()) + i * vec, vec);
     }
 
+    out.device_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_runs).count();
+
+    const float device_sig = traced_sig_f32(image[0]);
+    memcpy(&out.gate_bf16, image[0].scratch.data() + lay.shared_gate_bf16, 2);
+    out.sig_f32_bits = f32_bits(device_sig);
+    for (uint16_t v : image[0].out) out.nonfinite_outputs += bf16_is_finite(v) ? 0u : 1u;
+    out.sample_out_bf16.assign(image[0].out.begin(), image[0].out.begin() + 4);
+
+    first_image_difference(image[0], image[1], {}, {}, out.f11_control_vs_bf16);
+    first_image_difference(image[0], image[2], {}, {}, out.f11_candidate_vs_bf16);
+    name_expert(out.f11_control_vs_bf16, out.expert_ids, top_k);
+    name_expert(out.f11_candidate_vs_bf16, out.expert_ids, top_k);
+    const bool f11_equal = !out.f11_control_vs_bf16.found && !out.f11_candidate_vs_bf16.found;
+
+    if (!options.host_reference) {
+        out.passed = f11_equal && out.nonfinite_outputs == 0;
+        return true;
+    }
+
     // The host reference from the same weights: the routes it selects, then every stage.
+    out.ran_host_reference = true;
+    const auto t_host = std::chrono::steady_clock::now();
     SharedExpertWeights host_shared;
     const size_t proj_words = static_cast<size_t>(shape.shared_inter) * static_cast<size_t>(shape.routed.hidden);
     host_shared.gate.assign(res.shared_gate_up.begin(), res.shared_gate_up.begin() + static_cast<ptrdiff_t>(proj_words));
@@ -254,12 +295,15 @@ inline bool run_real_sublayer(const Dispatcher &disp,
     host_shared.gate_row.assign(res.gate_row.begin(), res.gate_row.begin() + shape.routed.hidden);
     // Anchored at the sigmoid the BF16 run traced: the device's exp may round to the next BF16
     // word, and the gated vector and the output are then exact for that word, not the host's.
-    const float device_sig = traced_sig_f32(image[0]);
     SublayerReference ref;
-    if (!moe_sublayer_ref(shape, res.router, host_shared, host_experts, x.data(), nullptr, ref, &device_sig)) {
+    const bool same_experts = moe_sublayer_ref(shape, res.router, host_shared, host_experts, x.data(), nullptr, ref, &device_sig);
+    out.host_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_host).count();
+    if (!same_experts) {
         // The reference selects its own routes. When they are not the device's, an expert it
         // wants was not loaded.
-        out.bf16_vs_host = "the host reference routes other experts than the device's logits gave";
+        out.bf16_vs_host.found = true;
+        out.bf16_vs_host.stage = "routes";
+        out.bf16_vs_host.text = "the host reference routes other experts than the device's logits gave";
         return true;
     }
     out.routes_match_host = true;
@@ -268,17 +312,10 @@ inline bool run_real_sublayer(const Dispatcher &disp,
                                 f32_bits(ref.routes.weights[t]) == f32_bits(routes.weights[t]);
     }
     first_image_difference(reference_image(image[0], ref), image[0], {}, {}, out.bf16_vs_host, &out.exp_vs_host);
+    name_expert(out.bf16_vs_host, out.expert_ids, top_k);
     out.silu_values = static_cast<uint64_t>(top_k) * static_cast<uint64_t>(shape.routed.inter) +
                       static_cast<uint64_t>(shape.shared_inter);
-    first_image_difference(image[0], image[1], {}, {}, out.f11_control_vs_bf16);
-    first_image_difference(image[0], image[2], {}, {}, out.f11_dec4_vs_bf16);
-
-    memcpy(&out.gate_bf16, image[0].scratch.data() + lay.shared_gate_bf16, 2);
-    out.sig_f32_bits = f32_bits(device_sig);
-    for (uint16_t v : image[0].out) out.nonfinite_outputs += bf16_is_finite(v) ? 0u : 1u;
-    out.sample_out_bf16.assign(image[0].out.begin(), image[0].out.begin() + 4);
-    out.passed = out.routes_match_host && out.bf16_vs_host.empty() && out.f11_control_vs_bf16.empty() &&
-                 out.f11_dec4_vs_bf16.empty() && out.nonfinite_outputs == 0;
+    out.passed = out.routes_match_host && !out.bf16_vs_host.found && f11_equal && out.nonfinite_outputs == 0;
     return true;
 }
 

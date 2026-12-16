@@ -99,23 +99,66 @@ struct ExpStageDistance {
     bool sig_rounds_apart = false;
 };
 
-// The first value two images disagree on, as "region [rank r] element i: expected 0x..,
-// actual 0x..". Both images must have one layout, unless `only` names the regions to compare,
-// which are then looked up by name in each. `skip` names regions to leave out. The output is
-// compared last, as "out".
+// The first value two images disagree on.
+struct ImageDifference {
+    bool found = false;
+    // The region the value is in, "out", or "layout" when the images cannot be compared value by
+    // value.
+    std::string stage;
+    // A value was found: `element` and the bits say which and what. False for "layout".
+    bool located = false;
+    bool ranked = false;  // the region holds one vector per route, and `rank` says which
+    uint32_t rank = 0;
+    // The expert routed at `rank`. Zero until a caller that knows the routes sets it
+    // (name_expert).
+    uint32_t expert = 0;
+    uint64_t element = 0;
+    uint32_t expected_bits = 0;
+    uint32_t actual_bits = 0;
+    // The difference as one line: "region [rank r] element i: expected 0x.., actual 0x..".
+    std::string text;
+};
+
+// Fills in the expert of a difference in a ranked region from the routes of the run.
+inline void name_expert(ImageDifference &diff, const uint32_t *expert_ids, uint32_t top_k) {
+    if (diff.found && diff.ranked && diff.rank < top_k) diff.expert = expert_ids[diff.rank];
+}
+
+// The first value two images disagree on. Both images must have one layout, unless `only` names
+// the regions to compare, which are then looked up by name in each. `skip` names regions to
+// leave out. The output is compared last, as "out".
 // With `host_exp`, `want` is the host reference and `got` a device's run: the exp stages are
 // then compared by ULP distance against host_exp->max_ulp, every other region bit for bit.
 inline bool first_image_difference(const SublayerImage &want,
                             const SublayerImage &got,
                             const std::vector<std::string> &skip,
                             const std::vector<std::string> &only,
-                            std::string &where,
+                            ImageDifference &diff,
                             ExpStageDistance *host_exp = nullptr) {
+    diff = ImageDifference{};
+    const auto cannot_compare = [&diff](const std::string &why) {
+        diff.found = true;
+        diff.stage = "layout";
+        diff.text = why;
+        return true;
+    };
+    const auto value_differs = [&diff](const std::string &stage, bool ranked, uint32_t rank, uint64_t element, uint32_t want_bits,
+                                       uint32_t got_bits, const char *text) {
+        diff.found = true;
+        diff.stage = stage;
+        diff.located = true;
+        diff.ranked = ranked;
+        diff.rank = ranked ? rank : 0u;
+        diff.element = element;
+        diff.expected_bits = want_bits;
+        diff.actual_bits = got_bits;
+        diff.text = text;
+        return true;
+    };
     const auto want_regions = sublayer_regions(want.layout, want.shape);
     const auto got_regions = sublayer_regions(got.layout, got.shape);
     if (only.empty() && (want.scratch.size() != got.scratch.size() || want_regions.size() != got_regions.size())) {
-        where = "runs have different layouts";
-        return true;
+        return cannot_compare("runs have different layouts");
     }
     uint64_t covered = 0;
     char buf[240];
@@ -124,13 +167,13 @@ inline bool first_image_difference(const SublayerImage &want,
         if (named(skip, rg.name) || (!only.empty() && !named(only, rg.name))) continue;
         const bool by_distance = host_exp && named(kExpStages, rg.name);
         const bool is_sig = rg.name == "sig_f32";
+        const bool ranked = rg.vectors > 1;
         const Region *other = nullptr;
         for (const Region &o : got_regions) {
             if (o.name == rg.name) other = &o;
         }
         if (!other || other->stride != rg.stride || other->vectors != rg.vectors) {
-            where = "region " + rg.name + " is missing from a run";
-            return true;
+            return cannot_compare("region " + rg.name + " is missing from a run");
         }
         for (uint32_t t = 0; t < rg.vectors; ++t) {
             const uint8_t *a = want.scratch.data() + rg.offset + rg.stride * t;
@@ -149,33 +192,40 @@ inline bool first_image_difference(const SublayerImage &want,
                     if (is_sig && f32_to_bf16_rne(device) != f32_to_bf16_rne(host)) host_exp->sig_rounds_apart = true;
                     if (ulp <= host_exp->max_ulp) continue;
                     snprintf(buf, sizeof buf, "%s%s element %llu: expected 0x%08x, actual 0x%08x, %u ULP apart with %u allowed",
-                             rg.name.c_str(), rg.vectors > 1 ? (" rank " + std::to_string(t)).c_str() : "",
+                             rg.name.c_str(), ranked ? (" rank " + std::to_string(t)).c_str() : "",
                              static_cast<unsigned long long>(i), va, vb, ulp, host_exp->max_ulp);
-                    where = buf;
-                    return true;
+                    return value_differs(rg.name, ranked, t, i, va, vb, buf);
                 }
                 snprintf(buf, sizeof buf, "%s%s element %llu: expected 0x%0*x, actual 0x%0*x", rg.name.c_str(),
-                         rg.vectors > 1 ? (" rank " + std::to_string(t)).c_str() : "",
-                         static_cast<unsigned long long>(i), static_cast<int>(rg.elem_bytes * 2), va,
-                         static_cast<int>(rg.elem_bytes * 2), vb);
-                where = buf;
-                return true;
+                         ranked ? (" rank " + std::to_string(t)).c_str() : "", static_cast<unsigned long long>(i),
+                         static_cast<int>(rg.elem_bytes * 2), va, static_cast<int>(rg.elem_bytes * 2), vb);
+                return value_differs(rg.name, ranked, t, i, va, vb, buf);
             }
         }
     }
-    if (covered != want.scratch.size()) {
-        where = "scratch regions do not tile the scratch";
-        return true;
-    }
+    if (covered != want.scratch.size()) return cannot_compare("scratch regions do not tile the scratch");
     if (named(skip, "out") || (!only.empty() && !named(only, "out"))) return false;
     for (size_t i = 0; i < want.out.size(); ++i) {
         if (want.out[i] != got.out[i]) {
             snprintf(buf, sizeof buf, "out element %zu: expected 0x%04x, actual 0x%04x", i, want.out[i], got.out[i]);
-            where = buf;
-            return true;
+            return value_differs("out", false, 0, i, want.out[i], got.out[i], buf);
         }
     }
     return false;
+}
+
+// The same comparison with the difference as one line in `where`, which is left as it is when
+// the images agree.
+inline bool first_image_difference(const SublayerImage &want,
+                            const SublayerImage &got,
+                            const std::vector<std::string> &skip,
+                            const std::vector<std::string> &only,
+                            std::string &where,
+                            ExpStageDistance *host_exp = nullptr) {
+    ImageDifference diff;
+    if (!first_image_difference(want, got, skip, only, diff, host_exp)) return false;
+    where = diff.text;
+    return true;
 }
 
 // Every BF16 stage and the output: what a run without trace has in common with a traced one.

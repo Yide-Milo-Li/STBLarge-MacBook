@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "metal/compute/types.h"
 #include "metal/weights/catalog.h"
 #include "metal/weights/store.h"
 #include "f11_fixtures.h"
@@ -197,6 +198,15 @@ constexpr size_t kSweepPaths = 2;
 
 inline const char *sweep_path_name(SweepPath path) {
     return path == SweepPath::kControl ? "control" : "candidate";
+}
+
+// The kernel a path runs on a projection of a slot: the Phase 0 kernel on the control path, and
+// on the candidate path the two kernels Phase 2.3 measured fastest, dec4w_s0 for gate/up
+// (projection 0) and dec4b_s0 for down. Phase 2.7 may promote only what the sweep ran, so the
+// reports name the kernels from here.
+inline F11GemvVariant sweep_path_variant(SweepPath path, uint32_t projection) {
+    if (path == SweepPath::kControl) return kF11ControlVariant;
+    return projection == 0 ? F11GemvVariant{F11DecodeKind::kDec4Words, 0u} : F11GemvVariant{F11DecodeKind::kDec4Bytes, 0u};
 }
 
 struct CoverageGroup {
