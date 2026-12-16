@@ -14,6 +14,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/f11_format.h"
@@ -479,6 +480,32 @@ void expect_same(const std::string &tag, const std::string &what, const Sublayer
     CHECK(!first_difference(want, got, skip, only, where), tag.c_str(), what + ": " + where);
 }
 
+// The first region of a fully traced layout that this one lacks; empty when all are there. The
+// host reference has a value for every one of them, and nowhere to put it without the region.
+std::string missing_trace_region(const MoeSublayerLayout &l) {
+    const RoutedScratchLayout &r = l.routed_layout;
+    const std::pair<const char *, uint64_t> traced[] = {
+        {"logits_f32", l.logits_f32},
+        {"routed_gate_up_f32", r.gate_up_f32},
+        {"routed_silu_f32", r.silu_f32},
+        {"routed_mid_f32", r.mid_f32},
+        {"routed_down_f32", r.down_f32},
+        {"routed_terms_bf16", r.terms_bf16},
+        {"routed_sum_f32", r.sum_f32},
+        {"shared_gate_up_f32", l.shared_gate_up_f32},
+        {"shared_silu_f32", l.shared_silu_f32},
+        {"shared_mid_f32", l.shared_mid_f32},
+        {"shared_down_f32", l.shared_down_f32},
+        {"shared_gate_f32", l.shared_gate_f32},
+        {"sig_f32", l.sig_f32},
+        {"gated_bf16", l.gated_bf16},
+    };
+    for (const auto &region : traced) {
+        if (region.second == kNoScratchRegion) return region.first;
+    }
+    return "";
+}
+
 // The image a traced run laid out like `like` must have left: the canary run_sublayer fills the
 // scratch with, and the reference's values over it. It is not built from the run's own bytes, so
 // whatever a device wrote between the values (after the gate's four words, after the one
@@ -492,14 +519,31 @@ fixtures::SublayerImage expected_image(const fixtures::SublayerImage &like, cons
     return fixtures::reference_image(blank, ref);
 }
 
-// The host reference laid out like the traced run `like`.
+// The host reference laid out like the fully traced run `like`. From a run that lacks a trace
+// region there is no image to build: the result is then not `ok`, and differs from everything.
 SublayerRun reference_image(const SublayerRun &like, const fixtures::SublayerReference &ref) {
     SublayerRun img = like;
+    const std::string missing = missing_trace_region(like.layout);
+    if (!missing.empty()) {
+        fail("reference_image", "the run is not fully traced: its layout has no " + missing);
+        img.ok = img.executed = false;
+        return img;
+    }
     static_cast<fixtures::SublayerImage &>(img) = expected_image(like, ref);
     return img;
 }
 
-// What the comparisons with the host reference found in the exp stages, over the whole run.
+// Calls of expect_host: all of them, and those that had a sound, fully traced run to compare.
+// The ones that then found no difference are g_host_comparisons below.
+struct HostComparisonCounts {
+    uint32_t attempted = 0;
+    uint32_t completed = 0;
+};
+HostComparisonCounts g_host_counts;
+
+// What the comparisons with the host reference found in the exp stages, over the whole run:
+// g_host_comparisons comparisons found no difference, and the distances are theirs alone. One
+// that stops at a difference has seen only the stages before it.
 uint32_t g_host_comparisons = 0;
 uint32_t g_silu_max_ulp_vs_host = 0;
 uint32_t g_sig_max_ulp_vs_host = 0;
@@ -509,10 +553,26 @@ uint32_t g_sig_rounded_apart = 0;
 // stage bit for bit. `ref` must be anchored at the run's own sigmoid (traced_sig_f32), or a
 // sigmoid that rounds to another word than the host's shows up as a difference in gated_bf16.
 void expect_host(const std::string &tag, const SublayerRun &run, const fixtures::SublayerReference &ref) {
+    const std::string what = "Metal BF16 path against the host reference: ";
+    ++g_host_counts.attempted;
+    if (!run.ok) {
+        fail(tag.c_str(), what + (run.executed ? "the run failed its own checks" : "the run did not complete"));
+        return;
+    }
+    // The expected image has a value for every trace region: a run without one cannot be
+    // compared, and is not taken for a run that agrees.
+    const std::string missing = missing_trace_region(run.layout);
+    if (!missing.empty()) {
+        fail(tag.c_str(), what + "the run is not fully traced: its layout has no " + missing);
+        return;
+    }
+    ++g_host_counts.completed;
     fixtures::ExpStageDistance dist;
-    std::string where = "the run did not complete";
-    const bool differs = !run.ok || fixtures::first_image_difference(expected_image(run, ref), run, {}, {}, where, &dist);
-    CHECK(!differs, tag.c_str(), "Metal BF16 path against the host reference: " + where);
+    std::string where;
+    if (fixtures::first_image_difference(expected_image(run, ref), run, {}, {}, where, &dist)) {
+        fail(tag.c_str(), what + where);
+        return;
+    }
     ++g_host_comparisons;
     g_silu_max_ulp_vs_host = std::max(g_silu_max_ulp_vs_host, dist.silu_max_ulp);
     g_sig_max_ulp_vs_host = std::max(g_sig_max_ulp_vs_host, dist.sig_ulp);
@@ -605,6 +665,71 @@ std::string sigmoid_text(uint16_t gate, float device, float host) {
     char buf[96];
     snprintf(buf, sizeof buf, "gate 0x%04x: device sigmoid 0x%08x, host 0x%08x", gate, f32_bits(device), f32_bits(host));
     return buf;
+}
+
+// FP32 steps from `sig` to the nearest value that may round to another BF16 word than it does:
+// the tie between two words, which the low sixteen bits reach at 0x8000. A device's sigmoid
+// fewer steps than this from the host's rounds to the host's word.
+uint32_t steps_to_bf16_boundary(float sig) {
+    const uint32_t low = f32_bits(sig) & 0xffffu;
+    return low < 0x8000u ? 0x8000u - low : low - 0x8000u;
+}
+
+// One sublayer whose gate s is exactly `gate`, where the combine kernel on its own gave a
+// sigmoid that rounds to another BF16 word than the host's (`expect_apart`), by flushing a
+// subnormal to zero (`expect_flushed`) or by a few ULP of exp at a rounding boundary. The gated
+// vector and the output follow the device's word: the reference anchored at the run's own
+// sigmoid matches the run, and the unanchored one differs from it, at the gated vector, exactly
+// when the sigmoid rounds apart.
+void expect_boundary_gate_sublayer(const Dispatcher &disp,
+                                   const std::string &tag,
+                                   const MoeSublayerShape &shape,
+                                   const std::vector<uint16_t> &router,
+                                   fixtures::SharedExpertWeights shared,
+                                   const std::vector<fixtures::RoutedExpertWeights> &experts,
+                                   const std::vector<ReadyExpertSlot> &slots,
+                                   const std::vector<uint16_t> &x,
+                                   uint16_t gate,
+                                   bool expect_apart,
+                                   bool expect_flushed) {
+    shared.gate_row = fixtures::exact_gate_row(shape.routed.hidden, gate);
+    DeviceLayer layer;
+    ComputeError err;
+    if (!load_layer(disp, shape, router, shared, layer, err)) {
+        fail(tag.c_str(), err.format());
+        return;
+    }
+    RunSpec spec;
+    spec.slots = &slots;
+    spec.trace_flags = kMoeTraceF32 | kMoeTraceTerms | kMoeTraceGated;
+    const SublayerRun run = run_sublayer(disp, tag + "_bf16", shape, layer, spec, x);
+    if (!run.ok) return;  // run_sublayer has said why
+    const float dev_sig = fixtures::traced_sig_f32(run);
+    fixtures::SublayerReference anchored, unanchored;
+    if (!fixtures::moe_sublayer_ref(shape, router, shared, experts, x.data(), nullptr, anchored, &dev_sig) ||
+        !fixtures::moe_sublayer_ref(shape, router, shared, experts, x.data(), nullptr, unanchored) ||
+        anchored.gate_bf16 != gate) {
+        fail(tag.c_str(), "the reference failed, or the fixture's gate row does not give the gate");
+        return;
+    }
+    uint32_t ulp = 0;
+    const SigmoidVerdict verdict = judge_sigmoid(dev_sig, anchored.sig_f32, ulp);
+    CHECK(verdict == (expect_flushed ? SigmoidVerdict::kFlushed : SigmoidVerdict::kWithinBound), tag.c_str(),
+          sigmoid_text(gate, dev_sig, anchored.sig_f32) +
+              (expect_flushed ? ", which the combine kernel on its own flushed to zero"
+                              : ", which the combine kernel on its own kept within the exp bound"));
+    const bool apart = f32_to_bf16_rne(dev_sig) != f32_to_bf16_rne(anchored.sig_f32);
+    CHECK(apart == expect_apart, tag.c_str(),
+          "the sublayer's sigmoid of this gate does not round as the combine kernel's did on its own");
+    const uint32_t apart_before = g_sig_rounded_apart;
+    expect_host(tag, run, anchored);
+    CHECK(g_sig_rounded_apart - apart_before == (apart ? 1u : 0u), tag.c_str(),
+          "the comparison did not report how the sigmoid rounds");
+    fixtures::ExpStageDistance dist;
+    std::string where;
+    const bool differs = fixtures::first_image_difference(expected_image(run, unanchored), run, {}, {}, where, &dist);
+    CHECK(differs == apart && (!differs || where.rfind("gated_bf16", 0) == 0), tag.c_str(),
+          "against the unanchored reference: " + (differs ? where : std::string("no difference")));
 }
 
 std::vector<uint32_t> identity_order(size_t n) {
@@ -713,9 +838,13 @@ int main(int argc, char **argv) {
     uint32_t sigmoid_measured = 0;
     uint32_t sigmoid_flushed = 0;
     uint32_t sigmoid_bf16_diffs = 0;
-    // The first gate whose sigmoid this device rounds to another BF16 word than the host.
+    // The first gate whose sigmoid this device rounds to another BF16 word than the host, and
+    // the first of each cause: a normal sigmoid a few ULP across a rounding boundary, and a
+    // subnormal one flushed to zero. A device may have either, both or none.
     const uint32_t kNoGate = 0x10000u;
     uint32_t rounds_apart_gate = kNoGate;
+    uint32_t normal_rounds_apart_gate = kNoGate;
+    uint32_t flushed_rounds_apart_gate = kNoGate;
     {
         const int before = g_failures;
         // Standalone combines that ran: one submission each, not counted in g_submissions.
@@ -916,7 +1045,8 @@ int main(int argc, char **argv) {
                 moe_combine_ref(s, shared4, nullptr, 4, nullptr, nullptr, &ref_sig);
                 const float dev = sig_dev[b];
                 uint32_t ulp = 0;
-                switch (judge_sigmoid(dev, ref_sig, ulp)) {
+                const SigmoidVerdict verdict = judge_sigmoid(dev, ref_sig, ulp);
+                switch (verdict) {
                     case SigmoidVerdict::kWithinBound:
                         ++sigmoid_measured;
                         sigmoid_max_ulp = std::max(sigmoid_max_ulp, ulp);
@@ -931,6 +1061,9 @@ int main(int argc, char **argv) {
                 if (f32_to_bf16_rne(dev) != f32_to_bf16_rne(ref_sig)) {
                     ++sigmoid_bf16_diffs;
                     if (rounds_apart_gate == kNoGate) rounds_apart_gate = b;
+                    uint32_t &example =
+                        verdict == SigmoidVerdict::kFlushed ? flushed_rounds_apart_gate : normal_rounds_apart_gate;
+                    if (verdict != SigmoidVerdict::kWrong && example == kNoGate) example = b;
                 }
                 // Whatever the device's sigmoid is, the gated vector follows from its rounded
                 // word: also where that word is not the host's.
@@ -1035,6 +1168,29 @@ int main(int argc, char **argv) {
     const size_t kMissing = scenarios.size() - 1;  // the scenario whose best expert is not loaded
     std::vector<SublayerRun> bf16_runs(scenarios.size());
 
+    // 1b. A sublayer on a gate of each kind the sweep above tells apart. The normal kind: the
+    // first gate whose sigmoid this device rounds to another word than the host by a few ULP of
+    // exp, or, on a device that has none, the first gate that sits at a rounding boundary on the
+    // host, where both references then match the run. The flushed kind, when the device has
+    // one: a subnormal sigmoid it gives as zero. Neither stands in for the other.
+    {
+        const int before = g_failures;
+        const fixtures::BoundaryGate near = fixtures::find_boundary_gate(kExpMaxUlp);
+        CHECK(near.found, "sigmoid_normal_gate", "no gate has a sigmoid within the exp bound of a rounding boundary");
+        const bool normal_apart = normal_rounds_apart_gate != kNoGate;
+        const uint32_t normal_gate = normal_apart ? normal_rounds_apart_gate : (near.found ? near.gate : kNoGate);
+        if (small_ready && normal_gate != kNoGate) {
+            expect_boundary_gate_sublayer(disp, "sigmoid_normal_gate", small, routers[0], shareds[0], set.weights,
+                                          set.bf16.slots, x_small, static_cast<uint16_t>(normal_gate), normal_apart, false);
+        }
+        if (small_ready && flushed_rounds_apart_gate != kNoGate) {
+            expect_boundary_gate_sublayer(disp, "sigmoid_flushed_gate", small, routers[0], shareds[0], set.weights,
+                                          set.bf16.slots, x_small, static_cast<uint16_t>(flushed_rounds_apart_gate), true,
+                                          true);
+        }
+        reports.push_back({"sublayer_sigmoid_normal_and_flushed_gates", g_failures == before});
+    }
+
     // 2. Routes recomputed from the device's logits, for every scenario: the routes against
     // the host's, the BF16 path against the host reference at every stage, and every F11
     // configuration against the BF16 path, with and without trace.
@@ -1081,7 +1237,13 @@ int main(int argc, char **argv) {
                   "routes from the device's logits are " + ids_text(bf16.selected.expert_ids, 8) + ", the host's " +
                       ids_text(ref.routes.expert_ids, 8));
             expect_host(tag, bf16, ref);
-            // These fixed gates are far from a rounding boundary of the sigmoid.
+            // The scenario's gate has the fixture's seeded noise in it. Its sigmoid rounds on a
+            // device as on the host only when no value within the exp bound of the host's rounds
+            // to another word: measured here, not assumed.
+            const uint32_t to_boundary = steps_to_bf16_boundary(ref.sig_f32);
+            CHECK(to_boundary > kExpMaxUlp, tag.c_str(),
+                  "the fixture's gate has a sigmoid " + std::to_string(to_boundary) +
+                      " FP32 steps from a BF16 rounding boundary, within the exp bound of " + std::to_string(kExpMaxUlp));
             CHECK(f32_to_bf16_rne(dev_sig) == f32_to_bf16_rne(ref.sig_f32), tag.c_str(),
                   "the rounded sigmoid of the gate differs from the host's");
             CHECK(bf16.sublayer_dispatches == 23, tag.c_str(), "the sublayer is not 23 dispatches");
