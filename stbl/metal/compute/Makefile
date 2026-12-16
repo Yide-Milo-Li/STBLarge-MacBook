@@ -289,7 +289,8 @@ NEG_EXIT_IS = st=$$?; [ "$$st" -eq $(1) ] || { echo "negative: exit status $$st,
 test-real-negative: $(BUILD_DIR)/test_real $(COMPUTE_KERNELS) $(PHASE0_KERNELS)
 	@rm -rf "$(NEG_DIR)" && mkdir -p "$(NEG_DIR)"
 	@: > "$(NEG_DIR)/empty.metal"
-	@for c in missing-kernels empty-phase0 no-phase0 no-checkpoint bad-mode bad-part full-no-checkpoint; do \
+	@for c in missing-kernels empty-phase0 no-phase0 no-checkpoint bad-mode bad-part full-no-checkpoint \
+		bad-option bad-seed no-mode-value; do \
 		printf '%s\n' $(NEG_PLANTED) > "$(NEG_DIR)/$$c.json" && \
 		[ "$$(cat "$(NEG_DIR)/$$c.json")" = $(NEG_PLANTED) ] || \
 		{ echo "negative: could not plant $$c.json" >&2; exit 1; }; done
@@ -324,7 +325,16 @@ test-real-negative: $(BUILD_DIR)/test_real $(COMPUTE_KERNELS) $(PHASE0_KERNELS)
 	@echo "negative: full run without checkpoint"
 	@$(NEG_RUN) --mode full --part projections --json "$(NEG_DIR)/full-no-checkpoint.json" 2>/dev/null; $(call NEG_EXIT_IS,1)
 	@$(NEG_CHECK) --json "$(NEG_DIR)/full-no-checkpoint.json" --runs-dir "$(NEG_DIR)/runs" --stage weight_store_open --part projections
-	@echo "test-real-negative: PASS (7 failing runs, each with the expected exit status and a parseable failed report)"
+	@echo "negative: unknown option"
+	@$(NEG_RUN) --json "$(NEG_DIR)/bad-option.json" --bogus x 2>/dev/null; $(call NEG_EXIT_IS,2)
+	@$(NEG_CHECK) --json "$(NEG_DIR)/bad-option.json" --runs-dir "$(NEG_DIR)/runs" --stage usage --field arguments
+	@echo "negative: seed that is not a number"
+	@$(NEG_RUN) --seed abc --json "$(NEG_DIR)/bad-seed.json" 2>/dev/null; $(call NEG_EXIT_IS,2)
+	@$(NEG_CHECK) --json "$(NEG_DIR)/bad-seed.json" --runs-dir "$(NEG_DIR)/runs" --stage usage --field seed
+	@echo "negative: option without its value"
+	@$(NEG_RUN) --json "$(NEG_DIR)/no-mode-value.json" --mode 2>/dev/null; $(call NEG_EXIT_IS,2)
+	@$(NEG_CHECK) --json "$(NEG_DIR)/no-mode-value.json" --runs-dir "$(NEG_DIR)/runs" --stage usage --field mode
+	@echo "test-real-negative: PASS (10 failing runs, each with the expected exit status and a parseable failed report)"
 
 clean:
 	rm -rf "$(BUILD_DIR)"
