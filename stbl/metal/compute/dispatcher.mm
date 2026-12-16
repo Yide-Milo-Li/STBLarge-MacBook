@@ -1126,7 +1126,7 @@ void Dispatcher::Impl::encode_weighted_sum(id<MTLComputeCommandEncoder> enc,
     params.sum_bf16_offset_bytes = has_bf16 ? view.sum_bf16.offset_bytes : 0ull;
     params.sum_f32_offset_bytes = has_f32 ? view.sum_f32.offset_bytes : 0ull;
     params.terms_offset_bytes = has_terms ? view.terms_bf16.offset_bytes : 0ull;
-    params.terms_stride_elems = view.terms_stride_elems != 0 ? view.terms_stride_elems : dim_u;
+    params.terms_stride_elems = has_terms ? (view.terms_stride_elems != 0 ? view.terms_stride_elems : dim_u) : 0ull;
     params.dim = static_cast<uint32_t>(view.dim);
     params.count = view.count;
     params.output_flags = view.output_flags;

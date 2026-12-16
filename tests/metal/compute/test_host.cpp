@@ -867,6 +867,21 @@ void test_batch_views_and_ledger() {
     bad = sv;
     bad.mid_bf16 = BufferSlice{1, 65536, 16382, 8 * 1024};
     CHECK(!validate_swiglu_view(bad, err) && err.field == "overlap", "swiglu_batch_overlap", err.format());
+    SwiGluView bf16_large;
+    bf16_large.inter = 1;
+    bf16_large.count = 2;
+    bf16_large.mid_stride_elems = (UINT64_MAX / 4ull) + 1ull;
+    bf16_large.gate_up_bf16 = BufferSlice{2, 64, 0, 8};
+    bf16_large.mid_bf16 = BufferSlice{3, UINT64_MAX, 0, (bf16_large.mid_stride_elems + 1ull) * 2ull};
+    bf16_large.output_flags = kOutputBf16;
+    CHECK(validate_swiglu_view(bf16_large, err), "swiglu_unused_f32_overflow", err.format());
+    bf16_large.output_flags = kOutputF32;
+    bf16_large.mid_f32 = BufferSlice{3, UINT64_MAX, 0, UINT64_MAX};
+    CHECK(!validate_swiglu_view(bf16_large, err) && err.field == "inter", "swiglu_enabled_f32_overflow", err.format());
+    bf16_large.output_flags = kOutputAuxF32;
+    bf16_large.silu_f32 = BufferSlice{3, UINT64_MAX, 0, UINT64_MAX};
+    CHECK(!validate_swiglu_view(bf16_large, err) && err.field == "inter", "swiglu_enabled_silu_overflow",
+          err.format());
 
     WeightedSumView wv;
     wv.dim = 2048;
@@ -922,6 +937,19 @@ void test_batch_views_and_ledger() {
     wb.output_flags = kOutputF32;
     wb.sum_f32 = BufferSlice{3, 65536, 2, 8192};
     CHECK(!validate_weighted_sum_view(wb, err) && err.field == "sum_f32", "wsum_view_f32_align", err.format());
+    wb = wv;
+    wb.output_flags = kOutputBf16;
+    wb.terms_stride_elems = 1;
+    CHECK(validate_weighted_sum_view(wb, err), "wsum_unused_terms_stride_small", err.format());
+    wb.terms_stride_elems = UINT64_MAX;
+    CHECK(validate_weighted_sum_view(wb, err), "wsum_unused_terms_stride_ov", err.format());
+    wb.output_flags = kOutputBf16 | kOutputTerms;
+    wb.terms_bf16 = BufferSlice{3, 65536, 0, 65536};
+    wb.terms_stride_elems = 1;
+    CHECK(!validate_weighted_sum_view(wb, err) && err.field == "terms_stride", "wsum_enabled_terms_stride_small",
+          err.format());
+    wb.terms_stride_elems = UINT64_MAX;
+    CHECK(!validate_weighted_sum_view(wb, err) && err.field == "dim", "wsum_enabled_terms_stride_ov", err.format());
 
     // Submissions in flight: writers exclude everyone on their range, readers share.
     InFlightLedger ledger;
