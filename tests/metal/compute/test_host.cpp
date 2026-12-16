@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "core/f11_format.h"
@@ -1079,6 +1080,8 @@ void test_routed_plan() {
     req.output_slice = BufferSlice{400, 1 << 20, 0, 4096};
 
     RoutedExpertsPlan plan;
+    static_assert(std::is_same_v<std::remove_extent_t<decltype(plan.slot_index)>, size_t>,
+                  "slot_index element type must be size_t");
     CHECK(plan_routed_experts(req, plan, err), "routed_plan_ok", err.format());
     CHECK(plan.dispatches == 18, "routed_plan_dispatches", "expected 8 + 1 + 8 + 1 dispatches");
     const uint32_t want_slot[8] = {2, 3, 0, 4, 7, 1, 9, 5};
@@ -1182,6 +1185,24 @@ void test_routed_plan() {
     r = req;
     r.shape.hidden = 1000;
     refused("routed_reject_shape", r, "shape");
+    for (int32_t bad_inter : {1073741824, 2147483136, 268435456}) {
+        RoutedShape s = shape;
+        s.inter = bad_inter;
+        CHECK(!routed_scratch_layout(s, kRoutedTraceNone, lay, err) && err.field == "shape",
+              "routed_layout_inter_overflow", err.format());
+        r = req;
+        r.shape = s;
+        refused("routed_reject_inter_overflow", r, "shape");
+    }
+    {
+        RoutedShape s = shape;
+        s.hidden = 536870912;
+        CHECK(!routed_scratch_layout(s, kRoutedTraceNone, lay, err) && err.field == "shape",
+              "routed_layout_hidden_overflow", err.format());
+        r = req;
+        r.shape = s;
+        refused("routed_reject_hidden_overflow", r, "shape");
+    }
     r = req;
     r.scratch_slice.length_bytes = 57344 - 2;
     refused("routed_reject_small_scratch", r, "scratch");
@@ -1217,12 +1238,51 @@ void test_routed_plan() {
         plan_routed_experts(r, p, e);
         CHECK(e.message.find("rank 3 (expert 0) down") != std::string::npos, "routed_reject_names_dispatch", e.format());
     }
-    // A slot nobody routes is not looked at.
+    // A slot nobody routes is not looked at for projection metadata, but its slice bounds must
+    // still be valid and its weight and exception ranges are protected against scratch/output overlap.
     r = req;
     std::vector<ReadyExpertSlot> unused_bad = slots;
-    unused_bad[8].gate_up.weights_slice.length_bytes = 16;  // expert 42
+    unused_bad[8].gate_up.weights_slice.length_bytes = 16;  // expert 42, valid in-bounds slice
     r.slots = unused_bad.data();
     CHECK(plan_routed_experts(r, plan2, err), "routed_unused_slot_ignored", err.format());
+    unused_bad = slots;
+    unused_bad[8].gate_up.weights_slice.buffer_id = kInvalidBufferId;
+    r.slots = unused_bad.data();
+    refused("routed_reject_unselected_bad_buf", r, "slots");
+    unused_bad = slots;
+    unused_bad[8].down.weights_slice.length_bytes = 0;
+    r.slots = unused_bad.data();
+    refused("routed_reject_unselected_zero_len", r, "slots");
+    unused_bad = slots;
+    unused_bad[8].gate_up.weights_slice.offset_bytes = w_buf_bytes - 8ull;
+    unused_bad[8].gate_up.weights_slice.length_bytes = 16ull;
+    r.slots = unused_bad.data();
+    refused("routed_reject_unselected_oob", r, "slots");
+    unused_bad = slots;
+    unused_bad[8].down.exceptions_slice.length_bytes = 0;
+    r.slots = unused_bad.data();
+    refused("routed_reject_unselected_zero_exc", r, "slots");
+    r = req;
+    r.output_slice = slots[8].gate_up.weights_slice;  // expert 42, unselected
+    r.output_slice.length_bytes = 4096;
+    refused("routed_reject_output_in_unselected_slot", r, "overlap");
+    r = req;
+    r.scratch_slice = slots[6].down.weights_slice;  // expert 99, unselected
+    r.scratch_slice.length_bytes = 57344;
+    refused("routed_reject_scratch_in_unselected_slot", r, "overlap");
+    {
+        std::vector<ReadyExpertSlot> indep_exc = slots;
+        indep_exc[8].gate_up.exceptions_slice = BufferSlice{250, 1ull << 20, 4096, 65536};
+        r = req;
+        r.slots = indep_exc.data();
+        CHECK(plan_routed_experts(r, plan2, err), "routed_unselected_indep_exc_ok", err.format());
+        r.scratch_slice = BufferSlice{250, 1ull << 20, 4096, 57344};
+        refused("routed_reject_scratch_in_unselected_exc", r, "overlap");
+        r = req;
+        r.slots = indep_exc.data();
+        r.output_slice = BufferSlice{250, 1ull << 20, 8192, 4096};
+        refused("routed_reject_output_in_unselected_exc", r, "overlap");
+    }
 
     // Fewer routes than eight, and BF16 slots.
     r = req;
@@ -1797,6 +1857,12 @@ void test_sublayer_plan() {
     MoeSublayerShape bad_shape = shape;
     bad_shape.shared_inter = 500;
     CHECK(!moe_sublayer_layout(bad_shape, 0, lay, err) && err.field == "shape", "sublayer_layout_shared_inter", err.format());
+    for (int32_t bad_shared : {1073741824, 268435456}) {
+        bad_shape = shape;
+        bad_shape.shared_inter = bad_shared;
+        CHECK(!moe_sublayer_layout(bad_shape, 0, lay, err) && err.field == "shape",
+              "sublayer_layout_shared_overflow", err.format());
+    }
     bad_shape = shape;
     bad_shape.routed.num_experts = 250;
     CHECK(!moe_sublayer_layout(bad_shape, 0, lay, err) && err.field == "num_experts", "sublayer_layout_experts", err.format());
@@ -2018,6 +2084,43 @@ void test_sublayer_plan() {
     r = req;
     r.scratch_slice = BufferSlice{600, 1ull << 30, 9 * slot_bytes + 4096, 69136};  // expert 254's slot, routed
     refused("sublayer_reject_scratch_in_slot", r, "overlap");
+    r = req;
+    r.output_slice = BufferSlice{600, 1ull << 30, 8 * slot_bytes + 128, 4096};  // expert 42's slot, unselected
+    refused("sublayer_reject_output_in_unselected_slot", r, "overlap");
+    // Staged non-routed requests omit slots cleanly or check/protect any passed resident slots.
+    r = req;
+    r.parts = kMoePartShared;
+    r.output_slice = BufferSlice{};
+    r.slots = nullptr;
+    r.slot_count = 0;
+    CHECK(plan_moe_sublayer(r, plan, err), "sublayer_shared_only_no_slots", err.format());
+    r.slot_count = 1;
+    refused("sublayer_shared_only_null_slots", r, "slots");
+    {
+        std::vector<ReadyExpertSlot> bad_unselected = slots;
+        bad_unselected[8].down.weights_slice.length_bytes = 0;
+        r = req;
+        r.parts = kMoePartShared;
+        r.output_slice = BufferSlice{};
+        r.slots = bad_unselected.data();
+        r.slot_count = bad_unselected.size();
+        refused("sublayer_shared_only_bad_slot_slice", r, "slots");
+    }
+    r = req;
+    r.parts = kMoePartShared;
+    r.output_slice = BufferSlice{};
+    r.scratch_slice = BufferSlice{600, 1ull << 30, 8 * slot_bytes + 4096, 69136};  // overlaps unselected expert 42
+    refused("sublayer_shared_only_scratch_in_unselected_slot", r, "overlap");
+    {
+        std::vector<ReadyExpertSlot> f11_exc_slots = slots;
+        f11_exc_slots[8].gate_up.layout = WeightLayout::kF11K;
+        f11_exc_slots[8].gate_up.exceptions_slice = BufferSlice{650, 1ull << 20, 4096, 65536};
+        r = req;
+        r.slots = f11_exc_slots.data();
+        r.slot_count = f11_exc_slots.size();
+        r.output_slice = BufferSlice{650, 1ull << 20, 8192, 4096};
+        refused("sublayer_reject_output_in_unselected_exc", r, "overlap");
+    }
     r = req;
     r.input_slice = BufferSlice{400, 1 << 20, 65536 + 65040, 4096};
     refused("sublayer_reject_scratch_over_input", r, "overlap");

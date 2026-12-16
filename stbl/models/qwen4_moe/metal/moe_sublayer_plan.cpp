@@ -78,6 +78,12 @@ bool moe_sublayer_layout(const MoeSublayerShape &shape,
         return set_err(err, "shape",
                        "shared_inter " + std::to_string(shape.shared_inter) + " must be a positive multiple of 512");
     }
+    if (shape.shared_inter > INT32_MAX / 2 ||
+        static_cast<uint64_t>(shape.shared_inter) * 16ull > UINT32_MAX) {
+        return set_err(err, "shape",
+                       "shared_inter " + std::to_string(shape.shared_inter) +
+                           " exceeds K-layout GEMV grid dimensions");
+    }
     // The router is a GEMV of num_experts rows, and its softmax takes them in lanes of 32.
     if (shape.routed.num_experts < 32u || shape.routed.num_experts > kMaxRouterExperts ||
         (shape.routed.num_experts % 32u) != 0u) {
@@ -213,7 +219,7 @@ bool plan_moe_sublayer(const MoeSublayerRequest &req, MoeSublayerPlan &plan, Com
         const uint32_t proj_flags = kOutputBf16 | (trace_f32 ? static_cast<uint32_t>(kOutputF32) : 0u);
 
         ProjectionView &gu = plan.shared.gate_up;
-        gu.rows = shape.shared_inter * 2;
+        gu.rows = static_cast<int32_t>(inter * 2ull);
         gu.k = shape.routed.hidden;
         gu.layout = WeightLayout::kBf16RowMajor;
         gu.weights = sh.gate_up.weights_slice;
@@ -281,12 +287,27 @@ bool plan_moe_sublayer(const MoeSublayerRequest &req, MoeSublayerPlan &plan, Com
         if (!plan_routed_experts(rr, plan.routed, err)) {
             return false;
         }
-        // plan_routed_experts kept its own regions clear of the slots it reads. The rest of
-        // the scratch and the output are written by this request too.
-        for (uint32_t t = 0; t < shape.routed.top_k; ++t) {
-            const ReadyExpertSlot &slot = req.slots[plan.routed.slot_index[t]];
+        dispatches += plan.routed.dispatches;
+    }
+
+    // Keep everything this request writes clear of every resident slot passed in req.slots,
+    // including for staged non-routed requests when the caller supplies resident slots.
+    if (req.slot_count > 0) {
+        if (!req.slots) {
+            return set_err(err, "slots", "slot_count is nonzero with null slots");
+        }
+        for (size_t i = 0; i < req.slot_count; ++i) {
+            const ReadyExpertSlot &slot = req.slots[i];
             for (const ReadyProjection *p : {&slot.gate_up, &slot.down}) {
                 const bool f11 = p->layout == WeightLayout::kF11K;
+                if (!do_routed) {
+                    if (!validate_buffer_slice(p->weights_slice, 1ull, 1ull, "slots", err)) {
+                        return false;
+                    }
+                    if (f11 && !validate_buffer_slice(p->exceptions_slice, 1ull, 1ull, "slots", err)) {
+                        return false;
+                    }
+                }
                 for (const BufferSlice *mine : written) {
                     if (!mine) continue;
                     if (slices_overlap(*mine, p->weights_slice) || (f11 && slices_overlap(*mine, p->exceptions_slice))) {
@@ -297,7 +318,6 @@ bool plan_moe_sublayer(const MoeSublayerRequest &req, MoeSublayerPlan &plan, Com
                 }
             }
         }
-        dispatches += plan.routed.dispatches;
     }
 
     if (do_combine || do_gated) {

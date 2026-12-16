@@ -127,7 +127,7 @@ struct RoutedExpertsRequest {
 // every dispatch in the order it is encoded.
 struct RoutedExpertsPlan {
     RoutedScratchLayout layout;
-    uint32_t slot_index[kMaxRoutedExperts] = {};  // rank -> index into RoutedExpertsRequest::slots
+    size_t slot_index[kMaxRoutedExperts] = {};  // rank -> index into RoutedExpertsRequest::slots
     stbl::metal::compute::ProjectionView gate_up[kMaxRoutedExperts];
     stbl::metal::compute::SwiGluView swiglu;
     stbl::metal::compute::ProjectionView down[kMaxRoutedExperts];
@@ -138,7 +138,11 @@ struct RoutedExpertsPlan {
 // Everything that can refuse a request without a device: the shape ("shape", "top_k"), the
 // routes ("expert_ids", "weights"), the slot of every route ("slots"), the input, scratch and
 // output ranges ("input", "scratch", "output", "overlap") and each dispatch's view (the field
-// its validator names). Fills `plan`.
+// Checks scratch/output non-overlap against every slot in `slots` (including unselected
+// resident slots; every slot in `slots` must therefore have non-empty, in-bounds weights_slice
+// and, for kF11K, exceptions_slice), while validating full projection metadata only on the
+// routed `top_k` slots. Keeping any resident slots omitted from `slots` disjoint remains the
+// caller's responsibility. Fills `plan`.
 bool plan_routed_experts(const RoutedExpertsRequest &req,
                          RoutedExpertsPlan &plan,
                          stbl::metal::compute::ComputeError &err);
