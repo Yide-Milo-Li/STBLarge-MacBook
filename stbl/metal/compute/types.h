@@ -128,6 +128,9 @@ inline uint32_t f11_k_path_word(uint32_t group_words, uint32_t stage_words) {
     return group_words | (staged ? 0u : kF11PathDirectBit);
 }
 
+// docs/metal/numerical-contract.md applies to all compute views. Metal arithmetic may
+// treat FP32 subnormal operands (DAZ) or results (FTZ) as signed zero. Decode preserves
+// every BF16 bit, and same-device F11 vs. BF16 comparisons remain bitwise exact.
 struct ProjectionView {
     uint32_t route_rank = 0;
     uint32_t expert_id = 0;
@@ -194,12 +197,8 @@ constexpr uint32_t kWeightedSumLanes = 4;
 //   term[t][d] = B(input[t][d] * B(weights[t]))        t = 0 .. count - 1, in this order
 //   a[t % 4]  += term[t][d]                            four FP32 accumulators, each from +0.0
 //   sum[d]     = B(((a[0] + a[1]) + a[2]) + a[3])
-// Host reference (with IEEE-754 subnormals preserved) and Metal (MTLMathModeSafe) agree bit
-// for bit when inputs, rounded weights, products, and intermediate/final sums stay in the
-// normal FP32 domain or exact zero; Metal may flush FP32 subnormal values (0 < |x| < 2^-126)
-// to signed zero (FTZ/DAZ). On the same Metal device, F11 and BF16 produce identical decoded
-// inputs and follow the same operation order, so they agree bit for bit whenever inputs,
-// rounded weights, and intermediate products/sums remain finite.
+// The ordered host reference agrees bit for bit when inputs, rounded weights, products
+// and all sums are normal FP32 values or exact zeros. See weighted_sum_bf16_ref.
 struct WeightedSumView {
     int32_t dim = 0;
     uint32_t count = 0;

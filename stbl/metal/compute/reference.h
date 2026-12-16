@@ -19,12 +19,12 @@ bool bf16_is_finite(uint16_t b);
 
 uint32_t ulp_diff_f32(float a, float b);
 
-// ulp_diff_f32 of a device value against the host's where the device may have flushed an FP32
-// subnormal to zero (see weighted_sum_bf16_ref): 0 when both are zero or subnormal.
+// Host vs. device SiLU and sigmoid only. Count zero distance when both values are
+// zero or subnormal. Same-device comparisons use the raw bits.
 uint32_t ulp_diff_f32_flushed(float device, float host);
 
 // How far a device's exp may leave a SiLU or a sigmoid from the host's, in FP32 ULP, before the
-// rounding that follows it. Apple M5 Pro measures 2 over every finite BF16 input of each.
+// rounding that follows it. See docs/metal/numerical-contract.md for the underflow checks.
 constexpr uint32_t kExpMaxUlp = 3;
 
 // Ordered BF16 GEMV reference:
@@ -52,7 +52,8 @@ Fp64Diagnostic gemv_bf16_fp64_diag(const uint16_t *w_bf16,
                                    const uint16_t *x_bf16,
                                    const float *got_f32);
 
-// Rounded SwiGLU reference:
+// Rounded SwiGLU reference, preserving FP32 subnormals on the host. The device may
+// flush a gate, SiLU value or product to signed zero, even in safe math mode.
 // silu_f32 = g / (1 + exp(-g)) in FP32, rounded to BF16, multiplied by u in FP32, rounded to BF16.
 void swiglu_bf16_ref(const uint16_t *gate_up_bf16,
                      int32_t inter,
