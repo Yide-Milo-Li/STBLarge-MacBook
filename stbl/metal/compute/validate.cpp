@@ -1,0 +1,387 @@
+#include "metal/compute/validate.h"
+
+#include <algorithm>
+#include <string>
+
+#include "core/f11_format.h"
+
+namespace stbl::metal::compute {
+
+namespace {
+
+bool set_err(ComputeError &err, const char *field, const std::string &msg) {
+    err.field = field ? field : "";
+    err.message = msg;
+    return false;
+}
+
+bool validate_f11_k_exceptions(ExceptionBindingMode mode,
+                               const BufferSlice &exceptions,
+                               uint64_t exception_base,
+                               uint64_t exception_length,
+                               ComputeError &err) {
+    if (mode != ExceptionBindingMode::kGlobalList && mode != ExceptionBindingMode::kBoundedWindow) {
+        return set_err(err, "exception_mode", "F11 K layout requires global_list or bounded_window exception binding");
+    }
+    uint64_t exc_end = 0;
+    if (!checked_add_u64(exception_base, exception_length, exc_end) || exc_end > 0x100000000ull) {
+        return set_err(err, "exception_range", "exception_base + exception_length overflows or exceeds 4 GiB RecK range");
+    }
+    const uint64_t logical_end = (mode == ExceptionBindingMode::kGlobalList) ? exc_end : exception_length;
+    uint64_t slack_end = 0;
+    if (!checked_add_u64(logical_end, f11::kSlack, slack_end)) {
+        return set_err(err, "exceptions", "exception slack bound overflows uint64");
+    }
+    uint64_t aligned_two_word_end = 0;
+    if (!checked_add_u64(logical_end & ~3ull, 8ull, aligned_two_word_end)) {
+        return set_err(err, "exceptions", "aligned two-word exception bound overflows uint64");
+    }
+    const uint64_t need_exc = std::max(slack_end, aligned_two_word_end);
+    return validate_buffer_slice(exceptions, need_exc, 4ull, "exceptions", err);
+}
+
+bool validate_k512_shape(int32_t rows, int32_t k, ComputeError &err) {
+    if (rows < 4 || (rows % 4) != 0 || k < 512 || (k % 512) != 0) {
+        return set_err(err, "shape",
+                       "unsupported shape " + std::to_string(rows) + "x" + std::to_string(k) +
+                           " (require rows >= 4, rows % 4 == 0, k >= 512, k % 512 == 0)");
+    }
+    const uint64_t threads = static_cast<uint64_t>(rows) * 8ull;
+    const uint64_t tgs = (static_cast<uint64_t>(rows) + 15ull) / 16ull;
+    if (threads > UINT32_MAX || tgs > UINT32_MAX) {
+        return set_err(err, "shape", "grid dimensions exceed uint32 limit");
+    }
+    return true;
+}
+
+}  // namespace
+
+bool validate_buffer_slice(const BufferSlice &s,
+                           uint64_t min_bytes,
+                           uint64_t required_align,
+                           const char *field,
+                           ComputeError &err) {
+    if (s.buffer_id == kInvalidBufferId) {
+        return set_err(err, field, "invalid buffer_id");
+    }
+    if (s.length_bytes < min_bytes) {
+        return set_err(err, field,
+                       "slice length " + std::to_string(s.length_bytes) +
+                           " smaller than required " + std::to_string(min_bytes) + " bytes");
+    }
+    if (required_align > 1 && (s.offset_bytes % required_align) != 0) {
+        return set_err(err, field,
+                       "offset " + std::to_string(s.offset_bytes) +
+                           " is not aligned to " + std::to_string(required_align) + " bytes");
+    }
+    uint64_t end = 0;
+    if (!checked_add_u64(s.offset_bytes, s.length_bytes, end)) {
+        return set_err(err, field, "offset_bytes + length_bytes overflows uint64");
+    }
+    if (end > s.buffer_bytes) {
+        return set_err(err, field,
+                       "slice [" + std::to_string(s.offset_bytes) + ", " + std::to_string(end) +
+                           ") exceeds buffer size " + std::to_string(s.buffer_bytes));
+    }
+    return true;
+}
+
+bool slices_overlap(const BufferSlice &a, const BufferSlice &b) {
+    if (a.buffer_id == kInvalidBufferId || b.buffer_id == kInvalidBufferId) return false;
+    if (a.buffer_id != b.buffer_id) return false;
+    if (a.length_bytes == 0 || b.length_bytes == 0) return false;
+    uint64_t a_end = 0;
+    uint64_t b_end = 0;
+    if (!checked_add_u64(a.offset_bytes, a.length_bytes, a_end) ||
+        !checked_add_u64(b.offset_bytes, b.length_bytes, b_end)) {
+        return true;
+    }
+    return a.offset_bytes < b_end && b.offset_bytes < a_end;
+}
+
+bool validate_projection_view(const ProjectionView &view, ComputeError &err) {
+    err = ComputeError{};
+    if (!validate_k512_shape(view.rows, view.k, err)) {
+        return false;
+    }
+    if (view.output_flags == 0 || (view.output_flags & ~(kOutputBf16 | kOutputF32)) != 0) {
+        return set_err(err, "output_flags", "output_flags must enable kOutputBf16 and/or kOutputF32 only");
+    }
+
+    const uint64_t rows_u = static_cast<uint64_t>(view.rows);
+    const uint64_t k_u = static_cast<uint64_t>(view.k);
+
+    if (view.layout == WeightLayout::kBf16RowMajor) {
+        if (view.exception_mode != ExceptionBindingMode::kNone) {
+            return set_err(err, "exception_mode", "BF16 layout requires exception_mode == none");
+        }
+        if (view.exception_base != 0 || view.exception_length != 0) {
+            return set_err(err, "exception_range", "BF16 layout requires zero exception_base and exception_length");
+        }
+        uint64_t w_elems = 0;
+        uint64_t w_bytes = 0;
+        if (!checked_mul_u64(rows_u, k_u, w_elems) || !checked_mul_u64(w_elems, 2ull, w_bytes)) {
+            return set_err(err, "weights", "BF16 weight byte size overflows uint64");
+        }
+        if (!validate_buffer_slice(view.weights, w_bytes, 16ull, "weights", err)) {
+            return false;
+        }
+    } else if (view.layout == WeightLayout::kF11K) {
+        const uint64_t w_bytes = f11::expert_block_bytes(view.rows, view.k);
+        if (!validate_buffer_slice(view.weights, w_bytes, 16ull, "weights", err)) {
+            return false;
+        }
+        if (!validate_f11_k_exceptions(view.exception_mode, view.exceptions, view.exception_base,
+                                       view.exception_length, err)) {
+            return false;
+        }
+    } else {
+        return set_err(err, "layout",
+                       std::string("unsupported projection weight layout: ") + weight_layout_name(view.layout));
+    }
+
+    if (view.input_stride_elems != 0) {
+        uint64_t stride_bytes = 0;
+        if (view.input_stride_elems < k_u || (view.input_stride_elems % 8ull) != 0 ||
+            !checked_mul_u64(view.input_stride_elems, 2ull, stride_bytes)) {
+            return set_err(err, "input_stride",
+                           "input_stride_elems must be >= k and a multiple of 8 (16-byte aligned)");
+        }
+    }
+    if (view.output_stride_elems != 0) {
+        uint64_t stride_bytes = 0;
+        if (view.output_stride_elems < rows_u || !checked_mul_u64(view.output_stride_elems, 4ull, stride_bytes)) {
+            return set_err(err, "output_stride", "output_stride_elems must be >= rows without uint64 overflow");
+        }
+    }
+
+    uint64_t in_bytes = 0;
+    if (!checked_mul_u64(k_u, 2ull, in_bytes)) {
+        return set_err(err, "input", "input byte size overflows uint64");
+    }
+    if (!validate_buffer_slice(view.input, in_bytes, 16ull, "input", err)) {
+        return false;
+    }
+
+    const bool has_bf16 = (view.output_flags & kOutputBf16) != 0;
+    const bool has_f32 = (view.output_flags & kOutputF32) != 0;
+    if (has_bf16) {
+        uint64_t out_bytes = 0;
+        if (!checked_mul_u64(rows_u, 2ull, out_bytes)) {
+            return set_err(err, "output_bf16", "output_bf16 byte size overflows uint64");
+        }
+        if (!validate_buffer_slice(view.output_bf16, out_bytes, 2ull, "output_bf16", err)) {
+            return false;
+        }
+    }
+    if (has_f32) {
+        uint64_t out_bytes = 0;
+        if (!checked_mul_u64(rows_u, 4ull, out_bytes)) {
+            return set_err(err, "output_f32", "output_f32 byte size overflows uint64");
+        }
+        if (!validate_buffer_slice(view.output_f32, out_bytes, 4ull, "output_f32", err)) {
+            return false;
+        }
+    }
+
+    auto check_out_no_overlap = [&](const BufferSlice &out_slice, const char *out_name) -> bool {
+        if (slices_overlap(out_slice, view.weights)) {
+            return set_err(err, "overlap", std::string(out_name) + " overlaps weights");
+        }
+        if (slices_overlap(out_slice, view.input)) {
+            return set_err(err, "overlap", std::string(out_name) + " overlaps input");
+        }
+        if (view.layout == WeightLayout::kF11K && slices_overlap(out_slice, view.exceptions)) {
+            return set_err(err, "overlap", std::string(out_name) + " overlaps exceptions");
+        }
+        return true;
+    };
+
+    if (has_bf16 && !check_out_no_overlap(view.output_bf16, "output_bf16")) return false;
+    if (has_f32 && !check_out_no_overlap(view.output_f32, "output_f32")) return false;
+    if (has_bf16 && has_f32 && slices_overlap(view.output_bf16, view.output_f32)) {
+        return set_err(err, "overlap", "output_bf16 overlaps output_f32");
+    }
+
+    return true;
+}
+
+bool validate_projection_batch(const ProjectionView *views, size_t count, ComputeError &err) {
+    err = ComputeError{};
+    if (!views || count == 0) {
+        return set_err(err, "batch", "projection batch must be non-empty");
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (!validate_projection_view(views[i], err)) {
+            return false;
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        for (size_t j = i + 1; j < count; ++j) {
+            auto check_pair = [&](const ProjectionView &a, const ProjectionView &b) -> bool {
+                auto check_out = [&](const BufferSlice &out_s) -> bool {
+                    if ((b.output_flags & kOutputBf16) != 0 && slices_overlap(out_s, b.output_bf16)) {
+                        return set_err(err, "overlap", "batch outputs overlap");
+                    }
+                    if ((b.output_flags & kOutputF32) != 0 && slices_overlap(out_s, b.output_f32)) {
+                        return set_err(err, "overlap", "batch outputs overlap");
+                    }
+                    if (slices_overlap(out_s, b.input) || slices_overlap(out_s, b.weights)) {
+                        return set_err(err, "overlap", "batch output overlaps another view input or weights");
+                    }
+                    if (b.layout == WeightLayout::kF11K && slices_overlap(out_s, b.exceptions)) {
+                        return set_err(err, "overlap", "batch output overlaps another view exceptions");
+                    }
+                    return true;
+                };
+                if ((a.output_flags & kOutputBf16) != 0 && !check_out(a.output_bf16)) return false;
+                if ((a.output_flags & kOutputF32) != 0 && !check_out(a.output_f32)) return false;
+                return true;
+            };
+            if (!check_pair(views[i], views[j]) || !check_pair(views[j], views[i])) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool validate_decode_view(const DecodeView &view, ComputeError &err) {
+    err = ComputeError{};
+    if (!validate_k512_shape(view.rows, view.k, err)) {
+        return false;
+    }
+    const uint64_t w_bytes = f11::expert_block_bytes(view.rows, view.k);
+    if (!validate_buffer_slice(view.weights, w_bytes, 16ull, "weights", err)) {
+        return false;
+    }
+    if (!validate_f11_k_exceptions(view.exception_mode, view.exceptions, view.exception_base,
+                                   view.exception_length, err)) {
+        return false;
+    }
+    uint64_t out_elems = 0;
+    uint64_t out_bytes = 0;
+    if (!checked_mul_u64(static_cast<uint64_t>(view.rows), static_cast<uint64_t>(view.k), out_elems) ||
+        !checked_mul_u64(out_elems, 2ull, out_bytes)) {
+        return set_err(err, "output_bf16", "decoded output byte size overflows uint64");
+    }
+    if (!validate_buffer_slice(view.output_bf16, out_bytes, 8ull, "output_bf16", err)) {
+        return false;
+    }
+    if (slices_overlap(view.output_bf16, view.weights) || slices_overlap(view.output_bf16, view.exceptions)) {
+        return set_err(err, "overlap", "decode output overlaps weights or exceptions");
+    }
+    return true;
+}
+
+bool validate_swiglu_view(const SwiGluView &view, ComputeError &err) {
+    err = ComputeError{};
+    if (view.inter <= 0) {
+        return set_err(err, "inter", "SwiGLU inter dimension must be positive");
+    }
+    if (view.output_flags == 0 || (view.output_flags & ~(kOutputBf16 | kOutputF32 | kOutputAuxF32)) != 0) {
+        return set_err(err, "output_flags", "unsupported output_flags in SwiGluView");
+    }
+    const uint64_t inter_u = static_cast<uint64_t>(view.inter);
+    uint64_t gu_bytes = 0;
+    uint64_t mid16_bytes = 0;
+    uint64_t f32_bytes = 0;
+    if (!checked_mul_u64(inter_u, 4ull, gu_bytes) ||
+        !checked_mul_u64(inter_u, 2ull, mid16_bytes) ||
+        !checked_mul_u64(inter_u, 4ull, f32_bytes)) {
+        return set_err(err, "inter", "SwiGLU buffer sizes overflow uint64");
+    }
+    if (!validate_buffer_slice(view.gate_up_bf16, gu_bytes, 2ull, "gate_up_bf16", err)) {
+        return false;
+    }
+
+    const bool has_bf16 = (view.output_flags & kOutputBf16) != 0;
+    const bool has_mid_f32 = (view.output_flags & kOutputF32) != 0;
+    const bool has_silu_f32 = (view.output_flags & kOutputAuxF32) != 0;
+
+    if (has_bf16 && !validate_buffer_slice(view.mid_bf16, mid16_bytes, 2ull, "mid_bf16", err)) return false;
+    if (has_mid_f32 && !validate_buffer_slice(view.mid_f32, f32_bytes, 4ull, "mid_f32", err)) return false;
+    if (has_silu_f32 && !validate_buffer_slice(view.silu_f32, f32_bytes, 4ull, "silu_f32", err)) return false;
+
+    if (has_bf16 && slices_overlap(view.mid_bf16, view.gate_up_bf16)) {
+        return set_err(err, "overlap", "mid_bf16 overlaps gate_up_bf16");
+    }
+    if (has_mid_f32 && slices_overlap(view.mid_f32, view.gate_up_bf16)) {
+        return set_err(err, "overlap", "mid_f32 overlaps gate_up_bf16");
+    }
+    if (has_silu_f32 && slices_overlap(view.silu_f32, view.gate_up_bf16)) {
+        return set_err(err, "overlap", "silu_f32 overlaps gate_up_bf16");
+    }
+    if (has_bf16 && has_mid_f32 && slices_overlap(view.mid_bf16, view.mid_f32)) {
+        return set_err(err, "overlap", "mid_bf16 overlaps mid_f32");
+    }
+    if (has_bf16 && has_silu_f32 && slices_overlap(view.mid_bf16, view.silu_f32)) {
+        return set_err(err, "overlap", "mid_bf16 overlaps silu_f32");
+    }
+    if (has_mid_f32 && has_silu_f32 && slices_overlap(view.mid_f32, view.silu_f32)) {
+        return set_err(err, "overlap", "mid_f32 overlaps silu_f32");
+    }
+    return true;
+}
+
+bool validate_expert_slot_partition(const stbl::metal::weights::ExpertDescriptor &desc,
+                                    uint64_t expected_slot_bytes_or_zero,
+                                    ComputeError &err) {
+    err = ComputeError{};
+    if (desc.projections.size() != 2) {
+        return set_err(err, "projections", "expected exactly 2 projections in expert slot");
+    }
+    if (desc.slot_range.file_id == stbl::metal::weights::kInvalidFileId ||
+        desc.slot_range.file_id != desc.layer_file_id ||
+        desc.slot_range.length == 0) {
+        return set_err(err, "slot_range", "invalid expert slot file range");
+    }
+    if (expected_slot_bytes_or_zero != 0 && desc.slot_range.length != expected_slot_bytes_or_zero) {
+        return set_err(err, "slot_range",
+                       "slot_range length " + std::to_string(desc.slot_range.length) +
+                           " != expected " + std::to_string(expected_slot_bytes_or_zero));
+    }
+
+    const auto &p0 = desc.projections[0];
+    const auto &p1 = desc.projections[1];
+    if (p0.relative_offset != 0 || p0.packed_bytes == 0 || p1.packed_bytes == 0) {
+        return set_err(err, "partition", "projection packed offsets or sizes are invalid");
+    }
+    if (p1.relative_offset != p0.packed_bytes) {
+        return set_err(err, "partition", "projection 1 does not immediately follow projection 0");
+    }
+    uint64_t sum_packed = 0;
+    if (!checked_add_u64(p0.packed_bytes, p1.packed_bytes, sum_packed) || sum_packed != desc.slot_range.length) {
+        return set_err(err, "partition", "projection packed sizes do not sum to slot length");
+    }
+
+    for (size_t i = 0; i < 2; ++i) {
+        const auto &p = desc.projections[i];
+        uint64_t expected_off = 0;
+        if (p.packed_range.file_id != desc.slot_range.file_id ||
+            !checked_add_u64(desc.slot_range.offset, p.relative_offset, expected_off) ||
+            p.packed_range.offset != expected_off ||
+            p.packed_range.length != p.packed_bytes) {
+            return set_err(err, "partition", "projection packed_range disagrees with slot partition");
+        }
+        if (p.exception_range.file_id != desc.combined_exception_range.file_id) {
+            return set_err(err, "exception_partition", "projection exception file_id disagrees with slot");
+        }
+    }
+
+    if (p0.exception_range.offset != desc.combined_exception_range.offset) {
+        return set_err(err, "exception_partition", "projection 0 exception offset disagrees with slot start");
+    }
+    uint64_t p0_exc_end = 0;
+    uint64_t sum_exc = 0;
+    if (!checked_add_u64(p0.exception_range.offset, p0.exception_range.length, p0_exc_end) ||
+        p1.exception_range.offset != p0_exc_end ||
+        !checked_add_u64(p0.exception_range.length, p1.exception_range.length, sum_exc) ||
+        sum_exc != desc.combined_exception_range.length) {
+        return set_err(err, "exception_partition", "projection exception ranges do not partition combined slot exceptions");
+    }
+
+    return true;
+}
+
+}  // namespace stbl::metal::compute

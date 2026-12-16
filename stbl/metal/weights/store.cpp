@@ -296,6 +296,40 @@ bool WeightStore::locate_resident(const std::string &name,
     return true;
 }
 
+bool WeightStore::locate_source(const std::string &name,
+                                SourceTensorDescriptor &out,
+                                Error &err) const {
+    auto it = catalog_.source_tensors.find(name);
+    if (it == catalog_.source_tensors.end()) {
+        return set_err(err, catalog_.checkpoint_dir, "source_tensor", "source tensor not found: " + name);
+    }
+    const SourceTensorInfo &info = it->second;
+    if (info.shard_index >= shard_file_ids_.size()) {
+        return set_err(err, catalog_.checkpoint_dir, "source_shard",
+                       "source shard index out of range for " + name);
+    }
+    const FileId fid = shard_file_ids_[info.shard_index];
+    if (fid >= files_.size()) {
+        return set_err(err, catalog_.checkpoint_dir, "source_shard",
+                       "invalid source file handle for " + name);
+    }
+    uint64_t end = 0;
+    if (!checked_add_u64(info.offset, info.nbytes, end) || end > files_[fid].size) {
+        return set_err(err, files_[fid].path, "source_range",
+                       "source tensor range exceeds shard size for " + name);
+    }
+    out = SourceTensorDescriptor{};
+    out.tensor_name = info.name;
+    out.dtype = info.dtype;
+    out.rank = info.rank;
+    out.experts = info.experts;
+    out.rows = info.rows;
+    out.k = info.k;
+    out.shard_name = info.shard_name;
+    out.source_range = ByteRange{fid, info.offset, info.nbytes};
+    return true;
+}
+
 bool WeightStore::read_into(const ByteRange &range,
                             uint8_t *dst,
                             size_t dst_size,

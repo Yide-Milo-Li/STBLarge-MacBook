@@ -19,6 +19,7 @@
 #include "catalog.h"
 #include "core/crc32c.h"
 #include "core/f11_format.h"
+#include "safetensors.h"
 #include "store.h"
 
 namespace {
@@ -704,6 +705,17 @@ void test_store_fd_leaks_and_bounds() {
         ResidentDescriptor rd_bad;
         CHECK(!store->locate_resident("nonexistent.weight", rd_bad, err), "loc_bad_res", "must fail");
 
+        SourceTensorDescriptor sd_oos;
+        CHECK(store->locate_source("model.language_model.embed_tokens.weight", sd_oos, err),
+              "loc_src_in_store", err.format());
+        CHECK(sd_oos.dtype == DT_BF16 && sd_oos.rank == 2 && sd_oos.rows == 4 && sd_oos.k == 32,
+              "loc_src_in_store_meta", "unexpected metadata");
+        CHECK(store->file_path(sd_oos.source_range.file_id).size() >= sd_oos.shard_name.size() &&
+                  store->file_path(sd_oos.source_range.file_id)
+                          .compare(store->file_path(sd_oos.source_range.file_id).size() - sd_oos.shard_name.size(),
+                                   sd_oos.shard_name.size(), sd_oos.shard_name) == 0,
+              "loc_src_shard_match", "file_id does not resolve to expected shard");
+
         CHECK(exercise_access_patterns(*store), "unit_access_patterns", "access pattern check failed");
 
         VerifyReport rep;
@@ -715,6 +727,77 @@ void test_store_fd_leaks_and_bounds() {
     }
     const int fds_final = count_open_fds();
     CHECK(fds_before == fds_final, "fd_leak_after_close", "fds leaked after store close");
+}
+
+void test_locate_source() {
+    char tmpl[] = "/tmp/stbl_locsrc_XXXXXX";
+    char *dir_c = mkdtemp(tmpl);
+    CHECK(dir_c != nullptr, "locsrc_mkdtemp", "failed to create temp dir");
+    if (!dir_c) return;
+    TempDirGuard guard(dir_c);
+    const std::string ckpt(dir_c);
+
+    auto router_w = make_matrix(256, 32, 7001, /*no_exc=*/true);
+    auto shared_gate_w = make_matrix(1, 32, 7002, /*no_exc=*/true);
+
+    const std::string sh0 = "model-00001-of-00002.safetensors";
+    const std::string sh1 = "model-00002-of-00002.safetensors";
+    write_safetensors_file(ckpt + "/" + sh0, {
+        {"model.language_model.layers.0.mlp.gate.weight", {{256, 32}, router_w}},
+    });
+    write_safetensors_file(ckpt + "/" + sh1, {
+        {"model.language_model.layers.0.mlp.shared_expert_gate.weight", {{1, 32}, shared_gate_w}},
+    });
+    const std::string idx_json =
+        "{\"weight_map\":{"
+        "\"model.language_model.layers.0.mlp.gate.weight\":\"model-00001-of-00002.safetensors\","
+        "\"model.language_model.layers.0.mlp.shared_expert_gate.weight\":\"model-00002-of-00002.safetensors\"}}";
+    write_file_bytes(ckpt + "/model.safetensors.index.json", idx_json.data(), idx_json.size());
+    const std::string cfg_json =
+        "{\"model_type\":\"qwen4_moe\",\"architectures\":[\"Qwen4MoeForConditionalGeneration\"],"
+        "\"text_config\":{\"num_hidden_layers\":1,\"num_experts\":256}}";
+    write_file_bytes(ckpt + "/config.json", cfg_json.data(), cfg_json.size());
+
+    ExpectedSpec spec;
+    spec.model_type = "qwen4_moe";
+    spec.expected_architecture = "Qwen4MoeForConditionalGeneration";
+    spec.require_exact_expert_coverage = false;
+    spec.require_exact_resident_coverage = false;
+
+    std::unique_ptr<WeightStore> store;
+    Error err;
+    CHECK(WeightStore::open(ckpt, StorePaths{"", ""}, spec, store, err) && store, "locsrc_open", err.format());
+    if (!store) return;
+
+    auto verify_tensor = [&](const std::string &name,
+                             const std::string &expected_shard,
+                             int32_t exp_rows,
+                             int32_t exp_k,
+                             const std::vector<uint16_t> &expected_words) {
+        SourceTensorDescriptor desc;
+        CHECK(store->locate_source(name, desc, err), "locsrc_found", err.format());
+        CHECK(desc.tensor_name == name, "locsrc_name", "name mismatch");
+        CHECK(desc.dtype == DT_BF16, "locsrc_dtype", "dtype mismatch");
+        CHECK(desc.rank == 2 && desc.experts == 0, "locsrc_rank", "rank/experts mismatch");
+        CHECK(desc.rows == exp_rows && desc.k == exp_k, "locsrc_dims", "dims mismatch");
+        CHECK(desc.shard_name == expected_shard, "locsrc_shard", "shard mismatch");
+        CHECK(desc.source_range.length == expected_words.size() * 2ull, "locsrc_len", "byte length mismatch");
+        const std::string &fp = store->file_path(desc.source_range.file_id);
+        CHECK(fp.size() >= expected_shard.size() &&
+                  fp.compare(fp.size() - expected_shard.size(), expected_shard.size(), expected_shard) == 0,
+              "locsrc_path", "resolved file path mismatch");
+        std::vector<uint16_t> got(expected_words.size(), 0);
+        CHECK(store->read_into(desc.source_range, reinterpret_cast<uint8_t *>(got.data()), got.size() * 2ull, err),
+              "locsrc_read", err.format());
+        CHECK(got == expected_words, "locsrc_words", "BF16 words mismatch for " + name);
+    };
+
+    verify_tensor("model.language_model.layers.0.mlp.gate.weight", sh0, 256, 32, router_w);
+    verify_tensor("model.language_model.layers.0.mlp.shared_expert_gate.weight", sh1, 1, 32, shared_gate_w);
+
+    SourceTensorDescriptor missing;
+    CHECK(!store->locate_source("missing.tensor.weight", missing, err), "locsrc_missing", "expected error");
+    CHECK(err.field == "source_tensor", "locsrc_missing_field", "expected source_tensor error, got " + err.format());
 }
 
 }  // namespace
@@ -743,6 +826,7 @@ int main(int argc, char **argv) {
     test_w_dense_corruption_guard();
     test_decode_guards();
     test_store_fd_leaks_and_bounds();
+    test_locate_source();
 
     if (g_failures == 0) {
         printf("test_unit: PASS (all WeightStore unit tests passed)\n");

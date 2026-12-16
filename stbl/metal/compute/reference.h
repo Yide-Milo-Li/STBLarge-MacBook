@@ -1,0 +1,59 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include <vector>
+
+namespace stbl::metal::compute {
+
+float bf16_to_f32(uint16_t bits);
+
+uint16_t f32_to_bf16_rne(float x);
+
+uint32_t f32_bits(float x);
+
+float f32_from_bits(uint32_t u);
+
+bool bf16_is_finite(uint16_t b);
+
+uint32_t ulp_diff_f32(float a, float b);
+
+// Ordered BF16 GEMV reference:
+// Per row: 32 FP32 accumulators (c % 32), explicit std::fmaf in increasing column order
+// per residue mod 32, then XOR butterfly at distances 16, 8, 4, 2, 1.
+void gemv_bf16_ref(const uint16_t *w_bf16,
+                   int32_t rows,
+                   int32_t k,
+                   const uint16_t *x_bf16,
+                   float *out_f32,
+                   uint16_t *out_bf16);
+
+struct Fp64Diagnostic {
+    double max_abs_err = 0.0;
+    double max_rel_err = 0.0;
+    double l2_rel_err = 0.0;
+    int32_t max_abs_row = 0;
+    int32_t max_rel_row = 0;
+    uint32_t nonfinite_count = 0;
+};
+
+Fp64Diagnostic gemv_bf16_fp64_diag(const uint16_t *w_bf16,
+                                   int32_t rows,
+                                   int32_t k,
+                                   const uint16_t *x_bf16,
+                                   const float *got_f32);
+
+// Rounded SwiGLU reference:
+// silu_f32 = g / (1 + exp(-g)) in FP32, rounded to BF16, multiplied by u in FP32, rounded to BF16.
+void swiglu_bf16_ref(const uint16_t *gate_up_bf16,
+                     int32_t inter,
+                     uint16_t *mid_bf16,
+                     float *mid_f32_opt,
+                     float *silu_f32_opt);
+
+double silu_fp64(uint16_t g_bits);
+
+std::vector<uint16_t> make_dense_bf16_vec(size_t n, uint64_t seed, float scale = 1.0f);
+
+}  // namespace stbl::metal::compute

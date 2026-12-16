@@ -60,6 +60,17 @@ struct ResidentDescriptor {
     ByteRange source_range;  // original BF16 slice in source shard
 };
 
+struct SourceTensorDescriptor {
+    std::string tensor_name;
+    uint32_t dtype = 0;      // safetensors.h DT_*
+    uint32_t rank = 0;
+    uint32_t experts = 0;    // 0 for non-3D tensors
+    int32_t rows = 0;        // 0 unless rank == 2 || rank == 3
+    int32_t k = 0;           // 0 unless rank == 2 || rank == 3
+    std::string shard_name;
+    ByteRange source_range;  // file_id resolved from private shard_file_ids_
+};
+
 enum class VerifyMode : uint8_t {
     kMetadata = 0,
     kSample = 1,
@@ -149,6 +160,10 @@ public:
     bool locate_resident(const std::string &name,
                          ResidentDescriptor &out,
                          Error &err) const;
+
+    bool locate_source(const std::string &name,
+                       SourceTensorDescriptor &out,
+                       Error &err) const;
 
     bool read_into(const ByteRange &range,
                    uint8_t *dst,
