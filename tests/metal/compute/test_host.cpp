@@ -1531,6 +1531,41 @@ std::string ids_text(const uint32_t *ids, uint32_t n) {
     return s;
 }
 
+// torch's sum of the routed scores, written apart from stbl/core/router.h: the scores in rank
+// order, zeros after them up to a power of two P, halved until one is left. Slot i of a row
+// `width` wide is the sum of slots i and i + width of the row twice as wide.
+float rank_tree_sum(const float *v, uint32_t top_k, uint32_t i = 0, uint32_t width = 1) {
+    uint32_t p = 1;
+    while (p < top_k) p *= 2u;
+    if (width == p) return i < top_k ? v[i] : 0.0f;
+    return rank_tree_sum(v, top_k, i, width * 2u) + rank_tree_sum(v, top_k, i + width, width * 2u);
+}
+
+// What a selection's sum and weights must be, from its scores alone: the tree sum, then one
+// IEEE division per route, score / (sum + 1e-20f). Empty when every bit agrees. A weight that
+// is not finite, or negative, is named before it is compared: a NaN compares as nothing.
+std::string route_weights_diff(const stbl::models::qwen4_moe::metal::RouteSelection &sel) {
+    char msg[128];
+    const float sum = rank_tree_sum(sel.scores, sel.top_k);
+    if (f32_bits(sum) != f32_bits(sel.score_sum)) {
+        snprintf(msg, sizeof msg, "score sum 0x%08x, want 0x%08x", f32_bits(sel.score_sum), f32_bits(sum));
+        return msg;
+    }
+    for (uint32_t t = 0; t < sel.top_k; ++t) {
+        const uint32_t got = f32_bits(sel.weights[t]);
+        const uint32_t want = f32_bits(sel.scores[t] / (sum + 1e-20f));
+        if ((got & 0x7f800000u) == 0x7f800000u || (got >> 31) != 0u) {
+            snprintf(msg, sizeof msg, "weight of rank %u is not finite and non-negative: 0x%08x", t, got);
+            return msg;
+        }
+        if (got != want) {
+            snprintf(msg, sizeof msg, "weight of rank %u is 0x%08x, want 0x%08x", t, got, want);
+            return msg;
+        }
+    }
+    return "";
+}
+
 void test_route_selection() {
     using namespace stbl::models::qwen4_moe::metal;
     const RoutedShape shape = kQwen4RoutedShape;
@@ -1539,6 +1574,12 @@ void test_route_selection() {
     RouteSelection sel;
     std::vector<float> scores(E), by_lanes;
     float flat = 0.0f;
+    // The selection has `top_k` routes, and the sum and every weight its scores give.
+    const auto expect_weights = [&](const char *name, uint32_t top_k) {
+        const std::string diff =
+            sel.top_k == top_k ? route_weights_diff(sel) : "the selection has " + std::to_string(sel.top_k) + " routes";
+        CHECK(diff.empty(), name, diff);
+    };
 
     // Equal logits: every exp is 1, every lane sum 8, the sum 256, every score 2^-8.
     std::vector<uint16_t> logits(E, 0x4110u);
@@ -1555,10 +1596,11 @@ void test_route_selection() {
         const auto want = torch_topk_by_recursion(scores.data(), E, 8);
         CHECK(std::equal(want.begin(), want.end(), sel.expert_ids), "route_all_equal_order",
               "got " + ids_text(sel.expert_ids, 8) + ", want " + ids_text(want.data(), 8));
-        // 8 * 2^-8 = 2^-5 exactly, and 2^-8 / 2^-5 = 0.125: BF16 0x3e00.
-        bool eighth = f32_bits(sel.score_sum) == 0x3d000000u;
-        for (uint32_t t = 0; t < 8; ++t) eighth = eighth && f32_to_bf16_rne(sel.weights[t]) == 0x3e00u;
-        CHECK(eighth, "route_all_equal_weights", "eight equal scores must weigh 0.125 each");
+        // 8 * 2^-8 = 2^-5 exactly. Adding 1e-20 leaves 2^-5, and 2^-8 / 2^-5 = 0.125.
+        bool eighth = sel.top_k == 8 && f32_bits(sel.score_sum) == 0x3d000000u;
+        for (uint32_t t = 0; t < 8; ++t) eighth = eighth && f32_bits(sel.weights[t]) == 0x3e000000u;
+        CHECK(eighth, "route_all_equal_weights", "eight equal scores must weigh 0.125 each, in FP32");
+        expect_weights("route_all_equal_weights_from_scores", 8);
     }
 
     // Seven clear winners, then experts 200 and 40 with one logit: 40 is routed, 200 is not.
@@ -1580,6 +1622,7 @@ void test_route_selection() {
         bool ordered = true;
         for (uint32_t i = 0; i < 7; ++i) ordered = ordered && sel.expert_ids[i] == winners[i];
         CHECK(ordered && sel.expert_ids[7] == 40, "route_tie_at_cut_order", ids_text(sel.expert_ids, 8));
+        expect_weights("route_tie_at_cut_weights", 8);
     }
 
     // Adjacent BF16 logits are distinct scores in strict order.
@@ -1593,6 +1636,7 @@ void test_route_selection() {
                      (t == 0 || sel.weights[t] < sel.weights[t - 1]);
         }
         CHECK(strict, "route_adjacent_order", "adjacent logits must stay in order: " + ids_text(sel.expert_ids, 8));
+        expect_weights("route_adjacent_weights", 8);
     }
 
     // One logit 200 above the rest: every other exp underflows to +0.0. The winner weighs 1,
@@ -1606,6 +1650,58 @@ void test_route_selection() {
         std::sort(rest.begin(), rest.end());
         for (uint32_t t = 0; t < 7; ++t) ok = ok && rest[t] == t && f32_bits(sel.weights[t + 1]) == 0u;
         CHECK(ok, "route_dominant_underflow", "ids " + ids_text(sel.expert_ids, 8));
+        expect_weights("route_dominant_weights", 8);
+    }
+
+    // The same row with expert 255 one above the rest. Its exp, e^-199, underflows to +0.0 like
+    // the others', so its score ties with theirs and the lowest experts fill the routes. Taking
+    // the largest logits in place of the largest scores would route 255.
+    logits[255] = 0x3f80u;
+    CHECK(select_routes(logits.data(), shape, sel, scores.data(), err), "route_underflow_tie", err.format());
+    {
+        bool zeros = f32_bits(scores[130]) == 0x3f800000u;
+        for (uint32_t i = 0; i < E; ++i) zeros = zeros && (i == 130 || f32_bits(scores[i]) == 0u);
+        CHECK(zeros, "route_underflow_tie_scores", "every score but the winner's must be +0.0, expert 255's too");
+        const auto want = torch_topk_by_recursion(scores.data(), E, 8);
+        std::vector<uint32_t> rest(sel.expert_ids + 1, sel.expert_ids + 8);
+        std::sort(rest.begin(), rest.end());
+        bool ok = sel.expert_ids[0] == 130 && std::equal(want.begin(), want.end(), sel.expert_ids);
+        for (uint32_t t = 0; t < 7; ++t) ok = ok && rest[t] == t;
+        CHECK(ok, "route_underflow_tie_members",
+              "got " + ids_text(sel.expert_ids, 8) + ", want " + ids_text(want.data(), 8) + ": 130, then experts 0 to 6");
+        bool weights = f32_bits(sel.score_sum) == 0x3f800000u && f32_bits(sel.weights[0]) == 0x3f800000u;
+        for (uint32_t t = 1; t < 8; ++t) weights = weights && f32_bits(sel.scores[t]) == 0u && f32_bits(sel.weights[t]) == 0u;
+        CHECK(weights, "route_underflow_tie_weights", "the winner weighs 1.0 and the tied routes +0.0");
+        expect_weights("route_underflow_tie_weights_from_scores", 8);
+    }
+
+    // One logit 0 and the rest -90. e^-90 = 8.19e-40 is an FP32 subnormal, 584,744 steps of
+    // 2^-149, and 255 of them are far too small to move a sum of 1.0. So the sum is 1.0 exactly
+    // and each loser keeps its exp as its score: a subnormal, not zero. They all tie.
+    std::fill(logits.begin(), logits.end(), f32_to_bf16_rne(-90.0f));
+    logits[77] = 0x0000u;
+    CHECK(select_routes(logits.data(), shape, sel, scores.data(), err), "route_subnormal", err.format());
+    softmax_by_lanes(logits.data(), E, by_lanes, flat);
+    {
+        const uint32_t sub = f32_bits(by_lanes[0]);
+        const float exp64 = static_cast<float>(std::exp(-90.0));
+        CHECK(sub != 0u && (sub & 0xff800000u) == 0u && ulp_diff_f32(by_lanes[0], exp64) <= 2u, "route_subnormal_premise",
+              "exp(-90) must be a positive FP32 subnormal, two steps from FP64's at most");
+        bool bits = f32_bits(scores[77]) == 0x3f800000u;
+        for (uint32_t i = 0; i < E; ++i) bits = bits && (i == 77 || f32_bits(scores[i]) == sub);
+        CHECK(bits && memcmp(scores.data(), by_lanes.data(), E * 4u) == 0, "route_subnormal_scores",
+              "the winner's score must be 1.0 and every other one the subnormal exp(-90), bit for bit");
+        const auto want = torch_topk_by_recursion(scores.data(), E, 8);
+        std::vector<uint32_t> rest(sel.expert_ids + 1, sel.expert_ids + 8);
+        std::sort(rest.begin(), rest.end());
+        bool ok = sel.expert_ids[0] == 77 && std::equal(want.begin(), want.end(), sel.expert_ids);
+        for (uint32_t t = 0; t < 7; ++t) ok = ok && rest[t] == t;
+        CHECK(ok, "route_subnormal_members", "got " + ids_text(sel.expert_ids, 8) + ", want " + ids_text(want.data(), 8));
+        // 1.0 + 1e-20 is 1.0, and a subnormal divided by 1.0 is itself.
+        bool weights = f32_bits(sel.score_sum) == 0x3f800000u && f32_bits(sel.weights[0]) == 0x3f800000u;
+        for (uint32_t t = 1; t < 8; ++t) weights = weights && f32_bits(sel.scores[t]) == sub && f32_bits(sel.weights[t]) == sub;
+        CHECK(weights, "route_subnormal_weights", "the tied routes must carry the subnormal score as their weight");
+        expect_weights("route_subnormal_weights_from_scores", 8);
     }
 
     // The order of the sum. Expert 0 has exp 1; experts 1 to 31, one per lane, have an exp
@@ -1637,6 +1733,55 @@ void test_route_selection() {
               "score sum is not 1 + 3 * 2^-23");
         const float want_w0 = static_cast<float>(1.0 / (1.0 + 3.0 / 8388608.0));
         CHECK(f32_bits(sel.weights[0]) == f32_bits(want_w0), "route_sum_tree_weight", "weight of rank 0");
+        expect_weights("route_sum_tree_weights", 8);
+    }
+
+    // The weight is a division. Scores 6, 2 and six times 1, in sixteenths, add up to 0.875
+    // exactly. 0.375 / 0.875 = 3/7 rounds to 0x3edb6db7. The reciprocal 8/7 rounds up, and
+    // 0.375 times it lands halfway between two values and rounds to the even 0x3edb6db8.
+    {
+        std::vector<float> s(E, 0.0f);
+        const uint32_t at[8] = {9, 201, 33, 34, 70, 100, 150, 255};
+        const float sixteenths[8] = {6.0f, 2.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+        for (uint32_t i = 0; i < 8; ++i) s[at[i]] = sixteenths[i] / 16.0f;
+        CHECK(select_routes_from_scores(s.data(), shape, sel, err), "route_division", err.format());
+        const float reciprocal = 1.0f / 0.875f;
+        CHECK(f32_bits(0.375f * reciprocal) == 0x3edb6db8u, "route_division_premise",
+              "multiplying by the rounded reciprocal must give another value than dividing");
+        bool ok = sel.top_k == 8 && sel.expert_ids[0] == 9 && sel.expert_ids[1] == 201 &&
+                  f32_bits(sel.score_sum) == 0x3f600000u && f32_bits(sel.weights[0]) == 0x3edb6db7u &&
+                  f32_bits(sel.weights[1]) == 0x3e124925u;
+        for (uint32_t t = 2; t < 8; ++t) ok = ok && f32_bits(sel.weights[t]) == 0x3d924925u;
+        CHECK(ok, "route_division_bits", "weights are not 3/7, 1/7 and six times 1/14 as IEEE division rounds them");
+        expect_weights("route_division_weights", 8);
+    }
+
+    // The 1e-20 in the divisor. Scores 1 to 8 times 2^-70 add up to 36 * 2^-70 = 3.05e-20
+    // exactly, the size of the constant: every weight is about 0.75 of score / sum.
+    {
+        std::vector<float> s(E, 0.0f);
+        const float unit = f32_from_bits(0x1c800000u);  // 2^-70
+        for (uint32_t i = 0; i < 8; ++i) s[20 + 11 * i] = unit * static_cast<float>(i + 1);
+        CHECK(select_routes_from_scores(s.data(), shape, sel, err), "route_epsilon", err.format());
+        const uint32_t want_bits[8] = {0x3e2b5c0bu, 0x3e15f08au, 0x3e008508u, 0x3dd6330eu,
+                                       0x3dab5c0bu, 0x3d808508u, 0x3d2b5c0bu, 0x3cab5c0bu};
+        bool ok = sel.top_k == 8 && f32_bits(sel.score_sum) == 0x1f100000u;
+        double wsum = 0.0;
+        for (uint32_t t = 0; t < 8; ++t) {
+            ok = ok && sel.expert_ids[t] == 20 + 11 * (7 - t) && f32_bits(sel.weights[t]) == want_bits[t] &&
+                 f32_bits(sel.weights[t]) != f32_bits(sel.scores[t] / sel.score_sum);
+            wsum += static_cast<double>(sel.weights[t]);
+        }
+        CHECK(ok, "route_epsilon_bits", "weights of tiny scores are not score / (sum + 1e-20f): " + ids_text(sel.expert_ids, 8));
+        CHECK(wsum > 0.75 && wsum < 0.76, "route_epsilon_sum", "the weights must add up to 0.753, not 1: " + std::to_string(wsum));
+        expect_weights("route_epsilon_weights", 8);
+        // Without it, scores that are all zero would weigh 0 / 0.
+        std::fill(s.begin(), s.end(), 0.0f);
+        CHECK(select_routes_from_scores(s.data(), shape, sel, err), "route_zero_scores", err.format());
+        const auto want = torch_topk_by_recursion(s.data(), E, 8);
+        bool zero = sel.top_k == 8 && f32_bits(sel.score_sum) == 0u && std::equal(want.begin(), want.end(), sel.expert_ids);
+        for (uint32_t t = 0; t < 8; ++t) zero = zero && f32_bits(sel.weights[t]) == 0u;
+        CHECK(zero, "route_zero_scores_weights", "zero scores must weigh +0.0 each: " + ids_text(sel.expert_ids, 8));
     }
 
     // Random rows with many equal logits: the routes against the independent formulations.
@@ -1662,6 +1807,19 @@ void test_route_selection() {
             softmax_by_lanes(logits.data(), E, by_lanes, flat);
             if (memcmp(scores.data(), by_lanes.data(), E * 4u) != 0) {
                 fail(tag.c_str(), "scores differ from the lane-by-lane formulation");
+                break;
+            }
+            // A NaN would pass every maximum below unseen, so each score and each weight is
+            // looked at on its own first.
+            bool in_range = true;
+            for (uint32_t i = 0; i < E; ++i) in_range = in_range && scores[i] >= 0.0f && scores[i] <= 1.0f;
+            if (!in_range) {
+                fail(tag.c_str(), "a score is outside [0, 1]");
+                break;
+            }
+            const std::string weights_diff = sel.top_k == 8 ? route_weights_diff(sel) : "the selection does not have 8 routes";
+            if (!weights_diff.empty()) {
+                fail(tag.c_str(), weights_diff);
                 break;
             }
             const auto want = torch_topk_by_recursion(scores.data(), E, 8);
@@ -1706,10 +1864,16 @@ void test_route_selection() {
     CHECK(!select_routes(logits.data(), shape, sel, nullptr, err) && err.field == "logits", "route_reject_inf", err.format());
     logits[9] = 0xffc0u;
     CHECK(!select_routes(logits.data(), shape, sel, nullptr, err) && err.field == "logits", "route_reject_nan", err.format());
+    logits[9] = 0xff80u;
+    CHECK(!select_routes(logits.data(), shape, sel, nullptr, err) && err.field == "logits" && sel.top_k == 0,
+          "route_reject_negative_inf", err.format());
     logits[9] = 0x3f80u;
     CHECK(!router_softmax(logits.data(), 100, scores.data(), err) && err.field == "num_experts", "route_reject_100", err.format());
     CHECK(!router_softmax(logits.data(), 2048, scores.data(), err) && err.field == "num_experts", "route_reject_2048", err.format());
     CHECK(!router_softmax(nullptr, E, scores.data(), err) && err.field == "logits", "route_reject_null", err.format());
+    CHECK(!router_softmax(logits.data(), E, nullptr, err) && err.field == "logits", "route_reject_null_scores", err.format());
+    CHECK(!select_routes(nullptr, shape, sel, scores.data(), err) && err.field == "logits" && sel.top_k == 0,
+          "route_reject_null_logits", err.format());
     RoutedShape bad = shape;
     bad.top_k = 0;
     CHECK(!select_routes(logits.data(), bad, sel, nullptr, err) && err.field == "top_k", "route_reject_top_k_0", err.format());
@@ -1718,7 +1882,34 @@ void test_route_selection() {
     std::vector<float> nan_scores(E, 0.25f);
     nan_scores[3] = f32_from_bits(0x7fc00000u);
     CHECK(!select_routes_from_scores(nan_scores.data(), shape, sel, err) && err.field == "scores", "route_reject_nan_score", err.format());
-    // Other sizes of the same rule.
+    for (uint32_t inf_bits : {0x7f800000u, 0xff800000u}) {
+        std::vector<float> inf_scores(E, 0.25f);
+        inf_scores[E - 1] = f32_from_bits(inf_bits);
+        CHECK(!select_routes_from_scores(inf_scores.data(), shape, sel, err) && err.field == "scores" && sel.top_k == 0,
+              "route_reject_inf_score", err.format());
+    }
+    CHECK(!select_routes_from_scores(nullptr, shape, sel, err) && err.field == "scores" && sel.top_k == 0,
+          "route_reject_null_direct_scores", err.format());
+    {
+        // Finite scores whose sum is not: eight of 3e38.
+        std::vector<float> huge(E, 0.0f);
+        for (uint32_t i = 0; i < 8; ++i) huge[3 * i] = 3.0e38f;
+        CHECK(!select_routes_from_scores(huge.data(), shape, sel, err) && err.field == "scores" && sel.top_k == 0,
+              "route_reject_sum_overflow", err.format());
+    }
+    bad = shape;
+    bad.num_experts = 0;
+    CHECK(!select_routes_from_scores(nan_scores.data(), bad, sel, err) && err.field == "num_experts",
+          "route_reject_no_experts", err.format());
+    bad.num_experts = 1025;
+    CHECK(!select_routes_from_scores(nan_scores.data(), bad, sel, err) && err.field == "num_experts",
+          "route_reject_1025_experts", err.format());
+    bad.num_experts = 4;
+    CHECK(!select_routes_from_scores(nan_scores.data(), bad, sel, err) && err.field == "top_k",
+          "route_reject_top_k_above_experts", err.format());
+    // Other sizes of the same rule: 32 experts, three routes. Expert 31 wins and experts 5 and 6
+    // tie behind it; the 32-slot network hands 6 over before 5. The three scores are added as
+    // (s0 + s2) + (s1 + 0).
     RoutedShape small = shape;
     small.num_experts = 32;
     small.top_k = 3;
@@ -1726,9 +1917,52 @@ void test_route_selection() {
     l32[31] = 0x4000u;
     l32[5] = 0x3f80u;
     l32[6] = 0x3f80u;
-    CHECK(select_routes(l32.data(), small, sel, nullptr, err) && sel.top_k == 3 && sel.expert_ids[0] == 31 &&
-              ((sel.expert_ids[1] == 5 && sel.expert_ids[2] == 6) || (sel.expert_ids[1] == 6 && sel.expert_ids[2] == 5)),
-          "route_small_shape", err.format());
+    std::vector<float> p32(32);
+    CHECK(select_routes(l32.data(), small, sel, p32.data(), err), "route_small_shape", err.format());
+    softmax_by_lanes(l32.data(), 32, by_lanes, flat);
+    CHECK(memcmp(p32.data(), by_lanes.data(), 32 * 4u) == 0, "route_small_shape_scores",
+          "scores of a 32-expert row differ from the lane-by-lane formulation");
+    {
+        const auto want = torch_topk_by_recursion(p32.data(), 32, 3);
+        CHECK(sel.top_k == 3 && sel.expert_ids[0] == 31 && sel.expert_ids[1] == 6 && sel.expert_ids[2] == 5 &&
+                  std::equal(want.begin(), want.end(), sel.expert_ids),
+              "route_small_shape_order", "got " + ids_text(sel.expert_ids, 3) + ", want 31 6 5");
+        // Against FP64: 1, e^-1 twice and e^-4 twenty-nine times.
+        const double sum64 = 1.0 + 2.0 * std::exp(-1.0) + 29.0 * std::exp(-4.0);
+        const float want_scores[3] = {static_cast<float>(1.0 / sum64), static_cast<float>(std::exp(-1.0) / sum64),
+                                      static_cast<float>(std::exp(-1.0) / sum64)};
+        bool ok = f32_bits(sel.scores[1]) == f32_bits(sel.scores[2]);
+        for (uint32_t t = 0; t < 3; ++t) {
+            ok = ok && f32_bits(sel.scores[t]) == f32_bits(p32[sel.expert_ids[t]]) &&
+                 ulp_diff_f32(sel.scores[t], want_scores[t]) <= 8u;
+        }
+        CHECK(ok, "route_small_shape_route_scores", "the routes' scores are not their experts', or are far from FP64");
+        const float sum3 = (sel.scores[0] + sel.scores[2]) + (sel.scores[1] + 0.0f);
+        bool weights = f32_bits(sel.score_sum) == f32_bits(sum3);
+        for (uint32_t t = 0; t < 3; ++t) weights = weights && f32_bits(sel.weights[t]) == f32_bits(sel.scores[t] / (sum3 + 1e-20f));
+        // The entries past top_k stay empty.
+        for (uint32_t t = 3; t < 8; ++t) {
+            weights = weights && sel.expert_ids[t] == 0 && f32_bits(sel.scores[t]) == 0u && f32_bits(sel.weights[t]) == 0u;
+        }
+        CHECK(weights, "route_small_shape_weights", "sum or weights of three routes");
+        expect_weights("route_small_shape_weights_from_scores", 3);
+    }
+    {
+        // The tie above adds the same either way. Scores 1, 1.5 * 2^-24 and 2^-24 do not: in
+        // rank order 1 + 1.5 * 2^-24 rounds up and the last score carries it to 1 + 2^-22. In the
+        // tree 1 + 2^-24 is halfway and stays 1.0, and the sum is 1 + 2^-23.
+        std::vector<float> s(32, 0.0f);
+        s[4] = 1.0f;
+        s[20] = f32_from_bits(0x33c00000u);
+        s[9] = f32_from_bits(0x33800000u);
+        CHECK(select_routes_from_scores(s.data(), small, sel, err), "route_three_tree", err.format());
+        const float rank_order = (sel.scores[0] + sel.scores[1]) + sel.scores[2];
+        CHECK(f32_bits(rank_order) == 0x3f800002u, "route_three_tree_premise", "premise: rank order gives 1 + 2^-22");
+        CHECK(sel.top_k == 3 && sel.expert_ids[0] == 4 && sel.expert_ids[1] == 20 && sel.expert_ids[2] == 9 &&
+                  f32_bits(sel.score_sum) == 0x3f800001u,
+              "route_three_tree_bits", "three routes are not added as (s0 + s2) + (s1 + 0): " + ids_text(sel.expert_ids, 3));
+        expect_weights("route_three_tree_weights", 3);
+    }
 }
 
 void test_combine_ref_and_view() {
@@ -1745,22 +1979,169 @@ void test_combine_ref_and_view() {
         moe_combine_ref(c.gate, &c.shared, nullptr, 1, nullptr, &gated_only, nullptr);
         CHECK(gated_only == c.want_gated, c.label, "gated without a routed input differs");
     }
-    // The sigmoid over every finite BF16 gate against FP64.
-    uint32_t max_ulp = 0;
-    uint32_t outside = 0;
-    for (uint32_t b = 0; b < 65536u; ++b) {
-        const uint16_t s = static_cast<uint16_t>(b);
-        if (!bf16_is_finite(s)) continue;
-        const uint16_t one = 0x3f80u;
-        float sig = -7.0f;
-        moe_combine_ref(s, &one, nullptr, 1, nullptr, nullptr, &sig);
-        if (!(sig >= 0.0f && sig <= 1.0f)) ++outside;
-        const float want = static_cast<float>(sigmoid_fp64(s));
-        if ((f32_bits(want) & 0x7f800000u) == 0u || (f32_bits(sig) & 0x7f800000u) == 0u) continue;
-        max_ulp = std::max(max_ulp, ulp_diff_f32(sig, want));
+
+    // Several elements in one call. Each has a rounding of its own to get right, so a product
+    // rounded late, an add rounded the wrong way or an element computed from another's values
+    // shows. Each row: shared, routed, the gated value and the output wanted.
+    {
+        struct Element {
+            uint16_t shared, routed, want_gated, want_out;
+        };
+        // `want_sig_bf16` is the host's own sigmoid of `gate`, which an anchor does not change.
+        const auto expect_elements = [&](const char *name, uint16_t gate, const float *anchor, uint16_t want_sig_bf16,
+                                         const std::vector<Element> &want) {
+            const size_t n = want.size();
+            const int32_t dim = static_cast<int32_t>(n);
+            std::vector<uint16_t> shared(n), routed(n);
+            for (size_t d = 0; d < n; ++d) {
+                shared[d] = want[d].shared;
+                routed[d] = want[d].routed;
+            }
+            std::vector<uint16_t> out(n + 1, 0xeeeeu), gated(n + 1, 0xeeeeu), gated_only(n + 1, 0xeeeeu), no_out(n + 1, 0xeeeeu);
+            float sig = -7.0f;
+            moe_combine_ref(gate, shared.data(), routed.data(), dim, out.data(), gated.data(), &sig, anchor);
+            // Without a routed input there is no output, even with a place for one.
+            moe_combine_ref(gate, shared.data(), nullptr, dim, no_out.data(), gated_only.data(), nullptr, anchor);
+            // And every output may be left out.
+            moe_combine_ref(gate, shared.data(), routed.data(), dim, nullptr, nullptr, nullptr, anchor);
+            CHECK(f32_to_bf16_rne(sig) == want_sig_bf16, name, "the sigmoid reported is not the host's own");
+            for (size_t d = 0; d < n; ++d) {
+                char msg[160];
+                snprintf(msg, sizeof msg, "element %u (shared 0x%04x, routed 0x%04x): gated 0x%04x out 0x%04x, want 0x%04x 0x%04x",
+                         static_cast<unsigned>(d), want[d].shared, want[d].routed, gated[d], out[d], want[d].want_gated,
+                         want[d].want_out);
+                CHECK(gated[d] == want[d].want_gated && out[d] == want[d].want_out, name, msg);
+                CHECK(gated_only[d] == want[d].want_gated, name, "gated without a routed input differs");
+            }
+            bool kept = out[n] == 0xeeeeu && gated[n] == 0xeeeeu && gated_only[n] == 0xeeeeu;
+            for (uint16_t word : no_out) kept = kept && word == 0xeeeeu;
+            CHECK(kept, name, "a word past dim was written, or an output without a routed input");
+        };
+        // s = 0: the sigmoid is 0.5, every product in the normal range is exact, and the
+        // roundings are the add's and the subnormal products'.
+        expect_elements("combine_elements_half", 0x0000u, nullptr, 0x3f00u,
+                        {
+                            {0x3f83u, 0xbf3fu, 0x3f03u, 0xbe70u},  // 0.51171875 - 0.74609375, exact
+                            {0x3c00u, 0x3f80u, 0x3b80u, 0x3f80u},  // 1 + 2^-8 is halfway: to the even 0x3f80
+                            {0x3c00u, 0x3f81u, 0x3b80u, 0x3f82u},  // halfway above an odd word: up to 0x3f82
+                            {0xbc00u, 0xbf80u, 0xbb80u, 0xbf80u},  // the same two below zero
+                            {0xbc00u, 0xbf81u, 0xbb80u, 0xbf82u},
+                            {0x0080u, 0x0000u, 0x0040u, 0x0040u},  // 2^-127: a subnormal product, exact
+                            {0x0001u, 0x0000u, 0x0000u, 0x0000u},  // half a step of 2^-133: to the even zero
+                            {0x0003u, 0x0000u, 0x0002u, 0x0002u},  // 1.5 steps: to the even 2
+                            {0x8003u, 0x8000u, 0x8002u, 0x8002u},  // and below zero
+                        });
+        // s = 1: the sigmoid 0.7310586 rounds to 0x3f3b = 0.73046875 before anything is
+        // multiplied. In the first row the gated value 0.74758911 rounds to 0x3f3f, the routed
+        // value is its negative, and the output is +0.0. Adding the product before its rounding
+        // would leave 0.00149536.
+        CHECK(f32_to_bf16_rne(bf16_to_f32(0xbf3fu) + bf16_to_f32(0x3f3bu) * bf16_to_f32(0x3f83u)) == 0x3ac4u,
+              "combine_elements_one_premise", "premise: the unrounded product must leave a residual of 0x3ac4");
+        expect_elements("combine_elements_one", 0x3f80u, nullptr, 0x3f3bu,
+                        {
+                            {0x3f83u, 0xbf3fu, 0x3f3fu, 0x0000u},
+                            {0x3f83u, 0x4040u, 0x3f3fu, 0x4070u},
+                            {0x3c00u, 0x3f80u, 0x3bbbu, 0x3f81u},  // 1.0057068: above halfway, up
+                            {0xbc00u, 0xbf80u, 0xbbbbu, 0xbf81u},
+                            {0x0080u, 0x0000u, 0x005eu, 0x005eu},  // 93.5 steps of 2^-133: to the even 94
+                            {0x3f81u, 0x0000u, 0x3f3cu, 0x3f3cu},  // 0.73617554: below halfway, down
+                        });
+        // Halfway products in the normal range need a sigmoid with more than one bit. The anchor
+        // gives 0.75: times 1.0078125 it is 387/512, halfway and up to the even 0x3f42; times
+        // 1.0234375 it is 393/512, halfway and down to the even 0x3f44.
+        const float three_quarters = 0.75f;
+        expect_elements("combine_elements_anchor", 0x0000u, &three_quarters, 0x3f00u,
+                        {
+                            {0x3f81u, 0x0000u, 0x3f42u, 0x3f42u},
+                            {0x3f83u, 0xbf3fu, 0x3f44u, 0x3ca0u},  // 0.765625 - 0.74609375
+                            {0x0080u, 0x0000u, 0x0060u, 0x0060u},  // 96 steps
+                            {0x0001u, 0x0000u, 0x0001u, 0x0001u},  // 0.75 of a step: up
+                            {0x0003u, 0x0000u, 0x0002u, 0x0002u},  // 2.25 steps: down
+                        });
     }
-    CHECK(outside == 0, "combine_sigmoid_range", std::to_string(outside) + " sigmoids outside [0, 1]");
-    CHECK(max_ulp <= 2u, "combine_sigmoid_fp64", "host sigmoid is " + std::to_string(max_ulp) + " ULP from FP64");
+
+    // The sigmoid over every finite BF16 gate against FP64, with the product and the add that
+    // follow it. Where FP64's sigmoid is a normal FP32 value the reference's must be one too: a
+    // reference that returned zero everywhere would otherwise never be compared.
+    {
+        const uint32_t exponent = 0x7f800000u;
+        const uint16_t shared[3] = {0x3f83u, 0xc0a0u, 0x3c00u};
+        const uint16_t routed[3] = {0xbf3fu, 0x4040u, 0x3f81u};
+        uint32_t max_ulp = 0, outside = 0, normal = 0, not_normal = 0, subnormal = 0, zero = 0, underflow_wrong = 0;
+        uint32_t chain_wrong = 0;
+        for (uint32_t b = 0; b < 65536u; ++b) {
+            const uint16_t s = static_cast<uint16_t>(b);
+            if (!bf16_is_finite(s)) continue;
+            uint16_t out[3] = {0xeeeeu, 0xeeeeu, 0xeeeeu}, gated[3] = {0xeeeeu, 0xeeeeu, 0xeeeeu};
+            float sig = -7.0f;
+            moe_combine_ref(s, shared, routed, 3, out, gated, &sig);
+            if (!(sig >= 0.0f && sig <= 1.0f)) ++outside;
+            // Each value from the rounded one before it: the sigmoid, the product, the add.
+            const float sig_b = bf16_to_f32(f32_to_bf16_rne(sig));
+            for (int d = 0; d < 3; ++d) {
+                const uint16_t want_gated = f32_to_bf16_rne(sig_b * bf16_to_f32(shared[d]));
+                const uint16_t want_out = f32_to_bf16_rne(bf16_to_f32(routed[d]) + bf16_to_f32(want_gated));
+                if (gated[d] != want_gated || out[d] != want_out) ++chain_wrong;
+            }
+            const float want = static_cast<float>(sigmoid_fp64(s));
+            if ((f32_bits(want) & exponent) != 0u) {
+                ++normal;
+                if ((f32_bits(sig) & exponent) == 0u) ++not_normal;
+                max_ulp = std::max(max_ulp, ulp_diff_f32(sig, want));
+                continue;
+            }
+            // FP64's sigmoid is below FP32's normal range: every gate from -87.5 down. For -87.5,
+            // -88.0 and -88.5 the reference's 1 + exp(-s) is still finite and its sigmoid an FP32
+            // subnormal. From -89.0 down exp(-s) overflows, and 1 / inf is +0.0.
+            if (s == 0xc2afu || s == 0xc2b0u || s == 0xc2b1u) {
+                const bool is_subnormal = f32_bits(sig) != 0u && (f32_bits(sig) & 0xff800000u) == 0u;
+                if (is_subnormal && ulp_diff_f32(sig, want) <= 2u) {
+                    ++subnormal;
+                } else {
+                    ++underflow_wrong;
+                }
+            } else if (f32_bits(sig) == 0u) {
+                ++zero;
+            } else {
+                ++underflow_wrong;
+            }
+        }
+        CHECK(outside == 0, "combine_sigmoid_range", std::to_string(outside) + " sigmoids outside [0, 1]");
+        CHECK(not_normal == 0 && max_ulp <= 2u, "combine_sigmoid_fp64",
+              "host sigmoid is " + std::to_string(max_ulp) + " ULP from FP64, and zero or subnormal for " +
+                  std::to_string(not_normal) + " gates where FP64's is normal");
+        CHECK(normal == 49711u, "combine_sigmoid_compared",
+              std::to_string(normal) + " gates were compared with FP64, not the 49,711 above -87.5");
+        CHECK(subnormal == 3u && zero == 15566u && underflow_wrong == 0, "combine_sigmoid_underflow",
+              std::to_string(subnormal) + " subnormal and " + std::to_string(zero) + " zero sigmoids, " +
+                  std::to_string(underflow_wrong) + " wrong, of the 3 + 15,566 gates from -87.5 down");
+        CHECK(chain_wrong == 0, "combine_sigmoid_chain",
+              std::to_string(chain_wrong) + " elements are not the rounded sigmoid times shared, rounded, plus routed");
+    }
+    // The three gates of the subnormal sigmoid are the ones a device that flushes subnormals
+    // rounds apart from the host. The host's word is a nonzero BF16 subnormal and the device's
+    // sigmoid is zero, which the comparison counts as equal. Anchored at that zero the reference
+    // gives the signed zeros the device gives; on its own it keeps the subnormal.
+    for (uint32_t bits : {0xc2afu, 0xc2b0u, 0xc2b1u}) {
+        const uint16_t s = static_cast<uint16_t>(bits);
+        const uint16_t shared[2] = {0x3f80u, 0xbf80u}, routed[2] = {0x4040u, 0x4040u};
+        uint16_t out[2] = {0xeeeeu, 0xeeeeu}, gated[2] = {0xeeeeu, 0xeeeeu};
+        uint16_t out_flushed[2] = {0xeeeeu, 0xeeeeu}, gated_flushed[2] = {0xeeeeu, 0xeeeeu};
+        float sig = -7.0f, sig_flushed = -7.0f;
+        const float device_zero = 0.0f;
+        moe_combine_ref(s, shared, routed, 2, out, gated, &sig);
+        moe_combine_ref(s, shared, routed, 2, out_flushed, gated_flushed, &sig_flushed, &device_zero);
+        const uint16_t word = f32_to_bf16_rne(sig);
+        char msg[160];
+        snprintf(msg, sizeof msg, "gate 0x%04x: sig 0x%08x, gated 0x%04x 0x%04x, anchored 0x%04x 0x%04x", s, f32_bits(sig),
+                 gated[0], gated[1], gated_flushed[0], gated_flushed[1]);
+        CHECK(word != 0u && word < 0x0080u && gated[0] == word && gated[1] == (word | 0x8000u) &&
+                  ulp_diff_f32_flushed(device_zero, sig) == 0u,
+              "combine_subnormal_gate_host", msg);
+        CHECK(gated_flushed[0] == 0x0000u && gated_flushed[1] == 0x8000u && out_flushed[0] == 0x4040u &&
+                  out_flushed[1] == 0x4040u && f32_bits(sig_flushed) == f32_bits(sig),
+              "combine_subnormal_gate_anchored", msg);
+    }
 
     // The view.
     CombineView v;
@@ -1830,6 +2211,138 @@ void test_combine_ref_and_view() {
     w.routed_bf16 = BufferSlice{};
     w.out_bf16 = BufferSlice{};
     CHECK(validate_combine_view(w, err), "combine_view_gated_only", err.format());
+
+    // Every pair of ranges a dispatch must keep apart: each of the three outputs against each of
+    // the three inputs, and the outputs against each other. One range of the pair stays where it
+    // is. The other overlaps its last word, then its first, and is then placed right after it
+    // and right before it, which is no overlap.
+    {
+        CombineView one = v;
+        one.out_bf16 = BufferSlice{10, 1 << 20, 24576, 4096};  // all six ranges in one buffer
+        CHECK(validate_combine_view(one, err), "combine_view_one_buffer", err.format());
+        struct Range {
+            const char *name;
+            BufferSlice CombineView::*slice;
+        };
+        const Range outputs[3] = {{"out", &CombineView::out_bf16}, {"gated", &CombineView::gated_bf16},
+                                  {"sig", &CombineView::sig_f32}};
+        const Range others[5] = {{"gate", &CombineView::gate_bf16}, {"shared", &CombineView::shared_bf16},
+                                 {"routed", &CombineView::routed_bf16}, {"out", &CombineView::out_bf16},
+                                 {"gated", &CombineView::gated_bf16}};
+        uint32_t pairs = 0;
+        for (int o = 0; o < 3; ++o) {
+            for (int m = 0; m < 5; ++m) {
+                if (m >= 3 && m - 3 >= o) continue;  // two outputs once, the later one staying
+                ++pairs;
+                const BufferSlice stays = one.*(outputs[o].slice);
+                const uint64_t end = stays.offset_bytes + stays.length_bytes;
+                const uint64_t length = (one.*(others[m].slice)).length_bytes;
+                const std::string tag = std::string("combine_") + others[m].name + "_and_" + outputs[o].name;
+                const auto moved_to = [&](uint64_t offset) {
+                    CombineView moved = one;
+                    (moved.*(others[m].slice)).offset_bytes = offset;
+                    return moved;
+                };
+                refused((tag + "_overlap_last_word").c_str(), moved_to(end - 2), "overlap");
+                refused((tag + "_overlap_first_word").c_str(), moved_to(stays.offset_bytes - length + 2), "overlap");
+                ComputeError e;
+                CHECK(validate_combine_view(moved_to(end), e), (tag + "_adjacent_after").c_str(), e.format());
+                CHECK(validate_combine_view(moved_to(stays.offset_bytes - length), e), (tag + "_adjacent_before").c_str(),
+                      e.format());
+            }
+        }
+        CHECK(pairs == 12, "combine_overlap_pairs", std::to_string(pairs) + " pairs were tried, not 9 + 3");
+    }
+
+    // Every output mask. The output and the gated vector may be asked for alone or together,
+    // each with or without the traced sigmoid, and nothing else is a combine. A range the mask
+    // leaves out is not looked at, whatever it holds; one it asks for must be there.
+    {
+        const uint32_t supported[6] = {kOutputBf16,
+                                       kOutputGated,
+                                       kOutputBf16 | kOutputGated,
+                                       kOutputBf16 | kOutputAuxF32,
+                                       kOutputGated | kOutputAuxF32,
+                                       kOutputBf16 | kOutputGated | kOutputAuxF32};
+        const BufferSlice junk[8] = {
+            BufferSlice{},                                   // no buffer
+            BufferSlice{10, 1 << 20, 8193, 3},               // odd offset, too short, inside the shared input
+            BufferSlice{10, 1 << 20, (1 << 20) - 2, 4096},   // runs past the end of its buffer
+            BufferSlice{10, 1 << 20, UINT64_MAX - 1, 4096},  // offset + length wraps
+            v.gate_bf16,                                     // an input
+            v.out_bf16,                                      // and each output, which a range that
+            v.gated_bf16,                                    // was looked at would overlap
+            v.sig_f32,
+        };
+        uint32_t accepted = 0;
+        for (uint32_t mask = 0; mask < 64u; ++mask) {
+            bool want = false;
+            for (uint32_t ok_mask : supported) want = want || ok_mask == mask;
+            const std::string tag = "combine_mask_" + std::to_string(mask);
+            w = v;
+            w.output_flags = mask;
+            ComputeError e;
+            const bool ok = validate_combine_view(w, e);
+            CHECK(ok == want && (ok || e.field == "output_flags"), tag.c_str(),
+                  ok ? std::string("the mask was accepted") : e.format());
+            if (!ok) continue;
+            ++accepted;
+            const bool has_out = (mask & kOutputBf16) != 0, has_gated = (mask & kOutputGated) != 0;
+            const bool has_sig = (mask & kOutputAuxF32) != 0;
+            for (const BufferSlice &j : junk) {
+                w = v;
+                w.output_flags = mask;
+                if (!has_out) w.routed_bf16 = w.out_bf16 = j;
+                if (!has_gated) w.gated_bf16 = j;
+                if (!has_sig) w.sig_f32 = j;
+                CHECK(validate_combine_view(w, e), (tag + "_ignores_disabled").c_str(), e.format());
+            }
+            const auto missing = [&](BufferSlice CombineView::*slice, const char *field) {
+                w = v;
+                w.output_flags = mask;
+                w.*slice = BufferSlice{};
+                refused((tag + "_missing_" + field).c_str(), w, field);
+            };
+            if (has_out) missing(&CombineView::routed_bf16, "routed_bf16");
+            if (has_out) missing(&CombineView::out_bf16, "out_bf16");
+            if (has_gated) missing(&CombineView::gated_bf16, "gated_bf16");
+            if (has_sig) missing(&CombineView::sig_f32, "sig_f32");
+        }
+        CHECK(accepted == 6, "combine_masks", std::to_string(accepted) + " of the 64 low masks were accepted, not 6");
+        for (uint32_t high : {1u << 6, 1u << 16, 1u << 31}) {
+            w = v;
+            w.output_flags = kOutputBf16 | high;
+            refused("combine_mask_high_bit", w, "output_flags");
+        }
+    }
+
+    // The bounds of each range: at the last bytes of its buffer, one aligned step past them, at
+    // an offset whose end wraps around 2^64, and a byte short.
+    {
+        struct Bound {
+            const char *field;
+            BufferSlice CombineView::*slice;
+            uint64_t align;
+        };
+        const Bound bounds[6] = {{"gate_bf16", &CombineView::gate_bf16, 2},     {"shared_bf16", &CombineView::shared_bf16, 2},
+                                 {"routed_bf16", &CombineView::routed_bf16, 2}, {"out_bf16", &CombineView::out_bf16, 2},
+                                 {"gated_bf16", &CombineView::gated_bf16, 2},   {"sig_f32", &CombineView::sig_f32, 4}};
+        for (const Bound &b : bounds) {
+            const std::string tag = std::string("combine_") + b.field;
+            w = v;
+            BufferSlice &s = w.*(b.slice);
+            s.offset_bytes = s.buffer_bytes - s.length_bytes;
+            ComputeError e;
+            CHECK(validate_combine_view(w, e), (tag + "_at_end").c_str(), e.format());
+            s.offset_bytes += b.align;
+            refused((tag + "_past_end").c_str(), w, b.field);
+            s.offset_bytes = 0ull - s.length_bytes;
+            refused((tag + "_wraps").c_str(), w, b.field);
+            w = v;
+            (w.*(b.slice)).length_bytes -= 1;
+            refused((tag + "_short").c_str(), w, b.field);
+        }
+    }
 }
 
 void test_sublayer_plan() {
@@ -2243,12 +2756,53 @@ void test_resident_stage_and_fixture() {
     bad.shared_down = inf_down.data();
     stage_refused("stage_reject_inf_down", bad, "nonfinite");
 
-    const LayerResidentOffsets at = layer_resident_offsets(shape);
+    LayerResidentOffsets at;
+    CHECK(layer_resident_offsets(shape, at, err), "stage_offsets_ok", err.format());
     CHECK(at.router == 0 && at.shared_gate_up == 256ull * 512 * 2 && at.shared_down == at.shared_gate_up + 1024ull * 512 * 2 &&
               at.gate_row == at.shared_down + 512ull * 512 * 2 && at.total_bytes == at.gate_row + 4096,
           "stage_offsets", "offsets of a 512-wide layer");
-    CHECK(layer_resident_offsets(kQwen4MoeSublayerShape).total_bytes == 7356416ull, "stage_offsets_qwen4",
-          "a Qwen4 layer's staged matrices are not 7,356,416 bytes");
+    {
+        LayerResidentOffsets q;
+        CHECK(layer_resident_offsets(kQwen4MoeSublayerShape, q, err) && q.router == 0 && q.shared_gate_up == 1048576ull &&
+                  q.shared_down == 5242880ull && q.gate_row == 7340032ull && q.total_bytes == 7356416ull,
+              "stage_offsets_qwen4", "a Qwen4 layer's staged matrices are not 7,356,416 bytes in the documented order");
+        // The largest dimensions the planner takes. Every size is a multiple of 16, so the
+        // regions follow each other without padding, and the total is far below 2^64.
+        MoeSublayerShape big = kQwen4MoeSublayerShape;
+        big.routed.num_experts = 1024;
+        big.routed.hidden = 536870400;  // 2^29 - 512
+        big.shared_inter = 268434944;   // 2^28 - 512
+        const uint64_t H = 536870400ull, S = 268434944ull;
+        CHECK(layer_resident_offsets(big, q, err) && q.router == 0 && q.shared_gate_up == 2048ull * H &&
+                  q.shared_down == 2048ull * H + 4ull * S * H && q.gate_row == 2048ull * H + 6ull * S * H &&
+                  q.total_bytes == 2056ull * H + 6ull * S * H,
+              "stage_offsets_largest", err.format());
+        // A refused shape leaves no offsets behind.
+        const auto offsets_refused = [&](const char *name, const MoeSublayerShape &s, const char *field) {
+            LayerResidentOffsets o;
+            o.router = o.shared_gate_up = o.shared_down = o.gate_row = o.total_bytes = 77;
+            ComputeError e;
+            const bool ok = layer_resident_offsets(s, o, e);
+            CHECK(!ok && e.field == field && o.router == 0 && o.shared_gate_up == 0 && o.shared_down == 0 &&
+                      o.gate_row == 0 && o.total_bytes == 0,
+                  name, ok ? std::string("shape was accepted") : e.format());
+        };
+        MoeSublayerShape bad = kQwen4MoeSublayerShape;
+        bad.routed.hidden = bad.shared_inter = 1879048192;  // 7 * 2^28: these sizes add up past 2^64
+        offsets_refused("stage_offsets_reject_wrap", bad, "shape");
+        bad = big;
+        bad.routed.hidden += 512;
+        offsets_refused("stage_offsets_reject_hidden", bad, "shape");
+        bad = big;
+        bad.shared_inter += 512;
+        offsets_refused("stage_offsets_reject_shared_inter", bad, "shape");
+        bad = kQwen4MoeSublayerShape;
+        bad.shared_inter = 0;
+        offsets_refused("stage_offsets_reject_zero", bad, "shape");
+        bad = kQwen4MoeSublayerShape;
+        bad.routed.num_experts = 250;
+        offsets_refused("stage_offsets_reject_experts", bad, "num_experts");
+    }
     std::vector<uint8_t> dst(at.total_bytes + 32, 0xEE);
     CHECK(copy_layer_residents(res, shape, dst.data() + 16, at.total_bytes, err), "stage_copy", err.format());
     CHECK(dst[15] == 0xEE && dst[16 + at.total_bytes] == 0xEE &&
@@ -2261,6 +2815,102 @@ void test_resident_stage_and_fixture() {
     wrong.gate_row.resize(h);
     CHECK(!copy_layer_residents(wrong, shape, dst.data(), at.total_bytes, err) && err.field == "residents",
           "stage_copy_one_row", err.format());
+
+    // Where a layer's staged matrices sit in a device buffer. Nothing is described unless the
+    // whole layer fits at the base, so no range can wrap around 2^64 into the buffer.
+    {
+        const MoeSublayerShape q4 = kQwen4MoeSublayerShape;
+        const uint64_t total = 7356416ull;
+        const BufferId id = 900;
+        const auto is = [](const ReadyProjection &p, BufferId buffer, uint64_t bytes, uint64_t offset, uint64_t length) {
+            return p.layout == WeightLayout::kBf16RowMajor && p.weights == nullptr && p.weights_slice.buffer_id == buffer &&
+                   p.weights_slice.buffer_bytes == bytes && p.weights_slice.offset_bytes == offset &&
+                   p.weights_slice.length_bytes == length;
+        };
+        const auto empty = [](const ReadyProjection &p) {
+            return p.weights == nullptr && p.weights_slice.buffer_id == kInvalidBufferId &&
+                   p.weights_slice.buffer_bytes == 0 && p.weights_slice.offset_bytes == 0 && p.weights_slice.length_bytes == 0;
+        };
+        ReadyRouter rt;
+        ReadySharedExpert sh;
+        // A buffer of exactly the layer's size, at its start.
+        CHECK(describe_layer_resident_ranges(id, total, 0, q4, rt, sh, err), "stage_describe_exact_fit", err.format());
+        CHECK(is(rt.weights, id, total, 0, 1048576) && is(sh.gate_up, id, total, 1048576, 4194304) &&
+                  is(sh.down, id, total, 5242880, 2097152) && is(sh.gate_row, id, total, 7340032, 16384),
+              "stage_describe_exact_fit_ranges", "the four matrices are not at their offsets with their own lengths");
+        // A base that is not zero: the last place a layer fits in a larger buffer.
+        const uint64_t room = total + 4096;
+        CHECK(describe_layer_resident_ranges(id, room, 4096, q4, rt, sh, err), "stage_describe_last_base", err.format());
+        CHECK(is(rt.weights, id, room, 4096, 1048576) && is(sh.gate_up, id, room, 4096 + 1048576, 4194304) &&
+                  is(sh.down, id, room, 4096 + 5242880, 2097152) && is(sh.gate_row, id, room, 4096 + 7340032, 16384) &&
+                  sh.gate_row.weights_slice.offset_bytes + sh.gate_row.weights_slice.length_bytes == room,
+              "stage_describe_last_base_ranges", "the four matrices are not at the base plus their offsets");
+
+        // The requests take what was described. The shared expert alone does not look at the
+        // router's range.
+        MoeSublayerRequest shared_only;
+        shared_only.shape = q4;
+        shared_only.parts = kMoePartShared;
+        shared_only.shared = &sh;
+        shared_only.input_slice = BufferSlice{300, 8192, 4096, 4096};
+        shared_only.scratch_slice = BufferSlice{400, 1 << 20, 65536, 69136};
+        {
+            RouterRequest rreq;
+            rreq.shape = q4;
+            rreq.router = &rt;
+            rreq.input_slice = shared_only.input_slice;
+            rreq.scratch_slice = shared_only.scratch_slice;
+            RouterPlan rplan;
+            CHECK(plan_router(rreq, rplan, err) && rplan.view.weights.offset_bytes == 4096 &&
+                      rplan.view.weights.length_bytes == 1048576,
+                  "stage_describe_router_plans", err.format());
+            const ReadyRouter no_router;
+            rt = no_router;
+            MoeSublayerPlan plan;
+            CHECK(plan_moe_sublayer(shared_only, plan, err) && plan.dispatches == 4 &&
+                      plan.shared.gate_up.weights.offset_bytes == 4096 + 1048576 &&
+                      plan.shared.down.weights.offset_bytes == 4096 + 5242880 &&
+                      plan.shared.gate_row.weights.offset_bytes == 4096 + 7340032,
+                  "stage_describe_shared_only_plans", err.format());
+        }
+
+        // Each refusal starts from descriptors a good call filled, and must leave all four empty.
+        const auto describe_refused = [&](const char *name, BufferId buffer, uint64_t bytes, uint64_t base,
+                                          const MoeSublayerShape &s, const char *field) {
+            ComputeError e;
+            const bool filled = describe_layer_resident_ranges(id, room, 4096, q4, rt, sh, e);
+            const bool ok = describe_layer_resident_ranges(buffer, bytes, base, s, rt, sh, e);
+            CHECK(filled && !ok && e.field == field, name, ok ? std::string("placement was accepted") : e.format());
+            CHECK(empty(rt.weights) && empty(sh.gate_up) && empty(sh.down) && empty(sh.gate_row), name,
+                  "a refused placement left a range described");
+        };
+        // base + 1048576 is 2^64: the router's range would be invalid, but the three shared
+        // ranges would wrap to offsets 0, 4194304 and 6291456, all inside the buffer.
+        const uint64_t wrapped = UINT64_MAX - 1048575ull;
+        describe_refused("stage_describe_reject_wrapped_base", id, total, wrapped, q4, "residents");
+        {
+            // What a wrapped base used to give: a shared expert the planner took, because a
+            // request without the router never looked at the one range that was out of bounds.
+            MoeSublayerPlan plan;
+            ComputeError e;
+            const bool planned = plan_moe_sublayer(shared_only, plan, e);
+            CHECK(!planned && e.field == "shared", "stage_describe_wrapped_base_not_planned",
+                  planned ? "a shared expert described at a wrapped base was planned with " +
+                                std::to_string(plan.dispatches) + " dispatches"
+                          : e.format());
+        }
+        describe_refused("stage_describe_reject_top_base", id, total, UINT64_MAX - 15ull, q4, "residents");
+        describe_refused("stage_describe_reject_unaligned_base", id, room, 4088, q4, "residents");
+        describe_refused("stage_describe_reject_base_past_last", id, room, 4096 + 16, q4, "residents");
+        describe_refused("stage_describe_reject_base_at_end", id, room, room, q4, "residents");
+        describe_refused("stage_describe_reject_base_past_end", id, room, room + 16, q4, "residents");
+        describe_refused("stage_describe_reject_short_buffer", id, total - 1, 0, q4, "residents");
+        describe_refused("stage_describe_reject_empty_buffer", id, 0, 0, q4, "residents");
+        describe_refused("stage_describe_reject_invalid_buffer", kInvalidBufferId, total, 0, q4, "residents");
+        MoeSublayerShape bad = q4;
+        bad.routed.hidden = bad.shared_inter = 1879048192;
+        describe_refused("stage_describe_reject_shape", id, total, 0, bad, "shape");
+    }
 
     // The scenarios route what they are built to route.
     for (const auto &sc : scenarios) {

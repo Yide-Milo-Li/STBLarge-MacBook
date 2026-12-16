@@ -95,13 +95,13 @@ bool load_layer(const Dispatcher &disp,
     LayerResidents res;
     const LayerResidentSources src{router.data(), sh.gate.data(), sh.up.data(), sh.down.data(), sh.gate_row.data()};
     if (!assemble_layer_residents(shape, src, 0, res, err)) return false;
-    const LayerResidentOffsets at = layer_resident_offsets(shape);
+    LayerResidentOffsets at;
+    if (!layer_resident_offsets(shape, at, err)) return false;
     const uint64_t base = 4096;  // not at the start of the buffer
     if (!disp.alloc_shared(base + at.total_bytes + kGuardBytes, out.buf, err)) return false;
     memset(out.buf.contents(), 0xC3, base + at.total_bytes + kGuardBytes);
     if (!copy_layer_residents(res, shape, bytes_of(out.buf) + base, at.total_bytes, err)) return false;
-    describe_layer_residents(out.buf, base, shape, out.router, out.shared);
-    return true;
+    return describe_layer_residents(out.buf, base, shape, out.router, out.shared, err);
 }
 
 struct RunSpec {
@@ -1109,6 +1109,25 @@ int main(int argc, char **argv) {
         r = good;
         r.expert_ids[3] = r.expert_ids[6];
         refused("reject_duplicate_route", r, "expert_ids");
+        {
+            // A layer described at a base that wraps around 2^64: its router's range would be
+            // out of bounds, but the shared expert's three would land inside the buffer. Nothing
+            // is described, so a request without the router encodes nothing from it either.
+            ReadyRouter wrapped_router = layers[0]->router;
+            ReadySharedExpert wrapped_shared = layers[0]->shared;
+            LayerResidentOffsets at;
+            ComputeError e;
+            const bool laid_out = layer_resident_offsets(small, at, e);
+            const bool described =
+                laid_out && describe_layer_residents(layers[0]->buf, 0ull - at.shared_gate_up, small, wrapped_router,
+                                                     wrapped_shared, e);
+            CHECK(laid_out && !described && e.field == "residents" && wrapped_shared.gate_up.weights == nullptr,
+                  "reject_wrapped_residents", described ? std::string("a wrapped base was described") : e.format());
+            r = good;
+            r.parts = kMoePartShared;
+            r.shared = &wrapped_shared;
+            refused("reject_wrapped_residents", r, "shared");
+        }
         CHECK(all_canary(bytes_of(out_buf), vec) &&
                   memcmp(scratch.contents(), scratch_before.data(), lay.total_bytes) == 0,
               "reject", "a refused request wrote the output or the scratch");

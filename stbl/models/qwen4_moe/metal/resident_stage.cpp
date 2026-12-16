@@ -3,6 +3,7 @@
 #include <cstring>
 #include <string>
 
+#include "metal/compute/validate.h"
 #include "safetensors.h"
 
 namespace stbl::models::qwen4_moe::metal {
@@ -47,6 +48,54 @@ bool sizes_of(const MoeSublayerShape &shape, Sizes &out, ComputeError &err) {
     out.experts = shape.routed.num_experts;
     out.hidden = static_cast<size_t>(shape.routed.hidden);
     out.inter = static_cast<size_t>(shape.shared_inter);
+    return true;
+}
+
+// One staged matrix's bytes in a layer's run of device memory.
+struct Region {
+    uint64_t offset = 0;
+    uint64_t bytes = 0;  // without the padding to the next 16-byte boundary
+};
+
+struct Regions {
+    Region router, shared_gate_up, shared_down, gate_row;
+    uint64_t total_bytes = 0;
+};
+
+// The layout behind layer_resident_offsets. sizes_of bounds every dimension, so no size of a
+// shape it accepts overflows; the arithmetic is checked all the same, and nothing is written to
+// `out` before all of it has passed.
+bool regions_of(const MoeSublayerShape &shape, Regions &out, ComputeError &err) {
+    // The weight store has helpers of the same names.
+    using stbl::metal::compute::checked_add_u64;
+    using stbl::metal::compute::checked_mul_u64;
+    out = Regions{};
+    Sizes n{};
+    if (!sizes_of(shape, n, err)) {
+        return false;
+    }
+    Regions at;
+    uint64_t next = 0;
+    const auto take = [&](Region &r, uint64_t rows, uint64_t k) {
+        uint64_t words = 0, bytes = 0, padded = 0, end = 0;
+        if (!checked_mul_u64(rows, k, words) || !checked_mul_u64(words, 2ull, bytes) ||
+            !checked_add_u64(bytes, 15ull, padded) || !checked_add_u64(next, padded & ~15ull, end)) {
+            return false;
+        }
+        r.offset = next;
+        r.bytes = bytes;
+        next = end;
+        return true;
+    };
+    const uint64_t hidden = n.hidden, inter = n.inter;
+    uint64_t gate_up_rows = 0;
+    if (!checked_mul_u64(inter, 2ull, gate_up_rows) || !take(at.router, n.experts, hidden) ||
+        !take(at.shared_gate_up, gate_up_rows, hidden) || !take(at.shared_down, hidden, inter) ||
+        !take(at.gate_row, static_cast<uint64_t>(kSharedGateRows), hidden)) {
+        return set_err(err, "shape", "the size of a layer's staged matrices overflows uint64");
+    }
+    at.total_bytes = next;
+    out = at;
     return true;
 }
 
@@ -191,21 +240,58 @@ bool load_layer_residents(const WeightStore &store,
     return true;
 }
 
-LayerResidentOffsets layer_resident_offsets(const MoeSublayerShape &shape) {
-    const uint64_t hidden = static_cast<uint64_t>(shape.routed.hidden);
-    const uint64_t inter = static_cast<uint64_t>(shape.shared_inter);
-    LayerResidentOffsets at;
-    uint64_t next = 0;
-    const auto take = [&](uint64_t &offset, uint64_t bytes) {
-        offset = next;
-        next += (bytes + 15ull) & ~15ull;
+bool layer_resident_offsets(const MoeSublayerShape &shape, LayerResidentOffsets &out, ComputeError &err) {
+    out = LayerResidentOffsets{};
+    Regions at;
+    if (!regions_of(shape, at, err)) {
+        return false;
+    }
+    out.router = at.router.offset;
+    out.shared_gate_up = at.shared_gate_up.offset;
+    out.shared_down = at.shared_down.offset;
+    out.gate_row = at.gate_row.offset;
+    out.total_bytes = at.total_bytes;
+    return true;
+}
+
+bool describe_layer_resident_ranges(BufferId buffer_id,
+                                    uint64_t buffer_bytes,
+                                    uint64_t base_offset,
+                                    const MoeSublayerShape &shape,
+                                    ReadyRouter &router,
+                                    ReadySharedExpert &shared,
+                                    ComputeError &err) {
+    router = ReadyRouter{};
+    shared = ReadySharedExpert{};
+    Regions at;
+    if (!regions_of(shape, at, err)) {
+        return false;
+    }
+    if (buffer_id == kInvalidBufferId) {
+        return set_err(err, "residents", "the staged matrices' buffer is not valid");
+    }
+    if ((base_offset % 16ull) != 0) {
+        return set_err(err, "residents",
+                       "base offset " + std::to_string(base_offset) + " is not aligned to 16 bytes");
+    }
+    // In this order no sum is formed that could wrap: a base past the end is refused before the
+    // room after it is measured.
+    if (base_offset > buffer_bytes || at.total_bytes > buffer_bytes - base_offset) {
+        return set_err(err, "residents",
+                       "a layer's staged matrices need " + std::to_string(at.total_bytes) + " bytes at offset " +
+                           std::to_string(base_offset) + " of a buffer of " + std::to_string(buffer_bytes));
+    }
+    const auto bf16 = [&](const Region &r) {
+        ReadyProjection p;
+        p.layout = WeightLayout::kBf16RowMajor;
+        p.weights_slice = BufferSlice{buffer_id, buffer_bytes, base_offset + r.offset, r.bytes};
+        return p;
     };
-    take(at.router, static_cast<uint64_t>(shape.routed.num_experts) * hidden * 2ull);
-    take(at.shared_gate_up, inter * 2ull * hidden * 2ull);
-    take(at.shared_down, hidden * inter * 2ull);
-    take(at.gate_row, static_cast<uint64_t>(kSharedGateRows) * hidden * 2ull);
-    at.total_bytes = next;
-    return at;
+    router.weights = bf16(at.router);
+    shared.gate_up = bf16(at.shared_gate_up);
+    shared.down = bf16(at.shared_down);
+    shared.gate_row = bf16(at.gate_row);
+    return true;
 }
 
 bool copy_layer_residents(const LayerResidents &res,
@@ -222,7 +308,10 @@ bool copy_layer_residents(const LayerResidents &res,
         res.shared_down.size() != n.proj_words() || res.gate_row.size() != n.gate_row_words()) {
         return set_err(err, "residents", "the staged matrices do not have the sizes of the shape");
     }
-    const LayerResidentOffsets at = layer_resident_offsets(shape);
+    LayerResidentOffsets at;
+    if (!layer_resident_offsets(shape, at, err)) {
+        return false;
+    }
     if (!dst || dst_bytes < at.total_bytes) {
         return set_err(err, "dst",
                        "a layer's staged matrices need " + std::to_string(at.total_bytes) + " bytes, got " +
