@@ -1854,6 +1854,9 @@ void test_sublayer_plan() {
         bool tiles = lay.routed_layout.total_bytes == 229376ull;
         for (int i = 0; i < 15; ++i) tiles = tiles && (starts[i] % 16ull) == 0 && starts[i] + sizes[i] == starts[i + 1];
         CHECK(tiles, "sublayer_layout_trace_tiles", "traced regions do not tile the scratch");
+        // Tiling is relative: a layout shifted as a whole would pass it. Pin both ends.
+        CHECK(lay.logits_bf16 == 0 && lay.total_bytes == 262704ull, "sublayer_layout_trace_absolute",
+              "the fully traced scratch does not start at 0 or is not 262,704 bytes");
     }
     CHECK(!moe_sublayer_layout(shape, 8u, lay, err) && err.field == "trace_flags", "sublayer_layout_flag", err.format());
     MoeSublayerShape bad_shape = shape;
@@ -1871,6 +1874,61 @@ void test_sublayer_plan() {
     bad_shape = shape;
     bad_shape.routed.hidden = 1000;
     CHECK(!moe_sublayer_layout(bad_shape, 0, lay, err) && err.field == "shape", "sublayer_layout_hidden", err.format());
+    {
+        // The shapes next to those refusals that must still be taken: the next size up from
+        // Qwen4's, and the largest multiple of 512 whose GEMV grid fits 32 bits (16 threads per
+        // unit of an intermediate size, 8 per unit of hidden). One step of 512 further is refused.
+        // Sizes without trace, from the formula in moe_sublayer.h:
+        //   (experts + 3 * shared_inter + 2 * hidden) * 2 + 16 + top_k * (3 * inter + hidden) * 2
+        struct Edge {
+            const char *name;
+            int32_t MoeSublayerShape::*own;  // or a member of shape.routed
+            int32_t RoutedShape::*routed;
+            int32_t value;
+            uint64_t total_bytes;
+            const char *refused_field;  // of value + 512, null when that is a supported shape too
+        };
+        const Edge edges[] = {
+            {"shared_inter_1024", &MoeSublayerShape::shared_inter, nullptr, 1024, 72208ull, nullptr},
+            {"shared_inter_max", &MoeSublayerShape::shared_inter, nullptr, 268434944, 1610675728ull, "shape"},
+            {"hidden_1024", nullptr, &RoutedShape::hidden, 1024, 48656ull, nullptr},
+            {"hidden_max", nullptr, &RoutedShape::hidden, 536870400, 10737436176ull, "shape"},
+            {"inter_1024", nullptr, &RoutedShape::inter, 1024, 93712ull, nullptr},
+            {"inter_max", nullptr, &RoutedShape::inter, 268434944, 12884921872ull, "shape"},
+        };
+        for (const Edge &e : edges) {
+            MoeSublayerShape edge = shape;
+            int32_t &dim = e.own ? edge.*e.own : edge.routed.*e.routed;
+            dim = e.value;
+            const bool ok = moe_sublayer_layout(edge, 0, lay, err);
+            CHECK(ok && lay.logits_bf16 == 0 && lay.total_bytes == e.total_bytes && (lay.total_bytes % 16ull) == 0,
+                  (std::string("sublayer_layout_accepts_") + e.name).c_str(),
+                  ok ? "scratch size " + std::to_string(lay.total_bytes) : err.format());
+            dim = e.value + 512;
+            const bool next_ok = moe_sublayer_layout(edge, 0, lay, err);
+            CHECK(e.refused_field ? (!next_ok && err.field == e.refused_field) : next_ok,
+                  (std::string("sublayer_layout_next_after_") + e.name).c_str(),
+                  next_ok ? std::string("the next size up was accepted") : err.format());
+        }
+        // The router's rows: 32 to kMaxRouterExperts in steps of 32.
+        const struct {
+            uint32_t experts;
+            bool ok;
+            uint64_t total_bytes;
+        } rows[] = {{0u, false, 0}, {32u, true, 68688ull}, {224u, true, 69072ull}, {288u, true, 69200ull},
+                    {kMaxRouterExperts, true, 70672ull}, {kMaxRouterExperts + 32u, false, 0}};
+        for (const auto &c : rows) {
+            MoeSublayerShape edge = shape;
+            edge.routed.num_experts = c.experts;
+            const bool ok = moe_sublayer_layout(edge, 0, lay, err);
+            // Without experts the routed half refuses first: top_k is more than there are.
+            const char *field = c.experts == 0u ? "top_k" : "num_experts";
+            CHECK(c.ok ? (ok && lay.total_bytes == c.total_bytes && lay.shared_gate_up_bf16 == c.experts * 2ull)
+                       : (!ok && err.field == field),
+                  ("sublayer_layout_experts_" + std::to_string(c.experts)).c_str(),
+                  ok ? "scratch size " + std::to_string(lay.total_bytes) : err.format());
+        }
+    }
 
     // A layer's residents in one buffer, ten BF16 expert slots in another, one scratch.
     const uint64_t res_bytes = 1ull << 24;
@@ -1887,7 +1945,8 @@ void test_sublayer_plan() {
     std::vector<ReadyExpertSlot> slots(10);
     for (uint32_t i = 0; i < 10; ++i) {
         slots[i].expert_id = slot_ids[i];
-        slots[i].physical_slot = i;
+        // Not the slot's index in `slots`, so a view that reports the index instead shows.
+        slots[i].physical_slot = 40u + i;
         slots[i].gate_up.layout = slots[i].down.layout = WeightLayout::kBf16RowMajor;
         slots[i].gate_up.weights_slice = BufferSlice{600, 1ull << 30, i * slot_bytes, 1024ull * 2048ull * 2ull};
         slots[i].down.weights_slice = BufferSlice{600, 1ull << 30, i * slot_bytes + 1024ull * 2048ull * 2ull, 2048ull * 512ull * 2ull};
@@ -1895,6 +1954,13 @@ void test_sublayer_plan() {
     const BufferSlice input{300, 8192, 4096, 4096};
     const BufferSlice scratch{400, 1 << 20, 65536, 69136};
     const BufferSlice output{500, 8192, 64, 4096};
+
+    // A view names its bytes by buffer, offset and length: all of them, with the buffer's size.
+    const auto same = [](const BufferSlice &a, const BufferSlice &b) {
+        return a.buffer_id == b.buffer_id && a.buffer_bytes == b.buffer_bytes && a.offset_bytes == b.offset_bytes &&
+               a.length_bytes == b.length_bytes;
+    };
+    const BufferSlice no_slice{};
 
     RouterRequest rreq;
     rreq.shape = shape;
@@ -1908,11 +1974,37 @@ void test_sublayer_plan() {
               rplan.view.output_bf16.offset_bytes == 65536 && rplan.view.output_bf16.length_bytes == 512 &&
               rplan.view.output_flags == kOutputBf16,
           "router_plan_view", "router view");
-    const auto router_refused = [&](const char *name, const RouterRequest &r, const char *field) {
+    CHECK(same(rplan.view.weights, BufferSlice{700, res_bytes, 0, 1048576}) &&
+              same(rplan.view.input, BufferSlice{300, 8192, 4096, 4096}) &&
+              same(rplan.view.output_bf16, BufferSlice{400, 1 << 20, 65536, 512}) &&
+              same(rplan.view.output_f32, no_slice) && same(rplan.view.exceptions, no_slice) &&
+              rplan.view.exception_mode == ExceptionBindingMode::kNone && rplan.layout.total_bytes == 69136ull,
+          "router_plan_view_slices", "the router's view does not name the weights, the input and the logits region");
+    {
+        // With the FP32 trace the logits before rounding go to their own region of a larger
+        // scratch: 225,840 bytes, one unit of alignment less is refused.
+        RouterRequest traced = rreq;
+        traced.trace_flags = kMoeTraceF32;
+        traced.scratch_slice.length_bytes = 225840;
+        RouterPlan tplan;
+        CHECK(plan_router(traced, tplan, err) && same(tplan.view.weights, BufferSlice{700, res_bytes, 0, 1048576}) &&
+                  same(tplan.view.input, BufferSlice{300, 8192, 4096, 4096}) &&
+                  same(tplan.view.output_bf16, BufferSlice{400, 1 << 20, 65536, 512}) &&
+                  same(tplan.view.output_f32, BufferSlice{400, 1 << 20, 65536 + 208400, 1024}) &&
+                  tplan.view.output_flags == (kOutputBf16 | kOutputF32) && tplan.layout.total_bytes == 225840ull,
+              "router_plan_view_traced", err.format());
+        traced.scratch_slice.length_bytes = 225840 - 16;
+        CHECK(!plan_router(traced, tplan, err) && err.field == "scratch", "router_reject_trace_scratch_one_short",
+              err.format());
+    }
+    // `says` is a part of the message, for refusals that share a field.
+    const auto router_refused = [&](const char *name, const RouterRequest &r, const char *field,
+                                    const char *says = "") {
         RouterPlan p;
         ComputeError e;
         const bool ok = plan_router(r, p, e);
-        CHECK(!ok && e.field == field, name, ok ? std::string("request was accepted") : e.format());
+        CHECK(!ok && e.field == field && e.message.find(says) != std::string::npos, name,
+              ok ? std::string("request was accepted") : e.format());
     };
     RouterRequest rr = rreq;
     rr.router = nullptr;
@@ -1930,9 +2022,14 @@ void test_sublayer_plan() {
     rr = rreq;
     rr.scratch_slice.length_bytes = 69136 - 16;
     router_refused("router_reject_small_scratch", rr, "scratch");
+    // One fault at a time. An offset off the 16-byte boundary that still fits the 8192-byte
+    // buffer, then an aligned one that does not (the request's own 4096 ends on the last byte).
     rr = rreq;
-    rr.input_slice.offset_bytes = 4104;
-    router_refused("router_reject_input_align", rr, "input");
+    rr.input_slice.offset_bytes = 4088;
+    router_refused("router_reject_input_align", rr, "input", "not aligned");
+    rr = rreq;
+    rr.input_slice.offset_bytes = 4112;
+    router_refused("router_reject_input_bounds", rr, "input", "exceeds buffer size");
     rr = rreq;
     rr.scratch_slice = BufferSlice{700, res_bytes, 4096, 69136};
     router_refused("router_reject_scratch_in_weights", rr, "overlap");
@@ -1943,9 +2040,12 @@ void test_sublayer_plan() {
     MoeSublayerRequest req;
     req.shape = shape;
     const uint32_t routes[8] = {255, 17, 200, 0, 128, 3, 254, 64};
+    // All different and in no order, so a plan that gives a rank another rank's weight, or
+    // sorts them, shows. They add up to 1.
+    const float route_weights[8] = {0.1875f, 0.03125f, 0.25f, 0.0625f, 0.21875f, 0.015625f, 0.140625f, 0.09375f};
     for (uint32_t t = 0; t < 8; ++t) {
         req.expert_ids[t] = routes[t];
-        req.weights[t] = 0.125f;
+        req.weights[t] = route_weights[t];
     }
     req.slots = slots.data();
     req.slot_count = slots.size();
@@ -1954,9 +2054,331 @@ void test_sublayer_plan() {
     req.scratch_slice = scratch;
     req.output_slice = output;
 
+    // The scratch of the standard shape with `top_k` routes for a trace mask, region by region
+    // in the documented order with literal sizes: a second statement of moe_sublayer_layout,
+    // strides and absent regions included.
+    static_assert(std::has_unique_object_representations<MoeSublayerLayout>::value,
+                  "the layouts are compared as bytes below");
+    const auto expected_layout = [](uint32_t trace, uint64_t top_k) {
+        const bool f32 = (trace & kMoeTraceF32) != 0;
+        const bool terms = (trace & kMoeTraceTerms) != 0;
+        const bool gated = (trace & kMoeTraceGated) != 0;
+        uint64_t at = 0;
+        const auto place = [&at](uint64_t &offset, uint64_t bytes, bool present = true) {
+            offset = present ? at : kNoScratchRegion;
+            if (present) at += bytes;
+        };
+        MoeSublayerLayout e;
+        RoutedScratchLayout &r = e.routed_layout;
+        place(r.gate_up_bf16, top_k * 2048);
+        place(r.mid_bf16, top_k * 1024);
+        place(r.down_bf16, top_k * 4096);
+        place(r.gate_up_f32, top_k * 4096, f32);
+        place(r.silu_f32, top_k * 2048, f32);
+        place(r.mid_f32, top_k * 2048, f32);
+        place(r.down_f32, top_k * 8192, f32);
+        place(r.sum_f32, 8192, f32);
+        place(r.terms_bf16, top_k * 4096, terms);
+        r.gate_up_bf16_stride = 2048;
+        r.mid_bf16_stride = 1024;
+        r.down_bf16_stride = 4096;
+        r.gate_up_f32_stride = f32 ? 4096 : 0;
+        r.inter_f32_stride = f32 ? 2048 : 0;
+        r.down_f32_stride = f32 ? 8192 : 0;
+        r.terms_bf16_stride = terms ? 4096 : 0;
+        r.total_bytes = at;
+        at = 0;
+        place(e.logits_bf16, 512);
+        place(e.shared_gate_up_bf16, 2048);
+        place(e.shared_mid_bf16, 1024);
+        place(e.shared_down_bf16, 4096);
+        place(e.shared_gate_bf16, 16);
+        place(e.routed, r.total_bytes);
+        place(e.routed_sum_bf16, 4096);
+        place(e.logits_f32, 1024, f32);
+        place(e.shared_gate_up_f32, 4096, f32);
+        place(e.shared_silu_f32, 2048, f32);
+        place(e.shared_mid_f32, 2048, f32);
+        place(e.shared_down_f32, 8192, f32);
+        place(e.shared_gate_f32, 16, f32);
+        place(e.sig_f32, 16, f32);
+        place(e.gated_bf16, 4096, gated);
+        e.total_bytes = at;
+        return e;
+    };
+    // Every view of a plan of the standard shape against its request and expected_layout: the
+    // buffer, offset and length of each slice, the flags, each rank's expert, slot and weight,
+    // and what one dispatch hands to the next. A part or an output the request leaves out must
+    // stay empty. Returns the names of what differs, empty when nothing does.
+    const auto plan_faults = [&](const MoeSublayerRequest &q, const MoeSublayerPlan &p) {
+        std::string faults;
+        const auto want = [&faults](bool ok, const std::string &what) {
+            if (!ok) faults += (faults.empty() ? "" : ", ") + what;
+        };
+        const bool f32 = (q.trace_flags & kMoeTraceF32) != 0;
+        const bool terms = (q.trace_flags & kMoeTraceTerms) != 0;
+        const bool gated = (q.trace_flags & kMoeTraceGated) != 0;
+        const bool do_shared = (q.parts & kMoePartShared) != 0;
+        const bool do_routed = (q.parts & kMoePartRouted) != 0;
+        const bool do_combine = (q.parts & kMoePartCombine) != 0;
+        const bool do_gated = (q.parts & kMoePartGated) != 0;
+        const uint32_t top_k = q.shape.routed.top_k;
+        const MoeSublayerLayout e = expected_layout(q.trace_flags, top_k);
+        const RoutedScratchLayout &rl = e.routed_layout;
+        // `length` bytes of the request's scratch, `rel` bytes into it, when the region exists.
+        const auto in = [&](uint64_t rel, uint64_t length, bool present = true) {
+            return present ? BufferSlice{q.scratch_slice.buffer_id, q.scratch_slice.buffer_bytes,
+                                         q.scratch_slice.offset_bytes + rel, length}
+                           : BufferSlice{};
+        };
+        const auto unused = [&](const ProjectionView &v) {
+            return v.rows == 0 && v.k == 0 && same(v.weights, no_slice) && same(v.input, no_slice) &&
+                   same(v.output_bf16, no_slice) && same(v.output_f32, no_slice);
+        };
+        const uint32_t proj_flags = kOutputBf16 | (f32 ? static_cast<uint32_t>(kOutputF32) : 0u);
+        const uint32_t swiglu_flags = kOutputBf16 | (f32 ? kOutputF32 | kOutputAuxF32 : 0u);
+        uint32_t dispatches = 0;
+        std::vector<BufferSlice> writes;
+
+        want(memcmp(&p.layout, &e, sizeof(e)) == 0, "layout");
+
+        const SharedExpertPlan &sp = p.shared;
+        if (do_shared) {
+            dispatches += 4u;
+            want(sp.gate_up.rows == 1024 && sp.gate_up.k == 2048 && sp.gate_up.layout == WeightLayout::kBf16RowMajor &&
+                     same(sp.gate_up.weights, q.shared->gate_up.weights_slice) &&
+                     same(sp.gate_up.input, q.input_slice) &&
+                     same(sp.gate_up.output_bf16, in(e.shared_gate_up_bf16, 2048)) &&
+                     same(sp.gate_up.output_f32, in(e.shared_gate_up_f32, 4096, f32)) &&
+                     sp.gate_up.output_flags == proj_flags,
+                 "shared gate_up");
+            want(sp.swiglu.inter == 512 && sp.swiglu.count == 1 &&
+                     same(sp.swiglu.gate_up_bf16, in(e.shared_gate_up_bf16, 2048)) &&
+                     same(sp.swiglu.mid_bf16, in(e.shared_mid_bf16, 1024)) &&
+                     same(sp.swiglu.mid_f32, in(e.shared_mid_f32, 2048, f32)) &&
+                     same(sp.swiglu.silu_f32, in(e.shared_silu_f32, 2048, f32)) &&
+                     sp.swiglu.output_flags == swiglu_flags,
+                 "shared SwiGLU");
+            want(sp.down.rows == 2048 && sp.down.k == 512 && sp.down.layout == WeightLayout::kBf16RowMajor &&
+                     same(sp.down.weights, q.shared->down.weights_slice) &&
+                     same(sp.down.input, in(e.shared_mid_bf16, 1024)) &&
+                     same(sp.down.output_bf16, in(e.shared_down_bf16, 4096)) &&
+                     same(sp.down.output_f32, in(e.shared_down_f32, 8192, f32)) && sp.down.output_flags == proj_flags,
+                 "shared down");
+            want(sp.gate_row.rows == 4 && sp.gate_row.k == 2048 && sp.gate_row.layout == WeightLayout::kBf16RowMajor &&
+                     same(sp.gate_row.weights, q.shared->gate_row.weights_slice) &&
+                     same(sp.gate_row.input, q.input_slice) &&
+                     same(sp.gate_row.output_bf16, in(e.shared_gate_bf16, 8)) &&
+                     same(sp.gate_row.output_f32, in(e.shared_gate_f32, 16, f32)) &&
+                     sp.gate_row.output_flags == proj_flags,
+                 "shared gate row");
+            // The SwiGLU reads what gate/up wrote, down reads what the SwiGLU wrote.
+            want(same(sp.swiglu.gate_up_bf16, sp.gate_up.output_bf16) && same(sp.down.input, sp.swiglu.mid_bf16),
+                 "shared chain");
+            for (const BufferSlice *s : {&sp.gate_up.output_bf16, &sp.gate_up.output_f32, &sp.swiglu.mid_bf16,
+                                         &sp.swiglu.mid_f32, &sp.swiglu.silu_f32, &sp.down.output_bf16,
+                                         &sp.down.output_f32, &sp.gate_row.output_bf16, &sp.gate_row.output_f32}) {
+                writes.push_back(*s);
+            }
+        } else {
+            want(unused(sp.gate_up) && unused(sp.down) && unused(sp.gate_row) && sp.swiglu.inter == 0 &&
+                     same(sp.swiglu.gate_up_bf16, no_slice) && same(sp.swiglu.mid_bf16, no_slice),
+                 "shared expert left out");
+        }
+
+        const RoutedExpertsPlan &rp = p.routed;
+        const RoutedExpertsRequest &rq = p.routed_request;
+        if (do_routed) {
+            dispatches += 2u * top_k + 2u;
+            const uint64_t at = e.routed;
+            want(rq.shape.hidden == 2048 && rq.shape.inter == 512 && rq.shape.num_experts == 256u &&
+                     rq.shape.top_k == top_k && rq.slots == q.slots && rq.slot_count == q.slot_count &&
+                     same(rq.input_slice, q.input_slice) && same(rq.scratch_slice, in(at, rl.total_bytes)) &&
+                     same(rq.output_slice, in(e.routed_sum_bf16, 4096)) &&
+                     rq.trace_flags == (q.trace_flags & (kMoeTraceF32 | kMoeTraceTerms)) &&
+                     rq.gate_up_variant.decode == q.gate_up_variant.decode &&
+                     rq.gate_up_variant.stage_words == q.gate_up_variant.stage_words &&
+                     rq.down_variant.decode == q.down_variant.decode &&
+                     rq.down_variant.stage_words == q.down_variant.stage_words &&
+                     rp.dispatches == 2u * top_k + 2u && memcmp(&rp.layout, &rl, sizeof(rl)) == 0,
+                 "routed request");
+            for (uint32_t t = 0; t < kMaxRoutedExperts; ++t) {
+                const ProjectionView &gu = rp.gate_up[t];
+                const ProjectionView &dn = rp.down[t];
+                bool ok = rq.expert_ids[t] == q.expert_ids[t] && f32_bits(rq.weights[t]) == f32_bits(q.weights[t]);
+                if (t >= top_k) {
+                    ok = ok && unused(gu) && unused(dn) && f32_bits(rp.sum.weights[t]) == 0u;
+                    want(ok, "unused rank " + std::to_string(t));
+                    continue;
+                }
+                size_t index = q.slot_count;
+                for (size_t i = 0; i < q.slot_count; ++i) {
+                    if (q.slots[i].expert_id == q.expert_ids[t]) index = i;
+                }
+                if (index == q.slot_count) {
+                    want(false, "rank " + std::to_string(t) + " has no slot");
+                    continue;
+                }
+                const ReadyExpertSlot &slot = q.slots[index];
+                ok = ok && rp.slot_index[t] == index && f32_bits(rp.sum.weights[t]) == f32_bits(q.weights[t]);
+                ok = ok && gu.route_rank == t && gu.expert_id == q.expert_ids[t] &&
+                     gu.physical_slot == slot.physical_slot && gu.rows == 1024 && gu.k == 2048 &&
+                     gu.layout == slot.gate_up.layout && same(gu.weights, slot.gate_up.weights_slice) &&
+                     same(gu.input, q.input_slice) &&
+                     same(gu.output_bf16, in(at + rl.gate_up_bf16 + t * 2048ull, 2048)) &&
+                     same(gu.output_f32, in(at + rl.gate_up_f32 + t * 4096ull, 4096, f32)) &&
+                     gu.output_flags == proj_flags;
+                ok = ok && dn.route_rank == t && dn.expert_id == q.expert_ids[t] &&
+                     dn.physical_slot == slot.physical_slot && dn.rows == 2048 && dn.k == 512 &&
+                     dn.layout == slot.down.layout && same(dn.weights, slot.down.weights_slice) &&
+                     same(dn.input, in(at + rl.mid_bf16 + t * 1024ull, 1024)) &&
+                     same(dn.output_bf16, in(at + rl.down_bf16 + t * 4096ull, 4096)) &&
+                     same(dn.output_f32, in(at + rl.down_f32 + t * 8192ull, 8192, f32)) &&
+                     dn.output_flags == proj_flags;
+                want(ok, "rank " + std::to_string(t));
+                for (const BufferSlice *s : {&gu.output_bf16, &gu.output_f32, &dn.output_bf16, &dn.output_f32}) {
+                    writes.push_back(*s);
+                }
+            }
+            // One SwiGLU over all ranks: rank t's gate/up and mid are where its projections
+            // write and read, a stride apart.
+            want(rp.swiglu.inter == 512 && rp.swiglu.count == top_k &&
+                     same(rp.swiglu.gate_up_bf16, in(at + rl.gate_up_bf16, top_k * 2048ull)) &&
+                     rp.swiglu.gate_up_stride_elems == 1024 &&
+                     same(rp.swiglu.mid_bf16, in(at + rl.mid_bf16, top_k * 1024ull)) &&
+                     rp.swiglu.mid_stride_elems == 512 &&
+                     same(rp.swiglu.mid_f32, in(at + rl.mid_f32, top_k * 2048ull, f32)) &&
+                     same(rp.swiglu.silu_f32, in(at + rl.silu_f32, top_k * 2048ull, f32)) &&
+                     rp.swiglu.output_flags == swiglu_flags,
+                 "routed SwiGLU");
+            want(rp.sum.dim == 2048 && rp.sum.count == top_k &&
+                     same(rp.sum.inputs_bf16, in(at + rl.down_bf16, top_k * 4096ull)) &&
+                     rp.sum.input_stride_elems == 2048 && same(rp.sum.sum_bf16, in(e.routed_sum_bf16, 4096)) &&
+                     same(rp.sum.sum_f32, in(at + rl.sum_f32, 8192, f32)) &&
+                     same(rp.sum.terms_bf16, in(at + rl.terms_bf16, top_k * 4096ull, terms)) &&
+                     rp.sum.terms_stride_elems == (terms ? 2048u : 0u) &&
+                     rp.sum.output_flags == (kOutputBf16 | (f32 ? static_cast<uint32_t>(kOutputF32) : 0u) |
+                                             (terms ? static_cast<uint32_t>(kOutputTerms) : 0u)),
+                 "weighted sum");
+            for (const BufferSlice *s : {&rp.swiglu.mid_bf16, &rp.swiglu.mid_f32, &rp.swiglu.silu_f32,
+                                         &rp.sum.sum_bf16, &rp.sum.sum_f32, &rp.sum.terms_bf16}) {
+                writes.push_back(*s);
+            }
+        } else {
+            want(rp.dispatches == 0 && unused(rp.gate_up[0]) && unused(rp.down[0]) && rp.swiglu.inter == 0 &&
+                     rp.sum.dim == 0 && rp.sum.count == 0 && same(rq.scratch_slice, no_slice) &&
+                     same(rq.output_slice, no_slice) && rq.slots == nullptr && rq.slot_count == 0,
+                 "routed half left out");
+        }
+
+        const CombineView &cv = p.combine;
+        if (do_combine || do_gated) {
+            dispatches += 1u;
+            want(cv.dim == 2048 && same(cv.gate_bf16, in(e.shared_gate_bf16, 2)) &&
+                     same(cv.shared_bf16, in(e.shared_down_bf16, 4096)) &&
+                     same(cv.routed_bf16, in(e.routed_sum_bf16, 4096, do_combine)) &&
+                     same(cv.out_bf16, do_combine ? q.output_slice : no_slice) &&
+                     same(cv.gated_bf16, in(e.gated_bf16, 4096, gated)) && same(cv.sig_f32, in(e.sig_f32, 4, f32)) &&
+                     cv.output_flags == ((do_combine ? static_cast<uint32_t>(kOutputBf16) : 0u) |
+                                         (gated ? static_cast<uint32_t>(kOutputGated) : 0u) |
+                                         (f32 ? static_cast<uint32_t>(kOutputAuxF32) : 0u)),
+                 "combine");
+            // It reads s from the start of the gate row's output, the shared expert's down
+            // output and the routed sum.
+            if (do_shared) {
+                want(cv.gate_bf16.buffer_id == sp.gate_row.output_bf16.buffer_id &&
+                         cv.gate_bf16.offset_bytes == sp.gate_row.output_bf16.offset_bytes &&
+                         same(cv.shared_bf16, sp.down.output_bf16),
+                     "shared expert to combine");
+            }
+            if (do_routed && do_combine) want(same(cv.routed_bf16, rp.sum.sum_bf16), "routed sum to combine");
+            for (const BufferSlice *s : {&cv.out_bf16, &cv.gated_bf16, &cv.sig_f32}) writes.push_back(*s);
+        } else {
+            want(cv.dim == 0 && same(cv.gate_bf16, no_slice) && same(cv.shared_bf16, no_slice) &&
+                     same(cv.routed_bf16, no_slice) && same(cv.out_bf16, no_slice) &&
+                     same(cv.gated_bf16, no_slice) && same(cv.sig_f32, no_slice),
+                 "combine left out");
+        }
+        want(p.dispatches == dispatches, "dispatch count");
+
+        // No two outputs of the request share a byte, and each is in the scratch or is the output.
+        const auto end = [](const BufferSlice &s) { return s.offset_bytes + s.length_bytes; };
+        for (size_t i = 0; i < writes.size(); ++i) {
+            const BufferSlice &a = writes[i];
+            if (a.buffer_id == kInvalidBufferId) continue;
+            const bool placed = (do_combine && same(a, q.output_slice)) ||
+                                (a.buffer_id == q.scratch_slice.buffer_id &&
+                                 a.offset_bytes >= q.scratch_slice.offset_bytes && end(a) <= end(q.scratch_slice) &&
+                                 end(a) - q.scratch_slice.offset_bytes <= e.total_bytes);
+            want(placed && a.length_bytes != 0, "write " + std::to_string(i) + " is outside the scratch");
+            for (size_t j = 0; j < i; ++j) {
+                const BufferSlice &b = writes[j];
+                want(!(a.buffer_id == b.buffer_id && a.offset_bytes < end(b) && b.offset_bytes < end(a)),
+                     "writes " + std::to_string(j) + " and " + std::to_string(i) + " overlap");
+            }
+        }
+        return faults;
+    };
+
     MoeSublayerPlan plan;
     CHECK(plan_moe_sublayer(req, plan, err), "sublayer_plan_ok", err.format());
     CHECK(plan.dispatches == 23, "sublayer_plan_dispatches", "expected 4 + 18 + 1 dispatches");
+    CHECK(plan_faults(req, plan).empty(), "sublayer_plan_views", plan_faults(req, plan));
+    {
+        // Rank by rank in literal numbers: the expert, its index in `slots` and where the caller
+        // keeps it, its two matrices in buffer 600, its weight, and where its vectors go.
+        const size_t route_slot[8] = {2, 3, 0, 4, 7, 1, 9, 5};
+        const uint64_t routed_at = 65536ull + 7696ull;
+        for (uint32_t t = 0; t < 8; ++t) {
+            const ProjectionView &gu = plan.routed.gate_up[t];
+            const ProjectionView &dn = plan.routed.down[t];
+            const uint64_t slot_at = route_slot[t] * slot_bytes;
+            const bool ok =
+                plan.routed.slot_index[t] == route_slot[t] && gu.route_rank == t && dn.route_rank == t &&
+                gu.expert_id == routes[t] && dn.expert_id == routes[t] && gu.physical_slot == 40u + route_slot[t] &&
+                dn.physical_slot == 40u + route_slot[t] &&
+                same(gu.weights, BufferSlice{600, 1ull << 30, slot_at, 4194304}) &&
+                same(dn.weights, BufferSlice{600, 1ull << 30, slot_at + 4194304, 2097152}) &&
+                same(gu.input, BufferSlice{300, 8192, 4096, 4096}) &&
+                same(gu.output_bf16, BufferSlice{400, 1 << 20, routed_at + t * 2048ull, 2048}) &&
+                same(dn.input, BufferSlice{400, 1 << 20, routed_at + 16384ull + t * 1024ull, 1024}) &&
+                same(dn.output_bf16, BufferSlice{400, 1 << 20, routed_at + 24576ull + t * 4096ull, 4096}) &&
+                f32_bits(plan.routed.sum.weights[t]) == f32_bits(route_weights[t]);
+            CHECK(ok, "sublayer_plan_rank",
+                  "rank " + std::to_string(t) + ": expert " + std::to_string(gu.expert_id) + " in slot " +
+                      std::to_string(gu.physical_slot) + ", weight bits " +
+                      std::to_string(f32_bits(plan.routed.sum.weights[t])) + ", gate/up output at " +
+                      std::to_string(gu.output_bf16.offset_bytes));
+        }
+        CHECK(same(plan.routed.swiglu.gate_up_bf16, BufferSlice{400, 1 << 20, routed_at, 16384}) &&
+                  same(plan.routed.swiglu.mid_bf16, BufferSlice{400, 1 << 20, routed_at + 16384, 8192}) &&
+                  same(plan.routed.sum.inputs_bf16, BufferSlice{400, 1 << 20, routed_at + 24576, 32768}) &&
+                  same(plan.routed.sum.sum_bf16, BufferSlice{400, 1 << 20, 65536 + 65040, 4096}) &&
+                  plan.routed.sum.count == 8 && plan.routed.swiglu.count == 8,
+              "sublayer_plan_routed_spans", "the SwiGLU and the sum do not span the eight ranks' vectors");
+        // The shared expert's chain and the combine the same way: each consumer names the
+        // buffer, offset and length its producer wrote.
+        const SharedExpertPlan &sh = plan.shared;
+        const BufferSlice gate_up_out{400, 1 << 20, 65536 + 512, 2048};
+        const BufferSlice mid{400, 1 << 20, 65536 + 2560, 1024};
+        const BufferSlice down_out{400, 1 << 20, 65536 + 3584, 4096};
+        CHECK(same(sh.gate_up.weights, BufferSlice{700, res_bytes, 1048576, 4194304}) &&
+                  same(sh.gate_up.input, BufferSlice{300, 8192, 4096, 4096}) &&
+                  same(sh.gate_up.output_bf16, gate_up_out) && same(sh.swiglu.gate_up_bf16, gate_up_out) &&
+                  same(sh.swiglu.mid_bf16, mid) && same(sh.down.input, mid) &&
+                  same(sh.down.weights, BufferSlice{700, res_bytes, 5242880, 2097152}) &&
+                  same(sh.down.output_bf16, down_out) &&
+                  same(sh.gate_row.weights, BufferSlice{700, res_bytes, 7340032, 16384}) &&
+                  same(sh.gate_row.input, BufferSlice{300, 8192, 4096, 4096}) &&
+                  same(sh.gate_row.output_bf16, BufferSlice{400, 1 << 20, 65536 + 7680, 8}),
+              "sublayer_plan_shared_slices", "the shared expert's dispatches are not chained through the scratch");
+        CHECK(same(plan.combine.gate_bf16, BufferSlice{400, 1 << 20, 65536 + 7680, 2}) &&
+                  same(plan.combine.shared_bf16, down_out) &&
+                  same(plan.combine.routed_bf16, BufferSlice{400, 1 << 20, 65536 + 65040, 4096}) &&
+                  same(plan.combine.out_bf16, BufferSlice{500, 8192, 64, 4096}) &&
+                  same(plan.combine.gated_bf16, no_slice) && same(plan.combine.sig_f32, no_slice),
+              "sublayer_plan_combine_slices", "the combine does not read the gate, the shared output and the sum");
+    }
     const SharedExpertPlan &sp = plan.shared;
     CHECK(sp.gate_up.rows == 1024 && sp.gate_up.k == 2048 && sp.gate_up.weights.offset_bytes == 1048576 &&
               sp.gate_up.input.offset_bytes == 4096 && sp.gate_up.output_bf16.offset_bytes == 65536 + 512 &&
@@ -1980,21 +2402,39 @@ void test_sublayer_plan() {
               plan.combine.out_bf16.offset_bytes == 64 && plan.combine.output_flags == kOutputBf16,
           "sublayer_plan_combine", "combine view");
 
-    // The parts on their own.
-    MoeSublayerRequest part = req;
+    // The parts on their own. The shared expert's request carries nothing of the routed half:
+    // no routes (all eight ids are 0, which a routed request refuses), no slots, no output.
+    MoeSublayerRequest part;
+    part.shape = shape;
     part.parts = kMoePartShared;
-    part.output_slice = BufferSlice{};
+    part.shared = &shared;
+    part.input_slice = input;
+    part.scratch_slice = scratch;
     CHECK(plan_moe_sublayer(part, plan, err) && plan.dispatches == 4 && plan.routed.dispatches == 0 &&
               plan.combine.dim == 0,
           "sublayer_plan_shared_only", err.format());
+    CHECK(plan_faults(part, plan).empty(), "sublayer_plan_shared_only_views", plan_faults(part, plan));
+    part = req;
+    part.output_slice = BufferSlice{};
     part.parts = kMoePartRouted;
     part.shared = nullptr;
     CHECK(plan_moe_sublayer(part, plan, err) && plan.dispatches == 18 && plan.shared.gate_up.rows == 0,
           "sublayer_plan_routed_only", err.format());
+    CHECK(plan_faults(part, plan).empty(), "sublayer_plan_routed_only_views", plan_faults(part, plan));
     part = req;
     part.parts = kMoePartRouted | kMoePartCombine;
     part.shared = nullptr;
     CHECK(plan_moe_sublayer(part, plan, err) && plan.dispatches == 19, "sublayer_plan_routed_combine", err.format());
+    CHECK(plan_faults(part, plan).empty(), "sublayer_plan_routed_combine_views", plan_faults(part, plan));
+    // The combine reads the gate value and the shared expert's output an earlier submission
+    // left in the scratch, and the routed sum this one writes.
+    CHECK(plan.combine.dim == 2048 && same(plan.combine.gate_bf16, BufferSlice{400, 1 << 20, 65536 + 7680, 2}) &&
+              same(plan.combine.shared_bf16, BufferSlice{400, 1 << 20, 65536 + 3584, 4096}) &&
+              same(plan.combine.routed_bf16, BufferSlice{400, 1 << 20, 65536 + 65040, 4096}) &&
+              same(plan.combine.routed_bf16, plan.routed.sum.sum_bf16) &&
+              same(plan.combine.out_bf16, BufferSlice{500, 8192, 64, 4096}) &&
+              plan.combine.output_flags == kOutputBf16 && plan.shared.gate_row.rows == 0,
+          "sublayer_plan_routed_combine_inputs", "the combine of a routed-plus-combine request reads other slices");
     part = req;
     part.parts = kMoePartShared | kMoePartGated;
     part.trace_flags = kMoeTraceGated;
@@ -2003,6 +2443,12 @@ void test_sublayer_plan() {
     CHECK(plan_moe_sublayer(part, plan, err) && plan.dispatches == 5 && plan.combine.output_flags == kOutputGated &&
               plan.combine.gated_bf16.offset_bytes == 65536 + 69136,
           "sublayer_plan_gated", err.format());
+    CHECK(plan_faults(part, plan).empty(), "sublayer_plan_gated_views", plan_faults(part, plan));
+    CHECK(same(plan.combine.gate_bf16, BufferSlice{400, 1 << 20, 65536 + 7680, 2}) &&
+              same(plan.combine.shared_bf16, BufferSlice{400, 1 << 20, 65536 + 3584, 4096}) &&
+              same(plan.combine.gated_bf16, BufferSlice{400, 1 << 20, 65536 + 69136, 4096}) &&
+              same(plan.combine.routed_bf16, no_slice) && same(plan.combine.out_bf16, no_slice),
+          "sublayer_plan_gated_slices", "the gated part names a routed input or an output it does not have");
     // Trace: every dispatch gets its FP32 outputs.
     part = req;
     part.trace_flags = kMoeTraceF32 | kMoeTraceTerms | kMoeTraceGated;
@@ -2013,12 +2459,80 @@ void test_sublayer_plan() {
               plan.routed.sum.output_flags == (kOutputBf16 | kOutputF32 | kOutputTerms) &&
               plan.combine.output_flags == (kOutputBf16 | kOutputGated | kOutputAuxF32),
           "sublayer_plan_traced", err.format());
+    {
+        // Where each trace output of the full trace goes, in literal offsets of the 262,704-byte
+        // scratch (the routed experts' 229,376 bytes start at 7696).
+        const auto at = [](uint64_t rel, uint64_t length) { return BufferSlice{400, 1 << 20, 65536 + rel, length}; };
+        const SharedExpertPlan &sh = plan.shared;
+        const RoutedExpertsPlan &rp = plan.routed;
+        CHECK(same(sh.gate_up.output_f32, at(242192, 4096)) && same(sh.swiglu.silu_f32, at(246288, 2048)) &&
+                  same(sh.swiglu.mid_f32, at(248336, 2048)) && same(sh.down.output_f32, at(250384, 8192)) &&
+                  same(sh.gate_row.output_f32, at(258576, 16)) && sh.down.output_flags == (kOutputBf16 | kOutputF32) &&
+                  sh.gate_row.output_flags == (kOutputBf16 | kOutputF32),
+              "sublayer_plan_traced_shared", "the shared expert's FP32 outputs");
+        bool ranks = true;
+        for (uint32_t t = 0; t < 8; ++t) {
+            ranks = ranks && same(rp.gate_up[t].output_f32, at(7696 + 57344 + t * 4096ull, 4096)) &&
+                    same(rp.down[t].output_f32, at(7696 + 122880 + t * 8192ull, 8192)) &&
+                    rp.gate_up[t].output_flags == (kOutputBf16 | kOutputF32) &&
+                    rp.down[t].output_flags == (kOutputBf16 | kOutputF32);
+        }
+        CHECK(ranks && same(rp.swiglu.silu_f32, at(7696 + 90112, 16384)) &&
+                  same(rp.swiglu.mid_f32, at(7696 + 106496, 16384)) &&
+                  rp.swiglu.output_flags == (kOutputBf16 | kOutputF32 | kOutputAuxF32) &&
+                  same(rp.sum.sum_f32, at(7696 + 188416, 8192)) && same(rp.sum.terms_bf16, at(7696 + 196608, 32768)) &&
+                  rp.sum.terms_stride_elems == 2048 && same(rp.sum.sum_bf16, at(237072, 4096)),
+              "sublayer_plan_traced_routed", "the routed experts' trace outputs");
+        CHECK(same(plan.combine.routed_bf16, at(237072, 4096)) && same(plan.combine.sig_f32, at(258592, 4)) &&
+                  same(plan.combine.gated_bf16, at(258608, 4096)) &&
+                  same(plan.combine.out_bf16, BufferSlice{500, 8192, 64, 4096}),
+              "sublayer_plan_traced_combine", "the combine's trace outputs");
+    }
+    {
+        // Each trace mask on its own and with the others, for the full request and for every
+        // staged one: the scratch size of the mask to the byte, every view of the plan, and a
+        // scratch one unit of alignment short refused.
+        const uint64_t scratch_bytes[8] = {69136, 225840, 101904, 258608, 73232, 229936, 106000, 262704};
+        const uint32_t staged[] = {kMoePartsAll, kMoePartShared, kMoePartRouted, kMoePartCombine,
+                                   kMoePartShared | kMoePartRouted, kMoePartRouted | kMoePartCombine,
+                                   kMoePartShared | kMoePartCombine};
+        const uint32_t staged_gated[] = {kMoePartGated, kMoePartShared | kMoePartGated, kMoePartsAll | kMoePartGated};
+        for (uint32_t trace = 0; trace < 8u; ++trace) {
+            std::vector<uint32_t> part_sets(std::begin(staged), std::end(staged));
+            if ((trace & kMoeTraceGated) != 0) {
+                part_sets.insert(part_sets.end(), std::begin(staged_gated), std::end(staged_gated));
+            }
+            for (const uint32_t parts : part_sets) {
+                const std::string name =
+                    "sublayer_plan_trace_" + std::to_string(trace) + "_parts_" + std::to_string(parts);
+                part = req;
+                part.parts = parts;
+                part.trace_flags = trace;
+                part.scratch_slice.length_bytes = scratch_bytes[trace];
+                const bool ok = plan_moe_sublayer(part, plan, err);
+                CHECK(ok && plan.layout.total_bytes == scratch_bytes[trace], name.c_str(),
+                      ok ? "scratch size " + std::to_string(plan.layout.total_bytes) : err.format());
+                if (ok) CHECK(plan_faults(part, plan).empty(), name.c_str(), plan_faults(part, plan));
+                part.scratch_slice.length_bytes = scratch_bytes[trace] - 16;
+                CHECK(!plan_moe_sublayer(part, plan, err) && err.field == "scratch", name.c_str(),
+                      "a scratch 16 bytes short was accepted");
+            }
+        }
+    }
 
-    const auto refused = [&](const char *name, const MoeSublayerRequest &r, const char *field) {
+    // `says` is a part of the message, for refusals that share a field.
+    const auto refused = [&](const char *name, const MoeSublayerRequest &r, const char *field,
+                             const char *says = "") {
         MoeSublayerPlan p;
         ComputeError e;
         const bool ok = plan_moe_sublayer(r, p, e);
-        CHECK(!ok && e.field == field, name, ok ? std::string("request was accepted") : e.format());
+        CHECK(!ok && e.field == field && e.message.find(says) != std::string::npos, name,
+              ok ? std::string("request was accepted") : e.format());
+    };
+    const auto accepted = [&](const char *name, const MoeSublayerRequest &r) {
+        MoeSublayerPlan p;
+        ComputeError e;
+        CHECK(plan_moe_sublayer(r, p, e), name, e.format());
     };
     MoeSublayerRequest r = req;
     r.parts = 0;
@@ -2026,6 +2540,17 @@ void test_sublayer_plan() {
     r = req;
     r.parts = 16u;
     refused("sublayer_reject_unknown_part", r, "parts");
+    // An unknown bit beside every known part: dropping it would leave a request that plans, so
+    // only an explicit refusal of the bit gets here.
+    for (const uint32_t unknown : {16u, 1u << 31}) {
+        r = req;
+        r.parts = kMoePartsAll | unknown;
+        refused("sublayer_reject_unknown_part_beside_known", r, "parts");
+        r.parts = kMoePartsAll | kMoePartGated | unknown;
+        r.trace_flags = kMoeTraceGated;
+        r.scratch_slice.length_bytes = 69136 + 4096;
+        refused("sublayer_reject_unknown_part_beside_all", r, "parts");
+    }
     // Beside the combine, the gated part is the combine's own gated output: one dispatch.
     r = req;
     r.parts = kMoePartsAll | kMoePartGated;
@@ -2055,6 +2580,40 @@ void test_sublayer_plan() {
         ComputeError e;
         plan_moe_sublayer(r, p, e);
         CHECK(e.message.find("shared gate row") != std::string::npos, "sublayer_reject_names_dispatch", e.format());
+    }
+    {
+        // Each of the three matrices on its own, in the full request and in the shared expert's
+        // staged one: every other layout, then a slice one word short, then one that ends a word
+        // past its buffer. The refusal names the matrix.
+        const struct {
+            ReadyProjection ReadySharedExpert::*matrix;
+            const char *layout_says;
+            const char *view_says;
+        } matrices[] = {{&ReadySharedExpert::gate_up, "gate/up weights", "shared gate_up: "},
+                        {&ReadySharedExpert::down, "down weights", "shared down: "},
+                        {&ReadySharedExpert::gate_row, "gate row", "shared gate row: "}};
+        for (const auto &m : matrices) {
+            for (const uint32_t parts : {static_cast<uint32_t>(kMoePartsAll), static_cast<uint32_t>(kMoePartShared)}) {
+                ReadySharedExpert bad;
+                r = req;
+                r.parts = parts;
+                r.shared = &bad;
+                for (const WeightLayout layout : {WeightLayout::kF11K, WeightLayout::kF11W, WeightLayout::kF11KTail}) {
+                    bad = shared;
+                    (bad.*m.matrix).layout = layout;
+                    refused("sublayer_reject_shared_matrix_layout", r, "shared", m.layout_says);
+                }
+                bad = shared;
+                (bad.*m.matrix).weights_slice.length_bytes -= 2;
+                refused("sublayer_reject_shared_matrix_short", r, "weights", m.view_says);
+                bad = shared;
+                (bad.*m.matrix).weights_slice.buffer_bytes =
+                    (bad.*m.matrix).weights_slice.offset_bytes + (bad.*m.matrix).weights_slice.length_bytes - 2;
+                refused("sublayer_reject_shared_matrix_bounds", r, "weights", m.view_says);
+                bad = shared;
+                accepted("sublayer_accept_shared_matrices", r);
+            }
+        }
     }
     r = req;
     r.expert_ids[0] = 5;  // a valid expert that is not loaded
@@ -2089,6 +2648,94 @@ void test_sublayer_plan() {
     r = req;
     r.output_slice = BufferSlice{600, 1ull << 30, 8 * slot_bytes + 128, 4096};  // expert 42's slot, unselected
     refused("sublayer_reject_output_in_unselected_slot", r, "overlap");
+    {
+        // Those refusals are about bytes, not about buffers: in the same buffer, a range that only
+        // touches the protected one is taken, and one that reaches a single word (for the
+        // scratch, one unit of alignment) into it is not.
+        const uint64_t slots_end = 10 * slot_bytes;  // the end of expert 254's slot, the tenth
+        r = req;
+        r.output_slice = BufferSlice{600, 1ull << 30, slots_end, 4096};
+        accepted("sublayer_accept_output_after_slots", r);
+        r.output_slice.offset_bytes = slots_end - 2;
+        refused("sublayer_reject_output_on_last_slot_word", r, "overlap", "expert 254");
+        r = req;
+        r.scratch_slice = BufferSlice{600, 1ull << 30, slots_end, 69136};
+        accepted("sublayer_accept_scratch_after_slots", r);
+        r.scratch_slice.offset_bytes = slots_end - 16;
+        refused("sublayer_reject_scratch_on_last_slot_bytes", r, "overlap", "expert 254");
+        r = req;
+        r.parts = kMoePartShared;
+        r.output_slice = BufferSlice{};
+        r.scratch_slice = BufferSlice{600, 1ull << 30, slots_end, 69136};
+        accepted("sublayer_shared_only_scratch_after_slots", r);
+        r.scratch_slice.offset_bytes = slots_end - 16;
+        refused("sublayer_shared_only_scratch_on_last_slot_bytes", r, "overlap", "expert 254");
+
+        // The input, in buffer 300 from 4096 to its end.
+        r = req;
+        r.output_slice = BufferSlice{300, 8192, 0, 4096};
+        accepted("sublayer_accept_output_before_input", r);
+        r.output_slice.offset_bytes = 2;
+        refused("sublayer_reject_output_on_first_input_word", r, "overlap");
+        // The scratch, 69,136 bytes of buffer 400 from 65536.
+        r = req;
+        r.output_slice = BufferSlice{400, 1 << 20, 65536 - 4096, 4096};
+        accepted("sublayer_accept_output_before_scratch", r);
+        r.output_slice.offset_bytes += 2;
+        refused("sublayer_reject_output_on_first_scratch_word", r, "overlap");
+        r.output_slice.offset_bytes = 65536 + 69136;
+        accepted("sublayer_accept_output_after_scratch", r);
+        r.output_slice.offset_bytes -= 2;
+        refused("sublayer_reject_output_on_last_scratch_word", r, "overlap");
+        r = req;
+        r.input_slice = BufferSlice{400, 1 << 20, 65536 + 69136, 4096};
+        accepted("sublayer_accept_input_after_scratch", r);
+        r.input_slice.offset_bytes -= 16;
+        refused("sublayer_reject_input_on_last_scratch_bytes", r, "overlap");
+        r.input_slice.offset_bytes = 65536 - 4096;
+        accepted("sublayer_accept_input_before_scratch", r);
+        // The shared expert's weights end with the gate row, 16,384 bytes of buffer 700 from 7340032.
+        r = req;
+        r.output_slice = BufferSlice{700, res_bytes, 7340032 + 16384, 4096};
+        accepted("sublayer_accept_output_after_shared", r);
+        r.output_slice.offset_bytes -= 2;
+        refused("sublayer_reject_output_on_last_shared_word", r, "overlap", "shared expert");
+
+        // A slot that is not routed, moved away from the others: the range it left is free, the
+        // one it has now is protected to its first and last word.
+        std::vector<ReadyExpertSlot> moved = slots;
+        moved[8].gate_up.weights_slice.offset_bytes = 20 * slot_bytes;
+        moved[8].down.weights_slice.offset_bytes = 20 * slot_bytes + 1024ull * 2048ull * 2ull;
+        r = req;
+        r.slots = moved.data();
+        r.slot_count = moved.size();
+        r.output_slice = BufferSlice{600, 1ull << 30, 8 * slot_bytes + 128, 4096};
+        accepted("sublayer_accept_output_where_slot_was", r);
+        r.output_slice.offset_bytes = 20 * slot_bytes - 4096;
+        accepted("sublayer_accept_output_before_unselected_slot", r);
+        r.output_slice.offset_bytes += 2;
+        refused("sublayer_reject_output_on_first_unselected_word", r, "overlap", "expert 42");
+        r.output_slice.offset_bytes = 21 * slot_bytes;
+        accepted("sublayer_accept_output_after_unselected_slot", r);
+        r.output_slice.offset_bytes -= 2;
+        refused("sublayer_reject_output_on_last_unselected_word", r, "overlap", "expert 42");
+        r.parts = kMoePartShared;
+        r.output_slice = BufferSlice{};
+        r.scratch_slice = BufferSlice{600, 1ull << 30, 8 * slot_bytes + 4096, 69136};
+        accepted("sublayer_shared_only_scratch_where_slot_was", r);
+        r.scratch_slice.offset_bytes = 21 * slot_bytes;
+        accepted("sublayer_shared_only_scratch_after_unselected_slot", r);
+        r.scratch_slice.offset_bytes -= 16;
+        refused("sublayer_shared_only_scratch_on_last_unselected_bytes", r, "overlap", "expert 42");
+        r = req;
+    }
+    // The input's two faults one at a time, as for the router.
+    r = req;
+    r.input_slice.offset_bytes = 4088;
+    refused("sublayer_reject_input_align", r, "input", "not aligned");
+    r = req;
+    r.input_slice.offset_bytes = 4112;
+    refused("sublayer_reject_input_bounds", r, "input", "exceeds buffer size");
     // Staged non-routed requests omit slots cleanly or check/protect any passed resident slots.
     r = req;
     r.parts = kMoePartShared;
@@ -2122,6 +2769,14 @@ void test_sublayer_plan() {
         r.slot_count = f11_exc_slots.size();
         r.output_slice = BufferSlice{650, 1ull << 20, 8192, 4096};
         refused("sublayer_reject_output_in_unselected_exc", r, "overlap");
+        // The exception bytes are 65,536 from 4096: touching them on either side is taken.
+        r.output_slice.offset_bytes = 0;
+        accepted("sublayer_accept_output_before_unselected_exc", r);
+        r.output_slice.offset_bytes = 4096 + 65536;
+        accepted("sublayer_accept_output_after_unselected_exc", r);
+        r.output_slice.offset_bytes -= 2;
+        refused("sublayer_reject_output_on_last_unselected_exc_word", r, "overlap", "expert 42");
+        r = req;
     }
     r = req;
     r.input_slice = BufferSlice{400, 1 << 20, 65536 + 65040, 4096};
@@ -2134,35 +2789,97 @@ void test_sublayer_plan() {
     RouteSelection sel;
     sel.top_k = 8;
     for (uint32_t t = 0; t < 8; ++t) {
+        // At every rank another expert and another weight than the request has, the weights in
+        // no order.
         sel.expert_ids[t] = slot_ids[t];
-        sel.weights[t] = 0.0625f * static_cast<float>(t + 1);
+        sel.weights[t] = route_weights[7 - t];
     }
+    // All eight entries of two sets of routes, the weights bit for bit.
+    const auto routes_equal = [](const uint32_t *ids, const float *weights, const uint32_t *want_ids,
+                                 const float *want_weights) {
+        for (uint32_t t = 0; t < kMaxRoutedExperts; ++t) {
+            if (ids[t] != want_ids[t] || f32_bits(weights[t]) != f32_bits(want_weights[t])) return false;
+        }
+        return true;
+    };
+    // Everything of a request but its routes.
+    const auto same_request = [&](const MoeSublayerRequest &a, const MoeSublayerRequest &b) {
+        return a.shape.routed.hidden == b.shape.routed.hidden && a.shape.routed.inter == b.shape.routed.inter &&
+               a.shape.routed.num_experts == b.shape.routed.num_experts &&
+               a.shape.routed.top_k == b.shape.routed.top_k && a.shape.shared_inter == b.shape.shared_inter &&
+               a.parts == b.parts && a.slots == b.slots && a.slot_count == b.slot_count &&
+               a.gate_up_variant.decode == b.gate_up_variant.decode &&
+               a.gate_up_variant.stage_words == b.gate_up_variant.stage_words &&
+               a.down_variant.decode == b.down_variant.decode &&
+               a.down_variant.stage_words == b.down_variant.stage_words && a.shared == b.shared &&
+               a.input == b.input && same(a.input_slice, b.input_slice) && a.scratch == b.scratch &&
+               same(a.scratch_slice, b.scratch_slice) && a.output == b.output &&
+               same(a.output_slice, b.output_slice) && a.trace_flags == b.trace_flags;
+    };
+    // The routes a plan encodes against the selection its request was given: every rank the
+    // selection has, and nothing in the ranks it does not have.
+    const auto plan_routes = [&](const MoeSublayerPlan &p, const RouteSelection &s) {
+        bool ok = p.routed.sum.count == s.top_k && p.routed.swiglu.count == s.top_k &&
+                  p.routed.dispatches == 2u * s.top_k + 2u;
+        for (uint32_t t = 0; t < kMaxRoutedExperts; ++t) {
+            const ProjectionView &gu = p.routed.gate_up[t];
+            const ProjectionView &dn = p.routed.down[t];
+            if (t < s.top_k) {
+                ok = ok && gu.route_rank == t && dn.route_rank == t && gu.expert_id == s.expert_ids[t] &&
+                     dn.expert_id == s.expert_ids[t] &&
+                     f32_bits(p.routed.sum.weights[t]) == f32_bits(s.weights[t]) &&
+                     p.routed_request.expert_ids[t] == s.expert_ids[t] &&
+                     f32_bits(p.routed_request.weights[t]) == f32_bits(s.weights[t]);
+            } else {
+                ok = ok && gu.rows == 0 && dn.rows == 0 && f32_bits(p.routed.sum.weights[t]) == 0u;
+            }
+        }
+        return ok;
+    };
     r = req;
     CHECK(set_routes(r, sel, err) && plan_moe_sublayer(r, plan, err) && plan.routed.gate_up[4].expert_id == 0 &&
-              plan.routed.sum.weights[7] == 0.5f,
+              plan.routed.sum.weights[7] == 0.1875f,
           "sublayer_set_routes", err.format());
+    CHECK(routes_equal(r.expert_ids, r.weights, sel.expert_ids, sel.weights) && same_request(r, req),
+          "sublayer_set_routes_request", "the request does not hold the selection's eight routes and nothing else new");
+    CHECK(plan_routes(plan, sel) && plan.dispatches == 23 && plan_faults(r, plan).empty(),
+          "sublayer_set_routes_planned", "the plan does not route the selection: " + plan_faults(r, plan));
     {
         // A selection made for another top_k is refused whole. Taking it would drop its last
         // route with the weights still normalized over all of them, or, the other way round,
-        // route expert 0 with weight 0 from the selection's unused entry.
-        const auto unchanged = [&](const MoeSublayerRequest &a) {
-            return memcmp(a.expert_ids, req.expert_ids, sizeof(req.expert_ids)) == 0 &&
-                   memcmp(a.weights, req.weights, sizeof(req.weights)) == 0;
+        // route expert 0 with weight 0 from the selection's unused entry. The request stays as
+        // it was: its routes, its shape with the top_k it had, and everything else.
+        const auto unchanged = [&](const MoeSublayerRequest &a, const MoeSublayerRequest &before) {
+            return routes_equal(a.expert_ids, a.weights, before.expert_ids, before.weights) &&
+                   same_request(a, before);
         };
         r = req;
         r.shape.routed.top_k = 7;
-        CHECK(!set_routes(r, sel, err) && err.field == "top_k" && unchanged(r), "sublayer_set_routes_8_into_7",
-              err.format());
+        const MoeSublayerRequest before_seven = r;
+        CHECK(!set_routes(r, sel, err) && err.field == "top_k" && unchanged(r, before_seven) &&
+                  r.shape.routed.top_k == 7 && err.message.find("has 8 routes") != std::string::npos &&
+                  err.message.find("takes 7") != std::string::npos,
+              "sublayer_set_routes_8_into_7", err.format());
         RouteSelection seven = sel;
         seven.top_k = 7;
         seven.expert_ids[7] = 0;
         seven.weights[7] = 0.0f;
         r = req;
-        CHECK(!set_routes(r, seven, err) && err.field == "top_k" && unchanged(r), "sublayer_set_routes_7_into_8",
-              err.format());
+        CHECK(!set_routes(r, seven, err) && err.field == "top_k" && unchanged(r, req) && r.shape.routed.top_k == 8 &&
+                  err.message.find("has 7 routes") != std::string::npos &&
+                  err.message.find("takes 8") != std::string::npos,
+              "sublayer_set_routes_7_into_8", err.format());
         r.shape.routed.top_k = 7;
         CHECK(set_routes(r, seven, err) && plan_moe_sublayer(r, plan, err) && plan.routed.sum.count == 7,
               "sublayer_set_routes_7_into_7", err.format());
+        // Seven routes: the eighth entry of the request is the selection's unused one (expert 0
+        // again, which eight routes would refuse as a duplicate), and the plan has seven ranks
+        // on a scratch one rank smaller.
+        CHECK(routes_equal(r.expert_ids, r.weights, seven.expert_ids, seven.weights) && same_request(r, before_seven),
+              "sublayer_set_routes_7_request", "the request does not hold the seven routes and nothing else new");
+        CHECK(plan_routes(plan, seven) && plan.dispatches == 21 && plan.layout.total_bytes == 61968ull &&
+                  plan_faults(r, plan).empty(),
+              "sublayer_set_routes_7_planned", "the plan does not route the selection: " + plan_faults(r, plan));
     }
 }
 
