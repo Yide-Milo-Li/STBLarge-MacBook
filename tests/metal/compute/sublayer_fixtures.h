@@ -308,6 +308,9 @@ struct SublayerReference {
     // sigmoid is compared with sig_f32 as well: first_image_difference refuses to compare them
     // without it.
     bool sig_anchored = false;
+    // The FP32 bits of that sigmoid, 0 when not anchored: a comparison takes the reference only
+    // against a run that traced this very sigmoid.
+    uint32_t sig_anchor_bits = 0;
     std::vector<uint16_t> gated_bf16;
     std::vector<uint16_t> out_bf16;
 };
@@ -373,6 +376,7 @@ inline bool moe_sublayer_ref(const stbl::models::qwen4_moe::metal::MoeSublayerSh
     moe_combine_ref(out.gate_bf16, out.shared_down_bf16.data(), out.routed.routed_bf16.data(), hidden,
                     out.out_bf16.data(), out.gated_bf16.data(), &out.sig_f32, sig_anchor);
     out.sig_anchored = sig_anchor != nullptr;
+    out.sig_anchor_bits = sig_anchor ? f32_bits(*sig_anchor) : 0u;
     return true;
 }
 

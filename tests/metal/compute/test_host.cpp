@@ -4703,14 +4703,33 @@ void test_host_comparison_of_exp_stages() {
                       "host_compare_nonfinite_silu", words[w].where + " " + where);
             }
         }
+        // A device that traced a nonfinite sigmoid, compared as a device test compares it: with
+        // the reference anchored at what it traced.
         for (const uint32_t bits : {0x7f800000u, 0xff800000u, 0x7fc00000u, 0xffc00001u}) {
-            fixtures::SublayerImage img = device;
-            memcpy(img.scratch.data() + l.sig_f32, &bits, 4);
+            const float traced = f32_from_bits(bits);
+            fixtures::SublayerReference traced_ref;
+            if (!fixtures::moe_sublayer_ref(shape, router, shared, experts, x.data(), nullptr, traced_ref, &traced)) {
+                fail("host_compare_nonfinite_sig", "reference failed");
+                continue;
+            }
+            const fixtures::SublayerImage img = device_run(traced_ref, traced);
             ExpStageDistance dist;
             std::string where;
-            CHECK(first_image_difference(want, img, {}, {}, where, &dist) && starts_with(where, "sig_f32 element 0:") &&
-                      dist.sig_ulp > kExpMaxUlp,
+            CHECK(first_image_difference(reference_image(img, traced_ref), img, {}, {}, where, &dist) &&
+                      starts_with(where, "sig_f32 element 0:") && dist.sig_ulp > kExpMaxUlp,
                   "host_compare_nonfinite_sig", where);
+        }
+        // A reference is for the run that traced its anchor. The one anchored at the value across
+        // the boundary, against a run that traced the host's own sigmoid, would pass on that run's
+        // gated vector and output if it were taken: it is refused, by distance and bit for bit.
+        const fixtures::SublayerImage host_sig_run = device_run(at_host, near.sig);
+        for (const bool by_distance : {true, false}) {
+            ExpStageDistance dist;
+            std::string where;
+            CHECK(first_image_difference(want, host_sig_run, {}, {}, where, by_distance ? &dist : nullptr) &&
+                      where.find("anchored at the sigmoid") != std::string::npos &&
+                      where.find("the actual run traced") != std::string::npos,
+                  "host_compare_anchor_of_another_run", where);
         }
     }
 
@@ -6302,6 +6321,14 @@ void test_sublayer_fixtures_and_compare() {
               "anchor_wrong_sigmoid", where);
         CHECK(first_image_difference(wrong_want, wrong_device, {"sig_f32"}, {}, where = "", &d) && contains(where, "anchored"),
               "anchor_wrong_sigmoid_skipped", where);
+        // The rule holds whichever side the anchored image is on: swapped, and with only the
+        // output compared bit for bit, the pair is refused the same way.
+        CHECK(first_image_difference(wrong_device, wrong_want, {}, {"out"}, where = "") &&
+                  contains(where, "the actual run is anchored") && contains(where, "sig_f32"),
+              "anchor_on_the_actual_side", where);
+        CHECK(first_image_difference(wrong_device, wrong_want, {}, {"sig_f32", "out"}, where = "") &&
+                  starts_with(where, "sig_f32 element 0:"),
+              "anchor_on_the_actual_side_with_sig", where);
 
         // A run without the FP32 trace has no sigmoid to anchor at.
         CHECK(std::isnan(fixtures::traced_sig_f32(plain)) && f32_bits(fixtures::traced_sig_f32(flush_device)) == 0u &&
@@ -6319,36 +6346,47 @@ void test_sublayer_fixtures_and_compare() {
             where = "no difference";
             return first_image_difference(want, got, {}, {}, where, &d);
         };
+        // `distance` is the one each case must record, written out here rather than measured
+        // with the rule under test.
         struct Words {
             const char *name;
             uint64_t offset;
             uint32_t host, device;
             bool differs;
             const char *where;
+            uint32_t distance;
         };
-        const char *not_sig = "is not a sigmoid, a finite value in [0, 1]";
-        const char *not_silu = "is not a finite SiLU value";
+        const uint32_t kFar = UINT32_MAX;
         const Words cases[] = {
             // A sigmoid's range holds whatever the distance: one ULP above 1.0, -0.0 beside a
-            // flushed +0.0, and nonfinite words, also where the host's word is the same.
-            {"sig_one", sig_at, 0x3f800000u, 0x3f800000u, false, ""},
-            {"sig_zero", sig_at, 0x00000000u, 0x00000000u, false, ""},
-            {"sig_one_ulp_below_one", sig_at, 0x3f800000u, 0x3f7fffffu, false, ""},
-            {"sig_above_one", sig_at, 0x3f800000u, 0x3f800001u, true, not_sig},
-            {"sig_negative_zero", sig_at, 0x00000000u, 0x80000000u, true, not_sig},
-            {"sig_negative_subnormal", sig_at, 0x00000001u, 0x80000001u, true, not_sig},
-            {"sig_infinity", sig_at, 0x7f7fffffu, 0x7f800000u, true, not_sig},
-            {"sig_nan_both", sig_at, 0x7fc00000u, 0x7fc00000u, true, not_sig},
-            {"sig_two_both", sig_at, 0x40000000u, 0x40000000u, true, not_sig},
+            // flushed +0.0, and nonfinite words, also where the host's word is the same. A word
+            // out of range on the host's side is the reference's fault, and named as that.
+            {"sig_one", sig_at, 0x3f800000u, 0x3f800000u, false, "", 0},
+            {"sig_zero", sig_at, 0x00000000u, 0x00000000u, false, "", 0},
+            {"sig_one_ulp_below_one", sig_at, 0x3f800000u, 0x3f7fffffu, false, "", 1},
+            {"sig_above_one", sig_at, 0x3f800000u, 0x3f800001u, true, "actual 0x3f800001 is not a sigmoid", 1},
+            {"sig_negative_zero", sig_at, 0x00000000u, 0x80000000u, true, "actual 0x80000000 is not a sigmoid", 0},
+            {"sig_negative_subnormal", sig_at, 0x00000001u, 0x80000001u, true, "actual 0x80000001 is not a sigmoid", 0},
+            {"sig_infinity", sig_at, 0x3f800000u, 0x7f800000u, true, "actual 0x7f800000 is not a sigmoid", 0x40000000u},
+            {"sig_host_above_one", sig_at, 0x3f800001u, 0x3f800000u, true, "the reference's 0x3f800001 is not a sigmoid", 1},
+            {"sig_host_largest", sig_at, 0x7f7fffffu, 0x7f800000u, true, "the reference's 0x7f7fffff is not a sigmoid", 1},
+            {"sig_nan_both", sig_at, 0x7fc00000u, 0x7fc00000u, true, "the reference's 0x7fc00000 is not a sigmoid", 0},
+            {"sig_two_both", sig_at, 0x40000000u, 0x40000000u, true, "the reference's 0x40000000 is not a sigmoid", 0},
             // A SiLU value is finite.
-            {"silu_largest", silu_at, 0x7f7fffffu, 0x7f7ffffeu, false, ""},
-            {"silu_negative", silu_at, 0xbe8e9a00u, 0xbe8e9a01u, false, ""},
-            {"silu_infinity", silu_at, 0x7f7fffffu, 0x7f800000u, true, not_silu},
-            {"silu_infinity_both", silu_at, 0x7f800000u, 0x7f800000u, true, not_silu},
-            {"silu_negative_infinity_both", silu_at, 0xff800000u, 0xff800000u, true, not_silu},
-            {"silu_nan", silu_at, 0x3f000000u, 0x7fc00001u, true, not_silu},
-            {"shared_silu_infinity", shared_silu_at, 0x7f7fffffu, 0x7f800000u, true, not_silu},
-            {"shared_silu_nan_both", shared_silu_at, 0xffc00000u, 0xffc00000u, true, not_silu},
+            {"silu_largest", silu_at, 0x7f7fffffu, 0x7f7ffffeu, false, "", 1},
+            {"silu_negative", silu_at, 0xbe8e9a00u, 0xbe8e9a01u, false, "", 1},
+            {"silu_infinity", silu_at, 0x7f7fffffu, 0x7f800000u, true, "actual 0x7f800000 is not a finite SiLU value", 1},
+            {"silu_host_infinity", silu_at, 0x7f800000u, 0x7f7fffffu, true,
+             "the reference's 0x7f800000 is not a finite SiLU value", 1},
+            {"silu_infinity_both", silu_at, 0x7f800000u, 0x7f800000u, true,
+             "the reference's 0x7f800000 is not a finite SiLU value", 0},
+            {"silu_negative_infinity_both", silu_at, 0xff800000u, 0xff800000u, true,
+             "the reference's 0xff800000 is not a finite SiLU value", 0},
+            {"silu_nan", silu_at, 0x3f000000u, 0x7fc00001u, true, "actual 0x7fc00001 is not a finite SiLU value", kFar},
+            {"shared_silu_infinity", shared_silu_at, 0x7f7fffffu, 0x7f800000u, true,
+             "actual 0x7f800000 is not a finite SiLU value", 1},
+            {"shared_silu_nan_both", shared_silu_at, 0xffc00000u, 0xffc00000u, true,
+             "the reference's 0xffc00000 is not a finite SiLU value", 0},
         };
         for (const Words &c : cases) {
             fixtures::SublayerImage want = run, got = run;
@@ -6357,14 +6395,12 @@ void test_sublayer_fixtures_and_compare() {
             fixtures::ExpStageDistance d;
             const bool differs = compare(want, got, d);
             // The distance is recorded for a refused value too, so a NaN beside a finite host
-            // word is as far as a distance goes; every other case here is at most one ULP.
-            const uint32_t distance =
-                c.host == c.device ? 0u : ulp_diff_f32_flushed(f32_from_bits(c.device), f32_from_bits(c.host));
+            // word is as far as a distance goes.
             const bool is_sig = c.offset == sig_at;
             CHECK(differs == c.differs && (!differs || contains(where, c.where)) &&
-                      (is_sig ? d.sig_ulp : d.silu_max_ulp) == distance && (is_sig ? d.silu_max_ulp : d.sig_ulp) == 0u &&
-                      (distance <= 1u || std::string(c.name) == "silu_nan"),
-                  (std::string("exp_value_") + c.name).c_str(), where);
+                      (is_sig ? d.sig_ulp : d.silu_max_ulp) == c.distance && (is_sig ? d.silu_max_ulp : d.sig_ulp) == 0u,
+                  (std::string("exp_value_") + c.name).c_str(),
+                  where + ", distance " + std::to_string(is_sig ? d.sig_ulp : d.silu_max_ulp));
         }
         // Bit for bit, as two runs of one device are compared, equal words stay equal.
         fixtures::SublayerImage same = run;
