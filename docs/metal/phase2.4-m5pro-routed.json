@@ -1,0 +1,32 @@
+{
+  "schema_version": 2,
+  "kind": "routed_experts_gate",
+  "run_id": "20261216T090819Z-42955",
+  "started_utc": "2026-12-16T09:08:19Z",
+  "finished_utc": "2026-12-16T09:08:19Z",
+  "status": "passed",
+  "passed": true,
+  "seed": 1,
+  "repo_revision": "7f6fbd6bd20bc454dea769bd32fc51e61172b218",
+  "error": null,
+  "kernel_sha256": "05c06db0850541b6654751a4ababbde0eb2e6add4979203cbe66b9b72e7bcfc3",
+  "device": "Apple M5 Pro",
+  "math_mode": "MTLMathModeSafe",
+  "submissions": 89,
+  "qwen4_routed": {
+    "dispatches": 18,
+    "scratch_bytes": 57344,
+    "single_unwarmed_gpu_us": {"bf16": 6.298750e+02, "f11_scalar_s256": 1.526125e+03, "f11_dec4w_s0_dec4b_s0": 1.087125e+03}
+  },
+  "cases": [
+    {"name": "weighted_sum_kernel_vs_host", "passed": true},
+    {"name": "swiglu_batched_vs_single", "passed": true},
+    {"name": "routed_fixed_routes_f11_vs_bf16", "passed": true},
+    {"name": "routed_physical_reorder", "passed": true},
+    {"name": "routed_cancellation", "passed": true},
+    {"name": "routed_two_submissions_in_flight", "passed": true},
+    {"name": "routed_rejections", "passed": true},
+    {"name": "routed_qwen4_shape", "passed": true}
+  ],
+  "failures_count": 0
+}
