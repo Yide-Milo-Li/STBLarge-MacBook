@@ -19,6 +19,7 @@
 #include "models/qwen4_moe/metal/route_select.h"
 #include "models/qwen4_moe/metal/routed_experts.h"
 #include "f11_fixtures.h"
+#include "real_coverage.h"
 #include "report.h"
 #include "routed_fixtures.h"
 #include "sublayer_compare.h"
@@ -2502,6 +2503,507 @@ void test_host_comparison_of_exp_stages() {
     }
 }
 
+// An expert store catalog as open_catalog builds it, with no files behind it. Every exception
+// count starts at zero: set them in index_entries, then call layout_exceptions.
+ExpertStoreCatalog build_expert_catalog(uint32_t main_layers, uint32_t mtp_layers, uint32_t experts,
+                                        const std::vector<std::pair<int32_t, int32_t>> &shapes) {
+    ExpertStoreCatalog es;
+    es.experts = experts;
+    es.blocks = static_cast<uint32_t>(shapes.size());
+    std::vector<ExpertProjectionCatalog> projections;
+    for (size_t b = 0; b < shapes.size(); ++b) {
+        ExpertProjectionCatalog pc;
+        pc.projection_index = static_cast<uint32_t>(b);
+        pc.rows = shapes[b].first;
+        pc.k = shapes[b].second;
+        pc.slot_offset = es.expert_bytes;
+        pc.packed_bytes = f11::expert_block_bytes(pc.rows, pc.k);
+        pc.raw_bf16_bytes = 2ull * static_cast<uint64_t>(pc.rows) * static_cast<uint64_t>(pc.k);
+        es.expert_bytes += pc.packed_bytes;
+        projections.push_back(pc);
+    }
+    const uint32_t layer_counts[2] = {main_layers, mtp_layers};
+    uint32_t manifest_layer = 0;
+    for (uint32_t g = 0; g < 2; ++g) {
+        if (layer_counts[g] == 0) continue;
+        ExpertGroupCatalog gc;
+        gc.group = static_cast<ExpertGroup>(g);
+        gc.first_manifest_layer = manifest_layer;
+        gc.layer_count = layer_counts[g];
+        es.groups.push_back(gc);
+        for (uint32_t layer = 0; layer < layer_counts[g]; ++layer) {
+            ExpertLayerCatalog lc;
+            lc.group = gc.group;
+            lc.group_layer = layer;
+            lc.manifest_layer = manifest_layer++;
+            lc.manifest_ordinal = static_cast<uint32_t>(es.layers.size());
+            lc.projections = projections;
+            es.layers.push_back(lc);
+        }
+    }
+    es.index_entries.resize(es.layers.size() * experts * shapes.size());
+    return es;
+}
+
+// Lays the exception ranges end to end in store order, as the converter writes exc.bin.
+void layout_exceptions(ExpertStoreCatalog &es) {
+    const size_t per_layer = static_cast<size_t>(es.experts) * es.blocks;
+    es.esc_total = 0;
+    for (size_t li = 0; li < es.layers.size(); ++li) {
+        es.layers[li].esc_first = es.esc_total;
+        for (size_t i = 0; i < per_layer; ++i) {
+            ExpertIndexEntry &ix = es.index_entries[li * per_layer + i];
+            ix.first = static_cast<uint32_t>(es.esc_total);
+            es.esc_total += ix.esc;
+        }
+        es.layers[li].esc_n = es.esc_total - es.layers[li].esc_first;
+    }
+}
+
+ExpertIndexEntry &index_entry(ExpertStoreCatalog &es, ExpertGroup group, uint32_t layer, uint32_t expert,
+                              uint32_t projection) {
+    size_t li = 0;
+    while (es.layers[li].group != group || es.layers[li].group_layer != layer) ++li;
+    return es.index_entries[(li * es.experts + expert) * es.blocks + projection];
+}
+
+struct LedgerVisit {
+    fixtures::SweepPath path;
+    fixtures::SweepTarget target;
+    uint32_t projection;
+    uint64_t packed_bytes;
+    ByteRange exceptions;
+};
+
+constexpr FileId kBuiltExcFile = 7;
+
+// What a sweep reports to the ledger: both paths for each projection of each target, the slot
+// located as WeightStore::locate_expert locates it.
+std::vector<LedgerVisit> walk_catalog(const ExpertStoreCatalog &es) {
+    std::vector<LedgerVisit> out;
+    for (const auto &t : fixtures::enumerate_sweep_targets(es)) {
+        size_t li = 0;
+        while (es.layers[li].group != t.group || es.layers[li].group_layer != t.layer) ++li;
+        for (uint32_t b = 0; b < es.blocks; ++b) {
+            const ExpertIndexEntry &ix = es.index_entries[(li * es.experts + t.expert) * es.blocks + b];
+            for (auto path : {fixtures::SweepPath::kControl, fixtures::SweepPath::kCandidate}) {
+                out.push_back({path, t, b, es.layers[li].projections[b].packed_bytes,
+                               ByteRange{kBuiltExcFile, ix.first, ix.esc}});
+            }
+        }
+    }
+    return out;
+}
+
+bool close_visits(const std::vector<LedgerVisit> &visits, const fixtures::CoverageExpectation &want,
+                  fixtures::CoverageSummary &sum, std::string &err) {
+    fixtures::CoverageLedger ledger;
+    for (const auto &v : visits) ledger.record(v.path, v.target, v.projection, v.packed_bytes, v.exceptions);
+    return ledger.close(want, sum, err);
+}
+
+void test_sweep_targets_and_coverage() {
+    using namespace fixtures;
+    const ExpertGroup kMain = ExpertGroup::kMain, kMtp = ExpertGroup::kMtp;
+    const SweepPath kControl = SweepPath::kControl, kCandidate = SweepPath::kCandidate;
+    const auto u64 = [](uint64_t v) { return std::to_string(v); };
+    // A target built by a call: braces inside CHECK would split its arguments.
+    const auto slot = [](ExpertGroup group, uint32_t layer, uint32_t expert) {
+        return SweepTarget{group, layer, expert};
+    };
+
+    // A small store: 3 main layers and 1 MTP layer of 4 experts, 2 projections each.
+    ExpertStoreCatalog es = build_expert_catalog(3, 1, 4, {{8, 1024}, {16, 512}});
+    for (size_t i = 0; i < es.index_entries.size(); ++i) {
+        es.index_entries[i].esc = static_cast<uint32_t>(1 + mix64(i) % 40);
+    }
+    // Two empty ranges at one offset, and known lengths where a case below moves a range.
+    index_entry(es, kMain, 0, 2, 1).esc = 0;
+    index_entry(es, kMain, 0, 3, 0).esc = 0;
+    index_entry(es, kMain, 1, 1, 0).esc = 7;
+    index_entry(es, kMain, 1, 1, 1).esc = 5;
+    index_entry(es, kMain, 1, 2, 0).esc = 3;
+    index_entry(es, kMtp, 0, 3, 1).esc = 9;
+    layout_exceptions(es);
+
+    // ---- targets in store order
+    {
+        const std::vector<SweepTarget> targets = enumerate_sweep_targets(es);
+        CHECK(targets.size() == 16, "sweep_targets_count", u64(targets.size()));
+        const size_t at[] = {0, 3, 4, 11, 12, 15};
+        const SweepTarget want_at[] = {{kMain, 0, 0}, {kMain, 0, 3}, {kMain, 1, 0},
+                                       {kMain, 2, 3}, {kMtp, 0, 0},  {kMtp, 0, 3}};
+        for (size_t i = 0; i < 6 && targets.size() == 16; ++i) {
+            CHECK(targets[at[i]] == want_at[i], "sweep_targets_store_order",
+                  "target " + u64(at[i]) + " is " + target_name(targets[at[i]]));
+        }
+        CHECK(target_name(slot(kMain, 1, 2)) == "main L1 E2" && target_name(slot(kMtp, 0, 3)) == "mtp L0 E3",
+              "sweep_target_name", target_name(slot(kMain, 1, 2)));
+    }
+
+    // ---- the expectation a catalog gives
+    const CoverageExpectation want = coverage_of_catalog(es);
+    CHECK(want.groups.size() == 2 && want.groups[0].group == kMain && want.groups[0].layers == 3 &&
+              want.groups[1].group == kMtp && want.groups[1].layers == 1 && want.experts == 4 && want.projections == 2,
+          "coverage_of_catalog_shape", "groups, experts or projections differ from the catalog");
+    CHECK(want.packed_bytes == 16 * es.expert_bytes && want.exception_bytes == es.esc_total && es.esc_total > 0,
+          "coverage_of_catalog_bytes", u64(want.packed_bytes) + " packed, " + u64(want.exception_bytes) + " exception");
+    CHECK(want.comparisons(kMain) == 24 && want.comparisons(kMtp) == 8, "coverage_comparisons",
+          u64(want.comparisons(kMain)) + " main, " + u64(want.comparisons(kMtp)) + " mtp");
+
+    // ---- a complete walk closes
+    const std::vector<LedgerVisit> complete = walk_catalog(es);
+    CoverageSummary sum;
+    std::string err;
+    {
+        const bool ok = close_visits(complete, want, sum, err);
+        CHECK(ok && sum.closed && err.empty() && complete.size() == 64, "coverage_complete_closes", err);
+        for (const auto &p : sum.paths) {
+            CHECK(p.main_comparisons == 24 && p.mtp_comparisons == 8 && p.repeated == 0 && p.unexpected == 0 &&
+                      p.packed_bytes == want.packed_bytes && p.exception_bytes == want.exception_bytes,
+                  "coverage_complete_summary", u64(p.main_comparisons) + " main, " + u64(p.mtp_comparisons) + " mtp");
+        }
+        // The ledger does not depend on the order of the reports.
+        const std::vector<LedgerVisit> reversed(complete.rbegin(), complete.rend());
+        CHECK(close_visits(reversed, want, sum, err) && sum.closed, "coverage_any_order_closes", err);
+    }
+
+    const auto at = [&](SweepPath path, ExpertGroup group, uint32_t layer, uint32_t expert, uint32_t projection) {
+        size_t i = 0;
+        while (complete[i].path != path || !(complete[i].target == SweepTarget{group, layer, expert}) ||
+               complete[i].projection != projection) {
+            ++i;
+        }
+        return i;
+    };
+    // An altered walk must stay open and say exactly what is wrong with it.
+    const auto expect_open = [&](const char *name, const std::vector<LedgerVisit> &visits,
+                                 const CoverageExpectation &expectation, const std::string &message) {
+        const bool ok = close_visits(visits, expectation, sum, err);
+        CHECK(!ok && !sum.closed && err == message, name, std::string(ok ? "closed" : "open") + ": " + err);
+    };
+
+    // ---- a walk that leaves something out or takes something twice
+    {
+        std::vector<LedgerVisit> v;
+        for (const auto &x : complete) {
+            if (!(x.target == slot(kMain, 1, 2))) v.push_back(x);
+        }
+        expect_open("coverage_slot_missing", v, want, "control path: main L1 E2 projection 0 was not visited");
+        CHECK(sum.paths[0].main_comparisons == 22 && sum.paths[1].main_comparisons == 22 &&
+                  sum.paths[0].mtp_comparisons == 8,
+              "coverage_slot_missing_counts", u64(sum.paths[0].main_comparisons));
+
+        v = complete;
+        for (const auto &x : complete) {
+            if (x.target == slot(kMain, 2, 0)) v.push_back(x);
+        }
+        expect_open("coverage_slot_repeated", v, want, "control path: main L2 E0 projection 0 was visited 2 times");
+        // The second visit is counted apart: it adds no comparison and no bytes.
+        CHECK(sum.paths[0].repeated == 2 && sum.paths[1].repeated == 2 && sum.paths[0].main_comparisons == 24 &&
+                  sum.paths[0].packed_bytes == want.packed_bytes && sum.paths[0].exception_bytes == want.exception_bytes,
+              "coverage_slot_repeated_counts", u64(sum.paths[0].repeated));
+
+        v.clear();
+        for (const auto &x : complete) {
+            if (x.target.group != kMtp) v.push_back(x);
+        }
+        expect_open("coverage_mtp_left_out", v, want, "control path: mtp L0 E0 projection 0 was not visited");
+        CHECK(sum.paths[0].mtp_comparisons == 0 && sum.paths[0].main_comparisons == 24, "coverage_mtp_left_out_counts",
+              u64(sum.paths[0].mtp_comparisons));
+
+        v = complete;
+        v.erase(v.begin() + static_cast<std::ptrdiff_t>(at(kCandidate, kMain, 2, 3, 1)));
+        expect_open("coverage_path_short", v, want, "candidate path: main L2 E3 projection 1 was not visited");
+        CHECK(sum.paths[0].main_comparisons == 24 && sum.paths[1].main_comparisons == 23, "coverage_path_short_counts",
+              u64(sum.paths[1].main_comparisons));
+
+        expect_open("coverage_nothing_recorded", {}, want, "control path: main L0 E0 projection 0 was not visited");
+    }
+
+    // ---- a walk that reports something the expectation does not hold
+    {
+        const ByteRange nothing{kBuiltExcFile, 0, 0};
+        std::vector<LedgerVisit> v = complete;
+        v.push_back({kControl, {kMain, 0, 4}, 0, 1, nothing});
+        expect_open("coverage_unexpected_expert", v, want, "control path: main L0 E4 projection 0 is not in the expectation");
+        CHECK(sum.paths[0].unexpected == 1 && sum.paths[1].unexpected == 0 &&
+                  sum.paths[0].packed_bytes == want.packed_bytes,
+              "coverage_unexpected_counts", u64(sum.paths[0].unexpected));
+        v = complete;
+        v.push_back({kCandidate, {kMain, 3, 0}, 1, 1, nothing});
+        expect_open("coverage_unexpected_layer", v, want, "candidate path: main L3 E0 projection 1 is not in the expectation");
+        v = complete;
+        v.push_back({kControl, {kMtp, 0, 0}, 2, 1, nothing});
+        expect_open("coverage_unexpected_projection", v, want, "control path: mtp L0 E0 projection 2 is not in the expectation");
+
+        CoverageExpectation main_only = want;
+        main_only.groups.pop_back();
+        expect_open("coverage_unexpected_group", complete, main_only,
+                    "control path: mtp L0 E0 projection 0 is not in the expectation");
+        CHECK(sum.paths[0].unexpected == 8 && sum.paths[1].unexpected == 8, "coverage_unexpected_group_counts",
+              u64(sum.paths[0].unexpected));
+    }
+
+    // ---- byte totals
+    {
+        std::vector<LedgerVisit> v = complete;
+        v[at(kControl, kMain, 0, 1, 0)].packed_bytes += 1;
+        expect_open("coverage_packed_bytes_over", v, want,
+                    "control path: " + u64(want.packed_bytes + 1) + " packed bytes recorded, " + u64(want.packed_bytes) +
+                        " expected");
+        v = complete;
+        v[at(kCandidate, kMtp, 0, 3, 1)].packed_bytes -= 1;
+        expect_open("coverage_packed_bytes_under", v, want,
+                    "candidate path: " + u64(want.packed_bytes - 1) + " packed bytes recorded, " +
+                        u64(want.packed_bytes) + " expected");
+    }
+
+    // ---- exception ranges: main L1 E1 projection 0 holds [o - 7, o), projection 1 [o, o + 5), and
+    // main L1 E2 projection 0 [o + 5, o + 8)
+    {
+        const size_t x = at(kCandidate, kMain, 1, 1, 1);
+        const uint64_t o = complete[x].exceptions.offset;
+        std::vector<LedgerVisit> v = complete;
+        v[x].exceptions.offset = o - 1;
+        expect_open("coverage_exception_overlap", v, want,
+                    "candidate path: the exception range [" + u64(o - 1) + ", " + u64(o + 4) +
+                        ") of main L1 E1 projection 1 overlaps that of main L1 E1 projection 0, which ends at " + u64(o));
+        v = complete;
+        v[x].exceptions.offset = o + 1;
+        expect_open("coverage_exception_gap", v, want,
+                    "candidate path: exception bytes [" + u64(o) + ", " + u64(o + 1) +
+                        ") belong to no projection; the next range is that of main L1 E1 projection 1");
+        v = complete;
+        v[x].exceptions.length = 4;
+        expect_open("coverage_exception_range_short", v, want,
+                    "candidate path: exception bytes [" + u64(o + 4) + ", " + u64(o + 5) +
+                        ") belong to no projection; the next range is that of main L1 E2 projection 0");
+        v = complete;
+        v[x].exceptions.length = 6;
+        expect_open("coverage_exception_range_long", v, want,
+                    "candidate path: the exception range [" + u64(o + 5) + ", " + u64(o + 8) +
+                        ") of main L1 E2 projection 0 overlaps that of main L1 E1 projection 1, which ends at " +
+                        u64(o + 6));
+
+        // The last range of the store one byte short: every range follows the one before it, and
+        // the total is still wrong.
+        v = complete;
+        v[at(kControl, kMtp, 0, 3, 1)].exceptions.length -= 1;
+        expect_open("coverage_exception_total_short", v, want,
+                    "control path: the exception ranges end at " + u64(es.esc_total - 1) + ", expected " +
+                        u64(es.esc_total));
+
+        // Two projections with each other's range: the same bytes as a set, in the wrong order.
+        v = complete;
+        std::swap(v[x].exceptions, v[at(kCandidate, kMain, 1, 1, 0)].exceptions);
+        expect_open("coverage_exception_ranges_swapped", v, want,
+                    "candidate path: exception bytes [" + u64(o - 7) + ", " + u64(o) +
+                        ") belong to no projection; the next range is that of main L1 E1 projection 0");
+        CHECK(sum.paths[1].exception_bytes == want.exception_bytes, "coverage_exception_ranges_swapped_total",
+              u64(sum.paths[1].exception_bytes));
+
+        v = complete;
+        v[at(kControl, kMain, 2, 2, 0)].exceptions.file_id = kBuiltExcFile + 1;
+        expect_open("coverage_exception_other_file", v, want,
+                    "control path: the exception range of main L2 E2 projection 0 is in file 8, that of main L0 E0 "
+                    "projection 0 in file 7");
+    }
+
+    // ---- a catalog with the pinned store's layers, experts, shapes and exception total
+    ExpertStoreCatalog pinned = build_expert_catalog(40, 1, 256, {{1024, 2048}, {2048, 512}});
+    {
+        const uint64_t n = pinned.index_entries.size();
+        const uint64_t total = 935252630ull;
+        for (uint64_t i = 0; i < n; ++i) {
+            // The two projections of a slot move the same count in opposite directions, so the
+            // counts differ from slot to slot and still add up to the total.
+            const uint64_t swing = mix64(i / 2) % 10000;
+            pinned.index_entries[i].esc =
+                static_cast<uint32_t>(total / n + (i < total % n ? 1 : 0) + (i % 2 ? 0 : 2 * swing) - swing);
+        }
+    }
+    // Moves exceptions from one projection of a slot to the other, which keeps the total.
+    const auto favour = [](ExpertStoreCatalog &cat, ExpertGroup group, uint32_t layer, uint32_t expert,
+                           uint32_t projection, uint32_t count) {
+        index_entry(cat, group, layer, expert, projection).esc += count;
+        index_entry(cat, group, layer, expert, 1 - projection).esc -= count;
+    };
+    // The highest-rate slots of the planning scan. No swing reaches 20,000.
+    favour(pinned, kMain, 2, 19, 0, 20000);
+    favour(pinned, kMain, 26, 209, 1, 20000);
+    layout_exceptions(pinned);
+
+    const CoverageExpectation pinned_want = qwen4_pinned_coverage();
+    {
+        CHECK(pinned.expert_bytes == 4374528ull && pinned.esc_total == 935252630ull, "pinned_catalog_built",
+              u64(pinned.expert_bytes) + " slot bytes, " + u64(pinned.esc_total) + " exception bytes");
+        const std::string diff = coverage_difference(pinned_want, coverage_of_catalog(pinned));
+        CHECK(diff.empty(), "pinned_coverage_is_the_catalogs", diff);
+        CHECK(pinned_want.comparisons(kMain) == 20480 && pinned_want.comparisons(kMtp) == 512,
+              "pinned_coverage_comparisons", u64(pinned_want.comparisons(kMain)));
+        CHECK(enumerate_sweep_targets(pinned).size() == 10496, "pinned_sweep_targets",
+              u64(enumerate_sweep_targets(pinned).size()));
+
+        const bool ok = close_visits(walk_catalog(pinned), pinned_want, sum, err);
+        CHECK(ok && sum.closed, "pinned_walk_closes", err);
+        for (const auto &p : sum.paths) {
+            CHECK(p.main_comparisons == 20480 && p.mtp_comparisons == 512 && p.repeated == 0 &&
+                      p.packed_bytes == 45915045888ull && p.exception_bytes == 935252630ull,
+                  "pinned_walk_summary", u64(p.main_comparisons) + " main, " + u64(p.packed_bytes) + " packed bytes");
+        }
+    }
+
+    // ---- a store that is not the pinned one is told apart before any walk
+    {
+        const auto differs = [&](const char *name, const CoverageExpectation &got, const std::string &message) {
+            const std::string diff = coverage_difference(pinned_want, got);
+            CHECK(diff == message, name, diff);
+        };
+        differs("coverage_difference_layers", want, "main layers: 3, expected 40");
+        CoverageExpectation got = pinned_want;
+        got.groups.pop_back();
+        differs("coverage_difference_groups", got, "expert groups: 1, expected 2");
+        got = pinned_want;
+        got.groups[1].group = kMain;
+        differs("coverage_difference_group", got, "expert group 1: main, expected mtp");
+        got = pinned_want;
+        got.groups[1].layers = 2;
+        differs("coverage_difference_mtp_layers", got, "mtp layers: 2, expected 1");
+        got = pinned_want;
+        got.experts = 255;
+        differs("coverage_difference_experts", got, "experts: 255, expected 256");
+        got = pinned_want;
+        got.projections = 3;
+        differs("coverage_difference_projections", got, "projections per slot: 3, expected 2");
+        got = pinned_want;
+        got.packed_bytes += 1;
+        differs("coverage_difference_packed", got, "packed bytes: 45915045889, expected 45915045888");
+        got = pinned_want;
+        got.exception_bytes -= 1;
+        differs("coverage_difference_exceptions", got, "exception bytes: 935252629, expected 935252630");
+    }
+
+    // ---- the smoke set
+    SmokeSelection sel;
+    {
+        const bool ok = select_smoke_targets(pinned, sel, err);
+        const SweepTarget want_targets[] = {
+            {kMain, 0, 0},  {kMain, 0, 255},  {kMain, 2, 0}, {kMain, 2, 255}, {kMain, 26, 0}, {kMain, 26, 255},
+            {kMain, 39, 0}, {kMain, 39, 255}, {kMtp, 0, 0},  {kMtp, 0, 255},  {kMain, 2, 19}, {kMain, 26, 209},
+        };
+        bool same = ok && sel.targets.size() == 12;
+        for (size_t i = 0; i < 12 && same; ++i) same = sel.targets[i] == want_targets[i];
+        CHECK(same, "smoke_targets", err.empty() ? u64(sel.targets.size()) + " targets, or not the planned ones" : err);
+        const bool highest =
+            ok && sel.highest_rate.size() == 2 && sel.highest_rate[0].projection == 0 && sel.highest_rate[0].rows == 1024 &&
+            sel.highest_rate[0].k == 2048 && sel.highest_rate[0].target == slot(kMain, 2, 19) &&
+            sel.highest_rate[0].exceptions == index_entry(pinned, kMain, 2, 19, 0).esc &&
+            sel.highest_rate[1].projection == 1 && sel.highest_rate[1].rows == 2048 && sel.highest_rate[1].k == 512 &&
+            sel.highest_rate[1].target == slot(kMain, 26, 209) &&
+            sel.highest_rate[1].exceptions == index_entry(pinned, kMain, 26, 209, 1).esc;
+        CHECK(highest, "smoke_highest_rate", "not main L2 E19 for projection 0 and main L26 E209 for projection 1");
+        CHECK(ok && check_qwen4_smoke_selection(sel, err), "smoke_selection_is_the_planned_one", err);
+
+        SmokeSelection fewer = sel;
+        fewer.targets.pop_back();
+        CHECK(!check_qwen4_smoke_selection(fewer, err) && err == "11 smoke slots, expected 12", "smoke_slot_count", err);
+        fewer = sel;
+        fewer.highest_rate.pop_back();
+        CHECK(!check_qwen4_smoke_selection(fewer, err) &&
+                  err == "1 projection shapes in the main group, the planning scan has 2",
+              "smoke_shape_count", err);
+    }
+    {
+        // Another slot has the highest rate: selected, and not the store the plan was written for.
+        ExpertStoreCatalog other = pinned;
+        index_entry(other, kMain, 5, 7, 0).esc = index_entry(other, kMain, 2, 19, 0).esc + 1;
+        layout_exceptions(other);
+        const bool ok = select_smoke_targets(other, sel, err);
+        CHECK(ok && sel.targets.size() == 12 && sel.targets[10] == slot(kMain, 5, 7), "smoke_follows_the_rate", err);
+        CHECK(ok && !check_qwen4_smoke_selection(sel, err) &&
+                  err == "highest exception rate of projection 0 at main L5 E7, the planning scan has projection 0 at "
+                         "main L2 E19",
+              "smoke_other_store_refused", err);
+
+        // Equal counts: the first slot in store order.
+        other = pinned;
+        index_entry(other, kMain, 30, 1, 1).esc = index_entry(other, kMain, 26, 209, 1).esc;
+        CHECK(select_smoke_targets(other, sel, err) && sel.highest_rate[1].target == slot(kMain, 26, 209),
+              "smoke_tie_keeps_the_first", target_name(sel.highest_rate[1].target));
+        index_entry(other, kMain, 1, 250, 1).esc = index_entry(other, kMain, 26, 209, 1).esc;
+        CHECK(select_smoke_targets(other, sel, err) && sel.highest_rate[1].target == slot(kMain, 1, 250),
+              "smoke_tie_takes_the_earlier", target_name(sel.highest_rate[1].target));
+
+        // The highest rate is looked for among main slots only.
+        other = pinned;
+        index_entry(other, kMtp, 0, 100, 0).esc = 900000;
+        CHECK(select_smoke_targets(other, sel, err) && check_qwen4_smoke_selection(sel, err), "smoke_ignores_mtp_rate", err);
+
+        // A slot chosen for two reasons is listed once.
+        other = pinned;
+        index_entry(other, kMain, 0, 0, 0).esc = index_entry(other, kMain, 2, 19, 0).esc + 1;
+        CHECK(select_smoke_targets(other, sel, err) && sel.targets.size() == 11 &&
+                  sel.highest_rate[0].target == slot(kMain, 0, 0),
+              "smoke_slot_listed_once", u64(sel.targets.size()));
+
+        other = pinned;
+        other.index_entries.pop_back();
+        CHECK(!select_smoke_targets(other, sel, err) &&
+                  err == "the expert store's index does not hold one entry per projection",
+              "smoke_index_short", err);
+    }
+    {
+        const std::vector<std::pair<int32_t, int32_t>> shapes = {{8, 1024}, {16, 512}};
+        ExpertStoreCatalog few = build_expert_catalog(30, 1, 4, shapes);
+        CHECK(!select_smoke_targets(few, sel, err) && err == "the store has no main layer 39", "smoke_main_layer_missing", err);
+        few = build_expert_catalog(40, 0, 4, shapes);
+        CHECK(!select_smoke_targets(few, sel, err) && err == "the store has no mtp layer 0", "smoke_mtp_missing", err);
+
+        // Both projections of one shape share one highest-rate slot, and a store of one expert
+        // per layer has the first expert as its last.
+        ExpertStoreCatalog square = build_expert_catalog(40, 1, 1, {{8, 512}, {8, 512}});
+        index_entry(square, kMain, 3, 0, 1).esc = 5;
+        layout_exceptions(square);
+        CHECK(select_smoke_targets(square, sel, err) && sel.highest_rate.size() == 1 &&
+                  sel.highest_rate[0].target == slot(kMain, 3, 0) && sel.highest_rate[0].projection == 1 &&
+                  sel.highest_rate[0].exceptions == 5 && sel.targets.size() == 6,
+              "smoke_one_shape", err.empty() ? u64(sel.targets.size()) + " targets" : err);
+
+        // A shape is its rows and its k: equal rows alone do not join two projections.
+        ExpertStoreCatalog wide = build_expert_catalog(40, 1, 2, {{8, 1024}, {8, 512}});
+        index_entry(wide, kMain, 3, 1, 0).esc = 5;
+        index_entry(wide, kMain, 7, 0, 1).esc = 4;
+        layout_exceptions(wide);
+        CHECK(select_smoke_targets(wide, sel, err) && sel.highest_rate.size() == 2 &&
+                  sel.highest_rate[0].target == slot(kMain, 3, 1) && sel.highest_rate[1].target == slot(kMain, 7, 0),
+              "smoke_shape_is_rows_and_k", err.empty() ? u64(sel.highest_rate.size()) + " shapes" : err);
+    }
+
+    // ---- input seeds
+    {
+        std::vector<uint64_t> seeds;
+        for (const auto &t : enumerate_sweep_targets(pinned)) {
+            for (uint32_t b = 0; b < 2; ++b) seeds.push_back(projection_input_seed(1, t, b));
+        }
+        for (uint32_t layer = 0; layer < 40; ++layer) {
+            for (uint32_t n = 0; n < 2; ++n) seeds.push_back(sublayer_input_seed(1, layer, n));
+        }
+        std::sort(seeds.begin(), seeds.end());
+        CHECK(seeds.size() == 21072 && std::adjacent_find(seeds.begin(), seeds.end()) == seeds.end(),
+              "input_seeds_distinct", "two inputs of one run share a seed");
+        CHECK(projection_input_seed(1, slot(kMain, 5, 9), 1) != projection_input_seed(2, slot(kMain, 5, 9), 1) &&
+                  sublayer_input_seed(1, 5, 1) != sublayer_input_seed(2, 5, 1),
+              "input_seeds_follow_the_run_seed", "SEED does not change an input");
+        // A report names its SEED and nothing else about its inputs, so the rule must not drift.
+        CHECK(projection_input_seed(1, slot(kMain, 0, 0), 0) == 0xfccd77c0d6f9a3daull &&
+                  projection_input_seed(42, slot(kMtp, 0, 255), 1) == 0xc65a27ef611652d7ull &&
+                  sublayer_input_seed(1, 0, 0) == 0xf2f68ff2fbdd6ee6ull &&
+                  sublayer_input_seed(2, 39, 1) == 0xe9858a610ce6fdbcull,
+              "input_seeds_pinned", "the seed rule changed");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2523,6 +3025,7 @@ int main() {
     test_sublayer_plan();
     test_resident_stage_and_fixture();
     test_host_comparison_of_exp_stages();
+    test_sweep_targets_and_coverage();
 
     if (g_failures == 0) {
         printf("test_host: PASS (all host compute reference and validator tests passed)\n");

@@ -59,10 +59,10 @@ $(BUILD_DIR)/runs:
 force_repo_rev:
 
 # Pure C++17 host tests (independent of Metal and Foundation).
-$(BUILD_DIR)/test_host: $(TEST_DIR)/test_host.cpp $(HOST_SRCS) $(COMMON_HDRS) $(TEST_DIR)/sublayer_compare.h | $(BUILD_DIR)
+$(BUILD_DIR)/test_host: $(TEST_DIR)/test_host.cpp $(HOST_SRCS) $(COMMON_HDRS) $(TEST_DIR)/sublayer_compare.h $(TEST_DIR)/real_coverage.h | $(BUILD_DIR)
 	$(CXX) $(REF_CXXFLAGS) "$(TEST_DIR)/test_host.cpp" $(HOST_SRCS) -o "$@"
 
-$(BUILD_DIR)/san/test_host: $(TEST_DIR)/test_host.cpp $(HOST_SRCS) $(COMMON_HDRS) $(TEST_DIR)/sublayer_compare.h | $(BUILD_DIR)/san
+$(BUILD_DIR)/san/test_host: $(TEST_DIR)/test_host.cpp $(HOST_SRCS) $(COMMON_HDRS) $(TEST_DIR)/sublayer_compare.h $(TEST_DIR)/real_coverage.h | $(BUILD_DIR)/san
 	$(CXX) $(SAN_CXXFLAGS) "$(TEST_DIR)/test_host.cpp" $(HOST_SRCS) -o "$@"
 
 $(BUILD_DIR)/dispatcher.o: dispatcher.mm dispatcher.h types.h validate.h $(STBL_DIR)/core/f11_format.h | $(BUILD_DIR)
