@@ -1,5 +1,7 @@
 #pragma STDC FP_CONTRACT OFF
 
+#include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -291,6 +293,30 @@ void print_trace_summary(const SingleExpertRunResult &r) {
            sample_list(r.chained_down.sample_f32_bits).c_str(), sample_list(r.chained_down.sample_bf16_words).c_str());
 }
 
+// A decimal uint64 and nothing else: no sign, no blanks, no value past 2^64 - 1.
+bool parse_u64(const std::string &text, uint64_t &out) {
+    if (text.empty()) return false;
+    uint64_t v = 0;
+    for (char c : text) {
+        if (c < '0' || c > '9') return false;
+        const uint64_t digit = static_cast<uint64_t>(c - '0');
+        if (v > (UINT64_MAX - digit) / 10ull) return false;
+        v = v * 10ull + digit;
+    }
+    out = v;
+    return true;
+}
+
+// Whether the file at `path` holds exactly `text`.
+bool file_holds(const std::string &path, const std::string &text) {
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    std::string got(text.size() + 1, '\0');
+    const size_t n = fread(&got[0], 1, got.size(), f);
+    fclose(f);
+    return n == text.size() && got.compare(0, n, text) == 0;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -304,16 +330,44 @@ int main(int argc, char **argv) {
     std::string runs_dir;
     uint64_t seed = 1;
 
+    // Every argument is an option followed by its value. The first one that is not is kept and
+    // refused below, once the report paths are known: the rest of the line is still read, so
+    // that the refusal lands in the report the run was asked for.
+    std::string seed_text = "1";
+    std::string arg_error, arg_error_field;
+    const std::pair<const char *, std::string *> options[] = {
+        {"--ckpt", &ckpt},       {"--f11", &f11},
+        {"--f11res", &f11res},   {"--kernels", &kernels_path},
+        {"--phase0-kernels", &phase0_kernels_path},
+        {"--mode", &mode},       {"--seed", &seed_text},
+        {"--json", &json_path},  {"--runs-dir", &runs_dir},
+    };
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--ckpt") == 0 && i + 1 < argc) ckpt = argv[++i];
-        else if (strcmp(argv[i], "--f11") == 0 && i + 1 < argc) f11 = argv[++i];
-        else if (strcmp(argv[i], "--f11res") == 0 && i + 1 < argc) f11res = argv[++i];
-        else if (strcmp(argv[i], "--kernels") == 0 && i + 1 < argc) kernels_path = argv[++i];
-        else if (strcmp(argv[i], "--phase0-kernels") == 0 && i + 1 < argc) phase0_kernels_path = argv[++i];
-        else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) mode = argv[++i];
-        else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) seed = strtoull(argv[++i], nullptr, 10);
-        else if (strcmp(argv[i], "--json") == 0 && i + 1 < argc) json_path = argv[++i];
-        else if (strcmp(argv[i], "--runs-dir") == 0 && i + 1 < argc) runs_dir = argv[++i];
+        std::string *value = nullptr;
+        for (const auto &o : options) {
+            if (strcmp(argv[i], o.first) == 0) value = o.second;
+        }
+        if (!value) {
+            if (arg_error.empty()) {
+                arg_error_field = "arguments";
+                // Only an option's name is repeated: anything else may be a path.
+                arg_error = strncmp(argv[i], "--", 2) == 0 ? "unknown option '" + std::string(argv[i]) + "'"
+                                                           : "argument " + std::to_string(i) + " is not an option";
+            }
+            continue;
+        }
+        if (i + 1 >= argc) {
+            if (arg_error.empty()) {
+                arg_error_field = argv[i] + 2;
+                arg_error = "option " + std::string(argv[i]) + " needs a value";
+            }
+            break;
+        }
+        *value = argv[++i];
+    }
+    if (arg_error.empty() && !parse_u64(seed_text, seed)) {
+        arg_error_field = "seed";
+        arg_error = "--seed takes a decimal number from 0 to 18446744073709551615";
     }
 
     RunHeader header;
@@ -350,16 +404,32 @@ int main(int argc, char **argv) {
     // From here on a run ends either in fail_run or in the full report at the bottom. Both
     // overwrite the report at json_path, so a "passed" left by an earlier run cannot be read as
     // the result of a run that stopped early.
+    // A report that could not be written is a failure of its own, said apart from whatever the
+    // run found. Either copy may be the one that failed. When json_path does not hold this
+    // run's report, what it holds is an earlier run's and is removed: it is not this run's result.
+    auto persist = [&](const std::string &text) -> bool {
+        if (write_run_reports(json_path, runs_dir, header.run_id, report_name, text)) return true;
+        bool stale_left = false;
+        if (!json_path.empty() && !file_holds(json_path, text)) {
+            stale_left = unlink(json_path.c_str()) != 0 && errno != ENOENT;
+        }
+        fprintf(stderr, "FAIL [report]: this run's report could not be written%s\n",
+                stale_left ? "; the report of an earlier run is still in its place" : "");
+        return false;
+    };
     auto fail_run = [&](const char *stage, const std::string &field, const std::string &message, int exit_code) -> int {
         fprintf(stderr, "FAIL [%s]: %s\n", stage, message.c_str());
-        write_run_reports(json_path, runs_dir, header.run_id, report_name,
-                          failure_report_json(header, stage, field, redact.apply(message)));
+        persist(failure_report_json(header, stage, field, redact.apply(message)));
         return exit_code;
     };
 
+    const char *const usage = "usage: test_real --ckpt DIR --f11 DIR --f11res DIR [--kernels FILE] "
+                              "[--phase0-kernels FILE] [--mode sample] [--seed N] [--json FILE] [--runs-dir DIR]";
+    if (!arg_error.empty()) {
+        return fail_run("usage", arg_error_field, arg_error + "; " + usage, 2);
+    }
     if (ckpt.empty() || f11.empty() || f11res.empty()) {
-        return fail_run("usage", "",
-                        "usage: test_real --ckpt DIR --f11 DIR --f11res DIR [--mode sample] [--seed N]", 2);
+        return fail_run("usage", "", usage, 2);
     }
     if (mode != "sample") {
         return fail_run("mode", "mode",
@@ -439,6 +509,8 @@ int main(int argc, char **argv) {
     bool all_passed = true;
     uint64_t total_packed_bytes = 0;
     uint64_t total_exc_bytes = 0;
+    uint64_t target_packed_bytes[3] = {};
+    uint64_t target_exc_bytes[3] = {};
 
     for (size_t ti = 0; ti < 3; ++ti) {
         const std::string target_name = std::string(expert_group_name(targets[ti].group)) + " L" +
@@ -451,6 +523,8 @@ int main(int argc, char **argv) {
         }
         total_packed_bytes += slot.desc.slot_range.length;
         total_exc_bytes += slot.desc.combined_exception_range.length;
+        target_packed_bytes[ti] = slot.desc.slot_range.length;
+        target_exc_bytes[ti] = slot.desc.combined_exception_range.length;
 
         if (!run_single_expert_parity(*disp, slot, &global_exc_buf, x_ffn, x_down_indep,
                                       /*run_phase0_controls=*/true, /*require_finite_outputs=*/true,
@@ -476,18 +550,66 @@ int main(int argc, char **argv) {
     printf("  exp stages vs host: silu_max_ulp=%u over %llu values, sig_ulp=%u (bound %u), sigmoid rounds %s\n",
            sub.exp_vs_host.silu_max_ulp, (unsigned long long)sub.silu_values, sub.exp_vs_host.sig_ulp,
            sub.exp_vs_host.max_ulp, sub.exp_vs_host.sig_rounds_apart ? "to another BF16 word than the host's" : "as the host's");
-    printf("  staged %llu bytes from %llu store bytes in %.3f ms; %u + %u dispatches, %llu scratch bytes\n",
+    printf("  staged %llu bytes from %llu store bytes in %.3f ms; scratch bytes: %llu with the trace, %llu without, "
+           "%llu allocated for the four runs\n",
            (unsigned long long)sub.staged_bytes, (unsigned long long)sub.store_bytes_read, sub.stage_seconds * 1e3,
-           sub.router_dispatches, sub.sublayer_dispatches, (unsigned long long)sub.scratch_bytes);
-    const std::pair<const char *, const std::string *> sub_checks[] = {
-        {"BF16 vs host reference", &sub.bf16_vs_host},
-        {"F11 control kernels vs BF16", &sub.f11_control_vs_bf16},
-        {"F11 dec4w_s0 / dec4b_s0 vs BF16", &sub.f11_dec4_vs_bf16},
+           (unsigned long long)sub.traced_scratch_bytes, (unsigned long long)sub.scratch_bytes,
+           (unsigned long long)sub.allocated_scratch_bytes);
+    printf("  dispatches, router + sublayer (planned), kernels as requested:");
+    for (int i = 0; i < fixtures::kRealRuns; ++i) {
+        printf("%s %s %u + %u (%u)", i ? "," : "", fixtures::kRealRunNames[i], sub.run_router_dispatches[i],
+               sub.run_sublayer_dispatches[i], sub.run_planned_dispatches[i]);
+    }
+    printf("; %s, slot layouts %s, routes %s\n", sub.dispatches_as_planned ? "as planned" : "NOT as planned",
+           sub.slot_layouts_as_planned ? "as planned" : "NOT as planned",
+           sub.routes_same_in_every_run ? "the same from every run's router" : "NOT the same from every run's router");
+    // A comparison that did not run has no result: an empty difference is "no difference" only
+    // for one that ran.
+    struct SubCheck {
+        const char *label;
+        const char *key;
+        bool ran;
+        const std::string *difference;
+        std::string not_run_because;
+    };
+    const SubCheck sub_checks[] = {
+        {"BF16 vs host reference", "bf16_vs_host", sub.host_compared, &sub.bf16_vs_host, sub.host_reference_error},
+        {"F11 control kernels vs BF16", "f11_control_vs_bf16", sub.f11_control_compared, &sub.f11_control_vs_bf16, ""},
+        {"F11 dec4w_s0 / dec4b_s0 vs BF16", "f11_dec4_vs_bf16", sub.f11_dec4_compared, &sub.f11_dec4_vs_bf16, ""},
+        {"F11 dec4w_s0 / dec4b_s0 without trace vs traced BF16", "untraced_vs_traced", sub.untraced_compared,
+         &sub.untraced_vs_traced, ""},
+    };
+    const auto not_run_text = [](const SubCheck &c) {
+        return std::string("not run") + (c.not_run_because.empty() ? "" : ": " + c.not_run_because);
     };
     for (const auto &c : sub_checks) {
-        printf("  %s: %s\n", c.first, c.second->empty() ? "no difference" : c.second->c_str());
+        printf("  %s: %s\n", c.label,
+               !c.ran ? not_run_text(c).c_str() : c.difference->empty() ? "no difference" : c.difference->c_str());
     }
     if (!sub.passed) all_passed = false;
+
+    // The slots the run read: the standalone targets and the sublayer's routed experts. A routed
+    // expert that is also a standalone target is one slot and is counted once.
+    uint32_t shared_slots = 0;
+    uint64_t shared_packed_bytes = 0, shared_exc_bytes = 0;
+    for (size_t ti = 0; ti < 3; ++ti) {
+        if (targets[ti].group != ExpertGroup::kMain || targets[ti].layer != sub.layer) continue;
+        for (uint32_t t = 0; t < 8; ++t) {
+            if (sub.expert_ids[t] != targets[ti].expert) continue;
+            ++shared_slots;
+            shared_packed_bytes += target_packed_bytes[ti];
+            shared_exc_bytes += target_exc_bytes[ti];
+        }
+    }
+    const uint32_t unique_slots = 3u + 8u - shared_slots;
+    // The F11 kernel variants each standalone and chained projection ran, the control included.
+    size_t variants_min = SIZE_MAX, variants_max = 0;
+    for (const auto &r : results) {
+        for (const ProjectionParityTrace *t : {&r.standalone_gate_up, &r.standalone_down, &r.chained_down}) {
+            variants_min = std::min(variants_min, t->variants.size() + 1);
+            variants_max = std::max(variants_max, t->variants.size() + 1);
+        }
+    }
 
     const auto &caps = disp->device_caps();
     const auto &settings = disp->compiler_settings();
@@ -515,11 +637,19 @@ int main(int argc, char **argv) {
     js << "    \"math_floating_point_functions\": " << json_escape(settings.math_floating_point_functions) << ",\n";
     js << "    \"fast_math_enabled\": " << (settings.fast_math_enabled ? "true" : "false") << "\n";
     js << "  },\n";
+    // The union of the slots the run read. Up to schema 2 reports without "standalone" this
+    // section counted the three standalone slots only.
     js << "  \"unique_coverage\": {\n";
-    js << "    \"unique_slots\": 3,\n";
-    js << "    \"unique_projections\": 6,\n";
-    js << "    \"packed_bytes\": " << total_packed_bytes << ",\n";
-    js << "    \"exception_bytes\": " << total_exc_bytes << ",\n";
+    js << "    \"unique_slots\": " << unique_slots << ",\n";
+    js << "    \"unique_projections\": " << 2u * unique_slots << ",\n";
+    js << "    \"packed_bytes\": " << total_packed_bytes + sub.packed_bytes - shared_packed_bytes << ",\n";
+    js << "    \"exception_bytes\": " << total_exc_bytes + sub.exception_bytes - shared_exc_bytes << ",\n";
+    js << "    \"standalone\": {\"slots\": 3, \"projections\": 6, \"packed_bytes\": " << total_packed_bytes
+       << ", \"exception_bytes\": " << total_exc_bytes << "},\n";
+    js << "    \"sublayer_routed\": {\"slots\": 8, \"projections\": 16, \"packed_bytes\": " << sub.packed_bytes
+       << ", \"exception_bytes\": " << sub.exception_bytes << ", \"slots_also_standalone\": " << shared_slots << "},\n";
+    js << "    \"f11_variants_per_projection\": {\"min\": " << variants_min << ", \"max\": " << variants_max
+       << ", \"projection_runs\": " << 3 * results.size() << "},\n";
     js << "    \"global_exc_bin_bytes\": " << es.esc_total << "\n";
     js << "  },\n";
     js << "  \"source_lookup_checks\": {\n";
@@ -549,9 +679,36 @@ int main(int argc, char **argv) {
     js << "    \"staged_bytes\": " << sub.staged_bytes << ",\n";
     js << "    \"store_bytes_read\": " << sub.store_bytes_read << ",\n";
     js << "    \"stage_cpu_ms\": " << json_f64_sci(sub.stage_seconds * 1e3) << ",\n";
+    // The input of every run: make_dense_bf16_vec(length, seed, scale) of reference.h.
+    js << "    \"input\": {\"generator\": \"make_dense_bf16_vec\", \"length\": " << x_sublayer.size()
+       << ", \"seed\": " << seed + 303ull << ", \"seed_offset\": 303, \"scale\": 1.0},\n";
     js << "    \"router_dispatches\": " << sub.router_dispatches << ",\n";
     js << "    \"sublayer_dispatches\": " << sub.sublayer_dispatches << ",\n";
+    // The kernels are the ones each run asked for: the kernel a dispatch resolved to is not
+    // reported by the dispatcher.
+    js << "    \"kernels_are\": \"requested\",\n";
+    js << "    \"runs\": [\n";
+    for (int i = 0; i < fixtures::kRealRuns; ++i) {
+        const bool traced = i < fixtures::kRealTracedRuns;
+        js << "      {\"name\": " << json_escape(fixtures::kRealRunNames[i]) << ", \"traced\": " << (traced ? "true" : "false")
+           << ", \"router_dispatches\": " << sub.run_router_dispatches[i]
+           << ", \"sublayer_dispatches\": " << sub.run_sublayer_dispatches[i]
+           << ", \"planned_sublayer_dispatches\": " << sub.run_planned_dispatches[i]
+           << ", \"scratch_bytes\": " << (traced ? sub.traced_scratch_bytes : sub.scratch_bytes) << "}"
+           << (i + 1 < fixtures::kRealRuns ? "," : "") << "\n";
+    }
+    js << "    ],\n";
+    js << "    \"dispatches_as_planned\": " << (sub.dispatches_as_planned ? "true" : "false") << ",\n";
+    js << "    \"slot_layouts_as_planned\": " << (sub.slot_layouts_as_planned ? "true" : "false") << ",\n";
+    js << "    \"routes_same_in_every_run\": " << (sub.routes_same_in_every_run ? "true" : "false") << ",\n";
+    js << "    \"trace_flags\": " << sub.trace_flags << ",\n";
+    js << "    \"trace\": {\"f32\": " << ((sub.trace_flags & kMoeTraceF32) ? "true" : "false")
+       << ", \"terms\": " << ((sub.trace_flags & kMoeTraceTerms) ? "true" : "false")
+       << ", \"gated\": " << ((sub.trace_flags & kMoeTraceGated) ? "true" : "false") << "},\n";
+    // scratch_bytes is one run without trace, as the last run used it.
     js << "    \"scratch_bytes\": " << sub.scratch_bytes << ",\n";
+    js << "    \"traced_scratch_bytes\": " << sub.traced_scratch_bytes << ",\n";
+    js << "    \"allocated_scratch_bytes\": " << sub.allocated_scratch_bytes << ",\n";
     js << "    \"routed_packed_bytes\": " << sub.packed_bytes << ",\n";
     js << "    \"routed_exception_bytes\": " << sub.exception_bytes << ",\n";
     js << "    \"gate_bf16\": " << json_escape(hex4_str(sub.gate_bf16)) << ",\n";
@@ -562,9 +719,23 @@ int main(int argc, char **argv) {
     js << "    \"silu_values\": " << sub.silu_values << ",\n";
     js << "    \"exp_max_ulp_allowed\": " << sub.exp_vs_host.max_ulp << ",\n";
     js << "    \"nonfinite_outputs\": " << sub.nonfinite_outputs << ",\n";
-    js << "    \"first_difference\": {\"bf16_vs_host\": " << (sub.bf16_vs_host.empty() ? "null" : json_escape(sub.bf16_vs_host))
-       << ", \"f11_control_vs_bf16\": " << (sub.f11_control_vs_bf16.empty() ? "null" : json_escape(sub.f11_control_vs_bf16))
-       << ", \"f11_dec4_vs_bf16\": " << (sub.f11_dec4_vs_bf16.empty() ? "null" : json_escape(sub.f11_dec4_vs_bf16)) << "},\n";
+    js << "    \"host_reference_error\": "
+       << (sub.host_reference_error.empty() ? "null" : json_escape(redact.apply(sub.host_reference_error))) << ",\n";
+    js << "    \"comparisons_ran\": {";
+    for (size_t i = 0; i < sizeof sub_checks / sizeof sub_checks[0]; ++i) {
+        js << (i ? ", " : "") << json_escape(sub_checks[i].key) << ": " << (sub_checks[i].ran ? "true" : "false");
+    }
+    js << "},\n";
+    // null is "ran and found no difference". A comparison that did not run says so here too,
+    // so that a reader of this object alone does not take it for one that matched.
+    js << "    \"first_difference\": {";
+    for (size_t i = 0; i < sizeof sub_checks / sizeof sub_checks[0]; ++i) {
+        const SubCheck &c = sub_checks[i];
+        js << (i ? ", " : "") << json_escape(c.key) << ": "
+           << (!c.ran ? json_escape(redact.apply(not_run_text(c)))
+                      : c.difference->empty() ? "null" : json_escape(*c.difference));
+    }
+    js << "},\n";
     js << "    \"sample_out_bf16\": "; write_u16_hex_array(js, sub.sample_out_bf16); js << "\n";
     js << "  },\n";
     js << "  \"expert_trace\": "; write_expert_run_json(js, results[0], "  "); js << ",\n";
@@ -578,15 +749,19 @@ int main(int argc, char **argv) {
     js << "  ]\n";
     js << "}\n";
 
-    if (!write_run_reports(json_path, runs_dir, header.run_id, report_name, js.str())) {
+    if (!persist(js.str())) {
         return 1;
     }
 
     if (all_passed) {
-        printf("test_real [%s]: PASS (3 real slots, 6 unique projections, %zu F11 kernel variants, "
-               "0 diffs across all stages, GPU exception paths match the row records; "
-               "main L0 sublayer with recomputed routes [%s]: F11 equals BF16 at every stage)\n",
-               mode.c_str(), results[0].standalone_gate_up.variants.size() + 1, sub_routes.c_str());
+        const std::string variants = variants_min == variants_max
+                                         ? std::to_string(variants_min)
+                                         : std::to_string(variants_min) + " to " + std::to_string(variants_max);
+        printf("test_real [%s]: PASS (3 standalone slots with 6 projections, %s F11 kernel variants on each of "
+               "their %zu projection runs, 0 diffs across all stages, GPU exception paths match the row records; "
+               "main L0 sublayer with recomputed routes [%s]: F11 equals BF16 at every stage, with and "
+               "without trace; %u unique slots read in all)\n",
+               mode.c_str(), variants.c_str(), 3 * results.size(), sub_routes.c_str(), unique_slots);
         return 0;
     }
     fprintf(stderr, "test_real [%s]: FAILED\n", mode.c_str());
