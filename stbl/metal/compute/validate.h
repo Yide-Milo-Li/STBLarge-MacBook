@@ -68,6 +68,45 @@ private:
     std::vector<F11KBinding> bindings_;  // sorted by offset_bytes, blocks never overlap
 };
 
+// What a kernel subtracts from RecK::start before indexing the bound exception bytes.
+inline uint64_t exception_base_sub(ExceptionBindingMode mode, uint64_t exception_base) {
+    return mode == ExceptionBindingMode::kBoundedWindow ? exception_base : 0ull;
+}
+
+// The exception words each 4-row SIMD-group of a K block spans, computed from the row records
+// the way the kernels do: floor((end of row 3 - align_down(start of row 0, 4)) / 4) + 2, with
+// exc_base_sub taken off every start first. The alignment is taken after the subtraction, so a
+// block can need one word more or less under a bounded window than under the global list.
+// `records` is the block's rows * 16 record bytes. False when a record starts below
+// exc_base_sub or the rows of a group are out of order.
+bool f11_k_group_stage_words(const uint8_t *records,
+                             int32_t rows,
+                             uint64_t exc_base_sub,
+                             std::vector<uint32_t> &group_words,
+                             ComputeError &err);
+
+// The words a kernel wrote under kOutputPathStats against what the records predict for a
+// kernel with stage_words. A kernel that took another path than predicted, or computed another
+// word count, shows up in `mismatches`.
+struct F11PathCheck {
+    uint32_t groups = 0;
+    uint32_t max_words = 0;
+    uint32_t predicted_direct = 0;  // groups predicted to read the bound buffer directly
+    uint32_t gpu_direct = 0;        // groups whose kernel reported a direct read
+    uint32_t mismatches = 0;
+    uint32_t first_mismatch_group = 0;
+    uint32_t expected_word = 0;
+    uint32_t actual_word = 0;
+};
+
+F11PathCheck check_f11_k_path_words(const std::vector<uint32_t> &group_words,
+                                    uint32_t stage_words,
+                                    const uint32_t *gpu_words);
+
+// A kOutputPathStats target for an F11 view: rows / 4 words, 4-byte aligned, clear of every
+// buffer the dispatch reads or writes.
+bool validate_path_stats_slice(const ProjectionView &view, const BufferSlice &stats, ComputeError &err);
+
 bool validate_expert_slot_partition(const stbl::metal::weights::ExpertDescriptor &desc,
                                     uint64_t expected_slot_bytes_or_zero,
                                     ComputeError &err);

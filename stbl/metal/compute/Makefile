@@ -20,6 +20,10 @@ SAN_ENV := ASAN_OPTIONS=halt_on_error=1:strict_string_checks=1 \
 
 MODE ?= sample
 SEED ?= 1
+RUN ?= 1
+SLOTS ?= 128
+SAMPLES ?= 40
+BENCH_SRC := ../../../metal/bench/phase2_bench.mm
 JSON ?=
 REPO_REV := $(shell git rev-parse --verify HEAD 2>/dev/null || echo unknown)
 
@@ -28,14 +32,14 @@ CKPT_CLEAN = $(shell printf '%s' $(call quote,$(CKPT)) | sed 's:/*$$::')
 F11_DIR ?= $(CKPT_CLEAN).f11
 F11RES_DIR ?= $(CKPT_CLEAN).f11res
 
-COMMON_HDRS := types.h validate.h reference.h $(STBL_DIR)/core/f11_format.h $(WEIGHTS_DIR)/store.h $(WEIGHTS_DIR)/catalog.h $(TEST_DIR)/report.h
+COMMON_HDRS := types.h validate.h reference.h $(STBL_DIR)/core/f11_format.h $(WEIGHTS_DIR)/store.h $(WEIGHTS_DIR)/catalog.h $(TEST_DIR)/report.h $(TEST_DIR)/f11_fixtures.h
 METAL_HDRS := $(COMMON_HDRS) dispatcher.h $(QWEN4_METAL_DIR)/expert_single.h
 # validate.cpp checks packed blocks with WeightStore::validate_k_codes, so the host tests link the store.
 HOST_SRCS := validate.cpp reference.cpp $(WEIGHTS_DIR)/store.cpp $(WEIGHTS_DIR)/catalog.cpp $(STBL_DIR)/safetensors.cpp
 
-.PHONY: all test-host test-sanitize test-metal test-real test-real-negative clean
+.PHONY: all test-host test-sanitize test-metal test-real test-real-negative stage-scan bench clean
 
-all: $(BUILD_DIR)/test_host $(BUILD_DIR)/test_metal $(BUILD_DIR)/test_real
+all: $(BUILD_DIR)/test_host $(BUILD_DIR)/test_metal $(BUILD_DIR)/test_real $(BUILD_DIR)/stage_scan $(BUILD_DIR)/phase2_bench
 
 $(BUILD_DIR):
 	@mkdir -p "$(BUILD_DIR)"
@@ -68,6 +72,17 @@ $(BUILD_DIR)/test_real: $(TEST_DIR)/test_real.cpp $(BUILD_DIR)/dispatcher.o vali
 		"$(QWEN4_METAL_DIR)/expert_single.cpp" "$(WEIGHTS_DIR)/store.cpp" "$(WEIGHTS_DIR)/catalog.cpp" \
 		"$(STBL_DIR)/safetensors.cpp" -framework Foundation -framework Metal -o "$@"
 
+# Host tool: reads index data and row records only, no Metal.
+$(BUILD_DIR)/stage_scan: $(TEST_DIR)/stage_scan.cpp $(HOST_SRCS) $(COMMON_HDRS) | $(BUILD_DIR)
+	$(CXX) $(REF_CXXFLAGS) -DSTBL_REPO_REVISION='"$(REPO_REV)"' "$(TEST_DIR)/stage_scan.cpp" $(HOST_SRCS) -o "$@"
+
+# The benchmark is Objective-C++ by name only: all Metal use goes through dispatcher.o.
+$(BUILD_DIR)/phase2_bench: $(BENCH_SRC) $(BUILD_DIR)/dispatcher.o validate.cpp reference.cpp $(QWEN4_METAL_DIR)/expert_single.cpp $(WEIGHTS_DIR)/store.cpp $(WEIGHTS_DIR)/catalog.cpp $(STBL_DIR)/safetensors.cpp $(METAL_HDRS) | $(BUILD_DIR)
+	$(CXX) $(REF_CXXFLAGS) -I"$(TEST_DIR)" -DSTBL_REPO_REVISION='"$(REPO_REV)"' \
+		"$(BENCH_SRC)" "$(BUILD_DIR)/dispatcher.o" validate.cpp reference.cpp \
+		"$(QWEN4_METAL_DIR)/expert_single.cpp" "$(WEIGHTS_DIR)/store.cpp" "$(WEIGHTS_DIR)/catalog.cpp" \
+		"$(STBL_DIR)/safetensors.cpp" -framework Foundation -framework Metal -o "$@"
+
 test-host: $(BUILD_DIR)/test_host
 	"$(BUILD_DIR)/test_host"
 
@@ -92,6 +107,30 @@ test-real: $(BUILD_DIR)/test_real $(COMPUTE_KERNELS) $(PHASE0_KERNELS) | $(BUILD
 		--mode "$(MODE)" \
 		--seed "$(SEED)" \
 		--json "$(if $(JSON),$(JSON),$(BUILD_DIR)/phase2-real-$(MODE).json)" \
+		--runs-dir "$(BUILD_DIR)/runs"
+
+# Exception words per SIMD-group over every expert projection of the store, checked against the
+# planning scan of the pinned checkpoint (pass --no-expect by hand for another store).
+stage-scan: $(BUILD_DIR)/stage_scan | $(BUILD_DIR)/runs
+	@test -n $(call quote,$(CKPT)) || (echo "CKPT is required" >&2; exit 2)
+	"$(BUILD_DIR)/stage_scan" \
+		--ckpt $(call quote,$(CKPT_CLEAN)) \
+		--f11 $(call quote,$(F11_DIR)) \
+		--f11res $(call quote,$(F11RES_DIR)) \
+		--json "$(BUILD_DIR)/phase2-stage-scan.json" \
+		--runs-dir "$(BUILD_DIR)/runs"
+
+# Every F11 GEMV kernel variant and the BF16 GEMV on real expert weights. RUN names the report,
+# so two runs can be kept side by side.
+bench: $(BUILD_DIR)/phase2_bench $(COMPUTE_KERNELS) | $(BUILD_DIR)/runs
+	@test -n $(call quote,$(CKPT)) || (echo "CKPT is required" >&2; exit 2)
+	"$(BUILD_DIR)/phase2_bench" \
+		--ckpt $(call quote,$(CKPT_CLEAN)) \
+		--f11 $(call quote,$(F11_DIR)) \
+		--f11res $(call quote,$(F11RES_DIR)) \
+		--kernels "$(COMPUTE_KERNELS)" \
+		--run "$(RUN)" --slots "$(SLOTS)" --samples "$(SAMPLES)" --seed "$(SEED)" \
+		--json "$(BUILD_DIR)/phase2-bench-run$(RUN).json" \
 		--runs-dir "$(BUILD_DIR)/runs"
 
 # Runs that must fail, and must say so in a report that parses. None of them gets as far as

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include <memory>
@@ -55,6 +56,14 @@ struct SwiGluBuffers {
     const DeviceBuffer *silu_f32 = nullptr;
 };
 
+// Where an F11 GEMV dispatch writes its path words: one uint32 per 4-row SIMD-group, the
+// exception words the group needs, with kF11PathDirectBit set when the group read the bound
+// exception buffer directly instead of a staged copy.
+struct PathStatsTarget {
+    const DeviceBuffer *buffer = nullptr;
+    BufferSlice slice;
+};
+
 class Dispatcher {
 public:
     ~Dispatcher();
@@ -81,7 +90,34 @@ public:
     bool bind_f11_k_block(DeviceBuffer &weights, const F11KBinding &binding, ComputeError &err) const;
 
     bool run_f11_decode(const DecodeView &view, const DecodeBuffers &bufs, ComputeError &err) const;
+
+    // The same decode through the branchless four-value path of the dec4 GEMV variants.
+    // `kind` is kDec4Bytes or kDec4Words.
+    bool run_f11_decode_dec4(const DecodeView &view,
+                             const DecodeBuffers &bufs,
+                             F11DecodeKind kind,
+                             ComputeError &err) const;
+
+    // BF16 views, and F11 views on kF11ControlVariant.
     bool run_gemv(const ProjectionView &view, const ProjectionBuffers &bufs, ComputeError &err) const;
+
+    // An F11 view on a named variant. With `stats` the kernel also reports, per SIMD-group,
+    // the exception path it took; compare the words with check_f11_k_path_words.
+    bool run_gemv_f11(const ProjectionView &view,
+                      const ProjectionBuffers &bufs,
+                      const F11GemvVariant &variant,
+                      const PathStatsTarget *stats,
+                      ComputeError &err) const;
+
+    // Encodes `count` GEMV dispatches into one command buffer and times it from commit to
+    // completion. F11 views run on f11_variant; BF16 views ignore it. Views are validated as a
+    // batch before the clock starts, and no path words are written.
+    bool time_gemv_batch(const ProjectionView *views,
+                         const ProjectionBuffers *bufs,
+                         size_t count,
+                         const F11GemvVariant &f11_variant,
+                         GemvTiming &timing,
+                         ComputeError &err) const;
     bool run_swiglu(const SwiGluView &view, const SwiGluBuffers &bufs, ComputeError &err) const;
 
     // Unchanged Phase 0 kernel controls.
@@ -113,6 +149,12 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     explicit Dispatcher(std::unique_ptr<Impl> impl);
+
+    bool run_gemv_f11_or_bf16(const ProjectionView &view,
+                              const ProjectionBuffers &bufs,
+                              const F11GemvVariant &f11_variant,
+                              const PathStatsTarget *stats,
+                              ComputeError &err) const;
 };
 
 }  // namespace stbl::metal::compute

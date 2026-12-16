@@ -16,7 +16,6 @@ namespace {
 using namespace stbl::metal::compute;
 using namespace stbl::metal::weights;
 
-constexpr uint32_t kF11ExcWordsPerSg = 256u;
 constexpr size_t kSampleCount = 4;
 constexpr size_t kMaxFailures = 64;
 
@@ -119,24 +118,6 @@ bool first_nonfinite_f32(const float *vals, size_t n, uint64_t &idx, uint32_t &b
     return false;
 }
 
-uint32_t count_fallback_groups_k(const uint8_t *blk, int32_t rows, int32_t k, uint64_t exc_base, uint32_t &total_groups) {
-    total_groups = static_cast<uint32_t>(rows / 4);
-    const uint64_t dense_bytes = f11::dense_bytes_k(rows, k);
-    uint32_t fb = 0;
-    for (uint32_t g = 0; g < total_groups; ++g) {
-        f11::RecK r0{};
-        f11::RecK r3{};
-        memcpy(&r0, blk + dense_bytes + static_cast<size_t>(g * 4u) * f11::kRecK, sizeof(f11::RecK));
-        memcpy(&r3, blk + dense_bytes + static_cast<size_t>(g * 4u + 3u) * f11::kRecK, sizeof(f11::RecK));
-        const uint64_t local_s0 = static_cast<uint64_t>(r0.start) - exc_base;
-        const uint64_t local_s1 = (static_cast<uint64_t>(r3.start) - exc_base) + static_cast<uint64_t>(r3.n);
-        const uint64_t s0a = local_s0 & ~3ull;
-        const uint64_t words = ((local_s1 - s0a) >> 2) + 2ull;
-        if (words > kF11ExcWordsPerSg) ++fb;
-    }
-    return fb;
-}
-
 bool build_rebased_scratch(const Dispatcher &dispatcher,
                            const ExpertProjectionDescriptor &proj,
                            const uint8_t *packed,
@@ -199,11 +180,47 @@ bool run_projection_parity(const Dispatcher &dispatcher,
     trace.packed_bytes = proj.packed_bytes;
     trace.exception_base = proj.exception_range.offset;
     trace.exception_length = proj.exception_range.length;
-    trace.fallback_groups = count_fallback_groups_k(
-        slot.slot_packed.data() + proj.relative_offset, proj.rows, proj.k,
-        proj.exception_range.offset, trace.total_groups);
 
     const std::string group_str = expert_group_name(slot.desc.group);
+
+    // The exception words each SIMD-group spans under each binding, from the row records. The
+    // kernels report the same quantity and the path they took; the two must agree group by
+    // group, so a kernel that takes another path than its capacity implies is a failure.
+    const uint8_t *records =
+        slot.slot_packed.data() + proj.relative_offset + f11::dense_bytes_k(proj.rows, proj.k);
+    std::vector<uint32_t> words_bounded, words_global;
+    if (!f11_k_group_stage_words(records, proj.rows, proj.exception_range.offset, words_bounded, err) ||
+        !f11_k_group_stage_words(records, proj.rows, 0ull, words_global, err)) {
+        return false;
+    }
+    trace.total_groups = static_cast<uint32_t>(words_bounded.size());
+    const uint64_t path_bytes = static_cast<uint64_t>(words_bounded.size()) * 4ull;
+    DeviceBuffer path_buf;
+    if (!dispatcher.alloc_shared(path_bytes, path_buf, err)) {
+        return false;
+    }
+    auto run_f11_checked = [&](const ProjectionView &pv,
+                               const ProjectionBuffers &bufs,
+                               const F11GemvVariant &variant,
+                               const std::vector<uint32_t> &group_words,
+                               F11PathCheck &path) -> bool {
+        memset(path_buf.contents(), 0xFF, path_bytes);  // a group the kernel skips cannot match
+        const PathStatsTarget stats{&path_buf, path_buf.slice(0, path_bytes)};
+        if (!dispatcher.run_gemv_f11(pv, bufs, variant, &stats, err)) {
+            return false;
+        }
+        path = check_f11_k_path_words(group_words, variant.stage_words,
+                                      static_cast<const uint32_t *>(path_buf.contents()));
+        return true;
+    };
+    auto report_path = [&](const F11PathCheck &path, const std::string &stage) {
+        if (path.mismatches == 0) return;
+        push_failure(run_out, group_str, slot.desc.group_layer, slot.desc.expert, proj_idx,
+                     stage, path.first_mismatch_group, path.expected_word, path.actual_word,
+                     "GPU exception path words differ from the row records' prediction in " +
+                         std::to_string(path.mismatches) + " of " + std::to_string(path.groups) +
+                         " SIMD-groups");
+    };
 
     // Upload raw BF16 weights and BF16 input vector(s).
     DeviceBuffer bf16_w_buf;
@@ -375,9 +392,12 @@ bool run_projection_parity(const Dispatcher &dispatcher,
     pv_f11b.output_f32 = y_f32_from_f11b.slice(0, n_rows * 4ull);
     pv_f11b.output_flags = kOutputBf16 | kOutputF32;
 
-    if (!dispatcher.run_gemv(pv_f11b, {&slot_buf, &bounded_exc_buf, &x_f11b_buf, &y_bf16_from_f11b, &y_f32_from_f11b}, err)) {
+    if (!run_f11_checked(pv_f11b, {&slot_buf, &bounded_exc_buf, &x_f11b_buf, &y_bf16_from_f11b, &y_f32_from_f11b},
+                         kF11ControlVariant, words_bounded, trace.control_bounded_path)) {
         return false;
     }
+    trace.fallback_groups = trace.control_bounded_path.predicted_direct;
+    report_path(trace.control_bounded_path, "f11_path_bounded");
 
     const auto *f11b_y16 = static_cast<const uint16_t *>(y_bf16_from_f11b.contents());
     const auto *f11b_y32_f = static_cast<const float *>(y_f32_from_f11b.contents());
@@ -412,9 +432,11 @@ bool run_projection_parity(const Dispatcher &dispatcher,
         pv_f11g.output_bf16 = y_bf16_from_f11g.slice(0, n_rows * 2ull);
         pv_f11g.output_f32 = y_f32_from_f11g.slice(0, n_rows * 4ull);
 
-        if (!dispatcher.run_gemv(pv_f11g, {&slot_buf, global_exc_buf, &x_f11g_buf, &y_bf16_from_f11g, &y_f32_from_f11g}, err)) {
+        if (!run_f11_checked(pv_f11g, {&slot_buf, global_exc_buf, &x_f11g_buf, &y_bf16_from_f11g, &y_f32_from_f11g},
+                             kF11ControlVariant, words_global, trace.control_global_path)) {
             return false;
         }
+        report_path(trace.control_global_path, "f11_path_global");
         const auto *f11g_y16 = static_cast<const uint16_t *>(y_bf16_from_f11g.contents());
         const auto *f11g_y32_u = static_cast<const uint32_t *>(y_f32_from_f11g.contents());
         const auto *f11g_y32_f = static_cast<const float *>(y_f32_from_f11g.contents());
@@ -436,6 +458,69 @@ bool run_projection_parity(const Dispatcher &dispatcher,
         if (out_f11g_bf16) {
             f11g_y16_copy.assign(f11g_y16, f11g_y16 + n_rows);
             *out_f11g_bf16 = std::move(f11g_y16_copy);
+        }
+    }
+
+    // 5b. Every other F11 kernel variant on both bindings, against the same BF16 outputs.
+    {
+        DeviceBuffer y_bf16_var, y_f32_var;
+        if (!dispatcher.alloc_shared(n_rows * 2ull, y_bf16_var, err) ||
+            !dispatcher.alloc_shared(n_rows * 4ull, y_f32_var, err)) {
+            return false;
+        }
+        const auto *var_y16 = static_cast<const uint16_t *>(y_bf16_var.contents());
+        const auto *var_y32_u = static_cast<const uint32_t *>(y_f32_var.contents());
+        auto compare_variant = [&](const std::string &stage_prefix, uint64_t &f32_diffs, uint64_t &bf16_diffs) {
+            f32_diffs = count_u32_diffs(bf16_y32_u, var_y32_u, n_rows, diff_idx, exp32, act32);
+            if (f32_diffs != 0) {
+                push_failure(run_out, group_str, slot.desc.group_layer, slot.desc.expert, proj_idx,
+                             stage_prefix + "_f32", diff_idx, exp32, act32,
+                             "F11 variant GEMV FP32 differs from Metal BF16 GEMV");
+            }
+            bf16_diffs = count_u16_diffs(bf16_y16, var_y16, n_rows, diff_idx, exp16, act16);
+            if (bf16_diffs != 0) {
+                push_failure(run_out, group_str, slot.desc.group_layer, slot.desc.expert, proj_idx,
+                             stage_prefix + "_bf16", diff_idx, exp16, act16,
+                             "F11 variant GEMV BF16 differs from Metal BF16 GEMV");
+            }
+        };
+        for (F11DecodeKind decode : kF11DecodeKinds) {
+            for (uint32_t stage_words : kF11StageWordChoices) {
+                F11VariantParity vp;
+                vp.variant = F11GemvVariant{decode, stage_words};
+                if (decode == kF11ControlVariant.decode && stage_words == kF11ControlVariant.stage_words) {
+                    continue;
+                }
+                const std::string name = f11_gemv_variant_name(vp.variant);
+
+                ProjectionView pv_var = pv_f11b;
+                pv_var.output_bf16 = y_bf16_var.slice(0, n_rows * 2ull);
+                pv_var.output_f32 = y_f32_var.slice(0, n_rows * 4ull);
+                memset(y_bf16_var.contents(), 0xFF, n_rows * 2ull);
+                memset(y_f32_var.contents(), 0xFF, n_rows * 4ull);
+                if (!run_f11_checked(pv_var, {&slot_buf, &bounded_exc_buf, &x_f11b_buf, &y_bf16_var, &y_f32_var},
+                                     vp.variant, words_bounded, vp.bounded_path)) {
+                    return false;
+                }
+                compare_variant("f11_" + name + "_bounded", vp.bounded_f32_diffs, vp.bounded_bf16_diffs);
+                report_path(vp.bounded_path, "f11_" + name + "_path_bounded");
+
+                vp.ran_global_exc = (global_exc_buf != nullptr);
+                if (global_exc_buf) {
+                    pv_var.exception_mode = ExceptionBindingMode::kGlobalList;
+                    pv_var.exceptions = global_exc_buf->slice(0, global_exc_buf->bytes());
+                    pv_var.input = x_f11g_buf.slice(0, n_k * 2ull);
+                    memset(y_bf16_var.contents(), 0xFF, n_rows * 2ull);
+                    memset(y_f32_var.contents(), 0xFF, n_rows * 4ull);
+                    if (!run_f11_checked(pv_var, {&slot_buf, global_exc_buf, &x_f11g_buf, &y_bf16_var, &y_f32_var},
+                                         vp.variant, words_global, vp.global_path)) {
+                        return false;
+                    }
+                    compare_variant("f11_" + name + "_global", vp.global_f32_diffs, vp.global_bf16_diffs);
+                    report_path(vp.global_path, "f11_" + name + "_path_global");
+                }
+                trace.variants.push_back(vp);
+            }
         }
     }
 

@@ -12,6 +12,7 @@
 #include "metal/compute/types.h"
 #include "metal/compute/validate.h"
 #include "metal/weights/store.h"
+#include "f11_fixtures.h"
 #include "report.h"
 
 namespace {
@@ -541,6 +542,171 @@ void test_f11_k_bindings() {
 }
 
 // Reports must stay valid JSON on failure, mark skipped comparisons, and name no local path.
+// f11::dec4 is the reference the Metal four-value decode is ported from. Check it against
+// the one-value-at-a-time decode for all 4,096 code combinations at every cursor alignment.
+void test_dec4_reference() {
+    uint64_t rnd = 0x1234abcdULL;
+    for (uint32_t c12 = 0; c12 < 4096u; ++c12) {
+        for (uint32_t align = 0; align < 4u; ++align) {
+            for (int rep = 0; rep < 3; ++rep) {
+                rnd = fixtures::mix64(rnd);
+                const uint32_t raw = static_cast<uint32_t>(rnd);
+                const uint32_t base = static_cast<uint32_t>((rnd >> 32) % 250u);
+                uint8_t list[16];
+                for (int i = 0; i < 16; ++i) list[i] = static_cast<uint8_t>(fixtures::mix64(rnd + i) >> 17);
+                const uint32_t start = 4u + align;  // cursor inside the list, at this alignment
+                uint32_t ew0 = 0, ew1 = 0;
+                memcpy(&ew0, list + 4, 4);
+                memcpy(&ew1, list + 8, 4);
+
+                uint16_t want[4];
+                uint32_t want_cur = start;
+                for (uint32_t m = 0; m < 4u; ++m) {
+                    const uint32_t code = (c12 >> (3u * m)) & 7u;
+                    const uint32_t rb = (raw >> (8u * m)) & 0xffu;
+                    const uint32_t e = code == 7u ? list[want_cur++] : base + code;
+                    want[m] = static_cast<uint16_t>(((rb & 0x80u) << 8) | (e << 7) | (rb & 0x7fu));
+                }
+
+                uint32_t cur = start, ab = 0, cd = 0;
+                f11::dec4(raw, c12, base * 0x01010101u, ew0, ew1, cur, ab, cd);
+                const bool same = cur == want_cur &&
+                                  (ab & 0xffffu) == want[0] && (ab >> 16) == want[1] &&
+                                  (cd & 0xffffu) == want[2] && (cd >> 16) == want[3];
+                if (!same) {
+                    fail("dec4_reference", "c12=" + std::to_string(c12) + " align=" + std::to_string(align));
+                    return;
+                }
+            }
+        }
+    }
+}
+
+void test_f11_fixtures_and_stage_words() {
+    // Every code combination at every cursor alignment, once the list start takes all four
+    // residues. One residue alone must not be enough, or the alignment axis tests nothing.
+    {
+        const auto w = fixtures::make_code_combo_matrix(77ULL);
+        const int32_t rows = fixtures::kComboRows, k = fixtures::kComboK;
+        std::vector<uint8_t> seen(4u * 4096u, 0);
+        size_t covered_by_first = 0;
+        for (uint64_t pad = 0; pad < 4; ++pad) {
+            std::vector<uint8_t> blk(f11::expert_block_bytes(rows, k), 0), esc;
+            const uint64_t base = 2000ull + pad;
+            CHECK(f11::encode_k(w.data(), rows, k, blk.data(), esc, base), "combo_encode", "encode_k failed");
+            std::vector<uint16_t> back(w.size());
+            CHECK(f11::decode_k(blk.data(), rows, k, esc.data(), base, esc.size(), back.data()) && back == w,
+                  "combo_roundtrip", "combo matrix does not round-trip");
+            fixtures::mark_code_coverage(blk.data(), rows, k, 0ull, seen);
+            if (pad == 0) {
+                for (uint8_t f : seen) covered_by_first += f;
+            }
+        }
+        size_t covered = 0;
+        for (uint8_t f : seen) covered += f;
+        CHECK(covered == 4u * 4096u, "combo_coverage",
+              "covered " + std::to_string(covered) + " of 16384 (alignment, combination) pairs");
+        CHECK(covered_by_first < 4u * 4096u, "combo_needs_all_residues", "one list start already covers every pair");
+    }
+
+    // Capacity fixtures: the row records give exactly the intended words per SIMD-group, and
+    // the path words derived from them separate "at capacity" from "one over".
+    for (uint32_t capacity : {32u, 64u, 96u, 128u, 256u}) {
+        const std::string tag = "stage_" + std::to_string(capacity);
+        const int32_t rows = fixtures::kStageRows, k = fixtures::kStageK;
+        const auto w = fixtures::make_stage_capacity_matrix(capacity, 900ULL + capacity);
+        const auto targets = fixtures::stage_capacity_targets(capacity);
+        std::vector<uint8_t> blk(f11::expert_block_bytes(rows, k), 0), esc;
+        const uint64_t base = 4000ull;
+        CHECK(f11::encode_k(w.data(), rows, k, blk.data(), esc, base), tag.c_str(), "encode_k failed");
+        const uint8_t *records = blk.data() + f11::dense_bytes_k(rows, k);
+
+        ComputeError err;
+        std::vector<uint32_t> bounded, global, shifted;
+        CHECK(f11_k_group_stage_words(records, rows, base, bounded, err) && bounded == targets,
+              tag.c_str(), "bounded-window words differ from the fixture's targets");
+        CHECK(f11_k_group_stage_words(records, rows, 0ull, global, err) && global == targets,
+              tag.c_str(), "global-list words differ from the fixture's targets (base is a multiple of 4)");
+        CHECK(!f11_k_group_stage_words(records, rows, base + 1ull, shifted, err) && err.field == "f11_records",
+              tag.c_str(), "a base above the first record was accepted");
+
+        std::vector<uint32_t> gpu(targets.size());
+        for (size_t g = 0; g < targets.size(); ++g) gpu[g] = f11_k_path_word(targets[g], capacity);
+        F11PathCheck pc = check_f11_k_path_words(bounded, capacity, gpu.data());
+        CHECK(pc.groups == 8u && pc.mismatches == 0u && pc.predicted_direct == 3u && pc.gpu_direct == 3u &&
+                  pc.max_words == 2u * capacity + 3u,
+              tag.c_str(), "path words of a matching kernel were not accepted");
+        CHECK((gpu[0] & kF11PathDirectBit) == 0u && (gpu[1] & kF11PathDirectBit) != 0u,
+              tag.c_str(), "at-capacity group is not staged or one-over group is not direct");
+
+        // A kernel that sent the at-capacity group to the direct path must be reported.
+        gpu[0] |= kF11PathDirectBit;
+        pc = check_f11_k_path_words(bounded, capacity, gpu.data());
+        CHECK(pc.mismatches == 1u && pc.first_mismatch_group == 0u && pc.gpu_direct == 4u &&
+                  pc.expected_word == capacity && pc.actual_word == (capacity | kF11PathDirectBit),
+              tag.c_str(), "a forced direct read was not reported as a path mismatch");
+
+        // No staging at all: every group is direct, whatever it needs.
+        for (size_t g = 0; g < targets.size(); ++g) gpu[g] = f11_k_path_word(targets[g], 0u);
+        pc = check_f11_k_path_words(bounded, 0u, gpu.data());
+        CHECK(pc.mismatches == 0u && pc.predicted_direct == 8u, tag.c_str(), "stage_words 0 must predict direct reads");
+    }
+
+    // The alignment is taken after the base is subtracted: the same records can need another
+    // number of words under the global list than under a bounded window.
+    {
+        f11::RecK recs[4] = {};
+        recs[0].start = 1003u;
+        recs[1].start = 1003u;
+        recs[2].start = 1003u;
+        recs[3].start = 1003u;
+        recs[3].n = 2;
+        ComputeError err;
+        std::vector<uint32_t> bounded, global;
+        CHECK(f11_k_group_stage_words(reinterpret_cast<const uint8_t *>(recs), 4, 1003ull, bounded, err) &&
+                  f11_k_group_stage_words(reinterpret_cast<const uint8_t *>(recs), 4, 0ull, global, err) &&
+                  bounded.size() == 1 && bounded[0] == 2u && global[0] == 3u,
+              "stage_words_alignment", "expected 2 words bounded and 3 words global");
+    }
+
+    CHECK(f11_gemv_variant_supported(kF11ControlVariant) &&
+              f11_gemv_variant_supported(F11GemvVariant{F11DecodeKind::kDec4Words, 0u}) &&
+              !f11_gemv_variant_supported(F11GemvVariant{F11DecodeKind::kScalar, 100u}),
+          "variant_supported", "variant table mismatch");
+    CHECK(f11_gemv_variant_name(kF11ControlVariant) == "scalar_s256" &&
+              f11_gemv_variant_name(F11GemvVariant{F11DecodeKind::kDec4Words, 0u}) == "dec4w_s0" &&
+              f11_gemv_variant_name(F11GemvVariant{F11DecodeKind::kDec4Bytes, 96u}) == "dec4b_s96",
+          "variant_name", "variant names must match the kernel names");
+}
+
+void test_path_stats_slice() {
+    ProjectionView v;
+    v.rows = 16;
+    v.k = 512;
+    v.layout = WeightLayout::kF11K;
+    v.weights = BufferSlice{1, 1 << 20, 0, 1 << 16};
+    v.exceptions = BufferSlice{2, 4096, 0, 4096};
+    v.input = BufferSlice{3, 4096, 0, 1024};
+    v.output_bf16 = BufferSlice{4, 4096, 0, 32};
+    v.output_f32 = BufferSlice{4, 4096, 64, 64};
+    v.output_flags = kOutputBf16 | kOutputF32;
+
+    ComputeError err;
+    CHECK(validate_path_stats_slice(v, BufferSlice{5, 64, 0, 16}, err), "path_stats_ok", err.format());
+    CHECK(!validate_path_stats_slice(v, BufferSlice{5, 64, 0, 12}, err) && err.field == "path_stats",
+          "path_stats_short", "a slice shorter than rows / 4 words was accepted");
+    CHECK(!validate_path_stats_slice(v, BufferSlice{5, 64, 2, 16}, err) && err.field == "path_stats",
+          "path_stats_align", "a misaligned slice was accepted");
+    CHECK(!validate_path_stats_slice(v, BufferSlice{4, 4096, 96, 16}, err) && err.field == "overlap",
+          "path_stats_overlap_f32", "a slice inside output_f32 was accepted");
+    CHECK(!validate_path_stats_slice(v, BufferSlice{2, 4096, 128, 16}, err) && err.field == "overlap",
+          "path_stats_overlap_exc", "a slice inside the exceptions was accepted");
+    ProjectionView bf16 = v;
+    bf16.layout = WeightLayout::kBf16RowMajor;
+    CHECK(!validate_path_stats_slice(bf16, BufferSlice{5, 64, 0, 16}, err) && err.field == "path_stats",
+          "path_stats_bf16", "path stats were accepted for a BF16 view");
+}
+
 void test_report_helpers() {
     using namespace stbl::metal::compute::report;
 
@@ -599,6 +765,9 @@ int main() {
     test_swiglu_bf16_ref();
     test_views_and_validators();
     test_f11_k_bindings();
+    test_dec4_reference();
+    test_f11_fixtures_and_stage_words();
+    test_path_stats_slice();
     test_report_helpers();
 
     if (g_failures == 0) {

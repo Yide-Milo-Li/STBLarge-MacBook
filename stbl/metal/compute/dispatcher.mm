@@ -5,6 +5,7 @@ using StblMTLBuffer = id<MTLBuffer>;
 
 #include "metal/compute/dispatcher.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -25,7 +26,7 @@ struct F11DecodeViewParams {
     uint64_t exc_base_sub;
     uint32_t rows;
     uint32_t k;
-    uint32_t reserved0;
+    uint32_t decode_kind;
     uint32_t reserved1;
 };
 static_assert(sizeof(F11DecodeViewParams) == 48, "F11DecodeViewParams layout");
@@ -42,19 +43,20 @@ struct GemvBf16ViewParams {
 };
 static_assert(sizeof(GemvBf16ViewParams) == 48, "GemvBf16ViewParams layout");
 
-struct GemvF11ScalarViewParams {
+struct GemvF11ViewParams {
     uint64_t w_offset_bytes;
     uint64_t exc_offset_bytes;
     uint64_t x_offset_bytes;
     uint64_t y_bf16_offset_bytes;
     uint64_t y_f32_offset_bytes;
     uint64_t exc_base_sub;
+    uint64_t path_offset_bytes;
     uint32_t rows;
     uint32_t k;
     uint32_t output_flags;
     uint32_t reserved;
 };
-static_assert(sizeof(GemvF11ScalarViewParams) == 64, "GemvF11ScalarViewParams layout");
+static_assert(sizeof(GemvF11ViewParams) == 72, "GemvF11ViewParams layout");
 
 struct SwiGluViewParams {
     uint64_t gu_offset_bytes;
@@ -228,6 +230,11 @@ bool wait_and_check_cmd(id<MTLCommandBuffer> cmd, const char *stage, ComputeErro
 
 }  // namespace
 
+struct F11VariantPipeline {
+    F11GemvVariant variant;
+    id<MTLComputePipelineState> pso = nil;
+};
+
 struct DeviceBuffer::Impl {
     StblMTLBuffer mtl_buf = nil;
     uint64_t length = 0;
@@ -268,8 +275,9 @@ struct Dispatcher::Impl {
     id<MTLBuffer> dummy_buf = nil;
 
     id<MTLComputePipelineState> pso_f11_decode = nil;
+    id<MTLComputePipelineState> pso_f11_decode_dec4 = nil;
     id<MTLComputePipelineState> pso_gemv_bf16 = nil;
-    id<MTLComputePipelineState> pso_gemv_f11_scalar = nil;
+    std::vector<F11VariantPipeline> f11_variants;
     id<MTLComputePipelineState> pso_swiglu = nil;
 
     id<MTLComputePipelineState> pso_phase0_f11_decode = nil;
@@ -278,6 +286,35 @@ struct Dispatcher::Impl {
 
     DeviceCapabilities caps;
     CompilerSettings settings;
+
+    id<MTLComputePipelineState> f11_pso(const F11GemvVariant &v) const {
+        for (const auto &e : f11_variants) {
+            if (e.variant.decode == v.decode && e.variant.stage_words == v.stage_words) return e.pso;
+        }
+        return nil;
+    }
+
+    // Everything that can refuse a GEMV dispatch, in one place for run_gemv, run_gemv_f11 and
+    // time_gemv_batch. f11_variant is ignored for a BF16 view.
+    bool check_gemv(const ProjectionView &view,
+                    const ProjectionBuffers &bufs,
+                    const F11GemvVariant &f11_variant,
+                    const PathStatsTarget *stats,
+                    ComputeError &err) const;
+
+    // Adds one GEMV dispatch to an open encoder. The view must have passed check_gemv.
+    void encode_gemv(id<MTLComputeCommandEncoder> enc,
+                     const ProjectionView &view,
+                     const ProjectionBuffers &bufs,
+                     const F11GemvVariant &f11_variant,
+                     const PathStatsTarget *stats) const;
+
+    bool run_decode(const DecodeView &view,
+                    const DecodeBuffers &bufs,
+                    id<MTLComputePipelineState> pso,
+                    uint32_t decode_kind,
+                    const char *stage,
+                    ComputeError &err) const;
 };
 
 Dispatcher::Dispatcher(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -370,10 +407,21 @@ bool Dispatcher::create(const std::string &kernels_path,
         };
 
         if (!check_pso(@"f11_decode_k_view", 128, impl->pso_f11_decode) ||
+            !check_pso(@"f11_decode_k_dec4_view", 128, impl->pso_f11_decode_dec4) ||
             !check_pso(@"gemv_bf16_k_view", 128, impl->pso_gemv_bf16) ||
-            !check_pso(@"gemv_f11_k_scalar_view", 128, impl->pso_gemv_f11_scalar) ||
             !check_pso(@"swiglu_bf16_view", 256, impl->pso_swiglu)) {
             return false;
+        }
+        for (F11DecodeKind decode : kF11DecodeKinds) {
+            for (uint32_t stage_words : kF11StageWordChoices) {
+                F11VariantPipeline entry;
+                entry.variant = F11GemvVariant{decode, stage_words};
+                const std::string fn = "gemv_f11_k_" + f11_gemv_variant_name(entry.variant) + "_view";
+                if (!check_pso([NSString stringWithUTF8String:fn.c_str()], 128, entry.pso)) {
+                    return false;
+                }
+                impl->f11_variants.push_back(entry);
+            }
         }
 
         if (!phase0_src.empty()) {
@@ -468,7 +516,12 @@ bool Dispatcher::bind_f11_k_block(DeviceBuffer &weights, const F11KBinding &bind
                                               weights.bytes(), binding, err);
 }
 
-bool Dispatcher::run_f11_decode(const DecodeView &view, const DecodeBuffers &bufs, ComputeError &err) const {
+bool Dispatcher::Impl::run_decode(const DecodeView &view,
+                                  const DecodeBuffers &bufs,
+                                  id<MTLComputePipelineState> pso,
+                                  uint32_t decode_kind,
+                                  const char *stage,
+                                  ComputeError &err) const {
     if (!validate_decode_view(view, err)) {
         return false;
     }
@@ -483,24 +536,22 @@ bool Dispatcher::run_f11_decode(const DecodeView &view, const DecodeBuffers &buf
     }
 
     @autoreleasepool {
-        const uint64_t exc_sub =
-            (view.exception_mode == ExceptionBindingMode::kBoundedWindow) ? view.exception_base : 0ull;
         F11DecodeViewParams params{
             view.weights.offset_bytes,
             view.exceptions.offset_bytes,
             view.output_bf16.offset_bytes,
-            exc_sub,
+            exception_base_sub(view.exception_mode, view.exception_base),
             static_cast<uint32_t>(view.rows),
             static_cast<uint32_t>(view.k),
-            0u,
+            decode_kind,
             0u,
         };
-        id<MTLCommandBuffer> cmd = [impl_->queue commandBuffer];
+        id<MTLCommandBuffer> cmd = [queue commandBuffer];
         if (!cmd) return set_err(err, "command_buffer", "failed creating command buffer");
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
         if (!enc) return set_err(err, "command_encoder", "failed creating compute encoder");
 
-        [enc setComputePipelineState:impl_->pso_f11_decode];
+        [enc setComputePipelineState:pso];
         [enc setBuffer:bufs.weights->impl_->mtl_buf offset:0 atIndex:0];
         [enc setBuffer:bufs.exceptions->impl_->mtl_buf offset:0 atIndex:1];
         [enc setBuffer:bufs.output_bf16->impl_->mtl_buf offset:0 atIndex:2];
@@ -508,11 +559,30 @@ bool Dispatcher::run_f11_decode(const DecodeView &view, const DecodeBuffers &buf
         const NSUInteger tgs = static_cast<NSUInteger>((static_cast<uint64_t>(view.rows) * 8ull + 127ull) / 128ull);
         [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         [enc endEncoding];
-        return wait_and_check_cmd(cmd, "f11_decode_k_view", err);
+        return wait_and_check_cmd(cmd, stage, err);
     }
 }
 
-bool Dispatcher::run_gemv(const ProjectionView &view, const ProjectionBuffers &bufs, ComputeError &err) const {
+bool Dispatcher::run_f11_decode(const DecodeView &view, const DecodeBuffers &bufs, ComputeError &err) const {
+    return impl_->run_decode(view, bufs, impl_->pso_f11_decode, 0u, "f11_decode_k_view", err);
+}
+
+bool Dispatcher::run_f11_decode_dec4(const DecodeView &view,
+                                     const DecodeBuffers &bufs,
+                                     F11DecodeKind kind,
+                                     ComputeError &err) const {
+    if (kind != F11DecodeKind::kDec4Bytes && kind != F11DecodeKind::kDec4Words) {
+        return set_err(err, "decode_kind", "run_f11_decode_dec4 takes kDec4Bytes or kDec4Words");
+    }
+    return impl_->run_decode(view, bufs, impl_->pso_f11_decode_dec4, static_cast<uint32_t>(kind),
+                             "f11_decode_k_dec4_view", err);
+}
+
+bool Dispatcher::Impl::check_gemv(const ProjectionView &view,
+                                  const ProjectionBuffers &bufs,
+                                  const F11GemvVariant &f11_variant,
+                                  const PathStatsTarget *stats,
+                                  ComputeError &err) const {
     if (!validate_projection_view(view, err)) {
         return false;
     }
@@ -520,79 +590,162 @@ bool Dispatcher::run_gemv(const ProjectionView &view, const ProjectionBuffers &b
         !check_buf_matches(bufs.input, view.input, "input", err)) {
         return false;
     }
-    if (view.layout == WeightLayout::kF11K &&
-        (!check_buf_matches(bufs.exceptions, view.exceptions, "exceptions", err) ||
-         !bufs.weights->impl_->f11_k_bindings.match(view.weights, view.rows, view.k,
-                                                    view.exception_base, view.exception_length, err))) {
+    if (view.layout == WeightLayout::kF11K) {
+        if (!check_buf_matches(bufs.exceptions, view.exceptions, "exceptions", err) ||
+            !bufs.weights->impl_->f11_k_bindings.match(view.weights, view.rows, view.k,
+                                                       view.exception_base, view.exception_length, err)) {
+            return false;
+        }
+        if (f11_pso(f11_variant) == nil) {
+            return set_err(err, "f11_variant",
+                           "unsupported F11 GEMV variant: " + f11_gemv_variant_name(f11_variant));
+        }
+    }
+    if ((view.output_flags & kOutputBf16) != 0 &&
+        !check_buf_matches(bufs.output_bf16, view.output_bf16, "output_bf16", err)) {
         return false;
     }
+    if ((view.output_flags & kOutputF32) != 0 &&
+        !check_buf_matches(bufs.output_f32, view.output_f32, "output_f32", err)) {
+        return false;
+    }
+    if (stats) {
+        if (!validate_path_stats_slice(view, stats->slice, err) ||
+            !check_buf_matches(stats->buffer, stats->slice, "path_stats", err)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void Dispatcher::Impl::encode_gemv(id<MTLComputeCommandEncoder> enc,
+                                   const ProjectionView &view,
+                                   const ProjectionBuffers &bufs,
+                                   const F11GemvVariant &f11_variant,
+                                   const PathStatsTarget *stats) const {
     const bool has_bf16 = (view.output_flags & kOutputBf16) != 0;
     const bool has_f32 = (view.output_flags & kOutputF32) != 0;
-    if (has_bf16 && !check_buf_matches(bufs.output_bf16, view.output_bf16, "output_bf16", err)) {
-        return false;
-    }
-    if (has_f32 && !check_buf_matches(bufs.output_f32, view.output_f32, "output_f32", err)) {
-        return false;
-    }
+    id<MTLBuffer> y16_buf = has_bf16 ? bufs.output_bf16->impl_->mtl_buf : dummy_buf;
+    id<MTLBuffer> y32_buf = has_f32 ? bufs.output_f32->impl_->mtl_buf : dummy_buf;
+    const uint64_t y16_off = has_bf16 ? view.output_bf16.offset_bytes : 0ull;
+    const uint64_t y32_off = has_f32 ? view.output_f32.offset_bytes : 0ull;
+    const NSUInteger tgs = static_cast<NSUInteger>((static_cast<uint64_t>(view.rows) + 15ull) / 16ull);
 
+    if (view.layout == WeightLayout::kBf16RowMajor) {
+        GemvBf16ViewParams params{
+            view.weights.offset_bytes,
+            view.input.offset_bytes,
+            y16_off,
+            y32_off,
+            static_cast<uint32_t>(view.rows),
+            static_cast<uint32_t>(view.k),
+            view.output_flags,
+            0u,
+        };
+        [enc setComputePipelineState:pso_gemv_bf16];
+        [enc setBuffer:bufs.weights->impl_->mtl_buf offset:0 atIndex:0];
+        [enc setBuffer:bufs.input->impl_->mtl_buf offset:0 atIndex:1];
+        [enc setBuffer:y16_buf offset:0 atIndex:2];
+        [enc setBuffer:y32_buf offset:0 atIndex:3];
+        [enc setBytes:&params length:sizeof(params) atIndex:4];
+    } else {
+        GemvF11ViewParams params{
+            view.weights.offset_bytes,
+            view.exceptions.offset_bytes,
+            view.input.offset_bytes,
+            y16_off,
+            y32_off,
+            exception_base_sub(view.exception_mode, view.exception_base),
+            stats ? stats->slice.offset_bytes : 0ull,
+            static_cast<uint32_t>(view.rows),
+            static_cast<uint32_t>(view.k),
+            view.output_flags | (stats ? static_cast<uint32_t>(kOutputPathStats) : 0u),
+            0u,
+        };
+        [enc setComputePipelineState:f11_pso(f11_variant)];
+        [enc setBuffer:bufs.weights->impl_->mtl_buf offset:0 atIndex:0];
+        [enc setBuffer:bufs.exceptions->impl_->mtl_buf offset:0 atIndex:1];
+        [enc setBuffer:bufs.input->impl_->mtl_buf offset:0 atIndex:2];
+        [enc setBuffer:y16_buf offset:0 atIndex:3];
+        [enc setBuffer:y32_buf offset:0 atIndex:4];
+        [enc setBuffer:(stats ? stats->buffer->impl_->mtl_buf : dummy_buf) offset:0 atIndex:5];
+        [enc setBytes:&params length:sizeof(params) atIndex:6];
+    }
+    [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+bool Dispatcher::run_gemv(const ProjectionView &view, const ProjectionBuffers &bufs, ComputeError &err) const {
+    return run_gemv_f11_or_bf16(view, bufs, kF11ControlVariant, nullptr, err);
+}
+
+bool Dispatcher::run_gemv_f11(const ProjectionView &view,
+                              const ProjectionBuffers &bufs,
+                              const F11GemvVariant &variant,
+                              const PathStatsTarget *stats,
+                              ComputeError &err) const {
+    if (view.layout != WeightLayout::kF11K) {
+        return set_err(err, "layout", "run_gemv_f11 takes an F11 K view");
+    }
+    return run_gemv_f11_or_bf16(view, bufs, variant, stats, err);
+}
+
+bool Dispatcher::run_gemv_f11_or_bf16(const ProjectionView &view,
+                                      const ProjectionBuffers &bufs,
+                                      const F11GemvVariant &f11_variant,
+                                      const PathStatsTarget *stats,
+                                      ComputeError &err) const {
+    if (!impl_->check_gemv(view, bufs, f11_variant, stats, err)) {
+        return false;
+    }
     @autoreleasepool {
-        id<MTLBuffer> y16_buf = has_bf16 ? bufs.output_bf16->impl_->mtl_buf : impl_->dummy_buf;
-        id<MTLBuffer> y32_buf = has_f32 ? bufs.output_f32->impl_->mtl_buf : impl_->dummy_buf;
-        const uint64_t y16_off = has_bf16 ? view.output_bf16.offset_bytes : 0ull;
-        const uint64_t y32_off = has_f32 ? view.output_f32.offset_bytes : 0ull;
-
         id<MTLCommandBuffer> cmd = [impl_->queue commandBuffer];
         if (!cmd) return set_err(err, "command_buffer", "failed creating command buffer");
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
         if (!enc) return set_err(err, "command_encoder", "failed creating compute encoder");
+        impl_->encode_gemv(enc, view, bufs, f11_variant, stats);
+        [enc endEncoding];
+        return wait_and_check_cmd(cmd, view.layout == WeightLayout::kBf16RowMajor ? "gemv_bf16_k_view" : "gemv_f11_k_view",
+                                  err);
+    }
+}
 
-        const NSUInteger tgs = static_cast<NSUInteger>((static_cast<uint64_t>(view.rows) + 15ull) / 16ull);
-        if (view.layout == WeightLayout::kBf16RowMajor) {
-            GemvBf16ViewParams params{
-                view.weights.offset_bytes,
-                view.input.offset_bytes,
-                y16_off,
-                y32_off,
-                static_cast<uint32_t>(view.rows),
-                static_cast<uint32_t>(view.k),
-                view.output_flags,
-                0u,
-            };
-            [enc setComputePipelineState:impl_->pso_gemv_bf16];
-            [enc setBuffer:bufs.weights->impl_->mtl_buf offset:0 atIndex:0];
-            [enc setBuffer:bufs.input->impl_->mtl_buf offset:0 atIndex:1];
-            [enc setBuffer:y16_buf offset:0 atIndex:2];
-            [enc setBuffer:y32_buf offset:0 atIndex:3];
-            [enc setBytes:&params length:sizeof(params) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            [enc endEncoding];
-            return wait_and_check_cmd(cmd, "gemv_bf16_k_view", err);
-        } else {
-            const uint64_t exc_sub =
-                (view.exception_mode == ExceptionBindingMode::kBoundedWindow) ? view.exception_base : 0ull;
-            GemvF11ScalarViewParams params{
-                view.weights.offset_bytes,
-                view.exceptions.offset_bytes,
-                view.input.offset_bytes,
-                y16_off,
-                y32_off,
-                exc_sub,
-                static_cast<uint32_t>(view.rows),
-                static_cast<uint32_t>(view.k),
-                view.output_flags,
-                0u,
-            };
-            [enc setComputePipelineState:impl_->pso_gemv_f11_scalar];
-            [enc setBuffer:bufs.weights->impl_->mtl_buf offset:0 atIndex:0];
-            [enc setBuffer:bufs.exceptions->impl_->mtl_buf offset:0 atIndex:1];
-            [enc setBuffer:bufs.input->impl_->mtl_buf offset:0 atIndex:2];
-            [enc setBuffer:y16_buf offset:0 atIndex:3];
-            [enc setBuffer:y32_buf offset:0 atIndex:4];
-            [enc setBytes:&params length:sizeof(params) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            [enc endEncoding];
-            return wait_and_check_cmd(cmd, "gemv_f11_k_scalar_view", err);
+bool Dispatcher::time_gemv_batch(const ProjectionView *views,
+                                 const ProjectionBuffers *bufs,
+                                 size_t count,
+                                 const F11GemvVariant &f11_variant,
+                                 GemvTiming &timing,
+                                 ComputeError &err) const {
+    timing = GemvTiming{};
+    err = ComputeError{};
+    if (!bufs) {
+        return set_err(err, "batch", "projection batch needs buffers");
+    }
+    if (!validate_projection_batch(views, count, err)) {
+        return false;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (!impl_->check_gemv(views[i], bufs[i], f11_variant, nullptr, err)) {
+            return false;
         }
+    }
+    @autoreleasepool {
+        id<MTLCommandBuffer> cmd = [impl_->queue commandBuffer];
+        if (!cmd) return set_err(err, "command_buffer", "failed creating command buffer");
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        if (!enc) return set_err(err, "command_encoder", "failed creating compute encoder");
+        for (size_t i = 0; i < count; ++i) {
+            impl_->encode_gemv(enc, views[i], bufs[i], f11_variant, nullptr);
+        }
+        [enc endEncoding];
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!wait_and_check_cmd(cmd, "gemv_batch", err)) {
+            return false;
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        timing.dispatches = static_cast<uint32_t>(count);
+        timing.wall_seconds = std::chrono::duration<double>(t1 - t0).count();
+        timing.gpu_seconds = cmd.GPUEndTime - cmd.GPUStartTime;
+        return true;
     }
 }
 

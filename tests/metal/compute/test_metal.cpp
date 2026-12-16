@@ -23,6 +23,7 @@
 #include "metal/compute/types.h"
 #include "metal/compute/validate.h"
 #include "models/qwen4_moe/metal/expert_single.h"
+#include "f11_fixtures.h"
 #include "report.h"
 
 namespace {
@@ -110,6 +111,152 @@ struct CaseReport {
     uint32_t fallback_groups = 0;
     bool passed = false;
 };
+
+struct VariantSweep {
+    std::vector<uint32_t> bounded_words;  // exception words per SIMD-group, bounded window
+    std::vector<F11GemvVariant> variants;
+    std::vector<F11PathCheck> bounded_paths;  // per variant
+    std::vector<F11PathCheck> global_paths;   // per variant
+    uint32_t dispatches = 0;
+};
+
+uint64_t g_variant_dispatches = 0;
+
+// Runs the Metal BF16 GEMV and every F11 kernel variant on one matrix, under both exception
+// bindings, each bound to a buffer of exactly the size its view requires. Checks that the
+// BF16 kernel matches the host reference, that every variant matches the BF16 kernel bit for
+// bit with and without path words, and that the path each SIMD-group reports is the one its
+// row records predict for that variant.
+VariantSweep sweep_f11_variants(const Dispatcher &disp,
+                                const std::string &name,
+                                const std::vector<uint16_t> &w,
+                                int32_t rows,
+                                int32_t k,
+                                uint64_t exc_base,
+                                const std::vector<uint16_t> &x) {
+    VariantSweep out;
+    const char *tag = name.c_str();
+    ComputeError err;
+    const size_t nw = static_cast<size_t>(rows) * k;
+    const uint64_t blk_bytes = f11::expert_block_bytes(rows, k);
+    std::vector<uint8_t> blk(blk_bytes, 0), esc;
+    if (!f11::encode_k(w.data(), rows, k, blk.data(), esc, exc_base)) {
+        fail(tag, "encode_k failed");
+        return out;
+    }
+    const uint64_t b_len = std::max(esc.size() + f11::kSlack, (esc.size() & ~3ull) + 8ull);
+    const uint64_t g_end = exc_base + esc.size();
+    const uint64_t g_len = std::max(g_end + f11::kSlack, (g_end & ~3ull) + 8ull);
+    const uint64_t y16_bytes = static_cast<uint64_t>(rows) * 2ull;
+    const uint64_t y32_bytes = static_cast<uint64_t>(rows) * 4ull;
+    const uint64_t path_bytes = static_cast<uint64_t>(rows / 4) * 4ull;
+
+    DeviceBuffer w_bf16, w_f11, exc_b, exc_g, x_buf, y16_ref, y32_ref, y16, y32, path;
+    if (!(disp.alloc_shared(nw * 2ull, w_bf16, err) && disp.alloc_shared(blk_bytes, w_f11, err) &&
+          disp.alloc_shared(b_len, exc_b, err) && disp.alloc_shared(g_len, exc_g, err) &&
+          disp.alloc_shared(static_cast<uint64_t>(k) * 2ull, x_buf, err) &&
+          disp.alloc_shared(y16_bytes, y16_ref, err) && disp.alloc_shared(y32_bytes, y32_ref, err) &&
+          disp.alloc_shared(y16_bytes, y16, err) && disp.alloc_shared(y32_bytes, y32, err) &&
+          disp.alloc_shared(path_bytes, path, err))) {
+        fail(tag, err.format());
+        return out;
+    }
+    memcpy(w_bf16.contents(), w.data(), nw * 2ull);
+    memcpy(w_f11.contents(), blk.data(), blk_bytes);
+    memset(exc_b.contents(), 0, b_len);
+    memset(exc_g.contents(), 0, g_len);
+    if (!esc.empty()) {
+        memcpy(exc_b.contents(), esc.data(), esc.size());
+        memcpy(static_cast<uint8_t *>(exc_g.contents()) + exc_base, esc.data(), esc.size());
+    }
+    memcpy(x_buf.contents(), x.data(), static_cast<uint64_t>(k) * 2ull);
+    if (!disp.bind_f11_k_block(w_f11, F11KBinding{0, rows, k, exc_base, esc.size()}, err)) {
+        fail(tag, err.format());
+        return out;
+    }
+
+    ProjectionView pv_bf16;
+    pv_bf16.rows = rows;
+    pv_bf16.k = k;
+    pv_bf16.layout = WeightLayout::kBf16RowMajor;
+    pv_bf16.weights = w_bf16.slice(0, nw * 2ull);
+    pv_bf16.input = x_buf.slice(0, static_cast<uint64_t>(k) * 2ull);
+    pv_bf16.output_bf16 = y16_ref.slice(0, y16_bytes);
+    pv_bf16.output_f32 = y32_ref.slice(0, y32_bytes);
+    pv_bf16.output_flags = kOutputBf16 | kOutputF32;
+    if (!disp.run_gemv(pv_bf16, {&w_bf16, nullptr, &x_buf, &y16_ref, &y32_ref}, err)) {
+        fail(tag, err.format());
+        return out;
+    }
+    std::vector<float> host_f32(rows);
+    std::vector<uint16_t> host_bf16(rows);
+    gemv_bf16_ref(w.data(), rows, k, x.data(), host_f32.data(), host_bf16.data());
+    CHECK(memcmp(y32_ref.contents(), host_f32.data(), y32_bytes) == 0 &&
+              memcmp(y16_ref.contents(), host_bf16.data(), y16_bytes) == 0,
+          tag, "Metal BF16 GEMV differs from the host reference");
+
+    const uint8_t *records = blk.data() + f11::dense_bytes_k(rows, k);
+    std::vector<uint32_t> words_global;
+    if (!f11_k_group_stage_words(records, rows, exc_base, out.bounded_words, err) ||
+        !f11_k_group_stage_words(records, rows, 0ull, words_global, err)) {
+        fail(tag, err.format());
+        return out;
+    }
+
+    ProjectionView pv_b = pv_bf16;
+    pv_b.layout = WeightLayout::kF11K;
+    pv_b.weights = w_f11.slice(0, blk_bytes);
+    pv_b.exception_mode = ExceptionBindingMode::kBoundedWindow;
+    pv_b.exceptions = exc_b.slice(0, b_len);
+    pv_b.exception_base = exc_base;
+    pv_b.exception_length = esc.size();
+    pv_b.output_bf16 = y16.slice(0, y16_bytes);
+    pv_b.output_f32 = y32.slice(0, y32_bytes);
+    ProjectionView pv_g = pv_b;
+    pv_g.exception_mode = ExceptionBindingMode::kGlobalList;
+    pv_g.exceptions = exc_g.slice(0, g_len);
+
+    const PathStatsTarget stats{&path, path.slice(0, path_bytes)};
+    // One dispatch of a variant: outputs against the BF16 kernel, path words against the records.
+    const auto run_one = [&](const ProjectionView &pv, const DeviceBuffer &exc, const F11GemvVariant &v,
+                             const std::vector<uint32_t> *group_words, F11PathCheck *path_check,
+                             const std::string &what) {
+        memset(y16.contents(), 0xFF, y16_bytes);
+        memset(y32.contents(), 0xFF, y32_bytes);
+        memset(path.contents(), 0xFF, path_bytes);
+        ++out.dispatches;
+        if (!disp.run_gemv_f11(pv, {&w_f11, &exc, &x_buf, &y16, &y32}, v, group_words ? &stats : nullptr, err)) {
+            fail(tag, what + ": " + err.format());
+            return;
+        }
+        CHECK(memcmp(y32.contents(), y32_ref.contents(), y32_bytes) == 0, tag, what + ": FP32 differs from BF16 GEMV");
+        CHECK(memcmp(y16.contents(), y16_ref.contents(), y16_bytes) == 0, tag, what + ": BF16 differs from BF16 GEMV");
+        if (group_words) {
+            *path_check = check_f11_k_path_words(*group_words, v.stage_words,
+                                                 static_cast<const uint32_t *>(path.contents()));
+            CHECK(path_check->mismatches == 0, tag,
+                  what + ": path words differ from the row records in " +
+                      std::to_string(path_check->mismatches) + " SIMD-groups, first group " +
+                      std::to_string(path_check->first_mismatch_group));
+        }
+    };
+    for (F11DecodeKind decode : kF11DecodeKinds) {
+        for (uint32_t stage_words : kF11StageWordChoices) {
+            const F11GemvVariant v{decode, stage_words};
+            const std::string vn = f11_gemv_variant_name(v);
+            F11PathCheck pb, pg;
+            run_one(pv_b, exc_b, v, &out.bounded_words, &pb, vn + " bounded");
+            run_one(pv_g, exc_g, v, &words_global, &pg, vn + " global");
+            run_one(pv_b, exc_b, v, nullptr, nullptr, vn + " bounded without path words");
+            out.variants.push_back(v);
+            out.bounded_paths.push_back(pb);
+            out.global_paths.push_back(pg);
+        }
+    }
+    CHECK(memcmp(w_f11.contents(), blk.data(), blk_bytes) == 0, tag, "packed bytes were modified");
+    g_variant_dispatches += out.dispatches;
+    return out;
+}
 
 }  // namespace
 
@@ -1019,6 +1166,240 @@ int main(int argc, char **argv) {
         reports.push_back({"exception_binding_rejections", rows, k, 0, g_failures == before});
     }
 
+    // 11. The branchless four-value decode, bit for bit: every BF16 pattern (nonfinite ones
+    // included), and every combination of four codes at every exception-cursor alignment and
+    // every block position.
+    {
+        const int before = g_failures;
+        const auto decode_all = [&](const char *tag, const std::vector<uint16_t> &orig, int32_t rows, int32_t k,
+                                    uint64_t exc_base) {
+            const size_t n = static_cast<size_t>(rows) * k;
+            const uint64_t blk_bytes = f11::expert_block_bytes(rows, k);
+            std::vector<uint8_t> blk(blk_bytes, 0), esc;
+            CHECK(f11::encode_k(orig.data(), rows, k, blk.data(), esc, exc_base), tag, "encode_k failed");
+            const uint64_t b_len = std::max(esc.size() + f11::kSlack, (esc.size() & ~3ull) + 8ull);
+            const uint64_t g_end = exc_base + esc.size();
+            const uint64_t g_len = std::max(g_end + f11::kSlack, (g_end & ~3ull) + 8ull);
+            DeviceBuffer w_buf, exc_b, exc_g, out_buf;
+            CHECK(disp->alloc_shared(blk_bytes, w_buf, err) && disp->alloc_shared(b_len, exc_b, err) &&
+                      disp->alloc_shared(g_len, exc_g, err) && disp->alloc_shared(n * 2ull, out_buf, err),
+                  tag, err.format());
+            memcpy(w_buf.contents(), blk.data(), blk_bytes);
+            memset(exc_b.contents(), 0, b_len);
+            memset(exc_g.contents(), 0, g_len);
+            memcpy(exc_b.contents(), esc.data(), esc.size());
+            memcpy(static_cast<uint8_t *>(exc_g.contents()) + exc_base, esc.data(), esc.size());
+            CHECK(disp->bind_f11_k_block(w_buf, F11KBinding{0, rows, k, exc_base, esc.size()}, err), tag, err.format());
+
+            DecodeView dv_b;
+            dv_b.rows = rows;
+            dv_b.k = k;
+            dv_b.weights = w_buf.slice(0, blk_bytes);
+            dv_b.exception_mode = ExceptionBindingMode::kBoundedWindow;
+            dv_b.exceptions = exc_b.slice(0, b_len);
+            dv_b.exception_base = exc_base;
+            dv_b.exception_length = esc.size();
+            dv_b.output_bf16 = out_buf.slice(0, n * 2ull);
+            DecodeView dv_g = dv_b;
+            dv_g.exception_mode = ExceptionBindingMode::kGlobalList;
+            dv_g.exceptions = exc_g.slice(0, g_len);
+            for (F11DecodeKind kind : {F11DecodeKind::kDec4Bytes, F11DecodeKind::kDec4Words}) {
+                const std::string kn = f11_decode_kind_name(kind);
+                memset(out_buf.contents(), 0xEE, n * 2ull);
+                CHECK(disp->run_f11_decode_dec4(dv_b, {&w_buf, &exc_b, &out_buf}, kind, err), tag, err.format());
+                CHECK(memcmp(out_buf.contents(), orig.data(), n * 2ull) == 0, tag, kn + " bounded decode mismatch");
+                memset(out_buf.contents(), 0xEE, n * 2ull);
+                CHECK(disp->run_f11_decode_dec4(dv_g, {&w_buf, &exc_g, &out_buf}, kind, err), tag, err.format());
+                CHECK(memcmp(out_buf.contents(), orig.data(), n * 2ull) == 0, tag, kn + " global decode mismatch");
+            }
+            ComputeError kind_err;
+            CHECK(!disp->run_f11_decode_dec4(dv_b, {&w_buf, &exc_b, &out_buf}, F11DecodeKind::kScalar, kind_err) &&
+                      kind_err.field == "decode_kind",
+                  tag, "run_f11_decode_dec4 accepted the scalar kind");
+        };
+
+        std::vector<uint16_t> all_words(static_cast<size_t>(256) * 512);
+        for (size_t i = 0; i < all_words.size(); ++i) all_words[i] = static_cast<uint16_t>(i & 0xffffu);
+        decode_all("dec4_all_65536", all_words, 256, 512, 1003ull);
+
+        // The list start takes all four residues, so each block meets each cursor alignment.
+        const auto combos = fixtures::make_code_combo_matrix(seed + 11000ull);
+        const auto x_combo = make_dense_bf16_vec(fixtures::kComboK, seed + 11001ull, 1.0f);
+        for (uint64_t pad = 0; pad < 4; ++pad) {
+            const std::string tag = "dec4_code_combos_pad" + std::to_string(pad);
+            decode_all(tag.c_str(), combos, fixtures::kComboRows, fixtures::kComboK, 2000ull + pad);
+            sweep_f11_variants(*disp, tag, combos, fixtures::kComboRows, fixtures::kComboK, 2000ull + pad, x_combo);
+        }
+        reports.push_back({"dec4_decode_bitwise_and_code_combos", fixtures::kComboRows, fixtures::kComboK, 0,
+                           g_failures == before});
+    }
+
+    // 12. Every F11 kernel variant on the Qwen4 projection shapes, at exception rates around
+    // and above the real ones, including rates that overflow the smaller staging capacities.
+    {
+        const int before = g_failures;
+        struct SweepCase {
+            const char *name;
+            int32_t rows;
+            int32_t k;
+            double exc_prob;
+        };
+        const SweepCase sweep_cases[] = {
+            {"variants_16x512_3pct", 16, 512, 0.03},
+            {"variants_gate_up_1024x2048_3pct", 1024, 2048, 0.03},
+            {"variants_gate_up_1024x2048_16pct", 1024, 2048, 0.16},
+            {"variants_down_2048x512_3pct", 2048, 512, 0.03},
+            {"variants_down_2048x512_10pct", 2048, 512, 0.10},
+        };
+        for (size_t ci = 0; ci < sizeof(sweep_cases) / sizeof(sweep_cases[0]); ++ci) {
+            const auto &sc = sweep_cases[ci];
+            const int case_before = g_failures;
+            SplitMix64 rng(seed + 12000ull + ci * 131ull);
+            std::vector<uint16_t> w(static_cast<size_t>(sc.rows) * sc.k);
+            for (auto &v : w) v = gen_finite_weight_bf16(rng, sc.exc_prob);
+            const auto x = make_dense_bf16_vec(sc.k, seed + 12500ull + ci, 1.0f);
+            const VariantSweep sw = sweep_f11_variants(*disp, sc.name, w, sc.rows, sc.k, 331ull + ci * 7ull, x);
+            // Fallback groups of the control (scalar_s256), as its kernel reported them.
+            uint32_t control_direct = 0;
+            for (size_t vi = 0; vi < sw.variants.size(); ++vi) {
+                if (sw.variants[vi].decode == kF11ControlVariant.decode &&
+                    sw.variants[vi].stage_words == kF11ControlVariant.stage_words) {
+                    control_direct = sw.bounded_paths[vi].gpu_direct;
+                }
+            }
+            reports.push_back({sc.name, sc.rows, sc.k, control_direct, g_failures == case_before});
+        }
+        reports.push_back({"f11_variant_parity_shapes", 0, 0, 0, g_failures == before});
+    }
+
+    // 13. Staging capacity edges: SIMD-groups exactly at a capacity, one word over and far over
+    // it, mixed inside one threadgroup. A kernel staging that capacity must stage the first
+    // and read the bound buffer for the others, and say so in its path words.
+    {
+        const int before = g_failures;
+        const auto x = make_dense_bf16_vec(fixtures::kStageK, seed + 13000ull, 1.0f);
+        for (uint32_t capacity : {32u, 64u, 96u, 128u, 256u}) {
+            const std::string tag = "stage_capacity_" + std::to_string(capacity);
+            const auto w = fixtures::make_stage_capacity_matrix(capacity, seed + 13100ull + capacity);
+            const VariantSweep sw =
+                sweep_f11_variants(*disp, tag, w, fixtures::kStageRows, fixtures::kStageK, 4000ull, x);
+            CHECK(sw.bounded_words == fixtures::stage_capacity_targets(capacity), tag.c_str(),
+                  "encoded block does not span the intended exception words");
+            for (size_t vi = 0; vi < sw.variants.size(); ++vi) {
+                const uint32_t stage = sw.variants[vi].stage_words;
+                const std::string vn = f11_gemv_variant_name(sw.variants[vi]);
+                if (stage == capacity) {
+                    CHECK(sw.bounded_paths[vi].gpu_direct == 3u && sw.global_paths[vi].gpu_direct == 3u, tag.c_str(),
+                          vn + ": expected exactly the three over-capacity groups on the direct path");
+                } else if (stage == 0u) {
+                    CHECK(sw.bounded_paths[vi].gpu_direct == fixtures::kStageGroups, tag.c_str(),
+                          vn + ": a kernel without staging must read every group directly");
+                }
+            }
+        }
+        reports.push_back({"f11_variant_stage_capacity_edges", fixtures::kStageRows, fixtures::kStageK, 0,
+                           g_failures == before});
+    }
+
+    // 14. Window edges for every variant: an empty exception window bound to nothing but the
+    // 8 slack bytes, and windows ending at each residue mod 4 with no byte to spare.
+    {
+        const int before = g_failures;
+        const int32_t rows = 16, k = 512;
+        SplitMix64 rng(seed + 14000ull);
+        std::vector<uint16_t> w_empty(static_cast<size_t>(rows) * k);
+        for (auto &v : w_empty) {
+            const uint64_t r = rng.next();
+            v = fixtures::bf16_with_exponent(r, 120u + static_cast<uint32_t>((r >> 8) % 7u));
+        }
+        const auto x = make_dense_bf16_vec(k, seed + 14001ull, 1.0f);
+        sweep_f11_variants(*disp, "variants_empty_window", w_empty, rows, k, 777ull, x);
+        std::vector<uint16_t> w_exc(static_cast<size_t>(rows) * k);
+        for (auto &v : w_exc) v = gen_finite_weight_bf16(rng, 0.03);
+        for (uint64_t mod = 0; mod < 4; ++mod) {
+            sweep_f11_variants(*disp, "variants_window_mod" + std::to_string(mod), w_exc, rows, k, 100ull + mod, x);
+        }
+        reports.push_back({"f11_variant_boundary_windows", rows, k, 0, g_failures == before});
+    }
+
+    // 15. The path cross-check must notice a kernel that takes another path than the one the
+    // records were checked for. Run kernels of one capacity against the prediction for another.
+    {
+        const int before = g_failures;
+        const uint32_t capacity = 128u;
+        const int32_t rows = fixtures::kStageRows, k = fixtures::kStageK;
+        const auto w = fixtures::make_stage_capacity_matrix(capacity, seed + 15000ull);
+        const auto x = make_dense_bf16_vec(k, seed + 15001ull, 1.0f);
+        const uint64_t exc_base = 4000ull;
+        const uint64_t blk_bytes = f11::expert_block_bytes(rows, k);
+        std::vector<uint8_t> blk(blk_bytes, 0), esc;
+        CHECK(f11::encode_k(w.data(), rows, k, blk.data(), esc, exc_base), "path_sensitivity", "encode_k failed");
+        const uint64_t b_len = std::max(esc.size() + f11::kSlack, (esc.size() & ~3ull) + 8ull);
+        const uint64_t path_bytes = static_cast<uint64_t>(rows / 4) * 4ull;
+        DeviceBuffer w_buf, exc_buf, x_buf, y32, path;
+        CHECK(disp->alloc_shared(blk_bytes, w_buf, err) && disp->alloc_shared(b_len, exc_buf, err) &&
+                  disp->alloc_shared(k * 2ull, x_buf, err) && disp->alloc_shared(rows * 4ull, y32, err) &&
+                  disp->alloc_shared(path_bytes, path, err),
+              "path_sensitivity", err.format());
+        memcpy(w_buf.contents(), blk.data(), blk_bytes);
+        memset(exc_buf.contents(), 0, b_len);
+        memcpy(exc_buf.contents(), esc.data(), esc.size());
+        memcpy(x_buf.contents(), x.data(), k * 2ull);
+        CHECK(disp->bind_f11_k_block(w_buf, F11KBinding{0, rows, k, exc_base, esc.size()}, err),
+              "path_sensitivity", err.format());
+        std::vector<uint32_t> group_words;
+        CHECK(f11_k_group_stage_words(blk.data() + f11::dense_bytes_k(rows, k), rows, exc_base, group_words, err),
+              "path_sensitivity", err.format());
+
+        ProjectionView pv;
+        pv.rows = rows;
+        pv.k = k;
+        pv.layout = WeightLayout::kF11K;
+        pv.weights = w_buf.slice(0, blk_bytes);
+        pv.exception_mode = ExceptionBindingMode::kBoundedWindow;
+        pv.exceptions = exc_buf.slice(0, b_len);
+        pv.exception_base = exc_base;
+        pv.exception_length = esc.size();
+        pv.input = x_buf.slice(0, k * 2ull);
+        pv.output_f32 = y32.slice(0, rows * 4ull);
+        pv.output_flags = kOutputF32;
+        const PathStatsTarget stats{&path, path.slice(0, path_bytes)};
+        // Targets are {128, 129, 2, 259, 127, 128, 129, 5}. Against the prediction for 256
+        // staged words (only the 259-word group direct), a kernel without staging differs in
+        // the 7 other groups, and a kernel staging 128 words in the two 129-word groups.
+        struct Probe {
+            F11GemvVariant ran;
+            uint32_t want_mismatches;
+        };
+        const Probe probes[] = {
+            {F11GemvVariant{F11DecodeKind::kScalar, 0u}, 7u},
+            {F11GemvVariant{F11DecodeKind::kDec4Words, 128u}, 2u},
+            {F11GemvVariant{F11DecodeKind::kDec4Bytes, 256u}, 0u},
+        };
+        for (const auto &pr : probes) {
+            memset(path.contents(), 0xFF, path_bytes);
+            CHECK(disp->run_gemv_f11(pv, {&w_buf, &exc_buf, &x_buf, nullptr, &y32}, pr.ran, &stats, err),
+                  "path_sensitivity", err.format());
+            const F11PathCheck pc =
+                check_f11_k_path_words(group_words, 256u, static_cast<const uint32_t *>(path.contents()));
+            CHECK(pc.mismatches == pr.want_mismatches, "path_sensitivity",
+                  f11_gemv_variant_name(pr.ran) + " against the prediction for 256 words: " +
+                      std::to_string(pc.mismatches) + " mismatched groups, expected " +
+                      std::to_string(pr.want_mismatches));
+        }
+        // A path-word target overlapping an output is refused before dispatch.
+        ComputeError rej;
+        const PathStatsTarget bad_stats{&y32, y32.slice(0, path_bytes)};
+        CHECK(!disp->run_gemv_f11(pv, {&w_buf, &exc_buf, &x_buf, nullptr, &y32}, kF11ControlVariant, &bad_stats, rej) &&
+                  rej.field == "overlap",
+              "path_stats_overlap", "path words overlapping output_f32 were dispatched");
+        CHECK(!disp->run_gemv_f11(pv, {&w_buf, &exc_buf, &x_buf, nullptr, &y32},
+                                  F11GemvVariant{F11DecodeKind::kScalar, 100u}, nullptr, rej) &&
+                  rej.field == "f11_variant",
+              "unsupported_variant", "an F11 variant without a kernel was dispatched");
+        reports.push_back({"f11_path_cross_check_sensitivity", rows, k, 0, g_failures == before});
+    }
+
     const bool all_passed = (g_failures == 0);
 
     // Build versioned JSON report (no machine paths).
@@ -1048,6 +1429,18 @@ int main(int argc, char **argv) {
     js << "  \"swiglu_exhaustive_subnormal_count\": " << subnormal_count << ",\n";
     js << "  \"swiglu_exhaustive_subnormal_ftz_diffs\": " << subnormal_ftz_diffs << ",\n";
     js << "  \"swiglu_exhaustive_subnormal_unexpected_diffs\": " << subnormal_unexpected_diffs << ",\n";
+    js << "  \"f11_variants\": [";
+    {
+        bool first = true;
+        for (F11DecodeKind decode : kF11DecodeKinds) {
+            for (uint32_t stage_words : kF11StageWordChoices) {
+                js << (first ? "" : ", ") << json_escape(f11_gemv_variant_name(F11GemvVariant{decode, stage_words}));
+                first = false;
+            }
+        }
+    }
+    js << "],\n";
+    js << "  \"f11_variant_dispatches\": " << g_variant_dispatches << ",\n";
     js << "  \"cases\": [\n";
     for (size_t i = 0; i < reports.size(); ++i) {
         const auto &r = reports[i];

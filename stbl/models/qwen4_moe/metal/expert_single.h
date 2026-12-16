@@ -8,6 +8,7 @@
 #include "metal/compute/dispatcher.h"
 #include "metal/compute/reference.h"
 #include "metal/compute/types.h"
+#include "metal/compute/validate.h"
 #include "metal/weights/store.h"
 
 namespace stbl::models::qwen4_moe::metal {
@@ -43,6 +44,20 @@ struct SourceGateCheckResult {
     uint32_t shared_gate_nonfinite = 0;
 };
 
+// One F11 GEMV kernel variant on one projection: its outputs against the Metal BF16 GEMV, and
+// the exception path each SIMD-group reported against the path its row records predict.
+struct F11VariantParity {
+    stbl::metal::compute::F11GemvVariant variant;
+    uint64_t bounded_f32_diffs = 0;
+    uint64_t bounded_bf16_diffs = 0;
+    stbl::metal::compute::F11PathCheck bounded_path;
+    // The global_* members are meaningful only when ran_global_exc is set.
+    bool ran_global_exc = false;
+    uint64_t global_f32_diffs = 0;
+    uint64_t global_bf16_diffs = 0;
+    stbl::metal::compute::F11PathCheck global_path;
+};
+
 struct ProjectionParityTrace {
     std::string tensor_name;
     uint32_t projection_index = 0;
@@ -51,8 +66,14 @@ struct ProjectionParityTrace {
     uint64_t packed_bytes = 0;
     uint64_t exception_base = 0;
     uint64_t exception_length = 0;
+    // Bounded window, control kernel: SIMD-groups the row records predict to read the bound
+    // exception buffer directly. control_bounded_path holds what the kernel reported.
     uint32_t fallback_groups = 0;
     uint32_t total_groups = 0;
+    stbl::metal::compute::F11PathCheck control_bounded_path;
+    stbl::metal::compute::F11PathCheck control_global_path;  // needs ran_global_exc
+    // Every variant other than the control, in kF11DecodeKinds x kF11StageWordChoices order.
+    std::vector<F11VariantParity> variants;
 
     // Which optional comparisons ran. A counter below is meaningful only when its comparison
     // ran: decode_* need ran_decode_checks, *_global_* need ran_global_exc, phase0_* and

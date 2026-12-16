@@ -65,7 +65,63 @@ enum OutputFlags : uint32_t {
     kOutputBf16 = 1u << 0,
     kOutputF32 = 1u << 1,
     kOutputAuxF32 = 1u << 2,
+    // F11 GEMV only: write one word per 4-row SIMD-group saying which exception path ran.
+    kOutputPathStats = 1u << 3,
 };
+
+// How an F11 GEMV kernel turns one thread's four packed values of a block into BF16 words.
+enum class F11DecodeKind : uint8_t {
+    kScalar = 0,     // one value at a time, a branch per exception, one exception byte per read
+    kDec4Bytes = 1,  // four values at once without branches, exception bytes read one by one
+    kDec4Words = 2,  // four values at once without branches, exception bytes from two aligned words
+};
+
+inline const char *f11_decode_kind_name(F11DecodeKind kind) {
+    switch (kind) {
+        case F11DecodeKind::kScalar: return "scalar";
+        case F11DecodeKind::kDec4Bytes: return "dec4b";
+        case F11DecodeKind::kDec4Words: return "dec4w";
+    }
+    return "unknown";
+}
+
+// One F11 GEMV kernel. stage_words is the number of 32-bit exception words a SIMD-group may
+// copy into threadgroup memory before its rows start; a group that needs more reads the bound
+// exception buffer directly instead. 0 means no staging: every group reads the buffer directly.
+struct F11GemvVariant {
+    F11DecodeKind decode = F11DecodeKind::kScalar;
+    uint32_t stage_words = 256;
+};
+
+// The Phase 0 kernel's choices, kept as the control every other variant is compared with.
+constexpr F11GemvVariant kF11ControlVariant{F11DecodeKind::kScalar, 256u};
+
+constexpr uint32_t kF11StageWordChoices[] = {0u, 32u, 64u, 96u, 128u, 256u};
+constexpr F11DecodeKind kF11DecodeKinds[] = {
+    F11DecodeKind::kScalar, F11DecodeKind::kDec4Bytes, F11DecodeKind::kDec4Words};
+
+inline bool f11_gemv_variant_supported(const F11GemvVariant &v) {
+    bool decode_ok = false;
+    for (F11DecodeKind d : kF11DecodeKinds) decode_ok = decode_ok || (d == v.decode);
+    bool stage_ok = false;
+    for (uint32_t s : kF11StageWordChoices) stage_ok = stage_ok || (s == v.stage_words);
+    return decode_ok && stage_ok;
+}
+
+// Also the suffix of the variant's kernel name: gemv_f11_k_<name>_view.
+inline std::string f11_gemv_variant_name(const F11GemvVariant &v) {
+    return std::string(f11_decode_kind_name(v.decode)) + "_s" + std::to_string(v.stage_words);
+}
+
+// The word a kernel writes per 4-row SIMD-group under kOutputPathStats: the exception words the
+// group needs (see f11_k_group_stage_words) in the low 31 bits, and this bit when the group
+// read the bound exception buffer directly instead of its staged copy.
+constexpr uint32_t kF11PathDirectBit = 0x80000000u;
+
+inline uint32_t f11_k_path_word(uint32_t group_words, uint32_t stage_words) {
+    const bool staged = stage_words != 0u && group_words <= stage_words;
+    return group_words | (staged ? 0u : kF11PathDirectBit);
+}
 
 struct ProjectionView {
     uint32_t route_rank = 0;
@@ -116,6 +172,13 @@ struct SwiGluView {
     BufferSlice mid_f32;
     BufferSlice silu_f32;
     uint32_t output_flags = kOutputBf16;
+};
+
+// Wall and GPU time of one command buffer holding `dispatches` GEMV dispatches.
+struct GemvTiming {
+    uint32_t dispatches = 0;
+    double gpu_seconds = 0.0;   // GPUEndTime - GPUStartTime of the command buffer
+    double wall_seconds = 0.0;  // commit to completion, as the caller waits for it
 };
 
 struct CompilerSettings {

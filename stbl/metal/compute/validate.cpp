@@ -1,6 +1,7 @@
 #include "metal/compute/validate.h"
 
 #include <algorithm>
+#include <cstring>
 #include <string>
 
 #include "core/f11_format.h"
@@ -417,6 +418,79 @@ bool F11KBindingTable::match(const BufferSlice &weights,
                        "view exception range [" + std::to_string(exception_base) + ", +" +
                            std::to_string(exception_length) + ") differs from the validated range [" +
                            std::to_string(it->exception_base) + ", +" + std::to_string(it->exception_length) + ")");
+    }
+    return true;
+}
+
+bool f11_k_group_stage_words(const uint8_t *records,
+                             int32_t rows,
+                             uint64_t exc_base_sub,
+                             std::vector<uint32_t> &group_words,
+                             ComputeError &err) {
+    err = ComputeError{};
+    group_words.clear();
+    if (!records || rows < 4 || (rows % 4) != 0) {
+        return set_err(err, "f11_records", "group stage words need the records of a block with rows % 4 == 0");
+    }
+    group_words.reserve(static_cast<size_t>(rows / 4));
+    for (int32_t g = 0; g < rows / 4; ++g) {
+        f11::RecK first{}, last{};
+        memcpy(&first, records + static_cast<size_t>(g) * 4u * f11::kRecK, sizeof(first));
+        memcpy(&last, records + (static_cast<size_t>(g) * 4u + 3u) * f11::kRecK, sizeof(last));
+        if (first.start < exc_base_sub || last.start < first.start) {
+            return set_err(err, "f11_records",
+                           "row records of SIMD-group " + std::to_string(g) + " do not fit exception base " +
+                               std::to_string(exc_base_sub));
+        }
+        const uint64_t s0a = (static_cast<uint64_t>(first.start) - exc_base_sub) & ~3ull;
+        const uint64_t s1 = (static_cast<uint64_t>(last.start) - exc_base_sub) + last.n;
+        group_words.push_back(static_cast<uint32_t>(((s1 - s0a) >> 2) + 2ull));
+    }
+    return true;
+}
+
+F11PathCheck check_f11_k_path_words(const std::vector<uint32_t> &group_words,
+                                    uint32_t stage_words,
+                                    const uint32_t *gpu_words) {
+    F11PathCheck c;
+    c.groups = static_cast<uint32_t>(group_words.size());
+    for (uint32_t g = 0; g < c.groups; ++g) {
+        const uint32_t expected = f11_k_path_word(group_words[g], stage_words);
+        const uint32_t actual = gpu_words[g];
+        c.max_words = std::max(c.max_words, group_words[g]);
+        if ((expected & kF11PathDirectBit) != 0u) ++c.predicted_direct;
+        if ((actual & kF11PathDirectBit) != 0u) ++c.gpu_direct;
+        if (expected != actual) {
+            if (c.mismatches == 0) {
+                c.first_mismatch_group = g;
+                c.expected_word = expected;
+                c.actual_word = actual;
+            }
+            ++c.mismatches;
+        }
+    }
+    return c;
+}
+
+bool validate_path_stats_slice(const ProjectionView &view, const BufferSlice &stats, ComputeError &err) {
+    err = ComputeError{};
+    if (view.layout != WeightLayout::kF11K) {
+        return set_err(err, "path_stats", "path stats are written by F11 K kernels only");
+    }
+    if (view.rows < 4) {
+        return set_err(err, "path_stats", "path stats need a validated view");
+    }
+    const uint64_t need = static_cast<uint64_t>(view.rows / 4) * 4ull;
+    if (!validate_buffer_slice(stats, need, 4ull, "path_stats", err)) {
+        return false;
+    }
+    const bool has_bf16 = (view.output_flags & kOutputBf16) != 0;
+    const bool has_f32 = (view.output_flags & kOutputF32) != 0;
+    if (slices_overlap(stats, view.weights) || slices_overlap(stats, view.exceptions) ||
+        slices_overlap(stats, view.input) ||
+        (has_bf16 && slices_overlap(stats, view.output_bf16)) ||
+        (has_f32 && slices_overlap(stats, view.output_f32))) {
+        return set_err(err, "overlap", "path_stats overlaps a buffer of the dispatch");
     }
     return true;
 }

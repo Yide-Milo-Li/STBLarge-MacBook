@@ -17,6 +17,7 @@
 #include "metal/compute/dispatcher.h"
 #include "metal/compute/reference.h"
 #include "metal/compute/types.h"
+#include "metal/compute/validate.h"
 #include "metal/weights/catalog.h"
 #include "metal/weights/store.h"
 #include "models/qwen4_moe/metal/expert_single.h"
@@ -68,6 +69,15 @@ void write_f32_array(std::ostringstream &os, const std::vector<uint32_t> &bits) 
     os << "]";
 }
 
+// What the kernel reported per SIMD-group next to what the row records predict.
+std::string path_check_json(bool ran, const F11PathCheck &p) {
+    if (!ran) return "null";
+    return "{\"groups\": " + std::to_string(p.groups) + ", \"max_words\": " + std::to_string(p.max_words) +
+           ", \"predicted_direct\": " + std::to_string(p.predicted_direct) +
+           ", \"gpu_direct\": " + std::to_string(p.gpu_direct) +
+           ", \"mismatches\": " + std::to_string(p.mismatches) + "}";
+}
+
 void write_projection_json(std::ostringstream &os, const ProjectionParityTrace &t, const std::string &indent) {
     os << "{\n";
     os << indent << "  \"tensor_name\": " << json_escape(t.tensor_name) << ",\n";
@@ -97,6 +107,22 @@ void write_projection_json(std::ostringstream &os, const ProjectionParityTrace &
     os << indent << "  \"f11_global_vs_bf16_bf16_diffs\": " << json_count(glob, t.f11_global_vs_bf16_bf16_diffs) << ",\n";
     os << indent << "  \"phase0_bf16_vs_view_f32_diffs\": " << json_count(p0, t.phase0_bf16_vs_view_f32_diffs) << ",\n";
     os << indent << "  \"phase0_f11_vs_bf16_f32_diffs\": " << json_count(p0, t.phase0_f11_vs_bf16_f32_diffs) << ",\n";
+    os << indent << "  \"control_variant\": " << json_escape(f11_gemv_variant_name(kF11ControlVariant)) << ",\n";
+    os << indent << "  \"control_path_bounded\": " << path_check_json(true, t.control_bounded_path) << ",\n";
+    os << indent << "  \"control_path_global\": " << path_check_json(glob, t.control_global_path) << ",\n";
+    os << indent << "  \"variants\": [\n";
+    for (size_t i = 0; i < t.variants.size(); ++i) {
+        const auto &v = t.variants[i];
+        os << indent << "    {\"name\": " << json_escape(f11_gemv_variant_name(v.variant))
+           << ", \"bounded_f32_diffs\": " << v.bounded_f32_diffs
+           << ", \"bounded_bf16_diffs\": " << v.bounded_bf16_diffs
+           << ", \"bounded_path\": " << path_check_json(true, v.bounded_path)
+           << ", \"global_f32_diffs\": " << json_count(v.ran_global_exc, v.global_f32_diffs)
+           << ", \"global_bf16_diffs\": " << json_count(v.ran_global_exc, v.global_bf16_diffs)
+           << ", \"global_path\": " << path_check_json(v.ran_global_exc, v.global_path) << "}"
+           << (i + 1 < t.variants.size() ? "," : "") << "\n";
+    }
+    os << indent << "  ],\n";
     os << indent << "  \"nonfinite_count\": " << t.nonfinite_count << ",\n";
     os << indent << "  \"slot_bytes_unchanged\": " << (t.slot_bytes_unchanged ? "true" : "false") << ",\n";
     os << indent << "  \"fp64_diag\": {\n";
@@ -168,6 +194,22 @@ void write_expert_run_json(std::ostringstream &os, const SingleExpertRunResult &
     os << "]\n" << indent << "}";
 }
 
+// One line per projection: the control kernel's reported path next to the prediction, and the
+// totals over the other kernel variants.
+void print_variant_summary(const char *label, const ProjectionParityTrace &t) {
+    uint64_t diffs = 0, path_mismatches = 0;
+    for (const auto &v : t.variants) {
+        diffs += v.bounded_f32_diffs + v.bounded_bf16_diffs + v.global_f32_diffs + v.global_bf16_diffs;
+        path_mismatches += v.bounded_path.mismatches + v.global_path.mismatches;
+    }
+    printf("    %s paths: control direct gpu/predicted bounded=%u/%u global=%u/%u max_words=%u; "
+           "%zu variants: output diffs=%llu path mismatches=%llu\n",
+           label, t.control_bounded_path.gpu_direct, t.control_bounded_path.predicted_direct,
+           t.control_global_path.gpu_direct, t.control_global_path.predicted_direct,
+           t.control_bounded_path.max_words, t.variants.size(),
+           (unsigned long long)diffs, (unsigned long long)path_mismatches);
+}
+
 void print_trace_summary(const SingleExpertRunResult &r) {
     printf("--- Trace: %s L%u E%u (passed=%s, global_exc=%s, phase0=%s) ---\n",
            r.group.c_str(), r.layer, r.expert,
@@ -180,6 +222,7 @@ void print_trace_summary(const SingleExpertRunResult &r) {
            (unsigned long long)r.standalone_gate_up.exception_length,
            r.standalone_gate_up.fallback_groups, r.standalone_gate_up.total_groups,
            r.standalone_gate_up.fp64_diag.l2_rel_err);
+    print_variant_summary("gate_up", r.standalone_gate_up);
     printf("    gate[0..3] f32_bits=[0x%08x, 0x%08x, 0x%08x, 0x%08x] bf16=[0x%04x, 0x%04x, 0x%04x, 0x%04x]\n",
            r.chained_gate_sample_f32_bits[0], r.chained_gate_sample_f32_bits[1],
            r.chained_gate_sample_f32_bits[2], r.chained_gate_sample_f32_bits[3],
@@ -215,6 +258,8 @@ void print_trace_summary(const SingleExpertRunResult &r) {
            (unsigned long long)r.standalone_down.exception_length,
            r.standalone_down.fallback_groups, r.standalone_down.total_groups,
            r.standalone_down.fp64_diag.l2_rel_err);
+    print_variant_summary("down_indep", r.standalone_down);
+    print_variant_summary("down_chain", r.chained_down);
     printf("  down_chain [%dx%d] fp64_l2=%.3e out[0..3] f32_bits=[0x%08x, 0x%08x, 0x%08x, 0x%08x] bf16=[0x%04x, 0x%04x, 0x%04x, 0x%04x]\n",
            r.chained_down.rows, r.chained_down.k, r.chained_down.fp64_diag.l2_rel_err,
            r.chained_down.sample_f32_bits[0], r.chained_down.sample_f32_bits[1],
@@ -457,8 +502,9 @@ int main(int argc, char **argv) {
     }
 
     if (all_passed) {
-        printf("test_real [%s]: PASS (3 real slots, 6 unique projections, 0 diffs across all stages)\n",
-               mode.c_str());
+        printf("test_real [%s]: PASS (3 real slots, 6 unique projections, %zu F11 kernel variants, "
+               "0 diffs across all stages, GPU exception paths match the row records)\n",
+               mode.c_str(), results[0].standalone_gate_up.variants.size() + 1);
         return 0;
     }
     fprintf(stderr, "test_real [%s]: FAILED\n", mode.c_str());
