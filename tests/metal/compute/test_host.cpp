@@ -5108,7 +5108,8 @@ void test_full_walk() {
     coverage.closed = true;
     CHECK(pass("projections") && !pass("all") && !pass("sublayers"), "full_projections_only", "missing sublayers");
     RealSublayerResult sub;
-    sub.passed = sub.ran_host_reference = sub.routes_match_host = true;
+    sub.passed = sub.ran_host_reference = sub.host_compared = sub.routes_match_host = true;
+    sub.dispatches_as_planned = sub.slot_layouts_as_planned = sub.routes_same_in_every_run = true;
     for (auto &row : layers) {
         if (row.group != ExpertGroup::kMain) continue;
         sub.layer = row.layer;
@@ -5140,6 +5141,33 @@ void test_full_walk() {
     sub.ran_host_reference = false;
     row.record(0, sub, bad);
     CHECK(row.failed == 1 && bad.count == 2, "full_missing_anchor", "a sublayer without the host comparison");
+    {
+        // A host reference that was attempted but not compared (the host's routes differ, or it
+        // could not be computed) is not a pass either, and neither is a run that did not hold
+        // its dispatch, layout or route checks; each is reported under its own stage.
+        FullFailures more;
+        RealSublayerResult attempted = sub;
+        attempted.ran_host_reference = true;
+        attempted.host_compared = false;
+        FullLayer one(ExpertGroup::kMain, 0);
+        one.record(0, attempted, more);
+        CHECK(one.failed == 1 && more.count == 1 && more.first.back().difference.stage == "host_reference",
+              "full_uncompared_host_reference", "attempted but not compared");
+        RealSublayerResult planned = sub;
+        planned.ran_host_reference = planned.host_compared = true;
+        planned.dispatches_as_planned = false;
+        one.record(1, planned, more);
+        CHECK(one.failed == 2 && more.count == 2 && more.first.back().difference.stage == "dispatches",
+              "full_dispatches_not_as_planned", "a sublayer whose dispatches differ from its plan");
+        RealSublayerResult untraced = sub;
+        untraced.ran_host_reference = untraced.host_compared = true;
+        untraced.untraced_vs_traced.found = true;
+        untraced.untraced_vs_traced.stage = "out";
+        FullLayer two(ExpertGroup::kMain, 0);
+        two.record(0, untraced, more);
+        CHECK(two.failed == 1 && more.count == 3 && more.first.back().comparison == "untraced",
+              "full_untraced_difference", "the run without trace against the traced run");
+    }
     auto &diff = sub.f11_candidate_vs_bf16;
     diff.stage = "routed_down_f32";
     diff.found = diff.ranked = diff.located = true;

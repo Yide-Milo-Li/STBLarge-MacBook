@@ -1,5 +1,7 @@
 #pragma STDC FP_CONTRACT OFF
 
+#include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -200,20 +202,54 @@ void write_expert_run_json(std::ostringstream &os, const SingleExpertRunResult &
     os << "]\n" << indent << "}";
 }
 
-// One line per projection: the control kernel's reported path next to the prediction, and the
-// totals over the other kernel variants.
-void print_variant_summary(const char *label, const ProjectionParityTrace &t) {
-    uint64_t diffs = 0, path_mismatches = 0;
-    for (const auto &v : t.variants) {
-        diffs += v.bounded_f32_diffs + v.bounded_bf16_diffs + v.global_f32_diffs + v.global_bf16_diffs;
-        path_mismatches += v.bounded_path.mismatches + v.global_path.mismatches;
+// The control kernel's path on one exception binding as "gpu/predicted (n mismatches)". A
+// binding that was not run prints as such: 0/0 would read as a comparison that found nothing.
+std::string control_path_str(bool ran, const F11PathCheck &p) {
+    if (!ran) return "not run";
+    return std::to_string(p.gpu_direct) + "/" + std::to_string(p.predicted_direct) + " (" +
+           std::to_string(p.mismatches) + " mismatches)";
+}
+
+// A difference count of a comparison that may not have run.
+std::string count_or_not_run(bool ran, uint64_t count) {
+    return ran ? std::to_string(count) : "not run";
+}
+
+// Up to four samples as "[0x.., 0x..]": the ones the vector holds.
+template <typename T>
+std::string sample_list(const std::vector<T> &vals) {
+    std::string out = "[";
+    for (size_t i = 0; i < vals.size() && i < 4; ++i) {
+        out += (i ? ", " : "") + (sizeof(T) == 2 ? hex4_str(static_cast<uint16_t>(vals[i])) : hex8_str(vals[i]));
     }
-    printf("    %s paths: control direct gpu/predicted bounded=%u/%u global=%u/%u max_words=%u; "
-           "%zu variants: output diffs=%llu path mismatches=%llu\n",
-           label, t.control_bounded_path.gpu_direct, t.control_bounded_path.predicted_direct,
-           t.control_global_path.gpu_direct, t.control_global_path.predicted_direct,
+    return out + "]";
+}
+
+// One line per projection: the control kernel's reported path next to the prediction with its
+// mismatches, and the totals over the other kernel variants. The whole-list binding is totalled
+// over the variants that ran on it only.
+void print_variant_summary(const char *label, const ProjectionParityTrace &t) {
+    uint64_t bounded_diffs = 0, bounded_mismatches = 0, global_diffs = 0, global_mismatches = 0;
+    size_t global_runs = 0;
+    for (const auto &v : t.variants) {
+        bounded_diffs += v.bounded_f32_diffs + v.bounded_bf16_diffs;
+        bounded_mismatches += v.bounded_path.mismatches;
+        if (!v.ran_global_exc) continue;
+        ++global_runs;
+        global_diffs += v.global_f32_diffs + v.global_bf16_diffs;
+        global_mismatches += v.global_path.mismatches;
+    }
+    std::string global = "not run";
+    if (global_runs != 0) {
+        global = std::to_string(global_runs) + " variants, output diffs=" + std::to_string(global_diffs) +
+                 " path mismatches=" + std::to_string(global_mismatches);
+    }
+    printf("    %s paths: control direct gpu/predicted bounded=%s global=%s max_words=%u; "
+           "%zu variants bounded: output diffs=%llu path mismatches=%llu; global: %s\n",
+           label, control_path_str(true, t.control_bounded_path).c_str(),
+           control_path_str(t.ran_global_exc, t.control_global_path).c_str(),
            t.control_bounded_path.max_words, t.variants.size(),
-           (unsigned long long)diffs, (unsigned long long)path_mismatches);
+           (unsigned long long)bounded_diffs, (unsigned long long)bounded_mismatches, global.c_str());
 }
 
 void print_trace_summary(const SingleExpertRunResult &r) {
@@ -229,16 +265,10 @@ void print_trace_summary(const SingleExpertRunResult &r) {
            r.standalone_gate_up.fallback_groups, r.standalone_gate_up.total_groups,
            r.standalone_gate_up.fp64_diag.l2_rel_err);
     print_variant_summary("gate_up", r.standalone_gate_up);
-    printf("    gate[0..3] f32_bits=[0x%08x, 0x%08x, 0x%08x, 0x%08x] bf16=[0x%04x, 0x%04x, 0x%04x, 0x%04x]\n",
-           r.chained_gate_sample_f32_bits[0], r.chained_gate_sample_f32_bits[1],
-           r.chained_gate_sample_f32_bits[2], r.chained_gate_sample_f32_bits[3],
-           r.chained_gate_sample_bf16[0], r.chained_gate_sample_bf16[1],
-           r.chained_gate_sample_bf16[2], r.chained_gate_sample_bf16[3]);
-    printf("    up  [0..3] f32_bits=[0x%08x, 0x%08x, 0x%08x, 0x%08x] bf16=[0x%04x, 0x%04x, 0x%04x, 0x%04x]\n",
-           r.chained_up_sample_f32_bits[0], r.chained_up_sample_f32_bits[1],
-           r.chained_up_sample_f32_bits[2], r.chained_up_sample_f32_bits[3],
-           r.chained_up_sample_bf16[0], r.chained_up_sample_bf16[1],
-           r.chained_up_sample_bf16[2], r.chained_up_sample_bf16[3]);
+    printf("    gate[0..3] f32_bits=%s bf16=%s\n", sample_list(r.chained_gate_sample_f32_bits).c_str(),
+           sample_list(r.chained_gate_sample_bf16).c_str());
+    printf("    up  [0..3] f32_bits=%s bf16=%s\n", sample_list(r.chained_up_sample_f32_bits).c_str(),
+           sample_list(r.chained_up_sample_bf16).c_str());
     printf("  swiglu  [inter=%d] silu_max_ulp=%u silu_fp64_err=%.3e mid_diffs(host=%llu/%llu f11=%llu/%llu)\n",
            r.chained_swiglu.inter, r.chained_swiglu.silu_max_ulp_vs_host,
            r.chained_swiglu.silu_max_abs_err_vs_fp64,
@@ -246,18 +276,14 @@ void print_trace_summary(const SingleExpertRunResult &r) {
            (unsigned long long)r.chained_swiglu.mid_bf16_diffs_vs_host,
            (unsigned long long)r.chained_swiglu.mid_f32_diffs_f11_vs_bf16,
            (unsigned long long)r.chained_swiglu.mid_bf16_diffs_f11_vs_bf16);
-    printf("    f11 f32 diffs vs bf16 path: silu_bounded=%llu mid_global=%llu silu_global=%llu\n",
+    const bool sw_glob = r.chained_swiglu.ran_global_exc;
+    printf("    f11 f32 diffs vs bf16 path: silu_bounded=%llu mid_global=%s silu_global=%s\n",
            (unsigned long long)r.chained_swiglu.silu_f32_diffs_f11_vs_bf16,
-           (unsigned long long)r.chained_swiglu.mid_f32_diffs_f11_global_vs_bf16,
-           (unsigned long long)r.chained_swiglu.silu_f32_diffs_f11_global_vs_bf16);
-    printf("    silu[0..3] f32_bits=[0x%08x, 0x%08x, 0x%08x, 0x%08x]\n",
-           r.chained_swiglu.sample_silu_f32_bits[0], r.chained_swiglu.sample_silu_f32_bits[1],
-           r.chained_swiglu.sample_silu_f32_bits[2], r.chained_swiglu.sample_silu_f32_bits[3]);
-    printf("    mid [0..3] f32_bits=[0x%08x, 0x%08x, 0x%08x, 0x%08x] bf16=[0x%04x, 0x%04x, 0x%04x, 0x%04x]\n",
-           r.chained_swiglu.sample_mid_f32_bits[0], r.chained_swiglu.sample_mid_f32_bits[1],
-           r.chained_swiglu.sample_mid_f32_bits[2], r.chained_swiglu.sample_mid_f32_bits[3],
-           r.chained_swiglu.sample_mid_bf16_words[0], r.chained_swiglu.sample_mid_bf16_words[1],
-           r.chained_swiglu.sample_mid_bf16_words[2], r.chained_swiglu.sample_mid_bf16_words[3]);
+           count_or_not_run(sw_glob, r.chained_swiglu.mid_f32_diffs_f11_global_vs_bf16).c_str(),
+           count_or_not_run(sw_glob, r.chained_swiglu.silu_f32_diffs_f11_global_vs_bf16).c_str());
+    printf("    silu[0..3] f32_bits=%s\n", sample_list(r.chained_swiglu.sample_silu_f32_bits).c_str());
+    printf("    mid [0..3] f32_bits=%s bf16=%s\n", sample_list(r.chained_swiglu.sample_mid_f32_bits).c_str(),
+           sample_list(r.chained_swiglu.sample_mid_bf16_words).c_str());
     printf("  down_indep [%dx%d] exc=[%llu, +%llu) fallback_sg=%u/%u fp64_l2=%.3e\n",
            r.standalone_down.rows, r.standalone_down.k,
            (unsigned long long)r.standalone_down.exception_base,
@@ -266,12 +292,33 @@ void print_trace_summary(const SingleExpertRunResult &r) {
            r.standalone_down.fp64_diag.l2_rel_err);
     print_variant_summary("down_indep", r.standalone_down);
     print_variant_summary("down_chain", r.chained_down);
-    printf("  down_chain [%dx%d] fp64_l2=%.3e out[0..3] f32_bits=[0x%08x, 0x%08x, 0x%08x, 0x%08x] bf16=[0x%04x, 0x%04x, 0x%04x, 0x%04x]\n",
+    printf("  down_chain [%dx%d] fp64_l2=%.3e out[0..3] f32_bits=%s bf16=%s\n",
            r.chained_down.rows, r.chained_down.k, r.chained_down.fp64_diag.l2_rel_err,
-           r.chained_down.sample_f32_bits[0], r.chained_down.sample_f32_bits[1],
-           r.chained_down.sample_f32_bits[2], r.chained_down.sample_f32_bits[3],
-           r.chained_down.sample_bf16_words[0], r.chained_down.sample_bf16_words[1],
-           r.chained_down.sample_bf16_words[2], r.chained_down.sample_bf16_words[3]);
+           sample_list(r.chained_down.sample_f32_bits).c_str(), sample_list(r.chained_down.sample_bf16_words).c_str());
+}
+
+// A decimal uint64 and nothing else: no sign, no blanks, no value past 2^64 - 1.
+bool parse_u64(const std::string &text, uint64_t &out) {
+    if (text.empty()) return false;
+    uint64_t v = 0;
+    for (char c : text) {
+        if (c < '0' || c > '9') return false;
+        const uint64_t digit = static_cast<uint64_t>(c - '0');
+        if (v > (UINT64_MAX - digit) / 10ull) return false;
+        v = v * 10ull + digit;
+    }
+    out = v;
+    return true;
+}
+
+// Whether the file at `path` holds exactly `text`.
+bool file_holds(const std::string &path, const std::string &text) {
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    std::string got(text.size() + 1, '\0');
+    const size_t n = fread(&got[0], 1, got.size(), f);
+    fclose(f);
+    return n == text.size() && got.compare(0, n, text) == 0;
 }
 
 // What ran where: the checkpoint revision, the kernels, the device and the compiler settings.
@@ -312,24 +359,89 @@ std::string difference_line(const fixtures::ImageDifference &d) {
     return d.ranked ? d.text + " (expert " + std::to_string(d.expert) + ")" : d.text;
 }
 
+// One comparison of a sublayer and whether it ran. A comparison that did not run has no result:
+// a difference that was not found is "no difference" only for one that ran. bf16_vs_host can
+// hold a difference without having run: the host's routes differed from the device's, so the
+// stages were not compared (RealSublayerResult::host_compared).
+struct SubCheck {
+    const char *label;
+    const char *key;
+    bool ran;
+    const fixtures::ImageDifference *difference;
+    std::string not_run_because;
+};
+
+// The four comparisons of a sublayer, in the order of the reports. `candidate_key` is the key
+// of the candidate kernels' comparison: the sample report keeps its older name for it.
+std::vector<SubCheck> sublayer_checks(const fixtures::RealSublayerResult &sub, const char *candidate_key) {
+    const std::string host_not_run = !sub.ran_host_reference ? "the host reference was not asked for" : sub.host_reference_error;
+    return {
+        {"BF16 vs host reference", "bf16_vs_host", sub.host_compared, &sub.bf16_vs_host, host_not_run},
+        {"F11 control kernels vs BF16", "f11_control_vs_bf16", sub.f11_control_compared, &sub.f11_control_vs_bf16, ""},
+        {"F11 dec4w_s0 / dec4b_s0 vs BF16", candidate_key, sub.f11_candidate_compared, &sub.f11_candidate_vs_bf16, ""},
+        {"F11 dec4w_s0 / dec4b_s0 without trace vs traced BF16", "untraced_vs_traced", sub.untraced_compared,
+         &sub.untraced_vs_traced, ""},
+    };
+}
+
+std::string not_run_text(const SubCheck &c) {
+    return std::string("not run") + (c.not_run_because.empty() ? "" : ": " + c.not_run_because);
+}
+
 void print_sublayer_summary(const fixtures::RealSublayerResult &sub, const std::string &label) {
     printf("--- Sublayer: %s (passed=%s) routes [%s] gate=0x%04x ---\n", label.c_str(), sub.passed ? "true" : "false",
            routes_text(sub).c_str(), sub.gate_bf16);
-    printf("  exp stages vs host: silu_max_ulp=%u over %llu values, sig_ulp=%u (bound %u), sigmoid rounds %s\n",
-           sub.exp_vs_host.silu_max_ulp, (unsigned long long)sub.silu_values, sub.exp_vs_host.sig_ulp,
-           sub.exp_vs_host.max_ulp, sub.exp_vs_host.sig_rounds_apart ? "to another BF16 word than the host's" : "as the host's");
-    printf("  staged %llu bytes from %llu store bytes in %.3f ms; %u + %u dispatches, %llu scratch bytes\n",
+    // How the BF16 run is held against the host. Printed with the result, so that "no
+    // difference" is not read as bit-exact agreement with an independent host.
+    printf("  host reference: SiLU and the sigmoid within %u ULP of the host's, values that are both zero or "
+           "subnormal counting as equal (a device may flush a subnormal); the gated vector and the output bit for "
+           "bit from the device's FP32 sigmoid, not the host's; every other stage bit for bit\n",
+           sub.exp_vs_host.max_ulp);
+    if (sub.host_compared) {
+        printf("  exp stages vs host: silu_max_ulp=%u over %llu of %llu values (%llu beyond the bound), sig_ulp=%u, "
+               "sigmoid rounds %s\n",
+               sub.exp_vs_host.silu_max_ulp, (unsigned long long)sub.silu_values,
+               (unsigned long long)sub.silu_values_expected, (unsigned long long)sub.silu_values_beyond_bound,
+               sub.exp_vs_host.sig_ulp,
+               sub.exp_vs_host.sig_rounds_apart ? "to another BF16 word than the host's" : "as the host's");
+    } else {
+        printf("  exp stages vs host: not measured, 0 of %llu values (no host reference)\n",
+               (unsigned long long)sub.silu_values_expected);
+    }
+    if (sub.unanchored_compared) {
+        printf("  against the host's own sigmoid (not part of the result): %llu gated and %llu output words differ, "
+               "%s%s%s\n",
+               (unsigned long long)sub.unanchored_gated_diffs, (unsigned long long)sub.unanchored_out_diffs,
+               sub.unanchored_class.c_str(), sub.unanchored_first_difference.found ? "; first: " : "",
+               sub.unanchored_first_difference.text.c_str());
+    } else {
+        printf("  against the host's own sigmoid (not part of the result): not run\n");
+    }
+    printf("  staged %llu bytes from %llu store bytes in %.3f ms; scratch bytes: %llu with the trace, %llu without, "
+           "%llu allocated for the four runs\n",
            (unsigned long long)sub.staged_bytes, (unsigned long long)sub.store_bytes_read, sub.stage_seconds * 1e3,
-           sub.router_dispatches, sub.sublayer_dispatches, (unsigned long long)sub.scratch_bytes);
-    const std::pair<const char *, const fixtures::ImageDifference *> checks[] = {
-        {"BF16 vs host reference", &sub.bf16_vs_host},
-        {"F11 control kernels vs BF16", &sub.f11_control_vs_bf16},
-        {"F11 dec4w_s0 / dec4b_s0 vs BF16", &sub.f11_candidate_vs_bf16},
-    };
-    for (const auto &c : checks) printf("  %s: %s\n", c.first, difference_line(*c.second).c_str());
+           (unsigned long long)sub.traced_scratch_bytes, (unsigned long long)sub.scratch_bytes,
+           (unsigned long long)sub.allocated_scratch_bytes);
+    printf("  dispatches, router + sublayer (planned), kernels as requested:");
+    for (int i = 0; i < fixtures::kRealRuns; ++i) {
+        printf("%s %s %u + %u (%u)", i ? "," : "", fixtures::kRealRunNames[i], sub.run_router_dispatches[i],
+               sub.run_sublayer_dispatches[i], sub.run_planned_dispatches[i]);
+    }
+    printf("; %s, slot layouts %s, routes %s\n", sub.dispatches_as_planned ? "as planned" : "NOT as planned",
+           sub.slot_layouts_as_planned ? "as planned" : "NOT as planned",
+           sub.routes_same_in_every_run ? "the same from every run's router" : "NOT the same from every run's router");
+    for (const SubCheck &c : sublayer_checks(sub, "f11_candidate_vs_bf16")) {
+        const std::string line = c.ran                 ? difference_line(*c.difference)
+                                 : c.difference->found ? difference_line(*c.difference) + "; stages " + not_run_text(c)
+                                                       : not_run_text(c);
+        printf("  %s: %s\n", c.label, line.c_str());
+    }
 }
 
 using FailRun = std::function<int(const char *stage, const std::string &field, const std::string &message, int exit_code)>;
+// Writes a run's report to --json and the runs directory. False, after saying so, when it could
+// not be written; a report an earlier run left at --json is then removed.
+using Persist = std::function<bool(const std::string &text)>;
 
 // What a mode needs from the setup main() shares between the modes.
 struct ModeRun {
@@ -338,6 +450,7 @@ struct ModeRun {
     const std::string &runs_dir;
     const std::string &report_name;
     const FailRun &fail_run;
+    const Persist &persist;
     const Dispatcher &disp;
     const WeightStore &store;
     const DeviceBuffer &global_exc;  // the whole exc.bin and f11::kSlack zero bytes
@@ -381,6 +494,53 @@ std::string difference_json(const fixtures::ImageDifference &d) {
            ", \"expected_bits\": " + (d.located ? json_escape(hex8_str(d.expected_bits)) : none) +
            ", \"actual_bits\": " + (d.located ? json_escape(hex8_str(d.actual_bits)) : none) +
            ", \"text\": " + json_escape(d.text) + "}";
+}
+
+// How a sublayer's BF16 run is held against the host: what bf16_vs_host compares with. "No
+// difference" is agreement with a host reference that takes the device's sigmoid, within these
+// bounds, not bit-exact independent parity.
+std::string host_comparison_policy_json() {
+    std::string js = "{\"exp_stages\": [";
+    for (size_t i = 0; i < fixtures::kExpStages.size(); ++i) js += (i ? ", " : "") + json_escape(fixtures::kExpStages[i]);
+    js += "], \"exp_stage_rule\": \"ulp_distance\", \"exp_max_ulp_allowed\": " + std::to_string(kExpMaxUlp) +
+          ", \"flush_rule\": \"a device value and a host value that are both zero or subnormal are 0 ULP apart\""
+          ", \"sigmoid_anchor\": \"device_fp32_sigmoid\", \"anchored_stages\": [\"gated_bf16\", \"out\"]"
+          ", \"other_stages\": \"bit_exact\"}";
+    return js;
+}
+
+// The BF16 run against the host's own sigmoid, null when it did not run. Informational: it does
+// not enter "passed". The first difference is its text, or with `fields` an object as
+// difference_json writes it.
+std::string unanchored_json(const fixtures::RealSublayerResult &sub, bool fields) {
+    if (!sub.unanchored_compared) return "null";
+    const fixtures::ImageDifference &d = sub.unanchored_first_difference;
+    return "{\"affects_passed\": false, \"gated_diffs\": " + std::to_string(sub.unanchored_gated_diffs) +
+           ", \"out_diffs\": " + std::to_string(sub.unanchored_out_diffs) +
+           ", \"classification\": " + json_escape(sub.unanchored_class) + ", \"first_difference\": " +
+           (fields ? difference_json(d) : d.found ? json_escape(d.text) : std::string("null")) + "}";
+}
+
+// Every run of a sublayer: its trace, the kernels it asked for and its dispatches. The kernels
+// are the requested ones: the kernel a dispatch resolved to is not reported by the dispatcher.
+std::string sublayer_runs_json(const fixtures::RealSublayerResult &sub, const std::string &indent) {
+    std::string js = "[\n";
+    for (int i = 0; i < fixtures::kRealRuns; ++i) {
+        const bool traced = i < fixtures::kRealTracedRuns;
+        const bool f11 = i != 0;
+        const auto path = fixtures::kRealRunPaths[i];
+        js += indent + "  {\"name\": " + json_escape(fixtures::kRealRunNames[i]) + ", \"traced\": " +
+              (traced ? "true" : "false") + ", \"gate_up_kernel\": " +
+              (f11 ? json_escape(f11_gemv_variant_name(fixtures::sweep_path_variant(path, 0))) : std::string("null")) +
+              ", \"down_kernel\": " +
+              (f11 ? json_escape(f11_gemv_variant_name(fixtures::sweep_path_variant(path, 1))) : std::string("null")) +
+              ", \"router_dispatches\": " + std::to_string(sub.run_router_dispatches[i]) +
+              ", \"sublayer_dispatches\": " + std::to_string(sub.run_sublayer_dispatches[i]) +
+              ", \"planned_sublayer_dispatches\": " + std::to_string(sub.run_planned_dispatches[i]) +
+              ", \"scratch_bytes\": " + std::to_string(traced ? sub.traced_scratch_bytes : sub.scratch_bytes) + "}" +
+              (i + 1 < fixtures::kRealRuns ? "," : "") + "\n";
+    }
+    return js + indent + "]";
 }
 
 // Two inputs per smoke layer, as in the full sweep.
@@ -437,10 +597,17 @@ void write_smoke_slot_json(std::ostringstream &js, const SmokeSlot &s) {
 void write_sublayer_json(std::ostringstream &js, const SublayerRun &s) {
     const fixtures::RealSublayerResult &r = s.result;
     const bool host = r.ran_host_reference;
+    // The exp stages were measured only when the host reference was compared: null, not 0,
+    // without it. silu_values counts the values that were measured, silu_values_expected the
+    // population.
+    const bool measured = r.host_compared;
     js << "    {\"group\": \"main\", \"layer\": " << s.layer << ", \"input\": " << s.input << ", \"input_seed\": "
-       << json_escape(hex16_str(s.input_seed)) << ", \"passed\": " << (r.passed ? "true" : "false") << ",\n";
+       << json_escape(hex16_str(s.input_seed)) << ", \"input_generator\": \"make_dense_bf16_vec(hidden, input_seed, 1.0)\""
+       << ", \"passed\": " << (r.passed ? "true" : "false") << ",\n";
     js << "     \"routes_recomputed\": true, \"host_reference\": " << (host ? "true" : "false")
-       << ", \"routes_match_host\": " << (host ? (r.routes_match_host ? "true" : "false") : "null") << ",\n";
+       << ", \"routes_match_host\": " << (host ? (r.routes_match_host ? "true" : "false") : "null")
+       << ", \"host_reference_error\": " << (r.host_reference_error.empty() ? "null" : json_escape(r.host_reference_error))
+       << ",\n";
     js << "     \"expert_ids\": [";
     for (uint32_t t = 0; t < 8; ++t) js << (t ? ", " : "") << r.expert_ids[t];
     js << "],\n";
@@ -448,16 +615,34 @@ void write_sublayer_json(std::ostringstream &js, const SublayerRun &s) {
     write_u32_hex_array(js, std::vector<uint32_t>(r.weight_bits, r.weight_bits + 8));
     js << ",\n";
     js << "     \"gate_bf16\": " << json_escape(hex4_str(r.gate_bf16)) << ", \"sig_f32_bits\": " << json_escape(hex8_str(r.sig_f32_bits))
-       << ", \"sig_ulp_vs_host\": " << json_count(host, r.exp_vs_host.sig_ulp) << ", \"sig_rounds_apart_from_host\": "
-       << (host ? (r.exp_vs_host.sig_rounds_apart ? "true" : "false") : "null") << ",\n";
-    js << "     \"silu_max_ulp_vs_host\": " << json_count(host, r.exp_vs_host.silu_max_ulp) << ", \"silu_values\": "
-       << json_count(host, r.silu_values) << ", \"exp_max_ulp_allowed\": " << r.exp_vs_host.max_ulp
-       << ", \"nonfinite_outputs\": " << r.nonfinite_outputs << ",\n";
+       << ", \"sig_ulp_vs_host\": " << json_count(measured, r.exp_vs_host.sig_ulp) << ", \"sig_rounds_apart_from_host\": "
+       << (measured ? (r.exp_vs_host.sig_rounds_apart ? "true" : "false") : "null") << ",\n";
+    js << "     \"silu_max_ulp_vs_host\": " << json_count(measured, r.exp_vs_host.silu_max_ulp) << ", \"silu_values\": "
+       << r.silu_values << ", \"silu_values_expected\": " << r.silu_values_expected
+       << ", \"silu_values_beyond_bound\": " << json_count(measured, r.silu_values_beyond_bound)
+       << ", \"exp_max_ulp_allowed\": " << r.exp_vs_host.max_ulp << ", \"nonfinite_outputs\": " << r.nonfinite_outputs << ",\n";
+    js << "     \"unanchored_vs_host\": " << unanchored_json(r, /*fields=*/true) << ",\n";
     js << "     \"routed_packed_bytes\": " << r.packed_bytes << ", \"routed_exception_bytes\": " << r.exception_bytes
-       << ", \"staged_bytes\": " << r.staged_bytes << ", \"scratch_bytes\": " << r.scratch_bytes << ",\n";
-    js << "     \"first_difference\": {\"bf16_vs_host\": " << (host ? difference_json(r.bf16_vs_host) : "null")
-       << ", \"f11_control_vs_bf16\": " << difference_json(r.f11_control_vs_bf16) << ", \"f11_candidate_vs_bf16\": "
-       << difference_json(r.f11_candidate_vs_bf16) << "},\n";
+       << ", \"staged_bytes\": " << r.staged_bytes << ", \"trace_flags\": " << r.trace_flags
+       << ", \"scratch_bytes\": " << r.scratch_bytes << ", \"traced_scratch_bytes\": " << r.traced_scratch_bytes
+       << ", \"allocated_scratch_bytes\": " << r.allocated_scratch_bytes << ",\n";
+    js << "     \"dispatches_as_planned\": " << (r.dispatches_as_planned ? "true" : "false")
+       << ", \"slot_layouts_as_planned\": " << (r.slot_layouts_as_planned ? "true" : "false")
+       << ", \"routes_same_in_every_run\": " << (r.routes_same_in_every_run ? "true" : "false")
+       << ", \"kernels_are\": \"requested\", \"runs\": " << sublayer_runs_json(r, "     ") << ",\n";
+    const std::vector<SubCheck> checks = sublayer_checks(r, "f11_candidate_vs_bf16");
+    js << "     \"comparisons_ran\": {";
+    for (size_t i = 0; i < checks.size(); ++i) {
+        js << (i ? ", " : "") << json_escape(checks[i].key) << ": " << (checks[i].ran ? "true" : "false");
+    }
+    // null is "ran and found no difference"; a comparison that did not run is "not run: <reason>".
+    js << "},\n     \"first_difference\": {";
+    for (size_t i = 0; i < checks.size(); ++i) {
+        const SubCheck &c = checks[i];
+        js << (i ? ", " : "") << json_escape(c.key) << ": "
+           << (c.ran || c.difference->found ? difference_json(*c.difference) : json_escape(not_run_text(c)));
+    }
+    js << "},\n";
     js << "     \"sample_out_bf16\": ";
     write_u16_hex_array(js, r.sample_out_bf16);
     js << ",\n";
@@ -625,6 +810,7 @@ int run_smoke(const ModeRun &run) {
     js << "    \"sublayers\": " << sublayers.size() << ",\n";
     js << "    \"sublayers_failed\": " << sublayers_failed << "\n";
     js << "  },\n";
+    js << "  \"host_comparison_policy\": " << host_comparison_policy_json() << ",\n";
     js << "  \"smoke_selection\": {\n";
     js << "    \"matches_planning_scan\": true,\n";
     js << "    \"highest_rate\": [\n";
@@ -680,14 +866,16 @@ int run_smoke(const ModeRun &run) {
     js << (listed ? "\n  " : "") << "]\n";
     js << "}\n";
 
-    if (!write_run_reports(run.json_path, run.runs_dir, run.header.run_id, run.report_name, js.str())) return 1;
+    if (!run.persist(js.str())) return 1;
 
     if (all_passed) {
         printf("test_real [smoke]: PASS (%zu slots, %zu projections, %zu F11 kernel variants: %llu comparisons and %llu path "
                "checks without a difference; %zu sublayers of %zu main layers with recomputed routes: BF16 equals the "
-               "anchored host reference and F11 equals BF16 at every stage)\n",
+               "host reference anchored at the device's sigmoid, SiLU and the sigmoid within %u ULP of the host's "
+               "with flushed subnormals counting as equal, and F11 equals BF16 at every stage, with and without "
+               "trace)\n",
                slots.size(), slots.size() * 2, f11_variants, (unsigned long long)total.comparisons,
-               (unsigned long long)total.path_checks, sublayers.size(), sublayers.size() / kSublayerInputs);
+               (unsigned long long)total.path_checks, sublayers.size(), sublayers.size() / kSublayerInputs, kExpMaxUlp);
         return 0;
     }
     fprintf(stderr, "test_real [smoke]: FAILED (%zu of %zu slots, %zu of %zu sublayers)\n", slots_failed, slots.size(),
@@ -732,8 +920,13 @@ void write_full_results(std::ostringstream &js, const FullRun &r, bool closed) {
     namespace fx = fixtures;
     fx::SweepTotals totals;
     uint64_t unique_slots = 0, sublayer_layers = 0, failed = 0;
+    // The exp-stage figures cover the sublayers whose host reference was compared, and are null
+    // when there is none: an uncompared sublayer has measured nothing.
     uint32_t silu_max = 0, sig_max = 0, rounds_apart = 0;
+    uint64_t host_compared = 0;
     for (const auto &s : r.sublayers) {
+        if (!s.result.host_compared) continue;
+        ++host_compared;
         silu_max = std::max(silu_max, s.result.exp_vs_host.silu_max_ulp);
         sig_max = std::max(sig_max, s.result.exp_vs_host.sig_ulp);
         rounds_apart += s.result.exp_vs_host.sig_rounds_apart;
@@ -760,11 +953,13 @@ void write_full_results(std::ostringstream &js, const FullRun &r, bool closed) {
        << ", \"sublayer_layers\": " << sublayer_layers << ", \"sublayers\": " << r.sublayers.size()
        << ", \"sublayers_failed\": " << failed << ", \"unique_routed_slots\": " << unique_slots
        << ", \"unique_expert_ids\": " << ids.size()
-       << ", \"silu_max_ulp_vs_host\": " << json_count(!r.sublayers.empty(), silu_max)
-       << ", \"sig_max_ulp_vs_host\": " << json_count(!r.sublayers.empty(), sig_max)
-       << ", \"sig_rounds_apart\": " << json_count(!r.sublayers.empty(), rounds_apart) << ",\n    ";
+       << ", \"sublayers_host_compared\": " << host_compared
+       << ", \"silu_max_ulp_vs_host\": " << json_count(host_compared != 0, silu_max)
+       << ", \"sig_max_ulp_vs_host\": " << json_count(host_compared != 0, sig_max)
+       << ", \"sig_rounds_apart\": " << json_count(host_compared != 0, rounds_apart) << ",\n    ";
     write_sweep_totals(js, totals);
-    js << "},\n  \"sweep_buffer_bytes\": " << r.buffer_bytes << ",\n  \"cost_per_slot_ms\": ";
+    js << "},\n  \"host_comparison_policy\": " << host_comparison_policy_json();
+    js << ",\n  \"sweep_buffer_bytes\": " << r.buffer_bytes << ",\n  \"cost_per_slot_ms\": ";
     if (!r.load.n) js << "null";
     else js << "{\"load\": " << cost_json(r.load) << ", \"host_reference\": " << cost_json(r.host)
             << ", \"device\": " << cost_json(r.device) << "}";
@@ -881,7 +1076,7 @@ int run_full(const ModeRun &run) {
     js << header_json(run.header, passed) << "  \"error\": null,\n";
     write_environment_json(js, run.spec, run.store, run.disp);
     write_full_results(js, r, closed);
-    if (!write_run_reports(run.json_path, run.runs_dir, run.header.run_id, run.report_name, js.str())) return 1;
+    if (!run.persist(js.str())) return 1;
     printf("test_real [full/%s]: %s (%u slots, %zu sublayers, %llu comparison failures, ledger=%s, gate_closed=%s)\n",
            part.c_str(), passed ? "PASS" : "FAILED", r.load.n, r.sublayers.size(), (unsigned long long)r.failures.count,
            part == "sublayers" ? "skipped" : r.coverage.closed ? "closed" : "open", closed ? "true" : "false");
@@ -902,17 +1097,45 @@ int main(int argc, char **argv) {
     std::string runs_dir;
     uint64_t seed = 1;
 
+    // Every argument is an option followed by its value. The first one that is not is kept and
+    // refused below, once the report paths are known: the rest of the line is still read, so
+    // that the refusal lands in the report the run was asked for.
+    std::string seed_text = "1";
+    std::string arg_error, arg_error_field;
+    const std::pair<const char *, std::string *> options[] = {
+        {"--ckpt", &ckpt},       {"--f11", &f11},
+        {"--f11res", &f11res},   {"--kernels", &kernels_path},
+        {"--phase0-kernels", &phase0_kernels_path},
+        {"--mode", &mode},       {"--part", &part},
+        {"--seed", &seed_text},  {"--json", &json_path},
+        {"--runs-dir", &runs_dir},
+    };
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--ckpt") == 0 && i + 1 < argc) ckpt = argv[++i];
-        else if (strcmp(argv[i], "--f11") == 0 && i + 1 < argc) f11 = argv[++i];
-        else if (strcmp(argv[i], "--f11res") == 0 && i + 1 < argc) f11res = argv[++i];
-        else if (strcmp(argv[i], "--kernels") == 0 && i + 1 < argc) kernels_path = argv[++i];
-        else if (strcmp(argv[i], "--phase0-kernels") == 0 && i + 1 < argc) phase0_kernels_path = argv[++i];
-        else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) mode = argv[++i];
-        else if (strcmp(argv[i], "--part") == 0) part = i + 1 < argc ? argv[++i] : "";
-        else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) seed = strtoull(argv[++i], nullptr, 10);
-        else if (strcmp(argv[i], "--json") == 0 && i + 1 < argc) json_path = argv[++i];
-        else if (strcmp(argv[i], "--runs-dir") == 0 && i + 1 < argc) runs_dir = argv[++i];
+        std::string *value = nullptr;
+        for (const auto &o : options) {
+            if (strcmp(argv[i], o.first) == 0) value = o.second;
+        }
+        if (!value) {
+            if (arg_error.empty()) {
+                arg_error_field = "arguments";
+                // Only an option's name is repeated: anything else may be a path.
+                arg_error = strncmp(argv[i], "--", 2) == 0 ? "unknown option '" + std::string(argv[i]) + "'"
+                                                           : "argument " + std::to_string(i) + " is not an option";
+            }
+            continue;
+        }
+        if (i + 1 >= argc) {
+            if (arg_error.empty()) {
+                arg_error_field = argv[i] + 2;
+                arg_error = "option " + std::string(argv[i]) + " needs a value";
+            }
+            break;
+        }
+        *value = argv[++i];
+    }
+    if (arg_error.empty() && !parse_u64(seed_text, seed)) {
+        arg_error_field = "seed";
+        arg_error = "--seed takes a decimal number from 0 to 18446744073709551615";
     }
 
     RunHeader header;
@@ -952,17 +1175,33 @@ int main(int argc, char **argv) {
     // From here on a run ends either in fail_run or in the full report at the bottom. Both
     // overwrite the report at json_path, so a "passed" left by an earlier run cannot be read as
     // the result of a run that stopped early.
+    // A report that could not be written is a failure of its own, said apart from whatever the
+    // run found. Either copy may be the one that failed. When json_path does not hold this
+    // run's report, what it holds is an earlier run's and is removed: it is not this run's result.
+    const Persist persist = [&](const std::string &text) -> bool {
+        if (write_run_reports(json_path, runs_dir, header.run_id, report_name, text)) return true;
+        bool stale_left = false;
+        if (!json_path.empty() && !file_holds(json_path, text)) {
+            stale_left = unlink(json_path.c_str()) != 0 && errno != ENOENT;
+        }
+        fprintf(stderr, "FAIL [report]: this run's report could not be written%s\n",
+                stale_left ? "; the report of an earlier run is still in its place" : "");
+        return false;
+    };
     const FailRun fail_run = [&](const char *stage, const std::string &field, const std::string &message, int exit_code) -> int {
         fprintf(stderr, "FAIL [%s]: %s\n", stage, message.c_str());
-        write_run_reports(json_path, runs_dir, header.run_id, report_name,
-                          failure_report_json(header, stage, field, redact.apply(message)));
+        persist(failure_report_json(header, stage, field, redact.apply(message)));
         return exit_code;
     };
 
+    const char *const usage = "usage: test_real --ckpt DIR --f11 DIR --f11res DIR [--kernels FILE] "
+                              "[--phase0-kernels FILE] [--mode sample|smoke|full] [--part all|projections|sublayers] "
+                              "[--seed N] [--json FILE] [--runs-dir DIR]";
+    if (!arg_error.empty()) {
+        return fail_run("usage", arg_error_field, arg_error + "; " + usage, 2);
+    }
     if (ckpt.empty() || f11.empty() || f11res.empty()) {
-        return fail_run("usage", "",
-                        "usage: test_real --ckpt DIR --f11 DIR --f11res DIR [--mode sample|smoke|full] "
-                        "[--part all|projections|sublayers] [--seed N]", 2);
+        return fail_run("usage", "", usage, 2);
     }
     if (mode != "sample" && mode != "smoke" && mode != "full") {
         return fail_run("mode", "mode", "unknown mode '" + mode + "' (use sample, smoke or full)", 2);
@@ -1032,10 +1271,10 @@ int main(int argc, char **argv) {
     }
 
     if (mode == "full") {
-        return run_full(ModeRun{header, json_path, runs_dir, report_name, fail_run, *disp, *store, global_exc_buf, spec, seed});
+        return run_full(ModeRun{header, json_path, runs_dir, report_name, fail_run, persist, *disp, *store, global_exc_buf, spec, seed});
     }
     if (mode == "smoke") {
-        return run_smoke(ModeRun{header, json_path, runs_dir, report_name, fail_run, *disp, *store, global_exc_buf, spec, seed});
+        return run_smoke(ModeRun{header, json_path, runs_dir, report_name, fail_run, persist, *disp, *store, global_exc_buf, spec, seed});
     }
 
     struct TargetExpert {
@@ -1056,6 +1295,8 @@ int main(int argc, char **argv) {
     bool all_passed = true;
     uint64_t total_packed_bytes = 0;
     uint64_t total_exc_bytes = 0;
+    uint64_t target_packed_bytes[3] = {};
+    uint64_t target_exc_bytes[3] = {};
 
     for (size_t ti = 0; ti < 3; ++ti) {
         const std::string target_name = std::string(expert_group_name(targets[ti].group)) + " L" +
@@ -1068,6 +1309,8 @@ int main(int argc, char **argv) {
         }
         total_packed_bytes += slot.desc.slot_range.length;
         total_exc_bytes += slot.desc.combined_exception_range.length;
+        target_packed_bytes[ti] = slot.desc.slot_range.length;
+        target_exc_bytes[ti] = slot.desc.combined_exception_range.length;
 
         if (!run_single_expert_parity(*disp, slot, &global_exc_buf, x_ffn, x_down_indep,
                                       /*run_phase0_controls=*/true, /*require_finite_outputs=*/true,
@@ -1090,15 +1333,46 @@ int main(int argc, char **argv) {
     print_sublayer_summary(sub, "main L" + std::to_string(sub.layer));
     if (!sub.passed) all_passed = false;
 
+    // The slots the run read: the standalone targets and the sublayer's routed experts. A routed
+    // expert that is also a standalone target is one slot and is counted once.
+    uint32_t shared_slots = 0;
+    uint64_t shared_packed_bytes = 0, shared_exc_bytes = 0;
+    for (size_t ti = 0; ti < 3; ++ti) {
+        if (targets[ti].group != ExpertGroup::kMain || targets[ti].layer != sub.layer) continue;
+        for (uint32_t t = 0; t < 8; ++t) {
+            if (sub.expert_ids[t] != targets[ti].expert) continue;
+            ++shared_slots;
+            shared_packed_bytes += target_packed_bytes[ti];
+            shared_exc_bytes += target_exc_bytes[ti];
+        }
+    }
+    const uint32_t unique_slots = 3u + 8u - shared_slots;
+    // The F11 kernel variants each standalone and chained projection ran, the control included.
+    size_t variants_min = SIZE_MAX, variants_max = 0;
+    for (const auto &r : results) {
+        for (const ProjectionParityTrace *t : {&r.standalone_gate_up, &r.standalone_down, &r.chained_down}) {
+            variants_min = std::min(variants_min, t->variants.size() + 1);
+            variants_max = std::max(variants_max, t->variants.size() + 1);
+        }
+    }
+
     std::ostringstream js;
     js << header_json(header, all_passed);
     js << "  \"error\": null,\n";
     write_environment_json(js, spec, *store, *disp);
+    // The union of the slots the run read. Up to schema 2 this section counted the three
+    // standalone slots only.
     js << "  \"unique_coverage\": {\n";
-    js << "    \"unique_slots\": 3,\n";
-    js << "    \"unique_projections\": 6,\n";
-    js << "    \"packed_bytes\": " << total_packed_bytes << ",\n";
-    js << "    \"exception_bytes\": " << total_exc_bytes << ",\n";
+    js << "    \"unique_slots\": " << unique_slots << ",\n";
+    js << "    \"unique_projections\": " << 2u * unique_slots << ",\n";
+    js << "    \"packed_bytes\": " << total_packed_bytes + sub.packed_bytes - shared_packed_bytes << ",\n";
+    js << "    \"exception_bytes\": " << total_exc_bytes + sub.exception_bytes - shared_exc_bytes << ",\n";
+    js << "    \"standalone\": {\"slots\": 3, \"projections\": 6, \"packed_bytes\": " << total_packed_bytes
+       << ", \"exception_bytes\": " << total_exc_bytes << "},\n";
+    js << "    \"sublayer_routed\": {\"slots\": 8, \"projections\": 16, \"packed_bytes\": " << sub.packed_bytes
+       << ", \"exception_bytes\": " << sub.exception_bytes << ", \"slots_also_standalone\": " << shared_slots << "},\n";
+    js << "    \"f11_variants_per_projection\": {\"min\": " << variants_min << ", \"max\": " << variants_max
+       << ", \"projection_runs\": " << 3 * results.size() << "},\n";
     js << "    \"global_exc_bin_bytes\": " << es.esc_total << "\n";
     js << "  },\n";
     js << "  \"source_lookup_checks\": {\n";
@@ -1128,23 +1402,66 @@ int main(int argc, char **argv) {
     js << "    \"staged_bytes\": " << sub.staged_bytes << ",\n";
     js << "    \"store_bytes_read\": " << sub.store_bytes_read << ",\n";
     js << "    \"stage_cpu_ms\": " << json_f64_sci(sub.stage_seconds * 1e3) << ",\n";
+    // The input of every run: make_dense_bf16_vec(length, seed, scale) of reference.h.
+    js << "    \"input\": {\"generator\": \"make_dense_bf16_vec\", \"length\": " << x_sublayer.size()
+       << ", \"seed\": " << seed + 303ull << ", \"seed_offset\": 303, \"scale\": 1.0},\n";
     js << "    \"router_dispatches\": " << sub.router_dispatches << ",\n";
     js << "    \"sublayer_dispatches\": " << sub.sublayer_dispatches << ",\n";
+    // The kernels are the ones each run asked for: the kernel a dispatch resolved to is not
+    // reported by the dispatcher.
+    js << "    \"kernels_are\": \"requested\",\n";
+    js << "    \"runs\": " << sublayer_runs_json(sub, "    ") << ",\n";
+    js << "    \"dispatches_as_planned\": " << (sub.dispatches_as_planned ? "true" : "false") << ",\n";
+    js << "    \"slot_layouts_as_planned\": " << (sub.slot_layouts_as_planned ? "true" : "false") << ",\n";
+    js << "    \"routes_same_in_every_run\": " << (sub.routes_same_in_every_run ? "true" : "false") << ",\n";
+    js << "    \"trace_flags\": " << sub.trace_flags << ",\n";
+    js << "    \"trace\": {\"f32\": " << ((sub.trace_flags & kMoeTraceF32) ? "true" : "false")
+       << ", \"terms\": " << ((sub.trace_flags & kMoeTraceTerms) ? "true" : "false")
+       << ", \"gated\": " << ((sub.trace_flags & kMoeTraceGated) ? "true" : "false") << "},\n";
+    // scratch_bytes is one run without trace, as the last run used it.
     js << "    \"scratch_bytes\": " << sub.scratch_bytes << ",\n";
+    js << "    \"traced_scratch_bytes\": " << sub.traced_scratch_bytes << ",\n";
+    js << "    \"allocated_scratch_bytes\": " << sub.allocated_scratch_bytes << ",\n";
     js << "    \"routed_packed_bytes\": " << sub.packed_bytes << ",\n";
     js << "    \"routed_exception_bytes\": " << sub.exception_bytes << ",\n";
     js << "    \"gate_bf16\": " << json_escape(hex4_str(sub.gate_bf16)) << ",\n";
     js << "    \"sig_f32_bits\": " << json_escape(hex8_str(sub.sig_f32_bits)) << ",\n";
-    js << "    \"sig_ulp_vs_host\": " << sub.exp_vs_host.sig_ulp << ",\n";
-    js << "    \"sig_rounds_apart_from_host\": " << (sub.exp_vs_host.sig_rounds_apart ? "true" : "false") << ",\n";
-    js << "    \"silu_max_ulp_vs_host\": " << sub.exp_vs_host.silu_max_ulp << ",\n";
+    // The exp stages were measured only when the host reference ran: null, not 0, without one.
+    // silu_values counts the values that were measured, silu_values_expected the population.
+    const bool exp_measured = sub.host_compared;
+    js << "    \"sig_ulp_vs_host\": " << json_count(exp_measured, sub.exp_vs_host.sig_ulp) << ",\n";
+    js << "    \"sig_rounds_apart_from_host\": "
+       << (!exp_measured ? "null" : sub.exp_vs_host.sig_rounds_apart ? "true" : "false") << ",\n";
+    js << "    \"silu_max_ulp_vs_host\": " << json_count(exp_measured, sub.exp_vs_host.silu_max_ulp) << ",\n";
     js << "    \"silu_values\": " << sub.silu_values << ",\n";
+    js << "    \"silu_values_expected\": " << sub.silu_values_expected << ",\n";
+    js << "    \"silu_values_beyond_bound\": " << json_count(exp_measured, sub.silu_values_beyond_bound) << ",\n";
     js << "    \"exp_max_ulp_allowed\": " << sub.exp_vs_host.max_ulp << ",\n";
+    // What bf16_vs_host compares with. "No difference" is agreement with a host reference that
+    // takes the device's sigmoid, within these bounds, not bit-exact independent parity.
+    js << "    \"host_comparison_policy\": " << host_comparison_policy_json() << ",\n";
+    // The same run against the host's own sigmoid. Informational: it does not enter "passed".
+    js << "    \"unanchored_vs_host\": " << unanchored_json(sub, /*fields=*/false) << ",\n";
     js << "    \"nonfinite_outputs\": " << sub.nonfinite_outputs << ",\n";
-    const auto difference_text = [](const fixtures::ImageDifference &d) { return d.found ? json_escape(d.text) : std::string("null"); };
-    js << "    \"first_difference\": {\"bf16_vs_host\": " << difference_text(sub.bf16_vs_host)
-       << ", \"f11_control_vs_bf16\": " << difference_text(sub.f11_control_vs_bf16)
-       << ", \"f11_dec4_vs_bf16\": " << difference_text(sub.f11_candidate_vs_bf16) << "},\n";
+    js << "    \"host_reference_error\": "
+       << (sub.host_reference_error.empty() ? "null" : json_escape(redact.apply(sub.host_reference_error))) << ",\n";
+    const std::vector<SubCheck> sub_checks = sublayer_checks(sub, "f11_dec4_vs_bf16");
+    js << "    \"comparisons_ran\": {";
+    for (size_t i = 0; i < sub_checks.size(); ++i) {
+        js << (i ? ", " : "") << json_escape(sub_checks[i].key) << ": " << (sub_checks[i].ran ? "true" : "false");
+    }
+    js << "},\n";
+    // null is "ran and found no difference". A comparison that did not run says so here too,
+    // so that a reader of this object alone does not take it for one that matched.
+    js << "    \"first_difference\": {";
+    for (size_t i = 0; i < sub_checks.size(); ++i) {
+        const SubCheck &c = sub_checks[i];
+        js << (i ? ", " : "") << json_escape(c.key) << ": "
+           << (c.difference->found ? json_escape(redact.apply(c.difference->text))
+               : c.ran             ? std::string("null")
+                                   : json_escape(redact.apply(not_run_text(c))));
+    }
+    js << "},\n";
     js << "    \"sample_out_bf16\": "; write_u16_hex_array(js, sub.sample_out_bf16); js << "\n";
     js << "  },\n";
     js << "  \"expert_trace\": "; write_expert_run_json(js, results[0], "  "); js << ",\n";
@@ -1158,15 +1475,24 @@ int main(int argc, char **argv) {
     js << "  ]\n";
     js << "}\n";
 
-    if (!write_run_reports(json_path, runs_dir, header.run_id, report_name, js.str())) {
+    if (!persist(js.str())) {
         return 1;
     }
 
     if (all_passed) {
-        printf("test_real [%s]: PASS (3 real slots, 6 unique projections, %zu F11 kernel variants, "
-               "0 diffs across all stages, GPU exception paths match the row records; "
-               "main L0 sublayer with recomputed routes [%s]: F11 equals BF16 at every stage)\n",
-               mode.c_str(), results[0].standalone_gate_up.variants.size() + 1, sub_routes.c_str());
+        const std::string variants = variants_min == variants_max
+                                         ? std::to_string(variants_min)
+                                         : std::to_string(variants_min) + " to " + std::to_string(variants_max);
+        printf("test_real [%s]: PASS (3 standalone slots with 6 projections, %s F11 kernel variants on each of "
+               "their %zu projection runs, no difference at any stage with SiLU held to %u ULP of the host's, GPU "
+               "exception paths match the row records; "
+               "main L0 sublayer with recomputed routes [%s]: F11 equals BF16 at every stage, with and "
+               "without trace; BF16 equals the host reference anchored at the device's sigmoid, SiLU and the "
+               "sigmoid within %u ULP of the host's with flushed subnormals counting as equal, %llu gated and %llu "
+               "output words apart from the host's own sigmoid; %u unique slots read in all)\n",
+               mode.c_str(), variants.c_str(), 3 * results.size(), kExpMaxUlp, sub_routes.c_str(), sub.exp_vs_host.max_ulp,
+               (unsigned long long)sub.unanchored_gated_diffs, (unsigned long long)sub.unanchored_out_diffs,
+               unique_slots);
         return 0;
     }
     fprintf(stderr, "test_real [%s]: FAILED\n", mode.c_str());

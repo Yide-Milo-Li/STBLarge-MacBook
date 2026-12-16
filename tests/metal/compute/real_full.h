@@ -167,8 +167,12 @@ struct FullLayer {
     void record(uint32_t input, const RealSublayerResult &r, FullFailures &failures) {
         experts.insert(r.expert_ids, r.expert_ids + 8);
         const bool valid = r.layer == layer && input < kFullInputs && inputs.insert(input).second;
-        if (valid && r.passed && r.ran_host_reference && r.routes_match_host && !r.nonfinite_outputs &&
-            !r.bf16_vs_host.found && !r.f11_control_vs_bf16.found && !r.f11_candidate_vs_bf16.found) return;
+        const bool runs_held = r.dispatches_as_planned && r.slot_layouts_as_planned && r.routes_same_in_every_run;
+        if (valid && r.passed && r.ran_host_reference && r.host_compared && r.routes_match_host && !r.nonfinite_outputs &&
+            runs_held && !r.bf16_vs_host.found && !r.f11_control_vs_bf16.found && !r.f11_candidate_vs_bf16.found &&
+            !r.untraced_vs_traced.found) {
+            return;
+        }
         ++failed;
         const auto before = failures.count;
         const auto report = [&](const char *comparison, const ImageDifference &d) {
@@ -180,11 +184,18 @@ struct FullLayer {
         report("bf16_vs_host", r.bf16_vs_host);
         report("control", r.f11_control_vs_bf16);
         report("candidate", r.f11_candidate_vs_bf16);
+        report("untraced", r.untraced_vs_traced);
         if (failures.count == before) {
             ImageDifference d;
             d.found = true;
-            d.stage = !valid ? "input_coverage" : !r.ran_host_reference ? "host_reference" :
-                      !r.routes_match_host ? "routes" : r.nonfinite_outputs ? "nonfinite_output" : "sublayer";
+            d.stage = !valid                                                ? "input_coverage"
+                      : !r.ran_host_reference || !r.host_compared            ? "host_reference"
+                      : !r.routes_match_host                                  ? "routes"
+                      : r.nonfinite_outputs                                   ? "nonfinite_output"
+                      : !r.dispatches_as_planned                              ? "dispatches"
+                      : !r.slot_layouts_as_planned                            ? "slot_layouts"
+                      : !r.routes_same_in_every_run                           ? "run_routes"
+                                                                              : "sublayer";
             d.text = "sublayer check failed";
             report("bf16_vs_host", d);
         }
