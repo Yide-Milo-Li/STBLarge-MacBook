@@ -33,6 +33,37 @@ inline uint64_t exception_buffer_bytes(uint64_t logical_end) {
     return std::max(logical_end + f11::kSlack, (logical_end & ~3ull) + 8ull);
 }
 
+// exception_buffer_bytes without a sum that can wrap: false when one would.
+inline bool checked_exception_buffer_bytes(uint64_t logical_end, uint64_t &bytes) {
+    uint64_t slack_end = 0, words_end = 0;
+    if (!checked_add_u64(logical_end, f11::kSlack, slack_end) || !checked_add_u64(logical_end & ~3ull, 8ull, words_end)) {
+        return false;
+    }
+    bytes = std::max(slack_end, words_end);
+    return true;
+}
+
+// The bounded windows of blocks whose exception ranges are `lengths` bytes long, end to end in
+// one buffer: each window the exception bytes of its block, the slack after them, up to a
+// multiple of 16. Several blocks may name the same range of the list, so the windows are not
+// bounded by the list's size: every sum is checked, and false is returned when one would wrap.
+inline bool bounded_exception_windows(const std::vector<uint64_t> &lengths,
+                                      std::vector<uint64_t> &offsets,
+                                      std::vector<uint64_t> &bytes,
+                                      uint64_t &total) {
+    offsets.assign(lengths.size(), 0);
+    bytes.assign(lengths.size(), 0);
+    total = 0;
+    for (size_t i = 0; i < lengths.size(); ++i) {
+        uint64_t need = 0, padded = 0;
+        if (!checked_exception_buffer_bytes(lengths[i], need) || !checked_add_u64(need, 15ull, padded)) return false;
+        offsets[i] = total;
+        bytes[i] = padded & ~15ull;
+        if (!checked_add_u64(total, bytes[i], total)) return false;
+    }
+    return true;
+}
+
 // One arrangement of a fixture on the device. Slots point into `buffers`, so an instance stays
 // where it was built.
 struct DeviceExperts {
@@ -109,14 +140,19 @@ struct F11Placement {
     ExceptionBindingMode mode = ExceptionBindingMode::kGlobalList;
     bool buffer_per_slot = false;
     uint64_t gap_bytes = 0;  // before every slot; a multiple of 16
-    bool bind = true;        // false leaves the blocks unvalidated, for the rejection test
+    // false records no binding with the dispatcher, for the rejection test. The blocks are
+    // validated on the host all the same.
+    bool bind = true;
 };
 
 // Packed slots, unchanged, at the offsets `place` asks for; physical position i holds
 // packed.experts[order[i]]. Exceptions are bound as the whole list or as one window per block.
-// Nothing is allocated or copied unless `order` is a permutation of the experts ("order"), every
-// block has the size its projection has in `shape` and an exception range inside the list
-// ("packed"), and the sizes to allocate fit in 64 bits ("place").
+// Nothing is allocated or copied unless `order` is a permutation of the experts ("order"); every
+// block has the size its projection has in `shape`, an exception range inside the list, and row
+// records that chain over exactly that range (validate_f11_k_block) ("packed"); and the binding
+// mode is one of the two, the gap a multiple of 16, and every buffer to allocate sized without
+// a wrap and within the device's maxBufferLength ("place"). `out` must be empty ("out"), and is
+// left so on any failure: the slots point into buffers that are kept only when all of them load.
 inline bool load_f11(const Dispatcher &disp,
               const PackedRoutedExperts &packed,
               const RoutedShape &shape,
@@ -130,6 +166,7 @@ inline bool load_f11(const Dispatcher &disp,
         err.message = msg;
         return false;
     };
+    if (!out.buffers.empty() || !out.slots.empty()) return refuse("out", "the experts are loaded into a DeviceExperts in use");
     if (!check_expert_order(order, n, err)) return false;
     if (n == 0) return refuse("packed", "no packed experts to load");
     if (shape.hidden <= 0 || shape.inter <= 0 || shape.inter > INT32_MAX / 2) {
@@ -139,6 +176,7 @@ inline bool load_f11(const Dispatcher &disp,
     // larger block of a later expert would be copied past its slot.
     const uint64_t block_bytes[2] = {f11::expert_block_bytes(shape.inter * 2, shape.hidden),
                                      f11::expert_block_bytes(shape.hidden, shape.inter)};
+    const int32_t rows[2] = {shape.inter * 2, shape.hidden}, ks[2] = {shape.hidden, shape.inter};
     const uint64_t list_bytes = packed.exception_list.size();
     for (size_t e = 0; e < n; ++e) {
         const PackedRoutedExperts::Block *blocks[2] = {&packed.experts[e].gate_up, &packed.experts[e].down};
@@ -154,7 +192,19 @@ inline bool load_f11(const Dispatcher &disp,
                                             std::to_string(blocks[b]->exception_length) + ") outside a list of " +
                                             std::to_string(list_bytes) + " bytes");
             }
+            // The row records of the block against its range, as binding checks them, but before
+            // anything is copied: a range inside the list that the records do not chain over
+            // would otherwise be refused only at binding, after earlier slots were loaded.
+            ComputeError verr;
+            const F11KBinding host_block{0, rows[b], ks[b], blocks[b]->exception_base, blocks[b]->exception_length};
+            if (!validate_f11_k_block(blocks[b]->bytes.data(), blocks[b]->bytes.size(), host_block, verr)) {
+                return refuse("packed", name + ": " + verr.format());
+            }
         }
+    }
+    if (place.mode != ExceptionBindingMode::kGlobalList && place.mode != ExceptionBindingMode::kBoundedWindow) {
+        return refuse("place", "exceptions are bound as the global list or as bounded windows, not as " +
+                                   std::to_string(static_cast<int>(place.mode)));
     }
     const uint64_t slot_bytes = block_bytes[0] + block_bytes[1];
     uint64_t slot_span = 0, weight_bytes = 0;
@@ -163,28 +213,42 @@ inline bool load_f11(const Dispatcher &disp,
         return refuse("place", "a gap of " + std::to_string(place.gap_bytes) +
                                    " bytes is not a multiple of 16 or overflows the slots' buffer");
     }
-    out.buffers.emplace_back();
-    DeviceBuffer &exc = out.buffers.back();
-    // Offset and length of each block's exception slice, gate/up then down per expert.
+    // Offset and length of each block's exception slice, gate/up then down per expert, and the
+    // size of the exception buffer.
     std::vector<uint64_t> win_off(2 * n, 0), win_len(2 * n, 0);
+    uint64_t exc_bytes = 0;
     if (place.mode == ExceptionBindingMode::kGlobalList) {
-        const uint64_t bytes = exception_buffer_bytes(packed.exception_list.size());
-        if (!disp.alloc_shared(bytes, exc, err)) return false;
-        memset(exc.contents(), 0, bytes);
-        memcpy(exc.contents(), packed.exception_list.data(), packed.exception_list.size());
-        for (size_t i = 0; i < 2 * n; ++i) win_len[i] = bytes;
-    } else {
-        uint64_t total = 0;
-        for (size_t e = 0; e < n; ++e) {
-            const uint64_t lens[2] = {packed.experts[e].gate_up.exception_length, packed.experts[e].down.exception_length};
-            for (int b = 0; b < 2; ++b) {
-                win_off[2 * e + b] = total;
-                win_len[2 * e + b] = (exception_buffer_bytes(lens[b]) + 15ull) & ~15ull;
-                total += win_len[2 * e + b];
-            }
+        if (!checked_exception_buffer_bytes(list_bytes, exc_bytes)) {
+            return refuse("place", "an exception list of " + std::to_string(list_bytes) + " bytes overflows its buffer");
         }
-        if (!disp.alloc_shared(total, exc, err)) return false;
-        memset(exc.contents(), 0, total);
+        for (size_t i = 0; i < 2 * n; ++i) win_len[i] = exc_bytes;
+    } else {
+        std::vector<uint64_t> lengths(2 * n);
+        for (size_t e = 0; e < n; ++e) {
+            lengths[2 * e] = packed.experts[e].gate_up.exception_length;
+            lengths[2 * e + 1] = packed.experts[e].down.exception_length;
+        }
+        if (!bounded_exception_windows(lengths, win_off, win_len, exc_bytes)) {
+            return refuse("place", "the bounded exception windows of " + std::to_string(2 * n) + " blocks overflow their buffer");
+        }
+    }
+    // Every buffer within the device's limit before the first is allocated.
+    const uint64_t max_bytes = disp.device_caps().max_buffer_length_bytes;
+    const uint64_t weight_buffer = place.buffer_per_slot ? slot_span : weight_bytes;
+    if (exc_bytes > max_bytes || weight_buffer > max_bytes) {
+        return refuse("place", "an exception buffer of " + std::to_string(exc_bytes) + " bytes or a weight buffer of " +
+                                   std::to_string(weight_buffer) + " bytes exceeds maxBufferLength " +
+                                   std::to_string(max_bytes));
+    }
+
+    DeviceExperts built;
+    built.buffers.emplace_back();
+    DeviceBuffer &exc = built.buffers.back();
+    if (!disp.alloc_shared(exc_bytes, exc, err)) return false;
+    memset(exc.contents(), 0, exc_bytes);
+    if (place.mode == ExceptionBindingMode::kGlobalList) {
+        memcpy(exc.contents(), packed.exception_list.data(), packed.exception_list.size());
+    } else {
         for (size_t e = 0; e < n; ++e) {
             const PackedRoutedExperts::Block *blocks[2] = {&packed.experts[e].gate_up, &packed.experts[e].down};
             for (int b = 0; b < 2; ++b) {
@@ -196,19 +260,18 @@ inline bool load_f11(const Dispatcher &disp,
 
     DeviceBuffer *wbuf = nullptr;
     if (!place.buffer_per_slot) {
-        out.buffers.emplace_back();
-        wbuf = &out.buffers.back();
-        const uint64_t bytes = weight_bytes;
-        if (!disp.alloc_shared(bytes, *wbuf, err)) return false;
-        memset(wbuf->contents(), 0xC3, bytes);
+        built.buffers.emplace_back();
+        wbuf = &built.buffers.back();
+        if (!disp.alloc_shared(weight_bytes, *wbuf, err)) return false;
+        memset(wbuf->contents(), 0xC3, weight_bytes);
     }
     for (uint32_t pos = 0; pos < order.size(); ++pos) {
         const size_t e = order[pos];
         const auto &pe = packed.experts[e];
         uint64_t off = pos * slot_span + place.gap_bytes;
         if (place.buffer_per_slot) {
-            out.buffers.emplace_back();
-            wbuf = &out.buffers.back();
+            built.buffers.emplace_back();
+            wbuf = &built.buffers.back();
             if (!disp.alloc_shared(slot_span, *wbuf, err)) return false;
             memset(wbuf->contents(), 0xC3, slot_span);
             off = place.gap_bytes;
@@ -216,8 +279,7 @@ inline bool load_f11(const Dispatcher &disp,
         ReadyExpertSlot s;
         s.expert_id = pe.expert_id;
         s.physical_slot = pos;
-        const auto put = [&](const PackedRoutedExperts::Block &blk, int which, int32_t rows, int32_t k,
-                             ReadyProjection &p) -> bool {
+        const auto put = [&](const PackedRoutedExperts::Block &blk, int which, ReadyProjection &p) -> bool {
             memcpy(bytes_of(*wbuf) + off, blk.bytes.data(), blk.bytes.size());
             p.layout = WeightLayout::kF11K;
             p.weights = wbuf;
@@ -227,16 +289,19 @@ inline bool load_f11(const Dispatcher &disp,
             p.exceptions_slice = exc.slice(win_off[2 * e + which], win_len[2 * e + which]);
             p.exception_base = blk.exception_base;
             p.exception_length = blk.exception_length;
-            const F11KBinding binding{off, rows, k, blk.exception_base, blk.exception_length};
+            const F11KBinding binding{off, rows[which], ks[which], blk.exception_base, blk.exception_length};
             off += blk.bytes.size();
             return !place.bind || disp.bind_f11_k_block(*wbuf, binding, err);
         };
-        if (!put(pe.gate_up, 0, shape.inter * 2, shape.hidden, s.gate_up) ||
-            !put(pe.down, 1, shape.hidden, shape.inter, s.down)) {
+        if (!put(pe.gate_up, 0, s.gate_up) || !put(pe.down, 1, s.down)) {
             return false;
         }
-        out.slots.push_back(s);
+        built.slots.push_back(s);
     }
+    // A deque keeps its elements where they are when it is swapped: the slots still point into
+    // the buffers.
+    out.buffers.swap(built.buffers);
+    out.slots.swap(built.slots);
     return true;
 }
 

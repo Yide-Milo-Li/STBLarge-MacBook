@@ -914,13 +914,18 @@ int main(int argc, char **argv) {
     // ("order"), and load_f11 a block of another size than the shape's or an exception range
     // outside the list ("packed") and a placement it cannot size ("place"), before anything is
     // allocated or copied. Permutations of three experts still load, each slot holding the
-    // expert its position names.
-    {
+    // expert its position names. A lambda, so that a fixture that cannot be packed ends the case.
+    [&] {
         const int before = g_failures;
         const std::vector<fixtures::RoutedExpertWeights> three(small_experts.begin(), small_experts.begin() + 3);
         fixtures::PackedRoutedExperts three_packed;
-        CHECK(fixtures::pack_routed_experts(three, small.hidden, small.inter, 37ull, three_packed), "loader_pack",
-              "encode_k failed");
+        // The corruptions below assume every block was made.
+        if (!fixtures::pack_routed_experts(three, small.hidden, small.inter, 37ull, three_packed) ||
+            three_packed.experts.size() != 3) {
+            fail("loader_pack", "encode_k failed");
+            reports.push_back({"device_expert_loader_refusals", false});
+            return;
+        }
         F11Placement bounded;
         bounded.mode = ExceptionBindingMode::kBoundedWindow;
         const F11Placement global{};
@@ -980,6 +985,12 @@ int main(int argc, char **argv) {
                  pk.experts[2].gate_up.exception_base = list + 1;
                  pk.experts[2].gate_up.exception_length = 0;
              }},
+            {"loader_exception_records_short_by_one",
+             [](fixtures::PackedRoutedExperts &pk, uint64_t) {
+                 // Still inside the list, one byte short of what the block's row records chain over.
+                 auto &b = pk.experts[2].gate_up.exception_length != 0 ? pk.experts[2].gate_up : pk.experts[2].down;
+                 b.exception_length -= 1;
+             }},
             {"loader_exception_range_wraps",
              [](fixtures::PackedRoutedExperts &pk, uint64_t) {
                  // base + length wraps to 8, inside the list, when it is formed.
@@ -987,6 +998,8 @@ int main(int argc, char **argv) {
                  pk.experts[2].down.exception_length = UINT64_MAX - 7;
              }},
         };
+        CHECK(three_packed.experts[2].gate_up.exception_length != 0 || three_packed.experts[2].down.exception_length != 0,
+              "loader_exception_records_short_by_one", "premise: expert index 2 has exceptions to cut short");
         for (const Corruption &c : corruptions) {
             fixtures::PackedRoutedExperts bad = three_packed;
             c.apply(bad, list_bytes);
@@ -997,14 +1010,70 @@ int main(int argc, char **argv) {
                       fe.format());
             }
         }
-        // A placement whose gap is not a multiple of 16, or whose slots' sizes overflow.
-        for (const uint64_t gap : {uint64_t{8}, uint64_t{4096 + 1}, UINT64_MAX - 15}) {
+        // A placement whose gap is not a multiple of 16, or whose slots' sizes overflow: the sum
+        // of a slot and its gap, or, with a gap of 2^63 that the sum still takes, the product of
+        // three such slots. The overflow is named, not taken for a size past the device's limit.
+        // Both bindings, one buffer for all slots or one per slot.
+        const struct {
+            uint64_t gap;
+            bool per_slot;
+            const char *says;
+        } places[] = {{8, false, "multiple of 16"},
+                      {4096 + 1, false, "multiple of 16"},
+                      {UINT64_MAX - 15, false, "overflows"},
+                      {UINT64_MAX - 15, true, "overflows"},
+                      {uint64_t{1} << 63, false, "overflows"},
+                      {uint64_t{1} << 63, true, "overflows"},
+                      // No overflow: three slots of 2^60 bytes and more, past the device's limit.
+                      {uint64_t{1} << 60, false, "maxBufferLength"},
+                      {uint64_t{1} << 60, true, "maxBufferLength"}};
+        for (const auto &pl : places) {
+            for (const F11Placement *mode : modes) {
+                F11Placement place = *mode;
+                place.gap_bytes = pl.gap;
+                place.buffer_per_slot = pl.per_slot;
+                ComputeError fe;
+                DeviceExperts f11;
+                CHECK(refused(load_f11(disp, three_packed, small, identity_order(3), place, f11, fe), f11, fe, "place") &&
+                          fe.message.find(pl.says) != std::string::npos,
+                      "loader_place", "gap " + std::to_string(pl.gap) + (pl.per_slot ? " per slot: " : ": ") + fe.format());
+            }
+        }
+        // Only the two bindings a kernel takes.
+        {
             F11Placement place;
-            place.gap_bytes = gap;
+            place.mode = ExceptionBindingMode::kNone;
             ComputeError fe;
             DeviceExperts f11;
             CHECK(refused(load_f11(disp, three_packed, small, identity_order(3), place, f11, fe), f11, fe, "place"),
-                  "loader_place", "gap " + std::to_string(gap) + ": " + fe.format());
+                  "loader_place_no_binding", fe.format());
+        }
+        // A DeviceExperts already in use is not loaded into.
+        {
+            ComputeError fe;
+            DeviceExperts used;
+            used.buffers.emplace_back();
+            CHECK(!load_f11(disp, three_packed, small, identity_order(3), F11Placement{}, used, fe) && fe.field == "out" &&
+                      used.buffers.size() == 1 && used.slots.empty(),
+                  "loader_out_in_use", fe.format());
+        }
+        // The bounded windows are sized with checked sums: one range so long that its slack
+        // wraps, two whose windows together wrap, and four whose total does.
+        {
+            std::vector<uint64_t> off, len;
+            uint64_t total = 0;
+            const std::vector<std::vector<uint64_t>> wrapping = {
+                {UINT64_MAX - 3}, {uint64_t{1} << 63, uint64_t{1} << 63}, std::vector<uint64_t>(4, uint64_t{1} << 62)};
+            for (const auto &lengths : wrapping) {
+                CHECK(!fixtures::bounded_exception_windows(lengths, off, len, total), "loader_windows_wrap",
+                      std::to_string(lengths.size()) + " windows were sized at " + std::to_string(total) + " bytes");
+            }
+            // Ranges of 0, 5 and 9 bytes take 16, 16 and 32: max(length + 8, length / 4 * 4 + 8)
+            // up to a multiple of 16, end to end.
+            const bool sized = fixtures::bounded_exception_windows({0, 5, 9}, off, len, total);
+            CHECK(sized && off == std::vector<uint64_t>({0, 16, 32}) && len == std::vector<uint64_t>({16, 16, 32}) &&
+                      total == 64,
+                  "loader_windows_sized", "windows of 0, 5 and 9 exception bytes");
         }
 
         // Every permutation of the three loads, and position i holds expert order[i] with its
@@ -1035,22 +1104,46 @@ int main(int argc, char **argv) {
                 DeviceExperts f11;
                 const bool f11_ok = load_f11(disp, three_packed, small, order, *mode, f11, fe);
                 CHECK(f11_ok && f11.slots.size() == 3, name.c_str(), "load_f11: " + fe.format());
+                // Each projection against the packed fixture: its layout, its bytes, its binding
+                // mode, its exception range, and the exception bytes its slice holds. The whole
+                // list, from the start of its slice, with the global binding; the block's own
+                // range, then zeros up to a window of max(length + 8, length / 4 * 4 + 8) bytes
+                // rounded up to 16, with bounded windows.
+                const auto projection_holds = [&](const ReadyProjection &p, const fixtures::PackedRoutedExperts::Block &want) {
+                    if (p.layout != WeightLayout::kF11K || !p.weights || !p.exceptions ||
+                        p.weights_slice.length_bytes != want.bytes.size() || p.exception_mode != mode->mode ||
+                        p.exception_base != want.exception_base || p.exception_length != want.exception_length ||
+                        memcmp(bytes_of(*p.weights) + p.weights_slice.offset_bytes, want.bytes.data(), want.bytes.size()) != 0) {
+                        return false;
+                    }
+                    const uint8_t *exc = bytes_of(*p.exceptions) + p.exceptions_slice.offset_bytes;
+                    const std::vector<uint8_t> &list = three_packed.exception_list;
+                    if (mode->mode == ExceptionBindingMode::kGlobalList) {
+                        return p.exceptions_slice.length_bytes >= list.size() + 8 &&
+                               memcmp(exc, list.data(), list.size()) == 0;
+                    }
+                    const uint64_t len = want.exception_length;
+                    const uint64_t window = (std::max(len + 8, len / 4 * 4 + 8) + 15) / 16 * 16;
+                    if (p.exceptions_slice.length_bytes != window ||
+                        memcmp(exc, list.data() + want.exception_base, len) != 0) {
+                        return false;
+                    }
+                    for (uint64_t i = len; i < window; ++i) {
+                        if (exc[i] != 0) return false;
+                    }
+                    return true;
+                };
                 for (size_t pos = 0; f11_ok && pos < f11.slots.size(); ++pos) {
                     const ReadyExpertSlot &s = f11.slots[pos];
                     const auto &want = three_packed.experts[order[pos]];
-                    const uint8_t *gu = bytes_of(*s.gate_up.weights) + s.gate_up.weights_slice.offset_bytes;
-                    const uint8_t *dn = bytes_of(*s.down.weights) + s.down.weights_slice.offset_bytes;
-                    CHECK(s.expert_id == want.expert_id && s.physical_slot == pos &&
-                              s.gate_up.exception_base == want.gate_up.exception_base &&
-                              s.down.exception_length == want.down.exception_length &&
-                              memcmp(gu, want.gate_up.bytes.data(), want.gate_up.bytes.size()) == 0 &&
-                              memcmp(dn, want.down.bytes.data(), want.down.bytes.size()) == 0,
+                    CHECK(s.expert_id == want.expert_id && s.physical_slot == pos && projection_holds(s.gate_up, want.gate_up) &&
+                              projection_holds(s.down, want.down),
                           name.c_str(), "F11 position " + std::to_string(pos) + " does not hold its expert");
                 }
             }
         }
         reports.push_back({"device_expert_loader_refusals", g_failures == before});
-    }
+    }();
 
     // 5. Cancellation: four experts and their exact negations, each pair with one weight. The
     // routed sum is +0.0 in every element, whether a pair shares an accumulator (ranks t and
