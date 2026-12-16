@@ -88,12 +88,15 @@ test-sanitize: host-tools $(BUILD_DIR)/san/test_codec $(BUILD_DIR)/san/test_unit
 $(BUILD_DIR)/test_metal: $(TEST_DIR)/test_metal.mm catalog.cpp catalog.h store.cpp store.h $(STBL_DIR)/safetensors.cpp $(STBL_DIR)/safetensors.h $(STBL_DIR)/core/f11_format.h $(STBL_DIR)/core/crc32c.h $(STBL_DIR)/core/content_id.h | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -fobjc-arc "$(TEST_DIR)/test_metal.mm" catalog.cpp store.cpp "$(STBL_DIR)/safetensors.cpp" -framework Foundation -framework Metal -o "$@"
 
-METAL_TEST = python3 -B "$(TEST_DIR)/test_metal.py" --build-dir "$(BUILD_DIR)" --kernels "$(PHASE0_KERNELS)"
+METAL_ARGS = --build-dir "$(BUILD_DIR)" --kernels "$(PHASE0_KERNELS)"
+METAL_TEST = python3 -B "$(TEST_DIR)/test_metal.py" $(METAL_ARGS)
 
-test-metal: host-tools $(BUILD_DIR)/test_metal $(PHASE0_KERNELS)
+# The runner records missing or unreadable runtime kernel sources as failed runs.
+test-metal: host-tools $(BUILD_DIR)/test_metal
 	$(METAL_TEST)
+	python3 -B "$(TEST_DIR)/test_metal_checks.py" $(METAL_ARGS)
 
-test-metal-real: verify-tool $(BUILD_DIR)/test_metal $(PHASE0_KERNELS)
+test-metal-real: verify-tool $(BUILD_DIR)/test_metal
 	@test -n $(call quote,$(CKPT)) || (echo "CKPT is required" >&2; exit 2)
 	$(METAL_TEST) --ckpt $(call quote,$(CKPT_CLEAN)) --f11 $(call quote,$(F11_DIR)) --f11res $(call quote,$(F11RES_DIR))
 

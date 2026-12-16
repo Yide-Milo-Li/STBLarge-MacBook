@@ -61,6 +61,30 @@ def load_qwen4_registry() -> dict[str, object]:
     }
 
 
+def f11_expert_block_bytes(rows: int, k: int) -> int:
+    t = k % 512
+    tail_cb = ((3 * t + 63) // 64 + 7) // 8 * 8
+    row_bytes = (k // 512) * 704 + (t + 8 * tail_cb if t else 0)
+    return ((rows * row_bytes + rows * 16 + 4095) // 4096) * 4096
+
+
+def parse_safetensors_headers(ckpt_dir: Path) -> dict[str, tuple[str, str, list[int], int, int]]:
+    """Return tensor -> (shard_name, dtype, shape, abs_offset, nbytes)."""
+    idx = json.loads((ckpt_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    out: dict[str, tuple[str, str, list[int], int, int]] = {}
+    for shard_name in sorted(set(idx["weight_map"].values())):
+        p = ckpt_dir / shard_name
+        with open(p, "rb") as f:
+            hlen = struct.unpack("<Q", f.read(8))[0]
+            hdr = json.loads(f.read(hlen).decode("utf-8"))
+        for k, v in hdr.items():
+            if k == "__metadata__":
+                continue
+            off0, off1 = v["data_offsets"]
+            out[k] = (shard_name, v["dtype"], list(v["shape"]), 8 + hlen + off0, off1 - off0)
+    return out
+
+
 def make_bf16_payload(
     shape: tuple[int, ...],
     seed: int,
@@ -104,16 +128,13 @@ def make_bf16_payload(
     mant = ((row_idx * 17 + col_idx * 31 + seed) & 0x7F).astype(np.uint16)
     arr = ((sign << 15) | (exp << 7) | mant).astype(np.uint16)
 
-    # Inject deterministic edge BF16 patterns sparsely so every thread (8 per row)
-    # and every lane (32 per row) receives at most a small number of exceptions.
-    # Step 37 is coprime to 32 (lane/thread stride) and spreads across threads/lanes.
+    # K thread j owns columns (c % 32) // 4. A stride of 68 rotates through
+    # all eight threads. Keep one row in four concentrated on a single thread.
     edge_n = len(EDGE_BF16_WORDS)
     for r in range(total_rows):
-        start_c = (r * 13 + seed) % 37
-        cols = np.arange(start_c, k, 64, dtype=np.int64)
-        # Cap at 24 exceptions per row so max exceptions per thread/lane is <= 3.
-        if len(cols) > 24:
-            cols = cols[:24]
+        start_c = (r * 13 + seed) % 32
+        stride = 64 if r % 4 == 0 else 68
+        cols = range(start_c, k, stride)[:24]
         for idx, c in enumerate(cols):
             arr[r, c] = EDGE_BF16_WORDS[(r + idx + seed) % edge_n]
 

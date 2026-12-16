@@ -111,6 +111,12 @@ void check_slice(const ByteRange &whole, const ByteRange &part, uint64_t offset)
             part.length <= whole.length - offset, "noncontiguous or out-of-bounds slice");
 }
 
+const char *source_shard(const WeightStore &store, const ByteRange &range) {
+    const char *path = store.file_path(range.file_id).c_str();
+    const char *sep = strrchr(path, '/');
+    return sep ? sep + 1 : path;
+}
+
 struct Consumer {
     const WeightStore &store;
     const Decoder &metal;
@@ -133,6 +139,8 @@ struct Consumer {
         context = std::string(expert_group_name(layer.group)) + " layer=" +
                   std::to_string(layer.group_layer) + " expert=" + std::to_string(index);
         checked(store.locate_expert(layer.group, layer.group_layer, index, slot, err), err);
+        require(slot.group == layer.group && slot.group_layer == layer.group_layer &&
+                slot.expert == index, "wrong expert descriptor");
         const auto &data = slot.slot_range;
         const auto &exc = slot.combined_exception_range;
         require(slot.projections.size() == 2 && exc.offset == next_exception &&
@@ -172,9 +180,12 @@ struct Consumer {
                 require(gpu && source.back() == 0xffff && window[n - 1] == 0xff,
                         "expected the final exception in the final Metal word");
             }
-            printf("%s %s K %u %d %d %llu %llu %llu %d\n", gpu ? "metal" : "cpu_stage",
+            printf("%s %s K %u %d %d %llu %llu %llu %d %u %u %s %s %llu %llu %llu\n",
+                   gpu ? "metal" : "cpu_stage",
                    expert_group_name(slot.group), p.projection_index, p.rows, p.k,
-                   p.packed_bytes, p.exception_range.offset, n, int(last));
+                   p.packed_bytes, p.exception_range.offset, n, int(last),
+                   slot.group_layer, slot.expert, p.tensor_name.c_str(), source_shard(store, p.source_range),
+                   p.source_range.offset, p.source_range.length, p.packed_range.offset);
             pos += p.packed_bytes;
             cursor += n;
         }
@@ -186,6 +197,7 @@ struct Consumer {
         context = name;
         ResidentDescriptor d;
         checked(store.locate_resident(name, d, err), err);
+        require(d.tensor_name == name, "wrong resident descriptor");
         require(d.storage == ResidentStorageKind::kF11Packed, "unexpected skipped resident");
         require(d.layout == ResidentLayout::kW || d.k % f11::kSegVals != 0, "unexpected resident layout");
         reference(d.source_range, d.raw_bf16_bytes);
@@ -195,8 +207,10 @@ struct Consumer {
         auto *words = static_cast<uint16_t *>(stage.contents);
         checked(store.decode_resident_into(d, packed.data(), packed.size(), words, source.size(), true, err), err);
         compare(words, source.data(), d.source_range, d.k, "staged/source");
-        printf("cpu_stage resident %s -1 %d %d %llu 0 %llu 0\n", resident_layout_name(d.layout),
-               d.rows, d.k, d.packed_range.length, d.exception_count);
+        printf("cpu_stage resident %s -1 %d %d %llu 0 %llu 0 -1 -1 %s %s %llu %llu %llu\n",
+               resident_layout_name(d.layout), d.rows, d.k, d.packed_range.length, d.exception_count,
+               d.tensor_name.c_str(), source_shard(store, d.source_range),
+               d.source_range.offset, d.source_range.length, d.packed_range.offset);
     }
 };
 }  // namespace
@@ -209,7 +223,13 @@ int main(int argc, char **argv) {
         }
         try {
             const std::string suite = argv[1];
-            const auto spec = suite == "production" ? qwen4_moe_production_spec() : qwen4_moe_registry_spec();
+            require(suite == "small" || suite == "qwen-shapes" || suite == "production", "unknown suite");
+            auto spec = suite == "small" ? qwen4_moe_registry_spec() : qwen4_moe_production_spec();
+            if (suite == "qwen-shapes") {
+                // Keep the production projection order and dimensions in the reduced checkpoint.
+                for (auto &group : spec.expert_groups) group.expected_layers = 1;
+                spec.expected_experts = 2;
+            }
             std::unique_ptr<WeightStore> store;
             Error err;
             checked(WeightStore::open(argv[2], {argv[3], argv[4]}, spec, store, err), err);
@@ -217,7 +237,8 @@ int main(int argc, char **argv) {
             Consumer test(*store, metal);
             const auto &es = store->catalog().expert_store;
             printf("%s\n%llu\n", metal.device.name.UTF8String, f11::kSlack);
-            printf("path group layout projection rows k packed base exceptions last\n");
+            printf("path group layout projection rows k packed base exceptions last "
+                   "layer expert tensor shard source_offset source_bytes packed_offset\n");
             try {
                 for (const auto &layer : es.layers) {
                     for (uint32_t i = 0; i < es.experts; ++i)

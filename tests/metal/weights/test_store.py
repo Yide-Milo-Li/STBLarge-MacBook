@@ -14,33 +14,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixture
 
 
-def f11_expert_block_bytes(rows: int, k: int) -> int:
-    t = k % 512
-    tail_cb = ((3 * t + 63) // 64 + 7) // 8 * 8
-    row_bytes = (k // 512) * 704 + (t + 8 * tail_cb if t else 0)
-    return ((rows * row_bytes + rows * 16 + 4095) // 4096) * 4096
-
-
-def parse_safetensors_headers(ckpt_dir: Path) -> dict[str, tuple[str, str, list[int], int, int]]:
-    """Return tensor -> (shard_name, dtype, shape, abs_offset, nbytes)."""
-    idx = json.loads((ckpt_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))
-    out: dict[str, tuple[str, str, list[int], int, int]] = {}
-    for shard_name in sorted(set(idx["weight_map"].values())):
-        p = ckpt_dir / shard_name
-        with open(p, "rb") as f:
-            hlen = struct.unpack("<Q", f.read(8))[0]
-            hdr = json.loads(f.read(hlen).decode("utf-8"))
-        for k, v in hdr.items():
-            if k == "__metadata__":
-                continue
-            off0, off1 = v["data_offsets"]
-            out[k] = (shard_name, v["dtype"], list(v["shape"]), 8 + hlen + off0, off1 - off0)
-    return out
-
-
 def independent_layout_audit(ckpt_dir: Path, f11_dir: Path, res_dir: Path, suite: str) -> None:
     """Independently check manifests, index.bin, alignment, zero padding, and numbering."""
-    st_meta = parse_safetensors_headers(ckpt_dir)
+    st_meta = fixture.parse_safetensors_headers(ckpt_dir)
 
     f11_lines = (f11_dir / "f11.manifest").read_text(encoding="utf-8").splitlines()
     assert f11_lines[0] == "stbl-f11 1", f11_lines[0]
@@ -94,7 +70,7 @@ def independent_layout_audit(ckpt_dir: Path, f11_dir: Path, res_dir: Path, suite
         for s in layer_srcs:
             _, b, tname, sh, off, rows, k, at, pbytes = s
             assert at % 4096 == 0 and at == slot_pos
-            assert pbytes == f11_expert_block_bytes(rows, k)
+            assert pbytes == fixture.f11_expert_block_bytes(rows, k)
             st_sh, st_dt, st_shape, st_off, _ = st_meta[tname]
             assert st_sh == sh and st_dt == "BF16" and st_off == off
             assert st_shape == [experts, rows, k]
@@ -224,7 +200,7 @@ def test_suite(build_dir: Path, suite: str) -> None:
             selected = pf_data["selected_tensors"]
             assert len(selected) == len({t["name"] for t in selected}) == 15
             assert {t["group"] for t in selected} == {"main", "mtp", "resident"}
-            headers = parse_safetensors_headers(ckpt)
+            headers = fixture.parse_safetensors_headers(ckpt)
             for t in selected:
                 _, dtype, shape, _, size = headers[t["name"]]
                 assert (t["dtype"], t["shape"], t["raw_bytes"]) == (dtype, shape, size)
