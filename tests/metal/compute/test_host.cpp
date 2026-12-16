@@ -3550,10 +3550,17 @@ void test_resident_stage_and_fixture() {
     }
 
     LayerResidentOffsets at;
-    CHECK(layer_resident_offsets(shape, at, err), "stage_offsets_ok", err.format());
-    CHECK(at.router == 0 && at.shared_gate_up == 256ull * 512 * 2 && at.shared_down == at.shared_gate_up + 1024ull * 512 * 2 &&
-              at.gate_row == at.shared_down + 512ull * 512 * 2 && at.total_bytes == at.gate_row + 4096,
-          "stage_offsets", "offsets of a 512-wide layer");
+    // The copy checks below size dst and read it at these offsets, so without them, or with
+    // any other layout, the case ends here.
+    if (!layer_resident_offsets(shape, at, err)) {
+        fail("stage_offsets_ok", err.format());
+        return;
+    }
+    if (!(at.router == 0 && at.shared_gate_up == 256ull * 512 * 2 && at.shared_down == at.shared_gate_up + 1024ull * 512 * 2 &&
+          at.gate_row == at.shared_down + 512ull * 512 * 2 && at.total_bytes == at.gate_row + 4096)) {
+        fail("stage_offsets", "offsets of a 512-wide layer");
+        return;
+    }
     {
         LayerResidentOffsets q;
         CHECK(layer_resident_offsets(kQwen4MoeSublayerShape, q, err) && q.router == 0 && q.shared_gate_up == 1048576ull &&
