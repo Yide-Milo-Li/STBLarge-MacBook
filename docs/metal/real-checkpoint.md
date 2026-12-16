@@ -106,3 +106,29 @@ The report keeps the first 16 comparison failures in `failures` and each
 sublayer's first difference per comparison in `sublayers`. Projection
 0 is gate/up and 1 is down. For a projection output, `element` is the
 zero-based row. For a path word it is the four-row SIMD-group index.
+
+## Report schema
+
+Reports from `test-real`, `test-real-smoke` and `test-metal` carry
+`schema_version`. Version 3 keeps the field names of version 2 but changes
+what some of them count, so do not compare these fields across the two
+versions. The committed `phase2.5-m5pro-*.json` reports and the smoke runs
+at `0449cf7` are version 2.
+
+- `sublayer_smoke.silu_values` in a sample report, and `silu_values` of each
+  smoke or full sublayer, count the SiLU values that were measured against
+  the host. `silu_values_expected` holds the population. Without a compared
+  host reference the exp-stage figures are `null` instead of 0.
+- `unique_coverage` in a sample report is the union of the three standalone
+  slots and the sublayer's eight routed experts. The standalone part alone
+  is under `unique_coverage.standalone`.
+- `sublayers_vs_host.comparisons` in the `test-metal` sublayer report counts
+  the host comparisons that found no difference. Its distances cover only
+  those comparisons.
+- `combine.sigmoid_max_ulp_vs_host` in the same report covers the gates
+  whose sigmoid is a normal number on the host and on the device.
+  `combine.sigmoid_max_ulp_population` gives the counts left out.
+- A sublayer comparison that did not run is `"not run: <reason>"` in
+  `first_difference`, and `comparisons_ran` says which ran. In a full
+  report, the exp-stage maxima cover the sublayers counted in
+  `coverage.sublayers_host_compared`.

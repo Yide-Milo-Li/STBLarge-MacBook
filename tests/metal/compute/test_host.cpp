@@ -1436,7 +1436,7 @@ void test_report_helpers() {
     const std::string fail_js =
         failure_report_json(h, "dispatcher_create", "kernels_path", redact.apply("cannot open file: /data/k.metal"));
     const auto has = [&](const char *needle) { return fail_js.find(needle) != std::string::npos; };
-    CHECK(has("\"schema_version\": 2") && has("\"status\": \"failed\"") && has("\"passed\": false") &&
+    CHECK(has("\"schema_version\": 3") && has("\"status\": \"failed\"") && has("\"passed\": false") &&
               has("\"mode\": \"sample\"") && has("\"seed\": 7") &&
               has("\"error\": {\"stage\": \"dispatcher_create\", \"field\": \"kernels_path\", "
                   "\"message\": \"cannot open file: <root>/k.metal\"}") &&

@@ -15,7 +15,7 @@
 
 namespace stbl::metal::compute::report {
 
-constexpr int kSchemaVersion = 2;
+constexpr int kSchemaVersion = 3;
 
 inline std::string json_escape(const std::string &s) {
     std::string out = "\"";
