@@ -2177,7 +2177,8 @@ void test_resident_stage_and_fixture() {
     const size_t h = 512, n = 512;
 
     const std::vector<uint32_t> loaded = {0, 3, 17, 31, 42, 64, 77, 99, 128, 129, 150, 200, 201, 230, 254, 255};
-    const auto scenarios = fixtures::sublayer_scenarios(loaded, 5, 777ull);
+    const uint32_t unloaded = 5;
+    const auto scenarios = fixtures::sublayer_scenarios(loaded, unloaded, 777ull);
     const auto experts = fixtures::make_routed_experts(hidden, shape.routed.inter, loaded, 778ull, 0.03);
     const auto x = fixtures::make_sublayer_input(hidden, 779ull);
     CHECK(x[fixtures::kBoostColumn] == 0x3f80u, "fixture_input_boost_column", "the boost column must hold 1.0");
@@ -2216,30 +2217,61 @@ void test_resident_stage_and_fixture() {
               "stage_merged_gate_up", "the merged gate/up GEMV differs from the two separate ones");
     }
 
-    const auto stage_refused = [&](const char *name, const LayerResidentSources &s, const char *field) {
-        LayerResidents out;
+    // A refusal starts from residents a good call staged, and must leave none of them behind.
+    // `said` is the end of the message: for a nonfinite weight, the matrix and the word.
+    const auto stage_refused = [&](const std::string &name, const LayerResidentSources &s, const char *field,
+                                   const std::string &said) {
+        LayerResidents out = res;
+        out.store_bytes_read = 99;
         ComputeError e;
-        const bool ok = assemble_layer_residents(shape, s, 0, out, e);
-        CHECK(!ok && e.field == field && out.router.empty(), name, ok ? std::string("sources were accepted") : e.format());
+        const bool ok = assemble_layer_residents(shape, s, 9, out, e);
+        const bool says = e.message.size() >= said.size() &&
+                          e.message.compare(e.message.size() - said.size(), said.size(), said) == 0;
+        CHECK(!ok && e.field == field && says, name.c_str(), ok ? std::string("sources were accepted") : e.format());
+        CHECK(out.layer == 0 && out.router.empty() && out.shared_gate_up.empty() && out.shared_down.empty() &&
+                  out.gate_row.empty() && out.store_bytes_read == 0,
+              name.c_str(), "a refusal left staged values behind");
     };
-    LayerResidentSources bad = src;
-    bad.shared_up = nullptr;
-    stage_refused("stage_reject_missing", bad, "sources");
-    std::vector<uint16_t> inf_router = router;
-    inf_router[123456] = 0x7f80u;
-    bad = src;
-    bad.router = inf_router.data();
-    stage_refused("stage_reject_inf_router", bad, "nonfinite");
-    std::vector<uint16_t> nan_gate_row = shared.gate_row;
-    nan_gate_row[511] = 0x7fc1u;
-    bad = src;
-    bad.gate_row = nan_gate_row.data();
-    stage_refused("stage_reject_nan_gate_row", bad, "nonfinite");
-    std::vector<uint16_t> inf_down = shared.down;
-    inf_down[n * h - 1] = 0xff80u;
-    bad = src;
-    bad.shared_down = inf_down.data();
-    stage_refused("stage_reject_inf_down", bad, "nonfinite");
+    {
+        struct Source {
+            const char *name;
+            const uint16_t *LayerResidentSources::*words;
+            std::vector<uint16_t> copy;
+            const char *said;  // how a refusal names the matrix
+        };
+        Source sources[] = {
+            {"router", &LayerResidentSources::router, router, "the router"},
+            {"shared_gate", &LayerResidentSources::shared_gate, shared.gate, "the shared gate projection"},
+            {"shared_up", &LayerResidentSources::shared_up, shared.up, "the shared up projection"},
+            {"shared_down", &LayerResidentSources::shared_down, shared.down, "the shared down projection"},
+            {"gate_row", &LayerResidentSources::gate_row, shared.gate_row, "the shared expert's gate"},
+        };
+        // Both infinities, and a NaN of each sign.
+        const uint16_t nonfinite[] = {0x7f80u, 0xff80u, 0x7fc1u, 0xffffu};
+        for (Source &s : sources) {
+            LayerResidentSources bad = src;
+            bad.*s.words = nullptr;
+            stage_refused(std::string("stage_reject_missing_") + s.name, bad, "sources", "");
+            bad.*s.words = s.copy.data();
+            // The first word, one inside, and the last one the matrix has.
+            const size_t last = s.copy.size() - 1;
+            for (const size_t at : {size_t{0}, last / 3, last}) {
+                for (const uint16_t word : nonfinite) {
+                    const uint16_t kept = s.copy[at];
+                    s.copy[at] = word;
+                    stage_refused(std::string("stage_reject_nonfinite_") + s.name, bad, "nonfinite",
+                                  std::string(s.said) + " holds a nonfinite weight at word " + std::to_string(at));
+                    s.copy[at] = kept;
+                }
+            }
+            // The copy is the source again, and is taken.
+            LayerResidents again;
+            CHECK(assemble_layer_residents(shape, bad, 7, again, err) && again.router == res.router &&
+                      again.shared_gate_up == res.shared_gate_up && again.shared_down == res.shared_down &&
+                      again.gate_row == res.gate_row,
+                  (std::string("stage_accept_restored_") + s.name).c_str(), err.format());
+        }
+    }
 
     LayerResidentOffsets at;
     CHECK(layer_resident_offsets(shape, at, err), "stage_offsets_ok", err.format());
@@ -2290,16 +2322,37 @@ void test_resident_stage_and_fixture() {
     }
     std::vector<uint8_t> dst(at.total_bytes + 32, 0xEE);
     CHECK(copy_layer_residents(res, shape, dst.data() + 16, at.total_bytes, err), "stage_copy", err.format());
-    CHECK(dst[15] == 0xEE && dst[16 + at.total_bytes] == 0xEE &&
-              memcmp(dst.data() + 16 + at.shared_gate_up, res.shared_gate_up.data(), res.shared_gate_up.size() * 2) == 0 &&
-              memcmp(dst.data() + 16 + at.gate_row, res.gate_row.data(), res.gate_row.size() * 2) == 0,
-          "stage_copy_bytes", "staged bytes are not at their offsets, or a byte outside them was written");
-    CHECK(!copy_layer_residents(res, shape, dst.data(), at.total_bytes - 1, err) && err.field == "dst", "stage_copy_small",
-          err.format());
-    LayerResidents wrong = res;
-    wrong.gate_row.resize(h);
-    CHECK(!copy_layer_residents(wrong, shape, dst.data(), at.total_bytes, err) && err.field == "residents",
-          "stage_copy_one_row", err.format());
+    {
+        // Each of the four matrices at its offset, compared with its source. Their sizes are
+        // multiples of 16, so they follow each other without padding and cover the copy: with
+        // the two guards every byte of dst is accounted for.
+        const auto copied = [&](uint64_t offset, const uint16_t *words, size_t count) {
+            return memcmp(dst.data() + 16 + offset, words, count * 2) == 0;
+        };
+        CHECK(copied(at.router, router.data(), 256 * h), "stage_copy_router", "the router is not at its offset");
+        CHECK(copied(at.shared_gate_up, shared.gate.data(), n * h) &&
+                  copied(at.shared_gate_up + n * h * 2, shared.up.data(), n * h),
+              "stage_copy_gate_up", "the gate rows, then the up rows, are not at their offset");
+        CHECK(copied(at.shared_down, shared.down.data(), h * n), "stage_copy_down",
+              "the down projection is not at its offset");
+        CHECK(copied(at.gate_row, res.gate_row.data(), 4 * h), "stage_copy_gate_row", "the padded gate is not at its offset");
+        CHECK((256 * h + 2 * n * h + h * n + 4 * h) * 2 == at.total_bytes, "stage_copy_covered",
+              "the four matrices do not cover the copy");
+        bool guards = true;
+        for (size_t i = 0; i < 16; ++i) guards = guards && dst[i] == 0xEE && dst[16 + at.total_bytes + i] == 0xEE;
+        CHECK(guards, "stage_copy_guards", "a byte before or after the copy was written");
+    }
+    {
+        // A refused copy writes nothing.
+        const std::vector<uint8_t> before = dst;
+        CHECK(!copy_layer_residents(res, shape, dst.data(), at.total_bytes - 1, err) && err.field == "dst",
+              "stage_copy_small", err.format());
+        LayerResidents wrong = res;
+        wrong.gate_row.resize(h);
+        CHECK(!copy_layer_residents(wrong, shape, dst.data(), at.total_bytes, err) && err.field == "residents",
+              "stage_copy_one_row", err.format());
+        CHECK(dst == before, "stage_copy_refused_untouched", "a refused copy wrote to its destination");
+    }
 
     // Where a layer's staged matrices sit in a device buffer. Nothing is described unless the
     // whole layer fits at the base, so no range can wrap around 2^64 into the buffer.
@@ -2404,12 +2457,56 @@ void test_resident_stage_and_fixture() {
         const auto sh = fixtures::make_shared_expert(hidden, shape.shared_inter, sc.gate_boost, 780ull);
         fixtures::SublayerReference ref;
         const bool ok = fixtures::moe_sublayer_ref(shape, rt, sh, experts, x.data(), nullptr, ref);
+        const auto is_loaded = [&](uint32_t id) { return std::find(loaded.begin(), loaded.end(), id) != loaded.end(); };
         if (std::string(sc.name) == "missing_slot") {
+            // The router ran and the routes were selected: the best of them is the one expert
+            // without a slot, and that alone is why there is no reference.
+            const uint32_t *ids = ref.routes.expert_ids;
+            RouteSelection again;
+            ComputeError sel_err;
+            const bool selected = ref.logits_bf16.size() == 256 &&
+                                  select_routes(ref.logits_bf16.data(), shape.routed, again, nullptr, sel_err);
+            bool rest_loaded = true, same_ids = selected;
+            for (uint32_t t = 0; t < 8; ++t) {
+                rest_loaded = rest_loaded && (t == 0 || is_loaded(ids[t]));
+                same_ids = same_ids && again.expert_ids[t] == ids[t];
+            }
             CHECK(!ok, tag.c_str(), "the reference routed an expert that is not loaded");
+            CHECK(selected && same_ids && ref.routes.top_k == 8 && ids[0] == unloaded && !is_loaded(unloaded) && rest_loaded,
+                  tag.c_str(), "only the first route must be the unloaded expert: " + ids_text(ids, 8));
+            CHECK(ref.routed.gate_up_bf16.empty() && ref.routed.routed_bf16.empty() && ref.gated_bf16.empty() &&
+                      ref.out_bf16.empty(),
+                  tag.c_str(), "a reference without a slot for a route must stop before the routed experts");
+            // With that expert loaded the same routes have a reference, and rank 0 runs it.
+            auto with_it = experts;
+            with_it.push_back(fixtures::make_routed_experts(hidden, shape.routed.inter, {unloaded}, 782ull, 0.03)[0]);
+            fixtures::SublayerReference full;
+            const bool ok_full = fixtures::moe_sublayer_ref(shape, rt, sh, with_it, x.data(), nullptr, full);
+            CHECK(ok_full, tag.c_str(), "the reference failed with every routed expert loaded");
+            if (!ok_full) continue;
+            std::vector<float> rank0_f32(2 * n);
+            std::vector<uint16_t> rank0_bf16(2 * n);
+            gemv_bf16_ref(with_it.back().gate_up.data(), 1024, hidden, x.data(), rank0_f32.data(), rank0_bf16.data());
+            bool same_routes = full.logits_bf16 == ref.logits_bf16 && full.routes.top_k == 8;
+            uint32_t nonfinite = 0;
+            for (uint32_t t = 0; t < 8; ++t) {
+                same_routes = same_routes && full.routes.expert_ids[t] == ids[t] &&
+                              f32_bits(full.routes.weights[t]) == f32_bits(ref.routes.weights[t]);
+            }
+            for (uint16_t v : full.out_bf16) nonfinite += bf16_is_finite(v) ? 0u : 1u;
+            CHECK(same_routes && full.routed.gate_up_bf16.size() == 8 && full.routed.gate_up_bf16[0] == rank0_bf16 &&
+                      full.out_bf16.size() == h && nonfinite == 0,
+                  tag.c_str(), "the loaded expert must be run at rank 0 of the same routes");
             continue;
         }
         CHECK(ok, tag.c_str(), "reference failed");
         if (!ok) continue;
+        // The ranked experts, by a top-k that shares no code with the route selection.
+        {
+            const auto want = torch_topk_by_recursion(ref.scores.data(), 256, 8);
+            CHECK(ref.routes.top_k == 8 && std::equal(want.begin(), want.end(), ref.routes.expert_ids), tag.c_str(),
+                  "routes " + ids_text(ref.routes.expert_ids, 8) + ", want " + ids_text(want.data(), 8));
+        }
         bool all_loaded = true;
         uint32_t nonfinite = 0;
         for (uint32_t t = 0; t < 8; ++t) {
@@ -2429,17 +2526,46 @@ void test_resident_stage_and_fixture() {
                   "experts " + std::to_string(loaded[2]) + " and " + std::to_string(loaded[6]) +
                       " must tie, and only the lower one be routed: " + ids_text(ids, 8));
         } else if (std::string(sc.name) == "tie_inside") {
-            uint32_t equal_pairs = 0;
-            for (uint32_t t = 1; t < 8; ++t) equal_pairs += f32_bits(sc_scores[t]) == f32_bits(sc_scores[t - 1]) ? 1u : 0u;
-            CHECK(equal_pairs == 3, tag.c_str(), "expected a pair and a triple of equal scores in the routes");
+            // By rank: one score, a pair, one, a triple, one. Equal bit for bit inside a group and
+            // strictly lower from one group to the next, so no group is larger than it is built.
+            const uint32_t group_of_rank[8] = {0, 1, 1, 2, 3, 3, 3, 4};
+            bool groups = true;
+            for (uint32_t t = 1; t < 8; ++t) {
+                groups = groups && (group_of_rank[t] == group_of_rank[t - 1]
+                                        ? f32_bits(sc_scores[t]) == f32_bits(sc_scores[t - 1])
+                                        : sc_scores[t] < sc_scores[t - 1]);
+            }
+            CHECK(groups, tag.c_str(), "expected one score, a pair, one, a triple and one in the routes");
+            CHECK(ref.logits_bf16[loaded[1]] == ref.logits_bf16[loaded[9]] &&
+                      ref.logits_bf16[loaded[4]] == ref.logits_bf16[loaded[11]] &&
+                      ref.logits_bf16[loaded[11]] == ref.logits_bf16[loaded[14]],
+                  tag.c_str(), "experts with one router row must have one logit");
+            // The members of each group, in the order the sorting network leaves the ties in:
+            // the pair with the higher expert first, the triple neither ascending nor descending.
+            // The order is the one torch_topk_by_recursion gives, checked above for every
+            // scenario. It is written out so that a change of it shows as one.
+            const uint32_t want[8] = {loaded[0],  loaded[9], loaded[1],  loaded[15],
+                                      loaded[11], loaded[4], loaded[14], loaded[7]};
+            CHECK(std::equal(want, want + 8, ids), tag.c_str(),
+                  "routes " + ids_text(ids, 8) + ", want " + ids_text(want, 8));
         } else if (std::string(sc.name) == "all_tied") {
             std::vector<uint32_t> members(ids, ids + 8);
             std::sort(members.begin(), members.end());
-            bool lowest = true;
+            bool lowest = true, one_score = true;
             for (uint32_t t = 0; t < 8; ++t) {
                 lowest = lowest && members[t] == loaded[t] && f32_to_bf16_rne(ref.routes.weights[t]) == 0x3e00u;
+                one_score = one_score && f32_bits(sc_scores[t]) == f32_bits(sc_scores[0]) &&
+                            f32_bits(ref.routes.weights[t]) == f32_bits(ref.routes.weights[0]);
             }
             CHECK(lowest, tag.c_str(), "a sixteen-way tie must route the eight lowest loaded experts: " + ids_text(ids, 8));
+            // The other eight loaded experts have the same score and are left out by their IDs.
+            for (uint32_t i = 8; i < 16; ++i) one_score = one_score && f32_bits(ref.scores[loaded[i]]) == f32_bits(sc_scores[0]);
+            CHECK(one_score, tag.c_str(), "sixteen experts with one router row must have one score, and the routes one weight");
+            // The rank order of eight equal scores is the sorting network's, not the order of the
+            // IDs: written out as for tie_inside.
+            const uint32_t want[8] = {loaded[7], loaded[6], loaded[4], loaded[5], loaded[1], loaded[0], loaded[2], loaded[3]};
+            CHECK(std::equal(want, want + 8, ids), tag.c_str(),
+                  "routes " + ids_text(ids, 8) + ", want " + ids_text(want, 8));
         } else if (std::string(sc.name) == "skewed") {
             CHECK(ref.routes.weights[0] > 4.0f * ref.routes.weights[7], tag.c_str(), "weights are not skewed");
             CHECK(ref.gate_bf16 != 0 && f32_to_bf16_rne(ref.sig_f32) == 0x3f80u, tag.c_str(), "the gate is not fully open");
@@ -2451,11 +2577,48 @@ void test_resident_stage_and_fixture() {
         RouteSelection replay = ref.routes;
         std::swap(replay.expert_ids[0], replay.expert_ids[7]);
         fixtures::SublayerReference ref2;
-        CHECK(fixtures::moe_sublayer_ref(shape, rt, sh, experts, x.data(), &replay, ref2) &&
-                  ref2.logits_bf16 == ref.logits_bf16 && ref2.gated_bf16 == ref.gated_bf16 &&
+        const bool replayed = fixtures::moe_sublayer_ref(shape, rt, sh, experts, x.data(), &replay, ref2);
+        CHECK(replayed && ref2.logits_bf16 == ref.logits_bf16 && ref2.gated_bf16 == ref.gated_bf16 &&
                   ref2.routes.expert_ids[0] == ref.routes.expert_ids[7] &&
                   (std::string(sc.name) == "all_tied" || ref2.out_bf16 != ref.out_bf16),
               tag.c_str(), "replayed routes");
+        if (!replayed) continue;
+        // The routes used are the replayed ones, every one of them: the two experts in each
+        // other's rank, each rank with the weight it had.
+        bool as_replayed = ref2.routes.top_k == replay.top_k && ref2.scores == ref.scores &&
+                           f32_bits(ref2.routes.score_sum) == f32_bits(replay.score_sum);
+        for (uint32_t t = 0; t < 8; ++t) {
+            as_replayed = as_replayed && ref2.routes.expert_ids[t] == ids[t == 0 ? 7 : (t == 7 ? 0 : t)] &&
+                          f32_bits(ref2.routes.weights[t]) == f32_bits(ref.routes.weights[t]) &&
+                          f32_bits(ref2.routes.scores[t]) == f32_bits(replay.scores[t]);
+        }
+        CHECK(as_replayed, tag.c_str(), "the reference did not use the replayed routes as they were given: " +
+                                            ids_text(ref2.routes.expert_ids, 8));
+        // The routed sum from the selected run's expert outputs, written out here: an expert's
+        // output does not depend on its rank, its term and its accumulator do. Then the output.
+        bool outputs_moved = ref2.routed.down_bf16.size() == 8 && ref2.routed.routed_bf16.size() == h &&
+                             ref2.routed.sum_f32.size() == h && ref2.out_bf16.size() == h;
+        for (uint32_t t = 0; outputs_moved && t < 8; ++t) {
+            outputs_moved = ref2.routed.down_bf16[t] == ref.routed.down_bf16[t == 0 ? 7 : (t == 7 ? 0 : t)];
+        }
+        CHECK(outputs_moved, tag.c_str(), "a replayed rank must hold the output of the expert replayed into it");
+        if (!outputs_moved) continue;
+        size_t bad_sum = 0, bad_out = 0;
+        for (size_t d = 0; d < h; ++d) {
+            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (uint32_t t = 0; t < 8; ++t) {
+                const float y = bf16_to_f32(ref.routed.down_bf16[t == 0 ? 7 : (t == 7 ? 0 : t)][d]);
+                const float w = bf16_to_f32(f32_to_bf16_rne(replay.weights[t]));
+                acc[t % 4] = acc[t % 4] + bf16_to_f32(f32_to_bf16_rne(y * w));
+            }
+            const float sum = ((acc[0] + acc[1]) + acc[2]) + acc[3];
+            const uint16_t routed = f32_to_bf16_rne(sum);
+            bad_sum += f32_bits(ref2.routed.sum_f32[d]) != f32_bits(sum) || ref2.routed.routed_bf16[d] != routed ? 1u : 0u;
+            bad_out += ref2.out_bf16[d] != f32_to_bf16_rne(bf16_to_f32(routed) + bf16_to_f32(ref.gated_bf16[d])) ? 1u : 0u;
+        }
+        CHECK(bad_sum == 0 && bad_out == 0, tag.c_str(),
+              "replayed routes: " + std::to_string(bad_sum) + " routed sums and " + std::to_string(bad_out) +
+                  " outputs differ from the ones recomputed here");
     }
 }
 
