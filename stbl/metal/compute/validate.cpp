@@ -541,10 +541,7 @@ uint64_t f11_k_binding_span_bytes(const F11KBinding &binding) {
     return 1ull;
 }
 
-bool F11KBindingTable::bind(const uint8_t *buffer,
-                            uint64_t buffer_bytes,
-                            const F11KBinding &binding,
-                            ComputeError &err) {
+void F11KBindingTable::erase_overlapping(const F11KBinding &binding) {
     // An unsupported shape has no block size; it still drops a binding covering its offset.
     const uint64_t span = f11_k_binding_span_bytes(binding);
     uint64_t end = 0;
@@ -559,10 +556,18 @@ bool F11KBindingTable::bind(const uint8_t *buffer,
                                        return e.binding.offset_bytes < end && binding.offset_bytes < b_end;
                                    }),
                     bindings_.end());
+}
 
-    if (!validate_f11_k_block(buffer, buffer_bytes, binding, err)) {
+bool F11KBindingTable::insert_validated(const F11KBinding &binding, ComputeError &err) {
+    err = ComputeError{};
+    if (!validate_k512_shape(binding.rows, binding.k, err)) {
         return false;
     }
+    uint64_t end = 0;
+    if (!checked_add_u64(binding.offset_bytes, f11::expert_block_bytes(binding.rows, binding.k), end)) {
+        return set_err(err, "weights", "block offset + size overflows uint64");
+    }
+    erase_overlapping(binding);
     if (next_token_ == UINT64_MAX) {
         return set_err(err, "f11_binding", "F11 K binding token counter exhausted");
     }
@@ -570,6 +575,17 @@ bool F11KBindingTable::bind(const uint8_t *buffer,
                                       [](uint64_t off, const Entry &e) { return off < e.binding.offset_bytes; });
     bindings_.insert(pos, Entry{binding, next_token_++});
     return true;
+}
+
+bool F11KBindingTable::bind(const uint8_t *buffer,
+                            uint64_t buffer_bytes,
+                            const F11KBinding &binding,
+                            ComputeError &err) {
+    erase_overlapping(binding);
+    if (!validate_f11_k_block(buffer, buffer_bytes, binding, err)) {
+        return false;
+    }
+    return insert_validated(binding, err);
 }
 
 bool F11KBindingTable::match(const BufferSlice &weights,

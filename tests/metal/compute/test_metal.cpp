@@ -1,5 +1,7 @@
 #pragma STDC FP_CONTRACT OFF
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -13,6 +15,7 @@
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -1246,8 +1249,9 @@ int main(int argc, char **argv) {
 
         // (d) The matching views still run and agree with the host reference.
         std::vector<float> ref_a(rows), ref_b(rows);
-        gemv_bf16_ref(w_a.data(), rows, k, x.data(), ref_a.data(), nullptr);
-        gemv_bf16_ref(w_b.data(), rows, k, x.data(), ref_b.data(), nullptr);
+        std::vector<uint16_t> ref_a_bf16(rows), ref_b_bf16(rows);
+        gemv_bf16_ref(w_a.data(), rows, k, x.data(), ref_a.data(), ref_a_bf16.data());
+        gemv_bf16_ref(w_b.data(), rows, k, x.data(), ref_b.data(), ref_b_bf16.data());
         CHECK(disp->run_gemv(pv_a, {&w_buf, &win_a, &x_buf, &y16, &y32}, err), "bind_ok_gemv_a", err.format());
         CHECK(memcmp(y32.contents(), ref_a.data(), rows * 4ull) == 0, "bind_ok_gemv_a_cmp", "slot A bounded mismatch");
         ProjectionView pv_b = pv_a;
@@ -1361,6 +1365,392 @@ int main(int argc, char **argv) {
                   "rebind_destroy_poisoned", "destroyed-weight batch remained open or wrote outputs");
         }
         reports.push_back({"f11_binding_lifetime", rows, k, 0, g_failures == before_rebind});
+
+        // Concurrent threads sharing one Dispatcher and weight buffer must synchronize
+        // submission numbering, InFlightLedger updates, and F11 binding table mutations.
+        const int before_mt = g_failures;
+        {
+            DeviceBuffer y16_t0, y32_t0, y16_t1, y32_t1, y32_shared, x_shared;
+            const bool mt_setup_ok =
+                disp->bind_f11_k_block(w_buf, bind_a, err) && disp->bind_f11_k_block(w_buf, bind_b, err) &&
+                disp->alloc_shared(rows * 2ull, y16_t0, err) && disp->alloc_shared(rows * 4ull, y32_t0, err) &&
+                disp->alloc_shared(rows * 2ull, y16_t1, err) && disp->alloc_shared(rows * 4ull, y32_t1, err) &&
+                disp->alloc_shared(rows * 4ull, y32_shared, err) && disp->alloc_shared(k * 2ull, x_shared, err);
+            CHECK(mt_setup_ok, "mt_setup", err.format());
+            if (mt_setup_ok) {
+                const auto fill_0xA5 = [](DeviceBuffer &buf, uint64_t n) { memset(buf.contents(), 0xA5, n); };
+                const auto all_0xA5 = [](const DeviceBuffer &buf, uint64_t n) {
+                    const auto *p = static_cast<const uint8_t *>(buf.contents());
+                    for (uint64_t i = 0; i < n; ++i) {
+                        if (p[i] != 0xA5) return false;
+                    }
+                    return true;
+                };
+                const auto wait_flag = [](const std::atomic<bool> &flag, const std::atomic<bool> &abort_flag) {
+                    while (!flag.load(std::memory_order_acquire)) {
+                        if (abort_flag.load(std::memory_order_acquire)) return false;
+                        std::this_thread::yield();
+                    }
+                    return true;
+                };
+
+                ProjectionView pv0 = pv_a;
+                pv0.output_bf16 = y16_t0.slice(0, rows * 2ull);
+                pv0.output_f32 = y32_t0.slice(0, rows * 4ull);
+                ProjectionView pv1 = pv_b;
+                pv1.output_bf16 = y16_t1.slice(0, rows * 2ull);
+                pv1.output_f32 = y32_t1.slice(0, rows * 4ull);
+
+                // Phase 1: synchronized start barrier across concurrent batch submits on block A
+                // and F11 rebind + sync GEMV on block B, checking canary overwrite and BF16+FP32.
+                std::atomic<int> p1_failures{0};
+                std::atomic<int> p1_ready{0};
+                std::atomic<bool> p1_aborted{false};
+                std::thread t0([&]() {
+                    p1_ready.fetch_add(1, std::memory_order_acq_rel);
+                    while (p1_ready.load(std::memory_order_acquire) < 2) {
+                        if (p1_aborted.load(std::memory_order_acquire)) return;
+                        std::this_thread::yield();
+                    }
+                    for (int iter = 0; iter < 16; ++iter) {
+                        fill_0xA5(y16_t0, rows * 2ull);
+                        fill_0xA5(y32_t0, rows * 4ull);
+                        CommandBatch batch;
+                        ComputeError te;
+                        GemvTiming tt;
+                        if (!disp->begin_batch(batch, te) ||
+                            !disp->encode_gemv(batch, pv0, {&w_buf, &win_a, &x_buf, &y16_t0, &y32_t0},
+                                               kF11ControlVariant, te) ||
+                            !disp->commit(batch, te) || !disp->wait(batch, tt, te) ||
+                            memcmp(y16_t0.contents(), ref_a_bf16.data(), rows * 2ull) != 0 ||
+                            memcmp(y32_t0.contents(), ref_a.data(), rows * 4ull) != 0) {
+                            p1_aborted.store(true, std::memory_order_release);
+                            ++p1_failures;
+                            return;
+                        }
+                    }
+                });
+                std::thread t1([&]() {
+                    p1_ready.fetch_add(1, std::memory_order_acq_rel);
+                    while (p1_ready.load(std::memory_order_acquire) < 2) {
+                        if (p1_aborted.load(std::memory_order_acquire)) return;
+                        std::this_thread::yield();
+                    }
+                    for (int iter = 0; iter < 16; ++iter) {
+                        fill_0xA5(y16_t1, rows * 2ull);
+                        fill_0xA5(y32_t1, rows * 4ull);
+                        ComputeError te;
+                        if (!disp->bind_f11_k_block(w_buf, bind_b, te) ||
+                            !disp->run_gemv(pv1, {&w_buf, &list_buf, &x_buf, &y16_t1, &y32_t1}, te) ||
+                            memcmp(y16_t1.contents(), ref_b_bf16.data(), rows * 2ull) != 0 ||
+                            memcmp(y32_t1.contents(), ref_b.data(), rows * 4ull) != 0) {
+                            p1_aborted.store(true, std::memory_order_release);
+                            ++p1_failures;
+                            return;
+                        }
+                    }
+                });
+                t0.join();
+                t1.join();
+                CHECK(p1_failures.load() == 0, "mt_concurrent_submit_rebind",
+                      "concurrent Dispatcher submissions or disjoint F11 rebinds failed");
+
+                // Phase 2: cross-thread same-block rebind conflicts (in_flight refusal while live,
+                // token invalidation across both valid and invalid rebinds, and output canary safety).
+                std::atomic<int> p2_failures{0};
+                std::atomic<bool> p2_aborted{false};
+                std::atomic<bool> live_committed{false};
+                std::atomic<bool> allow_wait{false};
+                std::atomic<bool> live_done{false};
+                std::atomic<bool> rebound_ok{false};
+                std::atomic<bool> check_fail_rebind{false};
+                std::atomic<bool> rebound_fail{false};
+                std::atomic<bool> restore_ready{false};
+
+                std::thread r0([&]() {
+                    fill_0xA5(y16_t0, rows * 2ull);
+                    fill_0xA5(y32_t0, rows * 4ull);
+                    CommandBatch live, stale_ok, stale_fail;
+                    ComputeError te;
+                    GemvTiming tt;
+                    const ProjectionBuffers bufs0{&w_buf, &win_a, &x_buf, &y16_t0, &y32_t0};
+                    if (!disp->begin_batch(stale_ok, te) ||
+                        !disp->encode_gemv(stale_ok, pv0, bufs0, kF11ControlVariant, te) ||
+                        !disp->begin_batch(stale_fail, te) ||
+                        !disp->encode_gemv(stale_fail, pv0, bufs0, kF11ControlVariant, te) ||
+                        !disp->begin_batch(live, te) ||
+                        !disp->encode_gemv(live, pv0, bufs0, kF11ControlVariant, te) ||
+                        !disp->commit(live, te)) {
+                        p2_aborted.store(true, std::memory_order_release);
+                        ++p2_failures;
+                        return;
+                    }
+                    live_committed.store(true, std::memory_order_release);
+                    if (!wait_flag(allow_wait, p2_aborted)) {
+                        disp->wait(live, tt, te);
+                        return;
+                    }
+                    if (!disp->wait(live, tt, te) ||
+                        memcmp(y16_t0.contents(), ref_a_bf16.data(), rows * 2ull) != 0 ||
+                        memcmp(y32_t0.contents(), ref_a.data(), rows * 4ull) != 0) {
+                        p2_aborted.store(true, std::memory_order_release);
+                        ++p2_failures;
+                        return;
+                    }
+                    fill_0xA5(y16_t0, rows * 2ull);
+                    fill_0xA5(y32_t0, rows * 4ull);
+                    live_done.store(true, std::memory_order_release);
+
+                    if (!wait_flag(rebound_ok, p2_aborted)) return;
+                    ComputeError ce1, ce2;
+                    if (disp->commit(stale_ok, ce1) || ce1.field != "f11_binding" || stale_ok.in_flight() ||
+                        disp->commit(stale_ok, ce2) || ce2.field != "batch" ||
+                        !all_0xA5(y16_t0, rows * 2ull) || !all_0xA5(y32_t0, rows * 4ull)) {
+                        p2_aborted.store(true, std::memory_order_release);
+                        ++p2_failures;
+                        return;
+                    }
+                    check_fail_rebind.store(true, std::memory_order_release);
+
+                    if (!wait_flag(rebound_fail, p2_aborted)) return;
+                    ComputeError fe1, fe2;
+                    if (disp->commit(stale_fail, fe1) || fe1.field != "f11_binding" || stale_fail.in_flight() ||
+                        disp->commit(stale_fail, fe2) || fe2.field != "batch" ||
+                        !all_0xA5(y16_t0, rows * 2ull) || !all_0xA5(y32_t0, rows * 4ull)) {
+                        p2_aborted.store(true, std::memory_order_release);
+                        ++p2_failures;
+                        return;
+                    }
+                    restore_ready.store(true, std::memory_order_release);
+                });
+                std::thread r1([&]() {
+                    ComputeError te;
+                    if (!wait_flag(live_committed, p2_aborted)) return;
+                    const bool busy_ok = !disp->bind_f11_k_block(w_buf, bind_a, te) && te.field == "in_flight";
+                    allow_wait.store(true, std::memory_order_release);
+                    if (!busy_ok) {
+                        p2_aborted.store(true, std::memory_order_release);
+                        ++p2_failures;
+                        return;
+                    }
+                    if (!wait_flag(live_done, p2_aborted)) return;
+                    if (!disp->bind_f11_k_block(w_buf, bind_a, te)) {
+                        p2_aborted.store(true, std::memory_order_release);
+                        ++p2_failures;
+                        return;
+                    }
+                    rebound_ok.store(true, std::memory_order_release);
+                    if (!wait_flag(check_fail_rebind, p2_aborted)) return;
+                    F11KBinding bad_a = bind_a;
+                    ++bad_a.exception_base;
+                    if (disp->bind_f11_k_block(w_buf, bad_a, te) || te.field != "f11_records") {
+                        p2_aborted.store(true, std::memory_order_release);
+                        ++p2_failures;
+                        return;
+                    }
+                    rebound_fail.store(true, std::memory_order_release);
+                    if (!wait_flag(restore_ready, p2_aborted)) return;
+                    if (!disp->bind_f11_k_block(w_buf, bind_a, te)) {
+                        p2_aborted.store(true, std::memory_order_release);
+                        ++p2_failures;
+                    }
+                });
+                r0.join();
+                r1.join();
+                CHECK(p2_failures.load() == 0, "mt_cross_thread_same_block_rebind",
+                      "cross-thread same-block rebind or token invalidation failed");
+                if (p2_failures.load() != 0) {
+                    ComputeError restore_err;
+                    disp->bind_f11_k_block(w_buf, bind_a, restore_err);
+                }
+
+                // Phase 3: cross-thread in-flight conflicts covering write/write, write/read, and
+                // read/write, with canary pre-fill and BF16+FP32 verification after wait/retry.
+                std::atomic<int> p3_failures{0};
+                std::atomic<bool> p3_aborted{false};
+                std::atomic<bool> ww_committed{false};
+                std::atomic<bool> ww_release{false};
+                std::atomic<bool> ww_done{false};
+                std::atomic<bool> wr_ready{false};
+                std::atomic<bool> wr_committed{false};
+                std::atomic<bool> wr_release{false};
+                std::atomic<bool> rw_committed{false};
+                std::atomic<bool> rw_release{false};
+                std::atomic<bool> rw_done{false};
+
+                ProjectionView pv0_ww = pv0;
+                pv0_ww.output_f32 = y32_shared.slice(0, rows * 4ull);
+                ProjectionView pv1_ww = pv1;
+                pv1_ww.output_f32 = y32_shared.slice(0, rows * 4ull);
+
+                ProjectionView pv0_wr = pv0;
+                pv0_wr.output_bf16 = x_shared.slice(0, rows * 2ull);
+                ProjectionView pv1_wr = pv1;
+                pv1_wr.input = x_shared.slice(0, k * 2ull);
+
+                ProjectionView pv0_rw = pv0;
+                pv0_rw.input = x_shared.slice(0, k * 2ull);
+                ProjectionView pv1_rw = pv1;
+                pv1_rw.output_bf16 = x_shared.slice(0, rows * 2ull);
+
+                memcpy(x_shared.contents(), x.data(), k * 2ull);
+
+                std::thread c0([&]() {
+                    // 3a: write/write on y32_shared
+                    fill_0xA5(y16_t0, rows * 2ull);
+                    fill_0xA5(y32_shared, rows * 4ull);
+                    CommandBatch b_ww;
+                    ComputeError te;
+                    GemvTiming tt;
+                    if (!disp->begin_batch(b_ww, te) ||
+                        !disp->encode_gemv(b_ww, pv0_ww, {&w_buf, &win_a, &x_buf, &y16_t0, &y32_shared},
+                                           kF11ControlVariant, te) ||
+                        !disp->commit(b_ww, te)) {
+                        p3_aborted.store(true, std::memory_order_release);
+                        ++p3_failures;
+                        return;
+                    }
+                    ww_committed.store(true, std::memory_order_release);
+                    if (!wait_flag(ww_release, p3_aborted)) {
+                        disp->wait(b_ww, tt, te);
+                        return;
+                    }
+                    if (!disp->wait(b_ww, tt, te) ||
+                        memcmp(y16_t0.contents(), ref_a_bf16.data(), rows * 2ull) != 0 ||
+                        memcmp(y32_shared.contents(), ref_a.data(), rows * 4ull) != 0) {
+                        p3_aborted.store(true, std::memory_order_release);
+                        ++p3_failures;
+                        return;
+                    }
+                    fill_0xA5(y32_shared, rows * 4ull);
+                    ww_done.store(true, std::memory_order_release);
+
+                    // 3b: write/read on x_shared (c0 writes x_shared[0..rows*2), c1 attempts read)
+                    if (!wait_flag(wr_ready, p3_aborted)) return;
+                    fill_0xA5(x_shared, rows * 2ull);
+                    fill_0xA5(y32_t0, rows * 4ull);
+                    CommandBatch b_wr;
+                    if (!disp->begin_batch(b_wr, te) ||
+                        !disp->encode_gemv(b_wr, pv0_wr, {&w_buf, &win_a, &x_buf, &x_shared, &y32_t0},
+                                           kF11ControlVariant, te) ||
+                        !disp->commit(b_wr, te)) {
+                        p3_aborted.store(true, std::memory_order_release);
+                        ++p3_failures;
+                        return;
+                    }
+                    wr_committed.store(true, std::memory_order_release);
+                    if (!wait_flag(wr_release, p3_aborted)) {
+                        disp->wait(b_wr, tt, te);
+                        return;
+                    }
+                    if (!disp->wait(b_wr, tt, te) ||
+                        memcmp(x_shared.contents(), ref_a_bf16.data(), rows * 2ull) != 0 ||
+                        memcmp(y32_t0.contents(), ref_a.data(), rows * 4ull) != 0) {
+                        p3_aborted.store(true, std::memory_order_release);
+                        ++p3_failures;
+                        return;
+                    }
+
+                    // 3c: read/write on x_shared (c0 reads x_shared, c1 attempts write then retries)
+                    memcpy(x_shared.contents(), x.data(), k * 2ull);
+                    fill_0xA5(y16_t0, rows * 2ull);
+                    fill_0xA5(y32_t0, rows * 4ull);
+                    CommandBatch b_rw;
+                    if (!disp->begin_batch(b_rw, te) ||
+                        !disp->encode_gemv(b_rw, pv0_rw, {&w_buf, &win_a, &x_shared, &y16_t0, &y32_t0},
+                                           kF11ControlVariant, te) ||
+                        !disp->commit(b_rw, te)) {
+                        p3_aborted.store(true, std::memory_order_release);
+                        ++p3_failures;
+                        return;
+                    }
+                    rw_committed.store(true, std::memory_order_release);
+                    if (!wait_flag(rw_release, p3_aborted)) {
+                        disp->wait(b_rw, tt, te);
+                        return;
+                    }
+                    if (!disp->wait(b_rw, tt, te) ||
+                        memcmp(y16_t0.contents(), ref_a_bf16.data(), rows * 2ull) != 0 ||
+                        memcmp(y32_t0.contents(), ref_a.data(), rows * 4ull) != 0 ||
+                        memcmp(x_shared.contents(), x.data(), k * 2ull) != 0) {
+                        p3_aborted.store(true, std::memory_order_release);
+                        ++p3_failures;
+                        return;
+                    }
+                    fill_0xA5(x_shared, rows * 2ull);
+                    fill_0xA5(y32_t1, rows * 4ull);
+                    rw_done.store(true, std::memory_order_release);
+                });
+                std::thread c1([&]() {
+                    // 3a: write/write conflict then retry
+                    if (!wait_flag(ww_committed, p3_aborted)) return;
+                    fill_0xA5(y16_t1, rows * 2ull);
+                    ComputeError busy_ww;
+                    const bool ww_conflicted =
+                        !disp->run_gemv(pv1_ww, {&w_buf, &list_buf, &x_buf, &y16_t1, &y32_shared}, busy_ww) &&
+                        busy_ww.field == "in_flight" && all_0xA5(y16_t1, rows * 2ull);
+                    ww_release.store(true, std::memory_order_release);
+                    if (!ww_conflicted) {
+                        p3_aborted.store(true, std::memory_order_release);
+                        ++p3_failures;
+                        return;
+                    }
+                    if (!wait_flag(ww_done, p3_aborted)) return;
+                    ComputeError retry_ww;
+                    if (!disp->run_gemv(pv1_ww, {&w_buf, &list_buf, &x_buf, &y16_t1, &y32_shared}, retry_ww) ||
+                        memcmp(y16_t1.contents(), ref_b_bf16.data(), rows * 2ull) != 0 ||
+                        memcmp(y32_shared.contents(), ref_b.data(), rows * 4ull) != 0) {
+                        p3_aborted.store(true, std::memory_order_release);
+                        ++p3_failures;
+                        return;
+                    }
+                    wr_ready.store(true, std::memory_order_release);
+
+                    // 3b: write/read conflict on x_shared
+                    if (!wait_flag(wr_committed, p3_aborted)) return;
+                    fill_0xA5(y16_t1, rows * 2ull);
+                    fill_0xA5(y32_t1, rows * 4ull);
+                    ComputeError busy_wr;
+                    const bool wr_conflicted =
+                        !disp->run_gemv(pv1_wr, {&w_buf, &list_buf, &x_shared, &y16_t1, &y32_t1}, busy_wr) &&
+                        busy_wr.field == "in_flight" &&
+                        all_0xA5(y16_t1, rows * 2ull) && all_0xA5(y32_t1, rows * 4ull);
+                    wr_release.store(true, std::memory_order_release);
+                    if (!wr_conflicted) {
+                        p3_aborted.store(true, std::memory_order_release);
+                        ++p3_failures;
+                        return;
+                    }
+
+                    // 3c: read/write conflict on x_shared then retry
+                    if (!wait_flag(rw_committed, p3_aborted)) return;
+                    fill_0xA5(y32_t1, rows * 4ull);
+                    ComputeError busy_rw;
+                    const bool rw_conflicted =
+                        !disp->run_gemv(pv1_rw, {&w_buf, &list_buf, &x_buf, &x_shared, &y32_t1}, busy_rw) &&
+                        busy_rw.field == "in_flight" && all_0xA5(y32_t1, rows * 4ull);
+                    rw_release.store(true, std::memory_order_release);
+                    if (!rw_conflicted) {
+                        p3_aborted.store(true, std::memory_order_release);
+                        ++p3_failures;
+                        return;
+                    }
+                    if (!wait_flag(rw_done, p3_aborted)) return;
+                    ComputeError retry_rw;
+                    if (!disp->run_gemv(pv1_rw, {&w_buf, &list_buf, &x_buf, &x_shared, &y32_t1}, retry_rw) ||
+                        memcmp(x_shared.contents(), ref_b_bf16.data(), rows * 2ull) != 0 ||
+                        memcmp(y32_t1.contents(), ref_b.data(), rows * 4ull) != 0) {
+                        p3_aborted.store(true, std::memory_order_release);
+                        ++p3_failures;
+                    }
+                });
+                c0.join();
+                c1.join();
+                CHECK(p3_failures.load() == 0, "mt_cross_thread_in_flight",
+                      "cross-thread in_flight rejection (w/w, w/r, r/w) or post-wait retry failed");
+            }
+        }
+        reports.push_back({"concurrent_dispatcher_submissions", rows, k, 0, g_failures == before_mt});
     }
 
     // 11. The branchless four-value decode, bit for bit: every BF16 pattern (nonfinite ones

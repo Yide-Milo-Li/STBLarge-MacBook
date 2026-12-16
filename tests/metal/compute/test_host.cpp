@@ -602,6 +602,36 @@ void test_f11_k_bindings() {
                   !table.has_token(blk_bytes, tok_b2, err) && err.field == "f11_binding",
               "tbl_tok_wide_evict", err.format());
     }
+    {
+        // Staged unlocked-validation helpers preserve disjoint bindings and assign fresh tokens.
+        CHECK(table.bind(buf.data(), buf.size(), bind_a, err) &&
+                  table.bind(buf.data(), buf.size(), bind_b, err),
+              "tbl_staged_setup", err.format());
+        F11KBindingToken tok_a0 = kInvalidF11KBindingToken;
+        F11KBindingToken tok_b0 = kInvalidF11KBindingToken;
+        CHECK(table.match(ws_a, rows, k, base_a, len_a, err, &tok_a0) &&
+                  table.match(ws_b, rows, k, base_b, len_b, err, &tok_b0),
+              "tbl_staged_tokens", err.format());
+
+        table.erase_overlapping(bind_a);
+        CHECK(!table.has_token(0ull, tok_a0, err) && err.field == "f11_binding" &&
+                  table.has_token(blk_bytes, tok_b0, err) && table.size() == 1,
+              "tbl_erase_overlapping", err.format());
+
+        F11KBinding bad_shape = bind_a;
+        bad_shape.rows = 3;
+        CHECK(!table.insert_validated(bad_shape, err) && err.field == "shape" && table.size() == 1 &&
+                  table.has_token(blk_bytes, tok_b0, err),
+              "tbl_insert_bad_shape", err.format());
+
+        F11KBindingToken tok_a1 = kInvalidF11KBindingToken;
+        CHECK(table.insert_validated(bind_a, err) &&
+                  table.match(ws_a, rows, k, base_a, len_a, err, &tok_a1) &&
+                  tok_a1 != kInvalidF11KBindingToken && tok_a1 != tok_a0 &&
+                  table.has_token(0ull, tok_a1, err) && table.has_token(blk_bytes, tok_b0, err) &&
+                  table.size() == 2,
+              "tbl_insert_validated", err.format());
+    }
 }
 
 // Reports must stay valid JSON on failure, mark skipped comparisons, and name no local path.
