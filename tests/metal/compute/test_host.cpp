@@ -2036,7 +2036,9 @@ void test_combine_ref_and_view() {
                                          const std::vector<Element> &want) {
             const size_t n = want.size();
             const int32_t dim = static_cast<int32_t>(n);
-            std::vector<uint16_t> shared(n), routed(n);
+            // One word past dim in the inputs too, so a loop that ran one element long would read
+            // a defined value and leave its mark in the outputs' guard words below.
+            std::vector<uint16_t> shared(n + 1, 0x3f80u), routed(n + 1, 0x3f80u);
             for (size_t d = 0; d < n; ++d) {
                 shared[d] = want[d].shared;
                 routed[d] = want[d].routed;
@@ -2102,6 +2104,14 @@ void test_combine_ref_and_view() {
                             {0x0001u, 0x0000u, 0x0001u, 0x0001u},  // 0.75 of a step: up
                             {0x0003u, 0x0000u, 0x0002u, 0x0002u},  // 2.25 steps: down
                         });
+        // An anchor that is not a BF16 word is rounded before it is multiplied: 0.75 - 2^-24
+        // rounds to 0.75, and times 1.0078125 that is halfway and up to 0x3f42. Multiplied as it
+        // is, the product falls just below halfway, to 0x3f41.
+        const float below_three_quarters = 0.75f - 0x1p-24f;
+        expect_elements("combine_elements_anchor_rounded", 0x0000u, &below_three_quarters, 0x3f00u,
+                        {
+                            {0x3f81u, 0x0000u, 0x3f42u, 0x3f42u},
+                        });
     }
 
     // The sigmoid over every finite BF16 gate against FP64, with the product and the add that
@@ -2112,7 +2122,7 @@ void test_combine_ref_and_view() {
         const uint16_t shared[3] = {0x3f83u, 0xc0a0u, 0x3c00u};
         const uint16_t routed[3] = {0xbf3fu, 0x4040u, 0x3f81u};
         uint32_t max_ulp = 0, outside = 0, normal = 0, not_normal = 0, subnormal = 0, zero = 0, underflow_wrong = 0;
-        uint32_t chain_wrong = 0;
+        uint32_t chain_wrong = 0, sig_wrong = 0;
         for (uint32_t b = 0; b < 65536u; ++b) {
             const uint16_t s = static_cast<uint16_t>(b);
             if (!bf16_is_finite(s)) continue;
@@ -2120,8 +2130,13 @@ void test_combine_ref_and_view() {
             float sig = -7.0f;
             moe_combine_ref(s, shared, routed, 3, out, gated, &sig);
             if (!(sig >= 0.0f && sig <= 1.0f)) ++outside;
-            // Each value from the rounded one before it: the sigmoid, the product, the add.
-            const float sig_b = bf16_to_f32(f32_to_bf16_rne(sig));
+            // The FP32 sigmoid the reference documents, computed here. Two sigmoids within the
+            // FP64 tolerance below can round to different BF16 words, so the reported one must
+            // be this one bit for bit, and each value after it is rounded from this one: the
+            // sigmoid, the product, the add.
+            const float sig32 = 1.0f / (1.0f + std::exp(-bf16_to_f32(s)));
+            if (f32_bits(sig) != f32_bits(sig32)) ++sig_wrong;
+            const float sig_b = bf16_to_f32(f32_to_bf16_rne(sig32));
             for (int d = 0; d < 3; ++d) {
                 const uint16_t want_gated = f32_to_bf16_rne(sig_b * bf16_to_f32(shared[d]));
                 const uint16_t want_out = f32_to_bf16_rne(bf16_to_f32(routed[d]) + bf16_to_f32(want_gated));
@@ -2159,31 +2174,40 @@ void test_combine_ref_and_view() {
         CHECK(subnormal == 3u && zero == 15566u && underflow_wrong == 0, "combine_sigmoid_underflow",
               std::to_string(subnormal) + " subnormal and " + std::to_string(zero) + " zero sigmoids, " +
                   std::to_string(underflow_wrong) + " wrong, of the 3 + 15,566 gates from -87.5 down");
+        CHECK(sig_wrong == 0, "combine_sigmoid_fp32",
+              std::to_string(sig_wrong) + " gates report another sigmoid than 1 / (1 + exp(-s)) in FP32");
         CHECK(chain_wrong == 0, "combine_sigmoid_chain",
               std::to_string(chain_wrong) + " elements are not the rounded sigmoid times shared, rounded, plus routed");
     }
     // The three gates of the subnormal sigmoid are the ones a device that flushes subnormals
     // rounds apart from the host. The host's word is a nonzero BF16 subnormal and the device's
     // sigmoid is zero, which the comparison counts as equal. Anchored at that zero the reference
-    // gives the signed zeros the device gives; on its own it keeps the subnormal.
+    // gives the signed zeros the device gives; on its own it keeps the subnormal. The routed
+    // values are +0.0 and -0.0, so each output is its gated value: a subnormal added in place of
+    // a zero, or a zero's sign lost, shows in the output too.
     for (uint32_t bits : {0xc2afu, 0xc2b0u, 0xc2b1u}) {
         const uint16_t s = static_cast<uint16_t>(bits);
-        const uint16_t shared[2] = {0x3f80u, 0xbf80u}, routed[2] = {0x4040u, 0x4040u};
+        const uint16_t shared[2] = {0x3f80u, 0xbf80u}, routed[2] = {0x0000u, 0x8000u};
         uint16_t out[2] = {0xeeeeu, 0xeeeeu}, gated[2] = {0xeeeeu, 0xeeeeu};
         uint16_t out_flushed[2] = {0xeeeeu, 0xeeeeu}, gated_flushed[2] = {0xeeeeu, 0xeeeeu};
         float sig = -7.0f, sig_flushed = -7.0f;
         const float device_zero = 0.0f;
         moe_combine_ref(s, shared, routed, 2, out, gated, &sig);
         moe_combine_ref(s, shared, routed, 2, out_flushed, gated_flushed, &sig_flushed, &device_zero);
-        const uint16_t word = f32_to_bf16_rne(sig);
-        char msg[160];
-        snprintf(msg, sizeof msg, "gate 0x%04x: sig 0x%08x, gated 0x%04x 0x%04x, anchored 0x%04x 0x%04x", s, f32_bits(sig),
-                 gated[0], gated[1], gated_flushed[0], gated_flushed[1]);
-        CHECK(word != 0u && word < 0x0080u && gated[0] == word && gated[1] == (word | 0x8000u) &&
+        // The word comes from the sigmoid computed here, not from the one reported.
+        const float sig32 = 1.0f / (1.0f + std::exp(-bf16_to_f32(s)));
+        const uint16_t word = f32_to_bf16_rne(sig32);
+        char msg[192];
+        snprintf(msg, sizeof msg, "gate 0x%04x: sig 0x%08x, gated 0x%04x 0x%04x out 0x%04x 0x%04x, anchored 0x%04x 0x%04x",
+                 s, f32_bits(sig), gated[0], gated[1], out[0], out[1], gated_flushed[0], gated_flushed[1]);
+        CHECK(word != 0u && word < 0x0080u && f32_bits(sig) == f32_bits(sig32) && gated[0] == word &&
+                  gated[1] == (word | 0x8000u) && out[0] == word && out[1] == (word | 0x8000u) &&
                   ulp_diff_f32_flushed(device_zero, sig) == 0u,
               "combine_subnormal_gate_host", msg);
-        CHECK(gated_flushed[0] == 0x0000u && gated_flushed[1] == 0x8000u && out_flushed[0] == 0x4040u &&
-                  out_flushed[1] == 0x4040u && f32_bits(sig_flushed) == f32_bits(sig),
+        snprintf(msg, sizeof msg, "gate 0x%04x: anchored gated 0x%04x 0x%04x out 0x%04x 0x%04x", s, gated_flushed[0],
+                 gated_flushed[1], out_flushed[0], out_flushed[1]);
+        CHECK(gated_flushed[0] == 0x0000u && gated_flushed[1] == 0x8000u && out_flushed[0] == 0x0000u &&
+                  out_flushed[1] == 0x8000u && f32_bits(sig_flushed) == f32_bits(sig32),
               "combine_subnormal_gate_anchored", msg);
     }
 
@@ -2347,6 +2371,9 @@ void test_combine_ref_and_view() {
                 w.*slice = BufferSlice{};
                 refused((tag + "_missing_" + field).c_str(), w, field);
             };
+            // The two inputs every combine reads, whichever outputs it writes.
+            missing(&CombineView::gate_bf16, "gate_bf16");
+            missing(&CombineView::shared_bf16, "shared_bf16");
             if (has_out) missing(&CombineView::routed_bf16, "routed_bf16");
             if (has_out) missing(&CombineView::out_bf16, "out_bf16");
             if (has_gated) missing(&CombineView::gated_bf16, "gated_bf16");
