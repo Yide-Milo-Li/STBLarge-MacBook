@@ -227,13 +227,14 @@ bool make_checked_pso(id<MTLDevice> device,
     return true;
 }
 
-bool check_buf_matches(const DeviceBuffer *buf, const BufferSlice &slice, const char *field, ComputeError &err) {
-    if (!buf || !buf->valid()) {
-        return set_err(err, field, "null or invalid DeviceBuffer");
+bool phase0_exc_need(uint64_t exc_bytes, uint64_t &out, ComputeError &err) {
+    uint64_t slack_end = 0;
+    uint64_t aligned_end = 0;
+    if (!checked_add_u64(exc_bytes, f11::kSlack, slack_end) ||
+        !checked_add_u64(exc_bytes & ~3ull, 8ull, aligned_end)) {
+        return set_err(err, "buffers", "Phase 0 exception byte size overflows uint64");
     }
-    if (buf->id() != slice.buffer_id || buf->bytes() != slice.buffer_bytes) {
-        return set_err(err, field, "DeviceBuffer identity or size does not match view BufferSlice");
-    }
+    out = std::max(slack_end, aligned_end);
     return true;
 }
 
@@ -247,6 +248,39 @@ bool wait_and_check_cmd(id<MTLCommandBuffer> cmd, const char *stage, ComputeErro
     return true;
 }
 
+struct InFlightLease {
+    std::shared_ptr<InFlightLedger> ledger;
+    uint64_t submission = 0;
+
+    InFlightLease() = default;
+    ~InFlightLease() { release(); }
+
+    InFlightLease(const InFlightLease &) = delete;
+    InFlightLease &operator=(const InFlightLease &) = delete;
+
+    void release() {
+        if (ledger) {
+            ledger->release(submission);
+            ledger.reset();
+        }
+    }
+};
+
+struct EncodedF11Binding {
+    std::weak_ptr<F11KBindingTable> bindings;
+    uint64_t offset_bytes = 0;
+    F11KBindingToken token = kInvalidF11KBindingToken;
+};
+
+void append_gemv_uses(const ProjectionView &view, const PathStatsTarget *stats, std::vector<SliceUse> &uses) {
+    uses.push_back({view.weights, false});
+    uses.push_back({view.input, false});
+    if (view.layout == WeightLayout::kF11K) uses.push_back({view.exceptions, false});
+    if ((view.output_flags & kOutputBf16) != 0) uses.push_back({view.output_bf16, true});
+    if ((view.output_flags & kOutputF32) != 0) uses.push_back({view.output_f32, true});
+    if (stats) uses.push_back({stats->slice, true});
+}
+
 }  // namespace
 
 struct F11VariantPipeline {
@@ -257,7 +291,8 @@ struct F11VariantPipeline {
 struct DeviceBuffer::Impl {
     StblMTLBuffer mtl_buf = nil;
     uint64_t length = 0;
-    F11KBindingTable f11_k_bindings;
+    std::weak_ptr<InFlightLedger> owner_ledger;
+    std::shared_ptr<F11KBindingTable> f11_k_bindings = std::make_shared<F11KBindingTable>();
 };
 
 DeviceBuffer::DeviceBuffer() = default;
@@ -294,9 +329,18 @@ struct CommandBatch::Impl {
     std::shared_ptr<InFlightLedger> ledger;
     uint64_t submission = 0;
     std::vector<SliceUse> uses;
+    std::vector<EncodedF11Binding> f11_bindings;
     uint32_t dispatches = 0;
     State state = State::kEncoding;
     std::chrono::steady_clock::time_point committed_at;
+
+    void fail_encoding() {
+        if (enc != nil) {
+            [enc endEncoding];
+            enc = nil;
+        }
+        state = State::kFailed;
+    }
 
     ~Impl() {
         // Metal requires endEncoding before an encoder is released.
@@ -339,7 +383,7 @@ struct Dispatcher::Impl {
     id<MTLComputePipelineState> pso_weighted_sum = nil;
 
     std::shared_ptr<InFlightLedger> ledger = std::make_shared<InFlightLedger>();
-    uint64_t next_submission = 1;
+    mutable uint64_t next_submission = 1;
 
     id<MTLComputePipelineState> pso_phase0_f11_decode = nil;
     id<MTLComputePipelineState> pso_phase0_gemv_bf16 = nil;
@@ -347,6 +391,37 @@ struct Dispatcher::Impl {
 
     DeviceCapabilities caps;
     CompilerSettings settings;
+
+    bool admit_sync(const std::vector<SliceUse> &uses, InFlightLease &lease, ComputeError &err) const {
+        const uint64_t sub = next_submission++;
+        if (!ledger->admit(sub, uses, err)) return false;
+        lease.ledger = ledger;
+        lease.submission = sub;
+        return true;
+    }
+
+    bool check_buf_owner(const DeviceBuffer &buf, const char *field, ComputeError &err) const {
+        if (!buf.valid() || buf.impl_->owner_ledger.lock() != ledger) {
+            return set_err(err, field, "DeviceBuffer belongs to another Dispatcher");
+        }
+        return true;
+    }
+
+    bool check_buf_matches(const DeviceBuffer *buf,
+                           const BufferSlice &slice,
+                           const char *field,
+                           ComputeError &err) const {
+        if (!buf || !buf->valid()) {
+            return set_err(err, field, "null or invalid DeviceBuffer");
+        }
+        if (!check_buf_owner(*buf, field, err)) {
+            return false;
+        }
+        if (buf->id() != slice.buffer_id || buf->bytes() != slice.buffer_bytes) {
+            return set_err(err, field, "DeviceBuffer identity or size does not match view BufferSlice");
+        }
+        return true;
+    }
 
     id<MTLComputePipelineState> f11_pso(const F11GemvVariant &v) const {
         for (const auto &e : f11_variants) {
@@ -361,7 +436,8 @@ struct Dispatcher::Impl {
                     const ProjectionBuffers &bufs,
                     const F11GemvVariant &f11_variant,
                     const PathStatsTarget *stats,
-                    ComputeError &err) const;
+                    ComputeError &err,
+                    F11KBindingToken *out_f11_token = nullptr) const;
 
     // Adds one GEMV dispatch to an open encoder. The view must have passed check_gemv.
     void encode_gemv(id<MTLComputeCommandEncoder> enc,
@@ -575,6 +651,7 @@ bool Dispatcher::alloc_shared(uint64_t bytes, DeviceBuffer &out, ComputeError &e
         auto b_impl = std::make_unique<DeviceBuffer::Impl>();
         b_impl->mtl_buf = buf;
         b_impl->length = bytes;
+        b_impl->owner_ledger = impl_->ledger;
         out.impl_ = std::move(b_impl);
         return true;
     }
@@ -585,8 +662,16 @@ bool Dispatcher::bind_f11_k_block(DeviceBuffer &weights, const F11KBinding &bind
     if (!weights.valid()) {
         return set_err(err, "weights", "null or invalid DeviceBuffer");
     }
-    return weights.impl_->f11_k_bindings.bind(static_cast<const uint8_t *>(weights.contents()),
-                                              weights.bytes(), binding, err);
+    if (!impl_->check_buf_owner(weights, "weights", err)) {
+        return false;
+    }
+    const uint64_t span = f11_k_binding_span_bytes(binding);
+    const BufferSlice range{weights.id(), weights.bytes(), binding.offset_bytes, span};
+    if (!impl_->ledger->check_available({SliceUse{range, true}}, err)) {
+        return false;
+    }
+    return weights.impl_->f11_k_bindings->bind(static_cast<const uint8_t *>(weights.contents()),
+                                               weights.bytes(), binding, err);
 }
 
 bool Dispatcher::Impl::run_decode(const DecodeView &view,
@@ -603,8 +688,12 @@ bool Dispatcher::Impl::run_decode(const DecodeView &view,
         !check_buf_matches(bufs.output_bf16, view.output_bf16, "output_bf16", err)) {
         return false;
     }
-    if (!bufs.weights->impl_->f11_k_bindings.match(view.weights, view.rows, view.k,
-                                                   view.exception_base, view.exception_length, err)) {
+    if (!bufs.weights->impl_->f11_k_bindings->match(view.weights, view.rows, view.k,
+                                                    view.exception_base, view.exception_length, err)) {
+        return false;
+    }
+    InFlightLease lease;
+    if (!admit_sync({{view.weights, false}, {view.exceptions, false}, {view.output_bf16, true}}, lease, err)) {
         return false;
     }
 
@@ -655,7 +744,9 @@ bool Dispatcher::Impl::check_gemv(const ProjectionView &view,
                                   const ProjectionBuffers &bufs,
                                   const F11GemvVariant &f11_variant,
                                   const PathStatsTarget *stats,
-                                  ComputeError &err) const {
+                                  ComputeError &err,
+                                  F11KBindingToken *out_f11_token) const {
+    if (out_f11_token) *out_f11_token = kInvalidF11KBindingToken;
     if (!validate_projection_view(view, err)) {
         return false;
     }
@@ -665,8 +756,9 @@ bool Dispatcher::Impl::check_gemv(const ProjectionView &view,
     }
     if (view.layout == WeightLayout::kF11K) {
         if (!check_buf_matches(bufs.exceptions, view.exceptions, "exceptions", err) ||
-            !bufs.weights->impl_->f11_k_bindings.match(view.weights, view.rows, view.k,
-                                                       view.exception_base, view.exception_length, err)) {
+            !bufs.weights->impl_->f11_k_bindings->match(view.weights, view.rows, view.k,
+                                                        view.exception_base, view.exception_length, err,
+                                                        out_f11_token)) {
             return false;
         }
         if (f11_pso(f11_variant) == nil) {
@@ -770,6 +862,12 @@ bool Dispatcher::run_gemv_f11_or_bf16(const ProjectionView &view,
     if (!impl_->check_gemv(view, bufs, f11_variant, stats, err)) {
         return false;
     }
+    std::vector<SliceUse> uses;
+    append_gemv_uses(view, stats, uses);
+    InFlightLease lease;
+    if (!impl_->admit_sync(uses, lease, err)) {
+        return false;
+    }
     @autoreleasepool {
         id<MTLCommandBuffer> cmd = [impl_->queue commandBuffer];
         if (!cmd) return set_err(err, "command_buffer", "failed creating command buffer");
@@ -800,6 +898,15 @@ bool Dispatcher::time_gemv_batch(const ProjectionView *views,
         if (!impl_->check_gemv(views[i], bufs[i], f11_variant, nullptr, err)) {
             return false;
         }
+    }
+    std::vector<SliceUse> uses;
+    uses.reserve(count * 5u);
+    for (size_t i = 0; i < count; ++i) {
+        append_gemv_uses(views[i], nullptr, uses);
+    }
+    InFlightLease lease;
+    if (!impl_->admit_sync(uses, lease, err)) {
+        return false;
     }
     @autoreleasepool {
         id<MTLCommandBuffer> cmd = [impl_->queue commandBuffer];
@@ -972,16 +1079,17 @@ bool Dispatcher::encode_gemv(CommandBatch &batch,
                              ComputeError &err) const {
     CommandBatch::Impl *b = impl_->open_batch(batch, err);
     if (!b) return false;
-    if (!impl_->check_gemv(view, bufs, f11_variant, nullptr, err)) {
-        b->state = CommandBatch::Impl::State::kFailed;
+    F11KBindingToken f11_token = kInvalidF11KBindingToken;
+    if (!impl_->check_gemv(view, bufs, f11_variant, nullptr, err, &f11_token)) {
+        b->fail_encoding();
         return false;
     }
     impl_->encode_gemv(b->enc, view, bufs, f11_variant, nullptr);
-    b->uses.push_back({view.weights, false});
-    b->uses.push_back({view.input, false});
-    if (view.layout == WeightLayout::kF11K) b->uses.push_back({view.exceptions, false});
-    if ((view.output_flags & kOutputBf16) != 0) b->uses.push_back({view.output_bf16, true});
-    if ((view.output_flags & kOutputF32) != 0) b->uses.push_back({view.output_f32, true});
+    append_gemv_uses(view, nullptr, b->uses);
+    if (view.layout == WeightLayout::kF11K) {
+        b->f11_bindings.push_back(
+            EncodedF11Binding{bufs.weights->impl_->f11_k_bindings, view.weights.offset_bytes, f11_token});
+    }
     ++b->dispatches;
     return true;
 }
@@ -993,7 +1101,7 @@ bool Dispatcher::encode_swiglu(CommandBatch &batch,
     CommandBatch::Impl *b = impl_->open_batch(batch, err);
     if (!b) return false;
     if (!impl_->check_swiglu(view, bufs, err)) {
-        b->state = CommandBatch::Impl::State::kFailed;
+        b->fail_encoding();
         return false;
     }
     impl_->encode_swiglu(b->enc, view, bufs);
@@ -1012,7 +1120,7 @@ bool Dispatcher::encode_weighted_sum(CommandBatch &batch,
     CommandBatch::Impl *b = impl_->open_batch(batch, err);
     if (!b) return false;
     if (!impl_->check_weighted_sum(view, bufs, err)) {
-        b->state = CommandBatch::Impl::State::kFailed;
+        b->fail_encoding();
         return false;
     }
     impl_->encode_weighted_sum(b->enc, view, bufs);
@@ -1030,6 +1138,19 @@ bool Dispatcher::commit(CommandBatch &batch, ComputeError &err) const {
     if (b->dispatches == 0) {
         return set_err(err, "batch", "batch has no dispatch to commit");
     }
+    for (const EncodedF11Binding &ref : b->f11_bindings) {
+        auto tbl = ref.bindings.lock();
+        if (!tbl) {
+            b->fail_encoding();
+            return set_err(err, "f11_binding",
+                           "weight DeviceBuffer for F11 K block at offset " + std::to_string(ref.offset_bytes) +
+                               " was destroyed before commit");
+        }
+        if (!tbl->has_token(ref.offset_bytes, ref.token, err)) {
+            b->fail_encoding();
+            return false;
+        }
+    }
     if (!b->ledger->admit(b->submission, b->uses, err)) {
         return false;
     }
@@ -1045,7 +1166,13 @@ bool Dispatcher::wait(CommandBatch &batch, GemvTiming &timing, ComputeError &err
     timing = GemvTiming{};
     err = ComputeError{};
     CommandBatch::Impl *b = batch.impl_.get();
-    if (!b || b->state != CommandBatch::Impl::State::kInFlight) {
+    if (!b) {
+        return set_err(err, "batch", "batch is not in flight; commit it first");
+    }
+    if (b->ledger != impl_->ledger) {
+        return set_err(err, "batch", "batch belongs to another Dispatcher");
+    }
+    if (b->state != CommandBatch::Impl::State::kInFlight) {
         return set_err(err, "batch", "batch is not in flight; commit it first");
     }
     [b->cmd waitUntilCompleted];
@@ -1093,11 +1220,25 @@ bool Dispatcher::run_phase0_f11_decode(const DeviceBuffer &rebased_w,
     }
     const uint64_t w_need = f11::expert_block_bytes(rows, k);
     const uint64_t out_need = static_cast<uint64_t>(rows) * static_cast<uint64_t>(k) * 2ull;
-    const uint64_t exc_need = std::max(exc_bytes + f11::kSlack, (exc_bytes & ~3ull) + 8ull);
+    uint64_t exc_need = 0;
+    if (!phase0_exc_need(exc_bytes, exc_need, err)) {
+        return false;
+    }
     if (!rebased_w.valid() || rebased_w.bytes() < w_need ||
         !exc.valid() || exc.bytes() < exc_need ||
         !out_bf16.valid() || out_bf16.bytes() < out_need) {
         return set_err(err, "buffers", "Phase 0 decode buffer invalid or undersized");
+    }
+    if (!impl_->check_buf_owner(rebased_w, "buffers", err) ||
+        !impl_->check_buf_owner(exc, "buffers", err) ||
+        !impl_->check_buf_owner(out_bf16, "buffers", err)) {
+        return false;
+    }
+    InFlightLease lease;
+    if (!impl_->admit_sync(
+            {{rebased_w.slice(0, w_need), false}, {exc.slice(0, exc_need), false}, {out_bf16.slice(0, out_need), true}},
+            lease, err)) {
+        return false;
     }
     @autoreleasepool {
         Phase0F11DecParams p{static_cast<uint32_t>(rows), static_cast<uint32_t>(k)};
@@ -1134,6 +1275,17 @@ bool Dispatcher::run_phase0_gemv_bf16(const DeviceBuffer &w_bf16,
         !x_f32.valid() || x_f32.bytes() < x_need ||
         !y_f32.valid() || y_f32.bytes() < y_need) {
         return set_err(err, "buffers", "Phase 0 BF16 GEMV buffer invalid or undersized");
+    }
+    if (!impl_->check_buf_owner(w_bf16, "buffers", err) ||
+        !impl_->check_buf_owner(x_f32, "buffers", err) ||
+        !impl_->check_buf_owner(y_f32, "buffers", err)) {
+        return false;
+    }
+    InFlightLease lease;
+    if (!impl_->admit_sync(
+            {{w_bf16.slice(0, w_need), false}, {x_f32.slice(0, x_need), false}, {y_f32.slice(0, y_need), true}},
+            lease, err)) {
+        return false;
     }
     @autoreleasepool {
         Phase0GemvParams p{
@@ -1175,12 +1327,29 @@ bool Dispatcher::run_phase0_gemv_f11(const DeviceBuffer &w_f11,
     const uint64_t w_need = f11::expert_block_bytes(rows, k);
     const uint64_t x_need = static_cast<uint64_t>(k) * 4ull;
     const uint64_t y_need = static_cast<uint64_t>(rows) * 4ull;
-    const uint64_t exc_need = std::max(exc_bytes + f11::kSlack, (exc_bytes & ~3ull) + 8ull);
+    uint64_t exc_need = 0;
+    if (!phase0_exc_need(exc_bytes, exc_need, err)) {
+        return false;
+    }
     if (!w_f11.valid() || w_f11.bytes() < w_need ||
         !exc.valid() || exc.bytes() < exc_need ||
         !x_f32.valid() || x_f32.bytes() < x_need ||
         !y_f32.valid() || y_f32.bytes() < y_need) {
         return set_err(err, "buffers", "Phase 0 F11 GEMV buffer invalid or undersized");
+    }
+    if (!impl_->check_buf_owner(w_f11, "buffers", err) ||
+        !impl_->check_buf_owner(exc, "buffers", err) ||
+        !impl_->check_buf_owner(x_f32, "buffers", err) ||
+        !impl_->check_buf_owner(y_f32, "buffers", err)) {
+        return false;
+    }
+    InFlightLease lease;
+    if (!impl_->admit_sync({{w_f11.slice(0, w_need), false},
+                            {exc.slice(0, exc_need), false},
+                            {x_f32.slice(0, x_need), false},
+                            {y_f32.slice(0, y_need), true}},
+                           lease, err)) {
+        return false;
     }
     @autoreleasepool {
         Phase0F11GemvParams p{
