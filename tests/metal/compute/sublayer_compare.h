@@ -1,8 +1,8 @@
 #pragma once
 
 // What a sublayer left in its scratch and its output, region by region: the regions of a
-// layout in the order their values are computed in, the first value two runs disagree on, and
-// the host reference laid out like a run.
+// layout stage by stage, the first value two runs disagree on in that order, and the host
+// reference laid out like a run.
 
 #include <stdint.h>
 #include <stdio.h>
@@ -39,8 +39,12 @@ struct Region {
     uint32_t elem_bytes;
 };
 
-// The regions of a layout in the order the values are computed in, so that the first region
-// two runs disagree on is the first stage that went wrong.
+// The regions of a layout stage by stage: no region depends on one listed after it, so the
+// first region two runs disagree on is the earliest stage that went wrong. This is not the order
+// the dispatches run in. A stage's FP32 trace comes before its BF16 words and every rank of a
+// stage before any rank of the next one, so a difference in rank 7's FP32 gate/up values is
+// reported before one in rank 0's BF16 words, and the routed stages come before the shared
+// expert's whichever was encoded first.
 inline std::vector<Region> sublayer_regions(const MoeSublayerLayout &l, const MoeSublayerShape &shape) {
     const uint32_t k = shape.routed.top_k;
     const uint64_t experts = shape.routed.num_experts;
@@ -84,6 +88,140 @@ inline bool named(const std::vector<std::string> &names, const std::string &name
     return std::find(names.begin(), names.end(), name) != names.end();
 }
 
+// Every name `skip` and `only` of first_image_difference may hold: the regions of a layout with
+// every trace, and "out".
+inline std::vector<std::string> comparable_names() {
+    MoeSublayerLayout traced;
+    traced.logits_f32 = traced.shared_gate_up_f32 = traced.shared_silu_f32 = traced.shared_mid_f32 = 0;
+    traced.shared_down_f32 = traced.shared_gate_f32 = traced.sig_f32 = traced.gated_bf16 = 0;
+    RoutedScratchLayout &r = traced.routed_layout;
+    r.gate_up_f32 = r.silu_f32 = r.mid_f32 = r.down_f32 = r.sum_f32 = r.terms_bf16 = 0;
+    std::vector<std::string> names;
+    for (const Region &rg : sublayer_regions(traced, MoeSublayerShape{})) names.push_back(rg.name);
+    names.push_back("out");
+    return names;
+}
+
+// What is wrong with an image on its own, or nothing: its scratch is the size of its layout, its
+// regions lie inside the scratch and tile it, every byte in exactly one of them, and its output
+// is one vector. `which` is "expected" or "actual".
+inline std::string image_fault(const SublayerImage &img, std::vector<Region> regions, const std::string &which) {
+    const uint64_t size = img.scratch.size();
+    const std::string run = "the " + which + " run";
+    if (size != img.layout.total_bytes) {
+        return run + " holds " + std::to_string(size) + " scratch bytes, its layout takes " +
+               std::to_string(img.layout.total_bytes);
+    }
+    if (img.shape.routed.hidden <= 0 || img.out.size() != static_cast<size_t>(img.shape.routed.hidden)) {
+        return run + " has an output of " + std::to_string(img.out.size()) + " words, its shape a hidden size of " +
+               std::to_string(img.shape.routed.hidden);
+    }
+    std::stable_sort(regions.begin(), regions.end(), [](const Region &a, const Region &b) { return a.offset < b.offset; });
+    uint64_t at = 0;
+    const Region *before = nullptr;
+    for (const Region &rg : regions) {
+        if (rg.vectors == 0 || rg.stride == 0 || rg.stride % rg.elem_bytes != 0) {
+            return "region " + rg.name + " of " + run + " holds no whole values";
+        }
+        if (rg.offset < at) {
+            return "region " + rg.name + " of " + run + " starts at byte " + std::to_string(rg.offset) + ", inside region " +
+                   (before ? before->name : rg.name) + " that ends at " + std::to_string(at);
+        }
+        if (rg.offset > at) {
+            return "bytes " + std::to_string(at) + " to " + std::to_string(rg.offset) + " of " + run +
+                   "'s scratch are in no region, before " + rg.name;
+        }
+        if (rg.stride > (size - rg.offset) / rg.vectors) {
+            return "region " + rg.name + " of " + run + " runs past the " + std::to_string(size) + " bytes of its scratch";
+        }
+        at = rg.offset + rg.stride * rg.vectors;
+        before = &rg;
+    }
+    if (at != size) {
+        return "bytes " + std::to_string(at) + " to " + std::to_string(size) + " of " + run + "'s scratch are in no region";
+    }
+    return "";
+}
+
+// Why two images cannot be compared value by value, or nothing when they can: each must be whole
+// (image_fault), `skip` and `only` must hold names a region can have, without `only` both must
+// have one shape and one layout, and with it every region it names must be in both layouts with
+// the same vectors.
+inline std::string comparison_fault(const SublayerImage &want,
+                                    const SublayerImage &got,
+                                    const std::vector<Region> &want_regions,
+                                    const std::vector<Region> &got_regions,
+                                    const std::vector<std::string> &skip,
+                                    const std::vector<std::string> &only) {
+    std::string fault = image_fault(want, want_regions, "expected");
+    if (fault.empty()) fault = image_fault(got, got_regions, "actual");
+    if (!fault.empty()) return fault;
+    const std::vector<std::string> names = comparable_names();
+    for (const std::vector<std::string> *list : {&skip, &only}) {
+        for (const std::string &name : *list) {
+            if (!named(names, name)) return "\"" + name + "\" is not a region of a sublayer's scratch, nor \"out\"";
+        }
+    }
+    const auto find = [](const std::vector<Region> &regions, const std::string &name) {
+        const Region *found = nullptr;
+        for (const Region &rg : regions) {
+            if (rg.name == name) found = &rg;
+        }
+        return found;
+    };
+    const auto vectors_text = [](const Region &rg) {
+        return std::to_string(rg.vectors) + " vectors of " + std::to_string(rg.stride) + " bytes in " +
+               std::to_string(rg.elem_bytes) + "-byte values";
+    };
+    const auto same_vectors = [](const Region &a, const Region &b) {
+        return a.stride == b.stride && a.vectors == b.vectors && a.elem_bytes == b.elem_bytes;
+    };
+    if (only.empty()) {
+        const MoeSublayerShape &a = want.shape, &b = got.shape;
+        if (a.routed.hidden != b.routed.hidden || a.routed.inter != b.routed.inter ||
+            a.routed.num_experts != b.routed.num_experts || a.routed.top_k != b.routed.top_k ||
+            a.shared_inter != b.shared_inter) {
+            return "runs have different shapes";
+        }
+        for (const Region &rg : want_regions) {
+            if (!find(got_regions, rg.name)) {
+                return "runs have different layouts: region " + rg.name + " is traced in the expected run only";
+            }
+        }
+        for (const Region &rg : got_regions) {
+            const Region *w = find(want_regions, rg.name);
+            if (!w) return "runs have different layouts: region " + rg.name + " is traced in the actual run only";
+            if (!same_vectors(*w, rg)) {
+                return "runs have different layouts: region " + rg.name + " is " + vectors_text(*w) +
+                       " in the expected run and " + vectors_text(rg) + " in the actual run";
+            }
+            if (w->offset != rg.offset) {
+                return "runs have different layouts: region " + rg.name + " is at byte " + std::to_string(w->offset) +
+                       " of the expected run's scratch and at " + std::to_string(rg.offset) + " of the actual run's";
+            }
+        }
+    }
+    for (const std::string &name : only) {
+        if (name == "out") {
+            if (want.out.size() != got.out.size()) {
+                return "out is " + std::to_string(want.out.size()) + " words in the expected run and " +
+                       std::to_string(got.out.size()) + " in the actual run";
+            }
+            continue;
+        }
+        const Region *w = find(want_regions, name), *g = find(got_regions, name);
+        if (!w || !g) {
+            return "region " + name + " was asked for and is not in the layout of the " +
+                   (w ? "actual" : g ? "expected" : "expected or the actual") + " run";
+        }
+        if (!same_vectors(*w, *g)) {
+            return "region " + name + " is " + vectors_text(*w) + " in the expected run and " + vectors_text(*g) +
+                   " in the actual run";
+        }
+    }
+    return "";
+}
+
 // The FP32 values that come straight out of exp: SiLU and the sigmoid before their rounding.
 // Two runs on one device agree on them bit for bit. A device and the host do not: their exp
 // functions are a few ULP apart.
@@ -105,6 +243,10 @@ struct ExpStageDistance {
 // compared last, as "out".
 // With `host_exp`, `want` is the host reference and `got` a device's run: the exp stages are
 // then compared by ULP distance against host_exp->max_ulp, every other region bit for bit.
+// Images that cannot be compared value by value are a difference too, described as what it is
+// (comparison_fault) before any value is read: an image whose regions do not tile its scratch or
+// whose output is short, a name in `skip` or `only` that no region has, a region `only` names
+// that a layout does not hold, or one that holds other vectors in the two runs.
 inline bool first_image_difference(const SublayerImage &want,
                             const SublayerImage &got,
                             const std::vector<std::string> &skip,
@@ -113,6 +255,11 @@ inline bool first_image_difference(const SublayerImage &want,
                             ExpStageDistance *host_exp = nullptr) {
     const auto want_regions = sublayer_regions(want.layout, want.shape);
     const auto got_regions = sublayer_regions(got.layout, got.shape);
+    const std::string unfit = comparison_fault(want, got, want_regions, got_regions, skip, only);
+    if (!unfit.empty()) {
+        where = unfit;
+        return true;
+    }
     if (only.empty() && (want.scratch.size() != got.scratch.size() || want_regions.size() != got_regions.size())) {
         where = "runs have different layouts";
         return true;
