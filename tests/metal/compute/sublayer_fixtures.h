@@ -2,11 +2,15 @@
 
 // A synthetic Qwen4 MoE layer around the routed experts of routed_fixtures.h: a router whose
 // logits the fixture steers, a shared expert and its gate row, and a host reference of the
-// whole sublayer that shares no code with the staging or the planning it is compared with.
+// whole sublayer that shares no code with the staging, the planning or the route selection it is
+// compared with.
 
 #include <stdint.h>
 #include <string.h>
 
+#include <algorithm>
+#include <cmath>
+#include <iterator>
 #include <vector>
 
 #include "metal/compute/reference.h"
@@ -21,7 +25,10 @@ namespace stbl::metal::compute::fixtures {
 constexpr int32_t kBoostColumn = 37;
 
 // How the router sees one expert. Experts that share row_seed and boost have the same row, so
-// their logits, and with them their scores, are equal bit for bit.
+// their logits, and with them their scores, are equal bit for bit. Experts that share row_seed
+// alone have rows that differ in the boost column only: their logits differ by their boosts, and
+// boosts 0.5 or more apart stay apart, in their order, after the logit's rounding to BF16 (steps
+// of at most 0.125 below 32).
 struct RouterRow {
     uint32_t expert_id = 0;
     float boost = 0.0f;  // a BF16 value
@@ -29,7 +36,9 @@ struct RouterRow {
 };
 
 // A small finite weight, about 2^-9 .. 2^-6 in magnitude: over a few thousand columns the dot
-// product with a unit-scale input stays well below the boosts that order the experts.
+// product with a unit-scale input is a few tenths at most. That is small beside the boosts and
+// not beside their spacing, so two rows with noise of their own can come out in either order:
+// rows that have to rank by their boosts share one row_seed.
 inline uint16_t noise_weight(uint64_t r) {
     return bf16_with_exponent(r, 118u + static_cast<uint32_t>((r >> 8) % 4u));
 }
@@ -91,17 +100,22 @@ inline std::vector<SublayerScenario> sublayer_scenarios(const std::vector<uint32
     const auto own_seed = [&](uint32_t i) { return mix64(seed ^ (0xabcull << 40) ^ i); };
     std::vector<SublayerScenario> out;
 
-    // Sixteen distinct logits 0.75 apart: skewed weights, and a gate that is fully open.
+    // The experts a scenario ranks by their boosts share one row of noise (RouterRow), so the
+    // ranking is the boosts' for every seed and every width. The noise orders experts only where
+    // a scenario says so: "flat", and the experts below the routes in the two tie scenarios.
+
+    // Sixteen distinct logits 0.75 apart, in the order of their boosts: skewed weights, and a
+    // gate that is fully open.
     SublayerScenario skewed{"skewed", {}, 20.0f};
-    for (uint32_t i = 0; i < 16; ++i) skewed.rows.push_back({loaded[(i * 5u) % 16u], 12.0f - 0.75f * i, own_seed(i)});
+    for (uint32_t i = 0; i < 16; ++i) skewed.rows.push_back({loaded[(i * 5u) % 16u], 12.0f - 0.75f * i, own_seed(0)});
     out.push_back(skewed);
 
-    // Seven clear winners, then two experts with one row: they tie for the eighth place and
-    // the lower ID takes it. Negative gate.
+    // Seven clear winners in the order of their boosts, then two experts with one row: they tie
+    // for the eighth place and the lower ID takes it. Negative gate.
     SublayerScenario cut{"tie_at_cut", {}, -3.0f};
-    for (uint32_t i = 0; i < 7; ++i) cut.rows.push_back({loaded[15u - i], 12.0f - 0.5f * i, own_seed(100 + i)});
-    cut.rows.push_back({loaded[2], 6.0f, own_seed(150)});
-    cut.rows.push_back({loaded[6], 6.0f, own_seed(150)});
+    for (uint32_t i = 0; i < 7; ++i) cut.rows.push_back({loaded[15u - i], 12.0f - 0.5f * i, own_seed(100)});
+    cut.rows.push_back({loaded[2], 6.0f, own_seed(100)});
+    cut.rows.push_back({loaded[6], 6.0f, own_seed(100)});
     for (uint32_t i = 0; i < 7; ++i) {
         const uint32_t pos = i < 2 ? i : (i < 5 ? i + 1 : i + 2);  // the loaded experts not yet used
         cut.rows.push_back({loaded[pos], 2.0f, own_seed(160 + i)});
@@ -109,16 +123,17 @@ inline std::vector<SublayerScenario> sublayer_scenarios(const std::vector<uint32
     out.push_back(cut);
 
     // A pair and a triple of equal scores inside the top eight: their order is the one the
-    // sorting network leaves them in.
+    // sorting network leaves them in. The groups rank by their boosts: 12, the pair at 11, 10,
+    // the triple at 9, then 8.
     SublayerScenario inside{"tie_inside", {}, 0.5f};
     inside.rows.push_back({loaded[9], 11.0f, own_seed(200)});
     inside.rows.push_back({loaded[1], 11.0f, own_seed(200)});
-    inside.rows.push_back({loaded[14], 9.0f, own_seed(201)});
-    inside.rows.push_back({loaded[4], 9.0f, own_seed(201)});
-    inside.rows.push_back({loaded[11], 9.0f, own_seed(201)});
-    inside.rows.push_back({loaded[0], 12.0f, own_seed(202)});
-    inside.rows.push_back({loaded[15], 10.0f, own_seed(203)});
-    inside.rows.push_back({loaded[7], 8.0f, own_seed(204)});
+    inside.rows.push_back({loaded[14], 9.0f, own_seed(200)});
+    inside.rows.push_back({loaded[4], 9.0f, own_seed(200)});
+    inside.rows.push_back({loaded[11], 9.0f, own_seed(200)});
+    inside.rows.push_back({loaded[0], 12.0f, own_seed(200)});
+    inside.rows.push_back({loaded[15], 10.0f, own_seed(200)});
+    inside.rows.push_back({loaded[7], 8.0f, own_seed(200)});
     {
         uint32_t i = 0;
         for (uint32_t pos : {2u, 3u, 5u, 6u, 8u, 10u, 12u, 13u}) inside.rows.push_back({loaded[pos], 3.0f, own_seed(210 + i++)});
@@ -137,9 +152,9 @@ inline std::vector<SublayerScenario> sublayer_scenarios(const std::vector<uint32
     for (uint32_t i = 0; i < 16; ++i) tied.rows.push_back({loaded[i], 8.0f, own_seed(400)});
     out.push_back(tied);
 
-    // The best expert has no ready slot.
+    // The best expert has no ready slot: the skewed rows, and above them one more of their kind.
     SublayerScenario missing{"missing_slot", skewed.rows, 1.0f};
-    missing.rows.push_back({unloaded, 14.0f, own_seed(500)});
+    missing.rows.push_back({unloaded, 14.0f, own_seed(0)});
     out.push_back(missing);
     return out;
 }
@@ -168,6 +183,108 @@ inline SharedExpertWeights make_shared_expert(int32_t hidden, int32_t shared_int
     return out;
 }
 
+// The sum torch's sum(dim=-1) gives for `count` values on the GPU, count a power of two: a tree
+// that pairs each value with the one count / 2 after it, then the pairs' sums the same way. The
+// values are v[first], v[first + step], ...
+inline float halving_tree_sum(const float *v, uint32_t first, uint32_t step, uint32_t count) {
+    if (count == 1u) return v[first];
+    return halving_tree_sum(v, first, step * 2u, count / 2u) + halving_tree_sum(v, first + step, step * 2u, count / 2u);
+}
+
+// The routes of one row of logits, for the host reference: what route_select.h computes, written
+// a second time from the description of its arithmetic. It calls nothing of route_select.cpp or
+// stbl/core/router.h and takes only the result's type from them, so a wrong lane order, tie
+// order, sum or weight on one side shows as a difference. Both sides call the host's expf.
+//   scores  = e / sum, e = expf(logit - max), sum = 32 lane sums (lane i % 32, in order of i)
+//             added as a tree of neighbours over the lanes in bit-reversed order, which is what
+//             the XOR butterfly at distances 16, 8, 4, 2, 1 leaves in lane 0
+//   members = the top_k scores, equal scores to the lower expert
+//   ranks   = torch.topk(sorted=True) on CUDA: the members above the lowest member score by
+//             expert, then those equal to it by expert, through the 32-slot bitonic network
+//             (a comparison exchanges when "a before b, or b invalid" differs from the wanted
+//             direction, so equal keys land where the network leaves them)
+//   weights = score / (sum of the ranked scores by halving_tree_sum + 1e-20)
+// False where select_routes refuses: a nonfinite logit, num_experts not a multiple of 32 in
+// 32 .. 1024, top_k not in 1 .. the size of a RouteSelection, a nonfinite sum or weight.
+// `scores` takes shape.num_experts values.
+inline bool routes_ref(const uint16_t *logits_bf16,
+                       const stbl::models::qwen4_moe::metal::RoutedShape &shape,
+                       stbl::models::qwen4_moe::metal::RouteSelection &out,
+                       float *scores) {
+    out = stbl::models::qwen4_moe::metal::RouteSelection{};
+    constexpr uint32_t kLanes = 32, kSlots = 32;
+    const uint32_t n = shape.num_experts;
+    const uint32_t k = shape.top_k;
+    if (!logits_bf16 || !scores || n < kLanes || n > 1024u || n % kLanes != 0u) return false;
+    if (k == 0u || k > std::size(out.expert_ids) || k > kSlots || k > n) return false;
+
+    float top = 0.0f;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!bf16_is_finite(logits_bf16[i])) return false;
+        top = i == 0u ? bf16_to_f32(logits_bf16[i]) : std::max(top, bf16_to_f32(logits_bf16[i]));
+    }
+    float tree[kLanes];
+    for (uint32_t j = 0; j < kLanes; ++j) {
+        const uint32_t lane = ((j & 1u) << 4) | ((j & 2u) << 2) | (j & 4u) | ((j & 8u) >> 2) | ((j & 16u) >> 4);
+        float sum = 0.0f;
+        for (uint32_t i = lane; i < n; i += kLanes) {
+            scores[i] = std::exp(bf16_to_f32(logits_bf16[i]) - top);
+            sum = sum + scores[i];
+        }
+        tree[j] = sum;
+    }
+    for (uint32_t width = kLanes; width > 1u; width /= 2u) {
+        for (uint32_t j = 0; j < width / 2u; ++j) tree[j] = tree[2u * j] + tree[2u * j + 1u];
+    }
+    for (uint32_t i = 0; i < n; ++i) scores[i] = scores[i] / tree[0];
+
+    std::vector<uint32_t> members(n);
+    for (uint32_t i = 0; i < n; ++i) members[i] = i;
+    std::sort(members.begin(), members.end(),
+              [&](uint32_t a, uint32_t b) { return scores[a] != scores[b] ? scores[a] > scores[b] : a < b; });
+    members.resize(k);
+    const float lowest = scores[members[k - 1u]];
+    std::sort(members.begin(), members.end());
+    std::stable_partition(members.begin(), members.end(), [&](uint32_t e) { return scores[e] > lowest; });
+
+    struct Slot {
+        float key = 0.0f;
+        uint32_t expert = 0;
+        bool valid = false;
+    };
+    Slot slot[kSlots];
+    for (uint32_t t = 0; t < k; ++t) slot[t] = Slot{scores[members[t]], members[t], true};
+    // Blocks of 2, 4, .. 32 slots, each merged at distances block / 2 .. 1. A block that is the
+    // second half of the next larger one is sorted the other way round.
+    for (uint32_t block = 2; block <= kSlots; block *= 2u) {
+        for (uint32_t gap = block / 2u; gap > 0u; gap /= 2u) {
+            for (uint32_t a = 0; a < kSlots; ++a) {
+                if ((a & gap) != 0u) continue;
+                const uint32_t b = a + gap;
+                const bool reversed = ((a / block) & 1u) != 0u;
+                const bool a_first = (slot[a].key > slot[b].key && slot[a].valid) || !slot[b].valid;
+                if (a_first == reversed) std::swap(slot[a], slot[b]);
+            }
+        }
+    }
+
+    float ranked[kSlots] = {};
+    uint32_t padded = 1;
+    while (padded < k) padded *= 2u;
+    for (uint32_t t = 0; t < k; ++t) ranked[t] = slot[t].key;
+    const float sum = halving_tree_sum(ranked, 0u, 1u, padded);
+    if (!std::isfinite(sum)) return false;
+    out.top_k = k;
+    out.score_sum = sum;
+    for (uint32_t t = 0; t < k; ++t) {
+        out.expert_ids[t] = slot[t].expert;
+        out.scores[t] = slot[t].key;
+        out.weights[t] = slot[t].key / (sum + 1e-20f);
+        if (!std::isfinite(out.weights[t])) return false;
+    }
+    return true;
+}
+
 // Every value of the sublayer for one input.
 struct SublayerReference {
     std::vector<float> logits_f32;
@@ -186,15 +303,22 @@ struct SublayerReference {
     float gate_f32 = 0.0f;
     uint16_t gate_bf16 = 0;  // s
     float sig_f32 = 0.0f;    // the host's own, also when the reference is anchored at another
+    // gated_bf16 and out_bf16 were computed from a sigmoid the caller gave, a device's. They then
+    // agree with that device whatever its sigmoid is, so they show nothing unless the device's
+    // sigmoid is compared with sig_f32 as well: first_image_difference refuses to compare them
+    // without it.
+    bool sig_anchored = false;
     std::vector<uint16_t> gated_bf16;
     std::vector<uint16_t> out_bf16;
 };
 
-// Host reference of moe_sublayer.h. With `replay` the routes are taken from it instead of the
-// router, whose logits and scores are computed all the same. With `sig_anchor` the gated vector
-// and the output are computed from that FP32 sigmoid, the one a device traced, instead of the
-// host's own (moe_combine_ref). False when route selection fails or a routed expert is not in
-// `experts`.
+// Host reference of moe_sublayer.h. The routes are routes_ref's, not select_routes'. With
+// `replay` they are taken from it instead of the router, whose logits and scores are computed
+// all the same; a replay of another count than shape.routed.top_k is refused, as set_routes
+// refuses it, before anything is computed. With `sig_anchor` the gated vector and the output are
+// computed from that FP32 sigmoid, the one a device traced, instead of the host's own
+// (moe_combine_ref). False when the replay is refused, route selection fails or a routed expert
+// is not in `experts`.
 inline bool moe_sublayer_ref(const stbl::models::qwen4_moe::metal::MoeSublayerShape &shape,
                              const std::vector<uint16_t> &router,
                              const SharedExpertWeights &shared,
@@ -205,6 +329,7 @@ inline bool moe_sublayer_ref(const stbl::models::qwen4_moe::metal::MoeSublayerSh
                              const float *sig_anchor = nullptr) {
     using namespace stbl::models::qwen4_moe::metal;
     out = SublayerReference{};
+    if (replay && replay->top_k != shape.routed.top_k) return false;
     const int32_t hidden = shape.routed.hidden;
     const int32_t inter = shape.shared_inter;
     const size_t h = static_cast<size_t>(hidden);
@@ -216,9 +341,8 @@ inline bool moe_sublayer_ref(const stbl::models::qwen4_moe::metal::MoeSublayerSh
     gemv_bf16_ref(router.data(), static_cast<int32_t>(experts_n), hidden, x_bf16, out.logits_f32.data(),
                   out.logits_bf16.data());
     out.scores.resize(experts_n);
-    ComputeError err;
     RouteSelection selected;
-    if (!select_routes(out.logits_bf16.data(), shape.routed, selected, out.scores.data(), err)) return false;
+    if (!routes_ref(out.logits_bf16.data(), shape.routed, selected, out.scores.data())) return false;
     out.routes = replay ? *replay : selected;
     if (!routed_experts_ref(experts, hidden, shape.routed.inter, out.routes.expert_ids, out.routes.weights,
                             shape.routed.top_k, x_bf16, out.routed)) {
@@ -248,6 +372,7 @@ inline bool moe_sublayer_ref(const stbl::models::qwen4_moe::metal::MoeSublayerSh
     out.out_bf16.resize(h);
     moe_combine_ref(out.gate_bf16, out.shared_down_bf16.data(), out.routed.routed_bf16.data(), hidden,
                     out.out_bf16.data(), out.gated_bf16.data(), &out.sig_f32, sig_anchor);
+    out.sig_anchored = sig_anchor != nullptr;
     return true;
 }
 
@@ -260,24 +385,63 @@ struct BoundaryGate {
     float across = 0.0f;  // the nearest FP32 value that rounds to another BF16 word
 };
 
-// The first finite gate, in order of its BF16 word, whose sigmoid has such a value within
-// max_ulp FP32 steps.
-inline BoundaryGate find_boundary_gate(uint32_t max_ulp) {
+// Whether the host's sigmoid of `gate` has such a value within max_ulp FP32 steps, and the
+// nearest one. Not found for a nonfinite gate, and for a sigmoid of zero or a subnormal: a
+// device may flush those, which is another case than a rounding boundary (flush_sensitive_gates).
+inline BoundaryGate boundary_gate_at(uint16_t gate, uint32_t max_ulp) {
     const uint16_t one = 0x3f80u;
-    for (uint32_t b = 0; b < 65536u; ++b) {
-        const uint16_t gate = static_cast<uint16_t>(b);
-        if (!bf16_is_finite(gate)) continue;
-        float sig = 0.0f;
-        moe_combine_ref(gate, &one, nullptr, 1, nullptr, nullptr, &sig);
-        if ((f32_bits(sig) & 0x7f800000u) == 0u) continue;  // a device may flush a subnormal
-        for (uint32_t step = 1; step <= max_ulp; ++step) {
-            for (const uint32_t bits : {f32_bits(sig) + step, f32_bits(sig) - step}) {
-                const float across = f32_from_bits(bits);
-                if (f32_to_bf16_rne(across) != f32_to_bf16_rne(sig)) return {true, gate, sig, across};
-            }
+    if (!bf16_is_finite(gate)) return {};
+    float sig = 0.0f;
+    moe_combine_ref(gate, &one, nullptr, 1, nullptr, nullptr, &sig);
+    if ((f32_bits(sig) & 0x7f800000u) == 0u) return {};
+    for (uint32_t step = 1; step <= max_ulp; ++step) {
+        for (const uint32_t bits : {f32_bits(sig) + step, f32_bits(sig) - step}) {
+            const float across = f32_from_bits(bits);
+            if (f32_to_bf16_rne(across) != f32_to_bf16_rne(sig)) return {true, gate, sig, across};
         }
     }
     return {};
+}
+
+// The first finite gate, in order of its BF16 word, whose sigmoid has such a value within
+// max_ulp FP32 steps. Which gate that is depends on the last bits of the host's exp: the gates of
+// fixed_boundary_gates do not.
+inline BoundaryGate find_boundary_gate(uint32_t max_ulp) {
+    for (uint32_t b = 0; b < 65536u; ++b) {
+        const BoundaryGate at = boundary_gate_at(static_cast<uint16_t>(b), max_ulp);
+        if (at.found) return at;
+    }
+    return {};
+}
+
+// Gates at a rounding boundary of the sigmoid whatever the exp: the exact sigmoid of each is
+// within 1.25 FP32 steps of `boundary_bits`, the FP32 value halfway between the BF16 words
+// boundary_bits >> 16 and the next. They were found by evaluating the sigmoid of every finite
+// BF16 gate to 60 digits, not with moe_combine_ref; the distances, in FP32 steps, are +0.04,
+// +1.12, -0.17 and -0.42. An exp within kExpMaxUlp of the exact one puts the sigmoid on either
+// side.
+struct FixedBoundaryGate {
+    uint16_t gate;
+    uint32_t boundary_bits;
+};
+
+inline std::vector<FixedBoundaryGate> fixed_boundary_gates() {
+    return {
+        {0xbb80u, 0x3eff8000u},  // sigmoid(-0.00390625)
+        {0xbc40u, 0x3efe8000u},  // sigmoid(-0.01171875)
+        {0x3c00u, 0x3f008000u},  // sigmoid(0.0078125)
+        {0x3e69u, 0x3f0e8000u},  // sigmoid(0.22753906)
+    };
+}
+
+// The gates whose sigmoid is an FP32 subnormal on the host: -87.5, -88 and -88.5. exp(-s) is
+// finite and above 2^126 there, so 1 / (1 + exp(-s)) is below 2^-126; from -89 down exp
+// overflows and the sigmoid is exactly zero, and at -87 it is a normal number. A device may
+// flush the subnormal to zero (MTLMathModeSafe), and the host's own rounds to a nonzero BF16
+// word, so these are the gates where a correct device's gated vector differs from the
+// unanchored host's without any rounding boundary.
+inline std::vector<uint16_t> flush_sensitive_gates() {
+    return {0xc2afu, 0xc2b0u, 0xc2b1u};
 }
 
 // A shared expert's gate row that gives exactly `gate` as s on an input of make_sublayer_input:
@@ -327,6 +491,10 @@ inline std::vector<CombineHandCase> combine_hand_cases() {
         // sigmoid(-1) = 0.2689414 is 0x3e8a = 0.26953125; times 1.0625 = 0.28637695, which
         // rounds to 0x3e93. The unrounded sigmoid would give 0.28575027 and 0x3e92.
         {"sigmoid_rounded_first_negative", 0xbf80u, 0x3f88u, 0xc000u, 0x3e8au, 0x3e93u, 0xbfdbu},
+        // The product is rounded before the add. With the gated 0x3f3f = 0.74609375 of
+        // sigmoid_rounded_first, a routed value of -0.74609375 cancels it exactly. Adding the
+        // unrounded product 0.74758911 would leave 0.00149536.
+        {"product_rounded_before_add", 0x3f80u, 0x3f83u, 0xbf3fu, 0x3f3bu, 0x3f3fu, 0x0000u},
     };
 }
 

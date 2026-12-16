@@ -5152,6 +5152,667 @@ void test_full_walk() {
           "full_ranked_failure", "rank, expert, projection and element");
 }
 
+// The sublayer's fixtures (sublayer_fixtures.h) and the comparison of two runs
+// (sublayer_compare.h), which the device tests rely on without being able to check them.
+void test_sublayer_fixtures_and_compare() {
+    using namespace stbl::models::qwen4_moe::metal;
+    using fixtures::first_image_difference;
+    ComputeError err;
+    const auto starts_with = [](const std::string &s, const char *prefix) { return s.rfind(prefix, 0) == 0; };
+    const auto contains = [](const std::string &s, const char *part) { return s.find(part) != std::string::npos; };
+    const auto same_selection = [](const RouteSelection &a, const RouteSelection &b) {
+        bool same = a.top_k == b.top_k && f32_bits(a.score_sum) == f32_bits(b.score_sum);
+        for (uint32_t t = 0; t < kMaxRoutedExperts; ++t) {
+            same = same && a.expert_ids[t] == b.expert_ids[t] && f32_bits(a.weights[t]) == f32_bits(b.weights[t]) &&
+                   f32_bits(a.scores[t]) == f32_bits(b.scores[t]);
+        }
+        return same;
+    };
+
+    // The reference's routes are computed apart from select_routes. On rows of a few distinct
+    // logits, where most routes tie, and on rows of logits of their own, the two agree on every
+    // score, route, weight and sum.
+    {
+        uint64_t state = fixtures::mix64(0x3434ull);
+        uint32_t rows = 0, tied = 0, differing = 0;
+        for (const uint32_t experts : {32u, 256u, 512u, 1024u}) {
+            for (const uint32_t top_k : {1u, 3u, 7u, 8u}) {
+                for (uint32_t rep = 0; rep < 120u; ++rep) {
+                    RoutedShape rs;
+                    rs.num_experts = experts;
+                    rs.top_k = top_k;
+                    std::vector<uint16_t> logits(experts);
+                    const uint32_t levels = 2u + rep % 37u;
+                    const float step = 0.03125f * static_cast<float>(1u + rep % 9u);
+                    for (auto &l : logits) {
+                        state = fixtures::mix64(state);
+                        l = rep % 6u == 5u ? fixtures::bf16_with_exponent(state, 120u + static_cast<uint32_t>((state >> 8) % 10u))
+                                           : f32_to_bf16_rne(4.0f - step * static_cast<float>((state >> 20) % levels));
+                    }
+                    RouteSelection prod, ref;
+                    std::vector<float> prod_scores(experts, -1.0f), ref_scores(experts, -2.0f);
+                    const bool ok = select_routes(logits.data(), rs, prod, prod_scores.data(), err) &&
+                                    fixtures::routes_ref(logits.data(), rs, ref, ref_scores.data());
+                    ++rows;
+                    if (!ok || !same_selection(prod, ref) ||
+                        memcmp(prod_scores.data(), ref_scores.data(), experts * sizeof(float)) != 0) {
+                        if (differing++ == 0) {
+                            fail("routes_ref_vs_select_routes",
+                                 std::to_string(experts) + " experts, top " + std::to_string(top_k) + ", row " +
+                                     std::to_string(rep) + ": select_routes gives " + ids_text(prod.expert_ids, top_k) +
+                                     ", the reference " + ids_text(ref.expert_ids, top_k));
+                        }
+                        continue;
+                    }
+                    bool row_tied = false;
+                    for (uint32_t t = 1; t < top_k; ++t) row_tied = row_tied || f32_bits(ref.scores[t]) == f32_bits(ref.scores[t - 1]);
+                    tied += row_tied ? 1u : 0u;
+                }
+            }
+        }
+        CHECK(differing == 0, "routes_ref_vs_select_routes", std::to_string(differing) + " of " + std::to_string(rows) + " rows differ");
+        CHECK(tied > rows / 2u && tied < rows, "routes_ref_rows", std::to_string(tied) + " of " + std::to_string(rows) +
+                                                                      " rows have tied routes: the rows must cover both kinds");
+
+        // What select_routes refuses, the reference refuses.
+        struct Refused {
+            const char *name;
+            uint32_t experts, top_k;
+            uint16_t logit0;
+        };
+        for (const Refused &c : {Refused{"inf", 256, 8, 0x7f80u}, Refused{"nan", 256, 8, 0xffc1u}, Refused{"not_32s", 48, 8, 0},
+                                 Refused{"no_experts", 0, 8, 0}, Refused{"too_many", 1056, 8, 0}, Refused{"top_0", 256, 0, 0},
+                                 Refused{"top_9", 256, 9, 0}}) {
+            RoutedShape rs;
+            rs.num_experts = c.experts;
+            rs.top_k = c.top_k;
+            std::vector<uint16_t> logits(2048, 0x3f80u);
+            logits[0] = c.logit0;
+            std::vector<float> scores(2048);
+            RouteSelection prod, ref;
+            prod.top_k = ref.top_k = 99;
+            CHECK(!select_routes(logits.data(), rs, prod, scores.data(), err) &&
+                      !fixtures::routes_ref(logits.data(), rs, ref, scores.data()) && ref.top_k == 0,
+                  "routes_ref_refusals", c.name);
+        }
+        RouteSelection ref;
+        std::vector<float> scores(256);
+        CHECK(!fixtures::routes_ref(nullptr, kQwen4RoutedShape, ref, scores.data()), "routes_ref_refusals", "null logits");
+    }
+
+    // The scenarios route what their boosts say, for every seed and width: the experts a
+    // scenario ranks share their noise, so no seed can turn two of them round.
+    const std::vector<uint32_t> loaded = {0, 3, 17, 31, 42, 64, 77, 99, 128, 129, 150, 200, 201, 230, 254, 255};
+    const uint32_t unloaded = 5;
+    {
+        const uint64_t seeds[] = {777ull, 9201ull, 1ull, 2ull, 3ull, 4ull, 5ull, 6ull, 7ull, 8ull, 9ull, 10ull, 4101ull, 8101ull};
+        uint32_t checked = 0;
+        for (const int32_t hidden : {512, 2048}) {
+            for (const uint64_t seed : seeds) {
+                if (hidden == 2048 && seed > 3ull && seed != 8101ull) continue;
+                const auto scenarios = fixtures::sublayer_scenarios(loaded, unloaded, seed);
+                CHECK(scenarios.size() == 6 && std::string(scenarios.back().name) == "missing_slot", "scenario_list",
+                      "six scenarios, the one with a missing slot last");
+                const auto x = fixtures::make_sublayer_input(hidden, seed + 2ull);
+                for (const auto &sc : scenarios) {
+                    const std::string name = sc.name;
+                    const std::string tag = "scenario_order_" + name;
+                    const std::string at = "seed " + std::to_string(seed) + ", hidden " + std::to_string(hidden);
+                    const auto router = fixtures::make_router(hidden, 256, sc.rows, fixtures::kUnloadedBoost, seed + 4ull);
+                    std::vector<float> logits_f32(256), scores(256), prod_scores(256);
+                    std::vector<uint16_t> logits(256);
+                    gemv_bf16_ref(router.data(), 256, hidden, x.data(), logits_f32.data(), logits.data());
+                    RouteSelection sel, prod;
+                    const bool ok = fixtures::routes_ref(logits.data(), kQwen4RoutedShape, sel, scores.data()) &&
+                                    select_routes(logits.data(), kQwen4RoutedShape, prod, prod_scores.data(), err);
+                    CHECK(ok && same_selection(sel, prod), tag.c_str(), at + ": the reference and select_routes differ");
+                    if (!ok) continue;
+                    ++checked;
+                    const uint32_t *ids = sel.expert_ids;
+                    const auto logit = [&](uint32_t expert) { return bf16_to_f32(logits[expert]); };
+                    const auto score_bits = [&](uint32_t rank) { return f32_bits(sel.scores[rank]); };
+                    const auto ranks_hold = [&](uint32_t first, std::vector<uint32_t> members) {
+                        std::vector<uint32_t> got(ids + first, ids + first + members.size());
+                        std::sort(got.begin(), got.end());
+                        std::sort(members.begin(), members.end());
+                        return got == members;
+                    };
+                    bool as_built = true;
+                    if (name == "skewed" || name == "missing_slot") {
+                        // Sixteen logits in the order of the rows, strictly: the routes are the
+                        // first eight rows in that order, after the unloaded expert if it is there.
+                        for (uint32_t i = 0; i + 1 < 16; ++i) as_built = as_built && logit(sc.rows[i].expert_id) > logit(sc.rows[i + 1].expert_id);
+                        const uint32_t shift = name == "missing_slot" ? 1u : 0u;
+                        if (shift) as_built = as_built && ids[0] == unloaded && logit(unloaded) > logit(sc.rows[0].expert_id);
+                        for (uint32_t t = shift; t < 8; ++t) as_built = as_built && ids[t] == loaded[((t - shift) * 5u) % 16u];
+                        for (uint32_t t = 1; t < 8; ++t) as_built = as_built && sel.scores[t] < sel.scores[t - 1];
+                    } else if (name == "tie_at_cut") {
+                        for (uint32_t t = 0; t < 7; ++t) as_built = as_built && ids[t] == loaded[15u - t];
+                        for (uint32_t t = 1; t < 8; ++t) as_built = as_built && sel.scores[t] < sel.scores[t - 1];
+                        as_built = as_built && ids[7] == loaded[2] && logits[loaded[2]] == logits[loaded[6]] &&
+                                   f32_bits(scores[loaded[6]]) == score_bits(7);
+                    } else if (name == "tie_inside") {
+                        as_built = ids[0] == loaded[0] && ranks_hold(1, {loaded[9], loaded[1]}) && ids[3] == loaded[15] &&
+                                   ranks_hold(4, {loaded[14], loaded[4], loaded[11]}) && ids[7] == loaded[7] &&
+                                   score_bits(1) == score_bits(2) && score_bits(4) == score_bits(5) && score_bits(5) == score_bits(6) &&
+                                   sel.scores[0] > sel.scores[1] && sel.scores[2] > sel.scores[3] && sel.scores[3] > sel.scores[4] &&
+                                   sel.scores[6] > sel.scores[7];
+                    } else if (name == "all_tied") {
+                        as_built = ranks_hold(0, std::vector<uint32_t>(loaded.begin(), loaded.begin() + 8));
+                        for (uint32_t i = 1; i < 16; ++i) as_built = as_built && logits[loaded[i]] == logits[loaded[0]];
+                        for (uint32_t t = 1; t < 8; ++t) as_built = as_built && score_bits(t) == score_bits(0);
+                    } else {
+                        // "flat": the noise alone orders the sixteen, and nothing else is near them.
+                        as_built = name == "flat";
+                        for (uint32_t t = 0; t < 8; ++t) as_built = as_built && std::find(loaded.begin(), loaded.end(), ids[t]) != loaded.end();
+                    }
+                    CHECK(as_built, tag.c_str(), at + ": routes " + ids_text(ids, 8));
+
+                    if (name == "skewed" && seed == 777ull) {
+                        // The weights against a softmax in FP64 over the same logits.
+                        double total = 0.0, routed = 0.0;
+                        for (uint32_t e = 0; e < 256; ++e) total += std::exp(static_cast<double>(logit(e)) - static_cast<double>(logit(ids[0])));
+                        for (uint32_t t = 0; t < 8; ++t) routed += std::exp(static_cast<double>(logit(ids[t])) - static_cast<double>(logit(ids[0])));
+                        bool close = std::fabs(static_cast<double>(sel.score_sum) - routed / total) < 1e-6;
+                        for (uint32_t t = 0; t < 8; ++t) {
+                            const double want = std::exp(static_cast<double>(logit(ids[t])) - static_cast<double>(logit(ids[0])));
+                            close = close && std::fabs(static_cast<double>(sel.scores[t]) - want / total) < 1e-6 * want / total &&
+                                    std::fabs(static_cast<double>(sel.weights[t]) - want / routed) < 1e-6 * want / routed;
+                        }
+                        CHECK(close, "scenario_skewed_fp64", "scores or weights are not the softmax of the logits");
+                    }
+                }
+            }
+        }
+        CHECK(checked == (14u + 4u) * 6u, "scenario_order_count", std::to_string(checked) + " scenarios were checked");
+    }
+
+    // A small sublayer for what follows.
+    MoeSublayerShape shape;
+    shape.routed.hidden = 512;
+    shape.routed.inter = 512;
+    shape.shared_inter = 512;
+    const int32_t hidden = shape.routed.hidden;
+    const size_t h = 512;
+    const auto scenarios = fixtures::sublayer_scenarios(loaded, unloaded, 3401ull);
+    const auto experts = fixtures::make_routed_experts(hidden, shape.routed.inter, loaded, 3402ull, 0.03);
+    const auto x = fixtures::make_sublayer_input(hidden, 3403ull);
+    const auto router = fixtures::make_router(hidden, 256, scenarios[2].rows, fixtures::kUnloadedBoost, 3404ull);
+    const fixtures::SharedExpertWeights shared = fixtures::make_shared_expert(hidden, shape.shared_inter, scenarios[2].gate_boost, 3405ull);
+    MoeSublayerShape shape7 = shape;
+    shape7.routed.top_k = 7;
+    fixtures::SublayerReference ref, ref7;
+    const bool refs = fixtures::moe_sublayer_ref(shape, router, shared, experts, x.data(), nullptr, ref) &&
+                      fixtures::moe_sublayer_ref(shape7, router, shared, experts, x.data(), nullptr, ref7);
+    CHECK(refs, "fixture_refs", "reference failed");
+    if (!refs) return;
+
+    // The whole reference routes as select_routes does on the reference's logits.
+    {
+        RouteSelection prod, prod7;
+        std::vector<float> prod_scores(256);
+        CHECK(select_routes(ref.logits_bf16.data(), shape.routed, prod, prod_scores.data(), err) && same_selection(ref.routes, prod) &&
+                  prod_scores == ref.scores && select_routes(ref7.logits_bf16.data(), shape7.routed, prod7, nullptr, err) &&
+                  same_selection(ref7.routes, prod7) && ref7.routes.top_k == 7,
+              "sublayer_ref_routes", "the reference's routes are not select_routes' on its logits");
+    }
+
+    // Replayed routes of another count than the shape's are refused in both directions, before
+    // anything is computed, as set_routes refuses them.
+    {
+        const auto refused = [&](const char *name, const MoeSublayerShape &s, const RouteSelection &replay) {
+            fixtures::SublayerReference out = ref;
+            const bool ok = fixtures::moe_sublayer_ref(s, router, shared, experts, x.data(), &replay, out);
+            CHECK(!ok && out.logits_bf16.empty() && out.out_bf16.empty() && out.routes.top_k == 0, name,
+                  ok ? "a replay of another count was accepted" : "a refused replay left values behind");
+        };
+        refused("replay_eight_into_seven", shape7, ref.routes);
+        refused("replay_seven_into_eight", shape, ref7.routes);
+        RouteSelection none = ref.routes;
+        none.top_k = 0;
+        refused("replay_without_count", shape, none);
+        MoeSublayerRequest req;
+        req.shape = shape7;
+        CHECK(!set_routes(req, ref.routes, err) && err.field == "top_k", "replay_as_set_routes", err.format());
+
+        RouteSelection seven = ref7.routes;
+        std::swap(seven.expert_ids[0], seven.expert_ids[6]);
+        fixtures::SublayerReference out;
+        CHECK(fixtures::moe_sublayer_ref(shape7, router, shared, experts, x.data(), &seven, out) && same_selection(out.routes, seven) &&
+                  out.logits_bf16 == ref7.logits_bf16 && out.routed.terms_bf16.size() == 7 && out.out_bf16 != ref7.out_bf16,
+              "replay_seven_into_seven", "a replay of the shape's own count must be used as given");
+    }
+
+    // The hand case whose output depends on the product being rounded before the add.
+    {
+        const fixtures::CombineHandCase *c = nullptr;
+        const auto cases = fixtures::combine_hand_cases();
+        for (const auto &cand : cases) {
+            if (std::string(cand.label) == "product_rounded_before_add") c = &cand;
+        }
+        CHECK(c != nullptr, "hand_product_rounding", "the case is missing");
+        if (c) {
+            const float sig = bf16_to_f32(f32_to_bf16_rne(static_cast<float>(sigmoid_fp64(c->gate))));
+            const float product = sig * bf16_to_f32(c->shared);
+            const float delayed = bf16_to_f32(c->routed) + product;
+            CHECK(c->gate == 0x3f80u && c->shared == 0x3f83u && c->routed == 0xbf3fu && f32_to_bf16_rne(sig) == c->want_sig_bf16 &&
+                      c->want_sig_bf16 == 0x3f3bu && f32_to_bf16_rne(product) == c->want_gated && c->want_gated == 0x3f3fu &&
+                      c->want_out == 0x0000u && f32_bits(bf16_to_f32(c->routed) + bf16_to_f32(c->want_gated)) == 0u &&
+                      f32_to_bf16_rne(delayed) != c->want_out && delayed > 0.001f,
+                  "hand_product_rounding", "the rounded product must cancel the routed value, the unrounded one must not");
+        }
+    }
+
+    // Two runs made on the host: one with every trace, one without.
+    const uint32_t trace_all = kMoeTraceF32 | kMoeTraceTerms | kMoeTraceGated;
+    const auto blank = [&](const MoeSublayerShape &s, uint32_t trace) {
+        fixtures::SublayerImage img;
+        img.shape = s;
+        CHECK(moe_sublayer_layout(s, trace, img.layout, err), "compare_layout", err.format());
+        img.scratch.assign(img.layout.total_bytes, 0xEE);
+        img.out.assign(static_cast<size_t>(s.routed.hidden), 0xEEEEu);
+        return img;
+    };
+    const fixtures::SublayerImage run = fixtures::reference_image(blank(shape, trace_all), ref);
+    fixtures::SublayerImage plain = blank(shape, kMoeTraceNone);
+    for (const fixtures::Region &rg : fixtures::sublayer_regions(plain.layout, plain.shape)) {
+        for (const fixtures::Region &from : fixtures::sublayer_regions(run.layout, run.shape)) {
+            if (from.name == rg.name) memcpy(plain.scratch.data() + rg.offset, run.scratch.data() + from.offset, rg.stride * rg.vectors);
+        }
+    }
+    plain.out = run.out;
+    const RoutedScratchLayout &r = run.layout.routed_layout;
+    std::string where;
+    const auto differs = [&](const fixtures::SublayerImage &want, const fixtures::SublayerImage &got,
+                             const std::vector<std::string> &skip, const std::vector<std::string> &only) {
+        where = "no difference";
+        return first_image_difference(want, got, skip, only, where);
+    };
+    CHECK(!differs(run, run, {}, {}) && !differs(plain, plain, {}, {}) && !differs(run, plain, {}, fixtures::kBf16Stages) &&
+              !differs(plain, run, {}, fixtures::kBf16Stages),
+          "compare_same", where);
+
+    // Names. A name no region has is refused in `only`, where it would select nothing, and in
+    // `skip`. A region `only` names must be in both layouts.
+    CHECK(differs(run, run, {}, {"gated_b16"}) && contains(where, "\"gated_b16\" is not a region"), "compare_unknown_only", where);
+    CHECK(differs(run, run, {"outt"}, {}) && contains(where, "\"outt\" is not a region"), "compare_unknown_skip", where);
+    CHECK(differs(run, plain, {}, {"logits_bf16", "gated_bf16"}) && contains(where, "gated_bf16") && contains(where, "of the actual run"),
+          "compare_only_missing_actual", where);
+    CHECK(differs(plain, run, {}, {"gated_bf16"}) && contains(where, "gated_bf16") && contains(where, "of the expected run"),
+          "compare_only_missing_expected", where);
+    CHECK(differs(plain, plain, {}, {"sig_f32"}) && contains(where, "of the expected or the actual run"), "compare_only_missing_both",
+          where);
+    CHECK(differs(run, plain, {}, {}) && contains(where, "different layouts") && contains(where, "logits_f32") &&
+              contains(where, "expected run only"),
+          "compare_traced_against_plain", where);
+    CHECK(differs(plain, run, {}, {}) && contains(where, "different layouts") && contains(where, "actual run only"),
+          "compare_plain_against_traced", where);
+    {
+        // `only` compares what it names and nothing else.
+        fixtures::SublayerImage bad = plain;
+        bad.scratch[bad.layout.shared_mid_bf16 + 7 * 2] ^= 0x04u;
+        CHECK(!differs(run, bad, {}, {"logits_bf16", "out"}) && differs(run, bad, {}, fixtures::kBf16Stages) &&
+                  starts_with(where, "shared_mid_bf16 element 7:"),
+              "compare_only_selects", where);
+        CHECK(!differs(run, bad, {"shared_mid_bf16"}, fixtures::kBf16Stages), "compare_skip_and_only", where);
+        bad = plain;
+        bad.out[h - 1] ^= 0x0100u;
+        CHECK(differs(run, bad, {}, {"out"}) && starts_with(where, "out element 511:") && !differs(run, bad, {"out"}, fixtures::kBf16Stages),
+              "compare_only_out", where);
+    }
+
+    // Images that are not whole. Each is refused before a value is read: the sanitizer build
+    // would report a read past a short output or a short scratch.
+    {
+        fixtures::SublayerImage bad = run;
+        bad.out.pop_back();
+        CHECK(differs(run, bad, {}, {}) && contains(where, "the actual run has an output of 511 words"), "compare_short_output", where);
+        CHECK(differs(bad, run, {}, {"out"}) && contains(where, "the expected run has an output of 511 words"), "compare_short_expected_output",
+              where);
+        bad = run;
+        bad.out.push_back(0);
+        CHECK(differs(run, bad, {}, {"logits_bf16"}) && contains(where, "513 words"), "compare_long_output", where);
+        bad = run;
+        bad.scratch.resize(bad.scratch.size() - 16);
+        CHECK(differs(run, bad, {}, {}) && contains(where, "the actual run holds"), "compare_short_scratch", where);
+        bad.layout.total_bytes -= 16;
+        CHECK(differs(run, bad, {}, {"logits_bf16"}) && contains(where, "runs past"), "compare_region_past_end", where);
+
+        // A region moved back into its neighbour: the sizes still add up to the scratch, and
+        // with the same layout on both sides every value agrees.
+        fixtures::SublayerImage moved = run;
+        moved.layout.shared_mid_bf16 -= 16;
+        CHECK(differs(moved, moved, {}, {}) && contains(where, "region shared_mid_bf16 of the expected run") &&
+                  contains(where, "inside region shared_gate_up_bf16"),
+              "compare_overlapping_regions", where);
+        CHECK(differs(run, moved, {}, {"logits_bf16"}) && contains(where, "of the actual run"), "compare_overlap_actual", where);
+        moved = run;
+        moved.layout.shared_down_bf16 += 16;
+        CHECK(differs(moved, moved, {}, {}) && contains(where, "are in no region, before shared_down_bf16"), "compare_gap", where);
+        // A shape that is not the layout's.
+        moved = run;
+        moved.shape.routed.top_k = 7;
+        CHECK(differs(moved, moved, {}, {}) && contains(where, "of the expected run"), "compare_shape_not_layout", where);
+    }
+
+    // Images of two shapes, each whole. Without `only` they are refused. With it, a region that
+    // holds other vectors in the two is refused as that, not as missing.
+    {
+        MoeSublayerShape wide = shape;
+        wide.shared_inter = 1024;
+        const fixtures::SublayerImage other = blank(wide, trace_all);
+        CHECK(differs(run, other, {}, {}) && where == "runs have different shapes", "compare_shapes", where);
+        CHECK(differs(run, other, {}, {"shared_mid_bf16"}) &&
+                  contains(where, "region shared_mid_bf16 is 1 vectors of 1024 bytes in 2-byte values in the expected run and 1 vectors of 2048"),
+              "compare_stride", where);
+        CHECK(differs(run, other, {}, {"logits_bf16"}) && starts_with(where, "logits_bf16 element 0:"), "compare_shapes_by_name", where);
+        const fixtures::SublayerImage seven = blank(shape7, trace_all);
+        CHECK(differs(run, seven, {}, {"routed_mid_bf16"}) && contains(where, "8 vectors") && contains(where, "7 vectors"),
+              "compare_vector_count", where);
+    }
+
+    // The order of the report is the regions', not the dispatches': a stage's FP32 trace of the
+    // last rank comes before its BF16 words of the first, and the routed stages before the
+    // shared expert's.
+    {
+        fixtures::SublayerImage bad = run;
+        bad.scratch[run.layout.routed + r.gate_up_bf16 + 5 * 2] ^= 0x01u;
+        bad.scratch[run.layout.routed + r.gate_up_f32 + 7 * r.gate_up_f32_stride + 3 * 4] ^= 0x01u;
+        CHECK(differs(run, bad, {}, {}) && starts_with(where, "routed_gate_up_f32 rank 7 element 3:"), "compare_order_ranks", where);
+        CHECK(differs(run, bad, {"routed_gate_up_f32"}, {}) && starts_with(where, "routed_gate_up_bf16 rank 0 element 5:"),
+              "compare_order_ranks_skipped", where);
+        bad = run;
+        bad.scratch[run.layout.shared_gate_up_bf16] ^= 0x01u;
+        bad.scratch[run.layout.routed_sum_bf16 + 9 * 2] ^= 0x01u;
+        CHECK(differs(run, bad, {}, {}) && starts_with(where, "routed_sum_bf16 element 9:"), "compare_order_stages", where);
+    }
+
+    // ---- Phase 2.6.1: the exp stages and the sigmoid anchor ----
+
+    // Gates at a rounding boundary of the sigmoid that do not come out of moe_combine_ref: the
+    // table says where the boundary is, FP64 says the exact sigmoid is there, and the host's own
+    // then has a value on the other side within the exp bound.
+    {
+        const auto fixed = fixtures::fixed_boundary_gates();
+        CHECK(fixed.size() == 4, "fixed_boundary_gates", "four gates");
+        for (const fixtures::FixedBoundaryGate &f : fixed) {
+            char gate_text[32];
+            snprintf(gate_text, sizeof gate_text, "gate 0x%04x", f.gate);
+            const double step = std::ldexp(1.0, static_cast<int>((f.boundary_bits >> 23) & 0xffu) - 127 - 23);
+            const double exact = sigmoid_fp64(f.gate);
+            const double off = (exact - static_cast<double>(f32_from_bits(f.boundary_bits))) / step;
+            CHECK(bf16_is_finite(f.gate) && (f.boundary_bits & 0xffffu) == 0x8000u && std::fabs(off) < 1.25, "fixed_boundary_fp64",
+                  std::string(gate_text) + ": the exact sigmoid is " + std::to_string(off) + " FP32 steps from the boundary");
+            const fixtures::BoundaryGate near = fixtures::boundary_gate_at(f.gate, kExpMaxUlp);
+            const uint16_t below = static_cast<uint16_t>(f.boundary_bits >> 16), above = static_cast<uint16_t>(below + 1u);
+            const uint16_t sig_word = f32_to_bf16_rne(near.sig), across_word = f32_to_bf16_rne(near.across);
+            CHECK(near.found && near.gate == f.gate && ulp_diff_f32(near.across, near.sig) <= kExpMaxUlp &&
+                      ((sig_word == below && across_word == above) || (sig_word == above && across_word == below)) &&
+                      std::fabs(static_cast<double>(near.sig) - exact) < static_cast<double>(kExpMaxUlp) * step,
+                  "fixed_boundary_host", std::string(gate_text) + ": the host's sigmoid has no value across the boundary within the bound");
+            if (!near.found) continue;
+            // The anchor at that value moves the gated value to the other word. With a shared
+            // value of 1.0 and a routed one of +0.0, both outputs are the rounded sigmoid.
+            const uint16_t one = 0x3f80u, zero = 0x0000u;
+            uint16_t out_host = 0xffffu, gated_host = 0xffffu, out_across = 0xffffu, gated_across = 0xffffu;
+            moe_combine_ref(f.gate, &one, &zero, 1, &out_host, &gated_host, nullptr);
+            moe_combine_ref(f.gate, &one, &zero, 1, &out_across, &gated_across, nullptr, &near.across);
+            CHECK(gated_host == sig_word && out_host == sig_word && gated_across == across_word && out_across == across_word,
+                  "fixed_boundary_anchor", std::string(gate_text) + ": the anchor does not carry the other word through the combine");
+        }
+        // The gate the search finds is at a boundary by the same measure, and no later than the
+        // first fixed gate that the host puts within the bound.
+        const fixtures::BoundaryGate found = fixtures::find_boundary_gate(kExpMaxUlp);
+        CHECK(found.found, "found_boundary_fp64", "no gate found");
+        if (found.found) {
+            const uint32_t bits = f32_bits(found.sig);
+            const double step = std::ldexp(1.0, static_cast<int>((bits >> 23) & 0xffu) - 127 - 23);
+            double nearest = 1e30;
+            for (const uint32_t word : {(bits >> 16) - 1u, bits >> 16, (bits >> 16) + 1u}) {
+                const double boundary = static_cast<double>(f32_from_bits((word << 16) | 0x8000u));
+                nearest = std::min(nearest, std::fabs(sigmoid_fp64(found.gate) - boundary) / step);
+            }
+            const fixtures::BoundaryGate again = fixtures::boundary_gate_at(found.gate, kExpMaxUlp);
+            CHECK(nearest < static_cast<double>(kExpMaxUlp) + 1.5 && found.gate <= 0x3c00u && again.found &&
+                      f32_bits(again.sig) == bits && f32_bits(again.across) == f32_bits(found.across),
+                  "found_boundary_fp64", "the gate found is " + std::to_string(nearest) + " FP32 steps from a boundary in FP64");
+        }
+        CHECK(!fixtures::boundary_gate_at(0x7f80u, kExpMaxUlp).found && !fixtures::boundary_gate_at(0x3c00u, 0).found,
+              "boundary_gate_at_none", "a nonfinite gate or no step to take");
+    }
+
+    // The gates whose sigmoid a device may flush: exactly the three the fixture names have a
+    // subnormal sigmoid on the host. Anchored at the zero a flush leaves, the combine gives signed
+    // zeros and the routed value; the host's own subnormal rounds to a nonzero BF16 word.
+    const uint16_t flush_gate = 0xc2b0u;
+    {
+        const std::vector<uint16_t> flush = fixtures::flush_sensitive_gates();
+        CHECK(flush == std::vector<uint16_t>({0xc2afu, 0xc2b0u, 0xc2b1u}) && bf16_to_f32(flush[0]) == -87.5f &&
+                  bf16_to_f32(flush[1]) == -88.0f && bf16_to_f32(flush[2]) == -88.5f,
+              "flush_gates", "the gates are -87.5, -88 and -88.5");
+        const uint16_t one = 0x3f80u, big = 0x7e80u, big_negative = 0xfe80u, routed = 0x4040u;
+        std::vector<uint16_t> subnormal;
+        for (uint32_t b = 0; b < 65536u; ++b) {
+            if (!bf16_is_finite(static_cast<uint16_t>(b))) continue;
+            float sig = -1.0f;
+            moe_combine_ref(static_cast<uint16_t>(b), &one, nullptr, 1, nullptr, nullptr, &sig);
+            if ((f32_bits(sig) & 0x7f800000u) == 0u && f32_bits(sig) != 0u) subnormal.push_back(static_cast<uint16_t>(b));
+        }
+        CHECK(subnormal == flush, "flush_gates_are_all", std::to_string(subnormal.size()) + " gates have a subnormal sigmoid on the host");
+        for (const uint16_t gate : flush) {
+            char gate_text[32];
+            snprintf(gate_text, sizeof gate_text, "gate 0x%04x", gate);
+            float sig = -1.0f;
+            const float flushed = 0.0f;
+            uint16_t out_host = 0xffffu, gated_host = 0xffffu, out_dev = 0xffffu, gated_dev = 0xffffu, gated_dev_negative = 0xffffu;
+            moe_combine_ref(gate, &big, &routed, 1, &out_host, &gated_host, &sig);
+            moe_combine_ref(gate, &big, &routed, 1, &out_dev, &gated_dev, nullptr, &flushed);
+            moe_combine_ref(gate, &big_negative, nullptr, 1, nullptr, &gated_dev_negative, nullptr, &flushed);
+            const double exact = sigmoid_fp64(gate);
+            CHECK(exact > 0.0 && exact < std::ldexp(1.0, -126) && std::fabs(static_cast<double>(sig) - exact) < std::ldexp(1.0, -148),
+                  "flush_gate_fp64", std::string(gate_text) + ": the sigmoid is not an FP32 subnormal in FP64");
+            CHECK(ulp_diff_f32_flushed(flushed, sig) == 0u && ulp_diff_f32(flushed, sig) != 0u && f32_to_bf16_rne(sig) != 0x0000u &&
+                      (f32_to_bf16_rne(sig) & 0x7f80u) == 0u,
+                  "flush_gate_distance", std::string(gate_text) + ": a flushed sigmoid is no distance, and the host's rounds to a nonzero word");
+            CHECK(gated_dev == 0x0000u && gated_dev_negative == 0x8000u && out_dev == routed && gated_host != 0x0000u &&
+                      bf16_to_f32(gated_host) > 0.25f && out_host != out_dev,
+                  "flush_gate_combine", std::string(gate_text) + ": the flush must reach the gated value and the output");
+            CHECK(!fixtures::boundary_gate_at(gate, kExpMaxUlp).found, "flush_gate_no_boundary",
+                  std::string(gate_text) + " was taken for a rounding boundary");
+        }
+        float before = -1.0f, after = -1.0f;
+        moe_combine_ref(0xc2aeu, &one, nullptr, 1, nullptr, nullptr, &before);
+        moe_combine_ref(0xc2b2u, &one, nullptr, 1, nullptr, nullptr, &after);
+        CHECK((f32_bits(before) & 0x7f800000u) != 0u && before < 2e-38f && f32_bits(after) == 0u, "flush_gate_neighbours",
+              "-87 must give a normal sigmoid and -89 exactly zero");
+    }
+
+    // A sublayer at a flush-sensitive gate: the host's own reference, the one anchored at the
+    // zero a device leaves, and that device's run.
+    fixtures::SharedExpertWeights flush_shared = shared;
+    flush_shared.gate_row = fixtures::exact_gate_row(hidden, flush_gate);
+    const float flushed = 0.0f;
+    fixtures::SublayerReference flush_host, flush_anchored;
+    const bool flush_refs = fixtures::moe_sublayer_ref(shape, router, flush_shared, experts, x.data(), nullptr, flush_host) &&
+                            fixtures::moe_sublayer_ref(shape, router, flush_shared, experts, x.data(), nullptr, flush_anchored, &flushed);
+    CHECK(flush_refs && flush_host.gate_bf16 == flush_gate && flush_anchored.gate_bf16 == flush_gate, "flush_refs", "reference failed");
+    if (!flush_refs) return;
+    const auto device_run = [&](const fixtures::SublayerReference &from, float traced_sig) {
+        fixtures::SublayerImage img = fixtures::reference_image(blank(shape, trace_all), from);
+        memcpy(img.scratch.data() + img.layout.sig_f32, &traced_sig, 4);
+        img.sig_anchored = false;  // a run, not a reference
+        return img;
+    };
+    const auto put_word = [](fixtures::SublayerImage &img, uint64_t offset, uint32_t bits) { memcpy(img.scratch.data() + offset, &bits, 4); };
+    const fixtures::SublayerImage flush_device = device_run(flush_anchored, flushed);
+    const fixtures::SublayerImage flush_want = fixtures::reference_image(flush_device, flush_anchored);
+    const uint64_t sig_at = run.layout.sig_f32;
+    const uint64_t silu_at = run.layout.routed + r.silu_f32 + 3 * r.inter_f32_stride + 5 * 4;
+    const uint64_t shared_silu_at = run.layout.shared_silu_f32 + 100 * 4;
+
+    // The anchor is recorded, and a comparison that would take the anchored values without the
+    // sigmoid is refused: a device that carries a wrong sigmoid through its combine matches them.
+    {
+        CHECK(flush_anchored.sig_anchored && !flush_host.sig_anchored && !ref.sig_anchored && flush_want.sig_anchored &&
+                  !fixtures::reference_image(flush_device, flush_host).sig_anchored && !run.sig_anchored,
+              "anchor_recorded", "the reference and its image must say that they are anchored");
+        fixtures::ExpStageDistance dist;
+        CHECK(!first_image_difference(flush_want, flush_device, {}, {}, where = "", &dist) && dist.sig_ulp == 0u && dist.sig_rounds_apart &&
+                  dist.silu_max_ulp == 0u,
+              "anchor_flush_compared", "a flushed sigmoid against its anchored reference: " + where);
+        // Against the host's own sigmoid the same run differs at the gated vector: the anchored
+        // comparison does not hide that the two round apart (sig_rounds_apart above).
+        CHECK(first_image_difference(fixtures::reference_image(flush_device, flush_host), flush_device, {}, {}, where = "", &dist) &&
+                  starts_with(where, "gated_bf16") && dist.sig_rounds_apart,
+              "anchor_flush_unanchored", where);
+
+        const std::vector<std::string> after_sig = {"gated_bf16", "out"};
+        for (const bool by_distance : {true, false}) {
+            fixtures::ExpStageDistance d;
+            fixtures::ExpStageDistance *exp = by_distance ? &d : nullptr;
+            const auto refused = [&](const std::vector<std::string> &skip, const std::vector<std::string> &only) {
+                where = "no difference";
+                return first_image_difference(flush_want, flush_device, skip, only, where, exp) && contains(where, "anchored") &&
+                       contains(where, "sig_f32");
+            };
+            CHECK(refused({"sig_f32"}, {}) && refused({}, after_sig) && refused({}, {"gated_bf16"}) && refused({}, {"out"}) &&
+                      refused({"sig_f32"}, {"sig_f32", "out"}),
+                  "anchor_needs_sig", by_distance ? "by distance: " + where : "bit for bit: " + where);
+        }
+        // What does not follow the anchor can be compared without the sigmoid, and so can
+        // everything when the sigmoid is among it.
+        fixtures::ExpStageDistance d;
+        CHECK(!first_image_difference(flush_want, flush_device, {}, {"logits_bf16", "shared_down_bf16", "routed_sum_bf16"}, where = "", &d) &&
+                  !first_image_difference(flush_want, flush_device, {"sig_f32", "gated_bf16", "out"}, {}, where = "", &d) &&
+                  !first_image_difference(flush_want, flush_device, {}, {"sig_f32", "gated_bf16", "out"}, where = "", &d),
+              "anchor_other_regions", where);
+        // An unanchored reference is the host's alone and may be compared region by region.
+        CHECK(!first_image_difference(run, run, {"sig_f32"}, {}, where = "") && !first_image_difference(run, run, {}, after_sig, where = ""),
+              "anchor_not_needed_unanchored", where);
+
+        // A device with a wrong sigmoid, 0.25, that its combine follows: its gated vector and
+        // output are the anchored reference's, and the sigmoid is the difference.
+        const float wrong = 0.25f;
+        fixtures::SublayerReference wrong_ref;
+        CHECK(fixtures::moe_sublayer_ref(shape, router, shared, experts, x.data(), nullptr, wrong_ref, &wrong), "anchor_wrong_sigmoid",
+              "reference failed");
+        const fixtures::SublayerImage wrong_device = device_run(wrong_ref, wrong);
+        const fixtures::SublayerImage wrong_want = fixtures::reference_image(wrong_device, wrong_ref);
+        CHECK(wrong_ref.gated_bf16 != ref.gated_bf16 && first_image_difference(wrong_want, wrong_device, {}, {}, where = "", &d) &&
+                  starts_with(where, "sig_f32 element 0:") && d.sig_ulp > kExpMaxUlp,
+              "anchor_wrong_sigmoid", where);
+        CHECK(first_image_difference(wrong_want, wrong_device, {"sig_f32"}, {}, where = "", &d) && contains(where, "anchored"),
+              "anchor_wrong_sigmoid_skipped", where);
+
+        // A run without the FP32 trace has no sigmoid to anchor at.
+        CHECK(std::isnan(fixtures::traced_sig_f32(plain)) && f32_bits(fixtures::traced_sig_f32(flush_device)) == 0u &&
+                  f32_bits(fixtures::traced_sig_f32(run)) == f32_bits(ref.sig_f32),
+              "traced_sig_untraced", "the traced sigmoid of a traced run, NaN without the trace");
+        fixtures::SublayerImage cut = run;
+        cut.scratch.resize(sig_at + 3);
+        CHECK(std::isnan(fixtures::traced_sig_f32(cut)), "traced_sig_short", "a scratch that ends inside the sigmoid");
+    }
+
+    // The exp stages by distance, between the host's image and a device's. `both` sets a word in
+    // the two, `device` in the device's alone.
+    {
+        const auto compare = [&](const fixtures::SublayerImage &want, const fixtures::SublayerImage &got, fixtures::ExpStageDistance &d) {
+            where = "no difference";
+            return first_image_difference(want, got, {}, {}, where, &d);
+        };
+        struct Words {
+            const char *name;
+            uint64_t offset;
+            uint32_t host, device;
+            bool differs;
+            const char *where;
+        };
+        const char *not_sig = "is not a sigmoid, a finite value in [0, 1]";
+        const char *not_silu = "is not a finite SiLU value";
+        const Words cases[] = {
+            // A sigmoid's range holds whatever the distance: one ULP above 1.0, -0.0 beside a
+            // flushed +0.0, and nonfinite words, also where the host's word is the same.
+            {"sig_one", sig_at, 0x3f800000u, 0x3f800000u, false, ""},
+            {"sig_zero", sig_at, 0x00000000u, 0x00000000u, false, ""},
+            {"sig_one_ulp_below_one", sig_at, 0x3f800000u, 0x3f7fffffu, false, ""},
+            {"sig_above_one", sig_at, 0x3f800000u, 0x3f800001u, true, not_sig},
+            {"sig_negative_zero", sig_at, 0x00000000u, 0x80000000u, true, not_sig},
+            {"sig_negative_subnormal", sig_at, 0x00000001u, 0x80000001u, true, not_sig},
+            {"sig_infinity", sig_at, 0x7f7fffffu, 0x7f800000u, true, not_sig},
+            {"sig_nan_both", sig_at, 0x7fc00000u, 0x7fc00000u, true, not_sig},
+            {"sig_two_both", sig_at, 0x40000000u, 0x40000000u, true, not_sig},
+            // A SiLU value is finite.
+            {"silu_largest", silu_at, 0x7f7fffffu, 0x7f7ffffeu, false, ""},
+            {"silu_negative", silu_at, 0xbe8e9a00u, 0xbe8e9a01u, false, ""},
+            {"silu_infinity", silu_at, 0x7f7fffffu, 0x7f800000u, true, not_silu},
+            {"silu_infinity_both", silu_at, 0x7f800000u, 0x7f800000u, true, not_silu},
+            {"silu_negative_infinity_both", silu_at, 0xff800000u, 0xff800000u, true, not_silu},
+            {"silu_nan", silu_at, 0x3f000000u, 0x7fc00001u, true, not_silu},
+            {"shared_silu_infinity", shared_silu_at, 0x7f7fffffu, 0x7f800000u, true, not_silu},
+            {"shared_silu_nan_both", shared_silu_at, 0xffc00000u, 0xffc00000u, true, not_silu},
+        };
+        for (const Words &c : cases) {
+            fixtures::SublayerImage want = run, got = run;
+            put_word(want, c.offset, c.host);
+            put_word(got, c.offset, c.device);
+            fixtures::ExpStageDistance d;
+            const bool differs = compare(want, got, d);
+            CHECK(differs == c.differs && (!differs || contains(where, c.where)) && d.sig_ulp <= 1u && d.silu_max_ulp <= 1u,
+                  (std::string("exp_value_") + c.name).c_str(), where);
+        }
+        // Bit for bit, as two runs of one device are compared, equal words stay equal.
+        fixtures::SublayerImage same = run;
+        put_word(same, silu_at, 0x7f800000u);
+        CHECK(!first_image_difference(same, same, {}, {}, where = ""), "exp_value_exact_mode", where);
+
+        // The sigmoid is one value in a region of four words: the distance rule is for it alone,
+        // and the three words after it are compared bit for bit.
+        for (uint32_t pad = 1; pad < 4; ++pad) {
+            fixtures::SublayerImage got = run;
+            uint32_t before = 0;
+            memcpy(&before, got.scratch.data() + sig_at + pad * 4, 4);
+            put_word(got, sig_at + pad * 4, before + 1u);
+            fixtures::ExpStageDistance d;
+            char want_where[96];
+            snprintf(want_where, sizeof want_where, "sig_f32 element %u: expected 0x%08x, actual 0x%08x", pad, before, before + 1u);
+            CHECK(compare(run, got, d) && where == want_where && d.sig_ulp == 0u && !d.sig_rounds_apart, "exp_sig_padding", where);
+        }
+        {
+            // Padding is not a sigmoid: a word no sigmoid has is fine there when both hold it.
+            fixtures::SublayerImage want = run, got = run;
+            put_word(want, sig_at + 8, 0xffffffffu);
+            put_word(got, sig_at + 8, 0xffffffffu);
+            fixtures::ExpStageDistance d;
+            CHECK(!compare(want, got, d), "exp_sig_padding_same", where);
+        }
+
+        // What a comparison observed is that comparison's: an object used again starts clean,
+        // and keeps the bound it was given.
+        fixtures::ExpStageDistance d;
+        CHECK(!compare(flush_want, flush_device, d) && d.sig_rounds_apart && d.sig_ulp == 0u, "exp_distance_first_use", where);
+        fixtures::SublayerImage moved = run;
+        uint32_t sig_bits = 0, silu_bits = 0;
+        memcpy(&sig_bits, run.scratch.data() + sig_at, 4);
+        memcpy(&silu_bits, run.scratch.data() + silu_at, 4);
+        put_word(moved, sig_at, sig_bits + 2u);
+        put_word(moved, silu_at, silu_bits + 1u);
+        const bool same_word = f32_to_bf16_rne(f32_from_bits(sig_bits + 2u)) == f32_to_bf16_rne(f32_from_bits(sig_bits));
+        CHECK((silu_bits & 0x7f800000u) != 0u && (silu_bits & 0x7f800000u) != 0x7f800000u && same_word, "exp_distance_fixture",
+              "the fixture's SiLU value must be normal and its sigmoid away from a boundary");
+        CHECK(!compare(run, moved, d) && d.sig_ulp == 2u && d.silu_max_ulp == 1u && !d.sig_rounds_apart, "exp_distance_second_use",
+              where + ", sig " + std::to_string(d.sig_ulp) + " ULP, SiLU " + std::to_string(d.silu_max_ulp));
+        CHECK(!compare(run, run, d) && d.sig_ulp == 0u && d.silu_max_ulp == 0u && !d.sig_rounds_apart && d.max_ulp == kExpMaxUlp,
+              "exp_distance_third_use", "an identical run after one that differed");
+        d.max_ulp = 1;
+        CHECK(compare(run, moved, d) && starts_with(where, "sig_f32 element 0:") && d.sig_ulp == 2u && d.max_ulp == 1u,
+              "exp_distance_own_bound", where);
+        where = "no difference";
+        CHECK(first_image_difference(run, moved, {}, {"no_such_region"}, where, &d) && d.sig_ulp == 0u && d.silu_max_ulp == 0u &&
+                  !d.sig_rounds_apart && d.max_ulp == 1u,
+              "exp_distance_cleared_on_refusal", where);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -5176,6 +5837,7 @@ int main() {
     test_sweep_targets_and_coverage();
     test_smoke_accounting();
     test_full_walk();
+    test_sublayer_fixtures_and_compare();
 
     if (g_failures == 0) {
         printf("test_host: PASS (all host compute reference and validator tests passed)\n");
