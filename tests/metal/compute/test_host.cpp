@@ -1529,6 +1529,41 @@ std::string ids_text(const uint32_t *ids, uint32_t n) {
     return s;
 }
 
+// torch's sum of the routed scores, written apart from stbl/core/router.h: the scores in rank
+// order, zeros after them up to a power of two P, halved until one is left. Slot i of a row
+// `width` wide is the sum of slots i and i + width of the row twice as wide.
+float rank_tree_sum(const float *v, uint32_t top_k, uint32_t i = 0, uint32_t width = 1) {
+    uint32_t p = 1;
+    while (p < top_k) p *= 2u;
+    if (width == p) return i < top_k ? v[i] : 0.0f;
+    return rank_tree_sum(v, top_k, i, width * 2u) + rank_tree_sum(v, top_k, i + width, width * 2u);
+}
+
+// What a selection's sum and weights must be, from its scores alone: the tree sum, then one
+// IEEE division per route, score / (sum + 1e-20f). Empty when every bit agrees. A weight that
+// is not finite, or negative, is named before it is compared: a NaN compares as nothing.
+std::string route_weights_diff(const stbl::models::qwen4_moe::metal::RouteSelection &sel) {
+    char msg[128];
+    const float sum = rank_tree_sum(sel.scores, sel.top_k);
+    if (f32_bits(sum) != f32_bits(sel.score_sum)) {
+        snprintf(msg, sizeof msg, "score sum 0x%08x, want 0x%08x", f32_bits(sel.score_sum), f32_bits(sum));
+        return msg;
+    }
+    for (uint32_t t = 0; t < sel.top_k; ++t) {
+        const uint32_t got = f32_bits(sel.weights[t]);
+        const uint32_t want = f32_bits(sel.scores[t] / (sum + 1e-20f));
+        if ((got & 0x7f800000u) == 0x7f800000u || (got >> 31) != 0u) {
+            snprintf(msg, sizeof msg, "weight of rank %u is not finite and non-negative: 0x%08x", t, got);
+            return msg;
+        }
+        if (got != want) {
+            snprintf(msg, sizeof msg, "weight of rank %u is 0x%08x, want 0x%08x", t, got, want);
+            return msg;
+        }
+    }
+    return "";
+}
+
 void test_route_selection() {
     using namespace stbl::models::qwen4_moe::metal;
     const RoutedShape shape = kQwen4RoutedShape;
@@ -1537,6 +1572,12 @@ void test_route_selection() {
     RouteSelection sel;
     std::vector<float> scores(E), by_lanes;
     float flat = 0.0f;
+    // The selection has `top_k` routes, and the sum and every weight its scores give.
+    const auto expect_weights = [&](const char *name, uint32_t top_k) {
+        const std::string diff =
+            sel.top_k == top_k ? route_weights_diff(sel) : "the selection has " + std::to_string(sel.top_k) + " routes";
+        CHECK(diff.empty(), name, diff);
+    };
 
     // Equal logits: every exp is 1, every lane sum 8, the sum 256, every score 2^-8.
     std::vector<uint16_t> logits(E, 0x4110u);
@@ -1553,10 +1594,11 @@ void test_route_selection() {
         const auto want = torch_topk_by_recursion(scores.data(), E, 8);
         CHECK(std::equal(want.begin(), want.end(), sel.expert_ids), "route_all_equal_order",
               "got " + ids_text(sel.expert_ids, 8) + ", want " + ids_text(want.data(), 8));
-        // 8 * 2^-8 = 2^-5 exactly, and 2^-8 / 2^-5 = 0.125: BF16 0x3e00.
-        bool eighth = f32_bits(sel.score_sum) == 0x3d000000u;
-        for (uint32_t t = 0; t < 8; ++t) eighth = eighth && f32_to_bf16_rne(sel.weights[t]) == 0x3e00u;
-        CHECK(eighth, "route_all_equal_weights", "eight equal scores must weigh 0.125 each");
+        // 8 * 2^-8 = 2^-5 exactly. Adding 1e-20 leaves 2^-5, and 2^-8 / 2^-5 = 0.125.
+        bool eighth = sel.top_k == 8 && f32_bits(sel.score_sum) == 0x3d000000u;
+        for (uint32_t t = 0; t < 8; ++t) eighth = eighth && f32_bits(sel.weights[t]) == 0x3e000000u;
+        CHECK(eighth, "route_all_equal_weights", "eight equal scores must weigh 0.125 each, in FP32");
+        expect_weights("route_all_equal_weights_from_scores", 8);
     }
 
     // Seven clear winners, then experts 200 and 40 with one logit: 40 is routed, 200 is not.
@@ -1578,6 +1620,7 @@ void test_route_selection() {
         bool ordered = true;
         for (uint32_t i = 0; i < 7; ++i) ordered = ordered && sel.expert_ids[i] == winners[i];
         CHECK(ordered && sel.expert_ids[7] == 40, "route_tie_at_cut_order", ids_text(sel.expert_ids, 8));
+        expect_weights("route_tie_at_cut_weights", 8);
     }
 
     // Adjacent BF16 logits are distinct scores in strict order.
@@ -1591,6 +1634,7 @@ void test_route_selection() {
                      (t == 0 || sel.weights[t] < sel.weights[t - 1]);
         }
         CHECK(strict, "route_adjacent_order", "adjacent logits must stay in order: " + ids_text(sel.expert_ids, 8));
+        expect_weights("route_adjacent_weights", 8);
     }
 
     // One logit 200 above the rest: every other exp underflows to +0.0. The winner weighs 1,
@@ -1604,6 +1648,58 @@ void test_route_selection() {
         std::sort(rest.begin(), rest.end());
         for (uint32_t t = 0; t < 7; ++t) ok = ok && rest[t] == t && f32_bits(sel.weights[t + 1]) == 0u;
         CHECK(ok, "route_dominant_underflow", "ids " + ids_text(sel.expert_ids, 8));
+        expect_weights("route_dominant_weights", 8);
+    }
+
+    // The same row with expert 255 one above the rest. Its exp, e^-199, underflows to +0.0 like
+    // the others', so its score ties with theirs and the lowest experts fill the routes. Taking
+    // the largest logits in place of the largest scores would route 255.
+    logits[255] = 0x3f80u;
+    CHECK(select_routes(logits.data(), shape, sel, scores.data(), err), "route_underflow_tie", err.format());
+    {
+        bool zeros = f32_bits(scores[130]) == 0x3f800000u;
+        for (uint32_t i = 0; i < E; ++i) zeros = zeros && (i == 130 || f32_bits(scores[i]) == 0u);
+        CHECK(zeros, "route_underflow_tie_scores", "every score but the winner's must be +0.0, expert 255's too");
+        const auto want = torch_topk_by_recursion(scores.data(), E, 8);
+        std::vector<uint32_t> rest(sel.expert_ids + 1, sel.expert_ids + 8);
+        std::sort(rest.begin(), rest.end());
+        bool ok = sel.expert_ids[0] == 130 && std::equal(want.begin(), want.end(), sel.expert_ids);
+        for (uint32_t t = 0; t < 7; ++t) ok = ok && rest[t] == t;
+        CHECK(ok, "route_underflow_tie_members",
+              "got " + ids_text(sel.expert_ids, 8) + ", want " + ids_text(want.data(), 8) + ": 130, then experts 0 to 6");
+        bool weights = f32_bits(sel.score_sum) == 0x3f800000u && f32_bits(sel.weights[0]) == 0x3f800000u;
+        for (uint32_t t = 1; t < 8; ++t) weights = weights && f32_bits(sel.scores[t]) == 0u && f32_bits(sel.weights[t]) == 0u;
+        CHECK(weights, "route_underflow_tie_weights", "the winner weighs 1.0 and the tied routes +0.0");
+        expect_weights("route_underflow_tie_weights_from_scores", 8);
+    }
+
+    // One logit 0 and the rest -90. e^-90 = 8.19e-40 is an FP32 subnormal, 584,744 steps of
+    // 2^-149, and 255 of them are far too small to move a sum of 1.0. So the sum is 1.0 exactly
+    // and each loser keeps its exp as its score: a subnormal, not zero. They all tie.
+    std::fill(logits.begin(), logits.end(), f32_to_bf16_rne(-90.0f));
+    logits[77] = 0x0000u;
+    CHECK(select_routes(logits.data(), shape, sel, scores.data(), err), "route_subnormal", err.format());
+    softmax_by_lanes(logits.data(), E, by_lanes, flat);
+    {
+        const uint32_t sub = f32_bits(by_lanes[0]);
+        const float exp64 = static_cast<float>(std::exp(-90.0));
+        CHECK(sub != 0u && (sub & 0xff800000u) == 0u && ulp_diff_f32(by_lanes[0], exp64) <= 2u, "route_subnormal_premise",
+              "exp(-90) must be a positive FP32 subnormal, two steps from FP64's at most");
+        bool bits = f32_bits(scores[77]) == 0x3f800000u;
+        for (uint32_t i = 0; i < E; ++i) bits = bits && (i == 77 || f32_bits(scores[i]) == sub);
+        CHECK(bits && memcmp(scores.data(), by_lanes.data(), E * 4u) == 0, "route_subnormal_scores",
+              "the winner's score must be 1.0 and every other one the subnormal exp(-90), bit for bit");
+        const auto want = torch_topk_by_recursion(scores.data(), E, 8);
+        std::vector<uint32_t> rest(sel.expert_ids + 1, sel.expert_ids + 8);
+        std::sort(rest.begin(), rest.end());
+        bool ok = sel.expert_ids[0] == 77 && std::equal(want.begin(), want.end(), sel.expert_ids);
+        for (uint32_t t = 0; t < 7; ++t) ok = ok && rest[t] == t;
+        CHECK(ok, "route_subnormal_members", "got " + ids_text(sel.expert_ids, 8) + ", want " + ids_text(want.data(), 8));
+        // 1.0 + 1e-20 is 1.0, and a subnormal divided by 1.0 is itself.
+        bool weights = f32_bits(sel.score_sum) == 0x3f800000u && f32_bits(sel.weights[0]) == 0x3f800000u;
+        for (uint32_t t = 1; t < 8; ++t) weights = weights && f32_bits(sel.scores[t]) == sub && f32_bits(sel.weights[t]) == sub;
+        CHECK(weights, "route_subnormal_weights", "the tied routes must carry the subnormal score as their weight");
+        expect_weights("route_subnormal_weights_from_scores", 8);
     }
 
     // The order of the sum. Expert 0 has exp 1; experts 1 to 31, one per lane, have an exp
@@ -1635,6 +1731,55 @@ void test_route_selection() {
               "score sum is not 1 + 3 * 2^-23");
         const float want_w0 = static_cast<float>(1.0 / (1.0 + 3.0 / 8388608.0));
         CHECK(f32_bits(sel.weights[0]) == f32_bits(want_w0), "route_sum_tree_weight", "weight of rank 0");
+        expect_weights("route_sum_tree_weights", 8);
+    }
+
+    // The weight is a division. Scores 6, 2 and six times 1, in sixteenths, add up to 0.875
+    // exactly. 0.375 / 0.875 = 3/7 rounds to 0x3edb6db7. The reciprocal 8/7 rounds up, and
+    // 0.375 times it lands halfway between two values and rounds to the even 0x3edb6db8.
+    {
+        std::vector<float> s(E, 0.0f);
+        const uint32_t at[8] = {9, 201, 33, 34, 70, 100, 150, 255};
+        const float sixteenths[8] = {6.0f, 2.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+        for (uint32_t i = 0; i < 8; ++i) s[at[i]] = sixteenths[i] / 16.0f;
+        CHECK(select_routes_from_scores(s.data(), shape, sel, err), "route_division", err.format());
+        const float reciprocal = 1.0f / 0.875f;
+        CHECK(f32_bits(0.375f * reciprocal) == 0x3edb6db8u, "route_division_premise",
+              "multiplying by the rounded reciprocal must give another value than dividing");
+        bool ok = sel.top_k == 8 && sel.expert_ids[0] == 9 && sel.expert_ids[1] == 201 &&
+                  f32_bits(sel.score_sum) == 0x3f600000u && f32_bits(sel.weights[0]) == 0x3edb6db7u &&
+                  f32_bits(sel.weights[1]) == 0x3e124925u;
+        for (uint32_t t = 2; t < 8; ++t) ok = ok && f32_bits(sel.weights[t]) == 0x3d924925u;
+        CHECK(ok, "route_division_bits", "weights are not 3/7, 1/7 and six times 1/14 as IEEE division rounds them");
+        expect_weights("route_division_weights", 8);
+    }
+
+    // The 1e-20 in the divisor. Scores 1 to 8 times 2^-70 add up to 36 * 2^-70 = 3.05e-20
+    // exactly, the size of the constant: every weight is about 0.75 of score / sum.
+    {
+        std::vector<float> s(E, 0.0f);
+        const float unit = f32_from_bits(0x1c800000u);  // 2^-70
+        for (uint32_t i = 0; i < 8; ++i) s[20 + 11 * i] = unit * static_cast<float>(i + 1);
+        CHECK(select_routes_from_scores(s.data(), shape, sel, err), "route_epsilon", err.format());
+        const uint32_t want_bits[8] = {0x3e2b5c0bu, 0x3e15f08au, 0x3e008508u, 0x3dd6330eu,
+                                       0x3dab5c0bu, 0x3d808508u, 0x3d2b5c0bu, 0x3cab5c0bu};
+        bool ok = sel.top_k == 8 && f32_bits(sel.score_sum) == 0x1f100000u;
+        double wsum = 0.0;
+        for (uint32_t t = 0; t < 8; ++t) {
+            ok = ok && sel.expert_ids[t] == 20 + 11 * (7 - t) && f32_bits(sel.weights[t]) == want_bits[t] &&
+                 f32_bits(sel.weights[t]) != f32_bits(sel.scores[t] / sel.score_sum);
+            wsum += static_cast<double>(sel.weights[t]);
+        }
+        CHECK(ok, "route_epsilon_bits", "weights of tiny scores are not score / (sum + 1e-20f): " + ids_text(sel.expert_ids, 8));
+        CHECK(wsum > 0.75 && wsum < 0.76, "route_epsilon_sum", "the weights must add up to 0.753, not 1: " + std::to_string(wsum));
+        expect_weights("route_epsilon_weights", 8);
+        // Without it, scores that are all zero would weigh 0 / 0.
+        std::fill(s.begin(), s.end(), 0.0f);
+        CHECK(select_routes_from_scores(s.data(), shape, sel, err), "route_zero_scores", err.format());
+        const auto want = torch_topk_by_recursion(s.data(), E, 8);
+        bool zero = sel.top_k == 8 && f32_bits(sel.score_sum) == 0u && std::equal(want.begin(), want.end(), sel.expert_ids);
+        for (uint32_t t = 0; t < 8; ++t) zero = zero && f32_bits(sel.weights[t]) == 0u;
+        CHECK(zero, "route_zero_scores_weights", "zero scores must weigh +0.0 each: " + ids_text(sel.expert_ids, 8));
     }
 
     // Random rows with many equal logits: the routes against the independent formulations.
@@ -1660,6 +1805,19 @@ void test_route_selection() {
             softmax_by_lanes(logits.data(), E, by_lanes, flat);
             if (memcmp(scores.data(), by_lanes.data(), E * 4u) != 0) {
                 fail(tag.c_str(), "scores differ from the lane-by-lane formulation");
+                break;
+            }
+            // A NaN would pass every maximum below unseen, so each score and each weight is
+            // looked at on its own first.
+            bool in_range = true;
+            for (uint32_t i = 0; i < E; ++i) in_range = in_range && scores[i] >= 0.0f && scores[i] <= 1.0f;
+            if (!in_range) {
+                fail(tag.c_str(), "a score is outside [0, 1]");
+                break;
+            }
+            const std::string weights_diff = sel.top_k == 8 ? route_weights_diff(sel) : "the selection does not have 8 routes";
+            if (!weights_diff.empty()) {
+                fail(tag.c_str(), weights_diff);
                 break;
             }
             const auto want = torch_topk_by_recursion(scores.data(), E, 8);
@@ -1704,10 +1862,16 @@ void test_route_selection() {
     CHECK(!select_routes(logits.data(), shape, sel, nullptr, err) && err.field == "logits", "route_reject_inf", err.format());
     logits[9] = 0xffc0u;
     CHECK(!select_routes(logits.data(), shape, sel, nullptr, err) && err.field == "logits", "route_reject_nan", err.format());
+    logits[9] = 0xff80u;
+    CHECK(!select_routes(logits.data(), shape, sel, nullptr, err) && err.field == "logits" && sel.top_k == 0,
+          "route_reject_negative_inf", err.format());
     logits[9] = 0x3f80u;
     CHECK(!router_softmax(logits.data(), 100, scores.data(), err) && err.field == "num_experts", "route_reject_100", err.format());
     CHECK(!router_softmax(logits.data(), 2048, scores.data(), err) && err.field == "num_experts", "route_reject_2048", err.format());
     CHECK(!router_softmax(nullptr, E, scores.data(), err) && err.field == "logits", "route_reject_null", err.format());
+    CHECK(!router_softmax(logits.data(), E, nullptr, err) && err.field == "logits", "route_reject_null_scores", err.format());
+    CHECK(!select_routes(nullptr, shape, sel, scores.data(), err) && err.field == "logits" && sel.top_k == 0,
+          "route_reject_null_logits", err.format());
     RoutedShape bad = shape;
     bad.top_k = 0;
     CHECK(!select_routes(logits.data(), bad, sel, nullptr, err) && err.field == "top_k", "route_reject_top_k_0", err.format());
@@ -1716,7 +1880,34 @@ void test_route_selection() {
     std::vector<float> nan_scores(E, 0.25f);
     nan_scores[3] = f32_from_bits(0x7fc00000u);
     CHECK(!select_routes_from_scores(nan_scores.data(), shape, sel, err) && err.field == "scores", "route_reject_nan_score", err.format());
-    // Other sizes of the same rule.
+    for (uint32_t inf_bits : {0x7f800000u, 0xff800000u}) {
+        std::vector<float> inf_scores(E, 0.25f);
+        inf_scores[E - 1] = f32_from_bits(inf_bits);
+        CHECK(!select_routes_from_scores(inf_scores.data(), shape, sel, err) && err.field == "scores" && sel.top_k == 0,
+              "route_reject_inf_score", err.format());
+    }
+    CHECK(!select_routes_from_scores(nullptr, shape, sel, err) && err.field == "scores" && sel.top_k == 0,
+          "route_reject_null_direct_scores", err.format());
+    {
+        // Finite scores whose sum is not: eight of 3e38.
+        std::vector<float> huge(E, 0.0f);
+        for (uint32_t i = 0; i < 8; ++i) huge[3 * i] = 3.0e38f;
+        CHECK(!select_routes_from_scores(huge.data(), shape, sel, err) && err.field == "scores" && sel.top_k == 0,
+              "route_reject_sum_overflow", err.format());
+    }
+    bad = shape;
+    bad.num_experts = 0;
+    CHECK(!select_routes_from_scores(nan_scores.data(), bad, sel, err) && err.field == "num_experts",
+          "route_reject_no_experts", err.format());
+    bad.num_experts = 1025;
+    CHECK(!select_routes_from_scores(nan_scores.data(), bad, sel, err) && err.field == "num_experts",
+          "route_reject_1025_experts", err.format());
+    bad.num_experts = 4;
+    CHECK(!select_routes_from_scores(nan_scores.data(), bad, sel, err) && err.field == "top_k",
+          "route_reject_top_k_above_experts", err.format());
+    // Other sizes of the same rule: 32 experts, three routes. Expert 31 wins and experts 5 and 6
+    // tie behind it; the 32-slot network hands 6 over before 5. The three scores are added as
+    // (s0 + s2) + (s1 + 0).
     RoutedShape small = shape;
     small.num_experts = 32;
     small.top_k = 3;
@@ -1724,9 +1915,52 @@ void test_route_selection() {
     l32[31] = 0x4000u;
     l32[5] = 0x3f80u;
     l32[6] = 0x3f80u;
-    CHECK(select_routes(l32.data(), small, sel, nullptr, err) && sel.top_k == 3 && sel.expert_ids[0] == 31 &&
-              ((sel.expert_ids[1] == 5 && sel.expert_ids[2] == 6) || (sel.expert_ids[1] == 6 && sel.expert_ids[2] == 5)),
-          "route_small_shape", err.format());
+    std::vector<float> p32(32);
+    CHECK(select_routes(l32.data(), small, sel, p32.data(), err), "route_small_shape", err.format());
+    softmax_by_lanes(l32.data(), 32, by_lanes, flat);
+    CHECK(memcmp(p32.data(), by_lanes.data(), 32 * 4u) == 0, "route_small_shape_scores",
+          "scores of a 32-expert row differ from the lane-by-lane formulation");
+    {
+        const auto want = torch_topk_by_recursion(p32.data(), 32, 3);
+        CHECK(sel.top_k == 3 && sel.expert_ids[0] == 31 && sel.expert_ids[1] == 6 && sel.expert_ids[2] == 5 &&
+                  std::equal(want.begin(), want.end(), sel.expert_ids),
+              "route_small_shape_order", "got " + ids_text(sel.expert_ids, 3) + ", want 31 6 5");
+        // Against FP64: 1, e^-1 twice and e^-4 twenty-nine times.
+        const double sum64 = 1.0 + 2.0 * std::exp(-1.0) + 29.0 * std::exp(-4.0);
+        const float want_scores[3] = {static_cast<float>(1.0 / sum64), static_cast<float>(std::exp(-1.0) / sum64),
+                                      static_cast<float>(std::exp(-1.0) / sum64)};
+        bool ok = f32_bits(sel.scores[1]) == f32_bits(sel.scores[2]);
+        for (uint32_t t = 0; t < 3; ++t) {
+            ok = ok && f32_bits(sel.scores[t]) == f32_bits(p32[sel.expert_ids[t]]) &&
+                 ulp_diff_f32(sel.scores[t], want_scores[t]) <= 8u;
+        }
+        CHECK(ok, "route_small_shape_route_scores", "the routes' scores are not their experts', or are far from FP64");
+        const float sum3 = (sel.scores[0] + sel.scores[2]) + (sel.scores[1] + 0.0f);
+        bool weights = f32_bits(sel.score_sum) == f32_bits(sum3);
+        for (uint32_t t = 0; t < 3; ++t) weights = weights && f32_bits(sel.weights[t]) == f32_bits(sel.scores[t] / (sum3 + 1e-20f));
+        // The entries past top_k stay empty.
+        for (uint32_t t = 3; t < 8; ++t) {
+            weights = weights && sel.expert_ids[t] == 0 && f32_bits(sel.scores[t]) == 0u && f32_bits(sel.weights[t]) == 0u;
+        }
+        CHECK(weights, "route_small_shape_weights", "sum or weights of three routes");
+        expect_weights("route_small_shape_weights_from_scores", 3);
+    }
+    {
+        // The tie above adds the same either way. Scores 1, 1.5 * 2^-24 and 2^-24 do not: in
+        // rank order 1 + 1.5 * 2^-24 rounds up and the last score carries it to 1 + 2^-22. In the
+        // tree 1 + 2^-24 is halfway and stays 1.0, and the sum is 1 + 2^-23.
+        std::vector<float> s(32, 0.0f);
+        s[4] = 1.0f;
+        s[20] = f32_from_bits(0x33c00000u);
+        s[9] = f32_from_bits(0x33800000u);
+        CHECK(select_routes_from_scores(s.data(), small, sel, err), "route_three_tree", err.format());
+        const float rank_order = (sel.scores[0] + sel.scores[1]) + sel.scores[2];
+        CHECK(f32_bits(rank_order) == 0x3f800002u, "route_three_tree_premise", "premise: rank order gives 1 + 2^-22");
+        CHECK(sel.top_k == 3 && sel.expert_ids[0] == 4 && sel.expert_ids[1] == 20 && sel.expert_ids[2] == 9 &&
+                  f32_bits(sel.score_sum) == 0x3f800001u,
+              "route_three_tree_bits", "three routes are not added as (s0 + s2) + (s1 + 0): " + ids_text(sel.expert_ids, 3));
+        expect_weights("route_three_tree_weights", 3);
+    }
 }
 
 void test_combine_ref_and_view() {
