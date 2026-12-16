@@ -1977,22 +1977,169 @@ void test_combine_ref_and_view() {
         moe_combine_ref(c.gate, &c.shared, nullptr, 1, nullptr, &gated_only, nullptr);
         CHECK(gated_only == c.want_gated, c.label, "gated without a routed input differs");
     }
-    // The sigmoid over every finite BF16 gate against FP64.
-    uint32_t max_ulp = 0;
-    uint32_t outside = 0;
-    for (uint32_t b = 0; b < 65536u; ++b) {
-        const uint16_t s = static_cast<uint16_t>(b);
-        if (!bf16_is_finite(s)) continue;
-        const uint16_t one = 0x3f80u;
-        float sig = -7.0f;
-        moe_combine_ref(s, &one, nullptr, 1, nullptr, nullptr, &sig);
-        if (!(sig >= 0.0f && sig <= 1.0f)) ++outside;
-        const float want = static_cast<float>(sigmoid_fp64(s));
-        if ((f32_bits(want) & 0x7f800000u) == 0u || (f32_bits(sig) & 0x7f800000u) == 0u) continue;
-        max_ulp = std::max(max_ulp, ulp_diff_f32(sig, want));
+
+    // Several elements in one call. Each has a rounding of its own to get right, so a product
+    // rounded late, an add rounded the wrong way or an element computed from another's values
+    // shows. Each row: shared, routed, the gated value and the output wanted.
+    {
+        struct Element {
+            uint16_t shared, routed, want_gated, want_out;
+        };
+        // `want_sig_bf16` is the host's own sigmoid of `gate`, which an anchor does not change.
+        const auto expect_elements = [&](const char *name, uint16_t gate, const float *anchor, uint16_t want_sig_bf16,
+                                         const std::vector<Element> &want) {
+            const size_t n = want.size();
+            const int32_t dim = static_cast<int32_t>(n);
+            std::vector<uint16_t> shared(n), routed(n);
+            for (size_t d = 0; d < n; ++d) {
+                shared[d] = want[d].shared;
+                routed[d] = want[d].routed;
+            }
+            std::vector<uint16_t> out(n + 1, 0xeeeeu), gated(n + 1, 0xeeeeu), gated_only(n + 1, 0xeeeeu), no_out(n + 1, 0xeeeeu);
+            float sig = -7.0f;
+            moe_combine_ref(gate, shared.data(), routed.data(), dim, out.data(), gated.data(), &sig, anchor);
+            // Without a routed input there is no output, even with a place for one.
+            moe_combine_ref(gate, shared.data(), nullptr, dim, no_out.data(), gated_only.data(), nullptr, anchor);
+            // And every output may be left out.
+            moe_combine_ref(gate, shared.data(), routed.data(), dim, nullptr, nullptr, nullptr, anchor);
+            CHECK(f32_to_bf16_rne(sig) == want_sig_bf16, name, "the sigmoid reported is not the host's own");
+            for (size_t d = 0; d < n; ++d) {
+                char msg[160];
+                snprintf(msg, sizeof msg, "element %u (shared 0x%04x, routed 0x%04x): gated 0x%04x out 0x%04x, want 0x%04x 0x%04x",
+                         static_cast<unsigned>(d), want[d].shared, want[d].routed, gated[d], out[d], want[d].want_gated,
+                         want[d].want_out);
+                CHECK(gated[d] == want[d].want_gated && out[d] == want[d].want_out, name, msg);
+                CHECK(gated_only[d] == want[d].want_gated, name, "gated without a routed input differs");
+            }
+            bool kept = out[n] == 0xeeeeu && gated[n] == 0xeeeeu && gated_only[n] == 0xeeeeu;
+            for (uint16_t word : no_out) kept = kept && word == 0xeeeeu;
+            CHECK(kept, name, "a word past dim was written, or an output without a routed input");
+        };
+        // s = 0: the sigmoid is 0.5, every product in the normal range is exact, and the
+        // roundings are the add's and the subnormal products'.
+        expect_elements("combine_elements_half", 0x0000u, nullptr, 0x3f00u,
+                        {
+                            {0x3f83u, 0xbf3fu, 0x3f03u, 0xbe70u},  // 0.51171875 - 0.74609375, exact
+                            {0x3c00u, 0x3f80u, 0x3b80u, 0x3f80u},  // 1 + 2^-8 is halfway: to the even 0x3f80
+                            {0x3c00u, 0x3f81u, 0x3b80u, 0x3f82u},  // halfway above an odd word: up to 0x3f82
+                            {0xbc00u, 0xbf80u, 0xbb80u, 0xbf80u},  // the same two below zero
+                            {0xbc00u, 0xbf81u, 0xbb80u, 0xbf82u},
+                            {0x0080u, 0x0000u, 0x0040u, 0x0040u},  // 2^-127: a subnormal product, exact
+                            {0x0001u, 0x0000u, 0x0000u, 0x0000u},  // half a step of 2^-133: to the even zero
+                            {0x0003u, 0x0000u, 0x0002u, 0x0002u},  // 1.5 steps: to the even 2
+                            {0x8003u, 0x8000u, 0x8002u, 0x8002u},  // and below zero
+                        });
+        // s = 1: the sigmoid 0.7310586 rounds to 0x3f3b = 0.73046875 before anything is
+        // multiplied. In the first row the gated value 0.74758911 rounds to 0x3f3f, the routed
+        // value is its negative, and the output is +0.0. Adding the product before its rounding
+        // would leave 0.00149536.
+        CHECK(f32_to_bf16_rne(bf16_to_f32(0xbf3fu) + bf16_to_f32(0x3f3bu) * bf16_to_f32(0x3f83u)) == 0x3ac4u,
+              "combine_elements_one_premise", "premise: the unrounded product must leave a residual of 0x3ac4");
+        expect_elements("combine_elements_one", 0x3f80u, nullptr, 0x3f3bu,
+                        {
+                            {0x3f83u, 0xbf3fu, 0x3f3fu, 0x0000u},
+                            {0x3f83u, 0x4040u, 0x3f3fu, 0x4070u},
+                            {0x3c00u, 0x3f80u, 0x3bbbu, 0x3f81u},  // 1.0057068: above halfway, up
+                            {0xbc00u, 0xbf80u, 0xbbbbu, 0xbf81u},
+                            {0x0080u, 0x0000u, 0x005eu, 0x005eu},  // 93.5 steps of 2^-133: to the even 94
+                            {0x3f81u, 0x0000u, 0x3f3cu, 0x3f3cu},  // 0.73617554: below halfway, down
+                        });
+        // Halfway products in the normal range need a sigmoid with more than one bit. The anchor
+        // gives 0.75: times 1.0078125 it is 387/512, halfway and up to the even 0x3f42; times
+        // 1.0234375 it is 393/512, halfway and down to the even 0x3f44.
+        const float three_quarters = 0.75f;
+        expect_elements("combine_elements_anchor", 0x0000u, &three_quarters, 0x3f00u,
+                        {
+                            {0x3f81u, 0x0000u, 0x3f42u, 0x3f42u},
+                            {0x3f83u, 0xbf3fu, 0x3f44u, 0x3ca0u},  // 0.765625 - 0.74609375
+                            {0x0080u, 0x0000u, 0x0060u, 0x0060u},  // 96 steps
+                            {0x0001u, 0x0000u, 0x0001u, 0x0001u},  // 0.75 of a step: up
+                            {0x0003u, 0x0000u, 0x0002u, 0x0002u},  // 2.25 steps: down
+                        });
     }
-    CHECK(outside == 0, "combine_sigmoid_range", std::to_string(outside) + " sigmoids outside [0, 1]");
-    CHECK(max_ulp <= 2u, "combine_sigmoid_fp64", "host sigmoid is " + std::to_string(max_ulp) + " ULP from FP64");
+
+    // The sigmoid over every finite BF16 gate against FP64, with the product and the add that
+    // follow it. Where FP64's sigmoid is a normal FP32 value the reference's must be one too: a
+    // reference that returned zero everywhere would otherwise never be compared.
+    {
+        const uint32_t exponent = 0x7f800000u;
+        const uint16_t shared[3] = {0x3f83u, 0xc0a0u, 0x3c00u};
+        const uint16_t routed[3] = {0xbf3fu, 0x4040u, 0x3f81u};
+        uint32_t max_ulp = 0, outside = 0, normal = 0, not_normal = 0, subnormal = 0, zero = 0, underflow_wrong = 0;
+        uint32_t chain_wrong = 0;
+        for (uint32_t b = 0; b < 65536u; ++b) {
+            const uint16_t s = static_cast<uint16_t>(b);
+            if (!bf16_is_finite(s)) continue;
+            uint16_t out[3] = {0xeeeeu, 0xeeeeu, 0xeeeeu}, gated[3] = {0xeeeeu, 0xeeeeu, 0xeeeeu};
+            float sig = -7.0f;
+            moe_combine_ref(s, shared, routed, 3, out, gated, &sig);
+            if (!(sig >= 0.0f && sig <= 1.0f)) ++outside;
+            // Each value from the rounded one before it: the sigmoid, the product, the add.
+            const float sig_b = bf16_to_f32(f32_to_bf16_rne(sig));
+            for (int d = 0; d < 3; ++d) {
+                const uint16_t want_gated = f32_to_bf16_rne(sig_b * bf16_to_f32(shared[d]));
+                const uint16_t want_out = f32_to_bf16_rne(bf16_to_f32(routed[d]) + bf16_to_f32(want_gated));
+                if (gated[d] != want_gated || out[d] != want_out) ++chain_wrong;
+            }
+            const float want = static_cast<float>(sigmoid_fp64(s));
+            if ((f32_bits(want) & exponent) != 0u) {
+                ++normal;
+                if ((f32_bits(sig) & exponent) == 0u) ++not_normal;
+                max_ulp = std::max(max_ulp, ulp_diff_f32(sig, want));
+                continue;
+            }
+            // FP64's sigmoid is below FP32's normal range: every gate from -87.5 down. For -87.5,
+            // -88.0 and -88.5 the reference's 1 + exp(-s) is still finite and its sigmoid an FP32
+            // subnormal. From -89.0 down exp(-s) overflows, and 1 / inf is +0.0.
+            if (s == 0xc2afu || s == 0xc2b0u || s == 0xc2b1u) {
+                const bool is_subnormal = f32_bits(sig) != 0u && (f32_bits(sig) & 0xff800000u) == 0u;
+                if (is_subnormal && ulp_diff_f32(sig, want) <= 2u) {
+                    ++subnormal;
+                } else {
+                    ++underflow_wrong;
+                }
+            } else if (f32_bits(sig) == 0u) {
+                ++zero;
+            } else {
+                ++underflow_wrong;
+            }
+        }
+        CHECK(outside == 0, "combine_sigmoid_range", std::to_string(outside) + " sigmoids outside [0, 1]");
+        CHECK(not_normal == 0 && max_ulp <= 2u, "combine_sigmoid_fp64",
+              "host sigmoid is " + std::to_string(max_ulp) + " ULP from FP64, and zero or subnormal for " +
+                  std::to_string(not_normal) + " gates where FP64's is normal");
+        CHECK(normal == 49711u, "combine_sigmoid_compared",
+              std::to_string(normal) + " gates were compared with FP64, not the 49,711 above -87.5");
+        CHECK(subnormal == 3u && zero == 15566u && underflow_wrong == 0, "combine_sigmoid_underflow",
+              std::to_string(subnormal) + " subnormal and " + std::to_string(zero) + " zero sigmoids, " +
+                  std::to_string(underflow_wrong) + " wrong, of the 3 + 15,566 gates from -87.5 down");
+        CHECK(chain_wrong == 0, "combine_sigmoid_chain",
+              std::to_string(chain_wrong) + " elements are not the rounded sigmoid times shared, rounded, plus routed");
+    }
+    // The three gates of the subnormal sigmoid are the ones a device that flushes subnormals
+    // rounds apart from the host. The host's word is a nonzero BF16 subnormal and the device's
+    // sigmoid is zero, which the comparison counts as equal. Anchored at that zero the reference
+    // gives the signed zeros the device gives; on its own it keeps the subnormal.
+    for (uint32_t bits : {0xc2afu, 0xc2b0u, 0xc2b1u}) {
+        const uint16_t s = static_cast<uint16_t>(bits);
+        const uint16_t shared[2] = {0x3f80u, 0xbf80u}, routed[2] = {0x4040u, 0x4040u};
+        uint16_t out[2] = {0xeeeeu, 0xeeeeu}, gated[2] = {0xeeeeu, 0xeeeeu};
+        uint16_t out_flushed[2] = {0xeeeeu, 0xeeeeu}, gated_flushed[2] = {0xeeeeu, 0xeeeeu};
+        float sig = -7.0f, sig_flushed = -7.0f;
+        const float device_zero = 0.0f;
+        moe_combine_ref(s, shared, routed, 2, out, gated, &sig);
+        moe_combine_ref(s, shared, routed, 2, out_flushed, gated_flushed, &sig_flushed, &device_zero);
+        const uint16_t word = f32_to_bf16_rne(sig);
+        char msg[160];
+        snprintf(msg, sizeof msg, "gate 0x%04x: sig 0x%08x, gated 0x%04x 0x%04x, anchored 0x%04x 0x%04x", s, f32_bits(sig),
+                 gated[0], gated[1], gated_flushed[0], gated_flushed[1]);
+        CHECK(word != 0u && word < 0x0080u && gated[0] == word && gated[1] == (word | 0x8000u) &&
+                  ulp_diff_f32_flushed(device_zero, sig) == 0u,
+              "combine_subnormal_gate_host", msg);
+        CHECK(gated_flushed[0] == 0x0000u && gated_flushed[1] == 0x8000u && out_flushed[0] == 0x4040u &&
+                  out_flushed[1] == 0x4040u && f32_bits(sig_flushed) == f32_bits(sig),
+              "combine_subnormal_gate_anchored", msg);
+    }
 
     // The view.
     CombineView v;
@@ -2062,6 +2209,138 @@ void test_combine_ref_and_view() {
     w.routed_bf16 = BufferSlice{};
     w.out_bf16 = BufferSlice{};
     CHECK(validate_combine_view(w, err), "combine_view_gated_only", err.format());
+
+    // Every pair of ranges a dispatch must keep apart: each of the three outputs against each of
+    // the three inputs, and the outputs against each other. One range of the pair stays where it
+    // is. The other overlaps its last word, then its first, and is then placed right after it
+    // and right before it, which is no overlap.
+    {
+        CombineView one = v;
+        one.out_bf16 = BufferSlice{10, 1 << 20, 24576, 4096};  // all six ranges in one buffer
+        CHECK(validate_combine_view(one, err), "combine_view_one_buffer", err.format());
+        struct Range {
+            const char *name;
+            BufferSlice CombineView::*slice;
+        };
+        const Range outputs[3] = {{"out", &CombineView::out_bf16}, {"gated", &CombineView::gated_bf16},
+                                  {"sig", &CombineView::sig_f32}};
+        const Range others[5] = {{"gate", &CombineView::gate_bf16}, {"shared", &CombineView::shared_bf16},
+                                 {"routed", &CombineView::routed_bf16}, {"out", &CombineView::out_bf16},
+                                 {"gated", &CombineView::gated_bf16}};
+        uint32_t pairs = 0;
+        for (int o = 0; o < 3; ++o) {
+            for (int m = 0; m < 5; ++m) {
+                if (m >= 3 && m - 3 >= o) continue;  // two outputs once, the later one staying
+                ++pairs;
+                const BufferSlice stays = one.*(outputs[o].slice);
+                const uint64_t end = stays.offset_bytes + stays.length_bytes;
+                const uint64_t length = (one.*(others[m].slice)).length_bytes;
+                const std::string tag = std::string("combine_") + others[m].name + "_and_" + outputs[o].name;
+                const auto moved_to = [&](uint64_t offset) {
+                    CombineView moved = one;
+                    (moved.*(others[m].slice)).offset_bytes = offset;
+                    return moved;
+                };
+                refused((tag + "_overlap_last_word").c_str(), moved_to(end - 2), "overlap");
+                refused((tag + "_overlap_first_word").c_str(), moved_to(stays.offset_bytes - length + 2), "overlap");
+                ComputeError e;
+                CHECK(validate_combine_view(moved_to(end), e), (tag + "_adjacent_after").c_str(), e.format());
+                CHECK(validate_combine_view(moved_to(stays.offset_bytes - length), e), (tag + "_adjacent_before").c_str(),
+                      e.format());
+            }
+        }
+        CHECK(pairs == 12, "combine_overlap_pairs", std::to_string(pairs) + " pairs were tried, not 9 + 3");
+    }
+
+    // Every output mask. The output and the gated vector may be asked for alone or together,
+    // each with or without the traced sigmoid, and nothing else is a combine. A range the mask
+    // leaves out is not looked at, whatever it holds; one it asks for must be there.
+    {
+        const uint32_t supported[6] = {kOutputBf16,
+                                       kOutputGated,
+                                       kOutputBf16 | kOutputGated,
+                                       kOutputBf16 | kOutputAuxF32,
+                                       kOutputGated | kOutputAuxF32,
+                                       kOutputBf16 | kOutputGated | kOutputAuxF32};
+        const BufferSlice junk[8] = {
+            BufferSlice{},                                   // no buffer
+            BufferSlice{10, 1 << 20, 8193, 3},               // odd offset, too short, inside the shared input
+            BufferSlice{10, 1 << 20, (1 << 20) - 2, 4096},   // runs past the end of its buffer
+            BufferSlice{10, 1 << 20, UINT64_MAX - 1, 4096},  // offset + length wraps
+            v.gate_bf16,                                     // an input
+            v.out_bf16,                                      // and each output, which a range that
+            v.gated_bf16,                                    // was looked at would overlap
+            v.sig_f32,
+        };
+        uint32_t accepted = 0;
+        for (uint32_t mask = 0; mask < 64u; ++mask) {
+            bool want = false;
+            for (uint32_t ok_mask : supported) want = want || ok_mask == mask;
+            const std::string tag = "combine_mask_" + std::to_string(mask);
+            w = v;
+            w.output_flags = mask;
+            ComputeError e;
+            const bool ok = validate_combine_view(w, e);
+            CHECK(ok == want && (ok || e.field == "output_flags"), tag.c_str(),
+                  ok ? std::string("the mask was accepted") : e.format());
+            if (!ok) continue;
+            ++accepted;
+            const bool has_out = (mask & kOutputBf16) != 0, has_gated = (mask & kOutputGated) != 0;
+            const bool has_sig = (mask & kOutputAuxF32) != 0;
+            for (const BufferSlice &j : junk) {
+                w = v;
+                w.output_flags = mask;
+                if (!has_out) w.routed_bf16 = w.out_bf16 = j;
+                if (!has_gated) w.gated_bf16 = j;
+                if (!has_sig) w.sig_f32 = j;
+                CHECK(validate_combine_view(w, e), (tag + "_ignores_disabled").c_str(), e.format());
+            }
+            const auto missing = [&](BufferSlice CombineView::*slice, const char *field) {
+                w = v;
+                w.output_flags = mask;
+                w.*slice = BufferSlice{};
+                refused((tag + "_missing_" + field).c_str(), w, field);
+            };
+            if (has_out) missing(&CombineView::routed_bf16, "routed_bf16");
+            if (has_out) missing(&CombineView::out_bf16, "out_bf16");
+            if (has_gated) missing(&CombineView::gated_bf16, "gated_bf16");
+            if (has_sig) missing(&CombineView::sig_f32, "sig_f32");
+        }
+        CHECK(accepted == 6, "combine_masks", std::to_string(accepted) + " of the 64 low masks were accepted, not 6");
+        for (uint32_t high : {1u << 6, 1u << 16, 1u << 31}) {
+            w = v;
+            w.output_flags = kOutputBf16 | high;
+            refused("combine_mask_high_bit", w, "output_flags");
+        }
+    }
+
+    // The bounds of each range: at the last bytes of its buffer, one aligned step past them, at
+    // an offset whose end wraps around 2^64, and a byte short.
+    {
+        struct Bound {
+            const char *field;
+            BufferSlice CombineView::*slice;
+            uint64_t align;
+        };
+        const Bound bounds[6] = {{"gate_bf16", &CombineView::gate_bf16, 2},     {"shared_bf16", &CombineView::shared_bf16, 2},
+                                 {"routed_bf16", &CombineView::routed_bf16, 2}, {"out_bf16", &CombineView::out_bf16, 2},
+                                 {"gated_bf16", &CombineView::gated_bf16, 2},   {"sig_f32", &CombineView::sig_f32, 4}};
+        for (const Bound &b : bounds) {
+            const std::string tag = std::string("combine_") + b.field;
+            w = v;
+            BufferSlice &s = w.*(b.slice);
+            s.offset_bytes = s.buffer_bytes - s.length_bytes;
+            ComputeError e;
+            CHECK(validate_combine_view(w, e), (tag + "_at_end").c_str(), e.format());
+            s.offset_bytes += b.align;
+            refused((tag + "_past_end").c_str(), w, b.field);
+            s.offset_bytes = 0ull - s.length_bytes;
+            refused((tag + "_wraps").c_str(), w, b.field);
+            w = v;
+            (w.*(b.slice)).length_bytes -= 1;
+            refused((tag + "_short").c_str(), w, b.field);
+        }
+    }
 }
 
 void test_sublayer_plan() {
