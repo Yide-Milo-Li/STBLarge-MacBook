@@ -68,7 +68,11 @@ struct LayerResidentOffsets {
     uint64_t total_bytes = 0;  // 7,356,416 for Qwen4
 };
 
-LayerResidentOffsets layer_resident_offsets(const MoeSublayerShape &shape);
+// False when the shape is one moe_sublayer_layout refuses, or when a size does not fit in 64 bits
+// ("shape"). `out` is left zeroed then.
+[[nodiscard]] bool layer_resident_offsets(const MoeSublayerShape &shape,
+                                          LayerResidentOffsets &out,
+                                          stbl::metal::compute::ComputeError &err);
 
 // Copies the staged matrices to `dst` at layer_resident_offsets(). False when `res` does not
 // have the shape's sizes ("residents") or dst_bytes is too small ("dst").
@@ -78,27 +82,35 @@ bool copy_layer_residents(const LayerResidents &res,
                           uint64_t dst_bytes,
                           stbl::metal::compute::ComputeError &err);
 
-// The staged matrices of a layer that copy_layer_residents wrote at `base_offset` of `buffer`,
-// as the requests take them. base_offset must be a multiple of 16.
-inline void describe_layer_residents(const stbl::metal::compute::DeviceBuffer &buffer,
-                                     uint64_t base_offset,
-                                     const MoeSublayerShape &shape,
-                                     ReadyRouter &router,
-                                     ReadySharedExpert &shared) {
-    const LayerResidentOffsets at = layer_resident_offsets(shape);
-    const uint64_t hidden = static_cast<uint64_t>(shape.routed.hidden);
-    const uint64_t inter = static_cast<uint64_t>(shape.shared_inter);
-    const auto bf16 = [&](uint64_t offset, uint64_t rows, uint64_t k) {
-        ReadyProjection p;
-        p.layout = stbl::metal::compute::WeightLayout::kBf16RowMajor;
-        p.weights = &buffer;
-        p.weights_slice = buffer.slice(base_offset + offset, rows * k * 2ull);
-        return p;
-    };
-    router.weights = bf16(at.router, shape.routed.num_experts, hidden);
-    shared.gate_up = bf16(at.shared_gate_up, inter * 2ull, hidden);
-    shared.down = bf16(at.shared_down, hidden, inter);
-    shared.gate_row = bf16(at.gate_row, static_cast<uint64_t>(kSharedGateRows), hidden);
+// The staged matrices of a layer that copy_layer_residents wrote at `base_offset` of a buffer of
+// `buffer_bytes` bytes, as the requests take them, without the buffer's handle: each projection's
+// `weights` stays null. Nothing is described unless the whole layer fits: false with field
+// "residents" for an invalid buffer_id, a base_offset that is not a multiple of 16 or lies past
+// the buffer's end, and a buffer that ends before the layer does, and false for whatever
+// layer_resident_offsets refuses. `router` and `shared` are left empty then.
+[[nodiscard]] bool describe_layer_resident_ranges(stbl::metal::compute::BufferId buffer_id,
+                                                  uint64_t buffer_bytes,
+                                                  uint64_t base_offset,
+                                                  const MoeSublayerShape &shape,
+                                                  ReadyRouter &router,
+                                                  ReadySharedExpert &shared,
+                                                  stbl::metal::compute::ComputeError &err);
+
+// describe_layer_resident_ranges for `buffer`, with every projection pointing at it.
+[[nodiscard]] inline bool describe_layer_residents(const stbl::metal::compute::DeviceBuffer &buffer,
+                                                   uint64_t base_offset,
+                                                   const MoeSublayerShape &shape,
+                                                   ReadyRouter &router,
+                                                   ReadySharedExpert &shared,
+                                                   stbl::metal::compute::ComputeError &err) {
+    if (!describe_layer_resident_ranges(buffer.id(), buffer.bytes(), base_offset, shape, router, shared, err)) {
+        return false;
+    }
+    router.weights.weights = &buffer;
+    shared.gate_up.weights = &buffer;
+    shared.down.weights = &buffer;
+    shared.gate_row.weights = &buffer;
+    return true;
 }
 
 }  // namespace stbl::models::qwen4_moe::metal

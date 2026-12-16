@@ -90,13 +90,14 @@ inline bool run_real_sublayer(const Dispatcher &disp,
     const auto t_stage = std::chrono::steady_clock::now();
     LayerResidents res;
     if (!load_layer_residents(store, layer, shape, res, err)) return false;
-    const LayerResidentOffsets at = layer_resident_offsets(shape);
+    LayerResidentOffsets at;
+    if (!layer_resident_offsets(shape, at, err)) return false;
     DeviceBuffer res_buf;
     if (!disp.alloc_shared(at.total_bytes, res_buf, err)) return false;
     if (!copy_layer_residents(res, shape, static_cast<uint8_t *>(res_buf.contents()), at.total_bytes, err)) return false;
     ReadyRouter router;
     ReadySharedExpert shared;
-    describe_layer_residents(res_buf, 0, shape, router, shared);
+    if (!describe_layer_residents(res_buf, 0, shape, router, shared, err)) return false;
     out.stage_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_stage).count();
     out.staged_bytes = at.total_bytes;
     out.store_bytes_read = res.store_bytes_read;
