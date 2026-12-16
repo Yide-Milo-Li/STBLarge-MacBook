@@ -910,6 +910,148 @@ int main(int argc, char **argv) {
         reports.push_back({"routed_physical_reorder", g_failures == before});
     }
 
+    // The loaders of device_experts.h refuse an order that is not a permutation of the experts
+    // ("order"), and load_f11 a block of another size than the shape's or an exception range
+    // outside the list ("packed") and a placement it cannot size ("place"), before anything is
+    // allocated or copied. Permutations of three experts still load, each slot holding the
+    // expert its position names.
+    {
+        const int before = g_failures;
+        const std::vector<fixtures::RoutedExpertWeights> three(small_experts.begin(), small_experts.begin() + 3);
+        fixtures::PackedRoutedExperts three_packed;
+        CHECK(fixtures::pack_routed_experts(three, small.hidden, small.inter, 37ull, three_packed), "loader_pack",
+              "encode_k failed");
+        F11Placement bounded;
+        bounded.mode = ExceptionBindingMode::kBoundedWindow;
+        const F11Placement global{};
+        const F11Placement *modes[2] = {&global, &bounded};
+        // A refusal leaves `out` as it was: no buffer, no slot.
+        const auto refused = [](bool ok, const DeviceExperts &out, const ComputeError &e, const char *field) {
+            return !ok && e.field == field && out.buffers.empty() && out.slots.empty();
+        };
+        const std::vector<std::vector<uint32_t>> bad_orders = {
+            {0, 0, 2},  // expert 0 twice, expert 1 left out
+            {2, 1, 2},
+            {0, 1, 3},  // past the three experts
+            {0, 1, 0xffffffffu},
+            {0, 1},     // short
+            {0, 1, 2, 0},
+            {},
+        };
+        for (const auto &order : bad_orders) {
+            std::string name = "loader_order_{";
+            for (size_t i = 0; i < order.size(); ++i) name += (i ? "," : "") + std::to_string(order[i]);
+            name += "}";
+            ComputeError e;
+            DeviceExperts bf16;
+            CHECK(refused(load_bf16(disp, three, order, bf16, e), bf16, e, "order"), name.c_str(),
+                  "load_bf16: " + e.format());
+            for (const F11Placement *mode : modes) {
+                ComputeError fe;
+                DeviceExperts f11;
+                CHECK(refused(load_f11(disp, three_packed, small, order, *mode, f11, fe), f11, fe, "order"), name.c_str(),
+                      "load_f11: " + fe.format());
+            }
+        }
+
+        // Each corruption on its own, of the last expert's or a middle one's block: the size of
+        // every block is checked, not only expert 0's, and every exception range.
+        const uint64_t list_bytes = three_packed.exception_list.size();
+        struct Corruption {
+            const char *name;
+            void (*apply)(fixtures::PackedRoutedExperts &, uint64_t list_bytes);
+        };
+        const Corruption corruptions[] = {
+            {"loader_oversized_later_block",
+             [](fixtures::PackedRoutedExperts &pk, uint64_t) { pk.experts[2].down.bytes.push_back(0); }},
+            {"loader_oversized_later_gate_up",
+             [](fixtures::PackedRoutedExperts &pk, uint64_t) { pk.experts[1].gate_up.bytes.resize(pk.experts[1].gate_up.bytes.size() + 16); }},
+            {"loader_short_block",
+             [](fixtures::PackedRoutedExperts &pk, uint64_t) { pk.experts[1].gate_up.bytes.pop_back(); }},
+            {"loader_short_later_down",
+             [](fixtures::PackedRoutedExperts &pk, uint64_t) { pk.experts[2].down.bytes.resize(pk.experts[2].down.bytes.size() - 16); }},
+            {"loader_exceptions_past_list",
+             [](fixtures::PackedRoutedExperts &pk, uint64_t list) {
+                 auto &b = pk.experts[1].down;
+                 b.exception_length = list - b.exception_base + 1;
+             }},
+            {"loader_exception_base_past_list",
+             [](fixtures::PackedRoutedExperts &pk, uint64_t list) {
+                 pk.experts[2].gate_up.exception_base = list + 1;
+                 pk.experts[2].gate_up.exception_length = 0;
+             }},
+            {"loader_exception_range_wraps",
+             [](fixtures::PackedRoutedExperts &pk, uint64_t) {
+                 // base + length wraps to 8, inside the list, when it is formed.
+                 pk.experts[2].down.exception_base = 16;
+                 pk.experts[2].down.exception_length = UINT64_MAX - 7;
+             }},
+        };
+        for (const Corruption &c : corruptions) {
+            fixtures::PackedRoutedExperts bad = three_packed;
+            c.apply(bad, list_bytes);
+            for (const F11Placement *mode : modes) {
+                ComputeError fe;
+                DeviceExperts f11;
+                CHECK(refused(load_f11(disp, bad, small, identity_order(3), *mode, f11, fe), f11, fe, "packed"), c.name,
+                      fe.format());
+            }
+        }
+        // A placement whose gap is not a multiple of 16, or whose slots' sizes overflow.
+        for (const uint64_t gap : {uint64_t{8}, uint64_t{4096 + 1}, UINT64_MAX - 15}) {
+            F11Placement place;
+            place.gap_bytes = gap;
+            ComputeError fe;
+            DeviceExperts f11;
+            CHECK(refused(load_f11(disp, three_packed, small, identity_order(3), place, f11, fe), f11, fe, "place"),
+                  "loader_place", "gap " + std::to_string(gap) + ": " + fe.format());
+        }
+
+        // Every permutation of the three loads, and position i holds expert order[i] with its
+        // own bytes.
+        const std::vector<std::vector<uint32_t>> good_orders = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2},
+                                                                {1, 2, 0}, {2, 0, 1}, {2, 1, 0}};
+        for (const auto &order : good_orders) {
+            std::string name = "loader_permutation_{";
+            for (size_t i = 0; i < order.size(); ++i) name += (i ? "," : "") + std::to_string(order[i]);
+            name += "}";
+            ComputeError e;
+            DeviceExperts bf16;
+            const bool bf16_ok = load_bf16(disp, three, order, bf16, e);
+            CHECK(bf16_ok && bf16.slots.size() == 3, name.c_str(), "load_bf16: " + e.format());
+            for (size_t pos = 0; bf16_ok && pos < bf16.slots.size(); ++pos) {
+                const ReadyExpertSlot &s = bf16.slots[pos];
+                const auto &want = three[order[pos]];
+                const uint8_t *gu = bytes_of(*s.gate_up.weights) + s.gate_up.weights_slice.offset_bytes;
+                const uint8_t *dn = bytes_of(*s.down.weights) + s.down.weights_slice.offset_bytes;
+                CHECK(s.expert_id == want.expert_id && s.physical_slot == pos &&
+                          s.gate_up.weights_slice.length_bytes == want.gate_up.size() * 2ull &&
+                          memcmp(gu, want.gate_up.data(), want.gate_up.size() * 2ull) == 0 &&
+                          memcmp(dn, want.down.data(), want.down.size() * 2ull) == 0,
+                      name.c_str(), "BF16 position " + std::to_string(pos) + " does not hold its expert");
+            }
+            for (const F11Placement *mode : modes) {
+                ComputeError fe;
+                DeviceExperts f11;
+                const bool f11_ok = load_f11(disp, three_packed, small, order, *mode, f11, fe);
+                CHECK(f11_ok && f11.slots.size() == 3, name.c_str(), "load_f11: " + fe.format());
+                for (size_t pos = 0; f11_ok && pos < f11.slots.size(); ++pos) {
+                    const ReadyExpertSlot &s = f11.slots[pos];
+                    const auto &want = three_packed.experts[order[pos]];
+                    const uint8_t *gu = bytes_of(*s.gate_up.weights) + s.gate_up.weights_slice.offset_bytes;
+                    const uint8_t *dn = bytes_of(*s.down.weights) + s.down.weights_slice.offset_bytes;
+                    CHECK(s.expert_id == want.expert_id && s.physical_slot == pos &&
+                              s.gate_up.exception_base == want.gate_up.exception_base &&
+                              s.down.exception_length == want.down.exception_length &&
+                              memcmp(gu, want.gate_up.bytes.data(), want.gate_up.bytes.size()) == 0 &&
+                              memcmp(dn, want.down.bytes.data(), want.down.bytes.size()) == 0,
+                          name.c_str(), "F11 position " + std::to_string(pos) + " does not hold its expert");
+                }
+            }
+        }
+        reports.push_back({"device_expert_loader_refusals", g_failures == before});
+    }
+
     // 5. Cancellation: four experts and their exact negations, each pair with one weight. The
     // routed sum is +0.0 in every element, whether a pair shares an accumulator (ranks t and
     // t + 4) or sits in two neighbouring ones.
