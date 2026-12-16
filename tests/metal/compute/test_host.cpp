@@ -2573,9 +2573,12 @@ void test_resident_stage_and_fixture() {
             CHECK(ref.routes.weights[0] < 4.0f * ref.routes.weights[7], tag.c_str(), "weights are not close");
             CHECK(ref.sig_f32 < 1e-6f, tag.c_str(), "the gate is not closed");
         }
-        // Replayed routes leave the router's own values alone and change the routed half.
+        // Replayed routes leave the router's own values alone and change the routed half. Two
+        // experts change ranks and two other ranks change weights, so the replayed weights are
+        // not in descending order and neither the IDs nor the weights are the selection's.
         RouteSelection replay = ref.routes;
         std::swap(replay.expert_ids[0], replay.expert_ids[7]);
+        std::swap(replay.weights[2], replay.weights[5]);
         fixtures::SublayerReference ref2;
         const bool replayed = fixtures::moe_sublayer_ref(shape, rt, sh, experts, x.data(), &replay, ref2);
         CHECK(replayed && ref2.logits_bf16 == ref.logits_bf16 && ref2.gated_bf16 == ref.gated_bf16 &&
@@ -2584,12 +2587,13 @@ void test_resident_stage_and_fixture() {
               tag.c_str(), "replayed routes");
         if (!replayed) continue;
         // The routes used are the replayed ones, every one of them: the two experts in each
-        // other's rank, each rank with the weight it had.
+        // other's rank, and the two weights.
         bool as_replayed = ref2.routes.top_k == replay.top_k && ref2.scores == ref.scores &&
                            f32_bits(ref2.routes.score_sum) == f32_bits(replay.score_sum);
         for (uint32_t t = 0; t < 8; ++t) {
             as_replayed = as_replayed && ref2.routes.expert_ids[t] == ids[t == 0 ? 7 : (t == 7 ? 0 : t)] &&
-                          f32_bits(ref2.routes.weights[t]) == f32_bits(ref.routes.weights[t]) &&
+                          f32_bits(ref2.routes.weights[t]) ==
+                              f32_bits(ref.routes.weights[t == 2 ? 5 : (t == 5 ? 2 : t)]) &&
                           f32_bits(ref2.routes.scores[t]) == f32_bits(replay.scores[t]);
         }
         CHECK(as_replayed, tag.c_str(), "the reference did not use the replayed routes as they were given: " +
