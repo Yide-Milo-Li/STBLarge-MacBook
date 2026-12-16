@@ -107,6 +107,18 @@ uint32_t count_nonfinite_f32(const float *vals, size_t n) {
     return cnt;
 }
 
+// First nonfinite FP32 value, so a failure record carries a location and raw bits.
+bool first_nonfinite_f32(const float *vals, size_t n, uint64_t &idx, uint32_t &bits) {
+    for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(vals[i])) {
+            idx = static_cast<uint64_t>(i);
+            bits = f32_bits(vals[i]);
+            return true;
+        }
+    }
+    return false;
+}
+
 uint32_t count_fallback_groups_k(const uint8_t *blk, int32_t rows, int32_t k, uint64_t exc_base, uint32_t &total_groups) {
     total_groups = static_cast<uint32_t>(rows / 4);
     const uint64_t dense_bytes = f11::dense_bytes_k(rows, k);
@@ -226,7 +238,11 @@ bool run_projection_parity(const Dispatcher &dispatcher,
     const BufferSlice exc_bounded_slice = bounded_exc_buf.slice(0, bounded_exc_buf.bytes());
 
     DeviceBuffer rebased_w_buf;
-    const bool use_phase0 = run_phase0_controls && dispatcher.has_phase0_controls();
+    // run_single_expert_parity has already refused a request the dispatcher cannot serve.
+    const bool use_phase0 = run_phase0_controls;
+    trace.ran_decode_checks = run_decode_checks;
+    trace.ran_global_exc = (global_exc_buf != nullptr);
+    trace.ran_phase0_controls = use_phase0;
     if (use_phase0) {
         if (!build_rebased_scratch(dispatcher, proj, slot.slot_packed.data() + proj.relative_offset, rebased_w_buf, err)) {
             return false;
@@ -469,9 +485,16 @@ bool run_projection_parity(const Dispatcher &dispatcher,
     trace.nonfinite_count += count_nonfinite_f32(f11b_y32_f, n_rows);
     trace.nonfinite_count += count_nonfinite_bf16(f11b_y16, n_rows);
     if (require_finite_outputs && trace.nonfinite_count != 0) {
+        uint64_t nf_idx = 0;
+        uint32_t nf_bits = 0;
+        // A BF16 word can round to Inf from a finite FP32 value; then no FP32 location exists.
+        if (!first_nonfinite_f32(bf16_y32_f, n_rows, nf_idx, nf_bits)) {
+            first_nonfinite_f32(f11b_y32_f, n_rows, nf_idx, nf_bits);
+        }
         push_failure(run_out, group_str, slot.desc.group_layer, slot.desc.expert, proj_idx,
-                     "nonfinite_output", 0, 0, trace.nonfinite_count,
-                     "unexpected nonfinite values in projection output");
+                     "nonfinite_output", nf_idx, 0, nf_bits,
+                     "unexpected nonfinite values in projection output: count=" +
+                         std::to_string(trace.nonfinite_count));
     }
 
     trace.slot_bytes_unchanged =
@@ -634,14 +657,20 @@ bool run_single_expert_parity(const Dispatcher &dispatcher,
                               bool run_phase0_controls,
                               bool require_finite_outputs,
                               SingleExpertRunResult &out,
-                              ComputeError &err) {
+                              ComputeError &err,
+                              const ParityFault *fault) {
     out = SingleExpertRunResult{};
     err = ComputeError{};
     out.group = expert_group_name(slot.desc.group);
     out.layer = slot.desc.group_layer;
     out.expert = slot.desc.expert;
     out.has_global_exc = (global_exc_buf != nullptr);
-    out.ran_phase0_controls = run_phase0_controls && dispatcher.has_phase0_controls();
+    // Requested controls that cannot run are an error: skipping them would report their
+    // comparisons as zero differences.
+    if (run_phase0_controls && !dispatcher.has_phase0_controls()) {
+        return set_err(err, "phase0", "Phase 0 controls requested but the dispatcher has no Phase 0 kernels");
+    }
+    out.ran_phase0_controls = run_phase0_controls;
 
     if (slot.desc.projections.size() != 2 || slot.source_bf16.size() != 2) {
         return set_err(err, "slot", "invalid ValidatedExpertSlot");
@@ -669,6 +698,15 @@ bool run_single_expert_parity(const Dispatcher &dispatcher,
         return false;
     }
     memcpy(slot_buf.contents(), slot.slot_packed.data(), slot.slot_packed.size());
+
+    // Tie each projection's block to its exception range before any F11 dispatch can read it.
+    for (const auto &p : slot.desc.projections) {
+        const F11KBinding binding{p.relative_offset, p.rows, p.k,
+                                  p.exception_range.offset, p.exception_range.length};
+        if (!dispatcher.bind_f11_k_block(slot_buf, binding, err)) {
+            return false;
+        }
+    }
 
     for (size_t b = 0; b < 2; ++b) {
         const auto &p = slot.desc.projections[b];
@@ -716,15 +754,28 @@ bool run_single_expert_parity(const Dispatcher &dispatcher,
     std::vector<float> host_silu_f32(n_inter, 0.0f);
     swiglu_bf16_ref(gu_bf16_y16.data(), inter, host_mid_bf16.data(), host_mid_f32.data(), host_silu_f32.data());
 
-    DeviceBuffer gu_buf, mid16_bf16_buf, mid32_bf16_buf, silu32_buf, mid16_f11b_buf, mid32_f11b_buf;
+    // Every path owns its three outputs. A SiLU buffer shared between paths would be
+    // overwritten by the later run and leave nothing to compare.
+    DeviceBuffer gu_buf, mid16_bf16_buf, mid32_bf16_buf, silu32_bf16_buf;
+    DeviceBuffer mid16_f11b_buf, mid32_f11b_buf, silu32_f11b_buf;
     if (!dispatcher.alloc_shared(n_inter * 4ull, gu_buf, err) ||
         !dispatcher.alloc_shared(n_inter * 2ull, mid16_bf16_buf, err) ||
         !dispatcher.alloc_shared(n_inter * 4ull, mid32_bf16_buf, err) ||
-        !dispatcher.alloc_shared(n_inter * 4ull, silu32_buf, err) ||
+        !dispatcher.alloc_shared(n_inter * 4ull, silu32_bf16_buf, err) ||
         !dispatcher.alloc_shared(n_inter * 2ull, mid16_f11b_buf, err) ||
-        !dispatcher.alloc_shared(n_inter * 4ull, mid32_f11b_buf, err)) {
+        !dispatcher.alloc_shared(n_inter * 4ull, mid32_f11b_buf, err) ||
+        !dispatcher.alloc_shared(n_inter * 4ull, silu32_f11b_buf, err)) {
         return false;
     }
+
+    auto inject_fault = [&](ParityFaultStage stage, const DeviceBuffer &f32_buf) -> bool {
+        if (!fault || fault->stage != stage) return true;
+        if (fault->index >= n_inter) {
+            return set_err(err, "fault", "fault index is outside the SwiGLU output");
+        }
+        static_cast<uint32_t *>(f32_buf.contents())[fault->index] ^= fault->xor_bits;
+        return true;
+    };
 
     auto run_swiglu_on = [&](const std::vector<uint16_t> &gu_vec,
                              DeviceBuffer &m16,
@@ -741,19 +792,22 @@ bool run_single_expert_parity(const Dispatcher &dispatcher,
         return dispatcher.run_swiglu(sv, {&gu_buf, &m16, &m32, &s32}, err);
     };
 
-    if (!run_swiglu_on(gu_f11b_y16, mid16_f11b_buf, mid32_f11b_buf, silu32_buf) ||
-        !run_swiglu_on(gu_bf16_y16, mid16_bf16_buf, mid32_bf16_buf, silu32_buf)) {
+    if (!run_swiglu_on(gu_f11b_y16, mid16_f11b_buf, mid32_f11b_buf, silu32_f11b_buf) ||
+        !run_swiglu_on(gu_bf16_y16, mid16_bf16_buf, mid32_bf16_buf, silu32_bf16_buf) ||
+        !inject_fault(ParityFaultStage::kSwiGluMidF32F11Bounded, mid32_f11b_buf) ||
+        !inject_fault(ParityFaultStage::kSwiGluSiluF32F11Bounded, silu32_f11b_buf)) {
         return false;
     }
 
     const auto *gpu_mid16_bf16 = static_cast<const uint16_t *>(mid16_bf16_buf.contents());
     const auto *gpu_mid32_bf16 = static_cast<const float *>(mid32_bf16_buf.contents());
     const auto *gpu_mid32_bf16_u = static_cast<const uint32_t *>(mid32_bf16_buf.contents());
-    const auto *gpu_silu32 = static_cast<const float *>(silu32_buf.contents());
-    const auto *gpu_silu32_u = static_cast<const uint32_t *>(silu32_buf.contents());
+    const auto *gpu_silu32 = static_cast<const float *>(silu32_bf16_buf.contents());
+    const auto *gpu_silu32_u = static_cast<const uint32_t *>(silu32_bf16_buf.contents());
 
     const auto *gpu_mid16_f11b = static_cast<const uint16_t *>(mid16_f11b_buf.contents());
     const auto *gpu_mid32_f11b_u = static_cast<const uint32_t *>(mid32_f11b_buf.contents());
+    const auto *gpu_silu32_f11b_u = static_cast<const uint32_t *>(silu32_f11b_buf.contents());
 
     std::vector<uint32_t> host_mid_f32_bits(n_inter);
     for (size_t i = 0; i < n_inter; ++i) host_mid_f32_bits[i] = f32_bits(host_mid_f32[i]);
@@ -795,22 +849,49 @@ bool run_single_expert_parity(const Dispatcher &dispatcher,
                      "swiglu_mid_bf16_f11_vs_bf16", diff_idx, exp16, act16,
                      "F11 SwiGLU mid BF16 differs from BF16 path");
     }
+    // Same device, same kernel, same rounded inputs: SiLU must match bit for bit between paths
+    // (against the host it is only close, see silu_max_ulp_vs_host).
+    st.silu_f32_diffs_f11_vs_bf16 = count_u32_diffs(gpu_silu32_u, gpu_silu32_f11b_u, n_inter, diff_idx, exp32, act32);
+    if (st.silu_f32_diffs_f11_vs_bf16 != 0) {
+        push_failure(out, out.group, out.layer, out.expert, 0,
+                     "swiglu_silu_f32_f11_vs_bf16", diff_idx, exp32, act32,
+                     "F11 SwiGLU SiLU FP32 differs from BF16 path");
+    }
 
     std::vector<uint16_t> mid_vec_bf16(gpu_mid16_bf16, gpu_mid16_bf16 + n_inter);
     std::vector<uint16_t> mid_vec_f11b(gpu_mid16_f11b, gpu_mid16_f11b + n_inter);
     std::vector<uint16_t> mid_vec_f11g;
 
+    st.ran_global_exc = (global_exc_buf != nullptr);
     if (global_exc_buf) {
-        DeviceBuffer mid16_f11g_buf, mid32_f11g_buf, silu32_g_buf;
+        DeviceBuffer mid16_f11g_buf, mid32_f11g_buf, silu32_f11g_buf;
         if (!dispatcher.alloc_shared(n_inter * 2ull, mid16_f11g_buf, err) ||
             !dispatcher.alloc_shared(n_inter * 4ull, mid32_f11g_buf, err) ||
-            !dispatcher.alloc_shared(n_inter * 4ull, silu32_g_buf, err)) {
+            !dispatcher.alloc_shared(n_inter * 4ull, silu32_f11g_buf, err)) {
             return false;
         }
-        if (!run_swiglu_on(gu_f11g_y16, mid16_f11g_buf, mid32_f11g_buf, silu32_g_buf)) {
+        if (!run_swiglu_on(gu_f11g_y16, mid16_f11g_buf, mid32_f11g_buf, silu32_f11g_buf) ||
+            !inject_fault(ParityFaultStage::kSwiGluMidF32F11Global, mid32_f11g_buf) ||
+            !inject_fault(ParityFaultStage::kSwiGluSiluF32F11Global, silu32_f11g_buf)) {
             return false;
         }
         const auto *gpu_mid16_f11g = static_cast<const uint16_t *>(mid16_f11g_buf.contents());
+        const auto *gpu_mid32_f11g_u = static_cast<const uint32_t *>(mid32_f11g_buf.contents());
+        const auto *gpu_silu32_f11g_u = static_cast<const uint32_t *>(silu32_f11g_buf.contents());
+        st.mid_f32_diffs_f11_global_vs_bf16 =
+            count_u32_diffs(gpu_mid32_bf16_u, gpu_mid32_f11g_u, n_inter, diff_idx, exp32, act32);
+        if (st.mid_f32_diffs_f11_global_vs_bf16 != 0) {
+            push_failure(out, out.group, out.layer, out.expert, 0,
+                         "swiglu_mid_f32_f11_global_vs_bf16", diff_idx, exp32, act32,
+                         "F11 global SwiGLU mid FP32 differs from BF16 path");
+        }
+        st.silu_f32_diffs_f11_global_vs_bf16 =
+            count_u32_diffs(gpu_silu32_u, gpu_silu32_f11g_u, n_inter, diff_idx, exp32, act32);
+        if (st.silu_f32_diffs_f11_global_vs_bf16 != 0) {
+            push_failure(out, out.group, out.layer, out.expert, 0,
+                         "swiglu_silu_f32_f11_global_vs_bf16", diff_idx, exp32, act32,
+                         "F11 global SwiGLU SiLU FP32 differs from BF16 path");
+        }
         st.mid_bf16_diffs_f11_global_vs_bf16 =
             count_u16_diffs(gpu_mid16_bf16, gpu_mid16_f11g, n_inter, diff_idx, exp16, act16);
         if (st.mid_bf16_diffs_f11_global_vs_bf16 != 0) {
@@ -825,9 +906,14 @@ bool run_single_expert_parity(const Dispatcher &dispatcher,
     st.nonfinite_count += count_nonfinite_f32(gpu_mid32_bf16, n_inter);
     st.nonfinite_count += count_nonfinite_bf16(gpu_mid16_bf16, n_inter);
     if (require_finite_outputs && st.nonfinite_count != 0) {
+        uint64_t nf_idx = 0;
+        uint32_t nf_bits = 0;
+        if (!first_nonfinite_f32(gpu_silu32, n_inter, nf_idx, nf_bits)) {
+            first_nonfinite_f32(gpu_mid32_bf16, n_inter, nf_idx, nf_bits);
+        }
         push_failure(out, out.group, out.layer, out.expert, 0,
-                     "swiglu_nonfinite", 0, 0, st.nonfinite_count,
-                     "nonfinite value in SwiGLU outputs");
+                     "swiglu_nonfinite", nf_idx, 0, nf_bits,
+                     "nonfinite value in SwiGLU outputs: count=" + std::to_string(st.nonfinite_count));
     }
 
     st.sample_gate_bf16_words = out.chained_gate_sample_bf16;

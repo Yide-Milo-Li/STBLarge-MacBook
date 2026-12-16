@@ -28,10 +28,12 @@ CKPT_CLEAN = $(shell printf '%s' $(call quote,$(CKPT)) | sed 's:/*$$::')
 F11_DIR ?= $(CKPT_CLEAN).f11
 F11RES_DIR ?= $(CKPT_CLEAN).f11res
 
-COMMON_HDRS := types.h validate.h reference.h $(STBL_DIR)/core/f11_format.h $(WEIGHTS_DIR)/store.h $(WEIGHTS_DIR)/catalog.h
+COMMON_HDRS := types.h validate.h reference.h $(STBL_DIR)/core/f11_format.h $(WEIGHTS_DIR)/store.h $(WEIGHTS_DIR)/catalog.h $(TEST_DIR)/report.h
 METAL_HDRS := $(COMMON_HDRS) dispatcher.h $(QWEN4_METAL_DIR)/expert_single.h
+# validate.cpp checks packed blocks with WeightStore::validate_k_codes, so the host tests link the store.
+HOST_SRCS := validate.cpp reference.cpp $(WEIGHTS_DIR)/store.cpp $(WEIGHTS_DIR)/catalog.cpp $(STBL_DIR)/safetensors.cpp
 
-.PHONY: all test-host test-sanitize test-metal test-real clean
+.PHONY: all test-host test-sanitize test-metal test-real test-real-negative clean
 
 all: $(BUILD_DIR)/test_host $(BUILD_DIR)/test_metal $(BUILD_DIR)/test_real
 
@@ -45,11 +47,11 @@ $(BUILD_DIR)/runs:
 	@mkdir -p "$(BUILD_DIR)/runs"
 
 # Pure C++17 host tests (independent of Metal and Foundation).
-$(BUILD_DIR)/test_host: $(TEST_DIR)/test_host.cpp validate.cpp reference.cpp $(COMMON_HDRS) | $(BUILD_DIR)
-	$(CXX) $(REF_CXXFLAGS) "$(TEST_DIR)/test_host.cpp" validate.cpp reference.cpp -o "$@"
+$(BUILD_DIR)/test_host: $(TEST_DIR)/test_host.cpp $(HOST_SRCS) $(COMMON_HDRS) | $(BUILD_DIR)
+	$(CXX) $(REF_CXXFLAGS) "$(TEST_DIR)/test_host.cpp" $(HOST_SRCS) -o "$@"
 
-$(BUILD_DIR)/san/test_host: $(TEST_DIR)/test_host.cpp validate.cpp reference.cpp $(COMMON_HDRS) | $(BUILD_DIR)/san
-	$(CXX) $(SAN_CXXFLAGS) "$(TEST_DIR)/test_host.cpp" validate.cpp reference.cpp -o "$@"
+$(BUILD_DIR)/san/test_host: $(TEST_DIR)/test_host.cpp $(HOST_SRCS) $(COMMON_HDRS) | $(BUILD_DIR)/san
+	$(CXX) $(SAN_CXXFLAGS) "$(TEST_DIR)/test_host.cpp" $(HOST_SRCS) -o "$@"
 
 $(BUILD_DIR)/dispatcher.o: dispatcher.mm dispatcher.h types.h validate.h $(STBL_DIR)/core/f11_format.h | $(BUILD_DIR)
 	$(CXX) $(OBJCXX_FLAGS) -c dispatcher.mm -o "$@"
@@ -91,6 +93,46 @@ test-real: $(BUILD_DIR)/test_real $(COMPUTE_KERNELS) $(PHASE0_KERNELS) | $(BUILD
 		--seed "$(SEED)" \
 		--json "$(if $(JSON),$(JSON),$(BUILD_DIR)/phase2-real-$(MODE).json)" \
 		--runs-dir "$(BUILD_DIR)/runs"
+
+# Runs that must fail, and must say so in a report that parses. None of them gets as far as
+# opening a checkpoint, so no CKPT is needed. Each case starts from a planted "passed" report to
+# show that a failed run replaces it.
+NEG_DIR := $(BUILD_DIR)/negative
+NEG_RUN = "$(BUILD_DIR)/test_real" --ckpt "$(NEG_DIR)/no-ckpt" --f11 "$(NEG_DIR)/no-ckpt.f11" \
+	--f11res "$(NEG_DIR)/no-ckpt.f11res" --runs-dir "$(NEG_DIR)/runs"
+NEG_CHECK = python3 "$(TEST_DIR)/check_failure_report.py" --forbid "$(NEG_DIR)"
+
+test-real-negative: $(BUILD_DIR)/test_real $(COMPUTE_KERNELS) $(PHASE0_KERNELS)
+	@rm -rf "$(NEG_DIR)" && mkdir -p "$(NEG_DIR)"
+	@: > "$(NEG_DIR)/empty.metal"
+	@for c in missing-kernels empty-phase0 no-phase0 no-checkpoint bad-mode; do \
+		printf '{"status": "passed", "passed": true}\n' > "$(NEG_DIR)/$$c.json"; done
+	@echo "negative: missing kernel file"
+	@! $(NEG_RUN) --kernels "$(NEG_DIR)/missing.metal" --phase0-kernels "$(PHASE0_KERNELS)" \
+		--json "$(NEG_DIR)/missing-kernels.json" 2>/dev/null
+	@$(NEG_CHECK) --json "$(NEG_DIR)/missing-kernels.json" --runs-dir "$(NEG_DIR)/runs" \
+		--stage dispatcher_create --field kernels_path
+	@echo "negative: empty Phase 0 kernel file"
+	@! $(NEG_RUN) --kernels "$(COMPUTE_KERNELS)" --phase0-kernels "$(NEG_DIR)/empty.metal" \
+		--json "$(NEG_DIR)/empty-phase0.json" 2>/dev/null
+	@$(NEG_CHECK) --json "$(NEG_DIR)/empty-phase0.json" --runs-dir "$(NEG_DIR)/runs" \
+		--stage dispatcher_create --field phase0_kernels_path
+	@echo "negative: no Phase 0 kernels"
+	@! $(NEG_RUN) --kernels "$(COMPUTE_KERNELS)" --phase0-kernels "" \
+		--json "$(NEG_DIR)/no-phase0.json" 2>/dev/null
+	@$(NEG_CHECK) --json "$(NEG_DIR)/no-phase0.json" --runs-dir "$(NEG_DIR)/runs" \
+		--stage phase0_controls --field phase0_kernels_path
+	@echo "negative: checkpoint cannot be opened"
+	@! $(NEG_RUN) --kernels "$(COMPUTE_KERNELS)" --phase0-kernels "$(PHASE0_KERNELS)" \
+		--json "$(NEG_DIR)/no-checkpoint.json" 2>/dev/null
+	@$(NEG_CHECK) --json "$(NEG_DIR)/no-checkpoint.json" --runs-dir "$(NEG_DIR)/runs" \
+		--stage weight_store_open
+	@echo "negative: unsupported mode"
+	@! $(NEG_RUN) --kernels "$(COMPUTE_KERNELS)" --phase0-kernels "$(PHASE0_KERNELS)" --mode full \
+		--json "$(NEG_DIR)/bad-mode.json" 2>/dev/null
+	@$(NEG_CHECK) --json "$(NEG_DIR)/bad-mode.json" --runs-dir "$(NEG_DIR)/runs" \
+		--stage mode --field mode
+	@echo "test-real-negative: PASS (5 failing runs, each left a parseable failed report)"
 
 clean:
 	rm -rf "$(BUILD_DIR)"

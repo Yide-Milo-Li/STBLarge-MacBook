@@ -20,28 +20,14 @@
 #include "metal/weights/catalog.h"
 #include "metal/weights/store.h"
 #include "models/qwen4_moe/metal/expert_single.h"
+#include "report.h"
 
 namespace {
 
 using namespace stbl::metal::compute;
+using namespace stbl::metal::compute::report;
 using namespace stbl::metal::weights;
 using namespace stbl::models::qwen4_moe::metal;
-
-std::string json_escape(const std::string &s) {
-    std::string out = "\"";
-    for (char c : s) {
-        switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default: out += c; break;
-        }
-    }
-    out += "\"";
-    return out;
-}
 
 std::string hex8_str(uint32_t v) {
     char buf[16];
@@ -53,40 +39,6 @@ std::string hex4_str(uint16_t v) {
     char buf[16];
     snprintf(buf, sizeof buf, "0x%04x", v);
     return buf;
-}
-
-std::string utc_now_iso() {
-    std::time_t now = std::time(nullptr);
-    std::tm tm_utc{};
-    gmtime_r(&now, &tm_utc);
-    char buf[32];
-    strftime(buf, sizeof buf, "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
-    return buf;
-}
-
-std::string make_run_id() {
-    std::time_t now = std::time(nullptr);
-    std::tm tm_utc{};
-    gmtime_r(&now, &tm_utc);
-    char buf[32];
-    strftime(buf, sizeof buf, "%Y%m%dT%H%M%SZ", &tm_utc);
-    return std::string(buf) + "-" + std::to_string(static_cast<unsigned long>(getpid()));
-}
-
-bool atomic_write_text(const std::string &path, const std::string &text) {
-    const std::string tmp = path + ".tmp." + std::to_string(static_cast<unsigned long>(getpid()));
-    FILE *f = fopen(tmp.c_str(), "wb");
-    if (!f) return false;
-    const bool ok = (fwrite(text.data(), 1, text.size(), f) == text.size()) && (fflush(f) == 0);
-    if (fclose(f) != 0 || !ok) {
-        unlink(tmp.c_str());
-        return false;
-    }
-    if (rename(tmp.c_str(), path.c_str()) != 0) {
-        unlink(tmp.c_str());
-        return false;
-    }
-    return true;
 }
 
 void write_u32_hex_array(std::ostringstream &os, const std::vector<uint32_t> &vals) {
@@ -108,10 +60,10 @@ void write_u16_hex_array(std::ostringstream &os, const std::vector<uint16_t> &va
 }
 
 void write_f32_array(std::ostringstream &os, const std::vector<uint32_t> &bits) {
-    os << std::setprecision(8) << "[";
+    os << "[";
     for (size_t i = 0; i < bits.size(); ++i) {
         if (i) os << ", ";
-        os << f32_from_bits(bits[i]);
+        os << json_f32(f32_from_bits(bits[i]));
     }
     os << "]";
 }
@@ -127,27 +79,34 @@ void write_projection_json(std::ostringstream &os, const ProjectionParityTrace &
     os << indent << "  \"exception_length\": " << t.exception_length << ",\n";
     os << indent << "  \"fallback_groups\": " << t.fallback_groups << ",\n";
     os << indent << "  \"total_groups\": " << t.total_groups << ",\n";
-    os << indent << "  \"decode_bounded_word_diffs\": " << t.decode_bounded_word_diffs << ",\n";
-    os << indent << "  \"decode_global_word_diffs\": " << t.decode_global_word_diffs << ",\n";
-    os << indent << "  \"decode_phase0_word_diffs\": " << t.decode_phase0_word_diffs << ",\n";
+    // A comparison that did not run is null: 0 would claim it ran and found no difference.
+    const bool dec = t.ran_decode_checks;
+    const bool glob = t.ran_global_exc;
+    const bool p0 = t.ran_phase0_controls;
+    os << indent << "  \"ran_decode_checks\": " << (dec ? "true" : "false") << ",\n";
+    os << indent << "  \"ran_global_exc\": " << (glob ? "true" : "false") << ",\n";
+    os << indent << "  \"ran_phase0_controls\": " << (p0 ? "true" : "false") << ",\n";
+    os << indent << "  \"decode_bounded_word_diffs\": " << json_count(dec, t.decode_bounded_word_diffs) << ",\n";
+    os << indent << "  \"decode_global_word_diffs\": " << json_count(dec && glob, t.decode_global_word_diffs) << ",\n";
+    os << indent << "  \"decode_phase0_word_diffs\": " << json_count(dec && p0, t.decode_phase0_word_diffs) << ",\n";
     os << indent << "  \"bf16_vs_ref_f32_diffs\": " << t.bf16_vs_ref_f32_diffs << ",\n";
     os << indent << "  \"bf16_vs_ref_bf16_diffs\": " << t.bf16_vs_ref_bf16_diffs << ",\n";
     os << indent << "  \"f11_bounded_vs_bf16_f32_diffs\": " << t.f11_bounded_vs_bf16_f32_diffs << ",\n";
     os << indent << "  \"f11_bounded_vs_bf16_bf16_diffs\": " << t.f11_bounded_vs_bf16_bf16_diffs << ",\n";
-    os << indent << "  \"f11_global_vs_bf16_f32_diffs\": " << t.f11_global_vs_bf16_f32_diffs << ",\n";
-    os << indent << "  \"f11_global_vs_bf16_bf16_diffs\": " << t.f11_global_vs_bf16_bf16_diffs << ",\n";
-    os << indent << "  \"phase0_bf16_vs_view_f32_diffs\": " << t.phase0_bf16_vs_view_f32_diffs << ",\n";
-    os << indent << "  \"phase0_f11_vs_bf16_f32_diffs\": " << t.phase0_f11_vs_bf16_f32_diffs << ",\n";
+    os << indent << "  \"f11_global_vs_bf16_f32_diffs\": " << json_count(glob, t.f11_global_vs_bf16_f32_diffs) << ",\n";
+    os << indent << "  \"f11_global_vs_bf16_bf16_diffs\": " << json_count(glob, t.f11_global_vs_bf16_bf16_diffs) << ",\n";
+    os << indent << "  \"phase0_bf16_vs_view_f32_diffs\": " << json_count(p0, t.phase0_bf16_vs_view_f32_diffs) << ",\n";
+    os << indent << "  \"phase0_f11_vs_bf16_f32_diffs\": " << json_count(p0, t.phase0_f11_vs_bf16_f32_diffs) << ",\n";
     os << indent << "  \"nonfinite_count\": " << t.nonfinite_count << ",\n";
     os << indent << "  \"slot_bytes_unchanged\": " << (t.slot_bytes_unchanged ? "true" : "false") << ",\n";
     os << indent << "  \"fp64_diag\": {\n";
-    os << indent << "    \"max_abs_err\": " << std::scientific << std::setprecision(6) << t.fp64_diag.max_abs_err << ",\n";
-    os << indent << "    \"max_rel_err\": " << t.fp64_diag.max_rel_err << ",\n";
-    os << indent << "    \"l2_rel_err\": " << t.fp64_diag.l2_rel_err << ",\n";
+    os << indent << "    \"max_abs_err\": " << json_f64_sci(t.fp64_diag.max_abs_err) << ",\n";
+    os << indent << "    \"max_rel_err\": " << json_f64_sci(t.fp64_diag.max_rel_err) << ",\n";
+    os << indent << "    \"l2_rel_err\": " << json_f64_sci(t.fp64_diag.l2_rel_err) << ",\n";
     os << indent << "    \"max_abs_row\": " << t.fp64_diag.max_abs_row << ",\n";
     os << indent << "    \"max_rel_row\": " << t.fp64_diag.max_rel_row << ",\n";
     os << indent << "    \"nonfinite_count\": " << t.fp64_diag.nonfinite_count << "\n";
-    os << indent << "  },\n" << std::defaultfloat;
+    os << indent << "  },\n";
     os << indent << "  \"sample_f32_values\": "; write_f32_array(os, t.sample_f32_bits); os << ",\n";
     os << indent << "  \"sample_f32_bits\": "; write_u32_hex_array(os, t.sample_f32_bits); os << ",\n";
     os << indent << "  \"sample_bf16_words\": "; write_u16_hex_array(os, t.sample_bf16_words); os << "\n";
@@ -171,12 +130,17 @@ void write_expert_run_json(std::ostringstream &os, const SingleExpertRunResult &
     os << indent << "  \"chained_swiglu\": {\n";
     os << indent << "    \"inter\": " << r.chained_swiglu.inter << ",\n";
     os << indent << "    \"silu_max_ulp_vs_host\": " << r.chained_swiglu.silu_max_ulp_vs_host << ",\n";
-    os << indent << "    \"silu_max_abs_err_vs_fp64\": " << std::scientific << std::setprecision(6) << r.chained_swiglu.silu_max_abs_err_vs_fp64 << std::defaultfloat << ",\n";
+    const bool sw_glob = r.chained_swiglu.ran_global_exc;
+    os << indent << "    \"silu_max_abs_err_vs_fp64\": " << json_f64_sci(r.chained_swiglu.silu_max_abs_err_vs_fp64) << ",\n";
     os << indent << "    \"mid_f32_diffs_vs_host\": " << r.chained_swiglu.mid_f32_diffs_vs_host << ",\n";
     os << indent << "    \"mid_bf16_diffs_vs_host\": " << r.chained_swiglu.mid_bf16_diffs_vs_host << ",\n";
     os << indent << "    \"mid_f32_diffs_f11_vs_bf16\": " << r.chained_swiglu.mid_f32_diffs_f11_vs_bf16 << ",\n";
     os << indent << "    \"mid_bf16_diffs_f11_vs_bf16\": " << r.chained_swiglu.mid_bf16_diffs_f11_vs_bf16 << ",\n";
-    os << indent << "    \"mid_bf16_diffs_f11_global_vs_bf16\": " << r.chained_swiglu.mid_bf16_diffs_f11_global_vs_bf16 << ",\n";
+    os << indent << "    \"silu_f32_diffs_f11_vs_bf16\": " << r.chained_swiglu.silu_f32_diffs_f11_vs_bf16 << ",\n";
+    os << indent << "    \"ran_global_exc\": " << (sw_glob ? "true" : "false") << ",\n";
+    os << indent << "    \"mid_f32_diffs_f11_global_vs_bf16\": " << json_count(sw_glob, r.chained_swiglu.mid_f32_diffs_f11_global_vs_bf16) << ",\n";
+    os << indent << "    \"mid_bf16_diffs_f11_global_vs_bf16\": " << json_count(sw_glob, r.chained_swiglu.mid_bf16_diffs_f11_global_vs_bf16) << ",\n";
+    os << indent << "    \"silu_f32_diffs_f11_global_vs_bf16\": " << json_count(sw_glob, r.chained_swiglu.silu_f32_diffs_f11_global_vs_bf16) << ",\n";
     os << indent << "    \"nonfinite_count\": " << r.chained_swiglu.nonfinite_count << ",\n";
     os << indent << "    \"sample_silu_f32_bits\": "; write_u32_hex_array(os, r.chained_swiglu.sample_silu_f32_bits); os << ",\n";
     os << indent << "    \"sample_mid_f32_bits\": "; write_u32_hex_array(os, r.chained_swiglu.sample_mid_f32_bits); os << ",\n";
@@ -233,6 +197,10 @@ void print_trace_summary(const SingleExpertRunResult &r) {
            (unsigned long long)r.chained_swiglu.mid_bf16_diffs_vs_host,
            (unsigned long long)r.chained_swiglu.mid_f32_diffs_f11_vs_bf16,
            (unsigned long long)r.chained_swiglu.mid_bf16_diffs_f11_vs_bf16);
+    printf("    f11 f32 diffs vs bf16 path: silu_bounded=%llu mid_global=%llu silu_global=%llu\n",
+           (unsigned long long)r.chained_swiglu.silu_f32_diffs_f11_vs_bf16,
+           (unsigned long long)r.chained_swiglu.mid_f32_diffs_f11_global_vs_bf16,
+           (unsigned long long)r.chained_swiglu.silu_f32_diffs_f11_global_vs_bf16);
     printf("    silu[0..3] f32_bits=[0x%08x, 0x%08x, 0x%08x, 0x%08x]\n",
            r.chained_swiglu.sample_silu_f32_bits[0], r.chained_swiglu.sample_silu_f32_bits[1],
            r.chained_swiglu.sample_silu_f32_bits[2], r.chained_swiglu.sample_silu_f32_bits[3]);
@@ -280,38 +248,81 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--runs-dir") == 0 && i + 1 < argc) runs_dir = argv[++i];
     }
 
+    RunHeader header;
+    header.kind = "real_checkpoint_sample";
+    header.run_id = make_run_id();
+    header.started_utc = utc_now_iso();
+    header.mode = mode;
+    header.seed = seed;
+#ifdef STBL_REPO_REVISION
+    header.repo_revision = STBL_REPO_REVISION;
+#else
+    header.repo_revision = "unknown";
+#endif
+
+    PathRedactor redact;
+    redact.add(ckpt, "<ckpt>");
+    redact.add(f11, "<f11>");
+    redact.add(f11res, "<f11res>");
+    redact.add(kernels_path, "<kernels>");
+    redact.add(phase0_kernels_path, "<phase0-kernels>");
+    redact.add(json_path, "<json>");
+    redact.add(runs_dir, "<runs-dir>");
+    if (const char *home = getenv("HOME")) redact.add(home, "<home>");
+
+    // The mode is part of the report's file name, so keep it to characters that are safe there.
+    std::string mode_tag;
+    for (char c : mode) {
+        const bool safe = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                          c == '-' || c == '_';
+        mode_tag += safe ? c : '_';
+    }
+    const std::string report_name = "phase2-real-" + mode_tag + ".json";
+
+    // From here on a run ends either in fail_run or in the full report at the bottom. Both
+    // overwrite the report at json_path, so a "passed" left by an earlier run cannot be read as
+    // the result of a run that stopped early.
+    auto fail_run = [&](const char *stage, const std::string &field, const std::string &message, int exit_code) -> int {
+        fprintf(stderr, "FAIL [%s]: %s\n", stage, message.c_str());
+        write_run_reports(json_path, runs_dir, header.run_id, report_name,
+                          failure_report_json(header, stage, field, redact.apply(message)));
+        return exit_code;
+    };
+
     if (ckpt.empty() || f11.empty() || f11res.empty()) {
-        fprintf(stderr, "usage: test_real --ckpt DIR --f11 DIR --f11res DIR [--mode sample] [--seed N]\n");
-        return 2;
+        return fail_run("usage", "",
+                        "usage: test_real --ckpt DIR --f11 DIR --f11res DIR [--mode sample] [--seed N]", 2);
     }
     if (mode != "sample") {
-        fprintf(stderr, "FAIL: mode '%s' is not implemented in P2.1/P2.2 (use MODE=sample; full sweep is P2.6)\n",
-                mode.c_str());
-        return 2;
+        return fail_run("mode", "mode",
+                        "mode '" + mode + "' is not implemented in P2.1/P2.2 (use MODE=sample; full sweep is P2.6)",
+                        2);
     }
 
-    const std::string run_id = make_run_id();
-    const std::string started_utc = utc_now_iso();
+    // The dispatcher comes first: a missing or empty kernel file then fails before the
+    // checkpoint is opened.
+    std::unique_ptr<Dispatcher> disp;
+    ComputeError cerr;
+    if (!Dispatcher::create(kernels_path, phase0_kernels_path, disp, cerr) || !disp) {
+        return fail_run("dispatcher_create", cerr.field, "Dispatcher::create failed: " + cerr.format(), 1);
+    }
+    // This test's acceptance includes the unchanged Phase 0 kernels as controls. Without them
+    // their comparisons would not run, and the run must not pass.
+    if (!disp->has_phase0_controls()) {
+        return fail_run("phase0_controls", "phase0_kernels_path",
+                        "Phase 0 control kernels are required (pass --phase0-kernels FILE)", 1);
+    }
 
     std::unique_ptr<WeightStore> store;
     Error werr;
     const ExpectedSpec spec = qwen4_moe_production_spec();
     if (!WeightStore::open(ckpt, StorePaths{f11, f11res}, spec, store, werr) || !store) {
-        fprintf(stderr, "FAIL: WeightStore::open failed: %s\n", werr.format().c_str());
-        return 1;
-    }
-
-    std::unique_ptr<Dispatcher> disp;
-    ComputeError cerr;
-    if (!Dispatcher::create(kernels_path, phase0_kernels_path, disp, cerr) || !disp) {
-        fprintf(stderr, "FAIL: Dispatcher::create failed: %s\n", cerr.format().c_str());
-        return 1;
+        return fail_run("weight_store_open", werr.field, "WeightStore::open failed: " + werr.format(), 1);
     }
 
     SourceGateCheckResult gate_check;
     if (!validate_qwen4_source_gates(*store, 0, gate_check, cerr)) {
-        fprintf(stderr, "FAIL: validate_qwen4_source_gates failed: %s\n", cerr.format().c_str());
-        return 1;
+        return fail_run("source_gates", cerr.field, "validate_qwen4_source_gates failed: " + cerr.format(), 1);
     }
     printf("Source lookup PASS: %s (%dx%d, shard=%s, nonfinite=%u), %s (%dx%d, shard=%s, nonfinite=%u)\n",
            gate_check.router_tensor.c_str(), gate_check.router_rows, gate_check.router_k,
@@ -322,27 +333,24 @@ int main(int argc, char **argv) {
     // Load the entire global exc.bin + 8 zero bytes of f11::kSlack.
     const auto &es = store->catalog().expert_store;
     if (es.layers.empty() || es.layers[0].projections.empty()) {
-        fprintf(stderr, "FAIL: empty expert store\n");
-        return 1;
+        return fail_run("expert_store", "", "empty expert store", 1);
     }
 
     ExpertDescriptor probe_slot;
     if (!store->locate_expert(ExpertGroup::kMain, 0, 0, probe_slot, werr)) {
-        fprintf(stderr, "FAIL: locate_expert probe failed: %s\n", werr.format().c_str());
-        return 1;
+        return fail_run("locate_expert", werr.field, "locate_expert probe failed: " + werr.format(), 1);
     }
     const ByteRange full_exc_range{probe_slot.combined_exception_range.file_id, 0ull, es.esc_total};
     DeviceBuffer global_exc_buf;
     const uint64_t g_alloc_bytes = es.esc_total + f11::kSlack;
     if (!disp->alloc_shared(g_alloc_bytes, global_exc_buf, cerr)) {
-        fprintf(stderr, "FAIL: alloc global exc.bin (%llu bytes) failed: %s\n",
-                (unsigned long long)g_alloc_bytes, cerr.format().c_str());
-        return 1;
+        return fail_run("alloc_global_exceptions", cerr.field,
+                        "alloc global exc.bin (" + std::to_string(g_alloc_bytes) + " bytes) failed: " + cerr.format(),
+                        1);
     }
     memset(global_exc_buf.contents(), 0, g_alloc_bytes);
     if (!store->read_into(full_exc_range, static_cast<uint8_t *>(global_exc_buf.contents()), es.esc_total, werr)) {
-        fprintf(stderr, "FAIL: reading global exc.bin failed: %s\n", werr.format().c_str());
-        return 1;
+        return fail_run("read_global_exceptions", werr.field, "reading global exc.bin failed: " + werr.format(), 1);
     }
 
     struct TargetExpert {
@@ -365,13 +373,13 @@ int main(int argc, char **argv) {
     uint64_t total_exc_bytes = 0;
 
     for (size_t ti = 0; ti < 3; ++ti) {
+        const std::string target_name = std::string(expert_group_name(targets[ti].group)) + " L" +
+                                        std::to_string(targets[ti].layer) + " E" + std::to_string(targets[ti].expert);
         ValidatedExpertSlot slot;
         if (!load_and_validate_expert_slot(*store, targets[ti].group, targets[ti].layer, targets[ti].expert,
                                            kQwen4SlotBytes, /*require_finite_weights=*/true, slot, cerr)) {
-            fprintf(stderr, "FAIL: load_and_validate_expert_slot (%s L%u E%u): %s\n",
-                    expert_group_name(targets[ti].group), targets[ti].layer, targets[ti].expert,
-                    cerr.format().c_str());
-            return 1;
+            return fail_run("load_expert_slot", cerr.field,
+                            "load_and_validate_expert_slot (" + target_name + "): " + cerr.format(), 1);
         }
         total_packed_bytes += slot.desc.slot_range.length;
         total_exc_bytes += slot.desc.combined_exception_range.length;
@@ -379,10 +387,8 @@ int main(int argc, char **argv) {
         if (!run_single_expert_parity(*disp, slot, &global_exc_buf, x_ffn, x_down_indep,
                                       /*run_phase0_controls=*/true, /*require_finite_outputs=*/true,
                                       results[ti], cerr)) {
-            fprintf(stderr, "FAIL: run_single_expert_parity (%s L%u E%u): %s\n",
-                    expert_group_name(targets[ti].group), targets[ti].layer, targets[ti].expert,
-                    cerr.format().c_str());
-            return 1;
+            return fail_run("single_expert_parity", cerr.field,
+                            "run_single_expert_parity (" + target_name + "): " + cerr.format(), 1);
         }
         print_trace_summary(results[ti]);
         if (!results[ti].passed) all_passed = false;
@@ -393,21 +399,8 @@ int main(int argc, char **argv) {
     const auto &cat = store->catalog();
 
     std::ostringstream js;
-    js << "{\n";
-    js << "  \"schema_version\": 1,\n";
-    js << "  \"kind\": \"real_checkpoint_sample\",\n";
-    js << "  \"run_id\": " << json_escape(run_id) << ",\n";
-    js << "  \"started_utc\": " << json_escape(started_utc) << ",\n";
-    js << "  \"finished_utc\": " << json_escape(utc_now_iso()) << ",\n";
-    js << "  \"status\": " << json_escape(all_passed ? "passed" : "failed") << ",\n";
-    js << "  \"passed\": " << (all_passed ? "true" : "false") << ",\n";
-    js << "  \"mode\": " << json_escape(mode) << ",\n";
-    js << "  \"seed\": " << seed << ",\n";
-#ifdef STBL_REPO_REVISION
-    js << "  \"repo_revision\": " << json_escape(STBL_REPO_REVISION) << ",\n";
-#else
-    js << "  \"repo_revision\": \"unknown\",\n";
-#endif
+    js << header_json(header, all_passed);
+    js << "  \"error\": null,\n";
     js << "  \"expected_revision\": " << json_escape(spec.expected_revision) << ",\n";
     js << "  \"expert_tag\": " << json_escape(cat.expert_store.tag) << ",\n";
     js << "  \"resident_tag\": " << json_escape(cat.resident_store.tag) << ",\n";
@@ -459,21 +452,8 @@ int main(int argc, char **argv) {
     js << "  ]\n";
     js << "}\n";
 
-    const std::string json_text = js.str();
-    if (!json_path.empty()) {
-        if (!atomic_write_text(json_path, json_text)) {
-            fprintf(stderr, "FATAL: failed writing JSON report\n");
-            return 1;
-        }
-    }
-    if (!runs_dir.empty()) {
-        const std::string rdir = runs_dir + "/" + run_id;
-        mkdir(runs_dir.c_str(), 0755);
-        mkdir(rdir.c_str(), 0755);
-        if (!atomic_write_text(rdir + "/phase2-real-" + mode + ".json", json_text)) {
-            fprintf(stderr, "FATAL: failed writing versioned JSON report\n");
-            return 1;
-        }
+    if (!write_run_reports(json_path, runs_dir, header.run_id, report_name, js.str())) {
+        return 1;
     }
 
     if (all_passed) {

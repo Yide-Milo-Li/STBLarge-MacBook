@@ -231,6 +231,7 @@ bool wait_and_check_cmd(id<MTLCommandBuffer> cmd, const char *stage, ComputeErro
 struct DeviceBuffer::Impl {
     StblMTLBuffer mtl_buf = nil;
     uint64_t length = 0;
+    F11KBindingTable f11_k_bindings;
 };
 
 DeviceBuffer::DeviceBuffer() = default;
@@ -297,6 +298,10 @@ bool Dispatcher::create(const std::string &kernels_path,
         if (!phase0_kernels_path.empty()) {
             if (!read_file_string(phase0_kernels_path, phase0_src, "phase0_kernels_path", err)) {
                 return false;
+            }
+            // A named but empty file would otherwise read as "no controls requested".
+            if (phase0_src.empty()) {
+                return set_err(err, "phase0_kernels_path", "Phase 0 kernel source is empty: " + phase0_kernels_path);
             }
         }
 
@@ -454,6 +459,15 @@ bool Dispatcher::alloc_shared(uint64_t bytes, DeviceBuffer &out, ComputeError &e
     }
 }
 
+bool Dispatcher::bind_f11_k_block(DeviceBuffer &weights, const F11KBinding &binding, ComputeError &err) const {
+    err = ComputeError{};
+    if (!weights.valid()) {
+        return set_err(err, "weights", "null or invalid DeviceBuffer");
+    }
+    return weights.impl_->f11_k_bindings.bind(static_cast<const uint8_t *>(weights.contents()),
+                                              weights.bytes(), binding, err);
+}
+
 bool Dispatcher::run_f11_decode(const DecodeView &view, const DecodeBuffers &bufs, ComputeError &err) const {
     if (!validate_decode_view(view, err)) {
         return false;
@@ -461,6 +475,10 @@ bool Dispatcher::run_f11_decode(const DecodeView &view, const DecodeBuffers &buf
     if (!check_buf_matches(bufs.weights, view.weights, "weights", err) ||
         !check_buf_matches(bufs.exceptions, view.exceptions, "exceptions", err) ||
         !check_buf_matches(bufs.output_bf16, view.output_bf16, "output_bf16", err)) {
+        return false;
+    }
+    if (!bufs.weights->impl_->f11_k_bindings.match(view.weights, view.rows, view.k,
+                                                   view.exception_base, view.exception_length, err)) {
         return false;
     }
 
@@ -503,7 +521,9 @@ bool Dispatcher::run_gemv(const ProjectionView &view, const ProjectionBuffers &b
         return false;
     }
     if (view.layout == WeightLayout::kF11K &&
-        !check_buf_matches(bufs.exceptions, view.exceptions, "exceptions", err)) {
+        (!check_buf_matches(bufs.exceptions, view.exceptions, "exceptions", err) ||
+         !bufs.weights->impl_->f11_k_bindings.match(view.weights, view.rows, view.k,
+                                                    view.exception_base, view.exception_length, err))) {
         return false;
     }
     const bool has_bf16 = (view.output_flags & kOutputBf16) != 0;

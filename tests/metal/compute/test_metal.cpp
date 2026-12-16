@@ -23,10 +23,12 @@
 #include "metal/compute/types.h"
 #include "metal/compute/validate.h"
 #include "models/qwen4_moe/metal/expert_single.h"
+#include "report.h"
 
 namespace {
 
 using namespace stbl::metal::compute;
+using namespace stbl::metal::compute::report;
 using namespace stbl::metal::weights;
 using namespace stbl::models::qwen4_moe::metal;
 
@@ -68,56 +70,6 @@ uint16_t gen_finite_weight_bf16(SplitMix64 &rng, double outlier_prob) {
         exp_b = static_cast<uint16_t>(118u + ((r >> 8) % 7u));
     }
     return static_cast<uint16_t>((sign << 15) | (exp_b << 7) | mant);
-}
-
-std::string json_escape(const std::string &s) {
-    std::string out = "\"";
-    for (char c : s) {
-        switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default: out += c; break;
-        }
-    }
-    out += "\"";
-    return out;
-}
-
-std::string utc_now_iso() {
-    std::time_t now = std::time(nullptr);
-    std::tm tm_utc{};
-    gmtime_r(&now, &tm_utc);
-    char buf[32];
-    strftime(buf, sizeof buf, "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
-    return buf;
-}
-
-std::string make_run_id() {
-    std::time_t now = std::time(nullptr);
-    std::tm tm_utc{};
-    gmtime_r(&now, &tm_utc);
-    char buf[32];
-    strftime(buf, sizeof buf, "%Y%m%dT%H%M%SZ", &tm_utc);
-    return std::string(buf) + "-" + std::to_string(static_cast<unsigned long>(getpid()));
-}
-
-bool atomic_write_text(const std::string &path, const std::string &text) {
-    const std::string tmp = path + ".tmp." + std::to_string(static_cast<unsigned long>(getpid()));
-    FILE *f = fopen(tmp.c_str(), "wb");
-    if (!f) return false;
-    const bool ok = (fwrite(text.data(), 1, text.size(), f) == text.size()) && (fflush(f) == 0);
-    if (fclose(f) != 0 || !ok) {
-        unlink(tmp.c_str());
-        return false;
-    }
-    if (rename(tmp.c_str(), path.c_str()) != 0) {
-        unlink(tmp.c_str());
-        return false;
-    }
-    return true;
 }
 
 void build_rebased_copy(const uint8_t *src_blk, int32_t rows, int32_t k, uint64_t exc_base, uint8_t *dst_blk) {
@@ -176,8 +128,17 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) seed = strtoull(argv[++i], nullptr, 10);
     }
 
-    const std::string run_id = make_run_id();
-    const std::string started_utc = utc_now_iso();
+    RunHeader header;
+    header.kind = "synthetic_compute_gate";
+    header.run_id = make_run_id();
+    header.started_utc = utc_now_iso();
+    header.seed = seed;
+#ifdef STBL_REPO_REVISION
+    header.repo_revision = STBL_REPO_REVISION;
+#else
+    header.repo_revision = "unknown";
+#endif
+    const std::string report_name = "phase2-metal-synthetic.json";
 
     // 1. Missing kernel source must fail cleanly.
     {
@@ -192,6 +153,14 @@ int main(int argc, char **argv) {
     ComputeError err;
     if (!Dispatcher::create(kernels_path, phase0_kernels_path, disp, err) || !disp) {
         fprintf(stderr, "FATAL: Dispatcher::create failed: %s\n", err.format().c_str());
+        // Leave a failed report for this run, so the report of an earlier pass is not read as its result.
+        PathRedactor redact;
+        redact.add(kernels_path, "<kernels>");
+        redact.add(phase0_kernels_path, "<phase0-kernels>");
+        if (const char *home = getenv("HOME")) redact.add(home, "<home>");
+        write_run_reports(json_path, runs_dir, header.run_id, report_name,
+                          failure_report_json(header, "dispatcher_create", err.field,
+                                              redact.apply("Dispatcher::create failed: " + err.format())));
         return 1;
     }
     const auto &caps = disp->device_caps();
@@ -227,6 +196,8 @@ int main(int argc, char **argv) {
               "all65k_alloc", err.format());
 
         memcpy(w_buf.contents(), blk.data(), blk_bytes);
+        CHECK(disp->bind_f11_k_block(w_buf, F11KBinding{0, rows, k, exc_base, esc.size()}, err),
+              "all65k_bind", err.format());
         build_rebased_copy(blk.data(), rows, k, exc_base, static_cast<uint8_t *>(rebased_buf.contents()));
         memset(exc_b_buf.contents(), 0, b_exc_len);
         memcpy(exc_b_buf.contents(), esc.data(), esc.size());
@@ -315,6 +286,8 @@ int main(int argc, char **argv) {
 
         memcpy(w_bf16_buf.contents(), w.data(), n * 2ull);
         memcpy(w_f11_buf.contents(), blk.data(), blk_bytes);
+        CHECK(disp->bind_f11_k_block(w_f11_buf, F11KBinding{0, rows, k, exc_base, esc.size()}, err),
+              "gpu_edge_bind", err.format());
         memset(exc_b_buf.contents(), 0, b_exc_len);
         if (!esc.empty()) memcpy(exc_b_buf.contents(), esc.data(), esc.size());
         memset(exc_g_buf.contents(), 0, g_exc_len);
@@ -426,6 +399,8 @@ int main(int argc, char **argv) {
 
         memcpy(w_bf16_buf.contents(), w.data(), nw * 2ull);
         memcpy(w_f11_buf.contents(), blk.data(), blk_bytes);
+        CHECK(disp->bind_f11_k_block(w_f11_buf, F11KBinding{0, sc.rows, sc.k, exc_base, esc.size()}, err),
+              sc.name, err.format());
         build_rebased_copy(blk.data(), sc.rows, sc.k, exc_base, static_cast<uint8_t *>(reb_buf.contents()));
         memset(exc_b_buf.contents(), 0, b_exc_len);
         if (!esc.empty()) memcpy(exc_b_buf.contents(), esc.data(), esc.size());
@@ -507,6 +482,8 @@ int main(int argc, char **argv) {
         CHECK(disp->alloc_shared(slot_b_off + blk_bytes, shared_w, err), "noncontig_alloc", err.format());
         memset(shared_w.contents(), 0xA5, shared_w.bytes());
         memcpy(static_cast<uint8_t *>(shared_w.contents()) + slot_b_off, blk_empty.data(), blk_bytes);
+        CHECK(disp->bind_f11_k_block(shared_w, F11KBinding{slot_b_off, rows, k, 777ull, 0ull}, err),
+              "noncontig_bind", err.format());
 
         // Empty window at nonzero base (bounded: 8 bytes slack; global: 777 + 8 bytes at logical end).
         DeviceBuffer exc_empty_b, exc_empty_g, x_buf, y16, y32;
@@ -565,6 +542,9 @@ int main(int argc, char **argv) {
             memset(eg.contents(), 0, g_len);
             memcpy(static_cast<uint8_t *>(eg.contents()) + base, esc_m.data(), esc_m.size());
             memcpy(shared_w.contents(), blk_m.data(), blk_bytes);
+            // The block at offset 0 is rewritten for each residue, so it is bound again each time.
+            CHECK(disp->bind_f11_k_block(shared_w, F11KBinding{0, rows, k, base, esc_m.size()}, err),
+                  "mod4_bind", err.format());
 
             ProjectionView pvm = pv;
             pvm.weights = shared_w.slice(0, blk_bytes);
@@ -738,6 +718,71 @@ int main(int argc, char **argv) {
               "chain_parity", err.ok() ? "parity failure recorded" : err.format());
         reports.push_back({"synthetic_qwen4_chain", kQwen4GateUpRows, kQwen4HiddenSize,
                            chain_res.chained_gate_up.fallback_groups, chain_res.passed});
+
+        // 8a. Each SwiGLU FP32 comparison between an F11 path and the BF16 path must fail on a
+        // one-bit difference, and on nothing else: one failure, at the flipped word.
+        {
+            const int before = g_failures;
+            struct FaultCase {
+                ParityFaultStage stage;
+                const char *failure_stage;
+            };
+            const FaultCase fault_cases[] = {
+                {ParityFaultStage::kSwiGluMidF32F11Bounded, "swiglu_mid_f32_f11_vs_bf16"},
+                {ParityFaultStage::kSwiGluSiluF32F11Bounded, "swiglu_silu_f32_f11_vs_bf16"},
+                {ParityFaultStage::kSwiGluMidF32F11Global, "swiglu_mid_f32_f11_global_vs_bf16"},
+                {ParityFaultStage::kSwiGluSiluF32F11Global, "swiglu_silu_f32_f11_global_vs_bf16"},
+            };
+            for (const auto &fc : fault_cases) {
+                ParityFault fault;
+                fault.stage = fc.stage;
+                fault.index = 3;
+                fault.xor_bits = 1u;
+                SingleExpertRunResult fault_res;
+                const bool ran = run_single_expert_parity(*disp, slot, &global_exc_buf, x_ffn, x_down,
+                                                          /*run_phase0_controls=*/true,
+                                                          /*require_finite_outputs=*/true,
+                                                          fault_res, err, &fault);
+                const bool caught =
+                    ran && !fault_res.passed && fault_res.failures.size() == 1 &&
+                    fault_res.failures[0].stage == fc.failure_stage && fault_res.failures[0].index == 3 &&
+                    (fault_res.failures[0].expected_bits ^ fault_res.failures[0].actual_bits) == 1u;
+                CHECK(caught, fc.failure_stage,
+                      ran ? "one-bit fault was not reported as exactly this stage's failure" : err.format());
+            }
+            reports.push_back({"swiglu_f32_fault_injection", kQwen4MoeInter, 2, 0, g_failures == before});
+        }
+
+        // 8b. Phase 0 controls that were asked for must run or fail the call, never be skipped.
+        {
+            const int before = g_failures;
+            std::unique_ptr<Dispatcher> no_p0;
+            ComputeError p0_err;
+            CHECK(Dispatcher::create(kernels_path, "", no_p0, p0_err) && no_p0 && !no_p0->has_phase0_controls(),
+                  "no_phase0_create", p0_err.format());
+            if (no_p0) {
+                SingleExpertRunResult skipped_res;
+                CHECK(!run_single_expert_parity(*no_p0, slot, &global_exc_buf, x_ffn, x_down,
+                                                /*run_phase0_controls=*/true, /*require_finite_outputs=*/true,
+                                                skipped_res, p0_err) &&
+                          p0_err.field == "phase0" && !skipped_res.passed,
+                      "phase0_required", "requested Phase 0 controls were skipped instead of failing");
+            }
+
+            // An empty Phase 0 kernel file is a broken control set, not a request for none.
+            std::string empty_path = "/tmp/phase2_empty_phase0.XXXXXX";
+            const int fd = mkstemp(&empty_path[0]);
+            CHECK(fd >= 0, "empty_phase0_tmp", "mkstemp failed");
+            if (fd >= 0) {
+                close(fd);
+                std::unique_ptr<Dispatcher> empty_p0;
+                CHECK(!Dispatcher::create(kernels_path, empty_path, empty_p0, p0_err) && !empty_p0 &&
+                          p0_err.field == "phase0_kernels_path",
+                      "empty_phase0_rejected", "empty Phase 0 kernel file was accepted");
+                unlink(empty_path.c_str());
+            }
+            reports.push_back({"phase0_controls_required", 0, 0, 0, g_failures == before});
+        }
     }
 
     // 9. Malformed views must be rejected BEFORE dispatch without touching canary output buffers.
@@ -790,24 +835,196 @@ int main(int argc, char **argv) {
               "malformed_swiglu_canary", "output buffer modified on rejected swiglu");
     }
 
+    // 10. An F11 view is dispatched only with the exception range its block was validated
+    // against. A view that declares another range would send the kernel's cursor outside the
+    // bytes the caller bound, so it must be rejected before dispatch.
+    {
+        const int before = g_failures;
+        const int32_t rows = 16, k = 512;
+        const size_t nw = static_cast<size_t>(rows) * k;
+        const uint64_t blk_bytes = f11::expert_block_bytes(rows, k);
+        SplitMix64 rng(seed + 9000ull);
+        std::vector<uint16_t> w_a(nw), w_b(nw);
+        for (auto &v : w_a) v = gen_finite_weight_bf16(rng, 0.03);
+        for (auto &v : w_b) v = gen_finite_weight_bf16(rng, 0.06);
+        auto x = make_dense_bf16_vec(k, seed + 9001ull, 1.0f);
+
+        // Two slots, A then B, sharing one weight buffer and one exception list.
+        const uint64_t base_a = 400ull;
+        std::vector<uint8_t> blk_a(blk_bytes, 0), blk_b(blk_bytes, 0), esc_a, esc_b;
+        CHECK(f11::encode_k(w_a.data(), rows, k, blk_a.data(), esc_a, base_a) && !esc_a.empty(),
+              "bind_enc_a", "encode_k failed or produced no exceptions");
+        const uint64_t base_b = base_a + esc_a.size();
+        CHECK(f11::encode_k(w_b.data(), rows, k, blk_b.data(), esc_b, base_b) && !esc_b.empty(),
+              "bind_enc_b", "encode_k failed or produced no exceptions");
+        const uint64_t len_a = esc_a.size();
+        const uint64_t len_b = esc_b.size();
+
+        const uint64_t off_a = 0ull, off_b = blk_bytes;
+        const uint64_t win_a_len = std::max(len_a + f11::kSlack, (len_a & ~3ull) + 8ull);
+        const uint64_t list_len = base_b + len_b + f11::kSlack;
+        const uint64_t dec_bytes = nw * 2ull;
+        DeviceBuffer w_buf, win_a, list_buf, x_buf, y16, y32, dec_out;
+        CHECK(disp->alloc_shared(2ull * blk_bytes, w_buf, err) &&
+                  disp->alloc_shared(win_a_len, win_a, err) &&
+                  disp->alloc_shared(list_len, list_buf, err) &&
+                  disp->alloc_shared(k * 2ull, x_buf, err) &&
+                  disp->alloc_shared(rows * 2ull, y16, err) &&
+                  disp->alloc_shared(rows * 4ull, y32, err) &&
+                  disp->alloc_shared(dec_bytes, dec_out, err),
+              "bind_alloc", err.format());
+        memcpy(static_cast<uint8_t *>(w_buf.contents()) + off_a, blk_a.data(), blk_bytes);
+        memcpy(static_cast<uint8_t *>(w_buf.contents()) + off_b, blk_b.data(), blk_bytes);
+        memset(win_a.contents(), 0, win_a_len);
+        memcpy(win_a.contents(), esc_a.data(), len_a);
+        memset(list_buf.contents(), 0, list_len);
+        memcpy(static_cast<uint8_t *>(list_buf.contents()) + base_a, esc_a.data(), len_a);
+        memcpy(static_cast<uint8_t *>(list_buf.contents()) + base_b, esc_b.data(), len_b);
+        memcpy(x_buf.contents(), x.data(), k * 2ull);
+
+        const auto fill_canaries = [&]() {
+            memset(y16.contents(), 0x5A, rows * 2ull);
+            memset(y32.contents(), 0x5A, rows * 4ull);
+            memset(dec_out.contents(), 0x5A, dec_bytes);
+        };
+        const auto canaries_intact = [&]() {
+            const auto all_5a = [](const void *p, uint64_t n) {
+                const auto *b = static_cast<const uint8_t *>(p);
+                for (uint64_t i = 0; i < n; ++i) {
+                    if (b[i] != 0x5A) return false;
+                }
+                return true;
+            };
+            return all_5a(y16.contents(), rows * 2ull) && all_5a(y32.contents(), rows * 4ull) &&
+                   all_5a(dec_out.contents(), dec_bytes);
+        };
+        fill_canaries();
+
+        // The views a caller would build for slot A: bounded window and global list.
+        ProjectionView pv_a;
+        pv_a.rows = rows;
+        pv_a.k = k;
+        pv_a.layout = WeightLayout::kF11K;
+        pv_a.weights = w_buf.slice(off_a, blk_bytes);
+        pv_a.exception_mode = ExceptionBindingMode::kBoundedWindow;
+        pv_a.exceptions = win_a.slice(0, win_a_len);
+        pv_a.exception_base = base_a;
+        pv_a.exception_length = len_a;
+        pv_a.input = x_buf.slice(0, k * 2ull);
+        pv_a.output_bf16 = y16.slice(0, rows * 2ull);
+        pv_a.output_f32 = y32.slice(0, rows * 4ull);
+        pv_a.output_flags = kOutputBf16 | kOutputF32;
+
+        DecodeView dv_a;
+        dv_a.rows = rows;
+        dv_a.k = k;
+        dv_a.weights = pv_a.weights;
+        dv_a.exception_mode = ExceptionBindingMode::kBoundedWindow;
+        dv_a.exceptions = pv_a.exceptions;
+        dv_a.exception_base = base_a;
+        dv_a.exception_length = len_a;
+        dv_a.output_bf16 = dec_out.slice(0, dec_bytes);
+
+        const auto gemv_rejected = [&](const ProjectionView &pv, const DeviceBuffer &exc) {
+            ComputeError rej;
+            return !disp->run_gemv(pv, {&w_buf, &exc, &x_buf, &y16, &y32}, rej) && rej.field == "f11_binding";
+        };
+        const auto decode_rejected = [&](const DecodeView &dv, const DeviceBuffer &exc) {
+            ComputeError rej;
+            return !disp->run_f11_decode(dv, {&w_buf, &exc, &dec_out}, rej) && rej.field == "f11_binding";
+        };
+
+        // (a) The block holds exceptions, the view declares none and binds an 8-byte window, so a
+        // kernel that ran would read exception bytes past that window. Nothing is bound yet, so both entry points must refuse it.
+        {
+            ProjectionView pv = pv_a;
+            pv.exception_length = 0ull;
+            pv.exceptions = win_a.slice(0, f11::kSlack);
+            DecodeView dv = dv_a;
+            dv.exception_length = 0ull;
+            dv.exceptions = pv.exceptions;
+            CHECK(gemv_rejected(pv, win_a), "bind_unbound_gemv", "unbound F11 view with declared length 0 was dispatched");
+            CHECK(decode_rejected(dv, win_a), "bind_unbound_decode", "unbound F11 decode with declared length 0 was dispatched");
+        }
+
+        // (b) Binding itself checks the records: a wrong length or base cannot be bound, and a
+        // failed bind leaves the block unbound.
+        ComputeError bind_err;
+        CHECK(!disp->bind_f11_k_block(w_buf, F11KBinding{off_a, rows, k, base_a, 0ull}, bind_err) &&
+                  bind_err.field == "f11_records",
+              "bind_wrong_length", "binding with exception_length 0 was accepted");
+        CHECK(!disp->bind_f11_k_block(w_buf, F11KBinding{off_a, rows, k, base_a + 4ull, len_a}, bind_err) &&
+                  bind_err.field == "f11_records",
+              "bind_wrong_base", "binding with a shifted exception_base was accepted");
+        CHECK(!disp->bind_f11_k_block(w_buf, F11KBinding{off_a, rows, k, base_b, len_b}, bind_err) &&
+                  bind_err.field == "f11_records",
+              "bind_cross_slot", "slot A was bound to slot B's exception range");
+        CHECK(gemv_rejected(pv_a, win_a), "bind_failed_leaves_unbound", "a failed bind left a usable binding");
+
+        // (c) With both slots bound correctly, a view that departs from the binding is refused.
+        CHECK(disp->bind_f11_k_block(w_buf, F11KBinding{off_a, rows, k, base_a, len_a}, bind_err) &&
+                  disp->bind_f11_k_block(w_buf, F11KBinding{off_b, rows, k, base_b, len_b}, bind_err),
+              "bind_ok", bind_err.format());
+        {
+            ProjectionView pv = pv_a;
+            pv.exception_length = len_a - 1ull;
+            CHECK(gemv_rejected(pv, win_a), "view_wrong_length", "view with a short exception_length was dispatched");
+            DecodeView dv = dv_a;
+            dv.exception_length = len_a - 1ull;
+            CHECK(decode_rejected(dv, win_a), "decode_wrong_length", "decode with a short exception_length was dispatched");
+
+            pv = pv_a;
+            pv.exception_base = base_a + 4ull;
+            CHECK(gemv_rejected(pv, win_a), "view_wrong_base", "view with a shifted exception_base was dispatched");
+            dv = dv_a;
+            dv.exception_base = base_a + 4ull;
+            CHECK(decode_rejected(dv, win_a), "decode_wrong_base", "decode with a shifted exception_base was dispatched");
+
+            // Cross-slot: slot A's block with slot B's range on the shared list, and the reverse.
+            pv = pv_a;
+            pv.exception_mode = ExceptionBindingMode::kGlobalList;
+            pv.exceptions = list_buf.slice(0, list_len);
+            pv.exception_base = base_b;
+            pv.exception_length = len_b;
+            CHECK(gemv_rejected(pv, list_buf), "view_cross_slot_a", "slot A was dispatched with slot B's range");
+            pv.weights = w_buf.slice(off_b, blk_bytes);
+            pv.exception_base = base_a;
+            pv.exception_length = len_a;
+            CHECK(gemv_rejected(pv, list_buf), "view_cross_slot_b", "slot B was dispatched with slot A's range");
+
+            // An offset inside a bound block is not itself bound.
+            pv = pv_a;
+            pv.weights = w_buf.slice(off_a + 16ull, blk_bytes);
+            CHECK(gemv_rejected(pv, win_a), "view_unbound_offset", "view at an unbound offset was dispatched");
+        }
+        CHECK(canaries_intact(), "bind_canary", "an output buffer was written by a rejected F11 dispatch");
+
+        // (d) The matching views still run and agree with the host reference.
+        std::vector<float> ref_a(rows), ref_b(rows);
+        gemv_bf16_ref(w_a.data(), rows, k, x.data(), ref_a.data(), nullptr);
+        gemv_bf16_ref(w_b.data(), rows, k, x.data(), ref_b.data(), nullptr);
+        CHECK(disp->run_gemv(pv_a, {&w_buf, &win_a, &x_buf, &y16, &y32}, err), "bind_ok_gemv_a", err.format());
+        CHECK(memcmp(y32.contents(), ref_a.data(), rows * 4ull) == 0, "bind_ok_gemv_a_cmp", "slot A bounded mismatch");
+        ProjectionView pv_b = pv_a;
+        pv_b.weights = w_buf.slice(off_b, blk_bytes);
+        pv_b.exception_mode = ExceptionBindingMode::kGlobalList;
+        pv_b.exceptions = list_buf.slice(0, list_len);
+        pv_b.exception_base = base_b;
+        pv_b.exception_length = len_b;
+        CHECK(disp->run_gemv(pv_b, {&w_buf, &list_buf, &x_buf, &y16, &y32}, err), "bind_ok_gemv_b", err.format());
+        CHECK(memcmp(y32.contents(), ref_b.data(), rows * 4ull) == 0, "bind_ok_gemv_b_cmp", "slot B global mismatch");
+        CHECK(disp->run_f11_decode(dv_a, {&w_buf, &win_a, &dec_out}, err), "bind_ok_decode_a", err.format());
+        CHECK(memcmp(dec_out.contents(), w_a.data(), dec_bytes) == 0, "bind_ok_decode_a_cmp", "slot A decode mismatch");
+
+        reports.push_back({"exception_binding_rejections", rows, k, 0, g_failures == before});
+    }
+
     const bool all_passed = (g_failures == 0);
 
     // Build versioned JSON report (no machine paths).
     std::ostringstream js;
-    js << "{\n";
-    js << "  \"schema_version\": 1,\n";
-    js << "  \"kind\": \"synthetic_compute_gate\",\n";
-    js << "  \"run_id\": " << json_escape(run_id) << ",\n";
-    js << "  \"started_utc\": " << json_escape(started_utc) << ",\n";
-    js << "  \"finished_utc\": " << json_escape(utc_now_iso()) << ",\n";
-    js << "  \"status\": " << json_escape(all_passed ? "passed" : "failed") << ",\n";
-    js << "  \"passed\": " << (all_passed ? "true" : "false") << ",\n";
-#ifdef STBL_REPO_REVISION
-    js << "  \"repo_revision\": " << json_escape(STBL_REPO_REVISION) << ",\n";
-#else
-    js << "  \"repo_revision\": \"unknown\",\n";
-#endif
-    js << "  \"seed\": " << seed << ",\n";
+    js << header_json(header, all_passed);
+    js << "  \"error\": null,\n";
     js << "  \"kernel_sha256\": " << json_escape(settings.kernel_sha256) << ",\n";
     js << "  \"phase0_kernel_sha256\": " << json_escape(settings.phase0_kernel_sha256) << ",\n";
     js << "  \"device\": {\n";
@@ -843,21 +1060,8 @@ int main(int argc, char **argv) {
     js << "  \"failures_count\": " << g_failures << "\n";
     js << "}\n";
 
-    const std::string json_text = js.str();
-    if (!json_path.empty()) {
-        if (!atomic_write_text(json_path, json_text)) {
-            fprintf(stderr, "FATAL: failed writing JSON report\n");
-            return 1;
-        }
-    }
-    if (!runs_dir.empty()) {
-        const std::string rdir = runs_dir + "/" + run_id;
-        mkdir(runs_dir.c_str(), 0755);
-        mkdir(rdir.c_str(), 0755);
-        if (!atomic_write_text(rdir + "/phase2-metal-synthetic.json", json_text)) {
-            fprintf(stderr, "FATAL: failed writing versioned JSON report\n");
-            return 1;
-        }
+    if (!write_run_reports(json_path, runs_dir, header.run_id, report_name, js.str())) {
+        return 1;
     }
 
     if (all_passed) {

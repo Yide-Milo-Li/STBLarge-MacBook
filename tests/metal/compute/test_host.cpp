@@ -12,6 +12,7 @@
 #include "metal/compute/types.h"
 #include "metal/compute/validate.h"
 #include "metal/weights/store.h"
+#include "report.h"
 
 namespace {
 
@@ -398,6 +399,198 @@ void test_views_and_validators() {
     }
 }
 
+// A packed block is tied to one exception range by a full check at load time; every other
+// range, shape or offset must be refused both when binding and when a view is matched.
+void test_f11_k_bindings() {
+    const int32_t rows = 16, k = 512;
+    const size_t nw = static_cast<size_t>(rows) * k;
+    const uint64_t blk_bytes = f11::expert_block_bytes(rows, k);
+
+    // Two slots, A then B, in one weight buffer; their exceptions are consecutive in one list.
+    const auto w_a = make_dense_bf16_vec(nw, 4101ULL, 1.0f);
+    const auto w_b = make_dense_bf16_vec(nw, 4102ULL, 8.0f);
+    std::vector<uint8_t> buf(2 * blk_bytes, 0), esc_a, esc_b;
+    const uint64_t base_a = 400ull;
+    CHECK(f11::encode_k(w_a.data(), rows, k, buf.data(), esc_a, base_a) && !esc_a.empty(),
+          "bind_enc_a", "encode_k failed or produced no exceptions");
+    const uint64_t base_b = base_a + esc_a.size();
+    CHECK(f11::encode_k(w_b.data(), rows, k, buf.data() + blk_bytes, esc_b, base_b) && !esc_b.empty(),
+          "bind_enc_b", "encode_k failed or produced no exceptions");
+    const uint64_t len_a = esc_a.size();
+    const uint64_t len_b = esc_b.size();
+    const F11KBinding bind_a{0ull, rows, k, base_a, len_a};
+    const F11KBinding bind_b{blk_bytes, rows, k, base_b, len_b};
+
+    ComputeError err;
+    CHECK(validate_f11_k_block(buf.data(), buf.size(), bind_a, err), "blk_a_ok", err.format());
+    CHECK(validate_f11_k_block(buf.data(), buf.size(), bind_b, err), "blk_b_ok", err.format());
+
+    const auto rejects = [&](F11KBinding b, const char *field) {
+        return !validate_f11_k_block(buf.data(), buf.size(), b, err) && err.field == field;
+    };
+    {
+        auto b = bind_a;
+        b.exception_length = 0;  // exceptions present in the block, none declared
+        CHECK(rejects(b, "f11_records"), "blk_rej_len_zero", err.format());
+        b.exception_length = len_a - 1;
+        CHECK(rejects(b, "f11_records"), "blk_rej_len_short", err.format());
+        b.exception_length = len_a + 1;
+        CHECK(rejects(b, "f11_records"), "blk_rej_len_long", err.format());
+    }
+    {
+        auto b = bind_a;
+        b.exception_base = base_a + 4;
+        CHECK(rejects(b, "f11_records"), "blk_rej_base", err.format());
+    }
+    {
+        auto b = bind_a;  // slot A's block with slot B's exception range
+        b.exception_base = base_b;
+        b.exception_length = len_b;
+        CHECK(rejects(b, "f11_records"), "blk_rej_cross_slot", err.format());
+    }
+    {
+        auto b = bind_a;
+        b.offset_bytes = 8;
+        CHECK(rejects(b, "weights"), "blk_rej_align", err.format());
+        b.offset_bytes = 2 * blk_bytes;  // starts at the end of the buffer
+        CHECK(rejects(b, "weights"), "blk_rej_bounds", err.format());
+        b.offset_bytes = UINT64_MAX - 15ull;
+        CHECK(rejects(b, "weights"), "blk_rej_u64_ov", err.format());
+    }
+    {
+        auto b = bind_a;
+        b.rows = 1;
+        CHECK(rejects(b, "shape"), "blk_rej_shape", err.format());
+    }
+    {
+        auto b = bind_a;
+        b.exception_base = 0xfffffff0ull;
+        b.exception_length = 32;
+        CHECK(rejects(b, "exception_range"), "blk_rej_exc_4g", err.format());
+    }
+    CHECK(!validate_f11_k_block(nullptr, buf.size(), bind_a, err) && err.field == "weights",
+          "blk_rej_null", err.format());
+    {
+        // One more exception code in the dense bytes than the records account for: the records
+        // still chain over the range, but a kernel would read one byte past the row's exceptions.
+        std::vector<uint8_t> tampered = buf;
+        bool flipped = false;
+        for (int c = 0; c < k && !flipped; ++c) {
+            uint64_t ra = 0, ca = 0;
+            int bit = 0;
+            f11::place_k(c, k, ra, ca, bit);
+            if (f11::get3(tampered.data() + ca, bit) != 7u) {
+                f11::put3(tampered.data() + ca, bit, 7u);
+                flipped = true;
+            }
+        }
+        CHECK(flipped, "blk_tamper_setup", "no non-exception code found in row 0");
+        CHECK(!validate_f11_k_block(tampered.data(), tampered.size(), bind_a, err) && err.field == "f11_records",
+              "blk_rej_code_count", err.format());
+    }
+
+    // The table: nothing matches before a successful bind, and only the bound range matches after.
+    const BufferId kBufW = 301;
+    const BufferSlice ws_a{kBufW, buf.size(), 0ull, blk_bytes};
+    const BufferSlice ws_b{kBufW, buf.size(), blk_bytes, blk_bytes};
+    F11KBindingTable table;
+    const auto no_match = [&](const BufferSlice &ws, int32_t r, int32_t kk, uint64_t base, uint64_t len) {
+        return !table.match(ws, r, kk, base, len, err) && err.field == "f11_binding";
+    };
+    CHECK(no_match(ws_a, rows, k, base_a, len_a), "tbl_unbound", err.format());
+    {
+        auto b = bind_a;
+        b.exception_length = 0;
+        CHECK(!table.bind(buf.data(), buf.size(), b, err) && err.field == "f11_records" && table.size() == 0,
+              "tbl_bind_rej", err.format());
+        CHECK(no_match(ws_a, rows, k, base_a, 0ull), "tbl_rej_not_recorded", err.format());
+    }
+    CHECK(table.bind(buf.data(), buf.size(), bind_b, err) && table.bind(buf.data(), buf.size(), bind_a, err) &&
+              table.size() == 2,
+          "tbl_bind_ok", err.format());
+    CHECK(table.match(ws_a, rows, k, base_a, len_a, err), "tbl_match_a", err.format());
+    CHECK(table.match(ws_b, rows, k, base_b, len_b, err), "tbl_match_b", err.format());
+    CHECK(no_match(ws_a, rows, k, base_a, 0ull), "tbl_rej_len_zero", err.format());
+    CHECK(no_match(ws_a, rows, k, base_a, len_a - 1), "tbl_rej_len_short", err.format());
+    CHECK(no_match(ws_a, rows, k, base_a + 4, len_a), "tbl_rej_base", err.format());
+    CHECK(no_match(ws_a, rows, k, base_b, len_b), "tbl_rej_cross_slot_a", err.format());
+    CHECK(no_match(ws_b, rows, k, base_a, len_a), "tbl_rej_cross_slot_b", err.format());
+    CHECK(no_match(ws_a, 32, k, base_a, len_a), "tbl_rej_shape", err.format());
+    {
+        BufferSlice inside = ws_a;
+        inside.offset_bytes = 16;  // inside a bound block, but not the start of one
+        CHECK(no_match(inside, rows, k, base_a, len_a), "tbl_rej_offset", err.format());
+    }
+
+    // Binding again replaces: the same block is rebound, a failed rebind removes the old
+    // binding, and a block that overlaps others evicts them even when it fails.
+    CHECK(table.bind(buf.data(), buf.size(), bind_a, err) && table.size() == 2, "tbl_rebind", err.format());
+    {
+        auto b = bind_a;
+        b.exception_base = base_a + 4;
+        CHECK(!table.bind(buf.data(), buf.size(), b, err) && table.size() == 1, "tbl_rebind_rej", err.format());
+        CHECK(no_match(ws_a, rows, k, base_a, len_a), "tbl_rebind_rej_drops_old", err.format());
+        CHECK(table.match(ws_b, rows, k, base_b, len_b, err), "tbl_rebind_keeps_b", err.format());
+    }
+    {
+        CHECK(table.bind(buf.data(), buf.size(), bind_a, err) && table.size() == 2, "tbl_rebind_a", err.format());
+        const F11KBinding wide{0ull, 32, k, base_a, len_a + len_b};  // spans both slots
+        CHECK(f11::expert_block_bytes(32, k) == 2 * blk_bytes, "tbl_wide_span", "unexpected block size");
+        CHECK(!table.bind(buf.data(), buf.size(), wide, err) && table.size() == 0, "tbl_overlap_evicts", err.format());
+    }
+}
+
+// Reports must stay valid JSON on failure, mark skipped comparisons, and name no local path.
+void test_report_helpers() {
+    using namespace stbl::metal::compute::report;
+
+    CHECK(json_f32(f32_from_bits(0x7fc00000u)) == "null", "json_f32_nan", json_f32(f32_from_bits(0x7fc00000u)));
+    CHECK(json_f32(f32_from_bits(0x7f800000u)) == "null", "json_f32_inf", json_f32(f32_from_bits(0x7f800000u)));
+    CHECK(json_f32(f32_from_bits(0xff800000u)) == "null", "json_f32_ninf", json_f32(f32_from_bits(0xff800000u)));
+    CHECK(json_f32(1.5f) == "1.5", "json_f32_finite", json_f32(1.5f));
+    CHECK(json_f32(f32_from_bits(0xbe443c90u)) == "-0.19163728", "json_f32_digits",
+          json_f32(f32_from_bits(0xbe443c90u)));
+    CHECK(json_f64_sci(std::nan("")) == "null", "json_f64_nan", json_f64_sci(std::nan("")));
+    CHECK(json_f64_sci(HUGE_VAL) == "null", "json_f64_inf", json_f64_sci(HUGE_VAL));
+    CHECK(json_f64_sci(7.471496e-08) == "7.471496e-08", "json_f64_finite", json_f64_sci(7.471496e-08));
+
+    CHECK(json_count(false, 0) == "null" && json_count(false, 5) == "null", "json_count_skipped", "want null");
+    CHECK(json_count(true, 0) == "0" && json_count(true, 5) == "5", "json_count_ran", "want the count");
+
+    CHECK(json_escape("a\"b\\c\n\x01") == "\"a\\\"b\\\\c\\n\\u0001\"", "json_escape", json_escape("a\"b\\c\n\x01"));
+
+    PathRedactor redact;
+    redact.add("/data/models/ckpt", "<ckpt>");
+    redact.add("/data/models/ckpt.f11", "<f11>");  // extends the checkpoint path: must win over it
+    redact.add("/data", "<root>");
+    redact.add("", "<empty>");
+    redact.add("/", "<slash>");
+    const std::string redacted =
+        redact.apply("cannot open /data/models/ckpt.f11/L00.f11, /data/models/ckpt/a and /data/b; see /data/models/ckpt");
+    CHECK(redacted == "cannot open <f11>/L00.f11, <ckpt>/a and <root>/b; see <ckpt>", "redact_paths", redacted);
+
+    RunHeader h;
+    h.kind = "real_checkpoint_sample";
+    h.run_id = "20260101T000000Z-1";
+    h.started_utc = "2026-01-01T00:00:00Z";
+    h.mode = "sample";
+    h.seed = 7;
+    h.repo_revision = "abc";
+    const std::string fail_js =
+        failure_report_json(h, "dispatcher_create", "kernels_path", redact.apply("cannot open file: /data/k.metal"));
+    const auto has = [&](const char *needle) { return fail_js.find(needle) != std::string::npos; };
+    CHECK(has("\"schema_version\": 2") && has("\"status\": \"failed\"") && has("\"passed\": false") &&
+              has("\"mode\": \"sample\"") && has("\"seed\": 7") &&
+              has("\"error\": {\"stage\": \"dispatcher_create\", \"field\": \"kernels_path\", "
+                  "\"message\": \"cannot open file: <root>/k.metal\"}") &&
+              !has("/data"),
+          "failure_report", fail_js);
+    h.mode.clear();
+    CHECK(header_json(h, true).find("\"mode\"") == std::string::npos &&
+              header_json(h, true).find("\"status\": \"passed\"") != std::string::npos,
+          "header_no_mode", header_json(h, true));
+}
+
 }  // namespace
 
 int main() {
@@ -405,6 +598,8 @@ int main() {
     test_gemv_bf16_ref();
     test_swiglu_bf16_ref();
     test_views_and_validators();
+    test_f11_k_bindings();
+    test_report_helpers();
 
     if (g_failures == 0) {
         printf("test_host: PASS (all host compute reference and validator tests passed)\n");

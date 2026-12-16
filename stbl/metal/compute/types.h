@@ -87,6 +87,17 @@ struct ProjectionView {
     uint32_t output_flags = kOutputBf16;
 };
 
+// A packed F11 K block inside one weight buffer, tied to the range of the exception list its
+// row records were checked against. Dispatch accepts an F11 view only when it names the same
+// offset, shape and exception range as a binding recorded for its weight buffer.
+struct F11KBinding {
+    uint64_t offset_bytes = 0;
+    int32_t rows = 0;
+    int32_t k = 0;
+    uint64_t exception_base = 0;
+    uint64_t exception_length = 0;
+};
+
 struct DecodeView {
     int32_t rows = 0;
     int32_t k = 0;

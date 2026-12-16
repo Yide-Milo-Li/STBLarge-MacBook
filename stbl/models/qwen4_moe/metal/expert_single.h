@@ -54,6 +54,13 @@ struct ProjectionParityTrace {
     uint32_t fallback_groups = 0;
     uint32_t total_groups = 0;
 
+    // Which optional comparisons ran. A counter below is meaningful only when its comparison
+    // ran: decode_* need ran_decode_checks, *_global_* need ran_global_exc, phase0_* and
+    // decode_phase0_* need ran_phase0_controls.
+    bool ran_decode_checks = false;
+    bool ran_global_exc = false;
+    bool ran_phase0_controls = false;
+
     uint64_t decode_bounded_word_diffs = 0;
     uint64_t decode_global_word_diffs = 0;
     uint64_t decode_phase0_word_diffs = 0;
@@ -82,7 +89,12 @@ struct SwiGluParityTrace {
     uint64_t mid_bf16_diffs_vs_host = 0;
     uint64_t mid_f32_diffs_f11_vs_bf16 = 0;
     uint64_t mid_bf16_diffs_f11_vs_bf16 = 0;
+    uint64_t silu_f32_diffs_f11_vs_bf16 = 0;
+    // The *_global_* counters are meaningful only when ran_global_exc is set.
+    bool ran_global_exc = false;
+    uint64_t mid_f32_diffs_f11_global_vs_bf16 = 0;
     uint64_t mid_bf16_diffs_f11_global_vs_bf16 = 0;
+    uint64_t silu_f32_diffs_f11_global_vs_bf16 = 0;
     uint32_t nonfinite_count = 0;
 
     std::vector<uint16_t> sample_gate_bf16_words;
@@ -90,6 +102,22 @@ struct SwiGluParityTrace {
     std::vector<uint32_t> sample_silu_f32_bits;
     std::vector<uint32_t> sample_mid_f32_bits;
     std::vector<uint16_t> sample_mid_bf16_words;
+};
+
+// Test hook for run_single_expert_parity: XORs one FP32 word of a GPU output after its dispatch
+// and before the comparisons, to show that the stage's comparison catches a one-bit difference.
+enum class ParityFaultStage : uint8_t {
+    kNone = 0,
+    kSwiGluMidF32F11Bounded,
+    kSwiGluSiluF32F11Bounded,
+    kSwiGluMidF32F11Global,
+    kSwiGluSiluF32F11Global,
+};
+
+struct ParityFault {
+    ParityFaultStage stage = ParityFaultStage::kNone;
+    uint64_t index = 0;
+    uint32_t xor_bits = 1u;
 };
 
 struct SingleExpertRunResult {
@@ -128,6 +156,8 @@ bool validate_qwen4_source_gates(const stbl::metal::weights::WeightStore &store,
                                 SourceGateCheckResult &out,
                                 stbl::metal::compute::ComputeError &err);
 
+// Fails with an error, rather than skipping, when run_phase0_controls is set and the dispatcher
+// has no Phase 0 kernels.
 bool run_single_expert_parity(const stbl::metal::compute::Dispatcher &dispatcher,
                               const ValidatedExpertSlot &slot,
                               const stbl::metal::compute::DeviceBuffer *global_exc_buf,
@@ -136,6 +166,7 @@ bool run_single_expert_parity(const stbl::metal::compute::Dispatcher &dispatcher
                               bool run_phase0_controls,
                               bool require_finite_outputs,
                               SingleExpertRunResult &out,
-                              stbl::metal::compute::ComputeError &err);
+                              stbl::metal::compute::ComputeError &err,
+                              const ParityFault *fault = nullptr);
 
 }  // namespace stbl::models::qwen4_moe::metal

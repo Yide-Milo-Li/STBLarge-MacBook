@@ -324,6 +324,103 @@ bool validate_swiglu_view(const SwiGluView &view, ComputeError &err) {
     return true;
 }
 
+bool validate_f11_k_block(const uint8_t *buffer,
+                          uint64_t buffer_bytes,
+                          const F11KBinding &binding,
+                          ComputeError &err) {
+    err = ComputeError{};
+    if (!validate_k512_shape(binding.rows, binding.k, err)) {
+        return false;
+    }
+    if (!buffer) {
+        return set_err(err, "weights", "null weight buffer");
+    }
+    if ((binding.offset_bytes % 16ull) != 0) {
+        return set_err(err, "weights",
+                       "block offset " + std::to_string(binding.offset_bytes) + " is not aligned to 16 bytes");
+    }
+    const uint64_t blk_bytes = f11::expert_block_bytes(binding.rows, binding.k);
+    uint64_t blk_end = 0;
+    if (!checked_add_u64(binding.offset_bytes, blk_bytes, blk_end) || blk_end > buffer_bytes) {
+        return set_err(err, "weights",
+                       "block [" + std::to_string(binding.offset_bytes) + ", +" + std::to_string(blk_bytes) +
+                           ") exceeds buffer size " + std::to_string(buffer_bytes));
+    }
+    uint64_t exc_end = 0;
+    if (!checked_add_u64(binding.exception_base, binding.exception_length, exc_end) || exc_end > 0x100000000ull) {
+        return set_err(err, "exception_range", "exception_base + exception_length overflows or exceeds 4 GiB RecK range");
+    }
+    stbl::metal::weights::Error werr;
+    if (!stbl::metal::weights::WeightStore::validate_k_codes(
+            buffer + binding.offset_bytes, blk_bytes, binding.rows, binding.k,
+            binding.exception_base, binding.exception_length, werr)) {
+        return set_err(err, "f11_records",
+                       "packed block does not fit exception range [" + std::to_string(binding.exception_base) +
+                           ", +" + std::to_string(binding.exception_length) + "): " + werr.format());
+    }
+    return true;
+}
+
+bool F11KBindingTable::bind(const uint8_t *buffer,
+                            uint64_t buffer_bytes,
+                            const F11KBinding &binding,
+                            ComputeError &err) {
+    // An unsupported shape has no block size; it still drops a binding covering its offset.
+    ComputeError shape_err;
+    uint64_t span = 1;
+    if (validate_k512_shape(binding.rows, binding.k, shape_err)) {
+        span = f11::expert_block_bytes(binding.rows, binding.k);
+    }
+    uint64_t end = 0;
+    if (!checked_add_u64(binding.offset_bytes, span, end)) {
+        end = UINT64_MAX;
+    }
+    bindings_.erase(std::remove_if(bindings_.begin(), bindings_.end(),
+                                   [&](const F11KBinding &b) {
+                                       // Bounds were checked when b was bound, so this cannot overflow.
+                                       const uint64_t b_end = b.offset_bytes + f11::expert_block_bytes(b.rows, b.k);
+                                       return b.offset_bytes < end && binding.offset_bytes < b_end;
+                                   }),
+                    bindings_.end());
+
+    if (!validate_f11_k_block(buffer, buffer_bytes, binding, err)) {
+        return false;
+    }
+    const auto pos = std::upper_bound(bindings_.begin(), bindings_.end(), binding.offset_bytes,
+                                      [](uint64_t off, const F11KBinding &b) { return off < b.offset_bytes; });
+    bindings_.insert(pos, binding);
+    return true;
+}
+
+bool F11KBindingTable::match(const BufferSlice &weights,
+                             int32_t rows,
+                             int32_t k,
+                             uint64_t exception_base,
+                             uint64_t exception_length,
+                             ComputeError &err) const {
+    err = ComputeError{};
+    const auto it = std::lower_bound(bindings_.begin(), bindings_.end(), weights.offset_bytes,
+                                     [](const F11KBinding &b, uint64_t off) { return b.offset_bytes < off; });
+    if (it == bindings_.end() || it->offset_bytes != weights.offset_bytes) {
+        return set_err(err, "f11_binding",
+                       "weights offset " + std::to_string(weights.offset_bytes) +
+                           " has no validated F11 K binding (bind the block at load time)");
+    }
+    if (it->rows != rows || it->k != k) {
+        return set_err(err, "f11_binding",
+                       "view shape " + std::to_string(rows) + "x" + std::to_string(k) +
+                           " differs from the validated block " + std::to_string(it->rows) + "x" +
+                           std::to_string(it->k));
+    }
+    if (it->exception_base != exception_base || it->exception_length != exception_length) {
+        return set_err(err, "f11_binding",
+                       "view exception range [" + std::to_string(exception_base) + ", +" +
+                           std::to_string(exception_length) + ") differs from the validated range [" +
+                           std::to_string(it->exception_base) + ", +" + std::to_string(it->exception_length) + ")");
+    }
+    return true;
+}
+
 bool validate_expert_slot_partition(const stbl::metal::weights::ExpertDescriptor &desc,
                                     uint64_t expected_slot_bytes_or_zero,
                                     ComputeError &err) {

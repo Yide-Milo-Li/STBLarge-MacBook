@@ -73,6 +73,13 @@ public:
 
     bool alloc_shared(uint64_t bytes, DeviceBuffer &out, ComputeError &err) const;
 
+    // Validates a packed F11 K block already copied into `weights` against its exception range
+    // and records the binding on the buffer. Call once per block at load time. run_f11_decode
+    // and F11 run_gemv reject any view whose offset, shape or exception range has no matching
+    // binding, so a kernel never follows row records the view's range was not checked against.
+    // Bind again after rewriting the block's bytes.
+    bool bind_f11_k_block(DeviceBuffer &weights, const F11KBinding &binding, ComputeError &err) const;
+
     bool run_f11_decode(const DecodeView &view, const DecodeBuffers &bufs, ComputeError &err) const;
     bool run_gemv(const ProjectionView &view, const ProjectionBuffers &bufs, ComputeError &err) const;
     bool run_swiglu(const SwiGluView &view, const SwiGluBuffers &bufs, ComputeError &err) const;
