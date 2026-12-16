@@ -4,8 +4,10 @@
 // layer's router and shared expert staged from the store, the eight experts the router picks
 // loaded from it, and the F11 path compared with the Metal BF16 path at every stage. The BF16
 // path is compared with a host reference anchored at the device's sigmoid: SiLU and the sigmoid
-// by distance, every other stage bit for bit. A smoke test of one layer and one input; the sweep
-// over the layers is Phase 2.6.
+// by distance, every other stage bit for bit. The reference is computed from the checkpoint's
+// tensors read apart from the staging. A last run without trace is compared with the traced
+// BF16 run at the stages the two have in common. A smoke test of one layer and one input; the
+// sweep over the layers is Phase 2.6.
 
 #include <stdint.h>
 #include <string.h>
@@ -24,10 +26,19 @@
 #include "models/qwen4_moe/metal/moe_sublayer.h"
 #include "models/qwen4_moe/metal/resident_stage.h"
 #include "models/qwen4_moe/metal/route_select.h"
+#include "safetensors.h"
 #include "sublayer_compare.h"
 #include "sublayer_fixtures.h"
 
 namespace stbl::metal::compute::fixtures {
+
+// The runs of the smoke in the order they are made: three traced, then one without trace. The
+// names are the kernels each run asks for. Which kernel a dispatch resolved to is not something
+// a plan or the dispatcher reports.
+constexpr int kRealTracedRuns = 3;
+constexpr int kRealRuns = 4;
+inline const char *const kRealRunNames[kRealRuns] = {"bf16", "f11_control", "f11_dec4w_s0_dec4b_s0",
+                                                     "f11_dec4w_s0_dec4b_s0_untraced"};
 
 struct RealSublayerResult {
     bool passed = false;
@@ -41,16 +52,43 @@ struct RealSublayerResult {
     uint32_t expert_ids[8] = {};
     uint32_t weight_bits[8] = {};
     bool routes_match_host = false;
-    uint32_t router_dispatches = 0;
-    uint32_t sublayer_dispatches = 0;
-    uint64_t scratch_bytes = 0;  // without trace
+    uint32_t router_dispatches = 0;    // of the BF16 run
+    uint32_t sublayer_dispatches = 0;  // of the BF16 run
+    // Every run, in the order of kRealRunNames: the dispatches the device counted in the
+    // router's batch and in the sublayer's, and those the sublayer's plan stated.
+    uint32_t run_router_dispatches[kRealRuns] = {};
+    uint32_t run_sublayer_dispatches[kRealRuns] = {};
+    uint32_t run_planned_dispatches[kRealRuns] = {};
+    // Every router was one dispatch and every sublayer the dispatches of its plan, the same
+    // number in each run.
+    bool dispatches_as_planned = false;
+    // Every plan reads each rank's projections in the layout of the run's slots: BF16 in the
+    // first run, F11 K in the others.
+    bool slot_layouts_as_planned = false;
+    // The logits of every run's router select the routes of the first, which all runs use.
+    bool routes_same_in_every_run = false;
+    uint32_t trace_flags = 0;              // of the traced runs
+    uint64_t scratch_bytes = 0;            // one run without trace, as the last run uses it
+    uint64_t traced_scratch_bytes = 0;     // one traced run
+    uint64_t allocated_scratch_bytes = 0;  // all four runs
     uint64_t packed_bytes = 0;
     uint64_t exception_bytes = 0;
+
+    // Which comparisons ran. A first difference below is the result of its comparison only
+    // when that ran: an empty one is then "no difference", and otherwise says nothing.
+    bool host_compared = false;
+    // Why there is no host reference to compare with, when host_compared is false.
+    std::string host_reference_error;
+    bool f11_control_compared = false;
+    bool f11_dec4_compared = false;
+    bool untraced_compared = false;
 
     // The first difference of each comparison, empty when there is none.
     std::string bf16_vs_host;
     std::string f11_control_vs_bf16;
     std::string f11_dec4_vs_bf16;
+    // The run without trace against the traced BF16 run: every BF16 stage and the output.
+    std::string untraced_vs_traced;
 
     uint16_t gate_bf16 = 0;
     uint32_t sig_f32_bits = 0;
@@ -61,8 +99,49 @@ struct RealSublayerResult {
     std::vector<uint16_t> sample_out_bf16;
 };
 
+// The layer's router and shared expert as the checkpoint holds them, read apart from the staging
+// (load_layer_residents). The gate and the up projection stay the two tensors they are, so a
+// staging that merged them in the wrong order, or took another tensor, does not reach a host
+// reference computed from these. False with field "host_source".
+inline bool read_host_layer_sources(const stbl::metal::weights::WeightStore &store,
+                                    uint32_t layer,
+                                    const stbl::models::qwen4_moe::metal::MoeSublayerShape &shape,
+                                    std::vector<uint16_t> &router,
+                                    SharedExpertWeights &shared,
+                                    ComputeError &err) {
+    const std::string mlp = "model.language_model.layers." + std::to_string(layer) + ".mlp.";
+    const uint64_t hidden = static_cast<uint64_t>(shape.routed.hidden);
+    const uint64_t inter = static_cast<uint64_t>(shape.shared_inter);
+    const auto read = [&](const char *name, uint64_t rows, uint64_t k, std::vector<uint16_t> &words) {
+        const std::string tensor = mlp + name;
+        const auto refuse = [&](const std::string &msg) {
+            err.field = "host_source";
+            err.message = msg;
+            return false;
+        };
+        stbl::metal::weights::SourceTensorDescriptor desc;
+        stbl::metal::weights::Error werr;
+        if (!store.locate_source(tensor, desc, werr)) return refuse(werr.format());
+        const uint64_t bytes = rows * k * 2ull;
+        if (desc.dtype != DT_BF16 || desc.rank != 2 || static_cast<uint64_t>(desc.rows) != rows ||
+            static_cast<uint64_t>(desc.k) != k || desc.source_range.length != bytes) {
+            return refuse(tensor + " is not a BF16 matrix of " + std::to_string(rows) + " x " + std::to_string(k));
+        }
+        words.resize(static_cast<size_t>(rows * k));
+        if (!store.read_into(desc.source_range, reinterpret_cast<uint8_t *>(words.data()), bytes, werr)) {
+            return refuse(werr.format());
+        }
+        return true;
+    };
+    return read("gate.weight", shape.routed.num_experts, hidden, router) &&
+           read("shared_expert.gate_proj.weight", inter, hidden, shared.gate) &&
+           read("shared_expert.up_proj.weight", inter, hidden, shared.up) &&
+           read("shared_expert.down_proj.weight", hidden, inter, shared.down) &&
+           read("shared_expert_gate.weight", 1, hidden, shared.gate_row);
+}
+
 // False with `err` set when the run could not be carried out. Otherwise out.passed says whether
-// every comparison held.
+// every comparison ran and held.
 inline bool run_real_sublayer(const Dispatcher &disp,
                               const stbl::metal::weights::WeightStore &store,
                               uint32_t layer,
@@ -108,15 +187,24 @@ inline bool run_real_sublayer(const Dispatcher &disp,
         return false;
     }
     out.scratch_bytes = plain_lay.total_bytes;
+    out.traced_scratch_bytes = lay.total_bytes;
+    out.trace_flags = trace;
 
     DeviceBuffer x_buf, scratch_buf, out_buf;
-    constexpr int kRuns = 3;  // BF16, F11 control kernels, F11 dec4w_s0 / dec4b_s0
-    if (!disp.alloc_shared(vec, x_buf, err) || !disp.alloc_shared(kRuns * lay.total_bytes, scratch_buf, err) ||
+    // BF16, F11 control kernels and F11 dec4w_s0 / dec4b_s0 with the whole trace, then the
+    // last again without trace, in the scratch a caller with no use for the trace gives it.
+    constexpr int kRuns = kRealRuns;
+    const uint32_t trace_of[kRuns] = {trace, trace, trace, kMoeTraceNone};
+    const MoeSublayerLayout *lay_of[kRuns] = {&lay, &lay, &lay, &plain_lay};
+    // Run i's scratch starts at i * lay.total_bytes; only the last run's is shorter.
+    const uint64_t scratch_bytes = kRealTracedRuns * lay.total_bytes + plain_lay.total_bytes;
+    out.allocated_scratch_bytes = scratch_bytes;
+    if (!disp.alloc_shared(vec, x_buf, err) || !disp.alloc_shared(scratch_bytes, scratch_buf, err) ||
         !disp.alloc_shared(kRuns * vec, out_buf, err)) {
         return false;
     }
     memcpy(x_buf.contents(), x.data(), vec);
-    memset(scratch_buf.contents(), 0xEE, kRuns * lay.total_bytes);
+    memset(scratch_buf.contents(), 0xEE, scratch_bytes);
     memset(out_buf.contents(), 0xEE, kRuns * vec);
 
     // The router once per run, each into the scratch of its run, so that the runs' scratches
@@ -129,16 +217,17 @@ inline bool run_real_sublayer(const Dispatcher &disp,
         rreq[i].input = &x_buf;
         rreq[i].input_slice = x_buf.slice(0, vec);
         rreq[i].scratch = &scratch_buf;
-        rreq[i].scratch_slice = scratch_buf.slice(i * lay.total_bytes, lay.total_bytes);
-        rreq[i].trace_flags = trace;
+        rreq[i].scratch_slice = scratch_buf.slice(i * lay.total_bytes, lay_of[i]->total_bytes);
+        rreq[i].trace_flags = trace_of[i];
         CommandBatch batch;
         RouterPlan rplan;
         if (!disp.begin_batch(batch, err) || !encode_router(disp, batch, rreq[i], rplan, err) || !disp.commit(batch, err) ||
             !disp.wait(batch, timing, err)) {
             return false;
         }
-        out.router_dispatches = timing.dispatches;
+        out.run_router_dispatches[i] = timing.dispatches;
     }
+    out.router_dispatches = out.run_router_dispatches[0];
     RouteSelection routes;
     const auto *logits =
         reinterpret_cast<const uint16_t *>(static_cast<const uint8_t *>(scratch_buf.contents()) + lay.logits_bf16);
@@ -146,6 +235,19 @@ inline bool run_real_sublayer(const Dispatcher &disp,
     for (uint32_t t = 0; t < top_k; ++t) {
         out.expert_ids[t] = routes.expert_ids[t];
         out.weight_bits[t] = f32_bits(routes.weights[t]);
+    }
+    // Every run uses these routes. They are the routes of its own router only when that
+    // router's logits select the same ones.
+    out.routes_same_in_every_run = true;
+    for (int i = 1; i < kRuns; ++i) {
+        RouteSelection again;
+        const auto *run_logits = reinterpret_cast<const uint16_t *>(
+            static_cast<const uint8_t *>(scratch_buf.contents()) + i * lay.total_bytes + lay_of[i]->logits_bf16);
+        if (!select_routes(run_logits, shape.routed, again, nullptr, err)) return false;
+        for (uint32_t t = 0; t < top_k; ++t) {
+            out.routes_same_in_every_run = out.routes_same_in_every_run && again.expert_ids[t] == routes.expert_ids[t] &&
+                                           f32_bits(again.weights[t]) == f32_bits(routes.weights[t]);
+        }
     }
 
     // The eight experts the router picked: their packed slots as they are in the store, bound
@@ -211,10 +313,14 @@ inline bool run_real_sublayer(const Dispatcher &disp,
         host_experts[t].down = std::move(slot.source_bf16[1]);
     }
 
-    const std::vector<ReadyExpertSlot> *slots_of[kRuns] = {&bf16_slots, &f11_slots, &f11_slots};
-    const F11GemvVariant gate_up_of[kRuns] = {kF11ControlVariant, kF11ControlVariant, {F11DecodeKind::kDec4Words, 0u}};
-    const F11GemvVariant down_of[kRuns] = {kF11ControlVariant, kF11ControlVariant, {F11DecodeKind::kDec4Bytes, 0u}};
+    const std::vector<ReadyExpertSlot> *slots_of[kRuns] = {&bf16_slots, &f11_slots, &f11_slots, &f11_slots};
+    const F11GemvVariant gate_up_of[kRuns] = {kF11ControlVariant, kF11ControlVariant, {F11DecodeKind::kDec4Words, 0u},
+                                              {F11DecodeKind::kDec4Words, 0u}};
+    const F11GemvVariant down_of[kRuns] = {kF11ControlVariant, kF11ControlVariant, {F11DecodeKind::kDec4Bytes, 0u},
+                                           {F11DecodeKind::kDec4Bytes, 0u}};
     SublayerImage image[kRuns];
+    out.dispatches_as_planned = true;
+    out.slot_layouts_as_planned = true;
     for (int i = 0; i < kRuns; ++i) {
         MoeSublayerRequest req;
         req.shape = shape;
@@ -230,56 +336,94 @@ inline bool run_real_sublayer(const Dispatcher &disp,
         req.scratch_slice = rreq[i].scratch_slice;
         req.output = &out_buf;
         req.output_slice = out_buf.slice(i * vec, vec);
-        req.trace_flags = trace;
+        req.trace_flags = trace_of[i];
         CommandBatch batch;
         MoeSublayerPlan plan;
         if (!disp.begin_batch(batch, err) || !encode_moe_sublayer(disp, batch, req, plan, err) || !disp.commit(batch, err) ||
             !disp.wait(batch, timing, err)) {
             return false;
         }
-        out.sublayer_dispatches = timing.dispatches;
+        out.run_sublayer_dispatches[i] = timing.dispatches;
+        out.run_planned_dispatches[i] = plan.dispatches;
+        out.dispatches_as_planned = out.dispatches_as_planned && out.run_router_dispatches[i] == 1u &&
+                                    timing.dispatches == plan.dispatches && plan.dispatches != 0u &&
+                                    plan.dispatches == out.run_planned_dispatches[0];
+        const WeightLayout slot_layout = i == 0 ? WeightLayout::kBf16RowMajor : WeightLayout::kF11K;
+        for (uint32_t t = 0; t < top_k; ++t) {
+            out.slot_layouts_as_planned = out.slot_layouts_as_planned && plan.routed.gate_up[t].layout == slot_layout &&
+                                          plan.routed.down[t].layout == slot_layout;
+        }
         const uint8_t *scratch = static_cast<const uint8_t *>(scratch_buf.contents()) + i * lay.total_bytes;
         image[i].shape = shape;
-        image[i].layout = lay;
-        image[i].scratch.assign(scratch, scratch + lay.total_bytes);
+        image[i].layout = *lay_of[i];
+        image[i].scratch.assign(scratch, scratch + lay_of[i]->total_bytes);
         image[i].out.resize(static_cast<size_t>(shape.routed.hidden));
         memcpy(image[i].out.data(), static_cast<const uint8_t *>(out_buf.contents()) + i * vec, vec);
     }
 
-    // The host reference from the same weights: the routes it selects, then every stage.
+    // The host reference: the routes it selects, then every stage. Its router and shared
+    // expert are the checkpoint's tensors read here, not the matrices staged for the device.
+    std::vector<uint16_t> host_router;
     SharedExpertWeights host_shared;
-    const size_t proj_words = static_cast<size_t>(shape.shared_inter) * static_cast<size_t>(shape.routed.hidden);
-    host_shared.gate.assign(res.shared_gate_up.begin(), res.shared_gate_up.begin() + static_cast<ptrdiff_t>(proj_words));
-    host_shared.up.assign(res.shared_gate_up.begin() + static_cast<ptrdiff_t>(proj_words), res.shared_gate_up.end());
-    host_shared.down = res.shared_down;
-    host_shared.gate_row.assign(res.gate_row.begin(), res.gate_row.begin() + shape.routed.hidden);
+    if (!read_host_layer_sources(store, layer, shape, host_router, host_shared, err)) return false;
     // Anchored at the sigmoid the BF16 run traced: the device's exp may round to the next BF16
     // word, and the gated vector and the output are then exact for that word, not the host's.
     const float device_sig = traced_sig_f32(image[0]);
+    // The host's routes first, from its own logits. The reference can only be computed for the
+    // experts that were loaded, the device's: when the host wants others, or cannot select at
+    // all, there is nothing to compare the BF16 run with, and host_reference_error says which.
     SublayerReference ref;
-    if (!moe_sublayer_ref(shape, res.router, host_shared, host_experts, x.data(), nullptr, ref, &device_sig)) {
-        // The reference selects its own routes. When they are not the device's, an expert it
-        // wants was not loaded.
-        out.bf16_vs_host = "the host reference routes other experts than the device's logits gave";
-        return true;
+    {
+        const size_t experts_n = shape.routed.num_experts;
+        std::vector<float> host_logits_f32(experts_n);
+        std::vector<uint16_t> host_logits(experts_n);
+        gemv_bf16_ref(host_router.data(), static_cast<int32_t>(experts_n), shape.routed.hidden, x.data(),
+                      host_logits_f32.data(), host_logits.data());
+        RouteSelection host_routes;
+        ComputeError ref_err;
+        if (!select_routes(host_logits.data(), shape.routed, host_routes, nullptr, ref_err)) {
+            out.host_reference_error = "the host could not select routes from its own logits: " + ref_err.format();
+        } else {
+            out.routes_match_host = true;
+            std::string host_ids;
+            for (uint32_t t = 0; t < top_k; ++t) {
+                out.routes_match_host = out.routes_match_host && host_routes.expert_ids[t] == routes.expert_ids[t] &&
+                                        f32_bits(host_routes.weights[t]) == f32_bits(routes.weights[t]);
+                host_ids += (t ? " " : "") + std::to_string(host_routes.expert_ids[t]);
+            }
+            if (!out.routes_match_host) {
+                out.host_reference_error = "the host selects routes [" + host_ids +
+                                           "], other experts or weights than the device's logits gave";
+            } else if (!moe_sublayer_ref(shape, host_router, host_shared, host_experts, x.data(), nullptr, ref,
+                                         &device_sig)) {
+                out.host_reference_error = "the host reference could not be computed for the selected experts";
+            } else {
+                out.host_compared = true;
+            }
+        }
     }
-    out.routes_match_host = true;
-    for (uint32_t t = 0; t < top_k; ++t) {
-        out.routes_match_host = out.routes_match_host && ref.routes.expert_ids[t] == routes.expert_ids[t] &&
-                                f32_bits(ref.routes.weights[t]) == f32_bits(routes.weights[t]);
+    if (out.host_compared) {
+        first_image_difference(reference_image(image[0], ref), image[0], {}, {}, out.bf16_vs_host, &out.exp_vs_host);
+        out.silu_values = static_cast<uint64_t>(top_k) * static_cast<uint64_t>(shape.routed.inter) +
+                          static_cast<uint64_t>(shape.shared_inter);
     }
-    first_image_difference(reference_image(image[0], ref), image[0], {}, {}, out.bf16_vs_host, &out.exp_vs_host);
-    out.silu_values = static_cast<uint64_t>(top_k) * static_cast<uint64_t>(shape.routed.inter) +
-                      static_cast<uint64_t>(shape.shared_inter);
+    // The device's runs against each other need no host reference.
     first_image_difference(image[0], image[1], {}, {}, out.f11_control_vs_bf16);
+    out.f11_control_compared = true;
     first_image_difference(image[0], image[2], {}, {}, out.f11_dec4_vs_bf16);
+    out.f11_dec4_compared = true;
+    first_image_difference(image[0], image[3], {}, kBf16Stages, out.untraced_vs_traced);
+    out.untraced_compared = true;
 
     memcpy(&out.gate_bf16, image[0].scratch.data() + lay.shared_gate_bf16, 2);
     out.sig_f32_bits = f32_bits(device_sig);
     for (uint16_t v : image[0].out) out.nonfinite_outputs += bf16_is_finite(v) ? 0u : 1u;
     out.sample_out_bf16.assign(image[0].out.begin(), image[0].out.begin() + 4);
-    out.passed = out.routes_match_host && out.bf16_vs_host.empty() && out.f11_control_vs_bf16.empty() &&
-                 out.f11_dec4_vs_bf16.empty() && out.nonfinite_outputs == 0;
+    out.sublayer_dispatches = out.run_sublayer_dispatches[0];
+    out.passed = out.host_compared && out.routes_match_host && out.bf16_vs_host.empty() &&
+                 out.f11_control_vs_bf16.empty() && out.f11_dec4_vs_bf16.empty() && out.untraced_vs_traced.empty() &&
+                 out.dispatches_as_planned && out.slot_layouts_as_planned && out.routes_same_in_every_run &&
+                 out.nonfinite_outputs == 0;
     return true;
 }
 
