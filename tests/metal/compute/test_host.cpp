@@ -2619,6 +2619,26 @@ void test_sublayer_plan() {
     rr = rreq;
     rr.scratch_slice = BufferSlice{700, res_bytes, 4096, 69136};
     router_refused("router_reject_scratch_in_weights", rr, "overlap");
+    {
+        // That scratch also puts the logits on the weights, which the projection's own check
+        // refuses. Here only the scratch's last 16 bytes reach the weights, or the input, and
+        // the logits at its start are clear of both: only the request's guard on the whole
+        // scratch sees them.
+        RouterPlan p;
+        ReadyRouter later_router = router;
+        later_router.weights.weights_slice.offset_bytes = 2097152;
+        rr = rreq;
+        rr.router = &later_router;
+        rr.scratch_slice = BufferSlice{700, res_bytes, 2097152 - 69136, 69136};
+        CHECK(plan_router(rr, p, err), "router_accept_scratch_before_weights", err.format());
+        rr.scratch_slice.offset_bytes += 16;
+        router_refused("router_reject_scratch_tail_on_weights", rr, "overlap", "router's weights");
+        rr = rreq;
+        rr.input_slice = BufferSlice{400, 1 << 20, 65536 + 69136, 4096};
+        CHECK(plan_router(rr, p, err), "router_accept_input_after_scratch", err.format());
+        rr.input_slice.offset_bytes -= 16;
+        router_refused("router_reject_scratch_tail_on_input", rr, "overlap", "scratch overlaps the input");
+    }
     rr = rreq;
     rr.trace_flags = kMoeTraceF32;
     router_refused("router_reject_trace_small_scratch", rr, "scratch");
@@ -2627,14 +2647,22 @@ void test_sublayer_plan() {
     req.shape = shape;
     const uint32_t routes[8] = {255, 17, 200, 0, 128, 3, 254, 64};
     // All different and in no order, so a plan that gives a rank another rank's weight, or
-    // sorts them, shows. They add up to 1.
-    const float route_weights[8] = {0.1875f, 0.03125f, 0.25f, 0.0625f, 0.21875f, 0.015625f, 0.140625f, 0.09375f};
+    // sorts them, shows. Each has bits below BF16's precision, so a weight rounded to BF16 on
+    // the way shows too. They add up to about 1.
+    const float route_weights[8] = {0.1876543f, 0.0312345f, 0.2498765f, 0.0624321f,
+                                    0.2187654f, 0.0156789f, 0.1405678f, 0.0937654f};
     for (uint32_t t = 0; t < 8; ++t) {
+        CHECK(bf16_to_f32(f32_to_bf16_rne(route_weights[t])) != route_weights[t], "sublayer_route_weights_premise",
+              "weight " + std::to_string(t) + " is a BF16 value");
         req.expert_ids[t] = routes[t];
         req.weights[t] = route_weights[t];
     }
     req.slots = slots.data();
     req.slot_count = slots.size();
+    // Two kernel variants other than the control, and other than each other, so a plan that
+    // drops them or hands one projection the other's shows.
+    req.gate_up_variant = F11GemvVariant{F11DecodeKind::kDec4Bytes, 64u};
+    req.down_variant = F11GemvVariant{F11DecodeKind::kDec4Words, 128u};
     req.shared = &shared;
     req.input_slice = input;
     req.scratch_slice = scratch;
@@ -2692,6 +2720,30 @@ void test_sublayer_plan() {
         e.total_bytes = at;
         return e;
     };
+    // The router under every trace mask: the whole layout it plans, its view on the request's
+    // weights and input, and its logits where that layout puts them. A router that read only
+    // part of the mask would put the FP32 logits on another region.
+    for (uint32_t trace = 0; trace < 8u; ++trace) {
+        const MoeSublayerLayout e = expected_layout(trace, 8);
+        const bool f32 = (trace & kMoeTraceF32) != 0;
+        const std::string name = "router_plan_trace_" + std::to_string(trace);
+        RouterRequest traced = rreq;
+        traced.trace_flags = trace;
+        traced.scratch_slice.length_bytes = e.total_bytes;
+        RouterPlan tplan;
+        const bool ok = plan_router(traced, tplan, err);
+        const ProjectionView &v = tplan.view;
+        CHECK(ok && memcmp(&tplan.layout, &e, sizeof(e)) == 0 && v.rows == 256 && v.k == 2048 &&
+                  v.layout == WeightLayout::kBf16RowMajor && same(v.weights, BufferSlice{700, res_bytes, 0, 1048576}) &&
+                  same(v.input, input) && same(v.output_bf16, BufferSlice{400, 1 << 20, 65536 + e.logits_bf16, 512}) &&
+                  same(v.output_f32, f32 ? BufferSlice{400, 1 << 20, 65536 + e.logits_f32, 1024} : no_slice) &&
+                  v.output_flags == (kOutputBf16 | (f32 ? static_cast<uint32_t>(kOutputF32) : 0u)) &&
+                  v.exception_mode == ExceptionBindingMode::kNone && same(v.exceptions, no_slice),
+              name.c_str(), ok ? std::string("the router's layout or view") : err.format());
+        traced.scratch_slice.length_bytes = e.total_bytes - 16;
+        CHECK(!plan_router(traced, tplan, err) && err.field == "scratch", (name + "_one_short").c_str(),
+              "a scratch 16 bytes short was accepted");
+    }
     // Every view of a plan of the standard shape against its request and expected_layout: the
     // buffer, offset and length of each slice, the flags, each rank's expert, slot and weight,
     // and what one dispatch hands to the next. A part or an output the request leaves out must
@@ -2717,9 +2769,28 @@ void test_sublayer_plan() {
                                          q.scratch_slice.offset_bytes + rel, length}
                            : BufferSlice{};
         };
+        // A view of a part, or a rank, the plan leaves out: every member as a fresh view has it.
         const auto unused = [&](const ProjectionView &v) {
-            return v.rows == 0 && v.k == 0 && same(v.weights, no_slice) && same(v.input, no_slice) &&
-                   same(v.output_bf16, no_slice) && same(v.output_f32, no_slice);
+            return v.route_rank == 0 && v.expert_id == 0 && v.physical_slot == 0 && v.rows == 0 && v.k == 0 &&
+                   v.layout == WeightLayout::kBf16RowMajor && same(v.weights, no_slice) &&
+                   v.exception_mode == ExceptionBindingMode::kNone && same(v.exceptions, no_slice) &&
+                   v.exception_base == 0 && v.exception_length == 0 && same(v.input, no_slice) &&
+                   v.input_stride_elems == 0 && same(v.output_bf16, no_slice) && same(v.output_f32, no_slice) &&
+                   v.output_stride_elems == 0 && v.output_flags == kOutputBf16;
+        };
+        const auto unused_swiglu = [&](const SwiGluView &v) {
+            return v.inter == 0 && same(v.gate_up_bf16, no_slice) && same(v.mid_bf16, no_slice) &&
+                   same(v.mid_f32, no_slice) && same(v.silu_f32, no_slice) && v.output_flags == kOutputBf16 &&
+                   v.count == 1 && v.gate_up_stride_elems == 0 && v.mid_stride_elems == 0;
+        };
+        // A rank's view takes its slot's exception binding when the slot is F11, and none when
+        // it is BF16.
+        const auto exceptions_of = [&](const ProjectionView &v, const ReadyProjection &src) {
+            const bool f11 = src.layout == WeightLayout::kF11K;
+            return v.exception_mode == (f11 ? src.exception_mode : ExceptionBindingMode::kNone) &&
+                   same(v.exceptions, f11 ? src.exceptions_slice : no_slice) &&
+                   v.exception_base == (f11 ? src.exception_base : 0u) &&
+                   v.exception_length == (f11 ? src.exception_length : 0u);
         };
         const uint32_t proj_flags = kOutputBf16 | (f32 ? static_cast<uint32_t>(kOutputF32) : 0u);
         const uint32_t swiglu_flags = kOutputBf16 | (f32 ? kOutputF32 | kOutputAuxF32 : 0u);
@@ -2767,8 +2838,7 @@ void test_sublayer_plan() {
                 writes.push_back(*s);
             }
         } else {
-            want(unused(sp.gate_up) && unused(sp.down) && unused(sp.gate_row) && sp.swiglu.inter == 0 &&
-                     same(sp.swiglu.gate_up_bf16, no_slice) && same(sp.swiglu.mid_bf16, no_slice),
+            want(unused(sp.gate_up) && unused(sp.down) && unused(sp.gate_row) && unused_swiglu(sp.swiglu),
                  "shared expert left out");
         }
 
@@ -2810,14 +2880,14 @@ void test_sublayer_plan() {
                 ok = ok && gu.route_rank == t && gu.expert_id == q.expert_ids[t] &&
                      gu.physical_slot == slot.physical_slot && gu.rows == 1024 && gu.k == 2048 &&
                      gu.layout == slot.gate_up.layout && same(gu.weights, slot.gate_up.weights_slice) &&
-                     same(gu.input, q.input_slice) &&
+                     exceptions_of(gu, slot.gate_up) && same(gu.input, q.input_slice) &&
                      same(gu.output_bf16, in(at + rl.gate_up_bf16 + t * 2048ull, 2048)) &&
                      same(gu.output_f32, in(at + rl.gate_up_f32 + t * 4096ull, 4096, f32)) &&
                      gu.output_flags == proj_flags;
                 ok = ok && dn.route_rank == t && dn.expert_id == q.expert_ids[t] &&
                      dn.physical_slot == slot.physical_slot && dn.rows == 2048 && dn.k == 512 &&
                      dn.layout == slot.down.layout && same(dn.weights, slot.down.weights_slice) &&
-                     same(dn.input, in(at + rl.mid_bf16 + t * 1024ull, 1024)) &&
+                     exceptions_of(dn, slot.down) && same(dn.input, in(at + rl.mid_bf16 + t * 1024ull, 1024)) &&
                      same(dn.output_bf16, in(at + rl.down_bf16 + t * 4096ull, 4096)) &&
                      same(dn.output_f32, in(at + rl.down_f32 + t * 8192ull, 8192, f32)) &&
                      dn.output_flags == proj_flags;
@@ -2851,10 +2921,30 @@ void test_sublayer_plan() {
                 writes.push_back(*s);
             }
         } else {
-            want(rp.dispatches == 0 && unused(rp.gate_up[0]) && unused(rp.down[0]) && rp.swiglu.inter == 0 &&
-                     rp.sum.dim == 0 && rp.sum.count == 0 && same(rq.scratch_slice, no_slice) &&
-                     same(rq.output_slice, no_slice) && rq.slots == nullptr && rq.slot_count == 0,
-                 "routed half left out");
+            // Every rank, every view and every trace slice of the routed half, and its whole
+            // request, as fresh ones have them.
+            const RoutedScratchLayout no_layout{};
+            const RoutedExpertsRequest no_request{};
+            bool left_out = rp.dispatches == 0 && memcmp(&rp.layout, &no_layout, sizeof(no_layout)) == 0 &&
+                            unused_swiglu(rp.swiglu) && rp.sum.dim == 0 && rp.sum.count == 0 &&
+                            same(rp.sum.inputs_bf16, no_slice) && rp.sum.input_stride_elems == 0 &&
+                            same(rp.sum.sum_bf16, no_slice) && same(rp.sum.sum_f32, no_slice) &&
+                            same(rp.sum.terms_bf16, no_slice) && rp.sum.terms_stride_elems == 0 &&
+                            rp.sum.output_flags == kOutputBf16;
+            for (uint32_t t = 0; t < kMaxRoutedExperts; ++t) {
+                left_out = left_out && unused(rp.gate_up[t]) && unused(rp.down[t]) && rp.slot_index[t] == 0 &&
+                           f32_bits(rp.sum.weights[t]) == 0u && rq.expert_ids[t] == 0 && f32_bits(rq.weights[t]) == 0u;
+            }
+            left_out = left_out && rq.shape.hidden == no_request.shape.hidden &&
+                       rq.shape.inter == no_request.shape.inter && rq.shape.num_experts == no_request.shape.num_experts &&
+                       rq.shape.top_k == no_request.shape.top_k && rq.slots == nullptr && rq.slot_count == 0 &&
+                       rq.input == nullptr && same(rq.input_slice, no_slice) && rq.scratch == nullptr &&
+                       same(rq.scratch_slice, no_slice) && rq.output == nullptr && same(rq.output_slice, no_slice) &&
+                       rq.gate_up_variant.decode == no_request.gate_up_variant.decode &&
+                       rq.gate_up_variant.stage_words == no_request.gate_up_variant.stage_words &&
+                       rq.down_variant.decode == no_request.down_variant.decode &&
+                       rq.down_variant.stage_words == no_request.down_variant.stage_words && rq.trace_flags == 0;
+            want(left_out, "routed half left out");
         }
 
         const CombineView &cv = p.combine;
@@ -2987,6 +3077,44 @@ void test_sublayer_plan() {
               plan.combine.routed_bf16.offset_bytes == 65536 + 65040 && plan.combine.out_bf16.buffer_id == 500 &&
               plan.combine.out_bf16.offset_bytes == 64 && plan.combine.output_flags == kOutputBf16,
           "sublayer_plan_combine", "combine view");
+    {
+        // A selected slot in the F11 layout, expert 255 at rank 0. Each of its projections has an
+        // exception binding of its own, in another mode, and each view must take its own as it
+        // is; the request's two kernel variants go to the routed request unchanged.
+        std::vector<ReadyExpertSlot> f11_slots = slots;
+        ReadyExpertSlot &f = f11_slots[2];
+        f.gate_up.layout = f.down.layout = WeightLayout::kF11K;
+        f.gate_up.weights_slice.length_bytes = f11::expert_block_bytes(1024, 2048);
+        f.down.weights_slice.length_bytes = f11::expert_block_bytes(2048, 512);
+        f.gate_up.exception_mode = ExceptionBindingMode::kGlobalList;
+        f.gate_up.exceptions_slice = BufferSlice{650, 1ull << 20, 0, 8192};
+        f.gate_up.exception_base = 1024;
+        f.gate_up.exception_length = 4096;
+        f.down.exception_mode = ExceptionBindingMode::kBoundedWindow;
+        f.down.exceptions_slice = BufferSlice{650, 1ull << 20, 16384, 4096};
+        f.down.exception_base = 8192;
+        f.down.exception_length = 2048;
+        MoeSublayerRequest fr = req;
+        fr.slots = f11_slots.data();
+        MoeSublayerPlan fplan;
+        const bool ok = plan_moe_sublayer(fr, fplan, err);
+        CHECK(ok, "sublayer_plan_f11_slot", err.format());
+        if (ok) CHECK(plan_faults(fr, fplan).empty(), "sublayer_plan_f11_slot_views", plan_faults(fr, fplan));
+        const ProjectionView &gu = fplan.routed.gate_up[0];
+        const ProjectionView &dn = fplan.routed.down[0];
+        CHECK(ok && gu.expert_id == 255 && gu.layout == WeightLayout::kF11K && dn.layout == WeightLayout::kF11K &&
+                  gu.exception_mode == ExceptionBindingMode::kGlobalList &&
+                  same(gu.exceptions, BufferSlice{650, 1ull << 20, 0, 8192}) && gu.exception_base == 1024 &&
+                  gu.exception_length == 4096 && dn.exception_mode == ExceptionBindingMode::kBoundedWindow &&
+                  same(dn.exceptions, BufferSlice{650, 1ull << 20, 16384, 4096}) && dn.exception_base == 8192 &&
+                  dn.exception_length == 2048 && fplan.routed.gate_up[1].layout == WeightLayout::kBf16RowMajor &&
+                  fplan.routed.gate_up[1].exception_mode == ExceptionBindingMode::kNone &&
+                  fplan.routed_request.gate_up_variant.decode == F11DecodeKind::kDec4Bytes &&
+                  fplan.routed_request.gate_up_variant.stage_words == 64u &&
+                  fplan.routed_request.down_variant.decode == F11DecodeKind::kDec4Words &&
+                  fplan.routed_request.down_variant.stage_words == 128u,
+              "sublayer_plan_f11_slot_bindings", "the F11 slot's exception bindings or the kernel variants");
+    }
 
     // The parts on their own. The shared expert's request carries nothing of the routed half:
     // no routes (all eight ids are 0, which a routed request refuses), no slots, no output.
@@ -3075,20 +3203,13 @@ void test_sublayer_plan() {
               "sublayer_plan_traced_combine", "the combine's trace outputs");
     }
     {
-        // Each trace mask on its own and with the others, for the full request and for every
-        // staged one: the scratch size of the mask to the byte, every view of the plan, and a
-        // scratch one unit of alignment short refused.
+        // Each trace mask on its own and with the others, for every combination of the four
+        // parts: the scratch size of the mask to the byte, every view of the plan, and a scratch
+        // one unit of alignment short refused. The gated part writes the gated trace's region,
+        // so without that trace every combination with it is refused.
         const uint64_t scratch_bytes[8] = {69136, 225840, 101904, 258608, 73232, 229936, 106000, 262704};
-        const uint32_t staged[] = {kMoePartsAll, kMoePartShared, kMoePartRouted, kMoePartCombine,
-                                   kMoePartShared | kMoePartRouted, kMoePartRouted | kMoePartCombine,
-                                   kMoePartShared | kMoePartCombine};
-        const uint32_t staged_gated[] = {kMoePartGated, kMoePartShared | kMoePartGated, kMoePartsAll | kMoePartGated};
         for (uint32_t trace = 0; trace < 8u; ++trace) {
-            std::vector<uint32_t> part_sets(std::begin(staged), std::end(staged));
-            if ((trace & kMoeTraceGated) != 0) {
-                part_sets.insert(part_sets.end(), std::begin(staged_gated), std::end(staged_gated));
-            }
-            for (const uint32_t parts : part_sets) {
+            for (uint32_t parts = 1; parts < 16u; ++parts) {
                 const std::string name =
                     "sublayer_plan_trace_" + std::to_string(trace) + "_parts_" + std::to_string(parts);
                 part = req;
@@ -3096,6 +3217,11 @@ void test_sublayer_plan() {
                 part.trace_flags = trace;
                 part.scratch_slice.length_bytes = scratch_bytes[trace];
                 const bool ok = plan_moe_sublayer(part, plan, err);
+                if ((parts & kMoePartGated) != 0 && (trace & kMoeTraceGated) == 0) {
+                    CHECK(!ok && err.field == "parts", name.c_str(),
+                          ok ? std::string("the gated part was planned without its region") : err.format());
+                    continue;
+                }
                 CHECK(ok && plan.layout.total_bytes == scratch_bytes[trace], name.c_str(),
                       ok ? "scratch size " + std::to_string(plan.layout.total_bytes) : err.format());
                 if (ok) CHECK(plan_faults(part, plan).empty(), name.c_str(), plan_faults(part, plan));
@@ -3286,6 +3412,46 @@ void test_sublayer_plan() {
         accepted("sublayer_accept_output_after_shared", r);
         r.output_slice.offset_bytes -= 2;
         refused("sublayer_reject_output_on_last_shared_word", r, "overlap", "shared expert");
+        // Each of the three matrices on its own, moved apart so that a range reaching one reaches
+        // no other: the scratch and the output may end where it starts or start where it ends,
+        // and one word into it (for the scratch, one unit of alignment) is refused. The
+        // scratch's first and last bytes hold the router's logits and the routed sum, which no
+        // shared dispatch writes, so only the request's own guard sees them.
+        ReadySharedExpert apart = shared;
+        apart.down.weights_slice.offset_bytes = 8388608;
+        apart.gate_row.weights_slice.offset_bytes = 12582912;
+        const struct {
+            const char *name;
+            ReadyProjection ReadySharedExpert::*matrix;
+        } apart_matrices[] = {{"gate_up", &ReadySharedExpert::gate_up},
+                              {"down", &ReadySharedExpert::down},
+                              {"gate_row", &ReadySharedExpert::gate_row}};
+        for (const auto &m : apart_matrices) {
+            const BufferSlice &ws = (apart.*m.matrix).weights_slice;
+            const uint64_t first = ws.offset_bytes, last = ws.offset_bytes + ws.length_bytes;
+            const std::string tag = std::string("sublayer_shared_") + m.name;
+            r = req;
+            r.shared = &apart;
+            accepted((tag + "_apart").c_str(), r);
+            r.scratch_slice = BufferSlice{700, res_bytes, first - 69136, 69136};
+            accepted((tag + "_scratch_before").c_str(), r);
+            r.scratch_slice.offset_bytes += 16;
+            refused((tag + "_scratch_on_first_bytes").c_str(), r, "overlap", "shared expert");
+            r.scratch_slice.offset_bytes = last;
+            accepted((tag + "_scratch_after").c_str(), r);
+            r.scratch_slice.offset_bytes -= 16;
+            refused((tag + "_scratch_on_last_bytes").c_str(), r, "overlap", "shared expert");
+            r = req;
+            r.shared = &apart;
+            r.output_slice = BufferSlice{700, res_bytes, first - 4096, 4096};
+            accepted((tag + "_output_before").c_str(), r);
+            r.output_slice.offset_bytes += 2;
+            refused((tag + "_output_on_first_word").c_str(), r, "overlap", "shared expert");
+            r.output_slice.offset_bytes = last;
+            accepted((tag + "_output_after").c_str(), r);
+            r.output_slice.offset_bytes -= 2;
+            refused((tag + "_output_on_last_word").c_str(), r, "overlap", "shared expert");
+        }
 
         // A slot that is not routed, moved away from the others: the range it left is free, the
         // one it has now is protected to its first and last word.
@@ -3347,21 +3513,56 @@ void test_sublayer_plan() {
     r.scratch_slice = BufferSlice{600, 1ull << 30, 8 * slot_bytes + 4096, 69136};  // overlaps unselected expert 42
     refused("sublayer_shared_only_scratch_in_unselected_slot", r, "overlap");
     {
-        std::vector<ReadyExpertSlot> f11_exc_slots = slots;
-        f11_exc_slots[8].gate_up.layout = WeightLayout::kF11K;
-        f11_exc_slots[8].gate_up.exceptions_slice = BufferSlice{650, 1ull << 20, 4096, 65536};
-        r = req;
-        r.slots = f11_exc_slots.data();
-        r.slot_count = f11_exc_slots.size();
-        r.output_slice = BufferSlice{650, 1ull << 20, 8192, 4096};
-        refused("sublayer_reject_output_in_unselected_exc", r, "overlap");
-        // The exception bytes are 65,536 from 4096: touching them on either side is taken.
-        r.output_slice.offset_bytes = 0;
-        accepted("sublayer_accept_output_before_unselected_exc", r);
-        r.output_slice.offset_bytes = 4096 + 65536;
-        accepted("sublayer_accept_output_after_unselected_exc", r);
-        r.output_slice.offset_bytes -= 2;
-        refused("sublayer_reject_output_on_last_unselected_exc_word", r, "overlap", "expert 42");
+        // Expert 42's slot, not routed, with one projection in the F11 layout and its exceptions
+        // 65,536 bytes of buffer 650 from 4096. For each projection, in the full request and in
+        // staged ones that route nothing, with and without the output: the output may touch the
+        // exceptions on either side and the scratch may start where they end, and a word (for
+        // the scratch, one unit of alignment) into them is refused. Without its exception slice
+        // the slot is refused.
+        const struct {
+            const char *name;
+            ReadyProjection ReadyExpertSlot::*projection;
+        } projections[] = {{"gate_up", &ReadyExpertSlot::gate_up}, {"down", &ReadyExpertSlot::down}};
+        const uint32_t exc_parts[] = {static_cast<uint32_t>(kMoePartsAll), static_cast<uint32_t>(kMoePartShared),
+                                      static_cast<uint32_t>(kMoePartShared | kMoePartCombine)};
+        const uint64_t exc_end = 4096 + 65536;
+        for (const auto &pr : projections) {
+            std::vector<ReadyExpertSlot> f11_exc_slots = slots;
+            ReadyProjection &f11_proj = f11_exc_slots[8].*pr.projection;
+            f11_proj.layout = WeightLayout::kF11K;
+            f11_proj.exceptions_slice = BufferSlice{650, 1ull << 20, 4096, 65536};
+            for (const uint32_t parts : exc_parts) {
+                const std::string tag =
+                    std::string("sublayer_unselected_exc_") + pr.name + "_parts_" + std::to_string(parts);
+                r = req;
+                r.parts = parts;
+                r.slots = f11_exc_slots.data();
+                r.slot_count = f11_exc_slots.size();
+                if ((parts & kMoePartCombine) != 0) {
+                    r.output_slice = BufferSlice{650, 1ull << 20, 8192, 4096};
+                    refused((tag + "_output_inside").c_str(), r, "overlap", "expert 42");
+                    r.output_slice.offset_bytes = 0;
+                    accepted((tag + "_output_before").c_str(), r);
+                    r.output_slice.offset_bytes = 2;
+                    refused((tag + "_output_on_first_word").c_str(), r, "overlap", "expert 42");
+                    r.output_slice.offset_bytes = exc_end;
+                    accepted((tag + "_output_after").c_str(), r);
+                    r.output_slice.offset_bytes -= 2;
+                    refused((tag + "_output_on_last_word").c_str(), r, "overlap", "expert 42");
+                    r.output_slice = output;
+                } else {
+                    r.output_slice = BufferSlice{};
+                }
+                r.scratch_slice = BufferSlice{650, 1ull << 20, exc_end, 69136};
+                accepted((tag + "_scratch_after").c_str(), r);
+                r.scratch_slice.offset_bytes -= 16;
+                refused((tag + "_scratch_on_last_bytes").c_str(), r, "overlap", "expert 42");
+                r.scratch_slice = scratch;
+                f11_proj.exceptions_slice = BufferSlice{};
+                refused((tag + "_no_exceptions").c_str(), r, "slots");
+                f11_proj.exceptions_slice = BufferSlice{650, 1ull << 20, 4096, 65536};
+            }
+        }
         r = req;
     }
     r = req;
@@ -3424,10 +3625,14 @@ void test_sublayer_plan() {
     };
     r = req;
     CHECK(set_routes(r, sel, err) && plan_moe_sublayer(r, plan, err) && plan.routed.gate_up[4].expert_id == 0 &&
-              plan.routed.sum.weights[7] == 0.1875f,
+              f32_bits(plan.routed.sum.weights[7]) == f32_bits(route_weights[0]),
           "sublayer_set_routes", err.format());
-    CHECK(routes_equal(r.expert_ids, r.weights, sel.expert_ids, sel.weights) && same_request(r, req),
-          "sublayer_set_routes_request", "the request does not hold the selection's eight routes and nothing else new");
+    // plan_faults reads the request's slots, so a request set_routes changed in anything but its
+    // routes ends the case here.
+    if (!(routes_equal(r.expert_ids, r.weights, sel.expert_ids, sel.weights) && same_request(r, req))) {
+        fail("sublayer_set_routes_request", "the request does not hold the selection's eight routes and nothing else new");
+        return;
+    }
     CHECK(plan_routes(plan, sel) && plan.dispatches == 23 && plan_faults(r, plan).empty(),
           "sublayer_set_routes_planned", "the plan does not route the selection: " + plan_faults(r, plan));
     {
@@ -3461,8 +3666,10 @@ void test_sublayer_plan() {
         // Seven routes: the eighth entry of the request is the selection's unused one (expert 0
         // again, which eight routes would refuse as a duplicate), and the plan has seven ranks
         // on a scratch one rank smaller.
-        CHECK(routes_equal(r.expert_ids, r.weights, seven.expert_ids, seven.weights) && same_request(r, before_seven),
-              "sublayer_set_routes_7_request", "the request does not hold the seven routes and nothing else new");
+        if (!(routes_equal(r.expert_ids, r.weights, seven.expert_ids, seven.weights) && same_request(r, before_seven))) {
+            fail("sublayer_set_routes_7_request", "the request does not hold the seven routes and nothing else new");
+            return;
+        }
         CHECK(plan_routes(plan, seven) && plan.dispatches == 21 && plan.layout.total_bytes == 61968ull &&
                   plan_faults(r, plan).empty(),
               "sublayer_set_routes_7_planned", "the plan does not route the selection: " + plan_faults(r, plan));
