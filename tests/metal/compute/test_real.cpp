@@ -547,9 +547,32 @@ int main(int argc, char **argv) {
     for (uint32_t t = 0; t < 8; ++t) sub_routes += (t ? " " : "") + std::to_string(sub.expert_ids[t]);
     printf("--- Sublayer: main L%u (passed=%s) routes [%s] gate=0x%04x ---\n", sub.layer, sub.passed ? "true" : "false",
            sub_routes.c_str(), sub.gate_bf16);
-    printf("  exp stages vs host: silu_max_ulp=%u over %llu values, sig_ulp=%u (bound %u), sigmoid rounds %s\n",
-           sub.exp_vs_host.silu_max_ulp, (unsigned long long)sub.silu_values, sub.exp_vs_host.sig_ulp,
-           sub.exp_vs_host.max_ulp, sub.exp_vs_host.sig_rounds_apart ? "to another BF16 word than the host's" : "as the host's");
+    // How the BF16 run is held against the host. Printed with the result, so that "no
+    // difference" is not read as bit-exact agreement with an independent host.
+    printf("  host reference: SiLU and the sigmoid within %u ULP of the host's, values that are both zero or "
+           "subnormal counting as equal (a device may flush a subnormal); the gated vector and the output bit for "
+           "bit from the device's FP32 sigmoid, not the host's; every other stage bit for bit\n",
+           sub.exp_vs_host.max_ulp);
+    if (sub.host_compared) {
+        printf("  exp stages vs host: silu_max_ulp=%u over %llu of %llu values (%llu beyond the bound), sig_ulp=%u, "
+               "sigmoid rounds %s\n",
+               sub.exp_vs_host.silu_max_ulp, (unsigned long long)sub.silu_values,
+               (unsigned long long)sub.silu_values_expected, (unsigned long long)sub.silu_values_beyond_bound,
+               sub.exp_vs_host.sig_ulp,
+               sub.exp_vs_host.sig_rounds_apart ? "to another BF16 word than the host's" : "as the host's");
+    } else {
+        printf("  exp stages vs host: not measured, 0 of %llu values (no host reference)\n",
+               (unsigned long long)sub.silu_values_expected);
+    }
+    if (sub.unanchored_compared) {
+        printf("  against the host's own sigmoid (not part of the result): %llu gated and %llu output words differ, "
+               "%s%s%s\n",
+               (unsigned long long)sub.unanchored_gated_diffs, (unsigned long long)sub.unanchored_out_diffs,
+               sub.unanchored_class.c_str(), sub.unanchored_first_difference.empty() ? "" : "; first: ",
+               sub.unanchored_first_difference.c_str());
+    } else {
+        printf("  against the host's own sigmoid (not part of the result): not run\n");
+    }
     printf("  staged %llu bytes from %llu store bytes in %.3f ms; scratch bytes: %llu with the trace, %llu without, "
            "%llu allocated for the four runs\n",
            (unsigned long long)sub.staged_bytes, (unsigned long long)sub.store_bytes_read, sub.stage_seconds * 1e3,
@@ -713,11 +736,40 @@ int main(int argc, char **argv) {
     js << "    \"routed_exception_bytes\": " << sub.exception_bytes << ",\n";
     js << "    \"gate_bf16\": " << json_escape(hex4_str(sub.gate_bf16)) << ",\n";
     js << "    \"sig_f32_bits\": " << json_escape(hex8_str(sub.sig_f32_bits)) << ",\n";
-    js << "    \"sig_ulp_vs_host\": " << sub.exp_vs_host.sig_ulp << ",\n";
-    js << "    \"sig_rounds_apart_from_host\": " << (sub.exp_vs_host.sig_rounds_apart ? "true" : "false") << ",\n";
-    js << "    \"silu_max_ulp_vs_host\": " << sub.exp_vs_host.silu_max_ulp << ",\n";
+    // The exp stages were measured only when the host reference ran: null, not 0, without one.
+    // silu_values counts the values that were measured, silu_values_expected the population.
+    const bool exp_measured = sub.host_compared;
+    js << "    \"sig_ulp_vs_host\": " << json_count(exp_measured, sub.exp_vs_host.sig_ulp) << ",\n";
+    js << "    \"sig_rounds_apart_from_host\": "
+       << (!exp_measured ? "null" : sub.exp_vs_host.sig_rounds_apart ? "true" : "false") << ",\n";
+    js << "    \"silu_max_ulp_vs_host\": " << json_count(exp_measured, sub.exp_vs_host.silu_max_ulp) << ",\n";
     js << "    \"silu_values\": " << sub.silu_values << ",\n";
+    js << "    \"silu_values_expected\": " << sub.silu_values_expected << ",\n";
+    js << "    \"silu_values_beyond_bound\": " << json_count(exp_measured, sub.silu_values_beyond_bound) << ",\n";
     js << "    \"exp_max_ulp_allowed\": " << sub.exp_vs_host.max_ulp << ",\n";
+    // What bf16_vs_host compares with. "No difference" is agreement with a host reference that
+    // takes the device's sigmoid, within these bounds, not bit-exact independent parity.
+    js << "    \"host_comparison_policy\": {\n";
+    js << "      \"exp_stages\": [";
+    for (size_t i = 0; i < fixtures::kExpStages.size(); ++i) js << (i ? ", " : "") << json_escape(fixtures::kExpStages[i]);
+    js << "],\n";
+    js << "      \"exp_stage_rule\": \"ulp_distance\",\n";
+    js << "      \"exp_max_ulp_allowed\": " << sub.exp_vs_host.max_ulp << ",\n";
+    js << "      \"flush_rule\": \"a device value and a host value that are both zero or subnormal are 0 ULP apart\",\n";
+    js << "      \"sigmoid_anchor\": \"device_fp32_sigmoid\",\n";
+    js << "      \"anchored_stages\": [\"gated_bf16\", \"out\"],\n";
+    js << "      \"other_stages\": \"bit_exact\"\n";
+    js << "    },\n";
+    // The same run against the host's own sigmoid. Informational: it does not enter "passed".
+    js << "    \"unanchored_vs_host\": ";
+    if (sub.unanchored_compared) {
+        js << "{\"affects_passed\": false, \"gated_diffs\": " << sub.unanchored_gated_diffs
+           << ", \"out_diffs\": " << sub.unanchored_out_diffs << ", \"classification\": " << json_escape(sub.unanchored_class)
+           << ", \"first_difference\": "
+           << (sub.unanchored_first_difference.empty() ? "null" : json_escape(sub.unanchored_first_difference)) << "},\n";
+    } else {
+        js << "null,\n";
+    }
     js << "    \"nonfinite_outputs\": " << sub.nonfinite_outputs << ",\n";
     js << "    \"host_reference_error\": "
        << (sub.host_reference_error.empty() ? "null" : json_escape(redact.apply(sub.host_reference_error))) << ",\n";
@@ -758,10 +810,15 @@ int main(int argc, char **argv) {
                                          ? std::to_string(variants_min)
                                          : std::to_string(variants_min) + " to " + std::to_string(variants_max);
         printf("test_real [%s]: PASS (3 standalone slots with 6 projections, %s F11 kernel variants on each of "
-               "their %zu projection runs, 0 diffs across all stages, GPU exception paths match the row records; "
+               "their %zu projection runs, no difference at any stage with SiLU held to %u ULP of the host's, GPU "
+               "exception paths match the row records; "
                "main L0 sublayer with recomputed routes [%s]: F11 equals BF16 at every stage, with and "
-               "without trace; %u unique slots read in all)\n",
-               mode.c_str(), variants.c_str(), 3 * results.size(), sub_routes.c_str(), unique_slots);
+               "without trace; BF16 equals the host reference anchored at the device's sigmoid, SiLU and the "
+               "sigmoid within %u ULP of the host's with flushed subnormals counting as equal, %llu gated and %llu "
+               "output words apart from the host's own sigmoid; %u unique slots read in all)\n",
+               mode.c_str(), variants.c_str(), 3 * results.size(), kExpMaxUlp, sub_routes.c_str(), sub.exp_vs_host.max_ulp,
+               (unsigned long long)sub.unanchored_gated_diffs, (unsigned long long)sub.unanchored_out_diffs,
+               unique_slots);
         return 0;
     }
     fprintf(stderr, "test_real [%s]: FAILED\n", mode.c_str());

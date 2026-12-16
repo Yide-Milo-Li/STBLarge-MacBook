@@ -92,9 +92,28 @@ struct RealSublayerResult {
 
     uint16_t gate_bf16 = 0;
     uint32_t sig_f32_bits = 0;
-    // SiLU and the sigmoid of the BF16 run against the host's, before their rounding.
+    // SiLU and the sigmoid of the BF16 run against the host's, before their rounding. When the
+    // host reference ran (host_compared) every value was measured, also when the comparison of
+    // the stages stopped at an earlier difference. Without a reference nothing was measured and
+    // the distances say nothing.
     ExpStageDistance exp_vs_host;
-    uint64_t silu_values = 0;
+    uint64_t silu_values_expected = 0;      // top_k * inter + shared_inter, what a reference measures
+    uint64_t silu_values = 0;               // the SiLU values measured against the host's
+    uint64_t silu_values_beyond_bound = 0;  // of those, the ones further off than exp_vs_host.max_ulp
+
+    // Not part of `passed`. The reference of bf16_vs_host rounds the device's sigmoid, so it
+    // shows that the gated vector and the output follow from that sigmoid, not that they are the
+    // ones a host computes on its own. This is the BF16 run against the host's own sigmoid:
+    // how many gated and output words differ, the first of them, and what the difference is:
+    //   "none"              no word differs
+    //   "sigmoid_rounding"  the device's sigmoid rounds to another BF16 word than the host's and
+    //                       the anchored comparison holds: every difference follows from that word
+    //   "unexplained"       anything else; the anchored comparison fails on it as well
+    bool unanchored_compared = false;
+    uint64_t unanchored_gated_diffs = 0;
+    uint64_t unanchored_out_diffs = 0;
+    std::string unanchored_first_difference;
+    std::string unanchored_class;
     uint32_t nonfinite_outputs = 0;
     std::vector<uint16_t> sample_out_bf16;
 };
@@ -402,10 +421,68 @@ inline bool run_real_sublayer(const Dispatcher &disp,
             }
         }
     }
+    out.silu_values_expected = static_cast<uint64_t>(top_k) * static_cast<uint64_t>(shape.routed.inter) +
+                               static_cast<uint64_t>(shape.shared_inter);
     if (out.host_compared) {
         first_image_difference(reference_image(image[0], ref), image[0], {}, {}, out.bf16_vs_host, &out.exp_vs_host);
-        out.silu_values = static_cast<uint64_t>(top_k) * static_cast<uint64_t>(shape.routed.inter) +
-                          static_cast<uint64_t>(shape.shared_inter);
+
+        // The comparison above stops at its first difference, which may come before the exp
+        // stages or between them. Their distances are measured here over every value, by the
+        // rule the comparison uses (ulp_diff_f32_flushed), so that they describe the whole run.
+        const uint8_t *device = image[0].scratch.data();
+        const RoutedScratchLayout &rl = lay.routed_layout;
+        const auto measure_silu = [&](uint64_t offset, const std::vector<float> &host) {
+            for (size_t i = 0; i < host.size(); ++i) {
+                float got = 0.0f;
+                memcpy(&got, device + offset + i * 4u, 4);
+                const uint32_t ulp = ulp_diff_f32_flushed(got, host[i]);
+                out.exp_vs_host.silu_max_ulp = std::max(out.exp_vs_host.silu_max_ulp, ulp);
+                out.silu_values_beyond_bound += ulp > out.exp_vs_host.max_ulp ? 1u : 0u;
+                ++out.silu_values;
+            }
+        };
+        for (uint32_t t = 0; t < top_k; ++t) {
+            measure_silu(lay.routed + rl.silu_f32 + t * rl.inter_f32_stride, ref.routed.silu_f32[t]);
+        }
+        measure_silu(lay.shared_silu_f32, ref.shared_silu_f32);
+        out.exp_vs_host.sig_ulp = std::max(out.exp_vs_host.sig_ulp, ulp_diff_f32_flushed(device_sig, ref.sig_f32));
+        out.exp_vs_host.sig_rounds_apart =
+            out.exp_vs_host.sig_rounds_apart || f32_to_bf16_rne(device_sig) != f32_to_bf16_rne(ref.sig_f32);
+
+        // The gated vector and the output of a host that rounds its own sigmoid: the same
+        // shared and routed vectors, combined without the anchor.
+        const size_t h = static_cast<size_t>(shape.routed.hidden);
+        std::vector<uint16_t> host_gated(h), host_out(h);
+        moe_combine_ref(ref.gate_bf16, ref.shared_down_bf16.data(), ref.routed.routed_bf16.data(), shape.routed.hidden,
+                        host_out.data(), host_gated.data(), nullptr);
+        char buf[96];
+        for (size_t d = 0; d < h; ++d) {
+            uint16_t got = 0;
+            memcpy(&got, device + lay.gated_bf16 + d * 2u, 2);
+            if (got == host_gated[d]) continue;
+            if (out.unanchored_first_difference.empty()) {
+                snprintf(buf, sizeof buf, "gated_bf16 element %zu: expected 0x%04x, actual 0x%04x", d, host_gated[d], got);
+                out.unanchored_first_difference = buf;
+            }
+            ++out.unanchored_gated_diffs;
+        }
+        for (size_t d = 0; d < h; ++d) {
+            if (image[0].out[d] == host_out[d]) continue;
+            if (out.unanchored_first_difference.empty()) {
+                snprintf(buf, sizeof buf, "out element %zu: expected 0x%04x, actual 0x%04x", d, host_out[d],
+                         image[0].out[d]);
+                out.unanchored_first_difference = buf;
+            }
+            ++out.unanchored_out_diffs;
+        }
+        out.unanchored_compared = true;
+        if (out.unanchored_gated_diffs == 0 && out.unanchored_out_diffs == 0) {
+            out.unanchored_class = "none";
+        } else if (out.exp_vs_host.sig_rounds_apart && out.bf16_vs_host.empty()) {
+            out.unanchored_class = "sigmoid_rounding";
+        } else {
+            out.unanchored_class = "unexplained";
+        }
     }
     // The device's runs against each other need no host reference.
     first_image_difference(image[0], image[1], {}, {}, out.f11_control_vs_bf16);
