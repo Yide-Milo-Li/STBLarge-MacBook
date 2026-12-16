@@ -578,8 +578,7 @@ int main(int argc, char **argv) {
                 }
                 if (f32_to_bf16_rne(dev) != f32_to_bf16_rne(ref_sig)) {
                     ++sigmoid_bf16_diffs;
-                    const bool normal = (f32_bits(dev) & 0x7f800000u) != 0u && (f32_bits(ref_sig) & 0x7f800000u) != 0u;
-                    if (normal && rounds_apart_gate == kNoGate) rounds_apart_gate = b;
+                    if (rounds_apart_gate == kNoGate) rounds_apart_gate = b;
                     continue;
                 }
                 gated_diffs_same_sig += memcmp(gated_dev + b * 4ull, ref_gated, 8) != 0 ? 1u : 0u;
@@ -702,11 +701,13 @@ int main(int argc, char **argv) {
         reports.push_back({"sublayer_recomputed_routes", g_failures == before});
     }
 
-    // 2b. A gate at a rounding boundary of the sigmoid. Where the device's exp rounds the
-    // sigmoid to another BF16 word than the host's, the gated vector and the output follow the
-    // device's word: the reference anchored at the device's sigmoid matches the run, and the
-    // unanchored one differs from it at the gated vector. The gate is one this device rounds
-    // apart when the sweep above found one, otherwise the first one near a boundary on the host.
+    // 2b. A gate whose sigmoid the device rounds to another BF16 word than the host: a few ULP
+    // of exp at a rounding boundary, or a subnormal sigmoid the device flushes to zero. The
+    // gated vector and the output follow the device's word, so the reference anchored at the
+    // device's sigmoid matches the run and the unanchored one differs from it at the gated
+    // vector. The gate is the first one the sweep above found. On a device that rounds every
+    // sigmoid as the host does, it is the first gate near a boundary on the host, and both
+    // references match.
     bool boundary_gate_rounds_apart = false;
     uint16_t boundary_gate = 0;
     {
