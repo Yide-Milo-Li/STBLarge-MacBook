@@ -1654,7 +1654,7 @@ int main(int argc, char **argv) {
                 fixtures::ExpStageDistance dist;
                 std::string where;
                 const bool differs =
-                    fixtures::first_image_difference(fixtures::reference_image(bf16, unanchored), bf16, {}, {}, where, &dist);
+                    fixtures::first_image_difference(expected_image(bf16, unanchored), bf16, {}, {}, where, &dist);
                 CHECK(differs == boundary_gate_rounds_apart && (!differs || where.rfind("gated_bf16", 0) == 0), tag,
                       "against the unanchored reference: " + (differs ? where : std::string("no difference")));
                 tally_unanchored(bf16);
@@ -1735,7 +1735,7 @@ int main(int argc, char **argv) {
                 const bool apart = want_anchored != want_unanchored;
                 std::string where;
                 const bool out_differs =
-                    fixtures::first_image_difference(fixtures::reference_image(ctl, unanchored), ctl, {}, {"out"}, where);
+                    fixtures::first_image_difference(expected_image(ctl, unanchored), ctl, {}, {"out"}, where);
                 CHECK(apart == boundary_gate_rounds_apart && out_differs == apart, ctl_tag.c_str(),
                       "the output against the unanchored reference: " + (out_differs ? where : std::string("no difference")));
                 controlled_ran = true;
