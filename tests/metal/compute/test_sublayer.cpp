@@ -39,7 +39,6 @@ using fixtures::bytes_of;
 using fixtures::DeviceExperts;
 using fixtures::F11Placement;
 using fixtures::kBf16Stages;
-using fixtures::kHostSkip;
 using fixtures::load_bf16;
 using fixtures::load_f11;
 
@@ -293,6 +292,26 @@ SublayerRun reference_image(const SublayerRun &like, const fixtures::SublayerRef
     return img;
 }
 
+// What the comparisons with the host reference found in the exp stages, over the whole run.
+uint32_t g_host_comparisons = 0;
+uint32_t g_silu_max_ulp_vs_host = 0;
+uint32_t g_sig_max_ulp_vs_host = 0;
+uint32_t g_sig_rounded_apart = 0;
+
+// A traced BF16 run against its host reference: SiLU and the sigmoid by distance, every other
+// stage bit for bit. `ref` must be anchored at the run's own sigmoid (traced_sig_f32), or a
+// sigmoid that rounds to another word than the host's shows up as a difference in gated_bf16.
+void expect_host(const std::string &tag, const SublayerRun &run, const fixtures::SublayerReference &ref) {
+    fixtures::ExpStageDistance dist;
+    std::string where = "the run did not complete";
+    const bool differs = !run.ok || fixtures::first_image_difference(fixtures::reference_image(run, ref), run, {}, {}, where, &dist);
+    CHECK(!differs, tag.c_str(), "Metal BF16 path against the host reference: " + where);
+    ++g_host_comparisons;
+    g_silu_max_ulp_vs_host = std::max(g_silu_max_ulp_vs_host, dist.silu_max_ulp);
+    g_sig_max_ulp_vs_host = std::max(g_sig_max_ulp_vs_host, dist.sig_ulp);
+    g_sig_rounded_apart += dist.sig_rounds_apart ? 1u : 0u;
+}
+
 bool same_routes(const RouteSelection &a, const RouteSelection &b, uint32_t top_k) {
     bool same = f32_bits(a.score_sum) == f32_bits(b.score_sum);
     for (uint32_t t = 0; t < top_k; ++t) {
@@ -403,6 +422,9 @@ int main(int argc, char **argv) {
     uint32_t sigmoid_max_ulp = 0;
     uint32_t sigmoid_gates = 0;
     uint32_t sigmoid_bf16_diffs = 0;
+    // The first gate whose sigmoid this device rounds to another BF16 word than the host.
+    const uint32_t kNoGate = 0x10000u;
+    uint32_t rounds_apart_gate = kNoGate;
     {
         const int before = g_failures;
         for (const auto &c : fixtures::combine_hand_cases()) {
@@ -556,12 +578,14 @@ int main(int argc, char **argv) {
                 }
                 if (f32_to_bf16_rne(dev) != f32_to_bf16_rne(ref_sig)) {
                     ++sigmoid_bf16_diffs;
+                    const bool normal = (f32_bits(dev) & 0x7f800000u) != 0u && (f32_bits(ref_sig) & 0x7f800000u) != 0u;
+                    if (normal && rounds_apart_gate == kNoGate) rounds_apart_gate = b;
                     continue;
                 }
                 gated_diffs_same_sig += memcmp(gated_dev + b * 4ull, ref_gated, 8) != 0 ? 1u : 0u;
             }
             CHECK(unwritten == 0, "combine_all_gates", "a gated slice of a gate that was not dispatched was written");
-            CHECK(sigmoid_max_ulp <= 3u, "combine_sigmoid_ulp",
+            CHECK(sigmoid_max_ulp <= kExpMaxUlp, "combine_sigmoid_ulp",
                   "sigmoid before rounding is " + std::to_string(sigmoid_max_ulp) + " ULP from the host's");
             CHECK(gated_diffs_same_sig == 0, "combine_all_gates_gated",
                   std::to_string(gated_diffs_same_sig) + " gates give another gated vector than the host with the same rounded sigmoid");
@@ -625,21 +649,23 @@ int main(int argc, char **argv) {
         const int before = g_failures;
         for (size_t si = 0; si < kMissing; ++si) {
             const std::string tag = std::string("recomputed_") + scenarios[si].name;
-            fixtures::SublayerReference ref;
-            CHECK(fixtures::moe_sublayer_ref(small, routers[si], shareds[si], set.weights, x_small.data(), nullptr, ref),
-                  tag.c_str(), "reference failed");
             RunSpec spec;
             spec.slots = &set.bf16.slots;
             spec.trace_flags = kTraceAll;
             bf16_runs[si] = run_sublayer(disp, tag + "_bf16", small, *layers[si], spec, x_small);
             const SublayerRun &bf16 = bf16_runs[si];
             if (!bf16.ok) continue;
+            const float dev_sig = fixtures::traced_sig_f32(bf16);
+            fixtures::SublayerReference ref;
+            const bool ref_ok =
+                fixtures::moe_sublayer_ref(small, routers[si], shareds[si], set.weights, x_small.data(), nullptr, ref, &dev_sig);
+            CHECK(ref_ok, tag.c_str(), "reference failed");
+            if (!ref_ok) continue;
             CHECK(same_routes(bf16.selected, ref.routes, 8), tag.c_str(),
                   "routes from the device's logits are " + ids_text(bf16.selected.expert_ids, 8) + ", the host's " +
                       ids_text(ref.routes.expert_ids, 8));
-            expect_same(tag, "Metal BF16 path against the host reference", reference_image(bf16, ref), bf16, kHostSkip);
-            float dev_sig = 0.0f;
-            memcpy(&dev_sig, bf16.scratch.data() + bf16.layout.sig_f32, 4);
+            expect_host(tag, bf16, ref);
+            // These fixed gates are far from a rounding boundary of the sigmoid.
             CHECK(f32_to_bf16_rne(dev_sig) == f32_to_bf16_rne(ref.sig_f32), tag.c_str(),
                   "the rounded sigmoid of the gate differs from the host's");
             CHECK(bf16.sublayer_dispatches == 23, tag.c_str(), "the sublayer is not 23 dispatches");
@@ -676,6 +702,59 @@ int main(int argc, char **argv) {
         reports.push_back({"sublayer_recomputed_routes", g_failures == before});
     }
 
+    // 2b. A gate at a rounding boundary of the sigmoid. Where the device's exp rounds the
+    // sigmoid to another BF16 word than the host's, the gated vector and the output follow the
+    // device's word: the reference anchored at the device's sigmoid matches the run, and the
+    // unanchored one differs from it at the gated vector. The gate is one this device rounds
+    // apart when the sweep above found one, otherwise the first one near a boundary on the host.
+    bool boundary_gate_rounds_apart = false;
+    uint16_t boundary_gate = 0;
+    {
+        const int before = g_failures;
+        const char *tag = "sigmoid_boundary_gate";
+        const fixtures::BoundaryGate near = fixtures::find_boundary_gate(kExpMaxUlp);
+        CHECK(near.found, tag, "no gate has a sigmoid within the exp bound of a rounding boundary");
+        boundary_gate = rounds_apart_gate != kNoGate ? static_cast<uint16_t>(rounds_apart_gate) : near.gate;
+        fixtures::SharedExpertWeights shared = shareds[0];
+        shared.gate_row = fixtures::exact_gate_row(small.routed.hidden, boundary_gate);
+        DeviceLayer layer;
+        CHECK(load_layer(disp, small, routers[0], shared, layer, err), tag, err.format());
+        RunSpec spec;
+        spec.slots = &set.bf16.slots;
+        spec.trace_flags = kTraceAll;
+        const SublayerRun bf16 = run_sublayer(disp, std::string(tag) + "_bf16", small, layer, spec, x_small);
+        if (bf16.ok) {
+            const float dev_sig = fixtures::traced_sig_f32(bf16);
+            fixtures::SublayerReference anchored, unanchored;
+            const bool ref_ok =
+                fixtures::moe_sublayer_ref(small, routers[0], shared, set.weights, x_small.data(), nullptr, anchored, &dev_sig) &&
+                fixtures::moe_sublayer_ref(small, routers[0], shared, set.weights, x_small.data(), nullptr, unanchored);
+            CHECK(ref_ok && anchored.gate_bf16 == boundary_gate, tag, "the fixture's gate row does not give the gate");
+            if (ref_ok) {
+                boundary_gate_rounds_apart = f32_to_bf16_rne(dev_sig) != f32_to_bf16_rne(anchored.sig_f32);
+                CHECK(boundary_gate_rounds_apart == (rounds_apart_gate != kNoGate), tag,
+                      "the sublayer's sigmoid of this gate does not round as the combine kernel's did on its own");
+                const uint32_t apart_before = g_sig_rounded_apart;
+                expect_host(tag, bf16, anchored);
+                CHECK(g_sig_rounded_apart - apart_before == (boundary_gate_rounds_apart ? 1u : 0u), tag,
+                      "the comparison did not report how the sigmoid rounds");
+                fixtures::ExpStageDistance dist;
+                std::string where;
+                const bool differs =
+                    fixtures::first_image_difference(fixtures::reference_image(bf16, unanchored), bf16, {}, {}, where, &dist);
+                CHECK(differs == boundary_gate_rounds_apart && (!differs || where.rfind("gated_bf16", 0) == 0), tag,
+                      "against the unanchored reference: " + (differs ? where : std::string("no difference")));
+                RunSpec f = spec;
+                f.slots = &configs[1].experts->slots;
+                f.gate_up_variant = configs[1].gate_up;
+                f.down_variant = configs[1].down;
+                expect_same(tag, "F11 against the BF16 path", bf16,
+                            run_sublayer(disp, std::string(tag) + "_f11", small, layer, f, x_small));
+            }
+        }
+        reports.push_back({"sublayer_sigmoid_boundary_gate", g_failures == before});
+    }
+
     // 3. Routes replayed: given, not chosen. Non-monotonic IDs with the lowest and the highest
     // expert at ranks 7 and 0, and weights that are no one's softmax.
     {
@@ -690,16 +769,19 @@ int main(int argc, char **argv) {
         }
         for (size_t si : {size_t{1}, size_t{3}}) {
             const std::string tag = std::string("replayed_") + scenarios[si].name;
-            fixtures::SublayerReference ref;
-            CHECK(fixtures::moe_sublayer_ref(small, routers[si], shareds[si], set.weights, x_small.data(), &replay, ref),
-                  tag.c_str(), "reference failed");
             RunSpec spec;
             spec.slots = &set.bf16.slots;
             spec.trace_flags = kTraceAll;
             spec.replay = &replay;
             const SublayerRun bf16 = run_sublayer(disp, tag + "_bf16", small, *layers[si], spec, x_small);
             if (!bf16.ok) continue;
-            expect_same(tag, "Metal BF16 path against the host reference", reference_image(bf16, ref), bf16, kHostSkip);
+            const float dev_sig = fixtures::traced_sig_f32(bf16);
+            fixtures::SublayerReference ref;
+            const bool ref_ok =
+                fixtures::moe_sublayer_ref(small, routers[si], shareds[si], set.weights, x_small.data(), &replay, ref, &dev_sig);
+            CHECK(ref_ok, tag.c_str(), "reference failed");
+            if (!ref_ok) continue;
+            expect_host(tag, bf16, ref);
             // The router ran all the same and would have chosen otherwise.
             CHECK(!same_routes(bf16.selected, replay, 8) && same_routes(bf16.selected, bf16_runs[si].selected, 8),
                   tag.c_str(), "the replayed routes are the router's own");
@@ -1078,18 +1160,20 @@ int main(int argc, char **argv) {
                                                              big_scenarios[si].gate_boost, seed + 8400ull);
             DeviceLayer layer;
             CHECK(load_layer(disp, shape, router, shared, layer, err), name.c_str(), err.format());
-            fixtures::SublayerReference ref;
-            CHECK(fixtures::moe_sublayer_ref(shape, router, shared, big.weights, x.data(), nullptr, ref), name.c_str(),
-                  "reference failed");
             RunSpec spec;
             spec.slots = &big.bf16.slots;
             spec.trace_flags = kTraceAll;
             const SublayerRun bf16 = run_sublayer(disp, name + "_bf16", shape, layer, spec, x);
             if (!bf16.ok) continue;
+            const float dev_sig = fixtures::traced_sig_f32(bf16);
+            fixtures::SublayerReference ref;
+            const bool ref_ok = fixtures::moe_sublayer_ref(shape, router, shared, big.weights, x.data(), nullptr, ref, &dev_sig);
+            CHECK(ref_ok, name.c_str(), "reference failed");
+            if (!ref_ok) continue;
             CHECK(same_routes(bf16.selected, ref.routes, 8), name.c_str(),
                   "routes from the device's logits are " + ids_text(bf16.selected.expert_ids, 8) + ", the host's " +
                       ids_text(ref.routes.expert_ids, 8));
-            expect_same(name, "BF16 against the host reference", reference_image(bf16, ref), bf16, kHostSkip);
+            expect_host(name, bf16, ref);
             uint32_t nonfinite = 0;
             for (uint16_t v : bf16.out) nonfinite += bf16_is_finite(v) ? 0u : 1u;
             CHECK(nonfinite == 0, name.c_str(), "the output holds nonfinite values");
@@ -1143,6 +1227,17 @@ int main(int argc, char **argv) {
     js << "    \"gates_checked\": " << sigmoid_gates << ",\n";
     js << "    \"sigmoid_max_ulp_vs_host\": " << sigmoid_max_ulp << ",\n";
     js << "    \"sigmoid_bf16_diffs_vs_host\": " << sigmoid_bf16_diffs << "\n";
+    js << "  },\n";
+    js << "  \"sublayers_vs_host\": {\n";
+    js << "    \"comparisons\": " << g_host_comparisons << ",\n";
+    js << "    \"exp_max_ulp_allowed\": " << kExpMaxUlp << ",\n";
+    js << "    \"silu_max_ulp\": " << g_silu_max_ulp_vs_host << ",\n";
+    js << "    \"sigmoid_max_ulp\": " << g_sig_max_ulp_vs_host << ",\n";
+    js << "    \"sigmoid_rounded_apart\": " << g_sig_rounded_apart << ",\n";
+    char boundary_gate_hex[8];
+    snprintf(boundary_gate_hex, sizeof boundary_gate_hex, "0x%04x", boundary_gate);
+    js << "    \"boundary_gate\": " << json_escape(boundary_gate_hex) << ",\n";
+    js << "    \"boundary_gate_rounds_apart\": " << (boundary_gate_rounds_apart ? "true" : "false") << "\n";
     js << "  },\n";
     js << "  \"qwen4_sublayer\": {\n";
     js << "    \"router_dispatches\": " << qwen4_router_dispatches << ",\n";

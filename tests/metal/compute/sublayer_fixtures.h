@@ -178,27 +178,31 @@ struct SublayerReference {
 
     std::vector<float> shared_gate_up_f32;  // gate values, then up values
     std::vector<uint16_t> shared_gate_up_bf16;
+    std::vector<float> shared_silu_f32;  // the host's exp: a device is within kExpMaxUlp of it
     std::vector<float> shared_mid_f32;
     std::vector<uint16_t> shared_mid_bf16;
     std::vector<float> shared_down_f32;
     std::vector<uint16_t> shared_down_bf16;
     float gate_f32 = 0.0f;
     uint16_t gate_bf16 = 0;  // s
-    float sig_f32 = 0.0f;
+    float sig_f32 = 0.0f;    // the host's own, also when the reference is anchored at another
     std::vector<uint16_t> gated_bf16;
     std::vector<uint16_t> out_bf16;
 };
 
 // Host reference of moe_sublayer.h. With `replay` the routes are taken from it instead of the
-// router, whose logits and scores are computed all the same. False when route selection fails
-// or a routed expert is not in `experts`.
+// router, whose logits and scores are computed all the same. With `sig_anchor` the gated vector
+// and the output are computed from that FP32 sigmoid, the one a device traced, instead of the
+// host's own (moe_combine_ref). False when route selection fails or a routed expert is not in
+// `experts`.
 inline bool moe_sublayer_ref(const stbl::models::qwen4_moe::metal::MoeSublayerShape &shape,
                              const std::vector<uint16_t> &router,
                              const SharedExpertWeights &shared,
                              const std::vector<RoutedExpertWeights> &experts,
                              const uint16_t *x_bf16,
                              const stbl::models::qwen4_moe::metal::RouteSelection *replay,
-                             SublayerReference &out) {
+                             SublayerReference &out,
+                             const float *sig_anchor = nullptr) {
     using namespace stbl::models::qwen4_moe::metal;
     out = SublayerReference{};
     const int32_t hidden = shape.routed.hidden;
@@ -228,10 +232,11 @@ inline bool moe_sublayer_ref(const stbl::models::qwen4_moe::metal::MoeSublayerSh
                   out.shared_gate_up_bf16.data());
     gemv_bf16_ref(shared.up.data(), inter, hidden, x_bf16, out.shared_gate_up_f32.data() + n,
                   out.shared_gate_up_bf16.data() + n);
+    out.shared_silu_f32.resize(n);
     out.shared_mid_f32.resize(n);
     out.shared_mid_bf16.resize(n);
     swiglu_bf16_ref(out.shared_gate_up_bf16.data(), inter, out.shared_mid_bf16.data(), out.shared_mid_f32.data(),
-                    nullptr);
+                    out.shared_silu_f32.data());
     out.shared_down_f32.resize(h);
     out.shared_down_bf16.resize(h);
     gemv_bf16_ref(shared.down.data(), hidden, inter, out.shared_mid_bf16.data(), out.shared_down_f32.data(),
@@ -242,8 +247,45 @@ inline bool moe_sublayer_ref(const stbl::models::qwen4_moe::metal::MoeSublayerSh
     out.gated_bf16.resize(h);
     out.out_bf16.resize(h);
     moe_combine_ref(out.gate_bf16, out.shared_down_bf16.data(), out.routed.routed_bf16.data(), hidden,
-                    out.out_bf16.data(), out.gated_bf16.data(), &out.sig_f32);
+                    out.out_bf16.data(), out.gated_bf16.data(), &out.sig_f32, sig_anchor);
     return true;
+}
+
+// A gate whose host sigmoid is so close to a BF16 rounding boundary that an exp a few ULP off
+// rounds it to the other word: the case the sigmoid anchor of moe_combine_ref is for.
+struct BoundaryGate {
+    bool found = false;
+    uint16_t gate = 0;
+    float sig = 0.0f;     // the host's sigmoid of the gate
+    float across = 0.0f;  // the nearest FP32 value that rounds to another BF16 word
+};
+
+// The first finite gate, in order of its BF16 word, whose sigmoid has such a value within
+// max_ulp FP32 steps.
+inline BoundaryGate find_boundary_gate(uint32_t max_ulp) {
+    const uint16_t one = 0x3f80u;
+    for (uint32_t b = 0; b < 65536u; ++b) {
+        const uint16_t gate = static_cast<uint16_t>(b);
+        if (!bf16_is_finite(gate)) continue;
+        float sig = 0.0f;
+        moe_combine_ref(gate, &one, nullptr, 1, nullptr, nullptr, &sig);
+        if ((f32_bits(sig) & 0x7f800000u) == 0u) continue;  // a device may flush a subnormal
+        for (uint32_t step = 1; step <= max_ulp; ++step) {
+            for (const uint32_t bits : {f32_bits(sig) + step, f32_bits(sig) - step}) {
+                const float across = f32_from_bits(bits);
+                if (f32_to_bf16_rne(across) != f32_to_bf16_rne(sig)) return {true, gate, sig, across};
+            }
+        }
+    }
+    return {};
+}
+
+// A shared expert's gate row that gives exactly `gate` as s on an input of make_sublayer_input:
+// zeros, and the gate in the column where the input holds 1.0.
+inline std::vector<uint16_t> exact_gate_row(int32_t hidden, uint16_t gate) {
+    std::vector<uint16_t> row(static_cast<size_t>(hidden), 0x0000u);
+    row[kBoostColumn] = gate;
+    return row;
 }
 
 // Hand-computed combine cases of one element: the gate s, the shared and the routed value, and

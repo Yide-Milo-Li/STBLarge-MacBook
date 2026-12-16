@@ -21,6 +21,7 @@
 #include "f11_fixtures.h"
 #include "report.h"
 #include "routed_fixtures.h"
+#include "sublayer_compare.h"
 #include "sublayer_fixtures.h"
 
 namespace {
@@ -2320,6 +2321,187 @@ void test_resident_stage_and_fixture() {
     }
 }
 
+// How a device's sublayer is compared with the host: the reference anchored at the sigmoid the
+// device traced, SiLU and the sigmoid by distance, every other stage bit for bit.
+void test_host_comparison_of_exp_stages() {
+    using namespace stbl::models::qwen4_moe::metal;
+    using fixtures::ExpStageDistance;
+    using fixtures::first_image_difference;
+    using fixtures::reference_image;
+    ComputeError err;
+
+    // Zero and subnormal values on both sides are what a flush leaves. A normal value is not.
+    CHECK(ulp_diff_f32_flushed(0.0f, f32_from_bits(0x00000123u)) == 0u &&
+              ulp_diff_f32_flushed(f32_from_bits(0x80000000u), f32_from_bits(0x00400000u)) == 0u &&
+              ulp_diff_f32_flushed(f32_from_bits(0x007fffffu), 0.0f) == 0u,
+          "ulp_flushed_subnormal", "zero against a subnormal must not count");
+    CHECK(ulp_diff_f32_flushed(0.0f, f32_from_bits(0x00800000u)) == 0x00800000u &&
+              ulp_diff_f32_flushed(f32_from_bits(0x00800000u), f32_from_bits(0x007fffffu)) == 1u &&
+              ulp_diff_f32_flushed(f32_from_bits(0x3f800003u), 1.0f) == 3u &&
+              ulp_diff_f32_flushed(f32_from_bits(0xbf800000u), 1.0f) == 0xffffffffu,
+          "ulp_flushed_normal", "a normal value must be measured as ulp_diff_f32 measures it");
+    // The device results of Phase 2.5 were accepted against this bound, with 2 measured. A wider
+    // one needs a new measurement over every finite BF16 input.
+    CHECK(kExpMaxUlp == 3u, "exp_bound", "the exp bound is not the one the device tests were measured against");
+
+    // A gate near a rounding boundary of the sigmoid, and the value on the other side of it.
+    const fixtures::BoundaryGate near = fixtures::find_boundary_gate(kExpMaxUlp);
+    CHECK(near.found && ulp_diff_f32(near.across, near.sig) <= kExpMaxUlp &&
+              f32_to_bf16_rne(near.across) != f32_to_bf16_rne(near.sig),
+          "boundary_gate", "no gate has a sigmoid within the exp bound of a rounding boundary");
+    if (!near.found) return;
+    CHECK(!fixtures::find_boundary_gate(0).found, "boundary_gate_zero_steps", "a gate was found without a step to take");
+
+    // The combine reference: the anchor replaces the host's sigmoid before the rounding, and
+    // everything after it follows.
+    {
+        const int32_t dim = 64;
+        const auto shared = make_dense_bf16_vec(static_cast<size_t>(dim), 9101ull, 4.0f);
+        const auto routed = make_dense_bf16_vec(static_cast<size_t>(dim), 9102ull, 4.0f);
+        std::vector<uint16_t> out0(dim), gated0(dim), out1(dim), gated1(dim), out2(dim), gated2(dim);
+        float sig0 = -7.0f, sig1 = -7.0f, sig2 = -7.0f;
+        moe_combine_ref(near.gate, shared.data(), routed.data(), dim, out0.data(), gated0.data(), &sig0);
+        moe_combine_ref(near.gate, shared.data(), routed.data(), dim, out1.data(), gated1.data(), &sig1, &near.across);
+        moe_combine_ref(near.gate, shared.data(), routed.data(), dim, out2.data(), gated2.data(), &sig2, &near.sig);
+        const float across_bf16 = bf16_to_f32(f32_to_bf16_rne(near.across));
+        bool follows = true;
+        for (int32_t d = 0; d < dim; ++d) {
+            const uint16_t want_gated = f32_to_bf16_rne(across_bf16 * bf16_to_f32(shared[d]));
+            follows = follows && gated1[d] == want_gated &&
+                      out1[d] == f32_to_bf16_rne(bf16_to_f32(routed[d]) + bf16_to_f32(want_gated));
+        }
+        CHECK(follows && gated1 != gated0 && out1 != out0, "combine_anchor_followed",
+              "the gated vector and the output must be computed from the anchor's BF16 word");
+        CHECK(f32_bits(sig0) == f32_bits(near.sig) && f32_bits(sig1) == f32_bits(near.sig), "combine_anchor_host_sig",
+              "the sigmoid reported is the host's own, anchored or not");
+        CHECK(gated2 == gated0 && out2 == out0 && f32_bits(sig2) == f32_bits(sig0), "combine_anchor_at_host",
+              "an anchor at the host's own sigmoid must change nothing");
+    }
+
+    // A sublayer whose gate is that gate.
+    MoeSublayerShape shape;
+    shape.routed.hidden = 512;
+    shape.routed.inter = 512;
+    shape.shared_inter = 512;
+    const int32_t hidden = shape.routed.hidden;
+    const size_t h = 512;
+    const std::vector<uint32_t> loaded = {0, 3, 17, 31, 42, 64, 77, 99, 128, 129, 150, 200, 201, 230, 254, 255};
+    const auto scenarios = fixtures::sublayer_scenarios(loaded, 5, 9201ull);
+    const auto experts = fixtures::make_routed_experts(hidden, shape.routed.inter, loaded, 9202ull, 0.03);
+    const auto x = fixtures::make_sublayer_input(hidden, 9203ull);
+    const auto router = fixtures::make_router(hidden, 256, scenarios[0].rows, fixtures::kUnloadedBoost, 9204ull);
+    fixtures::SharedExpertWeights shared = fixtures::make_shared_expert(hidden, shape.shared_inter, 0.0f, 9205ull);
+    shared.gate_row = fixtures::exact_gate_row(hidden, near.gate);
+
+    fixtures::SublayerReference host, anchored, at_host;
+    const bool refs = fixtures::moe_sublayer_ref(shape, router, shared, experts, x.data(), nullptr, host) &&
+                      fixtures::moe_sublayer_ref(shape, router, shared, experts, x.data(), nullptr, anchored, &near.across) &&
+                      fixtures::moe_sublayer_ref(shape, router, shared, experts, x.data(), nullptr, at_host, &near.sig);
+    CHECK(refs, "sublayer_anchor_refs", "reference failed");
+    if (!refs) return;
+    CHECK(host.gate_bf16 == near.gate && f32_bits(host.sig_f32) == f32_bits(near.sig), "sublayer_anchor_gate",
+          "the exact gate row does not give the gate");
+    CHECK(anchored.gated_bf16 != host.gated_bf16 && anchored.out_bf16 != host.out_bf16 &&
+              anchored.shared_down_bf16 == host.shared_down_bf16 && anchored.routed.routed_bf16 == host.routed.routed_bf16 &&
+              f32_bits(anchored.sig_f32) == f32_bits(host.sig_f32),
+          "sublayer_anchor_followed", "the anchor must move the gated vector and the output, and nothing before them");
+    CHECK(at_host.gated_bf16 == host.gated_bf16 && at_host.out_bf16 == host.out_bf16, "sublayer_anchor_at_host",
+          "an anchor at the host's own sigmoid must change nothing");
+
+    // A device run made on the host: every value as the anchored reference has it, canaries in
+    // the padding, and the sigmoid the device traced.
+    fixtures::SublayerImage like;
+    like.shape = shape;
+    CHECK(moe_sublayer_layout(shape, kMoeTraceF32 | kMoeTraceTerms | kMoeTraceGated, like.layout, err), "sublayer_anchor_layout",
+          err.format());
+    like.scratch.assign(like.layout.total_bytes, 0xEE);
+    like.out.assign(h, 0xEEEEu);
+    const auto device_run = [&](const fixtures::SublayerReference &ref, float traced_sig) {
+        fixtures::SublayerImage img = reference_image(like, ref);
+        memcpy(img.scratch.data() + img.layout.sig_f32, &traced_sig, 4);
+        return img;
+    };
+    const auto starts_with = [](const std::string &s, const char *prefix) { return s.rfind(prefix, 0) == 0; };
+    const fixtures::SublayerImage device = device_run(anchored, near.across);
+    CHECK(f32_bits(fixtures::traced_sig_f32(device)) == f32_bits(near.across), "traced_sig", "the traced sigmoid was not read back");
+    {
+        ExpStageDistance dist;
+        std::string where;
+        CHECK(!first_image_difference(reference_image(device, anchored), device, {}, {}, where, &dist) &&
+                  dist.sig_ulp == ulp_diff_f32(near.across, near.sig) && dist.sig_rounds_apart && dist.silu_max_ulp == 0u,
+              "host_compare_anchored", "a sigmoid across the boundary, within the bound: " + where);
+        // What the anchor is for: against the host's own sigmoid the same run differs at the
+        // gated vector, though nothing in it is wrong.
+        ExpStageDistance unanchored;
+        CHECK(first_image_difference(reference_image(device, host), device, {}, {}, where, &unanchored) &&
+                  starts_with(where, "gated_bf16"),
+              "host_compare_unanchored", "the unanchored reference must differ at the gated vector: " + where);
+        // Bit for bit, as two runs on one device are compared, the sigmoid itself differs.
+        CHECK(first_image_difference(reference_image(device, anchored), device, {}, {}, where) && starts_with(where, "sig_f32"),
+              "host_compare_exact", "without a distance rule the sigmoid must be the first difference: " + where);
+        // A run whose sigmoid is the host's rounds as the host does.
+        ExpStageDistance same;
+        CHECK(!first_image_difference(reference_image(device_run(host, near.sig), host), device_run(host, near.sig), {}, {},
+                                      where, &same) &&
+                  same.sig_ulp == 0u && !same.sig_rounds_apart,
+              "host_compare_same_sig", where);
+    }
+
+    // The bound on the sigmoid: at it and one step past it, each run with its own anchor.
+    for (const uint32_t ulps : {kExpMaxUlp, kExpMaxUlp + 1u}) {
+        const float far = f32_from_bits(f32_bits(near.sig) + ulps);
+        fixtures::SublayerReference ref;
+        CHECK(fixtures::moe_sublayer_ref(shape, router, shared, experts, x.data(), nullptr, ref, &far), "host_compare_sig_bound",
+              "reference failed");
+        const fixtures::SublayerImage img = device_run(ref, far);
+        ExpStageDistance dist;
+        std::string where;
+        const bool differs = first_image_difference(reference_image(img, ref), img, {}, {}, where, &dist);
+        CHECK(differs == (ulps > kExpMaxUlp) && dist.sig_ulp == ulps && (!differs || starts_with(where, "sig_f32 element 0:")),
+              "host_compare_sig_bound", std::to_string(ulps) + " ULP: " + (differs ? where : std::string("no difference")));
+    }
+
+    // The bound on SiLU, per rank and in the shared expert. The traced value is moved alone: the
+    // stages after it are the device's own and stay as the reference has them.
+    struct SiluWord {
+        const char *where;
+        uint64_t offset;
+    };
+    const RoutedScratchLayout &r = like.layout.routed_layout;
+    const SiluWord words[] = {
+        {"routed_silu_f32 rank 5 element 17:", like.layout.routed + r.silu_f32 + 5 * r.inter_f32_stride + 17 * 4},
+        {"shared_silu_f32 element 300:", like.layout.shared_silu_f32 + 300 * 4},
+    };
+    for (const SiluWord &w : words) {
+        for (const uint32_t ulps : {kExpMaxUlp, kExpMaxUlp + 1u}) {
+            fixtures::SublayerImage img = device;
+            uint32_t bits = 0;
+            memcpy(&bits, img.scratch.data() + w.offset, 4);
+            CHECK((bits & 0x7f800000u) != 0u, "host_compare_silu_bound", "the fixture's SiLU value is not a normal number");
+            bits += ulps;
+            memcpy(img.scratch.data() + w.offset, &bits, 4);
+            ExpStageDistance dist;
+            std::string where;
+            const bool differs = first_image_difference(reference_image(img, anchored), img, {}, {}, where, &dist);
+            CHECK(differs == (ulps > kExpMaxUlp) && dist.silu_max_ulp == ulps && (!differs || starts_with(where, w.where)),
+                  "host_compare_silu_bound",
+                  std::string(w.where) + " " + std::to_string(ulps) + " ULP: " + (differs ? where : std::string("no difference")));
+        }
+    }
+
+    // A stage after the rounding is exact: one bit of a mid value is a difference there, before
+    // the sigmoid is looked at.
+    {
+        fixtures::SublayerImage img = device;
+        img.scratch[like.layout.routed + r.mid_bf16 + 2 * r.mid_bf16_stride + 9 * 2] ^= 0x01u;
+        ExpStageDistance dist;
+        std::string where;
+        CHECK(first_image_difference(reference_image(img, anchored), img, {}, {}, where, &dist) &&
+                  starts_with(where, "routed_mid_bf16 rank 2 element 9:"),
+              "host_compare_exact_after_rounding", where);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2340,6 +2522,7 @@ int main() {
     test_combine_ref_and_view();
     test_sublayer_plan();
     test_resident_stage_and_fixture();
+    test_host_comparison_of_exp_stages();
 
     if (g_failures == 0) {
         printf("test_host: PASS (all host compute reference and validator tests passed)\n");

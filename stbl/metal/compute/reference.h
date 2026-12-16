@@ -19,6 +19,14 @@ bool bf16_is_finite(uint16_t b);
 
 uint32_t ulp_diff_f32(float a, float b);
 
+// ulp_diff_f32 of a device value against the host's where the device may have flushed an FP32
+// subnormal to zero (see weighted_sum_bf16_ref): 0 when both are zero or subnormal.
+uint32_t ulp_diff_f32_flushed(float device, float host);
+
+// How far a device's exp may leave a SiLU or a sigmoid from the host's, in FP32 ULP, before the
+// rounding that follows it. Apple M5 Pro measures 2 over every finite BF16 input of each.
+constexpr uint32_t kExpMaxUlp = 3;
+
 // Ordered BF16 GEMV reference:
 // Per row: 32 FP32 accumulators (c % 32), explicit std::fmaf in increasing column order
 // per residue mod 32, then XOR butterfly at distances 16, 8, 4, 2, 1.
@@ -76,13 +84,19 @@ void weighted_sum_bf16_ref(const uint16_t *inputs_bf16,
 // The end of the MoE sublayer, the arithmetic of CombineView (types.h): sig = 1 / (1 + exp(-s))
 // in FP32, gated[d] = bf16(bf16(sig) * shared[d]), out[d] = bf16(routed[d] + gated[d]).
 // routed_bf16_opt and out_bf16_opt go together; every output may be null.
+// A device's exp is a few ULP from the host's, and for a few gates that moves bf16(sig) to the
+// next word and every gated value with it. With sig_anchor_opt the rounding starts from that
+// FP32 sigmoid, the one a device traced, instead of the host's own: the reference then pins
+// everything computed from the sigmoid exactly, and the sigmoid itself is checked by distance
+// (kExpMaxUlp). sig_f32_opt receives the host's own sigmoid either way.
 void moe_combine_ref(uint16_t gate_bf16,
                      const uint16_t *shared_bf16,
                      const uint16_t *routed_bf16_opt,
                      int32_t dim,
                      uint16_t *out_bf16_opt,
                      uint16_t *gated_bf16_opt,
-                     float *sig_f32_opt);
+                     float *sig_f32_opt,
+                     const float *sig_anchor_opt = nullptr);
 
 double sigmoid_fp64(uint16_t s_bits);
 

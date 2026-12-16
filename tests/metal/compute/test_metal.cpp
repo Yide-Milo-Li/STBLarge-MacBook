@@ -879,8 +879,8 @@ int main(int argc, char **argv) {
         }
         CHECK(norm_count > 64000u, "swiglu_65k_norm_count",
               "unexpectedly small non-subnormal count: " + std::to_string(norm_count));
-        CHECK(norm_silu_max_ulp <= 3u, "swiglu_65k_norm_ulp",
-              "non-subnormal SiLU max ULP > 3: " + std::to_string(norm_silu_max_ulp));
+        CHECK(norm_silu_max_ulp <= kExpMaxUlp, "swiglu_65k_norm_ulp",
+              "non-subnormal SiLU is " + std::to_string(norm_silu_max_ulp) + " ULP from the host's");
         CHECK(norm_mid_bf16_diffs == 0u, "swiglu_65k_norm_bf16",
               "non-subnormal SwiGLU BF16 diffs: " + std::to_string(norm_mid_bf16_diffs));
         CHECK(norm_mid_f32_diffs == 0u, "swiglu_65k_norm_f32",
@@ -997,6 +997,43 @@ int main(int argc, char **argv) {
                     (fault_res.failures[0].expected_bits ^ fault_res.failures[0].actual_bits) == 1u;
                 CHECK(caught, fc.failure_stage,
                       ran ? "one-bit fault was not reported as exactly this stage's failure" : err.format());
+            }
+            // The BF16 path's SiLU against the host: past the bound it is a failure at the altered
+            // word, at the bound it is not. Either way the F11 paths no longer match the altered
+            // BF16 word, which their own comparisons report. The word is moved from the device's
+            // value, which is up to `clean_ulp` from the host's already.
+            const uint32_t clean_ulp = chain_res.chained_swiglu.silu_max_ulp_vs_host;
+            const uint32_t clean_bits = chain_res.chained_swiglu.sample_silu_f32_bits[3];
+            for (const bool beyond : {true, false}) {
+                if (!beyond && clean_ulp >= kExpMaxUlp) continue;
+                const uint32_t move = beyond ? kExpMaxUlp + 1u + clean_ulp : kExpMaxUlp - clean_ulp;
+                ParityFault fault;
+                fault.stage = ParityFaultStage::kSwiGluSiluF32Bf16;
+                fault.index = 3;
+                fault.xor_bits = clean_bits ^ (clean_bits + move);
+                SingleExpertRunResult fault_res;
+                const bool ran = run_single_expert_parity(*disp, slot, &global_exc_buf, x_ffn, x_down,
+                                                          /*run_phase0_controls=*/true,
+                                                          /*require_finite_outputs=*/true,
+                                                          fault_res, err, &fault);
+                uint32_t host_failures = 0, f11_failures = 0, other_failures = 0;
+                for (const auto &f : fault_res.failures) {
+                    if (f.stage == "swiglu_silu_f32_vs_host" && f.index == 3 && f.actual_bits == clean_bits + move) {
+                        ++host_failures;
+                    } else if (f.stage == "swiglu_silu_f32_f11_vs_bf16" || f.stage == "swiglu_silu_f32_f11_global_vs_bf16") {
+                        ++f11_failures;
+                    } else {
+                        ++other_failures;
+                    }
+                }
+                CHECK(ran && !fault_res.passed && other_failures == 0 && f11_failures == 2 &&
+                          host_failures == (beyond ? 1u : 0u) &&
+                          (fault_res.chained_swiglu.silu_max_ulp_vs_host > kExpMaxUlp) == beyond,
+                      beyond ? "swiglu_silu_f32_vs_host_beyond" : "swiglu_silu_f32_vs_host_at_bound",
+                      ran ? "SiLU moved by " + std::to_string(move) + " ULP gave " + std::to_string(host_failures) +
+                                " host, " + std::to_string(f11_failures) + " F11 and " + std::to_string(other_failures) +
+                                " other failure(s)"
+                          : err.format());
             }
             reports.push_back({"swiglu_f32_fault_injection", kQwen4MoeInter, 2, 0, g_failures == before});
         }

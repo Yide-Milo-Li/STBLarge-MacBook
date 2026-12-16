@@ -450,8 +450,11 @@ int main(int argc, char **argv) {
     }
     std::string sub_routes;
     for (uint32_t t = 0; t < 8; ++t) sub_routes += (t ? " " : "") + std::to_string(sub.expert_ids[t]);
-    printf("--- Sublayer: main L%u (passed=%s) routes [%s] gate=0x%04x sig_ulp_vs_host=%u ---\n", sub.layer,
-           sub.passed ? "true" : "false", sub_routes.c_str(), sub.gate_bf16, sub.sig_ulp_vs_host);
+    printf("--- Sublayer: main L%u (passed=%s) routes [%s] gate=0x%04x ---\n", sub.layer, sub.passed ? "true" : "false",
+           sub_routes.c_str(), sub.gate_bf16);
+    printf("  exp stages vs host: silu_max_ulp=%u over %llu values, sig_ulp=%u (bound %u), sigmoid rounds %s\n",
+           sub.exp_vs_host.silu_max_ulp, (unsigned long long)sub.silu_values, sub.exp_vs_host.sig_ulp,
+           sub.exp_vs_host.max_ulp, sub.exp_vs_host.sig_rounds_apart ? "to another BF16 word than the host's" : "as the host's");
     printf("  staged %llu bytes from %llu store bytes in %.3f ms; %u + %u dispatches, %llu scratch bytes\n",
            (unsigned long long)sub.staged_bytes, (unsigned long long)sub.store_bytes_read, sub.stage_seconds * 1e3,
            sub.router_dispatches, sub.sublayer_dispatches, (unsigned long long)sub.scratch_bytes);
@@ -532,7 +535,11 @@ int main(int argc, char **argv) {
     js << "    \"routed_exception_bytes\": " << sub.exception_bytes << ",\n";
     js << "    \"gate_bf16\": " << json_escape(hex4_str(sub.gate_bf16)) << ",\n";
     js << "    \"sig_f32_bits\": " << json_escape(hex8_str(sub.sig_f32_bits)) << ",\n";
-    js << "    \"sig_ulp_vs_host\": " << sub.sig_ulp_vs_host << ",\n";
+    js << "    \"sig_ulp_vs_host\": " << sub.exp_vs_host.sig_ulp << ",\n";
+    js << "    \"sig_rounds_apart_from_host\": " << (sub.exp_vs_host.sig_rounds_apart ? "true" : "false") << ",\n";
+    js << "    \"silu_max_ulp_vs_host\": " << sub.exp_vs_host.silu_max_ulp << ",\n";
+    js << "    \"silu_values\": " << sub.silu_values << ",\n";
+    js << "    \"exp_max_ulp_allowed\": " << sub.exp_vs_host.max_ulp << ",\n";
     js << "    \"nonfinite_outputs\": " << sub.nonfinite_outputs << ",\n";
     js << "    \"first_difference\": {\"bf16_vs_host\": " << (sub.bf16_vs_host.empty() ? "null" : json_escape(sub.bf16_vs_host))
        << ", \"f11_control_vs_bf16\": " << (sub.f11_control_vs_bf16.empty() ? "null" : json_escape(sub.f11_control_vs_bf16))

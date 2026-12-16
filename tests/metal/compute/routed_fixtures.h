@@ -148,6 +148,7 @@ inline std::vector<WeightedSumHandCase> weighted_sum_hand_cases() {
 struct RoutedReference {
     std::vector<std::vector<float>> gate_up_f32;
     std::vector<std::vector<uint16_t>> gate_up_bf16;
+    std::vector<std::vector<float>> silu_f32;  // the host's exp: a device is within kExpMaxUlp of it
     std::vector<std::vector<float>> mid_f32;
     std::vector<std::vector<uint16_t>> mid_bf16;
     std::vector<std::vector<float>> down_f32;
@@ -182,9 +183,11 @@ inline bool routed_experts_ref(const std::vector<RoutedExpertWeights> &experts,
         out.gate_up_bf16.emplace_back(2 * n);
         gemv_bf16_ref(e->gate_up.data(), inter * 2, hidden, x_bf16, out.gate_up_f32[t].data(),
                       out.gate_up_bf16[t].data());
+        out.silu_f32.emplace_back(n);
         out.mid_f32.emplace_back(n);
         out.mid_bf16.emplace_back(n);
-        swiglu_bf16_ref(out.gate_up_bf16[t].data(), inter, out.mid_bf16[t].data(), out.mid_f32[t].data(), nullptr);
+        swiglu_bf16_ref(out.gate_up_bf16[t].data(), inter, out.mid_bf16[t].data(), out.mid_f32[t].data(),
+                        out.silu_f32[t].data());
         out.down_f32.emplace_back(h);
         out.down_bf16.emplace_back(h);
         gemv_bf16_ref(e->down.data(), hidden, inter, out.mid_bf16[t].data(), out.down_f32[t].data(),

@@ -133,6 +133,8 @@ enum class ParityFaultStage : uint8_t {
     kSwiGluSiluF32F11Bounded,
     kSwiGluMidF32F11Global,
     kSwiGluSiluF32F11Global,
+    // The BF16 path's SiLU, which is also compared with the host by distance (kExpMaxUlp).
+    kSwiGluSiluF32Bf16,
 };
 
 struct ParityFault {

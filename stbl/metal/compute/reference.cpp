@@ -74,6 +74,12 @@ uint32_t ulp_diff_f32(float a, float b) {
     return ua > ub ? (ua - ub) : (ub - ua);
 }
 
+uint32_t ulp_diff_f32_flushed(float device, float host) {
+    const uint32_t exponent = 0x7f800000u;
+    if ((f32_bits(device) & exponent) == 0u && (f32_bits(host) & exponent) == 0u) return 0;
+    return ulp_diff_f32(device, host);
+}
+
 void gemv_bf16_ref(const uint16_t *w_bf16,
                    int32_t rows,
                    int32_t k,
@@ -198,10 +204,11 @@ void moe_combine_ref(uint16_t gate_bf16,
                      int32_t dim,
                      uint16_t *out_bf16_opt,
                      uint16_t *gated_bf16_opt,
-                     float *sig_f32_opt) {
+                     float *sig_f32_opt,
+                     const float *sig_anchor_opt) {
     const float s = bf16_to_f32(gate_bf16);
     const float sig_raw = 1.0f / (1.0f + std::exp(-s));
-    const float sig = bf16_to_f32(f32_to_bf16_rne(sig_raw));
+    const float sig = bf16_to_f32(f32_to_bf16_rne(sig_anchor_opt ? *sig_anchor_opt : sig_raw));
     if (sig_f32_opt) *sig_f32_opt = sig_raw;
     for (int32_t d = 0; d < dim; ++d) {
         const uint16_t gated = f32_to_bf16_rne(sig * bf16_to_f32(shared_bf16[d]));

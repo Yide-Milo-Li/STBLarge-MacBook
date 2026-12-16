@@ -880,7 +880,8 @@ bool run_single_expert_parity(const Dispatcher &dispatcher,
     if (!run_swiglu_on(gu_f11b_y16, mid16_f11b_buf, mid32_f11b_buf, silu32_f11b_buf) ||
         !run_swiglu_on(gu_bf16_y16, mid16_bf16_buf, mid32_bf16_buf, silu32_bf16_buf) ||
         !inject_fault(ParityFaultStage::kSwiGluMidF32F11Bounded, mid32_f11b_buf) ||
-        !inject_fault(ParityFaultStage::kSwiGluSiluF32F11Bounded, silu32_f11b_buf)) {
+        !inject_fault(ParityFaultStage::kSwiGluSiluF32F11Bounded, silu32_f11b_buf) ||
+        !inject_fault(ParityFaultStage::kSwiGluSiluF32Bf16, silu32_bf16_buf)) {
         return false;
     }
 
@@ -899,12 +900,22 @@ bool run_single_expert_parity(const Dispatcher &dispatcher,
 
     SwiGluParityTrace &st = out.chained_swiglu;
     st.inter = inter;
+    // Before its rounding SiLU is compared with the host by distance: the device's exp is a few
+    // ULP from the host's. The stages after the rounding are compared bit for bit below.
+    size_t silu_far_idx = n_inter;
     for (size_t i = 0; i < n_inter; ++i) {
-        const uint32_t ulp = ulp_diff_f32(gpu_silu32[i], host_silu_f32[i]);
+        const uint32_t ulp = ulp_diff_f32_flushed(gpu_silu32[i], host_silu_f32[i]);
         st.silu_max_ulp_vs_host = std::max(st.silu_max_ulp_vs_host, ulp);
+        if (ulp > kExpMaxUlp && silu_far_idx == n_inter) silu_far_idx = i;
         const double fp64_silu = silu_fp64(gu_bf16_y16[i]);
         const double abs_err = std::abs(static_cast<double>(gpu_silu32[i]) - fp64_silu);
         st.silu_max_abs_err_vs_fp64 = std::max(st.silu_max_abs_err_vs_fp64, abs_err);
+    }
+    if (silu_far_idx != n_inter) {
+        push_failure(out, out.group, out.layer, out.expert, 0,
+                     "swiglu_silu_f32_vs_host", silu_far_idx, f32_bits(host_silu_f32[silu_far_idx]),
+                     f32_bits(gpu_silu32[silu_far_idx]),
+                     "GPU SiLU FP32 is more than " + std::to_string(kExpMaxUlp) + " ULP from the host reference");
     }
 
     uint64_t diff_idx = 0;

@@ -2,8 +2,10 @@
 
 // One MoE sublayer of the pinned checkpoint with routes computed from its own router: the
 // layer's router and shared expert staged from the store, the eight experts the router picks
-// loaded from it, and the F11 path compared with the Metal BF16 path at every stage. A smoke
-// test of one layer and one input; the sweep over the layers is Phase 2.6.
+// loaded from it, and the F11 path compared with the Metal BF16 path at every stage. The BF16
+// path is compared with a host reference anchored at the device's sigmoid: SiLU and the sigmoid
+// by distance, every other stage bit for bit. A smoke test of one layer and one input; the sweep
+// over the layers is Phase 2.6.
 
 #include <stdint.h>
 #include <string.h>
@@ -52,7 +54,9 @@ struct RealSublayerResult {
 
     uint16_t gate_bf16 = 0;
     uint32_t sig_f32_bits = 0;
-    uint32_t sig_ulp_vs_host = 0;
+    // SiLU and the sigmoid of the BF16 run against the host's, before their rounding.
+    ExpStageDistance exp_vs_host;
+    uint64_t silu_values = 0;
     uint32_t nonfinite_outputs = 0;
     std::vector<uint16_t> sample_out_bf16;
 };
@@ -248,8 +252,11 @@ inline bool run_real_sublayer(const Dispatcher &disp,
     host_shared.up.assign(res.shared_gate_up.begin() + static_cast<ptrdiff_t>(proj_words), res.shared_gate_up.end());
     host_shared.down = res.shared_down;
     host_shared.gate_row.assign(res.gate_row.begin(), res.gate_row.begin() + shape.routed.hidden);
+    // Anchored at the sigmoid the BF16 run traced: the device's exp may round to the next BF16
+    // word, and the gated vector and the output are then exact for that word, not the host's.
+    const float device_sig = traced_sig_f32(image[0]);
     SublayerReference ref;
-    if (!moe_sublayer_ref(shape, res.router, host_shared, host_experts, x.data(), nullptr, ref)) {
+    if (!moe_sublayer_ref(shape, res.router, host_shared, host_experts, x.data(), nullptr, ref, &device_sig)) {
         // The reference selects its own routes. When they are not the device's, an expert it
         // wants was not loaded.
         out.bf16_vs_host = "the host reference routes other experts than the device's logits gave";
@@ -260,15 +267,14 @@ inline bool run_real_sublayer(const Dispatcher &disp,
         out.routes_match_host = out.routes_match_host && ref.routes.expert_ids[t] == routes.expert_ids[t] &&
                                 f32_bits(ref.routes.weights[t]) == f32_bits(routes.weights[t]);
     }
-    first_image_difference(reference_image(image[0], ref), image[0], kHostSkip, {}, out.bf16_vs_host);
+    first_image_difference(reference_image(image[0], ref), image[0], {}, {}, out.bf16_vs_host, &out.exp_vs_host);
+    out.silu_values = static_cast<uint64_t>(top_k) * static_cast<uint64_t>(shape.routed.inter) +
+                      static_cast<uint64_t>(shape.shared_inter);
     first_image_difference(image[0], image[1], {}, {}, out.f11_control_vs_bf16);
     first_image_difference(image[0], image[2], {}, {}, out.f11_dec4_vs_bf16);
 
     memcpy(&out.gate_bf16, image[0].scratch.data() + lay.shared_gate_bf16, 2);
-    float sig = 0.0f;
-    memcpy(&sig, image[0].scratch.data() + lay.sig_f32, 4);
-    out.sig_f32_bits = f32_bits(sig);
-    out.sig_ulp_vs_host = ulp_diff_f32(sig, ref.sig_f32);
+    out.sig_f32_bits = f32_bits(device_sig);
     for (uint16_t v : image[0].out) out.nonfinite_outputs += bf16_is_finite(v) ? 0u : 1u;
     out.sample_out_bf16.assign(image[0].out.begin(), image[0].out.begin() + 4);
     out.passed = out.routes_match_host && out.bf16_vs_host.empty() && out.f11_control_vs_bf16.empty() &&

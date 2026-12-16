@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "metal/compute/reference.h"
 #include "models/qwen4_moe/metal/moe_sublayer.h"
 #include "sublayer_fixtures.h"
 
@@ -83,15 +84,33 @@ inline bool named(const std::vector<std::string> &names, const std::string &name
     return std::find(names.begin(), names.end(), name) != names.end();
 }
 
+// The FP32 values that come straight out of exp: SiLU and the sigmoid before their rounding.
+// Two runs on one device agree on them bit for bit. A device and the host do not: their exp
+// functions are a few ULP apart.
+inline const std::vector<std::string> kExpStages = {"routed_silu_f32", "shared_silu_f32", "sig_f32"};
+
+// How a device's exp stages are compared with the host's, and what the comparison found.
+struct ExpStageDistance {
+    uint32_t max_ulp = kExpMaxUlp;  // a value further from the host's is a difference
+    uint32_t silu_max_ulp = 0;
+    uint32_t sig_ulp = 0;
+    // The device's sigmoid rounds to another BF16 word than the host's. Not a difference: the
+    // reference is anchored at the device's sigmoid for this case (moe_combine_ref).
+    bool sig_rounds_apart = false;
+};
+
 // The first value two images disagree on, as "region [rank r] element i: expected 0x..,
 // actual 0x..". Both images must have one layout, unless `only` names the regions to compare,
 // which are then looked up by name in each. `skip` names regions to leave out. The output is
 // compared last, as "out".
+// With `host_exp`, `want` is the host reference and `got` a device's run: the exp stages are
+// then compared by ULP distance against host_exp->max_ulp, every other region bit for bit.
 inline bool first_image_difference(const SublayerImage &want,
                             const SublayerImage &got,
                             const std::vector<std::string> &skip,
                             const std::vector<std::string> &only,
-                            std::string &where) {
+                            std::string &where,
+                            ExpStageDistance *host_exp = nullptr) {
     const auto want_regions = sublayer_regions(want.layout, want.shape);
     const auto got_regions = sublayer_regions(got.layout, got.shape);
     if (only.empty() && (want.scratch.size() != got.scratch.size() || want_regions.size() != got_regions.size())) {
@@ -99,10 +118,12 @@ inline bool first_image_difference(const SublayerImage &want,
         return true;
     }
     uint64_t covered = 0;
-    char buf[200];
+    char buf[240];
     for (const Region &rg : want_regions) {
         covered += rg.stride * rg.vectors;
         if (named(skip, rg.name) || (!only.empty() && !named(only, rg.name))) continue;
+        const bool by_distance = host_exp && named(kExpStages, rg.name);
+        const bool is_sig = rg.name == "sig_f32";
         const Region *other = nullptr;
         for (const Region &o : got_regions) {
             if (o.name == rg.name) other = &o;
@@ -119,14 +140,26 @@ inline bool first_image_difference(const SublayerImage &want,
                 uint32_t va = 0, vb = 0;
                 memcpy(&va, a + i * rg.elem_bytes, rg.elem_bytes);
                 memcpy(&vb, b + i * rg.elem_bytes, rg.elem_bytes);
-                if (va != vb) {
-                    snprintf(buf, sizeof buf, "%s%s element %llu: expected 0x%0*x, actual 0x%0*x", rg.name.c_str(),
-                             rg.vectors > 1 ? (" rank " + std::to_string(t)).c_str() : "",
-                             static_cast<unsigned long long>(i), static_cast<int>(rg.elem_bytes * 2), va,
-                             static_cast<int>(rg.elem_bytes * 2), vb);
+                if (va == vb) continue;
+                if (by_distance) {
+                    const float host = f32_from_bits(va), device = f32_from_bits(vb);
+                    const uint32_t ulp = ulp_diff_f32_flushed(device, host);
+                    uint32_t &worst = is_sig ? host_exp->sig_ulp : host_exp->silu_max_ulp;
+                    worst = std::max(worst, ulp);
+                    if (is_sig && f32_to_bf16_rne(device) != f32_to_bf16_rne(host)) host_exp->sig_rounds_apart = true;
+                    if (ulp <= host_exp->max_ulp) continue;
+                    snprintf(buf, sizeof buf, "%s%s element %llu: expected 0x%08x, actual 0x%08x, %u ULP apart with %u allowed",
+                             rg.name.c_str(), rg.vectors > 1 ? (" rank " + std::to_string(t)).c_str() : "",
+                             static_cast<unsigned long long>(i), va, vb, ulp, host_exp->max_ulp);
                     where = buf;
                     return true;
                 }
+                snprintf(buf, sizeof buf, "%s%s element %llu: expected 0x%0*x, actual 0x%0*x", rg.name.c_str(),
+                         rg.vectors > 1 ? (" rank " + std::to_string(t)).c_str() : "",
+                         static_cast<unsigned long long>(i), static_cast<int>(rg.elem_bytes * 2), va,
+                         static_cast<int>(rg.elem_bytes * 2), vb);
+                where = buf;
+                return true;
             }
         }
     }
@@ -145,10 +178,6 @@ inline bool first_image_difference(const SublayerImage &want,
     return false;
 }
 
-// Values the host reference does not pin: the device's exp differs from the host's by a few
-// ULP before the rounding that follows it.
-inline const std::vector<std::string> kHostSkip = {"routed_silu_f32", "shared_silu_f32", "sig_f32"};
-
 // Every BF16 stage and the output: what a run without trace has in common with a traced one.
 inline const std::vector<std::string> kBf16Stages = {"logits_bf16",      "routed_gate_up_bf16", "routed_mid_bf16",
                                               "routed_down_bf16", "routed_sum_bf16",     "shared_gate_up_bf16",
@@ -159,8 +188,17 @@ inline void put(std::vector<uint8_t> &scratch, uint64_t offset, const void *src,
     memcpy(scratch.data() + offset, src, bytes);
 }
 
-// The host reference laid out like the traced run `like`, so that first_difference can name a
-// mismatch. Regions the reference does not pin keep the device's values.
+// The FP32 sigmoid a run traced with kMoeTraceF32 left in its scratch: the anchor of the run's
+// host reference (moe_sublayer_ref).
+inline float traced_sig_f32(const SublayerImage &run) {
+    float sig = 0.0f;
+    memcpy(&sig, run.scratch.data() + run.layout.sig_f32, 4);
+    return sig;
+}
+
+// The host reference laid out like the fully traced run `like`, so that first_image_difference
+// can name a mismatch. The exp stages hold the host's own values: compare them by distance, with
+// an ExpStageDistance.
 inline SublayerImage reference_image(const SublayerImage &like, const SublayerReference &ref) {
     SublayerImage img = like;
     const MoeSublayerLayout &l = like.layout;
@@ -177,6 +215,7 @@ inline SublayerImage reference_image(const SublayerImage &like, const SublayerRe
         put(s, l.routed + r.mid_bf16 + t * r.mid_bf16_stride, ref.routed.mid_bf16[t].data(), n * 2);
         put(s, l.routed + r.down_bf16 + t * r.down_bf16_stride, ref.routed.down_bf16[t].data(), h * 2);
         put(s, l.routed + r.gate_up_f32 + t * r.gate_up_f32_stride, ref.routed.gate_up_f32[t].data(), n * 8);
+        put(s, l.routed + r.silu_f32 + t * r.inter_f32_stride, ref.routed.silu_f32[t].data(), n * 4);
         put(s, l.routed + r.mid_f32 + t * r.inter_f32_stride, ref.routed.mid_f32[t].data(), n * 4);
         put(s, l.routed + r.down_f32 + t * r.down_f32_stride, ref.routed.down_f32[t].data(), h * 4);
         put(s, l.routed + r.terms_bf16 + t * r.terms_bf16_stride, ref.routed.terms_bf16[t].data(), h * 2);
@@ -185,6 +224,7 @@ inline SublayerImage reference_image(const SublayerImage &like, const SublayerRe
     put(s, l.routed_sum_bf16, ref.routed.routed_bf16.data(), h * 2);
     put(s, l.shared_gate_up_bf16, ref.shared_gate_up_bf16.data(), sn * 4);
     put(s, l.shared_gate_up_f32, ref.shared_gate_up_f32.data(), sn * 8);
+    put(s, l.shared_silu_f32, ref.shared_silu_f32.data(), sn * 4);
     put(s, l.shared_mid_bf16, ref.shared_mid_bf16.data(), sn * 2);
     put(s, l.shared_mid_f32, ref.shared_mid_f32.data(), sn * 4);
     put(s, l.shared_down_bf16, ref.shared_down_bf16.data(), h * 2);
@@ -194,6 +234,7 @@ inline SublayerImage reference_image(const SublayerImage &like, const SublayerRe
     const float gate32[4] = {ref.gate_f32, 0.0f, 0.0f, 0.0f};
     put(s, l.shared_gate_bf16, gate16, 8);
     put(s, l.shared_gate_f32, gate32, 16);
+    put(s, l.sig_f32, &ref.sig_f32, 4);
     put(s, l.gated_bf16, ref.gated_bf16.data(), h * 2);
     img.out = ref.out_bf16;
     return img;
