@@ -2508,11 +2508,6 @@ void test_host_comparison_of_exp_stages() {
     using fixtures::ImageDifference;
     const uint32_t routes[8] = {40, 41, 42, 43, 44, 45, 46, 47};
     {
-        ImageDifference diff;
-        CHECK(!first_image_difference(device, device, {}, {}, diff) && !diff.found && diff.stage.empty() && diff.text.empty(),
-              "difference_fields_none", "two equal images must leave an empty difference");
-    }
-    {
         fixtures::SublayerImage img = device;
         const uint64_t at = like.layout.routed + r.mid_bf16 + 2 * r.mid_bf16_stride + 9 * 2;
         img.scratch[at] ^= 0x01u;
@@ -2523,9 +2518,10 @@ void test_host_comparison_of_exp_stages() {
         std::string where;
         ExpStageDistance dist;
         const bool differs = first_image_difference(reference_image(img, anchored), img, {}, {}, diff, &dist);
-        first_image_difference(reference_image(img, anchored), img, {}, {}, where, &dist);
+        const bool line_differs = first_image_difference(reference_image(img, anchored), img, {}, {}, where, &dist);
         CHECK(differs && diff.found && diff.located && diff.stage == "routed_mid_bf16" && diff.ranked && diff.rank == 2u &&
-                  diff.element == 9u && diff.expected_bits == want_word && diff.actual_bits == got_word && diff.text == where,
+                  diff.element == 9u && diff.expected_bits == want_word && diff.actual_bits == got_word && line_differs &&
+                  !where.empty() && diff.text == where,
               "difference_fields_ranked", diff.text);
         CHECK(diff.expert == 0u, "difference_fields_expert_unset", "the comparison does not know the routes");
         fixtures::name_expert(diff, routes, 8);
@@ -2536,6 +2532,14 @@ void test_host_comparison_of_exp_stages() {
         beyond.rank = 8;
         fixtures::name_expert(beyond, routes, 8);
         CHECK(beyond.expert == 0u, "difference_fields_expert_rank", "a rank past the routes must name no expert");
+
+        // On a match the string overload preserves the last diagnostic, while the structured result resets.
+        CHECK(!first_image_difference(device, device, {}, {}, where) && where == diff.text,
+              "difference_line_preserved", "a match must leave the previous diagnostic intact");
+        CHECK(!first_image_difference(device, device, {}, {}, diff) && !diff.found && diff.stage.empty() && !diff.located &&
+                  !diff.ranked && diff.rank == 0u && diff.expert == 0u && diff.element == 0u && diff.expected_bits == 0u &&
+                  diff.actual_bits == 0u && diff.text.empty(),
+              "difference_fields_none", "a match must clear every field of the previous difference");
     }
     {
         fixtures::SublayerImage img = device;
