@@ -196,20 +196,54 @@ void write_expert_run_json(std::ostringstream &os, const SingleExpertRunResult &
     os << "]\n" << indent << "}";
 }
 
-// One line per projection: the control kernel's reported path next to the prediction, and the
-// totals over the other kernel variants.
-void print_variant_summary(const char *label, const ProjectionParityTrace &t) {
-    uint64_t diffs = 0, path_mismatches = 0;
-    for (const auto &v : t.variants) {
-        diffs += v.bounded_f32_diffs + v.bounded_bf16_diffs + v.global_f32_diffs + v.global_bf16_diffs;
-        path_mismatches += v.bounded_path.mismatches + v.global_path.mismatches;
+// The control kernel's path on one exception binding as "gpu/predicted (n mismatches)". A
+// binding that was not run prints as such: 0/0 would read as a comparison that found nothing.
+std::string control_path_str(bool ran, const F11PathCheck &p) {
+    if (!ran) return "not run";
+    return std::to_string(p.gpu_direct) + "/" + std::to_string(p.predicted_direct) + " (" +
+           std::to_string(p.mismatches) + " mismatches)";
+}
+
+// A difference count of a comparison that may not have run.
+std::string count_or_not_run(bool ran, uint64_t count) {
+    return ran ? std::to_string(count) : "not run";
+}
+
+// Up to four samples as "[0x.., 0x..]": the ones the vector holds.
+template <typename T>
+std::string sample_list(const std::vector<T> &vals) {
+    std::string out = "[";
+    for (size_t i = 0; i < vals.size() && i < 4; ++i) {
+        out += (i ? ", " : "") + (sizeof(T) == 2 ? hex4_str(static_cast<uint16_t>(vals[i])) : hex8_str(vals[i]));
     }
-    printf("    %s paths: control direct gpu/predicted bounded=%u/%u global=%u/%u max_words=%u; "
-           "%zu variants: output diffs=%llu path mismatches=%llu\n",
-           label, t.control_bounded_path.gpu_direct, t.control_bounded_path.predicted_direct,
-           t.control_global_path.gpu_direct, t.control_global_path.predicted_direct,
+    return out + "]";
+}
+
+// One line per projection: the control kernel's reported path next to the prediction with its
+// mismatches, and the totals over the other kernel variants. The whole-list binding is totalled
+// over the variants that ran on it only.
+void print_variant_summary(const char *label, const ProjectionParityTrace &t) {
+    uint64_t bounded_diffs = 0, bounded_mismatches = 0, global_diffs = 0, global_mismatches = 0;
+    size_t global_runs = 0;
+    for (const auto &v : t.variants) {
+        bounded_diffs += v.bounded_f32_diffs + v.bounded_bf16_diffs;
+        bounded_mismatches += v.bounded_path.mismatches;
+        if (!v.ran_global_exc) continue;
+        ++global_runs;
+        global_diffs += v.global_f32_diffs + v.global_bf16_diffs;
+        global_mismatches += v.global_path.mismatches;
+    }
+    std::string global = "not run";
+    if (global_runs != 0) {
+        global = std::to_string(global_runs) + " variants, output diffs=" + std::to_string(global_diffs) +
+                 " path mismatches=" + std::to_string(global_mismatches);
+    }
+    printf("    %s paths: control direct gpu/predicted bounded=%s global=%s max_words=%u; "
+           "%zu variants bounded: output diffs=%llu path mismatches=%llu; global: %s\n",
+           label, control_path_str(true, t.control_bounded_path).c_str(),
+           control_path_str(t.ran_global_exc, t.control_global_path).c_str(),
            t.control_bounded_path.max_words, t.variants.size(),
-           (unsigned long long)diffs, (unsigned long long)path_mismatches);
+           (unsigned long long)bounded_diffs, (unsigned long long)bounded_mismatches, global.c_str());
 }
 
 void print_trace_summary(const SingleExpertRunResult &r) {
@@ -225,16 +259,10 @@ void print_trace_summary(const SingleExpertRunResult &r) {
            r.standalone_gate_up.fallback_groups, r.standalone_gate_up.total_groups,
            r.standalone_gate_up.fp64_diag.l2_rel_err);
     print_variant_summary("gate_up", r.standalone_gate_up);
-    printf("    gate[0..3] f32_bits=[0x%08x, 0x%08x, 0x%08x, 0x%08x] bf16=[0x%04x, 0x%04x, 0x%04x, 0x%04x]\n",
-           r.chained_gate_sample_f32_bits[0], r.chained_gate_sample_f32_bits[1],
-           r.chained_gate_sample_f32_bits[2], r.chained_gate_sample_f32_bits[3],
-           r.chained_gate_sample_bf16[0], r.chained_gate_sample_bf16[1],
-           r.chained_gate_sample_bf16[2], r.chained_gate_sample_bf16[3]);
-    printf("    up  [0..3] f32_bits=[0x%08x, 0x%08x, 0x%08x, 0x%08x] bf16=[0x%04x, 0x%04x, 0x%04x, 0x%04x]\n",
-           r.chained_up_sample_f32_bits[0], r.chained_up_sample_f32_bits[1],
-           r.chained_up_sample_f32_bits[2], r.chained_up_sample_f32_bits[3],
-           r.chained_up_sample_bf16[0], r.chained_up_sample_bf16[1],
-           r.chained_up_sample_bf16[2], r.chained_up_sample_bf16[3]);
+    printf("    gate[0..3] f32_bits=%s bf16=%s\n", sample_list(r.chained_gate_sample_f32_bits).c_str(),
+           sample_list(r.chained_gate_sample_bf16).c_str());
+    printf("    up  [0..3] f32_bits=%s bf16=%s\n", sample_list(r.chained_up_sample_f32_bits).c_str(),
+           sample_list(r.chained_up_sample_bf16).c_str());
     printf("  swiglu  [inter=%d] silu_max_ulp=%u silu_fp64_err=%.3e mid_diffs(host=%llu/%llu f11=%llu/%llu)\n",
            r.chained_swiglu.inter, r.chained_swiglu.silu_max_ulp_vs_host,
            r.chained_swiglu.silu_max_abs_err_vs_fp64,
@@ -242,18 +270,14 @@ void print_trace_summary(const SingleExpertRunResult &r) {
            (unsigned long long)r.chained_swiglu.mid_bf16_diffs_vs_host,
            (unsigned long long)r.chained_swiglu.mid_f32_diffs_f11_vs_bf16,
            (unsigned long long)r.chained_swiglu.mid_bf16_diffs_f11_vs_bf16);
-    printf("    f11 f32 diffs vs bf16 path: silu_bounded=%llu mid_global=%llu silu_global=%llu\n",
+    const bool sw_glob = r.chained_swiglu.ran_global_exc;
+    printf("    f11 f32 diffs vs bf16 path: silu_bounded=%llu mid_global=%s silu_global=%s\n",
            (unsigned long long)r.chained_swiglu.silu_f32_diffs_f11_vs_bf16,
-           (unsigned long long)r.chained_swiglu.mid_f32_diffs_f11_global_vs_bf16,
-           (unsigned long long)r.chained_swiglu.silu_f32_diffs_f11_global_vs_bf16);
-    printf("    silu[0..3] f32_bits=[0x%08x, 0x%08x, 0x%08x, 0x%08x]\n",
-           r.chained_swiglu.sample_silu_f32_bits[0], r.chained_swiglu.sample_silu_f32_bits[1],
-           r.chained_swiglu.sample_silu_f32_bits[2], r.chained_swiglu.sample_silu_f32_bits[3]);
-    printf("    mid [0..3] f32_bits=[0x%08x, 0x%08x, 0x%08x, 0x%08x] bf16=[0x%04x, 0x%04x, 0x%04x, 0x%04x]\n",
-           r.chained_swiglu.sample_mid_f32_bits[0], r.chained_swiglu.sample_mid_f32_bits[1],
-           r.chained_swiglu.sample_mid_f32_bits[2], r.chained_swiglu.sample_mid_f32_bits[3],
-           r.chained_swiglu.sample_mid_bf16_words[0], r.chained_swiglu.sample_mid_bf16_words[1],
-           r.chained_swiglu.sample_mid_bf16_words[2], r.chained_swiglu.sample_mid_bf16_words[3]);
+           count_or_not_run(sw_glob, r.chained_swiglu.mid_f32_diffs_f11_global_vs_bf16).c_str(),
+           count_or_not_run(sw_glob, r.chained_swiglu.silu_f32_diffs_f11_global_vs_bf16).c_str());
+    printf("    silu[0..3] f32_bits=%s\n", sample_list(r.chained_swiglu.sample_silu_f32_bits).c_str());
+    printf("    mid [0..3] f32_bits=%s bf16=%s\n", sample_list(r.chained_swiglu.sample_mid_f32_bits).c_str(),
+           sample_list(r.chained_swiglu.sample_mid_bf16_words).c_str());
     printf("  down_indep [%dx%d] exc=[%llu, +%llu) fallback_sg=%u/%u fp64_l2=%.3e\n",
            r.standalone_down.rows, r.standalone_down.k,
            (unsigned long long)r.standalone_down.exception_base,
@@ -262,12 +286,9 @@ void print_trace_summary(const SingleExpertRunResult &r) {
            r.standalone_down.fp64_diag.l2_rel_err);
     print_variant_summary("down_indep", r.standalone_down);
     print_variant_summary("down_chain", r.chained_down);
-    printf("  down_chain [%dx%d] fp64_l2=%.3e out[0..3] f32_bits=[0x%08x, 0x%08x, 0x%08x, 0x%08x] bf16=[0x%04x, 0x%04x, 0x%04x, 0x%04x]\n",
+    printf("  down_chain [%dx%d] fp64_l2=%.3e out[0..3] f32_bits=%s bf16=%s\n",
            r.chained_down.rows, r.chained_down.k, r.chained_down.fp64_diag.l2_rel_err,
-           r.chained_down.sample_f32_bits[0], r.chained_down.sample_f32_bits[1],
-           r.chained_down.sample_f32_bits[2], r.chained_down.sample_f32_bits[3],
-           r.chained_down.sample_bf16_words[0], r.chained_down.sample_bf16_words[1],
-           r.chained_down.sample_bf16_words[2], r.chained_down.sample_bf16_words[3]);
+           sample_list(r.chained_down.sample_f32_bits).c_str(), sample_list(r.chained_down.sample_bf16_words).c_str());
 }
 
 }  // namespace
