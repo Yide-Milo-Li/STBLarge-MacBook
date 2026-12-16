@@ -76,6 +76,17 @@ struct WeightedSumViewParams {
     float weights[8];
 };
 
+struct MoeCombineViewParams {
+    ulong gate_offset_bytes;
+    ulong shared_offset_bytes;
+    ulong routed_offset_bytes;
+    ulong out_offset_bytes;
+    ulong gated_offset_bytes;
+    ulong sig_f32_offset_bytes;
+    uint dim;
+    uint output_flags;  // 1: routed + gated, 4: FP32 sigmoid before rounding, 32: gated
+};
+
 inline float bf16_to_f32(ushort b) {
     return as_type<float>(uint(b) << 16);
 }
@@ -591,5 +602,41 @@ kernel void weighted_sum_bf16_view(device const uchar* in_buf [[buffer(0)]],
     if ((p.output_flags & 1u) != 0u) {
         device ushort* sum_bf16 = (device ushort*)(sum_bf16_buf + p.sum_bf16_offset_bytes);
         sum_bf16[tid] = f32_to_bf16_rne(v);
+    }
+}
+
+// The end of a Qwen4 MoE sublayer, one thread per element: the shared expert's output times
+// the sigmoid of its one-value gate, then the routed sum. The sigmoid and the product are each
+// rounded to BF16 before they are used, and both operands of the add are BF16 values, so no
+// multiply can be fused with the add.
+kernel void moe_combine_bf16_view(device const uchar* gate_buf [[buffer(0)]],
+                                  device const uchar* shared_buf [[buffer(1)]],
+                                  device const uchar* routed_buf [[buffer(2)]],
+                                  device uchar* out_buf [[buffer(3)]],
+                                  device uchar* gated_buf [[buffer(4)]],
+                                  device uchar* sig_f32_buf [[buffer(5)]],
+                                  constant MoeCombineViewParams& p [[buffer(6)]],
+                                  uint tid [[thread_position_in_grid]]) {
+    if (tid >= p.dim) {
+        return;
+    }
+    const float s = bf16_to_f32(*(device const ushort*)(gate_buf + p.gate_offset_bytes));
+    const float sig_raw = precise::divide(1.0f, 1.0f + precise::exp(-s));
+    const float sig = bf16_to_f32(f32_to_bf16_rne(sig_raw));
+    const float sh = bf16_to_f32(((device const ushort*)(shared_buf + p.shared_offset_bytes))[tid]);
+    const ushort gated_b = f32_to_bf16_rne(sig * sh);
+
+    if ((p.output_flags & 4u) != 0u && tid == 0u) {
+        device float* sig_f32 = (device float*)(sig_f32_buf + p.sig_f32_offset_bytes);
+        sig_f32[0] = sig_raw;
+    }
+    if ((p.output_flags & 32u) != 0u) {
+        device ushort* gated = (device ushort*)(gated_buf + p.gated_offset_bytes);
+        gated[tid] = gated_b;
+    }
+    if ((p.output_flags & 1u) != 0u) {
+        const float routed = bf16_to_f32(((device const ushort*)(routed_buf + p.routed_offset_bytes))[tid]);
+        device ushort* out = (device ushort*)(out_buf + p.out_offset_bytes);
+        out[tid] = f32_to_bf16_rne(routed + bf16_to_f32(gated_b));
     }
 }

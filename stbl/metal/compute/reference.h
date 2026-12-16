@@ -68,6 +68,19 @@ void weighted_sum_bf16_ref(const uint16_t *inputs_bf16,
                            uint16_t *terms_bf16_opt,
                            size_t terms_stride_elems);
 
+// The end of the MoE sublayer, the arithmetic of CombineView (types.h): sig = 1 / (1 + exp(-s))
+// in FP32, gated[d] = bf16(bf16(sig) * shared[d]), out[d] = bf16(routed[d] + gated[d]).
+// routed_bf16_opt and out_bf16_opt go together; every output may be null.
+void moe_combine_ref(uint16_t gate_bf16,
+                     const uint16_t *shared_bf16,
+                     const uint16_t *routed_bf16_opt,
+                     int32_t dim,
+                     uint16_t *out_bf16_opt,
+                     uint16_t *gated_bf16_opt,
+                     float *sig_f32_opt);
+
+double sigmoid_fp64(uint16_t s_bits);
+
 std::vector<uint16_t> make_dense_bf16_vec(size_t n, uint64_t seed, float scale = 1.0f);
 
 }  // namespace stbl::metal::compute

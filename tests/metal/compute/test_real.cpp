@@ -11,6 +11,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 #include "core/f11_format.h"
@@ -21,6 +22,7 @@
 #include "metal/weights/catalog.h"
 #include "metal/weights/store.h"
 #include "models/qwen4_moe/metal/expert_single.h"
+#include "real_sublayer.h"
 #include "report.h"
 
 namespace {
@@ -439,6 +441,30 @@ int main(int argc, char **argv) {
         if (!results[ti].passed) all_passed = false;
     }
 
+    // One sublayer of main layer 0 with routes computed from its own router: the router and
+    // the shared expert staged from the store, the eight experts it picks loaded from it.
+    const auto x_sublayer = make_dense_bf16_vec(kQwen4HiddenSize, seed + 303ull, 1.0f);
+    fixtures::RealSublayerResult sub;
+    if (!fixtures::run_real_sublayer(*disp, *store, 0, global_exc_buf, x_sublayer, sub, cerr)) {
+        return fail_run("sublayer", cerr.field, "run_real_sublayer (main L0): " + cerr.format(), 1);
+    }
+    std::string sub_routes;
+    for (uint32_t t = 0; t < 8; ++t) sub_routes += (t ? " " : "") + std::to_string(sub.expert_ids[t]);
+    printf("--- Sublayer: main L%u (passed=%s) routes [%s] gate=0x%04x sig_ulp_vs_host=%u ---\n", sub.layer,
+           sub.passed ? "true" : "false", sub_routes.c_str(), sub.gate_bf16, sub.sig_ulp_vs_host);
+    printf("  staged %llu bytes from %llu store bytes in %.3f ms; %u + %u dispatches, %llu scratch bytes\n",
+           (unsigned long long)sub.staged_bytes, (unsigned long long)sub.store_bytes_read, sub.stage_seconds * 1e3,
+           sub.router_dispatches, sub.sublayer_dispatches, (unsigned long long)sub.scratch_bytes);
+    const std::pair<const char *, const std::string *> sub_checks[] = {
+        {"BF16 vs host reference", &sub.bf16_vs_host},
+        {"F11 control kernels vs BF16", &sub.f11_control_vs_bf16},
+        {"F11 dec4w_s0 / dec4b_s0 vs BF16", &sub.f11_dec4_vs_bf16},
+    };
+    for (const auto &c : sub_checks) {
+        printf("  %s: %s\n", c.first, c.second->empty() ? "no difference" : c.second->c_str());
+    }
+    if (!sub.passed) all_passed = false;
+
     const auto &caps = disp->device_caps();
     const auto &settings = disp->compiler_settings();
     const auto &cat = store->catalog();
@@ -486,6 +512,33 @@ int main(int argc, char **argv) {
        << ", \"bytes\": " << gate_check.shared_gate_bytes
        << ", \"nonfinite\": " << gate_check.shared_gate_nonfinite << "}\n";
     js << "  },\n";
+    js << "  \"sublayer_smoke\": {\n";
+    js << "    \"group\": \"main\",\n";
+    js << "    \"layer\": " << sub.layer << ",\n";
+    js << "    \"passed\": " << (sub.passed ? "true" : "false") << ",\n";
+    js << "    \"routes_recomputed\": true,\n";
+    js << "    \"routes_match_host\": " << (sub.routes_match_host ? "true" : "false") << ",\n";
+    js << "    \"expert_ids\": [";
+    for (uint32_t t = 0; t < 8; ++t) js << (t ? ", " : "") << sub.expert_ids[t];
+    js << "],\n";
+    js << "    \"weight_f32_bits\": "; write_u32_hex_array(js, std::vector<uint32_t>(sub.weight_bits, sub.weight_bits + 8)); js << ",\n";
+    js << "    \"staged_bytes\": " << sub.staged_bytes << ",\n";
+    js << "    \"store_bytes_read\": " << sub.store_bytes_read << ",\n";
+    js << "    \"stage_cpu_ms\": " << json_f64_sci(sub.stage_seconds * 1e3) << ",\n";
+    js << "    \"router_dispatches\": " << sub.router_dispatches << ",\n";
+    js << "    \"sublayer_dispatches\": " << sub.sublayer_dispatches << ",\n";
+    js << "    \"scratch_bytes\": " << sub.scratch_bytes << ",\n";
+    js << "    \"routed_packed_bytes\": " << sub.packed_bytes << ",\n";
+    js << "    \"routed_exception_bytes\": " << sub.exception_bytes << ",\n";
+    js << "    \"gate_bf16\": " << json_escape(hex4_str(sub.gate_bf16)) << ",\n";
+    js << "    \"sig_f32_bits\": " << json_escape(hex8_str(sub.sig_f32_bits)) << ",\n";
+    js << "    \"sig_ulp_vs_host\": " << sub.sig_ulp_vs_host << ",\n";
+    js << "    \"nonfinite_outputs\": " << sub.nonfinite_outputs << ",\n";
+    js << "    \"first_difference\": {\"bf16_vs_host\": " << (sub.bf16_vs_host.empty() ? "null" : json_escape(sub.bf16_vs_host))
+       << ", \"f11_control_vs_bf16\": " << (sub.f11_control_vs_bf16.empty() ? "null" : json_escape(sub.f11_control_vs_bf16))
+       << ", \"f11_dec4_vs_bf16\": " << (sub.f11_dec4_vs_bf16.empty() ? "null" : json_escape(sub.f11_dec4_vs_bf16)) << "},\n";
+    js << "    \"sample_out_bf16\": "; write_u16_hex_array(js, sub.sample_out_bf16); js << "\n";
+    js << "  },\n";
     js << "  \"expert_trace\": "; write_expert_run_json(js, results[0], "  "); js << ",\n";
     js << "  \"additional_experts\": [\n";
     for (size_t i = 1; i < results.size(); ++i) {
@@ -503,8 +556,9 @@ int main(int argc, char **argv) {
 
     if (all_passed) {
         printf("test_real [%s]: PASS (3 real slots, 6 unique projections, %zu F11 kernel variants, "
-               "0 diffs across all stages, GPU exception paths match the row records)\n",
-               mode.c_str(), results[0].standalone_gate_up.variants.size() + 1);
+               "0 diffs across all stages, GPU exception paths match the row records; "
+               "main L0 sublayer with recomputed routes [%s]: F11 equals BF16 at every stage)\n",
+               mode.c_str(), results[0].standalone_gate_up.variants.size() + 1, sub_routes.c_str());
         return 0;
     }
     fprintf(stderr, "test_real [%s]: FAILED\n", mode.c_str());

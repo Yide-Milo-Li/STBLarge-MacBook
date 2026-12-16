@@ -40,6 +40,8 @@ bool validate_swiglu_view(const SwiGluView &view, ComputeError &err);
 
 bool validate_weighted_sum_view(const WeightedSumView &view, ComputeError &err);
 
+bool validate_combine_view(const CombineView &view, ComputeError &err);
+
 // A buffer range one dispatch reads or writes.
 struct SliceUse {
     BufferSlice slice;

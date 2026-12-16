@@ -89,6 +89,18 @@ struct WeightedSumViewParams {
 static_assert(sizeof(WeightedSumViewParams) == 96, "WeightedSumViewParams layout");
 static_assert(kMaxWeightedSumTerms == 8, "weighted_sum_bf16_view declares float weights[8]");
 
+struct MoeCombineViewParams {
+    uint64_t gate_offset_bytes;
+    uint64_t shared_offset_bytes;
+    uint64_t routed_offset_bytes;
+    uint64_t out_offset_bytes;
+    uint64_t gated_offset_bytes;
+    uint64_t sig_f32_offset_bytes;
+    uint32_t dim;
+    uint32_t output_flags;
+};
+static_assert(sizeof(MoeCombineViewParams) == 56, "MoeCombineViewParams layout");
+
 struct Phase0GemvParams {
     uint32_t rows;
     uint32_t k;
@@ -337,6 +349,7 @@ struct Dispatcher::Impl {
     std::vector<F11VariantPipeline> f11_variants;
     id<MTLComputePipelineState> pso_swiglu = nil;
     id<MTLComputePipelineState> pso_weighted_sum = nil;
+    id<MTLComputePipelineState> pso_combine = nil;
 
     std::shared_ptr<InFlightLedger> ledger = std::make_shared<InFlightLedger>();
     uint64_t next_submission = 1;
@@ -377,6 +390,9 @@ struct Dispatcher::Impl {
     void encode_weighted_sum(id<MTLComputeCommandEncoder> enc,
                              const WeightedSumView &view,
                              const WeightedSumBuffers &bufs) const;
+
+    bool check_combine(const CombineView &view, const CombineBuffers &bufs, ComputeError &err) const;
+    void encode_combine(id<MTLComputeCommandEncoder> enc, const CombineView &view, const CombineBuffers &bufs) const;
 
     // The batch's state when it can take another dispatch; otherwise nullptr with err set.
     CommandBatch::Impl *open_batch(CommandBatch &batch, ComputeError &err) const;
@@ -482,7 +498,8 @@ bool Dispatcher::create(const std::string &kernels_path,
             !check_pso(@"f11_decode_k_dec4_view", 128, impl->pso_f11_decode_dec4) ||
             !check_pso(@"gemv_bf16_k_view", 128, impl->pso_gemv_bf16) ||
             !check_pso(@"swiglu_bf16_view", 256, impl->pso_swiglu) ||
-            !check_pso(@"weighted_sum_bf16_view", 256, impl->pso_weighted_sum)) {
+            !check_pso(@"weighted_sum_bf16_view", 256, impl->pso_weighted_sum) ||
+            !check_pso(@"moe_combine_bf16_view", 256, impl->pso_combine)) {
             return false;
         }
         for (F11DecodeKind decode : kF11DecodeKinds) {
@@ -922,6 +939,58 @@ void Dispatcher::Impl::encode_weighted_sum(id<MTLComputeCommandEncoder> enc,
     [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
+bool Dispatcher::Impl::check_combine(const CombineView &view, const CombineBuffers &bufs, ComputeError &err) const {
+    if (!validate_combine_view(view, err)) {
+        return false;
+    }
+    if (!check_buf_matches(bufs.gate_bf16, view.gate_bf16, "gate_bf16", err) ||
+        !check_buf_matches(bufs.shared_bf16, view.shared_bf16, "shared_bf16", err)) {
+        return false;
+    }
+    if ((view.output_flags & kOutputBf16) != 0 &&
+        (!check_buf_matches(bufs.routed_bf16, view.routed_bf16, "routed_bf16", err) ||
+         !check_buf_matches(bufs.out_bf16, view.out_bf16, "out_bf16", err))) {
+        return false;
+    }
+    if ((view.output_flags & kOutputGated) != 0 &&
+        !check_buf_matches(bufs.gated_bf16, view.gated_bf16, "gated_bf16", err)) {
+        return false;
+    }
+    if ((view.output_flags & kOutputAuxF32) != 0 && !check_buf_matches(bufs.sig_f32, view.sig_f32, "sig_f32", err)) {
+        return false;
+    }
+    return true;
+}
+
+void Dispatcher::Impl::encode_combine(id<MTLComputeCommandEncoder> enc,
+                                      const CombineView &view,
+                                      const CombineBuffers &bufs) const {
+    const bool has_out = (view.output_flags & kOutputBf16) != 0;
+    const bool has_gated = (view.output_flags & kOutputGated) != 0;
+    const bool has_sig = (view.output_flags & kOutputAuxF32) != 0;
+    const uint64_t dim_u = static_cast<uint64_t>(view.dim);
+    MoeCombineViewParams params{};
+    params.gate_offset_bytes = view.gate_bf16.offset_bytes;
+    params.shared_offset_bytes = view.shared_bf16.offset_bytes;
+    params.routed_offset_bytes = has_out ? view.routed_bf16.offset_bytes : 0ull;
+    params.out_offset_bytes = has_out ? view.out_bf16.offset_bytes : 0ull;
+    params.gated_offset_bytes = has_gated ? view.gated_bf16.offset_bytes : 0ull;
+    params.sig_f32_offset_bytes = has_sig ? view.sig_f32.offset_bytes : 0ull;
+    params.dim = static_cast<uint32_t>(view.dim);
+    params.output_flags = view.output_flags;
+
+    [enc setComputePipelineState:pso_combine];
+    [enc setBuffer:bufs.gate_bf16->impl_->mtl_buf offset:0 atIndex:0];
+    [enc setBuffer:bufs.shared_bf16->impl_->mtl_buf offset:0 atIndex:1];
+    [enc setBuffer:(has_out ? bufs.routed_bf16->impl_->mtl_buf : dummy_buf) offset:0 atIndex:2];
+    [enc setBuffer:(has_out ? bufs.out_bf16->impl_->mtl_buf : dummy_buf) offset:0 atIndex:3];
+    [enc setBuffer:(has_gated ? bufs.gated_bf16->impl_->mtl_buf : dummy_buf) offset:0 atIndex:4];
+    [enc setBuffer:(has_sig ? bufs.sig_f32->impl_->mtl_buf : dummy_buf) offset:0 atIndex:5];
+    [enc setBytes:&params length:sizeof(params) atIndex:6];
+    const NSUInteger tgs = static_cast<NSUInteger>((dim_u + 255ull) / 256ull);
+    [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
 CommandBatch::Impl *Dispatcher::Impl::open_batch(CommandBatch &batch, ComputeError &err) const {
     err = ComputeError{};
     CommandBatch::Impl *b = batch.impl_.get();
@@ -1024,6 +1093,29 @@ bool Dispatcher::encode_weighted_sum(CommandBatch &batch,
     return true;
 }
 
+bool Dispatcher::encode_combine(CommandBatch &batch,
+                                const CombineView &view,
+                                const CombineBuffers &bufs,
+                                ComputeError &err) const {
+    CommandBatch::Impl *b = impl_->open_batch(batch, err);
+    if (!b) return false;
+    if (!impl_->check_combine(view, bufs, err)) {
+        b->state = CommandBatch::Impl::State::kFailed;
+        return false;
+    }
+    impl_->encode_combine(b->enc, view, bufs);
+    b->uses.push_back({view.gate_bf16, false});
+    b->uses.push_back({view.shared_bf16, false});
+    if ((view.output_flags & kOutputBf16) != 0) {
+        b->uses.push_back({view.routed_bf16, false});
+        b->uses.push_back({view.out_bf16, true});
+    }
+    if ((view.output_flags & kOutputGated) != 0) b->uses.push_back({view.gated_bf16, true});
+    if ((view.output_flags & kOutputAuxF32) != 0) b->uses.push_back({view.sig_f32, true});
+    ++b->dispatches;
+    return true;
+}
+
 bool Dispatcher::commit(CommandBatch &batch, ComputeError &err) const {
     CommandBatch::Impl *b = impl_->open_batch(batch, err);
     if (!b) return false;
@@ -1075,6 +1167,13 @@ bool Dispatcher::run_weighted_sum(const WeightedSumView &view,
     CommandBatch batch;
     GemvTiming timing;
     return begin_batch(batch, err) && encode_weighted_sum(batch, view, bufs, err) && commit(batch, err) &&
+           wait(batch, timing, err);
+}
+
+bool Dispatcher::run_combine(const CombineView &view, const CombineBuffers &bufs, ComputeError &err) const {
+    CommandBatch batch;
+    GemvTiming timing;
+    return begin_batch(batch, err) && encode_combine(batch, view, bufs, err) && commit(batch, err) &&
            wait(batch, timing, err);
 }
 

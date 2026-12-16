@@ -32,15 +32,17 @@ CKPT_CLEAN = $(shell printf '%s' $(call quote,$(CKPT)) | sed 's:/*$$::')
 F11_DIR ?= $(CKPT_CLEAN).f11
 F11RES_DIR ?= $(CKPT_CLEAN).f11res
 
-COMMON_HDRS := types.h validate.h reference.h dispatcher.h $(STBL_DIR)/core/f11_format.h $(WEIGHTS_DIR)/store.h $(WEIGHTS_DIR)/catalog.h $(QWEN4_METAL_DIR)/routed_experts.h $(TEST_DIR)/report.h $(TEST_DIR)/f11_fixtures.h $(TEST_DIR)/routed_fixtures.h
+SUBLAYER_HDRS := $(QWEN4_METAL_DIR)/route_select.h $(QWEN4_METAL_DIR)/moe_sublayer.h $(QWEN4_METAL_DIR)/resident_stage.h $(STBL_DIR)/core/router.h
+COMMON_HDRS := types.h validate.h reference.h dispatcher.h $(STBL_DIR)/core/f11_format.h $(WEIGHTS_DIR)/store.h $(WEIGHTS_DIR)/catalog.h $(QWEN4_METAL_DIR)/routed_experts.h $(SUBLAYER_HDRS) $(TEST_DIR)/report.h $(TEST_DIR)/f11_fixtures.h $(TEST_DIR)/routed_fixtures.h $(TEST_DIR)/sublayer_fixtures.h
 METAL_HDRS := $(COMMON_HDRS) $(QWEN4_METAL_DIR)/expert_single.h
 # validate.cpp checks packed blocks with WeightStore::validate_k_codes, so the host tests link the store.
-# routed_plan.cpp is the part of the routed composition that needs no device.
-HOST_SRCS := validate.cpp reference.cpp $(QWEN4_METAL_DIR)/routed_plan.cpp $(WEIGHTS_DIR)/store.cpp $(WEIGHTS_DIR)/catalog.cpp $(STBL_DIR)/safetensors.cpp
+# routed_plan.cpp and SUBLAYER_HOST_SRCS are the parts of the compositions that need no device.
+SUBLAYER_HOST_SRCS := $(QWEN4_METAL_DIR)/route_select.cpp $(QWEN4_METAL_DIR)/moe_sublayer_plan.cpp $(QWEN4_METAL_DIR)/resident_stage.cpp
+HOST_SRCS := validate.cpp reference.cpp $(QWEN4_METAL_DIR)/routed_plan.cpp $(SUBLAYER_HOST_SRCS) $(WEIGHTS_DIR)/store.cpp $(WEIGHTS_DIR)/catalog.cpp $(STBL_DIR)/safetensors.cpp
 
-.PHONY: all test-host test-sanitize test-metal test-routed test-real test-real-negative stage-scan bench clean
+.PHONY: all test-host test-sanitize test-metal test-routed test-sublayer test-real test-real-negative stage-scan bench clean
 
-all: $(BUILD_DIR)/test_host $(BUILD_DIR)/test_metal $(BUILD_DIR)/test_routed $(BUILD_DIR)/test_real $(BUILD_DIR)/stage_scan $(BUILD_DIR)/phase2_bench
+all: $(BUILD_DIR)/test_host $(BUILD_DIR)/test_metal $(BUILD_DIR)/test_routed $(BUILD_DIR)/test_sublayer $(BUILD_DIR)/test_real $(BUILD_DIR)/stage_scan $(BUILD_DIR)/phase2_bench
 
 $(BUILD_DIR):
 	@mkdir -p "$(BUILD_DIR)"
@@ -71,16 +73,23 @@ $(BUILD_DIR)/test_metal: $(TEST_DIR)/test_metal.cpp $(BUILD_DIR)/dispatcher.o va
 ROUTED_SRCS := validate.cpp reference.cpp $(QWEN4_METAL_DIR)/routed_plan.cpp $(QWEN4_METAL_DIR)/routed_experts.cpp \
 	$(WEIGHTS_DIR)/store.cpp $(WEIGHTS_DIR)/catalog.cpp $(STBL_DIR)/safetensors.cpp
 
-$(BUILD_DIR)/test_routed: $(TEST_DIR)/test_routed.cpp $(BUILD_DIR)/dispatcher.o $(ROUTED_SRCS) $(METAL_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/test_routed: $(TEST_DIR)/test_routed.cpp $(TEST_DIR)/device_experts.h $(BUILD_DIR)/dispatcher.o $(ROUTED_SRCS) $(METAL_HDRS) | $(BUILD_DIR)
 	$(CXX) $(REF_CXXFLAGS) -DSTBL_REPO_REVISION='"$(REPO_REV)"' \
 		"$(TEST_DIR)/test_routed.cpp" "$(BUILD_DIR)/dispatcher.o" $(ROUTED_SRCS) \
 		-framework Foundation -framework Metal -o "$@"
 
-$(BUILD_DIR)/test_real: $(TEST_DIR)/test_real.cpp $(BUILD_DIR)/dispatcher.o validate.cpp reference.cpp $(QWEN4_METAL_DIR)/expert_single.cpp $(WEIGHTS_DIR)/store.cpp $(WEIGHTS_DIR)/catalog.cpp $(STBL_DIR)/safetensors.cpp $(METAL_HDRS) | $(BUILD_DIR)
+# The sublayer adds the router, the shared expert and the combine to the routed composition.
+SUBLAYER_SRCS := $(ROUTED_SRCS) $(SUBLAYER_HOST_SRCS) $(QWEN4_METAL_DIR)/moe_sublayer.cpp
+
+$(BUILD_DIR)/test_sublayer: $(TEST_DIR)/test_sublayer.cpp $(TEST_DIR)/device_experts.h $(TEST_DIR)/sublayer_compare.h $(BUILD_DIR)/dispatcher.o $(SUBLAYER_SRCS) $(METAL_HDRS) | $(BUILD_DIR)
 	$(CXX) $(REF_CXXFLAGS) -DSTBL_REPO_REVISION='"$(REPO_REV)"' \
-		"$(TEST_DIR)/test_real.cpp" "$(BUILD_DIR)/dispatcher.o" validate.cpp reference.cpp \
-		"$(QWEN4_METAL_DIR)/expert_single.cpp" "$(WEIGHTS_DIR)/store.cpp" "$(WEIGHTS_DIR)/catalog.cpp" \
-		"$(STBL_DIR)/safetensors.cpp" -framework Foundation -framework Metal -o "$@"
+		"$(TEST_DIR)/test_sublayer.cpp" "$(BUILD_DIR)/dispatcher.o" $(SUBLAYER_SRCS) \
+		-framework Foundation -framework Metal -o "$@"
+
+$(BUILD_DIR)/test_real: $(TEST_DIR)/test_real.cpp $(TEST_DIR)/real_sublayer.h $(TEST_DIR)/sublayer_compare.h $(BUILD_DIR)/dispatcher.o $(SUBLAYER_SRCS) $(QWEN4_METAL_DIR)/expert_single.cpp $(METAL_HDRS) | $(BUILD_DIR)
+	$(CXX) $(REF_CXXFLAGS) -DSTBL_REPO_REVISION='"$(REPO_REV)"' \
+		"$(TEST_DIR)/test_real.cpp" "$(BUILD_DIR)/dispatcher.o" $(SUBLAYER_SRCS) \
+		"$(QWEN4_METAL_DIR)/expert_single.cpp" -framework Foundation -framework Metal -o "$@"
 
 # Host tool: reads index data and row records only, no Metal.
 $(BUILD_DIR)/stage_scan: $(TEST_DIR)/stage_scan.cpp $(HOST_SRCS) $(COMMON_HDRS) | $(BUILD_DIR)
@@ -99,7 +108,7 @@ test-host: $(BUILD_DIR)/test_host
 test-sanitize: $(BUILD_DIR)/san/test_host
 	$(SAN_ENV) "$(BUILD_DIR)/san/test_host"
 
-test-metal: $(BUILD_DIR)/test_metal $(BUILD_DIR)/test_routed $(COMPUTE_KERNELS) $(PHASE0_KERNELS) | $(BUILD_DIR)/runs
+test-metal: $(BUILD_DIR)/test_metal $(BUILD_DIR)/test_routed $(BUILD_DIR)/test_sublayer $(COMPUTE_KERNELS) $(PHASE0_KERNELS) | $(BUILD_DIR)/runs
 	"$(BUILD_DIR)/test_metal" \
 		--kernels "$(COMPUTE_KERNELS)" \
 		--phase0-kernels "$(PHASE0_KERNELS)" \
@@ -110,6 +119,11 @@ test-metal: $(BUILD_DIR)/test_metal $(BUILD_DIR)/test_routed $(COMPUTE_KERNELS) 
 		--seed "$(SEED)" \
 		--json "$(BUILD_DIR)/phase2-metal-routed.json" \
 		--runs-dir "$(BUILD_DIR)/runs"
+	"$(BUILD_DIR)/test_sublayer" \
+		--kernels "$(COMPUTE_KERNELS)" \
+		--seed "$(SEED)" \
+		--json "$(BUILD_DIR)/phase2-metal-sublayer.json" \
+		--runs-dir "$(BUILD_DIR)/runs"
 
 # The routed half of test-metal on its own.
 test-routed: $(BUILD_DIR)/test_routed $(COMPUTE_KERNELS) | $(BUILD_DIR)/runs
@@ -117,6 +131,14 @@ test-routed: $(BUILD_DIR)/test_routed $(COMPUTE_KERNELS) | $(BUILD_DIR)/runs
 		--kernels "$(COMPUTE_KERNELS)" \
 		--seed "$(SEED)" \
 		--json "$(BUILD_DIR)/phase2-metal-routed.json" \
+		--runs-dir "$(BUILD_DIR)/runs"
+
+# The sublayer part of test-metal on its own.
+test-sublayer: $(BUILD_DIR)/test_sublayer $(COMPUTE_KERNELS) | $(BUILD_DIR)/runs
+	"$(BUILD_DIR)/test_sublayer" \
+		--kernels "$(COMPUTE_KERNELS)" \
+		--seed "$(SEED)" \
+		--json "$(BUILD_DIR)/phase2-metal-sublayer.json" \
 		--runs-dir "$(BUILD_DIR)/runs"
 
 test-real: $(BUILD_DIR)/test_real $(COMPUTE_KERNELS) $(PHASE0_KERNELS) | $(BUILD_DIR)/runs

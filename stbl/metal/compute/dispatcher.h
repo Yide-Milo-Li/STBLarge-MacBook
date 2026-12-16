@@ -71,6 +71,15 @@ struct WeightedSumBuffers {
     const DeviceBuffer *terms_bf16 = nullptr;
 };
 
+struct CombineBuffers {
+    const DeviceBuffer *gate_bf16 = nullptr;
+    const DeviceBuffer *shared_bf16 = nullptr;
+    const DeviceBuffer *routed_bf16 = nullptr;
+    const DeviceBuffer *out_bf16 = nullptr;
+    const DeviceBuffer *gated_bf16 = nullptr;
+    const DeviceBuffer *sig_f32 = nullptr;
+};
+
 // One command buffer that the caller owns: Dispatcher::begin_batch opens it, the encode_* calls
 // add dispatches that run in the order they were encoded, commit() submits it without waiting
 // and wait() blocks until it has completed. Between commit() and wait() the submission is in
@@ -154,6 +163,7 @@ public:
                          ComputeError &err) const;
     bool run_swiglu(const SwiGluView &view, const SwiGluBuffers &bufs, ComputeError &err) const;
     bool run_weighted_sum(const WeightedSumView &view, const WeightedSumBuffers &bufs, ComputeError &err) const;
+    bool run_combine(const CombineView &view, const CombineBuffers &bufs, ComputeError &err) const;
 
     // Caller-owned submissions (see CommandBatch). An encode_* call validates its view exactly
     // as the matching run_* call does and adds one dispatch; when it fails, the batch refuses
@@ -170,6 +180,7 @@ public:
                              const WeightedSumView &view,
                              const WeightedSumBuffers &bufs,
                              ComputeError &err) const;
+    bool encode_combine(CommandBatch &batch, const CombineView &view, const CombineBuffers &bufs, ComputeError &err) const;
     // Submits the batch and returns at once. Fails with field "in_flight", leaving the batch
     // open for another commit, when it would write a range a submission in flight uses or read
     // one it writes.

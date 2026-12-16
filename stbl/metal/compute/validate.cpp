@@ -411,6 +411,52 @@ bool validate_weighted_sum_view(const WeightedSumView &view, ComputeError &err) 
     return true;
 }
 
+bool validate_combine_view(const CombineView &view, ComputeError &err) {
+    err = ComputeError{};
+    if (view.dim <= 0) {
+        return set_err(err, "dim", "combine dimension must be positive");
+    }
+    const uint32_t known = kOutputBf16 | kOutputGated | kOutputAuxF32;
+    if ((view.output_flags & (kOutputBf16 | kOutputGated)) == 0 || (view.output_flags & ~known) != 0) {
+        return set_err(err, "output_flags",
+                       "combine needs kOutputBf16 and/or kOutputGated, optionally with kOutputAuxF32");
+    }
+    const uint64_t vec_bytes = static_cast<uint64_t>(view.dim) * 2ull;
+    const bool has_out = (view.output_flags & kOutputBf16) != 0;
+    const bool has_gated = (view.output_flags & kOutputGated) != 0;
+    const bool has_sig = (view.output_flags & kOutputAuxF32) != 0;
+    if (!validate_buffer_slice(view.gate_bf16, 2ull, 2ull, "gate_bf16", err) ||
+        !validate_buffer_slice(view.shared_bf16, vec_bytes, 2ull, "shared_bf16", err)) {
+        return false;
+    }
+    if (has_out && (!validate_buffer_slice(view.routed_bf16, vec_bytes, 2ull, "routed_bf16", err) ||
+                    !validate_buffer_slice(view.out_bf16, vec_bytes, 2ull, "out_bf16", err))) {
+        return false;
+    }
+    if (has_gated && !validate_buffer_slice(view.gated_bf16, vec_bytes, 2ull, "gated_bf16", err)) return false;
+    if (has_sig && !validate_buffer_slice(view.sig_f32, 4ull, 4ull, "sig_f32", err)) return false;
+
+    // Threads of one dispatch run in no order: an output that overlaps an input, or another
+    // output, would be read or written while another thread writes it.
+    const BufferSlice *inputs[3] = {&view.gate_bf16, &view.shared_bf16, has_out ? &view.routed_bf16 : nullptr};
+    const BufferSlice *outputs[3] = {has_out ? &view.out_bf16 : nullptr, has_gated ? &view.gated_bf16 : nullptr,
+                                     has_sig ? &view.sig_f32 : nullptr};
+    for (int o = 0; o < 3; ++o) {
+        if (!outputs[o]) continue;
+        for (const BufferSlice *in : inputs) {
+            if (in && slices_overlap(*outputs[o], *in)) {
+                return set_err(err, "overlap", "a combine output overlaps an input");
+            }
+        }
+        for (int p = 0; p < o; ++p) {
+            if (outputs[p] && slices_overlap(*outputs[o], *outputs[p])) {
+                return set_err(err, "overlap", "combine outputs overlap each other");
+            }
+        }
+    }
+    return true;
+}
+
 bool InFlightLedger::admit(uint64_t submission, const std::vector<SliceUse> &uses, ComputeError &err) {
     err = ComputeError{};
     for (const Entry &other : entries_) {

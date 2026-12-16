@@ -69,6 +69,9 @@ enum OutputFlags : uint32_t {
     kOutputPathStats = 1u << 3,
     // Weighted sum only: write each term as it is added, after its rounding to BF16.
     kOutputTerms = 1u << 4,
+    // Combine only: write the shared expert's output after its gate, before the routed sum is
+    // added.
+    kOutputGated = 1u << 5,
 };
 
 // How an F11 GEMV kernel turns one thread's four packed values of a block into BF16 words.
@@ -202,6 +205,25 @@ struct WeightedSumView {
     BufferSlice sum_f32;     // kOutputF32: the sum before its rounding
     BufferSlice terms_bf16;  // kOutputTerms: term t at terms_stride_elems * t (0: dim)
     uint64_t terms_stride_elems = 0;
+    uint32_t output_flags = kOutputBf16;
+};
+
+// The end of a Qwen4 MoE sublayer: the shared expert's output times its gate, then the routed
+// sum (shared_gate_val in stbl/models/qwen4_exp/kq_dense_dev.cuh, and the shared add of
+// stbl/ops/moe_sum_w.cu). With B rounding to BF16 and s one BF16 value, for every element d:
+//   sig      = 1 / (1 + exp(-s))                       FP32, the same for every d
+//   gated[d] = B(B(sig) * shared[d])
+//   out[d]   = B(routed[d] + gated[d])
+// B(+0.0 + x) is not x for x = -0.0, so gated is an output of its own and not out with a zero
+// routed input.
+struct CombineView {
+    int32_t dim = 0;
+    BufferSlice gate_bf16;    // s: one BF16 word
+    BufferSlice shared_bf16;  // dim words
+    BufferSlice routed_bf16;  // dim words; read only under kOutputBf16
+    BufferSlice out_bf16;     // kOutputBf16
+    BufferSlice gated_bf16;   // kOutputGated
+    BufferSlice sig_f32;      // kOutputAuxF32: sig before its rounding, one value
     uint32_t output_flags = kOutputBf16;
 };
 
