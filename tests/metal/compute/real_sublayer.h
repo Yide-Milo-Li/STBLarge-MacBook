@@ -213,7 +213,7 @@ inline bool run_real_sublayer(const Dispatcher &disp,
     for (int i = 0; i < kRuns; ++i) {
         MoeSublayerRequest req;
         req.shape = shape;
-        set_routes(req, routes);
+        if (!set_routes(req, routes, err)) return false;
         req.slots = slots_of[i]->data();
         req.slot_count = slots_of[i]->size();
         req.gate_up_variant = gate_up_of[i];

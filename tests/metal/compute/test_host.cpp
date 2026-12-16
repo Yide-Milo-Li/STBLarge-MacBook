@@ -1083,6 +1083,22 @@ void test_routed_plan() {
     r = req;
     r.shape.hidden = 1000;
     refused("routed_reject_shape", r, "shape");
+    // gate_up has 2 * inter rows: the first inter whose double leaves int32 is refused before
+    // anything multiplies it, and the largest one below it still gets a layout.
+    r = req;
+    r.shape.inter = 1 << 30;
+    refused("routed_reject_inter_doubling", r, "shape");
+    {
+        RoutedShape wide = req.shape;
+        RoutedScratchLayout wide_lay;
+        wide.inter = (1 << 30) - 512;
+        CHECK(routed_scratch_layout(wide, 0, wide_lay, err) &&
+                  wide_lay.gate_up_bf16_stride == (static_cast<uint64_t>(wide.inter) * 4ull),
+              "routed_layout_widest_inter", err.format());
+        wide.inter = 1 << 30;
+        CHECK(!routed_scratch_layout(wide, 0, wide_lay, err) && err.field == "shape", "routed_layout_inter_doubling",
+              err.format());
+    }
     r = req;
     r.scratch_slice.length_bytes = 57344 - 2;
     refused("routed_reject_small_scratch", r, "scratch");
@@ -1698,6 +1714,18 @@ void test_sublayer_plan() {
     MoeSublayerShape bad_shape = shape;
     bad_shape.shared_inter = 500;
     CHECK(!moe_sublayer_layout(bad_shape, 0, lay, err) && err.field == "shape", "sublayer_layout_shared_inter", err.format());
+    // The merged gate/up matrix has 2 * shared_inter rows; the same bound holds for routed.inter.
+    bad_shape = shape;
+    bad_shape.shared_inter = 1 << 30;
+    CHECK(!moe_sublayer_layout(bad_shape, 0, lay, err) && err.field == "shape", "sublayer_layout_shared_inter_doubling",
+          err.format());
+    bad_shape = shape;
+    bad_shape.routed.inter = 1 << 30;
+    CHECK(!moe_sublayer_layout(bad_shape, 0, lay, err) && err.field == "shape", "sublayer_layout_inter_doubling",
+          err.format());
+    bad_shape = shape;
+    bad_shape.shared_inter = (1 << 30) - 512;
+    CHECK(moe_sublayer_layout(bad_shape, 0, lay, err), "sublayer_layout_widest_shared_inter", err.format());
     bad_shape = shape;
     bad_shape.routed.num_experts = 250;
     CHECK(!moe_sublayer_layout(bad_shape, 0, lay, err) && err.field == "num_experts", "sublayer_layout_experts", err.format());
@@ -1934,9 +1962,32 @@ void test_sublayer_plan() {
         sel.weights[t] = 0.0625f * static_cast<float>(t + 1);
     }
     r = req;
-    set_routes(r, sel);
-    CHECK(plan_moe_sublayer(r, plan, err) && plan.routed.gate_up[4].expert_id == 0 && plan.routed.sum.weights[7] == 0.5f,
+    CHECK(set_routes(r, sel, err) && plan_moe_sublayer(r, plan, err) && plan.routed.gate_up[4].expert_id == 0 &&
+              plan.routed.sum.weights[7] == 0.5f,
           "sublayer_set_routes", err.format());
+    {
+        // A selection made for another top_k is refused whole. Taking it would drop its last
+        // route with the weights still normalized over all of them, or, the other way round,
+        // route expert 0 with weight 0 from the selection's unused entry.
+        const auto unchanged = [&](const MoeSublayerRequest &a) {
+            return memcmp(a.expert_ids, req.expert_ids, sizeof(req.expert_ids)) == 0 &&
+                   memcmp(a.weights, req.weights, sizeof(req.weights)) == 0;
+        };
+        r = req;
+        r.shape.routed.top_k = 7;
+        CHECK(!set_routes(r, sel, err) && err.field == "top_k" && unchanged(r), "sublayer_set_routes_8_into_7",
+              err.format());
+        RouteSelection seven = sel;
+        seven.top_k = 7;
+        seven.expert_ids[7] = 0;
+        seven.weights[7] = 0.0f;
+        r = req;
+        CHECK(!set_routes(r, seven, err) && err.field == "top_k" && unchanged(r), "sublayer_set_routes_7_into_8",
+              err.format());
+        r.shape.routed.top_k = 7;
+        CHECK(set_routes(r, seven, err) && plan_moe_sublayer(r, plan, err) && plan.routed.sum.count == 7,
+              "sublayer_set_routes_7_into_7", err.format());
+    }
 }
 
 void test_resident_stage_and_fixture() {

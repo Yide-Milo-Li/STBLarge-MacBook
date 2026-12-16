@@ -78,6 +78,12 @@ bool moe_sublayer_layout(const MoeSublayerShape &shape,
         return set_err(err, "shape",
                        "shared_inter " + std::to_string(shape.shared_inter) + " must be a positive multiple of 512");
     }
+    // The merged gate/up matrix has 2 * shared_inter rows, and a view's row count is an int32.
+    if (shape.shared_inter > INT32_MAX / 2) {
+        return set_err(err, "shape",
+                       "shared_inter " + std::to_string(shape.shared_inter) +
+                           " is too large: the shared gate/up matrix has 2 * shared_inter rows");
+    }
     // The router is a GEMV of num_experts rows, and its softmax takes them in lanes of 32.
     if (shape.routed.num_experts < 32u || shape.routed.num_experts > kMaxRouterExperts ||
         (shape.routed.num_experts % 32u) != 0u) {

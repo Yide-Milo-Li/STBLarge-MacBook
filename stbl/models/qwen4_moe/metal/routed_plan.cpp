@@ -27,6 +27,10 @@ bool validate_shape(const RoutedShape &shape, ComputeError &err) {
                        "hidden " + std::to_string(shape.hidden) + " and inter " + std::to_string(shape.inter) +
                            " must be positive multiples of 512");
     }
+    // gate_up has 2 * inter rows, and a view's row count is an int32.
+    if (shape.inter > INT32_MAX / 2) {
+        return set_err(err, "shape", "inter " + std::to_string(shape.inter) + " is too large: gate_up has 2 * inter rows");
+    }
     if (shape.top_k == 0 || shape.top_k > kMaxRoutedExperts || shape.top_k > shape.num_experts) {
         return set_err(err, "top_k",
                        "top_k " + std::to_string(shape.top_k) + " must be 1 to " +

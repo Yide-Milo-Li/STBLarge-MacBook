@@ -217,7 +217,10 @@ SublayerRun run_sublayer(const Dispatcher &disp,
         return out;
     }
     out.routes = spec.replay ? *spec.replay : out.selected;
-    set_routes(req, out.routes);
+    if (!set_routes(req, out.routes, err)) {
+        fail(tag.c_str(), "routes: " + err.format());
+        return out;
+    }
     req.parts = shared_first ? (spec.parts & ~static_cast<uint32_t>(kMoePartShared)) : spec.parts;
 
     CommandBatch batch;
@@ -876,8 +879,7 @@ int main(int argc, char **argv) {
         RouteSelection routes[2];
         for (int i = 0; i < 2 && ok; ++i) {
             const auto *logits = reinterpret_cast<const uint16_t *>(bytes_of(scratch) + i * lay.total_bytes + lay.logits_bf16);
-            ok = select_routes(logits, small.routed, routes[i], nullptr, err);
-            set_routes(req[i], routes[i]);
+            ok = select_routes(logits, small.routed, routes[i], nullptr, err) && set_routes(req[i], routes[i], err);
         }
         for (int i = 0; i < 2 && ok; ++i) {
             ok = disp.begin_batch(batch[i], err) && encode_moe_sublayer(disp, batch[i], req[i], plan, err) &&
@@ -956,7 +958,7 @@ int main(int argc, char **argv) {
               "the scenario's unloaded expert should be the best route: " + ids_text(routes.expert_ids, 8));
         MoeSublayerRequest req;
         req.shape = small;
-        set_routes(req, routes);
+        CHECK(set_routes(req, routes, err), "reject_missing_slot", err.format());
         req.slots = set.f11_global.slots.data();
         req.slot_count = set.f11_global.slots.size();
         req.shared = &missing_layer.shared;

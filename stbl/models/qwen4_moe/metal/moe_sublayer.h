@@ -18,6 +18,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <string>
+
 #include "metal/compute/dispatcher.h"
 #include "metal/compute/types.h"
 #include "models/qwen4_moe/metal/route_select.h"
@@ -163,12 +165,24 @@ struct MoeSublayerRequest {
     uint32_t trace_flags = kMoeTraceNone;
 };
 
-// Copies a selection's routes into a request.
-inline void set_routes(MoeSublayerRequest &req, const RouteSelection &routes) {
+// Copies a selection's routes into a request. The request keeps no count of its own: planning
+// takes req.shape.routed.top_k routes, so a selection of any other size is refused with field
+// "top_k" and the request is left as it was. Set req.shape first.
+[[nodiscard]] inline bool set_routes(MoeSublayerRequest &req,
+                                     const RouteSelection &routes,
+                                     stbl::metal::compute::ComputeError &err) {
+    err = stbl::metal::compute::ComputeError{};
+    if (routes.top_k != req.shape.routed.top_k) {
+        err.field = "top_k";
+        err.message = "the selection has " + std::to_string(routes.top_k) + " routes, the request's shape takes " +
+                      std::to_string(req.shape.routed.top_k);
+        return false;
+    }
     for (uint32_t t = 0; t < kMaxRoutedExperts; ++t) {
         req.expert_ids[t] = routes.expert_ids[t];
         req.weights[t] = routes.weights[t];
     }
+    return true;
 }
 
 struct SharedExpertPlan {
