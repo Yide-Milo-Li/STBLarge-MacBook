@@ -161,6 +161,33 @@ double silu_fp64(uint16_t g_bits) {
     return g / (1.0 + std::exp(-g));
 }
 
+void weighted_sum_bf16_ref(const uint16_t *inputs_bf16,
+                           size_t input_stride_elems,
+                           uint32_t count,
+                           int32_t dim,
+                           const float *weights,
+                           uint16_t *sum_bf16,
+                           float *sum_f32_opt,
+                           uint16_t *terms_bf16_opt,
+                           size_t terms_stride_elems) {
+    for (int32_t d = 0; d < dim; ++d) {
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint32_t t = 0; t < count; ++t) {
+            const float y = bf16_to_f32(inputs_bf16[static_cast<size_t>(t) * input_stride_elems + d]);
+            const float w = bf16_to_f32(f32_to_bf16_rne(weights[t]));
+            const uint16_t term = f32_to_bf16_rne(y * w);
+            if (terms_bf16_opt) terms_bf16_opt[static_cast<size_t>(t) * terms_stride_elems + d] = term;
+            acc[t & 3u] = acc[t & 3u] + bf16_to_f32(term);
+        }
+        float v = acc[0];
+        v = v + acc[1];
+        v = v + acc[2];
+        v = v + acc[3];
+        if (sum_f32_opt) sum_f32_opt[d] = v;
+        if (sum_bf16) sum_bf16[d] = f32_to_bf16_rne(v);
+    }
+}
+
 std::vector<uint16_t> make_dense_bf16_vec(size_t n, uint64_t seed, float scale) {
     SplitMix64 rng(seed);
     std::vector<uint16_t> out(n);

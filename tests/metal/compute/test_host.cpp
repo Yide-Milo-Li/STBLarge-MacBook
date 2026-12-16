@@ -12,8 +12,10 @@
 #include "metal/compute/types.h"
 #include "metal/compute/validate.h"
 #include "metal/weights/store.h"
+#include "models/qwen4_moe/metal/routed_experts.h"
 #include "f11_fixtures.h"
 #include "report.h"
+#include "routed_fixtures.h"
 
 namespace {
 
@@ -707,6 +709,464 @@ void test_path_stats_slice() {
           "path_stats_bf16", "path stats were accepted for a BF16 view");
 }
 
+void test_weighted_sum_ref() {
+    const auto cases = fixtures::weighted_sum_hand_cases();
+    for (const auto &c : cases) {
+        float w[8];
+        for (uint32_t t = 0; t < 8; ++t) w[t] = f32_from_bits(c.w_bits[t]);
+        uint16_t sum16 = 0xffffu;
+        float sum32 = -1.0f;
+        weighted_sum_bf16_ref(c.in, 1, c.count, 1, w, &sum16, &sum32, nullptr, 0);
+        char msg[96];
+        snprintf(msg, sizeof msg, "got f32 0x%08x bf16 0x%04x, want 0x%08x 0x%04x", f32_bits(sum32), sum16,
+                 c.want_f32, c.want_bf16);
+        CHECK(f32_bits(sum32) == c.want_f32 && sum16 == c.want_bf16, c.label, msg);
+    }
+
+    // Strides and the per-term output: two elements, inputs 3 apart, terms 5 apart.
+    const uint16_t in[] = {0x3f80u, 0x4000u, 0xdeadu, 0x4040u, 0xbf80u, 0xdeadu, 0x3f00u, 0x3f00u};
+    const float w3[] = {1.0f, 0.5f, 2.0f};
+    uint16_t terms[12];
+    for (auto &v : terms) v = 0xeeeeu;
+    uint16_t sum16[2] = {0, 0};
+    float sum32[2] = {0.0f, 0.0f};
+    weighted_sum_bf16_ref(in, 3, 3, 2, w3, sum16, sum32, terms, 5);
+    // d = 0: 1*1 + 3*0.5 + 0.5*2 = 3.5; d = 1: 2*1 + -1*0.5 + 0.5*2 = 2.5.
+    CHECK(sum16[0] == 0x4060u && sum16[1] == 0x4020u && f32_bits(sum32[0]) == 0x40600000u, "wsum_strides",
+          "strided weighted sum mismatch");
+    CHECK(terms[0] == 0x3f80u && terms[1] == 0x4000u && terms[5] == 0x3fc0u && terms[6] == 0xbf00u &&
+              terms[10] == 0x3f80u && terms[11] == 0x3f80u && terms[2] == 0xeeeeu && terms[7] == 0xeeeeu,
+          "wsum_terms", "strided terms mismatch or a write between the strides");
+}
+
+void test_batch_views_and_ledger() {
+    ComputeError err;
+
+    // SwiGLU over several gate/up vectors.
+    SwiGluView sv;
+    sv.inter = 512;
+    sv.count = 8;
+    sv.gate_up_bf16 = BufferSlice{1, 65536, 0, 8 * 2048};
+    sv.mid_bf16 = BufferSlice{1, 65536, 16384, 8 * 1024};
+    CHECK(validate_swiglu_view(sv, err), "swiglu_batch_ok", err.format());
+    SwiGluView bad = sv;
+    bad.count = 0;
+    CHECK(!validate_swiglu_view(bad, err) && err.field == "count", "swiglu_batch_count0", err.format());
+    bad = sv;
+    bad.gate_up_bf16.length_bytes = 8 * 2048 - 2;
+    CHECK(!validate_swiglu_view(bad, err) && err.field == "gate_up_bf16", "swiglu_batch_short_in", err.format());
+    bad = sv;
+    bad.mid_bf16.length_bytes = 7 * 1024;
+    CHECK(!validate_swiglu_view(bad, err) && err.field == "mid_bf16", "swiglu_batch_short_out", err.format());
+    bad = sv;
+    bad.gate_up_stride_elems = 1023;
+    CHECK(!validate_swiglu_view(bad, err) && err.field == "gate_up_stride", "swiglu_batch_stride", err.format());
+    bad = sv;
+    bad.mid_stride_elems = 511;
+    CHECK(!validate_swiglu_view(bad, err) && err.field == "mid_stride", "swiglu_batch_mid_stride", err.format());
+    // A wider stride needs the room of the gaps too, but not a gap after the last vector.
+    SwiGluView wide = sv;
+    wide.gate_up_stride_elems = 1100;
+    wide.mid_stride_elems = 600;
+    wide.gate_up_bf16 = BufferSlice{2, 65536, 0, (7 * 1100 + 1024) * 2};
+    wide.mid_bf16 = BufferSlice{3, 65536, 0, (7 * 600 + 512) * 2};
+    CHECK(validate_swiglu_view(wide, err), "swiglu_batch_wide_ok", err.format());
+    wide.mid_bf16.length_bytes -= 2;
+    CHECK(!validate_swiglu_view(wide, err) && err.field == "mid_bf16", "swiglu_batch_wide_short", err.format());
+    bad = sv;
+    bad.mid_bf16 = BufferSlice{1, 65536, 16382, 8 * 1024};
+    CHECK(!validate_swiglu_view(bad, err) && err.field == "overlap", "swiglu_batch_overlap", err.format());
+
+    WeightedSumView wv;
+    wv.dim = 2048;
+    wv.count = 8;
+    for (auto &w : wv.weights) w = 0.125f;
+    wv.inputs_bf16 = BufferSlice{1, 65536, 0, 8 * 4096};
+    wv.sum_bf16 = BufferSlice{2, 4096, 0, 4096};
+    CHECK(validate_weighted_sum_view(wv, err), "wsum_view_ok", err.format());
+    WeightedSumView wb = wv;
+    wb.count = 0;
+    CHECK(!validate_weighted_sum_view(wb, err) && err.field == "count", "wsum_view_count0", err.format());
+    wb = wv;
+    wb.count = 9;
+    CHECK(!validate_weighted_sum_view(wb, err) && err.field == "count", "wsum_view_count9", err.format());
+    wb = wv;
+    wb.dim = 0;
+    CHECK(!validate_weighted_sum_view(wb, err) && err.field == "dim", "wsum_view_dim0", err.format());
+    wb = wv;
+    wb.weights[7] = f32_from_bits(0x7fc00000u);
+    CHECK(!validate_weighted_sum_view(wb, err) && err.field == "weights", "wsum_view_nan", err.format());
+    wb = wv;
+    wb.weights[0] = f32_from_bits(0xff800000u);
+    CHECK(!validate_weighted_sum_view(wb, err) && err.field == "weights", "wsum_view_inf", err.format());
+    wb = wv;
+    wb.count = 3;
+    wb.weights[7] = f32_from_bits(0x7fc00000u);  // beyond count: not a term
+    CHECK(validate_weighted_sum_view(wb, err), "wsum_view_unused_weight", err.format());
+    wb = wv;
+    wb.output_flags = kOutputTerms;
+    CHECK(!validate_weighted_sum_view(wb, err) && err.field == "output_flags", "wsum_view_terms_only", err.format());
+    wb = wv;
+    wb.output_flags = kOutputBf16 | kOutputAuxF32;
+    CHECK(!validate_weighted_sum_view(wb, err) && err.field == "output_flags", "wsum_view_flag", err.format());
+    wb = wv;
+    wb.inputs_bf16.length_bytes -= 2;
+    CHECK(!validate_weighted_sum_view(wb, err) && err.field == "inputs_bf16", "wsum_view_short_in", err.format());
+    wb = wv;
+    wb.input_stride_elems = 2047;
+    CHECK(!validate_weighted_sum_view(wb, err) && err.field == "input_stride", "wsum_view_stride", err.format());
+    wb = wv;
+    wb.sum_bf16 = BufferSlice{1, 65536, 4094, 4096};
+    CHECK(!validate_weighted_sum_view(wb, err) && err.field == "overlap", "wsum_view_overlap_in", err.format());
+    wb = wv;
+    wb.output_flags = kOutputBf16 | kOutputF32 | kOutputTerms;
+    wb.sum_f32 = BufferSlice{3, 65536, 0, 8192};
+    wb.terms_bf16 = BufferSlice{3, 65536, 8192, 8 * 4096};
+    CHECK(validate_weighted_sum_view(wb, err), "wsum_view_all_outputs", err.format());
+    wb.terms_bf16.offset_bytes = 8190;
+    CHECK(!validate_weighted_sum_view(wb, err) && err.field == "overlap", "wsum_view_overlap_out", err.format());
+    wb.terms_bf16 = BufferSlice{3, 65536, 8192, 8 * 4096 - 2};
+    CHECK(!validate_weighted_sum_view(wb, err) && err.field == "terms_bf16", "wsum_view_short_terms", err.format());
+    wb = wv;
+    wb.output_flags = kOutputF32;
+    wb.sum_f32 = BufferSlice{3, 65536, 2, 8192};
+    CHECK(!validate_weighted_sum_view(wb, err) && err.field == "sum_f32", "wsum_view_f32_align", err.format());
+
+    // Submissions in flight: writers exclude everyone on their range, readers share.
+    InFlightLedger ledger;
+    const std::vector<SliceUse> a = {{BufferSlice{1, 1000, 0, 100}, true}, {BufferSlice{2, 1000, 0, 50}, false}};
+    CHECK(ledger.admit(1, a, err) && ledger.in_flight() == 1, "ledger_first", err.format());
+    const std::vector<SliceUse> b = {{BufferSlice{1, 1000, 100, 100}, true}, {BufferSlice{2, 1000, 0, 50}, false}};
+    CHECK(ledger.admit(2, b, err) && ledger.in_flight() == 2, "ledger_disjoint_writes_shared_read", err.format());
+    const std::vector<SliceUse> reads_written = {{BufferSlice{1, 1000, 50, 10}, false}};
+    CHECK(!ledger.admit(3, reads_written, err) && err.field == "in_flight" && ledger.in_flight() == 2,
+          "ledger_read_of_written", "a read of a range in flight for writing was admitted");
+    const std::vector<SliceUse> writes_read = {{BufferSlice{2, 1000, 10, 4}, true}};
+    CHECK(!ledger.admit(3, writes_read, err) && err.field == "in_flight", "ledger_write_of_read",
+          "a write to a range in flight for reading was admitted");
+    const std::vector<SliceUse> writes_written = {{BufferSlice{9, 10, 0, 10}, true}, {BufferSlice{1, 1000, 199, 1}, true}};
+    CHECK(!ledger.admit(3, writes_written, err) && err.field == "in_flight" && ledger.in_flight() == 2,
+          "ledger_write_of_written", "overlapping writes were admitted");
+    CHECK(!ledger.admit(1, {}, err) && err.field == "in_flight", "ledger_same_id", "a submission was admitted twice");
+    ledger.release(1);
+    CHECK(ledger.in_flight() == 1 && ledger.admit(3, reads_written, err), "ledger_after_release", err.format());
+    ledger.release(77);  // unknown: nothing to release
+    ledger.release(2);
+    ledger.release(3);
+    CHECK(ledger.in_flight() == 0, "ledger_empty", "submissions left in the ledger");
+}
+
+void test_routed_plan() {
+    using namespace stbl::models::qwen4_moe::metal;
+    ComputeError err;
+    const RoutedShape shape = kQwen4RoutedShape;
+
+    RoutedScratchLayout lay;
+    CHECK(routed_scratch_layout(shape, kRoutedTraceNone, lay, err), "routed_layout", err.format());
+    CHECK(lay.total_bytes == 57344ull && lay.gate_up_bf16 == 0 && lay.gate_up_bf16_stride == 2048 &&
+              lay.mid_bf16 == 16384 && lay.mid_bf16_stride == 1024 && lay.down_bf16 == 24576 &&
+              lay.down_bf16_stride == 4096 && lay.gate_up_f32 == kNoScratchRegion &&
+              lay.terms_bf16 == kNoScratchRegion,
+          "routed_layout_formula", "Qwen4 scratch layout without trace is not 8 * (2048 + 1024 + 4096) bytes");
+    CHECK(routed_scratch_layout(shape, kRoutedTraceF32 | kRoutedTraceTerms, lay, err) && lay.total_bytes == 229376ull &&
+              lay.gate_up_f32 == 57344 && lay.silu_f32 == 90112 && lay.mid_f32 == 106496 && lay.down_f32 == 122880 &&
+              lay.sum_f32 == 188416 && lay.terms_bf16 == 196608,
+          "routed_layout_trace", "Qwen4 scratch layout with trace");
+    CHECK(!routed_scratch_layout(shape, 4u, lay, err) && err.field == "trace_flags", "routed_layout_flag", err.format());
+
+    // Ten slots in one weight buffer above 4 GiB, in an order unrelated to the expert IDs.
+    const uint64_t gu_bytes = f11::expert_block_bytes(1024, 2048);
+    const uint64_t dn_bytes = f11::expert_block_bytes(2048, 512);
+    CHECK(gu_bytes + dn_bytes == 4374528ull, "routed_slot_bytes", "projection blocks do not add up to the slot size");
+    const uint64_t w_buf_bytes = 8ull << 30;
+    const uint64_t w_first = (5ull << 30) + 4096ull;
+    const uint32_t slot_ids[10] = {200, 3, 255, 17, 0, 64, 99, 128, 42, 254};
+    std::vector<ReadyExpertSlot> slots(10);
+    for (uint32_t i = 0; i < 10; ++i) {
+        ReadyExpertSlot &s = slots[i];
+        s.expert_id = slot_ids[i];
+        s.physical_slot = 1000 + i;
+        const uint64_t off = w_first + i * (gu_bytes + dn_bytes + 8192ull);  // gaps between slots
+        s.gate_up.layout = WeightLayout::kF11K;
+        s.gate_up.weights_slice = BufferSlice{100, w_buf_bytes, off, gu_bytes};
+        s.gate_up.exception_mode = ExceptionBindingMode::kGlobalList;
+        s.gate_up.exceptions_slice = BufferSlice{200, 1ull << 20, 0, 1ull << 20};
+        s.gate_up.exception_base = 1000ull * i;
+        s.gate_up.exception_length = 600;
+        s.down = s.gate_up;
+        s.down.weights_slice = BufferSlice{100, w_buf_bytes, off + gu_bytes, dn_bytes};
+        s.down.exception_base = 1000ull * i + 600;
+        s.down.exception_length = 400;
+    }
+    RoutedExpertsRequest req;
+    req.shape = shape;
+    const uint32_t routes[8] = {255, 17, 200, 0, 128, 3, 254, 64};
+    for (uint32_t t = 0; t < 8; ++t) {
+        req.expert_ids[t] = routes[t];
+        req.weights[t] = 0.125f;
+    }
+    req.slots = slots.data();
+    req.slot_count = slots.size();
+    req.input_slice = BufferSlice{300, 8192, 4096, 4096};
+    req.scratch_slice = BufferSlice{400, 1 << 20, 65536, 57344};
+    req.output_slice = BufferSlice{400, 1 << 20, 0, 4096};
+
+    RoutedExpertsPlan plan;
+    CHECK(plan_routed_experts(req, plan, err), "routed_plan_ok", err.format());
+    CHECK(plan.dispatches == 18, "routed_plan_dispatches", "expected 8 + 1 + 8 + 1 dispatches");
+    const uint32_t want_slot[8] = {2, 3, 0, 4, 7, 1, 9, 5};
+    bool ranks_ok = true;
+    for (uint32_t t = 0; t < 8; ++t) {
+        const ProjectionView &gu = plan.gate_up[t];
+        const ProjectionView &dn = plan.down[t];
+        const ReadyExpertSlot &s = slots[want_slot[t]];
+        ranks_ok = ranks_ok && plan.slot_index[t] == want_slot[t] && gu.route_rank == t && dn.route_rank == t &&
+                   gu.expert_id == routes[t] && dn.expert_id == routes[t] &&
+                   gu.physical_slot == 1000 + want_slot[t] && gu.rows == 1024 && gu.k == 2048 &&
+                   dn.rows == 2048 && dn.k == 512 &&
+                   gu.weights.offset_bytes == s.gate_up.weights_slice.offset_bytes &&
+                   dn.weights.offset_bytes == s.down.weights_slice.offset_bytes &&
+                   gu.weights.offset_bytes > 0xffffffffull && gu.exception_base == s.gate_up.exception_base &&
+                   dn.exception_length == 400 && gu.input.offset_bytes == 4096 &&
+                   gu.output_bf16.offset_bytes == 65536ull + t * 2048ull && gu.output_bf16.length_bytes == 2048 &&
+                   dn.input.offset_bytes == 65536ull + 16384ull + t * 1024ull && dn.input.length_bytes == 1024 &&
+                   dn.output_bf16.offset_bytes == 65536ull + 24576ull + t * 4096ull &&
+                   gu.output_flags == kOutputBf16 && dn.output_flags == kOutputBf16;
+    }
+    CHECK(ranks_ok, "routed_plan_ranks", "a rank's views do not name its expert, its slot or its own slices");
+    CHECK(plan.swiglu.count == 8 && plan.swiglu.inter == 512 && plan.swiglu.gate_up_bf16.offset_bytes == 65536 &&
+              plan.swiglu.gate_up_stride_elems == 1024 && plan.swiglu.mid_bf16.offset_bytes == 65536 + 16384 &&
+              plan.swiglu.mid_stride_elems == 512 && plan.swiglu.output_flags == kOutputBf16,
+          "routed_plan_swiglu", "SwiGLU view");
+    CHECK(plan.sum.count == 8 && plan.sum.dim == 2048 && plan.sum.inputs_bf16.offset_bytes == 65536 + 24576 &&
+              plan.sum.input_stride_elems == 2048 && plan.sum.sum_bf16.offset_bytes == 0 &&
+              plan.sum.output_flags == kOutputBf16 && plan.sum.weights[7] == 0.125f,
+          "routed_plan_sum", "weighted sum view");
+
+    // The same routes over the slots in another order resolve to the same experts.
+    std::vector<ReadyExpertSlot> shuffled(slots.rbegin(), slots.rend());
+    RoutedExpertsRequest req2 = req;
+    req2.slots = shuffled.data();
+    RoutedExpertsPlan plan2;
+    CHECK(plan_routed_experts(req2, plan2, err), "routed_plan_shuffled", err.format());
+    bool same = true;
+    for (uint32_t t = 0; t < 8; ++t) {
+        same = same && plan2.slot_index[t] == 9 - want_slot[t] &&
+               plan2.gate_up[t].weights.offset_bytes == plan.gate_up[t].weights.offset_bytes &&
+               plan2.down[t].weights.offset_bytes == plan.down[t].weights.offset_bytes &&
+               plan2.gate_up[t].output_bf16.offset_bytes == plan.gate_up[t].output_bf16.offset_bytes;
+    }
+    CHECK(same, "routed_plan_shuffled_same", "slot order changed which weights a rank reads or where it writes");
+
+    RoutedExpertsRequest traced = req;
+    traced.trace_flags = kRoutedTraceF32 | kRoutedTraceTerms;
+    traced.scratch_slice = BufferSlice{400, 1 << 20, 65536, 229376};
+    CHECK(plan_routed_experts(traced, plan2, err) &&
+              plan2.gate_up[3].output_flags == (kOutputBf16 | kOutputF32) &&
+              plan2.gate_up[3].output_f32.offset_bytes == 65536ull + 57344ull + 3ull * 4096ull &&
+              plan2.swiglu.output_flags == (kOutputBf16 | kOutputF32 | kOutputAuxF32) &&
+              plan2.sum.output_flags == (kOutputBf16 | kOutputF32 | kOutputTerms) &&
+              plan2.sum.terms_bf16.offset_bytes == 65536ull + 196608ull,
+          "routed_plan_traced", err.format());
+    traced.scratch_slice.length_bytes = 229376 - 16;
+    CHECK(!plan_routed_experts(traced, plan2, err) && err.field == "scratch", "routed_plan_traced_small", err.format());
+
+    const auto refused = [&](const char *name, const RoutedExpertsRequest &r, const char *field) {
+        RoutedExpertsPlan p;
+        ComputeError e;
+        const bool ok = plan_routed_experts(r, p, e);
+        CHECK(!ok && e.field == field, name, ok ? std::string("request was accepted") : e.format());
+    };
+    RoutedExpertsRequest r = req;
+    r.expert_ids[5] = r.expert_ids[1];
+    refused("routed_reject_duplicate_id", r, "expert_ids");
+    r = req;
+    r.expert_ids[7] = 256;
+    refused("routed_reject_id_out_of_range", r, "expert_ids");
+    r = req;
+    r.expert_ids[0] = 5;  // a valid expert that is not loaded
+    refused("routed_reject_missing_slot", r, "slots");
+    r = req;
+    std::vector<ReadyExpertSlot> twice = slots;
+    twice[6].expert_id = 255;
+    r.slots = twice.data();
+    refused("routed_reject_two_slots", r, "slots");
+    r = req;
+    r.slots = nullptr;
+    refused("routed_reject_no_slots", r, "slots");
+    r = req;
+    r.slot_count = 0;
+    refused("routed_reject_zero_slots", r, "slots");
+    r = req;
+    r.weights[2] = f32_from_bits(0x7fc00000u);
+    refused("routed_reject_nan_weight", r, "weights");
+    r = req;
+    r.weights[7] = f32_from_bits(0x7f800000u);
+    refused("routed_reject_inf_weight", r, "weights");
+    r = req;
+    r.shape.top_k = 0;
+    refused("routed_reject_top_k_0", r, "top_k");
+    r = req;
+    r.shape.top_k = 9;
+    refused("routed_reject_top_k_9", r, "top_k");
+    r = req;
+    r.shape.num_experts = 7;
+    refused("routed_reject_top_k_over_experts", r, "top_k");
+    r = req;
+    r.shape.hidden = 1000;
+    refused("routed_reject_shape", r, "shape");
+    r = req;
+    r.scratch_slice.length_bytes = 57344 - 2;
+    refused("routed_reject_small_scratch", r, "scratch");
+    r = req;
+    r.scratch_slice.offset_bytes = 65544;
+    refused("routed_reject_scratch_align", r, "scratch");
+    r = req;
+    r.input_slice.offset_bytes = 4098;
+    refused("routed_reject_input_align", r, "input");
+    r = req;
+    r.output_slice.length_bytes = 4094;
+    refused("routed_reject_small_output", r, "output");
+    r = req;
+    r.input_slice = BufferSlice{400, 1 << 20, 65536 + 57344 - 16, 4096};
+    refused("routed_reject_scratch_over_input", r, "overlap");
+    r = req;
+    r.output_slice = BufferSlice{400, 1 << 20, 65536 + 24576, 4096};
+    refused("routed_reject_output_in_scratch", r, "overlap");
+    r = req;
+    r.output_slice = BufferSlice{100, w_buf_bytes, w_first + 16, 4096};  // inside the first slot, expert 200
+    refused("routed_reject_output_in_weights", r, "overlap");
+    r = req;
+    r.scratch_slice = BufferSlice{200, 1ull << 20, 4096, 57344};
+    refused("routed_reject_scratch_in_exceptions", r, "overlap");
+    r = req;
+    std::vector<ReadyExpertSlot> short_block = slots;
+    short_block[4].down.weights_slice.length_bytes = dn_bytes - 4096;  // expert 0, rank 3
+    r.slots = short_block.data();
+    refused("routed_reject_short_block", r, "weights");
+    {
+        RoutedExpertsPlan p;
+        ComputeError e;
+        plan_routed_experts(r, p, e);
+        CHECK(e.message.find("rank 3 (expert 0) down") != std::string::npos, "routed_reject_names_dispatch", e.format());
+    }
+    // A slot nobody routes is not looked at.
+    r = req;
+    std::vector<ReadyExpertSlot> unused_bad = slots;
+    unused_bad[8].gate_up.weights_slice.length_bytes = 16;  // expert 42
+    r.slots = unused_bad.data();
+    CHECK(plan_routed_experts(r, plan2, err), "routed_unused_slot_ignored", err.format());
+
+    // Fewer routes than eight, and BF16 slots.
+    r = req;
+    r.shape.top_k = 3;
+    r.scratch_slice.length_bytes = 3 * (2048 + 1024 + 4096);
+    CHECK(plan_routed_experts(r, plan2, err) && plan2.dispatches == 8 && plan2.sum.count == 3 &&
+              plan2.swiglu.count == 3 && plan2.layout.total_bytes == 21504,
+          "routed_plan_top3", err.format());
+    std::vector<ReadyExpertSlot> bf16_slots = slots;
+    for (auto &s : bf16_slots) {
+        s.gate_up = ReadyProjection{};
+        s.gate_up.layout = WeightLayout::kBf16RowMajor;
+        s.gate_up.weights_slice = BufferSlice{600, 1ull << 30, 0, 1024ull * 2048ull * 2ull};
+        s.down = ReadyProjection{};
+        s.down.layout = WeightLayout::kBf16RowMajor;
+        s.down.weights_slice = BufferSlice{600, 1ull << 30, 1024ull * 2048ull * 2ull, 2048ull * 512ull * 2ull};
+    }
+    r = req;
+    r.slots = bf16_slots.data();
+    CHECK(plan_routed_experts(r, plan2, err) && plan2.gate_up[0].layout == WeightLayout::kBf16RowMajor &&
+              plan2.gate_up[0].exception_mode == ExceptionBindingMode::kNone,
+          "routed_plan_bf16", err.format());
+}
+
+void test_routed_fixture_and_reference() {
+    const int32_t hidden = 512, inter = 512;
+    const std::vector<uint32_t> ids = {0, 255, 7, 19, 64, 100, 128, 131};
+    auto experts = fixtures::make_routed_experts(hidden, inter, ids, 4242ull, 0.03);
+    bool finite = true;
+    for (const auto &e : experts) {
+        for (uint16_t v : e.gate_up) finite = finite && bf16_is_finite(v);
+        for (uint16_t v : e.down) finite = finite && bf16_is_finite(v);
+    }
+    CHECK(finite, "routed_fixture_finite", "fixture weights must be finite");
+
+    fixtures::PackedRoutedExperts packed;
+    CHECK(fixtures::pack_routed_experts(experts, hidden, inter, 37ull, packed), "routed_fixture_pack", "encode_k failed");
+    bool round_trip = packed.experts.size() == experts.size();
+    uint64_t next_base = 37ull;
+    uint64_t exceptions = 0;
+    for (size_t e = 0; e < packed.experts.size() && round_trip; ++e) {
+        const auto &pe = packed.experts[e];
+        std::vector<uint16_t> gu(experts[e].gate_up.size()), dn(experts[e].down.size());
+        // Blocks follow each other in the list without a gap, gate/up first.
+        round_trip = pe.gate_up.exception_base == next_base &&
+                     pe.down.exception_base == next_base + pe.gate_up.exception_length &&
+                     f11::decode_k(pe.gate_up.bytes.data(), inter * 2, hidden,
+                                   packed.exception_list.data() + pe.gate_up.exception_base,
+                                   pe.gate_up.exception_base, pe.gate_up.exception_length, gu.data()) &&
+                     f11::decode_k(pe.down.bytes.data(), hidden, inter,
+                                   packed.exception_list.data() + pe.down.exception_base, pe.down.exception_base,
+                                   pe.down.exception_length, dn.data()) &&
+                     gu == experts[e].gate_up && dn == experts[e].down;
+        next_base = pe.down.exception_base + pe.down.exception_length;
+        exceptions += pe.gate_up.exception_length + pe.down.exception_length;
+    }
+    CHECK(round_trip && next_base == packed.exception_list.size(), "routed_fixture_round_trip",
+          "packed fixture does not decode to its source or its exception ranges do not chain");
+    const double rate = static_cast<double>(exceptions) / (8.0 * 3.0 * 512.0 * 512.0);
+    CHECK(rate > 0.02 && rate < 0.04, "routed_fixture_exception_rate", "exception rate " + std::to_string(rate));
+
+    const auto x = make_dense_bf16_vec(static_cast<size_t>(hidden), 99ull, 1.0f);
+    uint32_t route[8];
+    float w[8];
+    for (uint32_t t = 0; t < 8; ++t) {
+        route[t] = ids[7 - t];
+        w[t] = 0.02f + 0.03f * static_cast<float>(t);
+    }
+    fixtures::RoutedReference ref;
+    CHECK(fixtures::routed_experts_ref(experts, hidden, inter, route, w, 8, x.data(), ref), "routed_ref", "missing ID");
+    uint32_t nonfinite = 0, nonzero = 0;
+    for (uint16_t v : ref.routed_bf16) {
+        nonfinite += bf16_is_finite(v) ? 0u : 1u;
+        nonzero += (v & 0x7fffu) != 0 ? 1u : 0u;
+    }
+    CHECK(nonfinite == 0 && nonzero > 500, "routed_ref_finite", "routed reference output is not a dense finite vector");
+    uint32_t missing[8] = {0, 255, 7, 19, 64, 100, 128, 5};
+    CHECK(!fixtures::routed_experts_ref(experts, hidden, inter, missing, w, 8, x.data(), ref), "routed_ref_missing",
+          "an ID outside the fixture was accepted");
+
+    // Four experts and their negations, each pair with one weight: every pair cancels exactly,
+    // whether its two terms share an accumulator (ranks t and t + 4) or sit in neighbouring ones.
+    std::vector<fixtures::RoutedExpertWeights> pairs(experts.begin(), experts.begin() + 4);
+    for (uint32_t i = 0; i < 4; ++i) pairs.push_back(fixtures::negated_expert(experts[i], 200 + i));
+    const float pw[4] = {0.4f, 0.3f, 0.2f, 0.1f};
+    for (int arrangement = 0; arrangement < 2; ++arrangement) {
+        for (uint32_t i = 0; i < 4; ++i) {
+            const uint32_t pos = arrangement == 0 ? i : 2 * i;
+            const uint32_t neg = arrangement == 0 ? i + 4 : 2 * i + 1;
+            route[pos] = experts[i].expert_id;
+            route[neg] = 200 + i;
+            w[pos] = w[neg] = pw[i];
+        }
+        CHECK(fixtures::routed_experts_ref(pairs, hidden, inter, route, w, 8, x.data(), ref), "routed_ref_cancel", "ref");
+        bool negated = true, zero = true;
+        for (uint32_t i = 0; i < 4 && negated; ++i) {
+            const uint32_t pos = arrangement == 0 ? i : 2 * i;
+            const uint32_t neg = arrangement == 0 ? i + 4 : 2 * i + 1;
+            for (size_t d = 0; d < ref.down_bf16[pos].size(); ++d) {
+                negated = negated && ref.down_bf16[neg][d] == (ref.down_bf16[pos][d] ^ 0x8000u) &&
+                          ref.terms_bf16[neg][d] == (ref.terms_bf16[pos][d] ^ 0x8000u);
+            }
+        }
+        for (size_t d = 0; d < ref.routed_bf16.size(); ++d) {
+            zero = zero && ref.routed_bf16[d] == 0x0000u && f32_bits(ref.sum_f32[d]) == 0u;
+        }
+        CHECK(negated && zero, arrangement == 0 ? "routed_ref_cancel_same_lane" : "routed_ref_cancel_across_lanes",
+              "negated experts did not cancel to +0.0 in every element");
+    }
+}
+
 void test_report_helpers() {
     using namespace stbl::metal::compute::report;
 
@@ -768,6 +1228,10 @@ int main() {
     test_dec4_reference();
     test_f11_fixtures_and_stage_words();
     test_path_stats_slice();
+    test_weighted_sum_ref();
+    test_batch_views_and_ledger();
+    test_routed_plan();
+    test_routed_fixture_and_reference();
     test_report_helpers();
 
     if (g_failures == 0) {

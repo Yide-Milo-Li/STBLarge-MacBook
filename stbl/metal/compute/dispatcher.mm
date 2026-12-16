@@ -9,6 +9,7 @@ using StblMTLBuffer = id<MTLBuffer>;
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <vector>
 
@@ -63,12 +64,30 @@ struct SwiGluViewParams {
     uint64_t mid_bf16_offset_bytes;
     uint64_t mid_f32_offset_bytes;
     uint64_t silu_f32_offset_bytes;
+    uint64_t gu_stride_elems;
+    uint64_t mid_stride_elems;
     uint32_t inter;
     uint32_t output_flags;
-    uint32_t reserved0;
-    uint32_t reserved1;
+    uint32_t count;
+    uint32_t reserved;
 };
-static_assert(sizeof(SwiGluViewParams) == 48, "SwiGluViewParams layout");
+static_assert(sizeof(SwiGluViewParams) == 64, "SwiGluViewParams layout");
+
+struct WeightedSumViewParams {
+    uint64_t in_offset_bytes;
+    uint64_t in_stride_elems;
+    uint64_t sum_bf16_offset_bytes;
+    uint64_t sum_f32_offset_bytes;
+    uint64_t terms_offset_bytes;
+    uint64_t terms_stride_elems;
+    uint32_t dim;
+    uint32_t count;
+    uint32_t output_flags;
+    uint32_t reserved;
+    float weights[kMaxWeightedSumTerms];
+};
+static_assert(sizeof(WeightedSumViewParams) == 96, "WeightedSumViewParams layout");
+static_assert(kMaxWeightedSumTerms == 8, "weighted_sum_bf16_view declares float weights[8]");
 
 struct Phase0GemvParams {
     uint32_t rows;
@@ -267,6 +286,44 @@ BufferSlice DeviceBuffer::slice(uint64_t offset_bytes, uint64_t length_bytes) co
     return BufferSlice{id(), bytes(), offset_bytes, length_bytes};
 }
 
+struct CommandBatch::Impl {
+    enum class State { kEncoding, kFailed, kInFlight, kDone };
+
+    id<MTLCommandBuffer> cmd = nil;
+    id<MTLComputeCommandEncoder> enc = nil;  // nil once encoding has ended
+    std::shared_ptr<InFlightLedger> ledger;
+    uint64_t submission = 0;
+    std::vector<SliceUse> uses;
+    uint32_t dispatches = 0;
+    State state = State::kEncoding;
+    std::chrono::steady_clock::time_point committed_at;
+
+    ~Impl() {
+        // Metal requires endEncoding before an encoder is released.
+        if (enc != nil) {
+            [enc endEncoding];
+        }
+        // A submission still running reads and writes its buffers; hold on until it is done.
+        if (state == State::kInFlight) {
+            [cmd waitUntilCompleted];
+            ledger->release(submission);
+        }
+    }
+};
+
+CommandBatch::CommandBatch() = default;
+CommandBatch::~CommandBatch() = default;
+CommandBatch::CommandBatch(CommandBatch &&other) noexcept = default;
+CommandBatch &CommandBatch::operator=(CommandBatch &&other) noexcept = default;
+
+uint32_t CommandBatch::dispatches() const {
+    return impl_ ? impl_->dispatches : 0u;
+}
+
+bool CommandBatch::in_flight() const {
+    return impl_ && impl_->state == Impl::State::kInFlight;
+}
+
 struct Dispatcher::Impl {
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
@@ -279,6 +336,10 @@ struct Dispatcher::Impl {
     id<MTLComputePipelineState> pso_gemv_bf16 = nil;
     std::vector<F11VariantPipeline> f11_variants;
     id<MTLComputePipelineState> pso_swiglu = nil;
+    id<MTLComputePipelineState> pso_weighted_sum = nil;
+
+    std::shared_ptr<InFlightLedger> ledger = std::make_shared<InFlightLedger>();
+    uint64_t next_submission = 1;
 
     id<MTLComputePipelineState> pso_phase0_f11_decode = nil;
     id<MTLComputePipelineState> pso_phase0_gemv_bf16 = nil;
@@ -308,6 +369,17 @@ struct Dispatcher::Impl {
                      const ProjectionBuffers &bufs,
                      const F11GemvVariant &f11_variant,
                      const PathStatsTarget *stats) const;
+
+    bool check_swiglu(const SwiGluView &view, const SwiGluBuffers &bufs, ComputeError &err) const;
+    void encode_swiglu(id<MTLComputeCommandEncoder> enc, const SwiGluView &view, const SwiGluBuffers &bufs) const;
+
+    bool check_weighted_sum(const WeightedSumView &view, const WeightedSumBuffers &bufs, ComputeError &err) const;
+    void encode_weighted_sum(id<MTLComputeCommandEncoder> enc,
+                             const WeightedSumView &view,
+                             const WeightedSumBuffers &bufs) const;
+
+    // The batch's state when it can take another dispatch; otherwise nullptr with err set.
+    CommandBatch::Impl *open_batch(CommandBatch &batch, ComputeError &err) const;
 
     bool run_decode(const DecodeView &view,
                     const DecodeBuffers &bufs,
@@ -409,7 +481,8 @@ bool Dispatcher::create(const std::string &kernels_path,
         if (!check_pso(@"f11_decode_k_view", 128, impl->pso_f11_decode) ||
             !check_pso(@"f11_decode_k_dec4_view", 128, impl->pso_f11_decode_dec4) ||
             !check_pso(@"gemv_bf16_k_view", 128, impl->pso_gemv_bf16) ||
-            !check_pso(@"swiglu_bf16_view", 256, impl->pso_swiglu)) {
+            !check_pso(@"swiglu_bf16_view", 256, impl->pso_swiglu) ||
+            !check_pso(@"weighted_sum_bf16_view", 256, impl->pso_weighted_sum)) {
             return false;
         }
         for (F11DecodeKind decode : kF11DecodeKinds) {
@@ -749,48 +822,260 @@ bool Dispatcher::time_gemv_batch(const ProjectionView *views,
     }
 }
 
-bool Dispatcher::run_swiglu(const SwiGluView &view, const SwiGluBuffers &bufs, ComputeError &err) const {
+bool Dispatcher::Impl::check_swiglu(const SwiGluView &view, const SwiGluBuffers &bufs, ComputeError &err) const {
     if (!validate_swiglu_view(view, err)) {
         return false;
     }
     if (!check_buf_matches(bufs.gate_up_bf16, view.gate_up_bf16, "gate_up_bf16", err)) {
         return false;
     }
+    if ((view.output_flags & kOutputBf16) != 0 && !check_buf_matches(bufs.mid_bf16, view.mid_bf16, "mid_bf16", err)) {
+        return false;
+    }
+    if ((view.output_flags & kOutputF32) != 0 && !check_buf_matches(bufs.mid_f32, view.mid_f32, "mid_f32", err)) {
+        return false;
+    }
+    if ((view.output_flags & kOutputAuxF32) != 0 &&
+        !check_buf_matches(bufs.silu_f32, view.silu_f32, "silu_f32", err)) {
+        return false;
+    }
+    return true;
+}
+
+void Dispatcher::Impl::encode_swiglu(id<MTLComputeCommandEncoder> enc,
+                                     const SwiGluView &view,
+                                     const SwiGluBuffers &bufs) const {
     const bool has_bf16 = (view.output_flags & kOutputBf16) != 0;
     const bool has_mid_f32 = (view.output_flags & kOutputF32) != 0;
     const bool has_silu_f32 = (view.output_flags & kOutputAuxF32) != 0;
+    const uint64_t inter_u = static_cast<uint64_t>(view.inter);
+    SwiGluViewParams params{
+        view.gate_up_bf16.offset_bytes,
+        has_bf16 ? view.mid_bf16.offset_bytes : 0ull,
+        has_mid_f32 ? view.mid_f32.offset_bytes : 0ull,
+        has_silu_f32 ? view.silu_f32.offset_bytes : 0ull,
+        view.gate_up_stride_elems != 0 ? view.gate_up_stride_elems : inter_u * 2ull,
+        view.mid_stride_elems != 0 ? view.mid_stride_elems : inter_u,
+        static_cast<uint32_t>(view.inter),
+        view.output_flags,
+        view.count,
+        0u,
+    };
+    [enc setComputePipelineState:pso_swiglu];
+    [enc setBuffer:bufs.gate_up_bf16->impl_->mtl_buf offset:0 atIndex:0];
+    [enc setBuffer:(has_bf16 ? bufs.mid_bf16->impl_->mtl_buf : dummy_buf) offset:0 atIndex:1];
+    [enc setBuffer:(has_mid_f32 ? bufs.mid_f32->impl_->mtl_buf : dummy_buf) offset:0 atIndex:2];
+    [enc setBuffer:(has_silu_f32 ? bufs.silu_f32->impl_->mtl_buf : dummy_buf) offset:0 atIndex:3];
+    [enc setBytes:&params length:sizeof(params) atIndex:4];
+    const NSUInteger tgs = static_cast<NSUInteger>((inter_u * view.count + 255ull) / 256ull);
+    [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
 
-    if (has_bf16 && !check_buf_matches(bufs.mid_bf16, view.mid_bf16, "mid_bf16", err)) return false;
-    if (has_mid_f32 && !check_buf_matches(bufs.mid_f32, view.mid_f32, "mid_f32", err)) return false;
-    if (has_silu_f32 && !check_buf_matches(bufs.silu_f32, view.silu_f32, "silu_f32", err)) return false;
-
-    @autoreleasepool {
-        SwiGluViewParams params{
-            view.gate_up_bf16.offset_bytes,
-            has_bf16 ? view.mid_bf16.offset_bytes : 0ull,
-            has_mid_f32 ? view.mid_f32.offset_bytes : 0ull,
-            has_silu_f32 ? view.silu_f32.offset_bytes : 0ull,
-            static_cast<uint32_t>(view.inter),
-            view.output_flags,
-            0u,
-            0u,
-        };
-        id<MTLCommandBuffer> cmd = [impl_->queue commandBuffer];
-        if (!cmd) return set_err(err, "command_buffer", "failed creating command buffer");
-        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-        if (!enc) return set_err(err, "command_encoder", "failed creating compute encoder");
-
-        [enc setComputePipelineState:impl_->pso_swiglu];
-        [enc setBuffer:bufs.gate_up_bf16->impl_->mtl_buf offset:0 atIndex:0];
-        [enc setBuffer:(has_bf16 ? bufs.mid_bf16->impl_->mtl_buf : impl_->dummy_buf) offset:0 atIndex:1];
-        [enc setBuffer:(has_mid_f32 ? bufs.mid_f32->impl_->mtl_buf : impl_->dummy_buf) offset:0 atIndex:2];
-        [enc setBuffer:(has_silu_f32 ? bufs.silu_f32->impl_->mtl_buf : impl_->dummy_buf) offset:0 atIndex:3];
-        [enc setBytes:&params length:sizeof(params) atIndex:4];
-        const NSUInteger tgs = static_cast<NSUInteger>((static_cast<uint64_t>(view.inter) + 255ull) / 256ull);
-        [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc endEncoding];
-        return wait_and_check_cmd(cmd, "swiglu_bf16_view", err);
+bool Dispatcher::Impl::check_weighted_sum(const WeightedSumView &view,
+                                          const WeightedSumBuffers &bufs,
+                                          ComputeError &err) const {
+    if (!validate_weighted_sum_view(view, err)) {
+        return false;
     }
+    if (!check_buf_matches(bufs.inputs_bf16, view.inputs_bf16, "inputs_bf16", err)) {
+        return false;
+    }
+    if ((view.output_flags & kOutputBf16) != 0 && !check_buf_matches(bufs.sum_bf16, view.sum_bf16, "sum_bf16", err)) {
+        return false;
+    }
+    if ((view.output_flags & kOutputF32) != 0 && !check_buf_matches(bufs.sum_f32, view.sum_f32, "sum_f32", err)) {
+        return false;
+    }
+    if ((view.output_flags & kOutputTerms) != 0 &&
+        !check_buf_matches(bufs.terms_bf16, view.terms_bf16, "terms_bf16", err)) {
+        return false;
+    }
+    return true;
+}
+
+void Dispatcher::Impl::encode_weighted_sum(id<MTLComputeCommandEncoder> enc,
+                                           const WeightedSumView &view,
+                                           const WeightedSumBuffers &bufs) const {
+    const bool has_bf16 = (view.output_flags & kOutputBf16) != 0;
+    const bool has_f32 = (view.output_flags & kOutputF32) != 0;
+    const bool has_terms = (view.output_flags & kOutputTerms) != 0;
+    const uint64_t dim_u = static_cast<uint64_t>(view.dim);
+    WeightedSumViewParams params{};
+    params.in_offset_bytes = view.inputs_bf16.offset_bytes;
+    params.in_stride_elems = view.input_stride_elems != 0 ? view.input_stride_elems : dim_u;
+    params.sum_bf16_offset_bytes = has_bf16 ? view.sum_bf16.offset_bytes : 0ull;
+    params.sum_f32_offset_bytes = has_f32 ? view.sum_f32.offset_bytes : 0ull;
+    params.terms_offset_bytes = has_terms ? view.terms_bf16.offset_bytes : 0ull;
+    params.terms_stride_elems = view.terms_stride_elems != 0 ? view.terms_stride_elems : dim_u;
+    params.dim = static_cast<uint32_t>(view.dim);
+    params.count = view.count;
+    params.output_flags = view.output_flags;
+    for (uint32_t t = 0; t < view.count; ++t) params.weights[t] = view.weights[t];
+
+    [enc setComputePipelineState:pso_weighted_sum];
+    [enc setBuffer:bufs.inputs_bf16->impl_->mtl_buf offset:0 atIndex:0];
+    [enc setBuffer:(has_bf16 ? bufs.sum_bf16->impl_->mtl_buf : dummy_buf) offset:0 atIndex:1];
+    [enc setBuffer:(has_f32 ? bufs.sum_f32->impl_->mtl_buf : dummy_buf) offset:0 atIndex:2];
+    [enc setBuffer:(has_terms ? bufs.terms_bf16->impl_->mtl_buf : dummy_buf) offset:0 atIndex:3];
+    [enc setBytes:&params length:sizeof(params) atIndex:4];
+    const NSUInteger tgs = static_cast<NSUInteger>((dim_u + 255ull) / 256ull);
+    [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+CommandBatch::Impl *Dispatcher::Impl::open_batch(CommandBatch &batch, ComputeError &err) const {
+    err = ComputeError{};
+    CommandBatch::Impl *b = batch.impl_.get();
+    if (!b) {
+        set_err(err, "batch", "batch was not opened with begin_batch");
+        return nullptr;
+    }
+    if (b->ledger != ledger) {
+        set_err(err, "batch", "batch belongs to another Dispatcher");
+        return nullptr;
+    }
+    switch (b->state) {
+        case CommandBatch::Impl::State::kEncoding:
+            return b;
+        case CommandBatch::Impl::State::kFailed:
+            set_err(err, "batch", "an earlier encode of this batch failed; begin a new batch");
+            return nullptr;
+        case CommandBatch::Impl::State::kInFlight:
+        case CommandBatch::Impl::State::kDone:
+            set_err(err, "batch", "batch was already committed");
+            return nullptr;
+    }
+    return nullptr;
+}
+
+bool Dispatcher::begin_batch(CommandBatch &batch, ComputeError &err) const {
+    err = ComputeError{};
+    if (batch.in_flight()) {
+        return set_err(err, "batch", "batch is in flight; wait for it before reusing it");
+    }
+    @autoreleasepool {
+        auto b = std::make_unique<CommandBatch::Impl>();
+        b->cmd = [impl_->queue commandBuffer];
+        if (!b->cmd) return set_err(err, "command_buffer", "failed creating command buffer");
+        b->enc = [b->cmd computeCommandEncoder];
+        if (!b->enc) return set_err(err, "command_encoder", "failed creating compute encoder");
+        b->ledger = impl_->ledger;
+        b->submission = impl_->next_submission++;
+        batch.impl_ = std::move(b);
+        return true;
+    }
+}
+
+bool Dispatcher::encode_gemv(CommandBatch &batch,
+                             const ProjectionView &view,
+                             const ProjectionBuffers &bufs,
+                             const F11GemvVariant &f11_variant,
+                             ComputeError &err) const {
+    CommandBatch::Impl *b = impl_->open_batch(batch, err);
+    if (!b) return false;
+    if (!impl_->check_gemv(view, bufs, f11_variant, nullptr, err)) {
+        b->state = CommandBatch::Impl::State::kFailed;
+        return false;
+    }
+    impl_->encode_gemv(b->enc, view, bufs, f11_variant, nullptr);
+    b->uses.push_back({view.weights, false});
+    b->uses.push_back({view.input, false});
+    if (view.layout == WeightLayout::kF11K) b->uses.push_back({view.exceptions, false});
+    if ((view.output_flags & kOutputBf16) != 0) b->uses.push_back({view.output_bf16, true});
+    if ((view.output_flags & kOutputF32) != 0) b->uses.push_back({view.output_f32, true});
+    ++b->dispatches;
+    return true;
+}
+
+bool Dispatcher::encode_swiglu(CommandBatch &batch,
+                               const SwiGluView &view,
+                               const SwiGluBuffers &bufs,
+                               ComputeError &err) const {
+    CommandBatch::Impl *b = impl_->open_batch(batch, err);
+    if (!b) return false;
+    if (!impl_->check_swiglu(view, bufs, err)) {
+        b->state = CommandBatch::Impl::State::kFailed;
+        return false;
+    }
+    impl_->encode_swiglu(b->enc, view, bufs);
+    b->uses.push_back({view.gate_up_bf16, false});
+    if ((view.output_flags & kOutputBf16) != 0) b->uses.push_back({view.mid_bf16, true});
+    if ((view.output_flags & kOutputF32) != 0) b->uses.push_back({view.mid_f32, true});
+    if ((view.output_flags & kOutputAuxF32) != 0) b->uses.push_back({view.silu_f32, true});
+    ++b->dispatches;
+    return true;
+}
+
+bool Dispatcher::encode_weighted_sum(CommandBatch &batch,
+                                     const WeightedSumView &view,
+                                     const WeightedSumBuffers &bufs,
+                                     ComputeError &err) const {
+    CommandBatch::Impl *b = impl_->open_batch(batch, err);
+    if (!b) return false;
+    if (!impl_->check_weighted_sum(view, bufs, err)) {
+        b->state = CommandBatch::Impl::State::kFailed;
+        return false;
+    }
+    impl_->encode_weighted_sum(b->enc, view, bufs);
+    b->uses.push_back({view.inputs_bf16, false});
+    if ((view.output_flags & kOutputBf16) != 0) b->uses.push_back({view.sum_bf16, true});
+    if ((view.output_flags & kOutputF32) != 0) b->uses.push_back({view.sum_f32, true});
+    if ((view.output_flags & kOutputTerms) != 0) b->uses.push_back({view.terms_bf16, true});
+    ++b->dispatches;
+    return true;
+}
+
+bool Dispatcher::commit(CommandBatch &batch, ComputeError &err) const {
+    CommandBatch::Impl *b = impl_->open_batch(batch, err);
+    if (!b) return false;
+    if (b->dispatches == 0) {
+        return set_err(err, "batch", "batch has no dispatch to commit");
+    }
+    if (!b->ledger->admit(b->submission, b->uses, err)) {
+        return false;
+    }
+    [b->enc endEncoding];
+    b->enc = nil;
+    b->state = CommandBatch::Impl::State::kInFlight;
+    b->committed_at = std::chrono::steady_clock::now();
+    [b->cmd commit];
+    return true;
+}
+
+bool Dispatcher::wait(CommandBatch &batch, GemvTiming &timing, ComputeError &err) const {
+    timing = GemvTiming{};
+    err = ComputeError{};
+    CommandBatch::Impl *b = batch.impl_.get();
+    if (!b || b->state != CommandBatch::Impl::State::kInFlight) {
+        return set_err(err, "batch", "batch is not in flight; commit it first");
+    }
+    [b->cmd waitUntilCompleted];
+    const auto done_at = std::chrono::steady_clock::now();
+    b->ledger->release(b->submission);
+    b->state = CommandBatch::Impl::State::kDone;
+    if (b->cmd.status != MTLCommandBufferStatusCompleted || b->cmd.error != nil) {
+        return set_err(err, "command_batch",
+                       b->cmd.error ? b->cmd.error.localizedDescription.UTF8String : "Metal command buffer failed");
+    }
+    timing.dispatches = b->dispatches;
+    timing.wall_seconds = std::chrono::duration<double>(done_at - b->committed_at).count();
+    timing.gpu_seconds = b->cmd.GPUEndTime - b->cmd.GPUStartTime;
+    return true;
+}
+
+bool Dispatcher::run_swiglu(const SwiGluView &view, const SwiGluBuffers &bufs, ComputeError &err) const {
+    CommandBatch batch;
+    GemvTiming timing;
+    return begin_batch(batch, err) && encode_swiglu(batch, view, bufs, err) && commit(batch, err) &&
+           wait(batch, timing, err);
+}
+
+bool Dispatcher::run_weighted_sum(const WeightedSumView &view,
+                                  const WeightedSumBuffers &bufs,
+                                  ComputeError &err) const {
+    CommandBatch batch;
+    GemvTiming timing;
+    return begin_batch(batch, err) && encode_weighted_sum(batch, view, bufs, err) && commit(batch, err) &&
+           wait(batch, timing, err);
 }
 
 bool Dispatcher::run_phase0_f11_decode(const DeviceBuffer &rebased_w,

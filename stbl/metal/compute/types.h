@@ -67,6 +67,8 @@ enum OutputFlags : uint32_t {
     kOutputAuxF32 = 1u << 2,
     // F11 GEMV only: write one word per 4-row SIMD-group saying which exception path ran.
     kOutputPathStats = 1u << 3,
+    // Weighted sum only: write each term as it is added, after its rounding to BF16.
+    kOutputTerms = 1u << 4,
 };
 
 // How an F11 GEMV kernel turns one thread's four packed values of a block into BF16 words.
@@ -172,9 +174,38 @@ struct SwiGluView {
     BufferSlice mid_f32;
     BufferSlice silu_f32;
     uint32_t output_flags = kOutputBf16;
+    // `count` gate/up vectors in one dispatch. Vector i starts gate_up_stride_elems BF16 words
+    // after vector i - 1 and its outputs mid_stride_elems elements after the previous ones, in
+    // each output slice. A stride of 0 packs them back to back (2 * inter and inter).
+    uint32_t count = 1;
+    uint64_t gate_up_stride_elems = 0;
+    uint64_t mid_stride_elems = 0;
 };
 
-// Wall and GPU time of one command buffer holding `dispatches` GEMV dispatches.
+constexpr uint32_t kMaxWeightedSumTerms = 8;
+// FP32 accumulators of the weighted sum: term t is added to accumulator t % kWeightedSumLanes.
+constexpr uint32_t kWeightedSumLanes = 4;
+
+// The routed experts' sum of Qwen4 (stbl/ops/moe_sum_w.cu with BF16 terms). With B rounding to
+// BF16, for every element d:
+//   term[t][d] = B(input[t][d] * B(weights[t]))        t = 0 .. count - 1, in this order
+//   a[t % 4]  += term[t][d]                            four FP32 accumulators, each from +0.0
+//   sum[d]     = B(((a[0] + a[1]) + a[2]) + a[3])
+struct WeightedSumView {
+    int32_t dim = 0;
+    uint32_t count = 0;
+    float weights[kMaxWeightedSumTerms] = {};
+    // Input t starts input_stride_elems BF16 words after input t - 1 (0: dim).
+    BufferSlice inputs_bf16;
+    uint64_t input_stride_elems = 0;
+    BufferSlice sum_bf16;    // kOutputBf16
+    BufferSlice sum_f32;     // kOutputF32: the sum before its rounding
+    BufferSlice terms_bf16;  // kOutputTerms: term t at terms_stride_elems * t (0: dim)
+    uint64_t terms_stride_elems = 0;
+    uint32_t output_flags = kOutputBf16;
+};
+
+// Wall and GPU time of one command buffer holding `dispatches` dispatches.
 struct GemvTiming {
     uint32_t dispatches = 0;
     double gpu_seconds = 0.0;   // GPUEndTime - GPUStartTime of the command buffer

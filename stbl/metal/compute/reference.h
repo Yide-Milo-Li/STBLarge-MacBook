@@ -54,6 +54,20 @@ void swiglu_bf16_ref(const uint16_t *gate_up_bf16,
 
 double silu_fp64(uint16_t g_bits);
 
+// Weighted sum reference, the arithmetic of WeightedSumView (types.h): per element, term t is
+// bf16(input[t] * bf16(weights[t])), added to FP32 accumulator t % 4 in order of t, each
+// accumulator starting at +0.0; the sum is ((a0 + a1) + a2) + a3, rounded once to BF16.
+// Input t and term t start input_stride_elems and terms_stride_elems after their predecessors.
+void weighted_sum_bf16_ref(const uint16_t *inputs_bf16,
+                           size_t input_stride_elems,
+                           uint32_t count,
+                           int32_t dim,
+                           const float *weights,
+                           uint16_t *sum_bf16,
+                           float *sum_f32_opt,
+                           uint16_t *terms_bf16_opt,
+                           size_t terms_stride_elems);
+
 std::vector<uint16_t> make_dense_bf16_vec(size_t n, uint64_t seed, float scale = 1.0f);
 
 }  // namespace stbl::metal::compute

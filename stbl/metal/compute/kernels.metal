@@ -54,10 +54,26 @@ struct SwiGluViewParams {
     ulong mid_bf16_offset_bytes;
     ulong mid_f32_offset_bytes;
     ulong silu_f32_offset_bytes;
+    ulong gu_stride_elems;   // BF16 words from one gate/up vector to the next
+    ulong mid_stride_elems;  // elements from one vector's outputs to the next, in every output
     uint inter;
     uint output_flags;
-    uint reserved0;
-    uint reserved1;
+    uint count;  // gate/up vectors in the dispatch
+    uint reserved;
+};
+
+struct WeightedSumViewParams {
+    ulong in_offset_bytes;
+    ulong in_stride_elems;
+    ulong sum_bf16_offset_bytes;
+    ulong sum_f32_offset_bytes;
+    ulong terms_offset_bytes;
+    ulong terms_stride_elems;
+    uint dim;
+    uint count;         // terms, at most 8
+    uint output_flags;  // 1: BF16 sum, 2: FP32 sum before rounding, 16: each rounded term
+    uint reserved;
+    float weights[8];
 };
 
 inline float bf16_to_f32(ushort b) {
@@ -502,18 +518,22 @@ STBL_F11_GEMV_KERNEL(gemv_f11_k_dec4w_s128_view, 128u, 512, STBL_F11_DECODE_DEC4
 STBL_F11_GEMV_KERNEL(gemv_f11_k_dec4w_s256_view, 256u, 1024, STBL_F11_DECODE_DEC4_WORDS)
 
 // Qwen4 SwiGLU: silu(gate) rounded to BF16, then multiplied by up in FP32 and rounded to BF16.
+// One thread per element of each of p.count gate/up vectors.
 kernel void swiglu_bf16_view(device const uchar* gu_buf [[buffer(0)]],
                              device uchar* mid_bf16_buf [[buffer(1)]],
                              device uchar* mid_f32_buf [[buffer(2)]],
                              device uchar* silu_f32_buf [[buffer(3)]],
                              constant SwiGluViewParams& p [[buffer(4)]],
                              uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.inter) {
+    const uint v = tid / p.inter;
+    if (v >= p.count) {
         return;
     }
-    device const ushort* gu = (device const ushort*)(gu_buf + p.gu_offset_bytes);
-    const float g = bf16_to_f32(gu[tid]);
-    const float u = bf16_to_f32(gu[ulong(p.inter) + ulong(tid)]);
+    const uint i = tid - v * p.inter;
+    device const ushort* gu = (device const ushort*)(gu_buf + p.gu_offset_bytes) + ulong(v) * p.gu_stride_elems;
+    const ulong o = ulong(v) * p.mid_stride_elems + ulong(i);
+    const float g = bf16_to_f32(gu[i]);
+    const float u = bf16_to_f32(gu[ulong(p.inter) + ulong(i)]);
     const float silu_raw = precise::divide(g, 1.0f + precise::exp(-g));
     const ushort silu_b = f32_to_bf16_rne(silu_raw);
     const float prod_raw = bf16_to_f32(silu_b) * u;
@@ -521,14 +541,55 @@ kernel void swiglu_bf16_view(device const uchar* gu_buf [[buffer(0)]],
 
     if ((p.output_flags & 4u) != 0u) {
         device float* silu_f32 = (device float*)(silu_f32_buf + p.silu_f32_offset_bytes);
-        silu_f32[tid] = silu_raw;
+        silu_f32[o] = silu_raw;
     }
     if ((p.output_flags & 2u) != 0u) {
         device float* mid_f32 = (device float*)(mid_f32_buf + p.mid_f32_offset_bytes);
-        mid_f32[tid] = prod_raw;
+        mid_f32[o] = prod_raw;
     }
     if ((p.output_flags & 1u) != 0u) {
         device ushort* mid_bf16 = (device ushort*)(mid_bf16_buf + p.mid_bf16_offset_bytes);
-        mid_bf16[tid] = mid_b;
+        mid_bf16[o] = mid_b;
+    }
+}
+
+// The routed experts' weighted sum (stbl/ops/moe_sum_w.cu with BF16 terms), one thread per
+// element. Term t is bf16(input t * bf16(weight t)); terms go to four FP32 accumulators by
+// t % 4 in order of t, each starting at +0.0, and the accumulators are added in order 0 to 3
+// before the one rounding to BF16. Every product passes through a BF16 rounding before it is
+// added, so no multiply can be fused with an add.
+kernel void weighted_sum_bf16_view(device const uchar* in_buf [[buffer(0)]],
+                                   device uchar* sum_bf16_buf [[buffer(1)]],
+                                   device uchar* sum_f32_buf [[buffer(2)]],
+                                   device uchar* terms_buf [[buffer(3)]],
+                                   constant WeightedSumViewParams& p [[buffer(4)]],
+                                   uint tid [[thread_position_in_grid]]) {
+    if (tid >= p.dim) {
+        return;
+    }
+    device const ushort* src = (device const ushort*)(in_buf + p.in_offset_bytes);
+    device ushort* terms = (device ushort*)(terms_buf + p.terms_offset_bytes);
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint t = 0u; t < p.count; ++t) {
+        const float y = bf16_to_f32(src[ulong(t) * p.in_stride_elems + ulong(tid)]);
+        const float w = bf16_to_f32(f32_to_bf16_rne(p.weights[t]));
+        const ushort term_b = f32_to_bf16_rne(y * w);
+        if ((p.output_flags & 16u) != 0u) {
+            terms[ulong(t) * p.terms_stride_elems + ulong(tid)] = term_b;
+        }
+        acc[t & 3u] = acc[t & 3u] + bf16_to_f32(term_b);
+    }
+    float v = acc[0];
+    v = v + acc[1];
+    v = v + acc[2];
+    v = v + acc[3];
+
+    if ((p.output_flags & 2u) != 0u) {
+        device float* sum_f32 = (device float*)(sum_f32_buf + p.sum_f32_offset_bytes);
+        sum_f32[tid] = v;
+    }
+    if ((p.output_flags & 1u) != 0u) {
+        device ushort* sum_bf16 = (device ushort*)(sum_bf16_buf + p.sum_bf16_offset_bytes);
+        sum_bf16[tid] = f32_to_bf16_rne(v);
     }
 }

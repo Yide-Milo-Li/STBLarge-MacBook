@@ -64,6 +64,40 @@ struct PathStatsTarget {
     BufferSlice slice;
 };
 
+struct WeightedSumBuffers {
+    const DeviceBuffer *inputs_bf16 = nullptr;
+    const DeviceBuffer *sum_bf16 = nullptr;
+    const DeviceBuffer *sum_f32 = nullptr;
+    const DeviceBuffer *terms_bf16 = nullptr;
+};
+
+// One command buffer that the caller owns: Dispatcher::begin_batch opens it, the encode_* calls
+// add dispatches that run in the order they were encoded, commit() submits it without waiting
+// and wait() blocks until it has completed. Between commit() and wait() the submission is in
+// flight: every DeviceBuffer it uses must stay alive, and nothing else may write a range it
+// reads or read or write a range it writes. commit() enforces the second rule against other
+// submissions in flight; host code touching those bytes is the caller's to avoid.
+// A batch must not outlive its Dispatcher. Destroying a committed batch waits for it.
+class CommandBatch {
+public:
+    CommandBatch();
+    ~CommandBatch();
+
+    CommandBatch(CommandBatch &&other) noexcept;
+    CommandBatch &operator=(CommandBatch &&other) noexcept;
+
+    CommandBatch(const CommandBatch &) = delete;
+    CommandBatch &operator=(const CommandBatch &) = delete;
+
+    uint32_t dispatches() const;
+    bool in_flight() const;
+
+private:
+    friend class Dispatcher;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 class Dispatcher {
 public:
     ~Dispatcher();
@@ -119,6 +153,29 @@ public:
                          GemvTiming &timing,
                          ComputeError &err) const;
     bool run_swiglu(const SwiGluView &view, const SwiGluBuffers &bufs, ComputeError &err) const;
+    bool run_weighted_sum(const WeightedSumView &view, const WeightedSumBuffers &bufs, ComputeError &err) const;
+
+    // Caller-owned submissions (see CommandBatch). An encode_* call validates its view exactly
+    // as the matching run_* call does and adds one dispatch; when it fails, the batch refuses
+    // every later call, so a chain is never submitted with a link missing. A dispatch may read
+    // what an earlier dispatch of the same batch wrote.
+    bool begin_batch(CommandBatch &batch, ComputeError &err) const;
+    bool encode_gemv(CommandBatch &batch,
+                     const ProjectionView &view,
+                     const ProjectionBuffers &bufs,
+                     const F11GemvVariant &f11_variant,
+                     ComputeError &err) const;
+    bool encode_swiglu(CommandBatch &batch, const SwiGluView &view, const SwiGluBuffers &bufs, ComputeError &err) const;
+    bool encode_weighted_sum(CommandBatch &batch,
+                             const WeightedSumView &view,
+                             const WeightedSumBuffers &bufs,
+                             ComputeError &err) const;
+    // Submits the batch and returns at once. Fails with field "in_flight", leaving the batch
+    // open for another commit, when it would write a range a submission in flight uses or read
+    // one it writes.
+    bool commit(CommandBatch &batch, ComputeError &err) const;
+    // Blocks until the committed batch has completed. Wall time runs from commit().
+    bool wait(CommandBatch &batch, GemvTiming &timing, ComputeError &err) const;
 
     // Unchanged Phase 0 kernel controls.
     bool run_phase0_f11_decode(const DeviceBuffer &rebased_w,

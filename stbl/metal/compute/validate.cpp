@@ -280,16 +280,39 @@ bool validate_swiglu_view(const SwiGluView &view, ComputeError &err) {
     if (view.inter <= 0) {
         return set_err(err, "inter", "SwiGLU inter dimension must be positive");
     }
+    if (view.count == 0) {
+        return set_err(err, "count", "SwiGLU needs at least one gate/up vector");
+    }
     if (view.output_flags == 0 || (view.output_flags & ~(kOutputBf16 | kOutputF32 | kOutputAuxF32)) != 0) {
         return set_err(err, "output_flags", "unsupported output_flags in SwiGluView");
     }
     const uint64_t inter_u = static_cast<uint64_t>(view.inter);
+    const uint64_t count_u = static_cast<uint64_t>(view.count);
+    uint64_t threads = 0;
+    if (!checked_mul_u64(inter_u, count_u, threads) || threads > UINT32_MAX) {
+        return set_err(err, "count", "SwiGLU grid inter * count exceeds uint32 limit");
+    }
+    const uint64_t gu_stride = view.gate_up_stride_elems != 0 ? view.gate_up_stride_elems : inter_u * 2ull;
+    const uint64_t mid_stride = view.mid_stride_elems != 0 ? view.mid_stride_elems : inter_u;
+    if (gu_stride < inter_u * 2ull) {
+        return set_err(err, "gate_up_stride", "gate_up_stride_elems must be >= 2 * inter");
+    }
+    if (mid_stride < inter_u) {
+        return set_err(err, "mid_stride", "mid_stride_elems must be >= inter");
+    }
+    // Elements from the first vector's start to the last vector's end.
+    uint64_t gu_elems = 0;
+    uint64_t mid_elems = 0;
     uint64_t gu_bytes = 0;
     uint64_t mid16_bytes = 0;
     uint64_t f32_bytes = 0;
-    if (!checked_mul_u64(inter_u, 4ull, gu_bytes) ||
-        !checked_mul_u64(inter_u, 2ull, mid16_bytes) ||
-        !checked_mul_u64(inter_u, 4ull, f32_bytes)) {
+    if (!checked_mul_u64(count_u - 1ull, gu_stride, gu_elems) ||
+        !checked_add_u64(gu_elems, inter_u * 2ull, gu_elems) ||
+        !checked_mul_u64(count_u - 1ull, mid_stride, mid_elems) ||
+        !checked_add_u64(mid_elems, inter_u, mid_elems) ||
+        !checked_mul_u64(gu_elems, 2ull, gu_bytes) ||
+        !checked_mul_u64(mid_elems, 2ull, mid16_bytes) ||
+        !checked_mul_u64(mid_elems, 4ull, f32_bytes)) {
         return set_err(err, "inter", "SwiGLU buffer sizes overflow uint64");
     }
     if (!validate_buffer_slice(view.gate_up_bf16, gu_bytes, 2ull, "gate_up_bf16", err)) {
@@ -323,6 +346,98 @@ bool validate_swiglu_view(const SwiGluView &view, ComputeError &err) {
         return set_err(err, "overlap", "mid_f32 overlaps silu_f32");
     }
     return true;
+}
+
+bool validate_weighted_sum_view(const WeightedSumView &view, ComputeError &err) {
+    err = ComputeError{};
+    if (view.dim <= 0) {
+        return set_err(err, "dim", "weighted sum dimension must be positive");
+    }
+    if (view.count == 0 || view.count > kMaxWeightedSumTerms) {
+        return set_err(err, "count",
+                       "weighted sum takes 1 to " + std::to_string(kMaxWeightedSumTerms) + " terms, got " +
+                           std::to_string(view.count));
+    }
+    const uint32_t known = kOutputBf16 | kOutputF32 | kOutputTerms;
+    if ((view.output_flags & (kOutputBf16 | kOutputF32)) == 0 || (view.output_flags & ~known) != 0) {
+        return set_err(err, "output_flags",
+                       "weighted sum needs kOutputBf16 and/or kOutputF32, optionally with kOutputTerms");
+    }
+    for (uint32_t t = 0; t < view.count; ++t) {
+        uint32_t bits = 0;
+        memcpy(&bits, &view.weights[t], sizeof(bits));
+        if ((bits & 0x7f800000u) == 0x7f800000u) {
+            return set_err(err, "weights", "weight " + std::to_string(t) + " is not finite");
+        }
+    }
+    const uint64_t dim_u = static_cast<uint64_t>(view.dim);
+    const uint64_t count_u = static_cast<uint64_t>(view.count);
+    const uint64_t in_stride = view.input_stride_elems != 0 ? view.input_stride_elems : dim_u;
+    const uint64_t terms_stride = view.terms_stride_elems != 0 ? view.terms_stride_elems : dim_u;
+    if (in_stride < dim_u) {
+        return set_err(err, "input_stride", "input_stride_elems must be >= dim");
+    }
+    if (terms_stride < dim_u) {
+        return set_err(err, "terms_stride", "terms_stride_elems must be >= dim");
+    }
+    uint64_t in_bytes = 0;
+    uint64_t terms_bytes = 0;
+    if (!checked_mul_u64(count_u - 1ull, in_stride, in_bytes) || !checked_add_u64(in_bytes, dim_u, in_bytes) ||
+        !checked_mul_u64(in_bytes, 2ull, in_bytes) ||
+        !checked_mul_u64(count_u - 1ull, terms_stride, terms_bytes) ||
+        !checked_add_u64(terms_bytes, dim_u, terms_bytes) || !checked_mul_u64(terms_bytes, 2ull, terms_bytes)) {
+        return set_err(err, "dim", "weighted sum buffer sizes overflow uint64");
+    }
+    if (!validate_buffer_slice(view.inputs_bf16, in_bytes, 2ull, "inputs_bf16", err)) {
+        return false;
+    }
+    const bool has_bf16 = (view.output_flags & kOutputBf16) != 0;
+    const bool has_f32 = (view.output_flags & kOutputF32) != 0;
+    const bool has_terms = (view.output_flags & kOutputTerms) != 0;
+    if (has_bf16 && !validate_buffer_slice(view.sum_bf16, dim_u * 2ull, 2ull, "sum_bf16", err)) return false;
+    if (has_f32 && !validate_buffer_slice(view.sum_f32, dim_u * 4ull, 4ull, "sum_f32", err)) return false;
+    if (has_terms && !validate_buffer_slice(view.terms_bf16, terms_bytes, 2ull, "terms_bf16", err)) return false;
+
+    if ((has_bf16 && slices_overlap(view.sum_bf16, view.inputs_bf16)) ||
+        (has_f32 && slices_overlap(view.sum_f32, view.inputs_bf16)) ||
+        (has_terms && slices_overlap(view.terms_bf16, view.inputs_bf16))) {
+        return set_err(err, "overlap", "a weighted sum output overlaps inputs_bf16");
+    }
+    if ((has_bf16 && has_f32 && slices_overlap(view.sum_bf16, view.sum_f32)) ||
+        (has_bf16 && has_terms && slices_overlap(view.sum_bf16, view.terms_bf16)) ||
+        (has_f32 && has_terms && slices_overlap(view.sum_f32, view.terms_bf16))) {
+        return set_err(err, "overlap", "weighted sum outputs overlap each other");
+    }
+    return true;
+}
+
+bool InFlightLedger::admit(uint64_t submission, const std::vector<SliceUse> &uses, ComputeError &err) {
+    err = ComputeError{};
+    for (const Entry &other : entries_) {
+        if (other.submission == submission) {
+            return set_err(err, "in_flight", "submission " + std::to_string(submission) + " is already in flight");
+        }
+        for (const SliceUse &mine : uses) {
+            for (const SliceUse &theirs : other.uses) {
+                if ((mine.write || theirs.write) && slices_overlap(mine.slice, theirs.slice)) {
+                    return set_err(err, "in_flight",
+                                   std::string(mine.write ? "written" : "read") + " range [" +
+                                       std::to_string(mine.slice.offset_bytes) + ", +" +
+                                       std::to_string(mine.slice.length_bytes) + ") is " +
+                                       (theirs.write ? "written" : "read") + " by submission " +
+                                       std::to_string(other.submission) + ", which has not completed");
+                }
+            }
+        }
+    }
+    entries_.push_back(Entry{submission, uses});
+    return true;
+}
+
+void InFlightLedger::release(uint64_t submission) {
+    entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
+                                  [&](const Entry &e) { return e.submission == submission; }),
+                   entries_.end());
 }
 
 bool validate_f11_k_block(const uint8_t *buffer,

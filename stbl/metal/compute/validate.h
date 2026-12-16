@@ -38,6 +38,34 @@ bool validate_decode_view(const DecodeView &view, ComputeError &err);
 
 bool validate_swiglu_view(const SwiGluView &view, ComputeError &err);
 
+bool validate_weighted_sum_view(const WeightedSumView &view, ComputeError &err);
+
+// A buffer range one dispatch reads or writes.
+struct SliceUse {
+    BufferSlice slice;
+    bool write = false;
+};
+
+// The buffer ranges of the submissions that were committed and have not completed. Two
+// submissions in flight run in no defined order, so neither may write a range the other reads
+// or writes; admit() refuses the second one. Reads of the same range (weights, a shared input)
+// are free. Not synchronized: one thread commits and waits.
+class InFlightLedger {
+public:
+    // False with field "in_flight" when `uses` conflicts with an admitted submission. Nothing
+    // is recorded then, so the caller can wait for the other submission and commit again.
+    bool admit(uint64_t submission, const std::vector<SliceUse> &uses, ComputeError &err);
+    void release(uint64_t submission);
+    size_t in_flight() const { return entries_.size(); }
+
+private:
+    struct Entry {
+        uint64_t submission = 0;
+        std::vector<SliceUse> uses;
+    };
+    std::vector<Entry> entries_;
+};
+
 // Checks the packed block at binding.offset_bytes of `buffer` in full: shape, bounds, row
 // records chained over exactly [exception_base, exception_base + exception_length), and the
 // exception codes of every row matching its record. This is the check that keeps a kernel's
