@@ -2993,16 +2993,17 @@ void test_host_comparison_of_exp_stages() {
                   std::string(c.label) + ": largest distance " + std::to_string(dist.silu_max_ulp) + ", " +
                       (differs ? where : std::string("no difference")));
         }
-        // The sigmoid's distance and the SiLU's are kept apart.
-        const float two_off = f32_from_bits(f32_bits(near.sig) + 2u);
+        // The sigmoid's distance and the SiLU's are kept apart: the sigmoid is the further off
+        // here, and comes last.
+        const float three_off = f32_from_bits(f32_bits(near.sig) + 3u);
         fixtures::SublayerReference ref;
-        CHECK(fixtures::moe_sublayer_ref(shape, router, shared, experts, x.data(), nullptr, ref, &two_off),
+        CHECK(fixtures::moe_sublayer_ref(shape, router, shared, experts, x.data(), nullptr, ref, &three_off),
               "host_compare_sig_and_silu", "reference failed");
-        const fixtures::SublayerImage run = device_run(ref, two_off);
+        const fixtures::SublayerImage run = device_run(ref, three_off);
         ExpStageDistance dist;
         std::string where;
-        CHECK(!first_image_difference(reference_image(run, ref), moved(moved(run, 5, -3), 9, 1), {}, {}, where, &dist) &&
-                  dist.sig_ulp == 2u && dist.silu_max_ulp == 3u,
+        CHECK(!first_image_difference(reference_image(run, ref), moved(moved(run, 5, -2), 9, 1), {}, {}, where, &dist) &&
+                  dist.sig_ulp == 3u && dist.silu_max_ulp == 2u,
               "host_compare_sig_and_silu",
               "sigmoid " + std::to_string(dist.sig_ulp) + " and SiLU " + std::to_string(dist.silu_max_ulp) + " ULP: " + where);
     }
