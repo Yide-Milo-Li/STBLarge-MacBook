@@ -117,7 +117,7 @@ lists one entry per run. The counts cover the tokens after the warm-up:
 | `demand_misses` | Read on the critical path. |
 | `stalled_layers` | (Token, layer) pairs with at least one demand miss. Each one waits on a read. |
 | `prefetch_reads`, `wasted_prefetches` | Reads issued for a layer, and those the layer did not route. |
-| `hit_rate` | `hits / accesses`. This is the Phase 0 roofline's cache hit rate, whose SSD reads per token are (1 − rate) × 320 slots. |
+| `hit_rate` | `hits / accesses`. With no prefetch this is the Phase 0 roofline's cache hit rate, whose SSD reads per token are (1 − rate) × 320 slots. A prefetch mode also reads its wasted guesses, so its SSD reads per token are (1 − rate) × 320 slots plus the wasted ones. |
 | `covered_rate` | `(hits + prefetch_hits) / accesses`. These accesses did not wait on a read. |
 | `ssd_bytes_per_token` | Demand and prefetch reads × 4,374,528 bytes per slot, per token. |
 | `demand_bytes_per_token`, `wasted_bytes_per_token` | The parts on the critical path and wasted. |
@@ -130,8 +130,11 @@ The plan chooses the policy and the default prefetch mode from real traces, and
 those need a CUDA capture of the pinned checkpoint
 ([route-trace.md](route-trace.md#capturing-a-real-trace-on-a-cuda-host)).
 Synthetic traces test the mechanics only. The first tok/s estimate based on real
-routes also needs P2.7's measured stage costs. It fills the
-[Phase 0 hit-rate table](phase0-m5pro-baseline.md) with `hit_rate`, and uses
+routes also needs P2.7's measured stage costs. It places each run in the
+[Phase 0 hit-rate table](phase0-m5pro-baseline.md) by its SSD reads per token,
+`ssd_bytes_per_token`: the row at 1 − (`demand_misses` + `prefetch_reads`) /
+`accesses`. That equals `hit_rate` only with no prefetch; with one, `hit_rate`
+leaves out the wasted reads and would understate the I/O. The estimate uses
 `demand_bytes_per_token` and `stalled_layers` for the reads that do not overlap
 compute.
 
