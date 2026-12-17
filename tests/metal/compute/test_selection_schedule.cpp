@@ -3,6 +3,7 @@
 // No arguments exercises a deterministic fixture. The checkpoint mode repeats
 // the checks with the actual router and source weights, still without Metal.
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <memory>
 #include <string>
@@ -225,6 +226,160 @@ std::string test_timing() {
     std::vector<std::string> controls, candidates;
     REQUIRE(stbl::metal::compute::selection::detail::collect_faults(doc, issues, blocked, controls, candidates));
     REQUIRE(!blocked && controls.empty() && candidates == std::vector<std::string>({"G", "D"}));
+    return "";
+}
+
+// One case per condition that pool qualification relies on and the tests
+// above leave untouched.
+std::string test_pool_guards() {
+    // The forced generator advances its seed by one per word. Seeds closer
+    // than a matrix would give two matrices shifted copies of one stream.
+    std::vector<uint64_t> seeds;
+    for (unsigned i = 0; i < kSelectionSlots; ++i)
+        for (unsigned p = 0; p < 2; ++p) seeds.push_back(matrix_seed(i, p));
+    std::sort(seeds.begin(), seeds.end());
+    for (size_t i = 0; i < seeds.size(); ++i)
+        REQUIRE(seeds[(i + 1) % seeds.size()] - seeds[i] >= uint64_t(kGateUpRows) * kGateUpK);
+
+    // Captured outlier counts. The first 128 words cannot tell 0.015 from 0.02.
+    uint16_t words[64 * 256];
+    const auto outliers = [&](PoolKind kind) {
+        generate_matrix(kind, 1, 64, 256, words);
+        return std::count_if(std::begin(words), std::end(words), [](uint16_t w) {
+            const unsigned exponent = (w >> 7) & 0xff;
+            return exponent < 118 || exponent > 124;
+        });
+    };
+    REQUIRE(outliers(PoolKind::Phase0) == 259 && outliers(PoolKind::High) == 1667);
+
+    const int rows = 32, k = kDownK;
+    std::vector<uint16_t> src(rows * k);
+    generate_matrix(PoolKind::Forced, matrix_seed(0, 1), rows, k, src.data());
+    std::vector<uint8_t> block(f11::expert_block_bytes(rows, k)), esc;
+    REQUIRE(f11::encode_k(src.data(), rows, k, block.data(), esc, 0));
+    auto *records = block.data() + f11::dense_bytes_k(rows, k);
+    std::vector<uint32_t> predicted;
+    ComputeError ce;
+    REQUIRE(f11_k_group_stage_words(records, rows, 0, predicted, ce));
+    REQUIRE(forced_records_ok(records, rows, predicted));
+    auto *count = records + 5 * f11::kRecK + offsetof(f11::RecK, n);
+    *count ^= 1;  // One row trades its 255 exceptions for 254.
+    REQUIRE(!forced_records_ok(records, rows, predicted));
+    *count ^= 1;
+    ++predicted[1];
+    REQUIRE(!forced_records_ok(records, rows, predicted));
+    --predicted[1];
+    // Half a threadgroup cannot hold both a staged and an overflowing pair.
+    REQUIRE(!forced_records_ok(records, 8, {predicted[0], predicted[1]}));
+    auto observed = predicted;
+    for (auto &word : observed) word |= kF11PathDirectBit;
+    PathTotals direct;
+    REQUIRE(!direct.add(predicted, 0, observed.data()).mismatches);
+    REQUIRE(!direct.mixed_threadgroups && direct.max_words == 257);
+
+    const auto pool = [](PoolKind kind) {
+        PoolReport r(kind);
+        r.layers = kMainLayers;
+        r.slots = kSelectionSlots;
+        r.groups = kSelectionGroups;
+        r.bindings = 2 * kSelectionSlots;
+        for (auto &workload : r.runs)
+            for (auto &config : workload) config[0] = config[1] = kSelectionGroups;
+        for (unsigned p = 0; p < 2; ++p) {
+            r.projections[p] = kSelectionSlots;
+            const uint64_t n = kSelectionSlots * (p ? kDownRows : kGateUpRows) / 4;
+            if (kind == PoolKind::Forced)
+                r.paths[p][0] = {n / 2, 0, n / 2, n / 4, 257};
+            else
+                r.paths[p][0] = {n, 0, 0, 0, 200};
+            r.paths[p][1] = {0, n, 0, 0, r.paths[p][0].max_words};
+        }
+        return r;
+    };
+    REQUIRE(check_pool_coverage(pool(PoolKind::High)).empty() && check_pool_coverage(pool(PoolKind::Forced)).empty());
+    using Fault = void (*)(PoolReport &);
+    const Fault faults[] = {
+        [](PoolReport &r) { --r.layers; },
+        [](PoolReport &r) { --r.slots; },
+        [](PoolReport &r) { --r.groups; },
+        [](PoolReport &r) { --r.projections[0]; },
+        [](PoolReport &r) { --r.paths[0][0].staged; },
+        [](PoolReport &r) { ++r.paths[1][0].direct_by_design; },
+        [](PoolReport &r) { --r.paths[0][1].direct_by_design; },
+        [](PoolReport &r) { ++r.paths[1][1].staged; },
+        [](PoolReport &r) { ++r.paths[1][1].overflow_fallback; },
+        // A pool that never overflowed is not the forced one.
+        [](PoolReport &r) { r.kind = PoolKind::Forced; },
+    };
+    for (const auto fault : faults) {
+        auto r = pool(PoolKind::High);
+        fault(r);
+        REQUIRE(!check_pool_coverage(r).empty());
+    }
+    auto forced = pool(PoolKind::Forced);
+    ++forced.paths[0][0].staged;
+    --forced.paths[0][0].overflow_fallback;
+    REQUIRE(!check_pool_coverage(forced).empty());
+    forced = pool(PoolKind::Forced);
+    forced.paths[1][0].max_words = forced.paths[1][1].max_words = 256;
+    REQUIRE(!check_pool_coverage(forced).empty());
+
+    SelectionGroup g;
+    PoolReport report(PoolKind::Real);
+    fixtures::SublayerImage control;
+    REQUIRE(qwen::moe_sublayer_layout(control.shape, kFullTrace, control.layout, ce));
+    control.scratch.resize(control.layout.total_bytes);
+    control.out.resize(kGateUpK);
+    const auto &l = control.layout;
+    const auto &routed = l.routed_layout;
+    // A BF16 infinity, a sigmoid above one and a nonfinite value of the shared
+    // expert. Only a routed gate/up or down stage names a projection.
+    const struct {
+        uint64_t offset;
+        uint32_t bits;
+        unsigned bytes;
+        const char *stage;
+        int rank;
+    } invalid[] = {
+        {l.routed + routed.mid_bf16 + 2 * routed.mid_bf16_stride + 10, 0x7f80, 2, "routed_mid_bf16", 2},
+        {l.sig_f32, 0x3f800001, 4, "sig_f32", -1},
+        {l.shared_down_f32 + 12, 0x7f800000, 4, "shared_down_f32", -1},
+    };
+    for (const auto &bad : invalid) {
+        memcpy(control.scratch.data() + bad.offset, &bad.bits, bad.bytes);
+        report.at(g, "complete_sublayer");
+        REQUIRE(!validate_control(g, control, report).empty());
+        REQUIRE(report.difference.stage == bad.stage && report.invalid_control && report.rank == bad.rank &&
+                report.projection == -1);
+        memset(control.scratch.data() + bad.offset, 0, bad.bytes);
+    }
+    control.out[9] = 0x7fc0;
+    REQUIRE(!validate_control(g, control, report).empty() && report.difference.stage == "out");
+    control.out[9] = 0;
+    REQUIRE(validate_control(g, control, report).empty());
+
+    // An untraced image tiles its scratch and holds no nonfinite word, but it
+    // has none of the FP32 stages the projections are checked against.
+    fixtures::SublayerImage plain;
+    REQUIRE(qwen::moe_sublayer_layout(plain.shape, 0, plain.layout, ce));
+    plain.scratch.resize(plain.layout.total_bytes);
+    plain.out.resize(kGateUpK);
+    REQUIRE(!validate_control(g, plain, report).empty());
+    fixtures::ImageDifference layout;
+    REQUIRE(fixtures::first_image_difference(control, plain, {}, {}, layout) && !layout.located);
+    REQUIRE(!layout.text.empty() && report.mismatch(g, layout) == "comparison failed at layout: " + layout.text);
+
+    MemorySample start;
+    start.pressure = 1;
+    start.recommended_bytes = 8;
+    auto now = start;
+    ++now.swapins;
+    REQUIRE(memory_pressure(start, now));
+    now = start;
+    now.device_bytes = 8;
+    REQUIRE(!memory_pressure(start, now));
+    now.device_bytes = 9;
+    REQUIRE(memory_pressure(start, now));
     return "";
 }
 
@@ -536,6 +691,7 @@ int main(int argc, char **argv) {
         err = test_pool_inputs();
         if (err.empty()) err = test_preflight_failures();
         if (err.empty()) err = test_timing();
+        if (err.empty()) err = test_pool_guards();
         if (err.empty()) err = fixture(groups);
         if (err.empty()) err = check_both_orders(groups, manifest);
         if (err.empty()) err = test_faults(groups);
