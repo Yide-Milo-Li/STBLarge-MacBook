@@ -308,6 +308,15 @@ bool copy_layer_residents(const LayerResidents &res,
         res.shared_down.size() != n.proj_words() || res.gate_row.size() != n.gate_row_words()) {
         return set_err(err, "residents", "the staged matrices do not have the sizes of the shape");
     }
+    // Rows 1 to kSharedGateRows - 1 of the gate are padding, +0.0 in every word as
+    // assemble_layer_residents makes them. Any other word, -0.0 included, means the gate is not
+    // one the stage made, and nothing is copied.
+    for (size_t i = n.hidden; i < res.gate_row.size(); ++i) {
+        if (res.gate_row[i] != 0x0000u) {
+            return set_err(err, "gate_row_padding",
+                           "a pad row of the shared expert's gate is not +0.0 at word " + std::to_string(i));
+        }
+    }
     LayerResidentOffsets at;
     if (!layer_resident_offsets(shape, at, err)) {
         return false;

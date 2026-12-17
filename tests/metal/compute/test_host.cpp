@@ -1,15 +1,20 @@
 #pragma STDC FP_CONTRACT OFF
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <type_traits>
 #include <vector>
 
+#include "core/crc32c.h"
 #include "core/f11_format.h"
 #include "metal/compute/reference.h"
 #include "metal/compute/types.h"
@@ -4142,6 +4147,22 @@ void test_resident_stage_and_fixture() {
                   (std::string("stage_copy_short_") + region.name).c_str(),
                   copied_short ? std::string("a short matrix was copied") : err.format() + (untouched ? "" : ", and written"));
         }
+        // The gate's three pad rows are +0.0 words and nothing else: one other word, -0.0
+        // included, at the first, an inner and the last word of the padding is refused.
+        for (const size_t pad_word : {h, 2 * h + h / 3, 4 * h - 1}) {
+            for (const uint16_t word : {uint16_t{0x8000u}, uint16_t{0x0001u}, uint16_t{0x3f80u}}) {
+                LayerResidents padded = res;
+                padded.gate_row[pad_word] = word;
+                std::vector<uint8_t> sink(at.total_bytes, 0xA5);
+                const bool copied_pad = copy_layer_residents(padded, shape, sink.data(), at.total_bytes, err);
+                const bool untouched = std::all_of(sink.begin(), sink.end(), [](uint8_t b) { return b == 0xA5; });
+                CHECK(!copied_pad && err.field == "gate_row_padding" && untouched &&
+                          err.message.find("at word " + std::to_string(pad_word)) != std::string::npos,
+                      "stage_copy_reject_gate_padding",
+                      copied_pad ? std::string("a nonzero pad row was copied")
+                                 : err.format() + (untouched ? "" : ", and written"));
+            }
+        }
     }
 
     // Where a layer's staged matrices sit in a device buffer. Nothing is described unless the
@@ -4510,6 +4531,266 @@ void test_resident_stage_and_fixture() {
             if (found) expect_replay("replay_other_experts", others, ref3, want_down);
         }
     }
+}
+
+// A directory under /tmp for a synthetic store. What it holds is removed with it.
+class ScratchDir {
+public:
+    ScratchDir() {
+        char tmpl[] = "/tmp/stbl_stage_XXXXXX";
+        if (const char *p = mkdtemp(tmpl)) path_ = p;
+    }
+    ~ScratchDir() {
+        for (auto it = made_.rbegin(); it != made_.rend(); ++it) std::remove(it->c_str());
+        if (!path_.empty()) rmdir(path_.c_str());
+    }
+    ScratchDir(const ScratchDir &) = delete;
+    ScratchDir &operator=(const ScratchDir &) = delete;
+
+    bool ok() const { return !path_.empty(); }
+    std::string at(const std::string &rel) const { return path_ + "/" + rel; }
+    bool dir(const std::string &rel) {
+        if (mkdir(at(rel).c_str(), 0755) != 0) return false;
+        made_.push_back(at(rel));
+        return true;
+    }
+    bool file(const std::string &rel, const void *data, size_t n) {
+        FILE *f = fopen(at(rel).c_str(), "wb");
+        if (!f) return false;
+        made_.push_back(at(rel));
+        const bool written = n == 0 || fwrite(data, 1, n, f) == n;
+        return fclose(f) == 0 && written;
+    }
+
+private:
+    std::string path_;
+    std::vector<std::string> made_;
+};
+
+std::string hex8(uint32_t v) {
+    char buf[16];
+    snprintf(buf, sizeof buf, "%08x", v);
+    return buf;
+}
+
+// load_layer_residents on a store written here: a checkpoint of one shard and a resident store
+// that converts some of its tensors. Layer 0 loads; each other layer holds one fault the load
+// must refuse with its own field, before anything is staged.
+void test_resident_store_loading() {
+    using namespace stbl::models::qwen4_moe::metal;
+    MoeSublayerShape shape;
+    shape.routed.hidden = 512;
+    shape.routed.inter = 512;
+    shape.shared_inter = 1024;  // the down projection is [512, 1024], the scope's skipped shape
+    const int32_t hidden = 512, inter = 1024;
+    const size_t h = 512, n = 1024;
+
+    ScratchDir tmp;
+    if (!tmp.ok() || !tmp.dir("ckpt") || !tmp.dir("ckpt.f11res")) {
+        fail("store_load_scratch", "could not make the store's directories under /tmp");
+        return;
+    }
+    const auto router = fixtures::make_router(hidden, 256, {}, fixtures::kUnloadedBoost, 901ull);
+    const fixtures::SharedExpertWeights shared = fixtures::make_shared_expert(hidden, inter, -3.0f, 902ull);
+    const std::vector<uint16_t> half_router(router.begin(), router.begin() + static_cast<ptrdiff_t>(128 * h));
+    const std::vector<uint16_t> wide_gate_row(2 * h, 0x3c00u);
+    const std::vector<uint16_t> square(shared.gate.begin(), shared.gate.begin() + static_cast<ptrdiff_t>(h * h));
+    // The block of layer 6's gate projection holds these words, one off its checkpoint tensor's.
+    const size_t odd_word = 1000;
+    std::vector<uint16_t> one_off = shared.gate;
+    one_off[odd_word] ^= 0x0001u;
+
+    // Each tensor of the checkpoint, and how the resident store holds it.
+    enum class Kept { kSource, kMat, kSkip, kMatBadCrc, kMatOtherWords };
+    struct Tensor {
+        std::string name;
+        int32_t rows, k;
+        const std::vector<uint16_t> *words;
+        Kept kept;
+        uint64_t data_offset = 0;  // in the shard file
+    };
+    const auto mlp = [](int layer, const char *rest) {
+        return "model.language_model.layers." + std::to_string(layer) + ".mlp." + rest;
+    };
+    std::vector<Tensor> tensors = {
+        // Layer 0 loads: two converted matrices and a skipped one.
+        {mlp(0, "gate.weight"), 256, hidden, &router, Kept::kSource},
+        {mlp(0, "shared_expert_gate.weight"), 1, hidden, &shared.gate_row, Kept::kSource},
+        {mlp(0, "shared_expert.gate_proj.weight"), inter, hidden, &shared.gate, Kept::kMat},
+        {mlp(0, "shared_expert.up_proj.weight"), inter, hidden, &shared.up, Kept::kMat},
+        {mlp(0, "shared_expert.down_proj.weight"), hidden, inter, &shared.down, Kept::kSkip},
+        // Layer 1 has no tensor at all. Layer 2's router has 128 rows.
+        {mlp(2, "gate.weight"), 128, hidden, &half_router, Kept::kSource},
+        // Layer 3's gate projection was never converted.
+        {mlp(3, "gate.weight"), 256, hidden, &router, Kept::kSource},
+        {mlp(3, "shared_expert_gate.weight"), 1, hidden, &shared.gate_row, Kept::kSource},
+        {mlp(3, "shared_expert.gate_proj.weight"), inter, hidden, &shared.gate, Kept::kSource},
+        // Layer 4's gate projection is a converted [512, 512] matrix.
+        {mlp(4, "gate.weight"), 256, hidden, &router, Kept::kSource},
+        {mlp(4, "shared_expert_gate.weight"), 1, hidden, &shared.gate_row, Kept::kSource},
+        {mlp(4, "shared_expert.gate_proj.weight"), hidden, hidden, &square, Kept::kMat},
+        // Layer 5's gate projection has an intact block under a CRC that is not its own.
+        {mlp(5, "gate.weight"), 256, hidden, &router, Kept::kSource},
+        {mlp(5, "shared_expert_gate.weight"), 1, hidden, &shared.gate_row, Kept::kSource},
+        {mlp(5, "shared_expert.gate_proj.weight"), inter, hidden, &shared.gate, Kept::kMatBadCrc},
+        // Layer 6's gate projection has a block, under its own CRC, of other words than the
+        // checkpoint's.
+        {mlp(6, "gate.weight"), 256, hidden, &router, Kept::kSource},
+        {mlp(6, "shared_expert_gate.weight"), 1, hidden, &shared.gate_row, Kept::kSource},
+        {mlp(6, "shared_expert.gate_proj.weight"), inter, hidden, &shared.gate, Kept::kMatOtherWords},
+        // Layer 7's shared expert gate is a row of 1024 words.
+        {mlp(7, "gate.weight"), 256, hidden, &router, Kept::kSource},
+        {mlp(7, "shared_expert_gate.weight"), 1, 2 * hidden, &wide_gate_row, Kept::kSource},
+    };
+
+    // The shard: an 8-byte header length, the JSON header padded to 8 bytes, then the data.
+    const std::string shard = "model-00001-of-00001.safetensors";
+    std::string header = "{";
+    uint64_t data_bytes = 0;
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        const Tensor &t = tensors[i];
+        const uint64_t bytes = static_cast<uint64_t>(t.words->size()) * 2ull;
+        header += (i ? ",\"" : "\"") + t.name + "\":{\"dtype\":\"BF16\",\"shape\":[" + std::to_string(t.rows) + "," +
+                  std::to_string(t.k) + "],\"data_offsets\":[" + std::to_string(data_bytes) + "," +
+                  std::to_string(data_bytes + bytes) + "]}";
+        data_bytes += bytes;
+    }
+    header += "}";
+    while (header.size() % 8 != 0) header += " ";
+    const uint64_t header_len = header.size();
+    std::vector<uint8_t> shard_bytes(8 + header_len);
+    memcpy(shard_bytes.data(), &header_len, 8);
+    memcpy(shard_bytes.data() + 8, header.data(), header_len);
+    for (Tensor &t : tensors) {
+        t.data_offset = shard_bytes.size();
+        const uint8_t *p = reinterpret_cast<const uint8_t *>(t.words->data());
+        shard_bytes.insert(shard_bytes.end(), p, p + t.words->size() * 2);
+    }
+    std::string index = "{\"weight_map\":{";
+    for (size_t i = 0; i < tensors.size(); ++i) index += (i ? ",\"" : "\"") + tensors[i].name + "\":\"" + shard + "\"";
+    index += "}}";
+    const std::string config =
+        "{\"model_type\":\"qwen4_moe\",\"architectures\":[\"Qwen4MoeForConditionalGeneration\"],"
+        "\"text_config\":{\"num_hidden_layers\":8,\"num_experts\":256}}";
+    const uint32_t config_crc = stblcrc::crc32c(0, config.data(), config.size());
+    const uint32_t header_crc = stblcrc::crc32c(0, shard_bytes.data(), 8 + header_len);
+
+    // The resident store: every converted block one after the other in res.bin.
+    std::vector<uint8_t> res_bin;
+    std::string entries;
+    uint64_t mats = 0, raw_total = 0, esc_total = 0;
+    uint64_t packed_of_layer0 = 0;
+    for (const Tensor &t : tensors) {
+        const std::string where = t.name + " " + shard + " " + std::to_string(t.data_offset) + " " +
+                                  std::to_string(t.rows) + " " + std::to_string(t.k);
+        if (t.kept == Kept::kSkip) {
+            entries += "skip " + where + "\n";
+            continue;
+        }
+        if (t.kept == Kept::kSource) continue;
+        std::vector<uint8_t> blk;
+        uint64_t esc_n = 0;
+        const std::vector<uint16_t> &packed_words = t.kept == Kept::kMatOtherWords ? one_off : *t.words;
+        if (!f11::encode_block(packed_words.data(), t.rows, t.k, blk, esc_n)) {
+            fail("store_load_encode", "the F11 encoder refused " + t.name);
+            return;
+        }
+        uint32_t crc = stblcrc::crc32c(0, blk.data(), blk.size());
+        if (t.kept == Kept::kMatBadCrc) crc ^= 1u;
+        entries += "mat " + where + " " + std::to_string(res_bin.size()) + " " + std::to_string(blk.size()) + " " +
+                   std::to_string(esc_n) + " " + hex8(crc) + "\n";
+        if (t.name.find(".layers.0.") != std::string::npos) packed_of_layer0 += blk.size();
+        res_bin.insert(res_bin.end(), blk.begin(), blk.end());
+        ++mats;
+        raw_total += static_cast<uint64_t>(t.words->size()) * 2ull;
+        esc_total += esc_n;
+    }
+    const std::string identity = "model_type qwen4_moe\nconfig_crc32c " + hex8(config_crc) + "\nshard " + shard + " " +
+                                 std::to_string(shard_bytes.size()) + " " + hex8(header_crc) + "\n";
+    const std::string manifest = "stbl-f11res " + std::to_string(f11::kVersion) + "\ntag stage\n" + identity +
+                                 "scope skip-shape " + std::to_string(hidden) + "x" + std::to_string(inter) + "\n" +
+                                 entries + "total " + std::to_string(mats) + " " + std::to_string(raw_total) + " " +
+                                 std::to_string(res_bin.size()) + " " + std::to_string(esc_total) + " 0.700000\nend\n";
+    if (!tmp.file("ckpt/" + shard, shard_bytes.data(), shard_bytes.size()) ||
+        !tmp.file("ckpt/model.safetensors.index.json", index.data(), index.size()) ||
+        !tmp.file("ckpt/config.json", config.data(), config.size()) ||
+        !tmp.file("ckpt.f11res/res.bin", res_bin.data(), res_bin.size()) ||
+        !tmp.file("ckpt.f11res/res.manifest", manifest.data(), manifest.size())) {
+        fail("store_load_write", "could not write the synthetic store");
+        return;
+    }
+    ExpectedSpec spec;
+    spec.model_type = "qwen4_moe";
+    spec.expected_architecture = "Qwen4MoeForConditionalGeneration";
+    spec.require_exact_expert_coverage = false;
+    spec.require_exact_resident_coverage = false;
+    std::unique_ptr<WeightStore> store;
+    Error werr;
+    if (!WeightStore::open(tmp.at("ckpt"), StorePaths{"", tmp.at("ckpt.f11res")}, spec, store, werr) || !store) {
+        fail("store_load_open", werr.format());
+        return;
+    }
+    // The cases below lean on how the store holds layer 0's projections.
+    {
+        ResidentDescriptor d;
+        const bool skipped = store->locate_resident(mlp(0, "shared_expert.down_proj.weight"), d, werr) &&
+                             d.storage == ResidentStorageKind::kSkippedBf16;
+        const bool packed = store->locate_resident(mlp(0, "shared_expert.gate_proj.weight"), d, werr) &&
+                            d.storage == ResidentStorageKind::kF11Packed;
+        if (!skipped || !packed) {
+            fail("store_load_storage", "the down projection is not skipped, or the gate projection is not packed");
+            return;
+        }
+    }
+
+    // Layer 0, from both stores: the checkpoint's words, staged, and every byte read counted.
+    ComputeError err;
+    LayerResidents res;
+    if (!load_layer_residents(*store, 0, shape, res, err)) {
+        fail("store_load_layer0", err.format());
+        return;
+    }
+    std::vector<uint16_t> gate_up(shared.gate);
+    gate_up.insert(gate_up.end(), shared.up.begin(), shared.up.end());
+    std::vector<uint16_t> padded_gate(4 * h, 0x0000u);
+    std::copy(shared.gate_row.begin(), shared.gate_row.end(), padded_gate.begin());
+    CHECK(res.layer == 0 && res.router == router && res.shared_gate_up == gate_up && res.shared_down == shared.down &&
+              res.gate_row == padded_gate,
+          "store_load_layer0_words", "the staged matrices are not the checkpoint's");
+    // The router and the gate row from the checkpoint, each projection's source once more, and
+    // the packed blocks of the two converted ones: the skipped projection has none.
+    const uint64_t want_read = (256 * h + h + 3 * n * h) * 2 + packed_of_layer0;
+    CHECK(res.store_bytes_read == want_read, "store_load_layer0_bytes",
+          "read " + std::to_string(res.store_bytes_read) + " bytes, want " + std::to_string(want_read));
+
+    // A refusal stages nothing. `says` is a part of the message.
+    const auto load_refused = [&](const char *name, uint32_t layer, const char *field, const std::string &says) {
+        LayerResidents out = res;
+        ComputeError e;
+        const bool ok = load_layer_residents(*store, layer, shape, out, e);
+        CHECK(!ok && e.field == field && e.message.find(says) != std::string::npos, name,
+              ok ? std::string("the layer was loaded") : e.format());
+        CHECK(out.layer == 0 && out.router.empty() && out.shared_gate_up.empty() && out.shared_down.empty() &&
+                  out.gate_row.empty() && out.store_bytes_read == 0,
+              name, "a refusal left staged values behind");
+    };
+    load_refused("store_load_reject_missing_source", 1, "locate_source", mlp(1, "gate.weight"));
+    load_refused("store_load_reject_router_shape", 2, "source_shape", mlp(2, "gate.weight") + " is not a BF16 matrix");
+    load_refused("store_load_reject_unconverted", 3, "locate_resident", mlp(3, "shared_expert.gate_proj.weight"));
+    load_refused("store_load_reject_resident_shape", 4, "resident_shape",
+                 mlp(4, "shared_expert.gate_proj.weight") + " is not a resident matrix of 1024 x 512");
+    load_refused("store_load_reject_crc", 5, "decode_resident", "CRC32C mismatch");
+    load_refused("store_load_reject_mismatch", 6, "resident_mismatch",
+                 mlp(6, "shared_expert.gate_proj.weight") + " differs from the checkpoint at word " +
+                     std::to_string(odd_word));
+    load_refused("store_load_reject_gate_row_shape", 7, "source_shape",
+                 mlp(7, "shared_expert_gate.weight") + " is not a BF16 matrix of 1 x 512");
+    // Layer 0 again after the refusals: they changed nothing in the store.
+    LayerResidents again;
+    CHECK(load_layer_residents(*store, 0, shape, again, err) && again.router == res.router &&
+              again.shared_gate_up == res.shared_gate_up && again.shared_down == res.shared_down &&
+              again.gate_row == res.gate_row && again.store_bytes_read == res.store_bytes_read,
+          "store_load_layer0_again", err.format());
 }
 
 // How a device's sublayer is compared with the host: the reference anchored at the sigmoid the
@@ -6930,6 +7211,7 @@ int main() {
     test_combine_ref_and_view();
     test_sublayer_plan();
     test_resident_stage_and_fixture();
+    test_resident_store_loading();
     test_host_comparison_of_exp_stages();
     test_sweep_targets_and_coverage();
     test_smoke_accounting();

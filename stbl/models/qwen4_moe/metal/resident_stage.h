@@ -75,7 +75,8 @@ struct LayerResidentOffsets {
                                           stbl::metal::compute::ComputeError &err);
 
 // Copies the staged matrices to `dst` at layer_resident_offsets(). False when `res` does not
-// have the shape's sizes ("residents") or dst_bytes is too small ("dst").
+// have the shape's sizes ("residents"), when a word of the gate's pad rows is not +0.0
+// ("gate_row_padding"), or when dst_bytes is too small ("dst"). A refused copy writes nothing.
 bool copy_layer_residents(const LayerResidents &res,
                           const MoeSublayerShape &shape,
                           uint8_t *dst,
