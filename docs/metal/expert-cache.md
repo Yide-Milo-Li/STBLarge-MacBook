@@ -107,7 +107,7 @@ This follows the CUDA engine ([f11_store.cu](../../stbl/core/f11_store.cu)), whi
 | Every load, reader thread | CRC32C of each block against the store's index | 0.39 ms per slot |
 | Every load, reader thread | bind by the row records alone (`F11KBlockCheck::kRecords`): shape, bounds, records chained over exactly the block's exception range | O(rows) |
 
-The full scan of Phase 2 (`F11KBlockCheck::kFullScan`) also counts the exception codes of every row against its record. It costs 4.41 ms per slot on one thread of an M5 Pro, which is slower than the drive delivers slots ([phase3-probe.md](phase3-probe.md)), so a streamed block skips it. `ExpertStreamConfig::block_check = kFullScan` brings it back for a run. Blocks that are not streamed are bound with the full scan as before.
+The full scan of Phase 2 (`F11KBlockCheck::kFullScan`) also counts the exception codes of every row against its record. It costs 4.41 ms per slot on one thread of an M5 Pro, which is slower than the drive delivers slots ([phase3-probe.md](phase3-probe.md)), so a streamed block skips it. `ExpertStreamConfig::block_check = kFullScan` brings it back for a run. Blocks that are not streamed are bound with the full scan as before. Measured by the device test on the M5 Pro over 112 loads on eight reader threads, in two runs with different seeds: a load spends 0.40 ms on the CRC32C of its two blocks and 7 µs on the two binds by records, against 5.03 ms on the two full scans.
 
 ### The exception guard
 
