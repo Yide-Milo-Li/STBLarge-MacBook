@@ -340,7 +340,12 @@ int main(int argc, char **argv) {
     if (!parse_u64_strict(seed, header.seed) || header.seed != 1)
         return finish(2, "usage", "seed", "the replay requires seed 1");
     PairCode choice = PairCode::kSS;
-    if (pair != "all" && !parse_pair_code(pair, choice)) return finish(2, "usage", "pair", "use all, SS, GS, SD or GD");
+    // The oracle stays independent of the policy. A silent fallback cannot pass selected qualification.
+    if (pair == "selected") {
+        choice = PairCode::kGD;
+    } else if (pair != "scalar" && pair != "all" && !parse_pair_code(pair, choice)) {
+        return finish(2, "usage", "pair", "use selected, scalar, all, SS, GS, SD or GD");
+    }
     requested = json_escape(pair);
     std::string stage = "weight_store_open";
     try {
@@ -373,10 +378,13 @@ int main(int argc, char **argv) {
         c.load(*disp, *store, bytes);
         controls = control_json(c);
         stage = "replay";
+        std::optional<F11Policy> policy;
+        if (pair == "selected") policy = F11Policy::selected(*disp);
+        if (pair == "scalar") policy = F11Policy::scalar();
         for (unsigned kind = 0; kind < 3; ++kind) {
             for (auto code : {PairCode::kSS, PairCode::kGS, PairCode::kSD, PairCode::kGD}) {
                 if (pair != "all" && code != choice) continue;
-                Placement p(kind, *disp, c);
+                Placement p(kind, *disp, c, policy);
                 auto &trial = trials.emplace_back(p, code);
                 run_trial(p, *other, trial);
                 fprintf(stderr, "PASS %s %s (%zu checks)\n", p.name, pair_name(code), trial.checks.size());

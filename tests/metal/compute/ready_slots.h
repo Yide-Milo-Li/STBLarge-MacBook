@@ -1,8 +1,10 @@
 #pragma once
 
 // Test-only ownership of the bytes handed to the existing Qwen4 encoders.
+#include <optional>
 #include <stdexcept>
 
+#include "models/qwen4_moe/metal/f11_policy.h"
 #include "selection_preflight.h"
 
 namespace stbl::metal::compute::replay {
@@ -130,6 +132,7 @@ struct Placement {
     const char *name;
     const Dispatcher &disp;
     const Controls &source;
+    const std::optional<F11Policy> policy;
     DeviceBuffer buffers[2];
     std::vector<ReadyExpertSlot> slots;
     Keys keys{};
@@ -140,11 +143,11 @@ struct Placement {
     unsigned buffer_at[kRanks]{};
     uint64_t offset[kRanks]{};
 
-    Placement(unsigned kind, const Dispatcher &dispatcher, const Controls &controls)
+    Placement(unsigned kind, const Dispatcher &dispatcher, const Controls &controls, std::optional<F11Policy> binding)
         : name(kind == 0   ? "contiguous"
                : kind == 1 ? "shuffled_holes"
                            : "split_buffers"),
-          disp(dispatcher), source(controls), slots(kRanks) {
+          disp(dispatcher), source(controls), policy(binding), slots(kRanks) {
         constexpr unsigned order[] = {5, 2, 7, 0, 6, 4, 1, 3};
         uint64_t bytes[2] = {kGuard, kGuard};
         for (unsigned i = 0; i < kRanks; ++i) {
@@ -303,8 +306,12 @@ struct Frame {
         req.output_slice = allocate(out, kVectorBytes);
         req.slots = p.slots.data();
         req.slot_count = p.slots.size();
-        req.gate_up_variant = pair_gate_up_variant(pair);
-        req.down_variant = pair_down_variant(pair);
+        if (p.policy) {
+            p.policy->bind(req);
+        } else {
+            req.gate_up_variant = pair_gate_up_variant(pair);
+            req.down_variant = pair_down_variant(pair);
+        }
 
         const RouterRequest router{req.shape,   req.router,        req.input,      req.input_slice,
                                    req.scratch, req.scratch_slice, req.trace_flags};
@@ -352,6 +359,7 @@ struct Frame {
             // own scratch length and a separate guarded output.
             checked(plan_moe_sublayer(req, plan, err), err);
             auto &r = plan.routed_request;
+            if (place.policy) place.policy->bind(r);
             r.scratch_slice = scratch.slice(kGuard, layout.routed_layout.total_bytes);
             r.output = &out;
             r.output_slice = req.output_slice;

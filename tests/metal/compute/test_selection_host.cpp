@@ -22,6 +22,7 @@
 #include "host_env.h"
 #include "json_strict.h"
 #include "metal/compute/types.h"
+#include "models/qwen4_moe/metal/f11_policy.h"
 #include "report.h"
 #include "selection_output.h"
 #include "selection_contract.h"
@@ -44,6 +45,67 @@ void fail(const char *name, const std::string &msg) {
     do {                                  \
         if (!(cond)) fail((name), (msg)); \
     } while (0)
+
+void test_f11_policy() {
+    using namespace stbl::models::qwen4_moe::metal;
+    const DeviceCapabilities device{"Apple M5 Pro", 32, 1024, 32768, 30150672384ULL, true};
+    const CompilerSettings settings{"MTLLanguageVersion3_2", "MTLMathModeSafe", "MTLMathFloatingPointFunctionsPrecise",
+                                    false, "eef3a22e7a4c9853c7e58dd68903f1ba3729a41a4c49de5c99744e0eb0503d90", ""};
+    const auto selected = F11Policy::selected(device, settings);
+    const auto expect = [](const auto &req, const char *name, bool gd) {
+        CHECK(f11_gemv_variant_name(req.gate_up_variant) == (gd ? "dec4w_s0" : "scalar_s256") &&
+                  f11_gemv_variant_name(req.down_variant) == (gd ? "dec4b_s0" : "scalar_s256"),
+              name, "unexpected F11 variants");
+    };
+    const auto fallback = [&](const char *name, const auto &change) {
+        auto caps = device;
+        auto compiler = settings;
+        RoutedExpertsRequest routed;
+        MoeSublayerRequest sub;
+        expect(routed, "routed_default", false);
+        expect(sub, "sublayer_default", false);
+        selected.bind(routed);
+        selected.bind(sub);
+        expect(routed, "routed_selected", true);
+        expect(sub, "sublayer_selected", true);
+        change(caps, compiler, routed.shape);
+        sub.shape.routed = routed.shape;
+        const auto policy = F11Policy::selected(caps, compiler);
+        policy.bind(routed);
+        policy.bind(sub);
+        expect(routed, name, false);
+        expect(sub, name, false);
+    };
+    fallback("device", [](auto &d, auto &, auto &) { d.name = "Apple M5"; });
+    fallback("simd", [](auto &d, auto &, auto &) { d.thread_execution_width = 64; });
+    fallback("threads", [](auto &d, auto &, auto &) { d.max_total_threads_per_threadgroup = 512; });
+    fallback("memory", [](auto &d, auto &, auto &) { d.max_threadgroup_memory_bytes /= 2; });
+    fallback("buffer", [](auto &d, auto &, auto &) { d.max_buffer_length_bytes /= 2; });
+    fallback("unified", [](auto &d, auto &, auto &) { d.has_unified_memory = false; });
+    fallback("msl", [](auto &, auto &c, auto &) { c.language_version.clear(); });
+    fallback("math", [](auto &, auto &c, auto &) { c.math_mode.clear(); });
+    fallback("precision", [](auto &, auto &c, auto &) { c.math_floating_point_functions.clear(); });
+    fallback("fast_math", [](auto &, auto &c, auto &) { c.fast_math_enabled = true; });
+    fallback("shader", [](auto &, auto &c, auto &) { c.kernel_sha256[0] = '0'; });
+    fallback("hidden", [](auto &, auto &, auto &s) { s.hidden /= 2; });
+    fallback("inter", [](auto &, auto &, auto &s) { s.inter *= 2; });
+    fallback("experts", [](auto &, auto &, auto &s) { s.num_experts /= 2; });
+    fallback("top_k", [](auto &, auto &, auto &s) { s.top_k /= 2; });
+
+    MoeSublayerRequest sub;
+    selected.bind(sub);
+    sub.shape.shared_inter *= 2;
+    selected.bind(sub);
+    expect(sub, "shared_inter", false);
+    sub.shape = kQwen4MoeSublayerShape;
+    selected.bind(sub);
+    F11Policy::scalar().bind(sub);
+    expect(sub, "rollback", false);
+    RoutedExpertsRequest routed;
+    selected.bind(routed);
+    F11Policy::scalar().bind(routed);
+    expect(routed, "routed_rollback", false);
+}
 
 // ------------------------------------------------------------------ fixture builders
 
@@ -1412,6 +1474,7 @@ void test_write_failures_and_stale_reports() {
 }  // namespace
 
 int main() {
+    test_f11_policy();
     test_contracts_and_envelopes();
     test_lossless_json_and_strict_parser();
     test_provenance_and_metal_invariants();

@@ -318,8 +318,14 @@ def check_replay(report, requested=None):
         raise ValueError("wrong replay provenance")
     pairs = ["SS", "GS", "SD", "GD"]
     pair = report["requested_pair"]
-    if pair not in ["all", *pairs] or (requested is not None and pair != requested):
+    if pair not in ["all", "selected", "scalar", *pairs] or (requested is not None and pair != requested):
         raise ValueError("unexpected pair request")
+    if pair == "selected" and (
+        report["device"] != "Apple M5 Pro"
+        or report["kernel_sha256"] != "eef3a22e7a4c9853c7e58dd68903f1ba3729a41a4c49de5c99744e0eb0503d90"
+    ):
+        raise ValueError("unqualified selected replay")
+    pair = {"selected": "GD", "scalar": "SS"}.get(pair, pair)
     placements = ["contiguous", "shuffled_holes", "split_buffers"]
     expected = [(layout, code) for layout in placements for code in pairs if pair in ("all", code)]
     if [(r["placement"], r["pair"]) for r in report["replays"]] != expected:
