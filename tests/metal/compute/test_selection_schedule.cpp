@@ -153,6 +153,9 @@ std::string fixture(SelectionManifest &groups) {
     };
     auto err = choose_groups(router, groups);
     if (!err.empty()) return err;
+    // The physical order is frozen with the manifest and must not follow rank order.
+    REQUIRE(groups[0].slots[0].physical == 17 && groups[0].slots[1].physical == 118 &&
+            groups.back().slots.back().physical == 300);
     for (uint32_t i = 0; i < groups.size(); ++i) {
         auto &g = groups[i];
         REQUIRE(g.layer == (i < 40 ? i : 2 * (i - 40) + 1));
@@ -193,6 +196,18 @@ std::string fixture(SelectionManifest &groups) {
                  },
                  bad)
                  .empty());
+    // A second input is compared with its own layer. Every later layer here is disjoint
+    // from layer 0, yet only the odd ones are disjoint from their own first input.
+    REQUIRE(choose_groups(
+                [&](SelectionGroup &g) {
+                    router(g);
+                    if (g.layer)
+                        for (uint32_t r = 0; r < kRanks; ++r) g.routes.expert_ids[r] += 2 * kRanks;
+                    return std::string{};
+                },
+                bad)
+                .empty());
+    REQUIRE(bad[kMainLayers].layer == 1 && bad[kMainLayers + 1].layer == 3);
     return check_placement(groups);
 }
 
@@ -231,6 +246,12 @@ std::string test_distances(const SelectionManifest &groups) {
     }
     const auto distance = small.visit(resolve_item(groups, eight, 0), kDownPackedBytes);
     REQUIRE(distance == 120 * kDownPackedBytes && distance < kMinReuseDistanceBytes);
+    // An eight-way request is as close as its most recently read rank. After the sixteen
+    // slots of two groups are read singly, only the second group lies behind group 0's last rank.
+    const auto &single = workload_specs()[1];
+    PackedHistory ranks;
+    for (unsigned i = 0; i < 2 * kRanks; ++i) ranks.visit(resolve_item(groups, single, i), kDownPackedBytes);
+    REQUIRE(ranks.visit(resolve_item(groups, eight, 0), kDownPackedBytes) == kRanks * kDownPackedBytes);
     for (bool reverse : {false, true}) {
         for (const auto &w : workload_specs()) {
             const uint32_t n = w.per_slot ? kSelectionSlots : kSelectionGroups;
@@ -261,6 +282,13 @@ std::string test_faults(SelectionManifest groups) {
         log[pos].item = log[pos - 2].item;
         REQUIRE(reject("reuse below"));
     }
+    // One history spans the workloads of a pool. The first eight-way gate/up request
+    // may not take the group whose slots the single gate/up workload read last.
+    log = forward;
+    const size_t eight_way = 2 * 3 * 3 * kSelectionSlots;  // Two single workloads, three cycles, three events a slot.
+    REQUIRE(log[eight_way].workload == 2 && log[eight_way].item == 0 && log[eight_way].config != 0);
+    log[eight_way].item = kSelectionGroups - 1;
+    REQUIRE(reject("reuse below"));
     log = forward;
     log.erase(log.begin() + 2);  // Missing BF16.
     REQUIRE(reject("unpaired"));
@@ -320,6 +348,12 @@ std::string check_both_orders(const SelectionManifest &groups, std::string &mani
     REQUIRE(second.measured == first.measured && second.warmup == 2 * first.warmup);
     REQUIRE(first.gate_up == 376 * kGateUpPackedBytes && first.down == 376 * kDownPackedBytes);
     REQUIRE(first.gate_up == second.gate_up && first.down == second.down);
+    // The generator and the audit both place one BF16 after every M F11 visits.
+    for (const auto &w : workload_specs())
+        REQUIRE((w.per_slot ? kSelectionSlots : kSelectionGroups) % (w.configs.size() - 1) == 0);
+    // The identity covers the measured order alone: more warmup keeps it, the other order changes it.
+    REQUIRE(schedule_sha256(a) == schedule_sha256(selection_schedule(false, 3)));
+    REQUIRE(schedule_sha256(a) != schedule_sha256(b));
     for (auto *log : {&a, &b}) {
         log->erase(std::remove_if(log->begin(), log->end(), [](const SelectionEvent &e) { return e.warmup; }),
                    log->end());

@@ -173,8 +173,9 @@ inline std::string audit_schedule(const SelectionManifest &groups, const Selecti
     return "";
 }
 
-// Hash the canonical compact JSON for the groups and the forward measurement
-// sequence. The two runs share this identity even though their order differs.
+// Hash the measured events of a log in the order given, leaving out warmup. Both runs
+// record the hash of the forward order, so they share it although their own order differs.
+// workload_manifest_json binds it to the groups.
 inline std::string schedule_sha256(const SelectionLog &log) {
     std::ostringstream stream;
     for (const auto &e : log) {
