@@ -384,8 +384,10 @@ void print_sublayer_summary(const fixtures::RealSublayerResult &sub, const std::
     // How the BF16 run is held against the host. Printed with the result, so that "no
     // difference" is not read as bit-exact agreement with an independent host.
     printf("  host reference: SiLU and the sigmoid within %u ULP of the host's, values that are both zero or "
-           "subnormal counting as equal (a device may flush a subnormal); the gated vector and the output bit for "
-           "bit from the device's FP32 sigmoid, not the host's; every other stage bit for bit\n",
+           "subnormal counting as equal (a device may flush a subnormal), and only values the stage can have: a "
+           "finite SiLU, a finite sigmoid from +0.0 to 1.0 (0x3f800001 is refused against the host's 1.0 although "
+           "it is 1 ULP away); the gated vector and the output bit for bit from the device's FP32 sigmoid, not the "
+           "host's; every other stage bit for bit\n",
            sub.exp_vs_host.max_ulp);
     if (sub.host_compared) {
         printf("  exp stages vs host: silu_max_ulp=%u over %llu of %llu values (%llu beyond the bound), sig_ulp=%u, "
@@ -516,6 +518,11 @@ std::string host_comparison_policy_json() {
     for (size_t i = 0; i < fixtures::kExpStages.size(); ++i) js += (i ? ", " : "") + json_escape(fixtures::kExpStages[i]);
     js += "], \"exp_stage_rule\": \"ulp_distance\", \"exp_max_ulp_allowed\": " + std::to_string(kExpMaxUlp) +
           ", \"flush_rule\": \"a device value and a host value that are both zero or subnormal are 0 ULP apart\""
+          // exp_stage_value_possible: checked before the distance, so a value outside it differs
+          // however near the host's it is.
+          ", \"exp_value_rule\": {\"silu\": \"finite\", \"sigmoid\": \"finite, from +0.0 to 1.0: FP32 bits "
+          "0x00000000 to 0x3f800000\", \"applies\": \"before exp_max_ulp_allowed: a value outside the rule is a "
+          "difference at any distance, such as a sigmoid of 0x3f800001 against the host's 1.0\"}"
           ", \"sigmoid_anchor\": \"device_fp32_sigmoid\", \"anchored_stages\": [\"gated_bf16\", \"out\"]"
           ", \"other_stages\": \"bit_exact\"}";
     return js;
@@ -575,7 +582,42 @@ struct SmokeSlot {
     double load_seconds = 0.0;
     double parity_seconds = 0.0;
     fixtures::SweepSlotCost sweep;
+    uint64_t sweep_failures = 0;  // what the sweep unit's checks found on this slot
+
+    bool passed() const { return result.passed && sweep_failures == 0; }
 };
+
+// Why a single-expert run made fewer comparisons than complete_parity_tally(), or nothing. A
+// comparison that did not run cannot have found a difference, so a short count is not a pass.
+std::string parity_coverage_gap(const std::string &name, const fixtures::ParityTally &got) {
+    const fixtures::ParityTally want = fixtures::complete_parity_tally();
+    if (got.comparisons == want.comparisons && got.path_checks == want.path_checks) return "";
+    return name + ": " + std::to_string(got.comparisons) + " of " + std::to_string(want.comparisons) +
+           " comparisons and " + std::to_string(got.path_checks) + " of " + std::to_string(want.path_checks) +
+           " path checks ran";
+}
+
+// One failure of the sweep unit's checks or of a full sublayer, as the reports list it.
+std::string full_failure_json(const fixtures::FullFailure &f) {
+    const auto &d = f.difference;
+    return "{\"group\": " + json_escape(expert_group_name(f.target.group)) + ", \"layer\": " +
+           std::to_string(f.target.layer) + ", \"input\": " + (f.input < 0 ? "null" : std::to_string(f.input)) +
+           ", \"expert\": " + (f.input < 0 || d.ranked ? std::to_string(f.target.expert) : "null") +
+           ", \"rank\": " + (d.ranked ? std::to_string(d.rank) : "null") +
+           ", \"projection\": " + (f.projection < 0 ? "null" : std::to_string(f.projection)) +
+           ", \"comparison\": " + json_escape(f.comparison) + ", \"stage\": " + json_escape(d.stage) +
+           ", \"element\": " + (d.located ? std::to_string(d.element) : "null") +
+           ", \"expected_bits\": " + (d.located ? json_escape(hex8_str(d.expected_bits)) : "null") +
+           ", \"actual_bits\": " + (d.located ? json_escape(hex8_str(d.actual_bits)) : "null") +
+           ", \"message\": " + json_escape(d.text) + "}";
+}
+
+void write_sweep_totals(std::ostringstream &js, const fixtures::SweepTotals &t);
+
+// The full sweep holds the Metal BF16 kernel against the host reference on every slot:
+// time_sweep_slot computes it for each, and SweepTotals::passed requires two host comparisons per
+// slot. The smoke run's projection of the full sweep uses this, whatever the host reference costs.
+constexpr uint32_t kFullHostReferenceStride = 1;
 
 struct SublayerRun {
     uint32_t layer = 0;
@@ -586,7 +628,7 @@ struct SublayerRun {
 
 void write_smoke_slot_json(std::ostringstream &js, const SmokeSlot &s) {
     js << "    {\"group\": " << json_escape(expert_group_name(s.target.group)) << ", \"layer\": " << s.target.layer
-       << ", \"expert\": " << s.target.expert << ", \"passed\": " << (s.result.passed ? "true" : "false") << ",\n";
+       << ", \"expert\": " << s.target.expert << ", \"passed\": " << (s.passed() ? "true" : "false") << ",\n";
     js << "     \"projections\": [";
     for (uint32_t p = 0; p < 2; ++p) {
         const SmokeProjection &proj = s.projections[p];
@@ -600,7 +642,7 @@ void write_smoke_slot_json(std::ostringstream &js, const SmokeSlot &s) {
     js << "     \"comparisons\": " << s.tally.comparisons << ", \"comparisons_differing\": " << s.tally.differing
        << ", \"path_checks\": " << s.tally.path_checks << ", \"path_mismatches\": " << s.tally.path_mismatches
        << ", \"silu_max_ulp_vs_host\": " << s.result.chained_swiglu.silu_max_ulp_vs_host
-       << ", \"failures\": " << s.result.failures.size() << ",\n";
+       << ", \"failures\": " << s.result.failures.size() << ", \"sweep_failures\": " << s.sweep_failures << ",\n";
     js << "     \"ms\": {\"load\": " << json_ms(s.load_seconds) << ", \"parity\": " << json_ms(s.parity_seconds)
        << ", \"host_reference\": " << json_ms(s.sweep.host_seconds) << ", \"sweep_device\": " << json_ms(s.sweep.device_seconds)
        << "}}";
@@ -665,7 +707,8 @@ void write_sublayer_json(std::ostringstream &js, const SublayerRun &s) {
 // The smoke run of the pinned checkpoint: the twelve smoke slots through every F11 kernel
 // variant, both exception bindings and the Phase 0 controls, then two sublayers of each smoke
 // layer with routes computed from the layer's own router, compared with the host reference.
-// It also measures, slot by slot, what the full sweep will cost.
+// Each slot also goes through the full sweep's unit, on its reused buffers and with its checks,
+// which measures, slot by slot, what the full sweep will cost.
 int run_smoke(const ModeRun &run) {
     namespace fx = fixtures;
     const auto &es = run.store.catalog().expert_store;
@@ -692,7 +735,6 @@ int run_smoke(const ModeRun &run) {
         return run.fail_run("alloc_sweep_buffers", cerr.field, "allocating the sweep buffers failed: " + cerr.format(), 1);
     }
 
-    const fx::ParityTally complete = fx::complete_parity_tally();
     std::vector<SmokeSlot> slots(selection.targets.size());
     size_t slots_done = 0;  // the slots before it finished; a run that stops early reports these
     fx::ParityTally total;
@@ -702,16 +744,23 @@ int run_smoke(const ModeRun &run) {
     uint32_t sweep_dispatches = 0;
     std::vector<SublayerRun> sublayers;
     size_t sublayers_failed = 0;
+    // The checks the full sweep makes, on the smoke slots: output words and path words that are
+    // wrong only on the reused sweep buffers fail here as they would fail the full sweep.
+    fx::CoverageLedger sweep_ledger;
+    fx::SweepTotals sweep_totals;
+    fx::FullFailures sweep_failures;
+    fx::SweepChecks sweep_checks{sweep_ledger, sweep_totals, sweep_failures};
     const size_t f11_variants = (sizeof kF11DecodeKinds / sizeof kF11DecodeKinds[0]) *
                                 (sizeof kF11StageWordChoices / sizeof kF11StageWordChoices[0]);
-    // What the measured costs say about the full sweep: whether the host reference fits on
-    // every slot, and how long the projection walk will take.
+    // What the measured costs say about the full sweep: how long the projection walk will take
+    // with the host reference on every slot, and whether that reference keeps to its budget.
     uint64_t full_slots = 0;
     for (const auto &g : pinned.groups) full_slots += static_cast<uint64_t>(g.layers) * pinned.experts;
-    const auto host_stride = [&]() { return fx::sweep_host_reference_stride(host_cost); };
     const auto full_seconds = [&]() {
-        return static_cast<double>(full_slots) * (load_cost.mean() + device_cost.mean() + host_cost.mean() / host_stride());
+        return static_cast<double>(full_slots) *
+               (load_cost.mean() + device_cost.mean() + host_cost.mean() / kFullHostReferenceStride);
     };
+    const auto host_within_budget = [&]() { return host_cost.mean() * 1e3 < fx::kSweepHostReferenceBudgetMs; };
 
     // The report's fields, of the whole run or, for a run that stops early, of the slots and
     // sublayers that finished.
@@ -731,6 +780,10 @@ int run_smoke(const ModeRun &run) {
         js << "    \"path_checks\": " << total.path_checks << ",\n";
         js << "    \"path_mismatches\": " << total.path_mismatches << ",\n";
         js << "    \"slots_failed\": " << slots_failed << ",\n";
+        js << "    \"sweep\": {";
+        write_sweep_totals(js, sweep_totals);
+        js << "},\n";
+        js << "    \"sweep_failure_count\": " << sweep_failures.count << ",\n";
         js << "    \"sublayers\": " << sublayers.size() << ",\n";
         js << "    \"sublayers_planned\": " << (sizeof fx::kSmokeMainLayers / sizeof fx::kSmokeMainLayers[0]) * kSublayerInputs << ",\n";
         js << "    \"sublayers_failed\": " << sublayers_failed << "\n";
@@ -764,7 +817,8 @@ int run_smoke(const ModeRun &run) {
            << ", \"candidate_down\": " << json_escape(f11_gemv_variant_name(fx::sweep_path_variant(fx::SweepPath::kCandidate, 1)))
            << "},\n";
         js << "    \"host_reference_budget_ms\": " << json_fixed3(fx::kSweepHostReferenceBudgetMs) << ",\n";
-        js << "    \"full_sweep_host_reference_stride\": " << host_stride() << ",\n";
+        js << "    \"host_reference_within_budget\": " << (host_within_budget() ? "true" : "false") << ",\n";
+        js << "    \"full_sweep_host_reference_stride\": " << kFullHostReferenceStride << ",\n";
         js << "    \"full_sweep_slots\": " << full_slots << ",\n";
         js << "    \"full_sweep_projected_seconds\": " << json_fixed3(full_seconds()) << "\n";
         js << "  },\n";
@@ -789,7 +843,12 @@ int run_smoke(const ModeRun &run) {
                 ++listed;
             }
         }
-        js << (listed ? "\n  " : "") << "]\n";
+        js << (listed ? "\n  " : "") << "],\n";
+        js << "  \"sweep_failures\": [";
+        for (size_t i = 0; i < sweep_failures.first.size(); ++i) {
+            js << (i ? ",\n" : "\n") << "    " << full_failure_json(sweep_failures.first[i]);
+        }
+        js << (sweep_failures.first.empty() ? "" : "\n  ") << "]\n";
         return js.str();
     };
     const ProgressScope progress(run.progress, [&](bool) { return report_body(); });
@@ -821,18 +880,14 @@ int run_smoke(const ModeRun &run) {
         }
         s.parity_seconds = seconds_since(started);
         s.tally = fx::tally_parity(s.result);
-        // A comparison that did not run cannot have found a difference, so a short count is
-        // not a pass.
-        if (s.tally.comparisons != complete.comparisons || s.tally.path_checks != complete.path_checks) {
-            return run.fail_run("smoke_parity_coverage", "",
-                                name + ": " + std::to_string(s.tally.comparisons) + " of " + std::to_string(complete.comparisons) +
-                                    " comparisons and " + std::to_string(s.tally.path_checks) + " of " +
-                                    std::to_string(complete.path_checks) + " path checks ran",
-                                1);
-        }
-        if (!fx::time_sweep_slot(run.disp, slot, run.global_exc, x_ffn, x_down_indep, sweep_buffers, s.sweep, cerr)) {
+        const std::string gap = parity_coverage_gap(name, s.tally);
+        if (!gap.empty()) return run.fail_run("smoke_parity_coverage", "", gap, 1);
+        const uint64_t sweep_failures_before = sweep_failures.count;
+        if (!fx::time_sweep_slot(run.disp, slot, run.global_exc, x_ffn, x_down_indep, sweep_buffers, s.sweep, cerr,
+                                 &sweep_checks)) {
             return run.fail_run("sweep_unit", cerr.field, "time_sweep_slot (" + name + "): " + cerr.format(), 1);
         }
+        s.sweep_failures = sweep_failures.count - sweep_failures_before;
 
         packed_bytes += slot.desc.slot_range.length;
         exception_bytes += slot.desc.combined_exception_range.length;
@@ -846,15 +901,15 @@ int run_smoke(const ModeRun &run) {
         device_cost.add(s.sweep.device_seconds);
         sweep_dispatches = s.sweep.dispatches;
         ++slots_done;
-        printf("%s: %s, %llu comparisons (%llu differing), %llu path checks (%llu mismatches), exception rate %.3f%% / %.3f%%; "
-               "load %.1f ms, parity %.1f ms, host reference %.2f ms, sweep unit %.2f ms\n",
-               name.c_str(), s.result.passed ? "passed" : "FAILED", (unsigned long long)s.tally.comparisons,
+        printf("%s: %s, %llu comparisons (%llu differing), %llu path checks (%llu mismatches), %llu sweep unit failures, "
+               "exception rate %.3f%% / %.3f%%; load %.1f ms, parity %.1f ms, host reference %.2f ms, sweep unit %.2f ms\n",
+               name.c_str(), s.passed() ? "passed" : "FAILED", (unsigned long long)s.tally.comparisons,
                (unsigned long long)s.tally.differing, (unsigned long long)s.tally.path_checks,
-               (unsigned long long)s.tally.path_mismatches,
+               (unsigned long long)s.tally.path_mismatches, (unsigned long long)s.sweep_failures,
                100.0 * fx::exception_rate(s.projections[0].exception_bytes, s.projections[0].rows, s.projections[0].k),
                100.0 * fx::exception_rate(s.projections[1].exception_bytes, s.projections[1].rows, s.projections[1].k),
                s.load_seconds * 1e3, s.parity_seconds * 1e3, s.sweep.host_seconds * 1e3, s.sweep.device_seconds * 1e3);
-        if (!s.result.passed) {
+        if (!s.passed()) {
             ++slots_failed;
             print_trace_summary(s.result);
             for (const auto &f : s.result.failures) {
@@ -881,27 +936,44 @@ int run_smoke(const ModeRun &run) {
             sublayers.push_back(std::move(s));
         }
     }
-    const bool all_passed = slots_failed == 0 && sublayers_failed == 0;
+    for (size_t i = 0; i < sweep_failures.first.size(); ++i) {
+        const fx::FullFailure &f = sweep_failures.first[i];
+        fprintf(stderr, "  FAIL %s projection %d sweep unit %s %s element %llu: expected 0x%08x, actual 0x%08x (%s)\n",
+                fx::target_name(f.target).c_str(), f.projection, f.comparison.c_str(), f.difference.stage.c_str(),
+                (unsigned long long)f.difference.element, f.difference.expected_bits, f.difference.actual_bits, f.difference.text.c_str());
+    }
+    // The totals hold the sweep unit to the full sweep's counts: every output and path word of
+    // every slot compared, none differing.
+    const bool sweep_passed = sweep_failures.count == 0 && sweep_totals.passed(slots.size());
+    const bool all_passed = slots_failed == 0 && sublayers_failed == 0 && sweep_passed;
+    uint64_t sweep_path_checks = 0;
+    for (const auto &path : sweep_totals.paths) {
+        for (const auto &t : path) sweep_path_checks += t.checks;
+    }
 
-    printf("cost per slot over %u slots: load %.1f ms, host reference %.2f ms, sweep unit %.2f ms (%u dispatches); "
-           "the full sweep of %llu slots takes the host reference on every %s and about %.0f s\n",
-           load_cost.n, load_cost.mean() * 1e3, host_cost.mean() * 1e3, device_cost.mean() * 1e3, sweep_dispatches,
-           (unsigned long long)full_slots, host_stride() == 1 ? "slot" : "16th slot", full_seconds());
+    printf("cost per slot over %u slots: load %.1f ms, host reference %.2f ms (%s the %.0f ms budget), sweep unit %.2f ms "
+           "(%u dispatches); the full sweep of %llu slots compares the host reference on every slot and takes about %.0f s\n",
+           load_cost.n, load_cost.mean() * 1e3, host_cost.mean() * 1e3, host_within_budget() ? "within" : "OVER",
+           fx::kSweepHostReferenceBudgetMs, device_cost.mean() * 1e3, sweep_dispatches, (unsigned long long)full_slots,
+           full_seconds());
 
     if (!run.persist(all_passed, "null", [&](bool) { return report_body(); })) return 1;
 
     if (all_passed) {
         printf("test_real [smoke]: PASS (%zu slots, %zu projections, %zu F11 kernel variants: %llu comparisons and %llu path "
-               "checks without a difference; %zu sublayers of %zu main layers with recomputed routes: BF16 equals the "
-               "host reference anchored at the device's sigmoid, SiLU and the sigmoid within %u ULP of the host's "
-               "with flushed subnormals counting as equal, and F11 equals BF16 at every stage, with and without "
-               "trace)\n",
+               "checks without a difference, and %llu output and %llu path-word comparisons of the full sweep's unit; "
+               "%zu sublayers of %zu main layers with recomputed routes: BF16 equals the host reference anchored at "
+               "the device's sigmoid, SiLU and the sigmoid within %u ULP of the host's with flushed subnormals counting "
+               "as equal; the traced F11 control and candidate runs equal the traced BF16 run at every stage, and the "
+               "untraced F11 candidate run equals it at every BF16 stage and the output)\n",
                slots.size(), slots.size() * 2, f11_variants, (unsigned long long)total.comparisons,
-               (unsigned long long)total.path_checks, sublayers.size(), sublayers.size() / kSublayerInputs, kExpMaxUlp);
+               (unsigned long long)total.path_checks, (unsigned long long)sweep_totals.output_comparisons,
+               (unsigned long long)sweep_path_checks,
+               sublayers.size(), sublayers.size() / kSublayerInputs, kExpMaxUlp);
         return 0;
     }
-    fprintf(stderr, "test_real [smoke]: FAILED (%zu of %zu slots, %zu of %zu sublayers)\n", slots_failed, slots.size(),
-            sublayers_failed, sublayers.size());
+    fprintf(stderr, "test_real [smoke]: FAILED (%zu of %zu slots, %zu of %zu sublayers, sweep unit totals %s)\n",
+            slots_failed, slots.size(), sublayers_failed, sublayers.size(), sweep_passed ? "complete" : "INCOMPLETE OR DIFFERING");
     return 1;
 }
 
@@ -999,18 +1071,7 @@ void write_full_results(std::ostringstream &js, const FullRun &r, bool closed) {
     }
     js << "\n  ],\n  \"failure_count\": " << r.failures.count << ",\n  \"failures\": [";
     for (size_t i = 0; i < r.failures.first.size(); ++i) {
-        const auto &f = r.failures.first[i];
-        const auto &d = f.difference;
-        js << (i ? ",\n" : "\n") << "    {\"group\": " << json_escape(expert_group_name(f.target.group))
-           << ", \"layer\": " << f.target.layer << ", \"input\": " << (f.input < 0 ? "null" : std::to_string(f.input))
-           << ", \"expert\": " << (f.input < 0 || d.ranked ? std::to_string(f.target.expert) : "null")
-           << ", \"rank\": " << (d.ranked ? std::to_string(d.rank) : "null")
-           << ", \"projection\": " << (f.projection < 0 ? "null" : std::to_string(f.projection))
-           << ", \"comparison\": " << json_escape(f.comparison) << ", \"stage\": " << json_escape(d.stage)
-           << ", \"element\": " << (d.located ? std::to_string(d.element) : "null")
-           << ", \"expected_bits\": " << (d.located ? json_escape(hex8_str(d.expected_bits)) : "null")
-           << ", \"actual_bits\": " << (d.located ? json_escape(hex8_str(d.actual_bits)) : "null")
-           << ", \"message\": " << json_escape(d.text) << "}";
+        js << (i ? ",\n" : "\n") << "    " << full_failure_json(r.failures.first[i]);
     }
     js << "\n  ]\n";
 }
@@ -1495,6 +1556,7 @@ int main(int argc, char **argv) {
     uint64_t target_packed_bytes[3] = {};
     uint64_t target_exc_bytes[3] = {};
     size_t experts_done = 0;
+    fixtures::ParityTally sample_tally;
 
     // A run that stops early, at an expert or at the sublayer, reports the experts that
     // finished: their comparisons and the differences they found.
@@ -1534,6 +1596,13 @@ int main(int argc, char **argv) {
             return fail_run("single_expert_parity", cerr.field,
                             "run_single_expert_parity (" + target_name + "): " + cerr.format(), 1);
         }
+        // As in the smoke run: a variant or a binding that was left out is not a pass, even
+        // when the run recorded no failure for it.
+        const fixtures::ParityTally tally = fixtures::tally_parity(results[ti]);
+        const std::string gap = parity_coverage_gap(target_name, tally);
+        if (!gap.empty()) return fail_run("sample_parity_coverage", "", gap, 1);
+        sample_tally.comparisons += tally.comparisons;
+        sample_tally.path_checks += tally.path_checks;
         total_packed_bytes += slot.desc.slot_range.length;
         total_exc_bytes += slot.desc.combined_exception_range.length;
         ++experts_done;
@@ -1590,6 +1659,8 @@ int main(int argc, char **argv) {
        << ", \"exception_bytes\": " << sub.exception_bytes << ", \"slots_also_standalone\": " << shared_slots << "},\n";
     js << "    \"f11_variants_per_projection\": {\"min\": " << variants_min << ", \"max\": " << variants_max
        << ", \"projection_runs\": " << 3 * results.size() << "},\n";
+    js << "    \"standalone_comparisons\": " << sample_tally.comparisons << ",\n";
+    js << "    \"standalone_path_checks\": " << sample_tally.path_checks << ",\n";
     js << "    \"global_exc_bin_bytes\": " << es.esc_total << "\n";
     js << "  },\n";
     js << "  \"source_lookup_checks\": {\n";
@@ -1700,13 +1771,15 @@ int main(int argc, char **argv) {
                                          ? std::to_string(variants_min)
                                          : std::to_string(variants_min) + " to " + std::to_string(variants_max);
         printf("test_real [%s]: PASS (3 standalone slots with 6 projections, %s F11 kernel variants on each of "
-               "their %zu projection runs, no difference at any stage with SiLU held to %u ULP of the host's, GPU "
-               "exception paths match the row records; "
-               "main L0 sublayer with recomputed routes [%s]: F11 equals BF16 at every stage, with and "
-               "without trace; BF16 equals the host reference anchored at the device's sigmoid, SiLU and the "
+               "their %zu projection runs, %llu comparisons and %llu path checks, every one the runs make, without a "
+               "difference, SiLU held to %u ULP of the host's, GPU exception paths match the row records; "
+               "main L0 sublayer with recomputed routes [%s]: the traced F11 control and candidate runs equal the "
+               "traced BF16 run at every stage, and the untraced F11 candidate run equals it at every BF16 stage and "
+               "the output; BF16 equals the host reference anchored at the device's sigmoid, SiLU and the "
                "sigmoid within %u ULP of the host's with flushed subnormals counting as equal, %llu gated and %llu "
                "output words apart from the host's own sigmoid; %u unique slots read in all)\n",
-               mode.c_str(), variants.c_str(), 3 * results.size(), kExpMaxUlp, sub_routes.c_str(), sub.exp_vs_host.max_ulp,
+               mode.c_str(), variants.c_str(), 3 * results.size(), (unsigned long long)sample_tally.comparisons,
+               (unsigned long long)sample_tally.path_checks, kExpMaxUlp, sub_routes.c_str(), sub.exp_vs_host.max_ulp,
                (unsigned long long)sub.unanchored_gated_diffs, (unsigned long long)sub.unanchored_out_diffs,
                unique_slots);
         return 0;
