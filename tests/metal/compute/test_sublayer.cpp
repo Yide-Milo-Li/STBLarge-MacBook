@@ -3343,7 +3343,8 @@ int main(int argc, char **argv) {
        << ",\n";
     js << "  \"combine\": {\n";
     js << "    \"gates_checked\": " << sigmoid_gates << ",\n";
-    // Over the gates where both sigmoids are normal, as sigmoid_max_ulp_population.rule says.
+    // Over the gates where both sigmoids are normal and within the bound, as
+    // sigmoid_max_ulp_population.rule says.
     js << "    \"sigmoid_max_ulp_vs_host\": " << json_count(sig_both_normal.gates != 0, sig_both_normal.max_ulp) << ",\n";
     // Every gate in one class, by judge_sigmoid: within the bound with both sigmoids normal, with
     // a host subnormal the device kept nonzero, with both zero; a host subnormal flushed to +0.0;
@@ -3359,7 +3360,8 @@ int main(int argc, char **argv) {
     js << "    \"sigmoid_max_ulp_population\": {\n";
     js << "      \"rule\": "
        << json_escape("the maximum is over the gates whose FP32 sigmoid is a normal number on the host and on the "
-                      "device; a gate where either is zero or subnormal is left out of it")
+                      "device and within the bound; a gate where either is zero or subnormal, or that is out of the "
+                      "bound, is left out of it")
        << ",\n";
     js << "      \"finite_gates\": " << (sigmoid_host.normal + sigmoid_host.subnormal + sigmoid_host.zero) << ",\n";
     js << "      \"host_normal\": " << sigmoid_host.normal << ",\n";
