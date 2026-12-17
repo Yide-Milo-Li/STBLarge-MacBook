@@ -26,6 +26,7 @@
 #include "models/qwen4_moe/metal/resident_stage.h"
 #include "models/qwen4_moe/metal/route_select.h"
 #include "real_coverage.h"
+#include "real_faults.h"
 #include "safetensors.h"
 #include "sublayer_compare.h"
 #include "sublayer_fixtures.h"
@@ -46,6 +47,7 @@ struct RealSublayerOptions {
     // Compare the BF16 run with the host reference. Without it only the device's runs are
     // compared with each other, and the result's host fields stay as they start.
     bool host_reference = true;
+    std::vector<SublayerProbe> *probes = nullptr;
 };
 
 struct RealSublayerResult {
@@ -404,6 +406,11 @@ inline bool run_real_sublayer(const Dispatcher &disp,
         req.output = &out_buf;
         req.output_slice = out_buf.slice(i * vec, vec);
         req.trace_flags = trace_of[i];
+        if (i == 2 && options.probes) {
+            for (auto &probe : *options.probes) {
+                if (!probe_sublayer(disp, req, image[0], probe, err)) return false;
+            }
+        }
         CommandBatch batch;
         MoeSublayerPlan plan;
         if (!disp.begin_batch(batch, err) || !encode_moe_sublayer(disp, batch, req, plan, err) || !disp.commit(batch, err) ||

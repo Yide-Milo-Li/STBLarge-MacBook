@@ -107,6 +107,42 @@ sublayer's first difference per comparison in `sublayers`. Projection
 0 is gate/up and 1 is down. For a projection output, `element` is the
 zero-based row. For a path word it is the four-row SIMD-group index.
 
+## Fault injection
+
+Run the suite with the same checkpoint and stores as the smoke test.
+
+```sh
+make -C stbl/metal/compute test-real-faults CKPT="$CKPT" SEED=1
+```
+
+The suite starts `test_real --mode faults --fault NAME` six times. Each
+process opens the stores and loads the global exception list. The slot
+cases use main layer 0, expert 0 and the smoke projection inputs. The
+sublayer cases use input 0 of the same layer and recompute the routes.
+Each probe changes only a private buffer or a copy of the candidate
+request. The clean sublayer must still pass all its comparisons.
+
+| NAME | Required observation |
+|---|---|
+| `none` | Both targets match their references. |
+| `output-bit` | Only bit 0 differs at gate/up FP32 row 7 and at BF16 `out` element 7. |
+| `swapped-offset` | Exchanging the gate/up descriptors of ranks 0 and 1 preserves their bindings. The first difference is `routed_gate_up_f32` at rank 0. |
+| `swapped-offset-unbound` | Exchanging just the offsets fails with `f11_binding`. The probe encodes zero dispatches and leaves every output byte at `0xee`. |
+| `altered-exception` | After the control reads the bounded window, one exponent bit changes. The first FP32 difference must be in the owning row. A dispatcher refusal of the window is also recorded and accepted. |
+| `rank-permutation` | Swapping IDs and weights for ranks 0/1 and then 0/4 must first differ at `routed_gate_up_f32`, rank 0. The 0/4 exchange must leave `out` unchanged. |
+
+The checker requires exit 0 for `none` and exit 1 for each injected fault.
+An unrelated failure, a crash or a missing comparison fails the suite.
+For a ranked difference, `expert` identifies the expert originally routed
+at that rank. Ranks 0 and 4 share a two-term accumulator, so their exchange
+tests whether the trace catches an error that the final output hides.
+
+Each invocation prints its new directory under
+`stbl/build/metal/compute/faults/`. It contains one JSON file per case and
+an identical copy under `runs/<run_id>/`. The suite checks the existing
+smoke and full reports byte for byte, even if a case fails. `test-metal`
+also exercises the probes on synthetic weights without a checkpoint.
+
 ## Report schema
 
 Reports from `test-real`, `test-real-smoke` and `test-metal` carry

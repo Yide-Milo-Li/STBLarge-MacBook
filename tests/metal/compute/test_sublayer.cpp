@@ -26,6 +26,7 @@
 #include "models/qwen4_moe/metal/resident_stage.h"
 #include "models/qwen4_moe/metal/route_select.h"
 #include "device_experts.h"
+#include "real_faults.h"
 #include "report.h"
 #include "routed_fixtures.h"
 #include "sublayer_compare.h"
@@ -285,7 +286,8 @@ SublayerRun run_sublayer(const Dispatcher &disp,
                          const MoeSublayerShape &shape,
                          const DeviceLayer &layer,
                          const RunSpec &spec,
-                         const std::vector<uint16_t> &x) {
+                         const std::vector<uint16_t> &x,
+                         const SublayerRun *fault_reference = nullptr) {
     SublayerRun out;
     out.shape = shape;
     ComputeError err;
@@ -409,6 +411,39 @@ SublayerRun run_sublayer(const Dispatcher &disp,
         return out;
     }
     req.parts = shared_first ? (spec.parts & ~static_cast<uint32_t>(kMoePartShared)) : spec.parts;
+
+    if (fault_reference) {
+        using fixtures::Fault;
+        using fixtures::SublayerProbe;
+        for (auto p : {SublayerProbe(Fault::kNone), SublayerProbe(Fault::kOutputBit),
+                       SublayerProbe(Fault::kSwappedOffset, 1), SublayerProbe(Fault::kUnbound, 1),
+                       SublayerProbe(Fault::kPermutation, 1), SublayerProbe(Fault::kPermutation, 4)}) {
+            if (!fixtures::probe_sublayer(disp, req, *fault_reference, p, err)) {
+                check(false, "fault probe: " + err.format());
+                continue;
+            }
+            const auto &d = p.difference;
+            if (p.fault == Fault::kUnbound) {
+                check(p.refusal == "f11_binding" && !p.dispatches && p.output_untouched,
+                      "unbound gate/up reached a dispatch or changed the output");
+                continue;
+            }
+            check(p.dispatches == fault_reference->sublayer_dispatches, "fault probe dispatch count");
+            ++g_submissions;
+            if (p.fault == Fault::kNone) {
+                check(!d.found && p.output_equal, "clean probe differs: " + d.text);
+            } else if (p.fault == Fault::kOutputBit) {
+                check(d.located && d.stage == "out" && d.element == 7 && (d.expected_bits ^ d.actual_bits) == 1,
+                      "wrong output-bit difference: " + d.text);
+            } else {
+                check(d.located && d.ranked && d.rank == 0 && d.expert == fault_reference->routes.expert_ids[0] &&
+                          d.stage == "routed_gate_up_f32" && d.expected_bits != d.actual_bits,
+                      "wrong ranked difference: " + d.text);
+                // Ranks 0 and 4 share a two-term accumulator. Only the trace exposes the exchange.
+                if (p.partner == 4) check(p.output_equal, "permutation 0/4 changed the combined output");
+            }
+        }
+    }
 
     CommandBatch batch;
     MoeSublayerPlan plan;
@@ -1582,6 +1617,23 @@ int main(int argc, char **argv) {
             if (bf16_runs[si].ok) tally_unanchored(bf16_runs[si]);
         }
         reports.push_back({"sublayer_recomputed_routes", g_failures == before});
+    }
+
+    {
+        const int before = g_failures;
+        // The first route in tie_at_cut has a nonzero ID, so a missing expert cannot look correct.
+        if (small_ready && bf16_runs[1].ok) {
+            RunSpec spec;
+            spec.slots = &set.f11_global.slots;
+            spec.gate_up_variant = {F11DecodeKind::kDec4Words, 0u};
+            spec.down_variant = {F11DecodeKind::kDec4Bytes, 0u};
+            spec.trace_flags = kTraceAll;
+            const auto clean = run_sublayer(disp, "faults", small, *layers[1], spec, x_small, &bf16_runs[1]);
+            expect_same("faults", "candidate after probes", bf16_runs[1], clean);
+        } else {
+            fail("faults", "no clean BF16 reference");
+        }
+        reports.push_back({"sublayer_faults", g_failures == before});
     }
 
     // 2b. A gate whose sigmoid the device rounds to another BF16 word than the host: a few ULP

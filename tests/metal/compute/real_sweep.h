@@ -19,6 +19,7 @@
 #include "metal/compute/reference.h"
 #include "metal/compute/types.h"
 #include "models/qwen4_moe/metal/expert_single.h"
+#include "real_faults.h"
 #include "real_full.h"
 
 namespace stbl::metal::compute::fixtures {
@@ -89,7 +90,8 @@ inline bool time_sweep_slot(const Dispatcher &disp,
                             SweepBuffers &b,
                             SweepSlotCost &cost,
                             ComputeError &err,
-                            SweepChecks *checks = nullptr) {
+                            SweepChecks *checks = nullptr,
+                            ProjectionProbe *probe = nullptr) {
     cost = SweepSlotCost{};
     const auto fail = [&err](const char *field, const std::string &msg) {
         err.field = field;
@@ -104,6 +106,9 @@ inline bool time_sweep_slot(const Dispatcher &disp,
     if (slot.nonfinite_weight_count) return fail("nonfinite_weights", "nonfinite weights in " + target_name(target));
     if (slot.desc.projections.size() != 2 || slot.source_bf16.size() != 2 || slot.slot_packed.size() != b.slot.bytes()) {
         return fail("slot", "the sweep unit takes a slot of a gate/up and a down projection");
+    }
+    if (probe && (!checks || slot.desc.projections[0].rows <= static_cast<int32_t>(kFaultElement))) {
+        return fail("probe", "projection probes need a checked gate/up output");
     }
     for (uint32_t p = 0; p < 2; ++p) {
         const auto &d = slot.desc.projections[p];
@@ -133,9 +138,12 @@ inline bool time_sweep_slot(const Dispatcher &disp,
         const auto t_host = std::chrono::steady_clock::now();
         gemv_bf16_ref(slot.source_bf16[p].data(), d.rows, d.k, x_of[p]->data(), b.ref_f32.data(), b.ref_bf16.data());
         cost.host_seconds += since(t_host);
+        const auto *records = slot.slot_packed.data() + d.relative_offset + f11::dense_bytes_k(d.rows, d.k);
+        const bool bounded = probe && p == 0;
         if (checks) {
-            const auto *records = slot.slot_packed.data() + d.relative_offset + f11::dense_bytes_k(d.rows, d.k);
-            if (!f11_k_group_stage_words(records, d.rows, 0, b.group_words, err)) return false;
+            if (!f11_k_group_stage_words(records, d.rows, bounded ? d.exception_range.offset : 0, b.group_words, err)) {
+                return false;
+            }
         }
         // Poison both representations so an unwritten row cannot match the previous dispatch.
         const auto clear_outputs = [&]() {
@@ -180,6 +188,20 @@ inline bool time_sweep_slot(const Dispatcher &disp,
         view.exceptions = global_exceptions.slice(0, global_exceptions.bytes());
         view.exception_base = d.exception_range.offset;
         view.exception_length = d.exception_range.length;
+        DeviceBuffer window;
+        const DeviceBuffer *exceptions = &global_exceptions;
+        if (bounded) {
+            if (view.exception_length > slot.combined_exceptions.size() ||
+                view.exception_base != slot.desc.combined_exception_range.offset) {
+                return fail("exceptions", "gate/up must start the slot's exception window");
+            }
+            if (!disp.alloc_shared(view.exception_length + f11::kSlack, window, err)) return false;
+            memset(window.contents(), 0, window.bytes());
+            if (view.exception_length) memcpy(window.contents(), slot.combined_exceptions.data(), view.exception_length);
+            view.exception_mode = ExceptionBindingMode::kBoundedWindow;
+            view.exceptions = window.slice(0, window.bytes());
+            exceptions = &window;
+        }
         const PathStatsTarget stats{&b.path, b.path.slice(0, rows / 4ull * 4ull)};
         for (const SweepPath path : {SweepPath::kControl, SweepPath::kCandidate}) {
             t_device = std::chrono::steady_clock::now();
@@ -187,9 +209,24 @@ inline bool time_sweep_slot(const Dispatcher &disp,
                 clear_outputs();
                 memset(b.path.contents(), 0xff, rows);
             }
-            if (!disp.run_gemv_f11(view, {&b.slot, &global_exceptions, &b.x, &b.y_bf16, &b.y_f32},
+            const bool inject = bounded && path == SweepPath::kCandidate;
+            if (inject && probe->fault == Fault::kException &&
+                !probe->alter(records, d.rows, view.exception_base, view.exception_length,
+                              static_cast<uint8_t *>(window.contents()))) {
+                return fail("exceptions", "no suitable exception in the private gate/up window");
+            }
+            if (!disp.run_gemv_f11(view, {&b.slot, exceptions, &b.x, &b.y_bf16, &b.y_f32},
                                    sweep_path_variant(path, p), &stats, err)) {
+                if (inject && probe->fault == Fault::kException &&
+                    (err.field == "exceptions" || err.field == "f11_binding")) {
+                    probe->refusal = err.field;
+                    err = {};
+                    return true;
+                }
                 return false;
+            }
+            if (inject && probe->fault == Fault::kOutputBit) {
+                static_cast<uint8_t *>(b.y_f32.contents())[4 * kFaultElement] ^= 1;
             }
             ++cost.dispatches;
             cost.device_seconds += since(t_device);

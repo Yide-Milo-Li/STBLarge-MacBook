@@ -3,11 +3,12 @@
 
 A run that stops early must still replace the report at --json with one that parses as strict
 JSON, says "failed", names the stage it stopped at, and has a copy under the run's own directory.
-Used by `make test-real-negative`.
+The fault suite also checks the clean control and each injected difference.
 """
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -15,6 +16,110 @@ from pathlib import Path
 def reject_constant(name):
     # json.loads accepts NaN and Infinity by default; a strict JSON reader does not.
     raise ValueError(f"non-JSON constant {name}")
+
+
+def read_report(path, runs_dir):
+    data = Path(path).read_bytes()
+    report = json.loads(data.decode("utf-8"), parse_constant=reject_constant)
+    run_id = report.get("run_id")
+    if not isinstance(run_id, str) or not run_id or Path(run_id).name != run_id or run_id == "..":
+        raise ValueError("missing or invalid run_id")
+    copies = list(Path(runs_dir, run_id).glob("*.json"))
+    if len(copies) != 1 or copies[0].read_bytes() != data:
+        raise ValueError("expected one byte-identical archived report")
+    return report
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def check_difference(diff, stage, element=None, expert=None):
+    require(diff and diff["stage"] == stage, f"expected first difference at {stage}, got {diff}")
+    rank = None if expert is None else 0
+    require(diff["rank"] == rank and diff["expert"] == expert, f"wrong route in {diff}")
+    limit = 2048 if stage == "out" else 1024
+    require(type(diff["element"]) is int and 0 <= diff["element"] < limit, f"invalid element in {diff}")
+    if element is not None:
+        require(diff["element"] == element, f"expected element {element}, got {diff}")
+    bits = (diff["expected_bits"], diff["actual_bits"])
+    require(all(re.fullmatch(r"0x[0-9a-f]{8}", b) for b in bits) and bits[0] != bits[1],
+            f"missing or identical bit patterns in {diff}")
+    if stage == "out":
+        require(all(int(b, 16) <= 0xffff for b in bits), "expected BF16 output words")
+    return int(bits[0], 16) ^ int(bits[1], 16)
+
+
+def check_fault(report, fault, seed, baseline):
+    clean = fault == "none"
+    require(report["kind"] == "real_checkpoint_faults" and report["mode"] == "faults" and
+            report["fault"] == fault and report["seed"] == seed and report["group"] == "main" and
+            report["layer"] == 0, "wrong fault or target")
+    require(report["passed"] is clean and report["status"] == ("passed" if clean else "failed"),
+            "unexpected fault verdict")
+    error = report["error"]
+    unbound = fault == "swapped-offset-unbound"
+    refused = not clean and error["stage"] == "dispatch"
+    if clean:
+        require(error is None, "clean control reported an error")
+    elif unbound:
+        require(refused and error["field"] == "f11_binding", "expected a binding refusal")
+    elif refused:
+        require(fault == "altered-exception" and error["field"] in ("exceptions", "f11_binding"),
+                "unexpected dispatch refusal")
+    else:
+        require(error["stage"] == "comparison" and error["field"] == "candidate", "wrong failure stage")
+    if not clean:
+        for key in ("repo_revision", "device", "kernel_sha256", "phase0_kernel_sha256", "expected_revision"):
+            require(report[key] == baseline[key], f"{key} differs from clean control")
+
+    if fault in ("none", "output-bit", "altered-exception"):
+        slot = report["slot"]
+        require(slot["expert"] == 0 and slot["dispatches"] == (2 if refused else 6) and slot["nonfinite"] == 0,
+                "wrong slot, dispatch count or nonfinite result")
+        row = 7
+        if fault == "altered-exception":
+            exc = slot["exception"]
+            row = exc["row"]
+            require(0 < row < 1024 and exc["index"] >= 0 and 64 <= exc["before"] <= 120 and
+                    exc["before"] ^ exc["after"] == 128, "expected a single changed exception bit")
+        if clean or refused:
+            require(slot["first_difference"] is None and slot["failure_count"] == 0 and
+                    slot["f32_diffs"] == slot["bf16_diffs"] == 0, "unexpected projection difference")
+        else:
+            require(slot["projection"] == 0 and slot["comparison"] == "candidate" and slot["f32_diffs"] == 1 and
+                    slot["bf16_diffs"] in (0, 1) and slot["failure_count"] == 1 + slot["bf16_diffs"],
+                    "expected only the candidate gate/up row to differ")
+            mask = check_difference(slot["first_difference"], "output_f32", row)
+            if fault == "output-bit":
+                require(mask == 1 and slot["bf16_diffs"] == 0, "expected one changed FP32 bit")
+    if fault == "altered-exception":
+        return
+
+    ids = report["expert_ids"]
+    require(len(ids) == len(set(ids)) == 8 and all(type(i) is int and 0 <= i < 256 for i in ids),
+            "invalid layer 0 routes")
+    if not clean:
+        require(ids == baseline["expert_ids"], "routes differ from clean control")
+    partners = [0] if clean or fault == "output-bit" else [1]
+    if fault == "rank-permutation":
+        partners.append(4)
+    require([s["partner_rank"] for s in report["sublayers"]] == partners, "wrong rank pairs")
+    for sub in report["sublayers"]:
+        diff = sub["first_difference"]
+        require(sub["dispatches"] == (0 if unbound else 23), "unexpected sublayer dispatch count")
+        if unbound:
+            require(diff is None and sub["output_untouched"] is True, "refusal changed the output")
+        elif clean:
+            require(diff is None and sub["output_equal"] is True, "clean sublayer differs")
+        elif fault == "output-bit":
+            require(check_difference(diff, "out", 7) == 1 and sub["output_equal"] is False,
+                    "expected one changed BF16 bit")
+        else:
+            check_difference(diff, "routed_gate_up_f32", expert=ids[0])
+            if sub["partner_rank"] == 4:
+                require(sub["output_equal"] is True, "rank 0/4 exchange changed the final output")
 
 
 def main():
@@ -27,11 +132,10 @@ def main():
     ap.add_argument("--forbid", action="append", default=[], help="text that must not appear in the report")
     args = ap.parse_args()
 
-    text = Path(args.json).read_text(encoding="utf-8")
     try:
-        report = json.loads(text, parse_constant=reject_constant)
-    except ValueError as e:
-        sys.exit(f"FAIL: {args.json} is not valid JSON: {e}")
+        report = read_report(args.json, args.runs_dir)
+    except (OSError, ValueError) as e:
+        sys.exit(f"FAIL: {args.json}: {e}")
 
     problems = []
     if args.part is not None and (
@@ -49,15 +153,8 @@ def main():
     if not error.get("message"):
         problems.append("error.message is empty")
     for needle in args.forbid:
-        if needle and needle in text:
+        if needle and needle in Path(args.json).read_text(encoding="utf-8"):
             problems.append(f"report contains the local path {needle!r}")
-
-    run_id = report.get("run_id")
-    copies = sorted(Path(args.runs_dir, str(run_id)).glob("*.json")) if run_id else []
-    if len(copies) != 1:
-        problems.append(f"want exactly one report under the run directory of {run_id!r}, found {len(copies)}")
-    elif copies[0].read_text(encoding="utf-8") != text:
-        problems.append("the per-run copy differs from the latest report")
 
     if problems:
         sys.exit("FAIL: " + args.json + ": " + "; ".join(problems))

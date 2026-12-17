@@ -1012,6 +1012,56 @@ int main(int argc, char **argv) {
             reports.push_back({"full_sweep_slot", kQwen4GateUpRows, kQwen4HiddenSize, 0, g_failures == before});
         }
 
+        {
+            using fixtures::Fault;
+            const int before = g_failures;
+            fixtures::SweepBuffers buffers;
+            const bool ready = fixtures::alloc_sweep_buffers(*disp, buffers, err);
+            CHECK(ready, "faults", err.format());
+            for (Fault fault : {Fault::kOutputBit, Fault::kException, Fault::kNone}) {
+                if (!ready) break;
+                fixtures::CoverageLedger ledger;
+                fixtures::SweepTotals totals;
+                fixtures::FullFailures failures;
+                fixtures::SweepChecks checks{ledger, totals, failures};
+                fixtures::SweepSlotCost cost;
+                fixtures::ProjectionProbe probe;
+                probe.fault = fault;
+                if (!fixtures::time_sweep_slot(*disp, slot, global_exc_buf, x_ffn, x_down, buffers, cost, err,
+                                               &checks, &probe)) {
+                    fail("faults", err.format());
+                    continue;
+                }
+                CHECK(memcmp(static_cast<uint8_t *>(global_exc_buf.contents()) + exc_base0, esc0.data(), esc0.size()) == 0 &&
+                          std::equal(esc0.begin(), esc0.end(), slot.combined_exceptions.begin()),
+                      "fault_isolation", "gate/up exceptions changed outside the private window");
+                if (fault == Fault::kNone) {
+                    CHECK(!failures.count && totals.passed(1), "fault_none", "clean sweep failed after probes");
+                    continue;
+                }
+                if (fault == Fault::kException) {
+                    CHECK(probe.row > 0 && probe.row < kQwen4GateUpRows && (probe.original ^ probe.altered) == 128,
+                          "exception_bit", "expected one changed exponent bit");
+                    if (!probe.refusal.empty()) {
+                        CHECK(cost.dispatches == 2 && !failures.count, "exception_refusal", "wrong refusal point");
+                        continue;
+                    }
+                }
+                CHECK(cost.dispatches == 6 && totals.f32_diffs == 1 && !totals.nonfinite && !failures.first.empty(),
+                      "fault_detection", "expected a single bad FP32 row");
+                for (const auto &f : failures.first) {
+                    const auto &d = f.difference;
+                    CHECK(f.projection == 0 && f.comparison == "candidate" && d.located && d.element == probe.row &&
+                              d.actual_bits != d.expected_bits, "fault_location", d.text);
+                    if (fault == Fault::kOutputBit) {
+                        CHECK(failures.count == 1 && d.stage == "output_f32" && d.element == 7 &&
+                                  (d.expected_bits ^ d.actual_bits) == 1, "fault_output_bit", d.text);
+                    }
+                }
+            }
+            reports.push_back({"projection_faults", kQwen4GateUpRows, kQwen4HiddenSize, 0, g_failures == before});
+        }
+
         // 8a. Each SwiGLU FP32 comparison between an F11 path and the BF16 path must fail on a
         // one-bit difference, and on nothing else: one failure, at the flipped word.
         {

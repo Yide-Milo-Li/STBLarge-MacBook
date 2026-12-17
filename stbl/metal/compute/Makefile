@@ -88,7 +88,7 @@ report_scan := $(BUILD_DIR)/phase2-stage-scan.json
 report_bench = $(BUILD_DIR)/phase2-bench-run$(RUN).json
 DROP_REPORTS := drop-synthetic-report drop-routed-report drop-sublayer-report drop-real-report drop-scan-report drop-bench-report
 
-.PHONY: all test-host test-sanitize test-metal test-routed test-sublayer test-real test-real-smoke test-real-negative stage-scan bench clean force_rebuild $(DROP_REPORTS) drop-smoke-reports
+.PHONY: all test-host test-sanitize test-metal test-routed test-sublayer test-real test-real-smoke test-real-negative test-real-faults stage-scan bench clean force_rebuild $(DROP_REPORTS) drop-smoke-reports
 
 all: $(BUILD_DIR)/test_host $(BUILD_DIR)/test_metal $(BUILD_DIR)/test_routed $(BUILD_DIR)/test_sublayer $(BUILD_DIR)/test_real $(BUILD_DIR)/stage_scan $(BUILD_DIR)/phase2_bench
 
@@ -248,6 +248,13 @@ test-real-smoke: drop-smoke-reports $(BUILD_DIR)/test_real $(COMPUTE_KERNELS) $(
 			--runs-dir "$(BUILD_DIR)/runs" || exit 1; \
 	done
 
+# The suite chooses its own report paths, even when JSON or MODE is set for another target.
+test-real-faults: $(BUILD_DIR)/test_real $(COMPUTE_KERNELS) $(PHASE0_KERNELS)
+	@test -n $(call quote,$(CKPT)) || (echo "CKPT is required" >&2; exit 2)
+	python3 "$(TEST_DIR)/run_real_faults.py" --build "$(BUILD_DIR)" --seed $(call quote,$(SEED)) \
+		--ckpt $(call quote,$(CKPT_CLEAN)) --f11 $(call quote,$(F11_DIR)) --f11res $(call quote,$(F11RES_DIR)) \
+		--kernels "$(COMPUTE_KERNELS)" --phase0-kernels "$(PHASE0_KERNELS)"
+
 # Exception words per SIMD-group over every expert projection of the store, checked against the
 # planning scan of the pinned checkpoint (pass --no-expect by hand for another store).
 stage-scan: drop-scan-report $(BUILD_DIR)/stage_scan | $(BUILD_DIR)/runs
@@ -290,7 +297,7 @@ test-real-negative: $(BUILD_DIR)/test_real $(COMPUTE_KERNELS) $(PHASE0_KERNELS)
 	@rm -rf "$(NEG_DIR)" && mkdir -p "$(NEG_DIR)"
 	@: > "$(NEG_DIR)/empty.metal"
 	@for c in missing-kernels empty-phase0 no-phase0 no-checkpoint bad-mode bad-part full-no-checkpoint \
-		bad-option bad-seed no-mode-value; do \
+		bad-option bad-seed no-mode-value bad-fault fault-outside-suite; do \
 		printf '%s\n' $(NEG_PLANTED) > "$(NEG_DIR)/$$c.json" && \
 		[ "$$(cat "$(NEG_DIR)/$$c.json")" = $(NEG_PLANTED) ] || \
 		{ echo "negative: could not plant $$c.json" >&2; exit 1; }; done
@@ -334,7 +341,12 @@ test-real-negative: $(BUILD_DIR)/test_real $(COMPUTE_KERNELS) $(PHASE0_KERNELS)
 	@echo "negative: option without its value"
 	@$(NEG_RUN) --json "$(NEG_DIR)/no-mode-value.json" --mode 2>/dev/null; $(call NEG_EXIT_IS,2)
 	@$(NEG_CHECK) --json "$(NEG_DIR)/no-mode-value.json" --runs-dir "$(NEG_DIR)/runs" --stage usage --field mode
-	@echo "test-real-negative: PASS (10 failing runs, each with the expected exit status and a parseable failed report)"
+	@echo "negative: unknown fault or fault outside the suite"
+	@$(NEG_RUN) --mode faults --fault bogus --json "$(NEG_DIR)/bad-fault.json" 2>/dev/null; $(call NEG_EXIT_IS,2)
+	@$(NEG_CHECK) --json "$(NEG_DIR)/bad-fault.json" --runs-dir "$(NEG_DIR)/runs" --stage usage --field fault
+	@$(NEG_RUN) --mode full --fault output-bit --json "$(NEG_DIR)/fault-outside-suite.json" 2>/dev/null; $(call NEG_EXIT_IS,2)
+	@$(NEG_CHECK) --json "$(NEG_DIR)/fault-outside-suite.json" --runs-dir "$(NEG_DIR)/runs" --stage usage --field fault --part all
+	@echo "test-real-negative: PASS (12 failing runs, each with the expected exit status and a parseable failed report)"
 
 clean:
 	rm -rf "$(BUILD_DIR)"

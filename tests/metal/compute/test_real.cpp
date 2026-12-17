@@ -995,6 +995,91 @@ void write_full_results(std::ostringstream &js, const FullRun &r, bool closed) {
     js << "\n  ]\n}\n";
 }
 
+int run_faults(const ModeRun &run, const std::string &name, fixtures::Fault fault) {
+    namespace fx = fixtures;
+    using fx::Fault;
+    ComputeError err;
+    std::ostringstream body;
+    body << std::boolalpha << "  \"fault\": " << json_escape(name) << ", \"group\": \"main\", \"layer\": 0,\n";
+    bool passed = true;
+    std::string refusal;
+    if (fault == Fault::kNone || fault == Fault::kOutputBit || fault == Fault::kException) {
+        ValidatedExpertSlot slot;
+        fx::SweepBuffers buffers;
+        fx::CoverageLedger ledger;
+        fx::SweepTotals totals;
+        fx::FullFailures failures;
+        fx::SweepChecks checks{ledger, totals, failures};
+        fx::SweepSlotCost cost;
+        fx::ProjectionProbe probe;
+        probe.fault = fault;
+        if (!load_and_validate_expert_slot(run.store, ExpertGroup::kMain, 0, 0, kQwen4SlotBytes, true, slot, err) ||
+            !fx::alloc_sweep_buffers(run.disp, buffers, err) ||
+            !fx::time_sweep_slot(run.disp, slot, run.global_exc,
+                                 make_dense_bf16_vec(kQwen4HiddenSize, run.seed + 101ull, 1.0f),
+                                 make_dense_bf16_vec(kQwen4MoeInter, run.seed + 202ull, 1.0f),
+                                 buffers, cost, err, &checks, &probe)) {
+            return run.fail_run("projection_probe", err.field, err.format(), 1);
+        }
+        refusal = probe.refusal;
+        passed = refusal.empty() && !failures.count && totals.passed(1);
+        const auto *first = failures.first.empty() ? nullptr : &failures.first.front();
+        body << "  \"slot\": {\"expert\": " << slot.desc.expert << ", \"dispatches\": " << cost.dispatches
+             << ", \"failure_count\": " << failures.count << ", \"f32_diffs\": " << totals.f32_diffs
+             << ", \"bf16_diffs\": " << totals.bf16_diffs << ", \"nonfinite\": " << totals.nonfinite
+             << ", \"projection\": " << (first ? std::to_string(first->projection) : "null")
+             << ", \"comparison\": " << (first ? json_escape(first->comparison) : "null")
+             << ", \"first_difference\": " << (first ? difference_json(first->difference) : "null");
+        if (fault == Fault::kException) {
+            body << ", \"exception\": {\"row\": " << probe.row << ", \"index\": " << probe.exception_index
+                 << ", \"before\": " << unsigned(probe.original) << ", \"after\": " << unsigned(probe.altered) << "}";
+        }
+        body << "},\n";
+    }
+
+    if (fault != Fault::kException) {
+        std::vector<fx::SublayerProbe> probes;
+        if (fault == Fault::kPermutation || fault == Fault::kSwappedOffset || fault == Fault::kUnbound) {
+            probes.emplace_back(fault, 1);
+            if (fault == Fault::kPermutation) probes.emplace_back(fault, 4);
+        } else {
+            probes.emplace_back(fault);
+        }
+        const auto x = make_dense_bf16_vec(kQwen4HiddenSize, fx::sublayer_input_seed(run.seed, 0, 0), 1.0f);
+        fx::RealSublayerResult sub;
+        if (!fx::run_real_sublayer(run.disp, run.store, 0, run.global_exc, x, {true, &probes}, sub, err)) {
+            return run.fail_run("sublayer_probe", err.field, err.format(), 1);
+        }
+        if (!sub.passed) {
+            return run.fail_run("sublayer_baseline", "comparison", "clean layer 0 failed alongside the probe", 1);
+        }
+        body << "  \"expert_ids\": [";
+        for (int i = 0; i < 8; ++i) body << (i ? ", " : "") << sub.expert_ids[i];
+        body << "],\n  \"sublayers\": [";
+        for (size_t i = 0; i < probes.size(); ++i) {
+            const auto &p = probes[i];
+            if (!p.refusal.empty()) refusal = p.refusal;
+            passed = passed && p.refusal.empty() && !p.difference.found;
+            body << (i ? ", " : "") << "{\"partner_rank\": " << p.partner << ", \"dispatches\": " << p.dispatches
+                 << ", \"first_difference\": " << difference_json(p.difference);
+            if (p.refusal.empty()) body << ", \"output_equal\": " << p.output_equal;
+            else body << ", \"output_untouched\": " << p.output_untouched;
+            body << "}";
+        }
+        body << "],\n";
+    }
+    std::ostringstream js;
+    js << header_json(run.header, passed);
+    write_environment_json(js, run.spec, run.store, run.disp);
+    js << body.str() << "  \"error\": ";
+    if (passed) js << "null";
+    else if (refusal.empty()) js << R"({"stage":"comparison","field":"candidate","message":"candidate differs from BF16"})";
+    else js << "{\"stage\":\"dispatch\",\"field\":" << json_escape(refusal) << ",\"message\":\"candidate refused\"}";
+    js << "\n}\n";
+    if (!run.persist(js.str())) return 1;
+    return passed ? 0 : 1;
+}
+
 int run_full(const ModeRun &run) {
     namespace fx = fixtures;
     const auto &es = run.store.catalog().expert_store;
@@ -1092,6 +1177,8 @@ int main(int argc, char **argv) {
     std::string kernels_path = "kernels.metal";
     std::string phase0_kernels_path = "../../../metal/bench/phase0_kernels.metal";
     std::string mode = "sample";
+    std::string fault_name;
+    bool has_fault = false;
     std::string part = "all";
     std::string json_path;
     std::string runs_dir;
@@ -1107,6 +1194,7 @@ int main(int argc, char **argv) {
         {"--f11res", &f11res},   {"--kernels", &kernels_path},
         {"--phase0-kernels", &phase0_kernels_path},
         {"--mode", &mode},       {"--part", &part},
+        {"--fault", &fault_name},
         {"--seed", &seed_text},  {"--json", &json_path},
         {"--runs-dir", &runs_dir},
     };
@@ -1115,6 +1203,7 @@ int main(int argc, char **argv) {
         for (const auto &o : options) {
             if (strcmp(argv[i], o.first) == 0) value = o.second;
         }
+        if (value == &fault_name) has_fault = true;
         if (!value) {
             if (arg_error.empty()) {
                 arg_error_field = "arguments";
@@ -1139,7 +1228,8 @@ int main(int argc, char **argv) {
     }
 
     RunHeader header;
-    header.kind = mode == "full" ? "real_checkpoint_full" :
+    header.kind = mode == "faults" ? "real_checkpoint_faults" :
+                  mode == "full" ? "real_checkpoint_full" :
                   mode == "smoke" ? "real_checkpoint_smoke" : "real_checkpoint_sample";
     if (mode == "full") header.part = part;
     header.run_id = make_run_id();
@@ -1195,7 +1285,8 @@ int main(int argc, char **argv) {
     };
 
     const char *const usage = "usage: test_real --ckpt DIR --f11 DIR --f11res DIR [--kernels FILE] "
-                              "[--phase0-kernels FILE] [--mode sample|smoke|full] [--part all|projections|sublayers] "
+                              "[--phase0-kernels FILE] [--mode sample|smoke|full|faults] [--fault NAME] "
+                              "[--part all|projections|sublayers] "
                               "[--seed N] [--json FILE] [--runs-dir DIR]";
     if (!arg_error.empty()) {
         return fail_run("usage", arg_error_field, arg_error + "; " + usage, 2);
@@ -1203,8 +1294,13 @@ int main(int argc, char **argv) {
     if (ckpt.empty() || f11.empty() || f11res.empty()) {
         return fail_run("usage", "", usage, 2);
     }
-    if (mode != "sample" && mode != "smoke" && mode != "full") {
-        return fail_run("mode", "mode", "unknown mode '" + mode + "' (use sample, smoke or full)", 2);
+    if (mode != "sample" && mode != "smoke" && mode != "full" && mode != "faults") {
+        return fail_run("mode", "mode", "unknown mode '" + mode + "' (use sample, smoke, full or faults)", 2);
+    }
+    fixtures::Fault fault = fixtures::Fault::kNone;
+    if (mode == "faults" ? !fixtures::parse_fault(fault_name, fault) : has_fault) {
+        return fail_run("usage", "fault", "use --mode faults with --fault none, output-bit, swapped-offset, "
+                        "swapped-offset-unbound, altered-exception or rank-permutation", 2);
     }
     if (part != "all" && (mode != "full" || !partial)) {
         return fail_run("part", "part", "use PART=all, or PART=projections or sublayers with MODE=full", 2);
@@ -1270,6 +1366,10 @@ int main(int argc, char **argv) {
         return fail_run("read_global_exceptions", werr.field, "reading global exc.bin failed: " + werr.format(), 1);
     }
 
+    if (mode == "faults") {
+        return run_faults(ModeRun{header, json_path, runs_dir, report_name, fail_run, persist, *disp, *store, global_exc_buf, spec, seed},
+                          fault_name, fault);
+    }
     if (mode == "full") {
         return run_full(ModeRun{header, json_path, runs_dir, report_name, fail_run, persist, *disp, *store, global_exc_buf, spec, seed});
     }
