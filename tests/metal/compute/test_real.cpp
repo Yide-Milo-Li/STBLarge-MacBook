@@ -422,6 +422,7 @@ void print_sublayer_summary(const fixtures::RealSublayerResult &sub, const std::
     printf("; %s, slot layouts %s, routes %s\n", sub.dispatches_as_planned ? "as planned" : "NOT as planned",
            sub.slot_layouts_as_planned ? "as planned" : "NOT as planned",
            sub.routes_same_in_every_run ? "the same from every run's router" : "NOT the same from every run's router");
+    if (!sub.plan_fault.empty()) printf("  plan fault: %s\n", sub.plan_fault.c_str());
     for (const SubCheck &c : sublayer_checks(sub, "f11_candidate_vs_bf16")) {
         const std::string line = c.ran                 ? difference_line(*c.difference)
                                  : c.difference->found ? difference_line(*c.difference) + "; stages " + not_run_text(c)
@@ -682,6 +683,7 @@ void write_sublayer_json(std::ostringstream &js, const SublayerRun &s) {
        << ", \"allocated_scratch_bytes\": " << r.allocated_scratch_bytes << ",\n";
     js << "     \"dispatches_as_planned\": " << (r.dispatches_as_planned ? "true" : "false")
        << ", \"slot_layouts_as_planned\": " << (r.slot_layouts_as_planned ? "true" : "false")
+       << ", \"plan_fault\": " << (r.plan_fault.empty() ? "null" : json_escape(r.plan_fault))
        << ", \"routes_same_in_every_run\": " << (r.routes_same_in_every_run ? "true" : "false")
        << ", \"kernels_are\": \"requested\", \"runs\": " << sublayer_runs_json(r, "     ") << ",\n";
     const std::vector<SubCheck> checks = sublayer_checks(r, "f11_candidate_vs_bf16");
@@ -1701,6 +1703,7 @@ int main(int argc, char **argv) {
     js << "    \"runs\": " << sublayer_runs_json(sub, "    ") << ",\n";
     js << "    \"dispatches_as_planned\": " << (sub.dispatches_as_planned ? "true" : "false") << ",\n";
     js << "    \"slot_layouts_as_planned\": " << (sub.slot_layouts_as_planned ? "true" : "false") << ",\n";
+    js << "    \"plan_fault\": " << (sub.plan_fault.empty() ? "null" : json_escape(redact.apply(sub.plan_fault))) << ",\n";
     js << "    \"routes_same_in_every_run\": " << (sub.routes_same_in_every_run ? "true" : "false") << ",\n";
     js << "    \"trace_flags\": " << sub.trace_flags << ",\n";
     js << "    \"trace\": {\"f32\": " << ((sub.trace_flags & kMoeTraceF32) ? "true" : "false")
