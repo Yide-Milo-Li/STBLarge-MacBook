@@ -1,0 +1,370 @@
+#pragma STDC FP_CONTRACT OFF
+
+// No arguments exercises a deterministic fixture. The checkpoint mode repeats
+// the checks with the actual router and source weights, still without Metal.
+#include <algorithm>
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "selection_output.h"
+#include "selection_schedule.h"
+#include "selection_weights.h"
+#include "host_env.h"
+
+namespace {
+using namespace stbl::metal;
+using namespace stbl::metal::compute;
+using namespace stbl::metal::compute::selection;
+
+#define REQUIRE(expr)                                                                                                  \
+    do {                                                                                                               \
+        if (!(expr)) return "failed at line " + std::to_string(__LINE__) + ": " #expr;                                 \
+    } while (0)
+
+std::string test_pool_inputs() {
+    // Captured from phase0_bench.mm::gen_weight_bf16 with SplitMix64(1).
+    const uint16_t first[] = {0xbc91, 0xbcf8, 0x3d71, 0xbe60, 0x3c49, 0x3d67, 0x3bf4, 0x3e6f};
+    uint16_t low[128], high[128];
+    generate_matrix(PoolKind::Phase0, 1, 4, 32, low);
+    generate_matrix(PoolKind::High, 1, 4, 32, high);
+    REQUIRE(std::equal(std::begin(first), std::end(first), low));
+    REQUIRE(std::equal(std::begin(first), std::end(first), high));
+    REQUIRE(low[110] == 0x3655 && high[110] == 0x3655);
+    REQUIRE(high[10] == 0x3790 && high[12] == 0x41c9 && high[30] == 0xc386);
+    unsigned changes = 0;
+    for (int i = 0; i < 128; ++i) changes += low[i] != high[i];
+    REQUIRE(changes == 17);
+    std::set<uint64_t> seeds;
+    for (unsigned i = 0; i < kSelectionSlots; ++i)
+        for (unsigned p = 0; p < 2; ++p) REQUIRE(seeds.insert(matrix_seed(i, p)).second);
+    std::vector<uint8_t> esc;
+    for (unsigned p = 0; p < 2; ++p) {
+        const int rows = p ? kDownRows : kGateUpRows, k = p ? kDownK : kGateUpK;
+        std::vector<uint16_t> src(rows * k), decoded(rows * k);
+        generate_matrix(PoolKind::Forced, matrix_seed(0, p), rows, k, src.data());
+        std::vector<uint8_t> block(f11::expert_block_bytes(rows, k));
+        const size_t start = esc.size();
+        REQUIRE(f11::encode_k(src.data(), rows, k, block.data(), esc, 0));
+        REQUIRE(esc.size() - start == size_t(rows / 2) * 509);
+        REQUIRE(f11::records_ok_k(block.data(), rows, k, start, esc.size() - start));
+        REQUIRE(f11::decode_k(block.data(), rows, k, esc.data() + start, start, esc.size() - start, decoded.data()));
+        REQUIRE(src == decoded);
+        auto *records = block.data() + f11::dense_bytes_k(rows, k);
+        std::vector<uint32_t> predicted;
+        ComputeError ce;
+        REQUIRE(f11_k_group_stage_words(records, rows, 0, predicted, ce));
+        REQUIRE(forced_records_ok(records, rows, predicted));
+        records[0] ^= 1;
+        REQUIRE(!forced_records_ok(records, rows, predicted));
+        std::vector<uint32_t> observed = predicted;
+        for (size_t i = 1; i < observed.size(); i += 2) observed[i] |= kF11PathDirectBit;
+        PathTotals scalar, direct;
+        REQUIRE(!scalar.add(predicted, 256, observed.data()).mismatches);
+        REQUIRE(scalar.mixed_threadgroups == predicted.size() / 4 && scalar.staged == predicted.size() / 2);
+        REQUIRE(scalar.overflow_fallback == scalar.staged && !scalar.direct_by_design);
+        observed[3] ^= 1;
+        REQUIRE(scalar.add(predicted, 256, observed.data()).first_mismatch_group == 3);
+        observed[3] ^= 1;
+        REQUIRE(direct.add(predicted, 0, observed.data()).mismatches == predicted.size() / 2);
+        for (auto &word : observed) word |= kF11PathDirectBit;
+        REQUIRE(!direct.add(predicted, 0, observed.data()).mismatches);
+        REQUIRE(direct.direct_by_design == predicted.size() && !direct.overflow_fallback && !direct.staged);
+    }
+    MemorySample start;
+    start.pressure = 1;
+    auto now = start;
+    ++now.pageins;
+    REQUIRE(!memory_pressure(start, now));
+    ++now.swapouts;
+    REQUIRE(memory_pressure(start, now));
+    now = start;
+    now.pressure = 2;
+    REQUIRE(memory_pressure(start, now));
+    return "";
+}
+
+std::string fixture(SelectionManifest &groups) {
+    // All layers share the same eight IDs. Only odd layers have a disjoint
+    // second input. Choosing by expert ID alone would discard 368 valid slots.
+    const auto router = [](SelectionGroup &g) -> std::string {
+        g.routes.top_k = kRanks;
+        for (uint32_t r = 0; r < kRanks; ++r) {
+            g.routes.expert_ids[r] = r + (g.input && g.layer % 2 ? kRanks : 0);
+            g.routes.weights[r] = 0.125f;
+        }
+        return "";
+    };
+    auto err = choose_groups(router, groups);
+    if (!err.empty()) return err;
+    for (uint32_t i = 0; i < groups.size(); ++i) {
+        auto &g = groups[i];
+        REQUIRE(g.layer == (i < 40 ? i : 2 * (i - 40) + 1));
+        for (uint32_t r = 0; r < kRanks; ++r) {
+            auto &s = g.slots[r];
+            s.down_input.assign(kDownK, f32_to_bf16_rne(float(r + 1)));
+            auto &d = s.expert;
+            d.group_layer = g.layer;
+            d.expert = g.routes.expert_ids[r];
+            d.slot_range = {g.layer, d.expert * kPackedStride, kPackedStride};
+            d.projections.resize(2);
+            for (uint32_t p = 0; p < 2; ++p) {
+                auto &a = d.projections[p];
+                a.projection_index = p;
+                a.rows = p ? kDownRows : kGateUpRows;
+                a.k = p ? kDownK : kGateUpK;
+                a.relative_offset = p ? kGateUpPackedBytes : 0;
+                a.packed_bytes = p ? kDownPackedBytes : kGateUpPackedBytes;
+                a.packed_range = {g.layer, d.slot_range.offset + a.relative_offset, a.packed_bytes};
+                a.source_range.length = a.raw_bf16_bytes = 2ull * a.rows * a.k;
+            }
+        }
+    }
+    SelectionManifest bad;
+    REQUIRE(!choose_groups(
+                 [&](SelectionGroup &g) {
+                     router(g);
+                     g.routes.expert_ids[1] = g.routes.expert_ids[0];
+                     return std::string{};
+                 },
+                 bad)
+                 .empty());
+    REQUIRE(!choose_groups(
+                 [&](SelectionGroup &g) {
+                     router(g);
+                     if (g.input) g.routes.expert_ids[0] = 0;
+                     return std::string{};
+                 },
+                 bad)
+                 .empty());
+    return check_placement(groups);
+}
+
+std::string test_inputs(const SelectionManifest &groups) {
+    for (uint32_t i = 0; i < kSelectionGroups; ++i) {
+        const auto &g = groups[i];
+        REQUIRE(g.x == make_dense_bf16_vec(kGateUpK, fixtures::sublayer_input_seed(1, g.layer, g.input)));
+        for (const auto &w : workload_specs()) {
+            for (uint32_t r = 0; r < kRanks; ++r) {
+                const auto req = resolve_item(groups, w, w.per_slot ? i * kRanks + r : i);
+                REQUIRE(&req.group == &g && req.count == (w.per_slot ? 1u : kRanks));
+                REQUIRE(req.first == (w.per_slot ? r : 0));
+                const auto &x = req.input(w.per_slot ? 0 : r);
+                REQUIRE(&x == (w.has_gate_up ? &g.x : &g.slots[r].down_input));
+                REQUIRE(x.size() == size_t(w.has_gate_up ? kGateUpK : kDownK));
+            }
+        }
+    }
+    std::vector<uint16_t> matrix(kGateUpRawBytes / 2, 0), x(kGateUpK, 0), mid;
+    x[0] = matrix[0] = f32_to_bf16_rne(1);
+    matrix[kDownK * kGateUpK] = f32_to_bf16_rne(2);
+    REQUIRE(prepare_down_input(matrix, x, mid).empty());
+    REQUIRE(mid.size() == kDownK && mid[0] == 0x3fbb && mid[1] == 0);
+    matrix[0] = 0x7f80;
+    REQUIRE(!prepare_down_input(matrix, x, mid).empty());
+    return "";
+}
+
+std::string test_distances(const SelectionManifest &groups) {
+    // A 128-slot rotation fails even when the same intervening ranges
+    // are touched repeatedly.
+    const auto &eight = workload_specs()[3];
+    PackedHistory small;
+    for (unsigned pass = 0; pass < 4; ++pass) {
+        for (unsigned i = pass ? 1 : 0; i < 16; ++i) small.visit(resolve_item(groups, eight, i), kDownPackedBytes);
+    }
+    const auto distance = small.visit(resolve_item(groups, eight, 0), kDownPackedBytes);
+    REQUIRE(distance == 120 * kDownPackedBytes && distance < kMinReuseDistanceBytes);
+    for (bool reverse : {false, true}) {
+        for (const auto &w : workload_specs()) {
+            const uint32_t n = w.per_slot ? kSelectionSlots : kSelectionGroups;
+            PackedHistory history;
+            for (uint32_t i = 0; i < n; ++i) {
+                auto req = resolve_item(groups, w, reverse ? n - 1 - i % n : i % n);
+                REQUIRE(history.visit(req, kDownPackedBytes) == UINT64_MAX);
+            }
+            const auto first = resolve_item(groups, w, reverse ? n - 1 : 0);
+            REQUIRE(history.visit(first, kDownPackedBytes) == (w.per_slot ? 383 : 376) * kDownPackedBytes);
+        }
+    }
+    return "";
+}
+
+std::string test_faults(SelectionManifest groups) {
+    const auto forward = selection_schedule(false);
+    auto log = forward;
+    ScheduleAudit audit;
+    auto reject = [&](const char *reason) {
+        return audit_schedule(groups, log, false, audit).find(reason) != std::string::npos;
+    };
+    log[1].item = log[0].item;  // Old variant loop on the same item.
+    REQUIRE(reject("reuse below"));
+    for (size_t pos : {576u, 1152u, 2304u}) {  // Pass, warmup to measurement, cycle.
+        log = forward;
+        REQUIRE(log[pos].config != 0 && log[pos - 2].config != 0);
+        log[pos].item = log[pos - 2].item;
+        REQUIRE(reject("reuse below"));
+    }
+    log = forward;
+    log.erase(log.begin() + 2);  // Missing BF16.
+    REQUIRE(reject("unpaired"));
+    log = forward;
+    log[1].config = log[0].config;
+    REQUIRE(reject("unpaired"));
+    log = forward;
+    log.pop_back();
+    REQUIRE(reject("incomplete"));
+    log = forward;
+    log.push_back(log.back());
+    REQUIRE(reject("extra"));
+    log = selection_schedule(false, 0);
+    REQUIRE(reject("warmup"));
+    log = forward;
+    REQUIRE(!audit_schedule(groups, log, true, audit).empty());
+    auto &slot = groups[0].slots[0];
+    const auto saved = slot;
+    slot.physical = groups.back().slots.back().physical;
+    REQUIRE(reject("aliased"));
+    slot = saved;
+    groups[1].slots[0].expert.slot_range = slot.expert.slot_range;
+    REQUIRE(reject("aliased store"));
+    groups[1].slots[0].expert.slot_range.file_id = 1;
+    slot.expert.projections[1].packed_range = slot.expert.projections[0].packed_range;
+    REQUIRE(reject("overlapping"));
+    slot = saved;
+    slot.expert.projections[1].relative_offset -= 16;
+    REQUIRE(reject("overlapping"));
+    slot = saved;
+    slot.expert.group = weights::ExpertGroup::kMtp;
+    REQUIRE(reject("key"));
+    slot = saved;
+    slot.expert.group_layer = 1;
+    REQUIRE(reject("key"));
+    slot = saved;
+    groups[0].routes.expert_ids[1] = groups[0].slots[1].expert.expert = slot.expert.expert;
+    REQUIRE(reject("key"));
+    groups.resize(16);
+    REQUIRE(reject("48 groups"));
+    return "";
+}
+
+std::string check_both_orders(const SelectionManifest &groups, std::string &manifest) {
+    auto err = test_inputs(groups);
+    if (!err.empty()) return err;
+    err = test_distances(groups);
+    if (!err.empty()) return err;
+    auto a = selection_schedule(false);
+    auto b = selection_schedule(true, 2);
+    ScheduleAudit first, second;
+    err = audit_schedule(groups, a, false, first);
+    if (!err.empty()) return err;
+    err = audit_schedule(groups, b, true, second);
+    if (!err.empty()) return err;
+    REQUIRE(first.measured == 24576 && first.warmup == 12288);
+    REQUIRE(second.measured == first.measured && second.warmup == 2 * first.warmup);
+    REQUIRE(first.gate_up == 376 * kGateUpPackedBytes && first.down == 376 * kDownPackedBytes);
+    REQUIRE(first.gate_up == second.gate_up && first.down == second.down);
+    for (auto *log : {&a, &b}) {
+        log->erase(std::remove_if(log->begin(), log->end(), [](const SelectionEvent &e) { return e.warmup; }),
+                   log->end());
+    }
+    REQUIRE(std::equal(a.begin(), a.end(), b.rbegin(), b.rend()));
+    // Count independently of the generator and its inverse. Each (pool,
+    // workload, config, cycle, item) must occur exactly once.
+    std::vector<unsigned> visits;
+    size_t cursor = 0;
+    for (uint32_t p = 0; p < kNumRequiredPools; ++p) {
+        for (uint32_t wi = 0; wi < workload_specs().size(); ++wi) {
+            const auto &w = workload_specs()[wi];
+            const size_t n = w.per_slot ? kSelectionSlots : kSelectionGroups;
+            visits.assign(n * kSelectionCycles * w.configs.size(), 0);
+            while (cursor < a.size() && a[cursor].pool == p && a[cursor].workload == wi) {
+                const auto &e = a[cursor++];
+                ++visits.at((e.config * kSelectionCycles + e.cycle) * n + e.item);
+            }
+            REQUIRE(std::all_of(visits.begin(), visits.end(), [](unsigned count) { return count == 1; }));
+        }
+    }
+    REQUIRE(cursor == a.size());
+    manifest = workload_manifest_json(groups, first, schedule_sha256(a));
+    json_strict::JsonValue doc;
+    REQUIRE(json_strict::parse(manifest, doc, err));
+    REQUIRE(doc.find("groups") && doc.find("groups")->arr_val.size() == kSelectionGroups);
+    printf("paired events per order %zu, minimum gate/up %.3f MiB, down %.3f MiB\n", first.measured,
+           double(first.gate_up) / 1048576, double(first.down) / 1048576);
+    return "";
+}
+
+std::string real_manifest(int argc, char **argv) {
+    std::string ckpt, f11, res, path, seed, output;
+    const auto args = report::StrictArgParser::parse(argc, argv,
+                                                     {{"--ckpt", &ckpt},
+                                                      {"--f11", &f11},
+                                                      {"--f11res", &res},
+                                                      {"--route-archive", &path},
+                                                      {"--seed", &seed},
+                                                      {"--json", &output}});
+    report::LatestReport latest(output, report::make_fresh_run_id());
+    bool conflict = false;
+    if (!latest.prepare({ckpt, f11, res, path}, args, "", conflict)) {
+        return conflict ? "manifest output conflicts with an input" : "could not claim the manifest output";
+    }
+    if (!args.ok) return args.error_message;
+    if (ckpt.empty() || f11.empty() || res.empty() || path.empty() || output.empty() || seed != "1") {
+        return "expected --ckpt, --f11, --f11res, --route-archive, --json and --seed 1";
+    }
+    std::unique_ptr<weights::WeightStore> store;
+    weights::Error we;
+    weights::CheckpointRevision revision;
+    if (!weights::WeightStore::open(ckpt, {f11, res}, weights::qwen4_moe_production_spec(), store, we, &revision)) {
+        return we.format();
+    }
+    std::string archive, err;
+    if (!validate_pinned_checkpoint_revision(revision, err)) return err;
+    err = fixtures::coverage_difference(fixtures::qwen4_pinned_coverage(),
+                                        fixtures::coverage_of_catalog(store->catalog().expert_store));
+    if (!err.empty()) return err;
+    if (!report::read_file_bytes(path, archive, err)) return err;
+    SelectionManifest groups;
+    err = build_selection_manifest(*store, archive, groups, prepare_down_input);
+    if (!err.empty()) return err;
+    const uint32_t extra[] = {1, 3, 4, 8, 10, 11, 12, 13};
+    for (uint32_t i = 0; i < 8; ++i) REQUIRE(groups[kMainLayers + i].layer == extra[i]);
+    std::string manifest;
+    err = check_both_orders(groups, manifest);
+    if (!err.empty()) return err;
+    auto &last = groups.back().routes;
+    last.weights[7] = f32_from_bits(f32_bits(last.weights[7]) ^ 1);
+    REQUIRE(!check_archived_routes(groups, archive).empty());
+    last.weights[7] = f32_from_bits(f32_bits(last.weights[7]) ^ 1);
+    std::swap(last.expert_ids[0], last.expert_ids[1]);
+    REQUIRE(!check_archived_routes(groups, archive).empty());
+    std::swap(last.expert_ids[0], last.expert_ids[1]);
+    REQUIRE(!check_archived_routes(groups, archive + "\n").empty());
+    if (!latest.publish(manifest + "\n")) return "could not write workload manifest";
+    printf("real main: 48 route groups, 384 ordered IDs and FP32 weights matched, 384 BF16 down inputs\n");
+    return "";
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+    std::string err;
+    if (argc > 1) {
+        err = real_manifest(argc, argv);
+    } else {
+        SelectionManifest groups;
+        std::string manifest;
+        err = test_pool_inputs();
+        if (err.empty()) err = fixture(groups);
+        if (err.empty()) err = check_both_orders(groups, manifest);
+        if (err.empty()) err = test_faults(groups);
+    }
+    if (!err.empty()) {
+        fprintf(stderr, "test_selection_schedule: FAIL: %s\n", err.c_str());
+        return 1;
+    }
+    puts("test_selection_schedule: PASS");
+    return 0;
+}

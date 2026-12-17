@@ -316,8 +316,8 @@ void write_environment_json(std::ostringstream &js, const WeightStore &store, co
     const auto &caps = disp.device_caps();
     const auto &settings = disp.compiler_settings();
     const auto &cat = store.catalog();
-    js << "  \"expert_tag\": " << json_escape(cat.expert_store.tag) << ",\n";
-    js << "  \"resident_tag\": " << json_escape(cat.resident_store.tag) << ",\n";
+    js << "  \"expert_tag\": " << store_tag_json(cat.expert_store.tag) << ",\n";
+    js << "  \"resident_tag\": " << store_tag_json(cat.resident_store.tag) << ",\n";
     js << "  \"kernel_sha256\": " << json_escape(settings.kernel_sha256) << ",\n";
     js << "  \"phase0_kernel_sha256\": " << json_escape(settings.phase0_kernel_sha256) << ",\n";
     js << "  \"device\": {\n";
@@ -1192,6 +1192,10 @@ int run_full(const ModeRun &run) {
     const auto &es = run.store.catalog().expert_store;
     const auto want = fx::qwen4_pinned_coverage();
     const auto &part = run.header.part;
+    QualificationIdentity identity;
+    if (!capture_qualification_identity(run.store.catalog(), identity)) {
+        return run.fail_run("provenance", "qualification_identity", "cannot fingerprint the build or stores", 1);
+    }
     FullRun r;
     for (const auto &layer : es.layers) r.layers.emplace_back(layer.group, layer.group_layer);
     ComputeError err;
@@ -1203,6 +1207,7 @@ int run_full(const ModeRun &run) {
         if (part != "sublayers" && !ledger_closed) ledger.close(want, r.coverage, r.coverage_error);
         std::ostringstream js;
         write_environment_json(js, run.store, run.disp);
+        js << "  \"qualification_identity\": " << identity.json() << ",\n";
         write_full_results(js, r, /*closed=*/false);
         return js.str();
     });
@@ -1280,6 +1285,7 @@ int run_full(const ModeRun &run) {
     const bool persisted = run.persist(passed, "null", [&](bool says_passed) {
         std::ostringstream js;
         write_environment_json(js, run.store, run.disp);
+        js << "  \"qualification_identity\": " << identity.json() << ",\n";
         write_full_results(js, r, closed && says_passed);
         return js.str();
     });

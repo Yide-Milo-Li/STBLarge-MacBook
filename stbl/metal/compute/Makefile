@@ -35,6 +35,11 @@ RUN ?= 1
 SLOTS ?= 128
 SAMPLES ?= 40
 BENCH_SRC := ../../../metal/bench/phase2_bench.mm
+BENCH_SELECT_SRC := ../../../metal/bench/phase2_bench_select.mm
+RUNS ?= 1 2
+FULL_REPORT ?= $(BUILD_DIR)/phase2-real-full.json
+ROUTE_ARCHIVE := ../../../docs/metal/phase2.6-m5pro-full.json
+SESSION_MANIFEST ?=
 JSON ?=
 quote = '$(subst ','"'"',$(1))'
 # Every build rule lists this file, so an edit to a flag or a recipe rebuilds what the rule makes.
@@ -52,11 +57,19 @@ BUILD_STAMP = $(1) | $(CXX) | $(CXX_VERSION) | $(2)
 HOST_STAMP := $(call BUILD_STAMP,,$(REF_CXXFLAGS))
 SAN_STAMP := $(call BUILD_STAMP,,$(SAN_CXXFLAGS))
 OBJCXX_STAMP := $(call BUILD_STAMP,,$(OBJCXX_FLAGS))
+HOST_ENV_OBJCXX_FLAGS := $(OBJCXX_FLAGS) -I"$(TEST_DIR)"
+HOST_ENV_STAMP := $(call BUILD_STAMP,,$(HOST_ENV_OBJCXX_FLAGS))
 REV_STAMP := $(call BUILD_STAMP,$(REPO_REV),$(REF_CXXFLAGS))
 # The benchmark also includes the test headers, so the directory it takes them from is a flag of its
 # build: another TEST_DIR rebuilds it even when that directory's headers are older than the program.
 BENCH_CXXFLAGS := $(REF_CXXFLAGS) -I"$(TEST_DIR)"
 BENCH_STAMP := $(call BUILD_STAMP,$(REPO_REV),$(BENCH_CXXFLAGS))
+# The full gate and timing runner share the same build identity. Hash the exact
+# flags for all participating translation units without putting paths in reports.
+QUAL_BUILD := $(shell printf '%s\n' $(call quote,$(CXX)) $(call quote,$(CXX_VERSION)) $(call quote,$(REF_CXXFLAGS)) $(call quote,$(OBJCXX_FLAGS)) $(call quote,$(BENCH_CXXFLAGS)) $(call quote,$(HOST_ENV_OBJCXX_FLAGS)) | shasum -a 256 | cut -d' ' -f1)
+QUAL_FLAGS := -DSTBL_QUALIFICATION_SHA='"$(QUAL_BUILD)"'
+QUAL_STAMP := $(REV_STAMP) | $(QUAL_BUILD)
+SELECT_STAMP := $(BENCH_STAMP) | $(QUAL_BUILD)
 # Read-only check made while this file is parsed: an existing product $(1) is rebuilt when its
 # stamp is not $(2), or when the dependency file written with it is gone.
 STAMP_FORCE_IF_STALE = $(if $(REV_NEEDED),$(if $(wildcard $(1)),$(shell [ -f $(call quote,$(1).d) ] && [ "$$(cat $(call quote,$(1).stamp) 2>/dev/null || true)" = $(call quote,$(2)) ] || echo force_rebuild)))
@@ -84,6 +97,8 @@ SUBLAYER_HDRS := $(QWEN4_METAL_DIR)/route_select.h $(QWEN4_METAL_DIR)/moe_sublay
 COMMON_HDRS := types.h validate.h reference.h dispatcher.h $(STBL_DIR)/core/f11_format.h $(WEIGHTS_DIR)/store.h $(WEIGHTS_DIR)/catalog.h $(QWEN4_METAL_DIR)/routed_experts.h $(SUBLAYER_HDRS) $(TEST_DIR)/report.h $(TEST_DIR)/f11_fixtures.h $(TEST_DIR)/routed_fixtures.h $(TEST_DIR)/sublayer_fixtures.h
 METAL_HDRS := $(COMMON_HDRS) $(QWEN4_METAL_DIR)/expert_single.h
 SWEEP_HDRS := $(TEST_DIR)/real_coverage.h $(TEST_DIR)/real_smoke.h $(TEST_DIR)/real_sublayer.h $(TEST_DIR)/real_full.h $(TEST_DIR)/sublayer_compare.h
+SELECTION_HDRS := $(TEST_DIR)/selection_output.h $(TEST_DIR)/json_strict.h $(TEST_DIR)/host_env.h $(TEST_DIR)/selection_contract.h $(TEST_DIR)/selection_eval.h
+SCHEDULE_HDRS := $(TEST_DIR)/selection_manifest.h $(TEST_DIR)/selection_schedule.h
 # validate.cpp checks packed blocks with WeightStore::validate_k_codes, so the host tests link the store.
 # routed_plan.cpp and SUBLAYER_HOST_SRCS are the parts of the compositions that need no device.
 SUBLAYER_HOST_SRCS := $(QWEN4_METAL_DIR)/route_select.cpp $(QWEN4_METAL_DIR)/moe_sublayer_plan.cpp $(QWEN4_METAL_DIR)/resident_stage.cpp
@@ -99,11 +114,15 @@ report_sublayer := $(BUILD_DIR)/phase2-metal-sublayer.json
 report_real = $(if $(JSON),$(JSON),$(BUILD_DIR)/phase2-real-$(MODE)$(FULL_SUFFIX).json)
 report_scan := $(BUILD_DIR)/phase2-stage-scan.json
 report_bench = $(BUILD_DIR)/phase2-bench-run$(RUN).json
+report_bench-select = $(if $(JSON),$(JSON),$(BUILD_DIR)/phase2-bench-select-run$(RUN).json)
+report_select-kernels = $(if $(JSON),$(JSON),$(BUILD_DIR)/phase2-kernel-selection.json)
 DROP_REPORTS := drop-synthetic-report drop-routed-report drop-sublayer-report drop-real-report drop-scan-report drop-bench-report
 
-.PHONY: all test-host test-sanitize test-metal test-routed test-sublayer test-real test-real-smoke test-real-negative test-real-faults stage-scan bench clean force_rebuild $(DROP_REPORTS) drop-smoke-reports drop-negative-reports
+.PHONY: all test-host test-sanitize test-metal test-routed test-sublayer test-real test-real-smoke test-real-negative test-real-faults stage-scan bench bench-select select-kernels test-selection-host test-selection-negative clean force_rebuild $(DROP_REPORTS) drop-smoke-reports drop-negative-reports drop-selection-negative-reports
 
-all: $(BUILD_DIR)/test_host $(BUILD_DIR)/test_metal $(BUILD_DIR)/test_routed $(BUILD_DIR)/test_sublayer $(BUILD_DIR)/test_real $(BUILD_DIR)/stage_scan $(BUILD_DIR)/phase2_bench
+.PHONY: test-selection-schedule test-selection-manifest
+
+all: $(BUILD_DIR)/test_host $(BUILD_DIR)/test_metal $(BUILD_DIR)/test_routed $(BUILD_DIR)/test_sublayer $(BUILD_DIR)/test_real $(BUILD_DIR)/stage_scan $(BUILD_DIR)/phase2_bench $(BUILD_DIR)/phase2_bench_select $(BUILD_DIR)/select_kernels $(BUILD_DIR)/test_selection_host $(BUILD_DIR)/test_selection_schedule
 
 $(BUILD_DIR):
 	@mkdir -p "$(BUILD_DIR)"
@@ -164,12 +183,12 @@ $(BUILD_DIR)/test_sublayer: $(TEST_DIR)/test_sublayer.cpp $(TEST_DIR)/device_exp
 		-framework Foundation -framework Metal -o "$@"
 	$(call WRITE_STAMP,$(REV_STAMP))
 
-$(BUILD_DIR)/test_real: $(TEST_DIR)/test_real.cpp $(SWEEP_HDRS) $(TEST_DIR)/real_sweep.h $(BUILD_DIR)/dispatcher.o $(SUBLAYER_SRCS) $(QWEN4_METAL_DIR)/expert_single.cpp $(METAL_HDRS) $(THIS_MAKEFILE) $(call STAMP_FORCE_IF_STALE,$(BUILD_DIR)/test_real,$(REV_STAMP)) | $(BUILD_DIR)
+$(BUILD_DIR)/test_real: $(TEST_DIR)/test_real.cpp $(SWEEP_HDRS) $(TEST_DIR)/real_sweep.h $(BUILD_DIR)/dispatcher.o $(SUBLAYER_SRCS) $(QWEN4_METAL_DIR)/expert_single.cpp $(METAL_HDRS) $(THIS_MAKEFILE) $(call STAMP_FORCE_IF_STALE,$(BUILD_DIR)/test_real,$(QUAL_STAMP)) | $(BUILD_DIR)
 	$(call WRITE_DEPS,$(REF_CXXFLAGS),"$(TEST_DIR)/test_real.cpp" $(SUBLAYER_SRCS) "$(QWEN4_METAL_DIR)/expert_single.cpp")
-	$(CXX) $(REF_CXXFLAGS) -DSTBL_REPO_REVISION='"$(REPO_REV)"' \
+	$(CXX) $(REF_CXXFLAGS) $(QUAL_FLAGS) -DSTBL_REPO_REVISION='"$(REPO_REV)"' \
 		"$(TEST_DIR)/test_real.cpp" "$(BUILD_DIR)/dispatcher.o" $(SUBLAYER_SRCS) \
 		"$(QWEN4_METAL_DIR)/expert_single.cpp" -framework Foundation -framework Metal -o "$@"
-	$(call WRITE_STAMP,$(REV_STAMP))
+	$(call WRITE_STAMP,$(QUAL_STAMP))
 
 # Host tool: reads index data and row records only, no Metal.
 $(BUILD_DIR)/stage_scan: $(TEST_DIR)/stage_scan.cpp $(HOST_SRCS) $(COMMON_HDRS) $(THIS_MAKEFILE) $(call STAMP_FORCE_IF_STALE,$(BUILD_DIR)/stage_scan,$(REV_STAMP)) | $(BUILD_DIR)
@@ -186,11 +205,65 @@ $(BUILD_DIR)/phase2_bench: $(BENCH_SRC) $(BUILD_DIR)/dispatcher.o validate.cpp r
 		"$(STBL_DIR)/safetensors.cpp" -framework Foundation -framework Metal -o "$@"
 	$(call WRITE_STAMP,$(BENCH_STAMP))
 
+$(BUILD_DIR)/host_env.o: $(TEST_DIR)/host_env.mm $(TEST_DIR)/host_env.h $(TEST_DIR)/report.h $(THIS_MAKEFILE) $(call STAMP_FORCE_IF_STALE,$(BUILD_DIR)/host_env.o,$(HOST_ENV_STAMP)) | $(BUILD_DIR)
+	$(DROP_STAMP)
+	$(CXX) $(HOST_ENV_OBJCXX_FLAGS) -MMD -MP -MF "$@.d.tmp" -c "$(TEST_DIR)/host_env.mm" -o "$@"
+	$(call WRITE_STAMP,$(HOST_ENV_STAMP))
+
+$(BUILD_DIR)/phase2_bench_select: $(BENCH_SELECT_SRC) $(BUILD_DIR)/dispatcher.o $(BUILD_DIR)/host_env.o $(SUBLAYER_SRCS) $(QWEN4_METAL_DIR)/expert_single.cpp $(METAL_HDRS) $(SELECTION_HDRS) $(SCHEDULE_HDRS) $(TEST_DIR)/real_coverage.h $(THIS_MAKEFILE) $(call STAMP_FORCE_IF_STALE,$(BUILD_DIR)/phase2_bench_select,$(SELECT_STAMP)) | $(BUILD_DIR)
+	$(call WRITE_DEPS,$(BENCH_CXXFLAGS),"$(BENCH_SELECT_SRC)" $(SUBLAYER_SRCS) "$(QWEN4_METAL_DIR)/expert_single.cpp")
+	$(CXX) $(BENCH_CXXFLAGS) $(QUAL_FLAGS) -DSTBL_REPO_REVISION='"$(REPO_REV)"' \
+		"$(BENCH_SELECT_SRC)" "$(BUILD_DIR)/dispatcher.o" "$(BUILD_DIR)/host_env.o" $(SUBLAYER_SRCS) \
+		"$(QWEN4_METAL_DIR)/expert_single.cpp" -framework Foundation -framework Metal -o "$@"
+	$(call WRITE_STAMP,$(SELECT_STAMP))
+
+$(BUILD_DIR)/select_kernels: $(TEST_DIR)/select_kernels.cpp $(HOST_SRCS) $(COMMON_HDRS) $(SELECTION_HDRS) $(TEST_DIR)/real_coverage.h $(THIS_MAKEFILE) $(call STAMP_FORCE_IF_STALE,$(BUILD_DIR)/select_kernels,$(REV_STAMP)) | $(BUILD_DIR)
+	$(call WRITE_DEPS,$(REF_CXXFLAGS),"$(TEST_DIR)/select_kernels.cpp" $(HOST_SRCS))
+	$(CXX) $(REF_CXXFLAGS) -DSTBL_REPO_REVISION='"$(REPO_REV)"' "$(TEST_DIR)/select_kernels.cpp" $(HOST_SRCS) -o "$@"
+	$(call WRITE_STAMP,$(REV_STAMP))
+
+$(BUILD_DIR)/test_selection_host: $(TEST_DIR)/test_selection_host.cpp $(HOST_SRCS) $(COMMON_HDRS) $(SELECTION_HDRS) $(TEST_DIR)/real_coverage.h $(THIS_MAKEFILE) $(call STAMP_FORCE_IF_STALE,$(BUILD_DIR)/test_selection_host,$(HOST_STAMP)) | $(BUILD_DIR)
+	$(call WRITE_DEPS,$(REF_CXXFLAGS),"$(TEST_DIR)/test_selection_host.cpp" $(HOST_SRCS))
+	$(CXX) $(REF_CXXFLAGS) "$(TEST_DIR)/test_selection_host.cpp" $(HOST_SRCS) -o "$@"
+	$(call WRITE_STAMP,$(HOST_STAMP))
+
+$(BUILD_DIR)/san/test_selection_host: $(TEST_DIR)/test_selection_host.cpp $(HOST_SRCS) $(COMMON_HDRS) $(SELECTION_HDRS) $(TEST_DIR)/real_coverage.h $(THIS_MAKEFILE) $(call STAMP_FORCE_IF_STALE,$(BUILD_DIR)/san/test_selection_host,$(SAN_STAMP)) | $(BUILD_DIR)/san
+	$(call WRITE_DEPS,$(SAN_CXXFLAGS),"$(TEST_DIR)/test_selection_host.cpp" $(HOST_SRCS))
+	$(CXX) $(SAN_CXXFLAGS) "$(TEST_DIR)/test_selection_host.cpp" $(HOST_SRCS) -o "$@"
+	$(call WRITE_STAMP,$(SAN_STAMP))
+
+SCHEDULE_SRCS := $(TEST_DIR)/test_selection_schedule.cpp $(HOST_SRCS)
+
+$(BUILD_DIR)/test_selection_schedule: $(SCHEDULE_SRCS) $(SCHEDULE_HDRS) $(THIS_MAKEFILE) $(call STAMP_FORCE_IF_STALE,$(BUILD_DIR)/test_selection_schedule,$(HOST_STAMP)) | $(BUILD_DIR)
+	$(call WRITE_DEPS,$(REF_CXXFLAGS),$(SCHEDULE_SRCS))
+	$(CXX) $(REF_CXXFLAGS) $(SCHEDULE_SRCS) -o "$@"
+	$(call WRITE_STAMP,$(HOST_STAMP))
+
+$(BUILD_DIR)/san/test_selection_schedule: $(SCHEDULE_SRCS) $(SCHEDULE_HDRS) $(THIS_MAKEFILE) $(call STAMP_FORCE_IF_STALE,$(BUILD_DIR)/san/test_selection_schedule,$(SAN_STAMP)) | $(BUILD_DIR)/san
+	$(call WRITE_DEPS,$(SAN_CXXFLAGS),$(SCHEDULE_SRCS))
+	$(CXX) $(SAN_CXXFLAGS) $(SCHEDULE_SRCS) -o "$@"
+	$(call WRITE_STAMP,$(SAN_STAMP))
+
 test-host: $(BUILD_DIR)/test_host
 	"$(BUILD_DIR)/test_host"
 
-test-sanitize: $(BUILD_DIR)/san/test_host
+test-sanitize: $(BUILD_DIR)/san/test_host $(BUILD_DIR)/san/test_selection_host $(BUILD_DIR)/san/test_selection_schedule
 	$(SAN_ENV) "$(BUILD_DIR)/san/test_host"
+	$(SAN_ENV) "$(BUILD_DIR)/san/test_selection_host"
+	$(SAN_ENV) "$(BUILD_DIR)/san/test_selection_schedule"
+
+test-selection-host: $(BUILD_DIR)/test_selection_host test-selection-schedule
+	"$(BUILD_DIR)/test_selection_host"
+
+test-selection-schedule: $(BUILD_DIR)/test_selection_schedule
+	"$(BUILD_DIR)/test_selection_schedule"
+
+# A host-only workload manifest is never accepted as a timed selection run.
+test-selection-manifest: $(BUILD_DIR)/test_selection_schedule
+	"$(BUILD_DIR)/test_selection_schedule" --ckpt $(call quote,$(CKPT_CLEAN)) \
+		--f11 $(call quote,$(F11_DIR)) --f11res $(call quote,$(F11RES_DIR)) \
+		--route-archive $(call quote,$(ROUTE_ARCHIVE)) --seed $(call quote,$(SEED)) \
+		--json "$(BUILD_DIR)/phase2-selection-manifest.json"
 
 test-metal: drop-synthetic-report drop-routed-report drop-sublayer-report $(BUILD_DIR)/test_metal $(BUILD_DIR)/test_routed $(BUILD_DIR)/test_sublayer $(COMPUTE_KERNELS) $(PHASE0_KERNELS) | $(BUILD_DIR)/runs
 	"$(BUILD_DIR)/test_metal" \
@@ -293,6 +366,31 @@ bench: drop-bench-report $(BUILD_DIR)/phase2_bench $(COMPUTE_KERNELS) | $(BUILD_
 		--kernels "$(COMPUTE_KERNELS)" \
 		--run "$(RUN)" --slots "$(SLOTS)" --samples "$(SAMPLES)" --seed "$(SEED)" \
 		--json "$(report_bench)" \
+		--runs-dir "$(BUILD_DIR)/runs"
+
+# Selection tools claim their latest report after checking all input aliases.
+# Never pre-delete a user-selected output with the generic drop rule.
+bench-select: $(BUILD_DIR)/phase2_bench_select | $(BUILD_DIR)/runs
+	"$(BUILD_DIR)/phase2_bench_select" \
+		--ckpt $(call quote,$(CKPT_CLEAN)) \
+		--f11 $(call quote,$(F11_DIR)) \
+		--f11res $(call quote,$(F11RES_DIR)) \
+		--route-archive $(call quote,$(ROUTE_ARCHIVE)) \
+		--kernels $(call quote,$(COMPUTE_KERNELS)) \
+		--run $(call quote,$(RUN)) --seed $(call quote,$(SEED)) \
+		--json $(call quote,$(report_bench-select)) \
+		--runs-dir "$(BUILD_DIR)/runs"
+
+# Host-only kernel selection decision tool over full checkpoint gate and two bench-select runs.
+select-kernels: $(BUILD_DIR)/select_kernels | $(BUILD_DIR)/runs
+	@# Pass missing or extra runs through the parser so errors replace stale results safely.
+	"$(BUILD_DIR)/select_kernels" \
+		--full-report $(call quote,$(FULL_REPORT)) \
+		--run1 $(call quote,$(if $(word 1,$(RUNS)),$(BUILD_DIR)/phase2-bench-select-run$(word 1,$(RUNS)).json)) \
+		--run2 $(call quote,$(if $(word 2,$(RUNS)),$(BUILD_DIR)/phase2-bench-select-run$(word 2,$(RUNS)).json)) \
+		$(foreach run,$(wordlist 3,$(words $(RUNS)),$(RUNS)),--run2 $(call quote,$(BUILD_DIR)/phase2-bench-select-run$(run).json)) \
+		$(if $(strip $(SESSION_MANIFEST)),--session-manifest $(call quote,$(SESSION_MANIFEST))) \
+		--json $(call quote,$(report_select-kernels)) \
 		--runs-dir "$(BUILD_DIR)/runs"
 
 # Runs that must fail, and must say so in a report that parses. None of them needs a valid
@@ -441,6 +539,15 @@ test-real-negative: drop-negative-reports $(BUILD_DIR)/test_real $(COMPUTE_KERNE
 		2>/dev/null; $(call NEG_EXIT_IS,fault-outside-suite,2)
 	@$(NEG_CHECK) --json "$(NEG_DIR)/fault-outside-suite.json" --runs-dir "$(NEG_DIR)/runs" --stage usage --field fault --part all
 	@echo "test-real-negative: PASS (24 failing runs, each with the expected exit status and a parseable failed report)"
+
+drop-selection-negative-reports:
+	@rm -rf "$(BUILD_DIR)/selection-negative"
+
+test-selection-negative: drop-selection-negative-reports $(BUILD_DIR)/select_kernels $(BUILD_DIR)/phase2_bench_select $(BUILD_DIR)/test_selection_schedule $(COMPUTE_KERNELS)
+	python3 "$(TEST_DIR)/run_selection_negative.py" \
+		--build "$(BUILD_DIR)" \
+		--kernels "$(COMPUTE_KERNELS)" \
+		--full-archive "../../../docs/metal/phase2.6-m5pro-full.json"
 
 clean:
 	rm -rf "$(BUILD_DIR)"
