@@ -494,6 +494,7 @@ bool ExpertCache::acquire(const ExpertKey *keys, uint32_t count, RouteLease &lea
         slots[i] = {keys[i], s, info.generation, static_cast<uint64_t>(s) * m.cfg.slot_bytes, true, prefetched[i] != 0};
         if (info.state == SlotState::kReady) {
             m.table.pin(s, info.generation, ignored);
+            slots[i].ready = true;
         } else {
             loads[i] = m.load_of[s];
             m.table.add_waiter(s, info.generation, ignored);

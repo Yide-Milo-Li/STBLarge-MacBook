@@ -180,13 +180,7 @@ private:
     }
 
     std::vector<uint32_t> guess(uint64_t record, uint32_t layer) const {
-        const uint32_t next = layer + 1;
-        if (c_.prefetch == PrefetchMode::kOracle) return std::vector<uint32_t>(t_.route(record, next), t_.route(record, next) + K_);
-        if (c_.prefetch == PrefetchMode::kPrevious) {
-            if (record == 0) return {};
-            return std::vector<uint32_t>(t_.route(record - 1, next), t_.route(record - 1, next) + K_);
-        }
-        return lookahead_top(t_, record, layer, 1, c_.prefetch_n);
+        return prefetch_guess(t_, c_.prefetch, c_.prefetch_n, record, layer);
     }
 
     const RouteTrace &t_;
@@ -420,6 +414,22 @@ bool simulate(const RouteTrace &trace, const SimConfig &config, SimResult &out, 
     if (eviction_log) eviction_log->clear();
     Simulator sim(trace, config, out, eviction_log);
     return sim.run(error);
+}
+
+std::vector<uint32_t> prefetch_guess(const RouteTrace &trace, PrefetchMode mode, uint32_t n, uint64_t record, uint32_t layer) {
+    const RouteTraceHeader &h = trace.header;
+    const uint32_t next = layer + 1;
+    if (mode == PrefetchMode::kNone || next >= h.layers || record >= trace.records()) return {};
+    if (mode == PrefetchMode::kOracle) return std::vector<uint32_t>(trace.route(record, next), trace.route(record, next) + h.top_k);
+    if (mode == PrefetchMode::kPrevious) {
+        if (record == 0) return {};
+        return std::vector<uint32_t>(trace.route(record - 1, next), trace.route(record - 1, next) + h.top_k);
+    }
+    return lookahead_top(trace, record, layer, 1, n);
+}
+
+uint32_t prefetch_round(PrefetchMode mode, uint32_t n, uint32_t top_k) {
+    return mode == PrefetchMode::kNone ? 0 : mode == PrefetchMode::kLookahead ? n : top_k;
 }
 
 const char *policy_name(Policy p) {
