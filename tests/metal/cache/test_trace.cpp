@@ -703,6 +703,12 @@ void test_stats_by_hand() {
     CHECK(json.find("{\"from\": 2, \"to\": 4, \"count\": 2}") != std::string::npos);
     CHECK(json.find("\"unique_experts\": 3, \"previous_overlap\": 0.500000") != std::string::npos);
     CHECK(json.find("\"engine_switches\": \"STBL_PREFETCH=28\"") != std::string::npos);
+    // Strings that are not UTF-8 still give valid JSON: Latin-1 e-acute and an encoded surrogate
+    // become U+FFFD byte by byte, the euro sign stays.
+    RouteTrace u = t;
+    u.header.workload = "caf\xe9 \xe2\x82\xac \xed\xa0\x80";
+    const std::string uj = trace_stats_json(u, st);
+    CHECK(uj.find("\"workload\": \"caf\\ufffd \xe2\x82\xac \\ufffd\\ufffd\\ufffd\"") != std::string::npos);
 }
 
 // The Fenwick distances against a direct count on a synthetic trace.
