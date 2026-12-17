@@ -339,6 +339,41 @@ void test_record_count_overflow() {
     CHECK(!exists(p));
 }
 
+// Each promise validate_route_trace (and so the writer) keeps, broken once in an otherwise valid trace.
+void test_validate_refusals() {
+    const RouteTrace good = make_trace(3, 16, 4, 1, 2, kTraceLookahead1);
+    std::string error;
+    CHECK(validate_route_trace(good, error));
+    const auto refused = [&](const std::function<void(RouteTrace &)> &edit) {
+        RouteTrace t = good;
+        edit(t);
+        return !validate_route_trace(t, error);
+    };
+    CHECK_REFUSED(!refused([](RouteTrace &t) { t.header.layers = 1025; }), error, "layers 1025 is outside 1..1024");
+    CHECK_REFUSED(!refused([](RouteTrace &t) { t.header.experts = 0; }), error, "experts 0 is outside 1..65535");
+    CHECK_REFUSED(!refused([](RouteTrace &t) { t.header.model_revision.assign(4097, 'a'); }), error, "model_revision is 4097 bytes");
+    CHECK_REFUSED(!refused([](RouteTrace &t) { t.header.workload = std::string("ch\0at", 5); }), error, "workload contains a NUL byte");
+    CHECK_REFUSED(!refused([](RouteTrace &t) { t.prefill_records = t.decode_records = 0, t.ids.clear(), t.lookahead1.clear(); }), error,
+                  "the trace has no records");
+    CHECK_REFUSED(!refused([](RouteTrace &t) { t.header.first_position = UINT32_MAX - 1; }), error,
+                  "the last position does not fit in 32 bits");
+    CHECK_REFUSED(!refused([](RouteTrace &t) { t.header.bias.push_back(0.0f); }), error, "bias has 49 values, not layers * experts = 48");
+    CHECK_REFUSED(!refused([](RouteTrace &t) { t.header.bias[16 + 2] = INFINITY; }), error, "bias of layer 1, expert 2 is not finite");
+    CHECK_REFUSED(!refused([](RouteTrace &t) { t.ids.push_back(0); }), error, "ids has 37 values, not records * layers * top_k = 36");
+    CHECK_REFUSED(!refused([](RouteTrace &t) { t.lookahead1.push_back(0.0f); }), error, "lookahead1 has 145 values, not 144");
+    CHECK_REFUSED(!refused([](RouteTrace &t) { t.lookahead2.assign(144, 0.0f); }), error, "lookahead2 has 144 values, not 0");
+
+    // The reader refuses a string length past the limit before it reads the string.
+    const std::string p = tmp_path("strings.trace");
+    CHECK(write_route_trace(p, good, error));
+    std::vector<uint8_t> b = read_bytes(p);
+    put<uint32_t>(b, 48, 4097);  // model_revision's length
+    fix_crc(b);
+    write_bytes(p, b);
+    RouteTrace back;
+    CHECK_REFUSED(read_route_trace(p, back, error), error, "model_revision length 4097 is more than 4096");
+}
+
 void test_lookahead_past_last_layer() {
     RouteTrace t = make_trace(3, 16, 4, 0, 2, kTraceLookahead2);
     t.lookahead2[(1 * 3 + 1) * 16 + 5] = 1.0f;  // record 1, layer 1: layer 3 does not exist
@@ -590,6 +625,28 @@ void test_convert_refusals() {
         log[12 + 4 * 16 * 4 + 12 + 3 * 4 * 4 + 5] = 7;
         CHECK_REFUSED(convert(log, o, out, error), error, "log record 0 ", "uncached flag 7");
     }
+    {  // a later layer of a forward at another position
+        LogEdit e;
+        e.record = [](int f, int32_t &il, int32_t &, int32_t &pos, std::vector<int32_t> &, std::vector<float> &, std::vector<float> &) {
+            if (f == 2 && il == 2) ++pos;
+        };
+        CHECK_REFUSED(convert(make_log(t, fw, e), o, out, error), error, "log record 10 ",
+                      "says 1 positions at position 5; its forward has 1 at position 4");
+    }
+    {  // a router bias that is not finite
+        std::vector<uint8_t> log = make_log(t, fw);
+        const float nan = NAN;
+        memcpy(log.data() + 12 + (16 + 3) * 4, &nan, 4);
+        CHECK_REFUSED(convert(log, o, out, error), error, "the log's router bias of layer 1, expert 3 is not finite");
+    }
+    {  // options the trace format cannot hold
+        GuessLogOptions wide = o;
+        wide.experts = 70000;
+        CHECK_REFUSED(convert(make_log(t, fw), wide, out, error), error, "experts 70000", "outside the trace format's limits");
+        GuessLogOptions long_prompt = o;
+        long_prompt.prompt_tokens = 1ull << 32;
+        CHECK_REFUSED(convert(make_log(t, fw), long_prompt, out, error), error, "prompt_tokens 4294967296 does not fit in 32 bits");
+    }
 }
 
 // ---- synthetic generator -----------------------------------------------------------------------------
@@ -765,6 +822,7 @@ int main(int argc, char **argv) {
         {"bad_ids", test_bad_ids},
         {"header_disagrees", test_header_disagrees},
         {"record_count_overflow", test_record_count_overflow},
+        {"validate_refusals", test_validate_refusals},
         {"lookahead_past_last_layer", test_lookahead_past_last_layer},
         {"lookahead_top", test_lookahead_top},
         {"convert_round_trip", test_convert_round_trip},
