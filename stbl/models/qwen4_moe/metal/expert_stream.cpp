@@ -1,0 +1,316 @@
+#include "models/qwen4_moe/metal/expert_stream.h"
+
+#include <algorithm>
+#include <cstring>
+#include <map>
+#include <utility>
+
+#include "core/f11_format.h"
+#include "metal/cache/eviction.h"
+#include "metal/compute/validate.h"
+
+namespace stbl::models::qwen4_moe::metal {
+
+namespace {
+
+using namespace stbl::metal::compute;
+namespace cache = stbl::metal::cache;
+namespace weights = stbl::metal::weights;
+
+bool refuse(std::string &error, const std::string &message) {
+    error = message;
+    return false;
+}
+
+std::string key_name(const cache::ExpertKey &key) {
+    return "group " + std::to_string(key.group) + " layer " + std::to_string(key.layer) + " expert " +
+           std::to_string(key.expert);
+}
+
+bool known_check(F11KBlockCheck check) {
+    return check == F11KBlockCheck::kFullScan || check == F11KBlockCheck::kRecords;
+}
+
+}  // namespace
+
+uint64_t exception_list_guard_bytes(const RoutedShape &shape) {
+    const uint64_t overrun =
+        std::max(f11_k_records_overrun_bytes(shape.hidden), f11_k_records_overrun_bytes(shape.inter));
+    return (std::max<uint64_t>(overrun, f11::kSlack) + 15ull) & ~15ull;
+}
+
+bool StoreSlotCatalog::load(const weights::WeightStore &store, const RoutedShape &shape, std::string &error) {
+    layers_ = 0;
+    experts_ = 0;
+    slot_bytes_ = 0;
+    entries_.clear();
+    file_paths_.clear();
+    exception_file_ = weights::kInvalidFileId;
+    exception_bytes_ = 0;
+
+    // The planner's check of the shape: both projections are K-layout blocks.
+    ComputeError cerr;
+    RoutedScratchLayout layout;
+    if (!routed_scratch_layout(shape, kRoutedTraceNone, layout, cerr)) {
+        return refuse(error, "shape: " + cerr.format());
+    }
+    const weights::WeightCatalog &cat = store.catalog();
+    if (!cat.has_expert_store) {
+        return refuse(error, "the weight store was opened without its expert store");
+    }
+    const weights::ExpertStoreCatalog &es = cat.expert_store;
+    uint32_t layers = 0;
+    for (const weights::ExpertGroupCatalog &g : es.groups) {
+        if (g.group == weights::ExpertGroup::kMain) layers = g.layer_count;
+    }
+    if (layers == 0 || es.experts == 0) {
+        return refuse(error, "the expert store has no main layers or no experts");
+    }
+
+    const int32_t rows[cache::kSlotBlocks] = {shape.inter * 2, shape.hidden};
+    const int32_t ks[cache::kSlotBlocks] = {shape.hidden, shape.inter};
+    const uint64_t block_bytes[cache::kSlotBlocks] = {f11::expert_block_bytes(rows[0], ks[0]),
+                                                      f11::expert_block_bytes(rows[1], ks[1])};
+    const uint64_t slot_bytes = block_bytes[0] + block_bytes[1];
+
+    std::vector<Entry> entries(static_cast<size_t>(layers) * es.experts);
+    std::vector<std::string> paths;
+    std::map<weights::FileId, uint32_t> file_index;
+    weights::FileId exception_file = weights::kInvalidFileId;
+    for (uint32_t layer = 0; layer < layers; ++layer) {
+        for (uint32_t expert = 0; expert < es.experts; ++expert) {
+            const std::string name = "main layer " + std::to_string(layer) + " expert " + std::to_string(expert);
+            weights::ExpertDescriptor d;
+            weights::Error werr;
+            if (!store.locate_expert(weights::ExpertGroup::kMain, layer, expert, d, werr)) {
+                return refuse(error, name + ": " + werr.format());
+            }
+            if (!validate_expert_slot_partition(d, slot_bytes, cerr)) {
+                return refuse(error, name + ": " + cerr.format());
+            }
+            if (d.projections.size() != cache::kSlotBlocks || d.slot_range.length != slot_bytes ||
+                d.slot_range.file_id != d.layer_file_id) {
+                return refuse(error, name + ": the slot is not " + std::to_string(slot_bytes) +
+                                         " bytes of two blocks in its layer file");
+            }
+            Entry &entry = entries[static_cast<size_t>(layer) * es.experts + expert];
+            uint64_t at = 0;
+            for (uint32_t b = 0; b < cache::kSlotBlocks; ++b) {
+                const weights::ExpertProjectionDescriptor &p = d.projections[b];
+                if (p.rows != rows[b] || p.k != ks[b] || p.packed_bytes != block_bytes[b] || p.relative_offset != at) {
+                    return refuse(error, name + ": block " + std::to_string(b) + " is " + std::to_string(p.rows) + "x" +
+                                             std::to_string(p.k) + " at " + std::to_string(p.relative_offset) +
+                                             ", not " + std::to_string(rows[b]) + "x" + std::to_string(ks[b]) + " at " +
+                                             std::to_string(at));
+                }
+                if (exception_file == weights::kInvalidFileId) exception_file = p.exception_range.file_id;
+                // In this order no sum is formed that could wrap.
+                if (p.exception_range.file_id != exception_file || p.exception_range.offset > es.esc_total ||
+                    p.exception_range.length > es.esc_total - p.exception_range.offset) {
+                    return refuse(error, name + ": block " + std::to_string(b) + " has exceptions [" +
+                                             std::to_string(p.exception_range.offset) + ", +" +
+                                             std::to_string(p.exception_range.length) + ") outside a list of " +
+                                             std::to_string(es.esc_total) + " bytes");
+                }
+                entry.source.blocks[b] = cache::BlockSpec{at, block_bytes[b], p.crc_block};
+                entry.blocks[b] = Block{rows[b], ks[b], p.exception_range.offset, p.exception_range.length};
+                at += block_bytes[b];
+            }
+            const auto found = file_index.find(d.layer_file_id);
+            if (found == file_index.end()) {
+                entry.source.file = static_cast<uint32_t>(paths.size());
+                file_index.emplace(d.layer_file_id, entry.source.file);
+                paths.push_back(store.file_path(d.layer_file_id));
+            } else {
+                entry.source.file = found->second;
+            }
+            entry.source.offset = d.slot_range.offset;
+        }
+    }
+
+    layers_ = layers;
+    experts_ = es.experts;
+    slot_bytes_ = slot_bytes;
+    entries_.swap(entries);
+    file_paths_.swap(paths);
+    exception_file_ = exception_file;
+    exception_bytes_ = es.esc_total;
+    return true;
+}
+
+const StoreSlotCatalog::Entry *StoreSlotCatalog::entry(const cache::ExpertKey &key) const {
+    if (key.group != 0 || key.layer >= layers_ || key.expert >= experts_) return nullptr;
+    return &entries_[static_cast<size_t>(key.layer) * experts_ + key.expert];
+}
+
+bool StoreSlotCatalog::locate(const cache::ExpertKey &key, cache::SlotSource &out, std::string &error) const {
+    const Entry *e = entry(key);
+    if (!e) return refuse(error, "the store has no slot for " + key_name(key));
+    out = e->source;
+    return true;
+}
+
+MetalSlotBinder::MetalSlotBinder(const Dispatcher &dispatcher,
+                                 DeviceBuffer &slots,
+                                 const StoreSlotCatalog &catalog,
+                                 F11KBlockCheck check)
+    : dispatcher_(dispatcher), slots_(slots), catalog_(catalog), check_(check) {}
+
+bool MetalSlotBinder::bind(const cache::BlockBinding &block, std::string &error) {
+    const StoreSlotCatalog::Entry *e = catalog_.entry(block.key);
+    if (!e) return refuse(error, "the store has no slot for " + key_name(block.key));
+    if (block.block >= cache::kSlotBlocks) {
+        return refuse(error, "a slot has no block " + std::to_string(block.block));
+    }
+    const cache::BlockSpec &spec = e->source.blocks[block.block];
+    // The block where the catalog puts it inside the slot the cache names: a binding at any other
+    // offset would describe other bytes than the ones that were read and checked.
+    uint64_t slot_at = 0, want_at = 0;
+    if (!checked_mul_u64(block.slot, catalog_.slot_bytes(), slot_at) || !checked_add_u64(slot_at, spec.offset, want_at) ||
+        block.buffer_offset != want_at || block.bytes != spec.bytes) {
+        return refuse(error, "block " + std::to_string(block.block) + " of " + key_name(block.key) + " is " +
+                                 std::to_string(block.bytes) + " bytes at " + std::to_string(block.buffer_offset) +
+                                 ", not " + std::to_string(spec.bytes) + " bytes at offset " +
+                                 std::to_string(spec.offset) + " of slot " + std::to_string(block.slot));
+    }
+    const StoreSlotCatalog::Block &b = e->blocks[block.block];
+    const F11KBinding binding{block.buffer_offset, b.rows, b.k, b.exception_base, b.exception_length};
+    ComputeError cerr;
+    if (!dispatcher_.bind_f11_k_block(slots_, binding, check_, cerr)) {
+        return refuse(error, cerr.format());
+    }
+    return true;
+}
+
+ExpertStream::~ExpertStream() = default;
+
+bool ExpertStream::open(const Dispatcher &dispatcher,
+                        const weights::WeightStore &store,
+                        const ExpertStreamConfig &config,
+                        std::unique_ptr<ExpertStream> &out,
+                        std::string &error) {
+    out.reset();
+    error.clear();
+    if (!known_check(config.block_check)) {
+        return refuse(error, "unknown block check " + std::to_string(static_cast<int>(config.block_check)));
+    }
+    if (config.capacity == 0) return refuse(error, "a stream needs at least one slot");
+
+    std::unique_ptr<ExpertStream> s(new ExpertStream());
+    s->config_ = config;
+    if (!s->catalog_.load(store, config.shape, error)) return false;
+    if (s->catalog_.experts() != config.shape.num_experts) {
+        return refuse(error, "the store holds " + std::to_string(s->catalog_.experts()) + " experts per layer, the shape " +
+                                 std::to_string(config.shape.num_experts));
+    }
+
+    if (config.sample_store) {
+        if (!store.verify(weights::VerifyMode::kSample, config.sample_seed, s->sample_report_)) {
+            std::string why = "no failure recorded";
+            if (!s->sample_report_.failures.empty()) {
+                const weights::FailureDetail &f = s->sample_report_.failures.front();
+                why = f.kind + ": " + f.message;
+            }
+            return refuse(error, "the store failed its sample verification: " + why);
+        }
+    }
+
+    const uint64_t guard = exception_list_guard_bytes(config.shape);
+    uint64_t slot_total = 0, exception_total = 0;
+    if (!checked_mul_u64(config.capacity, s->catalog_.slot_bytes(), slot_total) ||
+        !checked_add_u64(s->catalog_.exception_bytes(), guard, exception_total)) {
+        return refuse(error, "the cache buffer or the exception list overflows uint64");
+    }
+    ComputeError cerr;
+    if (!dispatcher.alloc_shared(slot_total, s->slots_, cerr)) {
+        return refuse(error, "cache buffer of " + std::to_string(slot_total) + " bytes: " + cerr.format());
+    }
+    if (!dispatcher.alloc_shared(exception_total, s->exceptions_, cerr)) {
+        return refuse(error, "exception list of " + std::to_string(exception_total) + " bytes: " + cerr.format());
+    }
+    uint8_t *exceptions = static_cast<uint8_t *>(s->exceptions_.contents());
+    const uint64_t list_bytes = s->catalog_.exception_bytes();
+    if (list_bytes != 0) {
+        weights::Error werr;
+        if (!store.read_into(weights::ByteRange{s->catalog_.exception_file(), 0, list_bytes}, exceptions,
+                             static_cast<size_t>(list_bytes), werr)) {
+            return refuse(error, "exception list: " + werr.format());
+        }
+    }
+    memset(exceptions + list_bytes, 0, static_cast<size_t>(guard));
+
+    if (!s->files_.open(s->catalog_.file_paths(), config.uncached_reads, error)) return false;
+    s->binder_.reset(new MetalSlotBinder(dispatcher, s->slots_, s->catalog_, config.block_check));
+
+    cache::CacheConfig cc;
+    cc.capacity = config.capacity;
+    cc.slot_bytes = s->catalog_.slot_bytes();
+    cc.layers = s->catalog_.layers();
+    cc.experts = s->catalog_.experts();
+    cc.top_k = config.shape.top_k;
+    cc.pinned_routes = config.pinned_routes;
+    cc.prefetch_round = config.prefetch_round;
+    cc.readers = config.readers;
+    // Never off here: a bind by records relies on the bytes being the store's.
+    cc.verify_crc = true;
+    if (!cache::ExpertCache::create(cc, static_cast<uint8_t *>(s->slots_.contents()), s->slots_.bytes(), s->catalog_,
+                                    s->files_, *s->binder_, cache::make_lru_policy(), s->cache_, error)) {
+        return false;
+    }
+    out = std::move(s);
+    return true;
+}
+
+bool ExpertStream::ready_slot(const cache::LeasedSlot &leased, ReadyExpertSlot &out, std::string &error) const {
+    const StoreSlotCatalog::Entry *e = catalog_.entry(leased.key);
+    if (!e) return refuse(error, "the store has no slot for " + key_name(leased.key));
+    const uint64_t key_index = static_cast<uint64_t>(leased.key.layer) * catalog_.experts() + leased.key.expert;
+    uint64_t slot_at = 0;
+    if (leased.slot >= config_.capacity || !checked_mul_u64(leased.slot, catalog_.slot_bytes(), slot_at) ||
+        leased.buffer_offset != slot_at) {
+        return refuse(error, key_name(leased.key) + ": slot " + std::to_string(leased.slot) + " at offset " +
+                                 std::to_string(leased.buffer_offset) + " is not a slot of this cache");
+    }
+    const cache::SlotInfo info = cache_->slot(leased.slot);
+    if (info.state != cache::SlotState::kReady || info.key != key_index || info.generation != leased.generation ||
+        info.pins == 0) {
+        return refuse(error, key_name(leased.key) + ": slot " + std::to_string(leased.slot) + " generation " +
+                                 std::to_string(leased.generation) + " is not a pinned ready slot of that key (now " +
+                                 cache::slot_state_name(info.state) + ", generation " + std::to_string(info.generation) +
+                                 ", " + std::to_string(info.pins) + " pins)");
+    }
+    out = ReadyExpertSlot{};
+    out.expert_id = leased.key.expert;
+    out.physical_slot = leased.slot;
+    ReadyProjection *projections[cache::kSlotBlocks] = {&out.gate_up, &out.down};
+    for (uint32_t b = 0; b < cache::kSlotBlocks; ++b) {
+        ReadyProjection &p = *projections[b];
+        p.layout = WeightLayout::kF11K;
+        p.weights = &slots_;
+        p.weights_slice = slots_.slice(slot_at + e->source.blocks[b].offset, e->source.blocks[b].bytes);
+        p.exception_mode = ExceptionBindingMode::kGlobalList;
+        p.exceptions = &exceptions_;
+        p.exceptions_slice = exceptions_.slice(0, exceptions_.bytes());
+        p.exception_base = e->blocks[b].exception_base;
+        p.exception_length = e->blocks[b].exception_length;
+    }
+    return true;
+}
+
+bool ExpertStream::ready_slots(const cache::RouteLease &lease,
+                               std::vector<ReadyExpertSlot> &out,
+                               std::string &error) const {
+    out.clear();
+    out.reserve(lease.slots().size());
+    for (const cache::LeasedSlot &leased : lease.slots()) {
+        ReadyExpertSlot slot;
+        if (!ready_slot(leased, slot, error)) {
+            out.clear();
+            return false;
+        }
+        out.push_back(slot);
+    }
+    return true;
+}
+
+}  // namespace stbl::models::qwen4_moe::metal

@@ -1,14 +1,14 @@
-# Expert cache: host side
+# Expert cache
 
-The [expert cache](../../stbl/metal/cache/expert_cache.h) streams routed experts from the F11 store into the slots of one buffer, where the Metal kernels read them in place. This page covers the part that runs on any host: slots, keys, reads, eviction and the rules that keep a slot safe while a batch reads it. The Metal binder, the device parity tests and the replay driver are not written yet.
+The [expert cache](../../stbl/metal/cache/expert_cache.h) streams routed experts from the F11 store into the slots of one buffer, where the Metal kernels read them in place. Most of this page covers the part that runs on any host: slots, keys, reads, eviction and the rules that keep a slot safe while a batch reads it. [Metal side](#metal-side) covers the catalog, the binder and what is checked when. The replay driver is not written yet.
 
 The cache does not know Qwen4 or Metal. It reaches the rest through three interfaces:
 
-| Interface | Supplies | Metal side (planned) |
+| Interface | Supplies | Metal side |
 |---|---|---|
-| `SlotCatalog` | where a key's slot is in the store, and the CRC32C of each of its two blocks | the weight store's `locate_expert` |
+| `SlotCatalog` | where a key's slot is in the store, and the CRC32C of each of its two blocks | `StoreSlotCatalog`, read once from the weight store |
 | `ByteSource` | the bytes | [PosixFiles](../../stbl/metal/cache/posix_files.h): `pread`, with `F_NOCACHE` and no read-ahead on macOS |
-| `SlotBinder` | validation and device binding of one block | `Dispatcher::bind_f11_k_block` |
+| `SlotBinder` | validation and device binding of one block | `MetalSlotBinder`, which calls `Dispatcher::bind_f11_k_block` |
 
 A key is (group, layer, expert). Only group 0, the main layers, is cached; a key of another group is refused.
 
@@ -75,6 +75,49 @@ The simulator holds a layer's routes only until the next layer starts. The repla
 
 Only LRU is implemented. The eviction order sits behind [EvictionPolicy](../../stbl/metal/cache/eviction.h), so the CUDA engine's tail scan can be added if real traces show a gain.
 
+## Metal side
+
+[ExpertStream](../../stbl/models/qwen4_moe/metal/expert_stream.h) owns the cache buffer, the resident exception list and the cache for Qwen4's routed experts. After `wait` reports a lease ready, `ready_slots` turns it into the `ReadyExpertSlot` values the encoders take:
+
+```cpp
+std::unique_ptr<ExpertStream> stream;
+ExpertStreamConfig cfg;
+cfg.capacity = 6857;
+if (!ExpertStream::open(dispatcher, store, cfg, stream, error)) fail(error);
+
+RouteLease lease;
+std::vector<ReadyExpertSlot> slots;
+if (!stream->cache().acquire(keys, 8, lease, error)) fail(error);
+if (stream->cache().wait(lease, -1, error) != WaitResult::kReady) fail(error);
+if (!stream->ready_slots(lease, slots, error)) fail(error);
+// req.slots = slots.data(); encode, commit and wait as in ready-slots.md
+stream->cache().release(lease);
+```
+
+`ready_slot` is the loader's check of [ready-slots.md](ready-slots.md): the slot must be ready and pinned, hold the lease's key and be of the lease's generation. Both projections get the global exception list and its full slice.
+
+### What is checked, and when
+
+This follows the CUDA engine ([f11_store.cu](../../stbl/core/f11_store.cu)), which verifies the store when it opens it and streams experts without a check per slot.
+
+| When | Check | Cost |
+|---|---|---|
+| Conversion | `make -C stbl/metal/weights verify MODE=full`: every block decoded and compared with the checkpoint | once per store |
+| `ExpertStream::open` | `WeightStore::verify` in sample mode: one random expert of every layer file, both blocks, against the checkpoint's words | once per run |
+| Every load, reader thread | CRC32C of each block against the store's index | 0.39 ms per slot |
+| Every load, reader thread | bind by the row records alone (`F11KBlockCheck::kRecords`): shape, bounds, records chained over exactly the block's exception range | O(rows) |
+
+The full scan of Phase 2 (`F11KBlockCheck::kFullScan`) also counts the exception codes of every row against its record. It costs 4.41 ms per slot on one thread of an M5 Pro, which is slower than the drive delivers slots ([phase3-probe.md](phase3-probe.md)), so a streamed block skips it. `ExpertStreamConfig::block_check = kFullScan` brings it back for a run. Blocks that are not streamed are bound with the full scan as before.
+
+### The exception guard
+
+A block bound by its records can hold more exception codes than they count only if its bytes match the store's CRC32C and the store itself is wrong. A kernel thread then walks past its own exceptions: it decodes k/8 values of a row, each of which may claim one exception byte, and the dec4 kernels read two aligned words from the cursor's word. The overrun is at most k/8 + 8 bytes past the block's exception range (`f11_k_records_overrun_bytes`).
+
+- The dispatcher refuses a view of a records-bound block, with field `exceptions`, unless its exception slice extends that far past the block's range.
+- `ExpertStream` allocates the exception list with a zeroed guard after its last byte (272 bytes for Qwen4).
+
+With the guard, a kernel that reads the bound exceptions directly (`stage_words` 0, which includes the qualified pair) stays inside the slice whatever the block's codes say. Its output is then wrong, as it would be on CUDA, whose kernels read the list without a bound. A variant with `stage_words` above 0, such as the scalar rollback pair, would read past its staged copy in threadgroup memory in that case, which Metal leaves undefined. Nothing short of the full scan closes that, so a run that must rule it out sets `block_check = kFullScan`.
+
 ## Threads
 
 Every method may be called from any thread. The binder and the byte source are called from the reader threads without the cache's lock, for several slots at once. The catalog is called under the lock and must not call back into the cache. The caller keeps the buffer, the catalog, the source and the binder alive longer than the cache. A lease that is dropped without `release` keeps its pins.
@@ -85,4 +128,13 @@ Every method may be called from any thread. The binder and the byte source are c
 make -C stbl/metal/cache test-host test-sanitize
 ```
 
-`test-sanitize` runs the address and undefined-behavior build of every test, then the thread-sanitizer build of the cache test. [test_cache.cpp](../../tests/metal/cache/test_cache.cpp) uses a fake store and a fake binder and covers the slot table, the LRU order, every refusal at setup and at lookup, pins against eviction, each load failure, reuse and stale pins, quarantine, the two read priorities, prefetch cancellation, the replay against the simulator, four threads that evict and reuse slots under each other, and real files through `PosixFiles`.
+`test-sanitize` runs the address and undefined-behavior build of every test, then the thread-sanitizer build of the cache test. Both need no device. [test_cache.cpp](../../tests/metal/cache/test_cache.cpp) uses a fake store and a fake binder and covers the slot table, the LRU order, every refusal at setup and at lookup, pins against eviction, each load failure, reuse and stale pins, quarantine, the two read priorities, prefetch cancellation, the replay against the simulator, four threads that evict and reuse slots under each other, and real files through `PosixFiles`.
+
+On Apple silicon, with the pinned checkpoint and its stores:
+
+```sh
+make -C stbl/metal/compute test-host test-metal
+make -C stbl/metal/cache test-metal CKPT="$HOME/models/Qwen4-35B-A3B"
+```
+
+The compute targets cover the bind by records and the guard on synthetic blocks ([test_host.cpp](../../tests/metal/compute/test_host.cpp), [test_metal.cpp](../../tests/metal/compute/test_metal.cpp)). The cache target runs [test_stream.cpp](../../tests/metal/cache/test_stream.cpp): eight route sets of eight real experts go twice through a cache of sixteen slots, so slots are reused throughout. After every acquire each leased slot must hold the store's bytes, and the routed composition over the leased slots must equal the same request over directly loaded, fully scanned slots in every byte of its scratch and output. This runs for the qualified pair and the scalar pair, with the bind by records and with the full scan. A second stream checks the slot contract on the device: a third route set cannot take pinned slots, a released or reused slot is refused, a batch encoded before its slots were reused is refused at commit, and the binder refuses a block that is not where the catalog puts it. [check_stream_report.py](../../tests/metal/cache/check_stream_report.py) then checks the report at `stbl/build/metal/cache/phase3-stream.json` on its own. `PAIRS=gd,scalar` runs the qualified kernels by name on a device the policy does not qualify.

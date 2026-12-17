@@ -30,7 +30,7 @@ CACHE_SRCS := expert_cache.cpp slot_table.cpp eviction.cpp posix_files.cpp
 CACHE_DEPS := $(SIM_DEPS) $(CACHE_SRCS) expert_cache.h slot_table.h eviction.h posix_files.h
 CACHE_TEST_SRCS := "$(TEST_DIR)/test_cache.cpp" $(CACHE_SRCS) $(SIM_SRCS) $(TRACE_SRCS)
 
-.PHONY: all tools test-host test-sanitize probe check-probe clean
+.PHONY: all tools test-host test-sanitize probe check-probe test-metal clean
 
 all: tools
 
@@ -159,6 +159,12 @@ probe:
 
 check-probe:
 	python3 -B "$(TEST_DIR)/check_phase3_probe.py" ../../../docs/metal/phase3-m5pro-probe.json
+
+# The device test of streamed slots (Apple silicon, Metal) lives in metal.mk: real experts go
+# through a cache of two route sets and every routed result is compared with directly loaded
+# slots. SEED, PAIRS, CHECKS and SPEC given on the command line reach it.
+test-metal:
+	$(MAKE) -f metal.mk test-metal CKPT="$(CKPT)"
 
 clean:
 	rm -rf "$(BUILD_DIR)"
