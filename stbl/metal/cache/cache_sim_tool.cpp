@@ -3,7 +3,8 @@
 //   cache_sim run   --trace FILE --capacity N [--policy lru|tail|belady] [--prefetch MODE]
 //                   [--warmup N] [--tail T,TC,G,LT,LTC] [--keep-wrong] [--evict-guesses] [--json FILE]
 //   cache_sim sweep --trace FILE [--capacities A,B,...] [--policies P,...] [--prefetch MODE,...]
-//                   [--warmup N] [--tail T,TC,G,LT,LTC] [--jobs N] [--json FILE]
+//                   [--warmup N] [--tail T,TC,G,LT,LTC] [--keep-wrong] [--evict-guesses] [--jobs N]
+//                   [--json FILE]
 //
 // MODE is none, oracle, previous or lookahead:N. The sweep's defaults are the Phase 3 plan's
 // matrix: capacities 4000 to 8000 with 6857, every policy, and none, oracle, previous and
@@ -43,7 +44,8 @@ int usage(const std::string &why) {
             "  cache_sim run   --trace FILE --capacity N [--policy lru|tail|belady] [--prefetch MODE]\n"
             "                  [--warmup N] [--tail T,TC,G,LT,LTC] [--keep-wrong] [--evict-guesses] [--json FILE]\n"
             "  cache_sim sweep --trace FILE [--capacities A,B,...] [--policies P,...] [--prefetch MODE,...]\n"
-            "                  [--warmup N] [--tail T,TC,G,LT,LTC] [--jobs N] [--json FILE]\n"
+            "                  [--warmup N] [--tail T,TC,G,LT,LTC] [--keep-wrong] [--evict-guesses] [--jobs N]\n"
+            "                  [--json FILE]\n"
             "  MODE: none, oracle, previous or lookahead:N\n");
     return 2;
 }
@@ -171,6 +173,8 @@ void print_row(const SimResult &r) {
 // The options run and sweep share, parsed before the trace is read: the tail parameters left
 // unset derive from its shape afterwards (finish_common).
 bool parse_common(std::map<std::string, std::string> &o, SimConfig &base, std::string &why) {
+    base.demote_wrong = !o.count("keep-wrong");
+    base.hold_guesses = !o.count("evict-guesses");
     base.warmup_tokens = kDefaultWarmup;
     if (o.count("warmup") && !parse_u64(o["warmup"], base.warmup_tokens)) return why = "--warmup takes a whole number", false;
     if (o.count("tail") && !parse_tail(o["tail"], base.tail)) return why = "--tail takes T,TC,G,LT,LTC", false;
@@ -193,8 +197,6 @@ int run_one(int argc, char **argv) {
     if (o.count("policy") && !parse_policy(o["policy"], c.policy)) return usage("--policy takes lru, tail or belady");
     if (o.count("prefetch") && !parse_mode(o["prefetch"], c.prefetch, c.prefetch_n))
         return usage("--prefetch takes none, oracle, previous or lookahead:N");
-    c.demote_wrong = !o.count("keep-wrong");
-    c.hold_guesses = !o.count("evict-guesses");
     if (!parse_common(o, c, why)) return usage(why);
     RouteTrace t;
     std::string error;
@@ -211,7 +213,8 @@ int run_one(int argc, char **argv) {
 int run_sweep(int argc, char **argv) {
     std::map<std::string, std::string> o;
     std::string why;
-    if (!parse_options(argc, argv, {"trace", "capacities", "policies", "prefetch", "warmup", "tail", "jobs", "json"}, {}, o, why))
+    if (!parse_options(argc, argv, {"trace", "capacities", "policies", "prefetch", "warmup", "tail", "jobs", "json"},
+                       {"keep-wrong", "evict-guesses"}, o, why))
         return usage(why);
     if (o["trace"].empty()) return usage("sweep needs --trace");
     SimConfig base;
