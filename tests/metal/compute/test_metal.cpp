@@ -1884,6 +1884,173 @@ int main(int argc, char **argv) {
         reports.push_back({"concurrent_dispatcher_submissions", rows, k, 0, g_failures == before_mt});
     }
 
+    // 10b. A block bound by its row records alone (F11KBlockCheck::kRecords), as a streamed slot
+    // is. Its views must keep a guard after the block's exception range; with the guard they run
+    // and agree with the host. A block with more exception codes than its records count is
+    // refused by the full scan, accepted by the records, and its direct-read kernels then stay
+    // inside the guard.
+    {
+        const int before = g_failures;
+        const int32_t rows = 16, k = 512;
+        const size_t nw = static_cast<size_t>(rows) * k;
+        const uint64_t blk_bytes = f11::expert_block_bytes(rows, k);
+        SplitMix64 rng(seed + 9500ull);
+        std::vector<uint16_t> w(nw);
+        for (auto &v : w) v = gen_finite_weight_bf16(rng, 0.03);
+        const auto x = make_dense_bf16_vec(k, seed + 9501ull, 1.0f);
+        const uint64_t base = 400ull;
+        std::vector<uint8_t> blk(blk_bytes, 0), esc;
+        CHECK(f11::encode_k(w.data(), rows, k, blk.data(), esc, base) && !esc.empty(), "rec_enc",
+              "encode_k failed or produced no exceptions");
+        const uint64_t len = esc.size();
+        const uint64_t list_end = base + len;
+        // What any F11 view needs of its exception slice, and what one of a records-bound block needs.
+        const uint64_t plain_len = std::max(list_end + f11::kSlack, (list_end & ~3ull) + 8ull);
+        const uint64_t guarded_len = list_end + f11_k_records_overrun_bytes(k);
+        const uint64_t dec_bytes = nw * 2ull;
+        DeviceBuffer w_buf, list_buf, x_buf, y16, y32, dec_out;
+        CHECK(disp->alloc_shared(blk_bytes, w_buf, err) && disp->alloc_shared(guarded_len, list_buf, err) &&
+                  disp->alloc_shared(k * 2ull, x_buf, err) && disp->alloc_shared(rows * 2ull, y16, err) &&
+                  disp->alloc_shared(rows * 4ull, y32, err) && disp->alloc_shared(dec_bytes, dec_out, err),
+              "rec_alloc", err.format());
+        memcpy(w_buf.contents(), blk.data(), blk_bytes);
+        memset(list_buf.contents(), 0, guarded_len);
+        memcpy(static_cast<uint8_t *>(list_buf.contents()) + base, esc.data(), len);
+        memcpy(x_buf.contents(), x.data(), k * 2ull);
+        const auto fill_canaries = [&]() {
+            memset(y16.contents(), 0x5A, rows * 2ull);
+            memset(y32.contents(), 0x5A, rows * 4ull);
+            memset(dec_out.contents(), 0x5A, dec_bytes);
+        };
+        const auto canaries_intact = [&]() {
+            const auto all_5a = [](const void *p, uint64_t n) {
+                const auto *b = static_cast<const uint8_t *>(p);
+                for (uint64_t i = 0; i < n; ++i) {
+                    if (b[i] != 0x5A) return false;
+                }
+                return true;
+            };
+            return all_5a(y16.contents(), rows * 2ull) && all_5a(y32.contents(), rows * 4ull) &&
+                   all_5a(dec_out.contents(), dec_bytes);
+        };
+
+        ProjectionView pv;
+        pv.rows = rows;
+        pv.k = k;
+        pv.layout = WeightLayout::kF11K;
+        pv.weights = w_buf.slice(0, blk_bytes);
+        pv.exception_mode = ExceptionBindingMode::kGlobalList;
+        pv.exceptions = list_buf.slice(0, plain_len);
+        pv.exception_base = base;
+        pv.exception_length = len;
+        pv.input = x_buf.slice(0, k * 2ull);
+        pv.output_bf16 = y16.slice(0, rows * 2ull);
+        pv.output_f32 = y32.slice(0, rows * 4ull);
+        pv.output_flags = kOutputBf16 | kOutputF32;
+        DecodeView dv;
+        dv.rows = rows;
+        dv.k = k;
+        dv.weights = pv.weights;
+        dv.exception_mode = ExceptionBindingMode::kGlobalList;
+        dv.exceptions = pv.exceptions;
+        dv.exception_base = base;
+        dv.exception_length = len;
+        dv.output_bf16 = dec_out.slice(0, dec_bytes);
+        const ProjectionBuffers bufs{&w_buf, &list_buf, &x_buf, &y16, &y32};
+        const F11KBinding binding{0ull, rows, k, base, len};
+        const F11GemvVariant direct_variants[] = {{F11DecodeKind::kScalar, 0u},
+                                                  {F11DecodeKind::kDec4Bytes, 0u},
+                                                  {F11DecodeKind::kDec4Words, 0u}};
+        std::vector<float> ref(rows);
+        std::vector<uint16_t> ref_bf16(rows);
+        gemv_bf16_ref(w.data(), rows, k, x.data(), ref.data(), ref_bf16.data());
+
+        // The records are still checked: a range they do not chain over cannot be bound.
+        ComputeError bind_err;
+        CHECK(!disp->bind_f11_k_block(w_buf, F11KBinding{0ull, rows, k, base, len - 1ull}, F11KBlockCheck::kRecords,
+                                      bind_err) &&
+                  bind_err.field == "f11_records",
+              "rec_bind_wrong_length", "a records bind accepted a short exception range");
+        CHECK(!disp->bind_f11_k_block(w_buf, binding, static_cast<F11KBlockCheck>(7), bind_err) &&
+                  bind_err.field == "check",
+              "rec_bind_unknown_check", "an unknown block check was accepted");
+        CHECK(disp->bind_f11_k_block(w_buf, binding, F11KBlockCheck::kRecords, bind_err), "rec_bind_ok",
+              bind_err.format());
+
+        // Without the guard every entry point refuses the view before dispatch.
+        fill_canaries();
+        {
+            ComputeError rej;
+            CHECK(!disp->run_gemv(pv, bufs, rej) && rej.field == "exceptions", "rec_guard_gemv",
+                  "a records-bound block ran without its exception guard: " + rej.format());
+            CHECK(!disp->run_gemv_f11(pv, bufs, direct_variants[2], nullptr, rej) && rej.field == "exceptions",
+                  "rec_guard_gemv_variant", "a records-bound block ran a variant without its exception guard");
+            CHECK(!disp->run_f11_decode(dv, {&w_buf, &list_buf, &dec_out}, rej) && rej.field == "exceptions",
+                  "rec_guard_decode", "a records-bound block was decoded without its exception guard");
+            CommandBatch batch;
+            CHECK(disp->begin_batch(batch, rej) && !disp->encode_gemv(batch, pv, bufs, kF11ControlVariant, rej) &&
+                      rej.field == "exceptions",
+                  "rec_guard_encode", "a records-bound block was encoded without its exception guard");
+            ProjectionView one_short = pv;
+            one_short.exceptions = list_buf.slice(0, guarded_len - 1ull);
+            CHECK(!disp->run_gemv(one_short, bufs, rej) && rej.field == "exceptions", "rec_guard_one_short",
+                  "a guard one byte short was accepted");
+        }
+        CHECK(canaries_intact(), "rec_guard_canary", "an output buffer was written by a refused dispatch");
+
+        // With the guard the same views run and agree with the host reference.
+        pv.exceptions = list_buf.slice(0, guarded_len);
+        dv.exceptions = pv.exceptions;
+        CHECK(disp->run_gemv(pv, bufs, err) && memcmp(y32.contents(), ref.data(), rows * 4ull) == 0 &&
+                  memcmp(y16.contents(), ref_bf16.data(), rows * 2ull) == 0,
+              "rec_gemv_control", err.format());
+        for (const F11GemvVariant &v : direct_variants) {
+            fill_canaries();
+            CHECK(disp->run_gemv_f11(pv, bufs, v, nullptr, err) && memcmp(y32.contents(), ref.data(), rows * 4ull) == 0 &&
+                      memcmp(y16.contents(), ref_bf16.data(), rows * 2ull) == 0,
+                  ("rec_gemv_" + f11_gemv_variant_name(v)).c_str(), err.format());
+        }
+        CHECK(disp->run_f11_decode(dv, {&w_buf, &list_buf, &dec_out}, err) &&
+                  memcmp(dec_out.contents(), w.data(), dec_bytes) == 0,
+              "rec_decode", err.format());
+
+        // A full scan of the same bytes replaces the binding, and the guard is no longer asked for.
+        pv.exceptions = list_buf.slice(0, plain_len);
+        CHECK(disp->bind_f11_k_block(w_buf, binding, err) && disp->run_gemv(pv, bufs, err) &&
+                  memcmp(y32.contents(), ref.data(), rows * 4ull) == 0,
+              "rec_rebind_full_scan", err.format());
+
+        // The worst block the records allow: every value of the last thread of the last row
+        // claims an exception, so that thread's cursor runs k / 8 bytes past its own exceptions.
+        {
+            uint8_t *last_row = static_cast<uint8_t *>(w_buf.contents()) + static_cast<uint64_t>(rows - 1) * f11::row_bytes_k(k);
+            for (int c = 0; c < k; ++c) {
+                if ((c % 32) / 4 != 7) continue;
+                uint64_t ra = 0, ca = 0;
+                int bit = 0;
+                f11::place_k(c, k, ra, ca, bit);
+                f11::put3(last_row + ca, bit, 7u);
+            }
+            CHECK(!disp->bind_f11_k_block(w_buf, binding, bind_err) && bind_err.field == "f11_records",
+                  "rec_worst_full_scan_rejects", "the full scan accepted more exception codes than the records count");
+            ComputeError rej;
+            CHECK(!disp->run_gemv(pv, bufs, rej) && rej.field == "f11_binding", "rec_worst_unbound_after_reject",
+                  "a refused full scan left a usable binding");
+            CHECK(disp->bind_f11_k_block(w_buf, binding, F11KBlockCheck::kRecords, bind_err), "rec_worst_bind",
+                  bind_err.format());
+            pv.exceptions = list_buf.slice(0, guarded_len);
+            for (const F11GemvVariant &v : direct_variants) {
+                CHECK(disp->run_gemv_f11(pv, bufs, v, nullptr, err),
+                      ("rec_worst_runs_" + f11_gemv_variant_name(v)).c_str(), err.format());
+            }
+            // The guard was only read.
+            const auto *guard = static_cast<const uint8_t *>(list_buf.contents()) + list_end;
+            CHECK(std::all_of(guard, guard + (guarded_len - list_end), [](uint8_t b) { return b == 0; }),
+                  "rec_worst_guard_unchanged", "the exception guard was written");
+        }
+        reports.push_back({"f11_records_binding_and_guard", rows, k, 0, g_failures == before});
+    }
+
     // 11. The branchless four-value decode, bit for bit: every BF16 pattern (nonfinite ones
     // included), and every combination of four codes at every exception-cursor alignment and
     // every block position.

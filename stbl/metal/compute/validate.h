@@ -81,6 +81,26 @@ bool validate_f11_k_block(const uint8_t *buffer,
                           const F11KBinding &binding,
                           ComputeError &err);
 
+// validate_f11_k_block without the count of the exception codes: shape, bounds and the row
+// records chained over exactly the exception range, O(rows). It does not show that a row holds
+// as many exception codes as its record says (F11KBlockCheck::kRecords, types.h).
+bool validate_f11_k_block_records(const uint8_t *buffer,
+                                  uint64_t buffer_bytes,
+                                  const F11KBinding &binding,
+                                  ComputeError &err);
+
+// What a view of a block bound with `check` needs of its exception slice beyond
+// validate_projection_view: after kRecords, f11_k_records_overrun_bytes(k) bytes past the end of
+// the block's exception range, so that a kernel's cursor stays inside the slice even when the
+// block holds more exception codes than its records count. Field "exceptions".
+bool validate_f11_k_exception_guard(F11KBlockCheck check,
+                                    ExceptionBindingMode mode,
+                                    const BufferSlice &exceptions,
+                                    uint64_t exception_base,
+                                    uint64_t exception_length,
+                                    int32_t k,
+                                    ComputeError &err);
+
 using F11KBindingToken = uint64_t;
 constexpr F11KBindingToken kInvalidF11KBindingToken = 0;
 
@@ -101,14 +121,20 @@ public:
     // Records a binding already checked with validate_f11_k_block on the same buffer bytes,
     // dropping any overlapping entries first.
     bool insert_validated(const F11KBinding &binding, ComputeError &err);
+    // The same for a binding checked as `check` says: validate_f11_k_block for kFullScan,
+    // validate_f11_k_block_records for kRecords. Refuses any other value (field "check").
+    bool insert_validated(const F11KBinding &binding, F11KBlockCheck check, ComputeError &err);
 
+    // `out_check`, if given, receives how the matched block was checked; the caller owes the
+    // view validate_f11_k_exception_guard for it.
     bool match(const BufferSlice &weights,
                int32_t rows,
                int32_t k,
                uint64_t exception_base,
                uint64_t exception_length,
                ComputeError &err,
-               F11KBindingToken *out_token = nullptr) const;
+               F11KBindingToken *out_token = nullptr,
+               F11KBlockCheck *out_check = nullptr) const;
 
     bool has_token(uint64_t offset_bytes, F11KBindingToken token, ComputeError &err) const;
 
@@ -118,6 +144,7 @@ private:
     struct Entry {
         F11KBinding binding;
         F11KBindingToken token = kInvalidF11KBindingToken;
+        F11KBlockCheck check = F11KBlockCheck::kFullScan;
     };
     std::vector<Entry> bindings_;  // sorted by binding.offset_bytes, blocks never overlap
     F11KBindingToken next_token_ = 1;

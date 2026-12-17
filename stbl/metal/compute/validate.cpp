@@ -500,10 +500,15 @@ void InFlightLedger::release(uint64_t submission) {
                    entries_.end());
 }
 
-bool validate_f11_k_block(const uint8_t *buffer,
-                          uint64_t buffer_bytes,
-                          const F11KBinding &binding,
-                          ComputeError &err) {
+namespace {
+
+// What both checks of a block share: its shape, its place in the buffer and its exception range.
+// `blk_bytes` receives the block's size.
+bool validate_f11_k_block_place(const uint8_t *buffer,
+                                uint64_t buffer_bytes,
+                                const F11KBinding &binding,
+                                uint64_t &blk_bytes,
+                                ComputeError &err) {
     err = ComputeError{};
     if (!validate_k512_shape(binding.rows, binding.k, err)) {
         return false;
@@ -515,7 +520,7 @@ bool validate_f11_k_block(const uint8_t *buffer,
         return set_err(err, "weights",
                        "block offset " + std::to_string(binding.offset_bytes) + " is not aligned to 16 bytes");
     }
-    const uint64_t blk_bytes = f11::expert_block_bytes(binding.rows, binding.k);
+    blk_bytes = f11::expert_block_bytes(binding.rows, binding.k);
     uint64_t blk_end = 0;
     if (!checked_add_u64(binding.offset_bytes, blk_bytes, blk_end) || blk_end > buffer_bytes) {
         return set_err(err, "weights",
@@ -525,6 +530,72 @@ bool validate_f11_k_block(const uint8_t *buffer,
     uint64_t exc_end = 0;
     if (!checked_add_u64(binding.exception_base, binding.exception_length, exc_end) || exc_end > 0x100000000ull) {
         return set_err(err, "exception_range", "exception_base + exception_length overflows or exceeds 4 GiB RecK range");
+    }
+    return true;
+}
+
+}  // namespace
+
+bool validate_f11_k_block_records(const uint8_t *buffer,
+                                  uint64_t buffer_bytes,
+                                  const F11KBinding &binding,
+                                  ComputeError &err) {
+    uint64_t blk_bytes = 0;
+    if (!validate_f11_k_block_place(buffer, buffer_bytes, binding, blk_bytes, err)) {
+        return false;
+    }
+    // The records sit after the dense bytes, inside the block whose bounds were just checked.
+    if (!f11::records_ok_k(buffer + binding.offset_bytes, binding.rows, binding.k, binding.exception_base,
+                           binding.exception_length)) {
+        return set_err(err, "f11_records",
+                       "row records do not chain over exception range [" + std::to_string(binding.exception_base) +
+                           ", +" + std::to_string(binding.exception_length) + ")");
+    }
+    return true;
+}
+
+bool validate_f11_k_exception_guard(F11KBlockCheck check,
+                                    ExceptionBindingMode mode,
+                                    const BufferSlice &exceptions,
+                                    uint64_t exception_base,
+                                    uint64_t exception_length,
+                                    int32_t k,
+                                    ComputeError &err) {
+    err = ComputeError{};
+    if (check == F11KBlockCheck::kFullScan) {
+        return true;
+    }
+    if (check != F11KBlockCheck::kRecords) {
+        return set_err(err, "check", "unknown F11 K block check " + std::to_string(static_cast<int>(check)));
+    }
+    // Where the block's exceptions end inside the slice: a global list is indexed from its start,
+    // a bounded window from the block's base.
+    uint64_t logical_end = exception_length;
+    if (mode == ExceptionBindingMode::kGlobalList && !checked_add_u64(exception_base, exception_length, logical_end)) {
+        return set_err(err, "exception_range", "exception_base + exception_length overflows uint64");
+    }
+    const uint64_t guard = f11_k_records_overrun_bytes(k);
+    uint64_t need = 0;
+    if (!checked_add_u64(logical_end, guard, need)) {
+        return set_err(err, "exceptions", "exception guard bound overflows uint64");
+    }
+    if (exceptions.length_bytes < need) {
+        return set_err(err, "exceptions",
+                       "a block bound by its records needs " + std::to_string(guard) +
+                           " readable bytes after its exception range: the range ends at " +
+                           std::to_string(logical_end) + " of a slice of " + std::to_string(exceptions.length_bytes) +
+                           " bytes");
+    }
+    return true;
+}
+
+bool validate_f11_k_block(const uint8_t *buffer,
+                          uint64_t buffer_bytes,
+                          const F11KBinding &binding,
+                          ComputeError &err) {
+    uint64_t blk_bytes = 0;
+    if (!validate_f11_k_block_place(buffer, buffer_bytes, binding, blk_bytes, err)) {
+        return false;
     }
     stbl::metal::weights::Error werr;
     if (!stbl::metal::weights::WeightStore::validate_k_codes(
@@ -563,7 +634,14 @@ void F11KBindingTable::erase_overlapping(const F11KBinding &binding) {
 }
 
 bool F11KBindingTable::insert_validated(const F11KBinding &binding, ComputeError &err) {
+    return insert_validated(binding, F11KBlockCheck::kFullScan, err);
+}
+
+bool F11KBindingTable::insert_validated(const F11KBinding &binding, F11KBlockCheck check, ComputeError &err) {
     err = ComputeError{};
+    if (check != F11KBlockCheck::kFullScan && check != F11KBlockCheck::kRecords) {
+        return set_err(err, "check", "unknown F11 K block check " + std::to_string(static_cast<int>(check)));
+    }
     if (!validate_k512_shape(binding.rows, binding.k, err)) {
         return false;
     }
@@ -577,7 +655,7 @@ bool F11KBindingTable::insert_validated(const F11KBinding &binding, ComputeError
     }
     const auto pos = std::upper_bound(bindings_.begin(), bindings_.end(), binding.offset_bytes,
                                       [](uint64_t off, const Entry &e) { return off < e.binding.offset_bytes; });
-    bindings_.insert(pos, Entry{binding, next_token_++});
+    bindings_.insert(pos, Entry{binding, next_token_++, check});
     return true;
 }
 
@@ -598,9 +676,11 @@ bool F11KBindingTable::match(const BufferSlice &weights,
                              uint64_t exception_base,
                              uint64_t exception_length,
                              ComputeError &err,
-                             F11KBindingToken *out_token) const {
+                             F11KBindingToken *out_token,
+                             F11KBlockCheck *out_check) const {
     err = ComputeError{};
     if (out_token) *out_token = kInvalidF11KBindingToken;
+    if (out_check) *out_check = F11KBlockCheck::kFullScan;
     const auto it = std::lower_bound(bindings_.begin(), bindings_.end(), weights.offset_bytes,
                                      [](const Entry &e, uint64_t off) { return e.binding.offset_bytes < off; });
     if (it == bindings_.end() || it->binding.offset_bytes != weights.offset_bytes) {
@@ -622,6 +702,7 @@ bool F11KBindingTable::match(const BufferSlice &weights,
                            std::to_string(it->binding.exception_length) + ")");
     }
     if (out_token) *out_token = it->token;
+    if (out_check) *out_check = it->check;
     return true;
 }
 

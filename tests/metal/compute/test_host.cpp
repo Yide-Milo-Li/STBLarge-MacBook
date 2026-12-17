@@ -651,6 +651,206 @@ void test_f11_k_bindings() {
     }
 }
 
+// A streamed block is bound by its row records alone (F11KBlockCheck::kRecords). What the records
+// show is refused as the full scan refuses it; what only the codes show is accepted, and the table
+// then makes every view of the block keep a guard after its exception range.
+void test_f11_k_record_bindings() {
+    const int32_t rows = 16, k = 512;
+    const size_t nw = static_cast<size_t>(rows) * k;
+    const uint64_t blk_bytes = f11::expert_block_bytes(rows, k);
+    const auto w = make_dense_bf16_vec(nw, 4201ULL, 1.0f);
+    std::vector<uint8_t> buf(blk_bytes, 0), esc;
+    const uint64_t base = 400ull;
+    CHECK(f11::encode_k(w.data(), rows, k, buf.data(), esc, base) && !esc.empty(), "rec_enc",
+          "encode_k failed or produced no exceptions");
+    const uint64_t len = esc.size();
+    const F11KBinding bind{0ull, rows, k, base, len};
+
+    ComputeError err;
+    CHECK(validate_f11_k_block_records(buf.data(), buf.size(), bind, err), "rec_ok", err.format());
+    const auto rejects = [&](const std::vector<uint8_t> &bytes, F11KBinding b, const char *field) {
+        return !validate_f11_k_block_records(bytes.data(), bytes.size(), b, err) && err.field == field;
+    };
+    {
+        auto b = bind;
+        b.exception_length = 0;
+        CHECK(rejects(buf, b, "f11_records"), "rec_rej_len_zero", err.format());
+        b.exception_length = len - 1;
+        CHECK(rejects(buf, b, "f11_records"), "rec_rej_len_short", err.format());
+        b.exception_length = len + 1;
+        CHECK(rejects(buf, b, "f11_records"), "rec_rej_len_long", err.format());
+        b = bind;
+        b.exception_base = base + 4;
+        CHECK(rejects(buf, b, "f11_records"), "rec_rej_base", err.format());
+        b = bind;
+        b.offset_bytes = 8;
+        CHECK(rejects(buf, b, "weights"), "rec_rej_align", err.format());
+        b.offset_bytes = blk_bytes;  // starts at the end of the buffer
+        CHECK(rejects(buf, b, "weights"), "rec_rej_bounds", err.format());
+        b.offset_bytes = UINT64_MAX - 15ull;
+        CHECK(rejects(buf, b, "weights"), "rec_rej_u64_ov", err.format());
+        b = bind;
+        b.rows = 1;
+        CHECK(rejects(buf, b, "shape"), "rec_rej_shape", err.format());
+        b = bind;
+        b.exception_base = 0xfffffff0ull;
+        b.exception_length = 32;
+        CHECK(rejects(buf, b, "exception_range"), "rec_rej_exc_4g", err.format());
+        CHECK(!validate_f11_k_block_records(nullptr, buf.size(), bind, err) && err.field == "weights", "rec_rej_null",
+              err.format());
+    }
+    const uint64_t rec_at = f11::dense_bytes_k(rows, k);
+    {
+        // Each field of a row record that a kernel follows.
+        f11::RecK rec;
+        const auto with_record = [&](int row, const f11::RecK &r) {
+            std::vector<uint8_t> bytes = buf;
+            memcpy(bytes.data() + rec_at + static_cast<uint64_t>(row) * f11::kRecK, &r, f11::kRecK);
+            return bytes;
+        };
+        memcpy(&rec, buf.data() + rec_at + 3ull * f11::kRecK, f11::kRecK);
+        auto r = rec;
+        r.start += 1;
+        CHECK(rejects(with_record(3, r), bind, "f11_records"), "rec_rej_start", err.format());
+        r = rec;
+        r.base = 250;
+        CHECK(rejects(with_record(3, r), bind, "f11_records"), "rec_rej_exp_base", err.format());
+        r = rec;
+        r.n += 1;
+        CHECK(rejects(with_record(3, r), bind, "f11_records"), "rec_rej_row_count", err.format());
+        r = rec;
+        r.cnt[0] = 255;
+        r.cnt[1] = 255;
+        r.n = 16;  // the threads claim more than the row holds
+        CHECK(rejects(with_record(3, r), bind, "f11_records"), "rec_rej_thread_counts", err.format());
+    }
+
+    // One more exception code than the records count. The full scan refuses the block; the records
+    // still chain, so the check by records accepts it. This is the case the guard is for.
+    std::vector<uint8_t> more_codes = buf;
+    {
+        bool flipped = false;
+        for (int c = 0; c < k && !flipped; ++c) {
+            uint64_t ra = 0, ca = 0;
+            int bit = 0;
+            f11::place_k(c, k, ra, ca, bit);
+            if (f11::get3(more_codes.data() + ca, bit) != 7u) {
+                f11::put3(more_codes.data() + ca, bit, 7u);
+                flipped = true;
+            }
+        }
+        CHECK(flipped, "rec_codes_setup", "no non-exception code found in row 0");
+        CHECK(!validate_f11_k_block(more_codes.data(), more_codes.size(), bind, err) && err.field == "f11_records",
+              "rec_codes_full_scan_rejects", err.format());
+        CHECK(validate_f11_k_block_records(more_codes.data(), more_codes.size(), bind, err), "rec_codes_accepted",
+              err.format());
+    }
+
+    // The table remembers the check of each block, and a rebind replaces it.
+    const BufferId kBufW = 311;
+    const BufferSlice ws{kBufW, buf.size(), 0ull, blk_bytes};
+    F11KBindingTable table;
+    F11KBlockCheck check = F11KBlockCheck::kRecords;
+    CHECK(table.insert_validated(bind, err) && table.match(ws, rows, k, base, len, err, nullptr, &check) &&
+              check == F11KBlockCheck::kFullScan,
+          "rec_tbl_default_full_scan", err.format());
+    F11KBindingToken tok_full = kInvalidF11KBindingToken, tok_rec = kInvalidF11KBindingToken;
+    CHECK(table.match(ws, rows, k, base, len, err, &tok_full) &&
+              table.insert_validated(bind, F11KBlockCheck::kRecords, err) && table.size() == 1 &&
+              table.match(ws, rows, k, base, len, err, &tok_rec, &check) && check == F11KBlockCheck::kRecords &&
+              tok_rec != tok_full && !table.has_token(0ull, tok_full, err),
+          "rec_tbl_records", err.format());
+    CHECK(table.insert_validated(bind, F11KBlockCheck::kFullScan, err) &&
+              table.match(ws, rows, k, base, len, err, nullptr, &check) && check == F11KBlockCheck::kFullScan,
+          "rec_tbl_back_to_full_scan", err.format());
+    check = F11KBlockCheck::kRecords;
+    CHECK(!table.match(ws, rows, k, base, len + 1, err, nullptr, &check) && check == F11KBlockCheck::kFullScan,
+          "rec_tbl_no_match_resets_check", "a failed match left the check of another block");
+    CHECK(!table.insert_validated(bind, static_cast<F11KBlockCheck>(7), err) && err.field == "check" && table.size() == 1,
+          "rec_tbl_rej_unknown_check", err.format());
+
+    // The guard: k / 8 + 8 bytes after the block's exception range, measured from the start of a
+    // global list and from the block's base in a bounded window.
+    const uint64_t guard = f11_k_records_overrun_bytes(k);
+    CHECK(guard == 72ull && f11_k_records_overrun_bytes(2048) == 264ull && f11_k_records_overrun_bytes(0) == 8ull,
+          "rec_guard_bytes", "unexpected overrun bound");
+    const BufferId kBufE = 312;
+    const auto slice = [&](uint64_t bytes) { return BufferSlice{kBufE, bytes, 0ull, bytes}; };
+    const auto guard_ok = [&](F11KBlockCheck c, ExceptionBindingMode mode, uint64_t bytes) {
+        return validate_f11_k_exception_guard(c, mode, slice(bytes), base, len, k, err);
+    };
+    const uint64_t list_end = base + len;
+    CHECK(guard_ok(F11KBlockCheck::kFullScan, ExceptionBindingMode::kGlobalList, list_end + f11::kSlack),
+          "rec_guard_full_scan_needs_none", err.format());
+    CHECK(!guard_ok(F11KBlockCheck::kRecords, ExceptionBindingMode::kGlobalList, list_end + f11::kSlack) &&
+              err.field == "exceptions",
+          "rec_guard_rej_slack_only", err.format());
+    CHECK(!guard_ok(F11KBlockCheck::kRecords, ExceptionBindingMode::kGlobalList, list_end + guard - 1) &&
+              err.field == "exceptions",
+          "rec_guard_rej_one_short", err.format());
+    CHECK(guard_ok(F11KBlockCheck::kRecords, ExceptionBindingMode::kGlobalList, list_end + guard), "rec_guard_global_ok",
+          err.format());
+    CHECK(!guard_ok(F11KBlockCheck::kRecords, ExceptionBindingMode::kBoundedWindow, len + guard - 1) &&
+              err.field == "exceptions",
+          "rec_guard_window_rej", err.format());
+    CHECK(guard_ok(F11KBlockCheck::kRecords, ExceptionBindingMode::kBoundedWindow, len + guard), "rec_guard_window_ok",
+          err.format());
+    CHECK(!validate_f11_k_exception_guard(F11KBlockCheck::kRecords, ExceptionBindingMode::kGlobalList, slice(UINT64_MAX),
+                                          UINT64_MAX - 4ull, 8ull, k, err) &&
+              err.field == "exception_range",
+          "rec_guard_rej_range_ov", err.format());
+    CHECK(!validate_f11_k_exception_guard(F11KBlockCheck::kRecords, ExceptionBindingMode::kGlobalList, slice(UINT64_MAX),
+                                          UINT64_MAX - 40ull, 8ull, k, err) &&
+              err.field == "exceptions",
+          "rec_guard_rej_guard_ov", err.format());
+    CHECK(!validate_f11_k_exception_guard(static_cast<F11KBlockCheck>(7), ExceptionBindingMode::kGlobalList,
+                                          slice(list_end + guard), base, len, k, err) &&
+              err.field == "check",
+          "rec_guard_rej_unknown_check", err.format());
+
+    // The bound itself, on the worst block the records allow: every value of the last thread of
+    // the last row claims an exception. Walk each thread's cursor the way the kernels do and find
+    // the furthest exception byte any of them reads.
+    {
+        std::vector<uint8_t> worst = buf;
+        const uint64_t rowb = f11::row_bytes_k(k);
+        uint8_t *last_row = worst.data() + static_cast<uint64_t>(rows - 1) * rowb;
+        for (int c = 0; c < k; ++c) {
+            if ((c % 32) / 4 != 7) continue;
+            uint64_t ra = 0, ca = 0;
+            int bit = 0;
+            f11::place_k(c, k, ra, ca, bit);
+            f11::put3(last_row + ca, bit, 7u);
+        }
+        CHECK(validate_f11_k_block_records(worst.data(), worst.size(), bind, err), "rec_guard_worst_accepted",
+              err.format());
+        uint64_t furthest = 0;
+        for (int32_t r = 0; r < rows; ++r) {
+            f11::RecK rec;
+            memcpy(&rec, worst.data() + rec_at + static_cast<uint64_t>(r) * f11::kRecK, f11::kRecK);
+            uint32_t seen[8] = {0};
+            const uint8_t *row = worst.data() + static_cast<uint64_t>(r) * rowb;
+            for (int c = 0; c < k; ++c) {
+                uint64_t ra = 0, ca = 0;
+                int bit = 0;
+                f11::place_k(c, k, ra, ca, bit);
+                if (f11::get3(row + ca, bit) == 7u) ++seen[(c % 32) / 4];
+            }
+            uint64_t cursor = rec.start;
+            for (int j = 0; j < 8; ++j) {
+                // Where the thread's cursor ends, then the two aligned words a dec4 kernel reads
+                // from the word of its cursor before the last four values.
+                const uint64_t end = cursor + seen[j];
+                furthest = std::max(furthest, (end & ~3ull) + 8ull);
+                if (j < 7) cursor += rec.cnt[j];
+            }
+        }
+        CHECK(furthest > list_end + f11::kSlack && furthest <= list_end + guard, "rec_guard_covers_overrun",
+              "furthest read " + std::to_string(furthest) + " against range end " + std::to_string(list_end) +
+                  " and guard " + std::to_string(guard));
+    }
+}
+
 // Reports must stay valid JSON on failure, mark skipped comparisons, and name no local path.
 // f11::dec4 is the reference the Metal four-value decode is ported from. Check it against
 // the one-value-at-a-time decode for all 4,096 code combinations at every cursor alignment.
@@ -7504,6 +7704,7 @@ int main() {
     test_swiglu_bf16_ref();
     test_views_and_validators();
     test_f11_k_bindings();
+    test_f11_k_record_bindings();
     test_dec4_reference();
     test_f11_fixtures_and_stage_words();
     test_path_stats_slice();

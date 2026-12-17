@@ -5,7 +5,7 @@ A [ReadyExpertSlot](../../stbl/models/qwen4_moe/metal/routed_experts.h) describe
 ## Load and pin
 
 1. Validate the group, layer, ID and generation in the loader. The compute descriptor has no layer or generation. Copy the validated packed bytes into an idle range. Keep the global exception list immutable, including eight zero slack bytes.
-2. Call [Dispatcher::bind_f11_k_block](../../stbl/metal/compute/dispatcher.h) on each projection with its 64-bit byte offset, rows, K, global exception base and length. Set the matching `ReadyProjection` fields, including `kGlobalList` and the full exception slice. Publish the new generation only after both bindings succeed. A failed replacement leaves the slot unavailable.
+2. Call [Dispatcher::bind_f11_k_block](../../stbl/metal/compute/dispatcher.h) on each projection with its 64-bit byte offset, rows, K, global exception base and length. Set the matching `ReadyProjection` fields, including `kGlobalList` and the full exception slice. Publish the new generation only after both bindings succeed. A failed replacement leaves the slot unavailable. The call checks every exception code of the block (`F11KBlockCheck::kFullScan`). A streamed slot whose bytes matched the store's CRC32C is bound with `kRecords` instead, and its views then need the [exception guard](expert-cache.md#the-exception-guard) after the list; `ExpertStream` does both.
 3. Pin the generation before encoding. Serialize pin acquisition with replacement. Keep the dispatcher, device buffers, bindings, inputs, resident weights, scratch and outputs alive until completion. Protect CPU accesses separately. The dispatcher cannot intercept writes through `contents()`.
 
 ## Submit a sublayer

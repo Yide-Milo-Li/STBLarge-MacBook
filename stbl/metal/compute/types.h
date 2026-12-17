@@ -162,6 +162,35 @@ struct F11KBinding {
     uint64_t exception_length = 0;
 };
 
+// How much of a packed F11 K block is read before its binding is recorded.
+enum class F11KBlockCheck : uint8_t {
+    // Shape, bounds, the row records chained over exactly the exception range, and the exception
+    // codes of every row counted against its record: O(rows * k) over the block's bytes.
+    kFullScan = 0,
+    // The same without the count of the codes: O(rows). For a block whose bytes the caller has
+    // matched (CRC32C) against a store that was verified when it was converted and sampled when
+    // it was opened, which is how the CUDA engine streams experts. Such a block can only disagree
+    // with its records if the store itself is wrong; a kernel then reads exception bytes past the
+    // block's range, at most f11_k_records_overrun_bytes(k) of them, and its output is wrong.
+    kRecords = 1,
+};
+
+inline const char *f11_k_block_check_name(F11KBlockCheck check) {
+    switch (check) {
+        case F11KBlockCheck::kFullScan: return "full_scan";
+        case F11KBlockCheck::kRecords: return "records";
+    }
+    return "unknown";
+}
+
+// The bytes past the end of its exception range that a kernel can read from a block bound with
+// kRecords: one thread decodes k / 8 values of a row, each of which may claim an exception byte,
+// and the dec4 kernels read two aligned words from the cursor's word. A view of such a block must
+// keep that many bytes of its exception slice readable after the range.
+constexpr uint64_t f11_k_records_overrun_bytes(int32_t k) {
+    return (k > 0 ? static_cast<uint64_t>(k) / 8ull : 0ull) + 8ull;
+}
+
 struct DecodeView {
     int32_t rows = 0;
     int32_t k = 0;

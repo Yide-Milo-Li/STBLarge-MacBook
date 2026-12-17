@@ -150,6 +150,18 @@ public:
     // encoded against it. Bind again after rewriting the block's bytes.
     bool bind_f11_k_block(DeviceBuffer &weights, const F11KBinding &binding, ComputeError &err) const;
 
+    // The same with the check named (F11KBlockCheck, types.h); the call above is kFullScan.
+    // kRecords reads the row records only and is for a streamed block whose bytes the caller has
+    // matched against the store's CRC32C. A view of a block bound that way is refused with field
+    // "exceptions" unless its exception slice extends f11_k_records_overrun_bytes(k) past the
+    // block's exception range, so a kernel that reads the bound exceptions directly stays inside
+    // the slice whatever the block's codes say. A variant with stage_words > 0 would read past
+    // its staged copy in that case; nothing here can bound that read.
+    bool bind_f11_k_block(DeviceBuffer &weights,
+                          const F11KBinding &binding,
+                          F11KBlockCheck check,
+                          ComputeError &err) const;
+
     bool run_f11_decode(const DecodeView &view, const DecodeBuffers &bufs, ComputeError &err) const;
 
     // The same decode through the branchless four-value path of the dec4 GEMV variants.

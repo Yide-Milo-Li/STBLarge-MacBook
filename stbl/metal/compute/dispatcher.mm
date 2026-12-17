@@ -715,7 +715,17 @@ bool Dispatcher::alloc_shared(uint64_t bytes, DeviceBuffer &out, ComputeError &e
 }
 
 bool Dispatcher::bind_f11_k_block(DeviceBuffer &weights, const F11KBinding &binding, ComputeError &err) const {
+    return bind_f11_k_block(weights, binding, F11KBlockCheck::kFullScan, err);
+}
+
+bool Dispatcher::bind_f11_k_block(DeviceBuffer &weights,
+                                  const F11KBinding &binding,
+                                  F11KBlockCheck check,
+                                  ComputeError &err) const {
     err = ComputeError{};
+    if (check != F11KBlockCheck::kFullScan && check != F11KBlockCheck::kRecords) {
+        return set_err(err, "check", "unknown F11 K block check " + std::to_string(static_cast<int>(check)));
+    }
     if (!weights.valid()) {
         return set_err(err, "weights", "null or invalid DeviceBuffer");
     }
@@ -729,7 +739,8 @@ bool Dispatcher::bind_f11_k_block(DeviceBuffer &weights, const F11KBinding &bind
     auto bindings = weights.impl_->f11_k_bindings;
 
     // Protect the block range in the ledger and drop any overlapping binding under mu, then run
-    // the O(rows * k) record/code scan outside the mutex so unrelated requests are not blocked.
+    // the block's check (the O(rows * k) record/code scan, or the records alone) outside the
+    // mutex so unrelated requests are not blocked.
     InFlightLease lease;
     {
         std::lock_guard<std::mutex> lock(impl_->state->mu);
@@ -746,13 +757,16 @@ bool Dispatcher::bind_f11_k_block(DeviceBuffer &weights, const F11KBinding &bind
         bindings->erase_overlapping(binding);
     }
 
-    if (!validate_f11_k_block(bytes_ptr, buf_bytes, binding, err)) {
+    const bool valid = check == F11KBlockCheck::kRecords
+                           ? validate_f11_k_block_records(bytes_ptr, buf_bytes, binding, err)
+                           : validate_f11_k_block(bytes_ptr, buf_bytes, binding, err);
+    if (!valid) {
         return false;
     }
 
     {
         std::lock_guard<std::mutex> lock(impl_->state->mu);
-        const bool ok = bindings->insert_validated(binding, err);
+        const bool ok = bindings->insert_validated(binding, check, err);
         impl_->state->ledger.release(lease.submission);
         lease.state.reset();
         return ok;
@@ -776,8 +790,12 @@ bool Dispatcher::Impl::run_decode(const DecodeView &view,
     InFlightLease lease;
     {
         std::lock_guard<std::mutex> lock(state->mu);
+        F11KBlockCheck block_check = F11KBlockCheck::kFullScan;
         if (!bufs.weights->impl_->f11_k_bindings->match(view.weights, view.rows, view.k,
-                                                        view.exception_base, view.exception_length, err)) {
+                                                        view.exception_base, view.exception_length, err,
+                                                        nullptr, &block_check) ||
+            !validate_f11_k_exception_guard(block_check, view.exception_mode, view.exceptions,
+                                            view.exception_base, view.exception_length, view.k, err)) {
             return false;
         }
         if (state->next_submission == UINT64_MAX) {
@@ -856,9 +874,13 @@ bool Dispatcher::Impl::check_gemv(const ProjectionView &view,
         }
         {
             std::lock_guard<std::mutex> lock(state->mu);
+            F11KBlockCheck block_check = F11KBlockCheck::kFullScan;
             if (!bufs.weights->impl_->f11_k_bindings->match(view.weights, view.rows, view.k,
                                                             view.exception_base, view.exception_length, err,
-                                                            out_f11_token)) {
+                                                            out_f11_token, &block_check) ||
+                !validate_f11_k_exception_guard(block_check, view.exception_mode, view.exceptions,
+                                                view.exception_base, view.exception_length, view.k, err)) {
+                if (out_f11_token) *out_f11_token = kInvalidF11KBindingToken;
                 return false;
             }
         }
