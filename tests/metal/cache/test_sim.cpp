@@ -679,6 +679,21 @@ void test_belady_bound() {
 // With more, a layer touches its cached routes before reading its misses, so it hits at least as
 // many: the distance counts the route's earlier ranks, which cannot evict a later rank's hit.
 void test_lru_matches_reuse_distance() {
+    // One layer, two experts per token, two slots: {0, 1}, {2, 0}. Expert 0's second access has
+    // distance 2 (1, then 2 of its own route), not below 2, and still hits: 2's read evicts 1.
+    {
+        const RouteTrace t = make_trace(1, 4, 2, {{{0, 1}}, {{2, 0}}});
+        const TraceStats st = compute_trace_stats(t);
+        uint64_t below = 0, distance_2 = 0;
+        for (const ReuseBucket &b : st.reuse_distance) {
+            if (b.to <= 2) below += b.count;
+            if (b.from <= 2 && 2 < b.to) distance_2 += b.count;
+        }
+        SimResult r;
+        CHECK(run(t, config(Policy::kLru, 2), r));
+        CHECK(below == 0 && distance_2 == 1 && st.cold_accesses == 3);
+        CHECK(r.hits == 1);
+    }
     for (uint32_t top_k : {1u, 4u}) {
         const RouteTrace t = random_trace(4, 16, top_k, 3, 300, 21);
         const TraceStats st = compute_trace_stats(t);

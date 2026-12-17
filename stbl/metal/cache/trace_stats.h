@@ -4,9 +4,11 @@
 //
 // An access is one (layer, expert) of a route; a token's accesses come layer by layer, each
 // layer's in rank order. An access's reuse distance is the number of distinct (layer, expert)
-// keys accessed since the previous access to the same key, so a demand-only LRU cache of C slots
-// over all layers hits exactly the accesses whose distance is below C. The first access to a key
-// has no distance and is counted as cold.
+// keys accessed since the previous access to the same key. A demand-only LRU cache of C slots
+// over all layers hits every access whose distance is below C, and with top_k 1 only those. With
+// more it can hit more: a layer looks all of its routes up before it reads a miss, so a later
+// rank's distance also counts the same layer's earlier ranks, which cannot evict it. The first
+// access to a key has no distance and is counted as cold.
 
 #include <stdint.h>
 
