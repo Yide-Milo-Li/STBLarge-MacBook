@@ -45,7 +45,9 @@ is taken to have landed when L+1 routes.
 | `lookahead:N` | The top N of the trace's L+1 look-ahead scores plus the router bias (`lookahead_top`). This is the guess that `STBL_PREFETCH` (28 for Qwen4) reads. |
 | `previous` | The previous record's routes of L+1. |
 
-Every mode guesses within the token, so layer 0 is always read on demand.
+Every mode guesses within the token, as the engine's look-ahead does, so
+nothing prefetches layer 0: its misses are demand reads in every mode, the
+oracle included. Its cached experts still hit.
 
 **Held guesses.** By default, the guessed experts that are already cached are
 held until L+1 routes, so that a later guess in the same round cannot evict
