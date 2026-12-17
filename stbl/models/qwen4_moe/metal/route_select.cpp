@@ -36,9 +36,13 @@ bool is_finite_f32(float v) {
 }
 
 // Qwen4's router as its recipe declares it: softmax scores, the weights on the experts'
-// outputs, no scaling, torch's sum and torch's rank order.
+// outputs, no scaling, torch's sum and torch's rank order. The engine has no softmax score
+// function, so `fn` is the one the CUDA recipe declares for Qwen (models/qwen4_exp/recipe.cu,
+// QwRecipe::router): kSigmoid, which its ops layer replaces with the softmax. Nothing here reads
+// it: router_softmax computes the scores.
 RouterSpec qwen4_router_spec() {
     RouterSpec r;
+    r.fn = ScoreFn::kSigmoid;
     r.norm = NormRule::kSum;
     r.at = WeightAt::kOnOutput;
     r.scale = 1.f;
@@ -51,6 +55,20 @@ RouterSpec qwen4_router_spec() {
 const float kZeroBias[kMaxRouterExperts] = {};
 
 }  // namespace
+
+RouterSpecFields qwen4_router_spec_fields() {
+    const RouterSpec r = qwen4_router_spec();
+    RouterSpecFields f;
+    f.fn = static_cast<uint8_t>(r.fn);
+    f.norm = static_cast<uint8_t>(r.norm);
+    f.at = static_cast<uint8_t>(r.at);
+    f.n_group = r.n_group;
+    f.topk_group = r.topk_group;
+    f.scale = r.scale;
+    f.sum_rule = static_cast<uint8_t>(r.sum_rule);
+    f.rank_rule = static_cast<uint8_t>(r.rank_rule);
+    return f;
+}
 
 bool router_softmax(const uint16_t *logits_bf16, uint32_t num_experts, float *scores, ComputeError &err) {
     err = ComputeError{};

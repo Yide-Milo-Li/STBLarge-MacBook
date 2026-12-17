@@ -52,6 +52,22 @@ bool select_routes_from_scores(const float *scores,
                                RouteSelection &out,
                                stbl::metal::compute::ComputeError &err);
 
+// The engine's RouterSpec (stbl/core/router.h) that select_routes_from_scores routes by, field by
+// field, each enum as its underlying value. router.h is included only inside route_select.cpp,
+// so this is how a host test reads the spec.
+struct RouterSpecFields {
+    uint8_t fn = 0;
+    uint8_t norm = 0;
+    uint8_t at = 0;
+    int n_group = 0;
+    int topk_group = 0;
+    float scale = 0.0f;
+    uint8_t sum_rule = 0;
+    uint8_t rank_rule = 0;
+};
+
+RouterSpecFields qwen4_router_spec_fields();
+
 // router_softmax, then select_routes_from_scores. scores_opt, when given, takes the
 // shape.num_experts scores.
 bool select_routes(const uint16_t *logits_bf16,

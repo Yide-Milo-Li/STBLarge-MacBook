@@ -29,6 +29,12 @@
 
 namespace {
 
+// The engine's routing rules, to name the values qwen4_router_spec_fields reports. The header is
+// written to be included on its own: it includes nothing and calls no kernel.
+namespace engine_router {
+#include "core/router.h"
+}
+
 using namespace stbl::metal::compute;
 using namespace stbl::metal::weights;
 
@@ -1605,6 +1611,24 @@ void test_route_selection() {
         const std::string diff = route_weights_diff(sel, raw, n, top_k);
         CHECK(diff.empty(), name, diff);
     };
+
+    {
+        // The engine's spec the selection routes by, field by field. The engine has no softmax
+        // score function: fn is kSigmoid, as the CUDA recipe declares Qwen's softmax router
+        // (models/qwen4_exp/recipe.cu), never the default kSqrtSoftplus. The weights go on the
+        // experts' outputs, unscaled, with torch's sum and rank order and no grouping.
+        namespace er = engine_router;
+        const RouterSpecFields f = qwen4_router_spec_fields();
+        char got[160];
+        snprintf(got, sizeof got, "fn %u norm %u at %u groups %d/%d scale %a sum_rule %u rank_rule %u", f.fn, f.norm,
+                 f.at, f.n_group, f.topk_group, static_cast<double>(f.scale), f.sum_rule, f.rank_rule);
+        CHECK(f.fn == static_cast<uint8_t>(er::ScoreFn::kSigmoid) &&
+                  f.norm == static_cast<uint8_t>(er::NormRule::kSum) &&
+                  f.at == static_cast<uint8_t>(er::WeightAt::kOnOutput) && f.n_group == 1 && f.topk_group == 1 &&
+                  f32_bits(f.scale) == 0x3f800000u && f.sum_rule == static_cast<uint8_t>(er::SumRule::kRankTree) &&
+                  f.rank_rule == static_cast<uint8_t>(er::RankRule::kTorchSorted),
+              "route_spec_fields", got);
+    }
 
     // Equal logits: every exp is 1, every lane sum 8, the sum 256, every score 2^-8.
     std::vector<uint16_t> logits(E, 0x4110u);
