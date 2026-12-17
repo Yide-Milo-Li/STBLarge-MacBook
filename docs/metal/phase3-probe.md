@@ -64,3 +64,15 @@ Raw Metal (`kernels.metal` `gemv_bf16_k_view` `256 x 2,048` BF16; queued conditi
 - M1/M6 did not benchmark a `crc32c`-only `Dispatcher` bind fast-path because editing `dispatcher.{h,mm}` was forbidden; M6 still ran `bind_f11_k_block` per slot load (limiting M6 SSD loop rate to `7.24 GB/s`), and M6 GEMVs exercised `gate_up` only (`down` blocks were read into the buffer but not dispatched).
 - M2/M4 used synthetic host-prepared BF16 layer inputs and fixed routes/weights rather than full-model attention/KV cache state.
 - `make -C stbl/metal/cache test-host test-sanitize` failed to compile `tests/metal/cache/test_trace.cpp:201:25` on clang (`uint64_t` vs `size_t` initializer-list deduction); left unfixed per rules.
+
+## 7. How Phase 3 Uses These Results
+
+Added on review, after the run. The numbers are the ones above; the choices are Phase 3's.
+
+- **Load validation.** The full scan cannot keep pace with the drive: `1,356` against `3,177 slots/s`. At a 70% hit rate a token misses about 96 slots, which is about 70 ms of scanning on 8 threads next to about 30 ms of reads. Full-rate streaming needs a bind that accepts a block on its CRC32C and a store certificate. That is a new dispatcher entry and a trust decision, both still open. Until then the [expert cache](expert-cache.md) checks the CRC32C on its reader threads and binds with the full scan.
+- **Queue depth.** The decision above was limited to 8..16 by the probe's brief. The table shows that throughput is already at its plateau at QD 4 (`14.6–14.8 GB/s`), while the p50 latency of one read grows with the depth (`1.23 ms` at 4, `3.72 ms` at 12). The cache's reader threads also spend `0.39 ms` per slot on the CRC32C, so their count is not the I/O depth alone. The streaming replay will sweep 4, 8 and 12 reader threads and choose by token time; the cache's default stays 8.
+- **Round trip.** The spin poll saves `25–38 µs` per wait, `1.0–1.6 ms` of the `18.6–19.5 ms` per token (5–8%). It keeps one core spinning and relies on GPU writes being visible to the host before the command buffer completes, which held in all `4,096` runs here but is not something Metal promises. Phase 3 keeps `waitUntilCompleted` for its baseline and treats the poll as an optional step afterwards.
+- **MoE time per token at 100% hits.** One batch per layer measures `18.6–19.5 ms` wall, of which `6.8–7.1 ms` is outside the GPU (`166–173 µs` per batch). The projection was `17.8–18.5 ms`.
+- **Layer inputs.** Chained and independent inputs cost the same GPU time (ratio `0.990–0.998`), so the replay's host-prepared inputs are a fair stand-in.
+- **Residency.** The full `29,996,138,496 B` buffer stayed resident for the last 570 s of the run with no compression and no swap.
+- **Spread.** The reverse-order process shows up to 10% more GPU time per token than the forward one (`12,693.6` against `11,514.3 µs` for one batch per layer), a larger gap than Phase 2.7 saw, with other processes active on the machine. Replay timings need the two-run agreement gate before they are quoted.

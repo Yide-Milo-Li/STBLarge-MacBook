@@ -30,7 +30,7 @@ CACHE_SRCS := expert_cache.cpp slot_table.cpp eviction.cpp posix_files.cpp
 CACHE_DEPS := $(SIM_DEPS) $(CACHE_SRCS) expert_cache.h slot_table.h eviction.h posix_files.h
 CACHE_TEST_SRCS := "$(TEST_DIR)/test_cache.cpp" $(CACHE_SRCS) $(SIM_SRCS) $(TRACE_SRCS)
 
-.PHONY: all tools test-host test-sanitize clean
+.PHONY: all tools test-host test-sanitize probe check-probe clean
 
 all: tools
 
@@ -150,6 +150,15 @@ san-run:
 
 tsan-run:
 	$(call RUN_CACHE_TESTS,$(BUILD_DIR)/tsan,$(TSAN_RUN))
+
+# The Phase 3.1 device probe (Apple silicon, Metal) lives in probe.mk. `probe` builds and runs it
+# against CKPT and rewrites docs/metal/phase3-m5pro-probe.json; `check-probe` checks that report
+# with Python alone, on any host.
+probe:
+	$(MAKE) -f probe.mk probe CKPT="$(CKPT)"
+
+check-probe:
+	python3 -B "$(TEST_DIR)/check_phase3_probe.py" ../../../docs/metal/phase3-m5pro-probe.json
 
 clean:
 	rm -rf "$(BUILD_DIR)"
