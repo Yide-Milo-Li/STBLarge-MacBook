@@ -1,0 +1,2 @@
+# Archived reports are compared by SHA-256, so every checkout must hold the committed bytes.
+docs/metal/*.json -text
