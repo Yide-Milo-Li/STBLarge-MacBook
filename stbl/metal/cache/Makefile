@@ -69,9 +69,11 @@ define RUN_TESTS
 endef
 
 # The simulator's unit tests, then its command line over a synthetic trace: a sweep whose report
-# must not depend on the thread count and must add up, a single run, a refusal (1) and bad usage (2).
+# must not depend on the thread count and must add up, a single run that keeps its options, a
+# sweep with the default matrix and warm-up over test_sim's look-ahead trace, a refusal (1) and bad
+# usage (2).
 define RUN_SIM_TESTS
-	"$(1)/test_sim"
+	"$(1)/test_sim" --tmp "$(BUILD_DIR)/tmp"
 	"$(1)/trace_tool" synth --out "$(BUILD_DIR)/tmp/sim.trace" --shape 4,32,4 --prefill 3 --decode 120 --seed 5
 	"$(1)/cache_sim" sweep --trace "$(BUILD_DIR)/tmp/sim.trace" --capacities 12,40,90,200 --warmup 20 --jobs 1 \
 		--json "$(BUILD_DIR)/tmp/sweep1.json" >/dev/null
@@ -87,6 +89,12 @@ define RUN_SIM_TESTS
 	"$(1)/cache_sim" run --trace "$(BUILD_DIR)/tmp/sim.trace" --capacity 40 --policy tail --prefetch oracle --warmup 20 \
 		--tail 16,8,50,64,16 --keep-wrong --evict-guesses --json "$(BUILD_DIR)/tmp/run.json"
 	python3 "$(TEST_DIR)/check_sim_report.py" "$(BUILD_DIR)/tmp/run.json" 1
+	python3 -c 'import json, sys; r = json.load(open(sys.argv[1]))["runs"][0]; p = r["tail"]; \
+		assert (p["tail"], p["time_constant"], p["long_after"], p["long_tail"], p["long_time_constant"]) == (16, 8, 50, 64, 16) \
+		and r["warmup_tokens"] == 20 and not r["demote_wrong"] and not r["hold_guesses"], r' "$(BUILD_DIR)/tmp/run.json"
+	"$(1)/cache_sim" sweep --trace "$(BUILD_DIR)/tmp/sim-lookahead.trace" --policies lru,tail \
+		--json "$(BUILD_DIR)/tmp/sweep-defaults.json" >/dev/null
+	python3 "$(TEST_DIR)/check_sim_report.py" "$(BUILD_DIR)/tmp/sweep-defaults.json" 120 defaults
 	"$(1)/cache_sim" run --trace "$(BUILD_DIR)/tmp/sim.trace" --capacity 3 2>/dev/null; test $$? -eq 1
 	"$(1)/cache_sim" run --trace "$(BUILD_DIR)/tmp/sim.trace" --capacity 40 --prefetch lookahead:4 2>/dev/null; test $$? -eq 1
 	"$(1)/cache_sim" run --trace "$(BUILD_DIR)/tmp/sim.trace" --capacity 40 --prefetch lookahead 2>/dev/null; test $$? -eq 2

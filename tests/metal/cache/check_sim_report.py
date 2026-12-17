@@ -1,6 +1,8 @@
 """Checks a cache_sim JSON report: its schema, the run count, and that every run's figures add up.
+With "defaults", also that it is a sweep's default matrix: every capacity and prefetch mode, the
+200-token warm-up, and the tail parameters core/knobs.cu derives for the trace's shape.
 
-Usage: check_sim_report.py REPORT RUNS
+Usage: check_sim_report.py REPORT RUNS [defaults]
 """
 
 import json
@@ -9,6 +11,30 @@ import sys
 
 def close(a, b):
     return abs(a - b) <= 1e-6 * max(1.0, abs(b))
+
+
+CAPACITIES = [4000, 4500, 5000, 5500, 6000, 6500, 6857, 7000, 7500, 8000]
+
+
+def check_defaults(r):
+    t = r["trace"]
+    modes = [("none", 0), ("oracle", t["top_k"]), ("previous", t["top_k"])]
+    if t["lookahead1"]:
+        modes += [("lookahead", 8), ("lookahead", 16), ("lookahead", 28)]
+    tail = max(128, int(t["layers"] * t["experts"] / 15 / 128 + 0.5) * 128)
+    seen = {}
+    for run in r["runs"]:
+        assert run["warmup_tokens"] == 200, run["warmup_tokens"]
+        key = (run["policy"], run["prefetch"], run["prefetch_n"])
+        seen.setdefault(run["policy"], []).append((run["prefetch"], run["prefetch_n"]))
+        if run["policy"] == "tail":
+            p = run["tail"]
+            assert (p["tail"], p["time_constant"], p["long_after"], p["long_tail"], p["long_time_constant"]) == \
+                (tail, 128, 1024, 4 * tail, 256), (key, p)
+    for policy, got in seen.items():
+        assert got == [m for m in modes for _ in CAPACITIES], (policy, got)
+        caps = [run["capacity"] for run in r["runs"] if run["policy"] == policy]
+        assert caps == CAPACITIES * len(modes), (policy, caps)
 
 
 def main():
@@ -44,6 +70,8 @@ def main():
         assert close(run["wasted_bytes_per_token"], run["wasted_prefetches"] * slot / tokens), name
         assert close(run["stalled_layers_per_token"], run["stalled_layers"] / tokens), name
         assert run["stalled_layers"] <= run["demand_misses"], name
+    if sys.argv[3:] == ["defaults"]:
+        check_defaults(r)
     print(f"{path}: {runs} runs add up")
 
 
