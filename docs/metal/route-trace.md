@@ -132,9 +132,19 @@ $T synth --out synth.trace --decode 2000 --zipf 1.0 --reuse 0.5 --seed 1
 Each layer ranks the experts in its own random order and draws them with Zipf
 popularity. Each rank first repeats an expert from the previous position's
 route in the same layer, with probability `--reuse`. A synthetic trace has the
-synthetic flag set and carries no look-ahead scores, so the later Phase 3
-tools can refuse to base a tok/s estimate on it. The generator refuses more
-than 2^30 ids (tokens × layers × top-k).
+synthetic flag set, so the later Phase 3 tools can refuse to base a tok/s
+estimate on it. The generator refuses more than 2^30 ids (tokens × layers ×
+top-k).
+
+By default a synthetic trace carries no look-ahead scores. `--lookahead P`
+(0 to 1) adds L+1 scores as a stand-in for a look-ahead router of that
+accuracy: every expert of the next layer scores uniformly in [0, 1), and each
+expert of the position's true route of that layer scores 2 higher with
+probability P. The top N of a layer's scores then hold about P of the next
+route, for N of top-k or more, and other experts for the rest, so a look-ahead
+prefetch has both hits and wasted reads to work on. The ids are the same as
+without the option. The generator refuses more than 2^28 scores (tokens ×
+layers × experts).
 
 On one platform, the same options always produce the same bytes. The weights
 use `std::pow`, so another C library can change a rare draw.

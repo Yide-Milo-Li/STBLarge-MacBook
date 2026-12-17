@@ -3,6 +3,7 @@
 //   trace_tool convert --log FILE --out FILE --prompt-tokens N --model-revision REV --workload TAG
 //                      --engine-revision REV [--engine-switches TEXT] [--shape L,E,K]
 //   trace_tool synth   --out FILE [--shape L,E,K] [--prefill N] [--decode N] [--zipf S] [--reuse P] [--seed N]
+//                      [--lookahead P]
 //   trace_tool stats   --trace FILE [--json FILE]
 //   trace_tool check   --trace FILE
 //
@@ -33,6 +34,7 @@ int usage(const std::string &why) {
             "  trace_tool convert --log FILE --out FILE --prompt-tokens N --model-revision REV --workload TAG\n"
             "                     --engine-revision REV [--engine-switches TEXT] [--shape L,E,K]\n"
             "  trace_tool synth   --out FILE [--shape L,E,K] [--prefill N] [--decode N] [--zipf S] [--reuse P] [--seed N]\n"
+            "                     [--lookahead P]\n"
             "  trace_tool stats   --trace FILE [--json FILE]\n"
             "  trace_tool check   --trace FILE\n");
     return 2;
@@ -150,7 +152,9 @@ int run_convert(int argc, char **argv) {
 int run_synth(int argc, char **argv) {
     std::map<std::string, std::string> o;
     std::string why;
-    if (!parse_options(argc, argv, {"out", "shape", "prefill", "decode", "zipf", "reuse", "seed"}, o, why)) return usage(why);
+    if (!parse_options(argc, argv, {"out", "shape", "prefill", "decode", "zipf", "reuse", "seed", "lookahead"}, o, why)) {
+        return usage(why);
+    }
     if (o["out"].empty()) return usage("synth needs --out");
     SynthOptions s;
     if (o.count("shape") && !parse_shape(o["shape"], s.layers, s.experts, s.top_k)) return usage("--shape takes L,E,K");
@@ -159,6 +163,7 @@ int run_synth(int argc, char **argv) {
     if (o.count("zipf") && !parse_double(o["zipf"], s.zipf_s)) return usage("--zipf takes a number");
     if (o.count("reuse") && !parse_double(o["reuse"], s.reuse)) return usage("--reuse takes a number");
     if (o.count("seed") && !parse_u64(o["seed"], s.seed)) return usage("--seed takes a whole number");
+    if (o.count("lookahead") && !parse_double(o["lookahead"], s.lookahead)) return usage("--lookahead takes a number");
     RouteTrace t;
     std::string error;
     if (!make_synthetic_trace(s, t, error)) return refuse("synth", error);
