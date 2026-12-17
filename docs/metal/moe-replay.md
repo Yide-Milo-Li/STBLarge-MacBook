@@ -103,6 +103,40 @@ Nothing is compared in this mode. A run with `PAIR=selected` on a device or a ke
 
 To choose the reader count, repeat a timing run with `READERS=4`, `8` and `12` and compare `wall_us`.
 
+## Measured on the M5 Pro
+
+Apple M5 Pro, macOS 27.3, Apple clang 21.0.0, AC power, thermal state nominal at both ends, no other benchmark running; the real checkpoint and stores, review commit `e188a4d`. The traces are synthetic (`synth-trace` with seed 1: 600 tokens, Zipf 1.0, reuse 0.5; the look-ahead rows add `SYNTH_LOOKAHEAD=0.6`; the all-hit trace has reuse 1.0 and 400 tokens). The figures show what the mechanics cost. The hit rates are the generator's, not the model's.
+
+Every correctness run found zero differing bytes against the Phase 2 path: the qualified pair and the scalar pair, capacities of 6,857 and 1,024 slots, every prefetch mode, the bind by records and the full scan. That includes the runs with `--no-settle` on look-ahead guesses, where the cache cancelled 4,075 to 47,951 reads that were under way when their layer routed other experts. With the reads left to land, the cache's counts were the simulator's in every run.
+
+Timing, per token, p50 / p95 in ms over 400 timed tokens (320 for the all-hit trace) after the warm-up. The qualified pair, 8 readers and 6,857 slots unless a row says otherwise:
+
+| Run | Wall | GPU | Read wait | Host | Read per token | Lookups without a demand read |
+|---|---:|---:|---:|---:|---:|---:|
+| All hits | 15.69 / 16.21 | 8.64 / 9.02 | 0.00 / 0.01 | 1.34 / 1.49 | 0 | 100% |
+| All hits, second run | 15.70 / 16.23 | 8.71 / 9.01 | 0.00 / 0.01 | 1.29 / 1.44 | 0 | 100% |
+| All hits, scalar pair | 19.37 / 19.85 | 12.01 / 12.12 | 0.00 / 0.01 | 1.45 / 1.61 | 0 | 100% |
+| No prefetch | 40.09 / 47.96 | 14.02 / 15.59 | 17.20 / 23.81 | 2.23 / 2.52 | 74.5 MB | 94.7% |
+| No prefetch, second run | 40.30 / 49.47 | 14.14 / 16.77 | 17.36 / 23.76 | 2.19 / 2.57 | 74.5 MB | 94.7% |
+| No prefetch, 4 readers | 43.29 / 53.72 | 16.04 / 19.64 | 18.36 / 24.50 | 1.75 / 2.07 | 74.5 MB | 94.7% |
+| No prefetch, 12 readers | 38.51 / 46.89 | 12.94 / 15.19 | 16.85 / 23.10 | 2.56 / 2.94 | 74.5 MB | 94.7% |
+| Oracle | 23.42 / 25.84 | 8.86 / 9.48 | 7.15 / 9.49 | 1.69 / 1.91 | 74.5 MB | 99.9% |
+| Look-ahead, 8 guesses | 32.75 / 45.16 | 9.67 / 25.51 | 14.38 / 19.90 | 1.89 / 2.32 | 259.4 MB | 97.8% |
+| Look-ahead, 16 guesses | 46.60 / 54.96 | 11.68 / 14.49 | 25.37 / 31.80 | 1.77 / 2.17 | 592.6 MB | 97.8% |
+| 2,048 slots, no prefetch | 64.85 / 75.17 | 11.89 / 21.82 | 42.89 / 48.00 | 1.74 / 2.12 | 296.6 MB | 78.8% |
+| 2,048 slots, oracle | 40.09 / 59.48 | 15.58 / 42.00 | 14.45 / 19.20 | 1.88 / 2.39 | 296.6 MB | 99.5% |
+| 2,048 slots, look-ahead, 8 guesses | 72.30 / 112.55 | 17.44 / 33.62 | 44.56 / 68.37 | 1.97 / 2.41 | 740.1 MB | 91.3% |
+
+- **With every slot cached, the MoE sublayers of a token take 15.7 ms**: 8.6 to 8.7 ms on the GPU, 5.7 ms more between commit and completion of the 41 batches (about 139 µs a batch), and 1.3 ms on the host, of which encoding is 0.93 to 0.98 ms, the lookups 0.23 ms and route selection 0.07 ms. The scalar pair takes 19.4 ms.
+- **A demand read costs about a millisecond of token time.** Seventeen misses a token add 24.4 ms. 17.2 ms of that is spent waiting for reads. GPU time also rises, from 8.6 to 14.0 ms; the cause was not measured. Per load the reader threads spent 0.77 ms in the read and 0.39 to 0.48 ms in the CRC32C.
+- **A hint one layer ahead comes too late to hide a read.** With the true routes as hints, 81% of the prefetch hits (5,382 of 6,633) were still loading when their layer looked them up. Read wait fell from 17.2 to 7.2 ms, not to zero.
+- **Wasted guesses are paid for in reads.** Eight look-ahead guesses a layer, of which 19% of the reads were routed, still beat no prefetch (32.8 against 40.1 ms). Sixteen read 593 MB a token and were slower than none. With 2,048 slots the eight guesses were also slower than none.
+- **Reader threads**: 43.3, 40.1 to 40.3 and 38.5 ms with 4, 8 and 12 on this trace.
+- **Repeatability**: the two all-hit runs agree within 0.1% at p50, the two runs without prefetch within 0.6%.
+- **The bind and the encoding slow down as more slots are bound**: a load's two binds took 5 to 6 µs with 320 slots bound, 18 µs at 2,048 and 39 to 57 µs at 6,857, and encoding a token rose from 0.95 to 1.45 ms. The dispatcher's binding table is searched linearly. Small beside a read today; worth an index before Phase 4.
+
+Six source mutants of the driver were run on the device against a 12-token correctness run. Five failed it: the routes of another layer, a missing combine, the router of layer 0, a hint for the same layer, and slots that are never released. One passed: looking a layer's keys up in reverse rank order changes neither the slots nor the output, only the order in which the cache ages them, and without prefetch that did not move a count in 12 tokens. The host runs catch it through the simulator's counts under the oracle prefetch.
+
 ## What it does not show yet
 
 - **Real routes.** The repository holds no captured trace, so no hit rate or token time from this replay describes the model. The capture recipe is in [route-trace.md](route-trace.md).
