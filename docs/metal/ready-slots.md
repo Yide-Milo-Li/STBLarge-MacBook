@@ -10,10 +10,10 @@ A [ReadyExpertSlot](../../stbl/models/qwen4_moe/metal/routed_experts.h) describe
 
 ## Submit a sublayer
 
-Run [encode_router](../../stbl/models/qwen4_moe/metal/moe_sublayer.h) in its own batch. Commit and wait, then call `select_routes` on the BF16 logits at `scratch_slice.offset_bytes + layout.logits_bf16`. Pin the eight slots for that selection. The example assumes `req` already holds the router's input, scratch, router and shared weights, a separate output, and explicit gate/up and down variants. The caller owns the pins outside this function.
+Run [encode_router](../../stbl/models/qwen4_moe/metal/moe_sublayer.h) in its own batch. Commit and wait, then call `select_routes` on the BF16 logits at `scratch_slice.offset_bytes + layout.logits_bf16`. Pin the eight slots for that selection. The example assumes `req` already holds the router's input, scratch, router and shared weights, a separate output and the final shape. The caller owns the pins outside this function.
 
 ```cpp
-#include "models/qwen4_moe/metal/moe_sublayer.h"
+#include "models/qwen4_moe/metal/f11_policy.h"
 
 using namespace stbl::metal::compute;
 using namespace stbl::models::qwen4_moe::metal;
@@ -23,6 +23,7 @@ bool run_pinned(const Dispatcher &device, MoeSublayerRequest req,
                 ComputeError &err) {
     req.slots = slots;
     req.slot_count = 8;
+    F11Policy::selected(device).bind(req);
     if (!set_routes(req, routes, err)) return false;
     CommandBatch batch;
     MoeSublayerPlan plan;
@@ -33,6 +34,10 @@ bool run_pinned(const Dispatcher &device, MoeSublayerRequest req,
     return device.wait(batch, timing, err);
 }
 ```
+
+[F11Policy](../../stbl/models/qwen4_moe/metal/f11_policy.h) also binds a standalone `RoutedExpertsRequest`. Choose the policy once per dispatcher and bind it after setting the shape. The [M5 Pro decision](phase2.7-m5pro.md) applies only to the recorded device capabilities (including maximum buffer length), shader SHA-256, MSL 3.2, safe math, precise functions and disabled fast math. The routed shape must match hidden 2,048, intermediate 512, 256 experts and top eight. The full request also requires shared intermediate 512.
+
+Any mismatch selects scalar F11 for both projections. For explicit rollback call `F11Policy::scalar().bind(req)`. Both policies overwrite both variant fields, leave storage untouched and require no report files. Requests default to scalar until the caller binds a policy or sets variants directly. BF16 projections ignore these fields.
 
 The router adds one dispatch. A complete second batch contains 23 dispatches. With known routes and just the routed branch, use `encode_routed_experts` for 18 dispatches. Both encoders leave submission and completion to the caller.
 
@@ -47,9 +52,12 @@ A successful wait releases one consumer. Retain shared slots until the last cons
 From the repository root, run
 
 ```sh
-make -C stbl/metal/compute test-ready-slots CKPT="$HOME/models/Qwen4-35B-A3B" SEED=1 PAIR=all
+CKPT="$HOME/models/Qwen4-35B-A3B"
+make -C stbl/metal/compute test-ready-slots CKPT="$CKPT" SEED=1 PAIR=selected
+make -C stbl/metal/compute test-ready-slots CKPT="$CKPT" SEED=1 PAIR=scalar
+make -C stbl/metal/compute test-ready-slots CKPT="$CKPT" SEED=1 PAIR=all
 ```
 
-The [replay](../../tests/metal/compute/test_ready_slots.cpp) checks `SS`, `GS`, `SD` and `GD` explicitly. Pass one of these codes to test a single pair. The [fixture](../../tests/metal/compute/ready_slots.h) checks main layer 0, input 0 against the pinned route archive. A second request uses the same input scaled by one half. Both routers must select the same IDs and produce independently verified outputs. The fixture pins the group as a unit on one host thread. Phase 3 owns cache synchronization, I/O and eviction.
+The `selected` acceptance test requires the qualified device and an actual GD plan. It fails if the policy falls back. The `scalar` test forces SS through the rollback API. With `all`, the [replay](../../tests/metal/compute/test_ready_slots.cpp) checks `SS`, `GS`, `SD` and `GD` explicitly. Pass one of these codes to test a single pair. The [fixture](../../tests/metal/compute/ready_slots.h) checks main layer 0, input 0 against the pinned route archive. A second request uses the same input scaled by one half. Both routers must select the same IDs and produce independently verified outputs. The fixture pins the group as a unit on one host thread. Phase 3 owns cache synchronization, I/O and eviction.
 
-The target checks the latest report at `stbl/build/metal/compute/phase2-ready-slots.json` against its copy under `runs/<run_id>/`. The report records the explicit pair, rank map, buffer indices, byte ranges, route bits and output digests for each placement. These correctness checks make no performance or kernel selection decision.
+The target checks the latest report at `stbl/build/metal/compute/phase2-ready-slots.json` against its copy under `runs/<run_id>/`. The report records the requested mode, effective pair, rank map, buffer indices, byte ranges, route bits and output digests for each placement. These correctness checks make no performance or kernel selection decision.

@@ -371,6 +371,22 @@ int main(int argc, char **argv) {
             return finish(1, stage, "compiler", error);
         require(sha256_file_hex(kernels, shader, error) && shader == disp->compiler_settings().kernel_sha256,
                 "wrong shader digest");
+        std::optional<F11Policy> policy;
+        if (pair == "selected") policy = F11Policy::selected(*disp);
+        if (pair == "scalar") policy = F11Policy::scalar();
+        // Refuse an unqualified profile before recording trials under the expected pair.
+        // Every actual submission still checks the variants carried through its plan.
+        if (policy) {
+            MoeSublayerRequest probe;
+            policy->bind(probe);
+            const auto gate = f11_gemv_variant_name(probe.gate_up_variant);
+            const auto down = f11_gemv_variant_name(probe.down_variant);
+            if (gate != f11_gemv_variant_name(pair_gate_up_variant(choice)) ||
+                down != f11_gemv_variant_name(pair_down_variant(choice))) {
+                return finish(1, "policy", "pair", "expected " + std::string(pair_name(choice)) +
+                                                     " but bound gate_up=" + gate + " down=" + down);
+            }
+        }
         stage = "controls";
         std::string bytes;
         if (!read_file_bytes(archive, bytes, error)) return finish(1, stage, "route_archive", error);
@@ -378,9 +394,6 @@ int main(int argc, char **argv) {
         c.load(*disp, *store, bytes);
         controls = control_json(c);
         stage = "replay";
-        std::optional<F11Policy> policy;
-        if (pair == "selected") policy = F11Policy::selected(*disp);
-        if (pair == "scalar") policy = F11Policy::scalar();
         for (unsigned kind = 0; kind < 3; ++kind) {
             for (auto code : {PairCode::kSS, PairCode::kGS, PairCode::kSD, PairCode::kGD}) {
                 if (pair != "all" && code != choice) continue;
