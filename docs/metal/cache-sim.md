@@ -13,7 +13,9 @@ at the first decode record and walks each token's layers in order. At layer L:
 
 1. The prefetches issued for L settle. A routed one is a prefetch hit. An
    unrouted one is wasted and moves to the least recently used end, as the CUDA
-   engine's `STBL_PF_DEMOTE` (on by default) moves it.
+   engine's `STBL_PF_DEMOTE` (on by default) moves it. Several move in the
+   order they were issued, so the last one ends least recently used. The engine
+   moves them in its job map's order, which is not specified.
 2. Every routed expert already cached is a hit. It moves to the most recently
    used end and is pinned until the layer ends.
 3. Under `tail` only, the routed experts' use counts grow.
@@ -33,7 +35,7 @@ is taken to have landed when L+1 routes.
 | Policy | Evicts |
 |---|---|
 | `lru` | The least recently used slot. |
-| `tail` | The CUDA engine's tail scan (`core/evict_scan.cu`, `take_slot`'s loop), condition for condition. Starting from the least recently used end, it takes the lowest decayed use count among the first `tail` evictable slots. Ties go to the less recently used slot, and the scan stops at a count of 0. A use at position p adds exp((p − p0) / time constant). After `long_after` decode positions it switches to the long tail and the long time constant, as `STBL_EVICT_LONG` does. The defaults derive from the shape as `core/knobs.cu` derives them: 640 and 2,560 for 40 × 256, with time constants 128 and 256 and a switch after 1,024 positions. |
+| `tail` | The CUDA engine's tail scan (`core/evict_scan.cu`, `take_slot`'s loop), condition for condition. Starting from the least recently used end, it takes the lowest decayed use count among the first `tail` evictable slots. Ties go to the less recently used slot, and the scan stops at a count of 0. A use at position p adds exp((p − p0) / time constant); unrouted experts add nothing, since `STBL_HEAT_SOFT` is not modeled. After `long_after` decode positions it switches to the long tail and the long time constant, as `STBL_EVICT_LONG` does. The defaults derive from the shape as `core/knobs.cu` derives them: 640 and 2,560 for 40 × 256, with time constants 128 and 256 and a switch after 1,024 positions. |
 | `belady` | The slot whose next use is farthest away. Slots never used again go first, and ties go to the less recently used. This is optimal for demand reads, so with no prefetch it bounds every policy. With a prefetch mode it is a reference, not a bound. |
 
 | Prefetch mode | Guess for L+1 while L runs |
@@ -55,7 +57,10 @@ a round evict an expert that the next layer then reads on demand.
 
 - Read timing and queueing.
 - `STBL_HEAT_SOFT`'s counts for unrouted experts. The trace does not hold the
-  layer's own router scores.
+  layer's own router scores. The engine turns it on by default: an unrouted
+  expert at rank r from top-k + 1 to 2 × top-k (9 to 16 for Qwen4) adds
+  0.5^(r − top-k) uses. The `tail` counts are therefore the engine's with
+  `STBL_HEAT_SOFT=0`, not its defaults.
 - The stall-time guess (`STBL_SPEC_*`).
 - The L+2 prefetch (`STBL_PREFETCH2`).
 - The nursery.
