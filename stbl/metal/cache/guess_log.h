@@ -4,18 +4,23 @@
 //
 // The log, as stbl/core/engine_load.cu and stbl/core/moe_sched.cu write it (native int32 and
 // float32, little-endian):
-//   i32 layers, experts, top_k; f32 bias[layers][experts]
-//   then for every forward and every layer il, in layer order:
+//   i32 layers, experts, top_k; f32 bias[layers][experts] (zeros for a layer without one)
+//   then for every forward (1 to kMaxPos = 8 positions) and every MoE layer il, in layer order
+//   (moe() writes them; all of Qwen4's layers are MoE layers, and a dense layer's gap is refused):
 //     i32 il, n, first position
 //     i32 ids[n][top_k]                  rank order
 //     u8  uncached[2][experts]           in layers il + 1 and il + 2 at that moment (dropped:
 //                                        it describes the CUDA engine's cache, not the routes)
-//     f32 scores_next1[n][experts]       layer il + 1's router on layer il's FFN input; zeros
-//                                        past the last layer or with STBL_PREFETCH=0
-//     f32 scores_next2[n][experts]       the same for layer il + 2
+//     f32 scores_next1[n][experts]       layer il + 1's router on layer il's FFN input (with
+//                                        STBL_LENS on, on the lens input instead); zeros past
+//                                        the last layer, or when neither STBL_PREFETCH nor
+//                                        STBL_LOOKAHEAD is above 0
+//     f32 scores_next2[n][experts]       the same for layer il + 2, whose router STBL_GUESS_LOG
+//                                        turns on; zeros past the last layer
 //
 // The log does not say which forwards were the prompt's, so the caller gives the prompt's token
-// count. Positions must follow one another: one sequence, no reset, no graph warm-up, and one
+// count. A prompt that stbl_prefill runs layer by layer (STBL_PF_MIN tokens or more) is not in the
+// log at all. Positions must follow one another: one sequence, no reset, no graph warm-up, and one
 // position per forward after the prompt (no speculative verify forwards).
 
 #include <stdint.h>

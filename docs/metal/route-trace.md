@@ -26,6 +26,8 @@ Version 1 is a little-endian binary file:
 The reader refuses a file if any of these hold:
 
 - The magic, version or flags are unknown.
+- The shape is outside the format's limits, or a string is longer than
+  4,096 bytes or holds a NUL byte.
 - Its size disagrees with its header.
 - A record's position or kind disagrees with its index.
 - Padding bytes are nonzero.
@@ -33,7 +35,8 @@ The reader refuses a file if any of these hold:
 - An id is out of range, or appears twice in one route.
 - A score is not finite, or is nonzero past the last layer.
 
-Each refusal names the record, layer and rank at fault.
+A refusal about a record names the record, and the layer and rank where
+they apply.
 
 `lookahead_top` gives the experts that the CUDA engine's look-ahead guess
 picks. It takes the top N of score plus bias, with ties going to the lower id.
@@ -44,17 +47,37 @@ The format stores no routing weights, because the capture does not log them.
 
 Use the pinned checkpoint, revision `c93e56b88723044caa5fb44d752795e41f7a0cc8`.
 The capture uses the CUDA engine's `STBL_GUESS_LOG`, documented in
-`stbl/model.cu`. Each capture is one sequence:
+`stbl/model.cu`. `moe()` writes one record per MoE layer of every forward that
+`stbl_step`, `stbl_step_n` or a short prompt's `stbl_prefill` runs. Each
+capture is one sequence:
 
-- Run one prompt and generate at least 2,000 tokens.
-- Set `STBL_GUESS_LOG=FILE`.
-- Leave `STBL_PREFETCH` above 0 (the default is 28). Otherwise the L+1 scores
-  are not logged.
-- Leave `STBL_GRAPH_WARM` unset. Its warm-up forwards would be logged as a
-  second sequence.
-- Turn MTP drafting off so that every decode forward routes one position.
+- Set `STBL_GUESS_LOG=FILE`. The engine completes the file in `stbl_close`;
+  the converter refuses a log that ends inside a forward.
+- Set `STBL_PREFETCH=28`. The L+1 scores are logged only while
+  `STBL_PREFETCH` or `STBL_LOOKAHEAD` is above 0, and qwen4_exp sets both to 0
+  by default when every routed expert fits in device memory. The L+2 scores
+  are always logged, since `STBL_GUESS_LOG` turns on the L+2 router.
+- Leave `STBL_LENS` unset or 0, qwen4_exp's default. With the lens on, the
+  logged L+1 scores come from the lens input, not from layer L's FFN input.
+- Leave `STBL_GRAPH_WARM` unset. Its warm-up forwards at position 0 are logged
+  before the sequence, and the converter refuses the log.
+- Run one prompt, then generate at least 2,000 tokens one at a time
+  (`stbl_step`, or `stbl_step_n` with one token).
+- Don't draft with MTP (`stbl_draft`, `stbl_draft_auto`). Their verify
+  forwards route several positions after the prompt, and the converter
+  refuses them.
+- Don't call `stbl_reset`, `stbl_rollback` or `stbl_state_load` during the
+  capture. Don't use the batched `stbl_conc_*` calls either: one of their
+  forwards logs several slots' positions in one record.
 - Record the prompt's token count, the engine revision and the switches that
   were set.
+
+`stbl_prefill` runs a prompt of `STBL_PF_MIN` tokens or more (64 unless set)
+layer by layer, and that path logs nothing. The trace of such a capture starts
+at the prompt's end and holds decode records only. To log the prompt's routes
+as prefill records on the BF16 checkpoint, open the engine with
+`STBL_PREFILL_LAYERWISE=0`. The prompt then runs as forwards of 8 positions,
+which route it bit for bit the same.
 
 Capture at least three workloads: `chat`, `code` and `long-document`.
 
@@ -73,8 +96,8 @@ $T stats --trace chat.trace --json chat-stats.json
 The converter checks that the log has the expected shape. The default shape is
 40 layers, 256 experts and top-8; `--shape L,E,K` changes it. It also checks:
 
-- Every forward lists layers 0 to L-1 in order, with the same position count and
-  first position.
+- Every forward routes 1 to 8 positions (the engine's `kMaxPos`) and lists
+  layers 0 to L-1 in order, with the same position count and first position.
 - Each forward starts where the previous one ended.
 - No forward spans the end of the prompt.
 - Every forward after the prompt routes exactly one position.
@@ -108,7 +131,8 @@ Each layer ranks the experts in its own random order and draws them with Zipf
 popularity. Each rank first repeats an expert from the previous position's
 route in the same layer, with probability `--reuse`. A synthetic trace has the
 synthetic flag set and carries no look-ahead scores, so the later Phase 3
-tools can refuse to base a tok/s estimate on it.
+tools can refuse to base a tok/s estimate on it. The generator refuses more
+than 2^30 ids (tokens × layers × top-k).
 
 On one platform, the same options always produce the same bytes. The weights
 use `std::pow`, so another C library can change a rare draw.
@@ -126,7 +150,7 @@ cover:
 - Truncation and CRC damage.
 - Ids that are out of range or repeated.
 - Headers that disagree with the body.
-- Each converter refusal.
+- Each validation and converter refusal.
 - The generator's determinism and reuse.
 - The reuse distances, checked against a direct count.
 
