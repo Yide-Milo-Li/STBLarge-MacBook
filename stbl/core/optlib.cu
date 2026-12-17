@@ -46,32 +46,39 @@ inline void *opt_cublas(const char *name) {
     }();
     return opt_sym(lib, "STBL_PF_FAST", name);
 }
+// With nvcc, <cublas_v2.h> declares these __host__ __device__ (CUBLASAPI), so each definition is compiled for the
+// device too, where a function-scope static cannot be initialized dynamically (CUDA 13 rejects it). The device pass
+// gets a stub; only the host pass looks the symbol up, once, and forwards.
+// (AI Use Disclosure: this fix was written with Claude Code (Anthropic), model Claude Opus 5.5, at the author's direction.)
+#ifdef __CUDA_ARCH__
+#define OPT_FORWARD(name, ...) return CUBLAS_STATUS_NOT_SUPPORTED
+#else
+#define OPT_FORWARD(name, ...)                                                                                         \
+    static void *f = opt_cublas(name);                                                                                 \
+    return opt_call<cublasStatus_t>(f, __VA_ARGS__)
+#endif
 extern "C" {
 OPT_HIDDEN cublasStatus_t cublasCreate_v2(cublasHandle_t *handle) {
-    static void *f = opt_cublas("cublasCreate_v2");
-    return opt_call<cublasStatus_t>(f, handle);
+    OPT_FORWARD("cublasCreate_v2", handle);
 }
 OPT_HIDDEN cublasStatus_t cublasDestroy_v2(cublasHandle_t handle) {
-    static void *f = opt_cublas("cublasDestroy_v2");
-    return opt_call<cublasStatus_t>(f, handle);
+    OPT_FORWARD("cublasDestroy_v2", handle);
 }
 OPT_HIDDEN cublasStatus_t cublasSetStream_v2(cublasHandle_t handle, cudaStream_t stream) {
-    static void *f = opt_cublas("cublasSetStream_v2");
-    return opt_call<cublasStatus_t>(f, handle, stream);
+    OPT_FORWARD("cublasSetStream_v2", handle, stream);
 }
 OPT_HIDDEN cublasStatus_t cublasGemmEx(cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb, int m, int n, int k, const void *alpha,
                             const void *A, cudaDataType Atype, int lda, const void *B, cudaDataType Btype, int ldb, const void *beta, void *C,
                             cudaDataType Ctype, int ldc, cublasComputeType_t computeType, cublasGemmAlgo_t algo) {
-    static void *f = opt_cublas("cublasGemmEx");
-    return opt_call<cublasStatus_t>(f, handle, transa, transb, m, n, k, alpha, A, Atype, lda, B, Btype, ldb, beta, C, Ctype, ldc, computeType, algo);
+    OPT_FORWARD("cublasGemmEx", handle, transa, transb, m, n, k, alpha, A, Atype, lda, B, Btype, ldb, beta, C, Ctype, ldc, computeType, algo);
 }
 OPT_HIDDEN cublasStatus_t cublasGemmStridedBatchedEx(cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb, int m, int n, int k,
                                           const void *alpha, const void *A, cudaDataType Atype, int lda, long long int strideA, const void *B,
                                           cudaDataType Btype, int ldb, long long int strideB, const void *beta, void *C, cudaDataType Ctype, int ldc,
                                           long long int strideC, int batchCount, cublasComputeType_t computeType, cublasGemmAlgo_t algo) {
-    static void *f = opt_cublas("cublasGemmStridedBatchedEx");
-    return opt_call<cublasStatus_t>(f, handle, transa, transb, m, n, k, alpha, A, Atype, lda, strideA, B, Btype, ldb, strideB, beta, C, Ctype, ldc,
+    OPT_FORWARD("cublasGemmStridedBatchedEx", handle, transa, transb, m, n, k, alpha, A, Atype, lda, strideA, B, Btype, ldb, strideB, beta, C, Ctype, ldc,
                                     strideC, batchCount, computeType, algo);
 }
 }  // extern "C"
+#undef OPT_FORWARD
 #endif

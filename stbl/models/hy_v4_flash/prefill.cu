@@ -102,7 +102,9 @@ void HyRecipe::pf_input(stbl_model *m, PfState &p, int il, int j0, int sn, int n
 // Rows j0 .. j0 + sn - 1 of layer il up to the FFN input, kMaxPos positions at a time as a forward of them: attn_hc, the attention
 // (its rows written into the cache in position order: the sliding ring's oldest row is overwritten only after every query that
 // reads it), attn_hc's post into the stream (res), ffn_hc (its post kept for pf_back) and the norm into p.xn.
+bool hy_pf_front_tc(stbl_model *m, PfState &p, int il, int j0, int sn);  // STBL_PF_FAST=4 (models/hy_v4_flash/prefill_tc.cu)
 void HyRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n) {
+    if (pff_tc() && hy_pf_front_tc(m, p, il, j0, sn)) return;  // STBL_PF_FAST=4 (models/hy_v4_flash/prefill_tc.cu)
     const Cfg &c = m->c;
     HyState &s = *hy_of(m);
     HyPf &f = s.pf;
@@ -190,6 +192,23 @@ void HyRecipe::pf_end(stbl_model *m, PfState &p, bool ok) {
     }
 }
 
+// STBL_PF_FAST=4 (core/pf_fast.cu pff_tc): the batch's experts on the tensor cores, not bit for bit the decode path. gate_up as one
+// BF16 GEMM an expert (pff_tc_items; its inputs, p.xq's rows xi, hold BF16 values, so the rounding changes none), FP32 accumulation,
+// rounded to BF16 into f.gu as hy_expert_gemv's outputs are; the SwiGLU as before; down the same way on p.mid into f.dout; the
+// scatter as before. Each output is the same terms as the decode path's, added in another order. false (nothing queued): the
+// experts' f12 form (m->f12: the slots do not hold BF16 rows) or no cuBLAS handle; the caller's path computes.
+bool hy_expert_batch_tc(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st) {
+    const Cfg &c = m->c;
+    HyPf &f = hy_of(m)->pf;
+    const int XW = c.xw, I = c.inter, GI = 2 * I;
+    if (m->f12 || !pff_tc_items(m, b.ne, b.slot, xs.mat_at[0], b.q0, b.cnt, p.xq, p.xi, XW, GI, XW, f.gu, b.q, true)) return false;
+    stbl_swiglu2_bf16(p.mid, f.gu, b.q, I, limit, st);
+    if (!pff_tc_items(m, b.ne, b.slot, xs.mat_at[1], b.q0, b.cnt, p.mid, nullptr, I, XW, I, f.dout, b.q, true))
+        throw std::runtime_error("STBL_PF_FAST=4: the experts' down product not taken after their gate_up");
+    stbl_hy_scatter_bf16(p.eo, f.dout, p.yi, b.q, XW, st);
+    return true;
+}
+
 // The layer-wise prefill's form (core/prefill_pass.cu): a group of experts over many pairs (host p.xi_h / p.yi_h, device p.yi),
 // each pair's gate_up, SwiGLU and down as the decode path computes its column (the same multi-column kernel: every column as
 // stbl_gemv_bf16 alone), its BF16 output into p.eo row yi (the routing weight goes to pf_sum: kOnOutput). STBL_F12 (m->f12): the
@@ -198,6 +217,7 @@ void hy_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const Ex
     const Cfg &c = m->c;
     HyPf &f = hy_of(m)->pf;
     const int XW = c.xw, I = c.inter, GI = 2 * I;
+    if (pff_tc() && hy_expert_batch_tc(m, p, xs, b, limit, st)) return;  // STBL_PF_FAST=4: the tensor cores
     const StblXbHy4 xa = {b.ne, b.q, b.slot, b.q0, b.cnt, p.xi_h, xs.mat_at[0], xs.mat_at[1], m->f12 ? m->f12->esc : nullptr, p.xq, p.xi, f.gu,
                           p.mid, f.dout, p.eo, p.yi, XW, I, limit, m->st, st};
     const int xr = stbl_pf_xbatch_hy4x(&xa);  // STBL_PF_XBATCH (stbl/hy4_xbatch.cu): 0 the current path, 1 done, 2 check

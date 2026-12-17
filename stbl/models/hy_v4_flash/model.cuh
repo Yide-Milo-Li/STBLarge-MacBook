@@ -25,4 +25,9 @@
 #include "prefill.cu"
 #include "res_copy_pf.cu"  // STBL_F12_RES: HyResRecipe::pf_front
 #include "res2_copy_pf.cu"  // STBL_F12_RES, the first batch of the rest: HyRes2Recipe's layer-wise prefill
+#include "prefill_tc.cu"  // STBL_PF_FAST=4: the layer-wise prefill front on the tensor cores (both recipes' pf_front)
+#elif STBL_MODEL_PART == STBL_PART_CONC
+#include "conc.cu"  // --parallel: the sequence slots and the batched forward's per-sequence steps
+#elif STBL_MODEL_PART == STBL_PART_CONC_TABLE
+{"hy_v4_flash", &kHyConcOps},
 #endif

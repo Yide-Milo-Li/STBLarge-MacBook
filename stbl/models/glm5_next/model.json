@@ -9,7 +9,7 @@
                      "model.language_model.layers.{L}.mlp.experts.{E}.up_proj.weight",
                      "model.language_model.layers.{L}.mlp.experts.{E}.down_proj.weight"],
   "convert": [
-    {"name": "ent", "copy": ".ent", "done": "ent.manifest", "format": "stbl-ent 1", "until": "entx64", "make": ["entconv"], "gb": 257.2, "need_gb": 368.1,
+    {"name": "ent", "copy": ".ent", "done": "ent.manifest", "format": "stbl-ent 1", "switch": "STBL_ENT", "until": "entx64", "make": ["entconv"], "gb": 257.2, "need_gb": 368.1,
      "run": ["{python}", "{stbl}/cli.py", "ent-convert", "{ckpt}"]},
     {"name": "entx64", "copy": ".entx64", "done": "entx.manifest", "format": "stbl-entx 1", "switch": "STBL_ENT", "make": ["entxconv"], "gb": 258.6, "need_gb": 368.1,
      "run": ["{python}", "{stbl}/cli.py", "entx-convert", "{ckpt}"]},

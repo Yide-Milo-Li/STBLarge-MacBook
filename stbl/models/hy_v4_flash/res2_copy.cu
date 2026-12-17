@@ -303,10 +303,11 @@ void HyRes2Drafter::blocks(stbl_model *m, int token, int n, int shift) {
     const Cfg &c = m->c;
     HyState &s = *hy_of(m);
     const HyCfg &hc = s.c;
-    if (shift || n != block()) throw std::runtime_error("dfly: drafts come from its 6-position block only");
+    // the whole block whatever n (a batched round's share may be fewer drafts): draft k reads block positions 0 .. k + 1 only (causal)
+    if (shift || n < 1 || n > block()) throw std::runtime_error("dfly: drafts come from its 6-position block only");
     if (!have || (!pf_done && m->batch_n < 1)) throw std::runtime_error("dfly: no final hidden state of the last forward");
     // the last kept position: row batch_n - 1 of the last forward (after its rollback), or the layer-wise prefill's last
-    const int B = n + 1, anchor = m->pos, row = pf_done ? 0 : m->batch_n - 1, prow = pf_done ? pf_row : row, q = anchor - 1;
+    const int B = block() + 1, anchor = m->pos, row = pf_done ? 0 : m->batch_n - 1, prow = pf_done ? pf_row : row, q = anchor - 1;
     if (anchor + B > m->ctx) throw std::runtime_error("context full");
     const size_t D = c.dim;
     for (int j = 0; j < B; j++) embed_host(m, j ? mask_id : token, emb + j * D);

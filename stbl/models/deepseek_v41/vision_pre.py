@@ -17,6 +17,7 @@ import base64
 from dataclasses import dataclass
 import hashlib
 import http.client
+import importlib.util
 import io
 import ipaddress
 import json
@@ -27,6 +28,34 @@ import ssl
 import urllib.parse
 
 import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+_vd_spec = importlib.util.spec_from_file_location("stbl_vision_decode", os.path.join(HERE, "..", "..", "vision_decode.py"))
+assert _vd_spec is not None and _vd_spec.loader is not None
+_VD = importlib.util.module_from_spec(_vd_spec)
+_vd_spec.loader.exec_module(_VD)
+
+PIP_GROUP = "ds-images"  # pyproject.toml optional-dependencies group (Pillow alone)
+_LIBS = None             # cached (PIL.Image, PIL.ImageOps, numpy) for server / terminal use
+
+MAX_B64 = _VD.MAX_B64
+backend = _VD.backend
+check_b64 = _VD.check_b64
+structure = _VD.structure
+header_size = _VD.header_size
+check = _VD.check
+check_input = _VD.check_input
+raw_of = _VD.raw_of
+
+
+def libs():
+    """The image libraries for serve / terminal (ValueError naming Pillow and the ds-images install command when absent)."""
+    global _LIBS
+    b = backend()
+    if _LIBS is None or _LIBS[0] != b:
+        _LIBS = (b, _VD.make_libs(b, PIP_GROUP))
+    return _LIBS[1]
+
 
 IMAGE_START = 0
 IMAGE = 1
@@ -49,6 +78,11 @@ class VisionConfig:
     max_wh_ratio: float | None = None
     image_token_id: int = 129264
     out_dim: int = 5120
+
+    @property
+    def max_px(self) -> None:
+        """No processor-side input pixel ceiling (large images are resized by plan_image_grid; memory checked by vision_mem)."""
+        return None
 
     @classmethod
     def from_ckpt(cls, ckpt_dir: str) -> "VisionConfig | None":
@@ -340,6 +374,62 @@ def prepare_image(record: dict, cfg: VisionConfig) -> PreparedImage:
     return PreparedImage(
         sha256=digest,
         patches=patches,
+        n_vit_h=n_vit_h,
+        n_vit_w=n_vit_w,
+        n_llm_h=n_llm_h,
+        n_llm_w=n_llm_w,
+        types=types,
+    )
+
+
+def picture(raw: bytes, cfg: VisionConfig) -> tuple[int, int, int, int, int]:
+    """Validate raw image bytes and return (w, h, resized_w, resized_h, n_image_tokens) for chat_cli.Pictures."""
+    w, h = check_input(raw, backend())
+    n_llm_h, n_llm_w, best_h, best_w = plan_image_grid(w, h, cfg)
+    return w, h, best_w, best_h, num_image_tokens(n_llm_h, n_llm_w)
+
+
+def load(src: str, max_px: int | None = None) -> np.ndarray:
+    """Decode an inline data URL or base64 string into uint8 [3, H, W] matching DeepSeek-V4.1's Image.open().convert('RGB').
+
+    Keeps vision_decode's pre-decode checks (inline only, base64 size, format/frame check, and pil pixel bound) while
+    avoiding EXIF transposition and alpha-onto-white compositing so patches stay bit-identical to prepare_image().
+    """
+    b = backend()
+    raw = raw_of(src, max_px)
+    check_input(raw, b)
+    _, _, np_ = libs()
+    try:
+        with _VD._open_unbounded(raw) as im:
+            rgb = im.convert("RGB")
+        return np_.moveaxis(np_.asarray(rgb, dtype=np_.uint8), -1, 0)
+    except ValueError:
+        raise
+    except Exception as e:
+        raise ValueError(f"image: cannot decode ({type(e).__name__}: {str(e)[:120]})") from e
+
+
+def patches(img_chw: np.ndarray, cfg: VisionConfig) -> PreparedImage:
+    """Resize/pad uint8 [3, H, W] per official DeepSeek-V4.1 image_processor.py and return PreparedImage."""
+    Image, ImageOps, np_ = libs()
+    hwc = np_.ascontiguousarray(np_.moveaxis(img_chw, 0, -1), dtype=np_.uint8)
+    image = Image.fromarray(hwc, mode="RGB")
+    p = cfg.patch_size
+    n_llm_h, n_llm_w, best_height, best_width = plan_image_grid(image.width, image.height, cfg)
+    n_vit_h, n_vit_w = best_height // p, best_width // p
+    if cfg.max_wh_ratio is not None and image.width >= cfg.max_wh_ratio * image.height:
+        resized = image.resize((best_width, best_height))
+    else:
+        resized = ImageOps.pad(image, (best_width, best_height), color=(127, 127, 127))
+    x = np_.asarray(resized, dtype=np_.float32).transpose(2, 0, 1) / 255.0
+    x = (x - 0.5) / 0.5
+    arr = x.reshape(3, n_vit_h, p, n_vit_w, p).transpose(1, 3, 0, 2, 4).reshape(n_vit_h * n_vit_w, 3 * p * p)
+    arr = np_.ascontiguousarray(arr, dtype=np_.float32)
+    types = image_token_types(n_llm_h, n_llm_w)
+    key = hashlib.sha256(arr.tobytes() + types.tobytes()).hexdigest()
+    return PreparedImage(
+        sha256=key,
+        patches=arr,
         n_vit_h=n_vit_h,
         n_vit_w=n_vit_w,
         n_llm_h=n_llm_h,

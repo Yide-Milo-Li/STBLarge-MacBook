@@ -6,7 +6,7 @@ usage: serve.py [--reserve GIB] [--port 8008] [--ctx 65536] [--headroom GIB] [--
 
 OpenAI-compatible POST /v1/chat/completions (stream or not; messages, tools, max_tokens, temperature / top_k / top_p / seed),
 one request at a time (the others wait); --parallel N: N at once on a model with sequence slots (serve_conc.py: Qwen3.8-Flash-Next,
-Qwen4-35B-A3B, GLM-5.3-Flash), each request's output the same as alone (draft_accept_ratio 1), the others wait (--max-queue N: a 503 past N waiting). Without max_tokens a completion may take what the context leaves (/v1/models
+Qwen4-35B-A3B, GLM-5.3-Flash, Hy4-flash), each request's output the same as alone (draft_accept_ratio 1), the others wait (--max-queue N: a 503 past N waiting). Without max_tokens a completion may take what the context leaves (/v1/models
 max_model_len: --ctx less 8); a request that does not fit gets vLLM's 400 ("This model's maximum context length is ...");
 --repetition-stop ends a generation that keeps repeating itself. --context-shift (off by default; a request's "context_shift"
 too): a conversation that does not fit drops its earliest turns (usage.context_shift says how many) and is prefilled again from
@@ -126,6 +126,7 @@ import run  # noqa: E402
 from run import CKPT, Tok, VerifyCost, apply_reserve, drafts_to_verify, reserve_arg, use_model  # noqa: E402
 
 GiB = 1 << 30
+LIST_MAX = gen_opts.LIST_MAX  # the most stop strings (and bad_words) a request gives: each is looked at for every token
 SHAPE_ERRORS = (TypeError, AttributeError, KeyError, IndexError, OverflowError)  # a request value its reader does not take
 
 
@@ -133,6 +134,25 @@ def parse_body(body):
     """A request body's JSON, read as UTF-8 (RFC 8259), a leading byte order mark ignored: not an encoding json.loads would
     guess from the bytes. UnicodeDecodeError: not UTF-8; ValueError: not JSON."""
     return json.loads(body.decode("utf-8-sig") if body else "{}")
+
+
+def is_loopback(host):
+    """Whether host is a loopback IP address (127.0.0.0/8, ::1)."""
+    import ipaddress
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def is_ip(host):
+    """Whether host is an IP address. A Host that names an address cannot be a DNS rebinding: the browser that sends it
+    connects to that address."""
+    import ipaddress
+    try:
+        return bool(ipaddress.ip_address(host.strip("[]")))
+    except ValueError:
+        return False
 
 
 MEDIA_TYPES = ("image", "image_url", "input_image", "video", "video_url", "audio", "audio_url", "input_audio")
@@ -744,6 +764,8 @@ class Stopper:
         if not isinstance(ids, list) or not all(isinstance(x, int) and not isinstance(x, bool) for x in ids):
             raise ValueError("stop_token_ids must be a list of integers")
         strings = [x for x in strings if x]
+        if len(strings) > LIST_MAX:  # each is looked for at every token
+            raise ValueError(f"stop takes at most {LIST_MAX} strings, got {len(strings)}")
         return Stopper(tok, strings, ids) if strings or ids else None
 
     def cut(self, out, new):
@@ -834,6 +856,8 @@ class Engine:
             sys.exit(f"stbl: {err.value.decode()}")
         self.load_s = time.time() - t0
         self.vocab = lib.stbl_vocab(self.m)
+        dsp = os.environ.get("STBL_DSPARK", "")
+        self.draft = dsp not in ("", "0")  # the draft head loaded (core/engine_load.cu: STBL_DSPARK set and not 0)
         self.lazy = bool(lib.stbl_draft_lazy(self.m))
         self.screen = lib.stbl_head_screen_mode(self.m) == 1
         self.sg_cap = self.sgpu(self.m, 0, None, 0, 0, 1.0, 0, None, None, None, None, None) if self.sgpu else -2
@@ -924,8 +948,14 @@ class Engine:
         return max(self.PF_PROBE, int(self.pf_rate * self.chunk_s) // 8 * 8)
 
     def prefill_call(self, ids, logits):
+        if self.vis is not None and hasattr(self.vis, "prefill"):
+            return self.check(self.vis.prefill(ids, self.logits.ctypes.data if logits else None, self.pos()))
         arr = (ctypes.c_int * len(ids))(*ids)
         return self.check(self.lib.stbl_prefill(self.m, arr, len(ids), self.logits.ctypes.data if logits else None))
+
+    def round_start(self):
+        """A round without a draft head: no drafts (serve_conc.py's engine opens its round here)."""
+        return 0
 
     def step_n(self, toks):
         arr, nx = (ctypes.c_int * len(toks))(*toks), (ctypes.c_int * len(toks))()
@@ -1333,6 +1363,8 @@ class Engine:
                 n_d = self.check(self.lib.stbl_draft_auto(self.m, out[-1], d, conf, *cost.fit(), draft_avg))
                 t2 = time.time()
                 draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
+            elif not self.draft:  # no draft head: one token a forward
+                n_d, t2 = self.round_start(), time.time()
             else:
                 nb = self.check(self.lib.stbl_draft(self.m, out[-1], d, conf))  # the drafter's block
                 t2 = time.time()
@@ -1454,17 +1486,25 @@ class Engine:
         leave room for max_tokens; (msgs, None) when even the last turn alone does not fit (the usual 400 follows). The
         shorter conversation is then prefilled as any request (from the system prefix snapshot): the engine's state cannot
         drop tokens from its middle (the linear-attention layers' recurrent state sums them all up, the rest hold positions).
-        A candidate's tokens: its rendering tokenized, or on a model that makes its own ids, its encoder's ids."""
+        A candidate's tokens: its rendering tokenized, or on a model that makes its own ids, its encoder's ids.
+        The fewest turns are found by halving (a prompt only gets shorter as more of its earliest turns go): log2(turns)
+        candidates encoded, not one per turn (each one the whole conversation: quadratic in its turns)."""
         head = 1 if msgs and msgs[0].get("role") == "system" else 0
         target, n = self.max_len() * (1 - self.shift_ratio), self.max_len()
-        for j in [i for i in range(head, len(msgs)) if msgs[i].get("role") == "user"][1:]:
-            m2 = msgs[:head] + msgs[j:]
-            M2 = self.with_tools(m2, tools)[0]
+        js = [i for i in range(head, len(msgs)) if msgs[i].get("role") == "user"][1:]
+        lo, hi, found = 0, len(js), None
+        while lo < hi:  # the first candidate that fits
+            mid = (lo + hi) // 2
+            M2 = self.with_tools(msgs[:head] + msgs[js[mid]:], tools)[0]
             k = len(self.native(self.E.encode_ids, M2, think) if self.E.native_ids else self.tok.encode(self.enc(M2, think)))
             k += sum(self.vis.tokens(i) - 1 for i in self.images_of(M2))  # an image takes its placeholders, not the one pad
             if k <= target and (cap is None or k + cap <= n):
-                return m2, {"dropped_messages": j - head, "dropped_tokens": n0 - k}
-        return msgs, None
+                hi, found = mid, k
+            else:
+                lo = mid + 1
+        if found is None:
+            return msgs, None
+        return msgs[:head] + msgs[js[lo]:], {"dropped_messages": js[lo] - head, "dropped_tokens": n0 - found}
 
     def think_end_id(self):
         """The end-of-thinking token (where a response_format starts in thinking mode); ValueError when it is not one token."""
@@ -2418,6 +2458,11 @@ class Handler(BaseHTTPRequestHandler):
     strict_tools = False  # --responses-strict-tools: a tool type /v1/responses cannot hand the model is a 400, not skipped
     slot_dir = None  # --slot-save-path: where POST /slots/{id}?action=save / restore keep conversations
     slow = None  # stblarge serve's line when the model's copies are not read (on /health)
+    loopback = False  # --host is a loopback address (cross_site: the Host a request names is checked)
+    allow_hosts = frozenset()  # --allow-host: Host values taken on a loopback --host besides localhost and IP addresses
+    max_body = 256 << 20  # --max-body-mib: a larger request body is a 413, not read
+    max_n = 32  # --max-n: the most choices (n) a chat request asks for
+    timeout = 300  # --socket-timeout-s (socketserver's): a client that sends or reads nothing for this long is let go
 
     def log_message(self, fmt, *args):
         pass
@@ -2437,14 +2482,57 @@ class Handler(BaseHTTPRequestHandler):
 
     def gate(self):
         """The API key, then the model: False (after the error reply) when the request cannot go on."""
-        key = self.api_key
-        if key and self.headers.get("Authorization") != f"Bearer {key}" and self.headers.get("x-api-key") != key:
-            self.fail(401, "invalid or missing API key")
+        if self.refused():
             return False
         if self.eng is None:
             self.fail(503, "Loading model")
             return False
         return True
+
+    def refused(self, body=0):
+        """True (after the error reply) for a request without the API key, or without one from another site's page
+        (cross_site); body: the length of its body, of which at most 1 MiB is read after the reply, for 2 s at most (a socket
+        closed with bytes unread can reset the connection before the client reads the reply), the rest never."""
+        key, code = self.api_key, None
+        if key and self.headers.get("Authorization") != f"Bearer {key}" and self.headers.get("x-api-key") != key:
+            code, why = 401, "invalid or missing API key"
+        elif not key:
+            why = self.cross_site()
+            code = 403 if why else None
+        if code is None:
+            return False
+        self.fail(code, why)
+        self.linger(body)
+        return True
+
+    def linger(self, body):
+        """After an error reply to a request whose body is not read: at most 1 MiB of it read, for 2 s at most (a socket closed
+        with bytes unread can reset the connection before the client reads the reply), the rest never."""
+        if body > 0:
+            try:
+                self.connection.settimeout(2)
+                self.rfile.read(min(body, 1 << 20))
+            except OSError:
+                pass
+        self.close_connection = True
+
+    def cross_site(self):
+        """Without --api-key, why a web page's request is refused (None: it is not one): an Origin other than the Host it is
+        sent to (another site's page: no CORS header lets it read a reply, but a form's POST would still run), or, on a loopback
+        --host, a Host that is not localhost, an IP address, or one --allow-host names (with or without its port) (DNS rebinding:
+        another site's name pointed at this machine)."""
+        from urllib.parse import urlsplit
+        host = (self.headers.get("Host") or "").strip().lower()
+        origin = self.headers.get("Origin")
+        try:
+            if origin is not None and urlsplit(origin.strip().lower()).netloc != host:
+                return f"cross-site request from {origin[:100]!r} refused (no --api-key)"
+            name = urlsplit("//" + host).hostname or ""
+        except ValueError:  # (a bracket that does not close)
+            return f"Host {host[:100]!r} or Origin {(origin or '')[:100]!r} not read"
+        if self.loopback and host and not (name == "localhost" or name.endswith(".localhost") or is_ip(name) or {host, name} & self.allow_hosts):
+            return f"Host {host[:100]!r} is not this loopback address: name it with --allow-host, or set --api-key"
+        return None
 
     def do_GET(self):
         path = self.path.split("?")[0]
@@ -2499,10 +2587,25 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
-            req = parse_body(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:  # (the body's end is not known: the connection closes after the reply)
+            self.close_connection = True
+            return self.fail(400, f"Content-Length {self.headers.get('Content-Length', '')[:40]!r} is not a number")
+        if self.refused(n):  # before the body is read: a client without the key sends no body into memory
+            return
+        if n > self.max_body:
+            self.fail(413, f"the request body is {n} bytes, above this server's {self.max_body} (--max-body-mib)")
+            return self.linger(n)
+        try:
+            body = self.rfile.read(n)
+        except OSError:  # (TimeoutError: --socket-timeout-s) the client stopped sending
+            self.close_connection = True
+            return
+        try:
+            req = parse_body(body)
         except UnicodeDecodeError as e:
             return self.fail(400, f"the request body is not UTF-8, the encoding JSON is exchanged in (RFC 8259): {e.reason} at byte {e.start}")
-        except ValueError:
+        except (ValueError, RecursionError):  # RecursionError: nested past Python's limit
             return self.fail(400, "bad JSON")
         if not self.gate():
             return
@@ -2789,8 +2892,8 @@ class Handler(BaseHTTPRequestHandler):
         """n choices one after the other (each a turn; the later ones go on from the first one's checkpoint, so they prefill
         only the generation prompt; sampled, choice i draws its own noise from the same seed)."""
         n = req.get("n") or 1
-        if isinstance(n, bool) or not isinstance(n, int) or n < 1:
-            raise ValueError(f"n must be at least 1, got {n!r}")
+        if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= self.max_n:
+            raise ValueError(f"n must be from 1 to {self.max_n} (--max-n), got {n!r}")
         cid, created = f"chatcmpl-{uuid.uuid4().hex[:24]}", int(time.time())
         base = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": served_name(req), "conversation_id": sid}
         choices, sts = [], []
@@ -3107,11 +3210,23 @@ def main(prepare=None):
                     help="requests served at once (default 1: one at a time). N > 1 (at most 64): N sequence slots of --ctx positions each, "
                          "on a model that has them (Qwen3.8-Flash-Next, Qwen4-35B-A3B); each request's output is the one "
                          "it gets alone (draft_accept_ratio 1: a lower ratio's output follows the drafts by its definition)")
+    ap.add_argument("--max-body-mib", type=float, default=256, metavar="MIB",
+                    help="a request body above MIB MiB is a 413, not read (default 256)")
+    ap.add_argument("--max-n", type=int, default=32, metavar="N",
+                    help="the most choices a chat request's n asks for (generated one after another; default 32)")
+    ap.add_argument("--socket-timeout-s", type=float, default=300, metavar="S",
+                    help="a connection that sends or takes nothing for S seconds is closed (a slow or stalled client; "
+                         "default 300, 0: never)")
+    ap.add_argument("--allow-host", action="append", default=[], metavar="HOST",
+                    help="on a loopback --host without --api-key, also take requests whose Host is HOST (a name as a reverse proxy "
+                         "passes it on; HOST:PORT for that port only; repeatable). localhost and IP addresses are always taken")
     ap.add_argument("--max-queue", type=int, default=0, metavar="N",
                     help="with --parallel: a request that finds N others waiting gets a 503 (default 0: no bound, they wait)")
     a = ap.parse_args()
     if not 1 <= a.parallel <= 64 or a.max_queue < 0:
         ap.error("--parallel N: 1 <= N <= 64 (the engine's most sequence slots); --max-queue N: N >= 0")
+    if a.max_body_mib <= 0 or a.max_n < 1 or a.socket_timeout_s < 0:
+        ap.error("--max-body-mib MIB: above 0; --max-n N: N >= 1; --socket-timeout-s S: S >= 0")
     a.session_disk_gib, why = session_disk(a.session_disk_gib, a.parallel)
     if why:
         ap.error(why)
@@ -3132,6 +3247,9 @@ def main(prepare=None):
         os.environ["STBL_PF_FAST"] = "2" if a.prefill == "fast" else "0"
     os.environ.setdefault("STBL_CACHE_RESERVE_GIB", str(a.session_budget_gib))  # the saved sessions live in host memory
     Handler.api_key, Handler.heartbeat_s = a.api_key, a.heartbeat_s
+    Handler.loopback = a.host == "localhost" or is_loopback(a.host)
+    Handler.allow_hosts = frozenset(h.strip().lower() for h in a.allow_host)
+    Handler.max_body, Handler.max_n, Handler.timeout = int(a.max_body_mib * (1 << 20)), a.max_n, a.socket_timeout_s or None
     Handler.resp_store, Handler.strict_tools = responses_api.Store(a.responses_store), a.responses_strict_tools
     Handler.slot_dir = a.slot_save_path
     run.check_lib(a.lib)  # before the port opens and anything is fetched

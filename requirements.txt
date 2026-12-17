@@ -1,7 +1,8 @@
 # Python packages to run STBLarge: stbl/run.py, stbl/serve.py, stbl/cli.py, scripts/bench_suite.py and the checkpoint's
 # own encoding/ code.
-# Lower bounds are the versions this is tested with (Python 3.12, DGX Spark). The engine (stbl/libstbl.so) needs none of
-# them; tests, tools and stbl/ckpt_meta.py take the dev extra too (pyproject.toml): pip install -e ".[dev]".
-tokenizers>=0.22.2
-numpy>=2.5.3
-huggingface_hub>=0.36.2
+# Lower bounds are the versions this is tested with (Python 3.12, DGX Spark); upper bounds stop before an untested major version.
+# The engine (stbl/libstbl.so) needs none of them; tests, tools and stbl/ckpt_meta.py take the dev extra too
+# (pyproject.toml): pip install -e ".[dev]".
+tokenizers>=0.22.2,<1
+numpy>=2.5.3,<3
+huggingface_hub>=0.36.2,<3

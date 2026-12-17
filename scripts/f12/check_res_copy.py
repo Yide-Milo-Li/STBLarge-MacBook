@@ -2,9 +2,9 @@
 with the switch on) must be their originals line for line but for two kinds of change: the names of the copied functions
 (NAMES), and the products with linear_gate, q_b_proj and o_proj, gemv_n(m, W.<gate|q_b|o>, y, x, n, true), made by
 hy_gemv(m, W.<...>, y, x, n) (GEMV; it takes the wv12 form); besides, CK is HY_RES_CK in the copies (CK: the same check and
-exception, its std::string built in res_io.cpp, out of model.cu), and HyResRecipe::pf_front's first line is HOOK (STBL_PF_XBATCH_MASK
-bit 4, stbl/hy4_xbatch.cu: with it off the line returns nothing and the copy runs as it is). With the switch off the originals run,
-their text untouched.
+exception, its std::string built in res_io.cpp, out of model.cu), and HyResRecipe::pf_front's second line is HOOK (STBL_PF_XBATCH_MASK
+bit 4, stbl/hy4_xbatch.cu: with it off the line returns nothing and the copy runs as it is; its first line, STBL_PF_FAST=4's, is the
+original's first). With the switch off the originals run, their text untouched.
 Prints the first difference and exits 1; exits 0 when every copy is in step.
   check_res_copy.py [REPO]"""
 import re
@@ -57,10 +57,10 @@ for of, oh, cf, ch, ng in PAIRS:
     want, n = expected(body(of, oh))
     got = body(cf, ch)
     if ch == "void HyResRecipe::pf_front(":
-        if got[1:2] != [HOOK]:
-            print(f"{ch}: its first line is not the STBL_PF_XBATCH hook")
+        if got[2:3] != [HOOK]:
+            print(f"{ch}: its second line is not the STBL_PF_XBATCH hook")
             bad = 1
-        got = got[:1] + got[2:]
+        got = got[:2] + got[3:]
     if n != ng:
         print(f"{oh}: {n} products with linear_gate / q_b_proj / o_proj (want {ng})")
         bad = 1

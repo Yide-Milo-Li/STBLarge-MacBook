@@ -488,6 +488,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     const char *timing = getenv("STBL_TIMING");
     m->timing = timing && timing[0] ? atoi(timing) : 0;
     if (const char *tt = getenv("STBL_TEST_THROW"); tt && tt[0]) m->test_throw = atoi(tt);
+    if (const char *tt = getenv("STBL_TEST_THROW_AFTER"); tt && tt[0]) m->test_throw_after = atoi(tt);
+    if (const char *sg = getenv("STBL_SEQ_GUARD"); sg && sg[0]) m->seq_guard = atoi(sg) != 0;
     m->tlast = std::chrono::steady_clock::now();
     const char *dump = getenv("STBL_DUMP");
     if (dump && dump[0] && !(m->dump = fopen(dump, "wb"))) throw std::runtime_error("cannot open STBL_DUMP");

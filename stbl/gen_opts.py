@@ -29,6 +29,8 @@ import numpy as np
 
 import json_constraint
 
+LIST_MAX = 1024  # the most bad_words (and serve's stop strings) a request gives: each is looked at for every token
+
 
 def forced_tools(tools, tool_choice, parallel=True):
     """(json schema, mode) for a tool_choice that forces a call, or None for "auto" / "none" / not given. mode: the named
@@ -108,6 +110,8 @@ class LogitProc:
         bw = req.get("bad_words")
         if bw is not None and (not isinstance(bw, list) or not all(isinstance(w, str) for w in bw)):
             raise ValueError("bad_words must be a list of strings")
+        if bw is not None and len(bw) > LIST_MAX:  # each is looked at for every token
+            raise ValueError(f"bad_words takes at most {LIST_MAX} strings, got {len(bw)}")
         rp = req.get("repetition_penalty")
         if rp is not None and (isinstance(rp, bool) or not isinstance(rp, (int, float)) or not rp > 0):
             raise ValueError(f"repetition_penalty must be > 0, got {rp!r}")

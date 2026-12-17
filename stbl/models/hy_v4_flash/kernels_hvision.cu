@@ -76,6 +76,8 @@ struct HvG {
     int group;  // the raster: 1 the N tiles of an M tile one after another; g > 1 g M tiles over every N tile in turn
     uint16_t *pk;          // kind 5: kind 1's values as BF16 into the attention's pack [3][heads][n][kD] (rows = 3 heads hd: q, k, v)
     int heads, hd, kD;
+    const uint16_t *xb;  // kinds 8 + k: x as BF16 bits [n][k]
+    uint16_t *yb;        // kinds 10, 11: the output as BF16 bits [n][rows] (10: the residual stream, read and written in place)
 };
 
 // kv_gemm's epilogue: kind 0 bf16(bf16(acc) + bias); 1 bf16(acc ws2 + bias); 2 bf16(bf16(acc ws2 + bias) + res)
@@ -97,6 +99,9 @@ __device__ __forceinline__ float hv_epi(const HvG &g, float acc, int m, int r) {
 // A block: 128 positions (M) x 128 output rows (N), 8 warps as 4 (M) x 2 (N), a warp 32 positions x 64 rows = 2 x 8 MMA tiles; k in
 // steps of 32 through shared memory (two buffers: the next step's tiles read into registers while this step's MMAs run), each step
 // two chunks of 16 in order. Shared rows of 32 + 8 BF16. x [n][k] fp32 (BF16 values), w [rows][k] BF16; k % 16 == 0 (kv_gemm's).
+// Kinds 8 + k (k = 2, 3, 5: STBL_HV_ABF): kind k with x read as BF16 bits (xb), the Inkling tower's BF16 fetch (models/inkling2/
+// kernels_vision.cu iv_gemm: 8 values a load, stored as read) — the bits hv_pack takes from those fp32 values, so the same operands
+// into the same MMAs; 10 the residual from and into yb (BF16 bits, in place), 11 kind 3's value as BF16 bits into yb, 13 the pack.
 constexpr int kHM = 128, kHN = 128, kHK = 32, kHS = kHK + 8;
 
 __device__ __forceinline__ void hv_tile(const HvG &g, int &m0, int &n0) {
@@ -107,6 +112,8 @@ __device__ __forceinline__ void hv_tile(const HvG &g, int &m0, int &n0) {
 
 template <int kKind>
 __global__ void __launch_bounds__(256) hv_gemm_tiled(HvG g) {
+    constexpr bool kB = kKind >= 8;  // x as BF16 bits
+    constexpr int kE = kKind & 7;    // the epilogue's kind
     pdl_wait();
     __shared__ __align__(16) uint16_t As[2][kHM][kHS];
     __shared__ __align__(16) uint16_t Bs[2][kHN][kHS];
@@ -120,12 +127,21 @@ __global__ void __launch_bounds__(256) hv_gemm_tiled(HvG g) {
 #pragma unroll
         for (int j = 0; j < 8; j++) c[i][j][0] = c[i][j][1] = c[i][j][2] = c[i][j][3] = 0.f;
     float4 ra[4];  // A: 128 rows x 32 k fp32 = 1024 float4, 4 a thread
+    uint4 rab[2];  // A (kB): 128 rows x 32 k BF16 = 512 chunks of 8, 2 a thread
     uint4 rb[2];   // B: 128 rows x 32 k BF16 = 512 chunks of 8, 2 a thread
     auto fetch = [&](int k0) {
+        if constexpr (kKind >= 8) {  // kB (a lambda takes the template parameter, not the kernel's constexpr local)
 #pragma unroll
-        for (int i = 0; i < 4; i++) {
-            const int idx = tid + i * 256, row = idx >> 3, kc = (idx & 7) * 4, m = m0 + row, kk = k0 + kc;
-            ra[i] = (m < g.n && kk < g.k) ? *(const float4 *)(g.x + (size_t)m * g.k + kk) : make_float4(0.f, 0.f, 0.f, 0.f);
+            for (int i = 0; i < 2; i++) {
+                const int idx = tid + i * 256, row = idx >> 2, kc = (idx & 3) * 8, m = m0 + row, kk = k0 + kc;
+                rab[i] = (m < g.n && kk < g.k) ? *(const uint4 *)(g.xb + (size_t)m * g.k + kk) : make_uint4(0u, 0u, 0u, 0u);
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const int idx = tid + i * 256, row = idx >> 3, kc = (idx & 7) * 4, m = m0 + row, kk = k0 + kc;
+                ra[i] = (m < g.n && kk < g.k) ? *(const float4 *)(g.x + (size_t)m * g.k + kk) : make_float4(0.f, 0.f, 0.f, 0.f);
+            }
         }
 #pragma unroll
         for (int i = 0; i < 2; i++) {
@@ -134,11 +150,19 @@ __global__ void __launch_bounds__(256) hv_gemm_tiled(HvG g) {
         }
     };
     auto stash = [&](int buf) {
+        if constexpr (kKind >= 8) {  // kB
 #pragma unroll
-        for (int i = 0; i < 4; i++) {
-            const int idx = tid + i * 256, row = idx >> 3, kc = (idx & 7) * 4;
-            uint32_t *d = (uint32_t *)&As[buf][row][kc];
-            d[0] = hv_pack(ra[i].x, ra[i].y), d[1] = hv_pack(ra[i].z, ra[i].w);
+            for (int i = 0; i < 2; i++) {
+                const int idx = tid + i * 256, row = idx >> 2, kc = (idx & 3) * 8;
+                *(uint4 *)&As[buf][row][kc] = rab[i];
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const int idx = tid + i * 256, row = idx >> 3, kc = (idx & 7) * 4;
+                uint32_t *d = (uint32_t *)&As[buf][row][kc];
+                d[0] = hv_pack(ra[i].x, ra[i].y), d[1] = hv_pack(ra[i].z, ra[i].w);
+            }
         }
 #pragma unroll
         for (int i = 0; i < 2; i++) {
@@ -180,7 +204,7 @@ __global__ void __launch_bounds__(256) hv_gemm_tiled(HvG g) {
         for (int j = 0; j < 8; j++) {
             const int r = n0 + wn * 64 + j * 8 + 2 * t;
             if (r >= g.rows) continue;
-            if constexpr (kKind == 5) {  // r, r + 1 in one head (hd even, r even): their pack row of q, k or v
+            if constexpr (kE == 5) {  // r, r + 1 in one head (hd even, r even): their pack row of q, k or v
                 const int dimq = g.heads * g.hd, part = r / dimq, h = r % dimq / g.hd, d = r % g.hd;
                 const size_t base = ((size_t)part * g.heads + h) * g.n;
                 if (ma < g.n) {
@@ -193,13 +217,31 @@ __global__ void __launch_bounds__(256) hv_gemm_tiled(HvG g) {
                 }
                 continue;
             }
+            if constexpr (kB) {  // kinds 10, 11: the pair (r, r + 1) as one 32-bit word of BF16 bits (rows even, r even)
+#pragma unroll
+                for (int h = 0; h < 2; h++) {
+                    const int m = h ? mb : ma;
+                    if (m >= g.n) continue;
+                    uint32_t *q = (uint32_t *)(g.yb + (size_t)m * g.rows + r);
+                    float v0, v1;
+                    if constexpr (kE == 2) {  // hv_epi<2>'s sum with the residual's BF16 value
+                        const uint32_t w = *q;
+                        v0 = bf16r(__fadd_rn(hv_epi<1>(g, c[i][j][2 * h], m, r), hv_bfw((uint16_t)w)));
+                        v1 = bf16r(__fadd_rn(hv_epi<1>(g, c[i][j][2 * h + 1], m, r + 1), hv_bfw((uint16_t)(w >> 16))));
+                    } else {
+                        v0 = hv_epi<kE>(g, c[i][j][2 * h], m, r), v1 = hv_epi<kE>(g, c[i][j][2 * h + 1], m, r + 1);
+                    }
+                    *q = hv_pack(v0, v1);
+                }
+                continue;
+            }
             if (ma < g.n) {
                 float *o = g.y + (size_t)ma * g.rows + r;
-                o[0] = hv_epi<kKind>(g, c[i][j][0], ma, r), o[1] = hv_epi<kKind>(g, c[i][j][1], ma, r + 1);
+                o[0] = hv_epi<kE>(g, c[i][j][0], ma, r), o[1] = hv_epi<kE>(g, c[i][j][1], ma, r + 1);
             }
             if (mb < g.n) {
                 float *o = g.y + (size_t)mb * g.rows + r;
-                o[0] = hv_epi<kKind>(g, c[i][j][2], mb, r), o[1] = hv_epi<kKind>(g, c[i][j][3], mb, r + 1);
+                o[0] = hv_epi<kE>(g, c[i][j][2], mb, r), o[1] = hv_epi<kE>(g, c[i][j][3], mb, r + 1);
             }
         }
     }
@@ -210,16 +252,20 @@ template <int kFma, int kSwap>
 __device__ __forceinline__ HvW hv_ln_comb(HvW self, HvW other) {
     return kSwap ? hv_w_comb<kFma>(other, self) : hv_w_comb<kFma>(self, other);
 }
-// one row a block of kThreads; the reduction as kernels_vision.cu kv_layernorm; rstd = rsqrt(var + eps)
-template <int kFma, int kThreads, int kSwap>
+// one row a block of kThreads; the reduction as kernels_vision.cu kv_layernorm; rstd = rsqrt(var + eps). kForm: bit 0 the swapped
+// combine (STBL_HV_LN_SWAP); bit 1 (STBL_HV_ABF) x and y BF16 bits (uint16_t [n][dim]) in place of fp32 of BF16 values: the same values
+template <int kFma, int kThreads, int kForm>
 __global__ void __launch_bounds__(kThreads) hv_layernorm(float *y, const float *x, const uint16_t *w, const uint16_t *b, int dim, float eps) {
+    constexpr int kSwap = kForm & 1;
+    constexpr bool kB = (kForm & 2) != 0;
     pdl_wait();
     __shared__ float buf[3 * (kThreads / 32)];
     const float *xr = x + (size_t)blockIdx.x * dim;
+    const uint16_t *xh = (const uint16_t *)x + (size_t)blockIdx.x * dim;  // kB
     const int t = threadIdx.x, lane = t & 31, wy = t >> 5, nwarp = kThreads / 32, nvec = dim / kVec;
     HvW wd = {0.f, 0.f, 0.f};
     for (int i = t; i < nvec; i += kThreads)
-        for (int ii = 0; ii < kVec; ii++) wd = hv_w_add<kFma>(xr[i * kVec + ii], wd);
+        for (int ii = 0; ii < kVec; ii++) wd = hv_w_add<kFma>(kB ? hv_bfw(xh[i * kVec + ii]) : xr[i * kVec + ii], wd);
     for (int o = 16; o > 0; o >>= 1) {
         const HvW o2 = {hv_shfl_down(wd.mean, o), hv_shfl_down(wd.m2, o), hv_shfl_down(wd.count, o)};
         wd = hv_ln_comb<kFma, kSwap>(wd, o2);
@@ -237,11 +283,14 @@ __global__ void __launch_bounds__(kThreads) hv_layernorm(float *y, const float *
     __syncthreads();
     const float mean = buf[0], rstd = rsqrtf(__fadd_rn(buf[1], eps));
     float *yr = y + (size_t)blockIdx.x * dim;
+    uint16_t *yh = (uint16_t *)y + (size_t)blockIdx.x * dim;  // kB
     for (int i = t; i < nvec; i += kThreads)
         for (int ii = 0; ii < kVec; ii++) {
             const int c = i * kVec + ii;
-            const float g = hv_bfw(w[c]), z = __fmul_rn(rstd, __fsub_rn(xr[c], mean));
-            yr[c] = bf16r(kFma ? __fmaf_rn(g, z, hv_bfw(b[c])) : __fadd_rn(__fmul_rn(g, z), hv_bfw(b[c])));
+            const float g = hv_bfw(w[c]), z = __fmul_rn(rstd, __fsub_rn(kB ? hv_bfw(xh[c]) : xr[c], mean));
+            const float v = bf16r(kFma ? __fmaf_rn(g, z, hv_bfw(b[c])) : __fadd_rn(__fmul_rn(g, z), hv_bfw(b[c])));
+            if constexpr (kB) yh[c] = (uint16_t)(__float_as_uint(v) >> 16);
+            else yr[c] = v;
         }
 }
 
@@ -271,15 +320,17 @@ __global__ void hv_newline(uint16_t *out, const float *o, const uint16_t *nl, co
 }
 
 template <int kFma, int kThreads>
-void hv_ln(float *y, const float *x, const uint16_t *w, const uint16_t *b, int n, int dim, float eps, int swap, cudaStream_t st) {
-    if (swap) launch(hv_layernorm<kFma, kThreads, 1>, dim3((unsigned)n), kThreads, 0, st, y, x, w, b, dim, eps);
-    else launch(hv_layernorm<kFma, kThreads, 0>, dim3((unsigned)n), kThreads, 0, st, y, x, w, b, dim, eps);
+void hv_ln(float *y, const float *x, const uint16_t *w, const uint16_t *b, int n, int dim, float eps, int form, cudaStream_t st) {
+    if (form == 1) launch(hv_layernorm<kFma, kThreads, 1>, dim3((unsigned)n), kThreads, 0, st, y, x, w, b, dim, eps);
+    else if (form == 0) launch(hv_layernorm<kFma, kThreads, 0>, dim3((unsigned)n), kThreads, 0, st, y, x, w, b, dim, eps);
+    else if (form == 3) launch(hv_layernorm<kFma, kThreads, 3>, dim3((unsigned)n), kThreads, 0, st, y, x, w, b, dim, eps);
+    else launch(hv_layernorm<kFma, kThreads, 2>, dim3((unsigned)n), kThreads, 0, st, y, x, w, b, dim, eps);
 }
 template <int kFma>
-void hv_ln_t(float *y, const float *x, const uint16_t *w, const uint16_t *b, int n, int dim, float eps, int threads, int swap, cudaStream_t st) {
-    if (threads == 128) hv_ln<kFma, 128>(y, x, w, b, n, dim, eps, swap, st);
-    else if (threads == 256) hv_ln<kFma, 256>(y, x, w, b, n, dim, eps, swap, st);
-    else if (threads == 512) hv_ln<kFma, 512>(y, x, w, b, n, dim, eps, swap, st);
+void hv_ln_t(float *y, const float *x, const uint16_t *w, const uint16_t *b, int n, int dim, float eps, int threads, int form, cudaStream_t st) {
+    if (threads == 128) hv_ln<kFma, 128>(y, x, w, b, n, dim, eps, form, st);
+    else if (threads == 256) hv_ln<kFma, 256>(y, x, w, b, n, dim, eps, form, st);
+    else if (threads == 512) hv_ln<kFma, 512>(y, x, w, b, n, dim, eps, form, st);
     else throw std::runtime_error("stbl_hv_layernorm: threads " + std::to_string(threads));
 }
 
@@ -505,10 +556,12 @@ __device__ __forceinline__ void hv_bar_arrive(int id, int n) { asm volatile("bar
 //   8  the last 8-wide p . v group left out when it lies wholly past hd (hd = 16 kC - 8: Hy4's 72): mode 3 runs it on zeros and never
 //      writes it; every other group's chain is the same
 //   16 the first tile (the only one that can be partial) run apart with the masked softmax, the rest with the full tiles' one only
+//   64 (STBL_HV_ABF) o written as BF16 bits (uint16_t [n][heads hd]): the same values
 // kForm's bits as constants a lambda may use (nvcc takes a kernel's own constexpr locals inside a lambda for run-time storage)
 template <int kC, int kForm>
 struct HvAx {
     static constexpr bool pp = (kForm & 1) != 0, ro = (kForm & 2) != 0, qg = (kForm & 4) != 0, pv = (kForm & 8) != 0, peel = (kForm & 16) != 0;
+    static constexpr bool ob = (kForm & 64) != 0;
     static constexpr int groups = 2 * kC - (pv ? 1 : 0);  // the 8-wide p . v groups run (pv: the last, wholly past hd, left out)
 };
 template <int kC, int kForm>
@@ -729,6 +782,12 @@ __global__ void __launch_bounds__(32 * kVW, 2) hv_attn_x(float *o, const uint16_
     for (int u = 0; u < 2 * kC; u++) {
         const int d = 8 * u + 2 * t;
         if (d >= hd) break;
+        if constexpr (F::ob) {  // the pair (d, d + 1) as one 32-bit word (hd and d even)
+            uint16_t *ob = (uint16_t *)o + (size_t)h * hd + d;
+            if (l0) *(uint32_t *)(ob + (size_t)r0 * heads * hd) = hv_pack(bf16r(__fmul_rn(acc[u][0], inv[0])), bf16r(__fmul_rn(acc[u][1], inv[0])));
+            if (l1) *(uint32_t *)(ob + (size_t)r1 * heads * hd) = hv_pack(bf16r(__fmul_rn(acc[u][2], inv[1])), bf16r(__fmul_rn(acc[u][3], inv[1])));
+            continue;
+        }
         if (l0) {
             float *y = o + (size_t)r0 * heads * hd + (size_t)h * hd + d;
             y[0] = bf16r(__fmul_rn(acc[u][0], inv[0])), y[1] = bf16r(__fmul_rn(acc[u][1], inv[0]));
@@ -783,10 +842,24 @@ extern "C" void stbl_hv_layernorm(float *y, const float *x, const uint16_t *w, c
                                   int swap, cudaStream_t st) {
     if (dim % kVec) throw std::runtime_error("stbl_hv_layernorm: dim " + std::to_string(dim));
     if (n <= 0) return;
-    if (fma == 1) hv_ln_t<1>(y, x, w, b, n, dim, eps, threads, swap, st);
-    else if (fma == 2) hv_ln_t<2>(y, x, w, b, n, dim, eps, threads, swap, st);
-    else if (fma == 0) hv_ln_t<0>(y, x, w, b, n, dim, eps, threads, swap, st);
+    const int form = swap ? 1 : 0;
+    if (fma == 1) hv_ln_t<1>(y, x, w, b, n, dim, eps, threads, form, st);
+    else if (fma == 2) hv_ln_t<2>(y, x, w, b, n, dim, eps, threads, form, st);
+    else if (fma == 0) hv_ln_t<0>(y, x, w, b, n, dim, eps, threads, form, st);
     else throw std::runtime_error("stbl_hv_layernorm: fma " + std::to_string(fma));
+}
+
+extern "C" void stbl_hv_layernorm_b(uint16_t *y, const uint16_t *x, const uint16_t *w, const uint16_t *b, int n, int dim, float eps, int fma, int threads,
+                                    int swap, cudaStream_t st) {
+    if (dim % kVec) throw std::runtime_error("stbl_hv_layernorm_b: dim " + std::to_string(dim));
+    if (n <= 0) return;
+    const int form = (swap ? 1 : 0) | 2;
+    float *yf = (float *)y;
+    const float *xf = (const float *)x;
+    if (fma == 1) hv_ln_t<1>(yf, xf, w, b, n, dim, eps, threads, form, st);
+    else if (fma == 2) hv_ln_t<2>(yf, xf, w, b, n, dim, eps, threads, form, st);
+    else if (fma == 0) hv_ln_t<0>(yf, xf, w, b, n, dim, eps, threads, form, st);
+    else throw std::runtime_error("stbl_hv_layernorm_b: fma " + std::to_string(fma));
 }
 
 extern "C" void stbl_hv_pos_add(float *h, const uint16_t *pos, size_t count, cudaStream_t st) {
@@ -826,6 +899,22 @@ extern "C" void stbl_hv_linear_pack(uint16_t *pack, const QvLinear *l, const flo
     g.x = x, g.w = l->wd, g.bias = l->bias, g.ws2 = l->ws2, g.rows = l->rows, g.k = l->k, g.n = n, g.group = group;
     g.pk = pack, g.heads = heads, g.hd = hd, g.kD = kD;
     launch(hv_gemm_tiled<5>, dim3((unsigned)GRID(g.rows, kHN), (unsigned)GRID(g.n, kHM)), 256, 0, st, g);
+}
+
+extern "C" void stbl_hv_linear_b(uint16_t *yb, const QvLinear *l, const uint16_t *xb, int n, int kind, int heads, int hd, int group, cudaStream_t st) {
+    const int kD = 16 * ((hd + 15) / 16);
+    if (l->mx || !l->wd || !l->bias || l->rows <= 0 || l->rows % 8 || l->k <= 0 || l->k % 16 || (kind != 2 && kind != 3 && kind != 5) || group < 1 ||
+        (kind == 5 && (l->rows != 3 * heads * hd || hd % 2)))
+        throw std::runtime_error("stbl_hv_linear_b: shape " + std::to_string(l->rows) + " x " + std::to_string(l->k) + " / kind " + std::to_string(kind));
+    if (n <= 0) return;
+    HvG g = {};
+    g.w = l->wd, g.bias = l->bias, g.ws2 = l->ws2, g.rows = l->rows, g.k = l->k, g.n = n, g.group = group, g.xb = xb;
+    if (kind == 5) g.pk = yb, g.heads = heads, g.hd = hd, g.kD = kD;
+    else g.yb = yb;
+    const dim3 grid((unsigned)GRID(g.rows, kHN), (unsigned)GRID(g.n, kHM));
+    if (kind == 2) launch(hv_gemm_tiled<10>, grid, 256, 0, st, g);
+    else if (kind == 3) launch(hv_gemm_tiled<11>, grid, 256, 0, st, g);
+    else launch(hv_gemm_tiled<13>, grid, 256, 0, st, g);
 }
 
 extern "C" size_t stbl_hv_attn_pack_count(int n, int heads, int hd) { return (size_t)n * 3 * heads * (16 * ((hd + 15) / 16)); }
@@ -880,6 +969,18 @@ extern "C" void stbl_hv_attention_x(float *o, uint16_t *pack, const float *qkv, 
         HV_AX(5)
     }
 #undef HV_AX
+}
+
+extern "C" void stbl_hv_attention_xb(uint16_t *ob, const uint16_t *pack, const int *cu, int segs, int n, int heads, int hd, cudaStream_t st) {
+    const int kc = (hd + 15) / 16;
+    if (hd <= 0 || hd % 8 || kc < 4 || kc > 5 || hd != 16 * kc - 8)
+        throw std::runtime_error("stbl_hv_attention_xb: head dim " + std::to_string(hd) + " (16 kC - 8, kC 4 or 5)");
+    if (n <= 0) return;
+    const float scale = (float)(1.0 / sqrt((double)hd));               // stbl_hv_attention's
+    const float sl2 = (float)((double)scale * 1.4426950408889634074);
+    const dim3 grid((unsigned)(GRID(n, kVQ) + segs), (unsigned)heads);
+    if (kc == 4) launch(hv_attn_x<4, 88>, grid, 32 * kVW, 0, st, (float *)ob, pack, cu, segs, n, heads, hd, sl2);
+    else launch(hv_attn_x<5, 88>, grid, 32 * kVW, 0, st, (float *)ob, pack, cu, segs, n, heads, hd, sl2);
 }
 
 extern "C" void stbl_hv_pos_grid_add(float *h, const uint16_t *table, int edge, int dim, int hh, int ww, float rh, float rw, int mode, cudaStream_t st) {

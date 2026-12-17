@@ -100,6 +100,7 @@ bool hy_res_pf_front_xb(stbl_model *m, PfState &p, int il, int j0, int sn) {
 
 // Copy of HyRecipe::pf_front (prefill.cu): hy_res_attention_at for hy_attention_at.
 void HyResRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n) {
+    if (pff_tc() && hy_pf_front_tc(m, p, il, j0, sn)) return;  // STBL_PF_FAST=4 (models/hy_v4_flash/prefill_tc.cu)
     if (stbl_pf_xbatch_attn() && hy_res_pf_front_xb(m, p, il, j0, sn)) return;  // STBL_PF_XBATCH_MASK bit 4 (stbl/hy4_xbatch.cu)
     const Cfg &c = m->c;
     HyState &s = *hy_of(m);

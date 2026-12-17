@@ -335,16 +335,23 @@ class NoLeafProxy(LibProxy):
         return super().__getattr__(name)
 
 
-def make_engine(ckpt, model=None, ctx=4096, prefix_min=8, budget_gib=0.5, sgpu=False, leaf=True, marks=False):
+def make_engine(ckpt, model=None, ctx=4096, prefix_min=8, budget_gib=0.5, sgpu=False, leaf=True, marks=False, draft=True):
     """serve.Engine on FakeLib (patched in through ctypes.CDLL) with the real chat format of ckpt. sgpu: the library has
     stbl_sample_gpu (else, as a library before it, sampling picks from the full logits on the host). leaf False: the library
-    has no leaf entry points (NoLeafProxy). marks: --message-checkpoints."""
+    has no leaf entry points (NoLeafProxy). marks: --message-checkpoints. draft False: opened with STBL_DSPARK=0 (no draft
+    head: the draft calls refused as core/spec.cu refuses them)."""
     import serve
     model = model or Model()
     lib = FakeLib(model)
     if sgpu:
         lib.stbl_sample_gpu = lib.sample_gpu
-    work = tempfile.mkdtemp(prefix="stbl-test-serve-")
+    if not draft:
+        lib.stbl_draft_lazy = lambda m: 0
+        lib.stbl_draft_auto = lib.stbl_draft = lambda *x: lib._fail("no draft head loaded (STBL_DSPARK)")
+    dsp = os.environ.get("STBL_DSPARK")
+    if not draft:
+        os.environ["STBL_DSPARK"] = "0"
+    work =tempfile.mkdtemp(prefix="stbl-test-serve-")
     so = os.path.join(work, "fake.so")
     with open(so, "wb") as f:
         f.write(b"fake")
@@ -358,6 +365,10 @@ def make_engine(ckpt, model=None, ctx=4096, prefix_min=8, budget_gib=0.5, sgpu=F
                                               max_prefixes=8, prefix_min=prefix_min, message_checkpoints=marks))
     finally:
         ctypes.CDLL = real
+        if not draft:  # the process's own setting again
+            os.environ.pop("STBL_DSPARK")
+            if dsp is not None:
+                os.environ["STBL_DSPARK"] = dsp
     eng.t_start = 0
     eng.fake, eng.model = lib, model
     return eng
@@ -830,6 +841,28 @@ def check_noleaf(ckpt):
     caught("noleaf.rollback_first_only", x != out(reqs[0], True, False)[0], "a round kept at one position whatever was accepted")
 
 
+def check_nodraft(ckpt):
+    """No draft head (STBL_DSPARK=0): serve decodes one token a forward, no draft call; greedy and sampled outputs (host and GPU
+    paths) are those with the draft head."""
+    m = [{"role": "user", "content": "sample something"}]
+    reqs = [{"messages": m, "max_tokens": 80}, {"messages": m, "max_tokens": 80, "temperature": 0.7, "top_k": 20, "top_p": 0.95, "seed": 7}]
+    res = []
+    for req in reqs:
+        for sg in (False, True):
+            a = run(lambda: chat(make_engine(ckpt, sgpu=sg), req)[0])
+            e = make_engine(ckpt, sgpu=sg, draft=False)
+            b = run(lambda: chat(e, req)[0])
+            res.append((isinstance(b, list) and a == b, e.fake.kept[1], e.fake.kept[2], str(b)[:80]))
+    say("nodraft.one_token_a_forward", all(r[0] and r[1] > 0 and r[2] == 0 for r in res),
+        f"{len(res)} runs (greedy, sampled; host and GPU paths): same as with the draft head {[r[0] for r in res]}; forwards keeping "
+        f"1 / more tokens {[(r[1], r[2]) for r in res]}; {res[0][3] if not res[0][0] else ''}")
+    # counter-example: the rounds as before (a draft call each round, which the engine refuses without the draft head)
+    e = make_engine(ckpt, draft=False)
+    e.draft = True
+    x = run(lambda: chat(e, reqs[0]))
+    caught("nodraft.draft_called", isinstance(x, str) and "no draft head" in x, x[:80] if isinstance(x, str) else "no error")
+
+
 def Sampler_of(req):
     import serve
     return serve.Sampler.of(req)
@@ -1120,6 +1153,12 @@ def check_limits(ckpt):
         c2, r2 = h.post("/v1/chat/completions", {"messages": m, "max_tokens": 1000})
         c3, r3 = h.post("/v1/chat/completions", {"messages": m, "max_tokens": 0})
         e1, e2 = (r1.get("error") or {}).get("message", ""), (r2.get("error") or {}).get("message", "")
+        cn, rn = h.post("/v1/chat/completions", {"messages": m, "max_tokens": 2, "n": serve.Handler.max_n + 1})
+        cs, rs = h.post("/v1/chat/completions", {"messages": m, "max_tokens": 2, "stop": ["q"] * (serve.LIST_MAX + 1)})
+        cb, rb = h.post("/v1/chat/completions", {"messages": m, "max_tokens": 2, "bad_words": ["q"] * (serve.LIST_MAX + 1)})
+        say("limits.per_request_bounds_400", cn == cs == cb == 400 and "--max-n" in rn["error"]["message"]
+            and "at most" in rs["error"]["message"] and "at most" in rb["error"]["message"],
+            f"n {cn}, stop {cs}, bad_words {cb}: {rn.get('error', {}).get('message', '')[:50]!r}")
         say("limits.overflow_400", c1 == c2 == c3 == 400 and "maximum context length" in e1 and "input tokens" in e1
             and e2.startswith("'max_tokens' or 'max_completion_tokens' is too large: 1000."),
             f"long prompt {c1} {e1[:70]!r}; max_tokens 1000: {c2} {e2[:60]!r}; max_tokens 0: {c3}")
@@ -1478,6 +1517,35 @@ def check_shift(ckpt):
             f"re-read {r2['stbl']['prefill_tokens']} tokens ({r2['stbl']['how']})")
         c3, r3 = h.post("/v1/chat/completions", {"messages": [SYS, {"role": "user", "content": "z" * 2000}], "context_shift": True})
         say("shift.cannot_fit_400", c3 == 400, f"one turn too long: {c3}")
+        # the turns kept are found by halving: the same as the first candidate that fits (one per turn, the earlier way),
+        # in log2(turns) encodings
+        def linear(e, msgs, tools, think, cap, n0):
+            head = 1 if msgs and msgs[0].get("role") == "system" else 0
+            target, n = e.max_len() * (1 - e.shift_ratio), e.max_len()
+            for j in [i for i in range(head, len(msgs)) if msgs[i].get("role") == "user"][1:]:
+                k = len(e.tok.encode(e.enc(e.with_tools(msgs[:head] + msgs[j:], tools)[0], think)))
+                if k <= target and (cap is None or k + cap <= n):
+                    return msgs[:head] + msgs[j:], {"dropped_messages": j - head, "dropped_tokens": n0 - k}
+            return msgs, None
+        import random
+        rng, same, calls, encode = random.Random(3), [], [0], eng.tok.encode
+        eng.tok.encode = lambda *a, **k: (calls.__setitem__(0, calls[0] + 1), encode(*a, **k))[1]
+        try:
+            for t in range(40):
+                turns = rng.randint(1, 60)
+                c = ([SYS] if t % 3 else []) + [m for i in range(turns) for m in (
+                    {"role": "user", "content": f"q{i} " + "w" * rng.randint(0, 120)}, {"role": "assistant", "content": f"a{i} " + "v" * rng.randint(0, 120)})]
+                c.append({"role": "user", "content": "last " + "z" * rng.randint(0, 200)})
+                cap = rng.choice([None, 10, 50, 200])
+                calls[0] = 0
+                got = eng.shift_turns(c, None, "chat", cap, 10 ** 6)
+                n_new = calls[0]
+                same.append((got == linear(eng, c, None, "chat", cap, 10 ** 6), n_new, turns))
+        finally:
+            eng.tok.encode = encode
+        say("shift.halving_same_turns", all(s_ for s_, _, _ in same) and all(k <= (t).bit_length() + 1 for _, k, t in same),
+            f"{sum(s_ for s_, _, _ in same)} of {len(same)} conversations the same; encodings {max(k for _, k, _ in same)} at most "
+            f"(up to {max(t for _, _, t in same)} turns)")
         keep = serve.Engine.shift_turns
         serve.Engine.shift_turns = lambda self, msgs, tools, think, cap, n0, whole=None: (msgs, None)
         try:
@@ -5807,7 +5875,7 @@ def main():
     groups = {"p1": check_p1, "p2": check_p2, "ckpt": check_ckpt, "p3": check_p3, "sample": check_sampling, "io": check_stream_io,
               "tools": check_tools, "defaults": check_defaults, "limits": check_limits, "stop": check_stop, "misc": check_misc, "p4": check_p4, "shift": check_shift,
               "lenient": check_lenient, "light": check_light, "json_cut": check_json_cut,
-              "fastpick": check_fastpick, "sample_gpu": check_sample_gpu, "noleaf": check_noleaf, "forced": check_forced,
+              "fastpick": check_fastpick, "sample_gpu": check_sample_gpu, "noleaf": check_noleaf, "nodraft": check_nodraft, "forced": check_forced,
               "procs": check_procs, "budget": check_budget, "think_cut": check_think_cut, "cmpl_lp": check_cmpl_lp,
               "prefill": check_prefill, "choice": check_choice, "strict_obj": check_strict_obj,
               "responses": check_responses, "anthropic": check_anthropic, "marks": check_marks, "metrics": check_metrics, "slots": check_slots,

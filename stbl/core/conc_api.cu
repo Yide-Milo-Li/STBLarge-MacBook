@@ -78,6 +78,10 @@ int stbl_conc_step(stbl_conc *c, int R, const int *seqs, const int *ns, const in
         for (int j = 0; j < b.N; j++)
             if (tokens[j] < 0 || tokens[j] >= m->c.vocab) throw std::runtime_error("token out of range");
         if (m->mg) mg_poll(m);
+        for (int i = 0; i < R; i++)
+            if ((seqs[i] == c->cur ? m->seq_bad : c->seq[seqs[i]].seq_bad) && m->seq_guard)
+                throw std::runtime_error("stbl_conc_step: slot " + std::to_string(seqs[i]) +
+                                         " was left half written by a forward that failed: stbl_reset or a state load first");
         conc_forward(*c, b, logits, next);
         return 0;
     } catch (const std::exception &e) {

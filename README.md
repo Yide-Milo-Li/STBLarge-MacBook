@@ -67,6 +67,25 @@ Decode **28.1 tokens/s** on average, **up to 42.7**. Prefill **368 tokens/s**. T
 
 </details>
 
+<details>
+<summary>Two NVIDIA DGX Sparks connected by ConnectX-7 at 200 Gb/s</summary>
+
+By [hiboute](https://github.com/hiboute) with DeepSeek-V4.1-Flash-1214, with the experts split between the two machines by usage, on 7 samples cut at 1,024 tokens:
+
+| Sample | Two machines, decode tokens/s |
+|---|---|
+| c-hashtable | 41.27 |
+| py-lru | 36.49 |
+| en-story | 21.57 |
+| zh-essay | 21.09 |
+| chat | 25.24 |
+| bfcl-simple_python_0 | 29.34 |
+| bfcl-multiple_0 | 36.47 |
+
+Decode **30.2 tokens/s** on average, **up to 41.3**. The output tokens are the same as on one machine. How it was measured is in [docs/cluster/04-usage-split.md](docs/cluster/04-usage-split.md).
+
+</details>
+
 Before you open a pull request, please read [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Philosophy
@@ -91,6 +110,8 @@ python3 -m venv .venv && . .venv/bin/activate && pip install -e . && make -C stb
 `stblarge doctor` checks whether the machine has what the engine needs ([docs/doctor.md](docs/doctor.md)).
 
 `stblarge run MODEL` does everything in one step. The first time, it downloads the model and converts it if the model needs that, and then it opens a chat. Later runs start from what is already on the machine, and a download or a conversion that was stopped goes on from where it stopped.
+
+`stblarge serve MODEL` starts an HTTP API server on port 8008. It has `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, and `/v1/messages`, with streaming and tools. Its options are under "Server parameters" below.
 
 **[DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)** (510 GB download)
 
@@ -195,6 +216,10 @@ In the chat, `/?` lists every command.
 - `--host ADDR`: address to listen on (default 127.0.0.1; 0.0.0.0 for all interfaces).
 - `--port N`: port (default 8008).
 - `--api-key KEY`: require this key on every endpoint except `/health`.
+- `--allow-host HOST`: without `--api-key` on a loopback `--host`, also take requests whose `Host` is this name; other names except `localhost` and IP addresses are a 403. Give it once per name; `HOST:PORT` takes that port only (default: none).
+- `--max-n N`: the most answers one request can ask for with `n` (default 32).
+- `--max-body-mib MIB`: a request body above this is a 413 (default 256).
+- `--socket-timeout-s S`: close a connection when one send or receive on it stalls this long; time spent on prefill or generation does not count (default 300; 0: never).
 - `--ctx N`: context length in tokens (default 65536).
 - `--parallel N`: requests served at once, each in its own slot of `--ctx` tokens (default 1, from 1 to 64). Each request's output is the same as when it runs alone (greedy, or sampled with a `seed`). Prefills are not batched; they take turns with the other requests' generation. N above 1 works only on Qwen3.8-Flash-Next with NVFP4 weights, and only when every expert is held in memory and the N − 1 extra slots fit in the memory left free after the model loads, with 1 GiB to spare. When the model does not support it or a condition is not met, the server exits and says why. An engine library built before this release must be built again (`make -C stbl`).
 - `--max-queue N`: with `--parallel`, a request that finds every slot busy waits its turn; one that finds N requests already waiting gets a 503 (default 0, no limit). A waiting stream still gets its heartbeat lines.
@@ -230,7 +255,7 @@ Endpoints and request parameters: [docs/server.md](docs/server.md).
 To run the server in Docker, with a model directory `M` already on the machine ([docs/docker.md](docs/docker.md) explains each flag):
 
 ```bash
-docker build -t stblarge . && mkdir -p ~/.cache/stblarge
+docker build -f docker/Dockerfile -t stblarge . && mkdir -p ~/.cache/stblarge
 docker run --rm --gpus all --init --hostname stblarge --user "$(id -u):$(id -g)" \
   --ulimit memlock=-1 --security-opt seccomp=docker/seccomp-io_uring.json \
   -p 127.0.0.1:8008:8008 -v "$M:$M:ro" -v ~/.cache/stblarge:/home/stbl/.cache/stblarge -e HF_HUB_OFFLINE=1 \
@@ -251,8 +276,13 @@ The internal SSD of my DGX Spark has read more than **8.8 PB**, over 2,000 times
 
 ## In Progress
 
-- Image input for Qwen3.8-Flash-Next and the server API
+- Bug fix: steady decode speed under memory pressure (the engine's own memory stays out of swap)
+- Faster prefill and `STBL_PF_FAST` mode
+- Faster multi-turn agent sessions
+- Context memory that grows with the conversation
 - Inkling 2 Small with its official weights, on a single DGX Spark
+- GLM-5.3-Flash with NVFP4 weights
+- AMD and macOS ports, by the community
 - Kimi K3.1 Pro on four DGX Sparks, by the community
 
 ## License

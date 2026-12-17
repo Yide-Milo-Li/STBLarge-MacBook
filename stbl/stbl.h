@@ -189,7 +189,7 @@ int stbl_block_test(stbl_model *m, int il, int pos, int token, const float *h_in
 int stbl_timing(const stbl_model *m, double *sec, int n);
 // Routed expert ids of the last MoE call, top-k order; returns top-k.
 int stbl_last_route(const stbl_model *m, int *ids);
-// STBL_PF_FAST at run time (docs/cluster/06-fast-dense-prefill.md): 0 exact, 1 / 2 / 3 fast (not bit for bit), < 0 no change;
+// STBL_PF_FAST at run time (docs/cluster/06-fast-dense-prefill.md): 0 exact, 1 / 2 / 3 / 4 fast (not bit for bit), < 0 no change;
 // returns the mode in use, or -1 (stbl_error says why).
 int stbl_prefill_fast(stbl_model *m, int mode);
 // Cluster support (core/cluster.h): a worker's cache filled from another machine's drive, and an expert worker's loop.

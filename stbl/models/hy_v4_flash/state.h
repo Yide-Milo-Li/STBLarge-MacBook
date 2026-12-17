@@ -140,4 +140,9 @@ struct HyState : RecipeState {
     std::vector<char> eng_mask;     // per position of the forward: not the padding token
     int n_last = 0;                 // positions of the last forward (the picks' rows)
     HyPf pf;                        // the layer-wise prefill's
+    // --parallel (models/hy_v4_flash/conc.cu): slots: sequence slots are open (from stbl_conc_open): every attention as plain launches
+    // in front part 1, in each slot's forwards and the batched ones (hy_graph_attn false, the graph variant 3's segments: no captured
+    // graph holds one slot's cache addresses); conc: a batched forward runs (its begin to the next slot load): its Engram rows read by
+    // the batch's begin
+    bool slots = false, conc = false;
 };

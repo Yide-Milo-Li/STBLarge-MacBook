@@ -8,6 +8,7 @@
 - `/v1/responses` 与 `/v1/messages` 也接受 `/v1/chat/completions` 的这些参数，名字与校验都相同：`seed`、`top_k`、`min_p`、`stop_token_ids`、三种惩罚、`logit_bias`、`min_tokens`、`bad_words`、DRY、XTC、mirostat、`draft_accept_ratio`、`context_shift`，以及用于输出约束的 `structured_outputs` 和 `guided_choice`。`/v1/responses` 另接受 `stop`、`chat_template_kwargs`、`thinking_budget`；在 `/v1/messages` 上，这些由 `stop_sequences` 与 `thinking` 来表达。没给端点自己的字段（`max_output_tokens`、`max_tokens`）时，两个端点都把 `max_completion_tokens` 当输出上限。
 - `POST /slots/{会话 id}?action=save|restore|erase` 把一个会话的引擎状态存进文件、从文件读回，或丢掉。存盘与读回要带 `{"filename": 名字}`，并要开 `--slot-save-path`；丢掉不需要。名字只能用字母、数字、`.`、`_`、`-`，最多 64 个字符，不以 `.` 开头。文件只能在同一个引擎构建、同一个模型上读回；别的构建存的文件（包括上一版发布的）返回 400。文件不存在或读不了时返回 404 或 400 并说明原因，会话保持原样。带 `--parallel` 时，这个请求要等到有空槽、且这个会话上正在跑的请求做完。
 - `/metrics` 以 Prometheus 文本格式输出。新增直方图，前缀为 `stblarge:`：首个 token 的等待时间、排队时间、端到端时间、每轮的预填与解码时间和速度、每轮的提示与生成 token 数、每次验证确认的 token 数。另有投机解码的计数：草稿数、草稿 token 数、接受的 token 数，以及各草稿位置的接受数与接受率。原有的行保留前缀 `stblarge_`；带 `--parallel` 时多一行 `stblarge_requests_running`。
+- 限制：请求体超过 `--max-body-mib`（默认 256）返回 413；连接上一次收或发卡住 `--socket-timeout-s` 秒（默认 300；0 为不限）就关闭，预填与生成花的时间不算；`n` 最多 `--max-n`（默认 32）；`stop` 和 `bad_words` 各最多 1024 个字符串。没有 `--api-key` 时，来自别的网站页面的请求（`Origin` 不是其 `Host`）返回 403；`--host` 为回环地址时，用别的主机名发来的请求也是 403：`localhost` 与 IP 地址照收，`--allow-host 名字`（可重复；`名字:端口` 只收那个端口）放行反向代理转来的那个名字。
 
 ## 请求之间留着的会话与前缀
 
@@ -30,7 +31,7 @@
 | `top_p` | 在概率最高的 token 里采样，累计概率到 P 为止，取值 (0, 1]。 | 1 |
 | `min_p` | 去掉概率低于「最高者 × `min_p`」的 token；取值 [0, 1]。 | 0 |
 | `seed` | 同一个 seed 得到同样的输出。 | 每次新取一个，响应里的 `stbl.seed` 给出用的是哪个 |
-| `n` | 回答的个数，依次生成。 | 1 |
+| `n` | 回答的个数，依次生成（最多 `--max-n`）。 | 1 |
 | `repetition_penalty` | 提示词或输出里出现过的 token：正的 logit 除以 r，负的乘以 r。 | 1 |
 | `frequency_penalty`、`presence_penalty` | 减去 f ×（该 token 在输出里出现的次数）+ p ×（出现过为 1）。 | 0 |
 | `logit_bias` | `{token id: 值}`，把值加到该 token 的 logit 上。 | 无 |

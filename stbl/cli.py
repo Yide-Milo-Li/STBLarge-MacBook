@@ -712,8 +712,11 @@ def chat(argv):
             sys.exit(1)
     srv.MODEL = repo or os.path.basename(srv.CKPT.rstrip("/"))  # a repo's snapshot directory is named by its revision
     run.apply_reserve(a.reserve, a.mode, a.ctx)
+    has_images = bool(a.image or (prompt is not None and isinstance(a.content, list)))
     if prompt is None:  # the chat keeps its session between turns (2 GiB of host memory set aside); one prompt (-p) has no next turn
-        os.environ.setdefault("STBL_CACHE_RESERVE_GIB", "2")
+        os.environ.setdefault("STBL_CACHE_RESERVE_GIB", "2.5" if has_images else "2")
+    elif has_images:  # one-shot prompt with images: leave room for lazy vision tower open (same 2.5 GiB as run.py --image)
+        os.environ.setdefault("STBL_CACHE_RESERVE_GIB", "2.5")
     quiet = chat_cli.Quiet(chat_cli.log_path()) if sys.stderr.isatty() and not a.log else None
     if quiet and not quiet.start():
         quiet = None

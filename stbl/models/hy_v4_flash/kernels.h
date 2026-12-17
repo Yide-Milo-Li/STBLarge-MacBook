@@ -149,6 +149,25 @@ void stbl_pf_hy4_defaults(void);
 // table cs (stbl_rope_table_il's layout); lh, lw: 3 x mrope_section[1], 3 x mrope_section[2]
 void stbl_hy_mrope_rows(float *dst, const float *cs, const int *pos3, int rows, int rope, int lh, int lw, cudaStream_t st);
 
+// ---- STBL_PF_FAST=4 (hy4_pftc.cu, linked last; models/hy_v4_flash/prefill_tc.cu): the prefill front's attention of a segment of n
+// positions pos0 .. pos0 + n - 1 on BF16 MMAs. Keys of position j (hy_keys' sets): dense_max > 0 an indexed layer (below dense_max
+// every token up to q = pos0 + j, else the gng groups picks [j][gng] (4 tokens each) then q's own group up to q); else a sliding
+// layer's win tokens up to q. Token t's latent row (la BF16 values): kvs + (t - pos0) la when t >= pos0, else cache + (ring ? t % ring : t) la.
+typedef struct StblHyTcKeys {
+    const uint16_t *cache, *kvs;
+    const int *picks;
+    int ring, pos0, la, dense_max, win, gng;
+} StblHyTcKeys;
+// olat [n][heads][rank] = softmax(bf16(qa . key) * scaling, with the sink) . the keys' latents; qa [n][heads][la] (rounded to BF16 for
+// the MMAs); S [n][heads][ld] floats and P [n][heads][ld] BF16 the scratch, ld >= nmax (the most keys a position has) rounded up to
+// 16. 0 (nothing queued): a shape it does not take.
+int stbl_hy_tc_attn(float *olat, float *S, uint16_t *P, size_t ld, const float *qa, const StblHyTcKeys *K, const float *sinks, int n, int heads,
+                    int rank, float scaling, int nmax, cudaStream_t st);
+// out[i] = bf16(bf16(vo[i]) * bf16(sigmoid(gate[i]))) (gate null: bf16(vo[i])), i < n.
+void stbl_hy_tc_gate(float *out, const float *vo, const float *gate, size_t n, cudaStream_t st);
+// Rows j < n of kvs (la BF16 values each) into cache row (pos0 + j) % ring.
+void stbl_hy_tc_ring(uint16_t *cache, const uint16_t *kvs, int pos0, int ring, int la, int n, cudaStream_t st);
+
 #ifdef __cplusplus
 }
 #endif

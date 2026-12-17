@@ -323,6 +323,18 @@ glm = checkpoint("GLM-5.3-Flash", "glm5_next")
 c, r, _ = rows(Fake("glmnox64"), glm)
 check("an x64 copy listed, not made: 16 read buffers", "16 read buffers" in r["locked memory"]["now"]
       and r["copies"]["status"] == "warn" and "and 257 GB more until the intermediate" in r["copies"]["now"], (r["locked memory"], r["copies"]))
+import model_registry  # noqa: E402
+ent = model_registry.MODELS["glm5_next"]["convert"][0]
+os.environ["STBL_ENT"] = "0"
+c, r, _ = rows(Fake("glment0"), glm)
+off = r["copies"]["now"]
+ent_sw = ent.pop("switch")  # counter-example: the recipe's intermediate copy without its later copy's switch
+c, r, _ = rows(Fake("glment0nosw"), glm)
+ent["switch"] = ent_sw
+del os.environ["STBL_ENT"]
+check("STBL_ENT=0: the intermediate ent copy is not made either", "not made: f12res (" in off and "until the intermediate" not in off
+      and "turns off the ent, entx64, kc10 copies" in off, off)
+check("counter-example: an intermediate copy without the switch is made", "not made: ent, f12res (" in r["copies"]["now"], r["copies"])
 os.makedirs(glm + ".entx64")
 open(os.path.join(glm + ".entx64", "entx.manifest"), "w").close()
 c, r, _ = rows(Fake("glmx64"), glm)

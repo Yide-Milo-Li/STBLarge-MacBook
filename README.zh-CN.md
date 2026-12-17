@@ -67,6 +67,25 @@
 
 </details>
 
+<details>
+<summary>两台 NVIDIA DGX Spark，用 ConnectX-7 以 200 Gb/s 连接</summary>
+
+由 [hiboute](https://github.com/hiboute) 用 DeepSeek-V4.1-Flash-1214 测得，专家按使用频率分配到两台机器，7 个样本，各截到 1,024 个 token：
+
+| 样本 | 两台机器，解码 tokens/s |
+|---|---|
+| c-hashtable | 41.27 |
+| py-lru | 36.49 |
+| en-story | 21.57 |
+| zh-essay | 21.09 |
+| chat | 25.24 |
+| bfcl-simple_python_0 | 29.34 |
+| bfcl-multiple_0 | 36.47 |
+
+解码平均 **30.2 tokens/s**，**最高 41.3**。输出的 token 与一台时相同。测法见 [docs/cluster/04-usage-split.md](docs/cluster/04-usage-split.md)。
+
+</details>
+
 提 PR 前，请先读 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 理念
@@ -91,6 +110,8 @@ python3 -m venv .venv && . .venv/bin/activate && pip install -e . && make -C stb
 `stblarge doctor` 检查这台机器有没有引擎要的东西（[docs/doctor.md](docs/doctor.md)）。
 
 `stblarge run 模型` 一步到位。第一次运行时，它先下载模型，需要转换的就转换，然后进入对话。以后再运行，直接用本机已有的；下载或转换中途停下，再运行会接着做。
+
+`stblarge serve 模型` 起一个 HTTP 接口服务，端口 8008。接口有 `/v1/chat/completions`、`/v1/completions`、`/v1/responses`、`/v1/messages`，支持流式输出和工具调用。参数见下面的「服务参数」。
 
 **[DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)**（下载 510 GB）
 
@@ -195,6 +216,10 @@ stblarge run Qwen/Qwen4-35B-A3B
 - `--host ADDR`: 监听地址（默认 127.0.0.1；0.0.0.0 表示所有网卡）。
 - `--port N`: 端口（默认 8008）。
 - `--api-key KEY`: 除 `/health` 外的接口都要带这个密钥。
+- `--allow-host HOST`: 没设 `--api-key` 且 `--host` 为回环地址时，`Host` 为这个名字的请求也照收；除 `localhost` 与 IP 地址外，别的名字返回 403。一个名字写一次；`HOST:PORT` 只收那个端口（默认：无）。
+- `--max-n N`: 一个请求用 `n` 最多能要几个回答（默认 32）。
+- `--max-body-mib MIB`: 请求体超过这个大小返回 413（默认 256）。
+- `--socket-timeout-s S`: 连接上一次收或发卡住这么久就关闭；预填与生成花的时间不算（默认 300；0 为不限）。
 - `--ctx N`: 上下文长度，单位 token（默认 65536）。
 - `--parallel N`: 同时处理几个请求，每个请求占一个 `--ctx` 个 token 的槽（默认 1，取值 1 到 64）。每个请求的输出与它单独跑时相同（贪心，或带 `seed` 的采样）。预填不合批，与别的请求的生成轮流进行。N 大于 1 只有 NVFP4 权重的 Qwen3.8-Flash-Next 支持，并且要所有专家都在内存里、多出的 N − 1 个槽在模型载入后的空闲内存里放得下（另留 1 GiB）。模型不支持或条件不满足时，服务退出并说明原因。这一版之前编译的引擎库要重新编译（`make -C stbl`）。
 - `--max-queue N`: 配合 `--parallel`：所有槽都忙时，新请求排队等候；排队的已有 N 个时，新请求返回 503（默认 0，不限）。排队中的流式请求照常收到心跳行。
@@ -230,7 +255,7 @@ stblarge run Qwen/Qwen4-35B-A3B
 要在 Docker 里起服务：模型目录 `M` 已在本机时（每个参数的作用见 [docs/docker.md](docs/docker.md)）：
 
 ```bash
-docker build -t stblarge . && mkdir -p ~/.cache/stblarge
+docker build -f docker/Dockerfile -t stblarge . && mkdir -p ~/.cache/stblarge
 docker run --rm --gpus all --init --hostname stblarge --user "$(id -u):$(id -g)" \
   --ulimit memlock=-1 --security-opt seccomp=docker/seccomp-io_uring.json \
   -p 127.0.0.1:8008:8008 -v "$M:$M:ro" -v ~/.cache/stblarge:/home/stbl/.cache/stblarge -e HF_HUB_OFFLINE=1 \
@@ -251,8 +276,13 @@ docker run --rm --gpus all --init --hostname stblarge --user "$(id -u):$(id -g)"
 
 ## 进行中
 
-- Qwen3.8-Flash-Next 的图片输入，以及服务接口收图片
+- Bug：内存紧张时解码速度保持稳定（引擎自己的内存不进交换区）
+- 更快的预填与 `STBL_PF_FAST` 模式
+- 多轮 agent 会话更快
+- 随对话增长的上下文内存
 - Inkling 2 Small，官方权重，单台 DGX Spark
+- GLM-5.3-Flash，NVFP4 权重
+- AMD 与 macOS 端的适配，社区在做
 - Kimi K3.1 Pro，四台 DGX Spark，社区在做
 
 ## 许可证

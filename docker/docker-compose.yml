@@ -1,10 +1,14 @@
 # STBLarge server on a DGX Spark. See docs/docker.md.
 # Once:  mkdir -p ~/.cache/stblarge
-# Start: STBL_MODEL=/path/to/model STBL_UID=$(id -u) STBL_GID=$(id -g) docker compose up
+# Start, in the repository's directory:
+#        STBL_MODEL=/path/to/model STBL_UID=$(id -u) STBL_GID=$(id -g) docker compose -f docker/docker-compose.yml up
 # STBL_PORT: the port on the host's 127.0.0.1 (default 8008)
+# Relative paths below are relative to this file's directory.
 services:
   stblarge:
-    build: .
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
     image: stblarge
     # STBL_MODEL: a model directory on the host, mounted read-only at the same path
     command: ["serve", "${STBL_MODEL:?set STBL_MODEL}", "--host", "0.0.0.0", "--port", "8008"]
@@ -25,7 +29,7 @@ services:
     ulimits:
       memlock: -1         # io_uring's registered read buffers
     security_opt:
-      - seccomp=./docker/seccomp-io_uring.json   # Docker's default profile plus io_uring
+      - seccomp=./seccomp-io_uring.json   # Docker's default profile plus io_uring
     volumes:
       - ${STBL_MODEL}:${STBL_MODEL}:ro
       - ${HOME}/.cache/stblarge:/home/stbl/.cache/stblarge

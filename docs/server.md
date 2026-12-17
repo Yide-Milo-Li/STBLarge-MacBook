@@ -9,6 +9,7 @@
 - `POST /slots/{conversation id}?action=save|restore|erase` saves a conversation's engine state to a file, restores it, or drops it. Save and restore take `{"filename": NAME}` and need `--slot-save-path`; erase does not. A name has letters, digits, `.`, `_`, and `-`, up to 64 characters, and does not start with `.`. A file restores only on the same engine build and model; a file from another build, including the previous release, is a 400. A missing or unreadable file is a 404 or a 400 that gives the reason, and the conversation stays as it was. With `--parallel`, the request waits for a slot and for the conversation's running request to finish.
 - `/health` answers 503 while the model loads, then `{"status": "ok", "ok": true}`. When `stblarge serve` runs without some of the model's converted copies (too little free space or a directory that cannot be written to make them, a copy that does not fit the checkpoint, another `stblarge` making them, a copy's switch set to 0, or a conversion stopped part of the way), it is slower than with them, and `/health` adds a `warning` that names those copies and each reason.
 - `/metrics` answers in the Prometheus text format. It adds histograms with the prefix `stblarge:`: time to the first token, time in the queue, end-to-end time, prefill and decode time and speed per turn, prompt and generated tokens per turn, and tokens confirmed per verification. It also counts speculative decoding: drafts, draft tokens, accepted tokens, and acceptances and acceptance rate at each draft position. The older lines keep the prefix `stblarge_`, and with `--parallel`, `stblarge_requests_running` is added.
+- Limits: a request body above `--max-body-mib` (default 256) is a 413; a connection is closed when one send or receive on it stalls for `--socket-timeout-s` seconds (default 300; 0: never), and time spent on prefill or generation does not count; `n` is at most `--max-n` (default 32); `stop` and `bad_words` take at most 1024 strings each. Without `--api-key`, a request from another site's web page (an `Origin` other than its `Host`) is a 403, and so is one under another host name on a loopback `--host`: `localhost` and IP addresses are taken, and `--allow-host NAME` (repeatable; `NAME:PORT` for that port only) takes a name that a reverse proxy passes on.
 
 ## Conversations and prefixes kept between requests
 
@@ -31,7 +32,7 @@ Some requests are generated more slowly, with the same output. Sampling is slowe
 | `top_p` | Sample among the most likely tokens up to a total probability of P, in (0, 1]. | 1 |
 | `min_p` | Drop tokens whose probability is below `min_p` times the top token's; in [0, 1]. | 0 |
 | `seed` | The same seed gives the same output. | A new seed each time, returned in the response's `stbl.seed` |
-| `n` | Number of answers, generated one after another. | 1 |
+| `n` | Number of answers, generated one after another (at most `--max-n`). | 1 |
 | `repetition_penalty` | For tokens in the prompt or the output, divides a positive logit by r and multiplies a negative one by r. | 1 |
 | `frequency_penalty`, `presence_penalty` | Subtract f × (times the token is in the output) + p × (1 if it is in the output). | 0 |
 | `logit_bias` | `{token id: value}`; the value is added to that token's logit. | None |

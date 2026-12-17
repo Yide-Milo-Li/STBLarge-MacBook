@@ -5,10 +5,10 @@ STBLarge in a container on an NVIDIA DGX Spark (arm64, CUDA 13). The host needs 
 ## Build
 
 ```sh
-docker build -t stblarge .
+docker build -f docker/Dockerfile -t stblarge .
 ```
 
-To record the source revision in the copies the container converts, add `--build-arg STBL_REVISION=$(git rev-parse --short=12 HEAD)`.
+The Docker files are in `docker/`; the build context is the repository's directory. To record the source revision in the copies the container converts, add `--build-arg STBL_REVISION=$(git rev-parse --short=12 HEAD)`.
 
 Two stages: `nvidia/cuda:13.0.3-devel-ubuntu24.04` builds `stbl/libstbl.so`, the converters and the Python package; the image you run is `nvidia/cuda:13.0.3-base-ubuntu24.04` with Python and the built tree. The CUDA runtime is linked into `libstbl.so`; the driver comes from the host.
 
@@ -17,7 +17,7 @@ Two stages: `nvidia/cuda:13.0.3-devel-ubuntu24.04` builds `stbl/libstbl.so`, the
 For a model directory already on the host:
 
 ```sh
-M=/path/to/DeepSeek-V4.1-Flash-1017
+M=/path/to/DeepSeek-V4.1-Flash-1214
 mkdir -p ~/.cache/stblarge
 docker run --rm --gpus all --init --hostname stblarge \
   --user "$(id -u):$(id -g)" --ulimit memlock=-1 \
@@ -32,7 +32,7 @@ docker run --rm --gpus all --init --hostname stblarge \
 The server answers on `http://127.0.0.1:8008`. The same with Docker Compose:
 
 ```sh
-STBL_MODEL="$M" STBL_UID=$(id -u) STBL_GID=$(id -g) docker compose up
+STBL_MODEL="$M" STBL_UID=$(id -u) STBL_GID=$(id -g) docker compose -f docker/docker-compose.yml up
 ```
 
 ## Why each flag

@@ -1,0 +1,3 @@
+# this recipe's compile units with arch-specific instructions (block-scaled FP8 MMA, STBL_PF_FAST=4's routed experts): built for the a
+# target (stbl/Makefile, ARCHA_SRCS)
+ARCHA_SRCS += models/deepseek_v41/kernels_pftcx.cu

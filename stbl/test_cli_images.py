@@ -138,6 +138,10 @@ model_registry.entry = lambda t, ckpt=None, repo=None: (
     {k: v for k, v in _ENTRY(t, ckpt, repo).items() if k != "images_checked"}
     if ckpt is not None and os.path.realpath(ckpt) == os.path.realpath(UNCHECKED) else _ENTRY(t, ckpt, repo))
 NV = ckpt_dir("ckpt-text", {"model_type": "qwen4_exp"}, ("chat_template.jinja",))  # model_type and template only: no vision part
+DS = ckpt_dir("ckpt-ds", {"model_type": "deepseek_v41"}, ())  # simulated model with vision_pre.py alone (no vision_serve.py)
+_VMOD = model_registry.vision_module
+model_registry.vision_module = lambda ckpt: (
+    None if os.path.realpath(ckpt) == os.path.realpath(DS) else _VMOD(ckpt))
 
 # ---------------------------------------------------------------- the files
 IMG = os.path.join(OUT, "img")
@@ -766,7 +770,8 @@ say("chat: the same picture twice: two images, one encode", len(e.fake.mm) == 2 
 
 # ---------------------------------------------------------------- models: no vision part, a variant not checked, --image
 for label, ck, why in [("a checkpoint without its vision part", NV, "has no vision part"),
-                       ("a variant whose model.json entry does not set images_checked", UNCHECKED, "entry sets images_checked")]:
+                       ("a variant whose model.json entry does not set images_checked", UNCHECKED, "entry sets images_checked"),
+                       ("a model whose images go through run.py alone", DS, "takes images only in stbl/run.py --image")]:
     px = chat_cli.Pictures(ck)
     r, said = msg(f"{P['a.png']} what is it?", px)
     say(f"models: {label}: the path goes as text, one line says why", r == f"{P['a.png']} what is it?" and why in said

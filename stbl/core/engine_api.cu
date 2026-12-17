@@ -38,11 +38,51 @@ stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, in
     }
 }
 
+extern "C++" {  // (this file is inside extern "C": the helpers below are C++, the template among them)
+namespace {
+// A sequence a forward left half written (stbl_model::seq_bad): refused.
+void seq_ready(const stbl_model *m) {
+    if (m->seq_bad && m->seq_guard)
+        throw std::runtime_error("this sequence was left half written by a forward that failed: stbl_reset or a state load first");
+}
+
+// The input checks a forward makes before it touches the sequence (core/engine_forward.cu, core/prefill_pass.cu): what fails them
+// leaves it as it was.
+void seq_checks(const stbl_model *m, const int *tokens, int n, int most) {
+    if (n < 1 || n > most) throw std::runtime_error("bad position count");
+    if (m->pos + n > m->ctx) throw std::runtime_error("context full");
+    for (int j = 0; j < n; j++)
+        if (tokens[j] < 0 || tokens[j] >= m->c.vocab) throw std::runtime_error("token out of range");
+}
+
+// run (a forward of the sequence, its input checked): when it fails, the sequence is marked half written (stbl_model::seq_bad).
+// STBL_TEST_THROW_AFTER: the K-th one runs whole, then its position and records are put back as a failed forward leaves them.
+template <class F>
+void seq_forward(stbl_model *m, F run) {
+    const int pos = m->pos, rec_par = m->rec_par, rec_pend = m->rec_pend;
+    try {
+        run();
+    } catch (...) {
+        m->seq_bad = true;
+        throw;
+    }
+    if (m->test_throw_after > 0 && --m->test_throw_after == 0) {
+        m->pos = pos, m->rec_par = rec_par, m->rec_pend = rec_pend;
+        if (m->drafter) m->drafter->sync(m);
+        m->seq_bad = true;
+        throw std::runtime_error("STBL_TEST_THROW_AFTER: injected failure after a whole forward (its state written, its positions not kept)");
+    }
+}
+}  // namespace
+}  // extern "C++"
+
 int stbl_step(stbl_model *m, int token, float *logits) {
     try {
         if (m->mg) mg_poll(m);  // STBL_MEMGUARD: a safe point
+        seq_ready(m);
+        seq_checks(m, &token, 1, 1);
         int next;
-        forward(m, &token, 1, logits, &next);
+        seq_forward(m, [&] { forward(m, &token, 1, logits, &next); });
         return next;
     } catch (const std::exception &e) {
         m->err = e.what();
@@ -53,7 +93,9 @@ int stbl_step(stbl_model *m, int token, float *logits) {
 int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *next) {
     try {
         if (m->mg) mg_poll(m);
-        forward(m, tokens, n, logits, next);
+        seq_ready(m);
+        seq_checks(m, tokens, n, kMaxPos);
+        seq_forward(m, [&] { forward(m, tokens, n, logits, next); });
         return 0;
     } catch (const std::exception &e) {
         m->err = e.what();
@@ -68,8 +110,11 @@ int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
     } in_prefill;
     try {
         if (m->mg) mg_poll(m);
+        seq_ready(m);
+        seq_checks(m, tokens, n, 1 << 30);
         ev_long_set(m, false);
-        const int r = prefill(m, tokens, n, logits);
+        int r = 0;
+        seq_forward(m, [&] { r = prefill(m, tokens, n, logits); });
         m->ev_long_from = m->pos;
         return r;
     } catch (const std::exception &e) {
@@ -124,6 +169,7 @@ int stbl_memguard_poll(stbl_model *m) {
 }
 
 void stbl_reset(stbl_model *m) {
+    m->seq_bad = false;
     ev_long_set(m, false);
     m->ev_off += m->pos;  // the eviction clock carries on
     m->pos = 0;
@@ -293,7 +339,7 @@ void stbl_draft_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses) {
 
 // Fast prefill (core/pf_fast.cu): the layer-wise prefill's dense linears. mode 0: the exact kernels (bit for bit the decode
 // path); 1: the FP8 linears through tensor-core GEMMs; 2: every dense linear; 3: as 2, BF16 matrices as BF16 GEMMs (core/pf_fast.cu);
-// < 0: no change. Returns the mode now in use, or
+// 4: as 3, with the recipe's attention and experts on the tensor cores where it has them; < 0: no change. Returns the mode now in use, or
 // -1 (stbl_error says why: another value, no cuBLAS, no memory for the arena). STBL_PF_FAST at the first prefill sets it when
 // this was not called. Between prefills only.
 int stbl_prefill_fast(stbl_model *m, int mode) {
