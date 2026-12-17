@@ -302,6 +302,28 @@ void test_header_disagrees() {
     CHECK_REFUSED(read_route_trace(p, back, error), error, "top_k 17");
 }
 
+// Record counts whose sum passes 2^64 - 1: refused by the reader, and by the writer, whose
+// records() would wrap to a small count.
+void test_record_count_overflow() {
+    const RouteTrace t = make_trace(2, 8, 2, 0, 1, 0);
+    const std::string p = tmp_path("count.trace");
+    std::string error;
+    CHECK(write_route_trace(p, t, error));
+    std::vector<uint8_t> b = read_bytes(p);
+    put<uint64_t>(b, 32, UINT64_MAX);  // prefill_records; decode_records stays 1
+    fix_crc(b);
+    write_bytes(p, b);
+    RouteTrace back;
+    CHECK_REFUSED(read_route_trace(p, back, error), error, "the header describes", "more than 2^64");
+
+    RouteTrace wrap = t;  // UINT64_MAX + 2 wraps to the one record the trace holds
+    wrap.prefill_records = UINT64_MAX;
+    wrap.decode_records = 2;
+    remove(p.c_str());
+    CHECK_REFUSED(write_route_trace(p, wrap, error), error, "refusing to write", "more than 2^64 - 1 in all");
+    CHECK(!exists(p));
+}
+
 void test_lookahead_past_last_layer() {
     RouteTrace t = make_trace(3, 16, 4, 0, 2, kTraceLookahead2);
     t.lookahead2[(1 * 3 + 1) * 16 + 5] = 1.0f;  // record 1, layer 1: layer 3 does not exist
@@ -706,6 +728,7 @@ int main(int argc, char **argv) {
         {"crc", test_crc},
         {"bad_ids", test_bad_ids},
         {"header_disagrees", test_header_disagrees},
+        {"record_count_overflow", test_record_count_overflow},
         {"lookahead_past_last_layer", test_lookahead_past_last_layer},
         {"lookahead_top", test_lookahead_top},
         {"convert_round_trip", test_convert_round_trip},

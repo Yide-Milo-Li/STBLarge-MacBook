@@ -114,6 +114,12 @@ bool validate_route_trace(const RouteTrace &t, std::string &error) {
             return false;
         }
     }
+    // records() wraps past 2^64 - 1, and the reader refuses such a header.
+    if (t.prefill_records > UINT64_MAX - t.decode_records) {
+        error = std::to_string(t.prefill_records) + " prefill and " + std::to_string(t.decode_records) +
+                " decode records are more than 2^64 - 1 in all";
+        return false;
+    }
     const uint64_t records = t.records();
     if (records == 0) {
         error = "the trace has no records";
