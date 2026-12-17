@@ -1,34 +1,79 @@
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "kind": "moe_sublayer_gate",
-  "run_id": "20261216T102145Z-55603",
-  "started_utc": "2026-12-16T10:21:45Z",
-  "finished_utc": "2026-12-16T10:21:46Z",
+  "run_id": "20261217T051313Z-22465",
+  "started_utc": "2026-12-17T05:13:13Z",
+  "finished_utc": "2026-12-17T05:13:14Z",
   "status": "passed",
   "passed": true,
   "seed": 1,
-  "repo_revision": "cad5e42fc0f597d53ecc3b6e642e78ccf9e25488",
+  "repo_revision": "b3bae4dbebea5be8b9edd2cde23a3dd2cc0f6fea",
   "error": null,
   "kernel_sha256": "eef3a22e7a4c9853c7e58dd68903f1ba3729a41a4c49de5c99744e0eb0503d90",
   "device": "Apple M5 Pro",
   "math_mode": "MTLMathModeSafe",
-  "submissions": 409,
+  "submissions": 555,
+  "submissions_counted": "batches this test committed itself and waited for; the combine cases that go through Dispatcher::run_combine are submissions too and are not in the count",
   "combine": {
     "gates_checked": 65280,
     "sigmoid_max_ulp_vs_host": 2,
-    "sigmoid_bf16_diffs_vs_host": 3
+    "sigmoid_classes": {"both_normal": {"gates": 49711, "max_ulp": 2}, "host_subnormal_device_nonzero": {"gates": 0, "max_ulp": null}, "both_zero": {"gates": 15566}, "host_subnormal_flushed": {"gates": 3}, "refused": {"gates": 0}},
+    "sigmoid_bf16_diffs_vs_host": 3,
+    "sigmoid_max_ulp_population": {
+      "rule": "the maximum is over the gates whose FP32 sigmoid is a normal number on the host and on the device; a gate where either is zero or subnormal is left out of it",
+      "finite_gates": 65280,
+      "host_normal": 49711,
+      "host_subnormal": 3,
+      "host_zero": 15566,
+      "left_out_by_host_value": 15569,
+      "host_subnormal_on_device": {"gates": 3, "zero": 3, "subnormal": 0, "normal": 0, "illegal": 0}
+    }
+  },
+  "sublayers_vs_host": {
+    "comparisons": 15,
+    "comparisons_attempted": 15,
+    "comparisons_completed": 15,
+    "exp_max_ulp_allowed": 3,
+    "silu_max_ulp": 2,
+    "sigmoid_max_ulp": 1,
+    "sigmoid_rounded_apart": 1,
+    "boundary_gate": "0x3c00",
+    "boundary_gate_rounds_apart": false,
+    "rounds_apart_examples": {"normal": null, "flushed": "0xc2af"},
+    "gate_sublayers": {"fixture_available": true, "normal_gate": "0x3c00", "normal_completed": true, "flushed_gate": "0xc2af", "flushed_completed": true},
+    "reference_anchor": "device_sigmoid",
+    "anchor_policy": "each host reference computes its gated vector and its output from the FP32 sigmoid the device traced for that run; the sigmoid itself is compared with the host's by distance, every stage that does not come out of exp bit for bit",
+    "exp_distance_rule": "SiLU and the sigmoid before their rounding: FP32 ULP distance from the host's value, at most exp_max_ulp_allowed, and no distance where the device's and the host's value are both zero or subnormal, since a device may flush a subnormal to zero",
+    "unanchored": {"what": "the traced BF16 runs that were compared with a host reference, against the gated vector and the output the host's own sigmoid gives; a difference is not a failure", "runs": 15, "runs_differing": 1, "gated_elements_differing": 512, "out_elements_differing": 0},
+    "boundary_gate_sigmoid_f32": {"host": "0x3f007fff", "combine_alone": "0x3f008000", "in_sublayer": "0x3f008000"},
+    "boundary_gate_controlled_element": {"what": "an output element with a shared value of 1.0 and a routed sum of +0.0: the word the sigmoid rounds to, as the device left it and as the unanchored reference has it", "control_held": true, "out": "0x3f00", "unanchored_reference_out": "0x3f00"}
   },
   "qwen4_sublayer": {
     "router_dispatches": 1,
     "sublayer_dispatches": 23,
     "scratch_bytes": 69136,
     "routes": "0 64 150 255 42 129 254 31",
-    "route_sync_single_unwarmed_us": {"router_gpu": 3.312500e+01, "router_commit_to_done": 5.520000e+02, "host_select": 9.167000e+00},
-    "single_unwarmed_gpu_us": {"bf16": 3.269583e+02, "f11_scalar_s256": 1.994667e+03, "f11_dec4w_s0_dec4b_s0": 4.162917e+02}
+    "route_sync_single_unwarmed_us": {"router_gpu": 3.050000e+01, "router_commit_to_done": 1.397500e+02, "host_select": 6.958000e+00},
+    "single_unwarmed_gpu_us": {"bf16": 7.694583e+02, "f11_scalar_s256": 4.690000e+02, "f11_dec4w_s0_dec4b_s0": 4.222083e+02},
+    "timing_samples": {
+      "what": "one untraced submission of each configuration, timed once, after the traced run of the same configuration in this process; not warmed up in a controlled way and not repeated",
+      "f11_variants": "requested",
+      "f11_variants_note": "the dispatcher does not report which kernel a batch ran; weight_layout, exception_binding and the variants are what the plan of the timed run itself resolved the routes to and handed the dispatcher, null when that run did not complete or resolved them otherwise",
+      "configurations": [
+        {"name": "bf16", "single_unwarmed_gpu_us_key": "bf16", "sampled": true, "weight_layout": "bf16_row_major", "exception_binding": "none", "requested_gate_up_variant": null, "requested_down_variant": null, "gpu_us": 7.694583e+02},
+        {"name": "f11_control", "single_unwarmed_gpu_us_key": "f11_scalar_s256", "sampled": true, "weight_layout": "f11_k", "exception_binding": "global_list", "requested_gate_up_variant": "scalar_s256", "requested_down_variant": "scalar_s256", "gpu_us": 4.690000e+02},
+        {"name": "f11_dec4", "single_unwarmed_gpu_us_key": "f11_dec4w_s0_dec4b_s0", "sampled": true, "weight_layout": "f11_k", "exception_binding": "bounded_window", "requested_gate_up_variant": "dec4w_s0", "requested_down_variant": "dec4b_s0", "gpu_us": 4.222083e+02}
+      ]
+    }
   },
   "cases": [
     {"name": "combine_kernel_vs_host", "passed": true},
+    {"name": "sublayer_sigmoid_normal_and_flushed_gates", "passed": true},
     {"name": "sublayer_recomputed_routes", "passed": true},
+    {"name": "sublayer_dispatch_writes", "passed": true},
+    {"name": "sublayer_faults", "passed": true},
+    {"name": "sublayer_sigmoid_boundary_gate", "passed": true},
+    {"name": "combine_flush_sensitive_gates", "passed": true},
     {"name": "sublayer_replayed_routes", "passed": true},
     {"name": "sublayer_parts_and_submissions", "passed": true},
     {"name": "sublayer_physical_reorder", "passed": true},

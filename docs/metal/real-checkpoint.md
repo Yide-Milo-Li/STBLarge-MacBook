@@ -162,14 +162,16 @@ also exercises the probes on synthetic weights without a checkpoint.
 
 ## Report schema
 
-Reports from `test-real`, `test-real-smoke`, `test-real-faults` and
-`test-metal` carry `schema_version`. This section describes version 3.
-Version 3 keeps the field names of version 2, but several of them count
-other things, so do not compare those fields across the two versions; the
-older scopes are under "Changes from schema 2". `check_failure_report.py`
-refuses a report whose `schema_version` is not the integer 3. Every
-committed `docs/metal/phase2.*-m5pro-*.json` report, and the smoke runs at
-`0449cf7`, are version 2.
+Reports from `test-real`, `test-real-smoke`, `test-real-faults`,
+`test-metal`, `stage-scan` and `bench` carry `schema_version`. This section
+describes version 3. Version 3 keeps the field names of version 2, but
+several of them count other things, so do not compare those fields across
+the two versions; the older scopes are under "Changes from schema 2".
+`check_failure_report.py` refuses a report whose `schema_version` is not the
+integer 3. The committed `docs/metal/phase2.*-m5pro-*.json` reports are
+version 3, made at the revision in their `repo_revision`. The version 2
+reports they replaced are in the git history, and the smoke runs at
+`0449cf7` are version 2.
 
 ### Writing a report
 
@@ -330,7 +332,9 @@ own.
 ### Changes from schema 2
 
 Schema 2 changed while it was current, so the form of a version 2 report
-follows from its `repo_revision`. The reports that exist are these:
+follows from its `repo_revision`. The version 2 reports were committed under
+the names below until version 3 reports replaced them; the git history keeps
+them at these revisions:
 
 | Report | Revision | Form |
 |---|---|---|
