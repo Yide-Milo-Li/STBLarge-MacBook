@@ -684,6 +684,19 @@ void expect_resolved(const std::string &tag, const SublayerRun &run, WeightLayou
     }
 }
 
+// Whether the plan of a sound run put every route on slots of `layout` bound as `binding`.
+bool resolved_on(const SublayerRun &run, WeightLayout layout, ExceptionBindingMode binding) {
+    const ResolvedRouted &r = run.resolved;
+    if (!run.ok || !r.recorded || r.top_k == 0 || r.top_k != run.routes.top_k) return false;
+    for (uint32_t t = 0; t < r.top_k; ++t) {
+        const ResolvedRouted::Rank &k = r.rank[t];
+        if (k.gate_up_layout != layout || k.down_layout != layout || k.gate_up_mode != binding || k.down_mode != binding) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Two runs of one request that differ in what they trace: the same routes selected and used,
 // resolved to the same slots, in as many dispatches.
 void expect_same_routing(const std::string &tag, const std::string &what, const SublayerRun &a, const SublayerRun &b,
@@ -727,6 +740,29 @@ SigmoidVerdict judge_sigmoid(float device, float host, uint32_t &ulp) {
     return SigmoidVerdict::kWithinBound;
 }
 
+// What a device's sigmoid is where the host's is an FP32 subnormal, as the report counts it:
+// flushed to +0.0, kept as a subnormal, a normal number within the bound, or a value
+// judge_sigmoid refuses (negative, -0.0, nonfinite, above 1, or too far).
+enum class FlushClass { kZero, kSubnormal, kNormal, kIllegal };
+
+FlushClass flush_class(float device, float host) {
+    uint32_t ulp = 0;
+    const SigmoidVerdict v = judge_sigmoid(device, host, ulp);
+    if (v == SigmoidVerdict::kFlushed) return FlushClass::kZero;
+    if (v == SigmoidVerdict::kWrong) return FlushClass::kIllegal;
+    return (f32_bits(device) & 0x7f800000u) != 0u ? FlushClass::kNormal : FlushClass::kSubnormal;
+}
+
+const char *flush_class_name(FlushClass c) {
+    switch (c) {
+        case FlushClass::kZero: return "zero";
+        case FlushClass::kSubnormal: return "subnormal";
+        case FlushClass::kNormal: return "normal";
+        case FlushClass::kIllegal: return "illegal";
+    }
+    return "illegal";
+}
+
 std::string sigmoid_text(uint16_t gate, float device, float host) {
     char buf[96];
     snprintf(buf, sizeof buf, "gate 0x%04x: device sigmoid 0x%08x, host 0x%08x", gate, f32_bits(device), f32_bits(host));
@@ -746,8 +782,10 @@ uint32_t steps_to_bf16_boundary(float sig) {
 // subnormal to zero (`expect_flushed`) or by a few ULP of exp at a rounding boundary. The gated
 // vector and the output follow the device's word: the reference anchored at the run's own
 // sigmoid matches the run, and the unanchored one differs from it, at the gated vector, exactly
-// when the sigmoid rounds apart.
-void expect_boundary_gate_sublayer(const Dispatcher &disp,
+// when the sigmoid rounds apart. True when every comparison was made: the run was a sound one,
+// with the sigmoid of the expected class, and matched its anchored reference.
+void tally_unanchored(const fixtures::SublayerImage &run);
+bool expect_boundary_gate_sublayer(const Dispatcher &disp,
                                    const std::string &tag,
                                    const MoeSublayerShape &shape,
                                    const std::vector<uint16_t> &router,
@@ -763,20 +801,20 @@ void expect_boundary_gate_sublayer(const Dispatcher &disp,
     ComputeError err;
     if (!load_layer(disp, shape, router, shared, layer, err)) {
         fail(tag.c_str(), err.format());
-        return;
+        return false;
     }
     RunSpec spec;
     spec.slots = &slots;
     spec.trace_flags = kMoeTraceF32 | kMoeTraceTerms | kMoeTraceGated;
     const SublayerRun run = run_sublayer(disp, tag + "_bf16", shape, layer, spec, x);
-    if (!run.ok) return;  // run_sublayer has said why
+    if (!run.ok) return false;  // run_sublayer has said why
     const float dev_sig = fixtures::traced_sig_f32(run);
     fixtures::SublayerReference anchored, unanchored;
     if (!fixtures::moe_sublayer_ref(shape, router, shared, experts, x.data(), nullptr, anchored, &dev_sig) ||
         !fixtures::moe_sublayer_ref(shape, router, shared, experts, x.data(), nullptr, unanchored) ||
         anchored.gate_bf16 != gate) {
         fail(tag.c_str(), "the reference failed, or the fixture's gate row does not give the gate");
-        return;
+        return false;
     }
     uint32_t ulp = 0;
     const SigmoidVerdict verdict = judge_sigmoid(dev_sig, anchored.sig_f32, ulp);
@@ -787,12 +825,14 @@ void expect_boundary_gate_sublayer(const Dispatcher &disp,
                               : ", which the combine kernel on its own kept within the exp bound"));
     // A sigmoid of another class is the difference: the comparisons below would measure the
     // run against references built on it, and a wrong subnormal is no distance from the host's.
-    if (verdict != want_verdict) return;
+    if (verdict != want_verdict) return false;
     const bool apart = f32_to_bf16_rne(dev_sig) != f32_to_bf16_rne(anchored.sig_f32);
     CHECK(apart == expect_apart, tag.c_str(),
           "the sublayer's sigmoid of this gate does not round as the combine kernel's did on its own");
     const uint32_t apart_before = g_sig_rounded_apart;
-    if (!expect_host(tag, run, anchored)) return;
+    if (!expect_host(tag, run, anchored)) return false;
+    // Counted against the unanchored reference like every run whose anchored comparison passed.
+    tally_unanchored(run);
     CHECK(g_sig_rounded_apart - apart_before == (apart ? 1u : 0u), tag.c_str(),
           "the comparison did not report how the sigmoid rounds");
     fixtures::ExpStageDistance dist;
@@ -800,6 +840,7 @@ void expect_boundary_gate_sublayer(const Dispatcher &disp,
     const bool differs = fixtures::first_image_difference(expected_image(run, unanchored), run, {}, {}, where, &dist);
     CHECK(differs == apart && (!differs || where.rfind("gated_bf16", 0) == 0), tag.c_str(),
           "against the unanchored reference: " + (differs ? where : std::string("no difference")));
+    return true;
 }
 
 std::vector<uint32_t> identity_order(size_t n) {
@@ -1046,7 +1087,9 @@ SigmoidPopulation host_sigmoid_population() {
 }
 
 // The combine kernel on its own for each of up to 256 gates, one dispatch a gate in one
-// submission: the FP32 sigmoid of each gate before its rounding.
+// submission: the FP32 sigmoid of each gate before its rounding. The submission ran one dispatch
+// a gate, and each gated word, with a shared value of 1.0, is the sigmoid's own BF16 word;
+// otherwise the measurement is refused with field "standalone".
 bool standalone_sigmoids(const Dispatcher &disp, const std::vector<uint16_t> &gates, std::vector<float> &sig, ComputeError &err) {
     const size_t n = gates.size();
     sig.assign(n, 0.0f);
@@ -1081,6 +1124,23 @@ bool standalone_sigmoids(const Dispatcher &disp, const std::vector<uint16_t> &ga
     if (!disp.commit(batch, err) || !disp.wait(batch, timing, err)) return false;
     ++g_submissions;
     memcpy(sig.data(), sig_buf.contents(), n * 4);
+    const auto refuse = [&](const std::string &msg) {
+        err.field = "standalone";
+        err.message = msg;
+        return false;
+    };
+    if (timing.dispatches != n || batch.dispatches() != n) {
+        return refuse(std::to_string(timing.dispatches) + " dispatches ran for " + std::to_string(n) + " gates");
+    }
+    const auto *gated = static_cast<const uint16_t *>(gated_buf.contents());
+    for (size_t i = 0; i < n; ++i) {
+        if (gated[i] != f32_to_bf16_rne(sig[i])) {
+            char msg[96];
+            snprintf(msg, sizeof msg, "gate 0x%04x: gated 0x%04x, its sigmoid 0x%08x rounds to 0x%04x", gates[i], gated[i],
+                     f32_bits(sig[i]), f32_to_bf16_rne(sig[i]));
+            return refuse(msg);
+        }
+    }
     return true;
 }
 
@@ -1165,18 +1225,28 @@ int main(int argc, char **argv) {
 
     // 1. The combine kernel against the host reference: the hand-computed cases, dense vectors
     // under every set of outputs, and the sigmoid of every finite BF16 gate.
-    uint32_t sigmoid_max_ulp = 0;  // over sigmoid_measured gates
     uint32_t sigmoid_gates = 0;
     // Of the gates: those whose FP32 sigmoid was compared with the host's by distance, and those
     // where the host's sigmoid is an FP32 subnormal and the device gave +0.0 (judge_sigmoid).
     uint32_t sigmoid_measured = 0;
     uint32_t sigmoid_flushed = 0;
     uint32_t sigmoid_bf16_diffs = 0;
-    // The first gate whose sigmoid this device rounds to another BF16 word than the host, and
-    // the first of each cause: a normal sigmoid a few ULP across a rounding boundary, and a
-    // subnormal one flushed to zero. A device may have either, both or none.
+    // The gates judge_sigmoid takes, by class: both FP32 sigmoids normal, a host subnormal the
+    // device kept nonzero, and both exactly zero; each with the largest distance in it. The
+    // report's maximum is the first class's alone, as its rule says.
+    struct SigmoidClass {
+        uint32_t gates = 0;
+        uint32_t max_ulp = 0;
+    };
+    SigmoidClass sig_both_normal, sig_host_subnormal_kept, sig_both_zero;
+    // What the sweep gave where the host's sigmoid is an FP32 subnormal: the flush measurement
+    // of section 2c classifies the same gates again and must agree.
+    std::vector<std::pair<uint16_t, float>> sweep_host_subnormal;
+    // The first gate whose sigmoid this device rounds to another BF16 word than the host, for
+    // each cause apart: a normal sigmoid within the bound across a rounding boundary, and a
+    // subnormal flushed to +0.0. A sigmoid judge_sigmoid refuses is an example of neither. A
+    // device may have either, both or none.
     const uint32_t kNoGate = 0x10000u;
-    uint32_t rounds_apart_gate = kNoGate;
     uint32_t normal_rounds_apart_gate = kNoGate;
     uint32_t flushed_rounds_apart_gate = kNoGate;
     {
@@ -1380,11 +1450,18 @@ int main(int argc, char **argv) {
                 const float dev = sig_dev[b];
                 uint32_t ulp = 0;
                 const SigmoidVerdict verdict = judge_sigmoid(dev, ref_sig, ulp);
+                const bool host_normal = (f32_bits(ref_sig) & 0x7f800000u) != 0u;
+                const bool host_subnormal = !host_normal && f32_bits(ref_sig) != 0u;
+                if (host_subnormal) sweep_host_subnormal.push_back({s, dev});
                 switch (verdict) {
-                    case SigmoidVerdict::kWithinBound:
+                    case SigmoidVerdict::kWithinBound: {
                         ++sigmoid_measured;
-                        sigmoid_max_ulp = std::max(sigmoid_max_ulp, ulp);
+                        // judge_sigmoid takes a normal device value for a normal host one only.
+                        SigmoidClass &c = host_normal ? sig_both_normal : host_subnormal ? sig_host_subnormal_kept : sig_both_zero;
+                        ++c.gates;
+                        c.max_ulp = std::max(c.max_ulp, ulp);
                         break;
+                    }
                     case SigmoidVerdict::kFlushed:
                         ++sigmoid_flushed;
                         break;
@@ -1394,10 +1471,12 @@ int main(int argc, char **argv) {
                 }
                 if (f32_to_bf16_rne(dev) != f32_to_bf16_rne(ref_sig)) {
                     ++sigmoid_bf16_diffs;
-                    if (rounds_apart_gate == kNoGate) rounds_apart_gate = b;
-                    uint32_t &example =
-                        verdict == SigmoidVerdict::kFlushed ? flushed_rounds_apart_gate : normal_rounds_apart_gate;
-                    if (verdict != SigmoidVerdict::kWrong && example == kNoGate) example = b;
+                    if (verdict == SigmoidVerdict::kFlushed && flushed_rounds_apart_gate == kNoGate) {
+                        flushed_rounds_apart_gate = b;
+                    }
+                    if (verdict == SigmoidVerdict::kWithinBound && host_normal && normal_rounds_apart_gate == kNoGate) {
+                        normal_rounds_apart_gate = b;
+                    }
                 }
                 // Whatever the device's sigmoid is, the gated vector follows from its rounded
                 // word: also where that word is not the host's.
@@ -1510,20 +1589,32 @@ int main(int argc, char **argv) {
     // exp, or, on a device that has none, the first gate that sits at a rounding boundary on the
     // host, where both references then match the run. The flushed kind, when the device has
     // one: a subnormal sigmoid it gives as zero. Neither stands in for the other.
+    // What the case ran, for the report: whether the fixture was there, the gates it chose, and
+    // which of their sublayers went through every comparison.
+    const bool gate_sublayers_fixture = small_ready;
+    uint32_t gate_sublayer_normal = kNoGate, gate_sublayer_flushed = kNoGate;
+    bool gate_sublayer_normal_done = false, gate_sublayer_flushed_done = false;
     {
         const int before = g_failures;
+        const char *tag = "sigmoid_normal_and_flushed_gates";
         const fixtures::BoundaryGate near = fixtures::find_boundary_gate(kExpMaxUlp);
         CHECK(near.found, "sigmoid_normal_gate", "no gate has a sigmoid within the exp bound of a rounding boundary");
         const bool normal_apart = normal_rounds_apart_gate != kNoGate;
-        const uint32_t normal_gate = normal_apart ? normal_rounds_apart_gate : (near.found ? near.gate : kNoGate);
-        if (small_ready && normal_gate != kNoGate) {
-            expect_boundary_gate_sublayer(disp, "sigmoid_normal_gate", small, routers[0], shareds[0], set.weights,
-                                          set.bf16.slots, x_small, static_cast<uint16_t>(normal_gate), normal_apart, false);
+        gate_sublayer_normal = normal_apart ? normal_rounds_apart_gate : (near.found ? near.gate : kNoGate);
+        gate_sublayer_flushed = flushed_rounds_apart_gate;
+        // Without the fixture nothing runs: the case says so instead of passing on nothing.
+        if (!small_ready) fail(tag, "the small fixture is not available: the gate sublayers did not run");
+        if (small_ready && gate_sublayer_normal != kNoGate) {
+            gate_sublayer_normal_done = expect_boundary_gate_sublayer(
+                disp, "sigmoid_normal_gate", small, routers[0], shareds[0], set.weights, set.bf16.slots, x_small,
+                static_cast<uint16_t>(gate_sublayer_normal), normal_apart, false);
+            CHECK(gate_sublayer_normal_done, tag, "the normal gate's sublayer did not complete its comparisons");
         }
-        if (small_ready && flushed_rounds_apart_gate != kNoGate) {
-            expect_boundary_gate_sublayer(disp, "sigmoid_flushed_gate", small, routers[0], shareds[0], set.weights,
-                                          set.bf16.slots, x_small, static_cast<uint16_t>(flushed_rounds_apart_gate), true,
-                                          true);
+        if (small_ready && gate_sublayer_flushed != kNoGate) {
+            gate_sublayer_flushed_done = expect_boundary_gate_sublayer(
+                disp, "sigmoid_flushed_gate", small, routers[0], shareds[0], set.weights, set.bf16.slots, x_small,
+                static_cast<uint16_t>(gate_sublayer_flushed), true, true);
+            CHECK(gate_sublayer_flushed_done, tag, "the flushed gate's sublayer did not complete its comparisons");
         }
         reports.push_back({"sublayer_sigmoid_normal_and_flushed_gates", g_failures == before});
     }
@@ -1679,10 +1770,13 @@ int main(int argc, char **argv) {
     // of exp at a rounding boundary, or a subnormal sigmoid the device flushes to zero. The
     // gated vector and the output follow the device's word, so the reference anchored at the
     // device's sigmoid matches the run and the unanchored one differs from it at the gated
-    // vector. The gate is the first one the sweep above found. On a device that rounds every
-    // sigmoid as the host does, it is the first gate near a boundary on the host, and both
+    // vector. The gate is the first one the sweep above found to round apart with a normal
+    // sigmoid within the bound (a flushed one is reported apart). On a device that rounds every
+    // normal sigmoid as the host does, it is the first gate near a boundary on the host, and both
     // references match.
     bool boundary_gate_rounds_apart = false;
+    // Whether the BF16 run and its references were there to tell how the sigmoid rounds.
+    bool boundary_rounds_measured = false;
     uint16_t boundary_gate = 0;
     // The FP32 sigmoid of that gate for the report: the host's, the combine kernel's on its own
     // and the sublayer's. The last two are there once they were measured.
@@ -1690,13 +1784,16 @@ int main(int argc, char **argv) {
     bool boundary_alone_measured = false, boundary_composed_measured = false;
     // The output element that shows the gate's rounding in the final result.
     bool controlled_ran = false;
+    // Whether the element was under control: a shared value of 1.0 and a routed sum of +0.0.
+    bool controlled_held = false;
     uint16_t controlled_out = 0, controlled_out_unanchored = 0;
     {
         const int before = g_failures;
         const char *tag = "sigmoid_boundary_gate";
         const fixtures::BoundaryGate near = fixtures::find_boundary_gate(kExpMaxUlp);
         CHECK(near.found, tag, "no gate has a sigmoid within the exp bound of a rounding boundary");
-        boundary_gate = rounds_apart_gate != kNoGate ? static_cast<uint16_t>(rounds_apart_gate) : near.gate;
+        boundary_gate =
+            normal_rounds_apart_gate != kNoGate ? static_cast<uint16_t>(normal_rounds_apart_gate) : near.gate;
         // The host's sigmoid of the gate by the formula itself, not through the reference.
         const float host_sig = 1.0f / (1.0f + std::exp(-bf16_to_f32(boundary_gate)));
         boundary_sig_host = f32_bits(host_sig);
@@ -1736,7 +1833,8 @@ int main(int argc, char **argv) {
                 CHECK(boundary_alone_measured && boundary_sig_composed == boundary_sig_alone, tag,
                       std::string("the FP32 sigmoid of the gate is ") + sig_msg);
                 boundary_gate_rounds_apart = f32_to_bf16_rne(dev_sig) != f32_to_bf16_rne(anchored.sig_f32);
-                CHECK(boundary_gate_rounds_apart == (rounds_apart_gate != kNoGate), tag,
+                boundary_rounds_measured = true;
+                CHECK(boundary_gate_rounds_apart == (normal_rounds_apart_gate != kNoGate), tag,
                       "the sublayer's sigmoid of this gate does not round as the combine kernel's did on its own");
                 const uint32_t apart_before = g_sig_rounded_apart;
                 // What follows builds on a run that matched its anchored reference.
@@ -1823,8 +1921,9 @@ int main(int argc, char **argv) {
                          "0x%04x, the host's to 0x%04x",
                          word_at(ctl.layout.shared_down_bf16), word_at(ctl.layout.routed_sum_bf16), got_gated, got_out,
                          want_anchored, want_unanchored);
-                CHECK(word_at(ctl.layout.shared_down_bf16) == 0x3f80u && word_at(ctl.layout.routed_sum_bf16) == 0x0000u,
-                      ctl_tag.c_str(), std::string("the element is not under control: ") + msg);
+                controlled_held =
+                    word_at(ctl.layout.shared_down_bf16) == 0x3f80u && word_at(ctl.layout.routed_sum_bf16) == 0x0000u;
+                CHECK(controlled_held, ctl_tag.c_str(), std::string("the element is not under control: ") + msg);
                 CHECK(!boundary_composed_measured || f32_bits(dev_sig) == boundary_sig_composed, ctl_tag.c_str(),
                       "the sigmoid of the gate changed between two sublayers");
                 if (expect_host(ctl_tag, ctl, anchored)) tally_unanchored(ctl);
@@ -1852,7 +1951,9 @@ int main(int argc, char **argv) {
     // of the comparisons with the host counts that as no distance. What this device does with
     // each is measured for the report.
     bool flush_measured = false;
-    uint32_t flush_gates = 0, flush_zero = 0, flush_subnormal = 0, flush_normal = 0;
+    // By flush_class: +0.0, a positive subnormal or a normal number within the bound, and a value
+    // judge_sigmoid refuses, which is in none of the other three.
+    uint32_t flush_gates = 0, flush_zero = 0, flush_subnormal = 0, flush_normal = 0, flush_illegal = 0;
     {
         const int before = g_failures;
         const char *tag = "sigmoid_flush_gates";
@@ -1874,14 +1975,29 @@ int main(int argc, char **argv) {
         flush_measured = !gates.empty() && gates.size() <= 256 && standalone_sigmoids(disp, gates, device, err);
         CHECK(flush_measured, tag, err.format());
         for (size_t i = 0; flush_measured && i < gates.size(); ++i) {
-            const uint32_t bits = f32_bits(device[i]);
-            if ((bits & 0x7f800000u) != 0u) ++flush_normal;
-            else if ((bits & 0x7fffffffu) != 0u) ++flush_subnormal;
-            else ++flush_zero;
-            char msg[128];
-            snprintf(msg, sizeof msg, "gate 0x%04x: device 0x%08x, host 0x%08x", gates[i], bits, f32_bits(host[i]));
-            CHECK(ulp_diff_f32_flushed(device[i], host[i]) <= kExpMaxUlp, tag,
-                  std::string("further from the host's subnormal sigmoid than the exp bound: ") + msg);
+            // judge_sigmoid's rule, not the distance alone: a -0.0 or a negative subnormal is no
+            // distance from a host subnormal by ulp_diff_f32_flushed, and no sigmoid either.
+            const FlushClass cls = flush_class(device[i], host[i]);
+            switch (cls) {
+                case FlushClass::kZero: ++flush_zero; break;
+                case FlushClass::kSubnormal: ++flush_subnormal; break;
+                case FlushClass::kNormal: ++flush_normal; break;
+                case FlushClass::kIllegal: ++flush_illegal; break;
+            }
+            char msg[160];
+            snprintf(msg, sizeof msg, "gate 0x%04x: device 0x%08x, host 0x%08x", gates[i], f32_bits(device[i]),
+                     f32_bits(host[i]));
+            CHECK(cls != FlushClass::kIllegal, tag,
+                  std::string("not a sigmoid within the exp bound of the host's subnormal, nor +0.0 in its place: ") + msg);
+            // The sweep of section 1 measured the same gate in another submission: it must fall
+            // in the same class there.
+            const auto in_sweep = std::find_if(sweep_host_subnormal.begin(), sweep_host_subnormal.end(),
+                                               [&](const std::pair<uint16_t, float> &g) { return g.first == gates[i]; });
+            CHECK(in_sweep != sweep_host_subnormal.end() && flush_class(in_sweep->second, host[i]) == cls, tag,
+                  std::string(msg) + " is " + flush_class_name(cls) + " here and " +
+                      (in_sweep == sweep_host_subnormal.end() ? std::string("not in the sweep")
+                                                              : flush_class_name(flush_class(in_sweep->second, host[i]))) +
+                      " in the sweep");
         }
         reports.push_back({"combine_flush_sensitive_gates", g_failures == before});
     }
@@ -2599,25 +2715,31 @@ int main(int argc, char **argv) {
     // 8. The Qwen4 shape: 256 experts of 2048 x 512, sixteen of them loaded. One router
     // dispatch, 23 for the rest, 69,136 bytes of scratch, and the time of one untraced
     // submission of each configuration, taken after the traced run of the same configuration.
+    // Of the first scenario's untraced BF16 run, when it completed: its dispatches, scratch,
+    // routes and the times of its router and route selection.
+    bool qwen4_bf16_sampled = false;
     uint32_t qwen4_router_dispatches = 0, qwen4_dispatches = 0;
     uint64_t qwen4_scratch = 0;
     double router_gpu_us = 0.0, router_wall_us = 0.0, select_us = 0.0;
-    double qwen4_bf16_us = 0.0, qwen4_control_us = 0.0, qwen4_dec4_us = 0.0;
     std::string qwen4_routes;
-    // The three timed configurations as the report describes them: the kernels as they were
-    // requested, the slots as the planner resolved the routes to them.
+    // The three timed configurations as the report describes them, each from its own untraced
+    // run of the first scenario: the slots and the kernels the plan of that very run resolved
+    // the routes to, and its time. A configuration whose run did not complete has no sample.
     struct TimedConfig {
         const char *name;
         const char *legacy_key;  // in single_unwarmed_gpu_us
         WeightLayout layout;
         ExceptionBindingMode binding;
-        bool resolved = false;  // every rank was planned on `layout` slots bound as `binding`
-        std::string gate_up_variant, down_variant;  // empty for BF16 slots, which take no variant
+        bool sampled = false;   // the run completed, and gpu_us is its time
+        double gpu_us = 0.0;
+        bool resolved = false;  // the run's plan put every rank on `layout` slots bound as `binding`
+        std::string gate_up_variant, down_variant;  // as the run's plan handed them on; empty for BF16
     };
     TimedConfig timed[3] = {
-        {"bf16", "bf16", WeightLayout::kBf16RowMajor, ExceptionBindingMode::kNone, false, "", ""},
-        {"f11_control", "f11_scalar_s256", WeightLayout::kF11K, ExceptionBindingMode::kGlobalList, false, "", ""},
-        {"f11_dec4", "f11_dec4w_s0_dec4b_s0", WeightLayout::kF11K, ExceptionBindingMode::kBoundedWindow, false, "", ""},
+        {"bf16", "bf16", WeightLayout::kBf16RowMajor, ExceptionBindingMode::kNone, false, 0.0, false, "", ""},
+        {"f11_control", "f11_scalar_s256", WeightLayout::kF11K, ExceptionBindingMode::kGlobalList, false, 0.0, false, "", ""},
+        {"f11_dec4", "f11_dec4w_s0_dec4b_s0", WeightLayout::kF11K, ExceptionBindingMode::kBoundedWindow, false, 0.0,
+         false, "", ""},
     };
     {
         const int before = g_failures;
@@ -2672,10 +2794,9 @@ int main(int argc, char **argv) {
             // The slots each configuration's routes resolve to: BF16, F11 on the whole list,
             // F11 on a window per block.
             const RunSpec *timed_specs[3] = {&spec, &control, &dec4};
-            bool resolved[3];
             for (int c = 0; c < 3; ++c) {
-                resolved[c] = expect_ranks_on(name + "_" + timed[c].name, disp, shape, layer.shared, *timed_specs[c]->slots,
-                                              bf16.routes, timed[c].layout, timed[c].binding);
+                expect_ranks_on(name + "_" + timed[c].name, disp, shape, layer.shared, *timed_specs[c]->slots, bf16.routes,
+                                timed[c].layout, timed[c].binding);
             }
 
             // Without trace, for the scratch a real caller needs and for the times.
@@ -2689,28 +2810,50 @@ int main(int argc, char **argv) {
             CHECK(plain_bf16.layout.total_bytes == 69136ull, name.c_str(), "Qwen4 scratch without trace is not 69,136 bytes");
             CHECK(plain_bf16.sublayer_dispatches == 23 && plain_bf16.router_timing.dispatches == 1, name.c_str(),
                   "Qwen4 sublayer is not 1 + 23 dispatches");
-            if (si == 0 && plain_bf16.ok && plain_control.ok && plain_dec4.ok) {
+            if (si == 0 && plain_bf16.ok) {
+                qwen4_bf16_sampled = true;
                 qwen4_router_dispatches = plain_bf16.router_timing.dispatches;
                 qwen4_dispatches = plain_bf16.sublayer_dispatches;
                 qwen4_scratch = plain_bf16.layout.total_bytes;
                 router_gpu_us = plain_bf16.router_timing.gpu_seconds * 1e6;
                 router_wall_us = plain_bf16.router_timing.wall_seconds * 1e6;
                 select_us = plain_bf16.select_seconds * 1e6;
-                qwen4_bf16_us = plain_bf16.sublayer_timing.gpu_seconds * 1e6;
-                qwen4_control_us = plain_control.sublayer_timing.gpu_seconds * 1e6;
-                qwen4_dec4_us = plain_dec4.sublayer_timing.gpu_seconds * 1e6;
                 qwen4_routes = ids_text(plain_bf16.routes.expert_ids, 8);
+            }
+            if (si == 0) {
+                // Each timed run as its own plan resolved it, required to be what was asked for.
+                const SublayerRun *plain[3] = {&plain_bf16, &plain_control, &plain_dec4};
                 for (int c = 0; c < 3; ++c) {
-                    timed[c].resolved = resolved[c];
-                    if (timed[c].layout != WeightLayout::kF11K) continue;
-                    timed[c].gate_up_variant = f11_gemv_variant_name(timed_specs[c]->gate_up_variant);
-                    timed[c].down_variant = f11_gemv_variant_name(timed_specs[c]->down_variant);
+                    TimedConfig &t = timed[c];
+                    const SublayerRun &run = *plain[c];
+                    if (!run.ok) continue;
+                    t.sampled = true;
+                    t.gpu_us = run.sublayer_timing.gpu_seconds * 1e6;
+                    t.resolved = resolved_on(run, t.layout, t.binding);
+                    CHECK(t.resolved, (name + "_" + t.name + "_plain").c_str(),
+                          std::string("the timed run's routes did not all resolve to ") + weight_layout_name(t.layout) +
+                              " slots bound as " + exception_binding_mode_name(t.binding));
+                    if (t.layout != WeightLayout::kF11K) continue;
+                    const bool as_asked = run.resolved.recorded &&
+                                          same_variant(run.resolved.gate_up_variant, timed_specs[c]->gate_up_variant) &&
+                                          same_variant(run.resolved.down_variant, timed_specs[c]->down_variant);
+                    CHECK(as_asked, (name + "_" + t.name + "_plain").c_str(),
+                          "the timed run's plan handed the dispatcher other kernels than the configuration's");
+                    if (as_asked) {
+                        t.gate_up_variant = f11_gemv_variant_name(run.resolved.gate_up_variant);
+                        t.down_variant = f11_gemv_variant_name(run.resolved.down_variant);
+                    }
                 }
             }
         }
         reports.push_back({"sublayer_qwen4_shape", g_failures == before});
     }
 
+    // The unanchored tally is over the runs whose anchored comparison found no difference, and
+    // over every one of them: the two counts are of the same runs.
+    CHECK(g_unanchored.runs == g_host_comparisons, "unanchored_tally",
+          std::to_string(g_unanchored.runs) + " runs were tallied against the unanchored reference, " +
+              std::to_string(g_host_comparisons) + " matched their anchored one");
     const bool all_passed = (g_failures == 0);
     // What the sweep's maximum sigmoid distance is a maximum over.
     const SigmoidPopulation sigmoid_host = host_sigmoid_population();
@@ -2743,7 +2886,18 @@ int main(int argc, char **argv) {
        << ",\n";
     js << "  \"combine\": {\n";
     js << "    \"gates_checked\": " << sigmoid_gates << ",\n";
-    js << "    \"sigmoid_max_ulp_vs_host\": " << sigmoid_max_ulp << ",\n";
+    // Over the gates where both sigmoids are normal, as sigmoid_max_ulp_population.rule says.
+    js << "    \"sigmoid_max_ulp_vs_host\": " << json_count(sig_both_normal.gates != 0, sig_both_normal.max_ulp) << ",\n";
+    // Every gate in one class, by judge_sigmoid: within the bound with both sigmoids normal, with
+    // a host subnormal the device kept nonzero, with both zero; a host subnormal flushed to +0.0;
+    // and refused. Each distance is over its own class, null when the class is empty.
+    js << "    \"sigmoid_classes\": {\"both_normal\": {\"gates\": " << sig_both_normal.gates
+       << ", \"max_ulp\": " << json_count(sig_both_normal.gates != 0, sig_both_normal.max_ulp)
+       << "}, \"host_subnormal_device_nonzero\": {\"gates\": " << sig_host_subnormal_kept.gates
+       << ", \"max_ulp\": " << json_count(sig_host_subnormal_kept.gates != 0, sig_host_subnormal_kept.max_ulp)
+       << "}, \"both_zero\": {\"gates\": " << sig_both_zero.gates << "}, \"host_subnormal_flushed\": {\"gates\": "
+       << sigmoid_flushed << "}, \"refused\": {\"gates\": " << (sigmoid_gates - sigmoid_measured - sigmoid_flushed)
+       << "}},\n";
     js << "    \"sigmoid_bf16_diffs_vs_host\": " << sigmoid_bf16_diffs << ",\n";
     js << "    \"sigmoid_max_ulp_population\": {\n";
     js << "      \"rule\": "
@@ -2755,22 +2909,48 @@ int main(int argc, char **argv) {
     js << "      \"host_subnormal\": " << sigmoid_host.subnormal << ",\n";
     js << "      \"host_zero\": " << sigmoid_host.zero << ",\n";
     js << "      \"left_out_by_host_value\": " << (sigmoid_host.subnormal + sigmoid_host.zero) << ",\n";
-    // What the device gives where the host's sigmoid is subnormal: null when not measured.
+    // What the device gives where the host's sigmoid is subnormal, by judge_sigmoid: +0.0, a
+    // positive subnormal or a normal number within the bound, or refused. Null when not measured.
     js << "      \"host_subnormal_on_device\": {\"gates\": " << flush_gates << ", \"zero\": "
        << json_count(flush_measured, flush_zero) << ", \"subnormal\": " << json_count(flush_measured, flush_subnormal)
-       << ", \"normal\": " << json_count(flush_measured, flush_normal) << "}\n";
+       << ", \"normal\": " << json_count(flush_measured, flush_normal)
+       << ", \"illegal\": " << json_count(flush_measured, flush_illegal) << "}\n";
     js << "    }\n";
     js << "  },\n";
     js << "  \"sublayers_vs_host\": {\n";
+    // Comparisons with the host: those asked for, those that ran on a sound, fully traced run,
+    // and of these the ones that found no difference. The distances and the rounding count are
+    // over the last alone, null when there is none.
+    const bool host_matched_any = g_host_comparisons != 0;
     js << "    \"comparisons\": " << g_host_comparisons << ",\n";
+    js << "    \"comparisons_attempted\": " << g_host_counts.attempted << ",\n";
+    js << "    \"comparisons_completed\": " << g_host_counts.completed << ",\n";
     js << "    \"exp_max_ulp_allowed\": " << kExpMaxUlp << ",\n";
-    js << "    \"silu_max_ulp\": " << g_silu_max_ulp_vs_host << ",\n";
-    js << "    \"sigmoid_max_ulp\": " << g_sig_max_ulp_vs_host << ",\n";
-    js << "    \"sigmoid_rounded_apart\": " << g_sig_rounded_apart << ",\n";
-    char boundary_gate_hex[8];
-    snprintf(boundary_gate_hex, sizeof boundary_gate_hex, "0x%04x", boundary_gate);
-    js << "    \"boundary_gate\": " << json_escape(boundary_gate_hex) << ",\n";
-    js << "    \"boundary_gate_rounds_apart\": " << (boundary_gate_rounds_apart ? "true" : "false") << ",\n";
+    js << "    \"silu_max_ulp\": " << json_count(host_matched_any, g_silu_max_ulp_vs_host) << ",\n";
+    js << "    \"sigmoid_max_ulp\": " << json_count(host_matched_any, g_sig_max_ulp_vs_host) << ",\n";
+    js << "    \"sigmoid_rounded_apart\": " << json_count(host_matched_any, g_sig_rounded_apart) << ",\n";
+    const auto gate_or_null = [](uint32_t gate) {
+        char buf[8];
+        snprintf(buf, sizeof buf, "0x%04x", gate);
+        return gate == kNoGate ? std::string("null") : json_escape(buf);
+    };
+    js << "    \"boundary_gate\": " << gate_or_null(boundary_gate) << ",\n";
+    js << "    \"boundary_gate_rounds_apart\": "
+       << (boundary_rounds_measured ? (boundary_gate_rounds_apart ? "true" : "false") : "null") << ",\n";
+    // The first gate whose sigmoid rounds apart from the host's, by cause, from the sweep: a
+    // normal sigmoid within the bound across a boundary, and a host subnormal flushed to +0.0.
+    js << "    \"rounds_apart_examples\": {\"normal\": " << gate_or_null(normal_rounds_apart_gate)
+       << ", \"flushed\": " << gate_or_null(flushed_rounds_apart_gate) << "},\n";
+    // The sublayers on those gates (section 1b): whether the fixture was there, and for each
+    // gate chosen whether its sublayer went through every comparison; null for no gate.
+    const auto done_or_null = [](uint32_t gate, bool done) {
+        return gate == kNoGate ? std::string("null") : std::string(done ? "true" : "false");
+    };
+    js << "    \"gate_sublayers\": {\"fixture_available\": " << (gate_sublayers_fixture ? "true" : "false")
+       << ", \"normal_gate\": " << gate_or_null(gate_sublayer_normal)
+       << ", \"normal_completed\": " << done_or_null(gate_sublayer_normal, gate_sublayer_normal_done)
+       << ", \"flushed_gate\": " << gate_or_null(gate_sublayer_flushed)
+       << ", \"flushed_completed\": " << done_or_null(gate_sublayer_flushed, gate_sublayer_flushed_done) << "},\n";
     // How to read the figures above: what the references were computed from, how the exp
     // stages were measured, and what the references would have differed in without the anchor.
     js << "    \"reference_anchor\": \"device_sigmoid\",\n";
@@ -2798,22 +2978,29 @@ int main(int argc, char **argv) {
     js << "    \"boundary_gate_sigmoid_f32\": {\"host\": " << hex_or_null(true, boundary_sig_host, 8)
        << ", \"combine_alone\": " << hex_or_null(boundary_alone_measured, boundary_sig_alone, 8) << ", \"in_sublayer\": "
        << hex_or_null(boundary_composed_measured, boundary_sig_composed, 8) << "},\n";
+    // The element is what "what" says only when the run left it under control: control_held
+    // says whether it did, and the two words are null otherwise.
+    const bool controlled_valid = controlled_ran && controlled_held;
     js << "    \"boundary_gate_controlled_element\": {\"what\": "
        << json_escape("an output element with a shared value of 1.0 and a routed sum of +0.0: the word the sigmoid "
                       "rounds to, as the device left it and as the unanchored reference has it")
-       << ", \"out\": " << hex_or_null(controlled_ran, controlled_out, 4) << ", \"unanchored_reference_out\": "
-       << hex_or_null(controlled_ran, controlled_out_unanchored, 4) << "}\n";
+       << ", \"control_held\": " << (controlled_ran ? (controlled_held ? "true" : "false") : "null")
+       << ", \"out\": " << hex_or_null(controlled_valid, controlled_out, 4) << ", \"unanchored_reference_out\": "
+       << hex_or_null(controlled_valid, controlled_out_unanchored, 4) << "}\n";
     js << "  },\n";
     js << "  \"qwen4_sublayer\": {\n";
-    js << "    \"router_dispatches\": " << qwen4_router_dispatches << ",\n";
-    js << "    \"sublayer_dispatches\": " << qwen4_dispatches << ",\n";
-    js << "    \"scratch_bytes\": " << qwen4_scratch << ",\n";
-    js << "    \"routes\": " << json_escape(qwen4_routes) << ",\n";
-    js << "    \"route_sync_single_unwarmed_us\": {\"router_gpu\": " << json_f64_sci(router_gpu_us)
-       << ", \"router_commit_to_done\": " << json_f64_sci(router_wall_us) << ", \"host_select\": "
-       << json_f64_sci(select_us) << "},\n";
-    js << "    \"single_unwarmed_gpu_us\": {\"bf16\": " << json_f64_sci(qwen4_bf16_us) << ", \"f11_scalar_s256\": "
-       << json_f64_sci(qwen4_control_us) << ", \"f11_dec4w_s0_dec4b_s0\": " << json_f64_sci(qwen4_dec4_us) << "},\n";
+    // Each figure of a run that did not complete is null, never the zero it started as.
+    const auto f64_or_null = [](bool have, double v) { return have ? json_f64_sci(v) : std::string("null"); };
+    js << "    \"router_dispatches\": " << json_count(qwen4_bf16_sampled, qwen4_router_dispatches) << ",\n";
+    js << "    \"sublayer_dispatches\": " << json_count(qwen4_bf16_sampled, qwen4_dispatches) << ",\n";
+    js << "    \"scratch_bytes\": " << json_count(qwen4_bf16_sampled, qwen4_scratch) << ",\n";
+    js << "    \"routes\": " << (qwen4_bf16_sampled ? json_escape(qwen4_routes) : std::string("null")) << ",\n";
+    js << "    \"route_sync_single_unwarmed_us\": {\"router_gpu\": " << f64_or_null(qwen4_bf16_sampled, router_gpu_us)
+       << ", \"router_commit_to_done\": " << f64_or_null(qwen4_bf16_sampled, router_wall_us) << ", \"host_select\": "
+       << f64_or_null(qwen4_bf16_sampled, select_us) << "},\n";
+    js << "    \"single_unwarmed_gpu_us\": {\"bf16\": " << f64_or_null(timed[0].sampled, timed[0].gpu_us)
+       << ", \"f11_scalar_s256\": " << f64_or_null(timed[1].sampled, timed[1].gpu_us)
+       << ", \"f11_dec4w_s0_dec4b_s0\": " << f64_or_null(timed[2].sampled, timed[2].gpu_us) << "},\n";
     // What the two timing fields above hold, under names that say it.
     js << "    \"timing_samples\": {\n";
     js << "      \"what\": "
@@ -2822,20 +3009,21 @@ int main(int argc, char **argv) {
        << ",\n";
     js << "      \"f11_variants\": \"requested\",\n";
     js << "      \"f11_variants_note\": "
-       << json_escape("the dispatcher does not report which kernel a batch ran; weight_layout and exception_binding "
-                      "are what the planner resolved the routes to, null when that was not confirmed")
+       << json_escape("the dispatcher does not report which kernel a batch ran; weight_layout, exception_binding and "
+                      "the variants are what the plan of the timed run itself resolved the routes to and handed the "
+                      "dispatcher, null when that run did not complete or resolved them otherwise")
        << ",\n";
     js << "      \"configurations\": [\n";
-    const double timed_us[3] = {qwen4_bf16_us, qwen4_control_us, qwen4_dec4_us};
     for (int c = 0; c < 3; ++c) {
         const TimedConfig &t = timed[c];
         const auto or_null = [](bool have, const std::string &s) { return have ? json_escape(s) : std::string("null"); };
         js << "        {\"name\": " << json_escape(t.name) << ", \"single_unwarmed_gpu_us_key\": " << json_escape(t.legacy_key)
+           << ", \"sampled\": " << (t.sampled ? "true" : "false")
            << ", \"weight_layout\": " << or_null(t.resolved, weight_layout_name(t.layout))
            << ", \"exception_binding\": " << or_null(t.resolved, exception_binding_mode_name(t.binding))
            << ", \"requested_gate_up_variant\": " << or_null(!t.gate_up_variant.empty(), t.gate_up_variant)
            << ", \"requested_down_variant\": " << or_null(!t.down_variant.empty(), t.down_variant)
-           << ", \"gpu_us\": " << json_f64_sci(timed_us[c]) << "}" << (c + 1 < 3 ? "," : "") << "\n";
+           << ", \"gpu_us\": " << f64_or_null(t.sampled, t.gpu_us) << "}" << (c + 1 < 3 ? "," : "") << "\n";
     }
     js << "      ]\n";
     js << "    }\n";
@@ -2858,7 +3046,7 @@ int main(int argc, char **argv) {
                "sublayers against host references anchored at the device's sigmoid, exp stages within %u ULP: %u of "
                "%u runs differ from the unanchored reference)\n",
                caps.name.c_str(), reports.size(), static_cast<unsigned long long>(g_submissions), qwen4_router_dispatches,
-               qwen4_dispatches, static_cast<unsigned long long>(qwen4_scratch), sigmoid_gates, sigmoid_max_ulp,
+               qwen4_dispatches, static_cast<unsigned long long>(qwen4_scratch), sigmoid_gates, sig_both_normal.max_ulp,
                sigmoid_host.normal, sigmoid_host.subnormal, sigmoid_host.zero, sigmoid_bf16_diffs, kExpMaxUlp,
                g_unanchored.runs_differing, g_unanchored.runs);
         return 0;
