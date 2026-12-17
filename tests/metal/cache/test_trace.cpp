@@ -3,6 +3,8 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
@@ -48,6 +50,19 @@ std::string g_tmp;
     } while (0)
 
 std::string tmp_path(const std::string &name) { return g_tmp + "/" + name; }
+
+// Runs f in a child process and returns its result, or -1 when the child did not exit by itself:
+// a call that reads out of bounds or throws then fails a check instead of stopping the test.
+int in_child(const std::function<int()> &f) {
+    fflush(stdout);
+    fflush(stderr);
+    const pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) _exit(f());
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return -1;
+    return WEXITSTATUS(status);
+}
 
 std::vector<uint8_t> read_bytes(const std::string &path) {
     std::vector<uint8_t> b;
@@ -346,6 +361,8 @@ void test_lookahead_top() {
     CHECK(lookahead_top(t, 0, 0, 1, 99).size() == 6);
     CHECK(lookahead_top(t, 0, 1, 1, 3).empty());  // layer 2 does not exist
     CHECK(lookahead_top(t, 0, 0, 2, 3).empty());  // no L+2 scores
+    // A layer whose sum with the distance wraps past 2^32 - 1 is past the last layer as well.
+    CHECK(in_child([&] { return lookahead_top(t, 0, UINT32_MAX, 1, 3).empty() ? 0 : 2; }) == 0);
 }
 
 // ---- STBL_GUESS_LOG converter ------------------------------------------------------------------------

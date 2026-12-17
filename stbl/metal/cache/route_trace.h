@@ -106,7 +106,8 @@ bool read_route_trace(const std::string &path, RouteTrace &out, std::string &err
 
 // The n experts the look-ahead guess picks for layer + distance from record's scores on layer's
 // input: the top n of score + bias, ties to the lower id, as the CUDA engine's top_k ranks them.
-// Requires the look-ahead at that distance to be present and layer + distance < layers.
+// Empty when the trace has no look-ahead at that distance, layer + distance is not below layers,
+// or record is past the last one.
 std::vector<uint32_t> lookahead_top(const RouteTrace &trace, uint64_t record, uint32_t layer, uint32_t distance, uint32_t n);
 
 }  // namespace stbl::metal::cache

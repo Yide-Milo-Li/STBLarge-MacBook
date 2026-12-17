@@ -372,7 +372,8 @@ bool read_route_trace(const std::string &path, RouteTrace &out, std::string &err
 
 std::vector<uint32_t> lookahead_top(const RouteTrace &t, uint64_t record, uint32_t layer, uint32_t distance, uint32_t n) {
     const RouteTraceHeader &h = t.header;
-    if (!h.has_lookahead(distance) || layer + distance >= h.layers || record >= t.records()) return {};
+    // layer + distance could wrap past 2^32 - 1 and pass for a layer below layers.
+    if (!h.has_lookahead(distance) || layer >= h.layers || distance >= h.layers - layer || record >= t.records()) return {};
     const float *s = t.lookahead(record, layer, distance);
     const float *bias = h.bias.data() + static_cast<uint64_t>(layer + distance) * h.experts;
     std::vector<uint32_t> o(h.experts);
