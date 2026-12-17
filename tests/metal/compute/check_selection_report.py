@@ -71,6 +71,58 @@ def read_latest_report(path):
     return report
 
 
+def check_preflight(report):
+    names = ["real_main", "phase0_synthetic", "high_exceptions", "forced_fallback"]
+    if report["run_order"] == "reverse":
+        names.reverse()
+    if report["mode"] != "preflight" or [p["name"] for p in report["pools"]] != names:
+        raise ValueError("unexpected distribution order or missing preflight pool")
+    configs = {(w, c) for w in ("fixed_routes", "complete_sublayer") for c in ("bf16", "SS", "GS", "SD", "GD")}
+    residents, inputs = set(), set()
+    for pool in report["pools"]:
+        name, pf = pool["name"], pool["preflight"]
+        if (pool["workloads"] is not None or pf["qualified"] is not True or pf["first_failure"] is not None
+                or pf["slots"] != 384 or pf["bindings"] != 768 or pf["groups"] != 48 or pf["resident_layers"] != 40
+                or pf["resident_bytes"] != 40 * 7356416 or pf["exception_slack_bytes"] != 8):
+            raise ValueError(f"{name} has incomplete coverage or timing data in a preflight")
+        residents.add(pf["resident_crc32c"])
+        inputs.add(pf["down_inputs_sha256"])
+        mem = pf["memory"]
+        payload = 384 * (4374528 + 6291456) + pf["resident_bytes"] + pf["exception_list_bytes"] + 8
+        if (mem["pressure_level"] != 1 or mem["swapins"] or mem["swapouts"] or mem["samples"] < 2
+                or not payload <= mem["peak_device_bytes"] <= mem["recommended_bytes"]):
+            raise ValueError(f"{name} has memory pressure or missing allocation evidence")
+        rows = pf["compositions"]
+        if (len(rows) != len(configs) or {(row["workload"], row["config"]) for row in rows} != configs
+                or any(row["traced"] != 48 or row["untraced"] != 48 for row in rows)):
+            raise ValueError(f"{name} missing composition checks")
+        if len(pf["projections"]) != 2:
+            raise ValueError(f"{name} missing projection")
+        total = 0
+        for shape, (key, rows, k, kernel) in zip(pf["projections"], [
+                ("gate_up", 1024, 2048, "dec4w_s0"), ("down", 2048, 512, "dec4b_s0")]):
+            n = shape["exception_bytes"]
+            total += n
+            if (shape["name"] != key or shape["verified_slots"] != 384 or not 0 <= n <= 384 * rows * k
+                    or shape["exception_density"] != n / (384 * rows * k)):
+                raise ValueError(f"{name} {key} invalid density or slot count")
+            scalar, candidate = shape["paths"]
+            groups = 384 * rows // 4
+            if (scalar["variant"] != "scalar_s256" or scalar["staged"] + scalar["overflow_fallback"] != groups
+                    or scalar["direct_by_design"] or candidate["variant"] != kernel or candidate["staged"]
+                    or candidate["overflow_fallback"] or candidate["direct_by_design"] != groups
+                    or candidate["mixed_threadgroups"] or scalar["max_words"] != candidate["max_words"]
+                    or (scalar["max_words"] > 256) != bool(scalar["overflow_fallback"])):
+                raise ValueError(f"{name} {key} invalid path counts")
+            if name == "forced_fallback" and (n != 384 * rows * 509 // 2 or scalar["staged"] != groups // 2
+                    or scalar["max_words"] != 257 or scalar["mixed_threadgroups"] != groups // 4):
+                raise ValueError(f"{name} {key} missing mixed fallback")
+        if pf["exception_list_bytes"] != (935252630 if name == "real_main" else total):
+            raise ValueError(f"{name} unexpected global exception extent")
+    if len(residents) != 1 or len(inputs) != 4 or any(len(digest) != 64 for digest in inputs):
+        raise ValueError("resident mismatch or reused down inputs")
+
+
 def check_host_costs(report):
     rows = report.get("host_costs")
     if report.get("passed") is not True:
@@ -155,6 +207,11 @@ def main():
     if args.outcome is not None and report.get("outcome") != args.outcome:
         problems.append(f"outcome={report.get('outcome')!r}, want {args.outcome!r}")
 
+    if args.kind == "f11_kernel_selection_preflight" and want_passed:
+        try:
+            check_preflight(report)
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            problems.append(f"invalid preflight evidence: {exc}")
     if args.kind == "f11_kernel_selection_decision":
         try:
             check_host_costs(report)

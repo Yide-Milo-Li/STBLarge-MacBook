@@ -10,8 +10,7 @@
 
 #include "selection_output.h"
 #include "selection_schedule.h"
-#include "selection_weights.h"
-#include "host_env.h"
+#include "selection_preflight.h"
 
 namespace {
 using namespace stbl::metal;
@@ -82,6 +81,62 @@ std::string test_pool_inputs() {
     now = start;
     now.pressure = 2;
     REQUIRE(memory_pressure(start, now));
+    return "";
+}
+
+std::string test_preflight_failures() {
+    SelectionGroup g;
+    g.layer = 9;
+    g.input = 1;
+    g.routes.expert_ids[3] = 17;
+    PoolReport report(PoolKind::Forced);
+    report.at(g, "complete_sublayer");
+    fixtures::SublayerImage control;
+    ComputeError err;
+    REQUIRE(qwen::moe_sublayer_layout(control.shape, kFullTrace, control.layout, err));
+    control.scratch.resize(control.layout.total_bytes);
+    control.out.resize(kGateUpK);
+    REQUIRE(validate_control(g, control, report).empty());
+    const auto &l = control.layout.routed_layout;
+    const auto offset = control.layout.routed + l.down_f32 + 3 * l.down_f32_stride + 7 * 4;
+    memset(control.scratch.data() + offset, 0xff, 4);
+    REQUIRE(!validate_control(g, control, report).empty());
+    REQUIRE(report.difference.stage == "routed_down_f32" && report.difference.actual_bits == UINT32_MAX);
+    REQUIRE(report.layer == 9 && report.input == 1 && report.rank == 3 && report.expert == 17 &&
+            report.projection == 1 && report.difference.element == 7);
+    json_strict::JsonValue root;
+    std::string error;
+    REQUIRE(json_strict::parse(report.json(), root, error));
+    const auto *pf = root.find("preflight");
+    REQUIRE(pf && pf->find("first_failure"));
+    const auto *expected = pf->find("first_failure")->find("expected_bits");
+    REQUIRE(report.invalid_control && expected && expected->is_null());
+    memset(control.scratch.data() + offset, 0, 4);
+    control.layout.routed_layout.terms_bf16 = qwen::kNoScratchRegion;
+    REQUIRE(!validate_control(g, control, report).empty());
+
+    PoolReport full(PoolKind::Forced);
+    full.layers = kMainLayers;
+    full.slots = kSelectionSlots;
+    full.groups = kSelectionGroups;
+    full.bindings = 2 * kSelectionSlots;
+    for (auto &workload : full.runs)
+        for (auto &config : workload) config[0] = config[1] = kSelectionGroups;
+    for (unsigned p = 0; p < 2; ++p) {
+        full.projections[p] = kSelectionSlots;
+        const uint64_t n = kSelectionSlots * (p ? kDownRows : kGateUpRows) / 4;
+        full.paths[p][0] = {n / 2, 0, n / 2, n / 4, 257};
+        full.paths[p][1] = {0, n, 0, 0, 257};
+    }
+    REQUIRE(check_pool_coverage(full).empty());
+    --full.runs[1][2][0];
+    REQUIRE(!check_pool_coverage(full).empty());
+    ++full.runs[1][2][0];
+    --full.paths[1][0].mixed_threadgroups;
+    REQUIRE(!check_pool_coverage(full).empty());
+    ++full.paths[1][0].mixed_threadgroups;
+    --full.bindings;
+    REQUIRE(!check_pool_coverage(full).empty());
     return "";
 }
 
@@ -357,6 +412,7 @@ int main(int argc, char **argv) {
         SelectionManifest groups;
         std::string manifest;
         err = test_pool_inputs();
+        if (err.empty()) err = test_preflight_failures();
         if (err.empty()) err = fixture(groups);
         if (err.empty()) err = check_both_orders(groups, manifest);
         if (err.empty()) err = test_faults(groups);

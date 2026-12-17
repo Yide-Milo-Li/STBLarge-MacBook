@@ -662,6 +662,22 @@ inline bool collect_faults(const JsonValue &root, std::vector<Issue> &issues, bo
     if (!pools) return false;
     bool found = false;
     for (const auto &pool : pools->arr_val) {
+        // A preflight may stop the run before the first timed workload exists.
+        // Memory failures leave the experiment open without blaming a kernel.
+        const auto *pf = pool.find("preflight");
+        if (pf && bool_is(*pf, "qualified", false)) {
+            const auto *failure = pf->find("first_failure");
+            if (!failure || !text_is(*failure, "operation", "memory")) {
+                const auto *config = failure ? failure->find("config") : nullptr;
+                if (config && config->is_string())
+                    quarantine_for_config(config->str_val, blocked, controls, quarantined);
+                found = true;
+                add_issue(issues, Outcome::kInvalidated, "selection_run", "exactness", "pool qualification failed");
+            } else {
+                add_issue(issues, Outcome::kOpen, "selection_run", "allocation", "pool memory check failed");
+                found = true;
+            }
+        }
         const auto *workloads = pool.find("workloads");
         if (!workloads) continue;
         for (const auto &wl : workloads->arr_val) {

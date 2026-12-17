@@ -98,7 +98,8 @@ COMMON_HDRS := types.h validate.h reference.h dispatcher.h $(STBL_DIR)/core/f11_
 METAL_HDRS := $(COMMON_HDRS) $(QWEN4_METAL_DIR)/expert_single.h
 SWEEP_HDRS := $(TEST_DIR)/real_coverage.h $(TEST_DIR)/real_smoke.h $(TEST_DIR)/real_sublayer.h $(TEST_DIR)/real_full.h $(TEST_DIR)/sublayer_compare.h
 SELECTION_HDRS := $(TEST_DIR)/selection_output.h $(TEST_DIR)/json_strict.h $(TEST_DIR)/host_env.h $(TEST_DIR)/selection_contract.h $(TEST_DIR)/selection_eval.h
-SCHEDULE_HDRS := $(TEST_DIR)/selection_manifest.h $(TEST_DIR)/selection_schedule.h
+SCHEDULE_HDRS := $(TEST_DIR)/selection_manifest.h $(TEST_DIR)/selection_schedule.h $(TEST_DIR)/selection_weights.h
+POOL_HDRS := $(TEST_DIR)/selection_pool.h $(TEST_DIR)/selection_preflight.h
 # validate.cpp checks packed blocks with WeightStore::validate_k_codes, so the host tests link the store.
 # routed_plan.cpp and SUBLAYER_HOST_SRCS are the parts of the compositions that need no device.
 SUBLAYER_HOST_SRCS := $(QWEN4_METAL_DIR)/route_select.cpp $(QWEN4_METAL_DIR)/moe_sublayer_plan.cpp $(QWEN4_METAL_DIR)/resident_stage.cpp
@@ -115,12 +116,13 @@ report_real = $(if $(JSON),$(JSON),$(BUILD_DIR)/phase2-real-$(MODE)$(FULL_SUFFIX
 report_scan := $(BUILD_DIR)/phase2-stage-scan.json
 report_bench = $(BUILD_DIR)/phase2-bench-run$(RUN).json
 report_bench-select = $(if $(JSON),$(JSON),$(BUILD_DIR)/phase2-bench-select-run$(RUN).json)
+report_test-selection-pools = $(if $(JSON),$(JSON),$(BUILD_DIR)/phase2-selection-pools.json)
 report_select-kernels = $(if $(JSON),$(JSON),$(BUILD_DIR)/phase2-kernel-selection.json)
 DROP_REPORTS := drop-synthetic-report drop-routed-report drop-sublayer-report drop-real-report drop-scan-report drop-bench-report
 
 .PHONY: all test-host test-sanitize test-metal test-routed test-sublayer test-real test-real-smoke test-real-negative test-real-faults stage-scan bench bench-select select-kernels test-selection-host test-selection-negative clean force_rebuild $(DROP_REPORTS) drop-smoke-reports drop-negative-reports drop-selection-negative-reports
 
-.PHONY: test-selection-schedule test-selection-manifest
+.PHONY: test-selection-schedule test-selection-manifest test-selection-pools
 
 all: $(BUILD_DIR)/test_host $(BUILD_DIR)/test_metal $(BUILD_DIR)/test_routed $(BUILD_DIR)/test_sublayer $(BUILD_DIR)/test_real $(BUILD_DIR)/stage_scan $(BUILD_DIR)/phase2_bench $(BUILD_DIR)/phase2_bench_select $(BUILD_DIR)/select_kernels $(BUILD_DIR)/test_selection_host $(BUILD_DIR)/test_selection_schedule
 
@@ -210,7 +212,7 @@ $(BUILD_DIR)/host_env.o: $(TEST_DIR)/host_env.mm $(TEST_DIR)/host_env.h $(TEST_D
 	$(CXX) $(HOST_ENV_OBJCXX_FLAGS) -MMD -MP -MF "$@.d.tmp" -c "$(TEST_DIR)/host_env.mm" -o "$@"
 	$(call WRITE_STAMP,$(HOST_ENV_STAMP))
 
-$(BUILD_DIR)/phase2_bench_select: $(BENCH_SELECT_SRC) $(BUILD_DIR)/dispatcher.o $(BUILD_DIR)/host_env.o $(SUBLAYER_SRCS) $(QWEN4_METAL_DIR)/expert_single.cpp $(METAL_HDRS) $(SELECTION_HDRS) $(SCHEDULE_HDRS) $(TEST_DIR)/real_coverage.h $(THIS_MAKEFILE) $(call STAMP_FORCE_IF_STALE,$(BUILD_DIR)/phase2_bench_select,$(SELECT_STAMP)) | $(BUILD_DIR)
+$(BUILD_DIR)/phase2_bench_select: $(BENCH_SELECT_SRC) $(BUILD_DIR)/dispatcher.o $(BUILD_DIR)/host_env.o $(SUBLAYER_SRCS) $(QWEN4_METAL_DIR)/expert_single.cpp $(METAL_HDRS) $(SELECTION_HDRS) $(SCHEDULE_HDRS) $(POOL_HDRS) $(TEST_DIR)/real_coverage.h $(THIS_MAKEFILE) $(call STAMP_FORCE_IF_STALE,$(BUILD_DIR)/phase2_bench_select,$(SELECT_STAMP)) | $(BUILD_DIR)
 	$(call WRITE_DEPS,$(BENCH_CXXFLAGS),"$(BENCH_SELECT_SRC)" $(SUBLAYER_SRCS) "$(QWEN4_METAL_DIR)/expert_single.cpp")
 	$(CXX) $(BENCH_CXXFLAGS) $(QUAL_FLAGS) -DSTBL_REPO_REVISION='"$(REPO_REV)"' \
 		"$(BENCH_SELECT_SRC)" "$(BUILD_DIR)/dispatcher.o" "$(BUILD_DIR)/host_env.o" $(SUBLAYER_SRCS) \
@@ -370,16 +372,21 @@ bench: drop-bench-report $(BUILD_DIR)/phase2_bench $(COMPUTE_KERNELS) | $(BUILD_
 
 # Selection tools claim their latest report after checking all input aliases.
 # Never pre-delete a user-selected output with the generic drop rule.
-bench-select: $(BUILD_DIR)/phase2_bench_select | $(BUILD_DIR)/runs
+bench-select test-selection-pools: $(BUILD_DIR)/phase2_bench_select | $(BUILD_DIR)/runs
 	"$(BUILD_DIR)/phase2_bench_select" \
+		--mode $(if $(filter test-selection-pools,$@),preflight,benchmark) \
 		--ckpt $(call quote,$(CKPT_CLEAN)) \
 		--f11 $(call quote,$(F11_DIR)) \
 		--f11res $(call quote,$(F11RES_DIR)) \
 		--route-archive $(call quote,$(ROUTE_ARCHIVE)) \
 		--kernels $(call quote,$(COMPUTE_KERNELS)) \
 		--run $(call quote,$(RUN)) --seed $(call quote,$(SEED)) \
-		--json $(call quote,$(report_bench-select)) \
+		--json $(call quote,$(report_$@)) \
 		--runs-dir "$(BUILD_DIR)/runs"
+	@if [ "$@" = test-selection-pools ]; then \
+		python3 "$(TEST_DIR)/check_selection_report.py" --kind f11_kernel_selection_preflight \
+			--json $(call quote,$(report_$@)) --runs-dir "$(BUILD_DIR)/runs" --expect-passed; \
+	fi
 
 # Host-only kernel selection decision tool over full checkpoint gate and two bench-select runs.
 select-kernels: $(BUILD_DIR)/select_kernels | $(BUILD_DIR)/runs

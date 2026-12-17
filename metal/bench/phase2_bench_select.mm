@@ -32,6 +32,7 @@
 #include "selection_output.h"
 #include "selection_contract.h"
 #include "selection_schedule.h"
+#include "selection_preflight.h"
 
 namespace {
 
@@ -57,6 +58,7 @@ struct ProvenanceState {
     DeviceCapabilities device_caps;
     CompilerSettings compiler_settings;
     std::string manifest = "null";
+    std::vector<PoolReport> pools;
     std::vector<std::string> observations;
 };
 
@@ -103,7 +105,14 @@ std::string render_selection_run_report(const RunHeader &header,
         js << "  \"compiler_settings\": null,\n";
     }
     js << "  \"workload_manifest\": " << prov.manifest << ",\n";
-    js << "  \"pools\": null,\n";
+    js << "  \"pools\": ";
+    if (prov.pools.empty()) js << "null";
+    else {
+        js << "[";
+        for (size_t i = 0; i < prov.pools.size(); ++i) js << (i ? "," : "") << prov.pools[i].json();
+        js << "]";
+    }
+    js << ",\n";
     js << "  \"observations\": [";
     for (size_t i = 0; i < prov.observations.size(); ++i) {
         js << (i ? ",\n    " : "\n    ") << prov.observations[i];
@@ -180,7 +189,7 @@ std::string device_manifest(const Dispatcher &disp, const WeightStore &store, co
 
 int main(int argc, char **argv) {
     std::string ckpt, f11, f11res, kernels_path = "kernels.metal", json_path, runs_dir;
-    std::string run_text = "1", order_text, seed_text = "1";
+    std::string run_text = "1", order_text, seed_text = "1", mode = "benchmark";
     std::string archive_path = "../../../docs/metal/phase2.6-m5pro-full.json";
 
     const std::vector<std::pair<const char *, std::string *>> options = {
@@ -189,6 +198,7 @@ int main(int argc, char **argv) {
         {"--f11res", &f11res},
         {"--kernels", &kernels_path},
         {"--run", &run_text},
+        {"--mode", &mode},
         {"--order", &order_text},
         {"--seed", &seed_text},
         {"--json", &json_path},
@@ -233,7 +243,10 @@ int main(int argc, char **argv) {
     const bool valid_run = parse_u64_strict(run_text, prov.run) && prov.run != 0;
     prov.run_order = (prov.run % 2 == 1) ? "forward" : "reverse";
     if (usage_error.empty()) {
-        if (!valid_run) {
+        if (mode != "benchmark" && mode != "preflight") {
+            usage_field = "mode";
+            usage_error = "--mode must be benchmark or preflight";
+        } else if (!valid_run) {
             usage_field = "run";
             usage_error = "--run takes a decimal integer >= 1";
         } else if (!parse_u64_strict(seed_text, header.seed) || header.seed != 1) {
@@ -243,15 +256,19 @@ int main(int argc, char **argv) {
             usage_field = "";
             usage_error =
                 "usage: phase2_bench_select --ckpt DIR --f11 DIR --f11res DIR [--kernels FILE] "
-                "[--run N] [--order forward|reverse] [--seed 1] [--route-archive FILE] [--json FILE] [--runs-dir DIR]";
+                "[--mode preflight|benchmark] [--run N] [--order forward|reverse] [--seed 1] "
+                "[--route-archive FILE] [--json FILE] [--runs-dir DIR]";
         } else if (!order_text.empty() && order_text != prov.run_order) {
             usage_field = "order";
             usage_error = "--order must be forward for odd runs and reverse for even runs";
         }
     }
 
-    header.mode = "run" + std::to_string(prov.run);
-    const std::string report_name = "phase2-bench-select-run" + std::to_string(prov.run) + ".json";
+    const bool preflight = mode == "preflight";
+    if (preflight) header.kind = "f11_kernel_selection_preflight";
+    header.mode = preflight ? "preflight" : "run" + std::to_string(prov.run);
+    const std::string report_name = preflight ? "phase2-selection-pools.json" :
+        "phase2-bench-select-run" + std::to_string(prov.run) + ".json";
 
     auto fail_run = [&](const char *stage, const std::string &field, const std::string &message, int code) -> int {
         capture_host_environment_end(prov.host);
@@ -373,6 +390,40 @@ int main(int argc, char **argv) {
         std::to_string(audit.measured) + ",\"warmup_events\":" + std::to_string(audit.warmup) +
         ",\"order_sha256\":" + json_escape(order_hash) + "}");
 
-    return fail_run("not_implemented", "p2.7.3",
-                    "the workload manifest passed. Pool qualification and timing are still pending", 1);
+    for (size_t n = 0; n < kNumRequiredPools; ++n) {
+        const auto kind = static_cast<PoolKind>(reverse ? kNumRequiredPools - n - 1 : n);
+        auto &result = prov.pools.emplace_back(kind);
+        fprintf(stderr, "Preloading %s\n", pool_name(kind));
+        SelectionPool pool;
+        try {
+            inv_err = preload_pool(*disp, *store, groups, pool, result);
+            if (inv_err.empty() && result.resident_crc != prov.pools.front().resident_crc) {
+                result.operation = "residents";
+                inv_err = "resident bytes changed between distributions";
+            }
+            if (inv_err.empty()) inv_err = qualify_pool(*disp, pool, groups, result);
+        } catch (const std::bad_alloc &) {
+            result.memory_check();
+            return fail_run("allocation", pool_name(kind), "pool memory allocation failed", 1);
+        }
+        if (!inv_err.empty())
+            return fail_run(result.operation == "memory" ? "allocation" : "exactness", pool_name(kind), inv_err, 1);
+        result.qualified = true;
+        fprintf(stderr, "PASS %s: %u slots, %u bindings, %u groups\n", pool_name(kind), result.slots, result.bindings,
+                result.groups);
+        // A timing pass belongs here, while the verified pool is still alive.
+    }
+    if (!preflight) return fail_run("not_implemented", "p2.7.4", "pool qualification passed. Timing is pending", 1);
+
+    capture_host_environment_end(prov.host);
+    header.finished_utc = utc_now_iso();
+    ReportWriteStatus ws;
+    return persist_two_copy_report(
+               latest, runs_dir, header.run_id, report_name, true, "null",
+               [&](bool passed, const std::string &error, const std::string &write) {
+                   return render_selection_run_report(header, passed, error, write, prov);
+               },
+               ws)
+               ? 0
+               : 1;
 }

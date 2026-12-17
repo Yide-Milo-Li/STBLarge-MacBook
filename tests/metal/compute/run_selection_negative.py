@@ -397,6 +397,19 @@ def exercise_evidence(binary, fixtures, scratch, runs):
     r["pools"][0]["workloads"][0]["configs"][0]["samples"].pop()
     r["pools"][0]["workloads"][2]["configs"][2]["exactness"]["path_mismatches"] = 1
     reject("missing sample before fault", {1: r}, "invalidated", quarantined=["G"])
+    r = json.loads(original[1])
+    r.update(status="failed", passed=False, error={"stage": "exactness", "field": "real_main", "message": "failed"})
+    failure = {"operation": "projection", "config": "D"}
+    r["pools"] = [{"name": "real_main", "workloads": None,
+                   "preflight": {"qualified": False, "first_failure": failure}}]
+    reject("failed projection before timing", {1: r}, "invalidated", quarantined=["D"])
+    failure.update(operation="complete_sublayer", config="GD")
+    reject("failed pair before timing", {1: r}, "invalidated", quarantined=["G", "D"])
+    failure.update(config="bf16")
+    reject("failed control before timing", {1: r}, "invalidated", blocked=True)
+    failure.update(operation="memory", config=None)
+    r["error"]["stage"] = "allocation"
+    reject("insufficient working set", {1: r})
     return count
 
 
@@ -436,7 +449,8 @@ def exercise_paths(binary, bench, scratch, runs):
     # Make splits target names on whitespace. Keep BUILD_DIR relative just as
     # in the outer build, even when a parent of the checkout contains spaces.
     build_arg = f"BUILD_DIR={os.path.relpath(binary.parent)}"
-    for target, key in (("select-kernels", "FULL_REPORT"), ("bench-select", "COMPUTE_KERNELS")):
+    for target, key in (("select-kernels", "FULL_REPORT"), ("bench-select", "COMPUTE_KERNELS"),
+                        ("test-selection-pools", "ROUTE_ARCHIVE")):
         res = subprocess.run(["make", target, build_arg, f"JSON={source}", f"{key}={source}"],
                              check=False, capture_output=True, timeout=60)
         if not res.returncode or b"FAIL [usage]" not in res.stderr or source.read_bytes() != data:
@@ -507,6 +521,7 @@ def main():
         ("bench-no-val", ["--order"], "usage", "order"),
         ("bench-val-is-opt", ["--seed", "--json"], None, "seed"),
         ("bench-bad-run", ["--run", "0"], "usage", "run"),
+        ("bench-bad-mode", ["--mode", "partial"], "usage", "mode"),
         ("bench-bad-order", ["--order", "sideways"], "usage", "order"),
         ("bench-forward-run2", ["--run", "2", "--order", "forward"], "usage", "order"),
         ("bench-reverse-run1", ["--run", "1", "--order", "reverse"], "usage", "order"),
@@ -532,6 +547,17 @@ def main():
         finally:
             cleanup_planted_if_untouched(jpath)
         cases += 1
+
+    # A failed preflight must retire the previous success and stay separate from timing evidence.
+    preflight = neg_dir / "preflight.json"
+    plant(preflight)
+    try:
+        run_checked(bench_base + ["--kernels", str(kernels), "--mode", "preflight", "--json", str(preflight)], 1)
+        check_report(checker, preflight, runs_dir, "f11_kernel_selection_preflight",
+                     stage="weight_store_open", forbid=forbid)
+    finally:
+        cleanup_planted_if_untouched(preflight)
+    cases += 1
 
     # --json "" and --runs-dir "" empty values on phase2_bench_select
     ej_runs = neg_dir / "bench-empty-json-runs"
