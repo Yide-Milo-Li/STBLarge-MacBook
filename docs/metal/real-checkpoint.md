@@ -167,4 +167,6 @@ at `0449cf7` are version 2.
 - A sublayer comparison that did not run is `"not run: <reason>"` in
   `first_difference`, and `comparisons_ran` says which ran. In a full
   report, the exp-stage maxima cover the sublayers counted in
-  `coverage.sublayers_host_compared`.
+  `coverage.sublayers_host_matched`: host comparisons that ran and found no
+  difference. A comparison that found one may have measured a value no exp
+  gives, so its figures are under `coverage.host_differing` instead.

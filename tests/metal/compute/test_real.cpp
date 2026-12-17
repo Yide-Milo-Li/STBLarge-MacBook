@@ -920,17 +920,11 @@ void write_full_results(std::ostringstream &js, const FullRun &r, bool closed) {
     namespace fx = fixtures;
     fx::SweepTotals totals;
     uint64_t unique_slots = 0, sublayer_layers = 0, failed = 0;
-    // The exp-stage figures cover the sublayers whose host reference was compared, and are null
-    // when there is none: an uncompared sublayer has measured nothing.
-    uint32_t silu_max = 0, sig_max = 0, rounds_apart = 0;
-    uint64_t host_compared = 0;
-    for (const auto &s : r.sublayers) {
-        if (!s.result.host_compared) continue;
-        ++host_compared;
-        silu_max = std::max(silu_max, s.result.exp_vs_host.silu_max_ulp);
-        sig_max = std::max(sig_max, s.result.exp_vs_host.sig_ulp);
-        rounds_apart += s.result.exp_vs_host.sig_rounds_apart;
-    }
+    // The exp-stage figures cover the sublayers whose host comparison held, and are null when
+    // there is none: an uncompared sublayer has measured nothing, and a differing one may have
+    // measured a value no exp gives (fixtures::HostExpTally). Those are counted apart.
+    fx::HostExpTally host_exp;
+    for (const auto &s : r.sublayers) host_exp.add(s.result);
     std::set<uint32_t> ids;
     for (const auto &row : r.layers) {
         totals.add(row.projections);
@@ -953,10 +947,14 @@ void write_full_results(std::ostringstream &js, const FullRun &r, bool closed) {
        << ", \"sublayer_layers\": " << sublayer_layers << ", \"sublayers\": " << r.sublayers.size()
        << ", \"sublayers_failed\": " << failed << ", \"unique_routed_slots\": " << unique_slots
        << ", \"unique_expert_ids\": " << ids.size()
-       << ", \"sublayers_host_compared\": " << host_compared
-       << ", \"silu_max_ulp_vs_host\": " << json_count(host_compared != 0, silu_max)
-       << ", \"sig_max_ulp_vs_host\": " << json_count(host_compared != 0, sig_max)
-       << ", \"sig_rounds_apart\": " << json_count(host_compared != 0, rounds_apart) << ",\n    ";
+       << ", \"sublayers_host_compared\": " << host_exp.compared << ", \"sublayers_host_matched\": " << host_exp.matched
+       << ", \"silu_max_ulp_vs_host\": " << json_count(host_exp.matched != 0, host_exp.silu_max_ulp)
+       << ", \"sig_max_ulp_vs_host\": " << json_count(host_exp.matched != 0, host_exp.sig_max_ulp)
+       << ", \"sig_rounds_apart\": " << json_count(host_exp.matched != 0, host_exp.sig_rounds_apart)
+       << ", \"host_differing\": {\"sublayers\": " << host_exp.differing
+       << ", \"silu_max_ulp_vs_host\": " << json_count(host_exp.differing != 0, host_exp.differing_silu_max_ulp)
+       << ", \"sig_max_ulp_vs_host\": " << json_count(host_exp.differing != 0, host_exp.differing_sig_max_ulp)
+       << ", \"sig_rounds_apart\": " << json_count(host_exp.differing != 0, host_exp.differing_sig_rounds_apart) << "},\n    ";
     write_sweep_totals(js, totals);
     js << "},\n  \"host_comparison_policy\": " << host_comparison_policy_json();
     js << ",\n  \"sweep_buffer_bytes\": " << r.buffer_bytes << ",\n  \"cost_per_slot_ms\": ";

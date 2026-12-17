@@ -3115,6 +3115,93 @@ void test_sublayer_plan() {
                   fplan.routed_request.down_variant.stage_words == 128u,
               "sublayer_plan_f11_slot_bindings", "the F11 slot's exception bindings or the kernel variants");
     }
+    {
+        // The check real_sublayer.h makes of every run's plan (routed_plan_fault): the kernels the
+        // run asked for, and each rank's projections from its expert's slot, in the run's layout,
+        // with that slot's exception binding. Every slot in F11 with a range of the list of its
+        // own, as the real run binds them, and one plan made by the planner.
+        using fixtures::routed_plan_fault;
+        std::vector<ReadyExpertSlot> f11_slots = slots;
+        for (uint32_t i = 0; i < f11_slots.size(); ++i) {
+            ReadyExpertSlot &f = f11_slots[i];
+            f.gate_up.layout = f.down.layout = WeightLayout::kF11K;
+            f.gate_up.weights_slice.length_bytes = f11::expert_block_bytes(1024, 2048);
+            f.down.weights_slice.length_bytes = f11::expert_block_bytes(2048, 512);
+            f.gate_up.exception_mode = f.down.exception_mode = ExceptionBindingMode::kGlobalList;
+            f.gate_up.exceptions_slice = f.down.exceptions_slice = BufferSlice{650, 1ull << 20, 0, 1ull << 20};
+            f.gate_up.exception_base = 8192ull * i;
+            f.gate_up.exception_length = 4096;
+            f.down.exception_base = 8192ull * i + 4096;
+            f.down.exception_length = 2048;
+        }
+        MoeSublayerRequest fr = req;
+        fr.slots = f11_slots.data();
+        MoeSublayerPlan fplan, bplan;
+        const bool planned = plan_moe_sublayer(fr, fplan, err);
+        CHECK(planned, "real_plan_check_f11_plan", err.format());
+        CHECK(plan_moe_sublayer(req, bplan, err), "real_plan_check_bf16_plan", err.format());
+        RouteSelection sel;
+        sel.top_k = 8;
+        for (uint32_t t = 0; t < 8; ++t) {
+            sel.expert_ids[t] = req.expert_ids[t];
+            sel.weights[t] = req.weights[t];
+        }
+        const F11GemvVariant gu = req.gate_up_variant, dn = req.down_variant;
+        std::string fault = routed_plan_fault(fplan, sel, f11_slots, WeightLayout::kF11K, gu, dn);
+        CHECK(planned && fault.empty(), "real_plan_check_f11_holds", fault);
+        fault = routed_plan_fault(bplan, sel, slots, WeightLayout::kBf16RowMajor, gu, dn);
+        CHECK(fault.empty(), "real_plan_check_bf16_holds", fault);
+        // A BF16 run takes no F11 kernel: the variants it was given say nothing.
+        fault = routed_plan_fault(bplan, sel, slots, WeightLayout::kBf16RowMajor, kF11ControlVariant, kF11ControlVariant);
+        CHECK(fault.empty(), "real_plan_check_bf16_variants_unused", fault);
+        // One fault at a time, each in a copy of the planner's own plan.
+        struct Fault {
+            const char *name;
+            void (*apply)(MoeSublayerPlan &);
+            const char *says;
+        };
+        const Fault faults[] = {
+            {"real_plan_check_gate_up_control", [](MoeSublayerPlan &p) { p.routed_request.gate_up_variant = kF11ControlVariant; },
+             "the run asked for"},
+            {"real_plan_check_down_control", [](MoeSublayerPlan &p) { p.routed_request.down_variant = kF11ControlVariant; },
+             "the run asked for"},
+            {"real_plan_check_down_stage_words", [](MoeSublayerPlan &p) { p.routed_request.down_variant.stage_words = 0u; },
+             "the run asked for"},
+            {"real_plan_check_exception_base", [](MoeSublayerPlan &p) { p.routed.gate_up[3].exception_base += 16u; },
+             "rank 3 (expert 0) gate/up binds exceptions"},
+            {"real_plan_check_exception_length", [](MoeSublayerPlan &p) { p.routed.down[6].exception_length = 0u; },
+             "rank 6 (expert 254) down binds exceptions"},
+            {"real_plan_check_exception_list", [](MoeSublayerPlan &p) { p.routed.down[5].exceptions.length_bytes -= 16u; },
+             "rank 5 (expert 3) down binds exceptions"},
+            {"real_plan_check_exception_mode",
+             [](MoeSublayerPlan &p) { p.routed.down[2].exception_mode = ExceptionBindingMode::kBoundedWindow; },
+             "rank 2 (expert 200) down binds its exceptions as bounded_window"},
+            {"real_plan_check_expert", [](MoeSublayerPlan &p) { p.routed.gate_up[1].expert_id = 42u; },
+             "rank 1 (expert 17) gate/up reads expert 42"},
+            {"real_plan_check_layout", [](MoeSublayerPlan &p) { p.routed.down[7].layout = WeightLayout::kBf16RowMajor; },
+             "rank 7 (expert 64) down is not in the layout"},
+            {"real_plan_check_top_k", [](MoeSublayerPlan &p) { p.routed_request.shape.top_k = 7u; }, "the plan routes 7"},
+        };
+        for (const Fault &f : faults) {
+            MoeSublayerPlan broken = fplan;
+            f.apply(broken);
+            fault = routed_plan_fault(broken, sel, f11_slots, WeightLayout::kF11K, gu, dn);
+            CHECK(fault.find(f.says) != std::string::npos, f.name, fault.empty() ? std::string("no fault") : fault);
+        }
+        MoeSublayerPlan bound = bplan;
+        bound.routed.gate_up[0].exception_mode = ExceptionBindingMode::kGlobalList;
+        fault = routed_plan_fault(bound, sel, slots, WeightLayout::kBf16RowMajor, gu, dn);
+        CHECK(fault.find("binds its exceptions as global_list, not none") != std::string::npos,
+              "real_plan_check_bf16_exceptions", fault.empty() ? std::string("no fault") : fault);
+        // The run's slots in another layout than the plan's, and a route without a slot.
+        fault = routed_plan_fault(bplan, sel, slots, WeightLayout::kF11K, gu, dn);
+        CHECK(fault.find("not in the layout") != std::string::npos, "real_plan_check_run_layout",
+              fault.empty() ? std::string("no fault") : fault);
+        std::vector<ReadyExpertSlot> fewer(f11_slots.begin(), f11_slots.begin() + 2);
+        fault = routed_plan_fault(fplan, sel, fewer, WeightLayout::kF11K, gu, dn);
+        CHECK(fault.find("has no slot") != std::string::npos, "real_plan_check_no_slot",
+              fault.empty() ? std::string("no fault") : fault);
+    }
 
     // The parts on their own. The shared expert's request carries nothing of the routed half:
     // no routes (all eight ids are 0, which a routed request refuses), no slots, no output.
@@ -5606,6 +5693,7 @@ void test_full_walk() {
     RealSublayerResult sub;
     sub.passed = sub.ran_host_reference = sub.host_compared = sub.routes_match_host = true;
     sub.dispatches_as_planned = sub.slot_layouts_as_planned = sub.routes_same_in_every_run = true;
+    sub.f11_control_compared = sub.f11_candidate_compared = sub.untraced_compared = true;
     for (auto &row : layers) {
         if (row.group != ExpertGroup::kMain) continue;
         sub.layer = row.layer;
@@ -5663,6 +5751,25 @@ void test_full_walk() {
         two.record(0, untraced, more);
         CHECK(two.failed == 1 && more.count == 3 && more.first.back().comparison == "untraced",
               "full_untraced_difference", "the run without trace against the traced run");
+        // A comparison of the device's runs that did not run leaves a difference that found
+        // nothing: each of the three missing is a failure of its own, though nothing differs.
+        CHECK(device_runs_held(untraced) == false && device_runs_held(planned) == false, "full_runs_held_premise",
+              "a difference or a broken plan must not hold");
+        const char *const names[3] = {"full_missing_control_comparison", "full_missing_candidate_comparison",
+                                      "full_missing_untraced_comparison"};
+        for (int missing = 0; missing < 3; ++missing) {
+            RealSublayerResult skipped = sub;
+            skipped.ran_host_reference = skipped.host_compared = true;
+            CHECK(device_runs_held(skipped), names[missing], "the fixture must hold with every comparison run");
+            bool *const flag[3] = {&skipped.f11_control_compared, &skipped.f11_candidate_compared, &skipped.untraced_compared};
+            *flag[missing] = false;
+            FullLayer three(ExpertGroup::kMain, 0);
+            const auto before = more.count;
+            three.record(0, skipped, more);
+            CHECK(!device_runs_held(skipped) && three.failed == 1 && more.count == before + 1 &&
+                      more.first.back().difference.stage == "comparisons",
+                  names[missing], "a comparison that did not run passed as one that found nothing");
+        }
     }
     auto &diff = sub.f11_candidate_vs_bf16;
     diff.stage = "routed_down_f32";
@@ -5674,6 +5781,199 @@ void test_full_walk() {
     CHECK(bad.count == 3 && bad.first.back().target.expert == 107 && bad.first.back().projection == 1 &&
               bad.first.back().difference.rank == 3 && bad.first.back().difference.element == 35,
           "full_ranked_failure", "rank, expert, projection and element");
+}
+
+// What real_sublayer.h checks around a sublayer of the checkpoint that a host can run: the
+// tensors it reads for the host reference, the slots the store gives it, the comparison of the
+// BF16 run with the host reference, and the figures a full report gathers from many.
+void test_real_sublayer_checks() {
+    using namespace stbl::models::qwen4_moe::metal;
+    using fixtures::compare_with_host;
+    using fixtures::RealSublayerResult;
+    ComputeError err;
+    const auto has = [](const std::string &s, const char *part) { return s.find(part) != std::string::npos; };
+
+    // The host reference's tensors: every word finite, whatever the shape says.
+    {
+        using fixtures::nonfinite_source_fault;
+        // The largest finite values, the smallest subnormals and both zeros.
+        const std::vector<uint16_t> finite = {0x0000u, 0x8000u, 0x0001u, 0x8001u, 0x7f7fu, 0xff7fu, 0x3f80u};
+        CHECK(nonfinite_source_fault("t", finite).empty(), "host_source_finite", nonfinite_source_fault("t", finite));
+        for (const uint16_t bad : {uint16_t{0x7f80u}, uint16_t{0xff80u}, uint16_t{0x7fc0u}, uint16_t{0xffc1u}, uint16_t{0x7f81u}}) {
+            std::vector<uint16_t> words = finite;
+            words.push_back(0x3f80u);
+            words.push_back(bad);
+            words.push_back(0x3f80u);
+            char want[64];
+            snprintf(want, sizeof want, "0x%04x at word 8", bad);
+            const std::string fault = nonfinite_source_fault("mlp.gate.weight", words);
+            CHECK(has(fault, "mlp.gate.weight") && has(fault, want), "host_source_nonfinite",
+                  fault.empty() ? "word " + std::to_string(bad) + " was taken as a finite value" : fault);
+        }
+    }
+
+    // The slot the store gives for an expert must be that expert's, of that layer and group.
+    {
+        using fixtures::expert_slot_fault;
+        using stbl::metal::weights::ExpertGroup;
+        stbl::metal::weights::ExpertDescriptor desc;
+        desc.group = ExpertGroup::kMain;
+        desc.group_layer = 12;
+        desc.expert = 77;
+        CHECK(expert_slot_fault(desc, ExpertGroup::kMain, 12, 77).empty(), "slot_identity_same",
+              expert_slot_fault(desc, ExpertGroup::kMain, 12, 77));
+        CHECK(has(expert_slot_fault(desc, ExpertGroup::kMain, 12, 78), "expert 77 of main layer 12 for expert 78"),
+              "slot_identity_expert", "another expert was taken");
+        CHECK(has(expert_slot_fault(desc, ExpertGroup::kMain, 13, 77), "for expert 77 of main layer 13"),
+              "slot_identity_layer", "another layer was taken");
+        CHECK(has(expert_slot_fault(desc, ExpertGroup::kMtp, 12, 77), "for expert 77 of mtp layer 12"),
+              "slot_identity_group", "another group was taken");
+    }
+
+    // A sublayer, its host reference, and a BF16 run that is that reference laid out like a
+    // fully traced run.
+    MoeSublayerShape shape;
+    shape.routed.hidden = 512;
+    shape.routed.inter = 512;
+    shape.shared_inter = 512;
+    const int32_t hidden = shape.routed.hidden;
+    const size_t h = 512;
+    const std::vector<uint32_t> loaded = {0, 3, 17, 31, 42, 64, 77, 99, 128, 129, 150, 200, 201, 230, 254, 255};
+    const auto scenarios = fixtures::sublayer_scenarios(loaded, 5, 9301ull);
+    const auto experts = fixtures::make_routed_experts(hidden, shape.routed.inter, loaded, 9302ull, 0.03);
+    const auto x = fixtures::make_sublayer_input(hidden, 9303ull);
+    const auto router = fixtures::make_router(hidden, 256, scenarios[0].rows, fixtures::kUnloadedBoost, 9304ull);
+    const fixtures::SharedExpertWeights shared = fixtures::make_shared_expert(hidden, shape.shared_inter, 0.0f, 9305ull);
+    fixtures::SublayerReference ref;
+    const bool ref_ok = fixtures::moe_sublayer_ref(shape, router, shared, experts, x.data(), nullptr, ref);
+    CHECK(ref_ok && ref.routes.top_k == 8u, "real_host_ref", "the reference failed");
+    if (!ref_ok) return;
+    const RouteSelection routes = ref.routes;
+    fixtures::SublayerImage like;
+    like.shape = shape;
+    CHECK(moe_sublayer_layout(shape, kMoeTraceF32 | kMoeTraceTerms | kMoeTraceGated, like.layout, err), "real_host_layout",
+          err.format());
+    like.scratch.assign(like.layout.total_bytes, fixtures::kRunScratchCanary);
+    like.out.assign(h, 0xEEEEu);
+    fixtures::SublayerImage run = reference_image(like, ref);
+    run.sig_anchored = false;
+    run.sig_anchor_bits = 0;
+    const auto fresh = [&]() {
+        RealSublayerResult r;
+        for (uint32_t t = 0; t < 8; ++t) r.expert_ids[t] = routes.expert_ids[t];
+        return r;
+    };
+
+    RealSublayerResult good = fresh();
+    compare_with_host(run, routes, ref, true, good);
+    CHECK(good.host_compared && good.routes_match_host && !good.bf16_vs_host.found && good.host_reference_error.empty() &&
+              good.unanchored_class == "none" && good.silu_values == 8u * 512u + 512u &&
+              good.exp_vs_host.silu_max_ulp == 0u && !good.exp_vs_host.sig_rounds_apart,
+          "real_host_compare_holds", good.bf16_vs_host.text + good.host_reference_error);
+
+    // The host cannot select routes: no routes were built, so there is no count of experts to
+    // compare, and the failure is the reference's.
+    {
+        const std::vector<uint16_t> nan_router(router.size(), 0x7fc0u);
+        fixtures::SublayerReference none;
+        const bool none_ok = fixtures::moe_sublayer_ref(shape, nan_router, shared, experts, x.data(), nullptr, none);
+        CHECK(!none_ok && none.routes.top_k == 0u, "real_host_no_routes_premise",
+              "a router of NaNs must leave the host without routes");
+        RealSublayerResult r = fresh();
+        compare_with_host(run, routes, none, none_ok, r);
+        CHECK(!r.host_compared && !r.routes_match_host && r.bf16_vs_host.found && r.bf16_vs_host.stage == "host_reference" &&
+                  has(r.host_reference_error, "could not select routes") && !has(r.bf16_vs_host.text, "numbers of experts"),
+              "real_host_no_routes", r.bf16_vs_host.stage + ": " + r.bf16_vs_host.text);
+        // Routes the host did select and the device did not are still a route difference.
+        RouteSelection other = routes;
+        other.expert_ids[2] = 99u;
+        r = fresh();
+        compare_with_host(run, other, ref, true, r);
+        CHECK(!r.host_compared && r.bf16_vs_host.stage == "routes" && r.bf16_vs_host.rank == 2u &&
+                  has(r.host_reference_error, "the host selects routes"),
+              "real_host_other_routes", r.bf16_vs_host.text);
+    }
+
+    // A traced layout that lost a region it must have, its scratch shrunk to match: image_fault
+    // takes it, and the reference must not be written into it.
+    {
+        fixtures::SublayerImage lost = run;
+        lost.layout.gated_bf16 = kNoScratchRegion;
+        lost.layout.total_bytes -= h * 2u;
+        lost.scratch.resize(lost.layout.total_bytes);
+        const std::string tiled = fixtures::image_fault(lost, fixtures::sublayer_regions(lost.layout, shape), "actual");
+        CHECK(tiled.empty(), "real_host_lost_region_premise", "image_fault refuses the layout: " + tiled);
+        RealSublayerResult r = fresh();
+        compare_with_host(lost, routes, ref, true, r);
+        CHECK(!r.host_compared && r.bf16_vs_host.found && r.bf16_vs_host.stage == "layout" &&
+                  has(r.host_reference_error, "region gated_bf16 is not in the layout") && !r.unanchored_compared,
+              "real_host_lost_gated", r.bf16_vs_host.text);
+        lost = run;
+        lost.layout.routed_layout.silu_f32 = kNoScratchRegion;
+        r = fresh();
+        compare_with_host(lost, routes, ref, true, r);
+        CHECK(!r.host_compared && r.bf16_vs_host.stage == "layout" && has(r.host_reference_error, "routed_silu_f32") &&
+                  r.silu_values == 0u,
+              "real_host_lost_silu", r.bf16_vs_host.text);
+        lost = run;
+        lost.layout.sig_f32 = lost.layout.total_bytes - 2u;
+        r = fresh();
+        compare_with_host(lost, routes, ref, true, r);
+        CHECK(!r.host_compared && r.bf16_vs_host.stage == "layout" && has(r.host_reference_error, "sig_f32 runs past"),
+              "real_host_region_past_end", r.bf16_vs_host.text);
+        lost = run;
+        lost.layout.routed_layout.down_bf16_stride = lost.layout.total_bytes / 4u;
+        r = fresh();
+        compare_with_host(lost, routes, ref, true, r);
+        CHECK(!r.host_compared && has(r.host_reference_error, "routed_down_bf16 runs past"), "real_host_ranked_past_end",
+              r.bf16_vs_host.text);
+        lost = run;
+        lost.scratch.pop_back();
+        r = fresh();
+        compare_with_host(lost, routes, ref, true, r);
+        CHECK(!r.host_compared && r.bf16_vs_host.stage == "layout", "real_host_short_scratch", r.bf16_vs_host.text);
+        // A reference shorter than the shape is the reference's fault.
+        fixtures::SublayerReference short_ref = ref;
+        short_ref.routed.silu_f32[5].pop_back();
+        r = fresh();
+        compare_with_host(run, routes, short_ref, true, r);
+        CHECK(!r.host_compared && r.bf16_vs_host.stage == "host_reference" &&
+                  has(r.host_reference_error, "routed_silu_f32 is short at rank 5"),
+              "real_host_short_reference", r.bf16_vs_host.text);
+    }
+
+    // The figures of a full report: a comparison that failed on a SiLU value no exp gives has
+    // measured it at the largest distance there is, and it must not reach the maxima of the
+    // comparisons that held.
+    {
+        fixtures::SublayerImage nan_run = run;
+        const uint64_t at = run.layout.routed + run.layout.routed_layout.silu_f32;
+        const uint32_t nan_bits = 0x7fc00000u;
+        memcpy(nan_run.scratch.data() + at, &nan_bits, 4);
+        RealSublayerResult bad = fresh();
+        compare_with_host(nan_run, routes, ref, true, bad);
+        CHECK(bad.host_compared && bad.bf16_vs_host.found && bad.bf16_vs_host.stage == "routed_silu_f32" &&
+                  bad.exp_vs_host.silu_max_ulp > kExpMaxUlp,
+              "real_host_nan_silu", bad.bf16_vs_host.text + ", SiLU " + std::to_string(bad.exp_vs_host.silu_max_ulp) + " ULP");
+        RealSublayerResult apart = good;
+        apart.bf16_vs_host.found = true;
+        apart.exp_vs_host.sig_ulp = 9u;
+        apart.exp_vs_host.sig_rounds_apart = true;
+        RealSublayerResult held = good;
+        held.exp_vs_host.silu_max_ulp = 2u;
+        held.exp_vs_host.sig_ulp = 1u;
+        RealSublayerResult uncompared = fresh();
+        uncompared.exp_vs_host.silu_max_ulp = 77u;
+        fixtures::HostExpTally tally;
+        for (const RealSublayerResult *r : {&bad, &held, &apart, &good, &uncompared}) tally.add(*r);
+        CHECK(tally.compared == 4u && tally.matched == 2u && tally.silu_max_ulp == 2u && tally.sig_max_ulp == 1u &&
+                  tally.sig_rounds_apart == 0u && tally.differing == 2u &&
+                  tally.differing_silu_max_ulp == bad.exp_vs_host.silu_max_ulp && tally.differing_sig_max_ulp == 9u &&
+                  tally.differing_sig_rounds_apart == 1u,
+              "real_host_tally_apart",
+              "matched " + std::to_string(tally.matched) + " with SiLU " + std::to_string(tally.silu_max_ulp) + ", sigmoid " +
+                  std::to_string(tally.sig_max_ulp) + ", " + std::to_string(tally.sig_rounds_apart) + " rounded apart");
+    }
 }
 
 // The sublayer's fixtures (sublayer_fixtures.h) and the comparison of two runs
@@ -6479,6 +6779,7 @@ int main() {
     test_sweep_targets_and_coverage();
     test_smoke_accounting();
     test_full_walk();
+    test_real_sublayer_checks();
     test_sublayer_fixtures_and_compare();
 
     if (g_failures == 0) {

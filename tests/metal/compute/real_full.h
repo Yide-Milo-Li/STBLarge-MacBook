@@ -167,10 +167,8 @@ struct FullLayer {
     void record(uint32_t input, const RealSublayerResult &r, FullFailures &failures) {
         experts.insert(r.expert_ids, r.expert_ids + 8);
         const bool valid = r.layer == layer && input < kFullInputs && inputs.insert(input).second;
-        const bool runs_held = r.dispatches_as_planned && r.slot_layouts_as_planned && r.routes_same_in_every_run;
-        if (valid && r.passed && r.ran_host_reference && r.host_compared && r.routes_match_host && !r.nonfinite_outputs &&
-            runs_held && !r.bf16_vs_host.found && !r.f11_control_vs_bf16.found && !r.f11_candidate_vs_bf16.found &&
-            !r.untraced_vs_traced.found) {
+        if (valid && r.passed && r.ran_host_reference && r.host_compared && r.routes_match_host && !r.bf16_vs_host.found &&
+            device_runs_held(r)) {
             return;
         }
         ++failed;
@@ -190,6 +188,8 @@ struct FullLayer {
             d.found = true;
             d.stage = !valid                                                ? "input_coverage"
                       : !r.ran_host_reference || !r.host_compared            ? "host_reference"
+                      : !r.f11_control_compared || !r.f11_candidate_compared ||
+                                !r.untraced_compared                          ? "comparisons"
                       : !r.routes_match_host                                  ? "routes"
                       : r.nonfinite_outputs                                   ? "nonfinite_output"
                       : !r.dispatches_as_planned                              ? "dispatches"
