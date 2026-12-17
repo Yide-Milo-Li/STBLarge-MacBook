@@ -12,7 +12,9 @@ make -C stbl/metal/compute test-real-smoke CKPT="$CKPT"
 ```
 
 The target runs seeds 1, 2 and 42 in order and stops at the first failure.
-For a single seed, run `make -C stbl/metal/compute test-real CKPT="$CKPT" MODE=smoke SEED=2`.
+Set `SMOKE_SEEDS` to run other seeds; an empty list is refused with exit
+status 2. For a single seed, run
+`make -C stbl/metal/compute test-real CKPT="$CKPT" MODE=smoke SEED=2`.
 The default mode of `test-real` remains `sample`.
 
 ### What a smoke pass covers
@@ -40,14 +42,23 @@ especially after an early stop.
 
 All three seeds passed on Apple M5 Pro at `0449cf7`. Each seed recorded
 2,916 comparisons, 1,296 path checks and eight sublayers, with zero
-differences or path mismatches. For a failure, check `error`, `slot_failures`
-and each sublayer's `first_difference`.
+differences or path mismatches. For a failure, check `error`, `slot_failures`,
+`sweep_failures` and each sublayer's `first_difference`.
+
+Each slot also runs through the full sweep's unit on the reused sweep
+buffers, with the checks the full sweep makes. `coverage.sweep` totals
+them, `coverage.sweep_failure_count` counts their failures, the top-level
+`sweep_failures` keeps the first of them, and each slot's `sweep_failures`
+counts its own. A slot's `passed` includes the sweep.
 
 Each seed loads the whole 935,252,630-byte exception list. The separate
 six-dispatch timing run reuses 8,587,264 bytes of device buffers. Across
 the three seeds, the host reference averaged 1.27–1.28 ms per slot on the
 M5 Pro. This falls below the 5 ms budget for checking every slot in a full
-sweep. The projected time covers the projection walk only.
+sweep. `cost_per_slot_ms.host_reference_within_budget` records whether the
+measured mean stays under `host_reference_budget_ms`; the full sweep checks
+every slot (`full_sweep_host_reference_stride` is 1). The projected time
+covers the projection walk only.
 
 ## Full sweep
 
@@ -115,8 +126,10 @@ Run the suite with the same checkpoint and stores as the smoke test.
 make -C stbl/metal/compute test-real-faults CKPT="$CKPT" SEED=1
 ```
 
-The suite starts `test_real --mode faults --fault NAME` six times. Each
-process opens the stores and loads the global exception list. The slot
+The suite starts `test_real --mode faults --fault NAME` once for each of
+the six names below, then runs `none` a seventh time with a regular file in
+place of its runs directory. Each process opens the stores and loads the
+global exception list. The slot
 cases use main layer 0, expert 0 and the smoke projection inputs. The
 sublayer cases use input 0 of the same layer and recompute the routes.
 Each probe changes only a private buffer or a copy of the candidate
@@ -132,6 +145,10 @@ request. The clean sublayer must still pass all its comparisons.
 | `rank-permutation` | Swapping IDs and weights for ranks 0/1 and then 0/4 must first differ at `routed_gate_up_f32`, rank 0. The 0/4 exchange must leave `out` unchanged. |
 
 The checker requires exit 0 for `none` and exit 1 for each injected fault.
+The seventh run must exit 1 with `error.stage` `report`, field `runs_dir`,
+and `report_write` `{"json": true, "runs_copy": false}`: its comparisons
+pass, but the report at `--json` must say that the run failed because its
+copy could not be written.
 An unrelated failure, a crash or a missing comparison fails the suite.
 For a ranked difference, `expert` identifies the expert originally routed
 at that rank. Ranks 0 and 4 share a two-term accumulator, so their exchange
@@ -145,28 +162,226 @@ also exercises the probes on synthetic weights without a checkpoint.
 
 ## Report schema
 
-Reports from `test-real`, `test-real-smoke` and `test-metal` carry
-`schema_version`. Version 3 keeps the field names of version 2 but changes
-what some of them count, so do not compare these fields across the two
-versions. The committed `phase2.5-m5pro-*.json` reports and the smoke runs
-at `0449cf7` are version 2.
+Reports from `test-real`, `test-real-smoke`, `test-real-faults` and
+`test-metal` carry `schema_version`. This section describes version 3.
+Version 3 keeps the field names of version 2, but several of them count
+other things, so do not compare those fields across the two versions; the
+older scopes are under "Changes from schema 2". `check_failure_report.py`
+refuses a report whose `schema_version` is not the integer 3. Every
+committed `docs/metal/phase2.*-m5pro-*.json` report, and the smoke runs at
+`0449cf7`, are version 2.
 
-- `sublayer_smoke.silu_values` in a sample report, and `silu_values` of each
-  smoke or full sublayer, count the SiLU values that were measured against
-  the host. `silu_values_expected` holds the population. Without a compared
-  host reference the exp-stage figures are `null` instead of 0.
-- `unique_coverage` in a sample report is the union of the three standalone
-  slots and the sublayer's eight routed experts. The standalone part alone
-  is under `unique_coverage.standalone`.
-- `sublayers_vs_host.comparisons` in the `test-metal` sublayer report counts
-  the host comparisons that found no difference. Its distances cover only
-  those comparisons.
-- `combine.sigmoid_max_ulp_vs_host` in the same report covers the gates
-  whose sigmoid is a normal number on the host and on the device.
-  `combine.sigmoid_max_ulp_population` gives the counts left out.
-- A sublayer comparison that did not run is `"not run: <reason>"` in
-  `first_difference`, and `comparisons_ran` says which ran. In a full
-  report, the exp-stage maxima cover the sublayers counted in
-  `coverage.sublayers_host_matched`: host comparisons that ran and found no
-  difference. A comparison that found one may have measured a value no exp
-  gives, so its figures are under `coverage.host_differing` instead.
+### Writing a report
+
+Every argument of `test_real` is an option followed by its value. An unknown
+option, an option given twice, a missing or empty value, or a value that
+starts with `--` ends the run with exit status 2 and `error.stage` `usage`.
+`error.field` is the option without its dashes (`runs-dir`,
+`phase0-kernels`), or `arguments` for an unknown option or an argument that
+is not an option, so `--phase0-kernels ""` is a usage error.
+`make test-real-negative` makes 24 such runs, and runs with missing or
+unusable files, and requires each exit status and a parseable failed report.
+
+A report an earlier run left at `--json` is removed when the run starts,
+and the run never removes `--json` afterwards. The copy under
+`--runs-dir`/`<run_id>`/ is written first, then the one at `--json`. Every
+report has `report_write: {"json": ..., "runs_copy": ...}`: `true` for a copy
+that was written, `false` for one that could not be, `null` for one that was
+not asked for. When the run itself passed but a copy could not be written,
+the other copy says `passed: false`, with `error.stage` `report` and
+`error.field` `runs_dir` or `json`. A run that failed keeps its own `error`.
+When `--json` cannot be written, the runs copy is rewritten to say so, or
+removed if that fails too. A full report sets `gate_closed` only in a copy
+that says the run passed.
+
+A run that stops early keeps the work done so far beside its `error`. A
+smoke report keeps its finished slots and sublayers, with
+`coverage.slots_planned` and `coverage.sublayers_planned`. A full report
+keeps its results so far. A sample report keeps `standalone` (with
+`slots_planned`), `expert_trace` and `additional_experts` of the experts that
+finished, and `sublayer_smoke: null`. A sample run stops with stage
+`sample_parity_coverage` when a standalone projection left out a kernel
+variant or an exception binding.
+
+### Sublayers of `test_real`
+
+The `sublayer_smoke` object of a sample report and each entry of
+`sublayers` in a smoke or full report describe one sublayer run four times
+on the same routes: BF16 with the full trace, F11 on the control kernels
+with the trace, F11 on the candidate kernels with the trace, and F11 on the
+candidate kernels without trace. `runs` lists them with the kernels each
+asked for (`kernels_are` is `requested`), their dispatch counts and their
+scratch. The sample's `router_dispatches` and `sublayer_dispatches` are the
+first, BF16 run's.
+
+`passed` requires, when the host reference was asked for, a host comparison
+that ran with the host's routes equal to the device's and found no
+difference. It also requires that both traced F11 runs equal the BF16 run at
+every stage, that the untraced run equals it at every BF16 stage and the
+output, `dispatches_as_planned`, `slot_layouts_as_planned`,
+`routes_same_in_every_run` and no nonfinite output. `slot_layouts_as_planned`
+is also false when a run's plan put a route on another slot, layout or
+exception binding, or handed the dispatcher other kernels than the run asked
+for; `plan_fault` then names the run and the fault.
+
+In the `ms` of a smoke or full entry, `device` adds the time of the four
+router submissions with the route selection to that of the four sublayer
+submissions (with the probes, in faults mode). `load` covers the eight
+routed slots, `host_reference` reading the router and the shared expert from
+the checkpoint and computing the reference, and `stage` the staged residents.
+
+The exp-stage fields describe the BF16 run against the host reference.
+`silu_values` counts the SiLU values that were measured, and is 0 without a
+host comparison. `silu_values_expected` (top_k x inter + shared_inter) and
+`exp_max_ulp_allowed` are always set. `silu_max_ulp_vs_host`,
+`silu_values_beyond_bound`, `sig_ulp_vs_host` and
+`sig_rounds_apart_from_host` are `null` without a host comparison.
+`host_comparison_policy` states the rule: the exp stages by ULP distance
+within `exp_max_ulp_allowed`, zero and subnormal values on both sides 0 ULP
+apart, and `exp_value_rule` checked first, so that a SiLU that is not
+finite, or a sigmoid outside +0.0 to 1.0, differs at any distance.
+
+`comparisons_ran` says which of the four comparisons ran: `bf16_vs_host`,
+`f11_control_vs_bf16`, the candidate (`f11_dec4_vs_bf16` in a sample report,
+`f11_candidate_vs_bf16` in smoke and full) and `untraced_vs_traced`. Each key
+of `first_difference` holds, in this order of precedence:
+
+1. a difference that was found: its text in a sample report, an object with
+   `stage`, `rank`, `expert`, `element`, `expected_bits`, `actual_bits` and
+   `text` in a smoke or full report;
+2. `null` when the comparison ran and found no difference;
+3. `"not run"`, or `"not run: <reason>"` when the reason is known.
+
+`bf16_vs_host` can hold a difference although `comparisons_ran.bf16_vs_host`
+is false: stage `routes` or `route_weight_f32` when the host selects other
+routes than the device's logits gave, `host_reference` when the host could
+not select routes or compute the reference, and `layout` when the BF16 run's
+traced layout cannot hold the reference. `host_reference_error` says which.
+
+In a full report the exp-stage maxima under `coverage` (`silu_max_ulp_vs_host`,
+`sig_max_ulp_vs_host`, `sig_rounds_apart`) cover the sublayers counted in
+`coverage.sublayers_host_matched`: host comparisons that ran and found no
+difference, `null` when there is none. A comparison that found a difference
+may have measured a value no exp gives, so its figures are under
+`coverage.host_differing` instead.
+
+### Coverage of a sample report
+
+`unique_coverage` is the union of the three standalone slots and the
+sublayer's eight routed experts. A routed expert that is also a standalone
+target counts once in `unique_slots`, `unique_projections`, `packed_bytes`
+and `exception_bytes`. `standalone` and `sublayer_routed` give the two parts
+(`sublayer_routed.slots_also_standalone` the overlap).
+`f11_variants_per_projection` (`min`, `max`, `projection_runs`) counts the
+kernel variants of the standalone and chained projections only, and
+`standalone_comparisons` and `standalone_path_checks` cover the same
+projections; the sublayer's runs are in `sublayer_smoke`.
+`global_exc_bin_bytes` is the size of the whole exception list, not the part
+the run read.
+
+### The sublayer report of `test-metal`
+
+`submissions` counts the batches the test committed itself and waited for
+successfully, a batch committed against a check included once it completed
+(`submissions_counted` says so). Combines through `Dispatcher::run_combine`
+are submissions too and are not counted. `cases` lists 13 cases, among them
+`sublayer_dispatch_writes`, which runs every dispatch of a sublayer on its
+own.
+
+- `combine.sigmoid_max_ulp_vs_host` is the largest distance over the gates
+  whose FP32 sigmoid is a normal number on the host and on the device and
+  within the bound, `null` if there is none.
+  `combine.sigmoid_classes` puts every finite gate in one class:
+  `both_normal`, `host_subnormal_device_nonzero` (each with `gates` and
+  `max_ulp`), `both_zero`, `host_subnormal_flushed` (+0.0 for a host
+  subnormal) and `refused`. `combine.sigmoid_max_ulp_population` gives the
+  host's counts (`host_normal`, `host_subnormal`, `host_zero`) and, in
+  `host_subnormal_on_device`, what a separate measurement of the subnormal
+  gates gave: `zero`, `subnormal`, `normal` within the bound, and `illegal`
+  for a value the comparison refuses, each `null` when not measured. That
+  measurement must classify each gate as the sweep did.
+- `sublayers_vs_host.comparisons_attempted` counts the host comparisons
+  asked for, `comparisons_completed` those that ran on a sound, fully traced
+  run, and `comparisons` those that found no difference. `silu_max_ulp`,
+  `sigmoid_max_ulp` and `sigmoid_rounded_apart` cover the last alone, and are
+  `null` when there is none. `unanchored.runs` counts the same runs.
+- `sublayers_vs_host.boundary_gate` is the first gate whose normal sigmoid
+  rounds to another BF16 word than the host's within the bound, or else the
+  first gate at a rounding boundary on the host. `rounds_apart_examples`
+  gives the first such gate by cause (`normal`, `flushed`), `null` when there
+  is none. `boundary_gate_rounds_apart` is `null` when the comparison did
+  not run. `gate_sublayers` says whether the fixture was available, which
+  gates the gate sublayers took and whether each completed.
+  `boundary_gate_controlled_element.control_held` says whether the element
+  had a shared value of 1.0 and a routed sum of +0.0; its `out` and
+  `unanchored_reference_out` are `null` otherwise.
+- In `qwen4_sublayer`, `router_dispatches`, `sublayer_dispatches`,
+  `scratch_bytes`, `routes` and `route_sync_single_unwarmed_us` come from the
+  first scenario's untraced BF16 run, and are `null` when it did not
+  complete. Each entry of `timing_samples.configurations` comes from that
+  configuration's own untraced run: `sampled` says whether it completed,
+  `gpu_us` (and the matching `single_unwarmed_gpu_us` key) is its time or
+  `null`. `weight_layout` and `exception_binding` are what that run's plan
+  resolved every route to, and `requested_gate_up_variant` and
+  `requested_down_variant` the kernels its plan handed the dispatcher
+  (always `null` for BF16); each is `null` when the run did not complete or
+  its plan did not match the configuration, which fails the case.
+
+### Changes from schema 2
+
+Schema 2 changed while it was current, so the form of a version 2 report
+follows from its `repo_revision`. The reports that exist are these:
+
+| Report | Revision | Form |
+|---|---|---|
+| `phase2.3-m5pro-bench-run*.json`, `phase2.3-m5pro-stage-scan.json` | `55e0f9d`, `28a3a2e` | Benchmark and scan reports; none of the fields below |
+| `phase2.4-m5pro-routed.json` | `7f6fbd6` | Routed report before `submissions_by_kind` and `weighted_sum_subnormal` |
+| `phase2.5-m5pro-real-sample.json`, `phase2.5-m5pro-sublayer.json` | `cad5e42` | Three-run real sublayer; sublayer report without `sublayers_vs_host` |
+| Smoke reports at `0449cf7` (not committed) | `0449cf7` | Three-run real sublayer with `silu_values` |
+
+What those reports, and later ones where named, count differently:
+
+- Routed report at `7f6fbd6`: `submissions` counted the routed submissions
+  only, not the standalone weighted-sum and SwiGLU ones. From `a4a91b0` on,
+  still in schema 2, it is the sum of the three kinds in
+  `submissions_by_kind`, and `weighted_sum_subnormal` is reported.
+- Real sublayer at `cad5e42` and `0449cf7`: three traced runs (BF16, F11 on
+  the control and on the candidate kernels), no untraced run. The sample's
+  `router_dispatches` and `sublayer_dispatches` were those of the last run,
+  the F11 candidate's. `passed` did not include the untraced comparison, the
+  dispatch and layout checks or `routes_same_in_every_run`; the plan check
+  (`plan_fault`) came at `9af68f0`, in schema 3. `ms.device` covered three
+  router and three sublayer submissions, and `ms.host_reference` built the
+  reference from the staged residents instead of the checkpoint's tensors.
+- `silu_values` at `0449cf7` was the population from the shape (top_k x
+  inter + shared_inter), and `null` in a smoke entry without a host
+  reference. It now counts measured values, 0 without a host comparison; the
+  population is `silu_values_expected`. The `cad5e42` sample report has
+  neither field.
+- `unique_coverage` at `cad5e42` counted the three standalone slots only
+  (`unique_slots` 3, `unique_projections` 6).
+- `first_difference` held the forms of its revision; the precedence above
+  is that of the current code.
+- Full report: until `9af68f0`, `coverage.sig_rounds_apart` and the
+  exp-stage maxima covered every sublayer whose host comparison ran, those
+  that found a difference included; since then they cover
+  `coverage.sublayers_host_matched`, and `coverage.host_differing` holds the
+  others.
+- `combine.sigmoid_max_ulp_vs_host` at `cad5e42` covered every gate whose
+  host and device sigmoids both had a nonzero exponent, at any distance.
+  From `e2346a5` to `e82a041`, in schema 2 and 3, it covered every gate
+  within the bound: kept subnormals and gates where both values are zero
+  included, normal values beyond the bound left out. Since `e82a041` it
+  covers gates with both sigmoids normal within the bound, and
+  `combine.sigmoid_classes` counts the others.
+- The sublayer report at `cad5e42` has no `sublayers_vs_host`. When it was
+  added (`d97bbee`, schema 2) its `comparisons` counted every attempt, the
+  failed ones included; schema 3 reports count those that found no
+  difference, and `comparisons_attempted`, `comparisons_completed` and the
+  `null` distances came at `e82a041`.
+- `submissions` in the `cad5e42` sublayer report also counted batches whose
+  wait failed; it now counts completed batches only.
+- `qwen4_sublayer` at `cad5e42` has no `timing_samples`. Before `e82a041`
+  a timing that was not measured was written as 0, and `timing_samples`
+  took its layouts from a separate planning run and its variants from the
+  request.
