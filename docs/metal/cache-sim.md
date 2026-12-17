@@ -165,3 +165,6 @@ The tests cover:
 - A sweep report that adds up and is identical with 1 and 4 threads.
 - A sweep with `--keep-wrong` and `--evict-guesses`, whose runs all report
   both off.
+- A run whose report keeps its `--tail`, `--warmup` and flags, and a sweep with
+  no options over a trace with look-ahead scores: the default capacities,
+  modes, 200-token warm-up and derived tail parameters.

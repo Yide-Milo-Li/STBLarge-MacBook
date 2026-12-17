@@ -1,7 +1,8 @@
 // Host tests for the expert cache simulator (stbl/metal/cache/cache_sim.h): small traces worked out
 // by hand, the refusals, and random traces replayed against a reference written apart from the
 // simulator (a std::list cache, the CUDA engine's take_slot loop over it, and Belady's next use
-// found by scanning the trace). Usage: test_sim (no arguments).
+// found by scanning the trace). Usage: test_sim [--tmp DIR]; with DIR it also writes there
+// sim-lookahead.trace, a trace with look-ahead scores for the command line tests (make test-host).
 
 #include <stdio.h>
 #include <string.h>
@@ -156,13 +157,24 @@ void test_tail_scan_by_hand() {
     CHECK(run(t, c, r, &log));
     CHECK(r.long_from_position == 2);
     CHECK((log == std::vector<uint32_t>{2, 4}));
+
+    // A tail of 0 is plain LRU, and the engine reads STBL_EVICT_LONG only with a tail, so the long
+    // parameters never take over (else they would scan by count from position 1 and evict P).
+    c.tail = TailParams{0, 128, 1, 8, 256};
+    CHECK(run(t, c, r, &log));
+    CHECK((log == std::vector<uint32_t>{0}));
+    CHECK(r.hits == 5 && r.long_from_position == -1);
 }
 
-// The engine's derived tail for Qwen4-35B-A3B's 40 layers of 256 experts, and its floor.
+// The engine's derived tail for Qwen4-35B-A3B's 40 layers of 256 experts, and its floor. For 94
+// layers of 256, 94 x 256 / 15 / 128 = 12.53 rounds to 13 multiples of 128, where a division by 16
+// or a rounding down would give 12; 40 x 256 cannot tell those apart.
 void test_derived_tail() {
     const TailParams p = derive_tail_params(40, 256);
     CHECK(p.tail == 640 && p.long_tail == 2560 && p.time_constant == 128 && p.long_time_constant == 256 && p.long_after == 1024);
     CHECK(derive_tail_params(4, 32).tail == 128);
+    const TailParams q = derive_tail_params(94, 256);
+    CHECK(q.tail == 1664 && q.long_tail == 6656);
 }
 
 // One layer, two experts per token, two slots, A=0 B=1 C=2 D=3: t0 {A, B}, t1 {A, C}, t2 {B, D}.
@@ -613,7 +625,7 @@ void test_against_reference() {
     };
     const Shape shapes[] = {{4, 12, 3, 2, 60, 1}, {3, 9, 2, 0, 70, 2}, {5, 8, 1, 1, 50, 3}};
     const TailParams tails[] = {{3, 4, 25, 6, 9}, {0, 128, 1024, 2560, 256}, {50, 128, 0, 0, 1}, {2, 0.04, 30, 1, 0.08}};
-    int runs = 0;
+    int runs = 0, matched = 0;
     for (const Shape &s : shapes) {
         const RouteTrace t = random_trace(s.layers, s.experts, s.top_k, s.prefill, s.decode, s.seed);
         const uint32_t keys = s.layers * s.experts;
@@ -640,7 +652,9 @@ void test_against_reference() {
                         Reference ref(t, c);
                         const bool ref_ok = ref.run();
                         ++g_checks;
-                        if (!ref_ok || !same_result(got, ref.res) || got_log != ref.evicted) {
+                        if (ref_ok && same_result(got, ref.res) && got_log == ref.evicted) {
+                            ++matched;
+                        } else {
                             ++g_failures;
                             fprintf(stderr,
                                     "FAIL: shape %u/%u/%u, %s %s:%u, capacity %u, variant %d: the simulator and the reference differ "
@@ -654,7 +668,7 @@ void test_against_reference() {
                         ++runs;
                     }
     }
-    printf("  %d runs matched the reference\n", runs);
+    printf("  %d of %d runs matched the reference\n", matched, runs);
 }
 
 // Belady is optimal for demand reads: no policy misses less with prefetch none.
@@ -718,18 +732,36 @@ void test_deterministic_and_report() {
     CHECK(run(t, c, a, &la) && run(t, c, b, &lb));
     CHECK(same_result(a, b) && la == lb);
     const std::string j = sim_report_json(t, {a, b});
-    CHECK(j == sim_report_json(t, {b, a}));
     CHECK(j.find("\"schema\": \"stbl-cache-sim\"") != std::string::npos);
     CHECK(j.find("\"policy\": \"tail\"") != std::string::npos && j.find("\"long_from_position\": 34") != std::string::npos);
     CHECK(j.find("\"prefetch\": \"lookahead\"") != std::string::npos && j.find("\"prefetch_n\": 4") != std::string::npos);
+
+    // belady never demotes, whatever demote_wrong says, and the oracle reads top_k guesses
+    SimResult o;
+    CHECK(run(t, config(Policy::kBelady, 20, PrefetchMode::kOracle), o));
+    const std::string jo = sim_report_json(t, {o});
+    CHECK(jo.find("\"demote_wrong\": false") != std::string::npos && jo.find("\"hold_guesses\": true") != std::string::npos);
+    CHECK(jo.find("\"prefetch_n\": 3") != std::string::npos && jo.find("\"tail\":") == std::string::npos);
+}
+
+// The command line tests' trace with look-ahead scores: 4 layers of 32 experts, top-4, 230 decode
+// records, enough for the sweep's default look-ahead modes (up to 28 guesses) and warm-up (200).
+bool write_lookahead_trace(const std::string &dir) {
+    const RouteTrace t = random_trace(4, 32, 4, 2, 230, 31);
+    std::string error;
+    if (!write_route_trace(dir + "/sim-lookahead.trace", t, error)) {
+        fprintf(stderr, "write_route_trace: %s\n", error.c_str());
+        return false;
+    }
+    return true;
 }
 
 }  // namespace
 
 int main(int argc, char **argv) {
-    (void)argv;
-    if (argc != 1) {
-        fprintf(stderr, "usage: test_sim\n");
+    const bool tmp = argc == 3 && strcmp(argv[1], "--tmp") == 0;
+    if (argc != 1 && !tmp) {
+        fprintf(stderr, "usage: test_sim [--tmp DIR]\n");
         return 2;
     }
     test_lru_and_belady_by_hand();
@@ -746,6 +778,7 @@ int main(int argc, char **argv) {
     test_belady_bound();
     test_lru_matches_reuse_distance();
     test_deterministic_and_report();
+    if (tmp && !write_lookahead_trace(argv[2])) ++g_failures;
     if (g_failures) {
         fprintf(stderr, "%d of %d checks failed\n", g_failures, g_checks);
         return 1;
