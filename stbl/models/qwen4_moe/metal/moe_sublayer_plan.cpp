@@ -198,6 +198,32 @@ bool plan_moe_sublayer(const MoeSublayerRequest &req, MoeSublayerPlan &plan, Com
     // What this request writes outside the dispatch that reads a given weight matrix.
     const BufferSlice *written[2] = {&req.scratch_slice, do_combine ? &req.output_slice : nullptr};
 
+    // Weights that other submissions read and this request does not: the router's, and the
+    // shared expert's when the request leaves its part out. Whichever of them the request carries
+    // are kept clear of what it writes, as the resident slots are below. A slice that is not
+    // valid would overlap nothing, so it is refused first.
+    const auto keep_clear = [&](const BufferSlice &weights, const char *field, const char *what) {
+        if (!validate_buffer_slice(weights, 1ull, 1ull, field, err)) {
+            return false;
+        }
+        for (const BufferSlice *mine : written) {
+            if (mine && slices_overlap(*mine, weights)) {
+                return set_err(err, "overlap", std::string("scratch or output overlaps ") + what);
+            }
+        }
+        return true;
+    };
+    if (req.router && !keep_clear(req.router->weights.weights_slice, "router", "the router's weights")) {
+        return false;
+    }
+    if (req.shared && !do_shared) {
+        for (const ReadyProjection *p : {&req.shared->gate_up, &req.shared->down, &req.shared->gate_row}) {
+            if (!keep_clear(p->weights_slice, "shared", "the shared expert's weights")) {
+                return false;
+            }
+        }
+    }
+
     uint32_t dispatches = 0;
     if (do_shared) {
         if (!req.shared) {

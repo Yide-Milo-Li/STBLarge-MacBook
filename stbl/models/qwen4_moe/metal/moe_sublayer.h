@@ -152,8 +152,12 @@ struct MoeSublayerRequest {
     stbl::metal::compute::F11GemvVariant gate_up_variant = stbl::metal::compute::kF11ControlVariant;
     stbl::metal::compute::F11GemvVariant down_variant = stbl::metal::compute::kF11ControlVariant;
 
-    // kMoePartShared.
+    // kMoePartShared. A request without that part may still pass it: its weights are then kept
+    // clear of everything the request writes, as the resident slots are.
     const ReadySharedExpert *shared = nullptr;
+    // Optional, and read by no part: the router's weights of the layer, which the next token's
+    // router submission reads. When given, they are kept clear of everything the request writes.
+    const ReadyRouter *router = nullptr;
 
     // The input, the scratch and its layout are those of the router's request.
     const stbl::metal::compute::DeviceBuffer *input = nullptr;
@@ -207,7 +211,9 @@ struct MoeSublayerPlan {
 // Everything that can refuse a request without a device: the parts ("parts"), the shape, the
 // shared expert ("shared"), the ranges ("input", "scratch", "output", "overlap"), basic slice
 // bounds and non-overlap against any passed resident `slots` (including for non-routed staged
-// requests when slot_count > 0), whatever plan_routed_experts refuses, and each dispatch's view.
+// requests when slot_count > 0), against a passed `shared` whatever the parts, and against a
+// passed `router` ("router" for a slice that is not valid), whatever plan_routed_experts refuses,
+// and each dispatch's view.
 // Fills `plan`.
 bool plan_moe_sublayer(const MoeSublayerRequest &req,
                        MoeSublayerPlan &plan,

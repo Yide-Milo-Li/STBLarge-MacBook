@@ -3598,6 +3598,81 @@ void test_sublayer_plan() {
     r = req;
     r.output_slice = BufferSlice{700, res_bytes, 5242880 + 64, 4096};
     refused("sublayer_reject_output_in_shared", r, "overlap");
+    {
+        // A request without the shared part still keeps a shared expert it is given clear of
+        // what it writes, and every request keeps a router it is given clear: the routed and
+        // combine submission of the three-submission layout writes the output, and a lone gated
+        // part the scratch, after the shared expert ran and before the next token's router.
+        // Without them in the request, the same ranges plan: keeping them apart is the caller's.
+        const struct {
+            const char *name;
+            uint32_t parts;
+            bool writes_output;
+        } partial[] = {{"routed_combine", kMoePartRouted | kMoePartCombine, true},
+                       {"combine", kMoePartCombine, true},
+                       {"routed", kMoePartRouted, false},
+                       {"gated", kMoePartGated, false},
+                       {"all", kMoePartsAll, true}};
+        const BufferSlice in_shared{700, res_bytes, 5242880 + 64, 4096};
+        const BufferSlice in_router{700, res_bytes, 64, 4096};
+        for (const auto &p : partial) {
+            const std::string tag = std::string("sublayer_partial_") + p.name;
+            MoeSublayerRequest base = req;
+            base.parts = p.parts;
+            base.trace_flags = kMoeTraceGated;
+            base.scratch_slice.length_bytes = 69136 + 4096;
+            if (!p.writes_output) base.output_slice = BufferSlice{};
+            r = base;
+            r.router = &router;
+            accepted((tag + "_with_router_and_shared").c_str(), r);
+            // What the request writes, moved onto one of them.
+            for (const bool onto_router : {false, true}) {
+                const std::string onto = tag + (onto_router ? "_onto_router" : "_onto_shared");
+                const BufferSlice &target = onto_router ? in_router : in_shared;
+                r = base;
+                r.router = &router;
+                if (p.writes_output) {
+                    r.output_slice = target;
+                } else {
+                    r.scratch_slice = BufferSlice{700, res_bytes, target.offset_bytes, 69136 + 4096};
+                }
+                refused((onto + "_refused").c_str(), r, "overlap", onto_router ? "router" : "shared expert");
+                if (onto_router) {
+                    r.router = nullptr;
+                } else if ((p.parts & kMoePartShared) == 0) {
+                    r.shared = nullptr;
+                } else {
+                    continue;  // the shared part needs its expert
+                }
+                accepted((onto + "_not_given").c_str(), r);
+            }
+            // A router or a shared expert whose slice is not valid would protect nothing.
+            ReadyRouter bad_router = router;
+            bad_router.weights.weights_slice.buffer_id = kInvalidBufferId;
+            r = base;
+            r.router = &bad_router;
+            refused((tag + "_bad_router_slice").c_str(), r, "router");
+            if ((p.parts & kMoePartShared) == 0) {
+                ReadySharedExpert bad_shared = shared;
+                bad_shared.down.weights_slice.length_bytes = 0;
+                r = base;
+                r.shared = &bad_shared;
+                refused((tag + "_bad_shared_slice").c_str(), r, "shared");
+            }
+        }
+        // The router ends where the shared gate/up weights start, at 1,048,576: an output may end
+        // where the router does not reach and start where it ends, and a word into it is refused.
+        r = req;
+        r.parts = kMoePartRouted | kMoePartCombine;
+        r.router = &router;
+        r.shared = nullptr;
+        r.output_slice = BufferSlice{700, res_bytes, 1048576, 4096};
+        accepted("sublayer_partial_output_after_router", r);
+        r.output_slice.offset_bytes -= 2;
+        refused("sublayer_partial_output_on_last_router_word", r, "overlap", "router");
+        r.output_slice.offset_bytes = 0;
+        refused("sublayer_partial_output_on_first_router_word", r, "overlap", "router");
+    }
     r = req;
     r.output_slice = BufferSlice{600, 1ull << 30, 2 * slot_bytes + 128, 4096};  // expert 255, rank 0
     refused("sublayer_reject_output_in_slot", r, "overlap");
