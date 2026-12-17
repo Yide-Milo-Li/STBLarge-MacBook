@@ -213,8 +213,11 @@ struct ExpertCache::Impl {
             }
             const std::shared_ptr<Load> load = load_of[e.slot];
             if (info.waiters == 0 && !load->started) {
-                const auto it = std::find(prefetch_q.begin(), prefetch_q.end(), load);
-                if (it != prefetch_q.end()) prefetch_q.erase(it);
+                // Wherever it waits: a lookup that joined and left again moved it to the demand queue.
+                for (auto *queue : {&prefetch_q, &demand_q}) {
+                    const auto it = std::find(queue->begin(), queue->end(), load);
+                    if (it != queue->end()) queue->erase(it);
+                }
                 drop_load(load, "cancelled");
                 ++stats.cancelled_reads;
                 continue;
