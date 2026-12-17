@@ -220,6 +220,23 @@ struct SublayerRun : fixtures::SublayerImage {
 
 uint64_t g_submissions = 0;
 
+// The pattern of every case below whose check expects a commit, or an encode, to be refused:
+// when the check fails, the batch it ran on may be in flight, still writing what its request
+// named. It is waited for before anything it names is read or released, and the case then ends.
+// A batch that completes is counted as every committed batch that completes is. True when the
+// batch was in flight.
+bool settle_unexpected(const Dispatcher &disp, CommandBatch &batch, const char *tag) {
+    if (!batch.in_flight()) return false;
+    GemvTiming timing;
+    ComputeError e;
+    if (disp.wait(batch, timing, e)) {
+        ++g_submissions;
+    } else {
+        fail(tag, "a batch committed against the check: " + e.format());
+    }
+    return true;
+}
+
 // Who writes a region of the scratch (fixtures::sublayer_regions names them).
 enum RegionWriter : uint32_t {
     kByRouter = 1u << 0,   // logits
@@ -457,8 +474,16 @@ SublayerRun run_sublayer(const Dispatcher &disp,
         // commit is refused, and the batch stays open for another commit.
         if ((req.parts & kMoePartCombine) != 0) {
             ComputeError busy;
-            check(!disp.commit(batch, busy) && busy.field == "in_flight",
+            const bool committed = disp.commit(batch, busy);
+            check(!committed && busy.field == "in_flight",
                   "the combine was committed while the shared expert's submission was in flight");
+            if (committed) {
+                // Both are now in flight: nothing of this run is read until both have completed,
+                // and the run ends there.
+                settle_unexpected(disp, batch, tag.c_str());
+                settle_unexpected(disp, shared_batch, tag.c_str());
+                return out;
+            }
         }
         GemvTiming st;
         if (!disp.wait(shared_batch, st, err)) {
@@ -549,6 +574,9 @@ fixtures::SublayerImage expected_image(const fixtures::SublayerImage &like, cons
     fixtures::SublayerImage blank;
     blank.shape = like.shape;
     blank.layout = like.layout;
+    // reference_image writes a value into every trace region. A layout without one has no
+    // expected image: the empty scratch returned instead differs from every run (image_fault).
+    if (!missing_trace_region(like.layout).empty()) return blank;
     blank.scratch.assign(like.scratch.size(), kCanary);
     blank.out.assign(like.out.size(), kCanaryWord);
     return fixtures::reference_image(blank, ref);
@@ -587,31 +615,34 @@ uint32_t g_sig_rounded_apart = 0;
 // A traced BF16 run against its host reference: SiLU and the sigmoid by distance, every other
 // stage bit for bit. `ref` must be anchored at the run's own sigmoid (traced_sig_f32), or a
 // sigmoid that rounds to another word than the host's shows up as a difference in gated_bf16.
-void expect_host(const std::string &tag, const SublayerRun &run, const fixtures::SublayerReference &ref) {
+// True when the comparison was made and found no difference: what a caller builds on the run
+// afterwards (another reference's image, the unanchored tally) needs a run that got this far.
+bool expect_host(const std::string &tag, const SublayerRun &run, const fixtures::SublayerReference &ref) {
     const std::string what = "Metal BF16 path against the host reference: ";
     ++g_host_counts.attempted;
     if (!run.ok) {
         fail(tag.c_str(), what + (run.executed ? "the run failed its own checks" : "the run did not complete"));
-        return;
+        return false;
     }
     // The expected image has a value for every trace region: a run without one cannot be
     // compared, and is not taken for a run that agrees.
     const std::string missing = missing_trace_region(run.layout);
     if (!missing.empty()) {
         fail(tag.c_str(), what + "the run is not fully traced: its layout has no " + missing);
-        return;
+        return false;
     }
     ++g_host_counts.completed;
     fixtures::ExpStageDistance dist;
     std::string where;
     if (fixtures::first_image_difference(expected_image(run, ref), run, {}, {}, where, &dist)) {
         fail(tag.c_str(), what + where);
-        return;
+        return false;
     }
     ++g_host_comparisons;
     g_silu_max_ulp_vs_host = std::max(g_silu_max_ulp_vs_host, dist.silu_max_ulp);
     g_sig_max_ulp_vs_host = std::max(g_sig_max_ulp_vs_host, dist.sig_ulp);
     g_sig_rounded_apart += dist.sig_rounds_apart ? 1u : 0u;
+    return true;
 }
 
 // Both selections hold `top_k` routes, and the same ones: a selection of another size is not
@@ -749,15 +780,19 @@ void expect_boundary_gate_sublayer(const Dispatcher &disp,
     }
     uint32_t ulp = 0;
     const SigmoidVerdict verdict = judge_sigmoid(dev_sig, anchored.sig_f32, ulp);
-    CHECK(verdict == (expect_flushed ? SigmoidVerdict::kFlushed : SigmoidVerdict::kWithinBound), tag.c_str(),
+    const SigmoidVerdict want_verdict = expect_flushed ? SigmoidVerdict::kFlushed : SigmoidVerdict::kWithinBound;
+    CHECK(verdict == want_verdict, tag.c_str(),
           sigmoid_text(gate, dev_sig, anchored.sig_f32) +
               (expect_flushed ? ", which the combine kernel on its own flushed to zero"
                               : ", which the combine kernel on its own kept within the exp bound"));
+    // A sigmoid of another class is the difference: the comparisons below would measure the
+    // run against references built on it, and a wrong subnormal is no distance from the host's.
+    if (verdict != want_verdict) return;
     const bool apart = f32_to_bf16_rne(dev_sig) != f32_to_bf16_rne(anchored.sig_f32);
     CHECK(apart == expect_apart, tag.c_str(),
           "the sublayer's sigmoid of this gate does not round as the combine kernel's did on its own");
     const uint32_t apart_before = g_sig_rounded_apart;
-    expect_host(tag, run, anchored);
+    if (!expect_host(tag, run, anchored)) return;
     CHECK(g_sig_rounded_apart - apart_before == (apart ? 1u : 0u), tag.c_str(),
           "the comparison did not report how the sigmoid rounds");
     fixtures::ExpStageDistance dist;
@@ -1466,6 +1501,9 @@ int main(int argc, char **argv) {
     }
     const size_t kMissing = scenarios.size() - 1;  // the scenario whose best expert is not loaded
     std::vector<SublayerRun> bf16_runs(scenarios.size());
+    // Which of those runs their host comparison found no difference in: only those are tallied
+    // against the unanchored reference (tally_unanchored).
+    std::vector<bool> bf16_matched_host(scenarios.size(), false);
 
     // 1b. A sublayer on a gate of each kind the sweep above tells apart. The normal kind: the
     // first gate whose sigmoid this device rounds to another word than the host by a few ULP of
@@ -1535,7 +1573,7 @@ int main(int argc, char **argv) {
             CHECK(same_routes(bf16.selected, ref.routes, 8), tag.c_str(),
                   "routes from the device's logits are " + ids_text(bf16.selected.expert_ids, 8) + ", the host's " +
                       ids_text(ref.routes.expert_ids, 8));
-            expect_host(tag, bf16, ref);
+            bf16_matched_host[si] = expect_host(tag, bf16, ref);
             // The scenario's gate has the fixture's seeded noise in it. Its sigmoid rounds on a
             // device as on the host only when no value within the exp bound of the host's rounds
             // to another word: measured here, not assumed.
@@ -1602,8 +1640,7 @@ int main(int argc, char **argv) {
                               ", the host's " + ids_text(ref.routes.expert_ids, 8));
                     CHECK(same_ids_and_weights(other_bf16.routes, other_bf16.selected, 8), tag,
                           "the routes used are not the ones selected for this input");
-                    expect_host(tag, other_bf16, ref);
-                    tally_unanchored(other_bf16);
+                    if (expect_host(tag, other_bf16, ref)) tally_unanchored(other_bf16);
                     expect_same(tag, "F11 against the BF16 path", other_bf16, other);
                     CHECK(rounded_weights_differ(bf16_runs[0].routes, other_bf16.routes, 8), tag,
                           "the second input's weights round to the first input's BF16 words: a run that kept the "
@@ -1612,9 +1649,11 @@ int main(int argc, char **argv) {
             }
         }
         // The scenarios' BF16 runs above were compared with references anchored at their own
-        // sigmoid: what the host's sigmoid alone would have given is counted for the report.
+        // sigmoid: what the host's sigmoid alone would have given is counted for the report, of
+        // the runs that comparison found no difference in. One it found a difference in may hold
+        // a wrong shared value, from which tally_unanchored would recompute a matching output.
         for (size_t si = 0; si < kMissing; ++si) {
-            if (bf16_runs[si].ok) tally_unanchored(bf16_runs[si]);
+            if (bf16_runs[si].ok && bf16_matched_host[si]) tally_unanchored(bf16_runs[si]);
         }
         reports.push_back({"sublayer_recomputed_routes", g_failures == before});
     }
@@ -1700,16 +1739,18 @@ int main(int argc, char **argv) {
                 CHECK(boundary_gate_rounds_apart == (rounds_apart_gate != kNoGate), tag,
                       "the sublayer's sigmoid of this gate does not round as the combine kernel's did on its own");
                 const uint32_t apart_before = g_sig_rounded_apart;
-                expect_host(tag, bf16, anchored);
-                CHECK(g_sig_rounded_apart - apart_before == (boundary_gate_rounds_apart ? 1u : 0u), tag,
-                      "the comparison did not report how the sigmoid rounds");
-                fixtures::ExpStageDistance dist;
-                std::string where;
-                const bool differs =
-                    fixtures::first_image_difference(expected_image(bf16, unanchored), bf16, {}, {}, where, &dist);
-                CHECK(differs == boundary_gate_rounds_apart && (!differs || where.rfind("gated_bf16", 0) == 0), tag,
-                      "against the unanchored reference: " + (differs ? where : std::string("no difference")));
-                tally_unanchored(bf16);
+                // What follows builds on a run that matched its anchored reference.
+                if (expect_host(tag, bf16, anchored)) {
+                    CHECK(g_sig_rounded_apart - apart_before == (boundary_gate_rounds_apart ? 1u : 0u), tag,
+                          "the comparison did not report how the sigmoid rounds");
+                    fixtures::ExpStageDistance dist;
+                    std::string where;
+                    const bool differs =
+                        fixtures::first_image_difference(expected_image(bf16, unanchored), bf16, {}, {}, where, &dist);
+                    CHECK(differs == boundary_gate_rounds_apart && (!differs || where.rfind("gated_bf16", 0) == 0), tag,
+                          "against the unanchored reference: " + (differs ? where : std::string("no difference")));
+                    tally_unanchored(bf16);
+                }
                 RunSpec f = spec;
                 f.slots = &configs[1].experts->slots;
                 f.gate_up_variant = configs[1].gate_up;
@@ -1758,7 +1799,16 @@ int main(int argc, char **argv) {
                                 fixtures::moe_sublayer_ref(small, routers[0], ctl_shared, ctl_weights, x_small.data(), nullptr,
                                                            unanchored);
             CHECK(ref_ok, ctl_tag.c_str(), "reference failed");
-            if (ref_ok) {
+            // The element is read by offset from four regions, the output and both references:
+            // only of a run that traced every region, with the element inside each vector.
+            const std::string missing = missing_trace_region(ctl.layout);
+            const bool readable = missing.empty() && kElem < hid && ctl.out.size() == hid &&
+                                  ctl.scratch.size() == ctl.layout.total_bytes &&
+                                  (!ref_ok || (anchored.out_bf16.size() == hid && unanchored.out_bf16.size() == hid));
+            CHECK(readable, ctl_tag.c_str(),
+                  "the controlled element cannot be read: " +
+                      (missing.empty() ? std::string("a vector is shorter than the element") : "the layout has no " + missing));
+            if (ref_ok && readable) {
                 const auto word_at = [&](uint64_t region) {
                     uint16_t w = 0;
                     memcpy(&w, ctl.scratch.data() + region + kElem * 2, 2);
@@ -1777,8 +1827,7 @@ int main(int argc, char **argv) {
                       ctl_tag.c_str(), std::string("the element is not under control: ") + msg);
                 CHECK(!boundary_composed_measured || f32_bits(dev_sig) == boundary_sig_composed, ctl_tag.c_str(),
                       "the sigmoid of the gate changed between two sublayers");
-                expect_host(ctl_tag, ctl, anchored);
-                tally_unanchored(ctl);
+                if (expect_host(ctl_tag, ctl, anchored)) tally_unanchored(ctl);
                 CHECK(got_gated == want_anchored && got_out == want_anchored, ctl_tag.c_str(),
                       std::string("the output does not follow the device's sigmoid: ") + msg);
                 CHECK(anchored.out_bf16[kElem] == want_anchored && unanchored.out_bf16[kElem] == want_unanchored,
@@ -1864,8 +1913,7 @@ int main(int argc, char **argv) {
                 fixtures::moe_sublayer_ref(small, routers[si], shareds[si], set.weights, x_small.data(), &replay, ref, &dev_sig);
             CHECK(ref_ok, tag.c_str(), "reference failed");
             if (!ref_ok) continue;
-            expect_host(tag, bf16, ref);
-            tally_unanchored(bf16);
+            if (expect_host(tag, bf16, ref)) tally_unanchored(bf16);
             // The router ran all the same and would have chosen otherwise: its selection is the
             // recomputed run's, the routes used are the replayed ones, and the two differ in
             // their IDs and in the words their weights round to. The replay carries no scores,
@@ -1935,10 +1983,16 @@ int main(int argc, char **argv) {
                 std::string where;
                 CHECK(!fixtures::first_image_difference(reference_image(full, sh_ref), sh, {}, shared_stages, where, &dist),
                       "parts_shared_only", "against the host reference: " + where);
-                // The gated vector is not the output with a zero routed sum.
-                CHECK(memcmp(sh.scratch.data() + sh.layout.gated_bf16, sh_ref.gated_bf16.data(),
-                             sh_ref.gated_bf16.size() * 2) == 0,
-                      "parts_shared_only", "gated differs from the reference");
+                // The gated vector is not the output with a zero routed sum. It is read only where
+                // the run's layout holds it whole: the comparison above may have been refused for
+                // a region that is missing or out of range.
+                const uint64_t gated_at = sh.layout.gated_bf16, gated_bytes = sh_ref.gated_bf16.size() * 2;
+                const bool gated_whole = gated_at != kNoScratchRegion && gated_at <= sh.scratch.size() &&
+                                         gated_bytes == static_cast<uint64_t>(small.routed.hidden) * 2ull &&
+                                         gated_bytes <= sh.scratch.size() - gated_at;
+                CHECK(gated_whole && memcmp(sh.scratch.data() + gated_at, sh_ref.gated_bf16.data(), gated_bytes) == 0,
+                      "parts_shared_only",
+                      gated_whole ? "gated differs from the reference" : "the run holds no whole gated vector");
             }
             // The same kernels ran on the same values as in the full run: every traced value
             // is the full run's, SiLU and the sigmoid included.
@@ -2253,12 +2307,9 @@ int main(int argc, char **argv) {
                         ok = false;
                     }
                 }
-                // Had the third sublayer been committed after all, it is in flight too.
-                if (clash_batch.in_flight()) {
-                    ComputeError waited;
-                    disp.wait(clash_batch, timing, waited);
-                    clash_encoded = false;
-                }
+                // Had the third sublayer been committed after all, it is in flight too: waited for,
+                // counted, and not committed again below.
+                if (settle_unexpected(disp, clash_batch, tag)) clash_encoded = false;
             }
 
             // What the two left, taken before anything else runs on these buffers: a later
@@ -2448,12 +2499,21 @@ int main(int argc, char **argv) {
                 const bool began = disp.begin_batch(b, e2);
                 const bool encoded = began && encode_moe_sublayer(disp, b, r, p, e);
                 CHECK(began && !encoded && e.field == field, name, encoded ? std::string("request was encoded") : e.format());
+                // A request that was encoded ends the case: its batch is never committed, so
+                // nothing runs on the buffers that are read below.
+                if (!began || encoded) return;
                 CHECK(b.dispatches() == 0, name, "a refused request left dispatches in the batch");
-                // Nothing was encoded, so there is nothing to commit.
+                // Nothing was encoded, so there is nothing to commit. A commit that went through
+                // all the same is waited for before the case ends.
                 ComputeError empty;
-                CHECK(!disp.commit(b, empty) && empty.field == "batch", name, "an empty batch was committed");
+                const bool committed = disp.commit(b, empty);
+                CHECK(!committed && empty.field == "batch", name, "an empty batch was committed");
+                if (committed) {
+                    settle_unexpected(disp, b, name);
+                    return;
+                }
                 expect_untouched(name);
-                if (began && !encoded) expect_good_in(name, b);
+                expect_good_in(name, b);
             };
             refused("reject_missing_slot", req, "slots");
 
@@ -2518,18 +2578,20 @@ int main(int argc, char **argv) {
             rr.scratch = &other;
             CommandBatch b;
             ComputeError e;
-            CHECK(disp.begin_batch(b, err) && !encode_router(disp, b, rr, rplan, e) && e.field == "scratch" && b.dispatches() == 0,
-                  "reject_router_scratch_identity", e.format());
+            const bool router_began = disp.begin_batch(b, err);
+            const bool scratch_refused = router_began && !encode_router(disp, b, rr, rplan, e);
+            CHECK(scratch_refused && e.field == "scratch" && b.dispatches() == 0, "reject_router_scratch_identity", e.format());
             expect_untouched("reject_router_scratch_identity");
             ReadyRouter wrong_router = missing_layer.router;
             wrong_router.weights.weights = &other;
             rr = rreq;
             rr.router = &wrong_router;
-            CHECK(!encode_router(disp, b, rr, rplan, e) && e.field == "router" && b.dispatches() == 0,
-                  "reject_router_identity", e.format());
+            const bool router_refused = router_began && !encode_router(disp, b, rr, rplan, e);
+            CHECK(router_refused && e.field == "router" && b.dispatches() == 0, "reject_router_identity", e.format());
             expect_untouched("reject_router_identity");
-            // After the refusals the same batch takes the good request and runs it.
-            expect_good_in("reject_then_accept", b);
+            // After the refusals the same batch takes the good request and runs it. A router
+            // request it took instead would run with it: then the batch is not committed.
+            if (scratch_refused && router_refused && b.dispatches() == 0) expect_good_in("reject_then_accept", b);
         }
         reports.push_back({"sublayer_rejections", g_failures == before});
     }
@@ -2595,8 +2657,7 @@ int main(int argc, char **argv) {
             CHECK(same_routes(bf16.selected, ref.routes, 8), name.c_str(),
                   "routes from the device's logits are " + ids_text(bf16.selected.expert_ids, 8) + ", the host's " +
                       ids_text(ref.routes.expert_ids, 8));
-            expect_host(name, bf16, ref);
-            tally_unanchored(bf16);
+            if (expect_host(name, bf16, ref)) tally_unanchored(bf16);
             uint32_t nonfinite = 0;
             for (uint16_t v : bf16.out) nonfinite += bf16_is_finite(v) ? 0u : 1u;
             CHECK(nonfinite == 0, name.c_str(), "the output holds nonfinite values");
