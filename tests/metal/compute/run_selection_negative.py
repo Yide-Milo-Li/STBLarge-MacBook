@@ -1,4 +1,4 @@
-"""Negative and persistence tests for phase2_bench_select and select_kernels.
+"""Negative and persistence tests for selection tools and ready-slot replay.
 
 Runs without Metal GPU or a checkpoint on disk. Verifies strict argument parsing,
 missing/unusable inputs, rejection of stale pre-1eb645b full reports, fresh run IDs,
@@ -687,6 +687,38 @@ def main():
     check_report(checker, None, j_unwritable_runs, "f11_kernel_selection_run",
                  stage="weight_store_open", write_failed="json", forbid=forbid)
     cases += 1
+
+    # Replay rejects malformed requests before opening Metal. Either surviving copy
+    # must describe this failure, even if the latest report previously passed.
+    replay = [str(build / "test_ready_slots"), "--ckpt", str(neg_dir / "absent"),
+              "--f11", str(neg_dir / "absent.f11"), "--f11res", str(neg_dir / "absent.f11res")]
+    for name, extra, field in [
+        ("bad-pair", ["--pair", "SG"], "pair"),
+        ("duplicate-pair", ["--pair", "SS", "--pair", "GD"], "pair"),
+        ("bad-seed", ["--seed", "2"], "seed"),
+        ("unknown", ["--bogus"], "arguments"),
+        ("no-checkpoint", [], None),
+    ]:
+        latest = neg_dir / f"replay-{name}.json"
+        plant(latest)
+        run_checked([*replay, *extra, "--json", str(latest), "--runs-dir", str(runs_dir)], 2 if field else 1)
+        check_report(checker, latest, runs_dir, "ready_slot_replay",
+                     stage="usage" if field else "weight_store_open", field=field, forbid=forbid)
+        cases += 1
+    latest = neg_dir / "replay-write.json"
+    plant(latest)
+    run_checked([*replay, "--json", str(latest), "--runs-dir", str(runs_blocker)], 1)
+    check_report(checker, latest, None, "ready_slot_replay", stage="weight_store_open",
+                 write_failed="runs_copy", forbid=forbid)
+    archive = neg_dir / "replay-only"
+    plant(latest)
+    run_checked(["sh", "-c", 'mkdir "$0.tmp.$$" && exec "$@"', str(latest), *replay,
+                 "--json", str(latest), "--runs-dir", str(archive)], 1)
+    if latest.exists():
+        raise AssertionError("unwritable replay retained its stale latest report")
+    check_report(checker, None, archive, "ready_slot_replay", stage="weight_store_open",
+                 write_failed="json", forbid=forbid)
+    cases += 2
 
     # ---- select_kernels tests (100% pure host) ----
     fx_dir = neg_dir / "fixtures"

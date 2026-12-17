@@ -1,8 +1,10 @@
-"""Check a Phase 2.7 schema-4 selection or decision report."""
+"""Check a Phase 2.7 schema-4 selection, decision or ready-slot replay report."""
 
 import argparse
+import hashlib
 import json
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -71,17 +73,17 @@ def read_latest_report(path):
     return report
 
 
-def check_preflight(report):
+def check_preflight(report, timed=False):
     names = ["real_main", "phase0_synthetic", "high_exceptions", "forced_fallback"]
     if report["run_order"] == "reverse":
         names.reverse()
-    if report["mode"] != "preflight" or [p["name"] for p in report["pools"]] != names:
+    if (not timed and report["mode"] != "preflight") or [p["name"] for p in report["pools"]] != names:
         raise ValueError("unexpected distribution order or missing preflight pool")
     configs = {(w, c) for w in ("fixed_routes", "complete_sublayer") for c in ("bf16", "SS", "GS", "SD", "GD")}
     residents, inputs = set(), set()
     for pool in report["pools"]:
         name, pf = pool["name"], pool["preflight"]
-        if (pool["workloads"] is not None or pf["qualified"] is not True or pf["first_failure"] is not None
+        if ((not timed and pool["workloads"] is not None) or pf["qualified"] is not True or pf["first_failure"] is not None
                 or pf["slots"] != 384 or pf["bindings"] != 768 or pf["groups"] != 48 or pf["resident_layers"] != 40
                 or pf["resident_bytes"] != 40 * 7356416 or pf["exception_slack_bytes"] != 8):
             raise ValueError(f"{name} has incomplete coverage or timing data in a preflight")
@@ -123,6 +125,151 @@ def check_preflight(report):
         raise ValueError("resident mismatch or reused down inputs")
 
 
+def quantile(values, q):
+    values = sorted(values)
+    pos = q * (len(values) - 1)
+    i = int(pos)
+    return values[i] + (values[min(i + 1, len(values) - 1)] - values[i]) * (pos - i)
+
+
+def duration(value, *, allow_zero=False):
+    if type(value) not in (float, int) or not math.isfinite(value) or value < 0 or (not allow_zero and value == 0):
+        raise ValueError("invalid timing interval")
+    return value
+
+
+def check_series(cell, dispatches, payload):
+    samples = cell["samples"]
+    summary = cell["summary"]
+    if summary["sample_count"] != len(samples):
+        raise ValueError("incorrect sample count")
+    metrics = {}
+    for sample in samples:
+        cmds = sample["submissions"]
+        if ([cmd["dispatches"] for cmd in cmds] != dispatches or sample["dispatches"] != sum(dispatches)
+                or sample["output_verified"] is not True):
+            raise ValueError("incorrect command split or unverified output")
+        gpu = sum(duration(cmd["gpu_us"]) for cmd in cmds)
+        commits = sum(duration(cmd["commit_wall_us"]) for cmd in cmds)
+        encode = sum(duration(cmd["encode_us"]) for cmd in cmds)
+        host = {k: duration(sample[k], allow_zero=True)
+                for k in ("prepare_us", "slot_lookup_us", "select_routes_us", "set_routes_us")}
+        wall = duration(sample["wall_us"])
+        rate = payload / (gpu * 1000)
+        if (gpu != sample["gpu_us"] or commits + encode + sum(host.values()) > wall + 1e-6
+                or rate != sample["bf16_equivalent_gbps"]):
+            raise ValueError("incorrect GPU sum, overlapping intervals or invalid logical throughput")
+        values = {"gpu_us": gpu, "wall_us": wall, "bf16_equivalent_gbps": rate, "encode_us": encode,
+                  "commit_wall_us": commits, "prepare_us": host["prepare_us"], "slot_lookup_us": host["slot_lookup_us"]}
+        if len(cmds) == 2:
+            values.update(router_commit_wall_us=cmds[0]["commit_wall_us"], select_routes_us=host["select_routes_us"],
+                          set_routes_us=host["set_routes_us"])
+        elif host["select_routes_us"] or (dispatches != [18] and host["set_routes_us"]):
+            raise ValueError("unexpected host routing")
+        for key, value in values.items():
+            metrics.setdefault(key, []).append(value)
+    for name, values in metrics.items():
+        for p in (50, 95):
+            if not math.isclose(summary[name][f"p{p}"], quantile(values, p / 100), rel_tol=1e-12):
+                raise ValueError(f"invalid {name} p{p}")
+
+
+def check_timing(report):
+    reverse = report["run_order"] == "reverse"
+    if (report["run_order"] not in ("forward", "reverse") or reverse != (report["run"] % 2 == 0)
+            or report["mode"] != f'run{report["run"]}'):
+        raise ValueError("invalid run order")
+    workloads = [
+        ("single_gate_up", 384, [1], 0, [0]), ("single_down", 384, [1], 0, [1]),
+        ("eight_gate_up", 48, [8], 0, [0]), ("eight_down", 48, [8], 0, [1]),
+        ("fixed_routes", 48, [18], 57344, [0, 1]), ("complete_sublayer", 48, [1, 23], 69136, [0, 1]),
+    ]
+    if reverse:
+        workloads.reverse()
+    total = warm = 0
+    digest = hashlib.sha256()
+    for pool in report["pools"]:
+        if pool["timing_failure"] is not None or [w["name"] for w in pool["workloads"]] != [w[0] for w in workloads]:
+            raise ValueError("missing or misordered timed workload")
+        projections = pool["preflight"]["projections"]
+        for work, (name, n, dispatches, scratch, shapes) in zip(pool["workloads"], workloads):
+            cells = work["configs"]
+            keys = ["bf16", "SS", "GS", "SD", "GD"] if len(shapes) == 2 else ["bf16", "S", "GD"[shapes[0]]]
+            if ([cell["name"] for cell in cells] != keys or work["scratch_high_water_bytes"] != scratch
+                    or work["unique_items"] != n):
+                raise ValueError(f"invalid {name} configs, scratch or item count")
+            m = len(keys) - 1
+            order = []
+            for step in range(n * m):
+                order.append((step % n, 1 + (step % n + step // n) % m))
+                if (step + 1) % m == 0:
+                    order.append((step // m, 0))
+            if reverse:
+                order.reverse()
+            visits = work["warmup_events"]
+            if not visits or len(visits) % len(order):
+                raise ValueError("partial warmup cycle")
+            budgets = [0.0] * len(keys)
+            for index, (cycle, item, c, us) in enumerate(visits):
+                if (cycle != index // len(order) or order[index % len(order)] != (item, c)
+                        or (index % len(order) == 0 and min(budgets) >= 50000)):
+                    raise ValueError("incorrect warmup rotation")
+                budgets[c] += duration(us)
+            warm += len(visits)
+            events = [None] * (2 * len(order))
+            ranks = 384 // n
+            routed = ranks * sum([4194304, 2097152][p] for p in shapes)
+            resident, padding = (7344128, 12288) if len(dispatches) == 2 else (0, 0)
+            item_exceptions = {}
+            for c, cell in enumerate(cells):
+                if (cell["warmup_count"] != len(visits) // len(keys) or cell["warmup_count"] < 4
+                        or cell["warmup_wall_us"] != budgets[c] or budgets[c] < 50000 or len(cell["samples"]) != 2 * n):
+                    raise ValueError("incomplete per-configuration warmup or measurement")
+                exact = cell["exactness"]
+                if exact["qualified"] is not True or any(exact[k] != 0 for k in (
+                        "f32_diffs", "bf16_diffs", "nonfinite", "route_mismatches", "binding_errors", "path_mismatches")):
+                    raise ValueError("failed exactness")
+                paths = []
+                for p, key in enumerate(("gate_up", "down")):
+                    variant = None
+                    if c and p in shapes:
+                        v = int("GD"[p] in keys[c])
+                        variant = projections[p]["paths"][v]["variant"]
+                        paths.append(f"preflight.projections[{p}].paths[{v}]")
+                    if cell[key + "_variant"] != variant:
+                        raise ValueError("wrong kernel")
+                packed = ranks * sum([2899968, 1474560][p] for p in shapes) if c else 0
+                if (cell["preflight_paths"] != paths or cell["packed_bytes"] != packed
+                        or cell["routed_bf16_bytes"] != routed or cell["resident_bf16_bytes"] != resident
+                        or cell["gate_padding_bytes"] != padding):
+                    raise ValueError("unexpected payload or path reference")
+                check_series(cell, dispatches, routed + resident + padding)
+                esc = [0, 0]
+                for s in cell["samples"]:
+                    ix = s["event_index"]
+                    if not 0 <= ix < len(events) or events[ix] is not None or s["exception_bytes"] < 0:
+                        raise ValueError("duplicate event or invalid exception length")
+                    events[ix] = (s["cycle"], s["item"], c)
+                    esc[s["cycle"]] += s["exception_bytes"]
+                    if c and item_exceptions.setdefault(s["item"], s["exception_bytes"]) != s["exception_bytes"]:
+                        raise ValueError("exception length differs between paired visits")
+                expected = sum(projections[p]["exception_bytes"] for p in shapes) if c else 0
+                if esc != [expected, expected]:
+                    raise ValueError("exception totals differ from preflight")
+            for ix, (cycle, item, c) in enumerate(events):
+                expected_cycle = 1 - ix // len(order) if reverse else ix // len(order)
+                if cycle != expected_cycle or (item, c) != order[ix % len(order)]:
+                    raise ValueError("incorrect measured rotation")
+                digest.update(f'{pool["name"]}/{name}/{cycle}/{item}/{keys[c]}\n'.encode())
+            total += len(events)
+    audit = [o for o in report["observations"] if o["kind"] == "completed_schedule"]
+    if (total != 24576 or len(audit) != 1 or audit[0]["measured_events"] != total
+            or audit[0]["warmup_events"] != warm or audit[0]["order_sha256"] != digest.hexdigest()
+            or report["workload_manifest"]["observed_min_reuse_distance_bytes"] !=
+            {"gate_up": 376 * 2899968, "down": 376 * 1474560}):
+        raise ValueError("invalid completed event log")
+
+
 def check_host_costs(report):
     rows = report.get("host_costs")
     if report.get("passed") is not True:
@@ -153,11 +300,99 @@ def check_host_costs(report):
         raise ValueError("missing host cost entry")
 
 
+def check_replay(report, requested=None):
+    def digest(value):
+        return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
+
+    rev = "c93e56b88723044caa5fb44d752795e41f7a0cc8"
+    if (report["mode"] != "replay" or report["seed"] != 1 or report["expected_revision"] != rev
+            or report["source_revision"] != rev or report["source_revision_evidence"] not in ("shard_metadata", "snapshot_path")
+            or not report["device"] or not report["repo_revision"] or not digest(report["kernel_sha256"])
+            or not all(digest(report["qualification_identity"][name + "_sha256"])
+                       for name in ("build", "expert_manifest", "expert_index", "resident_manifest"))):
+        raise ValueError("wrong replay provenance")
+    pairs = ["SS", "GS", "SD", "GD"]
+    pair = report["requested_pair"]
+    if pair not in ["all", *pairs] or (requested is not None and pair != requested):
+        raise ValueError("unexpected pair request")
+    placements = ["contiguous", "shuffled_holes", "split_buffers"]
+    expected = [(layout, code) for layout in placements for code in pairs if pair in ("all", code)]
+    if [(r["placement"], r["pair"]) for r in report["replays"]] != expected:
+        raise ValueError("incomplete or repeated replay")
+    c = report["controls"]
+    if ((c["group"], c["layer"], c["input"], c["input_seed"]) != ("main", 0, 0, "0xf2f68ff2fbdd6ee6")
+            or (c["routed_scratch_bytes"], c["sublayer_scratch_bytes"], c["output_bytes"]) != (57344, 69136, 4096)
+            or c["guard_bytes"] != 64 or c["exception_buffer_bytes"] != 935252630 + 8
+            or any(type(c[key]) is not int or not 0 <= c[key] < 2**32 for key in ("exception_crc32c", "resident_crc32c"))):
+        raise ValueError("unexpected replay input or layout")
+    ids = [29, 30, 226, 132, 245, 85, 10, 41]
+    primary, peer = c["inputs"]
+    # Rank weights from the pinned P2.6 full sweep and the half-scale host router.
+    for lane, scale, crc, weights in [
+        (primary, 1, 32227773, "3e3996ef 3e265c86 3e1ebe41 3e018ffa 3dd0366f 3dccfc0f 3dbd946b 3da4b5b3"),
+        (peer, 0.5, 479817111, "3e1b9f10 3e1356de 3e0fed1c 3e0206c8 3de91c28 3de74bc0 3dde6f63 3dcf5512"),
+    ]:
+        if (lane["scale"] != scale or lane["input_crc32c"] != crc or lane["expert_ids"] != ids
+                or lane["weight_f32_bits"] != ["0x" + w for w in weights.split()]
+                or not digest(lane["bf16_output_sha256"]) or not digest(lane["bf16_routed_sha256"])):
+            raise ValueError("wrong BF16 reference or route bits")
+    y, z, routed = primary["bf16_output_sha256"], peer["bf16_output_sha256"], primary["bf16_routed_sha256"]
+    if y == z:
+        raise ValueError("concurrent outputs are indistinguishable")
+    checks = {
+        "stale_layer", "wrong_expert", "missing_slot", "duplicate_id", "duplicate_slot", "nonfinite_weight",
+        "short_scratch", "overlap", "resident_overlap", "wrong_encode", "wrong_commit", "cancel", "unbound_offset",
+        "partial_commit", "rebind_before_commit", "invalidated_commit", "unchanged_canaries", "scratch_conflict",
+        "output_conflict", "two_in_flight", "wrong_wait", "in_flight_rebind", "last_reader", "partial_binding",
+        "stale_generation", "rebound_both", "quarantine", "guard_bytes",
+    }
+    # Global base and both lengths in rank order, independently read by test-selection-manifest.
+    ranges = [(2651990, 73194, 28832), (2754016, 70761, 28169), (20737809, 63897, 27992), (12161465, 65421, 28337),
+              (22455636, 63955, 28215), (7821220, 64331, 27756), (913874, 61734, 28192), (3791716, 64595, 28082)]
+    for r in report["replays"]:
+        layout, code = r["placement"], r["pair"]
+        if (r["gate_up_variant"] != ("dec4w_s0" if code[0] == "G" else "scalar_s256")
+                or r["down_variant"] != ("dec4b_s0" if code[1] == "D" else "scalar_s256")
+                or set(r["checks"]) != checks or len(r["checks"]) != len(checks)):
+            raise ValueError("missing lifetime evidence or incorrect variant")
+        if r["output_sha256"] != {
+            "serial": y, "concurrent": y, "sublayer_trace": y, "reuse": y, "peer_serial": z,
+            "peer_concurrent": z, "routed": routed, "routed_trace": routed,
+        }:
+            raise ValueError("replay output differs from BF16")
+        order = list(range(8)) if layout == "contiguous" else [5, 2, 7, 0, 6, 4, 1, 3]
+        if [slot["rank"] for slot in r["slots"]] != order:
+            raise ValueError("wrong slot permutation")
+        offsets = [64, 64]
+        for i, slot in enumerate(r["slots"]):
+            b = i % 2 if layout == "split_buffers" else 0
+            if layout == "shuffled_holes":
+                offsets[b] += (1 + i % 3) * 4096
+            rank = order[i]
+            if (slot["slot_index"], slot["expert_id"], slot["physical_slot"], slot["generation"], slot["buffer"]) != (
+                    i, ids[rank], 100 + i, 1, b):
+                raise ValueError("incorrect slot key or backing buffer")
+            base, gate, down = ranges[rank]
+            for name, rows, k, size, length in [
+                ("gate_up", 1024, 2048, 2899968, gate), ("down", 2048, 512, 1474560, down),
+            ]:
+                if slot[name] != {
+                    "rows": rows, "k": k, "offset": offsets[b], "bytes": size,
+                    "exception_base": base, "exception_length": length,
+                }:
+                    raise ValueError(f"{layout} rank {rank} incorrect {name} binding")
+                offsets[b] += size
+                base += length
+        if any(s["buffer_bytes"] != offsets[s["buffer"]] + 64 for s in r["slots"]):
+            raise ValueError("wrong packed allocation size")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--json")
     ap.add_argument("--runs-dir")
     ap.add_argument("--kind", required=True)
+    ap.add_argument("--pair")
     ap.add_argument("--expect-passed", action="store_true")
     ap.add_argument("--stage")
     ap.add_argument("--field")
@@ -207,11 +442,19 @@ def main():
     if args.outcome is not None and report.get("outcome") != args.outcome:
         problems.append(f"outcome={report.get('outcome')!r}, want {args.outcome!r}")
 
-    if args.kind == "f11_kernel_selection_preflight" and want_passed:
+    if args.kind == "ready_slot_replay" and want_passed:
         try:
-            check_preflight(report)
-        except (KeyError, TypeError, ValueError, OverflowError) as exc:
-            problems.append(f"invalid preflight evidence: {exc}")
+            check_replay(report, args.pair)
+        except (IndexError, KeyError, TypeError, ValueError, OverflowError) as exc:
+            problems.append(f"invalid replay evidence: {exc}")
+    if args.kind in ("f11_kernel_selection_preflight", "f11_kernel_selection_run") and want_passed:
+        try:
+            timed = args.kind == "f11_kernel_selection_run"
+            check_preflight(report, timed)
+            if timed:
+                check_timing(report)
+        except (IndexError, KeyError, TypeError, ValueError, OverflowError) as exc:
+            problems.append(f"invalid selection evidence: {exc}")
     if args.kind == "f11_kernel_selection_decision":
         try:
             check_host_costs(report)

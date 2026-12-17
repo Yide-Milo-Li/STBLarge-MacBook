@@ -32,7 +32,7 @@
 #include "selection_output.h"
 #include "selection_contract.h"
 #include "selection_schedule.h"
-#include "selection_preflight.h"
+#include "selection_measure.h"
 
 namespace {
 
@@ -390,6 +390,7 @@ int main(int argc, char **argv) {
         std::to_string(audit.measured) + ",\"warmup_events\":" + std::to_string(audit.warmup) +
         ",\"order_sha256\":" + json_escape(order_hash) + "}");
 
+    SelectionLog completed;
     for (size_t n = 0; n < kNumRequiredPools; ++n) {
         const auto kind = static_cast<PoolKind>(reverse ? kNumRequiredPools - n - 1 : n);
         auto &result = prov.pools.emplace_back(kind);
@@ -411,9 +412,28 @@ int main(int argc, char **argv) {
         result.qualified = true;
         fprintf(stderr, "PASS %s: %u slots, %u bindings, %u groups\n", pool_name(kind), result.slots, result.bindings,
                 result.groups);
-        // A timing pass belongs here, while the verified pool is still alive.
+        if (preflight) continue;
+        try {
+            inv_err = measure_pool(*disp, pool, groups, reverse, result, completed);
+        } catch (const std::bad_alloc &) {
+            return fail_run("allocation", pool_name(kind), "timing memory allocation failed", 1);
+        }
+        if (!inv_err.empty())
+            return fail_run(result.operation == "memory" ? "allocation" : "timing", pool_name(kind), inv_err, 1);
     }
-    if (!preflight) return fail_run("not_implemented", "p2.7.4", "pool qualification passed. Timing is pending", 1);
+    if (!preflight) {
+        ScheduleAudit actual;
+        inv_err = audit_schedule(groups, completed, reverse, actual);
+        if (!inv_err.empty()) return fail_run("verification", "schedule", inv_err, 1);
+        const auto digest = schedule_sha256(completed);
+        if (digest != order_hash || actual.measured != audit.measured)
+            return fail_run("verification", "schedule", "measured events differ from the frozen schedule", 1);
+        prov.manifest =
+            workload_manifest_json(groups, actual, reverse ? schedule_sha256(selection_schedule(false)) : digest);
+        prov.observations.push_back(
+            "{\"kind\":\"completed_schedule\",\"measured_events\":" + std::to_string(actual.measured) +
+            ",\"warmup_events\":" + std::to_string(actual.warmup) + ",\"order_sha256\":" + json_escape(digest) + "}");
+    }
 
     capture_host_environment_end(prov.host);
     header.finished_utc = utc_now_iso();

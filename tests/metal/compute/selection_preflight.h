@@ -213,6 +213,25 @@ inline std::string run_composition(const Dispatcher &disp, SelectionPool &pool, 
     return "";
 }
 
+inline ProjectionView projection_view(const SelectionPool &pool, const qwen::ReadyExpertSlot &s, unsigned i,
+                                      unsigned r, unsigned p) {
+    const auto &a = p ? s.down : s.gate_up;
+    ProjectionView view;
+    view.route_rank = r;
+    view.expert_id = s.expert_id;
+    view.physical_slot = s.physical_slot;
+    view.rows = p ? kDownRows : kGateUpRows;
+    view.k = p ? kDownK : kGateUpK;
+    view.layout = a.layout;
+    view.weights = a.weights_slice;
+    view.exception_mode = a.exception_mode;
+    view.exceptions = a.exceptions_slice;
+    view.exception_base = a.exception_base;
+    view.exception_length = a.exception_length;
+    view.input = p ? pool.down_slice(i, r) : pool.input_slice(i);
+    return view;
+}
+
 // The first complete BF16 run supplies every expected value here. Run the
 // independent BF16 GEMV too, so an incorrect isolated input fails qualification.
 inline std::string qualify_projection(const Dispatcher &disp, SelectionPool &pool, const SelectionGroup &g, unsigned i,
@@ -238,19 +257,7 @@ inline std::string qualify_projection(const Dispatcher &disp, SelectionPool &poo
     for (unsigned c = 0; c < 3; ++c) {
         const auto &s = (c ? ready.packed : ready.bf16)[r];
         const auto &a = p ? s.down : s.gate_up;
-        ProjectionView view;
-        view.route_rank = r;
-        view.expert_id = s.expert_id;
-        view.physical_slot = s.physical_slot;
-        view.rows = d.rows;
-        view.k = d.k;
-        view.layout = a.layout;
-        view.weights = a.weights_slice;
-        view.exception_mode = a.exception_mode;
-        view.exceptions = a.exceptions_slice;
-        view.exception_base = a.exception_base;
-        view.exception_length = a.exception_length;
-        view.input = p ? pool.down_slice(i, r) : pool.input_slice(i);
+        auto view = projection_view(pool, s, i, r, p);
         view.output_flags = kOutputBf16 | kOutputF32;
         view.output_bf16 = buf.output.slice(0, 2 * d.rows);
         view.output_f32 = buf.fp32.slice(0, 4 * d.rows);

@@ -237,6 +237,7 @@ struct GemvTiming {
     uint32_t dispatches = 0;
     double gpu_seconds = 0.0;   // GPUEndTime - GPUStartTime of the command buffer
     double wall_seconds = 0.0;  // commit to completion, as the caller waits for it
+    double encode_seconds = 0.0;  // time_gemv_batch only, from validation through endEncoding
 };
 
 struct CompilerSettings {

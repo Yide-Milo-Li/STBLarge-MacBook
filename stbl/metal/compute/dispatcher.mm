@@ -993,6 +993,7 @@ bool Dispatcher::time_gemv_batch(const ProjectionView *views,
                                  const F11GemvVariant &f11_variant,
                                  GemvTiming &timing,
                                  ComputeError &err) const {
+    const auto begin = std::chrono::steady_clock::now();
     timing = GemvTiming{};
     err = ComputeError{};
     if (!bufs) {
@@ -1036,6 +1037,7 @@ bool Dispatcher::time_gemv_batch(const ProjectionView *views,
         }
         const auto t1 = std::chrono::steady_clock::now();
         timing.dispatches = static_cast<uint32_t>(count);
+        timing.encode_seconds = std::chrono::duration<double>(t0 - begin).count();
         timing.wall_seconds = std::chrono::duration<double>(t1 - t0).count();
         timing.gpu_seconds = cmd.GPUEndTime - cmd.GPUStartTime;
         return true;

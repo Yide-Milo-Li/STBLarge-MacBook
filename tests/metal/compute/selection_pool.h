@@ -5,6 +5,7 @@
 #include "host_env.h"
 #include "real_sublayer.h"
 #include "selection_weights.h"
+#include "selection_timing.h"
 
 namespace stbl::metal::compute::selection {
 
@@ -18,6 +19,9 @@ struct PoolReport {
     explicit PoolReport(PoolKind kind) : kind(kind) {}
     PoolKind kind;
     bool qualified = false;
+    std::vector<TimedWorkload> workloads;
+    bool timing_failed = false;
+    SelectionEvent failed_event{};
     uint32_t slots = 0, bindings = 0, layers = 0, groups = 0;
     uint32_t projections[2] = {};
     uint64_t exception_bytes[2] = {}, list_bytes = 0, resident_bytes = 0;
@@ -133,9 +137,8 @@ struct PoolReport {
             }
         }
         js << "],\"first_failure\":";
-        if (qualified)
-            js << "null";
-        else {
+        if (qualified) js << "null";
+        const auto write_failure = [&]() {
             auto number = [](int n) { return n < 0 ? std::string("null") : std::to_string(n); };
             const auto &d = difference;
             js << "{\"operation\":" << json_escape(operation) << ",\"config\":" << nullable_string_json(config)
@@ -150,8 +153,25 @@ struct PoolReport {
                << ",\"invalid_control\":" << (invalid_control ? "true" : "false") << ",\"expected_bits\":"
                << (d.located && !invalid_control ? json_escape(hex_word(d.expected_bits, 8)) : "null")
                << ",\"actual_bits\":" << (d.located ? json_escape(hex_word(d.actual_bits, 8)) : "null") << "}";
+        };
+        if (!qualified) write_failure();
+        js << "},\"workloads\":";
+        if (workloads.empty()) js << "null";
+        else {
+            js << "[";
+            for (size_t i = 0; i < workloads.size(); ++i) {
+                if (i) js << ",";
+                workloads[i].write(js);
+            }
+            js << "],\"timing_failure\":";
+            if (timing_failed) {
+                js << "{\"warmup\":" << (failed_event.warmup ? "true" : "false") << ",\"cycle\":" << failed_event.cycle
+                   << ",\"item\":" << failed_event.item << ",\"detail\":";
+                write_failure();
+                js << "}";
+            } else js << "null";
         }
-        js << "},\"workloads\":null}";
+        js << "}";
         return js.str();
     }
 };

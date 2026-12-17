@@ -31,6 +31,7 @@ FULL_SUFFIX := -invalid
 endif
 endif
 SEED ?= 1
+PAIR ?= all
 RUN ?= 1
 SLOTS ?= 128
 SAMPLES ?= 40
@@ -99,7 +100,7 @@ METAL_HDRS := $(COMMON_HDRS) $(QWEN4_METAL_DIR)/expert_single.h
 SWEEP_HDRS := $(TEST_DIR)/real_coverage.h $(TEST_DIR)/real_smoke.h $(TEST_DIR)/real_sublayer.h $(TEST_DIR)/real_full.h $(TEST_DIR)/sublayer_compare.h
 SELECTION_HDRS := $(TEST_DIR)/selection_output.h $(TEST_DIR)/json_strict.h $(TEST_DIR)/host_env.h $(TEST_DIR)/selection_contract.h $(TEST_DIR)/selection_eval.h
 SCHEDULE_HDRS := $(TEST_DIR)/selection_manifest.h $(TEST_DIR)/selection_schedule.h $(TEST_DIR)/selection_weights.h
-POOL_HDRS := $(TEST_DIR)/selection_pool.h $(TEST_DIR)/selection_preflight.h
+POOL_HDRS := $(TEST_DIR)/selection_pool.h $(TEST_DIR)/selection_preflight.h $(TEST_DIR)/selection_timing.h $(TEST_DIR)/selection_measure.h
 # validate.cpp checks packed blocks with WeightStore::validate_k_codes, so the host tests link the store.
 # routed_plan.cpp and SUBLAYER_HOST_SRCS are the parts of the compositions that need no device.
 SUBLAYER_HOST_SRCS := $(QWEN4_METAL_DIR)/route_select.cpp $(QWEN4_METAL_DIR)/moe_sublayer_plan.cpp $(QWEN4_METAL_DIR)/resident_stage.cpp
@@ -117,14 +118,15 @@ report_scan := $(BUILD_DIR)/phase2-stage-scan.json
 report_bench = $(BUILD_DIR)/phase2-bench-run$(RUN).json
 report_bench-select = $(if $(JSON),$(JSON),$(BUILD_DIR)/phase2-bench-select-run$(RUN).json)
 report_test-selection-pools = $(if $(JSON),$(JSON),$(BUILD_DIR)/phase2-selection-pools.json)
+report_test-ready-slots = $(if $(JSON),$(JSON),$(BUILD_DIR)/phase2-ready-slots.json)
 report_select-kernels = $(if $(JSON),$(JSON),$(BUILD_DIR)/phase2-kernel-selection.json)
 DROP_REPORTS := drop-synthetic-report drop-routed-report drop-sublayer-report drop-real-report drop-scan-report drop-bench-report
 
 .PHONY: all test-host test-sanitize test-metal test-routed test-sublayer test-real test-real-smoke test-real-negative test-real-faults stage-scan bench bench-select select-kernels test-selection-host test-selection-negative clean force_rebuild $(DROP_REPORTS) drop-smoke-reports drop-negative-reports drop-selection-negative-reports
 
-.PHONY: test-selection-schedule test-selection-manifest test-selection-pools
+.PHONY: test-selection-schedule test-selection-manifest test-selection-pools test-ready-slots
 
-all: $(BUILD_DIR)/test_host $(BUILD_DIR)/test_metal $(BUILD_DIR)/test_routed $(BUILD_DIR)/test_sublayer $(BUILD_DIR)/test_real $(BUILD_DIR)/stage_scan $(BUILD_DIR)/phase2_bench $(BUILD_DIR)/phase2_bench_select $(BUILD_DIR)/select_kernels $(BUILD_DIR)/test_selection_host $(BUILD_DIR)/test_selection_schedule
+all: $(BUILD_DIR)/test_host $(BUILD_DIR)/test_metal $(BUILD_DIR)/test_routed $(BUILD_DIR)/test_sublayer $(BUILD_DIR)/test_ready_slots $(BUILD_DIR)/test_real $(BUILD_DIR)/stage_scan $(BUILD_DIR)/phase2_bench $(BUILD_DIR)/phase2_bench_select $(BUILD_DIR)/select_kernels $(BUILD_DIR)/test_selection_host $(BUILD_DIR)/test_selection_schedule
 
 $(BUILD_DIR):
 	@mkdir -p "$(BUILD_DIR)"
@@ -189,6 +191,13 @@ $(BUILD_DIR)/test_real: $(TEST_DIR)/test_real.cpp $(SWEEP_HDRS) $(TEST_DIR)/real
 	$(call WRITE_DEPS,$(REF_CXXFLAGS),"$(TEST_DIR)/test_real.cpp" $(SUBLAYER_SRCS) "$(QWEN4_METAL_DIR)/expert_single.cpp")
 	$(CXX) $(REF_CXXFLAGS) $(QUAL_FLAGS) -DSTBL_REPO_REVISION='"$(REPO_REV)"' \
 		"$(TEST_DIR)/test_real.cpp" "$(BUILD_DIR)/dispatcher.o" $(SUBLAYER_SRCS) \
+		"$(QWEN4_METAL_DIR)/expert_single.cpp" -framework Foundation -framework Metal -o "$@"
+	$(call WRITE_STAMP,$(QUAL_STAMP))
+
+$(BUILD_DIR)/test_ready_slots: $(TEST_DIR)/test_ready_slots.cpp $(SWEEP_HDRS) $(TEST_DIR)/ready_slots.h $(SELECTION_HDRS) $(SCHEDULE_HDRS) $(POOL_HDRS) $(BUILD_DIR)/dispatcher.o $(SUBLAYER_SRCS) $(QWEN4_METAL_DIR)/expert_single.cpp $(METAL_HDRS) $(THIS_MAKEFILE) $(call STAMP_FORCE_IF_STALE,$(BUILD_DIR)/test_ready_slots,$(QUAL_STAMP)) | $(BUILD_DIR)
+	$(call WRITE_DEPS,$(REF_CXXFLAGS),"$(TEST_DIR)/test_ready_slots.cpp" $(SUBLAYER_SRCS) "$(QWEN4_METAL_DIR)/expert_single.cpp")
+	$(CXX) $(REF_CXXFLAGS) $(QUAL_FLAGS) -DSTBL_REPO_REVISION='"$(REPO_REV)"' \
+		"$(TEST_DIR)/test_ready_slots.cpp" "$(BUILD_DIR)/dispatcher.o" $(SUBLAYER_SRCS) \
 		"$(QWEN4_METAL_DIR)/expert_single.cpp" -framework Foundation -framework Metal -o "$@"
 	$(call WRITE_STAMP,$(QUAL_STAMP))
 
@@ -372,6 +381,15 @@ bench: drop-bench-report $(BUILD_DIR)/phase2_bench $(COMPUTE_KERNELS) | $(BUILD_
 
 # Selection tools claim their latest report after checking all input aliases.
 # Never pre-delete a user-selected output with the generic drop rule.
+test-ready-slots: $(BUILD_DIR)/test_ready_slots | $(BUILD_DIR)/runs
+	"$(BUILD_DIR)/test_ready_slots" --ckpt $(call quote,$(CKPT_CLEAN)) \
+		--f11 $(call quote,$(F11_DIR)) --f11res $(call quote,$(F11RES_DIR)) \
+		--route-archive $(call quote,$(ROUTE_ARCHIVE)) --kernels $(call quote,$(COMPUTE_KERNELS)) \
+		--seed $(call quote,$(SEED)) --pair $(call quote,$(PAIR)) \
+		--json $(call quote,$(report_$@)) --runs-dir "$(BUILD_DIR)/runs"
+	python3 "$(TEST_DIR)/check_selection_report.py" --kind ready_slot_replay --expect-passed \
+		--json $(call quote,$(report_$@)) --runs-dir "$(BUILD_DIR)/runs" --pair $(call quote,$(PAIR))
+
 bench-select test-selection-pools: $(BUILD_DIR)/phase2_bench_select | $(BUILD_DIR)/runs
 	"$(BUILD_DIR)/phase2_bench_select" \
 		--mode $(if $(filter test-selection-pools,$@),preflight,benchmark) \
@@ -383,10 +401,8 @@ bench-select test-selection-pools: $(BUILD_DIR)/phase2_bench_select | $(BUILD_DI
 		--run $(call quote,$(RUN)) --seed $(call quote,$(SEED)) \
 		--json $(call quote,$(report_$@)) \
 		--runs-dir "$(BUILD_DIR)/runs"
-	@if [ "$@" = test-selection-pools ]; then \
-		python3 "$(TEST_DIR)/check_selection_report.py" --kind f11_kernel_selection_preflight \
-			--json $(call quote,$(report_$@)) --runs-dir "$(BUILD_DIR)/runs" --expect-passed; \
-	fi
+	python3 "$(TEST_DIR)/check_selection_report.py" --kind $(if $(filter test-selection-pools,$@),f11_kernel_selection_preflight,f11_kernel_selection_run) \
+		--json $(call quote,$(report_$@)) --runs-dir "$(BUILD_DIR)/runs" --expect-passed
 
 # Host-only kernel selection decision tool over full checkpoint gate and two bench-select runs.
 select-kernels: $(BUILD_DIR)/select_kernels | $(BUILD_DIR)/runs
@@ -550,7 +566,7 @@ test-real-negative: drop-negative-reports $(BUILD_DIR)/test_real $(COMPUTE_KERNE
 drop-selection-negative-reports:
 	@rm -rf "$(BUILD_DIR)/selection-negative"
 
-test-selection-negative: drop-selection-negative-reports $(BUILD_DIR)/select_kernels $(BUILD_DIR)/phase2_bench_select $(BUILD_DIR)/test_selection_schedule $(COMPUTE_KERNELS)
+test-selection-negative: drop-selection-negative-reports $(BUILD_DIR)/test_ready_slots $(BUILD_DIR)/select_kernels $(BUILD_DIR)/phase2_bench_select $(BUILD_DIR)/test_selection_schedule $(COMPUTE_KERNELS)
 	python3 "$(TEST_DIR)/run_selection_negative.py" \
 		--build "$(BUILD_DIR)" \
 		--kernels "$(COMPUTE_KERNELS)" \

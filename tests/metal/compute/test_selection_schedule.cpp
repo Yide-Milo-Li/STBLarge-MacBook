@@ -10,7 +10,7 @@
 
 #include "selection_output.h"
 #include "selection_schedule.h"
-#include "selection_preflight.h"
+#include "selection_measure.h"
 
 namespace {
 using namespace stbl::metal;
@@ -137,6 +137,94 @@ std::string test_preflight_failures() {
     ++full.paths[1][0].mixed_threadgroups;
     --full.bindings;
     REQUIRE(!check_pool_coverage(full).empty());
+    return "";
+}
+
+std::string test_timing() {
+    const auto &specs = workload_specs();
+    TimedWorkload work(5, 69136);
+    for (auto &cell : work.cells) {
+        for (int i = 0; i < 3; ++i) cell.warmup.add(12500);
+        REQUIRE(!cell.warmup.ready());
+        cell.warmup.add(12499);
+        REQUIRE(!cell.warmup.ready());
+        REQUIRE(!work.ready());
+        cell.warmup.add(1);
+    }
+    REQUIRE(work.ready());
+    WarmupBudget few{3, 50000};
+    REQUIRE(!few.ready());
+    const LogicalPayload full(specs[5], true), raw(specs[5], false), down(specs[3], true);
+    REQUIRE(full.routed == 8 * kRawStride && full.packed == 8 * kPackedStride);
+    REQUIRE(full.resident == 7344128 && full.padding == 12288);
+    REQUIRE(!raw.packed && full.gbps(100) == raw.gbps(100));
+    REQUIRE(down.packed == 8 * kDownPackedBytes && down.routed == 16777216 && !down.resident && !down.padding);
+    REQUIRE(full.gbps(100) == (8 * kRawStride + 7356416) / 100000.0);
+    TimingSample s;
+    s.commands[0] = {1, 5e-6, 9e-6, 1e-6};
+    s.commands[1] = {23, 35e-6, 38e-6, 2e-6};
+    s.wall_us = 55;
+    s.prepare_us = 1;
+    s.lookup_us = 1;
+    s.select_us = 2;
+    s.set_routes_us = 1;
+    REQUIRE(s.check(specs[5]).empty() && s.gpu_us() == 40 && s.dispatches() == 24);
+    REQUIRE(!s.check(specs[4]).empty());
+    work.record({0, 5, 1, 10, 4, false}, s);
+    REQUIRE(work.measured == 1 && work.cells[4].samples.front().item == 10);
+    s.wall_us -= 1;
+    REQUIRE(!s.check(specs[5]).empty());
+    s.wall_us += 1;
+    s.commands[1].dispatches = 22;
+    REQUIRE(!s.check(specs[5]).empty());
+    s.commands[1].dispatches = 23;
+    s.commands[0].gpu_seconds = 0;
+    REQUIRE(!s.check(specs[5]).empty());
+    s.commands[0].gpu_seconds = INFINITY;
+    REQUIRE(!s.check(specs[5]).empty());
+
+    SelectionGroup g;
+    fixtures::SublayerImage ref;
+    ComputeError err;
+    REQUIRE(qwen::moe_sublayer_layout(ref.shape, kFullTrace, ref.layout, err));
+    ref.scratch.resize(ref.layout.total_bytes);
+    ref.out.resize(kGateUpK);
+    const auto &l = ref.layout.routed_layout;
+    ref.scratch[ref.layout.routed + l.down_bf16 + 7 * l.down_bf16_stride + 6] = 9;
+    std::vector<uint16_t> words(kRanks * kDownRows);
+    auto d = check_timed_output(ref, {g, 0, kRanks, true}, specs[3], words.data());
+    REQUIRE(d.found && d.rank == 7 && d.element == 3 && d.expected_bits == 9);
+    words[3] = 9;
+    REQUIRE(!check_timed_output(ref, {g, 7, 1, true}, specs[1], words.data()).found);
+    ref.scratch[ref.layout.routed_sum_bf16 + 6] = 9;
+    REQUIRE(!check_timed_output(ref, {g, 0, kRanks, false}, specs[4], words.data()).found);
+    REQUIRE(check_timed_output(ref, {g, 0, kRanks, false}, specs[5], words.data()).found);
+
+    // Preserve completed observations and quarantine a timed failure even
+    // when all preflight checks succeeded and no later pool could run.
+    PoolReport result(PoolKind::Real);
+    result.qualified = true;
+    result.at(g, "complete_sublayer");
+    result.config = "GD";
+    result.traced = false;
+    result.timing_failed = true;
+    result.failed_event = {0, 5, 1, 11, 4, false};
+    result.mismatch(g, word_difference("out", -1, 3, 0, 9));
+    work.cells[4].fault = TimingFault::Output;
+    result.workloads.push_back(std::move(work));
+    json_strict::JsonValue doc;
+    std::string error;
+    REQUIRE(json_strict::parse("{\"pools\":[" + result.json() + "]}", doc, error));
+    const auto &pool = doc.find("pools")->arr_val.at(0);
+    REQUIRE(pool.find("preflight")->find("first_failure")->is_null());
+    REQUIRE(pool.find("timing_failure")->find("item")->u64_val == 11);
+    const auto &failed = pool.find("workloads")->arr_val.at(0).find("configs")->arr_val.at(4);
+    REQUIRE(failed.find("summary")->is_null() && failed.find("samples")->arr_val.size() == 1);
+    bool blocked = false;
+    std::vector<Issue> issues;
+    std::vector<std::string> controls, candidates;
+    REQUIRE(stbl::metal::compute::selection::detail::collect_faults(doc, issues, blocked, controls, candidates));
+    REQUIRE(!blocked && controls.empty() && candidates == std::vector<std::string>({"G", "D"}));
     return "";
 }
 
@@ -447,6 +535,7 @@ int main(int argc, char **argv) {
         std::string manifest;
         err = test_pool_inputs();
         if (err.empty()) err = test_preflight_failures();
+        if (err.empty()) err = test_timing();
         if (err.empty()) err = fixture(groups);
         if (err.empty()) err = check_both_orders(groups, manifest);
         if (err.empty()) err = test_faults(groups);
