@@ -128,8 +128,9 @@ struct SimResult {
     std::vector<LayerSimStats> layers;
 
     uint64_t ssd_reads() const { return demand_misses + prefetch_reads; }
-    // Accesses served without a read of their own: the "expert cache hit rate" of the Phase 0
-    // roofline, whose SSD reads per token are (1 - rate) x layers x top_k slots.
+    // Accesses served without a read of their own. With no prefetch this is the "expert cache hit
+    // rate" of the Phase 0 roofline, whose SSD reads per token are (1 - rate) x layers x top_k
+    // slots; a prefetch mode also reads its wasted guesses, so ssd_reads() is larger by those.
     double hit_rate() const { return accesses ? static_cast<double>(hits) / accesses : 0.0; }
     // Accesses that did not wait on a read: hits and prefetch hits.
     double covered_rate() const { return accesses ? static_cast<double>(hits + prefetch_hits) / accesses : 0.0; }
