@@ -81,8 +81,9 @@ struct RealSublayerResult {
     // Every router was one dispatch and every sublayer the dispatches of its plan, the same
     // number in each run.
     bool dispatches_as_planned = false;
-    // Every plan reads each rank's projections from the slot of the rank's expert, in the layout
-    // of the run's slots (BF16 in the first run, F11 K in the others) and bound to that slot's
+    // Every plan reads each rank's projections from the slot of the rank's expert (its physical
+    // slot and weight bytes), in the layout of the run's slots (BF16 in the first run, F11 K in
+    // the others) and bound to that slot's
     // exceptions, and every F11 plan takes the kernels its run asked for (routed_plan_fault).
     bool slot_layouts_as_planned = false;
     // The first plan that did not, and how; empty when every one did.
@@ -211,10 +212,11 @@ inline std::string expert_slot_fault(const stbl::metal::weights::ExpertDescripto
 }
 
 // Why a run's plan does not read the routed projections as the run gave them, or nothing. Each
-// rank's two projections come from the slot of the rank's expert in `slots`, in `layout` and
-// with that slot's exception binding (none for BF16), and the routed request of an F11 run takes
-// the kernels the run asked for. A planner that swapped the candidate kernels for the control
-// ones, or bound another exception range, gives a run that can still match the BF16 one.
+// rank's two projections come from the slot of the rank's expert in `slots` (that slot's physical
+// slot and weight bytes), in `layout` and with that slot's exception binding (none for BF16), and
+// the routed request of an F11 run takes the kernels the run asked for. A planner that swapped
+// the candidate kernels for the control ones, or bound another exception range, gives a run that
+// can still match the BF16 one.
 inline std::string routed_plan_fault(const stbl::models::qwen4_moe::metal::MoeSublayerPlan &plan,
                                      const stbl::models::qwen4_moe::metal::RouteSelection &routes,
                                      const std::vector<stbl::models::qwen4_moe::metal::ReadyExpertSlot> &slots,
@@ -229,6 +231,10 @@ inline std::string routed_plan_fault(const stbl::models::qwen4_moe::metal::MoeSu
         return a.buffer_id == b.buffer_id && a.buffer_bytes == b.buffer_bytes && a.offset_bytes == b.offset_bytes &&
                a.length_bytes == b.length_bytes;
     };
+    const auto slice_name = [](const BufferSlice &b) {
+        return std::to_string(b.length_bytes) + " bytes at " + std::to_string(b.offset_bytes) + " of buffer " +
+               std::to_string(b.buffer_id) + " (" + std::to_string(b.buffer_bytes) + " bytes)";
+    };
     const auto &rr = plan.routed_request;
     if (layout == WeightLayout::kF11K) {
         if (!same_variant(rr.gate_up_variant, gate_up_variant) || !same_variant(rr.down_variant, down_variant)) {
@@ -242,9 +248,11 @@ inline std::string routed_plan_fault(const stbl::models::qwen4_moe::metal::MoeSu
     }
     for (uint32_t t = 0; t < routes.top_k; ++t) {
         const uint32_t expert = routes.expert_ids[t];
+        const stbl::models::qwen4_moe::metal::ReadyExpertSlot *slot_of = nullptr;
         const ReadyProjection *want[2] = {nullptr, nullptr};
         for (const auto &slot : slots) {
             if (slot.expert_id != expert) continue;
+            slot_of = &slot;
             want[0] = &slot.gate_up;
             want[1] = &slot.down;
         }
@@ -256,6 +264,14 @@ inline std::string routed_plan_fault(const stbl::models::qwen4_moe::metal::MoeSu
             const ReadyProjection &w = *want[p];
             const std::string proj = rank + (p == 0 ? " gate/up" : " down");
             if (v.expert_id != expert) return proj + " reads expert " + std::to_string(v.expert_id);
+            if (v.physical_slot != slot_of->physical_slot) {
+                return proj + " reads physical slot " + std::to_string(v.physical_slot) + ", its slot is " +
+                       std::to_string(slot_of->physical_slot);
+            }
+            if (!same_slice(v.weights, w.weights_slice)) {
+                return proj + " reads weights " + slice_name(v.weights) + ", its slot holds them at " +
+                       slice_name(w.weights_slice);
+            }
             if (v.layout != layout || w.layout != layout) return proj + " is not in the layout of the run's slots";
             const bool f11 = layout == WeightLayout::kF11K;
             const ExceptionBindingMode mode = f11 ? w.exception_mode : ExceptionBindingMode::kNone;
