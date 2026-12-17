@@ -1551,7 +1551,26 @@ void test_report_helpers() {
     h.mode = "full";
     h.part = "all";
     h.checkpoint = {"expected", "observed", "shard_metadata"};
-    const auto refused = failure_report_json(h, "weight_store_open", "source_revision", "revision mismatch");
+    // A refused revision's failure report, written by write_failure_report into a directory of
+    // its own and read back.
+    std::string refused;
+    {
+        const char *tmp_env = getenv("TMPDIR");
+        std::string tmpl = std::string(tmp_env && *tmp_env ? tmp_env : "/tmp") + "/test_host_revision.XXXXXX";
+        CHECK(mkdtemp(tmpl.data()) != nullptr, "header_rejected_revision_tmpdir", "mkdtemp failed for " + tmpl);
+        const std::string path = tmpl + "/refused.json";
+        CHECK(write_failure_report(h, path, "", "refused.json", "weight_store_open", "source_revision",
+                                   "revision mismatch"),
+              "header_rejected_revision_written", "write_failure_report returned false");
+        if (FILE *f = fopen(path.c_str(), "rb")) {
+            char buf[4096];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof buf, f)) > 0) refused.append(buf, n);
+            fclose(f);
+        }
+        unlink(path.c_str());
+        rmdir(tmpl.c_str());
+    }
     CHECK(refused.find("\"expected_revision\": \"expected\"") != std::string::npos &&
               refused.find("\"source_revision\": \"observed\"") != std::string::npos &&
               refused.find("\"source_revision_evidence\": \"shard_metadata\"") != std::string::npos &&
