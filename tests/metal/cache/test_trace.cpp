@@ -198,7 +198,8 @@ void test_truncated() {
         RouteTrace back;
         CHECK_REFUSED(read_route_trace(p, back, error), error, "truncated");
     }
-    for (uint64_t cut : {header_bytes(t) + 3, header_bytes(t) + record_bytes(t), full.size() - 2, full.size() - 1}) {
+    const uint64_t full_bytes = full.size();  // one type for the list: size_t is not uint64_t on macOS
+    for (uint64_t cut : {header_bytes(t) + 3, header_bytes(t) + record_bytes(t), full_bytes - 2, full_bytes - 1}) {
         write_bytes(p, std::vector<uint8_t>(full.begin(), full.begin() + cut));
         RouteTrace back;
         const std::string size = "the file has " + std::to_string(cut) + " bytes";
