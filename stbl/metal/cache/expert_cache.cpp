@@ -1,0 +1,705 @@
+#include "expert_cache.h"
+
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
+
+#include "core/crc32c.h"
+
+namespace stbl::metal::cache {
+
+namespace detail {
+
+// One slot being filled. The lookups waiting for it share it and read its outcome.
+struct Load {
+    ExpertKey key;
+    uint64_t key_index = 0;
+    uint32_t slot = kNoSlot;
+    uint64_t generation = 0;
+    SlotSource source;
+    bool demand = false;     // a lookup waits for it: read before any prefetch
+    bool started = false;    // a reader took it off its queue
+    bool cancelled = false;  // a wasted prefetch being read: freed when the read lands, unless a lookup joined
+    bool done = false;
+    bool ok = false;
+    std::string error;
+};
+
+}  // namespace detail
+
+using detail::Load;
+
+RouteLease::RouteLease() = default;
+RouteLease::~RouteLease() = default;
+RouteLease::RouteLease(RouteLease &&) noexcept = default;
+RouteLease &RouteLease::operator=(RouteLease &&) noexcept = default;
+
+namespace {
+
+// A guess of a prefetch round, kept until its layer is acquired.
+struct Pending {
+    ExpertKey key;
+    uint64_t key_index = 0;
+    uint32_t slot = kNoSlot;
+    uint64_t generation = 0;
+    bool issued = false;  // the round started a read for it; false: it was cached and is only held
+};
+
+std::string key_text(const ExpertKey &key) {
+    return "layer " + std::to_string(key.layer) + " expert " + std::to_string(key.expert);
+}
+
+uint64_t elapsed_ns(std::chrono::steady_clock::time_point from) {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count());
+}
+
+}  // namespace
+
+struct ExpertCache::Impl {
+    Impl(const CacheConfig &c, uint8_t *b, const SlotCatalog &cat, ByteSource &src, SlotBinder &bind,
+         std::unique_ptr<EvictionPolicy> p)
+        : cfg(c), buffer(b), catalog(cat), source(src), binder(bind), policy(std::move(p)) {}
+
+    const CacheConfig cfg;
+    uint8_t *const buffer;
+    const SlotCatalog &catalog;
+    ByteSource &source;
+    SlotBinder &binder;
+    const std::unique_ptr<EvictionPolicy> policy;
+
+    mutable std::mutex mu;
+    std::condition_variable work_cv;  // the readers: a load was queued, or the cache is closing
+    std::condition_variable done_cv;  // a load finished
+    SlotTable table;
+    std::vector<std::shared_ptr<Load>> load_of;  // by slot, while it is reading or binding
+    std::deque<std::shared_ptr<Load>> demand_q, prefetch_q;
+    std::vector<Pending> pending;
+    uint32_t active = 0;  // loads a reader is working on
+    bool stop = false;
+    CacheStats stats;
+    std::vector<uint32_t> *eviction_log = nullptr;
+    std::vector<std::thread> threads;
+
+    uint64_t index(const ExpertKey &key) const { return static_cast<uint64_t>(key.layer) * cfg.experts + key.expert; }
+
+    bool check_key(const ExpertKey &key, std::string &error) const {
+        if (key.group != 0) {
+            error = "group " + std::to_string(key.group) + " " + key_text(key) + " is outside the cache, which holds group 0 (main) only";
+            return false;
+        }
+        if (key.layer >= cfg.layers || key.expert >= cfg.experts) {
+            error = key_text(key) + " is outside the cache's " + std::to_string(cfg.layers) + " layers of " +
+                    std::to_string(cfg.experts) + " experts";
+            return false;
+        }
+        return true;
+    }
+
+    // The catalog's answer, refused if a block leaves the slot.
+    bool locate(const ExpertKey &key, SlotSource &out, std::string &error) const {
+        std::string why;
+        if (!catalog.locate(key, out, why)) {
+            error = key_text(key) + ": not in the store: " + why;
+            return false;
+        }
+        for (const BlockSpec &b : out.blocks) {
+            if (b.offset > cfg.slot_bytes || b.bytes > cfg.slot_bytes - b.offset) {
+                error = key_text(key) + ": the store places a block of " + std::to_string(b.bytes) + " bytes at offset " +
+                        std::to_string(b.offset) + " of a slot of " + std::to_string(cfg.slot_bytes) + " bytes";
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void note_pins() { stats.peak_pinned_slots = std::max(stats.peak_pinned_slots, table.pinned_slots()); }
+
+    // A slot for key in state reading: a free one, else the policy's pick with its key dropped.
+    bool take_slot(const ExpertKey &key, const char *what, uint32_t &slot, uint64_t &generation, std::string &error) {
+        if (table.free_slots() > 0) return table.place_free(index(key), slot, generation, error);
+        uint32_t victim = kNoSlot;
+        if (!policy->pick([this](uint32_t s) { return table.evictable(s); }, victim)) {
+            error = "no slot can be taken for the " + std::string(what) + " of " + key_text(key) + ": all " +
+                    std::to_string(cfg.capacity) + " are pinned, awaited, held, loading or quarantined";
+            return false;
+        }
+        const uint64_t old = table.at(victim).key;
+        if (!table.replace(victim, index(key), generation, error)) return false;
+        policy->removed(victim);
+        ++stats.evictions;
+        if (eviction_log) eviction_log->push_back(static_cast<uint32_t>(old));
+        slot = victim;
+        return true;
+    }
+
+    std::shared_ptr<Load> start_load(const ExpertKey &key, uint32_t slot, uint64_t generation, const SlotSource &src,
+                                     bool demand) {
+        auto load = std::make_shared<Load>();
+        load->key = key;
+        load->key_index = index(key);
+        load->slot = slot;
+        load->generation = generation;
+        load->source = src;
+        load->demand = demand;
+        load_of[slot] = load;
+        (demand ? demand_q : prefetch_q).push_back(load);
+        return load;
+    }
+
+    // A lookup now waits for a load a prefetch started: it moves ahead of every prefetch.
+    void promote(const std::shared_ptr<Load> &load) {
+        load->cancelled = false;
+        if (load->demand) return;
+        load->demand = true;
+        if (load->started) return;
+        const auto it = std::find(prefetch_q.begin(), prefetch_q.end(), load);
+        if (it == prefetch_q.end()) return;
+        prefetch_q.erase(it);
+        demand_q.push_back(load);
+    }
+
+    // Returns a loading slot to the free list and ends its load with `why`.
+    void drop_load(const std::shared_ptr<Load> &load, const std::string &why) {
+        std::string ignored;
+        table.abandon(load->slot, load->generation, ignored);
+        policy->removed(load->slot);
+        load_of[load->slot].reset();
+        load->done = true;
+        load->ok = false;
+        load->error = why;
+        done_cv.notify_all();
+    }
+
+    void fail_load(const std::shared_ptr<Load> &load, const char *stage, uint64_t file_offset, const std::string &detail) {
+        drop_load(load, key_text(load->key) + ": " + stage + " failed for slot " + std::to_string(load->slot) +
+                            " generation " + std::to_string(load->generation) + ", file " + source.name(load->source.file) +
+                            " offset " + std::to_string(file_offset) + ": " + detail);
+        ++stats.failed_loads;
+    }
+
+    // The guesses for the layer of route[0] (all of them with `all`) stop being held. One that
+    // the route does not name was wasted: it becomes least recently used, and its read is dropped
+    // if no reader has started it, or freed on landing if one has. prefetched[k] is set when rank
+    // k of the route holds a slot through one of these guesses.
+    void settle(const ExpertKey *route, uint32_t count, bool all, uint8_t *prefetched) {
+        size_t kept = 0;
+        for (size_t p = 0; p < pending.size(); ++p) {
+            const Pending e = pending[p];
+            if (!all && (e.key.group != route[0].group || e.key.layer != route[0].layer)) {
+                pending[kept++] = e;
+                continue;
+            }
+            table.unhold(e.slot, e.generation);
+            if (!e.issued) continue;
+            const bool holds_key = table.find(e.key_index) == e.slot && table.at(e.slot).generation == e.generation;
+            uint32_t rank = count;
+            if (!all)
+                for (uint32_t k = 0; k < count && rank == count; ++k)
+                    if (route[k].expert == e.key.expert) rank = k;
+            if (rank < count) {
+                if (holds_key && prefetched) prefetched[rank] = 1;
+                continue;
+            }
+            ++stats.wasted_prefetches;
+            if (!holds_key) continue;
+            const SlotInfo &info = table.at(e.slot);
+            if (info.state == SlotState::kReady) {
+                policy->demoted(e.slot);
+                continue;
+            }
+            const std::shared_ptr<Load> load = load_of[e.slot];
+            if (info.waiters == 0 && !load->started) {
+                const auto it = std::find(prefetch_q.begin(), prefetch_q.end(), load);
+                if (it != prefetch_q.end()) prefetch_q.erase(it);
+                drop_load(load, "cancelled");
+                ++stats.cancelled_reads;
+                continue;
+            }
+            policy->demoted(e.slot);
+            if (info.waiters == 0 && info.state == SlotState::kReading) load->cancelled = true;
+        }
+        pending.resize(kept);
+    }
+
+    // Ends what a lease holds on its slots: a pin on a ready one, a place among the waiters of one
+    // still loading. With `withdraw` a ready slot is quarantined instead.
+    void release(const std::vector<LeasedSlot> &slots, const std::vector<std::shared_ptr<Load>> &loads, bool withdraw) {
+        std::string ignored;
+        for (size_t i = 0; i < slots.size(); ++i) {
+            const LeasedSlot &s = slots[i];
+            if (s.slot == kNoSlot) continue;
+            const std::shared_ptr<Load> &load = loads[i];
+            if (load && !load->done) {
+                table.drop_waiter(s.slot, s.generation, ignored);
+                continue;
+            }
+            if (load && !load->ok) continue;
+            if (!withdraw) {
+                table.unpin(s.slot, s.generation, ignored);
+                continue;
+            }
+            const SlotInfo &info = table.at(s.slot);
+            if (info.state != SlotState::kReady || info.generation != s.generation) continue;
+            if (table.quarantine(s.slot, s.generation, ignored)) policy->removed(s.slot);
+        }
+    }
+
+    void reader();
+};
+
+void ExpertCache::Impl::reader() {
+    std::unique_lock<std::mutex> lock(mu);
+    for (;;) {
+        work_cv.wait(lock, [this] { return stop || !demand_q.empty() || !prefetch_q.empty(); });
+        if (stop) return;
+        std::deque<std::shared_ptr<Load>> &queue = demand_q.empty() ? prefetch_q : demand_q;
+        const std::shared_ptr<Load> load = queue.front();
+        queue.pop_front();
+
+        // The last check before bytes move: the slot must still be this load's, and unread.
+        std::string detail;
+        if (!table.begin_write(load->slot, load->generation, detail)) {
+            load->done = true;
+            load->ok = false;
+            load->error = key_text(load->key) + ": " + detail;
+            ++stats.failed_loads;
+            done_cv.notify_all();
+            continue;
+        }
+        load->started = true;
+        ++active;
+        uint8_t *const dst = buffer + static_cast<uint64_t>(load->slot) * cfg.slot_bytes;
+        const SlotSource src = load->source;
+        lock.unlock();
+
+        auto t0 = std::chrono::steady_clock::now();
+        uint64_t got = 0;
+        bool ok = true;
+        while (got < cfg.slot_bytes) {
+            const int64_t n = source.read_at(src.file, src.offset + got, dst + got, cfg.slot_bytes - got, detail);
+            if (n < 0) {
+                ok = false;
+                break;
+            }
+            if (n == 0) {
+                detail = "short read: " + std::to_string(got) + " of " + std::to_string(cfg.slot_bytes) + " bytes";
+                ok = false;
+                break;
+            }
+            got += static_cast<uint64_t>(n);
+        }
+        const uint64_t read_ns = elapsed_ns(t0);
+
+        lock.lock();
+        stats.read_bytes += got;
+        stats.read_ns += read_ns;
+        if (!ok) {
+            fail_load(load, "read", src.offset + got, detail);
+            --active;
+            done_cv.notify_all();
+            continue;
+        }
+        if (load->cancelled && table.at(load->slot).waiters == 0) {
+            drop_load(load, "cancelled");
+            ++stats.cancelled_reads;
+            --active;
+            done_cv.notify_all();
+            continue;
+        }
+        table.landed(load->slot, load->generation, detail);
+        lock.unlock();
+
+        const char *stage = "crc";
+        uint64_t fail_offset = src.offset;
+        t0 = std::chrono::steady_clock::now();
+        if (cfg.verify_crc) {
+            for (uint32_t b = 0; b < kSlotBlocks && ok; ++b) {
+                const uint32_t crc = stblcrc::crc32c(0, dst + src.blocks[b].offset, src.blocks[b].bytes);
+                if (crc == src.blocks[b].crc32c) continue;
+                detail = "block " + std::to_string(b) + " has CRC32C " + std::to_string(crc) + ", the store records " +
+                         std::to_string(src.blocks[b].crc32c);
+                fail_offset = src.offset + src.blocks[b].offset;
+                ok = false;
+            }
+        }
+        const uint64_t crc_ns = elapsed_ns(t0);
+        t0 = std::chrono::steady_clock::now();
+        uint32_t bound = 0;
+        for (uint32_t b = 0; b < kSlotBlocks && ok; ++b) {
+            BlockBinding block;
+            block.key = load->key;
+            block.slot = load->slot;
+            block.generation = load->generation;
+            block.block = b;
+            block.buffer_offset = static_cast<uint64_t>(load->slot) * cfg.slot_bytes + src.blocks[b].offset;
+            block.bytes = src.blocks[b].bytes;
+            std::string why;
+            if (binder.bind(block, why)) {
+                bound |= 1u << b;
+                continue;
+            }
+            stage = "bind";
+            detail = "block " + std::to_string(b) + ": " + why;
+            fail_offset = src.offset + src.blocks[b].offset;
+            ok = false;
+        }
+        const uint64_t bind_ns = elapsed_ns(t0);
+
+        lock.lock();
+        stats.crc_ns += crc_ns;
+        stats.bind_ns += bind_ns;
+        if (ok) {
+            for (uint32_t b = 0; b < kSlotBlocks && ok; ++b)
+                if (bound & (1u << b)) ok = table.bound(load->slot, load->generation, b, detail);
+            ok = ok && table.publish(load->slot, load->generation, detail);
+            if (!ok) stage = "publish";
+        }
+        if (ok) {
+            load_of[load->slot].reset();
+            load->done = true;
+            load->ok = true;
+            ++stats.loads;
+            note_pins();
+        } else {
+            fail_load(load, stage, fail_offset, detail);
+        }
+        --active;
+        done_cv.notify_all();
+    }
+}
+
+ExpertCache::ExpertCache(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+
+bool ExpertCache::create(const CacheConfig &config, uint8_t *buffer, uint64_t buffer_bytes, const SlotCatalog &catalog,
+                         ByteSource &source, SlotBinder &binder, std::unique_ptr<EvictionPolicy> policy,
+                         std::unique_ptr<ExpertCache> &out, std::string &error) {
+    out.reset();
+    if (config.capacity == 0 || config.slot_bytes == 0 || config.layers == 0 || config.experts == 0 || config.top_k == 0 ||
+        config.pinned_routes == 0) {
+        error = "the cache needs a capacity, a slot size, layers, experts, a top_k and pinned_routes above 0";
+        return false;
+    }
+    if (config.top_k > config.experts) {
+        error = "top_k " + std::to_string(config.top_k) + " is above the " + std::to_string(config.experts) + " experts of a layer";
+        return false;
+    }
+    const uint64_t keys = static_cast<uint64_t>(config.layers) * config.experts;
+    if (keys > UINT32_MAX) {
+        error = "a key space of " + std::to_string(keys) + " experts is too large";
+        return false;
+    }
+    const uint64_t pinned = static_cast<uint64_t>(config.top_k) * config.pinned_routes;
+    if (config.capacity < pinned) {
+        error = "capacity " + std::to_string(config.capacity) + " is below top_k " + std::to_string(config.top_k) + " x " +
+                std::to_string(config.pinned_routes) + " route sets pinned at once";
+        return false;
+    }
+    if (config.capacity - pinned < config.prefetch_round) {
+        error = "capacity " + std::to_string(config.capacity) + " is below top_k " + std::to_string(config.top_k) + " x " +
+                std::to_string(config.pinned_routes) + " route sets pinned at once plus a prefetch round of " +
+                std::to_string(config.prefetch_round);
+        return false;
+    }
+    if (config.readers == 0 || config.readers > 256) {
+        error = "the cache takes 1..256 reader threads, not " + std::to_string(config.readers);
+        return false;
+    }
+    if (!buffer || config.slot_bytes > UINT64_MAX / config.capacity ||
+        buffer_bytes < static_cast<uint64_t>(config.capacity) * config.slot_bytes) {
+        error = "the cache buffer of " + std::to_string(buffer_bytes) + " bytes does not hold " + std::to_string(config.capacity) +
+                " slots of " + std::to_string(config.slot_bytes) + " bytes";
+        return false;
+    }
+    if (!policy) {
+        error = "the cache needs an eviction policy";
+        return false;
+    }
+    auto impl = std::make_unique<Impl>(config, buffer, catalog, source, binder, std::move(policy));
+    if (!impl->table.init(config.capacity, keys, error)) return false;
+    impl->policy->reset(config.capacity);
+    impl->load_of.resize(config.capacity);
+    Impl *raw = impl.get();
+    out.reset(new ExpertCache(std::move(impl)));
+    for (uint32_t i = 0; i < config.readers; ++i) raw->threads.emplace_back([raw] { raw->reader(); });
+    return true;
+}
+
+ExpertCache::~ExpertCache() {
+    Impl &m = *impl_;
+    {
+        std::lock_guard<std::mutex> lock(m.mu);
+        m.stop = true;
+        for (auto *queue : {&m.demand_q, &m.prefetch_q}) {
+            for (const std::shared_ptr<Load> &load : *queue) {
+                load->done = true;
+                load->ok = false;
+                load->error = key_text(load->key) + ": the cache was closed";
+            }
+            queue->clear();
+        }
+    }
+    m.work_cv.notify_all();
+    m.done_cv.notify_all();
+    for (std::thread &t : m.threads) t.join();
+}
+
+bool ExpertCache::acquire(const ExpertKey *keys, uint32_t count, RouteLease &lease, std::string &error) {
+    Impl &m = *impl_;
+    if (!lease.empty()) {
+        error = "acquire needs an empty lease";
+        return false;
+    }
+    if (!keys || count == 0 || count > m.cfg.top_k) {
+        error = "acquire takes 1.." + std::to_string(m.cfg.top_k) + " keys, not " + std::to_string(count);
+        return false;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!m.check_key(keys[i], error)) return false;
+        if (keys[i].layer != keys[0].layer) {
+            error = "acquire takes the keys of one layer, not of layers " + std::to_string(keys[0].layer) + " and " +
+                    std::to_string(keys[i].layer);
+            return false;
+        }
+        for (uint32_t j = 0; j < i; ++j) {
+            if (keys[j].expert != keys[i].expert) continue;
+            error = key_text(keys[i]) + " is named twice, at ranks " + std::to_string(j) + " and " + std::to_string(i);
+            return false;
+        }
+    }
+
+    std::unique_lock<std::mutex> lock(m.mu);
+    std::vector<uint8_t> prefetched(count, 0);
+    m.settle(keys, count, false, prefetched.data());
+
+    // Everything that can refuse a miss, before any slot changes hands.
+    std::vector<SlotSource> sources(count);
+    for (uint32_t i = 0; i < count; ++i)
+        if (m.table.find(m.index(keys[i])) == kNoSlot && !m.locate(keys[i], sources[i], error)) return false;
+
+    std::vector<LeasedSlot> slots(count);
+    std::vector<std::shared_ptr<Load>> loads(count);
+    std::string ignored;
+    // The keys that hold a slot are kept first, so the misses below cannot evict them.
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t s = m.table.find(m.index(keys[i]));
+        if (s == kNoSlot) continue;
+        const SlotInfo &info = m.table.at(s);
+        slots[i] = {keys[i], s, info.generation, static_cast<uint64_t>(s) * m.cfg.slot_bytes, true, prefetched[i] != 0};
+        if (info.state == SlotState::kReady) {
+            m.table.pin(s, info.generation, ignored);
+        } else {
+            loads[i] = m.load_of[s];
+            m.table.add_waiter(s, info.generation, ignored);
+            m.promote(loads[i]);
+        }
+    }
+    // In rank order: a cached key is used and a miss takes a slot, so the route ends most recently
+    // used in rank order.
+    for (uint32_t i = 0; i < count; ++i) {
+        ++m.stats.lookups;
+        if (slots[i].cached) {
+            m.policy->used(slots[i].slot);
+            ++(slots[i].prefetched ? m.stats.prefetch_hits : m.stats.hits);
+            continue;
+        }
+        uint32_t s = kNoSlot;
+        uint64_t generation = 0;
+        if (!m.take_slot(keys[i], "demand read", s, generation, error)) {
+            m.release(slots, loads, false);
+            lock.unlock();
+            m.work_cv.notify_all();
+            return false;
+        }
+        m.policy->inserted(s);
+        m.table.add_waiter(s, generation, ignored);
+        slots[i] = {keys[i], s, generation, static_cast<uint64_t>(s) * m.cfg.slot_bytes, false, false};
+        loads[i] = m.start_load(keys[i], s, generation, sources[i], true);
+        ++m.stats.demand_misses;
+    }
+    m.note_pins();
+    lease.slots_ = std::move(slots);
+    lease.loads_ = std::move(loads);
+    lock.unlock();
+    m.work_cv.notify_all();
+    return true;
+}
+
+WaitResult ExpertCache::wait(const RouteLease &lease, int64_t timeout_ms, std::string &error) {
+    Impl &m = *impl_;
+    std::unique_lock<std::mutex> lock(m.mu);
+    const auto landed = [&lease] {
+        for (const std::shared_ptr<Load> &load : lease.loads_)
+            if (load && !load->done) return false;
+        return true;
+    };
+    if (timeout_ms < 0) {
+        m.done_cv.wait(lock, landed);
+    } else if (!m.done_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), landed)) {
+        for (size_t i = 0; i < lease.loads_.size(); ++i) {
+            const std::shared_ptr<Load> &load = lease.loads_[i];
+            if (!load || load->done) continue;
+            error = key_text(load->key) + ": still loading into slot " + std::to_string(load->slot) + " after " +
+                    std::to_string(timeout_ms) + " ms";
+            break;
+        }
+        return WaitResult::kTimedOut;
+    }
+    for (const std::shared_ptr<Load> &load : lease.loads_) {
+        if (!load || load->ok) continue;
+        error = load->error;
+        return WaitResult::kFailed;
+    }
+    return WaitResult::kReady;
+}
+
+void ExpertCache::release(RouteLease &lease) {
+    Impl &m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mu);
+    m.release(lease.slots_, lease.loads_, false);
+    lease.slots_.clear();
+    lease.loads_.clear();
+}
+
+void ExpertCache::quarantine(RouteLease &lease) {
+    Impl &m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mu);
+    m.release(lease.slots_, lease.loads_, true);
+    lease.slots_.clear();
+    lease.loads_.clear();
+}
+
+bool ExpertCache::prefetch(const ExpertKey *keys, uint32_t count, std::string &error) {
+    Impl &m = *impl_;
+    if (m.cfg.prefetch_round == 0) {
+        error = "prefetch is off: the cache was made with a prefetch round of 0";
+        return false;
+    }
+    if (!keys && count > 0) {
+        error = "prefetch needs keys";
+        return false;
+    }
+    for (uint32_t i = 0; i < count; ++i)
+        if (!m.check_key(keys[i], error)) return false;
+
+    std::unique_lock<std::mutex> lock(m.mu);
+    // The guesses not named earlier in this call and not outstanding already.
+    std::vector<uint32_t> fresh;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint64_t k = m.index(keys[i]);
+        bool known = false;
+        for (uint32_t j : fresh) known = known || m.index(keys[j]) == k;
+        for (const Pending &e : m.pending) known = known || e.key_index == k;
+        if (!known) fresh.push_back(i);
+    }
+    if (m.pending.size() + fresh.size() > m.cfg.prefetch_round) {
+        error = "a prefetch of " + std::to_string(fresh.size()) + " guesses on top of " + std::to_string(m.pending.size()) +
+                " outstanding is above the prefetch round of " + std::to_string(m.cfg.prefetch_round);
+        return false;
+    }
+    std::string ignored;
+    // First hold the guesses that are cached, so the reads below cannot evict them.
+    std::vector<uint32_t> missing;
+    for (uint32_t i : fresh) {
+        const uint64_t k = m.index(keys[i]);
+        const uint32_t s = m.table.find(k);
+        if (s == kNoSlot) {
+            missing.push_back(i);
+            continue;
+        }
+        const uint64_t generation = m.table.at(s).generation;
+        m.table.hold(s, generation, ignored);
+        // A wasted prefetch still being read is wanted again.
+        if (m.load_of[s]) m.load_of[s]->cancelled = false;
+        m.pending.push_back({keys[i], k, s, generation, false});
+    }
+    bool ok = true;
+    for (uint32_t i : missing) {
+        SlotSource src;
+        if (!m.locate(keys[i], src, error)) {
+            ok = false;
+            break;
+        }
+        uint32_t s = kNoSlot;
+        uint64_t generation = 0;
+        if (!m.take_slot(keys[i], "prefetch", s, generation, ignored)) {
+            ++m.stats.prefetch_skipped;
+            continue;
+        }
+        m.policy->inserted(s);
+        m.table.hold(s, generation, ignored);
+        m.start_load(keys[i], s, generation, src, false);
+        m.pending.push_back({keys[i], m.index(keys[i]), s, generation, true});
+        ++m.stats.prefetch_reads;
+    }
+    lock.unlock();
+    m.work_cv.notify_all();
+    return ok;
+}
+
+void ExpertCache::drop_prefetch() {
+    Impl &m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mu);
+    m.settle(nullptr, 0, true, nullptr);
+}
+
+bool ExpertCache::pin(uint32_t slot, uint64_t generation, std::string &error) {
+    Impl &m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mu);
+    if (!m.table.pin(slot, generation, error)) return false;
+    m.note_pins();
+    return true;
+}
+
+bool ExpertCache::unpin(uint32_t slot, uint64_t generation, std::string &error) {
+    Impl &m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mu);
+    return m.table.unpin(slot, generation, error);
+}
+
+void ExpertCache::drain() {
+    Impl &m = *impl_;
+    std::unique_lock<std::mutex> lock(m.mu);
+    m.done_cv.wait(lock, [&m] { return m.demand_q.empty() && m.prefetch_q.empty() && m.active == 0; });
+}
+
+const CacheConfig &ExpertCache::config() const { return impl_->cfg; }
+
+CacheStats ExpertCache::stats() const {
+    Impl &m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mu);
+    CacheStats s = m.stats;
+    s.quarantined_slots = m.table.quarantined_slots();
+    return s;
+}
+
+uint32_t ExpertCache::free_slots() const {
+    Impl &m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mu);
+    return m.table.free_slots();
+}
+
+SlotInfo ExpertCache::slot(uint32_t slot) const {
+    Impl &m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mu);
+    return slot < m.table.capacity() ? m.table.at(slot) : SlotInfo{};
+}
+
+uint32_t ExpertCache::find(const ExpertKey &key) const {
+    Impl &m = *impl_;
+    std::string ignored;
+    if (!m.check_key(key, ignored)) return kNoSlot;
+    std::lock_guard<std::mutex> lock(m.mu);
+    return m.table.find(m.index(key));
+}
+
+void ExpertCache::set_eviction_log(std::vector<uint32_t> *log) {
+    Impl &m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mu);
+    m.eviction_log = log;
+}
+
+}  // namespace stbl::metal::cache

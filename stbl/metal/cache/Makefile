@@ -9,8 +9,15 @@ CXXFLAGS := -O2 -std=c++17 -pthread -Wall -Wextra $(ARCH_CRC) -I$(STBL_DIR)
 SAN_CXXFLAGS := -O1 -g -fno-omit-frame-pointer -std=c++17 -pthread -Wall -Wextra \
 	-fsanitize=address,undefined -fno-sanitize-recover=all $(ARCH_CRC) -I$(STBL_DIR)
 
+TSAN_CXXFLAGS := -O1 -g -fno-omit-frame-pointer -std=c++17 -pthread -Wall -Wextra \
+	-fsanitize=thread $(ARCH_CRC) -I$(STBL_DIR)
+
 SAN_ENV := ASAN_OPTIONS=halt_on_error=1:strict_string_checks=1 \
 	UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
+TSAN_ENV := TSAN_OPTIONS=halt_on_error=1
+# GCC's thread sanitizer cannot place its shadow memory under the address randomization of recent
+# Linux kernels (it stops with "unexpected memory mapping"), so the run turns randomization off there.
+TSAN_RUN := $(if $(filter Linux,$(shell uname -s)),setarch $(shell uname -m) -R)
 
 TRACE_SRCS := route_trace.cpp guess_log.cpp synth_trace.cpp trace_stats.cpp
 TRACE_HDRS := route_trace.h guess_log.h synth_trace.h trace_stats.h $(STBL_DIR)/core/crc32c.h
@@ -18,12 +25,16 @@ TRACE_HDRS := route_trace.h guess_log.h synth_trace.h trace_stats.h $(STBL_DIR)/
 DEPS := $(TRACE_SRCS) $(TRACE_HDRS) Makefile
 SIM_SRCS := cache_sim.cpp
 SIM_DEPS := $(DEPS) $(SIM_SRCS) cache_sim.h
+# The expert cache. Its test replays traces against the simulator, so it builds on both.
+CACHE_SRCS := expert_cache.cpp slot_table.cpp eviction.cpp posix_files.cpp
+CACHE_DEPS := $(SIM_DEPS) $(CACHE_SRCS) expert_cache.h slot_table.h eviction.h posix_files.h
+CACHE_TEST_SRCS := "$(TEST_DIR)/test_cache.cpp" $(CACHE_SRCS) $(SIM_SRCS) $(TRACE_SRCS)
 
 .PHONY: all tools test-host test-sanitize clean
 
 all: tools
 
-$(BUILD_DIR) $(BUILD_DIR)/san $(BUILD_DIR)/tmp:
+$(BUILD_DIR) $(BUILD_DIR)/san $(BUILD_DIR)/tsan $(BUILD_DIR)/tmp:
 	@mkdir -p "$@"
 
 $(BUILD_DIR)/trace_tool: trace_tool.cpp $(DEPS) | $(BUILD_DIR)
@@ -49,6 +60,15 @@ $(BUILD_DIR)/san/cache_sim: cache_sim_tool.cpp $(SIM_DEPS) | $(BUILD_DIR)/san
 
 $(BUILD_DIR)/san/test_sim: $(TEST_DIR)/test_sim.cpp $(SIM_DEPS) | $(BUILD_DIR)/san
 	$(CXX) $(SAN_CXXFLAGS) "$(TEST_DIR)/test_sim.cpp" $(SIM_SRCS) $(TRACE_SRCS) -o "$@"
+
+$(BUILD_DIR)/test_cache: $(TEST_DIR)/test_cache.cpp $(CACHE_DEPS) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(CACHE_TEST_SRCS) -o "$@"
+
+$(BUILD_DIR)/san/test_cache: $(TEST_DIR)/test_cache.cpp $(CACHE_DEPS) | $(BUILD_DIR)/san
+	$(CXX) $(SAN_CXXFLAGS) $(CACHE_TEST_SRCS) -o "$@"
+
+$(BUILD_DIR)/tsan/test_cache: $(TEST_DIR)/test_cache.cpp $(CACHE_DEPS) | $(BUILD_DIR)/tsan
+	$(CXX) $(TSAN_CXXFLAGS) $(CACHE_TEST_SRCS) -o "$@"
 
 tools: $(BUILD_DIR)/trace_tool $(BUILD_DIR)/cache_sim
 
@@ -104,18 +124,32 @@ define RUN_SIM_TESTS
 	@echo "cache simulator tests passed ($(1))"
 endef
 
-test-host: $(BUILD_DIR)/test_trace $(BUILD_DIR)/trace_tool $(BUILD_DIR)/test_sim $(BUILD_DIR)/cache_sim | $(BUILD_DIR)/tmp
+# The expert cache's unit tests, with the directory its real-file test writes to. The second
+# argument, if any, is a command to run the test under.
+define RUN_CACHE_TESTS
+	$(2) "$(1)/test_cache" --tmp "$(BUILD_DIR)/tmp"
+endef
+
+test-host: $(BUILD_DIR)/test_trace $(BUILD_DIR)/trace_tool $(BUILD_DIR)/test_sim $(BUILD_DIR)/cache_sim \
+		$(BUILD_DIR)/test_cache | $(BUILD_DIR)/tmp
 	$(call RUN_TESTS,$(BUILD_DIR))
 	$(call RUN_SIM_TESTS,$(BUILD_DIR))
+	$(call RUN_CACHE_TESTS,$(BUILD_DIR))
 
+# The address and undefined-behavior build of everything, then the thread build of the cache.
 test-sanitize: $(BUILD_DIR)/san/test_trace $(BUILD_DIR)/san/trace_tool $(BUILD_DIR)/san/test_sim $(BUILD_DIR)/san/cache_sim \
-		| $(BUILD_DIR)/tmp
+		$(BUILD_DIR)/san/test_cache $(BUILD_DIR)/tsan/test_cache | $(BUILD_DIR)/tmp
 	$(SAN_ENV) $(MAKE) --no-print-directory san-run
+	$(TSAN_ENV) $(MAKE) --no-print-directory tsan-run
 
-.PHONY: san-run
+.PHONY: san-run tsan-run
 san-run:
 	$(call RUN_TESTS,$(BUILD_DIR)/san)
 	$(call RUN_SIM_TESTS,$(BUILD_DIR)/san)
+	$(call RUN_CACHE_TESTS,$(BUILD_DIR)/san)
+
+tsan-run:
+	$(call RUN_CACHE_TESTS,$(BUILD_DIR)/tsan,$(TSAN_RUN))
 
 clean:
 	rm -rf "$(BUILD_DIR)"

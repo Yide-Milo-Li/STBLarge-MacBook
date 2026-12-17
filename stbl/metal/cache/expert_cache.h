@@ -1,0 +1,229 @@
+#pragma once
+
+// The expert cache: routed experts streamed from the store into the slots of one buffer, for the
+// Metal kernels to read in place. It knows keys, slots and byte ranges. The store's layout, the
+// bytes' source and the device binding reach it through the three interfaces below, so everything
+// here runs on any host; the Metal side supplies a catalog over the weight store and a binder that
+// calls Dispatcher::bind_f11_k_block. docs/metal/expert-cache.md describes the rules.
+//
+// One layer's use:
+//   acquire(keys)   settles the prefetch issued for the layer, pins the slots that are ready and
+//                   starts a demand read for every key that holds no slot
+//   wait(lease)     blocks until every slot of the lease is ready, or one failed
+//   ... encode, commit and wait for the batch that reads the slots ...
+//   release(lease)  ends the pins; quarantine(lease) instead if the batch's completion is uncertain
+//   prefetch(keys)  between acquire and the next layer's acquire: reads the guesses for a later
+//                   layer at lower priority and holds them until that layer's acquire
+//
+// The order of evictions follows the cache simulator (cache_sim.h) step for step, so a simulated
+// policy and capacity predict what this cache does: a layer's cached routes become most recently
+// used, its misses take slots in rank order, a prefetch that its layer did not route becomes least
+// recently used. A slot that is pinned, awaited, held or still loading is never taken.
+//
+// A load runs on a reader thread: one read of the whole slot into the buffer, then a CRC32C of
+// each block against the catalog's, then the binder for each block in order. The slot is published
+// only when all of that succeeded; otherwise it returns to the free list and every lookup waiting
+// on it fails with a message naming the key, the stage, the file and the offset.
+//
+// Thread safety: every method may be called from any thread. The binder and the byte source are
+// called from the reader threads, without the cache's lock, for several slots at once. The catalog
+// is called under the lock and must not call back into the cache.
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "eviction.h"
+#include "slot_table.h"
+
+namespace stbl::metal::cache {
+
+struct ExpertKey {
+    uint32_t group = 0;  // 0: the main layers, the only group the cache holds
+    uint32_t layer = 0;
+    uint32_t expert = 0;
+};
+
+struct BlockSpec {
+    uint64_t offset = 0;  // from the start of the slot
+    uint64_t bytes = 0;
+    uint32_t crc32c = 0;  // of the block's bytes
+};
+
+// Where a key's slot is in the store: slot_bytes bytes of `file` from `offset`.
+struct SlotSource {
+    uint32_t file = 0;
+    uint64_t offset = 0;
+    BlockSpec blocks[kSlotBlocks];
+};
+
+class SlotCatalog {
+public:
+    virtual ~SlotCatalog() = default;
+    virtual bool locate(const ExpertKey &key, SlotSource &out, std::string &error) const = 0;
+};
+
+class ByteSource {
+public:
+    virtual ~ByteSource() = default;
+    // Reads up to `bytes` bytes of `file` from `offset`. Returns the count read, 0 at the end of
+    // the file, or -1 with `error` set.
+    virtual int64_t read_at(uint32_t file, uint64_t offset, uint8_t *dst, uint64_t bytes, std::string &error) = 0;
+    // The file's name for messages, without its directory.
+    virtual std::string name(uint32_t file) const = 0;
+};
+
+// One block of a slot whose bytes have landed and passed the CRC check.
+struct BlockBinding {
+    ExpertKey key;
+    uint32_t slot = 0;
+    uint64_t generation = 0;
+    uint32_t block = 0;
+    uint64_t buffer_offset = 0;  // of the block in the cache buffer
+    uint64_t bytes = 0;
+};
+
+class SlotBinder {
+public:
+    virtual ~SlotBinder() = default;
+    // Validates the block and binds it for the device. A slot's blocks arrive in order, and a
+    // later block only after the earlier ones succeeded.
+    virtual bool bind(const BlockBinding &block, std::string &error) = 0;
+};
+
+struct CacheConfig {
+    uint32_t capacity = 0;        // slots
+    uint64_t slot_bytes = 0;
+    uint32_t layers = 0;          // the key space: layers x experts of group 0
+    uint32_t experts = 0;
+    uint32_t top_k = 0;           // the most keys one acquire takes
+    uint32_t pinned_routes = 2;   // route sets that may be pinned at once
+    uint32_t prefetch_round = 0;  // the most prefetch guesses outstanding at once; 0 turns prefetch off
+    uint32_t readers = 8;         // reader threads, the read queue depth
+    bool verify_crc = true;
+};
+
+struct CacheStats {
+    uint64_t lookups = 0;            // keys acquired
+    uint64_t hits = 0;               // held a slot before the lookup, not through the pending prefetch
+    uint64_t prefetch_hits = 0;      // held a slot because the pending prefetch read it
+    uint64_t demand_misses = 0;
+    uint64_t prefetch_reads = 0;     // issued
+    uint64_t prefetch_skipped = 0;   // no slot could be taken for the guess
+    uint64_t wasted_prefetches = 0;  // issued, not routed by their layer
+    uint64_t cancelled_reads = 0;    // wasted prefetches dropped before or right after their read
+    uint64_t evictions = 0;
+    uint64_t loads = 0;              // slots published
+    uint64_t failed_loads = 0;
+    uint64_t read_bytes = 0;
+    uint64_t read_ns = 0;            // summed over reader threads
+    uint64_t crc_ns = 0;
+    uint64_t bind_ns = 0;
+    uint32_t quarantined_slots = 0;
+    uint32_t peak_pinned_slots = 0;
+};
+
+struct LeasedSlot {
+    ExpertKey key;
+    uint32_t slot = kNoSlot;
+    uint64_t generation = 0;
+    uint64_t buffer_offset = 0;  // of the slot in the cache buffer
+    bool cached = false;         // the key held a slot before the lookup
+    bool prefetched = false;     // ... through the pending prefetch
+};
+
+namespace detail {
+struct Load;
+}
+
+// The slots of one acquire, in the order of its keys. They are pinned once wait() returns kReady
+// and stay pinned until release() or quarantine(). A lease dropped without either keeps its pins
+// for the life of the cache.
+class RouteLease {
+public:
+    RouteLease();
+    ~RouteLease();
+    RouteLease(RouteLease &&) noexcept;
+    RouteLease &operator=(RouteLease &&) noexcept;
+    RouteLease(const RouteLease &) = delete;
+    RouteLease &operator=(const RouteLease &) = delete;
+
+    bool empty() const { return slots_.empty(); }
+    const std::vector<LeasedSlot> &slots() const { return slots_; }
+
+private:
+    friend class ExpertCache;
+    std::vector<LeasedSlot> slots_;
+    std::vector<std::shared_ptr<detail::Load>> loads_;  // null for a slot that was ready at acquire
+};
+
+enum class WaitResult {
+    kReady = 0,
+    kFailed = 1,
+    kTimedOut = 2,
+};
+
+class ExpertCache {
+public:
+    // `buffer` is capacity x slot_bytes bytes that outlive the cache; slot s is at s x slot_bytes.
+    // Refuses a shape with a zero, a capacity below top_k x pinned_routes + prefetch_round, a
+    // buffer too small, and no reader thread. The catalog, the source and the binder must outlive
+    // the cache.
+    static bool create(const CacheConfig &config, uint8_t *buffer, uint64_t buffer_bytes, const SlotCatalog &catalog,
+                       ByteSource &source, SlotBinder &binder, std::unique_ptr<EvictionPolicy> policy,
+                       std::unique_ptr<ExpertCache> &out, std::string &error);
+    // Waits for the loads in progress. Loads still queued are dropped.
+    ~ExpertCache();
+
+    ExpertCache(const ExpertCache &) = delete;
+    ExpertCache &operator=(const ExpertCache &) = delete;
+
+    // Looks up 1..top_k distinct keys of one layer, in rank order, into an empty lease. Returns at
+    // once: the slots may still be loading. Refuses a key outside the key space (any group but 0
+    // included), and fails when a miss finds no slot to take; the lease is then left empty.
+    bool acquire(const ExpertKey *keys, uint32_t count, RouteLease &lease, std::string &error);
+    // Blocks until every slot of the lease is ready, a load failed, or timeout_ms passed (below 0:
+    // no limit). After kFailed the lease must still be released.
+    WaitResult wait(const RouteLease &lease, int64_t timeout_ms, std::string &error);
+    // Ends the lease's pins and empties it.
+    void release(RouteLease &lease);
+    // Withdraws the lease's ready slots for good and empties it.
+    void quarantine(RouteLease &lease);
+
+    // Hints: keys a later layer may route. A key that holds a slot is held; one that does not is
+    // read at prefetch priority if a slot can be taken. All stay held until the acquire of their
+    // layer, which demotes the ones it did not route and cancels their reads. Refuses a key outside
+    // the key space and more than prefetch_round guesses outstanding.
+    bool prefetch(const ExpertKey *keys, uint32_t count, std::string &error);
+    // Settles every outstanding guess as not routed.
+    void drop_prefetch();
+
+    // One more consumer of a ready slot, by the generation a lease reported. Refused if the slot
+    // has been given to another key since.
+    bool pin(uint32_t slot, uint64_t generation, std::string &error);
+    bool unpin(uint32_t slot, uint64_t generation, std::string &error);
+
+    // Blocks until no load is queued or running.
+    void drain();
+
+    const CacheConfig &config() const;
+    CacheStats stats() const;
+    uint32_t free_slots() const;
+    // The slot's state now.
+    SlotInfo slot(uint32_t slot) const;
+    // The slot that holds key, or kNoSlot.
+    uint32_t find(const ExpertKey &key) const;
+    // Every evicted key (layer x experts + expert) is appended to `log`, which must outlive the
+    // cache or be reset to null.
+    void set_eviction_log(std::vector<uint32_t> *log);
+
+private:
+    struct Impl;
+    explicit ExpertCache(std::unique_ptr<Impl> impl);
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace stbl::metal::cache
