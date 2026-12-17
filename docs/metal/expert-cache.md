@@ -1,6 +1,6 @@
 # Expert cache
 
-The [expert cache](../../stbl/metal/cache/expert_cache.h) streams routed experts from the F11 store into the slots of one buffer, where the Metal kernels read them in place. Most of this page covers the part that runs on any host: slots, keys, reads, eviction and the rules that keep a slot safe while a batch reads it. [Metal side](#metal-side) covers the catalog, the binder and what is checked when. The replay driver is not written yet.
+The [expert cache](../../stbl/metal/cache/expert_cache.h) streams routed experts from the F11 store into the slots of one buffer, where the Metal kernels read them in place. Most of this page covers the part that runs on any host: slots, keys, reads, eviction and the rules that keep a slot safe while a batch reads it. [Metal side](#metal-side) covers the catalog, the binder and what is checked when. The driver that uses it is the [streaming MoE replay](moe-replay.md).
 
 The cache does not know Qwen4 or Metal. It reaches the rest through three interfaces:
 
@@ -25,7 +25,7 @@ cache.release(lease);            // or cache.quarantine(lease) if the batch's co
 cache.prefetch(guesses, n, error);  // optional: a later layer's likely experts
 ```
 
-`acquire` pins the slots that are ready and starts a demand read for every key that holds no slot. A miss takes a free slot, or evicts the least recently used slot that nothing depends on. If no slot can be taken the call fails and the lease stays empty. `wait` accepts a timeout and reports which key is still loading.
+`acquire` pins the slots that are ready and starts a demand read for every key that holds no slot. A miss takes a free slot, or evicts the least recently used slot that nothing depends on. If no slot can be taken the call fails and the lease stays empty. `wait` accepts a timeout and reports which key is still loading. Each leased slot says whether its key was cached (`cached`), whether through the prefetch hinted for the layer (`prefetched`), and whether it was ready when `acquire` returned (`ready`), so a caller can count the lookups that had to wait.
 
 ## Slot rules
 
