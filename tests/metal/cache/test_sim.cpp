@@ -183,6 +183,20 @@ void test_pins_by_hand() {
     CHECK((log == std::vector<uint32_t>{1, 2, 0}));
 }
 
+// One layer, two experts per token, three slots: t0 {0, 1}, t1 {2, 0}, t2 {3, 4}, t3 {0, 5}. At
+// t1, 0 hits and 2 is read. moe_sched.cu passes the routes to expert() in rank order, which moves
+// the hit 0 to the front again after 2 is pushed there, so the list from its front is 0, 2, 1.
+// t2's reads evict 1, then 2, and t3's 0 hits. Moving hits only before the misses would leave
+// 2, 0, 1: t2 would evict 1, then 0, and t3 would miss 0.
+void test_rank_order_recency_by_hand() {
+    const RouteTrace t = make_trace(1, 8, 2, {{{0, 1}}, {{2, 0}}, {{3, 4}}, {{0, 5}}});
+    SimResult r;
+    std::vector<uint32_t> log;
+    CHECK(run(t, config(Policy::kLru, 3), r, &log));
+    CHECK((log == std::vector<uint32_t>{1, 2, 3}));
+    CHECK(r.hits == 2 && r.demand_misses == 6);
+}
+
 // Two layers, one expert per token, two slots: t0 (a, b), t1 (a, c). The oracle reads (1, b)
 // while layer 0 runs, then (1, c) at t1, evicting (1, b), the least recently used; layer 1 never
 // waits.
@@ -458,13 +472,11 @@ struct Reference {
                 }
                 pending.clear();
                 const uint16_t *route = t.route(rec, layer);
-                std::vector<uint32_t> misses;
+                std::vector<char> hit(K, 0);
                 for (uint32_t i = 0; i < K; ++i) {
                     const uint32_t k = layer * E + route[i];
-                    if (!where.count(k)) {
-                        misses.push_back(k);
-                        continue;
-                    }
+                    if (!where.count(k)) continue;
+                    hit[i] = 1;
                     if (counting) ++(prefetched.count(k) ? ls.prefetch_hits : ls.hits);
                     to_front(k);
                     pinned.insert(k);
@@ -486,12 +498,21 @@ struct Reference {
                     }
                     for (uint32_t i = 0; i < K; ++i) freq[layer * E + route[i]] += exp((pos - pos0) / half);
                 }
-                for (uint32_t k : misses) {
+                // moe_sched.cu's loop over routed_all through expert(): each rank in turn, a hit
+                // spliced to the front again, a miss read into take_slot's slot and pushed there
+                bool stalled = false;
+                for (uint32_t i = 0; i < K; ++i) {
+                    const uint32_t k = layer * E + route[i];
+                    if (hit[i]) {
+                        to_front(k);
+                        continue;
+                    }
                     if (!insert(k)) return false;
                     pinned.insert(k);
                     ls.demand_misses += counting;
+                    stalled = true;
                 }
-                res.stalled_layers += counting && !misses.empty();
+                res.stalled_layers += counting && stalled;
                 if (c.prefetch == PrefetchMode::kNone || layer + 1 >= L) continue;
                 const std::vector<uint32_t> g = guess();
                 if (c.hold_guesses)
@@ -700,6 +721,7 @@ int main(int argc, char **argv) {
     test_tail_scan_by_hand();
     test_derived_tail();
     test_pins_by_hand();
+    test_rank_order_recency_by_hand();
     test_oracle_by_hand();
     test_lookahead_by_hand();
     test_previous_by_hand();

@@ -279,15 +279,19 @@ bool Simulator::run(std::string &error) {
             pending_.clear();
             // 3. use counts
             if (c_.policy == Policy::kTail) tail_layer(pos, route, l);
-            // 4. demand misses
+            // 4. demand misses, in rank order; as the engine's expert() does, a hit moves to the front
+            // again in its turn, so the layer's routes end up at the front in rank order
             bool stalled = false;
             for (uint32_t k = 0; k < K_; ++k) {
                 if (counting_) {
                     if (was_prefetched[k]) ++ls.prefetch_hits;
                     else if (was_cached[k]) ++ls.hits;
                 }
-                if (was_cached[k]) continue;
                 const uint32_t key = l * E_ + route[k];
+                if (was_cached[k]) {
+                    touch(slot_of_[key]);
+                    continue;
+                }
                 int32_t s = kNone;
                 if (!take_slot("demand read", key, s, error)) return false;
                 place(key, s);

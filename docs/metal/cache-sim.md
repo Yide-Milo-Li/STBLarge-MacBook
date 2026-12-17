@@ -18,7 +18,11 @@ at the first decode record and walks each token's layers in order. At layer L:
    used end and is pinned until the layer ends.
 3. Under `tail` only, the routed experts' use counts grow.
 4. Every routed expert not cached is a demand miss. It is read on the critical
-   path, in rank order.
+   path, in rank order. As the CUDA engine's `expert()` does, each hit moves to
+   the most recently used end again in its turn among the misses, so the
+   layer's routes end there in rank order, the last rank most recent. Moving
+   the hits only once, before the misses, would leave a miss more recent than
+   a later-ranked hit and change which of them is evicted first.
 5. Unless L is the last layer, the prefetch mode's guesses for L+1 are read.
    Each one takes a slot by the same eviction rule and stays in flight until
    L+1 routes. No prefetch crosses into the next token.
