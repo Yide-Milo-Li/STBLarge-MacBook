@@ -421,6 +421,28 @@ void test_convert_round_trip() {
     std::string error;
     CHECK(convert(make_log(t, {1, 1, 1}), log_options(t, 12), out, error));
     CHECK(out.header.first_position == 40 && out.prefill_records == 0 && out.decode_records == 3);
+
+    // A forward whose positions pass INT32_MAX (2147483647): converted, and refusals name the
+    // positions past it (under UBSan, 32-bit sums would stop the test).
+    const RouteTrace w = make_trace(3, 16, 2, 8, 0, kTraceLookahead1, 2147483644u);
+    const GuessLogOptions wo = log_options(w, 2147483652ull);
+    CHECK(convert(make_log(w, {8}), wo, out, error));
+    RouteTrace want = w;
+    want.header.source = out.header.source;
+    CHECK(same_trace(want, out));
+    LogEdit e;
+    e.record = [](int, int32_t &il, int32_t &, int32_t &, std::vector<int32_t> &, std::vector<float> &n1, std::vector<float> &) {
+        if (il == 0) n1[6 * 16 + 3] = NAN;
+    };
+    CHECK_REFUSED(convert(make_log(w, {8}, e), wo, out, error), error, "log record 0 ", "position 2147483650: layer 1", "not finite");
+    e.record = [](int, int32_t &il, int32_t &, int32_t &, std::vector<int32_t> &ids, std::vector<float> &, std::vector<float> &) {
+        if (il == 1) ids[5 * 2 + 1] = ids[5 * 2];
+    };
+    CHECK_REFUSED(convert(make_log(w, {8}, e), wo, out, error), error, "log record 1 ", "position 2147483649, rank 1", "appears twice");
+    e.record = [](int, int32_t &il, int32_t &, int32_t &, std::vector<int32_t> &, std::vector<float> &n1, std::vector<float> &) {
+        if (il == 1) std::fill(n1.begin() + 7 * 16, n1.end(), 0.0f);
+    };
+    CHECK_REFUSED(convert(make_log(w, {8}, e), wo, out, error), error, "log record 1 ", "position 2147483651: layer 2 scores are all zero");
 }
 
 void test_convert_refusals() {

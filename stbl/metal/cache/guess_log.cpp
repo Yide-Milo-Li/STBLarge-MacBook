@@ -50,6 +50,10 @@ std::string at_record(uint64_t index, uint64_t offset) {
     return "log record " + std::to_string(index) + " (byte " + std::to_string(offset) + ")";
 }
 
+// "position p": a forward's first position (never negative once its header is checked) plus j, in
+// 64 bits, since the 32-bit sum can pass INT32_MAX.
+std::string position_name(int32_t first, uint64_t j) { return "position " + std::to_string(static_cast<uint64_t>(first) + j); }
+
 bool all_zero(const float *v, uint64_t n) {
     for (uint64_t i = 0; i < n; ++i)
         if (v[i] != 0.0f) return false;
@@ -184,13 +188,13 @@ bool convert_guess_log(const std::string &log_path, const GuessLogOptions &opt, 
             ++route_number;
             for (uint32_t k = 0; k < K; ++k) {
                 const int32_t id = ids[static_cast<uint64_t>(j) * K + k];
-                const std::string which = at + ", position " + std::to_string(pos + j) + ", rank " + std::to_string(k);
+                const auto which = [&] { return at + ", " + position_name(pos, j) + ", rank " + std::to_string(k); };
                 if (id < 0 || static_cast<uint32_t>(id) >= E) {
-                    error = which + ": id " + std::to_string(id) + " is outside 0.." + std::to_string(E - 1);
+                    error = which() + ": id " + std::to_string(id) + " is outside 0.." + std::to_string(E - 1);
                     return false;
                 }
                 if (stamp[id] == route_number) {
-                    error = which + ": id " + std::to_string(id) + " appears twice in the route";
+                    error = which() + ": id " + std::to_string(id) + " appears twice in the route";
                     return false;
                 }
                 stamp[id] = route_number;
@@ -208,7 +212,7 @@ bool convert_guess_log(const std::string &log_path, const GuessLogOptions &opt, 
             if (!rd.get(s, static_cast<uint64_t>(n) * E * 4)) return read_error(at);
             for (uint64_t i = 0; i < static_cast<uint64_t>(n) * E; ++i) {
                 if (!std::isfinite(s[i])) {
-                    error = at + ", position " + std::to_string(pos + i / E) + ": layer " + std::to_string(il + d + 1) +
+                    error = at + ", " + position_name(pos, i / E) + ": layer " + std::to_string(il + d + 1) +
                             " score of expert " + std::to_string(i % E) + " is not finite";
                     return false;
                 }
@@ -234,13 +238,13 @@ bool convert_guess_log(const std::string &log_path, const GuessLogOptions &opt, 
                     const bool scored = l + d + 1 < L;
                     const bool zero = all_zero(s, E);
                     if (scored && present[d] == zero) {
-                        error = at_record(fwd_record[l], fwd_offset[l]) + ", position " + std::to_string(pos + j) + ": layer " +
+                        error = at_record(fwd_record[l], fwd_offset[l]) + ", " + position_name(pos, j) + ": layer " +
                                 std::to_string(l + d + 1) + " scores are " + (zero ? "all zero" : "present") +
                                 ", unlike the log's first forward";
                         return false;
                     }
                     if (!scored && !zero) {
-                        error = at_record(fwd_record[l], fwd_offset[l]) + ", position " + std::to_string(pos + j) +
+                        error = at_record(fwd_record[l], fwd_offset[l]) + ", " + position_name(pos, j) +
                                 ": nonzero look-ahead " + std::to_string(d + 1) + " scores past the last layer";
                         return false;
                     }
