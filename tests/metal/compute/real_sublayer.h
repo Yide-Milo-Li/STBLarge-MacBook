@@ -797,6 +797,7 @@ inline bool run_real_sublayer(const Dispatcher &disp,
         req.gate_up_variant = sweep_path_variant(kRealRunPaths[i], 0);
         req.down_variant = sweep_path_variant(kRealRunPaths[i], 1);
         req.shared = &shared;
+        req.router = rreq[i].router;
         req.input = &x_buf;
         req.input_slice = rreq[i].input_slice;
         req.scratch = &scratch_buf;

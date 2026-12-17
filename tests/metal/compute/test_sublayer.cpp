@@ -388,6 +388,7 @@ SublayerRun run_sublayer(const Dispatcher &disp,
     req.gate_up_variant = spec.gate_up_variant;
     req.down_variant = spec.down_variant;
     req.shared = &layer.shared;
+    req.router = rreq.router;
     req.input = rreq.input;
     req.input_slice = rreq.input_slice;
     req.scratch = rreq.scratch;
