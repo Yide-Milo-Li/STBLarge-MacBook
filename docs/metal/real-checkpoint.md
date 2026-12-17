@@ -5,6 +5,69 @@ its converted stores. Set `CKPT` to the checkpoint directory. The Makefile
 looks for the stores at `$CKPT.f11` and `$CKPT.f11res`. Use `F11_DIR` and
 `F11RES_DIR` to override those paths.
 
+## Phase 2.6 results and handoff to Phase 2.7
+
+Apple M5 Pro passed the checkpoint gate at `b3bae4d`. The metadata SHA-256
+check, host tests, ASan/UBSan, Metal tests and all 24 negative cases passed
+before the checkpoint runs. To repeat those checks, run
+
+```sh
+make -C stbl/metal/weights verify CKPT="$CKPT" MODE=metadata
+make -C stbl/metal/compute test-host test-sanitize test-metal test-real-negative
+```
+
+Then run the [smoke test](#smoke-test), [full sweep](#full-sweep) and
+[fault suite](#fault-injection) with their default seeds and `PART=all`.
+
+| Evidence | Result |
+|---|---|
+| [Smoke](phase2.6-m5pro-smoke.json) | Seeds 1, 2 and 42 each passed 2,916 comparisons, 1,296 path checks and eight sublayers. Each seed also ran the full sweep checks on all 12 slots. |
+| [Full](phase2.6-m5pro-full.json) | Seed 1 closed the ledger and set `gate_closed` to true. Each path covered 20,480 main and 512 MTP projections exactly once. All 20,992 host comparisons passed. |
+| [Faults](phase2.6-m5pro-faults.json) | The clean control exited 0. Each of the five injections and the archive write failure exited 1 for the expected reason. All 20 protected reports were unchanged. |
+
+The full file is the original report. The smoke and fault files group runs
+under `runs[]`. Each entry contains the case name, process exit code, SHA-256
+of the original report and the report itself. For faults, the suite's
+`passed` means that every exit code and diagnostic matched the expectation.
+The archive failure is the only case without a second copy.
+
+### Projection paths
+
+Across 10,496 slots, all FP32 and BF16 outputs matched bit for bit.
+The sweep found no nonfinite values or path mismatches. Counts are per path.
+Control and candidate reported the same group counts, exception word totals
+and maxima. The direct-read counts matched the host prediction in all
+16,121,856 SIMD-groups across both paths.
+
+| Projection (rows × K) | Control | Candidate | Groups | Exception words | Max words/group | Direct groups (control / candidate) |
+|---|---|---|---:|---:|---:|---:|
+| Gate/up (1,024 × 2,048) | `scalar_s256` | `dec4w_s0` | 2,686,976 | 164,786,106 | 119 | 0 / 2,686,976 |
+| Down (2,048 × 512) | `scalar_s256` | `dec4b_s0` | 5,373,952 | 85,148,907 | 38 | 0 / 5,373,952 |
+
+If Phase 2.7 selects another variant, rerun the full sweep with that variant
+before promotion. Only the projection sweep records path words. A sublayer
+reports the variants its plan requested.
+
+### Numerical bounds and cost
+
+All 80 inputs across 40 main layers passed the four sublayer comparisons.
+The routes reached 618 distinct (layer, expert) pairs and 240 expert IDs.
+Against the host, the largest distances were 2 ULP over 368,640 SiLU values
+and 1 ULP over 80 sigmoids, both within the 3 ULP limit. No sigmoid rounded
+to a different BF16 word. The host reference used the traced BF16 run's
+FP32 sigmoid for the downstream comparisons. These synthetic inputs leave
+token parity, CUDA parity and MTP routing untested.
+
+The full command took 272.67 seconds. Its projection walk issued 62,976
+synchronous dispatches. Use these costs for planning a repeat run.
+The device column covers six dispatches per slot across BF16, control and
+candidate, so it cannot rank the kernels by speed.
+
+| Milliseconds per slot | Load | Host reference | Device |
+|---|---:|---:|---:|
+| Mean | 15.459 | 1.314 | 7.578 |
+| Maximum | 25.116 | 2.458 | 20.528 |
+
 ## Smoke test
 
 ```sh
@@ -40,10 +103,8 @@ command writes `phase2-real-smoke.json` by default. Both keep a copy under
 `runs/<run_id>/`. Check `repo_revision` and `seed` before using a report,
 especially after an early stop.
 
-All three seeds passed on Apple M5 Pro at `0449cf7`. Each seed recorded
-2,916 comparisons, 1,296 path checks and eight sublayers, with zero
-differences or path mismatches. For a failure, check `error`, `slot_failures`,
-`sweep_failures` and each sublayer's `first_difference`.
+For a failure, check `error`, `slot_failures`, `sweep_failures` and each
+sublayer's `first_difference`.
 
 Each slot also runs through the full sweep's unit on the reused sweep
 buffers, with the checks the full sweep makes. `coverage.sweep` totals
@@ -51,9 +112,10 @@ them, `coverage.sweep_failure_count` counts their failures, the top-level
 `sweep_failures` keeps the first of them, and each slot's `sweep_failures`
 counts its own. A slot's `passed` includes the sweep.
 
-Each seed loads the whole 935,252,630-byte exception list. The separate
-six-dispatch timing run reuses 8,587,264 bytes of device buffers. Across
-the three seeds, the host reference averaged 1.27–1.28 ms per slot on the
+Each seed loads the whole 935,252,630-byte exception list. The sweep
+reuses 8,587,264 bytes of device buffers. `cost_per_slot_ms.sweep_dispatches`
+counts dispatches per slot. Across the three seeds at `b3bae4d`,
+the host reference averaged 1.304–1.328 ms per slot on the
 M5 Pro. This falls below the 5 ms budget for checking every slot in a full
 sweep. `cost_per_slot_ms.host_reference_within_budget` records whether the
 measured mean stays under `host_reference_budget_ms`; the full sweep checks
@@ -155,9 +217,10 @@ at that rank. Ranks 0 and 4 share a two-term accumulator, so their exchange
 tests whether the trace catches an error that the final output hides.
 
 Each invocation prints its new directory under
-`stbl/build/metal/compute/faults/`. It contains one JSON file per case and
-an identical copy under `runs/<run_id>/`. The suite checks the existing
-smoke and full reports byte for byte, even if a case fails. `test-metal`
+`stbl/build/metal/compute/faults/`. It contains one JSON file per case.
+The first six also have an identical copy under `runs/<run_id>/`.
+The suite checks the existing smoke and full reports byte for byte, even
+if a case fails. `test-metal`
 also exercises the probes on synthetic weights without a checkpoint.
 
 ## Report schema
