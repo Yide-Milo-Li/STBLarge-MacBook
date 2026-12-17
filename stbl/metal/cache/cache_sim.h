@@ -15,7 +15,9 @@
 //      used end and is pinned until the layer ends.
 //   3. tail only: the use counts of the routed experts grow (see TailParams).
 //   4. Every routed expert not cached is a demand miss, read on the critical path, in rank order,
-//      into a slot that is free or taken by eviction, and pinned.
+//      into a slot that is free or taken by eviction, and pinned. As the CUDA engine's expert()
+//      does, the hits move to the most recently used end again in their turn among the misses, so
+//      the layer's routes end there in rank order, the last rank most recent.
 //   5. Unless L is the last layer, the prefetch mode's guess for L + 1 is read, in guess order:
 //      every guessed expert not cached takes a slot by the same eviction rule and is in flight
 //      (not evictable) until L + 1 routes. With hold_guesses, the guessed experts already cached
