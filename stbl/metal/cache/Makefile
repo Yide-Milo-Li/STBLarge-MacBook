@@ -16,6 +16,8 @@ TRACE_SRCS := route_trace.cpp guess_log.cpp synth_trace.cpp trace_stats.cpp
 TRACE_HDRS := route_trace.h guess_log.h synth_trace.h trace_stats.h $(STBL_DIR)/core/crc32c.h
 # Every product lists this file, so a change to a flag or a recipe rebuilds it.
 DEPS := $(TRACE_SRCS) $(TRACE_HDRS) Makefile
+SIM_SRCS := cache_sim.cpp
+SIM_DEPS := $(DEPS) $(SIM_SRCS) cache_sim.h
 
 .PHONY: all tools test-host test-sanitize clean
 
@@ -36,7 +38,19 @@ $(BUILD_DIR)/san/trace_tool: trace_tool.cpp $(DEPS) | $(BUILD_DIR)/san
 $(BUILD_DIR)/san/test_trace: $(TEST_DIR)/test_trace.cpp $(DEPS) | $(BUILD_DIR)/san
 	$(CXX) $(SAN_CXXFLAGS) "$(TEST_DIR)/test_trace.cpp" $(TRACE_SRCS) -o "$@"
 
-tools: $(BUILD_DIR)/trace_tool
+$(BUILD_DIR)/cache_sim: cache_sim_tool.cpp $(SIM_DEPS) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) cache_sim_tool.cpp $(SIM_SRCS) $(TRACE_SRCS) -o "$@"
+
+$(BUILD_DIR)/test_sim: $(TEST_DIR)/test_sim.cpp $(SIM_DEPS) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) "$(TEST_DIR)/test_sim.cpp" $(SIM_SRCS) $(TRACE_SRCS) -o "$@"
+
+$(BUILD_DIR)/san/cache_sim: cache_sim_tool.cpp $(SIM_DEPS) | $(BUILD_DIR)/san
+	$(CXX) $(SAN_CXXFLAGS) cache_sim_tool.cpp $(SIM_SRCS) $(TRACE_SRCS) -o "$@"
+
+$(BUILD_DIR)/san/test_sim: $(TEST_DIR)/test_sim.cpp $(SIM_DEPS) | $(BUILD_DIR)/san
+	$(CXX) $(SAN_CXXFLAGS) "$(TEST_DIR)/test_sim.cpp" $(SIM_SRCS) $(TRACE_SRCS) -o "$@"
+
+tools: $(BUILD_DIR)/trace_tool $(BUILD_DIR)/cache_sim
 
 # The unit tests, then the command line: a synthetic trace made, checked and summarized, and the
 # exit status of a refusal (1) and of bad usage (2).
@@ -54,15 +68,40 @@ define RUN_TESTS
 	@echo "trace tests passed ($(1))"
 endef
 
-test-host: $(BUILD_DIR)/test_trace $(BUILD_DIR)/trace_tool | $(BUILD_DIR)/tmp
-	$(call RUN_TESTS,$(BUILD_DIR))
+# The simulator's unit tests, then its command line over a synthetic trace: a sweep whose report
+# must not depend on the thread count and must add up, a single run, a refusal (1) and bad usage (2).
+define RUN_SIM_TESTS
+	"$(1)/test_sim"
+	"$(1)/trace_tool" synth --out "$(BUILD_DIR)/tmp/sim.trace" --shape 4,32,4 --prefill 3 --decode 120 --seed 5
+	"$(1)/cache_sim" sweep --trace "$(BUILD_DIR)/tmp/sim.trace" --capacities 12,40,90,200 --warmup 20 --jobs 1 \
+		--json "$(BUILD_DIR)/tmp/sweep1.json" >/dev/null
+	"$(1)/cache_sim" sweep --trace "$(BUILD_DIR)/tmp/sim.trace" --capacities 12,40,90,200 --warmup 20 --jobs 4 \
+		--json "$(BUILD_DIR)/tmp/sweep4.json"
+	cmp "$(BUILD_DIR)/tmp/sweep1.json" "$(BUILD_DIR)/tmp/sweep4.json"
+	python3 "$(TEST_DIR)/check_sim_report.py" "$(BUILD_DIR)/tmp/sweep1.json" 36
+	"$(1)/cache_sim" run --trace "$(BUILD_DIR)/tmp/sim.trace" --capacity 40 --policy tail --prefetch oracle --warmup 20 \
+		--tail 16,8,50,64,16 --keep-wrong --evict-guesses --json "$(BUILD_DIR)/tmp/run.json"
+	python3 "$(TEST_DIR)/check_sim_report.py" "$(BUILD_DIR)/tmp/run.json" 1
+	"$(1)/cache_sim" run --trace "$(BUILD_DIR)/tmp/sim.trace" --capacity 3 2>/dev/null; test $$? -eq 1
+	"$(1)/cache_sim" run --trace "$(BUILD_DIR)/tmp/sim.trace" --capacity 40 --prefetch lookahead:4 2>/dev/null; test $$? -eq 1
+	"$(1)/cache_sim" run --trace "$(BUILD_DIR)/tmp/sim.trace" --capacity 40 --prefetch lookahead 2>/dev/null; test $$? -eq 2
+	"$(1)/cache_sim" sweep --trace "$(BUILD_DIR)/tmp/sim.trace" --policies fifo 2>/dev/null; test $$? -eq 2
+	"$(1)/cache_sim" bogus 2>/dev/null; test $$? -eq 2
+	@echo "cache simulator tests passed ($(1))"
+endef
 
-test-sanitize: $(BUILD_DIR)/san/test_trace $(BUILD_DIR)/san/trace_tool | $(BUILD_DIR)/tmp
+test-host: $(BUILD_DIR)/test_trace $(BUILD_DIR)/trace_tool $(BUILD_DIR)/test_sim $(BUILD_DIR)/cache_sim | $(BUILD_DIR)/tmp
+	$(call RUN_TESTS,$(BUILD_DIR))
+	$(call RUN_SIM_TESTS,$(BUILD_DIR))
+
+test-sanitize: $(BUILD_DIR)/san/test_trace $(BUILD_DIR)/san/trace_tool $(BUILD_DIR)/san/test_sim $(BUILD_DIR)/san/cache_sim \
+		| $(BUILD_DIR)/tmp
 	$(SAN_ENV) $(MAKE) --no-print-directory san-run
 
 .PHONY: san-run
 san-run:
 	$(call RUN_TESTS,$(BUILD_DIR)/san)
+	$(call RUN_SIM_TESTS,$(BUILD_DIR)/san)
 
 clean:
 	rm -rf "$(BUILD_DIR)"
