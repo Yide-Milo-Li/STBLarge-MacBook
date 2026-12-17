@@ -10,7 +10,9 @@
 // order. At layer L of a token:
 //   1. The prefetches issued for L settle. A routed one is a prefetch hit. An unrouted one is
 //      wasted; under lru and tail it moves to the least recently used end, as the CUDA engine's
-//      STBL_PF_DEMOTE (on by default) moves it.
+//      STBL_PF_DEMOTE (on by default) moves it. Several move in the order they were issued, so the
+//      last one ends least recently used; the engine moves them in its job map's order, which is
+//      not specified (an unordered_map).
 //   2. Every routed expert already cached is a hit (or a prefetch hit), moves to the most recently
 //      used end and is pinned until the layer ends.
 //   3. tail only: the use counts of the routed experts grow (see TailParams).
@@ -45,7 +47,9 @@
 //
 // Not modeled: read timing and queueing, STBL_HEAT_SOFT's counts for unrouted experts (the trace
 // does not hold the layer's own router scores), the stall-time guess (STBL_SPEC_*), the L + 2
-// prefetch (STBL_PREFETCH2), the nursery, and prefill.
+// prefetch (STBL_PREFETCH2), the nursery, and prefill. STBL_HEAT_SOFT is on in the engine by
+// default (an unrouted expert at rank r = top_k + 1 .. 2 top_k adds 0.5^(r - top_k) uses: ranks
+// 9 to 16 for Qwen4), so tail's counts are the engine's with STBL_HEAT_SOFT=0.
 //
 // The tail policy's counts use std::exp, so another C library may round one differently and, in a
 // rare near-tie, change a pick.
