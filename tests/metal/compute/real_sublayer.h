@@ -4,9 +4,11 @@
 // layer's router and shared expert staged from the store, the eight experts the router picks
 // loaded from it, and the F11 path compared with the Metal BF16 path at every stage. The BF16
 // path is compared with a host reference anchored at the device's sigmoid: SiLU and the sigmoid
-// by distance, every other stage bit for bit. The reference is computed from the checkpoint's
-// tensors read apart from the staging. A last run without trace is compared with the traced
-// BF16 run at the stages the two have in common. One layer and one input per call.
+// by distance, the weighted sum, the gate and the final add bit for bit against the reference or
+// one of its executions that flush FP32 subnormals, every other stage bit for bit. The reference
+// is computed from the checkpoint's tensors read apart from the staging. A last run without
+// trace is compared with the traced BF16 run at the stages the two have in common. One layer and
+// one input per call.
 
 #include <stdint.h>
 #include <stdio.h>
@@ -132,6 +134,11 @@ struct RealSublayerResult {
     uint64_t silu_values_expected = 0;      // top_k * inter + shared_inter, what a reference measures
     uint64_t silu_values = 0;               // the SiLU values measured against the host's
     uint64_t silu_values_beyond_bound = 0;  // of those, the ones further off than exp_vs_host.max_ulp
+    // What the host comparison took from an execution of the reference that flushes FP32
+    // subnormals (flushed_tails) instead of its own values: a device may flush them in the
+    // weighted sum, the gate and the final add (docs/metal/numerical-contract.md). Counted over
+    // every element when the host reference was compared (host_compared), zero otherwise.
+    UnderflowFlushes flushes_vs_host;
 
     // Not part of `passed`. The reference of bf16_vs_host rounds the device's sigmoid, so it
     // shows that the gated vector and the output follow from that sigmoid, not that they are the
@@ -140,6 +147,9 @@ struct RealSublayerResult {
     //   "none"              no word differs
     //   "sigmoid_rounding"  the device's sigmoid rounds to another BF16 word than the host's and
     //                       the anchored comparison holds: every difference follows from that word
+    //                       and from the flushes it took (flushes_vs_host)
+    //   "underflow_flush"   the sigmoid rounds as the host's and the anchored comparison holds:
+    //                       the two references are one, so every difference is a flush it took
     //   "unexplained"       anything else; the anchored comparison fails on it as well
     bool unanchored_compared = false;
     uint64_t unanchored_gated_diffs = 0;
@@ -409,10 +419,12 @@ struct HostExpTally {
     uint32_t silu_max_ulp = 0;
     uint32_t sig_max_ulp = 0;
     uint32_t sig_rounds_apart = 0;
-    uint64_t differing = 0;  // the others, with the figures they measured
+    uint64_t flushed_elements = 0;  // elements that followed a flushed execution (flushes_vs_host)
+    uint64_t differing = 0;         // the others, with the figures they measured
     uint32_t differing_silu_max_ulp = 0;
     uint32_t differing_sig_max_ulp = 0;
     uint32_t differing_sig_rounds_apart = 0;
+    uint64_t differing_flushed_elements = 0;
 
     void add(const RealSublayerResult &r) {
         if (!r.host_compared) return;
@@ -424,6 +436,8 @@ struct HostExpTally {
         silu = std::max(silu, r.exp_vs_host.silu_max_ulp);
         sig = std::max(sig, r.exp_vs_host.sig_ulp);
         (held ? sig_rounds_apart : differing_sig_rounds_apart) += r.exp_vs_host.sig_rounds_apart ? 1u : 0u;
+        (held ? flushed_elements : differing_flushed_elements) +=
+            r.flushes_vs_host.elements_ftz + r.flushes_vs_host.elements_ftz_daz;
     }
 };
 
@@ -485,7 +499,12 @@ inline void compare_with_host(const SublayerImage &run,
     out.routes_match_host = true;
     out.host_compared = true;
     const float device_sig = traced_sig_f32(run);
-    first_image_difference(reference_image(run, ref), run, {}, {}, out.bf16_vs_host, &out.exp_vs_host);
+    // The reference with the executions a device that flushes FP32 subnormals may give in the
+    // weighted sum, the gate and the final add: each element there follows one of them or the
+    // reference's own, every other value bit for bit.
+    SublayerImage want = reference_image(run, ref);
+    want.flushed = flushed_tails(shape, ref);
+    first_image_difference(want, run, {}, {}, out.bf16_vs_host, &out.exp_vs_host, &out.flushes_vs_host);
     name_expert(out.bf16_vs_host, out.expert_ids, top_k);
     if (out.nonfinite_outputs && !out.bf16_vs_host.found) {
         // An exact bit comparison can pass when both runs overflow at the same element.
@@ -557,6 +576,8 @@ inline void compare_with_host(const SublayerImage &run,
         out.unanchored_class = "none";
     } else if (out.exp_vs_host.sig_rounds_apart && !out.bf16_vs_host.found) {
         out.unanchored_class = "sigmoid_rounding";
+    } else if (!out.bf16_vs_host.found) {
+        out.unanchored_class = "underflow_flush";
     } else {
         out.unanchored_class = "unexplained";
     }

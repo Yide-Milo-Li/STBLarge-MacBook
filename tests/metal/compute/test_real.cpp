@@ -386,7 +386,9 @@ void print_sublayer_summary(const fixtures::RealSublayerResult &sub, const std::
            "subnormal counting as equal (a device may flush a subnormal), and only values the stage can have: a "
            "finite SiLU, a finite sigmoid from +0.0 to 1.0 (0x3f800001 is refused against the host's 1.0 although "
            "it is 1 ULP away); the gated vector and the output bit for bit from the device's FP32 sigmoid, not the "
-           "host's; every other stage bit for bit\n",
+           "host's; the weighted sum, the gated vector and the output of each element bit for bit as the reference "
+           "has them or all as one execution of it that flushes FP32 subnormals (FTZ alone, FTZ with DAZ); every "
+           "other stage bit for bit\n",
            sub.exp_vs_host.max_ulp);
     if (sub.host_compared) {
         printf("  exp stages vs host: silu_max_ulp=%u over %llu of %llu values (%llu beyond the bound), sig_ulp=%u, "
@@ -395,6 +397,12 @@ void print_sublayer_summary(const fixtures::RealSublayerResult &sub, const std::
                (unsigned long long)sub.silu_values_expected, (unsigned long long)sub.silu_values_beyond_bound,
                sub.exp_vs_host.sig_ulp,
                sub.exp_vs_host.sig_rounds_apart ? "to another BF16 word than the host's" : "as the host's");
+        const fixtures::UnderflowFlushes &f = sub.flushes_vs_host;
+        printf("  flushed FP32 subnormals taken: %llu elements by FTZ alone, %llu by FTZ with DAZ; values: %llu terms, "
+               "%llu FP32 sums, %llu BF16 sums, %llu gated, %llu output\n",
+               (unsigned long long)f.elements_ftz, (unsigned long long)f.elements_ftz_daz, (unsigned long long)f.terms_bf16,
+               (unsigned long long)f.sum_f32, (unsigned long long)f.sum_bf16, (unsigned long long)f.gated_bf16,
+               (unsigned long long)f.out);
     } else {
         printf("  exp stages vs host: not measured, 0 of %llu values (no host reference)\n",
                (unsigned long long)sub.silu_values_expected);
@@ -519,7 +527,14 @@ std::string host_comparison_policy_json() {
           ", \"exp_value_rule\": {\"silu\": \"finite\", \"sigmoid\": \"finite, from +0.0 to 1.0: FP32 bits "
           "0x00000000 to 0x3f800000\", \"applies\": \"before exp_max_ulp_allowed: a value outside the rule is a "
           "difference at any distance, such as a sigmoid of 0x3f800001 against the host's 1.0\"}"
-          ", \"sigmoid_anchor\": \"device_fp32_sigmoid\", \"anchored_stages\": [\"gated_bf16\", \"out\"]"
+          ", \"sigmoid_anchor\": \"device_fp32_sigmoid\", \"anchored_stages\": [\"gated_bf16\", \"out\"]";
+    js += ", \"underflow_stages\": [";
+    for (size_t i = 0; i < fixtures::kUnderflowStages.size(); ++i) {
+        js += (i ? ", " : "") + json_escape(fixtures::kUnderflowStages[i]);
+    }
+    // fixtures::flushed_elements: per element, every underflow stage from one execution.
+    js += "], \"underflow_rule\": \"per element, the values of the underflow stages are all the reference's or all "
+          "those of one of its executions that flush FP32 subnormals: ftz (FTZ alone) or ftz_daz (FTZ with DAZ)\""
           ", \"other_stages\": \"bit_exact\"}";
     return js;
 }
@@ -534,6 +549,17 @@ std::string unanchored_json(const fixtures::RealSublayerResult &sub, bool fields
            ", \"out_diffs\": " + std::to_string(sub.unanchored_out_diffs) +
            ", \"classification\": " + json_escape(sub.unanchored_class) + ", \"first_difference\": " +
            (fields ? difference_json(d) : d.found ? json_escape(d.text) : std::string("null")) + "}";
+}
+
+// What the host comparison took from the reference's executions that flush FP32 subnormals
+// (fixtures::UnderflowFlushes), null when it did not run.
+std::string underflow_json(const fixtures::RealSublayerResult &sub) {
+    if (!sub.host_compared) return "null";
+    const fixtures::UnderflowFlushes &f = sub.flushes_vs_host;
+    return "{\"elements_ftz\": " + std::to_string(f.elements_ftz) + ", \"elements_ftz_daz\": " +
+           std::to_string(f.elements_ftz_daz) + ", \"values\": {\"routed_terms_bf16\": " + std::to_string(f.terms_bf16) +
+           ", \"routed_sum_f32\": " + std::to_string(f.sum_f32) + ", \"routed_sum_bf16\": " + std::to_string(f.sum_bf16) +
+           ", \"gated_bf16\": " + std::to_string(f.gated_bf16) + ", \"out\": " + std::to_string(f.out) + "}}";
 }
 
 // Every run of a sublayer: its trace, the kernels it asked for and its dispatches. The kernels
@@ -671,6 +697,7 @@ void write_sublayer_json(std::ostringstream &js, const SublayerRun &s) {
        << r.silu_values << ", \"silu_values_expected\": " << r.silu_values_expected
        << ", \"silu_values_beyond_bound\": " << json_count(measured, r.silu_values_beyond_bound)
        << ", \"exp_max_ulp_allowed\": " << r.exp_vs_host.max_ulp << ", \"nonfinite_outputs\": " << r.nonfinite_outputs << ",\n";
+    js << "     \"underflow_flushes_vs_host\": " << underflow_json(r) << ",\n";
     js << "     \"unanchored_vs_host\": " << unanchored_json(r, /*fields=*/true) << ",\n";
     js << "     \"routed_packed_bytes\": " << r.packed_bytes << ", \"routed_exception_bytes\": " << r.exception_bytes
        << ", \"staged_bytes\": " << r.staged_bytes << ", \"trace_flags\": " << r.trace_flags
@@ -1042,10 +1069,13 @@ void write_full_results(std::ostringstream &js, const FullRun &r, bool closed) {
        << ", \"silu_max_ulp_vs_host\": " << json_count(host_exp.matched != 0, host_exp.silu_max_ulp)
        << ", \"sig_max_ulp_vs_host\": " << json_count(host_exp.matched != 0, host_exp.sig_max_ulp)
        << ", \"sig_rounds_apart\": " << json_count(host_exp.matched != 0, host_exp.sig_rounds_apart)
+       << ", \"underflow_flushed_elements\": " << json_count(host_exp.matched != 0, host_exp.flushed_elements)
        << ", \"host_differing\": {\"sublayers\": " << host_exp.differing
        << ", \"silu_max_ulp_vs_host\": " << json_count(host_exp.differing != 0, host_exp.differing_silu_max_ulp)
        << ", \"sig_max_ulp_vs_host\": " << json_count(host_exp.differing != 0, host_exp.differing_sig_max_ulp)
-       << ", \"sig_rounds_apart\": " << json_count(host_exp.differing != 0, host_exp.differing_sig_rounds_apart) << "},\n    ";
+       << ", \"sig_rounds_apart\": " << json_count(host_exp.differing != 0, host_exp.differing_sig_rounds_apart)
+       << ", \"underflow_flushed_elements\": "
+       << json_count(host_exp.differing != 0, host_exp.differing_flushed_elements) << "},\n    ";
     write_sweep_totals(js, totals);
     js << "},\n  \"host_comparison_policy\": " << host_comparison_policy_json();
     js << ",\n  \"sweep_buffer_bytes\": " << r.buffer_bytes << ",\n  \"cost_per_slot_ms\": ";
@@ -1684,6 +1714,7 @@ int main(int argc, char **argv) {
     js << "    \"silu_values_expected\": " << sub.silu_values_expected << ",\n";
     js << "    \"silu_values_beyond_bound\": " << json_count(exp_measured, sub.silu_values_beyond_bound) << ",\n";
     js << "    \"exp_max_ulp_allowed\": " << sub.exp_vs_host.max_ulp << ",\n";
+    js << "    \"underflow_flushes_vs_host\": " << underflow_json(sub) << ",\n";
     // What bf16_vs_host compares with. "No difference" is agreement with a host reference that
     // takes the device's sigmoid, within these bounds, not bit-exact independent parity.
     js << "    \"host_comparison_policy\": " << host_comparison_policy_json() << ",\n";

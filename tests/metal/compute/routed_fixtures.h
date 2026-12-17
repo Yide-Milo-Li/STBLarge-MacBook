@@ -205,4 +205,56 @@ inline bool routed_experts_ref(const std::vector<RoutedExpertWeights> &experts,
     return true;
 }
 
+// x itself, or the zero of its sign when x is an FP32 subnormal: what FTZ makes of a result and
+// DAZ of an operand (docs/metal/numerical-contract.md, Underflow).
+inline float flush_f32_subnormal(float x) {
+    const uint32_t u = f32_bits(x);
+    if (((u & 0x7f800000u) == 0u) && ((u & 0x007fffffu) != 0u)) {
+        return f32_from_bits(u & 0x80000000u);
+    }
+    return x;
+}
+
+// weighted_sum_bf16_ref on a device that flushes: every product and sum that is an FP32
+// subnormal becomes the zero of its sign (FTZ), and with `flush_inputs` every subnormal operand
+// is read as one too (DAZ). The executions a device's weighted sum may follow besides the IEEE one.
+inline void weighted_sum_bf16_ref_ftz(const uint16_t *inputs_bf16,
+                                      size_t input_stride_elems,
+                                      uint32_t count,
+                                      int32_t dim,
+                                      const float *weights,
+                                      bool flush_inputs,
+                                      uint16_t *sum_bf16,
+                                      float *sum_f32_opt,
+                                      uint16_t *terms_bf16_opt,
+                                      size_t terms_stride_elems) {
+    if (dim <= 0 || count == 0) return;
+    const size_t dim_u = static_cast<size_t>(dim);
+    const size_t in_stride = input_stride_elems != 0 ? input_stride_elems : dim_u;
+    const size_t out_terms_stride = terms_stride_elems != 0 ? terms_stride_elems : dim_u;
+    for (size_t d = 0; d < dim_u; ++d) {
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint32_t t = 0; t < count; ++t) {
+            float y = bf16_to_f32(inputs_bf16[static_cast<size_t>(t) * in_stride + d]);
+            float w = bf16_to_f32(f32_to_bf16_rne(weights[t]));
+            if (flush_inputs) {
+                y = flush_f32_subnormal(y);
+                w = flush_f32_subnormal(w);
+            }
+            const float prod = flush_f32_subnormal(y * w);
+            const uint16_t term = f32_to_bf16_rne(prod);
+            if (terms_bf16_opt) terms_bf16_opt[static_cast<size_t>(t) * out_terms_stride + d] = term;
+            float term_f = bf16_to_f32(term);
+            if (flush_inputs) term_f = flush_f32_subnormal(term_f);
+            acc[t & 3u] = flush_f32_subnormal(acc[t & 3u] + term_f);
+        }
+        float v = acc[0];
+        v = flush_f32_subnormal(v + acc[1]);
+        v = flush_f32_subnormal(v + acc[2]);
+        v = flush_f32_subnormal(v + acc[3]);
+        if (sum_f32_opt) sum_f32_opt[d] = v;
+        if (sum_bf16) sum_bf16[d] = f32_to_bf16_rne(v);
+    }
+}
+
 }  // namespace stbl::metal::compute::fixtures

@@ -6485,6 +6485,236 @@ void test_real_sublayer_checks() {
               "matched " + std::to_string(tally.matched) + " with SiLU " + std::to_string(tally.silu_max_ulp) + ", sigmoid " +
                   std::to_string(tally.sig_max_ulp) + ", " + std::to_string(tally.sig_rounds_apart) + " rounded apart");
     }
+
+    // The underflow rule (docs/metal/numerical-contract.md): where the weighted sum, the gate or
+    // the final add reads or produces an FP32 subnormal, a device may give the zero of its sign.
+    // Each device run below is the host reference with the device's values written in by hand
+    // from that rule, not taken from the executions the comparison builds (flushed_tails).
+    {
+        const auto is_subnormal = [](float v) { return (f32_bits(v) & 0x7f800000u) == 0u && (f32_bits(v) & 0x007fffffu) != 0u; };
+        const auto signed_zero = [](float v) { return static_cast<uint16_t>((f32_bits(v) >> 16) & 0x8000u); };
+        const auto put16 = [](fixtures::SublayerImage &img, uint64_t at, uint16_t w) { memcpy(img.scratch.data() + at, &w, 2); };
+        // The host reference of the fixture with the gate `gate`, on the fixture's routes.
+        const auto reference_at = [&](uint16_t gate, fixtures::SublayerReference &out) {
+            fixtures::SharedExpertWeights gated_shared = shared;
+            gated_shared.gate_row = fixtures::exact_gate_row(hidden, gate);
+            return fixtures::moe_sublayer_ref(shape, router, gated_shared, experts, x.data(), nullptr, out) &&
+                   out.gate_bf16 == gate && !fixtures::route_difference(out.routes, routes).found;
+        };
+        // The weighted sum and the combine of `rf` computed again on the host, after its routed or
+        // shared values were changed.
+        const auto recompute = [&](fixtures::SublayerReference &rf) {
+            std::vector<uint16_t> down(h * 8), terms(h * 8);
+            for (uint32_t t = 0; t < 8; ++t) memcpy(down.data() + h * t, rf.routed.down_bf16[t].data(), h * 2);
+            weighted_sum_bf16_ref(down.data(), h, 8, hidden, rf.routes.weights, rf.routed.routed_bf16.data(),
+                                  rf.routed.sum_f32.data(), terms.data(), h);
+            for (uint32_t t = 0; t < 8; ++t) {
+                rf.routed.terms_bf16[t].assign(terms.begin() + static_cast<ptrdiff_t>(h * t),
+                                               terms.begin() + static_cast<ptrdiff_t>(h * (t + 1)));
+            }
+            moe_combine_ref(rf.gate_bf16, rf.shared_down_bf16.data(), rf.routed.routed_bf16.data(), hidden, rf.out_bf16.data(),
+                            rf.gated_bf16.data(), &rf.sig_f32);
+        };
+        const auto as_run = [&](const fixtures::SublayerReference &rf) {
+            fixtures::SublayerImage img = reference_image(like, rf);
+            img.sig_anchored = false;  // a run, not a reference
+            img.sig_anchor_bits = 0;
+            return img;
+        };
+        // Routed sums small enough that a flushed gated value can reach the output.
+        const auto tiny_routed = [&](const fixtures::SublayerReference &rf) {
+            uint64_t n = 0;
+            for (uint16_t w : rf.routed.routed_bf16) n += std::fabs(bf16_to_f32(w)) < std::ldexp(1.0f, -100) ? 1u : 0u;
+            return n;
+        };
+        const MoeSublayerLayout &lay = run.layout;
+        const RoutedScratchLayout &rl = lay.routed_layout;
+
+        // FTZ alone. At s = -87 the sigmoid is a normal 1.6e-38, so the gated product of every
+        // shared value below about 0.7 is an FP32 subnormal; elements 16 to 47 get such values,
+        // of both signs. Element 7: rank 0's routed value is 2^-126, the smallest normal, and its
+        // product with a weight below 1 a subnormal. Element 9: every routed value is +0.0, so
+        // the routed sum is +0.0, and a shared value of -0.01 makes the gated value a negative
+        // subnormal that the output holds alone.
+        fixtures::SublayerReference ftz_ref;
+        const bool ftz_ok = reference_at(f32_to_bf16_rne(-87.0f), ftz_ref);
+        CHECK(ftz_ok, "underflow_ftz_reference", "the reference failed or took other routes");
+        if (!ftz_ok) return;
+        ftz_ref.routed.down_bf16[0][7] = 0x0080u;
+        ftz_ref.routed.down_f32[0][7] = bf16_to_f32(0x0080u);
+        for (uint32_t t = 0; t < 8; ++t) {
+            ftz_ref.routed.down_bf16[t][9] = 0x0000u;
+            ftz_ref.routed.down_f32[t][9] = 0.0f;
+        }
+        for (size_t d = 16; d < 48; ++d) {
+            ftz_ref.shared_down_bf16[d] = f32_to_bf16_rne((d % 2 ? -0.001f : 0.001f) * static_cast<float>(d - 15));
+            ftz_ref.shared_down_f32[d] = bf16_to_f32(ftz_ref.shared_down_bf16[d]);
+        }
+        ftz_ref.shared_down_bf16[9] = f32_to_bf16_rne(-0.01f);
+        ftz_ref.shared_down_f32[9] = bf16_to_f32(ftz_ref.shared_down_bf16[9]);
+        recompute(ftz_ref);
+        const float sig_b = bf16_to_f32(f32_to_bf16_rne(ftz_ref.sig_f32));
+        const float w0 = bf16_to_f32(f32_to_bf16_rne(ftz_ref.routes.weights[0]));
+        const float p7 = bf16_to_f32(0x0080u) * w0;
+        uint64_t subnormal_terms = 0;
+        for (uint32_t t = 0; t < 8; ++t) {
+            const float w = bf16_to_f32(f32_to_bf16_rne(ftz_ref.routes.weights[t]));
+            for (size_t d = 0; d < h; ++d) subnormal_terms += is_subnormal(bf16_to_f32(ftz_ref.routed.down_bf16[t][d]) * w) ? 1u : 0u;
+        }
+        fixtures::SublayerImage ftz_run = as_run(ftz_ref);
+        std::vector<bool> touched(h, false);
+        uint64_t gated_flushed = 0;
+        size_t first_flushed = h, first_normal = h;
+        for (size_t d = 0; d < h; ++d) {
+            const float p = sig_b * bf16_to_f32(ftz_ref.shared_down_bf16[d]);
+            const bool nonzero = (ftz_ref.gated_bf16[d] & 0x7fffu) != 0u;
+            if (is_subnormal(p) && nonzero) {
+                put16(ftz_run, lay.gated_bf16 + d * 2, signed_zero(p));
+                touched[d] = true;
+                ++gated_flushed;
+                if (first_flushed == h && d != 9) first_flushed = d;
+            } else if (!is_subnormal(p) && nonzero && first_normal == h) {
+                first_normal = d;
+            }
+        }
+        put16(ftz_run, lay.routed + rl.terms_bf16 + 7 * 2, signed_zero(p7));
+        touched[7] = true;
+        // +0.0 + -0.0 is +0.0: the zero of the host's sign would be -0.0.
+        ftz_run.out[9] = 0x0000u;
+        const uint64_t ftz_elements = static_cast<uint64_t>(std::count(touched.begin(), touched.end(), true));
+        const bool ftz_premise =
+            (f32_bits(ftz_ref.sig_f32) & 0x7f800000u) != 0u && ftz_ref.sig_f32 < 2e-38f && is_subnormal(p7) &&
+                  (ftz_ref.routed.terms_bf16[0][7] & 0x7fffu) != 0u && subnormal_terms == 1u &&
+                  is_subnormal(sig_b * bf16_to_f32(ftz_ref.shared_down_bf16[9])) && (ftz_ref.gated_bf16[9] & 0x8000u) != 0u &&
+                  (ftz_ref.gated_bf16[9] & 0x7fffu) != 0u && ftz_ref.out_bf16[9] == ftz_ref.gated_bf16[9] &&
+                  ftz_ref.routed.routed_bf16[9] == 0x0000u && tiny_routed(ftz_ref) == 1u && gated_flushed > 16u &&
+                  first_flushed < h && first_normal < h;
+        CHECK(ftz_premise, "underflow_ftz_premise",
+              "the fixture must give a normal sigmoid, one subnormal term at element 7, a negative subnormal gated "
+              "value alone in the output at element 9, and gated products of both kinds");
+        if (!ftz_premise) return;
+
+        // The run is taken, every flush counted where the rule put it.
+        RealSublayerResult ftz_r = fresh();
+        compare_with_host(ftz_run, routes, ftz_ref, true, ftz_r);
+        const fixtures::UnderflowFlushes &f = ftz_r.flushes_vs_host;
+        CHECK(ftz_r.host_compared && !ftz_r.bf16_vs_host.found && f.elements_ftz == ftz_elements && f.elements_ftz_daz == 0u &&
+                  f.terms_bf16 == 1u && f.sum_f32 == 0u && f.sum_bf16 == 0u && f.gated_bf16 == gated_flushed && f.out == 1u &&
+                  ftz_r.unanchored_class == "underflow_flush" && ftz_r.unanchored_gated_diffs == gated_flushed &&
+                  ftz_r.unanchored_out_diffs == 1u,
+              "underflow_ftz_taken",
+              ftz_r.bf16_vs_host.text + "; elements " + std::to_string(f.elements_ftz) + " of " + std::to_string(ftz_elements) +
+                  ", gated " + std::to_string(f.gated_bf16) + " of " + std::to_string(gated_flushed) + ", " + ftz_r.unanchored_class);
+        // Without the flushed executions the same run differs at its first flush.
+        fixtures::ImageDifference bare;
+        CHECK(first_image_difference(reference_image(ftz_run, ftz_ref), ftz_run, {}, {}, bare) &&
+                  bare.stage == "routed_terms_bf16" && bare.rank == 0u && bare.element == 7u,
+              "underflow_ftz_needs_rule", bare.text);
+        // Executions that do not hold every value of the shape are refused before any is read.
+        fixtures::SublayerImage short_tails = reference_image(ftz_run, ftz_ref);
+        short_tails.flushed = fixtures::flushed_tails(shape, ftz_ref);
+        short_tails.flushed[1].out.pop_back();
+        CHECK(first_image_difference(short_tails, ftz_run, {}, {}, bare) && bare.stage == "layout" && has(bare.text, "ftz_daz"),
+              "underflow_short_execution", bare.text);
+
+        // Any other value is still a difference, where it is.
+        const auto rejected = [&](const fixtures::SublayerImage &img, const char *stage, uint64_t element, const char *tag,
+                                  RealSublayerResult *keep = nullptr) {
+            RealSublayerResult r = fresh();
+            compare_with_host(img, routes, ftz_ref, true, r);
+            CHECK(r.host_compared && r.bf16_vs_host.found && r.bf16_vs_host.stage == stage && r.bf16_vs_host.element == element &&
+                      r.unanchored_class == "unexplained",
+                  tag, r.bf16_vs_host.found ? r.bf16_vs_host.text : "no difference");
+            if (keep) *keep = r;
+        };
+        const uint64_t g_at = lay.gated_bf16 + first_flushed * 2;
+        const float g_p = sig_b * bf16_to_f32(ftz_ref.shared_down_bf16[first_flushed]);
+        const uint16_t g_ieee = ftz_ref.gated_bf16[first_flushed];
+        fixtures::SublayerImage bad = ftz_run;
+        put16(bad, g_at, static_cast<uint16_t>(signed_zero(g_p) ^ 0x8000u));
+        RealSublayerResult wrong_sign;
+        rejected(bad, "gated_bf16", first_flushed, "underflow_gated_wrong_sign", &wrong_sign);
+        bad = ftz_run;
+        put16(bad, g_at, static_cast<uint16_t>((g_ieee & 0x8000u) | 0x0080u));
+        rejected(bad, "gated_bf16", first_flushed, "underflow_gated_normal");
+        bad = ftz_run;
+        put16(bad, g_at, static_cast<uint16_t>((g_ieee & 0x8000u) | (((g_ieee & 0x7fu) % 0x7fu) + 1u)));
+        rejected(bad, "gated_bf16", first_flushed, "underflow_gated_other_subnormal");
+        bad = ftz_run;
+        put16(bad, lay.gated_bf16 + first_normal * 2,
+              signed_zero(sig_b * bf16_to_f32(ftz_ref.shared_down_bf16[first_normal])));
+        rejected(bad, "gated_bf16", first_normal, "underflow_gated_normal_product");
+        bad = ftz_run;
+        put16(bad, lay.routed + rl.terms_bf16 + 7 * 2, 0x8000u);
+        rejected(bad, "routed_terms_bf16", 7, "underflow_term_wrong_sign");
+        // An element that follows no execution is compared bit for bit: its first value that is
+        // not the reference's is the difference, here the flushed gated value of element 9.
+        bad = ftz_run;
+        bad.out[9] = 0x8000u;
+        rejected(bad, "gated_bf16", 9, "underflow_out_host_sign");
+        // The gated value flushed and the output the host's: no one execution gives both.
+        bad = ftz_run;
+        bad.out[9] = ftz_ref.out_bf16[9];
+        rejected(bad, "gated_bf16", 9, "underflow_mixed_executions");
+        // With the gated value the host's as well, the element is the reference's but for the
+        // output: the difference is there.
+        bad = ftz_run;
+        put16(bad, lay.gated_bf16 + 9 * 2, ftz_ref.gated_bf16[9]);
+        bad.out[9] = 0x8000u;
+        rejected(bad, "out", 9, "underflow_out_alone");
+
+        // FTZ with DAZ. At s = -88 the host's sigmoid is an FP32 subnormal and its BF16 word a
+        // nonzero subnormal; a device that keeps it may read it as +0.0 in the product. Element
+        // 11: a shared value of 8.0 makes that product a normal number, which FTZ alone keeps.
+        fixtures::SublayerReference daz_ref;
+        const bool daz_ok = reference_at(0xc2b0u, daz_ref);
+        CHECK(daz_ok, "underflow_daz_reference", "the reference failed or took other routes");
+        if (!daz_ok) return;
+        daz_ref.shared_down_bf16[11] = 0x4100u;
+        daz_ref.shared_down_f32[11] = 8.0f;
+        recompute(daz_ref);
+        const float sig_daz = bf16_to_f32(f32_to_bf16_rne(daz_ref.sig_f32));
+        fixtures::SublayerImage daz_run = as_run(daz_ref);
+        // Every gated value is the zero of its product's sign. Where the product is a normal
+        // number only DAZ gives it, elsewhere FTZ alone does too.
+        uint64_t daz_gated = 0, daz_only = 0;
+        for (size_t d = 0; d < h; ++d) {
+            const float p = sig_daz * bf16_to_f32(daz_ref.shared_down_bf16[d]);
+            const uint16_t dev = signed_zero(p);
+            if (dev == daz_ref.gated_bf16[d]) continue;
+            put16(daz_run, lay.gated_bf16 + d * 2, dev);
+            ++daz_gated;
+            daz_only += is_subnormal(p) ? 0u : 1u;
+        }
+        CHECK(is_subnormal(daz_ref.sig_f32) && is_subnormal(sig_daz) && !is_subnormal(sig_daz * 8.0f) &&
+                  (daz_ref.gated_bf16[11] & 0x7f80u) != 0u && tiny_routed(daz_ref) == 0u && daz_gated > 16u && daz_only >= 1u,
+              "underflow_daz_premise", "the fixture must give a subnormal sigmoid and a normal gated product at element 11");
+        RealSublayerResult daz_r = fresh();
+        compare_with_host(daz_run, routes, daz_ref, true, daz_r);
+        const fixtures::UnderflowFlushes &fd = daz_r.flushes_vs_host;
+        CHECK(daz_r.host_compared && !daz_r.bf16_vs_host.found && fd.elements_ftz_daz == daz_only &&
+                  fd.elements_ftz + fd.elements_ftz_daz == daz_gated && fd.gated_bf16 == daz_gated && fd.terms_bf16 == 0u &&
+                  fd.sum_f32 == 0u && fd.sum_bf16 == 0u && fd.out == 0u && daz_r.unanchored_class == "underflow_flush",
+              "underflow_daz_taken",
+              daz_r.bf16_vs_host.text + "; " + std::to_string(fd.elements_ftz) + " by FTZ, " +
+                  std::to_string(fd.elements_ftz_daz) + " by DAZ, of " + std::to_string(daz_gated));
+        bad = daz_run;
+        put16(bad, lay.gated_bf16 + 11 * 2, 0x8000u);
+        RealSublayerResult daz_wrong = fresh();
+        compare_with_host(bad, routes, daz_ref, true, daz_wrong);
+        CHECK(daz_wrong.bf16_vs_host.found && daz_wrong.bf16_vs_host.stage == "gated_bf16" && daz_wrong.bf16_vs_host.element == 11u,
+              "underflow_daz_wrong_sign", daz_wrong.bf16_vs_host.found ? daz_wrong.bf16_vs_host.text : "no difference");
+
+        // A full report counts the flushed elements of the comparisons that held apart from
+        // those of the ones that did not.
+        fixtures::HostExpTally tally;
+        for (const RealSublayerResult *r : {&ftz_r, &daz_r, &wrong_sign}) tally.add(*r);
+        CHECK(tally.matched == 2u && tally.flushed_elements == ftz_elements + daz_gated && tally.differing == 1u &&
+                  tally.differing_flushed_elements == ftz_elements - 1u,
+              "underflow_tally",
+              std::to_string(tally.flushed_elements) + " flushed elements held, " +
+                  std::to_string(tally.differing_flushed_elements) + " in comparisons that differed");
+    }
 }
 
 // The sublayer's fixtures (sublayer_fixtures.h) and the comparison of two runs

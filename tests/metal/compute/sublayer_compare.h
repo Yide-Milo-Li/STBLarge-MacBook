@@ -24,6 +24,37 @@ using stbl::models::qwen4_moe::metal::MoeSublayerLayout;
 using stbl::models::qwen4_moe::metal::MoeSublayerShape;
 using stbl::models::qwen4_moe::metal::RoutedScratchLayout;
 
+// The stages the underflow rule of docs/metal/numerical-contract.md covers in a host
+// comparison: the routed weighted sum, the shared expert's gate and the final add, in the order
+// of sublayer_regions, then the output.
+inline const std::vector<std::string> kUnderflowStages = {"routed_terms_bf16", "routed_sum_f32", "routed_sum_bf16",
+                                                          "gated_bf16", "out"};
+
+// One execution of the kUnderflowStages on a device that flushes FP32 subnormals, computed from
+// a host reference's own inputs to them (flushed_tails): its values as the stages hold them.
+struct FlushedTail {
+    std::string name;                  // "ftz" (FTZ alone) or "ftz_daz" (FTZ with DAZ)
+    std::vector<uint16_t> terms_bf16;  // rank t's vector at t * hidden
+    std::vector<float> sum_f32;
+    std::vector<uint16_t> sum_bf16;
+    std::vector<uint16_t> gated_bf16;
+    std::vector<uint16_t> out;
+};
+
+// What a host comparison accepted by the underflow rule, over every element of the hidden size,
+// also when the comparison stopped at a difference: the elements whose values in the
+// kUnderflowStages differ from the reference's and all are those of one flushed execution, by
+// execution (FTZ alone counted first when both give them), and the values that differ, by stage.
+struct UnderflowFlushes {
+    uint64_t elements_ftz = 0;
+    uint64_t elements_ftz_daz = 0;
+    uint64_t terms_bf16 = 0;
+    uint64_t sum_f32 = 0;
+    uint64_t sum_bf16 = 0;
+    uint64_t gated_bf16 = 0;
+    uint64_t out = 0;
+};
+
 // The bytes one sublayer left behind.
 struct SublayerImage {
     MoeSublayerShape shape;
@@ -34,6 +65,10 @@ struct SublayerImage {
     // (SublayerReference::sig_anchored). False for a run.
     bool sig_anchored = false;
     uint32_t sig_anchor_bits = 0;  // SublayerReference::sig_anchor_bits
+    // The executions of a host reference that flush (flushed_tails), which a device may follow
+    // in place of the reference's own values (first_image_difference). Empty for a run, and for a
+    // reference held bit for bit.
+    std::vector<FlushedTail> flushed;
 };
 
 struct Region {
@@ -354,6 +389,113 @@ inline void name_expert(ImageDifference &diff, const uint32_t *expert_ids, uint3
     if (diff.found && diff.ranked && diff.rank < top_k) diff.expert = expert_ids[diff.rank];
 }
 
+// Why want's flushed executions cannot be read element by element, or nothing: each must hold
+// every value of its stages for want's shape.
+inline std::string flushed_fault(const SublayerImage &want) {
+    const size_t h = want.out.size();
+    const size_t terms = h * want.shape.routed.top_k;
+    for (const FlushedTail &e : want.flushed) {
+        if (e.terms_bf16.size() != terms || e.sum_f32.size() != h || e.sum_bf16.size() != h || e.gated_bf16.size() != h ||
+            e.out.size() != h) {
+            return "the expected run's flushed execution \"" + e.name + "\" is not of its shape";
+        }
+    }
+    return "";
+}
+
+// The flushed execution of want.flushed that each element of the hidden size follows in `got`,
+// -1 for none. An element follows one when its values in the kUnderflowStages that the
+// comparison compares are not all the reference's, and all are that execution's: the contract
+// lets the weighted sum, the gate and the final add jointly match one execution with gradual
+// underflow, FTZ alone or FTZ with DAZ, so a value is taken from an execution only together with
+// the rest of its element. Empty when want has no flushed execution, or got another hidden size
+// or top_k. An element that follows none is compared bit for bit, like every other value. Fills
+// `tally`.
+inline std::vector<int> flushed_elements(const SublayerImage &want,
+                                         const SublayerImage &got,
+                                         const std::vector<Region> &want_regions,
+                                         const std::vector<Region> &got_regions,
+                                         const std::vector<std::string> &skip,
+                                         const std::vector<std::string> &only,
+                                         UnderflowFlushes *tally) {
+    const size_t h = want.out.size();
+    if (want.flushed.empty() || got.out.size() != h || got.shape.routed.top_k != want.shape.routed.top_k) return {};
+    const auto find = [](const std::vector<Region> &regions, const std::string &name) -> const Region * {
+        const Region *found = nullptr;
+        for (const Region &rg : regions) {
+            if (rg.name == name) found = &rg;
+        }
+        return found;
+    };
+    // The compared stages, by their index in kUnderflowStages; "out" has no region.
+    struct Stage {
+        size_t index;
+        const Region *want_rg;
+        const Region *got_rg;
+        uint32_t vectors;
+    };
+    std::vector<Stage> stages;
+    for (size_t s = 0; s < kUnderflowStages.size(); ++s) {
+        const std::string &name = kUnderflowStages[s];
+        if (named(skip, name) || (!only.empty() && !named(only, name))) continue;
+        if (name == "out") {
+            stages.push_back({s, nullptr, nullptr, 1});
+            continue;
+        }
+        const Region *a = find(want_regions, name);
+        const Region *b = find(got_regions, name);
+        if (!a || !b) continue;  // a layout without that trace
+        if (a->values < h || b->values < h || a->vectors != b->vectors || a->elem_bytes != b->elem_bytes) return {};
+        stages.push_back({s, a, b, a->vectors});
+    }
+    const auto image_value = [](const SublayerImage &img, const Region *rg, uint32_t t, size_t d) -> uint32_t {
+        if (!rg) return img.out[d];
+        uint32_t v = 0;
+        memcpy(&v, img.scratch.data() + rg->offset + rg->stride * t + d * rg->elem_bytes, rg->elem_bytes);
+        return v;
+    };
+    // In the order of kUnderflowStages.
+    const auto tail_value = [h](const FlushedTail &e, size_t stage, uint32_t t, size_t d) -> uint32_t {
+        switch (stage) {
+            case 0: return e.terms_bf16[t * h + d];
+            case 1: return f32_bits(e.sum_f32[d]);
+            case 2: return e.sum_bf16[d];
+            case 3: return e.gated_bf16[d];
+            default: return e.out[d];
+        }
+    };
+    uint64_t UnderflowFlushes::*const by_stage[] = {&UnderflowFlushes::terms_bf16, &UnderflowFlushes::sum_f32,
+                                                     &UnderflowFlushes::sum_bf16, &UnderflowFlushes::gated_bf16,
+                                                     &UnderflowFlushes::out};
+    std::vector<int> follows(h, -1);
+    for (size_t d = 0; d < h; ++d) {
+        bool reference = true;
+        for (const Stage &s : stages) {
+            for (uint32_t t = 0; t < s.vectors; ++t) {
+                if (image_value(want, s.want_rg, t, d) != image_value(got, s.got_rg, t, d)) reference = false;
+            }
+        }
+        if (reference) continue;
+        for (size_t e = 0; e < want.flushed.size() && follows[d] < 0; ++e) {
+            bool all = true;
+            for (const Stage &s : stages) {
+                for (uint32_t t = 0; t < s.vectors; ++t) {
+                    if (tail_value(want.flushed[e], s.index, t, d) != image_value(got, s.got_rg, t, d)) all = false;
+                }
+            }
+            if (all) follows[d] = static_cast<int>(e);
+        }
+        if (follows[d] < 0 || !tally) continue;
+        (want.flushed[follows[d]].name == "ftz_daz" ? tally->elements_ftz_daz : tally->elements_ftz) += 1;
+        for (const Stage &s : stages) {
+            for (uint32_t t = 0; t < s.vectors; ++t) {
+                if (image_value(want, s.want_rg, t, d) != image_value(got, s.got_rg, t, d)) ++(tally->*by_stage[s.index]);
+            }
+        }
+    }
+    return follows;
+}
+
 // The first value two images disagree on. Both images must have one layout, unless `only` names
 // the regions to compare, which are then looked up by name in each. `skip` names regions to
 // leave out. The output is compared last, as "out".
@@ -363,6 +505,9 @@ inline void name_expert(ImageDifference &diff, const uint32_t *expert_ids, uint3
 // bit, and a device's value that no sigmoid or SiLU can have (exp_stage_value_possible) is a
 // difference at any distance, also where the host's word is the same. So is such a value in the
 // reference, reported as the reference's: no distance from it means anything.
+// Where want carries flushed executions (SublayerImage::flushed, a host reference's), the values
+// of an element in the kUnderflowStages may instead all be those of one of them
+// (flushed_elements); `flushes` then counts what was taken so.
 // A reference anchored at the device's sigmoid must have its sig_f32 compared whenever its gated
 // vector or its output is, and be compared with the run that traced that sigmoid (anchor_fault).
 // Images that cannot be compared value by value are a difference too, described as what it is
@@ -374,8 +519,10 @@ inline bool first_image_difference(const SublayerImage &want,
                             const std::vector<std::string> &skip,
                             const std::vector<std::string> &only,
                             ImageDifference &diff,
-                            ExpStageDistance *host_exp = nullptr) {
+                            ExpStageDistance *host_exp = nullptr,
+                            UnderflowFlushes *flushes = nullptr) {
     diff = ImageDifference{};
+    if (flushes) *flushes = UnderflowFlushes{};
     const auto cannot_compare = [&diff](const std::string &why) {
         diff.found = true;
         diff.stage = "layout";
@@ -404,10 +551,13 @@ inline bool first_image_difference(const SublayerImage &want,
     }
     std::string unfit = comparison_fault(want, got, want_regions, got_regions, skip, only);
     if (unfit.empty()) unfit = anchor_fault(want, got, want_regions, got_regions, skip, only);
+    if (unfit.empty()) unfit = flushed_fault(want);
     if (!unfit.empty()) return cannot_compare(unfit);
     if (only.empty() && (want.scratch.size() != got.scratch.size() || want_regions.size() != got_regions.size())) {
         return cannot_compare("runs have different layouts");
     }
+    const std::vector<int> follows = flushed_elements(want, got, want_regions, got_regions, skip, only, flushes);
+    const auto flushed_at = [&follows](uint64_t element) { return element < follows.size() && follows[element] >= 0; };
     uint64_t covered = 0;
     char buf[240];
     for (const Region &rg : want_regions) {
@@ -416,6 +566,7 @@ inline bool first_image_difference(const SublayerImage &want,
         const bool by_distance = host_exp && named(kExpStages, rg.name);
         const bool is_sig = rg.name == "sig_f32";
         const bool ranked = rg.ranked;
+        const bool underflow = named(kUnderflowStages, rg.name);
         const Region *other = nullptr;
         for (const Region &o : got_regions) {
             if (o.name == rg.name) other = &o;
@@ -454,6 +605,7 @@ inline bool first_image_difference(const SublayerImage &want,
                     return value_differs(rg.name, ranked, t, i, va, vb, buf);
                 }
                 if (va == vb) continue;
+                if (underflow && flushed_at(i)) continue;
                 if (measured) {
                     const float host = f32_from_bits(va), device = f32_from_bits(vb);
                     const uint32_t ulp = ulp_diff_f32_flushed(device, host);
@@ -474,7 +626,7 @@ inline bool first_image_difference(const SublayerImage &want,
     if (covered != want.scratch.size()) return cannot_compare("scratch regions do not tile the scratch");
     if (named(skip, "out") || (!only.empty() && !named(only, "out"))) return false;
     for (size_t i = 0; i < want.out.size(); ++i) {
-        if (want.out[i] != got.out[i]) {
+        if (want.out[i] != got.out[i] && !flushed_at(i)) {
             snprintf(buf, sizeof buf, "out element %zu: expected 0x%04x, actual 0x%04x", i, want.out[i], got.out[i]);
             return value_differs("out", false, 0, i, want.out[i], got.out[i], buf);
         }
@@ -489,9 +641,10 @@ inline bool first_image_difference(const SublayerImage &want,
                             const std::vector<std::string> &skip,
                             const std::vector<std::string> &only,
                             std::string &where,
-                            ExpStageDistance *host_exp = nullptr) {
+                            ExpStageDistance *host_exp = nullptr,
+                            UnderflowFlushes *flushes = nullptr) {
     ImageDifference diff;
-    if (!first_image_difference(want, got, skip, only, diff, host_exp)) return false;
+    if (!first_image_difference(want, got, skip, only, diff, host_exp, flushes)) return false;
     where = diff.text;
     return true;
 }
@@ -557,6 +710,37 @@ inline SublayerImage reference_image(const SublayerImage &like, const SublayerRe
     img.sig_anchored = ref.sig_anchored;
     img.sig_anchor_bits = ref.sig_anchor_bits;
     return img;
+}
+
+// The executions of the kUnderflowStages a device that flushes FP32 subnormals may give for the
+// reference `ref` of `shape`, FTZ alone and then FTZ with DAZ, from the reference's own inputs to
+// them: its routed down vectors and route weights, the sigmoid it rounds (the device's when it is
+// anchored) and its shared down vector. For a host comparison that takes the underflow rule: put
+// them in the reference's image (SublayerImage::flushed). `ref` must hold every vector of the
+// shape (reference_size_fault).
+inline std::vector<FlushedTail> flushed_tails(const MoeSublayerShape &shape, const SublayerReference &ref) {
+    const uint32_t k = shape.routed.top_k;
+    const int32_t hidden = shape.routed.hidden;
+    const size_t h = static_cast<size_t>(hidden);
+    std::vector<uint16_t> down(h * k);
+    for (uint32_t t = 0; t < k; ++t) memcpy(down.data() + h * t, ref.routed.down_bf16[t].data(), h * 2);
+    const float sig = ref.sig_anchored ? f32_from_bits(ref.sig_anchor_bits) : ref.sig_f32;
+    std::vector<FlushedTail> tails;
+    for (const bool daz : {false, true}) {
+        FlushedTail e;
+        e.name = daz ? "ftz_daz" : "ftz";
+        e.terms_bf16.resize(h * k);
+        e.sum_f32.resize(h);
+        e.sum_bf16.resize(h);
+        e.gated_bf16.resize(h);
+        e.out.resize(h);
+        weighted_sum_bf16_ref_ftz(down.data(), h, k, hidden, ref.routes.weights, daz, e.sum_bf16.data(), e.sum_f32.data(),
+                                  e.terms_bf16.data(), h);
+        moe_combine_ref_ftz(sig, ref.shared_down_bf16.data(), e.sum_bf16.data(), hidden, daz, e.out.data(),
+                            e.gated_bf16.data());
+        tails.push_back(std::move(e));
+    }
+    return tails;
 }
 
 }  // namespace stbl::metal::compute::fixtures

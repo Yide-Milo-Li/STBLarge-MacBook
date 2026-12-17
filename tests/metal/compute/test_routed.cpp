@@ -108,53 +108,6 @@ uint64_t g_routed_submissions = 0;
 uint64_t g_weighted_sum_submissions = 0;
 uint64_t g_swiglu_submissions = 0;
 
-inline float flush_f32_subnormal(float x) {
-    const uint32_t u = f32_bits(x);
-    if (((u & 0x7f800000u) == 0u) && ((u & 0x007fffffu) != 0u)) {
-        return f32_from_bits(u & 0x80000000u);
-    }
-    return x;
-}
-
-void weighted_sum_bf16_ref_ftz(const uint16_t *inputs_bf16,
-                               size_t input_stride_elems,
-                               uint32_t count,
-                               int32_t dim,
-                               const float *weights,
-                               bool flush_inputs,
-                               uint16_t *sum_bf16,
-                               float *sum_f32_opt,
-                               uint16_t *terms_bf16_opt,
-                               size_t terms_stride_elems) {
-    if (dim <= 0 || count == 0) return;
-    const size_t dim_u = static_cast<size_t>(dim);
-    const size_t in_stride = input_stride_elems != 0 ? input_stride_elems : dim_u;
-    const size_t out_terms_stride = terms_stride_elems != 0 ? terms_stride_elems : dim_u;
-    for (size_t d = 0; d < dim_u; ++d) {
-        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (uint32_t t = 0; t < count; ++t) {
-            float y = bf16_to_f32(inputs_bf16[static_cast<size_t>(t) * in_stride + d]);
-            float w = bf16_to_f32(f32_to_bf16_rne(weights[t]));
-            if (flush_inputs) {
-                y = flush_f32_subnormal(y);
-                w = flush_f32_subnormal(w);
-            }
-            const float prod = flush_f32_subnormal(y * w);
-            const uint16_t term = f32_to_bf16_rne(prod);
-            if (terms_bf16_opt) terms_bf16_opt[static_cast<size_t>(t) * out_terms_stride + d] = term;
-            float term_f = bf16_to_f32(term);
-            if (flush_inputs) term_f = flush_f32_subnormal(term_f);
-            acc[t & 3u] = flush_f32_subnormal(acc[t & 3u] + term_f);
-        }
-        float v = acc[0];
-        v = flush_f32_subnormal(v + acc[1]);
-        v = flush_f32_subnormal(v + acc[2]);
-        v = flush_f32_subnormal(v + acc[3]);
-        if (sum_f32_opt) sum_f32_opt[d] = v;
-        if (sum_bf16) sum_bf16[d] = f32_to_bf16_rne(v);
-    }
-}
-
 // One request in a batch of its own, with canaries around its scratch and its output.
 RunOutput run_routed(const Dispatcher &disp,
                      const std::string &tag,
@@ -530,9 +483,9 @@ int main(int argc, char **argv) {
                 float ieee32 = 0.0f, ftz_daz32 = 0.0f, ftz_nodaz32 = 0.0f;
                 std::vector<uint16_t> ieee_terms(sc.count), ftz_daz_terms(sc.count), ftz_nodaz_terms(sc.count);
                 weighted_sum_bf16_ref(sc.in, 0, sc.count, 1, w, &ieee16, &ieee32, ieee_terms.data(), 0);
-                weighted_sum_bf16_ref_ftz(sc.in, 0, sc.count, 1, w, true, &ftz_daz16, &ftz_daz32,
+                fixtures::weighted_sum_bf16_ref_ftz(sc.in, 0, sc.count, 1, w, true, &ftz_daz16, &ftz_daz32,
                                           ftz_daz_terms.data(), 0);
-                weighted_sum_bf16_ref_ftz(sc.in, 0, sc.count, 1, w, false, &ftz_nodaz16, &ftz_nodaz32,
+                fixtures::weighted_sum_bf16_ref_ftz(sc.in, 0, sc.count, 1, w, false, &ftz_nodaz16, &ftz_nodaz32,
                                           ftz_nodaz_terms.data(), 0);
                 const bool diff_ieee_daz =
                     (f32_bits(ieee32) != f32_bits(ftz_daz32) || ieee16 != ftz_daz16 || ieee_terms != ftz_daz_terms);

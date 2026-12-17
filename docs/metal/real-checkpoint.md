@@ -339,6 +339,27 @@ within `exp_max_ulp_allowed`, zero and subnormal values on both sides 0 ULP
 apart, and `exp_value_rule` checked first, so that a SiLU that is not
 finite, or a sigmoid outside +0.0 to 1.0, differs at any distance.
 
+`host_comparison_policy` also names the `underflow_stages`
+(`routed_terms_bf16`, `routed_sum_f32`, `routed_sum_bf16`, `gated_bf16`,
+`out`) and their `underflow_rule`: for each hidden element, the values of
+those stages are either all the host reference's or all those of one of its
+executions that flush FP32 subnormals, `ftz` (FTZ alone) or `ftz_daz` (FTZ
+with DAZ), as in [numerical-contract.md](numerical-contract.md). Every other
+value is compared bit for bit. `underflow_flushes_vs_host` counts what the
+comparison took from those executions over every element, also when it
+stopped at a difference, and is `null` without a host comparison:
+`elements_ftz` and `elements_ftz_daz` count the elements that follow each
+execution (an element that both give is counted under `ftz`), and `values`
+counts, by stage, the values that differ from the reference's. A device
+that keeps subnormals reports zeros. `unanchored_vs_host.classification` is
+`underflow_flush` when the sigmoid rounds as the host's and the comparison
+held, so that every gated or output word that differs from the host's own
+reference is a flush it took; `sigmoid_rounding` and `unexplained` keep
+their meaning, and `none` means no word differs. In a full report,
+`coverage.underflow_flushed_elements` adds up the flushed elements of the
+sublayers in `coverage.sublayers_host_matched`, and
+`coverage.host_differing.underflow_flushed_elements` those of the others.
+
 `comparisons_ran` says which of the four comparisons ran: `bf16_vs_host`,
 `f11_control_vs_bf16`, the candidate (`f11_dec4_vs_bf16` in a sample report,
 `f11_candidate_vs_bf16` in smoke and full) and `untraced_vs_traced`. Each key

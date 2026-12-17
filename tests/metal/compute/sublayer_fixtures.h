@@ -380,6 +380,35 @@ inline bool moe_sublayer_ref(const stbl::models::qwen4_moe::metal::MoeSublayerSh
     return true;
 }
 
+// moe_combine_ref from the FP32 sigmoid `sig_f32` (rounded to BF16 as the kernel rounds it) on a
+// device that flushes: the product and the sum become the zero of their sign when they are FP32
+// subnormals (FTZ), and with `flush_inputs` so does every subnormal operand, the rounded sigmoid,
+// a shared, routed or gated value (DAZ). The executions a device's combine may follow besides
+// the IEEE one, as weighted_sum_bf16_ref_ftz gives them for the weighted sum.
+inline void moe_combine_ref_ftz(float sig_f32,
+                                const uint16_t *shared_bf16,
+                                const uint16_t *routed_bf16,
+                                int32_t dim,
+                                bool flush_inputs,
+                                uint16_t *out_bf16,
+                                uint16_t *gated_bf16) {
+    float sig = bf16_to_f32(f32_to_bf16_rne(sig_f32));
+    if (flush_inputs) sig = flush_f32_subnormal(sig);
+    for (int32_t d = 0; d < dim; ++d) {
+        float sh = bf16_to_f32(shared_bf16[d]);
+        if (flush_inputs) sh = flush_f32_subnormal(sh);
+        const uint16_t gated = f32_to_bf16_rne(flush_f32_subnormal(sig * sh));
+        gated_bf16[d] = gated;
+        float routed = bf16_to_f32(routed_bf16[d]);
+        float g = bf16_to_f32(gated);
+        if (flush_inputs) {
+            routed = flush_f32_subnormal(routed);
+            g = flush_f32_subnormal(g);
+        }
+        out_bf16[d] = f32_to_bf16_rne(flush_f32_subnormal(routed + g));
+    }
+}
+
 // A gate whose host sigmoid is so close to a BF16 rounding boundary that an exp a few ULP off
 // rounds it to the other word: the case the sigmoid anchor of moe_combine_ref is for.
 struct BoundaryGate {

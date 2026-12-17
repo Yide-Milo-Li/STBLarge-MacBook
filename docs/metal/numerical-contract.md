@@ -41,12 +41,23 @@ underflow in kernels, or apply a global error tolerance.
   all BF16 terms, the FP32 sum and the BF16 sum must jointly match one
   reference execution with gradual underflow, FTZ alone or FTZ with DAZ.
   Preserve the four accumulators and their addition order.
+- **Weighted sum, gate and final add of a real sublayer.** The
+  [real-checkpoint comparison](../../tests/metal/compute/real_sublayer.h)
+  applies the same rule to each hidden element: its BF16 terms, FP32 and
+  BF16 routed sums, gated value and output must jointly match the host
+  reference with gradual underflow, or its execution with FTZ alone or FTZ
+  with DAZ. Those executions start from the reference's own routed values,
+  route weights, rounded sigmoid and shared values, so they differ from it
+  only where an operation reads or produces a subnormal, and there they give
+  the zero of that value's sign, carried through the later arithmetic
+  (`+0.0 + -0.0` is `+0.0`). Every other stage keeps its own check.
 - **SiLU and sigmoid.** The [sublayer comparison](../../tests/metal/compute/sublayer_compare.h)
   allows up to [`kExpMaxUlp`](../../stbl/metal/compute/reference.h) (3 FP32 ULP)
   before rounding. For this distance alone, two values that are each zero or
   subnormal have distance zero. Check the device sigmoid against the host's,
   then use the traced device sigmoid to recompute the gated branch and final
-  add exactly. This isolates a possible BF16 rounding boundary in `exp`.
+  add exactly, or by the underflow rule above. This isolates a possible BF16
+  rounding boundary in `exp`.
 
 Run `make -C stbl/metal/compute test-host test-metal` on a Metal-capable Mac.
 The synthetic and routed reports separate FTZ differences from unexpected
