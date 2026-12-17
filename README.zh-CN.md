@@ -67,6 +67,25 @@
 
 </details>
 
+<details>
+<summary>两台 NVIDIA DGX Spark，用 ConnectX-7 以 200 Gb/s 连接</summary>
+
+由 [hiboute](https://github.com/hiboute) 用 DeepSeek-V4.1-Flash-1214 测得，专家按使用频率分配到两台机器，7 个样本，各截到 1,024 个 token：
+
+| 样本 | 两台机器，解码 tokens/s |
+|---|---|
+| c-hashtable | 41.27 |
+| py-lru | 36.49 |
+| en-story | 21.57 |
+| zh-essay | 21.09 |
+| chat | 25.24 |
+| bfcl-simple_python_0 | 29.34 |
+| bfcl-multiple_0 | 36.47 |
+
+解码平均 **30.2 tokens/s**，**最高 41.3**。输出的 token 与一台时相同。测法见 [docs/cluster/04-usage-split.md](docs/cluster/04-usage-split.md)。
+
+</details>
+
 提 PR 前，请先读 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 理念
@@ -91,6 +110,8 @@ python3 -m venv .venv && . .venv/bin/activate && pip install -e . && make -C stb
 `stblarge doctor` 检查这台机器有没有引擎要的东西（[docs/doctor.md](docs/doctor.md)）。
 
 `stblarge run 模型` 一步到位。第一次运行时，它先下载模型，需要转换的就转换，然后进入对话。以后再运行，直接用本机已有的；下载或转换中途停下，再运行会接着做。
+
+`stblarge serve 模型` 起一个 HTTP 接口服务，端口 8008。接口有 `/v1/chat/completions`、`/v1/completions`、`/v1/responses`、`/v1/messages`，支持流式输出和工具调用。参数见下面的「服务参数」。
 
 **[DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)**（下载 510 GB）
 
@@ -230,7 +251,7 @@ stblarge run Qwen/Qwen4-35B-A3B
 要在 Docker 里起服务：模型目录 `M` 已在本机时（每个参数的作用见 [docs/docker.md](docs/docker.md)）：
 
 ```bash
-docker build -t stblarge . && mkdir -p ~/.cache/stblarge
+docker build -f docker/Dockerfile -t stblarge . && mkdir -p ~/.cache/stblarge
 docker run --rm --gpus all --init --hostname stblarge --user "$(id -u):$(id -g)" \
   --ulimit memlock=-1 --security-opt seccomp=docker/seccomp-io_uring.json \
   -p 127.0.0.1:8008:8008 -v "$M:$M:ro" -v ~/.cache/stblarge:/home/stbl/.cache/stblarge -e HF_HUB_OFFLINE=1 \
@@ -251,8 +272,10 @@ docker run --rm --gpus all --init --hostname stblarge --user "$(id -u):$(id -g)"
 
 ## 进行中
 
-- Qwen3.8-Flash-Next 的图片输入，以及服务接口收图片
 - Inkling 2 Small，官方权重，单台 DGX Spark
+- GLM-5.3-Flash，NVFP4 权重
+- 更多模型上的快速预填
+- AMD 与 macOS 端的适配，社区在做
 - Kimi K3.1 Pro，四台 DGX Spark，社区在做
 
 ## 许可证

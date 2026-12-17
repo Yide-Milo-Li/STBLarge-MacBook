@@ -319,6 +319,7 @@ class Doctor:
         bad, old, have = [], [], []
         for r in reqs:
             name, _, low = r.partition(">=")
+            low = low.split(",")[0]  # (the upper bound after it, as in tokenizers>=0.22.2,<1, is not the tested version)
             got = self.h.package(name)
             if got is None:
                 bad.append(r)

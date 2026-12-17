@@ -123,6 +123,8 @@ def images_refused(ckpt):
     path was checked against the official implementation on that checkpoint)."""
     mod = vision_module(ckpt)
     if mod is None:
+        if os.path.exists(os.path.join(HERE, "models", model_type(ckpt), "vision_pre.py")):  # images in run.py alone (DeepSeek-V4.1)
+            return "this model takes images only in stbl/run.py --image; serve, run and chat take its text only"
         return "this model takes text only"
     why = mod.missing(ckpt)
     if why:

@@ -8,6 +8,65 @@ import sys
 import types
 
 
+OTHER_MEDIA = ("video", "video_url", "audio", "audio_url", "input_audio")
+
+
+def _normalize_blocks(blocks):
+    out = None
+    for i, b in enumerate(blocks):
+        if not isinstance(b, dict):
+            if out is not None:
+                out.append(b)
+            continue
+        t = b.get("type")
+        if t in OTHER_MEDIA:
+            raise ValueError(f"{t} parts: the server takes text and images on this model")
+        nb = b
+        if t == "image" and isinstance(b.get("image"), str) and not any(k in b for k in ("source", "url", "data")):
+            nb = {**b, "url": b["image"]}
+        elif t is None and isinstance(b.get("image"), str) and not any(k in b for k in ("source", "url", "data")):
+            nb = {**b, "type": "image", "url": b["image"]}
+        elif t is None and "image_url" in b:
+            nb = {**b, "type": "image_url"}
+        elif t == "tool_result" and isinstance(b.get("content"), (list, tuple)):
+            inner = _normalize_blocks(b["content"])
+            if inner is not b["content"]:
+                nb = {**b, "content": inner}
+        if nb is not b:
+            if out is None:
+                out = list(blocks[:i])
+            out.append(nb)
+        elif out is not None:
+            out.append(b)
+    return blocks if out is None else out
+
+
+def _normalize_media(msgs):
+    """Refuse video/audio parts and adapt {"type": "image", "image": ...} for encoding.py without mutating callers' dicts."""
+    out = None
+    for i, m in enumerate(msgs):
+        if not isinstance(m, dict):
+            if out is not None:
+                out.append(m)
+            continue
+        nm = m
+        for key in ("content", "content_blocks"):
+            v = m.get(key)
+            if isinstance(v, (list, tuple)):
+                nv = _normalize_blocks(v)
+                if nv is not v:
+                    if nm is m:
+                        nm = dict(m)
+                    nm[key] = nv
+        if nm is not m:
+            if out is None:
+                out = list(msgs[:i])
+            out.append(nm)
+        elif out is not None:
+            out.append(m)
+    return msgs if out is None else out
+
+
 def mode_of(thinking_mode):
     """(encode_messages' thinking_mode, its reasoning_effort or None) of the engine's thinking_mode."""
     mode, sep, eff = (thinking_mode or "chat").partition(":")
@@ -82,6 +141,7 @@ class Chat:
 
     def encode(self, msgs, thinking_mode="chat"):
         mode, eff = self._mode(thinking_mode)
+        msgs = _normalize_media(msgs)
         return self.E.encode_messages(msgs, thinking_mode=mode, **({"reasoning_effort": eff} if eff is not None else {}))
 
     def history(self, msgs, thinking_mode="chat"):

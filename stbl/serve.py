@@ -6,7 +6,7 @@ usage: serve.py [--reserve GIB] [--port 8008] [--ctx 65536] [--headroom GIB] [--
 
 OpenAI-compatible POST /v1/chat/completions (stream or not; messages, tools, max_tokens, temperature / top_k / top_p / seed),
 one request at a time (the others wait); --parallel N: N at once on a model with sequence slots (serve_conc.py: Qwen3.8-Flash-Next,
-Qwen4-35B-A3B, GLM-5.3-Flash), each request's output the same as alone (draft_accept_ratio 1), the others wait (--max-queue N: a 503 past N waiting). Without max_tokens a completion may take what the context leaves (/v1/models
+Qwen4-35B-A3B, GLM-5.3-Flash, Hy4-flash), each request's output the same as alone (draft_accept_ratio 1), the others wait (--max-queue N: a 503 past N waiting). Without max_tokens a completion may take what the context leaves (/v1/models
 max_model_len: --ctx less 8); a request that does not fit gets vLLM's 400 ("This model's maximum context length is ...");
 --repetition-stop ends a generation that keeps repeating itself. --context-shift (off by default; a request's "context_shift"
 too): a conversation that does not fit drops its earliest turns (usage.context_shift says how many) and is prefilled again from
@@ -834,6 +834,8 @@ class Engine:
             sys.exit(f"stbl: {err.value.decode()}")
         self.load_s = time.time() - t0
         self.vocab = lib.stbl_vocab(self.m)
+        dsp = os.environ.get("STBL_DSPARK", "")
+        self.draft = dsp not in ("", "0")  # the draft head loaded (core/engine_load.cu: STBL_DSPARK set and not 0)
         self.lazy = bool(lib.stbl_draft_lazy(self.m))
         self.screen = lib.stbl_head_screen_mode(self.m) == 1
         self.sg_cap = self.sgpu(self.m, 0, None, 0, 0, 1.0, 0, None, None, None, None, None) if self.sgpu else -2
@@ -924,8 +926,14 @@ class Engine:
         return max(self.PF_PROBE, int(self.pf_rate * self.chunk_s) // 8 * 8)
 
     def prefill_call(self, ids, logits):
+        if self.vis is not None and hasattr(self.vis, "prefill"):
+            return self.check(self.vis.prefill(ids, self.logits.ctypes.data if logits else None, self.pos()))
         arr = (ctypes.c_int * len(ids))(*ids)
         return self.check(self.lib.stbl_prefill(self.m, arr, len(ids), self.logits.ctypes.data if logits else None))
+
+    def round_start(self):
+        """A round without a draft head: no drafts (serve_conc.py's engine opens its round here)."""
+        return 0
 
     def step_n(self, toks):
         arr, nx = (ctypes.c_int * len(toks))(*toks), (ctypes.c_int * len(toks))()
@@ -1333,6 +1341,8 @@ class Engine:
                 n_d = self.check(self.lib.stbl_draft_auto(self.m, out[-1], d, conf, *cost.fit(), draft_avg))
                 t2 = time.time()
                 draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
+            elif not self.draft:  # no draft head: one token a forward
+                n_d, t2 = self.round_start(), time.time()
             else:
                 nb = self.check(self.lib.stbl_draft(self.m, out[-1], d, conf))  # the drafter's block
                 t2 = time.time()

@@ -128,4 +128,5 @@ void DsRecipe::pf_split_xq(stbl_model *m, PfState &p, int il, int j0, int sn) {
     const int xm = stbl_pf_xsum_mode();
     if (xm != 1) stbl_act_quant_fp8_to(xq, p.xn, sn * c.dim, m->st);
     if (xm) stbl_pf_xsum_in(xq, p.xn, j0, sn, c.dim, m->st);
+    if (pff_tc()) stbl_pf_tcx_in(xq, j0, sn, c.dim, m->st);  // STBL_PF_FAST=4: their codes (models/deepseek_v41/kernels_pftcx.cu)
 }

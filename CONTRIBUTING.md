@@ -130,6 +130,8 @@ Each must exit with status 0. A fix in code that the tests reach comes with a te
 - The author name and email of each commit become public. You can use your GitHub noreply address.
 - Code, comments, and commit messages contain no local paths, host names, or personal details. Comments describe the code and where its constants come from, not the history of what was tried.
 - A new option is described in the matching file under `docs/`, or in a new file there, with the models and machines it was tested on and what it costs. We update `README.md` ourselves, including the credit for your work.
+- Numbers in the documentation, such as memory, times, and speedups, are measured. Say which machine and which model they were measured on.
+- A mark in a model's `model.json` that says something was checked against the official implementation, such as `images_checked`, goes in a commit of its own. We keep it once we have checked it on a DGX Spark.
 - By contributing, you agree that your contributions are licensed under the [GNU Affero General Public License v3.0](LICENSE), the license of this project.
 
 If you run into trouble with any of these steps, feel free to open a draft pull request or ask in an issue. We are happy to help.

@@ -263,13 +263,14 @@ constexpr int kGroupBound[3] = {0, 4096, 32768};
 constexpr int kKeyForm = 384;
 uint32_t hy_sparse_variant(const stbl_model *m, const HyLayer &W) {
     const HyCfg &h = hy_of(m)->c;
+    if (hy_of(m)->slots) return 3;  // sequence slots: the segments without the attention (no graph holds a slot's cache addresses)
     const int64_t last = m->pos + std::max(m->batch_n, 1) - 1;
     if (!W.sparse) return last + 1 >= kKeyForm;
     if (last < h.dense_max) return 0;
     return last / h.ratio < kGroupBound[1] ? 1 : last / h.ratio < kGroupBound[2] ? 2 : 3;
 }
 bool hy_graph_attn(const stbl_model *m, const HyLayer &W) {
-    return m->graph_now && (m->fuse & 1) && !hy_of(m)->eager && (W.sparse ? hy_sparse_variant(m, W) < 3 : W.undo_ring != nullptr);
+    return m->graph_now && (m->fuse & 1) && !hy_of(m)->eager && (W.sparse ? hy_sparse_variant(m, W) < 3 : W.undo_ring != nullptr && !hy_of(m)->slots);
 }
 
 // hy_indexer with the positions from the device (the same steps and arithmetic; no host counts).

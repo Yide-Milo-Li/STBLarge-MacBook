@@ -97,7 +97,7 @@ void HyRecipe::begin(stbl_model *m, const int *tokens, int n) {
 // STBL_ENGRAM_URING: the Engram batch once layer 0's front half is queued (as DeepSeek-V4.1's: submitted at the forward's start,
 // its system calls delayed the first kernels).
 void HyRecipe::begin_late(stbl_model *m, int n) {
-    if (!hy_of(m)->c.eng_layers.empty() && hy_of(m)->eng_ring.ur) hy_engram_read(m, n);
+    if (!hy_of(m)->c.eng_layers.empty() && hy_of(m)->eng_ring.ur && !hy_of(m)->conc) hy_engram_read(m, n);  // (a batched forward's: conc.cu)
 }
 
 // Part 0 (a graph segment): attn_hc and input_layernorm on the stream h, the attention's projections and absorbed query; part 1

@@ -82,8 +82,8 @@ def reset():
 
 
 real_groups, real_run, real_writable, real_installer = D.group_requirements, subprocess.run, D.writable_env, D.installer
-groups = {g: real_groups(g) for g in ("qwen-images", "hy4-images", "glm-images")}
-say_("groups: qwen-images, hy4-images, glm-images are Pillow alone", all(v and all(r.lower().startswith("pillow") for r in v) for v in groups.values())
+groups = {g: real_groups(g) for g in ("qwen-images", "hy4-images", "glm-images", "ds-images")}
+say_("groups: qwen-images, hy4-images, glm-images, ds-images are Pillow alone", all(v and all(r.lower().startswith("pillow") for r in v) for v in groups.values())
      and not any("torch" in r for v in groups.values() for r in v), groups)
 
 D.group_requirements = lambda g: ["pillow>=1.0"] if g == "present" else [f"{PKG}>=1.0"]

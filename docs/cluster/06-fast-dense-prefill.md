@@ -10,6 +10,8 @@ bit the decode path**, which is the property the exact prefill kernels exist to 
 | `STBL_PF_FAST=0` (default) | the exact kernels: each output bit for bit what decoding that position gives |
 | `STBL_PF_FAST=1` | the FP8 linears (and DeepSeek's grouped attention output projection) through GEMMs |
 | `STBL_PF_FAST=2` | also the BF16 / F32 linears, as FP32 GEMMs |
+| `STBL_PF_FAST=3` | as 2, with the BF16 matrices (BF16, wv12, F11) as BF16 GEMMs |
+| `STBL_PF_FAST=4` | as 3, and DeepSeek-V4.1's sparse attention and routed experts and Hy4's routed experts on the tensor cores ([below](#stbl_pf_fast4)) |
 | `stblarge serve --prefill exact\|fast` | sets `STBL_PF_FAST` to 0 or 2 for the server; without it the environment decides |
 | `stbl_prefill_fast(m, mode)` | the same at run time, between prefills; returns the mode in use, or -1 (`stbl_error` says why) |
 | `STBL_PF_FAST_GIB` (default 2) | the arena for a layer's converted weights |
@@ -108,6 +110,17 @@ tensor cores), and 6.8 s of mHC mixes, RoPE, quantization and conversions around
 | `stbl/models/glm5_next/prefill.cu`, `res_copy_pf.cu` | `glm_pf_gemv`: the KDA projections' BF16 products, and the wv12 ones, ask the fast path first |
 | `stbl/models/qwen4_exp/prefill_fast.cu` (new), `prefill.cu`, `model.cuh` | the prefill's copies of a sub-chunk's steps, whose products (`qw_pf_lin`, `qw_pf_lin_group`) ask the fast path first; the decode path's functions are unchanged |
 | `stbl/core/optlib.h`, `stbl/core/optlib.cu` (new), `stbl/model.cu`, `stbl/prefill.cuh` | cuBLAS as an optional library: found by its header at build time, opened at run time (see Limits); the includes. The Makefile is unchanged |
+
+## `STBL_PF_FAST=4`
+
+The parts a recipe moves onto the tensor cores, on top of mode 3's dense linears:
+
+| Model | Part | How |
+|---|---|---|
+| DeepSeek-V4.1 | sparse attention (scores and output) | BF16 MMAs, one block a query and 64 heads (`ops/pf_tc.cu`); the query and the rows are BF16 values, the exps rounded to BF16 as the exact kernels round them |
+| Hy4 | routed experts (gate_up, down) | one BF16 GEMM an expert on its slot's BF16 weights, the inputs rounded to BF16 (`pf_gather16.cu`) |
+
+Each product is the exact kernels' product; the order of the additions differs, so the outputs are not bit for bit the decode path's. A prompt shorter than 64 positions, and the few new tokens of a turn, go through the decode path in the exact arithmetic: the same text can give slightly different values depending on how it is fed. The other models get mode 3's dense linears.
 
 ## Limits
 

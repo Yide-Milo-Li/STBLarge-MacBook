@@ -53,6 +53,10 @@ struct HvSwitch {
                       // BF16 pack itself (stbl_hv_linear_pack: kind 1's values), no fp32 QKV and no packing pass
     // the defaults attnx 24 and qkvpack 1 (together bit for bit the defaults before them on the 10 test images, big 0.873 -> 0.786 s,
     // screenshot 0.147 -> 0.134 s) fall back to 0 where they do not apply (a head dim not 16 k - 8; STBL_HV_GEMM=0 or STBL_HV_FATTN=0)
+    int abf = 1;  // STBL_HV_ABF=1 (with STBL_HV_QKVPACK=1, STBL_HV_ATTNX=24 and STBL_HV_FUSE=1): the blocks' activations kept as BF16 bits
+                  // between the kernels (the stream, the LayerNorms' outputs, the attention's, fc1's GELU), every one a BF16 value
+                  // already, so the same operands and the same bits as 0 (fp32 of those values) with half the bytes written and read;
+                  // the GEMMs read them by the BF16 fetch. Falls back to 0 where it does not apply
 };
 
 struct HvTower {
@@ -115,4 +119,11 @@ void stbl_hv_attention_x(float *o, uint16_t *pack, const float *qkv, const int *
 void stbl_hv_linear_pack(uint16_t *pack, const QvLinear *l, const float *x, int n, int heads, int hd, int group, cudaStream_t st);
 // h [hh ww][dim] += one image's position grid (stbl_hv_pos_table's values in mode, rh / rw its (float)(1 / scale)), BF16 as encode's
 void stbl_hv_pos_grid_add(float *h, const uint16_t *table, int edge, int dim, int hh, int ww, float rh, float rw, int mode, cudaStream_t st);
+// STBL_HV_ABF's forms, every array BF16 bits: stbl_hv_layernorm on x [n][dim] into y; the tiled GEMM on xb [n][k] with kind 2 (yb the
+// residual stream, in place), 3 (yb the GELU's values) or 5 (yb the pack, as stbl_hv_linear_pack); stbl_hv_attention_x form 24 on a
+// pack the GEMM wrote, into ob [n][heads hd]
+void stbl_hv_layernorm_b(uint16_t *y, const uint16_t *x, const uint16_t *w, const uint16_t *b, int n, int dim, float eps, int fma, int threads,
+                         int swap, cudaStream_t st);
+void stbl_hv_linear_b(uint16_t *yb, const QvLinear *l, const uint16_t *xb, int n, int kind, int heads, int hd, int group, cudaStream_t st);
+void stbl_hv_attention_xb(uint16_t *ob, const uint16_t *pack, const int *cu, int segs, int n, int heads, int hd, cudaStream_t st);
 }

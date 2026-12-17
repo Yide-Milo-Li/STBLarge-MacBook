@@ -40,8 +40,8 @@ from run import VerifyCost
 
 ROUND_START = ("stbl_draft_auto", "stbl_draft")
 # the model types whose recipe has sequence slots: Qwen3.8-Flash-Next (both checkpoints; the BF16 one's experts read from the drive),
-# Qwen4-35B-A3B and GLM-5.3-Flash (its experts read from the drive)
-SLOTS_MODELS = ("qwen4_exp", "qwen4_moe", "glm5_next")
+# Qwen4-35B-A3B, GLM-5.3-Flash and Hy4-flash (their experts read from the drive)
+SLOTS_MODELS = ("qwen4_exp", "qwen4_moe", "glm5_next", "hy_v4_flash")
 # the next step for each of the engine's refusals of sequence slots (stbl_conc_open), by a piece of its text
 REFUSAL_NEXT = (("MiB and 1 GiB to spare", "lower N, or --ctx (each slot holds --ctx positions)"),
                 ("not with STBL_TIMING", "unset those variables"),
@@ -581,7 +581,7 @@ def conc_engine(srv):
                 mt = None
             if mt is not None and mt not in SLOTS_MODELS:
                 raise SystemExit(f"stblarge serve: --parallel {a.parallel}: {mt} has no sequence slots (only Qwen3.8-Flash-Next, "
-                                 "Qwen4-35B-A3B and GLM-5.3-Flash have them); --parallel 1 serves one request at a time on any model")
+                                 "Qwen4-35B-A3B, GLM-5.3-Flash and Hy4-flash have them); --parallel 1 serves one request at a time on any model")
             super().__init__(a)
             raw, n = self._raw, a.parallel
             V, I = ctypes.c_void_p, ctypes.c_int
@@ -675,6 +675,10 @@ def conc_engine(srv):
 
         def lane(self):
             return getattr(self.tl, "lane", None)
+
+        def round_start(self):
+            """A round without a draft head opens as a single round (no other request's call until its rollback)."""
+            return self.sched.call(self.lane(), "stbl_draft", lambda *x: 0, ())
 
         # ---- admission
         def busy(self):

@@ -9,6 +9,8 @@
 // STBL_PF_FAST=3: as 2, but a matrix of BF16 values (BF16, wv12, F11) goes in as BF16 (not widened: a BF16 matrix is used where it
 // is, a wv12 / F11 one decoded to BF16 in the arena) and its inputs rounded to BF16, a BF16 GEMM with FP32 accumulation. The same
 // numbers as 2's where the inputs hold BF16 values; STBL_PF_FAST_XCHECK=1 gives, for each product, how many do not.
+// STBL_PF_FAST=4: as 3, and the parts a recipe moves onto the tensor cores when pff_tc() says so (DeepSeek-V4.1: the sparse
+// attention, ops/pf_tc.cu; Hy4: the routed experts): their inputs rounded to BF16, BF16 MMAs or GEMMs with FP32 accumulation.
 // A layer's converted weights live in an arena (STBL_PF_FAST_GIB, default 2) that is emptied at each layer; a linear that
 // does not fit, or a pass of fewer than 32 positions, takes the exact kernels.
 
@@ -23,6 +25,8 @@ struct PfFast {
     std::unordered_map<const void *, void *> w;
     uint64_t fast = 0, exact = 0;
     unsigned long long *nz = nullptr;  // STBL_PF_FAST_XCHECK's count
+    uint8_t *scr = nullptr;  // pff_scratch
+    size_t scr_cap = 0;
 };
 PfFast g_pff;
 
@@ -33,6 +37,7 @@ void pff_idle() {
     if (g_pff.arena) (cudaFree)(g_pff.arena);
     if (g_pff.x16) (cudaFree)(g_pff.x16);
     if (g_pff.nz) (cudaFree)(g_pff.nz);
+    if (g_pff.scr) (cudaFree)(g_pff.scr);
     const int mode = g_pff.mode;
     g_pff = PfFast();
     g_pff.mode = mode;
@@ -77,11 +82,11 @@ __global__ void k_pff_x16(__nv_bfloat16 *d, const float *x, int ldx, int k, size
     }
 }
 
-// A mode other than 0, 1, 2, 3 is refused (STBL_PF_FAST, stbl_prefill_fast, a split prefill's peer).
+// A mode other than 0, 1, 2, 3, 4 is refused (STBL_PF_FAST, stbl_prefill_fast, a split prefill's peer).
 void pff_valid(int mode) {
-    if (mode < 0 || mode > 3)
+    if (mode < 0 || mode > 4)
         throw std::runtime_error("STBL_PF_FAST=" + std::to_string(mode) + ": not a mode (0 exact, 1 the FP8 linears, 2 every dense linear, 3 as 2 "
-                                 "with the BF16 matrices as BF16 GEMMs)");
+                                 "with the BF16 matrices as BF16 GEMMs, 4 as 3 with the attention and the experts on the tensor cores)");
 }
 
 // mode: 0 the exact kernels, 1 / 2 as above; sets up cuBLAS and the arena the first time a fast mode is asked for. A fast mode
@@ -113,7 +118,7 @@ void pff_set(int mode) {
 double pff_load_reserve_gib() {
     const char *e = getenv("STBL_PF_FAST");
     const int mode = e && e[0] ? atoi(e) : 0;
-    if (mode < 1 || mode > 3) return 0;
+    if (mode < 1 || mode > 4) return 0;
     const char *g = getenv("STBL_PF_FAST_GIB");
     return (g && g[0] ? atof(g) : 2.0) + 1.75;
 }
@@ -125,6 +130,9 @@ int pff_mode() {
     }
     return g_pff.mode;
 }
+
+// STBL_PF_FAST=4: a recipe's parts beyond the dense linears take their tensor-core path.
+bool pff_tc() { return pff_mode() == 4; }
 
 // A layer begins: its predecessor's converted weights go (once the kernels that read them have run). A fast mode whose handle and
 // arena pff_idle freed (every model closed since) gets them again here, at a pass's first layer.
@@ -212,7 +220,7 @@ bool pff_linear(stbl_model *m, const Linear &l, float *y, const float *x, int n,
         rc = cublasGemmEx(g_pff.h, CUBLAS_OP_T, CUBLAS_OP_N, l.rows, n, l.k, &one, w16, CUDA_R_16BF, l.k, g_pff.x16, CUDA_R_16BF, l.k, &zero, y,
                           CUDA_R_32F, l.rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
     } else {
-        if (mode == 3 && l.type == DT_BF16) {
+        if (mode >= 3 && l.type == DT_BF16) {
             pff_gemm16(m, l.w, l.rows, l.k, y, x, l.k, n, round_out);
             return true;
         }
@@ -353,7 +361,7 @@ bool pff_w16(stbl_model *m, const void *key, const void *w16, const void *dense,
     if (mode < 2 || n < 32 || ldx < k || (dense && (rows % 4 || k % 512))) return false;
     const size_t wn = (size_t)rows * k;
     cudaStream_t st = m->st;
-    if (mode == 3) {
+    if (mode >= 3) {
         const void *w = w16;
         if (!w) {
             void *&c = g_pff.w[key];
@@ -433,6 +441,54 @@ bool pff_mx8(stbl_model *m, const void *w, const void *s, int rows, int k, float
     return true;
 }
 
+// STBL_PF_FAST=4, grouped BF16 GEMMs (a recipe's routed experts): rows q0[g] .. q0[g] + cnt[g] - 1 of y [q][rows] = the BF16 matrix
+// [rows][k] at slot[g] + at times those rows of the inputs (row r of x at xi[r], xi null: at r; rows ldx floats apart), for g < ne;
+// the items' rows together are 0 .. q - 1. The inputs rounded to BF16 into g_pff.x16 (stbl_pf_gather16), one GEMM an item (BF16
+// operands, FP32 accumulation and output), y rounded to BF16 when round_out. False (nothing queued): no cuBLAS handle, or q < 1.
+bool pff_tc_items(stbl_model *m, int ne, const uint8_t *const *slot, uint64_t at, const int *q0, const int *cnt, const float *x, const int *xi,
+                  int ldx, int rows, int k, float *y, int q, bool round_out) {
+    if (!g_pff.h || q < 1) return false;
+    cudaStream_t st = m->st;
+    const size_t xn = (size_t)q * k;
+    if (xn > g_pff.x16_cap) {
+        CK(cudaStreamSynchronize(st));
+        if (g_pff.x16) CK((cudaFree)(g_pff.x16));
+        g_pff.x16_cap = xn * 2;
+        CK((cudaMalloc)(&g_pff.x16, g_pff.x16_cap * 2));  // (the process's, as pff_linear's: not the ledger's; pff_idle frees it)
+    }
+    stbl_pf_gather16(g_pff.x16, x, xi, ldx, k, q, st);
+    const float one = 1.f, zero = 0.f;
+    cublasSetStream(g_pff.h, st);
+    for (int g = 0; g < ne; g++) {
+        if (cnt[g] < 1) continue;
+        const cublasStatus_t rc = cublasGemmEx(g_pff.h, CUBLAS_OP_T, CUBLAS_OP_N, rows, cnt[g], k, &one, slot[g] + at, CUDA_R_16BF, k,
+                                               g_pff.x16 + (size_t)q0[g] * k, CUDA_R_16BF, k, &zero, y + (size_t)q0[g] * rows, CUDA_R_32F, rows,
+                                               CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        if (rc != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("STBL_PF_FAST: cuBLAS GEMM failed (status " + std::to_string((int)rc) + ")");
+    }
+    if (round_out) k_pff_round<<<(unsigned)(((size_t)q * rows + 255) / 256), 256, 0, st>>>(y, (size_t)q * rows);
+    g_pff.fast++;
+    return true;
+}
+
+// STBL_PF_FAST=4: device scratch of at least bytes (its contents not kept from call to call; the process's, as x16: pff_idle frees
+// it), grown as needed once the stream's work before is done. nullptr: no cuBLAS handle or no device memory for it.
+void *pff_scratch(stbl_model *m, size_t bytes) {
+    if (!g_pff.h) return nullptr;
+    if (bytes > g_pff.scr_cap) {
+        CK(cudaStreamSynchronize(m->st));
+        if (g_pff.scr) CK((cudaFree)(g_pff.scr));
+        g_pff.scr = nullptr, g_pff.scr_cap = 0;
+        if ((cudaMalloc)(&g_pff.scr, bytes) != cudaSuccess) {
+            cudaGetLastError();
+            g_pff.scr = nullptr;
+            return nullptr;
+        }
+        g_pff.scr_cap = bytes;
+    }
+    return g_pff.scr;
+}
+
 // STBL_PF_FAST_CHECK=N: the first N linears also run the fast path into scratch after the exact one, and a line gives the
 // largest difference between the two outputs against the largest output (the exact outputs are the ones used).
 void pff_check(stbl_model *m, const Linear &l, const float *y, const float *x, int n, bool round_out) {
@@ -473,9 +529,9 @@ void pff_check(stbl_model *m, const Linear &l, const float *y, const float *x, i
 #else  // built without the headers: the mode is refused, everything else runs as before
 double pff_load_reserve_gib() { return 0; }  // (a fast mode fails the prefill here)
 void pff_valid(int mode) {
-    if (mode < 0 || mode > 3)
+    if (mode < 0 || mode > 4)
         throw std::runtime_error("STBL_PF_FAST=" + std::to_string(mode) + ": not a mode (0 exact, 1 the FP8 linears, 2 every dense linear, 3 as 2 "
-                                 "with the BF16 matrices as BF16 GEMMs)");
+                                 "with the BF16 matrices as BF16 GEMMs, 4 as 3 with the attention and the experts on the tensor cores)");
 }
 void pff_set(int mode) {
     pff_valid(mode);
@@ -487,6 +543,7 @@ int pff_mode() {
     if (env > 0) throw std::runtime_error("STBL_PF_FAST: " "this build has no fast prefill: cublas_v2.h was not found when it was compiled");
     return 0;
 }
+bool pff_tc() { return pff_mode() == 4; }  // (never: pff_mode refuses a fast mode here)
 void pff_layer(stbl_model *) { pff_mode(); }  // (each layer of a pass comes here: a fast mode asked of this build fails the prefill, it is not ignored)
 void *pff_take(size_t) { return nullptr; }
 bool pff_linear(stbl_model *, const Linear &, float *, const float *, int, bool) { return false; }
@@ -500,5 +557,10 @@ bool pff_bf16(stbl_model *, const void *, int, int, float *, const float *, int,
 bool pff_wv12(stbl_model *, const void *, const void *, const uint16_t *, int, int, float *, const float *, int, int, bool) { return false; }
 bool pff_f11(stbl_model *, const void *, int, int, float *, const float *, int, int, bool) { return false; }
 bool pff_mx8(stbl_model *, const void *, const void *, int, int, float *, const uint8_t *, const uint8_t *, int, bool) { return false; }
+bool pff_tc_items(stbl_model *, int, const uint8_t *const *, uint64_t, const int *, const int *, const float *, const int *, int, int, int, float *,
+                  int, bool) {
+    return false;
+}
+void *pff_scratch(stbl_model *, size_t) { return nullptr; }
 void pff_check(stbl_model *, const Linear &, const float *, const float *, int, bool) {}
 #endif

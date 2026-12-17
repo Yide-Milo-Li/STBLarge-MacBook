@@ -8,7 +8,12 @@ struct ConcBatch {
     int R = 0, N = 0;
     int seq[kMaxPos] = {}, pos[kMaxPos] = {}, n[kMaxPos] = {}, col[kMaxPos] = {}, rec_par[kMaxPos] = {}, rec_pend[kMaxPos] = {};
     const int *tokens = nullptr;
+    void *core[kMaxPos] = {};  // sequence i's slot (core/conc.cu ConcSeq): its rollback log, for conc_undo_swap
 };
+
+// A batched forward's mid, sequence i of a recipe that logs overwrites (a sliding window's ring, core/state_list.cu state_undo): the
+// live rollback log exchanged with the sequence's own; called before the sequence's steps and again after them (core/conc.cu).
+void conc_undo_swap(stbl_model *m, const ConcBatch &b, int i);
 
 // A model's part of it (its directory's conc.cu at STBL_PART_CONC), for a recipe whose graph segments (front parts 0 and 2) do not read
 // the position. A slot's model state is opaque to the core (void *): what its recipe and draft head keep per sequence.

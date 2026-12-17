@@ -379,6 +379,11 @@ struct stbl_model {
     void (*concs_free)(stbl_model *m) = nullptr;
     CacheBands *cb = nullptr;  // STBL_CACHE_BANDS (core/lend.cu): the cache's bands and their leases (stbl_mem_borrow)
     SlotPools *sp = nullptr;   // STBL_SLOT_POOLS (core/slot_pools.h): the cache's pools by slot size (nullptr: one size)
+    // a forward that failed past its input checks left the sequence half written (a sliding window's ring rows, a recurrent state's
+    // fold, a compressor's slots): its forwards, prefills and state saves are refused until stbl_reset or a state load
+    // (core/engine_api.cu seq_forward; a slot's own: core/conc.cu). STBL_SEQ_GUARD=0: not refused (a diagnostic).
+    bool seq_bad = false, seq_guard = true;
+    int test_throw_after = 0;  // STBL_TEST_THROW_AFTER=K: the K-th forward of an entry point runs whole, then fails as if it had thrown
 };
 
 // The contiguous copy of the LRU order the eviction scan reads (core/evict_scan.cu), and its counts; plain arrays.

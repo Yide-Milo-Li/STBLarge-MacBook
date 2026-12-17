@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # STBLarge on a DGX Spark (arm64, CUDA 13). See docs/docker.md.
-# Build: docker build -t stblarge .
+# Build, in the repository's directory: docker build -f docker/Dockerfile -t stblarge .
 ARG CUDA_VERSION=13.0.3
 
 # ---- build: the engine library, the converters, the Python package
@@ -16,7 +16,7 @@ ENV LIBRARY_PATH=/usr/local/cuda/lib64/stubs
 RUN make -C stbl ARCH=${ARCH} libstbl.so entconv f12conv f12resconv entxconv
 RUN python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir -e .
 # The converters record the source revision; the image has no .git, so pass it:
-#   docker build --build-arg STBL_REVISION=$(git rev-parse --short=12 HEAD) -t stblarge .
+#   docker build -f docker/Dockerfile --build-arg STBL_REVISION=$(git rev-parse --short=12 HEAD) -t stblarge .
 ARG STBL_REVISION=
 RUN echo "${STBL_REVISION}" > stbl/REVISION
 

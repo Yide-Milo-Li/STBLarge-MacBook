@@ -40,6 +40,37 @@ neither memory. Same conditions as document 2; tokens/s:
   (prefill of a 30-token prompt from about 3 s to about 1 s), and it made one sample slower: lbw-en-98, a 4,594-token
   answer, went from 23.91 to 21.05 tok/s with 3.20 misses a token in place of 2.03. Not investigated.
 
+## On two DGX Spark
+
+The same comparison on a second pair of machines: two NVIDIA DGX Spark (GB10, 128 GB unified memory, a 4 TB PCIe 5.0
+drive each, ConnectX-7 RoCE at 200 Gb/s between them, kernel 7.0.0-1027-nvidia, driver 580.196.07, 4 KiB pages),
+DeepSeek-V4.1-Flash-1214 with the full checkpoint on each drive, this repository at 337aa3b.
+
+The split was built from `scripts/prompts_train.json`, not from the suite: the 96 prompts were sent to `stblarge serve`
+on one machine (`--ctx 32768`, at most 192 tokens each, greedy) with `STBL_USAGE_FILE` set, which recorded 3,478,252
+expert uses (15,309 of 15,360 experts used). `split.py --worker 4412 --head 4940` (the slot counts the engines reported):
+the worker's experts carry 41.2% of those uses, the head's cache can hold experts carrying 48.8%, and 9.98% fall on
+experts in neither. The worker had room for the first 4,383 of its list (4,707 slots), and the head's cache was warmed
+with 3,838 of its experts (`SUITE_WARM`, 1,100 slots left free).
+
+7 samples of the suite, `--tokens 1024`, `SUITE_CTX=262144`, `STBL_CACHE_RESERVE_GIB=8`, page cache dropped on both
+machines before each column, a fresh worker for every sample. Decode tokens/s:
+
+| Sample | One machine | Two, by id | Two, by usage, head cache warmed |
+|---|---|---|---|
+| c-hashtable | 29.03 | 38.97 | 41.27 |
+| py-lru | 25.13 | 34.31 | 36.49 |
+| en-story | 15.59 | 17.43 | 21.57 |
+| zh-essay | 17.04 | 19.64 | 21.09 |
+| chat | 18.91 | 22.61 | 25.24 |
+| bfcl-simple_python_0 | 24.47 | 29.83 | 29.34 |
+| bfcl-multiple_0 | 23.88 | 34.97 | 36.47 |
+| **Mean** | **22.01** | **28.25** | **30.21** |
+
+- Tokens identical to the one-machine run on all 7 samples in every column.
+- Two machines by id: +28% over one; by usage with the head warmed: +37% over one, +7% over by id. The largest gain from
+  the usage split is on the long English answer (en-story, 17.43 to 21.57); bfcl-simple_python_0 is 1.6% slower.
+
 ## By the id rule, for comparison
 
 Without a key list the worker takes, of each layer, the experts with `(e * 173) % experts < per_layer` (173 is coprime
