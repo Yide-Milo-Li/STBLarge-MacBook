@@ -38,7 +38,10 @@ BENCH_SRC := ../../../metal/bench/phase2_bench.mm
 JSON ?=
 quote = '$(subst ','"'"',$(1))'
 # Every build rule lists this file, so an edit to a flag or a recipe rebuilds what the rule makes.
-THIS_MAKEFILE := $(lastword $(MAKEFILE_LIST))
+# Every path here is relative to this directory, so make runs in it: the file is "Makefile" there
+# however make was given it. The last word of MAKEFILE_LIST would be the tail of a path with a
+# space in it, a prerequisite that does not exist.
+THIS_MAKEFILE := Makefile
 # The revision the reports name: HEAD, with "-dirty" when tracked files differ from it.
 REPO_REV := $(shell git rev-parse --verify HEAD 2>/dev/null || echo unknown)$(if $(shell git --no-optional-locks status --porcelain --untracked-files=no 2>/dev/null | head -n 1),-dirty)
 REV_NEEDED := $(if $(MAKECMDGOALS),$(filter-out clean,$(MAKECMDGOALS)),all)
@@ -50,16 +53,26 @@ HOST_STAMP := $(call BUILD_STAMP,,$(REF_CXXFLAGS))
 SAN_STAMP := $(call BUILD_STAMP,,$(SAN_CXXFLAGS))
 OBJCXX_STAMP := $(call BUILD_STAMP,,$(OBJCXX_FLAGS))
 REV_STAMP := $(call BUILD_STAMP,$(REPO_REV),$(REF_CXXFLAGS))
+# The benchmark also includes the test headers, so the directory it takes them from is a flag of its
+# build: another TEST_DIR rebuilds it even when that directory's headers are older than the program.
+BENCH_CXXFLAGS := $(REF_CXXFLAGS) -I"$(TEST_DIR)"
+BENCH_STAMP := $(call BUILD_STAMP,$(REPO_REV),$(BENCH_CXXFLAGS))
 # Read-only check made while this file is parsed: an existing product $(1) is rebuilt when its
 # stamp is not $(2), or when the dependency file written with it is gone.
 STAMP_FORCE_IF_STALE = $(if $(REV_NEEDED),$(if $(wildcard $(1)),$(shell [ -f $(call quote,$(1).d) ] && [ "$$(cat $(call quote,$(1).stamp) 2>/dev/null || true)" = $(call quote,$(2)) ] || echo force_rebuild)))
-WRITE_STAMP = @printf '%s\n' $(call quote,$(1)) > "$@.stamp.tmp" && mv -f "$@.stamp.tmp" "$@.stamp"
-# Lists the headers that the sources $(2) include under the flags $(1) in "$@.d", which the end
-# of this file reads back: a header that no rule names still rebuilds the program. One source per
-# compiler run, because a program here is compiled and linked by a single command. -MP gives
-# each header an empty rule and the printf does the same for the source, so a file that was
-# removed since the last build causes a rebuild instead of "No rule to make target".
-WRITE_DEPS = @for src in $(2); do $(CXX) $(1) -MM -MP -MT "$@" "$$src" && printf '%s:\n' "$$src" || exit 1; done > "$@.d.tmp" && mv -f "$@.d.tmp" "$@.d"
+# A build starts by removing the stamp of what it makes and ends by publishing the dependency file
+# and the stamp, after the compiler succeeded. A build that fails keeps the program of the last
+# build that succeeded, and leaves no stamp beside it: the next make rebuilds it whatever its
+# flags, instead of trusting a dependency file that was written for flags that never built.
+DROP_STAMP = @rm -f "$@.stamp" "$@.d.tmp"
+WRITE_STAMP = @mv -f "$@.d.tmp" "$@.d" && printf '%s\n' $(call quote,$(1)) > "$@.stamp.tmp" && mv -f "$@.stamp.tmp" "$@.stamp"
+# Lists the headers that the sources $(2) include under the flags $(1) in "$@.d.tmp", which
+# WRITE_STAMP publishes as "$@.d" and the end of this file reads back: a header that no rule names
+# still rebuilds the program. One source per compiler run, because a program here is compiled and
+# linked by a single command. -MP gives each header an empty rule and the printf does the same for
+# the source, so a file that was removed since the last build causes a rebuild instead of "No rule
+# to make target".
+WRITE_DEPS = @rm -f "$@.stamp" && for src in $(2); do $(CXX) $(1) -MM -MP -MT "$@" "$$src" && printf '%s:\n' "$$src" || exit 1; done > "$@.d.tmp"
 
 CKPT_CLEAN = $(shell printf '%s' $(call quote,$(CKPT)) | sed 's:/*$$::')
 F11_DIR ?= $(CKPT_CLEAN).f11
@@ -118,7 +131,8 @@ $(BUILD_DIR)/san/test_host: $(TEST_DIR)/test_host.cpp $(HOST_SRCS) $(METAL_HDRS)
 	$(call WRITE_STAMP,$(SAN_STAMP))
 
 $(BUILD_DIR)/dispatcher.o: dispatcher.mm dispatcher.h types.h validate.h $(STBL_DIR)/core/f11_format.h $(THIS_MAKEFILE) $(call STAMP_FORCE_IF_STALE,$(BUILD_DIR)/dispatcher.o,$(OBJCXX_STAMP)) | $(BUILD_DIR)
-	$(CXX) $(OBJCXX_FLAGS) -MMD -MP -MF "$@.d" -c dispatcher.mm -o "$@"
+	$(DROP_STAMP)
+	$(CXX) $(OBJCXX_FLAGS) -MMD -MP -MF "$@.d.tmp" -c dispatcher.mm -o "$@"
 	$(call WRITE_STAMP,$(OBJCXX_STAMP))
 
 $(BUILD_DIR)/test_metal: $(TEST_DIR)/test_metal.cpp $(SWEEP_HDRS) $(TEST_DIR)/real_sweep.h $(BUILD_DIR)/dispatcher.o validate.cpp reference.cpp $(QWEN4_METAL_DIR)/expert_single.cpp $(WEIGHTS_DIR)/store.cpp $(WEIGHTS_DIR)/catalog.cpp $(STBL_DIR)/safetensors.cpp $(METAL_HDRS) $(THIS_MAKEFILE) $(call STAMP_FORCE_IF_STALE,$(BUILD_DIR)/test_metal,$(REV_STAMP)) | $(BUILD_DIR)
@@ -164,13 +178,13 @@ $(BUILD_DIR)/stage_scan: $(TEST_DIR)/stage_scan.cpp $(HOST_SRCS) $(COMMON_HDRS) 
 	$(call WRITE_STAMP,$(REV_STAMP))
 
 # The benchmark is Objective-C++ by name only: all Metal use goes through dispatcher.o.
-$(BUILD_DIR)/phase2_bench: $(BENCH_SRC) $(BUILD_DIR)/dispatcher.o validate.cpp reference.cpp $(QWEN4_METAL_DIR)/expert_single.cpp $(WEIGHTS_DIR)/store.cpp $(WEIGHTS_DIR)/catalog.cpp $(STBL_DIR)/safetensors.cpp $(METAL_HDRS) $(THIS_MAKEFILE) $(call STAMP_FORCE_IF_STALE,$(BUILD_DIR)/phase2_bench,$(REV_STAMP)) | $(BUILD_DIR)
-	$(call WRITE_DEPS,$(REF_CXXFLAGS) -I"$(TEST_DIR)","$(BENCH_SRC)" validate.cpp reference.cpp "$(QWEN4_METAL_DIR)/expert_single.cpp" "$(WEIGHTS_DIR)/store.cpp" "$(WEIGHTS_DIR)/catalog.cpp" "$(STBL_DIR)/safetensors.cpp")
-	$(CXX) $(REF_CXXFLAGS) -I"$(TEST_DIR)" -DSTBL_REPO_REVISION='"$(REPO_REV)"' \
+$(BUILD_DIR)/phase2_bench: $(BENCH_SRC) $(BUILD_DIR)/dispatcher.o validate.cpp reference.cpp $(QWEN4_METAL_DIR)/expert_single.cpp $(WEIGHTS_DIR)/store.cpp $(WEIGHTS_DIR)/catalog.cpp $(STBL_DIR)/safetensors.cpp $(METAL_HDRS) $(THIS_MAKEFILE) $(call STAMP_FORCE_IF_STALE,$(BUILD_DIR)/phase2_bench,$(BENCH_STAMP)) | $(BUILD_DIR)
+	$(call WRITE_DEPS,$(BENCH_CXXFLAGS),"$(BENCH_SRC)" validate.cpp reference.cpp "$(QWEN4_METAL_DIR)/expert_single.cpp" "$(WEIGHTS_DIR)/store.cpp" "$(WEIGHTS_DIR)/catalog.cpp" "$(STBL_DIR)/safetensors.cpp")
+	$(CXX) $(BENCH_CXXFLAGS) -DSTBL_REPO_REVISION='"$(REPO_REV)"' \
 		"$(BENCH_SRC)" "$(BUILD_DIR)/dispatcher.o" validate.cpp reference.cpp \
 		"$(QWEN4_METAL_DIR)/expert_single.cpp" "$(WEIGHTS_DIR)/store.cpp" "$(WEIGHTS_DIR)/catalog.cpp" \
 		"$(STBL_DIR)/safetensors.cpp" -framework Foundation -framework Metal -o "$@"
-	$(call WRITE_STAMP,$(REV_STAMP))
+	$(call WRITE_STAMP,$(BENCH_STAMP))
 
 test-host: $(BUILD_DIR)/test_host
 	"$(BUILD_DIR)/test_host"
@@ -229,8 +243,10 @@ test-real: drop-real-report $(BUILD_DIR)/test_real $(COMPUTE_KERNELS) $(PHASE0_K
 # its own latest report.
 SMOKE_SEEDS ?= 1 2 42
 # Every seed's report goes before the first seed runs: a seed that fails stops the loop, and the
-# seeds after it would otherwise keep a report of an earlier run.
+# seeds after it would otherwise keep a report of an earlier run. An empty seed list is refused
+# first: both loops would run no seed, and the target would pass having run nothing.
 drop-smoke-reports:
+	@test -n $(call quote,$(strip $(SMOKE_SEEDS))) || { echo "SMOKE_SEEDS is empty: name at least one seed" >&2; exit 2; }
 	@for s in $(SMOKE_SEEDS); do rm -f "$(BUILD_DIR)/phase2-real-smoke-seed$$s.json" || exit 1; done
 
 test-real-smoke: drop-smoke-reports $(BUILD_DIR)/test_real $(COMPUTE_KERNELS) $(PHASE0_KERNELS) | $(BUILD_DIR)/runs
