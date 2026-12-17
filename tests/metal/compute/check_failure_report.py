@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Check the report a failed test_real run left behind.
 
 A run that stops early must still replace the report at --json with one that parses as strict
@@ -12,7 +11,6 @@ import json
 import re
 import sys
 from pathlib import Path
-
 
 # The schema test_real writes: kSchemaVersion in report.h.
 SCHEMA_VERSION = 3
@@ -88,9 +86,21 @@ def check_difference(diff, stage, element=None, expert=None):
 
 def check_fault(report, fault, seed, baseline):
     clean = fault == "none"
-    require(report["kind"] == "real_checkpoint_faults" and report["mode"] == "faults" and
-            report["fault"] == fault and report["seed"] == seed and report["group"] == "main" and
-            report["layer"] == 0, "wrong fault or target")
+    require(
+        re.fullmatch(r"[0-9a-f]{40}", report["expected_revision"])
+        and report["source_revision"] == report["expected_revision"]
+        and report["source_revision_evidence"] in ("snapshot_path", "shard_metadata"),
+        "unconfirmed checkpoint revision",
+    )
+    require(
+        report["kind"] == "real_checkpoint_faults"
+        and report["mode"] == "faults"
+        and report["fault"] == fault
+        and report["seed"] == seed
+        and report["group"] == "main"
+        and report["layer"] == 0,
+        "wrong fault or target",
+    )
     require(report["passed"] is clean and report["status"] == ("passed" if clean else "failed"),
             "unexpected fault verdict")
     error = report["error"]
@@ -106,7 +116,14 @@ def check_fault(report, fault, seed, baseline):
     else:
         require(error["stage"] == "comparison" and error["field"] == "candidate", "wrong failure stage")
     if not clean:
-        for key in ("repo_revision", "device", "kernel_sha256", "phase0_kernel_sha256", "expected_revision"):
+        for key in (
+            "repo_revision",
+            "device",
+            "kernel_sha256",
+            "phase0_kernel_sha256",
+            "expected_revision",
+            "source_revision_evidence",
+        ):
             require(report[key] == baseline[key], f"{key} differs from clean control")
 
     if fault in ("none", "output-bit", "altered-exception"):

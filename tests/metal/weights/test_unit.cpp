@@ -725,6 +725,45 @@ void test_store_fd_leaks_and_bounds() {
         CHECK(rep.out_of_scope_tensors.size() == 1 && rep.out_of_scope_tensors[0] == "model.language_model.embed_tokens.weight",
               "unit_oos", "out of scope mismatch");
     }
+    // Keep the two small shards and both stores fixed. Only the revision evidence changes.
+    {
+        auto spec = qwen4_moe_registry_spec();
+        spec.expected_revision = qwen4_moe_production_spec().expected_revision;
+        const std::string other(40, '1');
+        const std::string cache = ckpt + "/.cache";
+        const std::string notes = cache + "/huggingface/download";
+        mkdir(cache.c_str(), 0755);
+        mkdir((cache + "/huggingface").c_str(), 0755);
+        mkdir(notes.c_str(), 0755);
+        const auto note = [&](const std::string &shard, const std::string &revision, bool stale = false) {
+            const std::string text = revision + "\n" + std::string(64, 'a') + (stale ? "\n0\n" : "\n4102444800\n");
+            CHECK(write_file_bytes(notes + "/" + shard + ".metadata", text.data(), text.size()),
+                  "revision_note", "could not write fixture metadata");
+        };
+        std::unique_ptr<WeightStore> store;
+        Error err;
+        const auto open = [&]() { return WeightStore::open(ckpt, {f11d, resd}, spec, store, err); };
+        const auto refused = [&](const char *name) {
+            CHECK(!open() && !store && err.field == "source_revision" &&
+                      err.message.find(spec.expected_revision) != std::string::npos,
+                  name, "expected a revision error, got " + err.format());
+        };
+        refused("revision_missing");
+        note(sh0_name, spec.expected_revision);
+        refused("revision_incomplete");
+        note(sh1_name, spec.expected_revision);
+        CHECK(open() && store, "revision_matched", err.format());
+        note(sh1_name, other);
+        refused("revision_mixed");
+        note(sh0_name, other);
+        refused("revision_mismatch");
+        CHECK(err.message.find(other) != std::string::npos, "revision_actual", err.format());
+        note(sh0_name, spec.expected_revision);
+        note(sh1_name, spec.expected_revision, true);
+        refused("revision_stale");
+        note(sh1_name, "not-a-revision");
+        refused("revision_invalid");
+    }
     const int fds_final = count_open_fds();
     CHECK(fds_before == fds_final, "fd_leak_after_close", "fds leaked after store close");
 }

@@ -144,6 +144,38 @@ def check_no_cuda_or_metal_linkage(bins: list[Path]) -> None:
         assert "cuda" not in libs.lower() and "metal" not in libs.lower(), f"unexpected linkage in {b}:\n{r.stdout}"
 
 
+def check_production_revision(verify_bin: Path, root: Path) -> None:
+    # Reach the revision check with small shards and production config counts.
+    # The error must precede any attempt to open the absent converted stores.
+    ckpt = root / "revision"
+    fixture.build_fixture(ckpt)
+    config = ckpt / "config.json"
+    data = json.loads(config.read_text())
+    data["text_config"].update(num_hidden_layers=40, num_experts=256)
+    config.write_text(json.dumps(data))
+    snapshot = fixture.make_hf_snapshot(root / "revision-hub", ckpt)
+    fixture.make_local_dir_metadata(ckpt)
+    pin = fixture.load_qwen4_registry()["model"]["revision"]
+    for source, actual, evidence in (
+        (ckpt, "1" * 40, "shard_metadata"),
+        (snapshot, snapshot.name, "snapshot_path"),
+    ):
+        for mode in ("preflight", "metadata"):
+            result = subprocess.run(
+                [verify_bin, "--ckpt", source, "--mode", mode, "--json", "-"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            report = json.loads(result.stdout)
+            assert result.returncode == 2 and report["passed"] is False, result.stderr
+            assert report["error_field"] == "source_revision", report
+            assert report["expected_revision"] == pin
+            assert report["source_revision"] == actual != pin
+            assert report["source_revision_evidence"] == evidence
+
+
 def test_suite(build_dir: Path, suite: str) -> None:
     verify_bin = build_dir / "verify"
     test_unit_bin = build_dir / "test_unit"
@@ -172,6 +204,7 @@ def test_suite(build_dir: Path, suite: str) -> None:
         assert all(s["evidence"] == "missing_both_sha256" for s in meta["shard_identities"])
 
         if suite == "small":
+            check_production_revision(verify_bin, root)
             pf = subprocess.run(
                 [
                     str(verify_bin),

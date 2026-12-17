@@ -236,6 +236,26 @@ version 3, made at the revision in their `repo_revision`. The version 2
 reports they replaced are in the git history, and the smoke runs at
 `0449cf7` are version 2.
 
+### Checkpoint revision
+
+Production runs check the revision before opening either converted store.
+For a local download, every shard must have current Hugging Face download
+metadata with the same commit and a matching SHA-256 ETag. A cache snapshot
+can supply the commit through its resolved `snapshots/<commit>` path and
+each shard's identity through its blob link. Any shard notes present must
+agree with the snapshot. These checks use recorded identities and do not
+rehash the weight files. Both `make verify` and the standalone `verify`
+default to production. For unpinned fixtures use `SPEC=registry` with make
+or `--spec registry` with the executable.
+
+After a production catalog open is attempted, reports include the pin
+(`expected_revision`), the observed commit (`source_revision`) and its
+source (`source_revision_evidence`, either `shard_metadata` or
+`snapshot_path`). Unconfirmed values are `unknown`. A missing, conflicting
+or different revision fails the run with field `source_revision` and
+leaves `gate_closed` false in full mode. Earlier schema 3 compute reports
+that give only `expected_revision` require separate provenance evidence.
+
 ### Writing a report
 
 Every argument of `test_real` is an option followed by its value. An unknown

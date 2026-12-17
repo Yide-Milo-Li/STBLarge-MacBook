@@ -8,8 +8,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <filesystem>
-#include <fstream>
 #include <map>
 #include <memory>
 #include <set>
@@ -110,13 +108,20 @@ bool write_json_text(const std::string &json_path, const std::string &payload) {
     return ok;
 }
 
+std::string revision_fields(const CheckpointRevision &revision) {
+    return "  \"expected_revision\": " + json_escape(revision.expected) + ",\n" +
+           "  \"source_revision\": " + json_escape(revision.source) + ",\n" +
+           "  \"source_revision_evidence\": " + json_escape(revision.evidence) + ",\n";
+}
+
 void emit_error_json(const std::string &json_path,
                      const std::string &mode_str,
                      const std::string &msg,
                      const std::string &file,
-                     const std::string &field) {
+                     const std::string &field,
+                     const CheckpointRevision &revision = {}) {
     if (json_path.empty()) return;
-    std::string err_json = "{\n  \"mode\": " + json_escape(mode_str) +
+    std::string err_json = "{\n" + revision_fields(revision) + "  \"mode\": " + json_escape(mode_str) +
                            ",\n  \"passed\": false,\n  \"error\": " + json_escape(msg) +
                            ",\n  \"open_error\": " + json_escape(msg) +
                            ",\n  \"error_file\": " + json_escape(file) +
@@ -124,36 +129,7 @@ void emit_error_json(const std::string &json_path,
     (void)write_json_text(json_path, err_json);
 }
 
-bool is_revision(const std::string &s) {
-    return s.size() == 40 && s.find_first_not_of("0123456789abcdef") == std::string::npos;
-}
-
-// Report the available provenance, without treating a directory name as a verified pin.
-std::pair<std::string, std::string> source_revision(const WeightCatalog &cat) {
-    if (cat.source_shards.empty()) return {"unknown", "unknown"};
-    const std::filesystem::path dir(strip_trailing_slashes(cat.checkpoint_dir));
-    const std::string leaf = dir.filename().string();
-    if (dir.parent_path().filename() == "snapshots" && is_revision(leaf)) {
-        return {leaf, "snapshot_path"};
-    }
-    std::string revision;
-    for (const auto &sh : cat.source_shards) {
-        if (sh.current_sha256.empty()) return {"unknown", "unknown"};
-        std::ifstream meta(dir / ".cache/huggingface/download" / (sh.name + ".metadata"));
-        std::string commit, etag;
-        if (!std::getline(meta, commit) || !std::getline(meta, etag)) return {"unknown", "unknown"};
-        while (!commit.empty() && (commit.back() == '\r' || commit.back() == ' ')) commit.pop_back();
-        while (!etag.empty() && (etag.back() == '\r' || etag.back() == ' ')) etag.pop_back();
-        if (!is_revision(commit) || etag != sh.current_sha256 || (!revision.empty() && revision != commit)) {
-            return {"unknown", "unknown"};
-        }
-        revision = commit;
-    }
-    return {revision, "shard_metadata"};
-}
-
-std::string run_fields(const WeightCatalog &cat, const ExpectedSpec &spec, Clock::time_point start) {
-    const auto [revision, evidence] = source_revision(cat);
+std::string run_fields(const WeightCatalog &cat, Clock::time_point start) {
     const double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
     struct rusage usage{};
     const bool measured = getrusage(RUSAGE_SELF, &usage) == 0;
@@ -161,10 +137,7 @@ std::string run_fields(const WeightCatalog &cat, const ExpectedSpec &spec, Clock
 #if defined(__linux__)
     rss *= 1024;  // Linux reports KiB, macOS reports bytes.
 #endif
-    std::string j;
-    j += "  \"expected_revision\": " + json_escape(spec.expected_revision) + ",\n";
-    j += "  \"source_revision\": " + json_escape(revision) + ",\n";
-    j += "  \"source_revision_evidence\": " + json_escape(evidence) + ",\n";
+    std::string j = revision_fields(cat.revision);
     j += "  \"converter_revision\": " + json_escape(STBL_CONVERTER_REVISION) + ",\n";
     j += "  \"converter_revision_evidence\": \"local_build\",\n";
     j += "  \"elapsed_seconds\": " + std::to_string(elapsed) + ",\n";
@@ -191,8 +164,7 @@ std::string totals_json(const std::map<std::string, Totals> &groups) {
     return j + "}";
 }
 
-std::string report_to_json(const VerifyReport &r, const WeightCatalog &cat,
-                           const ExpectedSpec &spec, Clock::time_point start) {
+std::string report_to_json(const VerifyReport &r, const WeightCatalog &cat, Clock::time_point start) {
     std::map<std::string, Totals> experts, residents;
     const auto &es = cat.expert_store;
     for (const auto &ly : es.layers) {
@@ -209,7 +181,7 @@ std::string report_to_json(const VerifyReport &r, const WeightCatalog &cat,
         t.packed += entry.packed_bytes;
         t.exceptions += entry.esc_n;
     }
-    std::string j = "{\n" + run_fields(cat, spec, start);
+    std::string j = "{\n" + run_fields(cat, start);
     j += "  \"expert_tag\": " + json_escape(es.tag) + ",\n";
     j += "  \"resident_tag\": " + json_escape(cat.resident_store.tag) + ",\n";
     j += "  \"expert_blocks_by_group\": " + totals_json(experts) + ",\n";
@@ -289,21 +261,21 @@ std::string report_to_json(const VerifyReport &r, const WeightCatalog &cat,
 
 int run_preflight(const std::string &ckpt, const ExpectedSpec &spec, const SkipShapes &skip_shapes,
                   const std::string &json_path, Clock::time_point start) {
+    WeightCatalog cat;
     auto fail_preflight = [&](const std::string &file, const std::string &field, const std::string &msg) -> int {
         Error e{file, field, msg};
         const std::string formatted = e.format();
         fprintf(stderr, "preflight error: %s\n", formatted.c_str());
-        emit_error_json(json_path, "preflight", formatted, file, field);
+        emit_error_json(json_path, "preflight", formatted, file, field, cat.revision);
         return 2;
     };
 
-    WeightCatalog cat;
     Error err;
     StorePaths empty_paths;
     if (!open_catalog(ckpt, empty_paths, spec, cat, err)) {
         const std::string formatted = err.format();
         fprintf(stderr, "preflight error: %s\n", formatted.c_str());
-        emit_error_json(json_path, "preflight", formatted, err.file, err.field);
+        emit_error_json(json_path, "preflight", formatted, err.file, err.field, cat.revision);
         return 2;
     }
 
@@ -513,7 +485,7 @@ int run_preflight(const std::string &ckpt, const ExpectedSpec &spec, const SkipS
         if (sh.current_sha256.empty()) all_sha = false;
     }
 
-    std::string j = "{\n" + run_fields(cat, spec, start);
+    std::string j = "{\n" + run_fields(cat, start);
     j += "  \"selected_tensors\": " + selected + "],\n";
     j += "  \"resident_skips\": " + std::to_string(res_skips) + ",\n";
     j += "  \"mode\": \"preflight\",\n";
@@ -571,7 +543,8 @@ void usage() {
             "usage: verify --ckpt DIR [--f11 DIR | --no-f11] [--f11res DIR | --no-f11res]\n"
             "              [--mode metadata|sample|full|preflight] [--seed U64]\n"
             "              [--spec registry|production] [--allow-not-bf16-pass]\n"
-            "              [--disallow-skip-shapes] [--skip-shape ROWSxK (preflight)] [--json PATH|-]\n");
+            "              [--disallow-skip-shapes] [--skip-shape ROWSxK (preflight)] [--json PATH|-]\n"
+            "The default spec is production. Use --spec registry for unpinned fixtures.\n");
 }
 
 }  // namespace
@@ -588,7 +561,7 @@ int main(int argc, char **argv) {
     bool explicit_f11res = false;
     std::string mode_str = "metadata";
     uint64_t seed = 1;
-    std::string spec_str = "registry";
+    std::string spec_str = "production";
     bool allow_not_bf16_pass = false;
     bool disallow_skip_shapes = false;
     std::string json_path;
@@ -706,10 +679,11 @@ int main(int argc, char **argv) {
 
     std::unique_ptr<WeightStore> store;
     Error err;
-    if (!WeightStore::open(ckpt, paths, spec, store, err)) {
+    CheckpointRevision revision;
+    if (!WeightStore::open(ckpt, paths, spec, store, err, &revision)) {
         const std::string formatted = err.format();
         fprintf(stderr, "verify open failed: %s\n", formatted.c_str());
-        emit_error_json(json_path, mode_str, formatted, err.file, err.field);
+        emit_error_json(json_path, mode_str, formatted, err.file, err.field, revision);
         return 2;
     }
 
@@ -730,7 +704,7 @@ int main(int argc, char **argv) {
     }
 
     if (!json_path.empty()) {
-        const std::string j = report_to_json(report, store->catalog(), spec, start);
+        const std::string j = report_to_json(report, store->catalog(), start);
         if (json_path == "-") {
             fwrite(j.data(), 1, j.size(), stdout);
         } else {

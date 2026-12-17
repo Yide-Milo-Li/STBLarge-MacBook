@@ -140,11 +140,13 @@ public:
     WeightStore(const WeightStore &) = delete;
     WeightStore &operator=(const WeightStore &) = delete;
 
+    // A caller writing a report can retain the evidence even when the pin rejects the store.
     static bool open(const std::string &checkpoint_dir,
                      const StorePaths &paths,
                      const ExpectedSpec &spec,
                      std::unique_ptr<WeightStore> &out,
-                     Error &err);
+                     Error &err,
+                     CheckpointRevision *revision = nullptr);
 
     const WeightCatalog &catalog() const { return catalog_; }
     size_t file_count() const { return files_.size(); }

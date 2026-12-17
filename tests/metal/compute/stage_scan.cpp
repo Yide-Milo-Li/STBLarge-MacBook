@@ -118,7 +118,7 @@ int main(int argc, char **argv) {
     std::unique_ptr<WeightStore> store;
     Error werr;
     const ExpectedSpec spec = qwen4_moe_production_spec();
-    if (!WeightStore::open(ckpt, StorePaths{f11, f11res}, spec, store, werr) || !store) {
+    if (!WeightStore::open(ckpt, StorePaths{f11, f11res}, spec, store, werr, &header.checkpoint) || !store) {
         return fail_run("weight_store_open", werr.field, "WeightStore::open failed: " + werr.format(), 1);
     }
     const auto &es = store->catalog().expert_store;
@@ -248,7 +248,6 @@ int main(int argc, char **argv) {
     std::ostringstream js;
     js << header_json(header, passed);
     js << "  \"error\": null,\n";
-    js << "  \"expected_revision\": " << json_escape(spec.expected_revision) << ",\n";
     js << "  \"expert_tag\": " << json_escape(es.tag) << ",\n";
     js << "  \"slots\": " << slots << ",\n";
     js << "  \"logical_exception_bytes\": " << es.esc_total << ",\n";

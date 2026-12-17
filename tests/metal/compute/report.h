@@ -13,6 +13,8 @@
 #include <utility>
 #include <vector>
 
+#include "metal/weights/catalog.h"
+
 namespace stbl::metal::compute::report {
 
 constexpr int kSchemaVersion = 3;
@@ -131,6 +133,7 @@ struct RunHeader {
     uint64_t seed = 0;
     std::string repo_revision;
     std::string part;  // full checkpoint runs only
+    weights::CheckpointRevision checkpoint;
 };
 
 // The opening fields of a report, shared by a full report and a failure report. Ends after a
@@ -148,6 +151,11 @@ inline std::string header_json(const RunHeader &h, bool passed) {
     if (!h.part.empty()) js += "  \"part\": " + json_escape(h.part) + ",\n";
     js += "  \"seed\": " + std::to_string(h.seed) + ",\n";
     js += "  \"repo_revision\": " + json_escape(h.repo_revision) + ",\n";
+    if (!h.checkpoint.expected.empty()) {
+        js += "  \"expected_revision\": " + json_escape(h.checkpoint.expected) + ",\n";
+        js += "  \"source_revision\": " + json_escape(h.checkpoint.source) + ",\n";
+        js += "  \"source_revision_evidence\": " + json_escape(h.checkpoint.evidence) + ",\n";
+    }
     return js;
 }
 

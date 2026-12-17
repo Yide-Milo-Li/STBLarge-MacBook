@@ -78,7 +78,7 @@ struct ExpectedSpec {
     std::string model_type = "qwen4_moe";
     std::string expected_architecture;
     std::string expected_repo;
-    std::string expected_revision;
+    std::string expected_revision;  // Empty for unpinned registry and synthetic checkpoints.
     std::vector<ExpectedExpertGroupSpec> expert_groups;
     uint32_t expected_experts = 0;  // 0: match config.json num_experts if present, require >= 1
     std::vector<std::pair<int32_t, int32_t>> expected_block_shapes;
@@ -236,8 +236,15 @@ struct StorePaths {
     std::string resident_dir;  // empty to skip opening resident store
 };
 
+struct CheckpointRevision {
+    std::string expected;
+    std::string source = "unknown";
+    std::string evidence = "unknown";
+};
+
 struct WeightCatalog {
     std::string checkpoint_dir;
+    CheckpointRevision revision;
     std::string model_type;
     std::vector<std::string> architectures;
     uint32_t config_crc32c = 0;

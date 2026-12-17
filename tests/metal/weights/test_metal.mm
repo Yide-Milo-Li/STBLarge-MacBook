@@ -227,6 +227,7 @@ int main(int argc, char **argv) {
             auto spec = suite == "small" ? qwen4_moe_registry_spec() : qwen4_moe_production_spec();
             if (suite == "qwen-shapes") {
                 // Keep the production projection order and dimensions in the reduced checkpoint.
+                spec.expected_revision.clear();
                 for (auto &group : spec.expert_groups) group.expected_layers = 1;
                 spec.expected_experts = 2;
             }

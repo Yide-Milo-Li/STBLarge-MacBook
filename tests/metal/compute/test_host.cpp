@@ -1446,6 +1446,15 @@ void test_report_helpers() {
     CHECK(header_json(h, true).find("\"mode\"") == std::string::npos &&
               header_json(h, true).find("\"status\": \"passed\"") != std::string::npos,
           "header_no_mode", header_json(h, true));
+    h.mode = "full";
+    h.part = "all";
+    h.checkpoint = {"expected", "observed", "shard_metadata"};
+    const auto refused = failure_report_json(h, "weight_store_open", "source_revision", "revision mismatch");
+    CHECK(refused.find("\"expected_revision\": \"expected\"") != std::string::npos &&
+              refused.find("\"source_revision\": \"observed\"") != std::string::npos &&
+              refused.find("\"source_revision_evidence\": \"shard_metadata\"") != std::string::npos &&
+              refused.find("\"gate_closed\": false") != std::string::npos,
+          "header_rejected_revision", refused);
 }
 
 // ---- Phase 2.5: route selection, the combine, the sublayer's plan and its staging ----

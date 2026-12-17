@@ -160,7 +160,7 @@ int main(int argc, char **argv) {
     std::unique_ptr<WeightStore> store;
     Error werr;
     const ExpectedSpec spec = qwen4_moe_production_spec();
-    if (!WeightStore::open(ckpt, StorePaths{f11, f11res}, spec, store, werr) || !store) {
+    if (!WeightStore::open(ckpt, StorePaths{f11, f11res}, spec, store, werr, &header.checkpoint) || !store) {
         return fail_run("weight_store_open", werr.field, "WeightStore::open failed: " + werr.format(), 1);
     }
     const auto &es = store->catalog().expert_store;
@@ -401,7 +401,6 @@ int main(int argc, char **argv) {
     js << header_json(header, all_eligible);
     js << "  \"error\": null,\n";
     js << "  \"run\": " << run << ",\n";
-    js << "  \"expected_revision\": " << json_escape(spec.expected_revision) << ",\n";
     js << "  \"expert_tag\": " << json_escape(es.tag) << ",\n";
     js << "  \"kernel_sha256\": " << json_escape(settings.kernel_sha256) << ",\n";
     js << "  \"device\": {\"name\": " << json_escape(caps.name)

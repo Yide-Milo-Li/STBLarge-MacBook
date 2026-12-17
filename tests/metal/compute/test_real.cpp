@@ -311,12 +311,11 @@ bool parse_u64(const std::string &text, uint64_t &out) {
     return true;
 }
 
-// What ran where: the checkpoint revision, the kernels, the device and the compiler settings.
-void write_environment_json(std::ostringstream &js, const ExpectedSpec &spec, const WeightStore &store, const Dispatcher &disp) {
+// What ran where: the store tags, the kernels, the device and the compiler settings.
+void write_environment_json(std::ostringstream &js, const WeightStore &store, const Dispatcher &disp) {
     const auto &caps = disp.device_caps();
     const auto &settings = disp.compiler_settings();
     const auto &cat = store.catalog();
-    js << "  \"expected_revision\": " << json_escape(spec.expected_revision) << ",\n";
     js << "  \"expert_tag\": " << json_escape(cat.expert_store.tag) << ",\n";
     js << "  \"resident_tag\": " << json_escape(cat.resident_store.tag) << ",\n";
     js << "  \"kernel_sha256\": " << json_escape(settings.kernel_sha256) << ",\n";
@@ -469,7 +468,6 @@ struct ModeRun {
     const Dispatcher &disp;
     const WeightStore &store;
     const DeviceBuffer &global_exc;  // the whole exc.bin and f11::kSlack zero bytes
-    const ExpectedSpec &spec;
     uint64_t seed;
 };
 
@@ -768,7 +766,7 @@ int run_smoke(const ModeRun &run) {
     // sublayers that finished.
     const auto report_body = [&]() {
         std::ostringstream js;
-        write_environment_json(js, run.spec, run.store, run.disp);
+        write_environment_json(js, run.store, run.disp);
         js << "  \"coverage\": {\n";
         js << "    \"slots\": " << slots_done << ",\n";
         js << "    \"slots_planned\": " << slots.size() << ",\n";
@@ -1152,7 +1150,7 @@ int run_faults(const ModeRun &run, const std::string &name, fixtures::Fault faul
         body << "],\n";
     }
     std::ostringstream js;
-    write_environment_json(js, run.spec, run.store, run.disp);
+    write_environment_json(js, run.store, run.disp);
     js << body.str();
     const std::string error =
         passed            ? "null"
@@ -1177,7 +1175,7 @@ int run_full(const ModeRun &run) {
     const ProgressScope progress(run.progress, [&](bool) {
         if (part != "sublayers" && !ledger_closed) ledger.close(want, r.coverage, r.coverage_error);
         std::ostringstream js;
-        write_environment_json(js, run.spec, run.store, run.disp);
+        write_environment_json(js, run.store, run.disp);
         write_full_results(js, r, /*closed=*/false);
         return js.str();
     });
@@ -1254,7 +1252,7 @@ int run_full(const ModeRun &run) {
     // could not be written.
     const bool persisted = run.persist(passed, "null", [&](bool says_passed) {
         std::ostringstream js;
-        write_environment_json(js, run.spec, run.store, run.disp);
+        write_environment_json(js, run.store, run.disp);
         write_full_results(js, r, closed && says_passed);
         return js.str();
     });
@@ -1483,7 +1481,7 @@ int main(int argc, char **argv) {
     std::unique_ptr<WeightStore> store;
     Error werr;
     const ExpectedSpec spec = qwen4_moe_production_spec();
-    if (!WeightStore::open(ckpt, StorePaths{f11, f11res}, spec, store, werr) || !store) {
+    if (!WeightStore::open(ckpt, StorePaths{f11, f11res}, spec, store, werr, &header.checkpoint) || !store) {
         return fail_run("weight_store_open", werr.field, "WeightStore::open failed: " + werr.format(), 1);
     }
 
@@ -1527,14 +1525,14 @@ int main(int argc, char **argv) {
     }
 
     if (mode == "faults") {
-        return run_faults(ModeRun{header, json_path, runs_dir, report_name, fail_run, persist, progress, *disp, *store, global_exc_buf, spec, seed},
+        return run_faults(ModeRun{header, json_path, runs_dir, report_name, fail_run, persist, progress, *disp, *store, global_exc_buf, seed},
                           fault_name, fault);
     }
     if (mode == "full") {
-        return run_full(ModeRun{header, json_path, runs_dir, report_name, fail_run, persist, progress, *disp, *store, global_exc_buf, spec, seed});
+        return run_full(ModeRun{header, json_path, runs_dir, report_name, fail_run, persist, progress, *disp, *store, global_exc_buf, seed});
     }
     if (mode == "smoke") {
-        return run_smoke(ModeRun{header, json_path, runs_dir, report_name, fail_run, persist, progress, *disp, *store, global_exc_buf, spec, seed});
+        return run_smoke(ModeRun{header, json_path, runs_dir, report_name, fail_run, persist, progress, *disp, *store, global_exc_buf, seed});
     }
 
     struct TargetExpert {
@@ -1564,7 +1562,7 @@ int main(int argc, char **argv) {
     // finished: their comparisons and the differences they found.
     const ProgressScope sample_progress(progress, [&](bool) {
         std::ostringstream js;
-        write_environment_json(js, spec, *store, *disp);
+        write_environment_json(js, *store, *disp);
         js << "  \"standalone\": {\"slots\": " << experts_done << ", \"slots_planned\": 3, \"packed_bytes\": "
            << total_packed_bytes << ", \"exception_bytes\": " << total_exc_bytes << "},\n";
         js << "  \"sublayer_smoke\": null,\n";
@@ -1647,7 +1645,7 @@ int main(int argc, char **argv) {
     }
 
     std::ostringstream js;
-    write_environment_json(js, spec, *store, *disp);
+    write_environment_json(js, *store, *disp);
     // The union of the slots the run read. Up to schema 2 this section counted the three
     // standalone slots only.
     js << "  \"unique_coverage\": {\n";

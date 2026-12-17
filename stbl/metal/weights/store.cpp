@@ -135,12 +135,13 @@ bool WeightStore::open(const std::string &checkpoint_dir,
                      const StorePaths &paths,
                      const ExpectedSpec &spec,
                      std::unique_ptr<WeightStore> &out,
-                     Error &err) {
+                     Error &err,
+                     CheckpointRevision *revision) {
     out.reset();
     std::unique_ptr<WeightStore> store(new WeightStore());
-    if (!open_catalog(checkpoint_dir, paths, spec, store->catalog_, err)) {
-        return false;
-    }
+    const bool opened = open_catalog(checkpoint_dir, paths, spec, store->catalog_, err);
+    if (revision) *revision = store->catalog_.revision;
+    if (!opened) return false;
 
     store->shard_file_ids_.resize(store->catalog_.source_shards.size(), kInvalidFileId);
     for (size_t i = 0; i < store->catalog_.source_shards.size(); i++) {

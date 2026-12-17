@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <set>
 #include <string>
@@ -1710,6 +1712,54 @@ bool open_resident_store_catalog(const std::string &resident_dir,
     return true;
 }
 
+bool is_revision(const std::string &s) {
+    return s.size() == 40 && s.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
+// Resolve the pin once, before any derived store is opened. Local downloads must agree
+// across all shards. A cache snapshot can supply the commit without per-shard notes.
+bool check_source_revision(WeightCatalog &cat, Error &err) {
+    auto &revision = cat.revision;
+    const auto unconfirmed = [&](const std::string &reason) {
+        return revision.expected.empty() ||
+               set_err(err, "", "source_revision", "cannot confirm expected revision " + revision.expected + ": " + reason);
+    };
+    if (cat.source_shards.empty()) return unconfirmed("no source shards");
+    std::string resolved;
+    if (!canonicalize_dir(cat.checkpoint_dir, resolved, cat.checkpoint_dir, err)) return false;
+    const std::filesystem::path dir(resolved);
+    const std::string leaf = dir.filename().string();
+    const bool snapshot = dir.parent_path().filename() == "snapshots" && is_revision(leaf);
+    std::string observed = snapshot ? leaf : "";
+    for (const auto &sh : cat.source_shards) {
+        if (sh.current_sha256.empty()) return unconfirmed("missing or stale SHA-256 evidence for " + sh.name);
+        const auto path = dir / ".cache/huggingface/download" / (sh.name + ".metadata");
+        struct stat st{};
+        if (snapshot && stat(path.c_str(), &st) != 0 && errno == ENOENT) continue;
+        std::ifstream meta(path);
+        std::string commit, etag;
+        if (!std::getline(meta, commit) || !std::getline(meta, etag)) {
+            return unconfirmed("missing or incomplete metadata for " + sh.name);
+        }
+        while (!commit.empty() && (commit.back() == '\r' || commit.back() == ' ')) commit.pop_back();
+        while (!etag.empty() && (etag.back() == '\r' || etag.back() == ' ')) etag.pop_back();
+        if (!is_revision(commit) || etag != sh.current_sha256) {
+            return unconfirmed("invalid commit or ETag for " + sh.name);
+        }
+        if (!observed.empty() && observed != commit) {
+            return unconfirmed("conflicting revisions " + observed + " and " + commit + " at " + sh.name);
+        }
+        observed = commit;
+    }
+    revision.source = observed;
+    revision.evidence = snapshot ? "snapshot_path" : "shard_metadata";
+    if (!revision.expected.empty() && observed != revision.expected) {
+        return set_err(err, "", "source_revision",
+                       revision.evidence + " revision " + observed + " != expected " + revision.expected);
+    }
+    return true;
+}
+
 }  // namespace
 
 ExpectedSpec qwen4_moe_production_spec() {
@@ -1750,6 +1800,7 @@ ExpectedSpec qwen4_moe_production_spec() {
 
 ExpectedSpec qwen4_moe_registry_spec() {
     ExpectedSpec s = qwen4_moe_production_spec();
+    s.expected_revision.clear();
     s.expert_groups[0].expected_layers = 0;
     s.expert_groups[1].expected_layers = 0;
     s.expected_experts = 0;
@@ -1765,6 +1816,7 @@ bool open_catalog(const std::string &checkpoint_dir,
     err = Error{};
     out = WeightCatalog{};
     out.checkpoint_dir = checkpoint_dir;
+    out.revision.expected = spec.expected_revision;
 
     if (checkpoint_dir.empty()) {
         return set_err(err, "", "checkpoint_dir", "checkpoint directory is empty");
@@ -2009,6 +2061,8 @@ bool open_catalog(const std::string &checkpoint_dir,
             }
         }
     }
+
+    if (!check_source_revision(out, err)) return false;
 
     std::set<std::string> in_scope_tensors;
     if (!paths.expert_dir.empty()) {
