@@ -13,6 +13,8 @@ constexpr uint64_t kMaxSynthTokens = 1ull << 24;
 // The ids are allocated at once, 2 bytes each: at most 2 GiB of them.
 constexpr uint64_t kMaxSynthIds = 1ull << 30;
 constexpr double kMaxZipfS = 64.0;
+// The look-ahead scores are allocated at once, 4 bytes each: at most 1 GiB of them.
+constexpr uint64_t kMaxSynthScores = 1ull << 28;
 
 // splitmix64: small, and the same sequence on every platform.
 struct Rng {
@@ -55,6 +57,17 @@ bool make_synthetic_trace(const SynthOptions &o, RouteTrace &out, std::string &e
     }
     if (!(o.reuse >= 0.0 && o.reuse <= 1.0)) {
         error = "reuse must be within 0..1";
+        return false;
+    }
+    if (!(o.lookahead >= 0.0 && o.lookahead <= 1.0)) {
+        error = "lookahead must be within 0..1";
+        return false;
+    }
+    // At most 2^25 tokens, 2^10 layers and 2^16 experts: the product fits in 64 bits.
+    const uint64_t scores = (o.prefill_tokens + o.decode_tokens) * o.layers * o.experts;
+    if (o.lookahead > 0.0 && scores > kMaxSynthScores) {
+        error = std::to_string(scores) + " look-ahead scores (tokens * layers * experts) are more than " +
+                std::to_string(kMaxSynthScores);
         return false;
     }
 
@@ -120,8 +133,24 @@ bool make_synthetic_trace(const SynthOptions &o, RouteTrace &out, std::string &e
         }
     }
 
+    if (o.lookahead > 0.0) {
+        // A stream of its own, so the ids are those of the same options without look-ahead.
+        Rng noise{o.seed ^ 0x6c6f6f6b61686561ull};
+        out.lookahead1.assign(records * L * E, 0.0f);
+        for (uint64_t p = 0; p < records; ++p) {
+            // The last layer has no next one: its scores stay zero, as the format requires.
+            for (uint32_t l = 0; l + 1 < L; ++l) {
+                float *row = out.lookahead1.data() + (p * L + l) * E;
+                for (uint32_t e = 0; e < E; ++e) row[e] = static_cast<float>(noise.unit());
+                const uint16_t *next = out.ids.data() + (p * L + l + 1) * K;
+                for (uint32_t k = 0; k < K; ++k)
+                    if (noise.unit() < o.lookahead) row[next[k]] += 2.0f;
+            }
+        }
+    }
+
     RouteTraceHeader &h = out.header;
-    h.flags = kTraceSynthetic;
+    h.flags = kTraceSynthetic | (o.lookahead > 0.0 ? kTraceLookahead1 : 0u);
     h.layers = L;
     h.experts = E;
     h.top_k = K;
@@ -132,6 +161,10 @@ bool make_synthetic_trace(const SynthOptions &o, RouteTrace &out, std::string &e
     snprintf(buf, sizeof buf, "stbl synthetic generator v1; zipf_s %.17g; reuse %.17g; seed %llu", o.zipf_s, o.reuse,
              static_cast<unsigned long long>(o.seed));
     h.source = buf;
+    if (o.lookahead > 0.0) {
+        snprintf(buf, sizeof buf, "; lookahead %.17g", o.lookahead);
+        h.source += buf;
+    }
     h.bias.assign(static_cast<uint64_t>(L) * E, 0.0f);
     out.prefill_records = o.prefill_tokens;
     out.decode_records = o.decode_tokens;

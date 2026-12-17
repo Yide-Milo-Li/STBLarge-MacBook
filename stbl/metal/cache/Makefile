@@ -81,6 +81,11 @@ define RUN_TESTS
 	"$(1)/trace_tool" stats --trace "$(BUILD_DIR)/tmp/cli.trace" --json "$(BUILD_DIR)/tmp/cli-stats.json"
 	python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); assert r["trace"]["synthetic"] and r["accesses"] == 50 * 4 * 4, r' \
 		"$(BUILD_DIR)/tmp/cli-stats.json"
+	"$(1)/trace_tool" synth --out "$(BUILD_DIR)/tmp/cli-look.trace" --shape 4,32,4 --decode 50 --seed 3 --lookahead 0.6
+	"$(1)/trace_tool" stats --trace "$(BUILD_DIR)/tmp/cli-look.trace" --json "$(BUILD_DIR)/tmp/cli-look-stats.json"
+	python3 -c 'import json, sys; t = json.load(open(sys.argv[1]))["trace"]; assert t["synthetic"] and t["lookahead1"] and not t["lookahead2"], t' \
+		"$(BUILD_DIR)/tmp/cli-look-stats.json"
+	"$(1)/trace_tool" synth --out "$(BUILD_DIR)/tmp/cli-bad.trace" --lookahead 2 2>/dev/null; test $$? -eq 1
 	"$(1)/trace_tool" check --trace "$(BUILD_DIR)/tmp/missing.trace" 2>/dev/null; test $$? -eq 1
 	"$(1)/trace_tool" synth --out "$(BUILD_DIR)/tmp/bad.trace" --reuse 2 2>/dev/null; test $$? -eq 1
 	"$(1)/trace_tool" synth --out "$(BUILD_DIR)/tmp/bad.trace" --shape 1024,65535,65535 --decode 16777216 2>/dev/null; test $$? -eq 1

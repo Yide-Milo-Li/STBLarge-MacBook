@@ -65,6 +65,9 @@ SYNTH_SHAPE ?= 40,256,8
 SYNTH_TOKENS ?= 600
 SYNTH_ZIPF ?= 1.0
 SYNTH_REUSE ?= 0.5
+# Above 0: L + 1 look-ahead scores that rank about this share of the next route on top, for
+# PREFETCH=lookahead:N.
+SYNTH_LOOKAHEAD ?=
 
 REPLAY_SRCS := $(STREAM_SRCS) cache_sim.cpp route_trace.cpp \
 	$(QWEN4_METAL_DIR)/moe_replay.cpp \
@@ -121,7 +124,7 @@ synth-trace: | $(BUILD_DIR)
 	$(MAKE) --no-print-directory "$(BUILD_DIR)/trace_tool"
 	"$(BUILD_DIR)/trace_tool" synth --out $(call quote,$(SYNTH_TRACE)) --shape $(call quote,$(SYNTH_SHAPE)) \
 		--decode $(call quote,$(SYNTH_TOKENS)) --zipf $(call quote,$(SYNTH_ZIPF)) --reuse $(call quote,$(SYNTH_REUSE)) \
-		--seed $(call quote,$(SEED))
+		--seed $(call quote,$(SEED)) $(if $(SYNTH_LOOKAHEAD),--lookahead $(call quote,$(SYNTH_LOOKAHEAD)))
 
 # Replays TRACE through the expert cache; then checks the report on its own.
 replay: $(BUILD_DIR)/replay $(KERNELS)

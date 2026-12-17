@@ -28,6 +28,12 @@ struct SynthOptions {
     double zipf_s = 1.0;   // at least 0; 0 draws uniformly
     double reuse = 0.5;    // within 0..1
     uint64_t seed = 1;
+    // Above 0 the trace also carries L + 1 look-ahead scores, as a stand-in for a look-ahead
+    // router of that accuracy: on layer L's input every expert of layer L + 1 scores uniformly in
+    // [0, 1), and each expert of the position's true route of L + 1 scores 2 higher with this
+    // probability. So the top n of the scores hold about `lookahead` of the true route, for n of
+    // top_k or more, and other experts for the rest. Within 0..1. The ids do not depend on it.
+    double lookahead = 0.0;
 };
 
 bool make_synthetic_trace(const SynthOptions &options, RouteTrace &out, std::string &error);

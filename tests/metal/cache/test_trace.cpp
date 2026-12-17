@@ -727,6 +727,65 @@ void test_synthetic() {
     bad.prefill_tokens = 0;
     bad.decode_tokens = 0;
     CHECK_REFUSED(make_synthetic_trace(bad, c, error), error, "not both zero");
+    bad = s;
+    bad.lookahead = 1.25;
+    CHECK_REFUSED(make_synthetic_trace(bad, c, error), error, "lookahead");
+    bad.lookahead = -0.5;
+    CHECK_REFUSED(make_synthetic_trace(bad, c, error), error, "lookahead");
+    bad.lookahead = NAN;
+    CHECK_REFUSED(make_synthetic_trace(bad, c, error), error, "lookahead");
+
+    // Look-ahead scores: the ids are those of the same options without them, the last layer's
+    // scores are zero, and the top top_k of a layer's scores hold the given share of the next
+    // layer's true route.
+    s = SynthOptions{};
+    s.layers = 4;
+    s.experts = 32;
+    s.top_k = 4;
+    s.prefill_tokens = 5;
+    s.decode_tokens = 300;
+    s.seed = 42;
+    const auto share = [&](double lookahead, RouteTrace &t) {
+        SynthOptions with = s;
+        with.lookahead = lookahead;
+        std::string err;
+        if (!make_synthetic_trace(with, t, err)) return -1.0;
+        uint64_t found = 0, of = 0;
+        for (uint64_t r = 0; r < t.records(); ++r)
+            for (uint32_t l = 0; l + 1 < s.layers; ++l) {
+                const std::vector<uint32_t> guess = lookahead_top(t, r, l, 1, s.top_k);
+                for (uint32_t k = 0; k < s.top_k; ++k, ++of)
+                    found += std::find(guess.begin(), guess.end(), t.route(r, l + 1)[k]) != guess.end();
+            }
+        return static_cast<double>(found) / static_cast<double>(of);
+    };
+    RouteTrace look, sure;
+    const double three_quarters = share(0.75, look);
+    CHECK(three_quarters > 0.72 && three_quarters < 0.81);  // 0.75, and a few unboosted experts that score high
+    CHECK(look.ids == a.ids && look.header.synthetic() && look.header.has_lookahead(1) && !look.header.has_lookahead(2));
+    CHECK(look.lookahead1.size() == look.records() * s.layers * s.experts && look.lookahead2.empty());
+    CHECK(look.header.source.find("lookahead 0.75") != std::string::npos && a.header.source.find("lookahead") == std::string::npos);
+    bool last_zero = true;
+    for (uint64_t r = 0; r < look.records(); ++r)
+        for (uint32_t e = 0; e < s.experts; ++e) last_zero = last_zero && look.lookahead(r, s.layers - 1, 1)[e] == 0.0f;
+    CHECK(last_zero);
+    CHECK(share(1.0, sure) == 1.0);
+    RouteTrace again;
+    CHECK(share(0.75, again) == three_quarters && same_trace(look, again));
+    const std::string lp = tmp_path("synth-look.trace");
+    CHECK(write_route_trace(lp, look, error) && read_route_trace(lp, back, error) && same_trace(look, back));
+    // More scores than the generator allocates: refused before any allocation.
+    bad = s;
+    bad.experts = 65535;
+    bad.layers = 1024;
+    bad.decode_tokens = 8;
+    bad.lookahead = 0.5;
+    CHECK(in_child([&] {
+              RouteTrace big;
+              std::string why;
+              return !make_synthetic_trace(bad, big, why) && why.find("look-ahead scores (tokens * layers * experts) are more than 268435456") != std::string::npos ? 0 : 2;
+          }) == 0);
+
     // More ids than the generator allocates (here 2^51): refused before any allocation. In a child
     // process, so a regression that tries the allocation fails a check instead of stopping the test.
     bad = s;
