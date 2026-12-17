@@ -110,6 +110,10 @@ void refusals(Frame &frame, const Dispatcher &other, Trial &trial) {
         bad = good;
         bad.weights[3] = f32_from_bits(0x7fc00000u);
         refuse("nonfinite_weight", bad, "weights");
+        // A later weighted-sum check would also reject NaN. Require rejection before slot lookup.
+        bad.slot_count = 0;
+        require(!plan_moe_sublayer(bad, plan, err) && err.field == "weights",
+                "late rejection of nonfinite_weight");
         bad = good;
         --bad.scratch_slice.length_bytes;
         refuse("short_scratch", bad, "scratch");
@@ -117,6 +121,10 @@ void refusals(Frame &frame, const Dispatcher &other, Trial &trial) {
         bad.output = good.scratch;
         bad.output_slice = good.scratch->slice(good.scratch_slice.offset_bytes, kVectorBytes);
         refuse("overlap", bad, "overlap");
+        // Make sure the outer range check runs before route planning or combine validation.
+        bad.weights[3] = f32_from_bits(0x7fc00000u);
+        require(!plan_moe_sublayer(bad, plan, err) && err.field == "overlap",
+                "late rejection of overlap");
         bad = good;
         bad.scratch = &p.source.pool.residents;
         bad.scratch_slice = bad.scratch->slice(0, good.scratch_slice.length_bytes);
