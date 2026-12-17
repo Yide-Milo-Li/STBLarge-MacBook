@@ -4932,7 +4932,11 @@ def check_queue(ckpt):
         import socketserver
         d = tempfile.mkdtemp(prefix="stbl-q-", dir="/tmp")
         path = os.path.join(d, "s")
-        srv = socketserver.UnixStreamServer(path, socketserver.BaseRequestHandler)
+        # Keep the negative control small even when Python defaults to SOMAXCONN.
+        class SmallQueueServer(socketserver.UnixStreamServer):
+            request_queue_size = 5
+
+        srv = SmallQueueServer(path, socketserver.BaseRequestHandler)
         if backlog:
             serve.listen_queue(srv)
         refused, socks = 0, []
@@ -4954,7 +4958,7 @@ def check_queue(ckpt):
         return refused
     r = connects(True)
     say("queue.listen_backlog", r == 0, f"{r} of 64 refused with serve's listen queue")
-    caught("queue.listen_default", connects(False) > 0, "socketserver's queue of 5 refuses some of 64")
+    caught("queue.listen_default", connects(False) > 0, "the control queue of 5 refuses some of 64")
 
 
 # ---- streams: start at once when they wait; every way a stream ends is its last event or an error in it (never cut short)
