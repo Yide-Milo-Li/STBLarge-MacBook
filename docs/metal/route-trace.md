@@ -93,8 +93,10 @@ cache:
   holds.
 - A histogram of reuse distances. An access's reuse distance is the number of
   distinct (layer, expert) keys accessed since the same key was last accessed.
-  A demand-only LRU cache of C slots hits exactly the accesses whose distance is
-  below C.
+  A demand-only LRU cache of C slots hits every access whose distance is below
+  C. With top-1 routes it hits only those. With top-k above 1 it can hit more:
+  a layer looks all of its routes up before it reads a miss, so a later rank's
+  distance also counts the same layer's earlier ranks, which cannot evict it.
 
 The JSON names no local path.
 
