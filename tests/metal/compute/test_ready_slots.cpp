@@ -217,6 +217,15 @@ void concurrent(Frame &a, Frame &b, const Dispatcher &other, Trial &trial) {
 
     p.verify_bytes();
     require(!p.reload(0, true) && !p.pin(a.expected) && !p.pins, "published a partially bound slot");
+    {
+        // The old descriptor still names both blocks and the first one is bound again. A caller
+        // that skipped the pin must not get the block whose replacement failed.
+        CommandBatch stale;
+        MoeSublayerPlan plan;
+        checked(disp.begin_batch(stale, err), err);
+        require(!encode_moe_sublayer(disp, stale, a.req, plan, err) && err.field == "f11_binding",
+                "a failed replacement left its old block usable: " + err.format());
+    }
     trial.passed("partial_binding");
     require(!p.pins && p.reload(0) && p.keys[0].generation == a.expected[0].generation + 1, "slot reuse failed");
     require(!p.pin(a.expected) && !p.pins, "accepted stale generation after reload");
@@ -307,11 +316,14 @@ int main(int argc, char **argv) {
     std::vector<Trial> trials;
     const auto finish = [&](int status, const std::string &stage, const std::string &field, const std::string &reason) {
         header.finished_utc = utc_now_iso();
-        std::string message = redact.apply(reason);
+        const std::string detail = redact.apply(reason);
+        std::string message = detail;
         if (message.empty() || message.find_first_of("/\\") != std::string::npos ||
             !json_strict::detail::valid_utf8(message))
             message = stage + " failed";
-        if (status) fprintf(stderr, "FAIL [%s] %s\n", stage.c_str(), message.c_str());
+        // A slash may be the rest of a path, so the report drops any reason that has one. That
+        // takes every plan fault naming "gate/up" with it. The terminal still gets the reason.
+        if (status) fprintf(stderr, "FAIL [%s] %s\n", stage.c_str(), detail.empty() ? message.c_str() : detail.c_str());
         const auto render = [&](bool passed, const std::string &error, const std::string &write) {
             std::ostringstream js;
             js << header_json(header, passed) << "  \"error\":" << error << ",\n  \"report_write\":" << write
