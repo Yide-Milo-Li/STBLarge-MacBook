@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -160,12 +161,20 @@ struct ResolvedRouted {
     F11GemvVariant gate_up_variant;
     F11GemvVariant down_variant;
     struct Rank {
-        uint32_t expert_id = 0;
+        uint32_t expert_id = 0;  // of the gate/up projection's view
         uint32_t physical_slot = 0;
+        uint32_t down_expert_id = 0;  // of the down projection's view
+        uint32_t down_physical_slot = 0;
         WeightLayout gate_up_layout = WeightLayout::kBf16RowMajor;
         WeightLayout down_layout = WeightLayout::kBf16RowMajor;
         ExceptionBindingMode gate_up_mode = ExceptionBindingMode::kNone;
         ExceptionBindingMode down_mode = ExceptionBindingMode::kNone;
+        BufferId gate_up_buffer = kInvalidBufferId;  // the weights' buffers
+        BufferId down_buffer = kInvalidBufferId;
+        // The route as the plan encodes it: the ID the routed request carries and the FP32 weight
+        // the weighted sum takes, bit for bit.
+        uint32_t routed_id = 0;
+        uint32_t weight_bits = 0;
     } rank[kMaxRoutedExperts];
 };
 
@@ -180,10 +189,16 @@ ResolvedRouted resolved_routed(const MoeSublayerPlan &plan, uint32_t top_k) {
         const ProjectionView &dn = plan.routed.down[t];
         r.rank[t].expert_id = gu.expert_id;
         r.rank[t].physical_slot = gu.physical_slot;
+        r.rank[t].down_expert_id = dn.expert_id;
+        r.rank[t].down_physical_slot = dn.physical_slot;
         r.rank[t].gate_up_layout = gu.layout;
         r.rank[t].down_layout = dn.layout;
         r.rank[t].gate_up_mode = gu.exception_mode;
         r.rank[t].down_mode = dn.exception_mode;
+        r.rank[t].gate_up_buffer = gu.weights.buffer_id;
+        r.rank[t].down_buffer = dn.weights.buffer_id;
+        r.rank[t].routed_id = plan.routed_request.expert_ids[t];
+        r.rank[t].weight_bits = f32_bits(plan.routed.sum.weights[t]);
     }
     return r;
 }
@@ -193,8 +208,11 @@ bool same_resolved(const ResolvedRouted &a, const ResolvedRouted &b) {
                 same_variant(a.down_variant, b.down_variant);
     for (uint32_t t = 0; same && t < a.top_k; ++t) {
         const ResolvedRouted::Rank &x = a.rank[t], &y = b.rank[t];
-        same = x.expert_id == y.expert_id && x.physical_slot == y.physical_slot && x.gate_up_layout == y.gate_up_layout &&
-               x.down_layout == y.down_layout && x.gate_up_mode == y.gate_up_mode && x.down_mode == y.down_mode;
+        same = x.expert_id == y.expert_id && x.physical_slot == y.physical_slot && x.down_expert_id == y.down_expert_id &&
+               x.down_physical_slot == y.down_physical_slot && x.gate_up_layout == y.gate_up_layout &&
+               x.down_layout == y.down_layout && x.gate_up_mode == y.gate_up_mode && x.down_mode == y.down_mode &&
+               x.gate_up_buffer == y.gate_up_buffer && x.down_buffer == y.down_buffer && x.routed_id == y.routed_id &&
+               x.weight_bits == y.weight_bits;
     }
     return same;
 }
@@ -385,6 +403,39 @@ SublayerRun run_sublayer(const Dispatcher &disp,
     CommandBatch shared_batch;
     MoeSublayerPlan shared_plan;
     const bool shared_first = spec.shared_first && (spec.parts & kMoePartShared) != 0;
+    // The shared submission alone first, on a scratch of its own: there it is the only writer,
+    // so what it leaves outside its own regions is its own. In the run below the router shares
+    // the scratch with it and would write the logits over a shared stage that wrote them early.
+    std::vector<uint8_t> shared_alone;
+    if (shared_first) {
+        DeviceBuffer alone_buf;
+        if (!disp.alloc_shared(total + 2 * kGuardBytes, alone_buf, err)) {
+            check(false, "shared submission alone: " + err.format());
+            return out;
+        }
+        memset(alone_buf.contents(), kCanary, total + 2 * kGuardBytes);
+        MoeSublayerRequest alone = req;
+        alone.parts = kMoePartShared;
+        alone.output = nullptr;
+        alone.output_slice = BufferSlice{};
+        alone.scratch = &alone_buf;
+        alone.scratch_slice = alone_buf.slice(kGuardBytes, total);
+        CommandBatch alone_batch;
+        MoeSublayerPlan alone_plan;
+        GemvTiming alone_timing;
+        if (!disp.begin_batch(alone_batch, err) || !encode_moe_sublayer(disp, alone_batch, alone, alone_plan, err) ||
+            !disp.commit(alone_batch, err) || !disp.wait(alone_batch, alone_timing, err)) {
+            check(false, "shared submission alone: " + err.format());
+            return out;
+        }
+        ++g_submissions;
+        const uint8_t *alone_scratch = bytes_of(alone_buf) + kGuardBytes;
+        check(all_canary(bytes_of(alone_buf), kGuardBytes) && all_canary(alone_scratch + total, kGuardBytes),
+              "the shared submission alone wrote outside its scratch slice");
+        const std::string touched = first_touched_region(alone_scratch, regions, kByShared);
+        check(touched.empty(), "the shared submission alone wrote region " + touched + ", which only other parts write");
+        shared_alone.assign(alone_scratch, alone_scratch + total);
+    }
     if (shared_first) {
         MoeSublayerRequest sreq = req;
         sreq.parts = kMoePartShared;
@@ -505,11 +556,26 @@ SublayerRun run_sublayer(const Dispatcher &disp,
     out.sublayer_dispatches = batch.dispatches();
     check(batch.dispatches() == plan.dispatches && out.sublayer_timing.dispatches == plan.dispatches,
           "dispatch count differs from the plan");
+    // And from a count derived here from the parts alone, so a dispatch the planner and the
+    // encoder both added, or both left out, shows: four for the shared expert, two a route and
+    // two more for the routed experts, one for the combine. A full request is 23.
+    const uint32_t k = shape.routed.top_k;
+    const uint32_t want_dispatches = ((req.parts & kMoePartShared) != 0 ? 4u : 0u) +
+                                     ((req.parts & kMoePartRouted) != 0 ? 2u * k + 2u : 0u) +
+                                     ((req.parts & (kMoePartCombine | kMoePartGated)) != 0 ? 1u : 0u);
+    check(batch.dispatches() == want_dispatches && out.sublayer_timing.dispatches == want_dispatches,
+          "the sublayer ran " + std::to_string(batch.dispatches()) + " dispatches, its parts take " +
+              std::to_string(want_dispatches));
     // Regions of a part the run leaves out stay as they were, and so does the output without
     // the combine.
     settled("after the sublayer's submission", kByRouter | writers_of_parts(spec.parts), do_combine);
     const std::string changed = first_changed_region(scratch, kept, regions, early);
     check(changed.empty(), "the last submission rewrote region " + changed + ", which an earlier one had written");
+    if (shared_first) {
+        // The same inputs and weights: the shared regions are those of the submission alone.
+        const std::string apart = first_changed_region(scratch, shared_alone, regions, kByShared);
+        check(apart.empty(), "the shared expert's region " + apart + " differs from what its submission alone left");
+    }
     out.scratch.assign(scratch, scratch + total);
     out.out.resize(static_cast<size_t>(shape.routed.hidden));
     memcpy(out.out.data(), bytes_of(out_buf) + kGuardBytes, out_bytes);
@@ -596,6 +662,194 @@ SublayerRun reference_image(const SublayerRun &like, const fixtures::SublayerRef
     return img;
 }
 
+// Every dispatch of a sublayer on its own, each in a submission of its own, against the bytes the
+// whole sublayer left in `full`. A dispatch starts from those bytes with its own output slices
+// set to the canary, so it reads what it read in the whole run, and it must leave every byte of
+// the scratch and the output as `full` has it: its outputs again, and nothing else written. In
+// one submission a later dispatch can write over a byte an earlier one wrote outside its own
+// slices, so only a dispatch on its own shows such a write. Only Dispatcher's encode_* calls are
+// used, as the encoders make them, so this runs on a device as on the mock.
+void expect_dispatch_writes(const Dispatcher &disp,
+                            const std::string &tag,
+                            const MoeSublayerShape &shape,
+                            const DeviceLayer &layer,
+                            const RunSpec &spec,
+                            const std::vector<uint16_t> &x,
+                            const SublayerRun &full) {
+    if (!full.ok || !missing_trace_region(full.layout).empty() || spec.parts != kMoePartsAll || !spec.slots) {
+        fail(tag.c_str(), "no sound, fully traced run of every part to take the dispatches from");
+        return;
+    }
+    ComputeError err;
+    const uint64_t total = full.layout.total_bytes;
+    const uint64_t out_bytes = static_cast<uint64_t>(shape.routed.hidden) * 2ull;
+    DeviceBuffer x_buf, scratch_buf, out_buf;
+    if (!disp.alloc_shared(x.size() * 2ull, x_buf, err) || !disp.alloc_shared(total + 2 * kGuardBytes, scratch_buf, err) ||
+        !disp.alloc_shared(out_bytes + 2 * kGuardBytes, out_buf, err)) {
+        fail(tag.c_str(), err.format());
+        return;
+    }
+    memcpy(x_buf.contents(), x.data(), x.size() * 2ull);
+    MoeSublayerRequest req;
+    req.shape = shape;
+    req.slots = spec.slots->data();
+    req.slot_count = spec.slots->size();
+    req.gate_up_variant = spec.gate_up_variant;
+    req.down_variant = spec.down_variant;
+    req.shared = &layer.shared;
+    req.input = &x_buf;
+    req.input_slice = x_buf.slice(0, out_bytes);
+    req.scratch = &scratch_buf;
+    req.scratch_slice = scratch_buf.slice(kGuardBytes, total);
+    req.output = &out_buf;
+    req.output_slice = out_buf.slice(kGuardBytes, out_bytes);
+    req.trace_flags = spec.trace_flags;
+    MoeSublayerPlan plan;
+    if (!set_routes(req, full.routes, err) || !plan_moe_sublayer(req, plan, err)) {
+        fail(tag.c_str(), "planning the run's routes: " + err.format());
+        return;
+    }
+    // What every dispatch must leave: the whole run's bytes, between canary guards.
+    std::vector<uint8_t> want_scratch(static_cast<size_t>(total + 2 * kGuardBytes), kCanary);
+    std::vector<uint8_t> want_out(static_cast<size_t>(out_bytes + 2 * kGuardBytes), kCanary);
+    memcpy(want_scratch.data() + kGuardBytes, full.scratch.data(), total);
+    memcpy(want_out.data() + kGuardBytes, full.out.data(), out_bytes);
+
+    const bool f32 = (spec.trace_flags & kMoeTraceF32) != 0;
+    const DeviceBuffer *f32_out = f32 ? &scratch_buf : nullptr;
+    struct Dispatch {
+        std::string name;
+        std::vector<BufferSlice> writes;  // in the scratch or the output buffer
+        std::function<bool(CommandBatch &, ComputeError &)> encode;
+    };
+    std::vector<Dispatch> dispatches;
+    const auto projection_writes = [](const ProjectionView &v) {
+        std::vector<BufferSlice> w;
+        if ((v.output_flags & kOutputBf16) != 0) w.push_back(v.output_bf16);
+        if ((v.output_flags & kOutputF32) != 0) w.push_back(v.output_f32);
+        return w;
+    };
+    const auto swiglu_writes = [](const SwiGluView &v) {
+        std::vector<BufferSlice> w;
+        if ((v.output_flags & kOutputBf16) != 0) w.push_back(v.mid_bf16);
+        if ((v.output_flags & kOutputF32) != 0) w.push_back(v.mid_f32);
+        if ((v.output_flags & kOutputAuxF32) != 0) w.push_back(v.silu_f32);
+        return w;
+    };
+    const RoutedExpertsPlan &rp = plan.routed;
+    const uint32_t top_k = shape.routed.top_k;
+    for (uint32_t t = 0; t < top_k; ++t) {
+        const ReadyExpertSlot *slot = &(*spec.slots)[rp.slot_index[t]];
+        dispatches.push_back({"routed gate_up rank " + std::to_string(t), projection_writes(rp.gate_up[t]),
+                              [&, t, slot](CommandBatch &b, ComputeError &e) {
+                                  return disp.encode_gemv(b, rp.gate_up[t],
+                                                          {slot->gate_up.weights, slot->gate_up.exceptions, &x_buf,
+                                                           &scratch_buf, f32_out},
+                                                          spec.gate_up_variant, e);
+                              }});
+    }
+    dispatches.push_back({"routed SwiGLU", swiglu_writes(rp.swiglu), [&](CommandBatch &b, ComputeError &e) {
+                              return disp.encode_swiglu(b, rp.swiglu, {&scratch_buf, &scratch_buf, f32_out, f32_out}, e);
+                          }});
+    for (uint32_t t = 0; t < top_k; ++t) {
+        const ReadyExpertSlot *slot = &(*spec.slots)[rp.slot_index[t]];
+        dispatches.push_back({"routed down rank " + std::to_string(t), projection_writes(rp.down[t]),
+                              [&, t, slot](CommandBatch &b, ComputeError &e) {
+                                  return disp.encode_gemv(b, rp.down[t],
+                                                          {slot->down.weights, slot->down.exceptions, &scratch_buf,
+                                                           &scratch_buf, f32_out},
+                                                          spec.down_variant, e);
+                              }});
+    }
+    {
+        std::vector<BufferSlice> w;
+        if ((rp.sum.output_flags & kOutputBf16) != 0) w.push_back(rp.sum.sum_bf16);
+        if ((rp.sum.output_flags & kOutputF32) != 0) w.push_back(rp.sum.sum_f32);
+        if ((rp.sum.output_flags & kOutputTerms) != 0) w.push_back(rp.sum.terms_bf16);
+        const bool terms = (rp.sum.output_flags & kOutputTerms) != 0;
+        dispatches.push_back({"routed weighted sum", w, [&, terms](CommandBatch &b, ComputeError &e) {
+                                  return disp.encode_weighted_sum(
+                                      b, rp.sum, {&scratch_buf, &scratch_buf, f32_out, terms ? &scratch_buf : nullptr}, e);
+                              }});
+    }
+    const SharedExpertPlan &sp = plan.shared;
+    dispatches.push_back({"shared gate_up", projection_writes(sp.gate_up), [&](CommandBatch &b, ComputeError &e) {
+                              return disp.encode_gemv(b, sp.gate_up,
+                                                      {layer.shared.gate_up.weights, nullptr, &x_buf, &scratch_buf, f32_out},
+                                                      kF11ControlVariant, e);
+                          }});
+    dispatches.push_back({"shared SwiGLU", swiglu_writes(sp.swiglu), [&](CommandBatch &b, ComputeError &e) {
+                              return disp.encode_swiglu(b, sp.swiglu, {&scratch_buf, &scratch_buf, f32_out, f32_out}, e);
+                          }});
+    dispatches.push_back({"shared down", projection_writes(sp.down), [&](CommandBatch &b, ComputeError &e) {
+                              return disp.encode_gemv(b, sp.down,
+                                                      {layer.shared.down.weights, nullptr, &scratch_buf, &scratch_buf, f32_out},
+                                                      kF11ControlVariant, e);
+                          }});
+    dispatches.push_back({"shared gate row", projection_writes(sp.gate_row), [&](CommandBatch &b, ComputeError &e) {
+                              return disp.encode_gemv(b, sp.gate_row,
+                                                      {layer.shared.gate_row.weights, nullptr, &x_buf, &scratch_buf, f32_out},
+                                                      kF11ControlVariant, e);
+                          }});
+    {
+        const CombineView &cv = plan.combine;
+        std::vector<BufferSlice> w;
+        if ((cv.output_flags & kOutputBf16) != 0) w.push_back(cv.out_bf16);
+        if ((cv.output_flags & kOutputGated) != 0) w.push_back(cv.gated_bf16);
+        if ((cv.output_flags & kOutputAuxF32) != 0) w.push_back(cv.sig_f32);
+        dispatches.push_back({"combine", w, [&](CommandBatch &b, ComputeError &e) {
+                                  const CombineView &cv = plan.combine;
+                                  CombineBuffers bufs;
+                                  bufs.gate_bf16 = &scratch_buf;
+                                  bufs.shared_bf16 = &scratch_buf;
+                                  bufs.routed_bf16 = (cv.output_flags & kOutputBf16) != 0 ? &scratch_buf : nullptr;
+                                  bufs.out_bf16 = (cv.output_flags & kOutputBf16) != 0 ? &out_buf : nullptr;
+                                  bufs.gated_bf16 = (cv.output_flags & kOutputGated) != 0 ? &scratch_buf : nullptr;
+                                  bufs.sig_f32 = (cv.output_flags & kOutputAuxF32) != 0 ? &scratch_buf : nullptr;
+                                  return disp.encode_combine(b, cv, bufs, e);
+                              }});
+    }
+    // A full request is 23 of them, and these are its dispatches.
+    CHECK(dispatches.size() == 2u * top_k + 2u + 4u + 1u && dispatches.size() == plan.dispatches, tag.c_str(),
+          std::to_string(dispatches.size()) + " dispatches taken apart, the plan has " + std::to_string(plan.dispatches));
+
+    const std::vector<fixtures::Region> regions = fixtures::sublayer_regions(full.layout, shape);
+    // Where a byte of the scratch buffer is: a region's name, or a guard.
+    const auto where_in_scratch = [&](uint64_t at) -> std::string {
+        if (at < kGuardBytes || at >= kGuardBytes + total) return "a guard of the scratch";
+        const uint64_t rel = at - kGuardBytes;
+        for (const fixtures::Region &rg : regions) {
+            if (rel >= rg.offset && rel < rg.offset + rg.stride * rg.vectors) return "region " + rg.name;
+        }
+        return "no region";
+    };
+    for (const Dispatch &d : dispatches) {
+        memcpy(scratch_buf.contents(), want_scratch.data(), want_scratch.size());
+        memcpy(out_buf.contents(), want_out.data(), want_out.size());
+        for (const BufferSlice &w : d.writes) {
+            uint8_t *base = w.buffer_id == out_buf.id() ? bytes_of(out_buf) : bytes_of(scratch_buf);
+            memset(base + w.offset_bytes, kCanary, w.length_bytes);
+        }
+        CommandBatch b;
+        GemvTiming timing;
+        if (!disp.begin_batch(b, err) || !d.encode(b, err) || !disp.commit(b, err) || !disp.wait(b, timing, err)) {
+            settle_unexpected(disp, b, tag.c_str());
+            fail(tag.c_str(), d.name + " on its own: " + err.format());
+            continue;
+        }
+        ++g_submissions;
+        CHECK(timing.dispatches == 1, tag.c_str(), d.name + " on its own was not one dispatch");
+        const uint8_t *got_scratch = bytes_of(scratch_buf);
+        size_t at = 0;
+        while (at < want_scratch.size() && got_scratch[at] == want_scratch[at]) ++at;
+        CHECK(at == want_scratch.size(), tag.c_str(),
+              d.name + " on its own left byte " + std::to_string(at) + " of the scratch buffer, in " + where_in_scratch(at) +
+                  ", other than the whole sublayer did: a write outside its slices, or another value in them");
+        CHECK(memcmp(out_buf.contents(), want_out.data(), want_out.size()) == 0, tag.c_str(),
+              d.name + " on its own left the output other than the whole sublayer did");
+    }
+}
+
 // Calls of expect_host: all of them, and those that had a sound, fully traced run to compare.
 // The ones that then found no difference are g_host_comparisons below.
 struct HostComparisonCounts {
@@ -657,11 +911,61 @@ bool same_routes(const RouteSelection &a, const RouteSelection &b, uint32_t top_
     return same;
 }
 
+// Each rank of a run against the slot its expert has in `slots`, the arrangement the run was
+// given: both projections' views name that expert and that slot's physical position, and carry
+// the slot's layout, exception binding and weight buffer. The expectation is the arrangement's,
+// never what the planner made of it.
+void expect_ranks_on_slots(const std::string &tag, const SublayerRun &run, const std::vector<ReadyExpertSlot> &slots) {
+    const ResolvedRouted &r = run.resolved;
+    if (!run.ok || !r.recorded || r.top_k != run.routes.top_k) {
+        fail(tag.c_str(), "the run has no routed plan to check");
+        return;
+    }
+    for (uint32_t t = 0; t < r.top_k; ++t) {
+        const ResolvedRouted::Rank &k = r.rank[t];
+        const uint32_t id = run.routes.expert_ids[t];
+        const ReadyExpertSlot *slot = nullptr;
+        uint32_t holding = 0;
+        for (const ReadyExpertSlot &s : slots) {
+            if (s.expert_id != id) continue;
+            slot = &s;
+            ++holding;
+        }
+        if (holding != 1) {
+            fail(tag.c_str(), "rank " + std::to_string(t) + ": expert " + std::to_string(id) + " has " +
+                                  std::to_string(holding) + " slots in the arrangement");
+            continue;
+        }
+        const ReadyProjection &gu = slot->gate_up, &dn = slot->down;
+        const ExceptionBindingMode gu_mode = gu.layout == WeightLayout::kF11K ? gu.exception_mode : ExceptionBindingMode::kNone;
+        const ExceptionBindingMode dn_mode = dn.layout == WeightLayout::kF11K ? dn.exception_mode : ExceptionBindingMode::kNone;
+        CHECK(k.expert_id == id && k.down_expert_id == id && k.physical_slot == slot->physical_slot &&
+                  k.down_physical_slot == slot->physical_slot,
+              tag.c_str(),
+              "rank " + std::to_string(t) + " of expert " + std::to_string(id) + " in physical slot " +
+                  std::to_string(slot->physical_slot) + ": gate/up resolved to expert " + std::to_string(k.expert_id) +
+                  " in slot " + std::to_string(k.physical_slot) + ", down to expert " + std::to_string(k.down_expert_id) +
+                  " in slot " + std::to_string(k.down_physical_slot));
+        CHECK(k.gate_up_layout == gu.layout && k.down_layout == dn.layout && k.gate_up_mode == gu_mode &&
+                  k.down_mode == dn_mode && k.gate_up_buffer == gu.weights_slice.buffer_id &&
+                  k.down_buffer == dn.weights_slice.buffer_id,
+              tag.c_str(),
+              "rank " + std::to_string(t) + " of expert " + std::to_string(id) + " resolved to " +
+                  weight_layout_name(k.gate_up_layout) + " (" + exception_binding_mode_name(k.gate_up_mode) + ") / " +
+                  weight_layout_name(k.down_layout) + " (" + exception_binding_mode_name(k.down_mode) +
+                  ") or other weight buffers than its slot's " + weight_layout_name(gu.layout) + " (" +
+                  exception_binding_mode_name(gu_mode) + ") / " + weight_layout_name(dn.layout) + " (" +
+                  exception_binding_mode_name(dn_mode) + ")");
+    }
+}
+
 // What the plan resolved every route of a run to, against what the case asked for: slots of
 // `layout`, bound as `mode`, and these F11 variants handed on to the dispatcher (BF16 slots
-// ignore them). See ResolvedRouted for what this does not show.
-void expect_resolved(const std::string &tag, const SublayerRun &run, WeightLayout layout, ExceptionBindingMode mode,
-                     const F11GemvVariant &gate_up, const F11GemvVariant &down) {
+// ignore them), each rank on its own expert's slot of `slots`. See ResolvedRouted for what this
+// does not show.
+void expect_resolved(const std::string &tag, const SublayerRun &run, const std::vector<ReadyExpertSlot> &slots,
+                     WeightLayout layout, ExceptionBindingMode mode, const F11GemvVariant &gate_up,
+                     const F11GemvVariant &down) {
     const ResolvedRouted &r = run.resolved;
     if (!run.ok || !r.recorded || r.top_k != run.routes.top_k) {
         fail(tag.c_str(), "the run has no routed plan to check");
@@ -673,14 +977,31 @@ void expect_resolved(const std::string &tag, const SublayerRun &run, WeightLayou
               f11_gemv_variant_name(down));
     for (uint32_t t = 0; t < r.top_k; ++t) {
         const ResolvedRouted::Rank &k = r.rank[t];
-        CHECK(k.expert_id == run.routes.expert_ids[t], tag.c_str(),
-              "rank " + std::to_string(t) + " resolved to the slot of expert " + std::to_string(k.expert_id));
         CHECK(k.gate_up_layout == layout && k.down_layout == layout && k.gate_up_mode == mode && k.down_mode == mode,
               tag.c_str(),
               "rank " + std::to_string(t) + " resolved to " + weight_layout_name(k.gate_up_layout) + " (" +
                   exception_binding_mode_name(k.gate_up_mode) + ") / " + weight_layout_name(k.down_layout) + " (" +
                   exception_binding_mode_name(k.down_mode) + "), the case asked for " + weight_layout_name(layout) + " (" +
                   exception_binding_mode_name(mode) + ")");
+    }
+    expect_ranks_on_slots(tag, run, slots);
+}
+
+// The routes the plan of a run actually encoded, against `want`: at each rank the ID the routed
+// request carries and the FP32 weight of the weighted sum, bit for bit. run.routes is what the
+// run was given, not what it encoded, so it cannot stand in for this.
+void expect_encoded_routes(const std::string &tag, const SublayerRun &run, const RouteSelection &want) {
+    const ResolvedRouted &r = run.resolved;
+    if (!run.ok || !r.recorded || r.top_k != want.top_k) {
+        fail(tag.c_str(), "the run has no routed plan of " + std::to_string(want.top_k) + " routes to check");
+        return;
+    }
+    for (uint32_t t = 0; t < r.top_k; ++t) {
+        char msg[160];
+        snprintf(msg, sizeof msg, "rank %u encodes expert %u with weight 0x%08x, want expert %u with 0x%08x", t,
+                 r.rank[t].routed_id, r.rank[t].weight_bits, want.expert_ids[t], f32_bits(want.weights[t]));
+        CHECK(r.rank[t].routed_id == want.expert_ids[t] && r.rank[t].weight_bits == f32_bits(want.weights[t]), tag.c_str(),
+              msg);
     }
 }
 
@@ -738,6 +1059,32 @@ SigmoidVerdict judge_sigmoid(float device, float host, uint32_t &ulp) {
     if (distance > kExpMaxUlp) return SigmoidVerdict::kWrong;
     ulp = distance;
     return SigmoidVerdict::kWithinBound;
+}
+
+// The gated words a correct combine may write for one gate and one shared word: those of every
+// sigmoid judge_sigmoid accepts against the host's, within kExpMaxUlp of it, or +0.0 in place of a
+// host subnormal, each rounded to BF16 before it is multiplied as the kernel rounds it
+// (moe_combine_ref anchored there). A device's exp is not the host's, so a sigmoid near a BF16
+// rounding boundary may give either word; nothing outside the set is within the contract.
+std::vector<uint16_t> gated_words_within_bound(uint16_t gate, uint16_t shared) {
+    float host = 0.0f;
+    moe_combine_ref(gate, &shared, nullptr, 1, nullptr, nullptr, &host);
+    std::vector<uint16_t> words;
+    const auto consider = [&](float device) {
+        uint32_t ulp = 0;
+        if (judge_sigmoid(device, host, ulp) == SigmoidVerdict::kWrong) return;
+        uint16_t gated = 0;
+        moe_combine_ref(gate, &shared, nullptr, 1, nullptr, &gated, nullptr, &device);
+        if (std::find(words.begin(), words.end(), gated) == words.end()) words.push_back(gated);
+    };
+    const uint32_t h = f32_bits(host);
+    for (uint32_t d = 0; d <= kExpMaxUlp; ++d) {
+        consider(f32_from_bits(h + d));
+        consider(f32_from_bits(h - d));
+    }
+    consider(0.0f);
+    std::sort(words.begin(), words.end());
+    return words;
 }
 
 // What a device's sigmoid is where the host's is an FP32 subnormal, as the report counts it:
@@ -1632,9 +1979,11 @@ int main(int argc, char **argv) {
             bf16_runs[si] = run_sublayer(disp, tag + "_bf16", small, *layers[si], spec, x_small);
             const SublayerRun &bf16 = bf16_runs[si];
             if (!bf16.ok) continue;
-            expect_resolved(tag + "_bf16", bf16, WeightLayout::kBf16RowMajor, ExceptionBindingMode::kNone,
+            expect_resolved(tag + "_bf16", bf16, set.bf16.slots, WeightLayout::kBf16RowMajor, ExceptionBindingMode::kNone,
                             kF11ControlVariant, kF11ControlVariant);
             CHECK(same_routes(bf16.routes, bf16.selected, 8), tag.c_str(), "the routes used are not the ones selected");
+            // run.routes is a copy of the selection: what was encoded is the plan's.
+            expect_encoded_routes(tag + "_bf16", bf16, bf16.selected);
             // What two of the scenarios fix without any route selection: sixteen equal rows give
             // the eight lowest IDs an eighth each, in whatever rank order, and of two equal rows
             // at the cut the lower ID is routed, last.
@@ -1690,7 +2039,8 @@ int main(int argc, char **argv) {
                 expect_same(tag, std::string("F11 ") + cfg.name + " against the BF16 path", bf16, f11);
                 CHECK(f11.ok && same_routes(f11.selected, bf16.selected, 8) && same_routes(f11.routes, bf16.routes, 8),
                       tag.c_str(), std::string("F11 ") + cfg.name + " chose other routes");
-                expect_resolved(tag + "_" + cfg.name, f11, WeightLayout::kF11K, cfg.mode, cfg.gate_up, cfg.down);
+                expect_resolved(tag + "_" + cfg.name, f11, cfg.experts->slots, WeightLayout::kF11K, cfg.mode, cfg.gate_up,
+                                cfg.down);
                 f.trace_flags = kMoeTraceNone;
                 const SublayerRun f11_plain = run_sublayer(disp, tag + "_" + cfg.name + "_plain", small, *layers[si], f, x_small);
                 expect_same(tag, std::string("F11 ") + cfg.name + " without trace", bf16, f11_plain, {}, kBf16Stages);
@@ -1704,39 +2054,69 @@ int main(int argc, char **argv) {
                 }
             }
         }
-        // Another input changes the routes' weights and every stage after them. Activations
-        // change with the input whatever the routes are, so a run that kept the first input's
-        // routes is told apart by its own host reference and by the weights themselves.
-        if (bf16_runs[0].ok) {
+        // Another input changes the routes, their weights, the gate and every stage after them.
+        // The layer is the flat scenario's router, whose noise alone orders the experts, so the
+        // input decides which eight are routed, and the shared expert of tie_inside, whose gate
+        // of about 0.5 leaves the sigmoid far from 0 and 1. Two host references computed apart
+        // from the device show that each of these differs between the two inputs, so a run that
+        // kept the first input's routes, weights, gate or shared stages is told apart.
+        if (small_ready) {
             const char *tag = "recomputed_other_input";
+            const size_t router_of = 3, shared_of = 2;  // flat, tie_inside
+            const std::vector<uint16_t> *inputs[2] = {&x_small, &x_small_2};
+            fixtures::SublayerReference host[2];
+            bool premises = true;
+            for (int i = 0; i < 2; ++i) {
+                premises = premises && fixtures::moe_sublayer_ref(small, routers[router_of], shareds[shared_of], set.weights,
+                                                                  inputs[i]->data(), nullptr, host[i]);
+            }
+            CHECK(premises, tag, "the host references of the two inputs failed");
+            if (premises) {
+                std::vector<uint32_t> ids[2];
+                for (int i = 0; i < 2; ++i) {
+                    ids[i].assign(host[i].routes.expert_ids, host[i].routes.expert_ids + 8);
+                    std::sort(ids[i].begin(), ids[i].end());
+                }
+                const auto unsaturated = [](float sig) { return sig > 0.0625f && sig < 0.9375f; };
+                CHECK(ids[0] != ids[1], tag, "premise: the two inputs route the same experts: " + ids_text(ids[0].data(), 8));
+                CHECK(rounded_weights_differ(host[0].routes, host[1].routes, 8), tag,
+                      "premise: the two inputs' weights round to the same BF16 words");
+                CHECK(host[0].gate_bf16 != host[1].gate_bf16 && unsaturated(host[0].sig_f32) && unsaturated(host[1].sig_f32),
+                      tag, "premise: the gates are the same, or a sigmoid is saturated");
+                CHECK(host[0].shared_down_bf16 != host[1].shared_down_bf16, tag,
+                      "premise: the two inputs give the same shared expert output");
+            }
+            DeviceLayer varied;
+            const bool loaded = load_layer(disp, small, routers[router_of], shareds[shared_of], varied, err);
+            CHECK(loaded, tag, err.format());
             RunSpec spec;
             spec.slots = &set.bf16.slots;
             spec.trace_flags = kTraceAll;
-            const SublayerRun other_bf16 = run_sublayer(disp, std::string(tag) + "_bf16", small, *layers[0], spec, x_small_2);
-            spec.slots = &set.f11_global.slots;
-            const SublayerRun other = run_sublayer(disp, tag, small, *layers[0], spec, x_small_2);
-            std::string where;
-            CHECK(other.ok && first_difference(bf16_runs[0], other, {}, {"logits_bf16"}, where) &&
-                      first_difference(bf16_runs[0], other, {}, {"out"}, where),
-                  tag, "a different input gave the same logits or the same output");
-            if (other_bf16.ok) {
-                const float dev_sig = fixtures::traced_sig_f32(other_bf16);
+            SublayerRun runs[2];
+            for (int i = 0; loaded && i < 2; ++i) {
+                runs[i] = run_sublayer(disp, std::string(tag) + "_bf16_input" + std::to_string(i), small, varied, spec, *inputs[i]);
+                if (!runs[i].ok) continue;
+                const float dev_sig = fixtures::traced_sig_f32(runs[i]);
                 fixtures::SublayerReference ref;
-                const bool ref_ok = fixtures::moe_sublayer_ref(small, routers[0], shareds[0], set.weights, x_small_2.data(),
-                                                               nullptr, ref, &dev_sig);
+                const bool ref_ok = fixtures::moe_sublayer_ref(small, routers[router_of], shareds[shared_of], set.weights,
+                                                               inputs[i]->data(), nullptr, ref, &dev_sig);
                 CHECK(ref_ok, tag, "reference failed");
-                if (ref_ok) {
-                    CHECK(same_routes(other_bf16.selected, ref.routes, 8), tag,
-                          "routes from the device's logits are " + ids_text(other_bf16.selected.expert_ids, 8) +
-                              ", the host's " + ids_text(ref.routes.expert_ids, 8));
-                    CHECK(same_ids_and_weights(other_bf16.routes, other_bf16.selected, 8), tag,
-                          "the routes used are not the ones selected for this input");
-                    if (expect_host(tag, other_bf16, ref)) tally_unanchored(other_bf16);
-                    expect_same(tag, "F11 against the BF16 path", other_bf16, other);
-                    CHECK(rounded_weights_differ(bf16_runs[0].routes, other_bf16.routes, 8), tag,
-                          "the second input's weights round to the first input's BF16 words: a run that kept the "
-                          "first input's routes would not be told apart");
+                if (!ref_ok) continue;
+                CHECK(same_routes(runs[i].selected, ref.routes, 8), tag,
+                      "routes from the device's logits are " + ids_text(runs[i].selected.expert_ids, 8) + ", the host's " +
+                          ids_text(ref.routes.expert_ids, 8));
+                expect_encoded_routes(tag, runs[i], runs[i].selected);
+                if (expect_host(tag, runs[i], ref)) tally_unanchored(runs[i]);
+            }
+            if (runs[0].ok && runs[1].ok) {
+                std::string where;
+                for (const char *stage : {"logits_bf16", "shared_down_bf16", "shared_gate_bf16", "out"}) {
+                    CHECK(first_difference(runs[0], runs[1], {}, {stage}, where), tag,
+                          std::string("the two inputs left the same ") + stage);
                 }
+                spec.slots = &set.f11_global.slots;
+                expect_same(tag, "F11 against the BF16 path",
+                            runs[1], run_sublayer(disp, tag, small, varied, spec, x_small_2));
             }
         }
         // The scenarios' BF16 runs above were compared with references anchored at their own
@@ -1747,6 +2127,28 @@ int main(int argc, char **argv) {
             if (bf16_runs[si].ok && bf16_matched_host[si]) tally_unanchored(bf16_runs[si]);
         }
         reports.push_back({"sublayer_recomputed_routes", g_failures == before});
+    }
+
+    // 2a. Every dispatch of a whole sublayer on its own, on BF16 slots and on F11 slots bound
+    // as windows: each writes its own slices and nothing else (expect_dispatch_writes).
+    {
+        const int before = g_failures;
+        const char *tag = "dispatch_writes";
+        if (small_ready && bf16_runs[0].ok) {
+            RunSpec bf16_spec;
+            bf16_spec.slots = &set.bf16.slots;
+            bf16_spec.trace_flags = kTraceAll;
+            expect_dispatch_writes(disp, std::string(tag) + "_bf16", small, *layers[0], bf16_spec, x_small, bf16_runs[0]);
+            RunSpec f11_spec = bf16_spec;
+            f11_spec.slots = &configs[1].experts->slots;
+            f11_spec.gate_up_variant = configs[1].gate_up;
+            f11_spec.down_variant = configs[1].down;
+            const SublayerRun f11 = run_sublayer(disp, std::string(tag) + "_f11", small, *layers[0], f11_spec, x_small);
+            expect_dispatch_writes(disp, std::string(tag) + "_f11", small, *layers[0], f11_spec, x_small, f11);
+        } else {
+            fail(tag, "no clean BF16 run of the first scenario to take the dispatches from");
+        }
+        reports.push_back({"sublayer_dispatch_writes", g_failures == before});
     }
 
     {
@@ -2037,6 +2439,9 @@ int main(int argc, char **argv) {
             CHECK(bf16_runs[si].ok && same_routes(bf16.selected, bf16_runs[si].selected, 8), tag.c_str(),
                   "the router's selection under replay is not the recomputed run's");
             CHECK(same_ids_and_weights(bf16.routes, replay, 8), tag.c_str(), "the routes used are not the replayed ones");
+            // bf16.routes is the replay itself: the IDs and the FP32 weights the plan encoded are
+            // compared with it, so a weight rounded on the way shows.
+            expect_encoded_routes(tag, bf16, replay);
             uint32_t ranks_with_other_id = 0;
             for (uint32_t t = 0; t < 8; ++t) ranks_with_other_id += bf16.selected.expert_ids[t] != replay.expert_ids[t] ? 1u : 0u;
             CHECK(ranks_with_other_id != 0 && rounded_weights_differ(bf16.selected, replay, 8), tag.c_str(),
@@ -2236,6 +2641,9 @@ int main(int argc, char **argv) {
                 own_buffers += own ? 1u : 0u;
             }
             CHECK(at_its_slot == 8, tag.c_str(), "a rank did not resolve to its expert's slot of this arrangement");
+            // Rank by rank and projection by projection, from the run's own plan: two ranks with
+            // their layouts or bindings swapped keep every total above.
+            expect_ranks_on_slots(tag, got, *arr.second);
             if (arr.second == &reversed.slots) {
                 CHECK(on_bf16 == 8, tag.c_str(), "not every rank is on a BF16 slot");
             } else if (arr.second == &per_slot.slots) {
@@ -2412,6 +2820,31 @@ int main(int argc, char **argv) {
                     // A refused combine ran nowhere, and the admitted one wrote its one value.
                     CHECK(all_canary(bytes_of(probe) + 16, 2) == refusal && all_canary(bytes_of(probe) + 18, 46), tag,
                           std::string(o.what) + (refusal ? ": a refused combine wrote its output" : ": no output"));
+                    if (!refusal && got.empty()) {
+                        // The value it wrote is one a correct combine gives for the very words it
+                        // read: the second scratch's first logit, which no submission in flight
+                        // writes, and the last word of the first input. The gate is a device's
+                        // logit, so its sigmoid may lie near a BF16 rounding boundary: every word
+                        // of a sigmoid within the exp bound of the host's is taken, and no other.
+                        uint16_t gate = 0, shared_word = 0, got_gated = 0;
+                        memcpy(&gate, bytes_of(*o.gate_buffer) + o.gate.offset_bytes, 2);
+                        memcpy(&shared_word, bytes_of(*o.shared_buffer) + o.shared.offset_bytes, 2);
+                        memcpy(&got_gated, bytes_of(probe) + 16, 2);
+                        const std::vector<uint16_t> allowed = gated_words_within_bound(gate, shared_word);
+                        std::string allowed_text;
+                        for (uint16_t w : allowed) {
+                            char word[8];
+                            snprintf(word, sizeof word, "0x%04x", w);
+                            allowed_text += (allowed_text.empty() ? "" : " ") + std::string(word);
+                        }
+                        char msg[96];
+                        snprintf(msg, sizeof msg, ": gate 0x%04x, shared 0x%04x gave 0x%04x", gate, shared_word, got_gated);
+                        CHECK(std::find(allowed.begin(), allowed.end(), got_gated) != allowed.end() &&
+                                  shared_word == x_small[vec / 2 - 1],
+                              tag,
+                              std::string(o.what) + msg + ", not one of the words of a sigmoid within " +
+                                  std::to_string(kExpMaxUlp) + " ULP of the host's: " + allowed_text);
+                    }
                 }
 
                 for (int i = 1; i >= 0; --i) {
@@ -2426,6 +2859,12 @@ int main(int argc, char **argv) {
                 // Had the third sublayer been committed after all, it is in flight too: waited for,
                 // counted, and not committed again below.
                 if (settle_unexpected(disp, clash_batch, tag)) clash_encoded = false;
+                // With everything waited for: the refused writes into the first input and the
+                // refused third sublayer left their buffers as they were.
+                CHECK(memcmp(xa.contents(), x_small.data(), vec) == 0 && memcmp(xb.contents(), x_small_2.data(), vec) == 0,
+                      tag, "a refused combine wrote an input that was in flight");
+                CHECK(!have_out3 || all_canary(bytes_of(out3), vec), tag,
+                      "the refused third sublayer wrote its output before it was committed again");
             }
 
             // What the two left, taken before anything else runs on these buffers: a later
@@ -2533,6 +2972,19 @@ int main(int argc, char **argv) {
 
             // The scratch as the router left it: its logits, and the canary everywhere else.
             const std::vector<uint8_t> scratch_before(bytes_of(scratch), bytes_of(scratch) + total);
+            // Every other buffer a request below names, whole: the residents of both layers, the
+            // F11 slots' weights and exceptions. No request writes any of them, refused or not,
+            // so a refusal that corrupted a byte no stage reads shows as well.
+            std::vector<std::pair<const DeviceBuffer *, std::vector<uint8_t>>> named;
+            const auto keep = [&](const DeviceBuffer &buf) {
+                for (const auto &n : named) {
+                    if (n.first == &buf) return;
+                }
+                named.push_back({&buf, std::vector<uint8_t>(bytes_of(buf), bytes_of(buf) + buf.bytes())});
+            };
+            keep(missing_layer.buf);
+            keep(layers[0]->buf);
+            for (const DeviceBuffer &buf : set.f11_global.buffers) keep(buf);
 
             // Routes whose experts are all loaded, for every request but the first.
             MoeSublayerRequest good = req;
@@ -2587,6 +3039,11 @@ int main(int argc, char **argv) {
                           memcmp(scratch.contents(), scratch_before.data(), total) == 0 &&
                           all_canary(bytes_of(out_buf), vec) && all_canary(bytes_of(other), total),
                       name, "a refused request wrote a buffer it was given");
+                for (size_t i = 0; i < named.size(); ++i) {
+                    CHECK(memcmp(named[i].first->contents(), named[i].second.data(), named[i].second.size()) == 0, name,
+                          "a refused request wrote the residents or a slot's weights or exceptions (buffer " +
+                              std::to_string(named[i].first->id()) + ")");
+                }
             };
             // The valid request in the batch of a refused one. A batch that a refusal had
             // poisoned would also hold no dispatch and refuse an empty commit.
