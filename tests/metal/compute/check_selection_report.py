@@ -116,6 +116,11 @@ def check_preflight(report, timed=False):
                     or candidate["mixed_threadgroups"] or scalar["max_words"] != candidate["max_words"]
                     or (scalar["max_words"] > 256) != bool(scalar["overflow_fallback"])):
                 raise ValueError(f"{name} {key} invalid path counts")
+            # The generators draw outliers with these probabilities and each outlier costs one exception
+            # byte. Over a whole pool the standard deviation of the density is below 0.00002.
+            want = {"phase0_synthetic": 0.015, "high_exceptions": 0.10}.get(name)
+            if want is not None and abs(shape["exception_density"] - want) > 0.0005:
+                raise ValueError(f"{name} {key} exception density is not the generator's")
             if name == "forced_fallback" and (n != 384 * rows * 509 // 2 or scalar["staged"] != groups // 2
                     or scalar["max_words"] != 257 or scalar["mixed_threadgroups"] != groups // 4):
                 raise ValueError(f"{name} {key} missing mixed fallback")

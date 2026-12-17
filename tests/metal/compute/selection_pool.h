@@ -60,9 +60,13 @@ struct PoolReport {
             rank = diff.rank;
             expert = diff.expert;
         }
-        if (diff.stage.find("gate_up") != std::string::npos) projection = 0;
-        if (diff.stage.find("down") != std::string::npos) projection = 1;
-        return (bad_control ? "invalid or missing BF16 control value at " : "comparison failed at ") + diff.stage;
+        // Only a routed stage belongs to a selected projection. The shared
+        // expert has gate/up and down stages too, and no F11 kernel reads them.
+        if (diff.stage.rfind("routed_gate_up", 0) == 0) projection = 0;
+        if (diff.stage.rfind("routed_down", 0) == 0) projection = 1;
+        // Images that cannot be compared have no element. Keep the reason.
+        return (bad_control ? "invalid or missing BF16 control value at " : "comparison failed at ") + diff.stage +
+               (diff.located || diff.text.empty() ? "" : ": " + diff.text);
     }
 
     void memory_check() {
