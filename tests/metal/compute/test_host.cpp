@@ -1922,6 +1922,34 @@ void test_route_selection() {
     const RoutedShape shape = kQwen4RoutedShape;
     const uint32_t E = shape.num_experts;
     ComputeError err;
+    {
+        constexpr size_t k = kQwen4RoutedShape.hidden;
+        constexpr size_t n = kQwen4RoutedShape.num_experts;
+        uint16_t got[n] = {}, ref[n] = {};
+        auto w = make_dense_bf16_vec(n * k, 0x8221);
+        auto x = make_dense_bf16_vec(k, 0x9827);
+        CHECK(!qwen4_router_logits_host(nullptr, w.size(), x.data(), k, got, err) && err.field == "weights",
+              "router_host_null", err.format());
+        CHECK(!qwen4_router_logits_host(w.data(), w.size() - 1, x.data(), k, got, err) && err.field == "weights",
+              "router_host_short_matrix", err.format());
+        CHECK(!qwen4_router_logits_host(w.data(), w.size(), x.data(), k - 1, got, err) && err.field == "input",
+              "router_host_short_input", err.format());
+        for (unsigned i = 0; i < 2; ++i) {
+            if (i) {
+                // Exact cancellation, BF16 subnormal input and signed zero.
+                std::fill(x.begin(), x.end(), 0x8000);
+                x[0] = x[32] = 0x3f80;
+                x[64] = 1;
+                for (size_t r = 0; r < n; ++r) {
+                    w[r * k + 32] = w[r * k] ^ 0x8000;
+                    w[r * k + 64] = 0x3f80;
+                }
+            }
+            gemv_bf16_ref(w.data(), n, k, x.data(), nullptr, ref);
+            CHECK(qwen4_router_logits_host(w.data(), w.size(), x.data(), k, got, err) &&
+                  !memcmp(got, ref, sizeof(ref)), "router_host_order", "ordered router logits mismatch");
+        }
+    }
     RouteSelection sel;
     std::vector<float> scores(E), by_lanes;
     float flat = 0.0f;

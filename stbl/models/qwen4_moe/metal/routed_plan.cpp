@@ -213,7 +213,6 @@ bool plan_routed_experts(const RoutedExpertsRequest &req, RoutedExpertsPlan &pla
     const uint32_t proj_flags = kOutputBf16 | (trace_f32 ? static_cast<uint32_t>(kOutputF32) : 0u);
     for (uint32_t t = 0; t < top_k; ++t) {
         const ReadyExpertSlot &slot = req.slots[plan.slot_index[t]];
-        const std::string who = "rank " + std::to_string(t) + " (expert " + std::to_string(slot.expert_id) + ")";
 
         ProjectionView &gu = plan.gate_up[t];
         gu.route_rank = t;
@@ -228,7 +227,9 @@ bool plan_routed_experts(const RoutedExpertsRequest &req, RoutedExpertsPlan &pla
             gu.output_f32 = scratch_part(req.scratch_slice, lay.gate_up_f32 + t * lay.gate_up_f32_stride, inter * 8ull);
         }
         gu.output_flags = proj_flags;
-        if (!validate_projection_view(gu, err)) return refuse_view(err, who + " gate_up");
+        if (!validate_projection_view(gu, err)) {
+            return refuse_view(err, "rank " + std::to_string(t) + " (expert " + std::to_string(slot.expert_id) + ") gate_up");
+        }
 
         ProjectionView &dn = plan.down[t];
         dn.route_rank = t;
@@ -243,7 +244,9 @@ bool plan_routed_experts(const RoutedExpertsRequest &req, RoutedExpertsPlan &pla
             dn.output_f32 = scratch_part(req.scratch_slice, lay.down_f32 + t * lay.down_f32_stride, hidden * 4ull);
         }
         dn.output_flags = proj_flags;
-        if (!validate_projection_view(dn, err)) return refuse_view(err, who + " down");
+        if (!validate_projection_view(dn, err)) {
+            return refuse_view(err, "rank " + std::to_string(t) + " (expert " + std::to_string(slot.expert_id) + ") down");
+        }
     }
 
     SwiGluView &sw = plan.swiglu;

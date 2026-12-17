@@ -23,6 +23,7 @@
 #include "metal/compute/reference.h"
 #include "metal/compute/types.h"
 #include "metal/compute/validate.h"
+#include "models/qwen4_moe/metal/moe_batch.h"
 #include "models/qwen4_moe/metal/moe_sublayer.h"
 #include "models/qwen4_moe/metal/resident_stage.h"
 #include "models/qwen4_moe/metal/route_select.h"
@@ -1527,6 +1528,213 @@ void tally_unanchored(const fixtures::SublayerImage &run) {
     g_unanchored.runs_differing += (gated_diffs != 0 || out_diffs != 0) ? 1u : 0u;
     g_unanchored.gated_elements += gated_diffs;
     g_unanchored.out_elements += out_diffs;
+}
+
+void check_gpu_routes(const Dispatcher &disp) {
+    constexpr const char *name = "gpu_routes";
+    auto shape = kQwen4MoeSublayerShape.routed;
+    constexpr uint32_t n = 256, cols = 4;
+    DeviceBuffer input, output;
+    ComputeError err;
+    if (!disp.alloc_shared(cols * n * 2, input, err) ||
+        !disp.alloc_shared(cols * sizeof(RouteResultDevice), output, err)) return fail(name, err.format());
+    auto *x = static_cast<uint16_t *>(input.contents());
+    uint32_t slots[n];
+    for (uint32_t i = 0; i < n; ++i) {
+        slots[i] = n - 1 - i;
+        x[i] = 0;
+        x[n + i] = 0x3e00 + i;
+        x[2 * n + i] = i % 32 == 31 ? 0x4040 : (i % 13 == 0 ? 0x4000 : 0);
+        x[3 * n + i] = i == n - 1 ? 0x7fc1 : 0;
+    }
+    RouteSelectView v{};
+    v.num_experts = n;
+    v.cols = cols;
+    v.logits_bf16 = input.slice(0, input.bytes());
+    v.routes_out = output.slice(0, output.bytes());
+    v.slot_table = slots;
+    for (uint32_t k = 1; k <= 8; ++k) {
+        v.top_k = shape.top_k = k;
+        CommandBatch b;
+        GemvTiming t;
+        if (!disp.begin_batch(b, err) || !disp.encode_route_select(b, v, {&input, &output}, err) ||
+            !disp.commit(b, err) || !disp.wait(b, t, err)) return fail(name, err.format());
+        ++g_submissions;
+        const auto *actual = static_cast<const RouteResultDevice *>(output.contents());
+        CHECK(actual[3].top_k == 0, name, "nonfinite logits did not invalidate routes");
+        for (unsigned c = 0; c < 3; ++c) {
+            RouteSelection ref;
+            if (!select_routes(x + n * c, shape, ref, nullptr, err)) return fail(name, err.format());
+            CHECK(actual[c].top_k == k, name, "top_k mismatch");
+            for (uint32_t r = 0; r < k; ++r) {
+                CHECK(actual[c].expert_ids[r] == ref.expert_ids[r] &&
+                      actual[c].slot_indices[r] == slots[ref.expert_ids[r]], name, "rank or slot mismatch");
+                CHECK(f32_to_bf16_rne(actual[c].weights[r]) == f32_to_bf16_rne(ref.weights[r]),
+                      name, "rounded GPU route weight mismatch");
+            }
+        }
+    }
+    CommandBatch b;
+    v.logits_col_stride_bytes = UINT64_MAX - 1;
+    CHECK(disp.begin_batch(b, err) && !disp.encode_route_select(b, v, {&input, &output}, err) &&
+          err.field == "route_select" && !disp.commit(b, err), name, "overflowing stride accepted");
+    v.logits_col_stride_bytes = 0;
+    v.routes_out = input.slice(0, input.bytes());
+    CHECK(disp.begin_batch(b, err) && !disp.encode_route_select(b, v, {&input, &input}, err) &&
+          err.field == "overlap", name, "overlapping logits and routes accepted");
+    GemvMcView mc{};
+    mc.nc = 3;
+    CHECK(disp.begin_batch(b, err) && !disp.encode_gemv_mc(b, mc, {}, err) && err.field == "batch",
+          name, "unsupported tile width accepted");
+}
+
+void check_device_bounds(const Dispatcher &disp) {
+    constexpr const char *name = "device_bounds";
+    DeviceBuffer storage;
+    ComputeError err;
+    if (!disp.alloc_shared(8192, storage, err)) return fail(name, err.format());
+    memset(storage.contents(), 0, storage.bytes());
+    CommandBatch b;
+    GemvTiming t;
+    WeightedSumCombineMcView v{};
+    v.dim = 8;
+    v.count = 1;
+    v.use_device_routes = true;
+    v.gather_rows = 1;
+    v.inputs_bf16 = storage.slice(0, 16);
+    v.gate_bf16 = storage.slice(16, 2);
+    v.shared_bf16 = storage.slice(32, 16);
+    v.out_bf16 = storage.slice(48, 16);
+    v.routes = storage.slice(64, sizeof(RouteResultDevice));
+    RouteResultDevice routes{};
+    routes.top_k = 1;
+    routes.slot_indices[0] = v.gather_rows;
+    memcpy(bytes_of(storage) + 64, &routes, sizeof(routes));
+    const WeightedSumCombineBuffers bufs{&storage, &storage, &storage, &storage, nullptr, &storage};
+    if (!disp.begin_batch(b, err) || !disp.encode_weighted_sum_combine_mc(b, v, bufs, err) ||
+        !disp.commit(b, err)) return fail(name, err.format());
+    CHECK(!disp.wait(b, t, err) && err.field == "routes", name, "out-of-range gather row accepted");
+    ++g_submissions;
+
+    const uint64_t dense = f11::dense_bytes_w(4, 512);
+    const uint32_t invalid = UINT32_MAX;
+    memcpy(bytes_of(storage) + dense, &invalid, sizeof(invalid));
+    const F11WView w{4, 512, kOutputBf16, storage.slice(0, dense + 4 * f11::kRecW + f11::kSlack),
+                     storage.slice(4096, 1024), storage.slice(5120, 8), {}};
+    if (!disp.begin_batch(b, err) ||
+        !disp.encode_gemv_f11_w(b, w, {&storage, &storage, &storage, nullptr}, err) ||
+        !disp.commit(b, err)) return fail(name, err.format());
+    CHECK(!disp.wait(b, t, err) && err.field == "block", name, "out-of-range exception cursor accepted");
+    ++g_submissions;
+}
+
+void check_resident_paths(const Dispatcher &disp, const DeviceLayer &layer, ExpertSet &experts,
+                          const std::vector<uint16_t> &x, const SublayerRun &ref) {
+    constexpr const char *name = "resident_paths";
+    const auto &slots = experts.f11_global.slots;
+    const auto &shape = kQwen4MoeSublayerShape;
+    const uint64_t bytes = x.size() * sizeof(uint16_t);
+    DeviceBuffer input, temp;
+    ComputeError err;
+    MoeSublayerLayout layout;
+    if (!moe_sublayer_layout(shape, kMoeTraceNone, layout, err) ||
+        !disp.alloc_shared(bytes, input, err) ||
+        !disp.alloc_shared(layout.total_bytes + bytes + sizeof(RouteResultDevice), temp, err))
+        return fail(name, err.format());
+    memcpy(input.contents(), x.data(), bytes);
+    const auto n = static_cast<uint32_t>(slots.size());
+    MoeBatchRequest req{&layer.router, &layer.shared, slots.data(), n, &input, input.slice(0, bytes), 1};
+    MoeBatchWorkspace ws;
+    if (!run_moe_batch(disp, req, ws, err)) return fail(name, err.format());
+    g_submissions += 2;
+    CHECK(ws.active_experts == 8 && ws.grouped_rows == 16 &&
+          !memcmp(bytes_of(ws.storage) + ws.outputs.offset_bytes, ref.out.data(), bytes), name, "padded batch mismatch");
+    req.columns = 0;
+    CHECK(!run_moe_batch(disp, req, ws, err) && !ws.outputs.length_bytes, name, "empty batch retained output");
+    req.columns = 1;
+    auto missing = slots;
+    uint32_t absent = 0;
+    while (std::any_of(slots.begin(), slots.end(), [&](const auto &s) { return s.expert_id == absent; })) ++absent;
+    for (auto &s : missing) {
+        if (s.expert_id == ref.selected.expert_ids[0]) s.expert_id = absent;
+    }
+    req.slots = missing.data();
+    CHECK(!run_moe_batch(disp, req, ws, err) && err.field == "moe_batch" && !ws.outputs.length_bytes,
+          name, "missing expert accepted by grouped path");
+    ++g_submissions;  // The shared projections and router finished before the residency check.
+    MoeSublayerFusedRequest f{};
+    f.shape = shape;
+    f.router = req.router;
+    f.shared = req.shared;
+    f.input = &input;
+    f.input_slice = req.inputs;
+    f.slots = slots.data();
+    f.slot_count = n;
+    f.output = f.scratch = f.routes_buf = &temp;
+    f.scratch_slice = temp.slice(0, layout.total_bytes);
+    f.output_slice = temp.slice(layout.total_bytes, bytes);
+    f.routes_slice = temp.slice(layout.total_bytes + bytes, sizeof(RouteResultDevice));
+    CommandBatch b;
+    GemvTiming t;
+    if (!disp.begin_batch(b, err) || !encode_moe_sublayer_fused(disp, b, f, err) ||
+        !disp.commit(b, err) || !disp.wait(b, t, err)) return fail(name, err.format());
+    ++g_submissions;
+    CHECK(t.dispatches == 10 && !memcmp(bytes_of(temp) + f.output_slice.offset_bytes, ref.out.data(), bytes),
+          name, "fused output or dispatch count mismatch");
+
+    // A checked first slot must never authorize an unchecked later descriptor.
+    auto bad = slots;
+    const auto refused = [&](const char *field) {
+        f.slots = bad.data();
+        if (!disp.begin_batch(b, err) || encode_moe_sublayer_fused(disp, b, f, err) || err.field != field)
+            return false;
+        return !disp.commit(b, err) && !b.in_flight();
+    };
+    bad.back().down.weights_slice.buffer_id = input.id();
+    CHECK(refused("weights"), name, "foreign final weight allocation accepted");
+    bad.back() = slots.back();
+    ++bad.back().gate_up.weights_slice.buffer_bytes;
+    CHECK(refused("weights"), name, "forged weight allocation size accepted");
+    bad.back() = slots.back();
+    --bad.back().down.weights_slice.length_bytes;
+    CHECK(refused("weights"), name, "short final weight slice accepted");
+    bad.back() = slots.back();
+    ++bad.back().down.exception_base;
+    CHECK(refused("f11_binding"), name, "wrong final exception binding accepted");
+
+    f.slots = slots.data();
+    const auto &last = slots.back().down;
+    auto &slab = experts.f11_global.buffers.back();
+    const F11KBinding binding{last.weights_slice.offset_bytes, shape.routed.hidden, shape.routed.inter,
+                              last.exception_base, last.exception_length};
+    if (last.weights != &slab || !disp.begin_batch(b, err) || !encode_moe_sublayer_fused(disp, b, f, err) ||
+        !disp.bind_f11_k_block(slab, binding, err)) return fail(name, "rebind setup failed " + err.format());
+    CHECK(!disp.commit(b, err) && err.field == "f11_binding", name, "replaced binding survived commit");
+    if (!disp.begin_batch(b, err) || !encode_moe_sublayer_fused(disp, b, f, err) || !disp.commit(b, err))
+        return fail(name, err.format());
+    CHECK(!disp.bind_f11_k_block(slab, binding, err) && err.field == "in_flight",
+          name, "in-flight final weight slice was not protected");
+    if (!disp.wait(b, t, err)) return fail(name, err.format());
+    ++g_submissions;
+    CHECK(!memcmp(bytes_of(temp) + f.output_slice.offset_bytes, ref.out.data(), bytes),
+          name, "output after rebind mismatch");
+
+    f.slots = experts.bf16.slots.data();
+    if (!disp.begin_batch(b, err) || !encode_moe_sublayer_fused(disp, b, f, err) ||
+        !disp.commit(b, err) || !disp.wait(b, t, err)) return fail(name, err.format());
+    ++g_submissions;
+    CHECK(!memcmp(bytes_of(temp) + f.output_slice.offset_bytes, ref.out.data(), bytes),
+          name, "resident BF16 output mismatch");
+
+    f.slots = missing.data();
+    if (!disp.begin_batch(b, err) || !encode_moe_sublayer_fused(disp, b, f, err)) return fail(name, err.format());
+    f.slots = slots.data();
+    if (!encode_moe_sublayer_fused(disp, b, f, err) || !disp.commit(b, err)) return fail(name, err.format());
+    CHECK(!disp.wait(b, t, err) && err.field == "route", name, "later dispatch hid a missing expert");
+    ++g_submissions;
+    f.shared_f11_w_buf = &temp;
+    CHECK(disp.begin_batch(b, err) && !encode_moe_sublayer_fused(disp, b, f, err) && err.field == "shared",
+          name, "incomplete W blocks accepted");
 }
 
 }  // namespace
@@ -3200,6 +3408,15 @@ int main(int argc, char **argv) {
     };
     {
         const int before = g_failures;
+        if (disp.has_resident_kernels()) {
+            check_gpu_routes(disp);
+            check_device_bounds(disp);
+        } else {
+            CommandBatch batch;
+            ComputeError e;
+            CHECK(disp.begin_batch(batch, e) && !disp.encode_route_select(batch, {}, {}, e) &&
+                  e.field == "kernels" && batch.dispatches() == 0, "resident_unavailable", e.format());
+        }
         const char *tag = "qwen4_shape";
         const MoeSublayerShape shape = kQwen4MoeSublayerShape;
         ExpertSet big;
@@ -3228,6 +3445,7 @@ int main(int argc, char **argv) {
             spec.trace_flags = kTraceAll;
             const SublayerRun bf16 = run_sublayer(disp, name + "_bf16", shape, layer, spec, x);
             if (!bf16.ok) continue;
+            if (disp.has_resident_kernels()) check_resident_paths(disp, layer, big, x, bf16);
             const float dev_sig = fixtures::traced_sig_f32(bf16);
             fixtures::SublayerReference ref;
             const bool ref_ok = fixtures::moe_sublayer_ref(shape, router, shared, big.weights, x.data(), nullptr, ref, &dev_sig);

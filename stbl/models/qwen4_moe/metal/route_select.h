@@ -13,6 +13,7 @@
 // torch_topk_order, route_sum with SumRule::kRankTree, route_weight with scale 1). The weights
 // come out in FP32; the weighted sum rounds each to BF16 when it uses it.
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "metal/compute/types.h"
@@ -23,6 +24,14 @@ namespace stbl::models::qwen4_moe::metal {
 // Experts a router row may have: a multiple of 32 up to this (the range torch's warp softmax
 // covers). The engine runs it at 256 and 512.
 constexpr uint32_t kMaxRouterExperts = 1024;
+
+// Optional host projection for one Qwen4 position. Both arrays must already be
+// CPU-readable and free of concurrent writes. Pass the result to select_routes.
+// This uses the ordered host arithmetic, including gradual underflow.
+bool qwen4_router_logits_host(const uint16_t *weights, size_t weight_words,
+                              const uint16_t *input, size_t input_words,
+                              uint16_t (&logits)[kQwen4RoutedShape.num_experts],
+                              stbl::metal::compute::ComputeError &err);
 
 struct RouteSelection {
     uint32_t top_k = 0;

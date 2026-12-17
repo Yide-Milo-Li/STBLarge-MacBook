@@ -102,6 +102,146 @@ struct MoeCombineViewParams {
 };
 static_assert(sizeof(MoeCombineViewParams) == 56, "MoeCombineViewParams layout");
 
+struct GemvBatchSlot {
+    uint64_t w_offset_bytes;
+    uint64_t exc_base_sub;
+    uint64_t x_offset_bytes;
+    uint64_t y_bf16_offset_bytes;
+    uint64_t y_f32_offset_bytes;
+};
+static_assert(sizeof(GemvBatchSlot) == 40, "GemvBatchSlot layout");
+
+struct GemvBf16BatchParams {
+    uint32_t rows;
+    uint32_t k;
+    uint32_t output_flags;
+    uint32_t count;
+    GemvBatchSlot slots[8];
+};
+static_assert(sizeof(GemvBf16BatchParams) == 336, "GemvBf16BatchParams layout");
+
+struct GemvF11BatchParams {
+    uint64_t exc_offset_bytes;
+    uint32_t rows;
+    uint32_t k;
+    uint32_t output_flags;
+    uint32_t count;
+    GemvBatchSlot slots[8];
+};
+static_assert(sizeof(GemvF11BatchParams) == 344, "GemvF11BatchParams layout");
+
+struct RouteSelectViewParams {
+    uint64_t logits_offset_bytes;
+    uint64_t logits_col_stride_bytes;
+    uint64_t out_offset_bytes;
+    uint64_t out_col_stride_bytes;
+    uint32_t num_experts;
+    uint32_t top_k;
+    uint32_t cols;
+    uint32_t reserved;
+};
+static_assert(sizeof(RouteSelectViewParams) == 48, "RouteSelectViewParams layout");
+
+struct RoutedSlotDesc {
+    uint64_t w_offset_bytes;
+    uint32_t exc_base_sub;
+    uint32_t expert_id;
+};
+static_assert(sizeof(RoutedSlotDesc) == 16, "RoutedSlotDesc layout");
+
+struct GemvRoutedViewParams {
+    uint64_t exc_offset_bytes;
+    uint64_t x_base_offset_bytes;
+    uint64_t x_rank_stride_bytes;
+    uint64_t y16_base_offset_bytes;
+    uint64_t y16_rank_stride_bytes;
+    uint64_t y32_base_offset_bytes;
+    uint64_t y32_rank_stride_bytes;
+    uint64_t routes_offset_bytes;
+    uint64_t slot_count;
+    uint32_t rows;
+    uint32_t k;
+    uint32_t output_flags;
+    uint32_t top_k;
+};
+static_assert(sizeof(GemvRoutedViewParams) == 88, "GemvRoutedViewParams layout");
+
+struct WeightedSumCombineViewParams {
+    uint64_t in_offset_bytes;
+    uint64_t in_stride_elems;
+    uint64_t gate_offset_bytes;
+    uint64_t shared_offset_bytes;
+    uint64_t out_offset_bytes;
+    uint64_t routed_bf16_offset_bytes;
+    uint64_t routes_offset_bytes;
+    uint32_t dim;
+    uint32_t count;
+    uint32_t output_flags;
+    uint32_t use_device_routes;
+    float weights[8];
+};
+static_assert(sizeof(WeightedSumCombineViewParams) == 104, "WeightedSumCombineViewParams layout");
+
+struct GemvF11WViewParams {
+    uint64_t w_offset_bytes;
+    uint64_t rec_offset_bytes;
+    uint64_t exc_offset_bytes;
+    uint64_t x_offset_bytes;
+    uint64_t y_bf16_offset_bytes;
+    uint64_t y_f32_offset_bytes;
+    uint32_t rows;
+    uint32_t k;
+    uint32_t output_flags;
+    uint32_t exception_bytes;
+};
+static_assert(sizeof(GemvF11WViewParams) == 64, "GemvF11WViewParams layout");
+
+struct GemvBatchMcSlot {
+    uint64_t w_offset_bytes;
+    uint64_t exc_base_sub;
+    uint64_t x_offset_bytes;
+    uint64_t x_col_stride_bytes;
+    uint64_t y_bf16_offset_bytes;
+    uint64_t y_bf16_col_stride_bytes;
+    uint64_t y_f32_offset_bytes;
+    uint64_t y_f32_col_stride_bytes;
+};
+static_assert(sizeof(GemvBatchMcSlot) == 64, "GemvBatchMcSlot layout");
+
+struct GemvBatchMcParams {
+    uint64_t exc_offset_bytes;
+    uint32_t rows;
+    uint32_t k;
+    uint32_t output_flags;
+    uint32_t count;
+    GemvBatchMcSlot slots[8];
+};
+static_assert(sizeof(GemvBatchMcParams) == 536, "GemvBatchMcParams layout");
+
+struct WeightedSumCombineMcParams {
+    uint64_t in_offset_bytes;
+    uint64_t in_rank_stride_bytes;
+    uint64_t in_col_stride_bytes;
+    uint64_t gate_offset_bytes;
+    uint64_t gate_col_stride_bytes;
+    uint64_t shared_offset_bytes;
+    uint64_t shared_col_stride_bytes;
+    uint64_t out_offset_bytes;
+    uint64_t out_col_stride_bytes;
+    uint64_t routed_bf16_offset_bytes;
+    uint64_t routed_col_stride_bytes;
+    uint64_t routes_offset_bytes;
+    uint64_t routes_col_stride_bytes;
+    uint32_t dim;
+    uint32_t count;
+    uint32_t nc;
+    uint32_t output_flags;
+    uint32_t use_device_routes;
+    uint32_t gather_rows;
+    float weights[8];
+};
+static_assert(sizeof(WeightedSumCombineMcParams) == 160, "WeightedSumCombineMcParams layout");
+
 struct Phase0GemvParams {
     uint32_t rows;
     uint32_t k;
@@ -318,6 +458,108 @@ void append_gemv_uses(const ProjectionView &view, const PathStatsTarget *stats, 
     if (stats) uses.push_back({stats->slice, true});
 }
 
+void append_unique_uses(std::vector<SliceUse> &dst, const SliceUse *src, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        const SliceUse &u = src[i];
+        bool merged = false;
+        for (SliceUse &x : dst) {
+            if (x.slice.buffer_id == u.slice.buffer_id &&
+                x.slice.offset_bytes == u.slice.offset_bytes &&
+                x.slice.length_bytes == u.slice.length_bytes) {
+                x.write = x.write || u.write;
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) dst.push_back(u);
+    }
+}
+
+// Tiles produced in column order usually cover adjacent ranges of the same
+// slab. Merge only touching or overlapping ranges with identical access so
+// that both wave barriers and cross-batch conflict checks retain exact coverage.
+void append_tile_uses(std::vector<SliceUse> &dst, const SliceUse *src, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        const auto &u = src[i];
+        const auto begin = u.slice.offset_bytes, end = begin + u.slice.length_bytes;
+        bool merged = false;
+        for (auto &x : dst) {
+            if (x.write != u.write || x.slice.buffer_id != u.slice.buffer_id) continue;
+            const auto last = x.slice.offset_bytes + x.slice.length_bytes;
+            if (begin > last || end < x.slice.offset_bytes) continue;
+            x.slice.offset_bytes = std::min(begin, x.slice.offset_bytes);
+            x.slice.length_bytes = std::max(last, end) - x.slice.offset_bytes;
+            merged = true;
+            break;
+        }
+        if (!merged) dst.push_back(u);
+    }
+}
+
+bool valid_stride(uint64_t count, uint64_t stride, uint64_t width, uint64_t alignment) {
+    return count && stride >= width && stride % alignment == 0 &&
+           (count == 1 || stride <= (UINT64_MAX - width) / (count - 1));
+}
+
+bool disjoint_writes(const SliceUse *uses, size_t count, ComputeError &err) {
+    for (size_t i = 0; i < count; ++i) {
+        if (!uses[i].write) continue;
+        for (size_t j = 0; j < count; ++j) {
+            if (i != j && slices_overlap(uses[i].slice, uses[j].slice))
+                return set_err(err, "overlap", "dispatch output overlaps another argument");
+        }
+    }
+    return true;
+}
+
+struct EncoderState {
+    id<MTLComputePipelineState> pso = nil;
+    id<MTLBuffer> buf[9] = {};
+    uint64_t off[9] = {};
+    std::vector<SliceUse> wave_uses;
+
+    void prepare_wave(id<MTLComputeCommandEncoder> enc, const SliceUse *new_uses, size_t n_new, bool tiled = false) {
+        bool hazard = false;
+        for (size_t i = 0; i < n_new && !hazard; ++i) {
+            const SliceUse &u = new_uses[i];
+            for (const SliceUse &prev : wave_uses) {
+                if ((u.write || prev.write) && slices_overlap(u.slice, prev.slice)) {
+                    hazard = true;
+                    break;
+                }
+            }
+        }
+        if (hazard) {
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            wave_uses.clear();
+        }
+        if (tiled) append_tile_uses(wave_uses, new_uses, n_new);
+        else wave_uses.insert(wave_uses.end(), new_uses, new_uses + n_new);
+    }
+
+    void set_pso(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> next) {
+        if (pso != next) {
+            pso = next;
+            [enc setComputePipelineState:next];
+        }
+    }
+
+    void set_buf(id<MTLComputeCommandEncoder> enc, NSUInteger idx, id<MTLBuffer> b, NSUInteger offset = 0) {
+        if (buf[idx] != b || off[idx] != offset) {
+            buf[idx] = b;
+            off[idx] = offset;
+            [enc setBuffer:b offset:offset atIndex:idx];
+        }
+    }
+
+    void set_bytes(id<MTLComputeCommandEncoder> enc, NSUInteger idx, const void *ptr, NSUInteger len) {
+        // setBytes overwrites the resource table slot in Metal, invalidating any cached setBuffer.
+        buf[idx] = nil;
+        off[idx] = 0;
+        [enc setBytes:ptr length:len atIndex:idx];
+    }
+};
+
 }  // namespace
 
 struct F11VariantPipeline {
@@ -366,6 +608,38 @@ struct CommandBatch::Impl {
     std::shared_ptr<DispatcherState> dispatcher_state;
     uint64_t submission = 0;
     std::vector<SliceUse> uses;
+    EncoderState enc_state;
+    id<MTLBuffer> fault = nil;
+
+    // Keep large tables out of the inline argument space. Each dispatch
+    // gets its own immutable copy retained by the command buffer.
+    bool bind_table(NSUInteger index, const void *src, NSUInteger bytes, ComputeError &err) {
+        if (bytes < 4096) {
+            enc_state.set_bytes(enc, index, src, bytes);
+            return true;
+        }
+        id<MTLBuffer> table = [cmd.device newBufferWithBytes:src length:bytes options:MTLResourceStorageModeShared];
+        if (!table) {
+            fail_encoding();
+            return set_err(err, "batch", "cannot allocate GPU descriptor table");
+        }
+        enc_state.set_buf(enc, index, table);
+        return true;
+    }
+
+    bool bind_fault(NSUInteger index, ComputeError &err) {
+        if (!fault) {
+            fault = [cmd.device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+            if (!fault) {
+                fail_encoding();
+                return set_err(err, "batch", "cannot allocate GPU error flag");
+            }
+            *static_cast<uint32_t *>(fault.contents) = 0;
+        }
+        enc_state.set_buf(enc, index, fault);
+        return true;
+    }
+
     std::vector<EncodedF11Binding> f11_bindings;
     uint32_t dispatches = 0;
     State state = State::kEncoding;
@@ -422,6 +696,16 @@ struct Dispatcher::Impl {
     id<MTLComputePipelineState> pso_swiglu = nil;
     id<MTLComputePipelineState> pso_weighted_sum = nil;
     id<MTLComputePipelineState> pso_combine = nil;
+    id<MTLComputePipelineState> pso_gemv_bf16_batched = nil;
+    id<MTLComputePipelineState> pso_gemv_f11_batched = nil;
+    id<MTLComputePipelineState> pso_route_select = nil;
+    id<MTLComputePipelineState> pso_gemv_f11_routed = nil;
+    id<MTLComputePipelineState> pso_gemv_bf16_routed = nil;
+    id<MTLComputePipelineState> pso_wsum_combine = nil;
+    id<MTLComputePipelineState> pso_gemv_f11_w = nil;
+    id<MTLComputePipelineState> pso_gemv_bf16_batched_mc[5] = {};
+    id<MTLComputePipelineState> pso_gemv_f11_batched_mc[5] = {};
+    id<MTLComputePipelineState> pso_wsum_combine_mc = nil;
 
     std::shared_ptr<DispatcherState> state = std::make_shared<DispatcherState>();
 
@@ -483,6 +767,18 @@ struct Dispatcher::Impl {
         return nil;
     }
 
+    // Local to one routed dispatch. Cache only the ownership/identity checks on
+    // its common Metal allocations. Each slot still needs full view validation
+    // and its own binding check in check_gemv.
+    struct ProjectionAllocations {
+        struct Entry {
+            const DeviceBuffer *buffer = nullptr;
+            BufferId id = kInvalidBufferId;
+            uint64_t bytes = 0;
+        };
+        Entry weights, exceptions, input, output_bf16, output_f32;
+    };
+
     // Everything that can refuse a GEMV dispatch, in one place for run_gemv, run_gemv_f11 and
     // time_gemv_batch. f11_variant is ignored for a BF16 view.
     bool check_gemv(const ProjectionView &view,
@@ -490,25 +786,34 @@ struct Dispatcher::Impl {
                     const F11GemvVariant &f11_variant,
                     const PathStatsTarget *stats,
                     ComputeError &err,
-                    F11KBindingToken *out_f11_token = nullptr) const;
+                    F11KBindingToken *out_f11_token = nullptr,
+                    ProjectionAllocations *allocations = nullptr) const;
 
     // Adds one GEMV dispatch to an open encoder. The view must have passed check_gemv.
     void encode_gemv(id<MTLComputeCommandEncoder> enc,
+                     EncoderState *enc_state,
                      const ProjectionView &view,
                      const ProjectionBuffers &bufs,
                      const F11GemvVariant &f11_variant,
                      const PathStatsTarget *stats) const;
 
     bool check_swiglu(const SwiGluView &view, const SwiGluBuffers &bufs, ComputeError &err) const;
-    void encode_swiglu(id<MTLComputeCommandEncoder> enc, const SwiGluView &view, const SwiGluBuffers &bufs) const;
+    void encode_swiglu(id<MTLComputeCommandEncoder> enc,
+                       EncoderState *enc_state,
+                       const SwiGluView &view,
+                       const SwiGluBuffers &bufs) const;
 
     bool check_weighted_sum(const WeightedSumView &view, const WeightedSumBuffers &bufs, ComputeError &err) const;
     void encode_weighted_sum(id<MTLComputeCommandEncoder> enc,
+                             EncoderState *enc_state,
                              const WeightedSumView &view,
                              const WeightedSumBuffers &bufs) const;
 
     bool check_combine(const CombineView &view, const CombineBuffers &bufs, ComputeError &err) const;
-    void encode_combine(id<MTLComputeCommandEncoder> enc, const CombineView &view, const CombineBuffers &bufs) const;
+    void encode_combine(id<MTLComputeCommandEncoder> enc,
+                        EncoderState *enc_state,
+                        const CombineView &view,
+                        const CombineBuffers &bufs) const;
 
     // The batch's state when it can take another dispatch; otherwise nullptr with err set.
     CommandBatch::Impl *open_batch(CommandBatch &batch, ComputeError &err) const;
@@ -618,12 +923,37 @@ bool Dispatcher::create(const std::string &kernels_path,
             !check_pso(@"moe_combine_bf16_view", 256, impl->pso_combine)) {
             return false;
         }
+        const bool resident = [impl->library.functionNames containsObject:@"route_select_bf16_view"];
+        if (resident && (
+            !check_pso(@"gemv_bf16_k_batched_view", 128, impl->pso_gemv_bf16_batched) ||
+            !check_pso(@"gemv_f11_k_batched_view", 64, impl->pso_gemv_f11_batched) ||
+            !check_pso(@"route_select_bf16_view", 32, impl->pso_route_select) ||
+            !check_pso(@"gemv_f11_k_routed_view", 64, impl->pso_gemv_f11_routed) ||
+            !check_pso(@"gemv_bf16_k_routed_view", 128, impl->pso_gemv_bf16_routed) ||
+            !check_pso(@"weighted_sum_combine_bf16_view", 256, impl->pso_wsum_combine) ||
+            !check_pso(@"gemv_f11_w_view", 32, impl->pso_gemv_f11_w) ||
+            !check_pso(@"weighted_sum_combine_mc_bf16_view", 256, impl->pso_wsum_combine_mc))) {
+            return false;
+        }
+        if (resident) {
+            for (int mi = 0; mi < 5; ++mi) {
+                const std::string suffix = std::to_string(2u << mi) + "_view";
+                const NSUInteger threads = mi < 3 ? 64u : (mi == 3 ? 128u : 256u);
+                if (!check_pso([NSString stringWithUTF8String:("gemv_bf16_k_batched_mc" + suffix).c_str()],
+                               threads, impl->pso_gemv_bf16_batched_mc[mi]) ||
+                    !check_pso([NSString stringWithUTF8String:("gemv_f11_k_batched_mc" + suffix).c_str()],
+                               threads, impl->pso_gemv_f11_batched_mc[mi])) {
+                    return false;
+                }
+            }
+        }
         for (F11DecodeKind decode : kF11DecodeKinds) {
+            const NSUInteger min_tg = (!resident || decode == F11DecodeKind::kScalar) ? 128 : 64;
             for (uint32_t stage_words : kF11StageWordChoices) {
                 F11VariantPipeline entry;
                 entry.variant = F11GemvVariant{decode, stage_words};
                 const std::string fn = "gemv_f11_k_" + f11_gemv_variant_name(entry.variant) + "_view";
-                if (!check_pso([NSString stringWithUTF8String:fn.c_str()], 128, entry.pso)) {
+                if (!check_pso([NSString stringWithUTF8String:fn.c_str()], min_tg, entry.pso)) {
                     return false;
                 }
                 impl->f11_variants.push_back(entry);
@@ -683,6 +1013,8 @@ const DeviceCapabilities &Dispatcher::device_caps() const {
 const CompilerSettings &Dispatcher::compiler_settings() const {
     return impl_->settings;
 }
+
+bool Dispatcher::has_resident_kernels() const { return impl_->pso_route_select != nil; }
 
 bool Dispatcher::has_phase0_controls() const {
     return impl_->phase0_library != nil;
@@ -859,17 +1191,27 @@ bool Dispatcher::Impl::check_gemv(const ProjectionView &view,
                                   const F11GemvVariant &f11_variant,
                                   const PathStatsTarget *stats,
                                   ComputeError &err,
-                                  F11KBindingToken *out_f11_token) const {
+                                  F11KBindingToken *out_f11_token,
+                                  ProjectionAllocations *allocations) const {
     if (out_f11_token) *out_f11_token = kInvalidF11KBindingToken;
     if (!validate_projection_view(view, err)) {
         return false;
     }
-    if (!check_buf_matches(bufs.weights, view.weights, "weights", err) ||
-        !check_buf_matches(bufs.input, view.input, "input", err)) {
+    const auto matches = [&](const DeviceBuffer *buf, const BufferSlice &slice, const char *field,
+                             ProjectionAllocations::Entry ProjectionAllocations::*member) {
+        auto *entry = allocations ? &(allocations->*member) : nullptr;
+        if (entry && buf && entry->buffer == buf && entry->id == slice.buffer_id &&
+            entry->bytes == slice.buffer_bytes) return true;
+        if (!check_buf_matches(buf, slice, field, err)) return false;
+        if (entry) *entry = {buf, slice.buffer_id, slice.buffer_bytes};
+        return true;
+    };
+    if (!matches(bufs.weights, view.weights, "weights", &ProjectionAllocations::weights) ||
+        !matches(bufs.input, view.input, "input", &ProjectionAllocations::input)) {
         return false;
     }
     if (view.layout == WeightLayout::kF11K) {
-        if (!check_buf_matches(bufs.exceptions, view.exceptions, "exceptions", err)) {
+        if (!matches(bufs.exceptions, view.exceptions, "exceptions", &ProjectionAllocations::exceptions)) {
             return false;
         }
         {
@@ -890,11 +1232,11 @@ bool Dispatcher::Impl::check_gemv(const ProjectionView &view,
         }
     }
     if ((view.output_flags & kOutputBf16) != 0 &&
-        !check_buf_matches(bufs.output_bf16, view.output_bf16, "output_bf16", err)) {
+        !matches(bufs.output_bf16, view.output_bf16, "output_bf16", &ProjectionAllocations::output_bf16)) {
         return false;
     }
     if ((view.output_flags & kOutputF32) != 0 &&
-        !check_buf_matches(bufs.output_f32, view.output_f32, "output_f32", err)) {
+        !matches(bufs.output_f32, view.output_f32, "output_f32", &ProjectionAllocations::output_f32)) {
         return false;
     }
     if (stats) {
@@ -907,6 +1249,7 @@ bool Dispatcher::Impl::check_gemv(const ProjectionView &view,
 }
 
 void Dispatcher::Impl::encode_gemv(id<MTLComputeCommandEncoder> enc,
+                                   EncoderState *enc_state,
                                    const ProjectionView &view,
                                    const ProjectionBuffers &bufs,
                                    const F11GemvVariant &f11_variant,
@@ -917,7 +1260,27 @@ void Dispatcher::Impl::encode_gemv(id<MTLComputeCommandEncoder> enc,
     id<MTLBuffer> y32_buf = has_f32 ? bufs.output_f32->impl_->mtl_buf : dummy_buf;
     const uint64_t y16_off = has_bf16 ? view.output_bf16.offset_bytes : 0ull;
     const uint64_t y32_off = has_f32 ? view.output_f32.offset_bytes : 0ull;
-    const NSUInteger tgs = static_cast<NSUInteger>((static_cast<uint64_t>(view.rows) + 15ull) / 16ull);
+    const bool dec4_tg64 = pso_route_select && (view.layout == WeightLayout::kF11K) &&
+                           (f11_variant.decode == F11DecodeKind::kDec4Bytes ||
+                            f11_variant.decode == F11DecodeKind::kDec4Words);
+    const uint64_t rows_per_tg = dec4_tg64 ? 8ull : 16ull;
+    const NSUInteger tg_threads = dec4_tg64 ? 64 : 128;
+    const NSUInteger tgs =
+        static_cast<NSUInteger>((static_cast<uint64_t>(view.rows) + rows_per_tg - 1ull) / rows_per_tg);
+
+    auto set_pso = [&](id<MTLComputePipelineState> p) {
+        if (enc_state) enc_state->set_pso(enc, p);
+        else [enc setComputePipelineState:p];
+    };
+    auto set_buf = [&](NSUInteger idx, id<MTLBuffer> b) {
+        if (enc_state) enc_state->set_buf(enc, idx, b);
+        else [enc setBuffer:b offset:0 atIndex:idx];
+    };
+
+    auto set_bytes = [&](NSUInteger idx, const void *ptr, NSUInteger len) {
+        if (enc_state) enc_state->set_bytes(enc, idx, ptr, len);
+        else [enc setBytes:ptr length:len atIndex:idx];
+    };
 
     if (view.layout == WeightLayout::kBf16RowMajor) {
         GemvBf16ViewParams params{
@@ -930,12 +1293,12 @@ void Dispatcher::Impl::encode_gemv(id<MTLComputeCommandEncoder> enc,
             view.output_flags,
             0u,
         };
-        [enc setComputePipelineState:pso_gemv_bf16];
-        [enc setBuffer:bufs.weights->impl_->mtl_buf offset:0 atIndex:0];
-        [enc setBuffer:bufs.input->impl_->mtl_buf offset:0 atIndex:1];
-        [enc setBuffer:y16_buf offset:0 atIndex:2];
-        [enc setBuffer:y32_buf offset:0 atIndex:3];
-        [enc setBytes:&params length:sizeof(params) atIndex:4];
+        set_pso(pso_gemv_bf16);
+        set_buf(0, bufs.weights->impl_->mtl_buf);
+        set_buf(1, bufs.input->impl_->mtl_buf);
+        set_buf(2, y16_buf);
+        set_buf(3, y32_buf);
+        set_bytes(4, &params, sizeof(params));
     } else {
         GemvF11ViewParams params{
             view.weights.offset_bytes,
@@ -950,16 +1313,16 @@ void Dispatcher::Impl::encode_gemv(id<MTLComputeCommandEncoder> enc,
             view.output_flags | (stats ? static_cast<uint32_t>(kOutputPathStats) : 0u),
             0u,
         };
-        [enc setComputePipelineState:f11_pso(f11_variant)];
-        [enc setBuffer:bufs.weights->impl_->mtl_buf offset:0 atIndex:0];
-        [enc setBuffer:bufs.exceptions->impl_->mtl_buf offset:0 atIndex:1];
-        [enc setBuffer:bufs.input->impl_->mtl_buf offset:0 atIndex:2];
-        [enc setBuffer:y16_buf offset:0 atIndex:3];
-        [enc setBuffer:y32_buf offset:0 atIndex:4];
-        [enc setBuffer:(stats ? stats->buffer->impl_->mtl_buf : dummy_buf) offset:0 atIndex:5];
-        [enc setBytes:&params length:sizeof(params) atIndex:6];
+        set_pso(f11_pso(f11_variant));
+        set_buf(0, bufs.weights->impl_->mtl_buf);
+        set_buf(1, bufs.exceptions->impl_->mtl_buf);
+        set_buf(2, bufs.input->impl_->mtl_buf);
+        set_buf(3, y16_buf);
+        set_buf(4, y32_buf);
+        set_buf(5, stats ? stats->buffer->impl_->mtl_buf : dummy_buf);
+        set_bytes(6, &params, sizeof(params));
     }
-    [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg_threads, 1, 1)];
 }
 
 bool Dispatcher::run_gemv(const ProjectionView &view, const ProjectionBuffers &bufs, ComputeError &err) const {
@@ -1002,7 +1365,7 @@ bool Dispatcher::run_gemv_f11_or_bf16(const ProjectionView &view,
         if (!cmd) return set_err(err, "command_buffer", "failed creating command buffer");
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
         if (!enc) return set_err(err, "command_encoder", "failed creating compute encoder");
-        impl_->encode_gemv(enc, view, bufs, f11_variant, stats);
+        impl_->encode_gemv(enc, nullptr, view, bufs, f11_variant, stats);
         [enc endEncoding];
         return wait_and_check_cmd(cmd, view.layout == WeightLayout::kBf16RowMajor ? "gemv_bf16_k_view" : "gemv_f11_k_view",
                                   err);
@@ -1047,10 +1410,20 @@ bool Dispatcher::time_gemv_batch(const ProjectionView *views,
     @autoreleasepool {
         id<MTLCommandBuffer> cmd = [impl_->queue commandBuffer];
         if (!cmd) return set_err(err, "command_buffer", "failed creating command buffer");
-        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         if (!enc) return set_err(err, "command_encoder", "failed creating compute encoder");
+        EncoderState enc_state;
+        enc_state.wave_uses.reserve(uses.size());
         for (size_t i = 0; i < count; ++i) {
-            impl_->encode_gemv(enc, views[i], bufs[i], f11_variant, nullptr);
+            SliceUse du[6];
+            size_t dn = 0;
+            du[dn++] = {views[i].weights, false};
+            du[dn++] = {views[i].input, false};
+            if (views[i].layout == WeightLayout::kF11K) du[dn++] = {views[i].exceptions, false};
+            if ((views[i].output_flags & kOutputBf16) != 0) du[dn++] = {views[i].output_bf16, true};
+            if ((views[i].output_flags & kOutputF32) != 0) du[dn++] = {views[i].output_f32, true};
+            enc_state.prepare_wave(enc, du, dn);
+            impl_->encode_gemv(enc, &enc_state, views[i], bufs[i], f11_variant, nullptr);
         }
         [enc endEncoding];
         const auto t0 = std::chrono::steady_clock::now();
@@ -1087,6 +1460,7 @@ bool Dispatcher::Impl::check_swiglu(const SwiGluView &view, const SwiGluBuffers 
 }
 
 void Dispatcher::Impl::encode_swiglu(id<MTLComputeCommandEncoder> enc,
+                                     EncoderState *enc_state,
                                      const SwiGluView &view,
                                      const SwiGluBuffers &bufs) const {
     const bool has_bf16 = (view.output_flags & kOutputBf16) != 0;
@@ -1105,12 +1479,21 @@ void Dispatcher::Impl::encode_swiglu(id<MTLComputeCommandEncoder> enc,
         view.count,
         0u,
     };
-    [enc setComputePipelineState:pso_swiglu];
-    [enc setBuffer:bufs.gate_up_bf16->impl_->mtl_buf offset:0 atIndex:0];
-    [enc setBuffer:(has_bf16 ? bufs.mid_bf16->impl_->mtl_buf : dummy_buf) offset:0 atIndex:1];
-    [enc setBuffer:(has_mid_f32 ? bufs.mid_f32->impl_->mtl_buf : dummy_buf) offset:0 atIndex:2];
-    [enc setBuffer:(has_silu_f32 ? bufs.silu_f32->impl_->mtl_buf : dummy_buf) offset:0 atIndex:3];
-    [enc setBytes:&params length:sizeof(params) atIndex:4];
+    auto set_pso = [&](id<MTLComputePipelineState> p) {
+        if (enc_state) enc_state->set_pso(enc, p);
+        else [enc setComputePipelineState:p];
+    };
+    auto set_buf = [&](NSUInteger idx, id<MTLBuffer> b) {
+        if (enc_state) enc_state->set_buf(enc, idx, b);
+        else [enc setBuffer:b offset:0 atIndex:idx];
+    };
+    set_pso(pso_swiglu);
+    set_buf(0, bufs.gate_up_bf16->impl_->mtl_buf);
+    set_buf(1, has_bf16 ? bufs.mid_bf16->impl_->mtl_buf : dummy_buf);
+    set_buf(2, has_mid_f32 ? bufs.mid_f32->impl_->mtl_buf : dummy_buf);
+    set_buf(3, has_silu_f32 ? bufs.silu_f32->impl_->mtl_buf : dummy_buf);
+    if (enc_state) enc_state->set_bytes(enc, 4, &params, sizeof(params));
+    else [enc setBytes:&params length:sizeof(params) atIndex:4];
     const NSUInteger tgs = static_cast<NSUInteger>((inter_u * view.count + 255ull) / 256ull);
     [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
@@ -1138,6 +1521,7 @@ bool Dispatcher::Impl::check_weighted_sum(const WeightedSumView &view,
 }
 
 void Dispatcher::Impl::encode_weighted_sum(id<MTLComputeCommandEncoder> enc,
+                                           EncoderState *enc_state,
                                            const WeightedSumView &view,
                                            const WeightedSumBuffers &bufs) const {
     const bool has_bf16 = (view.output_flags & kOutputBf16) != 0;
@@ -1156,12 +1540,21 @@ void Dispatcher::Impl::encode_weighted_sum(id<MTLComputeCommandEncoder> enc,
     params.output_flags = view.output_flags;
     for (uint32_t t = 0; t < view.count; ++t) params.weights[t] = view.weights[t];
 
-    [enc setComputePipelineState:pso_weighted_sum];
-    [enc setBuffer:bufs.inputs_bf16->impl_->mtl_buf offset:0 atIndex:0];
-    [enc setBuffer:(has_bf16 ? bufs.sum_bf16->impl_->mtl_buf : dummy_buf) offset:0 atIndex:1];
-    [enc setBuffer:(has_f32 ? bufs.sum_f32->impl_->mtl_buf : dummy_buf) offset:0 atIndex:2];
-    [enc setBuffer:(has_terms ? bufs.terms_bf16->impl_->mtl_buf : dummy_buf) offset:0 atIndex:3];
-    [enc setBytes:&params length:sizeof(params) atIndex:4];
+    auto set_pso = [&](id<MTLComputePipelineState> p) {
+        if (enc_state) enc_state->set_pso(enc, p);
+        else [enc setComputePipelineState:p];
+    };
+    auto set_buf = [&](NSUInteger idx, id<MTLBuffer> b) {
+        if (enc_state) enc_state->set_buf(enc, idx, b);
+        else [enc setBuffer:b offset:0 atIndex:idx];
+    };
+    set_pso(pso_weighted_sum);
+    set_buf(0, bufs.inputs_bf16->impl_->mtl_buf);
+    set_buf(1, has_bf16 ? bufs.sum_bf16->impl_->mtl_buf : dummy_buf);
+    set_buf(2, has_f32 ? bufs.sum_f32->impl_->mtl_buf : dummy_buf);
+    set_buf(3, has_terms ? bufs.terms_bf16->impl_->mtl_buf : dummy_buf);
+    if (enc_state) enc_state->set_bytes(enc, 4, &params, sizeof(params));
+    else [enc setBytes:&params length:sizeof(params) atIndex:4];
     const NSUInteger tgs = static_cast<NSUInteger>((dim_u + 255ull) / 256ull);
     [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
@@ -1190,6 +1583,7 @@ bool Dispatcher::Impl::check_combine(const CombineView &view, const CombineBuffe
 }
 
 void Dispatcher::Impl::encode_combine(id<MTLComputeCommandEncoder> enc,
+                                      EncoderState *enc_state,
                                       const CombineView &view,
                                       const CombineBuffers &bufs) const {
     const bool has_out = (view.output_flags & kOutputBf16) != 0;
@@ -1206,14 +1600,23 @@ void Dispatcher::Impl::encode_combine(id<MTLComputeCommandEncoder> enc,
     params.dim = static_cast<uint32_t>(view.dim);
     params.output_flags = view.output_flags;
 
-    [enc setComputePipelineState:pso_combine];
-    [enc setBuffer:bufs.gate_bf16->impl_->mtl_buf offset:0 atIndex:0];
-    [enc setBuffer:bufs.shared_bf16->impl_->mtl_buf offset:0 atIndex:1];
-    [enc setBuffer:(has_out ? bufs.routed_bf16->impl_->mtl_buf : dummy_buf) offset:0 atIndex:2];
-    [enc setBuffer:(has_out ? bufs.out_bf16->impl_->mtl_buf : dummy_buf) offset:0 atIndex:3];
-    [enc setBuffer:(has_gated ? bufs.gated_bf16->impl_->mtl_buf : dummy_buf) offset:0 atIndex:4];
-    [enc setBuffer:(has_sig ? bufs.sig_f32->impl_->mtl_buf : dummy_buf) offset:0 atIndex:5];
-    [enc setBytes:&params length:sizeof(params) atIndex:6];
+    auto set_pso = [&](id<MTLComputePipelineState> p) {
+        if (enc_state) enc_state->set_pso(enc, p);
+        else [enc setComputePipelineState:p];
+    };
+    auto set_buf = [&](NSUInteger idx, id<MTLBuffer> b) {
+        if (enc_state) enc_state->set_buf(enc, idx, b);
+        else [enc setBuffer:b offset:0 atIndex:idx];
+    };
+    set_pso(pso_combine);
+    set_buf(0, bufs.gate_bf16->impl_->mtl_buf);
+    set_buf(1, bufs.shared_bf16->impl_->mtl_buf);
+    set_buf(2, has_out ? bufs.routed_bf16->impl_->mtl_buf : dummy_buf);
+    set_buf(3, has_out ? bufs.out_bf16->impl_->mtl_buf : dummy_buf);
+    set_buf(4, has_gated ? bufs.gated_bf16->impl_->mtl_buf : dummy_buf);
+    set_buf(5, has_sig ? bufs.sig_f32->impl_->mtl_buf : dummy_buf);
+    if (enc_state) enc_state->set_bytes(enc, 6, &params, sizeof(params));
+    else [enc setBytes:&params length:sizeof(params) atIndex:6];
     const NSUInteger tgs = static_cast<NSUInteger>((dim_u + 255ull) / 256ull);
     [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
@@ -1252,8 +1655,10 @@ bool Dispatcher::begin_batch(CommandBatch &batch, ComputeError &err) const {
         auto b = std::make_unique<CommandBatch::Impl>();
         b->cmd = [impl_->queue commandBuffer];
         if (!b->cmd) return set_err(err, "command_buffer", "failed creating command buffer");
-        b->enc = [b->cmd computeCommandEncoder];
+        b->enc = [b->cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         if (!b->enc) return set_err(err, "command_encoder", "failed creating compute encoder");
+        b->uses.reserve(32);
+        b->enc_state.wave_uses.reserve(32);
         b->dispatcher_state = impl_->state;
         {
             std::lock_guard<std::mutex> lock(impl_->state->mu);
@@ -1279,8 +1684,16 @@ bool Dispatcher::encode_gemv(CommandBatch &batch,
         b->fail_encoding();
         return false;
     }
-    impl_->encode_gemv(b->enc, view, bufs, f11_variant, nullptr);
-    append_gemv_uses(view, nullptr, b->uses);
+    SliceUse du[5];
+    size_t dn = 0;
+    du[dn++] = {view.weights, false};
+    du[dn++] = {view.input, false};
+    if (view.layout == WeightLayout::kF11K) du[dn++] = {view.exceptions, false};
+    if ((view.output_flags & kOutputBf16) != 0) du[dn++] = {view.output_bf16, true};
+    if ((view.output_flags & kOutputF32) != 0) du[dn++] = {view.output_f32, true};
+    b->enc_state.prepare_wave(b->enc, du, dn);
+    impl_->encode_gemv(b->enc, &b->enc_state, view, bufs, f11_variant, nullptr);
+    append_unique_uses(b->uses, du, dn);
     if (view.layout == WeightLayout::kF11K) {
         b->f11_bindings.push_back(
             EncodedF11Binding{bufs.weights->impl_->f11_k_bindings, view.weights.offset_bytes, f11_token});
@@ -1299,11 +1712,15 @@ bool Dispatcher::encode_swiglu(CommandBatch &batch,
         b->fail_encoding();
         return false;
     }
-    impl_->encode_swiglu(b->enc, view, bufs);
-    b->uses.push_back({view.gate_up_bf16, false});
-    if ((view.output_flags & kOutputBf16) != 0) b->uses.push_back({view.mid_bf16, true});
-    if ((view.output_flags & kOutputF32) != 0) b->uses.push_back({view.mid_f32, true});
-    if ((view.output_flags & kOutputAuxF32) != 0) b->uses.push_back({view.silu_f32, true});
+    SliceUse du[4];
+    size_t dn = 0;
+    du[dn++] = {view.gate_up_bf16, false};
+    if ((view.output_flags & kOutputBf16) != 0) du[dn++] = {view.mid_bf16, true};
+    if ((view.output_flags & kOutputF32) != 0) du[dn++] = {view.mid_f32, true};
+    if ((view.output_flags & kOutputAuxF32) != 0) du[dn++] = {view.silu_f32, true};
+    b->enc_state.prepare_wave(b->enc, du, dn);
+    impl_->encode_swiglu(b->enc, &b->enc_state, view, bufs);
+    append_unique_uses(b->uses, du, dn);
     ++b->dispatches;
     return true;
 }
@@ -1318,11 +1735,15 @@ bool Dispatcher::encode_weighted_sum(CommandBatch &batch,
         b->fail_encoding();
         return false;
     }
-    impl_->encode_weighted_sum(b->enc, view, bufs);
-    b->uses.push_back({view.inputs_bf16, false});
-    if ((view.output_flags & kOutputBf16) != 0) b->uses.push_back({view.sum_bf16, true});
-    if ((view.output_flags & kOutputF32) != 0) b->uses.push_back({view.sum_f32, true});
-    if ((view.output_flags & kOutputTerms) != 0) b->uses.push_back({view.terms_bf16, true});
+    SliceUse du[4];
+    size_t dn = 0;
+    du[dn++] = {view.inputs_bf16, false};
+    if ((view.output_flags & kOutputBf16) != 0) du[dn++] = {view.sum_bf16, true};
+    if ((view.output_flags & kOutputF32) != 0) du[dn++] = {view.sum_f32, true};
+    if ((view.output_flags & kOutputTerms) != 0) du[dn++] = {view.terms_bf16, true};
+    b->enc_state.prepare_wave(b->enc, du, dn);
+    impl_->encode_weighted_sum(b->enc, &b->enc_state, view, bufs);
+    append_unique_uses(b->uses, du, dn);
     ++b->dispatches;
     return true;
 }
@@ -1337,15 +1758,689 @@ bool Dispatcher::encode_combine(CommandBatch &batch,
         b->fail_encoding();
         return false;
     }
-    impl_->encode_combine(b->enc, view, bufs);
-    b->uses.push_back({view.gate_bf16, false});
-    b->uses.push_back({view.shared_bf16, false});
+    SliceUse du[6];
+    size_t dn = 0;
+    du[dn++] = {view.gate_bf16, false};
+    du[dn++] = {view.shared_bf16, false};
     if ((view.output_flags & kOutputBf16) != 0) {
-        b->uses.push_back({view.routed_bf16, false});
-        b->uses.push_back({view.out_bf16, true});
+        du[dn++] = {view.routed_bf16, false};
+        du[dn++] = {view.out_bf16, true};
     }
-    if ((view.output_flags & kOutputGated) != 0) b->uses.push_back({view.gated_bf16, true});
-    if ((view.output_flags & kOutputAuxF32) != 0) b->uses.push_back({view.sig_f32, true});
+    if ((view.output_flags & kOutputGated) != 0) du[dn++] = {view.gated_bf16, true};
+    if ((view.output_flags & kOutputAuxF32) != 0) du[dn++] = {view.sig_f32, true};
+    b->enc_state.prepare_wave(b->enc, du, dn);
+    impl_->encode_combine(b->enc, &b->enc_state, view, bufs);
+    append_unique_uses(b->uses, du, dn);
+    ++b->dispatches;
+    return true;
+}
+
+bool Dispatcher::encode_gemv_batch_fused(CommandBatch &batch,
+                                         const ProjectionView *views,
+                                         const ProjectionBuffers *bufs,
+                                         size_t count,
+                                         ComputeError &err) const {
+    if (!has_resident_kernels()) return set_err(err, "kernels", "resident operations require throughput.metal");
+    CommandBatch::Impl *b = impl_->open_batch(batch, err);
+    if (!b) return false;
+    if (!views || !bufs || count == 0 || count > 8u) {
+        b->fail_encoding();
+        return set_err(err, "batch", "encode_gemv_batch_fused takes 1 to 8 projections");
+    }
+    const WeightLayout layout = views[0].layout;
+    const int32_t rows = views[0].rows;
+    const int32_t k = views[0].k;
+    const uint32_t flags = views[0].output_flags;
+    const bool is_f11 = (layout == WeightLayout::kF11K);
+    if (layout != WeightLayout::kBf16RowMajor && !is_f11) {
+        b->fail_encoding();
+        return set_err(err, "layout", "unsupported weight layout for fused batch GEMV");
+    }
+    std::vector<EncodedF11Binding> new_bindings;
+    std::vector<SliceUse> du;
+    du.reserve(count * 5u);
+    for (size_t i = 0; i < count; ++i) {
+        F11KBindingToken tok = kInvalidF11KBindingToken;
+        if (!impl_->check_gemv(views[i], bufs[i], {F11DecodeKind::kDec4Words, 0}, nullptr, err, &tok)) {
+            b->fail_encoding();
+            return false;
+        }
+        if (views[i].layout != layout || views[i].rows != rows || views[i].k != k || views[i].output_flags != flags) {
+            b->fail_encoding();
+            return set_err(err, "batch", "fused batch projections must share layout, shape, and output_flags");
+        }
+        if (i > 0 &&
+            (bufs[i].weights->id() != bufs[0].weights->id() || bufs[i].input->id() != bufs[0].input->id() ||
+             ((flags & kOutputBf16) != 0 && bufs[i].output_bf16->id() != bufs[0].output_bf16->id()) ||
+             ((flags & kOutputF32) != 0 && bufs[i].output_f32->id() != bufs[0].output_f32->id()) ||
+             (is_f11 && (bufs[i].exceptions->id() != bufs[0].exceptions->id() ||
+                         views[i].exceptions.offset_bytes != views[0].exceptions.offset_bytes)))) {
+            b->fail_encoding();
+            return set_err(err, "batch", "fused batch projections must share backing DeviceBuffers and exception slice offset");
+        }
+        append_gemv_uses(views[i], nullptr, du);
+        if (is_f11) {
+            new_bindings.push_back(
+                EncodedF11Binding{bufs[i].weights->impl_->f11_k_bindings, views[i].weights.offset_bytes, tok});
+        }
+    }
+
+    const bool has_bf16 = (flags & kOutputBf16) != 0;
+    const bool has_f32 = (flags & kOutputF32) != 0;
+    id<MTLBuffer> y16_buf = has_bf16 ? bufs[0].output_bf16->impl_->mtl_buf : impl_->dummy_buf;
+    id<MTLBuffer> y32_buf = has_f32 ? bufs[0].output_f32->impl_->mtl_buf : impl_->dummy_buf;
+
+    if (!disjoint_writes(du.data(), du.size(), err)) {
+        b->fail_encoding();
+        return false;
+    }
+    b->enc_state.prepare_wave(b->enc, du.data(), du.size());
+    if (is_f11) {
+        GemvF11BatchParams bp{};
+        bp.exc_offset_bytes = views[0].exceptions.offset_bytes;
+        bp.rows = static_cast<uint32_t>(rows);
+        bp.k = static_cast<uint32_t>(k);
+        bp.output_flags = flags;
+        bp.count = static_cast<uint32_t>(count);
+        for (size_t i = 0; i < count; ++i) {
+            bp.slots[i].w_offset_bytes = views[i].weights.offset_bytes;
+            bp.slots[i].exc_base_sub = exception_base_sub(views[i].exception_mode, views[i].exception_base);
+            bp.slots[i].x_offset_bytes = views[i].input.offset_bytes;
+            bp.slots[i].y_bf16_offset_bytes = has_bf16 ? views[i].output_bf16.offset_bytes : 0ull;
+            bp.slots[i].y_f32_offset_bytes = has_f32 ? views[i].output_f32.offset_bytes : 0ull;
+        }
+        b->enc_state.set_pso(b->enc, impl_->pso_gemv_f11_batched);
+        b->enc_state.set_buf(b->enc, 0, bufs[0].weights->impl_->mtl_buf);
+        b->enc_state.set_buf(b->enc, 1, bufs[0].exceptions->impl_->mtl_buf);
+        b->enc_state.set_buf(b->enc, 2, bufs[0].input->impl_->mtl_buf);
+        b->enc_state.set_buf(b->enc, 3, y16_buf);
+        b->enc_state.set_buf(b->enc, 4, y32_buf);
+        b->enc_state.set_buf(b->enc, 5, impl_->dummy_buf);
+        b->enc_state.set_bytes(b->enc, 6, &bp, sizeof(bp));
+        const NSUInteger tgs = static_cast<NSUInteger>((static_cast<uint64_t>(rows) + 7ull) / 8ull);
+        [b->enc dispatchThreadgroups:MTLSizeMake(tgs, count, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    } else {
+        GemvBf16BatchParams bp{};
+        bp.rows = static_cast<uint32_t>(rows);
+        bp.k = static_cast<uint32_t>(k);
+        bp.output_flags = flags;
+        bp.count = static_cast<uint32_t>(count);
+        for (size_t i = 0; i < count; ++i) {
+            bp.slots[i].w_offset_bytes = views[i].weights.offset_bytes;
+            bp.slots[i].x_offset_bytes = views[i].input.offset_bytes;
+            bp.slots[i].y_bf16_offset_bytes = has_bf16 ? views[i].output_bf16.offset_bytes : 0ull;
+            bp.slots[i].y_f32_offset_bytes = has_f32 ? views[i].output_f32.offset_bytes : 0ull;
+        }
+        b->enc_state.set_pso(b->enc, impl_->pso_gemv_bf16_batched);
+        b->enc_state.set_buf(b->enc, 0, bufs[0].weights->impl_->mtl_buf);
+        b->enc_state.set_buf(b->enc, 1, bufs[0].input->impl_->mtl_buf);
+        b->enc_state.set_buf(b->enc, 2, y16_buf);
+        b->enc_state.set_buf(b->enc, 3, y32_buf);
+        b->enc_state.set_bytes(b->enc, 4, &bp, sizeof(bp));
+        const NSUInteger tgs = static_cast<NSUInteger>((static_cast<uint64_t>(rows) + 15ull) / 16ull);
+        [b->enc dispatchThreadgroups:MTLSizeMake(tgs, count, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+    append_unique_uses(b->uses, du.data(), du.size());
+    b->f11_bindings.insert(b->f11_bindings.end(), new_bindings.begin(), new_bindings.end());
+    ++b->dispatches;
+    return true;
+}
+
+bool Dispatcher::encode_route_select(CommandBatch &batch,
+                                     const RouteSelectView &view,
+                                     const RouteSelectBuffers &bufs,
+                                     ComputeError &err) const {
+    if (!has_resident_kernels()) return set_err(err, "kernels", "resident operations require throughput.metal");
+    CommandBatch::Impl *b = impl_->open_batch(batch, err);
+    if (!b) return false;
+    if (view.num_experts < 32u || view.num_experts > 1024u || (view.num_experts % 32u) != 0u ||
+        view.top_k == 0u || view.top_k > kMaxWeightedSumTerms || view.top_k > view.num_experts || view.cols == 0u) {
+        b->fail_encoding();
+        return set_err(err, "route_select", "invalid num_experts, top_k, or cols");
+    }
+    const uint64_t logits_col_bytes = static_cast<uint64_t>(view.num_experts) * 2ull;
+    const uint64_t logits_stride = view.logits_col_stride_bytes != 0 ? view.logits_col_stride_bytes : logits_col_bytes;
+    const uint64_t out_stride = view.out_col_stride_bytes != 0 ? view.out_col_stride_bytes : sizeof(RouteResultDevice);
+    if (!view.slot_table || !valid_stride(view.cols, logits_stride, logits_col_bytes, 2) ||
+        !valid_stride(view.cols, out_stride, sizeof(RouteResultDevice), 4)) {
+        b->fail_encoding();
+        return set_err(err, "route_select", "missing slot table or invalid column stride");
+    }
+    if (!validate_buffer_slice(view.logits_bf16, (view.cols - 1ull) * logits_stride + logits_col_bytes, 2ull, "logits_bf16", err) ||
+        !validate_buffer_slice(view.routes_out, (view.cols - 1ull) * out_stride + sizeof(RouteResultDevice), 4ull, "routes_out", err) ||
+        !impl_->check_buf_matches(bufs.logits_bf16, view.logits_bf16, "logits_bf16", err) ||
+        !impl_->check_buf_matches(bufs.routes_out, view.routes_out, "routes_out", err)) {
+        b->fail_encoding();
+        return false;
+    }
+    const SliceUse du[] = {{view.logits_bf16, false}, {view.routes_out, true}};
+    if (!disjoint_writes(du, 2, err)) {
+        b->fail_encoding();
+        return false;
+    }
+    b->enc_state.prepare_wave(b->enc, du, 2);
+    RouteSelectViewParams p{
+        view.logits_bf16.offset_bytes,
+        logits_stride,
+        view.routes_out.offset_bytes,
+        out_stride,
+        view.num_experts,
+        view.top_k,
+        view.cols,
+        0u,
+    };
+    b->enc_state.set_pso(b->enc, impl_->pso_route_select);
+    b->enc_state.set_buf(b->enc, 0, bufs.logits_bf16->impl_->mtl_buf);
+    if (!b->bind_table(1, view.slot_table, view.num_experts * sizeof(uint32_t), err)) return false;
+    b->enc_state.set_buf(b->enc, 2, bufs.routes_out->impl_->mtl_buf);
+    b->enc_state.set_bytes(b->enc, 3, &p, sizeof(p));
+    [b->enc dispatchThreadgroups:MTLSizeMake(view.cols, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    append_unique_uses(b->uses, du, 2);
+    ++b->dispatches;
+    return true;
+}
+
+bool Dispatcher::encode_gemv_routed(CommandBatch &batch,
+                                    const RoutedGemvView &view,
+                                    const RoutedGemvBuffers &bufs,
+                                    ComputeError &err) const {
+    if (!has_resident_kernels()) return set_err(err, "kernels", "resident operations require throughput.metal");
+    CommandBatch::Impl *b = impl_->open_batch(batch, err);
+    if (!b) return false;
+    if (view.rows < 4 || (view.rows % 4) != 0 || view.k < 512 || (view.k % 512) != 0 ||
+        view.top_k == 0 || view.top_k > kMaxWeightedSumTerms ||
+        view.output_flags == 0 || (view.output_flags & ~(kOutputBf16 | kOutputF32)) != 0 ||
+        (view.layout != WeightLayout::kF11K && view.layout != WeightLayout::kBf16RowMajor)) {
+        b->fail_encoding();
+        return set_err(err, "routed_gemv", "invalid RoutedGemvView shape, layout, top_k, or output_flags");
+    }
+    const bool is_f11 = (view.layout == WeightLayout::kF11K);
+    const bool has_bf16 = (view.output_flags & kOutputBf16) != 0;
+    const bool has_f32 = (view.output_flags & kOutputF32) != 0;
+    const uint64_t x_bytes = uint64_t(view.k) * 2u;
+    const uint64_t y_bytes = uint64_t(view.rows) * 2u;
+    if (!view.slots || view.slot_count < view.top_k || view.slot_count > 256 ||
+        (view.x_rank_stride_bytes && !valid_stride(view.top_k, view.x_rank_stride_bytes, x_bytes, 16)) ||
+        (has_bf16 && !valid_stride(view.top_k, view.y16_rank_stride_bytes, y_bytes, 2)) ||
+        (has_f32 && !valid_stride(view.top_k, view.y32_rank_stride_bytes, y_bytes * 2u, 4))) {
+        b->fail_encoding();
+        return set_err(err, "routed_gemv", "invalid resident count or rank stride");
+    }
+    const uint64_t last = view.top_k - 1u;
+    if (!validate_buffer_slice(view.input, last * view.x_rank_stride_bytes + x_bytes, 16, "input", err) ||
+        (has_bf16 && !validate_buffer_slice(view.output_bf16, last * view.y16_rank_stride_bytes + y_bytes,
+                                           2, "output_bf16", err)) ||
+        (has_f32 && !validate_buffer_slice(view.output_f32, last * view.y32_rank_stride_bytes + y_bytes * 2u,
+                                          4, "output_f32", err)) ||
+        !validate_buffer_slice(view.routes, sizeof(RouteResultDevice), 4, "routes", err) ||
+        !impl_->check_buf_matches(bufs.routes, view.routes, "routes", err)) {
+        b->fail_encoding();
+        return false;
+    }
+    std::vector<SliceUse> du;
+    du.reserve(5 + view.slot_count);
+    du.push_back({view.routes, false});
+    du.push_back({view.input, false});
+    if (is_f11) du.push_back({view.exceptions, false});
+    if (has_bf16) du.push_back({view.output_bf16, true});
+    if (has_f32) du.push_back({view.output_f32, true});
+
+    // Snapshot the checked offsets. A mutable device table must never bypass binding validation.
+    RoutedSlotDesc descs[256];
+    Impl::ProjectionAllocations allocations{};
+    if (is_f11 && b->f11_bindings.empty()) b->f11_bindings.reserve(view.slot_count);
+    const ProjectionBuffers pb{bufs.weights, bufs.exceptions, bufs.input, bufs.output_bf16, bufs.output_f32};
+    for (uint32_t i = 0; i < view.slot_count; ++i) {
+        ProjectionView proj = view.slots[i];
+        proj.rows = view.rows;
+        proj.k = view.k;
+        proj.layout = view.layout;
+        proj.exceptions = view.exceptions;
+        proj.input = view.input;
+        proj.output_bf16 = view.output_bf16;
+        proj.output_f32 = view.output_f32;
+        proj.output_flags = view.output_flags;
+        F11KBindingToken token{};
+        if (!impl_->check_gemv(proj, pb, kF11ControlVariant, nullptr, err, &token, &allocations)) {
+            b->fail_encoding();
+            return false;
+        }
+        du.push_back({proj.weights, false});
+        if (is_f11) {
+            b->f11_bindings.push_back({bufs.weights->impl_->f11_k_bindings, proj.weights.offset_bytes, token});
+        }
+        const uint64_t sub = exception_base_sub(proj.exception_mode, proj.exception_base);
+        if (sub > UINT32_MAX) {
+            b->fail_encoding();
+            return set_err(err, "exception_base", "exception base exceeds device cursor range");
+        }
+        descs[i] = {proj.weights.offset_bytes, static_cast<uint32_t>(sub), proj.expert_id};
+    }
+    if (!disjoint_writes(du.data(), du.size(), err)) {
+        b->fail_encoding();
+        return false;
+    }
+    if (!b->bind_fault(8, err)) return false;
+    b->enc_state.prepare_wave(b->enc, du.data(), du.size());
+
+    GemvRoutedViewParams p{
+        is_f11 ? view.exceptions.offset_bytes : 0ull,
+        view.input.offset_bytes,
+        view.x_rank_stride_bytes,
+        has_bf16 ? view.output_bf16.offset_bytes : 0ull,
+        view.y16_rank_stride_bytes,
+        has_f32 ? view.output_f32.offset_bytes : 0ull,
+        view.y32_rank_stride_bytes,
+        view.routes.offset_bytes,
+        view.slot_count,
+        static_cast<uint32_t>(view.rows),
+        static_cast<uint32_t>(view.k),
+        view.output_flags,
+        view.top_k,
+    };
+    id<MTLBuffer> y16_buf = has_bf16 ? bufs.output_bf16->impl_->mtl_buf : impl_->dummy_buf;
+    id<MTLBuffer> y32_buf = has_f32 ? bufs.output_f32->impl_->mtl_buf : impl_->dummy_buf;
+    if (is_f11) {
+        b->enc_state.set_pso(b->enc, impl_->pso_gemv_f11_routed);
+        b->enc_state.set_buf(b->enc, 0, bufs.weights->impl_->mtl_buf);
+        b->enc_state.set_buf(b->enc, 1, bufs.exceptions->impl_->mtl_buf);
+        b->enc_state.set_buf(b->enc, 2, bufs.input->impl_->mtl_buf);
+        b->enc_state.set_buf(b->enc, 3, y16_buf);
+        b->enc_state.set_buf(b->enc, 4, y32_buf);
+        b->enc_state.set_buf(b->enc, 5, bufs.routes->impl_->mtl_buf);
+        if (!b->bind_table(6, descs, view.slot_count * sizeof(RoutedSlotDesc), err)) return false;
+        b->enc_state.set_bytes(b->enc, 7, &p, sizeof(p));
+        const NSUInteger tgs = static_cast<NSUInteger>((static_cast<uint64_t>(view.rows) + 7ull) / 8ull);
+        [b->enc dispatchThreadgroups:MTLSizeMake(tgs, view.top_k, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    } else {
+        b->enc_state.set_pso(b->enc, impl_->pso_gemv_bf16_routed);
+        b->enc_state.set_buf(b->enc, 0, bufs.weights->impl_->mtl_buf);
+        b->enc_state.set_buf(b->enc, 1, bufs.input->impl_->mtl_buf);
+        b->enc_state.set_buf(b->enc, 2, y16_buf);
+        b->enc_state.set_buf(b->enc, 3, y32_buf);
+        b->enc_state.set_buf(b->enc, 4, bufs.routes->impl_->mtl_buf);
+        if (!b->bind_table(5, descs, view.slot_count * sizeof(RoutedSlotDesc), err)) return false;
+        b->enc_state.set_bytes(b->enc, 6, &p, sizeof(p));
+        const NSUInteger tgs = static_cast<NSUInteger>((static_cast<uint64_t>(view.rows) + 15ull) / 16ull);
+        [b->enc dispatchThreadgroups:MTLSizeMake(tgs, view.top_k, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+    // GPU routing can choose any resident slot. The ledger accepts repeated
+    // reads, so retain the exact ranges without a quadratic duplicate search.
+    b->uses.insert(b->uses.end(), du.begin(), du.end());
+    ++b->dispatches;
+    return true;
+}
+
+bool Dispatcher::encode_weighted_sum_combine(CommandBatch &batch,
+                                             const WeightedSumCombineView &view,
+                                             const WeightedSumCombineBuffers &bufs,
+                                             ComputeError &err) const {
+    if (!has_resident_kernels()) return set_err(err, "kernels", "resident operations require throughput.metal");
+    CommandBatch::Impl *b = impl_->open_batch(batch, err);
+    if (!b) return false;
+    const uint64_t dim_u = static_cast<uint64_t>(view.dim);
+    const uint64_t stride = view.input_stride_elems != 0 ? view.input_stride_elems : dim_u;
+    const bool has_out = (view.output_flags & kOutputBf16) != 0;
+    const bool has_routed = (view.output_flags & 64u) != 0;
+    if (view.dim <= 0 || !view.output_flags || (view.output_flags & ~(kOutputBf16 | 64u)) ||
+        view.count == 0 || view.count > kMaxWeightedSumTerms || stride > UINT64_MAX / 2 ||
+        !valid_stride(view.count, stride * 2, dim_u * 2, 2)) {
+        b->fail_encoding();
+        return set_err(err, "combine", "invalid dimension, flags, count or stride");
+    }
+    if (!validate_buffer_slice(view.inputs_bf16, ((view.count - 1ull) * stride + dim_u) * 2ull, 2ull, "inputs_bf16", err) ||
+        !validate_buffer_slice(view.gate_bf16, 2ull, 2ull, "gate_bf16", err) ||
+        !validate_buffer_slice(view.shared_bf16, dim_u * 2ull, 2ull, "shared_bf16", err) ||
+        (has_out && !validate_buffer_slice(view.out_bf16, dim_u * 2ull, 2ull, "out_bf16", err)) ||
+        (has_routed && !validate_buffer_slice(view.routed_bf16, dim_u * 2ull, 2ull, "routed_bf16", err)) ||
+        (view.use_device_routes && !validate_buffer_slice(view.routes, sizeof(RouteResultDevice), 4ull, "routes", err)) ||
+        !impl_->check_buf_matches(bufs.inputs_bf16, view.inputs_bf16, "inputs_bf16", err) ||
+        !impl_->check_buf_matches(bufs.gate_bf16, view.gate_bf16, "gate_bf16", err) ||
+        !impl_->check_buf_matches(bufs.shared_bf16, view.shared_bf16, "shared_bf16", err) ||
+        (has_out && !impl_->check_buf_matches(bufs.out_bf16, view.out_bf16, "out_bf16", err)) ||
+        (has_routed && !impl_->check_buf_matches(bufs.routed_bf16, view.routed_bf16, "routed_bf16", err)) ||
+        (view.use_device_routes && !impl_->check_buf_matches(bufs.routes, view.routes, "routes", err))) {
+        b->fail_encoding();
+        return false;
+    }
+    SliceUse du[6];
+    size_t dn = 0;
+    du[dn++] = {view.inputs_bf16, false};
+    du[dn++] = {view.gate_bf16, false};
+    du[dn++] = {view.shared_bf16, false};
+    if (view.use_device_routes) du[dn++] = {view.routes, false};
+    if (has_out) du[dn++] = {view.out_bf16, true};
+    if (has_routed) du[dn++] = {view.routed_bf16, true};
+    if (!disjoint_writes(du, dn, err)) {
+        b->fail_encoding();
+        return false;
+    }
+    b->enc_state.prepare_wave(b->enc, du, dn);
+
+    WeightedSumCombineViewParams p{};
+    p.in_offset_bytes = view.inputs_bf16.offset_bytes;
+    p.in_stride_elems = stride;
+    p.gate_offset_bytes = view.gate_bf16.offset_bytes;
+    p.shared_offset_bytes = view.shared_bf16.offset_bytes;
+    p.out_offset_bytes = has_out ? view.out_bf16.offset_bytes : 0ull;
+    p.routed_bf16_offset_bytes = has_routed ? view.routed_bf16.offset_bytes : 0ull;
+    p.routes_offset_bytes = view.use_device_routes ? view.routes.offset_bytes : 0ull;
+    p.dim = static_cast<uint32_t>(view.dim);
+    p.count = view.count;
+    p.output_flags = view.output_flags;
+    p.use_device_routes = view.use_device_routes ? 1u : 0u;
+    for (uint32_t t = 0; t < view.count; ++t) p.weights[t] = view.weights[t];
+
+    b->enc_state.set_pso(b->enc, impl_->pso_wsum_combine);
+    b->enc_state.set_buf(b->enc, 0, bufs.inputs_bf16->impl_->mtl_buf);
+    b->enc_state.set_buf(b->enc, 1, bufs.gate_bf16->impl_->mtl_buf);
+    b->enc_state.set_buf(b->enc, 2, bufs.shared_bf16->impl_->mtl_buf);
+    b->enc_state.set_buf(b->enc, 3, has_out ? bufs.out_bf16->impl_->mtl_buf : impl_->dummy_buf);
+    b->enc_state.set_buf(b->enc, 4, has_routed ? bufs.routed_bf16->impl_->mtl_buf : impl_->dummy_buf);
+    b->enc_state.set_buf(b->enc, 5, view.use_device_routes ? bufs.routes->impl_->mtl_buf : impl_->dummy_buf);
+    b->enc_state.set_bytes(b->enc, 6, &p, sizeof(p));
+    const NSUInteger tgs = static_cast<NSUInteger>((dim_u + 255ull) / 256ull);
+    [b->enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    append_unique_uses(b->uses, du, dn);
+    ++b->dispatches;
+    return true;
+}
+
+bool Dispatcher::encode_gemv_f11_w(CommandBatch &batch,
+                                   const F11WView &view,
+                                   const F11WBuffers &bufs,
+                                   ComputeError &err) const {
+    if (!has_resident_kernels()) return set_err(err, "kernels", "resident operations require throughput.metal");
+    CommandBatch::Impl *b = impl_->open_batch(batch, err);
+    if (!b) return false;
+    if (!f11::shape_w(view.rows, view.k) ||
+        view.output_flags == 0 || (view.output_flags & ~(kOutputBf16 | kOutputF32)) != 0) {
+        b->fail_encoding();
+        return set_err(err, "shape", "F11 W GEMV requires rows>=4 (%4), k>=512 (%512), and valid output_flags");
+    }
+    const uint64_t dense_b = f11::dense_bytes_w(view.rows, view.k);
+    const uint64_t rec_b = static_cast<uint64_t>(view.rows) * f11::kRecW;
+    const uint64_t min_blk = dense_b + rec_b + f11::kSlack;
+    const bool has_bf16 = (view.output_flags & kOutputBf16) != 0;
+    const bool has_f32 = (view.output_flags & kOutputF32) != 0;
+    if (view.block.length_bytes >= min_blk && view.block.length_bytes - min_blk > UINT32_MAX - 8u) {
+        b->fail_encoding();
+        return set_err(err, "block", "W exception data exceeds cursor range");
+    }
+    if (!validate_buffer_slice(view.block, min_blk, 16ull, "block", err) ||
+        !validate_buffer_slice(view.input, static_cast<uint64_t>(view.k) * 2ull, 16ull, "input", err) ||
+        (has_bf16 && !validate_buffer_slice(view.output_bf16, static_cast<uint64_t>(view.rows) * 2ull, 2ull, "output_bf16", err)) ||
+        (has_f32 && !validate_buffer_slice(view.output_f32, static_cast<uint64_t>(view.rows) * 4ull, 4ull, "output_f32", err)) ||
+        !impl_->check_buf_matches(bufs.block, view.block, "block", err) ||
+        !impl_->check_buf_matches(bufs.input, view.input, "input", err) ||
+        (has_bf16 && !impl_->check_buf_matches(bufs.output_bf16, view.output_bf16, "output_bf16", err)) ||
+        (has_f32 && !impl_->check_buf_matches(bufs.output_f32, view.output_f32, "output_f32", err))) {
+        b->fail_encoding();
+        return false;
+    }
+    SliceUse du[4];
+    size_t dn = 0;
+    du[dn++] = {view.block, false};
+    du[dn++] = {view.input, false};
+    if (has_bf16) du[dn++] = {view.output_bf16, true};
+    if (has_f32) du[dn++] = {view.output_f32, true};
+    if (!disjoint_writes(du, dn, err)) {
+        b->fail_encoding();
+        return false;
+    }
+    b->enc_state.prepare_wave(b->enc, du, dn);
+
+    GemvF11WViewParams p{
+        view.block.offset_bytes,
+        view.block.offset_bytes + dense_b,
+        view.block.offset_bytes + dense_b + rec_b,
+        view.input.offset_bytes,
+        has_bf16 ? view.output_bf16.offset_bytes : 0ull,
+        has_f32 ? view.output_f32.offset_bytes : 0ull,
+        static_cast<uint32_t>(view.rows),
+        static_cast<uint32_t>(view.k),
+        view.output_flags,
+        static_cast<uint32_t>(view.block.length_bytes - min_blk),
+    };
+    if (!b->bind_fault(5, err)) return false;
+    b->enc_state.set_pso(b->enc, impl_->pso_gemv_f11_w);
+    b->enc_state.set_buf(b->enc, 0, bufs.block->impl_->mtl_buf);
+    b->enc_state.set_buf(b->enc, 1, bufs.input->impl_->mtl_buf);
+    b->enc_state.set_buf(b->enc, 2, has_bf16 ? bufs.output_bf16->impl_->mtl_buf : impl_->dummy_buf);
+    b->enc_state.set_buf(b->enc, 3, has_f32 ? bufs.output_f32->impl_->mtl_buf : impl_->dummy_buf);
+    b->enc_state.set_bytes(b->enc, 4, &p, sizeof(p));
+    const NSUInteger tgs = static_cast<NSUInteger>(static_cast<uint64_t>(view.rows) / 4ull);
+    [b->enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    append_unique_uses(b->uses, du, dn);
+    ++b->dispatches;
+    return true;
+}
+
+static int mc_index_for_nc(uint32_t nc) {
+    for (int i = 0; i < 5; ++i) {
+        if (nc == (2u << i)) return i;
+    }
+    return -1;
+}
+
+bool Dispatcher::encode_gemv_mc(CommandBatch &batch,
+                                const GemvMcView &view,
+                                const ProjectionBuffers &bufs,
+                                ComputeError &err) const {
+    if (!has_resident_kernels()) return set_err(err, "kernels", "resident operations require throughput.metal");
+    const ProjectionView &v = view.base;
+    if (view.nc == 1) return encode_gemv(batch, v, bufs, {F11DecodeKind::kDec4Words, 0}, err);
+    GemvBatchMcView multi{view.nc, 1, v.rows, v.k, v.output_flags, v.layout, v.exceptions, &v,
+                          view.x_col_stride_bytes, view.y16_col_stride_bytes, view.y32_col_stride_bytes};
+    return encode_gemv_batch_mc(batch, multi, &bufs, err);
+}
+
+bool Dispatcher::encode_gemv_batch_mc(CommandBatch &batch,
+                                      const GemvBatchMcView &view,
+                                      const ProjectionBuffers *bufs,
+                                      ComputeError &err) const {
+    if (!has_resident_kernels()) return set_err(err, "kernels", "resident operations require throughput.metal");
+    if (view.nc == 1u) {
+        return encode_gemv_batch_fused(batch, view.slots, bufs, view.count, err);
+    }
+    CommandBatch::Impl *b = impl_->open_batch(batch, err);
+    if (!b) return false;
+    const int mi = mc_index_for_nc(view.nc);
+    if (mi < 0 || !view.slots || !bufs || view.count == 0 || view.count > 8u) {
+        b->fail_encoding();
+        return set_err(err, "batch", "encode_gemv_batch_mc takes a power of two through 32 for nc and count in 1..8");
+    }
+    const bool is_f11 = (view.layout == WeightLayout::kF11K);
+    if (view.layout != WeightLayout::kBf16RowMajor && !is_f11) {
+        b->fail_encoding();
+        return set_err(err, "layout", "unsupported weight layout for multi-column batch GEMV");
+    }
+    const uint64_t k_u = static_cast<uint64_t>(view.k);
+    const uint64_t rows_u = static_cast<uint64_t>(view.rows);
+    const uint64_t x_st = view.x_col_stride_bytes != 0 ? view.x_col_stride_bytes : k_u * 2ull;
+    const uint64_t y16_st = view.y16_col_stride_bytes != 0 ? view.y16_col_stride_bytes : rows_u * 2ull;
+    const uint64_t y32_st = view.y32_col_stride_bytes != 0 ? view.y32_col_stride_bytes : rows_u * 4ull;
+    const bool has_bf16 = (view.output_flags & kOutputBf16) != 0;
+    const bool has_f32 = (view.output_flags & kOutputF32) != 0;
+    const uint64_t x_need = (view.nc - 1ull) * x_st + k_u * 2ull;
+    const uint64_t y16_need = (view.nc - 1ull) * y16_st + rows_u * 2ull;
+    const uint64_t y32_need = (view.nc - 1ull) * y32_st + rows_u * 4ull;
+    if (view.k <= 0 || view.rows <= 0 || !valid_stride(view.nc, x_st, k_u * 2u, 16) ||
+        (has_bf16 && !valid_stride(view.nc, y16_st, rows_u * 2u, 2)) ||
+        (has_f32 && !valid_stride(view.nc, y32_st, rows_u * 4u, 4))) {
+        b->fail_encoding();
+        return set_err(err, "stride", "invalid multi-column stride");
+    }
+
+    std::vector<EncodedF11Binding> new_bindings;
+    std::vector<SliceUse> du;
+    du.reserve(view.count * 5u);
+    for (uint32_t i = 0; i < view.count; ++i) {
+        const ProjectionView &pv = view.slots[i];
+        F11KBindingToken tok = kInvalidF11KBindingToken;
+        if (!impl_->check_gemv(pv, bufs[i], {F11DecodeKind::kDec4Words, 0}, nullptr, err, &tok)) {
+            b->fail_encoding();
+            return false;
+        }
+        if (pv.layout != view.layout || pv.rows != view.rows || pv.k != view.k || pv.output_flags != view.output_flags ||
+            (is_f11 && pv.exceptions.offset_bytes != view.exceptions.offset_bytes)) {
+            b->fail_encoding();
+            return set_err(err, "batch", "projection does not match the multi-column batch");
+        }
+        if (!validate_buffer_slice(pv.input, x_need, 16ull, "input", err) ||
+            (has_bf16 && !validate_buffer_slice(pv.output_bf16, y16_need, 2ull, "output_bf16", err)) ||
+            (has_f32 && !validate_buffer_slice(pv.output_f32, y32_need, 4ull, "output_f32", err))) {
+            b->fail_encoding();
+            return false;
+        }
+        if (i > 0 &&
+            (bufs[i].weights->id() != bufs[0].weights->id() || bufs[i].input->id() != bufs[0].input->id() ||
+             (has_bf16 && bufs[i].output_bf16->id() != bufs[0].output_bf16->id()) ||
+             (has_f32 && bufs[i].output_f32->id() != bufs[0].output_f32->id()) ||
+             (is_f11 && (bufs[i].exceptions->id() != bufs[0].exceptions->id() ||
+                         pv.exceptions.offset_bytes != view.exceptions.offset_bytes)))) {
+            b->fail_encoding();
+            return set_err(err, "batch", "multi-column batch projections must share backing DeviceBuffers");
+        }
+        append_gemv_uses(pv, nullptr, du);
+        if (is_f11) {
+            new_bindings.push_back(
+                EncodedF11Binding{bufs[i].weights->impl_->f11_k_bindings, pv.weights.offset_bytes, tok});
+        }
+    }
+
+    if (!disjoint_writes(du.data(), du.size(), err)) {
+        b->fail_encoding();
+        return false;
+    }
+    b->enc_state.prepare_wave(b->enc, du.data(), du.size(), true);
+    id<MTLBuffer> y16_buf = has_bf16 ? bufs[0].output_bf16->impl_->mtl_buf : impl_->dummy_buf;
+    id<MTLBuffer> y32_buf = has_f32 ? bufs[0].output_f32->impl_->mtl_buf : impl_->dummy_buf;
+    GemvBatchMcParams bp{};
+    bp.exc_offset_bytes = is_f11 ? view.slots[0].exceptions.offset_bytes : 0;
+    bp.rows = static_cast<uint32_t>(view.rows);
+    bp.k = static_cast<uint32_t>(view.k);
+    bp.output_flags = view.output_flags;
+    bp.count = view.count;
+    for (uint32_t i = 0; i < view.count; ++i) {
+        const ProjectionView &pv = view.slots[i];
+        bp.slots[i] = {pv.weights.offset_bytes, exception_base_sub(pv.exception_mode, pv.exception_base),
+                       pv.input.offset_bytes, x_st, has_bf16 ? pv.output_bf16.offset_bytes : 0ull, y16_st,
+                       has_f32 ? pv.output_f32.offset_bytes : 0ull, y32_st};
+    }
+    b->enc_state.set_pso(b->enc, is_f11 ? impl_->pso_gemv_f11_batched_mc[mi] : impl_->pso_gemv_bf16_batched_mc[mi]);
+    b->enc_state.set_buf(b->enc, 0, bufs[0].weights->impl_->mtl_buf);
+    b->enc_state.set_buf(b->enc, 1, is_f11 ? bufs[0].exceptions->impl_->mtl_buf : impl_->dummy_buf);
+    b->enc_state.set_buf(b->enc, 2, bufs[0].input->impl_->mtl_buf);
+    b->enc_state.set_buf(b->enc, 3, y16_buf);
+    b->enc_state.set_buf(b->enc, 4, y32_buf);
+    b->enc_state.set_bytes(b->enc, 5, &bp, sizeof(bp));
+    const NSUInteger tile_rows = view.nc <= 8 ? 8u : 16u;
+    const NSUInteger threads = view.nc <= 8 ? 64u : view.nc * 8u;
+    const NSUInteger tgs = (rows_u + tile_rows - 1u) / tile_rows;
+    [b->enc dispatchThreadgroups:MTLSizeMake(tgs, view.count, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+    append_tile_uses(b->uses, du.data(), du.size());
+    b->f11_bindings.insert(b->f11_bindings.end(), new_bindings.begin(), new_bindings.end());
+    ++b->dispatches;
+    return true;
+}
+
+bool Dispatcher::encode_weighted_sum_combine_mc(CommandBatch &batch,
+                                                const WeightedSumCombineMcView &view,
+                                                const WeightedSumCombineBuffers &bufs,
+                                                ComputeError &err) const {
+    if (!has_resident_kernels()) return set_err(err, "kernels", "resident operations require throughput.metal");
+    CommandBatch::Impl *b = impl_->open_batch(batch, err);
+    if (!b) return false;
+    const uint64_t dim_u = static_cast<uint64_t>(view.dim);
+    const bool has_out = (view.output_flags & kOutputBf16) != 0;
+    const bool has_routed = (view.output_flags & 64u) != 0;
+    const uint64_t in_col_st = view.in_col_stride_bytes != 0 ? view.in_col_stride_bytes : dim_u * 2ull;
+    const uint64_t in_rank_st = view.in_rank_stride_bytes != 0 ? view.in_rank_stride_bytes : view.nc * in_col_st;
+    const uint64_t gate_st = view.gate_col_stride_bytes != 0 ? view.gate_col_stride_bytes : 2ull;
+    const uint64_t sh_st = view.shared_col_stride_bytes != 0 ? view.shared_col_stride_bytes : dim_u * 2ull;
+    const uint64_t out_st = view.out_col_stride_bytes != 0 ? view.out_col_stride_bytes : dim_u * 2ull;
+    const uint64_t rtd_st = view.routed_col_stride_bytes != 0 ? view.routed_col_stride_bytes : dim_u * 2ull;
+    const uint64_t rt_st = view.routes_col_stride_bytes != 0 ? view.routes_col_stride_bytes : sizeof(RouteResultDevice);
+    const uint32_t rows = view.gather_rows ? view.gather_rows : view.nc;
+    if (view.dim <= 0 || !view.output_flags || (view.output_flags & ~(kOutputBf16 | 64u)) ||
+        view.count == 0 || view.count > kMaxWeightedSumTerms || view.nc == 0 ||
+        (view.gather_rows && !view.use_device_routes) ||
+        !valid_stride(rows, in_col_st, dim_u * 2u, 2) ||
+        (!view.gather_rows && !valid_stride(view.count, in_rank_st, (rows - 1ull) * in_col_st + dim_u * 2u, 2)) ||
+        !valid_stride(view.nc, gate_st, 2, 2) || !valid_stride(view.nc, sh_st, dim_u * 2u, 2) ||
+        (has_out && !valid_stride(view.nc, out_st, dim_u * 2u, 2)) ||
+        (has_routed && !valid_stride(view.nc, rtd_st, dim_u * 2u, 2)) ||
+        (view.use_device_routes && !valid_stride(view.nc, rt_st, sizeof(RouteResultDevice), 4))) {
+        b->fail_encoding();
+        return set_err(err, "combine", "invalid multi-column shape, flags or stride");
+    }
+    if (!validate_buffer_slice(view.inputs_bf16,
+                               (view.gather_rows ? 0 : (view.count - 1ull) * in_rank_st) + (rows - 1ull) * in_col_st + dim_u * 2ull,
+                               2ull, "inputs_bf16", err) ||
+        !validate_buffer_slice(view.gate_bf16, (view.nc - 1ull) * gate_st + 2ull, 2ull, "gate_bf16", err) ||
+        !validate_buffer_slice(view.shared_bf16, (view.nc - 1ull) * sh_st + dim_u * 2ull, 2ull, "shared_bf16", err) ||
+        (has_out && !validate_buffer_slice(view.out_bf16, (view.nc - 1ull) * out_st + dim_u * 2ull, 2ull, "out_bf16", err)) ||
+        (has_routed && !validate_buffer_slice(view.routed_bf16, (view.nc - 1ull) * rtd_st + dim_u * 2ull, 2ull, "routed_bf16", err)) ||
+        (view.use_device_routes &&
+         !validate_buffer_slice(view.routes, (view.nc - 1ull) * rt_st + sizeof(RouteResultDevice), 4ull, "routes", err)) ||
+        !impl_->check_buf_matches(bufs.inputs_bf16, view.inputs_bf16, "inputs_bf16", err) ||
+        !impl_->check_buf_matches(bufs.gate_bf16, view.gate_bf16, "gate_bf16", err) ||
+        !impl_->check_buf_matches(bufs.shared_bf16, view.shared_bf16, "shared_bf16", err) ||
+        (has_out && !impl_->check_buf_matches(bufs.out_bf16, view.out_bf16, "out_bf16", err)) ||
+        (has_routed && !impl_->check_buf_matches(bufs.routed_bf16, view.routed_bf16, "routed_bf16", err)) ||
+        (view.use_device_routes && !impl_->check_buf_matches(bufs.routes, view.routes, "routes", err))) {
+        b->fail_encoding();
+        return false;
+    }
+    SliceUse du[6];
+    size_t dn = 0;
+    du[dn++] = {view.inputs_bf16, false};
+    du[dn++] = {view.gate_bf16, false};
+    du[dn++] = {view.shared_bf16, false};
+    if (view.use_device_routes) du[dn++] = {view.routes, false};
+    if (has_out) du[dn++] = {view.out_bf16, true};
+    if (has_routed) du[dn++] = {view.routed_bf16, true};
+    if (!disjoint_writes(du, dn, err)) {
+        b->fail_encoding();
+        return false;
+    }
+    b->enc_state.prepare_wave(b->enc, du, dn);
+
+    WeightedSumCombineMcParams p{};
+    p.in_offset_bytes = view.inputs_bf16.offset_bytes;
+    p.in_rank_stride_bytes = in_rank_st;
+    p.in_col_stride_bytes = in_col_st;
+    p.gate_offset_bytes = view.gate_bf16.offset_bytes;
+    p.gate_col_stride_bytes = gate_st;
+    p.shared_offset_bytes = view.shared_bf16.offset_bytes;
+    p.shared_col_stride_bytes = sh_st;
+    p.out_offset_bytes = has_out ? view.out_bf16.offset_bytes : 0ull;
+    p.out_col_stride_bytes = out_st;
+    p.routed_bf16_offset_bytes = has_routed ? view.routed_bf16.offset_bytes : 0ull;
+    p.routed_col_stride_bytes = rtd_st;
+    p.routes_offset_bytes = view.use_device_routes ? view.routes.offset_bytes : 0ull;
+    p.routes_col_stride_bytes = rt_st;
+    p.dim = static_cast<uint32_t>(view.dim);
+    p.count = view.count;
+    p.nc = view.nc;
+    p.gather_rows = view.gather_rows;
+    p.output_flags = view.output_flags;
+    p.use_device_routes = view.use_device_routes ? 1u : 0u;
+    for (uint32_t t = 0; t < view.count; ++t) p.weights[t] = view.weights[t];
+
+    if (!b->bind_fault(7, err)) return false;
+    b->enc_state.set_pso(b->enc, impl_->pso_wsum_combine_mc);
+    b->enc_state.set_buf(b->enc, 0, bufs.inputs_bf16->impl_->mtl_buf);
+    b->enc_state.set_buf(b->enc, 1, bufs.gate_bf16->impl_->mtl_buf);
+    b->enc_state.set_buf(b->enc, 2, bufs.shared_bf16->impl_->mtl_buf);
+    b->enc_state.set_buf(b->enc, 3, has_out ? bufs.out_bf16->impl_->mtl_buf : impl_->dummy_buf);
+    b->enc_state.set_buf(b->enc, 4, has_routed ? bufs.routed_bf16->impl_->mtl_buf : impl_->dummy_buf);
+    b->enc_state.set_buf(b->enc, 5, view.use_device_routes ? bufs.routes->impl_->mtl_buf : impl_->dummy_buf);
+    b->enc_state.set_bytes(b->enc, 6, &p, sizeof(p));
+    const NSUInteger tgs = static_cast<NSUInteger>((dim_u + 255ull) / 256ull);
+    [b->enc dispatchThreadgroups:MTLSizeMake(tgs, view.nc, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    append_unique_uses(b->uses, du, dn);
     ++b->dispatches;
     return true;
 }
@@ -1400,6 +2495,12 @@ bool Dispatcher::wait(CommandBatch &batch, GemvTiming &timing, ComputeError &err
     if (b->cmd.status != MTLCommandBufferStatusCompleted || b->cmd.error != nil) {
         return set_err(err, "command_batch",
                        b->cmd.error ? b->cmd.error.localizedDescription.UTF8String : "Metal command buffer failed");
+    }
+    if (b->fault) {
+        const uint32_t faults = *static_cast<const uint32_t *>(b->fault.contents);
+        if (faults & 1u) return set_err(err, "route", "nonfinite logits or missing resident expert");
+        if (faults & 4u) return set_err(err, "routes", "invalid rank count or gather row");
+        if (faults & 2u) return set_err(err, "block", "W exception cursor outside resident block");
     }
     timing.dispatches = b->dispatches;
     timing.wall_seconds = std::chrono::duration<double>(done_at - b->committed_at).count();

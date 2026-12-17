@@ -80,8 +80,38 @@ struct CombineBuffers {
     const DeviceBuffer *sig_f32 = nullptr;
 };
 
+struct RouteSelectBuffers {
+    const DeviceBuffer *logits_bf16 = nullptr;
+    const DeviceBuffer *routes_out = nullptr;
+};
+
+struct RoutedGemvBuffers {
+    const DeviceBuffer *weights = nullptr;
+    const DeviceBuffer *exceptions = nullptr;
+    const DeviceBuffer *input = nullptr;
+    const DeviceBuffer *output_bf16 = nullptr;
+    const DeviceBuffer *output_f32 = nullptr;
+    const DeviceBuffer *routes = nullptr;
+};
+
+struct WeightedSumCombineBuffers {
+    const DeviceBuffer *inputs_bf16 = nullptr;
+    const DeviceBuffer *gate_bf16 = nullptr;
+    const DeviceBuffer *shared_bf16 = nullptr;
+    const DeviceBuffer *out_bf16 = nullptr;
+    const DeviceBuffer *routed_bf16 = nullptr;
+    const DeviceBuffer *routes = nullptr;
+};
+
+struct F11WBuffers {
+    const DeviceBuffer *block = nullptr;
+    const DeviceBuffer *input = nullptr;
+    const DeviceBuffer *output_bf16 = nullptr;
+    const DeviceBuffer *output_f32 = nullptr;
+};
+
 // One command buffer that the caller owns: Dispatcher::begin_batch opens it, the encode_* calls
-// add dispatches that run in the order they were encoded, commit() submits it without waiting
+// preserve dependency order and may overlap disjoint dispatches. commit() submits without waiting
 // and wait() blocks until it has completed. Between commit() and wait() the submission is in
 // flight: every DeviceBuffer it uses must stay alive, and nothing else may write a range it
 // reads or read or write a range it writes. commit(), synchronous run_* / time_gemv_batch calls,
@@ -136,6 +166,7 @@ public:
 
     const DeviceCapabilities &device_caps() const;
     const CompilerSettings &compiler_settings() const;
+    bool has_resident_kernels() const;
     bool has_phase0_controls() const;
 
     // Allocates a shared buffer owned by this Dispatcher; another Dispatcher refuses operations on it.
@@ -211,6 +242,46 @@ public:
                              const WeightedSumBuffers &bufs,
                              ComputeError &err) const;
     bool encode_combine(CommandBatch &batch, const CombineView &view, const CombineBuffers &bufs, ComputeError &err) const;
+
+    // Fused and multi-column F11 projections use a fixed four-word decoder.
+    // GPU-routed dispatch helpers. Missing or mismatched experts fail wait().
+    // Packed W inputs must be validated resident blocks with f11::kSlack padding.
+    bool encode_gemv_batch_fused(CommandBatch &batch,
+                                 const ProjectionView *views,
+                                 const ProjectionBuffers *bufs,
+                                 size_t count,
+                                 ComputeError &err) const;
+    bool encode_route_select(CommandBatch &batch,
+                             const RouteSelectView &view,
+                             const RouteSelectBuffers &bufs,
+                             ComputeError &err) const;
+    bool encode_gemv_routed(CommandBatch &batch,
+                            const RoutedGemvView &view,
+                            const RoutedGemvBuffers &bufs,
+                            ComputeError &err) const;
+    bool encode_weighted_sum_combine(CommandBatch &batch,
+                                     const WeightedSumCombineView &view,
+                                     const WeightedSumCombineBuffers &bufs,
+                                     ComputeError &err) const;
+    bool encode_gemv_f11_w(CommandBatch &batch,
+                           const F11WView &view,
+                           const F11WBuffers &bufs,
+                           ComputeError &err) const;
+
+    // Multi-column GEMV reuses each decoded weight across columns of the same projection.
+    bool encode_gemv_mc(CommandBatch &batch,
+                        const GemvMcView &view,
+                        const ProjectionBuffers &bufs,
+                        ComputeError &err) const;
+    bool encode_gemv_batch_mc(CommandBatch &batch,
+                              const GemvBatchMcView &view,
+                              const ProjectionBuffers *bufs,
+                              ComputeError &err) const;
+    bool encode_weighted_sum_combine_mc(CommandBatch &batch,
+                                        const WeightedSumCombineMcView &view,
+                                        const WeightedSumCombineBuffers &bufs,
+                                        ComputeError &err) const;
+
     // Submits the batch and returns at once. Fails with field "f11_binding" and invalidates the
     // batch if an encoded F11 block was replaced, invalidated or destroyed after encode. Fails
     // with field "in_flight", leaving the batch open for another commit, when it would write a

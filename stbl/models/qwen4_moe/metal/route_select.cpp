@@ -1,6 +1,7 @@
 #pragma STDC FP_CONTRACT OFF
 
 #include "models/qwen4_moe/metal/route_select.h"
+#include "metal/compute/reference.h"
 
 #include <cmath>
 #include <cstring>
@@ -70,6 +71,42 @@ RouterSpecFields qwen4_router_spec_fields() {
     return f;
 }
 
+bool qwen4_router_logits_host(const uint16_t *weights, size_t weight_words,
+                              const uint16_t *input, size_t input_words,
+                              uint16_t (&logits)[kQwen4RoutedShape.num_experts], ComputeError &err) {
+    err = ComputeError{};
+    constexpr size_t k = kQwen4RoutedShape.hidden;
+    constexpr size_t rows = kQwen4RoutedShape.num_experts;
+    static_assert(k % 32 == 0);
+    if (!weights || weight_words < rows * k) return set_err(err, "weights", "short or missing router matrix");
+    if (!input || input_words < k) return set_err(err, "input", "short or missing hidden vector");
+
+    float x[k];
+    for (size_t i = 0; i < k; ++i) x[i] = bf16_value(input[i]);
+    uint16_t result[rows];
+    for (size_t r = 0; r < rows; ++r) {
+        // Preserve the ordered GEMV's 32 independent FMA chains. Unrolling
+        // across chains lets the compiler vectorize without reassociation.
+        float acc[32] = {};
+        const uint16_t *row = weights + r * k;
+        for (size_t i = 0; i < k; i += 32) {
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+            for (size_t j = 0; j < 32; ++j) {
+                acc[j] = std::fmaf(x[i + j], bf16_value(row[i + j]), acc[j]);
+            }
+        }
+        // Only the lower half of each butterfly contributes to lane zero.
+        for (unsigned step = 16; step; step >>= 1) {
+            for (unsigned j = 0; j < step; ++j) acc[j] += acc[j + step];
+        }
+        result[r] = stbl::metal::compute::f32_to_bf16_rne(acc[0]);
+    }
+    memcpy(logits, result, sizeof(result));
+    return true;
+}
+
 bool router_softmax(const uint16_t *logits_bf16, uint32_t num_experts, float *scores, ComputeError &err) {
     err = ComputeError{};
     if (!logits_bf16 || !scores) {
@@ -130,24 +167,29 @@ bool select_routes_from_scores(const float *scores, const RoutedShape &shape, Ro
     }
 
     // The engine's top_k (core/moe_sched.cu): the largest score + bias first, equal keys to
-    // the lower expert. Scanning the experts upwards and replacing only on a larger key gives
-    // that order.
+    // the lower expert. Scanning experts in ascending order and inserting on strictly greater
+    // keys preserves tie-breaking in a single O(num_experts) pass.
     const int K = static_cast<int>(shape.top_k);
     int ids[kMaxRoutedExperts];
-    bool taken[kMaxRouterExperts] = {};
-    for (int t = 0; t < K; ++t) {
-        int best = -1;
-        float best_key = 0.0f;
-        for (uint32_t e = 0; e < shape.num_experts; ++e) {
-            if (taken[e]) continue;
-            const float key = scores[e] + kZeroBias[e];
-            if (best < 0 || key > best_key) {
-                best = static_cast<int>(e);
-                best_key = key;
-            }
+    float keys[kMaxRoutedExperts];
+    int count = 0;
+    for (uint32_t e = 0; e < shape.num_experts; ++e) {
+        const float key = scores[e] + kZeroBias[e];
+        if (count == K && key <= keys[K - 1]) {
+            continue;
         }
-        taken[best] = true;
-        ids[t] = best;
+        int pos = count;
+        while (pos > 0 && key > keys[pos - 1]) {
+            --pos;
+        }
+        const int limit = (count < K) ? count : (K - 1);
+        for (int s = limit; s > pos; --s) {
+            ids[s] = ids[s - 1];
+            keys[s] = keys[s - 1];
+        }
+        ids[pos] = static_cast<int>(e);
+        keys[pos] = key;
+        if (count < K) ++count;
     }
 
     const RouterSpec spec = qwen4_router_spec();

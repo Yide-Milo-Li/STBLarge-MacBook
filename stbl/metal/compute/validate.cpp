@@ -48,7 +48,7 @@ bool validate_k512_shape(int32_t rows, int32_t k, ComputeError &err) {
                            " (require rows >= 4, rows % 4 == 0, k >= 512, k % 512 == 0)");
     }
     const uint64_t threads = static_cast<uint64_t>(rows) * 8ull;
-    const uint64_t tgs = (static_cast<uint64_t>(rows) + 15ull) / 16ull;
+    const uint64_t tgs = (static_cast<uint64_t>(rows) + 7ull) / 8ull;
     if (threads > UINT32_MAX || tgs > UINT32_MAX) {
         return set_err(err, "shape", "grid dimensions exceed uint32 limit");
     }

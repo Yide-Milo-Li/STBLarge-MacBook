@@ -300,4 +300,116 @@ struct FailureDetail {
     std::string message;
 };
 
+// Fused and GPU-routed execution.
+struct RouteResultDevice {
+    uint32_t expert_ids[8] = {};
+    uint32_t slot_indices[8] = {};
+    float weights[8] = {};
+    uint32_t top_k = 0;
+    uint32_t pad[3] = {};
+};
+static_assert(sizeof(RouteResultDevice) == 112, "RouteResultDevice layout");
+
+struct RouteSelectView {
+    uint32_t num_experts = 0;
+    uint32_t top_k = 0;
+    uint32_t cols = 1;
+    BufferSlice logits_bf16;
+    uint64_t logits_col_stride_bytes = 0;
+    const uint32_t *slot_table = nullptr;  // num_experts entries copied at encode time
+    BufferSlice routes_out;   // cols * sizeof(RouteResultDevice)
+    uint64_t out_col_stride_bytes = sizeof(RouteResultDevice);
+};
+
+struct RoutedGemvView {
+    int32_t rows = 0;
+    int32_t k = 0;
+    uint32_t top_k = 0;
+    uint32_t output_flags = kOutputBf16;
+    WeightLayout layout = WeightLayout::kF11K;
+    const ProjectionView *slots = nullptr;  // per-slot expert ID, weight slice and exception binding
+    uint32_t slot_count = 0;
+    BufferSlice exceptions;       // bounded/global F11 exceptions (when layout == kF11K)
+    BufferSlice input;
+    uint64_t x_rank_stride_bytes = 0;
+    BufferSlice output_bf16;
+    uint64_t y16_rank_stride_bytes = 0;
+    BufferSlice output_f32;
+    uint64_t y32_rank_stride_bytes = 0;
+    BufferSlice routes;           // RouteResultDevice written earlier in batch
+};
+
+struct WeightedSumCombineView {
+    int32_t dim = 0;
+    uint32_t count = 0;
+    uint32_t output_flags = kOutputBf16;  // kOutputBf16; bit 6 (64) writes routed_bf16
+    bool use_device_routes = false;
+    BufferSlice inputs_bf16;
+    uint64_t input_stride_elems = 0;
+    BufferSlice gate_bf16;
+    BufferSlice shared_bf16;
+    BufferSlice out_bf16;
+    BufferSlice routed_bf16;
+    BufferSlice routes;  // when use_device_routes == true
+    float weights[kMaxWeightedSumTerms] = {};
+};
+
+struct F11WView {
+    int32_t rows = 0;
+    int32_t k = 0;
+    uint32_t output_flags = kOutputBf16;
+    BufferSlice block;  // dense + rec_w + esc + slack
+    BufferSlice input;
+    BufferSlice output_bf16;
+    BufferSlice output_f32;
+};
+
+// Multi-column views support powers of two through 32.
+struct GemvMcView {
+    ProjectionView base;  // single-column descriptor; input/output slices must span all nc columns
+    uint32_t nc = 1;
+    uint64_t x_col_stride_bytes = 0;
+    uint64_t y16_col_stride_bytes = 0;
+    uint64_t y32_col_stride_bytes = 0;
+};
+
+struct GemvBatchMcView {
+    uint32_t nc = 1;
+    uint32_t count = 0;
+    int32_t rows = 0;
+    int32_t k = 0;
+    uint32_t output_flags = kOutputBf16;
+    WeightLayout layout = WeightLayout::kF11K;
+    BufferSlice exceptions;  // shared across slots when kF11K
+    const ProjectionView *slots = nullptr;  // count entries
+    uint64_t x_col_stride_bytes = 0;
+    uint64_t y16_col_stride_bytes = 0;
+    uint64_t y32_col_stride_bytes = 0;
+};
+
+struct WeightedSumCombineMcView {
+    int32_t dim = 0;
+    uint32_t count = 0;
+    uint32_t nc = 1;
+    uint32_t output_flags = kOutputBf16;
+    bool use_device_routes = false;
+    BufferSlice inputs_bf16;
+    uint64_t in_rank_stride_bytes = 0;
+    uint64_t in_col_stride_bytes = 0;
+    BufferSlice gate_bf16;
+    uint64_t gate_col_stride_bytes = 0;
+    BufferSlice shared_bf16;
+    uint64_t shared_col_stride_bytes = 0;
+    BufferSlice out_bf16;
+    uint64_t out_col_stride_bytes = 0;
+    BufferSlice routed_bf16;
+    uint64_t routed_col_stride_bytes = 0;
+    BufferSlice routes;
+    uint64_t routes_col_stride_bytes = 0;
+    // Nonzero for expert-major storage. Each slot_indices[t] then names a row
+    // in this many packed rows, with in_col_stride_bytes between rows.
+    uint32_t gather_rows = 0;
+    float weights[kMaxWeightedSumTerms] = {};
+};
+
 }  // namespace stbl::metal::compute

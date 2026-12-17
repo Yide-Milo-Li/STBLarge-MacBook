@@ -37,6 +37,7 @@ SLOTS ?= 128
 SAMPLES ?= 40
 BENCH_SRC := ../../../metal/bench/phase2_bench.mm
 BENCH_SELECT_SRC := ../../../metal/bench/phase2_bench_select.mm
+BENCH_THROUGHPUT_SRC := ../../../metal/bench/phase2_bench_throughput.mm
 RUNS ?= 1 2
 FULL_REPORT ?= $(BUILD_DIR)/phase2-real-full.json
 ROUTE_ARCHIVE := ../../../docs/metal/phase2.6-m5pro-full.json
@@ -117,16 +118,17 @@ report_real = $(if $(JSON),$(JSON),$(BUILD_DIR)/phase2-real-$(MODE)$(FULL_SUFFIX
 report_scan := $(BUILD_DIR)/phase2-stage-scan.json
 report_bench = $(BUILD_DIR)/phase2-bench-run$(RUN).json
 report_bench-select = $(if $(JSON),$(JSON),$(BUILD_DIR)/phase2-bench-select-run$(RUN).json)
+report_bench-throughput = $(if $(JSON),$(JSON),$(BUILD_DIR)/opt-throughput.json)
 report_test-selection-pools = $(if $(JSON),$(JSON),$(BUILD_DIR)/phase2-selection-pools.json)
 report_test-ready-slots = $(if $(JSON),$(JSON),$(BUILD_DIR)/phase2-ready-slots.json)
 report_select-kernels = $(if $(JSON),$(JSON),$(BUILD_DIR)/phase2-kernel-selection.json)
 DROP_REPORTS := drop-synthetic-report drop-routed-report drop-sublayer-report drop-real-report drop-scan-report drop-bench-report
 
-.PHONY: all test-host test-sanitize test-metal test-routed test-sublayer test-real test-real-smoke test-real-negative test-real-faults stage-scan bench bench-select select-kernels test-selection-host test-selection-negative clean force_rebuild $(DROP_REPORTS) drop-smoke-reports drop-negative-reports drop-selection-negative-reports
+.PHONY: all test-host test-sanitize test-metal test-routed test-sublayer test-real test-real-smoke test-real-negative test-real-faults stage-scan bench bench-select bench-throughput select-kernels test-selection-host test-selection-negative clean force_rebuild $(DROP_REPORTS) drop-smoke-reports drop-negative-reports drop-selection-negative-reports
 
 .PHONY: test-selection-schedule test-selection-manifest test-selection-pools test-ready-slots
 
-all: $(BUILD_DIR)/test_host $(BUILD_DIR)/test_metal $(BUILD_DIR)/test_routed $(BUILD_DIR)/test_sublayer $(BUILD_DIR)/test_ready_slots $(BUILD_DIR)/test_real $(BUILD_DIR)/stage_scan $(BUILD_DIR)/phase2_bench $(BUILD_DIR)/phase2_bench_select $(BUILD_DIR)/select_kernels $(BUILD_DIR)/test_selection_host $(BUILD_DIR)/test_selection_schedule
+all: $(BUILD_DIR)/test_host $(BUILD_DIR)/test_metal $(BUILD_DIR)/test_routed $(BUILD_DIR)/test_sublayer $(BUILD_DIR)/test_ready_slots $(BUILD_DIR)/test_real $(BUILD_DIR)/stage_scan $(BUILD_DIR)/phase2_bench $(BUILD_DIR)/phase2_bench_select $(BUILD_DIR)/phase2_bench_throughput $(BUILD_DIR)/select_kernels $(BUILD_DIR)/test_selection_host $(BUILD_DIR)/test_selection_schedule
 
 $(BUILD_DIR):
 	@mkdir -p "$(BUILD_DIR)"
@@ -178,7 +180,7 @@ $(BUILD_DIR)/test_routed: $(TEST_DIR)/test_routed.cpp $(TEST_DIR)/device_experts
 	$(call WRITE_STAMP,$(REV_STAMP))
 
 # The sublayer adds the router, the shared expert and the combine to the routed composition.
-SUBLAYER_SRCS := $(ROUTED_SRCS) $(SUBLAYER_HOST_SRCS) $(QWEN4_METAL_DIR)/moe_sublayer.cpp
+SUBLAYER_SRCS := $(ROUTED_SRCS) $(SUBLAYER_HOST_SRCS) $(QWEN4_METAL_DIR)/moe_sublayer.cpp $(QWEN4_METAL_DIR)/moe_batch.cpp
 
 $(BUILD_DIR)/test_sublayer: $(TEST_DIR)/test_sublayer.cpp $(TEST_DIR)/device_experts.h $(TEST_DIR)/sublayer_compare.h $(BUILD_DIR)/dispatcher.o $(SUBLAYER_SRCS) $(METAL_HDRS) $(THIS_MAKEFILE) $(call STAMP_FORCE_IF_STALE,$(BUILD_DIR)/test_sublayer,$(REV_STAMP)) | $(BUILD_DIR)
 	$(call WRITE_DEPS,$(REF_CXXFLAGS),"$(TEST_DIR)/test_sublayer.cpp" $(SUBLAYER_SRCS))
@@ -227,6 +229,13 @@ $(BUILD_DIR)/phase2_bench_select: $(BENCH_SELECT_SRC) $(BUILD_DIR)/dispatcher.o 
 		"$(BENCH_SELECT_SRC)" "$(BUILD_DIR)/dispatcher.o" "$(BUILD_DIR)/host_env.o" $(SUBLAYER_SRCS) \
 		"$(QWEN4_METAL_DIR)/expert_single.cpp" -framework Foundation -framework Metal -o "$@"
 	$(call WRITE_STAMP,$(SELECT_STAMP))
+
+$(BUILD_DIR)/phase2_bench_throughput: $(BENCH_THROUGHPUT_SRC) $(BUILD_DIR)/dispatcher.o $(BUILD_DIR)/host_env.o $(SUBLAYER_SRCS) $(QWEN4_METAL_DIR)/expert_single.cpp $(METAL_HDRS) $(SELECTION_HDRS) $(SCHEDULE_HDRS) $(POOL_HDRS) $(TEST_DIR)/real_coverage.h $(THIS_MAKEFILE) $(call STAMP_FORCE_IF_STALE,$(BUILD_DIR)/phase2_bench_throughput,$(BENCH_STAMP)) | $(BUILD_DIR)
+	$(call WRITE_DEPS,$(BENCH_CXXFLAGS),"$(BENCH_THROUGHPUT_SRC)" $(SUBLAYER_SRCS) "$(QWEN4_METAL_DIR)/expert_single.cpp")
+	$(CXX) $(BENCH_CXXFLAGS) -DSTBL_REPO_REVISION='"$(REPO_REV)"' \
+		"$(BENCH_THROUGHPUT_SRC)" "$(BUILD_DIR)/dispatcher.o" "$(BUILD_DIR)/host_env.o" $(SUBLAYER_SRCS) \
+		"$(QWEN4_METAL_DIR)/expert_single.cpp" -framework Foundation -framework Metal -o "$@"
+	$(call WRITE_STAMP,$(BENCH_STAMP))
 
 $(BUILD_DIR)/select_kernels: $(TEST_DIR)/select_kernels.cpp $(HOST_SRCS) $(COMMON_HDRS) $(SELECTION_HDRS) $(TEST_DIR)/real_coverage.h $(THIS_MAKEFILE) $(call STAMP_FORCE_IF_STALE,$(BUILD_DIR)/select_kernels,$(REV_STAMP)) | $(BUILD_DIR)
 	$(call WRITE_DEPS,$(REF_CXXFLAGS),"$(TEST_DIR)/select_kernels.cpp" $(HOST_SRCS))
@@ -404,6 +413,30 @@ bench-select test-selection-pools: $(BUILD_DIR)/phase2_bench_select | $(BUILD_DI
 		--runs-dir "$(BUILD_DIR)/runs"
 	python3 "$(TEST_DIR)/check_selection_report.py" --kind $(if $(filter test-selection-pools,$@),f11_kernel_selection_preflight,f11_kernel_selection_run) \
 		--json $(call quote,$(report_$@)) --runs-dir "$(BUILD_DIR)/runs" --expect-passed
+
+.PHONY: test-resident test-throughput-metal
+test-resident bench-throughput test-throughput-metal: COMPUTE_KERNELS := throughput.metal
+test-throughput-metal: throughput.metal
+	$(MAKE) test-metal COMPUTE_KERNELS=throughput.metal
+test-resident: $(BUILD_DIR)/phase2_bench_throughput throughput.metal
+	@test -n $(call quote,$(CKPT)) || (echo "CKPT is required" >&2; exit 2)
+	"$(BUILD_DIR)/phase2_bench_throughput" --mode verify \
+		--ckpt $(call quote,$(CKPT_CLEAN)) \
+		--f11 $(call quote,$(F11_DIR)) \
+		--f11res $(call quote,$(F11RES_DIR)) \
+		--route-archive $(call quote,$(ROUTE_ARCHIVE)) \
+		--kernels "$(COMPUTE_KERNELS)"
+
+bench-throughput: $(BUILD_DIR)/phase2_bench_throughput throughput.metal
+	@test -n $(call quote,$(CKPT)) || (echo "CKPT is required" >&2; exit 2)
+	"$(BUILD_DIR)/phase2_bench_throughput" \
+		--ckpt $(call quote,$(CKPT_CLEAN)) \
+		--f11 $(call quote,$(F11_DIR)) \
+		--f11res $(call quote,$(F11RES_DIR)) \
+		--route-archive $(call quote,$(ROUTE_ARCHIVE)) \
+		--kernels "$(COMPUTE_KERNELS)" \
+		--json $(call quote,$(report_bench-throughput))
+	python3 "$(TEST_DIR)/check_throughput.py" --kernels "$(COMPUTE_KERNELS)" $(call quote,$(report_bench-throughput))
 
 # Host-only kernel selection decision tool over full checkpoint gate and two bench-select runs.
 select-kernels: $(BUILD_DIR)/select_kernels | $(BUILD_DIR)/runs

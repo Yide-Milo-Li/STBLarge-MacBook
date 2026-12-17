@@ -11,7 +11,7 @@
 //   routed = the routed experts of `routes` on x
 //   out    = B(routed + B(B(sigmoid(s)) * shared))
 //
-// Routes are chosen on the host from logits the device computed, so the router runs in a
+// The host routing path chooses from logits the device computed, so the router runs in a
 // submission of its own: the caller commits it, waits, selects, and then encodes the rest.
 // Nothing here commits or waits.
 
@@ -219,8 +219,7 @@ bool plan_moe_sublayer(const MoeSublayerRequest &req,
                        MoeSublayerPlan &plan,
                        stbl::metal::compute::ComputeError &err);
 
-// Adds the dispatches of the request's parts to `batch`: the routed experts, the shared expert,
-// then the combine. A request that plan_moe_sublayer refuses, or that names a buffer other than
+// Adds routed and shared work in dependency order, followed by combine. A request that plan_moe_sublayer refuses, or that names a buffer other than
 // the one its slice was cut from, encodes nothing and leaves the batch usable. Only the
 // dispatcher's own checks (an F11 block without a matching binding) can fail later, and then
 // the batch refuses to be committed.
@@ -229,5 +228,39 @@ bool encode_moe_sublayer(const stbl::metal::compute::Dispatcher &dispatcher,
                          const MoeSublayerRequest &req,
                          MoeSublayerPlan &plan,
                          stbl::metal::compute::ComputeError &err);
+
+// Single-command-buffer GPU routing. BF16 shared uses 10 dispatches, packed W uses 11.
+struct MoeSublayerFusedRequest {
+    MoeSublayerShape shape;
+    const ReadyRouter *router = nullptr;
+    const ReadySharedExpert *shared = nullptr;
+    // Optional resident F11 W blocks for shared gate, up, and down; when their block buffer_ids
+    // are valid they replace the BF16 shared projections via gemv_f11_w_view.
+    const stbl::metal::compute::DeviceBuffer *shared_f11_w_buf = nullptr;
+    stbl::metal::compute::BufferSlice shared_gate_w_block;
+    stbl::metal::compute::BufferSlice shared_up_w_block;
+    stbl::metal::compute::BufferSlice shared_down_w_block;
+
+    // All candidate slots share a weight buffer per projection and a common exception
+    // window. Missing experts fail wait(), including misses earlier in a multi-layer batch.
+    const ReadyExpertSlot *slots = nullptr;
+    uint32_t slot_count = 0;
+    const stbl::metal::compute::DeviceBuffer *routes_buf = nullptr;
+    stbl::metal::compute::BufferSlice routes_slice;           // RouteResultDevice
+
+    const stbl::metal::compute::DeviceBuffer *input = nullptr;
+    stbl::metal::compute::BufferSlice input_slice;
+    const stbl::metal::compute::DeviceBuffer *scratch = nullptr;
+    stbl::metal::compute::BufferSlice scratch_slice;
+    const stbl::metal::compute::DeviceBuffer *output = nullptr;
+    stbl::metal::compute::BufferSlice output_slice;
+};
+
+// Encodes the entire MoE sublayer (router + GPU route_select + routed/shared projections + fused
+// weighted_sum_combine) into `batch` in wave order without CPU synchronization.
+bool encode_moe_sublayer_fused(const stbl::metal::compute::Dispatcher &dispatcher,
+                               stbl::metal::compute::CommandBatch &batch,
+                               const MoeSublayerFusedRequest &req,
+                               stbl::metal::compute::ComputeError &err);
 
 }  // namespace stbl::models::qwen4_moe::metal
