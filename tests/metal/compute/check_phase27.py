@@ -9,8 +9,8 @@ from pathlib import Path
 import check_selection_report as checks
 
 DOCS = Path(__file__).resolve().parents[3] / "docs/metal"
-MEASURED = "f930494d2af824453058d189f6b98fcc299e3df1"
-INTEGRATED = "fbc0f772034d593e42ce91e110c643c902b2cb62"
+# One revision measured and integrated the selection: the concurrent dispatcher with the qualified kernels.
+MEASURED = INTEGRATED = "98916b9836667f36846ef2588abe3b8451e89b2c"
 VARIANTS = {"gate_up": "dec4w_s0", "down": "dec4b_s0"}
 
 
@@ -143,7 +143,9 @@ def main():
     assert decision["passed"] and not decision["decision_open"] and not decision["missed_thresholds"]
     assert len(decision["bf16_speedups"]) == 12
     for row in decision["bf16_speedups"]:
-        assert min(row["run1_ratio"], row["run2_ratio"]) <= 1 and not row["claimed"]
+        # A speedup over BF16 is claimed only when both runs exceed 1.
+        assert row["claimed"] is (min(row["run1_ratio"], row["run2_ratio"]) > 1)
+        assert not row["stretch_1_35x"]
     source = decision["inputs"]["full_report"]
     assert source == manifest["files"]["full"]
     full = reports["full"]
