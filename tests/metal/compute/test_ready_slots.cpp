@@ -121,6 +121,14 @@ void refusals(Frame &frame, const Dispatcher &other, Trial &trial) {
         bad.scratch = &p.source.pool.residents;
         bad.scratch_slice = bad.scratch->slice(0, good.scratch_slice.length_bytes);
         refuse("resident_overlap", bad, "overlap");
+        // The router writes only logits, but its entire scratch allocation must be disjoint.
+        auto shifted = *good.router;
+        shifted.weights.weights_slice.offset_bytes += 4096;
+        RouterRequest router{good.shape, &shifted, good.input, good.input_slice,
+                             bad.scratch, bad.scratch_slice, good.trace_flags};
+        RouterPlan router_plan;
+        require(!plan_router(router, router_plan, err) && err.field == "overlap",
+                "router accepted scratch overlapping resident weights outside the logits");
         trial.rejected("wrong_encode", encode_moe_sublayer(other, cmd.batch, good, plan, err), err, "batch");
         require(cmd.batch.dispatches() == 0, "foreign encoder changed batch");
         frame.encode(cmd);

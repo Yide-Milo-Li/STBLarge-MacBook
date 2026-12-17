@@ -32,7 +32,7 @@ MUTANTS = [
      "    if (false) {\n        return set_err(err, \"batch\", \"batch belongs to another Dispatcher\");"),
     ("failed_bind_keeps_old_block", D,
      "        bindings->erase_overlapping(binding);\n    }",
-     "    }\n\n    if (!validate_f11_k_block(bytes_ptr, buf_bytes, binding, err)) {"),
+     "    }"),
     ("failed_encode_stays_open", D,
      "    if (!impl_->check_gemv(view, bufs, f11_variant, nullptr, err, &f11_token)) {\n        b->fail_encoding();\n        return false;\n    }",
      "    if (!impl_->check_gemv(view, bufs, f11_variant, nullptr, err, &f11_token)) {\n        return false;\n    }"),
