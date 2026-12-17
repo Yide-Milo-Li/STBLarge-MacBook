@@ -1,0 +1,35 @@
+{
+  "manifest_version": 1,
+  "measured_revision": "f930494d2af824453058d189f6b98fcc299e3df1",
+  "integration_revision": "fbc0f772034d593e42ce91e110c643c902b2cb62",
+  "files": {
+    "full": {
+      "run_id": "20261217T123222Z-8418",
+      "sha256": "7b66556203664f188e7d77d35a526a05a41804d1da947cb001e881caaedd4f02"
+    },
+    "run1": {
+      "run_id": "20261217T123725Z-17397-1-b50dc5",
+      "sha256": "3a3e31251b11334528e299b5070c78bc29b837b95e6c8b0a4d49e209c86399a9"
+    },
+    "run2": {
+      "run_id": "20261217T123840Z-18841-1-f27e7d",
+      "sha256": "b028276c6e93c3187084c96a6aab8341b8143f0be97dfa2f5835b9960bd3abec"
+    },
+    "decision": {
+      "run_id": "20261217T123941Z-20100-1-209937",
+      "sha256": "5200a5dad5fee848f080651434e4e2e3e14896e749286b99e769d73920459b8e"
+    },
+    "selected": {
+      "run_id": "20261217T125022Z-47687-1-1a922d",
+      "sha256": "fe2c7b7385c594fa6b739b113cce19ec3c3e533633c19fca11d1380a6c4e6e2f"
+    },
+    "scalar": {
+      "run_id": "20261217T125022Z-47767-1-855abc",
+      "sha256": "85d349bf52fe80f29445591941bda191e0ba73766a6c6aa9a1094e25ebb57759"
+    }
+  },
+  "explicit_replay": {
+    "run_id": "20261217T123709Z-16749-1-f78a3e",
+    "sha256": "c03e25c8263c2dba2664612a15df18b1bc02bf8ae105b202d23b14ddff028b39"
+  }
+}
