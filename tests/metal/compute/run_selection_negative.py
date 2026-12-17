@@ -8,6 +8,7 @@ destination, concurrent race safety, and path redaction.
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -464,6 +465,192 @@ def exercise_evidence(binary, fixtures, scratch, runs):
     failure.update(operation="memory", config=None)
     r["error"]["stage"] = "allocation"
     reject("insufficient working set", {1: r})
+    return count
+
+
+def exercise_report_checker(schedule, checker, scratch):
+    """Hand the report checker a timed run and reject every altered copy of it.
+
+    test_selection_schedule writes the run through the runner's own report code with made-up
+    durations. The runner and the checker otherwise meet only on a device.
+    """
+    spec = importlib.util.spec_from_file_location("selection_report_checker", checker)
+    check = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(check)
+    count = 0
+    paths = {run: scratch / f"timed-run{run}.json" for run in (1, 2)}
+    for run, path in paths.items():
+        run_checked([str(schedule), "--timed-report", str(path), "--run", str(run)], 0)
+        check_report(checker, path, None, "f11_kernel_selection_run", expect_passed=True)
+        count += 1
+    # The cases below index into the forward order of run 1.
+    doc = check.parse_report(paths[1].read_bytes())
+
+    missing = object()
+
+    def rejected(reason, *edits, timed=True):
+        # Each edit is (container, key, value). Undo them all, so one parsed report serves every case.
+        nonlocal count
+        saved = [(box, key, box[key]) for box, key, _ in edits]
+        for box, key, value in edits:
+            if value is missing:
+                del box[key]
+            else:
+                box[key] = value
+        try:
+            check.check_preflight(doc, timed)
+            check.check_timing(doc)
+        except (IndexError, KeyError, TypeError, ValueError) as exc:
+            if reason not in f"{type(exc).__name__}: {exc}":
+                raise AssertionError(f"wanted {reason!r}, the checker said {exc!r}")
+            count += 1
+        else:
+            raise AssertionError(f"the report checker accepted a run with {reason!r} altered")
+        finally:
+            for box, key, value in reversed(saved):
+                box[key] = value
+
+    real, phase0, high, forced = doc["pools"]
+    pf = real["preflight"]
+    rejected("timing data in a preflight", (doc, "mode", "preflight"), timed=False)
+    rejected("distribution order", (doc, "run_order", "reverse"))
+    rejected("distribution order", (doc, "pools", doc["pools"][:3]))
+    for key, value in (("qualified", False), ("first_failure", {}), ("slots", 383), ("bindings", 767),
+                       ("groups", 47), ("resident_layers", 39), ("resident_bytes", 7356416),
+                       ("exception_slack_bytes", 0)):
+        rejected("incomplete coverage", (pf, key, value))
+    for key, value in (("pressure_level", 2), ("swapins", 1), ("swapouts", 1), ("samples", 1),
+                       ("peak_device_bytes", pf["memory"]["recommended_bytes"] + 1), ("peak_device_bytes", 1)):
+        rejected("memory pressure", (pf["memory"], key, value))
+    rejected("missing composition checks", (pf["compositions"][3], "untraced", 47))
+    rejected("missing composition checks", (pf["compositions"][3], "traced", 47))
+    rejected("missing composition checks", (pf, "compositions", pf["compositions"] + pf["compositions"][:1]))
+    rejected("missing composition checks", (pf, "compositions", pf["compositions"][1:]))
+    rejected("missing composition checks", (pf["compositions"][0], "config", "SS"))
+    gate, down = pf["projections"]
+    rejected("missing projection", (pf, "projections", [gate]))
+    rejected("invalid density or slot count", (gate, "verified_slots", 383))
+    rejected("invalid density or slot count", (down, "exception_density", 0.5))
+    scalar, candidate = gate["paths"]
+    for box, key, value in ((scalar, "staged", scalar["staged"] - 1), (scalar, "direct_by_design", 1),
+                            (scalar, "variant", "dec4w_s0"), (candidate, "variant", "dec4b_s0"),
+                            (candidate, "staged", 1), (candidate, "overflow_fallback", 1),
+                            (candidate, "direct_by_design", 0), (candidate, "mixed_threadgroups", 1),
+                            (candidate, "max_words", 201), (scalar, "max_words", 257)):
+        rejected("invalid path counts", (box, key, value))
+    # Both kernels agree on a group longer than the stage, yet no group left it.
+    rejected("invalid path counts", (scalar, "max_words", 257), (candidate, "max_words", 257))
+    # A generated pool whose bytes agree with each other but not with its generator.
+    for pool, share in ((phase0, 0.02), (high, 0.09), (high, 0.015)):
+        shape = pool["preflight"]["projections"][1]
+        n = int(share * 384 * 2048 * 512)
+        rejected("exception density is not the generator's", (shape, "exception_bytes", n),
+                 (shape, "exception_density", n / (384 * 2048 * 512)))
+    shape = forced["preflight"]["projections"][0]
+    scalar, candidate = shape["paths"]
+    n = shape["exception_bytes"] - 2
+    rejected("missing mixed fallback", (scalar, "mixed_threadgroups", 0))
+    rejected("missing mixed fallback", (scalar, "staged", scalar["staged"] + 4),
+             (scalar, "overflow_fallback", scalar["overflow_fallback"] - 4))
+    rejected("missing mixed fallback", (scalar, "max_words", 258), (candidate, "max_words", 258))
+    rejected("missing mixed fallback", (shape, "exception_bytes", n),
+             (shape, "exception_density", n / (384 * 1024 * 2048)),
+             (forced["preflight"], "exception_list_bytes", forced["preflight"]["exception_list_bytes"] - 2))
+    rejected("unexpected global exception extent", (pf, "exception_list_bytes", 935252631))
+    rejected("unexpected global exception extent",
+             (high["preflight"], "exception_list_bytes", high["preflight"]["exception_list_bytes"] + 1))
+    rejected("resident mismatch or reused down inputs", (pf, "resident_crc32c", 2))
+    rejected("resident mismatch or reused down inputs",
+             (pf, "down_inputs_sha256", high["preflight"]["down_inputs_sha256"]))
+    rejected("resident mismatch or reused down inputs", (pf, "down_inputs_sha256", "ab"))
+
+    work = real["workloads"][5]
+    cell = work["configs"][4]
+    sample = cell["samples"][0]
+    first, last = sample["submissions"]
+    summary = cell["summary"]
+    rejected("invalid run order", (doc, "mode", "run3"))
+    rejected("invalid run order", (doc, "run", 3))
+    rejected("invalid run order", (doc, "run", 2), (doc, "mode", "run2"))
+    rejected("misordered timed workload", (real, "timing_failure", {"warmup": False}))
+    rejected("misordered timed workload", (real, "workloads", real["workloads"][::-1]))
+    rejected("misordered timed workload", (real, "workloads", real["workloads"][:5]))
+    rejected("configs, scratch or item count", (work, "scratch_high_water_bytes", 57344))
+    rejected("configs, scratch or item count", (work, "unique_items", 384))
+    rejected("configs, scratch or item count", (work, "configs", work["configs"][:4]))
+    visits = work["warmup_events"]
+    rejected("partial warmup cycle", (work, "warmup_events", visits[:-1]))
+    rejected("partial warmup cycle", (work, "warmup_events", []))
+    rejected("incorrect warmup rotation", (visits[1], 1, visits[1][1] ^ 1))
+    rejected("incorrect warmup rotation", (visits[1], 0, 1))
+    # One whole cycle after every budget was met.
+    rejected("incorrect warmup rotation", (work, "warmup_events", visits + [[7, *v[1:]] for v in visits[:240]]))
+    rejected("invalid timing interval", (visits[0], 3, 0.0))
+    rejected("incomplete per-configuration warmup", (work, "warmup_events", visits[:240]))
+    rejected("incomplete per-configuration warmup", (cell, "warmup_count", cell["warmup_count"] - 1))
+    # Whole cycles that sum correctly and still end below 50 ms for every configuration.
+    brief = [[*v[:3], v[3] / 10] for v in visits]
+    budgets = [0.0] * len(work["configs"])
+    for _, _, c, us in brief:
+        budgets[c] += us
+    rejected("incomplete per-configuration warmup", (work, "warmup_events", brief),
+             *((c, "warmup_wall_us", us) for c, us in zip(work["configs"], budgets)))
+    rejected("incomplete per-configuration warmup", (cell, "warmup_wall_us", cell["warmup_wall_us"] + 1))
+    rejected("incomplete per-configuration warmup", (cell, "samples", cell["samples"][:-1]))
+    for key in ("qualified", "f32_diffs", "bf16_diffs", "nonfinite", "route_mismatches", "binding_errors",
+                "path_mismatches"):
+        rejected("failed exactness", (cell["exactness"], key, key != "qualified"))
+    rejected("wrong kernel", (cell, "down_variant", "scalar_s256"))
+    rejected("wrong kernel", (work["configs"][0], "gate_up_variant", "scalar_s256"))
+    rejected("wrong kernel", (real["workloads"][0]["configs"][1], "down_variant", "scalar_s256"))
+    for key, value in (("preflight_paths", cell["preflight_paths"][::-1]), ("packed_bytes", 0),
+                       ("routed_bf16_bytes", 0), ("resident_bf16_bytes", 0), ("gate_padding_bytes", 0)):
+        rejected("unexpected payload or path reference", (cell, key, value))
+    rejected("incorrect sample count", (summary, "sample_count", 95))
+    rejected("TypeError", (cell, "summary", None))
+    rejected("command split or unverified output", (sample, "output_verified", False))
+    rejected("command split or unverified output", (last, "dispatches", 22))
+    rejected("command split or unverified output", (sample, "dispatches", 23))
+    rejected("command split or unverified output", (sample, "submissions", [last]))
+    rejected("invalid timing interval", (first, "gpu_us", 0.0))
+    rejected("invalid timing interval", (last, "commit_wall_us", -1.0))
+    rejected("invalid timing interval", (last, "encode_us", math.inf))
+    rejected("invalid timing interval", (sample, "prepare_us", -1.0))
+    rejected("invalid timing interval", (sample, "wall_us", "60"))
+    rejected("overlapping intervals", (sample, "gpu_us", sample["gpu_us"] + 1))
+    rejected("overlapping intervals", (sample, "wall_us", 1.0))
+    rejected("overlapping intervals", (sample, "bf16_equivalent_gbps", 1.0))
+    single = real["workloads"][0]["configs"][1]["samples"][0]
+    rejected("unexpected host routing", (single, "select_routes_us", 1.0))
+    rejected("unexpected host routing", (single, "set_routes_us", 1.0))
+    rejected("unexpected host routing", (real["workloads"][4]["configs"][1]["samples"][0], "select_routes_us", 1.0))
+    for name in ("gpu_us", "wall_us", "bf16_equivalent_gbps", "prepare_us", "slot_lookup_us", "encode_us",
+                 "commit_wall_us", "router_commit_wall_us", "select_routes_us", "set_routes_us"):
+        for p in ("p50", "p95"):
+            rejected(f"invalid {name} {p}", (summary[name], p, summary[name][p] * 1.001))
+    rejected("KeyError", (summary, "router_commit_wall_us", missing))
+    other = cell["samples"][1]
+    rejected("duplicate event", (sample, "event_index", other["event_index"]))
+    rejected("duplicate event", (sample, "event_index", 480))
+    rejected("duplicate event", (sample, "exception_bytes", -1))
+    rejected("exception length differs", (sample, "exception_bytes", sample["exception_bytes"] + 1),
+             (other, "exception_bytes", other["exception_bytes"] - 1))
+    rejected("exception totals differ", (work["configs"][0]["samples"][0], "exception_bytes", 1))
+    rejected("incorrect measured rotation", (sample, "item", other["item"]), (other, "item", sample["item"]))
+    again = next(s for s in cell["samples"] if s["item"] == sample["item"] and s["cycle"] != sample["cycle"])
+    rejected("incorrect measured rotation", (sample, "cycle", again["cycle"]), (again, "cycle", sample["cycle"]))
+    rejected("incorrect measured rotation", (sample, "event_index", other["event_index"]),
+             (other, "event_index", sample["event_index"]))
+    audit = doc["observations"][0]
+    reuse = doc["workload_manifest"]["observed_min_reuse_distance_bytes"]
+    for box, key, value in ((audit, "measured_events", 24575), (audit, "warmup_events", audit["warmup_events"] + 1),
+                            (audit, "order_sha256", "0" * 64), (doc, "observations", []),
+                            (doc, "observations", [audit, audit]), (reuse, "gate_up", reuse["gate_up"] - 1),
+                            (reuse, "down", reuse["down"] + 1)):
+        rejected("invalid completed event log", (box, key, value))
+    # Nothing above may have left the report altered.
+    check.check_preflight(doc, True)
+    check.check_timing(doc)
     return count
 
 
@@ -935,6 +1122,8 @@ def main():
         else:
             raise AssertionError(f"accepted mislabeled host time: {field}")
         row[field] = original
+
+    cases += exercise_report_checker(build / "test_selection_schedule", checker, neg_dir)
 
     print(f"test-selection-negative: PASS ({cases} host/negative/persistence cases passed)")
 
