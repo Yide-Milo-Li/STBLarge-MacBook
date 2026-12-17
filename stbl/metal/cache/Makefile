@@ -49,6 +49,7 @@ define RUN_TESTS
 		"$(BUILD_DIR)/tmp/cli-stats.json"
 	"$(1)/trace_tool" check --trace "$(BUILD_DIR)/tmp/missing.trace" 2>/dev/null; test $$? -eq 1
 	"$(1)/trace_tool" synth --out "$(BUILD_DIR)/tmp/bad.trace" --reuse 2 2>/dev/null; test $$? -eq 1
+	"$(1)/trace_tool" synth --out "$(BUILD_DIR)/tmp/bad.trace" --shape 1024,65535,65535 --decode 16777216 2>/dev/null; test $$? -eq 1
 	"$(1)/trace_tool" synth --out "$(BUILD_DIR)/tmp/bad.trace" --decode x 2>/dev/null; test $$? -eq 2
 	"$(1)/trace_tool" bogus 2>/dev/null; test $$? -eq 2
 	@echo "trace tests passed ($(1))"

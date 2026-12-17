@@ -6,7 +6,7 @@
 // expert of the previous position's route in the same layer that the route does not hold yet;
 // otherwise it draws by popularity among the experts the route does not hold yet. A synthetic
 // trace is flagged as one and carries no look-ahead scores, so nothing can take its hit rates for
-// a real workload's.
+// a real workload's. A trace holds at most 2^30 ids (tokens * layers * top_k).
 //
 // The same options give the same bytes on one platform. The weights use std::pow, so another C
 // library may round one differently and change a rare draw.

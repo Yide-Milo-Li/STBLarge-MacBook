@@ -10,6 +10,8 @@ namespace stbl::metal::cache {
 namespace {
 
 constexpr uint64_t kMaxSynthTokens = 1ull << 24;
+// The ids are allocated at once, 2 bytes each: at most 2 GiB of them.
+constexpr uint64_t kMaxSynthIds = 1ull << 30;
 constexpr double kMaxZipfS = 64.0;
 
 // splitmix64: small, and the same sequence on every platform.
@@ -39,6 +41,12 @@ bool make_synthetic_trace(const SynthOptions &o, RouteTrace &out, std::string &e
     }
     if (o.prefill_tokens > kMaxSynthTokens || o.decode_tokens > kMaxSynthTokens || o.prefill_tokens + o.decode_tokens == 0) {
         error = "prefill and decode tokens must be at most " + std::to_string(kMaxSynthTokens) + " each, and not both zero";
+        return false;
+    }
+    // At most 2^25 tokens, 2^10 layers and 2^16 ranks: the product fits in 64 bits.
+    const uint64_t ids = (o.prefill_tokens + o.decode_tokens) * o.layers * o.top_k;
+    if (ids > kMaxSynthIds) {
+        error = std::to_string(ids) + " ids (tokens * layers * top_k) are more than " + std::to_string(kMaxSynthIds);
         return false;
     }
     if (!(o.zipf_s >= 0.0 && o.zipf_s <= kMaxZipfS)) {

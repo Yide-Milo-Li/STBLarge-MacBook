@@ -669,6 +669,19 @@ void test_synthetic() {
     bad.prefill_tokens = 0;
     bad.decode_tokens = 0;
     CHECK_REFUSED(make_synthetic_trace(bad, c, error), error, "not both zero");
+    // More ids than the generator allocates (here 2^51): refused before any allocation. In a child
+    // process, so a regression that tries the allocation fails a check instead of stopping the test.
+    bad = s;
+    bad.layers = 1024;
+    bad.experts = 65535;
+    bad.top_k = 65535;
+    bad.prefill_tokens = 0;
+    bad.decode_tokens = 1ull << 24;
+    CHECK(in_child([&] {
+              RouteTrace big;
+              std::string why;
+              return !make_synthetic_trace(bad, big, why) && why.find("ids (tokens * layers * top_k) are more than 1073741824") != std::string::npos ? 0 : 2;
+          }) == 0);
 }
 
 // ---- statistics --------------------------------------------------------------------------------------
