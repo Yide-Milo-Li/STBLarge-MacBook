@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <type_traits>
@@ -1404,6 +1405,109 @@ void test_routed_fixture_and_reference() {
     }
 }
 
+// The reports persist_run_report and write_failure_report leave, written into a directory of
+// their own: whichever copy cannot be written, the copy that is says what the exit status says.
+void test_persisted_reports(const stbl::metal::compute::report::RunHeader &h,
+                            const stbl::metal::compute::report::PathRedactor &redact) {
+    using namespace stbl::metal::compute::report;
+
+    const char *tmp_env = getenv("TMPDIR");
+    std::string tmpl = std::string(tmp_env && *tmp_env ? tmp_env : "/tmp") + "/test_host_report.XXXXXX";
+    if (!mkdtemp(tmpl.data())) {
+        CHECK(false, "report_tmpdir", "mkdtemp failed for " + tmpl);
+        return;
+    }
+    const std::string dir = tmpl;
+    const std::string runs = dir + "/runs", runs_file = dir + "/runs-file";
+    const std::string copy_dir = runs + "/" + h.run_id;
+    const auto read_text = [](const std::string &path) {
+        std::string text;
+        FILE *f = fopen(path.c_str(), "rb");
+        if (!f) return std::string("<missing>");
+        char buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, n);
+        fclose(f);
+        return text;
+    };
+    const auto has = [](const std::string &text, const char *needle) { return text.find(needle) != std::string::npos; };
+    // A body that shows what the report says of the run, as a full report's gate_closed does.
+    const ReportBody body = [](bool passed) {
+        return std::string("  \"gate_closed\": ") + (passed ? "true" : "false") + "\n";
+    };
+    const std::string own_error = error_json("comparison", "candidate", "one difference");
+    FILE *in_the_way = fopen(runs_file.c_str(), "wb");
+    CHECK(in_the_way && fclose(in_the_way) == 0, "report_runs_file", runs_file);
+
+    // A failure report, both copies written.
+    CHECK(write_failure_report(h, dir + "/fail.json", runs, "fail.json", "dispatcher_create", "kernels_path",
+                               redact.apply("cannot open file: /data/k.metal")),
+          "failure_report_written", "write_failure_report returned false");
+    const std::string fail_js = read_text(dir + "/fail.json");
+    CHECK(has(fail_js, "\"schema_version\": 3") && has(fail_js, "\"status\": \"failed\"") &&
+              has(fail_js, "\"passed\": false") && has(fail_js, "\"mode\": \"sample\"") && has(fail_js, "\"seed\": 7") &&
+              has(fail_js, "\"error\": {\"stage\": \"dispatcher_create\", \"field\": \"kernels_path\", "
+                           "\"message\": \"cannot open file: <root>/k.metal\"},\n"
+                           "  \"report_write\": {\"json\": true, \"runs_copy\": true}\n}\n") &&
+              !has(fail_js, "/data") && read_text(copy_dir + "/fail.json") == fail_js,
+          "failure_report", fail_js);
+
+    // A run that passed, both copies written.
+    CHECK(persist_run_report(h, dir + "/ok.json", runs, "ok.json", true, "null", body), "persist_ok_returns",
+          "persist_run_report returned false");
+    const std::string ok_js = read_text(dir + "/ok.json");
+    CHECK(has(ok_js, "\"status\": \"passed\"") && has(ok_js, "\"passed\": true") &&
+              has(ok_js, "  \"error\": null,\n  \"report_write\": {\"json\": true, \"runs_copy\": true},\n"
+                         "  \"gate_closed\": true\n}\n") &&
+              read_text(copy_dir + "/ok.json") == ok_js,
+          "persist_ok", ok_js);
+
+    fprintf(stderr, "test_host: the three report write failures below are forced by test_persisted_reports\n");
+    // A run that passed, whose runs copy cannot be written: --json says it failed, and why.
+    CHECK(!persist_run_report(h, dir + "/no-runs-copy.json", runs_file, "no-runs-copy.json", true, "null", body),
+          "persist_no_runs_copy_returns", "persist_run_report returned true");
+    const std::string no_runs_js = read_text(dir + "/no-runs-copy.json");
+    CHECK(has(no_runs_js, "\"status\": \"failed\"") && has(no_runs_js, "\"passed\": false") &&
+              has(no_runs_js, "  \"error\": {\"stage\": \"report\", \"field\": \"runs_dir\", \"message\": "
+                              "\"every comparison passed, but the copy of this report under --runs-dir could not "
+                              "be written\"},\n  \"report_write\": {\"json\": true, \"runs_copy\": false},\n"
+                              "  \"gate_closed\": false\n}\n"),
+          "persist_no_runs_copy", no_runs_js);
+
+    // A run that passed, whose --json cannot be written: the runs copy says it failed, and why.
+    CHECK(!persist_run_report(h, dir + "/no-such-dir/no-json.json", runs, "no-json.json", true, "null", body),
+          "persist_no_json_returns", "persist_run_report returned true");
+    const std::string no_json_js = read_text(copy_dir + "/no-json.json");
+    CHECK(has(no_json_js, "\"status\": \"failed\"") && has(no_json_js, "\"passed\": false") &&
+              has(no_json_js, "  \"error\": {\"stage\": \"report\", \"field\": \"json\", \"message\": "
+                              "\"every comparison passed, but the copy of this report at --json could not be "
+                              "written\"},\n  \"report_write\": {\"json\": false, \"runs_copy\": true},\n"
+                              "  \"gate_closed\": false\n}\n") &&
+              read_text(dir + "/no-such-dir/no-json.json") == "<missing>",
+          "persist_no_json", no_json_js);
+
+    // A run that failed keeps its own error when a copy cannot be written either.
+    CHECK(!persist_run_report(h, dir + "/failed.json", runs_file, "failed.json", false, own_error, body),
+          "persist_failed_returns", "persist_run_report returned true");
+    const std::string failed_js = read_text(dir + "/failed.json");
+    CHECK(has(failed_js, "\"passed\": false") &&
+              has(failed_js, ("  \"error\": " + own_error +
+                              ",\n  \"report_write\": {\"json\": true, \"runs_copy\": false},\n").c_str()),
+          "persist_failed", failed_js);
+
+    // Neither copy asked for: nothing to write, and nothing failed.
+    CHECK(persist_run_report(h, "", "", "none.json", true, "null", body), "persist_none",
+          "persist_run_report returned false");
+
+    for (const char *name : {"fail.json", "ok.json", "no-json.json"}) unlink((copy_dir + "/" + name).c_str());
+    for (const char *name : {"fail.json", "ok.json", "no-runs-copy.json", "failed.json", "runs-file"}) {
+        unlink((dir + "/" + name).c_str());
+    }
+    rmdir(copy_dir.c_str());
+    rmdir(runs.c_str());
+    CHECK(rmdir(dir.c_str()) == 0, "report_tmpdir_removed", "files left in " + dir);
+}
+
 void test_report_helpers() {
     using namespace stbl::metal::compute::report;
 
@@ -1439,15 +1543,7 @@ void test_report_helpers() {
     h.mode = "sample";
     h.seed = 7;
     h.repo_revision = "abc";
-    const std::string fail_js =
-        failure_report_json(h, "dispatcher_create", "kernels_path", redact.apply("cannot open file: /data/k.metal"));
-    const auto has = [&](const char *needle) { return fail_js.find(needle) != std::string::npos; };
-    CHECK(has("\"schema_version\": 3") && has("\"status\": \"failed\"") && has("\"passed\": false") &&
-              has("\"mode\": \"sample\"") && has("\"seed\": 7") &&
-              has("\"error\": {\"stage\": \"dispatcher_create\", \"field\": \"kernels_path\", "
-                  "\"message\": \"cannot open file: <root>/k.metal\"}") &&
-              !has("/data"),
-          "failure_report", fail_js);
+    test_persisted_reports(h, redact);
     h.mode.clear();
     CHECK(header_json(h, true).find("\"mode\"") == std::string::npos &&
               header_json(h, true).find("\"status\": \"passed\"") != std::string::npos,

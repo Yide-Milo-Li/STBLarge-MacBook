@@ -309,9 +309,8 @@ int main(int argc, char **argv) {
         redact.add(kernels_path, "<kernels>");
         redact.add(phase0_kernels_path, "<phase0-kernels>");
         if (const char *home = getenv("HOME")) redact.add(home, "<home>");
-        write_run_reports(json_path, runs_dir, header.run_id, report_name,
-                          failure_report_json(header, "dispatcher_create", err.field,
-                                              redact.apply("Dispatcher::create failed: " + err.format())));
+        write_failure_report(header, json_path, runs_dir, report_name, "dispatcher_create", err.field,
+                             redact.apply("Dispatcher::create failed: " + err.format()));
         return 1;
     }
     const auto &caps = disp->device_caps();
@@ -2121,10 +2120,9 @@ int main(int argc, char **argv) {
 
     const bool all_passed = (g_failures == 0);
 
-    // Build versioned JSON report (no machine paths).
+    // Build versioned JSON report (no machine paths): the fields after its header, "error" and
+    // "report_write", which persist_run_report writes.
     std::ostringstream js;
-    js << header_json(header, all_passed);
-    js << "  \"error\": null,\n";
     js << "  \"kernel_sha256\": " << json_escape(settings.kernel_sha256) << ",\n";
     js << "  \"phase0_kernel_sha256\": " << json_escape(settings.phase0_kernel_sha256) << ",\n";
     js << "  \"device\": {\n";
@@ -2170,9 +2168,9 @@ int main(int argc, char **argv) {
     }
     js << "  ],\n";
     js << "  \"failures_count\": " << g_failures << "\n";
-    js << "}\n";
 
-    if (!write_run_reports(json_path, runs_dir, header.run_id, report_name, js.str())) {
+    if (!persist_run_report(header, json_path, runs_dir, report_name, all_passed, "null",
+                            [&](bool) { return js.str(); })) {
         return 1;
     }
 

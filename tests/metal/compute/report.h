@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
+#include <functional>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -159,18 +160,10 @@ inline std::string header_json(const RunHeader &h, bool passed) {
     return js;
 }
 
-// The whole report of a run that stopped before its comparisons finished. `message` must
-// already be redacted.
-inline std::string failure_report_json(const RunHeader &h,
-                                       const std::string &stage,
-                                       const std::string &field,
-                                       const std::string &message) {
-    std::string js = header_json(h, /*passed=*/false);
-    if (h.mode == "full") js += "  \"gate_closed\": false,\n";
-    js += "  \"error\": {\"stage\": " + json_escape(stage) + ", \"field\": " + json_escape(field) +
-          ", \"message\": " + json_escape(message) + "}\n";
-    js += "}\n";
-    return js;
+// An "error" object. `message` must already be redacted.
+inline std::string error_json(const std::string &stage, const std::string &field, const std::string &message) {
+    return "{\"stage\": " + json_escape(stage) + ", \"field\": " + json_escape(field) +
+           ", \"message\": " + json_escape(message) + "}";
 }
 
 // Writes the report twice: at json_path, where the latest run of a mode is looked up, and under
@@ -195,6 +188,78 @@ inline bool write_run_reports(const std::string &json_path,
         }
     }
     return ok;
+}
+
+// The fields of a report after its header, "error" and "report_write", as lines that end in ",\n"
+// but the last, which ends in "\n". `passed` is what the report says, which is false when a copy
+// of it could not be written. Empty when there are none.
+using ReportBody = std::function<std::string(bool passed)>;
+
+// Writes a run's report under runs_dir/run_id and to json_path; either path may be empty.
+// `passed` is what the run found and `error` its error object, or null. A report that could not
+// be written is a failure of its own, said apart from whatever the run found: the run's own
+// result is "passed" and "error", and "report_write" says which copies were written. The copy in
+// the runs directory is written first and is this run's own, so it can be rewritten. json_path is
+// written once, with what the runs directory's copy came to. False, after saying so, when a copy
+// could not be written: the copy that could be says the run failed and which copy is missing.
+inline bool persist_run_report(const RunHeader &header,
+                               const std::string &json_path,
+                               const std::string &runs_dir,
+                               const std::string &file_name,
+                               bool passed,
+                               const std::string &error,
+                               const ReportBody &body) {
+    const bool want_json = !json_path.empty(), want_runs = !runs_dir.empty();
+    const auto render = [&](bool json_written, bool runs_written) {
+        const bool written = json_written && runs_written;
+        const bool says_passed = passed && written;
+        const auto written_json = [](bool wanted, bool ok) { return wanted ? (ok ? "true" : "false") : "null"; };
+        std::string js = header_json(header, says_passed);
+        js += "  \"error\": ";
+        if (passed && !written) {
+            js += error_json("report", json_written ? "runs_dir" : "json",
+                             std::string("every comparison passed, but the copy of this report ") +
+                                 (json_written ? "under --runs-dir" : "at --json") + " could not be written");
+        } else {
+            js += error;
+        }
+        js += ",\n  \"report_write\": {\"json\": " + std::string(written_json(want_json, json_written)) +
+              ", \"runs_copy\": " + written_json(want_runs, runs_written) + "}";
+        const std::string fields = body ? body(says_passed) : std::string();
+        return js + (fields.empty() ? "\n" : ",\n" + fields) + "}\n";
+    };
+    const std::string complete = render(true, true);
+    const std::string runs_file = runs_dir + "/" + header.run_id + "/" + file_name;
+    const bool runs_ok = !want_runs || write_run_reports("", runs_dir, header.run_id, file_name, complete);
+    if (!runs_ok) {
+        if (want_json) write_run_reports(json_path, "", header.run_id, file_name, render(true, false));
+        fprintf(stderr, "FAIL [report]: the copy of this run's report under --runs-dir could not be written\n");
+        return false;
+    }
+    if (!want_json || write_run_reports(json_path, "", header.run_id, file_name, complete)) return true;
+    // The runs directory's copy says every copy was written: it is rewritten to say which was
+    // not, or removed when that fails too.
+    if (want_runs && !write_run_reports("", runs_dir, header.run_id, file_name, render(false, true))) {
+        unlink(runs_file.c_str());
+    }
+    fprintf(stderr, "FAIL [report]: this run's report could not be written to --json\n");
+    return false;
+}
+
+// Writes the report of a run that stopped before its comparisons finished, as persist_run_report
+// writes every report. `message` must already be redacted.
+inline bool write_failure_report(const RunHeader &header,
+                                 const std::string &json_path,
+                                 const std::string &runs_dir,
+                                 const std::string &file_name,
+                                 const std::string &stage,
+                                 const std::string &field,
+                                 const std::string &message) {
+    return persist_run_report(header, json_path, runs_dir, file_name, /*passed=*/false,
+                              error_json(stage, field, message), [&](bool) {
+                                  return header.mode == "full" ? std::string("  \"gate_closed\": false\n")
+                                                               : std::string();
+                              });
 }
 
 }  // namespace stbl::metal::compute::report

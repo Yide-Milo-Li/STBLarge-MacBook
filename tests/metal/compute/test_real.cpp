@@ -431,13 +431,10 @@ void print_sublayer_summary(const fixtures::RealSublayerResult &sub, const std::
 }
 
 using FailRun = std::function<int(const char *stage, const std::string &field, const std::string &message, int exit_code)>;
-// The fields of a report after its header, "error" and "report_write", as lines that end in ",\n"
-// but the last, which ends in "\n". `passed` is what the report says, which is false when a copy
-// of it could not be written. Empty when there are none.
-using ReportBody = std::function<std::string(bool passed)>;
-// Writes a run's report to the runs directory and to --json. `passed` is what the run found and
-// `error` its error object, or null. False, after saying so, when a copy could not be written:
-// the copy that could be says the run failed and which copy is missing.
+// Writes a run's report to the runs directory and to --json, as report::persist_run_report does
+// (ReportBody is its body). `passed` is what the run found and `error` its error object, or null.
+// False, after saying so, when a copy could not be written: the copy that could be says the run
+// failed and which copy is missing.
 using Persist = std::function<bool(bool passed, const std::string &error, const ReportBody &body)>;
 
 // What the failure report of a mode keeps of the work done so far, set for as long as the
@@ -1384,50 +1381,11 @@ int main(int argc, char **argv) {
                 strerror(errno));
     }
 
-    // From here on a run ends either in fail_run or in the full report of its mode. A report
-    // that could not be written is a failure of its own, said apart from whatever the run found:
-    // the run's own result is "passed" and "error", and "report_write" says which copies were
-    // written. The copy in the runs directory is written first and is this run's own, so it can
-    // be rewritten. json_path is written once, with what the runs directory's copy came to.
+    // From here on a run ends either in fail_run or in the full report of its mode, written by
+    // persist_run_report: the copy in the runs directory first, then json_path once.
     ReportBody progress;
     const Persist persist = [&](bool passed, const std::string &error, const ReportBody &body) -> bool {
-        const bool want_json = !json_path.empty(), want_runs = !runs_dir.empty();
-        const auto render = [&](bool json_written, bool runs_written) {
-            const bool written = json_written && runs_written;
-            const bool says_passed = passed && written;
-            const auto written_json = [](bool wanted, bool ok) { return wanted ? (ok ? "true" : "false") : "null"; };
-            std::string js = header_json(header, says_passed);
-            js += "  \"error\": ";
-            if (passed && !written) {
-                js += "{\"stage\": \"report\", \"field\": " + json_escape(json_written ? "runs_dir" : "json") +
-                      ", \"message\": " +
-                      json_escape(std::string("every comparison passed, but the copy of this report ") +
-                                  (json_written ? "under --runs-dir" : "at --json") + " could not be written") +
-                      "}";
-            } else {
-                js += error;
-            }
-            js += ",\n  \"report_write\": {\"json\": " + std::string(written_json(want_json, json_written)) +
-                  ", \"runs_copy\": " + written_json(want_runs, runs_written) + "}";
-            const std::string fields = body ? body(says_passed) : std::string();
-            return js + (fields.empty() ? "\n" : ",\n" + fields) + "}\n";
-        };
-        const std::string complete = render(true, true);
-        const std::string runs_file = runs_dir + "/" + header.run_id + "/" + report_name;
-        const bool runs_ok = !want_runs || write_run_reports("", runs_dir, header.run_id, report_name, complete);
-        if (!runs_ok) {
-            if (want_json) write_run_reports(json_path, "", header.run_id, report_name, render(true, false));
-            fprintf(stderr, "FAIL [report]: the copy of this run's report under --runs-dir could not be written\n");
-            return false;
-        }
-        if (!want_json || write_run_reports(json_path, "", header.run_id, report_name, complete)) return true;
-        // The runs directory's copy says every copy was written: it is rewritten to say which was
-        // not, or removed when that fails too.
-        if (want_runs && !write_run_reports("", runs_dir, header.run_id, report_name, render(false, true))) {
-            unlink(runs_file.c_str());
-        }
-        fprintf(stderr, "FAIL [report]: this run's report could not be written to --json\n");
-        return false;
+        return persist_run_report(header, json_path, runs_dir, report_name, passed, error, body);
     };
     // A run that stops early keeps, beside its error, what its mode reports of the work done so
     // far (progress), so that the comparisons that ran and the differences they found are not lost.

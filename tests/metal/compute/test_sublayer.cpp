@@ -1561,9 +1561,8 @@ int main(int argc, char **argv) {
         PathRedactor redact;
         redact.add(kernels_path, "<kernels>");
         if (const char *home = getenv("HOME")) redact.add(home, "<home>");
-        write_run_reports(json_path, runs_dir, header.run_id, report_name,
-                          failure_report_json(header, "dispatcher_create", err.field,
-                                              redact.apply("Dispatcher::create failed: " + err.format())));
+        write_failure_report(header, json_path, runs_dir, report_name, "dispatcher_create", err.field,
+                             redact.apply("Dispatcher::create failed: " + err.format()));
         return 1;
     }
     const Dispatcher &disp = *disp_ptr;
@@ -3316,23 +3315,23 @@ int main(int argc, char **argv) {
     const SigmoidPopulation sigmoid_host = host_sigmoid_population();
     const auto &caps = disp.device_caps();
     const auto &settings = disp.compiler_settings();
-    std::ostringstream js;
-    js << header_json(header, all_passed);
     // A run whose checks failed says so in `error` too, with the cases they failed in. The
     // messages of the checks themselves go to stderr.
-    if (all_passed) {
-        js << "  \"error\": null,\n";
-    } else {
+    std::string error = "null";
+    if (!all_passed) {
         std::string failed_cases;
         uint32_t failed_count = 0;
         for (const CaseReport &r : reports) {
             if (r.passed) continue;
             failed_cases += (failed_count++ ? ", " : "") + json_escape(r.name);
         }
-        js << "  \"error\": {\"stage\": \"checks\", \"field\": \"\", \"message\": "
-           << json_escape(std::to_string(g_failures) + " check(s) failed in " + std::to_string(failed_count) + " case(s)")
-           << ", \"failed_checks\": " << g_failures << ", \"failed_cases\": [" << failed_cases << "]},\n";
+        error = "{\"stage\": \"checks\", \"field\": \"\", \"message\": " +
+                json_escape(std::to_string(g_failures) + " check(s) failed in " + std::to_string(failed_count) +
+                            " case(s)") +
+                ", \"failed_checks\": " + std::to_string(g_failures) + ", \"failed_cases\": [" + failed_cases + "]}";
     }
+    // The fields after the header, "error" and "report_write", which persist_run_report writes.
+    std::ostringstream js;
     js << "  \"kernel_sha256\": " << json_escape(settings.kernel_sha256) << ",\n";
     js << "  \"device\": " << json_escape(caps.name) << ",\n";
     js << "  \"math_mode\": " << json_escape(settings.math_mode) << ",\n";
@@ -3494,8 +3493,8 @@ int main(int argc, char **argv) {
     }
     js << "  ],\n";
     js << "  \"failures_count\": " << g_failures << "\n";
-    js << "}\n";
-    if (!write_run_reports(json_path, runs_dir, header.run_id, report_name, js.str())) {
+    if (!persist_run_report(header, json_path, runs_dir, report_name, all_passed, error,
+                            [&](bool) { return js.str(); })) {
         return 1;
     }
     if (all_passed) {

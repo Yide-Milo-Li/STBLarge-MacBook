@@ -279,6 +279,19 @@ When `--json` cannot be written, the runs copy is rewritten to say so, or
 removed if that fails too. A full report sets `gate_closed` only in a copy
 that says the run passed.
 
+`test_metal`, `test_routed`, `test_sublayer`, `stage_scan` and
+`phase2_bench` write their reports, failed ones included, the same way
+(`persist_run_report` in `tests/metal/compute/report.h`): runs copy first,
+the same `report_write`, and the same `report` error when a copy of a
+passing run could not be written, so a report never says `passed: true`
+when the run exits 1. They do not remove an earlier `--json` themselves;
+their `make` targets delete it before the run. Their reports made before
+the change that added this paragraph have no `report_write`, among them the
+committed `phase2.3-m5pro-bench-run*.json`,
+`phase2.3-m5pro-stage-scan.json`, `phase2.4-m5pro-routed.json` and
+`phase2.5-m5pro-sublayer.json`. The field was added and no field changed
+meaning, so the schema stays at version 3.
+
 A run that stops early keeps the work done so far beside its `error`. A
 smoke report keeps its finished slots and sublayers, with
 `coverage.slots_planned` and `coverage.sublayers_planned`. A full report

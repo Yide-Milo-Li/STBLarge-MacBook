@@ -106,8 +106,7 @@ int main(int argc, char **argv) {
 
     auto fail_run = [&](const char *stage, const std::string &field, const std::string &message, int code) -> int {
         fprintf(stderr, "FAIL [%s]: %s\n", stage, message.c_str());
-        write_run_reports(json_path, runs_dir, header.run_id, report_name,
-                          failure_report_json(header, stage, field, redact.apply(message)));
+        write_failure_report(header, json_path, runs_dir, report_name, stage, field, redact.apply(message));
         return code;
     };
 
@@ -245,9 +244,8 @@ int main(int argc, char **argv) {
         printf("\n");
     }
 
+    // The fields after the header, "error" and "report_write", which persist_run_report writes.
     std::ostringstream js;
-    js << header_json(header, passed);
-    js << "  \"error\": null,\n";
     js << "  \"expert_tag\": " << json_escape(es.tag) << ",\n";
     js << "  \"slots\": " << slots << ",\n";
     js << "  \"logical_exception_bytes\": " << es.esc_total << ",\n";
@@ -274,8 +272,8 @@ int main(int argc, char **argv) {
         js << "]}" << (i + 1 < kinds.size() ? "," : "") << "\n";
     }
     js << "  ]\n";
-    js << "}\n";
-    if (!write_run_reports(json_path, runs_dir, header.run_id, report_name, js.str())) {
+    if (!persist_run_report(header, json_path, runs_dir, report_name, passed, "null",
+                            [&](bool) { return js.str(); })) {
         return 1;
     }
 
