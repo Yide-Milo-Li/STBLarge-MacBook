@@ -7,6 +7,7 @@ destination, concurrent race safety, and path redaction.
 """
 
 import argparse
+import copy
 import hashlib
 import importlib.util
 import json
@@ -468,15 +469,51 @@ def exercise_evidence(binary, fixtures, scratch, runs):
     return count
 
 
+MISSING = object()
+
+
+def load_checker(checker):
+    spec = importlib.util.spec_from_file_location("selection_report_checker", checker)
+    check = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(check)
+    return check
+
+
+def reject_altered(run, reason, edits):
+    """Require `run` to raise an error naming `reason` while the edits are in place.
+
+    Each edit is (container, key, value), with MISSING for a key that is not there. Undo them
+    all afterwards, so one parsed report serves every case.
+    """
+    saved = [(box, key, box[key] if not isinstance(box, dict) or key in box else MISSING) for box, key, _ in edits]
+
+    def put(box, key, value):
+        if value is MISSING:
+            del box[key]
+        else:
+            box[key] = value
+
+    for edit in edits:
+        put(*edit)
+    try:
+        run()
+    except (IndexError, KeyError, TypeError, ValueError) as exc:
+        if reason not in f"{type(exc).__name__}: {exc}":
+            raise AssertionError(f"wanted {reason!r}, the checker said {exc!r}")
+    else:
+        raise AssertionError(f"the report checker accepted a report with {reason!r} altered")
+    finally:
+        for edit in reversed(saved):
+            put(*edit)
+
+
 def exercise_report_checker(schedule, checker, scratch):
     """Hand the report checker a timed run and reject every altered copy of it.
 
     test_selection_schedule writes the run through the runner's own report code with made-up
     durations. The runner and the checker otherwise meet only on a device.
     """
-    spec = importlib.util.spec_from_file_location("selection_report_checker", checker)
-    check = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(check)
+    check = load_checker(checker)
     count = 0
     paths = {run: scratch / f"timed-run{run}.json" for run in (1, 2)}
     for run, path in paths.items():
@@ -486,29 +523,17 @@ def exercise_report_checker(schedule, checker, scratch):
     # The cases below index into the forward order of run 1.
     doc = check.parse_report(paths[1].read_bytes())
 
-    missing = object()
+    missing = MISSING
 
     def rejected(reason, *edits, timed=True):
-        # Each edit is (container, key, value). Undo them all, so one parsed report serves every case.
         nonlocal count
-        saved = [(box, key, box[key]) for box, key, _ in edits]
-        for box, key, value in edits:
-            if value is missing:
-                del box[key]
-            else:
-                box[key] = value
-        try:
+
+        def run():
             check.check_preflight(doc, timed)
             check.check_timing(doc)
-        except (IndexError, KeyError, TypeError, ValueError) as exc:
-            if reason not in f"{type(exc).__name__}: {exc}":
-                raise AssertionError(f"wanted {reason!r}, the checker said {exc!r}")
-            count += 1
-        else:
-            raise AssertionError(f"the report checker accepted a run with {reason!r} altered")
-        finally:
-            for box, key, value in reversed(saved):
-                box[key] = value
+
+        reject_altered(run, reason, edits)
+        count += 1
 
     real, phase0, high, forced = doc["pools"]
     pf = real["preflight"]
@@ -654,6 +679,195 @@ def exercise_report_checker(schedule, checker, scratch):
     return count
 
 
+def exercise_replay_checker(checker, scratch):
+    """Hand the report checker the archived ready-slot replays and reject every altered copy.
+
+    The replay needs a device and the checkpoint, so the two M5 Pro reports in docs/metal stand in
+    for it: the selected pair and the scalar rollback. A replay of another pair differs from them
+    only in the kernels it names, which gives a report of all four pairs as well.
+    """
+    check = load_checker(checker)
+    docs = Path(__file__).resolve().parents[3] / "docs/metal"
+    raw = {name: (docs / f"phase2.7-m5pro-{name}.json").read_bytes() for name in ("selected", "scalar")}
+    selected, scalar = (check.parse_report(raw[name]) for name in ("selected", "scalar"))
+    kernels = {"S": "scalar_s256", "G": "dec4w_s0", "D": "dec4b_s0"}
+    pairs = ("SS", "GS", "SD", "GD")
+
+    def as_pair(replay, code):
+        return dict(copy.deepcopy(replay), pair=code, gate_up_variant=kernels[code[0]], down_variant=kernels[code[1]])
+
+    if [as_pair(r, "SS") for r in selected["replays"]] != scalar["replays"]:
+        raise AssertionError("the archived replays differ in more than their kernels")
+    every = dict(copy.deepcopy(selected), requested_pair="all",
+                 replays=[as_pair(r, code) for r in selected["replays"] for code in pairs])
+    four = every["replays"]
+
+    count = 0
+    accepted = [(selected, "selected"), (selected, None), (scalar, "scalar"), (every, "all")]
+    accepted += [(dict(every, requested_pair=code, replays=[r for r in four if r["pair"] == code]), code)
+                 for code in pairs]
+    zero = "0" * 64
+    for key, value in (("device", "Apple M4 Pro"), ("kernel_sha256", zero)):
+        # Only the selected pair is tied to the qualified device and shader.
+        accepted += [(dict(scalar, **{key: value}), "scalar"), (dict(every, **{key: value}), "all")]
+    for doc, request in accepted:
+        check.check_replay(doc, request)
+        count += 1
+
+    def rejected(reason, *edits, doc=selected, request=None):
+        nonlocal count
+        reject_altered(lambda: check.check_replay(doc, request), reason, edits)
+        count += 1
+
+    identity = selected["qualification_identity"]
+    for edit in ((selected, "mode", "preflight"), (selected, "seed", 2), (selected, "expected_revision", "0" * 40),
+                 (selected, "source_revision", "0" * 40), (selected, "source_revision_evidence", "config"),
+                 (selected, "device", ""), (selected, "repo_revision", ""),
+                 (selected, "kernel_sha256", "F" * 64), (selected, "kernel_sha256", zero[1:]),
+                 (selected, "kernel_sha256", zero + "0"),
+                 *((identity, name + "_sha256", zero[1:])
+                   for name in ("build", "expert_manifest", "expert_index", "resident_manifest"))):
+        rejected("wrong replay provenance", edit)
+    rejected("unexpected pair request", (selected, "requested_pair", "SG"))
+    rejected("unexpected pair request", request="scalar")
+    rejected("unexpected pair request", doc=scalar, request="selected")
+    for key, value in (("device", "Apple M4 Pro"), ("kernel_sha256", zero)):
+        rejected("unqualified selected replay", (selected, key, value))
+
+    replays = selected["replays"]
+    for value in (replays[:2], replays[::-1], replays + replays[:1], []):
+        rejected("incomplete or repeated replay", (selected, "replays", value))
+    rejected("incomplete or repeated replay", (replays[0], "pair", "SS"))
+    rejected("incomplete or repeated replay", (replays[0], "placement", "split_buffers"))
+    for request in ("all", "GS"):
+        rejected("incomplete or repeated replay", (selected, "requested_pair", request))
+    rejected("incomplete or repeated replay", (every, "replays", four[:1] + four[2:]), doc=every)
+    rejected("incomplete or repeated replay", (every, "replays", [four[1], four[0], *four[2:]]), doc=every)
+
+    c = selected["controls"]
+    for key, value in (("group", "mtp"), ("layer", 1), ("input", 1), ("input_seed", "0x0000000000000001"),
+                       ("routed_scratch_bytes", 57343), ("sublayer_scratch_bytes", 69137), ("output_bytes", 4095),
+                       ("guard_bytes", 0), ("exception_buffer_bytes", 935252630),
+                       ("exception_crc32c", str(c["exception_crc32c"])), ("exception_crc32c", True),
+                       ("exception_crc32c", -1), ("exception_crc32c", 2**32),
+                       ("resident_crc32c", 0.5), ("resident_crc32c", 2**32)):
+        rejected("unexpected replay input or layout", (c, key, value))
+    primary, peer = c["inputs"]
+    for lane, other in ((primary, peer), (peer, primary)):
+        ids, bits = lane["expert_ids"], lane["weight_f32_bits"]
+        for key, value in (("scale", other["scale"]), ("input_crc32c", other["input_crc32c"]),
+                           ("expert_ids", [ids[1], ids[0], *ids[2:]]), ("expert_ids", ids[:7]),
+                           ("weight_f32_bits", other["weight_f32_bits"]), ("weight_f32_bits", [b[2:] for b in bits]),
+                           ("bf16_output_sha256", zero[1:]), ("bf16_routed_sha256", "F" * 64)):
+            rejected("wrong BF16 reference or route bits", (lane, key, value))
+    rejected("too many values", (c, "inputs", [primary, peer, peer]))
+    rejected("not enough values", (c, "inputs", [primary]))
+    rejected("concurrent outputs are indistinguishable", (peer, "bf16_output_sha256", primary["bf16_output_sha256"]))
+
+    evidence = "missing lifetime evidence or incorrect variant"
+    rejected(evidence, (scalar["replays"][0], "gate_up_variant", "dec4w_s0"), doc=scalar)
+    rejected(evidence, (scalar["replays"][0], "down_variant", "dec4b_s0"), doc=scalar)
+    rejected(evidence, (four[1], "down_variant", "dec4b_s0"), doc=every)
+    rejected(evidence, (four[2], "gate_up_variant", "dec4w_s0"), doc=every)
+    for r in replays:
+        rejected(evidence, (r, "gate_up_variant", "scalar_s256"))
+        rejected(evidence, (r, "down_variant", "scalar_s256"))
+        names = r["checks"]
+        for i in range(len(names)):
+            rejected(evidence, (r, "checks", names[:i] + names[i + 1:]))
+        rejected(evidence, (r, "checks", names + names[:1]))
+        rejected(evidence, (r, "checks", names[:-1] + names[:1]))
+        rejected(evidence, (r, "checks", names[:-1] + ["unknown"]))
+
+        out = r["output_sha256"]
+        for key in list(out):
+            rejected("replay output differs from BF16", (out, key, zero))
+            rejected("replay output differs from BF16", (out, key, MISSING))
+        for key in ("routed", "peer_serial", "extra"):
+            rejected("replay output differs from BF16", (out, key, out["serial"]))
+
+        slots = r["slots"]
+        rejected("wrong slot permutation", (slots[0], "rank", slots[1]["rank"]), (slots[1], "rank", slots[0]["rank"]))
+        rejected("wrong slot permutation", (r, "slots", slots[:7]))
+        for i, slot in enumerate(slots):
+            for key, value in (("slot_index", (i + 1) % 8), ("expert_id", slot["expert_id"] + 1),
+                               ("physical_slot", i), ("generation", 2), ("buffer", 1 - slot["buffer"])):
+                rejected("incorrect slot key or backing buffer", (slot, key, value))
+            for name in ("gate_up", "down"):
+                block = slot[name]
+                for key in list(block):
+                    rejected(f"incorrect {name} binding", (block, key, block[key] + 1))
+                rejected(f"incorrect {name} binding", (block, "extra", 0))
+            rejected("wrong packed allocation size", (slot, "buffer_bytes", slot["buffer_bytes"] + 64))
+    for key in ("controls", "replays", "requested_pair", "qualification_identity", "kernel_sha256"):
+        rejected("KeyError", (selected, key, MISSING))
+    # Nothing above may have left a report altered.
+    if selected != check.parse_report(raw["selected"]) or scalar != check.parse_report(raw["scalar"]):
+        raise AssertionError("a replay case did not undo its edits")
+
+    # The command line must hand the report and the requested pair to the same check.
+    def cli(data, pair, complaint):
+        nonlocal count
+        latest, runs = scratch / "replay-checker.json", scratch / "replay-checker-runs"
+        if runs.exists():
+            shutil.rmtree(runs)
+        copy_dir = runs / check.check_run_id(selected)
+        copy_dir.mkdir(parents=True)
+        for path in (latest, copy_dir / "phase2-ready-slots.json"):
+            path.write_bytes(data)
+        res = run_checked([sys.executable, str(checker), "--kind", "ready_slot_replay", "--expect-passed",
+                           "--json", str(latest), "--runs-dir", str(runs), "--pair", pair], 1 if complaint else 0)
+        if complaint and complaint.encode() not in res.stderr:
+            raise AssertionError(f"wanted {complaint!r}, the checker said {res.stderr!r}")
+        count += 1
+
+    cli(raw["selected"], "selected", None)
+    cli(raw["selected"], "scalar", "invalid replay evidence: unexpected pair request")
+    short = copy.deepcopy(selected)
+    short["replays"][0]["checks"].pop()
+    cli(json.dumps(short).encode(), "selected", "invalid replay evidence: missing lifetime evidence")
+    return count
+
+
+def exercise_replay_paths(replay, checker, scratch, runs):
+    """The replay's report may replace none of its inputs, nor a path it cannot claim."""
+    protected = scratch / "replay-protected"
+    protected.mkdir()
+    source = protected / "input.json"
+    data = b'{"original":true}'
+    source.write_bytes(data)
+    (protected / "symlink").symlink_to(source)
+    os.link(source, protected / "hardlink")
+    count = 0
+
+    def refused(*args):
+        nonlocal count
+        res = run_checked([str(replay), *args], 2)
+        if b"FAIL [usage]" not in res.stderr or source.read_bytes() != data:
+            raise AssertionError(f"the replay did not protect its input from {args}: {res.stderr!r}")
+        count += 1
+
+    for option in ("--kernels", "--route-archive"):
+        for name in ("input.json", "symlink", "hardlink", "../replay-protected/input.json"):
+            refused(option, str(source), "--json", str(protected / name), "--runs-dir", str(runs))
+        # A repeated option is refused, and both of its values stay protected.
+        refused(option, str(scratch / "other"), option, str(source), "--json", str(source), "--runs-dir", str(runs))
+    for option in ("--ckpt", "--f11", "--f11res"):
+        refused(option, str(protected), "--json", str(source), "--runs-dir", str(runs))
+    refused("--route-archive", str(source), "--json", str(scratch / "replay-alias.json"), "--runs-dir", str(source))
+
+    # A directory where the latest report belongs: stop before opening anything, and say so in the archive.
+    taken, archive = scratch / "replay-taken.json", scratch / "replay-unclaimed"
+    taken.mkdir()
+    (taken / "keep").write_text("kept")
+    run_checked([str(replay), "--ckpt", str(scratch / "absent"), "--f11", str(scratch / "absent.f11"),
+                 "--f11res", str(scratch / "absent.f11res"), "--json", str(taken), "--runs-dir", str(archive)], 1)
+    if (taken / "keep").read_text() != "kept":
+        raise AssertionError("the replay replaced a directory it could not claim")
+    check_report(checker, None, archive, "ready_slot_replay", stage="report", field="json", write_failed="json")
+    return count + 1
+
+
 def exercise_paths(binary, bench, scratch, runs):
     protected = scratch / "protected"
     protected.mkdir()
@@ -691,7 +905,7 @@ def exercise_paths(binary, bench, scratch, runs):
     # in the outer build, even when a parent of the checkout contains spaces.
     build_arg = f"BUILD_DIR={os.path.relpath(binary.parent)}"
     for target, key in (("select-kernels", "FULL_REPORT"), ("bench-select", "COMPUTE_KERNELS"),
-                        ("test-selection-pools", "ROUTE_ARCHIVE")):
+                        ("test-selection-pools", "ROUTE_ARCHIVE"), ("test-ready-slots", "ROUTE_ARCHIVE")):
         res = subprocess.run(["make", target, build_arg, f"JSON={source}", f"{key}={source}"],
                              check=False, capture_output=True, timeout=60)
         if not res.returncode or b"FAIL [usage]" not in res.stderr or source.read_bytes() != data:
@@ -906,6 +1120,7 @@ def main():
     check_report(checker, None, archive, "ready_slot_replay", stage="weight_store_open",
                  write_failed="json", forbid=forbid)
     cases += 2
+    cases += exercise_replay_paths(build / "test_ready_slots", checker, neg_dir, runs_dir)
 
     # ---- select_kernels tests (100% pure host) ----
     fx_dir = neg_dir / "fixtures"
@@ -1124,6 +1339,7 @@ def main():
         row[field] = original
 
     cases += exercise_report_checker(build / "test_selection_schedule", checker, neg_dir)
+    cases += exercise_replay_checker(checker, neg_dir)
 
     print(f"test-selection-negative: PASS ({cases} host/negative/persistence cases passed)")
 
