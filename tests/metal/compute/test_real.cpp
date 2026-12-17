@@ -311,16 +311,6 @@ bool parse_u64(const std::string &text, uint64_t &out) {
     return true;
 }
 
-// Whether the file at `path` holds exactly `text`.
-bool file_holds(const std::string &path, const std::string &text) {
-    FILE *f = fopen(path.c_str(), "rb");
-    if (!f) return false;
-    std::string got(text.size() + 1, '\0');
-    const size_t n = fread(&got[0], 1, got.size(), f);
-    fclose(f);
-    return n == text.size() && got.compare(0, n, text) == 0;
-}
-
 // What ran where: the checkpoint revision, the kernels, the device and the compiler settings.
 void write_environment_json(std::ostringstream &js, const ExpectedSpec &spec, const WeightStore &store, const Dispatcher &disp) {
     const auto &caps = disp.device_caps();
@@ -439,9 +429,30 @@ void print_sublayer_summary(const fixtures::RealSublayerResult &sub, const std::
 }
 
 using FailRun = std::function<int(const char *stage, const std::string &field, const std::string &message, int exit_code)>;
-// Writes a run's report to --json and the runs directory. False, after saying so, when it could
-// not be written; a report an earlier run left at --json is then removed.
-using Persist = std::function<bool(const std::string &text)>;
+// The fields of a report after its header, "error" and "report_write", as lines that end in ",\n"
+// but the last, which ends in "\n". `passed` is what the report says, which is false when a copy
+// of it could not be written. Empty when there are none.
+using ReportBody = std::function<std::string(bool passed)>;
+// Writes a run's report to the runs directory and to --json. `passed` is what the run found and
+// `error` its error object, or null. False, after saying so, when a copy could not be written:
+// the copy that could be says the run failed and which copy is missing.
+using Persist = std::function<bool(bool passed, const std::string &error, const ReportBody &body)>;
+
+// What the failure report of a mode keeps of the work done so far, set for as long as the
+// mode's state lives.
+struct ProgressScope {
+    ReportBody &slot;
+    ProgressScope(ReportBody &s, ReportBody body) : slot(s) { slot = std::move(body); }
+    ~ProgressScope() { slot = nullptr; }
+    ProgressScope(const ProgressScope &) = delete;
+    ProgressScope &operator=(const ProgressScope &) = delete;
+};
+
+// Fields written as lines that each end in ",\n", with the comma of the last one dropped.
+std::string last_field(std::string fields) {
+    if (fields.size() >= 2 && fields.compare(fields.size() - 2, 2, ",\n") == 0) fields.erase(fields.size() - 2, 1);
+    return fields;
+}
 
 // What a mode needs from the setup main() shares between the modes.
 struct ModeRun {
@@ -451,6 +462,7 @@ struct ModeRun {
     const std::string &report_name;
     const FailRun &fail_run;
     const Persist &persist;
+    ReportBody &progress;  // what fail_run reports of the mode's work; see ProgressScope
     const Dispatcher &disp;
     const WeightStore &store;
     const DeviceBuffer &global_exc;  // the whole exc.bin and f11::kSlack zero bytes
@@ -682,11 +694,106 @@ int run_smoke(const ModeRun &run) {
 
     const fx::ParityTally complete = fx::complete_parity_tally();
     std::vector<SmokeSlot> slots(selection.targets.size());
+    size_t slots_done = 0;  // the slots before it finished; a run that stops early reports these
     fx::ParityTally total;
     fx::CostStat load_cost, parity_cost, host_cost, device_cost;
     uint64_t packed_bytes = 0, exception_bytes = 0;
     size_t slots_failed = 0;
     uint32_t sweep_dispatches = 0;
+    std::vector<SublayerRun> sublayers;
+    size_t sublayers_failed = 0;
+    const size_t f11_variants = (sizeof kF11DecodeKinds / sizeof kF11DecodeKinds[0]) *
+                                (sizeof kF11StageWordChoices / sizeof kF11StageWordChoices[0]);
+    // What the measured costs say about the full sweep: whether the host reference fits on
+    // every slot, and how long the projection walk will take.
+    uint64_t full_slots = 0;
+    for (const auto &g : pinned.groups) full_slots += static_cast<uint64_t>(g.layers) * pinned.experts;
+    const auto host_stride = [&]() { return fx::sweep_host_reference_stride(host_cost); };
+    const auto full_seconds = [&]() {
+        return static_cast<double>(full_slots) * (load_cost.mean() + device_cost.mean() + host_cost.mean() / host_stride());
+    };
+
+    // The report's fields, of the whole run or, for a run that stops early, of the slots and
+    // sublayers that finished.
+    const auto report_body = [&]() {
+        std::ostringstream js;
+        write_environment_json(js, run.spec, run.store, run.disp);
+        js << "  \"coverage\": {\n";
+        js << "    \"slots\": " << slots_done << ",\n";
+        js << "    \"slots_planned\": " << slots.size() << ",\n";
+        js << "    \"projections\": " << slots_done * 2 << ",\n";
+        js << "    \"packed_bytes\": " << packed_bytes << ",\n";
+        js << "    \"exception_bytes\": " << exception_bytes << ",\n";
+        js << "    \"global_exc_bin_bytes\": " << es.esc_total << ",\n";
+        js << "    \"f11_variants\": " << f11_variants << ",\n";
+        js << "    \"comparisons\": " << total.comparisons << ",\n";
+        js << "    \"comparisons_differing\": " << total.differing << ",\n";
+        js << "    \"path_checks\": " << total.path_checks << ",\n";
+        js << "    \"path_mismatches\": " << total.path_mismatches << ",\n";
+        js << "    \"slots_failed\": " << slots_failed << ",\n";
+        js << "    \"sublayers\": " << sublayers.size() << ",\n";
+        js << "    \"sublayers_planned\": " << (sizeof fx::kSmokeMainLayers / sizeof fx::kSmokeMainLayers[0]) * kSublayerInputs << ",\n";
+        js << "    \"sublayers_failed\": " << sublayers_failed << "\n";
+        js << "  },\n";
+        js << "  \"host_comparison_policy\": " << host_comparison_policy_json() << ",\n";
+        js << "  \"smoke_selection\": {\n";
+        js << "    \"matches_planning_scan\": true,\n";
+        js << "    \"highest_rate\": [\n";
+        for (size_t i = 0; i < selection.highest_rate.size(); ++i) {
+            const fx::HighestRateSlot &h = selection.highest_rate[i];
+            js << "      {\"projection\": " << h.projection << ", \"rows\": " << h.rows << ", \"k\": " << h.k << ", \"group\": "
+               << json_escape(expert_group_name(h.target.group)) << ", \"layer\": " << h.target.layer << ", \"expert\": "
+               << h.target.expert << ", \"exceptions\": " << h.exceptions << ", \"exception_rate\": "
+               << json_f64_sci(fx::exception_rate(h.exceptions, h.rows, h.k)) << "}"
+               << (i + 1 < selection.highest_rate.size() ? "," : "") << "\n";
+        }
+        js << "    ]\n";
+        js << "  },\n";
+        js << "  \"cost_per_slot_ms\": {\n";
+        js << "    \"note\": \"sizes the full sweep; not a benchmark\",\n";
+        js << "    \"slots\": " << load_cost.n << ",\n";
+        js << "    \"load\": " << cost_json(load_cost) << ",\n";
+        js << "    \"host_reference\": " << cost_json(host_cost) << ",\n";
+        js << "    \"sweep_device\": " << cost_json(device_cost) << ",\n";
+        js << "    \"parity\": " << cost_json(parity_cost) << ",\n";
+        js << "    \"sweep_dispatches\": " << sweep_dispatches << ",\n";
+        js << "    \"sweep_buffer_bytes\": " << sweep_buffers.allocated_bytes << ",\n";
+        js << "    \"sweep_kernels\": {\"control\": "
+           << json_escape(f11_gemv_variant_name(fx::sweep_path_variant(fx::SweepPath::kControl, 0)))
+           << ", \"candidate_gate_up\": " << json_escape(f11_gemv_variant_name(fx::sweep_path_variant(fx::SweepPath::kCandidate, 0)))
+           << ", \"candidate_down\": " << json_escape(f11_gemv_variant_name(fx::sweep_path_variant(fx::SweepPath::kCandidate, 1)))
+           << "},\n";
+        js << "    \"host_reference_budget_ms\": " << json_fixed3(fx::kSweepHostReferenceBudgetMs) << ",\n";
+        js << "    \"full_sweep_host_reference_stride\": " << host_stride() << ",\n";
+        js << "    \"full_sweep_slots\": " << full_slots << ",\n";
+        js << "    \"full_sweep_projected_seconds\": " << json_fixed3(full_seconds()) << "\n";
+        js << "  },\n";
+        js << "  \"slots\": [\n";
+        for (size_t i = 0; i < slots_done; ++i) {
+            write_smoke_slot_json(js, slots[i]);
+            js << (i + 1 < slots_done ? "," : "") << "\n";
+        }
+        js << "  ],\n";
+        js << "  \"sublayers\": [\n";
+        for (size_t i = 0; i < sublayers.size(); ++i) {
+            write_sublayer_json(js, sublayers[i]);
+            js << (i + 1 < sublayers.size() ? "," : "") << "\n";
+        }
+        js << "  ],\n";
+        js << "  \"slot_failures\": [";
+        size_t listed = 0;
+        for (size_t i = 0; i < slots_done; ++i) {
+            for (const auto &f : slots[i].result.failures) {
+                if (listed == kReportedFailures) break;
+                js << (listed ? ",\n" : "\n") << "    " << failure_json(f);
+                ++listed;
+            }
+        }
+        js << (listed ? "\n  " : "") << "]\n";
+        return js.str();
+    };
+    const ProgressScope progress(run.progress, [&](bool) { return report_body(); });
+
     for (size_t i = 0; i < slots.size(); ++i) {
         SmokeSlot &s = slots[i];
         s.target = selection.targets[i];
@@ -706,8 +813,6 @@ int run_smoke(const ModeRun &run) {
             const auto &d = slot.desc.projections[p];
             s.projections[p] = SmokeProjection{d.rows, d.k, d.packed_bytes, d.exception_range.length};
         }
-        packed_bytes += slot.desc.slot_range.length;
-        exception_bytes += slot.desc.combined_exception_range.length;
 
         started = std::chrono::steady_clock::now();
         if (!run_single_expert_parity(run.disp, slot, &run.global_exc, x_ffn, x_down_indep, /*run_phase0_controls=*/true,
@@ -729,6 +834,8 @@ int run_smoke(const ModeRun &run) {
             return run.fail_run("sweep_unit", cerr.field, "time_sweep_slot (" + name + "): " + cerr.format(), 1);
         }
 
+        packed_bytes += slot.desc.slot_range.length;
+        exception_bytes += slot.desc.combined_exception_range.length;
         total.comparisons += s.tally.comparisons;
         total.differing += s.tally.differing;
         total.path_checks += s.tally.path_checks;
@@ -738,6 +845,7 @@ int run_smoke(const ModeRun &run) {
         host_cost.add(s.sweep.host_seconds);
         device_cost.add(s.sweep.device_seconds);
         sweep_dispatches = s.sweep.dispatches;
+        ++slots_done;
         printf("%s: %s, %llu comparisons (%llu differing), %llu path checks (%llu mismatches), exception rate %.3f%% / %.3f%%; "
                "load %.1f ms, parity %.1f ms, host reference %.2f ms, sweep unit %.2f ms\n",
                name.c_str(), s.result.passed ? "passed" : "FAILED", (unsigned long long)s.tally.comparisons,
@@ -757,8 +865,6 @@ int run_smoke(const ModeRun &run) {
         }
     }
 
-    std::vector<SublayerRun> sublayers;
-    size_t sublayers_failed = 0;
     for (const uint32_t layer : fx::kSmokeMainLayers) {
         for (uint32_t n = 0; n < kSublayerInputs; ++n) {
             SublayerRun s;
@@ -777,96 +883,12 @@ int run_smoke(const ModeRun &run) {
     }
     const bool all_passed = slots_failed == 0 && sublayers_failed == 0;
 
-    // What the measured costs say about the full sweep: whether the host reference fits on
-    // every slot, and how long the projection walk will take.
-    uint64_t full_slots = 0;
-    for (const auto &g : pinned.groups) full_slots += static_cast<uint64_t>(g.layers) * pinned.experts;
-    const uint32_t host_stride = fx::sweep_host_reference_stride(host_cost);
-    const double full_seconds =
-        static_cast<double>(full_slots) * (load_cost.mean() + device_cost.mean() + host_cost.mean() / host_stride);
-    const size_t f11_variants = (sizeof kF11DecodeKinds / sizeof kF11DecodeKinds[0]) *
-                                (sizeof kF11StageWordChoices / sizeof kF11StageWordChoices[0]);
     printf("cost per slot over %u slots: load %.1f ms, host reference %.2f ms, sweep unit %.2f ms (%u dispatches); "
            "the full sweep of %llu slots takes the host reference on every %s and about %.0f s\n",
            load_cost.n, load_cost.mean() * 1e3, host_cost.mean() * 1e3, device_cost.mean() * 1e3, sweep_dispatches,
-           (unsigned long long)full_slots, host_stride == 1 ? "slot" : "16th slot", full_seconds);
+           (unsigned long long)full_slots, host_stride() == 1 ? "slot" : "16th slot", full_seconds());
 
-    std::ostringstream js;
-    js << header_json(run.header, all_passed);
-    js << "  \"error\": null,\n";
-    write_environment_json(js, run.spec, run.store, run.disp);
-    js << "  \"coverage\": {\n";
-    js << "    \"slots\": " << slots.size() << ",\n";
-    js << "    \"projections\": " << slots.size() * 2 << ",\n";
-    js << "    \"packed_bytes\": " << packed_bytes << ",\n";
-    js << "    \"exception_bytes\": " << exception_bytes << ",\n";
-    js << "    \"global_exc_bin_bytes\": " << es.esc_total << ",\n";
-    js << "    \"f11_variants\": " << f11_variants << ",\n";
-    js << "    \"comparisons\": " << total.comparisons << ",\n";
-    js << "    \"comparisons_differing\": " << total.differing << ",\n";
-    js << "    \"path_checks\": " << total.path_checks << ",\n";
-    js << "    \"path_mismatches\": " << total.path_mismatches << ",\n";
-    js << "    \"slots_failed\": " << slots_failed << ",\n";
-    js << "    \"sublayers\": " << sublayers.size() << ",\n";
-    js << "    \"sublayers_failed\": " << sublayers_failed << "\n";
-    js << "  },\n";
-    js << "  \"host_comparison_policy\": " << host_comparison_policy_json() << ",\n";
-    js << "  \"smoke_selection\": {\n";
-    js << "    \"matches_planning_scan\": true,\n";
-    js << "    \"highest_rate\": [\n";
-    for (size_t i = 0; i < selection.highest_rate.size(); ++i) {
-        const fx::HighestRateSlot &h = selection.highest_rate[i];
-        js << "      {\"projection\": " << h.projection << ", \"rows\": " << h.rows << ", \"k\": " << h.k << ", \"group\": "
-           << json_escape(expert_group_name(h.target.group)) << ", \"layer\": " << h.target.layer << ", \"expert\": "
-           << h.target.expert << ", \"exceptions\": " << h.exceptions << ", \"exception_rate\": "
-           << json_f64_sci(fx::exception_rate(h.exceptions, h.rows, h.k)) << "}" << (i + 1 < selection.highest_rate.size() ? "," : "")
-           << "\n";
-    }
-    js << "    ]\n";
-    js << "  },\n";
-    js << "  \"cost_per_slot_ms\": {\n";
-    js << "    \"note\": \"sizes the full sweep; not a benchmark\",\n";
-    js << "    \"slots\": " << load_cost.n << ",\n";
-    js << "    \"load\": " << cost_json(load_cost) << ",\n";
-    js << "    \"host_reference\": " << cost_json(host_cost) << ",\n";
-    js << "    \"sweep_device\": " << cost_json(device_cost) << ",\n";
-    js << "    \"parity\": " << cost_json(parity_cost) << ",\n";
-    js << "    \"sweep_dispatches\": " << sweep_dispatches << ",\n";
-    js << "    \"sweep_buffer_bytes\": " << sweep_buffers.allocated_bytes << ",\n";
-    js << "    \"sweep_kernels\": {\"control\": " << json_escape(f11_gemv_variant_name(fx::sweep_path_variant(fx::SweepPath::kControl, 0)))
-       << ", \"candidate_gate_up\": " << json_escape(f11_gemv_variant_name(fx::sweep_path_variant(fx::SweepPath::kCandidate, 0)))
-       << ", \"candidate_down\": " << json_escape(f11_gemv_variant_name(fx::sweep_path_variant(fx::SweepPath::kCandidate, 1)))
-       << "},\n";
-    js << "    \"host_reference_budget_ms\": " << json_fixed3(fx::kSweepHostReferenceBudgetMs) << ",\n";
-    js << "    \"full_sweep_host_reference_stride\": " << host_stride << ",\n";
-    js << "    \"full_sweep_slots\": " << full_slots << ",\n";
-    js << "    \"full_sweep_projected_seconds\": " << json_fixed3(full_seconds) << "\n";
-    js << "  },\n";
-    js << "  \"slots\": [\n";
-    for (size_t i = 0; i < slots.size(); ++i) {
-        write_smoke_slot_json(js, slots[i]);
-        js << (i + 1 < slots.size() ? "," : "") << "\n";
-    }
-    js << "  ],\n";
-    js << "  \"sublayers\": [\n";
-    for (size_t i = 0; i < sublayers.size(); ++i) {
-        write_sublayer_json(js, sublayers[i]);
-        js << (i + 1 < sublayers.size() ? "," : "") << "\n";
-    }
-    js << "  ],\n";
-    js << "  \"slot_failures\": [";
-    size_t listed = 0;
-    for (const SmokeSlot &s : slots) {
-        for (const auto &f : s.result.failures) {
-            if (listed == kReportedFailures) break;
-            js << (listed ? ",\n" : "\n") << "    " << failure_json(f);
-            ++listed;
-        }
-    }
-    js << (listed ? "\n  " : "") << "]\n";
-    js << "}\n";
-
-    if (!run.persist(js.str())) return 1;
+    if (!run.persist(all_passed, "null", [&](bool) { return report_body(); })) return 1;
 
     if (all_passed) {
         printf("test_real [smoke]: PASS (%zu slots, %zu projections, %zu F11 kernel variants: %llu comparisons and %llu path "
@@ -990,7 +1012,7 @@ void write_full_results(std::ostringstream &js, const FullRun &r, bool closed) {
            << ", \"actual_bits\": " << (d.located ? json_escape(hex8_str(d.actual_bits)) : "null")
            << ", \"message\": " << json_escape(d.text) << "}";
     }
-    js << "\n  ]\n}\n";
+    js << "\n  ]\n";
 }
 
 int run_faults(const ModeRun &run, const std::string &name, fixtures::Fault fault) {
@@ -1067,14 +1089,13 @@ int run_faults(const ModeRun &run, const std::string &name, fixtures::Fault faul
         body << "],\n";
     }
     std::ostringstream js;
-    js << header_json(run.header, passed);
     write_environment_json(js, run.spec, run.store, run.disp);
-    js << body.str() << "  \"error\": ";
-    if (passed) js << "null";
-    else if (refusal.empty()) js << R"({"stage":"comparison","field":"candidate","message":"candidate differs from BF16"})";
-    else js << "{\"stage\":\"dispatch\",\"field\":" << json_escape(refusal) << ",\"message\":\"candidate refused\"}";
-    js << "\n}\n";
-    if (!run.persist(js.str())) return 1;
+    js << body.str();
+    const std::string error =
+        passed            ? "null"
+        : refusal.empty() ? R"({"stage":"comparison","field":"candidate","message":"candidate differs from BF16"})"
+                          : "{\"stage\":\"dispatch\",\"field\":" + json_escape(refusal) + ",\"message\":\"candidate refused\"}";
+    if (!run.persist(passed, error, [&](bool) { return last_field(js.str()); })) return 1;
     return passed ? 0 : 1;
 }
 
@@ -1086,6 +1107,17 @@ int run_full(const ModeRun &run) {
     FullRun r;
     for (const auto &layer : es.layers) r.layers.emplace_back(layer.group, layer.group_layer);
     ComputeError err;
+    fx::CoverageLedger ledger;
+    // A run that stops early reports what it compared so far, the failures it found and, from
+    // the ledger as it stands, the first projection it had not covered yet.
+    bool ledger_closed = false;
+    const ProgressScope progress(run.progress, [&](bool) {
+        if (part != "sublayers" && !ledger_closed) ledger.close(want, r.coverage, r.coverage_error);
+        std::ostringstream js;
+        write_environment_json(js, run.spec, run.store, run.disp);
+        write_full_results(js, r, /*closed=*/false);
+        return js.str();
+    });
     if (part != "sublayers") {
         fx::SweepBuffers buffers;
         if (!fx::alloc_sweep_buffers(run.disp, buffers, err)) {
@@ -1093,7 +1125,6 @@ int run_full(const ModeRun &run) {
         }
         const auto ids = buffers.ids();
         r.buffer_bytes = buffers.allocated_bytes;
-        fx::CoverageLedger ledger;
         for (const auto &target : fx::enumerate_sweep_targets(es)) {
             ValidatedExpertSlot slot;
             const auto start = std::chrono::steady_clock::now();
@@ -1127,6 +1158,7 @@ int run_full(const ModeRun &run) {
                 fflush(stdout);
             }
         }
+        ledger_closed = true;
         if (!ledger.close(want, r.coverage, r.coverage_error)) {
             fprintf(stderr, "FAIL [coverage]: %s\n", r.coverage_error.c_str());
         }
@@ -1155,11 +1187,15 @@ int run_full(const ModeRun &run) {
     }
     const bool passed = fx::full_passed(part, want, r.coverage, r.layers, r.failures);
     const bool closed = passed && part == "all";
-    std::ostringstream js;
-    js << header_json(run.header, passed) << "  \"error\": null,\n";
-    write_environment_json(js, run.spec, run.store, run.disp);
-    write_full_results(js, r, closed);
-    if (!run.persist(js.str())) return 1;
+    // The gate is closed only by a report that says the run passed: not by one whose other copy
+    // could not be written.
+    const bool persisted = run.persist(passed, "null", [&](bool says_passed) {
+        std::ostringstream js;
+        write_environment_json(js, run.spec, run.store, run.disp);
+        write_full_results(js, r, closed && says_passed);
+        return js.str();
+    });
+    if (!persisted) return 1;
     printf("test_real [full/%s]: %s (%u slots, %zu sublayers, %llu comparison failures, ledger=%s, gate_closed=%s)\n",
            part.c_str(), passed ? "PASS" : "FAILED", r.load.n, r.sublayers.size(), (unsigned long long)r.failures.count,
            part == "sublayers" ? "skipped" : r.coverage.closed ? "closed" : "open", closed ? "true" : "false");
@@ -1277,25 +1313,71 @@ int main(int argc, char **argv) {
     const bool partial = part == "projections" || part == "sublayers";
     const std::string report_name = "phase2-real-" + mode_tag + (mode == "full" && partial ? "-" + part : "") + ".json";
 
-    // From here on a run ends either in fail_run or in the full report at the bottom. Both
-    // overwrite the report at json_path, so a "passed" left by an earlier run cannot be read as
-    // the result of a run that stopped early.
-    // A report that could not be written is a failure of its own, said apart from whatever the
-    // run found. Either copy may be the one that failed. When json_path does not hold this
-    // run's report, what it holds is an earlier run's and is removed: it is not this run's result.
-    const Persist persist = [&](const std::string &text) -> bool {
-        if (write_run_reports(json_path, runs_dir, header.run_id, report_name, text)) return true;
-        bool stale_left = false;
-        if (!json_path.empty() && !file_holds(json_path, text)) {
-            stale_left = unlink(json_path.c_str()) != 0 && errno != ENOENT;
+    // The report an earlier run left at json_path goes first, before this run does anything:
+    // whatever stops this run, that report cannot be read as its result. Later, json_path is
+    // written once, at the end, and never removed: by then it may hold the report of another
+    // run that shares it and ended meanwhile, and nothing in a report tells whether it is older
+    // or newer than this run's.
+    if (!json_path.empty() && unlink(json_path.c_str()) != 0 && errno != ENOENT) {
+        fprintf(stderr, "FAIL [report]: the report an earlier run left at --json could not be removed (%s)\n",
+                strerror(errno));
+    }
+
+    // From here on a run ends either in fail_run or in the full report of its mode. A report
+    // that could not be written is a failure of its own, said apart from whatever the run found:
+    // the run's own result is "passed" and "error", and "report_write" says which copies were
+    // written. The copy in the runs directory is written first and is this run's own, so it can
+    // be rewritten. json_path is written once, with what the runs directory's copy came to.
+    ReportBody progress;
+    const Persist persist = [&](bool passed, const std::string &error, const ReportBody &body) -> bool {
+        const bool want_json = !json_path.empty(), want_runs = !runs_dir.empty();
+        const auto render = [&](bool json_written, bool runs_written) {
+            const bool written = json_written && runs_written;
+            const bool says_passed = passed && written;
+            const auto written_json = [](bool wanted, bool ok) { return wanted ? (ok ? "true" : "false") : "null"; };
+            std::string js = header_json(header, says_passed);
+            js += "  \"error\": ";
+            if (passed && !written) {
+                js += "{\"stage\": \"report\", \"field\": " + json_escape(json_written ? "runs_dir" : "json") +
+                      ", \"message\": " +
+                      json_escape(std::string("every comparison passed, but the copy of this report ") +
+                                  (json_written ? "under --runs-dir" : "at --json") + " could not be written") +
+                      "}";
+            } else {
+                js += error;
+            }
+            js += ",\n  \"report_write\": {\"json\": " + std::string(written_json(want_json, json_written)) +
+                  ", \"runs_copy\": " + written_json(want_runs, runs_written) + "}";
+            const std::string fields = body ? body(says_passed) : std::string();
+            return js + (fields.empty() ? "\n" : ",\n" + fields) + "}\n";
+        };
+        const std::string complete = render(true, true);
+        const std::string runs_file = runs_dir + "/" + header.run_id + "/" + report_name;
+        const bool runs_ok = !want_runs || write_run_reports("", runs_dir, header.run_id, report_name, complete);
+        if (!runs_ok) {
+            if (want_json) write_run_reports(json_path, "", header.run_id, report_name, render(true, false));
+            fprintf(stderr, "FAIL [report]: the copy of this run's report under --runs-dir could not be written\n");
+            return false;
         }
-        fprintf(stderr, "FAIL [report]: this run's report could not be written%s\n",
-                stale_left ? "; the report of an earlier run is still in its place" : "");
+        if (!want_json || write_run_reports(json_path, "", header.run_id, report_name, complete)) return true;
+        // The runs directory's copy says every copy was written: it is rewritten to say which was
+        // not, or removed when that fails too.
+        if (want_runs && !write_run_reports("", runs_dir, header.run_id, report_name, render(false, true))) {
+            unlink(runs_file.c_str());
+        }
+        fprintf(stderr, "FAIL [report]: this run's report could not be written to --json\n");
         return false;
     };
+    // A run that stops early keeps, beside its error, what its mode reports of the work done so
+    // far (progress), so that the comparisons that ran and the differences they found are not lost.
     const FailRun fail_run = [&](const char *stage, const std::string &field, const std::string &message, int exit_code) -> int {
         fprintf(stderr, "FAIL [%s]: %s\n", stage, message.c_str());
-        persist(failure_report_json(header, stage, field, redact.apply(message)));
+        const std::string error = "{\"stage\": " + json_escape(stage) + ", \"field\": " + json_escape(field) +
+                                  ", \"message\": " + json_escape(redact.apply(message)) + "}";
+        persist(false, error, [&](bool passed) {
+            if (progress) return progress(passed);
+            return header.mode == "full" ? std::string("  \"gate_closed\": false\n") : std::string();
+        });
         return exit_code;
     };
 
@@ -1382,14 +1464,14 @@ int main(int argc, char **argv) {
     }
 
     if (mode == "faults") {
-        return run_faults(ModeRun{header, json_path, runs_dir, report_name, fail_run, persist, *disp, *store, global_exc_buf, spec, seed},
+        return run_faults(ModeRun{header, json_path, runs_dir, report_name, fail_run, persist, progress, *disp, *store, global_exc_buf, spec, seed},
                           fault_name, fault);
     }
     if (mode == "full") {
-        return run_full(ModeRun{header, json_path, runs_dir, report_name, fail_run, persist, *disp, *store, global_exc_buf, spec, seed});
+        return run_full(ModeRun{header, json_path, runs_dir, report_name, fail_run, persist, progress, *disp, *store, global_exc_buf, spec, seed});
     }
     if (mode == "smoke") {
-        return run_smoke(ModeRun{header, json_path, runs_dir, report_name, fail_run, persist, *disp, *store, global_exc_buf, spec, seed});
+        return run_smoke(ModeRun{header, json_path, runs_dir, report_name, fail_run, persist, progress, *disp, *store, global_exc_buf, spec, seed});
     }
 
     struct TargetExpert {
@@ -1412,6 +1494,27 @@ int main(int argc, char **argv) {
     uint64_t total_exc_bytes = 0;
     uint64_t target_packed_bytes[3] = {};
     uint64_t target_exc_bytes[3] = {};
+    size_t experts_done = 0;
+
+    // A run that stops early, at an expert or at the sublayer, reports the experts that
+    // finished: their comparisons and the differences they found.
+    const ProgressScope sample_progress(progress, [&](bool) {
+        std::ostringstream js;
+        write_environment_json(js, spec, *store, *disp);
+        js << "  \"standalone\": {\"slots\": " << experts_done << ", \"slots_planned\": 3, \"packed_bytes\": "
+           << total_packed_bytes << ", \"exception_bytes\": " << total_exc_bytes << "},\n";
+        js << "  \"sublayer_smoke\": null,\n";
+        js << "  \"expert_trace\": ";
+        if (experts_done) write_expert_run_json(js, results[0], "  ");
+        else js << "null";
+        js << ",\n  \"additional_experts\": [";
+        for (size_t i = 1; i < experts_done; ++i) {
+            js << (i > 1 ? ",\n    " : "\n    ");
+            write_expert_run_json(js, results[i], "    ");
+        }
+        js << (experts_done > 1 ? "\n  " : "") << "]\n";
+        return js.str();
+    });
 
     for (size_t ti = 0; ti < 3; ++ti) {
         const std::string target_name = std::string(expert_group_name(targets[ti].group)) + " L" +
@@ -1422,8 +1525,6 @@ int main(int argc, char **argv) {
             return fail_run("load_expert_slot", cerr.field,
                             "load_and_validate_expert_slot (" + target_name + "): " + cerr.format(), 1);
         }
-        total_packed_bytes += slot.desc.slot_range.length;
-        total_exc_bytes += slot.desc.combined_exception_range.length;
         target_packed_bytes[ti] = slot.desc.slot_range.length;
         target_exc_bytes[ti] = slot.desc.combined_exception_range.length;
 
@@ -1433,6 +1534,9 @@ int main(int argc, char **argv) {
             return fail_run("single_expert_parity", cerr.field,
                             "run_single_expert_parity (" + target_name + "): " + cerr.format(), 1);
         }
+        total_packed_bytes += slot.desc.slot_range.length;
+        total_exc_bytes += slot.desc.combined_exception_range.length;
+        ++experts_done;
         print_trace_summary(results[ti]);
         if (!results[ti].passed) all_passed = false;
     }
@@ -1472,8 +1576,6 @@ int main(int argc, char **argv) {
     }
 
     std::ostringstream js;
-    js << header_json(header, all_passed);
-    js << "  \"error\": null,\n";
     write_environment_json(js, spec, *store, *disp);
     // The union of the slots the run read. Up to schema 2 this section counted the three
     // standalone slots only.
@@ -1588,9 +1690,8 @@ int main(int argc, char **argv) {
         js << "\n";
     }
     js << "  ]\n";
-    js << "}\n";
 
-    if (!persist(js.str())) {
+    if (!persist(all_passed, "null", [&](bool) { return js.str(); })) {
         return 1;
     }
 

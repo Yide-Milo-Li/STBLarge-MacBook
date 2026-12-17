@@ -14,14 +14,28 @@ import sys
 from pathlib import Path
 
 
+# The schema test_real writes: kSchemaVersion in report.h.
+SCHEMA_VERSION = 3
+
+
 def reject_constant(name):
     # json.loads accepts NaN and Infinity by default; a strict JSON reader does not.
     raise ValueError(f"non-JSON constant {name}")
 
 
+def parse_report(data):
+    report = json.loads(data.decode("utf-8"), parse_constant=reject_constant)
+    # A report of another schema, or of none, can parse and still mean something else. bool is
+    # an int in Python, so true is refused by type.
+    version = report.get("schema_version")
+    if type(version) is not int or version != SCHEMA_VERSION:
+        raise ValueError(f"schema_version={version!r}, want {SCHEMA_VERSION}")
+    return report
+
+
 def read_report(path, runs_dir):
     data = Path(path).read_bytes()
-    report = json.loads(data.decode("utf-8"), parse_constant=reject_constant)
+    report = parse_report(data)
     run_id = report.get("run_id")
     if not isinstance(run_id, str) or not run_id or Path(run_id).name != run_id or run_id == "..":
         raise ValueError("missing or invalid run_id")
@@ -36,8 +50,7 @@ def read_archived_report(runs_dir):
     copies = list(Path(runs_dir).glob("*/*.json"))
     if len(copies) != 1:
         raise ValueError(f"expected one archived report, found {len(copies)}")
-    data = copies[0].read_bytes()
-    report = json.loads(data.decode("utf-8"), parse_constant=reject_constant)
+    report = parse_report(copies[0].read_bytes())
     if report.get("run_id") != copies[0].parent.name:
         raise ValueError("archived report is not in its run's directory")
     return report, copies[0]
@@ -45,7 +58,7 @@ def read_archived_report(runs_dir):
 
 def read_latest_report(path):
     # The report at --json of a run given no --runs-dir.
-    report = json.loads(Path(path).read_bytes().decode("utf-8"), parse_constant=reject_constant)
+    report = parse_report(Path(path).read_bytes())
     run_id = report.get("run_id")
     if not isinstance(run_id, str) or not run_id:
         raise ValueError("missing or invalid run_id")
@@ -154,6 +167,8 @@ def main():
     ap.add_argument("--field", help="expected error.field")
     ap.add_argument("--part", help="expected part of a full run")
     ap.add_argument("--forbid", action="append", default=[], help="text that must not appear in the report")
+    ap.add_argument("--write-failed", choices=("json", "runs_copy"),
+                    help="the copy that could not be written; the report checked is the other one")
     args = ap.parse_args()
     if args.json is None and args.runs_dir is None:
         ap.error("give --json, --runs-dir or both")
@@ -184,6 +199,13 @@ def main():
         problems.append(f"error.field={error.get('field')!r}, want {args.field!r}")
     if not error.get("message"):
         problems.append("error.message is empty")
+    # Which copies the run wrote: every copy it was given a path for, but the one that failed.
+    written = {"json": True if args.json is not None or args.write_failed == "json" else None,
+               "runs_copy": True if args.runs_dir is not None or args.write_failed == "runs_copy" else None}
+    if args.write_failed:
+        written[args.write_failed] = False
+    if report.get("report_write") != written:
+        problems.append(f"report_write={report.get('report_write')!r}, want {written!r}")
     for needle in args.forbid:
         if needle and needle in Path(path).read_text(encoding="utf-8"):
             problems.append(f"report contains the local path {needle!r}")

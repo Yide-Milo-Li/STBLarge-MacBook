@@ -6,7 +6,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from check_failure_report import check_fault, read_report, require
+from check_failure_report import check_fault, parse_report, read_report, require
 
 
 FAULTS = ("none", "output-bit", "swapped-offset", "swapped-offset-unbound", "altered-exception", "rank-permutation")
@@ -44,10 +44,28 @@ def main():
             if fault == "none":
                 baseline = report
             print(f"{fault}: PASS (exit {status})", flush=True)
+        # The clean control again, with a regular file in place of its runs directory: its
+        # comparisons pass, but the copy at --json must say the run failed, and why.
+        path = directory / "none-runs-copy-unwritable.json"
+        blocker = directory / "runs-file"
+        blocker.write_bytes(b"")
+        command = [args.build / "test_real", *paths, "--mode", "faults", "--fault", "none",
+                   "--seed", str(args.seed), "--json", path, "--runs-dir", blocker]
+        status = subprocess.run(command, check=False).returncode
+        try:
+            require(status == 1, f"unexpected exit status {status}")
+            report = parse_report(path.read_bytes())
+            require(report["passed"] is False and report["status"] == "failed", "a report without its copy passed")
+            require(report["error"]["stage"] == "report" and report["error"]["field"] == "runs_dir",
+                    f"wrong error {report['error']}")
+            require(report["report_write"] == {"json": True, "runs_copy": False}, "wrong report_write")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            sys.exit(f"FAIL: none with an unwritable runs directory: {exc}")
+        print(f"none with an unwritable runs directory: PASS (exit {status})", flush=True)
     finally:
         if protected_reports(args.build) != before:
             sys.exit("FAIL: fault suite changed the smoke or full reports")
-    print(f"test-real-faults: PASS ({len(FAULTS)} runs, {len(before)} existing reports unchanged)")
+    print(f"test-real-faults: PASS ({len(FAULTS) + 1} runs, {len(before)} existing reports unchanged)")
 
 
 if __name__ == "__main__":

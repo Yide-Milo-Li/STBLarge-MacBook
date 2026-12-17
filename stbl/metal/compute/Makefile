@@ -402,6 +402,37 @@ test-real-negative: drop-negative-reports $(BUILD_DIR)/test_real $(COMPUTE_KERNE
 	@$(call NEG_PLANT,empty-kernels); $(NEG_RUN) --kernels '' --json "$(NEG_DIR)/empty-kernels.json" 2>/dev/null; \
 		$(call NEG_EXIT_IS,empty-kernels,2)
 	@$(NEG_CHECK) --json "$(NEG_DIR)/empty-kernels.json" --runs-dir "$(NEG_DIR)/runs" --stage usage --field kernels
+	@echo "negative: a copy of the report that cannot be written"
+	@: > "$(NEG_DIR)/runs-file" && $(call NEG_PLANT,runs-dir-is-file); $(NEG_BIN) --runs-dir "$(NEG_DIR)/runs-file" \
+		--json "$(NEG_DIR)/runs-dir-is-file.json" 2>/dev/null; $(call NEG_EXIT_IS,runs-dir-is-file,1)
+	@$(NEG_CHECK) --json "$(NEG_DIR)/runs-dir-is-file.json" --stage weight_store_open --write-failed runs_copy
+	@# The directory in the way of the temporary file of --json is named after the run's process id,
+	@# which sh keeps when it execs the program. The report an earlier run left at --json must be
+	@# gone: this run could not replace it.
+	@$(call NEG_PLANT,json-unwritable); sh -c 'mkdir "$$0.tmp.$$$$" && exec "$$@"' "$(NEG_DIR)/json-unwritable.json" \
+		$(NEG_BIN) --runs-dir "$(NEG_DIR)/json-unwritable-runs" --json "$(NEG_DIR)/json-unwritable.json" 2>/dev/null; \
+		st=$$?; [ ! -e "$(NEG_DIR)/json-unwritable.json" ] || { rm -f "$(NEG_DIR)/json-unwritable.json"; \
+		echo "negative: the report of an earlier run is still at --json" >&2; exit 1; }; (exit $$st); $(call NEG_STATUS_IS,1)
+	@$(NEG_CHECK) --runs-dir "$(NEG_DIR)/json-unwritable-runs" --stage weight_store_open --write-failed json
+	@echo "negative: a run that cannot write --json leaves the report of a run that ended meanwhile"
+	@# Run A waits on a FIFO in place of its kernel file, after it removed the earlier report at
+	@# --json. Run B ends and writes its report there. Then A goes on, fails, and finds its own
+	@# --json unwritable: what --json holds is B's report, which A must leave alone. The FIFO is
+	@# made in a directory of mktemp's: the build directory may be on a file system without FIFOs.
+	@d="$(NEG_DIR)/race" && f="$$(mktemp -d)" && mkdir -p "$$d" && mkfifo "$$f/kernels.metal" && \
+		printf '%s\n' $(NEG_PLANTED) > "$$d/report.json" || exit 1; \
+		$(NEG_BIN) --runs-dir "$$d/runs-a" --kernels "$$f/kernels.metal" --phase0-kernels "$(PHASE0_KERNELS)" \
+			--json "$$d/report.json" 2>/dev/null & a=$$!; \
+		n=0; while [ -e "$$d/report.json" ] && [ $$n -lt 100 ]; do sleep 0.1; n=$$((n + 1)); done; \
+		$(NEG_BIN) --runs-dir "$$d/runs-b" --mode no-such-mode --json "$$d/report.json" 2>/dev/null; \
+		cp "$$d/report.json" "$$d/b.json" && mkdir "$$d/report.json.tmp.$$a" || { kill $$a; exit 1; }; \
+		cat "$(COMPUTE_KERNELS)" > "$$f/kernels.metal" & w=$$!; \
+		wait $$a; st=$$?; kill $$w 2>/dev/null; rm -f "$$f/kernels.metal"; rmdir "$$f"; \
+		{ [ -e "$$d/report.json" ] && cmp -s "$$d/report.json" "$$d/b.json"; } || \
+			{ echo "negative: run A removed or changed the report run B wrote" >&2; exit 1; }; \
+		(exit $$st); $(call NEG_STATUS_IS,1)
+	@$(NEG_CHECK) --json "$(NEG_DIR)/race/report.json" --runs-dir "$(NEG_DIR)/race/runs-b" --stage mode --field mode
+	@$(NEG_CHECK) --runs-dir "$(NEG_DIR)/race/runs-a" --stage weight_store_open --write-failed json
 	@echo "negative: unknown fault or fault outside the suite"
 	@$(call NEG_PLANT,bad-fault); $(NEG_RUN) --mode faults --fault bogus --json "$(NEG_DIR)/bad-fault.json" 2>/dev/null; \
 		$(call NEG_EXIT_IS,bad-fault,2)
@@ -409,7 +440,7 @@ test-real-negative: drop-negative-reports $(BUILD_DIR)/test_real $(COMPUTE_KERNE
 	@$(call NEG_PLANT,fault-outside-suite); $(NEG_RUN) --mode full --fault output-bit --json "$(NEG_DIR)/fault-outside-suite.json" \
 		2>/dev/null; $(call NEG_EXIT_IS,fault-outside-suite,2)
 	@$(NEG_CHECK) --json "$(NEG_DIR)/fault-outside-suite.json" --runs-dir "$(NEG_DIR)/runs" --stage usage --field fault --part all
-	@echo "test-real-negative: PASS (20 failing runs, each with the expected exit status and a parseable failed report)"
+	@echo "test-real-negative: PASS (24 failing runs, each with the expected exit status and a parseable failed report)"
 
 clean:
 	rm -rf "$(BUILD_DIR)"
