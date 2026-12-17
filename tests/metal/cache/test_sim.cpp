@@ -742,6 +742,10 @@ void test_deterministic_and_report() {
     const std::string jo = sim_report_json(t, {o});
     CHECK(jo.find("\"demote_wrong\": false") != std::string::npos && jo.find("\"hold_guesses\": true") != std::string::npos);
     CHECK(jo.find("\"prefetch_n\": 3") != std::string::npos && jo.find("\"tail\":") == std::string::npos);
+    // the rates as the run computes them, the oracle's prefetch hits in covered_rate only
+    char rates[128];
+    snprintf(rates, sizeof rates, "\"hit_rate\": %.6f,\n      \"covered_rate\": %.6f,", o.hit_rate(), o.covered_rate());
+    CHECK(o.prefetch_hits > 0 && jo.find(rates) != std::string::npos);
 }
 
 // The command line tests' trace with look-ahead scores: 4 layers of 32 experts, top-4, 230 decode
