@@ -597,6 +597,7 @@ inline bool validate_full_ledger(const JsonValue &root, const JsonValue &cov) {
 // The compact schema records only a manifest digest. If the runner also embeds
 // the extended manifest, bind every group and projection to that digest using
 // the producer's canonical field order, regardless of input JSON formatting.
+// Only reduced test policies may omit it (see the production-scale check in the caller).
 inline bool check_embedded_manifest(const JsonValue &wm, WorkloadManifestInfo &info) {
     const auto *groups = wm.find("groups");
     if (!groups && !wm.find("forward_schedule_sha256") && !wm.find("route_archive_sha256")) return true;
@@ -1098,6 +1099,14 @@ inline bool parse_and_validate_selection_run(const std::string &json_bytes,
          out.manifest.observed_down_reuse_bytes != intervening * kDownPackedBytes)) {
         add_issue(issues, Outcome::kOpen, "selection_run", "workload_manifest",
                   "observed reuse does not match the frozen packed schedule");
+        return false;
+    }
+
+    // Two runs can agree on a bare digest that describes no workload. The runner
+    // embeds the groups, so a production-scale run without them is unverified.
+    if (sc == kSelectionSlots && gc == kSelectionGroups && !out.manifest.has_groups) {
+        add_issue(issues, Outcome::kOpen, "selection_run", "workload_manifest",
+                  "workload_manifest has a digest but no groups to check it against");
         return false;
     }
 

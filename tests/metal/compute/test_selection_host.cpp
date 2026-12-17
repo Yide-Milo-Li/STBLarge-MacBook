@@ -228,6 +228,7 @@ struct RunFixtureConfig {
     uint32_t cycles = 2;
     uint64_t manifest_seed = 1;
     std::string manifest_sha256 = std::string(64, 'b');
+    std::string manifest_extra;  // The embedded groups and their hashes (see embed_fixture_manifest).
     uint64_t obs_gu_reuse = 376 * kGateUpPackedBytes;
     uint64_t obs_dn_reuse = 376 * kDownPackedBytes;
     bool include_all_pools = true;
@@ -368,7 +369,7 @@ std::string make_selection_run_json(const RunFixtureConfig &rc) {
        << ", \"slot_count\": " << rc.slot_count << ", \"group_count\": " << rc.group_count
        << ", \"cycles\": " << rc.cycles << ", \"min_reuse_distance_bytes\": " << kMinReuseDistanceBytes
        << ", \"observed_min_reuse_distance_bytes\": {\"gate_up\": " << rc.obs_gu_reuse
-       << ", \"down\": " << rc.obs_dn_reuse << "}},\n";
+       << ", \"down\": " << rc.obs_dn_reuse << "}" << rc.manifest_extra << "},\n";
 
     std::vector<std::string> pools;
     if (rc.include_all_pools) {
@@ -699,7 +700,8 @@ void test_quantile_and_exact_math() {
     CHECK(bf16_speedup_strict(100.0, std::nextafter(100.0, 0.0)), "bf16_strict_gt", ">1.0 must claim");
 }
 
-void test_embedded_manifest_digest() {
+// 48 groups in the shape the evaluator requires. The offsets and checksums are placeholders.
+SelectionManifest fixture_manifest_groups() {
     SelectionManifest groups(kSelectionGroups);
     uint32_t pos = 0;
     for (size_t i = 0; i < groups.size(); ++i) {
@@ -715,6 +717,20 @@ void test_embedded_manifest_digest() {
             s.expert.projections[1].relative_offset = kGateUpPackedBytes;
         }
     }
+    return groups;
+}
+
+// A production-scale run carries the groups its digest covers, as the runner writes them.
+void embed_fixture_manifest(RunFixtureConfig &rc) {
+    const std::string forward = schedule_sha256(selection_schedule(false));
+    const std::string data = groups_json(fixture_manifest_groups());
+    rc.manifest_sha256 = sha256_hex(forward + "\n" + data);
+    rc.manifest_extra = ", \"forward_schedule_sha256\": " + json_escape(forward) +
+                        ", \"route_archive_sha256\": " + json_escape(kRouteArchiveSha256) + ", \"groups\": " + data;
+}
+
+void test_embedded_manifest_digest() {
+    const SelectionManifest groups = fixture_manifest_groups();
     const std::string body = workload_manifest_json(groups, {}, schedule_sha256(selection_schedule(false)));
     json_strict::JsonValue manifest;
     std::string err;
@@ -737,6 +753,7 @@ void test_production_scale_end_to_end() {
     r1.slot_count = 384;
     r1.group_count = 48;
     r1.cycles = 2;
+    embed_fixture_manifest(r1);
 
     RunFixtureConfig r2 = r1;
     r2.run = 2;
@@ -765,6 +782,18 @@ void test_production_scale_end_to_end() {
     CHECK(dec.run1.stats.at("real_main").at("single_gate_up").at("G").sample_count == 768 &&
               dec.run1.stats.at("real_main").at("complete_sublayer").at("GD").sample_count == 96,
           "prod_scale_counts", "unexpected sample counts");
+
+    // The same two runs with a bare digest agree with each other and prove nothing.
+    {
+        RunFixtureConfig b1 = r1, b2 = r2;
+        b1.manifest_extra.clear();
+        b2.manifest_extra.clear();
+        const std::string b1_js = make_selection_run_json(b1), b2_js = make_selection_run_json(b2);
+        const SelectionDecision bare = evaluate_selection(fg_js, fg_sha, b1_js, sha256_hex(b1_js), b2_js,
+                                                          sha256_hex(b2_js), nullptr, SelectionPolicy::production());
+        CHECK(bare.outcome == Outcome::kOpen && !bare.passed && bare.decision_open && !bare.has_selected_pair,
+              "prod_scale_bare_digest", std::string("got outcome=") + outcome_name(bare.outcome));
+    }
 
     // Also verify serialized decision JSON parses strictly with schema 4 / payload 1.
     RunHeader dh;

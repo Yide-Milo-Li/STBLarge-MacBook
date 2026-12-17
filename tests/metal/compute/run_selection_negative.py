@@ -94,15 +94,69 @@ def make_full_gate(archive):
     return gate
 
 
+POOLS = ("real_main", "phase0_synthetic", "high_exceptions", "forced_fallback")
+WORKLOADS = [
+    ("single_gate_up", 1, True, ["bf16", "S", "G"]),
+    ("single_down", 1, True, ["bf16", "S", "D"]),
+    ("eight_gate_up", 8, False, ["bf16", "S", "G"]),
+    ("eight_down", 8, False, ["bf16", "S", "D"]),
+    ("fixed_routes", 18, False, ["bf16", "SS", "GS", "SD", "GD"]),
+    ("complete_sublayer", 24, False, ["bf16", "SS", "GS", "SD", "GD"]),
+]
+# kRouteArchiveSha256 in selection_manifest.h.
+ROUTE_ARCHIVE_SHA256 = "d77e2b340f822fa7cfe92d713c68a1d786491524b02c12dad11227712bee69ad"
+EMBEDDED_MANIFEST_KEYS = ("forward_schedule_sha256", "route_archive_sha256", "groups")
+
+
+def make_workload_manifest():
+    """The manifest a production run embeds, written without the C++ producer.
+
+    select_kernels recomputes both digests, so these are the bytes of schedule_sha256 and
+    groups_json. The offsets and checksums are placeholders that it does not interpret.
+    """
+    lines = []
+    for pool in POOLS:
+        for wname, _, per_slot, cfgs in WORKLOADS:
+            items, m = (384 if per_slot else 48), len(cfgs) - 1
+            for cycle in range(2):
+                for rotation in range(m):
+                    for item in range(items):
+                        lines.append(f"{pool}/{wname}/{cycle}/{item}/{cfgs[1 + (item + rotation) % m]}\n")
+                        if (item + 1) % m == 0:
+                            lines.append(f"{pool}/{wname}/{cycle}/{(rotation * items + item) // m}/bf16\n")
+    forward = hashlib.sha256("".join(lines).encode()).hexdigest()
+    groups = []
+    for index in range(48):
+        slots = []
+        for rank in range(8):
+            physical = (101 * (index * 8 + rank) + 17) % 384
+            slot = {"rank": rank, "expert_id": rank + 8 * (index // 40), "weight_f32_bits": "0x3e000000",
+                    "physical_slot": physical, "down_input_crc32c": 0}
+            for name, offset, size in (("gate_up", 0, 2899968), ("down", 2899968, 1474560)):
+                slot[name] = {"packed_offset": physical * 4374528 + offset, "bf16_offset": 0, "store_offset": offset,
+                              "packed_bytes": size, "exception_offset": 0, "exception_bytes": 0, "crc_block": 0,
+                              "crc_orig": 0}
+            slots.append(slot)
+        groups.append({"group": "main", "layer": index % 40, "input": index // 40,
+                       "input_seed": f"0x{index:016x}", "input_crc32c": 0, "slots": slots})
+    data = json.dumps(groups, separators=(",", ":"))
+    return {
+        "manifest_version": 1,
+        "manifest_sha256": hashlib.sha256((forward + "\n" + data).encode()).hexdigest(),
+        "forward_schedule_sha256": forward,
+        "route_archive_sha256": ROUTE_ARCHIVE_SHA256,
+        "seed": 1,
+        "slot_count": 384,
+        "group_count": 48,
+        "cycles": 2,
+        "min_reuse_distance_bytes": 536870912,
+        "observed_min_reuse_distance_bytes": {"gate_up": 1090387968, "down": 554434560},
+        "groups": groups,
+    }
+
+
 def make_prod_run(run_num, run_id, order):
-    workloads = [
-        ("single_gate_up", 1, True, ["bf16", "S", "G"]),
-        ("single_down", 1, True, ["bf16", "S", "D"]),
-        ("eight_gate_up", 8, False, ["bf16", "S", "G"]),
-        ("eight_down", 8, False, ["bf16", "S", "D"]),
-        ("fixed_routes", 18, False, ["bf16", "SS", "GS", "SD", "GD"]),
-        ("complete_sublayer", 24, False, ["bf16", "SS", "GS", "SD", "GD"]),
-    ]
+    workloads = WORKLOADS
     var_map = {
         ("single_gate_up", "bf16"): (None, None),
         ("single_gate_up", "S"): ("scalar_s256", None),
@@ -129,7 +183,7 @@ def make_prod_run(run_num, run_id, order):
     }
 
     pools = []
-    for pname in ("real_main", "phase0_synthetic", "high_exceptions", "forced_fallback"):
+    for pname in POOLS:
         wlist = []
         for wname, dispatches, per_slot, cfgs in workloads:
             items = 384 if per_slot else 48
@@ -242,16 +296,7 @@ def make_prod_run(run_num, run_id, order):
             "math_floating_point_functions": "MTLMathFloatingPointFunctionsPrecise",
             "fast_math_enabled": False,
         },
-        "workload_manifest": {
-            "manifest_version": 1,
-            "manifest_sha256": "b" * 64,
-            "seed": 1,
-            "slot_count": 384,
-            "group_count": 48,
-            "cycles": 2,
-            "min_reuse_distance_bytes": 536870912,
-            "observed_min_reuse_distance_bytes": {"gate_up": 1090387968, "down": 554434560},
-        },
+        "workload_manifest": make_workload_manifest(),
         "pools": pools,
     }
 
@@ -370,6 +415,15 @@ def exercise_evidence(binary, fixtures, scratch, runs):
         for run in mutated.values():
             run["workload_manifest"]["observed_min_reuse_distance_bytes"][field] += 1
         reject("impossible reuse", mutated)
+    # Both runs agree on the digest, and neither carries the groups it should cover.
+    mutated = {i: json.loads(original[i]) for i in (1, 2)}
+    for run in mutated.values():
+        for key in EMBEDDED_MANIFEST_KEYS:
+            del run["workload_manifest"][key]
+    reject("digest without groups", mutated)
+    r = json.loads(original[1])
+    r["workload_manifest"]["groups"][47]["slots"][7]["down"]["crc_orig"] += 1
+    reject("altered group", {1: r})
     r = json.loads(original[1])
     cfg = r["pools"][0]["workloads"][2]["configs"][2]
     for sample in cfg["samples"]:
