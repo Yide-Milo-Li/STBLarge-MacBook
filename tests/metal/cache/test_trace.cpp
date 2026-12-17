@@ -467,6 +467,20 @@ void test_convert_refusals() {
     {  // a forward across the end of the prompt
         CHECK_REFUSED(convert(make_log(t, fw), log_options(t, 2), out, error), error, "log record 0 ", "across the end of the prompt (2 tokens)");
     }
+    {  // a forward of more positions than the engine's kMaxPos (8), of none, or at a negative position
+        const RouteTrace w = make_trace(4, 16, 4, 9, 1, kTraceLookahead1 | kTraceLookahead2);
+        CHECK(convert(make_log(w, {8, 1, 1}), log_options(w, 9), out, error));
+        CHECK_REFUSED(convert(make_log(w, {9, 1}), log_options(w, 9), out, error), error, "log record 0 ", "a forward of 9 positions", "not a guess log");
+        LogEdit e;
+        e.record = [](int f, int32_t &, int32_t &n, int32_t &, std::vector<int32_t> &ids, std::vector<float> &n1, std::vector<float> &n2) {
+            if (f == 0) n = 0, ids.clear(), n1.clear(), n2.clear();
+        };
+        CHECK_REFUSED(convert(make_log(t, fw, e), o, out, error), error, "log record 0 ", "a forward of 0 positions", "not a guess log");
+        e.record = [](int f, int32_t &, int32_t &, int32_t &pos, std::vector<int32_t> &, std::vector<float> &, std::vector<float> &) {
+            if (f == 0) pos = -8;
+        };
+        CHECK_REFUSED(convert(make_log(t, fw, e), o, out, error), error, "log record 0 ", "3 positions at position -8", "not a guess log");
+    }
     {  // n changes within a forward
         LogEdit e;
         e.record = [](int f, int32_t &il, int32_t &n, int32_t &, std::vector<int32_t> &, std::vector<float> &, std::vector<float> &) {

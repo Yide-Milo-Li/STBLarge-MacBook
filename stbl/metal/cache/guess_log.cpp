@@ -12,9 +12,10 @@ namespace stbl::metal::cache {
 
 namespace {
 
-// More positions than any forward of the CUDA engine routes at once (kMaxPos is 8); a larger n
-// means the parse has lost its alignment.
-constexpr int32_t kMaxForwardPositions = 4096;
+// The most positions one CUDA engine forward routes: kMaxPos in stbl/core/engine_types.h. forward()
+// refuses more, and a batched forward (core/conc.cu) lays its sequences out in kMaxPos columns. A
+// larger n means the parse has lost its alignment or the file is not a guess log.
+constexpr int32_t kMaxForwardPositions = 8;
 
 struct FileCloser {
     void operator()(FILE *f) const {
@@ -163,8 +164,8 @@ bool convert_guess_log(const std::string &log_path, const GuessLogOptions &opt, 
             }
             fwd_n = n;
             fwd_pos = pos;
-            fwd_ids.assign(static_cast<uint64_t>(L) * n * K, 0);
-            for (auto &v : fwd_next) v.assign(static_cast<uint64_t>(L) * n * E, 0.0f);
+            fwd_ids.clear();
+            for (auto &v : fwd_next) v.clear();
         } else if (n != fwd_n || pos != fwd_pos) {
             error = at + ": layer " + std::to_string(il) + " says " + std::to_string(n) + " positions at position " + std::to_string(pos) +
                     "; its forward has " + std::to_string(fwd_n) + " at position " + std::to_string(fwd_pos);
@@ -172,6 +173,10 @@ bool convert_guess_log(const std::string &log_path, const GuessLogOptions &opt, 
         }
         fwd_record[il] = record_index;
         fwd_offset[il] = record_offset;
+        // The forward's buffers grow by one layer per record, so a record header cannot make the
+        // converter allocate more than one layer past the bytes it has read.
+        fwd_ids.resize(static_cast<uint64_t>(il + 1) * n * K);
+        for (auto &v : fwd_next) v.resize(static_cast<uint64_t>(il + 1) * n * E);
 
         int32_t *ids = fwd_ids.data() + static_cast<uint64_t>(il) * n * K;
         if (!rd.get(ids, static_cast<uint64_t>(n) * K * 4)) return read_error(at);
