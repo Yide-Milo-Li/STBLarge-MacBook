@@ -30,7 +30,7 @@ CACHE_SRCS := expert_cache.cpp slot_table.cpp eviction.cpp posix_files.cpp
 CACHE_DEPS := $(SIM_DEPS) $(CACHE_SRCS) expert_cache.h slot_table.h eviction.h posix_files.h
 CACHE_TEST_SRCS := "$(TEST_DIR)/test_cache.cpp" $(CACHE_SRCS) $(SIM_SRCS) $(TRACE_SRCS)
 
-.PHONY: all tools test-host test-sanitize probe check-probe test-metal clean
+.PHONY: all tools test-host test-sanitize probe check-probe test-metal replay check-replay synth-trace clean
 
 all: tools
 
@@ -165,6 +165,17 @@ check-probe:
 # slots. SEED, PAIRS, CHECKS and SPEC given on the command line reach it.
 test-metal:
 	$(MAKE) -f metal.mk test-metal CKPT="$(CKPT)"
+
+# The streaming MoE replay (Apple silicon, Metal), also in metal.mk: TRACE is replayed token by
+# token through the expert cache. MODE=correct compares it with the Phase 2 path bit for bit,
+# MODE=time measures it; `synth-trace` writes a synthetic trace of the Qwen4 shape. The variables
+# metal.mk lists (PAIR, CAPACITY, PREFETCH, READERS, TOKENS, WARMUP, RUN, ...) reach it from the
+# command line.
+replay:
+	$(MAKE) -f metal.mk replay CKPT="$(CKPT)" TRACE="$(TRACE)"
+
+check-replay synth-trace:
+	$(MAKE) -f metal.mk $@
 
 clean:
 	rm -rf "$(BUILD_DIR)"

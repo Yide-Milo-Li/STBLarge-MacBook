@@ -1,5 +1,6 @@
-# The Metal side of the expert cache (Apple silicon): the device test of streamed slots.
-# `make -C stbl/metal/cache test-metal CKPT=...` forwards here.
+# The Metal side of the expert cache (Apple silicon): the device test of streamed slots and the
+# streaming MoE replay. `make -C stbl/metal/cache test-metal CKPT=...` and `... replay CKPT=...
+# TRACE=...` forward here.
 
 STBL_DIR := ../..
 BUILD_DIR := ../../build/metal/cache
@@ -44,7 +45,36 @@ STREAM_SRCS := expert_cache.cpp slot_table.cpp eviction.cpp posix_files.cpp \
 STREAM_HDRS := $(wildcard *.h $(COMPUTE_DIR)/*.h $(WEIGHTS_DIR)/*.h $(QWEN4_METAL_DIR)/*.h \
 	$(STBL_DIR)/core/*.h $(STBL_DIR)/*.h $(TEST_COMPUTE_DIR)/report.h)
 
-.PHONY: all build test-metal check clean
+# The replay (docs/metal/moe-replay.md). TRACE is a route trace file; `synth-trace` writes one of
+# the store's shape to SYNTH_TRACE. MODE is correct or time; RUN labels a timing run and its report.
+# CAPACITY, TOKENS, WARMUP and CHECK_EVERY left empty take the replay's defaults.
+MODE ?= correct
+PAIR ?= selected
+PREFETCH ?= none
+READERS ?= 8
+BLOCK_CHECK ?= records
+CAPACITY ?=
+TOKENS ?=
+WARMUP ?=
+CHECK_EVERY ?=
+RUN ?=
+REPLAY_ARGS ?=
+REPLAY_REPORT ?= $(BUILD_DIR)/phase3-replay-$(MODE)$(if $(RUN),-run$(RUN)).json
+SYNTH_TRACE ?= $(BUILD_DIR)/synthetic.rtrc
+SYNTH_SHAPE ?= 40,256,8
+SYNTH_TOKENS ?= 600
+SYNTH_ZIPF ?= 1.0
+SYNTH_REUSE ?= 0.5
+
+REPLAY_SRCS := $(STREAM_SRCS) cache_sim.cpp route_trace.cpp \
+	$(QWEN4_METAL_DIR)/moe_replay.cpp \
+	$(QWEN4_METAL_DIR)/moe_sublayer.cpp \
+	$(QWEN4_METAL_DIR)/moe_sublayer_plan.cpp \
+	$(QWEN4_METAL_DIR)/resident_stage.cpp \
+	$(QWEN4_METAL_DIR)/route_select.cpp
+REPLAY_HDRS := $(STREAM_HDRS) $(TEST_COMPUTE_DIR)/host_env.h
+
+.PHONY: all build test-metal check replay check-replay synth-trace clean
 
 all: build
 
@@ -59,7 +89,15 @@ $(BUILD_DIR)/test_stream: $(TEST_CACHE_DIR)/test_stream.cpp $(STREAM_SRCS) $(STR
 		"$(TEST_CACHE_DIR)/test_stream.cpp" "$(BUILD_DIR)/stream_dispatcher.o" $(STREAM_SRCS) \
 		-framework Foundation -framework Metal -o "$@"
 
-build: $(BUILD_DIR)/test_stream
+$(BUILD_DIR)/replay_host_env.o: $(TEST_COMPUTE_DIR)/host_env.mm $(TEST_COMPUTE_DIR)/host_env.h $(TEST_COMPUTE_DIR)/report.h metal.mk | $(BUILD_DIR)
+	$(CXX) $(OBJCXX_FLAGS) -c "$(TEST_COMPUTE_DIR)/host_env.mm" -o "$@"
+
+$(BUILD_DIR)/replay: $(TEST_CACHE_DIR)/replay.cpp $(REPLAY_SRCS) $(REPLAY_HDRS) $(BUILD_DIR)/stream_dispatcher.o $(BUILD_DIR)/replay_host_env.o metal.mk | $(BUILD_DIR)
+	$(CXX) $(BASE_CXXFLAGS) -DSTBL_REPO_REVISION='"$(REPO_REV)"' \
+		"$(TEST_CACHE_DIR)/replay.cpp" "$(BUILD_DIR)/stream_dispatcher.o" "$(BUILD_DIR)/replay_host_env.o" $(REPLAY_SRCS) \
+		-framework Foundation -framework Metal -o "$@"
+
+build: $(BUILD_DIR)/test_stream $(BUILD_DIR)/replay
 
 # Streams real expert slots through a cache of two route sets and compares every routed result
 # with directly loaded slots; then checks the report on its own.
@@ -77,5 +115,34 @@ check:
 	python3 -B "$(TEST_CACHE_DIR)/check_stream_report.py" $(call quote,$(REPORT)) \
 		--pairs $(call quote,$(PAIRS)) --checks $(call quote,$(CHECKS))
 
+# A synthetic trace for the mechanics of the replay. It says nothing about real routes: no hit
+# rate and no token time measured on it describes the model.
+synth-trace: | $(BUILD_DIR)
+	$(MAKE) --no-print-directory "$(BUILD_DIR)/trace_tool"
+	"$(BUILD_DIR)/trace_tool" synth --out $(call quote,$(SYNTH_TRACE)) --shape $(call quote,$(SYNTH_SHAPE)) \
+		--decode $(call quote,$(SYNTH_TOKENS)) --zipf $(call quote,$(SYNTH_ZIPF)) --reuse $(call quote,$(SYNTH_REUSE)) \
+		--seed $(call quote,$(SEED))
+
+# Replays TRACE through the expert cache; then checks the report on its own.
+replay: $(BUILD_DIR)/replay $(KERNELS)
+	@test -n $(call quote,$(CKPT)) || { echo "CKPT is required" >&2; exit 2; }
+	@test -n $(call quote,$(TRACE)) || { echo "TRACE is required: a route trace file (make synth-trace writes a synthetic one)" >&2; exit 2; }
+	"$(BUILD_DIR)/replay" --mode $(call quote,$(MODE)) --ckpt $(call quote,$(CKPT_CLEAN)) \
+		--f11 $(call quote,$(F11_DIR)) --f11res $(call quote,$(F11RES_DIR)) \
+		--kernels $(call quote,$(KERNELS)) --spec $(call quote,$(SPEC)) --seed $(call quote,$(SEED)) \
+		--trace $(call quote,$(TRACE)) --pair $(call quote,$(PAIR)) --prefetch $(call quote,$(PREFETCH)) \
+		--readers $(call quote,$(READERS)) --block-check $(call quote,$(BLOCK_CHECK)) \
+		$(if $(CAPACITY),--capacity $(call quote,$(CAPACITY))) $(if $(TOKENS),--tokens $(call quote,$(TOKENS))) \
+		$(if $(WARMUP),--warmup $(call quote,$(WARMUP))) $(if $(CHECK_EVERY),--check-every $(call quote,$(CHECK_EVERY))) \
+		$(if $(RUN),--run-label $(call quote,run$(RUN))) $(REPLAY_ARGS) \
+		--json $(call quote,$(REPLAY_REPORT))
+	python3 -B "$(TEST_CACHE_DIR)/check_replay_report.py" $(call quote,$(REPLAY_REPORT)) \
+		--mode $(call quote,$(MODE)) --pair $(call quote,$(PAIR))
+
+check-replay:
+	python3 -B "$(TEST_CACHE_DIR)/check_replay_report.py" $(call quote,$(REPLAY_REPORT)) \
+		--mode $(call quote,$(MODE)) --pair $(call quote,$(PAIR))
+
 clean:
-	rm -f "$(BUILD_DIR)/stream_dispatcher.o" "$(BUILD_DIR)/test_stream" "$(BUILD_DIR)/phase3-stream.json"
+	rm -f "$(BUILD_DIR)/stream_dispatcher.o" "$(BUILD_DIR)/test_stream" "$(BUILD_DIR)/phase3-stream.json" \
+		"$(BUILD_DIR)/replay_host_env.o" "$(BUILD_DIR)/replay" "$(BUILD_DIR)"/phase3-replay-*.json
