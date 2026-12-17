@@ -51,7 +51,8 @@ Every mode guesses within the token, so layer 0 is always read on demand.
 held until L+1 routes, so that a later guess in the same round cannot evict
 them. The CUDA engine's `issue()` does not hold them. With an oracle, that lets
 a round evict an expert that the next layer then reads on demand.
-`--evict-guesses` reproduces the engine's behavior, so the two can be compared.
+`--evict-guesses` reproduces the engine's behavior in a run or a whole sweep, so
+the two can be compared.
 
 **Not modeled:**
 
@@ -94,7 +95,7 @@ The runs are spread over threads, and the report does not depend on the thread
 count. Both commands replay 200 decode tokens before they start counting, as the
 Phase 3 replay warms its cache (`--warmup N`).
 
-Other options:
+Other options, taken by both commands:
 
 - `--tail T,TC,G,LT,LTC` sets the tail parameters.
 - `--keep-wrong` turns the demotion off.
@@ -162,3 +163,5 @@ The tests cover:
 - Belady's bound over LRU and tail.
 - Agreement with the reuse-distance histogram.
 - A sweep report that adds up and is identical with 1 and 4 threads.
+- A sweep with `--keep-wrong` and `--evict-guesses`, whose runs all report
+  both off.

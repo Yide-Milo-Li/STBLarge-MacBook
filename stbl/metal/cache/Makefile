@@ -80,6 +80,11 @@ define RUN_SIM_TESTS
 		--json "$(BUILD_DIR)/tmp/sweep4.json"
 	cmp "$(BUILD_DIR)/tmp/sweep1.json" "$(BUILD_DIR)/tmp/sweep4.json"
 	python3 "$(TEST_DIR)/check_sim_report.py" "$(BUILD_DIR)/tmp/sweep1.json" 36
+	"$(1)/cache_sim" sweep --trace "$(BUILD_DIR)/tmp/sim.trace" --capacities 12,40 --policies lru,tail --prefetch oracle \
+		--warmup 20 --keep-wrong --evict-guesses --json "$(BUILD_DIR)/tmp/sweep-engine.json" >/dev/null
+	python3 "$(TEST_DIR)/check_sim_report.py" "$(BUILD_DIR)/tmp/sweep-engine.json" 4
+	python3 -c 'import json, sys; r = json.load(open(sys.argv[1]))["runs"]; assert all(not x["demote_wrong"] and not x["hold_guesses"] for x in r), r' \
+		"$(BUILD_DIR)/tmp/sweep-engine.json"
 	"$(1)/cache_sim" run --trace "$(BUILD_DIR)/tmp/sim.trace" --capacity 40 --policy tail --prefetch oracle --warmup 20 \
 		--tail 16,8,50,64,16 --keep-wrong --evict-guesses --json "$(BUILD_DIR)/tmp/run.json"
 	python3 "$(TEST_DIR)/check_sim_report.py" "$(BUILD_DIR)/tmp/run.json" 1
