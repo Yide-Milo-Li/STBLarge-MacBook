@@ -1184,7 +1184,11 @@ int main(int argc, char **argv) {
 
     // Every argument is an option followed by its value. The first one that is not is kept and
     // refused below, once the report paths are known: the rest of the line is still read, so
-    // that the refusal lands in the report the run was asked for.
+    // that the refusal lands in the report the run was asked for. A value that starts with "--"
+    // is the next option, not a value: taken as a value it would hide that option, and a report
+    // path would become a file named after it. An option given twice, or with an empty value,
+    // is refused too: the run would otherwise go on with a value that was not the one asked
+    // for, or with a default where a value was asked for.
     std::string seed_text = "1";
     std::string arg_error, arg_error_field;
     const std::pair<const char *, std::string *> options[] = {
@@ -1196,13 +1200,19 @@ int main(int argc, char **argv) {
         {"--seed", &seed_text},  {"--json", &json_path},
         {"--runs-dir", &runs_dir},
     };
+    constexpr size_t kOptions = sizeof options / sizeof options[0];
+    bool seen[kOptions] = {};
+    const auto refuse = [&](const char *option, const std::string &why) {
+        if (!arg_error.empty()) return;
+        arg_error_field = option + 2;
+        arg_error = "option " + std::string(option) + " " + why;
+    };
     for (int i = 1; i < argc; ++i) {
-        std::string *value = nullptr;
-        for (const auto &o : options) {
-            if (strcmp(argv[i], o.first) == 0) value = o.second;
+        size_t o = kOptions;
+        for (size_t j = 0; j < kOptions; ++j) {
+            if (strcmp(argv[i], options[j].first) == 0) o = j;
         }
-        if (value == &fault_name) has_fault = true;
-        if (!value) {
+        if (o == kOptions) {
             if (arg_error.empty()) {
                 arg_error_field = "arguments";
                 // Only an option's name is repeated: anything else may be a path.
@@ -1211,14 +1221,21 @@ int main(int argc, char **argv) {
             }
             continue;
         }
-        if (i + 1 >= argc) {
-            if (arg_error.empty()) {
-                arg_error_field = argv[i] + 2;
-                arg_error = "option " + std::string(argv[i]) + " needs a value";
-            }
-            break;
+        if (options[o].second == &fault_name) has_fault = true;
+        const bool repeated = seen[o];
+        seen[o] = true;
+        if (i + 1 >= argc || strncmp(argv[i + 1], "--", 2) == 0) {
+            refuse(argv[i], "needs a value");
+            continue;
         }
-        *value = argv[++i];
+        const char *value = argv[++i];
+        if (repeated) {
+            refuse(options[o].first, "is given more than once");
+        } else if (*value == '\0') {
+            refuse(options[o].first, "needs a value that is not empty");
+        } else {
+            *options[o].second = value;
+        }
     }
     if (arg_error.empty() && !parse_u64(seed_text, seed)) {
         arg_error_field = "seed";

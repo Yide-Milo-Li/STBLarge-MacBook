@@ -3,7 +3,8 @@
 
 A run that stops early must still replace the report at --json with one that parses as strict
 JSON, says "failed", names the stage it stopped at, and has a copy under the run's own directory.
-The fault suite also checks the clean control and each injected difference.
+A run given no --json, or no --runs-dir, is checked on the copy it has. The fault suite also
+checks the clean control and each injected difference.
 """
 
 import argparse
@@ -27,6 +28,27 @@ def read_report(path, runs_dir):
     copies = list(Path(runs_dir, run_id).glob("*.json"))
     if len(copies) != 1 or copies[0].read_bytes() != data:
         raise ValueError("expected one byte-identical archived report")
+    return report
+
+
+def read_archived_report(runs_dir):
+    # The one report of the one run under runs_dir: what a run given no --json left.
+    copies = list(Path(runs_dir).glob("*/*.json"))
+    if len(copies) != 1:
+        raise ValueError(f"expected one archived report, found {len(copies)}")
+    data = copies[0].read_bytes()
+    report = json.loads(data.decode("utf-8"), parse_constant=reject_constant)
+    if report.get("run_id") != copies[0].parent.name:
+        raise ValueError("archived report is not in its run's directory")
+    return report, copies[0]
+
+
+def read_latest_report(path):
+    # The report at --json of a run given no --runs-dir.
+    report = json.loads(Path(path).read_bytes().decode("utf-8"), parse_constant=reject_constant)
+    run_id = report.get("run_id")
+    if not isinstance(run_id, str) or not run_id:
+        raise ValueError("missing or invalid run_id")
     return report
 
 
@@ -124,18 +146,28 @@ def check_fault(report, fault, seed, baseline):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--json", required=True, help="the latest-report path the run was given")
-    ap.add_argument("--runs-dir", required=True, help="directory holding one subdirectory per run")
+    ap.add_argument("--json", help="the latest-report path the run was given; without it, the one "
+                    "report under --runs-dir is checked")
+    ap.add_argument("--runs-dir", help="directory holding one subdirectory per run; without it, no "
+                    "copy is expected")
     ap.add_argument("--stage", required=True, help="expected error.stage")
     ap.add_argument("--field", help="expected error.field")
     ap.add_argument("--part", help="expected part of a full run")
     ap.add_argument("--forbid", action="append", default=[], help="text that must not appear in the report")
     args = ap.parse_args()
+    if args.json is None and args.runs_dir is None:
+        ap.error("give --json, --runs-dir or both")
 
+    path = args.json
     try:
-        report = read_report(args.json, args.runs_dir)
+        if args.json is None:
+            report, path = read_archived_report(args.runs_dir)
+        elif args.runs_dir is None:
+            report = read_latest_report(args.json)
+        else:
+            report = read_report(args.json, args.runs_dir)
     except (OSError, ValueError) as e:
-        sys.exit(f"FAIL: {args.json}: {e}")
+        sys.exit(f"FAIL: {path or args.runs_dir}: {e}")
 
     problems = []
     if args.part is not None and (
@@ -153,11 +185,11 @@ def main():
     if not error.get("message"):
         problems.append("error.message is empty")
     for needle in args.forbid:
-        if needle and needle in Path(args.json).read_text(encoding="utf-8"):
+        if needle and needle in Path(path).read_text(encoding="utf-8"):
             problems.append(f"report contains the local path {needle!r}")
 
     if problems:
-        sys.exit("FAIL: " + args.json + ": " + "; ".join(problems))
+        sys.exit("FAIL: " + str(path) + ": " + "; ".join(problems))
 
 
 if __name__ == "__main__":

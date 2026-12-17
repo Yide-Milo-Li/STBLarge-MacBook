@@ -101,7 +101,7 @@ report_scan := $(BUILD_DIR)/phase2-stage-scan.json
 report_bench = $(BUILD_DIR)/phase2-bench-run$(RUN).json
 DROP_REPORTS := drop-synthetic-report drop-routed-report drop-sublayer-report drop-real-report drop-scan-report drop-bench-report
 
-.PHONY: all test-host test-sanitize test-metal test-routed test-sublayer test-real test-real-smoke test-real-negative test-real-faults stage-scan bench clean force_rebuild $(DROP_REPORTS) drop-smoke-reports
+.PHONY: all test-host test-sanitize test-metal test-routed test-sublayer test-real test-real-smoke test-real-negative test-real-faults stage-scan bench clean force_rebuild $(DROP_REPORTS) drop-smoke-reports drop-negative-reports
 
 all: $(BUILD_DIR)/test_host $(BUILD_DIR)/test_metal $(BUILD_DIR)/test_routed $(BUILD_DIR)/test_sublayer $(BUILD_DIR)/test_real $(BUILD_DIR)/stage_scan $(BUILD_DIR)/phase2_bench
 
@@ -297,72 +297,119 @@ bench: drop-bench-report $(BUILD_DIR)/phase2_bench $(COMPUTE_KERNELS) | $(BUILD_
 
 # Runs that must fail, and must say so in a report that parses. None of them needs a valid
 # checkpoint, so no CKPT is needed: the checkpoint paths they pass do not exist, and one case
-# checks that opening them is the failure reported. Each case starts from a planted "passed"
-# report to show that a failed run replaces it.
+# checks that opening them is the failure reported. A case with a --json report plants a "passed"
+# report there right before it runs, to show that a failed run replaces it, and removes it again
+# when the run left it in place: a case that stops the target leaves no "passed" behind, and the
+# cases after it have planted nothing.
 NEG_DIR := $(BUILD_DIR)/negative
-NEG_RUN = "$(BUILD_DIR)/test_real" --ckpt "$(NEG_DIR)/no-ckpt" --f11 "$(NEG_DIR)/no-ckpt.f11" \
-	--f11res "$(NEG_DIR)/no-ckpt.f11res" --runs-dir "$(NEG_DIR)/runs"
+NEG_BIN = "$(BUILD_DIR)/test_real" --ckpt "$(NEG_DIR)/no-ckpt" --f11 "$(NEG_DIR)/no-ckpt.f11" \
+	--f11res "$(NEG_DIR)/no-ckpt.f11res"
+NEG_RUN = $(NEG_BIN) --runs-dir "$(NEG_DIR)/runs"
 NEG_CHECK = python3 "$(TEST_DIR)/check_failure_report.py" --forbid "$(NEG_DIR)"
 NEG_PLANTED := '{"status": "passed", "passed": true}'
+# Plants the report of case $(1) at $(NEG_DIR)/$(1).json.
+NEG_PLANT = { printf '%s\n' $(NEG_PLANTED) > "$(NEG_DIR)/$(1).json" && \
+	[ "$$(cat "$(NEG_DIR)/$(1).json")" = $(NEG_PLANTED) ]; } || { echo "negative: could not plant $(1).json" >&2; exit 1; }
 # Goes right after a run: its exit status must be exactly $(1), which is 2 for a request the
 # program refuses and 1 for a run that fails. Any other status, such as a crash after the failure
 # report was written, fails the target.
-NEG_EXIT_IS = st=$$?; [ "$$st" -eq $(1) ] || { echo "negative: exit status $$st, expected $(1)" >&2; exit 1; }
+NEG_STATUS_IS = st=$$?; [ "$$st" -eq $(1) ] || { echo "negative: exit status $$st, expected $(1)" >&2; exit 1; }
+# NEG_STATUS_IS for case $(1), after removing the report planted for it if the run left it.
+NEG_EXIT_IS = st=$$?; { [ "$$(cat "$(NEG_DIR)/$(1).json" 2>/dev/null)" != $(NEG_PLANTED) ] || \
+	rm -f "$(NEG_DIR)/$(1).json"; }; (exit $$st); $(call NEG_STATUS_IS,$(2))
 
-test-real-negative: $(BUILD_DIR)/test_real $(COMPUTE_KERNELS) $(PHASE0_KERNELS)
-	@rm -rf "$(NEG_DIR)" && mkdir -p "$(NEG_DIR)"
-	@: > "$(NEG_DIR)/empty.metal"
-	@for c in missing-kernels empty-phase0 no-phase0 no-checkpoint bad-mode bad-part full-no-checkpoint \
-		bad-option bad-seed no-mode-value bad-fault fault-outside-suite; do \
-		printf '%s\n' $(NEG_PLANTED) > "$(NEG_DIR)/$$c.json" && \
-		[ "$$(cat "$(NEG_DIR)/$$c.json")" = $(NEG_PLANTED) ] || \
-		{ echo "negative: could not plant $$c.json" >&2; exit 1; }; done
+# Goes before the program is built: a target that stops before its cases run (a build error, a
+# missing kernel file) leaves no report of an earlier run.
+drop-negative-reports:
+	@rm -rf "$(NEG_DIR)"
+
+test-real-negative: drop-negative-reports $(BUILD_DIR)/test_real $(COMPUTE_KERNELS) $(PHASE0_KERNELS)
+	@mkdir -p "$(NEG_DIR)" && : > "$(NEG_DIR)/empty.metal"
 	@echo "negative: missing kernel file"
-	@$(NEG_RUN) --kernels "$(NEG_DIR)/missing.metal" --phase0-kernels "$(PHASE0_KERNELS)" \
-		--json "$(NEG_DIR)/missing-kernels.json" 2>/dev/null; $(call NEG_EXIT_IS,1)
+	@$(call NEG_PLANT,missing-kernels); $(NEG_RUN) --kernels "$(NEG_DIR)/missing.metal" --phase0-kernels "$(PHASE0_KERNELS)" \
+		--json "$(NEG_DIR)/missing-kernels.json" 2>/dev/null; $(call NEG_EXIT_IS,missing-kernels,1)
 	@$(NEG_CHECK) --json "$(NEG_DIR)/missing-kernels.json" --runs-dir "$(NEG_DIR)/runs" \
 		--stage dispatcher_create --field kernels_path
 	@echo "negative: empty Phase 0 kernel file"
-	@$(NEG_RUN) --kernels "$(COMPUTE_KERNELS)" --phase0-kernels "$(NEG_DIR)/empty.metal" \
-		--json "$(NEG_DIR)/empty-phase0.json" 2>/dev/null; $(call NEG_EXIT_IS,1)
+	@$(call NEG_PLANT,empty-phase0); $(NEG_RUN) --kernels "$(COMPUTE_KERNELS)" --phase0-kernels "$(NEG_DIR)/empty.metal" \
+		--json "$(NEG_DIR)/empty-phase0.json" 2>/dev/null; $(call NEG_EXIT_IS,empty-phase0,1)
 	@$(NEG_CHECK) --json "$(NEG_DIR)/empty-phase0.json" --runs-dir "$(NEG_DIR)/runs" \
 		--stage dispatcher_create --field phase0_kernels_path
+	@echo "negative: missing Phase 0 kernel file"
+	@$(call NEG_PLANT,missing-phase0); $(NEG_RUN) --kernels "$(COMPUTE_KERNELS)" --phase0-kernels "$(NEG_DIR)/missing.metal" \
+		--json "$(NEG_DIR)/missing-phase0.json" 2>/dev/null; $(call NEG_EXIT_IS,missing-phase0,1)
+	@$(NEG_CHECK) --json "$(NEG_DIR)/missing-phase0.json" --runs-dir "$(NEG_DIR)/runs" \
+		--stage dispatcher_create --field phase0_kernels_path
 	@echo "negative: no Phase 0 kernels"
-	@$(NEG_RUN) --kernels "$(COMPUTE_KERNELS)" --phase0-kernels "" \
-		--json "$(NEG_DIR)/no-phase0.json" 2>/dev/null; $(call NEG_EXIT_IS,1)
+	@$(call NEG_PLANT,no-phase0); $(NEG_RUN) --kernels "$(COMPUTE_KERNELS)" --phase0-kernels "" \
+		--json "$(NEG_DIR)/no-phase0.json" 2>/dev/null; $(call NEG_EXIT_IS,no-phase0,2)
 	@$(NEG_CHECK) --json "$(NEG_DIR)/no-phase0.json" --runs-dir "$(NEG_DIR)/runs" \
-		--stage phase0_controls --field phase0_kernels_path
+		--stage usage --field phase0-kernels
 	@echo "negative: checkpoint cannot be opened"
-	@$(NEG_RUN) --kernels "$(COMPUTE_KERNELS)" --phase0-kernels "$(PHASE0_KERNELS)" \
-		--json "$(NEG_DIR)/no-checkpoint.json" 2>/dev/null; $(call NEG_EXIT_IS,1)
+	@$(call NEG_PLANT,no-checkpoint); $(NEG_RUN) --kernels "$(COMPUTE_KERNELS)" --phase0-kernels "$(PHASE0_KERNELS)" \
+		--json "$(NEG_DIR)/no-checkpoint.json" 2>/dev/null; $(call NEG_EXIT_IS,no-checkpoint,1)
 	@$(NEG_CHECK) --json "$(NEG_DIR)/no-checkpoint.json" --runs-dir "$(NEG_DIR)/runs" \
 		--stage weight_store_open
 	@echo "negative: unknown mode"
-	@$(NEG_RUN) --kernels "$(COMPUTE_KERNELS)" --phase0-kernels "$(PHASE0_KERNELS)" --mode no-such-mode \
-		--json "$(NEG_DIR)/bad-mode.json" 2>/dev/null; $(call NEG_EXIT_IS,2)
+	@$(call NEG_PLANT,bad-mode); $(NEG_RUN) --kernels "$(COMPUTE_KERNELS)" --phase0-kernels "$(PHASE0_KERNELS)" --mode no-such-mode \
+		--json "$(NEG_DIR)/bad-mode.json" 2>/dev/null; $(call NEG_EXIT_IS,bad-mode,2)
 	@$(NEG_CHECK) --json "$(NEG_DIR)/bad-mode.json" --runs-dir "$(NEG_DIR)/runs" \
 		--stage mode --field mode
 	@echo "negative: unknown part of a full run"
-	@$(NEG_RUN) --mode full --part no-such-part --json "$(NEG_DIR)/bad-part.json" 2>/dev/null; $(call NEG_EXIT_IS,2)
+	@$(call NEG_PLANT,bad-part); $(NEG_RUN) --mode full --part no-such-part --json "$(NEG_DIR)/bad-part.json" 2>/dev/null; \
+		$(call NEG_EXIT_IS,bad-part,2)
 	@$(NEG_CHECK) --json "$(NEG_DIR)/bad-part.json" --runs-dir "$(NEG_DIR)/runs" --stage part --field part --part no-such-part
 	@echo "negative: full run without checkpoint"
-	@$(NEG_RUN) --mode full --part projections --json "$(NEG_DIR)/full-no-checkpoint.json" 2>/dev/null; $(call NEG_EXIT_IS,1)
+	@$(call NEG_PLANT,full-no-checkpoint); $(NEG_RUN) --mode full --part projections \
+		--json "$(NEG_DIR)/full-no-checkpoint.json" 2>/dev/null; $(call NEG_EXIT_IS,full-no-checkpoint,1)
 	@$(NEG_CHECK) --json "$(NEG_DIR)/full-no-checkpoint.json" --runs-dir "$(NEG_DIR)/runs" --stage weight_store_open --part projections
 	@echo "negative: unknown option"
-	@$(NEG_RUN) --json "$(NEG_DIR)/bad-option.json" --bogus x 2>/dev/null; $(call NEG_EXIT_IS,2)
+	@$(call NEG_PLANT,bad-option); $(NEG_RUN) --json "$(NEG_DIR)/bad-option.json" --bogus x 2>/dev/null; \
+		$(call NEG_EXIT_IS,bad-option,2)
 	@$(NEG_CHECK) --json "$(NEG_DIR)/bad-option.json" --runs-dir "$(NEG_DIR)/runs" --stage usage --field arguments
 	@echo "negative: seed that is not a number"
-	@$(NEG_RUN) --seed abc --json "$(NEG_DIR)/bad-seed.json" 2>/dev/null; $(call NEG_EXIT_IS,2)
+	@$(call NEG_PLANT,bad-seed); $(NEG_RUN) --seed abc --json "$(NEG_DIR)/bad-seed.json" 2>/dev/null; \
+		$(call NEG_EXIT_IS,bad-seed,2)
 	@$(NEG_CHECK) --json "$(NEG_DIR)/bad-seed.json" --runs-dir "$(NEG_DIR)/runs" --stage usage --field seed
 	@echo "negative: option without its value"
-	@$(NEG_RUN) --json "$(NEG_DIR)/no-mode-value.json" --mode 2>/dev/null; $(call NEG_EXIT_IS,2)
+	@$(call NEG_PLANT,no-mode-value); $(NEG_RUN) --json "$(NEG_DIR)/no-mode-value.json" --mode 2>/dev/null; \
+		$(call NEG_EXIT_IS,no-mode-value,2)
 	@$(NEG_CHECK) --json "$(NEG_DIR)/no-mode-value.json" --runs-dir "$(NEG_DIR)/runs" --stage usage --field mode
+	@echo "negative: option given twice, the first time with a value that is refused"
+	@$(call NEG_PLANT,repeated-seed); $(NEG_RUN) --seed -1 --seed 1 --json "$(NEG_DIR)/repeated-seed.json" 2>/dev/null; \
+		$(call NEG_EXIT_IS,repeated-seed,2)
+	@$(NEG_CHECK) --json "$(NEG_DIR)/repeated-seed.json" --runs-dir "$(NEG_DIR)/runs" --stage usage --field seed
+	@$(call NEG_PLANT,repeated-mode); $(NEG_RUN) --mode invalid --mode sample --json "$(NEG_DIR)/repeated-mode.json" 2>/dev/null; \
+		$(call NEG_EXIT_IS,repeated-mode,2)
+	@$(NEG_CHECK) --json "$(NEG_DIR)/repeated-mode.json" --runs-dir "$(NEG_DIR)/runs" --stage usage --field mode
+	@echo "negative: option followed by another option instead of its value"
+	@$(call NEG_PLANT,value-is-option); $(NEG_RUN) --seed --json "$(NEG_DIR)/value-is-option.json" 2>/dev/null; \
+		$(call NEG_EXIT_IS,value-is-option,2)
+	@$(NEG_CHECK) --json "$(NEG_DIR)/value-is-option.json" --runs-dir "$(NEG_DIR)/runs" --stage usage --field seed
+	@# Run in a directory of its own: a --json that took the next option as its value would write a
+	@# report named after that option into the working directory.
+	@d="$(NEG_DIR)/json-takes-option" && bin="$$(cd "$(BUILD_DIR)" && pwd)/test_real" && mkdir -p "$$d" || exit 1; \
+		(cd "$$d" && exec "$$bin" --ckpt no-ckpt --f11 no-ckpt.f11 --f11res no-ckpt.f11res --json --runs-dir runs) 2>/dev/null; \
+		st=$$?; [ ! -e "$$d/--runs-dir" ] || { echo "negative: --json took --runs-dir as its file name" >&2; exit 1; }; \
+		(exit $$st); $(call NEG_STATUS_IS,2)
+	@$(NEG_CHECK) --runs-dir "$(NEG_DIR)/json-takes-option/runs" --stage usage --field json
+	@echo "negative: empty values"
+	@$(NEG_BIN) --runs-dir "$(NEG_DIR)/empty-json-runs" --json '' 2>/dev/null; $(call NEG_STATUS_IS,2)
+	@$(NEG_CHECK) --runs-dir "$(NEG_DIR)/empty-json-runs" --stage usage --field json
+	@$(call NEG_PLANT,empty-runs-dir); $(NEG_BIN) --runs-dir '' --json "$(NEG_DIR)/empty-runs-dir.json" 2>/dev/null; \
+		$(call NEG_EXIT_IS,empty-runs-dir,2)
+	@$(NEG_CHECK) --json "$(NEG_DIR)/empty-runs-dir.json" --stage usage --field runs-dir
+	@$(call NEG_PLANT,empty-kernels); $(NEG_RUN) --kernels '' --json "$(NEG_DIR)/empty-kernels.json" 2>/dev/null; \
+		$(call NEG_EXIT_IS,empty-kernels,2)
+	@$(NEG_CHECK) --json "$(NEG_DIR)/empty-kernels.json" --runs-dir "$(NEG_DIR)/runs" --stage usage --field kernels
 	@echo "negative: unknown fault or fault outside the suite"
-	@$(NEG_RUN) --mode faults --fault bogus --json "$(NEG_DIR)/bad-fault.json" 2>/dev/null; $(call NEG_EXIT_IS,2)
+	@$(call NEG_PLANT,bad-fault); $(NEG_RUN) --mode faults --fault bogus --json "$(NEG_DIR)/bad-fault.json" 2>/dev/null; \
+		$(call NEG_EXIT_IS,bad-fault,2)
 	@$(NEG_CHECK) --json "$(NEG_DIR)/bad-fault.json" --runs-dir "$(NEG_DIR)/runs" --stage usage --field fault
-	@$(NEG_RUN) --mode full --fault output-bit --json "$(NEG_DIR)/fault-outside-suite.json" 2>/dev/null; $(call NEG_EXIT_IS,2)
+	@$(call NEG_PLANT,fault-outside-suite); $(NEG_RUN) --mode full --fault output-bit --json "$(NEG_DIR)/fault-outside-suite.json" \
+		2>/dev/null; $(call NEG_EXIT_IS,fault-outside-suite,2)
 	@$(NEG_CHECK) --json "$(NEG_DIR)/fault-outside-suite.json" --runs-dir "$(NEG_DIR)/runs" --stage usage --field fault --part all
-	@echo "test-real-negative: PASS (12 failing runs, each with the expected exit status and a parseable failed report)"
+	@echo "test-real-negative: PASS (20 failing runs, each with the expected exit status and a parseable failed report)"
 
 clean:
 	rm -rf "$(BUILD_DIR)"
