@@ -736,7 +736,7 @@ void test_demand_before_prefetch() {
     // The only reader is inside the first prefetch. A demand read queued now goes before the other two.
     ExpertKey k[1] = {{0, 0, 6}};
     RouteLease l;
-    CHECK(r.cache->acquire(k, 1, l, error));
+    CHECK(r.cache->acquire(k, 1, l, error) && !l.slots()[0].ready);
     CHECK(r.cache->wait(l, 20, error) == WaitResult::kTimedOut && error.find("layer 0 expert 6") != std::string::npos &&
           error.find("still loading") != std::string::npos);
     r.store.open_gate(p1);
@@ -746,7 +746,7 @@ void test_demand_before_prefetch() {
     r.cache->release(l);
     // The guesses are ready and held; the layer's route takes one as a prefetch hit.
     for (uint32_t e : {1u, 2u, 3u}) CHECK(r.cache->slot(r.find(1, e)).state == SlotState::kReady && r.cache->slot(r.find(1, e)).holds == 1);
-    CHECK(r.lease(1, {2}, l, error) && l.slots()[0].cached && l.slots()[0].prefetched);
+    CHECK(r.lease(1, {2}, l, error) && l.slots()[0].cached && l.slots()[0].prefetched && l.slots()[0].ready);
     st = r.cache->stats();
     CHECK(st.prefetch_hits == 1 && st.wasted_prefetches == 2 && st.hits == 0 && st.demand_misses == 1 && st.cancelled_reads == 0);
     for (uint32_t e : {1u, 2u, 3u}) CHECK(r.cache->slot(r.find(1, e)).holds == 0);
@@ -768,6 +768,8 @@ void test_prefetch_cancel() {
     RouteLease l;
     CHECK(r.cache->acquire(k, 2, l, error));
     CHECK(l.slots()[0].cached && l.slots()[0].prefetched && !l.slots()[1].cached);
+    // Neither is ready: the guess's read waits behind expert 1's, the miss has just been queued.
+    CHECK(!l.slots()[0].ready && !l.slots()[1].ready);
     CHECK(r.find(1, 2) == kNoSlot && r.cache->free_slots() == 5);  // one freed, one taken by expert 6
     const uint32_t s1 = r.find(1, 1);
     CHECK(s1 != kNoSlot && r.cache->slot(s1).state == SlotState::kReading && r.cache->slot(s1).holds == 0);

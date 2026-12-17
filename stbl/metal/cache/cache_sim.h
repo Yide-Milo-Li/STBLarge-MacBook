@@ -152,6 +152,14 @@ struct SimResult {
 bool simulate(const RouteTrace &trace, const SimConfig &config, SimResult &out, std::string &error,
               std::vector<uint32_t> *eviction_log = nullptr);
 
+// The guess a prefetch mode makes for layer + 1 while `layer` of `record` runs, in the order it is
+// read: what simulate() reads at its step 5, for a replay that issues the same hints. `n` is the
+// lookahead mode's count. Empty for kNone, for the last layer, for kPrevious at the trace's first
+// record and for a record past the last one.
+std::vector<uint32_t> prefetch_guess(const RouteTrace &trace, PrefetchMode mode, uint32_t n, uint64_t record, uint32_t layer);
+// The most guesses one such round holds: 0, top_k, or n for the lookahead mode.
+uint32_t prefetch_round(PrefetchMode mode, uint32_t n, uint32_t top_k);
+
 const char *policy_name(Policy p);
 const char *prefetch_name(PrefetchMode m);
 bool parse_policy(const std::string &s, Policy &p);

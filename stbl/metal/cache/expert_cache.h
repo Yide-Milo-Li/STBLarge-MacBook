@@ -133,6 +133,7 @@ struct LeasedSlot {
     uint64_t buffer_offset = 0;  // of the slot in the cache buffer
     bool cached = false;         // the key held a slot before the lookup
     bool prefetched = false;     // ... through the pending prefetch
+    bool ready = false;          // the slot was ready when acquire returned: wait() has nothing to wait for on it
 };
 
 namespace detail {
