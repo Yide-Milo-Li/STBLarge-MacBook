@@ -1,0 +1,269 @@
+{
+  "schema_version": 3,
+  "suite": "test-real-faults",
+  "repo_revision": "b3bae4dbebea5be8b9edd2cde23a3dd2cc0f6fea",
+  "passed": true,
+  "runs": [
+    {"case": "none", "exit_code": 0, "sha256": "aa95b87ef4e290c740a87805a3ad71807571a9f716d6a2ad592b41fd05773d3b", "report": {
+  "schema_version": 3,
+  "kind": "real_checkpoint_faults",
+  "run_id": "20261217T051810Z-29077",
+  "started_utc": "2026-12-17T05:18:10Z",
+  "finished_utc": "2026-12-17T05:18:11Z",
+  "status": "passed",
+  "passed": true,
+  "mode": "faults",
+  "seed": 1,
+  "repo_revision": "b3bae4dbebea5be8b9edd2cde23a3dd2cc0f6fea",
+  "error": null,
+  "report_write": {"json": true, "runs_copy": true},
+  "expected_revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+  "expert_tag": "c9d2c9b50764e3779cc9f33a2477a711e23ab329",
+  "resident_tag": "c9d2c9b50764e3779cc9f33a2477a711e23ab329",
+  "kernel_sha256": "eef3a22e7a4c9853c7e58dd68903f1ba3729a41a4c49de5c99744e0eb0503d90",
+  "phase0_kernel_sha256": "96cf0bc7dcf60950b39a9fb287f348d6ec4eaacdb86a7a301fed78205f0c6e80",
+  "device": {
+    "name": "Apple M5 Pro",
+    "thread_execution_width": 32,
+    "max_total_threads_per_threadgroup": 1024,
+    "max_threadgroup_memory_bytes": 32768,
+    "max_buffer_length_bytes": 30150672384,
+    "has_unified_memory": true
+  },
+  "compiler_settings": {
+    "language_version": "MTLLanguageVersion3_2",
+    "math_mode": "MTLMathModeSafe",
+    "math_floating_point_functions": "MTLMathFloatingPointFunctionsPrecise",
+    "fast_math_enabled": false
+  },
+  "fault": "none", "group": "main", "layer": 0,
+  "slot": {"expert": 0, "dispatches": 6, "failure_count": 0, "f32_diffs": 0, "bf16_diffs": 0, "nonfinite": 0, "projection": null, "comparison": null, "first_difference": null},
+  "expert_ids": [29, 30, 226, 132, 245, 85, 10, 41],
+  "sublayers": [{"partner_rank": 0, "dispatches": 23, "first_difference": null, "output_equal": true}]
+}
+    },
+    {"case": "output-bit", "exit_code": 1, "sha256": "de2351e4d6f608948a7b8a256e4626bd39ca81c6b87437289efb9fe9d7359f35", "report": {
+  "schema_version": 3,
+  "kind": "real_checkpoint_faults",
+  "run_id": "20261217T051811Z-29088",
+  "started_utc": "2026-12-17T05:18:11Z",
+  "finished_utc": "2026-12-17T05:18:11Z",
+  "status": "failed",
+  "passed": false,
+  "mode": "faults",
+  "seed": 1,
+  "repo_revision": "b3bae4dbebea5be8b9edd2cde23a3dd2cc0f6fea",
+  "error": {"stage":"comparison","field":"candidate","message":"candidate differs from BF16"},
+  "report_write": {"json": true, "runs_copy": true},
+  "expected_revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+  "expert_tag": "c9d2c9b50764e3779cc9f33a2477a711e23ab329",
+  "resident_tag": "c9d2c9b50764e3779cc9f33a2477a711e23ab329",
+  "kernel_sha256": "eef3a22e7a4c9853c7e58dd68903f1ba3729a41a4c49de5c99744e0eb0503d90",
+  "phase0_kernel_sha256": "96cf0bc7dcf60950b39a9fb287f348d6ec4eaacdb86a7a301fed78205f0c6e80",
+  "device": {
+    "name": "Apple M5 Pro",
+    "thread_execution_width": 32,
+    "max_total_threads_per_threadgroup": 1024,
+    "max_threadgroup_memory_bytes": 32768,
+    "max_buffer_length_bytes": 30150672384,
+    "has_unified_memory": true
+  },
+  "compiler_settings": {
+    "language_version": "MTLLanguageVersion3_2",
+    "math_mode": "MTLMathModeSafe",
+    "math_floating_point_functions": "MTLMathFloatingPointFunctionsPrecise",
+    "fast_math_enabled": false
+  },
+  "fault": "output-bit", "group": "main", "layer": 0,
+  "slot": {"expert": 0, "dispatches": 6, "failure_count": 1, "f32_diffs": 1, "bf16_diffs": 0, "nonfinite": 0, "projection": 0, "comparison": "candidate", "first_difference": {"stage": "output_f32", "rank": null, "expert": null, "element": 7, "expected_bits": "0xbf341362", "actual_bits": "0xbf341363", "text": "projection output bits differ"}},
+  "expert_ids": [29, 30, 226, 132, 245, 85, 10, 41],
+  "sublayers": [{"partner_rank": 0, "dispatches": 23, "first_difference": {"stage": "out", "rank": null, "expert": null, "element": 7, "expected_bits": "0x0000bdfa", "actual_bits": "0x0000bdfb", "text": "out element 7: expected 0xbdfa, actual 0xbdfb"}, "output_equal": false}]
+}
+    },
+    {"case": "swapped-offset", "exit_code": 1, "sha256": "b04bf384f0a126b99dac6b6c99176fe8111ea569f90cd44e6cb90ce454db486f", "report": {
+  "schema_version": 3,
+  "kind": "real_checkpoint_faults",
+  "run_id": "20261217T051811Z-29090",
+  "started_utc": "2026-12-17T05:18:11Z",
+  "finished_utc": "2026-12-17T05:18:12Z",
+  "status": "failed",
+  "passed": false,
+  "mode": "faults",
+  "seed": 1,
+  "repo_revision": "b3bae4dbebea5be8b9edd2cde23a3dd2cc0f6fea",
+  "error": {"stage":"comparison","field":"candidate","message":"candidate differs from BF16"},
+  "report_write": {"json": true, "runs_copy": true},
+  "expected_revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+  "expert_tag": "c9d2c9b50764e3779cc9f33a2477a711e23ab329",
+  "resident_tag": "c9d2c9b50764e3779cc9f33a2477a711e23ab329",
+  "kernel_sha256": "eef3a22e7a4c9853c7e58dd68903f1ba3729a41a4c49de5c99744e0eb0503d90",
+  "phase0_kernel_sha256": "96cf0bc7dcf60950b39a9fb287f348d6ec4eaacdb86a7a301fed78205f0c6e80",
+  "device": {
+    "name": "Apple M5 Pro",
+    "thread_execution_width": 32,
+    "max_total_threads_per_threadgroup": 1024,
+    "max_threadgroup_memory_bytes": 32768,
+    "max_buffer_length_bytes": 30150672384,
+    "has_unified_memory": true
+  },
+  "compiler_settings": {
+    "language_version": "MTLLanguageVersion3_2",
+    "math_mode": "MTLMathModeSafe",
+    "math_floating_point_functions": "MTLMathFloatingPointFunctionsPrecise",
+    "fast_math_enabled": false
+  },
+  "fault": "swapped-offset", "group": "main", "layer": 0,
+  "expert_ids": [29, 30, 226, 132, 245, 85, 10, 41],
+  "sublayers": [{"partner_rank": 1, "dispatches": 23, "first_difference": {"stage": "routed_gate_up_f32", "rank": 0, "expert": 29, "element": 0, "expected_bits": "0x3eefe3ae", "actual_bits": "0x3f9012e3", "text": "routed_gate_up_f32 rank 0 element 0: expected 0x3eefe3ae, actual 0x3f9012e3"}, "output_equal": false}]
+}
+    },
+    {"case": "swapped-offset-unbound", "exit_code": 1, "sha256": "22f75752d7d94c09644bc64c1d22de2981361a8646d4ce2d4ecbe616ab86906d", "report": {
+  "schema_version": 3,
+  "kind": "real_checkpoint_faults",
+  "run_id": "20261217T051812Z-29092",
+  "started_utc": "2026-12-17T05:18:12Z",
+  "finished_utc": "2026-12-17T05:18:12Z",
+  "status": "failed",
+  "passed": false,
+  "mode": "faults",
+  "seed": 1,
+  "repo_revision": "b3bae4dbebea5be8b9edd2cde23a3dd2cc0f6fea",
+  "error": {"stage":"dispatch","field":"f11_binding","message":"candidate refused"},
+  "report_write": {"json": true, "runs_copy": true},
+  "expected_revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+  "expert_tag": "c9d2c9b50764e3779cc9f33a2477a711e23ab329",
+  "resident_tag": "c9d2c9b50764e3779cc9f33a2477a711e23ab329",
+  "kernel_sha256": "eef3a22e7a4c9853c7e58dd68903f1ba3729a41a4c49de5c99744e0eb0503d90",
+  "phase0_kernel_sha256": "96cf0bc7dcf60950b39a9fb287f348d6ec4eaacdb86a7a301fed78205f0c6e80",
+  "device": {
+    "name": "Apple M5 Pro",
+    "thread_execution_width": 32,
+    "max_total_threads_per_threadgroup": 1024,
+    "max_threadgroup_memory_bytes": 32768,
+    "max_buffer_length_bytes": 30150672384,
+    "has_unified_memory": true
+  },
+  "compiler_settings": {
+    "language_version": "MTLLanguageVersion3_2",
+    "math_mode": "MTLMathModeSafe",
+    "math_floating_point_functions": "MTLMathFloatingPointFunctionsPrecise",
+    "fast_math_enabled": false
+  },
+  "fault": "swapped-offset-unbound", "group": "main", "layer": 0,
+  "expert_ids": [29, 30, 226, 132, 245, 85, 10, 41],
+  "sublayers": [{"partner_rank": 1, "dispatches": 0, "first_difference": null, "output_untouched": true}]
+}
+    },
+    {"case": "altered-exception", "exit_code": 1, "sha256": "eae52328e33ee9da93677e6a3f0666b646c4b3022b15947d3f35f66819df0fb0", "report": {
+  "schema_version": 3,
+  "kind": "real_checkpoint_faults",
+  "run_id": "20261217T051812Z-29093",
+  "started_utc": "2026-12-17T05:18:12Z",
+  "finished_utc": "2026-12-17T05:18:12Z",
+  "status": "failed",
+  "passed": false,
+  "mode": "faults",
+  "seed": 1,
+  "repo_revision": "b3bae4dbebea5be8b9edd2cde23a3dd2cc0f6fea",
+  "error": {"stage":"comparison","field":"candidate","message":"candidate differs from BF16"},
+  "report_write": {"json": true, "runs_copy": true},
+  "expected_revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+  "expert_tag": "c9d2c9b50764e3779cc9f33a2477a711e23ab329",
+  "resident_tag": "c9d2c9b50764e3779cc9f33a2477a711e23ab329",
+  "kernel_sha256": "eef3a22e7a4c9853c7e58dd68903f1ba3729a41a4c49de5c99744e0eb0503d90",
+  "phase0_kernel_sha256": "96cf0bc7dcf60950b39a9fb287f348d6ec4eaacdb86a7a301fed78205f0c6e80",
+  "device": {
+    "name": "Apple M5 Pro",
+    "thread_execution_width": 32,
+    "max_total_threads_per_threadgroup": 1024,
+    "max_threadgroup_memory_bytes": 32768,
+    "max_buffer_length_bytes": 30150672384,
+    "has_unified_memory": true
+  },
+  "compiler_settings": {
+    "language_version": "MTLLanguageVersion3_2",
+    "math_mode": "MTLMathModeSafe",
+    "math_floating_point_functions": "MTLMathFloatingPointFunctionsPrecise",
+    "fast_math_enabled": false
+  },
+  "fault": "altered-exception", "group": "main", "layer": 0,
+  "slot": {"expert": 0, "dispatches": 6, "failure_count": 2, "f32_diffs": 1, "bf16_diffs": 1, "nonfinite": 0, "projection": 0, "comparison": "candidate", "first_difference": {"stage": "output_f32", "rank": null, "expert": null, "element": 1, "expected_bits": "0x3f3eb54d", "actual_bits": "0x77e5b400", "text": "projection output bits differ"}, "exception": {"row": 1, "index": 71, "before": 116, "after": 244}}
+}
+    },
+    {"case": "rank-permutation", "exit_code": 1, "sha256": "69539aa9ed78ab20f53c3907e64a8e2c5b397d1ef9f57f4dad44341fb493cce4", "report": {
+  "schema_version": 3,
+  "kind": "real_checkpoint_faults",
+  "run_id": "20261217T051812Z-29094",
+  "started_utc": "2026-12-17T05:18:12Z",
+  "finished_utc": "2026-12-17T05:18:13Z",
+  "status": "failed",
+  "passed": false,
+  "mode": "faults",
+  "seed": 1,
+  "repo_revision": "b3bae4dbebea5be8b9edd2cde23a3dd2cc0f6fea",
+  "error": {"stage":"comparison","field":"candidate","message":"candidate differs from BF16"},
+  "report_write": {"json": true, "runs_copy": true},
+  "expected_revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+  "expert_tag": "c9d2c9b50764e3779cc9f33a2477a711e23ab329",
+  "resident_tag": "c9d2c9b50764e3779cc9f33a2477a711e23ab329",
+  "kernel_sha256": "eef3a22e7a4c9853c7e58dd68903f1ba3729a41a4c49de5c99744e0eb0503d90",
+  "phase0_kernel_sha256": "96cf0bc7dcf60950b39a9fb287f348d6ec4eaacdb86a7a301fed78205f0c6e80",
+  "device": {
+    "name": "Apple M5 Pro",
+    "thread_execution_width": 32,
+    "max_total_threads_per_threadgroup": 1024,
+    "max_threadgroup_memory_bytes": 32768,
+    "max_buffer_length_bytes": 30150672384,
+    "has_unified_memory": true
+  },
+  "compiler_settings": {
+    "language_version": "MTLLanguageVersion3_2",
+    "math_mode": "MTLMathModeSafe",
+    "math_floating_point_functions": "MTLMathFloatingPointFunctionsPrecise",
+    "fast_math_enabled": false
+  },
+  "fault": "rank-permutation", "group": "main", "layer": 0,
+  "expert_ids": [29, 30, 226, 132, 245, 85, 10, 41],
+  "sublayers": [{"partner_rank": 1, "dispatches": 23, "first_difference": {"stage": "routed_gate_up_f32", "rank": 0, "expert": 29, "element": 0, "expected_bits": "0x3eefe3ae", "actual_bits": "0x3f9012e3", "text": "routed_gate_up_f32 rank 0 element 0: expected 0x3eefe3ae, actual 0x3f9012e3"}, "output_equal": true}, {"partner_rank": 4, "dispatches": 23, "first_difference": {"stage": "routed_gate_up_f32", "rank": 0, "expert": 29, "element": 0, "expected_bits": "0x3eefe3ae", "actual_bits": "0x3dd11334", "text": "routed_gate_up_f32 rank 0 element 0: expected 0x3eefe3ae, actual 0x3dd11334"}, "output_equal": true}]
+}
+    },
+    {"case": "none-runs-copy-unwritable", "exit_code": 1, "sha256": "d293f5655ce64de919ce05d53a62904059f06be8eabe892b9946d034465d2428", "report": {
+  "schema_version": 3,
+  "kind": "real_checkpoint_faults",
+  "run_id": "20261217T051813Z-29095",
+  "started_utc": "2026-12-17T05:18:13Z",
+  "finished_utc": "2026-12-17T05:18:13Z",
+  "status": "failed",
+  "passed": false,
+  "mode": "faults",
+  "seed": 1,
+  "repo_revision": "b3bae4dbebea5be8b9edd2cde23a3dd2cc0f6fea",
+  "error": {"stage": "report", "field": "runs_dir", "message": "every comparison passed, but the copy of this report under --runs-dir could not be written"},
+  "report_write": {"json": true, "runs_copy": false},
+  "expected_revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+  "expert_tag": "c9d2c9b50764e3779cc9f33a2477a711e23ab329",
+  "resident_tag": "c9d2c9b50764e3779cc9f33a2477a711e23ab329",
+  "kernel_sha256": "eef3a22e7a4c9853c7e58dd68903f1ba3729a41a4c49de5c99744e0eb0503d90",
+  "phase0_kernel_sha256": "96cf0bc7dcf60950b39a9fb287f348d6ec4eaacdb86a7a301fed78205f0c6e80",
+  "device": {
+    "name": "Apple M5 Pro",
+    "thread_execution_width": 32,
+    "max_total_threads_per_threadgroup": 1024,
+    "max_threadgroup_memory_bytes": 32768,
+    "max_buffer_length_bytes": 30150672384,
+    "has_unified_memory": true
+  },
+  "compiler_settings": {
+    "language_version": "MTLLanguageVersion3_2",
+    "math_mode": "MTLMathModeSafe",
+    "math_floating_point_functions": "MTLMathFloatingPointFunctionsPrecise",
+    "fast_math_enabled": false
+  },
+  "fault": "none", "group": "main", "layer": 0,
+  "slot": {"expert": 0, "dispatches": 6, "failure_count": 0, "f32_diffs": 0, "bf16_diffs": 0, "nonfinite": 0, "projection": null, "comparison": null, "first_difference": null},
+  "expert_ids": [29, 30, 226, 132, 245, 85, 10, 41],
+  "sublayers": [{"partner_rank": 0, "dispatches": 23, "first_difference": null, "output_equal": true}]
+}
+    }
+  ]
+}
