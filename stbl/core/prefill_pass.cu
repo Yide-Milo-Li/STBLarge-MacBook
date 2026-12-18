@@ -103,8 +103,15 @@ int pf_cone_row(const stbl_model *m, const PfState &p, int il, int n, bool split
 // such layer; 0: t - D); each row's top STBL_PF_FAR_K (not set: the model's top k) of those scores, the experts by how many rows pick them,
 // are read into spare slots (free or never used: no cached expert dropped, no pool slot taken) behind every other read, until none is spare.
 // A guess only picks what to read: a missed expert is read when its layer routes to it, a guessed one it does not route to is not computed.
+// STBL_PF_FAR=D1,D2,... (at most 4): each layer guessed at each distance in turn, the later guesses adding what the earlier did not read.
+// STBL_PF_FAR_EVICT=u (u > 0; not set or 0: spare slots only): with no spare slot, a far read takes a cached expert's slot (pf_far_cold).
+// STBL_PF_FAR_BUSY=b (b > 0; not set or 0: always): a layer queues its guesses only while the pass's expert reads so far ran at no more than b
+// of the drive's speed (calib.json's): reads ahead from far only fill the drive's idle time.
 struct PfFar {
-    int d = 0, clamp = 1, k = 0;
+    int d = 0, clamp = 1, k = 0;  // d: the first distance (0: off)
+    std::vector<int> ds;          // the distances
+    std::string list;             // as the lines print them
+    double evict = 0, busy = 0;
 };
 const PfFar &pf_far() {
     static const PfFar f = [] {
@@ -117,10 +124,32 @@ const PfFar &pf_far() {
             if (*end || x < lo || x > 4096) throw std::runtime_error(std::string(k) + "=" + e + ": a whole number from " + std::to_string(lo));
             v = (int)x;
         };
-        num("STBL_PF_FAR", 0, r.d);
-        if (r.d == 1) throw std::runtime_error("STBL_PF_FAR=1: 0 (off) or a distance of 2 or more layers (1 is the next layer's read ahead)");
+        auto real = [](const char *k, double &v) {
+            const char *e = getenv(k);
+            if (!e || !e[0]) return;
+            char *end = nullptr;
+            const double x = strtod(e, &end);
+            if (*end || !(x >= 0) || x > 1e6) throw std::runtime_error(std::string(k) + "=" + e + ": a number from 0");
+            v = x;
+        };
+        if (const char *e = getenv("STBL_PF_FAR"); e && e[0]) {
+            const std::string s = e, bad = std::string("STBL_PF_FAR=") + e +
+                                         ": 0 (off), or distances of 2 or more layers (1 is the next layer's read ahead), at most 4, comma separated";
+            for (size_t a = 0; a <= s.size();) {
+                const size_t b = std::min(s.find(',', a), s.size());
+                char *end = nullptr;
+                const std::string t = s.substr(a, b - a);
+                const long x = strtol(t.c_str(), &end, 10);
+                if (t.empty() || *end || x < 0 || x > 4096 || x == 1 || (x == 0 && s != "0") || r.ds.size() >= 4) throw std::runtime_error(bad);
+                if (x) r.ds.push_back((int)x), r.list += (r.list.empty() ? "" : ",") + std::to_string(x);
+                a = b + 1;
+            }
+            r.d = r.ds.empty() ? 0 : r.ds[0];
+        }
         num("STBL_PF_FAR_CLAMP", 0, r.clamp);
         num("STBL_PF_FAR_K", 1, r.k);
+        real("STBL_PF_FAR_EVICT", r.evict);
+        real("STBL_PF_FAR_BUSY", r.busy);
         r.clamp = r.clamp != 0;
         return r;
     }();
@@ -136,20 +165,23 @@ size_t pf_far_rows(const stbl_model *m, const PfState &p, int N, std::vector<siz
         if (p.cone_out[t] >= 0 && m->L[t].kind == LayerKind::kMoE) at[t] = r, r += (size_t)std::min(N, p.cone_out[t]);
     return r;
 }
-// STBL_PF_FAR: per layer t of a pass of n positions the layer whose FFN input guesses t's experts (-1: none): t has a row in this pass at its
-// output (from pf_cone_row), its scores have a place (far_at), and the guessing layer is a MoE layer before it.
-std::vector<int> pf_far_src(const stbl_model *m, const PfState &p, int n, bool split) {
-    std::vector<int> src(m->c.layers, -1);
+// STBL_PF_FAR: per layer g of a pass of n positions the layers whose experts g's FFN input guesses, in order (empty: none): a layer t with a
+// row in this pass at its output (from pf_cone_row) and a place for its scores (far_at), at each distance D, g = t - D (clamped as above), a
+// MoE layer before t; t at most once per g.
+std::vector<std::vector<int>> pf_far_src(const stbl_model *m, const PfState &p, int n, bool split) {
+    std::vector<std::vector<int>> by(m->c.layers);
     const PfFar &f = pf_far();
-    if (!f.d || !p.far_h || split) return src;
+    if (!f.d || !p.far_h || split) return by;
     int c0 = -1;  // the pass's first such layer
     for (int t = 1; t < m->c.layers; t++) {
         if (p.far_at[t] == SIZE_MAX || pf_cone_row(m, p, t, n, split, true) >= n) continue;
         if (c0 < 0) c0 = t;
-        const int g = std::max(0, f.clamp ? std::min(t - f.d, c0 - 1) : t - f.d);
-        if (g < t && m->L[g].kind == LayerKind::kMoE) src[t] = g;
+        for (int d : f.ds) {
+            const int g = std::max(0, f.clamp ? std::min(t - d, c0 - 1) : t - d);
+            if (g < t && m->L[g].kind == LayerKind::kMoE && (by[g].empty() || by[g].back() != t)) by[g].push_back(t);
+        }
     }
-    return src;
+    return by;
 }
 // STBL_PF_FAR: a slot for a read far ahead, free or never used (-1: none); it goes back to the free slots unread, or with the pool once read.
 int pf_far_slot(stbl_model *m) {
@@ -160,6 +192,42 @@ int pf_far_slot(stbl_model *m) {
         return s;
     }
     return m->next_slot < m->ec.slots ? m->next_slot++ : -1;
+}
+// STBL_PF_FAR_EVICT=u: the cached experts whose slots far reads may take, the coldest first (ties: the least recently used first), into out:
+// those of a MoE layer before il (the pass ran their kernels and routes them no more) whose decayed use count at clock (the request's end) is
+// below u -- the eviction's own score, ev_freq over exp((clock - ev_pos0) / ev_half): the uses it expects in the next ev_half positions.
+// A guess read saves a read now with the chance it hits; a slot taken costs a read later with the chance its expert is used again: u is where
+// the two meet (the coordinator's knob). None without decay counts (STBL_EVICT_TAIL 0) or with STBL_SLOT_POOLS.
+void pf_far_cold(const stbl_model *m, int il, double u, int64_t clock, std::vector<std::pair<double, uint64_t>> &out) {
+    out.clear();
+    if (!(u > 0) || m->ev_tail <= 0 || m->sp) return;
+    const int E = m->c.experts;
+    const double f = exp(-(double)(clock - m->ev_pos0) / m->ev_half);
+    for (auto it = m->ec.lru.rbegin(); it != m->ec.lru.rend(); ++it) {
+        const int layer = (int)(*it >> 32);
+        if (layer >= il || m->L[layer].kind != LayerKind::kMoE) continue;
+        const double s = m->ev_freq[(size_t)layer * E + (uint32_t)*it] * f;
+        if (s < u) out.push_back({s, *it});
+    }
+    std::stable_sort(out.begin(), out.end(), [](const std::pair<double, uint64_t> &a, const std::pair<double, uint64_t> &b) { return a.first < b.first; });
+}
+// STBL_PF_FAR_EVICT: the next one's slot of pf_far_cold's list from next (-1: none left, or the cache would keep no more than the lazy pool's
+// slots still to take and two layers' experts: the pool's take_slot always finds one to evict); the expert leaves the cache as spare() drops
+// a cold one. warmest: the highest score taken.
+int pf_far_evict(stbl_model *m, const std::vector<std::pair<double, uint64_t>> &cold, size_t &next, int pool_left, double &warmest) {
+    while (next < cold.size() && (long)m->ec.where.size() - 1 > (long)pool_left + 2L * m->c.experts) {
+        const uint64_t key = cold[next++].second;
+        auto w = m->ec.where.find(key);
+        if (w == m->ec.where.end() || m->ds_use[w->second.first] == m->ds_tick) continue;  // gone, or read by the current call's kernels
+        trace_ev(m, 'V', (int)(key >> 32), (int)(uint32_t)key);
+        const int s = w->second.first;
+        m->ec.lru.erase(w->second.second);
+        m->ec.where.erase(w);
+        if (m->evs) evs_drop(m, key);
+        warmest = std::max(warmest, cold[next - 1].first);
+        return s;
+    }
+    return -1;
 }
 
 // STBL_PF_PARTS H: a layer's routing top k (route_topk, and top_k of the next layer's scores for the reads ahead) of each sub-chunk on host
@@ -355,10 +423,12 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     std::deque<Stale> stale;
     auto avail = [&] { return pool_free.size() + stale.size() + (size_t)pool_left; };
     std::unordered_map<uint64_t, std::pair<int, std::shared_ptr<PfReader::Job>>> pooled;  // key -> (slot, read)
-    // STBL_PF_FAR: per layer the layer that guesses its experts (empty: none this pass); per (layer, expert) 1 read far ahead (its slot a spare
-    // one, not the pool's), 2 dropped unread
-    std::vector<int> far_src;
+    // STBL_PF_FAR: per (layer, expert) 1 read far ahead (its slot a spare one or a cold cached expert's, not the pool's), 2 dropped unread
+    std::vector<std::vector<int>> far_by;  // per layer the layers it guesses (empty: none this pass)
+    std::vector<char> far_src;             // per layer: some layer guesses it (empty: none this pass)
     std::vector<uint8_t> far_mark;
+    std::vector<std::pair<double, uint64_t>> far_cold;  // STBL_PF_FAR_EVICT: pf_far_cold's list, the next one far_cold_next
+    size_t far_cold_next = 0;
     PfReader rd;
     rd.th = std::thread(pf_reader_loop, m, &rd);
     bool pf_remote = false;  // cluster support: this pass is split, so the worker computes the routed experts it holds
@@ -475,7 +545,10 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         unsigned long queued = 0, refused = 0, hit = 0, miss = 0, unrouted = 0, dropped = 0;
         long spare_min = LONG_MAX, pool_min = LONG_MAX;
         int layers = 0, first = -1;
+        unsigned long evicted = 0, held_back = 0;  // STBL_PF_FAR_EVICT: slots taken from cached experts; STBL_PF_FAR_BUSY: guessing layers held back
+        double warmest = 0, busy_lo = -1, busy_hi = -1;  // the highest score taken; the read speeds over the drive's at the guessing layers
     } fst;
+    const auto t_pass = std::chrono::steady_clock::now();  // (STBL_PF_FAR_BUSY: the pass's read speed from here)
     auto spare_n = [&] {  // free or never used slots (STBL_SLOT_POOLS: the largest slots' and the free list)
         return (long)m->free_slots.size() + (m->ec.slots - m->next_slot) + (m->sp ? (long)m->sp->free[m->sp->big].size() : 0L);
     };
@@ -483,7 +556,8 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         const uint64_t key = (uint64_t)layer << 32 | (uint32_t)e;
         if (pooled.count(key) || m->ec.where.count(key)) return true;
         // (the lazy pool's slots still to take, and a layer's for the experts the pass keeps, stay spare: nothing is evicted for these)
-        const int slot = spare_n() > (long)pool_left + E ? pf_far_slot(m) : -1;
+        int slot = spare_n() > (long)pool_left + E ? pf_far_slot(m) : -1;
+        if (slot < 0 && (slot = pf_far_evict(m, far_cold, far_cold_next, pool_left, fst.warmest)) >= 0) fst.evicted++;  // STBL_PF_FAR_EVICT
         if (slot < 0) {
             fst.refused++;
             return false;
@@ -502,9 +576,21 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     };
     auto far_guess = [&](int il) {  // the layers layer il guesses: their rows' top kf by the scores in far_h, the experts most rows pick first
         const int kf = pf_far().k ? std::min(pf_far().k, E) : K;
+        if (far_by[il].empty()) return;
+        if (pf_far().busy > 0) {  // STBL_PF_FAR_BUSY: the pass's expert reads so far over the drive's speed
+            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pass).count();
+            const double r = s > 0 ? (double)rd.reads.load() * (double)m->ec.slot_bytes / s / 1e9 / m->calib.disk_gbps : 0.0;
+            fst.busy_lo = fst.busy_lo < 0 ? r : std::min(fst.busy_lo, r), fst.busy_hi = std::max(fst.busy_hi, r);
+            if (r > pf_far().busy) {
+                fst.held_back++;
+                return;
+            }
+        }
+        // STBL_PF_FAR_EVICT (with STBL_PF_RETAIN, which counts the pass's own uses of the cached experts into ev_freq)
+        if (pf_far().evict > 0 && p.retain) pf_far_cold(m, il, pf_far().evict, p.cone_end + m->ev_off, far_cold), far_cold_next = 0;
         bool room = true;
-        for (int t = il + 1; t < c.layers && room; t++) {
-            if (far_src[t] != il) continue;
+        for (size_t ti = 0; ti < far_by[il].size() && room; ti++) {
+            const int t = far_by[il][ti];
             const int r0 = pf_cone_row(m, p, t, n, false, true);
             const std::vector<float> *bvl_t = p.vl_mask.empty() ? nullptr : m->recipe->pf_bias_vl(m, t);
             const std::vector<float> &bh0 = m->L[t].bias_h;
@@ -528,9 +614,12 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     try {
         split = cl_pf_begin(m, p, n);  // (inside: a link that fails here fails this prefill, not the process)
         pf_remote = split < n;
-        far_src = pf_far_src(m, p, n, split < n);  // STBL_PF_FAR
-        if (std::any_of(far_src.begin(), far_src.end(), [](int g) { return g >= 0; })) far_mark.assign((size_t)c.layers * E, 0);
-        else far_src.clear();
+        far_by = pf_far_src(m, p, n, split < n);  // STBL_PF_FAR
+        for (int g = 0; g < c.layers; g++)
+            for (int t : far_by[g]) {
+                if (far_src.empty()) far_src.assign(c.layers, 0), far_mark.assign((size_t)c.layers * E, 0);
+                far_src[t] = 1;
+            }
         for (int il = 0; il < c.layers; il++) {
             Layer &l = m->L[il];
             pff_layer(m);  // STBL_PF_FAST
@@ -601,8 +690,8 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     else stbl_pf_strided(p.router2, nx.gate_w, 0, nullptr, p.xn, c.dim, E, E, c.dim, sn, 0, 0, m->st);
                     CK(cudaMemcpyAsync(p.scores2_h + (size_t)j0 * E, p.router2, (size_t)sn * E * 4, cudaMemcpyDeviceToHost, m->st));
                 }
-                for (int t = il + 1; t < (int)far_src.size(); t++) {  // STBL_PF_FAR: the scores of the layers this one guesses, at their rows here
-                    const int r0 = far_src[t] == il ? pf_cone_row(m, p, t, n, false, true) : n, a = std::max(j0, r0), r = j0 + sn - a;
+                for (int t : far_by[il]) {  // STBL_PF_FAR: the scores of the layers this one guesses, at their rows here
+                    const int r0 = pf_cone_row(m, p, t, n, false, true), a = std::max(j0, r0), r = j0 + sn - a;
                     if (r <= 0) continue;
                     const Layer &tl = m->L[t];
                     const float *x = p.xn + (size_t)(a - j0) * c.dim;
@@ -880,7 +969,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     else if (auto g = std::find(rd.qf.begin(), rd.qf.end(), pq->second.second); g != rd.qf.end())
                         rd.qf.erase(g), rd.q.push_back(pq->second.second);  // (STBL_PF_FAR's)
                 }
-                if (!far_src.empty() && far_src[il] >= 0) (far_mark[(size_t)il * E + e] == 1 ? fst.hit : fst.miss)++;  // STBL_PF_FAR
+                if (!far_src.empty() && far_src[il]) (far_mark[(size_t)il * E + e] == 1 ? fst.hit : fst.miss)++;  // STBL_PF_FAR
                 if (!queue_read(il, e, false)) make_room(e);
                 auto &pe = pooled[key];
                 wslot[e] = m->ec.mem + (uint64_t)pe.first * m->ec.slot_bytes;
@@ -888,7 +977,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 m->ec.misses++;
             }
             if (!far_src.empty()) fst.pool_min = std::min(fst.pool_min, (long)avail());
-            if (!far_src.empty() && far_src[il] >= 0) {  // STBL_PF_FAR: this layer's guesses it routes no row to: unread ones dropped (slot freed)
+            if (!far_src.empty() && far_src[il]) {  // STBL_PF_FAR: this layer's guesses it routes no row to: unread ones dropped (slot freed)
                 std::vector<std::shared_ptr<PfReader::Job>> gone;
                 {
                     std::lock_guard<std::mutex> lk(rd.mu);
@@ -1074,12 +1163,17 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 unrouted * gb, again, again * gb);
         p.read_wait = 0;
     }
-    if (fst.layers)  // STBL_PF_FAR
-        fprintf(stderr, "stbl: STBL_PF_FAR=%d: a pass of %d positions guessed %d layers' experts from layer %d on (clamp %d, each row's top %d): %lu "
+    if (!far_src.empty())  // STBL_PF_FAR
+        fprintf(stderr, "stbl: STBL_PF_FAR=%s: a pass of %d positions guessed %d layers' experts from layer %d on (clamp %d, each row's top %d): %lu "
                 "read far ahead, %lu not (no spare slot); at their layers %lu routed, %lu read and not routed, %lu dropped unread, %lu routed "
-                "ones neither cached nor read far ahead; spare slots at least %ld, the pool at least %ld free\n", pf_far().d, n, fst.layers,
+                "ones neither cached nor read far ahead; spare slots at least %ld, the pool at least %ld free\n", pf_far().list.c_str(), n, fst.layers,
                 fst.first, pf_far().clamp, pf_far().k ? std::min(pf_far().k, E) : K, fst.queued, fst.refused, fst.hit, fst.unrouted, fst.dropped,
                 fst.miss, fst.spare_min, fst.pool_min);
+    if (!far_src.empty() && (pf_far().evict > 0 || pf_far().busy > 0))  // STBL_PF_FAR_EVICT, STBL_PF_FAR_BUSY
+        fprintf(stderr, "stbl: STBL_PF_FAR_EVICT=%g STBL_PF_FAR_BUSY=%g: a pass of %d positions: %lu far reads into cached experts' slots (the "
+                "coldest of the layers run, taken up to a decayed use count of %.4g at the request's end), %lu guessing layers held back by a busy "
+                "drive (expert reads at %.2f to %.2f of its %.2f GB/s at the guessing layers)\n", pf_far().evict, pf_far().busy, n, fst.evicted,
+                fst.warmest, fst.held_back, std::max(0.0, fst.busy_lo), std::max(0.0, fst.busy_hi), m->calib.disk_gbps);
     if (less.layers)  // STBL_PF_PARTS 1
         fprintf(stderr, "stbl: STBL_PF_PARTS 1: %d positions, %ld of %ld pairs left out (routing weight left out a row: mean %.4f, max %.4f); experts a "
                 "layer routes to %.1f (some row's top %d) of %.1f (any rank)\n", n, less.dropped, less.pairs,

@@ -285,7 +285,7 @@ struct PfReader {
     std::condition_variable cv;
     bool stop = false;
     std::thread th;
-    uint64_t reads = 0;
+    std::atomic<uint64_t> reads{0};  // (STBL_PF_FAR_BUSY reads it while the reader runs)
     std::deque<std::shared_ptr<Job>> qf;  // STBL_PF_FAR: reads far ahead (taken only while no other read waits)
 };
 // The queue the reader takes from next: demand reads, then reads ahead, then reads far ahead.
