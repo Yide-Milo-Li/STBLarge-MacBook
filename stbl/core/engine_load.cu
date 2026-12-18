@@ -170,6 +170,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         p.auto_cap = pmx && !strcmp(pmx, "auto");  // the passes' length at each prefill (core/prefill_pass.cu pf_auto_cap), 16384 the floor
         p.cap = std::max(1, std::min(p.auto_cap ? 16384 : env("STBL_PREFILL_MAX", 16384), ctx));
         p.sub = std::max(8, std::min(env("STBL_PF_SUB", pff_load_sub(256)), p.cap));  // (STBL_PF_FAST 7 or more: core/pf_fast.cu)
+        if (p.sub > 32768)  // a sub-chunk's positions are grid y / z dimensions (65,535 at most) and int element counts of its kernels
+            throw std::runtime_error("STBL_PF_SUB: a sub-chunk of " + std::to_string(p.sub) + " positions is past the layer-wise prefill's "
+                                     "32768: set STBL_PF_SUB to 32768 or less");
         p.pool_n = env("STBL_PF_POOL", 1024);
         p.lazy = env("STBL_PF_LAZY", 1);
         p.ahead = env("STBL_PF_AHEAD", 512);
