@@ -296,6 +296,7 @@ struct PfReader {
     std::thread th;
     std::atomic<uint64_t> reads{0};  // (STBL_PF_FAR_BUSY reads it while the reader runs)
     std::deque<std::shared_ptr<Job>> qf;  // STBL_PF_FAR: reads far ahead (taken only while no other read waits)
+    std::atomic<uint64_t> reads_far{0};   // STBL_PF_FAR_GATE: of reads, those taken from qf
 };
 // The queue the reader takes from next: demand reads, then reads ahead, then reads far ahead.
 std::deque<std::shared_ptr<PfReader::Job>> &pf_reader_next(PfReader *r) { return !r->q.empty() ? r->q : !r->qp.empty() ? r->qp : r->qf; }
@@ -304,11 +305,13 @@ void pf_reader_loop(stbl_model *m, PfReader *r) {
     if (!m->ur) {  // the reader threads: a few experts per read_pieces call
         for (;;) {
             std::vector<std::shared_ptr<PfReader::Job>> batch;
+            bool far = false;
             {
                 std::unique_lock<std::mutex> lk(r->mu);
                 r->cv.wait(lk, [&] { return r->stop || !r->q.empty() || !r->qp.empty() || !r->qf.empty(); });
                 if (r->stop) return;
                 auto &from = pf_reader_next(r);
+                far = &from == &r->qf;
                 while (!from.empty() && batch.size() < 4) batch.push_back(from.front()), from.pop_front();
             }
             std::vector<Piece> ps;
@@ -321,6 +324,7 @@ void pf_reader_loop(stbl_model *m, PfReader *r) {
             }
             for (auto &j : batch) j->done.store(ok);
             r->reads += batch.size();
+            if (far) r->reads_far += batch.size();
         }
     }
     // io_uring: up to kInFlight experts submitted at a time (their pieces queue as demand pieces), the next one submitted
@@ -329,6 +333,7 @@ void pf_reader_loop(stbl_model *m, PfReader *r) {
     struct Fl {
         std::shared_ptr<PfReader::Job> j;
         std::unique_ptr<UrWait> w;
+        bool far;  // taken from qf
     };
     std::vector<Fl> fl;
     for (;;) {
@@ -336,12 +341,14 @@ void pf_reader_loop(stbl_model *m, PfReader *r) {
             if (fl[i].w->left.load() == 0) {
                 fl[i].j->done.store(fl[i].w->ok ? 1 : 2);
                 r->reads++;
+                if (fl[i].far) r->reads_far++;
                 fl.erase(fl.begin() + i);
             } else {
                 i++;
             }
         }
         std::shared_ptr<PfReader::Job> next;
+        bool far = false;
         {
             std::unique_lock<std::mutex> lk(r->mu);
             if (r->stop && fl.empty()) return;
@@ -349,13 +356,13 @@ void pf_reader_loop(stbl_model *m, PfReader *r) {
                 if (fl.empty()) r->cv.wait(lk, [&] { return r->stop || !r->q.empty() || !r->qp.empty() || !r->qf.empty(); });
                 if (r->stop && fl.empty()) return;
                 auto &from = pf_reader_next(r);
-                if (!r->stop && !from.empty()) next = from.front(), from.pop_front();
+                if (!r->stop && !from.empty()) next = from.front(), from.pop_front(), far = &from == &r->qf;
             }
         }
         if (next) {
             std::vector<Piece> ps;
             expert_pieces(m, next->layer, next->e, next->dst, ps);
-            fl.push_back({next, std::make_unique<UrWait>()});
+            fl.push_back({next, std::make_unique<UrWait>(), far});
             uring_submit(m, ps, *fl.back().w);
         } else if (!fl.empty()) {
             std::this_thread::sleep_for(std::chrono::microseconds(50));
