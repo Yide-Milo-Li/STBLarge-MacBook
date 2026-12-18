@@ -549,6 +549,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         double warmest = 0, busy_lo = -1, busy_hi = -1;  // the highest score taken; the read speeds over the drive's at the guessing layers
     } fst;
     const auto t_pass = std::chrono::steady_clock::now();  // (STBL_PF_FAR_BUSY: the pass's read speed from here)
+    double wait_cut = 0;  // STBL_PF_TIMING: the host's waits for expert reads at the layers whose rows the cone (C) cuts
     auto spare_n = [&] {  // free or never used slots (STBL_SLOT_POOLS: the largest slots' and the free list)
         return (long)m->free_slots.size() + (m->ec.slots - m->next_slot) + (m->sp ? (long)m->sp->free[m->sp->big].size() : 0L);
     };
@@ -862,7 +863,10 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                             if (wjob[e]->done.load() == 2) throw std::runtime_error("expert read failed");
                         }
                     }
-                    if (p.timing) p.read_wait += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw).count();
+                    if (p.timing) {
+                        const double w = std::chrono::duration<double>(std::chrono::steady_clock::now() - tw).count();
+                        p.read_wait += w, wait_cut += cout ? w : 0.0;
+                    }
                     CK(cudaStreamSynchronize(m->st));  // the pinned pair arrays are rewritten
                     p.mats_used = 0;
                     // the pairs: input row (position), output row (position * K + rank), routing weight; the ExpertOp's batch
@@ -1083,7 +1087,10 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 for (int e : need)
                     if (by[e].empty() && wjob[e])
                         while (wjob[e]->done.load() == 0) std::this_thread::yield();
-                if (p.timing) p.read_wait += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw).count();
+                if (p.timing) {
+                    const double w = std::chrono::duration<double>(std::chrono::steady_clock::now() - tw).count();
+                    p.read_wait += w, wait_cut += cout ? w : 0.0;
+                }
             }
             if (!rem.empty()) cl_pf_exp_recv(m, p, il);
             if (!drop.empty()) pff_zero_pairs(m, p.eo, drop, c.xw);  // STBL_PF_PARTS 1: the left-out pairs' outputs as zeros for the sum
@@ -1159,8 +1166,8 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         }
         const double gb = (double)m->ec.slot_bytes / 1e9;
         fprintf(stderr, "stbl: prefill reads %lu experts (%.1f GB), host waits for them %.2fs; read ahead and routed to by no position %lu "
-                "(%.1f GB), read again after an earlier pass %lu (%.1f GB)\n", (unsigned long)rd.reads, rd.reads * gb, p.read_wait, unrouted,
-                unrouted * gb, again, again * gb);
+                "(%.1f GB), read again after an earlier pass %lu (%.1f GB); %.2fs of the waits at the layers the cone cuts\n", (unsigned long)rd.reads,
+                rd.reads * gb, p.read_wait, unrouted, unrouted * gb, again, again * gb, wait_cut);
         p.read_wait = 0;
     }
     if (!far_src.empty())  // STBL_PF_FAR
