@@ -8,7 +8,7 @@
 // bytes (the 8 rows ldmatrix reads at one 16-byte column fall on 8 distinct bank groups), 4 warps of 64 positions x 64 rows, the
 // fragments by ldmatrix.x4 (8 of them for a block's 32 MMAs), a stage's scale bytes packed: one 4-byte copy a position and a 32-row
 // tile, each MMA taking its block's byte by the scale byte selector. The CTA order by shape and positions (raster_for). B16: the output
-// in BF16 (stbl_pf_mx8w_codes16; the engine's readers take FP32).
+// in BF16 (stbl_pf_mx8w_codes16, for the readers that take BF16: STBL_PF_PARTS D).
 // k_w8_enc is mx8_enc's expressions, kept apart so that kernels_pfmx8.cu stays as it is. A compile unit with arch-specific instructions
 // (arch_a.mk), linked after everything else; nothing else calls its kernels, and the decode path never does.
 #include "ops/common.cuh"
@@ -376,7 +376,7 @@ int stbl_pf_mx8w_codes(float *y, const void *w, const void *s, const uint8_t *xc
 }
 
 // stbl_pf_mx8w_codes with the output in BF16, y16 [n][rows]: each the BF16 value that round_out leaves in stbl_pf_mx8w_codes's FP32
-// output (for readers that take BF16; core/pf_fast.cu does not call it). 0 (nothing queued): as stbl_pf_mx8w_codes.
+// output (for readers that take BF16: core/pf_fast.cu pff_codes16, STBL_PF_PARTS D). 0 (nothing queued): as stbl_pf_mx8w_codes.
 int stbl_pf_mx8w_codes16(void *y16, const void *w, const void *s, const uint8_t *xc, const uint8_t *xs, int ldx, int rows, int k, int n,
                          int group_rows, cudaStream_t st) {
     if (!w8::shape_ok(y16, w, s, xc, xs, ldx, rows, k, n, group_rows)) return 0;

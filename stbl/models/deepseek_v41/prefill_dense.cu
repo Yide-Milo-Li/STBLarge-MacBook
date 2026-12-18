@@ -213,6 +213,26 @@ bool ds_kv16(stbl_model *m, int j0, int sn, int n, const float *win, int w, cons
     r16[0] = b[0], r16[1] = b[2], r16[2] = b[1];  // window, compressed, pass rows
     return true;
 }
+// Whether ds_kv16's buffers are there for a pass of n positions (the same sizes, so ds_kv16 then finds them without growing).
+bool ds_kv16_room(stbl_model *m, int n, int w, int ncomp_pass) {
+    const size_t hd = ds_of(m->c)->head_dim;
+    return pff_keep(m, 2, w * hd * 2) && pff_keep(m, 3, (size_t)n * hd * 2) && pff_keep(m, 4, std::max(ncomp_pass, 1) * hd * 2);
+}
+
+// STBL_PF_PARTS D: whether rows j0 .. j0 + sn - 1 of layer il take wq_b's output in BF16 -- the attention that follows is o with S
+// (stbl_pf_w16_attn reads q in BF16 and runs its RoPE; its checks made here, ds_kv16's room taken), not O, not a dump.
+bool ds_q16_ok(stbl_model *m, PfState &p, int il, int j0, int sn, int n) {
+    const Cfg &c = m->c;
+    if (!pff_part(kPfpW16) || !pff_part(kPfpMx8w) || m->dump_attn || !pff_part(kPfpAttn) || !pff_part(kPfpAttnOn) || !pff_part(kPfpOnStaged) ||
+        pff_part(kPfpAttnCodes) || pff_a32s())
+        return false;
+    const int P0 = m->pos, pos0 = P0 + j0, ratio = ds_of(c)->ratio[il], hd = ds_of(c)->head_dim;
+    const int rs = ratio ? pick_ratio(c, il) : 0, last = pos0 + sn - 1;
+    const int nmax = std::min(ds_of(c)->window, last + 1) + (ratio ? std::min(pff_ktop(ds_of(c)->index_topk), (last + 1) / rs) : 0);  // (pf_front's)
+    return ds_kv16_room(m, n, ds_of(c)->window, ratio ? (P0 + n) / rs : 0) &&
+           stbl_pf_w16_attn(nullptr, nullptr, nullptr, ds_of(c)->rope, nullptr, ds_of(c)->window, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0, nmax,
+                            nullptr, ds_of(c)->heads, hd, 1.f, m->st) == 1;
+}
 
 // STBL_PF_PIECE (core/pf_fast.cu pff_piece): pf_front's two runs of row-by-row steps over rows r0 .. r0 + rn - 1 of the sub-chunk at j0,
 // one piece after another, so that a piece's stream stays in L2 from step to step while the GEMMs between the runs see the whole
@@ -413,8 +433,12 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
     stbl_rms_norm(kvs, d.t0, ds_of(l)->kv_norm, sn, hd, c.eps, m->st);
     stbl_rope_n(kvs, hd, rope_t + (size_t)pos0 * ds_of(c)->rope, sn, 1, hd, ds_of(c)->rope, 0, m->st);
     stbl_act_quant_fp8(kvs, sn * hd, m->st);
-    if (!pff_encq(m, ds_of(l)->wq_b, d.q, d.qr, sn, true)) pf_linear(m, p, ds_of(l)->wq_b, d.q, d.qr, sn, true);  // (Q: nothing else reads its p.xqs)
-    stbl_rope_n(d.q, qd, rope_t + (size_t)pos0 * ds_of(c)->rope, sn, ds_of(c)->heads, hd, ds_of(c)->rope, 0, m->st);
+    // D: wq_b's output in BF16 in d.q's room (q16 2) when the attention reads it so; its RoPE runs there
+    const int q16 = ds_q16_ok(m, p, il, j0, sn, n) ? pff_encq16(m, ds_of(l)->wq_b, d.q, d.qr, sn) : 0;
+    if (q16 != 2) {
+        if (!q16 && !pff_encq(m, ds_of(l)->wq_b, d.q, d.qr, sn, true)) pf_linear(m, p, ds_of(l)->wq_b, d.q, d.qr, sn, true);  // (Q: nothing else reads its p.xqs)
+        stbl_rope_n(d.q, qd, rope_t + (size_t)pos0 * ds_of(c)->rope, sn, ds_of(c)->heads, hd, ds_of(c)->rope, 0, m->st);
+    }
     if (ratio) {
         if (ds_of(l)->kv_source) {
             pf_linear(m, p, ds_of(l)->comp_wkv, compk + (size_t)j0 * hd, p.xn, sn, ratio == 1);
@@ -469,7 +493,12 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
     const int a32 = pff_part(kPfpAttnOn) ? 1 : pff_part(kPfpAttn32) ? 0 : -1;  // STBL_PF_PARTS o / c (ops/pf_attn32.cu)
     const int orows = ds_of(c)->o_groups * ds_of(c)->o_rank, ogk = (int)qd / ds_of(c)->o_groups;
     bool coded = false;  // STBL_PF_PARTS O: the attention wrote wo_a's input codes (keep 0 and 1), not d.o
-    if (pff_part(kPfpAttn) && kv16 && a32 >= 0 &&
+    if (q16 == 2) {  // D: o with S on q in BF16 (ds_q16_ok's checks)
+        if (!kv16 || !stbl_pf_w16_attn(d.o - (size_t)j0 * qd, d.q, rope_t + (size_t)pos0 * ds_of(c)->rope, ds_of(c)->rope, r16[0], ds_of(c)->window, r16[1],
+                                       r16[2], d.picks, ds_of(c)->index_topk, ktp, rs, P0, j0, sn, nmax, ds_of(l)->sinks,
+                                       ds_of(c)->heads, hd, scale, m->st))
+            throw std::runtime_error("STBL_PF_PARTS D: the attention refused the BF16 q it was checked for");
+    } else if (pff_part(kPfpAttn) && kv16 && a32 >= 0 &&
         ds_attn32_any(m, a32, d.o - (size_t)j0 * qd, d.q - (size_t)j0 * qd, r16, rs, P0, j0, sn, nmax, ds_of(l)->sinks, hd, scale,
                       rope_t + (size_t)pos0 * ds_of(c)->rope, ds_of(l)->wo_a8, orows, ogk, coded)) {
         // c: k's bits, the scores kept on the chip; o: an online softmax
@@ -496,7 +525,10 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
         stbl_act_quant_fp8(d.o, sn * (int)qd, m->st);
     }
     pf_mark(m, p, 15);
-    if (hx) {
+    int low16 = 0;  // D: 2 when wo_a's output is in BF16 in d.low's room (wo_b's codes then come from it)
+    if (hx && pff_encq16_ok(m, ds_of(l)->wo_b, sn)) {
+        low16 = pff_h_gemm16(m, d.low, ds_of(l)->wo_a8, ds_of(l)->wo_a8s, (int)qd, orows, ogk, sn, ds_of(c)->o_rank);
+    } else if (hx) {
         pff_h_gemm(m, d.low, ds_of(l)->wo_a8, ds_of(l)->wo_a8s, (int)qd, orows, ogk, sn, true, ds_of(c)->o_rank);
     } else if (ds_of(l)->wo_a8 && pff_grouped_fp8(m, d.low, ds_of(l)->wo_a8, ds_of(l)->wo_a8s, d.o, (int)qd, ds_of(c)->o_groups * ds_of(c)->o_rank,
                                                    ds_of(c)->o_groups * ds_of(c)->o_rank, (int)qd / ds_of(c)->o_groups, sn, true, ds_of(c)->o_rank)) {
@@ -508,7 +540,9 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
         stbl_pf_strided(d.low, ds_of(l)->wo_a.w, 1, nullptr, d.o, (int)qd, ds_of(c)->o_groups * ds_of(c)->o_rank, ds_of(c)->o_groups * ds_of(c)->o_rank,
                         (int)qd / ds_of(c)->o_groups, sn, 1, ds_of(c)->o_rank, m->st);
     pf_mark(m, p, 16);
-    if (!pff_encq(m, ds_of(l)->wo_b, p.sub_out, d.low, sn, true)) pf_linear(m, p, ds_of(l)->wo_b, p.sub_out, d.low, sn, true);  // (Q: as wq_b)
+    if (low16 == 2) {
+        if (!pff_encq_in16(m, ds_of(l)->wo_b, p.sub_out, d.low, sn, true)) throw std::runtime_error("STBL_PF_PARTS D: wo_b refused the BF16 input it was checked for");
+    } else if (!pff_encq(m, ds_of(l)->wo_b, p.sub_out, d.low, sn, true)) pf_linear(m, p, ds_of(l)->wo_b, p.sub_out, d.low, sn, true);  // (Q: as wq_b)
     pf_mark(m, p, 17);
     // the FFN input (STBL_PF_FAST=8: hc_post and the mixes' product in one pass, timed as hc_post)
     if (const int pc = pff_piece(sn)) {  // STBL_PF_PIECE: hc_post, the mixes, hc_pre, norm and hb piece by piece (ds_back_mix)
@@ -564,13 +598,17 @@ void DsRecipe::pf_shared(stbl_model *m, PfState &p, int il, int j0, int sn) {
     if (xm) stbl_pf_xsum_in(xq, p.xn, j0, sn, c.dim, m->st);
     if (pff_part(kPfpExperts) && (!ds_tcx2() || stbl_pf_tcx2_check())) stbl_pf_tcx_in(xq, j0, sn, c.dim, m->st);  // STBL_PF_FAST=4: their codes (models/deepseek_v41/kernels_pftcx.cu)
     if (ds_tcx2()) stbl_pf_tcx2_in(xq, j0, sn, c.dim, m->st);  // STBL_PF_PARTS r / s: kernels_pftcx2.cu's
-    const bool j1 = pff_part(kPfpEnc1) && l.sh_w1.type == DT_F8_E4M3 && l.sh_w3.type == DT_F8_E4M3;  // STBL_PF_PARTS j
-    if (j1) pff_enc_mark();
-    pf_linear(m, p, l.sh_w1, d.moe_g_s, xq, sn, true, true);
-    if (j1) pff_again(xq);
-    pf_linear(m, p, l.sh_w3, d.moe_u_s, xq, sn, true, true);
-    if (j1) pff_again(nullptr);
-    stbl_swiglu(d.moe_mid_s, d.moe_g_s, d.moe_u_s, 1.f, c.swiglu_limit, sn * c.inter, m->st);
+    if (pff_pair16(m, l.sh_w1, l.sh_w3, d.moe_g_s, d.moe_u_s, xq, sn)) {  // STBL_PF_PARTS D: w1's and w3's outputs in BF16 in their rooms
+        stbl_pf_w16_swiglu(d.moe_mid_s, d.moe_g_s, d.moe_u_s, c.swiglu_limit, sn * c.inter, m->st);
+    } else {
+        const bool j1 = pff_part(kPfpEnc1) && l.sh_w1.type == DT_F8_E4M3 && l.sh_w3.type == DT_F8_E4M3;  // STBL_PF_PARTS j
+        if (j1) pff_enc_mark();
+        pf_linear(m, p, l.sh_w1, d.moe_g_s, xq, sn, true, true);
+        if (j1) pff_again(xq);
+        pf_linear(m, p, l.sh_w3, d.moe_u_s, xq, sn, true, true);
+        if (j1) pff_again(nullptr);
+        stbl_swiglu(d.moe_mid_s, d.moe_g_s, d.moe_u_s, 1.f, c.swiglu_limit, sn * c.inter, m->st);
+    }
     if (!pff_encq(m, l.sh_w2, p.shared + (size_t)j0 * c.dim, d.moe_mid_s, sn, true)) pf_linear(m, p, l.sh_w2, p.shared + (size_t)j0 * c.dim, d.moe_mid_s, sn, true);  // (Q: as wq_b)
     pf_mark(m, p, 10);
 }

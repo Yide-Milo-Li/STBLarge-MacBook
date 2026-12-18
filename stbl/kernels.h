@@ -629,6 +629,15 @@ int stbl_pf_mx8w(float *y, const void *w, const void *s, const float *x, int ldx
                  uint8_t *xs, cudaStream_t st);
 // STBL_PF_PARTS 1 (pf_drop.cu, linked last): rows rows [cnt] (device) of eo [.][width] BF16 to zeros.
 void stbl_pf_zero_rows(uint16_t *eo, const int *rows, int cnt, int width, cudaStream_t st);
+// STBL_PF_PARTS D (models/deepseek_v41/kernels_pfw16.cu): the readers of BF16 linear outputs, every bit of their FP32 readers'. stbl_pf_w16_enc
+// mx8_enc's codes; stbl_pf_w16_rq stbl_pf_rq_codes's (rope 0) from BF16 rows; stbl_pf_w16_swiglu stbl_swiglu's (weight 1) from BF16 gate and
+// up; stbl_pf_w16_attn stbl_pf_attn32s's online attention from BF16 q before its RoPE (0: a shape it does not take; nq 0: only the check).
+int stbl_pf_w16_enc(const float *x, uint8_t *xc, uint8_t *xs, int nblocks, cudaStream_t st);
+int stbl_pf_w16_rq(const void *x16, int n, int k, uint8_t *xc, uint8_t *xs, cudaStream_t st);
+void stbl_pf_w16_swiglu(float *out, const void *g16, const void *u16, float limit, int n, cudaStream_t st);
+int stbl_pf_w16_attn(float *out, const void *q16, const float *cs, int rope, const void *win, int w, const void *kv2, const void *kvs,
+                     const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max, const float *sink, int heads, int d,
+                     float scale, cudaStream_t st);
 
 #ifdef __cplusplus
 }
