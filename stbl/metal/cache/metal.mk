@@ -85,10 +85,15 @@ FAULT_LAYER ?=
 FAULT_CAPACITY ?= 64
 FAULT_CASES ?=
 PRESSURE_GIB ?= 8
+# The archive (docs/metal/phase3-m5pro.md): correctness runs, two timing runs in opposite orders and
+# the fault suite in one session, written under the build directory. ARCHIVE_INSTALL=<dir> copies
+# the six archive files there once they have passed check_phase3.py; ARCHIVE_ARGS adds options.
+ARCHIVE_INSTALL ?=
+ARCHIVE_ARGS ?=
 STORE_ARGS = --ckpt $(call quote,$(CKPT_CLEAN)) --f11 $(call quote,$(F11_DIR)) --f11res $(call quote,$(F11RES_DIR)) \
 	--spec $(call quote,$(SPEC))
 
-.PHONY: all build test-metal check replay check-replay synth-trace test-faults test-pressure clean
+.PHONY: all build test-metal check replay check-replay synth-trace test-faults test-pressure archive clean
 
 all: build
 
@@ -186,7 +191,20 @@ test-pressure: $(BUILD_DIR)/replay $(BUILD_DIR)/mem_hog $(KERNELS)
 		$(if $(WARMUP),--warmup $(call quote,$(WARMUP))) $(if $(CHECK_EVERY),--check-every $(call quote,$(CHECK_EVERY))) \
 		$(STORE_ARGS)
 
+# The Phase 3 archive: every cell of check_phase3.py in correctness mode, then twice in timing mode,
+# then the fault suite. It needs the machine to itself and a clean checkout, whose revision it records.
+archive: $(BUILD_DIR)/replay $(KERNELS)
+	@test -n $(call quote,$(CKPT)) || { echo "CKPT is required" >&2; exit 2; }
+	$(MAKE) --no-print-directory "$(BUILD_DIR)/trace_tool"
+	python3 -B "$(TEST_CACHE_DIR)/run_phase3_archive.py" --replay "$(BUILD_DIR)/replay" \
+		--trace-tool "$(BUILD_DIR)/trace_tool" --build "$(BUILD_DIR)" --protect ../../../docs/metal \
+		--kernels $(call quote,$(KERNELS)) --shape $(call quote,$(SYNTH_SHAPE)) --seed $(call quote,$(SEED)) \
+		--pair $(call quote,$(PAIR)) --readers $(call quote,$(READERS)) \
+		$(if $(CAPACITY),--capacity $(call quote,$(CAPACITY))) \
+		$(if $(FAULT_LAYER),--fault-args $(call quote,--layer $(FAULT_LAYER))) \
+		$(if $(ARCHIVE_INSTALL),--install $(call quote,$(ARCHIVE_INSTALL))) $(ARCHIVE_ARGS) $(STORE_ARGS)
+
 clean:
 	rm -f "$(BUILD_DIR)/stream_dispatcher.o" "$(BUILD_DIR)/test_stream" "$(BUILD_DIR)/phase3-stream.json" \
 		"$(BUILD_DIR)/replay_host_env.o" "$(BUILD_DIR)/replay" "$(BUILD_DIR)/mem_hog" "$(BUILD_DIR)"/phase3-replay-*.json
-	rm -rf "$(BUILD_DIR)/faults" "$(BUILD_DIR)/pressure"
+	rm -rf "$(BUILD_DIR)/faults" "$(BUILD_DIR)/pressure" "$(BUILD_DIR)/archive"

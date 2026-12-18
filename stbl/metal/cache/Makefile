@@ -31,7 +31,7 @@ CACHE_DEPS := $(SIM_DEPS) $(CACHE_SRCS) expert_cache.h slot_table.h eviction.h p
 CACHE_TEST_SRCS := "$(TEST_DIR)/test_cache.cpp" $(CACHE_SRCS) $(SIM_SRCS) $(TRACE_SRCS)
 
 .PHONY: all tools test-host test-sanitize probe check-probe test-metal replay check-replay synth-trace \
-	test-faults test-pressure clean
+	test-faults test-pressure archive check-phase3 clean
 
 all: tools
 
@@ -191,6 +191,14 @@ test-faults:
 
 test-pressure:
 	$(MAKE) -f metal.mk test-pressure CKPT="$(CKPT)" TRACE="$(TRACE)"
+
+# The Phase 3 archive (metal.mk, docs/metal/phase3-m5pro.md): `archive` measures it on the device in
+# one session; `check-phase3` checks the archived files in docs/metal with Python alone, on any host.
+archive:
+	$(MAKE) -f metal.mk archive CKPT="$(CKPT)"
+
+check-phase3:
+	python3 -B "$(TEST_DIR)/check_phase3.py"
 
 clean:
 	rm -rf "$(BUILD_DIR)"
