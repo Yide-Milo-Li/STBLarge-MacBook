@@ -5,8 +5,11 @@
 // every list (their experts evicted: the slots D never had), unmaps the bands inside them, and cudaMallocs its buffers in the
 // memory they gave back; at its end it frees the buffers, maps the bands again and the slots join the free list, empty. With
 // k = take (a pass at the cap) the slots the prefill sees are D's, in D's order, so it keeps the same experts. A step that
-// fails falls back: before the buffers exist, to the borrowed slots (pf_borrow, host NUMA buffers); a band that cannot be
-// mapped again stays out with its slots (and later prefills borrow). One line on stderr a prefill, with the times.
+// fails refuses the prefill, saying why, with nothing changed: pf_borrow does not borrow slots of this cache (host NUMA memory
+// in several mappings, where zeroing the borrowed slots, pf_alloc's cudaMemsetAsync, fails); a band that cannot be mapped
+// again stays out with its slots (and later prefills are refused). STBL_PF_DEVTMP_FAIL=<step> (a test of those refusals,
+// default off): malloc (its cudaMalloc fails), read (a slot it would take is in no list), map (the prefill's first band is
+// not mapped again). One line on stderr a prefill, with the times.
 // Not a compile unit: stbl/model.cu includes it last in its first anonymous namespace (the code before keeps its place).
 
 struct PfTmp {
@@ -20,7 +23,7 @@ struct PfTmp {
     uint8_t *buf = nullptr;          // the current prefill's buffers
     int sx = -1, b0 = 0, evicted = 0;
     double ms[2] = {};               // take: unmap, cudaMalloc
-    long n = 0, fell = 0;            // prefills by this path, prefills that fell back to borrowing
+    long n = 0;                      // prefills by this path
     uint64_t hband = 0;              // the head part's mapping size (STBL_CACHE_BANDS: its bands'; else the whole head), for the close
 };
 
@@ -85,13 +88,33 @@ CUdeviceptr pft_map(PfTmp &t, size_t sz, size_t gran, int slots, int take, uint6
     return ptr;
 }
 
+bool pft_fail(const char *step) {  // STBL_PF_DEVTMP_FAIL (a test)
+    const char *v = getenv("STBL_PF_DEVTMP_FAIL");
+    return v && !strcmp(v, step);
+}
+
+// pft_take's refusal (see the file's head).
+[[noreturn]] void pft_refuse(const char *fmt, ...) {
+    char b[512];
+    const int at = snprintf(b, sizeof b, "STBL_PF_DEVTMP: no room for the prefill buffers: ");
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b + at, sizeof b - at, fmt, ap);
+    va_end(ap);
+    throw std::runtime_error(b);
+}
+
 // pf_borrow: the buffers of a prefill of passes of at most N positions (p.bytes counted) in device memory of their own, in
-// the room of the cache's last slots; false (nothing changed) when this prefill must borrow instead.
-bool pft_take(stbl_model *m, PfState &p, int N) {
+// the room of the cache's last slots; or its refusal (nothing changed).
+void pft_take(stbl_model *m, PfState &p, int N) {
     PfTmp &t = *m->pft;
     ExpertCache &ec = m->ec;
     const int S = ec.slots, k = (int)((p.bytes + ec.slot_bytes - 1) / ec.slot_bytes);
-    if (t.dead || k > t.take || k < 1) return t.fell++, false;
+    if (t.dead)
+        pft_refuse("a band of the cache's last slots could not be mapped again after an earlier prefill (load the model again, or STBL_PF_DEVTMP=0)");
+    if (k > t.take || k < 1)
+        pft_refuse("a pass of %d positions needs %d slots (%.2f GiB), the cache lends its last %d (a pass of %d positions at the load): shorter "
+                   "passes (STBL_PREFILL_MAX=auto or a smaller STBL_PREFILL_MAX), or STBL_PF_DEVTMP=0", N, k, p.bytes / (double)(1 << 30), t.take, p.cap);
     const auto c0 = std::chrono::steady_clock::now();
     // the first band wholly in slots S - k ..: the bands from it go; the slots touching them leave every list
     const uint64_t from = (uint64_t)(S - k) * ec.slot_bytes;
@@ -105,8 +128,11 @@ bool pft_take(stbl_model *m, PfState &p, int N) {
     std::vector<uint64_t> drop;
     for (auto &kv : ec.where)
         if (kv.second.first >= sx) known[kv.second.first - sx] = 1, drop.push_back(kv.first);
-    for (char c : known)
-        if (!c) return t.fell++, false;
+    if (pft_fail("read")) known[0] = 0;
+    for (size_t i = 0; i < known.size(); i++)
+        if (!known[i])
+            pft_refuse("slot %d of the cache's last %d is in no list (a read still landing there; load the model again, or STBL_PF_DEVTMP=0)",
+                       sx + (int)i, S - sx);
     CK(cudaDeviceSynchronize());  // no queued kernel reads the slots that go
     for (uint64_t key : drop) {
         auto w = ec.where.find(key);
@@ -126,22 +152,22 @@ bool pft_take(stbl_model *m, PfState &p, int N) {
         if (t.mapped[b] && cuMemUnmap(t.base + pft_band_at(t, b), pft_band_len(t, b)) == CUDA_SUCCESS) t.mapped[b] = 0;
     const auto c1 = std::chrono::steady_clock::now();
     t.sx = sx, t.b0 = b0, t.evicted = (int)drop.size();
-    if (cudaMalloc(&t.buf, p.bytes) != cudaSuccess) {
+    if (pft_fail("malloc") || cudaMalloc(&t.buf, p.bytes) != cudaSuccess) {
         cudaGetLastError();
         t.buf = nullptr;
-        fprintf(stderr, "stbl: STBL_PF_DEVTMP: cudaMalloc of %.2f GiB failed: the prefill borrows cache slots\n", p.bytes / (double)(1 << 30));
         pft_back(m);
-        return t.fell++, false;
+        pft_refuse("cudaMalloc of %.2f GiB failed in the room of the cache's last %d slots (their bands are mapped again)", p.bytes / (double)(1 << 30),
+                   S - sx);
     }
     t.ms[0] = std::chrono::duration<double, std::milli>(c1 - c0).count();
     t.ms[1] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c1).count();
     p.slot0 = -1, p.nslots = 0;
     pf_alloc(m, p, N, t.buf);
     t.n++;
-    return true;
 }
 
-// pf_return (the stream drained) and pft_take's fallback: the buffers freed, the bands mapped again, their slots free (empty).
+// pf_return (the stream drained) and pft_take's refusal after cudaMalloc: the buffers freed, the bands mapped again, their slots
+// free (empty).
 void pft_back(stbl_model *m) {
     PfTmp &t = *m->pft;
     ExpertCache &ec = m->ec;
@@ -156,7 +182,7 @@ void pft_back(stbl_model *m) {
         if (t.mapped[b]) continue;
         const uint64_t at = pft_band_at(t, b), len = pft_band_len(t, b);
         CUmemGenericAllocationHandle h;
-        if (cuMemCreate(&h, len, &t.prop, 0) != CUDA_SUCCESS) break;
+        if ((b == t.b0 && had && pft_fail("map")) || cuMemCreate(&h, len, &t.prop, 0) != CUDA_SUCCESS) break;
         const bool ok = cuMemMap(t.base + at, len, 0, h, 0) == CUDA_SUCCESS;
         cuMemRelease(h);
         if (!ok) break;
@@ -172,7 +198,7 @@ void pft_back(stbl_model *m) {
     for (int s = t.sx; s < end; s++) m->free_slots.push_back(s);
     if (b < t.nb) {
         t.dead = true;
-        fprintf(stderr, "stbl: STBL_PF_DEVTMP: band %d of %d could not be mapped again: slots %d .. %d stay out, later prefills borrow\n",
+        fprintf(stderr, "stbl: STBL_PF_DEVTMP: band %d of %d could not be mapped again: slots %d .. %d stay out, later prefills are refused\n",
                 b, t.nb, end, ec.slots - 1);
     }
     if (had)

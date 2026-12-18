@@ -886,6 +886,9 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     return scr >= 0 ? scr : (int)(std::max_element(lg.begin(), lg.end()) - lg.begin());
 }
 
+int pf_auto_cap(stbl_model *m, PfState &p, int n);  // STBL_PREFILL_MAX=auto: core/pf_auto.cu (else p.cap)
+void pf_auto_line(stbl_model *m, PfState &p, int ctx);
+
 int prefill(stbl_model *m, const int *tokens, int n, float *logits) {
     PfState *p = m->lwp;
     if (m->pos + n > m->ctx) throw std::runtime_error("context full");
@@ -904,12 +907,13 @@ int prefill(stbl_model *m, const int *tokens, int n, float *logits) {
     }
     if (m->drafter) m->drafter->flush(m);  // the last forward's positions, if any
     pf_settle(m);
-    pf_borrow(m, *p, std::min(p->cap, n));
+    const int cap = pf_auto_cap(m, *p, n);
+    pf_borrow(m, *p, std::min(cap, n));
     p->read_prev.clear();  // (STBL_PF_TIMING's)
     int last = -1;
     try {
-        for (int a = 0; a < n; a += p->cap) {
-            const int cnt = std::min(p->cap, n - a);
+        for (int a = 0; a < n; a += cap) {
+            const int cnt = std::min(cap, n - a);
             last = pf_pass(m, *p, tokens + a, cnt, a + cnt == n ? logits : nullptr);
         }
     } catch (...) {
@@ -949,7 +953,8 @@ int prefill_vl(stbl_model *m, const int *tokens, int n, const uint16_t *img_embe
     }
     if (m->drafter) m->drafter->flush(m);
     pf_settle(m);
-    pf_borrow(m, *p, std::min(p->cap, n));
+    const int cap = pf_auto_cap(m, *p, n);
+    pf_borrow(m, *p, std::min(cap, n));
     p->read_prev.clear();  // (STBL_PF_TIMING's)
     int last = -1;
     uint8_t *d_mask = nullptr;
@@ -963,8 +968,8 @@ int prefill_vl(stbl_model *m, const int *tokens, int n, const uint16_t *img_embe
     };
     try {
         int k = 0;
-        for (int a = 0; a < n; a += p->cap) {
-            const int cnt = std::min(p->cap, n - a);
+        for (int a = 0; a < n; a += cap) {
+            const int cnt = std::min(cap, n - a);
             const int k0 = k;
             while (k < n_img && img_pos[k] < a + cnt) k++;
             const int k1 = k;

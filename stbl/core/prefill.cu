@@ -69,7 +69,7 @@ void pf_settle(stbl_model *m) {
     nur_flush(m);  // STBL_NURSERY: the prefill and its retention see only the cache
 }
 
-bool pft_take(stbl_model *m, PfState &p, int N);  // STBL_PF_DEVTMP (core/pf_devtmp.cu)
+void pft_take(stbl_model *m, PfState &p, int N);  // STBL_PF_DEVTMP (core/pf_devtmp.cu)
 void pft_back(stbl_model *m);
 void pf_keys_line(stbl_model *m, int n);
 
@@ -77,6 +77,20 @@ void pf_keys_line(stbl_model *m, int n);
 // cost nothing; slots in no list, i.e. abandoned prefetches still being read, are never taken), drops their experts, and
 // allocates the buffers of a prefill of passes of at most N positions in them.
 void sp_pf_borrow(stbl_model *m, PfState &p, int N);
+
+// pf_borrow's refusal: the buffers of passes of N positions (p.bytes) need more than a quarter of the cache's slots; the cache
+// that would lend them and what sizes it.
+[[noreturn]] void pf_room_refuse(const PfState &p, int N, int slots, uint64_t slot_bytes) {
+    const double G = 1.0 / (1 << 30);
+    const uint64_t k = (p.bytes + slot_bytes - 1) / slot_bytes;
+    char b[768];
+    snprintf(b, sizeof b, "prefill buffers need more than a quarter of the expert cache: a pass of %d positions takes %.2f GiB, the cache (%.2f GiB) "
+             "lends %.2f GiB; an expert cache of %.2f GiB or more fits it (a smaller --reserve, STBL_CACHE_HEADROOM_GIB or STBL_CACHE_RESERVE_GIB, "
+             "a larger STBL_CACHE_MAX_GIB, or more memory available)%s", N, p.bytes * G, slots * slot_bytes * G, (slots / 4) * slot_bytes * G,
+             4.0 * k * slot_bytes * G, p.auto_cap ? "; STBL_PREFILL_MAX=auto takes no shorter pass (whole sub-chunks, STBL_PF_SUB)"
+                                                 : "; or shorter passes: STBL_PREFILL_MAX=auto or a smaller STBL_PREFILL_MAX");
+    throw std::runtime_error(b);
+}
 
 void pf_borrow(stbl_model *m, PfState &p, int N) {
     ExpertCache &ec = m->ec;
@@ -87,10 +101,10 @@ void pf_borrow(stbl_model *m, PfState &p, int N) {
         pf_alloc(m, p, N, m->pf_dev);
         return;
     }
-    if (m->pft && pft_take(m, p, N)) return;  // STBL_PF_DEVTMP: device memory for this prefill, in the room of the last slots
+    if (m->pft) return pft_take(m, p, N);  // STBL_PF_DEVTMP: device memory for this prefill, in the room of the last slots (or why not)
     if (m->sp) return sp_pf_borrow(m, p, N);  // STBL_SLOT_POOLS: a run of whole slots of the pool with the most bytes
     const int k = (int)((p.bytes + ec.slot_bytes - 1) / ec.slot_bytes);
-    if (k > ec.slots / 4) throw std::runtime_error("prefill buffers need more than a quarter of the expert cache");
+    if (k > ec.slots / 4) pf_room_refuse(p, N, ec.slots, ec.slot_bytes);
     std::vector<double> cost(ec.slots, INFINITY);
     std::vector<uint64_t> key_of(ec.slots, ~0ull);
     for (int s = m->next_slot; s < ec.slots; s++) cost[s] = 0;

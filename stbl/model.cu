@@ -339,6 +339,7 @@ namespace {
 #include "core/pf_devtmp.cu"   // STBL_PF_DEVTMP, STBL_PF_KEYS: after it, so that the code before keeps its place
 #include "core/lend.cu"        // STBL_CACHE_BANDS's leases: last, likewise
 #include "core/slot_pools.cu"  // STBL_SLOT_POOLS: last, likewise
+#include "core/pf_auto.cu"     // STBL_PREFILL_MAX=auto: last, likewise
 
 }  // namespace
 

@@ -165,7 +165,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             const char *v = getenv(k);
             return v && v[0] ? atoi(v) : d;
         };
-        p.cap = std::max(1, std::min(env("STBL_PREFILL_MAX", 16384), ctx));
+        const char *pmx = getenv("STBL_PREFILL_MAX");
+        p.auto_cap = pmx && !strcmp(pmx, "auto");  // the passes' length at each prefill (core/prefill_pass.cu pf_auto_cap), 16384 the floor
+        p.cap = std::max(1, std::min(p.auto_cap ? 16384 : env("STBL_PREFILL_MAX", 16384), ctx));
         p.sub = std::max(8, std::min(env("STBL_PF_SUB", pff_load_sub(256)), p.cap));  // (STBL_PF_FAST 7 or more: core/pf_fast.cu)
         p.pool_n = env("STBL_PF_POOL", 1024);
         p.lazy = env("STBL_PF_LAZY", 1);
@@ -187,6 +189,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         fprintf(stderr, "stbl: layer-wise prefill: %d positions per pass, up to %.2f GiB borrowed from the expert cache\n", p.cap,
                 p.bytes / (double)(1 << 30));
         pff_parts_note(m);  // parts 1, 3 (STBL_PF_PARTS, modes 11, 12) that this model does not have (core/pf_fast.cu)
+        if (p.auto_cap) pf_auto_line(m, p, ctx);  // STBL_PREFILL_MAX=auto: the buffers of longer passes (counted; p's as above after)
     }
     slots = nursery_open(m, slots, expert_bytes);  // STBL_NURSERY (experimental): before the cache takes the rest
     if (m->f12 && m->nur_n) throw std::runtime_error("STBL_F12 with STBL_NURSERY is not supported");

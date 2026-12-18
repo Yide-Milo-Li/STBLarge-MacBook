@@ -48,6 +48,8 @@ struct PfState {
     uint8_t *vl_mask_d = nullptr;         // device copy of vl_mask for this pass (null when vl_n == 0)
     double t2[21] = {};  // STBL_PF_TIMING: the same time by finer parts (pf_mark; pf_pass prints them on a line of their own)
     std::vector<uint64_t> read_prev;  // STBL_PF_TIMING: the (layer, expert) keys the prefill's earlier passes read
+    int auto_cap = 0;       // STBL_PREFILL_MAX=auto: a longer prompt in the fewest passes that fit (core/pf_auto.cu pf_auto_cap)
+    size_t host_bytes = 0;  // the pinned host bytes PfAlloc::host asked for since it was last zeroed (pf_auto_cap counts with it)
     bool h_late = false;    // set by pf_pass around a pf_input whose rows pf_front takes next with nothing reading them in between (STBL_PF_PARTS P)
 };
 
@@ -67,6 +69,7 @@ struct PfAlloc {
     template <class T>
     void host(T *&ptr, size_t bytes) {
         ptr = nullptr;
+        p.host_bytes += bytes;
         if (!base) return;
         void *h;
         CK(cudaMallocHost(&h, bytes));
