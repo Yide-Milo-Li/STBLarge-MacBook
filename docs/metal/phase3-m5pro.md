@@ -1,6 +1,6 @@
 # Phase 3 — streaming MoE replay on Apple M5 Pro
 
-With every routed expert cached, the MoE sublayers of one token take **15.5 to 15.8 ms** through the expert cache on the qualified kernel pair. With the non-MoE work of a token modeled from Phase 0, that is **30 to 34 tok/s** at 100% hits. Every replayed layer equals the Phase 2 path bit for bit, and every injected fault ends as designed. The routes are synthetic: no hit rate below describes the model, and the tok/s figures are arithmetic on a measured part and a modeled part, not a decode speed.
+With every routed expert cached, the MoE sublayers of one token take **15.5 to 15.8 ms** through the expert cache on the qualified kernel pair. With the non-MoE work of a token modeled from Phase 0, that is **31 to 35 tok/s** at 100% hits. Every replayed layer equals the Phase 2 path bit for bit, and every injected fault ends as designed. The routes are synthetic: no hit rate below describes the model, and the tok/s figures are arithmetic on a measured part and a modeled part, not a decode speed.
 
 The [correctness runs](phase3-m5pro-replay-correct.json), the [forward](phase3-m5pro-replay-run1.json) and [reverse](phase3-m5pro-replay-run2.json) timing runs, the [fault suite](phase3-m5pro-faults.json) and the [summary](phase3-m5pro-summary.json) come from one session at `941c78d020a2f801f741b6598d74d34f29133c27`. The [manifest](phase3-m5pro-manifest.json) records file hashes and run IDs. The mechanics are described in [moe-replay.md](moe-replay.md) and [expert-cache.md](expert-cache.md); what Phase 4 takes over is in the [handoff](phase3-handoff.md).
 
@@ -39,7 +39,7 @@ Per token, forward / reverse run, in ms. "Covered" is the share of lookups that 
 
 The spread is the difference of the two runs' wall p50 over the smaller one. All six cells are inside the 5% the phase asked for. The two cells that issue demand reads on the critical path differ most.
 
-- **The qualified pair saves 3.9 ms a token** against the scalar pair at 100% hits, all of it GPU time (8.5 against 11.8 ms).
+- **The qualified pair saves 3.9 to 4.2 ms a token** against the scalar pair at 100% hits. Of that, 3.3 to 3.4 ms are GPU time (8.5 against 11.8 ms).
 - **Of the 15.5 to 15.8 ms, 8.5 ms are GPU time.** Another 5.8 to 6.0 ms pass between commit and completion of the 41 batches without the GPU working, and 1.3 ms are host work.
 - **Seventeen misses a token cost about 20 ms.** Most of it is waiting for reads (15.6 to 16.2 ms); GPU time also rises by 3 to 4 ms, for a reason that was not measured.
 - **Perfect hints one layer ahead remove about two thirds of that**, not all: the read wait falls to 6.9 ms, because a hint one layer ahead leaves a read less time than it needs.
@@ -50,10 +50,12 @@ The spread is the difference of the two runs' wall p50 over the smaller one. All
 
 The work of a token outside the MoE sublayers (attention, GDN, the resident linears, the output head) does not run on Metal before Phase 4. It is modeled as in the [Phase 0 baseline](phase0-m5pro-baseline.md): the bytes a token reads, at the bandwidth behind that document's 40.21 tok/s BF16 ceiling (283.8 GB/s).
 
-| Bound | Bytes per token outside the experts | Modeled time |
+Phase 0 counts every byte outside the routed experts. The replay runs each layer's router and shared expert, so its measured time already pays for them, and their bytes are taken out of the modeled part: 0.042 GB of routers and 0.252 GB of shared experts in BF16. The shared experts are resident linears. Their packed size is not read from the store; it is taken at the resident linears' own ratio of packed to BF16 bytes (2.70 to 3.86 GB), which gives 0.176 GB.
+
+| Bound | Bytes per token in the modeled part | Modeled time |
 |---|---:|---:|
-| Resident linears at their packed F11 bytes | 3.885 GB | 13.69 ms |
-| Resident linears at the bytes of the same weights in BF16 | 5.045 GB | 17.78 ms |
+| Resident linears at their packed F11 bytes | 3.667 GB | 12.92 ms |
+| Resident linears at the bytes of the same weights in BF16 | 4.751 GB | 16.74 ms |
 
 Phase 2.7 found that F11 kernels do not reach bandwidth on packed bytes, so the second bound is the likelier one.
 
@@ -61,16 +63,18 @@ A token is then the measured mean of the MoE sublayers and their reads plus the 
 
 | Cell | Measured: MoE and I/O, mean | tok/s, packed bound | tok/s, BF16-equivalent bound |
 |---|---:|---:|---:|
-| All hits | 15.80 / 15.52 ms | 33.9 / 34.2 | 29.8 / 30.0 |
-| All hits, scalar pair | 19.67 / 19.68 ms | 30.0 / 30.0 | 26.7 / 26.7 |
-| No prefetch, 94.7% covered | 36.32 / 37.77 ms | 20.0 / 19.4 | 18.5 / 18.0 |
-| Oracle, 99.9% covered | 23.04 / 22.99 ms | 27.2 / 27.3 | 24.5 / 24.5 |
-| Previous token's routes | 37.78 / 38.78 ms | 19.4 / 19.1 | 18.0 / 17.7 |
-| Look-ahead, 8 guesses | 32.74 / 32.60 ms | 21.5 / 21.6 | 19.8 / 19.9 |
+| All hits | 15.80 / 15.52 ms | 34.8 / 35.2 | 30.7 / 31.0 |
+| All hits, scalar pair | 19.67 / 19.68 ms | 30.7 / 30.7 | 27.5 / 27.5 |
+| No prefetch, 94.7% covered | 36.32 / 37.77 ms | 20.3 / 19.7 | 18.9 / 18.3 |
+| Oracle, 99.9% covered | 23.04 / 22.99 ms | 27.8 / 27.9 | 25.1 / 25.2 |
+| Previous token's routes | 37.78 / 38.78 ms | 19.7 / 19.3 | 18.3 / 18.0 |
+| Look-ahead, 8 guesses | 32.74 / 32.60 ms | 21.9 / 22.0 | 20.2 / 20.3 |
+
+The first version of this report left the routers and the shared experts in the modeled part as well, which counted them twice and gave 30 to 34 tok/s at 100% hits. The summary file was written again from the archived runs with the corrected model. The run files are the session's, unchanged.
 
 What the estimate assumes:
 
-- **Only the first row is independent of the trace.** It is the ceiling of this structure at 100% hits: 30 to 34 tok/s. The other rows show what a given number of misses costs with these mechanics. Their hit rates are the generator's.
+- **Only the first row is independent of the trace.** It is the ceiling of this structure at 100% hits: 31 to 35 tok/s. The other rows show what a given number of misses costs with these mechanics. Their hit rates are the generator's.
 - **The modeled part is not measured on Metal.** It assumes the non-MoE work runs at memory bandwidth and adds no host wait of its own.
 - **The two parts are added as if they did not overlap.** In a real layer the reads for the next experts would overlap the non-MoE work, which the replay does not have. That makes the rows with misses pessimistic.
 - **The machine has nothing else to hold.** With 8 GiB taken by another process the same replay was 1.68 times slower ([moe-replay.md](moe-replay.md#faults-and-memory-pressure)).
