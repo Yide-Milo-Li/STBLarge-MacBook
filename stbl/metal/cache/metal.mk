@@ -32,7 +32,7 @@ PAIRS ?= selected,scalar
 CHECKS ?= records,full_scan
 REPORT ?= $(BUILD_DIR)/phase3-stream.json
 
-STREAM_SRCS := expert_cache.cpp slot_table.cpp eviction.cpp posix_files.cpp \
+STREAM_SRCS := expert_cache.cpp slot_table.cpp eviction.cpp posix_files.cpp fault_source.cpp \
 	$(QWEN4_METAL_DIR)/expert_stream.cpp \
 	$(QWEN4_METAL_DIR)/routed_plan.cpp \
 	$(QWEN4_METAL_DIR)/routed_experts.cpp \
@@ -77,7 +77,18 @@ REPLAY_SRCS := $(STREAM_SRCS) cache_sim.cpp route_trace.cpp \
 	$(QWEN4_METAL_DIR)/route_select.cpp
 REPLAY_HDRS := $(STREAM_HDRS) $(TEST_COMPUTE_DIR)/host_env.h
 
-.PHONY: all build test-metal check replay check-replay synth-trace clean
+# The fault suite and the pressure run (docs/metal/moe-replay.md). The read faults act in
+# FAULT_LAYER (empty: the middle layer) with caches of FAULT_CAPACITY slots, small so that every
+# token reads; the suite writes its own traces of SYNTH_SHAPE. FAULT_CASES runs only the named
+# cases. The pressure run replays TRACE with and without PRESSURE_GIB GiB held by another process.
+FAULT_LAYER ?=
+FAULT_CAPACITY ?= 64
+FAULT_CASES ?=
+PRESSURE_GIB ?= 8
+STORE_ARGS = --ckpt $(call quote,$(CKPT_CLEAN)) --f11 $(call quote,$(F11_DIR)) --f11res $(call quote,$(F11RES_DIR)) \
+	--spec $(call quote,$(SPEC))
+
+.PHONY: all build test-metal check replay check-replay synth-trace test-faults test-pressure clean
 
 all: build
 
@@ -100,7 +111,10 @@ $(BUILD_DIR)/replay: $(TEST_CACHE_DIR)/replay.cpp $(REPLAY_SRCS) $(REPLAY_HDRS) 
 		"$(TEST_CACHE_DIR)/replay.cpp" "$(BUILD_DIR)/stream_dispatcher.o" "$(BUILD_DIR)/replay_host_env.o" $(REPLAY_SRCS) \
 		-framework Foundation -framework Metal -o "$@"
 
-build: $(BUILD_DIR)/test_stream $(BUILD_DIR)/replay
+$(BUILD_DIR)/mem_hog: $(TEST_CACHE_DIR)/mem_hog.cpp metal.mk | $(BUILD_DIR)
+	$(CXX) -O2 -std=c++17 -Wall -Wextra "$(TEST_CACHE_DIR)/mem_hog.cpp" -o "$@"
+
+build: $(BUILD_DIR)/test_stream $(BUILD_DIR)/replay $(BUILD_DIR)/mem_hog
 
 # Streams real expert slots through a cache of two route sets and compares every routed result
 # with directly loaded slots; then checks the report on its own.
@@ -146,6 +160,33 @@ check-replay:
 	python3 -B "$(TEST_CACHE_DIR)/check_replay_report.py" $(call quote,$(REPLAY_REPORT)) \
 		--mode $(call quote,$(MODE)) --pair $(call quote,$(PAIR))
 
+# One fault per run: a failed, short, damaged or stalled read, a cache with every slot pinned, a
+# cancelled prefetch asked for again, and a kernel file that is not the pinned one. Every report is
+# checked, and the reports already in the build directory and in docs/metal must not change.
+test-faults: $(BUILD_DIR)/replay $(KERNELS)
+	@test -n $(call quote,$(CKPT)) || { echo "CKPT is required" >&2; exit 2; }
+	$(MAKE) --no-print-directory "$(BUILD_DIR)/trace_tool"
+	python3 -B "$(TEST_CACHE_DIR)/run_replay_faults.py" --replay "$(BUILD_DIR)/replay" \
+		--trace-tool "$(BUILD_DIR)/trace_tool" --build "$(BUILD_DIR)" --protect ../../../docs/metal \
+		--kernels $(call quote,$(KERNELS)) --shape $(call quote,$(SYNTH_SHAPE)) --seed $(call quote,$(SEED)) \
+		--pair $(call quote,$(PAIR)) --capacity $(call quote,$(FAULT_CAPACITY)) \
+		$(if $(FAULT_LAYER),--layer $(call quote,$(FAULT_LAYER))) \
+		$(if $(FAULT_CASES),--cases $(call quote,$(FAULT_CASES))) $(STORE_ARGS)
+
+# The replay of TRACE alone, with PRESSURE_GIB GiB held by mem_hog, and after: the outputs must not
+# change, and the token times are recorded. It needs the machine to itself.
+test-pressure: $(BUILD_DIR)/replay $(BUILD_DIR)/mem_hog $(KERNELS)
+	@test -n $(call quote,$(CKPT)) || { echo "CKPT is required" >&2; exit 2; }
+	@test -n $(call quote,$(TRACE)) || { echo "TRACE is required: a route trace file (make synth-trace writes a synthetic one)" >&2; exit 2; }
+	python3 -B "$(TEST_CACHE_DIR)/run_replay_pressure.py" --replay "$(BUILD_DIR)/replay" --hog "$(BUILD_DIR)/mem_hog" \
+		--build "$(BUILD_DIR)" --kernels $(call quote,$(KERNELS)) --trace $(call quote,$(TRACE)) \
+		--gib $(call quote,$(PRESSURE_GIB)) --seed $(call quote,$(SEED)) --pair $(call quote,$(PAIR)) \
+		--prefetch $(call quote,$(PREFETCH)) --readers $(call quote,$(READERS)) \
+		$(if $(CAPACITY),--capacity $(call quote,$(CAPACITY))) $(if $(TOKENS),--tokens $(call quote,$(TOKENS))) \
+		$(if $(WARMUP),--warmup $(call quote,$(WARMUP))) $(if $(CHECK_EVERY),--check-every $(call quote,$(CHECK_EVERY))) \
+		$(STORE_ARGS)
+
 clean:
 	rm -f "$(BUILD_DIR)/stream_dispatcher.o" "$(BUILD_DIR)/test_stream" "$(BUILD_DIR)/phase3-stream.json" \
-		"$(BUILD_DIR)/replay_host_env.o" "$(BUILD_DIR)/replay" "$(BUILD_DIR)"/phase3-replay-*.json
+		"$(BUILD_DIR)/replay_host_env.o" "$(BUILD_DIR)/replay" "$(BUILD_DIR)/mem_hog" "$(BUILD_DIR)"/phase3-replay-*.json
+	rm -rf "$(BUILD_DIR)/faults" "$(BUILD_DIR)/pressure"

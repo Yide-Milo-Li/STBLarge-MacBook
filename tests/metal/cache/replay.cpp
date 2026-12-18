@@ -12,6 +12,19 @@
 //                    holds the wall time and its parts, the SSD bytes and the lookups' outcomes.
 //                    Nothing is compared. A --pair selected whose policy fell back is refused.
 //
+// --fault puts one fault into a correctness run (the fault suite, run_replay_faults.py):
+//   read_error:T:L        the first read layer L needs from token T on fails
+//   short_read:T:L[:N]    ... ends after N bytes (default: half a slot)
+//   flip:T:L:B            ... has one bit flipped in block B after it landed
+//   stall:T:L:MS          ... starts MS ms late; past --slot-wait-ms the token fails, below it the
+//                         run must pass with the token compared
+//   pinned:T              every slot is pinned before token T, in a cache that is full by then
+//   revive:T:L[:MS]       a look-ahead guess for layer L of token T that the layer does not route
+//                         is still being read (stalled MS ms, default 1000) when token T + 1 routes
+//                         it. The trace is edited in memory to stage this.
+// A run that fails names the token, the layer, the stage and the expert; the report's "fault" object
+// says what was injected, and what the cache held and could still load afterwards.
+//
 // Exit status: 0 passed, 1 failed, 2 bad usage. --json receives the report either way.
 
 #include <math.h>
@@ -31,6 +44,7 @@
 #include "host_env.h"
 #include "metal/cache/cache_sim.h"
 #include "metal/cache/expert_cache.h"
+#include "metal/cache/fault_source.h"
 #include "metal/cache/route_trace.h"
 #include "metal/compute/dispatcher.h"
 #include "metal/compute/types.h"
@@ -103,6 +117,8 @@ struct Args {
     bool stale = false;
     uint64_t stale_token = 0;
     uint32_t stale_layer = 0, stale_count = 0;
+    std::string fault;              // a test's fault, as given; empty for none
+    uint64_t slot_wait_ms = 60000;  // how long one layer's slots may take to load
 };
 
 bool parse_u64(const std::string &text, uint64_t &out) {
@@ -158,6 +174,8 @@ bool parse_args(int argc, char **argv, Args &a, std::string &error) {
         else if (opt == "--warmup") ok = parse_u64(val, a.warmup);
         else if (opt == "--check-every") ok = parse_u64(val, a.check_every);
         else if (opt == "--seed") ok = parse_u64(val, a.seed);
+        else if (opt == "--fault") a.fault = val;
+        else if (opt == "--slot-wait-ms") ok = parse_u64(val, a.slot_wait_ms) && a.slot_wait_ms >= 1 && a.slot_wait_ms <= 3600000;
         else if (opt == "--input-scale") {
             char *end = nullptr;
             a.input_scale = strtod(val.c_str(), &end);
@@ -196,8 +214,12 @@ bool parse_args(int argc, char **argv, Args &a, std::string &error) {
         error = "--readers and --check-every need at least 1";
         return false;
     }
-    if (a.mode == "time" && (a.stale || !a.settle)) {
-        error = "--stale-binding and --no-settle belong to --mode correct";
+    if (a.mode == "time" && (a.stale || !a.settle || !a.fault.empty())) {
+        error = "--stale-binding, --no-settle and --fault belong to --mode correct";
+        return false;
+    }
+    if (a.stale && !a.fault.empty()) {
+        error = "--stale-binding and --fault are separate runs";
         return false;
     }
     if (!stbl::metal::compute::report::safe_identifier(a.run_label.empty() ? "x" : a.run_label)) {
@@ -214,6 +236,89 @@ bool parse_prefetch(const std::string &text, cache::PrefetchMode &mode, uint32_t
     if (mode == cache::PrefetchMode::kLookahead) return parts.size() == 2 && parse_u32(parts[1], n) && n > 0;
     return parts.size() == 1;
 }
+
+// A test's fault. The first four act on one read, through the stream's fault source.
+enum class FaultKind { kNone, kReadError, kShortRead, kFlip, kStall, kPinned, kRevive };
+
+struct FaultPlan {
+    FaultKind kind = FaultKind::kNone;
+    uint64_t token = 0;
+    uint32_t layer = 0;
+    uint64_t arg = 0;
+    bool has_arg = false;
+
+    bool on() const { return kind != FaultKind::kNone; }
+    bool one_read() const {
+        return kind == FaultKind::kReadError || kind == FaultKind::kShortRead || kind == FaultKind::kFlip ||
+               kind == FaultKind::kStall;
+    }
+};
+
+const char *fault_name(FaultKind kind) {
+    switch (kind) {
+    case FaultKind::kNone: return "none";
+    case FaultKind::kReadError: return "read_error";
+    case FaultKind::kShortRead: return "short_read";
+    case FaultKind::kFlip: return "flip";
+    case FaultKind::kStall: return "stall";
+    case FaultKind::kPinned: return "pinned";
+    case FaultKind::kRevive: return "revive";
+    }
+    return "?";
+}
+
+// KIND:TOKEN[:LAYER[:ARG]], with the parts each kind takes.
+bool parse_fault(const std::string &text, FaultPlan &out) {
+    static const struct {
+        FaultKind kind;
+        size_t least, most;
+    } kinds[] = {{FaultKind::kReadError, 3, 3}, {FaultKind::kShortRead, 3, 4}, {FaultKind::kFlip, 4, 4},
+                 {FaultKind::kStall, 4, 4},     {FaultKind::kPinned, 2, 2},    {FaultKind::kRevive, 3, 4}};
+    const std::vector<std::string> parts = split(text, ':');
+    out = FaultPlan{};
+    for (const auto &k : kinds) {
+        if (parts[0] != fault_name(k.kind)) continue;
+        if (parts.size() < k.least || parts.size() > k.most || !parse_u64(parts[1], out.token)) return false;
+        if (parts.size() >= 3 && !parse_u32(parts[2], out.layer)) return false;
+        if (parts.size() == 4) {
+            if (!parse_u64(parts[3], out.arg)) return false;
+            out.has_arg = true;
+        }
+        out.kind = k.kind;
+        return true;
+    }
+    return false;
+}
+
+// What a fault did, for the report.
+struct FaultOutcome {
+    bool armed = false;  // a target was chosen
+    uint64_t token = 0;  // the token the fault acts in
+    uint32_t layer = 0, rank = 0, expert = 0;
+    std::string file;
+    uint64_t file_offset = 0;   // of the target's slot
+    uint64_t block_offset = 0;  // flip: of the damaged block in the slot
+    uint64_t arg = 0;           // the cut in bytes, the flipped byte's offset in the slot, or the delay in ms
+    uint32_t fired = 0;         // faulted reads that began
+    bool token_checked = false; // the token whose result the fault could change was compared
+    bool replay_failed = false;
+    uint64_t failed_token = 0;
+    // What a run that went on showed.
+    double read_wait_ms = 0.0;  // of the stalled token, or of the token that asked for the revived read
+    uint64_t revived_reads = 0, late_hits = 0;
+    bool read_started_before_lookup = false;
+    uint32_t pinned_slots = 0;
+    uint64_t evictions_while_pinned = 0;
+    // After a failure: the cache's state, then whether the target still loads.
+    bool inspected = false;
+    uint64_t failed_loads = 0;
+    bool key_cached = false;       // the target held a slot right after the failure
+    bool late_read_ready = false;  // ... and a ready one once the reads under way had landed
+    uint32_t busy_slots = 0;       // slots still pinned, awaited or held
+    uint32_t quarantined_slots = 0;
+    bool recovered = false, recovered_bytes_equal = false;
+    std::string recovery_error;
+};
 
 const F11GemvVariant kGdGateUp{F11DecodeKind::kDec4Words, 0u};
 const F11GemvVariant kGdDown{F11DecodeKind::kDec4Bytes, 0u};
@@ -533,7 +638,8 @@ std::string stats_json(const cache::CacheStats &s) {
     return "{\"lookups\": " + u64(s.lookups) + ", \"hits\": " + u64(s.hits) + ", \"prefetch_hits\": " + u64(s.prefetch_hits) +
            ", \"demand_misses\": " + u64(s.demand_misses) + ", \"prefetch_reads\": " + u64(s.prefetch_reads) +
            ", \"prefetch_skipped\": " + u64(s.prefetch_skipped) + ", \"wasted_prefetches\": " + u64(s.wasted_prefetches) +
-           ", \"cancelled_reads\": " + u64(s.cancelled_reads) + ", \"evictions\": " + u64(s.evictions) + ", \"loads\": " +
+           ", \"cancelled_reads\": " + u64(s.cancelled_reads) + ", \"revived_reads\": " + u64(s.revived_reads) +
+           ", \"evictions\": " + u64(s.evictions) + ", \"loads\": " +
            u64(s.loads) + ", \"failed_loads\": " + u64(s.failed_loads) + ", \"read_bytes\": " + u64(s.read_bytes) +
            ", \"quarantined_slots\": " + u64(s.quarantined_slots) + ", \"peak_pinned_slots\": " + u64(s.peak_pinned_slots) +
            ", \"read_us_per_load\": " + num(per_load(s.read_ns)) + ", \"crc_us_per_load\": " + num(per_load(s.crc_ns)) +
@@ -566,7 +672,10 @@ int usage(const std::string &error) {
             "         [--spec production|registry] [--pair selected|scalar|gd] [--capacity SLOTS]\n"
             "         [--prefetch none|oracle|previous|lookahead:N] [--readers N] [--block-check records|full_scan]\n"
             "         [--tokens N] [--seed N] [--input-scale X] [--run-label TEXT]\n"
+            "         [--slot-wait-ms N]\n"
             "         correct: [--check-every N] [--no-settle] [--stale-binding TOKEN:LAYER:COUNT]\n"
+            "                  [--fault read_error:T:L | short_read:T:L[:BYTES] | flip:T:L:BLOCK | stall:T:L:MS |\n"
+            "                           pinned:T | revive:T:L[:MS]]\n"
             "         time:    [--warmup N]\n");
     return 2;
 }
@@ -582,6 +691,22 @@ int main(int argc, char **argv) {
     if (!parse_prefetch(args.prefetch, prefetch, prefetch_n)) return usage("--prefetch is none, oracle, previous or lookahead:N");
     const bool timing = args.mode == "time";
     const bool settle = !timing && args.settle && prefetch != cache::PrefetchMode::kNone;
+    FaultPlan plan;
+    if (!args.fault.empty() && !parse_fault(args.fault, plan)) {
+        return usage("--fault is read_error:T:L, short_read:T:L[:BYTES], flip:T:L:BLOCK, stall:T:L:MS, pinned:T or revive:T:L[:MS]");
+    }
+    if ((plan.one_read() || plan.kind == FaultKind::kPinned) && prefetch != cache::PrefetchMode::kNone) {
+        return usage("a " + std::string(fault_name(plan.kind)) + " fault needs --prefetch none: the read it acts on is a demand read");
+    }
+    if (plan.kind == FaultKind::kRevive && (prefetch != cache::PrefetchMode::kLookahead || args.settle)) {
+        return usage("a revive fault needs --prefetch lookahead:N and --no-settle");
+    }
+    // Before the stream, which reads through it and must be destroyed first.
+    cache::FaultSource fault_source;
+    FaultOutcome fo;
+    cache::ExpertKey fault_key;
+    std::vector<std::pair<uint32_t, uint64_t>> fault_pins;  // slot and generation of every pin a pinned fault took
+    uint64_t evictions_at_pin = 0;
 
     std::string stage = "dispatcher_create", device, kernel_sha, revision, trace_sha;
     const std::string started = stbl::metal::compute::report::utc_now_iso();
@@ -650,7 +775,8 @@ int main(int argc, char **argv) {
              json_escape(f11_gemv_variant_name(pair.gate_up)) + ", \"down\": " + json_escape(f11_gemv_variant_name(pair.down)) +
              ", \"policy_qualified\": " + (pair.qualified ? "true" : "false") + ", \"input_seed\": " + u64(args.seed) +
              ", \"input_scale\": " + num(args.input_scale, 6) + ", \"tokens\": " + u64(tokens) + ", \"warmup_tokens\": " +
-             u64(warmup) + ", \"check_every\": " + u64(timing ? 0 : args.check_every) + "},\n";
+             u64(warmup) + ", \"check_every\": " + u64(timing ? 0 : args.check_every) + ", \"slot_wait_ms\": " +
+             u64(args.slot_wait_ms) + "},\n";
         j += "  \"replayed_tokens\": " + u64(replayed) + ",\n";
         j += "  \"batches_per_token\": " + u64(layers ? layers + 1 : 0) + ",\n";
         j += "  \"dispatches_per_token\": " + u64(dispatches_per_token) + ",\n";
@@ -705,6 +831,34 @@ int main(int argc, char **argv) {
             j += ",\n      \"read_bytes\": " + ints(s_bytes) + ",\n      \"hits\": " + ints(s_hits) +
                  ",\n      \"prefetch_hits\": " + ints(s_prefetch_hits) + ",\n      \"demand_misses\": " + ints(s_misses) +
                  ",\n      \"late_prefetch_hits\": " + ints(s_late) + ",\n      \"stalled_layers\": " + ints(s_stalled) + "\n    }\n  },\n";
+        }
+        if (!plan.on()) {
+            j += "  \"fault\": null,\n";
+        } else {
+            const auto flag = [](bool b) { return std::string(b ? "true" : "false"); };
+            // A stall the layer's deadline covers, and a revived read, leave the run to pass.
+            const bool survives = plan.kind == FaultKind::kRevive ||
+                                  (plan.kind == FaultKind::kStall && plan.arg <= args.slot_wait_ms);
+            j += "  \"fault\": {\"asked\": " + json_escape(args.fault) + ", \"kind\": " + json_escape(fault_name(plan.kind)) +
+                 ", \"expect\": " + json_escape(survives ? "pass" : "fail") + ", \"armed\": " + flag(fo.armed) +
+                 ", \"fired\": " + u64(fo.fired) + ",\n            \"token\": " + u64(fo.token) + ", \"layer\": " + u64(fo.layer) +
+                 ", \"rank\": " + u64(fo.rank) + ", \"expert\": " + u64(fo.expert) + ", \"file\": " + json_escape(fo.file) +
+                 ", \"file_offset\": " + u64(fo.file_offset) + ", \"block_offset\": " + u64(fo.block_offset) + ", \"arg\": " +
+                 u64(fo.arg) + ",\n            \"token_checked\": " + flag(fo.token_checked) + ", \"replay_failed\": " +
+                 flag(fo.replay_failed) + ", \"failed_token\": " + u64(fo.failed_token) +
+                 ",\n            \"observed\": {\"read_wait_ms\": " + num(fo.read_wait_ms) + ", \"revived_reads\": " +
+                 u64(fo.revived_reads) + ", \"late_hits\": " + u64(fo.late_hits) + ", \"read_started_before_lookup\": " +
+                 flag(fo.read_started_before_lookup) + ", \"pinned_slots\": " + u64(fo.pinned_slots) +
+                 ", \"evictions_while_pinned\": " + u64(fo.evictions_while_pinned) + "},\n            \"after\": ";
+            if (!fo.inspected) {
+                j += "null},\n";
+            } else {
+                j += "{\"failed_loads\": " + u64(fo.failed_loads) + ", \"key_cached\": " + flag(fo.key_cached) +
+                     ", \"late_read_ready\": " + flag(fo.late_read_ready) + ", \"busy_slots\": " + u64(fo.busy_slots) +
+                     ", \"quarantined_slots\": " + u64(fo.quarantined_slots) + ", \"recovered\": " + flag(fo.recovered) +
+                     ", \"recovered_bytes_equal\": " + flag(fo.recovered_bytes_equal) + ", \"recovery_error\": " +
+                     json_escape(g_paths.apply(fo.recovery_error)) + "}},\n";
+            }
         }
         j += "  \"checks\": " + u64(g_checks) + ",\n";
         j += "  \"failures\": [";
@@ -784,6 +938,7 @@ int main(int argc, char **argv) {
     stream_config.readers = args.readers;
     stream_config.block_check = args.block_check == "records" ? F11KBlockCheck::kRecords : F11KBlockCheck::kFullScan;
     stream_config.sample_seed = args.seed;
+    if (plan.on()) stream_config.fault_source = &fault_source;
     std::unique_ptr<ExpertStream> stream;
     if (!ExpertStream::open(*disp, *store, stream_config, stream, error)) return finish(error);
     sample_blocks = stream->sample_report().expert_blocks_compared;
@@ -797,11 +952,227 @@ int main(int argc, char **argv) {
     replay_config.settle_prefetch = settle;
     replay_config.input_seed = args.seed;
     replay_config.input_scale = static_cast<float>(args.input_scale);
+    replay_config.slot_wait_ms = static_cast<int64_t>(args.slot_wait_ms);
     std::unique_ptr<MoeReplay> replay;
     if (!MoeReplay::open(*disp, *store, *stream, replay_config, replay, error)) return finish(error);
     if (!replay->accepts(trace, error)) return finish(error);
     resident_bytes = replay->resident_bytes();
     dispatches_per_token = replay->dispatches_per_token();
+
+    // The fault's place in the run, and for a revived read the trace that stages it.
+    const uint64_t first = trace.prefill_records;
+    const uint32_t top_k = shape.routed.top_k;
+    const auto fault_target = [&](uint64_t token, uint32_t layer, uint32_t rank, uint32_t expert) {
+        fault_key = cache::ExpertKey{0, layer, expert};
+        const StoreSlotCatalog::Entry *e = stream->catalog().entry(fault_key);
+        fo.armed = true;
+        fo.token = token;
+        fo.layer = layer;
+        fo.rank = rank;
+        fo.expert = expert;
+        fo.file = fault_source.name(e->source.file);
+        fo.file_offset = e->source.offset;
+        return e;
+    };
+    if (plan.on()) {
+        stage = "fault_setup";
+        if (plan.token >= tokens || (plan.kind != FaultKind::kPinned && plan.layer >= layers)) {
+            return finish("--fault names a token or a layer the run does not have");
+        }
+        if (plan.kind == FaultKind::kFlip && plan.arg >= cache::kSlotBlocks) return finish("a slot has no block " + u64(plan.arg));
+        if (plan.kind == FaultKind::kShortRead && plan.has_arg && plan.arg >= slot_bytes) {
+            return finish("a short read ends before the slot's " + u64(slot_bytes) + " bytes");
+        }
+        if ((plan.kind == FaultKind::kStall || plan.kind == FaultKind::kRevive) && plan.has_arg &&
+            (plan.arg == 0 || plan.arg > 600000)) {
+            return finish("a stall takes 1 to 600000 ms");
+        }
+    }
+    if (plan.kind == FaultKind::kRevive) {
+        const uint32_t L = plan.layer, experts = shape.routed.num_experts;
+        const uint64_t guess_record = first + plan.token, next_record = guess_record + 1;
+        const auto compared = [&](uint64_t t) { return t % args.check_every == 0 || t + 1 == tokens; };
+        if (L == 0 || plan.token + 1 >= tokens || prefetch_n >= experts) {
+            return finish("a revive fault needs a layer above 0, a token after its own and fewer guesses than experts");
+        }
+        // The comparison of token T would outlast the stalled read, and token T + 1 is the one it can change.
+        if (compared(plan.token) || !compared(plan.token + 1)) {
+            return finish("a revive fault needs token " + u64(plan.token) + " left uncompared and token " + u64(plan.token + 1) +
+                          " compared, as --tokens " + u64(plan.token + 2) + " --check-every " + u64(plan.token + 2) + " does");
+        }
+        // An expert layer L routes in no token up to T + 1, so nothing has read it: its first read
+        // is the guess of token T.
+        std::vector<uint8_t> routed(experts, 0);
+        for (uint64_t r = first; r <= next_record; ++r)
+            for (uint32_t rank = 0; rank < top_k; ++rank) routed[trace.route(r, L)[rank]] = 1;
+        uint32_t expert = 0;
+        while (expert < experts && routed[expert]) ++expert;
+        if (expert == experts) return finish("layer " + u64(L) + " routes every expert by token " + u64(plan.token + 1));
+        // Layer L's scores on layer L - 1's input: the expert ranks first in token T and last in
+        // every other token, so only token T guesses it. Token T + 1 then routes it.
+        const float *bias = trace.header.bias.data() + static_cast<uint64_t>(L) * experts;
+        for (uint64_t r = first; r <= next_record; ++r) {
+            float *scores = trace.lookahead1.data() + (r * layers + (L - 1)) * experts;
+            bool any = false;
+            float lo = 0.0f, hi = 0.0f;
+            for (uint32_t j = 0; j < experts; ++j) {
+                if (j == expert) continue;
+                const float v = scores[j] + bias[j];
+                lo = any ? std::min(lo, v) : v;
+                hi = any ? std::max(hi, v) : v;
+                any = true;
+            }
+            scores[expert] = (r == guess_record ? hi + 1.0f : lo - 1.0f) - bias[expert];
+        }
+        trace.ids[(next_record * layers + L) * top_k + (top_k - 1)] = static_cast<uint16_t>(expert);
+        if (!cache::validate_route_trace(trace, error)) return finish("the edited trace: " + error);
+        if (cache::lookahead_top(trace, guess_record, L - 1, 1, prefetch_n).front() != expert) {
+            return finish("the edited scores do not rank expert " + u64(expert) + " first");
+        }
+        // No other token may guess it: token T + 1 has to ask for it through its lookup.
+        for (uint64_t r = first; r <= next_record; ++r) {
+            if (r == guess_record) continue;
+            const std::vector<uint32_t> guess = cache::lookahead_top(trace, r, L - 1, 1, prefetch_n);
+            if (std::find(guess.begin(), guess.end(), expert) != guess.end()) {
+                return finish("the edited scores let token " + u64(r - first) + " guess expert " + u64(expert) + " too");
+            }
+        }
+
+        const StoreSlotCatalog::Entry *e = fault_target(plan.token, L, top_k - 1, expert);
+        fo.arg = plan.has_arg ? plan.arg : 1000;
+        cache::ReadFault f;
+        f.kind = cache::ReadFaultKind::kStall;
+        f.file = e->source.file;
+        f.offset = e->source.offset;
+        f.bytes = slot_bytes;
+        f.arg = fo.arg;
+        fault_source.arm(f);
+        // The batch that runs layer L - 1's routed experts is committed after the guess for L was
+        // hinted and before L's lookup settles it as wasted: the guess's read must be under way by then.
+        replay->set_commit_hook([&, guess_record](uint64_t record, uint32_t layer, uint32_t attempt,
+                                                  const std::vector<ReadyExpertSlot> &) {
+            if (record == guess_record && layer + 1 == plan.layer && attempt == 0) {
+                fo.read_started_before_lookup = fault_source.wait_fired(1, 5000);
+            }
+        });
+    }
+    // Chooses the target of a fault once the cache's contents at the start of token t are known.
+    // False with `error` set when the fault cannot be staged.
+    const auto arm_fault = [&](uint64_t t) {
+        cache::ExpertCache &c = stream->cache();
+        const uint64_t record = first + t;
+        if (plan.kind == FaultKind::kPinned) {
+            if (c.free_slots() != 0) {
+                error = "the cache still has " + u64(c.free_slots()) + " free slots at token " + u64(t) +
+                        ": a miss would take one. Lower --capacity";
+                return false;
+            }
+            for (uint32_t s = 0; s < capacity; ++s) {
+                const cache::SlotInfo info = c.slot(s);
+                std::string why;
+                if (info.state != cache::SlotState::kReady) continue;
+                if (!c.pin(s, info.generation, why)) {
+                    error = "pinning slot " + u64(s) + ": " + why;
+                    return false;
+                }
+                fault_pins.emplace_back(s, info.generation);
+            }
+            fo.pinned_slots = static_cast<uint32_t>(fault_pins.size());
+            evictions_at_pin = c.stats().evictions;
+            // Nothing loads or leaves now: the token's first routed expert without a slot is the
+            // lookup that must fail.
+            for (uint32_t layer = 0; layer < layers && !fo.armed; ++layer) {
+                for (uint32_t rank = 0; rank < top_k && !fo.armed; ++rank) {
+                    const uint32_t expert = trace.route(record, layer)[rank];
+                    if (c.find(cache::ExpertKey{0, layer, expert}) == cache::kNoSlot) fault_target(t, layer, rank, expert);
+                }
+            }
+            if (!fo.armed) error = "token " + u64(t) + " routes only cached experts";
+            return fo.armed;
+        }
+        // With no prefetch, an expert of layer L without a slot now is read at layer L of this token.
+        for (uint32_t rank = 0; rank < top_k; ++rank) {
+            const uint32_t expert = trace.route(record, plan.layer)[rank];
+            if (c.find(cache::ExpertKey{0, plan.layer, expert}) != cache::kNoSlot) continue;
+            const StoreSlotCatalog::Entry *e = fault_target(t, plan.layer, rank, expert);
+            cache::ReadFault f;
+            f.file = e->source.file;
+            f.offset = e->source.offset;
+            f.bytes = slot_bytes;
+            switch (plan.kind) {
+            case FaultKind::kReadError:
+                f.kind = cache::ReadFaultKind::kError;
+                break;
+            case FaultKind::kShortRead:
+                f.kind = cache::ReadFaultKind::kShort;
+                f.arg = plan.has_arg ? plan.arg : slot_bytes / 2;
+                break;
+            case FaultKind::kFlip:
+                f.kind = cache::ReadFaultKind::kFlip;
+                fo.block_offset = e->source.blocks[plan.arg].offset;
+                f.arg = fo.block_offset + e->source.blocks[plan.arg].bytes / 2;
+                break;
+            default:
+                f.kind = cache::ReadFaultKind::kStall;
+                f.arg = plan.arg;
+                break;
+            }
+            fo.arg = f.arg;
+            fault_source.arm(f);
+            break;
+        }
+        return true;
+    };
+    // After a token failed under a fault: what the cache holds, then whether the target still
+    // loads with the store's bytes.
+    const auto inspect_fault = [&](uint64_t t) {
+        cache::ExpertCache &c = stream->cache();
+        std::string why;
+        fo.replay_failed = true;
+        fo.failed_token = t;
+        fo.fired = fault_source.fired();
+        if (!fault_pins.empty()) {
+            fo.evictions_while_pinned = c.stats().evictions - evictions_at_pin;
+            for (const auto &p : fault_pins) c.unpin(p.first, p.second, why);
+            fault_pins.clear();
+        }
+        if (!fo.armed) return;
+        fo.inspected = true;
+        fo.key_cached = c.find(fault_key) != cache::kNoSlot;
+        // A read that outlived its deadline lands now.
+        c.drain();
+        const uint32_t held = c.find(fault_key);
+        fo.late_read_ready = held != cache::kNoSlot && c.slot(held).state == cache::SlotState::kReady;
+        for (uint32_t s = 0; s < capacity; ++s) {
+            const cache::SlotInfo info = c.slot(s);
+            fo.busy_slots += info.pins != 0 || info.waiters != 0 || info.holds != 0;
+        }
+        const cache::CacheStats st = c.stats();
+        fo.failed_loads = st.failed_loads;
+        fo.quarantined_slots = st.quarantined_slots;
+        // The fault is still armed and spent: it acts on one load.
+        cache::RouteLease lease;
+        if (!c.acquire(&fault_key, 1, lease, why)) {
+            fo.recovery_error = why;
+            return;
+        }
+        if (c.wait(lease, 60000, why) == cache::WaitResult::kReady) {
+            fo.recovered = true;
+            ExpertDescriptor d;
+            Error werr;
+            std::vector<uint8_t> want(static_cast<size_t>(slot_bytes));
+            if (store->locate_expert(ExpertGroup::kMain, fault_key.layer, fault_key.expert, d, werr) &&
+                d.slot_range.length == slot_bytes && store->read_into(d.slot_range, want.data(), want.size(), werr)) {
+                fo.recovered_bytes_equal =
+                    memcmp(bytes_of(stream->slots()) + lease.slots()[0].buffer_offset, want.data(), want.size()) == 0;
+            } else {
+                fo.recovery_error = "the store's bytes: " + werr.format();
+            }
+        } else {
+            fo.recovery_error = why;
+        }
+        c.release(lease);
+    };
 
     // What the simulator says a cache of this size does on the same records, from a cold start.
     {
@@ -840,12 +1211,21 @@ int main(int argc, char **argv) {
     }
 
     stage = "replay";
-    const uint64_t first = trace.prefill_records;
     const auto t_start = std::chrono::steady_clock::now();
     auto t_timed = t_start;
     for (uint64_t t = 0; t < tokens; ++t) {
         const uint64_t record = first + t;
         const bool checked = !timing && (t % args.check_every == 0 || t + 1 == tokens);
+        if ((plan.one_read() || plan.kind == FaultKind::kPinned) && !fo.armed && t >= plan.token && !arm_fault(t)) {
+            stage = "fault_setup";
+            std::string ignored;
+            for (const auto &p : fault_pins) stream->cache().unpin(p.first, p.second, ignored);
+            fault_pins.clear();
+            totals = stream->cache().stats();
+            return finish(error);
+        }
+        // The token whose result the fault could change: the one after the guess for a revived read.
+        if (fo.armed && t == fo.token + (plan.kind == FaultKind::kRevive ? 1 : 0)) fo.token_checked = checked;
         if (checked) replay->poison(0xEE);
         if (timing && t == warmup) {
             timed_before = stream->cache().stats();
@@ -855,10 +1235,16 @@ int main(int argc, char **argv) {
         if (timing && t >= warmup) before = stream->cache().stats();
         MoeTokenReport tr;
         if (!replay->run_token(trace, record, tr, error)) {
+            if (plan.on()) inspect_fault(t);
             totals = stream->cache().stats();
             return finish(error);
         }
         ++replayed;
+        if (fo.armed && plan.kind == FaultKind::kStall && t == fo.token) fo.read_wait_ms = tr.read_wait_us / 1e3;
+        if (plan.kind == FaultKind::kRevive && t == fo.token + 1) {
+            fo.read_wait_ms = tr.read_wait_us / 1e3;
+            fo.late_hits = tr.late_hits;
+        }
         rebuilt += tr.rebuilt_batches;
         if (timing && t >= warmup) {
             const cache::CacheStats after = stream->cache().stats();
@@ -908,6 +1294,37 @@ int main(int argc, char **argv) {
     if (timing) {
         timed_after = totals;
         timed_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_timed).count();
+    }
+
+    if (plan.on()) {
+        // The run went on to its end: only a stall inside the deadline and a revived read may.
+        stage = "fault";
+        std::string ignored;
+        for (const auto &p : fault_pins) stream->cache().unpin(p.first, p.second, ignored);
+        fault_pins.clear();
+        fo.fired = fault_source.fired();
+        fo.revived_reads = totals.revived_reads;
+        const std::string name = fault_name(plan.kind);
+        const bool survives =
+            plan.kind == FaultKind::kRevive || (plan.kind == FaultKind::kStall && plan.arg <= args.slot_wait_ms);
+        check(fo.armed, "fault armed", "no lookup of layer " + u64(plan.layer) + " from token " + u64(plan.token) +
+                                           " on needed a read: the " + name + " fault had no target");
+        if (fo.armed) {
+            check(survives, "fault", "the run went on past its " + name + " fault");
+            check(fo.fired == 1, "fault fired", u64(fo.fired) + " faulted reads began, expected 1");
+            check(fo.token_checked, "fault compared", "the token the fault acted on was not compared; use --check-every 1");
+        }
+        if (fo.armed && plan.kind == FaultKind::kStall) {
+            check(fo.read_wait_ms >= 0.9 * static_cast<double>(fo.arg), "stall seen",
+                  "token " + u64(fo.token) + " waited " + num(fo.read_wait_ms) + " ms for its reads, the stall was " +
+                      u64(fo.arg) + " ms");
+        }
+        if (plan.kind == FaultKind::kRevive) {
+            check(fo.read_started_before_lookup && fo.revived_reads >= 1 && fo.late_hits >= 1, "revived",
+                  "the guess's read was " + std::string(fo.read_started_before_lookup ? "" : "not ") +
+                      "under way before its layer's lookup; " + u64(fo.revived_reads) + " cancelled reads were asked for again, " +
+                      u64(fo.late_hits) + " lookups of token " + u64(fo.token + 1) + " found a slot still loading");
+        }
     }
 
     stage = "checks";

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Checks one report of the streaming MoE replay (tests/metal/cache/replay.cpp) on its own.
 
-  check_replay_report.py REPORT --mode correct|time --pair selected|scalar|gd [--rebuilt N]
+  check_replay_report.py REPORT --mode correct|time --pair selected|scalar|gd [--rebuilt N] [--fault]
 
 The report must have passed, describe the run that was asked for, and agree with itself: the
 counters add up, the cache's counts are the simulator's wherever the two are comparable, a
 correctness run compared every layer of every token it had to and found no differing byte, and a
-timing run's summaries are the quantiles of the samples it holds. Needs only Python.
+timing run's summaries are the quantiles of the samples it holds. A run that carried a test's
+fault is refused unless --fault says one was meant; check_fault_report.py judges the fault itself.
+Needs only Python.
 """
 import argparse
 import json
@@ -69,6 +71,8 @@ def check_common(r, args):
     need(cfg["capacity"] >= top_k + cfg["prefetch_round"], "the capacity is below a route set and a prefetch round")
     need(cfg["cache_bytes"] == cfg["capacity"] * cfg["slot_bytes"], "cache_bytes is not capacity x slot_bytes")
     need(cfg["block_check"] in ("records", "full_scan"), "unknown block check")
+    need(cfg["slot_wait_ms"] >= 1, "no deadline for a layer's slots")
+    need((r["fault"] is not None) == bool(args.fault), "the run carried a fault that was not asked for, or none where one was")
     need(0 < cfg["tokens"] <= trace["decode_records"] and r["replayed_tokens"] == cfg["tokens"], "not every token was replayed")
     need(r["sample_expert_blocks"] >= 2 * layers, "the store's sample verification did not cover every layer")
 
@@ -84,6 +88,9 @@ def check_common(r, args):
          "the bytes read are not between the loads' and the issued reads'")
     # Every hinted read settles at its layer's lookup, as a prefetch hit or as wasted.
     need(cache["prefetch_hits"] + cache["wasted_prefetches"] == cache["prefetch_reads"], "the prefetch reads did not all settle")
+    # Only a wasted guess is cancelled, and only a cancelled read can be asked for again.
+    need(cache["revived_reads"] + cache["cancelled_reads"] <= cache["wasted_prefetches"],
+         "more reads were cancelled or revived than guesses were wasted")
 
     sim = r["simulator"]
     need(sim is not None and sim["accesses"] == accesses, "the simulator did not run the same lookups")
@@ -175,24 +182,33 @@ def check_time(r, args, layers, top_k):
             f"{covered:.1%} of lookups without a demand read")
 
 
+def check_text(text, mode, pair, rebuilt=0, fault=False):
+    """Checks a report's text. Returns the problems found and a one-line summary of the run."""
+    args = argparse.Namespace(mode=mode, pair=pair, rebuilt=rebuilt, fault=fault)
+    del errors[:]
+    line = ""
+    # A report names no place on the machine that made it.
+    need(re.search(r"/Users/|/home/|[A-Za-z]:\\\\", text) is None, "the report holds a local path")
+    try:
+        r = json.loads(text)
+        layers, top_k = check_common(r, args)
+        line = check_correct(r, args, layers) if mode == "correct" else check_time(r, args, layers, top_k)
+    except (KeyError, TypeError, ValueError) as e:
+        errors.append(f"a field is missing or of the wrong type: {e!r}")
+    return list(errors), line
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("report")
     ap.add_argument("--mode", required=True, choices=("correct", "time"))
     ap.add_argument("--pair", required=True, choices=sorted(PAIRS))
     ap.add_argument("--rebuilt", type=int, default=0, help="batches a test's stale-binding injection had encoded again")
+    ap.add_argument("--fault", action="store_true", help="the run carried a test's fault and had to pass all the same")
     args = ap.parse_args()
     with open(args.report, encoding="utf-8") as f:
         text = f.read()
-    r = json.loads(text)
-    # A report names no place on the machine that made it.
-    need(re.search(r"/Users/|/home/|[A-Za-z]:\\\\", text) is None, "the report holds a local path")
-    try:
-        layers, top_k = check_common(r, args)
-        line = check_correct(r, args, layers) if args.mode == "correct" else check_time(r, args, layers, top_k)
-    except (KeyError, TypeError) as e:
-        errors.append(f"a field is missing or of the wrong type: {e!r}")
-        line = ""
+    _, line = check_text(text, args.mode, args.pair, args.rebuilt, args.fault)
     if errors:
         for e in errors:
             print(f"FAIL {e}", file=sys.stderr)

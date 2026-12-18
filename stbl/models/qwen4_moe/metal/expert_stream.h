@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "metal/cache/expert_cache.h"
+#include "metal/cache/fault_source.h"
 #include "metal/cache/posix_files.h"
 #include "metal/compute/dispatcher.h"
 #include "metal/compute/types.h"
@@ -117,6 +118,9 @@ struct ExpertStreamConfig {
     // same open store may turn it off.
     bool sample_store = true;
     uint64_t sample_seed = 1;
+    // A test's injection (metal/cache/fault_source.h): when set, the cache reads the layer files
+    // through it. It must outlive the stream.
+    stbl::metal::cache::FaultSource *fault_source = nullptr;
 };
 
 class ExpertStream {

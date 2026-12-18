@@ -116,7 +116,7 @@ public:
     bool accepts(const stbl::metal::cache::RouteTrace &trace, std::string &error) const;
 
     // Replays one record of a trace accepts() passed. On failure `error` names the token, the
-    // layer and the stage (select, acquire, read, slots, encode, commit, wait); the slots the
+    // layer and the stage (select, acquire, prefetch, load, slots, encode, commit, wait); the slots the
     // failed batch may still read are quarantined, any others released, and the replay refuses
     // further tokens.
     bool run_token(const stbl::metal::cache::RouteTrace &trace, uint64_t record, MoeTokenReport &report, std::string &error);
