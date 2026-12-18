@@ -2,6 +2,7 @@
 // split_engine.py: not a compile unit: stbl/model.cu includes it in the original order, inside the anonymous namespace.
 
 void head_rows_open(stbl_model *m);  // STBL_HEAD_ROWS: at the end of model.cu
+double ds_pf_rows_reserve_gib(const stbl_model *m);  // models/deepseek_v41/pf_reserve.cu: at the end of model.cu
 
 // The expert cache's slots from MemAvailable (load), no more than it can fill: every expert of its groups (those their owner does not
 // keep resident), the slots the layer-wise prefill borrows, and a forward's own (load's condition after the allocation: its routed
@@ -213,9 +214,11 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         const char *hr = getenv("STBL_CACHE_HEADROOM_GIB"), *rs = getenv("STBL_CACHE_RESERVE_GIB");
         const double clr = cl_pf_load_reserve_gib(m, m->lwp ? m->lwp->cap : 0);  // STBL_CLUSTER_WORKER set at the load: room for a split prefill's buffers (core/cluster.cu)
         const double pfr = pff_load_reserve_gib();  // STBL_PF_FAST set at the load: room for cuBLAS and its arena (core/pf_fast.cu)
+        const double kvr = ds_pf_rows_reserve_gib(m);  // and for the attention rows' BF16 copies, which grow with the context
         const double vrr = m->recipe->load_reserve_gib(m, dir);  // the recipe's own later allocations (a vision tower)
-        const double head = (hr && hr[0] ? atof(hr) : kTurboBaseGiB + (double)ctx * kHostPerPos / (1LL << 30)) + (rs && rs[0] ? atof(rs) : 0.0) + pfr + clr + vrr;
+        const double head = (hr && hr[0] ? atof(hr) : kTurboBaseGiB + (double)ctx * kHostPerPos / (1LL << 30)) + (rs && rs[0] ? atof(rs) : 0.0) + pfr + clr + vrr + kvr;
         if (pfr > 0) fprintf(stderr, "stbl: STBL_PF_FAST: %.2f GiB kept out of the expert cache for cuBLAS and its arena\n", pfr);
+        if (kvr > 0) fprintf(stderr, "stbl: STBL_PF_FAST: %.2f GiB more kept out of the expert cache for the attention rows' BF16 copies (ctx %d)\n", kvr, ctx);
         if (clr > 0) fprintf(stderr, "stbl: cluster: %.2f GiB kept out of the expert cache for a split prefill's buffers\n", clr);
         if (vrr > 0) fprintf(stderr, "stbl: %s: %.2f GiB kept out of the expert cache for the vision tower\n", m->recipe->name(), vrr);
         head_gib = head;

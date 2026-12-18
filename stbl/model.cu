@@ -340,6 +340,7 @@ namespace {
 #include "core/lend.cu"        // STBL_CACHE_BANDS's leases: last, likewise
 #include "core/slot_pools.cu"  // STBL_SLOT_POOLS: last, likewise
 #include "core/pf_auto.cu"     // STBL_PREFILL_MAX=auto: last, likewise
+#include "models/deepseek_v41/pf_reserve.cu"  // the fast prefill's BF16 attention rows in the load's room: last, likewise
 
 }  // namespace
 
