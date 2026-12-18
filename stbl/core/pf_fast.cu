@@ -18,7 +18,8 @@
 // ops/pf_hcfold.cu), 9 the attention as an online softmax (o), 10 every model's layer router as a GEMM (b: BF16, FP32 on an F32 router),
 // 11 the routed experts cut to the ones the pass reads anyway (1), 12 the prefill's index picks cut to a top 256 (3).
 // Every mode from 1 also takes the parts that change no output bit of the mode (p from 1, k and c with a, u, w, e, y, h, j, t, l, r, s, P, S, B,
-// R, Q, H: kPfEng, which STBL_PF_ENG=0 leaves out and STBL_PF_ENG=1 takes in mode 0 too); O, W, D, J and T only by their letters (STBL_PF_PARTS).
+// R, Q, H: kPfEng, which STBL_PF_ENG=0 leaves out and STBL_PF_ENG=1 takes in mode 0 too); O, W, D, J, T and C only by their letters (STBL_PF_PARTS;
+// C also STBL_PF_CONE, in every mode).
 // STBL_PF_PARTS=<letters> (with STBL_PF_FAST 3 or more): exactly these parts on top of mode 3's dense linears, whatever the mode;
 // STBL_PF_PLAIN=<letters>: the mode's (or STBL_PF_PARTS's) parts less these (to take one apart).
 // The parts 1 and 3 change which terms the output has, not only their precision or order: 1 the routed experts of every MoE model
@@ -69,8 +70,10 @@ enum : uint64_t {
     kPfpX16 = (uint64_t)1 << 32,       // J: from mode 3, one BF16 conversion of an input for the BF16 linears a recipe runs on it one after another
                                        // (pff_x16_keep; the same BF16 values; by its letter only)
     kPfpMx8d = (uint64_t)1 << 33,      // T: with W, W's GEMMs through kernels_pfmx8d.cu where it takes the shape (every bit of W's; by its letter only)
+    kPfpCone = (uint64_t)1 << 34,      // C: each layer only the rows a later layer, the state or the heads read (Recipe::pf_cone; core/prefill_pass.cu
+                                       // pf_cone_plan; every bit of the needed rows, whole sub-chunks as without it; by its letter only, or STBL_PF_CONE)
 };
-constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPSOBRQHW13DJT";
+constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPSOBRQHW13DJTC";
 // The parts that change no output bit of what they sit on (pff_eng): in every mode from 1 unless STBL_PF_ENG=0; STBL_PF_ENG=1 takes them
 // in mode 0 too.
 constexpr uint64_t kPfEng = kPfpFuse | kPfpWin2 | kPfpEngram | kPfpEmbRows | kPfpOutCodes | kPfpEnc1 | kPfpFoldHb | kPfpLast | kPfpXr | kPfpXs | kPfpHbPiece |
@@ -94,7 +97,8 @@ uint64_t pff_letters(const char *what, const char *e) {
                                      "R a layer's input read from hb, Q inputs quantized straight into their codes, H the routing on a host thread, "
                                      "W the FP8 linears through kernels_pfmx8w.cu, 1 each position's top k0 experts and the later ones the pass reads "
                                      "anyway, 3 the index picks cut to the top 256, D W's outputs in BF16 where their readers take BF16, "
-                                     "J one BF16 conversion of an input for several BF16 linears, T W's GEMMs through kernels_pfmx8d.cu)");
+                                     "J one BF16 conversion of an input for several BF16 linears, T W's GEMMs through kernels_pfmx8d.cu, "
+                                     "C each layer only the rows later layers read)");
         b |= (uint64_t)1 << (at - kPfLetters);
     }
     return b;

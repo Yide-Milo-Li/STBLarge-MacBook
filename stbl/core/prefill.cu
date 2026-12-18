@@ -153,6 +153,7 @@ void pf_return(stbl_model *m, PfState &p) {
     if (m->pft) pft_back(m);  // STBL_PF_DEVTMP: the buffers freed, the slots' room mapped again (nothing when it lent none)
     for (int s = p.slot0; s < p.slot0 + p.nslots; s += sp_span(m, s)) m->free_slots.push_back(s);  // (pools: slots of span units)
     p.slot0 = -1, p.nslots = 0;
+    p.cone_end = -1;  // STBL_PF_PARTS C: the request's cone ends with it
 }
 
 struct PfMatH {  // the layout of PfMat (ops/prefill_tree.cu)

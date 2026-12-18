@@ -69,6 +69,16 @@ class DsRecipe final : public Recipe {
     }
     int block_test(stbl_model *m, int il, int pos, int token, const float *h_in, const float *pre_in, float *h_out,
                    float *pre_out, int stage) override;
+    // STBL_PF_PARTS C: every position up to the last kv source layer (its compressed KV and index keys are read at any distance, and the
+    // layers before feed its input); after it a position reaches back only through the layer's window (the compressed rows, index keys and
+    // candidates all come from the sources; the picks, routing and experts are a row's own), so the rows of q and the window before each,
+    // and at least the window (the ring the decode path reads).
+    int pf_cone(const stbl_model *m, int il, int q) const override {
+        const auto &src = ds_of(m->c)->kv_source;
+        const int w = ds_of(m->c)->window;
+        if (src.empty() || il <= *std::max_element(src.begin(), src.end())) return -1;
+        return std::max(q + w - 1, w);
+    }
 };
 
 // sqrt(softplus) scores, top k of score + bias, w = s / (sum + 1e-20) * routed_scaling_factor multiplied into the SwiGLU.

@@ -192,4 +192,8 @@ class Recipe {
     // GiB the load keeps out of the expert cache for what the recipe allocates after it (GLM-5.3-Flash: its vision tower, opened at
     // the first image, when the caller asks for images at the load). Last of the class, as pf_bias_vl.
     virtual double load_reserve_gib(const stbl_model *m, const std::string &dir) const { return 0; }
+    // The layer-wise prefill's cone (STBL_PF_PARTS C, core/prefill_pass.cu pf_cone_plan): given q, the trailing positions of a prefill request
+    // whose layer-il output a later layer, the state or a head reads, the trailing positions whose layer-il input they read (what the layer's
+    // rows reach back to, what its state keeps); -1, every position (the default: the layer runs every row). Last of the class, as pf_bias_vl.
+    virtual int pf_cone(const stbl_model *m, int il, int q) const { return -1; }
 };
