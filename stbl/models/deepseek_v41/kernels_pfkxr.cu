@@ -677,6 +677,10 @@ bool attr_ok() {
 template <bool GU, bool XT, bool F>
 void launch_k(const Args &a, const CUtensorMap &tA, const CUtensorMap &tB, const CUtensorMap (&tx)[3], cudaStream_t st) {
     launch(kxr_gemm<GU, XT, F>, dim3((unsigned)min(a.total, sm_count())), THREADS, Smem, st, a, tA, tB, tx[0], tx[1], tx[2]);
+#if defined(ES_EMU) && !defined(__CUDA_ARCH__)
+    for (const EmuBar &b : g_kx_bars)  // (the emulation: the last CTA's barriers end with every phase whole: no arrival or byte left over)
+        if (b.pend != b.count || b.tx != 0) emu_die("mbarrier: a phase left part done at the kernel's end");
+#endif
 }
 
 }  // namespace kxr
