@@ -52,11 +52,11 @@ Phase 4 puts the rest of a layer (attention, GDN, norms, the residual) between t
 | What | Bytes | Notes |
 |---|---:|---|
 | Cache buffer | `capacity` × 4,374,528; 29,996,138,496 at 6,857 slots | one shared `MTLBuffer`, allocated at open, slots page aligned back to back |
-| Exception list | 935,252,638 + 272 | resident, bound whole, never written after load; the 272 bytes are the zeroed guard |
+| Exception list | 935,252,630 + 272 | resident, bound whole, never written after load; the 272 bytes are the zeroed guard, which takes the place of the format's 8 slack bytes |
 | Staged residents (routers and shared experts) | 294,256,640 | `load_layer_residents`, once |
 | Scratch and outputs of the replay | 40 × (69,136 + 4,096) | per layer, so every intermediate can be read back; a decode loop needs fewer |
 
-**The capacity of 6,857 slots is a ceiling, not a default to add to.** It is the Phase 0 budget, which sets aside 2.5 GiB for KV and recurrent state and 2 GiB for staging, scratch and the n-gram row cache. With another process holding 8 GiB on this 48 GiB machine, the same replay took 1.68 times as long per token at p50, with identical outputs: the system compressed and swapped cache pages, and a kernel that reads such a slot pays for it in GPU time ([moe-replay.md](moe-replay.md#faults-and-memory-pressure)). The system's memory pressure level stayed "normal" throughout, so it cannot serve as a warning. Whatever Phase 4 needs beyond the Phase 0 allowance has to come out of the cache's slots. `capacity` is a parameter of `ExpertStreamConfig`.
+**The capacity of 6,857 slots is a ceiling, and Phase 4 should expect less.** It is what the Phase 0 budget of 37.44 GiB leaves after 5 GiB of residents, 2.5 GiB for KV and recurrent state and 2 GiB for staging, scratch and the n-gram row cache. The replay holds about 29.1 GiB: the cache, the exception list and its staged residents. With another process holding 8 GiB on this 48 GiB machine, 37.1 GiB in all and so about the whole budget, the same replay took 1.68 times as long per token at p50, with identical outputs: the system compressed and swapped cache pages, and a kernel that reads such a slot pays for it in GPU time ([moe-replay.md](moe-replay.md#faults-and-memory-pressure)). That was one run, on a machine with 4.2 GB of swap already in use. Until a run with a smaller cache shows what fits, what the residents, the KV cache and the state need has to come out of the cache's slots, not be added to them. The system's memory pressure level stayed "normal" throughout, so it cannot serve as a warning. `capacity` is a parameter of `ExpertStreamConfig`.
 
 ## What a layer costs
 
@@ -104,7 +104,7 @@ Faults of the drive or the GPU themselves were not produced.
 - **Real route traces.** None has been captured, so the eviction policy, the prefetch default, the F11-against-BF16 storage question and every hit rate are undecided. The capture recipe is in [route-trace.md](route-trace.md); the [simulator](cache-sim.md) and the replay take a captured trace as they are. Phase 4 will produce real routes on the Mac itself.
 - **The cache's capacity**, once the memory of KV, recurrent state and n-gram rows is known.
 - **The dispatcher's binding table is searched linearly.** Binds and encoding slow down with the number of bound slots (the last row of the cost table; encoding rose from 0.95 to 1.45 ms per token). An index is worth adding before the loop grows.
-- **GPU time rises with misses** (8.6 ms per token at 100% hits, 14.0 ms at 17 misses a token) and under memory pressure. The cause was not measured.
-- **Timing differs between sessions.** The same configuration ran 16% apart on two days, while two runs of one session agree within 1%. Compare timings only inside one session.
+- **GPU time rises with misses** and under memory pressure. Between 100% hits and 17 misses a token it went from 8.5 ms per token to 11.6 to 12.5 ms in the archived session, and from 8.6 to 14.0 ms in an earlier one. The cause was not measured.
+- **Timing differs between sessions.** The same configuration measured 40.1 ms, 33.6 ms and 35.7 to 37.0 ms per token in three sessions, while two runs of one session agree within 4%. Compare timings only inside one session.
 - **The spin poll, early launch of cached experts, and a stand-in for the non-MoE work of a layer** were left out. The first would save 1.0 to 1.6 ms per token.
 - **Route selection on the device.** Even one wait per layer leaves about 5.7 ms per token outside the GPU. Removing it means selecting routes and resolving slots on the GPU, which needs new kernels and so a new qualification of the pinned kernel file.
