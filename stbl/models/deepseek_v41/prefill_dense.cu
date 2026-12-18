@@ -440,7 +440,21 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
         stbl_rope_n(d.q, qd, rope_t + (size_t)pos0 * ds_of(c)->rope, sn, ds_of(c)->heads, hd, ds_of(c)->rope, 0, m->st);
     }
     if (ratio) {
-        if (ds_of(l)->kv_source) {
+        // STBL_PF_PARTS J: the BF16 linears on p.xn (the compressor's kv and gate, the indexer's weights) one after another on one BF16
+        // conversion of p.xn (the indexer's weights ahead of its wq_b: neither reads the other's output)
+        const bool j16 = pff_part(kPfpX16) && pff_mode() >= 3 && (ds_of(l)->kv_source || ds_of(l)->index_source) &&
+                         (!ds_of(l)->kv_source || (ds_of(l)->comp_wkv.type == DT_BF16 && (ratio == 1 || ds_of(l)->comp_gate.type == DT_BF16))) &&
+                         (!ds_of(l)->index_source || ds_of(l)->idx_proj.type == DT_BF16);
+        if (j16) {
+            pff_x16_keep(p.xn);
+            if (ds_of(l)->kv_source) {
+                pf_linear(m, p, ds_of(l)->comp_wkv, compk + (size_t)j0 * hd, p.xn, sn, ratio == 1);
+                if (ratio > 1) pf_linear(m, p, ds_of(l)->comp_gate, compg + (size_t)j0 * hd, p.xn, sn, false);
+            }
+            if (ds_of(l)->index_source) pf_linear(m, p, ds_of(l)->idx_proj, d.idx_w, p.xn, sn, true);
+            pff_x16_keep(nullptr);
+        }
+        if (ds_of(l)->kv_source && !j16) {
             pf_linear(m, p, ds_of(l)->comp_wkv, compk + (size_t)j0 * hd, p.xn, sn, ratio == 1);
             if (ratio > 1) pf_linear(m, p, ds_of(l)->comp_gate, compg + (size_t)j0 * hd, p.xn, sn, false);
         }
@@ -448,7 +462,7 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
             pf_linear(m, p, ds_of(l)->idx_wq_b, d.idx_q, d.qr, sn, true);
             stbl_rope_n(d.idx_q, (size_t)ds_of(c)->ih * ds_of(c)->idim, rope_t + (size_t)pos0 * ds_of(c)->rope, sn, ds_of(c)->ih, ds_of(c)->idim, ds_of(c)->rope, 0, m->st);
             stbl_act_quant_fp4(d.idx_q, sn * ds_of(c)->ih * ds_of(c)->idim, 32, 0, m->st);
-            pf_linear(m, p, ds_of(l)->idx_proj, d.idx_w, p.xn, sn, true);
+            if (!j16) pf_linear(m, p, ds_of(l)->idx_proj, d.idx_w, p.xn, sn, true);
             stbl_scale_bf16(d.idx_w, (float)(1.0 / sqrt((double)ds_of(c)->idim) * (1.0 / sqrt((double)ds_of(c)->ih))), sn * ds_of(c)->ih, m->st);
         }
     }

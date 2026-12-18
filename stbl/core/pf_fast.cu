@@ -18,7 +18,7 @@
 // ops/pf_hcfold.cu), 9 the attention as an online softmax (o), 10 every model's layer router as a GEMM (b: BF16, FP32 on an F32 router),
 // 11 the routed experts cut to the ones the pass reads anyway (1), 12 the prefill's index picks cut to a top 256 (3).
 // Every mode from 1 also takes the parts that change no output bit of the mode (p from 1, k and c with a, u, w, e, y, h, j, t, l, r, s, P, S, B,
-// R, Q, H: kPfEng, which STBL_PF_ENG=0 leaves out and STBL_PF_ENG=1 takes in mode 0 too); O, W and D only by their letters (STBL_PF_PARTS).
+// R, Q, H: kPfEng, which STBL_PF_ENG=0 leaves out and STBL_PF_ENG=1 takes in mode 0 too); O, W, D and J only by their letters (STBL_PF_PARTS).
 // STBL_PF_PARTS=<letters> (with STBL_PF_FAST 3 or more): exactly these parts on top of mode 3's dense linears, whatever the mode;
 // STBL_PF_PLAIN=<letters>: the mode's (or STBL_PF_PARTS's) parts less these (to take one apart).
 // The parts 1 and 3 change which terms the output has, not only their precision or order: 1 the routed experts of every MoE model
@@ -66,8 +66,10 @@ enum : uint64_t {
     kPfpTop = (uint64_t)1 << 30,       // 3: the index picks of the prefill's attention cut to the top 256 (pff_ktop; DeepSeek-V4.1; changes the output)
     kPfpW16 = (uint64_t)1 << 31,       // D: with W, wq_b's, wo_a's and the shared expert's w1 and w3 outputs in BF16, read by BF16 readers (kernels_pfw16.cu;
                                        // every bit of W's; by its letter only)
+    kPfpX16 = (uint64_t)1 << 32,       // J: from mode 3, one BF16 conversion of an input for the BF16 linears a recipe runs on it one after another
+                                       // (pff_x16_keep; the same BF16 values; by its letter only)
 };
-constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPSOBRQHW13D";
+constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPSOBRQHW13DJ";
 // The parts that change no output bit of what they sit on (pff_eng): in every mode from 1 unless STBL_PF_ENG=0; STBL_PF_ENG=1 takes them
 // in mode 0 too.
 constexpr uint64_t kPfEng = kPfpFuse | kPfpWin2 | kPfpEngram | kPfpEmbRows | kPfpOutCodes | kPfpEnc1 | kPfpFoldHb | kPfpLast | kPfpXr | kPfpXs | kPfpHbPiece |
@@ -90,7 +92,8 @@ uint64_t pff_letters(const char *what, const char *e) {
                                      "hb right before its mixes, S o's rows staged once a block, O the attention's end straight to wo_a's codes, B the FFN side's stream in BF16 only, "
                                      "R a layer's input read from hb, Q inputs quantized straight into their codes, H the routing on a host thread, "
                                      "W the FP8 linears through kernels_pfmx8w.cu, 1 each position's top k0 experts and the later ones the pass reads "
-                                     "anyway, 3 the index picks cut to the top 256, D W's outputs in BF16 where their readers take BF16)");
+                                     "anyway, 3 the index picks cut to the top 256, D W's outputs in BF16 where their readers take BF16, "
+                                     "J one BF16 conversion of an input for several BF16 linears)");
         b |= (uint64_t)1 << (at - kPfLetters);
     }
     return b;
@@ -232,6 +235,9 @@ struct PfFast {
     const float *again = nullptr;  // j: the next pff_fp8n's input, unchanged since it was encoded (pff_again)
     int *drop = nullptr;  // pff_zero_pairs: the output rows of the pairs part 1 leaves out
     size_t drop_cap = 0;
+    const float *x16_keep = nullptr;  // J: the input whose BF16 copy in x16 the next pff_x16 calls may take (pff_x16_keep)
+    const float *x16_x = nullptr;     // J: the input x16 holds since pff_x16_keep (n positions of k, rows x16_ldx apart)
+    int x16_n = 0, x16_k = 0, x16_ldx = 0;
 };
 PfFast g_pff;
 const float *const kEncMark = reinterpret_cast<const float *>(&g_pff);  // (j: pff_enc_mark's, never an input)
@@ -387,6 +393,13 @@ void *pff_take(size_t bytes) {
 void pff_x16(stbl_model *m, const float *x, int ldx, int k, int n, int rows, bool conv) {
     static const bool xcheck = [] { const char *e = getenv("STBL_PF_FAST_XCHECK"); return e && e[0] && strcmp(e, "0"); }();
     if (!conv && !xcheck) return;
+    if (conv && !xcheck && g_pff.x16_keep && x == g_pff.x16_keep && x == g_pff.x16_x && n == g_pff.x16_n && k == g_pff.x16_k && ldx == g_pff.x16_ldx) {
+        static bool said = false;  // J: x16 holds these rows already
+        if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS J: one BF16 conversion of an input for the BF16 linears on it (said once)\n");
+        said = true;
+        return;
+    }
+    if (conv) g_pff.x16_x = g_pff.x16_keep == x ? x : nullptr, g_pff.x16_n = n, g_pff.x16_k = k, g_pff.x16_ldx = ldx;
     cudaStream_t st = m->st;
     const size_t xn = (size_t)n * k;
     if (conv && xn > g_pff.x16_cap) {
@@ -405,6 +418,10 @@ void pff_x16(stbl_model *m, const float *x, int ldx, int k, int n, int rows, boo
     fprintf(stderr, "stbl: STBL_PF_FAST_XCHECK: mode %d, %d x %d, %d positions: %llu of %zu inputs not BF16 values; arena %zu bytes in use\n",
             g_pff.mode, rows, k, n, nz, xn, g_pff.used);
 }
+
+// J: until pff_x16_keep(nullptr), the pff_x16 calls on x (the same rows) after the first take its BF16 copy as it is in x16. The caller keeps x
+// unchanged and runs nothing else that writes x16 in between (only pff_gemm16 on x).
+void pff_x16_keep(const float *x) { g_pff.x16_keep = x, g_pff.x16_x = nullptr; }
 
 // STBL_PF_FAST=3: y = w16 x as a BF16 GEMM (cuBLAS: A and B CUDA_R_16BF, C CUDA_R_32F, CUBLAS_COMPUTE_32F) on the BF16 matrix and x
 // rounded to BF16, rounded to BF16 when round_out.
@@ -1198,6 +1215,7 @@ bool pff_h_begin(stbl_model *, const float *, const float *, int, int, int, int,
 void pff_h_gemm(stbl_model *, float *, const void *, const void *, int, int, int, int, bool, int) {}
 bool pff_h_keep(stbl_model *, int, int, int, const void *, int, int, int, uint8_t **, uint8_t **) { return false; }
 bool pff_encq(stbl_model *, const Linear &, float *, const float *, int, bool) { return false; }
+void pff_x16_keep(const float *) {}
 int pff_encq16(stbl_model *, const Linear &, void *, const float *, int) { return 0; }
 int pff_h_gemm16(stbl_model *, void *, const void *, const void *, int, int, int, int, int) { return 0; }
 bool pff_encq16_ok(stbl_model *, const Linear &, int) { return false; }
