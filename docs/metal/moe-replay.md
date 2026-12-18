@@ -139,7 +139,20 @@ caffeinate -i make -C stbl/metal/cache test-pressure CKPT="$CKPT" TRACE="$TRACE"
 
 [run_replay_pressure.py](../../tests/metal/cache/run_replay_pressure.py) makes five runs in a fresh directory under `stbl/build/metal/cache/pressure/`: a correctness and a timing run alone, the same two while [mem_hog](../../tests/metal/cache/mem_hog.cpp) holds `PRESSURE_GIB` GiB (8) that it filled with incompressible bytes and keeps writing, and a timing run after it is gone. Every run must pass the report checker, and the two correctness runs must end with the same output bytes. The token times are recorded, not judged: `summary.json` holds each timing run's quantiles, their ratios to the run without the hog, and the system's paging counters (`vm_stat`, swap use, the pressure level) before and after every run. The replay's other variables (`PREFETCH`, `READERS`, `CAPACITY`, `TOKENS`, `WARMUP`) apply. The run needs the machine to itself.
 
+## The archive
+
+```sh
+caffeinate -i make -C stbl/metal/cache archive CKPT="$CKPT" ARCHIVE_INSTALL="$PWD/docs/metal"
+make -C stbl/metal/cache check-phase3
+```
+
+[run_phase3_archive.py](../../tests/metal/cache/run_phase3_archive.py) makes the runs of the [Phase 3 report](phase3-m5pro.md) in one session, since timings of different sessions are not comparable. It writes two synthetic traces, replays six cells (all hits with the qualified and with the scalar pair; no prefetch, the oracle, the previous token's routes and eight look-ahead guesses on a trace that misses) once in correctness mode and twice in timing mode, the second time in reverse order, and then runs the fault suite. The raw reports and six archive files land in a fresh directory under `stbl/build/metal/cache/archive/`; `ARCHIVE_INSTALL` copies the six files once they have passed their check. The session needs a clean checkout, whose revision it records, and the machine to itself.
+
+[check_phase3.py](../../tests/metal/cache/check_phase3.py) checks the archived files with Python alone, on any host: the manifest's hashes, every report against `check_replay_report.py` and the cell it is filed under, equal outputs for every correctness run of one trace, the fault suite's cases, the summary recomputed from the archived samples, and the agreement of the two timing runs within 5% at the p50 of a token. `--raw DIR` also compares the archive with a session's raw reports.
+
 ## Measured on the M5 Pro
+
+The archived session with its token estimate is the [Phase 3 report](phase3-m5pro.md). The figures below are from two earlier sessions, and timings of different sessions are not comparable.
 
 Apple M5 Pro, macOS 27.3, Apple clang 21.0.0, AC power, thermal state nominal at both ends, no other benchmark running; the real checkpoint and stores, review commit `e188a4d`. The traces are synthetic (`synth-trace` with seed 1: 600 tokens, Zipf 1.0, reuse 0.5; the look-ahead rows add `SYNTH_LOOKAHEAD=0.6`; the all-hit trace has reuse 1.0 and 400 tokens). The figures show what the mechanics cost. The hit rates are the generator's, not the model's.
 
