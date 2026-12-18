@@ -9,6 +9,7 @@ void pf_index(stbl_model *m, PfState &p, int il, int P0, int j0, int nq) {
     DsPf &d = ds_of(m)->pf;
     const Layer &owner = m->L[owner_of(c, il)];
     const int ratio = ds_of(c)->ratio[il];
+    const int kt = pff_ktop(ds_of(c)->index_topk);  // STBL_PF_PARTS 3: the picks a query takes (index_topk without it)
     for (int g0 = 0; g0 < nq; g0 += 64) {
         const int gn = std::min(64, nq - g0), jg = j0 + g0;
         int maxn = 0, maxm = 0, *nh = d.nq_h + jg, *nd = d.nq_dev + jg, *mh = d.nm_h + jg, *md = d.nm_dev + jg;
@@ -31,14 +32,14 @@ void pf_index(stbl_model *m, PfState &p, int il, int P0, int j0, int nq) {
                   stbl_pf_index_cand_tc(d.picks + (size_t)jg * ds_of(c)->index_topk, ds_of(c)->index_topk, d.iscore, lds,
                                         d.idx_q + (size_t)g0 * ds_of(c)->ih * ds_of(c)->idim, ds_of(owner)->idx_k, d.idx_w + (size_t)g0 * ds_of(c)->ih, nd,
                                         md, d.ckeep + (size_t)jg * d.ldk, d.ldk, d.cpicks, d.cnb, maxl, gn, ds_of(c)->cand_block, ds_of(c)->cand_blocks,
-                                        ds_of(c)->ih, ds_of(c)->index_topk, ds_of(c)->window, m->st)))
+                                        ds_of(c)->ih, kt, ds_of(c)->window, m->st)))
                 stbl_pf_index_cand(d.picks + (size_t)jg * ds_of(c)->index_topk, ds_of(c)->index_topk, d.iscore, lds,
                                    d.idx_q + (size_t)g0 * ds_of(c)->ih * ds_of(c)->idim, ds_of(owner)->idx_k, d.idx_w + (size_t)g0 * ds_of(c)->ih, nd, md,
                                    d.ckeep + (size_t)jg * d.ldk, d.ldk, d.cpicks, d.cnb, maxl, gn, ds_of(c)->cand_block, ds_of(c)->cand_blocks, ds_of(c)->ih,
-                                   ds_of(c)->index_topk, ds_of(c)->window, m->st);
+                                   kt, ds_of(c)->window, m->st);
             continue;
         }
-        if (maxn > ds_of(c)->index_topk &&
+        if (maxn > kt &&
             !(pff_part(kPfpIndex) &&  // STBL_PF_FAST=6: BF16 MMAs (ops/pf_tc.cu)
               stbl_pf_index_score_tc(d.iscore, lds, d.idx_q + (size_t)g0 * ds_of(c)->ih * ds_of(c)->idim, ds_of(owner)->idx_k,
                                      d.idx_w + (size_t)g0 * ds_of(c)->ih, nd, maxn, ds_of(c)->ih, gn, m->st)))
@@ -53,7 +54,7 @@ void pf_index(stbl_model *m, PfState &p, int il, int P0, int j0, int nq) {
             else
                 stbl_pf_cand_mask(d.iscore, lds, d.ckeep + (size_t)jg * d.ldk, d.ldk, md, maxm, gn, ds_of(c)->cand_block, m->st);
         }
-        stbl_pf_index_topk(d.picks + (size_t)jg * ds_of(c)->index_topk, ds_of(c)->index_topk, d.iscore, lds, nd, gn, ds_of(c)->index_topk, ds_of(c)->window,
+        stbl_pf_index_topk(d.picks + (size_t)jg * ds_of(c)->index_topk, ds_of(c)->index_topk, d.iscore, lds, nd, gn, kt, ds_of(c)->window,
                            m->st);
     }
 }

@@ -121,6 +121,105 @@ struct PfHostTop {
     }
 };
 
+// STBL_PF_PARTS 1: its counts over a pass (a line at its end).
+struct PfLess {
+    long rows = 0, pairs = 0, dropped = 0, layers = 0, u0 = 0, uk = 0;  // u0 / uk: experts a layer routes to in some row's top k0 / top K
+    double wsum = 0, wmax = 0;  // the share of a row's routing weight (its K experts' weights by the model's rule) left out
+};
+
+// Stage 2's routing of rows lrow .. n - 1 of layer il into by, wpair, pids, routes, keep_cur, ub and rdx, as pf_pass's plain loop, for
+// STBL_PF_PARTS 1 (k0 < K) and STBL_PF_ROUTE_DIAG. A pair (j, i) of rank i >= k0 stays only when its expert is in some row's top k0 (so the
+// layer reads no expert outside the union of the top k0s over the routed rows); the kept pairs' weights by the model's rule over the kept
+// experts (route_sum with the left-out ones' scores as zeros), a left-out pair's weight 0 and its output row j * K + i into drop (zeroed before
+// the sum). With l1 (STBL_PF_PARTS l on the last layer) as the plain loop: every routed row's kept pairs into ub, the kept experts of the rows
+// from rfrom into rdx, and only the rows from ofrom computed; the union is over the routed rows either way, so the computed rows keep the
+// same pairs. tops (not null): every row's top K as route_topk gives it (STBL_PF_PAR, H). k0 == K: the plain loop's lists exactly.
+// STBL_PF_ROUTE_DIAG (only reports) adds a line per layer: the experts in the union of the rows' top r (r = 1 .. K), and the mean share of a
+// row's weight that keeping its top r only, or its top r and the later ones in that union, would leave out.
+void pf_route_less(stbl_model *m, const PfState &p, const Layer &L, int il, int n, int lrow, int ofrom, int rfrom, bool l1, int k0,
+                   const std::vector<float> *bvl, const std::vector<int> *tops, std::vector<std::vector<std::pair<int, int>>> &by,
+                   std::vector<float> &wpair, std::vector<int> &pids, std::vector<int> &routes, std::vector<char> &keep_cur,
+                   std::vector<std::vector<std::pair<int, int>>> &ub, std::vector<char> &rdx, std::vector<int> &drop, PfLess &less) {
+    const Cfg &c = m->c;
+    const int E = c.experts, K = c.topk;
+    std::vector<int> ord((size_t)n * K);
+    for (int j = lrow; j < n; j++) {
+        if (tops) {
+            std::copy(tops->begin() + (size_t)j * K, tops->begin() + (size_t)(j + 1) * K, ord.begin() + (size_t)j * K);
+            continue;
+        }
+        const std::vector<float> &bh = (bvl && p.vl_mask[j]) ? *bvl : L.bias_h;
+        const std::vector<int> o = route_topk(c.router, p.scores_h + (size_t)j * E, bh, E, K);
+        std::copy(o.begin(), o.end(), ord.begin() + (size_t)j * K);
+    }
+    std::vector<int> minr(E, K);  // the best rank any row gives the expert
+    for (int j = lrow; j < n; j++)
+        for (int i = 0; i < K; i++) minr[ord[(size_t)j * K + i]] = std::min(minr[ord[(size_t)j * K + i]], i);
+    const bool diag = pff_route_diag_on();
+    const bool last1 = l1 && pf_l1_mode() == 2;  // STBL_PF_L1=2: the last row's experts alone kept
+    std::vector<double> sh_top(K, 0.0), sh_oea(K, 0.0);  // (diag) the shares left out, summed over the rows, by r
+    std::vector<float> tmp(E, 0.f);
+    drop.clear();
+    for (int j = lrow; j < n; j++) {
+        const float *sc = p.scores_h + (size_t)j * E;
+        const int *order = ord.data() + (size_t)j * K;
+        bool kp[64];
+        int nk = 0;
+        for (int i = 0; i < K; i++) {
+            kp[i] = i < k0 || minr[order[i]] < k0;
+            nk += kp[i];
+            tmp[order[i]] = kp[i] ? sc[order[i]] : 0.f;
+        }
+        if (last1 ? j == n - 1 : j >= n - p.keep)
+            for (int i = 0; i < K; i++)
+                if (kp[i]) keep_cur[order[i]] = 1;
+        if (k0 < K || diag) {  // the shares of the row's own weights (its K experts by the model's rule)
+            const float sum0 = route_sum(c.router, sc, order, K);
+            double w[64], all = 0, out = 0;
+            for (int i = 0; i < K; i++) all += w[i] = route_weight(c.router, sc[order[i]], sum0), out += kp[i] ? 0.0 : w[i];
+            if (all > 0) {
+                less.wsum += k0 < K ? out / all : 0.0, less.wmax = std::max(less.wmax, k0 < K ? out / all : 0.0);
+                for (int r = 1; diag && r < K; r++)
+                    for (int i = r; i < K; i++) sh_top[r] += w[i] / all, sh_oea[r] += minr[order[i]] < r ? 0.0 : w[i] / all;
+            }
+        }
+        if (k0 < K) less.rows++, less.pairs += K, less.dropped += K - nk;
+        if (l1) {
+            for (int i = 0; i < K; i++)
+                if (kp[i]) ub[order[i]].push_back({j, i});
+            if (j >= rfrom)
+                for (int i = 0; i < K; i++)
+                    if (kp[i]) rdx[order[i]] = 1;
+            if (j < ofrom) continue;
+        }
+        const float sum = route_sum(c.router, tmp.data(), order, K);
+        if (m->dump_moe) routes.insert(routes.end(), order, order + K);
+        if (L.xop->sum_ids) pids.insert(pids.end(), order, order + K);
+        for (int i = 0; i < K; i++) {
+            if (kp[i]) {
+                wpair[(size_t)j * K + i] = route_weight(c.router, sc[order[i]], sum);
+                by[order[i]].push_back({j, i});
+            } else {
+                wpair[(size_t)j * K + i] = 0.f;
+                drop.push_back(j * K + i);
+            }
+        }
+    }
+    int u[65] = {0};  // u[r]: experts in the union of the rows' top r
+    for (int e = 0; e < E; e++)
+        for (int r = minr[e] + 1; r <= K; r++) u[r]++;
+    if (k0 < K) less.layers++, less.u0 += u[k0], less.uk += u[K];
+    if (!diag) return;
+    const int rows = std::max(1, n - lrow);
+    fprintf(stderr, "stbl: STBL_PF_ROUTE_DIAG: layer %d, pass at %d, %d rows: experts in the union of the rows' top 1 .. %d:", il, (int)m->pos, n - lrow, K);
+    for (int r = 1; r <= K; r++) fprintf(stderr, " %d", u[r]);
+    fprintf(stderr, "; weight share left out by the top r only (r = 1 .. %d):", K - 1);
+    for (int r = 1; r < K; r++) fprintf(stderr, " %.4f", sh_top[r] / rows);
+    fprintf(stderr, "; by the top r and the later ones in that union:");
+    for (int r = 1; r < K; r++) fprintf(stderr, " %.4f", sh_oea[r] / rows);
+    fprintf(stderr, "\n");
+}
+
 // One pass: positions m->pos .. m->pos + n - 1. Returns the greedy token after the last; logits (if given) its logits.
 int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_out) {
     const Cfg &c = m->c;
@@ -261,6 +360,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     std::vector<float> dbg_x;  // STBL_DUMP_MOE: the layer's router inputs
     std::vector<int> tops, tops2;  // every position's top K: of the layer's scores (STBL_PF_PAR, H), of the next layer's (H)
     int split = n;  // cluster support (core/cluster_pf.cu): rows [split, n) are the worker's
+    PfLess less;    // STBL_PF_PARTS 1
     try {
         split = cl_pf_begin(m, p, n);  // (inside: a link that fails here fails this prefill, not the process)
         pf_remote = split < n;
@@ -366,6 +466,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             std::vector<std::vector<std::pair<int, int>>> by(E);  // expert -> (position, rank)
             std::vector<int> routes;
             std::vector<int> pids;  // ExpertOp::sum_ids: every position's routed experts [n][K]
+            std::vector<int> drop;  // STBL_PF_PARTS 1: the output rows of the pairs left out (pf_route_less)
             std::vector<float> wpair((size_t)n * K);
             keep_prev.swap(keep_cur);
             std::fill(keep_cur.begin(), keep_cur.end(), 0);
@@ -398,6 +499,10 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                             pf_l1_mode() == 2 ? "its experts alone read and kept" : "the experts of the last rows read and kept", pf_l1_mode());
                 said = true;
             }
+            const int k0 = pff_k0(K, split < n);  // STBL_PF_PARTS 1: K when it is off
+            if (k0 < K || pff_route_diag_on())
+                pf_route_less(m, p, L, il, n, lrow, ofrom, rfrom, l1, k0, bvl, have ? &tops : nullptr, by, wpair, pids, routes, keep_cur, ub, rdx, drop, less);
+            else
             for (int j = lrow; j < n; j++) {
                 const float *sc = p.scores_h + (size_t)j * E;
                 const std::vector<float> &bh = (bvl && p.vl_mask[j]) ? *bvl : L.bias_h;
@@ -631,21 +736,22 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 const int nx_from = pf_read_from(m, p, il + 1, n, split < n);  // STBL_PF_PARTS l: the rows whose experts the next layer reads
                 const std::vector<float> *bvl_nx = p.vl_mask.empty() ? nullptr : m->recipe->pf_bias_vl(m, il + 1);
                 const std::vector<float> &nx_bh0 = m->L[il + 1].bias_h;
-                if (ht) {  // STBL_PF_PARTS H: the lists are in
+                const int ka = pff_k0(K, split < n);  // STBL_PF_PARTS 1: the next layer reads only experts of some row's top k0
+                if (ht) {  // STBL_PF_PARTS H: the lists are in (a row's top K by top_k: its first ka are top_k's ka)
                     for (int j = nx_from; j < n; j++)
-                        for (int i = 0; i < K; i++) cnt[tops2[(size_t)j * K + i]]++;
+                        for (int i = 0; i < ka; i++) cnt[tops2[(size_t)j * K + i]]++;
                 } else if (p.par > 1 && n >= 256) {
                     std::vector<std::atomic<int>> ac(E);
                     pf_par(p.par, n - nx_from, [&](int j) {
                         j += nx_from;
                         const std::vector<float> &bh = (bvl_nx && p.vl_mask[j]) ? *bvl_nx : nx_bh0;
-                        for (int e : top_k(p.scores2_h + (size_t)j * E, bh, E, K)) ac[e].fetch_add(1, std::memory_order_relaxed);
+                        for (int e : top_k(p.scores2_h + (size_t)j * E, bh, E, ka)) ac[e].fetch_add(1, std::memory_order_relaxed);
                     });
                     for (int e = 0; e < E; e++) cnt[e] = ac[e].load();
                 } else {
                     for (int j = nx_from; j < n; j++) {
                         const std::vector<float> &bh = (bvl_nx && p.vl_mask[j]) ? *bvl_nx : nx_bh0;
-                        for (int e : top_k(p.scores2_h + (size_t)j * E, bh, E, K)) cnt[e]++;
+                        for (int e : top_k(p.scores2_h + (size_t)j * E, bh, E, ka)) cnt[e]++;
                     }
                 }
                 std::vector<int> o(E);
@@ -678,6 +784,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 if (p.timing) p.read_wait += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw).count();
             }
             if (!rem.empty()) cl_pf_exp_recv(m, p, il);
+            if (!drop.empty()) pff_zero_pairs(m, p.eo, drop, c.xw);  // STBL_PF_PARTS 1: the left-out pairs' outputs as zeros for the sum
             pf_mark(m, p, 7);
             // the experts' sum with the shared FFN's output, then the recipe's back half (the stream for the next layer)
             for (int j0 = ofrom; j0 < n; j0 += S) {
@@ -753,6 +860,10 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 unrouted * gb, again, again * gb);
         p.read_wait = 0;
     }
+    if (less.layers)  // STBL_PF_PARTS 1
+        fprintf(stderr, "stbl: STBL_PF_PARTS 1: %d positions, %ld of %ld pairs left out (routing weight left out a row: mean %.4f, max %.4f); experts a "
+                "layer routes to %.1f (some row's top %d) of %.1f (any rank)\n", n, less.dropped, less.pairs,
+                less.rows ? less.wsum / less.rows : 0.0, less.wmax, (double)less.u0 / less.layers, pff_k0(c.topk, false), (double)less.uk / less.layers);
     if (p.retain)
         fprintf(stderr, "stbl: prefill of %d positions keeps %ld of the %ld experts it read (%ld spare slots, %zu of them cold), "
                 "%zu more left in the pool\n", n, (long)kept_all, (long)read_all, (long)share0, cold.size(), stale.size());

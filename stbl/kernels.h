@@ -627,6 +627,8 @@ int stbl_pf_mx8w_codes16(void *y16, const void *w, const void *s, const uint8_t 
                          int group_rows, cudaStream_t st);
 int stbl_pf_mx8w(float *y, const void *w, const void *s, const float *x, int ldx, int rows, int k, int n, int round_out, int group_rows, uint8_t *xc,
                  uint8_t *xs, cudaStream_t st);
+// STBL_PF_PARTS 1 (pf_drop.cu, linked last): rows rows [cnt] (device) of eo [.][width] BF16 to zeros.
+void stbl_pf_zero_rows(uint16_t *eo, const int *rows, int cnt, int width, cudaStream_t st);
 
 #ifdef __cplusplus
 }

@@ -332,26 +332,26 @@ bool ds_attn32_any(stbl_model *m, int a32, float *out, const float *q, const voi
                    const float *sinks, int hd, float scale, const float *cs, const void *wo_a8, int orows, int ogk, bool &coded) {
     const Cfg &c = m->c;
     DsPf &d = ds_of(m)->pf;
-    const int w = ds_of(c)->window, kt = ds_of(c)->index_topk, heads = ds_of(c)->heads;
-    if (pff_a32s()) return stbl_pf_attn32s(a32, out, q, r16[0], w, r16[1], r16[2], d.picks, kt, kt, rs, P0, j0, sn, nmax, sinks, heads, hd, scale, m->st);
+    const int w = ds_of(c)->window, pst = ds_of(c)->index_topk, kt = pff_ktop(pst), heads = ds_of(c)->heads;  // (STBL_PF_PARTS 3: kt)
+    if (pff_a32s()) return stbl_pf_attn32s(a32, out, q, r16[0], w, r16[1], r16[2], d.picks, pst, kt, rs, P0, j0, sn, nmax, sinks, heads, hd, scale, m->st);
     if (a32 == 1 && pff_part(kPfpOnStaged)) {
         uint8_t *xc, *xs;
         if (pff_part(kPfpAttnCodes) && wo_a8 && !m->dump_attn && pff_h_keep(m, sn, heads, hd, wo_a8, orows, ogk, ds_of(c)->o_rank, &xc, &xs) &&
-            stbl_pf_attn_codes(xc, xs, q, r16[0], w, r16[1], r16[2], d.picks, kt, kt, rs, P0, j0, sn, nmax, sinks, heads, hd, scale, cs, ds_of(c)->rope,
+            stbl_pf_attn_codes(xc, xs, q, r16[0], w, r16[1], r16[2], d.picks, pst, kt, rs, P0, j0, sn, nmax, sinks, heads, hd, scale, cs, ds_of(c)->rope,
                                m->st)) {
             static bool said = false;
             if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS O: the attention's end straight to wo_a's input codes (said once)\n");
             said = true;
             return coded = true;
         }
-        if (stbl_pf_attn32s(1, out, q, r16[0], w, r16[1], r16[2], d.picks, kt, kt, rs, P0, j0, sn, nmax, sinks, heads, hd, scale, m->st)) {
+        if (stbl_pf_attn32s(1, out, q, r16[0], w, r16[1], r16[2], d.picks, pst, kt, rs, P0, j0, sn, nmax, sinks, heads, hd, scale, m->st)) {
             static bool said = false;
             if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS S: o with its rows staged once a block (said once)\n");
             said = true;
             return true;
         }
     }
-    return stbl_pf_attn32(a32, out, q, r16[0], w, r16[1], r16[2], d.picks, kt, kt, rs, P0, j0, sn, nmax, sinks, heads, hd, scale, m->st);
+    return stbl_pf_attn32(a32, out, q, r16[0], w, r16[1], r16[2], d.picks, pst, kt, rs, P0, j0, sn, nmax, sinks, heads, hd, scale, m->st);
 }
 
 // Rows j0 .. j0 + sn - 1 from h: mHC, the attention (its products, the compressor's latents and index keys of the groups
@@ -459,7 +459,8 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
     pf_mark(m, p, 2);
     // sparse attention (part 2)
     const int rs = ratio ? pick_ratio(c, il) : 0, last = pos0 + sn - 1;
-    const int nmax = std::min(ds_of(c)->window, last + 1) + (ratio ? std::min(ds_of(c)->index_topk, (last + 1) / rs) : 0);
+    const int ktp = pff_ktop(ds_of(c)->index_topk);  // STBL_PF_PARTS 3: the picks a query takes (pf_index picked that many)
+    const int nmax = std::min(ds_of(c)->window, last + 1) + (ratio ? std::min(ktp, (last + 1) / rs) : 0);
     const float *kv2 = ratio ? ds_of(m->L[owner_of(c, il)])->comp_kv : ds_of(l)->win_kv;
     const float scale = (float)(1.0 / sqrt((double)hd));
     const void *r16[3];  // STBL_PF_PARTS k (c, o): the rows' BF16 copies (window, compressed, pass rows)
@@ -474,15 +475,15 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
         // c: k's bits, the scores kept on the chip; o: an online softmax
     } else if (!(pff_part(kPfpAttn) &&
           (kv16 ? stbl_pf_tc_attn16(d.o - (size_t)j0 * qd, d.q - (size_t)j0 * qd, r16[0], ds_of(c)->window, r16[1], r16[2], d.picks, ds_of(c)->index_topk,
-                                    ds_of(c)->index_topk, rs, P0, j0, sn, nmax, ds_of(l)->sinks, ds_of(c)->heads, hd, scale, d.attn_sc, m->st)
+                                    ktp, rs, P0, j0, sn, nmax, ds_of(l)->sinks, ds_of(c)->heads, hd, scale, d.attn_sc, m->st)
                 : stbl_pf_tc_attn(d.o - (size_t)j0 * qd, d.q - (size_t)j0 * qd, ds_of(l)->win_kv, ds_of(c)->window, kv2, d.kvs, d.picks,
-                                  ds_of(c)->index_topk, ds_of(c)->index_topk, rs, P0, j0, sn, nmax, ds_of(l)->sinks, ds_of(c)->heads, hd, scale,
+                                  ds_of(c)->index_topk, ktp, rs, P0, j0, sn, nmax, ds_of(l)->sinks, ds_of(c)->heads, hd, scale,
                                   d.attn_sc, m->st))) &&  // STBL_PF_FAST=4: BF16 MMAs (ops/pf_tc.cu)
              !(pff_part(kPfpWin2) && stbl_pf_sparse_attn3(d.o - (size_t)j0 * qd, d.q - (size_t)j0 * qd, ds_of(l)->win_kv, ds_of(c)->window, kv2, d.kvs,
-                                                          d.picks, ds_of(c)->index_topk, ds_of(c)->index_topk, rs, P0, j0, sn, nmax, ds_of(l)->sinks,
+                                                          d.picks, ds_of(c)->index_topk, ktp, rs, P0, j0, sn, nmax, ds_of(l)->sinks,
                                                           ds_of(c)->heads, hd, scale, d.attn_sc, m->st)))  // STBL_PF_PARTS w (pf_scores3.cu)
         stbl_pf_sparse_attn(d.o - (size_t)j0 * qd, d.q - (size_t)j0 * qd, ds_of(l)->win_kv, ds_of(c)->window, kv2, d.kvs, d.picks,
-                            ds_of(c)->index_topk, ds_of(c)->index_topk, rs, P0, j0, sn, nmax, ds_of(l)->sinks, ds_of(c)->heads, hd, scale, d.attn_sc,
+                            ds_of(c)->index_topk, ktp, rs, P0, j0, sn, nmax, ds_of(l)->sinks, ds_of(c)->heads, hd, scale, d.attn_sc,
                             m->st);
     pf_mark(m, p, 3);
     const bool hx = coded || (ds_of(l)->wo_a8 && pff_part(kPfpOutCodes) &&  // STBL_PF_PARTS h: wo_a's input codes in the pass that quantizes

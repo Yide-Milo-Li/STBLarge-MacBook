@@ -11,15 +11,20 @@
 // numbers as 2's where the inputs hold BF16 values; STBL_PF_FAST_XCHECK=1 gives, for each product, how many do not.
 // STBL_PF_FAST=4: as 3, and the parts a recipe moves onto the tensor cores (pff_part: kPfpAttn the attention, DeepSeek-V4.1
 // ops/pf_tc.cu, Hy4 models/hy_v4_flash/prefill_tc.cu; kPfpExperts the routed experts): BF16 MMAs or GEMMs with FP32 accumulation.
-// STBL_PF_FAST=5 .. 10: each the one before and one part more: 5 DeepSeek-V4.1's mHC mixes' hc_fn product (F32 weights, as they are)
+// STBL_PF_FAST=5 .. 12: each the one before and one part more: 5 DeepSeek-V4.1's mHC mixes' hc_fn product (F32 weights, as they are)
 // as a strict FP32 GEMM, 6 its indexer's q . k on BF16 MMAs, 7 its FP8 linears on block-scaled FP8 MMAs over the whole pass (n: the
 // weights' codes and scales as they are, the products of mode 1's added in another order; with STBL_PF_SUB not set, sub-chunks of
 // kPfSub7 positions), 8 the mixes' hc_fn product and sum of squares folded into the pass over the stream (f: FP32, another order;
-// ops/pf_hcfold.cu), 9 the attention as an online softmax (o), 10 every model's layer router as a GEMM (b: BF16, FP32 on an F32 router).
+// ops/pf_hcfold.cu), 9 the attention as an online softmax (o), 10 every model's layer router as a GEMM (b: BF16, FP32 on an F32 router),
+// 11 the routed experts cut to the ones the pass reads anyway (1), 12 the prefill's index picks cut to a top 256 (3).
 // Every mode from 1 also takes the parts that change no output bit of the mode (p from 1, k and c with a, u, w, e, y, h, j, t, l, r, s, P, S, B,
 // R, Q, H: kPfEng, which STBL_PF_ENG=0 leaves out and STBL_PF_ENG=1 takes in mode 0 too); O and W only by their letters (STBL_PF_PARTS).
 // STBL_PF_PARTS=<letters> (with STBL_PF_FAST 3 or more): exactly these parts on top of mode 3's dense linears, whatever the mode;
 // STBL_PF_PLAIN=<letters>: the mode's (or STBL_PF_PARTS's) parts less these (to take one apart).
+// The parts 1 and 3 change which terms the output has, not only their precision or order: 1 the routed experts of every MoE model
+// (core/prefill_pass.cu: a position keeps its top k0 = STBL_PF_K0 or 3 and its later ones that some position's top k0 holds, so the pass
+// reads no other expert; the kept ones' weights by the model's rule over them), 3 DeepSeek-V4.1's index picks of the prefill's attention cut
+// to the top STBL_PF_IDX_TOPK or 256. A model without the part says so once.
 // A layer's converted weights live in an arena (STBL_PF_FAST_GIB, default 2) that is emptied at each layer; a linear that does not
 // fit takes the exact kernels. Modes 1 .. 6: a pass of fewer than 32 positions (the last pass of a long prompt) takes the exact
 // kernels for its dense linears (said once); from 7 every length takes the mode. Prompts of fewer than STBL_PF_MIN positions, and
@@ -57,13 +62,15 @@ enum : uint64_t {
     kPfpEncQ = (uint64_t)1 << 26,      // Q: with n, wq_b's, wo_b's and the shared expert's w2's inputs quantized straight into their codes (stbl_pf_rq_codes)
     kPfpHostTop = (uint64_t)1 << 27,   // H: each sub-chunk's routing top k on a host thread while the GPU runs on (core/prefill_pass.cu; the same lists)
     kPfpMx8w = (uint64_t)1 << 28,      // W: with n, the FP8 linears through kernels_pfmx8w.cu where it takes the shape (every bit of n's; by its letter only)
+    kPfpOea = (uint64_t)1 << 29,       // 1: each position's top k0 routed experts, and of its later ones those some position's top k0 holds (pff_k0; changes the output)
+    kPfpTop = (uint64_t)1 << 30,       // 3: the index picks of the prefill's attention cut to the top 256 (pff_ktop; DeepSeek-V4.1; changes the output)
 };
-constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPSOBRQHW";
+constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPSOBRQHW13";
 // The parts that change no output bit of what they sit on (pff_eng): in every mode from 1 unless STBL_PF_ENG=0; STBL_PF_ENG=1 takes them
 // in mode 0 too.
 constexpr uint64_t kPfEng = kPfpFuse | kPfpWin2 | kPfpEngram | kPfpEmbRows | kPfpOutCodes | kPfpEnc1 | kPfpFoldHb | kPfpLast | kPfpXr | kPfpXs | kPfpHbPiece |
                            kPfpOnStaged | kPfpStream16 | kPfpIn16 | kPfpEncQ | kPfpHostTop;
-constexpr int kPfModeMax = 10;
+constexpr int kPfModeMax = 12;
 constexpr int kPfSub7 = 2048;  // the sub-chunk of mode 7 and up when STBL_PF_SUB is not set (core/engine_load.cu)
 
 // A part letter string's bits (what: the variable's name, for the message).
@@ -80,7 +87,8 @@ uint64_t pff_letters(const char *what, const char *e) {
                                      "last layer's rows the output needs, r the routed experts' E2M1 through ldmatrix, s their tiles by width, P a piece's stream from "
                                      "hb right before its mixes, S o's rows staged once a block, O the attention's end straight to wo_a's codes, B the FFN side's stream in BF16 only, "
                                      "R a layer's input read from hb, Q inputs quantized straight into their codes, H the routing on a host thread, "
-                                     "W the FP8 linears through kernels_pfmx8w.cu)");
+                                     "W the FP8 linears through kernels_pfmx8w.cu, 1 each position's top k0 experts and the later ones the pass reads "
+                                     "anyway, 3 the index picks cut to the top 256)");
         b |= (uint64_t)1 << (at - kPfLetters);
     }
     return b;
@@ -197,7 +205,9 @@ void pff_valid(int mode) {
                                  "with the BF16 matrices as BF16 GEMMs, 4 as 3 with the attention and the experts on the tensor cores, "
                                  "5 as 4 with the mHC mixes as an FP32 GEMM, 6 as 5 with the indexer on BF16 MMAs, 7 as 6 with the FP8 linears "
                                  "on block-scaled FP8 MMAs over the whole pass, 8 as 7 with the mHC mixes in the stream's pass, 9 as 8 with the "
-                                 "attention as an online softmax, 10 as 9 with the layer's router as a GEMM)");
+                                 "attention as an online softmax, 10 as 9 with the layer's router as a GEMM, 11 as 10 with each position's top "
+                                 "STBL_PF_K0 (3) routed experts and the later ones the pass reads anyway, 12 as 11 with the index picks cut to the top "
+                                 "STBL_PF_IDX_TOPK (256))");
 }
 
 #ifdef STBL_HAVE_CUBLAS
@@ -218,6 +228,8 @@ struct PfFast {
     const float *enc_x = nullptr;  // j: the input whose codes keep 0 and 1 hold since pff_enc_mark (n positions, rows enc_ldx apart)
     int enc_n = 0, enc_ldx = 0;
     const float *again = nullptr;  // j: the next pff_fp8n's input, unchanged since it was encoded (pff_again)
+    int *drop = nullptr;  // pff_zero_pairs: the output rows of the pairs part 1 leaves out
+    size_t drop_cap = 0;
 };
 PfFast g_pff;
 const float *const kEncMark = reinterpret_cast<const float *>(&g_pff);  // (j: pff_enc_mark's, never an input)
@@ -232,6 +244,7 @@ void pff_idle() {
     if (g_pff.scr) (cudaFree)(g_pff.scr);
     for (void *k : g_pff.keep)
         if (k) (cudaFree)(k);
+    if (g_pff.drop) (cudaFree)(g_pff.drop);
     const int mode = g_pff.mode;
     g_pff = PfFast();
     g_pff.mode = mode;
@@ -342,8 +355,9 @@ uint64_t pff_parts() {
         return ((uint64_t)env | pff_eng(mode)) & ~plain;
     }
     constexpr uint64_t l4 = kPfpAhead | kPfpAttn | kPfpKv16 | kPfpAttn32 | kPfpExperts, l7 = l4 | kPfpMhc | kPfpIndex | kPfpFp8n;
+    constexpr uint64_t l10 = l7 | kPfpFold | kPfpAttnOn | kPfpRouter;
     static const uint64_t level[kPfModeMax + 1] = {0, kPfpAhead, kPfpAhead, kPfpAhead, l4, l4 | kPfpMhc, l4 | kPfpMhc | kPfpIndex, l7, l7 | kPfpFold,
-                                                   l7 | kPfpFold | kPfpAttnOn, l7 | kPfpFold | kPfpAttnOn | kPfpRouter};
+                                                   l7 | kPfpFold | kPfpAttnOn, l10, l10 | kPfpOea, l10 | kPfpOea | kPfpTop};
     return (level[mode] | pff_eng(mode)) & ~plain;
 }
 bool pff_part(uint64_t bit) { return (pff_parts() & bit) != 0; }
@@ -1044,6 +1058,20 @@ void pff_route_diag(stbl_model *m, const Layer &l, int il, const float *x, const
         }
     }
 }
+// STBL_PF_PARTS 1: the routed experts' output rows rows [cnt] (position * K + rank) of eo [.][width] (BF16) zeroed: the pairs the part
+// leaves out (no expert writes them; the sum adds their zeros, which leaves each kept term's sum as it is).
+void pff_zero_pairs(stbl_model *m, uint16_t *eo, const std::vector<int> &rows, int width) {
+    if (rows.empty()) return;
+    if (rows.size() > g_pff.drop_cap) {
+        CK(cudaStreamSynchronize(m->st));
+        if (g_pff.drop) CK((cudaFree)(g_pff.drop));
+        g_pff.drop_cap = rows.size();
+        CK((cudaMalloc)(&g_pff.drop, g_pff.drop_cap * sizeof(int)));  // (the process's, as pff_x16's: pff_idle frees it)
+    }
+    CK(cudaMemcpyAsync(g_pff.drop, rows.data(), rows.size() * sizeof(int), cudaMemcpyHostToDevice, m->st));
+    stbl_pf_zero_rows(eo, g_pff.drop, (int)rows.size(), width, m->st);
+    CK(cudaStreamSynchronize(m->st));  // (rows is pageable and goes when the caller returns)
+}
 #else  // built without the headers: the mode is refused, everything else runs as before
 double pff_load_reserve_gib() { return 0; }  // (a fast mode fails the prefill here)
 void pff_set(int mode) {
@@ -1117,7 +1145,67 @@ bool pff_route_diag_on() {
 }
 void pff_route_diag(stbl_model *, const Layer &, int, const float *, const float *, int) {}
 void pff_route_diag_flush() {}
+void pff_zero_pairs(stbl_model *, uint16_t *, const std::vector<int> &, int) {}
 #endif
+
+// STBL_PF_PARTS 1 (core/prefill_pass.cu): the ranks every position of a layer keeps for sure, k0 (STBL_PF_K0, 1 or more; 3 when not set);
+// K (every rank: the part off, k0 not below K, or a split pass -- cluster support, whose worker routes its own pairs) otherwise.
+int pff_k0(int K, bool split) {
+    if (!pff_part(kPfpOea)) return K;
+    static const int env = [] {
+        const char *e = getenv("STBL_PF_K0");
+        if (!e || !e[0]) return 3;
+        if (atoi(e) < 1) throw std::runtime_error(std::string("STBL_PF_K0=") + e + ": the ranks a position keeps, 1 or more");
+        return atoi(e);
+    }();
+    static bool said = false;
+    if (!said)
+        fprintf(stderr, "stbl: STBL_PF_PARTS 1: each position's top %d of its %d routed experts%s (said once)\n", env, K,
+                split ? ": not in a split pass, whose worker routes its pairs" : env >= K ? ": all of them"
+                                                                                  : ", and the later ones some position's top holds");
+    said = true;
+    return split || env >= K ? K : env;
+}
+
+// STBL_PF_PARTS 3 (models/deepseek_v41): the index picks a query of the prefill's attention takes, STBL_PF_IDX_TOPK (1 .. dflt) or 256 (at most
+// dflt, the model's); dflt without the part.
+int pff_ktop(int dflt) {
+    if (!pff_part(kPfpTop)) return dflt;
+    static const int env = [dflt] {
+        const char *e = getenv("STBL_PF_IDX_TOPK");
+        const int v = e && e[0] ? atoi(e) : 256;
+        if (v < 1 || v > dflt) throw std::runtime_error(std::string("STBL_PF_IDX_TOPK=") + (e ? e : "") + ": 1 .. " + std::to_string(dflt));
+        return v;
+    }();
+    static bool said = false;
+    if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS 3: the prefill's attention takes the top %d of the %d index picks (said once)\n", env, dflt);
+    said = true;
+    return env;
+}
+
+// The load (core/engine_load.cu, a model with the layer-wise prefill): a part of 1, 3 that STBL_PF_PARTS names, or that the mode STBL_PF_FAST
+// asks for takes (11, 12), and this model does not have is said once (the mode runs without it). A value of STBL_PF_PARTS, STBL_PF_PLAIN or
+// STBL_PF_FAST that is refused is the first prefill's to refuse.
+void pff_parts_note(stbl_model *m) {
+    static bool said = false;
+    uint64_t b = 0;
+    try {
+        const int64_t e = pff_parts_env();
+        const char *f = getenv("STBL_PF_FAST");
+        const int mode = f && f[0] ? atoi(f) : 0;
+        if (said || (e < 0 && mode < 11) || mode > kPfModeMax) return;
+        b = (e >= 0 ? (uint64_t)e : mode >= 12 ? kPfpOea | kPfpTop : kPfpOea) & ~pff_plain_env();
+    } catch (const std::exception &) {
+        return;
+    }
+    said = true;
+    bool moe = false;
+    for (int il = 0; il < m->c.layers; il++) moe = moe || m->L[il].kind == LayerKind::kMoE;
+    if (!moe && (b & kPfpOea))
+        fprintf(stderr, "stbl: STBL_PF_PARTS 1: %s has no routed experts; the mode runs without it\n", m->recipe->name());
+    if ((b & kPfpTop) && strcmp(m->recipe->name(), "deepseek_v41"))
+        fprintf(stderr, "stbl: STBL_PF_PARTS 3: %s has no index picks (DeepSeek-V4.1's sparse attention); the mode runs without it\n", m->recipe->name());
+}
 
 // STBL_PF_PARTS y: rows tokens[0 .. n) of the embedding table on the drive into dst (row j at j times the row's bytes), each by row_read
 // as the plain loop reads it, on up to 16 threads (a new process reads them from the drive: the load drops the shards' page cache, and one

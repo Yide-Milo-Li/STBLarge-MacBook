@@ -186,6 +186,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         pf_alloc(m, p, p.cap, nullptr);  // counts only
         fprintf(stderr, "stbl: layer-wise prefill: %d positions per pass, up to %.2f GiB borrowed from the expert cache\n", p.cap,
                 p.bytes / (double)(1 << 30));
+        pff_parts_note(m);  // parts 1, 3 (STBL_PF_PARTS, modes 11, 12) that this model does not have (core/pf_fast.cu)
     }
     slots = nursery_open(m, slots, expert_bytes);  // STBL_NURSERY (experimental): before the cache takes the rest
     if (m->f12 && m->nur_n) throw std::runtime_error("STBL_F12 with STBL_NURSERY is not supported");
