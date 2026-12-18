@@ -51,7 +51,8 @@ TIMES = ("wall_us", "gpu_us", "batch_us", "read_wait_us", "host_us")
 # The work of a token outside the MoE sublayers is not measured before Phase 4. It is modeled as in
 # docs/metal/phase0-m5pro-baseline.md (section 7): bytes read per token at the bandwidth behind that
 # document's 40.21 tok/s BF16 ceiling. The resident linears count either at their packed F11 bytes
-# or at the bytes of the same weights in BF16.
+# or at the bytes of the same weights in BF16. The summary holds these constants, so changing one
+# means writing an archive's summary again from its other files (build_summary).
 PHASE0 = {
     "bf16_ceiling_tok_s": 40.21,
     "resident_linears_f11_gb": 2.70,
@@ -59,6 +60,14 @@ PHASE0 = {
     "lm_head_gb": 1.017,
     "routers_and_state_gb": 0.168,
     "experts_bf16_gb": 2.013,
+}
+# Phase 0 counts these bytes outside the routed experts, and the replay runs them: its measured
+# token already holds every layer's router and shared expert. They leave the modeled part, or a
+# token would pay for them twice. The shared experts are resident linears (f11res); their packed
+# size is taken at the resident linears' own packed-to-BF16 ratio.
+REPLAYED = {
+    "routers_gb": 0.042,              # 40 x [256, 2048] BF16, part of routers_and_state_gb
+    "shared_experts_bf16_gb": 0.252,  # 40 x 3 x [512, 2048] BF16, part of resident_linears_bf16_gb
 }
 
 
@@ -95,14 +104,20 @@ def cell_pair(cell, pair):
 
 def non_moe_model():
     """The modeled time of a token outside the MoE sublayers, in ms, at both bounds."""
-    p = PHASE0
-    bf16_bytes = p["resident_linears_bf16_gb"] + p["lm_head_gb"] + p["routers_and_state_gb"]
-    gb_per_ms = (bf16_bytes + p["experts_bf16_gb"]) * p["bf16_ceiling_tok_s"] / 1000.0
-    packed_bytes = p["resident_linears_f11_gb"] + p["lm_head_gb"] + p["routers_and_state_gb"]
+    p, m = PHASE0, REPLAYED
+    other = p["lm_head_gb"] + p["routers_and_state_gb"]
+    # The ceiling is over every byte of a token, the replayed ones included.
+    gb_per_ms = (p["resident_linears_bf16_gb"] + other + p["experts_bf16_gb"]) * p["bf16_ceiling_tok_s"] / 1000.0
+    shared_f11_gb = m["shared_experts_bf16_gb"] * p["resident_linears_f11_gb"] / p["resident_linears_bf16_gb"]
+    packed_bytes = p["resident_linears_f11_gb"] + other - m["routers_gb"] - shared_f11_gb
+    bf16_bytes = p["resident_linears_bf16_gb"] + other - m["routers_gb"] - m["shared_experts_bf16_gb"]
     return {
         "source": "docs/metal/phase0-m5pro-baseline.md, section 7",
         "inputs": dict(p),
+        "measured_in_replay": dict(m),
         "bandwidth_gb_per_s": round(gb_per_ms * 1000.0, 3),
+        "gb_packed": round(packed_bytes, 3),
+        "gb_bf16_equivalent": round(bf16_bytes, 3),
         "ms_packed": round(packed_bytes / gb_per_ms, 3),
         "ms_bf16_equivalent": round(bf16_bytes / gb_per_ms, 3),
     }

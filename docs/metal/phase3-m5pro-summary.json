@@ -43,9 +43,15 @@
    "routers_and_state_gb": 0.168,
    "experts_bf16_gb": 2.013
   },
+  "measured_in_replay": {
+   "routers_gb": 0.042,
+   "shared_experts_bf16_gb": 0.252
+  },
   "bandwidth_gb_per_s": 283.802,
-  "ms_packed": 13.689,
-  "ms_bf16_equivalent": 17.776
+  "gb_packed": 3.667,
+  "gb_bf16_equivalent": 4.751,
+  "ms_packed": 12.92,
+  "ms_bf16_equivalent": 16.741
  },
  "agreement_limit": 0.05,
  "all_agree": true,
@@ -95,8 +101,8 @@
    "agrees": true,
    "estimate": {
     "moe_and_io_ms_mean": [15.8021,15.5162],
-    "tok_s_packed": [33.91,34.24],
-    "tok_s_bf16_equivalent": [29.78,30.04]
+    "tok_s_packed": [34.82,35.17],
+    "tok_s_bf16_equivalent": [30.73,31.0]
    }
   },
   {
@@ -144,8 +150,8 @@
    "agrees": true,
    "estimate": {
     "moe_and_io_ms_mean": [19.6683,19.6797],
-    "tok_s_packed": [29.98,29.97],
-    "tok_s_bf16_equivalent": [26.71,26.7]
+    "tok_s_packed": [30.69,30.68],
+    "tok_s_bf16_equivalent": [27.47,27.46]
    }
   },
   {
@@ -193,8 +199,8 @@
    "agrees": true,
    "estimate": {
     "moe_and_io_ms_mean": [36.3233,37.7702],
-    "tok_s_packed": [20.0,19.43],
-    "tok_s_bf16_equivalent": [18.48,18.0]
+    "tok_s_packed": [20.31,19.73],
+    "tok_s_bf16_equivalent": [18.85,18.34]
    }
   },
   {
@@ -242,8 +248,8 @@
    "agrees": true,
    "estimate": {
     "moe_and_io_ms_mean": [23.0387,22.9868],
-    "tok_s_packed": [27.23,27.27],
-    "tok_s_bf16_equivalent": [24.5,24.53]
+    "tok_s_packed": [27.81,27.85],
+    "tok_s_bf16_equivalent": [25.14,25.17]
    }
   },
   {
@@ -291,8 +297,8 @@
    "agrees": true,
    "estimate": {
     "moe_and_io_ms_mean": [37.7774,38.7771],
-    "tok_s_packed": [19.43,19.06],
-    "tok_s_bf16_equivalent": [18.0,17.68]
+    "tok_s_packed": [19.72,19.34],
+    "tok_s_bf16_equivalent": [18.34,18.01]
    }
   },
   {
@@ -340,8 +346,8 @@
    "agrees": true,
    "estimate": {
     "moe_and_io_ms_mean": [32.742,32.6043],
-    "tok_s_packed": [21.54,21.6],
-    "tok_s_bf16_equivalent": [19.79,19.85]
+    "tok_s_packed": [21.9,21.97],
+    "tok_s_bf16_equivalent": [20.21,20.27]
    }
   }
  ],
