@@ -173,8 +173,31 @@ Timing, per token, p50 / p95 in ms over 400 timed tokens (320 for the all-hit tr
 
 Six source mutants of the driver were run on the device against a 12-token correctness run. Five failed it: the routes of another layer, a missing combine, the router of layer 0, a hint for the same layer, and slots that are never released. One passed: looking a layer's keys up in reverse rank order changes neither the slots nor the output, only the order in which the cache ages them, and without prefetch that did not move a count in 12 tokens. The host runs catch it through the simulator's counts under the oracle prefetch.
 
+### Faults and memory pressure
+
+The same machine, review commit `bda02f9`, AC power, thermal state nominal; 51,539,607,552 bytes of memory.
+
+The fault suite passed twice: with the qualified pair and the read faults in layer 20, and with the scalar pair in layer 39. All eleven cases and nine refusals ended as the table in [Faults](#faults) says, and each suite left the 23 earlier reports (build directory and `docs/metal`) byte-identical. In every failing case no slot stayed pinned, awaited or quarantined, the failed load was counted once and its slot was free, and the same expert then loaded with the store's bytes. The read that outlived its 200 ms deadline landed as a ready slot. The stalled token waited 363 and 348 ms for its 300 ms stall and ended with the control's outputs and cache counts. The revived read was under way before its layer settled the guess, was counted once, and the token that asked for it waited 966 and 956 ms of its 1,000 ms stall. With the pinned kernel file the control ran the qualified pair; with one comment added to the file the policy fell back and both modes refused. Five source mutants (a flip that flips nothing, a deadline that is ignored, a revived read that is not counted, one slot left unpinned, a stall that does not stall) each failed the cases meant to notice them.
+
+The pressure run, on the 600-token trace without prefetch (6,857 slots, 8 readers, 400 timed tokens), per token, p50 / p95 in ms:
+
+| Run | Wall | GPU | Read wait | Host | Longest token |
+|---|---:|---:|---:|---:|---:|
+| Alone | 33.59 / 40.03 | 10.14 / 12.76 | 15.23 / 20.58 | 1.82 / 2.10 | 44.6 |
+| 8 GiB held by another process | 56.27 / 72.67 | 31.62 / 44.91 | 17.45 / 23.45 | 1.90 / 2.21 | 90.1 |
+| After it ended | 40.00 / 50.51 | 13.56 / 17.82 | 17.17 / 22.88 | 2.07 / 2.41 | 75.5 |
+
+- **The outputs did not change.** The correctness run under pressure compared 520 layers with zero differing bytes and ended with the same output hash as the run alone. No load failed in any run.
+- **A token took 1.68 times as long at p50 and 1.82 times at p95**, and the time went to the GPU, not to the reads: GPU time rose 3.1 times, read wait 1.15 times. The 30 GB cache and the 8 GiB together do not fit beside the rest of this 48 GiB machine, so the system compressed and swapped pages: 31.0 GB out and 25.9 GB back in during the correctness run under pressure (which took 119 s instead of 58 s), 2.7 GB back in during the timing run, and swap use went from 4.2 to 8.9 GB. The kernels read the slots in place, so the likely cause is that a slot the system compressed or swapped is paid for inside the batch that reads it; the run does not separate that from other effects of the pressure.
+- **It did not recover at once.** After the other process ended, a token still took 1.19 times as long at p50, with 6.7 GB of swap still in use.
+- The system's memory pressure level read "normal" before and after every run, so it is no warning of this state.
+- One run per condition, and 4.2 GB of swap were already in use when the runs began. The run alone was also faster than the same configuration in the table above (33.6 against 40.1 ms at p50), measured hours earlier; runs of one session agree within 0.6%, so the difference is between sessions, and its cause was not looked into.
+
+For Phase 4 this bounds the budget from above: whatever the KV cache and the model's state need has to come out of the cache's 6,857 slots, not be added to them.
+
 ## What it does not show yet
 
 - **Real routes.** The repository holds no captured trace, so no hit rate or token time from this replay describes the model. The capture recipe is in [route-trace.md](route-trace.md).
-- **Faults.** Read errors, short reads, stalled reads and memory pressure are Phase 3.6. The one injection here is `--stale-binding TOKEN:LAYER:COUNT` (`MODE=correct`): before the commit of the batch that runs that layer's routed experts, one of its bindings is replaced, once (the batch is encoded again and the token must still match) or twice (the token must fail at stage `commit`).
+- **Faults of the device and the file system themselves.** The fault suite injects its faults between the cache and the files; a failing drive, a full disk or a GPU error was not produced. `--stale-binding TOKEN:LAYER:COUNT` (`MODE=correct`) remains the injection for a binding replaced between encode and commit: once, the batch is encoded again and the token must still match; twice, the token must fail at stage `commit`.
+- **Memory pressure beyond one case.** One size of the other process, one trace, one run per condition; no run with a smaller cache that leaves the 8 GiB free.
 - **The non-MoE work of a layer.** Reads overlap only the MoE compute, which is shorter than a real layer. A stand-in for the rest is an optional later step.
