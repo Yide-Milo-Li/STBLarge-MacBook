@@ -1,6 +1,8 @@
 // split_engine.py: stbl/prefill.cuh lines 93-404, moved verbatim (S1 of the generic-engine migration).
 // split_engine.py: not a compile unit: stbl/prefill.cuh (included by stbl/model.cu) includes it in the original order, inside the anonymous namespace.
 
+size_t pf_far_rows(const stbl_model *m, const PfState &p, int N, std::vector<size_t> &at);  // STBL_PF_FAR (core/prefill_pass.cu)
+
 // The buffers of a prefill whose passes take at most N positions: the device ones bump-allocated (256-byte aligned) from
 // `base` (null: only counted into p.bytes), the pinned host ones allocated (unless counting) and listed in p.pinned; the
 // core's (routers, routed experts, embedding rows, tree GEMM records), then the recipe's (Recipe::pf_alloc).
@@ -15,6 +17,8 @@ void pf_alloc(stbl_model *m, PfState &p, int N_, uint8_t *base) {
     p.xq = a.dev(N * std::max(c.dim, c.xw)), p.shared = a.dev(N * c.dim);
     a.host(p.scores_h, N * c.experts * sizeof(float));
     a.host(p.scores2_h, N * c.experts * sizeof(float));
+    if (const size_t fr = pf_far_rows(m, p, N_, p.far_at)) a.host(p.far_h, fr * c.experts * sizeof(float));  // STBL_PF_FAR
+    else p.far_h = nullptr;
     p.xn = a.dev(S * c.dim);
     p.xqs = a.dev(S * std::max<size_t>(8192, 2 * c.dim));
     p.sub_out = a.dev(S * c.dim);
@@ -154,6 +158,7 @@ void pf_return(stbl_model *m, PfState &p) {
     for (int s = p.slot0; s < p.slot0 + p.nslots; s += sp_span(m, s)) m->free_slots.push_back(s);  // (pools: slots of span units)
     p.slot0 = -1, p.nslots = 0;
     p.cone_end = -1;  // STBL_PF_PARTS C: the request's cone ends with it
+    p.far_h = nullptr;  // (STBL_PF_FAR's, freed above)
 }
 
 struct PfMatH {  // the layout of PfMat (ops/prefill_tree.cu)
@@ -281,7 +286,10 @@ struct PfReader {
     bool stop = false;
     std::thread th;
     uint64_t reads = 0;
+    std::deque<std::shared_ptr<Job>> qf;  // STBL_PF_FAR: reads far ahead (taken only while no other read waits)
 };
+// The queue the reader takes from next: demand reads, then reads ahead, then reads far ahead.
+std::deque<std::shared_ptr<PfReader::Job>> &pf_reader_next(PfReader *r) { return !r->q.empty() ? r->q : !r->qp.empty() ? r->qp : r->qf; }
 
 void pf_reader_loop(stbl_model *m, PfReader *r) {
     if (!m->ur) {  // the reader threads: a few experts per read_pieces call
@@ -289,9 +297,9 @@ void pf_reader_loop(stbl_model *m, PfReader *r) {
             std::vector<std::shared_ptr<PfReader::Job>> batch;
             {
                 std::unique_lock<std::mutex> lk(r->mu);
-                r->cv.wait(lk, [&] { return r->stop || !r->q.empty() || !r->qp.empty(); });
+                r->cv.wait(lk, [&] { return r->stop || !r->q.empty() || !r->qp.empty() || !r->qf.empty(); });
                 if (r->stop) return;
-                auto &from = r->q.empty() ? r->qp : r->q;
+                auto &from = pf_reader_next(r);
                 while (!from.empty() && batch.size() < 4) batch.push_back(from.front()), from.pop_front();
             }
             std::vector<Piece> ps;
@@ -329,9 +337,9 @@ void pf_reader_loop(stbl_model *m, PfReader *r) {
             std::unique_lock<std::mutex> lk(r->mu);
             if (r->stop && fl.empty()) return;
             if ((int)fl.size() < kInFlight) {
-                if (fl.empty()) r->cv.wait(lk, [&] { return r->stop || !r->q.empty() || !r->qp.empty(); });
+                if (fl.empty()) r->cv.wait(lk, [&] { return r->stop || !r->q.empty() || !r->qp.empty() || !r->qf.empty(); });
                 if (r->stop && fl.empty()) return;
-                auto &from = r->q.empty() ? r->qp : r->q;
+                auto &from = pf_reader_next(r);
                 if (!r->stop && !from.empty()) next = from.front(), from.pop_front();
             }
         }
