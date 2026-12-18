@@ -638,6 +638,13 @@ void stbl_pf_w16_swiglu(float *out, const void *g16, const void *u16, float limi
 int stbl_pf_w16_attn(float *out, const void *q16, const float *cs, int rope, const void *win, int w, const void *kv2, const void *kvs,
                      const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max, const float *sink, int heads, int d,
                      float scale, cudaStream_t st);
+// STBL_PF_PARTS T (models/deepseek_v41/kernels_pfmx8d.cu, linked last): W's GEMMs with every output bit the same on a persistent tensor-copy GEMM;
+// stbl_pf_mx8d_codes: stbl_pf_mx8w_codes (b16 0) or stbl_pf_mx8w_codes16 (b16 1), stbl_pf_mx8d: stbl_pf_mx8w (0: a shape it does not take,
+// nothing written).
+int stbl_pf_mx8d_codes(void *y, const void *w, const void *s, const uint8_t *xc, const uint8_t *xs, int ldx, int rows, int k, int n, int round_out,
+                       int group_rows, int b16, cudaStream_t st);
+int stbl_pf_mx8d(float *y, const void *w, const void *s, const float *x, int ldx, int rows, int k, int n, int round_out, int group_rows, uint8_t *xc,
+                 uint8_t *xs, cudaStream_t st);
 
 #ifdef __cplusplus
 }

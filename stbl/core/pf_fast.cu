@@ -18,7 +18,7 @@
 // ops/pf_hcfold.cu), 9 the attention as an online softmax (o), 10 every model's layer router as a GEMM (b: BF16, FP32 on an F32 router),
 // 11 the routed experts cut to the ones the pass reads anyway (1), 12 the prefill's index picks cut to a top 256 (3).
 // Every mode from 1 also takes the parts that change no output bit of the mode (p from 1, k and c with a, u, w, e, y, h, j, t, l, r, s, P, S, B,
-// R, Q, H: kPfEng, which STBL_PF_ENG=0 leaves out and STBL_PF_ENG=1 takes in mode 0 too); O, W, D and J only by their letters (STBL_PF_PARTS).
+// R, Q, H: kPfEng, which STBL_PF_ENG=0 leaves out and STBL_PF_ENG=1 takes in mode 0 too); O, W, D, J and T only by their letters (STBL_PF_PARTS).
 // STBL_PF_PARTS=<letters> (with STBL_PF_FAST 3 or more): exactly these parts on top of mode 3's dense linears, whatever the mode;
 // STBL_PF_PLAIN=<letters>: the mode's (or STBL_PF_PARTS's) parts less these (to take one apart).
 // The parts 1 and 3 change which terms the output has, not only their precision or order: 1 the routed experts of every MoE model
@@ -68,8 +68,9 @@ enum : uint64_t {
                                        // every bit of W's; by its letter only)
     kPfpX16 = (uint64_t)1 << 32,       // J: from mode 3, one BF16 conversion of an input for the BF16 linears a recipe runs on it one after another
                                        // (pff_x16_keep; the same BF16 values; by its letter only)
+    kPfpMx8d = (uint64_t)1 << 33,      // T: with W, W's GEMMs through kernels_pfmx8d.cu where it takes the shape (every bit of W's; by its letter only)
 };
-constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPSOBRQHW13DJ";
+constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPSOBRQHW13DJT";
 // The parts that change no output bit of what they sit on (pff_eng): in every mode from 1 unless STBL_PF_ENG=0; STBL_PF_ENG=1 takes them
 // in mode 0 too.
 constexpr uint64_t kPfEng = kPfpFuse | kPfpWin2 | kPfpEngram | kPfpEmbRows | kPfpOutCodes | kPfpEnc1 | kPfpFoldHb | kPfpLast | kPfpXr | kPfpXs | kPfpHbPiece |
@@ -93,7 +94,7 @@ uint64_t pff_letters(const char *what, const char *e) {
                                      "R a layer's input read from hb, Q inputs quantized straight into their codes, H the routing on a host thread, "
                                      "W the FP8 linears through kernels_pfmx8w.cu, 1 each position's top k0 experts and the later ones the pass reads "
                                      "anyway, 3 the index picks cut to the top 256, D W's outputs in BF16 where their readers take BF16, "
-                                     "J one BF16 conversion of an input for several BF16 linears)");
+                                     "J one BF16 conversion of an input for several BF16 linears, T W's GEMMs through kernels_pfmx8d.cu)");
         b |= (uint64_t)1 << (at - kPfLetters);
     }
     return b;
@@ -838,10 +839,13 @@ void *pff_keep(stbl_model *m, int i, size_t bytes) {
 // (models/deepseek_v41/kernels_pftcx.cu stbl_pf_fp8n: the weights' codes and scales as they are, the inputs' codes recovered
 // exactly), in pff_keep's buffers 0 and 1. False (nothing queued): fewer than 32 positions, a shape or a build it does not take.
 // j (pff_again): an input encoded since pff_enc_mark, unchanged since, takes the codes in keep 0 and 1 (mx8_gemm alone, the same bits).
-// W (STBL_PF_PARTS W): the GEMM through kernels_pfmx8w.cu where it takes the shape (stbl_pf_mx8w / stbl_pf_mx8w_codes: every bit the same).
+// W (STBL_PF_PARTS W): the GEMM through kernels_pfmx8w.cu where it takes the shape (stbl_pf_mx8w / stbl_pf_mx8w_codes: every bit the same);
+// T (with W) first through kernels_pfmx8d.cu (stbl_pf_mx8d / stbl_pf_mx8d_codes: every bit of W's), W's where it does not take the shape.
 int pff_fp8n_codes(stbl_model *m, float *y, const void *w, const void *s, const uint8_t *xc, const uint8_t *xs, int ldx, int rows, int k, int n, bool round_out,
                    int group_rows) {
-    if (pff_part(kPfpMx8w) && stbl_pf_mx8w_codes(y, w, s, xc, xs, ldx, rows, k, n, round_out, group_rows, m->st)) return 1;
+    if (pff_part(kPfpMx8w) && ((pff_part(kPfpMx8d) && stbl_pf_mx8d_codes(y, w, s, xc, xs, ldx, rows, k, n, round_out, group_rows, 0, m->st)) ||
+                               stbl_pf_mx8w_codes(y, w, s, xc, xs, ldx, rows, k, n, round_out, group_rows, m->st)))
+        return 1;
     return stbl_pf_fp8n_codes(y, w, s, xc, xs, ldx, rows, k, n, round_out, group_rows, m->st);
 }
 bool pff_fp8n(stbl_model *m, float *y, const void *w, const void *s, const float *x, int ldx, int rows, int k, int n, bool round_out, int group_rows) {
@@ -864,7 +868,8 @@ bool pff_fp8n(stbl_model *m, float *y, const void *w, const void *s, const float
         said = true;
     } else {
         g_pff.enc_x = nullptr;
-        if (!(pff_part(kPfpMx8w) && stbl_pf_mx8w(y, w, s, x, ldx, rows, k, n, round_out, group_rows, xc, xs, m->st)) &&
+        if (!(pff_part(kPfpMx8w) && ((pff_part(kPfpMx8d) && stbl_pf_mx8d(y, w, s, x, ldx, rows, k, n, round_out, group_rows, xc, xs, m->st)) ||
+                                     stbl_pf_mx8w(y, w, s, x, ldx, rows, k, n, round_out, group_rows, xc, xs, m->st))) &&
             !stbl_pf_fp8n(y, w, s, x, ldx, rows, k, n, round_out, group_rows, xc, xs, m->st))
             return false;
         if (mark) g_pff.enc_x = x, g_pff.enc_n = n, g_pff.enc_ldx = ldx;
@@ -954,10 +959,13 @@ bool pff_encq(stbl_model *m, const Linear &l, float *y, const float *x, int n, b
 }
 
 // D (with W): pff_fp8n_codes's GEMM with its output in BF16 (y16 [n][rows]; stbl_pf_mx8w_codes16, the CTA order of stbl_pf_mx8w_codes:
-// each output the BF16 that round_out leaves in FP32). False (nothing written): D or W off, a shape it does not take.
+// each output the BF16 that round_out leaves in FP32; T first stbl_pf_mx8d_codes's BF16 instance). False (nothing written): D or W off, a
+// shape it does not take.
 bool pff_codes16(stbl_model *m, void *y16, const void *w, const void *s, const uint8_t *xc, const uint8_t *xs, int ldx, int rows, int k, int n,
                  int group_rows) {
-    if (!pff_part(kPfpW16) || !pff_part(kPfpMx8w) || stbl_pf_mx8w_codes16(y16, w, s, xc, xs, ldx, rows, k, n, group_rows, m->st) != 1)
+    if (!pff_part(kPfpW16) || !pff_part(kPfpMx8w) ||
+        (!(pff_part(kPfpMx8d) && stbl_pf_mx8d_codes(y16, w, s, xc, xs, ldx, rows, k, n, 1, group_rows, 1, m->st) == 1) &&
+         stbl_pf_mx8w_codes16(y16, w, s, xc, xs, ldx, rows, k, n, group_rows, m->st) != 1))
         return false;
     static bool said = false;
     if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS D: W's outputs in BF16 to readers that widen them (said once)\n");
