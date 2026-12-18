@@ -125,7 +125,8 @@ def prune_prefixes(root, model, fp, lib_md5):
 class Spill:
     """Sessions past the memory budget on disk instead of dropped (serve --session-disk-gib): a session's state is written to
     <dir>/<n>.state and read back (then removed) when the conversation goes on; at most `budget` bytes on disk, the least recently
-    used session past it dropped as before. dir is this process's own (<state dir>/sessions/<pid>); at start the directories of
+    used session past it dropped as before. A history-end checkpoint larger than the whole memory budget is kept there too
+    (put_ckpt). dir is this process's own (<state dir>/sessions/<pid>); at start the directories of
     processes no longer running are emptied (their *.state files) and removed; cleared: (states removed, their bytes), for the
     line serve prints."""
 
@@ -184,6 +185,65 @@ class Spill:
                 os.remove(path)
             except OSError:
                 pass
+
+    def put_ckpt(self, sess, nbytes, save):
+        """sess's history-end checkpoint of nbytes on disk instead of in memory: save(buffer) writes it straight into <dir>/<n>.state
+        through a file mapping (page cache written back to the file, not the process's memory), its pages then dropped; sess.ckpt
+        becomes an OnDisk. False when it does not fit the disk budget or cannot be written."""
+        if self.used + nbytes > self.budget:
+            return False
+        self.n += 1
+        path = os.path.join(self.dir, f"{self.n}.state")
+        try:
+            mm = np.memmap(path + ".part", np.uint8, "w+", shape=(nbytes,))
+            save(mm)
+            mm.flush()
+            del mm
+            drop_pages(path + ".part", sync=True)
+            os.replace(path + ".part", path)
+        except BaseException as e:
+            try:
+                os.remove(path + ".part")
+            except OSError:
+                pass
+            if isinstance(e, OSError):
+                return False
+            raise
+        sess.ckpt = OnDisk(path, nbytes)
+        self.used += nbytes
+        self.counts["ckpts_on_disk"] = self.counts.get("ckpts_on_disk", 0) + 1
+        return True
+
+    def drop_ckpt(self, sess):
+        """sess's checkpoint file (put_ckpt) no longer counted and removed, sess.ckpt None; nothing for a checkpoint in memory."""
+        if isinstance(getattr(sess, "ckpt", None), OnDisk):
+            self.used -= sess.ckpt.nbytes
+            try:
+                os.remove(sess.ckpt.path)
+            except OSError:
+                pass
+            sess.ckpt = None
+
+
+class OnDisk:
+    """A session's checkpoint in a file (Spill.put_ckpt): path and nbytes; Engine.load_state maps it for the one call."""
+
+    def __init__(self, path, nbytes):
+        self.path, self.nbytes = path, nbytes
+
+
+def drop_pages(path, sync=False):
+    """path's pages out of the page cache (written to the disk first with sync): a state file of gigabytes, read or written once,
+    is not left to push the engine's own memory out; nothing on a system without posix_fadvise."""
+    if not hasattr(os, "posix_fadvise"):
+        return
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        if sync:
+            os.fsync(fd)
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    finally:
+        os.close(fd)
 
 
 def alive(pid):

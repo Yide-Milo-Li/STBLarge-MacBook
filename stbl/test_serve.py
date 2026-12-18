@@ -607,6 +607,49 @@ def check_ckpt(ckpt):
         e.chat({"messages": [SYS, {"role": "user", "content": f"conversation {i}"}], "max_tokens": 20}, f"b{i}", None, given=False)
     say("ckpt.budget", e.stored_bytes() <= e.budget and e.counters["dropped"] >= 1,
         f"{len(e.sessions)} sessions, {e.stored_bytes()} of {e.budget} bytes, dropped {e.counters['dropped']}")
+    # a checkpoint larger than the whole budget (a long context's): with --session-disk-gib in a file, resumed from it alike, the
+    # next turn's replacing it; without, none kept (the prompt fed whole, the same ids)
+    import session_files
+
+    def big(disk, lose=False, real_in_memory=True):
+        e = make_engine(ckpt, budget_gib=64 / 2**30)
+        if disk:
+            e.store.spill = session_files.Spill(os.path.join(tempfile.mkdtemp(prefix="stbl-test-ckdisk-"), "sessions"), disk)
+        e.fake.leaf_every = 2
+        keep_im = serve.in_memory
+        if not real_in_memory:
+            serve.in_memory = lambda c: c is not None
+        try:
+            m2, _ = first_turn(e, *cases[0][1:4])
+            s1 = e.store.get("c1")
+            first = s1.ckpt if s1 else None
+            stored1 = e.stored_bytes()
+            if lose and isinstance(first, session_files.OnDisk):
+                os.remove(first.path)
+            req = {"messages": m2, "max_tokens": 30, "thinking_mode": "thinking", "tools": TOOLS}
+            r = run(lambda: e.chat(req, "c2", None, given=False))
+        finally:
+            serve.in_memory = keep_im
+        return e, first, stored1, r, fresh_ids(ckpt, req)
+    e, first, stored1, r, want = big(1 << 20)
+    files = sorted(os.listdir(e.store.spill.dir))
+    s2 = e.store.get("c1")
+    say("ckpt.disk", isinstance(first, session_files.OnDisk) and stored1 == 0 and not isinstance(r, str) and r[1]["how"] == "resumed at checkpoint"
+        and r[0] == want and len(files) == 1 and isinstance(s2.ckpt, session_files.OnDisk) and s2.ckpt.path != first.path
+        and e.store.spill.used == s2.ckpt.nbytes == os.path.getsize(s2.ckpt.path) and e.store.spill.counts.get("ckpts_on_disk") == 2,
+        f"first {type(first).__name__}, in memory {stored1} B, then {r if isinstance(r, str) else r[1]['how']!r}, ids equal "
+        f"{not isinstance(r, str) and r[0] == want}, files {files}, on disk {e.store.spill.used} B, {e.store.spill.counts}")
+    e, first, stored1, r, want = big(None)
+    say("ckpt.disk_without", first is None and not isinstance(r, str) and r[1]["how"].startswith("fresh") and r[0] == want
+        and e.counters.get("ckpts_not_kept", 0) >= 1, f"checkpoint {first!r}, then {r if isinstance(r, str) else r[1]['how']!r}, "
+        f"not kept {e.counters.get('ckpts_not_kept')}")
+    e, first, stored1, r, want = big(16)
+    say("ckpt.disk_past_disk_budget", first is None and not isinstance(r, str) and r[0] == want and e.store.spill.used == 0,
+        f"disk budget 16 B: checkpoint {first!r}, ids equal {not isinstance(r, str) and r[0] == want}")
+    _, _, _, r, _ = big(1 << 20, lose=True)
+    caught("ckpt.disk_file_gone", isinstance(r, str) and "is gone" in r, f"{r if isinstance(r, str) else r[1]['how']}")
+    _, _, stored1, r, _ = big(1 << 20, real_in_memory=False)
+    caught("ckpt.disk_counted_in_memory", stored1 > 0, f"a checkpoint on disk counted in the memory budget: {stored1} B")
     # counter-examples: no checkpoint; a checkpoint resumed without loading its state
     e = make_engine(ckpt)
     e.prompt_ckpt = False
