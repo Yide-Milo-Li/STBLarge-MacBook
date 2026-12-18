@@ -253,8 +253,13 @@ bool ExpertStream::open(const Dispatcher &dispatcher,
     cc.readers = config.readers;
     // Never off here: a bind by records relies on the bytes being the store's.
     cc.verify_crc = true;
+    cache::ByteSource *source = &s->files_;
+    if (config.fault_source) {
+        config.fault_source->attach(s->files_);
+        source = config.fault_source;
+    }
     if (!cache::ExpertCache::create(cc, static_cast<uint8_t *>(s->slots_.contents()), s->slots_.bytes(), s->catalog_,
-                                    s->files_, *s->binder_, cache::make_lru_policy(), s->cache_, error)) {
+                                    *source, *s->binder_, cache::make_lru_policy(), s->cache_, error)) {
         return false;
     }
     out = std::move(s);

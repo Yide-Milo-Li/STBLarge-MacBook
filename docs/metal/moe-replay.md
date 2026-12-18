@@ -103,6 +103,42 @@ Nothing is compared in this mode. A run with `PAIR=selected` on a device or a ke
 
 To choose the reader count, repeat a timing run with `READERS=4`, `8` and `12` and compare `wall_us`.
 
+## Faults
+
+```sh
+make -C stbl/metal/cache test-faults CKPT="$CKPT"
+```
+
+The suite ([run_replay_faults.py](../../tests/metal/cache/run_replay_faults.py)) runs the replay eleven times in a fresh directory under `stbl/build/metal/cache/faults/`, on two synthetic traces it writes itself, with caches of `FAULT_CAPACITY` slots (64) so that every token reads. Each run carries one fault, given to the replay as `--fault`. The read faults go through [fault_source.h](../../stbl/metal/cache/fault_source.h), a byte source between the cache and the layer files that only a test arms, so the cache's own handling of a bad read is what runs.
+
+| Case | Fault | The run must |
+|---|---|---|
+| `control` | none | pass |
+| `read-error` | the first read layer `FAULT_LAYER` needs from token 3 on fails | fail at stage `load`: `read failed`, with the file and the slot's offset |
+| `short-read` | that read ends after half a slot | fail at `load`: `short read: N of M bytes`, with the offset it stopped at |
+| `flip-gate-up`, `flip-down` | one bit of that slot's gate/up or down block is flipped after the read | fail at `load`: `crc failed`, naming the block |
+| `stall` | that read starts 300 ms late | pass, with the token compared, the same outputs and the same cache counts as `control` |
+| `stall-past-deadline` | it starts 1,500 ms late and the layer's deadline is 200 ms (`--slot-wait-ms`) | fail at `load`: `timed out` |
+| `all-pinned` | every slot of a full cache is pinned before token 2 | fail at `acquire`: `no slot can be taken` |
+| `revived-read` | a look-ahead guess that its layer does not route is still being read when the next token routes it | pass, with that token compared |
+| `kernel-file-time`, `kernel-file-correct` | the kernel file has one comment added; `PAIR=selected` | fail before any token: the policy fell back |
+
+A damaged slot is caught by the reader's CRC32C before any bind, since a block bound by its records is not scanned ([expert-cache.md](expert-cache.md)).
+
+A failing run exits 1 with exactly one failure, which names the token, the layer, the stage and the expert. Its report then shows the cache after the failure: no slot is left pinned, awaited or quarantined; a failed load left its slot free and was counted once; a read that outlived its deadline still landed as a good slot; no slot was evicted while all were pinned. The replay takes no further token after a failure, so the tool asks the cache for the same expert once more, and it must load with the store's bytes.
+
+`revived-read` stages its race by editing the trace in memory: an expert the layer has not routed is ranked first in one token's look-ahead scores and routed by the next token, and its read is stalled across the two. The run passes only if the read began before the layer settled the guess as wasted and the cache counted it as asked for again (`revived_reads`).
+
+The suite writes `summary.json` beside the reports. [check_fault_report.py](../../tests/metal/cache/check_fault_report.py) `SUITE_DIR` checks such a directory again from its files alone. The reports already in the build directory and the archived ones in `docs/metal/` must be byte-identical after the suite.
+
+## Memory pressure
+
+```sh
+caffeinate -i make -C stbl/metal/cache test-pressure CKPT="$CKPT" TRACE="$TRACE"
+```
+
+[run_replay_pressure.py](../../tests/metal/cache/run_replay_pressure.py) makes five runs in a fresh directory under `stbl/build/metal/cache/pressure/`: a correctness and a timing run alone, the same two while [mem_hog](../../tests/metal/cache/mem_hog.cpp) holds `PRESSURE_GIB` GiB (8) that it filled with incompressible bytes and keeps writing, and a timing run after it is gone. Every run must pass the report checker, and the two correctness runs must end with the same output bytes. The token times are recorded, not judged: `summary.json` holds each timing run's quantiles, their ratios to the run without the hog, and the system's paging counters (`vm_stat`, swap use, the pressure level) before and after every run. The replay's other variables (`PREFETCH`, `READERS`, `CAPACITY`, `TOKENS`, `WARMUP`) apply. The run needs the machine to itself.
+
 ## Measured on the M5 Pro
 
 Apple M5 Pro, macOS 27.3, Apple clang 21.0.0, AC power, thermal state nominal at both ends, no other benchmark running; the real checkpoint and stores, review commit `e188a4d`. The traces are synthetic (`synth-trace` with seed 1: 600 tokens, Zipf 1.0, reuse 0.5; the look-ahead rows add `SYNTH_LOOKAHEAD=0.6`; the all-hit trace has reuse 1.0 and 400 tokens). The figures show what the mechanics cost. The hit rates are the generator's, not the model's.

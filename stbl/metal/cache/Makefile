@@ -30,7 +30,8 @@ CACHE_SRCS := expert_cache.cpp slot_table.cpp eviction.cpp posix_files.cpp fault
 CACHE_DEPS := $(SIM_DEPS) $(CACHE_SRCS) expert_cache.h slot_table.h eviction.h posix_files.h fault_source.h
 CACHE_TEST_SRCS := "$(TEST_DIR)/test_cache.cpp" $(CACHE_SRCS) $(SIM_SRCS) $(TRACE_SRCS)
 
-.PHONY: all tools test-host test-sanitize probe check-probe test-metal replay check-replay synth-trace clean
+.PHONY: all tools test-host test-sanitize probe check-probe test-metal replay check-replay synth-trace \
+	test-faults test-pressure clean
 
 all: tools
 
@@ -181,6 +182,15 @@ replay:
 
 check-replay synth-trace:
 	$(MAKE) -f metal.mk $@
+
+# The replay's fault suite and its run under memory pressure (metal.mk): `test-faults` injects one
+# fault per run and checks every report; `test-pressure` replays TRACE while another process holds
+# PRESSURE_GIB GiB and records the effect on the token times.
+test-faults:
+	$(MAKE) -f metal.mk test-faults CKPT="$(CKPT)"
+
+test-pressure:
+	$(MAKE) -f metal.mk test-pressure CKPT="$(CKPT)" TRACE="$(TRACE)"
 
 clean:
 	rm -rf "$(BUILD_DIR)"
