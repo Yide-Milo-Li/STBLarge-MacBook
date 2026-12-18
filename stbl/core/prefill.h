@@ -59,6 +59,8 @@ struct PfState {
     float *ring_wts = nullptr;
     size_t ring_cap = 0;
     std::vector<uint8_t> led_mark;  // STBL_PF_LEDGER: per (layer, expert) 1 when it was cached at the end of the last pass
+    int64_t ced_floor = -1;    // STBL_PF_PARTS Z: the request's first position the truncated layers compute (-1: none), set by pf_cone_plan
+    std::vector<char> ced_on;  // Z: per layer whether it is truncated (its rows and window from ced_floor)
 };
 
 // The prefill buffers' allocator (pf_alloc): device buffers bump-allocated (256-byte aligned) from base (null: only counted

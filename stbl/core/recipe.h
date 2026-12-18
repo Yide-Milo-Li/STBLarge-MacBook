@@ -200,4 +200,8 @@ class Recipe {
     // core/prefill_pass.cu): true only for a batch that keeps no host buffer of its own across groups (the pairs then go through a ring of
     // their own for the layer). False by default: the sync as before. Last of the class, as pf_bias_vl.
     virtual bool pf_group_async(const stbl_model *m) const { return false; }
+    // The truncated prefill (STBL_PF_PARTS Z, core/prefill_pass.cu pf_cone_plan; changes the output): t > 0, layer il computes only a request's
+    // last t positions and its window starts at the first of them; 0, the layer is not truncated (the default). mode: STBL_PF_CED's (1 or 2, the
+    // recipe's two places to start). Last of the class, as pf_bias_vl.
+    virtual int pf_trunc(const stbl_model *m, int il, int mode) const { return 0; }
 };

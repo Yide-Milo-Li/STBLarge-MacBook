@@ -681,6 +681,11 @@ int stbl_pf_key(float *key, const float *x, const float *weight, float eps, cons
 void stbl_pf_index_topk_g(int *picks, int pstride, const float *s, size_t lds, const int *n, int nq, int k, int offset, const int *guide, int maxn,
                           int count, cudaStream_t st);
 int stbl_pf_topk_g_stats(unsigned long long *out5, cudaStream_t st);
+// STBL_PF_PARTS Z (pf_attnz.cu, linked last): stbl_pf_sparse_attn (the same rows and arithmetic) with the window rows before position floor
+// left out; 1 queued, 0 (nothing queued) for a shape it does not take.
+int stbl_pf_attn_floor(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs, const int *picks, int pstride, int ktop,
+                       int ratio, int first, int z0, int nq, int n_idx_max, int floor, const float *sink, int heads, int d, float scale, float *sc,
+                       cudaStream_t st);
 
 #ifdef __cplusplus
 }

@@ -82,6 +82,13 @@ class DsRecipe final : public Recipe {
     // STBL_PF_PARTS X: its groups keep no host buffer across groups (kernels_pfkxr.cu's arguments go by value; a group it refuses takes the
     // tree GEMM, whose records' ring waits for its own copies) -- prefill_dense.cu.
     bool pf_group_async(const stbl_model *m) const override;
+    // STBL_PF_PARTS Z: from the last kv source layer (mode 1; mode 2 from the layer after it) every layer only on the last window of positions,
+    // each of their windows from the first of them (the compressed rows and index keys of every position still come from the sources).
+    int pf_trunc(const stbl_model *m, int il, int mode) const override {
+        const auto &src = ds_of(m->c)->kv_source;
+        if (src.empty()) return 0;
+        return il >= *std::max_element(src.begin(), src.end()) + (mode == 2) ? ds_of(m->c)->window : 0;
+    }
 };
 
 // sqrt(softplus) scores, top k of score + bias, w = s / (sum + 1e-20) * routed_scaling_factor multiplied into the SwiGLU.

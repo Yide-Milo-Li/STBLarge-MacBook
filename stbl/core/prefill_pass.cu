@@ -69,27 +69,52 @@ int pf_cone_mode() {
     }();
     return env >= 0 ? env : pff_part(kPfpCone) ? 1 : 0;
 }
+// STBL_PF_PARTS Z (or STBL_PF_CED, in every mode; changes the output): 0 off; 1 or 2 the layers Recipe::pf_trunc gives for it only on a
+// request's last rows, their windows from the first of them (the cone's rows, so C's plan with or without C).
+int pf_ced_mode() {
+    static const int env = [] {
+        const char *e = getenv("STBL_PF_CED");
+        if (!e || !e[0]) return -1;
+        if (strcmp(e, "0") && strcmp(e, "1") && strcmp(e, "2"))
+            throw std::runtime_error(std::string("STBL_PF_CED=") + e + ": 0 (off), 1 (on) or 2 (on, from the recipe's second place)");
+        return atoi(e);
+    }();
+    return env >= 0 ? env : pff_part(kPfpCed) ? 1 : 0;
+}
 // A prefill request of n positions from m->pos: its cone (PfState::cone_*). Going back from the last layer, whose output the request reads at
 // its last max(1, p.keep) positions (the rows whose experts stay cached), each layer's input at Recipe::pf_cone of its output (and at the draft
 // head's rows), the layer before's output there, until a layer reads every position. Off (cone_end -1) without it, with a dump, or when the
-// recipe keeps every row.
+// recipe keeps every row. Z: a layer Recipe::pf_trunc truncates to t rows reads them, not what pf_cone gives (still every row where pf_cone
+// does); ced_floor = the request's end less t when that is past its start (else every row is computed and nothing is truncated).
 void pf_cone_plan(stbl_model *m, PfState &p, int n) {
-    p.cone_end = -1;
-    if (!pf_cone_mode() || m->dump_moe || m->dump_attn || p.dump) return;
+    p.cone_end = -1, p.ced_floor = -1;
+    const int ced = pf_ced_mode();
+    if ((!pf_cone_mode() && !ced) || m->dump_moe || m->dump_attn || p.dump) return;
     const int L = m->c.layers, dr = m->drafter ? n - m->drafter->pf_first_row(n) : 0;
-    p.cone_in.assign(L, -1), p.cone_out.assign(L, -1);
+    p.cone_in.assign(L, -1), p.cone_out.assign(L, -1), p.ced_on.assign(L, 0);
     bool any = false;
+    int tz = 0, z0 = L;  // Z: the truncated rows, the first truncated layer
     for (int il = L - 1, q = std::max(1, p.keep); il >= 0 && q >= 0; il--) {
         p.cone_out[il] = q;
         int k = m->recipe->pf_cone(m, il, q);
+        if (const int t = ced ? m->recipe->pf_trunc(m, il, ced) : 0; t > 0) {
+            p.ced_on[il] = 1, tz = std::max(tz, t), z0 = il;
+            if (k >= 0) k = std::max(q, t);
+        }
         if (k >= 0) k = std::max(k, std::max(q, dr)), any = true;
         p.cone_in[il] = q = k;
     }
-    static bool said = false;
+    static bool said = false, said_z = false;
     if (!said && any) fprintf(stderr, "stbl: STBL_PF_PARTS C: each layer only the rows later layers, the state and the heads read (said once)\n");
     if (!said && !any) fprintf(stderr, "stbl: STBL_PF_PARTS C: %s reads every row of every layer: no cone (said once)\n", m->recipe->name());
     said = true;
+    if (ced && !said_z && tz)
+        fprintf(stderr, "stbl: STBL_PF_PARTS Z: from layer %d on, a request's last %d positions only, each window from the first of them (STBL_PF_CED=%d; "
+                "changes the output; said once)\n", z0, tz, ced);
+    if (ced && !said_z && !tz) fprintf(stderr, "stbl: STBL_PF_PARTS Z: %s truncates no layer: not truncated (STBL_PF_CED=%d; said once)\n", m->recipe->name(), ced);
+    said_z = said_z || ced;
     if (any) p.cone_end = m->pos + n;
+    if (any && tz && n > tz) p.ced_floor = m->pos + n - tz;
 }
 // C: the pass's first row (0 .. n; n: none) of layer il whose input (out false) / output (out true) the request reads; 0 without the cone.
 int pf_cone_row(const stbl_model *m, const PfState &p, int il, int n, bool split, bool out) {
@@ -853,7 +878,11 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             // STBL_PF_PARTS C: the rows of layer il the request reads, input from cin, output from cout; the sub-chunks of the pass's grid that
             // hold an input row run, those with no output row (before fout) only for their window rows; routing and the rest from cout
             const int cin = pf_cone_row(m, p, il, n, split < n, false), cout = pf_cone_row(m, p, il, n, split < n, true);
-            const int cfrom = cin >= n ? n : cin / S * S, fout = cout >= n ? n : cout / S * S, cmode = cfrom || fout ? pf_cone_mode() : 0;
+            // (STBL_PF_PARTS Z: a truncated layer that reads only the request's last rows runs one sub-chunk from cin, not the pass's grid: its rows
+            // before cin are not computed, and its windows start at ced_floor, so nothing reads them)
+            const bool cex = cin > 0 && cin < n && p.ced_floor >= 0 && p.ced_on[il] && p.cone_in[il] >= 0;
+            const int cfrom = cin >= n ? n : cex ? cin : cin / S * S, fout = cout >= n ? n : cex ? cfrom : cout / S * S,
+                      cmode = cfrom || fout ? pf_cone_mode() : 0;
             const bool ht = !sp && l.kind == LayerKind::kMoE && pff_part(kPfpHostTop);  // STBL_PF_PARTS H
             const bool v16 = pff_part(kPfpV16);  // STBL_PF_PARTS V
             const std::vector<float> *bvl_h = ht && !p.vl_mask.empty() ? m->recipe->pf_bias_vl(m, il) : nullptr;
@@ -868,7 +897,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             // ---- stage 1, sub-chunk by sub-chunk: the recipe's front half (the FFN input into p.xn), the routers, its shared FFN
             m->recipe->pf_layer(m, p, il, n);
             if (sp) cl_pf_export(m, p, il, n);
-            for (int j0 = 0; j0 < n; j0 += S) {
+            for (int j0 = cex ? cfrom : 0; j0 < n; j0 += S) {
                 const int sn = std::min(S, n - j0);
                 if (sp && j0 >= split) {  // the worker's rows: only the draft head's view of their input here
                     if (m->drafter && j0 + sn > m->drafter->pf_first_row(n)) {
@@ -878,7 +907,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     continue;
                 }
                 if (j0 < cfrom) continue;  // STBL_PF_PARTS C: no row of it is read later
-                const bool kv_only = j0 < fout, ctx = j0 < lrow || (kv_only && cmode == 2 && m->recipe->pf_split());  // C: only its window rows
+                const bool kv_only = j0 < fout, ctx = (j0 < lrow && !cex) || (kv_only && cmode == 2 && m->recipe->pf_split());  // C: only its window rows
                 p.h_late = !ctx && !(m->drafter && j0 + sn > m->drafter->pf_first_row(n));  // (STBL_PF_PARTS P: nothing reads h before pf_front)
                 m->recipe->pf_input(m, p, il, j0, sn, n);
                 p.h_late = false;

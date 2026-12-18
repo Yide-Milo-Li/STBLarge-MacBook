@@ -569,8 +569,11 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
     stbl_rms_norm(kvs, d.t0, ds_of(l)->kv_norm, sn, hd, c.eps, m->st);
     stbl_rope_n(kvs, hd, rope_t + (size_t)pos0 * ds_of(c)->rope, sn, 1, hd, ds_of(c)->rope, 0, m->st);
     stbl_act_quant_fp8(kvs, sn * hd, m->st);
+    // STBL_PF_PARTS Z: a truncated layer's rows at or after ced_floor attend only to the rows from there (stbl_pf_attn_floor, on the FP32 rows
+    // and q; not D's BF16 q, not the BF16 copies)
+    const int64_t zf = p.ced_floor >= 0 && p.ced_on[il] && pos0 + sn > p.ced_floor ? p.ced_floor : -1;
     // D: wq_b's output in BF16 in d.q's room (q16 2) when the attention reads it so; its RoPE runs there
-    const int q16 = ds_q16_ok(m, p, il, j0, sn, n) ? pff_encq16(m, ds_of(l)->wq_b, d.q, d.qr, sn) : 0;
+    const int q16 = zf < 0 && ds_q16_ok(m, p, il, j0, sn, n) ? pff_encq16(m, ds_of(l)->wq_b, d.q, d.qr, sn) : 0;
     if (q16 != 2) {
         if (!q16 && !pff_encq(m, ds_of(l)->wq_b, d.q, d.qr, sn, true)) pf_linear(m, p, ds_of(l)->wq_b, d.q, d.qr, sn, true);  // (Q: nothing else reads its p.xqs)
         stbl_rope_n(d.q, qd, rope_t + (size_t)pos0 * ds_of(c)->rope, sn, ds_of(c)->heads, hd, ds_of(c)->rope, 0, m->st);
@@ -622,12 +625,16 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
     const float *kv2 = ratio ? ds_of(m->L[owner_of(c, il)])->comp_kv : ds_of(l)->win_kv;
     const float scale = (float)(1.0 / sqrt((double)hd));
     const void *r16[3];  // STBL_PF_PARTS k (c, o): the rows' BF16 copies (window, compressed, pass rows)
-    const bool kv16 = pff_part(kPfpKv16 | kPfpAttn32 | kPfpAttnOn) && ds_kv16(m, j0, sn, n, ds_of(l)->win_kv, ds_of(c)->window, ratio ? kv2 : nullptr,
-                                                                       ratio ? (P0 + n) / rs : 0, ratio ? (last + 1) / rs : 0, r16);
+    const bool kv16 = zf < 0 && pff_part(kPfpKv16 | kPfpAttn32 | kPfpAttnOn) &&
+                      ds_kv16(m, j0, sn, n, ds_of(l)->win_kv, ds_of(c)->window, ratio ? kv2 : nullptr, ratio ? (P0 + n) / rs : 0, ratio ? (last + 1) / rs : 0, r16);
     const int a32 = pff_part(kPfpAttnOn) ? 1 : pff_part(kPfpAttn32) ? 0 : -1;  // STBL_PF_PARTS o / c (ops/pf_attn32.cu)
     const int orows = ds_of(c)->o_groups * ds_of(c)->o_rank, ogk = (int)qd / ds_of(c)->o_groups;
     bool coded = false;  // STBL_PF_PARTS O: the attention wrote wo_a's input codes (keep 0 and 1), not d.o
-    if (q16 == 2) {  // D: o with S on q in BF16 (ds_q16_ok's checks); K: through kernels_pfattn2.cu
+    if (zf >= 0) {  // Z
+        if (!stbl_pf_attn_floor(d.o - (size_t)j0 * qd, d.q - (size_t)j0 * qd, ds_of(l)->win_kv, ds_of(c)->window, kv2, d.kvs, d.picks, ds_of(c)->index_topk,
+                                ktp, rs, P0, j0, sn, nmax, (int)zf, ds_of(l)->sinks, ds_of(c)->heads, hd, scale, d.attn_sc, m->st))
+            throw std::runtime_error("STBL_PF_PARTS Z: stbl_pf_attn_floor refused the attention's shape");
+    } else if (q16 == 2) {  // D: o with S on q in BF16 (ds_q16_ok's checks); K: through kernels_pfattn2.cu
         if (!kv16 || !(ds_attn2(m, d.o - (size_t)j0 * qd, d.q, rope_t + (size_t)pos0 * ds_of(c)->rope, r16, rs, P0, j0, sn, nmax, ds_of(l)->sinks, hd, scale,
                                 ds_of(l)->wo_a8, orows, ogk, coded) ||
                        stbl_pf_w16_attn(d.o - (size_t)j0 * qd, d.q, rope_t + (size_t)pos0 * ds_of(c)->rope, ds_of(c)->rope, r16[0], ds_of(c)->window, r16[1],

@@ -211,6 +211,7 @@ void pf_return(stbl_model *m, PfState &p) {
     for (int s = p.slot0; s < p.slot0 + p.nslots; s += sp_span(m, s)) m->free_slots.push_back(s);  // (pools: slots of span units)
     p.slot0 = -1, p.nslots = 0;
     p.cone_end = -1;  // STBL_PF_PARTS C: the request's cone ends with it
+    p.ced_floor = -1;  // (Z's with it)
     p.far_h = nullptr;  // (STBL_PF_FAR's, freed above)
     p.ring_xi = p.ring_yi = nullptr, p.ring_wts = nullptr, p.ring_cap = 0;  // (STBL_PF_PARTS X's, freed above)
 }

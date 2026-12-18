@@ -18,8 +18,8 @@
 // ops/pf_hcfold.cu), 9 the attention as an online softmax (o), 10 every model's layer router as a GEMM (b: BF16, FP32 on an F32 router),
 // 11 the routed experts cut to the ones the pass reads anyway (1), 12 the prefill's index picks cut to a top 256 (3).
 // Every mode from 1 also takes the parts that change no output bit of the mode (p from 1, k and c with a, u, w, e, y, h, j, t, l, r, s, P, S, B,
-// R, Q, H: kPfEng, which STBL_PF_ENG=0 leaves out and STBL_PF_ENG=1 takes in mode 0 too); O, W, D, J, T, C and X only by their letters
-// (STBL_PF_PARTS; C also STBL_PF_CONE, in every mode).
+// R, Q, H: kPfEng, which STBL_PF_ENG=0 leaves out and STBL_PF_ENG=1 takes in mode 0 too); O, W, D, J, T, C, X and Z only by their letters
+// (STBL_PF_PARTS; C also STBL_PF_CONE, Z also STBL_PF_CED, in every mode).
 // STBL_PF_PARTS=<letters> (with STBL_PF_FAST 3 or more): exactly these parts on top of mode 3's dense linears, whatever the mode;
 // STBL_PF_PLAIN=<letters>: the mode's (or STBL_PF_PARTS's) parts less these (to take one apart).
 // The parts 1 and 3 change which terms the output has, not only their precision or order: 1 the routed experts of every MoE model
@@ -74,7 +74,8 @@ enum : uint64_t {
                                        // pf_cone_plan; every bit of the needed rows, whole sub-chunks as without it; by its letter only, or STBL_PF_CONE)
     kPfpKxr = (uint64_t)1 << 35,       // X: with x, the routed experts on a persistent tensor-copy kernel (DeepSeek-V4.1 kernels_pfkxr.cu, every bit of x's),
                                        // the shared expert on their input codes, no host sync before each group (pff_x_*; by its letter only)
-    // (bit 36, letter Z: reserved, nothing reads it)
+    kPfpCed = (uint64_t)1 << 36,       // Z: the layers the recipe truncates (Recipe::pf_trunc) only on a request's last rows, their windows from the first
+                                       // of them (core/prefill_pass.cu pf_ced_mode; changes the output; by its letter only, or STBL_PF_CED)
     kPfpAttn2 = (uint64_t)1 << 37,     // K: with D, D's attention through kernels_pfattn2.cu: q and the picks fetched in one batch, PV's B by ldmatrix .trans, the
                                        // next stages issued early, and with h the output in BF16 for h's codes (every bit of D's and h's; by its letter only)
     kPfpFold2 = (uint64_t)1 << 38,     // G: with f, the folds through pf_fold2.cu: the weights in registers, the inputs staged, the sums reduced together, fin
@@ -114,6 +115,7 @@ uint64_t pff_letters(const char *what, const char *e) {
                                      "anyway, 3 the index picks cut to the top 256, D W's outputs in BF16 where their readers take BF16, "
                                      "J one BF16 conversion of an input for several BF16 linears, T W's GEMMs through kernels_pfmx8d.cu, "
                                      "C each layer only the rows later layers read, X the routed experts on a persistent tensor-copy kernel, "
+                                     "Z the truncated layers only on a request's last rows, "
                                      "K D's attention through kernels_pfattn2.cu, G the folds through pf_fold2.cu, U the experts' sum in pf_back's pass, "
                                      "V the norm's BF16 copy for the BF16 linears on its output, M the latents and index keys in one kernel each, "
                                      "I the index top-k guessed from the row before)");
