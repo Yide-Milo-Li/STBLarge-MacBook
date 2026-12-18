@@ -98,6 +98,20 @@ int pf_cone_row(const stbl_model *m, const PfState &p, int il, int n, bool split
     return t < 0 ? 0 : (int)std::max<int64_t>(0, std::min<int64_t>(n, p.cone_end - t - m->pos));
 }
 
+// STBL_PF_PARTS X: the routed-expert groups without the host sync before each, when the recipe's groups take it (Recipe::pf_group_async):
+// a layer's groups write their pairs one after another into a pinned ring of their own (PfState::ring_*, a layer's pairs at most), so no
+// group rewrites what an earlier group's copies read; the next layer's start syncs (pf_sync) before the ring is written again.
+// STBL_PF_X_SYNC=1: the sync before each group as without it.
+bool pf_x_async(stbl_model *m) {
+    static const int env = [] {
+        const char *e = getenv("STBL_PF_X_SYNC");
+        if (!e || !e[0]) return 0;
+        if (strcmp(e, "0") && strcmp(e, "1")) throw std::runtime_error(std::string("STBL_PF_X_SYNC=") + e + ": 0 (no sync before each group) or 1");
+        return atoi(e);
+    }();
+    return pff_part(kPfpKxr) && !env && m->recipe->pf_group_async(m);
+}
+
 // STBL_PF_FAR=D (D >= 2; not set or 0: off), with C: the experts of the layers whose rows the cone cuts, read ahead from far. Layer t's
 // router runs on layer g's FFN input at t's rows, g = t - D (STBL_PF_FAR_CLAMP=1, the default: no later than the layer before the pass's first
 // such layer; 0: t - D); each row's top STBL_PF_FAR_K (not set: the model's top k) of those scores, the experts by how many rows pick them,
@@ -842,6 +856,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             std::vector<std::shared_ptr<PfReader::Job>> wjob(E);
             std::vector<char> ran(E, 0);  // a short pool's batches: experts already run (and their pool slots freed)
             const ExpertOp &xo = *L.xop;
+            size_t ring_at = 0;  // STBL_PF_PARTS X (pf_x_async): the layer's pairs so far in p.ring_*
             // work items: an expert's (position, rank) pairs in slices of at most 2048, so no item outgrows the pair buffers
             auto run = [&](const std::vector<int> &es) {
                 std::vector<std::tuple<int, int, int>> items;  // expert, first pair, pairs
@@ -867,8 +882,18 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                         const double w = std::chrono::duration<double>(std::chrono::steady_clock::now() - tw).count();
                         p.read_wait += w, wait_cut += cout ? w : 0.0;
                     }
-                    CK(cudaStreamSynchronize(m->st));  // the pinned pair arrays are rewritten
-                    p.mats_used = 0;
+                    int *xi_h = p.xi_h, *yi_h = p.yi_h;
+                    float *wts_h = p.wts_h;
+                    if (p.ring_cap && ring_at + np <= p.ring_cap) {  // STBL_PF_PARTS X: no sync, the pairs after the layer's earlier groups'
+                        xi_h = p.ring_xi + ring_at, yi_h = p.ring_yi + ring_at, wts_h = p.ring_wts + ring_at;
+                        ring_at += np;
+                        static bool said = false;
+                        if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS X: the routed-expert groups without a host sync before each (said once)\n");
+                        said = true;
+                    } else {
+                        CK(cudaStreamSynchronize(m->st));  // the pinned pair arrays are rewritten
+                        p.mats_used = 0;
+                    }
                     // the pairs: input row (position), output row (position * K + rank), routing weight; the ExpertOp's batch
                     std::vector<const uint8_t *> gslot;
                     std::vector<int> gq0, gcnt;
@@ -877,13 +902,13 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                         gslot.push_back(wslot[e]), gq0.push_back(q), gcnt.push_back(cnt);
                         for (int t = a0; t < a0 + cnt; t++) {
                             const auto [j, i] = by[e][t];
-                            p.xi_h[q] = j, p.yi_h[q] = j * K + i, p.wts_h[q] = wpair[(size_t)j * K + i];
+                            xi_h[q] = j, yi_h[q] = j * K + i, wts_h[q] = wpair[(size_t)j * K + i];
                             q++;
                         }
                     }
-                    CK(cudaMemcpyAsync(p.xi, p.xi_h, q * sizeof(int), cudaMemcpyHostToDevice, m->st));
-                    CK(cudaMemcpyAsync(p.yi, p.yi_h, q * sizeof(int), cudaMemcpyHostToDevice, m->st));
-                    CK(cudaMemcpyAsync(p.wts, p.wts_h, q * sizeof(float), cudaMemcpyHostToDevice, m->st));
+                    CK(cudaMemcpyAsync(p.xi, xi_h, q * sizeof(int), cudaMemcpyHostToDevice, m->st));
+                    CK(cudaMemcpyAsync(p.yi, yi_h, q * sizeof(int), cudaMemcpyHostToDevice, m->st));
+                    CK(cudaMemcpyAsync(p.wts, wts_h, q * sizeof(float), cudaMemcpyHostToDevice, m->st));
                     const ExpertBatch b{(int)grp.size(), widest, q, gslot.data(), gq0.data(), gcnt.data()};
                     xo.batch(m, p, L.xs, b, c.swiglu_limit, m->st);
                 }

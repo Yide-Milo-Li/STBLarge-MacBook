@@ -2,6 +2,7 @@
 // split_engine.py: not a compile unit: stbl/prefill.cuh (included by stbl/model.cu) includes it in the original order, inside the anonymous namespace.
 
 size_t pf_far_rows(const stbl_model *m, const PfState &p, int N, std::vector<size_t> &at);  // STBL_PF_FAR (core/prefill_pass.cu)
+bool pf_x_async(stbl_model *m);                                                              // STBL_PF_PARTS X (core/prefill_pass.cu)
 
 // The buffers of a prefill whose passes take at most N positions: the device ones bump-allocated (256-byte aligned) from
 // `base` (null: only counted into p.bytes), the pinned host ones allocated (unless counting) and listed in p.pinned; the
@@ -33,6 +34,13 @@ void pf_alloc(stbl_model *m, PfState &p, int N_, uint8_t *base) {
     a.host(p.wts_h, p.pairs_cap * sizeof(float));
     a.host(p.xi_h, p.pairs_cap * sizeof(int));
     a.host(p.yi_h, p.pairs_cap * sizeof(int));
+    p.ring_cap = pf_x_async(m) ? N * c.topk : 0;  // STBL_PF_PARTS X: a layer's pairs (each position's top k at most)
+    if (p.ring_cap) {
+        a.host(p.ring_xi, p.ring_cap * sizeof(int)), a.host(p.ring_yi, p.ring_cap * sizeof(int));
+        a.host(p.ring_wts, p.ring_cap * sizeof(float));
+    } else {
+        p.ring_xi = p.ring_yi = nullptr, p.ring_wts = nullptr;
+    }
     const size_t mb = (size_t)stbl_pf_mat_bytes() * p.mats_cap;
     a.host(p.mats_h, mb);
     p.mats_d = (uint8_t *)a.raw(mb);
@@ -159,6 +167,7 @@ void pf_return(stbl_model *m, PfState &p) {
     p.slot0 = -1, p.nslots = 0;
     p.cone_end = -1;  // STBL_PF_PARTS C: the request's cone ends with it
     p.far_h = nullptr;  // (STBL_PF_FAR's, freed above)
+    p.ring_xi = p.ring_yi = nullptr, p.ring_wts = nullptr, p.ring_cap = 0;  // (STBL_PF_PARTS X's, freed above)
 }
 
 struct PfMatH {  // the layout of PfMat (ops/prefill_tree.cu)

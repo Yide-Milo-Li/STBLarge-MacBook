@@ -18,8 +18,8 @@
 // ops/pf_hcfold.cu), 9 the attention as an online softmax (o), 10 every model's layer router as a GEMM (b: BF16, FP32 on an F32 router),
 // 11 the routed experts cut to the ones the pass reads anyway (1), 12 the prefill's index picks cut to a top 256 (3).
 // Every mode from 1 also takes the parts that change no output bit of the mode (p from 1, k and c with a, u, w, e, y, h, j, t, l, r, s, P, S, B,
-// R, Q, H: kPfEng, which STBL_PF_ENG=0 leaves out and STBL_PF_ENG=1 takes in mode 0 too); O, W, D, J, T and C only by their letters (STBL_PF_PARTS;
-// C also STBL_PF_CONE, in every mode).
+// R, Q, H: kPfEng, which STBL_PF_ENG=0 leaves out and STBL_PF_ENG=1 takes in mode 0 too); O, W, D, J, T, C and X only by their letters
+// (STBL_PF_PARTS; C also STBL_PF_CONE, in every mode).
 // STBL_PF_PARTS=<letters> (with STBL_PF_FAST 3 or more): exactly these parts on top of mode 3's dense linears, whatever the mode;
 // STBL_PF_PLAIN=<letters>: the mode's (or STBL_PF_PARTS's) parts less these (to take one apart).
 // The parts 1 and 3 change which terms the output has, not only their precision or order: 1 the routed experts of every MoE model
@@ -72,8 +72,10 @@ enum : uint64_t {
     kPfpMx8d = (uint64_t)1 << 33,      // T: with W, W's GEMMs through kernels_pfmx8d.cu where it takes the shape (every bit of W's; by its letter only)
     kPfpCone = (uint64_t)1 << 34,      // C: each layer only the rows a later layer, the state or the heads read (Recipe::pf_cone; core/prefill_pass.cu
                                        // pf_cone_plan; every bit of the needed rows, whole sub-chunks as without it; by its letter only, or STBL_PF_CONE)
+    kPfpKxr = (uint64_t)1 << 35,       // X: with x, the routed experts on a persistent tensor-copy kernel (DeepSeek-V4.1 kernels_pfkxr.cu, every bit of x's),
+                                       // the shared expert on their input codes, no host sync before each group (pff_x_*; by its letter only)
 };
-constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPSOBRQHW13DJTC";
+constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPSOBRQHW13DJTCX";
 // The parts that change no output bit of what they sit on (pff_eng): in every mode from 1 unless STBL_PF_ENG=0; STBL_PF_ENG=1 takes them
 // in mode 0 too.
 constexpr uint64_t kPfEng = kPfpFuse | kPfpWin2 | kPfpEngram | kPfpEmbRows | kPfpOutCodes | kPfpEnc1 | kPfpFoldHb | kPfpLast | kPfpXr | kPfpXs | kPfpHbPiece |
@@ -98,7 +100,7 @@ uint64_t pff_letters(const char *what, const char *e) {
                                      "W the FP8 linears through kernels_pfmx8w.cu, 1 each position's top k0 experts and the later ones the pass reads "
                                      "anyway, 3 the index picks cut to the top 256, D W's outputs in BF16 where their readers take BF16, "
                                      "J one BF16 conversion of an input for several BF16 linears, T W's GEMMs through kernels_pfmx8d.cu, "
-                                     "C each layer only the rows later layers read)");
+                                     "C each layer only the rows later layers read, X the routed experts on a persistent tensor-copy kernel)");
         b |= (uint64_t)1 << (at - kPfLetters);
     }
     return b;
@@ -1018,12 +1020,25 @@ bool pff_encq_in16(stbl_model *m, const Linear &l, float *y, const void *x16, in
     return true;
 }
 // D: two FP8 linears on the same FP8-quantized input x [n][k] (the shared expert's w1 and w3, round_out), one encoding (stbl_pf_w16_enc, as j)
-// and their outputs in BF16 into g16 and u16. False (nothing written there): the caller runs them as before.
-bool pff_pair16(stbl_model *m, const Linear &l1, const Linear &l3, void *g16, void *u16, const float *x, int n) {
+// and their outputs in BF16 into g16 and u16. X: xc0 / xs0 not null, x's codes and scales [n][k], [n][k / 32] by the same expressions (the routed
+// experts', kernels_pfkxr.cu), read as they are: no encoding here. False (nothing written there): the caller runs them as before.
+bool pff_pair16(stbl_model *m, const Linear &l1, const Linear &l3, void *g16, void *u16, const float *x, int n, const uint8_t *xc0 = nullptr,
+                const uint8_t *xs0 = nullptr) {
     if (!pff_part(kPfpW16) || !pff_part(kPfpMx8w) || !pff_part(kPfpFp8n) || !pff_mode() || pff_short(n) || !g_pff.h || l1.type != DT_F8_E4M3 ||
         l3.type != DT_F8_E4M3 || l1.k != l3.k || l1.rows != l3.rows || l1.k % 32 || l1.rows % 32)
         return false;
     const int k = l1.k;
+    if (xc0 && xs0) {  // X: the routed experts' codes
+        g_pff.enc_x = nullptr, g_pff.again = nullptr;  // (j: keep 0 and 1 not read here)
+        if (!pff_codes16(m, g16, l1.w, l1.s, xc0, xs0, k, l1.rows, k, n, 0)) return false;
+        if (!pff_codes16(m, u16, l3.w, l3.s, xc0, xs0, k, l3.rows, k, n, 0))
+            throw std::runtime_error("STBL_PF_PARTS D: the second FP8 linear refused the shape the first took");
+        static bool said = false;
+        if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS X: the shared expert's w1 and w3 on the routed experts' input codes (said once)\n");
+        said = true;
+        g_pff.fast += 2;
+        return true;
+    }
     uint8_t *xc = (uint8_t *)pff_keep(m, 0, (size_t)n * k), *xs = (uint8_t *)pff_keep(m, 1, (size_t)n * (k / 32));
     if (!xc || !xs) return false;
     g_pff.enc_x = nullptr, g_pff.again = nullptr;  // (j: the codes go)
@@ -1232,7 +1247,9 @@ int pff_encq16(stbl_model *, const Linear &, void *, const float *, int) { retur
 int pff_h_gemm16(stbl_model *, void *, const void *, const void *, int, int, int, int, int) { return 0; }
 bool pff_encq16_ok(stbl_model *, const Linear &, int) { return false; }
 bool pff_encq_in16(stbl_model *, const Linear &, float *, const void *, int, bool) { return false; }
-bool pff_pair16(stbl_model *, const Linear &, const Linear &, void *, void *, const float *, int) { return false; }
+bool pff_pair16(stbl_model *, const Linear &, const Linear &, void *, void *, const float *, int, const uint8_t * = nullptr, const uint8_t * = nullptr) {
+    return false;
+}
 bool pff_hc_fold16(stbl_model *, float *, float *, float *, void *, const void *, const float *, const float *, const float *, int, int, int, float, float,
                    int, float *) {
     return false;

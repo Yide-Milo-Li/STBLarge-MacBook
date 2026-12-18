@@ -55,6 +55,9 @@ struct PfState {
     std::vector<int> cone_in, cone_out;  // C: per layer the request's trailing positions whose input / output is read (-1: every one)
     float *far_h = nullptr;              // STBL_PF_FAR: pinned, the far guesses' router scores, layer t's rows from far_at[t] [rows][experts]
     std::vector<size_t> far_at;          // STBL_PF_FAR: per layer its first row in far_h (SIZE_MAX: none)
+    int *ring_xi = nullptr, *ring_yi = nullptr;  // STBL_PF_PARTS X (pf_x_async): pinned, a layer's pairs [ring_cap] (0: the sync before each group)
+    float *ring_wts = nullptr;
+    size_t ring_cap = 0;
 };
 
 // The prefill buffers' allocator (pf_alloc): device buffers bump-allocated (256-byte aligned) from base (null: only counted

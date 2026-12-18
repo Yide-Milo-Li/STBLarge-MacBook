@@ -196,4 +196,8 @@ class Recipe {
     // whose layer-il output a later layer, the state or a head reads, the trailing positions whose layer-il input they read (what the layer's
     // rows reach back to, what its state keeps); -1, every position (the default: the layer runs every row). Last of the class, as pf_bias_vl.
     virtual int pf_cone(const stbl_model *m, int il, int q) const { return -1; }
+    // Whether the prefill's routed-expert groups (ExpertOp::batch) may run without the host sync before each group (STBL_PF_PARTS X,
+    // core/prefill_pass.cu): true only for a batch that keeps no host buffer of its own across groups (the pairs then go through a ring of
+    // their own for the layer). False by default: the sync as before. Last of the class, as pf_bias_vl.
+    virtual bool pf_group_async(const stbl_model *m) const { return false; }
 };

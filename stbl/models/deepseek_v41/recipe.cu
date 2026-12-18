@@ -79,6 +79,9 @@ class DsRecipe final : public Recipe {
         if (src.empty() || il <= *std::max_element(src.begin(), src.end())) return -1;
         return std::max(q + w - 1, w);
     }
+    // STBL_PF_PARTS X: its groups keep no host buffer across groups (kernels_pfkxr.cu's arguments go by value; a group it refuses takes the
+    // tree GEMM, whose records' ring waits for its own copies) -- prefill_dense.cu.
+    bool pf_group_async(const stbl_model *m) const override;
 };
 
 // sqrt(softplus) scores, top k of score + bias, w = s / (sum + 1e-20) * routed_scaling_factor multiplied into the SwiGLU.

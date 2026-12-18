@@ -5,6 +5,30 @@
 
 // STBL_PF_PARTS r / s (with x): the routed experts through kernels_pftcx2.cu (1 r, 2 s); 0: kernels_pftcx.cu.
 int ds_tcx2() { return pff_part(kPfpExperts) ? (pff_part(kPfpXr) ? 1 : 0) | (pff_part(kPfpXs) ? 2 : 0) : 0; }
+// STBL_PF_PARTS X (with x): the routed experts through kernels_pfkxr.cu (over r / s: their codes are not encoded with it, a group it refuses
+// takes the tree GEMM, as r / s's). STBL_PF_X_ORDER: 1 (not set) an item's column tiles outer; 0 its row tiles outer; 2 as 0 with the CTAs'
+// entries rotated a step each round. STBL_PF_X_SHARED=0: the shared expert encodes its input itself (not set: with D it reads these codes).
+bool ds_kxr() { return pff_part(kPfpExperts) && pff_part(kPfpKxr); }
+int ds_kxr_flags() {
+    static const int f = [] {
+        const char *e = getenv("STBL_PF_X_ORDER");
+        if (!e || !e[0] || !strcmp(e, "1")) return 2;
+        if (!strcmp(e, "0")) return 0;
+        if (!strcmp(e, "2")) return 16;
+        throw std::runtime_error(std::string("STBL_PF_X_ORDER=") + e + ": 1 (column tiles outer), 0 (row tiles outer) or 2 (0, the CTAs' entries rotated)");
+    }();
+    return f;
+}
+bool ds_kxr_shared() {
+    static const int v = [] {
+        const char *e = getenv("STBL_PF_X_SHARED");
+        if (!e || !e[0]) return 1;
+        if (strcmp(e, "0") && strcmp(e, "1")) throw std::runtime_error(std::string("STBL_PF_X_SHARED=") + e + ": 1 (the routed experts' codes) or 0");
+        return atoi(e);
+    }();
+    return ds_kxr() && v;
+}
+bool DsRecipe::pf_group_async(const stbl_model *) const { return ds_kxr(); }
 
 // The dense part's buffers of a pass of at most p.ncap positions, in sub-chunks of p.sub.
 void DsRecipe::pf_alloc(stbl_model *m, PfState &p, PfAlloc &a) {
@@ -43,9 +67,11 @@ void DsRecipe::pf_alloc(stbl_model *m, PfState &p, PfAlloc &a) {
     d.mh = a.dev((size_t)128 * std::max<size_t>(ds_of(m)->dc.targets.size(), 1) * c.dim);
     if (stbl_pf_xsum_mode())  // STBL_PF_XSUM: its buffers (ops/prefill_xsum.cu) in the prefill's borrowed memory
         stbl_pf_xsum_bufs(a.raw(stbl_pf_xsum_bytes((int)N, (int)S, p.pairs_cap, c.dim, c.inter)), (int)N, (int)S, p.pairs_cap, c.dim, c.inter, p.g, p.u);
-    if (pff_part(kPfpExperts) && (!ds_tcx2() || stbl_pf_tcx2_check()))  // STBL_PF_FAST=4: the routed experts' codes (models/deepseek_v41/kernels_pftcx.cu)
+    if (ds_kxr())  // STBL_PF_PARTS X: kernels_pfkxr.cu's (in place of x's and r / s's)
+        stbl_pf_kxr_bufs(a.raw(stbl_pf_kxr_bytes((int)N, p.pairs_cap, c.dim, c.inter, 0)), (int)N, p.pairs_cap, c.dim, c.inter, 0);
+    else if (pff_part(kPfpExperts) && (!ds_tcx2() || stbl_pf_tcx2_check()))  // STBL_PF_FAST=4: the routed experts' codes (models/deepseek_v41/kernels_pftcx.cu)
         stbl_pf_tcx_bufs(a.raw(stbl_pf_tcx_bytes((int)N, p.pairs_cap, c.dim, c.inter)), (int)N, p.pairs_cap, c.dim, c.inter);
-    if (ds_tcx2())  // STBL_PF_PARTS r / s: kernels_pftcx2.cu's
+    if (ds_tcx2() && !ds_kxr())  // STBL_PF_PARTS r / s: kernels_pftcx2.cu's
         stbl_pf_tcx2_bufs(a.raw(stbl_pf_tcx2_bytes((int)N, p.pairs_cap, c.dim, c.inter)), (int)N, p.pairs_cap, c.dim, c.inter);
 }
 
@@ -610,9 +636,15 @@ void DsRecipe::pf_shared(stbl_model *m, PfState &p, int il, int j0, int sn) {
     const int xm = stbl_pf_xsum_mode();  // STBL_PF_XSUM: =1 the same quantization, with the limbs; =2 both, compared
     if (xm != 1) stbl_act_quant_fp8_to(xq, p.xn, sn * c.dim, m->st);
     if (xm) stbl_pf_xsum_in(xq, p.xn, j0, sn, c.dim, m->st);
-    if (pff_part(kPfpExperts) && (!ds_tcx2() || stbl_pf_tcx2_check())) stbl_pf_tcx_in(xq, j0, sn, c.dim, m->st);  // STBL_PF_FAST=4: their codes (models/deepseek_v41/kernels_pftcx.cu)
-    if (ds_tcx2()) stbl_pf_tcx2_in(xq, j0, sn, c.dim, m->st);  // STBL_PF_PARTS r / s: kernels_pftcx2.cu's
-    if (pff_pair16(m, l.sh_w1, l.sh_w3, d.moe_g_s, d.moe_u_s, xq, sn)) {  // STBL_PF_PARTS D: w1's and w3's outputs in BF16 in their rooms
+    const uint8_t *xc = nullptr, *xs = nullptr;  // STBL_PF_PARTS X: the routed experts' codes of these rows, which the shared expert's w1 and w3 read
+    if (ds_kxr()) {
+        stbl_pf_kxr_in(xq, j0, sn, c.dim, m->st);
+        if (!ds_kxr_shared() || l.sh_w1.k != c.dim || !stbl_pf_kxr_codes(j0, sn, c.dim, &xc, &xs)) xc = xs = nullptr;
+    } else {
+        if (pff_part(kPfpExperts) && (!ds_tcx2() || stbl_pf_tcx2_check())) stbl_pf_tcx_in(xq, j0, sn, c.dim, m->st);  // STBL_PF_FAST=4: their codes (models/deepseek_v41/kernels_pftcx.cu)
+        if (ds_tcx2()) stbl_pf_tcx2_in(xq, j0, sn, c.dim, m->st);  // STBL_PF_PARTS r / s: kernels_pftcx2.cu's
+    }
+    if (pff_pair16(m, l.sh_w1, l.sh_w3, d.moe_g_s, d.moe_u_s, xq, sn, xc, xs)) {  // STBL_PF_PARTS D: w1's and w3's outputs in BF16 in their rooms
         stbl_pf_w16_swiglu(d.moe_mid_s, d.moe_g_s, d.moe_u_s, c.swiglu_limit, sn * c.inter, m->st);
     } else {
         const bool j1 = pff_part(kPfpEnc1) && l.sh_w1.type == DT_F8_E4M3 && l.sh_w3.type == DT_F8_E4M3;  // STBL_PF_PARTS j
@@ -691,7 +723,11 @@ void ds_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const Ex
     const Cfg &c = m->c;
     if (pff_part(kPfpExperts)) {  // STBL_PF_FAST=4: block-scaled FP8 MMAs (models/deepseek_v41/kernels_pftcx.cu); a group it does not take: below
         const uint64_t at[6] = {xs.seg[0].at, xs.seg[0].scale_at, xs.seg[1].at, xs.seg[1].scale_at, xs.seg[2].at, xs.seg[2].scale_at};
-        if (const int x2 = ds_tcx2()) {  // STBL_PF_PARTS r / s (models/deepseek_v41/kernels_pftcx2.cu)
+        if (ds_kxr()) {  // STBL_PF_PARTS X (models/deepseek_v41/kernels_pfkxr.cu): the weights in the cache's slots; a group it refuses: below
+            if (stbl_pf_kxr_experts(m->ec.mem, m->ec.slot_bytes, m->ec.slots, b.slot, b.q0, b.cnt, b.ne, b.widest, b.q, at, p.xi, p.yi, p.wts, p.eo, c.dim,
+                                    c.inter, limit, ds_kxr_flags(), st))
+                return;
+        } else if (const int x2 = ds_tcx2()) {  // STBL_PF_PARTS r / s (models/deepseek_v41/kernels_pftcx2.cu)
             if (stbl_pf_tcx2_experts(b.slot, b.q0, b.cnt, b.ne, b.widest, b.q, at, p.xi, p.yi, p.wts, p.eo, c.dim, c.inter, limit, x2, st)) return;
         } else if (stbl_pf_tcx_experts(b.slot, b.q0, b.cnt, b.ne, b.widest, b.q, at, p.xi, p.yi, p.wts, p.eo, c.dim, c.inter, limit, st)) return;
     }

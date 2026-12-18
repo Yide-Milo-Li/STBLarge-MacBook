@@ -1,4 +1,4 @@
-// DeepSeek-V4.1's routed experts in the layer-wise prefill on a persistent tensor-copy kernel (no caller yet: a kernel-level unit), every
+// DeepSeek-V4.1's routed experts in the layer-wise prefill on a persistent tensor-copy kernel (STBL_PF_PARTS X, prefill_dense.cu), every
 // output bit the same as kernels_pftcx.cu's (and so kernels_pftcx2.cu's): each output is one FP32 accumulator from 0 with the K blocks of 32
 // chained in order, one block-scaled MMA (m16n8k32 kind::mxf8f6f4 scale_vec::1X, .e2m1 weights x .e4m3 inputs, ue8m0) a block on the same
 // codes and scale bytes; the epilogues are kernels_pftcx.cu's expressions (GU: BF16 gate and up, the SwiGLU, the routing weight, the FP8
@@ -19,7 +19,8 @@
 // 7..9; after a stage's reads each compute lane runs a proxy fence (fence.proxy.async: its shared-memory reads ordered before the next tensor
 // copies into the stage; F, on in every instance but the control one), then the warp lets the stage go (empty mbarrier, 4 arrivals). Each
 // warp's epilogue goes through its own 8 KiB of shared memory, so the producer keeps filling the next entry's stages meanwhile.
-// A compile unit with arch-specific instructions; nothing calls its kernels yet, and the decode path never will. Host side: the tensor
+// A compile unit with arch-specific instructions; only the prefill's routed experts call its kernels (STBL_PF_PARTS X), the decode path
+// never does. Host side: the tensor
 // maps are kept (under a lock) and taken by value (__grid_constant__).
 #include "ops/common.cuh"
 
@@ -63,6 +64,7 @@ struct Args {
     __nv_bfloat16 *eo;
     int ne, dim, inter, total, rows, order, wide;  // rows: the launch's row tiles; wide: every tile 128 columns
     float limit;
+    int rot;  // the CTAs' entries rotated a step each round (with order 0)
 };
 
 struct Bufs {
@@ -110,6 +112,11 @@ __device__ __forceinline__ Ent ent_of(const Args &a, int e) {
     else ct = l / a.rows, t.rt = l - ct * a.rows;
     tile_at(n, a.wide, ct, t.c0, t.w);
     return t;
+}
+// A CTA's k-th entry: round k's entries are k * step .. + step - 1, one a CTA (blockIdx.x's; rot: blockIdx.x + k's, mod step, so that a CTA
+// does not take the same column tile of every row tile when the item's tiles divide step).
+__device__ __forceinline__ int kth(const Args &a, int k, int step) {
+    return k * step + (a.rot ? (int)((blockIdx.x + (unsigned)k) % (unsigned)step) : (int)blockIdx.x);
 }
 
 __device__ __forceinline__ uint32_t smem_u32(const void *p) {
@@ -554,7 +561,7 @@ __global__ void __launch_bounds__(THREADS, 1)
     __syncthreads();
     if (warp >= NCW) {  // the producer
         int q = 0;
-        for (int e = blockIdx.x; e < a.total; e += step) {
+        for (int k = 0, e; (e = kth(a, k, step)) < a.total; k++) {
             const Ent t = ent_of(a, e);
             const int n = a.cnt[t.z], q0 = a.q0[t.z], sl = a.slot[t.z];
             const uint8_t *slot = a.arena + (size_t)sl * a.sbytes;
@@ -599,7 +606,7 @@ __global__ void __launch_bounds__(THREADS, 1)
         return;
     }
     int q = 0;
-    for (int e = blockIdx.x; e < a.total; e += step) {
+    for (int k = 0, e; (e = kth(a, k, step)) < a.total; k++) {
         const Ent t = ent_of(a, e);
         if (t.w == 128) run_entry<GU, F, 8>(a, t, sm, full, empty, q, nst, warp, lane);
         else if (t.w == 64) run_entry<GU, F, 4>(a, t, sm, full, empty, q, nst, warp, lane);
@@ -716,10 +723,20 @@ void stbl_pf_kxr_in(const float *xq, int j0, int sn, int dim, cudaStream_t st) {
     launch(kxr::k_kx_enc, GRID(nb, 8), 256, 0, st, xq, b.xc + (size_t)j0 * dim, b.xs + (size_t)j0 * (dim / 32), nb);
 }
 
+// The input codes and scales stbl_pf_kxr_in wrote for rows j0 .. j0 + sn - 1 of width dim ([sn][dim], [sn][dim / 32]: mx8_enc's expressions,
+// so another FP8 linear on the same input may read them). 0 (nothing set): no buffers, another width or rows outside them.
+int stbl_pf_kxr_codes(int j0, int sn, int dim, const uint8_t **xc, const uint8_t **xs) {
+    const kxr::Bufs &b = kxr::g_bufs;
+    if (!b.xc || dim != b.dim || j0 < 0 || sn <= 0 || j0 + sn > b.N) return 0;
+    *xc = b.xc + (size_t)j0 * dim, *xs = b.xs + (size_t)j0 * (dim / 32);
+    return 1;
+}
+
 // One group of routed-expert items (as stbl_pf_tcx2_experts, every bit the same), the weights in the arena of nslots slots of slot_bytes each
 // (every slot[z] one of them; at: a slot's gate, gate scales, up, up scales, down, down scales offsets). flags: 1 XT (GU's inputs through a
 // pair-ordered copy and 2D tensor copies), 2 order 1 (an item's column tiles outer), 4 every tile 128 columns, 8 no proxy fence (a control
-// that can corrupt, for the kernel-level stress only). 1 when the group ran here, 0 when refused (nothing written).
+// that can corrupt, for the kernel-level stress only), 16 the CTAs' entries rotated a step each round (with order 0). 1 when the group ran
+// here, 0 when refused (nothing written).
 int stbl_pf_kxr_experts(const uint8_t *arena, uint64_t slot_bytes, int nslots, const uint8_t *const *slot, const int *q0, const int *cnt, int ne, int widest,
                         int q, const uint64_t *at, const int *xi, const int *yi, const float *wts, void *eo, int dim, int inter, float limit, int flags,
                         cudaStream_t st) {
@@ -731,7 +748,7 @@ int stbl_pf_kxr_experts(const uint8_t *arena, uint64_t slot_bytes, int nslots, c
     else if (dim % 128 || inter % 128) why = "dim or inter not a multiple of 128";
     else if (!arena || ((uintptr_t)arena & 31) || slot_bytes % 32 || nslots <= 0) why = "the arena not 32-byte aligned or its slots not multiples of 32 bytes";
     else if ((flags & 1) && !bf.xg) why = "XT without its buffer";
-    else if (flags & ~15) why = "a flag it does not know";
+    else if ((flags & ~31) || ((flags & 16) && (flags & 2))) why = "a flag it does not know";
     else if (!kxr::hw_ok()) why = "no block-scaled MMA in this build";
     for (int m = 0; m < 3 && !why; m++)
         if ((at[2 * m] & 31) || (at[2 * m + 1] & 3)) why = "weights not aligned";
@@ -780,7 +797,7 @@ int stbl_pf_kxr_experts(const uint8_t *arena, uint64_t slot_bytes, int nslots, c
     a.ent0[ne] = e0;
     a.arena = arena, a.sbytes = slot_bytes, a.wsc[0] = at[1], a.wsc[1] = at[3], a.wsc[2] = at[5];
     a.xc = bf.xc, a.xs = bf.xs, a.xi = xi, a.yi = yi, a.wts = wts, a.mc = bf.mc, a.ms = bf.ms, a.eo = (__nv_bfloat16 *)eo;
-    a.ne = ne, a.dim = dim, a.inter = inter, a.order = (flags & 2) ? 1 : 0, a.wide = (flags & 4) ? 1 : 0, a.limit = limit;
+    a.ne = ne, a.dim = dim, a.inter = inter, a.order = (flags & 2) ? 1 : 0, a.wide = (flags & 4) ? 1 : 0, a.limit = limit, a.rot = (flags & 16) ? 1 : 0;
     // GU, then down
     a.total = e0, a.rows = R0;
     if (flags & 1) {
