@@ -1,0 +1,54 @@
+{
+  "manifest_version": 1,
+  "kind": "phase3_archive_manifest",
+  "session_id": "20261218T023758Z-60855",
+  "started_utc": "2026-12-18T02:37:58Z",
+  "finished_utc": "2026-12-18T02:48:45Z",
+  "measured_revision": "941c78d020a2f801f741b6598d74d34f29133c27",
+  "pair": "selected",
+  "memory_bytes": 51539607552,
+  "trace_generator": {
+    "shape": "40,256,8",
+    "seed": 1,
+    "miss": [
+      "--decode",
+      "600",
+      "--zipf",
+      "1.0",
+      "--reuse",
+      "0.5",
+      "--lookahead",
+      "0.6"
+    ],
+    "hit": [
+      "--decode",
+      "400",
+      "--zipf",
+      "1.0",
+      "--reuse",
+      "1.0"
+    ]
+  },
+  "files": {
+    "replay-correct": {
+      "run_id": "20261218T023758Z-60855-correct",
+      "sha256": "a80656c293e6675d8a5cc38887c60049710cbdca2de499bd83448e51fc8343e6"
+    },
+    "replay-run1": {
+      "run_id": "20261218T023758Z-60855-run1",
+      "sha256": "1492a7a61d0804ed21ccad723c7e595828789c73c26b82453fc7047c63777553"
+    },
+    "replay-run2": {
+      "run_id": "20261218T023758Z-60855-run2",
+      "sha256": "b9704bfdaec8f96019f6f509ec98ea51d9191a6a71c198d290a5c3f1c0844b9e"
+    },
+    "faults": {
+      "run_id": "20261218T023758Z-60855-faults",
+      "sha256": "bc3578a9dca49421c1108a7c6d17481920a021fb3ab76dfd4f4cca436c78e179"
+    },
+    "summary": {
+      "run_id": "20261218T023758Z-60855-summary",
+      "sha256": "c582a0a104854dfe20ab5036215d57d72b81f7eba08a839244991ca63b7a7010"
+    }
+  }
+}
