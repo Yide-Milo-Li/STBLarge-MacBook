@@ -85,6 +85,20 @@ struct RouteSelectBuffers {
     const DeviceBuffer *routes_out = nullptr;
 };
 
+// Optional, caller-owned cache for one stable resident projection. Serialize
+// access to a cache. The read reservation covers the whole span of the slots,
+// including gaps. Do not use it for an evicting pool.
+class RoutedWeightCache {
+public:
+    uint64_t hits() const { return hits_; }
+
+private:
+    friend class Dispatcher;
+    struct Entry;
+    std::shared_ptr<const Entry> entry_;
+    uint64_t hits_ = 0;
+};
+
 struct RoutedGemvBuffers {
     const DeviceBuffer *weights = nullptr;
     const DeviceBuffer *exceptions = nullptr;
@@ -92,6 +106,7 @@ struct RoutedGemvBuffers {
     const DeviceBuffer *output_bf16 = nullptr;
     const DeviceBuffer *output_f32 = nullptr;
     const DeviceBuffer *routes = nullptr;
+    RoutedWeightCache *cache = nullptr;
 };
 
 struct WeightedSumCombineBuffers {

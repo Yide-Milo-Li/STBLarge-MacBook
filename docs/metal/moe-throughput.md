@@ -13,9 +13,13 @@ The host projection, GPU routing and grouped batching are opt-in. CPU route sele
 
 GPU routing is experimental and outside the [numerical contract](numerical-contract.md). The contract requires the same route membership, rank and rounded weights as the host router and has no rule for a device softmax. On the benchmark inputs the GPU router's FP32 weights were up to 3 ULP from the host's on the 48 archived cases and up to 4 ULP on the 6,144 dynamic vectors, and no rounded weight changed. A difference of that size can move a weight across a BF16 rounding boundary on other inputs, so `encode_moe_sublayer_fused` is not guaranteed to reproduce the two-submission output bit for bit.
 
+The [dependent L38 case](moe-chain.md#l38-rounding-and-recovery) reproduced a BF16 weight change with just one FP32 ULP of error. The checked chain validates the rounded weights on the host and replays the affected layers before returning a result.
+
 ## Single-input execution
 
 The fused path accepts one position. Its first dispatches compute the router logits and the scalar shared gate. Route selection can then overlap the shared gate/up projection. The shared SwiGLU can run alongside routed gate/up. After routed SwiGLU the two down projections can overlap, and the final dispatch waits for both.
+
+The optional [dependent MoE chain](moe-chain.md) adds a checked multi-layer path with reusable projection tables. The following describes the original uncached path.
 
 One routed projection can address any of the resident slots. The dispatcher checks the common Metal objects once per projection and validates each slot's allocation identity, size, range, shape and exception metadata. It takes a binding token for each F11 slot through the normal GEMV validator and checks every token again at commit. The 256-slot descriptor table uses a separate Metal buffer per dispatch. The in-flight ledger records every candidate range directly. Duplicate reads cost some extra ledger space, but inserting the list no longer needs a quadratic search. No routing decision or validation result is reused across inputs.
 

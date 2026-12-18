@@ -24,6 +24,7 @@
 #include "metal/compute/types.h"
 #include "metal/compute/validate.h"
 #include "models/qwen4_moe/metal/moe_batch.h"
+#include "models/qwen4_moe/metal/moe_chain.h"
 #include "models/qwen4_moe/metal/moe_sublayer.h"
 #include "models/qwen4_moe/metal/resident_stage.h"
 #include "models/qwen4_moe/metal/route_select.h"
@@ -1628,6 +1629,57 @@ void check_device_bounds(const Dispatcher &disp) {
     ++g_submissions;
 }
 
+// Reuse the small synthetic matrices under 256 logical IDs. The real
+// checkpoint benchmark supplies distinct matrices for every layer and ID.
+void check_chain(const Dispatcher &disp, const DeviceLayer &layer, const ExpertSet &experts,
+                 const std::vector<uint16_t> &x) {
+    constexpr const char *name = "moe_chain";
+    constexpr unsigned depth = 4;
+    auto layers = [&](const DeviceExperts &pool) {
+        std::vector<MoeChainLayer> result(depth);
+        for (unsigned i = 0; i < depth; ++i) {
+            auto &l = result[i];
+            l.router = layer.router;
+            l.shared = layer.shared;
+            for (unsigned e = 0; e < 256; ++e) {
+                const uint32_t id = experts.loaded[(e + i) % experts.loaded.size()];
+                auto slot = std::find_if(pool.slots.begin(), pool.slots.end(),
+                                         [id](const auto &s) { return s.expert_id == id; });
+                l.slots.push_back(*slot);
+                l.slots.back().expert_id = e;
+            }
+        }
+        return result;
+    };
+    ComputeError err;
+    std::unique_ptr<MoeChain> ref, packed;
+    ChainTiming t;
+    if (!MoeChain::create(disp, layers(experts.bf16), ref, err) ||
+        !MoeChain::create(disp, layers(experts.f11_global), packed, err) ||
+        !ref->run(x.data(), x.size(), {}, t, err)) return fail(name, err.format());
+    g_submissions += t.submissions;
+    CHECK(t.submissions == 8 && t.dispatches == 100, name, "serial accounting");
+    for (uint32_t step : {1u, 2u, 3u, 4u}) {
+        if (!packed->run(x.data(), x.size(), {ChainRouting::kCheckedDevice, step, true}, t, err))
+            return fail(name, err.format());
+        g_submissions += t.submissions;
+        CHECK(t.submissions == (depth + step - 1) / step + 2 * t.replayed_layers &&
+              t.dispatches == 44 + 25 * t.replayed_layers && t.table_hits == (step == 1 ? 0u : 8u),
+              name, "chain accounting");
+        for (unsigned i = 0; i < depth; ++i) {
+            CHECK(!memcmp(ref->logits(i), packed->logits(i), 512) &&
+                  !memcmp(ref->moe(i), packed->moe(i), x.size() * 2) &&
+                  !memcmp(ref->output(i), packed->output(i), x.size() * 2) &&
+                  !memcmp(ref->routes(i)->expert_ids, packed->routes(i)->expert_ids, 8 * sizeof(uint32_t)) &&
+                  !memcmp(ref->routes(i)->weights, packed->routes(i)->weights, 8 * sizeof(float)),
+                  name, "per-layer trace differs from the serial BF16 path");
+        }
+        if (t.replayed_layers) printf("chain replay: step=%u layers=%u\n", step, t.replayed_layers);
+    }
+    CHECK(!packed->run(nullptr, x.size(), {}, t, err) && !packed->output(0) && !packed->routes(0),
+          name, "failed run exposed stale output");
+}
+
 void check_resident_paths(const Dispatcher &disp, const DeviceLayer &layer, ExpertSet &experts,
                           const std::vector<uint16_t> &x, const SublayerRun &ref) {
     constexpr const char *name = "resident_paths";
@@ -1682,6 +1734,16 @@ void check_resident_paths(const Dispatcher &disp, const DeviceLayer &layer, Expe
     CHECK(t.dispatches == 10 && !memcmp(bytes_of(temp) + f.output_slice.offset_bytes, ref.out.data(), bytes),
           name, "fused output or dispatch count mismatch");
 
+    MoeWeightCache weights;
+    f.weight_cache = &weights;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!disp.begin_batch(b, err) || !encode_moe_sublayer_fused(disp, b, f, err) ||
+            !disp.commit(b, err) || !disp.wait(b, t, err)) return fail(name, err.format());
+        ++g_submissions;
+        CHECK(weights.gate_up.hits() == i && weights.down.hits() == i &&
+              !memcmp(bytes_of(temp) + f.output_slice.offset_bytes, ref.out.data(), bytes),
+              name, "cold or cached resident projection mismatch");
+    }
     // A checked first slot must never authorize an unchecked later descriptor.
     auto bad = slots;
     const auto refused = [&](const char *field) {
@@ -1710,14 +1772,47 @@ void check_resident_paths(const Dispatcher &disp, const DeviceLayer &layer, Expe
     if (last.weights != &slab || !disp.begin_batch(b, err) || !encode_moe_sublayer_fused(disp, b, f, err) ||
         !disp.bind_f11_k_block(slab, binding, err)) return fail(name, "rebind setup failed " + err.format());
     CHECK(!disp.commit(b, err) && err.field == "f11_binding", name, "replaced binding survived commit");
+    const uint64_t old_hits = weights.down.hits();
     if (!disp.begin_batch(b, err) || !encode_moe_sublayer_fused(disp, b, f, err) || !disp.commit(b, err))
         return fail(name, err.format());
+    CHECK(weights.down.hits() == old_hits, name, "rebind did not evict cached slab");
     CHECK(!disp.bind_f11_k_block(slab, binding, err) && err.field == "in_flight",
           name, "in-flight final weight slice was not protected");
     if (!disp.wait(b, t, err)) return fail(name, err.format());
     ++g_submissions;
     CHECK(!memcmp(bytes_of(temp) + f.output_slice.offset_bytes, ref.out.data(), bytes),
           name, "output after rebind mismatch");
+
+    if (!disp.begin_batch(b, err) || !encode_moe_sublayer_fused(disp, b, f, err) || !disp.commit(b, err))
+        return fail(name, err.format());
+    CHECK(weights.down.hits() == old_hits + 1 && !disp.bind_f11_k_block(slab, binding, err) &&
+          err.field == "in_flight", name, "cache hit lost protection of last slot");
+    if (!disp.wait(b, t, err)) return fail(name, err.format());
+    ++g_submissions;
+    // A failed bind must invalidate both a cached hit already encoded
+    // and a later attempt to reuse the same table.
+    auto invalid = binding;
+    ++invalid.exception_length;
+    if (!disp.begin_batch(b, err) || !encode_moe_sublayer_fused(disp, b, f, err) ||
+        disp.bind_f11_k_block(slab, invalid, err)) return fail(name, "failed bind setup");
+    CHECK(!disp.commit(b, err) && err.field == "f11_binding", name, "failed bind survived commit");
+    bad = slots;
+    CHECK(refused("f11_binding"), name, "failed bind survived cache lookup");
+    if (!disp.bind_f11_k_block(slab, binding, err)) return fail(name, err.format());
+
+    // The down projection at the end of the exception list has only
+    // full-scan slack. Its byte range stays identical across a check change.
+    const auto end_slot = std::max_element(slots.begin(), slots.end(), [](const auto &a, const auto &b) {
+        return a.down.exception_base + a.down.exception_length < b.down.exception_base + b.down.exception_length;
+    });
+    const auto &edge = end_slot->down;
+    const F11KBinding tail{edge.weights_slice.offset_bytes, shape.routed.hidden, shape.routed.inter,
+                           edge.exception_base, edge.exception_length};
+    f.slots = slots.data();
+    if (!disp.begin_batch(b, err) || !encode_moe_sublayer_fused(disp, b, f, err) ||
+        !disp.bind_f11_k_block(slab, tail, F11KBlockCheck::kRecords, err)) return fail(name, err.format());
+    CHECK(refused("exceptions"), name, "table bypassed guard after records-only bind");
+    if (!disp.bind_f11_k_block(slab, tail, err)) return fail(name, err.format());
 
     f.slots = experts.bf16.slots.data();
     if (!disp.begin_batch(b, err) || !encode_moe_sublayer_fused(disp, b, f, err) ||
@@ -3445,7 +3540,10 @@ int main(int argc, char **argv) {
             spec.trace_flags = kTraceAll;
             const SublayerRun bf16 = run_sublayer(disp, name + "_bf16", shape, layer, spec, x);
             if (!bf16.ok) continue;
-            if (disp.has_resident_kernels()) check_resident_paths(disp, layer, big, x, bf16);
+            if (disp.has_resident_kernels()) {
+                check_resident_paths(disp, layer, big, x, bf16);
+                check_chain(disp, layer, big, x);
+            }
             const float dev_sig = fixtures::traced_sig_f32(bf16);
             fixtures::SublayerReference ref;
             const bool ref_ok = fixtures::moe_sublayer_ref(shape, router, shared, big.weights, x.data(), nullptr, ref, &dev_sig);

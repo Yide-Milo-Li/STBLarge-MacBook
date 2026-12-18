@@ -229,6 +229,10 @@ bool encode_moe_sublayer(const stbl::metal::compute::Dispatcher &dispatcher,
                          MoeSublayerPlan &plan,
                          stbl::metal::compute::ComputeError &err);
 
+struct MoeWeightCache {
+    stbl::metal::compute::RoutedWeightCache gate_up, down;
+};
+
 // Single-command-buffer GPU routing. BF16 shared uses 10 dispatches, packed W uses 11.
 struct MoeSublayerFusedRequest {
     MoeSublayerShape shape;
@@ -254,6 +258,7 @@ struct MoeSublayerFusedRequest {
     stbl::metal::compute::BufferSlice scratch_slice;
     const stbl::metal::compute::DeviceBuffer *output = nullptr;
     stbl::metal::compute::BufferSlice output_slice;
+    MoeWeightCache *weight_cache = nullptr;
 };
 
 // Encodes the entire MoE sublayer (router + GPU route_select + routed/shared projections + fused
