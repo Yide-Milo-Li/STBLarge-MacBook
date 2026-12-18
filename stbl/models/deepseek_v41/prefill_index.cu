@@ -27,13 +27,21 @@ void pf_index(stbl_model *m, PfState &p, int il, int P0, int j0, int nq) {
             CK(cudaMemcpyAsync(md, mh, gn * sizeof(int), cudaMemcpyHostToDevice, m->st));
             int maxl = 0;
             for (int i = 0; i < gn; i++) maxl = std::max(maxl, mh[i] ? std::min(nh[i], ds_of(c)->cand_blocks * ds_of(c)->cand_block) : nh[i]);
-            stbl_pf_index_cand(d.picks + (size_t)jg * ds_of(c)->index_topk, ds_of(c)->index_topk, d.iscore, lds,
-                               d.idx_q + (size_t)g0 * ds_of(c)->ih * ds_of(c)->idim, ds_of(owner)->idx_k, d.idx_w + (size_t)g0 * ds_of(c)->ih, nd, md,
-                               d.ckeep + (size_t)jg * d.ldk, d.ldk, d.cpicks, d.cnb, maxl, gn, ds_of(c)->cand_block, ds_of(c)->cand_blocks, ds_of(c)->ih,
-                               ds_of(c)->index_topk, ds_of(c)->window, m->st);
+            if (!(pff_part(kPfpIndex) &&  // STBL_PF_FAST=6: the list scores on BF16 MMAs (ops/pf_tc.cu)
+                  stbl_pf_index_cand_tc(d.picks + (size_t)jg * ds_of(c)->index_topk, ds_of(c)->index_topk, d.iscore, lds,
+                                        d.idx_q + (size_t)g0 * ds_of(c)->ih * ds_of(c)->idim, ds_of(owner)->idx_k, d.idx_w + (size_t)g0 * ds_of(c)->ih, nd,
+                                        md, d.ckeep + (size_t)jg * d.ldk, d.ldk, d.cpicks, d.cnb, maxl, gn, ds_of(c)->cand_block, ds_of(c)->cand_blocks,
+                                        ds_of(c)->ih, ds_of(c)->index_topk, ds_of(c)->window, m->st)))
+                stbl_pf_index_cand(d.picks + (size_t)jg * ds_of(c)->index_topk, ds_of(c)->index_topk, d.iscore, lds,
+                                   d.idx_q + (size_t)g0 * ds_of(c)->ih * ds_of(c)->idim, ds_of(owner)->idx_k, d.idx_w + (size_t)g0 * ds_of(c)->ih, nd, md,
+                                   d.ckeep + (size_t)jg * d.ldk, d.ldk, d.cpicks, d.cnb, maxl, gn, ds_of(c)->cand_block, ds_of(c)->cand_blocks, ds_of(c)->ih,
+                                   ds_of(c)->index_topk, ds_of(c)->window, m->st);
             continue;
         }
-        if (maxn > ds_of(c)->index_topk)
+        if (maxn > ds_of(c)->index_topk &&
+            !(pff_part(kPfpIndex) &&  // STBL_PF_FAST=6: BF16 MMAs (ops/pf_tc.cu)
+              stbl_pf_index_score_tc(d.iscore, lds, d.idx_q + (size_t)g0 * ds_of(c)->ih * ds_of(c)->idim, ds_of(owner)->idx_k,
+                                     d.idx_w + (size_t)g0 * ds_of(c)->ih, nd, maxn, ds_of(c)->ih, gn, m->st)))
             stbl_pf_index_score(d.iscore, lds, d.idx_q + (size_t)g0 * ds_of(c)->ih * ds_of(c)->idim, ds_of(owner)->idx_k, d.idx_w + (size_t)g0 * ds_of(c)->ih,
                                 nd, maxn, ds_of(c)->ih, gn, m->st);
         if (maxm > 0) {

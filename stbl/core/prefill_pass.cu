@@ -27,6 +27,100 @@ __attribute__((noinline)) int pf_screened(stbl_model *m, const float *x) {
     return t;
 }
 
+// STBL_PF_PARTS l: the first row of layer il whose output a pass of n positions needs -- in the last layer the sub-chunk holding the pass's
+// last position (pf_final reads its row; the drafter reads layer inputs, which every row still gets), the rows before it only what the
+// state and the later rows need (Recipe::pf_split_ctx: no attention output, no FFN, not routed); 0 (every row) in the other layers, and when
+// the recipe has no pf_split_ctx, the pass is split (cluster support), the last layer is dense, or a dump asks for every row.
+bool pf_last_on(stbl_model *m, const PfState &p, int il, bool split) {
+    return il == m->c.layers - 1 && !split && m->L[il].kind == LayerKind::kMoE && m->recipe->pf_split() && !m->dump_moe && !m->dump_attn && !p.dump &&
+           pff_part(kPfpLast);
+}
+int pf_need_from(stbl_model *m, const PfState &p, int il, int n, bool split) { return pf_last_on(m, p, il, split) ? (n - 1) / p.sub * p.sub : 0; }
+// l in the last layer's second stage (routing, the routed experts, their sum, pf_back), STBL_PF_L1: 1 (not set) only the pass's last row is
+// computed, the experts of its last p.keep rows (from pf_need_from's) are still read and stay cached for the decode path; 2 only the last row's
+// experts are read and kept (to measure); 0 every row from pf_need_from's, as its first stage.
+int pf_l1_mode() {
+    static const int v = [] {
+        const char *e = getenv("STBL_PF_L1");
+        return e && e[0] ? (atoi(e) == 0 ? 0 : atoi(e) == 2 ? 2 : 1) : 1;
+    }();
+    return v;
+}
+// The first row whose second-stage output layer il computes (0: every row).
+int pf_out_from(stbl_model *m, const PfState &p, int il, int n, bool split) {
+    return !pf_last_on(m, p, il, split) ? 0 : pf_l1_mode() ? n - 1 : pf_need_from(m, p, il, n, split);
+}
+// The first row whose routed experts layer il reads (0: every row); the reads ahead into it count the rows from here.
+int pf_read_from(stbl_model *m, const PfState &p, int il, int n, bool split) {
+    if (!pf_last_on(m, p, il, split)) return 0;
+    const int lrow = pf_need_from(m, p, il, n, split), mode = pf_l1_mode();
+    return mode == 0 ? lrow : mode == 2 ? n - 1 : std::max(lrow, std::min(n - 1, n - p.keep));
+}
+
+// STBL_PF_PARTS H: a layer's routing top k (route_topk, and top_k of the next layer's scores for the reads ahead) of each sub-chunk on host
+// threads once its scores are on the host (a CUDA event after their copies, polled by one thread), while the GPU runs the next sub-chunks;
+// the second stage then waits for the last one and takes the lists (the same lists as computed there). The events are the layer's.
+struct PfHostTop {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::pair<cudaEvent_t, std::function<void()>>> q;
+    std::vector<cudaEvent_t> ev;
+    bool closed = false;
+    std::exception_ptr err;
+    std::thread th;
+    void add(cudaStream_t st, std::function<void()> f) {  // f once the stream's work so far is done
+        cudaEvent_t e;
+        CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+        ev.push_back(e);
+        CK(cudaEventRecord(e, st));
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            q.push_back({e, std::move(f)});
+        }
+        cv.notify_one();
+        if (!th.joinable()) th = std::thread([this] { loop(); });
+    }
+    void loop() {
+        for (;;) {
+            std::pair<cudaEvent_t, std::function<void()>> t;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&] { return closed || !q.empty(); });
+                if (q.empty()) return;
+                t = std::move(q.front());
+                q.pop_front();
+            }
+            if (err) continue;  // (after a failure: the rest only drained)
+            try {
+                cudaError_t r;
+                while ((r = cudaEventQuery(t.first)) == cudaErrorNotReady) std::this_thread::sleep_for(std::chrono::microseconds(20));
+                if (r != cudaSuccess) throw std::runtime_error(std::string("STBL_PF_PARTS H: ") + cudaGetErrorString(r));
+                t.second();
+            } catch (...) {
+                err = std::current_exception();
+            }
+        }
+    }
+    void wait() {  // every list in (a failure thrown here)
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            closed = true;
+        }
+        cv.notify_one();
+        if (th.joinable()) th.join();
+        if (err) std::rethrow_exception(err);
+    }
+    ~PfHostTop() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            closed = true;
+        }
+        cv.notify_one();
+        if (th.joinable()) th.join();
+        for (cudaEvent_t e : ev) cudaEventDestroy(e);
+    }
+};
+
 // One pass: positions m->pos .. m->pos + n - 1. Returns the greedy token after the last; logits (if given) its logits.
 int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_out) {
     const Cfg &c = m->c;
@@ -60,6 +154,8 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     PfReader rd;
     rd.th = std::thread(pf_reader_loop, m, &rd);
     bool pf_remote = false;  // cluster support: this pass is split, so the worker computes the routed experts it holds
+    std::vector<std::shared_ptr<PfReader::Job>> issued;  // STBL_PF_TIMING: the reads this pass queued
+    std::vector<uint8_t> routed(p.timing ? (size_t)c.layers * E : 0);  // STBL_PF_TIMING: [layer][expert] 1 when some position routes to it
     auto queue_read = [&](int layer, int e, bool ahead) {  // false: no free slot
         const uint64_t key = (uint64_t)layer << 32 | (uint32_t)e;
         if (pf_remote && cl_owns(m, layer, e)) return true;  // cluster support: the worker computes it
@@ -79,6 +175,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         auto j = std::make_shared<PfReader::Job>();
         j->layer = layer, j->e = e, j->dst = m->ec.mem + (uint64_t)slot * m->ec.slot_bytes;
         pooled[key] = {slot, j};
+        if (p.timing) issued.push_back(j);
         {
             std::lock_guard<std::mutex> lk(rd.mu);
             (ahead ? rd.qp : rd.q).push_back(j);
@@ -162,6 +259,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         pool_free.push_back(s);
     };
     std::vector<float> dbg_x;  // STBL_DUMP_MOE: the layer's router inputs
+    std::vector<int> tops, tops2;  // every position's top K: of the layer's scores (STBL_PF_PAR, H), of the next layer's (H)
     int split = n;  // cluster support (core/cluster_pf.cu): rows [split, n) are the worker's
     try {
         split = cl_pf_begin(m, p, n);  // (inside: a link that fails here fails this prefill, not the process)
@@ -170,6 +268,17 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             Layer &l = m->L[il];
             pff_layer(m);  // STBL_PF_FAST
             const bool sp = split < n && l.kind == LayerKind::kMoE;
+            const int lrow = pf_need_from(m, p, il, n, split < n);  // STBL_PF_PARTS l
+            const bool ht = !sp && l.kind == LayerKind::kMoE && pff_part(kPfpHostTop);  // STBL_PF_PARTS H
+            const std::vector<float> *bvl_h = ht && !p.vl_mask.empty() ? m->recipe->pf_bias_vl(m, il) : nullptr;
+            const std::vector<float> *bvl2_h = ht && !p.vl_mask.empty() && il + 1 < c.layers ? m->recipe->pf_bias_vl(m, il + 1) : nullptr;
+            PfHostTop hto;  // (after what its jobs read: destroyed, so waited for, first)
+            if (ht) {
+                static bool said = false;
+                if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS H: each sub-chunk's routing top k on host threads while the GPU runs on (said once)\n");
+                said = true;
+                tops.resize((size_t)n * K), tops2.resize((size_t)n * K);
+            }
             // ---- stage 1, sub-chunk by sub-chunk: the recipe's front half (the FFN input into p.xn), the routers, its shared FFN
             m->recipe->pf_layer(m, p, il, n);
             if (sp) cl_pf_export(m, p, il, n);
@@ -182,8 +291,17 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     }
                     continue;
                 }
+                p.h_late = j0 >= lrow && !(m->drafter && j0 + sn > m->drafter->pf_first_row(n));  // (STBL_PF_PARTS P: nothing reads h before pf_front)
                 m->recipe->pf_input(m, p, il, j0, sn, n);
+                p.h_late = false;
                 if (m->drafter) m->drafter->pf_layer_input(m, p, il, j0, sn, n);
+                if (j0 < lrow) {  // STBL_PF_PARTS l: only what the state and the later rows need
+                    m->recipe->pf_split_ctx(m, p, il, j0, sn, n);
+                    static bool said = false;
+                    if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS l: the last layer's rows before the sub-chunk holding the pass's last position take only what the state needs (said once)\n");
+                    said = true;
+                    continue;
+                }
                 m->recipe->pf_front(m, p, il, j0, sn, n);
                 if (sp) cl_pf_stash(m, p, j0, sn);  // cluster support: the worker's routed experts read this row's input too
                 if (l.kind == LayerKind::kDense) {  // its FFN instead of the routers and the shared FFN
@@ -194,19 +312,40 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     const std::vector<float> xh = to_host(m, p.xn, sn * c.dim);
                     dbg_x.insert(dbg_x.end(), xh.begin(), xh.end());
                 }
-                if (l.gate16) stbl_pf_strided(p.router, l.gate16, 1, nullptr, p.xn, c.dim, E, E, c.dim, sn, 0, 0, m->st);
+                if (pff_part(kPfpRouter) && pff_router_gemm(m, l, p.router, p.xn, E, c.dim, sn)) {
+                    // STBL_PF_FAST=10: the layer's router as a GEMM (BF16, or FP32 on an F32 router)
+                } else if (l.gate16) stbl_pf_strided(p.router, l.gate16, 1, nullptr, p.xn, c.dim, E, E, c.dim, sn, 0, 0, m->st);
                 else stbl_pf_strided(p.router, l.gate_w, 0, nullptr, p.xn, c.dim, E, E, c.dim, sn, 0, 0, m->st);
                 route_scores(c.router, p.router, sn * E, m->st);
                 CK(cudaMemcpyAsync(p.scores_h + (size_t)j0 * E, p.router, (size_t)sn * E * 4, cudaMemcpyDeviceToHost, m->st));
+                if (pff_route_diag_on()) pff_route_diag(m, l, il, p.xn, p.router, sn);  // STBL_PF_ROUTE_DIAG: only reports
                 if (il + 1 < c.layers) {  // the next layer's router on this input: which of its experts to read ahead
                     const Layer &nx = m->L[il + 1];
-                    if (nx.gate16) stbl_pf_strided(p.router2, nx.gate16, 1, nullptr, p.xn, c.dim, E, E, c.dim, sn, 0, 0, m->st);
+                    if (pff_part(kPfpAhead) && pff_router_gemm(m, nx, p.router2, p.xn, E, c.dim, sn)) {
+                        // STBL_PF_PARTS p: a GEMM (it only picks the reads ahead)
+                    } else if (nx.gate16) stbl_pf_strided(p.router2, nx.gate16, 1, nullptr, p.xn, c.dim, E, E, c.dim, sn, 0, 0, m->st);
                     else stbl_pf_strided(p.router2, nx.gate_w, 0, nullptr, p.xn, c.dim, E, E, c.dim, sn, 0, 0, m->st);
                     CK(cudaMemcpyAsync(p.scores2_h + (size_t)j0 * E, p.router2, (size_t)sn * E * 4, cudaMemcpyDeviceToHost, m->st));
+                }
+                if (ht) {  // STBL_PF_PARTS H: this sub-chunk's lists once its copies are in
+                    const Layer *nx = il + 1 < c.layers ? &m->L[il + 1] : nullptr;
+                    hto.add(m->st, [&, j0, sn, nx] {
+                        pf_par(std::max(1, p.par), sn, [&](int j) {
+                            j += j0;
+                            const std::vector<float> &bh = (bvl_h && p.vl_mask[j]) ? *bvl_h : l.bias_h;
+                            const std::vector<int> o = route_topk(c.router, p.scores_h + (size_t)j * E, bh, E, K);
+                            std::copy(o.begin(), o.end(), tops.begin() + (size_t)j * K);
+                            if (!nx) return;
+                            const std::vector<float> &bh2 = (bvl2_h && p.vl_mask[j]) ? *bvl2_h : nx->bias_h;
+                            const std::vector<int> o2 = top_k(p.scores2_h + (size_t)j * E, bh2, E, K);
+                            std::copy(o2.begin(), o2.end(), tops2.begin() + (size_t)j * K);
+                        });
+                    });
                 }
                 pf_mark(m, p, 9);
                 m->recipe->pf_shared(m, p, il, j0, sn);
             }
+            if (pff_route_diag_on()) pff_route_diag_flush();
             if (sp) cl_pf_import(m, p, il, n, split);
             pf_write_state(m, p, il, n);
             pf_sync(m, p);  // the router scores are on the host
@@ -232,22 +371,46 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             std::fill(keep_cur.begin(), keep_cur.end(), 0);
             // STBL_PF_PAR: every position's top k first, on several threads (the same lists)
             const std::vector<float> *bvl = p.vl_mask.empty() ? nullptr : m->recipe->pf_bias_vl(m, il);
-            std::vector<int> tops;
-            if (p.par > 1 && n >= 256) {
+            // STBL_PF_PARTS l, STBL_PF_L1 not 0: the last layer computes from row ofrom = n - 1 and reads the experts of the rows from rfrom; ub
+            // takes every routed row's pairs (the use counts and last uses as without it), rdx the experts read only
+            const bool l1 = pf_last_on(m, p, il, split < n) && pf_l1_mode() != 0;
+            const int ofrom = l1 ? n - 1 : lrow, rfrom = pf_read_from(m, p, il, n, split < n);
+            std::vector<std::vector<std::pair<int, int>>> ub(l1 ? E : 0);
+            std::vector<std::vector<std::pair<int, int>>> &bu = l1 ? ub : by;
+            std::vector<char> rdx(E, 0);
+            if (L.xop->sum_ids) pids.assign((size_t)ofrom * K, 0);  // (STBL_PF_PARTS l: rows before ofrom are not computed)
+            const bool have = ht || (p.par > 1 && n >= 256);
+            if (ht) {
+                hto.wait();  // STBL_PF_PARTS H: the lists are in
+            } else if (p.par > 1 && n >= 256) {
                 tops.resize((size_t)n * K);
-                pf_par(p.par, n, [&](int j) {
+                pf_par(p.par, n - lrow, [&](int j) {
+                    j += lrow;
                     const std::vector<float> &bh = (bvl && p.vl_mask[j]) ? *bvl : L.bias_h;
                     const std::vector<int> o = route_topk(c.router, p.scores_h + (size_t)j * E, bh, E, K);
                     std::copy(o.begin(), o.end(), tops.begin() + (size_t)j * K);
                 });
             }
-            for (int j = 0; j < n; j++) {
+            if (l1) {
+                static bool said = false;
+                if (!said)
+                    fprintf(stderr, "stbl: STBL_PF_PARTS l: the last layer's experts, sum and stream for the pass's last row only, %s (STBL_PF_L1=%d; said once)\n",
+                            pf_l1_mode() == 2 ? "its experts alone read and kept" : "the experts of the last rows read and kept", pf_l1_mode());
+                said = true;
+            }
+            for (int j = lrow; j < n; j++) {
                 const float *sc = p.scores_h + (size_t)j * E;
                 const std::vector<float> &bh = (bvl && p.vl_mask[j]) ? *bvl : L.bias_h;
-                const std::vector<int> order = p.par > 1 && n >= 256 ? std::vector<int>(tops.begin() + (size_t)j * K, tops.begin() + (size_t)(j + 1) * K)
-                                                         : route_topk(c.router, sc, bh, E, K);
-                if (j >= n - p.keep)
+                const std::vector<int> order = have ? std::vector<int>(tops.begin() + (size_t)j * K, tops.begin() + (size_t)(j + 1) * K)
+                                                    : route_topk(c.router, sc, bh, E, K);
+                if (l1 && pf_l1_mode() == 2 ? j == n - 1 : j >= n - p.keep)
                     for (int e : order) keep_cur[e] = 1;
+                if (l1) {
+                    for (int i = 0; i < K; i++) ub[order[i]].push_back({j, i});
+                    if (j >= rfrom)
+                        for (int e : order) rdx[e] = 1;
+                    if (j < ofrom) continue;
+                }
                 const float sum = route_sum(c.router, sc, order.data(), K);
                 if (m->dump_moe) routes.insert(routes.end(), order.begin(), order.end());
                 if (L.xop->sum_ids) pids.insert(pids.end(), order.begin(), order.end());
@@ -263,12 +426,12 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             use_prev.swap(use_cur);
             for (int e = 0; e < E; e++) {  // one use per 8-position forward of the decode path (positions P0 + 8 f ..)
                 use_cur[e] = 0.0;
-                for (size_t t = 0, f = ~(size_t)0; t < by[e].size(); t++)
-                    if ((size_t)by[e][t].first / kMaxPos != f) {
-                        f = by[e][t].first / kMaxPos;
+                for (size_t t = 0, f = ~(size_t)0; t < bu[e].size(); t++)
+                    if ((size_t)bu[e][t].first / kMaxPos != f) {
+                        f = bu[e][t].first / kMaxPos;
                         use_cur[e] += exp((C0 + (double)f * kMaxPos - m->ev_pos0) / m->ev_half);
                     }
-                if (p.retain && !by[e].empty()) last_use.push_back({by[e].back().first, (uint64_t)il << 32 | (uint32_t)e});
+                if (p.retain && !bu[e].empty()) last_use.push_back({bu[e].back().first, (uint64_t)il << 32 | (uint32_t)e});
             }
             // the previous layer's pool slots are free (its kernels ran before the sync above), except reads in flight
             convert.clear();
@@ -288,7 +451,9 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             }
             std::vector<int> need;  // routed experts, the most used first
             for (int e = 0; e < E; e++)
-                if (!by[e].empty()) need.push_back(e);
+                if (!by[e].empty() || rdx[e]) need.push_back(e);  // (l1: the last rows' experts too, read and not computed)
+            if (p.timing)
+                for (int e : need) routed[(size_t)il * E + e] = 1;
             std::stable_sort(need.begin(), need.end(), [&](int a, int b) { return by[a].size() > by[b].size(); });
             std::vector<const uint8_t *> wslot(E, nullptr);
             std::vector<std::shared_ptr<PfReader::Job>> wjob(E);
@@ -439,14 +604,14 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 int64_t take;
                 if (p.retain == 2) {  // by last use over all layers: the newest last uses that the slots hold
                     for (int e : need)
-                        if (wjob[e]) lu_all.push_back(by[e].back().first);
+                        if (wjob[e]) lu_all.push_back(bu[e].back().first);
                     std::sort(lu_all.begin(), lu_all.end(), std::greater<int>());
                     // the last-use threshold at which the layers so far, scaled to all layers, fill the slots
                     const size_t k = (size_t)((double)share0 * (il + 1) / c.layers);
                     const int T = k < lu_all.size() ? lu_all[k] : -1;  // keep last uses above T
-                    std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return by[a].back().first > by[b].back().first; });
+                    std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return bu[a].back().first > bu[b].back().first; });
                     take = 0;
-                    while (take < (int64_t)cand.size() && by[cand[take]].back().first > T) take++;
+                    while (take < (int64_t)cand.size() && bu[cand[take]].back().first > T) take++;
                     take = std::min<int64_t>(take, std::max<int64_t>(0, share - kept));
                 } else {  // an even share of the slots (or what the later layers will not need), by use count
                     std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return use_cur[a] > use_cur[b]; });
@@ -463,17 +628,22 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             // uncached expert of the next two layers, while the pool has room
             if (il + 1 < c.layers && p.ahead > 0 && n >= p.ahead) {
                 std::vector<int> cnt(E, 0);
+                const int nx_from = pf_read_from(m, p, il + 1, n, split < n);  // STBL_PF_PARTS l: the rows whose experts the next layer reads
                 const std::vector<float> *bvl_nx = p.vl_mask.empty() ? nullptr : m->recipe->pf_bias_vl(m, il + 1);
                 const std::vector<float> &nx_bh0 = m->L[il + 1].bias_h;
-                if (p.par > 1 && n >= 256) {
+                if (ht) {  // STBL_PF_PARTS H: the lists are in
+                    for (int j = nx_from; j < n; j++)
+                        for (int i = 0; i < K; i++) cnt[tops2[(size_t)j * K + i]]++;
+                } else if (p.par > 1 && n >= 256) {
                     std::vector<std::atomic<int>> ac(E);
-                    pf_par(p.par, n, [&](int j) {
+                    pf_par(p.par, n - nx_from, [&](int j) {
+                        j += nx_from;
                         const std::vector<float> &bh = (bvl_nx && p.vl_mask[j]) ? *bvl_nx : nx_bh0;
                         for (int e : top_k(p.scores2_h + (size_t)j * E, bh, E, K)) ac[e].fetch_add(1, std::memory_order_relaxed);
                     });
                     for (int e = 0; e < E; e++) cnt[e] = ac[e].load();
                 } else {
-                    for (int j = 0; j < n; j++) {
+                    for (int j = nx_from; j < n; j++) {
                         const std::vector<float> &bh = (bvl_nx && p.vl_mask[j]) ? *bvl_nx : nx_bh0;
                         for (int e : top_k(p.scores2_h + (size_t)j * E, bh, E, K)) cnt[e]++;
                     }
@@ -481,7 +651,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 std::vector<int> o(E);
                 std::iota(o.begin(), o.end(), 0);
                 std::stable_sort(o.begin(), o.end(), [&](int a, int b) { return cnt[a] > cnt[b]; });
-                if (p.all_n > 0 && n >= p.all_n) {
+                if (p.all_n > 0 && n >= p.all_n && !nx_from && !pf_read_from(m, p, il + 2, n, split < n)) {
                     for (int e : o)
                         if (!avail() || !queue_read(il + 1, e, true)) break;
                     for (int e = 0; e < E && il + 2 < c.layers; e++)
@@ -500,10 +670,17 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             run(ready);
             pf_mark(m, p, 7);
             run(later);
+            if (l1) {  // the experts read for the cache, not computed: in before the pass's reader stops (they stay cached, as computed ones)
+                const auto tw = std::chrono::steady_clock::now();
+                for (int e : need)
+                    if (by[e].empty() && wjob[e])
+                        while (wjob[e]->done.load() == 0) std::this_thread::yield();
+                if (p.timing) p.read_wait += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw).count();
+            }
             if (!rem.empty()) cl_pf_exp_recv(m, p, il);
             pf_mark(m, p, 7);
             // the experts' sum with the shared FFN's output, then the recipe's back half (the stream for the next layer)
-            for (int j0 = 0; j0 < n; j0 += S) {
+            for (int j0 = ofrom; j0 < n; j0 += S) {
                 const int sn = std::min(S, n - j0);
                 const float *wo = L.xop->at == WeightAt::kOnOutput ? wpair.data() + (size_t)j0 * K : nullptr;  // kOnOutput
                 const int *ids = pids.empty() ? nullptr : pids.data() + (size_t)j0 * K;
@@ -559,8 +736,21 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     }
     for (int s : pool_free) m->free_slots.push_back(s);
     if (p.timing) {
-        fprintf(stderr, "stbl: prefill reads %lu experts (%.1f GB), host waits for them %.2fs\n", (unsigned long)rd.reads,
-                rd.reads * (double)m->ec.slot_bytes / 1e9, p.read_wait);
+        // the reads that landed: those of an expert no position of its layer routes to (read ahead for nothing), and those of an
+        // expert an earlier pass of this prefill read too (read again)
+        std::vector<uint8_t> before((size_t)c.layers * E, 0);
+        for (uint64_t key : p.read_prev) before[(size_t)(key >> 32) * E + (uint32_t)key] = 1;
+        unsigned long unrouted = 0, again = 0;
+        for (const auto &j : issued) {
+            if (j->done.load() != 1) continue;
+            const size_t at = (size_t)j->layer * E + j->e;
+            unrouted += !routed[at], again += before[at];
+            p.read_prev.push_back((uint64_t)j->layer << 32 | (uint32_t)j->e);
+        }
+        const double gb = (double)m->ec.slot_bytes / 1e9;
+        fprintf(stderr, "stbl: prefill reads %lu experts (%.1f GB), host waits for them %.2fs; read ahead and routed to by no position %lu "
+                "(%.1f GB), read again after an earlier pass %lu (%.1f GB)\n", (unsigned long)rd.reads, rd.reads * gb, p.read_wait, unrouted,
+                unrouted * gb, again, again * gb);
         p.read_wait = 0;
     }
     if (p.retain)
@@ -604,6 +794,7 @@ int prefill(stbl_model *m, const int *tokens, int n, float *logits) {
     if (m->drafter) m->drafter->flush(m);  // the last forward's positions, if any
     pf_settle(m);
     pf_borrow(m, *p, std::min(p->cap, n));
+    p->read_prev.clear();  // (STBL_PF_TIMING's)
     int last = -1;
     try {
         for (int a = 0; a < n; a += p->cap) {
@@ -648,6 +839,7 @@ int prefill_vl(stbl_model *m, const int *tokens, int n, const uint16_t *img_embe
     if (m->drafter) m->drafter->flush(m);
     pf_settle(m);
     pf_borrow(m, *p, std::min(p->cap, n));
+    p->read_prev.clear();  // (STBL_PF_TIMING's)
     int last = -1;
     uint8_t *d_mask = nullptr;
     auto clear_vl = [&] {

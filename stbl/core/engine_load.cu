@@ -166,7 +166,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             return v && v[0] ? atoi(v) : d;
         };
         p.cap = std::max(1, std::min(env("STBL_PREFILL_MAX", 16384), ctx));
-        p.sub = std::max(8, std::min(env("STBL_PF_SUB", 256), p.cap));
+        p.sub = std::max(8, std::min(env("STBL_PF_SUB", pff_load_sub(256)), p.cap));  // (STBL_PF_FAST 7 or more: core/pf_fast.cu)
         p.pool_n = env("STBL_PF_POOL", 1024);
         p.lazy = env("STBL_PF_LAZY", 1);
         p.ahead = env("STBL_PF_AHEAD", 512);

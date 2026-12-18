@@ -61,7 +61,8 @@ void HyRecipe::pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) {
             return r;
         };
         rb.ctx = m, rb.direct = (s.eng_direct & 1) != 0, rb.align = m->dio_align;
-        f.eng_read = row_batch_read(rb, f.eng_done.get());
+        if (pff_part(kPfpEngram)) rb.threads = pff_engram_threads(rb.threads);  // STBL_PF_ENGRAM_THREADS
+        f.eng_read =pff_part(kPfpEngram) ? pff_row_batch_dedup(rb, f.eng_done.get()) : row_batch_read(rb, f.eng_done.get());  // STBL_PF_PARTS e
     }
     for (int j0 = 0; j0 < n; j0 += S) {
         const int sn = std::min(S, n - j0);
@@ -104,7 +105,7 @@ void HyRecipe::pf_input(stbl_model *m, PfState &p, int il, int j0, int sn, int n
 // reads it), attn_hc's post into the stream (res), ffn_hc (its post kept for pf_back) and the norm into p.xn.
 bool hy_pf_front_tc(stbl_model *m, PfState &p, int il, int j0, int sn);  // STBL_PF_FAST=4 (models/hy_v4_flash/prefill_tc.cu)
 void HyRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n) {
-    if (pff_tc() && hy_pf_front_tc(m, p, il, j0, sn)) return;  // STBL_PF_FAST=4 (models/hy_v4_flash/prefill_tc.cu)
+    if (pff_part(kPfpAttn) && hy_pf_front_tc(m, p, il, j0, sn)) return;  // STBL_PF_FAST=4 (models/hy_v4_flash/prefill_tc.cu)
     const Cfg &c = m->c;
     HyState &s = *hy_of(m);
     HyPf &f = s.pf;
@@ -217,7 +218,7 @@ void hy_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const Ex
     const Cfg &c = m->c;
     HyPf &f = hy_of(m)->pf;
     const int XW = c.xw, I = c.inter, GI = 2 * I;
-    if (pff_tc() && hy_expert_batch_tc(m, p, xs, b, limit, st)) return;  // STBL_PF_FAST=4: the tensor cores
+    if (pff_part(kPfpExperts) && hy_expert_batch_tc(m, p, xs, b, limit, st)) return;  // STBL_PF_FAST=4: the tensor cores
     const StblXbHy4 xa = {b.ne, b.q, b.slot, b.q0, b.cnt, p.xi_h, xs.mat_at[0], xs.mat_at[1], m->f12 ? m->f12->esc : nullptr, p.xq, p.xi, f.gu,
                           p.mid, f.dout, p.eo, p.yi, XW, I, limit, m->st, st};
     const int xr = stbl_pf_xbatch_hy4x(&xa);  // STBL_PF_XBATCH (stbl/hy4_xbatch.cu): 0 the current path, 1 done, 2 check

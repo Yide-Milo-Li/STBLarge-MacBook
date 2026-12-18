@@ -9,10 +9,194 @@
 // STBL_PF_FAST=3: as 2, but a matrix of BF16 values (BF16, wv12, F11) goes in as BF16 (not widened: a BF16 matrix is used where it
 // is, a wv12 / F11 one decoded to BF16 in the arena) and its inputs rounded to BF16, a BF16 GEMM with FP32 accumulation. The same
 // numbers as 2's where the inputs hold BF16 values; STBL_PF_FAST_XCHECK=1 gives, for each product, how many do not.
-// STBL_PF_FAST=4: as 3, and the parts a recipe moves onto the tensor cores when pff_tc() says so (DeepSeek-V4.1: the sparse
-// attention, ops/pf_tc.cu; Hy4: the routed experts): their inputs rounded to BF16, BF16 MMAs or GEMMs with FP32 accumulation.
-// A layer's converted weights live in an arena (STBL_PF_FAST_GIB, default 2) that is emptied at each layer; a linear that
-// does not fit, or a pass of fewer than 32 positions, takes the exact kernels.
+// STBL_PF_FAST=4: as 3, and the parts a recipe moves onto the tensor cores (pff_part: kPfpAttn the attention, DeepSeek-V4.1
+// ops/pf_tc.cu, Hy4 models/hy_v4_flash/prefill_tc.cu; kPfpExperts the routed experts): BF16 MMAs or GEMMs with FP32 accumulation.
+// STBL_PF_FAST=5 .. 10: each the one before and one part more: 5 DeepSeek-V4.1's mHC mixes' hc_fn product (F32 weights, as they are)
+// as a strict FP32 GEMM, 6 its indexer's q . k on BF16 MMAs, 7 its FP8 linears on block-scaled FP8 MMAs over the whole pass (n: the
+// weights' codes and scales as they are, the products of mode 1's added in another order; with STBL_PF_SUB not set, sub-chunks of
+// kPfSub7 positions), 8 the mixes' hc_fn product and sum of squares folded into the pass over the stream (f: FP32, another order;
+// ops/pf_hcfold.cu), 9 the attention as an online softmax (o), 10 every model's layer router as a GEMM (b: BF16, FP32 on an F32 router).
+// Every mode from 1 also takes the parts that change no output bit of the mode (p from 1, k and c with a, u, w, e, y, h, j, t, l, r, s, P, S, B,
+// R, Q, H: kPfEng, which STBL_PF_ENG=0 leaves out and STBL_PF_ENG=1 takes in mode 0 too); O only by its letter (STBL_PF_PARTS).
+// STBL_PF_PARTS=<letters> (with STBL_PF_FAST 3 or more): exactly these parts on top of mode 3's dense linears, whatever the mode;
+// STBL_PF_PLAIN=<letters>: the mode's (or STBL_PF_PARTS's) parts less these (to take one apart).
+// A layer's converted weights live in an arena (STBL_PF_FAST_GIB, default 2) that is emptied at each layer; a linear that does not
+// fit takes the exact kernels. Modes 1 .. 6: a pass of fewer than 32 positions (the last pass of a long prompt) takes the exact
+// kernels for its dense linears (said once); from 7 every length takes the mode. Prompts of fewer than STBL_PF_MIN positions, and
+// every decoded token, run the decode path in every mode.
+
+// pff_part's bits (STBL_PF_PARTS's letters, kPfLetters[i] the letter of bit i).
+enum : uint64_t {
+    kPfpAttn = 1u,      // a: the attention on the tensor cores
+    kPfpExperts = 2u,   // x: the routed experts on the tensor cores
+    kPfpMhc = 4u,       // m: the mHC mixes' hc_fn product as a strict FP32 GEMM
+    kPfpAhead = 8u,     // p: the next layer's router (what to read ahead, not in the output) as a GEMM
+    kPfpIndex = 16u,    // i: the indexer's q . k on BF16 MMAs (its roundings and choices as before)
+    kPfpKv16 = 32u,     // k: the attention reads BF16 copies of its rows, which hold BF16 values (with a; a's bits)
+    kPfpFp8n = 64u,     // n: the FP8 linears on block-scaled FP8 MMAs, without their BF16 copies (the products of mode 1's)
+    kPfpAttn32 = 128u,  // c: the attention of k with its scores kept on the chip (with a; k's bits; ops/pf_attn32.cu)
+    kPfpAttnOn = 256u,  // o: the attention as an online softmax over steps of 32 rows (with a; ops/pf_attn32.cu)
+    kPfpFold = 512u,    // f: the mHC mixes' hc_fn product and sum of squares in the pass over the stream (ops/pf_hcfold.cu; over m)
+    kPfpRouter = 1024u, // b: the layer's router as a GEMM (pff_router_gemm: BF16, or FP32 on an F32 router; its choices can change)
+    kPfpFuse = 2048u,   // u: fewer passes over the residual stream (pf_fuse.cu; every bit of the parts it sits on)
+    kPfpWin2 = 4096u,   // w: the exact attention's scores two queries a block (pf_scores3.cu; every bit of stbl_pf_sparse_attn)
+    kPfpEngram = 8192u, // e: each distinct Engram row of a pass read once (pff_row_batch_dedup; the same bytes)
+    kPfpEmbRows = 16384u,  // y: the pass's embedding rows read from the drive on several threads (pff_emb_rows; the same bytes)
+    kPfpOutCodes = 32768u, // h: with n, the attention output's inverse RoPE, FP8 quantization and wo_a's input codes in one pass (pff_h_begin)
+    kPfpEnc1 = 65536u,     // j: with n, one input encoding for two FP8 linears on the same input (wq_a and wkv, w1 and w3; pff_again)
+    kPfpFoldHb = 131072u,  // t: with f, the FFN side's fold writes hb too (pff_hc_fold_hb; pf_hbfold.cu)
+    kPfpLast = 262144u,    // l: the last layer's sub-chunks before the one holding the pass's last position take only what the state needs
+    kPfpXr = 524288u,      // r: with x, the routed experts' E2M1 weights through ldmatrix into the mixed MMA (kernels_pftcx2.cu; every bit of x's)
+    kPfpXs = 1048576u,     // s: with x, the routed experts' tiles by width, only the non-empty ones (kernels_pftcx2.cu; every bit of x's)
+    kPfpHbPiece = 2097152u,   // P: with STBL_PF_PIECE, a piece's stream from hb right before its mixes, not the sub-chunk's ahead of them (the same values)
+    kPfpOnStaged = 4194304u,  // S: with o, its rows staged once a block for both products (pf_attn32s.cu; every bit of o's)
+    kPfpAttnCodes = 8388608u, // O: with o, S and h, the attention's end writes wo_a's input codes (pf_attnout.cu; h's codes, the output not written)
+    kPfpStream16 = (uint64_t)1 << 24,  // B: with f, t and u, the FFN side's stream in BF16 only: its fold writes hb alone, its norm reads hb (pf_hbin.cu)
+    kPfpIn16 = (uint64_t)1 << 25,      // R: with f and u, a layer's input read from hb, not copied into FP32: the folds and the attention side's norm read BF16
+                                       // (pf_hbin.cu; the attention side's fold keeps a BF16 copy that the FFN side's reads)
+    kPfpEncQ = (uint64_t)1 << 26,      // Q: with n, wq_b's, wo_b's and the shared expert's w2's inputs quantized straight into their codes (stbl_pf_rq_codes)
+    kPfpHostTop = (uint64_t)1 << 27,   // H: each sub-chunk's routing top k on a host thread while the GPU runs on (core/prefill_pass.cu; the same lists)
+};
+constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPSOBRQH";
+// The parts that change no output bit of what they sit on (pff_eng): in every mode from 1 unless STBL_PF_ENG=0; STBL_PF_ENG=1 takes them
+// in mode 0 too.
+constexpr uint64_t kPfEng = kPfpFuse | kPfpWin2 | kPfpEngram | kPfpEmbRows | kPfpOutCodes | kPfpEnc1 | kPfpFoldHb | kPfpLast | kPfpXr | kPfpXs | kPfpHbPiece |
+                           kPfpOnStaged | kPfpStream16 | kPfpIn16 | kPfpEncQ | kPfpHostTop;
+constexpr int kPfModeMax = 10;
+constexpr int kPfSub7 = 2048;  // the sub-chunk of mode 7 and up when STBL_PF_SUB is not set (core/engine_load.cu)
+
+// A part letter string's bits (what: the variable's name, for the message).
+uint64_t pff_letters(const char *what, const char *e) {
+    uint64_t b = 0;
+    for (const char *c = e; *c; c++) {
+        const char *at = strchr(kPfLetters, *c);
+        if (!at)
+            throw std::runtime_error(std::string(what) + "=" + e + ": '" + *c + "' is not a part (a attention, x routed experts, m mHC mixes, "
+                                     "p read-ahead router, i indexer, k BF16 rows, n FP8 linears, c attention scores on the chip, o online "
+                                     "attention, f mHC mixes in the stream's pass, b the layer's router as a GEMM, u fewer passes over the stream, "
+                                     "w exact attention scores two queries a block, e each Engram row read once, y embedding rows read on threads, "
+                                     "h attention output codes straight to wo_a, j one input encoding for two linears, t the fold writes hb, l the "
+                                     "last layer's rows the output needs, r the routed experts' E2M1 through ldmatrix, s their tiles by width, P a piece's stream from "
+                                     "hb right before its mixes, S o's rows staged once a block, O the attention's end straight to wo_a's codes, B the FFN side's stream in BF16 only, "
+                                     "R a layer's input read from hb, Q inputs quantized straight into their codes, H the routing on a host thread)");
+        b |= (uint64_t)1 << (at - kPfLetters);
+    }
+    return b;
+}
+
+// STBL_PF_PARTS: its bits, -1 when not set; a letter that is not a part is refused, k without a too.
+int64_t pff_parts_env() {
+    const char *e = getenv("STBL_PF_PARTS");
+    if (!e || !e[0]) return -1;
+    const uint64_t b = pff_letters("STBL_PF_PARTS", e);
+    if ((b & (kPfpKv16 | kPfpAttn32 | kPfpAttnOn)) && !(b & kPfpAttn))
+        throw std::runtime_error(std::string("STBL_PF_PARTS=") + e + ": k, c and o change a's kernel");
+    return (int64_t)b;
+}
+// STBL_PF_PLAIN: the parts it takes away (0 when not set).
+uint64_t pff_plain_env() {
+    const char *e = getenv("STBL_PF_PLAIN");
+    return e && e[0] ? pff_letters("STBL_PF_PLAIN", e) : (uint64_t)0;
+}
+// The exact parts (kPfEng) a mode takes: STBL_PF_ENG not set, every mode from 1; 0 none; 1 every mode, 0 too. Another value is refused.
+uint64_t pff_eng(int mode) {
+    static const int env = [] {
+        const char *e = getenv("STBL_PF_ENG");
+        if (!e || !e[0]) return -1;
+        if (strcmp(e, "0") && strcmp(e, "1")) throw std::runtime_error(std::string("STBL_PF_ENG=") + e + ": 0 (the exact parts off) or 1 (on in mode 0 too)");
+        return atoi(e);
+    }();
+    return env == 0 || (env < 0 && mode == 0) ? (uint64_t)0 : kPfEng;
+}
+
+// STBL_PF_PARTS e: row_batch_read (core/row_table.cu) with each distinct row of a group read once: the first item to ask for a row reads it
+// as row_batch_read does, a later one copies its bytes from that item's stage once that row is in (the same bytes, so the same stream).
+// The owners are taken under 64 locks by row; an owner reads its row right after taking it and marks it in (ready, per item and row),
+// without waiting for anything in between, so no wait is circular. A line at exit: rows asked for, rows read.
+std::atomic<unsigned long long> g_pff_rows_asked{0}, g_pff_rows_read{0};
+std::future<void> pff_row_batch_dedup(const RowBatch &b, std::atomic<uint8_t> *done) {
+    static const bool line = [] {
+        atexit([] { fprintf(stderr, "stbl: STBL_PF_PARTS e: Engram rows %llu, read %llu (the rest copied)\n", g_pff_rows_asked.load(), g_pff_rows_read.load()); });
+        return true;
+    }();
+    (void)line;
+    return std::async(std::launch::async, [b, done] {
+        std::atomic<int> next{0};
+        std::atomic<bool> ok{true};
+        const int items = (int)b.tab.size() * b.n;
+        constexpr int kLocks = 64;
+        std::vector<std::unordered_map<int64_t, int>> own((size_t)kLocks * b.tab.size());  // (lock, group): row -> its first t * rows + r
+        std::vector<std::mutex> mu(kLocks);
+        std::unique_ptr<std::atomic<uint8_t>[]> ready(new std::atomic<uint8_t>[(size_t)items * b.rows]());  // 1 in, 2 its read failed
+        std::atomic<unsigned long long> asked{0}, nread{0};
+        auto work = [&] {
+            uint8_t *bounce = b.direct ? (uint8_t *)aligned_alloc(4096, 8192) : nullptr;  // as row_batch_read
+            for (int t; ok && (t = next++) < items;) {
+                const int g = t / b.n, j = t % b.n;
+                const RowTable &tb = *b.tab[g];
+                const size_t stride = (size_t)tb.bytes[0] + tb.bytes[1];
+                if (b.skip && b.skip[j]) {
+                    memset(b.stage + ((size_t)g * b.ncap + j) * b.rows * stride, 0, (size_t)b.rows * stride);
+                    done[t].store(1);
+                    continue;
+                }
+                const std::vector<int64_t> rows = b.rows_of(b.ctx, g, b.first + j);
+                bool good = true;
+                for (int r = 0; r < b.rows && good; r++) {
+                    uint8_t *dst = b.stage + (((size_t)g * b.ncap + j) * b.rows + r) * stride;
+                    const int k = (int)((uint64_t)rows[r] % kLocks);
+                    int src;
+                    {
+                        std::lock_guard<std::mutex> lk(mu[k]);
+                        src = own[(size_t)k * b.tab.size() + g].emplace(rows[r], t * b.rows + r).first->second;
+                    }
+                    asked++;
+                    if (src != t * b.rows + r) {  // another item's (or this item's earlier) copy of the row
+                        const int ts = src / b.rows, rs = src % b.rows;
+                        int v;
+                        while ((v = ready[src].load()) == 0) std::this_thread::yield();
+                        if (v == 2) {
+                            good = false;
+                            break;
+                        }
+                        memcpy(dst, b.stage + (((size_t)g * b.ncap + ts % b.n) * b.rows + rs) * stride, stride);
+                        continue;
+                    }
+                    nread++;
+                    if (!row_part_read(tb, 0, (uint64_t)rows[r], dst, bounce, b.align) ||
+                        (tb.bytes[1] && !row_part_read(tb, 1, (uint64_t)rows[r], dst + tb.bytes[0], bounce, b.align)))
+                        good = false;
+                    ready[src].store(good ? 1 : 2);
+                }
+                if (!good) ok = false;
+                done[t].store(good ? 1 : 2);
+            }
+            free(bounce);
+        };
+        std::vector<std::thread> pool;
+        for (int t = 0; t < b.threads; t++) pool.emplace_back(work);
+        for (auto &t : pool) t.join();
+        g_pff_rows_asked += asked.load(), g_pff_rows_read += nread.load();
+        if (!ok) throw std::runtime_error("row read failed");
+    });
+}
+
+// The layer-wise prefill's sub-chunk when STBL_PF_SUB is not set (the load, core/engine_load.cu): kPfSub7 when STBL_PF_FAST asks for
+// mode 7 or more (its own GEMMs see the whole sub-chunk; their bits do not depend on it), else dflt.
+int pff_load_sub(int dflt) {
+    const char *e = getenv("STBL_PF_FAST");
+    return e && e[0] && atoi(e) >= 7 && atoi(e) <= kPfModeMax ? kPfSub7 : dflt;
+}
+
+// A mode other than 0 .. kPfModeMax is refused (STBL_PF_FAST, stbl_prefill_fast, a split prefill's peer).
+void pff_valid(int mode) {
+    if (mode < 0 || mode > kPfModeMax)
+        throw std::runtime_error("STBL_PF_FAST=" + std::to_string(mode) + ": not a mode (0 exact, 1 the FP8 linears, 2 every dense linear, 3 as 2 "
+                                 "with the BF16 matrices as BF16 GEMMs, 4 as 3 with the attention and the experts on the tensor cores, "
+                                 "5 as 4 with the mHC mixes as an FP32 GEMM, 6 as 5 with the indexer on BF16 MMAs, 7 as 6 with the FP8 linears "
+                                 "on block-scaled FP8 MMAs over the whole pass, 8 as 7 with the mHC mixes in the stream's pass, 9 as 8 with the "
+                                 "attention as an online softmax, 10 as 9 with the layer's router as a GEMM)");
+}
 
 #ifdef STBL_HAVE_CUBLAS
 struct PfFast {
@@ -27,8 +211,14 @@ struct PfFast {
     unsigned long long *nz = nullptr;  // STBL_PF_FAST_XCHECK's count
     uint8_t *scr = nullptr;  // pff_scratch
     size_t scr_cap = 0;
+    void *keep[5] = {};  // pff_keep: 0, 1 pff_fp8n's input codes and scales; 2 .. 4 DeepSeek-V4.1's BF16 rows (ds_kv16)
+    size_t keep_cap[5] = {};
+    const float *enc_x = nullptr;  // j: the input whose codes keep 0 and 1 hold since pff_enc_mark (n positions, rows enc_ldx apart)
+    int enc_n = 0, enc_ldx = 0;
+    const float *again = nullptr;  // j: the next pff_fp8n's input, unchanged since it was encoded (pff_again)
 };
 PfFast g_pff;
+const float *const kEncMark = reinterpret_cast<const float *>(&g_pff);  // (j: pff_enc_mark's, never an input)
 
 // When no model is open (stbl_ledger_on_idle): the cuBLAS handle, the arena and the converted input freed, the mode kept (the next
 // pass's pff_layer makes them again). They belong to the process, not to a model: allocated around the ledger.
@@ -38,6 +228,8 @@ void pff_idle() {
     if (g_pff.x16) (cudaFree)(g_pff.x16);
     if (g_pff.nz) (cudaFree)(g_pff.nz);
     if (g_pff.scr) (cudaFree)(g_pff.scr);
+    for (void *k : g_pff.keep)
+        if (k) (cudaFree)(k);
     const int mode = g_pff.mode;
     g_pff = PfFast();
     g_pff.mode = mode;
@@ -82,22 +274,15 @@ __global__ void k_pff_x16(__nv_bfloat16 *d, const float *x, int ldx, int k, size
     }
 }
 
-// A mode other than 0, 1, 2, 3, 4 is refused (STBL_PF_FAST, stbl_prefill_fast, a split prefill's peer).
-void pff_valid(int mode) {
-    if (mode < 0 || mode > 4)
-        throw std::runtime_error("STBL_PF_FAST=" + std::to_string(mode) + ": not a mode (0 exact, 1 the FP8 linears, 2 every dense linear, 3 as 2 "
-                                 "with the BF16 matrices as BF16 GEMMs, 4 as 3 with the attention and the experts on the tensor cores)");
-}
-
 // mode: 0 the exact kernels, 1 / 2 as above; sets up cuBLAS and the arena the first time a fast mode is asked for. A fast mode
 // that cannot start stops with the reason (the mode stays as it was): it does not fall back to the exact kernels.
 void pff_set(int mode) {
     pff_valid(mode);
-    if (mode && !g_pff.h) {
+    if (mode && !g_pff.arena) {  // (a handle without the arena: STBL_PF_ROUTE_DIAG's in an exact pass)
         const char *g = getenv("STBL_PF_FAST_GIB");
         const size_t cap = (size_t)((g && g[0] ? atof(g) : 2.0) * (1 << 30));
-        cublasHandle_t h = nullptr;
-        if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("STBL_PF_FAST: cuBLAS did not start");
+        cublasHandle_t h = g_pff.h;
+        if (!h && cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("STBL_PF_FAST: cuBLAS did not start");
         if ((cudaMalloc)(&g_pff.arena, cap) != cudaSuccess) {  // (the process's, not a model's: not the ledger's; pff_idle frees it)
             cudaGetLastError();
             char why[160];
@@ -108,6 +293,8 @@ void pff_set(int mode) {
         stbl_ledger_on_idle(pff_idle);
         fprintf(stderr, "stbl: STBL_PF_FAST=%d: the prefill's dense linears through tensor-core GEMMs (not bit for bit the decode "
                 "path; arena %.1f GiB)\n", mode, g_pff.cap / (double)(1 << 30));
+        fprintf(stderr, "stbl: STBL_PF_FAST: prompts of fewer than STBL_PF_MIN positions and every decoded token run the decode path's exact "
+                "arithmetic in every mode\n");
     }
     g_pff.mode = mode;
 }
@@ -118,7 +305,7 @@ void pff_set(int mode) {
 double pff_load_reserve_gib() {
     const char *e = getenv("STBL_PF_FAST");
     const int mode = e && e[0] ? atoi(e) : 0;
-    if (mode < 1 || mode > 4) return 0;
+    if (mode < 1 || mode > kPfModeMax) return 0;
     const char *g = getenv("STBL_PF_FAST_GIB");
     return (g && g[0] ? atof(g) : 2.0) + 1.75;
 }
@@ -131,8 +318,34 @@ int pff_mode() {
     return g_pff.mode;
 }
 
-// STBL_PF_FAST=4: a recipe's parts beyond the dense linears take their tensor-core path.
-bool pff_tc() { return pff_mode() == 4; }
+// Whether a pass of n positions is too short for modes 1 .. 6's GEMMs: fewer than 32 positions (the last pass of a long prompt) take
+// the exact kernels for the dense linears and the mHC mixes, the other parts keep the mode (said once). From 7 every length takes it.
+bool pff_short(int n) {
+    if (n >= 32 || g_pff.mode >= 7) return false;
+    static bool said = false;
+    if (!said)
+        fprintf(stderr, "stbl: STBL_PF_FAST=%d: a pass of %d positions (fewer than 32): its dense linears and mHC mixes take the exact kernels, the "
+                "other parts keep the mode (said once)\n", g_pff.mode, n);
+    said = true;
+    return true;
+}
+
+// The parts beyond the dense linears: STBL_PF_PARTS's (mode 3 or more), else the mode's; less STBL_PF_PLAIN's.
+uint64_t pff_parts() {
+    const int mode = pff_mode();
+    static const int64_t env = pff_parts_env();
+    static const uint64_t plain = pff_plain_env();
+    if (env >= 0) {
+        if (mode < 3) throw std::runtime_error("STBL_PF_PARTS needs STBL_PF_FAST 3 or more (the dense linears it builds on, the room kept at the load)");
+        return ((uint64_t)env | pff_eng(mode)) & ~plain;
+    }
+    constexpr uint64_t l4 = kPfpAhead | kPfpAttn | kPfpKv16 | kPfpAttn32 | kPfpExperts, l7 = l4 | kPfpMhc | kPfpIndex | kPfpFp8n;
+    static const uint64_t level[kPfModeMax + 1] = {0, kPfpAhead, kPfpAhead, kPfpAhead, l4, l4 | kPfpMhc, l4 | kPfpMhc | kPfpIndex, l7, l7 | kPfpFold,
+                                                   l7 | kPfpFold | kPfpAttnOn, l7 | kPfpFold | kPfpAttnOn | kPfpRouter};
+    return (level[mode] | pff_eng(mode)) & ~plain;
+}
+bool pff_part(uint64_t bit) { return (pff_parts() & bit) != 0; }
+bool pff_fp8n(stbl_model *m, float *y, const void *w, const void *s, const float *x, int ldx, int rows, int k, int n, bool round_out, int group_rows);
 
 // A layer begins: its predecessor's converted weights go (once the kernels that read them have run). A fast mode whose handle and
 // arena pff_idle freed (every model closed since) gets them again here, at a pass's first layer.
@@ -191,7 +404,7 @@ void pff_gemm16(stbl_model *m, const void *w16, int rows, int k, float *y, const
 // y [n][rows] = w [rows][k] x [n][k] (x: FP8-quantized when the linear is FP8); true when it took it.
 bool pff_linear(stbl_model *m, const Linear &l, float *y, const float *x, int n, bool round_out) {
     const int mode = pff_mode();
-    if (!mode || n < 32) return false;
+    if (!mode || pff_short(n)) return false;
     const bool fp8 = l.type == DT_F8_E4M3;
     if (!fp8 && mode < 2) return false;
     if (fp8 && (l.rows % 32 || l.k % 32)) return false;
@@ -200,6 +413,7 @@ bool pff_linear(stbl_model *m, const Linear &l, float *y, const float *x, int n,
     const float one = 1.f, zero = 0.f;
     cublasSetStream(g_pff.h, st);
     cublasStatus_t rc;
+    if (fp8 && pff_part(kPfpFp8n) && pff_fp8n(m, y, l.w, l.s, x, l.k, l.rows, l.k, n, round_out, 0)) return true;  // STBL_PF_PARTS n
     if (fp8) {
         void *&w16 = g_pff.w[l.w];
         if (!w16) {
@@ -251,9 +465,10 @@ bool pff_linear(stbl_model *m, const Linear &l, float *y, const float *x, int n,
 // k inputs at x + g * k of each position's ldx; y [n][rows] at ldy. One GEMM a group. True when it took it.
 bool pff_grouped_fp8(stbl_model *m, float *y, const void *w, const void *s, const float *x, int ldx, int ldy, int rows, int k, int n,
                      bool round_out, int group_rows) {
-    if (!pff_mode() || n < 32 || group_rows <= 0 || rows % group_rows || rows % 32 || k % 32 || ldy != rows) return false;
+    if (!pff_mode() || pff_short(n) || group_rows <= 0 || rows % group_rows || rows % 32 || k % 32 || ldy != rows) return false;
     const int G = rows / group_rows;
     if (ldx != G * k) return false;
+    if (pff_part(kPfpFp8n) && pff_fp8n(m, y, w, s, x, ldx, rows, k, n, round_out, group_rows)) return true;  // STBL_PF_PARTS n
     const size_t wn = (size_t)rows * k, xn = (size_t)n * ldx;
     cudaStream_t st = m->st;
     void *&w16 = g_pff.w[w];
@@ -358,7 +573,7 @@ template <class Dec>
 bool pff_w16(stbl_model *m, const void *key, const void *w16, const void *dense, const void *rec, const uint16_t *esc, int rows, int k, float *y,
              const float *x, int ldx, int n, bool round_out, Dec &&dec) {
     const int mode = pff_mode();
-    if (mode < 2 || n < 32 || ldx < k || (dense && (rows % 4 || k % 512))) return false;
+    if (mode < 2 || pff_short(n) || ldx < k || (dense && (rows % 4 || k % 512))) return false;
     const size_t wn = (size_t)rows * k;
     cudaStream_t st = m->st;
     if (mode >= 3) {
@@ -413,7 +628,7 @@ bool pff_f11(stbl_model *m, const void *blk, int rows, int k, float *y, const fl
 // arena) and a BF16 GEMM with FP32 accumulation, rounded to BF16 when round_out -- as STBL_PF_FAST=1 takes the 32 x 32-block FP8
 // linears.
 bool pff_mx8(stbl_model *m, const void *w, const void *s, int rows, int k, float *y, const uint8_t *xq, const uint8_t *xsc, int n, bool round_out) {
-    if (pff_mode() < 1 || n < 32 || k % 32) return false;
+    if (pff_mode() < 1 || pff_short(n) || k % 32) return false;
     const size_t wn = (size_t)rows * k, xn = (size_t)n * k;
     cudaStream_t st = m->st;
     void *&w16 = g_pff.w[w];
@@ -526,13 +741,301 @@ void pff_check(stbl_model *m, const Linear &l, const float *y, const float *x, i
     }
     CK(cudaFree(t));
 }
+
+// y [n] rows ldy floats apart = w32 [rows][k] x [n][k] (rows ldx floats apart), all F32, in IEEE FP32 throughout
+// (CUBLAS_COMPUTE_32F_PEDANTIC: no TF32, no reduced-precision steps): the products of the exact kernels, added in another order.
+void pff_sgemm_strict(stbl_model *m, const float *w32, int rows, int k, float *y, int ldy, const float *x, int ldx, int n) {
+    const float one = 1.f, zero = 0.f;
+    cublasSetStream(g_pff.h, m->st);
+    const cublasStatus_t rc = cublasGemmEx(g_pff.h, CUBLAS_OP_T, CUBLAS_OP_N, rows, n, k, &one, w32, CUDA_R_32F, k, x, CUDA_R_32F, ldx, &zero, y,
+                                           CUDA_R_32F, ldy, CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT);
+    if (rc != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("STBL_PF_FAST: cuBLAS GEMM failed (status " + std::to_string((int)rc) + ")");
+    g_pff.fast++;
+}
+
+// kPfpMhc (STBL_PF_FAST=5, STBL_PF_PARTS m): stbl_pf_hc_mixes with its hc_fn product (fn [mix][hc * dim] F32, as loaded) as a strict
+// FP32 GEMM into part's first mix columns (rows 65 floats apart); the sum of squares and the mixes as before (stbl_pf_hc_mixes_part).
+// False (nothing queued): fewer than 32 positions, no handle.
+bool pff_hc_mixes(stbl_model *m, float *pre, float *post, float *comb, const float *x, const float *fn, const float *scale, const float *base,
+                  int hc, int dim, int iters, float norm_eps, float hc_eps, int n_pos, float *part) {
+    const int n = hc * dim, mix = (2 + hc) * hc;
+    if (pff_short(n_pos) || !g_pff.h || mix > 64) return false;
+    pff_sgemm_strict(m, fn, mix, n, part, 65, x, n, n_pos);
+    stbl_pf_hc_mixes_part(pre, post, comb, x, scale, base, hc, dim, iters, norm_eps, hc_eps, n_pos, part, m->st);
+    return true;
+}
+
+// kPfpFold (STBL_PF_FAST=8, STBL_PF_PARTS f): stbl_pf_hc_mixes with its hc_fn product and sum of squares in one pass over the stream
+// (ops/pf_hcfold.cu stbl_pf_hcf, into part's first 25 columns) -- x [n_pos][hc * dim] (res null), or, res not null, the stream
+// hc_post(x [n_pos][dim], res, hp, hcomb) written into out on the way (k_hc_post's bits) -- then the mixes as before
+// (stbl_pf_hc_mixes_only). False (nothing queued, out not written): fewer than 32 positions in modes 3 .. 6, no handle or scratch, a
+// shape it does not take.
+bool pff_hc_fold(stbl_model *m, float *pre, float *post, float *comb, float *out, const float *x, const float *res, const float *hp, const float *hcomb,
+                 const float *fn, const float *scale, const float *base, int hc, int dim, int iters, float norm_eps, float hc_eps, int n_pos, float *part) {
+    if (pff_short(n_pos) || !g_pff.h) return false;
+    float *partial = (float *)pff_scratch(m, stbl_pf_hcf_bytes(hc, dim, n_pos));
+    if (!partial || !stbl_pf_hcf(part, partial, out, x, res, hp, hcomb, fn, hc, dim, n_pos, m->st)) return false;
+    stbl_pf_hc_mixes_only(pre, post, comb, part, scale, base, hc, dim, iters, norm_eps, hc_eps, n_pos, m->st);
+    g_pff.fast++;
+    return true;
+}
+
+// Process-owned device buffer i (< 5) of at least bytes, as pff_scratch (pff_idle frees it), but its contents kept from call to call
+// while it does not grow (growing: once the stream's work before is done, the contents lost). nullptr: no handle or no device memory.
+void *pff_keep(stbl_model *m, int i, size_t bytes) {
+    if (!g_pff.h) return nullptr;
+    if (bytes > g_pff.keep_cap[i]) {
+        CK(cudaStreamSynchronize(m->st));
+        if (i < 2) g_pff.enc_x = nullptr;  // (j: the codes go)
+        if (g_pff.keep[i]) CK((cudaFree)(g_pff.keep[i]));
+        g_pff.keep[i] = nullptr, g_pff.keep_cap[i] = 0;
+        if ((cudaMalloc)(&g_pff.keep[i], bytes) != cudaSuccess) {
+            cudaGetLastError();
+            g_pff.keep[i] = nullptr;
+            return nullptr;
+        }
+        g_pff.keep_cap[i] = bytes;
+    }
+    return g_pff.keep[i];
+}
+
+// kPfpFp8n (STBL_PF_PARTS n): an FP8 linear (pff_linear's, or pff_grouped_fp8's with group_rows) on block-scaled FP8 MMAs
+// (models/deepseek_v41/kernels_pftcx.cu stbl_pf_fp8n: the weights' codes and scales as they are, the inputs' codes recovered
+// exactly), in pff_keep's buffers 0 and 1. False (nothing queued): fewer than 32 positions, a shape or a build it does not take.
+// j (pff_again): an input encoded since pff_enc_mark, unchanged since, takes the codes in keep 0 and 1 (mx8_gemm alone, the same bits).
+bool pff_fp8n(stbl_model *m, float *y, const void *w, const void *s, const float *x, int ldx, int rows, int k, int n, bool round_out, int group_rows) {
+    const bool mark = g_pff.enc_x == kEncMark;
+    const bool again = g_pff.again && g_pff.again == x && g_pff.enc_x == x && g_pff.enc_n == n && g_pff.enc_ldx == ldx;
+    g_pff.again = nullptr;
+    if (pff_short(n) || !g_pff.h || ldx % 32) {
+        g_pff.enc_x = nullptr;
+        return false;
+    }
+    uint8_t *xc = (uint8_t *)pff_keep(m, 0, (size_t)n * ldx), *xs = (uint8_t *)pff_keep(m, 1, (size_t)n * (ldx / 32));
+    if (!xc || !xs) {
+        g_pff.enc_x = nullptr;
+        return false;
+    }
+    if (again && g_pff.enc_x == x) {  // (pff_keep did not grow)
+        if (!stbl_pf_fp8n_codes(y, w, s, xc, xs, ldx, rows, k, n, round_out, group_rows, m->st)) return false;
+        static bool said = false;
+        if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS j: one input encoding for two FP8 linears (said once)\n");
+        said = true;
+    } else {
+        g_pff.enc_x = nullptr;
+        if (!stbl_pf_fp8n(y, w, s, x, ldx, rows, k, n, round_out, group_rows, xc, xs, m->st)) return false;
+        if (mark) g_pff.enc_x = x, g_pff.enc_n = n, g_pff.enc_ldx = ldx;
+    }
+    g_pff.fast++;
+    return true;
+}
+// j: the next pff_fp8n's encoding may be reused (by a pff_again before the one after it); pff_again(x): the next pff_fp8n's input is x as
+// that encoding read it.
+void pff_enc_mark() { g_pff.enc_x = kEncMark; }
+void pff_again(const float *x) { g_pff.again = x; }
+
+// h: the attention output o [n][heads * width] (rows heads * width floats apart; cs: the rows' (cos, sin) pairs) into wo_a's input codes
+// (keep 0 and 1, stbl_pf_rq_codes) when wo_a (w: rows, k, group_rows) would take the codes (stbl_pf_fp8n_ok) -- then pff_h_gemm runs it;
+// o is not written. False (nothing queued): the caller runs the inverse RoPE, the quantization and wo_a as before.
+bool pff_h_begin(stbl_model *m, const float *o, const float *cs, int n, int heads, int width, int rope, const void *w, int rows, int k, int group_rows) {
+    const int ldx = heads * width;
+    if (!pff_mode() || pff_short(n) || !g_pff.h || !pff_part(kPfpFp8n) || group_rows <= 0 || ldx % 32 || rows % group_rows || ldx != rows / group_rows * k)
+        return false;
+    uint8_t *xc = (uint8_t *)pff_keep(m, 0, (size_t)n * ldx), *xs = (uint8_t *)pff_keep(m, 1, (size_t)n * (ldx / 32));
+    if (!xc || !xs || !stbl_pf_fp8n_ok(w, xc, ldx, rows, k, n, group_rows)) return false;
+    g_pff.enc_x = nullptr;
+    if (!stbl_pf_rq_codes(o, cs, n, heads, width, rope, xc, xs, m->st)) return false;
+    static bool said = false;
+    if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS h: the attention output's codes straight to wo_a (said once)\n");
+    said = true;
+    return true;
+}
+void pff_h_gemm(stbl_model *m, float *y, const void *w, const void *s, int ldx, int rows, int k, int n, bool round_out, int group_rows) {
+    if (!stbl_pf_fp8n_codes(y, w, s, (const uint8_t *)g_pff.keep[0], (const uint8_t *)g_pff.keep[1], ldx, rows, k, n, round_out, group_rows, m->st))
+        throw std::runtime_error("STBL_PF_PARTS h: wo_a refused the codes it was checked for");
+    g_pff.fast++;
+}
+// O: pff_h_begin's checks for an output of n rows; true with the buffers its codes go into (*xc, *xs: keep 0 and 1), which pff_h_gemm then
+// reads. False: the caller writes the output and goes on as before.
+bool pff_h_keep(stbl_model *m, int n, int heads, int width, const void *w, int rows, int k, int group_rows, uint8_t **xc, uint8_t **xs) {
+    const int ldx = heads * width;
+    if (!pff_mode() || pff_short(n) || !g_pff.h || !pff_part(kPfpFp8n) || !pff_part(kPfpOutCodes) || group_rows <= 0 || ldx % 32 || rows % group_rows ||
+        ldx != rows / group_rows * k)
+        return false;
+    *xc = (uint8_t *)pff_keep(m, 0, (size_t)n * ldx), *xs = (uint8_t *)pff_keep(m, 1, (size_t)n * (ldx / 32));
+    if (!*xc || !*xs || !stbl_pf_fp8n_ok(w, *xc, ldx, rows, k, n, group_rows)) return false;
+    g_pff.enc_x = nullptr;
+    return true;
+}
+
+// R: pff_hc_fold (the attention side's) on x16 [n_pos][hc * dim] BF16 (pf_hbin.cu stbl_pf_hcf16), copy (not null) getting x16's rows. B / R:
+// pff_hc_fold_hb with the residual from res16 (BF16) or res (FP32) and out written only when not null (stbl_pf_hbf16). False (nothing
+// queued): fewer than 32 positions in modes 3 .. 6, no handle or scratch, a shape they do not take.
+bool pff_hc_fold16(stbl_model *m, float *pre, float *post, float *comb, void *copy, const void *x16, const float *fn, const float *scale, const float *base,
+                   int hc, int dim, int iters, float norm_eps, float hc_eps, int n_pos, float *part) {
+    if (pff_short(n_pos) || !g_pff.h) return false;
+    float *partial = (float *)pff_scratch(m, stbl_pf_hcf_bytes(hc, dim, n_pos));
+    if (!partial || !stbl_pf_hcf16(part, partial, copy, x16, fn, hc, dim, n_pos, m->st)) return false;
+    stbl_pf_hc_mixes_only(pre, post, comb, part, scale, base, hc, dim, iters, norm_eps, hc_eps, n_pos, m->st);
+    g_pff.fast++;
+    return true;
+}
+bool pff_hc_fold_hb16(stbl_model *m, float *pre, float *post, float *comb, float *out, void *hb, const float *x, const void *res16, const float *res,
+                      const float *hp, const float *hcomb, const float *fn, const float *scale, const float *base, int hc, int dim, int iters, float norm_eps,
+                      float hc_eps, int n_pos, float *part) {
+    if (pff_short(n_pos) || !g_pff.h) return false;
+    float *partial = (float *)pff_scratch(m, stbl_pf_hcf_bytes(hc, dim, n_pos));
+    if (!partial || !stbl_pf_hbf16(part, partial, out, hb, x, res16, res, hp, hcomb, fn, hc, dim, n_pos, m->st)) return false;
+    stbl_pf_hc_mixes_only(pre, post, comb, part, scale, base, hc, dim, iters, norm_eps, hc_eps, n_pos, m->st);
+    g_pff.fast++;
+    return true;
+}
+
+// Q: pf_linear's FP8 path (stbl_act_quant_fp8_to into p.xqs, then pff_fp8n's mx8_enc of those values and mx8_gemm) with the quantization and
+// the encoding in one pass: stbl_pf_rq_codes with no rope (mx8_rq_enc: k_act_quant_fp8's expressions, then mx8_enc's) straight into keep 0
+// and 1, then mx8_gemm on them; p.xqs is not written, so only for a linear whose quantized input nothing else reads. False (nothing
+// queued): the caller runs pf_linear.
+bool pff_encq(stbl_model *m, const Linear &l, float *y, const float *x, int n, bool round_out) {
+    if (l.type != DT_F8_E4M3 || !pff_mode() || pff_short(n) || !g_pff.h || !pff_part(kPfpFp8n) || !pff_part(kPfpEncQ) || l.k % 32) return false;
+    uint8_t *xc = (uint8_t *)pff_keep(m, 0, (size_t)n * l.k), *xs = (uint8_t *)pff_keep(m, 1, (size_t)n * (l.k / 32));
+    if (!xc || !xs || !stbl_pf_fp8n_ok(l.w, xc, l.k, l.rows, l.k, n, 0)) return false;
+    g_pff.enc_x = nullptr;  // (j: the codes go)
+    if (!stbl_pf_rq_codes(x, nullptr, n, 1, l.k, 0, xc, xs, m->st)) return false;
+    if (!stbl_pf_fp8n_codes(y, l.w, l.s, xc, xs, l.k, l.rows, l.k, n, round_out, 0, m->st))
+        throw std::runtime_error("STBL_PF_PARTS Q: the FP8 linear refused the codes it was checked for");
+    static bool said = false;
+    if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS Q: FP8 linears' inputs quantized straight into their codes (said once)\n");
+    said = true;
+    g_pff.fast++;
+    return true;
+}
+
+// t: pff_hc_fold with res (the FFN side), hb [n_pos][hc * dim] = bf16(out) written too (stbl_pf_hcf_hb). False (nothing queued): as pff_hc_fold.
+bool pff_hc_fold_hb(stbl_model *m, float *pre, float *post, float *comb, float *out, void *hb, const float *x, const float *res, const float *hp,
+                    const float *hcomb, const float *fn, const float *scale, const float *base, int hc, int dim, int iters, float norm_eps, float hc_eps,
+                    int n_pos, float *part) {
+    if (pff_short(n_pos) || !g_pff.h) return false;
+    float *partial = (float *)pff_scratch(m, stbl_pf_hcf_bytes(hc, dim, n_pos));
+    if (!partial || !stbl_pf_hcf_hb(part, partial, out, hb, x, res, hp, hcomb, fn, hc, dim, n_pos, m->st)) return false;
+    stbl_pf_hc_mixes_only(pre, post, comb, part, scale, base, hc, dim, iters, norm_eps, hc_eps, n_pos, m->st);
+    static bool said = false;
+    if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS t: the FFN side's fold writes hb (said once)\n");
+    said = true;
+    g_pff.fast++;
+    return true;
+}
+
+// y [n][E] = layer l's router (gate16 BF16 as it is, or gate_w F32 as it is) times x [n][dim] (BF16 values), not rounded: a BF16
+// GEMM, or an FP32 GEMM on an F32 router. False (nothing queued): fewer than 32 positions, or no cuBLAS handle.
+bool pff_router_gemm(stbl_model *m, const Layer &l, float *y, const float *x, int E, int dim, int n) {
+    if (n < 32 || !g_pff.h) return false;
+    if (l.gate16) pff_gemm16(m, l.gate16, E, dim, y, x, dim, n, false);
+    else pff_gemm32(m, l.gate_w, E, dim, y, x, dim, n, false);
+    return true;
+}
+
+// STBL_PF_ROUTE_DIAG=1 (only reports: the routing used is the exact router's): each sub-chunk's router also as an FP32 GEMM on its
+// weights widened to F32 (exact) and, for a BF16 router, as a BF16 GEMM (pff_router_gemm's), both through the model's score function;
+// per layer and pass a line: the exact scores' margin between the K-th and the (K+1)-th of score + bias (its 0.1, 1 and 50th
+// percentiles and minimum), and per GEMM the largest |score difference|, the rows whose margin is at most twice their largest
+// difference (where a flip can happen), the rows whose expert set differs, those whose set is the same but its rank order is not,
+// and the largest routing weight difference over the rows of the same set.
+bool pff_route_diag_on() {
+    static const bool on = [] { const char *e = getenv("STBL_PF_ROUTE_DIAG"); return e && e[0] && strcmp(e, "0"); }();
+    return on;
+}
+struct PffRouteDiag {
+    int il = -1, p0 = 0;
+    std::vector<float> margin;
+    struct Way {
+        bool on = false;
+        double dmax = 0, wmax = 0;
+        long close = 0, sets = 0, orders = 0;
+    } way[2];
+};
+PffRouteDiag g_prd;
+
+void pff_route_diag_flush() {
+    PffRouteDiag &d = g_prd;
+    if (d.il < 0) return;
+    std::vector<float> s = d.margin;
+    std::sort(s.begin(), s.end());
+    auto at = [&](double q) { return s.empty() ? 0.0 : (double)s[(size_t)(q * (s.size() - 1))]; };
+    fprintf(stderr, "stbl: STBL_PF_ROUTE_DIAG: layer %d, pass at %d, %zu rows: margin p0.1 %.4g p1 %.4g p50 %.4g min %.4g", d.il, d.p0, s.size(),
+            at(0.001), at(0.01), at(0.5), at(0.0));
+    const char *nm[2] = {"fp32 GEMM", "bf16 GEMM"};
+    for (int w = 0; w < 2; w++) {
+        const PffRouteDiag::Way &v = d.way[w];
+        if (!v.on) fprintf(stderr, "; %s: none (an F32 router)", nm[w]);
+        else fprintf(stderr, "; %s: max|ds| %.4g, margin <= 2|ds| %ld, set flips %ld, order flips %ld, max|dw| %.4g", nm[w], v.dmax, v.close, v.sets, v.orders,
+                     v.wmax);
+    }
+    fprintf(stderr, "\n");
+    d = PffRouteDiag();
+}
+
+// x: the routers' input [n][dim]; exact: the exact router's scores [n][E] (route_scores done), as the pass uses them.
+void pff_route_diag(stbl_model *m, const Layer &l, int il, const float *x, const float *exact, int n) {
+    const Cfg &c = m->c;
+    const int E = c.experts, K = c.topk, dim = c.dim;
+    if (g_prd.il != il) pff_route_diag_flush(), g_prd.il = il, g_prd.p0 = m->pos;
+    if (!g_pff.h) {  // (an exact pass: cuBLAS for the diagnostic only, as pff_check)
+        if (cublasCreate(&g_pff.h) != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("STBL_PF_ROUTE_DIAG: cuBLAS did not start");
+        stbl_ledger_on_idle(pff_idle);
+    }
+    const size_t wn = l.gate16 ? (size_t)E * dim : 0, yn = (size_t)n * E;
+    float *buf = (float *)pff_scratch(m, (wn + 2 * yn) * 4);
+    if (!buf) throw std::runtime_error("STBL_PF_ROUTE_DIAG: no device memory for its scratch");
+    const float *w32 = l.gate16 ? buf : l.gate_w;
+    float *y[2] = {buf + wn, buf + wn + yn};
+    if (l.gate16) k_pff_bf16_f32<<<(unsigned)((wn + 255) / 256), 256, 0, m->st>>>(buf, (const __nv_bfloat16 *)l.gate16, wn);
+    pff_sgemm_strict(m, w32, E, dim, y[0], E, x, dim, n);
+    if (l.gate16) pff_gemm16(m, l.gate16, E, dim, y[1], x, dim, n, false);
+    const int ways = l.gate16 ? 2 : 1;
+    std::vector<float> h[3];
+    for (int w = 0; w < ways; w++) route_scores(c.router, y[w], (int)yn, m->st);
+    h[0].resize(yn);
+    CK(cudaMemcpyAsync(h[0].data(), exact, yn * 4, cudaMemcpyDeviceToHost, m->st));
+    for (int w = 0; w < ways; w++) {
+        h[w + 1].resize(yn);
+        CK(cudaMemcpyAsync(h[w + 1].data(), y[w], yn * 4, cudaMemcpyDeviceToHost, m->st));
+    }
+    CK(cudaStreamSynchronize(m->st));
+    const std::vector<float> &bias = l.bias_h;
+    for (int j = 0; j < n; j++) {
+        const float *se = h[0].data() + (size_t)j * E;
+        const std::vector<int> oe = route_topk(c.router, se, bias, E, K), k1 = top_k(se, bias, E, K + 1);
+        const float margin = (se[k1[K - 1]] + bias[k1[K - 1]]) - (se[k1[K]] + bias[k1[K]]);
+        g_prd.margin.push_back(margin);
+        const float sume = route_sum(c.router, se, oe.data(), K);
+        std::vector<int> se_set(oe);
+        std::sort(se_set.begin(), se_set.end());
+        for (int w = 0; w < ways; w++) {
+            PffRouteDiag::Way &v = g_prd.way[w];
+            v.on = true;
+            const float *sa = h[w + 1].data() + (size_t)j * E;
+            double d = 0;
+            for (int e = 0; e < E; e++) d = std::max(d, (double)fabsf(sa[e] - se[e]));
+            v.dmax = std::max(v.dmax, d);
+            if (margin <= 2 * d) v.close++;
+            const std::vector<int> oa = route_topk(c.router, sa, bias, E, K);
+            std::vector<int> sa_set(oa);
+            std::sort(sa_set.begin(), sa_set.end());
+            if (sa_set != se_set) {
+                v.sets++;
+                continue;
+            }
+            if (oa != oe) v.orders++;
+            const float suma = route_sum(c.router, sa, oa.data(), K);
+            for (int i = 0; i < K; i++) {
+                const int e = oe[i];
+                v.wmax = std::max(v.wmax, (double)fabsf(route_weight(c.router, sa[e], suma) - route_weight(c.router, se[e], sume)));
+            }
+        }
+    }
+}
 #else  // built without the headers: the mode is refused, everything else runs as before
 double pff_load_reserve_gib() { return 0; }  // (a fast mode fails the prefill here)
-void pff_valid(int mode) {
-    if (mode < 0 || mode > 4)
-        throw std::runtime_error("STBL_PF_FAST=" + std::to_string(mode) + ": not a mode (0 exact, 1 the FP8 linears, 2 every dense linear, 3 as 2 "
-                                 "with the BF16 matrices as BF16 GEMMs, 4 as 3 with the attention and the experts on the tensor cores)");
-}
 void pff_set(int mode) {
     pff_valid(mode);
     if (mode > 0) throw std::runtime_error("STBL_PF_FAST: " "this build has no fast prefill: cublas_v2.h was not found when it was compiled");
@@ -543,7 +1046,12 @@ int pff_mode() {
     if (env > 0) throw std::runtime_error("STBL_PF_FAST: " "this build has no fast prefill: cublas_v2.h was not found when it was compiled");
     return 0;
 }
-bool pff_tc() { return pff_mode() == 4; }  // (never: pff_mode refuses a fast mode here)
+uint64_t pff_parts() {  // (only the exact parts with STBL_PF_ENG=1: pff_mode refuses a fast mode here, and STBL_PF_PARTS needs one)
+    if (pff_parts_env() >= 0) throw std::runtime_error("STBL_PF_PARTS: " "this build has no fast prefill: cublas_v2.h was not found when it was compiled");
+    pff_mode();
+    return pff_eng(0) & ~pff_plain_env();
+}
+bool pff_part(uint64_t bit) { return (pff_parts() & bit) != 0; }
 void pff_layer(stbl_model *) { pff_mode(); }  // (each layer of a pass comes here: a fast mode asked of this build fails the prefill, it is not ignored)
 void *pff_take(size_t) { return nullptr; }
 bool pff_linear(stbl_model *, const Linear &, float *, const float *, int, bool) { return false; }
@@ -563,4 +1071,96 @@ bool pff_tc_items(stbl_model *, int, const uint8_t *const *, uint64_t, const int
 }
 void *pff_scratch(stbl_model *, size_t) { return nullptr; }
 void pff_check(stbl_model *, const Linear &, const float *, const float *, int, bool) {}
+bool pff_hc_mixes(stbl_model *, float *, float *, float *, const float *, const float *, const float *, const float *, int, int, int, float, float, int,
+                  float *) {
+    return false;
+}
+bool pff_hc_fold(stbl_model *, float *, float *, float *, float *, const float *, const float *, const float *, const float *, const float *, const float *,
+                 const float *, int, int, int, float, float, int, float *) {
+    return false;
+}
+bool pff_router_gemm(stbl_model *, const Layer &, float *, const float *, int, int, int) { return false; }
+void *pff_keep(stbl_model *, int, size_t) { return nullptr; }
+bool pff_fp8n(stbl_model *, float *, const void *, const void *, const float *, int, int, int, int, bool, int) { return false; }
+void pff_enc_mark() {}
+void pff_again(const float *) {}
+bool pff_h_begin(stbl_model *, const float *, const float *, int, int, int, int, const void *, int, int, int) { return false; }
+void pff_h_gemm(stbl_model *, float *, const void *, const void *, int, int, int, int, bool, int) {}
+bool pff_h_keep(stbl_model *, int, int, int, const void *, int, int, int, uint8_t **, uint8_t **) { return false; }
+bool pff_encq(stbl_model *, const Linear &, float *, const float *, int, bool) { return false; }
+bool pff_hc_fold16(stbl_model *, float *, float *, float *, void *, const void *, const float *, const float *, const float *, int, int, int, float, float,
+                   int, float *) {
+    return false;
+}
+bool pff_hc_fold_hb16(stbl_model *, float *, float *, float *, float *, void *, const float *, const void *, const float *, const float *, const float *,
+                      const float *, const float *, const float *, int, int, int, float, float, int, float *) {
+    return false;
+}
+bool pff_hc_fold_hb(stbl_model *, float *, float *, float *, float *, void *, const float *, const float *, const float *, const float *, const float *,
+                    const float *, const float *, int, int, int, float, float, int, float *) {
+    return false;
+}
+bool pff_route_diag_on() {
+    static const bool on = [] { const char *e = getenv("STBL_PF_ROUTE_DIAG"); return e && e[0] && strcmp(e, "0"); }();
+    if (on) throw std::runtime_error("STBL_PF_ROUTE_DIAG: " "this build has no cuBLAS: cublas_v2.h was not found when it was compiled");
+    return false;
+}
+void pff_route_diag(stbl_model *, const Layer &, int, const float *, const float *, int) {}
+void pff_route_diag_flush() {}
 #endif
+
+// STBL_PF_PARTS y: rows tokens[0 .. n) of the embedding table on the drive into dst (row j at j times the row's bytes), each by row_read
+// as the plain loop reads it, on up to 16 threads (a new process reads them from the drive: the load drops the shards' page cache, and one
+// read after another took about 0.9 s of a 15,834-position prompt). False: a read failed.
+bool pff_emb_rows(stbl_model *m, const int *tokens, int n, uint8_t *dst) {
+    const size_t row = (size_t)m->emb.bytes[0] + m->emb.bytes[1];
+    std::atomic<int> next{0};
+    std::atomic<bool> ok{true};
+    auto work = [&] {
+        for (int j; ok && (j = next++) < n;)
+            if (!row_read(m->emb, (uint64_t)tokens[j], dst + (size_t)j * row)) ok = false;
+    };
+    std::vector<std::thread> pool;
+    const int th = std::min(16, (n + 15) / 16);
+    for (int t = 0; t < th; t++) pool.emplace_back(work);
+    for (auto &t : pool) t.join();
+    static bool said = false;
+    if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS y: %d embedding rows on %d threads (said once)\n", n, th);
+    said = true;
+    return ok;
+}
+
+// STBL_PF_PIECE=<rows> (modes from 1; not set: kPfPiece8 with f, from mode 8; else 0): the rows a piece of a sub-chunk's row-by-row steps takes
+// (models/deepseek_v41/prefill_dense.cu pf_front), when fewer than the sub-chunk's sn; 0 otherwise (the steps over the whole sub-chunk).
+// With f pieces change no bit (its fold sums each row alone); without it m's strict FP32 GEMM would see the piece's rows.
+constexpr int kPfPiece8 = 256;
+int pff_piece(int sn) {
+    static const int env = [] { const char *e = getenv("STBL_PF_PIECE"); return e && e[0] ? std::max(0, atoi(e)) : -1; }();
+    const int rows = env >= 0 ? env : pff_part(kPfpFold) ? kPfPiece8 : 0;
+    if (!(rows > 0 && rows < sn && pff_mode() > 0)) return 0;
+    static bool said = false;
+    if (!said) fprintf(stderr, "stbl: STBL_PF_PIECE=%d: a sub-chunk's row-by-row steps in pieces (a sub-chunk of %d, said once)\n", rows, sn);
+    said = true;
+    return rows;
+}
+
+// STBL_PF_A32S=1 (modes from 1): the attention of c and o through stbl_pf_attn32s (pf_attn32s.cu: the rows staged once a block for both
+// products) instead of stbl_pf_attn32.
+bool pff_a32s() {
+    static const bool on = [] { const char *e = getenv("STBL_PF_A32S"); return e && e[0] && strcmp(e, "0"); }();
+    return on;
+}
+
+// With e, the threads that read a pass's Engram rows: STBL_PF_ENGRAM_THREADS=<n> (1 .. 512), else kPfEngramThreads (another value: dflt,
+// RowBatch's 64). The same bytes either way. kPfEngramThreads: on a DGX Spark (GB10, its internal NVMe drive) a cold 15,834-position prompt of
+// DeepSeek-V4.1 read its 565,051 distinct rows as fast on 128 threads as on 256 (prefill 25.56 / 25.58 s, 64 threads 27.22 s): the row reads
+// queue on the threads, and a thread that waits for the drive takes no compute.
+constexpr int kPfEngramThreads = 128;
+int pff_engram_threads(int dflt) {
+    static const int n = [] { const char *e = getenv("STBL_PF_ENGRAM_THREADS"); return e && e[0] ? atoi(e) : kPfEngramThreads; }();
+    if (n < 1 || n > 512) return dflt;
+    static bool said = false;
+    if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS e: a pass's Engram rows read on %d threads%s (said once)\n", n, getenv("STBL_PF_ENGRAM_THREADS") ? " (STBL_PF_ENGRAM_THREADS)" : "");
+    said = true;
+    return n;
+}

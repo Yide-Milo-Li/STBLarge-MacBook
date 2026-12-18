@@ -339,7 +339,8 @@ void stbl_draft_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses) {
 
 // Fast prefill (core/pf_fast.cu): the layer-wise prefill's dense linears. mode 0: the exact kernels (bit for bit the decode
 // path); 1: the FP8 linears through tensor-core GEMMs; 2: every dense linear; 3: as 2, BF16 matrices as BF16 GEMMs (core/pf_fast.cu);
-// 4: as 3, with the recipe's attention and experts on the tensor cores where it has them; < 0: no change. Returns the mode now in use, or
+// 4: as 3, with the recipe's attention and experts on the tensor cores where it has them; 5 .. 10: as the one before with one part
+// more (core/pf_fast.cu); STBL_PF_PARTS picks the parts instead; < 0: no change. Returns the mode now in use, or
 // -1 (stbl_error says why: another value, no cuBLAS, no memory for the arena). STBL_PF_FAST at the first prefill sets it when
 // this was not called. Between prefills only.
 int stbl_prefill_fast(stbl_model *m, int mode) {
