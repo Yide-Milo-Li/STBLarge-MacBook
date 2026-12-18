@@ -17,7 +17,7 @@
 // kPfSub7 positions), 8 the mixes' hc_fn product and sum of squares folded into the pass over the stream (f: FP32, another order;
 // ops/pf_hcfold.cu), 9 the attention as an online softmax (o), 10 every model's layer router as a GEMM (b: BF16, FP32 on an F32 router).
 // Every mode from 1 also takes the parts that change no output bit of the mode (p from 1, k and c with a, u, w, e, y, h, j, t, l, r, s, P, S, B,
-// R, Q, H: kPfEng, which STBL_PF_ENG=0 leaves out and STBL_PF_ENG=1 takes in mode 0 too); O only by its letter (STBL_PF_PARTS).
+// R, Q, H: kPfEng, which STBL_PF_ENG=0 leaves out and STBL_PF_ENG=1 takes in mode 0 too); O and W only by their letters (STBL_PF_PARTS).
 // STBL_PF_PARTS=<letters> (with STBL_PF_FAST 3 or more): exactly these parts on top of mode 3's dense linears, whatever the mode;
 // STBL_PF_PLAIN=<letters>: the mode's (or STBL_PF_PARTS's) parts less these (to take one apart).
 // A layer's converted weights live in an arena (STBL_PF_FAST_GIB, default 2) that is emptied at each layer; a linear that does not
@@ -56,8 +56,9 @@ enum : uint64_t {
                                        // (pf_hbin.cu; the attention side's fold keeps a BF16 copy that the FFN side's reads)
     kPfpEncQ = (uint64_t)1 << 26,      // Q: with n, wq_b's, wo_b's and the shared expert's w2's inputs quantized straight into their codes (stbl_pf_rq_codes)
     kPfpHostTop = (uint64_t)1 << 27,   // H: each sub-chunk's routing top k on a host thread while the GPU runs on (core/prefill_pass.cu; the same lists)
+    kPfpMx8w = (uint64_t)1 << 28,      // W: with n, the FP8 linears through kernels_pfmx8w.cu where it takes the shape (every bit of n's; by its letter only)
 };
-constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPSOBRQH";
+constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPSOBRQHW";
 // The parts that change no output bit of what they sit on (pff_eng): in every mode from 1 unless STBL_PF_ENG=0; STBL_PF_ENG=1 takes them
 // in mode 0 too.
 constexpr uint64_t kPfEng = kPfpFuse | kPfpWin2 | kPfpEngram | kPfpEmbRows | kPfpOutCodes | kPfpEnc1 | kPfpFoldHb | kPfpLast | kPfpXr | kPfpXs | kPfpHbPiece |
@@ -78,7 +79,8 @@ uint64_t pff_letters(const char *what, const char *e) {
                                      "h attention output codes straight to wo_a, j one input encoding for two linears, t the fold writes hb, l the "
                                      "last layer's rows the output needs, r the routed experts' E2M1 through ldmatrix, s their tiles by width, P a piece's stream from "
                                      "hb right before its mixes, S o's rows staged once a block, O the attention's end straight to wo_a's codes, B the FFN side's stream in BF16 only, "
-                                     "R a layer's input read from hb, Q inputs quantized straight into their codes, H the routing on a host thread)");
+                                     "R a layer's input read from hb, Q inputs quantized straight into their codes, H the routing on a host thread, "
+                                     "W the FP8 linears through kernels_pfmx8w.cu)");
         b |= (uint64_t)1 << (at - kPfLetters);
     }
     return b;
@@ -803,6 +805,12 @@ void *pff_keep(stbl_model *m, int i, size_t bytes) {
 // (models/deepseek_v41/kernels_pftcx.cu stbl_pf_fp8n: the weights' codes and scales as they are, the inputs' codes recovered
 // exactly), in pff_keep's buffers 0 and 1. False (nothing queued): fewer than 32 positions, a shape or a build it does not take.
 // j (pff_again): an input encoded since pff_enc_mark, unchanged since, takes the codes in keep 0 and 1 (mx8_gemm alone, the same bits).
+// W (STBL_PF_PARTS W): the GEMM through kernels_pfmx8w.cu where it takes the shape (stbl_pf_mx8w / stbl_pf_mx8w_codes: every bit the same).
+int pff_fp8n_codes(stbl_model *m, float *y, const void *w, const void *s, const uint8_t *xc, const uint8_t *xs, int ldx, int rows, int k, int n, bool round_out,
+                   int group_rows) {
+    if (pff_part(kPfpMx8w) && stbl_pf_mx8w_codes(y, w, s, xc, xs, ldx, rows, k, n, round_out, group_rows, m->st)) return 1;
+    return stbl_pf_fp8n_codes(y, w, s, xc, xs, ldx, rows, k, n, round_out, group_rows, m->st);
+}
 bool pff_fp8n(stbl_model *m, float *y, const void *w, const void *s, const float *x, int ldx, int rows, int k, int n, bool round_out, int group_rows) {
     const bool mark = g_pff.enc_x == kEncMark;
     const bool again = g_pff.again && g_pff.again == x && g_pff.enc_x == x && g_pff.enc_n == n && g_pff.enc_ldx == ldx;
@@ -817,13 +825,15 @@ bool pff_fp8n(stbl_model *m, float *y, const void *w, const void *s, const float
         return false;
     }
     if (again && g_pff.enc_x == x) {  // (pff_keep did not grow)
-        if (!stbl_pf_fp8n_codes(y, w, s, xc, xs, ldx, rows, k, n, round_out, group_rows, m->st)) return false;
+        if (!pff_fp8n_codes(m, y, w, s, xc, xs, ldx, rows, k, n, round_out, group_rows)) return false;
         static bool said = false;
         if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS j: one input encoding for two FP8 linears (said once)\n");
         said = true;
     } else {
         g_pff.enc_x = nullptr;
-        if (!stbl_pf_fp8n(y, w, s, x, ldx, rows, k, n, round_out, group_rows, xc, xs, m->st)) return false;
+        if (!(pff_part(kPfpMx8w) && stbl_pf_mx8w(y, w, s, x, ldx, rows, k, n, round_out, group_rows, xc, xs, m->st)) &&
+            !stbl_pf_fp8n(y, w, s, x, ldx, rows, k, n, round_out, group_rows, xc, xs, m->st))
+            return false;
         if (mark) g_pff.enc_x = x, g_pff.enc_n = n, g_pff.enc_ldx = ldx;
     }
     g_pff.fast++;
@@ -851,7 +861,7 @@ bool pff_h_begin(stbl_model *m, const float *o, const float *cs, int n, int head
     return true;
 }
 void pff_h_gemm(stbl_model *m, float *y, const void *w, const void *s, int ldx, int rows, int k, int n, bool round_out, int group_rows) {
-    if (!stbl_pf_fp8n_codes(y, w, s, (const uint8_t *)g_pff.keep[0], (const uint8_t *)g_pff.keep[1], ldx, rows, k, n, round_out, group_rows, m->st))
+    if (!pff_fp8n_codes(m, y, w, s, (const uint8_t *)g_pff.keep[0], (const uint8_t *)g_pff.keep[1], ldx, rows, k, n, round_out, group_rows))
         throw std::runtime_error("STBL_PF_PARTS h: wo_a refused the codes it was checked for");
     g_pff.fast++;
 }
@@ -901,7 +911,7 @@ bool pff_encq(stbl_model *m, const Linear &l, float *y, const float *x, int n, b
     if (!xc || !xs || !stbl_pf_fp8n_ok(l.w, xc, l.k, l.rows, l.k, n, 0)) return false;
     g_pff.enc_x = nullptr;  // (j: the codes go)
     if (!stbl_pf_rq_codes(x, nullptr, n, 1, l.k, 0, xc, xs, m->st)) return false;
-    if (!stbl_pf_fp8n_codes(y, l.w, l.s, xc, xs, l.k, l.rows, l.k, n, round_out, 0, m->st))
+    if (!pff_fp8n_codes(m, y, l.w, l.s, xc, xs, l.k, l.rows, l.k, n, round_out, 0))
         throw std::runtime_error("STBL_PF_PARTS Q: the FP8 linear refused the codes it was checked for");
     static bool said = false;
     if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS Q: FP8 linears' inputs quantized straight into their codes (said once)\n");

@@ -618,6 +618,15 @@ int stbl_pf_hbf16(float *part, float *partial, float *out, void *hb, const float
                   const float *comb, const float *fn, int hc, int dim, int n_pos, cudaStream_t st);
 int stbl_pf_pre_norm16(float *out, float *q, float *t0, const void *x, const float *pre, const float *weight, int hc, int dim, float eps, int n,
                        cudaStream_t st);
+// STBL_PF_PARTS W (models/deepseek_v41/kernels_pfmx8w.cu): stbl_pf_fp8n_codes / stbl_pf_fp8n with every output bit the same on the hand-written
+// 128 x 128 x 128 GEMM (K and ldx multiples of 128; 0: a shape it does not take, nothing written). stbl_pf_mx8w_codes16: stbl_pf_mx8w_codes
+// with round_out and the output in BF16 (each the BF16 value of the FP32 one).
+int stbl_pf_mx8w_codes(float *y, const void *w, const void *s, const uint8_t *xc, const uint8_t *xs, int ldx, int rows, int k, int n, int round_out,
+                       int group_rows, cudaStream_t st);
+int stbl_pf_mx8w_codes16(void *y16, const void *w, const void *s, const uint8_t *xc, const uint8_t *xs, int ldx, int rows, int k, int n,
+                         int group_rows, cudaStream_t st);
+int stbl_pf_mx8w(float *y, const void *w, const void *s, const float *x, int ldx, int rows, int k, int n, int round_out, int group_rows, uint8_t *xc,
+                 uint8_t *xs, cudaStream_t st);
 
 #ifdef __cplusplus
 }
