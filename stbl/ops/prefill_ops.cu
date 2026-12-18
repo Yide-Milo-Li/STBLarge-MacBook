@@ -99,5 +99,15 @@ void stbl_pf_swiglu(float *out, const float *g, const float *u, const float *wei
 void stbl_pf_moe_sum(float *out, const void *eo, const float *shared, int n, int K, int dim, cudaStream_t st) {
     k_pf_moe_sum<<<GRID(n * dim, 256), 256, 0, st>>>(out, (const __nv_bfloat16 *)eo, shared, n, K, dim);
 }
+void stbl_pf_hc_mixes_part(float *pre, float *post, float *comb, const float *x, const float *scale, const float *base, int hc, int dim,
+                           int iters, float norm_eps, float hc_eps, int n_pos, float *part, cudaStream_t st) {
+    const int n = hc * dim, mix = (2 + hc) * hc;
+    k_pf_hc_sq<<<n_pos, 256, 0, st>>>(part, x, n, mix);
+    k_pf_hc_mixes<<<n_pos, 96, 0, st>>>(pre, post, comb, part, scale, base, hc, dim, iters, norm_eps, hc_eps);
+}
+void stbl_pf_hc_mixes_only(float *pre, float *post, float *comb, const float *part, const float *scale, const float *base, int hc, int dim,
+                           int iters, float norm_eps, float hc_eps, int n_pos, cudaStream_t st) {
+    k_pf_hc_mixes<<<n_pos, 96, 0, st>>>(pre, post, comb, part, scale, base, hc, dim, iters, norm_eps, hc_eps);
+}
 
 }  // extern "C"

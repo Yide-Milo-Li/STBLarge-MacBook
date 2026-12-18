@@ -195,6 +195,18 @@ void stbl_pf_strided_mode(int mode);
 void stbl_pf_hc_mixes(float *pre, float *post, float *comb, const float *x, const float *fn, const float *scale,
                       const float *base, int hc, int dim, int iters, float norm_eps, float hc_eps, int n_pos, float *part,
                       cudaStream_t st);
+// stbl_pf_hc_mixes after its hc_fn product: part's first (2 + hc) * hc columns hold it already (STBL_PF_FAST's GEMM).
+void stbl_pf_hc_mixes_part(float *pre, float *post, float *comb, const float *x, const float *scale, const float *base, int hc, int dim,
+                           int iters, float norm_eps, float hc_eps, int n_pos, float *part, cudaStream_t st);
+// stbl_pf_hc_mixes after its hc_fn product and sum of squares: part's first (2 + hc) * hc + 1 columns hold both (STBL_PF_PARTS f).
+void stbl_pf_hc_mixes_only(float *pre, float *post, float *comb, const float *part, const float *scale, const float *base, int hc, int dim,
+                           int iters, float norm_eps, float hc_eps, int n_pos, cudaStream_t st);
+// STBL_PF_PARTS f (ops/pf_hcfold.cu): part [n_pos][65]'s first 25 columns, the 24 hc_fn products and the sum of squares of each position's
+// stream (x [n_pos][hc * dim] with res null; with res, out = hc_post(x [n_pos][dim], res, post, comb) written first, k_hc_post's bits),
+// in FP32 in another order than stbl_pf_hc_mixes'; partial: stbl_pf_hcf_bytes of scratch. 0 (nothing queued): a shape it does not take.
+size_t stbl_pf_hcf_bytes(int hc, int dim, int n_pos);
+int stbl_pf_hcf(float *part, float *partial, float *out, const float *x, const float *res, const float *post, const float *comb, const float *fn, int hc,
+                int dim, int n_pos, cudaStream_t st);
 // rows n-long segments, segment j scaled by weights[j] (device).
 void stbl_pf_swiglu(float *out, const float *g, const float *u, const float *weights, float limit, int n, int rows,
                     cudaStream_t st);
@@ -244,6 +256,28 @@ size_t stbl_pf_attn_scores_per_query(void);
 int stbl_pf_tc_attn(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs, const int *picks, int pstride,
                     int ktop, int ratio, int first, int z0, int nq, int n_idx_max, const float *sink, int heads, int d, float scale, float *sc,
                     cudaStream_t st);
+// STBL_PF_PARTS c / o (ops/pf_attn32.cu): stbl_pf_tc_attn16's attention, 32 heads a block, the scores kept on the chip: online 0 k's
+// bits, 1 an online softmax. 0 (nothing queued): a shape it does not take (said once).
+int stbl_pf_attn32(int online, float *out, const float *q, const void *win, int w, const void *kv2, const void *kvs, const int *picks, int pstride,
+                   int ktop, int ratio, int first, int z0, int nq, int n_idx_max, const float *sink, int heads, int d, float scale, cudaStream_t st);
+// STBL_PF_PARTS k (ops/pf_tc.cu): stbl_pf_tc_attn with win, kv2, kvs BF16 copies of the rows (the same bits).
+int stbl_pf_tc_attn16(float *out, const float *q, const void *win, int w, const void *kv2, const void *kvs, const int *picks, int pstride, int ktop,
+                      int ratio, int first, int z0, int nq, int n_idx_max, const float *sink, int heads, int d, float scale, float *sc, cudaStream_t st);
+// STBL_PF_PARTS i (ops/pf_tc.cu): the indexer's scores with each head's q . key on BF16 MMAs: stbl_pf_index_score's (0: heads it does not
+// take), stbl_pf_index_cand's (models/deepseek_v41/kernels_prefill.cu stbl_pf_index_cand_tc; 0 likewise) and its list scores.
+int stbl_pf_index_tc_ok(int heads);
+// STBL_PF_PARTS n (models/deepseek_v41/kernels_pftcx.cu): an FP8 linear (E4M3 [rows][k], an E8M0 byte per 32 x 32 tile) on x, the model's
+// FP8 quantization [n] (rows ldx floats apart; group_rows > 0: row r reads the k inputs at (r / group_rows) * k), into y [n][rows] on
+// block-scaled FP8 MMAs; xc [n][ldx], xs [n][ldx / 32]: scratch for the inputs' codes. 0 (nothing queued): a shape it does not take.
+int stbl_pf_fp8n(float *y, const void *w, const void *s, const float *x, int ldx, int rows, int k, int n, int round_out, int group_rows, uint8_t *xc,
+                 uint8_t *xs, cudaStream_t st);
+int stbl_pf_index_score_tc(float *score, size_t lds, const float *q, const float *k, const float *w, const int *n, int max_n, int heads, int nq,
+                           cudaStream_t st);
+void stbl_pf_index_score_list_tc(float *score, size_t lds, const float *q, const float *k, const float *w, const int *n, const int *m,
+                                 const int *blist, const int *bcnt, int block, int blocks, int heads, int max_l, int nq, cudaStream_t st);
+int stbl_pf_index_cand_tc(int *picks, int pstride, float *score, size_t lds, const float *q, const float *k, const float *w, const int *n,
+                          const int *m, const uint8_t *keep, size_t ldk, int *blist, int *bcnt, int max_l, int nq, int block, int blocks, int heads,
+                          int topk, int offset, cudaStream_t st);
 // STBL_PF_FAST=4, DeepSeek-V4.1's routed experts on block-scaled FP8 MMAs (models/deepseek_v41/kernels_pftcx.cu): the buffers' bytes for
 // passes of N positions and `pairs` pairs, and where they are (pf_alloc; base null: nothing); the experts' input rows j0 .. j0 + sn - 1
 // (xq: p.xq + j0 * dim) into its codes; a group (ExpertBatch, at: the slot offsets of gate, up, down codes and scales) into eo, or 0
@@ -531,6 +565,59 @@ int stbl_qw_q4_take(const void *w, const void *s, const float *x, float *y, int 
 int stbl_qw_q4_pipe(const void *w, const void *s, const float *x, float *y, int rows, int k, const int *cfg, cudaStream_t st);
 // STBL_PF_FAST=4 (pf_gather16.cu, linked last): d [q][k] BF16 = x's rows xi[r] (xi null: row r; rows ldx floats apart) rounded to BF16.
 void stbl_pf_gather16(uint16_t *d, const float *x, const int *xi, int ldx, int k, int q, cudaStream_t st);
+// STBL_PF_PARTS u (pf_fuse.cu, linked last): hooks of the DeepSeek-V4.1 recipe's layer-wise prefill, each the sequence named, bit for bit.
+// stbl_bf16_to_f32_async(res, hb) + stbl_hc_post_n(h, x, res, post, comb) + stbl_f32_to_bf16_async(hb, h) over n positions (hb in place,
+// res and h not written; keep_h: the sequence).
+void stbl_pff_back(void *hb, float *res, float *h, const float *x, const float *post, const float *comb, int hc, int dim, int n, int keep_h,
+                   cudaStream_t st);
+// stbl_hc_post_n(out, ...) that also writes bf16(out) into hb, and the later stbl_f32_to_bf16_async(hb, res, count) (then left out).
+void stbl_pff_post(float *out, void *hb, const float *x, const float *res, const float *post, const float *comb, int hc, int dim, int n,
+                   cudaStream_t st);
+void stbl_pff_res_hb(void *hb, const float *res, size_t count, cudaStream_t st);
+// stbl_hc_pre_n(t0, x, pre) + stbl_rms_norm(out, t0, weight), with q also act_quant_fp8 of out into q; returns 1 when q holds it.
+int stbl_pff_pre_norm(float *out, float *q, float *t0, const float *x, const float *pre, const float *weight, int hc, int dim, float eps, int n,
+                      cudaStream_t st);
+// stbl_rope_n(o, stride, cs, n, heads, width, rope, inverse 1) + stbl_act_quant_fp8(o, n * stride).
+void stbl_pff_attn_rq(float *o, size_t stride, const float *cs, int n, int heads, int width, int rope, cudaStream_t st);
+// STBL_PF_PARTS w (pf_scores3.cu, linked last): stbl_pf_sparse_attn (same arguments) with its scores by a kernel taking two queries a
+// block, every bit the same; 0 (nothing queued): a shape or setting it does not take.
+int stbl_pf_sparse_attn3(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs, const int *picks, int pstride,
+                         int ktop, int ratio, int first, int z0, int nq, int n_idx_max, const float *sink, int heads, int d, float scale, float *sc,
+                         cudaStream_t st);
+// STBL_PF_A32S=1 (pf_attn32s.cu, linked last): stbl_pf_attn32 (same arguments, same bits) with each block's rows staged once in shared
+// memory for both products, three stages of 16 rows ahead of use.
+int stbl_pf_attn32s(int online, float *out, const float *q, const void *win, int w, const void *kv2, const void *kvs, const int *picks, int pstride,
+                    int ktop, int ratio, int first, int z0, int nq, int n_idx_max, const float *sink, int heads, int d, float scale, cudaStream_t st);
+// STBL_PF_PARTS h, j (models/deepseek_v41/kernels_pfmx8.cu): whether stbl_pf_fp8n takes the shape; stbl_pf_fp8n on inputs already in codes (xc,
+// xs as it leaves them); the codes and bytes of stbl_rope_quant_n(x, heads * width, cs, nullptr, n, heads, width, rope, 1, 0) without writing x.
+int stbl_pf_fp8n_ok(const void *w, const void *xc, int ldx, int rows, int k, int n, int group_rows);
+int stbl_pf_fp8n_codes(float *y, const void *w, const void *s, const uint8_t *xc, const uint8_t *xs, int ldx, int rows, int k, int n, int round_out,
+                       int group_rows, cudaStream_t st);
+int stbl_pf_rq_codes(const float *x, const float *cs, int n, int heads, int width, int rope, uint8_t *xc, uint8_t *xs, cudaStream_t st);
+// STBL_PF_PARTS t (pf_hbfold.cu, linked last): stbl_pf_hcf with res that also writes hb = bf16(out).
+int stbl_pf_hcf_hb(float *part, float *partial, float *out, void *hb, const float *x, const float *res, const float *post, const float *comb,
+                   const float *fn, int hc, int dim, int n_pos, cudaStream_t st);
+// STBL_PF_PARTS r / s (models/deepseek_v41/kernels_pftcx2.cu): stbl_pf_tcx_* with every output bit the same; flags 1 r (E2M1 weights through
+// ldmatrix into the mixed MMA), 2 s (tiles by width). stbl_pf_tcx2_check: STBL_PF_TCX2_CHECK=1 (each group through stbl_pf_tcx_experts too,
+// compared and timed: its buffers and input codes are wanted as well).
+size_t stbl_pf_tcx2_bytes(int N, int pairs, int dim, int inter);
+void stbl_pf_tcx2_bufs(void *base, int N, int pairs, int dim, int inter);
+int stbl_pf_tcx2_check(void);
+void stbl_pf_tcx2_in(const float *xq, int j0, int sn, int dim, cudaStream_t st);
+int stbl_pf_tcx2_experts(const uint8_t *const *slot, const int *q0, const int *cnt, int ne, int widest, int q, const uint64_t *at, const int *xi,
+                         const int *yi, const float *wts, void *eo, int dim, int inter, float limit, int flags, cudaStream_t st);
+// STBL_PF_PARTS O (pf_attnout.cu): stbl_pf_attn32s(1, ...) whose end writes stbl_pf_rq_codes's codes and scale bytes of its output into xc / xs
+// (row z for query z0 + z; cs: query z0's (cos, sin) pairs, rope of them a query) instead of the output. 0: a shape it does not take.
+int stbl_pf_attn_codes(uint8_t *xc, uint8_t *xs, const float *q, const void *win, int w, const void *kv2, const void *kvs, const int *picks,
+                       int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max, const float *sink, int heads, int d, float scale,
+                       const float *cs, int rope, cudaStream_t st);
+// STBL_PF_PARTS B / R (pf_hbin.cu): the folds and stbl_hc_pre_norm with the stream read as BF16 (the same values); stbl_pf_hcf16: x BF16, copy
+// (not null) its rows as they are; stbl_pf_hbf16: stbl_pf_hcf_hb with the residual from res16 (BF16) or res, out only when not null.
+int stbl_pf_hcf16(float *part, float *partial, void *copy, const void *x, const float *fn, int hc, int dim, int n_pos, cudaStream_t st);
+int stbl_pf_hbf16(float *part, float *partial, float *out, void *hb, const float *x, const void *res16, const float *res, const float *post,
+                  const float *comb, const float *fn, int hc, int dim, int n_pos, cudaStream_t st);
+int stbl_pf_pre_norm16(float *out, float *q, float *t0, const void *x, const float *pre, const float *weight, int hc, int dim, float eps, int n,
+                       cudaStream_t st);
 
 #ifdef __cplusplus
 }

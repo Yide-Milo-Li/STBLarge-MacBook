@@ -577,5 +577,16 @@ void stbl_pf_index_cand(int *picks, int pstride, float *score, size_t lds, const
     k_pf_index_topk_list<<<nq, 1024, 0, st>>>(picks, pstride, score, lds, n, m, blist, bcnt, keep, ldk, block, blocks, topk,
                                               offset);
 }
+// STBL_PF_PARTS i: stbl_pf_index_cand with the list scores on BF16 MMAs (ops/pf_tc.cu); 0 (nothing queued): heads it does not take.
+int stbl_pf_index_cand_tc(int *picks, int pstride, float *score, size_t lds, const float *q, const float *k, const float *w, const int *n,
+                          const int *m, const uint8_t *keep, size_t ldk, int *blist, int *bcnt, int max_l, int nq, int block, int blocks, int heads,
+                          int topk, int offset, cudaStream_t st) {
+    if (!stbl_pf_index_tc_ok(heads)) return 0;
+    k_pf_cand_list<<<nq, 1024, 0, st>>>(blist, bcnt, keep, ldk, n, m, block, blocks);
+    stbl_pf_index_score_list_tc(score, lds, q, k, w, n, m, blist, bcnt, block, blocks, heads, max_l, nq, st);
+    k_pf_index_topk_list<<<nq, 1024, 0, st>>>(picks, pstride, score, lds, n, m, blist, bcnt, keep, ldk, block, blocks, topk,
+                                              offset);
+    return 1;
+}
 
 }  // extern "C"
