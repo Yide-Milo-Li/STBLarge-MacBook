@@ -55,6 +55,16 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (c.router.rank_rule == RankRule::kTorchSorted && (c.topk < 1 || c.topk > 32))
         throw std::runtime_error(std::string(m->recipe->name()) + ": torch.topk's rank order (RouterSpec::rank_rule kTorchSorted) is its 32-slot "
                                  "sort's, for up to 32 routed experts; the checkpoint routes " + std::to_string(c.topk));
+    // A context past the checkpoint's max_position_embeddings (config.json): positions the model was not trained for, its output
+    // not to be trusted; refused before anything is allocated (STBL_CTX_OVER_CONFIG=1: allowed)
+    if (const auto mp = g.kv.find("max_position_embeddings"); mp != g.kv.end() && mp->second.size() == 1) {
+        char *end = nullptr;
+        const long long lim = strtoll(mp->second[0].c_str(), &end, 10);
+        const char *ov = getenv("STBL_CTX_OVER_CONFIG");
+        if (end && !*end && lim > 0 && (long long)ctx > lim && !(ov && ov[0] && atoi(ov)))
+            throw std::runtime_error("context " + std::to_string(ctx) + " exceeds the model's max_position_embeddings " + mp->second[0] +
+                                     " (config.json): pass --ctx " + mp->second[0] + " or less (STBL_CTX_OVER_CONFIG=1 allows it)");
+    }
     m->ctx = ctx;
     // the compute stream at the highest priority: work on the copy streams only takes the SMs it leaves
     int prio_lo, prio_hi;
