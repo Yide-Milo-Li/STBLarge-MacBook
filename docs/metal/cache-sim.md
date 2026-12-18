@@ -137,14 +137,22 @@ Each run also lists the same counts per layer. The report names no local path.
 The plan chooses the policy and the default prefetch mode from real traces, and
 those need a CUDA capture of the pinned checkpoint
 ([route-trace.md](route-trace.md#capturing-a-real-trace-on-a-cuda-host)).
-Synthetic traces test the mechanics only. The first tok/s estimate based on real
-routes also needs P2.7's measured stage costs. It places each run in the
-[Phase 0 hit-rate table](phase0-m5pro-baseline.md) by its SSD reads per token,
-`ssd_bytes_per_token`: the row at 1 − (`demand_misses` + `prefetch_reads`) /
-`accesses`. That equals `hit_rate` only with no prefetch; with one, `hit_rate`
-leaves out the wasted reads and would understate the I/O. The estimate uses
-`demand_bytes_per_token` and `stalled_layers` for the reads that do not overlap
-compute.
+Synthetic traces test the mechanics only.
+
+The first tok/s estimate based on real routes is built from measured stage
+costs, as the [Phase 3 report](phase3-m5pro.md#the-estimate) builds its own on
+synthetic traces: the MoE sublayers of a token at 100% hits, the reads that do
+not overlap compute, and the modeled cost of the rest of a token at both of its
+bounds. A simulator run supplies the reads: `demand_bytes_per_token` at the
+measured read rate, plus one read latency per stalled layer (`stalled_layers`).
+`hit_rate` alone would understate the I/O of a prefetch mode, because it leaves
+out the wasted reads.
+
+The [Phase 0 hit-rate table](phase0-m5pro-baseline.md) is no longer the place
+for these runs. Its bandwidth-bound F11 column assumed kernels that reach
+memory bandwidth on packed bytes (53.4 against 40.2 tok/s), and
+[Phase 2.7](phase2.7-m5pro.md) measured the qualified pair within a few percent
+of BF16.
 
 ## Tests
 
