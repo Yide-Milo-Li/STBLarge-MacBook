@@ -5,6 +5,7 @@ using StblMTLBuffer = id<MTLBuffer>;
 
 #include "metal/compute/dispatcher.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -567,11 +568,42 @@ struct F11VariantPipeline {
     id<MTLComputePipelineState> pso = nil;
 };
 
+struct ResidentEpoch {};
+
 struct DeviceBuffer::Impl {
     StblMTLBuffer mtl_buf = nil;
     uint64_t length = 0;
     std::weak_ptr<DispatcherState> owner_state;
     std::shared_ptr<F11KBindingTable> f11_k_bindings = std::make_shared<F11KBindingTable>();
+    // Sole owner. Caches and submissions only observe expiration. A bind
+    // invalidates all cached tables of this slab before dropping any token.
+    std::shared_ptr<ResidentEpoch> resident_epoch;
+};
+
+struct RoutedWeightCache::Entry {
+    StblMTLBuffer table = nil;
+    std::weak_ptr<ResidentEpoch> epoch;
+    int32_t rows = 0, k = 0;
+    WeightLayout layout{};
+    BufferSlice exceptions, span;
+    std::vector<ProjectionView> slots;
+
+    bool matches(const RoutedGemvView &v) const {
+        const auto same = [](BufferSlice a, BufferSlice b) {
+            return a.buffer_id == b.buffer_id && a.buffer_bytes == b.buffer_bytes &&
+                   a.offset_bytes == b.offset_bytes && a.length_bytes == b.length_bytes;
+        };
+        if (epoch.expired() || v.rows != rows || v.k != k || v.layout != layout ||
+            !same(v.exceptions, exceptions) || v.slot_count != slots.size()) return false;
+        for (size_t i = 0; i < slots.size(); ++i) {
+            const auto &a = slots[i], &b = v.slots[i];
+            if (a.expert_id != b.expert_id || !same(a.weights, b.weights) ||
+                a.exception_mode != b.exception_mode || a.exception_base != b.exception_base ||
+                a.exception_length != b.exception_length || a.input_stride_elems != b.input_stride_elems ||
+                a.output_stride_elems != b.output_stride_elems) return false;
+        }
+        return true;
+    }
 };
 
 DeviceBuffer::DeviceBuffer() = default;
@@ -641,6 +673,7 @@ struct CommandBatch::Impl {
     }
 
     std::vector<EncodedF11Binding> f11_bindings;
+    std::vector<std::weak_ptr<ResidentEpoch>> resident_epochs;
     uint32_t dispatches = 0;
     State state = State::kEncoding;
     std::chrono::steady_clock::time_point committed_at;
@@ -1086,6 +1119,7 @@ bool Dispatcher::bind_f11_k_block(DeviceBuffer &weights,
         ++impl_->state->next_submission;
         lease.state = impl_->state;
         lease.submission = sub;
+        weights.impl_->resident_epoch.reset();
         bindings->erase_overlapping(binding);
     }
 
@@ -1098,6 +1132,7 @@ bool Dispatcher::bind_f11_k_block(DeviceBuffer &weights,
 
     {
         std::lock_guard<std::mutex> lock(impl_->state->mu);
+        weights.impl_->resident_epoch.reset();
         const bool ok = bindings->insert_validated(binding, check, err);
         impl_->state->ledger.release(lease.submission);
         lease.state.reset();
@@ -1978,19 +2013,37 @@ bool Dispatcher::encode_gemv_routed(CommandBatch &batch,
         return false;
     }
     std::vector<SliceUse> du;
-    du.reserve(5 + view.slot_count);
+    du.reserve(5 + (bufs.cache ? 1 : view.slot_count));
     du.push_back({view.routes, false});
     du.push_back({view.input, false});
     if (is_f11) du.push_back({view.exceptions, false});
     if (has_bf16) du.push_back({view.output_bf16, true});
     if (has_f32) du.push_back({view.output_f32, true});
 
-    // Snapshot the checked offsets. A mutable device table must never bypass binding validation.
+    // Capture the generation *before* validation. Never keep it alive in
+    // the batch. Rebinding any slot invalidates a hit even after encoding.
+    auto *cache = bufs.cache;
+    const auto *entry = cache ? cache->entry_.get() : nullptr;
+    const bool hit = entry && entry->matches(view);
+    std::weak_ptr<ResidentEpoch> epoch;
+    if (cache && !hit) {
+        if (!impl_->check_buf_matches(bufs.weights, view.slots[0].weights, "weights", err)) {
+            b->fail_encoding();
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(impl_->state->mu);
+        auto &current = bufs.weights->impl_->resident_epoch;
+        if (!current) current = std::make_shared<ResidentEpoch>();
+        epoch = current;
+    }
+    // A hit still checks the common allocations and all dynamic slices
+    // through check_gemv. All other slot fields are in the cache key.
+    BufferSlice span = view.slots[0].weights;
     RoutedSlotDesc descs[256];
     Impl::ProjectionAllocations allocations{};
-    if (is_f11 && b->f11_bindings.empty()) b->f11_bindings.reserve(view.slot_count);
+    if (is_f11 && !hit && b->f11_bindings.empty()) b->f11_bindings.reserve(view.slot_count);
     const ProjectionBuffers pb{bufs.weights, bufs.exceptions, bufs.input, bufs.output_bf16, bufs.output_f32};
-    for (uint32_t i = 0; i < view.slot_count; ++i) {
+    for (uint32_t i = 0; i < (hit ? 1u : view.slot_count); ++i) {
         ProjectionView proj = view.slots[i];
         proj.rows = view.rows;
         proj.k = view.k;
@@ -2005,7 +2058,15 @@ bool Dispatcher::encode_gemv_routed(CommandBatch &batch,
             b->fail_encoding();
             return false;
         }
-        du.push_back({proj.weights, false});
+        if (hit) break;
+        if (!cache) {
+            du.push_back({proj.weights, false});
+        } else {
+            const auto end = std::max(span.offset_bytes + span.length_bytes,
+                                      proj.weights.offset_bytes + proj.weights.length_bytes);
+            span.offset_bytes = std::min(span.offset_bytes, proj.weights.offset_bytes);
+            span.length_bytes = end - span.offset_bytes;
+        }
         if (is_f11) {
             b->f11_bindings.push_back({bufs.weights->impl_->f11_k_bindings, proj.weights.offset_bytes, token});
         }
@@ -2015,6 +2076,31 @@ bool Dispatcher::encode_gemv_routed(CommandBatch &batch,
             return set_err(err, "exception_base", "exception base exceeds device cursor range");
         }
         descs[i] = {proj.weights.offset_bytes, static_cast<uint32_t>(sub), proj.expert_id};
+    }
+    if (cache) {
+        if (hit) {
+            b->resident_epochs.push_back(entry->epoch);
+            ++cache->hits_;
+        } else {
+            auto next = std::make_shared<RoutedWeightCache::Entry>();
+            next->rows = view.rows;
+            next->k = view.k;
+            next->layout = view.layout;
+            next->exceptions = view.exceptions;
+            next->span = span;
+            next->epoch = epoch;
+            next->slots.assign(view.slots, view.slots + view.slot_count);
+            next->table = [impl_->device newBufferWithBytes:descs
+                                                     length:view.slot_count * sizeof(RoutedSlotDesc)
+                                                    options:MTLResourceStorageModeShared];
+            if (!next->table) {
+                b->fail_encoding();
+                return set_err(err, "batch", "cannot allocate resident descriptor table");
+            }
+            cache->entry_ = next;
+            entry = next.get();
+        }
+        du.push_back({entry->span, false});
     }
     if (!disjoint_writes(du.data(), du.size(), err)) {
         b->fail_encoding();
@@ -2048,7 +2134,8 @@ bool Dispatcher::encode_gemv_routed(CommandBatch &batch,
         b->enc_state.set_buf(b->enc, 3, y16_buf);
         b->enc_state.set_buf(b->enc, 4, y32_buf);
         b->enc_state.set_buf(b->enc, 5, bufs.routes->impl_->mtl_buf);
-        if (!b->bind_table(6, descs, view.slot_count * sizeof(RoutedSlotDesc), err)) return false;
+        if (entry) b->enc_state.set_buf(b->enc, 6, entry->table);
+        else if (!b->bind_table(6, descs, view.slot_count * sizeof(RoutedSlotDesc), err)) return false;
         b->enc_state.set_bytes(b->enc, 7, &p, sizeof(p));
         const NSUInteger tgs = static_cast<NSUInteger>((static_cast<uint64_t>(view.rows) + 7ull) / 8ull);
         [b->enc dispatchThreadgroups:MTLSizeMake(tgs, view.top_k, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
@@ -2059,13 +2146,14 @@ bool Dispatcher::encode_gemv_routed(CommandBatch &batch,
         b->enc_state.set_buf(b->enc, 2, y16_buf);
         b->enc_state.set_buf(b->enc, 3, y32_buf);
         b->enc_state.set_buf(b->enc, 4, bufs.routes->impl_->mtl_buf);
-        if (!b->bind_table(5, descs, view.slot_count * sizeof(RoutedSlotDesc), err)) return false;
+        if (entry) b->enc_state.set_buf(b->enc, 5, entry->table);
+        else if (!b->bind_table(5, descs, view.slot_count * sizeof(RoutedSlotDesc), err)) return false;
         b->enc_state.set_bytes(b->enc, 6, &p, sizeof(p));
         const NSUInteger tgs = static_cast<NSUInteger>((static_cast<uint64_t>(view.rows) + 15ull) / 16ull);
         [b->enc dispatchThreadgroups:MTLSizeMake(tgs, view.top_k, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
     // GPU routing can choose any resident slot. The ledger accepts repeated
-    // reads, so retain the exact ranges without a quadratic duplicate search.
+    // reads. Record the individual ranges or the cached slab span.
     b->uses.insert(b->uses.end(), du.begin(), du.end());
     ++b->dispatches;
     return true;
@@ -2454,6 +2542,12 @@ bool Dispatcher::commit(CommandBatch &batch, ComputeError &err) const {
     bool binding_failed = false;
     {
         std::lock_guard<std::mutex> lock(b->dispatcher_state->mu);
+        for (const auto &epoch : b->resident_epochs) {
+            if (epoch.expired()) {
+                b->fail_encoding();
+                return set_err(err, "f11_binding", "resident slab changed before commit");
+            }
+        }
         if (!verify_f11_bindings_locked(b->f11_bindings, err)) {
             binding_failed = true;
         } else if (!b->dispatcher_state->ledger.admit(b->submission, b->uses, err)) {

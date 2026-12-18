@@ -376,7 +376,8 @@ bool encode_moe_sublayer_fused(const Dispatcher &dispatcher,
     rt_gu_v.routes = req.routes_slice;
     if (!dispatcher.encode_gemv_routed(
             batch, rt_gu_v,
-            {first.gate_up.weights, first.gate_up.exceptions, req.input, req.scratch, nullptr, req.routes_buf},
+            {first.gate_up.weights, first.gate_up.exceptions, req.input, req.scratch, nullptr, req.routes_buf,
+             req.weight_cache ? &req.weight_cache->gate_up : nullptr},
             err)) {
         return refuse_dispatch(err, "fused routed gate_up");
     }
@@ -410,7 +411,8 @@ bool encode_moe_sublayer_fused(const Dispatcher &dispatcher,
     rt_dn_v.routes = req.routes_slice;
     if (!dispatcher.encode_gemv_routed(
             batch, rt_dn_v,
-            {first.down.weights, first.down.exceptions, req.scratch, req.scratch, nullptr, req.routes_buf},
+            {first.down.weights, first.down.exceptions, req.scratch, req.scratch, nullptr, req.routes_buf,
+             req.weight_cache ? &req.weight_cache->down : nullptr},
             err)) {
         return refuse_dispatch(err, "fused routed down");
     }

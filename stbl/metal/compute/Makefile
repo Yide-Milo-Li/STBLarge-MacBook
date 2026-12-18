@@ -182,10 +182,11 @@ $(BUILD_DIR)/test_routed: $(TEST_DIR)/test_routed.cpp $(TEST_DIR)/device_experts
 # The sublayer adds the router, the shared expert and the combine to the routed composition.
 SUBLAYER_SRCS := $(ROUTED_SRCS) $(SUBLAYER_HOST_SRCS) $(QWEN4_METAL_DIR)/moe_sublayer.cpp $(QWEN4_METAL_DIR)/moe_batch.cpp
 
-$(BUILD_DIR)/test_sublayer: $(TEST_DIR)/test_sublayer.cpp $(TEST_DIR)/device_experts.h $(TEST_DIR)/sublayer_compare.h $(BUILD_DIR)/dispatcher.o $(SUBLAYER_SRCS) $(METAL_HDRS) $(THIS_MAKEFILE) $(call STAMP_FORCE_IF_STALE,$(BUILD_DIR)/test_sublayer,$(REV_STAMP)) | $(BUILD_DIR)
-	$(call WRITE_DEPS,$(REF_CXXFLAGS),"$(TEST_DIR)/test_sublayer.cpp" $(SUBLAYER_SRCS))
+SUBLAYER_TEST_SRCS := $(SUBLAYER_SRCS) $(QWEN4_METAL_DIR)/moe_chain.cpp
+$(BUILD_DIR)/test_sublayer: $(TEST_DIR)/test_sublayer.cpp $(TEST_DIR)/device_experts.h $(TEST_DIR)/sublayer_compare.h $(BUILD_DIR)/dispatcher.o $(SUBLAYER_TEST_SRCS) $(METAL_HDRS) $(THIS_MAKEFILE) $(call STAMP_FORCE_IF_STALE,$(BUILD_DIR)/test_sublayer,$(REV_STAMP)) | $(BUILD_DIR)
+	$(call WRITE_DEPS,$(REF_CXXFLAGS),"$(TEST_DIR)/test_sublayer.cpp" $(SUBLAYER_TEST_SRCS))
 	$(CXX) $(REF_CXXFLAGS) -DSTBL_REPO_REVISION='"$(REPO_REV)"' \
-		"$(TEST_DIR)/test_sublayer.cpp" "$(BUILD_DIR)/dispatcher.o" $(SUBLAYER_SRCS) \
+		"$(TEST_DIR)/test_sublayer.cpp" "$(BUILD_DIR)/dispatcher.o" $(SUBLAYER_TEST_SRCS) \
 		-framework Foundation -framework Metal -o "$@"
 	$(call WRITE_STAMP,$(REV_STAMP))
 
@@ -229,6 +230,13 @@ $(BUILD_DIR)/phase2_bench_select: $(BENCH_SELECT_SRC) $(BUILD_DIR)/dispatcher.o 
 		"$(BENCH_SELECT_SRC)" "$(BUILD_DIR)/dispatcher.o" "$(BUILD_DIR)/host_env.o" $(SUBLAYER_SRCS) \
 		"$(QWEN4_METAL_DIR)/expert_single.cpp" -framework Foundation -framework Metal -o "$@"
 	$(call WRITE_STAMP,$(SELECT_STAMP))
+
+CHAIN_SRCS := ../../../metal/bench/bench_moe_chain.cpp $(QWEN4_METAL_DIR)/moe_chain.cpp $(QWEN4_METAL_DIR)/moe_chain_weights.cpp $(QWEN4_METAL_DIR)/expert_single.cpp $(SUBLAYER_SRCS)
+$(BUILD_DIR)/bench_moe_chain: $(CHAIN_SRCS) $(BUILD_DIR)/dispatcher.o $(BUILD_DIR)/host_env.o $(THIS_MAKEFILE) $(call STAMP_FORCE_IF_STALE,$(BUILD_DIR)/bench_moe_chain,$(BENCH_STAMP)) | $(BUILD_DIR)
+	$(call WRITE_DEPS,$(BENCH_CXXFLAGS),$(CHAIN_SRCS))
+	$(CXX) $(BENCH_CXXFLAGS) -DSTBL_REPO_REVISION='"$(REPO_REV)"' $(CHAIN_SRCS) \
+		"$(BUILD_DIR)/dispatcher.o" "$(BUILD_DIR)/host_env.o" -framework Foundation -framework Metal -o "$@"
+	$(call WRITE_STAMP,$(BENCH_STAMP))
 
 $(BUILD_DIR)/phase2_bench_throughput: $(BENCH_THROUGHPUT_SRC) $(BUILD_DIR)/dispatcher.o $(BUILD_DIR)/host_env.o $(SUBLAYER_SRCS) $(QWEN4_METAL_DIR)/expert_single.cpp $(METAL_HDRS) $(SELECTION_HDRS) $(SCHEDULE_HDRS) $(POOL_HDRS) $(TEST_DIR)/real_coverage.h $(THIS_MAKEFILE) $(call STAMP_FORCE_IF_STALE,$(BUILD_DIR)/phase2_bench_throughput,$(BENCH_STAMP)) | $(BUILD_DIR)
 	$(call WRITE_DEPS,$(BENCH_CXXFLAGS),"$(BENCH_THROUGHPUT_SRC)" $(SUBLAYER_SRCS) "$(QWEN4_METAL_DIR)/expert_single.cpp")
@@ -413,6 +421,22 @@ bench-select test-selection-pools: $(BUILD_DIR)/phase2_bench_select | $(BUILD_DI
 		--runs-dir "$(BUILD_DIR)/runs"
 	python3 "$(TEST_DIR)/check_selection_report.py" --kind $(if $(filter test-selection-pools,$@),f11_kernel_selection_preflight,f11_kernel_selection_run) \
 		--json $(call quote,$(report_$@)) --runs-dir "$(BUILD_DIR)/runs" --expect-passed
+
+FIRST ?= 0
+ORDER ?= forward
+CHAIN_SAMPLES ?= 256
+CHAIN_REPORT = $(if $(JSON),$(JSON),$(BUILD_DIR)/moe-chain-$(FIRST)-$(ORDER).json)
+.PHONY: bench-chain test-chain
+test-chain: $(BUILD_DIR)/test_sublayer throughput.metal
+	"$(BUILD_DIR)/test_sublayer" --kernels throughput.metal --seed 1
+	python3 -B "$(TEST_DIR)/test_chain_replay.py" "$(BUILD_DIR)/test_sublayer" throughput.metal
+
+bench-chain: $(BUILD_DIR)/bench_moe_chain throughput.metal
+	@test -n $(call quote,$(CKPT)) || (echo "CKPT is required" >&2; exit 2)
+	"$(BUILD_DIR)/bench_moe_chain" --ckpt $(call quote,$(CKPT_CLEAN)) --f11 $(call quote,$(F11_DIR)) \
+		--f11res $(call quote,$(F11RES_DIR)) --first $(call quote,$(FIRST)) --samples $(call quote,$(CHAIN_SAMPLES)) \
+		--order $(call quote,$(ORDER)) --json $(call quote,$(CHAIN_REPORT))
+	python3 -B "$(TEST_DIR)/check_moe_chain.py" --kernels throughput.metal $(call quote,$(CHAIN_REPORT))
 
 .PHONY: test-resident test-throughput-metal
 test-resident bench-throughput test-throughput-metal: COMPUTE_KERNELS := throughput.metal
