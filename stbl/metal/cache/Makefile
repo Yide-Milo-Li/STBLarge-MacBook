@@ -26,8 +26,8 @@ DEPS := $(TRACE_SRCS) $(TRACE_HDRS) Makefile
 SIM_SRCS := cache_sim.cpp
 SIM_DEPS := $(DEPS) $(SIM_SRCS) cache_sim.h
 # The expert cache. Its test replays traces against the simulator, so it builds on both.
-CACHE_SRCS := expert_cache.cpp slot_table.cpp eviction.cpp posix_files.cpp
-CACHE_DEPS := $(SIM_DEPS) $(CACHE_SRCS) expert_cache.h slot_table.h eviction.h posix_files.h
+CACHE_SRCS := expert_cache.cpp slot_table.cpp eviction.cpp posix_files.cpp fault_source.cpp
+CACHE_DEPS := $(SIM_DEPS) $(CACHE_SRCS) expert_cache.h slot_table.h eviction.h posix_files.h fault_source.h
 CACHE_TEST_SRCS := "$(TEST_DIR)/test_cache.cpp" $(CACHE_SRCS) $(SIM_SRCS) $(TRACE_SRCS)
 
 .PHONY: all tools test-host test-sanitize probe check-probe test-metal replay check-replay synth-trace clean

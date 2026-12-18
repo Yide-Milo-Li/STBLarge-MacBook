@@ -150,9 +150,16 @@ struct ExpertCache::Impl {
         return load;
     }
 
+    // A wasted prefetch whose read is under way is wanted after all: it is published when it lands.
+    void revive(const std::shared_ptr<Load> &load) {
+        if (!load->cancelled) return;
+        load->cancelled = false;
+        ++stats.revived_reads;
+    }
+
     // A lookup now waits for a load a prefetch started: it moves ahead of every prefetch.
     void promote(const std::shared_ptr<Load> &load) {
-        load->cancelled = false;
+        revive(load);
         if (load->demand) return;
         load->demand = true;
         if (load->started) return;
@@ -617,7 +624,7 @@ bool ExpertCache::prefetch(const ExpertKey *keys, uint32_t count, std::string &e
         const uint64_t generation = m.table.at(s).generation;
         m.table.hold(s, generation, ignored);
         // A wasted prefetch still being read is wanted again.
-        if (m.load_of[s]) m.load_of[s]->cancelled = false;
+        if (m.load_of[s]) m.revive(m.load_of[s]);
         m.pending.push_back({keys[i], k, s, generation, false});
     }
     bool ok = true;

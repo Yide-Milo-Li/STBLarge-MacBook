@@ -63,7 +63,7 @@ The stages are `read`, `crc`, `bind` and `publish`. File names appear without th
 The `acquire` of the guessed layer settles its guesses:
 
 - A routed guess counts as a prefetch hit. If its read is still queued or under way, the lookup joins it and the read moves ahead of every prefetch.
-- A guess that was read and not routed is wasted and becomes least recently used. If no reader has started it, its read is dropped and the slot is free at once. If the read is under way, the slot stays taken until the read lands and is then freed without binding, unless a lookup or a new guess asked for the key in the meantime.
+- A guess that was read and not routed is wasted and becomes least recently used. If no reader has started it, its read is dropped and the slot is free at once. If the read is under way, the slot stays taken until the read lands and is then freed without binding, unless a lookup or a new guess asked for the key in the meantime. The cache counts such a read in `revived_reads`.
 
 `drop_prefetch` settles every outstanding guess as not routed.
 
@@ -128,7 +128,7 @@ Every method may be called from any thread. The binder and the byte source are c
 make -C stbl/metal/cache test-host test-sanitize
 ```
 
-`test-sanitize` runs the address and undefined-behavior build of every test, then the thread-sanitizer build of the cache test. Both need no device. [test_cache.cpp](../../tests/metal/cache/test_cache.cpp) uses a fake store and a fake binder and covers the slot table, the LRU order, every refusal at setup and at lookup, pins against eviction, each load failure, reuse and stale pins, quarantine, the two read priorities, prefetch cancellation, the replay against the simulator, four threads that evict and reuse slots under each other, and real files through `PosixFiles`.
+`test-sanitize` runs the address and undefined-behavior build of every test, then the thread-sanitizer build of the cache test. Both need no device. [test_cache.cpp](../../tests/metal/cache/test_cache.cpp) uses a fake store and a fake binder and covers the slot table, the LRU order, every refusal at setup and at lookup, pins against eviction, each load failure, reuse and stale pins, quarantine, the two read priorities, prefetch cancellation, the replay against the simulator, four threads that evict and reuse slots under each other, real files through `PosixFiles`, and the fault source the replay's fault suite reads through ([fault_source.h](../../stbl/metal/cache/fault_source.h), [moe-replay.md](moe-replay.md)).
 
 On Apple silicon, with the pinned checkpoint and its stores:
 

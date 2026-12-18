@@ -115,6 +115,7 @@ struct CacheStats {
     uint64_t prefetch_skipped = 0;   // no slot could be taken for the guess
     uint64_t wasted_prefetches = 0;  // issued, not routed by their layer
     uint64_t cancelled_reads = 0;    // wasted prefetches dropped before or right after their read
+    uint64_t revived_reads = 0;      // wasted prefetches still being read when a lookup or a guess asked for them again
     uint64_t evictions = 0;
     uint64_t loads = 0;              // slots published
     uint64_t failed_loads = 0;
