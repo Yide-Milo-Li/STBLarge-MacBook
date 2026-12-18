@@ -353,7 +353,7 @@ inline void emu_tma(void *dst, const CUtensorMap *m, int c0, int c1, int c2, uin
         }
     }
     EmuBar &e = emu_bar(b);
-    e.tx -= (long)t.b1 * 128;
+    e.tx -= (long)t.b1 * (t.u4 ? 64 : 128);  // 16U4 counts the global bytes, 64 per row of 128 codes
     emu_bar_step(e);
 }
 #endif
@@ -564,7 +564,8 @@ __global__ void __launch_bounds__(THREADS, 1)
                 bar_wait(empty + buf, ((q / NS) & 1) ^ 1);
                 uint8_t *S = sm + buf * TS;
                 if (lane == 0) {
-                    bar_arrive_tx(full + buf, (uint32_t)(TW + (GU && !XT ? 0 : t.w * 128)));
+                    // the weights count their global bytes (16U4: 64 per 128-code row; the probe on the machine, 12-17), not the 128 they fill
+                    bar_arrive_tx(full + buf, (uint32_t)(TW / 2 + (GU && !XT ? 0 : t.w * 128)));
                     if constexpr (GU) {
                         tma3(S, &tA, s * kKS, t.rt * 64, sl, full + buf);
                         tma3(S + TW / 2, &tB, s * kKS, t.rt * 64, sl, full + buf);
