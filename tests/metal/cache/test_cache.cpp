@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <set>
@@ -19,6 +20,7 @@
 #include "core/crc32c.h"
 #include "metal/cache/cache_sim.h"
 #include "metal/cache/expert_cache.h"
+#include "metal/cache/fault_source.h"
 #include "metal/cache/posix_files.h"
 #include "metal/cache/route_trace.h"
 #include "metal/cache/synth_trace.h"
@@ -783,6 +785,7 @@ void test_prefetch_cancel() {
     CHECK(r.find(1, 1) == kNoSlot && r.cache->slot(s1).state == SlotState::kFree && r.binder.of(p1).empty());
     st = r.cache->stats();
     CHECK(st.cancelled_reads == 2 && st.loads == 2 && st.failed_loads == 0 && r.cache->free_slots() == 6);
+    CHECK(st.revived_reads == 0);
     r.cache->release(l);
 }
 
@@ -800,11 +803,11 @@ void test_cancelled_prefetch_wanted_again() {
     CHECK(r.cache->acquire(other, 1, a, error) && r.cache->stats().wasted_prefetches == 1);
     // The next token routes the guessed expert before the read landed: it joins the read.
     CHECK(r.cache->acquire(same, 1, b, error) && b.slots()[0].cached && !b.slots()[0].prefetched);
-    CHECK(r.cache->slot(b.slots()[0].slot).waiters == 1);
+    CHECK(r.cache->slot(b.slots()[0].slot).waiters == 1 && r.cache->stats().revived_reads == 1);
     r.store.open_gate(p1);
     CHECK(r.cache->wait(b, -1, error) == WaitResult::kReady && r.cache->wait(a, -1, error) == WaitResult::kReady);
     CHECK(r.holds(b.slots()[0]) && r.cache->slot(b.slots()[0].slot).pins == 1 && r.binder.of(p1).size() == 2);
-    CHECK(r.cache->stats().cancelled_reads == 0 && r.cache->stats().hits == 1);
+    CHECK(r.cache->stats().cancelled_reads == 0 && r.cache->stats().hits == 1 && r.cache->stats().revived_reads == 1);
     r.cache->release(a);
     r.cache->release(b);
 
@@ -814,7 +817,8 @@ void test_cancelled_prefetch_wanted_again() {
     q.store.gate(p1);
     CHECK(q.prefetch(1, {1}, error));
     q.store.wait_entered(p1);
-    CHECK(q.cache->acquire(other, 1, a, error) && q.prefetch(1, {1}, error));
+    CHECK(q.cache->acquire(other, 1, a, error) && q.cache->stats().revived_reads == 0);
+    CHECK(q.prefetch(1, {1}, error) && q.cache->stats().revived_reads == 1);
     q.store.open_gate(p1);
     q.cache->drain();
     const uint32_t s = q.find(1, 1);
@@ -1095,6 +1099,143 @@ void test_posix_files(const std::string &dir) {
     CHECK(files.read_at(0, 0, &byte, 1, error) == -1);
 }
 
+// ---- the fault source ----
+
+void test_fault_source() {
+    const uint32_t experts = 8;
+    FakeStore store(2, experts);
+    const ExpertKey target{0, 1, 3}, neighbor{0, 1, 4};
+    const SlotSource src = source_of(experts, target), next = source_of(experts, neighbor);
+    const std::vector<uint8_t> want = slot_bytes(store.key(target));
+    std::vector<uint8_t> got(kSlot);
+    std::string error;
+
+    FaultSource faults;
+    CHECK(faults.read_at(src.file, src.offset, got.data(), kSlot, error) == -1 && error.find("no inner source") != std::string::npos);
+    CHECK(faults.name(1) == "file 1");
+    faults.attach(store);
+    CHECK(faults.name(1) == "L01.bin");
+    const auto read = [&](const SlotSource &from, uint64_t at, uint64_t n) {
+        return faults.read_at(from.file, from.offset + at, got.data() + at, n, error);
+    };
+    // Unarmed, it changes nothing.
+    CHECK(read(src, 0, kSlot) == static_cast<int64_t>(kSlot) && got == want && faults.fired() == 0);
+
+    // error: the target's next load fails, another slot's does not, and the load after is clean.
+    ReadFault f;
+    f.kind = ReadFaultKind::kError;
+    f.file = src.file;
+    f.offset = src.offset;
+    f.bytes = kSlot;
+    faults.arm(f);
+    CHECK(read(next, 0, kSlot) == static_cast<int64_t>(kSlot) && faults.fired() == 0);
+    CHECK(read(src, 0, kSlot) == -1 && error == "injected read error" && faults.fired() == 1);
+    CHECK(read(src, 0, kSlot) == static_cast<int64_t>(kSlot) && got == want && faults.fired() == 1);
+    // The same range in another file is not the target.
+    faults.arm(f);
+    CHECK(faults.read_at(0, src.offset, got.data(), kSlot, error) == static_cast<int64_t>(kSlot) && faults.fired() == 0);
+
+    // short: the file seems to end 40 bytes into the slot, however the reads are cut.
+    f.kind = ReadFaultKind::kShort;
+    f.arg = 40;
+    faults.arm(f);
+    std::fill(got.begin(), got.end(), 0);
+    // The slot after the target is whole even while the target's load is the faulted one.
+    std::vector<uint8_t> beside(kSlot);
+    CHECK(read(src, 0, 30) == 30 && faults.read_at(next.file, next.offset, beside.data(), kSlot, error) == static_cast<int64_t>(kSlot));
+    CHECK(beside == slot_bytes(store.key(neighbor)) && read(src, 30, kSlot - 30) == 10 && read(src, 40, kSlot - 40) == 0);
+    CHECK(memcmp(got.data(), want.data(), 40) == 0 && got[40] == 0 && faults.fired() == 1);
+    CHECK(read(src, 0, kSlot) == static_cast<int64_t>(kSlot) && got == want);
+    f.arg = 0;
+    faults.arm(f);
+    CHECK(read(src, 0, kSlot) == 0 && faults.fired() == 1);
+
+    // flip: one bit of byte 70, in whichever read delivers it, for two loads.
+    f.kind = ReadFaultKind::kFlip;
+    f.arg = 70;
+    f.count = 2;
+    faults.arm(f);
+    std::vector<uint8_t> damaged = want;
+    damaged[70] ^= 0x01;
+    CHECK(read(src, 0, kSlot) == static_cast<int64_t>(kSlot) && got == damaged);
+    CHECK(read(src, 0, 64) == 64 && read(src, 64, kSlot - 64) == static_cast<int64_t>(kSlot - 64) && got == damaged);
+    CHECK(faults.fired() == 2 && read(src, 0, kSlot) == static_cast<int64_t>(kSlot) && got == want && faults.fired() == 2);
+
+    // stall: the load's first read starts late, and counts as fired before its delay.
+    f.kind = ReadFaultKind::kStall;
+    f.arg = 80;
+    f.count = 1;
+    faults.arm(f);
+    CHECK(!faults.wait_fired(1, 10));
+    const auto t0 = std::chrono::steady_clock::now();
+    int64_t stalled = 0;
+    std::thread reader([&] { stalled = read(src, 0, kSlot); });
+    const bool began = faults.wait_fired(1, -1);
+    reader.join();
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(began && stalled == static_cast<int64_t>(kSlot) && ms >= 80.0 && got == want && faults.wait_fired(1, 0));
+    faults.disarm();
+    CHECK(faults.fired() == 0 && read(src, 0, kSlot) == static_cast<int64_t>(kSlot));
+
+    // Under the cache: each fault is the cache's own failure, named with the key, the stage, the
+    // file and the offset, and the slot is free for the clean load that follows.
+    FakeBinder binder(store);
+    std::vector<uint8_t> buffer(4 * kSlot, 0xEE);
+    binder.buffer = buffer.data();
+    CacheConfig c = config(4, 1);
+    c.slot_bytes = kSlot;
+    c.layers = 2;
+    c.experts = experts;
+    std::unique_ptr<ExpertCache> cache;
+    CHECK(ExpertCache::create(c, buffer.data(), buffer.size(), store, faults, binder, make_lru_policy(), cache, error));
+    if (!cache) return;
+    const std::string at = "offset " + std::to_string(src.offset), half = "offset " + std::to_string(src.offset + 48),
+                      block1 = "offset " + std::to_string(src.offset + kBlock0);
+    const auto load = [&] {
+        RouteLease lease;
+        const bool ok = cache->acquire(&target, 1, lease, error) && cache->wait(lease, -1, error) == WaitResult::kReady;
+        const bool bytes = ok && memcmp(buffer.data() + lease.slots()[0].buffer_offset, want.data(), kSlot) == 0;
+        cache->release(lease);
+        return ok && bytes;
+    };
+    f.kind = ReadFaultKind::kError;
+    faults.arm(f);
+    CHECK_REFUSED(load(), error, "layer 1 expert 3", "read failed", "file L01.bin", at.c_str(), "injected read error");
+    CHECK(cache->find(target) == kNoSlot && cache->free_slots() == 4 && load() && cache->stats().failed_loads == 1);
+    // A cache of its own for each fault, so the target is read again.
+    cache.reset();
+    CHECK(ExpertCache::create(c, buffer.data(), buffer.size(), store, faults, binder, make_lru_policy(), cache, error));
+    if (!cache) return;
+    f.kind = ReadFaultKind::kShort;
+    f.arg = 48;
+    faults.arm(f);
+    CHECK_REFUSED(load(), error, "layer 1 expert 3", "read failed", half.c_str(), "short read: 48 of 96 bytes");
+    CHECK(faults.fired() == 1 && cache->find(target) == kNoSlot && load());
+    cache.reset();
+    CHECK(ExpertCache::create(c, buffer.data(), buffer.size(), store, faults, binder, make_lru_policy(), cache, error));
+    if (!cache) return;
+    f.kind = ReadFaultKind::kFlip;
+    f.arg = 70;
+    faults.arm(f);
+    CHECK_REFUSED(load(), error, "layer 1 expert 3", "crc failed", "file L01.bin", block1.c_str(), "block 1 has CRC32C");
+    CHECK(cache->find(target) == kNoSlot && binder.of(store.key(target)).size() == 4 && load());
+    cache.reset();
+    CHECK(ExpertCache::create(c, buffer.data(), buffer.size(), store, faults, binder, make_lru_policy(), cache, error));
+    if (!cache) return;
+    // A stalled read outlives the wait's deadline and still lands as a good slot.
+    f.kind = ReadFaultKind::kStall;
+    f.arg = 150;
+    faults.arm(f);
+    RouteLease lease;
+    CHECK(cache->acquire(&target, 1, lease, error));
+    CHECK(cache->wait(lease, 20, error) == WaitResult::kTimedOut && error.find("layer 1 expert 3: still loading") != std::string::npos);
+    cache->release(lease);
+    cache->drain();
+    const uint32_t s = cache->find(target);
+    CHECK(s != kNoSlot && cache->slot(s).state == SlotState::kReady && cache->slot(s).pins == 0 && cache->slot(s).waiters == 0);
+    CHECK(load() && cache->stats().failed_loads == 0 && cache->stats().loads == 1);
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -1118,6 +1259,7 @@ int main(int argc, char **argv) {
     test_prefetch_holds_and_demotes();
     test_against_simulator();
     test_threads();
+    test_fault_source();
     if (tmp) test_posix_files(argv[2]);
     if (g_failures) {
         fprintf(stderr, "%d of %d checks failed\n", g_failures, g_checks);
