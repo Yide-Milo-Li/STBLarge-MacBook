@@ -15,6 +15,7 @@ struct ModelShape {
     uint32_t heads = 0, kv_heads = 0, head_dim = 0, rotary_dim = 0;
     uint32_t index_heads = 0, index_dim = 0, index_budget = 0, index_ratio = 0;
     uint32_t ple_layer = 0, ngram_parts = 0, eos = 0;
+    uint32_t ngram_rows = 1250028;  // Rows per shard, including the pinned checkpoint's padding.
     float eps = 0, rope_theta = 0;
     std::vector<bool> qsa;  // main layers only, zero based
 };

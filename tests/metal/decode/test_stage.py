@@ -13,14 +13,17 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         ckpt = Path(temp) / "ckpt"
         fixture.build_fixture(ckpt, suite="small")
-        # The codec fixture deliberately contains NaNs. Keep those in the
-        # embedding for a refusal test and give the raw control finite values.
+        # A single NaN in the last odd word catches both incomplete scans and infinity-only checks.
         headers = fixture.parse_safetensors_headers(ckpt)
-        for name in ("mtp.fc.weight", "model.language_model.layers.0.mlp.shared_expert.down_proj.weight"):
+        for name in ("mtp.fc.weight", "model.language_model.layers.0.mlp.shared_expert.down_proj.weight",
+                     "model.language_model.embed_tokens.weight"):
             shard, _, _, offset, size = headers[name]
             with (ckpt / shard).open("r+b") as f:
                 f.seek(offset)
                 f.write(b"\x80\x3f" * (size // 2))
+                if name.endswith("embed_tokens.weight"):
+                    f.seek(offset + size - 2)
+                    f.write(b"\xc1\x7f")
         for result in fixture.run_converters(tools, ckpt):
             if result.returncode:
                 raise RuntimeError(result.stderr)

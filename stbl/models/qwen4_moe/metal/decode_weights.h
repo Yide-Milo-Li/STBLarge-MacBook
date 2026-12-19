@@ -28,4 +28,11 @@ bool stage_decode_weights(const stbl::metal::compute::Dispatcher &device,
                           const stbl::metal::weights::WeightStore &store, DecodeWeights &out,
                           stbl::metal::compute::ComputeError &err);
 
+#ifdef STBL_DECODE_FIXTURE
+// The host fixture supplies a small geometry. Production builds always check the pinned config.
+bool stage_decode_fixture(const stbl::metal::compute::Dispatcher &device,
+                          const stbl::metal::weights::WeightStore &store, const ModelShape &shape,
+                          DecodeWeights &out, stbl::metal::compute::ComputeError &err);
+#endif
+
 }  // namespace stbl::models::qwen4_moe::metal

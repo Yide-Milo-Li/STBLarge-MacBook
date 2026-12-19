@@ -10,6 +10,36 @@
 using namespace stbl::models::qwen4_moe::metal;
 using namespace stbl::metal::compute;
 
+static void test_bf16_metadata() {
+    const DecodeTensor t{"projection", WeightKind::kExpert, {2, 8, 512}};
+    stbl::metal::weights::SourceTensorInfo a;
+    a.name = t.name;
+    a.rank = 3;
+    a.experts = 2;
+    a.rows = 8;
+    a.k = 512;
+    a.nbytes = 2 * 8 * 512 * 2;
+    a.dtype = DT_BF16;
+    ComputeError err;
+    assert(check_tensor(t, a, err));
+    // Isolate each metadata check, including rank with a valid trailing matrix.
+    auto reject = [&](auto field, auto value) {
+        auto bad = a;
+        bad.*field = value;
+        assert(!check_tensor(t, bad, err) && err.field == "source_shape");
+    };
+    using Info = decltype(a);
+    reject(&Info::dtype, ~0u);
+    reject(&Info::nbytes, a.nbytes - 2);
+    reject(&Info::experts, 1);
+    reject(&Info::rows, 4);
+    reject(&Info::k, 256);
+    auto matrix = a;
+    matrix.rank = 2;
+    matrix.rows = 2;
+    assert(!check_tensor(t, matrix, err) && err.field == "source_shape");
+}
+
 static void test_bindings() {
     F11KBindingTable table;
     ComputeError err;
@@ -31,6 +61,7 @@ static void test_bindings() {
 int main(int argc, char **argv) {
     assert(argc == 2);
     test_bindings();
+    test_bf16_metadata();
     CkptMeta g;
     std::string why;
     assert(g.open(argv[1], why));
@@ -41,13 +72,18 @@ int main(int argc, char **argv) {
     assert(s.eps == 1e-6f && s.rope_theta == 10000000 && s.rotary_dim == 64);
     for (size_t i = 0; i < s.qsa.size(); ++i) assert(s.qsa[i] == (i % 4 == 3));
     std::set<std::string> names;
+    size_t output_projections = 0;
     for (const auto &t : decode_tensors(s)) {
         assert(names.insert(t.name).second);
+        if (t.name.find(".self_attn.o_proj.weight") != std::string::npos) {
+            assert(t.kind == WeightKind::kResident);
+            ++output_projections;
+        }
         std::cout << t.name << (t.kind == WeightKind::kHash ? " I64" : " BF16");
         for (auto n : t.shape) std::cout << ' ' << n;
         std::cout << '\n';
     }
-    assert(names.size() == 1102);
+    assert(names.size() == 1102 && output_projections == 10);
     stbl::metal::weights::SourceTensorInfo a;
     a.name = "hash";
     a.rank = 1;
@@ -63,6 +99,13 @@ int main(int argc, char **argv) {
         auto bad = g;
         bad.kv[item.first] = {item.first == "eos_token_id" ? "248320" : "0"};
         assert(!model_shape(bad, s, err));
+    }
+    for (auto key : {"rms_norm_eps", "rope_parameters.rope_theta", "rope_parameters.partial_rotary_factor"}) {
+        for (auto value : {"nan", "inf", "-1"}) {
+            auto bad = g;
+            bad.kv[key] = {value};
+            assert(!model_shape(bad, s, err) && err.message == "invalid rotary parameters or normalization epsilon");
+        }
     }
     for (auto ids : {std::vector<std::string>{"1"}, {"41"}, {"2", "3"}}) {
         auto bad = g;

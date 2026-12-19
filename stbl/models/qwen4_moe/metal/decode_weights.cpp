@@ -61,16 +61,10 @@ bool stage_resident(const Dispatcher &device, const WeightStore &store, const De
     return true;
 }
 
-bool stage_decode_weights(const Dispatcher &device, const WeightStore &store, DecodeWeights &out,
-                          ComputeError &err) {
+static bool stage_inventory(const Dispatcher &device, const WeightStore &store, ModelShape shape,
+                            DecodeWeights &out, ComputeError &err) {
     DecodeWeights staged;
-    CkptMeta meta;
-    std::string why;
-    if (!meta.open(store.catalog().checkpoint_dir, why)) {
-        err = {"config", why};
-        return false;
-    }
-    if (!model_shape(meta, staged.shape, err)) return false;
+    staged.shape = std::move(shape);
     VerifyReport report;
     if (!store.verify(VerifyMode::kSample, 1, report)) {
         err = {"verify", report.failures.empty() ? "sample verification failed" : report.failures.front().message};
@@ -96,7 +90,7 @@ bool stage_decode_weights(const Dispatcher &device, const WeightStore &store, De
             }
         }
     }
-    const int64_t rows = staged.ngrams.front().length / 256 * staged.ngrams.size();
+    const int64_t rows = int64_t(staged.shape.ngram_rows) * staged.shape.ngram_parts;
     for (size_t i = 0; i < staged.sizes.size(); ++i) {
         if (staged.offsets[i] < 0 || staged.sizes[i] <= 0 || staged.offsets[i] > rows - staged.sizes[i]) {
             err = {"hash", "n-gram head exceeds the table at index " + std::to_string(i)};
@@ -106,5 +100,25 @@ bool stage_decode_weights(const Dispatcher &device, const WeightStore &store, De
     out = std::move(staged);
     return true;
 }
+
+bool stage_decode_weights(const Dispatcher &device, const WeightStore &store, DecodeWeights &out,
+                          ComputeError &err) {
+    CkptMeta meta;
+    std::string why;
+    if (!meta.open(store.catalog().checkpoint_dir, why)) {
+        err = {"config", why};
+        return false;
+    }
+    ModelShape shape;
+    if (!model_shape(meta, shape, err)) return false;
+    return stage_inventory(device, store, std::move(shape), out, err);
+}
+
+#ifdef STBL_DECODE_FIXTURE
+bool stage_decode_fixture(const Dispatcher &device, const WeightStore &store, const ModelShape &shape,
+                          DecodeWeights &out, ComputeError &err) {
+    return stage_inventory(device, store, shape, out, err);
+}
+#endif
 
 }  // namespace stbl::models::qwen4_moe::metal

@@ -27,7 +27,7 @@ static void check_policy(const Dispatcher &d) {
           "GD not selected");
 }
 
-static void probe(Dispatcher &d, bool mock) {
+static void probe(Dispatcher &d, const std::string &kernels, bool mock, bool guards_only) {
     ComputeError err;
     constexpr uint32_t n = 8192, bytes = 2 * n;
     DeviceBuffer a, b;
@@ -67,19 +67,39 @@ static void probe(Dispatcher &d, bool mock) {
     REQUIRE(d.wait(other, timing, err));
     REQUIRE(d.wait(conflict, timing, err));
 
-    for (int fault = 0; fault < 7; ++fault) {
+    std::unique_ptr<Dispatcher> peer;
+    DeviceBuffer foreign;
+    REQUIRE(Dispatcher::create(kernels, "", peer, err));
+    REQUIRE(peer->alloc_shared(2 * bytes, foreign, err));
+    const KernelBuffer src{&a, a.slice(0, bytes), false}, dst{&b, b.slice(0, bytes), true};
+    uint32_t params[1024] = {};
+    auto reject = [&](const char *field, KernelBuffer input, KernelGrid grid = {64, 128},
+                      size_t size = 4, const char *lib = "probe", const char *fn = "probe_xor",
+                      bool missing_params = false) {
         CommandBatch bad;
         REQUIRE(d.begin_batch(bad, err));
         REQUIRE(encode(bad, a, b, 0));
-        KernelBuffer args[] = {{&a, a.slice(0, bytes), false}, {&b, b.slice(0, bytes), true}};
-        uint32_t mask = 0;
-        if (fault == 0) args[1].slice.offset_bytes = UINT64_MAX - 3;
-        if (fault == 1) args[1] = {&a, a.slice(0, bytes), true};
-        if (fault == 2) args[0].slice.buffer_id = b.id();
-        check(!d.encode_kernel(bad, fault == 3 ? "missing" : "probe", fault == 4 ? "bad" : "probe_xor",
-                               args, 2, fault == 5 ? nullptr : &mask, 4, {64, fault == 6 ? 0u : 128u}, err)
-              && !d.commit(bad, err), "failed encode left a committable batch");
-    }
+        KernelBuffer args[] = {input, dst};
+        const bool accepted = d.encode_kernel(bad, lib, fn, args, 2, missing_params ? nullptr : params,
+                                              size, grid, err);
+        check(!accepted && err.field == field, std::string("expected rejection at ") + field + ", got " + err.format());
+        check(!d.commit(bad, err), "failed encode left a committable batch");
+    };
+    reject("buffer", {&a, a.slice(UINT64_MAX - 3, bytes), false});
+    reject("overlap", {&b, b.slice(0, bytes), false});
+    // The forged ID refers to a disjoint slice, so the overlap check cannot mask a missing identity check.
+    reject("buffer", {&a, b.slice(bytes, bytes), false});
+    reject("buffer", {&foreign, foreign.slice(bytes, bytes), false});
+    reject("library", src, {64, 128}, 4, "missing");
+    reject("kernel_function", src, {64, 128}, 4, "probe", "bad");
+    reject("arguments", src, {64, 128}, 4, "probe", "probe_xor", true);
+    reject("arguments", src, {64, 128}, sizeof(params));
+    reject("grid", src, {64, 0});
+    reject("grid", src, {0, 128});
+    reject("grid", src, {1, UINT32_MAX});
+    reject("grid", src, {UINT32_MAX / 128 + 1, 128});
+    std::cout << "PASS auxiliary guards\n";
+    if (guards_only) return;
 
     for (int count : {1, 16, 64}) {
         for (int repeat = mock ? -2 : -128; repeat < (mock ? 1 : 20); ++repeat) {
@@ -151,20 +171,35 @@ static std::vector<uint16_t> time_sublayer(Dispatcher &d, const weights::WeightS
     req.scratch_slice = scratch.slice(0, scratch.bytes());
     // Each new stream reads the exception list before the GPU runs again.
     // On the M5 Pro the first several dozen submissions still showed ramp-up.
+    using Clock = std::chrono::steady_clock;
+    using Us = std::chrono::duration<double, std::micro>;
+    struct Sample { double gpu, wall, encode, start; };
+    std::vector<Sample> samples;
+    samples.reserve(200);
+    const auto origin = Clock::now();
     for (int i = -512; i < 200; ++i) {
         CommandBatch batch;
         MoeSublayerPlan plan;
         GemvTiming t;
+        const auto start = Clock::now();
         REQUIRE(d.begin_batch(batch, err));
         REQUIRE(encode_moe_sublayer(d, batch, req, plan, err));
+        const auto encoded = Clock::now();
         REQUIRE(d.commit(batch, err));
         if (!d.wait(batch, t, err)) {
             stream->cache().quarantine(lease);
             throw std::runtime_error(err.format());
         }
-        if (i >= 0) std::cout << "sublayer " << loaded << " " << run << " " << i << " " << t.gpu_seconds * 1e6 << "\n";
+        if (i >= 0) samples.push_back({t.gpu_seconds * 1e6, t.wall_seconds * 1e6,
+                                      Us(encoded - start).count(), Us(start - origin).count()});
     }
     stream->cache().release(lease);
+    // Keep stdout and its periodic flushes out of the measured loop.
+    for (size_t i = 0; i < samples.size(); ++i) {
+        const auto &s = samples[i];
+        std::cout << "sublayer " << loaded << " " << run << " " << i << " " << s.gpu
+                  << " " << s.wall << " " << s.encode << " " << s.start << "\n";
+    }
     auto *y = static_cast<uint16_t *>(output.contents());
     return std::vector<uint16_t>(y, y + 2048);
 }
@@ -190,10 +225,16 @@ static void check_stage(Dispatcher &d, const std::string &path) {
         check(buffer.bytes() == raw.size() && !memcmp(buffer.contents(), raw.data(), raw.size()), "staging mismatch");
     }
     const auto id = buffer.id();
+    DecodeTensor wrong{"mtp.fc.weight", WeightKind::kExpert, {16, 64}};
+    check(!stage_resident(d, *store, wrong, buffer, err) && err.field == "kind", "expert accepted as raw");
+    // The raw matrix is valid BF16 but absent from the resident manifest.
+    wrong.kind = WeightKind::kResident;
+    check(!stage_resident(d, *store, wrong, buffer, err) && err.field == "locate_resident", "manifest bypassed");
     DecodeTensor bad{"model.language_model.embed_tokens.weight", WeightKind::kRaw, {32, 16}};
     check(!stage_resident(d, *store, bad, buffer, err) && err.field == "source_shape", "transposed tensor");
     bad.shape = {16, 32};
-    check(!stage_resident(d, *store, bad, buffer, err) && err.field == "nonfinite", "nonfinite source");
+    check(!stage_resident(d, *store, bad, buffer, err) && err.field == "nonfinite" &&
+          err.message == bad.name + " at word 511", "nonfinite source");
     check(id == buffer.id(), "failed load replaced previous matrix");
     std::cout << "PASS staging\n";
 }
@@ -206,11 +247,11 @@ int main(int argc, char **argv) try {
         check_stage(*d, argv[4]);
         return 0;
     }
-    check(argc == 4, "expected kernels path, probe path and checkpoint or --mock");
+    check(argc == 4, "expected kernels path, probe path and checkpoint, --guards or --mock");
     const std::string path = argv[3];
-    const bool mock = path == "--mock";
+    const bool mock = path == "--mock", guards_only = path == "--guards";
     std::unique_ptr<weights::WeightStore> store;
-    if (!mock) {
+    if (!mock && !guards_only) {
         weights::Error e;
         if (!weights::WeightStore::open(path, {path + ".f11", path + ".f11res"},
                                         weights::qwen4_moe_production_spec(), store, e))
@@ -222,13 +263,18 @@ int main(int argc, char **argv) try {
         std::unique_ptr<Dispatcher> d;
         REQUIRE(Dispatcher::create(argv[1], "", d, err));
         if (!mock) check_policy(*d);
-        if (!run && !mock) {
+        if (!run && !mock && !guards_only) {
             DecodeWeights all;
+            const auto start = std::chrono::steady_clock::now();
             REQUIRE(stage_decode_weights(*d, *store, all, err));
+            const auto elapsed = std::chrono::steady_clock::now() - start;
             check(all.resident.size() == 890 && all.ngrams.size() == 128, "incomplete staging");
-            std::cout << "staged " << all.resident.size() << " " << all.ngrams.size() << "\n";
+            uint64_t bytes = 0;
+            for (const auto &item : all.resident) bytes += item.second.bytes();
+            std::cout << "staged " << all.resident.size() << " " << all.ngrams.size() << " " << bytes
+                      << " " << std::chrono::duration<double>(elapsed).count() << "\n";
         }
-        bool loaded = mock || run == 1 || run == 2;
+        bool loaded = mock || guards_only || run == 1 || run == 2;
         if (loaded) {
             auto pin = d->compiler_settings().kernel_sha256;
             REQUIRE(d->load_library("probe", argv[2], err));
@@ -239,7 +285,8 @@ int main(int argc, char **argv) try {
                   "library replaced");
             std::cout << "probe " << hash << "\n";
             if (!mock) check_policy(*d);
-            if (mock || run == 1) probe(*d, mock);
+            if (mock || guards_only || run == 1) probe(*d, argv[1], mock, guards_only);
+            if (guards_only) return 0;
         }
         if (!mock) {
             auto out = time_sublayer(*d, *store, loaded, run);
