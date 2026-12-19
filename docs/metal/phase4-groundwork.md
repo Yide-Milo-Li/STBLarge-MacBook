@@ -1,10 +1,12 @@
 # Phase 4.0 — Qwen4 single-token decode groundwork
 
-**Device acceptance is pending.** The host checks below cover metadata, loader behavior and the CPU test harness. There is no M5 Pro timing, full-checkpoint reference output or CUDA capture for this step yet.
+**Phase 4.0 passed on Apple M5 Pro.** The real checkpoint loaded, GD remained selected with an auxiliary library, and the mixed batch and all four sublayer outputs passed their checks. The CPU reference captured eight greedy predictions. Metal token decoding and the CUDA comparison remain open.
+
+The [device archive](phase4-m5pro-groundwork.json) contains the measurements, CPU reference checksums and source identities. Both candidates used base `6a628d4`. The pilot ran on Git tree `81f08f0`. Only the test harness changed for the warmed run on tree `987bb0e`, preserved in commit `c4b9d7a`. The archive also lists the SHA-256 of each changed source file with LF endings.
 
 ## Layer map
 
-The source is the [pinned configuration](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/config.json) and the [shard index](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/model.safetensors.index.json). HTTP range reads of all 33 headers matched the index's 1,466 entries. The C++ inventory matched the names, dtypes and dimensions of all 1,102 main text tensors including the head. This check read no weight payloads.
+The source is the [pinned configuration](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/config.json) and the [shard index](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/model.safetensors.index.json). Both HTTP range reads and a scan of the Mac's 33 shard headers matched the index's 1,466 entries. The C++ inventory matched the names, dtypes and dimensions of all 1,102 main text tensors including the head. The Mac also passed sample store verification and staged the real weights.
 
 | Field | Pinned value |
 |---|---|
@@ -17,6 +19,29 @@ The source is the [pinned configuration](https://huggingface.co/Qwen/Qwen4-35B-A
 | N-grams | 128 shards of 1,250,028 × 128 BF16 words, three I64 hash vectors |
 
 `stage_decode_weights` takes an open production store, runs sample verification and publishes its result only after all checks pass. The 890 resident tensors include the head. Packed matrices go through the existing CRC and BF16 word comparison. Raw BF16 tensors read directly from the checkpoint. The 80 expert tensors stay with the cache. The embedding and n-gram tables keep file IDs and absolute byte ranges, so their store must remain open. The hash vectors stay on the host.
+
+## M5 Pro measurements
+
+The 48 GiB machine ran macOS 27.3 with Apple clang 21.0.0 on AC power. No thermal or performance warnings appeared. The host test and ASan/UBSan produced identical inventories. The selection tests and kernel pin passed. One interrupted invocation ended after the header check and contributed no measurements.
+
+The pilot used five warm-up submissions per sublayer run. Some GPU times continued falling for dozens of submissions. The rerun used 512 warm-ups per sublayer and 128 per probe size. The archive keeps both sessions separate. All values below are medians in microseconds from the rerun.
+
+| Dependent dispatches per batch | CPU encoding | GPU | Commit to wait |
+|---:|---:|---:|---:|
+| 1 | 3.980 | 1.792 | 118.125 |
+| 16 | 10.500 | 19.000 | 133.333 |
+| 64 | 29.979 | 71.333 | 170.459 |
+
+Each row covers 20 batches. Between the 16- and 64-dispatch batches, each additional dependent dispatch cost about 1.09 µs on the GPU. This estimate includes the probe's memory traffic and barriers. Commit-to-wait time includes GPU execution.
+
+| Run | Auxiliary library | Sublayer GPU median (µs) | Maximum (µs) |
+|---:|---|---:|---:|
+| 0 | Unloaded | 201.792 | 3,003.50 |
+| 1 | Loaded | 196.104 | 2,035.37 |
+| 2 | Loaded | 200.875 | 2,034.75 |
+| 3 | Unloaded | 198.604 | 2,981.67 |
+
+The mean of the two run medians was 200.198 µs unloaded and 198.490 µs loaded. The 0.85% difference was smaller than the variation between repeats of either mode. The direction reversed between the two adjacent loaded/unloaded pairs. No consistent slowdown was detected. The archive retains all 800 observations, including 50 above twice their respective run median. These measurements cover one sublayer with fixed routes.
 
 ## Reproduce the checks
 
@@ -52,17 +77,16 @@ Each `floor` row gives dispatch count, repetition, CPU encoding time, GPU time a
 
 ## Outside reference
 
-Use a separate Python 3.12 environment for the CPU reference because the repository's CUDA development extra pins Transformers below 5. The runner uses eager PyTorch, memory-mapped safetensors and the same prompt encoder as `stbl/run.py`. Its only replacement module gathers n-gram rows by shard. It keeps Transformers' hash, routing, attention and recurrent arithmetic.
+The Mac ran offline with Python 3.15.2, torch 2.15.0, safetensors 0.8.0 and an existing unpacked copy of Transformers 5.27.1 on the process's `PYTHONPATH`. The default Transformers 5.23.0 lacked `qwen4_moe`. No packages were installed. Use an existing environment that provides the model. The runner uses eager PyTorch, memory-mapped safetensors and the same prompt encoder as `stbl/run.py`. Its only replacement module gathers n-gram rows by shard. It keeps Transformers' hash, routing, attention and recurrent arithmetic.
 
 ```sh
-python3 -m venv stbl/build/metal/decode/ref-env
-. stbl/build/metal/decode/ref-env/bin/activate
-python -m pip install torch==2.16.0 transformers==5.27.1 safetensors==0.8.0 'numpy>=2.5.3' 'sympy>=1.14'
-python tests/metal/decode/test_reference.py
-python ref/run_ref_qwen4_moe_cpu.py --ckpt "$CKPT" --out "$out/cpu.npz"
+HF_HUB_OFFLINE=1 python3 tests/metal/decode/test_reference.py
+HF_HUB_OFFLINE=1 python3 ref/run_ref_qwen4_moe_cpu.py --ckpt "$CKPT" --out "$out/cpu.npz"
 ```
 
-On Windows, the two-layer synthetic test matched direct Transformers execution for eight greedy IDs, full logits, routes and four residual streams. A separate shape-only load matched the official 40-layer module against all 1,102 header entries. Neither run used the released weight values. The pinned tokenizer gave 43 prompt IDs. For eight predictions, the archive should contain 50 input positions (prompt plus seven generated IDs), `streams[50,40,4,2048]`, `routes[50,40,8]` and `logits[8,248320]`. The streams follow each layer's MoE write-back.
+On Windows and the Mac, the two-layer synthetic test matched direct Transformers execution for eight greedy IDs, full logits, routes and four residual streams. On the Mac the real capture took 53.55 seconds with peak RSS of 27,569,782,784 bytes and zero swaps. PyTorch used its reference convolution and gated delta rule implementations.
+
+The 43 prompt IDs re-encoded exactly. The eight greedy IDs were `[2, 561, 78812, 314, 7745, 8394, 271, 760]`. The smallest top-two margin was 0.0625 at prediction 5. The NPZ passed CRC, shape, dtype, finiteness and argmax checks. It holds 50 input positions (prompt plus seven generated IDs), `streams[50,40,4,2048]`, `routes[50,40,8]` and `logits[8,248320]`. The streams follow each layer's MoE write-back. All 2,000 route sets had eight distinct expert IDs in range. The NPZ stays in the Mac's build directory. The device archive records its hash and per-array hashes for later comparisons.
 
 ### CUDA capture recipe
 
