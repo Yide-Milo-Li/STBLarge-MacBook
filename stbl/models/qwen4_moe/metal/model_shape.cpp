@@ -126,9 +126,8 @@ std::vector<DecodeTensor> decode_tensors(const ModelShape &s) {
             add(e + "layer_multipliers", {3}, K::kHash);
             add(e + "ngram_heads_offsets", {16}, K::kHash);
             add(e + "ngram_heads_vocab_sizes", {16}, K::kHash);
-            // Equal partitions in the pinned checkpoint include padding after the last hash bucket.
             for (uint32_t j = 0; j < s.ngram_parts; ++j)
-                add(e + "ngram_embedding.shard_" + std::to_string(j) + ".weight", {1250028, d / 16}, K::kNgram);
+                add(e + "ngram_embedding.shard_" + std::to_string(j) + ".weight", {s.ngram_rows, d / 16}, K::kNgram);
         }
         const auto m = base + "mlp.";
         add(m + "gate.weight", {s.experts, d});
