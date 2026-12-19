@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <map>
 #include <vector>
 
 #include "metal/compute/types.h"
@@ -146,7 +147,7 @@ private:
         F11KBindingToken token = kInvalidF11KBindingToken;
         F11KBlockCheck check = F11KBlockCheck::kFullScan;
     };
-    std::vector<Entry> bindings_;  // sorted by binding.offset_bytes, blocks never overlap
+    std::map<uint64_t, Entry> bindings_;  // keyed by block start, blocks never overlap
     F11KBindingToken next_token_ = 1;
 };
 

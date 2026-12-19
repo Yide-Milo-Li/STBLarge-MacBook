@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <string>
 
 #include "core/f11_format.h"
@@ -623,14 +624,15 @@ void F11KBindingTable::erase_overlapping(const F11KBinding &binding) {
     if (!checked_add_u64(binding.offset_bytes, span, end)) {
         end = UINT64_MAX;
     }
-    bindings_.erase(std::remove_if(bindings_.begin(), bindings_.end(),
-                                   [&](const Entry &e) {
-                                       // Bounds were checked when e was bound, so this cannot overflow.
-                                       const uint64_t b_end =
-                                           e.binding.offset_bytes + f11::expert_block_bytes(e.binding.rows, e.binding.k);
-                                       return e.binding.offset_bytes < end && binding.offset_bytes < b_end;
-                                   }),
-                    bindings_.end());
+    auto first = bindings_.lower_bound(binding.offset_bytes);
+    // Only the immediate predecessor can straddle the start of the new block.
+    if (first != bindings_.begin()) {
+        auto prev = std::prev(first);
+        const auto &old = prev->second.binding;
+        if (old.offset_bytes + f11::expert_block_bytes(old.rows, old.k) > binding.offset_bytes)
+            first = prev;
+    }
+    bindings_.erase(first, bindings_.lower_bound(end));
 }
 
 bool F11KBindingTable::insert_validated(const F11KBinding &binding, ComputeError &err) {
@@ -653,9 +655,7 @@ bool F11KBindingTable::insert_validated(const F11KBinding &binding, F11KBlockChe
     if (next_token_ == UINT64_MAX) {
         return set_err(err, "f11_binding", "F11 K binding token counter exhausted");
     }
-    const auto pos = std::upper_bound(bindings_.begin(), bindings_.end(), binding.offset_bytes,
-                                      [](uint64_t off, const Entry &e) { return off < e.binding.offset_bytes; });
-    bindings_.insert(pos, Entry{binding, next_token_++, check});
+    bindings_.emplace(binding.offset_bytes, Entry{binding, next_token_++, check});
     return true;
 }
 
@@ -681,28 +681,27 @@ bool F11KBindingTable::match(const BufferSlice &weights,
     err = ComputeError{};
     if (out_token) *out_token = kInvalidF11KBindingToken;
     if (out_check) *out_check = F11KBlockCheck::kFullScan;
-    const auto it = std::lower_bound(bindings_.begin(), bindings_.end(), weights.offset_bytes,
-                                     [](const Entry &e, uint64_t off) { return e.binding.offset_bytes < off; });
-    if (it == bindings_.end() || it->binding.offset_bytes != weights.offset_bytes) {
+    const auto it = bindings_.find(weights.offset_bytes);
+    if (it == bindings_.end()) {
         return set_err(err, "f11_binding",
                        "weights offset " + std::to_string(weights.offset_bytes) +
                            " has no validated F11 K binding (bind the block at load time)");
     }
-    if (it->binding.rows != rows || it->binding.k != k) {
+    if (it->second.binding.rows != rows || it->second.binding.k != k) {
         return set_err(err, "f11_binding",
                        "view shape " + std::to_string(rows) + "x" + std::to_string(k) +
-                           " differs from the validated block " + std::to_string(it->binding.rows) + "x" +
-                           std::to_string(it->binding.k));
+                           " differs from the validated block " + std::to_string(it->second.binding.rows) + "x" +
+                           std::to_string(it->second.binding.k));
     }
-    if (it->binding.exception_base != exception_base || it->binding.exception_length != exception_length) {
+    if (it->second.binding.exception_base != exception_base || it->second.binding.exception_length != exception_length) {
         return set_err(err, "f11_binding",
                        "view exception range [" + std::to_string(exception_base) + ", +" +
                            std::to_string(exception_length) + ") differs from the validated range [" +
-                           std::to_string(it->binding.exception_base) + ", +" +
-                           std::to_string(it->binding.exception_length) + ")");
+                           std::to_string(it->second.binding.exception_base) + ", +" +
+                           std::to_string(it->second.binding.exception_length) + ")");
     }
-    if (out_token) *out_token = it->token;
-    if (out_check) *out_check = it->check;
+    if (out_token) *out_token = it->second.token;
+    if (out_check) *out_check = it->second.check;
     return true;
 }
 
@@ -713,9 +712,8 @@ bool F11KBindingTable::has_token(uint64_t offset_bytes, F11KBindingToken token, 
                        "weights offset " + std::to_string(offset_bytes) +
                            " has no validated F11 K binding token");
     }
-    const auto it = std::lower_bound(bindings_.begin(), bindings_.end(), offset_bytes,
-                                     [](const Entry &e, uint64_t off) { return e.binding.offset_bytes < off; });
-    if (it == bindings_.end() || it->binding.offset_bytes != offset_bytes || it->token != token) {
+    const auto it = bindings_.find(offset_bytes);
+    if (it == bindings_.end() || it->second.token != token) {
         return set_err(err, "f11_binding",
                        "F11 K binding at offset " + std::to_string(offset_bytes) +
                            " was replaced or invalidated after encode");
