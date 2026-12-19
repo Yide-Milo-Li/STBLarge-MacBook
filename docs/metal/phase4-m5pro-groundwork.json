@@ -53,6 +53,7 @@
     "outputs_equal": true
   },
   "pilot": {
+    "samples_sha256_excluding_lf": "d9a9b036b66cccff540f43100c66c029068f92d11d65b2021a53b434b08ecc0f",
     "tree": "81f08f05199409928f772bc7a2937e419a44612b",
     "patch_sha256": "7ddeef8d30ba18e60e21cdc416037fbc757bca7652e656ee8819c2fffdbe840a",
     "run_log_sha256": "965c43ea1ff0028697afb03b097ab193ff3221e02039e61dedb55eb9f00a7fbf",
