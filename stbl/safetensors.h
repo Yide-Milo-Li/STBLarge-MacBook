@@ -16,6 +16,7 @@ struct StTensor {
     int shard = 0;
     uint64_t offset = 0;         // absolute offset of the data in the shard file
     uint64_t nbytes = 0;
+    bool is_i64 = false;  // Preserve the legacy type code (~0u) for CUDA readers.
 };
 
 struct StDir {
