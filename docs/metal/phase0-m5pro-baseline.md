@@ -222,5 +222,7 @@ During the post-run audit, the following bugs/approximations were fixed in `meta
 
 ```sh
 make -C metal clean && make -C metal
-./metal/build/phase0_bench --io-file-gb 8 --json docs/metal/phase0-m5pro-results.json
+make -C metal run
 ```
+
+`make run` writes a new result file under `metal/runs/` on every run. [phase0-m5pro-results.json](phase0-m5pro-results.json) is the run this document reports, taken with the first version of the benchmark (`c8dfdeb`), and a run no longer writes it. [phase0-runs.md](phase0-runs.md) describes the result files, the scratch files and what later versions of the benchmark added.
