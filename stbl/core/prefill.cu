@@ -343,6 +343,7 @@ struct PfReader {
     std::atomic<uint64_t> reads{0};  // (STBL_PF_FAR_BUSY reads it while the reader runs)
     std::deque<std::shared_ptr<Job>> qf;  // STBL_PF_FAR: reads far ahead (taken only while no other read waits)
     std::atomic<uint64_t> reads_far{0};   // STBL_PF_FAR_GATE: of reads, those taken from qf
+    std::atomic<uint64_t> ahead{0}, up{0}, held{0};  // STBL_PF_SCHED_PRIO: demand reads queued before guesses, guesses moved up, held back
 };
 // STBL_PF_SCHED_PRIO: a prefill demand read's pieces (counter w) into the global demand queue before the first waiting piece of a
 // guess in flight (spec: their counters), in their own order (as uring_submit queues them, else).
@@ -434,7 +435,7 @@ void pf_reader_loop(stbl_model *m, PfReader *r) {
         }
         if (prio)  // a guess its layer has routed: its pieces still waiting move before the guesses'
             for (auto &f : fl)
-                if (f.spec && f.j->want.load()) pf_pieces_up(m, *f.w, specs(f.w.get())), f.spec = false;
+                if (f.spec && f.j->want.load()) pf_pieces_up(m, *f.w, specs(f.w.get())), f.spec = false, r->up++;
         std::shared_ptr<PfReader::Job> next;
         bool far = false, spec = false;
         {
@@ -457,12 +458,12 @@ void pf_reader_loop(stbl_model *m, PfReader *r) {
             if (left > 0 && left + (int)ps.size() > std::max((int)ps.size(), std::max(1, m->ur->depth / 2))) {
                 std::lock_guard<std::mutex> lk(r->mu);
                 (far ? r->qf : r->qp).push_front(next);  // (back where it was: the pass may drop it there)
-                next = nullptr;
+                next = nullptr, r->held++;
             }
         }
         if (next) {
             fl.push_back({next, std::make_unique<UrWait>(), far, spec});
-            if (prio && !spec) pf_submit_ahead(m, ps, *fl.back().w, specs(fl.back().w.get()));
+            if (prio && !spec) pf_submit_ahead(m, ps, *fl.back().w, specs(fl.back().w.get())), r->ahead++;
             else uring_submit(m, ps, *fl.back().w);
         } else if (!fl.empty()) {
             std::this_thread::sleep_for(std::chrono::microseconds(50));

@@ -1511,8 +1511,10 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     if (sched)  // STBL_PF_SCHED
         fprintf(stderr, "stbl: STBL_PF_SCHED=1: a pass of %d positions: %lu reads joined the cache after their layer, %lu guesses read and not "
                 "routed went back to the free slots, %lu queued reads ahead dropped at their layer; slots from the layers run and the current "
-                "layer's unrouted experts (the coldest first) %lu, through take_slot %lu (of at most %d)\n", n, sc_join, sc_drop, sc_cancel,
-                td_done, sc_take, p.pool_n);
+                "layer's unrouted experts (the coldest first) %lu, through take_slot %lu (of at most %d); STBL_PF_SCHED_PRIO=%d (demand reads queued "
+                "before guesses %llu, routed guesses moved up %llu, guesses held back %llu) STBL_PF_SCHED_USE=%d\n", n, sc_join, sc_drop, sc_cancel,
+                td_done, sc_take, p.pool_n, (int)pf_sched_prio(), (unsigned long long)rd.ahead.load(), (unsigned long long)rd.up.load(),
+                (unsigned long long)rd.held.load(), (int)pf_sched_use());
     if (led) {  // STBL_PF_LEDGER
         unsigned long t = 0, ca = 0, h = 0, o = 0, ho = 0;
         std::string per;
