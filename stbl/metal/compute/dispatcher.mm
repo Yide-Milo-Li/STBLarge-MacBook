@@ -10,6 +10,7 @@ using StblMTLBuffer = id<MTLBuffer>;
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -515,8 +516,8 @@ bool disjoint_writes(const SliceUse *uses, size_t count, ComputeError &err) {
 
 struct EncoderState {
     id<MTLComputePipelineState> pso = nil;
-    id<MTLBuffer> buf[9] = {};
-    uint64_t off[9] = {};
+    id<MTLBuffer> buf[31] = {};
+    uint64_t off[31] = {};
     std::vector<SliceUse> wave_uses;
 
     void prepare_wave(id<MTLComputeCommandEncoder> enc, const SliceUse *new_uses, size_t n_new, bool tiled = false) {
@@ -716,6 +717,13 @@ bool CommandBatch::in_flight() const {
 }
 
 struct Dispatcher::Impl {
+    struct Auxiliary {
+        std::string hash;
+        std::map<std::string, id<MTLComputePipelineState>> pipelines;
+    };
+    MTLCompileOptions *options = nil;
+    std::mutex library_mu;
+    std::map<std::string, Auxiliary> libraries;
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLLibrary> library = nil;
@@ -917,6 +925,7 @@ bool Dispatcher::create(const std::string &kernels_path,
 #pragma clang diagnostic pop
         }
 
+        impl->options = opts;
         impl->settings.kernel_sha256 = sha256_bytes_hex(kernel_src);
         if (!phase0_src.empty()) {
             impl->settings.phase0_kernel_sha256 = sha256_bytes_hex(phase0_src);
@@ -1806,6 +1815,91 @@ bool Dispatcher::encode_combine(CommandBatch &batch,
     b->enc_state.prepare_wave(b->enc, du, dn);
     impl_->encode_combine(b->enc, &b->enc_state, view, bufs);
     append_unique_uses(b->uses, du, dn);
+    ++b->dispatches;
+    return true;
+}
+
+bool Dispatcher::load_library(const std::string &name, const std::string &path, ComputeError &err) {
+    err = {};
+    if (name.empty()) return set_err(err, "library", "empty library name");
+    std::string source;
+    if (!read_file_string(path, source, "library", err)) return false;
+    @autoreleasepool {
+        NSString *src = [[NSString alloc] initWithBytes:source.data() length:source.size()
+                                               encoding:NSUTF8StringEncoding];
+        if (!src || !src.length) return set_err(err, "library", "expected nonempty UTF-8 source");
+        NSError *error = nil;
+        id<MTLLibrary> lib = [impl_->device newLibraryWithSource:src options:impl_->options error:&error];
+        if (!lib) return set_err(err, "compile", error ? error.localizedDescription.UTF8String : "MSL error");
+        Impl::Auxiliary aux;
+        aux.hash = sha256_bytes_hex(source);
+        for (NSString *fn in lib.functionNames) {
+            uint32_t width = 0, limit = 0;
+            if (!make_checked_pso(impl_->device, lib, fn, 1, 32, aux.pipelines[fn.UTF8String],
+                                  width, limit, err)) return false;
+        }
+        if (aux.pipelines.empty()) return set_err(err, "library", "no kernels");
+        std::lock_guard<std::mutex> lock(impl_->library_mu);
+        if (!impl_->libraries.emplace(name, std::move(aux)).second)
+            return set_err(err, "library", "duplicate library name");
+        return true;
+    }
+}
+
+std::string Dispatcher::library_sha256(const std::string &name) const {
+    std::lock_guard<std::mutex> lock(impl_->library_mu);
+    auto it = impl_->libraries.find(name);
+    return it == impl_->libraries.end() ? "" : it->second.hash;
+}
+
+bool Dispatcher::encode_kernel(CommandBatch &batch, const std::string &library, const std::string &function,
+                               const KernelBuffer *buffers, size_t count, const void *params, size_t param_bytes,
+                               KernelGrid grid, ComputeError &err) const {
+    auto *b = impl_->open_batch(batch, err);
+    if (!b) return false;
+    auto reject = [&](const char *field, const char *why) {
+        b->fail_encoding();
+        return set_err(err, field, why);
+    };
+    id<MTLComputePipelineState> pso = nil;
+    {
+        std::lock_guard<std::mutex> lock(impl_->library_mu);
+        auto lib = impl_->libraries.find(library);
+        if (lib == impl_->libraries.end()) return reject("library", "unknown library");
+        auto fn = lib->second.pipelines.find(function);
+        if (fn == lib->second.pipelines.end()) return reject("kernel_function", "unknown kernel");
+        pso = fn->second;
+    }
+    if (!grid.groups || !grid.threads_per_group || grid.threads_per_group > pso.maxTotalThreadsPerThreadgroup ||
+        grid.groups > UINT32_MAX / grid.threads_per_group)
+        return reject("grid", "invalid dispatch dimensions");
+    if (!buffers || !count || count > (param_bytes ? 30u : 31u) || param_bytes >= 4096 ||
+        bool(params) != bool(param_bytes))
+        return reject("arguments", "invalid buffer count or inline parameters");
+    SliceUse uses[31];
+    for (size_t i = 0; i < count; ++i) {
+        const auto &arg = buffers[i];
+        const auto &s = arg.slice;
+        if (!impl_->check_buf_matches(arg.buffer, s, "buffer", err) ||
+            !validate_buffer_slice(s, 1, 4, "buffer", err)) {
+            b->fail_encoding();
+            return false;
+        }
+        uses[i] = {s, arg.write};
+    }
+    if (!disjoint_writes(uses, count, err)) {
+        b->fail_encoding();
+        return false;
+    }
+    auto &state = b->enc_state;
+    state.prepare_wave(b->enc, uses, count);
+    state.set_pso(b->enc, pso);
+    for (size_t i = 0; i < count; ++i)
+        state.set_buf(b->enc, i, buffers[i].buffer->impl_->mtl_buf, buffers[i].slice.offset_bytes);
+    if (param_bytes) state.set_bytes(b->enc, count, params, param_bytes);
+    [b->enc dispatchThreadgroups:MTLSizeMake(grid.groups, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(grid.threads_per_group, 1, 1)];
+    append_unique_uses(b->uses, uses, count);
     ++b->dispatches;
     return true;
 }

@@ -35,6 +35,19 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Arguments occupy consecutive Metal buffer slots. A writable slice covers both
+// reads and writes for an in-place kernel. Separate arguments may only alias for reads.
+struct KernelBuffer {
+    const DeviceBuffer *buffer;
+    BufferSlice slice;
+    bool write;
+};
+
+struct KernelGrid {
+    uint32_t groups;
+    uint32_t threads_per_group;
+};
+
 struct ProjectionBuffers {
     const DeviceBuffer *weights = nullptr;
     const DeviceBuffer *exceptions = nullptr;
@@ -183,6 +196,16 @@ public:
     const CompilerSettings &compiler_settings() const;
     bool has_resident_kernels() const;
     bool has_phase0_controls() const;
+
+    // Names are immutable once loaded. Auxiliary sources have independent hashes.
+    bool load_library(const std::string &name, const std::string &path, ComputeError &err);
+    std::string library_sha256(const std::string &name) const;
+
+    // The caller checks the function ABI and declares the entire accessed range at
+    // each slot. Optional inline parameters follow the last buffer and are copied.
+    bool encode_kernel(CommandBatch &batch, const std::string &library, const std::string &function,
+                       const KernelBuffer *buffers, size_t count, const void *params, size_t param_bytes,
+                       KernelGrid grid, ComputeError &err) const;
 
     // Allocates a shared buffer owned by this Dispatcher; another Dispatcher refuses operations on it.
     bool alloc_shared(uint64_t bytes, DeviceBuffer &out, ComputeError &err) const;
