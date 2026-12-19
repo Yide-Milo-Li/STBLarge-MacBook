@@ -1015,6 +1015,7 @@ struct GateCase {
     int total_groups = 0;
     size_t bit_mismatches = 0;
     bool compares_gemv = false;  // the all-patterns case only decodes
+    int nonfinite_rows = 0;
     uint32_t max_ulp = 0;
     double max_abs_diff = 0;
     double max_rel_fp64 = 0;
@@ -1065,6 +1066,10 @@ GateResult run_correctness_gate(const MetalCtx& ctx, const RunOptions& opt) {
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                fprintf(stderr, "FATAL: Metal decode check failed\n");
+                exit(1);
+            }
         }
         const uint16_t* got = static_cast<const uint16_t*>([outBuf contents]);
         size_t mismatches = 0;
@@ -1188,6 +1193,10 @@ GateResult run_correctness_gate(const MetalCtx& ctx, const RunOptions& opt) {
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                fprintf(stderr, "FATAL: Metal GEMV check failed on %s\n", ts.name);
+                exit(1);
+            }
         }
 
         const uint16_t* dec_gpu = static_cast<const uint16_t*>([decBuf contents]);
@@ -1200,7 +1209,13 @@ GateResult run_correctness_gate(const MetalCtx& ctx, const RunOptions& opt) {
         uint32_t max_ulp = 0;
         double max_abs_diff = 0.0;
         double max_rel_cpu = 0.0;
+        int nonfinite_rows = 0;
         for (int r = 0; r < ts.rows; ++r) {
+            // Matching NaN bit patterns have zero ULP distance and std::max can discard NaNs.
+            if (!std::isfinite(y_bf16[r]) || !std::isfinite(y_f11[r])) {
+                ++nonfinite_rows;
+                continue;
+            }
             double cpu_ref = 0.0;
             for (int c = 0; c < ts.k; ++c) {
                 cpu_ref += static_cast<double>(x_vec[c]) * static_cast<double>(bf16_to_f32(orig[static_cast<size_t>(r) * ts.k + c]));
@@ -1222,18 +1237,20 @@ GateResult run_correctness_gate(const MetalCtx& ctx, const RunOptions& opt) {
         gc.total_groups = total_groups;
         gc.bit_mismatches = bit_mismatches;
         gc.compares_gemv = true;
+        gc.nonfinite_rows = nonfinite_rows;
         gc.max_ulp = max_ulp;
         gc.max_abs_diff = max_abs_diff;
         gc.max_rel_fp64 = max_rel_cpu;
-        gc.pass = (bit_mismatches == 0 && max_ulp <= kGateMaxUlp && max_rel_cpu <= kGateMaxRelFp64);
+        gc.pass = (bit_mismatches == 0 && nonfinite_rows == 0 &&
+                   max_ulp <= kGateMaxUlp && max_rel_cpu <= kGateMaxRelFp64);
         gate.pass = gate.pass && gc.pass;
         gate.cases.push_back(gc);
         if (gc.pass) {
             printf("PASS [%s] : exc=%.2f%% (%d/%d fallback) | 0/%zu dec | max_ulp=%u (abs=%g) | vs FP64=%.2e\n",
                    ts.name, exc_pct, fallback_groups, total_groups, n, max_ulp, max_abs_diff, max_rel_cpu);
         } else {
-            fprintf(stderr, "FAIL [%s] : exc=%.2f%% | %zu/%zu dec | max_ulp=%u (limit %u) | vs FP64=%.2e (limit %.0e)\n",
-                    ts.name, exc_pct, bit_mismatches, n, max_ulp, kGateMaxUlp, max_rel_cpu, kGateMaxRelFp64);
+            fprintf(stderr, "FAIL [%s] : exc=%.2f%% | %zu/%zu dec | %d nonfinite rows | max_ulp=%u (limit %u) | vs FP64=%.2e (limit %.0e)\n",
+                    ts.name, exc_pct, bit_mismatches, n, nonfinite_rows, max_ulp, kGateMaxUlp, max_rel_cpu, kGateMaxRelFp64);
         }
     }
     printf("\n");
@@ -1252,6 +1269,7 @@ std::string gate_json(const GateResult& gate) {
             {"bit_mismatches", std::to_string(gc.bit_mismatches)},
         };
         if (gc.compares_gemv) {
+            kv.push_back({"nonfinite_rows", std::to_string(gc.nonfinite_rows)});
             kv.push_back({"fallback_groups", std::to_string(gc.fallback_groups)});
             kv.push_back({"simd_groups", std::to_string(gc.total_groups)});
             kv.push_back({"max_ulp_bf16_vs_f11", std::to_string(gc.max_ulp)});
@@ -1573,7 +1591,10 @@ void allocate_cold_prng_file(const std::string& path, int file_gb, uint64_t seed
         fprintf(stderr, "FATAL: scratch file: %s\n", err.c_str());
         exit(1);
     }
-    fcntl(wfd, F_NOCACHE, 1);
+    if (fcntl(wfd, F_NOCACHE, 1) < 0) {
+        perror("FATAL: F_NOCACHE on scratch file");
+        exit(1);
+    }
     double write_s = 0.0;
     auto t0 = Clock::now();
     if (!phase0::write_scratch_data(wfd, file_bytes, seed, opt.data_mode, write_s, err)) {
@@ -1627,6 +1648,13 @@ bool pread_full(int fd, void* buf, size_t len, off_t off) {
     return true;
 }
 
+void configure_pread(int fd) {
+    if (fcntl(fd, F_NOCACHE, 1) < 0 || fcntl(fd, F_RDAHEAD, 0) < 0) {
+        perror("FATAL: cannot set F_NOCACHE and disable read-ahead");
+        exit(1);
+    }
+}
+
 // `pread_file` holds `file_bytes` and exists: main() wrote it, or the user named it with --io-file.
 std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, uint64_t file_bytes, int file_gb,
                           const RunOptions& opt, BenchSummary& sum) {
@@ -1637,8 +1665,7 @@ std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, ui
         perror("FATAL: open pread_file for read");
         exit(1);
     }
-    fcntl(rfd, F_NOCACHE, 1);
-    fcntl(rfd, F_RDAHEAD, 0);
+    configure_pread(rfd);
 
     // 4a. pread(F_NOCACHE) Sequential (2 GiB slices, threads = 1, 4, 8, 16)
     std::vector<std::string> seq_json;
@@ -1685,8 +1712,8 @@ std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, ui
     // Helper for pread random block throughput (exact multiple of nthreads eliminates tail wave distortion)
     // One timed pass over the given offsets on `nthreads` threads.
     auto run_pread_offsets = [&](const std::vector<uint64_t>& offs, uint64_t blk_bytes, int nthreads) -> double {
-        const int nreads = static_cast<int>(offs.size());
-        std::atomic<int> next{0};
+        const size_t nreads = offs.size();
+        std::atomic<size_t> next{0};
         std::atomic<bool> ok{true};
         auto t0 = Clock::now();
         std::vector<std::thread> th;
@@ -1694,7 +1721,7 @@ std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, ui
             th.emplace_back([&]() {
                 uint8_t* buf = static_cast<uint8_t*>(aligned_alloc(16384, (blk_bytes + 16383ULL) & ~16383ULL));
                 for (;;) {
-                    const int i = next.fetch_add(1, std::memory_order_relaxed);
+                    const size_t i = next.fetch_add(1, std::memory_order_relaxed);
                     if (i >= nreads) break;
                     if (!pread_full(rfd, buf, blk_bytes, static_cast<off_t>(offs[i]))) {
                         ok.store(false);
@@ -1800,7 +1827,6 @@ std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, ui
         const int kShufQd = 16;
         const uint64_t span = (opt.shuffle_cap_bytes > 0) ? std::min(opt.shuffle_cap_bytes, file_bytes) : file_bytes;
         std::vector<uint64_t> offs = build_shuffled_offsets(0, span, k417MiB, 4096ULL, opt.shuffle_seed);
-        offs.resize((offs.size() / kShufQd) * kShufQd);  // whole waves only, as in the random sweep
         if (offs.empty()) {
             fprintf(stderr, "FATAL: the shuffled pass has no block to read (span %llu bytes)\n", span);
             exit(1);
@@ -1939,7 +1965,7 @@ std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, ui
     // 4d. MTLIOCommandQueue Benchmarks & UBC Cache Pollution Check (Dedicated Disjoint File)
     std::string mtlio_json = "{}";
     if (ctx.mtlio_supported) {
-        printf("\n--- MTLIOCommandQueue (Dedicated Cold File, Disjoint Fisher-Yates Slices) ---\n");
+        printf("\n--- MTLIOCommandQueue (Dedicated File, Fisher-Yates Slices) ---\n");
         const int mtlio_gb = phase0::mtlio_file_gb(file_gb);
         const uint64_t mtlio_bytes = static_cast<uint64_t>(mtlio_gb) << 30;
         TempFileGuard mtlio_guard;
@@ -1956,11 +1982,17 @@ std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, ui
         NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:mtlio_guard.path.c_str()]];
         id<MTLIOFileHandle> fh = [ctx.device newIOFileHandleWithURL:url error:&err];
         if (!ioq || !fh) {
-            fprintf(stderr, "WARN: MTLIO init failed: %s\n", err ? [[err localizedDescription] UTF8String] : "unknown");
+            fprintf(stderr, "FATAL: MTLIO init failed: %s\n", err ? [[err localizedDescription] UTF8String] : "unknown");
+            exit(1);
         } else {
+            // Short runs wrap the sweep. Reserve the final GiB so the first shuffled pass
+            // never reads a slice already pulled into the file cache by that sweep.
+            const uint64_t sl_sh = mtlio_bytes - kOneGiB;
+            bool wrapped = false;
             uint64_t mtlio_cursor = 0;
             auto take_slice = [&](uint64_t len) -> uint64_t {
-                if (mtlio_cursor + len > mtlio_bytes) {
+                if (mtlio_cursor + len > sl_sh) {
+                    wrapped = true;
                     fprintf(stderr, "WARN: MTLIO slice wrapped (mtlio_gb=%d too small for disjoint sweep)\n", mtlio_gb);
                     mtlio_cursor = 0;
                 }
@@ -2064,7 +2096,8 @@ std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, ui
                         @autoreleasepool {
                             id<MTLIOCommandBuffer> cb = [ioq commandBuffer];
                             [cb loadBuffer:ringBuf offset:static_cast<NSUInteger>(slot) * k4M size:k4M sourceHandle:fh sourceHandleOffset:offs[i]];
-                            [cb addCompletedHandler:^(id<MTLIOCommandBuffer>) {
+                            [cb addCompletedHandler:^(id<MTLIOCommandBuffer> doneCb) {
+                                if (doneCb.status != MTLIOStatusComplete) st->io_errs.fetch_add(1);
                                 std::lock_guard<std::mutex> lk(st->mu);
                                 st->free_slots.push_back(slot);
                                 st->cv.notify_one();
@@ -2074,6 +2107,10 @@ std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, ui
                     }
                     std::unique_lock<std::mutex> lk(st->mu);
                     st->cv.wait(lk, [&]() { return st->free_slots.size() == 16; });
+                    if (st->io_errs.load()) {
+                        fprintf(stderr, "FATAL: MTLIO cache check failed\n");
+                        exit(1);
+                    }
                     return (static_cast<double>(nreads) * k4M / 1e9) / sec_since(t0);
                 };
 
@@ -2094,10 +2131,10 @@ std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, ui
                        sum.mtlio_populates_ubc ? "POPULATES UBC" : "BYPASSES UBC");
             }
 
-            // MTLIO QD Sweep across strictly disjoint 1 GiB cold slices
+            // MTLIO QD sweep across 1 GiB slices.
             const int mqds[] = {1, 4, 8, 16, 32};
             std::vector<std::string> mqd_json;
-            printf("MTLIO Cold Random QD Sweep (Disjoint 1 GiB Fisher-Yates Slices):\n");
+            printf("MTLIO Random QD Sweep (1 GiB Fisher-Yates Slices):\n");
             for (int i = 0; i < 5; ++i) {
                 const int qd = mqds[i];
                 const uint64_t sl2 = take_slice(kOneGiB);
@@ -2125,16 +2162,14 @@ std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, ui
             }
             const uint64_t sl_priv = take_slice(kOneGiB);
             const double m4_priv = run_mtlio_slice(k417MiB, 16, false, true, sl_priv, kOneGiB, 0x8888);
-            printf("  QD=16 | 4.17 MiB StorageModePrivate (Cold): %5.2f GB/s\n", m4_priv);
+            printf("  QD=16 | 4.17 MiB StorageModePrivate: %5.2f GB/s\n", m4_priv);
 
             // The shuffled pass of 4b' through MTLIO, on a cold slice of its own file: the same
             // blocks twice, with the file-cache counters around each pass. The UBC check above
             // reads 4 MiB blocks in file order; this is the expert workload.
             std::string mtlio_shuffled_json;
             {
-                const uint64_t sl_sh = take_slice(kOneGiB);
                 std::vector<uint64_t> sh_offs = build_shuffled_offsets(sl_sh, kOneGiB, k417MiB, 4096ULL, opt.shuffle_seed);
-                sh_offs.resize((sh_offs.size() / 16) * 16);
                 const VmSnapshot vm0 = sample_vm();
                 const double pass1 = run_mtlio_offsets(sh_offs, k417MiB, 16, false, false);
                 const VmSnapshot vm1 = sample_vm();
@@ -2148,6 +2183,7 @@ std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, ui
                     {"qd", "16"},
                     {"seed", std::to_string(opt.shuffle_seed)},
                     {"span_bytes", std::to_string(kOneGiB)},
+                    {"start_bytes", std::to_string(sl_sh)},
                     {"blocks", std::to_string(sh_offs.size())},
                     {"pass1_gbps", json_num(pass1, 2)},
                     {"pass2_same_blocks_gbps", json_num(pass2, 2)},
@@ -2156,7 +2192,7 @@ std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, ui
                 }, 8);
             }
 
-            // MTLIO N-gram 16x4KiB batch on disjoint slice
+            // MTLIO N-gram 16x4KiB batch
             Stats st_ng_mtlio;
             {
                 constexpr int kNgPer = 16;
@@ -2175,17 +2211,22 @@ std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, ui
                         }
                         [cb commit];
                         [cb waitUntilCompleted];
+                        if (cb.status != MTLIOStatusComplete) {
+                            fprintf(stderr, "FATAL: MTLIO N-gram read failed\n");
+                            exit(1);
+                        }
                     }
                     bms.push_back(sec_since(t0) * 1e3);
                 }
                 st_ng_mtlio = compute_stats(bms);
                 sum.mtlio_ngram_p50_ms = st_ng_mtlio.p50;
                 sum.mtlio_ngram_p95_ms = st_ng_mtlio.p95;
-                printf("MTLIO N-gram 16x4KiB (100x cold) : p50 %.4f ms | p95 %.4f ms | p99 %.4f ms\n",
+                printf("MTLIO N-gram 16x4KiB (100x) : p50 %.4f ms | p95 %.4f ms | p99 %.4f ms\n",
                        st_ng_mtlio.p50, st_ng_mtlio.p95, st_ng_mtlio.p99);
             }
 
             mtlio_json = json_obj({
+                {"slices_wrapped", wrapped ? "true" : "false"},
                 {"ubc_pass1_gbps", json_num(ubc_p1_gbps, 2)},
                 {"ubc_pass2_gbps", json_num(ubc_p2_gbps, 2)},
                 {"ubc_delta_external_mib", json_num(ubc_delta_ext_mb, 1)},
@@ -2262,7 +2303,7 @@ std::string run_suite_contention(const MetalCtx& ctx, const std::string& pread_f
     const double bf16_bytes = static_cast<double>(batch) * rows * k * 2.0;
 
     auto gpu_worker = [&](bool use_f11, std::atomic<bool>& go, std::atomic<bool>& stop,
-                          double& out_equiv_gbps, double& out_dur_s) {
+                          double& out_equiv_gbps) {
         while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
         const int n_batches = n_pool / batch;
         MTLSize grid = MTLSizeMake((rows + 15) / 16, batch, 1);
@@ -2315,7 +2356,7 @@ std::string run_suite_contention(const MetalCtx& ctx, const std::string& pread_f
         if (prev_cb != nil) {
             [prev_cb waitUntilCompleted];
         }
-        out_dur_s = sec_since(t0);
+        const double out_dur_s = sec_since(t0);
         out_equiv_gbps = (static_cast<double>(dispatches) * bf16_bytes / 1e9) / out_dur_s;
     };
 
@@ -2324,11 +2365,10 @@ std::string run_suite_contention(const MetalCtx& ctx, const std::string& pread_f
         perror("FATAL: open pread_file for the contention suite");
         exit(1);
     }
-    fcntl(rfd, F_NOCACHE, 1);
-    fcntl(rfd, F_RDAHEAD, 0);
+    configure_pread(rfd);
 
     auto pread_worker = [&](std::atomic<bool>& go, std::atomic<bool>& stop,
-                            double& out_gbps, double& out_dur_s) {
+                            double& out_gbps) {
         const uint64_t max_blk = (file_bytes - k417MiB) / 4096ULL;
         std::atomic<uint64_t> bytes_read{0};
         std::vector<std::thread> th;
@@ -2343,6 +2383,9 @@ std::string run_suite_contention(const MetalCtx& ctx, const std::string& pread_f
                     const off_t off = static_cast<off_t>((rng.next() % max_blk) * 4096ULL);
                     if (pread_full(rfd, buf, k417MiB, off)) {
                         bytes_read.fetch_add(k417MiB, std::memory_order_relaxed);
+                    } else {
+                        fprintf(stderr, "FATAL: contention pread failed at offset %lld\n", static_cast<long long>(off));
+                        exit(1);
                     }
                 }
                 free(buf);
@@ -2352,7 +2395,7 @@ std::string run_suite_contention(const MetalCtx& ctx, const std::string& pread_f
         while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
         auto t0 = Clock::now();
         for (auto& x : th) x.join();
-        out_dur_s = sec_since(t0);
+        const double out_dur_s = sec_since(t0);
         out_gbps = (static_cast<double>(bytes_read.load()) / 1e9) / out_dur_s;
     };
 
@@ -2362,7 +2405,7 @@ std::string run_suite_contention(const MetalCtx& ctx, const std::string& pread_f
     for (size_t i = 0; i < kCpuBuf; i += 4096) c_src[i] = c_dst[i] = 1;
 
     auto cpu_copy_worker = [&](std::atomic<bool>& go, std::atomic<bool>& stop,
-                               double& out_gbps, double& out_dur_s) {
+                               double& out_gbps) {
         constexpr int kCpuT = 8;
         std::atomic<uint64_t> bytes_moved{0};
         std::vector<std::thread> th;
@@ -2379,7 +2422,7 @@ std::string run_suite_contention(const MetalCtx& ctx, const std::string& pread_f
         while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
         auto t0 = Clock::now();
         for (auto& x : th) x.join();
-        out_dur_s = sec_since(t0);
+        const double out_dur_s = sec_since(t0);
         out_gbps = (static_cast<double>(bytes_moved.load()) / 1e9) / out_dur_s;
     };
 
@@ -2393,28 +2436,28 @@ std::string run_suite_contention(const MetalCtx& ctx, const std::string& pread_f
 
     // Solo baselines (GPU double-buffered, pread on isolated file, CPU memcpy)
     double solo_gpu_bf16 = 0, solo_gpu_f11 = 0, solo_pread = 0, solo_mtlio = 0, solo_cpu = 0;
-    double d_unused = 0, solo_mtlio_dur_s = 0, ov_b_dur_s = 0;
+    double solo_mtlio_dur_s = 0, ov_b_dur_s = 0;
     {
         std::atomic<bool> go{false}, stop{false};
-        std::thread tg(gpu_worker, false, std::ref(go), std::ref(stop), std::ref(solo_gpu_bf16), std::ref(d_unused));
+        std::thread tg(gpu_worker, false, std::ref(go), std::ref(stop), std::ref(solo_gpu_bf16));
         run_arm_timer(go, stop); tg.join();
     }
     {
         std::atomic<bool> go{false}, stop{false};
-        std::thread tg(gpu_worker, true, std::ref(go), std::ref(stop), std::ref(solo_gpu_f11), std::ref(d_unused));
+        std::thread tg(gpu_worker, true, std::ref(go), std::ref(stop), std::ref(solo_gpu_f11));
         run_arm_timer(go, stop); tg.join();
     }
     {
         VmSnapshot vm0 = sample_vm();
         std::atomic<bool> go{false}, stop{false};
-        std::thread ts(pread_worker, std::ref(go), std::ref(stop), std::ref(solo_pread), std::ref(d_unused));
+        std::thread ts(pread_worker, std::ref(go), std::ref(stop), std::ref(solo_pread));
         run_arm_timer(go, stop); ts.join();
         VmSnapshot vm1 = sample_vm();
         sum.solo_pread_dext_mb = (static_cast<double>(vm1.external_bytes) - static_cast<double>(vm0.external_bytes)) / (1024.0 * 1024.0);
     }
     {
         std::atomic<bool> go{false}, stop{false};
-        std::thread tc(cpu_copy_worker, std::ref(go), std::ref(stop), std::ref(solo_cpu), std::ref(d_unused));
+        std::thread tc(cpu_copy_worker, std::ref(go), std::ref(stop), std::ref(solo_cpu));
         run_arm_timer(go, stop); tc.join();
     }
 
@@ -2422,22 +2465,22 @@ std::string run_suite_contention(const MetalCtx& ctx, const std::string& pread_f
     double ov_a_gpu = 0, ov_a_ssd = 0;
     {
         std::atomic<bool> go{false}, stop{false};
-        std::thread tg(gpu_worker, true, std::ref(go), std::ref(stop), std::ref(ov_a_gpu), std::ref(d_unused));
-        std::thread ts(pread_worker, std::ref(go), std::ref(stop), std::ref(ov_a_ssd), std::ref(d_unused));
+        std::thread tg(gpu_worker, true, std::ref(go), std::ref(stop), std::ref(ov_a_gpu));
+        std::thread ts(pread_worker, std::ref(go), std::ref(stop), std::ref(ov_a_ssd));
         run_arm_timer(go, stop); tg.join(); ts.join();
     }
     double ov_c_gpu = 0, ov_c_cpu = 0;
     {
         std::atomic<bool> go{false}, stop{false};
-        std::thread tg(gpu_worker, true, std::ref(go), std::ref(stop), std::ref(ov_c_gpu), std::ref(d_unused));
-        std::thread tc(cpu_copy_worker, std::ref(go), std::ref(stop), std::ref(ov_c_cpu), std::ref(d_unused));
+        std::thread tg(gpu_worker, true, std::ref(go), std::ref(stop), std::ref(ov_c_gpu));
+        std::thread tc(cpu_copy_worker, std::ref(go), std::ref(stop), std::ref(ov_c_cpu));
         run_arm_timer(go, stop); tg.join(); tc.join();
     }
     double ov_d_gpu = 0, ov_d_ssd = 0;
     {
         std::atomic<bool> go{false}, stop{false};
-        std::thread tg(gpu_worker, false, std::ref(go), std::ref(stop), std::ref(ov_d_gpu), std::ref(d_unused));
-        std::thread ts(pread_worker, std::ref(go), std::ref(stop), std::ref(ov_d_ssd), std::ref(d_unused));
+        std::thread tg(gpu_worker, false, std::ref(go), std::ref(stop), std::ref(ov_d_gpu));
+        std::thread ts(pread_worker, std::ref(go), std::ref(stop), std::ref(ov_d_ssd));
         run_arm_timer(go, stop); tg.join(); ts.join();
     }
     close(rfd);
@@ -2461,7 +2504,10 @@ std::string run_suite_contention(const MetalCtx& ctx, const std::string& pread_f
         id<MTLIOCommandQueue> ioq = [ctx.device newIOCommandQueueWithDescriptor:ioDesc error:&err];
         NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:mtlio_ov_guard.path.c_str()]];
         id<MTLIOFileHandle> fh = [ctx.device newIOFileHandleWithURL:url error:&err];
-        if (ioq && fh) {
+        if (!ioq || !fh) {
+            fprintf(stderr, "FATAL: MTLIO contention setup failed\n");
+            exit(1);
+        } else {
             ran_mtlio_ov = true;
             auto mtlio_cold_worker = [&](uint64_t slice_start, uint64_t seed,
                                          std::atomic<bool>& go, std::atomic<bool>& stop,
@@ -2488,6 +2534,8 @@ std::string run_suite_contention(const MetalCtx& ctx, const std::string& pread_f
                         [cb addCompletedHandler:^(id<MTLIOCommandBuffer> doneCb) {
                             if (doneCb.status == MTLIOStatusComplete) {
                                 st->bytes_read.fetch_add(k417MiB, std::memory_order_relaxed);
+                            } else {
+                                st->io_errs.fetch_add(1);
                             }
                             std::lock_guard<std::mutex> lk(st->mu);
                             st->free_slots.push_back(slot);
@@ -2499,6 +2547,10 @@ std::string run_suite_contention(const MetalCtx& ctx, const std::string& pread_f
                 {
                     std::unique_lock<std::mutex> lk(st->mu);
                     st->cv.wait(lk, [&]() { return static_cast<int>(st->free_slots.size()) == mtlio_qd; });
+                }
+                if (st->io_errs.load()) {
+                    fprintf(stderr, "FATAL: MTLIO contention read failed\n");
+                    exit(1);
                 }
                 out_dur_s = sec_since(t0);
                 out_gbps = (static_cast<double>(st->bytes_read.load()) / 1e9) / out_dur_s;
@@ -2512,7 +2564,7 @@ std::string run_suite_contention(const MetalCtx& ctx, const std::string& pread_f
             }
             {
                 std::atomic<bool> go{false}, stop{false};
-                std::thread tg(gpu_worker, true, std::ref(go), std::ref(stop), std::ref(ov_b_gpu), std::ref(d_unused));
+                std::thread tg(gpu_worker, true, std::ref(go), std::ref(stop), std::ref(ov_b_gpu));
                 std::thread tm(mtlio_cold_worker, half_bytes, 0x33330000ULL, std::ref(go), std::ref(stop), std::ref(ov_b_ssd), std::ref(ov_b_dur_s));
                 run_arm_timer(go, stop); tg.join(); tm.join();
             }
@@ -2956,7 +3008,7 @@ std::string resolve_kernels(const std::string& explicit_path, const char* argv0)
         struct stat st{};
         return !p.empty() && stat(p.c_str(), &st) == 0;
     };
-    if (exists(explicit_path)) return explicit_path;
+    if (!explicit_path.empty()) return explicit_path;
     const char* cands[] = {
         "metal/bench/phase0_kernels.metal",
         "bench/phase0_kernels.metal",
@@ -3009,7 +3061,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next_val = [&](const char* flag) -> std::string {
-            if (i + 1 >= argc) {
+            if (i + 1 >= argc || !argv[i + 1][0] || strncmp(argv[i + 1], "--", 2) == 0) {
                 fprintf(stderr, "Missing value for %s\n", flag);
                 exit(2);
             }
@@ -3037,11 +3089,30 @@ int main(int argc, char** argv) {
         if (a == "--kernels") kernels_arg = next_val("--kernels");
         else if (a == "--io-dir") io_dir = next_val("--io-dir");
         else if (a == "--io-file") io_file = next_val("--io-file");
-        else if (a == "--io-file-gb") io_file_gb = std::max(1, std::atoi(next_val("--io-file-gb").c_str()));
+        else if (a == "--io-file-gb") {
+            const std::string v = next_val("--io-file-gb");
+            uint64_t size = 0;
+            if (!phase0::parse_u64(v, size) || size == 0 || size > INT_MAX) {
+                fprintf(stderr, "--io-file-gb requires a positive integer up to %d\n", INT_MAX);
+                return 2;
+            }
+            io_file_gb = static_cast<int>(size);
+        }
         else if (a == "--json") json_path = next_val("--json");
         else if (a == "--out-dir") out_dir = next_val("--out-dir");
         else if (a == "--overwrite") overwrite = true;
-        else if (a == "--only") only = next_val("--only");
+        else if (a == "--only") {
+            only = next_val("--only");
+            std::stringstream suites(only);
+            std::string suite;
+            do {
+                if (!std::getline(suites, suite, ',') ||
+                    !want_suite("device,memory,gemv,ssd,contention,overhead,model", suite)) {
+                    fprintf(stderr, "Invalid --only list: %s\n", only.c_str());
+                    return 2;
+                }
+            } while (!suites.eof());
+        }
         else if (a == "--keep-file") keep_file = true;
         else if (a == "--math-mode") math_mode = next_choice("--math-mode", {"default", "safe", "relaxed", "fast"});
         else if (a == "--scratch-data") {
@@ -3111,34 +3182,17 @@ int main(int argc, char** argv) {
     // The result file is reserved before the long suites, so a path that cannot be written fails
     // now. Until the result is written the file is this run's to remove.
     std::string err;
-    std::string result_path;
-    bool result_owned = true;
-    int result_fd = -1;
+    phase0::ResultFile result;
     if (json_path.empty()) {
-        result_fd = phase0::reserve_result_file(
+        result.fd = phase0::reserve_result_file(
             out_dir, phase0::result_stem(sum.gpu_name, sum.ram_bytes, started, static_cast<long>(getpid())),
-            result_path, err);
-        if (result_fd < 0) {
-            fprintf(stderr, "FATAL: result file: %s\n", err.c_str());
-            return 1;
-        }
+            result.path, err);
     } else {
-        result_path = json_path;
-        result_fd = phase0::owned_create(json_path, 0644, err);
-        if (result_fd < 0 && errno == EEXIST && overwrite) {
-            // An existing file is replaced only once the run has a result to put there.
-            result_owned = false;
-            result_fd = open(json_path.c_str(), O_WRONLY);
-            if (result_fd < 0) err = "cannot open " + json_path + " for writing: " + strerror(errno);
-        } else if (result_fd < 0 && errno == EEXIST) {
-            fprintf(stderr, "FATAL: %s exists and is not overwritten. Leave --json out to get a new file under --out-dir, "
-                            "choose another path, or pass --overwrite.\n", json_path.c_str());
-            return 1;
-        }
-        if (result_fd < 0) {
-            fprintf(stderr, "FATAL: result file: %s\n", err.c_str());
-            return 1;
-        }
+        result.reserve(json_path, overwrite, io_file, err);
+    }
+    if (result.fd < 0) {
+        fprintf(stderr, "FATAL: result file: %s\n", err.c_str());
+        return 1;
     }
 
     // The pread workloads read either a scratch file of this run or the file the user named.
@@ -3262,17 +3316,11 @@ int main(int argc, char** argv) {
     for (const JsonKV& kv : suite_kvs) root_kvs.push_back(kv);
 
     const std::string text = json_obj(root_kvs, 2) + "\n";
-    if (!result_owned && ftruncate(result_fd, 0) != 0) {
-        fprintf(stderr, "FATAL: cannot replace %s: %s\n", result_path.c_str(), strerror(errno));
+    if (!result.finish(text, err)) {
+        fprintf(stderr, "FATAL: Unable to write JSON output to %s: %s\n", result.path.c_str(), err.c_str());
         return 1;
     }
-    if (!phase0::write_all(result_fd, text, err) || close(result_fd) != 0) {
-        fprintf(stderr, "FATAL: Unable to write JSON output to %s: %s\n", result_path.c_str(),
-                err.empty() ? strerror(errno) : err.c_str());
-        return 1;
-    }
-    phase0::owned_release(result_path);  // written: from here on it stays
-    printf("Saved structured JSON results to %s\n", result_path.c_str());
+    printf("Saved structured JSON results to %s\n", result.path.c_str());
 
     if (keep_file && !opt.external_io_file && pread_ready) {
         phase0::owned_release(pread_path);

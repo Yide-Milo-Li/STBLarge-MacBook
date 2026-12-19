@@ -25,7 +25,7 @@ $(TARGET): $(SRCS) $(HDRS) bench/phase0_kernels.metal Makefile
 	$(CXX) $(CXXFLAGS) $(SRCS) $(LDFLAGS) -o $@
 
 run: $(TARGET)
-	./$(TARGET) --io-file-gb 8 --out-dir $(RUNS_DIR)
+	./$(TARGET) --io-file-gb 8 --out-dir "$(RUNS_DIR)"
 
 $(HOST_TEST): $(HOST_TEST_SRC) bench/phase0_budget.h bench/phase0_run_files.h Makefile
 	@mkdir -p build

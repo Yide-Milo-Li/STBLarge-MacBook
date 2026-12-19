@@ -48,10 +48,8 @@ struct SplitMix64 {
 // Files the run owns
 // -----------------------------------------------------------------------------
 //
-// A run removes the files it created and nothing else. Every such file is created with O_EXCL and
-// registered here first; the registry is emptied when the process exits, also through exit() on a
-// fatal error, and on SIGINT, SIGTERM and SIGHUP. A file that was there before the run is never
-// registered, so it is never removed.
+// Only successful exclusive creates enter the registry. Pin each inode until cleanup so a
+// replacement at the same path cannot inherit the original's inode number.
 
 constexpr int kMaxOwnedFiles = 8;
 
@@ -59,8 +57,10 @@ namespace detail {
 
 struct OwnedState {
     char files[kMaxOwnedFiles][PATH_MAX];
+    int pins[kMaxOwnedFiles];
     std::atomic<int> file_live[kMaxOwnedFiles];
     char dir[PATH_MAX];
+    int dir_pin;
     std::atomic<int> dir_live;
     std::atomic<int> creating;
     std::atomic<int> closing;
@@ -71,14 +71,28 @@ inline OwnedState g_owned{};
 
 inline const int kOwnedSignals[] = {SIGINT, SIGTERM, SIGHUP};
 
-// Async-signal-safe: atomics, unlink and rmdir only.
+inline bool same_file(int fd, const char *path) noexcept {
+    struct stat opened {}, named {};
+    return fstat(fd, &opened) == 0 && lstat(path, &named) == 0 &&
+           opened.st_dev == named.st_dev && opened.st_ino == named.st_ino;
+}
+
+inline void drop_file(int i, bool remove) noexcept {
+    OwnedState &s = g_owned;
+    if (s.file_live[i].exchange(0) == 0) return;
+    if (remove && same_file(s.pins[i], s.files[i])) unlink(s.files[i]);
+    close(s.pins[i]);
+}
+
+// The signal handler can call only async-signal-safe functions here.
 inline void owned_cleanup() noexcept {
     OwnedState &s = g_owned;
-    for (int i = 0; i < kMaxOwnedFiles; ++i) {
-        if (s.file_live[i].exchange(0) != 0) unlink(s.files[i]);
-    }
+    for (int i = 0; i < kMaxOwnedFiles; ++i) drop_file(i, true);
     // Fails, and leaves the directory, while a released file is still in it.
-    if (s.dir_live.exchange(0) != 0) rmdir(s.dir);
+    if (s.dir_live.exchange(0) != 0) {
+        if (same_file(s.dir_pin, s.dir)) rmdir(s.dir);
+        close(s.dir_pin);
+    }
 }
 
 // The cleanup of a process that is ending. From here on nothing new is created, so a thread that
@@ -171,30 +185,39 @@ inline int owned_create(const std::string &path, mode_t mode, std::string &err) 
         errno = ENFILE;
         return -1;
     }
-    memcpy(s.files[slot], path.c_str(), path.size() + 1);
-    s.file_live[slot].store(1);
     const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, mode);
     if (fd < 0) {
         const int open_errno = errno;
-        // Not created by this run (it may be someone else's file), so not this run's to remove.
-        s.file_live[slot].store(0);
         err = "cannot create " + path + ": " + strerror(open_errno);
         errno = open_errno;
         return -1;
     }
+    s.pins[slot] = dup(fd);
+    if (s.pins[slot] < 0) {
+        const int saved = errno;
+        if (detail::same_file(fd, path.c_str())) unlink(path.c_str());
+        close(fd);
+        err = "cannot track " + path + ": " + strerror(saved);
+        errno = saved;
+        return -1;
+    }
+    memcpy(s.files[slot], path.c_str(), path.size() + 1);
+    s.file_live[slot].store(1);
     return fd;
 }
 
 // Removes a file this run created. A path the run does not own is left alone.
 inline void owned_remove(const std::string &path) {
+    detail::CreateSection section;
+    if (section.closing()) return;
     const int slot = detail::owned_find(path);
-    if (slot >= 0 && detail::g_owned.file_live[slot].exchange(0) != 0) unlink(path.c_str());
+    if (slot >= 0) detail::drop_file(slot, true);
 }
 
 // Keeps a file this run created: it is no longer removed when the process ends.
 inline void owned_release(const std::string &path) {
     const int slot = detail::owned_find(path);
-    if (slot >= 0) detail::g_owned.file_live[slot].store(0);
+    if (slot >= 0) detail::drop_file(slot, false);
 }
 
 // Makes a private directory under `parent` for the run's scratch files. It is removed with them.
@@ -216,6 +239,12 @@ inline bool scratch_dir_create(const std::string &parent, std::string &dir, std:
     }
     if (mkdtemp(&tmpl[0]) == nullptr) {
         err = "cannot create a scratch directory under " + parent + ": " + strerror(errno);
+        return false;
+    }
+    detail::g_owned.dir_pin = open(tmpl.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (detail::g_owned.dir_pin < 0) {
+        err = "cannot track scratch directory " + tmpl + ": " + strerror(errno);
+        rmdir(tmpl.c_str());
         return false;
     }
     memcpy(detail::g_owned.dir, tmpl.c_str(), tmpl.size() + 1);
@@ -365,12 +394,13 @@ inline std::vector<uint64_t> build_random_offsets(uint64_t file_bytes, uint64_t 
     return offs;
 }
 
-// Reads that share bytes with the read before them in file order. 0 for a pass without replacement.
+// Equal-length reads overlap another read iff they overlap a neighbor in file order.
 inline size_t count_overlapping_reads(std::vector<uint64_t> offs, uint64_t blk_bytes) {
     std::sort(offs.begin(), offs.end());
     size_t n = 0;
-    for (size_t i = 1; i < offs.size(); ++i) {
-        if (offs[i] < offs[i - 1] + blk_bytes) ++n;
+    for (size_t i = 0; i < offs.size(); ++i) {
+        if ((i > 0 && offs[i] - offs[i - 1] < blk_bytes) ||
+            (i + 1 < offs.size() && offs[i + 1] - offs[i] < blk_bytes)) ++n;
     }
     return n;
 }
@@ -463,6 +493,82 @@ inline bool write_all(int fd, const std::string &data, std::string &err) {
     }
     return true;
 }
+
+// Keep the original open while staging its replacement in the same directory. A failed
+// write, close or rename leaves the old result in place and the staging file owned.
+struct ResultFile {
+    ResultFile() = default;
+    ResultFile(const ResultFile &) = delete;
+    ResultFile &operator=(const ResultFile &) = delete;
+
+    std::string path;
+    std::string staged;
+    int fd = -1;
+    int original = -1;
+
+    ~ResultFile() {
+        if (original >= 0) close(original);
+        if (fd >= 0) close(fd);
+    }
+
+    bool reserve(const std::string &name, bool overwrite, const std::string &input, std::string &err) {
+        path = name;
+        fd = owned_create(path, 0644, err);
+        if (fd >= 0) return true;
+        if (errno != EEXIST) return false;
+        if (!overwrite) {
+            err = path + " exists and is not overwritten. Choose another path or pass --overwrite.";
+            return false;
+        }
+        struct stat st {}, src {};
+        if (lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+            err = "--overwrite requires a regular file, not a symlink or special file: " + path;
+            return false;
+        }
+        if (!input.empty() && stat(input.c_str(), &src) == 0 &&
+            src.st_dev == st.st_dev && src.st_ino == st.st_ino) {
+            err = "--json and --io-file refer to the same file";
+            return false;
+        }
+        original = open(path.c_str(), O_WRONLY | O_NOFOLLOW | O_NONBLOCK);
+        if (original < 0) {
+            err = "cannot open " + path + " for writing: " + strerror(errno);
+            return false;
+        }
+        const auto slash = path.find_last_of('/');
+        const std::string prefix = slash == std::string::npos ? "" : path.substr(0, slash + 1);
+        staged = prefix + ".phase0-" + std::to_string(getpid()) + ".tmp";
+        fd = owned_create(staged, st.st_mode & 0777, err);
+        return fd >= 0;
+    }
+
+    bool finish(const std::string &data, std::string &err) {
+        if (!write_all(fd, data, err)) return false;
+        if (fsync(fd) != 0) {
+            err = std::string("sync failed: ") + strerror(errno);
+            return false;
+        }
+        const int rc = close(fd);
+        fd = -1;
+        if (rc != 0) {
+            err = std::string("close failed: ") + strerror(errno);
+            return false;
+        }
+        const std::string &written = staged.empty() ? path : staged;
+        const int slot = detail::owned_find(written);
+        if (slot < 0 || !detail::same_file(detail::g_owned.pins[slot], written.c_str()) ||
+            (original >= 0 && !detail::same_file(original, path.c_str()))) {
+            err = "result path changed during the run";
+            return false;
+        }
+        if (original >= 0 && rename(staged.c_str(), path.c_str()) != 0) {
+            err = std::string("rename failed: ") + strerror(errno);
+            return false;
+        }
+        owned_release(written);
+        return true;
+    }
+};
 
 // -----------------------------------------------------------------------------
 // Option values

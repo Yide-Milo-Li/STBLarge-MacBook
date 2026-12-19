@@ -187,6 +187,13 @@ def case_json_never_overwrites(bench, tracked):
     code, out = bench.run(d, ["--only", "model", "--json", mine, "--overwrite", "--budget-headroom-gib", "1"])
     check(code == 0, f"--overwrite replaces the file (exit {code})")
     check(load(mine)["model"]["budget"]["headroom_bytes"] == 1 << 30, "the replaced file holds the new run")
+    check(not glob.glob(os.path.join(d, ".phase0-*.tmp")), "overwrite leaves no staging files")
+    code, out = bench.run(d, ["--only", "device", "--kernels", "missing.metal"])
+    check(code == 1 and "missing.metal" in out, "an explicit missing kernel never falls back to another file")
+    for args in (["--only", "gemvv"], ["--only", "ssd,"], ["--io-file-gb", "1G"],
+                 ["--io-file-gb", "0"], ["--io-file-gb", "2147483648"], ["--io-dir", ""]):
+        code, _ = bench.run(d, args)
+        check(code == 2, f"invalid arguments rejected: {args}")
     check(not results(d), "--json writes nothing under --out-dir")
 
 
@@ -196,18 +203,22 @@ def check_ssd_result(r, external):
     check(ssd["scratch_data"] == "fresh", "scratch data is fresh by default")
     check((ssd["write_nocache_gbps"] is None) == external, "the write speed is null only when no file was written")
     sh = ssd["pread_shuffled"]
-    check(sh["blocks"] > 0 and sh["blocks"] % sh["qd"] == 0, "the shuffled pass read whole waves of blocks")
-    check(sh["blocks"] * sh["block_bytes"] <= sh["span_bytes"], "the shuffled pass stays inside its span")
+    check(sh["blocks"] == sh["span_bytes"] // sh["block_bytes"] > 0, "all whole blocks including the tail were read")
     check(sh["pass1_gbps"] > 0 and sh["pass2_same_blocks_gbps"] > 0, "both shuffled passes were timed")
     check("external_delta_mib" in sh["pass1_vm"] and "external_delta_mib" in sh["pass2_vm"],
           "each shuffled pass has its cache counters")
-    check(0 <= sh["random_sweep_overlapping_reads"] < sh["random_sweep_reads"], "the random sweep's overlaps are counted")
+    check(sh["random_sweep_overlapping_reads"] == 234 and sh["random_sweep_reads"] == 256,
+          "the 1 GiB random sweep counts both reads of each overlap")
     for row in ssd["pread_random_417mib_qd"] + ssd["pread_random_2mib_qd"] + ssd["pread_expert_sizes_qd16"]:
         ok = len(row["passes_gbps"]) == 3 and sorted(row["passes_gbps"])[1] == row["gbps"]
         check(ok, f"a pread row keeps its three passes and reports their median: {row}")
     check(len(ssd["calib_d_passes_gbps"]) == 5, "the calib protocol keeps its five passes")
     mtlio = ssd["mtlio"]
-    if r["device"]["mtlio_supported"] and mtlio:
+    if r["device"]["mtlio_supported"]:
+        ms = mtlio["shuffled"]
+        check(ms["blocks"] == ms["span_bytes"] // ms["block_bytes"] == 245, "MTLIO reads all 245 whole blocks")
+        check(mtlio["slices_wrapped"] and ms["start_bytes"] == 3 << 30,
+              "the short run reports slice reuse and reserves the last GiB for the shuffled pass")
         check("external_delta_mib" in mtlio["ubc_pass1_vm"] and "external_delta_mib" in mtlio["ubc_pass2_vm"],
               "the MTLIO cache check has counters for both passes")
         check(mtlio["shuffled"]["pass1_gbps"] > 0 and mtlio["shuffled"]["pass2_same_blocks_gbps"] > 0,
@@ -246,6 +257,11 @@ def case_io_file(bench):
         for _ in range(64):
             f.write(os.urandom(16 << 20))  # 1 GiB
     before = (sha256(data), os.stat(data).st_mtime_ns)
+    alias = os.path.join(d, "alias.json")
+    os.link(data, alias)
+    for path in (data, alias):
+        code, out = bench.run(d, ["--only", "device", "--io-file", data, "--json", path, "--overwrite"])
+        check(code == 1 and "--io-file" in out and os.path.samefile(data, path), "overwrite refuses the input file")
     code, out = bench.run(d, ["--only", "ssd", "--io-file", data, "--io-file-gb", "1", "--shuffle-gib", "0.5",
                               "--shuffle-seed", "0x1234"])
     check(code == 0, f"the run exits 0 (got {code}): {out[-600:]}")
@@ -355,7 +371,7 @@ def case_correctness_and_math_mode(bench, kernels):
         check(tol == {"bit_mismatches": 0, "max_ulp_bf16_vs_f11": 1, "max_rel_vs_fp64": 0.001}, f"the tolerances: {tol}")
         cases = g["correctness"]["cases"]
         check(len(cases) == 4 and all(c["pass"] and c["bit_mismatches"] == 0 for c in cases), "four cases, all passed")
-        check(all("max_ulp_bf16_vs_f11" in c and "max_rel_vs_fp64" in c for c in cases[1:]),
+        check(all(c["nonfinite_rows"] == 0 and "max_ulp_bf16_vs_f11" in c and "max_rel_vs_fp64" in c for c in cases[1:]),
               "the GEMV cases record their largest differences")
         for b in g["benchmarks"]:
             check(len(b["f11_run_us"]) == 5, f"{b['label']}: five F11 runs kept")
@@ -391,6 +407,25 @@ def case_correctness_and_math_mode(bench, kernels):
         check(len(cases) == 4 and not cases[0]["pass"] and cases[0]["bit_mismatches"] == 1, "the failing case is recorded")
         check(all(c["pass"] for c in cases[1:]), "the other cases still ran")
         check("benchmarks" not in r["gemv"] and "model" not in r, "no timing follows a failed gate")
+
+    # Identical NaNs would pass both a bitwise comparison and a maximum that ignores NaN.
+    d = bench.case_dir("gate-nan")
+    with open(kernels) as f:
+        source = f.read()
+    store = "y[ulong(e_local) * ulong(p.y_stride) + r] = out;"
+    if not check(source.count(store) == 2, "found both GEMV output stores"):
+        return
+    modified = os.path.join(d, "nan.metal")
+    with open(modified, "w") as f:
+        f.write(source.replace(store, store.replace("= out;", "= as_type<float>(0x7fc00000u);")))
+    code, out = bench.run(d, ["--only", "gemv", "--math-mode", "safe", "--kernels", modified])
+    if check(code == 1 and len(results(d)) == 1, f"matching NaNs fail the gate: {out[-400:]}"):
+        r = load(results(d)[0])
+        cases = r["gemv"]["correctness"]["cases"]
+        check(r["status"] == "failed" and r["build"]["kernel_sha256"] == sha256(modified),
+              "the failed result identifies the modified kernel")
+        check(len(cases) == 4 and all(not c["pass"] and c["nonfinite_rows"] == c["rows"] for c in cases[1:]),
+              "every nonfinite row is counted")
 
 
 def case_budget(bench):
@@ -440,7 +475,7 @@ def main():
     ap.add_argument("--bench", required=True, help="the phase0_bench binary")
     ap.add_argument("--tracked", required=True, help="the archived baseline no run may change")
     ap.add_argument("--kernels", help="phase0_kernels.metal (default: next to the benchmark's source)")
-    ap.add_argument("--work", help="where the cases run (default: a new temporary directory)")
+    ap.add_argument("--work", help="parent of the temporary test directory")
     ap.add_argument("--keep", action="store_true", help="keep the work directory")
     ap.add_argument("--only", help="comma-separated case names")
     args = ap.parse_args()
@@ -453,9 +488,6 @@ def main():
         return 2
     here = os.path.dirname(os.path.abspath(__file__))
     kernels = args.kernels or os.path.join(here, "..", "..", "..", "metal", "bench", "phase0_kernels.metal")
-    work = args.work or tempfile.mkdtemp(prefix="phase0-runs-test-")
-    os.makedirs(work, exist_ok=True)
-    bench = Bench(args.bench, os.path.abspath(work))
     tracked = os.path.abspath(args.tracked)
     tracked_before = sha256(tracked)
 
@@ -469,7 +501,13 @@ def main():
         ("failure", lambda: case_failure_removes_scratch(bench)),
         ("signals", lambda: case_signals_remove_scratch(bench)),
     ]
-    wanted = set(args.only.split(",")) if args.only else None
+    wanted = set(args.only.split(",")) if args.only is not None else None
+    if wanted and wanted.difference(name for name, _ in cases):
+        ap.error(f"unknown case in --only {args.only!r}")
+    if args.work:
+        os.makedirs(args.work, exist_ok=True)
+    work = tempfile.mkdtemp(prefix="phase0-runs-test-", dir=args.work)
+    bench = Bench(args.bench, os.path.abspath(work))
     for name, fn in cases:
         if wanted is not None and name not in wanted:
             continue

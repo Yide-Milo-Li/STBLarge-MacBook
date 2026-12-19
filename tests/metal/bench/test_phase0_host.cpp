@@ -66,9 +66,11 @@ void write_file(const std::string &path, const std::string &data) {
 
 // A new empty directory under the test's own.
 std::string fresh_dir(const std::string &name) {
-    const std::string dir = g_tmp + "/" + name + "-" + std::to_string(getpid());
-    const std::string cmd = "rm -rf '" + dir + "' && mkdir -p '" + dir + "'";
-    if (system(cmd.c_str()) != 0) fprintf(stderr, "cannot make %s\n", dir.c_str());
+    std::string dir = g_tmp + "/" + name + "-XXXXXX";
+    if (!mkdtemp(dir.data())) {
+        perror("mkdtemp");
+        exit(1);
+    }
     return dir;
 }
 
@@ -447,6 +449,69 @@ void test_cleanup_on_failure() {
     check_run_removed(dir, by, false);
 }
 
+void test_safe_overwrite() {
+    const std::string dir = fresh_dir("overwrite");
+    const std::string path = dir + "/old.json", alias = dir + "/alias", sym = dir + "/link";
+    std::string err;
+    write_file(path, "previous");
+    CHECK(link(path.c_str(), alias.c_str()) == 0);
+    CHECK(symlink("old.json", sym.c_str()) == 0);
+    for (const auto &input : {path, alias, sym}) {
+        ResultFile result;
+        CHECK(!result.reserve(path, true, input, err));
+        CHECK(err.find("--io-file") != std::string::npos);
+    }
+    {
+        ResultFile result;
+        CHECK(!result.reserve(sym, true, "", err));
+    }
+    {
+        ResultFile result;
+        CHECK(result.reserve(path, true, "", err));
+        CHECK(write_all(result.fd, "partial", err));
+        CHECK(read_file(path) == "previous");
+        // Force a write failure after a partial result has reached the staging file.
+        CHECK(close(result.fd) == 0);
+        result.fd = -1;
+        CHECK(!result.finish("more", err));
+        owned_cleanup();
+        CHECK(!exists(result.staged) && read_file(path) == "previous");
+    }
+    {
+        ResultFile result;
+        CHECK(result.reserve(path, true, "", err));
+        CHECK(result.finish("complete", err));
+        owned_cleanup();
+        CHECK(read_file(path) == "complete" && !exists(result.staged));
+        CHECK(read_file(alias) == "previous");
+    }
+    {
+        ResultFile result;
+        CHECK(result.reserve(path, true, "", err));
+        CHECK(rename(alias.c_str(), path.c_str()) == 0);
+        CHECK(!result.finish("stale", err));
+        owned_cleanup();
+        CHECK(read_file(path) == "previous");
+    }
+}
+
+void test_replaced_paths_survive_cleanup() {
+    const std::string parent = fresh_dir("replacement");
+    std::string dir, err;
+    CHECK(scratch_dir_create(parent, dir, err));
+    const std::string path = parent + "/reserved.json";
+    const int fd = owned_create(path, 0644, err);
+    CHECK(fd >= 0);
+    close(fd);
+    CHECK(rename(path.c_str(), (path + ".old").c_str()) == 0);
+    write_file(path, "another run");
+    CHECK(rename(dir.c_str(), (dir + ".old").c_str()) == 0);
+    CHECK(mkdir(dir.c_str(), 0700) == 0);
+    owned_cleanup();
+    CHECK(read_file(path) == "another run");
+    CHECK(exists(dir));
+}
+
 void test_cleanup_on_signal() {
     for (const int sig : {SIGINT, SIGTERM, SIGHUP}) {
         const std::string dir = fresh_dir("signal" + std::to_string(sig));
@@ -669,12 +734,13 @@ void test_offsets() {
     CHECK(in_bounds && aligned);
     CHECK(r == build_random_offsets(file, kSlotBytes, 256, 0x2010));
     // 256 reads of 4.17 MiB drawn freely from 8 GiB do overlap; the count is what the report states.
-    CHECK(count_overlapping_reads(r, kSlotBytes) > 0);
+    CHECK(count_overlapping_reads(r, kSlotBytes) == 47);
+    CHECK(count_overlapping_reads(build_random_offsets(kGiB, kSlotBytes, 256, 0x2010), kSlotBytes) == 234);
 
     CHECK(count_overlapping_reads({}, 4096) == 0);
     CHECK(count_overlapping_reads({0, 4096, 8192}, 4096) == 0);
-    CHECK(count_overlapping_reads({8192, 0, 4096, 4096}, 4096) == 1);
-    CHECK(count_overlapping_reads({0, 100, 200}, 4096) == 2);
+    CHECK(count_overlapping_reads({8192, 0, 4096, 4096}, 4096) == 2);
+    CHECK(count_overlapping_reads({0, 100, 200}, 4096) == 3);
 }
 
 void test_option_values() {
@@ -721,6 +787,8 @@ int main(int argc, char **argv) {
         {"two_runs_keep_both_results", test_two_runs_keep_both_results},
         {"existing_file_is_refused_and_kept", test_existing_file_is_refused_and_kept},
         {"cleanup_on_success", test_cleanup_on_success},
+        {"replaced_paths_survive_cleanup", test_replaced_paths_survive_cleanup},
+        {"safe_overwrite", test_safe_overwrite},
         {"cleanup_on_failure", test_cleanup_on_failure},
         {"cleanup_on_signal", test_cleanup_on_signal},
         {"signal_during_create", test_signal_during_create},
