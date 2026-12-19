@@ -13,6 +13,9 @@ ROOT = Path(__file__).resolve().parents[3]
 DOCS = ROOT / "docs/metal"
 ARCHIVE = DOCS / "phase4-m5pro-groundwork.json"
 REPORT = DOCS / "phase4-groundwork.md"
+RECHECK = DOCS / "phase4-m5pro-recheck.json"
+RECHECK_COMMIT = "6e6f172bc77c99ba54d39efe7e4c467c3a267845"
+RECHECK_SHA256 = "13f04213395e85e77fa5ea49f3337f5e1e5c92642d5aa0d565fb853195d89eae"
 
 
 def require(condition, message):
@@ -126,6 +129,55 @@ def check_reference(ref, npz):
         require((top[:, 1] - top[:, 0]).tolist() == ref["margins"], "wrong logit margins")
 
 
+def check_recheck(original, data):
+    tree = git("rev-parse", RECHECK_COMMIT + "^{tree}").decode().strip()
+    require(tree == data["tree"] and data["base"] == original["base_commit"], "wrong recheck revision")
+    runner = git("cat-file", "blob", RECHECK_COMMIT + ":ref/run_ref_qwen4_moe_cpu.py")
+    require(sha(runner) == data["sha256"]["run_ref_qwen4_moe_cpu.py"], "wrong CPU runner")
+    for name, field in (("kernels.metal", "kernel_sha256"), ("probe.metal", "probe_sha256")):
+        require(data["sha256"][name] == original[field], f"changed {name}")
+    require(set(data["runs"]) == {"run1", "run2"}, "missing rerun")
+    report = REPORT.read_text(encoding="utf-8")
+    for number in (1, 2):
+        run = data["runs"][f"run{number}"]
+        require("PASS Metal GD" in run["checks"] and "PASS auxiliary guards" in run["checks"], "failed device test")
+        require(run["stage"].split()[:4] == ["staged", "890", "128", "4633585920"], "wrong staging totals")
+        require([r[:2] for r in run["floor"]] == [[n, i] for n in (1, 16, 64) for i in range(20)],
+                "missing floor samples")
+        require(len(run["sublayer"]) == 800, "missing sublayer samples")
+        for i, loaded in enumerate([0, 1, 1, 0]):
+            rows = run["sublayer"][200 * i:200 * (i + 1)]
+            require(all(row[:3] == [loaded, i, j] for j, row in enumerate(rows)), "wrong sample order")
+            summary = run[str(i)]
+            for col, values in enumerate(zip(*(row[3:] for row in rows), strict=True)):
+                mid = statistics.median(values)
+                require(math.isclose(mid, summary["median"][col]) and
+                        math.isclose(statistics.mean(values), summary["mean"][col]), "wrong timing summary")
+                require(sum(x > 2 * mid for x in values) == summary["spikes"][col], "wrong spike count")
+            events = [r[2:] for r in rows if r[3] > 2 * summary["median"][0]]
+            require(events == summary["gpuEvents"], "wrong GPU events")
+        _, _, _, size, seconds = run["stage"].split()
+        groups = [run[str(i)] for i in range(4)]
+        medians = ", ".join(f"{group['median'][0]:.2f}" for group in groups)
+        spikes = sum(len(group["gpuEvents"]) for group in groups)
+        row = f"| {number} | {seconds} | {int(size):,} | {medians} | {spikes} of 800 |"
+        require(row in report, "recheck report differs from measured samples")
+    prior = original["cpu_reference"]
+    cpu = data["cpu"]
+    require(data["prior_npz"] == prior["npz_sha256"], "wrong CPU baseline")
+    for key, digest in prior["array_sha256_c_order"].items():
+        require(cpu["batch"]["hashes"][key] == digest, f"batch changed {key}")
+    require(cpu["serial"]["hashes"]["prompt_ids"] == cpu["batch"]["hashes"]["prompt_ids"],
+            "different prompt IDs")
+    require(cpu["serial"]["ids"][:3] == cpu["batch"]["ids"][:3] and
+            cpu["serial"]["ids"][3] != cpu["batch"]["ids"][3], "unexpected prediction divergence")
+    for mode, positions in (("batch", 50), ("serial", 50), ("boundary", 5)):
+        shapes = cpu[mode]["shapes"]
+        require(shapes["router_logits"] == ["float32", positions, 40, 256] and
+                shapes["selected_indices"] == ["int32", positions, 10, 2051], "missing routing records")
+    require(cpu["boundary"]["counts"] == [2048, 2049, 2050, 2051, 2048], "wrong indexer boundary")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, default=ARCHIVE)
@@ -141,6 +193,9 @@ def main():
     check_samples(data["pilot"], 40)
     check_samples(data["warmed"], 200)
     check_reference(data["cpu_reference"], args.npz)
+    raw = RECHECK.read_bytes()
+    require(sha(raw) == RECHECK_SHA256, "recheck archive checksum mismatch")
+    check_recheck(data, json.loads(raw))
     if args.inventory:
         inventory = args.inventory.read_bytes().replace(b"\r\n", b"\n")
         require(sha(inventory) == data["checkpoint"]["inventory_sha256"], "wrong inventory")
@@ -149,7 +204,7 @@ def main():
         sys.stdout.buffer.write((tables + "\n").encode("utf-8"))
         return
     require(tables in REPORT.read_text(encoding="utf-8"), "report differs from timing samples")
-    print("PASS measured tree, source hashes, timing samples, report tables and reference metadata")
+    print("PASS measured trees, source hashes, timing samples, report tables and reference metadata")
 
 
 if __name__ == "__main__":

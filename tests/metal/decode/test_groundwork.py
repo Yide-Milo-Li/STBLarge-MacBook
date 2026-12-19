@@ -49,6 +49,18 @@ class GroundworkTests(unittest.TestCase):
         tables = check.timing_report(self.data["warmed"]["samples"])
         self.assertIn(tables, check.REPORT.read_text(encoding="utf-8"))
 
+    def test_recheck_events(self):
+        data = json.loads(check.RECHECK.read_bytes())
+        data["runs"]["run2"]["0"]["gpuEvents"].pop()
+        with self.assertRaisesRegex(ValueError, "GPU events"):
+            check.check_recheck(self.data, data)
+
+    def test_recheck_prompt(self):
+        data = json.loads(check.RECHECK.read_bytes())
+        data["cpu"]["serial"]["hashes"]["prompt_ids"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "prompt IDs"):
+            check.check_recheck(self.data, data)
+
 
 if __name__ == "__main__":
     unittest.main()
