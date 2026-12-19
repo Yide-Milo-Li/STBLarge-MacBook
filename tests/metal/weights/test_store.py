@@ -139,8 +139,10 @@ def run_verify(
 
 def check_no_cuda_or_metal_linkage(bins: list[Path]) -> None:
     for b in bins:
-        r = subprocess.run(["otool", "-L", str(b)], capture_output=True, text=True, check=True)
-        libs = "\n".join(r.stdout.splitlines()[1:])
+        command = ["ldd"] if sys.platform.startswith("linux") else ["otool", "-L"]
+        r = subprocess.run([*command, str(b)], capture_output=True, text=True, check=True)
+        # Only otool prefixes the dependency list with the binary's own path.
+        libs = r.stdout if command == ["ldd"] else "\n".join(r.stdout.splitlines()[1:])
         assert "cuda" not in libs.lower() and "metal" not in libs.lower(), f"unexpected linkage in {b}:\n{r.stdout}"
 
 

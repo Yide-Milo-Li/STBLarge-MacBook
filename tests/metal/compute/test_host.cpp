@@ -841,7 +841,7 @@ void test_f11_k_record_bindings() {
                 // Where the thread's cursor ends, then the two aligned words a dec4 kernel reads
                 // from the word of its cursor before the last four values.
                 const uint64_t end = cursor + seen[j];
-                furthest = std::max(furthest, (end & ~3ull) + 8ull);
+                furthest = std::max<uint64_t>(furthest, (end & ~3ull) + 8ull);
                 if (j < 7) cursor += rec.cnt[j];
             }
         }
