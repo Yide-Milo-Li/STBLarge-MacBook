@@ -266,6 +266,27 @@ bool pf_sched_use() {
     static const bool on = pf_sched_sub("STBL_PF_SCHED_USE");
     return on;
 }
+// STBL_PF_SCHED_HAND=1 (with STBL_PF_SCHED=1; 0, not set: off): what a prefill request hands over to the decode path. Every slot the
+// prefill takes comes from one order -- a free or never used slot; then of the cached experts whose next use is after the pass (the
+// queue's above), tier 1 those this request (every pass of the prefill call) has not routed and the decode path has not read since the
+// last prefill request, tier 2 those it has routed, tier 3 those the decode path read since the last prefill request and those its last
+// p.keep rows route (its last pass), each tier the coldest first; then take_slot's own choice (at most STBL_PF_POOL a pass). Demand reads
+// take from all of it; reads ahead and far reads only a free slot or tier 1 (none left: not read). A guess read and not routed stays
+// cached at the LRU list's back with no count added (tier 1: the first a later read takes), instead of its slot going back to the free
+// ones; one dropped unread frees its slot. Far reads keep no reserve for the lazy pool's slots (there is none), only a layer's E free.
+// 2: the same without the decode path's tier (only the last rows' in tier 3). 3: as 1, reads ahead (the next layer's) also from tier 2.
+// The decode path's reads are those of slots whose ds_use is past the last prefill request's ds_tick (PfState::hand_tick). Only which
+// experts are read and kept, never what is computed. With STBL_PF_LEDGER a line per request of what it handed over.
+int pf_sched_hand() {
+    static const int v = [] {
+        const char *e = getenv("STBL_PF_SCHED_HAND");
+        if (!e || !e[0]) return 0;
+        if (strcmp(e, "0") && strcmp(e, "1") && strcmp(e, "2") && strcmp(e, "3"))
+            throw std::runtime_error(std::string("STBL_PF_SCHED_HAND=") + e + ": 0 (off), 1, 2 (no decode tier) or 3 (reads ahead from tier 2 too)");
+        return atoi(e);
+    }();
+    return v;
+}
 // STBL_PF_LEDGER=1 (0, not set: off; reports only): a line per pass of how the cache served it -- per layer the experts it routes to,
 // those cached, those cached at the end of the previous pass -- the cached experts at its start and how many of them were there at
 // the previous pass's end, and the cached experts it evicted before their layer ran (of them, those it then routes to and reads).
@@ -592,14 +613,28 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         if (led && m->ec.where.size() < n0 && led_slot[s] != ~0ull) led_evict(led_slot[s]);
         return s;
     };
+    // STBL_PF_SCHED_HAND: its mode; whether this pass ends the request (its last p.keep rows are the request's); its tier of a cached expert
+    const int hand = sched ? pf_sched_hand() : 0;
+    const bool hand_last = hand && (int64_t)P0 + n == p.hand_end;
+    if (hand && p.hand_mark.size() != (size_t)c.layers * E) p.hand_mark.assign((size_t)c.layers * E, 0);
+    unsigned long hd_kept = 0, hd_refused = 0, hd_tier[4] = {0, 0, 0, 0};
+    auto hclass = [&](uint64_t key) -> int {
+        const uint8_t b = p.hand_mark[(size_t)(key >> 32) * E + (uint32_t)key];
+        return b & (hand == 2 ? 2 : 6) ? 3 : b & 1 ? 2 : 1;
+    };
     // STBL_PF_TAKE_DONE (the layers before cur_il) / STBL_PF_SCHED (through cur_il: its routed experts are marked): the coldest such cached
-    // expert whose decayed count at the request's end is below `below` (tier_last: its count); -1 none
+    // expert whose decayed count at the request's end is below `below` (tier_last: its count); -1 none. STBL_PF_SCHED_HAND: by tier first,
+    // none past tier `top`
     double tier_last = 0;
-    auto tier = [&](double below) -> int {
+    auto tier = [&](double below, int top = 3) -> int {
         const int lim = sched ? cur_il + 1 : cur_il;
-        if (td_il != lim) pf_far_cold(m, lim, INFINITY, (p.cone_end >= 0 ? p.cone_end : P0 + n) + m->ev_off, td_cold), td_next = 0, td_il = lim;
+        if (td_il != lim) {
+            pf_far_cold(m, lim, INFINITY, (p.cone_end >= 0 ? p.cone_end : P0 + n) + m->ev_off, td_cold), td_next = 0, td_il = lim;
+            if (hand) std::stable_sort(td_cold.begin(), td_cold.end(), [&](const auto &a, const auto &b) { return hclass(a.second) < hclass(b.second); });
+        }
         while (td_next < td_cold.size()) {
             if (!(td_cold[td_next].first < below)) return -1;
+            if (hand && hclass(td_cold[td_next].second) > top) return -1;
             tier_last = td_cold[td_next].first;
             const uint64_t key = td_cold[td_next++].second;
             auto w = m->ec.where.find(key);
@@ -610,6 +645,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             m->ec.where.erase(w);
             if (m->evs) evs_drop(m, key);
             td_done++;
+            if (hand) hd_tier[hclass(key)]++;
             return s;
         }
         return -1;
@@ -642,7 +678,8 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 pool_free.pop_back();
             } else if (!m->free_slots.empty() || m->next_slot < m->ec.slots) {
                 slot = take_slot(m);  // (free or never used: none evicted)
-            } else if ((slot = tier(INFINITY)) < 0) {
+            } else if ((slot = tier(INFINITY, hand && ahead ? (hand == 3 ? 2 : 1) : 3)) < 0) {
+                if (hand && ahead) return hd_refused++, false;  // STBL_PF_SCHED_HAND: a guess takes no slot past its tiers
                 if (pool_left <= 0) return false;
                 slot = tslot(), pool_left--, sc_take++;
             }
@@ -786,14 +823,18 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     auto spare_n = [&] {  // free or never used slots (STBL_SLOT_POOLS: the largest slots' and the free list)
         return (long)m->free_slots.size() + (m->ec.slots - m->next_slot) + (m->sp ? (long)m->sp->free[m->sp->big].size() : 0L);
     };
+    // a far read may take a free slot: more of them than the lazy pool's still to take and a layer's experts (STBL_PF_SCHED_HAND: no pool)
+    auto far_room = [&] { return spare_n() > (long)(hand ? 0 : pool_left) + E; };
     auto far_read = [&](int layer, int e) {  // false: no spare slot
         const uint64_t key = (uint64_t)layer << 32 | (uint32_t)e;
         if (pooled.count(key) || m->ec.where.count(key)) return true;
         // (the lazy pool's slots still to take, and a layer's for the experts the pass keeps, stay spare: nothing is evicted for these)
-        int slot = spare_n() > (long)pool_left + E ? pf_far_slot(m) : -1;
+        int slot = far_room() ? pf_far_slot(m) : -1;
         if (slot < 0 && sched) {  // STBL_PF_SCHED: the slots' queue below the count, the cache keeping pf_far_evict's reserve
-            if (pf_far().evict > 0 && p.retain && (long)m->ec.where.size() - 1 > (long)pool_left + 2L * E && (slot = tier(pf_far().evict)) >= 0)
+            if (pf_far().evict > 0 && p.retain && (long)m->ec.where.size() - 1 > (long)pool_left + 2L * E &&
+                (slot = hand ? tier(INFINITY, 1) : tier(pf_far().evict)) >= 0)  // (STBL_PF_SCHED_HAND: tier 1, whatever its count)
                 fst.evicted++, fst.warmest = std::max(fst.warmest, tier_last);
+            else if (hand) hd_refused++;
         } else if (slot < 0 && (slot = pf_far_evict(m, far_cold, far_cold_next, pool_left, fst.warmest)) >= 0) {
             fst.evicted++;  // STBL_PF_FAR_EVICT
         }
@@ -826,7 +867,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             }
         }
         if (pf_far().gate_on) {  // STBL_PF_FAR_GATE: a full cache that STBL_PF_FAR_EVICT can take cold slots of, or an idle drive
-            if (pf_far().evict > 0 && p.retain && m->ev_tail > 0 && !m->sp && spare_n() <= (long)pool_left + E) {
+            if (pf_far().evict > 0 && p.retain && m->ev_tail > 0 && !m->sp && !far_room()) {
                 fst.open_full++;
                 return true;
             }
@@ -1109,6 +1150,12 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                         if (m->ev_tail > 0) m->ev_freq[(size_t)layer * E + (uint32_t)key] += layer == il - 1 ? use_prev[(uint32_t)key] : 0.0;
                         if (led) led_slot[s] = key;
                         sc_join++;
+                    } else if (hand && it->second.second->done.load() == 1) {  // STBL_PF_SCHED_HAND: a guess not routed stays, at the back
+                        m->ec.lru.push_back(key);
+                        m->ec.where[key] = {s, std::prev(m->ec.lru.end())};
+                        if (m->evs) evs_back(m, key, s);
+                        if (led) led_slot[s] = key;
+                        p.hand_mark[(size_t)layer * E + (uint32_t)key] |= 8, hd_kept++;
                     } else {  // a guess its layer did not route (or a failed read): the slot is free
                         m->free_slots.push_back(s), sc_drop++;
                     }
@@ -1265,6 +1312,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     if (sched) {
                         sc_routed[(size_t)il * E + e] = 1;
                         if (w != m->ec.where.end()) m->ds_use[w->second.first] = m->ds_tick;
+                        if (hand) p.hand_mark[(size_t)il * E + e] |= hand_last && keep_cur[e] ? 3 : 1;  // STBL_PF_SCHED_HAND: routed (its last rows)
                     }
                     if (led) {
                         led_routed[(size_t)il * E + e] = 1;
@@ -1475,8 +1523,10 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     // the pool's slots go back to the cache holding what they hold (the least recently used end), the rest free
     // (STBL_PF_SCHED: the routed ones, the rest free)
     for (auto &kv : pooled) {
-        if (kv.second.second->done.load() == 1 && (!sched || sc_routed[(size_t)(kv.first >> 32) * E + (uint32_t)kv.first])) {
-            sc_join += sched;
+        const bool unrouted = sched && !sc_routed[(size_t)(kv.first >> 32) * E + (uint32_t)kv.first];  // (STBL_PF_SCHED_HAND: kept, at the back)
+        if (kv.second.second->done.load() == 1 && (!unrouted || hand)) {
+            sc_join += sched && !unrouted;
+            if (unrouted) p.hand_mark[(size_t)(kv.first >> 32) * E + (uint32_t)kv.first] |= 8, hd_kept++;
             m->ec.lru.push_back(kv.first);
             m->ec.where[kv.first] = {kv.second.first, std::prev(m->ec.lru.end())};
             if (m->evs) evs_back(m, kv.first, kv.second.first);
@@ -1549,7 +1599,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         fprintf(stderr, "stbl: STBL_PF_PARTS 1: %d positions, %ld of %ld pairs left out (routing weight left out a row: mean %.4f, max %.4f); experts a "
                 "layer routes to %.1f (some row's top %d) of %.1f (any rank)\n", n, less.dropped, less.pairs,
                 less.rows ? less.wsum / less.rows : 0.0, less.wmax, (double)less.u0 / less.layers, pff_k0(c.topk, false), (double)less.uk / less.layers);
-    if (sched) kept_all = (int64_t)sc_join, read_all = (int64_t)(sc_join + sc_drop + sc_cancel);  // (STBL_PF_SCHED: what joined the cache)
+    if (sched) kept_all = (int64_t)sc_join, read_all = (int64_t)(sc_join + sc_drop + sc_cancel + hd_kept);  // (STBL_PF_SCHED: what joined the cache)
     if (p.retain)
         fprintf(stderr, "stbl: prefill of %d positions keeps %ld of the %ld experts it read (%ld spare slots, %zu of them cold), "
                 "%zu more left in the pool\n", n, (long)kept_all, (long)read_all, (long)share0, cold.size(), stale.size());
@@ -1560,6 +1610,10 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 "before guesses %llu, routed guesses moved up %llu, guesses held back %llu) STBL_PF_SCHED_USE=%d\n", n, sc_join, sc_drop, sc_cancel,
                 td_done, sc_take, p.pool_n, (int)pf_sched_prio(), (unsigned long long)rd.ahead.load(), (unsigned long long)rd.up.load(),
                 (unsigned long long)rd.held.load(), (int)pf_sched_use());
+    if (hand)  // STBL_PF_SCHED_HAND
+        fprintf(stderr, "stbl: STBL_PF_SCHED_HAND=%d: a pass of %d positions%s: %lu guesses read and not routed kept at the LRU list's back, %lu "
+                "guesses not read (no free slot, no slot of their tiers); slots from cached experts by tier 1/2/3 %lu/%lu/%lu\n", hand, n,
+                hand_last ? " (the request's last)" : "", hd_kept, hd_refused, hd_tier[1], hd_tier[2], hd_tier[3]);
     if (led) {  // STBL_PF_LEDGER
         unsigned long t = 0, ca = 0, h = 0, o = 0, ho = 0;
         std::string per;
@@ -1608,6 +1662,38 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
 int pf_auto_cap(stbl_model *m, PfState &p, int n);  // STBL_PREFILL_MAX=auto: core/pf_auto.cu (else p.cap)
 void pf_auto_line(stbl_model *m, PfState &p, int ctx);
 
+// STBL_PF_SCHED_HAND: whether it is on (STBL_PF_SCHED's conditions); a prefill request of n positions from m->pos starts (before pf_borrow
+// moves slots): its end, its marks cleared, the cached experts the decode path read since the last request marked (not with mode 2)
+bool pf_hand_on(const stbl_model *m) { return pf_sched() && m->ev_tail > 0 && !m->sp && pf_sched_hand(); }
+__attribute__((noinline)) void pf_hand_begin(stbl_model *m, PfState &p, int n) {
+    if (!pf_hand_on(m)) return;
+    const int L = m->c.layers, E = m->c.experts;
+    p.hand_end = m->pos + n;
+    p.hand_mark.assign((size_t)L * E, 0);
+    if (pf_sched_hand() == 2) return;
+    for (auto &kv : m->ec.where)
+        if (const uint32_t u = m->ds_use[kv.second.first]; (int)(kv.first >> 32) < L && u > p.hand_tick && u <= m->ds_tick)
+            p.hand_mark[(size_t)(kv.first >> 32) * E + (uint32_t)kv.first] |= 4;
+}
+// the request ends (after pf_return): the decode path's reads from here on; STBL_PF_LEDGER: a line of what the cache hands over
+__attribute__((noinline)) void pf_hand_end(stbl_model *m, PfState &p) {
+    if (!pf_hand_on(m)) return;
+    p.hand_tick = m->ds_tick;
+    if (!pf_ledger()) return;
+    const int L = m->c.layers, E = m->c.experts;
+    unsigned long q[4] = {0, 0, 0, 0}, dec = 0, dec_kept = 0, guess = 0;
+    for (uint8_t b : p.hand_mark) dec += (b & 4) != 0;
+    for (auto &kv : m->ec.where) {
+        const int ly = (int)(kv.first >> 32);
+        if (ly >= L) continue;
+        const uint8_t b = p.hand_mark[(size_t)ly * E + (uint32_t)kv.first];
+        q[std::min(3, ly * 4 / L)]++, dec_kept += (b & 4) != 0, guess += (b & 9) == 8;
+    }
+    fprintf(stderr, "stbl: STBL_PF_SCHED_HAND=%d: handed over to the decode path: cached per quarter of layers %lu/%lu/%lu/%lu, empty slots %ld, "
+            "the last decode's experts kept %lu of %lu, guesses kept %lu\n", pf_sched_hand(), q[0], q[1], q[2], q[3],
+            (long)m->free_slots.size() + (m->ec.slots - m->next_slot), dec_kept, dec, guess);
+}
+
 int prefill(stbl_model *m, const int *tokens, int n, float *logits) {
     PfState *p = m->lwp;
     if (m->pos + n > m->ctx) throw std::runtime_error("context full");
@@ -1626,6 +1712,7 @@ int prefill(stbl_model *m, const int *tokens, int n, float *logits) {
     }
     if (m->drafter) m->drafter->flush(m);  // the last forward's positions, if any
     pf_settle(m);
+    pf_hand_begin(m, *p, n);  // STBL_PF_SCHED_HAND
     pf_cone_plan(m, *p, n);  // STBL_PF_PARTS C (before the slots are borrowed: it may refuse STBL_PF_CONE; pf_return ends it)
     const int cap = pf_auto_cap(m, *p, n);
     pf_borrow(m, *p, std::min(cap, n));
@@ -1641,6 +1728,7 @@ int prefill(stbl_model *m, const int *tokens, int n, float *logits) {
         throw;
     }
     pf_return(m, *p);
+    pf_hand_end(m, *p);
     if (p->keys) pf_keys_line(m, n);  // STBL_PF_KEYS
     if (p->timing) {
         const char *nm[8] = {"engram/hc", "attn products", "compressor/indexer", "sparse attn", "wo/ffn in/shared/moe sum",
@@ -1673,6 +1761,7 @@ int prefill_vl(stbl_model *m, const int *tokens, int n, const uint16_t *img_embe
     }
     if (m->drafter) m->drafter->flush(m);
     pf_settle(m);
+    pf_hand_begin(m, *p, n);  // STBL_PF_SCHED_HAND
     pf_cone_plan(m, *p, n);  // STBL_PF_PARTS C (before the slots are borrowed: it may refuse STBL_PF_CONE; pf_return ends it)
     const int cap = pf_auto_cap(m, *p, n);
     pf_borrow(m, *p, std::min(cap, n));
@@ -1726,6 +1815,7 @@ int prefill_vl(stbl_model *m, const int *tokens, int n, const uint16_t *img_embe
         throw;
     }
     pf_return(m, *p);
+    pf_hand_end(m, *p);
     if (p->keys) pf_keys_line(m, n);
     if (p->timing) {
         const char *nm[8] = {"engram/hc", "attn products", "compressor/indexer", "sparse attn", "wo/ffn in/shared/moe sum",
