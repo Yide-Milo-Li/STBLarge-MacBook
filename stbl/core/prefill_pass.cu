@@ -210,8 +210,8 @@ bool pf_take_done() {
 // slots) before its first read. A read joins the cache once its layer has run, with its use count over the pass, at the LRU list's
 // front (no pool of slots kept apart, no KEEP / RETAIN quotas: what stays is what that order leaves); a read ahead or far read its
 // layer routes to no position goes back to the free slots, and a queued one is dropped there. Far reads queue in their layers' order
-// (the nearest first, after the demand reads and the next layer's). pf_borrow moves the run's warmer experts into free or colder
-// slots outside it instead of dropping them. Only which experts are read, when and into which slot change, never what is computed.
+// (the nearest first, after the demand reads and the next layer's); the reader keeps reads ahead and far reads to at most half of its
+// reads in flight (core/prefill.cu). pf_borrow moves the run's warmer experts into free or colder slots outside it instead of dropping them. Only which experts are read, when and into which slot change, never what is computed.
 // Not with STBL_SLOT_POOLS or without decay counts (STBL_EVICT_TAIL 0): off then. With STBL_PF_TAKE_DONE: this.
 bool pf_sched() {
     static const bool on = [] {
