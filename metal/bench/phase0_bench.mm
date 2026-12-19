@@ -17,6 +17,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <mach/mach.h>
 #include <mutex>
@@ -194,7 +195,24 @@ struct RunOptions {
     uint64_t shuffle_cap_bytes = 0;  // 0: the shuffled pass covers the whole file
     std::string fault;               // --inject-fault, for the tests of the failure paths
     phase0::BudgetInput budget;      // the reserves beside the cache; the device fills the rest
+    bool gemv_f11_first = false;     // --gemv-order f11-first: time F11 before BF16 in every case
+    double gemv_warmup_ms = -1.0;    // --gemv-warmup-ms; below 0 keeps the first baseline's count of dispatches
+    std::string math_mode = "default";  // --math-mode, for the kernels the probe compiles itself
+    std::string kernels_dir;         // where phase0_kernels.metal was found; the probe's file is beside it
+    std::string probe_shapes;        // --probe-shapes; empty runs all of them
 };
+
+// The thermal state macOS reports for the machine. It is the only sign of throttling a process
+// can read without privileges, so a run records it around its timed sections.
+std::string thermal_state() {
+    switch ([[NSProcessInfo processInfo] thermalState]) {
+        case NSProcessInfoThermalStateNominal: return "nominal";
+        case NSProcessInfoThermalStateFair: return "fair";
+        case NSProcessInfoThermalStateSerious: return "serious";
+        case NSProcessInfoThermalStateCritical: return "critical";
+    }
+    return "unknown";
+}
 
 // -----------------------------------------------------------------------------
 // System & VM Inspection Helpers
@@ -1307,10 +1325,17 @@ struct GemvBenchResult {
     // the case reuses another case's BF16 figures.
     std::vector<double> bf16_run_us;
     std::vector<double> f11_run_us;
+    // What ran before the timed runs of each kernel, and how many dispatches a timed run holds.
+    bool f11_first = false;
+    int pipe_dispatches = 0;
+    int bf16_warmup_dispatches = 0;
+    int f11_warmup_dispatches = 0;
+    double bf16_warmup_gpu_ms = 0;
+    double f11_warmup_gpu_ms = 0;
 };
 
-GemvBenchResult bench_gemv_case(const MetalCtx& ctx, const char* label, int n_pool, int batch, int rows, int k,
-                                double outlier_prob, bool run_bf16, int pipe_n,
+GemvBenchResult bench_gemv_case(const MetalCtx& ctx, const RunOptions& opt, const char* label, int n_pool, int batch,
+                                int rows, int k, double outlier_prob, bool run_bf16, int pipe_n,
                                 double ref_bf16_us = 0.0, double ref_bf16_gbps = 0.0,
                                 double ref_bf16_single_us = 0.0) {
     EncodedPool pool = build_pool(ctx.device, n_pool, rows, k, outlier_prob, 0x77770000ULL + rows * 13 + k, run_bf16);
@@ -1334,31 +1359,51 @@ GemvBenchResult bench_gemv_case(const MetalCtx& ctx, const char* label, int n_po
     res.bf16_us = ref_bf16_us;
     res.bf16_gbps = ref_bf16_gbps;
     res.bf16_single_us = ref_bf16_single_us;
+    res.f11_first = opt.gemv_f11_first;
+    res.pipe_dispatches = pipe_n;
 
     MTLSize grid = MTLSizeMake((rows + 15) / 16, batch, 1);
     MTLSize tg = MTLSizeMake(128, 1, 1);
     const size_t y_bytes = static_cast<size_t>(batch) * rows * 4;
 
-    if (run_bf16) {
-        // Sustained GPU clock warmup (>= ~50 ms of GPU work)
-        @autoreleasepool {
-            id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:ctx.psoGemvBf16];
-            [enc setBuffer:pool.bf16Buf offset:0 atIndex:0];
-            [enc setBuffer:xBuf offset:0 atIndex:1];
-            for (int w = 0; w < warmup_dispatches; ++w) {
-                const uint32_t base_idx = static_cast<uint32_t>((w % n_batches) * batch);
-                GemvParams gp{static_cast<uint32_t>(rows), static_cast<uint32_t>(k),
-                              static_cast<uint32_t>(rows * k), static_cast<uint32_t>(rows), static_cast<uint32_t>(k), base_idx};
-                [enc setBuffer:yBuf offset:static_cast<NSUInteger>(w % pipe_n) * y_bytes atIndex:2];
-                [enc setBytes:&gp length:sizeof(gp) atIndex:3];
-                [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+    // The warm-up of the first baseline is one command buffer of `warmup_dispatches`. Its count
+    // assumes 200 GB/s, so it lasts 50 ms on a machine that reads that fast and less on a faster
+    // one. --gemv-warmup-ms repeats that command buffer until the GPU has worked that long.
+    auto warm_up = [&](const std::function<double()>& one_buffer, int& dispatches, double& gpu_ms) {
+        const int max_buffers = 4096;  // a GPU clock that reports no time must not hang the run
+        int buffers = 0;
+        do {
+            gpu_ms += one_buffer() * 1e3;
+            ++buffers;
+        } while (gpu_ms < opt.gemv_warmup_ms && buffers < max_buffers);
+        dispatches = buffers * warmup_dispatches;
+    };
+
+    auto time_bf16 = [&]() {
+        // Sustained GPU clock warmup (>= ~50 ms of GPU work at 200 GB/s)
+        warm_up([&]() -> double {
+            double gpu_s = 0;
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:ctx.psoGemvBf16];
+                [enc setBuffer:pool.bf16Buf offset:0 atIndex:0];
+                [enc setBuffer:xBuf offset:0 atIndex:1];
+                for (int w = 0; w < warmup_dispatches; ++w) {
+                    const uint32_t base_idx = static_cast<uint32_t>((w % n_batches) * batch);
+                    GemvParams gp{static_cast<uint32_t>(rows), static_cast<uint32_t>(k),
+                                  static_cast<uint32_t>(rows * k), static_cast<uint32_t>(rows), static_cast<uint32_t>(k), base_idx};
+                    [enc setBuffer:yBuf offset:static_cast<NSUInteger>(w % pipe_n) * y_bytes atIndex:2];
+                    [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+                    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+                }
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                gpu_s = [cb GPUEndTime] - [cb GPUStartTime];
             }
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-        }
+            return gpu_s;
+        }, res.bf16_warmup_dispatches, res.bf16_warmup_gpu_ms);
 
         // Pipelined steady-state GPU throughput (5 runs x pipe_n dispatches across cold pool)
         std::vector<double> pipe_times;
@@ -1412,29 +1457,34 @@ GemvBenchResult bench_gemv_case(const MetalCtx& ctx, const char* label, int n_po
             }
         }
         res.bf16_single_us = compute_stats(single_times).p50 * 1e6;
-    }
+    };
 
-    {
+    auto time_f11 = [&]() {
         // Sustained GPU clock warmup for F11
-        @autoreleasepool {
-            id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:ctx.psoGemvF11];
-            [enc setBuffer:pool.f11Buf offset:0 atIndex:0];
-            [enc setBuffer:pool.escBuf offset:0 atIndex:1];
-            [enc setBuffer:xBuf offset:0 atIndex:2];
-            for (int w = 0; w < warmup_dispatches; ++w) {
-                const uint32_t base_idx = static_cast<uint32_t>((w % n_batches) * batch);
-                F11GemvParams fp{static_cast<uint32_t>(rows), static_cast<uint32_t>(k),
-                                 static_cast<uint32_t>(pool.expert_bytes), static_cast<uint32_t>(rows), static_cast<uint32_t>(k), base_idx};
-                [enc setBuffer:yBuf offset:static_cast<NSUInteger>(w % pipe_n) * y_bytes atIndex:3];
-                [enc setBytes:&fp length:sizeof(fp) atIndex:4];
-                [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        warm_up([&]() -> double {
+            double gpu_s = 0;
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:ctx.psoGemvF11];
+                [enc setBuffer:pool.f11Buf offset:0 atIndex:0];
+                [enc setBuffer:pool.escBuf offset:0 atIndex:1];
+                [enc setBuffer:xBuf offset:0 atIndex:2];
+                for (int w = 0; w < warmup_dispatches; ++w) {
+                    const uint32_t base_idx = static_cast<uint32_t>((w % n_batches) * batch);
+                    F11GemvParams fp{static_cast<uint32_t>(rows), static_cast<uint32_t>(k),
+                                     static_cast<uint32_t>(pool.expert_bytes), static_cast<uint32_t>(rows), static_cast<uint32_t>(k), base_idx};
+                    [enc setBuffer:yBuf offset:static_cast<NSUInteger>(w % pipe_n) * y_bytes atIndex:3];
+                    [enc setBytes:&fp length:sizeof(fp) atIndex:4];
+                    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+                }
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                gpu_s = [cb GPUEndTime] - [cb GPUStartTime];
             }
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-        }
+            return gpu_s;
+        }, res.f11_warmup_dispatches, res.f11_warmup_gpu_ms);
 
         std::vector<double> pipe_times;
         for (int it = 0; it < 5; ++it) {
@@ -1465,7 +1515,6 @@ GemvBenchResult bench_gemv_case(const MetalCtx& ctx, const char* label, int n_po
         res.f11_dram_gbps = (f11_bytes_per_launch / 1e9) / p50;
         for (double t : pipe_times) res.f11_run_us.push_back(t * 1e6);
         res.f11_equiv_gbps = (bf16_bytes_per_launch / 1e9) / p50;
-        res.speedup = (res.bf16_us > 0) ? (res.bf16_us / res.f11_us) : 0.0;
 
         std::vector<double> single_times;
         for (int it = 0; it < 10; ++it) {
@@ -1490,7 +1539,14 @@ GemvBenchResult bench_gemv_case(const MetalCtx& ctx, const char* label, int n_po
             }
         }
         res.f11_single_us = compute_stats(single_times).p50 * 1e6;
-    }
+    };
+
+    // BF16 first is the first baseline's order. The other order shows whether a kernel's place
+    // in the case, and not the kernel, sets its time.
+    if (opt.gemv_f11_first) time_f11();
+    if (run_bf16) time_bf16();
+    if (!opt.gemv_f11_first) time_f11();
+    res.speedup = (res.bf16_us > 0) ? (res.bf16_us / res.f11_us) : 0.0;
 
     printf("%-28s | BF16: %7.1f us (%6.1f GB/s) | F11 (%.1f%% exc): %7.1f us (DRAM %6.1f / BF16-eq %6.1f GB/s) | %.2fx\n",
            label, res.bf16_us, res.bf16_gbps, res.f11_exc_pct, res.f11_us,
@@ -1510,19 +1566,20 @@ std::string run_suite_gemv(const MetalCtx& ctx, const RunOptions& opt, BenchSumm
         }, 4);
     }
     printf("=== Suite 3B: Cold-DRAM Qwen4-35B-A3B BF16 vs Lossless F11 GEMV (Pipelined Steady-State) ===\n");
+    const std::string thermal_start = thermal_state();
 
     std::vector<GemvBenchResult> results;
     // 1. lm_head [248320, 2048] (2 matrices = 1.90 GiB BF16, pipe=4)
-    results.push_back(bench_gemv_case(ctx, "lm_head [248320,2048]", 2, 1, 248320, 2048, 0.015, true, 4));
+    results.push_back(bench_gemv_case(ctx, opt, "lm_head [248320,2048]", 2, 1, 248320, 2048, 0.015, true, 4));
     // 2. 8x gate_up [1024, 2048] (192 matrices = 768 MiB BF16, 24 batches, pipe=24)
-    results.push_back(bench_gemv_case(ctx, "8x gate_up [1024,2048]", 192, 8, 1024, 2048, 0.015, true, 24));
+    results.push_back(bench_gemv_case(ctx, opt, "8x gate_up [1024,2048]", 192, 8, 1024, 2048, 0.015, true, 24));
     // 3. 8x gate_up high-exc (~10% outliers)
-    results.push_back(bench_gemv_case(ctx, "8x gate_up ~10% exc", 192, 8, 1024, 2048, 0.100, false, 24,
+    results.push_back(bench_gemv_case(ctx, opt, "8x gate_up ~10% exc", 192, 8, 1024, 2048, 0.100, false, 24,
                                       results[1].bf16_us, results[1].bf16_gbps, results[1].bf16_single_us));
     // 4. 8x down [2048, 512] (384 matrices = 768 MiB BF16, 48 batches, pipe=48)
-    results.push_back(bench_gemv_case(ctx, "8x down [2048,512]", 384, 8, 2048, 512, 0.015, true, 48));
+    results.push_back(bench_gemv_case(ctx, opt, "8x down [2048,512]", 384, 8, 2048, 512, 0.015, true, 48));
     // 5. dense proj [6144, 2048] (32 matrices = 768 MiB BF16, pipe=32)
-    results.push_back(bench_gemv_case(ctx, "dense [6144,2048]", 32, 1, 6144, 2048, 0.015, true, 32));
+    results.push_back(bench_gemv_case(ctx, opt, "dense [6144,2048]", 32, 1, 6144, 2048, 0.015, true, 32));
 
     sum.lm_head_bf16_gbps = results[0].bf16_gbps;
     sum.lm_head_f11_dram_gbps = results[0].f11_dram_gbps;
@@ -1564,11 +1621,20 @@ std::string run_suite_gemv(const MetalCtx& ctx, const RunOptions& opt, BenchSumm
             {"f11_exc_pct", json_num(r.f11_exc_pct, 2)},
             {"bf16_run_us", json_nums(r.bf16_run_us, 2)},
             {"f11_run_us", json_nums(r.f11_run_us, 2)},
+            {"dispatches_per_timed_run", std::to_string(r.pipe_dispatches)},
+            {"bf16_warmup_dispatches", std::to_string(r.bf16_warmup_dispatches)},
+            {"bf16_warmup_gpu_ms", json_num(r.bf16_warmup_gpu_ms, 3)},
+            {"f11_warmup_dispatches", std::to_string(r.f11_warmup_dispatches)},
+            {"f11_warmup_gpu_ms", json_num(r.f11_warmup_gpu_ms, 3)},
         }, 8));
     }
     return json_obj({
         {"correctness_gate", json_escape("PASS")},
         {"correctness", gate_json(gate)},
+        {"order", json_escape(opt.gemv_f11_first ? "f11-first" : "bf16-first")},
+        {"warmup_ms_requested", opt.gemv_warmup_ms < 0 ? "null" : json_num(opt.gemv_warmup_ms, 1)},
+        {"thermal_state_start", json_escape(thermal_start)},
+        {"thermal_state_end", json_escape(thermal_state())},
         {"measured_f11_expert_bytes", json_num(sum.avg_f11_expert_bytes, 0)},
         {"benchmarks", json_arr(arr, 6)},
     }, 4);
@@ -3041,6 +3107,8 @@ bool want_suite(const std::string& only, const std::string& name) {
 
 }  // namespace
 
+#include "phase0_gemv_probe.h"
+
 int main(int argc, char** argv) {
     std::string kernels_arg;
     std::string io_dir = "/tmp";
@@ -3107,7 +3175,7 @@ int main(int argc, char** argv) {
             std::string suite;
             do {
                 if (!std::getline(suites, suite, ',') ||
-                    !want_suite("device,memory,gemv,ssd,contention,overhead,model", suite)) {
+                    !want_suite("device,memory,gemv,gemv_probe,ssd,contention,overhead,model", suite)) {
                     fprintf(stderr, "Invalid --only list: %s\n", only.c_str());
                     return 2;
                 }
@@ -3115,6 +3183,28 @@ int main(int argc, char** argv) {
         }
         else if (a == "--keep-file") keep_file = true;
         else if (a == "--math-mode") math_mode = next_choice("--math-mode", {"default", "safe", "relaxed", "fast"});
+        else if (a == "--gemv-order") {
+            opt.gemv_f11_first = next_choice("--gemv-order", {"bf16-first", "f11-first"}) == "f11-first";
+        } else if (a == "--gemv-warmup-ms") {
+            const std::string v = next_val("--gemv-warmup-ms");
+            char* end = nullptr;
+            errno = 0;
+            opt.gemv_warmup_ms = strtod(v.c_str(), &end);
+            if (v.empty() || *end != '\0' || errno != 0 || !(opt.gemv_warmup_ms >= 0.0) || opt.gemv_warmup_ms > 60000.0) {
+                fprintf(stderr, "--gemv-warmup-ms takes milliseconds from 0 to 60000, not '%s'\n", v.c_str());
+                return 2;
+            }
+        } else if (a == "--probe-shapes") {
+            opt.probe_shapes = next_val("--probe-shapes");
+            std::stringstream shapes(opt.probe_shapes);
+            std::string shape;
+            bool known = !opt.probe_shapes.empty();
+            while (known && std::getline(shapes, shape, ',')) known = want_suite("lm_head,gate_up,dense", shape);
+            if (!known) {
+                fprintf(stderr, "--probe-shapes takes a list of lm_head, gate_up and dense, not '%s'\n", opt.probe_shapes.c_str());
+                return 2;
+            }
+        }
         else if (a == "--scratch-data") {
             opt.data_mode = next_choice("--scratch-data", {"fresh", "repeat"}) == "fresh"
                                 ? phase0::ScratchData::kFresh : phase0::ScratchData::kRepeat;
@@ -3130,12 +3220,17 @@ int main(int argc, char** argv) {
         else if (a == "--budget-kv-state-gib") opt.budget.kv_state_bytes = next_gib("--budget-kv-state-gib");
         else if (a == "--budget-staging-gib") opt.budget.staging_bytes = next_gib("--budget-staging-gib");
         else if (a == "--budget-headroom-gib") opt.budget.headroom_bytes = next_gib("--budget-headroom-gib");
-        else if (a == "--inject-fault") opt.fault = next_choice("--inject-fault", {"after-scratch", "gate"});
+        else if (a == "--inject-fault") opt.fault = next_choice("--inject-fault", {"after-scratch", "gate", "probe"});
         else if (a == "--help" || a == "-h") {
             printf("Usage: %s [options]\n"
                    "  --only CSV                 suites to run: memory,gemv,ssd,contention,overhead,model (device always runs)\n"
+                   "                             gemv_probe runs only when it is named here\n"
                    "  --kernels PATH             phase0_kernels.metal\n"
                    "  --math-mode MODE           default | safe | relaxed | fast. default leaves the compiler's setting\n"
+                   "GEMV timing:\n"
+                   "  --gemv-order ORDER         bf16-first (default) | f11-first, within every case\n"
+                   "  --gemv-warmup-ms X         warm up for X ms of GPU time (default: the first baseline's fixed count)\n"
+                   "  --probe-shapes CSV         shapes of gemv_probe: lm_head,gate_up,dense (default: all)\n"
                    "Results (every run writes one, and never over another):\n"
                    "  --out-dir DIR              a new file per run goes here (default phase0-runs)\n"
                    "  --json PATH                write to PATH instead; refused when PATH exists\n"
@@ -3154,7 +3249,7 @@ int main(int argc, char** argv) {
                    "  --budget-staging-gib X     default 2\n"
                    "  --budget-headroom-gib X    kept free against memory pressure (default 0)\n"
                    "Tests:\n"
-                   "  --inject-fault NAME        after-scratch | gate\n",
+                   "  --inject-fault NAME        after-scratch | gate | probe\n",
                    argv[0]);
             return 0;
         } else {
@@ -3171,8 +3266,14 @@ int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
 
     const time_t started = time(nullptr);
+    const std::string thermal_start = thermal_state();
     const std::string kernels_path = resolve_kernels(kernels_arg, argc > 0 ? argv[0] : nullptr);
     MetalCtx ctx = init_metal(kernels_path, math_mode);
+    opt.math_mode = math_mode;
+    const size_t kernels_slash = kernels_path.find_last_of('/');
+    opt.kernels_dir = kernels_slash == std::string::npos ? "." : kernels_path.substr(0, kernels_slash);
+    // The probe is not part of a default run: it is an investigation, not a baseline.
+    const bool want_probe = !only.empty() && want_suite(only, "gemv_probe");
 
     // The device suite always runs: the result is named after the device, and the model suite
     // takes its limits from it.
@@ -3270,6 +3371,26 @@ int main(int argc, char** argv) {
             failure = "the F11 correctness gate failed; see gemv.correctness";
         }
     }
+    if (!failed && want_probe && !want_suite(only, "gemv")) {
+        // The probe times the kernels the gate checks, so it does not run without the gate.
+        const GateResult gate = run_correctness_gate(ctx, opt);
+        suite_kvs.push_back({"gemv", json_obj({
+            {"correctness_gate", json_escape(gate.pass ? "PASS" : "FAIL")},
+            {"correctness", gate_json(gate)},
+        }, 4)});
+        if (!gate.pass) {
+            failed = true;
+            failure = "the F11 correctness gate failed; see gemv.correctness";
+        }
+    }
+    if (!failed && want_probe) {
+        bool probe_ok = true;
+        suite_kvs.push_back({"gemv_probe", run_suite_gemv_probe(ctx, opt, probe_ok)});
+        if (!probe_ok) {
+            failed = true;
+            failure = "a probe kernel's output differs from the original's; see gemv_probe.cells";
+        }
+    }
     if (!failed && want_ssd) {
         ensure_pread_file();
         suite_kvs.push_back({"ssd", run_suite_ssd(ctx, pread_path, pread_bytes, io_file_gb, opt, sum)});
@@ -3289,6 +3410,9 @@ int main(int argc, char** argv) {
         {"started_utc", json_escape(phase0::utc_stamp(started))},
         {"suites", json_escape(only.empty() ? "all" : only)},
         {"injected_fault", json_escape(opt.fault.empty() ? "none" : opt.fault)},
+        {"thermal_state_start", json_escape(thermal_start)},
+        {"thermal_state_end", json_escape(thermal_state())},
+        {"low_power_mode", [[NSProcessInfo processInfo] isLowPowerModeEnabled] ? "true" : "false"},
     }, 4)});
     // What the timings below were measured on. They characterize the hardware with the Phase 0
     // scalar kernels; the dispatcher's kernels are qualified by their own suite.

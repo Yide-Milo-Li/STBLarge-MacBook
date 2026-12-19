@@ -16,7 +16,11 @@ What it checks:
     create;
   - the result records the correctness cases with their tolerances, the math mode, the kernel
     hash, the passes behind each median, the shuffled pass and the bounded cache budget;
-  - a failed correctness gate is written as a failed result, not lost.
+  - a failed correctness gate is written as a failed result, not lost;
+  - the GEMV suite records the order of its kernels, its warm-up and the thermal state, and
+    --gemv-order and --gemv-warmup-ms change what they say they change;
+  - the GEMV probe runs only when it is named, times nothing whose output differs from the
+    original kernels', and reports a kernel that differs as a failed result.
 """
 
 import argparse
@@ -33,6 +37,7 @@ import time
 
 FAILURES = []
 CHECKS = 0
+THERMAL_STATES = ("nominal", "fair", "serious", "critical")
 
 
 def check(cond, what):
@@ -377,6 +382,17 @@ def case_correctness_and_math_mode(bench, kernels):
             check(len(b["f11_run_us"]) == 5, f"{b['label']}: five F11 runs kept")
             mid = sorted(b["f11_run_us"])[2]
             check(abs(mid - b["f11_p50_us"]) <= 0.011, f"{b['label']}: the reported p50 is the median of the kept runs")
+            check(b["f11_warmup_dispatches"] >= b["dispatches_per_timed_run"] > 0 and b["f11_warmup_gpu_ms"] > 0,
+                  f"{b['label']}: the F11 warm-up is recorded")
+            check((b["bf16_warmup_dispatches"] > 0) == bool(b["bf16_run_us"]),
+                  f"{b['label']}: a BF16 warm-up is recorded exactly where BF16 was timed")
+        check(g["order"] == "bf16-first" and g["warmup_ms_requested"] is None, "the default order and warm-up are recorded")
+        check(g["thermal_state_start"] in THERMAL_STATES and g["thermal_state_end"] in THERMAL_STATES,
+              f"the suite records the thermal state: {g['thermal_state_start']} to {g['thermal_state_end']}")
+        run = r["run"]
+        check(run["thermal_state_start"] in THERMAL_STATES and run["thermal_state_end"] in THERMAL_STATES
+              and isinstance(run["low_power_mode"], bool), "the run records the thermal state and the power mode")
+        check("gemv_probe" not in r, "a run that does not name the probe does not run it")
 
     # The dispatcher's math mode. Whether the gate holds under it is a result, not a requirement:
     # either way the run must leave a file that says which.
@@ -426,6 +442,105 @@ def case_correctness_and_math_mode(bench, kernels):
               "the failed result identifies the modified kernel")
         check(len(cases) == 4 and all(not c["pass"] and c["nonfinite_rows"] == c["rows"] for c in cases[1:]),
               "every nonfinite row is counted")
+
+
+def case_gemv_controls(bench):
+    print("--gemv-order and --gemv-warmup-ms change the order and the warm-up")
+    d = bench.case_dir("gemv-controls")
+    code, out = bench.run(d, ["--only", "gemv", "--gemv-order", "f11-first", "--gemv-warmup-ms", "120"])
+    check(code == 0, f"the run exits 0 (got {code}): {out[-600:]}")
+    found = results(d)
+    if check(len(found) == 1, "one result"):
+        g = load(found[0])["gemv"]
+        check(g["order"] == "f11-first" and g["warmup_ms_requested"] == 120.0, "the order and the warm-up asked for are recorded")
+        for b in g["benchmarks"]:
+            check(b["f11_warmup_gpu_ms"] >= 120.0, f"{b['label']}: F11 warmed up for {b['f11_warmup_gpu_ms']} ms")
+            check(b["f11_warmup_dispatches"] >= b["dispatches_per_timed_run"],
+                  f"{b['label']}: the warm-up's dispatches are counted")
+            if b["bf16_run_us"]:
+                check(b["bf16_warmup_gpu_ms"] >= 120.0, f"{b['label']}: BF16 warmed up for {b['bf16_warmup_gpu_ms']} ms")
+            check(len(b["f11_run_us"]) == 5 and b["speedup_vs_bf16"] > 0, f"{b['label']}: timed as before")
+        # The first F11 case of an F11-first run is the first GEMV work of the process.
+        lines = [line for line in out.splitlines() if line.startswith(("lm_head", "8x ", "dense"))]
+        check(len(lines) == 5, "five cases were printed")
+
+    for extra in (["--gemv-order", "both"], ["--gemv-warmup-ms", "-1"], ["--gemv-warmup-ms", "soon"],
+                  ["--gemv-warmup-ms", "1e9"], ["--probe-shapes", "nothing"], ["--probe-shapes", ""]):
+        d = bench.case_dir("gemv-bad-" + "".join(c for c in "".join(extra) if c.isalnum()))
+        code, out = bench.run(d, ["--only", "gemv"] + extra)
+        check(code == 2, f"{' '.join(extra)!r} is refused with status 2 (got {code})")
+        check(not results(d) and not scratch_left(d), f"{' '.join(extra)!r} leaves no file")
+
+
+def case_probe(bench, probe_kernels):
+    print("the GEMV probe varies one thing at a time and times only kernels that agree")
+    d = bench.case_dir("probe")
+    code, out = bench.run(d, ["--only", "gemv_probe", "--probe-shapes", "gate_up"])
+    check(code == 0, f"the probe exits 0 (got {code}): {out[-800:]}")
+    found = results(d)
+    if check(len(found) == 1, "one result"):
+        r = load(found[0])
+        check(r["status"] == "ok", "status ok")
+        check(r["gemv"]["correctness_gate"] == "PASS" and "benchmarks" not in r["gemv"],
+              "the correctness gate ran before the probe, the GEMV suite did not")
+        p = r["gemv_probe"]
+        check(p["status"] == "ok" and p["kernel_sha256"] == sha256(probe_kernels), "the probe's kernel file is recorded by hash")
+        check(p["rounds"] == 9 and p["shapes"] == "gate_up", "the rounds and the shapes are recorded")
+        skipped = {str(s["threads_per_threadgroup"]) for s in p["skipped_threadgroup_sizes"]}
+        cells = {c["id"]: c for c in p["cells"]}
+        expected = {f"warmup/gate_up/{w}ms" for w in ("0", "10", "50", "250")}
+        expected |= {f"threadgroup/gate_up/{t}" for t in ("32", "64", "128", "256")}
+        expected |= {f"density/gate_up/{e}pct" for e in ("0", "0.5", "1.5", "5", "10", "16")}
+        check(set(cells) == expected and len(p["cells"]) == len(expected), f"the cells: {sorted(cells)}")
+        check("128" not in skipped, "the original threadgroup size can run")
+        for cid, c in sorted(cells.items()):
+            if c["axis"] == "threadgroup" and str(c["threads_per_threadgroup"]) in skipped:
+                check(c["timed"] is False, f"{cid}: a size the device cannot run is not timed")
+                continue
+            if not check(c["timed"] is True, f"{cid}: timed"):
+                continue
+            check(len(c["bf16_run_us"]) == 9 and len(c["f11_run_us"]) == 9, f"{cid}: nine runs of each kernel kept")
+            check(abs(sorted(c["f11_run_us"])[4] - c["f11_p50_us"]) <= 0.011
+                  and abs(sorted(c["bf16_run_us"])[4] - c["bf16_p50_us"]) <= 0.011, f"{cid}: the p50s are the medians")
+            check(abs(c["bf16_p50_us"] / c["f11_p50_us"] - c["speedup_vs_bf16"]) <= 0.002, f"{cid}: the ratio is BF16 over F11")
+            if c["warmup_ms_requested"] == 0:
+                check(c["warmup_buffers"] == 0 and c["warmup_gpu_ms"] == 0, f"{cid}: no warm-up")
+            else:
+                check(c["warmup_gpu_ms"] >= c["warmup_ms_requested"], f"{cid}: warmed up for {c['warmup_gpu_ms']} ms")
+            if c["axis"] == "threadgroup":
+                check(c["kernels"] == "probe" and c["outputs_match"] is True
+                      and cid.endswith("/" + str(c["threads_per_threadgroup"])),
+                      f"{cid}: the probe's kernel of that size, with the original's output")
+            else:
+                check(c["kernels"] == "phase0" and c["threads_per_threadgroup"] == 128 and "outputs_match" not in c,
+                      f"{cid}: the suite's kernels")
+        density = [cells[f"density/gate_up/{e}pct"] for e in ("0", "0.5", "1.5", "5", "10", "16")]
+        exc = [c["f11_exc_pct"] for c in density]
+        check(exc[0] == 0 and exc == sorted(exc) and len(set(exc)) == 6, f"the exception share rises with the density: {exc}")
+        check(density[0]["direct_group_pct"] == 0 and density[-1]["direct_group_pct"] > 0,
+              "no group reads directly without exceptions, some do at 16%")
+        print("  note: gate_up BF16/F11 by warm-up: "
+              + ", ".join(f"{w} ms {cells[f'warmup/gate_up/{w}ms']['speedup_vs_bf16']}" for w in ("0", "10", "50", "250")))
+        print("  note: gate_up BF16/F11 by threads: "
+              + ", ".join(f"{t} {cells[f'threadgroup/gate_up/{t}'].get('speedup_vs_bf16', 'skipped')}" for t in ("32", "64", "128", "256")))
+        print("  note: gate_up BF16/F11 by density: "
+              + ", ".join(f"{c['f11_exc_pct']}% {c['speedup_vs_bf16']}" for c in density))
+
+    print("a probe kernel whose output differs is a failed result")
+    d = bench.case_dir("probe-fault")
+    code, out = bench.run(d, ["--only", "gemv_probe", "--probe-shapes", "gate_up", "--inject-fault", "probe"])
+    check(code == 1, f"the run exits 1 (got {code})")
+    found = results(d)
+    if check(len(found) == 1, "the failed run left its result"):
+        r = load(found[0])
+        check(r["status"] == "failed" and "probe" in r["failure"], "status failed, with the reason")
+        p = r["gemv_probe"]
+        check(p["status"] == "failed", "the probe reads failed")
+        sizes = [c for c in p["cells"] if c["axis"] == "threadgroup" and "outputs_match" in c]
+        check(len(sizes) >= 1 and sizes[0]["outputs_match"] is False and sizes[0]["timed"] is False,
+              "the kernel that differs is reported and not timed")
+        check(all(c["outputs_match"] and c["timed"] for c in sizes[1:]), "the other sizes still ran")
+    check(not scratch_left(d), "no scratch is left")
 
 
 def case_budget(bench):
@@ -488,6 +603,7 @@ def main():
         return 2
     here = os.path.dirname(os.path.abspath(__file__))
     kernels = args.kernels or os.path.join(here, "..", "..", "..", "metal", "bench", "phase0_kernels.metal")
+    probe_kernels = os.path.join(os.path.dirname(os.path.abspath(kernels)), "phase0_probe_kernels.metal")
     tracked = os.path.abspath(args.tracked)
     tracked_before = sha256(tracked)
 
@@ -496,6 +612,8 @@ def main():
         ("json", lambda: case_json_never_overwrites(bench, tracked)),
         ("budget", lambda: case_budget(bench)),
         ("gemv", lambda: case_correctness_and_math_mode(bench, kernels)),
+        ("gemv-controls", lambda: case_gemv_controls(bench)),
+        ("probe", lambda: case_probe(bench, probe_kernels)),
         ("success", lambda: case_success_removes_scratch(bench)),
         ("io-file", lambda: case_io_file(bench)),
         ("failure", lambda: case_failure_removes_scratch(bench)),
