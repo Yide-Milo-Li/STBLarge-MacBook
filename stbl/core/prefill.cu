@@ -458,8 +458,10 @@ void pf_reader_loop(stbl_model *m, PfReader *r) {
             for (auto &f : fl) left += f.spec ? f.w->left.load() : 0;
             if (left > 0 && left + (int)ps.size() > std::max((int)ps.size(), std::max(1, m->ur->depth / 2))) {
                 std::lock_guard<std::mutex> lk(r->mu);
-                (far ? r->qf : r->qp).push_front(next);  // (back where it was: the pass may drop it there)
-                next = nullptr, r->held++;
+                // its layer routed it while it was out of the queues: the pass took it for in flight and waits for it, so it is read now
+                // as a demand read (back in qf, the layer's drop of unrouted far reads would take it unread)
+                if (next->want.load()) spec = false;
+                else (far ? r->qf : r->qp).push_front(next), next = nullptr, r->held++;  // (back where it was: the pass may drop it there)
             }
         }
         if (next) {

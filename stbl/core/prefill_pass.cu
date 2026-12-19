@@ -679,6 +679,20 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         rd.cv.notify_one();
         if (rd.th.joinable()) rd.th.join();
     };
+    // the pass's wait for an expert read to land: a read not landed after 60 s gets one line (where it is), and the wait goes on
+    auto wait_read = [&](const PfReader::Job &j) {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (bool said = false; j.done.load() == 0;) {
+            std::this_thread::yield();
+            if (!said && std::chrono::steady_clock::now() - t0 > std::chrono::seconds(60)) {
+                said = true;
+                std::lock_guard<std::mutex> lk(rd.mu);
+                auto in = [&](const std::deque<std::shared_ptr<PfReader::Job>> &d) { return std::any_of(d.begin(), d.end(), [&](const auto &x) { return x.get() == &j; }); };
+                fprintf(stderr, "stbl: prefill: the read of layer %d's expert %d has not landed after 60 s (%s); waiting on\n", j.layer, j.e,
+                        in(rd.q) ? "queued as a demand read" : in(rd.qp) ? "queued as a read ahead" : in(rd.qf) ? "queued as a far read" : "with the reader");
+            }
+        }
+    };
     // experts that stay cached (previous / this layer): 1 the last p.keep positions route it, 2 STBL_PF_RETAIN picked it
     std::vector<char> keep_prev(E, 0), keep_cur(E, 0);
     std::vector<uint64_t> convert;                     // pooled experts of the previous layer that join the cache
@@ -1144,7 +1158,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     for (auto &it : grp) {
                         const int e = std::get<0>(it);
                         if (wjob[e]) {
-                            while (wjob[e]->done.load() == 0) std::this_thread::yield();
+                            wait_read(*wjob[e]);
                             if (wjob[e]->done.load() == 2) throw std::runtime_error("expert read failed");
                         }
                     }
@@ -1224,7 +1238,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 for (int x : got) {
                     ran[x] = 1;
                     if (!wjob[x]) continue;  // cached
-                    while (wjob[x]->done.load() == 0) std::this_thread::yield();  // (l1's read-only experts: run() did not wait for them)
+                    wait_read(*wjob[x]);  // (l1's read-only experts: run() did not wait for them)
                     auto it = pooled.find((uint64_t)il << 32 | (uint32_t)x);
                     pool_free.push_back(it->second.first);
                     pooled.erase(it);
@@ -1235,7 +1249,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                         ++it;
                         continue;
                     }
-                    while (it->second.second->done.load() == 0) std::this_thread::yield();
+                    wait_read(*it->second.second);
                     pool_free.push_back(it->second.first);
                     it = pooled.erase(it);
                 }
@@ -1419,8 +1433,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             if (l1) {  // the experts read for the cache, not computed: in before the pass's reader stops (they stay cached, as computed ones)
                 const auto tw = std::chrono::steady_clock::now();
                 for (int e : need)
-                    if (by[e].empty() && wjob[e])
-                        while (wjob[e]->done.load() == 0) std::this_thread::yield();
+                    if (by[e].empty() && wjob[e]) wait_read(*wjob[e]);
                 if (p.timing) {
                     const double w = std::chrono::duration<double>(std::chrono::steady_clock::now() - tw).count();
                     p.read_wait += w, wait_cut += cout ? w : 0.0;
