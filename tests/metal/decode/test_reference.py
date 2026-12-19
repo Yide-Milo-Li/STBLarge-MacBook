@@ -22,6 +22,7 @@ def main():
         layer_types=["full_attention", "linear_attention"], num_attention_heads=2, num_key_value_heads=1,
         head_dim=32, linear_num_key_heads=2, linear_num_value_heads=2, linear_key_head_dim=32,
         linear_value_head_dim=32, indexer_n_heads=2, indexer_head_dim=32, indexer_kv_heads=1,
+        indexer_budget=8, indexer_compress_ratio=4,
         rope_parameters={"rope_type": "default", "rope_theta": 10000000, "partial_rotary_factor": 0.5,
                          "mrope_section": [3, 3, 2]}, ple_layer_ids=[2], ple_embed_dim=64,
         ngram_vocab_size_base=32, split_ngram_parts=2, eos_token_id=3, pad_token_id=0,
@@ -41,19 +42,33 @@ def main():
     original.bfloat16()
     original.model.rotary_emb = model_api.Qwen4MoeTextRotaryEmbedding(cfg)
     prompt = [1, 3, 9, 2]
-    direct = capture(original, prompt)
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         save_file({k: v.clone() for k, v in state.items()}, root / "tiny.safetensors")
         index = {"weight_map": {k: "tiny.safetensors" for k in state}}
         (root / "model.safetensors.index.json").write_text(json.dumps(index))
         with checkpoint_reader(root) as tensor:
-            mapped = capture(build(cfg, tensor), prompt)
-    assert mapped["streams"].shape == (11, 2, 4, 64)
-    assert mapped["routes"].shape == (11, 2, 2)
-    for key in ("ids", "logits", "routes", "streams"):
-        np.testing.assert_array_equal(direct[key], mapped[key])
-    print("PASS eight predictions, logits, streams and routes on a two-layer synthetic model")
+            model = build(cfg, tensor)
+            for mode in ("batch", "serial", "boundary"):
+                count = 1 if mode == "boundary" else 8
+                direct = capture(original, prompt, count, mode)
+                mapped = capture(model, prompt, count, mode)
+                for key in direct:
+                    np.testing.assert_array_equal(direct[key], mapped[key], err_msg=f"{mode} {key}")
+                positions = np.arange(7, 12) if mode == "boundary" else np.arange(11)
+                np.testing.assert_array_equal(mapped["positions"], positions)
+                assert mapped["streams"].shape == (len(positions), 2, 4, 64)
+                assert mapped["routes"].shape == (len(positions), 2, 2)
+                assert mapped["router_logits"].shape == (len(positions), 2, 4)
+                scores = np.take_along_axis(mapped["router_logits"], mapped["routes"], axis=-1)
+                np.testing.assert_array_equal(scores, np.sort(mapped["router_logits"], axis=-1)[..., -1:-3:-1])
+                np.testing.assert_array_equal(mapped["qsa_layers"], [0])
+                if mode == "boundary":
+                    for pos, row in zip(positions, mapped["selected_indices"][:, 0], strict=True):
+                        kept = row[row >= 0]
+                        assert len(np.unique(kept)) == len(kept) == (8 if pos == 11 else pos + 1)
+                        assert kept.max() <= pos
+    print("PASS batch, serial and indexer boundary captures on a two-layer synthetic model")
 
 
 if __name__ == "__main__":

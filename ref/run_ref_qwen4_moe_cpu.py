@@ -1,4 +1,4 @@
-"""Capture eight greedy predictions from the Transformers Qwen4 MoE text model on CPU."""
+"""Capture Qwen4 MoE predictions, routing decisions and selected attention positions on CPU."""
 
 import argparse
 import json
@@ -88,25 +88,50 @@ def build(config, tensor):
 
 
 @torch.inference_mode()
-def capture(model, prompt, count=8):
+def capture(model, prompt, count=8, mode="batch"):
     cfg = model.config
     cache = DynamicCache(config=cfg)
     streams, routes, logits, ids = [], [], [], []
+    router_logits, selected = [], []
     hooks = []
+    if not prompt or count < 1 or mode not in ("batch", "serial", "boundary"):
+        raise ValueError("expected a prompt, positive prediction count and known capture mode")
+
+    def forward(tokens):
+        x = torch.tensor([tokens], dtype=torch.long)
+        return model(input_ids=x, cache=cache, use_cache=True, logits_to_keep=1)
+
+    start = 0
+    if mode == "boundary":
+        # At budget + group_size the indexer must drop a complete group for the first time.
+        length = cfg.indexer_budget + cfg.indexer_compress_ratio
+        prompt = (prompt * ((length + len(prompt) - 1) // len(prompt)))[:length]
+        start = cfg.indexer_budget - 1
+        forward(prompt[:start])
+    chunks = [prompt] if mode == "batch" else [[token] for token in prompt[start:]]
 
     def layer_hook(module, inputs, output):
         streams.append(output[0].reshape(-1, cfg.hc_count, cfg.hidden_size).float().clone())
 
     def route_hook(module, inputs, output):
+        router_logits.append(output[0].reshape(-1, cfg.num_experts).float().clone())
         routes.append(output[2].reshape(-1, cfg.num_experts_per_tok).int().clone())
 
+    def index_hook(module, inputs, output):
+        selected.append(output.squeeze(0).int().clone())
+
+    qsa = []
     try:
-        for layer in model.model.layers:
+        for i, layer in enumerate(model.model.layers):
             hooks.append(layer.register_forward_hook(layer_hook))
             hooks.append(layer.mlp.gate.register_forward_hook(route_hook))
-        for _ in range(count):
-            x = torch.tensor([prompt if not ids else ids[-1:]], dtype=torch.long)
-            result = model(input_ids=x, cache=cache, use_cache=True, logits_to_keep=1)
+            if hasattr(layer, "self_attn"):
+                qsa.append(i)
+                hooks.append(layer.self_attn.indexer.register_forward_hook(index_hook))
+        for chunk in chunks[:-1]:
+            forward(chunk)
+        for i in range(count):
+            result = forward(chunks[-1] if i == 0 else ids[-1:])
             row = result.logits[0, -1].float()
             if not torch.isfinite(row).all():
                 raise ValueError("nonfinite reference logits")
@@ -116,16 +141,20 @@ def capture(model, prompt, count=8):
         for hook in hooks:
             hook.remove()
 
-    def ordered(records):
-        layers = cfg.num_hidden_layers
-        if len(records) != layers * count:
+    def ordered(records, layers=cfg.num_hidden_layers):
+        if not layers or len(records) != layers * (len(chunks) + count - 1):
             raise ValueError("missing layer records")
         values = torch.cat([torch.stack(records[i:i + layers], 1) for i in range(0, len(records), layers)])
-        if len(values) != len(prompt) + count - 1:
+        if len(values) != len(prompt) - start + count - 1:
             raise ValueError("missing positions")
+        if values.is_floating_point() and not torch.isfinite(values).all():
+            raise ValueError("nonfinite layer records")
         return values.numpy()
 
     return dict(prompt_ids=np.array(prompt), ids=np.array(ids), logits=torch.stack(logits).numpy(),
+                mode=mode, positions=np.arange(start, len(prompt) + count - 1, dtype=np.int64),
+                router_logits=ordered(router_logits), qsa_layers=np.array(qsa),
+                selected_indices=ordered(selected, len(qsa)),
                 streams=ordered(streams), routes=ordered(routes), torch_version=str(torch.__version__),
                 transformers_version=transformers.__version__)
 
@@ -134,6 +163,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ckpt", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--mode", choices=("batch", "serial", "boundary"), default="batch",
+                        help="Use one prompt forward, one per token, or capture the first indexer eviction.")
     args = parser.parse_args()
     if args.out.exists():
         parser.error("output exists")
@@ -144,7 +175,7 @@ def main():
     config = Qwen4MoeConfig.from_pretrained(root, local_files_only=True).text_config
     prompt = model_registry.Format(root).encode_ids([{"role": "user", "content": PROMPT}], "chat", Tok(root))
     with checkpoint_reader(args.ckpt) as tensor:
-        result = capture(build(config, tensor), prompt)
+        result = capture(build(config, tensor), prompt, count=1 if args.mode == "boundary" else 8, mode=args.mode)
     with args.out.open("xb") as f:
         np.savez(f, **result)
     print("greedy ids", result["ids"].tolist())
