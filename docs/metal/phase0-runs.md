@@ -13,7 +13,7 @@ make -C metal test-runs  # the benchmark itself in short runs; a Mac, a few minu
 
 Every run writes one new file, `phase0-<device>-<RAM>gb-<UTC time>-p<pid>.json`. `make run` puts it under `metal/runs/`, which is ignored by git and survives `make clean`. A direct call puts it under `--out-dir` (`phase0-runs` by default). The name comes from the device the run found, and the file is created with `O_EXCL`, so two runs never share one.
 
-`--json PATH` names the file instead, and the run refuses a PATH that exists. The first version's `make run` passed the path of [phase0-m5pro-results.json](phase0-m5pro-results.json) and overwrote that file every time. `--overwrite` lifts the refusal, and replaces the file only once the run has a result.
+`--json PATH` names the file instead, and the run refuses a PATH that exists. The first version's `make run` passed the path of [phase0-m5pro-results.json](phase0-m5pro-results.json) and overwrote that file every time. With `--overwrite`, the run writes and syncs a temporary file in the same directory, then renames it over the old result. This requires write access to the directory. The target must be a regular file. The run refuses symlinks and any path that refers to the `--io-file` input.
 
 The file is reserved before the long suites start, so a path that cannot be written fails at once. A run that fails afterwards removes its empty file.
 
@@ -21,9 +21,9 @@ A result has `status`, which is `ok` or `failed`. A failed correctness gate is a
 
 ## Scratch files
 
-The SSD and contention suites write PRNG files: the pread file (`--io-file-gb`, 8 by default) and one 20 GiB file for MTLIO at a time, so 28 GiB at most. They go into a directory the run makes for itself under `--io-dir` (`/tmp`). The run checks the free space first and stops if the files would not fit with 1 GiB to spare.
+The default SSD and contention suites need up to 28 GiB for scratch. They write an 8 GiB pread file (`--io-file-gb`) and one 20 GiB file for MTLIO at a time. They go into a directory the run makes for itself under `--io-dir` (`/tmp`). The run checks the free space first and stops if the files would not fit with 1 GiB to spare.
 
-The run removes its directory when it ends, after a fatal error, and on SIGINT (Ctrl-C), SIGTERM and SIGHUP. It removes only what it created: each file is registered before it exists and created with `O_EXCL`, and a path the run could not create is never registered. After SIGKILL or a power loss the directory stays. The next run lists it, and the fixed-name files of the first version (`/tmp/stbl_phase0_*.bin`), and leaves them for you to delete.
+The run removes its directory when it ends, after a fatal error, and on SIGINT (Ctrl-C), SIGTERM and SIGHUP. It registers files only after `O_EXCL` succeeds. Before removing a path, it checks the device and inode against an open descriptor. Leave the paths in place during a run. A rename between that check and removal can still interfere with cleanup. After SIGKILL or a power loss the directory stays. The next run lists it, and the fixed-name files of the first version (`/tmp/stbl_phase0_*.bin`), and leaves them for you to delete.
 
 `--keep-file` keeps the pread file of a finished run. `--io-file PATH` reads an existing file of at least 1 GiB in place of the pread file; the run opens it read-only and never deletes it. Reads of a file that was written recently may come from the file cache, so the cache counters below are worth a look for such a run.
 
@@ -33,7 +33,7 @@ Scratch data is now new PRNG output in every 16 MiB chunk. The first version rep
 
 The random sweeps are unchanged and keep their keys, so they compare with the baseline. They draw offsets independently, and two reads of one pass can cover the same bytes. `ssd.pread_shuffled` adds a pass that cannot: every 4,374,528-byte block of the file once, in an order fixed by `--shuffle-seed`, at queue depth 16, then the same blocks a second time. It records both speeds, the file-cache counters around each pass, and how many reads of the random sweep's first pass overlapped another. `--shuffle-gib` limits the pass to the start of a large file.
 
-`ssd.mtlio.shuffled` is the same pass through `MTLIOCommandQueue` on a cold 1 GiB slice of its own file, and the existing cache check now records the counters of its second pass too. `populates_ubc` is still the first version's threshold on one run. Compare the second-pass speeds and the counters of several runs before concluding how MTLIO caches.
+`ssd.mtlio.shuffled` runs the same pass through `MTLIOCommandQueue` on the last 1 GiB of its own file. The other sweeps never read this slice. With a small scratch file, `ssd.mtlio.slices_wrapped` flags reuse of slices in the other sweeps. Those reads may hit the file cache. Both shuffled passes include the last partial batch of complete blocks. Compare the second-pass speeds and the counters of several runs before concluding how MTLIO caches.
 
 ## The cache budget
 
@@ -56,11 +56,13 @@ The three budget keys of the baseline now hold the usable values. On the 256 GB 
 
 The dispatcher compiles its kernels with `MTLMathModeSafe` and qualifies them through its own suite ([numerical-contract.md](numerical-contract.md)). Phase 0 timings come from other kernels under another math mode, so every result carries `qualifies_dispatcher_kernels: false`. `--math-mode safe` compiles the Phase 0 kernels the dispatcher's way, to see what the mode alone costs.
 
-`gemv.correctness` holds the gate's tolerances (no decoded bit differs, BF16 and F11 outputs within 1 ULP, F11 within 1e-3 of an FP64 reference) and each case's measured values.
+`gemv.correctness` holds the gate's tolerances (no decoded bit differs, BF16 and F11 outputs within 1 ULP, F11 within 1e-3 of an FP64 reference) and each case's measured values. A NaN or infinity in either output fails the case. `nonfinite_rows` counts those rows separately from the error maxima.
 
-Each median keeps its samples: `bf16_run_us` and `f11_run_us` per GEMV case, `passes_gbps` per row of the pread sweeps, `calib_d_passes_gbps`. An outlier pass is in the file even when the median hides it.
+The pipelined GEMV medians keep their samples in `bf16_run_us` and `f11_run_us`. Each random pread sweep row keeps `passes_gbps`. The calibration result keeps all five passes in `calib_d_passes_gbps` and reports the mean of the fastest two.
 
 ## Tests
+
+The test runner creates a fresh subdirectory under `--work` and removes only that subdirectory on success. Pass `--keep` to retain it.
 
 `make -C metal test-host` builds [test_phase0_host.cpp](../../tests/metal/bench/test_phase0_host.cpp) from the two host headers. It covers the budget for the Pro, the Ultra, a Pro with 8 GiB of headroom and budgets around the minimum; result names; and what is left after a normal exit, `exit(1)`, each handled signal, and a signal that arrives while another thread creates a file.
 

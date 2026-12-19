@@ -110,7 +110,7 @@ P3.8 is done; the items after it are planned. [Discussion #22](https://github.co
 - Each run writes a new result file, and `--json` refuses a path that exists, so `make run` no longer replaces the Pro JSON. Scratch files go into a directory of the run's own. The run removes it when it ends, after a fatal error, and on SIGINT, SIGTERM and SIGHUP, and removes nothing it did not create.
 - Labels come from the device. The budget reports nominal and usable slots: 6,857 and 6,857 on the Pro (bounded by memory), and 56,576 and 10,240 for the Ultra's device values (bounded by the experts). It stops with the numbers when fewer than the cache's minimum of 16 slots fit. The pressure headroom is an option that defaults to 0, because none has been measured.
 - Scratch data is new in every chunk. A seeded pass without replacement over the pread file, or over a file named with `--io-file`, runs beside the original sweeps, twice over the same blocks, with the file-cache counters around each pass. MTLIO has the same pass on its own file.
-- A result records the math mode, the kernel file's hash, the gate's tolerances, each correctness case and the samples behind every median. A failed gate is written as a failed result. Every result states that it does not qualify the dispatcher's kernels.
+- A result records the math mode, the kernel file's hash, the gate's tolerances, each correctness case and the samples behind the pipelined GEMV and random pread medians. A failed gate is written as a failed result. Every result states that it does not qualify the dispatcher's kernels.
 
 Two full runs on the M5 Pro on 2026-12-19, with no other benchmark running:
 
@@ -124,7 +124,7 @@ Two full runs on the M5 Pro on 2026-12-19, with no other benchmark running:
 | MTLIO, the same blocks again | 51.73 GB/s | 57.85 GB/s |
 | File cache growth during the first MTLIO pass | 590 MiB | 1,001 MiB |
 
-In the random sweep, 25 of the 256 reads of a pass overlap another read. The pass without overlaps reads at the same speed, and both are within 2% of the baseline's 13.94 GB/s, which was taken on the repeated chunk. On this drive neither the overlaps nor the repeated data raised the baseline's pread figures. MTLIO read the same blocks four times as fast the second time and the file cache grew during the first, as in the baseline's check. That is two runs on one machine.
+The first random pass had 25 overlapping pairs of neighbors in file order. Replaying its offsets gives 47 of 256 reads that share bytes with at least one other read. The runs above trimmed the shuffled passes to whole batches of 16 (1,952 of 1,963 pread blocks and 240 of 245 MTLIO blocks). The benchmark now reads every complete block. In those two runs the shuffled and random pread speeds were within 2% of the baseline's 13.94 GB/s on the repeated chunk. MTLIO read the same blocks about four times as fast the second time and the file cache grew during the first, as in the baseline's check.
 
 The compiler's default is `MTLMathModeFast`. With `--math-mode safe` the gate passed with 0 ULP between BF16 and F11 in its three GEMV cases, in one run. Timings under the two modes were not compared.
 
