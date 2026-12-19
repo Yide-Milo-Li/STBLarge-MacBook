@@ -370,21 +370,23 @@ def summarize_dispatcher(paths, min_runs=MIN_RUNS):
             by_name = {k.get("name"): k for k in shape.get("kernels", [])}
             wanted = (("bf16", "bf16"), ("scalar", DISPATCHER_SCALAR),
                       ("selected", DISPATCHER_SELECTED.get(shape.get("name"))))
-            entry = shapes.setdefault(shape.get("name"), {"kernels": {}, "p50": {}})
+            entry = shapes.setdefault(shape.get("name"), {"kernels": {}, "p50": {}, "ratio": {}})
+            found = {}
             for role, kernel in wanted:
                 p50 = by_name.get(kernel, {}).get("gpu_us", {}).get("p50")
                 if isinstance(p50, (int, float)) and not isinstance(p50, bool):
                     entry["kernels"][role] = kernel
                     entry["p50"].setdefault(role, []).append(float(p50))
+                    found[role] = float(p50)
+            # Per run, so a run that was slow as a whole does not move the ratio; and from the
+            # two values of one report, so a report without one of them shifts no other's pair.
+            for role in ("scalar", "selected"):
+                if "bf16" in found and found.get(role):
+                    entry["ratio"].setdefault(role, []).append(found["bf16"] / found[role])
     out = {}
     for name, entry in shapes.items():
         stats = {role: _stat(values) for role, values in entry["p50"].items()}
-        ratios = {}
-        # Per run, so a run that was slow as a whole does not move the ratio.
-        for role in ("scalar", "selected"):
-            pairs = list(zip(entry["p50"].get("bf16", []), entry["p50"].get(role, [])))
-            if pairs and len(pairs) == len(entry["p50"].get("bf16", [])):
-                ratios[role] = _stat([bf16 / other for bf16, other in pairs])
+        ratios = {role: _stat(values) for role, values in entry["ratio"].items()}
         out[name] = {"kernels": entry["kernels"], "gpu_p50_us": stats, "bf16_over_kernel": ratios}
     return {
         "runs": len(reports),
@@ -520,6 +522,11 @@ def main(argv=None):
             wrong = check_session(args.check_session)
         except ReportError as err:
             print("error: %s" % err, file=sys.stderr)
+            return 2
+        except (AttributeError, KeyError, TypeError) as err:
+            # A manifest or a summary that is JSON but not laid out as the runner writes them.
+            print("error: %s: not the files of a Phase 0 session (%s: %s)"
+                  % (args.check_session, type(err).__name__, err), file=sys.stderr)
             return 2
         for sentence in wrong:
             print("WRONG: %s" % sentence)

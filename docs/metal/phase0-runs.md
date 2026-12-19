@@ -94,9 +94,9 @@ One run says little about a machine: on the M5 Ultra of Discussion #22, three ru
 
 | File | Content |
 |---|---|
-| `manifest.json` | revision, OS, power source and energy mode, compiler and flags, hashes of the binary and the kernel files, each configuration's arguments, and every run in the order it ran with its exit status, duration, thermal state and the SHA-256 of its result |
+| `manifest.json` | revision, OS, power source and energy mode, compiler and flags, hashes of the binary and the kernel files, each configuration's arguments, and every run in the order it ran with its exit status, duration, power source, thermal state and the SHA-256 of its result |
 | `raw/` | the result file of every run, untouched |
-| `logs/` | what every run printed |
+| `logs/` | what every run printed, with the home directory written as `~` and the checkpoint's path as `<checkpoint>` |
 | `summary.json` | per configuration, the median, smallest and largest of every number, with the values behind them |
 | `summary.md` | the same for the main numbers and the probe |
 
@@ -111,7 +111,11 @@ One run says little about a machine: on the M5 Ultra of Discussion #22, three ru
 
 A round runs every configuration once. Odd rounds go through them forwards and even rounds backwards, so no configuration always follows the same one. The runner waits 15 s between runs.
 
-A configuration is complete when three runs passed on one device with one build and one set of options. Every run stays in the session, including a slow one and a failed one; a failed run is listed and not counted. If a configuration is incomplete the session's status is `incomplete` and the command exits 1. The manifest holds no host name, and paths under the home directory are written with `~`.
+A configuration is complete when three runs passed on one device with one build and one set of options. Every run stays in the session, including a slow one and a failed one; a failed run is listed and not counted. If a configuration is incomplete the session's status is `incomplete` and the command exits 1. Ctrl-C stops the run that is going, starts no other, and leaves an `incomplete` session with its manifest.
+
+The manifest holds no host name. Paths under the home directory are written with `~`, in the manifest and in the logs, and the checkpoint's path is in neither.
+
+The runner reads the power source at the start, before every run and at the end. A session that ran on battery power, or was unplugged on the way, carries a warning that names the runs it was on battery power before. A warning does not make a session incomplete.
 
 The [M5 Pro session](phase0-session-m5pro/summary.md) is archived with its manifest and raw results; `--check-session` on that directory checks it. Its hashes are of the files with LF line ends, and the check reads CRLF as LF, so it also passes in a Windows checkout.
 
@@ -125,7 +129,7 @@ make -C metal session SESSION_ARGS='--ckpt /path/to/Qwen4-35B-A3B'
 make -C metal session SESSION_ARGS='--configs gemv,probe'
 ```
 
-`--compare NAME FILE...` puts earlier results beside the session's in the summary. `--ckpt` also runs `make -C stbl/metal/compute bench` three times and summarizes the dispatcher's BF16, scalar (`scalar_s256`) and selected (`dec4w_s0`, `dec4b_s0`) kernels on real expert weights. That is a separate measurement from Phase 0 and qualifies no kernel. `--smoke` accepts fewer than three runs for a trial of the tooling and marks the session as such.
+`--compare NAME FILE...` puts earlier results beside the session's in the summary. `--ckpt` also runs `make -C stbl/metal/compute bench` three times and summarizes the dispatcher's BF16, scalar (`scalar_s256`) and selected (`dec4w_s0`, `dec4b_s0`) kernels on real expert weights. That is a separate measurement from Phase 0 and qualifies no kernel. The files of `--compare` and the path of `--ckpt` are read before the first run, so a wrong path ends the command at once. `--smoke` accepts fewer than three runs for a trial of the tooling and marks the session as such.
 
 [phase0_report.py](../../tests/metal/bench/phase0_report.py) summarizes result files without running anything, for files from another machine:
 
@@ -143,4 +147,4 @@ The test runner creates a fresh subdirectory under `--work` and removes only tha
 
 `make -C metal test-runs` runs [run_phase0_runs.py](../../tests/metal/bench/run_phase0_runs.py) against the built benchmark: two default runs leave two results and an unchanged baseline, `--json` on the baseline is refused, and runs that finish, fail or are interrupted leave no scratch. It also checks that `--gemv-order` and `--gemv-warmup-ms` change what they say, and runs the probe on gate_up. `--inject-fault after-scratch`, `gate` and `probe` exist for these tests; a result records the fault it ran with.
 
-`make -C metal test-session` runs [test_phase0_session.py](../../tests/metal/bench/test_phase0_session.py). It reads the archived baseline, copies of it with fields redacted, and the archived reports of the dispatcher's variant benchmark. It then runs whole sessions against [fake_phase0_bench.py](../../tests/metal/bench/fake_phase0_bench.py) in a git checkout it creates: a complete session, a failed run, a run without a result, a second device, an interrupted session and a checkout with local changes. `--external DIR` adds result files that are not in the repository.
+`make -C metal test-session` runs [test_phase0_session.py](../../tests/metal/bench/test_phase0_session.py). It reads the archived baseline, copies of it with fields redacted, and the archived reports of the dispatcher's variant benchmark. It then runs whole sessions against [fake_phase0_bench.py](../../tests/metal/bench/fake_phase0_bench.py) in a git checkout it creates: a complete session, a failed run, a run without a result, a run and a dispatcher run that never end, a second device, a session interrupted during a run and between two runs, a machine unplugged on the way and a checkout with local changes. `--external DIR` adds result files that are not in the repository.
