@@ -30,6 +30,11 @@ struct LayerResidentSources {
     const uint16_t *gate_row = nullptr;     // [1, hidden]
 };
 
+// Decode one packed or skipped matrix and compare every word with the checkpoint.
+bool read_resident(const stbl::metal::weights::WeightStore &store, const std::string &name,
+                   size_t rows, size_t k, std::vector<uint16_t> &words, uint64_t &bytes_read,
+                   stbl::metal::compute::ComputeError &err);
+
 struct LayerResidents {
     uint32_t layer = 0;
     std::vector<uint16_t> router;

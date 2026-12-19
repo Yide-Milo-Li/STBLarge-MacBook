@@ -1,0 +1,110 @@
+#include "models/qwen4_moe/metal/decode_weights.h"
+
+#include <cstring>
+
+namespace stbl::models::qwen4_moe::metal {
+
+using namespace stbl::metal::compute;
+using namespace stbl::metal::weights;
+
+static bool source(const WeightStore &store, const DecodeTensor &t, ByteRange &range, ComputeError &err) {
+    const auto &all = store.catalog().source_tensors;
+    auto it = all.find(t.name);
+    if (it == all.end()) {
+        err = {"source", "missing " + t.name};
+        return false;
+    }
+    if (!check_tensor(t, it->second, err)) return false;
+    SourceTensorDescriptor desc;
+    Error e;
+    if (!store.locate_source(t.name, desc, e)) {
+        err = {"source", e.format()};
+        return false;
+    }
+    range = desc.source_range;
+    return true;
+}
+
+bool stage_resident(const Dispatcher &device, const WeightStore &store, const DecodeTensor &t,
+                    DeviceBuffer &out, ComputeError &err) {
+    err = {};
+    if (t.kind != WeightKind::kRaw && !(t.kind == WeightKind::kResident && t.shape.size() == 2)) {
+        err = {"kind", "expected a resident BF16 tensor"};
+        return false;
+    }
+    ByteRange range;
+    DeviceBuffer tmp;
+    if (!source(store, t, range, err) || !device.alloc_shared(range.length, tmp, err)) return false;
+    auto *dst = static_cast<uint8_t *>(tmp.contents());
+    if (t.kind == WeightKind::kResident) {
+        std::vector<uint16_t> words;
+        uint64_t bytes = 0;
+        if (!read_resident(store, t.name, t.shape[0], t.shape[1], words, bytes, err)) return false;
+        memcpy(dst, words.data(), range.length);
+    } else {
+        // The raw source is already BF16. Read directly into the unpublished allocation.
+        Error e;
+        if (!store.read_into(range, dst, range.length, e)) {
+            err = {"read_source", e.format()};
+            return false;
+        }
+    }
+    for (uint64_t i = 0; i < range.length; i += 2) {
+        uint16_t word;
+        memcpy(&word, dst + i, 2);
+        if ((word & 0x7f80u) == 0x7f80u) {
+            err = {"nonfinite", t.name + " at word " + std::to_string(i / 2)};
+            return false;
+        }
+    }
+    out = std::move(tmp);
+    return true;
+}
+
+bool stage_decode_weights(const Dispatcher &device, const WeightStore &store, DecodeWeights &out,
+                          ComputeError &err) {
+    DecodeWeights staged;
+    CkptMeta meta;
+    std::string why;
+    if (!meta.open(store.catalog().checkpoint_dir, why)) {
+        err = {"config", why};
+        return false;
+    }
+    if (!model_shape(meta, staged.shape, err)) return false;
+    VerifyReport report;
+    if (!store.verify(VerifyMode::kSample, 1, report)) {
+        err = {"verify", report.failures.empty() ? "sample verification failed" : report.failures.front().message};
+        return false;
+    }
+    for (const auto &t : decode_tensors(staged.shape)) {
+        if (t.kind == WeightKind::kRaw || t.kind == WeightKind::kResident) {
+            if (!stage_resident(device, store, t, staged.resident[t.name], err)) return false;
+            continue;
+        }
+        ByteRange range;
+        if (!source(store, t, range, err)) return false;
+        if (t.kind == WeightKind::kEmbedding) staged.embedding = range;
+        if (t.kind == WeightKind::kNgram) staged.ngrams.push_back(range);
+        if (t.kind == WeightKind::kHash) {
+            const auto key = t.name.substr(t.name.rfind('.') + 1);
+            auto *dst = key == "layer_multipliers" ? staged.mult.data() :
+                        key == "ngram_heads_offsets" ? staged.offsets.data() : staged.sizes.data();
+            Error e;
+            if (!store.read_into(range, reinterpret_cast<uint8_t *>(dst), range.length, e)) {
+                err = {"hash", e.format()};
+                return false;
+            }
+        }
+    }
+    const int64_t rows = staged.ngrams.front().length / 256 * staged.ngrams.size();
+    for (size_t i = 0; i < staged.sizes.size(); ++i) {
+        if (staged.offsets[i] < 0 || staged.sizes[i] <= 0 || staged.offsets[i] > rows - staged.sizes[i]) {
+            err = {"hash", "n-gram head exceeds the table at index " + std::to_string(i)};
+            return false;
+        }
+    }
+    out = std::move(staged);
+    return true;
+}
+
+}  // namespace stbl::models::qwen4_moe::metal

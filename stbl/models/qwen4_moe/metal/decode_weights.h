@@ -1,0 +1,31 @@
+#pragma once
+
+#include <array>
+#include <map>
+#include "models/qwen4_moe/metal/model_shape.h"
+#include "models/qwen4_moe/metal/resident_stage.h"
+#include "models/qwen4_exp/ngram_hash.h"
+
+namespace stbl::models::qwen4_moe::metal {
+
+struct DecodeWeights {
+    ModelShape shape;
+    std::map<std::string, stbl::metal::compute::DeviceBuffer> resident;
+    // File IDs refer to the open WeightStore. Shards are in numeric order.
+    stbl::metal::weights::ByteRange embedding;
+    std::vector<stbl::metal::weights::ByteRange> ngrams;
+    std::array<int64_t, 3> mult{};
+    std::array<int64_t, 16> offsets{}, sizes{};
+    QwNgramHash hash() const { return {mult.data(), sizes.data(), offsets.data(), 3, 8, shape.eos}; }
+};
+
+bool stage_resident(const stbl::metal::compute::Dispatcher &device,
+                    const stbl::metal::weights::WeightStore &store, const DecodeTensor &tensor,
+                    stbl::metal::compute::DeviceBuffer &out, stbl::metal::compute::ComputeError &err);
+
+// Publish only after sample verification and all shape, byte and hash checks pass.
+bool stage_decode_weights(const stbl::metal::compute::Dispatcher &device,
+                          const stbl::metal::weights::WeightStore &store, DecodeWeights &out,
+                          stbl::metal::compute::ComputeError &err);
+
+}  // namespace stbl::models::qwen4_moe::metal

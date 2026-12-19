@@ -126,7 +126,8 @@ bool read_source(const WeightStore &store,
     return true;
 }
 
-// One resident tensor, decoded from the resident store and compared with the checkpoint.
+}  // namespace
+
 bool read_resident(const WeightStore &store,
                    const std::string &name,
                    size_t rows,
@@ -176,8 +177,6 @@ bool read_resident(const WeightStore &store,
     }
     return true;
 }
-
-}  // namespace
 
 bool assemble_layer_residents(const MoeSublayerShape &shape,
                               const LayerResidentSources &src,

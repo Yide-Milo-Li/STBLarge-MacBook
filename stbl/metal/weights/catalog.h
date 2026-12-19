@@ -107,6 +107,8 @@ struct SourceTensorInfo {
     std::string shard_name;
     uint64_t offset = 0;
     uint64_t nbytes = 0;
+    bool is_i64 = false;
+    uint64_t vector_length = 0;
 };
 
 struct SourceShardInfo {
