@@ -321,6 +321,16 @@ class PowerMode(unittest.TestCase):
         self.assertIsNone(runner.power_mode("Currently in use:\n lowpowermode 0\n"))
         self.assertIsNone(runner.power_mode(""))
 
+    def test_pmset_batt_output(self):
+        import run_phase0_session as runner
+        text = "Now drawing from '%s'\n -InternalBattery-0 (id=1234567)\t80%%; %s; 5:00 remaining present: true\n"
+        self.assertEqual(runner.power_source(text % ("AC Power", "charging")), "ac_power")
+        self.assertEqual(runner.power_source(text % ("Battery Power", "discharging")), "battery_power")
+        # Only the first line names the source; a desktop has no battery line at all.
+        self.assertEqual(runner.power_source("Now drawing from 'AC Power'\n"), "ac_power")
+        self.assertIsNone(runner.power_source("Now drawing from 'UPS Power'\n -Battery Power\n"))
+        self.assertIsNone(runner.power_source(""))
+
 
 class Dispatcher(Files):
     def test_archived_variant_reports(self):
@@ -353,6 +363,23 @@ class Dispatcher(Files):
         self.assertFalse(summary["complete"])
         self.assertEqual((summary["runs"], summary["runs_passed"]), (4, 3))
         self.assertEqual(summary["shapes"]["down"]["gpu_p50_us"]["bf16"]["n"], 3)
+
+    def test_a_report_without_a_value_shifts_no_other_pair(self):
+        paths, ratios = [], []
+        for n, source in enumerate(VARIANT_REPORTS):
+            with open(source, encoding="utf-8") as handle:
+                data = json.load(handle)
+            shape = [s for s in data["shapes"] if s["name"] == "gate_up"][0]
+            kernels = {k["name"]: k["gpu_us"] for k in shape["kernels"]}
+            if n == 0:
+                del kernels["bf16"]["p50"]
+            else:
+                ratios.append(kernels["bf16"]["p50"] / kernels["scalar_s256"]["p50"])
+            paths.append(self.write("partial%d.json" % n, data))
+        gate_up = report.summarize_dispatcher(paths)["shapes"]["gate_up"]
+        self.assertEqual((gate_up["gpu_p50_us"]["bf16"]["n"], gate_up["gpu_p50_us"]["scalar"]["n"]), (3, 4))
+        # Each ratio is of the two values of one report: the first report has none to give.
+        self.assertEqual(gate_up["bf16_over_kernel"]["scalar"]["values"], ratios)
 
     def test_a_phase0_result_is_not_a_variant_report(self):
         with self.assertRaises(report.ReportError):
@@ -389,10 +416,14 @@ class Runner(unittest.TestCase):
         for n, source in enumerate(VARIANT_REPORTS[:3], start=1):
             shutil.copyfile(source, os.path.join(compute, "archived-run%d.json" % n))
         with open(os.path.join(compute, "Makefile"), "w", encoding="utf-8", newline="\n") as handle:
+            # The checkpoint's path is echoed, as the real target echoes it. HANG_RUN names a run
+            # that never ends; it leaves the process's id for the test.
             handle.write("bench:\n"
-                         "\t@test -n \"$(CKPT)\"\n"
+                         "\ttest -n \"$(CKPT)\"\n"
                          "\t@test \"$(RUN)\" != \"$(FAIL_RUN)\"\n"
                          "\t@mkdir -p ../../build/metal/compute\n"
+                         "\t@if test \"$(RUN)\" = \"$(HANG_RUN)\"; then "
+                         "echo $$$$ > ../../build/metal/compute/hung.pid; exec sleep 60; fi\n"
                          "\tcp archived-run$(RUN).json ../../build/metal/compute/phase2-bench-run$(RUN).json\n")
         with open(os.path.join(cls.checkout, ".gitignore"), "w", encoding="utf-8", newline="\n") as handle:
             handle.write("/out*/\n/stbl/build/\n__pycache__/\n")
@@ -404,6 +435,11 @@ class Runner(unittest.TestCase):
         cls.runner = os.path.join(cls.checkout, "tests", "metal", "bench", "run_phase0_session.py")
         cls.bench = os.path.join(cls.checkout, "tests", "metal", "bench", "fake_phase0_bench.py")
         cls.counter = 0
+        # A home directory and a checkpoint in it, for what a session must not record.
+        cls.home = os.path.join(cls.checkout, "home", "someone")
+        cls.ckpt = os.path.join(cls.home, "models", "x")
+        os.makedirs(cls.ckpt)
+        os.makedirs(os.path.join(cls.home, "scratch"))
 
     @classmethod
     def tearDownClass(cls):
@@ -552,17 +588,30 @@ class Runner(unittest.TestCase):
 
         code, text = self.check(os.path.join(self.checkout, "docs"))
         self.assertEqual(code, 2, text)
+        # JSON of the right kind that is not laid out as a session's is refused, not a traceback.
+        odd = os.path.join(self.checkout, "out-odd")
+        shutil.copytree(directory, odd)
+        edit_json("manifest.json", lambda data: data.update(runs=[{"configuration": "gemv"}]))(odd)
+        code, text = self.check(odd)
+        self.assertEqual(code, 2, text)
+        self.assertIn("not the files of a Phase 0 session", text)
+        self.assertNotIn("Traceback", text)
 
     def test_home_directory_is_not_recorded(self):
         home = os.path.expanduser("~")
-        fake_home = os.path.join(self.checkout, "home", "someone")
-        os.makedirs(os.path.join(fake_home, "scratch"), exist_ok=True)
-        directory, _ = self.session("--configs", "gemv", "--io-dir", os.path.join(fake_home, "scratch"),
-                                    env={"HOME": fake_home, "USERPROFILE": fake_home})
+        directory, _ = self.session("--configs", "gemv", "--io-dir", os.path.join(self.home, "scratch"),
+                                    env={"HOME": self.home, "USERPROFILE": self.home})
         manifest = self.read(directory, "manifest.json")
         self.assertEqual(manifest["workload"]["io_dir"], "~/scratch")
         self.assertNotIn("someone", json.dumps(manifest))
         self.assertTrue(home)
+        # The benchmark prints where its scratch files are. The log keeps that without the name.
+        for run in manifest["runs"]:
+            with open(os.path.join(directory, run["log"]), encoding="utf-8") as handle:
+                log = handle.read()
+            self.assertIn("Scratch", log)
+            self.assertIn("~", log)
+            self.assertNotIn("someone", log)
 
     def test_a_failed_run_stays_and_makes_the_session_incomplete(self):
         directory, text = self.session(env={"FAKE_PHASE0_FAIL": "gemv-run2"}, expect=1)
@@ -629,7 +678,12 @@ class Runner(unittest.TestCase):
         for extra, piece in ((["--configs", "gemv,nothing"], "unknown configuration nothing"),
                              (["--bench", os.path.join(self.checkout, "missing")], "is not a file"),
                              (["--compare", "gemv", BASELINE], "the name is a configuration's"),
-                             (["--compare", "alone"], "a name and at least one file")):
+                             (["--compare", "alone"], "a name and at least one file"),
+                             (["--compare", "old", BASELINE, "--compare", "old", BASELINE], "the name is given twice"),
+                             # Found before a run starts, not after the last one.
+                             (["--compare", "old", os.path.join(self.checkout, "missing.json")], "--compare old:"),
+                             (["--compare", "old", os.path.join(self.checkout, ".gitignore")], "not JSON"),
+                             (["--ckpt", os.path.join(self.checkout, "missing")], "does not exist")):
             directory, text = self.session(*extra, expect=2)
             self.assertIsNone(directory)
             self.assertIn(piece, text)
@@ -676,12 +730,18 @@ class Runner(unittest.TestCase):
 
     @unittest.skipIf(shutil.which("make") is None, "make is not installed")
     def test_dispatcher_runs(self):
-        directory, _ = self.session("--configs", "gemv", "--ckpt", os.path.join(os.path.expanduser("~"), "models", "x"))
+        directory, _ = self.session("--configs", "gemv", "--ckpt", self.ckpt,
+                                    env={"HOME": self.home, "USERPROFILE": self.home})
         manifest = self.read(directory, "manifest.json")
         self.assertEqual(manifest["status"], "complete")
         self.assertEqual([r["status"] for r in manifest["dispatcher"]["runs"]], ["ok", "ok", "ok"])
         self.assertTrue(manifest["workload"]["checkpoint_given"])
         self.assertNotIn("models", json.dumps(manifest))  # the checkpoint's path stays out
+        for run in manifest["dispatcher"]["runs"]:  # also out of what make printed
+            with open(os.path.join(directory, run["log"]), encoding="utf-8") as handle:
+                log = handle.read()
+            self.assertIn('test -n "<checkpoint>"', log)
+            self.assertNotIn("someone", log)
         self.assertEqual(self.check(directory)[0], 0)
         summary = self.read(directory, "summary.json")
         summary["dispatcher"]["shapes"]["gate_up"]["gpu_p50_us"]["selected"]["median"] /= 2
@@ -711,7 +771,7 @@ class Runner(unittest.TestCase):
         build = os.path.join(self.checkout, "stbl", "build", "metal", "compute")
         os.makedirs(build, exist_ok=True)
         shutil.copyfile(VARIANT_REPORTS[1], os.path.join(build, "phase2-bench-run2.json"))
-        directory, _ = self.session("--configs", "gemv", "--ckpt", "x", env={"MAKEFLAGS": "FAIL_RUN=2"}, expect=1)
+        directory, _ = self.session("--configs", "gemv", "--ckpt", self.ckpt, env={"MAKEFLAGS": "FAIL_RUN=2"}, expect=1)
         manifest = self.read(directory, "manifest.json")
         self.assertEqual([r["status"] for r in manifest["dispatcher"]["runs"]], ["ok", "no result", "ok"])
         self.assertFalse(os.path.exists(os.path.join(directory, "raw", "dispatcher-run2.json")))
@@ -719,6 +779,105 @@ class Runner(unittest.TestCase):
         self.assertIn("dispatcher: 1 of 3 dispatcher runs left no report", manifest["problems"])
         self.assertEqual(self.check(directory)[0], 0)
         self.assertTrue(self.read(directory, "summary.json")["configurations"]["gemv"]["complete"])
+
+    @unittest.skipIf(os.name == "nt" or shutil.which("make") is None, "signals are POSIX; needs make")
+    def test_a_dispatcher_run_that_hangs(self):
+        pid_file = os.path.join(self.checkout, "stbl", "build", "metal", "compute", "hung.pid")
+        directory, _ = self.session("--configs", "gemv", "--ckpt", self.ckpt, "--timeout-s", "3",
+                                    env={"MAKEFLAGS": "HANG_RUN=2"}, expect=1)
+        with open(pid_file, encoding="utf-8") as handle:
+            pid = int(handle.read())
+        os.remove(pid_file)
+        self.addCleanup(lambda: self.alive(pid) and os.kill(pid, signal.SIGKILL))
+        runs = self.read(directory, "manifest.json")["dispatcher"]["runs"]
+        self.assertEqual([(r["status"], r.get("timed_out", False)) for r in runs],
+                         [("ok", False), ("no result", True), ("ok", False)])
+        # Stopping make must stop what make started, or the benchmark keeps the GPU.
+        deadline = time.time() + 10
+        while self.alive(pid) and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(self.alive(pid), "the process make started outlived the run")
+
+    @staticmethod
+    def alive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    @unittest.skipIf(os.name == "nt", "signals are POSIX")
+    def test_a_run_that_takes_too_long(self):
+        directory, _ = self.session("--configs", "gemv", "--timeout-s", "3", env={"FAKE_PHASE0_SLEEP": "gemv-run2"}, expect=1)
+        manifest = self.read(directory, "manifest.json")
+        self.assertEqual([(r["status"], r["exit_code"], r.get("timed_out", False)) for r in manifest["runs"]],
+                         [("ok", 0, False), ("no result", None, True), ("ok", 0, False)])
+        self.assertIn("gemv: 1 runs left no result that can be read", manifest["problems"])
+
+    @unittest.skipIf(os.name == "nt", "needs a shell script on PATH")
+    def test_the_power_source_is_read_before_every_run(self):
+        # A stand-in pmset: on AC power until it has been asked FAKE_PMSET_BATTERY_FROM times.
+        tools = os.path.join(self.checkout, "out-tools")
+        os.makedirs(tools, exist_ok=True)
+        with open(os.path.join(tools, "pmset"), "w", encoding="utf-8", newline="\n") as handle:
+            handle.write("#!/bin/sh\n"
+                         'if [ "$2" != batt ]; then echo "Currently in use:"; echo " powermode            2"; exit 0; fi\n'
+                         'n=$(($(cat "$FAKE_PMSET_COUNT" 2>/dev/null || echo 0) + 1))\n'
+                         'echo $n > "$FAKE_PMSET_COUNT"\n'
+                         'if [ $n -ge "$FAKE_PMSET_BATTERY_FROM" ]; then source=Battery; else source=AC; fi\n'
+                         "echo \"Now drawing from '$source Power'\"\n")
+        os.chmod(os.path.join(tools, "pmset"), 0o755)
+
+        def session(battery_from):
+            count = os.path.join(tools, "count%d" % battery_from)
+            directory, _ = self.session("--configs", "gemv", env={
+                "PATH": tools + os.pathsep + os.environ["PATH"], "FAKE_PMSET_COUNT": count,
+                "FAKE_PMSET_BATTERY_FROM": str(battery_from)})
+            return self.read(directory, "manifest.json")
+
+        # Asked for the manifest, before each of the three runs and at the end. Unplugged before the second run:
+        manifest = session(3)
+        self.assertEqual((manifest["host"]["power_source"], manifest["host"]["power_mode"]), ("ac_power", "high_power"))
+        self.assertEqual([r["power_source"] for r in manifest["runs"]], ["ac_power", "battery_power", "battery_power"])
+        self.assertEqual(manifest["host"]["power_source_end"], "battery_power")
+        self.assertEqual(manifest["warnings"],
+                         ["the machine was on battery power before: gemv run 2, gemv run 3, the end of the session"])
+        self.assertEqual(manifest["status"], "complete")
+        # During the last run:
+        self.assertEqual(session(5)["warnings"], ["the machine was on battery power before: the end of the session"])
+        self.assertEqual(session(1)["warnings"], ["the machine ran on battery power"])
+        self.assertEqual(session(9)["warnings"], [])
+
+    @unittest.skipIf(os.name == "nt", "signals are POSIX")
+    def test_interrupted_between_two_runs(self):
+        type(self).counter += 1
+        out = os.path.join(self.checkout, "out%d" % self.counter)
+        child = subprocess.Popen([sys.executable, self.runner, "--bench", self.bench, "--out-dir", out, "--cooldown-s", "30",
+                                  "--io-dir", self.checkout, "--configs", "gemv"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.time() + 60
+            result = None
+            while time.time() < deadline and result is None:
+                for root, _, names in os.walk(out):
+                    if "gemv-run1.json" in names and os.path.getsize(os.path.join(root, "gemv-run1.json")) > 0:
+                        result = os.path.join(root, "gemv-run1.json")
+                time.sleep(0.05)
+            self.assertIsNotNone(result, "the first run never ended")
+            time.sleep(1.0)  # the runner is in its pause by now
+            sent = time.time()
+            child.send_signal(signal.SIGINT)
+            # The pause ends at once and no run starts after it. It used to last out its 30 s and start the next run.
+            text = child.communicate(timeout=15)[0].decode("utf-8", "replace")
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+        self.assertLess(time.time() - sent, 10, text)
+        self.assertEqual(child.returncode, 1, text)
+        manifest = self.read(os.path.join(out, os.listdir(out)[0]), "manifest.json")
+        self.assertEqual(manifest["problems"][0], "the session was interrupted")
+        self.assertEqual([(r["round"], r["status"]) for r in manifest["runs"]], [(1, "ok")])
 
     @unittest.skipIf(os.name == "nt", "signals are POSIX")
     def test_interrupted_session(self):

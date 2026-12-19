@@ -94,6 +94,8 @@ def main(argv):
         print("the stand-in needs --json PATH", file=sys.stderr)
         return 2
     name = os.path.basename(path)
+    # The benchmark's line about its scratch directory, which holds the path of --io-dir.
+    print("Scratch     : %s (removed when the run ends)" % os.path.join(options.get("--io-dir", "/tmp"), "stbl-phase0-stand-in"))
     if os.path.exists(path):
         print("FATAL: result file: %s exists and is not overwritten." % path, file=sys.stderr)
         return 1

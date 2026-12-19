@@ -8,7 +8,7 @@ in several configurations, each as separate processes, and writes into a new dir
 
     manifest.json   revision, machine, OS, build, the configurations and the order of the runs
     raw/            the result file of every run, untouched
-    logs/           what every run printed
+    logs/           what every run printed, without the paths of the home directory and the checkpoint
     summary.json    per configuration, the median and the range of every number
     summary.md      the same for the numbers people look at
 
@@ -110,15 +110,19 @@ def host_record():
         "power_mode": None,
         "python": platform.python_version(),
     }
-    battery = tool(["pmset", "-g", "batt"])
-    if battery:
-        first = battery.splitlines()[0]
-        if "AC Power" in first:
-            record["power_source"] = "ac_power"
-        elif "Battery Power" in first:
-            record["power_source"] = "battery_power"
+    record["power_source"] = power_source(tool(["pmset", "-g", "batt"]) or "")
     record["power_mode"] = power_mode(tool(["pmset", "-g"]) or "")
     return record
+
+
+def power_source(pmset_batt_output):
+    """What the machine draws from, in the first line `pmset -g batt` prints, or None."""
+    first = pmset_batt_output.splitlines()[0] if pmset_batt_output.strip() else ""
+    if "AC Power" in first:
+        return "ac_power"
+    if "Battery Power" in first:
+        return "battery_power"
+    return None
 
 
 def power_mode(pmset_output):
@@ -151,6 +155,36 @@ class Session:
         self.problems = []
         self.child = None
         self.interrupted = False
+        # What a log must not keep: it names the user. The checkpoint first, it may be under the home directory.
+        self.private = []
+        if args.ckpt:
+            # As make is given it and as a tool may print it. A relative path names nobody and stays.
+            given = [args.ckpt.rstrip(os.sep)] if os.path.isabs(args.ckpt) else []
+            self.private += [(path, "<checkpoint>") for path in dict.fromkeys([os.path.abspath(args.ckpt)] + given)]
+        home = os.path.expanduser("~")
+        if home and home != os.path.abspath(os.sep) and home != "~":
+            self.private.append((home, "~"))
+
+    def pause(self, seconds):
+        """The pause between two runs. It ends at once when the session is interrupted."""
+        deadline = time.monotonic() + seconds
+        while not self.interrupted:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            time.sleep(min(left, 0.2))
+
+    def scrub_log(self, log):
+        """Writes a finished run's log again without the paths in `self.private`."""
+        path = os.path.join(self.dir, log)
+        with open(path, "rb") as handle:
+            text = handle.read()
+        clean = text
+        for private, public in self.private:
+            clean = clean.replace(os.fsencode(private), public.encode())
+        if clean != text:
+            with open(path, "wb") as handle:
+                handle.write(clean)
 
     def make_directory(self):
         os.makedirs(self.args.out_dir, exist_ok=True)
@@ -180,6 +214,7 @@ class Session:
             "log": log,
             "started_utc": stamp(utc_now()),
             "load_average_before": load_average(),
+            "power_source": power_source(tool(["pmset", "-g", "batt"]) or ""),
         }
         print("[%2d] %-15s run %d ..." % (sequence, name, round_no), end=" ", flush=True)
         t0 = time.time()
@@ -203,6 +238,7 @@ class Session:
             finally:
                 self.child = None
         record["duration_s"] = round(time.time() - t0, 1)
+        self.scrub_log(log)
 
         path = os.path.join(self.dir, raw)
         record["status"] = "no result"
@@ -227,7 +263,8 @@ class Session:
         raw = "raw/dispatcher-run%d.json" % run_no
         log = "logs/dispatcher-run%d.log" % run_no
         record = {"run": run_no, "file": raw, "log": log, "started_utc": stamp(utc_now()),
-                  "load_average_before": load_average()}
+                  "load_average_before": load_average(),
+                  "power_source": power_source(tool(["pmset", "-g", "batt"]) or "")}
         print("[ d] %-15s run %d ..." % ("dispatcher", run_no), end=" ", flush=True)
         t0 = time.time()
         argv = ["make", "-C", os.path.join(REPO, "stbl", "metal", "compute"), "bench",
@@ -238,15 +275,23 @@ class Session:
             try:
                 self.child = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT)
                 record["exit_code"] = self.child.wait(timeout=self.args.timeout_s)
-            except (OSError, subprocess.TimeoutExpired) as err:
-                if self.child is not None:
+            except subprocess.TimeoutExpired:
+                # SIGTERM first: make passes it on to the benchmark it started, which SIGKILL would leave running.
+                self.child.terminate()
+                try:
+                    self.child.wait(timeout=30)
+                except subprocess.TimeoutExpired:
                     self.child.kill()
                     self.child.wait()
                 record["exit_code"] = None
-                record["error"] = str(err)
+                record["timed_out"] = True
+            except OSError as err:
+                record["exit_code"] = None
+                record["error"] = "cannot start make: %s" % (err.strerror or err)
             finally:
                 self.child = None
         record["duration_s"] = round(time.time() - t0, 1)
+        self.scrub_log(log)
         record["status"] = "no result"
         if record.get("exit_code") == 0 and os.path.isfile(report):
             shutil.copyfile(report, os.path.join(self.dir, raw))
@@ -294,11 +339,21 @@ def main(argv=None):
     if unknown:
         ap.error("unknown configuration %s; there are %s" % (", ".join(unknown), ", ".join(n for n, _, _ in all_configs)))
     configs = [c for c in all_configs if c[0] in wanted]
+    # Read now: a file that cannot be read must not cost the session's runs first.
+    compare_groups = []
     for spec in args.compare:
         if len(spec) < 2:
             ap.error("--compare takes a name and at least one file")
         if spec[0] in [name for name, _, _ in configs]:
             ap.error("--compare %s: the name is a configuration's" % spec[0])
+        if spec[0] in [name for name, _ in compare_groups]:
+            ap.error("--compare %s: the name is given twice" % spec[0])
+        try:
+            compare_groups.append((spec[0], phase0_report.summarize([phase0_report.load(p) for p in spec[1:]])))
+        except phase0_report.ReportError as err:
+            ap.error("--compare %s: %s" % (spec[0], err))
+    if args.ckpt and not os.path.exists(args.ckpt):
+        ap.error("--ckpt %s does not exist" % args.ckpt)
 
     rev = revision()
     if rev["dirty"] is not False and not args.allow_dirty:
@@ -354,20 +409,19 @@ def main(argv=None):
     for round_no in range(1, args.runs + 1):
         ordered = configs if round_no % 2 == 1 else list(reversed(configs))
         for name, _, arguments in ordered:
-            if session.interrupted:
+            if sequence > 0:
+                session.pause(args.cooldown_s)
+            if session.interrupted:  # checked after the pause: no run starts once the session is told to stop
                 break
-            if sequence > 0 and args.cooldown_s > 0:
-                time.sleep(args.cooldown_s)
             sequence += 1
             session.run_one(sequence, round_no, name, arguments)
 
     dispatcher_runs = []
     if args.ckpt and not session.interrupted:
         for run_no in range(1, args.runs + 1):
+            session.pause(args.cooldown_s)
             if session.interrupted:
                 break
-            if args.cooldown_s > 0:
-                time.sleep(args.cooldown_s)
             dispatcher_runs.append(session.run_dispatcher(run_no))
 
     # The device the results name, taken from the first result that has one.
@@ -407,13 +461,6 @@ def main(argv=None):
         groups.append((name, summary))
         problems += ["%s: %s" % (name, problem) for problem in summary["problems"]]
 
-    compare_groups = []
-    for spec in args.compare:
-        try:
-            compare_groups.append((spec[0], phase0_report.summarize([phase0_report.load(p) for p in spec[1:]])))
-        except phase0_report.ReportError as err:
-            problems.append("--compare %s: %s" % (spec[0], err))
-
     dispatcher = None
     if args.ckpt:
         files = [os.path.join(session.dir, r["file"]) for r in dispatcher_runs if r["status"] == "ok"]
@@ -438,7 +485,16 @@ def main(argv=None):
                   if any(r.get(key) not in (None, "nominal") for key in ("thermal_state_start", "thermal_state_end"))})
     if hot:
         warnings.append("the thermal state was not nominal in: %s" % ", ".join(hot))
-    if manifest["host"]["power_source"] == "battery_power":
+    # The power source was read before every run and is read once more now, so a machine that was
+    # unplugged on the way does not pass for one on AC power.
+    manifest["host"]["power_source_end"] = power_source(tool(["pmset", "-g", "batt"]) or "")
+    read = [("%s run %d" % (r["configuration"], r["round"]), r.get("power_source")) for r in session.runs]
+    read += [("dispatcher run %d" % r["run"], r.get("power_source")) for r in dispatcher_runs]
+    read.append(("the end of the session", manifest["host"]["power_source_end"]))
+    on_battery = [name for name, source in read if source == "battery_power"]
+    if on_battery and len(on_battery) < len(read):
+        warnings.append("the machine was on battery power before: %s" % ", ".join(on_battery))
+    elif on_battery:
         warnings.append("the machine ran on battery power")
     if manifest["host"]["power_mode"] == "low_power":
         warnings.append("the machine was in Low Power Mode")
