@@ -101,7 +101,7 @@ Faults of the drive or the GPU themselves were not produced.
 
 ## Follow-up work for Phase 4
 
-P3.8 is done; the items after it are planned. [Discussion #22](https://github.com/joyzhang14-14/STBLarge/discussions/22) supplied [three Phase 0 runs](https://gist.github.com/dmumber/45e4cfeaa9591c856429cddbf71975f9/f7672652e3c4f9bfcf0c96c054ab21f1a0aa5833) at `9c7f10e8`. Against the [Pro baseline](phase0-m5pro-results.json), median Ultra shared reads rose from 295 to 1,019 GB/s while random 2 MiB reads at QD16 rose from 13.87 to 14.80 GB/s. During concurrent F11 work, the Ultra retained 99.6% of solo GPU throughput with pread and 87.9% with MTLIO. Keep pread and eight readers as the starting point. These microbenchmarks cannot predict decode speed or qualify the selected dispatcher kernels.
+P3.8 and P3.9 are done on the Pro; the items after them are planned. [Discussion #22](https://github.com/joyzhang14-14/STBLarge/discussions/22) supplied [three Phase 0 runs](https://gist.github.com/dmumber/45e4cfeaa9591c856429cddbf71975f9/f7672652e3c4f9bfcf0c96c054ab21f1a0aa5833) at `9c7f10e8`. Against the [Pro baseline](phase0-m5pro-results.json), median Ultra shared reads rose from 295 to 1,019 GB/s while random 2 MiB reads at QD16 rose from 13.87 to 14.80 GB/s. During concurrent F11 work, the Ultra retained 99.6% of solo GPU throughput with pread and 87.9% with MTLIO. Keep pread and eight readers as the starting point. These microbenchmarks cannot predict decode speed or qualify the selected dispatcher kernels.
 
 ### P3.8 — Make Phase 0 safe to rerun (done)
 
@@ -128,13 +128,32 @@ The first random pass had 25 overlapping pairs of neighbors in file order. Repla
 
 The compiler's default is `MTLMathModeFast`. With `--math-mode safe` the gate passed with 0 ULP between BF16 and F11 in its three GEMV cases, in one run. Timings under the two modes were not compared.
 
-Left for P3.9: medians and ranges across runs, and the rerun on the Ultra.
+### P3.9 — Prepare the cross-device run (done on the Pro)
 
-### P3.9 — Prepare the cross-device run
+`make -C metal session` is the one command ([phase0-runs.md](phase0-runs.md#a-session)). It runs six configurations three times each as separate processes and writes a manifest (revision, OS, power source and energy mode, compiler and flags, each configuration's arguments, the run order, a hash per result), every raw result, and a summary of medians and ranges. A configuration with fewer than three passed runs makes the session incomplete. [phase0_report.py](../../tests/metal/bench/phase0_report.py) reads the three Ultra files of Discussion #22 and reports their three redacted fields without reading them as numbers.
 
-Dry-run on the Pro with one command that records revision, device, OS, build flags, workload, warm-up, run order and raw JSON. Require three independent runs per configuration and report medians and ranges. Check the parser against the external files, including redacted fields. Keep the Ultra rerun independent of the decode schedule.
+The dry run is archived in [phase0-session-m5pro/](phase0-session-m5pro/summary.md): revision `5128ee5`, M5 Pro on AC power in high-power mode, thermal state nominal in every run, 18 Phase 0 runs and 3 dispatcher runs in 10.5 minutes. `python3 tests/metal/bench/phase0_report.py --check-session docs/metal/phase0-session-m5pro` checks the files against the manifest.
 
-Repeat scalar and selected kernels separately where available. Alternate BF16/F11 order and record thermal state when available. Investigate lm_head (0.58–1.33× on Ultra) and gate_up, including the 10% exception case, against stable dense results (1.24–1.28×). Vary threadgroup size and exception density separately. Requalify any kernel change before timed replay.
+BF16 time over F11 time, median of three runs with the smallest and largest:
+
+| Configuration | lm_head | 8x gate_up | 8x gate_up, 10% exceptions | dense |
+|---|---:|---:|---:|---:|
+| BF16 first (the baseline's order) | 0.933 (0.929 to 0.933) | 0.836 (0.823 to 0.855) | 0.623 (0.606 to 0.636) | 0.815 (0.815 to 0.820) |
+| F11 first | 0.928 (0.713 to 0.942) | 0.829 (0.827 to 0.833) | 0.618 (0.616 to 0.621) | 0.813 (0.813 to 0.847) |
+| 250 ms of warm-up per kernel | 0.935 (0.933 to 0.944) | 0.837 (0.837 to 0.865) | 0.625 (0.623 to 0.643) | 0.827 (0.821 to 0.840) |
+| `MTLMathModeSafe` | 0.932 (0.930 to 0.942) | 0.828 (0.828 to 0.861) | 0.619 (0.619 to 0.640) | 0.818 (0.812 to 1.193) |
+
+- **On AC power the Pro is stable.** Order, warm-up and math mode moved no median by more than 1.5%. `MTLMathModeSafe` costs nothing measurable: gate_up F11 took 142.1 µs against 141.8 µs.
+- **lm_head F11 was slow in 2 of the 15 runs that timed it.** In one full run, three of its five timed command buffers took 3.9 to 4.2 ms against 3.65 ms. In one F11-first run, where lm_head F11 is the first GEMV work of the process, all five took 4.2 to 5.9 ms. The ratios were 0.86 and 0.71. This is the case that moved most on the Ultra. The thermal state was nominal both times and the cause was not found.
+- **Warm-up changed nothing on AC power and a lot on battery.** The probe's four warm-up cells for gate_up (0, 10, 50 and 250 ms) gave 0.829 to 0.830 in the session. A test run earlier the same day, on battery power, gave 0.49, 0.49, 0.64 and 0.84 for the same cells. That was one run, its energy mode was not recorded and its result was not kept. It suggests that a GPU that is not held at full speed needs more than 50 ms of work to get there, and that F11 loses more than BF16 until it does. The baseline's own warm-up lasts 37 to 66 ms on the Pro and would last about 10 ms on the Ultra, computed from its lm_head time. Whether this explains the Ultra's 0.58 to 1.33 is open until the Ultra runs the `gemv-warm` configuration and the probe.
+- **Threadgroup size is a small effect.** F11 is 4.9% (lm_head) and 4.3% (gate_up) slower with 256 threads than with 128, and 1.4% to 2.5% faster with 64. BF16 stays within 1.1%, except dense, which is 2.4% slower with 32 threads and 3.2% faster with 256. The probe's kernels at 128 threads are 0.9% to 1.4% slower than the originals.
+- **Exception density sets the ratio.** For gate_up it is 1.04 without exceptions, 0.95 at 0.5%, 0.83 at 1.5%, 0.68 at 5%, 0.62 at 10% and 0.63 at 16%. At 16% every SIMD-group reads the exception list directly and F11 is 2% faster than at 10%, where every group stages it. The cost is the branch per exception code, not the staging. At 10%, lm_head falls from 0.93 to 0.69 and dense from 0.82 to 0.61.
+- **The dispatcher's kernels**, on real expert weights in the same session: `dec4w_s0` runs gate_up at 1.217 times BF16 (1.216 to 1.219) and `dec4b_s0` runs down at 1.144 times (1.126 to 1.153). The scalar pair is at 0.731 and 0.787. This is a separate measurement and qualifies nothing.
+- **One number differs from the first baseline.** BF16 GEMV beside pread kept 93.0% of its solo throughput (92.7% to 93.3%), against 101.7% in the baseline and 99.7% on the Ultra. Not looked into.
+
+No kernel file that was there before changed, so nothing needs requalification. The probe compiles its own file, [phase0_probe_kernels.metal](../../metal/bench/phase0_probe_kernels.metal), and each size returned the original kernels' output bit for bit before it was timed.
+
+Open: a session on the Ultra, which needs its owner and does not hold up Phase 4; a session on battery or in Low Power Mode, to confirm the warm-up effect in a recorded run; the cause of the slow lm_head runs.
 
 ### P4.1 — Decode and capture routes
 

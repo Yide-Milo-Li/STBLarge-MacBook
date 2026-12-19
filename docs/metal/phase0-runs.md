@@ -66,7 +66,7 @@ The pipelined GEMV medians keep their samples in `bf16_run_us` and `f11_run_us`.
 
 Each GEMV case times BF16 first and F11 second, after one warm-up command buffer per kernel. `--gemv-order f11-first` swaps the two. If a kernel's time depends on its place in the case, the two orders disagree.
 
-The warm-up is a fixed number of dispatches, chosen so that a machine reading 200 GB/s works for 50 ms. A faster machine finishes it sooner: about 34 ms on the M5 Pro's lm_head case and about 10 ms on an M5 Ultra. `--gemv-warmup-ms X` repeats that command buffer until the GPU has worked X ms. Without the option the count is the first baseline's.
+The warm-up is a fixed number of dispatches, chosen so that a machine reading 200 GB/s works for 50 ms. A faster machine finishes it sooner: it lasts 37 ms in the M5 Pro's lm_head case and would last about 10 ms on an M5 Ultra, computed from that machine's lm_head time. `--gemv-warmup-ms X` repeats that command buffer until the GPU has worked X ms. Without the option the count is the first baseline's.
 
 Every case records what it did: `dispatches_per_timed_run`, and per kernel the warm-up's dispatches and GPU milliseconds. `gemv.order` and `gemv.warmup_ms_requested` hold the two options. The suite and the run record the thermal state macOS reports at their start and end (`nominal`, `fair`, `serious` or `critical`), and the run records whether Low Power Mode was on.
 
@@ -112,6 +112,8 @@ One run says little about a machine: on the M5 Ultra of Discussion #22, three ru
 A round runs every configuration once. Odd rounds go through them forwards and even rounds backwards, so no configuration always follows the same one. The runner waits 15 s between runs.
 
 A configuration is complete when three runs passed on one device with one build and one set of options. Every run stays in the session, including a slow one and a failed one; a failed run is listed and not counted. If a configuration is incomplete the session's status is `incomplete` and the command exits 1. The manifest holds no host name, and paths under the home directory are written with `~`.
+
+The [M5 Pro session](phase0-session-m5pro/summary.md) is archived with its manifest and raw results; `--check-session` on that directory checks it. Its hashes are of the files with LF line ends, and the check reads CRLF as LF, so it also passes in a Windows checkout.
 
 The session refuses a checkout with local changes, because the manifest's revision would then not name what ran. It also needs the machine to itself: another benchmark on the same machine changes the numbers, and nothing in the session can detect that.
 
