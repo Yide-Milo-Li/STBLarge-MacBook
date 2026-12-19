@@ -66,7 +66,14 @@ def main():
                 subprocess.run([binary, root, field], check=True)
                 f.seek(offset)
                 f.write(original)
-    print("PASS hash bounds, nonfinite weights and failed publication")
+        # Change both expert copies so either deterministic sample must reject the store.
+        shard, _, shape, start, size = headers["model.language_model.layers.0.mlp.experts.gate_up_proj"]
+        with (root / shard).open("r+b") as f:
+            for expert in range(shape[0]):
+                f.seek(start + expert * (size // shape[0]))
+                f.write(struct.pack("<H", 0x4000))
+        subprocess.run([binary, root, "verify"], check=True)
+    print("PASS sample verification, hash bounds, nonfinite weights and failed publication")
 
 
 if __name__ == "__main__":
