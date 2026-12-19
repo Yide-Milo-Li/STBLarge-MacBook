@@ -49,6 +49,19 @@ Keep write-back and normalization separate for the first decode measurement. The
 
 The original Phase 3 binding table kept entries in a sorted vector. Phase 4 uses an ordered map keyed by the start of each validated F11 block. Overlap removal checks the predecessor and erases entries starting inside the half-open range. The 6,857-entry test checks that touching blocks survive and replaced tokens expire. Both sides of the auxiliary-library experiment used the map.
 
+### M5 Pro recheck after the review
+
+The [recheck archive](phase4-m5pro-recheck.json) records two runs of tree `b3ecb85` (commit `6e6f172`) on AC power. Both passed the header scan, mixed-batch checks, GD selection and sublayer output comparison. The probe now isolates a forged buffer ID from overlap detection and checks ownership across dispatchers, the thread limit, grid overflow and the 4,096-byte inline argument boundary. Four guard mutations failed their respective tests. Each mutant stopped before encoding an invalid command. The clean controls passed before and after the mutations.
+
+| Run | Staging (s) | Resident bytes | GPU medians in run order (µs) | GPU samples above twice their group median |
+|---|---:|---:|---|---:|
+| 1 | 7.91576 | 4,633,585,920 | 192.50, 192.00, 193.90, 196.27 | 0 of 800 |
+| 2 | 7.46536 | 4,633,585,920 | 195.75, 193.88, 194.38, 196.54 | 3 of 800 |
+
+The long GPU intervals in run 2 lasted 594.208, 1,379.750 and 697.625 µs. The host spent 17.916, 17.041 and 16.541 µs encoding those batches. The first two events were consecutive submissions. The earlier pattern of roughly 18 submissions between spikes did not recur. These data do not establish the cause or isolate the effect of buffering the log output.
+
+On the same Mac, an isolated C++17 host benchmark inserted, replaced and matched 6,857 bindings of shape 16 × 512, checking every match. Over five trials at `-O2`, median time for the full sequence was 51.878 ms with the vector and 1.289 ms with the map. This measures the table operations alone. The cost of a complete cache miss, including I/O, CRC and Metal buffer binding, still needs a replay measurement.
+
 ## Reproduce the checks
 
 Run at the repository root. The host test writes the tensor inventory to `stbl/build/metal/decode/inventory.txt`.
@@ -63,7 +76,7 @@ python3 tests/metal/decode/test_groundwork.py
 
 The staging targets require NumPy and the in-tree converters. They use a two-layer checkpoint and host memory for allocations. The production entry point must reject that checkpoint. The fixture build passes its smaller geometry to the same verification and staging code, then compares all 54 resident tensors with their source bytes. The failure cases cover a corrupted expert, invalid hash ranges, nonfinite BF16 words and preservation of the previous output.
 
-The archive checker needs the measured commit and its base in Git history. It reads the original blobs, verifies both sets of timing samples and recomputes the tables above. Use `--print-tables` to print the derived text. The optional `--npz` checks the original CPU file against its digest and per-array checksums. Without it the checker only inspects CPU metadata.
+The archive checker needs the measured commits and their base in Git history. It reads the original blobs and verifies the pilot and warmed samples. It also checks the recheck archive's digest, recomputes all eight sublayer summaries and verifies the GPU event lists. Use `--print-tables` to print the original warmed tables. The optional `--npz` checks the original CPU file against its digest and per-array checksums. Without it the checker only inspects CPU metadata.
 
 On the M5 Pro, use AC power and an idle machine. Record the revision, OS, power and thermal state alongside the raw output. The converted stores must be beside the checkpoint with suffixes `.f11` and `.f11res`.
 
@@ -108,6 +121,8 @@ The 43 prompt IDs re-encoded exactly. The eight greedy IDs were `[2, 561, 78812,
 The original file covers only 50 input positions. Its prompt ran in a single forward pass, so the chunked delta rule can round differently from serial recurrence. The fourth and fifth greedy decisions had top-two margins of 0.125 and 0.0625. The first three predictions had wider margins, but none guarantees agreement across implementations.
 
 The updated runner records pre-softmax `router_logits`, zero-based `positions`, `qsa_layers` and `selected_indices` alongside the original arrays. Use `serial` for a position-by-position comparison. Use `batch` to measure the effect of prompt processing. The `boundary` run repeats the encoded prompt to 2,052 tokens, warms the cache on the first 2,047 and records positions 2,047 through 2,051. The indexer can keep 512 complete groups of four plus an unfinished tail. The last position forces it to drop one complete group. Ignore padding indices of -1.
+
+On the M5 Pro the new batch capture reproduced the five original arrays byte for byte. Batch and serial used identical prompt IDs and agreed on the first three predictions. At prediction 4, after 46 identical inputs, batch selected `314` with a margin of 0.125 and serial selected `579` with a margin of 1.0. The later free-running inputs differ. The first operation responsible for the divergence remains unknown. Both captures passed the finite-value, argmax and router top-eight checks. Across all ten QSA layers the boundary capture retained 2,048, 2,049, 2,050, 2,051 and 2,048 unique causal indices at the five recorded positions.
 
 Align identical input IDs and positions first. Report exact BF16 matches and maximum ULP distance by layer, ordered expert IDs, route membership, the eighth-to-ninth router margin and the two highest vocabulary logits. Stop free-running comparison at the first differing prediction. Replay the same IDs to investigate later positions. A small margin alone does not excuse a mismatch. Identify the first differing operation and show that measured score changes explain each changed decision. Keep the ordered host-to-Metal checks in the [numerical contract](numerical-contract.md) unchanged.
 
