@@ -155,6 +155,10 @@ No kernel file that was there before changed, so nothing needs requalification. 
 
 Open: a session on the Ultra, which needs its owner and does not hold up Phase 4; a session on battery or in Low Power Mode, to confirm the warm-up effect in a recorded run; the cause of the slow lm_head runs.
 
+### P4.0 — Decode groundwork
+
+The [M5 Pro groundwork report](phase4-groundwork.md) covers the indexed binding table, resident staging, auxiliary dispatches and the CPU reference for the next step.
+
 ### P4.1 — Decode and capture routes
 
 Integrate the remaining layer work described above, embedding and n-gram reads, the output head and sampling. Start with LRU and prefetch off. Track the last GPU submission per slot generation in debug builds. Inject an early release, a timeout and uncertain completion to verify rejection, pin handling and quarantine. Capture [real routes](route-trace.md) with model, sample and token IDs. Report measured decode time separately from replay estimates and record the first divergence against available CUDA captures.

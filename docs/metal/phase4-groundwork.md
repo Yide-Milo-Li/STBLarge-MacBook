@@ -24,7 +24,7 @@ The source is the [pinned configuration](https://huggingface.co/Qwen/Qwen4-35B-A
 
 The 48 GiB machine ran macOS 27.3 with Apple clang 21.0.0 on AC power. No thermal or performance warnings appeared. The host test and ASan/UBSan produced identical inventories. The selection tests and kernel pin passed. One interrupted invocation ended after the header check and contributed no measurements.
 
-The pilot used five warm-up submissions per sublayer run. Some GPU times continued falling for dozens of submissions. The rerun used 512 warm-ups per sublayer and 128 per probe size. The archive keeps both sessions separate. All values below are medians in microseconds from the rerun.
+The pilot used five warm-up submissions per sublayer run. Some GPU times continued falling for dozens of submissions. The rerun used 512 warm-ups per sublayer and 128 per probe size. The archive keeps both sessions separate. The first table gives the rerun's dispatch medians in microseconds.
 
 | Dependent dispatches per batch | CPU encoding | GPU | Commit to wait |
 |---:|---:|---:|---:|
@@ -32,28 +32,38 @@ The pilot used five warm-up submissions per sublayer run. Some GPU times continu
 | 16 | 10.500 | 19.000 | 133.333 |
 | 64 | 29.979 | 71.333 | 170.459 |
 
-Each row covers 20 batches. Between the 16- and 64-dispatch batches, each additional dependent dispatch cost about 1.09 µs on the GPU. This estimate includes the probe's memory traffic and barriers. Commit-to-wait time includes GPU execution.
+Each row covers 20 batches. From 16 to 64 dispatches, the GPU median rose by 1.09 µs per additional dispatch, including memory traffic and barriers.
 
-| Run | Auxiliary library | Sublayer GPU median (µs) | Maximum (µs) |
-|---:|---|---:|---:|
-| 0 | Unloaded | 201.792 | 3,003.50 |
-| 1 | Loaded | 196.104 | 2,035.37 |
-| 2 | Loaded | 200.875 | 2,034.75 |
-| 3 | Unloaded | 198.604 | 2,981.67 |
+| Run | Auxiliary library | GPU median (µs) | Mean (µs) | Maximum (µs) | Above twice the median |
+|---:|---|---:|---:|---:|---:|
+| 0 | Unloaded | 201.792 | 306.210 | 3,003.50 | 12 |
+| 1 | Loaded | 196.104 | 275.348 | 2,035.37 | 12 |
+| 2 | Loaded | 200.875 | 279.119 | 2,034.75 | 14 |
+| 3 | Unloaded | 198.604 | 292.088 | 2,981.67 | 12 |
 
-The mean of the two run medians was 200.198 µs unloaded and 198.490 µs loaded. The 0.85% difference was smaller than the variation between repeats of either mode. The direction reversed between the two adjacent loaded/unloaded pairs. No consistent slowdown was detected. The archive retains all 800 observations, including 50 above twice their respective run median. These measurements cover one sublayer with fixed routes.
+The run medians averaged 200.198 µs unloaded and 198.490 µs loaded (0.85% apart). Including all 800 samples, the corresponding means were 299.149 and 277.233 µs. The 50 spikes had a median spacing of 18 submissions within runs.
+
+The median difference reversed between the two adjacent pairs. These runs show no consistent slowdown from loading the library. They cover one sublayer with fixed routes. Use the untrimmed samples when estimating cumulative time. A spacing of 18 submissions describes this sample and does not identify a periodic cause.
+
+Keep write-back and normalization separate for the first decode measurement. The probe estimates the cost of a dispatch, but says nothing about the occupancy or memory traffic of a fused kernel. Adopt fusion only after both variants produce identical words and a paired test measures a repeatable gain on real inputs.
+
+The original Phase 3 binding table kept entries in a sorted vector. Phase 4 uses an ordered map keyed by the start of each validated F11 block. Overlap removal checks the predecessor and erases entries starting inside the half-open range. The 6,857-entry test checks that touching blocks survive and replaced tokens expire. Both sides of the auxiliary-library experiment used the map.
 
 ## Reproduce the checks
 
 Run at the repository root. The host test writes the tensor inventory to `stbl/build/metal/decode/inventory.txt`.
 
 ```sh
-make -C stbl/metal/engine test-host test-sanitize
+make -C stbl/metal/engine test-host test-sanitize test-stage test-stage-sanitize
 make -C stbl/metal/compute test-host test-selection-host test-sanitize
 make -C stbl/metal/weights test
+python3 tests/metal/decode/check_groundwork.py --inventory stbl/build/metal/decode/inventory.txt
+python3 tests/metal/decode/test_groundwork.py
 ```
 
-The decode host and sanitizer tests passed under WSL with GCC 13. The compute tests used the local integer-type compatibility header. The WSL store suite used `ldd` for the macOS `otool -L` linkage check. The small store, recovery and 39 corruption cases passed. With the local `.local/metal-host-harness` and NumPy available, `make -C stbl/metal/engine test-mock` runs the probe through the MSL shim and tests staging against converted fixtures. This mock is local to the development checkout.
+The staging targets require NumPy and the in-tree converters. They use a two-layer checkpoint and host memory for allocations. The production entry point must reject that checkpoint. The fixture build passes its smaller geometry to the same verification and staging code, then compares all 54 resident tensors with their source bytes. The failure cases cover a corrupted expert, invalid hash ranges, nonfinite BF16 words and preservation of the previous output.
+
+The archive checker needs the measured commit and its base in Git history. It reads the original blobs, verifies both sets of timing samples and recomputes the tables above. Use `--print-tables` to print the derived text. The optional `--npz` checks the original CPU file against its digest and per-array checksums. Without it the checker only inspects CPU metadata.
 
 On the M5 Pro, use AC power and an idle machine. Record the revision, OS, power and thermal state alongside the raw output. The converted stores must be beside the checkpoint with suffixes `.f11` and `.f11res`.
 
@@ -61,6 +71,7 @@ On the M5 Pro, use AC power and an idle machine. Record the revision, OS, power 
 set -eu
 CKPT="$HOME/models/Qwen4-35B-A3B"
 make -C stbl/metal/compute test-selection-host
+make -C stbl/metal/engine test-guards
 mkdir -p stbl/build/metal/decode
 out=$(mktemp -d stbl/build/metal/decode/device.XXXXXX)
 git rev-parse HEAD > "$out/revision"
@@ -73,7 +84,9 @@ grep 'PASS Metal GD' "$out/run.log"
 
 The test requires GD before and after loading the probe, checks both source hashes, and feeds an auxiliary result through the pinned SwiGLU and back. A rejected encode poisons the batch. A conflicting commit can retry after the first batch completes. Each kernel argument declares one slice and whether it writes. The caller must match the function signature, size slices for every thread and mark an in-place argument writable.
 
-Each `floor` row gives dispatch count, repetition, CPU encoding time, GPU time and commit-to-wait time in microseconds. The 1, 16 and 64 dispatches operate on 8,192 BF16 words with dependencies between consecutive dispatches. Each `sublayer` row gives the loaded flag, run, repetition and GPU microseconds. The order is unloaded, loaded, loaded, unloaded. All four runs use layer 0, fixed experts 0–7 and equal weights. Compare the run medians and their spread. The test enforces identical output and reports timings without declaring a speed threshold.
+Each `floor` row gives dispatch count, repetition, CPU encoding time, GPU time and commit-to-wait time in microseconds. The 1, 16 and 64 dispatches operate on 8,192 BF16 words with dependencies between consecutive dispatches. Commit-to-wait includes GPU execution.
+
+In the updated probe, `staged` gives the resident count, n-gram shard count, allocated resident bytes and elapsed seconds including sample verification. Each `sublayer` row gives the loaded flag, run, repetition, GPU time, commit-to-wait time, host encoding time and start time relative to the run, all times in microseconds. The probe buffers these rows until the loop ends. The order is unloaded, loaded, loaded, unloaded. All four runs use layer 0, fixed experts 0–7 and equal weights. The test requires identical outputs.
 
 ## Outside reference
 
@@ -81,12 +94,22 @@ The Mac ran offline with Python 3.15.2, torch 2.15.0, safetensors 0.8.0 and an e
 
 ```sh
 HF_HUB_OFFLINE=1 python3 tests/metal/decode/test_reference.py
-HF_HUB_OFFLINE=1 python3 ref/run_ref_qwen4_moe_cpu.py --ckpt "$CKPT" --out "$out/cpu.npz"
+for mode in batch serial boundary; do
+  HF_HUB_OFFLINE=1 python3 ref/run_ref_qwen4_moe_cpu.py --ckpt "$CKPT" --mode "$mode" --out "$out/$mode.npz"
+done
 ```
 
 On Windows and the Mac, the two-layer synthetic test matched direct Transformers execution for eight greedy IDs, full logits, routes and four residual streams. On the Mac the real capture took 53.55 seconds with peak RSS of 27,569,782,784 bytes and zero swaps. PyTorch used its reference convolution and gated delta rule implementations.
 
 The 43 prompt IDs re-encoded exactly. The eight greedy IDs were `[2, 561, 78812, 314, 7745, 8394, 271, 760]`. The smallest top-two margin was 0.0625 at prediction 5. The NPZ passed CRC, shape, dtype, finiteness and argmax checks. It holds 50 input positions (prompt plus seven generated IDs), `streams[50,40,4,2048]`, `routes[50,40,8]` and `logits[8,248320]`. The streams follow each layer's MoE write-back. All 2,000 route sets had eight distinct expert IDs in range. The NPZ stays in the Mac's build directory. The device archive records its hash and per-array hashes for later comparisons.
+
+### Comparing a decode with Transformers
+
+The original file covers only 50 input positions. Its prompt ran in a single forward pass, so the chunked delta rule can round differently from serial recurrence. The fourth and fifth greedy decisions had top-two margins of 0.125 and 0.0625. The first three predictions had wider margins, but none guarantees agreement across implementations.
+
+The updated runner records pre-softmax `router_logits`, zero-based `positions`, `qsa_layers` and `selected_indices` alongside the original arrays. Use `serial` for a position-by-position comparison. Use `batch` to measure the effect of prompt processing. The `boundary` run repeats the encoded prompt to 2,052 tokens, warms the cache on the first 2,047 and records positions 2,047 through 2,051. The indexer can keep 512 complete groups of four plus an unfinished tail. The last position forces it to drop one complete group. Ignore padding indices of -1.
+
+Align identical input IDs and positions first. Report exact BF16 matches and maximum ULP distance by layer, ordered expert IDs, route membership, the eighth-to-ninth router margin and the two highest vocabulary logits. Stop free-running comparison at the first differing prediction. Replay the same IDs to investigate later positions. A small margin alone does not excuse a mismatch. Identify the first differing operation and show that measured score changes explain each changed decision. Keep the ordered host-to-Metal checks in the [numerical contract](numerical-contract.md) unchanged.
 
 ### CUDA capture recipe
 
