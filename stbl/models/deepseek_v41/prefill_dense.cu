@@ -160,6 +160,19 @@ void DsRecipe::pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) {
 bool g_ds_kv16_new = true;  // a layer began (pf_layer): ds_kv16's next call is the layer's first
 bool g_ds_h_pend = false;   // STBL_PF_PARTS P: pf_input left the sub-chunk's h to pf_front's pieces (each converts its rows before its mixes)
 bool g_ds_in16 = false;     // STBL_PF_PARTS R: pf_input left the sub-chunk's h unwritten: the folds and the attention side's norm read hb
+// STBL_PF_PARTS V (core/pf_fast.cu pff_v16_*): where the norms writing the sub-chunk's p.xn store its BF16 copy (row 0; nullptr: none), and
+// whether every one of them did (ds_v16_end then lets the BF16 linears on p.xn read it)
+uint16_t *g_ds_v16 = nullptr;
+bool g_ds_v16_all = false;
+void ds_v16_begin(stbl_model *m, int sn, bool want) {
+    pff_v16_set(nullptr, 0, 0);  // (p.xn is about to change)
+    g_ds_v16 = want ? (uint16_t *)pff_v16_buf(m, sn, m->c.dim) : nullptr;
+    g_ds_v16_all = g_ds_v16 != nullptr;
+}
+void ds_v16_end(PfState &p, int sn, int dim) {
+    if (g_ds_v16 && g_ds_v16_all) pff_v16_set(p.xn, sn, dim);
+    g_ds_v16 = nullptr;
+}
 
 // The shapes pf_hbin.cu takes (B, R): its folds' (hc 4, hc dim a multiple of 1024) and stbl_hc_pre_norm's (dim / 256 of 2, 5 or 20); with f,
 // t and u, whose kernels they stand for.
@@ -280,15 +293,22 @@ int ds_front_mix(stbl_model *m, PfState &p, int il, int j0, int r0, int rn, bool
             throw std::runtime_error("STBL_PF_PARTS R: the attention side's fold refused a shape it was checked for");
         pf_mark(m, p, 14);
         float *q = ds_of(l)->wq_a.type == DT_F8_E4M3 ? p.xqs + (size_t)r0 * c.dim : nullptr;
-        if (!stbl_pf_pre_norm16(p.xn + (size_t)r0 * c.dim, q, d.t0 + (size_t)r0 * c.dim, xb, d.pre_mix + (size_t)(j0 + r0) * c.hc, ds_of(l)->norm[0], c.hc,
-                                c.dim, c.eps, rn, m->st))
+        if (g_ds_v16 && stbl_pf_pre_norm16c(p.xn + (size_t)r0 * c.dim, g_ds_v16 + (size_t)r0 * c.dim, q, d.t0 + (size_t)r0 * c.dim, xb,
+                                            d.pre_mix + (size_t)(j0 + r0) * c.hc, ds_of(l)->norm[0], c.hc, c.dim, c.eps, rn, m->st)) {
+            // V: p.xn's BF16 copy stored too
+        } else if (!stbl_pf_pre_norm16(p.xn + (size_t)r0 * c.dim, q, d.t0 + (size_t)r0 * c.dim, xb, d.pre_mix + (size_t)(j0 + r0) * c.hc, ds_of(l)->norm[0],
+                                       c.hc, c.dim, c.eps, rn, m->st)) {
             throw std::runtime_error("STBL_PF_PARTS R: the attention side's norm refused a shape it was checked for");
+        } else {
+            g_ds_v16_all = false;
+        }
         pf_mark(m, p, 0);
         static bool said = false;
         if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS R: a layer's input read from hb, not copied into FP32 (said once)\n");
         said = true;
         return q ? 1 : 0;
     }
+    g_ds_v16_all = false;  // (V: the norm below writes no copy)
     if (!(pff_part(kPfpFold) && pff_hc_fold(m, pre, post, comb, nullptr, h, nullptr, nullptr, nullptr, ds_of(l)->hc_fn[0], ds_of(l)->hc_scale[0],
                                             ds_of(l)->hc_base[0], c.hc, c.dim, ds_of(c)->sinkhorn, c.eps, ds_of(c)->hc_eps, rn, d.part)) &&
         !(pff_part(kPfpMhc) && pff_hc_mixes(m, pre, post, comb, h, ds_of(l)->hc_fn[0], ds_of(l)->hc_scale[0], ds_of(l)->hc_base[0], c.hc, c.dim,
@@ -328,9 +348,14 @@ void ds_back_mix(stbl_model *m, PfState &p, int il, int j0, int r0, int rn, bool
                              ds_of(l)->hc_scale[1], ds_of(l)->hc_base[1], c.hc, c.dim, ds_of(c)->sinkhorn, c.eps, ds_of(c)->hc_eps, rn, d.part)) {
             pf_mark(m, p, 18);
             pf_mark(m, p, 19);
-            if (!b16) stbl_pff_pre_norm(xn, nullptr, t0, res, pa, ds_of(l)->norm[1], c.hc, c.dim, c.eps, rn, m->st);
-            else if (!stbl_pf_pre_norm16(xn, nullptr, t0, hb, pa, ds_of(l)->norm[1], c.hc, c.dim, c.eps, rn, m->st))
+            if (!b16) stbl_pff_pre_norm(xn, nullptr, t0, res, pa, ds_of(l)->norm[1], c.hc, c.dim, c.eps, rn, m->st), g_ds_v16_all = false;
+            else if (g_ds_v16 && stbl_pf_pre_norm16c(xn, g_ds_v16 + (size_t)r0 * c.dim, nullptr, t0, hb, pa, ds_of(l)->norm[1], c.hc, c.dim, c.eps, rn, m->st)) {
+                // V: p.xn's BF16 copy stored too
+            } else if (!stbl_pf_pre_norm16(xn, nullptr, t0, hb, pa, ds_of(l)->norm[1], c.hc, c.dim, c.eps, rn, m->st)) {
                 throw std::runtime_error("STBL_PF_PARTS B: the FFN side's norm refused a shape it was checked for");
+            } else {
+                g_ds_v16_all = false;
+            }
             pf_mark(m, p, 20);
             pf_mark(m, p, 8);
             if (b16) {
@@ -342,6 +367,7 @@ void ds_back_mix(stbl_model *m, PfState &p, int il, int j0, int r0, int rn, bool
         }
         if (g_ds_in16) throw std::runtime_error("STBL_PF_PARTS R: the FFN side's fold refused a shape it was checked for");
     }
+    g_ds_v16_all = false;  // (V: the norm below writes no copy)
     const bool fold = pff_part(kPfpFold) &&
                       (th ? pff_hc_fold_hb(m, pre2, post2, comb2, res, hb, so, h, post, comb, ds_of(l)->hc_fn[1], ds_of(l)->hc_scale[1],
                                            ds_of(l)->hc_base[1], c.hc, c.dim, ds_of(c)->sinkhorn, c.eps, ds_of(c)->hc_eps, rn, d.part)
@@ -430,6 +456,51 @@ bool ds_attn2(stbl_model *m, float *out, const void *q16, const float *cs, const
     return true;
 }
 
+// The latents of groups gs .. gs + ng - 1 of layer il (from the compressor's rows of the pass in compk / compg) and, at an index source layer,
+// their index keys: pf_front's and pf_split_ctx's calls; with STBL_PF_PARTS M the latents' pool, norm, RoPE and FP4 in one kernel and the keys'
+// norm, RoPE and FP4 in another (pf_norm_lat_topk.cu: every output bit the same), the keys' product reading the latents before their RoPE from
+// d.lat, where that kernel stores the norm's output as it is.
+void ds_comp_lat(stbl_model *m, PfState &p, int il, int gs, int ng) {
+    const Cfg &c = m->c;
+    DsPf &d = ds_of(m)->pf;
+    const Layer &l = m->L[il];
+    const int P0 = m->pos, ratio = ds_of(c)->ratio[il], hd = ds_of(c)->head_dim;
+    float *compk = d.compk + (size_t)8 * hd, *compg = d.compg + (size_t)8 * hd;  // row j: position P0 + j
+    float *lat = ds_of(l)->comp_kv + (size_t)gs * hd;
+    const long r0 = (long)gs * ratio - P0;  // row of the group's first position (>= -lead)
+    if (pff_part(kPfpLat1) && stbl_pf_lat(lat, ds_of(l)->index_source ? d.lat : nullptr, compk + r0 * hd, ratio > 1 ? compg + r0 * hd : nullptr, ratio, hd,
+                                          ds_of(l)->comp_norm, c.eps, ds_of(m)->rope_comp, gs * ratio, ratio, ds_of(c)->rope, ng, m->st)) {
+        static bool said = false;
+        if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS M: the compressed latents and the index keys in one kernel each (said once)\n");
+        said = true;
+        if (ds_of(l)->index_source) {
+            float *key = ds_of(l)->idx_k + (size_t)gs * ds_of(c)->idim;
+            pf_linear(m, p, ds_of(l)->idx_wk, d.keys, d.lat, ng, true);
+            if (!stbl_pf_key(key, d.keys, ds_of(l)->idx_k_norm, c.eps, ds_of(m)->rope_comp, gs * ratio, ratio, ds_of(c)->rope, ds_of(c)->idim, ng, m->st)) {
+                stbl_rms_norm(key, d.keys, ds_of(l)->idx_k_norm, ng, ds_of(c)->idim, c.eps, m->st);
+                stbl_pf_rope(key, ds_of(c)->idim, ds_of(m)->rope_comp, gs * ratio, ratio, ng, 1, ds_of(c)->idim, ds_of(c)->rope, 0, m->st);
+                stbl_act_quant_fp4(key, ng * ds_of(c)->idim, 32, 0, m->st);
+            }
+        }
+        return;
+    }
+    if (ratio == 1) {
+        stbl_rms_norm(lat, compk + (size_t)(gs - P0) * hd, ds_of(l)->comp_norm, ng, hd, c.eps, m->st);
+    } else {
+        stbl_pf_compress_pool(d.lat, compk + r0 * hd, compg + r0 * hd, ratio, hd, ng, m->st);
+        stbl_rms_norm(lat, d.lat, ds_of(l)->comp_norm, ng, hd, c.eps, m->st);
+    }
+    if (ds_of(l)->index_source) {  // index keys from the latents before their RoPE
+        float *key = ds_of(l)->idx_k + (size_t)gs * ds_of(c)->idim;
+        pf_linear(m, p, ds_of(l)->idx_wk, d.keys, lat, ng, true);
+        stbl_rms_norm(key, d.keys, ds_of(l)->idx_k_norm, ng, ds_of(c)->idim, c.eps, m->st);
+        stbl_pf_rope(key, ds_of(c)->idim, ds_of(m)->rope_comp, gs * ratio, ratio, ng, 1, ds_of(c)->idim, ds_of(c)->rope, 0, m->st);
+        stbl_act_quant_fp4(key, ng * ds_of(c)->idim, 32, 0, m->st);
+    }
+    stbl_pf_rope(lat, hd, ds_of(m)->rope_comp, gs * ratio, ratio, ng, 1, hd, ds_of(c)->rope, 0, m->st);
+    stbl_act_quant_fp4(lat, ng * hd, 16, 1, m->st);
+}
+
 // Rows j0 .. j0 + sn - 1 from h: mHC, the attention (its products, the compressor's latents and index keys of the groups
 // completing here, the picks, the sparse attention, the output), hc_post into hb, the FFN side's mHC and norm into p.xn.
 void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n) {
@@ -441,6 +512,13 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
     const float *rope_t = ratio ? ds_of(m)->rope_comp : ds_of(m)->rope_plain;
     float *compk = d.compk + (size_t)8 * hd, *compg = d.compg + (size_t)8 * hd;  // row j: position P0 + j
     const bool fu = pff_part(kPfpFuse);  // STBL_PF_PARTS u (pf_fuse.cu): the same bits in fewer passes
+    // STBL_PF_PARTS V: at a source layer whose compressor / indexer linears on p.xn are BF16, the attention side's norm stores p.xn's BF16 copy
+    // for them (J's condition without its letter)
+    const bool v16 = pff_part(kPfpV16);
+    const bool src16 = ratio && (ds_of(l)->kv_source || ds_of(l)->index_source) &&
+                       (!ds_of(l)->kv_source || (ds_of(l)->comp_wkv.type == DT_BF16 && (ratio == 1 || ds_of(l)->comp_gate.type == DT_BF16))) &&
+                       (!ds_of(l)->index_source || ds_of(l)->idx_proj.type == DT_BF16);
+    if (v16) ds_v16_begin(m, sn, src16);
     int xq = 0;
     if (const int pc = m->dump_attn ? 0 : pff_piece(sn)) {  // STBL_PF_PIECE: the mixes, hc_pre and norm piece by piece (ds_front_mix)
         for (int r0 = 0; r0 < sn; r0 += pc) {
@@ -458,6 +536,7 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
     } else if (g_ds_in16) {
         xq = ds_front_mix(m, p, il, j0, 0, sn, fu);  // STBL_PF_PARTS R: the sub-chunk as one piece
     } else {
+        g_ds_v16_all = false;  // (V: the norm below writes no copy)
         if (!(pff_part(kPfpFold) && pff_hc_fold(m, d.pre_attn, d.post, d.comb, nullptr, d.h, nullptr, nullptr, nullptr, ds_of(l)->hc_fn[0],
                                                 ds_of(l)->hc_scale[0], ds_of(l)->hc_base[0], c.hc, c.dim, ds_of(c)->sinkhorn, c.eps, ds_of(c)->hc_eps, sn,
                                                 d.part)) &&  // STBL_PF_FAST=8: one pass over the stream
@@ -477,6 +556,7 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
         }
         pf_mark(m, p, 0);
     }
+    if (v16) ds_v16_end(p, sn, c.dim);
     // attention products (attention() part 0)
     float *kvs = d.kvs + (size_t)j0 * hd;
     const bool j1 = pff_part(kPfpEnc1) && ds_of(l)->wq_a.type == DT_F8_E4M3 && ds_of(l)->wkv.type == DT_F8_E4M3;  // STBL_PF_PARTS j
@@ -495,6 +575,7 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
         if (!q16 && !pff_encq(m, ds_of(l)->wq_b, d.q, d.qr, sn, true)) pf_linear(m, p, ds_of(l)->wq_b, d.q, d.qr, sn, true);  // (Q: nothing else reads its p.xqs)
         stbl_rope_n(d.q, qd, rope_t + (size_t)pos0 * ds_of(c)->rope, sn, ds_of(c)->heads, hd, ds_of(c)->rope, 0, m->st);
     }
+    if (v16 && ratio) pff_v16_use(true);  // V: the BF16 linears on p.xn below read the norm's copy (when ds_v16_end set it)
     if (ratio) {
         // STBL_PF_PARTS J: the BF16 linears on p.xn (the compressor's kv and gate, the indexer's weights) one after another on one BF16
         // conversion of p.xn (the indexer's weights ahead of its wq_b: neither reads the other's output)
@@ -522,31 +603,14 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
             stbl_scale_bf16(d.idx_w, (float)(1.0 / sqrt((double)ds_of(c)->idim) * (1.0 / sqrt((double)ds_of(c)->ih))), sn * ds_of(c)->ih, m->st);
         }
     }
+    if (v16 && ratio) pff_v16_use(false);
     pf_mark(m, p, 1);
     // the compressor's latents of the groups completing in this sub-chunk, their index keys, the picks
     if (ratio) {
         if (ds_of(l)->kv_source) {
             // groups g (positions g * ratio .. g * ratio + ratio - 1) whose last position is in this sub-chunk
             const int gs = pos0 / ratio, ng = (pos0 + sn) / ratio - gs;
-            if (ng > 0) {
-                float *lat = ds_of(l)->comp_kv + (size_t)gs * hd;
-                if (ratio == 1) {
-                    stbl_rms_norm(lat, compk + (size_t)(gs - P0) * hd, ds_of(l)->comp_norm, ng, hd, c.eps, m->st);
-                } else {
-                    const long r0 = (long)gs * ratio - P0;  // row of the group's first position (>= -lead)
-                    stbl_pf_compress_pool(d.lat, compk + r0 * hd, compg + r0 * hd, ratio, hd, ng, m->st);
-                    stbl_rms_norm(lat, d.lat, ds_of(l)->comp_norm, ng, hd, c.eps, m->st);
-                }
-                if (ds_of(l)->index_source) {  // index keys from the latents before their RoPE
-                    float *key = ds_of(l)->idx_k + (size_t)gs * ds_of(c)->idim;
-                    pf_linear(m, p, ds_of(l)->idx_wk, d.keys, lat, ng, true);
-                    stbl_rms_norm(key, d.keys, ds_of(l)->idx_k_norm, ng, ds_of(c)->idim, c.eps, m->st);
-                    stbl_pf_rope(key, ds_of(c)->idim, ds_of(m)->rope_comp, gs * ratio, ratio, ng, 1, ds_of(c)->idim, ds_of(c)->rope, 0, m->st);
-                    stbl_act_quant_fp4(key, ng * ds_of(c)->idim, 32, 0, m->st);
-                }
-                stbl_pf_rope(lat, hd, ds_of(m)->rope_comp, gs * ratio, ratio, ng, 1, hd, ds_of(c)->rope, 0, m->st);
-                stbl_act_quant_fp4(lat, ng * hd, 16, 1, m->st);
-            }
+            if (ng > 0) ds_comp_lat(m, p, il, gs, ng);
         }
         if (ds_of(l)->index_source) pf_index(m, p, il, P0, j0, sn);
     }
@@ -617,16 +681,20 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
     } else if (!pff_encq(m, ds_of(l)->wo_b, p.sub_out, d.low, sn, true)) pf_linear(m, p, ds_of(l)->wo_b, p.sub_out, d.low, sn, true);  // (Q: as wq_b)
     pf_mark(m, p, 17);
     // the FFN input (STBL_PF_FAST=8: hc_post and the mixes' product in one pass, timed as hc_post)
+    if (v16) ds_v16_begin(m, sn, true);  // V: the FFN side's norm stores p.xn's BF16 copy for the routers
     if (const int pc = pff_piece(sn)) {  // STBL_PF_PIECE: hc_post, the mixes, hc_pre, norm and hb piece by piece (ds_back_mix)
         for (int r0 = 0; r0 < sn; r0 += pc) ds_back_mix(m, p, il, j0, r0, std::min(pc, sn - r0), fu);
         g_ds_in16 = false;
+        if (v16) ds_v16_end(p, sn, c.dim);
         return;
     }
     if (g_ds_in16 || (fu && pff_part(kPfpStream16) && ds_hb16_ok(c))) {  // STBL_PF_PARTS R / B: the sub-chunk as one piece
         ds_back_mix(m, p, il, j0, 0, sn, fu);
         g_ds_in16 = false;
+        if (v16) ds_v16_end(p, sn, c.dim);
         return;
     }
+    if (v16) g_ds_v16_all = false, ds_v16_end(p, sn, c.dim);  // (V: the norm below writes no copy)
     const bool th = pff_part(kPfpFold) && pff_part(kPfpFoldHb);  // STBL_PF_PARTS t: the fold writes hb too
     const bool fold = pff_part(kPfpFold) &&
                       (th ? pff_hc_fold_hb(m, d.pre_ffn + (size_t)j0 * c.hc, d.post2 + (size_t)j0 * c.hc, d.comb2 + (size_t)j0 * c.hc * c.hc, d.res,
@@ -754,6 +822,10 @@ void DsRecipe::pf_end(stbl_model *m, PfState &p, bool ok) {
     DsPf &d = ds_of(m)->pf;
     g_ds_sum.on = g_ds_sum.held = false;  // (U: outside a pass every sum runs as it is)
     if (stbl_pf_xsum_mode()) stbl_pf_xsum_report(m->st);  // STBL_PF_XSUM: the pass's line
+    unsigned long long tg[5];  // STBL_PF_PARTS I with STBL_PF_TOPK_STATS=1: the pass's tally
+    if (ds_topk_count() && pff_part(kPfpTopkG) && stbl_pf_topk_g_stats(tg, m->st))
+        fprintf(stderr, "stbl: STBL_PF_PARTS I: a pass's index top-k rows over k %llu, with the row before's picks in range %llu, from the candidates %llu, "
+                "more than 4096 candidates %llu, fewer than k %llu\n", tg[0], tg[1], tg[2], tg[3], tg[4]);
     if (!d.eng_read.valid()) return;
     if (ok) return d.eng_read.get();
     try {

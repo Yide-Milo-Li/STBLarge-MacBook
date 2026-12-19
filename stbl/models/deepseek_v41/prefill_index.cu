@@ -4,6 +4,11 @@
 // Index picks of queries j0 .. j0 + nq - 1 of the pass (positions P0 + j) at index source layer il, as index_pick: the scores,
 // for the queries past cand_blocks * cand_block positions the candidate blocks (chosen at the candidate layer, applied after
 // it), the top index_topk.
+// STBL_PF_PARTS I with STBL_PF_TOPK_STATS=1: the guessed top-k tallies its rows and pf_end prints each pass's line (waits for the stream).
+int ds_topk_count() {
+    static const int v = [] { const char *e = getenv("STBL_PF_TOPK_STATS"); return e && e[0] && strcmp(e, "0") ? 1 : 0; }();
+    return v;
+}
 void pf_index(stbl_model *m, PfState &p, int il, int P0, int j0, int nq) {
     const Cfg &c = m->c;
     DsPf &d = ds_of(m)->pf;
@@ -54,7 +59,14 @@ void pf_index(stbl_model *m, PfState &p, int il, int P0, int j0, int nq) {
             else
                 stbl_pf_cand_mask(d.iscore, lds, d.ckeep + (size_t)jg * d.ldk, d.ldk, md, maxm, gn, ds_of(c)->cand_block, m->st);
         }
-        stbl_pf_index_topk(d.picks + (size_t)jg * ds_of(c)->index_topk, ds_of(c)->index_topk, d.iscore, lds, nd, gn, kt, ds_of(c)->window,
-                           m->st);
+        if (jg > 0 && pff_part(kPfpTopkG)) {  // STBL_PF_PARTS I: guessed from the picks of row jg - 1 (any values: they only speed it up)
+            static bool said = false;
+            if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS I: the index top-k from the candidates at or above the lowest score at the row before's picks (said once)\n");
+            said = true;
+            stbl_pf_index_topk_g(d.picks + (size_t)jg * ds_of(c)->index_topk, ds_of(c)->index_topk, d.iscore, lds, nd, gn, kt, ds_of(c)->window,
+                                 d.picks + (size_t)(jg - 1) * ds_of(c)->index_topk, maxn, ds_topk_count(), m->st);
+        } else
+            stbl_pf_index_topk(d.picks + (size_t)jg * ds_of(c)->index_topk, ds_of(c)->index_topk, d.iscore, lds, nd, gn, kt, ds_of(c)->window,
+                               m->st);
     }
 }
