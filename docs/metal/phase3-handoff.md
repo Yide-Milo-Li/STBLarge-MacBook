@@ -99,6 +99,58 @@ Each of these was injected on the device ([Faults](moe-replay.md#faults)):
 
 Faults of the drive or the GPU themselves were not produced.
 
+## Follow-up work for Phase 4
+
+P3.8 is done; the items after it are planned. [Discussion #22](https://github.com/joyzhang14-14/STBLarge/discussions/22) supplied [three Phase 0 runs](https://gist.github.com/dmumber/45e4cfeaa9591c856429cddbf71975f9/f7672652e3c4f9bfcf0c96c054ab21f1a0aa5833) at `9c7f10e8`. Against the [Pro baseline](phase0-m5pro-results.json), median Ultra shared reads rose from 295 to 1,019 GB/s while random 2 MiB reads at QD16 rose from 13.87 to 14.80 GB/s. During concurrent F11 work, the Ultra retained 99.6% of solo GPU throughput with pread and 87.9% with MTLIO. Keep pread and eight readers as the starting point. These microbenchmarks cannot predict decode speed or qualify the selected dispatcher kernels.
+
+### P3.8 — Make Phase 0 safe to rerun (done)
+
+[phase0-runs.md](phase0-runs.md) describes how the benchmark runs now.
+
+- Each run writes a new result file, and `--json` refuses a path that exists, so `make run` no longer replaces the Pro JSON. Scratch files go into a directory of the run's own. The run removes it when it ends, after a fatal error, and on SIGINT, SIGTERM and SIGHUP, and removes nothing it did not create.
+- Labels come from the device. The budget reports nominal and usable slots: 6,857 and 6,857 on the Pro (bounded by memory), and 56,576 and 10,240 for the Ultra's device values (bounded by the experts). It stops with the numbers when fewer than the cache's minimum of 16 slots fit. The pressure headroom is an option that defaults to 0, because none has been measured.
+- Scratch data is new in every chunk. A seeded pass without replacement over the pread file, or over a file named with `--io-file`, runs beside the original sweeps, twice over the same blocks, with the file-cache counters around each pass. MTLIO has the same pass on its own file.
+- A result records the math mode, the kernel file's hash, the gate's tolerances, each correctness case and the samples behind every median. A failed gate is written as a failed result. Every result states that it does not qualify the dispatcher's kernels.
+
+Two full runs on the M5 Pro on 2026-12-19, with no other benchmark running:
+
+| | Run 1 | Run 2 |
+|---|---:|---:|
+| pread, shuffled pass, 4.17 MiB at QD16 | 14.08 GB/s | 14.11 GB/s |
+| The same blocks again | 14.04 GB/s | 13.23 GB/s |
+| File cache growth over the two passes | 0 MiB | 0 MiB |
+| pread, random sweep at the same size and depth | 14.05 GB/s | 14.03 GB/s |
+| MTLIO, shuffled pass | 12.20 GB/s | 14.04 GB/s |
+| MTLIO, the same blocks again | 51.73 GB/s | 57.85 GB/s |
+| File cache growth during the first MTLIO pass | 590 MiB | 1,001 MiB |
+
+In the random sweep, 25 of the 256 reads of a pass overlap another read. The pass without overlaps reads at the same speed, and both are within 2% of the baseline's 13.94 GB/s, which was taken on the repeated chunk. On this drive neither the overlaps nor the repeated data raised the baseline's pread figures. MTLIO read the same blocks four times as fast the second time and the file cache grew during the first, as in the baseline's check. That is two runs on one machine.
+
+The compiler's default is `MTLMathModeFast`. With `--math-mode safe` the gate passed with 0 ULP between BF16 and F11 in its three GEMV cases, in one run. Timings under the two modes were not compared.
+
+Left for P3.9: medians and ranges across runs, and the rerun on the Ultra.
+
+### P3.9 — Prepare the cross-device run
+
+Dry-run on the Pro with one command that records revision, device, OS, build flags, workload, warm-up, run order and raw JSON. Require three independent runs per configuration and report medians and ranges. Check the parser against the external files, including redacted fields. Keep the Ultra rerun independent of the decode schedule.
+
+Repeat scalar and selected kernels separately where available. Alternate BF16/F11 order and record thermal state when available. Investigate lm_head (0.58–1.33× on Ultra) and gate_up, including the 10% exception case, against stable dense results (1.24–1.28×). Vary threadgroup size and exception density separately. Requalify any kernel change before timed replay.
+
+### P4.1 — Decode and capture routes
+
+Integrate the remaining layer work described above, embedding and n-gram reads, the output head and sampling. Start with LRU and prefetch off. Track the last GPU submission per slot generation in debug builds. Inject an early release, a timeout and uncertain completion to verify rejection, pin handling and quarantine. Capture [real routes](route-trace.md) with model, sample and token IDs. Report measured decode time separately from replay estimates and record the first divergence against available CUDA captures.
+
+### P4.2 — Measure the cost of misses
+
+- Replay identical traces with fixed warm-up and at least two comparable runs per mode in one session. On Ultra try 100%, 67%, 40% and 20% of main experts where safe. Verify full residency after warm-up by counting demand misses. A smaller Ultra cache controls capacity only. On Pro include a reduced budget under pressure.
+- Sweep 4/8/12 readers, then compare LRU with decaying usage and prefetch off with one-layer prediction. Use the [simulator](cache-sim.md) to screen longer lookahead before implementing it. Preserve demand priority and measure speculative reads adopted, cancelled, wasted or late.
+- Track hit rate, SSD bytes/token, slot wait p50/p95/p99, GPU time, memory pressure and token time p50/p95. Require identical replay outputs and repeatable latency gains without worse tail latency before changing defaults.
+- Study [mlx-serve](https://github.com/ddalcu/mlx-serve/tree/main/src/sdk/weights/streamed) for scheduling ideas while retaining bit-exact weights. Compare MTLSharedEvent with host waits only if traces show blocking. Measure end-to-end savings and rerun lifetime fault tests.
+
+### P4.3 — Cross-device validation
+
+Once the benchmark interface can decode the same samples, run [checks 1 and 2](../../CONTRIBUTING.md) for one model on Pro and request the same run on Ultra. Archive each sample's `NAME.ids.json` and `NAME.json` with the run manifest. [Upstream accepts branch-only data on Apple Silicon](https://github.com/joyzhang14-14/STBLarge/discussions/22#discussioncomment-20518268). Track CUDA token parity independently and mark unavailable comparisons as pending.
+
 ## Open when Phase 4 starts
 
 - **Real route traces.** None has been captured, so the eviction policy, the prefetch default, the F11-against-BF16 storage question and every hit rate are undecided. The capture recipe is in [route-trace.md](route-trace.md); the [simulator](cache-sim.md) and the replay take a captured trace as they are. Phase 4 will produce real routes on the Mac itself.
