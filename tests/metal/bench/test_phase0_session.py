@@ -529,6 +529,19 @@ class Runner(unittest.TestCase):
             data["status"] = "complete"
             data["problems"] = ["something"]
 
+        # A checkout that turned the line ends into CRLF still holds the same results.
+        crlf = os.path.join(self.checkout, "out-crlf")
+        shutil.copytree(directory, crlf)
+        for name in os.listdir(os.path.join(crlf, "raw")) + ["../manifest.json", "../summary.json"]:
+            path = os.path.join(crlf, "raw", name)
+            with open(path, "rb") as handle:
+                data = handle.read()
+            self.assertNotIn(b"\r", data)
+            with open(path, "wb") as handle:
+                handle.write(data.replace(b"\n", b"\r\n"))
+        code, text = self.check(crlf)
+        self.assertEqual(code, 0, text)
+
         tampered("result", edit_json("raw/gemv-run2.json", faster), "raw/gemv-run2.json does not have the hash")
         tampered("summary", edit_json("summary.json", better_median), "gemv: the summary's metrics is not what its results give")
         tampered("dropped", edit_json("manifest.json", fewer_runs), "gemv: the summary's")
