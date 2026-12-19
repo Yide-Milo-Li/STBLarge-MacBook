@@ -1251,7 +1251,7 @@ bool open_expert_store_catalog(const std::string &expert_dir,
                 const ExpertIndexEntry &ix = out.index_entries[idx];
                 const ExpertProjectionCatalog &pc = lc.projections[b];
                 const uint64_t max_esc =
-                    std::min((uint64_t)pc.rows * (uint64_t)pc.k, (uint64_t)pc.rows * 8ull * 255ull);
+                    std::min<uint64_t>((uint64_t)pc.rows * (uint64_t)pc.k, (uint64_t)pc.rows * 8ull * 255ull);
                 if (ix.esc > max_esc) {
                     return set_err(err, out.index_path, "esc",
                                    "exception count " + std::to_string(ix.esc) +
@@ -2006,6 +2006,8 @@ bool open_catalog(const std::string &checkpoint_dir,
         info.name = name;
         info.dtype = t.type;
         info.rank = (uint32_t)t.dims.size();
+        info.is_i64 = t.is_i64;
+        if (info.rank == 1) info.vector_length = t.dims[0];
         info.shard_index = (uint32_t)t.shard;
         info.shard_name = out.source_shards[t.shard].name;
         info.offset = t.offset;
