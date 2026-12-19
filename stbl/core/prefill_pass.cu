@@ -222,6 +222,25 @@ bool pf_sched() {
     }();
     return on;
 }
+// STBL_PF_SCHED_PRIO=1 (with STBL_PF_SCHED=1; 0, not set: off): in the global demand queue the prefill's demand pieces go before the
+// first queued piece of its reads ahead and far reads, each class in its own order, and a guess its layer routes while its pieces wait
+// moves up the same way (core/prefill.cu pf_submit_ahead); reads ahead and far reads hold at most about half of the reads in flight
+// counted in pieces (in place of half of the experts). STBL_PF_SCHED_USE=1 (with STBL_PF_SCHED=1): a hit adds its use count over the
+// pass with STBL_PF_RETAIN=0 too, as a read that joins the cache does.
+static int pf_sched_sub(const char *k) {
+    const char *e = getenv(k);
+    if (!e || !e[0]) return 0;
+    if (strcmp(e, "0") && strcmp(e, "1")) throw std::runtime_error(std::string(k) + "=" + e + ": 0 (off) or 1");
+    return e[0] == '1';
+}
+bool pf_sched_prio() {
+    static const bool on = pf_sched_sub("STBL_PF_SCHED_PRIO");
+    return on;
+}
+bool pf_sched_use() {
+    static const bool on = pf_sched_sub("STBL_PF_SCHED_USE");
+    return on;
+}
 // STBL_PF_LEDGER=1 (0, not set: off; reports only): a line per pass of how the cache served it -- per layer the experts it routes to,
 // those cached, those cached at the end of the previous pass -- the cached experts at its start and how many of them were there at
 // the previous pass's end, and the cached experts it evicted before their layer ran (of them, those it then routes to and reads).
@@ -537,7 +556,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     // STBL_PF_LEDGER: per slot the key last put there (take_slot's evicted expert), per (layer, expert) evicted before its layer ran
     const bool led = pf_ledger();
     std::vector<uint64_t> led_slot;
-    std::vector<uint8_t> led_early;
+    std::vector<uint8_t> led_early, led_routed(led ? (size_t)c.layers * E : 0);  // (led_routed: routed in this pass)
     unsigned long led_ev = 0, led_back = 0;
     auto led_evict = [&](uint64_t key) {
         if (led && (int)(key >> 32) > cur_il && (int)(key >> 32) < c.layers) led_ev++, led_early[(size_t)(key >> 32) * E + (uint32_t)key] = 1;
@@ -1173,6 +1192,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 for (int x : got) {
                     ran[x] = 1;
                     if (!wjob[x]) continue;  // cached
+                    while (wjob[x]->done.load() == 0) std::this_thread::yield();  // (l1's read-only experts: run() did not wait for them)
                     auto it = pooled.find((uint64_t)il << 32 | (uint32_t)x);
                     pool_free.push_back(it->second.first);
                     pooled.erase(it);
@@ -1201,6 +1221,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                         if (w != m->ec.where.end()) m->ds_use[w->second.first] = m->ds_tick;
                     }
                     if (led) {
+                        led_routed[(size_t)il * E + e] = 1;
                         const bool was = !p.led_mark.empty() && p.led_mark[(size_t)il * E + e];
                         lt[il]++, lc[il] += w != m->ec.where.end(), lo[il] += was;
                         if (w == m->ec.where.end() && led_early[(size_t)il * E + e]) led_back++;
@@ -1221,7 +1242,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     wslot[e] = m->ec.mem + (uint64_t)it->second.first * m->ec.slot_bytes;
                     m->ec.hits++;
                     if (led) lh[il]++, lho[il] += !p.led_mark.empty() && p.led_mark[(size_t)il * E + e];
-                    if (p.retain && m->ev_tail > 0) m->ev_freq[(size_t)il * E + e] += use_cur[e];  // (now not cold)
+                    if ((p.retain || (sched && pf_sched_use())) && m->ev_tail > 0) m->ev_freq[(size_t)il * E + e] += use_cur[e];  // (now not cold)
                     continue;
                 }
                 auto pq = pooled.find(key);  // read ahead and still queued: now a demand read
@@ -1229,6 +1250,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 bool was_qf = false;  // (STBL_PF_FAR: a far read still queued)
                 if (pq != pooled.end() && was == 0) {
                     std::lock_guard<std::mutex> lk(rd.mu);
+                    if (sched) pq->second.second->want.store(1);  // STBL_PF_SCHED_PRIO: the reader moves its waiting pieces up
                     auto f = std::find(rd.qp.begin(), rd.qp.end(), pq->second.second);
                     if (f != rd.qp.end()) rd.qp.erase(f), rd.q.push_back(pq->second.second);
                     else if (auto g = std::find(rd.qf.begin(), rd.qf.end(), pq->second.second); g != rd.qf.end())
@@ -1504,8 +1526,15 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 "last end:%s\n", n, t, ca, h, o, ho, led_c0, led_s0, p.led_mark.empty() ? "no last pass" : "the last pass's", led_ev, led_back,
                 per.c_str());
         p.led_mark.assign((size_t)c.layers * E, 0);
+        std::vector<unsigned long> sv(c.layers, 0), sr(c.layers, 0);  // per layer: cached at the pass's end, of them routed in it
         for (auto &kv : m->ec.where)
-            if ((int)(kv.first >> 32) < c.layers) p.led_mark[(size_t)(kv.first >> 32) * E + (uint32_t)kv.first] = 1;
+            if (const int ly = (int)(kv.first >> 32); ly < c.layers) {
+                p.led_mark[(size_t)ly * E + (uint32_t)kv.first] = 1;
+                sv[ly]++, sr[ly] += led_routed[(size_t)ly * E + (uint32_t)kv.first];
+            }
+        std::string per2;
+        for (int il = 0; il < c.layers; il++) per2 += " " + std::to_string(sv[il]) + "/" + std::to_string(sr[il]);
+        fprintf(stderr, "stbl: STBL_PF_LEDGER: a pass of %d positions: per layer cached at the pass's end/of them routed in it:%s\n", n, per2.c_str());
     }
     // the logits of the last position (STBL_PF_PARTS C: a pass of the request whose last row the last layer does not compute has none, nor
     // the drafter's state when the last layer reads no row of it: the request's later passes write the state read after it)

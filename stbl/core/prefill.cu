@@ -4,6 +4,7 @@
 size_t pf_far_rows(const stbl_model *m, const PfState &p, int N, std::vector<size_t> &at);  // STBL_PF_FAR (core/prefill_pass.cu)
 bool pf_x_async(stbl_model *m);                                                              // STBL_PF_PARTS X (core/prefill_pass.cu)
 bool pf_sched();                                                                             // STBL_PF_SCHED (core/prefill_pass.cu)
+bool pf_sched_prio();                                                                        // STBL_PF_SCHED_PRIO (core/prefill_pass.cu)
 
 // The buffers of a prefill whose passes take at most N positions: the device ones bump-allocated (256-byte aligned) from
 // `base` (null: only counted into p.bytes), the pinned host ones allocated (unless counting) and listed in p.pinned; the
@@ -332,6 +333,7 @@ struct PfReader {
         int layer, e;
         uint8_t *dst;
         std::atomic<int> done{0};  // 1 landed, 2 failed
+        std::atomic<int> want{0};  // STBL_PF_SCHED: 1 once its layer routes it (a read ahead or far read now a demand read)
     };
     std::deque<std::shared_ptr<Job>> q, qp;  // demand reads, reads ahead (taken only while no demand read waits)
     std::mutex mu;
@@ -342,6 +344,36 @@ struct PfReader {
     std::deque<std::shared_ptr<Job>> qf;  // STBL_PF_FAR: reads far ahead (taken only while no other read waits)
     std::atomic<uint64_t> reads_far{0};   // STBL_PF_FAR_GATE: of reads, those taken from qf
 };
+// STBL_PF_SCHED_PRIO: a prefill demand read's pieces (counter w) into the global demand queue before the first waiting piece of a
+// guess in flight (spec: their counters), in their own order (as uring_submit queues them, else).
+__attribute__((noinline)) void pf_submit_ahead(stbl_model *m, const std::vector<Piece> &ps, UrWait &w, const std::vector<const std::atomic<int> *> &spec) {
+    if (ps.empty()) return;
+    w.left = (int)ps.size();
+    Uring &u = *m->ur;
+    {
+        std::lock_guard<std::mutex> lk(u.mu);
+        auto at = std::find_if(u.demand.begin(), u.demand.end(), [&](const UrReq &q) { return std::find(spec.begin(), spec.end(), q.left) != spec.end(); });
+        std::vector<UrReq> add(ps.size());
+        for (size_t i = 0; i < ps.size(); i++) add[i].pc = ps[i], add[i].left = &w.left, add[i].ok = &w.ok, add[i].seq = ++u.qseq;
+        u.demand.insert(at, add.begin(), add.end());
+    }
+    u.cv.notify_all();
+}
+// STBL_PF_SCHED_PRIO: a guess its layer routes: its pieces still waiting in the global demand queue move before the first waiting
+// piece of the other guesses (spec), in their order; the ones being read stay.
+__attribute__((noinline)) void pf_pieces_up(stbl_model *m, UrWait &w, const std::vector<const std::atomic<int> *> &spec) {
+    Uring &u = *m->ur;
+    {
+        std::lock_guard<std::mutex> lk(u.mu);
+        std::vector<UrReq> mine;
+        for (auto it = u.demand.begin(); it != u.demand.end();)
+            if (it->left == &w.left) mine.push_back(*it), it = u.demand.erase(it);
+            else ++it;
+        auto at = std::find_if(u.demand.begin(), u.demand.end(), [&](const UrReq &q) { return std::find(spec.begin(), spec.end(), q.left) != spec.end(); });
+        u.demand.insert(at, mine.begin(), mine.end());
+    }
+    u.cv.notify_all();
+}
 // The queue the reader takes from next: demand reads, then reads ahead, then reads far ahead.
 std::deque<std::shared_ptr<PfReader::Job>> &pf_reader_next(PfReader *r) { return !r->q.empty() ? r->q : !r->qp.empty() ? r->qp : r->qf; }
 
@@ -375,14 +407,20 @@ void pf_reader_loop(stbl_model *m, PfReader *r) {
     // as soon as one lands, so the drive always has a full queue. STBL_PF_SCHED: reads ahead and far reads hold at most half of
     // them (as the decode path's prefetch pieces hold at most half of the reads in flight), so a demand read finds room at once.
     constexpr int kInFlight = 6;
-    const bool cap = pf_sched();
+    const bool cap = pf_sched(), prio = cap && pf_sched_prio();
     struct Fl {
         std::shared_ptr<PfReader::Job> j;
         std::unique_ptr<UrWait> w;
         bool far;   // taken from qf
-        bool spec;  // taken from qp or qf
+        bool spec;  // taken from qp or qf (and its layer has not routed it yet)
     };
     std::vector<Fl> fl;
+    auto specs = [&](const UrWait *but) {  // STBL_PF_SCHED_PRIO: the counters of the guesses in flight
+        std::vector<const std::atomic<int> *> v;
+        for (auto &f : fl)
+            if (f.spec && f.w.get() != but) v.push_back(&f.w->left);
+        return v;
+    };
     for (;;) {
         for (size_t i = 0; i < fl.size();) {
             if (fl[i].w->left.load() == 0) {
@@ -394,6 +432,9 @@ void pf_reader_loop(stbl_model *m, PfReader *r) {
                 i++;
             }
         }
+        if (prio)  // a guess its layer has routed: its pieces still waiting move before the guesses'
+            for (auto &f : fl)
+                if (f.spec && f.j->want.load()) pf_pieces_up(m, *f.w, specs(f.w.get())), f.spec = false;
         std::shared_ptr<PfReader::Job> next;
         bool far = false, spec = false;
         {
@@ -403,16 +444,26 @@ void pf_reader_loop(stbl_model *m, PfReader *r) {
                 if (fl.empty()) r->cv.wait(lk, [&] { return r->stop || !r->q.empty() || !r->qp.empty() || !r->qf.empty(); });
                 if (r->stop && fl.empty()) return;
                 auto &from = pf_reader_next(r);
-                spec = &from != &r->q;
-                const bool full = cap && spec && 2 * std::count_if(fl.begin(), fl.end(), [](const Fl &x) { return x.spec; }) >= kInFlight;
+                spec = &from != &r->q && !(prio && !from.empty() && from.front()->want.load());
+                const bool full = cap && !prio && spec && 2 * std::count_if(fl.begin(), fl.end(), [](const Fl &x) { return x.spec; }) >= kInFlight;
                 if (!r->stop && !from.empty() && !full) next = from.front(), from.pop_front(), far = &from == &r->qf;
             }
         }
+        std::vector<Piece> ps;
+        if (next) expert_pieces(m, next->layer, next->e, next->dst, ps);
+        if (next && prio && spec) {  // STBL_PF_SCHED_PRIO: guesses' pieces not landed at most about half the pieces in flight
+            int left = 0;
+            for (auto &f : fl) left += f.spec ? f.w->left.load() : 0;
+            if (left > 0 && left + (int)ps.size() > std::max((int)ps.size(), std::max(1, m->ur->depth / 2))) {
+                std::lock_guard<std::mutex> lk(r->mu);
+                (far ? r->qf : r->qp).push_front(next);  // (back where it was: the pass may drop it there)
+                next = nullptr;
+            }
+        }
         if (next) {
-            std::vector<Piece> ps;
-            expert_pieces(m, next->layer, next->e, next->dst, ps);
             fl.push_back({next, std::make_unique<UrWait>(), far, spec});
-            uring_submit(m, ps, *fl.back().w);
+            if (prio && !spec) pf_submit_ahead(m, ps, *fl.back().w, specs(fl.back().w.get()));
+            else uring_submit(m, ps, *fl.back().w);
         } else if (!fl.empty()) {
             std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
