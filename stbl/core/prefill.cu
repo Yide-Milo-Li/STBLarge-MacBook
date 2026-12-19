@@ -372,12 +372,15 @@ void pf_reader_loop(stbl_model *m, PfReader *r) {
         }
     }
     // io_uring: up to kInFlight experts submitted at a time (their pieces queue as demand pieces), the next one submitted
-    // as soon as one lands, so the drive always has a full queue
+    // as soon as one lands, so the drive always has a full queue. STBL_PF_SCHED: reads ahead and far reads hold at most half of
+    // them (as the decode path's prefetch pieces hold at most half of the reads in flight), so a demand read finds room at once.
     constexpr int kInFlight = 6;
+    const bool cap = pf_sched();
     struct Fl {
         std::shared_ptr<PfReader::Job> j;
         std::unique_ptr<UrWait> w;
-        bool far;  // taken from qf
+        bool far;   // taken from qf
+        bool spec;  // taken from qp or qf
     };
     std::vector<Fl> fl;
     for (;;) {
@@ -392,7 +395,7 @@ void pf_reader_loop(stbl_model *m, PfReader *r) {
             }
         }
         std::shared_ptr<PfReader::Job> next;
-        bool far = false;
+        bool far = false, spec = false;
         {
             std::unique_lock<std::mutex> lk(r->mu);
             if (r->stop && fl.empty()) return;
@@ -400,13 +403,15 @@ void pf_reader_loop(stbl_model *m, PfReader *r) {
                 if (fl.empty()) r->cv.wait(lk, [&] { return r->stop || !r->q.empty() || !r->qp.empty() || !r->qf.empty(); });
                 if (r->stop && fl.empty()) return;
                 auto &from = pf_reader_next(r);
-                if (!r->stop && !from.empty()) next = from.front(), from.pop_front(), far = &from == &r->qf;
+                spec = &from != &r->q;
+                const bool full = cap && spec && 2 * std::count_if(fl.begin(), fl.end(), [](const Fl &x) { return x.spec; }) >= kInFlight;
+                if (!r->stop && !from.empty() && !full) next = from.front(), from.pop_front(), far = &from == &r->qf;
             }
         }
         if (next) {
             std::vector<Piece> ps;
             expert_pieces(m, next->layer, next->e, next->dst, ps);
-            fl.push_back({next, std::make_unique<UrWait>(), far});
+            fl.push_back({next, std::make_unique<UrWait>(), far, spec});
             uring_submit(m, ps, *fl.back().w);
         } else if (!fl.empty()) {
             std::this_thread::sleep_for(std::chrono::microseconds(50));
