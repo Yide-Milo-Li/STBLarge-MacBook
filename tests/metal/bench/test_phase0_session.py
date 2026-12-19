@@ -15,6 +15,7 @@ machine) and checks that they summarize; without it that case is skipped.
 """
 
 import copy
+import datetime
 import hashlib
 import json
 import os
@@ -417,14 +418,16 @@ class Runner(unittest.TestCase):
             shutil.copyfile(source, os.path.join(compute, "archived-run%d.json" % n))
         with open(os.path.join(compute, "Makefile"), "w", encoding="utf-8", newline="\n") as handle:
             # The checkpoint's path is echoed, as the real target echoes it. HANG_RUN names a run
-            # that never ends; it leaves the process's id for the test.
+            # that never ends; it leaves the process's id for the test. LATE_FAIL_RUN names one
+            # that fails after it wrote its report.
             handle.write("bench:\n"
                          "\ttest -n \"$(CKPT)\"\n"
                          "\t@test \"$(RUN)\" != \"$(FAIL_RUN)\"\n"
                          "\t@mkdir -p ../../build/metal/compute\n"
                          "\t@if test \"$(RUN)\" = \"$(HANG_RUN)\"; then "
                          "echo $$$$ > ../../build/metal/compute/hung.pid; exec sleep 60; fi\n"
-                         "\tcp archived-run$(RUN).json ../../build/metal/compute/phase2-bench-run$(RUN).json\n")
+                         "\tcp archived-run$(RUN).json ../../build/metal/compute/phase2-bench-run$(RUN).json\n"
+                         "\t@test \"$(RUN)\" != \"$(LATE_FAIL_RUN)\"\n")
         with open(os.path.join(cls.checkout, ".gitignore"), "w", encoding="utf-8", newline="\n") as handle:
             handle.write("/out*/\n/stbl/build/\n__pycache__/\n")
         git(cls.checkout, "init", "-q")
@@ -709,6 +712,21 @@ class Runner(unittest.TestCase):
             self.assertEqual(self.read(os.path.join(out, name), "manifest.json")["session"], name)
             self.assertEqual(len(os.listdir(os.path.join(out, name, "raw"))), 3)
 
+        # Whether two of those three started in one second is luck. Here the name is taken for
+        # every second the next session can start in, so it has to take another.
+        type(self).counter += 1
+        out = os.path.join(self.checkout, "out%d" % self.counter)
+        now = datetime.datetime.now(datetime.timezone.utc)
+        taken = ["phase0-session-" + (now + datetime.timedelta(seconds=s)).strftime("%Y%m%dT%H%M%SZ") for s in range(-1, 60)]
+        for name in taken:
+            os.makedirs(os.path.join(out, name))
+        argv[argv.index("--out-dir") + 1] = out
+        self.assertEqual(subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode, 0)
+        written = [name for name in os.listdir(out) if os.listdir(os.path.join(out, name))]
+        self.assertEqual(len(written), 1)
+        self.assertNotIn(written[0], taken)
+        self.assertEqual(self.read(os.path.join(out, written[0]), "manifest.json")["session"], written[0])
+
     def test_changed_checkout(self):
         note = os.path.join(self.checkout, "docs", "metal", "phase0-m5pro-results.json")
         with open(note, "rb") as handle:
@@ -780,6 +798,14 @@ class Runner(unittest.TestCase):
         self.assertEqual(self.check(directory)[0], 0)
         self.assertTrue(self.read(directory, "summary.json")["configurations"]["gemv"]["complete"])
 
+        # A run that wrote its report and then failed: the report is not taken for a result.
+        directory, _ = self.session("--configs", "gemv", "--ckpt", self.ckpt, env={"MAKEFLAGS": "LATE_FAIL_RUN=3"}, expect=1)
+        runs = self.read(directory, "manifest.json")["dispatcher"]["runs"]
+        self.assertEqual([r["status"] for r in runs], ["ok", "ok", "no result"])
+        self.assertTrue(os.path.isfile(os.path.join(build, "phase2-bench-run3.json")))
+        self.assertNotEqual(runs[2]["exit_code"], 0)
+        self.assertFalse(os.path.exists(os.path.join(directory, "raw", "dispatcher-run3.json")))
+
     @unittest.skipIf(os.name == "nt" or shutil.which("make") is None, "signals are POSIX; needs make")
     def test_a_dispatcher_run_that_hangs(self):
         pid_file = os.path.join(self.checkout, "stbl", "build", "metal", "compute", "hung.pid")
@@ -828,9 +854,9 @@ class Runner(unittest.TestCase):
                          "echo \"Now drawing from '$source Power'\"\n")
         os.chmod(os.path.join(tools, "pmset"), 0o755)
 
-        def session(battery_from):
+        def session(battery_from, *extra):
             count = os.path.join(tools, "count%d" % battery_from)
-            directory, _ = self.session("--configs", "gemv", env={
+            directory, _ = self.session("--configs", "gemv", *extra, env={
                 "PATH": tools + os.pathsep + os.environ["PATH"], "FAKE_PMSET_COUNT": count,
                 "FAKE_PMSET_BATTERY_FROM": str(battery_from)})
             return self.read(directory, "manifest.json")
@@ -847,6 +873,13 @@ class Runner(unittest.TestCase):
         self.assertEqual(session(5)["warnings"], ["the machine was on battery power before: the end of the session"])
         self.assertEqual(session(1)["warnings"], ["the machine ran on battery power"])
         self.assertEqual(session(9)["warnings"], [])
+        if shutil.which("make") is not None:
+            # The dispatcher's runs are asked about too: three more readings before the last one.
+            manifest = session(6, "--ckpt", self.ckpt)
+            self.assertEqual([r["power_source"] for r in manifest["dispatcher"]["runs"]],
+                             ["ac_power", "battery_power", "battery_power"])
+            self.assertEqual(manifest["warnings"], ["the machine was on battery power before: dispatcher run 2, "
+                                                    "dispatcher run 3, the end of the session"])
 
     @unittest.skipIf(os.name == "nt", "signals are POSIX")
     def test_interrupted_between_two_runs(self):
