@@ -1,0 +1,507 @@
+{
+  "schema_version": 1,
+  "kind": "phase0_session",
+  "session": "phase0-session-20261219T023525Z",
+  "started_utc": "2026-12-19T02:35:25Z",
+  "smoke": false,
+  "revision": {
+    "commit": "5128ee58d276c1a74518d4da681322ab2b640a72",
+    "dirty": false
+  },
+  "host": {
+    "os_name": "macOS",
+    "os_version": "27.3",
+    "os_build": "26C62",
+    "kernel": "Darwin 27.3.0",
+    "architecture": "arm64",
+    "model": "Mac17,13",
+    "power_source": "ac_power",
+    "power_mode": "high_power",
+    "python": "3.15.2"
+  },
+  "build": {
+    "cxx": "c++",
+    "cxx_version": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
+    "cxxflags": "-O3 -std=c++17 -fobjc-arc -Wall -Wextra -Wno-unused-parameter -I../stbl",
+    "ldflags": "-framework Metal -framework Foundation -pthread",
+    "bench": "./build/phase0_bench",
+    "bench_sha256": "d906b6c3fe1a7a0b8fb6bd386121e7bef354d90bcb00bfdb44e7a351d4be6577",
+    "kernel_files": {
+      "phase0_kernels.metal": "96cf0bc7dcf60950b39a9fb287f348d6ec4eaacdb86a7a301fed78205f0c6e80",
+      "phase0_probe_kernels.metal": "2c790cd7d25fdf7500fa4914a0f48c4bcff071bbc385f269fb2d7bd703e3490d"
+    }
+  },
+  "workload": {
+    "runs_per_configuration": 3,
+    "checkpoint_given": true,
+    "cooldown_s": 15.0,
+    "io_dir": "/tmp",
+    "configurations": [
+      {
+        "name": "baseline",
+        "purpose": "every suite, as the first baseline ran them",
+        "arguments": [
+          "--io-file-gb",
+          "8"
+        ]
+      },
+      {
+        "name": "gemv",
+        "purpose": "the GEMV suite alone, BF16 before F11 in every case",
+        "arguments": [
+          "--only",
+          "gemv"
+        ]
+      },
+      {
+        "name": "gemv-f11-first",
+        "purpose": "the GEMV suite alone, F11 before BF16",
+        "arguments": [
+          "--only",
+          "gemv",
+          "--gemv-order",
+          "f11-first"
+        ]
+      },
+      {
+        "name": "gemv-warm",
+        "purpose": "the GEMV suite alone after 250 ms of GPU warm-up per kernel",
+        "arguments": [
+          "--only",
+          "gemv",
+          "--gemv-warmup-ms",
+          "250"
+        ]
+      },
+      {
+        "name": "gemv-safe",
+        "purpose": "the GEMV suite alone, kernels compiled with MTLMathModeSafe",
+        "arguments": [
+          "--only",
+          "gemv",
+          "--math-mode",
+          "safe"
+        ]
+      },
+      {
+        "name": "probe",
+        "purpose": "warm-up, threadgroup size and exception density, one at a time",
+        "arguments": [
+          "--only",
+          "gemv_probe"
+        ]
+      }
+    ],
+    "order": "one run of every configuration a round; odd rounds go through them forwards, even rounds backwards",
+    "warm_up": "recorded per GEMV case in each result (warm-up dispatches and GPU milliseconds)"
+  },
+  "device": {
+    "cpu_brand": "Apple M5 Pro",
+    "gpu_name": "Apple M5 Pro",
+    "ram_bytes": 51539607552.0,
+    "logical_cpus": 15.0
+  },
+  "dispatcher": {
+    "command": "make -C stbl/metal/compute bench CKPT=<checkpoint> RUN=<n>",
+    "note": "the dispatcher's kernels on real expert weights; a separate measurement from Phase 0",
+    "runs": [
+      {
+        "run": 1,
+        "file": "raw/dispatcher-run1.json",
+        "log": "logs/dispatcher-run1.log",
+        "started_utc": "2026-12-19T02:45:04Z",
+        "load_average_before": [
+          2.66,
+          2.41,
+          2.29
+        ],
+        "exit_code": 0,
+        "duration_s": 6.1,
+        "status": "ok",
+        "sha256": "f5d343bdf69914d559f05f37892e9391a68d6c39b73d597af4f801f12deec972"
+      },
+      {
+        "run": 2,
+        "file": "raw/dispatcher-run2.json",
+        "log": "logs/dispatcher-run2.log",
+        "started_utc": "2026-12-19T02:45:25Z",
+        "load_average_before": [
+          2.34,
+          2.35,
+          2.27
+        ],
+        "exit_code": 0,
+        "duration_s": 5.8,
+        "status": "ok",
+        "sha256": "461454991d86b9bf851f6200384731f9a9cbadba868cf691dda1e9a438d15d80"
+      },
+      {
+        "run": 3,
+        "file": "raw/dispatcher-run3.json",
+        "log": "logs/dispatcher-run3.log",
+        "started_utc": "2026-12-19T02:45:46Z",
+        "load_average_before": [
+          1.96,
+          2.26,
+          2.24
+        ],
+        "exit_code": 0,
+        "duration_s": 5.8,
+        "status": "ok",
+        "sha256": "68404e81c4464f475da7a2c778faa443532bc7c888248a1dd89457f8920e522c"
+      }
+    ]
+  },
+  "warnings": [],
+  "status": "complete",
+  "problems": [],
+  "finished_utc": "2026-12-19T02:45:52Z",
+  "runs": [
+    {
+      "sequence": 1,
+      "round": 1,
+      "configuration": "baseline",
+      "file": "raw/baseline-run1.json",
+      "log": "logs/baseline-run1.log",
+      "started_utc": "2026-12-19T02:35:25Z",
+      "load_average_before": [
+        1.93,
+        2.22,
+        2.27
+      ],
+      "exit_code": 0,
+      "duration_s": 48.5,
+      "status": "ok",
+      "sha256": "7aef6707a4dd68438e1b9b83989907a897a79a0cdd09087abd4b98ad808c20e8",
+      "thermal_state_start": "nominal",
+      "thermal_state_end": "nominal"
+    },
+    {
+      "sequence": 2,
+      "round": 1,
+      "configuration": "gemv",
+      "file": "raw/gemv-run1.json",
+      "log": "logs/gemv-run1.log",
+      "started_utc": "2026-12-19T02:36:28Z",
+      "load_average_before": [
+        2.68,
+        2.37,
+        2.32
+      ],
+      "exit_code": 0,
+      "duration_s": 4.3,
+      "status": "ok",
+      "sha256": "4dbbc49be357273edd65449859c52d3895220c60d73a8d2cbeb0c04180c1e89c",
+      "thermal_state_start": "nominal",
+      "thermal_state_end": "nominal"
+    },
+    {
+      "sequence": 3,
+      "round": 1,
+      "configuration": "gemv-f11-first",
+      "file": "raw/gemv-f11-first-run1.json",
+      "log": "logs/gemv-f11-first-run1.log",
+      "started_utc": "2026-12-19T02:36:47Z",
+      "load_average_before": [
+        2.59,
+        2.37,
+        2.32
+      ],
+      "exit_code": 0,
+      "duration_s": 4.3,
+      "status": "ok",
+      "sha256": "15419c40d8efdb536feb08df92e6cddf9b737c29be0fbe79f86eb006630da2a7",
+      "thermal_state_start": "nominal",
+      "thermal_state_end": "nominal"
+    },
+    {
+      "sequence": 4,
+      "round": 1,
+      "configuration": "gemv-warm",
+      "file": "raw/gemv-warm-run1.json",
+      "log": "logs/gemv-warm-run1.log",
+      "started_utc": "2026-12-19T02:37:07Z",
+      "load_average_before": [
+        2.21,
+        2.3,
+        2.29
+      ],
+      "exit_code": 0,
+      "duration_s": 6.3,
+      "status": "ok",
+      "sha256": "38a9e58ade46d50831292aa5b5cb87e427a7b2eb34e41ee6ad156c7cd0737a34",
+      "thermal_state_start": "nominal",
+      "thermal_state_end": "nominal"
+    },
+    {
+      "sequence": 5,
+      "round": 1,
+      "configuration": "gemv-safe",
+      "file": "raw/gemv-safe-run1.json",
+      "log": "logs/gemv-safe-run1.log",
+      "started_utc": "2026-12-19T02:37:28Z",
+      "load_average_before": [
+        1.86,
+        2.21,
+        2.26
+      ],
+      "exit_code": 0,
+      "duration_s": 4.2,
+      "status": "ok",
+      "sha256": "3898d1c6af41d3eecb8658a7e45a7fa67e96f0e921a610e4184949842a8cd1a5",
+      "thermal_state_start": "nominal",
+      "thermal_state_end": "nominal"
+    },
+    {
+      "sequence": 6,
+      "round": 1,
+      "configuration": "probe",
+      "file": "raw/probe-run1.json",
+      "log": "logs/probe-run1.log",
+      "started_utc": "2026-12-19T02:37:47Z",
+      "load_average_before": [
+        1.46,
+        2.1,
+        2.22
+      ],
+      "exit_code": 0,
+      "duration_s": 35.6,
+      "status": "ok",
+      "sha256": "3a10de29babcb497faedbefd5e2af7de1756ca6090923e25d6b7be5b7354799b",
+      "thermal_state_start": "nominal",
+      "thermal_state_end": "nominal"
+    },
+    {
+      "sequence": 7,
+      "round": 2,
+      "configuration": "probe",
+      "file": "raw/probe-run2.json",
+      "log": "logs/probe-run2.log",
+      "started_utc": "2026-12-19T02:38:38Z",
+      "load_average_before": [
+        1.45,
+        1.99,
+        2.17
+      ],
+      "exit_code": 0,
+      "duration_s": 35.6,
+      "status": "ok",
+      "sha256": "2fde711e3b66ce6bf1d8cc2dafe5285c8abc3fc97be7430d4f21f2872bf68388",
+      "thermal_state_start": "nominal",
+      "thermal_state_end": "nominal"
+    },
+    {
+      "sequence": 8,
+      "round": 2,
+      "configuration": "gemv-safe",
+      "file": "raw/gemv-safe-run2.json",
+      "log": "logs/gemv-safe-run2.log",
+      "started_utc": "2026-12-19T02:39:28Z",
+      "load_average_before": [
+        1.52,
+        1.93,
+        2.14
+      ],
+      "exit_code": 0,
+      "duration_s": 4.2,
+      "status": "ok",
+      "sha256": "176f7e7eb0e285dbed5650cbf1093061dd9699f91f6921591b56792800a15241",
+      "thermal_state_start": "nominal",
+      "thermal_state_end": "nominal"
+    },
+    {
+      "sequence": 9,
+      "round": 2,
+      "configuration": "gemv-warm",
+      "file": "raw/gemv-warm-run2.json",
+      "log": "logs/gemv-warm-run2.log",
+      "started_utc": "2026-12-19T02:39:48Z",
+      "load_average_before": [
+        1.35,
+        1.86,
+        2.11
+      ],
+      "exit_code": 0,
+      "duration_s": 6.3,
+      "status": "ok",
+      "sha256": "ebeae72eb816e6600da5165e86d0993b02ee52d7a86e7e002b280384f16f9b1a",
+      "thermal_state_start": "nominal",
+      "thermal_state_end": "nominal"
+    },
+    {
+      "sequence": 10,
+      "round": 2,
+      "configuration": "gemv-f11-first",
+      "file": "raw/gemv-f11-first-run2.json",
+      "log": "logs/gemv-f11-first-run2.log",
+      "started_utc": "2026-12-19T02:40:09Z",
+      "load_average_before": [
+        1.58,
+        1.89,
+        2.11
+      ],
+      "exit_code": 0,
+      "duration_s": 4.3,
+      "status": "ok",
+      "sha256": "e49ab935cd5ca5dbe9737bf33392c57f91e5dd39e27063b8f900fc5e09cd95bb",
+      "thermal_state_start": "nominal",
+      "thermal_state_end": "nominal"
+    },
+    {
+      "sequence": 11,
+      "round": 2,
+      "configuration": "gemv",
+      "file": "raw/gemv-run2.json",
+      "log": "logs/gemv-run2.log",
+      "started_utc": "2026-12-19T02:40:28Z",
+      "load_average_before": [
+        1.54,
+        1.86,
+        2.1
+      ],
+      "exit_code": 0,
+      "duration_s": 4.2,
+      "status": "ok",
+      "sha256": "7d4d7ee89da23aef5a525ea05d1c1668e913241b981ab112f754b0cbb5d14ce6",
+      "thermal_state_start": "nominal",
+      "thermal_state_end": "nominal"
+    },
+    {
+      "sequence": 12,
+      "round": 2,
+      "configuration": "baseline",
+      "file": "raw/baseline-run2.json",
+      "log": "logs/baseline-run2.log",
+      "started_utc": "2026-12-19T02:40:48Z",
+      "load_average_before": [
+        2.04,
+        1.96,
+        2.13
+      ],
+      "exit_code": 0,
+      "duration_s": 48.0,
+      "status": "ok",
+      "sha256": "2f780575c0001ef252bad46235e8e51e818aad7d28c8667c5fa53af4d1d22b0a",
+      "thermal_state_start": "nominal",
+      "thermal_state_end": "nominal"
+    },
+    {
+      "sequence": 13,
+      "round": 3,
+      "configuration": "baseline",
+      "file": "raw/baseline-run3.json",
+      "log": "logs/baseline-run3.log",
+      "started_utc": "2026-12-19T02:41:51Z",
+      "load_average_before": [
+        2.81,
+        2.22,
+        2.21
+      ],
+      "exit_code": 0,
+      "duration_s": 48.3,
+      "status": "ok",
+      "sha256": "155c210c3189217fd111297d13423c4a4cb3fd4c9e0d72ec7d2f3295834ec6d0",
+      "thermal_state_start": "nominal",
+      "thermal_state_end": "nominal"
+    },
+    {
+      "sequence": 14,
+      "round": 3,
+      "configuration": "gemv",
+      "file": "raw/gemv-run3.json",
+      "log": "logs/gemv-run3.log",
+      "started_utc": "2026-12-19T02:42:54Z",
+      "load_average_before": [
+        3.24,
+        2.46,
+        2.3
+      ],
+      "exit_code": 0,
+      "duration_s": 4.3,
+      "status": "ok",
+      "sha256": "7119b23fe7b472c273b72cb0dde124ef5fd7b1ffa41ff9f516c3b6037e49d866",
+      "thermal_state_start": "nominal",
+      "thermal_state_end": "nominal"
+    },
+    {
+      "sequence": 15,
+      "round": 3,
+      "configuration": "gemv-f11-first",
+      "file": "raw/gemv-f11-first-run3.json",
+      "log": "logs/gemv-f11-first-run3.log",
+      "started_utc": "2026-12-19T02:43:13Z",
+      "load_average_before": [
+        2.87,
+        2.43,
+        2.29
+      ],
+      "exit_code": 0,
+      "duration_s": 4.4,
+      "status": "ok",
+      "sha256": "339e1fe54360a6cd6b9b5429eedcedc5f5f1c695a20f620e57d4d572b5738553",
+      "thermal_state_start": "nominal",
+      "thermal_state_end": "nominal"
+    },
+    {
+      "sequence": 16,
+      "round": 3,
+      "configuration": "gemv-warm",
+      "file": "raw/gemv-warm-run3.json",
+      "log": "logs/gemv-warm-run3.log",
+      "started_utc": "2026-12-19T02:43:33Z",
+      "load_average_before": [
+        2.66,
+        2.42,
+        2.29
+      ],
+      "exit_code": 0,
+      "duration_s": 6.3,
+      "status": "ok",
+      "sha256": "fc62a009d72a20bbdc8acfcf8efe11e4e62d5778f7b41f7eaefd45f4ea54861e",
+      "thermal_state_start": "nominal",
+      "thermal_state_end": "nominal"
+    },
+    {
+      "sequence": 17,
+      "round": 3,
+      "configuration": "gemv-safe",
+      "file": "raw/gemv-safe-run3.json",
+      "log": "logs/gemv-safe-run3.log",
+      "started_utc": "2026-12-19T02:43:54Z",
+      "load_average_before": [
+        2.19,
+        2.32,
+        2.26
+      ],
+      "exit_code": 0,
+      "duration_s": 4.3,
+      "status": "ok",
+      "sha256": "b42e7b3bcc7589783be083bd72131347843a32c9f3da358679b0d127db3e776e",
+      "thermal_state_start": "nominal",
+      "thermal_state_end": "nominal"
+    },
+    {
+      "sequence": 18,
+      "round": 3,
+      "configuration": "probe",
+      "file": "raw/probe-run3.json",
+      "log": "logs/probe-run3.log",
+      "started_utc": "2026-12-19T02:44:13Z",
+      "load_average_before": [
+        2.13,
+        2.3,
+        2.25
+      ],
+      "exit_code": 0,
+      "duration_s": 35.7,
+      "status": "ok",
+      "sha256": "dbe1d0fae049e6ff3717d518ffb0236c41246d002d0911559c31b405d28d9583",
+      "thermal_state_start": "nominal",
+      "thermal_state_end": "nominal"
+    }
+  ],
+  "files": {
+    "summary": "summary.json",
+    "report": "summary.md"
+  }
+}

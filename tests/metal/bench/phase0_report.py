@@ -427,11 +427,13 @@ def _read_json(path):
 
 
 def _sha256(path):
-    digest = hashlib.sha256()
+    """The SHA-256 of a result as the benchmark wrote it, with line feeds.
+
+    A git checkout on Windows may hand the file out with CRLF line ends. JSON has no line end
+    inside a value, so reading CRLF as LF gives back the bytes that were hashed.
+    """
     with open(path, "rb") as handle:
-        for block in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
+        return hashlib.sha256(handle.read().replace(b"\r\n", b"\n")).hexdigest()
 
 
 def check_session(directory):
