@@ -30,9 +30,16 @@
 #include <unistd.h>
 #include <vector>
 
+#include <CommonCrypto/CommonDigest.h>
+
 #include "core/f11_format.h"
+#include "phase0_budget.h"
+#include "phase0_run_files.h"
 
 namespace {
+
+using phase0::SplitMix64;
+using phase0::build_shuffled_offsets;
 
 // -----------------------------------------------------------------------------
 // Timing, Statistics, and PRNG Utilities
@@ -43,20 +50,6 @@ using Clock = std::chrono::steady_clock;
 double sec_since(Clock::time_point t0) {
     return std::chrono::duration<double>(Clock::now() - t0).count();
 }
-
-struct SplitMix64 {
-    uint64_t state;
-    explicit SplitMix64(uint64_t seed = 0x9e3779b97f4a7c15ULL) : state(seed) {}
-    uint64_t next() {
-        uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
-        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-        return z ^ (z >> 31);
-    }
-    double uniform01() {
-        return static_cast<double>(next() >> 11) * (1.0 / 9007199254740992.0);
-    }
-};
 
 struct Stats {
     double min_v = 0, p50 = 0, p95 = 0, p99 = 0, max_v = 0, mean = 0;
@@ -182,6 +175,27 @@ std::string json_arr(const std::vector<std::string>& items, int indent = 4) {
     return s;
 }
 
+// Numbers on one line: the samples behind a reported median, in the order they were taken.
+std::string json_nums(const std::vector<double>& vals, int prec = 2) {
+    std::string s = "[";
+    for (size_t i = 0; i < vals.size(); ++i) {
+        if (i > 0) s += ", ";
+        s += json_num(vals[i], prec);
+    }
+    return s + "]";
+}
+
+// What a run was asked to do beyond its suites. The suites read it; main() fills it once.
+struct RunOptions {
+    std::string scratch_dir;  // this run's own directory under --io-dir
+    phase0::ScratchData data_mode = phase0::ScratchData::kFresh;
+    bool external_io_file = false;   // --io-file: the pread workloads read a file the run did not write
+    uint64_t shuffle_seed = 0x5eedULL;
+    uint64_t shuffle_cap_bytes = 0;  // 0: the shuffled pass covers the whole file
+    std::string fault;               // --inject-fault, for the tests of the failure paths
+    phase0::BudgetInput budget;      // the reserves beside the cache; the device fills the rest
+};
+
 // -----------------------------------------------------------------------------
 // System & VM Inspection Helpers
 // -----------------------------------------------------------------------------
@@ -270,7 +284,68 @@ struct MetalCtx {
     id<MTLComputePipelineState> psoF11Decode = nil;
     bool msl4_supported = false;
     bool mtlio_supported = false;
+    // How the kernels were compiled, as read back from the compile options.
+    std::string math_mode_requested;
+    std::string math_mode;
+    std::string math_fp_functions;
+    bool fast_math_enabled = false;
+    std::string kernel_sha256;
 };
+
+std::string sha256_hex(const std::string& bytes) {
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(bytes.data(), static_cast<CC_LONG>(bytes.size()), digest);
+    static const char* kHex = "0123456789abcdef";
+    std::string out;
+    for (unsigned char b : digest) {
+        out += kHex[b >> 4];
+        out += kHex[b & 15];
+    }
+    return out;
+}
+
+// Applies --math-mode and records what the options then hold. "default" changes nothing, so a run
+// without the option compiles as the first baseline did. The dispatcher compiles its kernels with
+// MTLMathModeSafe (docs/metal/numerical-contract.md); "safe" asks for the same here.
+void apply_math_mode(MTLCompileOptions* opts, const std::string& request, MetalCtx& ctx) {
+    ctx.math_mode_requested = request;
+    if (@available(macOS 15.0, *)) {
+        if (request == "safe") {
+            opts.mathMode = MTLMathModeSafe;
+            opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+        } else if (request == "relaxed") {
+            opts.mathMode = MTLMathModeRelaxed;
+        } else if (request == "fast") {
+            opts.mathMode = MTLMathModeFast;
+            opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
+        }
+        switch (opts.mathMode) {
+            case MTLMathModeSafe: ctx.math_mode = "MTLMathModeSafe"; break;
+            case MTLMathModeRelaxed: ctx.math_mode = "MTLMathModeRelaxed"; break;
+            case MTLMathModeFast: ctx.math_mode = "MTLMathModeFast"; break;
+            default: ctx.math_mode = "unknown"; break;
+        }
+        switch (opts.mathFloatingPointFunctions) {
+            case MTLMathFloatingPointFunctionsFast: ctx.math_fp_functions = "MTLMathFloatingPointFunctionsFast"; break;
+            case MTLMathFloatingPointFunctionsPrecise: ctx.math_fp_functions = "MTLMathFloatingPointFunctionsPrecise"; break;
+            default: ctx.math_fp_functions = "unknown"; break;
+        }
+        ctx.fast_math_enabled = (opts.mathMode == MTLMathModeFast);
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        if (request == "relaxed") {
+            fprintf(stderr, "FATAL: --math-mode relaxed needs macOS 15; this system has only fastMathEnabled\n");
+            exit(2);
+        }
+        if (request == "safe") opts.fastMathEnabled = NO;
+        if (request == "fast") opts.fastMathEnabled = YES;
+        ctx.fast_math_enabled = (opts.fastMathEnabled == YES);
+        ctx.math_mode = ctx.fast_math_enabled ? "legacy_fastMathEnabled_YES" : "legacy_fastMathEnabled_NO";
+        ctx.math_fp_functions = "legacy_default";
+#pragma clang diagnostic pop
+    }
+}
 
 id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, NSString* name) {
     id<MTLFunction> fn = [lib newFunctionWithName:name];
@@ -288,7 +363,7 @@ id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, NSSt
     return pso;
 }
 
-MetalCtx init_metal(const std::string& kernels_path) {
+MetalCtx init_metal(const std::string& kernels_path, const std::string& math_mode) {
     MetalCtx ctx;
     ctx.device = MTLCreateSystemDefaultDevice();
     if (!ctx.device) {
@@ -305,9 +380,11 @@ MetalCtx init_metal(const std::string& kernels_path) {
     std::ostringstream ss;
     ss << ifs.rdbuf();
     NSString* src = [NSString stringWithUTF8String:ss.str().c_str()];
+    ctx.kernel_sha256 = sha256_hex(ss.str());
 
     MTLCompileOptions* opts32 = [MTLCompileOptions new];
     opts32.languageVersion = MTLLanguageVersion3_2;
+    apply_math_mode(opts32, math_mode, ctx);
     NSError* err = nil;
     ctx.library = [ctx.device newLibraryWithSource:src options:opts32 error:&err];
     if (!ctx.library) {
@@ -345,13 +422,13 @@ MetalCtx init_metal(const std::string& kernels_path) {
     return ctx;
 }
 
+// Removes a scratch file of this run as soon as its suite is done with it, to give the space back.
+// A run that ends before that, by exit() or a signal, removes it through the registry of
+// phase0_run_files.h. Neither touches a file the run did not create.
 struct TempFileGuard {
     std::string path;
-    bool keep = false;
     ~TempFileGuard() {
-        if (!keep && !path.empty()) {
-            unlink(path.c_str());
-        }
+        if (!path.empty()) phase0::owned_remove(path);
     }
 };
 
@@ -425,9 +502,10 @@ struct BenchSummary {
     double dense_bf16_gbps = 0;
     double dense_f11_equiv_gbps = 0;
     double avg_f11_expert_bytes = 4440000.0;  // measured dense+RecK+esc
+    bool gate_pass = false;
 
     // SSD
-    double ssd_write_gbps = 0;
+    double ssd_write_gbps = NAN;  // stays unset when the run wrote no pread file (--io-file)
     double ssd_seq_peak_gbps = 0;
     double calib_d_gbps = 0;
     double calib_t0_ms = 0;
@@ -922,8 +1000,37 @@ EncodedPool build_pool(id<MTLDevice> dev, int n_mats, int rows, int k, double ou
     return pool;
 }
 
-void run_correctness_gate(const MetalCtx& ctx) {
+// The gate's limits: no decoded bit may differ, the BF16 and F11 GEMV outputs may differ by
+// kGateMaxUlp at most, and the F11 output must be within kGateMaxRelFp64 of an FP64 reference.
+constexpr uint32_t kGateMaxUlp = 1;
+constexpr double kGateMaxRelFp64 = 1e-3;
+
+struct GateCase {
+    std::string name;
+    int rows = 0;
+    int k = 0;
+    size_t elements = 0;
+    double exc_pct = 0;
+    int fallback_groups = 0;
+    int total_groups = 0;
+    size_t bit_mismatches = 0;
+    bool compares_gemv = false;  // the all-patterns case only decodes
+    uint32_t max_ulp = 0;
+    double max_abs_diff = 0;
+    double max_rel_fp64 = 0;
+    bool pass = false;
+};
+
+struct GateResult {
+    bool pass = true;
+    std::vector<GateCase> cases;
+};
+
+// A case that misses a limit is recorded and fails the gate; the other cases still run, so the
+// report holds all of them. Only a broken setup (an encode that fails) ends the run here.
+GateResult run_correctness_gate(const MetalCtx& ctx, const RunOptions& opt) {
     printf("=== Suite 3A: Lossless F11 Metal Correctness Gate ===\n");
+    GateResult gate;
 
     // 1. All 65,536 BF16 bit patterns in [256, 512]
     {
@@ -964,11 +1071,22 @@ void run_correctness_gate(const MetalCtx& ctx) {
         for (size_t i = 0; i < n; ++i) {
             if (got[i] != orig[i]) ++mismatches;
         }
-        if (mismatches != 0) {
-            fprintf(stderr, "FATAL: All-65536 BF16 Metal decode FAILED (%zu mismatches)\n", mismatches);
-            exit(1);
+        if (opt.fault == "gate") ++mismatches;  // --inject-fault gate: the report of a failed gate
+        GateCase gc;
+        gc.name = "65536 BF16 bit patterns 256x512";
+        gc.rows = rows;
+        gc.k = k;
+        gc.elements = n;
+        gc.exc_pct = 100.0 * static_cast<double>(esc.size()) / static_cast<double>(n);
+        gc.bit_mismatches = mismatches;
+        gc.pass = (mismatches == 0);
+        gate.pass = gate.pass && gc.pass;
+        gate.cases.push_back(gc);
+        if (gc.pass) {
+            printf("PASS [65536 BF16 bit patterns 256x512] : 0 / %zu bit mismatches\n", n);
+        } else {
+            fprintf(stderr, "FAIL [65536 BF16 bit patterns 256x512] : %zu / %zu bit mismatches\n", mismatches, n);
         }
-        printf("PASS [65536 BF16 bit patterns 256x512] : 0 / %zu bit mismatches\n", n);
     }
 
     // 2. Qwen4 shapes: [1024, 2048] (1.5% exc), [1024, 2048] (16% exc -> tests global fallback), [2048, 512] (1.5% exc)
@@ -1094,15 +1212,63 @@ void run_correctness_gate(const MetalCtx& ctx) {
             const double rel = std::abs(static_cast<double>(y_f11[r]) - cpu_ref) / denom;
             max_rel_cpu = std::max(max_rel_cpu, rel);
         }
-        if (bit_mismatches != 0 || max_ulp > 1 || max_rel_cpu > 1e-3) {
-            fprintf(stderr, "FATAL: Gate failed on %s (bit_mis=%zu, max_ulp=%u, max_rel_cpu=%e)\n",
-                    ts.name, bit_mismatches, max_ulp, max_rel_cpu);
-            exit(1);
+        GateCase gc;
+        gc.name = ts.name;
+        gc.rows = ts.rows;
+        gc.k = ts.k;
+        gc.elements = n;
+        gc.exc_pct = exc_pct;
+        gc.fallback_groups = fallback_groups;
+        gc.total_groups = total_groups;
+        gc.bit_mismatches = bit_mismatches;
+        gc.compares_gemv = true;
+        gc.max_ulp = max_ulp;
+        gc.max_abs_diff = max_abs_diff;
+        gc.max_rel_fp64 = max_rel_cpu;
+        gc.pass = (bit_mismatches == 0 && max_ulp <= kGateMaxUlp && max_rel_cpu <= kGateMaxRelFp64);
+        gate.pass = gate.pass && gc.pass;
+        gate.cases.push_back(gc);
+        if (gc.pass) {
+            printf("PASS [%s] : exc=%.2f%% (%d/%d fallback) | 0/%zu dec | max_ulp=%u (abs=%g) | vs FP64=%.2e\n",
+                   ts.name, exc_pct, fallback_groups, total_groups, n, max_ulp, max_abs_diff, max_rel_cpu);
+        } else {
+            fprintf(stderr, "FAIL [%s] : exc=%.2f%% | %zu/%zu dec | max_ulp=%u (limit %u) | vs FP64=%.2e (limit %.0e)\n",
+                    ts.name, exc_pct, bit_mismatches, n, max_ulp, kGateMaxUlp, max_rel_cpu, kGateMaxRelFp64);
         }
-        printf("PASS [%s] : exc=%.2f%% (%d/%d fallback) | 0/%zu dec | max_ulp=%u (abs=%g) | vs FP64=%.2e\n",
-               ts.name, exc_pct, fallback_groups, total_groups, n, max_ulp, max_abs_diff, max_rel_cpu);
     }
     printf("\n");
+    return gate;
+}
+
+std::string gate_json(const GateResult& gate) {
+    std::vector<std::string> cases;
+    for (const GateCase& gc : gate.cases) {
+        std::vector<JsonKV> kv = {
+            {"name", json_escape(gc.name)},
+            {"rows", std::to_string(gc.rows)},
+            {"k", std::to_string(gc.k)},
+            {"elements", std::to_string(gc.elements)},
+            {"exc_pct", json_num(gc.exc_pct, 2)},
+            {"bit_mismatches", std::to_string(gc.bit_mismatches)},
+        };
+        if (gc.compares_gemv) {
+            kv.push_back({"fallback_groups", std::to_string(gc.fallback_groups)});
+            kv.push_back({"simd_groups", std::to_string(gc.total_groups)});
+            kv.push_back({"max_ulp_bf16_vs_f11", std::to_string(gc.max_ulp)});
+            kv.push_back({"max_abs_diff_bf16_vs_f11", json_num(gc.max_abs_diff, 9)});
+            kv.push_back({"max_rel_vs_fp64", json_num(gc.max_rel_fp64, 9)});
+        }
+        kv.push_back({"pass", gc.pass ? "true" : "false"});
+        cases.push_back(json_obj(kv, 10));
+    }
+    return json_obj({
+        {"tolerances", json_obj({
+            {"bit_mismatches", "0"},
+            {"max_ulp_bf16_vs_f11", std::to_string(kGateMaxUlp)},
+            {"max_rel_vs_fp64", json_num(kGateMaxRelFp64, 9)},
+        }, 8)},
+        {"cases", json_arr(cases, 8)},
+    }, 6);
 }
 
 struct GemvBenchResult {
@@ -1119,6 +1285,10 @@ struct GemvBenchResult {
     double f11_equiv_gbps = 0;
     double speedup = 0;
     double f11_exc_pct = 0;
+    // Every timed run behind the two medians, in microseconds per dispatch. Empty for BF16 when
+    // the case reuses another case's BF16 figures.
+    std::vector<double> bf16_run_us;
+    std::vector<double> f11_run_us;
 };
 
 GemvBenchResult bench_gemv_case(const MetalCtx& ctx, const char* label, int n_pool, int batch, int rows, int k,
@@ -1199,6 +1369,7 @@ GemvBenchResult bench_gemv_case(const MetalCtx& ctx, const char* label, int n_po
         const double p50 = compute_stats(pipe_times).p50;
         res.bf16_us = p50 * 1e6;
         res.bf16_gbps = (bf16_bytes_per_launch / 1e9) / p50;
+        for (double t : pipe_times) res.bf16_run_us.push_back(t * 1e6);
 
         // Secondary single-dispatch CB timing
         std::vector<double> single_times;
@@ -1274,6 +1445,7 @@ GemvBenchResult bench_gemv_case(const MetalCtx& ctx, const char* label, int n_po
         const double p50 = compute_stats(pipe_times).p50;
         res.f11_us = p50 * 1e6;
         res.f11_dram_gbps = (f11_bytes_per_launch / 1e9) / p50;
+        for (double t : pipe_times) res.f11_run_us.push_back(t * 1e6);
         res.f11_equiv_gbps = (bf16_bytes_per_launch / 1e9) / p50;
         res.speedup = (res.bf16_us > 0) ? (res.bf16_us / res.f11_us) : 0.0;
 
@@ -1308,8 +1480,17 @@ GemvBenchResult bench_gemv_case(const MetalCtx& ctx, const char* label, int n_po
     return res;
 }
 
-std::string run_suite_gemv(const MetalCtx& ctx, BenchSummary& sum) {
-    run_correctness_gate(ctx);
+std::string run_suite_gemv(const MetalCtx& ctx, const RunOptions& opt, BenchSummary& sum) {
+    const GateResult gate = run_correctness_gate(ctx, opt);
+    sum.gate_pass = gate.pass;
+    if (!gate.pass) {
+        // Timings of kernels that compute something else would mean nothing.
+        fprintf(stderr, "Correctness gate FAILED: the GEMV benchmarks are skipped\n\n");
+        return json_obj({
+            {"correctness_gate", json_escape("FAIL")},
+            {"correctness", gate_json(gate)},
+        }, 4);
+    }
     printf("=== Suite 3B: Cold-DRAM Qwen4-35B-A3B BF16 vs Lossless F11 GEMV (Pipelined Steady-State) ===\n");
 
     std::vector<GemvBenchResult> results;
@@ -1363,10 +1544,13 @@ std::string run_suite_gemv(const MetalCtx& ctx, BenchSummary& sum) {
             {"f11_bf16_equiv_gbps", json_num(r.f11_equiv_gbps, 2)},
             {"speedup_vs_bf16", json_num(r.speedup, 3)},
             {"f11_exc_pct", json_num(r.f11_exc_pct, 2)},
+            {"bf16_run_us", json_nums(r.bf16_run_us, 2)},
+            {"f11_run_us", json_nums(r.f11_run_us, 2)},
         }, 8));
     }
     return json_obj({
         {"correctness_gate", json_escape("PASS")},
+        {"correctness", gate_json(gate)},
         {"measured_f11_expert_bytes", json_num(sum.avg_f11_expert_bytes, 0)},
         {"benchmarks", json_arr(arr, 6)},
     }, 4);
@@ -1376,38 +1560,55 @@ std::string run_suite_gemv(const MetalCtx& ctx, BenchSummary& sum) {
 // Suite 4: Cold NVMe SSD Streaming (pread F_NOCACHE vs MTLIOCommandQueue)
 // -----------------------------------------------------------------------------
 
-void allocate_cold_prng_file(const std::string& path, int file_gb, uint64_t seed, double* out_write_gbps = nullptr) {
+// Writes a scratch file of this run. The file is new (the run's directory is its own), is
+// registered for removal before it exists, and holds fresh PRNG data in every chunk unless the run
+// asked for the first baseline's repeated chunk. The reported speed covers write() and fsync()
+// only, not the time to generate the data.
+void allocate_cold_prng_file(const std::string& path, int file_gb, uint64_t seed, const RunOptions& opt,
+                             double* out_write_gbps = nullptr) {
     const uint64_t file_bytes = static_cast<uint64_t>(file_gb) << 30;
-    const uint64_t kChunkWrite = 16ULL << 20;
-    int wfd = open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
+    std::string err;
+    const int wfd = phase0::owned_create(path, 0600, err);
     if (wfd < 0) {
-        perror("FATAL: open scratch io file for write");
+        fprintf(stderr, "FATAL: scratch file: %s\n", err.c_str());
         exit(1);
     }
     fcntl(wfd, F_NOCACHE, 1);
-    std::vector<uint64_t> wbuf(kChunkWrite / sizeof(uint64_t));
-    SplitMix64 rng(seed);
-    for (size_t i = 0; i < wbuf.size(); ++i) wbuf[i] = rng.next();
-
+    double write_s = 0.0;
     auto t0 = Clock::now();
-    uint64_t written = 0;
-    while (written < file_bytes) {
-        const ssize_t n = write(wfd, wbuf.data(), kChunkWrite);
-        if (n != static_cast<ssize_t>(kChunkWrite)) {
-            perror("FATAL: write scratch io file");
-            exit(1);
-        }
-        written += n;
-        wbuf[0] ^= written;
+    if (!phase0::write_scratch_data(wfd, file_bytes, seed, opt.data_mode, write_s, err)) {
+        fprintf(stderr, "FATAL: scratch file %s: %s\n", path.c_str(), err.c_str());
+        exit(1);
     }
-    fsync(wfd);
-    const double dt = sec_since(t0);
+    const double total_s = sec_since(t0);
     close(wfd);
-    const double gbps = (file_bytes / 1e9) / dt;
+    const double gbps = (file_bytes / 1e9) / write_s;
     if (out_write_gbps) *out_write_gbps = gbps;
-    printf("Allocated %d GiB F_NOCACHE PRNG file + fsync in %.2f s (%.2f GB/s)\n", file_gb, dt, gbps);
+    printf("Allocated %d GiB F_NOCACHE PRNG file (%s data) + fsync: %.2f s writing (%.2f GB/s), %.2f s in all\n",
+           file_gb, opt.data_mode == phase0::ScratchData::kFresh ? "fresh" : "repeated", write_s, gbps, total_s);
+    if (opt.fault == "after-scratch") {
+        // --inject-fault after-scratch: a fatal error with a scratch file on disk.
+        fprintf(stderr, "FATAL: injected fault after the scratch file was written\n");
+        exit(1);
+    }
     // Allow NVMe SLC write cache to settle before cold read measurements.
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
+}
+
+// The file-cache counters around a read pass. A pass that fills the cache shows up as growth of
+// external pages; a pass served from it runs faster than the drive.
+std::string vm_delta_json(const VmSnapshot& before, const VmSnapshot& after, int indent) {
+    const auto mib = [](uint64_t a, uint64_t b) {
+        return (static_cast<double>(b) - static_cast<double>(a)) / (1024.0 * 1024.0);
+    };
+    return json_obj({
+        {"external_before_mib", json_num(before.external_bytes / (1024.0 * 1024.0), 1)},
+        {"external_delta_mib", json_num(mib(before.external_bytes, after.external_bytes), 1)},
+        {"inactive_delta_mib", json_num(mib(before.inactive_bytes, after.inactive_bytes), 1)},
+        {"speculative_delta_mib", json_num(mib(before.speculative_bytes, after.speculative_bytes), 1)},
+        {"free_delta_mib", json_num(mib(before.free_bytes, after.free_bytes), 1)},
+        {"footprint_delta_mib", json_num(mib(before.phys_footprint_bytes, after.phys_footprint_bytes), 1)},
+    }, indent);
 }
 
 bool pread_full(int fd, void* buf, size_t len, off_t off) {
@@ -1426,25 +1627,10 @@ bool pread_full(int fd, void* buf, size_t len, off_t off) {
     return true;
 }
 
-std::vector<uint64_t> build_shuffled_offsets(uint64_t slice_start, uint64_t slice_len, uint64_t blk_bytes,
-                                             uint64_t align, uint64_t seed) {
-    const uint64_t blk_aligned = ((blk_bytes + align - 1ULL) / align) * align;
-    const size_t cnt = static_cast<size_t>(slice_len / blk_aligned);
-    std::vector<uint64_t> offs(cnt);
-    for (size_t i = 0; i < cnt; ++i) offs[i] = slice_start + static_cast<uint64_t>(i) * blk_aligned;
-    SplitMix64 rng(seed);
-    for (size_t i = cnt; i > 1; --i) {
-        const size_t j = static_cast<size_t>(rng.next() % i);
-        std::swap(offs[i - 1], offs[j]);
-    }
-    return offs;
-}
-
-std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, const std::string& io_dir,
-                          int file_gb, BenchSummary& sum) {
+// `pread_file` holds `file_bytes` and exists: main() wrote it, or the user named it with --io-file.
+std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, uint64_t file_bytes, int file_gb,
+                          const RunOptions& opt, BenchSummary& sum) {
     printf("=== Suite 4: Cold NVMe SSD Streaming (Isolated pread F_NOCACHE vs MTLIOCommandQueue) ===\n");
-    const uint64_t file_bytes = static_cast<uint64_t>(file_gb) << 30;
-    allocate_cold_prng_file(pread_file, file_gb, 0xf00dbabe12345678ULL, &sum.ssd_write_gbps);
 
     int rfd = open(pread_file.c_str(), O_RDONLY);
     if (rfd < 0) {
@@ -1497,14 +1683,9 @@ std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, co
     }
 
     // Helper for pread random block throughput (exact multiple of nthreads eliminates tail wave distortion)
-    auto run_pread_rand = [&](uint64_t blk_bytes, int nthreads, uint64_t total_target, uint64_t seed) -> double {
-        const uint64_t max_blk_off = (file_bytes - blk_bytes) / 4096ULL;
-        const int raw_n = std::max(1, static_cast<int>(total_target / blk_bytes));
-        const int nreads = ((raw_n + nthreads - 1) / nthreads) * nthreads;
-        std::vector<uint64_t> offs(nreads);
-        SplitMix64 rng(seed);
-        for (int i = 0; i < nreads; ++i) offs[i] = (rng.next() % max_blk_off) * 4096ULL;
-
+    // One timed pass over the given offsets on `nthreads` threads.
+    auto run_pread_offsets = [&](const std::vector<uint64_t>& offs, uint64_t blk_bytes, int nthreads) -> double {
+        const int nreads = static_cast<int>(offs.size());
         std::atomic<int> next{0};
         std::atomic<bool> ok{true};
         auto t0 = Clock::now();
@@ -1531,13 +1712,24 @@ std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, co
         return (static_cast<double>(nreads) * blk_bytes / 1e9) / dt;
     };
 
-    auto run_pread_rand_p50 = [&](uint64_t blk_bytes, int nthreads, uint64_t total_target, uint64_t seed_base) -> double {
-        std::vector<double> vals;
-        vals.reserve(3);
+    // The first baseline's workload: offsets drawn independently, so reads of a pass may overlap.
+    auto random_read_count = [](uint64_t blk_bytes, int nthreads, uint64_t total_target) -> int {
+        const int raw_n = std::max(1, static_cast<int>(total_target / blk_bytes));
+        return ((raw_n + nthreads - 1) / nthreads) * nthreads;
+    };
+    auto run_pread_rand = [&](uint64_t blk_bytes, int nthreads, uint64_t total_target, uint64_t seed) -> double {
+        const int nreads = random_read_count(blk_bytes, nthreads, total_target);
+        return run_pread_offsets(phase0::build_random_offsets(file_bytes, blk_bytes, nreads, seed), blk_bytes, nthreads);
+    };
+
+    // The median of 3 passes; `passes` keeps all three.
+    auto run_pread_rand_p50 = [&](uint64_t blk_bytes, int nthreads, uint64_t total_target, uint64_t seed_base,
+                                  std::vector<double>& passes) -> double {
+        passes.clear();
         for (int pass = 0; pass < 3; ++pass) {
-            vals.push_back(run_pread_rand(blk_bytes, nthreads, total_target, seed_base + static_cast<uint64_t>(pass) * 0x10001ULL));
+            passes.push_back(run_pread_rand(blk_bytes, nthreads, total_target, seed_base + static_cast<uint64_t>(pass) * 0x10001ULL));
         }
-        return compute_stats(vals).p50;
+        return compute_stats(passes).p50;
     };
 
     // 4b. pread(F_NOCACHE, F_RDAHEAD=0) Random Expert Reads (median of 3 passes)
@@ -1547,18 +1739,21 @@ std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, co
     const int qds[] = {1, 2, 4, 8, 16, 32};
 
     std::vector<std::string> qd2_json, qd417_json;
+    double pread_417_qd16_gbps = 0;
     printf("\npread(F_NOCACHE) Random QD Sweep (~1 GiB/pass, p50 of 3 passes):\n");
     for (int i = 0; i < 6; ++i) {
         const int qd = qds[i];
-        const double g2 = run_pread_rand_p50(k2MiB, qd, kOneGiB, 0x1000 + qd);
-        const double g4 = run_pread_rand_p50(k417MiB, qd, kOneGiB, 0x2000 + qd);
+        std::vector<double> p2, p4;
+        const double g2 = run_pread_rand_p50(k2MiB, qd, kOneGiB, 0x1000 + qd, p2);
+        const double g4 = run_pread_rand_p50(k417MiB, qd, kOneGiB, 0x2000 + qd, p4);
+        if (qd == 16) pread_417_qd16_gbps = g4;
         if (g4 > sum.pread_417_best_gbps) {
             sum.pread_417_best_gbps = g4;
             sum.pread_417_best_qd = qd;
         }
         printf("  QD=%2d | 2.00 MiB: %5.2f GB/s | 4.17 MiB (F11 expert): %5.2f GB/s\n", qd, g2, g4);
-        qd2_json.push_back(json_obj({{"qd", std::to_string(qd)}, {"gbps", json_num(g2, 2)}}, 8));
-        qd417_json.push_back(json_obj({{"qd", std::to_string(qd)}, {"gbps", json_num(g4, 2)}}, 8));
+        qd2_json.push_back(json_obj({{"qd", std::to_string(qd)}, {"gbps", json_num(g2, 2)}, {"passes_gbps", json_nums(p2)}}, 8));
+        qd417_json.push_back(json_obj({{"qd", std::to_string(qd)}, {"gbps", json_num(g4, 2)}, {"passes_gbps", json_nums(p4)}}, 8));
     }
 
     // Qwen4 block size sweep at QD=16 (median of 3 passes)
@@ -1573,12 +1768,14 @@ std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, co
     std::vector<std::string> sz_json;
     printf("\npread(F_NOCACHE) Expert Size Sweep @ QD=16 (p50 of 3 passes):\n");
     for (int i = 0; i < 5; ++i) {
-        const double g = run_pread_rand_p50(szs[i].bytes, 16, kOneGiB, 0x3000 + i);
+        std::vector<double> ps;
+        const double g = run_pread_rand_p50(szs[i].bytes, 16, kOneGiB, 0x3000 + i, ps);
         printf("  %-24s : %5.2f GB/s\n", szs[i].name, g);
         sz_json.push_back(json_obj({
             {"name", json_escape(szs[i].name)},
             {"bytes", std::to_string(szs[i].bytes)},
             {"gbps", json_num(g, 2)},
+            {"passes_gbps", json_nums(ps)},
         }, 8));
     }
 
@@ -1593,6 +1790,55 @@ std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, co
     sum.calib_d_gbps = (sorted_cp[3] + sorted_cp[4]) * 0.5;
     printf("\ncalib.cu D protocol (2 MiB, QD=16, top-2 of 5): %.2f GB/s (passes: %.2f %.2f %.2f %.2f %.2f)\n",
            sum.calib_d_gbps, calib_passes[0], calib_passes[1], calib_passes[2], calib_passes[3], calib_passes[4]);
+
+    // 4b'. Shuffled pass without replacement: every expert-sized block of the file once, in a
+    // seeded order, then the same blocks again. No two reads of a pass share a byte, so nothing
+    // the first read left behind can help a later one; the second pass over the same blocks then
+    // shows whether anything is cached. Reported beside the random sweep above, not in its place.
+    std::string shuffled_json;
+    {
+        const int kShufQd = 16;
+        const uint64_t span = (opt.shuffle_cap_bytes > 0) ? std::min(opt.shuffle_cap_bytes, file_bytes) : file_bytes;
+        std::vector<uint64_t> offs = build_shuffled_offsets(0, span, k417MiB, 4096ULL, opt.shuffle_seed);
+        offs.resize((offs.size() / kShufQd) * kShufQd);  // whole waves only, as in the random sweep
+        if (offs.empty()) {
+            fprintf(stderr, "FATAL: the shuffled pass has no block to read (span %llu bytes)\n", span);
+            exit(1);
+        }
+        const VmSnapshot vm0 = sample_vm();
+        const double pass1 = run_pread_offsets(offs, k417MiB, kShufQd);
+        const VmSnapshot vm1 = sample_vm();
+        const double pass2 = run_pread_offsets(offs, k417MiB, kShufQd);
+        const VmSnapshot vm2 = sample_vm();
+
+        // The random pass this one stands beside: how many of its reads overlapped another.
+        const int ref_reads = random_read_count(k417MiB, kShufQd, kOneGiB);
+        const size_t ref_overlaps = phase0::count_overlapping_reads(
+            phase0::build_random_offsets(file_bytes, k417MiB, ref_reads, 0x2000 + kShufQd), k417MiB);
+
+        printf("\npread(F_NOCACHE) Shuffled pass, no block twice (4.17 MiB, QD=%d, %zu blocks = %.2f GiB, seed 0x%llx):\n",
+               kShufQd, offs.size(), offs.size() * double(k417MiB) / double(1ULL << 30), opt.shuffle_seed);
+        printf("  Pass 1: %5.2f GB/s (dExternal %+.1f MiB) | Pass 2, same blocks: %5.2f GB/s (dExternal %+.1f MiB)\n",
+               pass1, (double(vm1.external_bytes) - double(vm0.external_bytes)) / (1024.0 * 1024.0),
+               pass2, (double(vm2.external_bytes) - double(vm1.external_bytes)) / (1024.0 * 1024.0));
+        printf("  Random sweep at the same size and QD: %5.2f GB/s, %zu of %d reads of its first pass overlap another\n",
+               pread_417_qd16_gbps, ref_overlaps, ref_reads);
+
+        shuffled_json = json_obj({
+            {"block_bytes", std::to_string(k417MiB)},
+            {"qd", std::to_string(kShufQd)},
+            {"seed", std::to_string(opt.shuffle_seed)},
+            {"span_bytes", std::to_string(span)},
+            {"blocks", std::to_string(offs.size())},
+            {"pass1_gbps", json_num(pass1, 2)},
+            {"pass2_same_blocks_gbps", json_num(pass2, 2)},
+            {"pass1_vm", vm_delta_json(vm0, vm1, 8)},
+            {"pass2_vm", vm_delta_json(vm1, vm2, 8)},
+            {"random_sweep_qd16_gbps", json_num(pread_417_qd16_gbps, 2)},
+            {"random_sweep_reads", std::to_string(ref_reads)},
+            {"random_sweep_overlapping_reads", std::to_string(ref_overlaps)},
+        }, 6);
+    }
 
     // 4c. Small Random Reads (4 KiB, 16 KiB) & 16x4 KiB N-gram Batch
     auto run_small_rand = [&](uint64_t sz, const char* label) -> Stats {
@@ -1694,11 +1940,11 @@ std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, co
     std::string mtlio_json = "{}";
     if (ctx.mtlio_supported) {
         printf("\n--- MTLIOCommandQueue (Dedicated Cold File, Disjoint Fisher-Yates Slices) ---\n");
-        const int mtlio_gb = (file_gb >= 8) ? 20 : std::max(file_gb, 4);
+        const int mtlio_gb = phase0::mtlio_file_gb(file_gb);
         const uint64_t mtlio_bytes = static_cast<uint64_t>(mtlio_gb) << 30;
         TempFileGuard mtlio_guard;
-        mtlio_guard.path = io_dir + "/stbl_phase0_mtlio.bin";
-        allocate_cold_prng_file(mtlio_guard.path, mtlio_gb, 0xcafebabe87654321ULL);
+        mtlio_guard.path = opt.scratch_dir + "/mtlio.bin";
+        allocate_cold_prng_file(mtlio_guard.path, mtlio_gb, 0xcafebabe87654321ULL, opt);
 
         MTLIOCommandQueueDescriptor* ioDesc = [MTLIOCommandQueueDescriptor new];
         ioDesc.type = MTLIOCommandQueueTypeConcurrent;
@@ -1723,12 +1969,11 @@ std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, co
                 return s;
             };
 
-            auto run_mtlio_slice = [&](uint64_t blk_bytes, int qd, bool batched_cb, bool use_private,
-                                       uint64_t slice_start, uint64_t slice_len, uint64_t seed) -> double {
+            auto run_mtlio_offsets = [&](const std::vector<uint64_t>& offs, uint64_t blk_bytes, int qd,
+                                         bool batched_cb, bool use_private) -> double {
                 const uint64_t slot_stride = (blk_bytes + 4095ULL) & ~4095ULL;
-                MTLResourceOptions opt = use_private ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared;
-                id<MTLBuffer> ringBuf = [ctx.device newBufferWithLength:slot_stride * qd options:opt];
-                std::vector<uint64_t> offs = build_shuffled_offsets(slice_start, slice_len, blk_bytes, 4096ULL, seed);
+                MTLResourceOptions res_opt = use_private ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared;
+                id<MTLBuffer> ringBuf = [ctx.device newBufferWithLength:slot_stride * qd options:res_opt];
                 const int nreads = static_cast<int>(offs.size());
 
                 IoSlotState slot_state(qd);
@@ -1789,9 +2034,15 @@ std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, co
                 }
                 return (static_cast<double>(nreads) * blk_bytes / 1e9) / dt;
             };
+            auto run_mtlio_slice = [&](uint64_t blk_bytes, int qd, bool batched_cb, bool use_private,
+                                       uint64_t slice_start, uint64_t slice_len, uint64_t seed) -> double {
+                return run_mtlio_offsets(build_shuffled_offsets(slice_start, slice_len, blk_bytes, 4096ULL, seed),
+                                         blk_bytes, qd, batched_cb, use_private);
+            };
 
             // UBC Cache Pollution Test FIRST on [0 .. 1 GiB)
             double ubc_p1_gbps = 0, ubc_p2_gbps = 0, ubc_delta_ext_mb = 0, ubc_delta_fp_mb = 0;
+            std::string ubc_pass1_vm = "{}", ubc_pass2_vm = "{}";
             {
                 const uint64_t ubc_slice = take_slice(kOneGiB);
                 const uint64_t k4M = 4ULL << 20;
@@ -1832,6 +2083,9 @@ std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, co
                 ubc_p1_gbps = run_ubc_pass(offs);
                 VmSnapshot vm1 = sample_vm();
                 ubc_p2_gbps = run_ubc_pass(offs);
+                VmSnapshot vm2 = sample_vm();
+                ubc_pass1_vm = vm_delta_json(vm0, vm1, 10);
+                ubc_pass2_vm = vm_delta_json(vm1, vm2, 10);
                 ubc_delta_ext_mb = (static_cast<double>(vm1.external_bytes) - static_cast<double>(vm0.external_bytes)) / (1024.0 * 1024.0);
                 ubc_delta_fp_mb = (static_cast<double>(vm1.phys_footprint_bytes) - static_cast<double>(vm0.phys_footprint_bytes)) / (1024.0 * 1024.0);
                 sum.mtlio_populates_ubc = (ubc_p2_gbps > ubc_p1_gbps * 1.35) || (ubc_delta_ext_mb > 400.0);
@@ -1873,6 +2127,35 @@ std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, co
             const double m4_priv = run_mtlio_slice(k417MiB, 16, false, true, sl_priv, kOneGiB, 0x8888);
             printf("  QD=16 | 4.17 MiB StorageModePrivate (Cold): %5.2f GB/s\n", m4_priv);
 
+            // The shuffled pass of 4b' through MTLIO, on a cold slice of its own file: the same
+            // blocks twice, with the file-cache counters around each pass. The UBC check above
+            // reads 4 MiB blocks in file order; this is the expert workload.
+            std::string mtlio_shuffled_json;
+            {
+                const uint64_t sl_sh = take_slice(kOneGiB);
+                std::vector<uint64_t> sh_offs = build_shuffled_offsets(sl_sh, kOneGiB, k417MiB, 4096ULL, opt.shuffle_seed);
+                sh_offs.resize((sh_offs.size() / 16) * 16);
+                const VmSnapshot vm0 = sample_vm();
+                const double pass1 = run_mtlio_offsets(sh_offs, k417MiB, 16, false, false);
+                const VmSnapshot vm1 = sample_vm();
+                const double pass2 = run_mtlio_offsets(sh_offs, k417MiB, 16, false, false);
+                const VmSnapshot vm2 = sample_vm();
+                printf("MTLIO Shuffled pass (4.17 MiB, QD=16, %zu blocks): Pass 1 %5.2f GB/s (dExternal %+.1f MiB) | Pass 2, same blocks: %5.2f GB/s (dExternal %+.1f MiB)\n",
+                       sh_offs.size(), pass1, (double(vm1.external_bytes) - double(vm0.external_bytes)) / (1024.0 * 1024.0),
+                       pass2, (double(vm2.external_bytes) - double(vm1.external_bytes)) / (1024.0 * 1024.0));
+                mtlio_shuffled_json = json_obj({
+                    {"block_bytes", std::to_string(k417MiB)},
+                    {"qd", "16"},
+                    {"seed", std::to_string(opt.shuffle_seed)},
+                    {"span_bytes", std::to_string(kOneGiB)},
+                    {"blocks", std::to_string(sh_offs.size())},
+                    {"pass1_gbps", json_num(pass1, 2)},
+                    {"pass2_same_blocks_gbps", json_num(pass2, 2)},
+                    {"pass1_vm", vm_delta_json(vm0, vm1, 10)},
+                    {"pass2_vm", vm_delta_json(vm1, vm2, 10)},
+                }, 8);
+            }
+
             // MTLIO N-gram 16x4KiB batch on disjoint slice
             Stats st_ng_mtlio;
             {
@@ -1908,6 +2191,9 @@ std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, co
                 {"ubc_delta_external_mib", json_num(ubc_delta_ext_mb, 1)},
                 {"ubc_delta_footprint_mib", json_num(ubc_delta_fp_mb, 1)},
                 {"populates_ubc", sum.mtlio_populates_ubc ? "true" : "false"},
+                {"ubc_pass1_vm", ubc_pass1_vm},
+                {"ubc_pass2_vm", ubc_pass2_vm},
+                {"shuffled", mtlio_shuffled_json},
                 {"private_417mib_qd16_gbps", json_num(m4_priv, 2)},
                 {"qd_sweep", json_arr(mqd_json, 8)},
                 {"ngram_16x4k_p50_ms", json_num(st_ng_mtlio.p50, 4)},
@@ -1921,12 +2207,17 @@ std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, co
     printf("\n");
 
     return json_obj({
+        {"pread_file", json_escape(opt.external_io_file ? "external" : "scratch")},
+        {"pread_file_bytes", std::to_string(file_bytes)},
+        {"scratch_data", json_escape(opt.data_mode == phase0::ScratchData::kFresh ? "fresh" : "repeat")},
         {"write_nocache_gbps", json_num(sum.ssd_write_gbps, 2)},
         {"pread_sequential", json_arr(seq_json, 6)},
         {"pread_random_2mib_qd", json_arr(qd2_json, 6)},
         {"pread_random_417mib_qd", json_arr(qd417_json, 6)},
         {"pread_expert_sizes_qd16", json_arr(sz_json, 6)},
         {"calib_d_top2_gbps", json_num(sum.calib_d_gbps, 2)},
+        {"calib_d_passes_gbps", json_nums(calib_passes)},
+        {"pread_shuffled", shuffled_json},
         {"pread_4k_p50_ms", json_num(st4k.p50, 4)},
         {"pread_4k_p95_ms", json_num(st4k.p95, 4)},
         {"pread_4k_p99_ms", json_num(st4k.p99, 4)},
@@ -1943,13 +2234,13 @@ std::string run_suite_ssd(const MetalCtx& ctx, const std::string& pread_file, co
 // Suite 5: Unified Memory & SSD Contention
 // -----------------------------------------------------------------------------
 
-std::string run_suite_contention(const MetalCtx& ctx, const std::string& pread_file, const std::string& io_dir,
-                                 int file_gb, BenchSummary& sum) {
+// `pread_file` holds `file_bytes` and exists, as for run_suite_ssd.
+std::string run_suite_contention(const MetalCtx& ctx, const std::string& pread_file, uint64_t file_bytes,
+                                 int file_gb, const RunOptions& opt, BenchSummary& sum) {
     printf("=== Suite 5: Compute + Cold SSD / CPU Unified Memory Contention ===\n");
     constexpr double kDurSec = 3.0;
-    const uint64_t file_bytes = static_cast<uint64_t>(file_gb) << 30;
     const uint64_t k417MiB = 4374528ULL;
-    const int pread_qd = 16;  // STBL_URING_DEPTH=16 aligned with 15 CPU cores
+    const int pread_qd = 16;  // STBL_URING_DEPTH=16, on every device
     const int mtlio_qd = (sum.mtlio_417_best_qd > 0) ? sum.mtlio_417_best_qd : 16;
 
     // Cold pool of 192 x [1024, 2048] (768 MiB BF16 / 531 MiB F11)
@@ -2029,6 +2320,10 @@ std::string run_suite_contention(const MetalCtx& ctx, const std::string& pread_f
     };
 
     int rfd = open(pread_file.c_str(), O_RDONLY);
+    if (rfd < 0) {
+        perror("FATAL: open pread_file for the contention suite");
+        exit(1);
+    }
     fcntl(rfd, F_NOCACHE, 1);
     fcntl(rfd, F_RDAHEAD, 0);
 
@@ -2151,11 +2446,11 @@ std::string run_suite_contention(const MetalCtx& ctx, const std::string& pread_f
     double ov_b_gpu = 0, ov_b_ssd = 0;
     bool ran_mtlio_ov = false;
     if (ctx.mtlio_supported) {
-        const int mtlio_ov_gb = (file_gb >= 8) ? 20 : std::max(file_gb * 2, 4);
+        const int mtlio_ov_gb = phase0::mtlio_overlap_file_gb(file_gb);
         const uint64_t half_bytes = (static_cast<uint64_t>(mtlio_ov_gb / 2)) << 30;
         TempFileGuard mtlio_ov_guard;
-        mtlio_ov_guard.path = io_dir + "/stbl_phase0_mtlio_ov.bin";
-        allocate_cold_prng_file(mtlio_ov_guard.path, mtlio_ov_gb, 0xfacefeed99887766ULL);
+        mtlio_ov_guard.path = opt.scratch_dir + "/mtlio_ov.bin";
+        allocate_cold_prng_file(mtlio_ov_guard.path, mtlio_ov_gb, 0xfacefeed99887766ULL, opt);
 
         MTLIOCommandQueueDescriptor* ioDesc = [MTLIOCommandQueueDescriptor new];
         ioDesc.type = MTLIOCommandQueueTypeConcurrent;
@@ -2455,7 +2750,7 @@ std::string run_suite_overhead(const MetalCtx& ctx, BenchSummary& sum) {
 // Suite 7: Qwen4-35B-A3B Derived Calib, Memory Budget & Roofline Model
 // -----------------------------------------------------------------------------
 
-std::string run_suite_model(const BenchSummary& sum) {
+std::string run_suite_model(const RunOptions& opt, const BenchSummary& sum) {
     printf("=== Suite 7: Qwen4-35B-A3B BF16/F11 Derived Model & Roofline ===\n");
 
     const double d_calib = sum.calib_d_gbps > 0 ? sum.calib_d_gbps : 6.0;
@@ -2471,7 +2766,7 @@ std::string run_suite_model(const BenchSummary& sum) {
     const double bf16_exp_bytes = 6291456.0;  // 6.00 MiB
 
     // Comparison against calib.h reference (DGX Spark)
-    printf("Calib Comparison (M5 Pro vs calib.h Spark Ref):\n");
+    printf("Calib Comparison (%s vs calib.h Spark Ref):\n", sum.gpu_name.c_str());
     printf("  disk_gbps  : %.2f GB/s (ref 10.72 GB/s)\n", d_calib);
     printf("  t0_ms      : %.4f ms (ref 0.3500 ms)\n", sum.calib_t0_ms);
     printf("  b_dev_gbps : %.1f GB/s BF16 lm_head [248320,2048] | %.1f GB/s F11 BF16-eq (ref 240 GB/s)\n",
@@ -2496,25 +2791,44 @@ std::string run_suite_model(const BenchSummary& sum) {
     printf("  STBL_SPEC_TOPK=%d | STBL_PREFETCH_VERIFY=%d | STBL_PREFETCH=%d | STBL_SPEC_CAP=%d | STBL_EVICT_TAIL=%d | STBL_EVICT_LONG_TAIL=%d\n\n",
            knob_spec_topk, knob_pf_verify, knob_prefetch, knob_spec_cap, knob_evict_tail, knob_evict_long);
 
-    // Memory budget grounded in recommendedMaxWorkingSetSize (37.44 GiB) & maxBufferLength (28.08 GiB)
-    // Resident 5.00 GiB = f11res (2.51 GiB / 2.70 GB) + BF16 lm_head [248320,2048] (0.95 GiB / 1.017 GB)
-    //                    + global exc.bin (0.82 GiB / 0.88 GB from model.json 46.8 - 45.92 GB)
-    //                    + routers/norms/MTP/misc (~0.72 GiB); embed_tokens row-streamed from SSD.
-    const double rec_ws_gib = sum.rec_max_ws > 0 ? (sum.rec_max_ws / double(1ULL << 30)) : 37.44;
-    const double max_buf_gib = sum.max_buf_len > 0 ? (sum.max_buf_len / double(1ULL << 30)) : 28.08;
-    const double resident_gib = 5.0;
-    const double kv_state_gib = 2.5;   // KV cache + GDN recurrent state
-    const double scratch_gib = 2.0;    // I/O staging + GPU scratch + N-gram row cache
-    const double cache_budget_gib = std::max(0.0, rec_ws_gib - resident_gib - kv_state_gib - scratch_gib);
-    const int total_experts = kLayers * kExperts;  // 10240 main experts
-    const int fit_slots = static_cast<int>(std::floor((cache_budget_gib * double(1ULL << 30)) / f11_slot_bytes));
-    const double cache_pct = 100.0 * fit_slots / total_experts;
+    // Memory budget from this device's recommendedMaxWorkingSetSize and maxBufferLength.
+    // The default resident reserve of 5.00 GiB = f11res (2.51 GiB / 2.70 GB)
+    //   + BF16 lm_head [248320,2048] (0.95 GiB / 1.017 GB)
+    //   + global exc.bin (0.82 GiB / 0.88 GB from model.json 46.8 - 45.92 GB)
+    //   + routers/norms/MTP/misc (~0.72 GiB); embed_tokens row-streamed from SSD.
+    // The cache is one MTLBuffer and holds an expert once, so the slots that memory would hold
+    // (nominal) are bounded by the largest buffer and by the model's experts (usable).
+    const double kGiB = double(1ULL << 30);
+    phase0::BudgetInput bin = opt.budget;
+    bin.working_set_bytes = sum.rec_max_ws;
+    bin.max_buffer_bytes = sum.max_buf_len;
+    bin.slot_bytes = static_cast<uint64_t>(f11_slot_bytes);
+    bin.total_experts = static_cast<uint64_t>(kLayers) * kExperts;  // 10240 main experts
+    // What ExpertCache::create refuses to go below: top_k x pinned_routes (2) + prefetch_round (0).
+    bin.min_slots = static_cast<uint64_t>(kTopk) * 2;
+    const phase0::Budget budget = phase0::compute_budget(bin);
+    if (!budget.ok) {
+        fprintf(stderr, "FATAL: %s\n", budget.error.c_str());
+        fprintf(stderr, "       Lower --budget-resident-gib, --budget-kv-state-gib, --budget-staging-gib or "
+                        "--budget-headroom-gib, or run on a device with more memory.\n");
+        exit(1);
+    }
+    const double rec_ws_gib = sum.rec_max_ws / kGiB;
+    const double max_buf_gib = sum.max_buf_len / kGiB;
+    const double cache_budget_gib = budget.memory_bytes / kGiB;
+    const int total_experts = static_cast<int>(bin.total_experts);
 
-    printf("Grounded 48 GiB Budget (recMaxWorkingSet=%.2f GiB, maxBuffer=%.2f GiB):\n", rec_ws_gib, max_buf_gib);
-    printf("  Resident 5.0 GiB (f11res 2.51 + lm_head 0.95 + exc.bin 0.82 + routers/MTP/misc 0.72) | embed row-streamed\n");
-    printf("  KV/GDN: %.1f GiB | Scratch/IO/Ngram: %.1f GiB\n", kv_state_gib, scratch_gib);
-    printf("  Available Expert Cache : %.2f GiB -> %d / %d F11 slots (%.1f%% @ 4.17 MiB/slot)\n\n",
-           cache_budget_gib, fit_slots, total_experts, cache_pct);
+    printf("Grounded %.0f GiB Budget on %s (recMaxWorkingSet=%.2f GiB, maxBuffer=%.2f GiB):\n",
+           sum.ram_bytes / kGiB, sum.gpu_name.c_str(), rec_ws_gib, max_buf_gib);
+    printf("  Resident %.2f GiB (default 5.0: f11res 2.51 + lm_head 0.95 + exc.bin 0.82 + routers/MTP/misc 0.72) | embed row-streamed\n",
+           bin.resident_bytes / kGiB);
+    printf("  KV/GDN: %.2f GiB | Scratch/IO/Ngram: %.2f GiB | Pressure headroom: %.2f GiB\n",
+           bin.kv_state_bytes / kGiB, bin.staging_bytes / kGiB, bin.headroom_bytes / kGiB);
+    printf("  Memory left for the cache : %.2f GiB -> %llu nominal slots @ 4.17 MiB/slot (one buffer holds %llu)\n",
+           cache_budget_gib, budget.nominal_slots, budget.buffer_slots);
+    printf("  Usable Expert Cache       : %llu / %d F11 slots = %.2f GiB (%.1f%% of the experts; limit: %s; minimum %llu)\n\n",
+           budget.usable_slots, total_experts, budget.usable_bytes / kGiB, budget.usable_pct, budget.limit,
+           bin.min_slots);
 
     // 100% cache-hit memory-bandwidth ceiling (Qwen4-35B-A3B exact active bytes/token):
     //   1. Resident linear weights: f11res (2.70 GB compressed) ~ 3.86 GB BF16-eq
@@ -2600,9 +2914,29 @@ std::string run_suite_model(const BenchSummary& sum) {
         {"knob_spec_cap", std::to_string(knob_spec_cap)},
         {"knob_evict_tail", std::to_string(knob_evict_tail)},
         {"knob_evict_long_tail", std::to_string(knob_evict_long)},
-        {"budget_expert_cache_gib", json_num(cache_budget_gib, 2)},
-        {"budget_f11_expert_slots", std::to_string(fit_slots)},
-        {"budget_f11_cache_pct", json_num(cache_pct, 1)},
+        // The three keys of the first baseline, with the slots now bounded: on a machine with more
+        // memory than the model needs they no longer exceed the experts (56,576 slots, 552.5%).
+        {"budget_expert_cache_gib", json_num(budget.usable_bytes / kGiB, 2)},
+        {"budget_f11_expert_slots", std::to_string(budget.usable_slots)},
+        {"budget_f11_cache_pct", json_num(budget.usable_pct, 1)},
+        {"budget", json_obj({
+            {"working_set_bytes", std::to_string(bin.working_set_bytes)},
+            {"max_buffer_bytes", std::to_string(bin.max_buffer_bytes)},
+            {"resident_bytes", std::to_string(bin.resident_bytes)},
+            {"kv_state_bytes", std::to_string(bin.kv_state_bytes)},
+            {"staging_bytes", std::to_string(bin.staging_bytes)},
+            {"headroom_bytes", std::to_string(bin.headroom_bytes)},
+            {"memory_bytes", std::to_string(budget.memory_bytes)},
+            {"slot_bytes", std::to_string(bin.slot_bytes)},
+            {"total_experts", std::to_string(bin.total_experts)},
+            {"min_slots", std::to_string(bin.min_slots)},
+            {"nominal_slots", std::to_string(budget.nominal_slots)},
+            {"buffer_slots", std::to_string(budget.buffer_slots)},
+            {"usable_slots", std::to_string(budget.usable_slots)},
+            {"usable_bytes", std::to_string(budget.usable_bytes)},
+            {"usable_pct", json_num(budget.usable_pct, 2)},
+            {"limit", json_escape(budget.limit)},
+        }, 6)},
         {"ceiling_100hit_bf16_tok_s", json_num(tok_s_100hit_bf16, 2)},
         {"ceiling_100hit_f11_tok_s", json_num(tok_s_100hit_f11, 2)},
         {"ceiling_100hit_f11_bw_bound_tok_s", json_num(tok_s_100hit_f11_bw_bound, 2)},
@@ -2658,10 +2992,19 @@ bool want_suite(const std::string& only, const std::string& name) {
 int main(int argc, char** argv) {
     std::string kernels_arg;
     std::string io_dir = "/tmp";
+    std::string io_file;
     std::string json_path;
+    std::string out_dir = "phase0-runs";
     std::string only;
+    std::string math_mode = "default";
     int io_file_gb = 8;
     bool keep_file = false;
+    bool overwrite = false;
+    RunOptions opt;
+    opt.budget.resident_bytes = 5ULL << 30;
+    opt.budget.kv_state_bytes = 5ULL << 29;  // 2.5 GiB: KV cache + GDN recurrent state
+    opt.budget.staging_bytes = 2ULL << 30;   // I/O staging + GPU scratch + N-gram row cache
+    opt.budget.headroom_bytes = 0;           // none measured yet; see --budget-headroom-gib
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -2672,55 +3015,269 @@ int main(int argc, char** argv) {
             }
             return argv[++i];
         };
+        auto next_gib = [&](const char* flag) -> uint64_t {
+            const std::string v = next_val(flag);
+            uint64_t bytes = 0;
+            if (!phase0::parse_gib(v, bytes)) {
+                fprintf(stderr, "%s takes a size in GiB at or above 0, not '%s'\n", flag, v.c_str());
+                exit(2);
+            }
+            return bytes;
+        };
+        auto next_choice = [&](const char* flag, std::initializer_list<const char*> choices) -> std::string {
+            const std::string v = next_val(flag);
+            std::string all;
+            for (const char* c : choices) {
+                if (v == c) return v;
+                all += std::string(all.empty() ? "" : ", ") + c;
+            }
+            fprintf(stderr, "%s takes one of %s, not '%s'\n", flag, all.c_str(), v.c_str());
+            exit(2);
+        };
         if (a == "--kernels") kernels_arg = next_val("--kernels");
         else if (a == "--io-dir") io_dir = next_val("--io-dir");
+        else if (a == "--io-file") io_file = next_val("--io-file");
         else if (a == "--io-file-gb") io_file_gb = std::max(1, std::atoi(next_val("--io-file-gb").c_str()));
         else if (a == "--json") json_path = next_val("--json");
+        else if (a == "--out-dir") out_dir = next_val("--out-dir");
+        else if (a == "--overwrite") overwrite = true;
         else if (a == "--only") only = next_val("--only");
         else if (a == "--keep-file") keep_file = true;
+        else if (a == "--math-mode") math_mode = next_choice("--math-mode", {"default", "safe", "relaxed", "fast"});
+        else if (a == "--scratch-data") {
+            opt.data_mode = next_choice("--scratch-data", {"fresh", "repeat"}) == "fresh"
+                                ? phase0::ScratchData::kFresh : phase0::ScratchData::kRepeat;
+        } else if (a == "--shuffle-seed") {
+            const std::string v = next_val("--shuffle-seed");
+            if (!phase0::parse_u64(v, opt.shuffle_seed)) {
+                fprintf(stderr, "--shuffle-seed takes a whole number (decimal or 0x...), not '%s'\n", v.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--shuffle-gib") opt.shuffle_cap_bytes = next_gib("--shuffle-gib");
+        else if (a == "--budget-resident-gib") opt.budget.resident_bytes = next_gib("--budget-resident-gib");
+        else if (a == "--budget-kv-state-gib") opt.budget.kv_state_bytes = next_gib("--budget-kv-state-gib");
+        else if (a == "--budget-staging-gib") opt.budget.staging_bytes = next_gib("--budget-staging-gib");
+        else if (a == "--budget-headroom-gib") opt.budget.headroom_bytes = next_gib("--budget-headroom-gib");
+        else if (a == "--inject-fault") opt.fault = next_choice("--inject-fault", {"after-scratch", "gate"});
         else if (a == "--help" || a == "-h") {
-            printf("Usage: %s [--kernels PATH] [--io-file-gb N] [--io-dir DIR] [--json PATH] [--only CSV] [--keep-file]\n", argv[0]);
+            printf("Usage: %s [options]\n"
+                   "  --only CSV                 suites to run: memory,gemv,ssd,contention,overhead,model (device always runs)\n"
+                   "  --kernels PATH             phase0_kernels.metal\n"
+                   "  --math-mode MODE           default | safe | relaxed | fast. default leaves the compiler's setting\n"
+                   "Results (every run writes one, and never over another):\n"
+                   "  --out-dir DIR              a new file per run goes here (default phase0-runs)\n"
+                   "  --json PATH                write to PATH instead; refused when PATH exists\n"
+                   "  --overwrite                let --json replace an existing file\n"
+                   "Scratch files (in a directory of this run under --io-dir, removed when the run ends):\n"
+                   "  --io-dir DIR               default /tmp\n"
+                   "  --io-file-gb N             size of the pread file (default 8)\n"
+                   "  --io-file PATH             read this existing file instead of writing one; it is never changed\n"
+                   "  --keep-file                keep the pread file of a finished run\n"
+                   "  --scratch-data MODE        fresh (default) | repeat, the first baseline's repeated chunk\n"
+                   "  --shuffle-seed N           order of the shuffled pass (default 0x5eed)\n"
+                   "  --shuffle-gib X            read this much of the file in the shuffled pass (default: all)\n"
+                   "Expert cache budget, in GiB beside the cache:\n"
+                   "  --budget-resident-gib X    default 5\n"
+                   "  --budget-kv-state-gib X    default 2.5\n"
+                   "  --budget-staging-gib X     default 2\n"
+                   "  --budget-headroom-gib X    kept free against memory pressure (default 0)\n"
+                   "Tests:\n"
+                   "  --inject-fault NAME        after-scratch | gate\n",
+                   argv[0]);
             return 0;
         } else {
             fprintf(stderr, "Unknown argument: %s\n", a.c_str());
             return 2;
         }
     }
-
-    const std::string kernels_path = resolve_kernels(kernels_arg, argc > 0 ? argv[0] : nullptr);
-    MetalCtx ctx = init_metal(kernels_path);
-
-    TempFileGuard pread_guard;
-    pread_guard.path = io_dir + "/stbl_phase0_pread.bin";
-    pread_guard.keep = keep_file;
-
-    BenchSummary sum;
-    std::vector<JsonKV> root_kvs;
-    root_kvs.push_back({"io_file_gb", std::to_string(io_file_gb)});
-
-    if (want_suite(only, "device")) root_kvs.push_back({"device", run_suite_device(ctx, io_dir, sum)});
-    if (want_suite(only, "memory")) root_kvs.push_back({"memory", run_suite_memory(ctx, sum)});
-    if (want_suite(only, "gemv")) root_kvs.push_back({"gemv", run_suite_gemv(ctx, sum)});
-    if (want_suite(only, "ssd")) root_kvs.push_back({"ssd", run_suite_ssd(ctx, pread_guard.path, io_dir, io_file_gb, sum)});
-    if (want_suite(only, "contention")) {
-        // Ensure scratch file exists if --only contention was called standalone
-        struct stat st{};
-        if (stat(pread_guard.path.c_str(), &st) != 0) {
-            allocate_cold_prng_file(pread_guard.path, io_file_gb, 0xf00dbabe12345678ULL);
-        }
-        root_kvs.push_back({"contention", run_suite_contention(ctx, pread_guard.path, io_dir, io_file_gb, sum)});
+    if (overwrite && json_path.empty()) {
+        fprintf(stderr, "--overwrite needs --json PATH\n");
+        return 2;
     }
-    if (want_suite(only, "overhead")) root_kvs.push_back({"overhead", run_suite_overhead(ctx, sum)});
-    if (want_suite(only, "model")) root_kvs.push_back({"model", run_suite_model(sum)});
 
-    if (!json_path.empty()) {
-        std::ofstream ofs(json_path);
-        if (!ofs) {
-            fprintf(stderr, "FATAL: Unable to write JSON output to %s\n", json_path.c_str());
+    // A line at a time also into a file or a pipe: the log of a run that was killed shows how far it got.
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+
+    const time_t started = time(nullptr);
+    const std::string kernels_path = resolve_kernels(kernels_arg, argc > 0 ? argv[0] : nullptr);
+    MetalCtx ctx = init_metal(kernels_path, math_mode);
+
+    // The device suite always runs: the result is named after the device, and the model suite
+    // takes its limits from it.
+    BenchSummary sum;
+    const std::string device_json = run_suite_device(ctx, io_dir, sum);
+
+    // The result file is reserved before the long suites, so a path that cannot be written fails
+    // now. Until the result is written the file is this run's to remove.
+    std::string err;
+    std::string result_path;
+    bool result_owned = true;
+    int result_fd = -1;
+    if (json_path.empty()) {
+        result_fd = phase0::reserve_result_file(
+            out_dir, phase0::result_stem(sum.gpu_name, sum.ram_bytes, started, static_cast<long>(getpid())),
+            result_path, err);
+        if (result_fd < 0) {
+            fprintf(stderr, "FATAL: result file: %s\n", err.c_str());
             return 1;
         }
-        ofs << json_obj(root_kvs, 2) << "\n";
-        printf("Saved structured JSON results to %s\n", json_path.c_str());
+    } else {
+        result_path = json_path;
+        result_fd = phase0::owned_create(json_path, 0644, err);
+        if (result_fd < 0 && errno == EEXIST && overwrite) {
+            // An existing file is replaced only once the run has a result to put there.
+            result_owned = false;
+            result_fd = open(json_path.c_str(), O_WRONLY);
+            if (result_fd < 0) err = "cannot open " + json_path + " for writing: " + strerror(errno);
+        } else if (result_fd < 0 && errno == EEXIST) {
+            fprintf(stderr, "FATAL: %s exists and is not overwritten. Leave --json out to get a new file under --out-dir, "
+                            "choose another path, or pass --overwrite.\n", json_path.c_str());
+            return 1;
+        }
+        if (result_fd < 0) {
+            fprintf(stderr, "FATAL: result file: %s\n", err.c_str());
+            return 1;
+        }
     }
-    return 0;
+
+    // The pread workloads read either a scratch file of this run or the file the user named.
+    const bool want_ssd = want_suite(only, "ssd");
+    const bool want_contention = want_suite(only, "contention");
+    std::string pread_path;
+    uint64_t pread_bytes = static_cast<uint64_t>(io_file_gb) << 30;
+    bool pread_ready = false;
+    if (!io_file.empty()) {
+        struct stat st{};
+        if (stat(io_file.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+            fprintf(stderr, "FATAL: --io-file %s is not a readable regular file\n", io_file.c_str());
+            return 1;
+        }
+        if (static_cast<uint64_t>(st.st_size) < (1ULL << 30)) {
+            fprintf(stderr, "FATAL: --io-file %s holds %lld bytes; the read workloads need at least 1 GiB\n",
+                    io_file.c_str(), static_cast<long long>(st.st_size));
+            return 1;
+        }
+        opt.external_io_file = true;
+        pread_path = io_file;
+        // The read workloads step through the file in 4 MiB chunks, so they use its whole chunks.
+        pread_bytes = static_cast<uint64_t>(st.st_size) & ~((4ULL << 20) - 1);
+        pread_ready = true;
+    }
+
+    phase0::ScratchPlan plan;
+    plan.want_ssd = want_ssd;
+    plan.want_contention = want_contention;
+    plan.mtlio = ctx.mtlio_supported;
+    plan.external_io_file = opt.external_io_file;
+    plan.file_gb = io_file_gb;
+    const uint64_t scratch_peak = phase0::scratch_peak_bytes(plan);
+    if (scratch_peak > 0) {
+        // Check the space first: running out in the middle of a suite would lose the run.
+        const uint64_t margin = 1ULL << 30;
+        uint64_t free_bytes = 0;
+        if (!phase0::free_bytes_at(io_dir, free_bytes)) {
+            fprintf(stderr, "FATAL: cannot read the free space of --io-dir %s: %s\n", io_dir.c_str(), strerror(errno));
+            return 1;
+        }
+        if (free_bytes < scratch_peak + margin) {
+            fprintf(stderr, "FATAL: the scratch files need %.1f GiB at once (and 1 GiB to spare), --io-dir %s has %.1f GiB free. "
+                            "Free space, name another --io-dir, lower --io-file-gb, or read an existing file with --io-file.\n",
+                    scratch_peak / double(1ULL << 30), io_dir.c_str(), free_bytes / double(1ULL << 30));
+            return 1;
+        }
+        if (!phase0::scratch_dir_create(io_dir, opt.scratch_dir, err)) {
+            fprintf(stderr, "FATAL: %s\n", err.c_str());
+            return 1;
+        }
+        for (const std::string& other : phase0::foreign_scratch(io_dir, opt.scratch_dir)) {
+            printf("Note: scratch of another Phase 0 run (still going, or killed) is left alone: %s\n", other.c_str());
+        }
+        printf("Scratch     : %s (up to %.1f GiB, removed when the run ends)\n\n",
+               opt.scratch_dir.c_str(), scratch_peak / double(1ULL << 30));
+        if (!opt.external_io_file) pread_path = opt.scratch_dir + "/pread.bin";
+    }
+    auto ensure_pread_file = [&]() {
+        if (pread_ready) return;
+        allocate_cold_prng_file(pread_path, io_file_gb, 0xf00dbabe12345678ULL, opt, &sum.ssd_write_gbps);
+        pread_ready = true;
+    };
+
+    std::vector<JsonKV> suite_kvs;
+    suite_kvs.push_back({"device", device_json});
+    bool failed = false;
+    std::string failure;
+    if (want_suite(only, "memory")) suite_kvs.push_back({"memory", run_suite_memory(ctx, sum)});
+    if (want_suite(only, "gemv")) {
+        suite_kvs.push_back({"gemv", run_suite_gemv(ctx, opt, sum)});
+        if (!sum.gate_pass) {
+            // The failed gate is the result of this run. The suites after it are not run.
+            failed = true;
+            failure = "the F11 correctness gate failed; see gemv.correctness";
+        }
+    }
+    if (!failed && want_ssd) {
+        ensure_pread_file();
+        suite_kvs.push_back({"ssd", run_suite_ssd(ctx, pread_path, pread_bytes, io_file_gb, opt, sum)});
+    }
+    if (!failed && want_contention) {
+        ensure_pread_file();
+        suite_kvs.push_back({"contention", run_suite_contention(ctx, pread_path, pread_bytes, io_file_gb, opt, sum)});
+    }
+    if (!failed && want_suite(only, "overhead")) suite_kvs.push_back({"overhead", run_suite_overhead(ctx, sum)});
+    if (!failed && want_suite(only, "model")) suite_kvs.push_back({"model", run_suite_model(opt, sum)});
+
+    std::vector<JsonKV> root_kvs;
+    root_kvs.push_back({"io_file_gb", std::to_string(io_file_gb)});
+    root_kvs.push_back({"status", json_escape(failed ? "failed" : "ok")});
+    if (failed) root_kvs.push_back({"failure", json_escape(failure)});
+    root_kvs.push_back({"run", json_obj({
+        {"started_utc", json_escape(phase0::utc_stamp(started))},
+        {"suites", json_escape(only.empty() ? "all" : only)},
+        {"injected_fault", json_escape(opt.fault.empty() ? "none" : opt.fault)},
+    }, 4)});
+    // What the timings below were measured on. They characterize the hardware with the Phase 0
+    // scalar kernels; the dispatcher's kernels are qualified by their own suite.
+    root_kvs.push_back({"build", json_obj({
+        {"host_compiler", json_escape(__VERSION__)},
+#ifdef __OPTIMIZE__
+        {"host_optimized", "true"},
+#else
+        {"host_optimized", "false"},
+#endif
+#ifdef __FAST_MATH__
+        {"host_fast_math", "true"},
+#else
+        {"host_fast_math", "false"},
+#endif
+        {"msl_language_version", json_escape("MTLLanguageVersion3_2")},
+        {"math_mode_requested", json_escape(ctx.math_mode_requested)},
+        {"math_mode", json_escape(ctx.math_mode)},
+        {"math_floating_point_functions", json_escape(ctx.math_fp_functions)},
+        {"fast_math_enabled", ctx.fast_math_enabled ? "true" : "false"},
+        {"kernel_file", json_escape("phase0_kernels.metal")},
+        {"kernel_sha256", json_escape(ctx.kernel_sha256)},
+        {"qualifies_dispatcher_kernels", "false"},
+    }, 4)});
+    for (const JsonKV& kv : suite_kvs) root_kvs.push_back(kv);
+
+    const std::string text = json_obj(root_kvs, 2) + "\n";
+    if (!result_owned && ftruncate(result_fd, 0) != 0) {
+        fprintf(stderr, "FATAL: cannot replace %s: %s\n", result_path.c_str(), strerror(errno));
+        return 1;
+    }
+    if (!phase0::write_all(result_fd, text, err) || close(result_fd) != 0) {
+        fprintf(stderr, "FATAL: Unable to write JSON output to %s: %s\n", result_path.c_str(),
+                err.empty() ? strerror(errno) : err.c_str());
+        return 1;
+    }
+    phase0::owned_release(result_path);  // written: from here on it stays
+    printf("Saved structured JSON results to %s\n", result_path.c_str());
+
+    if (keep_file && !opt.external_io_file && pread_ready) {
+        phase0::owned_release(pread_path);
+        printf("Kept the pread file: %s\n", pread_path.c_str());
+    }
+    // Everything else this run created goes when the process ends, here as on a failure.
+    return failed ? 1 : 0;
 }

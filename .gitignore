@@ -9,6 +9,8 @@ __pycache__/
 /stbl/ent_decode.o
 /stbl/img_resize.o
 /metal/build/
+# results of Phase 0 runs: one new file per run, kept across `make clean`
+/metal/runs/
 
 # development tools kept on the devtools branch, not published with main
 /sim/
