@@ -46,8 +46,21 @@ void ds_expert_sum(float *out, const float *eo, const float *shared, const float
     stbl_moe_sum(out, eo, shared, n, K, dim, st);
 }
 
+// STBL_PF_PARTS U (prefill_dense.cu pf_layer / pf_back / pf_end): while on, the prefill's sum is held for the pf_back that follows it, which
+// runs it in its pass over hb (pf_fold2.cu stbl_pf_sum_back) or, when that does not take it, as below first.
+struct DsSumHeld {
+    float *out;
+    const void *eo;
+    const float *shared;
+    int n, K, dim;
+    bool on, held;
+} g_ds_sum = {};
 void ds_expert_pf_sum(float *out, const void *eo, const float *shared, const float *w, const int *ids, int n, int K, int dim,
                       cudaStream_t st) {
+    if (g_ds_sum.on) {
+        g_ds_sum = {out, eo, shared, n, K, dim, true, true};
+        return;
+    }
     stbl_pf_moe_sum(out, eo, shared, n, K, dim, st);
 }
 void ds_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st);  // prefill_dense.cu

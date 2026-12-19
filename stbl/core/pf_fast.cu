@@ -74,8 +74,15 @@ enum : uint64_t {
                                        // pf_cone_plan; every bit of the needed rows, whole sub-chunks as without it; by its letter only, or STBL_PF_CONE)
     kPfpKxr = (uint64_t)1 << 35,       // X: with x, the routed experts on a persistent tensor-copy kernel (DeepSeek-V4.1 kernels_pfkxr.cu, every bit of x's),
                                        // the shared expert on their input codes, no host sync before each group (pff_x_*; by its letter only)
+    // (bit 36, letter Z: reserved, nothing reads it)
+    kPfpAttn2 = (uint64_t)1 << 37,     // K: with D, D's attention through kernels_pfattn2.cu: q and the picks fetched in one batch, PV's B by ldmatrix .trans, the
+                                       // next stages issued early, and with h the output in BF16 for h's codes (every bit of D's and h's; by its letter only)
+    kPfpFold2 = (uint64_t)1 << 38,     // G: with f, the folds through pf_fold2.cu: the weights in registers, the inputs staged, the sums reduced together, fin
+                                       // and the mixes in one kernel (every bit of f's, B's and R's; by its letter only)
+    kPfpSumBack = (uint64_t)1 << 39,   // U: with u, the routed experts' sum with the shared FFN in pf_back's pass over hb (pf_fold2.cu stbl_pf_sum_back;
+                                       // every bit of u's; by its letter only)
 };
-constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPSOBRQHW13DJTCX";
+constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPSOBRQHW13DJTCXZKGU";
 // The parts that change no output bit of what they sit on (pff_eng): in every mode from 1 unless STBL_PF_ENG=0; STBL_PF_ENG=1 takes them
 // in mode 0 too.
 constexpr uint64_t kPfEng = kPfpFuse | kPfpWin2 | kPfpEngram | kPfpEmbRows | kPfpOutCodes | kPfpEnc1 | kPfpFoldHb | kPfpLast | kPfpXr | kPfpXs | kPfpHbPiece |
@@ -100,7 +107,8 @@ uint64_t pff_letters(const char *what, const char *e) {
                                      "W the FP8 linears through kernels_pfmx8w.cu, 1 each position's top k0 experts and the later ones the pass reads "
                                      "anyway, 3 the index picks cut to the top 256, D W's outputs in BF16 where their readers take BF16, "
                                      "J one BF16 conversion of an input for several BF16 linears, T W's GEMMs through kernels_pfmx8d.cu, "
-                                     "C each layer only the rows later layers read, X the routed experts on a persistent tensor-copy kernel)");
+                                     "C each layer only the rows later layers read, X the routed experts on a persistent tensor-copy kernel, "
+                                     "K D's attention through kernels_pfattn2.cu, G the folds through pf_fold2.cu, U the experts' sum in pf_back's pass)");
         b |= (uint64_t)1 << (at - kPfLetters);
     }
     return b;
@@ -807,6 +815,21 @@ bool pff_hc_mixes(stbl_model *m, float *pre, float *post, float *comb, const flo
     return true;
 }
 
+// G (pf_fold2.cu): the fold of side / in16 / variant v (stbl_pf_fold2) into partial, then fin and the mixes in one kernel (part written as
+// stbl_pf_hcf's fin writes it); every output bit of the fold and the mixes it stands for. False (nothing queued): G off, or a shape or an
+// alignment the kernel does not take -- the caller runs its fold as before.
+bool pff_fold2(stbl_model *m, float *pre, float *post, float *comb, float *part, float *partial, int side, int in16, int v, const void *x, const void *res,
+               void *copy, void *hb, const float *hp, const float *hcomb, const float *fn, const float *scale, const float *base, int hc, int dim, int iters,
+               float norm_eps, float hc_eps, int n_pos) {
+    if (!pff_part(kPfpFold2) || !stbl_pf_fold2(side, in16, v, partial, x, res, copy, hb, hp, hcomb, fn, hc, dim, n_pos, m->st)) return false;
+    stbl_pf_fold2_mix(pre, post, comb, part, partial, hc * dim / 1024, scale, base, hc, dim, iters, norm_eps, hc_eps, n_pos, m->st);  // (hc 4: the fold took it)
+    static bool said = false;
+    if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS G: the folds through pf_fold2.cu (said once)\n");
+    said = true;
+    g_pff.fast++;
+    return true;
+}
+
 // kPfpFold (STBL_PF_FAST=8, STBL_PF_PARTS f): stbl_pf_hc_mixes with its hc_fn product and sum of squares in one pass over the stream
 // (ops/pf_hcfold.cu stbl_pf_hcf, into part's first 25 columns) -- x [n_pos][hc * dim] (res null), or, res not null, the stream
 // hc_post(x [n_pos][dim], res, hp, hcomb) written into out on the way (k_hc_post's bits) -- then the mixes as before
@@ -816,7 +839,11 @@ bool pff_hc_fold(stbl_model *m, float *pre, float *post, float *comb, float *out
                  const float *fn, const float *scale, const float *base, int hc, int dim, int iters, float norm_eps, float hc_eps, int n_pos, float *part) {
     if (pff_short(n_pos) || !g_pff.h) return false;
     float *partial = (float *)pff_scratch(m, stbl_pf_hcf_bytes(hc, dim, n_pos));
-    if (!partial || !stbl_pf_hcf(part, partial, out, x, res, hp, hcomb, fn, hc, dim, n_pos, m->st)) return false;
+    if (!partial) return false;
+    if (!res && !out && pff_fold2(m, pre, post, comb, part, partial, 0, 0, 1, x, nullptr, nullptr, nullptr, nullptr, nullptr, fn, scale, base, hc, dim, iters,
+                                  norm_eps, hc_eps, n_pos))  // G: the attention side's fold of an FP32 stream
+        return true;
+    if (!stbl_pf_hcf(part, partial, out, x, res, hp, hcomb, fn, hc, dim, n_pos, m->st)) return false;
     stbl_pf_hc_mixes_only(pre, post, comb, part, scale, base, hc, dim, iters, norm_eps, hc_eps, n_pos, m->st);
     g_pff.fast++;
     return true;
@@ -929,7 +956,11 @@ bool pff_hc_fold16(stbl_model *m, float *pre, float *post, float *comb, void *co
                    int hc, int dim, int iters, float norm_eps, float hc_eps, int n_pos, float *part) {
     if (pff_short(n_pos) || !g_pff.h) return false;
     float *partial = (float *)pff_scratch(m, stbl_pf_hcf_bytes(hc, dim, n_pos));
-    if (!partial || !stbl_pf_hcf16(part, partial, copy, x16, fn, hc, dim, n_pos, m->st)) return false;
+    if (!partial) return false;
+    if (pff_fold2(m, pre, post, comb, part, partial, 0, 1, 2, x16, nullptr, copy, nullptr, nullptr, nullptr, fn, scale, base, hc, dim, iters, norm_eps, hc_eps,
+                  n_pos))  // G
+        return true;
+    if (!stbl_pf_hcf16(part, partial, copy, x16, fn, hc, dim, n_pos, m->st)) return false;
     stbl_pf_hc_mixes_only(pre, post, comb, part, scale, base, hc, dim, iters, norm_eps, hc_eps, n_pos, m->st);
     g_pff.fast++;
     return true;
@@ -939,7 +970,11 @@ bool pff_hc_fold_hb16(stbl_model *m, float *pre, float *post, float *comb, float
                       float hc_eps, int n_pos, float *part) {
     if (pff_short(n_pos) || !g_pff.h) return false;
     float *partial = (float *)pff_scratch(m, stbl_pf_hcf_bytes(hc, dim, n_pos));
-    if (!partial || !stbl_pf_hbf16(part, partial, out, hb, x, res16, res, hp, hcomb, fn, hc, dim, n_pos, m->st)) return false;
+    if (!partial) return false;
+    if (!out && pff_fold2(m, pre, post, comb, part, partial, 1, res16 ? 1 : 0, res16 ? 3 : 1, x, res16 ? res16 : (const void *)res, nullptr, hb, hp, hcomb, fn,
+                          scale, base, hc, dim, iters, norm_eps, hc_eps, n_pos))  // G (the stream only into hb)
+        return true;
+    if (!stbl_pf_hbf16(part, partial, out, hb, x, res16, res, hp, hcomb, fn, hc, dim, n_pos, m->st)) return false;
     stbl_pf_hc_mixes_only(pre, post, comb, part, scale, base, hc, dim, iters, norm_eps, hc_eps, n_pos, m->st);
     g_pff.fast++;
     return true;

@@ -655,6 +655,20 @@ int stbl_pf_mx8d_codes(void *y, const void *w, const void *s, const uint8_t *xc,
                        int group_rows, int b16, cudaStream_t st);
 int stbl_pf_mx8d(float *y, const void *w, const void *s, const float *x, int ldx, int rows, int k, int n, int round_out, int group_rows, uint8_t *xc,
                  uint8_t *xs, cudaStream_t st);
+// STBL_PF_PARTS K (models/deepseek_v41/kernels_pfattn2.cu, linked last): stbl_pf_w16_attn with flags (1 K, 2 Y: the output in BF16, 8 T, 16 E;
+// every output bit the same; 0: a shape or flags it does not take, nothing queued); stbl_pf_rq_codes16: stbl_pf_rq_codes on that BF16 output.
+int stbl_pf_attn2(void *out, int flags, const void *q16, const float *cs, int rope, const void *win, int w, const void *kv2, const void *kvs,
+                  const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max, const float *sink, int heads, int d,
+                  float scale, const void *rwin, const void *rkvs, const void *rkv2, cudaStream_t st);
+int stbl_pf_rq_codes16(const void *x16, const float *cs, int n, int heads, int width, int rope, uint8_t *xc, uint8_t *xs, cudaStream_t st);
+// STBL_PF_PARTS G / U (pf_fold2.cu, linked last): the folds of stbl_pf_hcf16 / stbl_pf_hcf / stbl_pf_hbf16 into partial with their reads
+// rewritten (variant v; 0: a shape or variant it does not take, nothing queued), stbl_pf_bif_fin's part with stbl_pf_hc_mixes_only's mixes in
+// one kernel, and stbl_pf_moe_sum with stbl_pff_back in one pass over hb (sub_out not written); every output bit the same.
+int stbl_pf_fold2(int side, int in16, int v, float *partial, const void *x, const void *res, void *copy, void *hb, const float *post, const float *comb,
+                  const float *fn, int hc, int dim, int n_pos, cudaStream_t st);
+int stbl_pf_fold2_mix(float *pre, float *post, float *comb, float *part, const float *partial, int chunks, const float *scale, const float *base, int hc,
+                      int dim, int iters, float norm_eps, float hc_eps, int n_pos, cudaStream_t st);
+int stbl_pf_sum_back(void *hb, const void *eo, const float *shared, const float *post, const float *comb, int K, int hc, int dim, int n, cudaStream_t st);
 
 #ifdef __cplusplus
 }

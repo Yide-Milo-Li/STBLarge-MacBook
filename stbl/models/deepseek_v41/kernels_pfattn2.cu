@@ -1,5 +1,5 @@
 // DeepSeek-V4.1 prefill attention, kernels_pfw16.cu's k_w16_attn with its entry, its exit and its rows changed, every output bit the same
-// (nothing calls these yet: the kernel-level bench compares them with k_w16_attn before the engine takes any of them).
+// (STBL_PF_PARTS K: prefill_dense.cu ds_attn2 takes flags 27 = K Y T E with h's codes, else 1 = K; C is not taken by the engine).
 //  - K (flag 1): the block's q (32 heads of BF16) and its query's picks fetched in one batch of 16-byte cp.async at the start; the row
 //    pointers from the picks in shared memory, the ring's first three stages issued, then the RoPE of q in shared memory (s_begin16's
 //    expressions on the same values); the denominators' scratch 33 floats a row (the same sums in the same order).
@@ -15,9 +15,9 @@
 //  - E (flag 16): the next stages issued as soon as their slots are free (C: right after the expansion; the BF16 ring: stage 2s + 3 after
 //    the first half of PV, behind one more __syncthreads), not at the end of the step.
 //  - flag 32: a control for the bench's stress run only (one __syncthreads left out: C the one after the expansion, the ring the one
-//    before E's early issue); it races and is never taken by anything else.
+//    before E's early issue); it races and the engine never takes it.
 // Each step's 32 rows, the QK / softmax / PV expressions and their order, and the denominators' chain are k_w16_attn's.
-// A compile unit of its own; nothing else calls its kernels, and the decode path never does.
+// A compile unit of its own; the decode path never calls it.
 #include "ops/common.cuh"
 
 #include <stdio.h>

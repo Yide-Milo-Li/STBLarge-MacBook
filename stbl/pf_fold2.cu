@@ -1,5 +1,5 @@
-// DeepSeek-V4.1 prefill's mHC folds with their reads rewritten, every output bit the same (nothing calls these yet: the kernel-level bench
-// compares them with the folds they stand for before the engine takes any of them).
+// DeepSeek-V4.1 prefill's mHC folds with their reads rewritten, every output bit the same (STBL_PF_PARTS G: core/pf_fast.cu pff_hc_fold,
+// pff_hc_fold16 and pff_hc_fold_hb16 take variants 1, 2 and 3; U: models/deepseek_v41/prefill_dense.cu pf_back takes stbl_pf_sum_back).
 //  - k_pf_fold2<SIDE, IN16, P, RED, PF, S>: pf_hbin.cu k_pf_hcf16 (SIDE 0, IN16; ops/pf_hcfold.cu k_pf_hcf<false> with FP32 x) and
 //    k_pf_hbf16<RES16, false> (SIDE 1) with each thread's columns, its fmaf chains (columns in order from 0), warp_sum's tree (or RED 1:
 //    the same pairs, a + b with the operands in warp_sum's order, 32 sums at once: lane l ends with sum l), the 8 warps in order and the
@@ -13,8 +13,8 @@
 //    kernel: part written as k_pf_bif_fin writes it, the mixes from the same values.
 //  - k_pf_sum_back: ops/prefill_ops.cu k_pf_moe_sum's expressions and pf_fuse.cu k_pff_back's in one pass (a thread per (position, d), hb in
 //    place as there): sub_out's value is used where it is made, not stored and read back.
-// Template flag NS (the bench's stress control only): the __syncthreads after a stage lands left out; it races, nothing else takes it.
-// A compile unit of its own; nothing else calls its kernels, and the decode path never does.
+// Template flag NS (the bench's stress control only): the __syncthreads after a stage lands left out; it races, the engine never takes it.
+// A compile unit of its own; the decode path never calls it.
 #include "ops/common.cuh"
 
 namespace {
@@ -71,7 +71,9 @@ __device__ __forceinline__ void pf_l2(const void *p) {
 }
 
 // RED 1: warp_sum of v[0 .. 31] at once. Step o keeps half the sums (the upper half when lane & o) and adds the partner's value of the same
-// sum, own + partner as warp_sum adds them; after the five steps lane l holds sum l (v[0]).
+// sum; after the five steps lane l holds sum l (v[0]). Each add takes its operands in lane 0's order in warp_sum (ops/common.cuh): the
+// value from the lanes without bit o first, then the one from the lanes with it -- the lane without o adds own + partner, the lane with o
+// partner + own -- so every sum is lane 0's tree with the same operands in the same places, NaN payloads included.
 template <int C>
 __device__ __forceinline__ void tr_step(float (&v)[32], int lane, int o) {
     constexpr int H = C / 2;
@@ -79,7 +81,8 @@ __device__ __forceinline__ void tr_step(float (&v)[32], int lane, int o) {
 #pragma unroll
     for (int i = 0; i < H; i++) {
         const float keep = up ? v[i + H] : v[i], send = up ? v[i] : v[i + H];
-        v[i] = keep + __shfl_xor_sync(0xffffffffu, send, o);
+        const float recv = __shfl_xor_sync(0xffffffffu, send, o);
+        v[i] = up ? recv + keep : keep + recv;
     }
 }
 __device__ __forceinline__ float tr_reduce(float (&v)[32], int lane) {

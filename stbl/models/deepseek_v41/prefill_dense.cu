@@ -174,6 +174,7 @@ void DsRecipe::pf_layer(stbl_model *m, PfState &p, int il, int n) {
     const Cfg &c = m->c;
     DsPf &d = ds_of(m)->pf;
     g_ds_kv16_new = true;
+    g_ds_sum.on = pff_part(kPfpSumBack) && pff_part(kPfpFuse), g_ds_sum.held = false;  // STBL_PF_PARTS U (experts.cu ds_expert_pf_sum, pf_back)
     const Layer &l = m->L[il];
     const int P0 = m->pos, ratio = ds_of(c)->ratio[il], hd = ds_of(c)->head_dim;
     const int lead = ratio > 1 ? P0 % ratio : 0;
@@ -400,6 +401,35 @@ bool ds_attn32_any(stbl_model *m, int a32, float *out, const float *q, const voi
     return stbl_pf_attn32(a32, out, q, r16[0], w, r16[1], r16[2], d.picks, pst, kt, rs, P0, j0, sn, nmax, sinks, heads, hd, scale, m->st);
 }
 
+// STBL_PF_PARTS K: D's attention (stbl_pf_w16_attn's arguments; out from the pass's row 0) through kernels_pfattn2.cu -- with h's codes to
+// take (pff_h_keep: wo_a8 / orows / ogk / rank as pff_h_begin's), its output in BF16 in out's room (Y, the same values) and h's codes from it
+// (stbl_pf_rq_codes16, the same codes): coded; else its FP32 output as stbl_pf_w16_attn writes it. False (nothing queued): K off or the
+// kernel refusing; the caller runs stbl_pf_w16_attn.
+bool ds_attn2(stbl_model *m, float *out, const void *q16, const float *cs, const void *const (&r16)[3], int rs, int P0, int j0, int sn, int nmax,
+              const float *sinks, int hd, float scale, const void *wo_a8, int orows, int ogk, bool &coded) {
+    if (!pff_part(kPfpAttn2)) return false;
+    const Cfg &c = m->c;
+    const int w = ds_of(c)->window, pst = ds_of(c)->index_topk, kt = pff_ktop(pst), heads = ds_of(c)->heads, rope = ds_of(c)->rope;
+    const size_t qd = (size_t)heads * hd;
+    uint8_t *xc, *xs;
+    const bool y = wo_a8 && !m->dump_attn && pff_part(kPfpOutCodes) && pff_h_keep(m, sn, heads, hd, wo_a8, orows, ogk, ds_of(c)->o_rank, &xc, &xs);
+    static bool said = false;
+    if (y && stbl_pf_attn2((uint16_t *)(out + (size_t)j0 * qd) - (size_t)j0 * qd, 27, q16, cs, rope, r16[0], w, r16[1], r16[2], ds_of(m)->pf.picks, pst, kt, rs,
+                           P0, j0, sn, nmax, sinks, heads, hd, scale, nullptr, nullptr, nullptr, m->st)) {
+        if (!stbl_pf_rq_codes16(out + (size_t)j0 * qd, cs, sn, heads, hd, rope, xc, xs, m->st))
+            throw std::runtime_error("STBL_PF_PARTS K: h's codes refused the BF16 output they were checked for");
+        if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS K: the attention through kernels_pfattn2.cu (said once)\n");
+        said = true;
+        return coded = true;
+    }
+    if (!stbl_pf_attn2(out, 1, q16, cs, rope, r16[0], w, r16[1], r16[2], ds_of(m)->pf.picks, pst, kt, rs, P0, j0, sn, nmax, sinks, heads, hd, scale, nullptr,
+                       nullptr, nullptr, m->st))
+        return false;
+    if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS K: the attention through kernels_pfattn2.cu (said once)\n");
+    said = true;
+    return true;
+}
+
 // Rows j0 .. j0 + sn - 1 from h: mHC, the attention (its products, the compressor's latents and index keys of the groups
 // completing here, the picks, the sparse attention, the output), hc_post into hb, the FFN side's mHC and norm into p.xn.
 void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n) {
@@ -533,10 +563,12 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
     const int a32 = pff_part(kPfpAttnOn) ? 1 : pff_part(kPfpAttn32) ? 0 : -1;  // STBL_PF_PARTS o / c (ops/pf_attn32.cu)
     const int orows = ds_of(c)->o_groups * ds_of(c)->o_rank, ogk = (int)qd / ds_of(c)->o_groups;
     bool coded = false;  // STBL_PF_PARTS O: the attention wrote wo_a's input codes (keep 0 and 1), not d.o
-    if (q16 == 2) {  // D: o with S on q in BF16 (ds_q16_ok's checks)
-        if (!kv16 || !stbl_pf_w16_attn(d.o - (size_t)j0 * qd, d.q, rope_t + (size_t)pos0 * ds_of(c)->rope, ds_of(c)->rope, r16[0], ds_of(c)->window, r16[1],
-                                       r16[2], d.picks, ds_of(c)->index_topk, ktp, rs, P0, j0, sn, nmax, ds_of(l)->sinks,
-                                       ds_of(c)->heads, hd, scale, m->st))
+    if (q16 == 2) {  // D: o with S on q in BF16 (ds_q16_ok's checks); K: through kernels_pfattn2.cu
+        if (!kv16 || !(ds_attn2(m, d.o - (size_t)j0 * qd, d.q, rope_t + (size_t)pos0 * ds_of(c)->rope, r16, rs, P0, j0, sn, nmax, ds_of(l)->sinks, hd, scale,
+                                ds_of(l)->wo_a8, orows, ogk, coded) ||
+                       stbl_pf_w16_attn(d.o - (size_t)j0 * qd, d.q, rope_t + (size_t)pos0 * ds_of(c)->rope, ds_of(c)->rope, r16[0], ds_of(c)->window, r16[1],
+                                        r16[2], d.picks, ds_of(c)->index_topk, ktp, rs, P0, j0, sn, nmax, ds_of(l)->sinks,
+                                        ds_of(c)->heads, hd, scale, m->st)))
             throw std::runtime_error("STBL_PF_PARTS D: the attention refused the BF16 q it was checked for");
     } else if (pff_part(kPfpAttn) && kv16 && a32 >= 0 &&
         ds_attn32_any(m, a32, d.o - (size_t)j0 * qd, d.q - (size_t)j0 * qd, r16, rs, P0, j0, sn, nmax, ds_of(l)->sinks, hd, scale,
@@ -675,6 +707,18 @@ void DsRecipe::pf_back(stbl_model *m, PfState &p, int il, int j0, int sn) {
     const Cfg &c = m->c;
     DsPf &d = ds_of(m)->pf;
     const size_t H = (size_t)c.hc * c.dim;
+    if (g_ds_sum.held) {  // STBL_PF_PARTS U: the sum held by ds_expert_pf_sum (prefill_pass.cu runs it right before this pf_back, for these rows)
+        const DsSumHeld s = g_ds_sum;
+        g_ds_sum.held = false;
+        if (s.out == p.sub_out && s.n == sn && s.dim == c.dim && !p.dump && pff_part(kPfpFuse) &&
+            stbl_pf_sum_back(d.hb + (size_t)j0 * H, s.eo, s.shared, d.post2 + (size_t)j0 * c.hc, d.comb2 + (size_t)j0 * c.hc * c.hc, s.K, c.hc, c.dim, sn, m->st)) {
+            static bool said = false;
+            if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS U: the experts' sum in pf_back's pass over hb (said once)\n");
+            said = true;
+            return;
+        }
+        stbl_pf_moe_sum(s.out, s.eo, s.shared, s.n, s.K, s.dim, m->st);
+    }
     if (pff_part(kPfpFuse)) {  // STBL_PF_PARTS u (pf_fuse.cu): hb in place, the same bits
         stbl_pff_back(d.hb + (size_t)j0 * H, d.res, d.h, p.sub_out, d.post2 + (size_t)j0 * c.hc, d.comb2 + (size_t)j0 * c.hc * c.hc, c.hc, c.dim, sn,
                       p.dump != nullptr, m->st);
@@ -708,6 +752,7 @@ void DsRecipe::pf_final(stbl_model *m, PfState &p, int j) {
 // The Engram reads are over (ok: a failed one throws here).
 void DsRecipe::pf_end(stbl_model *m, PfState &p, bool ok) {
     DsPf &d = ds_of(m)->pf;
+    g_ds_sum.on = g_ds_sum.held = false;  // (U: outside a pass every sum runs as it is)
     if (stbl_pf_xsum_mode()) stbl_pf_xsum_report(m->st);  // STBL_PF_XSUM: the pass's line
     if (!d.eng_read.valid()) return;
     if (ok) return d.eng_read.get();
