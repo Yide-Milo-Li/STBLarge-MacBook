@@ -58,6 +58,7 @@ struct PfState {
     int *ring_xi = nullptr, *ring_yi = nullptr;  // STBL_PF_PARTS X (pf_x_async): pinned, a layer's pairs [ring_cap] (0: the sync before each group)
     float *ring_wts = nullptr;
     size_t ring_cap = 0;
+    std::vector<uint8_t> led_mark;  // STBL_PF_LEDGER: per (layer, expert) 1 when it was cached at the end of the last pass
 };
 
 // The prefill buffers' allocator (pf_alloc): device buffers bump-allocated (256-byte aligned) from base (null: only counted
