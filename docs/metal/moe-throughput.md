@@ -15,6 +15,46 @@ GPU routing is experimental and outside the [numerical contract](numerical-contr
 
 The [dependent L38 case](moe-chain.md#l38-rounding-and-recovery) reproduced a BF16 weight change with just one FP32 ULP of error. The checked chain validates the rounded weights on the host and replays the affected layers before returning a result.
 
+## Independent request batching
+
+[MoeRequestBatcher](../../stbl/models/qwen4_moe/metal/moe_requests.h) collects one hidden vector per independent request at the same resident layer. It uses the existing dynamic [run_moe_batch](../../stbl/models/qwen4_moe/metal/moe_batch.cpp) implementation. Each group computes new router logits, selects all eight experts on the host, groups by expert and gathers in rank order. The normal single-position and replay paths are unchanged.
+
+Use one queue per worker and resident layer. Keep the dispatcher and the underlying weight buffers alive and immutable. The caller owns scheduling and backpressure.
+
+1. Construct the queue with the dispatcher, the descriptors from `ResidentMoeLayer::packed()` and the maximum time to wait for more requests.
+2. Drain available requests into `enqueue(id, input, 2048, err)` until empty or at capacity. The queue copies each BF16 input immediately. A full queue rejects further input without dropping any pending rows.
+3. Check `ready()` after draining. It becomes true at 512 pending rows or when the oldest row reaches the configured wait. Schedule another check at that deadline even when no more inputs arrive. There is no background timer. An existing backlog can fill all 1,024 slots in one drain.
+4. Call `flush(err)` when ready or at end of stream. A failed flush consumes that group and publishes no results. On success consume `result(i)` for each index below `completed()` before the next enqueue or flush. Each view carries the original opaque ID, BF16 output, BF16 logits and host-selected routes.
+
+The [paired benchmark](../../metal/bench/bench_moe_requests.cpp) uses one process per layer. Each layer has 2,048 distinct BF16 inputs. A separate serial BF16 pass produces the reference. Each half of the corpus runs all six permutations of the three paths. Every round compares 1,024 sequential four-way host calls (P0), two groups of 512 and one group of 1,024 (P1). Each path processes 12,288 timed inputs per layer. Input copies, grouping, device completion and copying results out are timed. All request IDs, logits, ranked expert IDs, FP32 weights and BF16 outputs are checked outside timing. Arrival delays, weight loading, attention and sampling are excluded.
+
+The [checker](../../tests/metal/compute/check_moe_requests.py) divides total wall or GPU time by real inputs, including neither padding nor synthetic extra requests in the denominator. It checks the exact order, input coverage, shader, checkpoint and four memory samples from startup through completion. One swap anywhere in this interval disqualifies the layer. The wall goal is 10× over P0 at the same width choice on every tested layer. GPU speedup and whole-batch p95 are reported separately. Keep the single-position path for latency-sensitive requests without a backlog.
+
+### M5 Pro request results
+
+The measured build was based on `367c868` with the four-way host projection, benchmark guard and experimental shader SHA-256 `634325c11e6e5fec78c4001c14f00a828064df88d5225d8e173cfeec5b430e57`. Both paths used the same executable and resident weights within each window. A ran layers in ascending order, B in descending order. The L0 attempts in A and C failed the swap gate. D supplied the second eligible L0 window. All six eligible windows are included, even where throughput missed 10×. Sixteen other windows had swap activity. Concurrent work affected the machine during part of the experiment. Zero swap and nominal temperature do not guarantee exclusive memory bandwidth.
+
+| Layer | Window | P0 µs/input | 512 µs/input | 512 speedup | 1,024 µs/input | 1,024 speedup | Batch p95 ms (512 / 1,024) |
+| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | B | 375.86 | 34.43 | 10.916× | 30.45 | 12.343× | 18.40 / 32.84 |
+| 0 | D | 369.96 | 33.92 | 10.906× | 30.75 | 12.030× | 18.12 / 33.30 |
+| 19 | A | 455.21 | 46.14 | 9.866× | 42.62 | 10.680× | 29.72 / 49.86 |
+| 19 | B | 375.67 | 34.26 | 10.966× | 29.96 | 12.539× | 18.20 / 32.10 |
+| 39 | A | 545.30 | 60.75 | 8.976× | 56.64 | 9.628× | 37.12 / 64.23 |
+| 39 | B | 376.80 | 34.84 | 10.814× | 30.58 | 12.320× | 19.17 / 32.78 |
+
+Across 73,728 timed inputs per path, total wall time per input fell from 416.47 µs to 40.73 µs at 512 and 36.83 µs at 1,024. Dividing summed P0 time by summed P1 time gives **10.23×** and **11.31×**. The corresponding GPU ratios were 6.29× and 6.89×. The strict wall target passed in four and five of six windows, respectively. Neither size met it in every window. Grouping reduced 1,024 serial submissions to four or two. Each group selected 233–255 distinct experts. The batch p95 values have 24 and 12 observations per window and exclude time waiting for arrivals.
+
+An additional L19 control compared 24 alternating pairs at each width. Direct calls to `run_moe_batch` started with contiguous device inputs. The queue gathered individual requests, and both paths copied results. At 512, direct and queued wall means were 33.485 and 33.639 µs/input (+0.46%). At 1,024 they were 30.465 and 30.320 µs/input (−0.48%). The queue was faster in 10 and 13 pairs, respectively. The throughput gain over P0 comes from executing requests together. These small differences give no evidence of an additional speedup over preassembled batches.
+
+The separate standard benchmark passed all 30 memory checks with 42 workloads and 33,768 samples after seven swap rejections. Its B=1 four-way host p50 was 1.338–1.358× faster than same-build GD. Its 2,048-column grouped throughput was 17.87–18.07× versus serial GD. Both comparisons use a different baseline from the request table. None of these measurements establish full-model tokens per second.
+
+### Follow-up with concurrent compute changes
+
+A later integration build used updated dispatcher and grouping code and shader SHA-256 `aa7c14a1b9ad9708983b08a02e7770f8ca1b2511a964493f8c5f9a2a6be7635c`. The request tests passed again on layers 0, 19 and 39. One complete ascending sweep measured 373.73 µs/input for its own P0, 31.21 µs at 512 (11.97×) and 25.70 µs at 1,024 (14.54×). The batch p95 ranges were 17.50–17.76 ms and 27.20–29.17 ms. A reverse sweep repeated L39 at 12.23× and 14.84×. Swap and competing benchmark locks prevented completing the reverse sweep. In all, four windows passed and five were rejected for swap. No subsequent shader changes are covered here.
+
+Keep this result separate from the full-suite snapshot. The shader, dispatch code and machine load changed together. The difference between builds cannot be attributed to the request queue.
+
 ## Single-input execution
 
 The fused path accepts one position. Its first dispatches compute the router logits and the scalar shared gate. Route selection can then overlap the shared gate/up projection. The shared SwiGLU can run alongside routed gate/up. After routed SwiGLU the two down projections can overlap, and the final dispatch waits for both.
@@ -81,6 +121,8 @@ make -C stbl/metal/compute test-ready-slots test-real-faults test-selection-nega
 make -C stbl/metal/compute test-throughput-metal
 make -C stbl/metal/compute test-resident
 make -C stbl/metal/compute test-real MODE=full
+make -C stbl/metal/compute test-requests
+make -C stbl/metal/compute bench-requests
 for run in 1 2; do
   make -C stbl/metal/compute bench-throughput JSON="../../build/metal/compute/resident-$run.json" || break
 done
@@ -97,6 +139,15 @@ python3 -B tests/metal/compute/check_throughput.py --kernels stbl/metal/compute/
   stbl/build/metal/compute/resident-1.json --require-grouped-wall-10x
 python3 -B tests/metal/compute/check_throughput.py --kernels stbl/metal/compute/throughput.metal \
   stbl/build/metal/compute/resident-1.json --require-b1-10x
+```
+
+The request targets default to layers 0, 19 and 39. Use `REQUEST_LAYERS=19` to rerun one layer. Recompute the 1,024-request wall goal from the saved reports with the following command. Pass `512` to check the smaller groups.
+
+```sh
+for layer in 0 19 39; do
+  python3 -B tests/metal/compute/check_moe_requests.py --kernels stbl/metal/compute/throughput.metal \
+    --layer "$layer" --require-wall-10x 1024 "stbl/build/metal/compute/requests-L$layer.json" || break
+done
 ```
 
 ## Read the results
