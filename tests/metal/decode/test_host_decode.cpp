@@ -3,6 +3,8 @@
 // again from the stages it depends on, with the test's own copy of the sequence state, so a
 // stage that reads the wrong weights, the wrong input or the wrong history is found where it
 // happens.
+#include <unistd.h>
+
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -165,10 +167,13 @@ struct Sequence {
 };
 
 // One gated-residual site from its recorded norm.
-static void check_site(const Model &m, const Recorder &r, int64_t pos, int layer, const std::string &site, const std::string &prefix, bool inject) {
+static void check_site(const Model &m, const Recorder &r, int64_t pos, int layer, const std::string &site, const std::string &prefix, bool inject,
+                       const float *rms) {
     const ModelShape &s = m.s;
     const size_t all = s.streams * s.hidden;
     const Words n = r.w(pos, layer, site + "_norm");
+    // The sum order of a norm shows in its inverse RMS long before it shows in rounded words.
+    CHECK(r.f(pos, layer, site + "_rms") == std::vector<float>(rms, rms + 4));
     const Words down = gemv(m.weights.at(prefix + "input_mix_weight_down.weight"), s.lowrank, all, n);
     expect(r.w(pos, layer, site + "_down"), down, pos, layer, (site + "_down").c_str());
     Words act(s.lowrank), x(s.hidden), inj(s.streams), injl;
@@ -212,9 +217,11 @@ static Words check_gdn(const Model &m, const Recorder &r, Sequence &seq, int64_t
     auto &state = seq.recurrent[il];
     if (pos == 0) state.assign(size_t(s.value_heads) * s.linear_dim * s.linear_dim, 0.0f);
     Words o(v), gated(v);
+    std::vector<float> head_rms(s.value_heads);
     gdn_recurrence(s, in, state.data(), o.data());
     expect(r.w(pos, il, "gdn_o"), o, pos, il, "gdn_o");
-    gdn_output(s, o.data(), z.data(), m.weights.at(a + "norm.weight").data(), gated.data());
+    gdn_output(s, o.data(), z.data(), m.weights.at(a + "norm.weight").data(), gated.data(), head_rms.data());
+    CHECK(r.f(pos, il, "gdn_rms") == head_rms);
     expect(r.w(pos, il, "gdn_gated"), gated, pos, il, "gdn_gated");
     return gemv(m.weights.at(a + "out_proj.weight"), d, v, gated);
 }
@@ -262,7 +269,9 @@ static Words check_qsa(const Model &m, const Recorder &r, Sequence &seq, int64_t
     CHECK(r.i(pos, il, "qsa_tokens") == tokens);
     CHECK(tokens.size() == size_t(groups > 2 ? 8 + (pos + 1) % 4 : pos + 1));
     Words o(qrow);
-    qsa_attention(s, q.data(), gate.data(), keys.data(), values.data(), tokens.data(), tokens.size(), pos, o.data());
+    AttentionTrace trace;
+    qsa_attention(s, q.data(), gate.data(), keys.data(), values.data(), tokens.data(), tokens.size(), pos, o.data(), &trace);
+    CHECK(r.f(pos, il, "qsa_out_f32") == trace.out && r.f(pos, il, "qsa_sum") == trace.sum);
     expect(r.w(pos, il, "qsa_o"), o, pos, il, "qsa_o");
     return gemv(m.weights.at(a + "o_proj.weight"), d, qrow, o);
 }
@@ -347,8 +356,11 @@ static Words check_ple(const Model &m, const Recorder &r, Sequence &seq, int64_t
     expect(r.w(pos, il, "ple_value"), value, pos, il, "ple_value");
     if (pos == 0) seq.ple_ring.assign(size_t(kPleRing) * all, 0);
     Words out = h;
+    PleTrace trace;
     ple_update(s, out.data(), key.data(), value.data(), m.weights.at(p + "norm_key.weight").data(), m.weights.at(p + "norm_query.weight").data(),
-               m.weights.at(p + "norm_conv.weight").data(), m.weights.at(p + "conv1d.weight").data(), seq.ple_ring.data(), pos);
+               m.weights.at(p + "norm_conv.weight").data(), m.weights.at(p + "conv1d.weight").data(), seq.ple_ring.data(), pos, &trace);
+    CHECK(r.f(pos, il, "ple_dot") == std::vector<float>(trace.dot, trace.dot + 4) && r.f(pos, il, "ple_conv_f32") == trace.conv);
+    CHECK(r.w(pos, il, "ple_gate") == Words(trace.gate, trace.gate + 4));
     expect(r.w(pos, il, "ple_stream"), out, pos, il, "ple_stream");
     return out;
 }
@@ -362,6 +374,7 @@ static void check_position(const Model &m, const Recorder &r, Sequence &seq, int
     for (int st = 0; st < 4; ++st) h.insert(h.end(), table.begin() + seq.tokens[pos] * d, table.begin() + (seq.tokens[pos] + 1) * d);
     expect(r.w(pos, -1, "embed"), h, pos, -1, "embed");
     Words n(all), res(all);
+    float rms[4];
     for (int il = 0; il < layers; ++il) {
         const bool ple = uint32_t(il) == s.ple_layer;
         const std::string base = m.layer(il);
@@ -369,25 +382,25 @@ static void check_position(const Model &m, const Recorder &r, Sequence &seq, int
         else CHECK(!r.has(pos, il, "ple_stream"));
         // Layer 0 and the n-gram layer norm their input in the columns order. The others take the
         // norm the layer before computed in the packs order.
-        hc_norm(s, h.data(), m.weights.at(base + "attn_hyper_connection.hc_norm.weight").data(), il == 0 || ple ? NormOrder::kColumns : NormOrder::kPacks, n.data());
+        hc_norm(s, h.data(), m.weights.at(base + "attn_hyper_connection.hc_norm.weight").data(), il == 0 || ple ? NormOrder::kColumns : NormOrder::kPacks, n.data(), rms);
         expect(r.w(pos, il, "attn_norm"), n, pos, il, "attn_norm");
-        check_site(m, r, pos, il, "attn", base + "attn_hyper_connection.", true);
+        check_site(m, r, pos, il, "attn", base + "attn_hyper_connection.", true, rms);
         const Words x = r.w(pos, il, "attn_x");
         const Words att = s.qsa[il] ? check_qsa(m, r, seq, pos, il, x) : check_gdn(m, r, seq, pos, il, x);
         expect(r.w(pos, il, "attn_out"), att, pos, il, "attn_out");
         hc_combine(s, h.data(), att.data(), r.w(pos, il, "attn_inj").data(), res.data());
         expect(r.w(pos, il, "attn_stream"), res, pos, il, "attn_stream");
-        hc_norm(s, res.data(), m.weights.at(base + "mlp_hyper_connection.hc_norm.weight").data(), NormOrder::kPacks, n.data());
+        hc_norm(s, res.data(), m.weights.at(base + "mlp_hyper_connection.hc_norm.weight").data(), NormOrder::kPacks, n.data(), rms);
         expect(r.w(pos, il, "mlp_norm"), n, pos, il, "mlp_norm");
-        check_site(m, r, pos, il, "mlp", base + "mlp_hyper_connection.", true);
+        check_site(m, r, pos, il, "mlp", base + "mlp_hyper_connection.", true, rms);
         const Words sub = check_moe(m, r, pos, il, r.w(pos, il, "mlp_x"));
         h.assign(all, 0);
         hc_combine(s, res.data(), sub.data(), r.w(pos, il, "mlp_inj").data(), h.data());
         expect(r.w(pos, il, "stream"), h, pos, il, "stream");
     }
-    hc_norm(s, h.data(), m.weights.at(m.root + "hyper_connection_mixer.hc_norm.weight").data(), NormOrder::kPacks, n.data());
+    hc_norm(s, h.data(), m.weights.at(m.root + "hyper_connection_mixer.hc_norm.weight").data(), NormOrder::kPacks, n.data(), rms);
     expect(r.w(pos, layers, "final_norm"), n, pos, layers, "final_norm");
-    check_site(m, r, pos, layers, "final", m.root + "hyper_connection_mixer.", false);
+    check_site(m, r, pos, layers, "final", m.root + "hyper_connection_mixer.", false, rms);
     const Words logits = gemv(m.weights.at("lm_head.weight"), s.vocab, d, r.w(pos, layers, "final_x"));
     expect(r.w(pos, layers, "logits"), logits, pos, layers, "logits");
     CHECK(result.logits == logits);
@@ -524,7 +537,8 @@ static void test_checkpoint(const Model &m, const Recorder &recorder, const Sequ
     HostDecoder decoder;
     CHECK(decoder.open(parsed, *source, 2, err));
     const int64_t count = 14;
-    const std::vector<std::string> kept = {"stream", "routes", "route_weights", "logits"};
+    // qsa_tokens has an odd count at most positions: its data needs padding in the file.
+    const std::vector<std::string> kept = {"stream", "routes", "route_weights", "logits", "qsa_tokens"};
     {
         StageFile file;
         CHECK(file.open(dir + "/stages.bin", kept, err));
@@ -545,7 +559,7 @@ static void test_checkpoint(const Model &m, const Recorder &recorder, const Sequ
             const auto it = stages.find(key);
             CHECK(it != stages.end() && it->second.type == entry.type && it->second.bytes == entry.bytes);
         }
-        CHECK(stages.size() == expected && expected == size_t(count) * (3 * s.qsa.size() + 1));
+        CHECK(stages.size() == expected && expected == size_t(count) * (3 * s.qsa.size() + 1 + 2));
     };
     check_file(dir + "/stages.bin");
 
@@ -606,7 +620,7 @@ static void test_checkpoint(const Model &m, const Recorder &recorder, const Sequ
                 }
             }
         }
-        const std::string base = std::string(tool) + " --ckpt " + dir + " --ids " + dir + "/ids.txt --any-shape --stages stream,routes,route_weights,logits";
+        const std::string base = std::string(tool) + " --ckpt " + dir + " --ids " + dir + "/ids.txt --any-shape --stages stream,routes,route_weights,logits,qsa_tokens";
         CHECK(system((base + " --threads 2 --out " + dir + "/tool.bin > " + dir + "/tool.log").c_str()) == 0);
         check_file(dir + "/tool.bin");
         CHECK(system((base + " --force " + dir + "/force.bin --force-from 2 --out " + dir + "/forced.bin > " + dir + "/forced.log").c_str()) == 0);

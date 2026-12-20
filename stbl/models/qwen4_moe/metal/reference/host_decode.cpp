@@ -185,8 +185,9 @@ struct HostDecoder::Impl {
     // The mix of one gated-residual site on the norm n: the sublayer input and, with an inject
     // projection, the write-back coefficients.
     void mix(int layer, const std::string &site, const GatedResidual &w, const std::vector<uint16_t> &n,
-             std::vector<uint16_t> &x, std::vector<uint16_t> *inj) const {
-        const size_t d = s.hidden, all = s.streams * d;
+             const std::vector<float> &rms, std::vector<uint16_t> &x, std::vector<uint16_t> *inj) const {
+        const size_t all = s.streams * s.hidden, d = s.hidden;
+        put(layer, site + "_rms", rms);
         put(layer, site + "_norm", n);
         const auto down = project(w.down, s.lowrank, all, n);
         put(layer, site + "_down", down);
@@ -230,9 +231,11 @@ struct HostDecoder::Impl {
         put(layer, "gdn_g", in.g);
         put(layer, "gdn_beta", in.beta);
         std::vector<uint16_t> o(v), gated(v);
+        std::vector<float> head_rms(s.value_heads);
         gdn_recurrence(s, in, st.recurrent.data(), o.data());
         put(layer, "gdn_o", o);
-        gdn_output(s, o.data(), z.data(), w.norm, gated.data());
+        gdn_output(s, o.data(), z.data(), w.norm, gated.data(), head_rms.data());
+        put(layer, "gdn_rms", head_rms);
         put(layer, "gdn_gated", gated);
         return project(w.out, d, v, gated);
     }
@@ -277,7 +280,10 @@ struct HostDecoder::Impl {
         idx_select(s, scores.data(), pos, tokens);
         put(layer, "qsa_tokens", tokens);
         std::vector<uint16_t> o(qrow);
-        qsa_attention(s, q.data(), gate.data(), st.keys.data(), st.values.data(), tokens.data(), tokens.size(), pos, o.data());
+        AttentionTrace trace;
+        qsa_attention(s, q.data(), gate.data(), st.keys.data(), st.values.data(), tokens.data(), tokens.size(), pos, o.data(), &trace);
+        put(layer, "qsa_out_f32", trace.out);
+        put(layer, "qsa_sum", trace.sum);
         put(layer, "qsa_o", o);
         return project(w.o, d, qrow, o);
     }
@@ -346,7 +352,11 @@ struct HostDecoder::Impl {
         const auto value = project(ple_value, d, d, e);
         put(layer, "ple_key", key);
         put(layer, "ple_value", value);
-        ple_update(s, h.data(), key.data(), value.data(), ple_norm_key, ple_norm_query, ple_norm_conv, ple_conv, ple_ring.data(), pos);
+        PleTrace trace;
+        ple_update(s, h.data(), key.data(), value.data(), ple_norm_key, ple_norm_query, ple_norm_conv, ple_conv, ple_ring.data(), pos, &trace);
+        put(layer, "ple_dot", std::vector<float>(trace.dot, trace.dot + kStreams));
+        put(layer, "ple_gate", std::vector<uint16_t>(trace.gate, trace.gate + kStreams));
+        put(layer, "ple_conv_f32", trace.conv);
         put(layer, "ple_stream", h);
     }
 };
@@ -490,6 +500,7 @@ bool HostDecoder::step(int64_t token, StepResult &out, StageSink *sink, std::str
     const int layers = static_cast<int>(s.qsa.size());
     m.history.push_back(token);
     std::vector<uint16_t> h(all), n(all), res(all), x, xn, inj, sub;
+    std::vector<float> rms(s.streams);  // the inverse RMS of the norm in n, per stream
     for (uint32_t st = 0; st < s.streams; ++st) memcpy(h.data() + st * d, m.embed + static_cast<size_t>(token) * d, d * 2);
     m.put(-1, "embed", h);
     bool ok = true;
@@ -499,28 +510,28 @@ bool HostDecoder::step(int64_t token, StepResult &out, StageSink *sink, std::str
         const uint16_t *forced = forcing ? forcing->layer_input(m.pos, il) : nullptr;
         if (forced) h.assign(forced, forced + all);
         if (ple) m.ple(il, h);
-        if (il == 0 || ple) hc_norm(s, h.data(), w.attn.norm, NormOrder::kColumns, n.data());
-        else if (forced) hc_norm(s, h.data(), w.attn.norm, NormOrder::kPacks, n.data());
-        m.mix(il, "attn", w.attn, n, x, &inj);
+        if (il == 0 || ple) hc_norm(s, h.data(), w.attn.norm, NormOrder::kColumns, n.data(), rms.data());
+        else if (forced) hc_norm(s, h.data(), w.attn.norm, NormOrder::kPacks, n.data(), rms.data());
+        m.mix(il, "attn", w.attn, n, rms, x, &inj);
         const auto att = s.qsa[il] ? m.qsa(il, x) : m.gdn(il, x);
         m.put(il, "attn_out", att);
         hc_combine(s, h.data(), att.data(), inj.data(), res.data());
         m.put(il, "attn_stream", res);
-        hc_norm(s, res.data(), w.mlp.norm, NormOrder::kPacks, n.data());
-        m.mix(il, "mlp", w.mlp, n, xn, &inj);
+        hc_norm(s, res.data(), w.mlp.norm, NormOrder::kPacks, n.data(), rms.data());
+        m.mix(il, "mlp", w.mlp, n, rms, xn, &inj);
         ok = m.moe(il, xn, sub, err);
         if (!ok) break;
         hc_combine(s, res.data(), sub.data(), inj.data(), h.data());
         m.put(il, "stream", h);
-        if (il + 1 == layers) hc_norm(s, h.data(), m.mixer.norm, NormOrder::kPacks, n.data());
-        else if (static_cast<uint32_t>(il + 1) != s.ple_layer) hc_norm(s, h.data(), m.layers[il + 1].attn.norm, NormOrder::kPacks, n.data());
+        if (il + 1 == layers) hc_norm(s, h.data(), m.mixer.norm, NormOrder::kPacks, n.data(), rms.data());
+        else if (static_cast<uint32_t>(il + 1) != s.ple_layer) hc_norm(s, h.data(), m.layers[il + 1].attn.norm, NormOrder::kPacks, n.data(), rms.data());
     }
     if (ok) {
         if (const uint16_t *forced = forcing ? forcing->layer_input(m.pos, layers) : nullptr) {
             h.assign(forced, forced + all);
-            hc_norm(s, h.data(), m.mixer.norm, NormOrder::kPacks, n.data());
+            hc_norm(s, h.data(), m.mixer.norm, NormOrder::kPacks, n.data(), rms.data());
         }
-        m.mix(layers, "final", m.mixer, n, xn, nullptr);
+        m.mix(layers, "final", m.mixer, n, rms, xn, nullptr);
         out.logits.resize(s.vocab);
         gemv_rounded(m.head, s.vocab, d, xn.data(), out.logits.data(), m.threads);
         m.put(layers, "logits", out.logits);

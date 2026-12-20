@@ -15,6 +15,10 @@
 // values (the recurrent state, normalized GDN keys and queries, indexer scores, the attention
 // output between key blocks) stay FP32. B(x) below means rounding to BF16, ties to even.
 //
+// The product of two BF16 values is exact in FP32, so a fused and a separate multiply-add give
+// the same bits wherever both factors are BF16 words. The comments below say FMA where the
+// CUDA kernel does; it changes a result only where a factor is a real FP32 value.
+//
 // Sum orders are written for the block sizes of the CUDA kernels and depend on the vector
 // length only through the counts named at each function. shape_supported lists the limits.
 
@@ -121,8 +125,9 @@ void gdn_recurrence(const ModelShape &s, const GdnInputs &in, float *state, uint
 
 // Per value head: nx = B(o * rsqrt(sum(o^2) * fp32(1 / linear_dim) + eps)) with block_sum over
 // the head's squares, wx = B(nx * w), out = B(wx * sigmoid(z)). norm_w is [linear_dim].
+// inv_rms_opt takes the rsqrt of every head.
 void gdn_output(const ModelShape &s, const uint16_t *o, const uint16_t *z, const uint16_t *norm_w,
-                uint16_t *out);
+                uint16_t *out, float *inv_rms_opt = nullptr);
 
 // ---- QSA and its indexer
 
@@ -135,7 +140,7 @@ void rope_row(const ModelShape &s, int64_t pos, uint16_t *cos_sin);
 // else B(B(n_i c) + B(n_{i-half} s)). cos_sin null: no rotation. The squares go through
 // block_sum, one value a thread.
 void norm_rope(const ModelShape &s, const uint16_t *x, uint32_t dim, const uint16_t *w,
-               const uint16_t *cos_sin, uint16_t *out);
+               const uint16_t *cos_sin, uint16_t *out, float *inv_rms_opt = nullptr);
 
 // qraw is q_proj's output, per head head_dim query values then head_dim gate values. kraw is
 // k_proj's output. q [heads][head_dim], gate the same, k [kv_heads][head_dim].
@@ -163,6 +168,12 @@ void idx_scores(const ModelShape &s, const uint16_t *iq, const uint16_t *pooled,
 // last complete group. scores holds G values and is read only when G > T.
 void idx_select(const ModelShape &s, const float *scores, int64_t pos, std::vector<int32_t> &tokens);
 
+// The FP32 values of an attention call that its BF16 output hides.
+struct AttentionTrace {
+    std::vector<float> out;  // [heads][head_dim]: D before its rounding and the gate
+    std::vector<float> sum;  // [heads]: the softmax sum after the last block
+};
+
 // Attention of every query head over the selected tokens, then the output gate. keys and
 // values are the caches, [position][kv_heads][head_dim]; `tokens` is idx_select's list. It
 // holds pos unless pos completes a group that was not selected. Per query head and per block
@@ -176,7 +187,8 @@ void idx_select(const ModelShape &s, const float *scores, int64_t pos, std::vect
 // When the block holding pos has no selected token, that last step runs with O = 0 and r = 1.
 // o[h][d] = B(B(D) * B(sigmoid(gate))).
 void qsa_attention(const ModelShape &s, const uint16_t *q, const uint16_t *gate, const uint16_t *keys,
-                   const uint16_t *values, const int32_t *tokens, size_t count, int64_t pos, uint16_t *o);
+                   const uint16_t *values, const int32_t *tokens, size_t count, int64_t pos, uint16_t *o,
+                   AttentionTrace *trace = nullptr);
 
 // sum + the block's 128 probabilities: per group of 32 columns, four partial sums (partial j
 // takes columns 2 j, 2 j + 1, 2 j + 8, 2 j + 9, 2 j + 16, ... in order from 0), combined as
@@ -184,6 +196,14 @@ void qsa_attention(const ModelShape &s, const uint16_t *q, const uint16_t *gate,
 float softmax_block_sum(float sum, const float *p);
 
 // ---- N-gram (PLE) update
+
+// What an n-gram update computes before its last roundings.
+struct PleTrace {
+    float dot[kStreams] = {};       // the block_sum of the rounded products, per stream
+    uint16_t g[kStreams] = {};      // the scaled dot product
+    uint16_t gate[kStreams] = {};
+    std::vector<float> conv;        // [streams * hidden]: the convolution before its rounding
+};
 
 // One position's update of the four streams x, in place.
 //   per stream: kn = norm(key), qn = norm(x)   (hc_norm's kColumns order, each rounded)
@@ -196,6 +216,6 @@ float softmax_block_sum(float sum, const float *p);
 // streams * hidden words, U of position p in row p % kPleRing; this call writes row pos.
 void ple_update(const ModelShape &s, uint16_t *x, const uint16_t *key, const uint16_t *val,
                 const uint16_t *norm_key, const uint16_t *norm_query, const uint16_t *norm_conv,
-                const uint16_t *conv_w, uint16_t *ring, int64_t pos);
+                const uint16_t *conv_w, uint16_t *ring, int64_t pos, PleTrace *trace = nullptr);
 
 }  // namespace stbl::models::qwen4_moe::metal::reference

@@ -189,6 +189,16 @@ static void test_norm(const ModelShape &s) {
     hc_norm(s, lost.data(), w.data(), NormOrder::kColumns, a.data(), ia);
     hc_norm(s, lost.data(), w.data(), NormOrder::kPacks, b.data(), ib);
     CHECK(ib[0] == rsqrt_ref(16777216.0f * (1.0f / dim) + 1e-6f) && ia[0] < ib[0]);
+    // Many vectors: a product associated another way differs in one word of some hundred thousand.
+    size_t differing = 0;
+    for (uint64_t seed = 0; seed < 48; ++seed) {
+        const auto xv = make_dense_bf16_vec(all, 1000 + seed, 4.0f), wv = make_dense_bf16_vec(all, 2000 + seed, 0.5f);
+        std::vector<uint16_t> got(all);
+        float inv[4];
+        hc_norm(s, xv.data(), wv.data(), NormOrder::kPacks, got.data(), inv);
+        for (uint32_t c = 0; c < all; ++c) differing += got[c] != word((val(xv[c]) * inv[c / dim]) * (1.0f + val(wv[c])));
+    }
+    CHECK(differing == 0);
     // Ones with a zero weight keep their value.
     std::vector<uint16_t> ones(all, 0x3f80), zero(all, 0), out(all);
     hc_norm(s, ones.data(), zero.data(), NormOrder::kPacks, out.data());
@@ -213,10 +223,15 @@ static void test_mix(const ModelShape &s) {
     CHECK(near(x, want_x, 3.0, 4, "hc_mix"));
     CHECK(near(act, want_act, 3.0, 2, "lowrank_act"));
     CHECK(near(inj, want_inj, 2.0, 2, "inject"));
-    // The exact steps for one column and one coefficient.
-    float total = 0.0f;
-    for (uint32_t st = 0; st < 4; ++st) total = total + rnd(rnd(sigmoid_ref(val(gate[st * dim + 5]))) * val(n[st * dim + 5]));
-    CHECK(x[5] == word(total * 0.25f));
+    // The exact steps of kq_hc_mix for every column and one coefficient.
+    for (uint32_t c = 0; c < dim; ++c) {
+        float total = 0.0f;
+        for (uint32_t st = 0; st < 4; ++st) total = total + rnd(rnd(sigmoid_ref(val(gate[st * dim + c]))) * val(n[st * dim + c]));
+        if (x[c] != word(total * 0.25f)) {
+            CHECK(x[c] == word(total * 0.25f));
+            break;
+        }
+    }
     CHECK(inj[2] == word(2.0f * rnd(sigmoid_ref(rnd(val(inject[2]) * 0.25f)))));
     CHECK(act[3] == word(silu_ref(rnd(val(down[3]) * 0.25f))));
     // Without an inject projection only x is written.
@@ -257,6 +272,16 @@ static void test_gdn(const ModelShape &s) {
                 if (p >= 0) a += double(val(inputs[p][c])) * val(w[c * 4 + t]);
             }
             want[c] = a / (1.0 + std::exp(-a));
+            // kq_gdn_conv: the window oldest first, products and sums apart, two roundings.
+            float acc = 0.0f;
+            for (int t = 0; t < 4; ++t) {
+                const int64_t p = pos - 3 + t;
+                acc = acc + (p < 0 ? 0.0f : val(inputs[p][c])) * val(w[c * 4 + t]);
+            }
+            if (out[c] != word(silu_ref(rnd(acc)))) {
+                CHECK(out[c] == word(silu_ref(rnd(acc))));
+                break;
+            }
         }
         CHECK(near(out, want, 3.0, 3, "gdn_conv"));
         convs.push_back(out);
@@ -294,6 +319,17 @@ static void test_gdn(const ModelShape &s) {
                 CHECK(std::fabs(got - math) <= 1e-5 * (std::fabs(math) + 1e-6));
             }
         }
+    }
+    {
+        // A head of small values: the 1e-6 under the root decides its norm.
+        std::vector<uint16_t> faint = convs[3];
+        for (uint32_t i = 0; i < hd; ++i) faint[i] = word(val(faint[i]) / 65536.0f), faint[kh * hd + i] = word(val(faint[kh * hd + i]) / 65536.0f);
+        GdnInputs small;
+        gdn_prep(s, faint.data(), big_a.data(), b.data(), a_log.data(), dt_bias.data(), small);
+        double sq = 0;
+        for (uint32_t i = 0; i < hd; ++i) sq += double(val(faint[kh * hd + i])) * val(faint[kh * hd + i]);
+        CHECK(sq < 1e-5 && std::fabs(small.k[7] - val(faint[kh * hd + 7]) / std::sqrt(sq + 1e-6)) < 1e-6 * std::fabs(small.k[7]) + 1e-12);
+        CHECK(std::fabs(small.k[7]) < 0.9 * std::fabs(val(faint[kh * hd + 7]) / std::sqrt(sq)));
     }
     for (uint32_t h = 0; h < vh; ++h) {
         CHECK(!memcmp(in.v.data() + h * hd, convs[3].data() + (2 * kh + h) * hd, hd * 2));
@@ -362,13 +398,15 @@ static void test_gdn(const ModelShape &s) {
     const auto o = make_dense_bf16_vec(size_t(vh) * hd, 81, 2.0f), z = make_dense_bf16_vec(size_t(vh) * hd, 82, 5.0f);
     const auto norm_w = make_dense_bf16_vec(hd, 83, 1.5f);
     std::vector<uint16_t> gated(o.size());
-    gdn_output(s, o.data(), z.data(), norm_w.data(), gated.data());
+    std::vector<float> head_rms(vh);
+    gdn_output(s, o.data(), z.data(), norm_w.data(), gated.data(), head_rms.data());
     std::vector<double> want(o.size());
     for (uint32_t h = 0; h < vh; ++h) {
         double sq = 0;
         std::vector<float> squares(hd);
         for (uint32_t i = 0; i < hd; ++i) sq += double(val(o[h * hd + i])) * val(o[h * hd + i]), squares[i] = val(o[h * hd + i]) * val(o[h * hd + i]);
         const float r = rsqrt_ref(kernel_block_sum(squares.data(), hd) * (1.0f / hd) + 1e-6f);
+        CHECK(head_rms[h] == r);
         for (uint32_t i = 0; i < hd; ++i) {
             want[h * hd + i] = val(o[h * hd + i]) / std::sqrt(sq / hd + 1e-6) * val(norm_w[i]) / (1.0 + std::exp(-double(val(z[h * hd + i]))));
             CHECK(gated[h * hd + i] == word(rnd(rnd(val(o[h * hd + i]) * r) * val(norm_w[i])) * sigmoid_ref(val(z[h * hd + i]))));
@@ -392,18 +430,23 @@ static void test_rope(const ModelShape &s) {
     for (uint32_t i = 0; i < half; ++i) CHECK(row0[i] == 0x3f80 && row0[half + i] == 0);
     rope_row(s, 5, row.data());
     CHECK(row[0] == word(float(std::cos(5.0))) && row[half] == word(float(std::sin(5.0))));
+    // Pair 1 turns at theta^(-2 / rot): its angle at position 5, by the steps of the table.
+    const float angle = 5.0f * (1.0f / float(std::pow(double(s.rope_theta), double(2.0f / float(rot)))));
+    CHECK(row[1] == word(cos_ref(angle)) && row[half + 1] == word(sin_ref(angle)) && std::fabs(angle - 5.0 * std::pow(1e7, -2.0 / rot)) < 1e-5);
     const double freq = std::pow(double(s.rope_theta), -double(2 * (half - 1)) / rot);
     CHECK(std::fabs(val(row[half - 1]) - std::cos(5.0 * freq)) < 1e-2 && std::fabs(val(row[rot - 1]) - std::sin(5.0 * freq)) < 1e-2);
 
     const auto x = make_dense_bf16_vec(hd, 91, 3.0f), y = make_dense_bf16_vec(hd, 92, 3.0f), w = make_dense_bf16_vec(hd, 93, 0.25f);
     std::vector<uint16_t> plain(hd), at0(hd), xa(hd), ya(hd), xb(hd), yb(hd);
-    norm_rope(s, x.data(), hd, w.data(), nullptr, plain.data());
+    float head_rms = 0.0f;
+    norm_rope(s, x.data(), hd, w.data(), nullptr, plain.data(), &head_rms);
     norm_rope(s, x.data(), hd, w.data(), row0.data(), at0.data());
     CHECK(plain == at0);  // position 0 does not rotate
     std::vector<float> squares(hd);
     double sq = 0;
     for (uint32_t d = 0; d < hd; ++d) squares[d] = val(x[d]) * val(x[d]), sq += squares[d];
     const float r = rsqrt_ref(kernel_block_sum(squares.data(), hd) * (1.0f / hd) + 1e-6f);
+    CHECK(head_rms == r);
     std::vector<double> math(hd);
     for (uint32_t d = 0; d < hd; ++d) {
         CHECK(plain[d] == word((val(x[d]) * r) * (1.0f + val(w[d]))));
@@ -460,6 +503,15 @@ static void test_indexer(const ModelShape &s) {
     rope_row(s, 12, row.data());  // the group's first position
     norm_rope(s, mean.data(), id, kw.data(), row.data(), one.data());
     CHECK(one == pooled);
+    {
+        // Small keys: the mean's division by four is not hidden by the norm, whose 1e-6 now counts.
+        std::vector<uint16_t> faint(keys.size()), faint_mean(id), faint_pooled(id);
+        for (size_t i = 0; i < keys.size(); ++i) faint[i] = word(val(keys[i]) / 2048.0f);
+        idx_pool(s, faint.data(), kw.data(), 3, faint_pooled.data());
+        for (uint32_t d = 0; d < id; ++d) faint_mean[d] = word(val(mean[d]) / 2048.0f);
+        norm_rope(s, faint_mean.data(), id, kw.data(), row.data(), one.data());
+        CHECK(one == faint_pooled && faint_pooled != pooled);
+    }
 
     const size_t groups = 9;
     const auto pool = make_dense_bf16_vec(groups * id, 105, 1.0f);
@@ -527,7 +579,7 @@ static void test_select() {
 // kq_qsa_sdpa.cuh and each MMA written as its FMA chain: 128 columns a block, -inf where a key
 // is not selected.
 static std::vector<float> kernel_attention(const ModelShape &s, const uint16_t *q, const uint16_t *keys, const uint16_t *values,
-                                           uint32_t kv, const std::vector<int32_t> &sel, int64_t pos) {
+                                           uint32_t kv, const std::vector<int32_t> &sel, int64_t pos, float &final_sum) {
     const uint32_t hd = s.head_dim;
     const float scale = 1.0f / std::sqrt(float(hd));
     float m = -INFINITY, sum = 0.0f;
@@ -578,6 +630,7 @@ static std::vector<float> kernel_attention(const ModelShape &s, const uint16_t *
         i0 = i1;
     }
     if (done < last) for (uint32_t d = 0; d < hd; ++d) D[d] = qsdpa::out_tail<0>(D[d], ssum);
+    final_sum = sum;
     return D;
 }
 
@@ -603,11 +656,17 @@ static void test_attention(const ModelShape &s) {
     cases.push_back({511, {4, 5, 6, 7, 130, 131, 132, 133}});                      // the last block holds none
     cases.push_back({140, {8, 9, 10, 11, 136, 137, 138, 139, 140}});
     for (const Case &c : cases) {
-        std::vector<uint16_t> o(size_t(s.heads) * hd);
-        qsa_attention(s, q.data(), gate.data(), keys.data(), values.data(), c.tokens.data(), c.tokens.size(), c.pos, o.data());
+        std::vector<uint16_t> o(size_t(s.heads) * hd), untraced(o.size());
+        AttentionTrace trace;
+        qsa_attention(s, q.data(), gate.data(), keys.data(), values.data(), c.tokens.data(), c.tokens.size(), c.pos, o.data(), &trace);
+        qsa_attention(s, q.data(), gate.data(), keys.data(), values.data(), c.tokens.data(), c.tokens.size(), c.pos, untraced.data());
+        CHECK(o == untraced);
         for (uint32_t h = 0; h < s.heads; ++h) {
             const uint32_t kv = h / per_kv;
-            const auto D = kernel_attention(s, q.data() + h * hd, keys.data(), values.data(), kv, c.tokens, c.pos);
+            float kernel_sum = 0.0f;
+            const auto D = kernel_attention(s, q.data() + h * hd, keys.data(), values.data(), kv, c.tokens, c.pos, kernel_sum);
+            // The FP32 output and sum show a changed multiply-add or sum order that BF16 words hide.
+            CHECK(!memcmp(D.data(), trace.out.data() + size_t(h) * hd, hd * sizeof(float)) && trace.sum[h] == kernel_sum);
             // The plain form: softmax of q . k / sqrt(head_dim) over the tokens, times the values.
             std::vector<double> logits, math(hd, 0.0);
             double top = -1e300, total = 0;
@@ -635,9 +694,14 @@ static void test_attention(const ModelShape &s) {
         }
     }
     // The softmax sum's order, on values that separate it from a left-to-right sum.
+    // Columns 4 and 6 belong to the third and fourth partial sums: added to each other first
+    // they reach half a unit of 1.0, added to it one at a time they are lost.
     float p[128] = {};
-    p[0] = 1.0f, p[2] = 1e-8f, p[4] = 1e-8f, p[6] = 1e-8f;
-    CHECK(softmax_block_sum(0.0f, p) == (1.0f + 1e-8f) + (1e-8f + 1e-8f));
+    p[0] = 1.0f, p[4] = 4e-8f, p[6] = 4e-8f;
+    CHECK(softmax_block_sum(0.0f, p) == std::nextafter(1.0f, 2.0f));
+    float later[128] = {};
+    later[32] = 3.0f;  // the groups of 32 columns join the running sum in order
+    CHECK(softmax_block_sum(std::ldexp(1.0f, 25), later) == std::ldexp(1.0f, 25) + 4.0f && softmax_block_sum(0.5f, later) == 3.5f);
     const auto pr = random_floats(128, 115, 1.0f);
     std::vector<float> pa(128);
     for (int i = 0; i < 128; ++i) pa[i] = std::fabs(pr[i]);
@@ -654,11 +718,69 @@ static void test_ple(const ModelShape &s) {
     const auto conv_w = make_dense_bf16_vec(all * 4, 124, 0.5f);
     std::vector<uint16_t> ring(size_t(kPleRing) * all, 0);
     std::vector<std::vector<double>> u_math;  // the normed gated values of every position
+    std::vector<std::vector<uint16_t>> u_words;
+    const float inv = 1.0f / float(std::sqrt(double(dim)));
     for (int64_t pos = 0; pos < 13; ++pos) {
         const auto x0 = make_dense_bf16_vec(all, 130 + pos, 3.0f), key = make_dense_bf16_vec(all, 150 + pos, 2.0f);
         const auto value = make_dense_bf16_vec(dim, 170 + pos, 2.0f);
-        std::vector<uint16_t> x = x0;
-        ple_update(s, x.data(), key.data(), value.data(), nk.data(), nq.data(), nu.data(), conv_w.data(), ring.data(), pos);
+        std::vector<uint16_t> x = x0, untraced = x0, ring_copy = ring;
+        PleTrace trace;
+        ple_update(s, x.data(), key.data(), value.data(), nk.data(), nq.data(), nu.data(), conv_w.data(), ring.data(), pos, &trace);
+        ple_update(s, untraced.data(), key.data(), value.data(), nk.data(), nq.data(), nu.data(), conv_w.data(), ring_copy.data(), pos);
+        CHECK(untraced == x && ring_copy == ring);
+        // kq_ple_gate of kernels_ple.cu: 256 threads a stream, thread t the columns t + 256 i.
+        std::vector<uint16_t> kernel_x(all), kernel_v(all), kernel_u(all);
+        for (uint32_t st = 0; st < 4; ++st) {
+            const uint32_t seg = st * dim;
+            float sk[256], sq[256], dots[256], su[256];
+            for (int t = 0; t < 256; ++t) {
+                sk[t] = sq[t] = 0.0f;
+                for (uint32_t i = 0; i < dim / 256; ++i) {
+                    const float kv = val(key[seg + t + 256 * i]), qv = val(x0[seg + t + 256 * i]);
+                    sk[t] = sk[t] + kv * kv, sq[t] = sq[t] + qv * qv;
+                }
+            }
+            const float rk = rsqrt_ref(kernel_block_sum(sk, 256) * (1.0f / dim) + 1e-6f), rq = rsqrt_ref(kernel_block_sum(sq, 256) * (1.0f / dim) + 1e-6f);
+            for (int t = 0; t < 256; ++t) {
+                dots[t] = 0.0f;
+                for (uint32_t i = 0; i < dim / 256; ++i) {
+                    const uint32_t c = seg + t + 256 * i;
+                    const float kn = rnd((val(key[c]) * rk) * (1.0f + val(nk[c]))), qn = rnd((val(x0[c]) * rq) * (1.0f + val(nq[c])));
+                    dots[t] = dots[t] + rnd(kn * qn);
+                }
+            }
+            const float g0 = kernel_block_sum(dots, 256);
+            const float g = rnd(rnd(g0) * inv);
+            const float sg = g > 0.0f ? 1.0f : (g < 0.0f ? -1.0f : 0.0f);
+            const float gate = rnd(sigmoid_ref(rnd(sqrtf(fmaxf(fabsf(g), rnd(1e-6f)))) * sg));
+            CHECK(trace.dot[st] == g0 && trace.g[st] == word(g) && trace.gate[st] == word(gate));
+            for (int t = 0; t < 256; ++t) {
+                su[t] = 0.0f;
+                for (uint32_t i = 0; i < dim / 256; ++i) {
+                    const uint32_t c = t + 256 * i;
+                    kernel_v[seg + c] = word(gate * val(value[c]));
+                    su[t] = su[t] + val(kernel_v[seg + c]) * val(kernel_v[seg + c]);
+                }
+            }
+            const float ru = rsqrt_ref(kernel_block_sum(su, 256) * (1.0f / dim) + 1e-6f);
+            for (uint32_t c = 0; c < dim; ++c) kernel_u[seg + c] = word((val(kernel_v[seg + c]) * ru) * (1.0f + val(nu[seg + c])));
+        }
+        u_words.push_back(kernel_u);
+        // kq_ple_conv: the taps at pos - 9, - 6, - 3 and pos, one FMA each from zero.
+        bool conv_same = true;
+        for (uint32_t c = 0; c < all; ++c) {
+            float a = 0.0f;
+            for (int tap = 0; tap < 4; ++tap) {
+                const int64_t q = pos - (3 - tap) * 3;
+                a = fmaf(q < 0 ? 0.0f : val(u_words[q][c]), val(conv_w[c * 4 + tap]), a);
+            }
+            conv_same = conv_same && trace.conv[c] == a;
+            const float cv = rnd(a), act = rnd(silu_ref(cv));
+            kernel_x[c] = word(val(x0[c]) + rnd(val(kernel_v[c]) + act));
+        }
+        CHECK(conv_same);
+        CHECK(same(x, kernel_x, "ple_update"));
+        CHECK(same(std::vector<uint16_t>(ring.begin() + (pos % kPleRing) * all, ring.begin() + (pos % kPleRing + 1) * all), kernel_u, "ple ring"));
         std::vector<double> want(all), u(all), v(all);
         for (uint32_t st = 0; st < 4; ++st) {
             double sk = 0, sq = 0, g = 0, su = 0;
