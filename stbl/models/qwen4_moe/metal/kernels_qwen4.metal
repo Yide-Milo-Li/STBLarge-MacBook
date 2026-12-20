@@ -495,7 +495,7 @@ struct NormRopeParams {
 
 // The (1 + w) RMSNorm of a head and the rotary step on its first `rotary` values, one
 // threadgroup of `dim` threads a head. With n = B((x * r) * (1 + w)), r as in qw_gdn_output,
-// and half = rotary / 2, f = i % half:
+// and half = rotary / 2 (`pairs` below: half is a type of the language), f = i % half:
 //   i < half:    out = B(B(n[i] c[f]) + B(-n[i + half] s[f]))
 //   i < rotary:  out = B(B(n[i] c[f]) + B(n[i - half] s[f]))
 //   otherwise:   out = n[i]
@@ -541,12 +541,12 @@ kernel void qw_norm_rope(device const ushort *x [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     ushort result = n;
     if (t < p.rotary) {
-        const uint half = p.rotary >> 1;
-        const uint f = t % half;
+        const uint pairs = p.rotary >> 1;
+        const uint f = t % pairs;
         const float c = bf16_to_f32(cos_sin[f]);
-        const float sn = bf16_to_f32(cos_sin[half + f]);
+        const float sn = bf16_to_f32(cos_sin[pairs + f]);
         const float a = bf16_round(bf16_to_f32(n) * c);
-        const float other = t < half ? -bf16_to_f32(normed[t + half]) : bf16_to_f32(normed[t - half]);
+        const float other = t < pairs ? -bf16_to_f32(normed[t + pairs]) : bf16_to_f32(normed[t - pairs]);
         const float b = bf16_round(other * sn);
         result = f32_to_bf16_rne(a + b);
     }
@@ -678,13 +678,13 @@ kernel void qw_qsa_attention(device const ushort *q [[buffer(0)]],
         device const uint *entry = blocks + QW_BLOCK_WORDS * e;
         const uint block = entry[0];
         const bool selected = t < QW_KEY_BLOCK && ((entry[1u + (t >> 5)] >> (t & 31u)) & 1u) != 0u;
-        const bool any = (entry[1] | entry[2] | entry[3] | entry[4]) != 0u;
+        const bool occupied = (entry[1] | entry[2] | entry[3] | entry[4]) != 0u;
         const bool first = block == 0u;
         const bool closing = block == p.last;
         device float *tr = trace + (ulong(head) * ulong(p.entries) + ulong(e)) * ulong(QW_ATTN_TRACE);
         float rescale = 1.0f;
         float block_out = 0.0f;
-        if (any) {
+        if (occupied) {
             if (t < QW_KEY_BLOCK) {
                 float y = neg_inf;
                 if (selected) {
@@ -738,7 +738,7 @@ kernel void qw_qsa_attention(device const ushort *q [[buffer(0)]],
         const float a = 1.0f / (sum == 0.0f ? 1.0f : sum);
         if (!closing) {
             d_out = first ? block_out : fma(rescale, d_out, block_out);
-        } else if (first && any) {
+        } else if (first && occupied) {
             d_out = a * block_out;
         } else {
             const float ar = a * rescale;
