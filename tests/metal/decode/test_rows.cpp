@@ -135,6 +135,17 @@ void reader_cases(bool uncached) {
     check(reader.wait(ticket, -1, error) == RowWait::kReady && same(slow, got), "a stalled row did not land");
     check(reader.stats().failed == 3, "failed row count");
 
+    // Two rows of a ticket that both fail: the ticket reports the first. One thread reads them in order.
+    {
+        RowReader single(faults, 1);
+        std::vector<RowRead> both = {{1, 5005, 4, nullptr}, {1, 5010, 4, nullptr}};
+        uint8_t sink[8];
+        both[0].dst = sink, both[1].dst = sink + 4;
+        check(single.wait(single.submit(both.data(), both.size()), -1, error) == RowWait::kFailed && has(error, "offset 5005"),
+              "the first of two failed rows: " + error);
+        check(single.stats().failed == 2, "two failed rows");
+    }
+
     files.close();
     for (const char *name : {"/a.bin", "/b.bin"}) unlink((dir + name).c_str());
     rmdir(dir.c_str());
@@ -243,6 +254,9 @@ void checkpoint_rows(const std::string &dir, const std::string &ids_path, size_t
     check(!plan_token_rows(s, wrong, ids.data(), 0, e.data(), ngram.data(), reads, rows, why), "short embedding range accepted");
     wrong = src, wrong.ngrams.pop_back();
     check(!plan_token_rows(s, wrong, ids.data(), 0, e.data(), ngram.data(), reads, rows, why), "missing shard accepted");
+    wrong = src;
+    for (auto &shard : wrong.ngrams) shard.length -= 2;
+    check(!plan_token_rows(s, wrong, ids.data(), 0, e.data(), ngram.data(), reads, rows, why) && has(why, "row count"), "short shards accepted");
 
     std::sort(ticket_us.begin(), ticket_us.end());
     const RowStats stats = reader.stats();
