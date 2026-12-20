@@ -1,0 +1,592 @@
+#include "models/qwen4_moe/metal/decoder.h"
+
+#include <string.h>
+
+#include <algorithm>
+#include <chrono>
+#include <utility>
+
+#include "models/qwen4_moe/metal/resident_stage.h"
+
+namespace stbl::models::qwen4_moe::metal {
+
+namespace {
+
+using namespace stbl::metal::compute;
+namespace cache = stbl::metal::cache;
+namespace engine = stbl::metal::engine;
+using Clock = std::chrono::steady_clock;
+
+double us_since(Clock::time_point t0) {
+    return std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
+}
+
+uint64_t align16(uint64_t n) {
+    return (n + 15ull) & ~15ull;
+}
+
+bool refuse(std::string &error, const std::string &why) {
+    error = why;
+    return false;
+}
+
+// The five tensors of a layer that load_layer_residents stages in the MoE sublayer's own form.
+const char *const kMoeResidents[] = {"gate.weight", "shared_expert_gate.weight", "shared_expert.gate_proj.weight",
+                                     "shared_expert.up_proj.weight", "shared_expert.down_proj.weight"};
+
+}  // namespace
+
+Qwen4Decoder::~Qwen4Decoder() = default;
+
+MoeSublayerShape Qwen4Decoder::moe_shape() const {
+    const ModelShape &s = weights_.shape;
+    MoeSublayerShape shape;
+    shape.routed.hidden = static_cast<int32_t>(s.hidden);
+    shape.routed.inter = static_cast<int32_t>(s.inter);
+    shape.routed.num_experts = s.experts;
+    shape.routed.top_k = s.top_k;
+    shape.shared_inter = static_cast<int32_t>(s.shared_inter);
+    return shape;
+}
+
+const DeviceBuffer *Qwen4Decoder::tensor(const std::string &name) const {
+    const auto it = weights_.resident.find(name);
+    return it == weights_.resident.end() ? nullptr : &it->second;
+}
+
+bool Qwen4Decoder::open(const Dispatcher &dispatcher,
+                        const stbl::metal::weights::WeightStore &store,
+                        ExpertStream &stream,
+                        DecodeWeights &&weights,
+                        const Qwen4DecoderConfig &config,
+                        std::unique_ptr<Qwen4Decoder> &out,
+                        std::string &error) {
+    out.reset();
+    error.clear();
+    std::unique_ptr<Qwen4Decoder> r(new Qwen4Decoder(dispatcher, stream));
+    r->config_ = config;
+    r->weights_ = std::move(weights);
+    const ModelShape &s = r->weights_.shape;
+    r->layers_ = static_cast<uint32_t>(s.qsa.size());
+    const RoutedShape &have = stream.config().shape;
+    const MoeSublayerShape moe = r->moe_shape();
+    if (moe.routed.hidden != have.hidden || moe.routed.inter != have.inter || moe.routed.num_experts != have.num_experts ||
+        moe.routed.top_k != have.top_k) {
+        return refuse(error, "the decoder's routed shape is not the stream's");
+    }
+    if (r->layers_ == 0 || r->layers_ != stream.catalog().layers()) {
+        return refuse(error, "the model has " + std::to_string(r->layers_) + " layers, the expert store " +
+                                 std::to_string(stream.catalog().layers()));
+    }
+    if (s.ple_layer >= r->layers_) return refuse(error, "the n-gram layer is not a layer of the model");
+    if (config.context == 0) return refuse(error, "a context of no positions");
+    if (config.row_threads == 0) return refuse(error, "the row reader needs a thread");
+
+    ComputeError cerr;
+    LayerResidentOffsets resident;
+    if (!moe_sublayer_layout(moe, config.moe_trace, r->layout_.moe, cerr) || !layer_resident_offsets(moe, resident, cerr)) {
+        return refuse(error, cerr.format());
+    }
+    const uint64_t resident_stride = align16(resident.total_bytes);
+    if (!dispatcher.alloc_shared(r->layers_ * resident_stride, r->residents_, cerr)) {
+        return refuse(error, "the MoE residents' buffer: " + cerr.format());
+    }
+    r->routers_.resize(r->layers_);
+    r->shareds_.resize(r->layers_);
+    uint8_t *staged = static_cast<uint8_t *>(r->residents_.contents());
+    for (uint32_t layer = 0; layer < r->layers_; ++layer) {
+        LayerResidents residents;
+        const uint64_t offset = layer * resident_stride;
+        if (!load_layer_residents(store, layer, moe, residents, cerr) ||
+            !copy_layer_residents(residents, moe, staged + offset, resident_stride, cerr) ||
+            !describe_layer_residents(r->residents_, offset, moe, r->routers_[layer], r->shareds_[layer], cerr)) {
+            return refuse(error, "the residents of layer " + std::to_string(layer) + ": " + cerr.format());
+        }
+        // The sublayer reads the copies above, so the tensors staged one by one are dropped.
+        const std::string mlp = "model.language_model.layers." + std::to_string(layer) + ".mlp.";
+        for (const char *name : kMoeResidents) r->weights_.resident.erase(mlp + name);
+    }
+    if (!r->bind_weights(error) || !r->lay_out(error)) return false;
+    r->weight_bytes_ = r->residents_.bytes();
+    for (const auto &entry : r->weights_.resident) r->weight_bytes_ += entry.second.bytes();
+
+    if (!dispatcher.alloc_shared(r->layout_.work_bytes, r->work_, cerr) ||
+        !dispatcher.alloc_shared(r->layout_.state_bytes, r->state_, cerr) ||
+        !dispatcher.alloc_shared(align16(uint64_t{s.vocab} * 2), r->logits_, cerr)) {
+        return refuse(error, "the decoder's buffers: " + cerr.format());
+    }
+
+    // The row reads name files by their index in the reader's byte source.
+    std::vector<std::string> paths;
+    std::vector<stbl::metal::weights::FileId> ids;
+    const auto file_of = [&](const stbl::metal::weights::ByteRange &range) {
+        stbl::metal::weights::ByteRange mapped = range;
+        const auto it = std::find(ids.begin(), ids.end(), range.file_id);
+        mapped.file_id = static_cast<uint32_t>(it - ids.begin());
+        if (it == ids.end()) {
+            ids.push_back(range.file_id);
+            paths.push_back(store.file_path(range.file_id));
+        }
+        return mapped;
+    };
+    r->sources_.embedding = file_of(r->weights_.embedding);
+    for (const auto &range : r->weights_.ngrams) r->sources_.ngrams.push_back(file_of(range));
+    r->sources_.hash = r->weights_.hash();
+    std::string why;
+    if (!r->row_files_.open(paths, config.uncached_rows, why)) return refuse(error, "the row files: " + why);
+    r->rows_ = std::make_unique<engine::RowReader>(r->row_files_, config.row_threads);
+
+    r->routes_.resize(r->layers_);
+    r->qsa_entries_.assign(r->layers_, 0);
+    r->restart();
+    out = std::move(r);
+    return true;
+}
+
+bool Qwen4Decoder::bind_weights(std::string &error) {
+    const ModelShape &s = weights_.shape;
+    const uint64_t d = s.hidden, all = uint64_t{s.streams} * d, hd = s.head_dim, id = s.index_dim;
+    const uint64_t channels = (2ull * s.key_heads + s.value_heads) * s.linear_dim, v = uint64_t{s.value_heads} * s.linear_dim;
+    bool ok = true;
+    const auto get = [&](const std::string &name, uint64_t words) {
+        DeviceSpan span;
+        if (!ok) return span;
+        const auto it = weights_.resident.find(name);
+        if (it == weights_.resident.end() || it->second.bytes() != words * 2) {
+            ok = false;
+            error = (it == weights_.resident.end() ? "missing tensor " : "wrong size for ") + name;
+            return span;
+        }
+        span.buffer = &it->second;
+        return span;
+    };
+    const auto site = [&](const std::string &prefix, bool inject) {
+        SiteWeights w;
+        w.norm = get(prefix + "hc_norm.weight", all);
+        w.mix.down = get(prefix + "input_mix_weight_down.weight", s.lowrank * all);
+        w.mix.up = get(prefix + "input_mix_weight_up.weight", all * s.lowrank);
+        if (inject) w.mix.inject = get(prefix + "block_inject_weight.weight", s.streams * all);
+        return w;
+    };
+    const std::string root = "model.language_model.";
+    head_ = get("lm_head.weight", uint64_t{s.vocab} * d);
+    mixer_ = site(root + "hyper_connection_mixer.", false);
+    layer_weights_.resize(layers_);
+    for (uint32_t i = 0; i < layers_ && ok; ++i) {
+        LayerWeights &w = layer_weights_[i];
+        const std::string base = root + "layers." + std::to_string(i) + ".";
+        w.attn = site(base + "attn_hyper_connection.", true);
+        w.mlp = site(base + "mlp_hyper_connection.", true);
+        if (s.qsa[i]) {
+            const std::string a = base + "self_attn.";
+            w.qsa.q = get(a + "q_proj.weight", 2 * s.heads * hd * d);
+            w.qsa.k = get(a + "k_proj.weight", s.kv_heads * hd * d);
+            w.qsa.v = get(a + "v_proj.weight", s.kv_heads * hd * d);
+            w.qsa.o = get(a + "o_proj.weight", d * s.heads * hd);
+            w.qsa.index_qk = get(a + "indexer.index_qk_proj.weight", (s.index_heads + 1) * id * d);
+            w.qsa.q_norm = get(a + "q_norm.weight", hd);
+            w.qsa.k_norm = get(a + "k_norm.weight", hd);
+            w.qsa.index_q_norm = get(a + "indexer.q_layernorm.weight", id);
+            w.qsa.index_k_norm = get(a + "indexer.k_layernorm.weight", id);
+        } else {
+            const std::string a = base + "linear_attn.";
+            w.gdn.qkv = get(a + "in_proj_qkv.weight", channels * d);
+            w.gdn.z = get(a + "in_proj_z.weight", v * d);
+            w.gdn.a = get(a + "in_proj_a.weight", s.value_heads * d);
+            w.gdn.b = get(a + "in_proj_b.weight", s.value_heads * d);
+            w.gdn.out = get(a + "out_proj.weight", d * v);
+            w.gdn.conv = get(a + "conv1d.weight", channels * 4);
+            w.gdn.a_log = get(a + "A_log", s.value_heads);
+            w.gdn.dt_bias = get(a + "dt_bias", s.value_heads);
+            w.gdn.norm = get(a + "norm.weight", s.linear_dim);
+        }
+        if (i == s.ple_layer) {
+            const std::string p = base + "ple.";
+            ple_.key = get(p + "key_proj.weight", all * d);
+            ple_.value = get(p + "value_proj.weight", d * d);
+            ple_.norm_key = get(p + "norm_key.weight", all);
+            ple_.norm_query = get(p + "norm_query.weight", all);
+            ple_.norm_conv = get(p + "norm_conv.weight", all);
+            ple_.conv = get(p + "conv1d.weight", all * 4);
+        }
+    }
+    return ok;
+}
+
+bool Qwen4Decoder::lay_out(std::string &error) {
+    const ModelShape &s = weights_.shape;
+    ComputeError cerr;
+    const bool any_qsa = std::find(s.qsa.begin(), s.qsa.end(), true) != s.qsa.end();
+    const bool any_gdn = std::find(s.qsa.begin(), s.qsa.end(), false) != s.qsa.end();
+    if (!hc_mix_layout(s, layout_.mix, cerr) || !ple_layout(s, layout_.ple, cerr) ||
+        (any_gdn && (!gdn_layout(s, layout_.gdn, cerr) || !gdn_state_layout(s, layout_.gdn_state, cerr))) ||
+        (any_qsa && (!qsa_layout(s, config_.context, layout_.qsa, cerr) ||
+                     !qsa_state_layout(s, config_.context, layout_.qsa_state, cerr)))) {
+        return refuse(error, cerr.format());
+    }
+    uint64_t next = 0;
+    const auto take = [&](uint64_t bytes) {
+        const uint64_t offset = next;
+        next += align16(bytes);
+        return offset;
+    };
+    const uint64_t vec = uint64_t{s.hidden} * 2, streams = vec * s.streams;
+    const auto site = [&](bool inject) {
+        SiteArea a;
+        a.n = take(streams);
+        a.trace = take(kHcTraceBytes);
+        a.mix = take(layout_.mix.total_bytes);
+        a.x = take(vec);
+        if (inject) a.inj = take(uint64_t{s.streams} * 2);
+        return a;
+    };
+    layout_.layers.resize(layers_);
+    for (uint32_t i = 0; i < layers_; ++i) {
+        LayerArea &a = layout_.layers[i];
+        a.h = take(streams);
+        if (i == s.ple_layer) {
+            a.rows = take(vec);
+            a.ple = take(layout_.ple.total_bytes);
+            a.ple_out = take(streams);
+        }
+        a.attn = site(true);
+        a.body = take(s.qsa[i] ? layout_.qsa.total_bytes : layout_.gdn.total_bytes);
+        a.att = take(vec);
+        a.res = take(streams);
+        a.mlp = site(true);
+        a.moe = take(layout_.moe.total_bytes);
+        a.moe_out = take(vec);
+    }
+    layout_.final_h = take(streams);
+    layout_.final_site = site(false);
+    layout_.work_bytes = next;
+
+    next = 0;
+    layout_.state.resize(layers_);
+    for (uint32_t i = 0; i < layers_; ++i) {
+        layout_.state[i] = take(s.qsa[i] ? layout_.qsa_state.total_bytes : layout_.gdn_state.total_bytes);
+    }
+    layout_.ple_ring = take(ple_ring_bytes(s));
+    layout_.state_bytes = next;
+    return true;
+}
+
+void Qwen4Decoder::restart() {
+    const ModelShape &s = weights_.shape;
+    uint8_t *state = static_cast<uint8_t *>(state_.contents());
+    // The QSA caches are written before they are read. The recurrent states, the convolution
+    // histories and the n-gram ring are read from the first position on.
+    for (uint32_t i = 0; i < layers_; ++i) {
+        if (!s.qsa[i]) memset(state + layout_.state[i], 0, static_cast<size_t>(layout_.gdn_state.total_bytes));
+    }
+    memset(state + layout_.ple_ring, 0, static_cast<size_t>(ple_ring_bytes(s)));
+    position_ = 0;
+    history_.clear();
+}
+
+bool Qwen4Decoder::encode_routed(uint32_t layer, CommandBatch &batch, ComputeError &err) const {
+    const LayerArea &a = layout_.layers[layer];
+    const uint64_t vec = uint64_t{weights_.shape.hidden} * 2;
+    MoeSublayerRequest req;
+    req.shape = moe_shape();
+    req.parts = kMoePartRouted | kMoePartCombine;
+    if (!set_routes(req, routes_[layer], err)) return false;
+    req.slots = slots_.data();
+    req.slot_count = slots_.size();
+    req.gate_up_variant = config_.gate_up_variant;
+    req.down_variant = config_.down_variant;
+    req.shared = &shareds_[layer];
+    req.router = &routers_[layer];
+    req.input = &work_;
+    req.input_slice = work_.slice(a.mlp.x, vec);
+    req.scratch = &work_;
+    req.scratch_slice = work_.slice(a.moe, layout_.moe.total_bytes);
+    req.output = &work_;
+    req.output_slice = work_.slice(a.moe_out, vec);
+    req.trace_flags = config_.moe_trace;
+    MoeSublayerPlan plan;
+    return encode_moe_sublayer(disp_, batch, req, plan, err);
+}
+
+bool Qwen4Decoder::encode_entry(uint32_t layer, CommandBatch &batch, ComputeError &err) const {
+    const ModelShape &s = weights_.shape;
+    const LayerArea &a = layout_.layers[layer];
+    const LayerWeights &w = layer_weights_[layer];
+    const bool ple = layer == s.ple_layer;
+    if (layer > 0) {
+        // The write-back of the layer before. Its norm belongs to this layer's first site, which
+        // the n-gram layer takes after its update instead.
+        const LayerArea &prev = layout_.layers[layer - 1];
+        HcCombineNormView v;
+        v.combine.x = at(prev.res), v.combine.o = at(prev.moe_out), v.combine.inj = at(prev.mlp.inj), v.combine.out = at(a.h);
+        v.weight = w.attn.norm, v.n = at(a.attn.n), v.trace = at(a.attn.trace);
+        if (ple ? !encode_hc_combine(disp_, batch, s, v.combine, err) : !encode_hc_combine_norm(disp_, batch, s, v, err)) return false;
+    }
+    if (ple) {
+        PleView p;
+        p.weights = ple_;
+        p.x = at(a.h), p.rows = at(a.rows), p.ring = {&state_, layout_.ple_ring}, p.scratch = at(a.ple), p.out = at(a.ple_out);
+        p.position = position_;
+        if (!encode_ple(disp_, batch, s, p, err)) return false;
+    }
+    if (layer == 0 || ple) {
+        HcNormView n;
+        n.order = HcSumOrder::kColumns;
+        n.x = at(ple ? a.ple_out : a.h), n.weight = w.attn.norm, n.n = at(a.attn.n), n.trace = at(a.attn.trace);
+        if (!encode_hc_norm(disp_, batch, s, n, err)) return false;
+    }
+    HcMixView m;
+    m.weights = w.attn.mix;
+    m.n = at(a.attn.n), m.scratch = at(a.attn.mix), m.x = at(a.attn.x), m.inj = at(a.attn.inj);
+    return encode_hc_mix(disp_, batch, s, m, err);
+}
+
+QsaView Qwen4Decoder::qsa_view(uint32_t layer) const {
+    const LayerArea &a = layout_.layers[layer];
+    QsaView v;
+    v.weights = layer_weights_[layer].qsa;
+    v.x = at(a.attn.x), v.state = {&state_, layout_.state[layer]}, v.scratch = at(a.body), v.out = at(a.att);
+    v.position = position_, v.context = config_.context;
+    return v;
+}
+
+bool Qwen4Decoder::encode_attention(uint32_t layer, bool front, bool back, CommandBatch &batch, ComputeError &err) {
+    const ModelShape &s = weights_.shape;
+    const LayerArea &a = layout_.layers[layer];
+    if (!s.qsa[layer]) {
+        GdnView v;
+        v.weights = layer_weights_[layer].gdn;
+        v.x = at(a.attn.x), v.state = {&state_, layout_.state[layer]}, v.scratch = at(a.body), v.out = at(a.att);
+        v.position = position_;
+        return encode_gdn(disp_, batch, s, v, err);
+    }
+    const QsaView v = qsa_view(layer);
+    if (front && !encode_qsa_front(disp_, batch, s, v, err)) return false;
+    if (!back) return true;
+    // In one batch with the front part the list does not depend on the scores. After it, the
+    // host wrote the list from them before this call.
+    if (front && !qsa_write_blocks(s, v, qsa_entries_[layer], err)) return false;
+    return encode_qsa_attention(disp_, batch, s, v, qsa_entries_[layer], err);
+}
+
+bool Qwen4Decoder::encode_exit(uint32_t layer, CommandBatch &batch, ComputeError &err) const {
+    const ModelShape &s = weights_.shape;
+    const LayerArea &a = layout_.layers[layer];
+    const LayerWeights &w = layer_weights_[layer];
+    const uint64_t vec = uint64_t{s.hidden} * 2;
+    HcCombineNormView v;
+    v.combine.x = at(layer == s.ple_layer ? a.ple_out : a.h), v.combine.o = at(a.att), v.combine.inj = at(a.attn.inj);
+    v.combine.out = at(a.res);
+    v.weight = w.mlp.norm, v.n = at(a.mlp.n), v.trace = at(a.mlp.trace);
+    if (!encode_hc_combine_norm(disp_, batch, s, v, err)) return false;
+    HcMixView m;
+    m.weights = w.mlp.mix;
+    m.n = at(a.mlp.n), m.scratch = at(a.mlp.mix), m.x = at(a.mlp.x), m.inj = at(a.mlp.inj);
+    if (!encode_hc_mix(disp_, batch, s, m, err)) return false;
+
+    RouterRequest router;
+    router.shape = moe_shape();
+    router.router = &routers_[layer];
+    router.input = &work_;
+    router.input_slice = work_.slice(a.mlp.x, vec);
+    router.scratch = &work_;
+    router.scratch_slice = work_.slice(a.moe, layout_.moe.total_bytes);
+    router.trace_flags = config_.moe_trace;
+    RouterPlan router_plan;
+    if (!encode_router(disp_, batch, router, router_plan, err)) return false;
+
+    MoeSublayerRequest req;
+    req.shape = router.shape;
+    req.parts = kMoePartShared;
+    req.shared = &shareds_[layer];
+    req.router = &routers_[layer];
+    req.input = router.input;
+    req.input_slice = router.input_slice;
+    req.scratch = router.scratch;
+    req.scratch_slice = router.scratch_slice;
+    req.trace_flags = config_.moe_trace;
+    MoeSublayerPlan plan;
+    return encode_moe_sublayer(disp_, batch, req, plan, err);
+}
+
+bool Qwen4Decoder::encode_head(CommandBatch &batch, ComputeError &err) const {
+    const ModelShape &s = weights_.shape;
+    const LayerArea &last = layout_.layers[layers_ - 1];
+    const SiteArea &f = layout_.final_site;
+    HcCombineNormView v;
+    v.combine.x = at(last.res), v.combine.o = at(last.moe_out), v.combine.inj = at(last.mlp.inj), v.combine.out = at(layout_.final_h);
+    v.weight = mixer_.norm, v.n = at(f.n), v.trace = at(f.trace);
+    if (!encode_hc_combine_norm(disp_, batch, s, v, err)) return false;
+    HcMixView m;
+    m.weights = mixer_.mix;
+    m.n = at(f.n), m.scratch = at(f.mix), m.x = at(f.x);
+    if (!encode_hc_mix(disp_, batch, s, m, err)) return false;
+    return encode_projection(disp_, batch, s.vocab, s.hidden, head_, at(f.x), {&logits_, 0}, err);
+}
+
+bool Qwen4Decoder::fail(uint32_t layer, const char *stage, const std::string &why, std::string &error, bool uncertain) {
+    if (!lease_.empty()) {
+        // Only a batch that did not report its completion may still read the slots.
+        if (uncertain) stream_.cache().quarantine(lease_);
+        else stream_.cache().release(lease_);
+    }
+    failed_ = true;
+    error = "token at position " + std::to_string(position_) + ", layer " + std::to_string(layer) + ", stage " + stage + ": " + why;
+    return false;
+}
+
+bool Qwen4Decoder::submit(uint32_t layer, bool reads_slots, const Encode &encode, DecodeTokenReport &report, std::string &error) {
+    CommandBatch batch;
+    ComputeError cerr;
+    for (uint32_t attempt = 0;; ++attempt) {
+        const auto start = Clock::now();
+        if (!disp_.begin_batch(batch, cerr)) return fail(layer, "encode", cerr.format(), error);
+        std::string why;
+        // A replaced binding invalidates the whole submission: check the pinned slots again.
+        if (attempt && !stream_.ready_slots(lease_, slots_, why)) return fail(layer, "slots", why, error);
+        if (!encode(batch, cerr)) return fail(layer, "encode", cerr.format(), error);
+        report.encode_us += us_since(start);
+        if (reads_slots && hook_) hook_(position_, layer - 1, attempt, slots_);
+        if (disp_.commit(batch, cerr)) break;
+        if (cerr.field != "f11_binding" || attempt != 0 || !reads_slots) return fail(layer, "commit", cerr.format(), error);
+        ++report.rebuilt_batches;
+    }
+    GemvTiming timing;
+    if (!disp_.wait(batch, timing, cerr)) return fail(layer, "wait", cerr.format(), error, true);
+    ++report.batches;
+    report.dispatches += timing.dispatches;
+    report.gpu_us += timing.gpu_seconds * 1e6;
+    report.batch_us += timing.wall_seconds * 1e6;
+    return true;
+}
+
+bool Qwen4Decoder::step(int64_t token, int32_t &next, DecodeTokenReport &report, std::string &error) {
+    report = DecodeTokenReport{};
+    report.position = position_;
+    next = -1;
+    if (failed_) return refuse(error, "the decoder failed on an earlier token and takes no more");
+    const ModelShape &s = weights_.shape;
+    if (position_ >= config_.context) {
+        return refuse(error, "position " + std::to_string(position_) + " is past the context of " + std::to_string(config_.context));
+    }
+    const Clock::time_point token_start = Clock::now();
+    cache::ExpertCache &slots_cache = stream_.cache();
+    uint8_t *work = static_cast<uint8_t *>(work_.contents());
+    const uint64_t vec = uint64_t{s.hidden} * 2;
+
+    // The rows: the embedding into the first stream of layer 0, the n-gram rows into their layer.
+    history_.push_back(token);
+    engine::RowRead reads[kTokenRows];
+    uint8_t *embedding = work + layout_.layers[0].h;
+    std::string why;
+    if (!plan_token_rows(s, sources_, history_.data(), static_cast<int64_t>(position_), reinterpret_cast<uint16_t *>(embedding),
+                         reinterpret_cast<uint16_t *>(work + layout_.layers[s.ple_layer].rows), reads, ngram_rows_, why)) {
+        history_.pop_back();  // nothing was touched: the sequence can go on
+        return refuse(error, "token at position " + std::to_string(position_) + ": " + why);
+    }
+    const uint64_t embed_ticket = rows_->submit(reads, 1), ngram_ticket = rows_->submit(reads + 1, kNgramRows);
+    const auto await_rows = [&](uint64_t ticket, uint32_t layer) {
+        const auto start = Clock::now();
+        const engine::RowWait waited = rows_->wait(ticket, config_.row_wait_ms, why);
+        report.row_wait_us += us_since(start);
+        if (waited == engine::RowWait::kReady) return true;
+        return fail(layer, "rows", waited == engine::RowWait::kTimedOut ? "timed out" : why, error);
+    };
+    if (!await_rows(embed_ticket, 0)) return false;
+    for (uint32_t st = 1; st < s.streams; ++st) memcpy(embedding + st * vec, embedding, static_cast<size_t>(vec));
+
+    ComputeError cerr;
+    for (uint32_t layer = 0; layer < layers_; ++layer) {
+        if (layer == s.ple_layer && !await_rows(ngram_ticket, layer)) return false;
+        const LayerArea &a = layout_.layers[layer];
+        const bool split = s.qsa[layer] && qsa_selects(s, position_);
+        const Encode first = [&](CommandBatch &batch, ComputeError &err) {
+            return (layer == 0 || encode_routed(layer - 1, batch, err)) && encode_entry(layer, batch, err) &&
+                   encode_attention(layer, true, !split, batch, err) && (split || encode_exit(layer, batch, err));
+        };
+        if (!submit(layer, layer > 0, first, report, error)) return false;
+        auto start = Clock::now();
+        if (layer > 0) slots_cache.release(lease_);
+        report.lookup_us += us_since(start);
+        if (split) {
+            start = Clock::now();
+            if (!qsa_write_blocks(s, qsa_view(layer), qsa_entries_[layer], cerr)) return fail(layer, "select", cerr.format(), error);
+            report.select_us += us_since(start);
+            const Encode second = [&](CommandBatch &batch, ComputeError &err) {
+                return encode_attention(layer, false, true, batch, err) && encode_exit(layer, batch, err);
+            };
+            if (!submit(layer, false, second, report, error)) return false;
+        }
+
+        start = Clock::now();
+        const uint16_t *logits = reinterpret_cast<const uint16_t *>(work + a.moe + layout_.moe.logits_bf16);
+        const MoeSublayerShape moe = moe_shape();
+        if (!select_routes(logits, moe.routed, routes_[layer], nullptr, cerr)) return fail(layer, "select", cerr.format(), error);
+        report.select_us += us_since(start);
+
+        start = Clock::now();
+        cache::ExpertKey keys[kMaxRoutedExperts];
+        for (uint32_t rank = 0; rank < s.top_k; ++rank) keys[rank] = cache::ExpertKey{0, layer, routes_[layer].expert_ids[rank]};
+        if (!slots_cache.acquire(keys, s.top_k, lease_, why)) return fail(layer, "acquire", why, error);
+        bool stalled = false;
+        for (const cache::LeasedSlot &slot : lease_.slots()) {
+            if (!slot.cached) ++report.demand_misses;
+            else if (slot.prefetched) ++report.prefetch_hits;
+            else ++report.hits;
+            if (slot.ready) continue;
+            stalled = true;
+            if (slot.cached) ++report.late_hits;
+        }
+        if (stalled) ++report.stalled_layers;
+        const uint32_t round = stream_.cache().config().prefetch_round;
+        if (guess_ && round && layer + 1 < layers_) {
+            std::vector<uint32_t> experts(round);
+            const uint32_t count = std::min(round, guess_(position_, layer + 1, experts.data(), round));
+            std::vector<cache::ExpertKey> hints;
+            for (uint32_t i = 0; i < count; ++i) hints.push_back(cache::ExpertKey{0, layer + 1, experts[i]});
+            if (count && !slots_cache.prefetch(hints.data(), count, why)) return fail(layer, "prefetch", why, error);
+            report.guesses += count;
+        }
+        report.lookup_us += us_since(start);
+
+        start = Clock::now();
+        const cache::WaitResult waited = slots_cache.wait(lease_, config_.slot_wait_ms, why);
+        report.read_wait_us += us_since(start);
+        if (waited != cache::WaitResult::kReady) {
+            return fail(layer, "load", waited == cache::WaitResult::kTimedOut ? "timed out: " + why : why, error);
+        }
+        start = Clock::now();
+        if (!stream_.ready_slots(lease_, slots_, why)) return fail(layer, "slots", why, error);
+        report.encode_us += us_since(start);
+    }
+
+    const Encode head = [&](CommandBatch &batch, ComputeError &err) {
+        return encode_routed(layers_ - 1, batch, err) && encode_head(batch, err);
+    };
+    if (!submit(layers_, true, head, report, error)) return false;
+    auto start = Clock::now();
+    slots_cache.release(lease_);
+    report.lookup_us += us_since(start);
+
+    // The first largest logit, as the engine's greedy step takes it.
+    start = Clock::now();
+    const uint16_t *out = logits();
+    float best = 0.0f;
+    for (uint32_t i = 0; i < s.vocab; ++i) {
+        const uint16_t word = out[i];
+        if ((word & 0x7f80u) == 0x7f80u) return fail(layers_, "head", "logit " + std::to_string(i) + " is not finite", error);
+        const uint32_t bits = static_cast<uint32_t>(word) << 16;
+        float value;
+        memcpy(&value, &bits, sizeof value);
+        if (next < 0 || value > best) {
+            next = static_cast<int32_t>(i);
+            best = value;
+        }
+    }
+    report.head_us = us_since(start);
+    ++position_;
+    report.wall_us = us_since(token_start);
+    return true;
+}
+
+}  // namespace stbl::models::qwen4_moe::metal

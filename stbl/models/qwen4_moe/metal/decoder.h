@@ -1,0 +1,268 @@
+#pragma once
+
+// Single-token decode of Qwen4 on the device: the gated residual (gated_residual.h), the GDN and
+// QSA attention bodies (gdn.h, qsa.h), the n-gram update (ple.h) and the MoE sublayer
+// (moe_sublayer.h) with its routed experts leased from the expert cache (expert_stream.h).
+//
+// A token is one submission per layer and one for the head, each committed and waited for:
+//
+//   batch L        routed(L - 1), combine(L - 1)                           0 < L
+//                  the write-back of layer L - 1 with the norm of layer L  0 < L
+//                  the n-gram update and its norm                          the n-gram layer
+//                  mix, attention body, write-back with the norm, mix
+//                  router(L), shared(L)
+//   batch layers   routed, combine, the write-back with the mixer's norm, mix, lm_head
+//
+// Between batch L and batch L + 1 the host releases the slots of layer L - 1, selects layer L's
+// routes from its logits (route_select.h), acquires their slots and waits until they are ready.
+// A QSA layer at a position that selects key groups (qsa_selects) takes two submissions: the
+// selection reads scores its first half computes.
+//
+// The token's embedding row and its n-gram rows are read from the checkpoint's files while the
+// first layers run (metal/engine/row_reader.h).
+//
+// Every layer has its own vectors and scratch, so after a token every intermediate value of
+// every layer can be read back. Nothing here is thread safe: one thread drives a decoder.
+
+#include <stdint.h>
+
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "metal/cache/posix_files.h"
+#include "metal/compute/dense.h"
+#include "metal/compute/dispatcher.h"
+#include "metal/engine/row_reader.h"
+#include "metal/weights/store.h"
+#include "models/qwen4_moe/metal/decode_weights.h"
+#include "models/qwen4_moe/metal/expert_stream.h"
+#include "models/qwen4_moe/metal/gated_residual.h"
+#include "models/qwen4_moe/metal/gdn.h"
+#include "models/qwen4_moe/metal/moe_sublayer.h"
+#include "models/qwen4_moe/metal/ple.h"
+#include "models/qwen4_moe/metal/qsa.h"
+#include "models/qwen4_moe/metal/route_select.h"
+#include "models/qwen4_moe/metal/token_rows.h"
+
+namespace stbl::models::qwen4_moe::metal {
+
+struct Qwen4DecoderConfig {
+    // Positions a sequence may reach. The QSA caches are laid out for it.
+    uint64_t context = 4096;
+    // The kernels of the routed experts, as F11Policy bound them for this dispatcher and shape.
+    stbl::metal::compute::F11GemvVariant gate_up_variant = stbl::metal::compute::kF11ControlVariant;
+    stbl::metal::compute::F11GemvVariant down_variant = stbl::metal::compute::kF11ControlVariant;
+    // MoeTraceFlags of every MoE sublayer, for a comparison with the host reference.
+    uint32_t moe_trace = kMoeTraceNone;
+    // How long one layer's slots, and a token's rows, may take to load before the token fails.
+    int64_t slot_wait_ms = 60000;
+    int64_t row_wait_ms = 30000;
+    unsigned row_threads = 4;
+    // F_NOCACHE for the row reads on macOS, as the expert cache reads.
+    bool uncached_rows = true;
+};
+
+// Where one site of the gated residual keeps its vectors, as byte offsets into the work buffer.
+struct SiteArea {
+    uint64_t n = 0;      // [streams][hidden]: the norm
+    uint64_t trace = 0;  // kHcTraceBytes
+    uint64_t mix = 0;    // hc_mix_layout().total_bytes
+    uint64_t x = 0;      // [hidden]: the sublayer's input
+    uint64_t inj = 0;    // [streams]: the write-back coefficients; unused by the mixer
+};
+
+// One layer's vectors, as byte offsets into the work buffer. Every offset is a multiple of 16.
+struct LayerArea {
+    uint64_t h = 0;        // [streams][hidden]: the streams the layer starts from
+    uint64_t rows = 0;     // the n-gram layer: [hidden], the position's sixteen rows
+    uint64_t ple = 0;      // the n-gram layer: ple_layout().total_bytes
+    uint64_t ple_out = 0;  // the n-gram layer: [streams][hidden], the streams after the update
+    SiteArea attn;
+    uint64_t body = 0;     // gdn_layout() or qsa_layout() bytes
+    uint64_t att = 0;      // [hidden]: the attention body's output
+    uint64_t res = 0;      // [streams][hidden]: the streams after the attention's write-back
+    SiteArea mlp;
+    uint64_t moe = 0;      // the MoE sublayer's scratch
+    uint64_t moe_out = 0;  // [hidden]
+};
+
+struct DecodeLayout {
+    std::vector<LayerArea> layers;
+    uint64_t final_h = 0;  // [streams][hidden]: the streams after the last layer
+    SiteArea final_site;   // the mixer; its x is what lm_head reads
+    uint64_t work_bytes = 0;
+
+    std::vector<uint64_t> state;  // per layer, into the state buffer: gdn_state_layout or qsa_state_layout bytes
+    uint64_t ple_ring = 0;        // into the state buffer
+    uint64_t state_bytes = 0;
+
+    HcMixLayout mix;
+    GdnLayout gdn;
+    GdnStateLayout gdn_state;
+    QsaLayout qsa;
+    QsaStateLayout qsa_state;
+    PleLayout ple;
+    MoeSublayerLayout moe;
+};
+
+// What one token cost and how its lookups went.
+struct DecodeTokenReport {
+    uint64_t position = 0;
+    uint32_t batches = 0;
+    uint32_t dispatches = 0;
+    uint32_t rebuilt_batches = 0;  // encoded again after a commit refused with f11_binding
+
+    double wall_us = 0.0;       // the whole token
+    double gpu_us = 0.0;        // the command buffers' GPU time
+    double batch_us = 0.0;      // commit through completion, summed over the batches
+    double read_wait_us = 0.0;  // inside ExpertCache::wait
+    double row_wait_us = 0.0;   // inside RowReader::wait
+    double select_us = 0.0;     // select_routes and the QSA block lists
+    double lookup_us = 0.0;     // release, acquire and the prefetch hint
+    double encode_us = 0.0;     // the loader's check of the leased slots and the encoding
+    double head_us = 0.0;       // the scan of the logits
+
+    uint32_t hits = 0;
+    uint32_t prefetch_hits = 0;
+    uint32_t demand_misses = 0;
+    uint32_t late_hits = 0;       // cached, still loading at the lookup
+    uint32_t stalled_layers = 0;  // layers with a slot that was not ready at the lookup
+    uint32_t guesses = 0;         // keys hinted
+};
+
+class Qwen4Decoder {
+public:
+    // Called before each commit of a batch that reads routed slots: the layer whose routed experts
+    // the batch holds, the attempt (0, or 1 after a rebuild) and the slots it was encoded against.
+    // For tests that invalidate a binding between encode and commit.
+    using CommitHook = std::function<void(uint64_t position, uint32_t layer, uint32_t attempt,
+                                          const std::vector<ReadyExpertSlot> &slots)>;
+
+    // Takes the staged tensors, stages the router and the shared expert of every layer as the
+    // MoE sublayer reads them (load_layer_residents) and drops their separate copies, lays out
+    // the work and state buffers and opens the checkpoint's files for the row reads. The
+    // dispatcher must hold the decode libraries (load_decode_libraries). `dispatcher`, `store`
+    // and `stream` must outlive the decoder. Refuses a stream of another routed shape and a
+    // shape one of the encoders refuses.
+    static bool open(const stbl::metal::compute::Dispatcher &dispatcher,
+                     const stbl::metal::weights::WeightStore &store,
+                     ExpertStream &stream,
+                     DecodeWeights &&weights,
+                     const Qwen4DecoderConfig &config,
+                     std::unique_ptr<Qwen4Decoder> &out,
+                     std::string &error);
+    ~Qwen4Decoder();
+
+    Qwen4Decoder(const Qwen4Decoder &) = delete;
+    Qwen4Decoder &operator=(const Qwen4Decoder &) = delete;
+
+    // A new sequence: position 0, zeroed recurrent states and rings.
+    void restart();
+    uint64_t position() const { return position_; }
+
+    // Feeds one token at the next position. `next` is the first largest logit. On failure
+    // `error` names the position, the layer and the stage (rows, encode, commit, wait, select,
+    // acquire, prefetch, load, slots, head); the slots a batch of uncertain completion may still read are
+    // quarantined, any others released, and the decoder takes no more tokens.
+    bool step(int64_t token, int32_t &next, DecodeTokenReport &report, std::string &error);
+
+    // The logits of the last step: shape().vocab BF16 words, valid until the next step.
+    const uint16_t *logits() const { return static_cast<const uint16_t *>(logits_.contents()); }
+
+    void set_commit_hook(CommitHook hook) { hook_ = std::move(hook); }
+
+    // A guess of the experts layer `layer` will route at this position: fills up to `max` of
+    // them and returns their count. The decoder asks for layer L + 1 once layer L's routes are
+    // acquired and hints the guess to the cache, whose reads then overlap layer L's loads and
+    // batch. Needs a stream with a prefetch round; `max` is that round.
+    using RouteGuess = std::function<uint32_t(uint64_t position, uint32_t layer, uint32_t *experts, uint32_t max)>;
+    void set_route_guess(RouteGuess guess) { guess_ = std::move(guess); }
+
+    const ModelShape &shape() const { return weights_.shape; }
+    const Qwen4DecoderConfig &config() const { return config_; }
+    const DecodeLayout &layout() const { return layout_; }
+    // The vectors of the last step and the state after it. Read them between steps only.
+    const stbl::metal::compute::DeviceBuffer &work() const { return work_; }
+    const stbl::metal::compute::DeviceBuffer &state() const { return state_; }
+    // The routes the last step took at a layer, and the entries of a QSA layer's block list.
+    const RouteSelection &routes(uint32_t layer) const { return routes_[layer]; }
+    uint32_t qsa_entries(uint32_t layer) const { return qsa_entries_[layer]; }
+    // The table rows of the last step's sixteen n-gram reads.
+    const int64_t *ngram_rows() const { return ngram_rows_; }
+    // A staged tensor by its checkpoint name, null when the decoder holds none of that name
+    // (the router and the shared expert are staged per layer: router(), shared()).
+    const stbl::metal::compute::DeviceBuffer *tensor(const std::string &name) const;
+    const ReadyRouter &router(uint32_t layer) const { return routers_[layer]; }
+    const ReadySharedExpert &shared(uint32_t layer) const { return shareds_[layer]; }
+    const stbl::metal::compute::DeviceBuffer &moe_residents() const { return residents_; }
+    uint64_t weight_bytes() const { return weight_bytes_; }
+    stbl::metal::engine::RowStats row_stats() const { return rows_->stats(); }
+
+private:
+    struct SiteWeights {
+        stbl::metal::compute::DeviceSpan norm;
+        GatedResidualWeights mix;
+    };
+    struct LayerWeights {
+        SiteWeights attn, mlp;
+        GdnWeights gdn;
+        QsaWeights qsa;
+    };
+    using Encode = std::function<bool(stbl::metal::compute::CommandBatch &, stbl::metal::compute::ComputeError &)>;
+
+    Qwen4Decoder(const stbl::metal::compute::Dispatcher &dispatcher, ExpertStream &stream) : disp_(dispatcher), stream_(stream) {}
+
+    bool bind_weights(std::string &error);
+    bool lay_out(std::string &error);
+    stbl::metal::compute::DeviceSpan at(uint64_t offset) const { return {&work_, offset}; }
+    MoeSublayerShape moe_shape() const;
+
+    bool encode_routed(uint32_t layer, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err) const;
+    bool encode_entry(uint32_t layer, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err) const;
+    bool encode_attention(uint32_t layer, bool front, bool back, stbl::metal::compute::CommandBatch &batch,
+                          stbl::metal::compute::ComputeError &err);
+    bool encode_exit(uint32_t layer, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err) const;
+    bool encode_head(stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err) const;
+    QsaView qsa_view(uint32_t layer) const;
+
+    // Begins, encodes, commits and waits for one batch. `reads_slots` batches hold the routed
+    // experts of the layer before `layer` and are rebuilt once after an f11_binding refusal.
+    bool submit(uint32_t layer, bool reads_slots, const Encode &encode, DecodeTokenReport &report, std::string &error);
+    bool fail(uint32_t layer, const char *stage, const std::string &why, std::string &error, bool uncertain = false);
+
+    const stbl::metal::compute::Dispatcher &disp_;
+    ExpertStream &stream_;
+    Qwen4DecoderConfig config_;
+    DecodeWeights weights_;
+    DecodeLayout layout_;
+    uint32_t layers_ = 0;
+    uint64_t weight_bytes_ = 0;
+
+    std::vector<LayerWeights> layer_weights_;
+    SiteWeights mixer_;
+    PleWeights ple_;
+    stbl::metal::compute::DeviceSpan head_;
+    std::vector<ReadyRouter> routers_;
+    std::vector<ReadySharedExpert> shareds_;
+    stbl::metal::compute::DeviceBuffer residents_, work_, state_, logits_;
+
+    TokenRowSources sources_;
+    stbl::metal::cache::PosixFiles row_files_;
+    // After the buffers its reads land in, so it is destroyed first.
+    std::unique_ptr<stbl::metal::engine::RowReader> rows_;
+
+    uint64_t position_ = 0;
+    std::vector<int64_t> history_;
+    std::vector<RouteSelection> routes_;
+    std::vector<uint32_t> qsa_entries_;
+    int64_t ngram_rows_[kNgramRows] = {};
+    stbl::metal::cache::RouteLease lease_;  // of the layer whose routed experts the next batch reads
+    std::vector<ReadyExpertSlot> slots_;
+    CommitHook hook_;
+    RouteGuess guess_;
+    bool failed_ = false;
+};
+
+}  // namespace stbl::models::qwen4_moe::metal
