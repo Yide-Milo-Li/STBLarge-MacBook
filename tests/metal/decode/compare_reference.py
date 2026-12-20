@@ -24,11 +24,16 @@ from pathlib import Path
 
 import numpy as np
 
-# A layer on the capture's own input may leave its stream this far from the capture's, as a
-# fraction of the stream's RMS, wherever both made the same decisions inside the layer.
-MAX_LAYER_ERROR = 0.05
+# BF16 arithmetic amplifies one changed word: a dense projection of a vector with a single word
+# one unit off moves every output a little, and a few of them across a rounding boundary. A
+# layer therefore either matches the capture in every word or in most of them, with the rest
+# one unit away. Where the two made the same decisions inside a layer, at least this share of
+# its words must be within one unit; a wrong operation leaves far fewer.
+MIN_WITHIN_ONE = 0.85
+# and at every such position at least this share.
+MIN_WITHIN_ONE_ANYWHERE = 0.5
 # A decision may change when the capture's gap between the two competing scores is at most
-# this many times the largest difference measured anywhere in that score vector.
+# this many times the largest difference measured anywhere else in that score vector.
 GAP_FACTOR = 2.0
 
 
@@ -44,10 +49,12 @@ def value(w):
     return (np.ascontiguousarray(w).astype(np.uint32) << 16).view(np.float32)
 
 
-def ordinal(w):
-    """An integer that orders BF16 words by value: one step is one unit in the last place."""
-    w = w.astype(np.int32)
-    return np.where(w & 0x8000, -(w & 0x7FFF), w & 0x7FFF)
+def units(a, b, floor):
+    """The distance of two BF16 vectors in units of the last place of the larger value of each
+    pair. Values below `floor` count as `floor`, so words near zero do not dominate."""
+    va, vb = value(a).astype(np.float64), value(b).astype(np.float64)
+    size = np.maximum(np.maximum(np.abs(va), np.abs(vb)), floor)
+    return np.abs(va - vb) / 2.0 ** (np.floor(np.log2(size)) - 7)
 
 
 def read_stages(path):
@@ -88,7 +95,7 @@ def compare_run(ref, run, qsa_layers):
     layers, top_k = streams.shape[1], ref["routes"].shape[2]
     report = {"layers": [], "changes": [], "unexplained": 0}
     for layer in range(layers):
-        exact, max_units, max_error, clean_error = [], 0, 0.0, 0.0
+        clean, changed = [], []
         route_sets = route_orders = selections = 0
         for i, pos in enumerate(positions):
             pos = int(pos)
@@ -137,17 +144,19 @@ def compare_run(ref, run, qsa_layers):
                     report["unexplained"] += not ok
             host = run[(pos, layer, "stream")]
             want = streams[i, layer].reshape(-1)
-            units = np.abs(ordinal(host) - ordinal(want))
-            exact.append(float((units == 0).mean()))
-            max_units = max(max_units, int(units.max()))
-            want_values = value(want)
-            error = float(np.abs(value(host) - want_values).max() / np.sqrt(np.mean(want_values.astype(np.float64) ** 2)))
-            max_error = max(max_error, error)
-            if same_inside:
-                clean_error = max(clean_error, error)
-        report["layers"].append({"layer": layer, "exact": float(np.mean(exact)), "min_exact": float(np.min(exact)),
-                                 "max_units": max_units, "max_error": max_error, "clean_error": clean_error,
-                                 "route_sets": int(route_sets), "route_orders": int(route_orders), "selections": int(selections)})
+            rms = float(np.sqrt(np.mean(value(want).astype(np.float64) ** 2)))
+            distance = units(host, want, rms / 64)
+            row = (float((distance == 0).mean()), float((distance <= 1).mean()), float(distance.max()))
+            (clean if same_inside else changed).append(row)
+        # Positions where both made the same decisions inside the layer, and the others.
+        report["layers"].append({
+            "layer": layer, "clean": len(clean), "identical": sum(1 for row in clean if row[0] == 1.0),
+            "exact": float(np.mean([row[0] for row in clean])) if clean else None,
+            "within_one": float(np.mean([row[1] for row in clean])) if clean else None,
+            "least_within_one": float(np.min([row[1] for row in clean])) if clean else None,
+            "max_units": float(np.max([row[2] for row in clean])) if clean else None,
+            "changed_exact": float(np.mean([row[0] for row in changed])) if changed else None,
+            "route_sets": int(route_sets), "route_orders": int(route_orders), "selections": int(selections)})
     logits = ref["logits"]
     report["predictions"] = []
     for row, pos in zip(logits, positions[len(positions) - len(logits):]):
@@ -167,11 +176,14 @@ def compare_run(ref, run, qsa_layers):
 
 
 def summarize(name, report):
-    print(f"{name}: layer, exact words (mean, least), largest distance in BF16 units, largest error / RMS "
-          "(all, same decisions), route sets, route orders, selections changed")
+    print(f"{name}: layer | positions with the same decisions: count, identical in every word, exact words, "
+          "words within one unit (mean, least), largest distance in units | other positions: exact words | "
+          "route sets, route orders, selections changed")
+    number = lambda x: "   -  " if x is None else f"{x:.4f}"
     for item in report["layers"]:
-        print(f"  {item['layer']:3d} {item['exact']:.4f} {item['min_exact']:.4f} {item['max_units']:6d} "
-              f"{item['max_error']:.4f} {item['clean_error']:.4f} {item['route_sets']:3d} {item['route_orders']:3d} {item['selections']:3d}")
+        print(f"  {item['layer']:3d} | {item['clean']:3d} {item['identical']:3d} {number(item['exact'])} {number(item['within_one'])} "
+              f"{number(item['least_within_one'])} {item['max_units'] or 0:7.1f} | {number(item['changed_exact'])} | "
+              f"{item['route_sets']:3d} {item['route_orders']:3d} {item['selections']:3d}")
     for item in report["predictions"]:
         print(f"  prediction at {item['position']}: reference {item['reference']} host {item['host']} "
               f"margin {item['margin']:.4f} exact {item['exact']:.4f} largest difference {item['max_difference']:.4f}")
@@ -207,7 +219,8 @@ def main():
     qsa_layers = [int(x) for x in ref["qsa_layers"]]
     result = {"mode": str(ref["mode"]), "positions": [int(positions[0]), int(positions[-1])], "inputs": len(inputs),
               "torch": str(ref["torch_version"]), "transformers": str(ref["transformers_version"]),
-              "max_layer_error": MAX_LAYER_ERROR, "gap_factor": GAP_FACTOR, "runs": {}}
+              "min_within_one": MIN_WITHIN_ONE, "min_within_one_anywhere": MIN_WITHIN_ONE_ANYWHERE,
+              "gap_factor": GAP_FACTOR, "runs": {}}
     failed = []
     for name in args.runs.split(","):
         out = args.work / f"{name}.bin"
@@ -229,9 +242,13 @@ def main():
         summarize(name, report)
         result["runs"][name] = report
         if name == "forced":
-            worst = max(item["clean_error"] for item in report["layers"])
-            if worst > MAX_LAYER_ERROR:
-                failed.append(f"a forced layer is {worst:.4f} of the stream's RMS from the capture")
+            judged = [item for item in report["layers"] if item["clean"]]
+            worst = min((item["within_one"] for item in judged), default=0.0)
+            least = min((item["least_within_one"] for item in judged), default=0.0)
+            if worst < MIN_WITHIN_ONE:
+                failed.append(f"a forced layer has only {worst:.4f} of its words within one unit of the capture")
+            elif least < MIN_WITHIN_ONE_ANYWHERE:
+                failed.append(f"a forced layer has only {least:.4f} of its words within one unit of the capture at one position")
             if report["unexplained"]:
                 failed.append(f"{report['unexplained']} changed decisions are larger than the measured differences")
     result["failed"] = failed
