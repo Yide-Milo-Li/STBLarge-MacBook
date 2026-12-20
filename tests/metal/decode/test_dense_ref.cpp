@@ -253,6 +253,77 @@ static void test_mix(const ModelShape &s) {
 
 // ---- Gated DeltaNet
 
+// The steps a device comparison starts from, and the two flushed executions.
+static void test_steps(const ModelShape &s) {
+    const uint32_t dim = s.hidden, all = 4 * dim;
+    const auto x = make_dense_bf16_vec(all, 31, 2.0f), w = make_dense_bf16_vec(all, 32, 0.5f);
+    const auto gate = make_dense_bf16_vec(all, 33, 6.0f), inject = make_dense_bf16_vec(4, 34, 9.0f);
+    const auto down = make_dense_bf16_vec(s.lowrank, 35, 12.0f);
+    for (NormOrder order : {NormOrder::kColumns, NormOrder::kPacks}) {
+        std::vector<uint16_t> whole(all), parts(all);
+        float sums[4], r[4], whole_r[4];
+        hc_norm(s, x.data(), w.data(), order, whole.data(), whole_r);
+        hc_square_sums(s, x.data(), order, sums);
+        for (int st = 0; st < 4; ++st) r[st] = hc_inv_rms(s, sums[st]);
+        hc_scale(s, x.data(), w.data(), r, parts.data());
+        CHECK(whole == parts && !memcmp(r, whole_r, sizeof r));
+        // Another inverse RMS moves the words: the scaling reads the one it is given.
+        r[2] = std::nextafter(r[2], 2.0f * r[2]) * 1.5f;
+        hc_scale(s, x.data(), w.data(), r, parts.data());
+        CHECK(whole != parts && std::equal(whole.begin(), whole.begin() + 2 * dim, parts.begin()));
+    }
+    std::vector<float> silu(s.lowrank), sig(all), inj_sig(4);
+    std::vector<uint16_t> act(s.lowrank), mix(dim), inj(4), mix2(dim), inj2(4);
+    lowrank_silu(down.data(), s.lowrank, silu.data());
+    lowrank_act(down.data(), s.lowrank, act.data());
+    for (uint32_t i = 0; i < s.lowrank; ++i) CHECK(act[i] == f32_to_bf16_rne(silu[i]));
+    hc_mix(s, x.data(), gate.data(), inject.data(), mix.data(), inj.data());
+    hc_mix_sigmoids(s, gate.data(), inject.data(), sig.data(), inj_sig.data());
+    hc_mix_from(s, x.data(), sig.data(), inj_sig.data(), mix2.data(), inj2.data());
+    CHECK(mix == mix2 && inj == inj2);
+    for (uint32_t i = 0; i < all; i += 97) CHECK(sig[i] == sigmoid_ref(val(gate[i])));
+    for (int st = 0; st < 4; ++st) CHECK(inj_sig[st] == sigmoid_ref(val(f32_to_bf16_rne(val(inject[st]) * 0.25f))));
+    hc_mix_from(s, x.data(), sig.data(), nullptr, mix2.data(), nullptr);
+    CHECK(mix == mix2);
+
+    // 0x0380 is 2^-120, 0x0040 the subnormal 2^-127, 0x3a80 2^-10 and 0x4080 4.
+    const Underflow modes[] = {Underflow::kGradual, Underflow::kFlushResults, Underflow::kFlushAll};
+    std::vector<uint16_t> zero(all, 0), o(dim, 0), out(all);
+    std::vector<uint16_t> start(all, 0);
+    const uint16_t scale[4] = {0x3a80, 0x4080, 0x3a80, 0x3f80};
+    o[0] = 0x0380, o[1] = 0x0040, o[2] = 0x8380, o[3] = 0x4000;
+    start[2 * dim + 2] = 0x8000, start[3 * dim + 3] = 0x3f80;
+    // Stream 0: a subnormal product. Stream 1: a subnormal operand with a normal product.
+    // Stream 2: a negative subnormal product added to -0. Stream 3: nothing small.
+    const uint16_t want[3][4] = {{0x0008, 0x0100, 0x8008, 0x4040}, {0x0000, 0x0100, 0x8000, 0x4040}, {0x0000, 0x0000, 0x8000, 0x4040}};
+    for (int m = 0; m < 3; ++m) {
+        hc_combine(s, start.data(), o.data(), scale, out.data(), modes[m]);
+        CHECK(out[0] == want[m][0] && out[dim + 1] == want[m][1] && out[2 * dim + 2] == want[m][2] && out[3 * dim + 3] == want[m][3]);
+    }
+    const float r[4] = {0x1p-10f, 4.0f, 1.0f, 1.0f};
+    std::vector<uint16_t> tiny(all, 0);
+    tiny[0] = 0x0380, tiny[dim] = 0x0040, tiny[2 * dim] = 0x4000;
+    const uint16_t scaled[3][3] = {{0x0008, 0x0100, 0x4000}, {0x0000, 0x0100, 0x4000}, {0x0000, 0x0000, 0x4000}};
+    for (int m = 0; m < 3; ++m) {
+        hc_scale(s, tiny.data(), zero.data(), r, out.data(), modes[m]);
+        CHECK(out[0] == scaled[m][0] && out[dim] == scaled[m][1] && out[2 * dim] == scaled[m][2]);
+    }
+    // Column 0 mixes 2^-120 * 2^-10, column 1 the subnormal 2^-127 * 0.5 + 2^-124 * 0.5, column 2 ones.
+    std::vector<float> s2(all, 0.0f);
+    std::vector<uint16_t> n2(all, 0);
+    n2[0] = 0x0380, s2[0] = 0x1p-10f;
+    n2[1] = 0x0040, s2[1] = 0.5f, n2[dim + 1] = 0x0180, s2[dim + 1] = 0.5f;
+    for (int st = 0; st < 4; ++st) n2[st * dim + 2] = 0x3f80, s2[st * dim + 2] = 1.0f;
+    const float tiny_sig[4] = {0x1p-130f, 0.5f, 1.0f, 0x1p-126f};
+    const uint16_t mixed[3][3] = {{0x0002, 0x0048, 0x3f80}, {0x0000, 0x0000, 0x3f80}, {0x0000, 0x0000, 0x3f80}};
+    const uint16_t injected[3][4] = {{0x0010, 0x3f80, 0x4000, 0x0100}, {0x0000, 0x3f80, 0x4000, 0x0100}, {0x0000, 0x3f80, 0x4000, 0x0100}};
+    for (int m = 0; m < 3; ++m) {
+        hc_mix_from(s, n2.data(), s2.data(), tiny_sig, mix.data(), inj.data(), modes[m]);
+        CHECK(mix[0] == mixed[m][0] && mix[1] == mixed[m][1] && mix[2] == mixed[m][2]);
+        CHECK(!memcmp(inj.data(), injected[m], sizeof injected[m]));
+    }
+}
+
 static void test_gdn(const ModelShape &s) {
     const uint32_t hd = s.linear_dim, kh = s.key_heads, vh = s.value_heads, channels = gdn_channels(s);
     CHECK(channels == (2 * kh + vh) * hd);
@@ -856,6 +927,7 @@ int main() {
     for (const ModelShape &s : {real, tiny}) {
         test_norm(s);
         test_mix(s);
+        test_steps(s);
         test_gdn(s);
         test_rope(s);
         test_indexer(s);
