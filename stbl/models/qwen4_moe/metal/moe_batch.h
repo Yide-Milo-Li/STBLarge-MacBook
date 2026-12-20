@@ -8,7 +8,8 @@ namespace stbl::models::qwen4_moe::metal {
 
 // One resident Qwen4 main-layer MoE sublayer. Input is [columns][2048] BF16.
 // Each selected expert must be resident. Slots may be in any order and must
-// share the packed weight buffer and global exception list per projection.
+// share one weight buffer per layout and projection. F11 slots also share
+// a global exception list. A layer may mix BF16 and F11 experts.
 struct MoeBatchRequest {
     const ReadyRouter *router = nullptr;
     const ReadySharedExpert *shared = nullptr;

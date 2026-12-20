@@ -32,6 +32,26 @@ bool MoeRequestBatcher::ready(Clock::time_point now) const {
            (pending_ && std::chrono::duration_cast<std::chrono::microseconds>(now - oldest_) >= max_wait_);
 }
 
+bool MoeRequestBatcher::enable_hot_cache(uint64_t budget_bytes, Error &err) {
+    err = {};
+    if (pending_ || cache_) {
+        err = {"hot_cache", "enable requires an empty queue with no cache"};
+        return false;
+    }
+    std::unique_ptr<MoeHotCache> cache(new MoeHotCache);
+    if (!cache->init(dispatcher_, layer_.slots, budget_bytes, err)) return false;
+    cache_ = std::move(cache);
+    return true;
+}
+
+bool MoeRequestBatcher::refresh_hot_cache(Error &err) {
+    if (pending_ || !cache_) {
+        err = {"hot_cache", "refresh requires an empty queue with a cache"};
+        return false;
+    }
+    return cache_->refresh(dispatcher_, layer_.slots, err);
+}
+
 bool MoeRequestBatcher::flush(Error &err) {
     completed_ = 0;
     if (!pending_) {
@@ -40,10 +60,16 @@ bool MoeRequestBatcher::flush(Error &err) {
     }
     const auto count = pending_;
     pending_ = 0;
-    const MoeBatchRequest request{&layer_.router, &layer_.shared, layer_.slots.data(),
-                                  static_cast<uint32_t>(layer_.slots.size()), &inputs_,
+    const auto &slots = cache_ ? cache_->slots() : layer_.slots;
+    const MoeBatchRequest request{&layer_.router, &layer_.shared, slots.data(),
+                                  static_cast<uint32_t>(slots.size()), &inputs_,
                                   inputs_.slice(0, count * bytes), count};
     if (!run_moe_batch(dispatcher_, request, workspace_, err)) return false;
+    if (cache_) {
+        const auto *base = static_cast<const uint8_t *>(workspace_.storage.contents());
+        cache_->observe(reinterpret_cast<const stbl::metal::compute::RouteResultDevice *>(
+                            base + workspace_.routes.offset_bytes), count);
+    }
     completed_ = count;
     return true;
 }

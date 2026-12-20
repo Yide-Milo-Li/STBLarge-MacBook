@@ -55,6 +55,48 @@ A later integration build used updated dispatcher and grouping code and shader S
 
 Keep this result separate from the full-suite snapshot. The shader, dispatch code and machine load changed together. The difference between builds cannot be attributed to the request queue.
 
+## Hot expert BF16 cache
+
+[MoeHotCache](../../stbl/models/qwen4_moe/metal/moe_hot_cache.h) is an optional per-queue cache for a resident F11 layer. A copy of one expert uses 6 MiB of additional Metal storage, 4 MiB for gate/up and 2 MiB for down. The packed originals stay resident for misses and eviction. The byte budget covers the decoded slab. The request workspace, descriptor metadata, shared weights and original F11 storage are separate. The queue never changes the checkpoint, rank order, output precision or default single-position path.
+
+1. Call `queue.enable_hot_cache(budget_bytes, err)` on an empty queue. The capacity is the number of whole experts that fit, capped by the supplied resident set. A budget smaller than one expert fails. Use the queue without enabling the cache for the packed baseline.
+2. Submit requests as usual. A successful flush counts each selected expert once per assignment. Cold experts run directly from F11. A miss does not stall the group to convert weights.
+3. Call `queue.refresh_hot_cache(err)` between groups when there is enough history. The queue selects experts by frequency since the last successful refresh, favoring resident copies on ties, then lower expert IDs. A refresh reuses retained slots and decodes replacements synchronously from the bound F11 buffers. Each promotion requires two submissions. Up to eight workers decode into disjoint ranges and join before any replacement is published. Evicted descriptors revert to F11 before their storage is reused. If a decode fails, retained copies remain valid, replacement slots stay on F11 and the queue retains the observation history for a retry. Check the return value before continuing.
+4. Inspect `queue.hot_cache()` for capacity, last-group hits and cumulative promotions and evictions. Call `queue.disable_hot_cache()` to release the copies and return to F11. Retain the original layer and its immutable weights for the queue's lifetime.
+
+The [paired test](../../metal/bench/bench_moe_requests.cpp) compares the P1 packed queue, three P2 budgets (16, 64 and 128 experts), and an already resident all-BF16 control. Each width starts cold and uses the same 20,480 distinct inputs. Each round processes 1,024 inputs per path. Rotation and reversal give each path each order position four times. Timing includes input gathering, two device submissions per batch, CPU routing, bookkeeping and result copies. The net cost also includes slab allocation and refresh after 1,024 and 10,240 inputs. Warm cost excludes the first round and refresh time. The BF16 control uses 1,536 MiB for the 256 routed experts alone and incurs no timed conversion. During the experiment all five paths coexist, so the benchmark's total allocation exceeds the deployment cost of a single queue.
+
+All timed outputs, route IDs and weights, logits and request IDs are checked against a separate serial BF16 pass. Each refresh also checks every decoded word against the checkpoint image outside timing. The [report checker](../../tests/metal/compute/check_hot_cache.py) rebuilds the hot sets and hit counts from past reference histograms, checks identical route totals across widths and rejects swap at any of 12 memory boundaries. The experiment uses deterministic dense test vectors, with no queue arrival delays or prompt traces.
+
+```sh
+export CKPT="$HOME/models/Qwen4-35B-A3B"
+make -C stbl/metal/compute test-requests
+make -C stbl/metal/compute bench-hot-cache
+python3 -B tests/metal/compute/check_hot_cache.py --layer 19 \
+  --kernels stbl/metal/compute/throughput.metal stbl/build/metal/compute/hot-cache-L19.json
+```
+
+### M5 Pro cache results
+
+Keep the cache **off by default**. With a backlog of 1,024 requests, the packed queue took 25.236 µs/input. Every cache size lost to it in all six paired runs. At 512, the 128-expert cache delivered the largest average gain (+1.79%) but cost 768 MiB per queue and more than doubled the longest observed batch. The 64-expert cache won all six pairs at 512 for a smaller +0.94%.
+
+The build used `367c868` with local compute changes and throughput shader SHA-256 `894b896ef43899659dac8bba88a7dea7f171c70d69001104575e9d8e81eaef54`. Layers 0, 19 and 39 ran in ascending and descending order. All six accepted runs passed all 12 memory checks. Ten other runs had swap activity and were excluded. Each path processed 122,880 timed inputs per width, repeating the same input stream on the return pass. Percentages compare summed P1 wall time with summed candidate time for equal work. The last column charges setup to the immediately following batch and takes the maximum over all six runs.
+
+| Batch | Cached experts | Extra MiB | Warm hit rate | Setup per run (ms) | Net µs/input | Net throughput change | Warm change | Wins | Slowest batch (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 512 | 0 | 0 | — | 0 | 29.807 | — | — | — | 18.90 |
+| 512 | 16 | 96 | 28.15% | 3.71 | 29.909 | −0.34% | +0.60% | 2/6 | 21.23 |
+| 512 | 64 | 384 | 61.60% | 12.97 | 29.529 | +0.94% | +3.46% | 6/6 | 29.65 |
+| 512 | 128 | 768 | 83.10% | 24.19 | 29.281 | +1.79% | +6.51% | 5/6 | 46.37 |
+| 1,024 | 0 | 0 | — | 0 | 25.236 | — | — | — | 29.44 |
+| 1,024 | 16 | 96 | 28.15% | 3.77 | 26.153 | −3.51% | −2.95% | 0/6 | 31.80 |
+| 1,024 | 64 | 384 | 61.60% | 12.33 | 26.044 | −3.10% | −0.85% | 0/6 | 41.19 |
+| 1,024 | 128 | 768 | 83.10% | 24.91 | 25.980 | −2.86% | +2.11% | 0/6 | 55.57 |
+
+The first implementation decoded one expert at a time. Across one eligible run per layer it spent 63.64 ms at 512 and 61.78 ms at 1,024 on setup for 128 experts. With up to eight concurrent workers those means fell to 24.19 and 24.91 ms. These were separate sweeps under changing system load. At 1,024 the warm path saved about 0.52 µs/input, too little to recover 24.91 ms within the measured stream. Even the preloaded all-BF16 control gained only 9.17% at 512 and 5.18% at 1,024 versus packed P1. It pays no conversion cost here.
+
+The full checkpoint gate covered 10,496 slots and 80 sublayers with zero FP32 or BF16 differences. Separate cache tests exercised mixed layouts, eviction, invalid inputs and recovery on the three measured layers. The standard throughput run passed 30 memory checks, 42 workloads and 33,768 samples after four swap rejections. Later shader and sublayer-test changes passed a separate integration run. The timing table applies only to the pinned build above. These data describe a resident MoE sublayer and do not establish model-level generation speed.
+
 ## Single-input execution
 
 The fused path accepts one position. Its first dispatches compute the router logits and the scalar shared gate. Route selection can then overlap the shared gate/up projection. The shared SwiGLU can run alongside routed gate/up. After routed SwiGLU the two down projections can overlap, and the final dispatch waits for both.

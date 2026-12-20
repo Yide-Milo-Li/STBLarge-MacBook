@@ -2,9 +2,11 @@
 
 #include <array>
 #include <chrono>
+#include <memory>
 
 #include "models/qwen4_moe/metal/moe_batch.h"
 #include "models/qwen4_moe/metal/moe_chain.h"
+#include "models/qwen4_moe/metal/moe_hot_cache.h"
 
 namespace stbl::models::qwen4_moe::metal {
 
@@ -28,6 +30,13 @@ public:
     uint32_t pending() const { return pending_; }
     bool ready(Clock::time_point now = Clock::now()) const;
 
+    // Optional. Observe successful groups, then explicitly refresh between
+    // groups using only their past routes. No conversion on a cache miss.
+    bool enable_hot_cache(uint64_t budget_bytes, Error &err);
+    bool refresh_hot_cache(Error &err);
+    void disable_hot_cache() { cache_.reset(); }
+    const MoeHotCache *hot_cache() const { return cache_.get(); }
+
     // Synchronous. A failed flush consumes the failed group and exposes no results.
     bool flush(Error &err);
     struct Result {
@@ -48,6 +57,7 @@ private:
     Clock::time_point oldest_{};
     stbl::metal::compute::DeviceBuffer inputs_;
     MoeBatchWorkspace workspace_;
+    std::unique_ptr<MoeHotCache> cache_;
     std::array<uint64_t, capacity> ids_{};
     uint32_t pending_ = 0;
     uint32_t completed_ = 0;
