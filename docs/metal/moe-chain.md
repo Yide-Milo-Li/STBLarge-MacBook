@@ -30,7 +30,7 @@ These counts assume no recovery. Each replayed layer adds two submissions and 25
 
 ## M5 Pro results
 
-The [six runs and raw samples](moe-chain-m5pro.json) on `98916b9-dirty` missed the 10× target. Relative to explicit GD in the same process, the checked F11 chain improved wall p50 by 1.895–1.909× and GPU p50 by 0.999–1.010×. Relative to the previous host projection it improved wall p50 by 1.497–1.531×. Most of the wall gain came from work outside GPU execution.
+The [six runs and raw samples](moe-chain-m5pro.json) on `98916b9-dirty` ([before the rebase](revisions.md)) missed the 10× target. Relative to explicit GD in the same process, the checked F11 chain improved wall p50 by 1.895–1.909× and GPU p50 by 0.999–1.010×. Relative to the previous host projection it improved wall p50 by 1.497–1.531×. Most of the wall gain came from work outside GPU execution.
 
 All times below are microseconds for **one dependent four-layer window**. The first three time columns and the speed ratio use wall p50. Ratios use unrounded values. Order refers to the benchmark paths. Layers always run in increasing order.
 

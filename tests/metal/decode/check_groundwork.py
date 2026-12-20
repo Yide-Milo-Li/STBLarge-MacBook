@@ -28,7 +28,13 @@ def sha(data):
 
 
 def git(*args):
-    return subprocess.check_output(["git", *args], cwd=ROOT)
+    try:
+        return subprocess.check_output(["git", *args], cwd=ROOT, stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as error:
+        # The archive's commits are on the history before the branch was rebased
+        # (docs/metal/revisions.md), which only the tag keeps.
+        raise ValueError(f"git {' '.join(args)} failed: {error.stderr.decode().strip()}; "
+                         "git fetch origin tag metal-before-rebase-2026-12-19") from None
 
 
 def check_sources(data):

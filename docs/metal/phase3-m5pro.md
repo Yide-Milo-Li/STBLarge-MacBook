@@ -2,7 +2,7 @@
 
 With every routed expert cached, the MoE sublayers of one token take **15.5 to 15.8 ms** through the expert cache on the qualified kernel pair. With the non-MoE work of a token modeled from Phase 0, that is **31 to 35 tok/s** at 100% hits. Every replayed layer equals the Phase 2 path bit for bit, and every injected fault ends as designed. The routes are synthetic: no hit rate below describes the model, and the tok/s figures are arithmetic on a measured part and a modeled part, not a decode speed.
 
-The [correctness runs](phase3-m5pro-replay-correct.json), the [forward](phase3-m5pro-replay-run1.json) and [reverse](phase3-m5pro-replay-run2.json) timing runs, the [fault suite](phase3-m5pro-faults.json) and the [summary](phase3-m5pro-summary.json) come from one session at `941c78d020a2f801f741b6598d74d34f29133c27`. The [manifest](phase3-m5pro-manifest.json) records file hashes and run IDs. The mechanics are described in [moe-replay.md](moe-replay.md) and [expert-cache.md](expert-cache.md); what Phase 4 takes over is in the [handoff](phase3-handoff.md).
+The [correctness runs](phase3-m5pro-replay-correct.json), the [forward](phase3-m5pro-replay-run1.json) and [reverse](phase3-m5pro-replay-run2.json) timing runs, the [fault suite](phase3-m5pro-faults.json) and the [summary](phase3-m5pro-summary.json) come from one session at `941c78d020a2f801f741b6598d74d34f29133c27` ([before the rebase](revisions.md)). The [manifest](phase3-m5pro-manifest.json) records file hashes and run IDs. The mechanics are described in [moe-replay.md](moe-replay.md) and [expert-cache.md](expert-cache.md); what Phase 4 takes over is in the [handoff](phase3-handoff.md).
 
 ## The session
 

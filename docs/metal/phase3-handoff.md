@@ -101,7 +101,7 @@ Faults of the drive or the GPU themselves were not produced.
 
 ## Follow-up work for Phase 4
 
-P3.8 and P3.9 are done on the Pro; the items after them are planned. [Discussion #22](https://github.com/joyzhang14-14/STBLarge/discussions/22) supplied [three Phase 0 runs](https://gist.github.com/dmumber/45e4cfeaa9591c856429cddbf71975f9/f7672652e3c4f9bfcf0c96c054ab21f1a0aa5833) at `9c7f10e8`. Against the [Pro baseline](phase0-m5pro-results.json), median Ultra shared reads rose from 295 to 1,019 GB/s while random 2 MiB reads at QD16 rose from 13.87 to 14.80 GB/s. During concurrent F11 work, the Ultra retained 99.6% of solo GPU throughput with pread and 87.9% with MTLIO. Keep pread and eight readers as the starting point. These microbenchmarks cannot predict decode speed or qualify the selected dispatcher kernels.
+P3.8 and P3.9 are done on the Pro; the items after them are planned. [Discussion #22](https://github.com/joyzhang14-14/STBLarge/discussions/22) supplied [three Phase 0 runs](https://gist.github.com/dmumber/45e4cfeaa9591c856429cddbf71975f9/f7672652e3c4f9bfcf0c96c054ab21f1a0aa5833) at `9c7f10e8` ([before the rebase](revisions.md)). Against the [Pro baseline](phase0-m5pro-results.json), median Ultra shared reads rose from 295 to 1,019 GB/s while random 2 MiB reads at QD16 rose from 13.87 to 14.80 GB/s. During concurrent F11 work, the Ultra retained 99.6% of solo GPU throughput with pread and 87.9% with MTLIO. Keep pread and eight readers as the starting point. These microbenchmarks cannot predict decode speed or qualify the selected dispatcher kernels.
 
 ### P3.8 — Make Phase 0 safe to rerun (done)
 
@@ -132,7 +132,7 @@ The compiler's default is `MTLMathModeFast`. With `--math-mode safe` the gate pa
 
 `make -C metal session` is the one command ([phase0-runs.md](phase0-runs.md#a-session)). It runs six configurations three times each as separate processes and writes a manifest (revision, OS, power source and energy mode, compiler and flags, each configuration's arguments, the run order, a hash per result), every raw result, and a summary of medians and ranges. A configuration with fewer than three passed runs makes the session incomplete. [phase0_report.py](../../tests/metal/bench/phase0_report.py) reads the three Ultra files of Discussion #22 and reports their three redacted fields without reading them as numbers.
 
-The dry run is archived in [phase0-session-m5pro/](phase0-session-m5pro/summary.md): revision `5128ee5`, M5 Pro on AC power in high-power mode, thermal state nominal in every run, 18 Phase 0 runs and 3 dispatcher runs in 10.5 minutes. `python3 tests/metal/bench/phase0_report.py --check-session docs/metal/phase0-session-m5pro` checks the files against the manifest.
+The dry run is archived in [phase0-session-m5pro/](phase0-session-m5pro/summary.md): revision `5128ee5` ([before the rebase](revisions.md)), M5 Pro on AC power in high-power mode, thermal state nominal in every run, 18 Phase 0 runs and 3 dispatcher runs in 10.5 minutes. `python3 tests/metal/bench/phase0_report.py --check-session docs/metal/phase0-session-m5pro` checks the files against the manifest.
 
 BF16 time over F11 time, median of three runs with the smallest and largest:
 

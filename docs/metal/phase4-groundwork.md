@@ -4,7 +4,7 @@
 
 The [host reference report](phase4-host-reference.md) covers the ordered host decode that Phase 4.1.1 built on this groundwork and its comparison with the CPU reference.
 
-The [device archive](phase4-m5pro-groundwork.json) contains the measurements, CPU reference checksums and source identities. Both candidates used base `6a628d4`. The pilot ran on Git tree `81f08f0`. Only the test harness changed for the warmed run on tree `987bb0e`, preserved in commit `c4b9d7a`. The archive also lists the SHA-256 of each changed source file with LF endings.
+The [device archive](phase4-m5pro-groundwork.json) contains the measurements, CPU reference checksums and source identities. Both candidates used base `6a628d4` ([before the rebase](revisions.md)). The pilot ran on Git tree `81f08f0`. Only the test harness changed for the warmed run on tree `987bb0e`, preserved in commit `c4b9d7a`. The archive also lists the SHA-256 of each changed source file with LF endings.
 
 ## Layer map
 

@@ -36,7 +36,7 @@ The kernels trace the FP32 values for this: the sum of squares and the inverse R
 
 ## Results on the M5 Pro
 
-macOS 27.3, Apple clang 21.0.0, AC power, revision `1fa5936`.
+macOS 27.3, Apple clang 21.0.0, AC power, revision `1fa5936` ([before the rebase](revisions.md)).
 
 | Run | Values | Anchored | Underflow | Unexplained |
 |---|---:|---:|---:|---:|
@@ -86,7 +86,7 @@ The test reads the layer's state before a step and every vector after it. The re
 
 ### Results on the M5 Pro
 
-Revision `ca4e306` for the counts, `b6ecc4a` for the warm timing.
+Revision `ca4e306` for the counts, `b6ecc4a` for the warm timing ([before the rebase](revisions.md)).
 
 | Run | Steps | Values | Underflow | Unexplained |
 |---|---:|---:|---:|---:|

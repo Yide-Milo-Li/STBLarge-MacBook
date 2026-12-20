@@ -131,7 +131,7 @@ python3 -B tests/metal/cache/compare_replay.py "$work/results"
 
 #### M5 Pro load audit
 
-The baseline was `6a628d4` and the candidate was the local change on that revision. Both used the original selected kernels and checkpoint. The synthetic miss trace had the same SHA-256 as the [archive](phase3-m5pro.md). After 200 warm-up tokens, each 400-token run issued 6,812 demand reads for 29,799,284,736 bytes. The three paths agreed on every token's lookup counts and bytes. No prefetch guesses were used.
+The baseline was `6a628d4` ([before the rebase](revisions.md)) and the candidate was the local change on that revision. Both used the original selected kernels and checkpoint. The synthetic miss trace had the same SHA-256 as the [archive](phase3-m5pro.md). After 200 warm-up tokens, each 400-token run issued 6,812 demand reads for 29,799,284,736 bytes. The three paths agreed on every token's lookup counts and bytes. No prefetch guesses were used.
 
 The baseline paid for a whole slot read, a serial CRC32C dependency chain per block and repeated scans and moves in the binding table. The new reader checks three 4 KiB stripes independently and combines their CRCs in order. The new table uses ordered offsets to find overlaps. Both changes apply to ordinary demand loads. Only the offline path also acquires a window of six layers from the trace.
 
@@ -335,7 +335,7 @@ make -C stbl/metal/cache check-phase3
 
 The archived session with its token estimate is the [Phase 3 report](phase3-m5pro.md). The figures below are from two earlier sessions, and timings of different sessions are not comparable.
 
-Apple M5 Pro, macOS 27.3, Apple clang 21.0.0, AC power, thermal state nominal at both ends, no other benchmark running; the real checkpoint and stores, review commit `e188a4d`. The traces are synthetic (`synth-trace` with seed 1: 600 tokens, Zipf 1.0, reuse 0.5; the look-ahead rows add `SYNTH_LOOKAHEAD=0.6`; the all-hit trace has reuse 1.0 and 400 tokens). The figures show what the mechanics cost. The hit rates are the generator's, not the model's.
+Apple M5 Pro, macOS 27.3, Apple clang 21.0.0, AC power, thermal state nominal at both ends, no other benchmark running; the real checkpoint and stores, review commit `e188a4d` (`2282ef3` with a device script, not published). The traces are synthetic (`synth-trace` with seed 1: 600 tokens, Zipf 1.0, reuse 0.5; the look-ahead rows add `SYNTH_LOOKAHEAD=0.6`; the all-hit trace has reuse 1.0 and 400 tokens). The figures show what the mechanics cost. The hit rates are the generator's, not the model's.
 
 Every correctness run found zero differing bytes against the Phase 2 path: the qualified pair and the scalar pair, capacities of 6,857 and 1,024 slots, every prefetch mode, the bind by records and the full scan. That includes the runs with `--no-settle` on look-ahead guesses, where the cache cancelled 4,075 to 47,951 reads that were under way when their layer routed other experts. With the reads left to land, the cache's counts were the simulator's in every run.
 
@@ -369,7 +369,7 @@ Six source mutants of the driver were run on the device against a 12-token corre
 
 ### Faults and memory pressure
 
-The same machine, review commit `bda02f9`, AC power, thermal state nominal; 51,539,607,552 bytes of memory.
+The same machine, review commit `bda02f9` (`22f53e8` with a device script, not published), AC power, thermal state nominal; 51,539,607,552 bytes of memory.
 
 The fault suite passed twice: with the qualified pair and the read faults in layer 20, and with the scalar pair in layer 39. All eleven cases and nine refusals ended as the table in [Faults](#faults) says, and each suite left the 23 earlier reports (build directory and `docs/metal`) byte-identical. In every failing case no slot stayed pinned, awaited or quarantined, the failed load was counted once and its slot was free, and the same expert then loaded with the store's bytes. The read that outlived its 200 ms deadline landed as a ready slot. The stalled token waited 363 and 348 ms for its 300 ms stall and ended with the control's outputs and cache counts. The revived read was under way before its layer settled the guess, was counted once, and the token that asked for it waited 966 and 956 ms of its 1,000 ms stall. With the pinned kernel file the control ran the qualified pair; with one comment added to the file the policy fell back and both modes refused. Five source mutants (a flip that flips nothing, a deadline that is ignored, a revived read that is not counted, one slot left unpinned, a stall that does not stall) each failed the cases meant to notice them.
 
