@@ -2,7 +2,7 @@
 
 **Qwen4-35B-A3B decodes token by token on Apple M5 Pro, and every operation of every checked position matches the ordered host reference.** 299 positions of the check 1 prompt (43 prompt tokens and 256 generated ones) ran with the routed experts streamed from the F11 store. 100 positions were checked operation by operation: 2.65 billion values, none unexplained. Four runs with another kernel pair, cache capacity, reader count and prefetch gave the same tokens and the same logits bit for bit.
 
-**The tokens are the device's own, not the host decode's.** The device's `exp` is one ULP from the host's in places. The first vector that differs is one word of a GDN layer's output at position 2. From there the two runs drift apart: the device predicts the same token as the host decode at 269 of 299 positions, and it leaves the Transformers capture at the fifth generated token. The host decode agreed with that capture on all eight. This was expected of any second implementation, but it has not been classified token by token yet.
+**The tokens are the device's own, not the host decode's.** The device's `exp` is one ULP from the host's in places. The first vector that differs is one word of a GDN layer's output at position 2. From there the two runs drift apart: the device predicts the same token as the host decode at 269 of 299 positions, and it leaves the Transformers capture at the fifth generated token. The host decode agreed with that capture on all eight. This was expected of any second implementation. The [decode report](phase4-m5pro-decode.md) classifies that token.
 
 ## What was added
 
@@ -97,11 +97,13 @@ These are the first whole-token times. They start from an empty cache of 2,048 s
 
 The host's own work is small: 2.0 ms a token to check slots and encode 41 batches, 0.4 to 0.7 ms for the cache lookups, 0.1 ms for the route selection and 0.1 ms to scan the logits. The rows took 0.18 ms at the median and at most 8.7 ms in the time runs. The run read 54.3 GB from the store, 182 MB a token.
 
+A later session on a quiet machine did not reproduce the GPU time below: the same run with 2,048 slots read 31.5 ms at the median, and 29.3 ms with 5,120. Another session's benchmark was using the GPU during the runs of this table. The [decode report](phase4-m5pro-decode.md) has the times to use.
+
 The GPU time is 42 to 44 ms where the Phase 4 plan expected 32 to 33 ms at full hits. The parts measured one at a time add up to about 34 ms: 15.6 ms of MoE, 9 ms of GDN bodies, 2.5 ms of QSA at a short context, 3.2 ms of sites, 3.4 ms of `lm_head`. The gap is open. A token is 41 short command buffers with the host between them, and the dense report found that GPU time reads longer when batches are separated. That is the first thing to test.
 
 ## Phase 4.1.7 — lifetimes, faults and memory
 
-**Every injected fault ended as designed on the M5 Pro. The capacity of the expert cache is not settled: another session's job ran beside the measurement.** A slot load or a row read that failed, ended short, returned other bytes or outlived its deadline failed its token with an error that names the file and the offset, and left no slot pinned. An early release was refused. A batch whose completion was not reported had its slots quarantined. A fault the run survives left the clean run's bits.
+**Every injected fault ended as designed on the M5 Pro. With the whole model loaded, 5,120 slots fit with memory to spare and 6,144 fit with none.** A slot load or a row read that failed, ended short, returned other bytes or outlived its deadline failed its token with an error that names the file and the offset, and left no slot pinned. An early release was refused. A batch whose completion was not reported had its slots quarantined. A fault the run survives left the clean run's bits.
 
 ### What was added
 
@@ -134,7 +136,28 @@ After each fault that fails a token the test checks four things: the faulted loa
 
 ### Memory
 
-Each run decoded 7,000 positions in the time mode: the 2,053 tokens of the boundary capture, then its own predictions, at a context of 8,192. It took 400 to 470 seconds. The system's counters were sampled every five seconds, and "after warm-up" starts 120 seconds in. Pages are 16 KiB. The staged weights are 4.63 GB beside the cache.
+Each run decoded 7,000 positions in the time mode: the 2,053 tokens of the boundary capture, then its own predictions, at a context of 8,192. It took 380 to 470 seconds. The system's counters were sampled every five seconds, and "after warm-up" starts 120 seconds in. Pages are 16 KiB. The staged weights are 4.63 GB beside the cache.
+
+Two sessions measured it. The second, at [`38fdcdf`](https://github.com/Yide-Milo-Li/STBLarge-MacBook/commit/38fdcdf), had the machine to itself apart from the desktop's own processes, and its numbers are the ones to use:
+
+| Slots | Cache | Swapped out after warm-up | Compressed after warm-up | Compressed in the whole run | Least free memory | Token wall: median, mean, 95th | Lookups that missed |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 6,857 | 30.0 GB | 0 | 5,716 pages | 399,700 | 0.33 GiB | 55.0, 53.6, 60.1 ms | 17,165 |
+| 6,144 | 26.9 GB | 0 | 0 | 5,546 | 0.21 GiB | 52.9, 52.7, 60.4 ms | 21,626 |
+| 5,120 | 22.4 GB | 0 | 0 | 0 | 3.87 GiB | 52.7, 52.3, 63.7 ms | 32,116 |
+| 4,096 | 17.9 GB | 0 | 0 | 0 | 7.76 GiB | 52.9, 54.3, 71.1 ms | 56,473 |
+| 5,120, 8 GiB held elsewhere | 22.4 GB | 0 | 16,552 | 461,725 | 0.06 GiB | 53.1, 52.9, 64.1 ms | 32,116 |
+| 4,096, 8 GiB held elsewhere | 17.9 GB | 0 | 482 | 6,323 | 0.13 GiB | 53.9, 55.3, 72.9 ms | 56,473 |
+
+Nothing was swapped out in any run, and the 1.4 GB of swap that was in use before the session stayed as it was.
+
+6,144 is the largest capacity with no swap-out and no compression after warm-up, which is the plan's rule. It gets there with 0.2 GiB free at the lowest point and 5,546 pages compressed while the cache filled. 5,120 is the largest that compressed nothing during the whole run, and it leaves 3.9 GiB free. 6,857 does not fit: it was still compressing after warm-up.
+
+The engine library keeps 5,120 as its default. 6,144 passes only with nothing else running, since the first session below swapped half a gigabyte out at that capacity, and it bought no token time here: the medians are 52.9 and 52.7 ms. Phase 4.2 decides the capacity from the route traces, and 6,144 is a candidate there.
+
+With 8 GiB held by `mem_hog` neither capacity is free of compression after warm-up, though 4,096 comes close with 482 pages. So the default assumes that the model has the machine's memory mostly to itself.
+
+The first session, at [`3610886`](https://github.com/Yide-Milo-Li/STBLarge-MacBook/commit/3610886), ran beside another session's benchmark:
 
 | Slots | Cache | Swapped out after warm-up | Compressed after warm-up | Most swap in use | Token wall: median, mean, 95th | Lookups that missed |
 |---:|---:|---:|---:|---:|---:|---:|
@@ -145,15 +168,12 @@ Each run decoded 7,000 positions in the time mode: the 2,053 tokens of the bound
 | 5,120, 8 GiB held elsewhere | 22.4 GB | 0 | 812,245 | 10.3 GB | 55.4, 57.4, 67.5 ms | 32,116 |
 | 4,096, 8 GiB held elsewhere | 17.9 GB | 0 | 13,720 | 4.8 GB | 54.2, 55.8, 72.5 ms | 56,473 |
 
-6,857 slots do not fit with the whole model loaded: 33 GB went to swap after warm-up, and the mean and the tail of the token time rose. 6,144 slots still swapped half a gigabyte. 5,120 is the largest capacity with no swap-out after warm-up, and the engine library now opens with it when the caller names none.
+There 6,857 slots sent 33 GB to swap after warm-up, and the mean and the tail of the token time rose. 6,144 slots still swapped half a gigabyte. No row met "no compression", and 4,096 slots compressed more than 5,120, which the cache's size cannot explain. The other benchmark ran for the whole measurement and more than 4 GB of swap stayed in use, so that session says what happens when the memory is shared and not what the decoder needs.
 
-The plan's rule also asks for no compression, and no row meets it. This cannot be read as a property of the decoder, because the machine was not idle. Another session's benchmark ran for the whole measurement, more than 4 GB of swap stayed in use through the runs that swapped nothing out, and 4,096 slots compressed more than 5,120, which the cache's size cannot explain. With 8 GiB held by `mem_hog`, 5,120 slots swapped 8 GB out while the cache filled and nothing afterwards.
-
-Capacity changed the token time little at this length. The same 7,000 positions missed 2.5 lookups a token at 6,857 slots and 8.1 at 4,096, and the median stayed between 54 and 57 ms except in the first 4,096 run.
+Capacity changed the token time little at this length in either session. The same 7,000 positions missed 2.5 lookups a token at 6,857 slots and 8.1 at 4,096. On the quiet machine the median stayed between 52.7 and 55.0 ms, and only the 95th percentile moved, from 60 ms at the two larger capacities to 71 ms at 4,096.
 
 ### Not covered
 
-- **An idle machine.** The capacity needs one session with nothing else running.
 - **The check before every encode.** It cannot fire unless the decoder loses track of its lease, and no test makes it. Its refusals are those of `ready_slot`, which Phase 3 tested.
 - **Faults with prefetch on.** The slot faults ran without hints.
 
@@ -165,10 +185,7 @@ The decoder ran whole tokens on the private CPU stand-in of the dispatcher. Its 
 
 ## Not covered
 
-- **A measured decode time.** No warm cache, no quiet machine, no repeated runs. Phase 4.1.9 measures it.
-- **The 10 ms of GPU time above the estimate.** Open, as above.
-- **The token that differs from the Transformers capture.** Located to the device's function values in general, not classified for that token.
-- **`run.py`.** The decoder is driven by its test. The C entry points are Phase 4.1.8.
+The [decode report](phase4-m5pro-decode.md) of Phase 4.1.8 and 4.1.9 covers what this one left open: `run.py` through the C entry points, token times from a filled cache, the GPU time, and the token that differs from the Transformers capture.
 
 ## Reproduce
 
