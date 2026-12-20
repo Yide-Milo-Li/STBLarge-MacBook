@@ -18,9 +18,11 @@ For a model directory already on the host:
 
 ```sh
 M=/path/to/DeepSeek-V4.1-Flash-1214
+MEM=$(awk '/^MemTotal:/ {print $2 "k"}' /proc/meminfo)
 mkdir -p ~/.cache/stblarge
 docker run --rm --gpus all --init --hostname stblarge \
   --user "$(id -u):$(id -g)" --ulimit memlock=-1 \
+  --memory "$MEM" --memory-swap "$MEM" \
   --security-opt seccomp=docker/seccomp-io_uring.json \
   -p 127.0.0.1:8008:8008 \
   -v "$M:$M:ro" \
@@ -32,7 +34,7 @@ docker run --rm --gpus all --init --hostname stblarge \
 The server answers on `http://127.0.0.1:8008`. The same with Docker Compose:
 
 ```sh
-STBL_MODEL="$M" STBL_UID=$(id -u) STBL_GID=$(id -g) docker compose -f docker/docker-compose.yml up
+STBL_MODEL="$M" STBL_MEM="$MEM" STBL_UID=$(id -u) STBL_GID=$(id -g) docker compose -f docker/docker-compose.yml up
 ```
 
 ## Why each flag
@@ -42,6 +44,7 @@ STBL_MODEL="$M" STBL_UID=$(id -u) STBL_GID=$(id -g) docker compose -f docker/doc
 | `--gpus all` | The GPU, through the NVIDIA Container Toolkit. |
 | `--security-opt seccomp=docker/seccomp-io_uring.json` | The engine reads weights through io_uring, which Docker's default seccomp profile blocks. This file is Docker's default profile plus the three io_uring system calls. Without it the load stops with `io_uring_setup failed: Operation not permitted (errno 1)`. |
 | `--ulimit memlock=-1` | io_uring registers its read buffers as locked memory. Docker's default limit is 8 MiB, too small for them: the engine then says so and reads without registered buffers. |
+| `--memory "$MEM" --memory-swap "$MEM"` | The same value twice: the container may not use swap, so the kernel does not swap out the engine's own memory when it allocates the expert cache. `$MEM` is the machine's whole memory, so it is not a limit (see Memory below). Without them the engine says at each start that the container lets it swap, and runs. |
 | `-v "$M:$M:ro"` | The weights, read-only, at the same path as on the host. If the model's files are symbolic links (a Hugging Face cache), also mount the directories they point into, at the same paths. If your files are readable only through a group, add `--group-add GID`. |
 | `-e HF_HUB_OFFLINE=1` | Nothing is downloaded from Hugging Face. |
 | `-v ~/.cache/stblarge:…` | The read-speed calibration (`calib.json`), the verify table the draft rule prices its drafts with (`verify.json`, measured at a model's first run), the expert list the server warms its cache from, and saved prompt prefixes. Without it all four start over each time. |
@@ -59,6 +62,7 @@ A model that needs conversion reads its converted copies from the directories be
 ## Memory
 
 - A container memory limit (`--memory`) does not limit the engine. On DGX Spark the expert cache is GPU memory, which Docker does not count against the limit: with `--memory 48g` the engine still made a 103.5 GiB expert cache and ran normally.
+- The limit does count the engine's host memory (its Python process, saved sessions) and the page cache of what it reads. With `--memory-swap` equal to `--memory` that memory cannot go to swap, so a limit below it stops the engine (the kernel ends it for lack of memory) instead of slowing it down. Give the machine's whole memory, as above, unless you mean to cap the container.
 - The engine sizes its expert cache from the machine's available memory, as on the host. To leave memory to other programs, use `--reserve GIB`, or `--cache-max-gib GIB` (serve).
 
 ## Measured

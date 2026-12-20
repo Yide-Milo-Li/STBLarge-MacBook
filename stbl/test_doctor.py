@@ -51,6 +51,8 @@ class Fake(doctor.Host):
         self.where, self.state = where, state
         files = {"proc/meminfo": MEMINFO.format(t=121 * 2**20, a=115 * 2**20), "proc/sys/kernel/io_uring_disabled": "0\n",
                  "proc/self/status": "Name:\tpython3\nCapEff:\t0000000000000000\n",
+                 "proc/self/cgroup": "0::/user.slice/user-1000.slice/session-3.scope\n",
+                 "sys/fs/cgroup/user.slice/user-1000.slice/session-3.scope/memory.swap.max": "max\n",
                  "proc/driver/nvidia/version": "NVRM version: NVIDIA UNIX Open Kernel Module for aarch64  580.178.04\n"}
         files.update(kw.pop("files", {}))
         for p, text in files.items():
@@ -62,7 +64,7 @@ class Fake(doctor.Host):
                   "smi": [("NVIDIA GB10", "12.1", "580.178.04")], "cudav": 13000, "lib_error": None, "odirect": 0,
                   "py": (3, 12, 3), "pkgs": {"tokenizers": "0.22.2", "numpy": "2.5.3", "huggingface_hub": "0.36.2", "torch": "2.15.0",
                                              "transformers": "4.57.6", "sympy": "1.14.0", "safetensors": "0.8.0", "pillow": "12.3.0"},
-                  "host": "spark-test", "user": "someone", **kw}
+                  "host": "spark-test", "user": "someone", "scope": None, **kw}
 
     def system(self): return self.a["sys"]
     def hostname(self): return self.a["host"]
@@ -71,6 +73,7 @@ class Fake(doctor.Host):
     def uring(self): return self.a["uring"]
     def smi(self): return self.a["smi"]
     def probe(self, b): return doctor.backends.nvidia(self.a["smi"])
+    def scope(self): return self.a["scope"]
     def cuda_driver(self): return self.a["cudav"]
     def lib_error(self, lib): return self.a["lib_error"]
     def o_direct(self, path): return self.a["odirect"]
@@ -147,12 +150,39 @@ h = Fake("spark")
 calib(h, "spark-test")
 code, r, j = rows(h)
 check("a Spark-like machine: exit 0, every check ok", code == 0 and all(x["status"] == "ok" for x in r.values())
-      and set(r) >= {"io_uring", "locked memory", "page size", "GPU", "engine", "engine library", "memory", "python packages", "read speed"},
-      f"{code} {[(k, x['status']) for k, x in r.items()]}")
+      and set(r) >= {"io_uring", "locked memory", "page size", "GPU", "engine", "engine library", "memory", "swap", "python packages",
+                     "read speed"}, f"{code} {[(k, x['status']) for k, x in r.items()]}")
+check("swap in a login session: ok, the scope", "memory.swap.max max (session-3.scope)" in r["swap"]["now"]
+      and "systemd user scope with MemorySwapMax=0" in r["swap"]["now"], r["swap"])
 check("--json: system, checks, exit, summary", j["exit"] == 0 and j["system"][0] == "Linux" and j["container"] is False and "summary" in j)
 code, text = run(h)
 check("the plain report: one line a check and a summary", code == 0 and text.startswith("stblarge doctor: Linux")
       and "0 FAIL, 0 warn" in text.splitlines()[-1] and "ok    io_uring" in text, text)
+
+SV = "user.slice/user-1000.slice/user@1000.service/app.slice/x.service"
+c, r, _ = rows(Fake("swap0", files={"proc/self/cgroup": f"0::/{SV}\n", f"sys/fs/cgroup/{SV}/memory.swap.max": "0\n"}))
+check("memory.swap.max 0: ok", c == 0 and r["swap"]["status"] == "ok" and "x.service" in r["swap"]["now"], r["swap"])
+c, r, _ = rows(Fake("swapup", files={"proc/self/cgroup": f"0::/{SV}\n", f"sys/fs/cgroup/{SV}/memory.swap.max": "max\n",
+                                     "sys/fs/cgroup/user.slice/memory.swap.max": "0\n"}))
+check("an enclosing cgroup's memory.swap.max 0: ok", c == 0 and r["swap"]["status"] == "ok", r["swap"])
+c, r, _ = rows(Fake("swapsv", files={"proc/self/cgroup": f"0::/{SV}\n", f"sys/fs/cgroup/{SV}/memory.swap.max": "max\n"}))
+check("swap in a service: note, MemorySwapMax=0 in the unit", c == 0 and r["swap"]["status"] == "note"
+      and r["swap"]["fix"] == "MemorySwapMax=0 in x.service", r["swap"])
+UNMET = __import__("run").NOSWAP_UNMET
+UNMET["service"] = "stop"
+c, r, _ = rows(Fake("swapsvstop", files={"proc/self/cgroup": f"0::/{SV}\n", f"sys/fs/cgroup/{SV}/memory.swap.max": "max\n"}))
+UNMET["service"] = "run"
+check("swap in a service where run.NOSWAP_UNMET stops: FAIL, exit 2", c == 2 and r["swap"]["status"] == "FAIL", r["swap"])
+c, r, _ = rows(Fake("swapnoscope", scope="Failed to connect to bus: No medium found"))
+check("no user scope: note, why", c == 0 and r["swap"]["status"] == "note" and "No medium found" in r["swap"]["now"], r["swap"])
+c, r, _ = rows(Fake("swapoff", env={"STBL_NOSWAP": "0"}))
+check("STBL_NOSWAP=0: note", c == 0 and r["swap"]["status"] == "note" and "STBL_NOSWAP=0" in r["swap"]["now"], r["swap"])
+c, r, _ = rows(Fake("swapctr", files={".dockerenv": "", "proc/self/cgroup": "0::/\n", "sys/fs/cgroup/memory.swap.max": "max\n"}))
+check("swap in a container: note, --memory-swap", r["swap"]["status"] == "note" and "--memory-swap" in r["swap"]["fix"], r["swap"])
+c, r, _ = rows(Fake("swapctr0", files={".dockerenv": "", "proc/self/cgroup": "0::/\n", "sys/fs/cgroup/memory.swap.max": "0\n"}))
+check("a container with --memory-swap = --memory: ok", r["swap"]["status"] == "ok", r["swap"])
+c, r, _ = rows(Fake("swapv1", files={"proc/self/cgroup": "1:memory:/user.slice\n"}))
+check("no cgroup v2: note, exit 0", c == 0 and r["swap"]["status"] == "note" and r["swap"]["now"].startswith("no cgroup v2"), r["swap"])
 
 c, r, _ = rows(Fake("eperm", uring=errno.EPERM, files={".dockerenv": ""}))
 check("io_uring blocked in a container: FAIL, the seccomp file", c == 2 and r["io_uring"]["status"] == "FAIL"

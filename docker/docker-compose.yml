@@ -1,7 +1,9 @@
 # STBLarge server on a DGX Spark. See docs/docker.md.
 # Once:  mkdir -p ~/.cache/stblarge
 # Start, in the repository's directory:
-#        STBL_MODEL=/path/to/model STBL_UID=$(id -u) STBL_GID=$(id -g) docker compose -f docker/docker-compose.yml up
+#        STBL_MODEL=/path/to/model STBL_MEM=$(awk '/^MemTotal:/ {print $2 "k"}' /proc/meminfo) STBL_UID=$(id -u) STBL_GID=$(id -g) \
+#          docker compose -f docker/docker-compose.yml up
+# STBL_MEM: the machine's whole memory, as the memory limit and the memory-plus-swap limit (the same: no swap)
 # STBL_PORT: the port on the host's 127.0.0.1 (default 8008)
 # Relative paths below are relative to this file's directory.
 services:
@@ -26,6 +28,8 @@ services:
             - driver: nvidia
               count: all
               capabilities: [gpu]
+    mem_limit: "${STBL_MEM:?set STBL_MEM}"       # the machine's whole memory: not a limit
+    memswap_limit: "${STBL_MEM:?set STBL_MEM}"   # the same: the container may not use swap
     ulimits:
       memlock: -1         # io_uring's registered read buffers
     security_opt:

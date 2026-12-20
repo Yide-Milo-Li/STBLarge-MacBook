@@ -3319,6 +3319,7 @@ def main(prepare=None):
     Handler.max_body, Handler.max_n, Handler.timeout = int(a.max_body_mib * (1 << 20)), a.max_n, a.socket_timeout_s or None
     Handler.resp_store, Handler.strict_tools = responses_api.Store(a.responses_store), a.responses_strict_tools
     Handler.slot_dir = a.slot_save_path
+    run.noswap()  # out of swap, before the library opens (stblarge serve: done already)
     a.lib = backends.choose(a.lib, a.backend, a.model)
     run.check_lib(a.lib, a.backend)  # before the port opens and anything is fetched
     run.raise_memlock()  # before any thread (stblarge serve: done already)

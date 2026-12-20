@@ -83,6 +83,83 @@ def raise_memlock():
         return None
 
 
+# Where the engine's process cannot be kept out of swap, what it does once it has said why: "run" (as it is) or "stop" (exit
+# status 2). service: a service unit that lets it swap; container: a container that lets it swap; none: no cgroup v2, or no
+# systemd user scope to be had (systemd-run --user --scope does not run, or does not apply MemorySwapMax).
+NOSWAP_UNMET = {"service": "run", "container": "run", "none": "run"}
+_swap_max = False  # noswap's answer, once a process
+
+
+def noswap():
+    """The engine's process kept out of swap, so that neither the reclaim a large allocation wakes nor another program's memory
+    swaps out its own host memory (STBL_NOSWAP=0: left as it is). Before the engine library opens and before any thread. Where
+    this process's cgroup (v2) lets it swap and it runs in a login session, it runs itself again, the same process ID, in a
+    systemd user scope with MemorySwapMax=0 (systemd-run --user --scope); in a service unit or a container it says what to set
+    there; with no cgroup v2, or where the scope cannot be had, it says why; then runs or stops as NOSWAP_UNMET says. Nothing
+    off Linux. Returns this process's memory.swap.max ("0": kept out of swap), or None."""
+    global _swap_max
+    if _swap_max is not False:
+        return _swap_max
+    _swap_max = None
+    if sys.platform != "linux" or os.environ.get("STBL_NOSWAP") == "0":
+        return None
+
+    def unmet(case, why, fix=""):
+        stop = NOSWAP_UNMET[case] == "stop"
+        print(f"stbl: swap: {why}: the kernel may swap out the engine's host memory" + (f"; {fix}" if fix else "")
+              + ("; stopped" if stop else ""), file=sys.stderr, flush=True)
+        if stop:
+            sys.exit(2)
+        return _swap_max
+
+    try:
+        with open("/proc/self/cgroup") as f:
+            cg = next((ln.strip()[3:] for ln in f if ln.startswith("0::")), None)
+    except OSError:
+        cg = None
+    if cg is None:
+        return unmet("none", "no cgroup v2 here")
+    parts = [p for p in cg.split("/") if p]
+    for i in range(len(parts), -1, -1):  # this cgroup's limit, else an enclosing one's 0
+        try:
+            with open(os.path.join("/sys/fs/cgroup", *parts[:i], "memory.swap.max")) as f:
+                v = f.read().strip()
+        except OSError:
+            continue
+        if _swap_max is None:
+            _swap_max = v
+        if v == "0":
+            _swap_max = v
+            break
+    unit = parts[-1] if parts else "/"
+    if _swap_max == "0":
+        print(f"stbl: swap: the engine's host memory is kept out of swap ({unit}, memory.swap.max 0)", file=sys.stderr, flush=True)
+        return _swap_max
+    now = f"memory.swap.max {_swap_max or 'not there'}"
+    if os.environ.get("STBL_NOSWAP_SCOPED"):  # (set below: this is the process again, in its scope)
+        return unmet("none", f"in {unit}, {now}: the user's systemd does not apply MemorySwapMax (its memory controller is not "
+                     "delegated)")
+    if os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv"):
+        return unmet("container", f"this container lets it swap ({now})",
+                     "give it no swap with docker run --memory M --memory-swap M, the same M (docs/docker.md)")
+    if unit.endswith(".service"):
+        return unmet("service", f"{unit} lets it swap ({now})", f"add MemorySwapMax=0 to {unit}")
+    import shutil
+    import subprocess
+    cmd = [shutil.which("systemd-run") or "systemd-run", "--user", "--scope", "--quiet", "-p", "MemorySwapMax=0"]
+    try:
+        p = subprocess.run(cmd + ["true"], capture_output=True, text=True, timeout=20)
+        why = None if p.returncode == 0 else (p.stderr.strip().splitlines() or [f"exit status {p.returncode}"])[-1]
+    except (OSError, subprocess.TimeoutExpired) as e:
+        why = str(e)
+    if why:
+        return unmet("none", f"systemd-run --user --scope -p MemorySwapMax=0 does not run here ({why})")
+    os.environ["STBL_NOSWAP_SCOPED"] = "1"
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execv(cmd[0], cmd + ["--", sys.executable, *sys.orig_argv[1:]])
+
+
 class Tok:
     """The checkpoint's tokenizer (tokenizer.json, through the tokenizers package as transformers' fast tokenizer runs it:
     no clean-up of spaces, special tokens kept when decoding), with the few calls the frontends use. eos_token_id: the
@@ -224,6 +301,7 @@ def before_stop(d, n_d, stop):
 
 
 def main():
+    noswap()  # before anything else runs
     raise_memlock()  # before the engine library opens
     ap = argparse.ArgumentParser()
     ap.add_argument("out")

@@ -1,7 +1,7 @@
 """stblarge doctor: what this machine (and, given MODEL, a model's files) has of what the engine needs. Read-only: it reads
 files under /proc, /sys and the state directory, opens and closes one io_uring and one O_DIRECT descriptor, loads the engine
-library and the driver's libcuda, and runs nvidia-smi; it writes nothing, needs no root and uses no network. A check that is
-not met prints the command that fixes it, for the user to run.
+library and the driver's libcuda, and runs nvidia-smi and systemd-run --user --scope true; it writes nothing, needs no root
+and uses no network. A check that is not met prints the command that fixes it, for the user to run.
 
   stblarge doctor [MODEL] [--json]
 
@@ -17,7 +17,9 @@ import json
 import os
 import platform
 import re
+import shutil
 import socket
+import subprocess
 import sys
 
 import backends
@@ -91,6 +93,15 @@ class Host:
     def probe(self, b):
         """Backend b's probe (stbl/backends.py): (found, detail)."""
         return b["probe"]()
+
+    def scope(self):
+        """None when systemd-run --user --scope -p MemorySwapMax=0 runs (as stbl/run.py noswap runs it), else why not."""
+        try:
+            r = subprocess.run([shutil.which("systemd-run") or "systemd-run", "--user", "--scope", "--quiet", "-p", "MemorySwapMax=0",
+                                "true"], capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return str(e)
+        return None if r.returncode == 0 else (r.stderr.strip().splitlines() or [f"exit status {r.returncode}"])[-1]
 
     def cuda_driver(self):
         """The CUDA version the driver supports (cuDriverGetVersion: 13000 = 13.0), or None."""
@@ -302,6 +313,44 @@ class Doctor:
                             "stbl/core/engine_types.h:44, stbl/run.py:33-38")
         self.add("ok", "memory", now)
 
+    def swap(self):
+        """Whether the kernel may swap out the engine's own host memory, where run and serve start: memory.swap.max of this
+        process's cgroup (v2) or an enclosing one, and what stbl/run.py noswap does about it."""
+        cg = next((ln[3:].strip() for ln in (self.h.read("/proc/self/cgroup") or "").splitlines() if ln.startswith("0::")), None)
+        parts = [p for p in (cg or "").split("/") if p]
+        cur = None
+        for i in range(len(parts), -1, -1):
+            v = (self.h.read("/sys/fs/cgroup/" + "/".join([*parts[:i], "memory.swap.max"])) or "").strip() or None
+            cur = cur or v
+            if v == "0":
+                cur = v
+                break
+        unit = parts[-1] if parts else "/"
+        if cg is not None and cur == "0":
+            return self.add("ok", "swap", f"memory.swap.max 0 ({unit}): the engine's host memory is kept out of swap")
+        now = "no cgroup v2 here" if cg is None else f"memory.swap.max {cur or 'not there'} ({unit})"
+        if self.h.env.get("STBL_NOSWAP") == "0":
+            return self.add("note", "swap", now + "; STBL_NOSWAP=0: the kernel may swap out the engine's host memory", None,
+                            "stbl/run.py noswap")
+        if cg is not None and self.container:
+            case, fix = "container", "docker run ... --memory M --memory-swap M, the same M (docs/docker.md)"
+        elif cg is not None and unit.endswith(".service"):
+            case, fix = "service", f"MemorySwapMax=0 in {unit}"
+        else:
+            why = None if cg is None else self.h.scope()
+            if why is None and cg is not None:
+                return self.add("ok", "swap", now + ": run and serve run themselves in a systemd user scope with MemorySwapMax=0, "
+                                "which keeps the engine's host memory out of swap")
+            case, fix = "none", None
+            now += "" if why is None else f"; systemd-run --user --scope -p MemorySwapMax=0 does not run here ({why})"
+        try:
+            from run import NOSWAP_UNMET
+            stop = NOSWAP_UNMET[case] == "stop"
+        except ImportError:  # (a package run.py needs is missing: the python packages check says which)
+            stop = False
+        self.add("FAIL" if stop else "note", "swap", now + ": the kernel may swap out the engine's host memory"
+                 + ("; run and serve stop" if stop else ""), fix, "stbl/run.py noswap")
+
     def python(self):
         v = self.h.python()
         if v < (3, 12):
@@ -482,6 +531,7 @@ class Doctor:
         self.engine(found[0] if found and found[0] else model)
         if linux:
             self.memory()
+            self.swap()
         self.python()
         self.rows += mine
         drive = None

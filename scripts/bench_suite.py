@@ -226,6 +226,7 @@ def machine_state():
 def run(out_path, name, bench, lib_path, tokens=0):
     sys.path[:0] = [os.path.dirname(os.path.abspath(lib_path)), os.path.join(APP, "stbl")]  # 与库同一提交的 run.py 优先
     from run import Tok, before_stop, drafts_to_verify, verify_table
+    getattr(sys.modules["run"], "noswap", lambda: None)()  # stbl/run.py: out of swap, before the engine opens
     tok = Tok(CKPT)
     eos, eos_ids = tok.eos_token_id, tok.eos_ids  # 补在截断一轮末尾的 EOS；任一个都结束生成
     spec = json.load(open(f"{bench}/inputs/{name}.json"))
