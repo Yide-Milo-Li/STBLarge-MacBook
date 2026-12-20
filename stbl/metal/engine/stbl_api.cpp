@@ -45,8 +45,9 @@ namespace weights = stbl::metal::weights;
 // encoding, is under kCompute. The parts with no time of their own stay zero.
 enum Timing { kNorm = 0, kNgram = 1, kAttention = 2, kRouter = 3, kExpertRead = 4, kCompute = 5, kShared = 6, kHead = 7, kPerPosition = 8, kTimings = 9 };
 
-// Slots of the expert cache when stbl_open is given none.
-constexpr int kDefaultSlots = 4096;
+// Slots of the expert cache when stbl_open is given none: the most the 48 GiB M5 Pro held
+// without swapping once the cache had filled (docs/metal/phase4-decode-loop.md).
+constexpr int kDefaultSlots = 5120;
 
 }  // namespace
 
