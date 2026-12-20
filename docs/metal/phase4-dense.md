@@ -1,4 +1,4 @@
-# Phase 4.1.2 to 4.1.4 — the gated residual, GDN and QSA on the device
+# Phase 4.1.2 to 4.1.5 — the gated residual, GDN, QSA and the n-gram update on the device
 
 **Every gated-residual site of the real checkpoint matches the ordered host reference bit for bit on Apple M5 Pro.** 1,296 sites (16 positions, two sites in each of 40 layers and the final mixer) gave 66.5 million values with no difference of any kind. The fused write-back and norm gives the same bits as the two separate kernels and takes 1.1 µs less GPU time, so the decode loop will use it.
 
@@ -164,13 +164,64 @@ The selected form on the checkpoint uses the layer's real weights and the first 
 
 That is the cost of the kernel's shape, and it is open. A thread runs its chain of 256 fused multiply-adds for one block, waits, and does the same for the next block, so only 128 score chains a head run at a time. The scores of all selected positions are independent of each other. A kernel with one thread a head and position would run them at once, and the block loop would keep the exponentials, the sums and the output. This was not tried.
 
+## Phase 4.1.5 — the n-gram update and a position's rows
+
+**The n-gram update of the real checkpoint matches the ordered host reference bit for bit on the M5 Pro, and the row reader returns the checkpoint's bytes for every row it was asked for.** 50 positions of the n-gram layer gave 6.2 million values with no difference, and the updated streams equal the host decode's at all 50. 7,650 row reads returned the mapped bytes. Seventeen rows of a position took 0.24 ms at the median when the drive had to read them.
+
+### What was added
+
+| File | Content |
+|---|---|
+| [`kernels_qwen4.metal`](../../stbl/models/qwen4_moe/metal/kernels_qwen4.metal) | `qw_ple_gate`, `qw_ple_conv` |
+| [`ple.h`](../../stbl/models/qwen4_moe/metal/ple.h) | The scratch layout, the ring and `encode_ple` |
+| [`row_reader.h`](../../stbl/metal/engine/row_reader.h) | `RowReader`: rows of weight files read as the 4 KiB blocks that hold them, on its own threads |
+| [`token_rows.h`](../../stbl/models/qwen4_moe/metal/token_rows.h) | `plan_token_rows`: where a position's embedding row and sixteen n-gram rows are in the files |
+| [`test_rows.cpp`](../../tests/metal/decode/test_rows.cpp) | The reader's test |
+
+The update is four dispatches. Two projections of the position's sixteen rows give a key of four streams and a value. `qw_ple_gate` norms the key and the streams, takes their dot product per stream, gates the value with its sigmoid and writes the normed result into one row of a ring of ten positions. `qw_ple_conv` runs the dilated convolution over the ring and adds the result to the streams.
+
+The reader has its own threads. The Phase 4 plan put the rows on the expert cache's reader pool ahead of demand reads. That pool's queue is private to the cache, so rows would have needed a second kind of job in it. With threads of their own they never wait behind a slot load. A token costs seventeen small reads against up to 320 slot loads of 4.4 MB.
+
+A failed read names the stage, the file and the row's offset, for example `short read of FILE for the row at offset N`. A ticket ends when all its rows have ended, so the caller may free the destination after any result but a timeout.
+
+### How it is judged
+
+The update follows the rules above. The two projections must be exact. The kernel traces five FP32 values a stream: the inverse RMS of the key and of the streams, the dot product, the sigmoid, and the inverse RMS of the gated value. The three `rsqrt` values and the sigmoid are compared by distance. The dot product and the convolution before its rounding must be the reference's bits from the traced values, and the ring row and the streams must be its words.
+
+A row read has no tolerance. Each of the seventeen rows is compared with the bytes of the memory-mapped checkpoint, and the sixteen table rows with those the host decode computed.
+
+### Results on the M5 Pro
+
+Revision [`7430078`](https://github.com/Yide-Milo-Li/STBLarge-MacBook/commit/74300783e1f71bfa67b713486b9c0bb2e0fa9c3a) for the update and [`81e3533`](https://github.com/Yide-Milo-Li/STBLarge-MacBook/commit/81e35330c99eba0b6f01a2ebc6ba25bbe3628e2e) for the rows, on AC power.
+
+| Run | Values | Anchored | Unexplained |
+|---|---:|---:|---:|
+| Synthetic updates, two shapes | 4,498,688 | 0 | 0 |
+| Checkpoint, the n-gram layer at 50 positions | 6,247,400 | 0 | 0 |
+
+`rsqrt` was 0 ULP from the host's, the sigmoid and SiLU at most 2. The key projection, the value projection and the updated streams equal the host decode's record at all 50 positions.
+
+| Rows | Run | Failed | Time per row | A position's 17 rows, median | 90th percentile |
+|---|---|---:|---:|---:|---:|
+| 7,650 | First | 0 | 78.6 µs | 245 µs | 323 µs |
+| 7,650 | Again | 0 | 3.3 µs | 35 µs | 62 µs |
+
+The 7,650 rows are 50 positions of the serial capture and 400 random histories of one to six tokens, one in five of them the segment token. The first run is the drive: the random rows had not been read before. Its 245 µs sits above the 167 µs Phase 0 measured for sixteen concurrent 4 KiB reads. A position is 18 or 19 blocks on eight threads, since an embedding row spans two blocks unless it starts on one. The second run found the same blocks in the system's cache. The test compares each row with the mapped file, which loads those pages, and `F_NOCACHE` does not bypass pages already cached. A decode maps nothing, so it will see the first run's times.
+
+The reader's cases and six positions also passed under ASan and UBSan on the Mac.
+
+### Not covered
+
+- **Faults on the device path.** The injected read error, short read and stalled read ran against temporary files. On the real checkpoint only successful reads ran.
+- **Reads beside slot loads.** No expert was streaming while the rows were read. The decode loop measures that.
+
 ## Host checks
 
-The private CPU stand-in of the dispatcher runs the kernels' own source through a shim that executes threadgroups on host threads, with barriers, threadgroup memory and SIMD-group shuffles. The test passed there on the synthetic sites, GDN steps and QSA steps and on a five-layer synthetic checkpoint, also under ASan and UBSan. It does not know the language's type names: a kernel variable called `half` compiled there and failed on the device. The stand-in is not in the repository.
+The private CPU stand-in of the dispatcher runs the kernels' own source through a shim that executes threadgroups on host threads, with barriers, threadgroup memory and SIMD-group shuffles. The test passed there on the synthetic sites, GDN steps, QSA steps and n-gram updates and on a five-layer synthetic checkpoint, also under ASan and UBSan. The row reader has no kernel: its test ran on Linux as it is, also under ASan, UBSan and TSan. It does not know the language's type names: a kernel variable called `half` compiled there and failed on the device. The stand-in is not in the repository.
 
 ## Not covered
 
-- **The decode loop.** The sites, the GDN layers and the QSA layers ran one at a time from host vectors. Chaining them through a token is Phase 4.1.6.
+- **The decode loop.** The sites, the GDN layers, the QSA layers and the n-gram update ran one at a time from host vectors. Chaining them through a token is Phase 4.1.6.
 - **Staged weights.** The test copies the checkpoint's BF16 tensors to the device. The F11 resident store was checked word for word in Phase 4.0 and is not on this path.
 - **A quiet machine.** The timings ran just after another session's CPU job. They are GPU times and agreed across two runs, but no session with the machine idle was measured.
 
@@ -183,6 +234,7 @@ make -C stbl/metal/engine test-reference
 make -C stbl/metal/engine test-dense
 # One token ID a line; the measurements used the IDs of the Phase 4.1.1 serial capture.
 make -C stbl/metal/engine test-dense CKPT="$CKPT" IDS=ids.txt POSITIONS=16
+make -C stbl/metal/engine test-rows test-rows-sanitize CKPT="$CKPT" IDS=ids.txt POSITIONS=50
 ```
 
 The checkpoint run with all three parts took 32 seconds at 15.8 GB for 16 positions and 74 seconds at 27.7 GB for 50. The raw logs stay in the measuring checkout's build directory.

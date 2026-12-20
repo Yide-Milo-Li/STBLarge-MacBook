@@ -76,6 +76,11 @@ underflow in kernels, or apply a global error tolerance.
   the FP32 softmax sum and the output before its rounding must equal the
   reference's bits. The block list must be the reference's selection from the
   device's scores.
+- **N-gram update.** The same test applies the rules to the update of the
+  n-gram layer. Its three `rsqrt` values and its sigmoid are checked by
+  distance. From the traced values the dot product and the convolution before
+  its rounding must equal the reference's bits, and the ring row and the
+  streams its words. A row read from the checkpoint has no tolerance.
 
 Run `make -C stbl/metal/compute test-host test-metal` on a Metal-capable Mac.
 The synthetic and routed reports separate FTZ differences from unexpected
