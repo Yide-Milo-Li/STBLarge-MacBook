@@ -17,9 +17,11 @@ The report counts first differences by layer type and stage, and compares routes
 tokens and predictions. It fails on a projection that is off by more than single words, on a
 stage without kept state that is the first difference nearly everywhere (a wrong operation),
 and on another prediction from the same final stream. The two stages that read kept state, the
-GDN output and the attention before its output projection, are counted only: on a model of
-full size they differ at most positions once a sequence is a few tokens long, and a small
-model, where rounding is rare, is where they are checked (test_reference_compare.py).
+GDN output and the attention before its output projection, differ at most positions of a
+model of full size once a sequence is a few tokens long. They are judged by how much they
+move: at position 0, where nothing was kept, by the bounds of a rounded word; later by the
+share of their words that differ. A small model, where rounding is rare, checks them more
+tightly (test_reference_compare.py).
 
   stage_reference.py --ckpt DIR --tool host_decode --work DIR (--npz CAPTURE | --ids FILE)
                      [--positions N] [--prefix M] [--any-shape] [--report FILE]
@@ -66,6 +68,20 @@ PROJECTIONS = {"gdn_qkv", "gdn_z", "gdn_a", "gdn_b", "qsa_qraw", "qsa_kraw", "qs
 MAX_PROJECTION_WORDS = 4
 # Stages computed from what earlier positions left: the recurrent state, the key and value rows.
 STATEFUL = {"gdn_gated", "qsa_o"}
+# Position 0 has no earlier position: the GDN state is zero and the attention sees its own row.
+# A stateful stage that is the first difference there read the same inputs on both sides, so it
+# must look like rounding: a few words, a few units (one rounded word passes through the norm,
+# the weight and the gate, each of which can move it by up to two units).
+FRESH_MAX_WORDS = 16
+FRESH_MAX_UNITS = 4.0
+# Later on a stateful stage carries what earlier positions changed, so it differs in more words,
+# but on the real checkpoint rounding moves a part of the output: at most 28% of the words of one
+# layer position and a median of at most 3% per layer type (Phase 4.1.1). A wrong operation (a
+# decay, a rotation, a scale) moves nearly every word once a few positions have passed. A small
+# model with sharp attention can move every word of a head for one changed key row, so its test
+# checks the order of the differences instead (judge_share False).
+STATEFUL_MAX_SHARE = 0.5
+STATEFUL_MEDIAN_SHARE = 0.1
 
 
 def module_at(layer, path):
@@ -160,8 +176,9 @@ def run_host(reference, tool, ckpt, ids, work, any_shape, first, threads=0):
     return read_stages(work / "forced.bin")
 
 
-def compare(reference, run, first, positions):
-    """The first differing stage of every layer position from `first` on, and the decisions."""
+def compare(reference, run, first, positions, judge_share=True):
+    """The first differing stage of every layer position from `first` on, and the decisions.
+    judge_share False leaves out the bounds on the share of a stateful stage's words."""
     kinds = reference["kinds"]
     marks = {name: mark for name, mark, _, _ in STAGES}
     found = collections.defaultdict(list)
@@ -186,8 +203,13 @@ def compare(reference, run, first, positions):
                 distance = units(host, want, rms / 64)
                 differing, largest = int((distance > 0).sum()), float(distance.max())
                 found[(kind, name)].append((differing, largest, len(want)))
+                where = f"layer {layer} position {pos}: {name} differs in {differing} words, up to {largest:.1f} units"
                 if name in PROJECTIONS and (differing > MAX_PROJECTION_WORDS or largest > 1.0):
-                    failures.append(f"layer {layer} position {pos}: {name} differs in {differing} words, up to {largest:.1f} units")
+                    failures.append(where)
+                elif name in STATEFUL and pos == 0 and (differing > FRESH_MAX_WORDS or largest > FRESH_MAX_UNITS):
+                    failures.append(where + " with no earlier position")
+                elif name in STATEFUL and judge_share and differing > STATEFUL_MAX_SHARE * len(want):
+                    failures.append(where)
                 mark = marks[name]
                 break
             rows[layer].append(mark)
@@ -202,6 +224,12 @@ def compare(reference, run, first, positions):
     for item in table:
         if item["stage"] not in STATEFUL and item["count"] > 0.9 * per_kind[item["type"]] * (positions - first):
             failures.append(f"{item['type']} {item['stage']} is the first difference at {item['count']} layer positions")
+    # A stateful stage may be the first difference anywhere, but over all those layer positions
+    # it must move a small part of its words.
+    for (kind, name), items in sorted(found.items()):
+        share = float(np.median([x[0] / x[2] for x in items]))
+        if name in STATEFUL and judge_share and share > STATEFUL_MEDIAN_SHARE:
+            failures.append(f"{kind} {name}: where it is the first difference, a median {share:.3f} of its words differ")
     selections = []
     for layer, parts in reference["selected"].items():
         for start, block in parts:

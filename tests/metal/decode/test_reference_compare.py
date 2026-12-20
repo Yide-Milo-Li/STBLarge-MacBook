@@ -106,7 +106,9 @@ def main():
         for prefix in (0, 12):
             reference = stage_reference.capture(model, cfg, ids, prefix)
             run = stage_reference.run_host(reference, tool, root, ids, root / f"stages{prefix}", True, prefix)
-            report = stage_reference.compare(reference, run, prefix, len(ids))
+            # Sharp attention moves a whole head for one changed key row here: the order of the
+            # differences is checked below instead of their share.
+            report = stage_reference.compare(reference, run, prefix, len(ids), judge_share=False)
             stage_reference.show(f"stages with a prompt of {prefix}", report, prefix)
             failed += [f"stages {prefix}: {reason}" for reason in report["failed"]]
             if report["identical"] < 0.6 * report["layer_positions"]:
