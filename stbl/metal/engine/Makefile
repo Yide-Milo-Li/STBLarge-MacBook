@@ -22,7 +22,7 @@ DECODER := $(DECODE) $(addprefix $(MODEL)/,decoder.cpp gated_residual.cpp gdn.cp
 
 .PHONY: test-host test-metal test-guards test-sanitize test-stage test-stage-sanitize converters test-reference \
     test-reference-sanitize test-reference-compare test-dense test-rows test-rows-sanitize decode test-faults faults-run \
-    test-api install
+    test-api install test-session
 $(BUILD):
 	mkdir -p "$@"
 
@@ -139,6 +139,11 @@ faults-run:
 	set -e; for f in stall:0:$(FAULT_LAYER):400 row_stall:1:0:400 early_release:1:$(FAULT_LAYER); do \
 	    $(FAULT_RUN) --fault-routes "$(FAULT_DIR)/routes" --fault $$f --digest "$(FAULT_DIR)/faulted"; \
 	    cmp "$(FAULT_DIR)/clean" "$(FAULT_DIR)/faulted"; done
+
+# The session runner of Phase 4.2.2 (tests/metal/decode/run_decode_session.py) against a stand-in
+# for the decode tool: Python only, on any host.
+test-session: | $(BUILD)
+	python3 -B $(TEST)/test_decode_session.py --tmp $(BUILD)/session-test
 
 API := stbl_api.cpp $(DECODER)
 $(BUILD)/test_api: $(TEST)/test_api.cpp $(API) ../compute/dispatcher.mm $(HEADERS) $(DENSE_KERNELS) Makefile | $(BUILD)

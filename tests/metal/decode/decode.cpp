@@ -33,6 +33,11 @@
 //   --passes N       feeds the run's tokens N times, each a new sequence on the cache the pass
 //                    before left: the later passes must give the first one's bits and are timed
 //                    on their own
+//   --window NAME:FROM:TO
+//                    reports the first pass's positions FROM up to TO (0: the run's last) on a
+//                    line of their own: the token, GPU and slot wait times and what the cache
+//                    looked up and read for them. May be given several times, for windows that
+//                    overlap too.
 //   --digest FILE    writes position, token fed, prediction and a hash of the logits of every
 //                    position, for runs that must give the same bits
 //   --routes FILE    writes the routes of every position and layer
@@ -102,7 +107,14 @@ namespace {
 
 #define REQUIRE(call) do { if (!(call)) throw std::runtime_error(std::string(#call) + " " + err.format()); } while (0)
 
+// Positions [from, to) of the first pass, reported on their own.
+struct Window {
+    std::string name;
+    size_t from = 0, to = 0;
+};
+
 struct Args {
+    std::vector<Window> windows;
     std::string kernels, dense, qwen4, ckpt, ids, mode = "correct", pair, digest, routes, oracle;
     std::string trace, workload = "unnamed", sample = "unnamed", revision;
     std::vector<int64_t> eos;
@@ -724,6 +736,32 @@ struct Series {
     }
 };
 
+// What one position of the first pass cost, and the cache's counters after it.
+struct PositionCost {
+    double wall_us, gpu_us, read_wait_us;
+    uint32_t hits, prefetch_hits, misses, late_hits, stalled_layers;
+    stbl::metal::cache::CacheStats cache;
+};
+
+// One line for the positions of a window. `before` holds the cache's counters at the run's start.
+void print_window(const Window &w, size_t to, const std::vector<PositionCost> &costs, const stbl::metal::cache::CacheStats &before) {
+    Series wall, gpu, wait;
+    uint64_t hits = 0, prefetch_hits = 0, misses = 0, late = 0, stalled = 0;
+    for (size_t pos = w.from; pos < to; ++pos) {
+        const PositionCost &c = costs[pos];
+        wall.add(c.wall_us), gpu.add(c.gpu_us), wait.add(c.read_wait_us);
+        hits += c.hits, prefetch_hits += c.prefetch_hits, misses += c.misses, late += c.late_hits, stalled += c.stalled_layers;
+    }
+    const stbl::metal::cache::CacheStats &a = w.from ? costs[w.from - 1].cache : before, &b = costs[to - 1].cache;
+    std::cout << "decode window " << w.name << " positions " << w.from << " " << to << " wall us median " << wall.at(0.5) << " mean "
+              << wall.mean() << " p95 " << wall.at(0.95) << " p99 " << wall.at(0.99) << " gpu us median " << gpu.at(0.5) << " mean "
+              << gpu.mean() << " read_wait us median " << wait.at(0.5) << " mean " << wait.mean() << " p95 " << wait.at(0.95) << " p99 "
+              << wait.at(0.99) << " lookups " << hits + prefetch_hits + misses << " hits " << hits << " prefetch_hits " << prefetch_hits
+              << " misses " << misses << " late_hits " << late << " stalled_layers " << stalled << " read_bytes "
+              << b.read_bytes - a.read_bytes << " prefetch_reads " << b.prefetch_reads - a.prefetch_reads << " wasted_prefetches "
+              << b.wasted_prefetches - a.wasted_prefetches << " cancelled_reads " << b.cancelled_reads - a.cancelled_reads << "\n";
+}
+
 // One submission of the run.
 struct Batch {
     uint32_t layer;
@@ -848,6 +886,9 @@ int run(const Args &args) {
     check(forced > 0, "--forced 0 leaves nothing to start from");
     const size_t prompt = std::min(args.prompt, forced);
     check(tokens <= args.context, "--tokens exceeds --context");
+    for (const Window &w : args.windows) {
+        check(w.from < (w.to ? w.to : tokens) && w.to <= tokens, "--window " + w.name + " names positions the run does not have");
+    }
 
     // An earlier run's routes, hinted a layer ahead.
     std::vector<uint32_t> oracle;
@@ -1054,6 +1095,7 @@ int run(const Args &args) {
         trace.prefill_records = std::min(forced, tokens), trace.decode_records = tokens - trace.prefill_records;
     }
     std::vector<Batch> all_batches;
+    std::vector<PositionCost> costs;
     const auto run_start = std::chrono::steady_clock::now();
 
     Tally total;
@@ -1131,6 +1173,10 @@ int run(const Args &args) {
         head.add(report.head_us);
         hits += report.hits, misses += report.demand_misses, prefetch_hits += report.prefetch_hits, stalled += report.stalled_layers;
         dispatches += report.dispatches, batches += report.batches;
+        if (!args.windows.empty()) {
+            costs.push_back({report.wall_us, report.gpu_us, report.read_wait_us, report.hits, report.prefetch_hits, report.demand_misses,
+                             report.late_hits, report.stalled_layers, stream->cache().stats()});
+        }
         if (checking) {
             const Tally t = check_token(*decoder, model, before, history, next, moe);
             total.add(t);
@@ -1232,6 +1278,7 @@ int run(const Args &args) {
     }
     line("wall", wall), line("gpu", gpu), line("batch", batch), line("read_wait", read_wait), line("row_wait", row_wait);
     line("select", select), line("lookup", lookup), line("encode", encode), line("head", head);
+    for (const Window &w : args.windows) print_window(w, w.to ? w.to : tokens, costs, cache_before);
     for (size_t pass = 0; pass < later.size(); ++pass) {
         const Pass &p = later[pass];
         std::cout << "decode pass " << pass + 2 << " hits " << p.hits << " misses " << p.misses << " wall us median " << p.wall.at(0.5) << " mean "
@@ -1318,6 +1365,15 @@ int main(int argc, char **argv) try {
             unsigned layer = 0, count = 0;
             check(sscanf(v.c_str(), "%llu:%u:%u", &pos, &layer, &count) == 3 && count > 0, "--stale-binding takes POS:LAYER:COUNT");
             args.stale_pos = pos, args.stale_layer = layer, args.stale_count = count;
+        }
+        else if (arg == "--window") {
+            const std::string v = value();
+            const size_t colon = v.find(':');
+            unsigned long long from = 0, to = 0;
+            check(colon != std::string::npos && colon > 0 && v.find(' ') == std::string::npos &&
+                      sscanf(v.c_str() + colon + 1, "%llu:%llu", &from, &to) == 2,
+                  "--window takes NAME:FROM:TO");
+            args.windows.push_back({v.substr(0, colon), static_cast<size_t>(from), static_cast<size_t>(to)});
         }
         else if (arg == "--capacity") args.capacity = static_cast<uint32_t>(std::stoul(value()));
         else if (arg == "--readers") args.readers = static_cast<uint32_t>(std::stoul(value()));

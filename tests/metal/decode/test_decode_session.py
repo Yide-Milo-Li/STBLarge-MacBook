@@ -1,0 +1,301 @@
+"""Host test of run_decode_session.py against a stand-in for the decode tool: a script that
+prints what decode prints in its time mode, with the times a plan gives it for each call.
+
+Usage: test_decode_session.py --tmp DIR
+"""
+import argparse
+import copy
+import json
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPT = os.path.join(HERE, "run_decode_session.py")
+sys.path.insert(0, HERE)
+import run_decode_session as session  # noqa: E402
+
+failures = 0
+checks = 0
+
+# The stand-in. Its plan maps the value of --readers to one entry a call: the medians of the
+# windows in ms, and optionally a 99th percentile, a digest, an exit status and windows to leave out.
+FAKE = r'''
+import json, os, sys
+argv = sys.argv[1:]
+value = lambda name: argv[argv.index(name) + 1]
+plan = json.load(open(os.environ["FAKE_PLAN"]))
+state_path = os.environ["FAKE_PLAN"] + ".calls"
+calls = json.load(open(state_path)) if os.path.exists(state_path) else []
+readers = value("--readers")
+step = plan[readers][sum(1 for c in calls if c == readers)]
+calls.append(readers)
+json.dump(calls, open(state_path, "w"))
+if step.get("exit"):
+    sys.stderr.write("FAILED the stand-in was told to fail\n")
+    sys.exit(step["exit"])
+open(value("--digest"), "w").write(step.get("digest", "0 1 2 abc\n"))
+assert value("--mode") == "time"
+print(f"decode open pair gd layers 4 capacity 24 readers {readers} context 64 weights_bytes 1 work_bytes 2 state_bytes 3 open_s 0.5 mock")
+print("decode cache lookups 640 hits 88 prefetch_hits 0 misses 552 stalled_layers 160 read_bytes 2414739456 evictions 528 peak_pinned 4 quarantined 0")
+windows = [argv[i + 1] for i, x in enumerate(argv) if x == "--window"]
+for w, median in zip(windows, step["medians"]):
+    name, lo, hi = w.split(":")
+    if name in step.get("leave_out", []):
+        continue
+    us = median * 1000
+    p99 = step.get("p99", median + 30) * 1000
+    print(f"decode window {name} positions {lo} {hi} wall us median {us} mean {us + 900} p95 {us + 9000} p99 {p99} gpu us median 29000 "
+          f"mean 29500.5 read_wait us median 4200 mean 6100 p95 16000 p99 41000 lookups 320 hits 300 prefetch_hits 0 misses 20 late_hits 0 "
+          f"stalled_layers 9 read_bytes 87490560 prefetch_reads 0 wasted_prefetches 0 cancelled_reads 0")
+print("PASS decode: 40 positions timed")
+'''
+
+
+def expect(ok, what):
+    global failures, checks
+    checks += 1
+    if not ok:
+        failures += 1
+        print(f"FAIL: {what}", file=sys.stderr)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--tmp", required=True)
+    tmp = p.parse_args().tmp
+    os.makedirs(tmp, exist_ok=True)
+    fake = os.path.join(tmp, "decode")  # named as the tool, in a directory the report must not name
+    with open(fake, "w", encoding="utf-8") as f:
+        f.write(FAKE)
+    plan_path = os.path.join(tmp, "plan.json")
+
+    def run(plan, modes, extra=(), name="report"):
+        with open(plan_path, "w", encoding="utf-8") as f:
+            json.dump(plan, f)
+        if os.path.exists(plan_path + ".calls"):
+            os.remove(plan_path + ".calls")
+        out = os.path.join(tmp, name + ".json")
+        if os.path.exists(out):
+            os.remove(out)
+        cmd = [sys.executable, "-B", SCRIPT, "run", "--command", f'"{sys.executable}" "{fake}" k d q --ckpt "{tmp}/ckpt" --ids ids.txt',
+               *[x for m in modes for x in ("--mode", m)], "--window", "cold:0:20", "--window", "steady:8:0", "--work", os.path.join(tmp, "work"),
+               "--json", out, "--pause", "0", "--quiet-seconds", "0", "--busy", "no process has this in its command line 7c1f", *extra]
+        done = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, "FAKE_PLAN": plan_path})
+        report = json.load(open(out, encoding="utf-8")) if os.path.exists(out) else None
+        calls = json.load(open(plan_path + ".calls")) if os.path.exists(plan_path + ".calls") else []
+        return done, report, calls
+
+    def refused(done, fragment, what):
+        expect(done.returncode == 1 and fragment in done.stderr, f"{what}: expected a refusal naming '{fragment}', got status "
+               f"{done.returncode}: {done.stderr.strip()}")
+
+    # Five modes, two rounds. Medians of the cold and the steady window, in ms.
+    plan = {
+        "8": [{"medians": [50.0, 45.0]}, {"medians": [50.6, 45.4]}],    # the baseline: 0.6 and 0.4 apart
+        "4": [{"medians": [47.0, 42.0]}, {"medians": [47.2, 42.3]}],    # 3.2 and 3.05 faster, repeatably
+        "12": [{"medians": [52.0, 47.0]}, {"medians": [52.5, 47.6]}],   # slower in both
+        "6": [{"medians": [49.9, 44.9]}, {"medians": [50.3, 44.95]}],   # faster in the steady window by 0.275, below the spread
+        "2": [{"medians": [46.0, 41.0], "p99": 200}, {"medians": [46.1, 41.1], "p99": 220}],  # faster, with a worse tail
+    }
+    modes = ["base=--readers 8", "fast=--readers 4", "slow=--readers 12", "edge=--readers 6", "tail=--readers 2"]
+    done, report, calls = run(plan, modes)
+    expect(done.returncode == 0, f"the session failed: {done.stderr.strip()}")
+    if done.returncode != 0:
+        return 1
+    expect(calls == ["8", "4", "12", "6", "2", "2", "6", "12", "4", "8"], f"the rounds alternate their order: {calls}")
+    expect([(r["mode"], r["round"], r["order"]) for r in report["runs"]][:6] ==
+           [("base", 0, 0), ("fast", 0, 1), ("slow", 0, 2), ("edge", 0, 3), ("tail", 0, 4), ("tail", 1, 5)], "the runs are recorded in order")
+    text = json.dumps(report)
+    expect(tmp not in text and report["command"][1] == "decode" and report["command"][6] == "ckpt", "the report names no directory")
+    first = report["runs"][0]
+    expect(first["open"] == {"pair": "gd", "capacity": 24, "readers": 8} and first["cache"]["misses"] == 552 and
+           first["windows"]["cold"]["from"] == 0 and first["windows"]["cold"]["to"] == 20 and first["windows"]["steady"]["to"] == 0, "a run's settings")
+    w = first["windows"]["steady"]
+    expect(w["wall_ms"] == {"median": 45.0, "mean": 45.9, "p95": 54.0, "p99": 75.0} and w["gpu_ms"] == {"median": 29.0, "mean": 29.5005} and
+           w["read_wait_ms"] == {"median": 4.2, "mean": 6.1, "p95": 16.0, "p99": 41.0} and w["misses"] == 20 and w["read_bytes"] == 87490560 and
+           w["cancelled_reads"] == 0, f"a window's figures: {w}")
+    expect(report["same_tokens"] and abs(report["spread_ms"]["cold"] - 0.6) < 1e-9 and abs(report["spread_ms"]["steady"] - 0.6) < 1e-9,
+           f"the spread is the largest of any mode's: {report['spread_ms']}")  # slow's steady runs are 0.6 apart
+    v = {x["mode"]: x for x in report["verdicts"]}
+    expect(list(v) == ["fast", "slow", "edge", "tail"], "a verdict for every mode but the baseline")
+    expect(v["fast"]["verdict"] == "adopt" and not v["fast"]["reasons"] and abs(v["fast"]["windows"]["cold"]["gain_ms"] - 3.2) < 1e-9 and
+           abs(v["fast"]["windows"]["steady"]["gain_ms"] - 3.05) < 1e-9 and v["fast"]["windows"]["steady"]["passes"], "the faster mode is adopted")
+    # Slower by more than the spread and, with tails that follow the medians, worse in both tails, in both windows.
+    expect(v["slow"]["verdict"] == "keep baseline" and len(v["slow"]["reasons"]) == 5 and
+           "slower than the baseline by more than the spread in the cold window" in v["slow"]["reasons"] and
+           "no window with a repeatable gain above the spread" in v["slow"]["reasons"], f"the slower mode: {v['slow']['reasons']}")
+    expect(v["edge"]["verdict"] == "keep baseline" and v["edge"]["reasons"] == ["no window with a repeatable gain above the spread"] and
+           v["edge"]["windows"]["steady"]["repeatable"] and not v["edge"]["windows"]["cold"]["repeatable"] and
+           not v["edge"]["windows"]["steady"]["passes"], f"a gain below the spread: {v['edge']}")
+    expect(v["tail"]["verdict"] == "keep baseline" and "a worse tail in the steady window" in v["tail"]["reasons"] and
+           v["tail"]["windows"]["cold"]["repeatable"] and not v["tail"]["windows"]["cold"]["tails_no_worse"] and
+           not v["tail"]["windows"]["cold"]["passes"] and not v["tail"]["windows"]["steady"]["passes"], f"a worse tail: {v['tail']['reasons']}")
+    expect("fast: adopt" in done.stdout and "slow: keep baseline" in done.stdout, "the verdicts are printed")
+
+    def check(value, name="tampered"):
+        path = os.path.join(tmp, name + ".json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(value, f)
+        return subprocess.run([sys.executable, "-B", SCRIPT, "check", path], capture_output=True, text=True)
+
+    expect(check(report).returncode == 0, "the check of the session's own report")
+    bad = copy.deepcopy(report)
+    bad["runs"][1]["windows"]["steady"]["wall_ms"]["median"] = 46.0
+    refused(check(bad), "are not what the runs give", "a median changed")
+    bad = copy.deepcopy(report)
+    bad["verdicts"][1]["verdict"] = "adopt"
+    refused(check(bad), "verdicts are not what the runs give", "a verdict changed")
+    bad = copy.deepcopy(report)
+    bad["runs"][5], bad["runs"][6] = bad["runs"][6], bad["runs"][5]
+    refused(check(bad), "alternating order", "two runs swapped")
+    bad = copy.deepcopy(report)
+    bad["runs"].pop()
+    refused(check(bad), "alternating order", "a run dropped")
+    bad = copy.deepcopy(report)
+    del bad["runs"][3]["windows"]["cold"]
+    refused(check(bad), "is incomplete", "a window dropped")
+    bad = copy.deepcopy(report)
+    bad["schema"] = "other"
+    refused(check(bad), "not a decode session report", "another schema")
+
+    # One run with another digest: the tokens differ, and nothing is adopted.
+    other = copy.deepcopy(plan)
+    other["4"][1]["digest"] = "0 1 3 abd\n"
+    done, report2, _ = run(other, modes[:2], name="digest")
+    expect(done.returncode == 0 and not report2["same_tokens"] and report2["verdicts"][0]["verdict"] == "keep baseline" and
+           report2["verdicts"][0]["reasons"] == ["the session's runs did not all give the same tokens"] and
+           report2["verdicts"][0]["windows"]["steady"]["passes"], "runs of different tokens")
+
+    # A run that fails, and one that leaves a window out, end the session; what ran is kept.
+    failing = copy.deepcopy(plan)
+    failing["4"][0]["exit"] = 3
+    done, partial, calls = run(failing, modes[:2], name="failing")
+    refused(done, "the fast run of round 0 failed", "a failing run")
+    expect(calls == ["8", "4"] and partial is not None and len(partial["runs"]) == 1 and "verdicts" not in partial, "the runs before a failure are kept")
+    short = copy.deepcopy(plan)
+    short["8"][1]["leave_out"] = ["steady"]
+    done, _, calls = run(short, modes[:2], name="short")
+    refused(done, "the base run of round 1 did not report its windows", "a run without a window")
+    expect(len(calls) == 4, "the session ran up to the short run")
+
+    # Three rounds: forward, reversed, forward.
+    three = {"8": [{"medians": [50, 45]}] * 3, "4": [{"medians": [47, 42]}] * 3}
+    done, report3, calls = run(three, modes[:2], extra=["--rounds", "3"], name="three")
+    expect(done.returncode == 0 and calls == ["8", "4", "4", "8", "8", "4"], f"three rounds: {calls}")
+    expect(report3["spread_ms"] == {"cold": 0.0, "steady": 0.0} and report3["verdicts"][0]["verdict"] == "adopt",
+           "runs that repeat exactly have no spread, and any gain exceeds it")
+
+    # Usage that is refused.
+    refused(run(plan, modes[:1], name="usage")[0], "at least two modes", "one mode")
+    refused(run(plan, modes[:2], extra=["--rounds", "1"], name="usage")[0], "at least two modes, two rounds", "one round")
+    refused(run(plan, ["a=--readers 8", "a=--readers 4"], name="usage")[0], "--mode takes NAME=OPTIONS", "a name twice")
+    refused(run(plan, ["a=--readers 8", "b c=--readers 4"], name="usage")[0], "--mode takes NAME=OPTIONS", "a name with a space")
+
+    # Another measurement on the machine: the session waits, then ends, unless told to go on.
+    # A host without ps (Windows) cannot see other processes, and the session then never waits.
+    marker = "decode-session-test-sleeper-5d2e"
+    sleeper = subprocess.Popen([sys.executable, "-c", "import sys, time; time.sleep(120)", marker])
+    try:
+        if session.busy(marker):
+            done, _, calls = run(plan, modes[:2], extra=["--busy", marker], name="busy")
+            refused(done, "the machine is not quiet after 0.0 s", "a busy machine")
+            expect(calls == [], "nothing ran on a busy machine")
+            done, report4, _ = run(plan, modes[:2], extra=["--busy", marker, "--allow-busy"], name="busy")
+            expect(done.returncode == 0 and all(marker in " ".join(r["busy"]) for r in report4["runs"]), "a busy machine, allowed and recorded")
+        else:
+            print("no ps on this host: the busy-machine cases are skipped")
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+    # The default pattern takes this repository's tools by their paths, not a daemon of a similar name.
+    import re
+    expect(re.search(session.BUSY, "/Users/x/stbl/build/metal/decode/decode k d q --ckpt m") and
+           re.search(session.BUSY, "/tmp/c/stbl/build/metal/cache/replay") and re.search(session.BUSY, "python3 stbl/run.py out.npz") and
+           not re.search(session.BUSY, "/usr/libexec/replayd") and not re.search(session.BUSY, "/usr/bin/decoder --x"), "the default busy pattern")
+
+    # The verdict's rules on their own: memory that was compressed, and a mode slower in one window only.
+    def synthetic(base, mode, fits=True):
+        def runs(name, medians):
+            return [{"mode": name, "round": i, "digest_sha256": "d", "fits": fits if name == "m" else True,
+                     "windows": {w: {"wall_ms": {"median": x, "p95": 60, "p99": 80}} for w, x in zip(("cold", "steady"), pair)}}
+                    for i, pair in enumerate(medians)]
+        return {"modes": [{"name": "b"}, {"name": "m"}], "runs": runs("b", base) + runs("m", mode)}
+
+    j = session.judge(synthetic([(50, 45), (50.5, 45.5)], [(47, 42), (47.2, 42.2)], fits=False))["verdicts"][0]
+    expect(j["verdict"] == "keep baseline" and "a run compressed or swapped out memory after its warm-up" in j["reasons"] and
+           not j["windows"]["steady"]["passes"], f"a mode that does not fit: {j['reasons']}")
+    j = session.judge(synthetic([(50, 45), (50.5, 45.5)], [(47, 42), (47.2, 42.2)], fits=None))["verdicts"][0]
+    expect(j["verdict"] == "adopt", "a host without memory counters decides on the times")
+    j = session.judge(synthetic([(50, 45), (50.5, 45.5)], [(53, 42), (53.2, 42.2)]))["verdicts"][0]
+    expect(j["verdict"] == "keep baseline" and j["windows"]["steady"]["passes"] and
+           j["reasons"] == ["slower than the baseline by more than the spread in the cold window"], f"faster warm, slower cold: {j['reasons']}")
+    j = session.judge(synthetic([(50, 45), (50.5, 45.5)], [(50.3, 42), (50.4, 42.2)]))["verdicts"][0]
+    expect(j["verdict"] == "adopt" and not j["windows"]["cold"]["passes"], "a gain in one window and no loss in the other is adopted")
+    j = session.judge(synthetic([(50, 45), (50.5, 45.5)], [(50, 44.4), (50.2, 45.1)]))["verdicts"][0]
+    expect(j["verdict"] == "keep baseline" and not j["windows"]["steady"]["repeatable"], "a gain that one run does not show")
+    # Three rounds: the means are 2.67 apart and no mode's runs more than 2, yet one run of the mode
+    # is no faster than the baseline's best. (With two rounds a gain above the spread is always repeatable.)
+    j = session.judge(synthetic([(50, 10), (50, 12), (50, 12)], [(50, 8), (50, 8), (50, 10)]))["verdicts"][0]
+    w = j["windows"]["steady"]
+    expect(abs(w["gain_ms"] - 8 / 3) < 1e-9 and w["spread_ms"] == 2 and not w["repeatable"] and not w["passes"] and
+           j["verdict"] == "keep baseline", f"a gain above the spread that one run does not show: {w}")
+
+    # Battery power: refused before anything runs, unless allowed; then the report says so.
+    def battery():
+        return {"power": "battery", "thermal_warning": False, "load_average": None, "machine": None, "os": None, "revision": None}
+
+    real_environment, real_run_once = session.environment, session.run_once
+    session.environment = battery
+    args = argparse.Namespace(mode=["a=--readers 8", "b=--readers 4"], rounds=2, window=["cold:0:20"], allow_battery=False, work=tmp,
+                              command="decode k d q", json=os.path.join(tmp, "battery.json"), pause=0.0, warm_seconds=60.0)
+    if os.path.exists(args.json):
+        os.remove(args.json)
+    try:
+        try:
+            session.run(args)
+            expect(False, "a session on battery power ran")
+        except session.Refused as e:
+            expect("battery" in str(e) and not os.path.exists(args.json), "a session on battery power")
+        ran = []
+
+        def stub(a, command, mode, options, round_index, order_index):
+            ran.append(mode)
+            return {"mode": mode, "round": round_index, "order": order_index, "exit": 0, "seconds": 1.0, "fits": None, "digest_sha256": "d",
+                    "windows": {"cold": {"wall_ms": {"median": 45.0 if mode == "a" else 42.0, "p95": 60, "p99": 80}}}}
+
+        session.run_once = stub
+        args.allow_battery = True
+        session.run(args)
+        with open(args.json, encoding="utf-8") as f:
+            allowed = json.load(f)
+        expect(ran == ["a", "b", "b", "a"] and allowed["environment"]["power"] == "battery" and allowed["verdicts"][0]["verdict"] == "adopt",
+               "a session on battery power, allowed and recorded")
+    finally:
+        session.environment, session.run_once = real_environment, real_run_once
+
+    # A line as the decoder's stand-in for the dispatcher printed it.
+    parsed = session.parse_decode(
+        "decode window cold positions 0 20 wall us median 1.73082e+06 mean 1.84286e+06 p95 3.14278e+06 p99 3.14278e+06 gpu us median 163 "
+        "mean 162.95 read_wait us median 66843.3 mean 67096.4 p95 86141.3 p99 86141.3 lookups 320 hits 41 prefetch_hits 0 misses 279 "
+        "late_hits 0 stalled_layers 80 read_bytes 1220493312 prefetch_reads 0 wasted_prefetches 0 cancelled_reads 0\nPASS decode: 40 positions timed\n")
+    c = parsed["windows"]["cold"]
+    expect(parsed["passed"] and abs(c["wall_ms"]["median"] - 1730.82) < 1e-9 and abs(c["read_wait_ms"]["p99"] - 86.1413) < 1e-9 and
+           list(c["gpu_ms"]) == ["median", "mean"] and abs(c["gpu_ms"]["mean"] - 0.16295) < 1e-12 and c["lookups"] == 320 and
+           c["stalled_layers"] == 80 and
+           c["read_bytes"] == 1220493312, f"a real window line: {c}")
+    try:
+        session.parse_decode("decode window cold positions 0 20 wall us median 1 gpu us median 1 read_wait us median 1 lookups 3 hits 3\n")
+        expect(False, "a window line without its counts was taken")
+    except session.Refused as e:
+        expect("without" in str(e), "a window line without its counts")
+
+    if failures:
+        print(f"{failures} of {checks} checks failed", file=sys.stderr)
+        return 1
+    print(f"decode session tests passed ({checks} checks)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

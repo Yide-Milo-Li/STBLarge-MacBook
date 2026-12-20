@@ -1,0 +1,300 @@
+"""Phase 4.2.2: compares decoder settings in one session of whole decodes, and says which of them
+may replace the baseline.
+
+  run_decode_session.py run --command "DECODE K D Q --ckpt DIR --ids FILE --forced N --tokens N ..."
+                            --mode NAME="OPTIONS" [--mode NAME="OPTIONS" ...] --window NAME:FROM:TO [...]
+                            --work DIR --json OUT [--rounds 2] [--pause 20] [--quiet-seconds 600]
+                            [--warm-seconds 60] [--busy REGEX] [--allow-busy] [--allow-battery]
+  run_decode_session.py check OUT
+
+--command is a run of tests/metal/decode/decode.cpp without the options this script adds
+(--mode time, --digest, --window). Every mode is that command with its OPTIONS appended, for
+example r4="--readers 4"; the first mode is the baseline. Every window is one of decode's
+(--window NAME:FROM:TO): the positions a comparison is made over, such as the prompt and the
+first 512 tokens from an empty cache, and the tokens after a warm-up.
+
+Each round runs every mode once, each in its own process and so from an empty cache. The rounds
+alternate their order (forward, reversed, forward, ...), so a drift of the machine falls on
+every mode alike. Before a run the script waits until no other benchmark or test of this
+repository runs (--busy, at most --quiet-seconds; then the session ends unless --allow-busy), and
+it refuses to start on battery power. While a run lasts, the system's memory counters are
+sampled as run_decode_capacity.py samples them.
+
+The verdict follows the Phase 4 plan: a setting replaces the baseline only for a repeatable gain
+in the median token time that is larger than the session's run-to-run spread, with tails that
+are no worse and the same tokens. In numbers, for one window:
+  spread      the largest difference between two runs of one mode, over all modes
+  repeatable  every run of the mode is faster at the median than every run of the baseline
+  gain        mean of the baseline's medians minus mean of the mode's; it must exceed the spread
+  tails       the mode's mean 95th and 99th percentile are not above the baseline's largest
+  memory      after --warm-seconds no run of the mode compressed or swapped out anything
+              (where the counters exist)
+A mode is "adopt" when it passes in at least one window and in no window is slower than the
+baseline by more than the spread or worse in a tail; and when every run of the session wrote
+the same digest, that is the same tokens and logits. Otherwise it is "keep baseline", with the
+reasons. One session supports one comparison; its times do not compare with another session's.
+
+`check` recomputes the verdicts of a report from its runs and compares.
+
+Exit status: 0 done, 1 a run failed, the machine was not quiet, or a check failed, 2 bad usage.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import statistics
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from run_decode_capacity import growth, output, sample  # noqa: E402
+
+SCHEMA = "stbl-decode-session"
+# Other measurements of this repository that use the GPU or the SSD. Paths, so that a system
+# daemon such as replayd does not match.
+BUSY = r"/(decode|decode_mock|replay|test_metal|test_dense|test_api|bench_moe_chain|phase0_bench|mem_hog)( |$)|stbl/run\.py|bench_suite\.py"
+WINDOW_TIMES = ("wall", "gpu", "read_wait")
+WINDOW_COUNTS = ("lookups", "hits", "prefetch_hits", "misses", "late_hits", "stalled_layers", "read_bytes", "prefetch_reads",
+                 "wasted_prefetches", "cancelled_reads")
+
+
+class Refused(Exception):
+    pass
+
+
+def parse_decode(text):
+    """What a time-mode run of decode printed: its settings, its windows and its cache totals."""
+    out = {"windows": {}, "passed": False}
+    for line in text.splitlines():
+        words = line.split()
+        if line.startswith("decode open "):
+            fields = dict(zip(words[2::2], words[3::2]))
+            out["open"] = {"pair": fields["pair"], "capacity": int(fields["capacity"]), "readers": int(fields["readers"])}
+        elif line.startswith("decode cache "):
+            out["cache"] = {k: int(v) for k, v in zip(words[2::2], words[3::2])}
+        elif line.startswith("decode window "):
+            w = {"from": int(words[4]), "to": int(words[5])}
+            for name in WINDOW_TIMES:
+                at = words.index(name, 6)
+                stats = {}
+                for k, v in zip(words[at + 2::2], words[at + 3::2]):
+                    if k not in ("median", "mean", "p95", "p99"):
+                        break
+                    stats[k] = float(v) / 1e3  # ms
+                w[name + "_ms"] = stats
+            at = words.index("lookups", 6)
+            w.update({k: int(v) for k, v in zip(words[at::2], words[at + 1::2])})
+            if set(WINDOW_COUNTS) - set(w):
+                raise Refused("a window line without " + ", ".join(sorted(set(WINDOW_COUNTS) - set(w))))
+            out["windows"][words[2]] = w
+        elif line.startswith("PASS decode"):
+            out["passed"] = True
+    return out
+
+
+def busy(pattern):
+    """The other measurements running now, as their command lines."""
+    own = os.getpid()
+    found = []
+    for line in output(["ps", "-axo", "pid=,command="]).splitlines():
+        pid, _, command = line.strip().partition(" ")
+        if pid.isdigit() and int(pid) != own and re.search(pattern, command) and "run_decode_session" not in command:
+            found.append(command.strip()[:160])
+    return found
+
+
+def environment():
+    battery = output(["pmset", "-g", "batt"])
+    power = "AC" if "AC Power" in battery else "battery" if "Battery Power" in battery else "unknown"
+    thermal = output(["pmset", "-g", "therm"])
+    warning = None if not thermal else "No thermal warning level has been recorded" not in thermal
+    try:
+        load = [round(x, 2) for x in os.getloadavg()]
+    except (AttributeError, OSError):
+        load = None
+    return {"power": power, "thermal_warning": warning, "load_average": load,
+            "machine": output(["sysctl", "-n", "hw.model"]).strip() or None,
+            "os": output(["sw_vers", "-productVersion"]).strip() or None,
+            "revision": output(["git", "rev-parse", "HEAD"]).strip() or None}
+
+
+def run_once(a, command, mode, options, round_index, order_index):
+    digest = os.path.join(a.work, f"{mode}-{round_index}.digest")
+    cmd = [*command, "--mode", "time", "--digest", digest, *[x for w in a.window for x in ("--window", w)], *shlex.split(options)]
+    waited = time.monotonic()
+    others = busy(a.busy)
+    while others and time.monotonic() - waited < a.quiet_seconds:
+        time.sleep(5.0)
+        others = busy(a.busy)
+    if others and not a.allow_busy:
+        raise Refused(f"the machine is not quiet after {a.quiet_seconds} s: {others[0]}")
+    samples, stop = [], threading.Event()
+
+    def watch():
+        while not stop.is_set():
+            samples.append((time.monotonic(), sample()))
+            stop.wait(5.0)
+
+    before = environment()
+    start = time.monotonic()
+    watcher = threading.Thread(target=watch)
+    watcher.start()
+    try:
+        done = subprocess.run(cmd, capture_output=True, text=True)
+    finally:
+        stop.set()
+        watcher.join()
+    samples.append((time.monotonic(), sample()))
+    warm = next((s for t, s in samples if t - start >= a.warm_seconds), samples[-1][1])
+    after = growth(warm, samples[-1][1])
+    report = {"mode": mode, "round": round_index, "order": order_index, "exit": done.returncode, "seconds": round(time.monotonic() - start, 1),
+              "waited_for_quiet_seconds": round(start - waited, 1), "busy": others, "load_average": before["load_average"],
+              "thermal_warning": before["thermal_warning"], "power": before["power"],
+              "growth_whole_run": growth(samples[0][1], samples[-1][1]), "growth_after_warm": after,
+              "most_swap_used_mb": max((s.get("swap_used_mb", 0.0) for _, s in samples), default=0.0),
+              # Without counters (not macOS) the question has no answer.
+              "fits": (after["compressions"] == 0 and after["swapouts"] == 0) if "compressions" in after else None}
+    if done.returncode != 0:
+        raise Refused(f"the {mode} run of round {round_index} failed: {(done.stderr or done.stdout).strip()[-400:]}")
+    parsed = parse_decode(done.stdout)
+    if not parsed["passed"] or set(parsed["windows"]) != {w.split(":")[0] for w in a.window}:
+        raise Refused(f"the {mode} run of round {round_index} did not report its windows")
+    with open(digest, "rb") as f:
+        report["digest_sha256"] = hashlib.sha256(f.read()).hexdigest()
+    report.update(open=parsed.get("open"), cache=parsed.get("cache"), windows=parsed["windows"])
+    return report
+
+
+# ---- the verdict ----
+
+def judge(report):
+    """Per mode other than the baseline: its figures against the baseline's in every window, and
+    whether it may replace it."""
+    modes = [m["name"] for m in report["modes"]]
+    runs = {name: [r for r in report["runs"] if r["mode"] == name] for name in modes}
+    windows = list(report["runs"][0]["windows"])
+    digests = {r["digest_sha256"] for r in report["runs"]}
+    same_tokens = len(digests) == 1
+    def p(name, window, stat):
+        return [r["windows"][window]["wall_ms"][stat] for r in runs[name]]
+    spread = {w: max(max(p(name, w, "median")) - min(p(name, w, "median")) for name in modes) for w in windows}
+    base = modes[0]
+    verdicts = []
+    for name in modes[1:]:
+        v = {"mode": name, "windows": {}, "reasons": []}
+        passes = 0
+        for w in windows:
+            b, m = p(base, w, "median"), p(name, w, "median")
+            gain = statistics.fmean(b) - statistics.fmean(m)
+            tails = all(statistics.fmean(p(name, w, t)) <= max(p(base, w, t)) for t in ("p95", "p99"))
+            fits = all(r["fits"] is not False for r in runs[name])
+            ok = max(m) < min(b) and gain > spread[w] and tails and fits
+            passes += ok
+            v["windows"][w] = {"baseline_median_ms": b, "median_ms": m, "gain_ms": gain, "spread_ms": spread[w], "repeatable": max(m) < min(b),
+                               "tails_no_worse": tails, "fits": fits, "passes": ok}
+            if gain < -spread[w]:
+                v["reasons"].append(f"slower than the baseline by more than the spread in the {w} window")
+            if not tails:
+                v["reasons"].append(f"a worse tail in the {w} window")
+        if not all(r["fits"] is not False for r in runs[name]):
+            v["reasons"].append("a run compressed or swapped out memory after its warm-up")
+        if not passes:
+            v["reasons"].append("no window with a repeatable gain above the spread")
+        if not same_tokens:
+            v["reasons"].append("the session's runs did not all give the same tokens")
+        v["verdict"] = "keep baseline" if v["reasons"] else "adopt"
+        verdicts.append(v)
+    return {"same_tokens": same_tokens, "spread_ms": spread, "verdicts": verdicts}
+
+
+def run(a):
+    modes = []
+    for spec in a.mode:
+        name, eq, options = spec.partition("=")
+        if not eq or not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or name in [m["name"] for m in modes]:
+            raise Refused(f"--mode takes NAME=OPTIONS with a name of its own, not {spec}")
+        modes.append({"name": name, "options": options})
+    if len(modes) < 2 or a.rounds < 2 or not a.window:
+        raise Refused("a session needs at least two modes, two rounds and one window")
+    env = environment()
+    if env["power"] == "battery" and not a.allow_battery:
+        raise Refused("the machine is on battery power")
+    os.makedirs(a.work, exist_ok=True)
+    command = shlex.split(a.command)
+    # The command as given, without the directories of its files.
+    report = {"schema": SCHEMA, "schema_version": 1, "environment": env,
+              "command": [os.path.basename(x) if os.sep in x or "/" in x else x for x in command],
+              "modes": modes, "windows": a.window, "rounds": a.rounds, "warm_seconds": a.warm_seconds, "runs": []}
+    order = 0
+    try:
+        for r in range(a.rounds):
+            for m in (modes if r % 2 == 0 else modes[::-1]):
+                if order:
+                    time.sleep(a.pause)
+                result = run_once(a, command, m["name"], m["options"], r, order)
+                report["runs"].append(result)
+                order += 1
+                first = next(iter(result["windows"].values()))
+                print(f"round {r} {m['name']}: {result['seconds']} s, first window median {first['wall_ms']['median']:.2f} ms", flush=True)
+        report.update(judge(report))
+    finally:
+        with open(a.json, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(report, f, indent=1)
+            f.write("\n")
+    for v in report["verdicts"]:
+        gains = ", ".join(f"{w} {x['gain_ms']:+.2f} ms (spread {x['spread_ms']:.2f})" for w, x in v["windows"].items())
+        print(f"{v['mode']}: {v['verdict']}; {gains}" + ("; " + "; ".join(v["reasons"]) if v["reasons"] else ""))
+
+
+def check(a):
+    with open(a.report, encoding="utf-8") as f:
+        report = json.load(f)
+    if report.get("schema") != SCHEMA or report.get("schema_version") != 1:
+        raise Refused("not a decode session report")
+    modes = [m["name"] for m in report["modes"]]
+    want = [(r, m) for r in range(report["rounds"]) for m in (modes if r % 2 == 0 else modes[::-1])]
+    if [(r["round"], r["mode"]) for r in report["runs"]] != want or [r["order"] for r in report["runs"]] != list(range(len(want))):
+        raise Refused("the runs are not every mode once a round in alternating order")
+    for r in report["runs"]:
+        if r["exit"] != 0 or set(r["windows"]) != {w.split(":")[0] for w in report["windows"]}:
+            raise Refused(f"the {r['mode']} run of round {r['round']} is incomplete")
+    derived = judge(report)
+    for part, value in derived.items():
+        if json.loads(json.dumps(value)) != report.get(part):
+            raise Refused(f"the {part} are not what the runs give")
+    print(f"{a.report}: {len(report['runs'])} runs, " + ", ".join(f"{v['mode']} {v['verdict']}" for v in report["verdicts"]))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="action", required=True)
+    r = sub.add_parser("run")
+    r.add_argument("--command", required=True)
+    r.add_argument("--mode", action="append", default=[])
+    r.add_argument("--window", action="append", default=[])
+    r.add_argument("--work", required=True)
+    r.add_argument("--json", required=True)
+    r.add_argument("--rounds", type=int, default=2)
+    r.add_argument("--pause", type=float, default=20.0, help="seconds between two runs")
+    r.add_argument("--quiet-seconds", type=float, default=600.0)
+    r.add_argument("--warm-seconds", type=float, default=60.0)
+    r.add_argument("--busy", default=BUSY)
+    r.add_argument("--allow-busy", action="store_true")
+    r.add_argument("--allow-battery", action="store_true")
+    c = sub.add_parser("check")
+    c.add_argument("report")
+    a = p.parse_args()
+    try:
+        (run if a.action == "run" else check)(a)
+    except Refused as e:
+        print(f"run_decode_session {a.action}: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
