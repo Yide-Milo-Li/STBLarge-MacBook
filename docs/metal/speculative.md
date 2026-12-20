@@ -28,23 +28,24 @@ The [checker](../../tests/metal/decode/check_speculative.py) reconstructs emitte
 
 ## M5 Pro findings on 2026-12-20
 
-Keep the experiment opt-in. Five of six prompt and order combinations passed the full memory, power and accuracy checks. Code in reverse order had no qualifying window. The accepted results support two balanced comparisons and one forward-only result. A pooled end-to-end speedup for all three prompts remains unverified.
+**No-Go.** The experiment stays disabled by default. Single-stream generation went from 14.592 to 13.700 tokens/s, a 6.11% throughput regression. The pooled ratios are 0.9634× including prompt ingestion and 0.9611× including prompt ingestion and model setup. Every comparison uses the same number of outputs and the sum of unrounded wall times.
 
-| Prompt | Orders | Draft hits | Serial tok/s | MTP tok/s | Decode | With prompt | With setup |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Story | AB and BA | 70 / 120 | 16.477 | 14.211 | 0.8625× | 0.9365× | 0.9572× |
-| Code | AB only | 45 / 50 | 13.541 | 13.425 | 0.9914× | 0.9917× | 0.9871× |
-| Science | AB and BA | 82 / 110 | 14.424 | 13.985 | 0.9696× | 1.0033× | 0.9949× |
+| Prompt | Draft hits | Serial tok/s | MTP tok/s | Decode | With prompt | With setup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Story | 70 / 120 | 16.477 | 14.211 | 0.8625× | 0.9365× | 0.9572× |
+| Code | 90 / 100 | 13.232 | 12.969 | 0.9801× | 0.9523× | 0.9339× |
+| Science | 82 / 110 | 14.424 | 13.985 | 0.9696× | 1.0033× | 0.9949× |
+| Overall | 242 / 330 | 14.592 | 13.700 | 0.9389× | 0.9634× | 0.9611× |
 
-These are the first qualifying reports per prompt and order. Every pair ran with a fresh model on each side, unchanged swap counters, normal pressure, allocations within budget, AC power and nominal thermal state. Each comparison uses the same number of outputs and the sum of unrounded wall times. The science ratio changed from 1.0114× in forward order to 0.9274× in reverse. With one accepted window per order and three fixed prompts, small gains are inconclusive.
+The accepted set contains the first qualifying report per prompt and order. The reverse code measurement used the same frozen build as the earlier five pairs. Every pair ran with a fresh model on each side, unchanged swap counters, normal pressure, allocations within budget, AC power and nominal thermal state. The six independent windows come from multiple attempts. Each prompt has only one accepted run in each order. Variability across runs and the small set of fixed prompts limit generalization.
 
-The accepted reports were `ab-code-s6`, `ba-science-s6`, `ba-story-s6`, `ab-story-r7`, `ab-science-r8`. The ledger also records 42 rejected attempts including two early pilots and 3 interruptions. They contributed no timings. The five accepted pairs reproduced every committed greedy token and 170,099,200 BF16 logit words. The complete six-pair parity sweep checked 204,615,680 BF16 words across 824 prompt and decode positions before recording the separate timing verdicts. This establishes parity between the two tested Metal paths only.
+The accepted reports were `ab-code-s6`, `ba-science-s6`, `ba-story-s6`, `ab-story-r7`, `ab-science-r8`, `ba-code-r21`. The ledger also records 42 rejected attempts including two early pilots and 3 interruptions. No rejected or interrupted attempt contributed to the ratios. All six accepted pairs reproduced every committed greedy token and 204,615,680 BF16 logit words across 824 prompt and decode positions. This establishes parity between the two tested Metal paths only.
 
 ### Why a shorter loop took longer
 
-Across the complete six-pair trace, the verifier accepted 242 of 330 proposals. Four serial tails brought the total to 334 rounds for 576 outputs. Target submissions fell from 41 to 23.77 per output, excluding draft submissions. The target still processed 664 positions, 15.3% more than serial. Demand misses increased from 29,606 to 31,652, adding 8.34 GiB of logical expert reads. Sampled Metal allocation grew by about 1.68 GiB.
+The verifier accepted 242 of 330 proposals. Four serial tails brought the total to 334 rounds for 576 outputs. Target submissions fell from 41 to 23.77 per output, excluding draft submissions. The target still processed 664 positions, 15.3% more than serial. Demand misses increased from 29,606 to 31,652, adding 8.34 GiB of logical expert reads. Sampled Metal allocation grew by about 1.68 GiB.
 
-In the post-cleanup diagnostic, wall time rose from 67.68 to 72.20 ms per output. Target GPU time rose from 31.49 to 34.74 ms and measured demand waits fell from 24.98 to 23.18 ms. Draft work including catch-up averaged 3.85 ms per output. These counters omit other CPU and scheduling costs.
+Wall time rose from 68.53 to 72.99 ms per output. Target GPU time changed from 31.88 to 34.10 ms and measured demand waits from 25.36 to 23.59 ms. Draft work including catch-up averaged 4.12 ms per output. These counters omit other CPU and scheduling costs.
 
 ### Separate round-level diagnosis
 
