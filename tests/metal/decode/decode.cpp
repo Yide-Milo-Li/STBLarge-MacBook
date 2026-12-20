@@ -30,6 +30,9 @@
 //                    else scalar). A pair that was asked for and is not in effect is refused.
 //   --capacity N     slots of the expert cache (default 2048), --readers N (default 8)
 //   --context N      positions the QSA caches are laid out for (default 4096)
+//   --passes N       feeds the run's tokens N times, each a new sequence on the cache the pass
+//                    before left: the later passes must give the first one's bits and are timed
+//                    on their own
 //   --digest FILE    writes position, token fed, prediction and a hash of the logits of every
 //                    position, for runs that must give the same bits
 //   --routes FILE    writes the routes of every position and layer
@@ -103,7 +106,7 @@ struct Args {
     std::string kernels, dense, qwen4, ckpt, ids, mode = "correct", pair, digest, routes, oracle;
     std::string trace, workload = "unnamed", sample = "unnamed", revision;
     std::vector<int64_t> eos;
-    size_t tokens = 0, forced = SIZE_MAX, prompt = SIZE_MAX, check_every = 1, check_from = 0;
+    size_t tokens = 0, forced = SIZE_MAX, prompt = SIZE_MAX, check_every = 1, check_from = 0, passes = 1;
     uint32_t capacity = 2048, readers = 8;
     uint64_t context = 4096;
     bool mock = false, any_shape = false, write_fixture = false, host = true;
@@ -1182,12 +1185,25 @@ int run(const Args &args) {
     }
 
     // A new sequence gives the first one's bits: nothing of the states and rings is left over.
-    decoder->restart();
-    for (size_t pos = 0; pos < std::min<size_t>(tokens, 3); ++pos) {
-        DecodeTokenReport report;
-        int32_t again = -1;
-        if (!decoder->step(history[pos], again, report, why)) throw std::runtime_error(why);
-        check(fnv1a(decoder->logits(), size_t{s.vocab} * 2) == hashes[pos], "position " + std::to_string(pos) + " differs after a restart");
+    // With --passes the whole sequence is fed again from the cache the pass before left, and
+    // each pass is timed on its own.
+    struct Pass {
+        Series wall, gpu, read_wait;
+        uint64_t hits = 0, misses = 0;
+    };
+    std::vector<Pass> later(args.passes - 1);
+    for (size_t pass = 1; pass < std::max<size_t>(args.passes, 2); ++pass) {
+        decoder->restart();
+        for (size_t pos = 0; pos < (args.passes > 1 ? tokens : std::min<size_t>(tokens, 3)); ++pos) {
+            DecodeTokenReport report;
+            int32_t again = -1;
+            if (!decoder->step(history[pos], again, report, why)) throw std::runtime_error(why);
+            check(fnv1a(decoder->logits(), size_t{s.vocab} * 2) == hashes[pos], "position " + std::to_string(pos) + " differs after a restart");
+            if (args.passes == 1) continue;
+            Pass &p = later[pass - 1];
+            p.wall.add(report.wall_us), p.gpu.add(report.gpu_us), p.read_wait.add(report.read_wait_us);
+            p.hits += report.hits + report.prefetch_hits, p.misses += report.demand_misses;
+        }
     }
     const stbl::metal::engine::RowStats rows = decoder->row_stats();
     const uint64_t lookups = hits + misses + prefetch_hits;
@@ -1216,6 +1232,13 @@ int run(const Args &args) {
     }
     line("wall", wall), line("gpu", gpu), line("batch", batch), line("read_wait", read_wait), line("row_wait", row_wait);
     line("select", select), line("lookup", lookup), line("encode", encode), line("head", head);
+    for (size_t pass = 0; pass < later.size(); ++pass) {
+        const Pass &p = later[pass];
+        std::cout << "decode pass " << pass + 2 << " hits " << p.hits << " misses " << p.misses << " wall us median " << p.wall.at(0.5) << " mean "
+                  << p.wall.mean() << " p95 " << p.wall.at(0.95) << " p99 " << p.wall.at(0.99) << " max " << p.wall.at(1.0) << " gpu median "
+                  << p.gpu.at(0.5) << " mean " << p.gpu.mean() << " read_wait median " << p.read_wait.at(0.5) << " mean " << p.read_wait.mean()
+                  << "\n";
+    }
     if (correct) {
         total.print("decode");
         std::cout << "decode checked " << checked << " moe silu_ulp " << moe.silu_ulp << " sigmoid_ulp " << moe.sig_ulp << " sigmoid_rounds_apart "
@@ -1274,6 +1297,7 @@ int main(int argc, char **argv) try {
         else if (arg == "--prompt") args.prompt = std::stoul(value());
         else if (arg == "--check-every") args.check_every = std::stoul(value());
         else if (arg == "--check-from") args.check_from = std::stoul(value());
+        else if (arg == "--passes") args.passes = std::stoul(value());
         else if (arg == "--fault-routes") args.fault_routes = value();
         else if (arg == "--slot-wait") args.slot_wait = std::stoll(value());
         else if (arg == "--row-wait") args.row_wait = std::stoll(value());
@@ -1302,6 +1326,7 @@ int main(int argc, char **argv) try {
     }
     check(!args.ckpt.empty(), "--ckpt is required");
     check(args.check_every > 0, "--check-every takes a positive count");
+    check(args.passes >= 1 && (args.passes == 1 || (args.fault.empty() && !args.stale_count)), "--passes takes a count, and one pass with a fault");
     if (args.write_fixture) {
 #ifdef STBL_DECODE_FIXTURE
         write_fixture(args.ckpt);
