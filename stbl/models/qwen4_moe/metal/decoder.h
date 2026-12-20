@@ -15,8 +15,8 @@
 //
 // Between batch L and batch L + 1 the host releases the slots of layer L - 1, selects layer L's
 // routes from its logits (route_select.h), acquires their slots and waits until they are ready.
-// A QSA layer at a position that selects key groups (qsa_selects) takes two submissions: the
-// selection reads scores its first half computes.
+// When a QSA layer selects key groups, the host selector needs a second submission.
+// The parallel encoder can consume the scores in the same submission.
 //
 // The token's embedding row and its n-gram rows are read from the checkpoint's files while the
 // first layers run (metal/engine/row_reader.h).
@@ -104,6 +104,7 @@ struct DecodeLayout {
     std::vector<LayerArea> layers;
     uint64_t final_h = 0;  // [streams][hidden]: the streams after the last layer
     SiteArea final_site;   // the mixer; its x is what lm_head reads
+    uint64_t qsa_workspace = 0;  // optional block partials shared across layers, zero for the host selector
     uint64_t work_bytes = 0;
 
     std::vector<uint64_t> state;  // per layer, into the state buffer: gdn_state_layout or qsa_state_layout bytes
@@ -263,7 +264,7 @@ private:
     bool encode_routed(uint32_t layer, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err);
     bool encode_entry(uint32_t layer, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err) const;
     bool encode_attention(uint32_t layer, bool front, bool back, stbl::metal::compute::CommandBatch &batch,
-                          stbl::metal::compute::ComputeError &err);
+                          stbl::metal::compute::ComputeError &err, bool parallel = false);
     bool encode_exit(uint32_t layer, bool project_next, stbl::metal::compute::CommandBatch &batch,
                      stbl::metal::compute::ComputeError &err) const;
     bool encode_head(stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err) const;

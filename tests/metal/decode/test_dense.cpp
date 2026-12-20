@@ -804,6 +804,111 @@ Tally qsa_synthetic(Dispatcher &d, bool mock) {
     return total;
 }
 
+// Run both encoders over the same resident K/V and score rows. Compare the
+// compact list, FP32 traces, gated values, projection and untouched padding.
+void qsa_parallel_cases(Dispatcher &d) {
+    const ModelShape s = qsa_shape(false);
+    check(!supports_parallel_qsa(d, qsa_shape(true)), "parallel QSA accepted a small shape");
+    check(!parallel_qsa_position(255) && parallel_qsa_position(256) && parallel_qsa_position(32767) &&
+          !parallel_qsa_position(32768), "parallel QSA position guard");
+    if (d.device_caps().name != "Apple M5 Pro") return;
+    check(supports_parallel_qsa(d, s), "unqualified parallel QSA on the measured profile");
+    for (int bad = 0; bad < 9; ++bad) {
+        ModelShape other = s;
+        if (bad == 0) other.head_dim = 128;
+        if (bad == 1) other.heads = 8;
+        if (bad == 2) other.hidden = 4096;
+        if (bad == 3) other.kv_heads = 4;
+        if (bad == 4) other.index_budget = 4096;
+        if (bad == 5) other.index_dim = 64;
+        if (bad == 6) other.index_ratio = 8;
+        if (bad == 7) other.index_heads = 8;
+        if (bad == 8) other.rotary_dim = 32;
+        check(!supports_parallel_qsa(d, other), "parallel QSA accepted an unmeasured shape");
+    }
+    ComputeError err;
+    QsaLayout lay;
+    REQUIRE(qsa_layout(s, 32769, lay, err));
+    const uint64_t bytes = parallel_qsa_bytes(lay.max_entries);
+    check(bytes == parallel_qsa_bytes(256), "workspace must stop growing at 256 blocks");
+    DeviceBuffer workspace;
+    REQUIRE(d.alloc_shared(bytes + 32, workspace, err));
+    const DeviceSpan temp{&workspace, 16};
+    QsaRig rig(d, s, 32769);
+    rig.load(random_qsa(s, 2701).tensors());
+    rig.fill(32768, 2702);
+    const QsaView v = rig.view(32767);
+    const auto reject = [&](const QsaView &view, const DeviceSpan &ws) {
+        CommandBatch batch;
+        REQUIRE(d.begin_batch(batch, err));
+        check(!encode_parallel_qsa(d, batch, s, view, ws, err) && batch.dispatches() == 0,
+              "invalid parallel QSA request reached a dispatch");
+    };
+    reject(v, {});
+    reject(v, {&workspace, 1});
+    reject(v, {&workspace, workspace.bytes() - 16});
+    reject(v, v.scratch);
+    reject(v, v.state);
+    QsaView invalid = v;
+    invalid.state.offset_bytes = v.state.buffer->bytes();
+    reject(invalid, temp);
+    reject(rig.view(255), temp);
+    reject(rig.view(32768), temp);
+
+    uint32_t cases = 0;
+    auto *ws = static_cast<uint8_t *>(workspace.contents());
+    const std::vector<uint8_t> fence(16, 0xd6);
+    for (uint32_t pos : {256u, 383u, 384u, 1023u, 2047u, 2048u, 2050u, 2051u, 2052u, 2053u, 2054u,
+                         2175u, 4095u, 4096u, 8191u, 16386u, 32643u, 32766u, 32767u}) {
+        const QsaView view = rig.view(pos);
+        auto *scratch = static_cast<uint8_t *>(view.scratch.buffer->contents());
+        auto *out = static_cast<uint8_t *>(view.out.buffer->contents());
+        const Words q = random_words(s.heads * s.head_dim, 7500 + pos, 1.0f);
+        const Words raw = random_words(2 * q.size(), 7800 + pos, 1.0f);
+        for (int mode = 0; mode < (qsa_selects(s, pos) ? 5 : 1); ++mode) {
+            memset(scratch, 0x55, lay.total_bytes);
+            memcpy(scratch + lay.q, q.data(), q.size() * 2);
+            memcpy(scratch + lay.qraw, raw.data(), raw.size() * 2);
+            auto *scores = reinterpret_cast<float *>(scratch + lay.scores);
+            for (uint32_t j = 0; j < (pos + 1) / 4; ++j) {
+                if (mode == 0) scores[j] = float((j * 7933u + pos) % 8563u);
+                if (mode == 1) scores[j] = j % 2 ? -0.0f : 0.0f;  // ties, often an empty closing block
+                if (mode == 2) scores[j] = float(j);                // no selected key in block zero
+                if (mode == 3) scores[j] = float((j / 32) % 7);    // gaps and ties at the cutoff
+                if (mode == 4) {
+                    const uint32_t bits[] = {0x7f800000u, 0u, 1u, 2u, 0x80000001u, 0x80000000u, 0x007fffffu};
+                    memcpy(scores + j, &bits[j % 7], 4);
+                }
+            }
+            uint32_t entries = 0;
+            REQUIRE(qsa_write_blocks(s, view, entries, err));
+            GemvTiming timing;
+            CommandBatch control;
+            REQUIRE(d.begin_batch(control, err));
+            REQUIRE(encode_qsa_attention(d, control, s, view, entries, err));
+            REQUIRE(d.commit(control, err));
+            REQUIRE(d.wait(control, timing, err));
+            const std::vector<uint8_t> expected(scratch, scratch + lay.total_bytes);
+            const std::vector<uint8_t> output(out, out + 2 * s.hidden);
+            memset(scratch + lay.blocks, 0x55, lay.total_bytes - lay.blocks);
+            memset(out, 0x33, 2 * s.hidden);
+            memset(ws, 0xd6, bytes + 32);
+            CommandBatch trial;
+            REQUIRE(d.begin_batch(trial, err));
+            REQUIRE(encode_parallel_qsa(d, trial, s, view, temp, err));
+            check(trial.dispatches() == (qsa_selects(s, pos) ? 5u : 4u), "parallel QSA dispatch count");
+            REQUIRE(d.commit(trial, err));
+            REQUIRE(d.wait(trial, timing, err));
+            check(memcmp(ws + 16, &entries, 4) == 0 && !memcmp(scratch, expected.data(), lay.total_bytes) &&
+                  !memcmp(out, output.data(), output.size()), "parallel QSA differed at position " + std::to_string(pos) +
+                  ", mode " + std::to_string(mode));
+            check(!memcmp(ws, fence.data(), 16) && !memcmp(ws + 16 + bytes, fence.data(), 16), "parallel workspace overrun");
+            ++cases;
+        }
+    }
+    std::cout << "qsa parallel exact cases " << cases << " through position 32767\n";
+}
+
 void qsa_units(Dispatcher &d) {
     ComputeError err;
     const ModelShape s = qsa_shape(true), big = qsa_shape(false);
@@ -1340,7 +1445,10 @@ int main(int argc, char **argv) try {
     std::unique_ptr<Dispatcher> d;
     REQUIRE(Dispatcher::create(argv[1], "", d, err));
     const std::string pin = d->compiler_settings().kernel_sha256;
-    if (!mock) projection_cases(*d, false);
+    if (!mock) {
+        check(!supports_parallel_qsa(*d, qsa_shape(false)), "parallel QSA enabled before loading the model library");
+        projection_cases(*d, false);
+    }
     REQUIRE(load_decode_libraries(*d, argv[2], argv[3], err));
     if (!mock) {
         check(d->library_sha256(kDenseLibrary) == kDensePairsSha256, "recheck the optimized dense library hash");
@@ -1360,6 +1468,7 @@ int main(int argc, char **argv) try {
     gdn_synthetic(*d, mock).print("gdn synthetic");
     std::cout << "PASS synthetic GDN steps\n";
     qsa_units(*d);
+    if (!mock) qsa_parallel_cases(*d);
     qsa_synthetic(*d, mock).print("qsa synthetic");
     std::cout << "PASS synthetic QSA steps\n";
     ple_synthetic(*d, mock).print("ple synthetic");
