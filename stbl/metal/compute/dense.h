@@ -1,6 +1,6 @@
 #pragma once
 
-// Encoders for kernels_dense.metal: dense kernels for shapes kernels.metal refuses. The file is
+// Encoders for the additional dense kernels in kernels_dense.metal. The file is
 // an auxiliary library (Dispatcher::load_library), loaded under the name kDenseLibrary.
 
 #include <stdint.h>
@@ -11,6 +11,9 @@
 namespace stbl::metal::compute {
 
 inline constexpr char kDenseLibrary[] = "dense";
+
+// Only the measured auxiliary source may replace a general projection.
+inline constexpr char kDensePairsSha256[] = "ee6cc8f5ae42fb36e13b9783feb2d79be4f312587a5efcaaf25362b07c083493";
 
 // A run of bytes in a DeviceBuffer, from offset_bytes on. Its length follows from the shape of
 // the call that takes it.
@@ -41,8 +44,9 @@ bool check_gemv_rows(const GemvRowsView &view, ComputeError &err);
 // One dispatch. After a false return the batch must not be committed.
 bool encode_gemv_rows(const Dispatcher &dispatcher, CommandBatch &batch, const GemvRowsView &view, ComputeError &err);
 
-// y = B(W x) in the order of gemv_bf16_ref: the pinned gemv_bf16_k_view where it takes the shape
-// (rows a multiple of 4, k a multiple of 512), gemv_bf16_rows elsewhere. Both give the same bits.
+// y = B(W x) in the order of gemv_bf16_ref. Selected M5 Pro shapes use 16 lanes per row.
+// The fallback is gemv_bf16_k_view for rows divisible by 4 and k divisible by 512,
+// and gemv_bf16_rows for the other shapes.
 // weights is rows * k words, input k words, output_bf16 rows words.
 bool encode_projection(const Dispatcher &dispatcher, CommandBatch &batch, uint32_t rows, uint32_t k,
                        const DeviceSpan &weights, const DeviceSpan &input, const DeviceSpan &output_bf16,

@@ -224,6 +224,59 @@ Tally synthetic(Dispatcher &d, bool mock) {
     return total;
 }
 
+// Compare the public projection path with the original 32 ordered FMA chains.
+// Run one regular shape before loading the auxiliary library as well.
+void projection_cases(Dispatcher &d, bool loaded) {
+    ComputeError err;
+    uint64_t seed = 1403;
+    for (const auto &dims : {std::pair<uint32_t, uint32_t>{4, 8192}, {256, 8192}, {32, 2048}, {8192, 256}}) {
+        const uint32_t rows = dims.first, k = dims.second;
+        if (!loaded && rows != 4) continue;
+        Words w = random_words(size_t{rows} * k, ++seed, 0.1f), x = random_words(k, ++seed, 2.0f);
+        DeviceBuffer wb, xb, yb;
+        REQUIRE(d.alloc_shared(w.size() * 2 + 32, wb, err));
+        REQUIRE(d.alloc_shared(k * 2 + 32, xb, err));
+        REQUIRE(d.alloc_shared(rows * 2 + 16, yb, err));
+        for (bool edges : {false, true}) {
+            if (edges) {
+                std::fill_n(w.begin(), 4 * k, 0);
+                std::fill_n(x.begin(), 32, 0x3f80);  // 1
+                w[0] = 0x3f80, w[1] = 0x3b80;       // even tie
+                w[k] = 0x3f81, w[k + 1] = 0x3b80;   // odd tie
+                w[2 * k] = 0x4c80, w[2 * k + 16] = 0xcc80, w[2 * k + 1] = 0x3f80;
+                w[3 * k] = 1, w[3 * k + 16] = 0x8001, w[3 * k + 2] = 0x8000;
+            }
+            memcpy(static_cast<uint8_t *>(wb.contents()) + 16, w.data(), w.size() * 2);
+            memcpy(static_cast<uint8_t *>(xb.contents()) + 32, x.data(), k * 2);
+            Words want(rows);
+            Floats sums(rows);
+            gemv_bf16_ref(w.data(), rows, k, x.data(), sums.data(), want.data());
+            if (edges) check(want[0] == 0x3f80 && want[1] == 0x3f82 && want[2] == 0x3f80 && want[3] == 0, "edge inputs");
+            for (unsigned offset : {4u, 2u}) {
+                if (offset == 2 && k == 256) continue;  // Only K512 accepts two-byte alignment.
+                CommandBatch batch;
+                GemvTiming timing;
+                memset(yb.contents(), 0xee, yb.bytes());
+                REQUIRE(d.begin_batch(batch, err));
+                REQUIRE(encode_projection(d, batch, rows, k, {&wb, 16}, {&xb, 32}, {&yb, offset}, err));
+                REQUIRE(d.commit(batch, err));
+                REQUIRE(d.wait(batch, timing, err));
+                const auto *guard = static_cast<const uint8_t *>(yb.contents());
+                check(timing.dispatches == 1 && words(yb, offset, rows) == want &&
+                      guard[offset - 1] == 0xee && guard[offset + rows * 2] == 0xee, "projection words or bounds");
+            }
+        }
+        auto reject = [&](DeviceSpan w0, DeviceSpan y) {
+            CommandBatch batch;
+            REQUIRE(d.begin_batch(batch, err));
+            check(!encode_projection(d, batch, rows, k, w0, {&xb, 32}, y, err), "invalid projection encoded");
+        };
+        reject({&wb, k == 256 ? 4u : 8u}, {&yb, 4});
+        reject({&wb, 16}, {&yb, 20});
+        reject({&wb, 16}, {&wb, 16});
+    }
+}
+
 // gemv_bf16_rows at shapes the pinned GEMV refuses, with the sums before their rounding.
 void rows_cases(Dispatcher &d) {
     ComputeError err;
@@ -1287,7 +1340,12 @@ int main(int argc, char **argv) try {
     std::unique_ptr<Dispatcher> d;
     REQUIRE(Dispatcher::create(argv[1], "", d, err));
     const std::string pin = d->compiler_settings().kernel_sha256;
+    if (!mock) projection_cases(*d, false);
     REQUIRE(load_decode_libraries(*d, argv[2], argv[3], err));
+    if (!mock) {
+        check(d->library_sha256(kDenseLibrary) == kDensePairsSha256, "recheck the optimized dense library hash");
+        projection_cases(*d, true);
+    }
     check(d->compiler_settings().kernel_sha256 == pin, "loading the libraries changed the pinned hash");
     check(!load_decode_libraries(*d, argv[2], argv[3], err) && err.field == "library", "libraries loaded twice");
     REQUIRE(check_contraction(*d, err));
