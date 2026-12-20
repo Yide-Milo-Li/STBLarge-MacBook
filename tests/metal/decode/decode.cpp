@@ -39,6 +39,22 @@
 //                    binds one routed slot of that layer again before the first COUNT commits of
 //                    the batch that reads it, at that position. COUNT 1 must end in one rebuilt
 //                    batch and the same bits; COUNT 2 must fail the token at its commit.
+//   --fault KIND:POS:LAYER[:ARG]
+//                    one fault at position POS:
+//                      read_error, short_read, flip   in the load of a routed slot of LAYER that
+//                                   the cache does not hold (the first such rank of --fault-routes,
+//                                   a --routes file of an earlier run): the token must fail at
+//                                   its load, with nothing left pinned
+//                      stall        that load starts ARG ms late: within --slot-wait the run must
+//                                   give the same bits; past it the token must fail, its lease
+//                                   released, and the slot must still land
+//                      row_error, row_short, row_stall   in the read of the embedding row (LAYER 0)
+//                                   or of the first n-gram row (LAYER 1), with --row-wait
+//                      early_release  the routed slots of LAYER are released before the batch that
+//                                   reads them is committed: refused, and the run goes on
+//                      wait         the completion of LAYER's batch is not reported: the slots it
+//                                   read are quarantined and the decoder ends
+//   --slot-wait MS, --row-wait MS   the decoder's deadlines (defaults 60000 and 30000)
 //   --mock           a CPU stand-in of the dispatcher: no qualified pair
 //   --any-shape      a small model for the stand-in: the shape of DIR's config.json
 //   --write-fixture  writes such a model to DIR (with --any-shape builds only) and exits
@@ -83,6 +99,19 @@ struct Args {
     bool mock = false, any_shape = false, write_fixture = false, host = true;
     uint64_t stale_pos = 0;
     uint32_t stale_layer = 0, stale_count = 0;
+    std::string fault, fault_routes;
+    uint64_t fault_pos = 0, fault_arg = 0;
+    uint32_t fault_layer = 0;
+    bool fault_has_arg = false;
+    int64_t slot_wait = 60000, row_wait = 30000;
+
+    bool slot_fault() const { return fault == "read_error" || fault == "short_read" || fault == "flip" || fault == "stall"; }
+    bool row_fault() const { return fault == "row_error" || fault == "row_short" || fault == "row_stall"; }
+    // Whether the run goes on past the fault.
+    bool fault_survives() const {
+        return fault == "early_release" || (fault == "stall" && static_cast<int64_t>(fault_arg) <= slot_wait) ||
+               (fault == "row_stall" && static_cast<int64_t>(fault_arg) <= row_wait);
+    }
 };
 
 const std::string kRoot = "model.language_model.";
@@ -739,6 +768,8 @@ int run(const Args &args) {
     stream_config.readers = args.readers;
     stream_config.prefetch_round = args.oracle.empty() ? 0 : s.top_k;
     stream_config.sample_store = false;  // the staging above has just verified the sample
+    stbl::metal::cache::FaultSource slot_faults, row_faults;
+    if (args.slot_fault()) stream_config.fault_source = &slot_faults;
     std::unique_ptr<ExpertStream> stream;
     if (!ExpertStream::open(*disp, *store, stream_config, stream, why)) throw std::runtime_error("the expert stream: " + why);
 
@@ -746,6 +777,8 @@ int run(const Args &args) {
     config.context = args.context;
     config.gate_up_variant = probe.gate_up_variant;
     config.down_variant = probe.down_variant;
+    config.slot_wait_ms = args.slot_wait, config.row_wait_ms = args.row_wait;
+    if (args.row_fault()) config.row_fault_source = &row_faults;
     if (correct) config.moe_trace = kMoeTraceF32 | kMoeTraceTerms | kMoeTraceGated;
     std::unique_ptr<Qwen4Decoder> decoder;
     if (!Qwen4Decoder::open(*disp, *store, *stream, std::move(staged), config, decoder, why)) throw std::runtime_error("the decoder: " + why);
@@ -798,6 +831,136 @@ int run(const Args &args) {
         });
     }
 
+    // The fault of this run. A slot fault takes its target from an earlier run's routes.
+    std::vector<uint32_t> fault_routes;
+    stbl::metal::cache::ExpertKey fault_key{0, 0, 0};
+    uint64_t fault_row_offset = 0;  // where a faulted slot load is reported
+    uint64_t fault_block = 0, fault_span = 0;  // the blocks a row fault covers
+    std::string fault_file;
+    uint32_t early_refusals = 0;
+    double fault_wait_ms = 0.0;
+    if (!args.fault.empty()) {
+        check(args.fault_pos < tokens && args.fault_layer <= layers && !args.stale_count, "--fault names a position or a layer the run does not have");
+        check(!args.slot_fault() || args.oracle.empty(), "a slot fault takes a run without prefetch");
+    }
+    if (args.slot_fault()) {
+        check(args.fault_layer < layers, "--fault names a layer the run does not have");
+        std::ifstream in(args.fault_routes);
+        for (uint32_t v; in >> v;) fault_routes.push_back(v);
+        check(fault_routes.size() >= (args.fault_pos + 1) * layers * s.top_k, "--fault-routes holds fewer routes than the fault's position needs");
+    }
+    if (args.fault == "early_release") {
+        decoder->set_commit_hook([&](uint64_t position, uint32_t layer, uint32_t attempt, const std::vector<ReadyExpertSlot> &) {
+            if (position != args.fault_pos || layer != args.fault_layer || attempt != 0) return;
+            std::string refusal;
+            early_refusals += !decoder->release_routes(refusal) && refusal.find("has not completed") != std::string::npos;
+        });
+    }
+    if (args.fault == "wait") {
+        decoder->set_wait_fault([&](uint64_t position, uint32_t layer) { return position != args.fault_pos || layer != args.fault_layer; });
+    }
+    // Arms the read fault for the token about to be fed at args.fault_pos.
+    const auto arm_fault = [&](const std::vector<int64_t> &history, int64_t token) {
+        stbl::metal::cache::ReadFault f;
+        if (args.slot_fault()) {
+            const stbl::metal::cache::ExpertCache &c = stream->cache();
+            const StoreSlotCatalog::Entry *target = nullptr;
+            for (uint32_t rank = 0; rank < s.top_k && !target; ++rank) {
+                fault_key = {0, args.fault_layer, fault_routes[(args.fault_pos * layers + args.fault_layer) * s.top_k + rank]};
+                if (c.find(fault_key) == stbl::metal::cache::kNoSlot) target = stream->catalog().entry(fault_key);
+            }
+            check(target != nullptr, "every routed expert of the fault's layer is cached: the fault has no target");
+            const uint64_t slot_bytes = stream->catalog().slot_bytes();
+            f.file = target->source.file, f.offset = target->source.offset, f.bytes = slot_bytes;
+            // The cache names a file as its byte source does: without the directory.
+            fault_file = stream->catalog().file_paths()[f.file];
+            fault_file = fault_file.substr(fault_file.find_last_of('/') + 1);
+            fault_row_offset = f.offset;
+            if (args.fault == "read_error") {
+                f.kind = stbl::metal::cache::ReadFaultKind::kError;
+            } else if (args.fault == "short_read") {
+                f.kind = stbl::metal::cache::ReadFaultKind::kShort, f.arg = args.fault_has_arg ? args.fault_arg : slot_bytes / 2;
+            } else if (args.fault == "flip") {
+                f.kind = stbl::metal::cache::ReadFaultKind::kFlip;
+                f.arg = target->source.blocks[0].offset + target->source.blocks[0].bytes / 2;
+            } else {
+                f.kind = stbl::metal::cache::ReadFaultKind::kStall, f.arg = args.fault_arg;
+            }
+            // The cache reports where a short read stopped.
+            if (args.fault == "short_read") fault_row_offset = f.offset + f.arg;
+            slot_faults.arm(f);
+            return;
+        }
+        // The reads the decoder will plan for this token, into buffers of our own.
+        std::vector<int64_t> with = history;
+        with.push_back(token);
+        Words embedding(s.hidden), ngram(s.hidden);
+        stbl::metal::engine::RowRead reads[kTokenRows];
+        int64_t rows[kNgramRows];
+        check(plan_token_rows(s, decoder->row_sources(), with.data(), static_cast<int64_t>(args.fault_pos), embedding.data(), ngram.data(),
+                              reads, rows, why), why);
+        const stbl::metal::engine::RowRead &row = reads[args.fault_layer ? 1 : 0];
+        const uint64_t block = stbl::metal::engine::RowReader::kBlock, first = row.offset & ~(block - 1);
+        f.file = row.file, f.offset = first, f.bytes = (row.offset + row.bytes - first + block - 1) & ~(block - 1);
+        fault_block = f.offset, fault_span = f.bytes;
+        if (args.fault == "row_error") {
+            f.kind = stbl::metal::cache::ReadFaultKind::kError;
+        } else if (args.fault == "row_short") {
+            f.kind = stbl::metal::cache::ReadFaultKind::kShort, f.arg = row.offset - first + row.bytes / 2;
+        } else {
+            f.kind = stbl::metal::cache::ReadFaultKind::kStall, f.arg = args.fault_arg;
+        }
+        row_faults.arm(f);
+        fault_file = row_faults.name(row.file);
+    };
+    // After the token failed under the fault: the error names what failed, the decoder has
+    // ended, and the cache holds nothing for it.
+    const auto fault_outcome = [&](const std::string &failure, int64_t token) {
+        check(!args.fault_survives(), "the token failed under a fault the run should survive: " + failure);
+        const char *stage = args.slot_fault() ? "stage load" : args.row_fault() ? "stage rows" : "stage wait";
+        check(failure.find(stage) != std::string::npos, "the fault failed another way: " + failure);
+        if (args.slot_fault()) check(slot_faults.fired() == 1, "the slot fault acted on " + std::to_string(slot_faults.fired()) + " loads");
+        if (args.row_fault()) check(row_faults.fired() == 1, "the row fault acted on " + std::to_string(row_faults.fired()) + " reads");
+        const bool timed_out = args.fault == "stall" || args.fault == "row_stall";
+        if (timed_out) check(failure.find("timed out") != std::string::npos, "the stall did not end in a timeout: " + failure);
+        if (args.fault == "read_error" || args.fault == "short_read" || args.fault == "row_error" || args.fault == "row_short") {
+            check(failure.find(fault_file) != std::string::npos, "the error does not name the file " + fault_file + ": " + failure);
+        }
+        if (args.fault == "read_error" || args.fault == "short_read") {
+            check(failure.find("offset " + std::to_string(fault_row_offset)) != std::string::npos,
+                  "the error does not name the offset " + std::to_string(fault_row_offset) + ": " + failure);
+        }
+        if (args.fault == "row_error" || args.fault == "row_short") {
+            // The row that met the fault is the first to read the faulted blocks: in a small table
+            // that can be another row of the position than the one the fault was aimed at.
+            const size_t at = failure.find("row at offset ");
+            const uint64_t named = at == std::string::npos ? UINT64_MAX : std::stoull(failure.substr(at + 14));
+            check(named >= fault_block && named < fault_block + fault_span, "the error does not name a row of the faulted blocks: " + failure);
+        }
+        DecodeTokenReport report;
+        int32_t none = -1;
+        std::string refusal;
+        check(!decoder->step(token, none, report, refusal) && refusal.find("takes no more") != std::string::npos, "a failed decoder took a token");
+        // A read that outlived its deadline lands now.
+        stbl::metal::cache::ExpertCache &c = stream->cache();
+        c.drain();
+        uint32_t busy = 0;
+        for (uint32_t slot = 0; slot < args.capacity; ++slot) {
+            const stbl::metal::cache::SlotInfo info = c.slot(slot);
+            busy += info.pins != 0 || info.waiters != 0 || info.holds != 0;
+        }
+        check(busy == 0, std::to_string(busy) + " slots stayed pinned, awaited or held");
+        const uint32_t quarantined = args.fault == "wait" && args.fault_layer > 0 ? s.top_k : 0;
+        check(c.stats().quarantined_slots == quarantined, std::to_string(c.stats().quarantined_slots) + " slots are quarantined, expected " +
+                                                              std::to_string(quarantined));
+        if (args.fault == "stall") {
+            const uint32_t held = c.find(fault_key);
+            check(held != stbl::metal::cache::kNoSlot && c.slot(held).state == stbl::metal::cache::SlotState::kReady, "the stalled slot did not land");
+        }
+        std::cout << "PASS decode fault " << args.fault << ": " << failure << "\n";
+        return 0;
+    };
+
     std::unique_ptr<ref::WeightSource> source;
     HostModel model;
     if (correct) {
@@ -848,8 +1011,10 @@ int run(const Args &args) {
             uint8_t *work = static_cast<uint8_t *>(decoder->work().contents());
             for (const LayerArea &a : decoder->layout().layers) memset(work + a.moe, fx::kRunScratchCanary, decoder->layout().moe.total_bytes);
         }
+        if ((args.slot_fault() || args.row_fault()) && pos == args.fault_pos) arm_fault(history, token);
         DecodeTokenReport report;
         if (!decoder->step(token, next, report, why)) {
+            if (!args.fault.empty() && pos == args.fault_pos) return fault_outcome(why, token);
             if (args.stale_count < 2 || pos != args.stale_pos) throw std::runtime_error(why);
             // The second refusal is not rebuilt: the token fails at its commit and the decoder ends.
             check(why.find("stage commit") != std::string::npos && why.find("f11_binding") != std::string::npos && injections == 2,
@@ -861,6 +1026,7 @@ int run(const Args &args) {
             return 0;
         }
         history.push_back(token);
+        if (pos == args.fault_pos) fault_wait_ms = (args.row_fault() ? report.row_wait_us : report.read_wait_us) / 1e3;
         rebuilt += report.rebuilt_batches;
         hashes.push_back(fnv1a(decoder->logits(), size_t{s.vocab} * 2));
         if (with_host) {
@@ -918,6 +1084,17 @@ int run(const Args &args) {
     check(args.stale_count < 2, "the stale binding did not fail its token");
     check(args.stale_count || rebuilt == 0, "a batch was rebuilt without an injection");
     check(args.oracle.empty() || prefetch_hits > 0, "no guess of the oracle was routed");
+    if (!args.fault.empty()) {
+        check(args.fault_survives(), "the run went on past its " + args.fault + " fault");
+        if (args.fault == "early_release") check(early_refusals == 1, "the early release was not refused once");
+        if (args.fault == "stall") check(slot_faults.fired() == 1, "the stall acted on " + std::to_string(slot_faults.fired()) + " loads");
+        if (args.fault == "row_stall") check(row_faults.fired() == 1, "the stall acted on " + std::to_string(row_faults.fired()) + " reads");
+        if (args.fault != "early_release") {
+            check(fault_wait_ms >= 0.9 * static_cast<double>(args.fault_arg), "the token waited " + std::to_string(fault_wait_ms) +
+                                                                                 " ms for its reads, the stall was " + std::to_string(args.fault_arg));
+        }
+        std::cout << "decode fault " << args.fault << " survived, waited_ms " << fault_wait_ms << "\n";
+    }
     const stbl::metal::cache::CacheStats cache_after = stream->cache().stats();
 
     // The position after the last one the caches were laid out for is refused, and the decoder goes on.
@@ -1004,7 +1181,21 @@ int main(int argc, char **argv) try {
         else if (arg == "--prompt") args.prompt = std::stoul(value());
         else if (arg == "--check-every") args.check_every = std::stoul(value());
         else if (arg == "--check-from") args.check_from = std::stoul(value());
-        else if (arg == "--stale-binding") {
+        else if (arg == "--fault-routes") args.fault_routes = value();
+        else if (arg == "--slot-wait") args.slot_wait = std::stoll(value());
+        else if (arg == "--row-wait") args.row_wait = std::stoll(value());
+        else if (arg == "--fault") {
+            const std::string v = value();
+            const size_t colon = v.find(':');
+            check(colon != std::string::npos, "--fault takes KIND:POS:LAYER[:ARG]");
+            args.fault = v.substr(0, colon);
+            unsigned long long pos = 0, fault_arg = 0;
+            unsigned layer = 0;
+            const int fields = sscanf(v.c_str() + colon + 1, "%llu:%u:%llu", &pos, &layer, &fault_arg);
+            check(fields >= 2, "--fault takes KIND:POS:LAYER[:ARG]");
+            args.fault_pos = pos, args.fault_layer = layer, args.fault_arg = fault_arg, args.fault_has_arg = fields == 3;
+            check(args.slot_fault() || args.row_fault() || args.fault == "early_release" || args.fault == "wait", "unknown fault " + args.fault);
+        } else if (arg == "--stale-binding") {
             const std::string v = value();
             unsigned long long pos = 0;
             unsigned layer = 0, count = 0;

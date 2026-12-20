@@ -21,7 +21,7 @@ DECODER := $(DECODE) $(addprefix $(MODEL)/,decoder.cpp gated_residual.cpp gdn.cp
     reference/dense_ref.cpp reference/host_decode.cpp) ../compute/dense.cpp row_reader.cpp
 
 .PHONY: test-host test-metal test-guards test-sanitize test-stage test-stage-sanitize converters test-reference \
-    test-reference-sanitize test-reference-compare test-dense test-rows test-rows-sanitize decode
+    test-reference-sanitize test-reference-compare test-dense test-rows test-rows-sanitize decode test-faults faults-run
 $(BUILD):
 	mkdir -p "$@"
 
@@ -117,3 +117,24 @@ decode: $(BUILD)/decode
 	test -n "$(CKPT)" && test -n "$(IDS)"
 	"$<" $(DENSE_KERNELS) --ckpt "$(CKPT)" --ids "$(IDS)" --mode $(or $(MODE),correct) \
 	    $(if $(TOKENS),--tokens $(TOKENS)) $(if $(CHECK_EVERY),--check-every $(CHECK_EVERY)) $(ARGS)
+
+# The decoder's faults, one a run, over the first tokens of IDS: a slot load that fails, ends
+# short, returns other bytes or stalls (at position 0, where no expert is cached), a row read
+# that fails, ends short or stalls, an early release and a completion that is not reported.
+# A fault the run survives must leave the bits of the clean run.
+FAULT_BIN ?= "$(BUILD)/decode"
+FAULT_LAYER ?= 17
+FAULT_DIR := $(BUILD)/faults
+FAULT_RUN = $(FAULT_BIN) $(DENSE_KERNELS) --ckpt "$(CKPT)" --ids "$(IDS)" --tokens 6 --no-host --check-every 6 $(ARGS)
+test-faults: $(BUILD)/decode faults-run
+faults-run:
+	test -n "$(CKPT)" && test -n "$(IDS)"
+	mkdir -p "$(FAULT_DIR)"
+	$(FAULT_RUN) --routes "$(FAULT_DIR)/routes" --digest "$(FAULT_DIR)/clean"
+	set -e; for f in read_error:0:$(FAULT_LAYER) short_read:0:$(FAULT_LAYER) flip:0:$(FAULT_LAYER) \
+	    "stall:0:$(FAULT_LAYER):1500 --slot-wait 300" row_error:1:1 row_short:1:0 "row_stall:1:1:1500 --row-wait 300" \
+	    wait:1:$(FAULT_LAYER) wait:1:0; do \
+	    $(FAULT_RUN) --fault-routes "$(FAULT_DIR)/routes" --fault $$f; done
+	set -e; for f in stall:0:$(FAULT_LAYER):400 row_stall:1:0:400 early_release:1:$(FAULT_LAYER); do \
+	    $(FAULT_RUN) --fault-routes "$(FAULT_DIR)/routes" --fault $$f --digest "$(FAULT_DIR)/faulted"; \
+	    cmp "$(FAULT_DIR)/clean" "$(FAULT_DIR)/faulted"; done
