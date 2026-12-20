@@ -204,4 +204,8 @@ class Recipe {
     // last t positions and its window starts at the first of them; 0, the layer is not truncated (the default). mode: STBL_PF_CED's (1 or 2, the
     // recipe's two places to start). Last of the class, as pf_bias_vl.
     virtual int pf_trunc(const stbl_model *m, int il, int mode) const { return 0; }
+    // Whether the layer-wise prefill takes its slots and reads from one order and one queue by default (core/prefill_pass.cu pf_sched; only
+    // which experts are read and kept change, never what is computed); false: the expert pool, its leftovers and the kept rows' experts, as
+    // before. Last of the class, as pf_bias_vl.
+    virtual bool pf_sched_default(const stbl_model *m) const { return false; }
 };

@@ -173,14 +173,11 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         if (p.sub > 32768)  // a sub-chunk's positions are grid y / z dimensions (65,535 at most) and int element counts of its kernels
             throw std::runtime_error("STBL_PF_SUB: a sub-chunk of " + std::to_string(p.sub) + " positions is past the layer-wise prefill's "
                                      "32768: set STBL_PF_SUB to 32768 or less");
-        p.pool_n = env("STBL_PF_POOL", 1024);
         p.lazy = env("STBL_PF_LAZY", 1);
         p.ahead = env("STBL_PF_AHEAD", 512);
         p.tr = env("STBL_PF_TR", 2) == 1 ? 1 : 2;
         p.min_n = env("STBL_PF_MIN", 64);
-        p.keep = env("STBL_PF_KEEP", 64);
         p.all_n = env("STBL_PF_ALL", 0);
-        p.retain = env("STBL_PF_RETAIN", 1);
         p.par = std::max(1, env("STBL_PF_PAR", 8));
         p.timing = env("STBL_PF_TIMING", 0);
         p.keys = env("STBL_PF_KEYS", 0);

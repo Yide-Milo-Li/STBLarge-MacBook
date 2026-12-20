@@ -119,53 +119,32 @@ int pf_cone_row(const stbl_model *m, const PfState &p, int il, int n, bool split
 // group rewrites what an earlier group's copies read; the next layer's start syncs (pf_sync) before the ring is written again.
 bool pf_x_async(stbl_model *m) { return pff_part(kPfpKxr) && m->recipe->pf_group_async(m); }
 
-// STBL_PF_TAKE_DONE=1 (0, not set: off): the pool's slots taken from the cache (take_slot's) are those of the cached experts of the layers
-// the pass has run, the coldest first (their decayed use counts; ties: the least recently used first; not one the current kernels read),
-// take_slot's own choice only when none is left: no expert of a layer still to run is evicted for the pass's reads. Not with STBL_SLOT_POOLS
-// or without decay counts (STBL_EVICT_TAIL 0).
-bool pf_take_done() {
-    static const bool on = [] {
-        const char *e = getenv("STBL_PF_TAKE_DONE");
-        if (!e || !e[0]) return false;
-        if (strcmp(e, "0") && strcmp(e, "1")) throw std::runtime_error(std::string("STBL_PF_TAKE_DONE=") + e + ": 0 (off) or 1");
-        return e[0] == '1';
-    }();
-    return on;
-}
-// STBL_PF_SCHED=1 (0, not set: off): the prefill's slots and reads on one queue each, as the decode path's coordinator keeps them.
+// The prefill's slots and reads on one queue each, as the decode path's coordinator keeps them (the recipe's default, Recipe::pf_sched_default;
+// STBL_PF_SCHED=1 / 0 takes it / the expert pool of the other recipes, for comparing the two).
 // Slots: a free or never used one first, then the cached experts whose next use is after the pass -- those of the layers it has run
 // and the current layer's that it does not route -- the coldest first (decayed use counts at the request's end; ties: the least
-// recently used first), then take_slot's own choice (at most STBL_PF_POOL of these a pass): every read the pass makes takes its slot
+// recently used first), then take_slot's own choice (at most the pool's 1024 of these a pass): every read the pass makes takes its slot
 // there. A layer's cached experts are marked (none of its reads takes their slots) before its first read. A read joins the cache once
 // its layer has run, with its use count over the pass, at the LRU list's front (no pool of slots kept apart, no KEEP / RETAIN quotas:
 // what stays is what that order leaves); a read ahead its layer routes to no position goes back to the free slots, and a queued one is
-// dropped there; the reader keeps reads ahead to at most half of its reads in flight (core/prefill.cu). pf_borrow moves the run's warmer experts into free or colder slots outside it instead of dropping them. Only which experts are read, when and into which slot change, never what is computed.
-// Not with STBL_SLOT_POOLS or without decay counts (STBL_EVICT_TAIL 0): off then. With STBL_PF_TAKE_DONE: this.
-bool pf_sched() {
-    static const bool on = [] {
+// dropped there; the reader keeps reads ahead to at most half of its reads in flight (core/prefill.cu); a hit adds its use count over the
+// pass, as a read that joins the cache does. pf_borrow moves the run's warmer experts into free or colder slots outside it instead of
+// dropping them. Only which experts are read, when and into which slot change, never what is computed. Not with STBL_SLOT_POOLS or
+// without decay counts (STBL_EVICT_TAIL 0): the pool then.
+bool pf_sched(const stbl_model *m) {
+    static const int env = [] {
         const char *e = getenv("STBL_PF_SCHED");
-        if (!e || !e[0]) return false;
-        if (strcmp(e, "0") && strcmp(e, "1")) throw std::runtime_error(std::string("STBL_PF_SCHED=") + e + ": 0 (off) or 1");
-        return e[0] == '1';
+        if (!e || !e[0]) return -1;
+        if (strcmp(e, "0") && strcmp(e, "1")) throw std::runtime_error(std::string("STBL_PF_SCHED=") + e + ": 0 (the expert pool) or 1 (one slot order)");
+        return atoi(e);
     }();
-    return on;
-}
-// STBL_PF_SCHED_USE=1 (with STBL_PF_SCHED=1): a hit adds its use count over the pass with STBL_PF_RETAIN=0 too, as a read that joins
-// the cache does.
-bool pf_sched_use() {
-    static const bool on = [] {
-        const char *e = getenv("STBL_PF_SCHED_USE");
-        if (!e || !e[0]) return false;
-        if (strcmp(e, "0") && strcmp(e, "1")) throw std::runtime_error(std::string("STBL_PF_SCHED_USE=") + e + ": 0 (off) or 1");
-        return e[0] == '1';
-    }();
-    return on;
+    return (env < 0 ? m->recipe->pf_sched_default(m) : env == 1) && m->ev_tail > 0 && !m->sp;
 }
 // STBL_PF_SCHED_HAND=1 (with STBL_PF_SCHED=1; 0, not set: off): what a prefill request hands over to the decode path. Every slot the
 // prefill takes comes from one order -- a free or never used slot; then of the cached experts whose next use is after the pass (the
 // queue's above), tier 1 those this request (every pass of the prefill call) has not routed and the decode path has not read since the
 // last prefill request, tier 2 those it has routed, tier 3 those the decode path read since the last prefill request and those its last
-// p.keep rows route (its last pass), each tier the coldest first; then take_slot's own choice (at most STBL_PF_POOL a pass). Demand reads
+// p.keep rows route (its last pass), each tier the coldest first; then take_slot's own choice (at most the pool's 1024 a pass). Demand reads
 // take from all of it; reads ahead only a free slot or tier 1 (none left: not read). A guess read and not routed stays cached at the LRU
 // list's back with its count 0 (tier 1: the first a later read takes), instead of its slot going back to the free ones; one dropped
 // unread frees its slot. 2: the same without the decode path's tier (only the last rows' in tier 3). 3: as 1, reads ahead (the next layer's) also from tier 2.
@@ -393,12 +372,12 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         throw;
     }
     // the expert pool: slots borrowed from the cache for the experts this prefill reads
-    const bool sched = pf_sched() && m->ev_tail > 0 && !m->sp;  // STBL_PF_SCHED (its pool_left: take_slot's picks still allowed)
+    const bool sched = pf_sched(m);  // the one slot order (its pool_left: take_slot's picks still allowed)
     std::vector<int> pool_free;
     int pool_left = p.lazy || sched ? p.pool_n : 0;  // STBL_PF_LAZY: slots still to take from the cache, one per read that needs it
     if (!p.lazy && !sched)
         for (int i = 0; i < p.pool_n; i++) pool_free.push_back(m->sp ? sp_take(m, m->sp->big) : take_slot(m));  // (pools: the largest slots)
-    // STBL_PF_RETAIN: released pool slots whose expert is still intact (key, slot), the oldest first; reads take them
+    // the pool: released pool slots whose expert is still intact (key, slot), the oldest first; reads take them
     // after the empty ones, and the ones left at the end join the cache (its least recently used end)
     struct Stale {
         uint64_t key;
@@ -413,13 +392,12 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     bool pf_remote = false;  // cluster support: this pass is split, so the worker computes the routed experts it holds
     std::vector<std::shared_ptr<PfReader::Job>> issued;  // STBL_PF_TIMING: the reads this pass queued
     std::vector<uint8_t> routed(p.timing ? (size_t)c.layers * E : 0);  // STBL_PF_TIMING: [layer][expert] 1 when some position routes to it
-    // STBL_PF_TAKE_DONE: the pool's slots from the cache (take_slot's) are the coldest cached experts of the layers run (before cur_il)
+    // STBL_PF_SCHED: the slots' queue of the cached experts of the layers run and the current one's (through cur_il)
     int cur_il = 0;
-    const bool tdone = pf_take_done() && m->ev_tail > 0 && !m->sp && !sched;
     std::vector<std::pair<double, uint64_t>> td_cold;  // pf_done_cold's list for layer td_il, the next one td_next
     size_t td_next = 0;
     int td_il = -1;
-    unsigned long td_done = 0, td_none = 0;
+    unsigned long td_done = 0;
     // STBL_PF_LEDGER: per slot the key last put there (take_slot's evicted expert), per (layer, expert) evicted before its layer ran
     const bool led = pf_ledger();
     std::vector<uint64_t> led_slot;
@@ -457,10 +435,10 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         if (led) led_slot[s] = key;
         p.hand_mark[(size_t)(key >> 32) * E + (uint32_t)key] |= 8, hd_kept++;
     };
-    // STBL_PF_TAKE_DONE (the layers before cur_il) / STBL_PF_SCHED (through cur_il: its routed experts are marked): the coldest such cached
-    // expert (by its decayed count at the request's end); -1 none. STBL_PF_SCHED_HAND: by tier first, none past tier `top`
+    // STBL_PF_SCHED (through cur_il: its routed experts are marked): the coldest such cached expert (by its decayed count at the request's end);
+    // -1 none. STBL_PF_SCHED_HAND: by tier first, none past tier `top`
     auto tier = [&](int top = 3) -> int {
-        const int lim = sched ? cur_il + 1 : cur_il;
+        const int lim = cur_il + 1;
         if (td_il != lim) {
             pf_done_cold(m, lim, (p.cone_end >= 0 ? p.cone_end : P0 + n) + m->ev_off, td_cold), td_next = 0, td_il = lim;
             if (hand) std::stable_sort(td_cold.begin(), td_cold.end(), [&](const auto &a, const auto &b) { return hclass(a.second) < hclass(b.second); });
@@ -480,13 +458,6 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             return s;
         }
         return -1;
-    };
-    auto take = [&]() -> int {
-        if ((tdone || sched) && m->free_slots.empty() && m->next_slot >= m->ec.slots) {
-            if (const int s = tier(); s >= 0) return s;
-            td_none++;
-        }
-        return tslot();
     };
     // STBL_PF_SCHED: per (layer, expert) 1 once a layer routes a position to it in this pass; the counts of its line
     std::vector<uint8_t> sc_routed(sched ? (size_t)c.layers * E : 0);
@@ -513,7 +484,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 slot = pool_free.back();
                 pool_free.pop_back();
             } else if (pool_left > 0) {
-                slot = m->sp ? sp_take(m, m->sp->big) : take();  // STBL_SLOT_POOLS: the largest slots, any expert of the pass fits
+                slot = m->sp ? sp_take(m, m->sp->big) : tslot();  // STBL_SLOT_POOLS: the largest slots, any expert of the pass fits
                 pool_left--;
             } else {
                 slot = stale.front().slot;
@@ -554,10 +525,10 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             }
         }
     };
-    // experts that stay cached (previous / this layer): 1 the last p.keep positions route it, 2 STBL_PF_RETAIN picked it
+    // experts that stay cached (previous / this layer): 1 the last p.keep positions route it, 2 the retention picked it
     std::vector<char> keep_prev(E, 0), keep_cur(E, 0);
     std::vector<uint64_t> convert;                     // pooled experts of the previous layer that join the cache
-    // STBL_PF_RETAIN: decayed use counts in ev_freq's units (each use weighted exp((pos - ev_pos0) / ev_half)), by expert of
+    // the retention: decayed use counts in ev_freq's units (each use weighted exp((pos - ev_pos0) / ev_half)), by expert of
     // the previous / this layer; the cold cached experts (below one use at the pass's first position), coldest first; the
     // slots left to share out; per routed (layer, expert) its last position, for the LRU order at the end
     const int64_t C0 = P0 + m->ev_off;  // the eviction clock at P0
@@ -591,7 +562,6 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     }
     int64_t share = p.retain ? (int64_t)m->free_slots.size() + (m->ec.slots - m->next_slot) + (int64_t)cold.size() : 0;
     int64_t share0 = share, read_all = 0, kept_all = 0;  // the slots at the start; for the log: the pooled experts, those kept
-    std::vector<int> lu_all;  // STBL_PF_RETAIN=2: last positions of the layers' read experts so far
     std::vector<std::pair<int, uint64_t>> last_use;  // (last position, key)
     // a slot without displacing a used expert: free, never used, or a cold expert's (dropped); -1 if none
     auto spare = [&]() -> int {
@@ -624,7 +594,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         auto it = pooled.find(key);
         int s = p.retain ? spare() : -1;
         if (s < 0 && how == 2) return;  // no room: it goes with the pool
-        if (s < 0) s = m->sp ? sp_take(m, m->sp->big) : take();
+        if (s < 0) s = m->sp ? sp_take(m, m->sp->big) : tslot();
         m->ec.lru.push_front(key);
         m->ec.where[key] = {it->second.first, m->ec.lru.begin()};
         if (led) led_slot[it->second.first] = key;
@@ -644,7 +614,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         pf_remote = split < n;
         for (int il = 0; il < c.layers; il++) {
             Layer &l = m->L[il];
-            cur_il = il;  // (STBL_PF_TAKE_DONE: the layers before il have run)
+            cur_il = il;  // (STBL_PF_SCHED: the layers before il have run)
             pff_layer(m);  // STBL_PF_FAST
             const bool sp = split < n && l.kind == LayerKind::kMoE;
             const int lrow = pf_need_from(m, p, il, n, split < n);  // STBL_PF_PARTS l
@@ -1026,7 +996,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     wslot[e] = m->ec.mem + (uint64_t)it->second.first * m->ec.slot_bytes;
                     m->ec.hits++;
                     if (led) lh[il]++, lho[il] += !p.led_mark.empty() && p.led_mark[(size_t)il * E + e];
-                    if ((p.retain || (sched && pf_sched_use())) && m->ev_tail > 0) m->ev_freq[(size_t)il * E + e] += use_cur[e];  // (now not cold)
+                    if ((p.retain || sched) && m->ev_tail > 0) m->ev_freq[(size_t)il * E + e] += use_cur[e];  // (now not cold)
                     continue;
                 }
                 auto pq = pooled.find(key);  // read ahead and still queued: now a demand read
@@ -1065,24 +1035,11 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 }
                 const int rest = c.layers - il;  // this layer and the later ones
                 read_all += kept + (int64_t)cand.size();
-                int64_t take;
-                if (p.retain == 2) {  // by last use over all layers: the newest last uses that the slots hold
-                    for (int e : need)
-                        if (wjob[e]) lu_all.push_back(bu[e].back().first);
-                    std::sort(lu_all.begin(), lu_all.end(), std::greater<int>());
-                    // the last-use threshold at which the layers so far, scaled to all layers, fill the slots
-                    const size_t k = (size_t)((double)share0 * (il + 1) / c.layers);
-                    const int T = k < lu_all.size() ? lu_all[k] : -1;  // keep last uses above T
-                    std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return bu[a].back().first > bu[b].back().first; });
-                    take = 0;
-                    while (take < (int64_t)cand.size() && bu[cand[take]].back().first > T) take++;
-                    take = std::min<int64_t>(take, std::max<int64_t>(0, share - kept));
-                } else {  // an even share of the slots (or what the later layers will not need), by use count
-                    std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return use_cur[a] > use_cur[b]; });
-                    const int64_t future = (int64_t)((double)read_all / (il + 1) * (rest - 1));
-                    const int64_t quota = std::max<int64_t>(0, std::max(share / rest, share - future) - kept);
-                    take = std::min<int64_t>(quota, (int64_t)cand.size());
-                }
+                // an even share of the slots (or what the later layers will not need), by use count
+                std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return use_cur[a] > use_cur[b]; });
+                const int64_t future = (int64_t)((double)read_all / (il + 1) * (rest - 1));
+                const int64_t quota = std::max<int64_t>(0, std::max(share / rest, share - future) - kept);
+                const int64_t take = std::min<int64_t>(quota, (int64_t)cand.size());
                 for (int i = 0; i < (int)take; i++) keep_cur[cand[i]] = 2;
                 share -= kept + take;
                 kept_all += kept + take;
@@ -1229,9 +1186,6 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 rd.reads * gb, p.read_wait, unrouted, unrouted * gb, again, again * gb, wait_cut);
         p.read_wait = 0;
     }
-    if (tdone)  // STBL_PF_TAKE_DONE
-        fprintf(stderr, "stbl: STBL_PF_TAKE_DONE=1: a pass of %d positions: %lu pool slots from cached experts of the layers run (the coldest "
-                "first), %lu through take_slot with none of those left\n", n, td_done, td_none);
     if (less.layers)  // STBL_PF_PARTS 1
         fprintf(stderr, "stbl: STBL_PF_PARTS 1: %d positions, %ld of %ld pairs left out (routing weight left out a row: mean %.4f, max %.4f); experts a "
                 "layer routes to %.1f (some row's top %d) of %.1f (any rank)\n", n, less.dropped, less.pairs,
@@ -1240,11 +1194,11 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     if (p.retain)
         fprintf(stderr, "stbl: prefill of %d positions keeps %ld of the %ld experts it read (%ld spare slots, %zu of them cold), "
                 "%zu more left in the pool\n", n, (long)kept_all, (long)read_all, (long)share0, cold.size(), stale.size());
-    if (sched)  // STBL_PF_SCHED
+    if (sched && (led || p.timing))  // STBL_PF_SCHED (STBL_PF_LEDGER, STBL_PF_TIMING)
         fprintf(stderr, "stbl: STBL_PF_SCHED=1: a pass of %d positions: %lu reads joined the cache after their layer, %lu guesses read and not "
                 "routed went back to the free slots, %lu queued reads ahead dropped at their layer; slots from the layers run and the current "
-                "layer's unrouted experts (the coldest first) %lu, through take_slot %lu (of at most %d); STBL_PF_SCHED_USE=%d\n", n, sc_join, sc_drop,
-                sc_cancel, td_done, sc_take, p.pool_n, (int)pf_sched_use());
+                "layer's unrouted experts (the coldest first) %lu, through take_slot %lu (of at most %d)\n", n, sc_join, sc_drop, sc_cancel, td_done,
+                sc_take, p.pool_n);
     if (hand)  // STBL_PF_SCHED_HAND
         fprintf(stderr, "stbl: STBL_PF_SCHED_HAND=%d: a pass of %d positions%s: %lu guesses read and not routed kept at the LRU list's back, %lu "
                 "guesses not read (no free slot, no slot of their tiers); slots from cached experts by tier 1/2/3 %lu/%lu/%lu\n", hand, n,
@@ -1301,7 +1255,7 @@ void pf_auto_line(stbl_model *m, PfState &p, int ctx);
 // moves slots): its end, its marks cleared, the cached experts the decode path read since the last request marked (not with mode 2);
 // one that starts at the last call's end with no decode call since (ds_tick unchanged) goes on with that request's marks, its last rows'
 // no longer the last
-bool pf_hand_on(const stbl_model *m) { return pf_sched() && m->ev_tail > 0 && !m->sp && pf_sched_hand(); }
+bool pf_hand_on(const stbl_model *m) { return pf_sched(m) && pf_sched_hand(); }
 __attribute__((noinline)) void pf_hand_begin(stbl_model *m, PfState &p, int n) {
     if (!pf_hand_on(m)) return;
     const int L = m->c.layers, E = m->c.experts;

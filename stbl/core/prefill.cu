@@ -2,7 +2,8 @@
 // split_engine.py: not a compile unit: stbl/prefill.cuh (included by stbl/model.cu) includes it in the original order, inside the anonymous namespace.
 
 bool pf_x_async(stbl_model *m);                                                              // STBL_PF_PARTS X (core/prefill_pass.cu)
-bool pf_sched();                                                                             // STBL_PF_SCHED (core/prefill_pass.cu)
+bool pf_sched(const stbl_model *m);                                                          // the one slot order (core/prefill_pass.cu)
+bool pf_ledger();                                                                            // STBL_PF_LEDGER (core/prefill_pass.cu)
 
 // The buffers of a prefill whose passes take at most N positions: the device ones bump-allocated (256-byte aligned) from
 // `base` (null: only counted into p.bytes), the pinned host ones allocated (unless counting) and listed in p.pinned; the
@@ -105,8 +106,8 @@ void sp_pf_borrow(stbl_model *m, PfState &p, int N);
 // STBL_PF_SCHED: the cached experts of the run [a, a + k) that pf_borrow would drop move, the warmest first, into the slots outside it
 // that cost less (cost: pf_borrow's, free or never used 0, a cached expert 1 + its decayed use count; the cheapest first; a cached
 // expert there is dropped in its place), a device copy each on the stream before the buffers are written; a moved expert stands at the
-// LRU list's front. key_of: the run's moved ones cleared.
-__attribute__((noinline)) void pf_borrow_move(stbl_model *m, int a, int k, const std::vector<double> &cost, std::vector<uint64_t> &key_of) {
+// LRU list's front. key_of: the run's moved ones cleared. say: a line of the counts.
+__attribute__((noinline)) void pf_borrow_move(stbl_model *m, int a, int k, const std::vector<double> &cost, std::vector<uint64_t> &key_of, bool say) {
     ExpertCache &ec = m->ec;
     std::vector<std::pair<double, int>> out;  // outside the run: (cost, slot)
     for (int s : m->free_slots) out.push_back({0.0, s});
@@ -140,8 +141,9 @@ __attribute__((noinline)) void pf_borrow_move(stbl_model *m, int a, int k, const
         key_of[s] = ~0ull, moved++;
     }
     m->free_slots.erase(std::remove_if(m->free_slots.begin(), m->free_slots.end(), [&](int s) { return took[s] != 0; }), m->free_slots.end());
-    fprintf(stderr, "stbl: STBL_PF_SCHED=1: the prefill buffers' %d slots held %zu cached experts, %d moved out (%d into colder experts' slots)\n", k,
-            in.size(), moved, onto);
+    if (say)
+        fprintf(stderr, "stbl: STBL_PF_SCHED=1: the prefill buffers' %d slots held %zu cached experts, %d moved out (%d into colder experts' slots)\n", k,
+                in.size(), moved, onto);
 }
 
 void pf_borrow(stbl_model *m, PfState &p, int N) {
@@ -185,7 +187,7 @@ void pf_borrow(stbl_model *m, PfState &p, int N) {
     m->next_slot = ec.slots;
     m->free_slots.erase(std::remove_if(m->free_slots.begin(), m->free_slots.end(), [&](int s) { return s >= a && s < a + k; }),
                         m->free_slots.end());
-    if (pf_sched() && m->ev_tail > 0) pf_borrow_move(m, a, k, cost, key_of);  // STBL_PF_SCHED: the run's warmer experts move out
+    if (pf_sched(m)) pf_borrow_move(m, a, k, cost, key_of, p.timing || pf_ledger());  // STBL_PF_SCHED: the run's warmer experts move out
     for (int s = a; s < a + k; s++)
         if (key_of[s] != ~0ull) {
             auto w = ec.where.find(key_of[s]);
@@ -365,7 +367,7 @@ void pf_reader_loop(stbl_model *m, PfReader *r) {
     // as soon as one lands, so the drive always has a full queue. STBL_PF_SCHED: reads ahead hold at most half of them (as the
     // decode path's prefetch pieces hold at most half of the reads in flight), so a demand read finds room at once.
     constexpr int kInFlight = 6;
-    const bool cap = pf_sched();
+    const bool cap = pf_sched(m);
     struct Fl {
         std::shared_ptr<PfReader::Job> j;
         std::unique_ptr<UrWait> w;

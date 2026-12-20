@@ -89,6 +89,8 @@ class DsRecipe final : public Recipe {
         if (src.empty()) return 0;
         return il >= *std::max_element(src.begin(), src.end()) + (mode == 2) ? ds_of(m->c)->window : 0;
     }
+    // The prefill's one slot order and read queue (core/prefill_pass.cu pf_sched): its default here.
+    bool pf_sched_default(const stbl_model *) const override { return true; }
 };
 
 // sqrt(softplus) scores, top k of score + bias, w = s / (sum + 1e-20) * routed_scaling_factor multiplied into the SwiGLU.

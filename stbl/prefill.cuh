@@ -10,20 +10,20 @@
 // and returned afterwards, so the cache keeps its full size for decoding; the pinned host buffers are allocated for the
 // prefill and freed after it. Before a prefill, the decode path's prefetches still queued are cancelled and the ones
 // being read are waited for, so every expert the prefill finds cached has landed.
-// STBL_PF_SUB (default 256): positions per sub-chunk of the dense part. STBL_PF_POOL (default 1024, at most a quarter of
+// STBL_PF_SUB (default 256): positions per sub-chunk of the dense part. The expert pool (1024 cache slots, at most a quarter of
 // the cache): cache slots borrowed for the experts the prefill reads (the layer's own; the next layer's read ahead while
 // more than `experts` slots are free); afterwards they return to the cache's least recently used end. STBL_PF_TR (default 2): rows per thread of the tree GEMM. STBL_PF_MIN (default 64):
-// shorter prompts go through stbl_step_n. STBL_PF_KEEP (default 64): the experts that the last this many positions of a pass
-// route stay in the expert cache (as after feeding the prompt through the decode path, its newest positions' experts are
-// what the generation after it is most likely to route). STBL_PF_RETAIN=1 (default; 0: off): more of the experts read for
-// the prefill stay cached, into free cache slots and slots of cold cached experts (decayed use count below one use at the
-// pass's first position, so experts that decoding uses do not go): each layer takes, for its experts with the highest
-// decayed use count over the pass, what the later layers will not need if they read as many experts per layer as the layers
-// so far did on average, and at least an equal share of those slots (what a layer leaves goes to the later ones; the counts the
-// decode path would give them: one use per 8-position forward, weighted by recency); afterwards the pass's experts stand in
-// the LRU order of their last use. STBL_PF_RETAIN=2 (A/B): the experts with the newest last use over all layers instead (as
-// the decode path's LRU keeps them), the threshold set so that the layers so far, scaled to all layers, fill the slots. The pool's slots of the other experts are reused oldest first, and the experts still in
-// them at the end stay cached too, with their use counts and in the same LRU order. A pass reads ahead the next layer's experts that its router, on this layer's FFN input, puts in some position's
+// shorter prompts go through stbl_step_n. The experts that the last 64 positions of a pass route stay in the expert cache (as
+// after feeding the prompt through the decode path, its newest positions' experts are what the generation after it is most
+// likely to route). More of the experts read for the prefill stay cached, into free cache slots and slots of cold cached experts
+// (decayed use count below one use at the pass's first position, so experts that decoding uses do not go): each layer takes, for
+// its experts with the highest decayed use count over the pass, what the later layers will not need if they read as many experts
+// per layer as the layers so far did on average, and at least an equal share of those slots (what a layer leaves goes to the later
+// ones; the counts the decode path would give them: one use per 8-position forward, weighted by recency); afterwards the pass's
+// experts stand in the LRU order of their last use. The pool's slots of the other experts are reused oldest first, and the experts still in
+// them at the end stay cached too, with their use counts and in the same LRU order. A recipe whose Recipe::pf_sched_default is true
+// (DeepSeek-V4.1) takes its slots and reads from one order and one queue instead, with no pool (core/prefill_pass.cu pf_sched).
+// A pass reads ahead the next layer's experts that its router, on this layer's FFN input, puts in some position's
 // top k. STBL_PF_ALL=N (default 0: off): passes of at least N positions instead read every uncached expert of the next two
 // layers ahead (slower in pf9: 3823 positions 41.7 s at N = 2048, 38.9 s off; the same logits).
 // STBL_PF_HB=16 (A/B only): 16 heads per sparse-attention output block instead of 8; not bit for bit with the decode path
