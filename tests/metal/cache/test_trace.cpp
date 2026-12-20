@@ -162,7 +162,8 @@ bool same_trace(const RouteTrace &a, const RouteTrace &b) {
            x.first_position == y.first_position && x.model_revision == y.model_revision && x.workload == y.workload &&
            x.source == y.source && x.engine_revision == y.engine_revision && x.engine_switches == y.engine_switches && x.bias == y.bias &&
            a.prefill_records == b.prefill_records && a.decode_records == b.decode_records && a.ids == b.ids &&
-           a.lookahead1 == b.lookahead1 && a.lookahead2 == b.lookahead2;
+           a.lookahead1 == b.lookahead1 && a.lookahead2 == b.lookahead2 && x.sample == y.sample && a.token_fed == b.token_fed &&
+           a.token_chosen == b.token_chosen;
 }
 
 // ---- route trace file -------------------------------------------------------------------------------
@@ -184,6 +185,70 @@ void test_round_trip() {
             CHECK(write_route_trace(p, back, error));
             CHECK(read_bytes(p) == first);
         }
+    }
+}
+
+// Version 2: the sample's name and each position's tokens. A trace without them stays version 1.
+void test_tokens() {
+    std::string error;
+    const std::string p = tmp_path("tokens.trace");
+    for (uint32_t flags : {0u, kTraceLookahead1}) {
+        RouteTrace t = make_trace(3, 16, 3, 2, 4, flags, 7);
+        CHECK(t.version() == 1);
+        CHECK(write_route_trace(p, t, error));
+        const std::vector<uint8_t> plain = read_bytes(p);
+        CHECK(plain[8] == 1);  // the version field of a trace without tokens
+
+        t.header.sample = "en-story";
+        for (uint64_t r = 0; r < t.records(); ++r) {
+            t.token_fed.push_back(static_cast<int32_t>(r * 7 + 3));
+            t.token_chosen.push_back(r == 1 ? -1 : static_cast<int32_t>(r * 3 + 100000));
+        }
+        CHECK(t.version() == 2 && validate_route_trace(t, error));
+        CHECK(write_route_trace(p, t, error));
+        const std::vector<uint8_t> with = read_bytes(p);
+        CHECK(with[8] == 2);
+        CHECK(with.size() == plain.size() + 4 + t.header.sample.size() + t.records() * 8);
+        RouteTrace back;
+        CHECK(read_route_trace(p, back, error));
+        CHECK(same_trace(t, back) && back.version() == 2 && back.token_fed[5] == 38 && back.token_chosen[1] == -1);
+        CHECK(write_route_trace(p, back, error) && read_bytes(p) == with);
+
+        // The tokens of record 2 sit after its position and kind.
+        const uint64_t at = header_bytes(t) + 4 + t.header.sample.size() + 2 * (record_bytes(t) + 8) + 8;
+        std::vector<uint8_t> b = with;
+        put(b, at, uint32_t{0xfffffffeu});  // a fed token of -2
+        fix_crc(b);
+        write_bytes(p, b);
+        CHECK_REFUSED(read_route_trace(p, back, error), error, "record 2", "is not a token");
+        b = with;
+        put(b, 8, uint32_t{3});
+        fix_crc(b);
+        write_bytes(p, b);
+        CHECK_REFUSED(read_route_trace(p, back, error), error, "unsupported version 3");
+        // A version 2 file cut short, and one read as version 1, do not have the size their header describes.
+        write_bytes(p, std::vector<uint8_t>(with.begin(), with.end() - 9));
+        CHECK_REFUSED(read_route_trace(p, back, error), error, "the header describes");
+        b = with;
+        put(b, 8, uint32_t{1});
+        fix_crc(b);
+        write_bytes(p, b);
+        CHECK(!read_route_trace(p, back, error));
+
+        RouteTrace bad = t;
+        bad.token_chosen.pop_back();
+        CHECK_REFUSED(validate_route_trace(bad, error), error, "fed and", "chosen tokens");
+        bad = t;
+        bad.token_fed.pop_back(), bad.token_chosen.pop_back();
+        CHECK_REFUSED(validate_route_trace(bad, error), error, "not one of each");
+        bad = t;
+        bad.token_chosen[3] = -2;
+        CHECK_REFUSED(validate_route_trace(bad, error), error, "record 3", "is not a token");
+        bad = t;
+        bad.token_fed.clear(), bad.token_chosen.clear();
+        CHECK_REFUSED(write_route_trace(p, bad, error), error, "names a sample");
+        bad.header.sample.assign(kMaxTraceString + 1, 's');
+        CHECK_REFUSED(validate_route_trace(bad, error), error, "sample is");
     }
 }
 
@@ -300,10 +365,10 @@ void test_header_disagrees() {
     CHECK_REFUSED(read_route_trace(p, back, error), error, "bad magic");
 
     b = good;
-    put<uint32_t>(b, 8, 2);
+    put<uint32_t>(b, 8, 3);
     fix_crc(b);
     write_bytes(p, b);
-    CHECK_REFUSED(read_route_trace(p, back, error), error, "unsupported version 2");
+    CHECK_REFUSED(read_route_trace(p, back, error), error, "unsupported version 3");
 
     b = good;
     put<uint32_t>(b, 12, 8);
@@ -877,6 +942,7 @@ int main(int argc, char **argv) {
     g_tmp = argv[2];
     const std::pair<const char *, void (*)()> tests[] = {
         {"round_trip", test_round_trip},
+        {"tokens", test_tokens},
         {"truncated", test_truncated},
         {"crc", test_crc},
         {"bad_ids", test_bad_ids},

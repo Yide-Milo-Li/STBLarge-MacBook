@@ -19,7 +19,8 @@ namespace stbl::metal::cache {
 namespace {
 
 constexpr uint64_t kFixedHeaderBytes = 8 + 4 + 4 + 4 * 4 + 8 * 2;
-constexpr int kStringCount = 5;
+constexpr int kStringCount = 5;   // version 1
+constexpr int kStringCount2 = 6;  // version 2: and the sample
 
 struct FileCloser {
     void operator()(FILE *f) const {
@@ -30,9 +31,10 @@ using File = std::unique_ptr<FILE, FileCloser>;
 
 uint64_t ids_bytes(uint32_t layers, uint32_t top_k) { return (static_cast<uint64_t>(layers) * top_k * 2 + 3) & ~3ull; }
 
-uint64_t record_bytes(uint32_t flags, uint32_t layers, uint32_t experts, uint32_t top_k) {
+uint64_t record_bytes(uint32_t version, uint32_t flags, uint32_t layers, uint32_t experts, uint32_t top_k) {
     const uint64_t scores = static_cast<uint64_t>(layers) * experts * 4;
-    return 8 + ids_bytes(layers, top_k) + ((flags & kTraceLookahead1) ? scores : 0) + ((flags & kTraceLookahead2) ? scores : 0);
+    return 8 + (version == kTraceVersionTokens ? 8 : 0) + ids_bytes(layers, top_k) + ((flags & kTraceLookahead1) ? scores : 0) +
+           ((flags & kTraceLookahead2) ? scores : 0);
 }
 
 const char *kind_name(RecordKind kind) { return kind == RecordKind::kPrefill ? "prefill" : "decode"; }
@@ -92,18 +94,18 @@ struct CrcReader {
 
 template <typename Header>
 auto *header_string(Header &h, int i) {
-    decltype(&h.workload) s[kStringCount] = {&h.model_revision, &h.workload, &h.source, &h.engine_revision, &h.engine_switches};
+    decltype(&h.workload) s[kStringCount2] = {&h.model_revision, &h.workload, &h.source, &h.engine_revision, &h.engine_switches, &h.sample};
     return s[i];
 }
 
-const char *kStringNames[kStringCount] = {"model_revision", "workload", "source", "engine_revision", "engine_switches"};
+const char *kStringNames[kStringCount2] = {"model_revision", "workload", "source", "engine_revision", "engine_switches", "sample"};
 
 }  // namespace
 
 bool validate_route_trace(const RouteTrace &t, std::string &error) {
     const RouteTraceHeader &h = t.header;
     if (!check_shape(h.flags, h.layers, h.experts, h.top_k, error)) return false;
-    for (int i = 0; i < kStringCount; ++i) {
+    for (int i = 0; i < kStringCount2; ++i) {
         const std::string &s = *header_string(h, i);
         if (s.size() > kMaxTraceString) {
             error = std::string(kStringNames[i]) + " is " + std::to_string(s.size()) + " bytes, more than " + std::to_string(kMaxTraceString);
@@ -150,6 +152,22 @@ bool validate_route_trace(const RouteTrace &t, std::string &error) {
         const uint64_t want = h.has_lookahead(d) ? records * per_layer_scores : 0;
         if (v.size() != want) {
             error = "lookahead" + std::to_string(d) + " has " + std::to_string(v.size()) + " values, not " + std::to_string(want);
+            return false;
+        }
+    }
+
+    if (t.token_fed.size() != t.token_chosen.size() || (!t.token_fed.empty() && t.token_fed.size() != records)) {
+        error = "the trace has " + std::to_string(t.token_fed.size()) + " fed and " + std::to_string(t.token_chosen.size()) +
+                " chosen tokens, not one of each for its " + std::to_string(records) + " records or none";
+        return false;
+    }
+    if (t.token_fed.empty() && !h.sample.empty()) {
+        error = "a trace without tokens names a sample";
+        return false;
+    }
+    for (uint64_t r = 0; r < t.token_fed.size(); ++r) {
+        if (t.token_fed[r] < 0 || t.token_chosen[r] < -1) {
+            error = where(t, r) + ": token " + std::to_string(t.token_fed[r] < 0 ? t.token_fed[r] : t.token_chosen[r]) + " is not a token";
             return false;
         }
     }
@@ -206,7 +224,8 @@ bool write_route_trace(const std::string &path, const RouteTrace &t, std::string
     }
     CrcWriter w{f.get()};
     w.put(kTraceMagic, sizeof kTraceMagic);
-    w.u32(kTraceVersion);
+    const uint32_t version = t.version();
+    w.u32(version);
     w.u32(h.flags);
     w.u32(h.layers);
     w.u32(h.experts);
@@ -214,7 +233,7 @@ bool write_route_trace(const std::string &path, const RouteTrace &t, std::string
     w.u32(h.first_position);
     w.u64(t.prefill_records);
     w.u64(t.decode_records);
-    for (int i = 0; i < kStringCount; ++i) {
+    for (int i = 0; i < (version == kTraceVersionTokens ? kStringCount2 : kStringCount); ++i) {
         const std::string &s = *header_string(h, i);
         w.u32(static_cast<uint32_t>(s.size()));
         w.put(s.data(), s.size());
@@ -227,6 +246,10 @@ bool write_route_trace(const std::string &path, const RouteTrace &t, std::string
     for (uint64_t r = 0; r < t.records() && w.ok; ++r) {
         w.u32(static_cast<uint32_t>(t.position(r)));
         w.u32(static_cast<uint32_t>(t.kind(r)));
+        if (version == kTraceVersionTokens) {
+            w.put(&t.token_fed[r], 4);
+            w.put(&t.token_chosen[r], 4);
+        }
         w.put(t.route(r, 0), id_count * 2);
         w.put(zeros, pad);
         if (h.has_lookahead(1)) w.put(t.lookahead(r, 0, 1), scores * 4);
@@ -279,13 +302,15 @@ bool read_route_trace(const std::string &path, RouteTrace &out, std::string &err
         error = truncated;
         return false;
     }
-    if (version != kTraceVersion) {
-        error = "unsupported version " + std::to_string(version) + " (this reader takes " + std::to_string(kTraceVersion) + ")";
+    if (version != kTraceVersion && version != kTraceVersionTokens) {
+        error = "unsupported version " + std::to_string(version) + " (this reader takes " + std::to_string(kTraceVersion) + " and " +
+                std::to_string(kTraceVersionTokens) + ")";
         return false;
     }
+    const bool tokens = version == kTraceVersionTokens;
     if (!check_shape(h.flags, h.layers, h.experts, h.top_k, error)) return false;
     uint64_t header_bytes = kFixedHeaderBytes;
-    for (int i = 0; i < kStringCount; ++i) {
+    for (int i = 0; i < (tokens ? kStringCount2 : kStringCount); ++i) {
         uint32_t n = 0;
         if (!rd.u32(n)) {
             error = truncated;
@@ -307,7 +332,7 @@ bool read_route_trace(const std::string &path, RouteTrace &out, std::string &err
     header_bytes += scores * 4;
 
     // The size the header promises, checked before anything is allocated for the records.
-    const uint64_t per_record = record_bytes(h.flags, h.layers, h.experts, h.top_k);
+    const uint64_t per_record = record_bytes(version, h.flags, h.layers, h.experts, h.top_k);
     const uint64_t records = out.prefill_records + out.decode_records;
     const bool overflow = out.prefill_records > UINT64_MAX - out.decode_records || records > (UINT64_MAX - header_bytes - 4) / per_record;
     if (overflow || header_bytes + records * per_record + 4 != file_bytes) {
@@ -327,6 +352,7 @@ bool read_route_trace(const std::string &path, RouteTrace &out, std::string &err
     out.ids.resize(records * id_count);
     if (h.has_lookahead(1)) out.lookahead1.resize(records * scores);
     if (h.has_lookahead(2)) out.lookahead2.resize(records * scores);
+    if (tokens) out.token_fed.resize(records), out.token_chosen.resize(records);
 
     // Record headers and padding that disagree with the file are reported after the CRC: a CRC
     // mismatch says more about a damaged file than the first field it happened to damage.
@@ -334,7 +360,9 @@ bool read_route_trace(const std::string &path, RouteTrace &out, std::string &err
     for (uint64_t r = 0; r < records; ++r) {
         uint32_t position = 0, kind = 0;
         uint8_t padding[4] = {0, 0, 0, 0};
-        bool ok = rd.u32(position) && rd.u32(kind) && rd.get(out.ids.data() + r * id_count, id_count * 2) && rd.get(padding, pad);
+        bool ok = rd.u32(position) && rd.u32(kind);
+        if (ok && tokens) ok = rd.get(&out.token_fed[r], 4) && rd.get(&out.token_chosen[r], 4);
+        ok = ok && rd.get(out.ids.data() + r * id_count, id_count * 2) && rd.get(padding, pad);
         if (ok && h.has_lookahead(1)) ok = rd.get(out.lookahead1.data() + r * scores, scores * 4);
         if (ok && h.has_lookahead(2)) ok = rd.get(out.lookahead2.data() + r * scores, scores * 4);
         if (!ok) {

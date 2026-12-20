@@ -9,16 +9,23 @@ generator. The code lives in `stbl/metal/cache/`, and
 
 ## Format
 
-Version 1 is a little-endian binary file:
+The file is little-endian binary. Version 1 is a trace without tokens, which
+is all a converted CUDA log can give. Version 2 adds what a capture of the
+Metal engine knows: the sample's name and each position's tokens. A trace
+without tokens is still written as version 1, byte for byte as before, and
+the reader takes both.
 
 - **Header**:
   - The shape (layers, experts, top-k) and the first position.
   - Prefill and decode record counts.
   - Flags: synthetic, look-ahead L+1, look-ahead L+2.
   - Five strings: model revision, workload, source, engine revision and engine switches.
+    Version 2 has a sixth, the sample's name.
   - The router bias that the look-ahead ranking adds.
 - **Records**: one per position, prefill first, then decode. Each record holds:
   - The position and its kind.
+  - In version 2, the token at the position and the greedy token after it, as i32
+    (-1 where no prediction was computed).
   - Every layer's top-k ids in rank order, as u16.
   - Optionally, for every layer L, the scores the routers of L+1 and L+2 give on layer L's input.
 - **Trailer**: a CRC32C of every byte before it.
@@ -33,6 +40,8 @@ The reader refuses a file if any of these hold:
 - Padding bytes are nonzero.
 - The CRC does not match.
 - An id is out of range, or appears twice in one route.
+- Tokens come for some records and not all, a fed token is negative, or a
+  trace without tokens names a sample.
 - A score is not finite, or is nonzero past the last layer.
 
 A refusal about a record names the record, and the layer and rank where

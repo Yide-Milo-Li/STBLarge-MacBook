@@ -468,7 +468,8 @@ std::string sim_report_json(const RouteTrace &t, const std::vector<SimResult> &r
     std::string j = "{\n";
     j += "  \"schema\": \"stbl-cache-sim\",\n  \"schema_version\": 1,\n";
     j += "  \"trace\": {\n";
-    j += "    \"format_version\": " + std::to_string(kTraceVersion) + ",\n";
+    j += "    \"format_version\": " + std::to_string(t.version()) + ",\n";
+    if (t.version() == kTraceVersionTokens) j += "    \"sample\": " + quote(h.sample) + ",\n";  // a trace without tokens reports as before
     j += "    \"synthetic\": " + std::string(h.synthetic() ? "true" : "false") + ",\n";
     j += "    \"model_revision\": " + quote(h.model_revision) + ",\n";
     j += "    \"workload\": " + quote(h.workload) + ",\n";

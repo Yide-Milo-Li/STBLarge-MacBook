@@ -124,6 +124,8 @@ void print_summary(const RouteTrace &t) {
            static_cast<unsigned long long>(t.position(t.records() - 1)), static_cast<unsigned long long>(t.prefill_records),
            static_cast<unsigned long long>(t.decode_records), lookahead);
     printf("model %s; workload %s; source %s\n", h.model_revision.c_str(), h.workload.c_str(), h.source.c_str());
+    // A trace without tokens prints as it always did.
+    if (t.version() == kTraceVersionTokens) printf("sample %s; the token of every position and the one chosen after it\n", h.sample.c_str());
 }
 
 int run_convert(int argc, char **argv) {
