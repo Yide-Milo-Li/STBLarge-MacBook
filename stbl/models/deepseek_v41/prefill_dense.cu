@@ -404,7 +404,7 @@ bool ds_attn32_any(stbl_model *m, int a32, float *out, const float *q, const voi
 // STBL_PF_PARTS K: D's attention (stbl_pf_w16_attn's arguments; out from the pass's row 0) through kernels_pfattn2.cu -- with h's codes to
 // take (pff_h_keep: wo_a8 / orows / ogk / rank as pff_h_begin's), its output in BF16 in out's room (Y, the same values) and h's codes from it
 // (stbl_pf_rq_codes16, the same codes): coded; else its FP32 output as stbl_pf_w16_attn writes it. False (nothing queued): K off or the
-// kernel refusing; the caller runs stbl_pf_w16_attn.
+// kernel refusing; the caller runs stbl_pf_w16_attn. With A that BF16 output comes from kernels_pfattn3.cu (the same bits) where it takes it.
 bool ds_attn2(stbl_model *m, float *out, const void *q16, const float *cs, const void *const (&r16)[3], int rs, int P0, int j0, int sn, int nmax,
               const float *sinks, int hd, float scale, const void *wo_a8, int orows, int ogk, bool &coded) {
     if (!pff_part(kPfpAttn2)) return false;
@@ -413,9 +413,15 @@ bool ds_attn2(stbl_model *m, float *out, const void *q16, const float *cs, const
     const size_t qd = (size_t)heads * hd;
     uint8_t *xc, *xs;
     const bool y = wo_a8 && !m->dump_attn && pff_part(kPfpOutCodes) && pff_h_keep(m, sn, heads, hd, wo_a8, orows, ogk, ds_of(c)->o_rank, &xc, &xs);
-    static bool said = false;
-    if (y && stbl_pf_attn2((uint16_t *)(out + (size_t)j0 * qd) - (size_t)j0 * qd, 27, q16, cs, rope, r16[0], w, r16[1], r16[2], ds_of(m)->pf.picks, pst, kt, rs,
-                           P0, j0, sn, nmax, sinks, heads, hd, scale, nullptr, nullptr, nullptr, m->st)) {
+    static bool said = false, said3 = false;
+    uint16_t *const o16 = (uint16_t *)(out + (size_t)j0 * qd) - (size_t)j0 * qd;
+    // STBL_PF_PARTS A: the BF16 output through kernels_pfattn3.cu's flags 12 (Q G), else kernels_pfattn2.cu's flags 27
+    const bool a3 = y && pff_part(kPfpAttn3) && stbl_pf_attn3(o16, 12, q16, cs, rope, r16[0], w, r16[1], r16[2], ds_of(m)->pf.picks, pst, kt, rs, P0, j0, sn,
+                                                                 nmax, sinks, heads, hd, scale, nullptr, nullptr, nullptr, m->st);
+    if (a3 && !said3) fprintf(stderr, "stbl: STBL_PF_PARTS A: the attention through kernels_pfattn3.cu (said once)\n");
+    said3 = said3 || a3;
+    if (y && (a3 || stbl_pf_attn2(o16, 27, q16, cs, rope, r16[0], w, r16[1], r16[2], ds_of(m)->pf.picks, pst, kt, rs, P0, j0, sn, nmax, sinks, heads, hd,
+                                  scale, nullptr, nullptr, nullptr, m->st))) {
         if (!stbl_pf_rq_codes16(out + (size_t)j0 * qd, cs, sn, heads, hd, rope, xc, xs, m->st))
             throw std::runtime_error("STBL_PF_PARTS K: h's codes refused the BF16 output they were checked for");
         if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS K: the attention through kernels_pfattn2.cu (said once)\n");

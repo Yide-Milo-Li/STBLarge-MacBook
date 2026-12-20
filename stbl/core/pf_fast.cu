@@ -82,8 +82,10 @@ enum : uint64_t {
                                        // and the mixes in one kernel (every bit of f's, B's and R's; by its letter only)
     kPfpSumBack = (uint64_t)1 << 39,   // U: with u, the routed experts' sum with the shared FFN in pf_back's pass over hb (pf_fold2.cu stbl_pf_sum_back;
                                        // every bit of u's; by its letter only)
+    kPfpAttn3 = (uint64_t)1 << 40,     // A: with K and h, K's attention with the BF16 output through kernels_pfattn3.cu: QK by ldmatrix over 512 dims
+                                       // unrolled, the two halves of the heads' softmax behind named barriers (every bit of K's; by its letter only)
 };
-constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPSOBRQHW13DJTCXZKGU";
+constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPSOBRQHW13DJTCXZKGUA";
 // The parts that change no output bit of what they sit on (pff_eng): in every mode from 1 unless STBL_PF_ENG=0; STBL_PF_ENG=1 takes them
 // in mode 0 too.
 constexpr uint64_t kPfEng = kPfpFuse | kPfpWin2 | kPfpEngram | kPfpEmbRows | kPfpOutCodes | kPfpEnc1 | kPfpFoldHb | kPfpLast | kPfpXr | kPfpXs | kPfpHbPiece |
@@ -110,7 +112,8 @@ uint64_t pff_letters(const char *what, const char *e) {
                                      "J one BF16 conversion of an input for several BF16 linears, T W's GEMMs through kernels_pfmx8d.cu, "
                                      "C each layer only the rows later layers read, X the routed experts on a persistent tensor-copy kernel, "
                                      "Z the truncated layers only on a request's last rows, "
-                                     "K D's attention through kernels_pfattn2.cu, G the folds through pf_fold2.cu, U the experts' sum in pf_back's pass)");
+                                     "K D's attention through kernels_pfattn2.cu, G the folds through pf_fold2.cu, U the experts' sum in pf_back's pass, "
+                                     "A K's attention through kernels_pfattn3.cu)");
         b |= (uint64_t)1 << (at - kPfLetters);
     }
     return b;

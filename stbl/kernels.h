@@ -674,6 +674,11 @@ int stbl_pf_sum_back(void *hb, const void *eo, const float *shared, const float 
 int stbl_pf_attn_floor(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs, const int *picks, int pstride, int ktop,
                        int ratio, int first, int z0, int nq, int n_idx_max, int floor, const float *sink, int heads, int d, float scale, float *sc,
                        cudaStream_t st);
+// STBL_PF_PARTS A (models/deepseek_v41/kernels_pfattn3.cu, linked last): stbl_pf_attn2's arguments, the output in BF16, with that file's
+// flags (every output bit of stbl_pf_attn2's flags 27; 0: a shape or flags it does not take, nothing queued).
+int stbl_pf_attn3(void *out, int flags, const void *q16, const float *cs, int rope, const void *win, int w, const void *kv2, const void *kvs,
+                  const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max, const float *sink, int heads, int d,
+                  float scale, const void *rwin, const void *rkvs, const void *rkv2, cudaStream_t st);
 
 #ifdef __cplusplus
 }
