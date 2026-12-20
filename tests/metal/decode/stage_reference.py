@@ -13,8 +13,13 @@ first difference is therefore expected to be one of
   a projection's output with one or two words one unit away, or
   a later stage of a layer whose kept state an earlier position already changed.
 
-A wrong operation shows as a stage that differs at every position. The report counts first
-differences by layer type and stage, and compares routes, selected tokens and predictions.
+The report counts first differences by layer type and stage, and compares routes, selected
+tokens and predictions. It fails on a projection that is off by more than single words, on a
+stage without kept state that is the first difference nearly everywhere (a wrong operation),
+and on another prediction from the same final stream. The two stages that read kept state, the
+GDN output and the attention before its output projection, are counted only: on a model of
+full size they differ at most positions once a sequence is a few tokens long, and a small
+model, where rounding is rare, is where they are checked (test_reference_compare.py).
 
   stage_reference.py --ckpt DIR --tool host_decode --work DIR (--npz CAPTURE | --ids FILE)
                      [--positions N] [--prefix M] [--any-shape] [--report FILE]
@@ -59,6 +64,8 @@ STAGES = [
 # Outputs of one matrix product, where a first difference must be a rounding of single words.
 PROJECTIONS = {"gdn_qkv", "gdn_z", "gdn_a", "gdn_b", "qsa_qraw", "qsa_kraw", "qsa_v", "qsa_iqk"}
 MAX_PROJECTION_WORDS = 4
+# Stages computed from what earlier positions left: the recurrent state, the key and value rows.
+STATEFUL = {"gdn_gated", "qsa_o"}
 
 
 def module_at(layer, path):
@@ -189,10 +196,11 @@ def compare(reference, run, first, positions):
              for (kind, name), items in sorted(found.items())]
     total = len(kinds) * (positions - first)
     identical = sum(row.count("=") for row in rows)
-    # A stage that differs nearly wherever its layer type runs is a wrong operation, not rounding.
+    # A stage without kept state that differs nearly wherever its layer type runs is a wrong
+    # operation, not rounding.
     per_kind = collections.Counter(kinds)
     for item in table:
-        if item["count"] > 0.9 * per_kind[item["type"]] * (positions - first):
+        if item["stage"] not in STATEFUL and item["count"] > 0.9 * per_kind[item["type"]] * (positions - first):
             failures.append(f"{item['type']} {item['stage']} is the first difference at {item['count']} layer positions")
     selections = []
     for layer, parts in reference["selected"].items():
