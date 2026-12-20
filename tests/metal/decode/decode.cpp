@@ -5,8 +5,9 @@
 // KERNELS, DENSE and QWEN4 are kernels.metal, kernels_dense.metal and kernels_qwen4.metal. DIR is
 // the checkpoint, with its stores beside it as DIR.f11 and DIR.f11res. FILE holds token IDs, one
 // a line: the first --forced of them are fed as they are, later positions take the decoder's
-// own prediction. Where FILE holds the token after a position, the prediction is compared with
-// it and the first difference is reported; that comparison is not a failure.
+// own prediction. Where FILE holds another implementation's predictions after a prompt
+// (--prompt), the decoder's are compared with them and the first difference is reported; that
+// comparison is not a failure.
 //
 //   --mode correct   (default) every --check-every'th position from --check-from on is checked:
 //                    each operation of each layer against the ordered host reference computed
@@ -17,10 +18,14 @@
 //                    (reference/host_decode.h) runs the same tokens beside it, and the run reports
 //                    how many positions gave the same logits and the same prediction: the device's
 //                    functions are a few ULP from the host's, so this is a count and not a failure.
-//                    --no-host leaves it out.
+//                    Until the two differ, every position is checked and compared vector by
+//                    vector, and the first vector that differs is reported with the functions'
+//                    distances at that position. --no-host leaves the host decode out.
 //   --mode time      no checks and no trace: the wall time of each token and its parts.
 //   --tokens N       positions to run (default: every ID of FILE)
 //   --forced N       IDs fed as they are (default: all of FILE)
+//   --prompt N       the IDs after the first N are another implementation's predictions, which
+//                    the decoder's are compared with (default: --forced)
 //   --pair gd|scalar the routed experts' kernels (default gd where the device is qualified,
 //                    else scalar). A pair that was asked for and is not in effect is refused.
 //   --capacity N     slots of the expert cache (default 2048), --readers N (default 8)
@@ -72,7 +77,7 @@ namespace {
 
 struct Args {
     std::string kernels, dense, qwen4, ckpt, ids, mode = "correct", pair, digest, routes, oracle;
-    size_t tokens = 0, forced = SIZE_MAX, check_every = 1, check_from = 0;
+    size_t tokens = 0, forced = SIZE_MAX, prompt = SIZE_MAX, check_every = 1, check_from = 0;
     uint32_t capacity = 2048, readers = 8;
     uint64_t context = 4096;
     bool mock = false, any_shape = false, write_fixture = false, host = true;
@@ -433,6 +438,105 @@ Tally check_token(const Qwen4Decoder &d, const HostModel &m, const Snapshot &bef
     return t;
 }
 
+// ---- The first vector that differs from the host decode's
+
+// Every BF16 and integer vector of one host step, by layer and name.
+struct HostStages : ref::StageSink {
+    std::map<std::pair<int, std::string>, Words> words;
+    std::map<std::pair<int, std::string>, std::vector<int32_t>> ints;
+    void stage(int64_t, int layer, const char *name, ref::StageType type, const void *data, size_t count) override {
+        if (type == ref::StageType::kBf16) {
+            words[{layer, name}].assign(static_cast<const uint16_t *>(data), static_cast<const uint16_t *>(data) + count);
+        } else if (type == ref::StageType::kI32) {
+            ints[{layer, name}].assign(static_cast<const int32_t *>(data), static_cast<const int32_t *>(data) + count);
+        }
+    }
+};
+
+// The first vector of the last step, in the order a token computes them, that is not the host
+// decode's: its layer, its name in the host decode and how many of its words differ. Empty when
+// every compared vector is the same.
+std::string first_divergence(const Qwen4Decoder &d, const HostStages &host) {
+    const ModelShape &s = d.shape();
+    const DecodeLayout &lay = d.layout();
+    const DeviceBuffer &w = d.work();
+    const uint32_t layers = static_cast<uint32_t>(s.qsa.size());
+    const size_t all = size_t{s.streams} * s.hidden, hidden = s.hidden;
+    std::string found;
+    const auto same = [&](int layer, const std::string &name, uint64_t offset, size_t count) {
+        if (!found.empty()) return;
+        const auto it = host.words.find({layer, name});
+        check(it != host.words.end() && it->second.size() == count, "the host decode has no vector " + name);
+        const Words got = words(w, offset, count);
+        size_t differing = 0;
+        for (size_t i = 0; i < count; ++i) differing += got[i] != it->second[i];
+        if (differing) {
+            found = "layer " + std::to_string(layer) + " stage " + name + " words " + std::to_string(differing) + " of " + std::to_string(count);
+        }
+    };
+    const auto site = [&](int layer, const std::string &name, const SiteArea &a, bool inject) {
+        same(layer, name + "_norm", a.n, all);
+        same(layer, name + "_down", a.mix + lay.mix.down, s.lowrank);
+        if (inject) same(layer, name + "_inject", a.mix + lay.mix.inject, s.streams);
+        same(layer, name + "_act", a.mix + lay.mix.act, s.lowrank);
+        same(layer, name + "_gate", a.mix + lay.mix.gate, all);
+        same(layer, name + "_x", a.x, hidden);
+        if (inject) same(layer, name + "_inj", a.inj, s.streams);
+    };
+    const QsaSizes n(s);
+    const size_t ch = ref::gdn_channels(s), v = size_t{s.value_heads} * s.linear_dim;
+    for (uint32_t i = 0; i < layers; ++i) {
+        const LayerArea &a = lay.layers[i];
+        const int layer = static_cast<int>(i);
+        if (i == s.ple_layer) {
+            same(layer, "ple_e", a.rows, hidden);
+            same(layer, "ple_key", a.ple + lay.ple.key, all);
+            same(layer, "ple_value", a.ple + lay.ple.value, hidden);
+            same(layer, "ple_stream", a.ple_out, all);
+        }
+        site(layer, "attn", a.attn, true);
+        if (s.qsa[i]) {
+            same(layer, "qsa_qraw", a.body + lay.qsa.qraw, 2 * n.qrow);
+            same(layer, "qsa_kraw", a.body + lay.qsa.kraw, n.kvrow);
+            same(layer, "qsa_q", a.body + lay.qsa.q, n.qrow);
+            same(layer, "qsa_iq", a.body + lay.qsa.iq, size_t{s.index_heads} * s.index_dim);
+            same(layer, "qsa_o", a.body + lay.qsa.o, n.qrow);
+        } else {
+            same(layer, "gdn_qkv", a.body + lay.gdn.qkv, ch);
+            same(layer, "gdn_z", a.body + lay.gdn.z, v);
+            same(layer, "gdn_conv", a.body + lay.gdn.conv, ch);
+            same(layer, "gdn_o", a.body + lay.gdn.o, v);
+            same(layer, "gdn_gated", a.body + lay.gdn.gated, v);
+        }
+        same(layer, "attn_out", a.att, hidden);
+        same(layer, "attn_stream", a.res, all);
+        site(layer, "mlp", a.mlp, true);
+        same(layer, "router_logits", a.moe + lay.moe.logits_bf16, s.experts);
+        if (found.empty()) {
+            const auto it = host.ints.find({layer, "routes"});
+            check(it != host.ints.end() && it->second.size() == s.top_k, "the host decode has no routes");
+            for (uint32_t rank = 0; rank < s.top_k && found.empty(); ++rank) {
+                if (static_cast<uint32_t>(it->second[rank]) != d.routes(i).expert_ids[rank]) found = "layer " + std::to_string(layer) + " routes";
+            }
+        }
+        same(layer, "shared_gate_up", a.moe + lay.moe.shared_gate_up_bf16, 2 * size_t{s.shared_inter});
+        same(layer, "shared_mid", a.moe + lay.moe.shared_mid_bf16, s.shared_inter);
+        same(layer, "shared_down", a.moe + lay.moe.shared_down_bf16, hidden);
+        same(layer, "routed", a.moe + lay.moe.routed_sum_bf16, hidden);
+        same(layer, "moe_out", a.moe_out, hidden);
+        same(layer, "stream", i + 1 == layers ? lay.final_h : lay.layers[i + 1].h, all);
+    }
+    site(static_cast<int>(layers), "final", lay.final_site, false);
+    if (found.empty()) {
+        const auto it = host.words.find({static_cast<int>(layers), "logits"});
+        check(it != host.words.end() && it->second.size() == s.vocab, "the host decode has no logits");
+        size_t differing = 0;
+        for (uint32_t i = 0; i < s.vocab; ++i) differing += d.logits()[i] != it->second[i];
+        if (differing) found = "layer " + std::to_string(layers) + " stage logits words " + std::to_string(differing) + " of " + std::to_string(s.vocab);
+    }
+    return found;
+}
+
 // ---- A small model for the CPU stand-in
 
 #ifdef STBL_DECODE_FIXTURE
@@ -518,7 +622,14 @@ void write_fixture(const std::string &dir) {
             continue;
         }
         const std::string &seed = e.same_as.empty() ? e.name : e.same_as;
-        const Words words = make_dense_bf16_vec(e.bytes / 2, std::hash<std::string>{}(seed), e.scale);
+        Words words = make_dense_bf16_vec(e.bytes / 2, std::hash<std::string>{}(seed), e.scale);
+        if (e.name == "lm_head.weight") {
+            // Every odd row repeats the row before it: the largest logit is always tied, and the
+            // prediction has to be the first of the two.
+            for (uint32_t row = 1; row < s.vocab; row += 2) {
+                std::copy_n(words.begin() + size_t{row - 1} * s.hidden, s.hidden, words.begin() + size_t{row} * s.hidden);
+            }
+        }
         shard.write(reinterpret_cast<const char *>(words.data()), static_cast<std::streamsize>(e.bytes));
     }
     check(shard.good(), "cannot write " + dir + "/model.safetensors");
@@ -651,6 +762,7 @@ int run(const Args &args) {
     check(!ids.empty(), "no token IDs in " + args.ids);
     const size_t tokens = args.tokens ? args.tokens : ids.size(), forced = std::min(args.forced, ids.size());
     check(forced > 0, "--forced 0 leaves nothing to start from");
+    const size_t prompt = std::min(args.prompt, forced);
     check(tokens <= args.context, "--tokens exceeds --context");
 
     // An earlier run's routes, hinted a layer ahead.
@@ -697,11 +809,21 @@ int run(const Args &args) {
     const bool with_host = correct && args.host;
     if (with_host) check(host.open(s, *source, 0, why), why);
     uint64_t host_logits = 0, host_tokens = 0;
-    int64_t host_first = -1;
+    int64_t host_first = -1, divergence_pos = -1;
     float host_distance = 0.0f;
+    std::string divergence;
+    Tally divergence_tally;
     std::ofstream digest, routes_out;
     if (!args.digest.empty()) digest.open(args.digest);
     if (!args.routes.empty()) routes_out.open(args.routes);
+
+    // A token outside the vocabulary is refused before anything is touched: the sequence goes on.
+    {
+        DecodeTokenReport report;
+        int32_t none = -1;
+        check(!decoder->step(s.vocab, none, report, why) && why.find("vocabulary") != std::string::npos && decoder->position() == 0,
+              "a token outside the vocabulary was not refused");
+    }
 
     Tally total;
     MoeStats moe;
@@ -715,7 +837,10 @@ int run(const Args &args) {
     const stbl::metal::cache::CacheStats cache_before = stream->cache().stats();
     for (size_t pos = 0; pos < tokens; ++pos) {
         const int64_t token = pos < forced ? ids[pos] : next;
-        const bool checking = correct && pos >= args.check_from && (pos - args.check_from) % args.check_every == 0;
+        // Until the device and the host decode differ, both hold the same state: every position is
+        // checked, so the first vector that differs gets its operations' verdict.
+        const bool tracking = with_host && divergence_pos < 0;
+        const bool checking = correct && (tracking || (pos >= args.check_from && (pos - args.check_from) % args.check_every == 0));
         Snapshot before;
         if (checking) {
             before = snapshot(*decoder);
@@ -740,7 +865,12 @@ int run(const Args &args) {
         hashes.push_back(fnv1a(decoder->logits(), size_t{s.vocab} * 2));
         if (with_host) {
             ref::StepResult want;
-            check(host.step(token, want, nullptr, why), why);
+            HostStages stages;
+            check(host.step(token, want, tracking ? &stages : nullptr, why), why);
+            if (tracking) {
+                divergence = first_divergence(*decoder, stages);
+                if (!divergence.empty()) divergence_pos = static_cast<int64_t>(pos);
+            }
             const uint16_t *got = decoder->logits();
             bool same = true;
             for (uint32_t i = 0; i < s.vocab; ++i) {
@@ -760,12 +890,13 @@ int run(const Args &args) {
             const Tally t = check_token(*decoder, model, before, history, next, moe);
             total.add(t);
             ++checked;
+            if (divergence_pos == static_cast<int64_t>(pos)) divergence_tally = t;
             if (t.unexplained) {
                 total.print("decode");
                 throw std::runtime_error("unexplained difference at position " + std::to_string(pos));
             }
         }
-        if (pos + 1 < ids.size()) {
+        if (pos + 1 < ids.size() && pos + 1 >= prompt) {
             ++compared;
             if (next == ids[pos + 1]) ++agreed;
             else if (first_difference < 0) first_difference = static_cast<int64_t>(pos);
@@ -786,7 +917,16 @@ int run(const Args &args) {
     check(args.stale_count != 1 || (injections == 1 && rebuilt == 1), "the stale binding did not end in one rebuilt batch");
     check(args.stale_count < 2, "the stale binding did not fail its token");
     check(args.stale_count || rebuilt == 0, "a batch was rebuilt without an injection");
+    check(args.oracle.empty() || prefetch_hits > 0, "no guess of the oracle was routed");
     const stbl::metal::cache::CacheStats cache_after = stream->cache().stats();
+
+    // The position after the last one the caches were laid out for is refused, and the decoder goes on.
+    if (tokens == args.context) {
+        DecodeTokenReport report;
+        int32_t none = -1;
+        check(!decoder->step(history.back(), none, report, why) && why.find("past the context") != std::string::npos,
+              "a position past the context was not refused");
+    }
 
     // A new sequence gives the first one's bits: nothing of the states and rings is left over.
     decoder->restart();
@@ -799,7 +939,7 @@ int run(const Args &args) {
     const stbl::metal::engine::RowStats rows = decoder->row_stats();
     const uint64_t lookups = hits + misses + prefetch_hits;
 
-    std::cout << "decode tokens " << tokens << " forced " << forced << " compared " << compared << " agreed " << agreed
+    std::cout << "decode tokens " << tokens << " forced " << forced << " prompt " << prompt << " compared " << compared << " agreed " << agreed
               << " first_difference " << first_difference << " last_prediction " << next << "\n";
     std::cout << "decode cache lookups " << lookups << " hits " << hits << " prefetch_hits " << prefetch_hits << " misses " << misses
               << " stalled_layers " << stalled << " read_bytes " << cache_after.read_bytes - cache_before.read_bytes << " evictions "
@@ -822,6 +962,12 @@ int run(const Args &args) {
         if (with_host) {
             std::cout << "decode host positions " << tokens << " same_logits " << host_logits << " same_prediction " << host_tokens
                       << " first_other_prediction " << host_first << " largest_logit_distance " << host_distance << "\n";
+            if (divergence_pos < 0) {
+                std::cout << "decode host first_difference none\n";
+            } else {
+                std::cout << "decode host first_difference position " << divergence_pos << " " << divergence << "\n";
+                divergence_tally.print("decode position " + std::to_string(divergence_pos));
+            }
         }
         std::cout << "PASS decode: " << checked << " of " << tokens << " positions checked operation by operation\n";
     } else {
@@ -855,6 +1001,7 @@ int main(int argc, char **argv) try {
         else if (arg == "--oracle") args.oracle = value();
         else if (arg == "--tokens") args.tokens = std::stoul(value());
         else if (arg == "--forced") args.forced = std::stoul(value());
+        else if (arg == "--prompt") args.prompt = std::stoul(value());
         else if (arg == "--check-every") args.check_every = std::stoul(value());
         else if (arg == "--check-from") args.check_from = std::stoul(value());
         else if (arg == "--stale-binding") {
