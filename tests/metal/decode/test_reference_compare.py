@@ -113,6 +113,15 @@ def main():
                 failed.append(f"stages {prefix}: only {report['identical']} of {report['layer_positions']} layer positions identical")
             if len(report["selections"]) > 2:
                 failed.append(f"stages {prefix}: {len(report['selections'])} positions select other tokens")
+            # The stages that read kept state are checked here, where rounding is rare: the GDN
+            # output is hardly ever the first difference, and with every position observed the
+            # attention differs only after something before it did in the same layer.
+            gated = sum(item["count"] for item in report["first_differences"] if item["stage"] == "gdn_gated")
+            if gated > 2:
+                failed.append(f"stages {prefix}: the GDN output is the first difference at {gated} layer positions")
+            for layer, row in enumerate(report["rows"]):
+                if prefix == 0 and row.strip("=")[:1] == "O":
+                    failed.append(f"stages: layer {layer} first differs in its attention, at position {len(row) - len(row.lstrip('='))}")
     if failed:
         raise SystemExit("FAIL " + "; ".join(failed))
     print("PASS host decode against Transformers on a five-layer synthetic model")
