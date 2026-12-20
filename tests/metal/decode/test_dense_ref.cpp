@@ -661,6 +661,8 @@ static void test_attention(const ModelShape &s) {
         qsa_attention(s, q.data(), gate.data(), keys.data(), values.data(), c.tokens.data(), c.tokens.size(), c.pos, o.data(), &trace);
         qsa_attention(s, q.data(), gate.data(), keys.data(), values.data(), c.tokens.data(), c.tokens.size(), c.pos, untraced.data());
         CHECK(o == untraced);
+        std::vector<uint16_t> eager(o.size());
+        qsa_attention_eager(s, q.data(), gate.data(), keys.data(), values.data(), c.tokens.data(), c.tokens.size(), eager.data());
         for (uint32_t h = 0; h < s.heads; ++h) {
             const uint32_t kv = h / per_kv;
             float kernel_sum = 0.0f;
@@ -685,6 +687,32 @@ static void test_attention(const ModelShape &s) {
                 const float g = rnd(sigmoid_ref(val(gate[h * hd + d])));
                 exact = exact && o[h * hd + d] == word(rnd(D[d]) * g);
                 close = close && std::fabs(val(o[h * hd + d]) - math[d] * g) <= 0.03 * (std::fabs(math[d] * g) + 0.05);
+                // The eager form is the same attention with other rounding points. Its logits are
+                // rounded to BF16 before the softmax, which moves a probability by a few percent.
+                close = close && std::fabs(val(eager[h * hd + d]) - math[d] * g) <= 0.1 * (std::fabs(math[d] * g) + 0.1);
+                // One token has probability one: the output is its value through the gate.
+                if (c.tokens.size() == 1) exact = exact && eager[h * hd + d] == word(val(values[(size_t(c.tokens[0]) * s.kv_heads + kv) * hd + d]) * g);
+            }
+            if (c.tokens.size() == 2) {
+                // Two tokens, step by step: rounded logits, an FP32 softmax, rounded probabilities.
+                float logit[2], e[2];
+                for (int i = 0; i < 2; ++i) {
+                    float lanes[32];
+                    for (int l = 0; l < 32; ++l) {
+                        lanes[l] = 0.0f;
+                        for (uint32_t d = l; d < hd; d += 32) lanes[l] = lanes[l] + val(q[h * hd + d]) * val(keys[(size_t(c.tokens[i]) * s.kv_heads + kv) * hd + d]);
+                    }
+                    bfly(lanes);
+                    logit[i] = rnd(rnd(lanes[0]) * (1.0f / std::sqrt(float(hd))));
+                }
+                const float top = std::fmax(logit[0], logit[1]);
+                for (int i = 0; i < 2; ++i) e[i] = exp_ref(logit[i] - top);
+                const float total = e[0] + e[1];
+                for (uint32_t d = 0; d < hd; ++d) {
+                    const float acc = (0.0f + rnd(e[0] / total) * val(values[(size_t(c.tokens[0]) * s.kv_heads + kv) * hd + d])) +
+                                      rnd(e[1] / total) * val(values[(size_t(c.tokens[1]) * s.kv_heads + kv) * hd + d]);
+                    exact = exact && eager[h * hd + d] == word(rnd(acc) * rnd(sigmoid_ref(val(gate[h * hd + d]))));
+                }
             }
             if (!exact || !close) {
                 fprintf(stderr, "attention at position %lld with %zu tokens, head %u: %s\n", (long long)c.pos, c.tokens.size(), h,
