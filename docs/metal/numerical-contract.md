@@ -59,6 +59,14 @@ underflow in kernels, or apply a global error tolerance.
   add exactly, or by the underflow rule above. This isolates a possible BF16
   rounding boundary in `exp`.
 
+- **Gated residual.** The [dense test](../../tests/metal/decode/test_dense.cpp)
+  applies these rules to the grouped norm, the low-rank activation, the stream
+  mix and the write-back. Projections must be exact. The device's `rsqrt`,
+  SiLU and sigmoid are checked by distance, and every value computed from them
+  must equal the reference that starts from the traced device value, or its
+  execution with FTZ alone or FTZ with DAZ. The [report](phase4-dense.md)
+  gives the counts.
+
 Run `make -C stbl/metal/compute test-host test-metal` on a Metal-capable Mac.
 The synthetic and routed reports separate FTZ differences from unexpected
 differences. Both unexpected counts must be zero. A device may preserve
