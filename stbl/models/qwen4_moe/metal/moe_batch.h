@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vector>
+
 #include "models/qwen4_moe/metal/moe_sublayer.h"
 
 namespace stbl::models::qwen4_moe::metal {
@@ -15,6 +17,11 @@ struct MoeBatchRequest {
     const stbl::metal::compute::DeviceBuffer *input = nullptr;
     stbl::metal::compute::BufferSlice inputs;
     uint32_t columns = 0;
+    // Offline replay only. One ranked selection per independent input.
+    // The router still runs, but these routes drive the expert gather.
+    const std::vector<RouteSelection> *trace_routes = nullptr;
+    // Power of two through 32. One gives each routed projection a single input.
+    uint32_t expert_tile_limit = 32;
 };
 
 // Reuse for sequential calls. Use separate workspaces for concurrent calls.
@@ -23,8 +30,13 @@ struct MoeBatchRequest {
 struct MoeBatchWorkspace {
     stbl::metal::compute::DeviceBuffer storage;
     stbl::metal::compute::BufferSlice outputs, routes;
+    // BF16 views for comparison with the single-column stages.
+    stbl::metal::compute::BufferSlice logits, shared_gate, shared_gu, shared_mid, shared_down;
+    stbl::metal::compute::BufferSlice routed_gu, routed_mid, routed_down, routed_sum;  // sum only for replay
     uint32_t active_experts = 0;
+    uint32_t expert_tiles = 0;
     uint32_t grouped_rows = 0;  // includes padding, never counted as input
+    uint32_t submissions = 0;
     uint32_t dispatches = 0;
     double gpu_seconds = 0;
 };
@@ -32,6 +44,7 @@ struct MoeBatchWorkspace {
 // Synchronous. The first submission computes logits and shared projections.
 // Host selection uses the same recipe as single-position decode. The second
 // submission executes the expert tiles and gathers results in route-rank order.
+// With trace_routes the two submissions merge and host selection runs after completion.
 bool run_moe_batch(const stbl::metal::compute::Dispatcher &disp, const MoeBatchRequest &request,
                    MoeBatchWorkspace &workspace, stbl::metal::compute::ComputeError &err);
 

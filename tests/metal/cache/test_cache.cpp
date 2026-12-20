@@ -23,6 +23,7 @@
 #include "metal/cache/fault_source.h"
 #include "metal/cache/posix_files.h"
 #include "metal/cache/route_trace.h"
+#include "metal/cache/slot_crc.h"
 #include "metal/cache/synth_trace.h"
 
 using namespace stbl::metal::cache;
@@ -68,6 +69,24 @@ uint8_t pattern(uint64_t key, uint64_t i) {
     x *= 0x94D049BB133111EBull;
     x ^= x >> 32;
     return static_cast<uint8_t>(x);
+}
+
+void test_slot_crc() {
+    // The independent table implementation covers unaligned starts, stripe
+    // boundaries, every byte tail, and the two production block lengths.
+    std::vector<uint8_t> data(2899968 + 8);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = pattern(123, i);
+    const auto compare = [&](size_t start, size_t n) {
+        const uint8_t *p = data.data() + start;
+        CHECK(slot_crc32c(p, n) == stblcrc::crc32c_table(0, p, n));
+    };
+    for (unsigned start = 0; start < 8; ++start) {
+        for (unsigned n : {0u, 1u, 7u, 8u, 12287u, 12288u, 12289u, 24575u, 24576u, 65535u})
+            compare(start, n);
+        compare(start, 24576 + start);
+    }
+    compare(0, 2899968);
+    compare(3, 1474560);
 }
 
 std::vector<uint8_t> slot_bytes(uint64_t key) {
@@ -1244,6 +1263,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: test_cache [--tmp DIR]\n");
         return 2;
     }
+    test_slot_crc();
     test_slot_table();
     test_lru_policy();
     test_setup_refusals();

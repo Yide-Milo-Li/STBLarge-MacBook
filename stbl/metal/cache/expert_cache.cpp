@@ -7,7 +7,7 @@
 #include <mutex>
 #include <thread>
 
-#include "core/crc32c.h"
+#include "slot_crc.h"
 
 namespace stbl::metal::cache {
 
@@ -328,7 +328,7 @@ void ExpertCache::Impl::reader() {
         t0 = std::chrono::steady_clock::now();
         if (cfg.verify_crc) {
             for (uint32_t b = 0; b < kSlotBlocks && ok; ++b) {
-                const uint32_t crc = stblcrc::crc32c(0, dst + src.blocks[b].offset, src.blocks[b].bytes);
+                const uint32_t crc = slot_crc32c(dst + src.blocks[b].offset, src.blocks[b].bytes);
                 if (crc == src.blocks[b].crc32c) continue;
                 detail = "block " + std::to_string(b) + " has CRC32C " + std::to_string(crc) + ", the store records " +
                          std::to_string(src.blocks[b].crc32c);

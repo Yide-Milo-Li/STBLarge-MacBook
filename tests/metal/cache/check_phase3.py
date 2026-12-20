@@ -243,6 +243,7 @@ def _check_cells(ar, part, doc, cells, mode, manifest, raw_dir):
         if found:
             continue
         cfg = r["config"]
+        ar.need(cfg.get("trace_window", 1) == 1, f"{where}: the archive must not use future trace routes outside prefetch")
         prefetch = cfg["prefetch"] + (f":{cfg['prefetch_n']}" if cfg["prefetch"] == "lookahead" else "")
         ar.need(prefetch == cell[3], f"{where}: the prefetch mode is {prefetch}")
         ar.need(r["repo_revision"] == manifest["measured_revision"], f"{where}: built at another revision")

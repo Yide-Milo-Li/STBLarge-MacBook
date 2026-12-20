@@ -4,12 +4,12 @@
 // the routed experts leased from the expert cache (expert_stream.h) and the routes taken from a
 // route trace (metal/cache/route_trace.h). docs/metal/moe-replay.md describes it.
 //
-// A token is layers + 1 submissions, each committed and waited for, so the host waits once per
+// By default a token is layers + 1 submissions, each committed and waited for, so the host waits once per
 // layer instead of twice as the Phase 2 path does:
 //   batch 0        router(0), shared(0)
 //   batch L        routed(L - 1), combine(L - 1), router(L), shared(L)        0 < L < layers
 //   batch layers   routed(layers - 1), combine(layers - 1)
-// Between the completion of batch L and the commit of batch L + 1 the host
+// With the default trace window, between completion of batch L and commit of batch L + 1 the host
 //   1. releases the slots of layer L - 1, which batch L was the last to read
 //   2. runs select_routes on layer L's logits and discards the result: the trace has the routes
 //      and no weights, so each rank takes a fixed weight
@@ -48,8 +48,17 @@ struct MoeReplayConfig {
     // The kernels of the routed experts, as F11Policy bound them for this dispatcher and shape.
     stbl::metal::compute::F11GemvVariant gate_up_variant = stbl::metal::compute::kF11ControlVariant;
     stbl::metal::compute::F11GemvVariant down_variant = stbl::metal::compute::kF11ControlVariant;
+    // Experimental rank-wide projections from throughput.metal.
+    bool batch_ranks = false;
     // The weight of each route rank; the first shape.routed.top_k are used.
     float rank_weights[kMaxRoutedExperts] = {0.25f, 0.20f, 0.15f, 0.12f, 0.10f, 0.08f, 0.06f, 0.04f};
+    // Offline replay only. Above one, acquire this many layers of known routes
+    // in order and overlap their loads with earlier batches of the same token.
+    // Requires enough pinned_routes and no speculative prefetch.
+    uint32_t trace_window = 1;
+    // Above one, group complete, independent trace layers in one command
+    // buffer. Host selection then runs after the group. Must fit trace_window.
+    uint32_t layers_per_batch = 1;
     // The guess hinted for layer L + 1 while layer L's slots load. Anything but kNone needs a
     // stream whose prefetch_round holds the mode's guesses.
     stbl::metal::cache::PrefetchMode prefetch = stbl::metal::cache::PrefetchMode::kNone;
@@ -127,7 +136,10 @@ public:
 
     const MoeReplayConfig &config() const { return config_; }
     uint32_t layers() const { return layers_; }
-    uint32_t dispatches_per_token() const { return layers_ * (2 * config_.shape.routed.top_k + 8); }
+    uint32_t batches_per_token() const {
+        return config_.layers_per_batch == 1 ? layers_ + 1 : 1 + (layers_ - 1) / config_.layers_per_batch;
+    }
+    uint32_t dispatches_per_token() const { return layers_ * (config_.batch_ranks ? 10 : 2 * config_.shape.routed.top_k + 8); }
     const MoeSublayerLayout &layout() const { return layout_; }
     uint64_t vector_bytes() const { return vector_bytes_; }
     uint64_t resident_bytes() const { return residents_.bytes(); }
@@ -147,11 +159,11 @@ public:
 private:
     MoeReplay(const stbl::metal::compute::Dispatcher &dispatcher, ExpertStream &stream) : disp_(dispatcher), stream_(stream) {}
 
-    // Encodes batch `b` of `record`: the routed experts and the combine of layer b - 1 against
-    // `slots`, then the router and the shared expert of layer b.
-    bool encode_batch(const stbl::metal::cache::RouteTrace &trace, uint64_t record, uint32_t b,
-                      const std::vector<ReadyExpertSlot> &slots, stbl::metal::compute::CommandBatch &batch,
-                      stbl::metal::compute::ComputeError &err) const;
+    bool encode_head(uint32_t layer, stbl::metal::compute::CommandBatch &batch,
+                     stbl::metal::compute::ComputeError &err) const;
+    bool encode_body(const stbl::metal::cache::RouteTrace &trace, uint64_t record, uint32_t layer,
+                     const std::vector<ReadyExpertSlot> &slots, stbl::metal::compute::CommandBatch &batch,
+                     stbl::metal::compute::ComputeError &err) const;
 
     const stbl::metal::compute::Dispatcher &disp_;
     ExpertStream &stream_;

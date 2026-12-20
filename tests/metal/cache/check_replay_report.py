@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks one report of the streaming MoE replay (tests/metal/cache/replay.cpp) on its own.
 
-  check_replay_report.py REPORT --mode correct|time --pair selected|scalar|gd [--rebuilt N] [--fault]
+  check_replay_report.py REPORT --mode correct|time --pair selected|scalar|gd|batched [--rebuilt N] [--fault]
 
 The report must have passed, describe the run that was asked for, and agree with itself: the
 counters add up, the cache's counts are the simulator's wherever the two are comparable, a
@@ -19,6 +19,7 @@ import sys
 PAIRS = {
     "selected": ("dec4w_s0", "dec4b_s0"),
     "gd": ("dec4w_s0", "dec4b_s0"),
+    "batched": ("dec4w_s0", "dec4w_s0"),
     "scalar": ("scalar_s256", "scalar_s256"),
 }
 STAGES = ("logits", "shared_gate_up", "shared_mid", "shared_down", "shared_gate", "routed_gate_up", "routed_mid",
@@ -63,12 +64,22 @@ def check_common(r, args):
     need((trace["layers"], trace["experts"], trace["top_k"]) == (layers, shape["num_experts"], top_k),
          "the trace's shape is not the run's")
     need(re.fullmatch(r"[0-9a-f]{64}", trace["sha256"]) is not None, "the trace has no SHA-256")
-    need(r["batches_per_token"] == layers + 1, "a token is not layers + 1 batches")
-    need(r["dispatches_per_token"] == layers * (2 * top_k + 8), "a token is not layers x (2 top_k + 8) dispatches")
+    batched = args.pair == "batched"
+    if batched:
+        need(cfg["policy_qualified"] is False, "batched ranks are experimental")
+    need(r["dispatches_per_token"] == layers * (10 if batched else 2 * top_k + 8), "unexpected dispatch count")
     rounds = {"none": 0, "oracle": top_k, "previous": top_k, "lookahead": cfg["prefetch_n"]}
     need(cfg["prefetch"] in rounds and cfg["prefetch_round"] == rounds.get(cfg["prefetch"]), "the prefetch round is not the mode's")
     need(cfg["policy"] == "lru", "the policy is not lru")
-    need(cfg["capacity"] >= top_k + cfg["prefetch_round"], "the capacity is below a route set and a prefetch round")
+    window = cfg.get("trace_window", 1)  # Original schema 1 reports always leased one layer.
+    need(type(window) is int and 1 <= window <= layers, "trace window outside the layer count")
+    width = cfg.get("layers_per_batch", 1)
+    if type(width) is not int or not 1 <= width <= window:
+        raise ValueError("layers per batch must fit the trace window")
+    batches = layers + 1 if width == 1 else (layers + width - 1) // width
+    need(r["batches_per_token"] == batches, "unexpected number of batches per token")
+    need(window == 1 or cfg["prefetch"] == "none", "an offline window cannot also speculate")
+    need(cfg["capacity"] >= top_k * window + cfg["prefetch_round"], "capacity below the trace window and prefetch round")
     need(cfg["cache_bytes"] == cfg["capacity"] * cfg["slot_bytes"], "cache_bytes is not capacity x slot_bytes")
     need(cfg["block_check"] in ("records", "full_scan"), "unknown block check")
     need(cfg["slot_wait_ms"] >= 1, "no deadline for a layer's slots")
@@ -80,7 +91,7 @@ def check_common(r, args):
     need(cache["lookups"] == accesses, f"{cache['lookups']} lookups, expected {accesses}")
     need(cache["hits"] + cache["prefetch_hits"] + cache["demand_misses"] == cache["lookups"], "the lookups' outcomes do not add up")
     need(cache["failed_loads"] == 0 and cache["quarantined_slots"] == 0, "a load failed or a slot was quarantined")
-    need(0 < cache["peak_pinned_slots"] <= top_k, "more than one route set was pinned at once")
+    need(0 < cache["peak_pinned_slots"] <= top_k * window, "pinned slots outside the trace window")
     need(cache["loads"] == cache["demand_misses"] + cache["prefetch_reads"] - cache["cancelled_reads"],
          "loads are not the demand misses and the prefetch reads that were not cancelled")
     slot = cfg["slot_bytes"]

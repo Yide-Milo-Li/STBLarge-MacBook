@@ -106,6 +106,8 @@ struct Args {
     std::string run_label;
     uint32_t capacity = 0;      // 0: the budget's slots, at most one per key
     uint32_t readers = 8;
+    uint32_t trace_window = 1;
+    uint32_t layers_per_batch = 1;
     uint64_t tokens = 0;        // 0: every decode record
     uint64_t warmup = 200;      // time mode
     uint64_t check_every = 50;  // correct mode
@@ -170,6 +172,8 @@ bool parse_args(int argc, char **argv, Args &a, std::string &error) {
         else if (opt == "--run-label") a.run_label = val;
         else if (opt == "--capacity") ok = parse_u32(val, a.capacity);
         else if (opt == "--readers") ok = parse_u32(val, a.readers);
+        else if (opt == "--trace-window") ok = parse_u32(val, a.trace_window) && a.trace_window > 0;
+        else if (opt == "--layers-per-batch") ok = parse_u32(val, a.layers_per_batch) && a.layers_per_batch > 0;
         else if (opt == "--tokens") ok = parse_u64(val, a.tokens);
         else if (opt == "--warmup") ok = parse_u64(val, a.warmup);
         else if (opt == "--check-every") ok = parse_u64(val, a.check_every);
@@ -342,6 +346,15 @@ bool make_pair(const std::string &name, const Dispatcher &disp, const MoeSublaye
     probe.shape = shape;
     F11Policy::selected(disp).bind(probe);
     out.qualified = same_variant(probe.gate_up_variant, kGdGateUp) && same_variant(probe.down_variant, kGdDown);
+    if (name == "batched") {
+        if (!disp.has_resident_kernels()) {
+            error = "batched requires throughput.metal";
+            return false;
+        }
+        out.gate_up = out.down = kGdGateUp;
+        out.qualified = false;
+        return true;
+    }
     if (name == "scalar") return true;
     if (name == "gd") {
         out.gate_up = kGdGateUp;
@@ -359,7 +372,7 @@ bool make_pair(const std::string &name, const Dispatcher &disp, const MoeSublaye
         out.down = probe.down_variant;
         return true;
     }
-    error = "unknown pair " + name + " (selected, scalar or gd)";
+    error = "unknown pair " + name + " (selected, scalar, gd or batched)";
     return false;
 }
 
@@ -669,10 +682,10 @@ int usage(const std::string &error) {
     fprintf(stderr, "replay: %s\n", error.c_str());
     fprintf(stderr,
             "usage: replay --mode correct|time --ckpt DIR --f11 DIR [--f11res DIR] --kernels FILE --trace FILE --json FILE\n"
-            "         [--spec production|registry] [--pair selected|scalar|gd] [--capacity SLOTS]\n"
+            "         [--spec production|registry] [--pair selected|scalar|gd|batched] [--capacity SLOTS]\n"
             "         [--prefetch none|oracle|previous|lookahead:N] [--readers N] [--block-check records|full_scan]\n"
             "         [--tokens N] [--seed N] [--input-scale X] [--run-label TEXT]\n"
-            "         [--slot-wait-ms N]\n"
+            "         [--slot-wait-ms N] [--trace-window N (offline known routes, prefetch none)] [--layers-per-batch N]\n"
             "         correct: [--check-every N] [--no-settle] [--stale-binding TOKEN:LAYER:COUNT]\n"
             "                  [--fault read_error:T:L | short_read:T:L[:BYTES] | flip:T:L:BLOCK | stall:T:L:MS |\n"
             "                           pinned:T | revive:T:L[:MS]]\n"
@@ -689,6 +702,10 @@ int main(int argc, char **argv) {
     cache::PrefetchMode prefetch = cache::PrefetchMode::kNone;
     uint32_t prefetch_n = 0;
     if (!parse_prefetch(args.prefetch, prefetch, prefetch_n)) return usage("--prefetch is none, oracle, previous or lookahead:N");
+    if (args.layers_per_batch > args.trace_window) return usage("--layers-per-batch exceeds --trace-window");
+    if (args.trace_window > 1 && prefetch != cache::PrefetchMode::kNone) {
+        return usage("--trace-window above one requires --prefetch none");
+    }
     const bool timing = args.mode == "time";
     const bool settle = !timing && args.settle && prefetch != cache::PrefetchMode::kNone;
     FaultPlan plan;
@@ -730,7 +747,7 @@ int main(int argc, char **argv) {
     cache::CacheStats timed_before, timed_after;
     uint64_t timed_late_prefetch = 0, timed_late_hits = 0, timed_stalled = 0, timed_guesses = 0;
     double timed_seconds = 0.0;
-    uint64_t sample_blocks = 0, resident_bytes = 0, dispatches_per_token = 0;
+    uint64_t sample_blocks = 0, resident_bytes = 0, batches_per_token = 0, dispatches_per_token = 0;
 
     const auto finish = [&](const std::string &fatal) {
         if (!fatal.empty()) check(false, stage, fatal);
@@ -770,6 +787,8 @@ int main(int argc, char **argv) {
              u64(static_cast<uint64_t>(capacity) * slot_bytes) + ", \"policy\": \"lru\", \"prefetch\": " +
              json_escape(cache::prefetch_name(prefetch)) + ", \"prefetch_n\": " + u64(prefetch_n) + ", \"prefetch_round\": " +
              u64(cache::prefetch_round(prefetch, prefetch_n, shape.routed.top_k)) + ", \"readers\": " + u64(args.readers) +
+             ", \"trace_window\": " + u64(args.trace_window) +
+             ", \"layers_per_batch\": " + u64(args.layers_per_batch) +
              ", \"block_check\": " + json_escape(args.block_check) + ", \"settle_prefetch\": " + (settle ? "true" : "false") +
              ",\n             \"pair_asked\": " + json_escape(args.pair) + ", \"gate_up\": " +
              json_escape(f11_gemv_variant_name(pair.gate_up)) + ", \"down\": " + json_escape(f11_gemv_variant_name(pair.down)) +
@@ -778,7 +797,7 @@ int main(int argc, char **argv) {
              u64(warmup) + ", \"check_every\": " + u64(timing ? 0 : args.check_every) + ", \"slot_wait_ms\": " +
              u64(args.slot_wait_ms) + "},\n";
         j += "  \"replayed_tokens\": " + u64(replayed) + ",\n";
-        j += "  \"batches_per_token\": " + u64(layers ? layers + 1 : 0) + ",\n";
+        j += "  \"batches_per_token\": " + u64(batches_per_token) + ",\n";
         j += "  \"dispatches_per_token\": " + u64(dispatches_per_token) + ",\n";
         j += "  \"resident_bytes\": " + u64(resident_bytes) + ",\n";
         j += "  \"sample_expert_blocks\": " + u64(sample_blocks) + ",\n";
@@ -932,8 +951,8 @@ int main(int argc, char **argv) {
         capacity = args.capacity ? args.capacity : static_cast<uint32_t>(std::min<uint64_t>(kCacheBudgetBytes / slot_bytes, keys));
     }
     stream_config.capacity = capacity;
-    // Layer L - 1's slots are released before layer L's are looked up: one route set is pinned.
-    stream_config.pinned_routes = 1;
+    if (args.trace_window > layers) return finish("--trace-window exceeds the layer count");
+    stream_config.pinned_routes = args.trace_window;
     stream_config.prefetch_round = cache::prefetch_round(prefetch, prefetch_n, shape.routed.top_k);
     stream_config.readers = args.readers;
     stream_config.block_check = args.block_check == "records" ? F11KBlockCheck::kRecords : F11KBlockCheck::kFullScan;
@@ -947,7 +966,10 @@ int main(int argc, char **argv) {
     replay_config.shape = shape;
     replay_config.gate_up_variant = pair.gate_up;
     replay_config.down_variant = pair.down;
+    replay_config.batch_ranks = args.pair == "batched";
     replay_config.prefetch = prefetch;
+    replay_config.trace_window = args.trace_window;
+    replay_config.layers_per_batch = args.layers_per_batch;
     replay_config.prefetch_n = prefetch_n;
     replay_config.settle_prefetch = settle;
     replay_config.input_seed = args.seed;
@@ -957,6 +979,7 @@ int main(int argc, char **argv) {
     if (!MoeReplay::open(*disp, *store, *stream, replay_config, replay, error)) return finish(error);
     if (!replay->accepts(trace, error)) return finish(error);
     resident_bytes = replay->resident_bytes();
+    batches_per_token = replay->batches_per_token();
     dispatches_per_token = replay->dispatches_per_token();
 
     // The fault's place in the run, and for a revived read the trace that stages it.
@@ -1186,7 +1209,10 @@ int main(int argc, char **argv) {
         have_sim = true;
     }
 
-    Reference reference(*disp, *store, shape, pair);
+    // Compare batched ranks with independent single-rank GD dispatches.
+    Pair reference_pair = pair;
+    if (replay_config.batch_ranks) reference_pair.down = kGdDown;
+    Reference reference(*disp, *store, shape, reference_pair);
     if (!timing && !reference.open(stream->catalog(), error)) return finish(error);
 
     if (args.stale) {
@@ -1239,6 +1265,7 @@ int main(int argc, char **argv) {
             totals = stream->cache().stats();
             return finish(error);
         }
+        if (tr.batches != batches_per_token) return finish("unexpected submission count");
         ++replayed;
         if (fo.armed && plan.kind == FaultKind::kStall && t == fo.token) fo.read_wait_ms = tr.read_wait_us / 1e3;
         if (plan.kind == FaultKind::kRevive && t == fo.token + 1) {
@@ -1332,8 +1359,8 @@ int main(int argc, char **argv) {
     check(totals.lookups == accesses && totals.hits + totals.prefetch_hits + totals.demand_misses == accesses, "lookups",
           stats_json(totals));
     check(totals.failed_loads == 0 && totals.quarantined_slots == 0, "loads", stats_json(totals));
-    check(totals.peak_pinned_slots <= shape.routed.top_k && totals.peak_pinned_slots > 0, "pins",
-          "a peak of " + std::to_string(totals.peak_pinned_slots) + " pinned slots, expected at most one route set");
+    check(totals.peak_pinned_slots <= shape.routed.top_k * args.trace_window && totals.peak_pinned_slots > 0, "pins",
+          "peak pinned slots outside the trace window: " + std::to_string(totals.peak_pinned_slots));
     // A wasted guess whose read had not landed when its layer routed is dropped, where the
     // simulator keeps it cached; without one the cache's contents are the simulator's.
     comparable = totals.cancelled_reads == 0 && totals.prefetch_skipped == 0;

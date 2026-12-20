@@ -460,11 +460,15 @@ void append_gemv_uses(const ProjectionView &view, const PathStatsTarget *stats, 
     if (stats) uses.push_back({stats->slice, true});
 }
 
-void append_unique_uses(std::vector<SliceUse> &dst, const SliceUse *src, size_t n) {
+// Exact duplicates are optional to fold. Keep the search local when a batch
+// spans many layers. Older uses stay in the ledger, including every write.
+void append_recent_uses(std::vector<SliceUse> &dst, const SliceUse *src, size_t n) {
+    constexpr size_t recent = 48;
     for (size_t i = 0; i < n; ++i) {
         const SliceUse &u = src[i];
         bool merged = false;
-        for (SliceUse &x : dst) {
+        for (size_t j = dst.size() > recent ? dst.size() - recent : 0; j < dst.size(); ++j) {
+            SliceUse &x = dst[j];
             if (x.slice.buffer_id == u.slice.buffer_id &&
                 x.slice.offset_bytes == u.slice.offset_bytes &&
                 x.slice.length_bytes == u.slice.length_bytes) {
@@ -1737,7 +1741,7 @@ bool Dispatcher::encode_gemv(CommandBatch &batch,
     if ((view.output_flags & kOutputF32) != 0) du[dn++] = {view.output_f32, true};
     b->enc_state.prepare_wave(b->enc, du, dn);
     impl_->encode_gemv(b->enc, &b->enc_state, view, bufs, f11_variant, nullptr);
-    append_unique_uses(b->uses, du, dn);
+    append_recent_uses(b->uses, du, dn);
     if (view.layout == WeightLayout::kF11K) {
         b->f11_bindings.push_back(
             EncodedF11Binding{bufs.weights->impl_->f11_k_bindings, view.weights.offset_bytes, f11_token});
@@ -1764,7 +1768,7 @@ bool Dispatcher::encode_swiglu(CommandBatch &batch,
     if ((view.output_flags & kOutputAuxF32) != 0) du[dn++] = {view.silu_f32, true};
     b->enc_state.prepare_wave(b->enc, du, dn);
     impl_->encode_swiglu(b->enc, &b->enc_state, view, bufs);
-    append_unique_uses(b->uses, du, dn);
+    append_recent_uses(b->uses, du, dn);
     ++b->dispatches;
     return true;
 }
@@ -1787,7 +1791,7 @@ bool Dispatcher::encode_weighted_sum(CommandBatch &batch,
     if ((view.output_flags & kOutputTerms) != 0) du[dn++] = {view.terms_bf16, true};
     b->enc_state.prepare_wave(b->enc, du, dn);
     impl_->encode_weighted_sum(b->enc, &b->enc_state, view, bufs);
-    append_unique_uses(b->uses, du, dn);
+    append_recent_uses(b->uses, du, dn);
     ++b->dispatches;
     return true;
 }
@@ -1814,7 +1818,7 @@ bool Dispatcher::encode_combine(CommandBatch &batch,
     if ((view.output_flags & kOutputAuxF32) != 0) du[dn++] = {view.sig_f32, true};
     b->enc_state.prepare_wave(b->enc, du, dn);
     impl_->encode_combine(b->enc, &b->enc_state, view, bufs);
-    append_unique_uses(b->uses, du, dn);
+    append_recent_uses(b->uses, du, dn);
     ++b->dispatches;
     return true;
 }
@@ -1899,7 +1903,7 @@ bool Dispatcher::encode_kernel(CommandBatch &batch, const std::string &library, 
     if (param_bytes) state.set_bytes(b->enc, count, params, param_bytes);
     [b->enc dispatchThreadgroups:MTLSizeMake(grid.groups, 1, 1)
           threadsPerThreadgroup:MTLSizeMake(grid.threads_per_group, 1, 1)];
-    append_unique_uses(b->uses, uses, count);
+    append_recent_uses(b->uses, uses, count);
     ++b->dispatches;
     return true;
 }
@@ -1963,7 +1967,9 @@ bool Dispatcher::encode_gemv_batch_fused(CommandBatch &batch,
         b->fail_encoding();
         return false;
     }
-    b->enc_state.prepare_wave(b->enc, du.data(), du.size());
+    // A one-column expert tile can share a wave with thousands of others.
+    // Coalesce adjacent ranges just as the multi-column path does.
+    b->enc_state.prepare_wave(b->enc, du.data(), du.size(), true);
     if (is_f11) {
         GemvF11BatchParams bp{};
         bp.exc_offset_bytes = views[0].exceptions.offset_bytes;
@@ -2009,7 +2015,7 @@ bool Dispatcher::encode_gemv_batch_fused(CommandBatch &batch,
         const NSUInteger tgs = static_cast<NSUInteger>((static_cast<uint64_t>(rows) + 15ull) / 16ull);
         [b->enc dispatchThreadgroups:MTLSizeMake(tgs, count, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
-    append_unique_uses(b->uses, du.data(), du.size());
+    append_recent_uses(b->uses, du.data(), du.size());
     b->f11_bindings.insert(b->f11_bindings.end(), new_bindings.begin(), new_bindings.end());
     ++b->dispatches;
     return true;
@@ -2064,7 +2070,7 @@ bool Dispatcher::encode_route_select(CommandBatch &batch,
     b->enc_state.set_buf(b->enc, 2, bufs.routes_out->impl_->mtl_buf);
     b->enc_state.set_bytes(b->enc, 3, &p, sizeof(p));
     [b->enc dispatchThreadgroups:MTLSizeMake(view.cols, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-    append_unique_uses(b->uses, du, 2);
+    append_recent_uses(b->uses, du, 2);
     ++b->dispatches;
     return true;
 }
@@ -2323,7 +2329,7 @@ bool Dispatcher::encode_weighted_sum_combine(CommandBatch &batch,
     b->enc_state.set_bytes(b->enc, 6, &p, sizeof(p));
     const NSUInteger tgs = static_cast<NSUInteger>((dim_u + 255ull) / 256ull);
     [b->enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    append_unique_uses(b->uses, du, dn);
+    append_recent_uses(b->uses, du, dn);
     ++b->dispatches;
     return true;
 }
@@ -2393,7 +2399,7 @@ bool Dispatcher::encode_gemv_f11_w(CommandBatch &batch,
     b->enc_state.set_bytes(b->enc, 4, &p, sizeof(p));
     const NSUInteger tgs = static_cast<NSUInteger>(static_cast<uint64_t>(view.rows) / 4ull);
     [b->enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-    append_unique_uses(b->uses, du, dn);
+    append_recent_uses(b->uses, du, dn);
     ++b->dispatches;
     return true;
 }
@@ -2622,7 +2628,7 @@ bool Dispatcher::encode_weighted_sum_combine_mc(CommandBatch &batch,
     b->enc_state.set_bytes(b->enc, 6, &p, sizeof(p));
     const NSUInteger tgs = static_cast<NSUInteger>((dim_u + 255ull) / 256ull);
     [b->enc dispatchThreadgroups:MTLSizeMake(tgs, view.nc, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    append_unique_uses(b->uses, du, dn);
+    append_recent_uses(b->uses, du, dn);
     ++b->dispatches;
     return true;
 }

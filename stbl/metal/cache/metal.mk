@@ -116,6 +116,27 @@ $(BUILD_DIR)/replay: $(TEST_CACHE_DIR)/replay.cpp $(REPLAY_SRCS) $(REPLAY_HDRS) 
 		"$(TEST_CACHE_DIR)/replay.cpp" "$(BUILD_DIR)/stream_dispatcher.o" "$(BUILD_DIR)/replay_host_env.o" $(REPLAY_SRCS) \
 		-framework Foundation -framework Metal -o "$@"
 
+GROUPED_SRCS := $(REPLAY_SRCS) $(QWEN4_METAL_DIR)/moe_batch.cpp
+$(BUILD_DIR)/bench_grouped: $(TEST_CACHE_DIR)/bench_grouped.cpp $(GROUPED_SRCS) $(REPLAY_HDRS) $(BUILD_DIR)/stream_dispatcher.o $(BUILD_DIR)/replay_host_env.o metal.mk | $(BUILD_DIR)
+	$(CXX) $(BASE_CXXFLAGS) -DSTBL_REPO_REVISION='"$(REPO_REV)"' \
+		"$(TEST_CACHE_DIR)/bench_grouped.cpp" "$(BUILD_DIR)/stream_dispatcher.o" "$(BUILD_DIR)/replay_host_env.o" $(GROUPED_SRCS) \
+		-framework Foundation -framework Metal -o "$@"
+
+GROUPED_REPORT ?= $(BUILD_DIR)/phase3-grouped.json
+GROUPED_WIDTHS ?= 32 128
+GROUPED_LAYERS ?= 40
+GROUPED_PASSES ?= 2
+GROUPED_KERNELS ?= $(COMPUTE_DIR)/throughput.metal
+.PHONY: bench-grouped
+bench-grouped: $(BUILD_DIR)/bench_grouped $(GROUPED_KERNELS)
+	@test -n $(call quote,$(CKPT)) && test -n $(call quote,$(TRACE)) || { echo "CKPT and TRACE are required" >&2; exit 2; }
+	"$(BUILD_DIR)/bench_grouped" $(call quote,$(CKPT_CLEAN)) $(call quote,$(F11_DIR)) $(call quote,$(F11RES_DIR)) \
+		$(call quote,$(GROUPED_KERNELS)) $(call quote,$(TRACE)) $(call quote,$(if $(WARMUP),$(WARMUP),0)) \
+		$(call quote,$(GROUPED_LAYERS)) $(call quote,$(GROUPED_PASSES)) \
+		$(foreach w,$(GROUPED_WIDTHS),$(call quote,$(w))) > $(call quote,$(GROUPED_REPORT))
+	python3 -B "$(TEST_CACHE_DIR)/check_grouped.py" $(call quote,$(GROUPED_REPORT)) $(call quote,$(TRACE)) \
+		--kernels $(call quote,$(GROUPED_KERNELS))
+
 $(BUILD_DIR)/mem_hog: $(TEST_CACHE_DIR)/mem_hog.cpp metal.mk | $(BUILD_DIR)
 	$(CXX) -O2 -std=c++17 -Wall -Wextra "$(TEST_CACHE_DIR)/mem_hog.cpp" -o "$@"
 
@@ -205,6 +226,7 @@ archive: $(BUILD_DIR)/replay $(KERNELS)
 		$(if $(ARCHIVE_INSTALL),--install $(call quote,$(ARCHIVE_INSTALL))) $(ARCHIVE_ARGS) $(STORE_ARGS)
 
 clean:
-	rm -f "$(BUILD_DIR)/stream_dispatcher.o" "$(BUILD_DIR)/test_stream" "$(BUILD_DIR)/phase3-stream.json" \
+	rm -f "$(BUILD_DIR)/bench_grouped" "$(BUILD_DIR)/phase3-grouped.json" \
+		"$(BUILD_DIR)/stream_dispatcher.o" "$(BUILD_DIR)/test_stream" "$(BUILD_DIR)/phase3-stream.json" \
 		"$(BUILD_DIR)/replay_host_env.o" "$(BUILD_DIR)/replay" "$(BUILD_DIR)/mem_hog" "$(BUILD_DIR)"/phase3-replay-*.json
 	rm -rf "$(BUILD_DIR)/faults" "$(BUILD_DIR)/pressure" "$(BUILD_DIR)/archive"

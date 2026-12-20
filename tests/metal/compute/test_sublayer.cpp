@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -1699,8 +1700,56 @@ void check_resident_paths(const Dispatcher &disp, const DeviceLayer &layer, Expe
     MoeBatchWorkspace ws;
     if (!run_moe_batch(disp, req, ws, err)) return fail(name, err.format());
     g_submissions += 2;
-    CHECK(ws.active_experts == 8 && ws.grouped_rows == 16 &&
+    CHECK(ws.active_experts == 8 && ws.grouped_rows == 16 && ws.submissions == 2 &&
           !memcmp(bytes_of(ws.storage) + ws.outputs.offset_bytes, ref.out.data(), bytes), name, "padded batch mismatch");
+    std::vector<RouteSelection> recorded{ref.selected};
+    req.trace_routes = &recorded;
+    if (!run_moe_batch(disp, req, ws, err)) return fail(name, err.format());
+    ++g_submissions;
+    CHECK(ws.grouped_rows == 8 && ws.expert_tiles == 8 && ws.dispatches == 9 && ws.submissions == 1 &&
+          !memcmp(bytes_of(ws.storage) + ws.outputs.offset_bytes, ref.out.data(), bytes), name, "single-row trace");
+    auto rejected = [&]() {
+        return !run_moe_batch(disp, req, ws, err) && err.field == "moe_batch" &&
+               !ws.outputs.length_bytes && !ws.routes.length_bytes && !ws.logits.length_bytes && !ws.dispatches;
+    };
+    for (uint32_t limit : {0u, 3u, 64u}) {
+        req.expert_tile_limit = limit;
+        CHECK(rejected(), name, "bad tile limit accepted");
+    }
+    req.expert_tile_limit = 32;
+    recorded[0].weights[0] = std::numeric_limits<float>::infinity();
+    CHECK(rejected(), name, "nonfinite trace weight accepted");
+    recorded[0] = ref.selected;
+    recorded[0].expert_ids[0] = recorded[0].expert_ids[1];
+    CHECK(rejected(), name, "repeated trace expert accepted");
+    recorded[0].expert_ids[0] = shape.routed.num_experts;
+    CHECK(rejected(), name, "out-of-range trace expert accepted");
+    recorded[0] = ref.selected;
+    --recorded[0].top_k;
+    CHECK(rejected(), name, "short trace route accepted");
+    recorded.clear();
+    CHECK(rejected(), name, "short trace batch accepted");
+    req.trace_routes = nullptr;
+    // Exercise the second selection chunk, including an error in its last row.
+    DeviceBuffer many;
+    constexpr uint32_t columns = 65;
+    if (!disp.alloc_shared(bytes * columns, many, err)) return fail(name, err.format());
+    auto *inputs = static_cast<uint16_t *>(many.contents());
+    for (uint32_t c = 0; c < columns; ++c) memcpy(inputs + c * x.size(), x.data(), bytes);
+    req.input = &many;
+    req.inputs = many.slice(0, many.bytes());
+    req.columns = columns;
+    if (!run_moe_batch(disp, req, ws, err)) return fail(name, err.format());
+    g_submissions += 2;
+    for (uint32_t c = 0; c < columns; ++c)
+        CHECK(!memcmp(bytes_of(ws.storage) + ws.outputs.offset_bytes + c * bytes, ref.out.data(), bytes),
+              name, "multi-chunk selection mismatch");
+    inputs[(columns - 1) * x.size()] = 0x7fc0u;
+    CHECK(!run_moe_batch(disp, req, ws, err) && err.field == "logits" &&
+          !ws.routes.length_bytes && !ws.outputs.length_bytes, name, "late nonfinite row accepted");
+    ++g_submissions;
+    req.input = &input;
+    req.inputs = input.slice(0, bytes);
     req.columns = 0;
     CHECK(!run_moe_batch(disp, req, ws, err) && !ws.outputs.length_bytes, name, "empty batch retained output");
     req.columns = 1;
