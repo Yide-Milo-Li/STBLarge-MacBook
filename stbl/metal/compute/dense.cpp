@@ -55,4 +55,23 @@ bool encode_gemv_rows(const Dispatcher &dispatcher, CommandBatch &batch, const G
                                     f32 ? 4 : 3, &params, sizeof params, grid, err);
 }
 
+bool encode_projection(const Dispatcher &dispatcher, CommandBatch &batch, uint32_t rows, uint32_t k,
+                       const DeviceSpan &w, const DeviceSpan &x, const DeviceSpan &y, ComputeError &err) {
+    if (!w.buffer || !x.buffer || !y.buffer) return refuse(err, "buffers", "projection without a buffer");
+    if (rows % 4 != 0 || k % 512 != 0 || rows > INT32_MAX || k > INT32_MAX) {
+        GemvRowsView v;
+        v.rows = rows, v.k = k, v.weights = w, v.input = x, v.output_bf16 = y;
+        return encode_gemv_rows(dispatcher, batch, v, err);
+    }
+    ProjectionView v;
+    v.rows = static_cast<int32_t>(rows);
+    v.k = static_cast<int32_t>(k);
+    v.layout = WeightLayout::kBf16RowMajor;
+    v.weights = w.buffer->slice(w.offset_bytes, uint64_t{rows} * k * 2);
+    v.input = x.buffer->slice(x.offset_bytes, uint64_t{k} * 2);
+    v.output_bf16 = y.buffer->slice(y.offset_bytes, uint64_t{rows} * 2);
+    v.output_flags = kOutputBf16;
+    return dispatcher.encode_gemv(batch, v, {w.buffer, nullptr, x.buffer, y.buffer, nullptr}, kF11ControlVariant, err);
+}
+
 }  // namespace stbl::metal::compute

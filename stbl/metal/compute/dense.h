@@ -41,4 +41,11 @@ bool check_gemv_rows(const GemvRowsView &view, ComputeError &err);
 // One dispatch. After a false return the batch must not be committed.
 bool encode_gemv_rows(const Dispatcher &dispatcher, CommandBatch &batch, const GemvRowsView &view, ComputeError &err);
 
+// y = B(W x) in the order of gemv_bf16_ref: the pinned gemv_bf16_k_view where it takes the shape
+// (rows a multiple of 4, k a multiple of 512), gemv_bf16_rows elsewhere. Both give the same bits.
+// weights is rows * k words, input k words, output_bf16 rows words.
+bool encode_projection(const Dispatcher &dispatcher, CommandBatch &batch, uint32_t rows, uint32_t k,
+                       const DeviceSpan &weights, const DeviceSpan &input, const DeviceSpan &output_bf16,
+                       ComputeError &err);
+
 }  // namespace stbl::metal::compute
