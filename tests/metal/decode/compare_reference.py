@@ -18,6 +18,15 @@ can move: see `explained`. The forced run decides; the other two are reported.
 A capture that starts after position 0 (the runner's boundary mode) is reported and not judged:
 the host decode reaches its first position on its own, so the states and caches it attends to
 are not the capture's. stage_reference.py forces a long context from its first position.
+
+The free run also reports where it departs: the first layer position whose stream is no longer
+identical, the first where fewer than MIN_WITHIN_ONE of its words are within one unit, and the
+first changed decision. --trace narrows each prediction the free run changed down to where it
+is made: the latest position P and the highest layer L such that, with every layer's stream
+taken from the capture before P and the inputs of layers 1 to L taken from it from P on, the
+host decode still predicts its own token. The change then needs nothing but layers L and above
+computing on their own outputs from position P on. Each probe is a host decode up to the
+prediction (about a minute and a half on the M5 Pro for 46 positions).
 """
 import argparse
 import json
@@ -173,6 +182,7 @@ def compare_run(ref, run, qsa_layers):
             distance = units(host, want, rms / 64)
             row = (float((distance == 0).mean()), float((distance <= 1).mean()), float(distance.max()))
             (clean if same_inside else changed).append(row)
+            report.setdefault("streams", {})[(pos, layer)] = row
         # Positions where both made the same decisions inside the layer, and the others.
         report["layers"].append({
             "layer": layer, "clean": len(clean), "identical": sum(1 for row in clean if row[0] == 1.0),
@@ -197,7 +207,79 @@ def compare_run(ref, run, qsa_layers):
             report["changes"].append(dict(item, kind="prediction"))
             report["unexplained"] += not ok
         report["predictions"].append(item)
+    report["departure"] = departure(report, positions, layers)
+    del report["streams"]
     return report
+
+
+def departure(report, positions, layers):
+    """Where a run's streams first leave the capture: the first layer position, in the order the
+    decode computes them, that is not identical, and the first with fewer than MIN_WITHIN_ONE of
+    its words within one unit; and the first changed decision. In a forced run each layer starts
+    from the capture, so these mark the first layer that computes differently."""
+    order = [(int(pos), layer) for pos in positions for layer in range(layers)]
+    first_changed = next(([p, l] for p, l in order if report["streams"][(p, l)][0] < 1.0), None)
+    first_beyond = next(([p, l, round(report["streams"][(p, l)][1], 4)] for p, l in order
+                         if report["streams"][(p, l)][1] < MIN_WITHIN_ONE), None)
+    decisions = sorted(((c["position"], c.get("layer", layers), c["kind"]) for c in report["changes"]))
+    # Per position, the share of words within one unit at the last layer: how far the stream
+    # that feeds the prediction has moved.
+    last = [round(report["streams"][(int(pos), layers - 1)][1], 4) for pos in positions]
+    return {"first_changed": first_changed, "first_beyond_rounding": first_beyond,
+            "first_decision": list(decisions[0]) if decisions else None, "last_layer_within_one": last}
+
+
+def trace(args, ref, inputs, position, capture_token):
+    """Bisect where the free run's prediction at `position` is made (see the module docstring).
+    Assumes that forcing more positions or layers does not bring the change back; every probe is
+    listed, so a probe that contradicts that shows."""
+    streams = words(ref["streams"])
+    layers = streams.shape[1]
+    work = args.work / f"trace{position}"
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "ids.txt").write_text("\n".join(map(str, inputs[:position + 1])) + "\n")
+    probes = []
+
+    def probe(first, layer=None):
+        """The host's prediction with every layer forced before `first` and, with `layer`, the
+        inputs of layers 1 to `layer` from `first` on."""
+        out = work / f"p{first}_l{layer}.bin"
+        extra = []
+        if layer is None and first > 0:
+            streams[:first].tofile(work / f"force{first}.bin")
+            extra = ["--force", str(work / f"force{first}.bin"), "--force-from", "0"]
+        elif layer is not None:
+            streams[:position + 1].tofile(work / "force_all.bin")
+            extra = ["--force", str(work / "force_all.bin"), "--force-from", "0", "--force-layers", str(layer),
+                     "--force-layers-from", str(first)]
+        run = run_tool(args, work / "ids.txt", out, ["--eager", "--from", str(position), "--stages", "logits"] + extra)
+        token = int(value(run[(position, layers, "logits")]).argmax())
+        probes.append([first, layer, token])
+        return token != capture_token
+
+    # Free from position 0 changes the prediction (the free run); forced through `position` does
+    # not (the forced run). Find the latest start that still changes it.
+    low, high = 0, position + 1
+    while high - low > 1:
+        mid = (low + high) // 2
+        low, high = (mid, high) if probe(mid) else (low, mid)
+    start = low
+    # Then the highest layer whose input can come from the capture as well.
+    low, high = 0, layers
+    while high - low > 1:
+        mid = (low + high) // 2
+        low, high = (mid, high) if probe(start, mid) else (low, mid)
+    return {"position": position, "reference": capture_token, "from_position": start, "from_layer": low, "probes": probes}
+
+
+def run_tool(args, ids, out, extra):
+    command = [str(args.tool), "--ckpt", str(args.ckpt), "--ids", str(ids), "--out", str(out), "--threads", str(args.threads)]
+    command += (["--any-shape"] if args.any_shape else []) + extra
+    tool = subprocess.run(command, capture_output=True, text=True)
+    if tool.returncode:
+        raise RuntimeError(f"{' '.join(command)} failed: {tool.stderr.strip()}")
+    out.with_suffix(".log").write_text(tool.stdout)
+    return read_stages(out)
 
 
 def summarize(name, report):
@@ -220,6 +302,9 @@ def summarize(name, report):
     for item in report["changes"]:
         if item["kind"] != "route" or not item["explained"]:
             print("  change", json.dumps(item)[:600])
+    where = report["departure"]
+    print(f"  first layer position (position, layer) not identical {where['first_changed']}, first beyond rounding "
+          f"{where['first_beyond_rounding']}, first changed decision {where['first_decision']}")
 
 
 def main():
@@ -233,6 +318,7 @@ def main():
     parser.add_argument("--threads", type=int, default=0)
     parser.add_argument("--report", type=Path)
     parser.add_argument("--strict", action="store_true", help="fail on an unexplained change or a layer error over the limit")
+    parser.add_argument("--trace", action="store_true", help="bisect where each prediction the free run changed is made")
     args = parser.parse_args()
     ref = dict(np.load(args.npz))
     positions = ref["positions"]
@@ -250,22 +336,14 @@ def main():
               "selection_gap_share": SELECTION_GAP_SHARE, "runs": {}}
     failed = []
     for name in args.runs.split(","):
-        out = args.work / f"{name}.bin"
-        command = [str(args.tool), "--ckpt", str(args.ckpt), "--ids", str(args.work / "ids.txt"), "--out", str(out),
-                   "--from", str(int(positions[0])), "--threads", str(args.threads)]
-        if args.any_shape:
-            command.append("--any-shape")
         if name not in ("free", "forced", "engine"):
             raise ValueError(f"unknown run {name}")
+        extra = ["--from", str(int(positions[0]))]
         if name != "free":
-            command += ["--force", str(args.work / "force.bin"), "--force-from", str(int(positions[0]))]
+            extra += ["--force", str(args.work / "force.bin"), "--force-from", str(int(positions[0]))]
         if name != "engine":
-            command.append("--eager")
-        tool = subprocess.run(command, capture_output=True, text=True)
-        if tool.returncode:
-            raise RuntimeError(f"{' '.join(command)} failed: {tool.stderr.strip()}")
-        (args.work / f"{name}.log").write_text(tool.stdout)
-        report = compare_run(ref, read_stages(out), qsa_layers)
+            extra.append("--eager")
+        report = compare_run(ref, run_tool(args, args.work / "ids.txt", args.work / f"{name}.bin", extra), qsa_layers)
         summarize(name, report)
         result["runs"][name] = report
         if name == "forced" and int(positions[0]) == 0:
@@ -281,6 +359,20 @@ def main():
                 failed.append(f"a forced layer has only {least:.4f} of its words within one unit of the capture at one position")
             if report["unexplained"]:
                 failed.append(f"{report['unexplained']} changed decisions are larger than the measured differences")
+    if args.trace and int(positions[0]) == 0 and {"free", "forced"} <= set(result["runs"]):
+        forced = {item["position"]: item["host"] for item in result["runs"]["forced"]["predictions"]}
+        result["traces"] = []
+        for item in result["runs"]["free"]["predictions"]:
+            if item["host"] == item["reference"]:
+                continue
+            if forced[item["position"]] != item["reference"]:
+                result["traces"].append({"position": item["position"], "skipped": "the forced run changes it as well"})
+                continue
+            found = trace(args, ref, inputs, item["position"], item["reference"])
+            result["traces"].append(found)
+            print(f"trace of the prediction at {found['position']}: the host predicts another token with the capture's "
+                  f"streams before position {found['from_position']} and at the inputs of layers 1 to {found['from_layer']} "
+                  f"from there on; probes (position, layer, token) {found['probes']}")
     result["failed"] = failed
     if args.report:
         args.report.write_text(json.dumps(result, indent=1) + "\n")
