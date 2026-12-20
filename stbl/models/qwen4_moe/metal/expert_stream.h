@@ -123,6 +123,13 @@ struct ExpertStreamConfig {
     stbl::metal::cache::FaultSource *fault_source = nullptr;
 };
 
+// What ExpertStream::load_all read.
+struct LoadAllReport {
+    uint64_t slots = 0;       // experts this call loaded; the others held a slot already
+    uint64_t read_bytes = 0;
+    double seconds = 0.0;
+};
+
 class ExpertStream {
 public:
     // Reads the catalog, verifies a sample of the store, allocates the cache buffer
@@ -159,6 +166,13 @@ public:
     bool ready_slots(const stbl::metal::cache::RouteLease &lease,
                      std::vector<ReadyExpertSlot> &out,
                      std::string &error) const;
+
+    // Loads every main expert, top_k of a layer at a time, and returns once all are ready. With a
+    // cache that holds them all nothing is evicted afterwards, so no later lookup misses. Refuses
+    // a capacity below the store's expert count. Fails on the first load that fails or takes
+    // longer than timeout_ms (below 0: no limit), naming it; what was loaded before stays cached.
+    // Call it while no lease is out.
+    bool load_all(int64_t timeout_ms, LoadAllReport &report, std::string &error);
 
 private:
     ExpertStream() = default;

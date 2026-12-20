@@ -208,6 +208,20 @@ int main(int argc, char **argv) try {
         check(hits + misses == lookups, "the two models looked up another number of experts");
     }
 
+    // Model C, for a small model only: more slots than the model has experts. Every expert is
+    // loaded at open, so no lookup of the same tokens misses, and the predictions are the same.
+    if (any_shape) {
+        Opened c(ckpt, ctx, 1 << 20);
+        std::vector<int> nx(ctx, -1);
+        check(stbl_step_n(c.m, ids.data(), ctx, nullptr, nx.data()) == 0, std::string("stbl_step_n: ") + stbl_error(c.m));
+        for (int pos = 4; pos < ctx; ++pos) {
+            check(nx[pos] == next[pos], "the prediction at position " + std::to_string(pos) + " depends on the experts being resident");
+        }
+        uint64_t hits = 0, misses = 0;
+        stbl_stats(c.m, &hits, &misses);
+        check(misses == 0 && hits == lookups, "a model with every expert resident read " + std::to_string(misses) + " experts on demand");
+    }
+
     // The dumps: every layer of every position, in order.
     const std::vector<uint8_t> streams = file_bytes(dump_path), routes = file_bytes(routes_path);
     const uint64_t layer_rows = lookups / static_cast<uint64_t>(ctx);  // layers x top_k

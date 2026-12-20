@@ -1,6 +1,7 @@
 #include "models/qwen4_moe/metal/expert_stream.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <map>
 #include <utility>
@@ -315,6 +316,36 @@ bool ExpertStream::ready_slots(const cache::RouteLease &lease,
         }
         out.push_back(slot);
     }
+    return true;
+}
+
+bool ExpertStream::load_all(int64_t timeout_ms, LoadAllReport &report, std::string &error) {
+    report = LoadAllReport{};
+    const uint32_t layers = catalog_.layers(), experts = catalog_.experts(), top_k = config_.shape.top_k;
+    const uint64_t all = static_cast<uint64_t>(layers) * experts;
+    if (config_.capacity < all) {
+        return refuse(error, "a cache of " + std::to_string(config_.capacity) + " slots does not hold the store's " +
+                                 std::to_string(all) + " experts");
+    }
+    const auto start = std::chrono::steady_clock::now();
+    const cache::CacheStats before = cache_->stats();
+    std::vector<cache::ExpertKey> keys(top_k);
+    for (uint32_t layer = 0; layer < layers; ++layer) {
+        // A lease takes at most top_k keys, and its loads run on the readers side by side.
+        for (uint32_t first = 0; first < experts; first += top_k) {
+            const uint32_t count = std::min(top_k, experts - first);
+            for (uint32_t i = 0; i < count; ++i) keys[i] = cache::ExpertKey{0, layer, first + i};
+            cache::RouteLease lease;
+            if (!cache_->acquire(keys.data(), count, lease, error)) return false;
+            const cache::WaitResult landed = cache_->wait(lease, timeout_ms, error);
+            cache_->release(lease);
+            if (landed != cache::WaitResult::kReady) return false;
+        }
+    }
+    const cache::CacheStats after = cache_->stats();
+    report.slots = after.loads - before.loads;
+    report.read_bytes = after.read_bytes - before.read_bytes;
+    report.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     return true;
 }
 

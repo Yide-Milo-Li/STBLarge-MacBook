@@ -29,6 +29,9 @@
 //   --pair gd|scalar the routed experts' kernels (default gd where the device is qualified,
 //                    else scalar). A pair that was asked for and is not in effect is refused.
 //   --capacity N     slots of the expert cache (default 2048), --readers N (default 8)
+//   --preload        loads every expert before the first token. The capacity must hold them all,
+//                    and the run must then read none on demand. With a read_error, short_read or
+//                    flip fault the preload itself must fail at that load and say where
 //   --context N      positions the QSA caches are laid out for (default 4096)
 //   --passes N       feeds the run's tokens N times, each a new sequence on the cache the pass
 //                    before left: the later passes must give the first one's bits and are timed
@@ -121,7 +124,7 @@ struct Args {
     size_t tokens = 0, forced = SIZE_MAX, prompt = SIZE_MAX, check_every = 1, check_from = 0, passes = 1;
     uint32_t capacity = 2048, readers = 8;
     uint64_t context = 4096;
-    bool mock = false, any_shape = false, write_fixture = false, host = true;
+    bool mock = false, any_shape = false, write_fixture = false, host = true, preload = false;
     uint64_t stale_pos = 0;
     uint32_t stale_layer = 0, stale_count = 0;
     std::string fault, fault_routes;
@@ -1053,6 +1056,37 @@ int run(const Args &args) {
         return 0;
     };
 
+    if (args.preload) {
+        // With a read fault given, the load of the fault's expert fails the preload, which must say
+        // where, leave nothing pinned, and load everything once the fault is gone.
+        const bool faulted = args.fault == "read_error" || args.fault == "short_read" || args.fault == "flip";
+        check(args.fault.empty() || faulted, "--preload takes a read_error, short_read or flip fault only");
+        if (faulted) arm_fault({}, 0);
+        LoadAllReport loaded;
+        const bool all = stream->load_all(args.slot_wait, loaded, why);
+        if (faulted) {
+            check(!all && slot_faults.fired() == 1, "the preload went on past its " + args.fault + " fault");
+            check(args.fault == "flip" || (why.find(fault_file) != std::string::npos &&
+                                           why.find("offset " + std::to_string(fault_row_offset)) != std::string::npos),
+                  "the error does not name " + fault_file + " at offset " + std::to_string(fault_row_offset) + ": " + why);
+            const std::string failure = why;
+            stbl::metal::cache::ExpertCache &c = stream->cache();
+            c.drain();
+            uint32_t busy = 0;
+            for (uint32_t slot = 0; slot < args.capacity; ++slot) {
+                const stbl::metal::cache::SlotInfo info = c.slot(slot);
+                busy += info.pins != 0 || info.waiters != 0 || info.holds != 0;
+            }
+            check(busy == 0, std::to_string(busy) + " slots stayed pinned, awaited or held after the failed preload");
+            slot_faults.disarm();
+            check(stream->load_all(args.slot_wait, loaded, why), "the preload after its fault: " + why);
+            std::cout << "PASS decode preload fault " << args.fault << ": " << failure << "\n";
+            return 0;
+        }
+        if (!all) throw std::runtime_error("loading every expert: " + why);
+        std::cout << "decode preload slots " << loaded.slots << " read_bytes " << loaded.read_bytes << " seconds " << loaded.seconds << "\n";
+    }
+
     std::unique_ptr<ref::WeightSource> source;
     HostModel model;
     if (correct) {
@@ -1209,6 +1243,7 @@ int run(const Args &args) {
     check(args.stale_count < 2, "the stale binding did not fail its token");
     check(args.stale_count || rebuilt == 0, "a batch was rebuilt without an injection");
     check(args.oracle.empty() || prefetch_hits > 0, "no guess of the oracle was routed");
+    check(!args.preload || misses == 0, "with every expert loaded the run read " + std::to_string(misses) + " on demand");
     if (!args.fault.empty()) {
         check(args.fault_survives(), "the run went on past its " + args.fault + " fault");
         if (args.fault == "early_release") check(early_refusals == 1, "the early release was not refused once");
@@ -1324,6 +1359,7 @@ int main(int argc, char **argv) try {
         else if (arg == "--any-shape") args.any_shape = true;
         else if (arg == "--write-fixture") args.write_fixture = true;
         else if (arg == "--no-host") args.host = false;
+        else if (arg == "--preload") args.preload = true;
         else if (arg == "--ckpt") args.ckpt = value();
         else if (arg == "--ids") args.ids = value();
         else if (arg == "--mode") args.mode = value();

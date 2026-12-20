@@ -8,6 +8,10 @@
 //   stbl_rollback, stbl_rollback_path      accepted only when they keep every position
 //   stbl_draft*                   no draft head: the draft calls fail and say so
 //
+// stbl_open's expert_slots is the capacity of the expert cache (0: kDefaultSlots). At or above
+// the model's expert count every expert is loaded before stbl_open returns, and no step reads
+// one from the store afterwards; one line on stderr says how long that took.
+//
 // The checkpoint's stores are read from DIR.f11 and DIR.f11res beside the checkpoint directory.
 // The kernel sources are read at open from the directory this library is in (stbl/), or from
 // STBL_METAL_ROOT.
@@ -135,6 +139,12 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots) {
     stream_config.sample_store = false;  // the staging has just verified the sample
     std::string why;
     if (!ExpertStream::open(*m->disp, *m->store, stream_config, m->stream, why)) throw std::runtime_error("the expert cache: " + why);
+    if (stream_config.capacity == all) {
+        LoadAllReport loaded;
+        if (!m->stream->load_all(-1, loaded, why)) throw std::runtime_error("loading every expert: " + why);
+        fprintf(stderr, "stbl: every expert is resident: %llu slots, %.2f GiB read in %.2f s\n",
+                static_cast<unsigned long long>(loaded.slots), static_cast<double>(loaded.read_bytes) / 1073741824.0, loaded.seconds);
+    }
 
     Qwen4DecoderConfig config;
     config.context = static_cast<uint64_t>(ctx);
