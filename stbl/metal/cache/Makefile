@@ -31,7 +31,7 @@ CACHE_DEPS := $(SIM_DEPS) $(CACHE_SRCS) expert_cache.h slot_crc.h slot_table.h e
 CACHE_TEST_SRCS := "$(TEST_DIR)/test_cache.cpp" $(CACHE_SRCS) $(SIM_SRCS) $(TRACE_SRCS)
 
 .PHONY: all tools test-host test-sanitize probe check-probe test-metal bench-grouped replay check-replay synth-trace \
-	test-faults test-pressure archive check-phase3 clean
+	test-faults test-pressure archive check-phase3 sim-candidates check-sim-candidates clean
 
 all: tools
 
@@ -99,6 +99,7 @@ endef
 # must not depend on the thread count and must add up, a single run that keeps its options, a
 # sweep with the default matrix and warm-up over test_sim's look-ahead trace, a sweep that counts
 # the prompt's records at another slot size, a run on a cut trace, a refusal (1) and bad usage (2).
+# Last, the candidates script (sim_candidates.py) over three synthetic traces.
 define RUN_SIM_TESTS
 	"$(1)/test_sim" --tmp "$(BUILD_DIR)/tmp"
 	"$(1)/trace_tool" synth --out "$(BUILD_DIR)/tmp/sim.trace" --shape 4,32,4 --prefill 3 --decode 120 --seed 5
@@ -144,6 +145,7 @@ define RUN_SIM_TESTS
 	"$(1)/cache_sim" run --trace "$(BUILD_DIR)/tmp/sim.trace" --capacity 40 --prefetch lookahead 2>/dev/null; test $$? -eq 2
 	"$(1)/cache_sim" sweep --trace "$(BUILD_DIR)/tmp/sim.trace" --policies fifo 2>/dev/null; test $$? -eq 2
 	"$(1)/cache_sim" bogus 2>/dev/null; test $$? -eq 2
+	python3 -B "$(TEST_DIR)/test_sim_candidates.py" --sim "$(1)/cache_sim" --trace-tool "$(1)/trace_tool" --tmp "$(BUILD_DIR)/tmp"
 	@echo "cache simulator tests passed ($(1))"
 endef
 
@@ -220,6 +222,22 @@ archive:
 
 check-phase3:
 	python3 -B "$(TEST_DIR)/check_phase3.py"
+
+# Phase 4.2.1 (docs/metal/phase4-cache-candidates.md): the simulator over the captured traces of
+# the decode archive, TRACES="chat=FILE code=FILE long=FILE", on any host that has them. The
+# summary and the sweep reports land in the build directory. `check-sim-candidates` checks the
+# archived summary in docs/metal with Python alone.
+DECODE_ARCHIVE := ../../../docs/metal/phase4-m5pro-decode.json
+SIM_SUMMARY := ../../../docs/metal/phase4-m5pro-cache-candidates.json
+
+sim-candidates: $(BUILD_DIR)/cache_sim
+	python3 -B "$(TEST_DIR)/sim_candidates.py" run --sim "$(BUILD_DIR)/cache_sim" --archive "$(DECODE_ARCHIVE)" \
+		--work "$(BUILD_DIR)/sim-candidates" --out "$(BUILD_DIR)/sim-candidates/summary.json" $(foreach t,$(TRACES),--trace "$(t)")
+	python3 -B "$(TEST_DIR)/sim_candidates.py" check --archive "$(DECODE_ARCHIVE)" --work "$(BUILD_DIR)/sim-candidates" \
+		"$(BUILD_DIR)/sim-candidates/summary.json"
+
+check-sim-candidates:
+	python3 -B "$(TEST_DIR)/sim_candidates.py" check --archive "$(DECODE_ARCHIVE)" "$(SIM_SUMMARY)"
 
 clean:
 	rm -rf "$(BUILD_DIR)"
