@@ -66,6 +66,11 @@ underflow in kernels, or apply a global error tolerance.
   must equal the reference that starts from the traced device value, or its
   execution with FTZ alone or FTZ with DAZ. The [report](phase4-dense.md)
   gives the counts.
+- **GDN.** The same test applies the rules to a GDN step and to the layer's
+  FP32 state after it. The `exp` and sigmoid values of the gates keep
+  `kExpMaxUlp`. The kernel builds `log1p` from a logarithm, a division and a
+  multiplication, and the test allows it 6 ULP. Each function is compared
+  with the host's function of the device's own argument.
 
 Run `make -C stbl/metal/compute test-host test-metal` on a Metal-capable Mac.
 The synthetic and routed reports separate FTZ differences from unexpected
