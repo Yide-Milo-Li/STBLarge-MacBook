@@ -65,6 +65,7 @@ struct PfState {
     uint32_t hand_tick = 0;
     int64_t hand_end = -1;
     std::vector<uint8_t> hand_mark;
+    int64_t fk_end = -1;  // STBL_PF_FN: the prefill request's end position (its last rows), set by prefill / prefill_vl
 };
 
 // The prefill buffers' allocator (pf_alloc): device buffers bump-allocated (256-byte aligned) from base (null: only counted

@@ -25,7 +25,8 @@
 // The parts 1 and 3 change which terms the output has, not only their precision or order: 1 the routed experts of every MoE model
 // (core/prefill_pass.cu: a position keeps its top k0 = STBL_PF_K0 or 3 and its later ones that some position's top k0 holds, so the pass
 // reads no other expert; the kept ones' weights by the model's rule over them), 3 DeepSeek-V4.1's index picks of the prefill's attention cut
-// to the top STBL_PF_IDX_TOPK or 256. A model without the part says so once.
+// to the top STBL_PF_IDX_TOPK or 256. A model without the part says so once. STBL_PF_FN=1 changes what 1 leaves out and how it weights the rest
+// (pff_fn).
 // A layer's converted weights live in an arena (STBL_PF_FAST_GIB, default 2) that is emptied at each layer; a linear that does not
 // fit takes the exact kernels. Modes 1 .. 6: a pass of fewer than 32 positions (the last pass of a long prompt) takes the exact
 // kernels for its dense linears (said once); from 7 every length takes the mode. Prompts of fewer than STBL_PF_MIN positions, and
@@ -1316,11 +1317,30 @@ void pff_zero_pairs(stbl_model *, uint16_t *, const std::vector<int> &, int) {}
 
 // STBL_PF_PARTS 1 (core/prefill_pass.cu): the ranks every position of a layer keeps for sure, k0 (STBL_PF_K0, 1 or more; 3 when not set);
 // K (every rank: the part off, k0 not below K, or a split pass -- cluster support, whose worker routes its own pairs) otherwise.
+// STBL_PF_FN=1 (with 1; 0, not set: off; changes the output): a layer's key rows -- the request's last kPfFnRows positions and the context's
+// first kPfFnRows -- keep all their routed experts, and every row the ones those hold; a row's kept experts are weighted as it routes them
+// (the left-out ones' weight dropped), not over the kept ones; k0 2 when STBL_PF_K0 is not set (core/prefill_pass.cu pf_route_less).
+constexpr int kPfFnRows = 32;
+bool pff_fn() {
+    static const bool on = [] {
+        const char *e = getenv("STBL_PF_FN");
+        if (!e || !e[0]) return false;
+        if (strcmp(e, "0") && strcmp(e, "1")) throw std::runtime_error(std::string("STBL_PF_FN=") + e + ": 0 (off) or 1");
+        if (e[0] == '1')
+            fprintf(stderr, "stbl: STBL_PF_FN=1: with part 1, the two ends' %d rows keep all their routed experts, the kept weights as routed "
+                    "(changes the output; said once)\n", kPfFnRows);
+        return e[0] == '1';
+    }();
+    return on && pff_part(kPfpOea);
+}
+// FN's key rows: is position q of a request ending at end one of them
+bool pff_fn_key(int64_t q, int64_t end) { return q >= end - kPfFnRows || q < kPfFnRows; }
+
 int pff_k0(int K, bool split) {
     if (!pff_part(kPfpOea)) return K;
     static const int env = [] {
         const char *e = getenv("STBL_PF_K0");
-        if (!e || !e[0]) return 3;
+        if (!e || !e[0]) return pff_fn() ? 2 : 3;
         if (atoi(e) < 1) throw std::runtime_error(std::string("STBL_PF_K0=") + e + ": the ranks a position keeps, 1 or more");
         return atoi(e);
     }();
