@@ -1,0 +1,468 @@
+#pragma STDC FP_CONTRACT OFF
+
+#include "models/qwen4_moe/metal/reference/dense_ref.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <numeric>
+
+#include "metal/compute/reference.h"
+
+namespace stbl::models::qwen4_moe::metal::reference {
+
+namespace {
+
+using stbl::metal::compute::bf16_to_f32;
+using stbl::metal::compute::f32_to_bf16_rne;
+
+inline float val(uint16_t w) { return bf16_to_f32(w); }
+inline uint16_t word(float x) { return f32_to_bf16_rne(x); }
+inline float rnd(float x) { return val(word(x)); }
+
+// The inverse RMS of the CUDA norms: the sum times the FP32 reciprocal of the count, plus eps.
+inline float inv_rms(float sum, uint32_t count, float eps) {
+    return rsqrt_ref(sum * (1.0f / static_cast<float>(count)) + eps);
+}
+
+// One value a thread: the sum of squares of `dim` words.
+float square_sum(const uint16_t *x, uint32_t dim) {
+    float sq[1024];
+    for (uint32_t d = 0; d < dim; ++d) sq[d] = val(x[d]) * val(x[d]);
+    return block_sum(sq, dim);
+}
+
+// Thread t of 256 takes columns t, t + 256, ... of `dim` values in order.
+template <typename Term>
+float column_sum(uint32_t dim, Term term) {
+    float threads[256];
+    for (uint32_t t = 0; t < 256; ++t) {
+        float sum = 0.0f;
+        for (uint32_t c = t; c < dim; c += 256) sum = sum + term(c);
+        threads[t] = sum;
+    }
+    return block_sum(threads, 256);
+}
+
+// Thread t of 256 takes the eight columns of pack t, then those of pack t + 256.
+template <typename Term>
+float pack_sum(uint32_t dim, Term term) {
+    float threads[256];
+    const uint32_t packs = dim / 8;
+    for (uint32_t t = 0; t < 256; ++t) {
+        float sum = 0.0f;
+        for (uint32_t p = t; p < packs; p += 256) {
+            for (uint32_t e = 0; e < 8; ++e) sum = sum + term(p * 8 + e);
+        }
+        threads[t] = sum;
+    }
+    return block_sum(threads, 256);
+}
+
+// The rotary step on a rounded head n, element i of its first `rot` values.
+inline uint16_t rotate(const uint16_t *n, uint32_t i, uint32_t rot, const uint16_t *cos_sin) {
+    const uint32_t half = rot / 2, f = i % half;
+    const float c = val(cos_sin[f]), sn = val(cos_sin[half + f]);
+    const float a = rnd(val(n[i]) * c);
+    const float b = i < half ? rnd(-val(n[i + half]) * sn) : rnd(val(n[i - half]) * sn);
+    return word(a + b);
+}
+
+}  // namespace
+
+float exp_ref(float x) { return static_cast<float>(std::exp(static_cast<double>(x))); }
+float exp2_ref(float x) { return static_cast<float>(std::exp2(static_cast<double>(x))); }
+float log1p_ref(float x) { return static_cast<float>(std::log1p(static_cast<double>(x))); }
+float rsqrt_ref(float x) { return static_cast<float>(1.0 / std::sqrt(static_cast<double>(x))); }
+float cos_ref(float x) { return static_cast<float>(std::cos(static_cast<double>(x))); }
+float sin_ref(float x) { return static_cast<float>(std::sin(static_cast<double>(x))); }
+float sigmoid_ref(float x) { return 1.0f / (1.0f + exp_ref(-x)); }
+float silu_ref(float x) { return x / (1.0f + exp_ref(-x)); }
+
+float tree_sum32(const float *lanes) {
+    float v[32];
+    memcpy(v, lanes, sizeof v);
+    for (uint32_t n = 32; n > 1; n /= 2) {
+        for (uint32_t i = 0; i < n / 2; ++i) v[i] = v[2 * i] + v[2 * i + 1];
+    }
+    return v[0];
+}
+
+float block_sum(const float *threads, uint32_t count) {
+    float warps[32] = {};
+    for (uint32_t w = 0; w < count / 32; ++w) warps[w] = tree_sum32(threads + 32 * w);
+    return tree_sum32(warps);
+}
+
+bool shape_supported(const ModelShape &s, std::string &why) {
+    const auto fail = [&](const char *reason) {
+        why = reason;
+        return false;
+    };
+    const auto head = [](uint32_t n) { return n >= 32 && n <= 1024 && n % 32 == 0; };
+    if (s.streams != kStreams) return fail("the gated residual runs four streams");
+    if (s.hidden == 0 || s.hidden % 256 != 0 || s.hidden > 4096) return fail("hidden must be a multiple of 256 up to 4096");
+    if (s.lowrank == 0 || s.experts == 0 || s.vocab == 0) return fail("empty projection");
+    if (!head(s.linear_dim) || !head(s.head_dim) || !head(s.index_dim)) return fail("head sizes must be multiples of 32 up to 1024");
+    if (s.key_heads == 0 || s.value_heads == 0 || s.value_heads % s.key_heads != 0) return fail("value heads must be a multiple of the key heads");
+    if (s.kv_heads == 0 || s.heads == 0 || s.heads % s.kv_heads != 0) return fail("query heads must be a multiple of the KV heads");
+    if (s.rotary_dim < 2 || s.rotary_dim % 2 != 0 || s.rotary_dim > s.head_dim || s.rotary_dim > s.index_dim) return fail("rotary size");
+    if (s.index_heads == 0 || s.index_ratio != 4 || s.index_budget == 0 || s.index_budget % s.index_ratio != 0) return fail("indexer groups are four tokens");
+    if (!(s.eps > 0) || !(s.rope_theta > 0)) return fail("normalization epsilon or rotary base");
+    if (s.qsa.empty() || s.ple_layer == 0 || s.ple_layer >= s.qsa.size() || s.qsa[s.ple_layer]) return fail("the n-gram layer must be a GDN layer after the first");
+    if (s.ngram_parts == 0 || s.ngram_rows == 0 || s.hidden % 16 != 0) return fail("n-gram table");
+    return true;
+}
+
+// ---- Gated residual
+
+void hc_norm(const ModelShape &s, const uint16_t *x, const uint16_t *w, NormOrder order, uint16_t *n, float *inv_rms_opt) {
+    const uint32_t dim = s.hidden;
+    for (uint32_t st = 0; st < s.streams; ++st) {
+        const uint16_t *xs = x + st * dim, *ws = w + st * dim;
+        const auto square = [&](uint32_t c) { return val(xs[c]) * val(xs[c]); };
+        const float sum = order == NormOrder::kColumns ? column_sum(dim, square) : pack_sum(dim, square);
+        const float r = inv_rms(sum, dim, s.eps);
+        if (inv_rms_opt) inv_rms_opt[st] = r;
+        for (uint32_t c = 0; c < dim; ++c) n[st * dim + c] = word((val(xs[c]) * r) * (1.0f + val(ws[c])));
+    }
+}
+
+void lowrank_act(const uint16_t *down, size_t count, uint16_t *act) {
+    for (size_t i = 0; i < count; ++i) act[i] = word(silu_ref(rnd(val(down[i]) * 0.25f)));
+}
+
+void hc_mix(const ModelShape &s, const uint16_t *n, const uint16_t *gate, const uint16_t *inject_opt, uint16_t *x, uint16_t *inj_opt) {
+    const uint32_t dim = s.hidden;
+    if (inject_opt && inj_opt) {
+        for (uint32_t st = 0; st < s.streams; ++st) {
+            inj_opt[st] = word(2.0f * rnd(sigmoid_ref(rnd(val(inject_opt[st]) * 0.25f))));
+        }
+    }
+    for (uint32_t c = 0; c < dim; ++c) {
+        float total = 0.0f;
+        for (uint32_t st = 0; st < s.streams; ++st) {
+            const float g = rnd(sigmoid_ref(val(gate[st * dim + c])));
+            total = total + rnd(g * val(n[st * dim + c]));
+        }
+        x[c] = word(total * 0.25f);
+    }
+}
+
+void hc_combine(const ModelShape &s, const uint16_t *x, const uint16_t *o, const uint16_t *inj, uint16_t *out) {
+    const uint32_t dim = s.hidden;
+    for (uint32_t st = 0; st < s.streams; ++st) {
+        const float scale = val(inj[st]);
+        for (uint32_t c = 0; c < dim; ++c) {
+            out[st * dim + c] = word(val(x[st * dim + c]) + rnd(val(o[c]) * scale));
+        }
+    }
+}
+
+// ---- Gated DeltaNet
+
+void gdn_conv(const ModelShape &s, const uint16_t *x, const uint16_t *w, const uint16_t *history, int64_t pos, uint16_t *out) {
+    const uint32_t channels = gdn_channels(s);
+    for (uint32_t c = 0; c < channels; ++c) {
+        float a = 0.0f;
+        for (uint32_t t = 0; t < kConvHistory; ++t) {
+            const int64_t p = pos - kConvHistory + t;
+            const float h = p < 0 ? 0.0f : val(history[static_cast<size_t>(p % kConvHistory) * channels + c]);
+            a = a + h * val(w[c * kConvTaps + t]);
+        }
+        a = a + val(x[c]) * val(w[c * kConvTaps + kConvHistory]);
+        out[c] = word(silu_ref(rnd(a)));
+    }
+}
+
+void gdn_prep(const ModelShape &s, const uint16_t *conv, const uint16_t *a, const uint16_t *b, const uint16_t *a_log,
+              const uint16_t *dt_bias, GdnInputs &out) {
+    const uint32_t hd = s.linear_dim, kh = s.key_heads, vh = s.value_heads;
+    const float q_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    out.q.assign(static_cast<size_t>(kh) * hd, 0.0f);
+    out.k.assign(static_cast<size_t>(kh) * hd, 0.0f);
+    out.v.assign(conv + 2 * kh * hd, conv + 2 * kh * hd + static_cast<size_t>(vh) * hd);
+    out.g.assign(vh, 0.0f);
+    out.beta.assign(vh, 0);
+    for (uint32_t part = 0; part < 2; ++part) {
+        for (uint32_t h = 0; h < kh; ++h) {
+            const uint16_t *src = conv + (part * kh + h) * hd;
+            float lanes[32];
+            for (uint32_t l = 0; l < 32; ++l) {
+                float sum = 0.0f;
+                for (uint32_t i = l; i < hd; i += 32) sum = sum + val(src[i]) * val(src[i]);
+                lanes[l] = sum;
+            }
+            const float inv = rsqrt_ref(tree_sum32(lanes) + kL2Eps);
+            for (uint32_t i = 0; i < hd; ++i) {
+                const float n = val(src[i]) * inv;
+                if (part == 0) out.q[h * hd + i] = n * q_scale;
+                else out.k[h * hd + i] = n;
+            }
+        }
+    }
+    for (uint32_t h = 0; h < vh; ++h) {
+        const float x = val(a[h]) + val(dt_bias[h]);
+        const float softplus = x <= 20.0f ? log1p_ref(exp_ref(x)) : x;
+        out.g[h] = -exp_ref(val(a_log[h])) * softplus;
+        out.beta[h] = word(sigmoid_ref(val(b[h])));
+    }
+}
+
+void gdn_recurrence(const ModelShape &s, const GdnInputs &in, float *state, uint16_t *o) {
+    const uint32_t hd = s.linear_dim, vh = s.value_heads, per_key = vh / s.key_heads;
+    const auto lanes8 = [](const float *m) { return ((m[0] + m[1]) + (m[2] + m[3])) + ((m[4] + m[5]) + (m[6] + m[7])); };
+    for (uint32_t h = 0; h < vh; ++h) {
+        const float *k = in.k.data() + static_cast<size_t>(h / per_key) * hd;
+        const float *q = in.q.data() + static_cast<size_t>(h / per_key) * hd;
+        const float decay = exp_ref(in.g[h]), beta = val(in.beta[h]);
+        for (uint32_t r = 0; r < hd; ++r) {
+            float *row = state + (static_cast<size_t>(h) * hd + r) * hd;
+            float m[8] = {};
+            for (uint32_t l = 0; l < 8; ++l) {
+                for (uint32_t i = l; i < hd; i += 8) {
+                    row[i] = row[i] * decay;
+                    m[l] = m[l] + row[i] * k[i];
+                }
+            }
+            const float delta = (val(in.v[h * hd + r]) - lanes8(m)) * beta;
+            float a[8] = {};
+            for (uint32_t l = 0; l < 8; ++l) {
+                for (uint32_t i = l; i < hd; i += 8) {
+                    row[i] = row[i] + delta * k[i];
+                    a[l] = a[l] + row[i] * q[i];
+                }
+            }
+            o[h * hd + r] = word(lanes8(a));
+        }
+    }
+}
+
+void gdn_output(const ModelShape &s, const uint16_t *o, const uint16_t *z, const uint16_t *norm_w, uint16_t *out) {
+    const uint32_t hd = s.linear_dim;
+    for (uint32_t h = 0; h < s.value_heads; ++h) {
+        const uint16_t *oh = o + h * hd;
+        const float r = inv_rms(square_sum(oh, hd), hd, s.eps);
+        for (uint32_t i = 0; i < hd; ++i) {
+            const float nx = rnd(val(oh[i]) * r);
+            const float wx = rnd(nx * val(norm_w[i]));
+            out[h * hd + i] = word(wx * sigmoid_ref(val(z[h * hd + i])));
+        }
+    }
+}
+
+// ---- QSA and its indexer
+
+void rope_row(const ModelShape &s, int64_t pos, uint16_t *cos_sin) {
+    const uint32_t rot = s.rotary_dim, half = rot / 2;
+    for (uint32_t i = 0; i < half; ++i) {
+        const float exponent = static_cast<float>(2 * i) / static_cast<float>(rot);
+        const float inv_freq = 1.0f / static_cast<float>(std::pow(static_cast<double>(s.rope_theta), static_cast<double>(exponent)));
+        const float angle = static_cast<float>(pos) * inv_freq;
+        cos_sin[i] = word(cos_ref(angle));
+        cos_sin[half + i] = word(sin_ref(angle));
+    }
+}
+
+void norm_rope(const ModelShape &s, const uint16_t *x, uint32_t dim, const uint16_t *w, const uint16_t *cos_sin, uint16_t *out) {
+    uint16_t n[1024];
+    const float r = inv_rms(square_sum(x, dim), dim, s.eps);
+    for (uint32_t d = 0; d < dim; ++d) n[d] = word((val(x[d]) * r) * (1.0f + val(w[d])));
+    for (uint32_t d = 0; d < dim; ++d) out[d] = cos_sin && d < s.rotary_dim ? rotate(n, d, s.rotary_dim, cos_sin) : n[d];
+}
+
+void qk_post(const ModelShape &s, const uint16_t *qraw, const uint16_t *kraw, const uint16_t *q_norm, const uint16_t *k_norm,
+             int64_t pos, uint16_t *q, uint16_t *gate, uint16_t *k) {
+    const uint32_t hd = s.head_dim;
+    std::vector<uint16_t> cos_sin(s.rotary_dim);
+    rope_row(s, pos, cos_sin.data());
+    for (uint32_t h = 0; h < s.heads; ++h) {
+        norm_rope(s, qraw + h * 2 * hd, hd, q_norm, cos_sin.data(), q + h * hd);
+        memcpy(gate + h * hd, qraw + h * 2 * hd + hd, hd * sizeof(uint16_t));
+    }
+    for (uint32_t h = 0; h < s.kv_heads; ++h) norm_rope(s, kraw + h * hd, hd, k_norm, cos_sin.data(), k + h * hd);
+}
+
+void idx_post(const ModelShape &s, const uint16_t *iqk, const uint16_t *q_norm, int64_t pos, uint16_t *iq, uint16_t *raw_key) {
+    const uint32_t id = s.index_dim;
+    std::vector<uint16_t> cos_sin(s.rotary_dim);
+    rope_row(s, pos, cos_sin.data());
+    for (uint32_t h = 0; h < s.index_heads; ++h) norm_rope(s, iqk + h * id, id, q_norm, cos_sin.data(), iq + h * id);
+    memcpy(raw_key, iqk + s.index_heads * id, id * sizeof(uint16_t));
+}
+
+void idx_pool(const ModelShape &s, const uint16_t *raw_keys, const uint16_t *k_norm, int64_t group, uint16_t *pooled) {
+    const uint32_t id = s.index_dim;
+    uint16_t mean[1024];
+    for (uint32_t d = 0; d < id; ++d) {
+        float total = 0.0f;
+        for (uint32_t t = 0; t < s.index_ratio; ++t) total = total + val(raw_keys[t * id + d]);
+        mean[d] = word(total * 0.25f);
+    }
+    std::vector<uint16_t> cos_sin(s.rotary_dim);
+    rope_row(s, group * s.index_ratio, cos_sin.data());
+    norm_rope(s, mean, id, k_norm, cos_sin.data(), pooled);
+}
+
+void idx_scores(const ModelShape &s, const uint16_t *iq, const uint16_t *pooled, size_t groups, float *scores) {
+    const uint32_t id = s.index_dim;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(id));
+    for (size_t g = 0; g < groups; ++g) {
+        const uint16_t *key = pooled + g * id;
+        float score = 0.0f;
+        for (uint32_t h = 0; h < s.index_heads; ++h) {
+            const uint16_t *q = iq + h * id;
+            float lanes[32];
+            for (uint32_t l = 0; l < 32; ++l) {
+                float sum = 0.0f;
+                for (uint32_t i = l; i < id; i += 32) sum = sum + val(q[i]) * val(key[i]);
+                lanes[l] = sum;
+            }
+            const float dot = tree_sum32(lanes);
+            score = score + (dot > 0.0f ? dot : 0.0f);
+        }
+        scores[g] = score * scale;
+    }
+}
+
+void idx_select(const ModelShape &s, const float *scores, int64_t pos, std::vector<int32_t> &tokens) {
+    const int64_t ratio = s.index_ratio, groups = (pos + 1) / ratio, top = s.index_budget / s.index_ratio;
+    tokens.clear();
+    if (groups <= top) {
+        for (int64_t t = 0; t <= pos; ++t) tokens.push_back(static_cast<int32_t>(t));
+        return;
+    }
+    std::vector<int32_t> order(static_cast<size_t>(groups));
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return scores[a] > scores[b]; });
+    order.resize(static_cast<size_t>(top));
+    std::sort(order.begin(), order.end());
+    for (int32_t g : order) {
+        for (int64_t t = 0; t < ratio; ++t) tokens.push_back(static_cast<int32_t>(g * ratio + t));
+    }
+    for (int64_t t = groups * ratio; t <= pos; ++t) tokens.push_back(static_cast<int32_t>(t));
+}
+
+float softmax_block_sum(float sum, const float *p) {
+    for (uint32_t group = 0; group < kKeyBlock / 32; ++group) {
+        const float *g = p + 32 * group;
+        float partial[4];
+        for (uint32_t j = 0; j < 4; ++j) {
+            float t = 0.0f;
+            for (uint32_t c = 2 * j; c < 32; c += 8) {
+                t = t + g[c];
+                t = t + g[c + 1];
+            }
+            partial[j] = t;
+        }
+        sum = sum + ((partial[0] + partial[1]) + (partial[2] + partial[3]));
+    }
+    return sum;
+}
+
+void qsa_attention(const ModelShape &s, const uint16_t *q, const uint16_t *gate, const uint16_t *keys, const uint16_t *values,
+                   const int32_t *tokens, size_t count, int64_t pos, uint16_t *o) {
+    const uint32_t hd = s.head_dim, per_kv = s.heads / s.kv_heads;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    const float log2e = 1.4426950408889634074f;
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    const int64_t last = pos / kKeyBlock;
+    std::vector<float> out(hd), block_out(hd);
+    for (uint32_t h = 0; h < s.heads; ++h) {
+        const uint32_t kv = h / per_kv;
+        const uint16_t *qh = q + h * hd;
+        float running_max = neg_inf, sum = 0.0f;
+        std::fill(out.begin(), out.end(), 0.0f);
+        int64_t done = -1;
+        size_t i0 = 0;
+        while (i0 < count) {
+            const int64_t block = tokens[i0] / kKeyBlock;
+            size_t i1 = i0;
+            while (i1 < count && tokens[i1] / kKeyBlock == block) ++i1;
+            float y[kKeyBlock], p[kKeyBlock];
+            std::fill(y, y + kKeyBlock, neg_inf);
+            float block_max = neg_inf;
+            for (size_t i = i0; i < i1; ++i) {
+                const uint16_t *key = keys + (static_cast<size_t>(tokens[i]) * s.kv_heads + kv) * hd;
+                float score = 0.0f;
+                for (uint32_t d = 0; d < hd; ++d) score = std::fmaf(val(qh[d]), val(key[d]), score);
+                const float logit = (score * scale + 0.0f) * log2e;
+                y[tokens[i] - block * kKeyBlock] = logit;
+                block_max = std::fmax(block_max, logit);
+            }
+            const float new_max = std::fmax(running_max, block_max);
+            float rescale = 1.0f;
+            if (running_max < new_max) {
+                rescale = exp2_ref(running_max - new_max);
+                sum = sum * rescale;
+            }
+            const float shift = new_max == neg_inf ? 0.0f : new_max;
+            running_max = new_max;
+            for (uint32_t c = 0; c < kKeyBlock; ++c) p[c] = exp2_ref(y[c] - shift);
+            sum = softmax_block_sum(sum, p);
+            std::fill(block_out.begin(), block_out.end(), 0.0f);
+            for (size_t i = i0; i < i1; ++i) {
+                const uint16_t *value = values + (static_cast<size_t>(tokens[i]) * s.kv_heads + kv) * hd;
+                const float prob = rnd(p[tokens[i] - block * kKeyBlock]);
+                for (uint32_t d = 0; d < hd; ++d) block_out[d] = std::fmaf(prob, val(value[d]), block_out[d]);
+            }
+            const bool first = block == 0, final = block == last;
+            const float a = 1.0f / (sum == 0.0f ? 1.0f : sum);
+            for (uint32_t d = 0; d < hd; ++d) {
+                if (!final) out[d] = first ? block_out[d] : std::fmaf(rescale, out[d], block_out[d]);
+                else if (first) out[d] = a * block_out[d];
+                else out[d] = std::fmaf(a, block_out[d], (a * rescale) * out[d]);
+            }
+            done = block;
+            i0 = i1;
+        }
+        if (done < last) {
+            // No selected token in the last block: it only applies the normalization.
+            const float a = 1.0f / (sum == 0.0f ? 1.0f : sum);
+            for (uint32_t d = 0; d < hd; ++d) out[d] = std::fmaf(a, 0.0f, (a * 1.0f) * out[d]);
+        }
+        for (uint32_t d = 0; d < hd; ++d) {
+            o[h * hd + d] = word(rnd(out[d]) * rnd(sigmoid_ref(val(gate[h * hd + d]))));
+        }
+    }
+}
+
+// ---- N-gram (PLE) update
+
+void ple_update(const ModelShape &s, uint16_t *x, const uint16_t *key, const uint16_t *val_in, const uint16_t *norm_key,
+                const uint16_t *norm_query, const uint16_t *norm_conv, const uint16_t *conv_w, uint16_t *ring, int64_t pos) {
+    const uint32_t dim = s.hidden, all = s.streams * dim;
+    const float inv_sqrt = 1.0f / static_cast<float>(std::sqrt(static_cast<double>(dim)));
+    std::vector<uint16_t> gated(all);
+    uint16_t *u = ring + static_cast<size_t>(pos % kPleRing) * all;
+    for (uint32_t st = 0; st < s.streams; ++st) {
+        const uint16_t *ks = key + st * dim, *xs = x + st * dim;
+        const float rk = inv_rms(column_sum(dim, [&](uint32_t c) { return val(ks[c]) * val(ks[c]); }), dim, s.eps);
+        const float rq = inv_rms(column_sum(dim, [&](uint32_t c) { return val(xs[c]) * val(xs[c]); }), dim, s.eps);
+        const float dot = column_sum(dim, [&](uint32_t c) {
+            const float kn = rnd((val(ks[c]) * rk) * (1.0f + val(norm_key[st * dim + c])));
+            const float qn = rnd((val(xs[c]) * rq) * (1.0f + val(norm_query[st * dim + c])));
+            return rnd(kn * qn);
+        });
+        const float g = rnd(rnd(dot) * inv_sqrt);
+        const float sign = g > 0.0f ? 1.0f : (g < 0.0f ? -1.0f : 0.0f);
+        const float gate = rnd(sigmoid_ref(rnd(std::sqrt(std::fmax(std::fabs(g), rnd(1e-6f)))) * sign));
+        uint16_t *vs = gated.data() + st * dim;
+        for (uint32_t c = 0; c < dim; ++c) vs[c] = word(gate * val(val_in[c]));
+        const float ru = inv_rms(column_sum(dim, [&](uint32_t c) { return val(vs[c]) * val(vs[c]); }), dim, s.eps);
+        for (uint32_t c = 0; c < dim; ++c) u[st * dim + c] = word((val(vs[c]) * ru) * (1.0f + val(norm_conv[st * dim + c])));
+    }
+    for (uint32_t c = 0; c < all; ++c) {
+        float a = 0.0f;
+        for (uint32_t tap = 0; tap < kConvTaps; ++tap) {
+            const int64_t p = pos - static_cast<int64_t>(kConvTaps - 1 - tap) * kPleDilation;
+            const float uv = p < 0 ? 0.0f : val(ring[static_cast<size_t>(p % kPleRing) * all + c]);
+            a = std::fmaf(uv, val(conv_w[c * kConvTaps + tap]), a);
+        }
+        const float act = rnd(silu_ref(rnd(a)));
+        x[c] = word(val(x[c]) + rnd(val(gated[c]) + act));
+    }
+}
+
+}  // namespace stbl::models::qwen4_moe::metal::reference

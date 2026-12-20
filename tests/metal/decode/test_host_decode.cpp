@@ -1,0 +1,698 @@
+// The whole-token host decode on a synthetic five-layer model held in memory: both layer types,
+// the n-gram layer, and a context past the indexer's budget. Every recorded stage is computed
+// again from the stages it depends on, with the test's own copy of the sequence state, so a
+// stage that reads the wrong weights, the wrong input or the wrong history is found where it
+// happens.
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "metal/compute/reference.h"
+#include "models/qwen4_moe/metal/reference/dense_ref.h"
+#include "models/qwen4_moe/metal/reference/host_decode.h"
+#include "models/qwen4_moe/metal/route_select.h"
+#include "safetensors.h"
+
+using namespace stbl::models::qwen4_moe::metal;
+using namespace stbl::models::qwen4_moe::metal::reference;
+using namespace stbl::metal::compute;
+
+using Words = std::vector<uint16_t>;
+
+static int failures = 0;
+
+#define CHECK(cond)                                                              \
+    do {                                                                         \
+        if (!(cond)) {                                                           \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);      \
+            ++failures;                                                          \
+        }                                                                        \
+    } while (0)
+
+static ModelShape synthetic() {
+    ModelShape s;
+    s.hidden = 256, s.vocab = 96, s.experts = 32, s.top_k = 4, s.inter = 64, s.shared_inter = 96;
+    s.streams = 4, s.lowrank = 32, s.key_heads = 2, s.value_heads = 4, s.linear_dim = 32;
+    s.heads = 4, s.kv_heads = 2, s.head_dim = 32, s.rotary_dim = 16;
+    s.index_heads = 2, s.index_dim = 32, s.index_budget = 8, s.index_ratio = 4;
+    s.ple_layer = 1, s.ngram_parts = 2, s.ngram_rows = 64, s.eos = 3, s.eps = 1e-6f, s.rope_theta = 1e7f;
+    s.qsa = {false, false, true, false, true};
+    return s;
+}
+
+// Random tensors by name, made on first use. A request for another size than the first is
+// refused, as a checkpoint would refuse it.
+class MemorySource : public WeightSource {
+public:
+    std::map<std::string, Words> tensors;
+    std::map<std::string, std::vector<int64_t>> ints;
+
+    MemorySource() {
+        ints["layer_multipliers"] = {0x5851f42d4c957f2dLL, -0x14057b7ef767814fLL, 0x2545f4914f6cdd1dLL};
+        for (int h = 0; h < 16; ++h) {
+            ints["ngram_heads_offsets"].push_back(h * 8);
+            ints["ngram_heads_vocab_sizes"].push_back(7);
+        }
+    }
+
+    const uint16_t *words(const std::string &name, size_t count, std::string &err) override {
+        auto it = tensors.find(name);
+        if (it == tensors.end()) {
+            const auto ends = [&](const char *tail) { return name.size() >= strlen(tail) && !name.compare(name.size() - strlen(tail), strlen(tail), tail); };
+            float scale = 0.08f;
+            if (ends("norm.weight") || ends("norm_key.weight") || ends("norm_query.weight") || ends("norm_conv.weight")) scale = 0.25f;
+            else if (ends("conv1d.weight") || ends("A_log")) scale = 0.5f;
+            else if (ends("dt_bias") || ends("embed_tokens.weight") || name.find("shard_") != std::string::npos) scale = 1.0f;
+            it = tensors.emplace(name, make_dense_bf16_vec(count, std::hash<std::string>{}(name), scale)).first;
+        }
+        if (it->second.size() != count) {
+            err = "wrong size for " + name;
+            return nullptr;
+        }
+        return it->second.data();
+    }
+    const int64_t *integers(const std::string &name, size_t count, std::string &err) override {
+        const auto it = ints.find(name.substr(name.rfind('.') + 1));
+        if (it == ints.end() || it->second.size() != count) {
+            err = "missing integers " + name;
+            return nullptr;
+        }
+        return it->second.data();
+    }
+    const Words &at(const std::string &name) const { return tensors.at(name); }
+};
+
+struct Recorder : StageSink {
+    struct Entry {
+        StageType type;
+        std::vector<uint8_t> bytes;
+    };
+    std::map<std::string, Entry> stages;
+
+    static std::string key(int64_t pos, int layer, const std::string &name) {
+        return std::to_string(pos) + "/" + std::to_string(layer) + "/" + name;
+    }
+    void stage(int64_t pos, int layer, const char *name, StageType type, const void *data, size_t count) override {
+        const size_t bytes = count * (type == StageType::kBf16 ? 2 : 4);
+        auto &e = stages[key(pos, layer, name)];
+        CHECK(e.bytes.empty());  // each stage once a position
+        e.type = type;
+        e.bytes.assign(static_cast<const uint8_t *>(data), static_cast<const uint8_t *>(data) + bytes);
+    }
+    bool has(int64_t pos, int layer, const std::string &name) const { return stages.count(key(pos, layer, name)) != 0; }
+    template <typename T>
+    std::vector<T> get(int64_t pos, int layer, const std::string &name, StageType type) const {
+        const auto it = stages.find(key(pos, layer, name));
+        if (it == stages.end() || it->second.type != type) {
+            fprintf(stderr, "missing stage %s\n", key(pos, layer, name).c_str());
+            ++failures;
+            return {};
+        }
+        std::vector<T> out(it->second.bytes.size() / sizeof(T));
+        memcpy(out.data(), it->second.bytes.data(), it->second.bytes.size());
+        return out;
+    }
+    Words w(int64_t pos, int layer, const std::string &name) const { return get<uint16_t>(pos, layer, name, StageType::kBf16); }
+    std::vector<float> f(int64_t pos, int layer, const std::string &name) const { return get<float>(pos, layer, name, StageType::kF32); }
+    std::vector<int32_t> i(int64_t pos, int layer, const std::string &name) const { return get<int32_t>(pos, layer, name, StageType::kI32); }
+};
+
+static Words gemv(const Words &w, size_t rows, size_t k, const Words &x, size_t row0 = 0) {
+    Words y(rows);
+    if (x.size() != k || w.size() < (row0 + rows) * k) {
+        fprintf(stderr, "gemv sizes: %zu rows of %zu from row %zu, matrix %zu, input %zu\n", rows, k, row0, w.size(), x.size());
+        ++failures;
+        return y;
+    }
+    gemv_bf16_ref(w.data() + row0 * k, int32_t(rows), int32_t(k), x.data(), nullptr, y.data());
+    return y;
+}
+
+static bool expect(const Words &got, const Words &want, int64_t pos, int layer, const char *name) {
+    if (got == want && !got.empty()) return true;
+    fprintf(stderr, "position %lld layer %d: stage %s differs from its recomputation\n", (long long)pos, layer, name);
+    ++failures;
+    return false;
+}
+
+// Python's remainder: the sign of the divisor.
+static int64_t floor_mod(int64_t a, int64_t b) {
+    const int64_t r = a % b;
+    return r != 0 && (r < 0) != (b < 0) ? r + b : r;
+}
+
+struct Model {
+    ModelShape s = synthetic();
+    MemorySource weights;
+    std::string root = "model.language_model.";
+    std::string layer(int il) const { return root + "layers." + std::to_string(il) + "."; }
+};
+
+// The test's own copy of what a sequence carries from one position to the next.
+struct Sequence {
+    std::vector<int64_t> tokens;
+    std::map<int, std::vector<float>> recurrent;
+    std::map<int, Words> keys, values, raw_keys, pooled;
+    Words ple_ring;
+};
+
+// One gated-residual site from its recorded norm.
+static void check_site(const Model &m, const Recorder &r, int64_t pos, int layer, const std::string &site, const std::string &prefix, bool inject) {
+    const ModelShape &s = m.s;
+    const size_t all = s.streams * s.hidden;
+    const Words n = r.w(pos, layer, site + "_norm");
+    const Words down = gemv(m.weights.at(prefix + "input_mix_weight_down.weight"), s.lowrank, all, n);
+    expect(r.w(pos, layer, site + "_down"), down, pos, layer, (site + "_down").c_str());
+    Words act(s.lowrank), x(s.hidden), inj(s.streams), injl;
+    lowrank_act(down.data(), act.size(), act.data());
+    expect(r.w(pos, layer, site + "_act"), act, pos, layer, (site + "_act").c_str());
+    const Words gate = gemv(m.weights.at(prefix + "input_mix_weight_up.weight"), all, s.lowrank, act);
+    expect(r.w(pos, layer, site + "_gate"), gate, pos, layer, (site + "_gate").c_str());
+    if (inject) {
+        injl = gemv(m.weights.at(prefix + "block_inject_weight.weight"), s.streams, all, n);
+        expect(r.w(pos, layer, site + "_inject"), injl, pos, layer, (site + "_inject").c_str());
+    }
+    hc_mix(s, n.data(), gate.data(), inject ? injl.data() : nullptr, x.data(), inject ? inj.data() : nullptr);
+    expect(r.w(pos, layer, site + "_x"), x, pos, layer, (site + "_x").c_str());
+    if (inject) expect(r.w(pos, layer, site + "_inj"), inj, pos, layer, (site + "_inj").c_str());
+    else CHECK(!r.has(pos, layer, site + "_inj") && !r.has(pos, layer, site + "_inject"));
+}
+
+static Words check_gdn(const Model &m, const Recorder &r, Sequence &seq, int64_t pos, int il, const Words &x) {
+    const ModelShape &s = m.s;
+    const std::string a = m.layer(il) + "linear_attn.";
+    const size_t d = s.hidden, channels = gdn_channels(s), v = size_t(s.value_heads) * s.linear_dim;
+    const Words qkv = gemv(m.weights.at(a + "in_proj_qkv.weight"), channels, d, x);
+    const Words z = gemv(m.weights.at(a + "in_proj_z.weight"), v, d, x);
+    const Words pa = gemv(m.weights.at(a + "in_proj_a.weight"), s.value_heads, d, x), pb = gemv(m.weights.at(a + "in_proj_b.weight"), s.value_heads, d, x);
+    expect(r.w(pos, il, "gdn_qkv"), qkv, pos, il, "gdn_qkv");
+    expect(r.w(pos, il, "gdn_z"), z, pos, il, "gdn_z");
+    expect(r.w(pos, il, "gdn_a"), pa, pos, il, "gdn_a");
+    expect(r.w(pos, il, "gdn_b"), pb, pos, il, "gdn_b");
+    // The history from the inputs recorded at the three positions before.
+    Words history(kConvHistory * channels, 0xffff), conv(channels);
+    for (int64_t p = std::max<int64_t>(0, pos - 3); p < pos; ++p) {
+        const Words before = r.w(p, il, "gdn_qkv");
+        memcpy(history.data() + (p % 3) * channels, before.data(), channels * 2);
+    }
+    gdn_conv(s, qkv.data(), m.weights.at(a + "conv1d.weight").data(), history.data(), pos, conv.data());
+    expect(r.w(pos, il, "gdn_conv"), conv, pos, il, "gdn_conv");
+    GdnInputs in;
+    gdn_prep(s, conv.data(), pa.data(), pb.data(), m.weights.at(a + "A_log").data(), m.weights.at(a + "dt_bias").data(), in);
+    CHECK(r.f(pos, il, "gdn_q") == in.q && r.f(pos, il, "gdn_k") == in.k && r.f(pos, il, "gdn_g") == in.g);
+    expect(r.w(pos, il, "gdn_beta"), in.beta, pos, il, "gdn_beta");
+    auto &state = seq.recurrent[il];
+    if (pos == 0) state.assign(size_t(s.value_heads) * s.linear_dim * s.linear_dim, 0.0f);
+    Words o(v), gated(v);
+    gdn_recurrence(s, in, state.data(), o.data());
+    expect(r.w(pos, il, "gdn_o"), o, pos, il, "gdn_o");
+    gdn_output(s, o.data(), z.data(), m.weights.at(a + "norm.weight").data(), gated.data());
+    expect(r.w(pos, il, "gdn_gated"), gated, pos, il, "gdn_gated");
+    return gemv(m.weights.at(a + "out_proj.weight"), d, v, gated);
+}
+
+static Words check_qsa(const Model &m, const Recorder &r, Sequence &seq, int64_t pos, int il, const Words &x) {
+    const ModelShape &s = m.s;
+    const std::string a = m.layer(il) + "self_attn.";
+    const size_t d = s.hidden, hd = s.head_dim, id = s.index_dim, qrow = size_t(s.heads) * hd, kvrow = size_t(s.kv_heads) * hd;
+    const Words qraw = gemv(m.weights.at(a + "q_proj.weight"), 2 * qrow, d, x), kraw = gemv(m.weights.at(a + "k_proj.weight"), kvrow, d, x);
+    const Words vraw = gemv(m.weights.at(a + "v_proj.weight"), kvrow, d, x);
+    const Words iqk = gemv(m.weights.at(a + "indexer.index_qk_proj.weight"), (s.index_heads + 1) * id, d, x);
+    expect(r.w(pos, il, "qsa_qraw"), qraw, pos, il, "qsa_qraw");
+    expect(r.w(pos, il, "qsa_kraw"), kraw, pos, il, "qsa_kraw");
+    expect(r.w(pos, il, "qsa_v"), vraw, pos, il, "qsa_v");
+    expect(r.w(pos, il, "qsa_iqk"), iqk, pos, il, "qsa_iqk");
+    Words q(qrow), gate(qrow), k(kvrow), iq(s.index_heads * id), raw(id);
+    qk_post(s, qraw.data(), kraw.data(), m.weights.at(a + "q_norm.weight").data(), m.weights.at(a + "k_norm.weight").data(), pos, q.data(), gate.data(), k.data());
+    expect(r.w(pos, il, "qsa_q"), q, pos, il, "qsa_q");
+    expect(r.w(pos, il, "qsa_k"), k, pos, il, "qsa_k");
+    idx_post(s, iqk.data(), m.weights.at(a + "indexer.q_layernorm.weight").data(), pos, iq.data(), raw.data());
+    expect(r.w(pos, il, "qsa_iq"), iq, pos, il, "qsa_iq");
+    auto &keys = seq.keys[il], &values = seq.values[il], &raws = seq.raw_keys[il], &pooled = seq.pooled[il];
+    keys.insert(keys.end(), k.begin(), k.end());
+    values.insert(values.end(), vraw.begin(), vraw.end());
+    raws.insert(raws.end(), raw.begin(), raw.end());
+    const int64_t groups = (pos + 1) / 4;
+    if ((pos + 1) % 4 == 0) {
+        Words one(id);
+        idx_pool(s, raws.data() + (pos - 3) * id, m.weights.at(a + "indexer.k_layernorm.weight").data(), groups - 1, one.data());
+        expect(r.w(pos, il, "qsa_pooled"), one, pos, il, "qsa_pooled");
+        pooled.insert(pooled.end(), one.begin(), one.end());
+    } else {
+        CHECK(!r.has(pos, il, "qsa_pooled"));
+    }
+    std::vector<float> scores;
+    if (groups > 2) {  // the budget of 8 keeps two groups
+        scores.resize(groups);
+        idx_scores(s, iq.data(), pooled.data(), groups, scores.data());
+        CHECK(r.f(pos, il, "qsa_scores") == scores);
+    } else {
+        CHECK(!r.has(pos, il, "qsa_scores"));
+    }
+    std::vector<int32_t> tokens;
+    idx_select(s, scores.data(), pos, tokens);
+    CHECK(r.i(pos, il, "qsa_tokens") == tokens);
+    CHECK(tokens.size() == size_t(groups > 2 ? 8 + (pos + 1) % 4 : pos + 1));
+    Words o(qrow);
+    qsa_attention(s, q.data(), gate.data(), keys.data(), values.data(), tokens.data(), tokens.size(), pos, o.data());
+    expect(r.w(pos, il, "qsa_o"), o, pos, il, "qsa_o");
+    return gemv(m.weights.at(a + "o_proj.weight"), d, qrow, o);
+}
+
+static Words check_moe(const Model &m, const Recorder &r, int64_t pos, int il, const Words &x) {
+    const ModelShape &s = m.s;
+    const std::string mlp = m.layer(il) + "mlp.";
+    const size_t d = s.hidden, inter = s.inter, sh = s.shared_inter;
+    const Words logits = gemv(m.weights.at(mlp + "gate.weight"), s.experts, d, x);
+    expect(r.w(pos, il, "router_logits"), logits, pos, il, "router_logits");
+    // The routes by the definition: softmax, the top_k largest, weights normalized to their sum.
+    std::vector<double> p(s.experts);
+    double top = -1e300, total = 0;
+    for (uint32_t e = 0; e < s.experts; ++e) top = std::max(top, double(bf16_to_f32(logits[e])));
+    for (uint32_t e = 0; e < s.experts; ++e) p[e] = std::exp(bf16_to_f32(logits[e]) - top), total += p[e];
+    const auto ids = r.i(pos, il, "routes");
+    const auto weights = r.f(pos, il, "route_weights");
+    CHECK(ids.size() == s.top_k && weights.size() == s.top_k);
+    double kept = 0, weight_sum = 0;
+    for (uint32_t t = 0; t < s.top_k; ++t) kept += p[ids[t]];
+    for (uint32_t t = 0; t < s.top_k; ++t) {
+        for (uint32_t e = 0; e < s.experts; ++e) {
+            bool chosen = false;
+            for (uint32_t u = 0; u < s.top_k; ++u) chosen = chosen || ids[u] == int32_t(e);
+            CHECK(chosen || p[e] <= p[ids[t]]);
+        }
+        CHECK(t == 0 || p[ids[t]] <= p[ids[t - 1]]);
+        CHECK(std::fabs(weights[t] - p[ids[t]] / kept) < 1e-5);
+        weight_sum += weights[t];
+    }
+    CHECK(std::fabs(weight_sum - 1) < 1e-5);
+
+    Words gate_up = gemv(m.weights.at(mlp + "shared_expert.gate_proj.weight"), sh, d, x);
+    const Words up = gemv(m.weights.at(mlp + "shared_expert.up_proj.weight"), sh, d, x);
+    gate_up.insert(gate_up.end(), up.begin(), up.end());
+    expect(r.w(pos, il, "shared_gate_up"), gate_up, pos, il, "shared_gate_up");
+    Words mid(sh), routed(d), out(d), all_out;
+    swiglu_bf16_ref(gate_up.data(), int32_t(sh), mid.data(), nullptr, nullptr);
+    expect(r.w(pos, il, "shared_mid"), mid, pos, il, "shared_mid");
+    const Words down = gemv(m.weights.at(mlp + "shared_expert.down_proj.weight"), d, sh, mid);
+    expect(r.w(pos, il, "shared_down"), down, pos, il, "shared_down");
+    const Words gate = gemv(m.weights.at(mlp + "shared_expert_gate.weight"), 1, d, x);
+    expect(r.w(pos, il, "shared_gate"), gate, pos, il, "shared_gate");
+    for (uint32_t t = 0; t < s.top_k; ++t) {
+        const Words gu = gemv(m.weights.at(mlp + "experts.gate_up_proj"), 2 * inter, d, x, size_t(ids[t]) * 2 * inter);
+        Words em(inter);
+        swiglu_bf16_ref(gu.data(), int32_t(inter), em.data(), nullptr, nullptr);
+        const Words eo = gemv(m.weights.at(mlp + "experts.down_proj"), d, inter, em, size_t(ids[t]) * d);
+        all_out.insert(all_out.end(), eo.begin(), eo.end());
+    }
+    expect(r.w(pos, il, "expert_out"), all_out, pos, il, "expert_out");
+    weighted_sum_bf16_ref(all_out.data(), 0, s.top_k, int32_t(d), weights.data(), routed.data(), nullptr, nullptr, 0);
+    expect(r.w(pos, il, "routed"), routed, pos, il, "routed");
+    moe_combine_ref(gate[0], down.data(), routed.data(), int32_t(d), out.data(), nullptr, nullptr);
+    expect(r.w(pos, il, "moe_out"), out, pos, il, "moe_out");
+    return out;
+}
+
+static Words check_ple(const Model &m, const Recorder &r, Sequence &seq, int64_t pos, int il, const Words &h) {
+    const ModelShape &s = m.s;
+    const std::string p = m.layer(il) + "ple.", e = p + "ple_embedding.";
+    const size_t d = s.hidden, all = s.streams * d, row = d / 16;
+    // The hash written out: the token, the one before and the one before that, each replaced by
+    // the end-of-sequence token when it lies before the sequence or behind such a token.
+    const int64_t eos = s.eos, t0 = seq.tokens[pos];
+    const bool cut1 = pos < 1 || seq.tokens[pos - 1] == eos, cut2 = cut1 || pos < 2 || seq.tokens[pos - 2] == eos;
+    const int64_t t1 = cut1 ? eos : seq.tokens[pos - 1], t2 = cut2 ? eos : seq.tokens[pos - 2];
+    const auto &mult = m.weights.ints.at("layer_multipliers");
+    const uint64_t mix2 = uint64_t(t0) * uint64_t(mult[0]) ^ uint64_t(t1) * uint64_t(mult[1]), mix3 = mix2 ^ uint64_t(t2) * uint64_t(mult[2]);
+    std::vector<int32_t> rows;
+    Words emb;
+    for (int head = 0; head < 16; ++head) {
+        const int64_t global = floor_mod(int64_t(head < 8 ? mix2 : mix3), 7) + head * 8;
+        rows.push_back(int32_t(global));
+        const Words &shard = m.weights.at(e + "ngram_embedding.shard_" + std::to_string(global / s.ngram_rows) + ".weight");
+        emb.insert(emb.end(), shard.begin() + (global % s.ngram_rows) * row, shard.begin() + (global % s.ngram_rows + 1) * row);
+    }
+    CHECK(r.i(pos, il, "ple_rows") == rows);
+    expect(r.w(pos, il, "ple_e"), emb, pos, il, "ple_e");
+    const Words key = gemv(m.weights.at(p + "key_proj.weight"), all, d, emb), value = gemv(m.weights.at(p + "value_proj.weight"), d, d, emb);
+    expect(r.w(pos, il, "ple_key"), key, pos, il, "ple_key");
+    expect(r.w(pos, il, "ple_value"), value, pos, il, "ple_value");
+    if (pos == 0) seq.ple_ring.assign(size_t(kPleRing) * all, 0);
+    Words out = h;
+    ple_update(s, out.data(), key.data(), value.data(), m.weights.at(p + "norm_key.weight").data(), m.weights.at(p + "norm_query.weight").data(),
+               m.weights.at(p + "norm_conv.weight").data(), m.weights.at(p + "conv1d.weight").data(), seq.ple_ring.data(), pos);
+    expect(r.w(pos, il, "ple_stream"), out, pos, il, "ple_stream");
+    return out;
+}
+
+static void check_position(const Model &m, const Recorder &r, Sequence &seq, int64_t pos, const StepResult &result) {
+    const ModelShape &s = m.s;
+    const size_t d = s.hidden, all = s.streams * d;
+    const int layers = int(s.qsa.size());
+    Words h;
+    const Words &table = m.weights.at(m.root + "embed_tokens.weight");
+    for (int st = 0; st < 4; ++st) h.insert(h.end(), table.begin() + seq.tokens[pos] * d, table.begin() + (seq.tokens[pos] + 1) * d);
+    expect(r.w(pos, -1, "embed"), h, pos, -1, "embed");
+    Words n(all), res(all);
+    for (int il = 0; il < layers; ++il) {
+        const bool ple = uint32_t(il) == s.ple_layer;
+        const std::string base = m.layer(il);
+        if (ple) h = check_ple(m, r, seq, pos, il, h);
+        else CHECK(!r.has(pos, il, "ple_stream"));
+        // Layer 0 and the n-gram layer norm their input in the columns order. The others take the
+        // norm the layer before computed in the packs order.
+        hc_norm(s, h.data(), m.weights.at(base + "attn_hyper_connection.hc_norm.weight").data(), il == 0 || ple ? NormOrder::kColumns : NormOrder::kPacks, n.data());
+        expect(r.w(pos, il, "attn_norm"), n, pos, il, "attn_norm");
+        check_site(m, r, pos, il, "attn", base + "attn_hyper_connection.", true);
+        const Words x = r.w(pos, il, "attn_x");
+        const Words att = s.qsa[il] ? check_qsa(m, r, seq, pos, il, x) : check_gdn(m, r, seq, pos, il, x);
+        expect(r.w(pos, il, "attn_out"), att, pos, il, "attn_out");
+        hc_combine(s, h.data(), att.data(), r.w(pos, il, "attn_inj").data(), res.data());
+        expect(r.w(pos, il, "attn_stream"), res, pos, il, "attn_stream");
+        hc_norm(s, res.data(), m.weights.at(base + "mlp_hyper_connection.hc_norm.weight").data(), NormOrder::kPacks, n.data());
+        expect(r.w(pos, il, "mlp_norm"), n, pos, il, "mlp_norm");
+        check_site(m, r, pos, il, "mlp", base + "mlp_hyper_connection.", true);
+        const Words sub = check_moe(m, r, pos, il, r.w(pos, il, "mlp_x"));
+        h.assign(all, 0);
+        hc_combine(s, res.data(), sub.data(), r.w(pos, il, "mlp_inj").data(), h.data());
+        expect(r.w(pos, il, "stream"), h, pos, il, "stream");
+    }
+    hc_norm(s, h.data(), m.weights.at(m.root + "hyper_connection_mixer.hc_norm.weight").data(), NormOrder::kPacks, n.data());
+    expect(r.w(pos, layers, "final_norm"), n, pos, layers, "final_norm");
+    check_site(m, r, pos, layers, "final", m.root + "hyper_connection_mixer.", false);
+    const Words logits = gemv(m.weights.at("lm_head.weight"), s.vocab, d, r.w(pos, layers, "final_x"));
+    expect(r.w(pos, layers, "logits"), logits, pos, layers, "logits");
+    CHECK(result.logits == logits);
+    int32_t best = 0;
+    for (uint32_t v = 1; v < s.vocab; ++v) {
+        if (bf16_to_f32(logits[v]) > bf16_to_f32(logits[best])) best = int32_t(v);
+    }
+    CHECK(result.next == best);
+}
+
+static void test_gemv() {
+    // Above the size that starts threads, with a column count that is not a multiple of 32.
+    for (auto [rows, k] : std::initializer_list<std::pair<size_t, size_t>>{{4099, 520}, {7, 100}, {1, 2048}}) {
+        const Words w = make_dense_bf16_vec(rows * k, 3 + rows, 1.0f), x = make_dense_bf16_vec(k, 4 + k, 2.0f);
+        const Words want = gemv(w, rows, k, x);
+        for (unsigned threads : {1u, 3u, 16u}) {
+            Words got(rows);
+            gemv_rounded(w.data(), rows, k, x.data(), got.data(), threads);
+            CHECK(got == want);
+        }
+    }
+    const uint16_t logits[5] = {0x3f80, 0x4000, 0xc000, 0x4000, 0x3f00};
+    CHECK(greedy_token(logits, 5) == 1);  // the first of two equal maxima
+    const uint16_t bad[3] = {0x3f80, 0x7f80, 0x4000};
+    CHECK(greedy_token(bad, 3) == -1);
+}
+
+// The synthetic model as a checkpoint directory: one shard whose data starts at an odd offset,
+// so no tensor is aligned in the mapping, and a config.json with the sizes of the shape.
+static void write_checkpoint(const Model &m, const std::string &dir) {
+    const ModelShape &s = m.s;
+    std::ostringstream header, index, config;
+    std::string data;
+    index << "{\"weight_map\": {";
+    header << "{";
+    bool first = true;
+    const auto add = [&](const std::string &name, const char *dtype, const std::string &shape, const void *bytes, size_t size) {
+        header << (first ? "" : ",") << "\"" << name << "\":{\"dtype\":\"" << dtype << "\",\"shape\":[" << shape << "],\"data_offsets\":["
+               << data.size() << "," << data.size() + size << "]}";
+        index << (first ? "" : ",") << "\"" << name << "\": \"model.safetensors\"";
+        data.append(static_cast<const char *>(bytes), size);
+        first = false;
+    };
+    for (const auto &[name, words] : m.weights.tensors) {
+        const bool shard = name.find("shard_") != std::string::npos;
+        const std::string shape = shard ? std::to_string(s.ngram_rows) + "," + std::to_string(s.hidden / 16) : std::to_string(words.size());
+        add(name, "BF16", shape, words.data(), words.size() * 2);
+    }
+    const std::string hash = m.layer(int(s.ple_layer)) + "ple.ple_embedding.";
+    for (const auto &[name, values] : m.weights.ints) add(hash + name, "I64", std::to_string(values.size()), values.data(), values.size() * 8);
+    header << "}";
+    std::string h = header.str();
+    if ((8 + h.size()) % 2 == 0) h += ' ';
+    const uint64_t hlen = h.size();
+    std::ofstream shard(dir + "/model.safetensors", std::ios::binary);
+    shard.write(reinterpret_cast<const char *>(&hlen), 8);
+    shard << h << data;
+    index << "}}";
+    std::ofstream(dir + "/model.safetensors.index.json") << index.str();
+    config << "{\"model_type\": \"qwen4_moe\", \"architectures\": [\"Qwen4MoeForConditionalGeneration\"], \"text_config\": {"
+           << "\"hidden_size\": " << s.hidden << ", \"vocab_size\": " << s.vocab << ", \"num_hidden_layers\": " << s.qsa.size()
+           << ", \"num_experts\": " << s.experts << ", \"num_experts_per_tok\": " << s.top_k << ", \"moe_intermediate_size\": " << s.inter
+           << ", \"shared_expert_intermediate_size\": " << s.shared_inter << ", \"hc_count\": 4, \"hc_lowrank\": " << s.lowrank
+           << ", \"linear_num_key_heads\": " << s.key_heads << ", \"linear_num_value_heads\": " << s.value_heads
+           << ", \"linear_key_head_dim\": " << s.linear_dim << ", \"linear_value_head_dim\": " << s.linear_dim
+           << ", \"linear_conv_kernel_dim\": 4, \"num_attention_heads\": " << s.heads << ", \"num_key_value_heads\": " << s.kv_heads
+           << ", \"head_dim\": " << s.head_dim << ", \"indexer_n_heads\": " << s.index_heads << ", \"indexer_head_dim\": " << s.index_dim
+           << ", \"indexer_budget\": " << s.index_budget << ", \"indexer_compress_ratio\": 4, \"indexer_kv_heads\": 1"
+           << ", \"output_gate_type\": \"sigmoid\", \"ple_conv_kernel_size\": 4, \"ple_embed_dim\": " << s.hidden
+           << ", \"ngram_size\": 3, \"heads_per_ngram\": 8, \"split_ngram_parts\": " << s.ngram_parts << ", \"eos_token_id\": " << s.eos
+           << ", \"rms_norm_eps\": 0.000001, \"ple_layer_ids\": [" << s.ple_layer + 1 << "], \"layer_types\": [";
+    for (size_t i = 0; i < s.qsa.size(); ++i) config << (i ? ", " : "") << (s.qsa[i] ? "\"full_attention\"" : "\"linear_attention\"");
+    config << "], \"rope_parameters\": {\"partial_rotary_factor\": " << double(s.rotary_dim) / s.head_dim << ", \"rope_theta\": 10000000}}}";
+    std::ofstream(dir + "/config.json") << config.str();
+}
+
+// The stages of a file written by StageFile, by position, layer and name.
+static std::map<std::string, Recorder::Entry> read_stage_file(const std::string &path) {
+    std::ifstream in(path, std::ios::binary);
+    const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::map<std::string, Recorder::Entry> out;
+    CHECK(bytes.size() >= 8 && bytes.compare(0, 8, "STBLSTG1") == 0);
+    size_t at = 8;
+    while (at + 28 <= bytes.size()) {
+        int64_t pos;
+        int32_t layer;
+        uint32_t type, name_len;
+        uint64_t count;
+        memcpy(&pos, bytes.data() + at, 8), memcpy(&layer, bytes.data() + at + 8, 4), memcpy(&type, bytes.data() + at + 12, 4);
+        memcpy(&count, bytes.data() + at + 16, 8), memcpy(&name_len, bytes.data() + at + 24, 4);
+        at += 28;
+        const std::string name = bytes.substr(at, name_len);
+        at += name_len + (8 - (4 + name_len) % 8) % 8;
+        const size_t size = count * (type == 0 ? 2 : 4);
+        if (type > 2 || at + size > bytes.size()) break;
+        auto &e = out[Recorder::key(pos, layer, name)];
+        e.type = StageType(type);
+        e.bytes.assign(bytes.begin() + at, bytes.begin() + at + size);
+        at += size + (8 - size % 8) % 8;
+    }
+    CHECK(at == bytes.size());
+    return out;
+}
+
+// The same sequence read back from a checkpoint directory, through the stage file and through
+// the command-line tool, and one layer at a time with its input replaced.
+static void test_checkpoint(const Model &m, const Recorder &recorder, const Sequence &seq, const std::vector<Words> &all_logits, const char *tool) {
+    const ModelShape &s = m.s;
+    char pattern[] = "/tmp/stbl_host_decode.XXXXXX";
+    const char *made = mkdtemp(pattern);
+    CHECK(made != nullptr);
+    if (!made) return;
+    const std::string dir = made;
+    write_checkpoint(m, dir);
+    CkptMeta meta;
+    std::string err;
+    ComputeError shape_err;
+    ModelShape parsed;
+    CHECK(meta.open(dir, err));
+    CHECK(!model_shape(meta, parsed, shape_err) && shape_err.message == "unsupported Qwen4 BF16 decode shape");
+    CHECK(config_shape(meta, parsed, shape_err));
+    parsed.ngram_rows = s.ngram_rows;
+    CHECK(parsed.hidden == s.hidden && parsed.vocab == s.vocab && parsed.experts == s.experts && parsed.top_k == s.top_k && parsed.inter == s.inter &&
+          parsed.shared_inter == s.shared_inter && parsed.streams == s.streams && parsed.lowrank == s.lowrank && parsed.key_heads == s.key_heads &&
+          parsed.value_heads == s.value_heads && parsed.linear_dim == s.linear_dim && parsed.heads == s.heads && parsed.kv_heads == s.kv_heads &&
+          parsed.head_dim == s.head_dim && parsed.rotary_dim == s.rotary_dim && parsed.index_heads == s.index_heads && parsed.index_dim == s.index_dim &&
+          parsed.index_budget == s.index_budget && parsed.index_ratio == s.index_ratio && parsed.ple_layer == s.ple_layer &&
+          parsed.ngram_parts == s.ngram_parts && parsed.eos == s.eos && parsed.eps == s.eps && parsed.rope_theta == s.rope_theta && parsed.qsa == s.qsa);
+
+    auto source = open_checkpoint(dir, err);
+    CHECK(source != nullptr);
+    if (!source) return;
+    CHECK(!source->words("lm_head.weight", 5, err) && !source->words("absent", 5, err) && !source->integers("lm_head.weight", 3072, err));
+    HostDecoder decoder;
+    CHECK(decoder.open(parsed, *source, 2, err));
+    const int64_t count = 14;
+    const std::vector<std::string> kept = {"stream", "routes", "route_weights", "logits"};
+    {
+        StageFile file;
+        CHECK(file.open(dir + "/stages.bin", kept, err));
+        CHECK(!StageFile().open(dir + "/stages.bin", kept, err));  // an existing file is kept
+        StepResult result;
+        for (int64_t pos = 0; pos < count; ++pos) {
+            CHECK(decoder.step(seq.tokens[pos], result, &file, err) && result.logits == all_logits[pos]);
+        }
+        CHECK(file.close());
+    }
+    const auto check_file = [&](const std::string &path) {
+        const auto stages = read_stage_file(path);
+        size_t expected = 0;
+        for (const auto &[key, entry] : recorder.stages) {
+            const std::string name = key.substr(key.rfind('/') + 1);
+            if (std::stoll(key) >= count || std::find(kept.begin(), kept.end(), name) == kept.end()) continue;
+            ++expected;
+            const auto it = stages.find(key);
+            CHECK(it != stages.end() && it->second.type == entry.type && it->second.bytes == entry.bytes);
+        }
+        CHECK(stages.size() == expected && expected == size_t(count) * (3 * s.qsa.size() + 1));
+    };
+    check_file(dir + "/stages.bin");
+
+    // Forcing: with every layer's input replaced by the stream this decode recorded, each layer
+    // gives the output it gave. With the streams of another position instead, a layer follows
+    // its replaced input and not the one the decode computed.
+    const size_t all = s.streams * s.hidden, layers = s.qsa.size();
+    struct Replay : StepForcing {
+        const Recorder *recorder;
+        int64_t shift = 0;
+        std::vector<Words> held;
+        std::vector<int> asked;
+        const uint16_t *layer_input(int64_t pos, int layer) override {
+            asked.push_back(layer);
+            if (layer == 0) return nullptr;
+            held.push_back(recorder->w(pos + shift, layer - 1, "stream"));
+            return held.back().data();
+        }
+    } replay;
+    replay.recorder = &recorder;
+    decoder.restart();
+    Recorder forced;
+    StepResult result;
+    for (int64_t pos = 0; pos < 6; ++pos) {
+        replay.asked.clear();
+        CHECK(decoder.step(seq.tokens[pos], result, &forced, err, &replay) && result.logits == all_logits[pos]);
+        CHECK(replay.asked.size() == layers + 1 && replay.asked.back() == int(layers));
+        for (size_t il = 0; il < layers; ++il) CHECK(forced.w(pos, int(il), "stream") == recorder.w(pos, int(il), "stream"));
+    }
+    decoder.restart();
+    replay.shift = 20;
+    Recorder shifted;
+    for (int64_t pos = 0; pos < 3; ++pos) {
+        CHECK(decoder.step(seq.tokens[pos], result, &shifted, err, &replay));
+        for (size_t il = 1; il < layers; ++il) {
+            // The layer started from the other position's stream: its norm is that stream's.
+            Words n(all);
+            const bool ple = il == s.ple_layer;
+            const Words input = ple ? shifted.w(pos, int(il), "ple_stream") : recorder.w(pos + 20, int(il) - 1, "stream");
+            hc_norm(s, input.data(), m.weights.at(m.layer(int(il)) + "attn_hyper_connection.hc_norm.weight").data(),
+                    ple ? NormOrder::kColumns : NormOrder::kPacks, n.data());
+            CHECK(shifted.w(pos, int(il), "attn_norm") == n && shifted.w(pos, int(il), "stream") != recorder.w(pos, int(il), "stream"));
+        }
+        Words n(all);
+        hc_norm(s, recorder.w(pos + 20, int(layers) - 1, "stream").data(), m.weights.at(m.root + "hyper_connection_mixer.hc_norm.weight").data(), NormOrder::kPacks, n.data());
+        CHECK(shifted.w(pos, int(layers), "final_norm") == n);
+    }
+
+    if (tool) {
+        {
+            std::ofstream ids(dir + "/ids.txt");
+            for (int64_t pos = 0; pos < count; ++pos) ids << seq.tokens[pos] << '\n';
+            std::ofstream force(dir + "/force.bin", std::ios::binary);
+            for (int64_t pos = 2; pos < count; ++pos) {
+                for (size_t il = 0; il < layers; ++il) {
+                    const Words w = recorder.w(pos, int(il), "stream");
+                    force.write(reinterpret_cast<const char *>(w.data()), std::streamsize(w.size() * 2));
+                }
+            }
+        }
+        const std::string base = std::string(tool) + " --ckpt " + dir + " --ids " + dir + "/ids.txt --any-shape --stages stream,routes,route_weights,logits";
+        CHECK(system((base + " --threads 2 --out " + dir + "/tool.bin > " + dir + "/tool.log").c_str()) == 0);
+        check_file(dir + "/tool.bin");
+        CHECK(system((base + " --force " + dir + "/force.bin --force-from 2 --out " + dir + "/forced.bin > " + dir + "/forced.log").c_str()) == 0);
+        check_file(dir + "/forced.bin");
+        // Refused: the production shape, an existing output, streams that are not whole positions.
+        CHECK(system((std::string(tool) + " --ckpt " + dir + " --ids " + dir + "/ids.txt --out " + dir + "/pin.bin 2> " + dir + "/pin.log").c_str()) != 0);
+        CHECK(system((base + " --out " + dir + "/tool.bin 2> " + dir + "/again.log").c_str()) != 0);
+        CHECK(system((base + " --force " + dir + "/ids.txt --out " + dir + "/short.bin 2> " + dir + "/short.log").c_str()) != 0);
+    }
+    std::filesystem::remove_all(dir);
+}
+
+int main(int argc, char **argv) {
+    test_gemv();
+    Model m;
+    HostDecoder decoder;
+    std::string err;
+    StepResult result;
+    CHECK(!decoder.step(1, result, nullptr, err) && err == "the decoder is not open");
+    if (!decoder.open(m.s, m.weights, 3, err)) {
+        fprintf(stderr, "open: %s\n", err.c_str());
+        return 1;
+    }
+    // The token fed next is the greedy choice, with an end-of-sequence token every eleventh
+    // position and twice in a row once, so the n-gram context is cut in every way.
+    const int64_t count = 40;
+    Recorder recorder;
+    Sequence seq;
+    std::vector<Words> all_logits;
+    int64_t token = 17;
+    for (int64_t pos = 0; pos < count; ++pos) {
+        if (pos % 11 == 5 || pos == 17) token = m.s.eos;
+        seq.tokens.push_back(token);
+        CHECK(decoder.position() == pos);
+        if (!decoder.step(token, result, &recorder, err)) {
+            fprintf(stderr, "step %lld: %s\n", (long long)pos, err.c_str());
+            return 1;
+        }
+        check_position(m, recorder, seq, pos, result);
+        all_logits.push_back(result.logits);
+        token = result.next;
+    }
+    CHECK(decoder.position() == count);
+    // The sequence state matters: the same token at two positions gives different logits.
+    CHECK(seq.tokens[5] == seq.tokens[16] && all_logits[5] != all_logits[16]);
+    // The indexer dropped groups: the last position attends to fewer tokens than it can see.
+    CHECK(recorder.i(count - 1, 2, "qsa_tokens").size() == 8 && recorder.i(count - 2, 4, "qsa_tokens").size() == 11);
+
+    // A restart and another thread count give the same logits; no sink is needed.
+    HostDecoder second;
+    CHECK(second.open(m.s, m.weights, 1, err));
+    for (int round = 0; round < 2; ++round) {
+        for (int64_t pos = 0; pos < count; ++pos) {
+            CHECK(second.step(seq.tokens[pos], result, nullptr, err) && result.logits == all_logits[pos]);
+        }
+        second.restart();
+        CHECK(second.position() == 0);
+    }
+
+    test_checkpoint(m, recorder, seq, all_logits, argc > 1 ? argv[1] : nullptr);
+    if (const char *keep = getenv("STBL_HOST_DECODE_KEEP")) {
+        // For the comparison script's own test: the model and its tokens in an existing directory.
+        write_checkpoint(m, keep);
+        std::ofstream ids(std::string(keep) + "/ids.txt");
+        for (int64_t t : seq.tokens) ids << t << '\n';
+    }
+
+    // Refusals: a token outside the vocabulary ends the sequence, a missing tensor and a shape
+    // the sum orders do not cover stop the open.
+    CHECK(!second.step(m.s.vocab, result, nullptr, err) && err.find("outside the vocabulary") != std::string::npos);
+    CHECK(!second.step(-1, result, nullptr, err));
+    ModelShape wrong = m.s;
+    wrong.lowrank = 48;
+    HostDecoder third;
+    CHECK(!third.open(wrong, m.weights, 1, err) && err.find("wrong size") != std::string::npos);
+    wrong = m.s, wrong.hidden = 300;
+    CHECK(!third.open(wrong, m.weights, 1, err) && err.find("hidden") != std::string::npos);
+    wrong = m.s, wrong.experts = 40;
+    CHECK(!third.open(wrong, m.weights, 1, err));
+    m.weights.ints["ngram_heads_offsets"][15] = 122;  // 122 + 7 rows pass the table's 128
+    CHECK(!third.open(m.s, m.weights, 1, err) && err.find("exceeds the table") != std::string::npos);
+
+    if (failures) {
+        fprintf(stderr, "%d checks failed\n", failures);
+        return 1;
+    }
+    printf("PASS host decode: %lld positions of a %zu-layer synthetic model, every stage recomputed\n", (long long)count, m.s.qsa.size());
+    return 0;
+}

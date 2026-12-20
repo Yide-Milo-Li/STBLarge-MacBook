@@ -8,10 +8,14 @@ STAGE := $(COMMON) ../compute/reference.cpp $(addprefix $(MODEL)/,resident_stage
 DECODE := $(COMMON) ../compute/reference.cpp $(addprefix $(MODEL)/,resident_stage.cpp decode_weights.cpp \
     moe_sublayer.cpp moe_sublayer_plan.cpp routed_experts.cpp routed_plan.cpp route_select.cpp expert_stream.cpp) \
     $(addprefix ../cache/,expert_cache.cpp slot_table.cpp eviction.cpp posix_files.cpp fault_source.cpp)
-HEADERS := $(wildcard $(MODEL)/*.h ../compute/*.h ../weights/*.h ../cache/*.h ../../core/*.h ../../*.h)
+REFERENCE := $(addprefix $(MODEL)/reference/,dense_ref.cpp host_decode.cpp) ../compute/reference.cpp \
+    $(MODEL)/route_select.cpp $(MODEL)/model_shape.cpp ../../safetensors.cpp
+HEADERS := $(wildcard $(MODEL)/*.h $(MODEL)/reference/*.h ../compute/*.h ../weights/*.h ../cache/*.h ../../core/*.h ../../*.h \
+    ../../models/qwen4_exp/ngram_hash.h ../../models/qwen4_exp/kq_qsa_*.cuh)
 KERNELS := ../compute/kernels.metal $(TEST)/probe.metal
 
-.PHONY: test-host test-metal test-guards test-sanitize test-stage test-stage-sanitize converters
+.PHONY: test-host test-metal test-guards test-sanitize test-stage test-stage-sanitize converters test-reference \
+    test-reference-sanitize
 $(BUILD):
 	mkdir -p "$@"
 
@@ -39,6 +43,24 @@ test-sanitize: | $(BUILD)
 	$(CXX) $(FLAGS) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
 	    $(TEST)/test_shape.cpp $(COMMON) -o $(BUILD)/san_shape
 	$(BUILD)/san_shape $(TEST)/fixture > $(BUILD)/san_inventory.txt
+
+$(BUILD)/test_dense_ref $(BUILD)/test_host_decode: $(BUILD)/%: $(TEST)/%.cpp $(REFERENCE) $(HEADERS) Makefile | $(BUILD)
+	$(CXX) $(FLAGS) $< $(REFERENCE) -o "$@"
+
+$(BUILD)/san_dense_ref $(BUILD)/san_host_decode: $(BUILD)/san_%: $(TEST)/test_%.cpp $(REFERENCE) $(HEADERS) Makefile | $(BUILD)
+	$(CXX) $(FLAGS) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all $< $(REFERENCE) -o "$@"
+
+$(BUILD)/host_decode: $(TEST)/host_decode.cpp $(REFERENCE) $(HEADERS) Makefile | $(BUILD)
+	$(CXX) $(FLAGS) $< $(REFERENCE) -o "$@"
+
+# The ordered host reference of the dense operations and the whole-token host decode.
+test-reference: $(BUILD)/test_dense_ref $(BUILD)/test_host_decode $(BUILD)/host_decode
+	$(BUILD)/test_dense_ref
+	$(BUILD)/test_host_decode $(BUILD)/host_decode
+
+test-reference-sanitize: $(BUILD)/san_dense_ref $(BUILD)/san_host_decode $(BUILD)/host_decode
+	$(BUILD)/san_dense_ref
+	$(BUILD)/san_host_decode $(BUILD)/host_decode
 
 $(BUILD)/test_metal: $(TEST)/test_metal.cpp $(DECODE) ../compute/dispatcher.mm $(HEADERS) Makefile | $(BUILD)
 	$(CXX) $(FLAGS) -fobjc-arc $< $(DECODE) ../compute/dispatcher.mm -framework Foundation -framework Metal -o "$@"
