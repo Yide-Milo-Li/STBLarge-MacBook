@@ -880,6 +880,12 @@ public:
         memcpy(state + keep_.pooled, pooled.data(), pooled.size() * 2);
     }
 
+    // Overwrites the raw key a ring slot holds with one word in every element.
+    void set_raw_key(uint32_t slot, uint16_t word) {
+        auto *raw = static_cast<uint16_t *>(state_.contents()) + keep_.ring / 2 + slot * slot_ + size_t{s_.index_heads} * s_.index_dim;
+        std::fill_n(raw, s_.index_dim, word);
+    }
+
     QsaState state(uint64_t positions) const {
         QsaState st;
         st.keys = words(state_, keep_.keys, positions * kvrow_), st.values = words(state_, keep_.values, positions * kvrow_);
@@ -1133,6 +1139,10 @@ Tally qsa_synthetic(Dispatcher &d, bool mock) {
     const auto run = [&](QsaRig &rig, const ModelShape &s, const QsaTensors &w, uint64_t first, uint64_t end, uint64_t seed) {
         for (uint64_t pos = first; pos < end; ++pos) {
             const Words x = random_words(s.hidden, seed + pos, pos % 7 == 6 ? 0.02f : 1.0f);
+            if (pos % 32 == 23) {
+                // Raw keys whose sum depends on its order: 2^24 + 1 - 2^24, then this position's key.
+                rig.set_raw_key(0, 0x4b80), rig.set_raw_key(1, 0x3f80), rig.set_raw_key(2, 0xcb80);
+            }
             const QsaState before = rig.state(pos);
             const QsaResult r = rig.step(x.data(), pos);
             const Tally t = check_qsa_step(s, w, x.data(), pos, before, r);
