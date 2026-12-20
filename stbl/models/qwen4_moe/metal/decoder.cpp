@@ -79,6 +79,9 @@ bool Qwen4Decoder::open(const Dispatcher &dispatcher,
                                  std::to_string(stream.catalog().layers()));
     }
     if (s.ple_layer >= r->layers_) return refuse(error, "the n-gram layer is not a layer of the model");
+    if (config.prefetch_on_fill && (!stream.config().prefetch_round || stream.config().prefetch_round > s.top_k)) {
+        return refuse(error, "cache fill requires a prefetch round between one and top_k");
+    }
     if (config.context == 0) return refuse(error, "a context of no positions");
     if (config.row_threads == 0) return refuse(error, "the row reader needs a thread");
 
@@ -261,7 +264,7 @@ bool Qwen4Decoder::lay_out(std::string &error) {
         a.mlp = site(true);
         a.moe = take(layout_.moe.total_bytes);
         a.moe_out = take(vec);
-        if (config_.lookahead && i + 1 < layers_) a.ahead = take(uint64_t{s.experts} * 2);
+        if ((config_.lookahead || config_.prefetch_on_fill) && i + 1 < layers_) a.ahead = take(uint64_t{s.experts} * 2);
     }
     layout_.final_h = take(streams);
     layout_.final_site = site(false);
@@ -383,7 +386,7 @@ bool Qwen4Decoder::encode_attention(uint32_t layer, bool front, bool back, Comma
     return encode_qsa_attention(disp_, batch, s, v, qsa_entries_[layer], err);
 }
 
-bool Qwen4Decoder::encode_exit(uint32_t layer, CommandBatch &batch, ComputeError &err) const {
+bool Qwen4Decoder::encode_exit(uint32_t layer, bool project_next, CommandBatch &batch, ComputeError &err) const {
     const ModelShape &s = weights_.shape;
     const LayerArea &a = layout_.layers[layer];
     const LayerWeights &w = layer_weights_[layer];
@@ -421,7 +424,7 @@ bool Qwen4Decoder::encode_exit(uint32_t layer, CommandBatch &batch, ComputeError
     req.trace_flags = config_.moe_trace;
     MoeSublayerPlan plan;
     if (!encode_moe_sublayer(disp_, batch, req, plan, err)) return false;
-    if (!config_.lookahead || layer + 1 >= layers_) return true;
+    if (!project_next) return true;
     const ReadyProjection &ahead = routers_[layer + 1].weights;
     return encode_projection(disp_, batch, s.experts, s.hidden, {ahead.weights, ahead.weights_slice.offset_bytes}, at(a.mlp.x), at(a.ahead), err);
 }
@@ -535,9 +538,13 @@ bool Qwen4Decoder::step(int64_t token, int32_t &next, DecodeTokenReport &report,
         if (layer == s.ple_layer && !await_rows(ngram_ticket, layer)) return false;
         const LayerArea &a = layout_.layers[layer];
         const bool split = s.qsa[layer] && qsa_selects(s, position_);
+        const uint32_t round = slots_cache.config().prefetch_round;
+        const bool fill = config_.prefetch_on_fill && !guess_ && layer + 1 < layers_ &&
+                          slots_cache.free_slots() >= round;
+        const bool project_next = fill || (config_.lookahead && layer + 1 < layers_);
         const Encode first = [&](CommandBatch &batch, ComputeError &err) {
             return (layer == 0 || encode_routed(layer - 1, batch, err)) && encode_entry(layer, batch, err) &&
-                   encode_attention(layer, true, !split, batch, err) && (split || encode_exit(layer, batch, err));
+                   encode_attention(layer, true, !split, batch, err) && (split || encode_exit(layer, project_next, batch, err));
         };
         if (!submit(layer, layer > 0, first, report, error)) return false;
         auto start = Clock::now();
@@ -548,7 +555,7 @@ bool Qwen4Decoder::step(int64_t token, int32_t &next, DecodeTokenReport &report,
             if (!qsa_write_blocks(s, qsa_view(layer), qsa_entries_[layer], cerr)) return fail(layer, "select", cerr.format(), error);
             report.select_us += us_since(start);
             const Encode second = [&](CommandBatch &batch, ComputeError &err) {
-                return encode_attention(layer, false, true, batch, err) && encode_exit(layer, batch, err);
+                return encode_attention(layer, false, true, batch, err) && encode_exit(layer, project_next, batch, err);
             };
             if (!submit(layer, false, second, report, error)) return false;
         }
@@ -574,8 +581,19 @@ bool Qwen4Decoder::step(int64_t token, int32_t &next, DecodeTokenReport &report,
             if (slot.cached) ++report.late_hits;
         }
         if (stalled) ++report.stalled_layers;
-        const uint32_t round = stream_.cache().config().prefetch_round;
-        if (guess_ && round && layer + 1 < layers_) {
+        // Demand may have taken the last free slots. Never evict for a guess.
+        // A prediction is only a hint. The next layer selects its own ranks.
+        if (fill && slots_cache.free_slots() >= round) {
+            const auto *ahead = reinterpret_cast<const uint16_t *>(work + a.ahead);
+            RouteSelection predicted;
+            ComputeError ignored;
+            if (select_routes(ahead, moe.routed, predicted, nullptr, ignored)) {
+                for (uint32_t i = 0; i < round; ++i) keys[i] = {0, layer + 1, predicted.expert_ids[i]};
+                if (!slots_cache.prefetch(keys, round, why, cache::ExpertCache::Admission::kFreeOnly))
+                    return fail(layer, "prefetch", why, error);
+                report.guesses += round;
+            }
+        } else if (guess_ && round && layer + 1 < layers_) {
             std::vector<uint32_t> experts(round);
             const uint32_t count = std::min(round, guess_(position_, layer + 1, experts.data(), round));
             std::vector<cache::ExpertKey> hints;

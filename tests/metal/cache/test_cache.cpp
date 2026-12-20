@@ -536,6 +536,34 @@ void test_reader_wakeup() {
     }
 }
 
+void test_free_only_prefetch() {
+    using Admission = ExpertCache::Admission;
+    Rig r(1, 10);
+    r.must_make(config(6, 2, 1, 2, 2));
+    r.touch(0, {0, 1});
+    r.touch(0, {2, 3});
+    ExpertKey hints[] = {{0, 0, 4}, {0, 0, 5}};
+    std::string error;
+    CHECK(r.cache->prefetch(hints, 2, error, Admission::kFreeOnly));
+    r.cache->drain();
+    CHECK(r.cache->free_slots() == 0 && r.cache->stats().prefetch_reads == 2);
+    r.touch(0, {4, 5});
+    ExpertKey skipped[] = {{0, 0, 0}, {0, 0, 6}};
+    CHECK(r.cache->prefetch(skipped, 2, error, Admission::kFreeOnly));
+    r.cache->drain();
+    CHECK(r.cache->stats().evictions == 0 && r.cache->stats().prefetch_reads == 2);
+    CHECK(r.find(0, 0) != kNoSlot && r.find(0, 6) == kNoSlot);
+    ExpertKey invalid[] = {{0, 0, 10}};
+    CHECK(!r.cache->prefetch(invalid, 1, error, Admission::kFreeOnly));
+    // The skipped call cannot hold the LRU key or leave a pending guess.
+    ExpertKey normal[] = {{0, 0, 6}, {0, 0, 7}};
+    CHECK(r.cache->prefetch(normal, 2, error));
+    r.cache->drain();
+    CHECK(r.find(0, 0) == kNoSlot && r.find(0, 1) == kNoSlot);
+    CHECK(r.cache->stats().evictions == 2 && r.cache->stats().prefetch_reads == 4);
+    r.touch(0, {6, 7});
+}
+
 void test_acquire_refusals() {
     Rig r(2, 8);
     r.must_make(config(4, 2, 1, 2));
@@ -803,6 +831,7 @@ void test_demand_before_prefetch() {
     for (uint32_t e : {1u, 2u, 3u}) CHECK(r.cache->slot(r.find(1, e)).state == SlotState::kReady && r.cache->slot(r.find(1, e)).holds == 1);
     CHECK(r.lease(1, {2}, l, error) && l.slots()[0].cached && l.slots()[0].prefetched && l.slots()[0].ready);
     st = r.cache->stats();
+    CHECK(st.late_prefetch_hits == 0 && st.missed_guesses == 0);
     CHECK(st.prefetch_hits == 1 && st.wasted_prefetches == 2 && st.hits == 0 && st.demand_misses == 1 && st.cancelled_reads == 0);
     for (uint32_t e : {1u, 2u, 3u}) CHECK(r.cache->slot(r.find(1, e)).holds == 0);
     r.cache->release(l);
@@ -829,6 +858,7 @@ void test_prefetch_cancel() {
     const uint32_t s1 = r.find(1, 1);
     CHECK(s1 != kNoSlot && r.cache->slot(s1).state == SlotState::kReading && r.cache->slot(s1).holds == 0);
     CacheStats st = r.cache->stats();
+    CHECK(st.late_prefetch_hits == 1 && st.missed_guesses == 1);
     CHECK(st.wasted_prefetches == 2 && st.cancelled_reads == 1 && st.prefetch_hits == 1 && st.demand_misses == 1);
     r.store.open_gate(p1);
     CHECK(r.cache->wait(l, -1, error) == WaitResult::kReady && r.holds(l.slots()[0]) && r.holds(l.slots()[1]));
@@ -1303,6 +1333,7 @@ int main(int argc, char **argv) {
     test_setup_refusals();
     test_load_and_hit();
     test_reader_wakeup();
+    test_free_only_prefetch();
     test_acquire_refusals();
     test_eviction_skips_pins();
     test_load_failures();

@@ -70,6 +70,9 @@ struct Qwen4DecoderConfig {
     // A test's injection (metal/cache/fault_source.h): when set, the rows are read through it.
     // It must outlive the decoder.
     stbl::metal::cache::FaultSource *row_fault_source = nullptr;
+    // Speculate on the next layer only while a whole round fits in free slots.
+    // An explicit RouteGuess takes precedence. Independent of full route capture.
+    bool prefetch_on_fill = false;
 };
 
 // Where one site of the gated residual keeps its vectors, as byte offsets into the work buffer.
@@ -261,7 +264,8 @@ private:
     bool encode_entry(uint32_t layer, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err) const;
     bool encode_attention(uint32_t layer, bool front, bool back, stbl::metal::compute::CommandBatch &batch,
                           stbl::metal::compute::ComputeError &err);
-    bool encode_exit(uint32_t layer, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err) const;
+    bool encode_exit(uint32_t layer, bool project_next, stbl::metal::compute::CommandBatch &batch,
+                     stbl::metal::compute::ComputeError &err) const;
     bool encode_head(stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err) const;
     QsaView qsa_view(uint32_t layer) const;
 

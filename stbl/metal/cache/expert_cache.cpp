@@ -493,7 +493,9 @@ bool ExpertCache::acquire(const ExpertKey *keys, uint32_t count, RouteLease &lea
 
     std::unique_lock<std::mutex> lock(m.mu);
     std::vector<uint8_t> prefetched(count, 0);
+    const size_t pending = m.pending.size();
     m.settle(keys, count, false, prefetched.data());
+    const bool hinted = m.pending.size() < pending;
 
     // Everything that can refuse a miss, before any slot changes hands.
     std::vector<SlotSource> sources(count);
@@ -525,6 +527,7 @@ bool ExpertCache::acquire(const ExpertKey *keys, uint32_t count, RouteLease &lea
         if (slots[i].cached) {
             m.policy->used(slots[i].slot);
             ++(slots[i].prefetched ? m.stats.prefetch_hits : m.stats.hits);
+            if (slots[i].prefetched && !slots[i].ready) ++m.stats.late_prefetch_hits;
             continue;
         }
         uint32_t s = kNoSlot;
@@ -539,6 +542,7 @@ bool ExpertCache::acquire(const ExpertKey *keys, uint32_t count, RouteLease &lea
         slots[i] = {keys[i], s, generation, static_cast<uint64_t>(s) * m.cfg.slot_bytes, false, false};
         loads[i] = m.start_load(keys[i], s, generation, sources[i], true);
         ++m.stats.demand_misses;
+        if (hinted) ++m.stats.missed_guesses;
     }
     m.note_pins();
     lease.slots_ = std::move(slots);
@@ -591,7 +595,7 @@ void ExpertCache::quarantine(RouteLease &lease) {
     lease.loads_.clear();
 }
 
-bool ExpertCache::prefetch(const ExpertKey *keys, uint32_t count, std::string &error) {
+bool ExpertCache::prefetch(const ExpertKey *keys, uint32_t count, std::string &error, Admission admission) {
     Impl &m = *impl_;
     if (m.cfg.prefetch_round == 0) {
         error = "prefetch is off: the cache was made with a prefetch round of 0";
@@ -619,6 +623,8 @@ bool ExpertCache::prefetch(const ExpertKey *keys, uint32_t count, std::string &e
                 " outstanding is above the prefetch round of " + std::to_string(m.cfg.prefetch_round);
         return false;
     }
+    // Keep the check and all slot reservations in the same critical section.
+    if (admission == Admission::kFreeOnly && m.table.free_slots() < count) return true;
     std::string ignored;
     // First hold the guesses that are cached, so the reads below cannot evict them.
     std::vector<uint32_t> missing;

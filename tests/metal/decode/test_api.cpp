@@ -123,6 +123,11 @@ int main(int argc, char **argv) try {
     err[0] = 0;
     check(stbl_open(ckpt.c_str(), 0, 0, err, sizeof err) == nullptr && has(err, "context"), "a context of no positions opened");
 
+    setenv("STBL_METAL_PREFETCH_FILL", "bad", 1);
+    check(stbl_open(ckpt.c_str(), ctx, 64, err, sizeof err) == nullptr && has(err, "STBL_METAL_PREFETCH_FILL"),
+          "invalid prefetch mode accepted");
+    unsetenv("STBL_METAL_PREFETCH_FILL");
+
     char pattern[] = "/tmp/stbl_api.XXXXXX";
     check(mkdtemp(pattern) != nullptr, "mkdtemp");
     const std::string dir = pattern, dump_path = dir + "/streams", routes_path = dir + "/routes";
@@ -186,16 +191,17 @@ int main(int argc, char **argv) try {
         check(stbl_timing(m, two, 1) == 9 && two[0] >= 0.0 && two[1] == -1.0, "stbl_timing wrote past its count");
         stbl_prefetch(m, pf);
         stbl_lookahead(m, la);
-        check(pf[0] == 0 && pf[1] == 0 && pf[3] == 0 && la[0] == 0 && la[3] == 0, "prefetch counters without prefetch");
+        for (int i = 0; i < 4; ++i) check(pf[i] == 0 && la[i] == 0, "prefetch counters without prefetch");
     }
     unsetenv("STBL_DUMP");
     unsetenv("STBL_DUMP_ROUTES");
 
     // Model B: the same tokens in one stbl_step_n give the same logits and predictions.
+    std::vector<float> all(static_cast<size_t>(ctx) * vocab);
+    std::vector<int> nx(ctx, -1);
     {
+        setenv("STBL_METAL_PREFETCH_FILL", "0", 1);
         Opened b(ckpt, ctx, 64);
-        std::vector<float> all(static_cast<size_t>(ctx) * vocab);
-        std::vector<int> nx(ctx, -1);
         check(stbl_step_n(b.m, ids.data(), ctx, all.data(), nx.data()) == 0, std::string("stbl_step_n: ") + stbl_error(b.m));
         for (int pos = 4; pos < ctx; ++pos) {
             check(nx[pos] == next[pos], "the prediction at position " + std::to_string(pos) + " depends on how the tokens were fed");
@@ -206,6 +212,25 @@ int main(int argc, char **argv) try {
         uint64_t hits = 0, misses = 0;
         stbl_stats(b.m, &hits, &misses);
         check(hits + misses == lookups, "the two models looked up another number of experts");
+    }
+
+    // Enable hints on a fresh model. The setting is captured at open.
+    {
+        setenv("STBL_METAL_PREFETCH_FILL", "1", 1);
+        Opened c(ckpt, ctx, 64);
+        unsetenv("STBL_METAL_PREFETCH_FILL");
+        std::vector<float> hinted(all.size());
+        std::vector<int> tokens(ctx, -1);
+        check(stbl_step_n(c.m, ids.data(), ctx, hinted.data(), tokens.data()) == 0, "fill decode");
+        check(tokens == nx && !memcmp(hinted.data(), all.data(), all.size() * sizeof(float)),
+              "cache fill changed logits or predictions");
+        uint64_t hits = 0, misses = 0, pf[4] = {}, la[4] = {};
+        stbl_stats(c.m, &hits, &misses);
+        stbl_prefetch(c.m, pf);
+        stbl_lookahead(c.m, la);
+        check(hits + misses == lookups && (any_shape || pf[0] > 0), "missing lookups or fill reads");
+        check(pf[1] + pf[2] + pf[3] <= pf[0] && la[0] == pf[0] && la[1] == pf[1] + pf[2] &&
+              la[2] >= la[3] && la[3] == la[1], "inconsistent prefetch counters");
     }
 
     // The dumps: every layer of every position, in order.
