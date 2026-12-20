@@ -625,10 +625,68 @@ static void test_checkpoint(const Model &m, const Recorder &recorder, const Sequ
         check_file(dir + "/tool.bin");
         CHECK(system((base + " --force " + dir + "/force.bin --force-from 2 --out " + dir + "/forced.bin > " + dir + "/forced.log").c_str()) == 0);
         check_file(dir + "/forced.bin");
+        const auto log_has = [&](const std::string &name, const std::string &text) {
+            std::ifstream in(dir + "/" + name);
+            const std::string all((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            if (all.find(text) == std::string::npos) {
+                fprintf(stderr, "%s lacks \"%s\":\n%s\n", name.c_str(), text.c_str(), all.c_str());
+                ++failures;
+            }
+        };
+        // The forced file starts at position 2: the first two positions ran on their own streams.
+        log_has("forced.log", "layer inputs forced at positions 2 to " + std::to_string(count - 1) + ", the other positions free");
+
+        // Streams of other positions, all layers forced, and the same from position 5 on only for
+        // layers 1 and 2: there layer 3 reads what layer 2 computed instead of the file.
+        {
+            std::ofstream force(dir + "/shifted.bin", std::ios::binary);
+            for (int64_t pos = 0; pos < count; ++pos) {
+                for (size_t il = 0; il < layers; ++il) {
+                    const Words w = recorder.w(pos + 20, int(il), "stream");
+                    force.write(reinterpret_cast<const char *>(w.data()), std::streamsize(w.size() * 2));
+                }
+            }
+        }
+        const std::string shifted = base + " --force " + dir + "/shifted.bin --force-from 0";
+        CHECK(system((shifted + " --out " + dir + "/all.bin > " + dir + "/all.log").c_str()) == 0);
+        CHECK(system((shifted + " --force-layers 2 --force-layers-from 5 --out " + dir + "/part.bin > " + dir + "/part.log").c_str()) == 0);
+        CHECK(system((shifted + " --force-layers " + std::to_string(layers) + " --out " + dir + "/full.bin > " + dir + "/full.log").c_str()) == 0);
+        log_has("all.log", "layer inputs forced at positions 0 to " + std::to_string(count - 1) + "\n");
+        // --at adds single positions before --from.
+        CHECK(system((base + " --from 11 --at 2,7 --out " + dir + "/at.bin > " + dir + "/at.log").c_str()) == 0);
+        {
+            const auto tool_stages = read_stage_file(dir + "/tool.bin"), at = read_stage_file(dir + "/at.bin");
+            size_t expected = 0;
+            for (const auto &[key, entry] : tool_stages) {
+                const int64_t pos = std::stoll(key);
+                if (pos != 2 && pos != 7 && pos < 11) continue;
+                ++expected;
+                CHECK(at.count(key) && at.at(key).bytes == entry.bytes);
+            }
+            CHECK(expected > 0 && at.size() == expected);
+        }
+        log_has("part.log", "forced at positions 0 to " + std::to_string(count - 1) + " (from position 5 only layers 1 to 2)");
+        const auto all_forced = read_stage_file(dir + "/all.bin"), part = read_stage_file(dir + "/part.bin"), full = read_stage_file(dir + "/full.bin");
+        // Every layer and the final mixer: the same as without the option.
+        CHECK(full.size() == all_forced.size());
+        for (const auto &[key, entry] : all_forced) CHECK(full.count(key) && full.at(key).bytes == entry.bytes);
+        for (int64_t pos = 0; pos < count; ++pos) {
+            for (size_t il = 0; il <= layers; ++il) {
+                const std::string name = il == layers ? "logits" : "stream";
+                const auto key = Recorder::key(pos, int(il), name);
+                CHECK(all_forced.count(key) && part.count(key));
+                if (!all_forced.count(key) || !part.count(key)) continue;
+                const bool same = all_forced.at(key).bytes == part.at(key).bytes;
+                CHECK(same == (pos < 5 || il < 3));
+            }
+        }
         // Refused: the production shape, an existing output, streams that are not whole positions.
         CHECK(system((std::string(tool) + " --ckpt " + dir + " --ids " + dir + "/ids.txt --out " + dir + "/pin.bin 2> " + dir + "/pin.log").c_str()) != 0);
         CHECK(system((base + " --out " + dir + "/tool.bin 2> " + dir + "/again.log").c_str()) != 0);
         CHECK(system((base + " --force " + dir + "/ids.txt --out " + dir + "/short.bin 2> " + dir + "/short.log").c_str()) != 0);
+        CHECK(system((base + " --force-layers 1 --out " + dir + "/alone.bin 2> " + dir + "/alone.log").c_str()) != 0);
+        CHECK(system((shifted + " --force-layers-from 3 --out " + dir + "/from.bin 2> " + dir + "/from.log").c_str()) != 0);
+        CHECK(system((shifted + " --force-layers " + std::to_string(layers + 1) + " --out " + dir + "/many.bin 2> " + dir + "/many.log").c_str()) != 0);
     }
     std::filesystem::remove_all(dir);
 }
