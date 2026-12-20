@@ -37,8 +37,17 @@ MIN_WITHIN_ONE = 0.85
 # and at every such position at least this share.
 MIN_WITHIN_ONE_ANYWHERE = 0.5
 # A decision may change when the capture's gap between the two competing scores is at most
-# this many times the largest difference measured anywhere else in that score vector.
+# this many times the largest difference measured anywhere else in that score vector,
 GAP_FACTOR = 2.0
+# and at most this many BF16 units of the larger of the two. The first bound follows the host's
+# own error; the second keeps a layer that is wrong everywhere from explaining its own changes.
+MAX_GAP_UNITS = 8.0
+# Every layer must make the capture's decisions (routes and selected tokens) at this share of the
+# positions at least, or its words are judged at too few of them.
+MIN_CLEAN_SHARE = 0.5
+# A changed selection passes when the host's own scores of the groups it swapped are within this
+# share of its largest score: the capture records no group scores.
+SELECTION_GAP_SHARE = 1e-3
 
 
 def words(values):
@@ -83,20 +92,34 @@ def explained(reference, host, a, b):
     The capture's gap between the two must not exceed GAP_FACTOR times the largest difference
     between the two score vectors over their other entries. The two entries themselves do not
     count: their difference is what the reversal consists of, and a reversal that needs a
-    larger change than was measured anywhere else in the vector is not rounding.
+    larger change than was measured anywhere else in the vector is not rounding. The gap must
+    also be at most MAX_GAP_UNITS units of the larger of the two scores.
     """
     gap = float(reference[a] - reference[b])
     difference = np.abs(host - reference)
     difference[[a, b]] = 0
     noise = float(difference.max())
-    return abs(gap) <= GAP_FACTOR * noise, gap, noise
+    size = max(abs(float(reference[a])), abs(float(reference[b])))
+    gap_units = float(abs(gap) / 2.0 ** (np.floor(np.log2(size)) - 7)) if size > 0 else 0.0
+    return abs(gap) <= GAP_FACTOR * noise and gap_units <= MAX_GAP_UNITS, gap, noise, gap_units
+
+
+def reversals(reference, host):
+    """The pairs (a, b) of experts the capture ranks a above b and the host b above a. An expert
+    outside one side's routes ranks below all of them there; two such experts are not ordered."""
+    below = len(reference)
+    rank_ref = {int(e): r for r, e in enumerate(reference)}
+    rank_host = {int(e): r for r, e in enumerate(host)}
+    both = sorted(set(rank_ref) | set(rank_host))
+    return [(a, b) for a in both for b in both
+            if rank_ref.get(a, below) < rank_ref.get(b, below) and rank_host.get(b, below) < rank_host.get(a, below)]
 
 
 def compare_run(ref, run, qsa_layers):
     positions = ref["positions"]
     streams = words(ref["streams"])
     router = ref["router_logits"]
-    layers, top_k = streams.shape[1], ref["routes"].shape[2]
+    layers = streams.shape[1]
     report = {"layers": [], "changes": [], "unexplained": 0}
     for layer in range(layers):
         clean, changed = [], []
@@ -113,14 +136,12 @@ def compare_run(ref, run, qsa_layers):
                 route_orders += same_set
                 route_sets += not same_set
                 same_inside = same_set
-                # Each rank the host fills differently: the capture's expert there against the host's.
-                for rank in range(top_k):
-                    a, b = int(ref_routes[rank]), int(host_routes[rank])
-                    if a == b:
-                        continue
-                    ok, gap, noise = explained(ref_logits, host_logits, a, b)
-                    report["changes"].append({"kind": "route", "position": pos, "layer": layer, "rank": rank,
-                                              "reference": a, "host": b, "gap": gap, "noise": noise, "explained": ok})
+                # Each pair the two order differently. A rank by rank comparison would pair
+                # experts that merely shifted by one place around the pair that changed.
+                for a, b in reversals(ref_routes, host_routes):
+                    ok, gap, noise, gap_units = explained(ref_logits, host_logits, a, b)
+                    report["changes"].append({"kind": "route", "position": pos, "layer": layer, "reference": a, "host": b,
+                                              "gap": gap, "gap_units": gap_units, "noise": noise, "explained": ok})
                     report["unexplained"] += not ok
             if layer in qsa_layers:
                 kept = ref["selected_indices"][i, qsa_layers.index(layer)]
@@ -142,7 +163,7 @@ def compare_run(ref, run, qsa_layers):
                         gap = float(min(scores[g] for g in taken) - max(scores[g] for g in dropped))
                         scale = float(np.abs(scores).max())
                         change.update(gap=gap, scale=scale)
-                        ok = gap <= 1e-3 * scale
+                        ok = gap <= SELECTION_GAP_SHARE * scale
                     change["explained"] = ok
                     report["changes"].append(change)
                     report["unexplained"] += not ok
@@ -171,8 +192,8 @@ def compare_run(ref, run, qsa_layers):
                 "exact": float((words(row) == run[(int(pos), layers, "logits")]).mean()),
                 "max_difference": float(np.abs(host - row).max())}
         if a != b:
-            ok, gap, noise = explained(row, host, a, b)
-            item.update(gap=gap, noise=noise, explained=ok)
+            ok, gap, noise, gap_units = explained(row, host, a, b)
+            item.update(gap=gap, gap_units=gap_units, noise=noise, explained=ok)
             report["changes"].append(dict(item, kind="prediction"))
             report["unexplained"] += not ok
         report["predictions"].append(item)
@@ -193,7 +214,8 @@ def summarize(name, report):
               f"margin {item['margin']:.4f} exact {item['exact']:.4f} largest difference {item['max_difference']:.4f}")
     routes = [item for item in report["changes"] if item["kind"] == "route"]
     ties = sum(1 for item in routes if item["gap"] == 0)
-    print(f"  {len(routes)} route ranks changed, {ties} of them between equal logits, "
+    print(f"  {len(routes)} pairs of experts in another order, {ties} of them between equal logits, "
+          f"largest gap {max((item['gap_units'] for item in routes), default=0.0):.1f} units, "
           f"{sum(1 for item in routes if not item['explained'])} unexplained")
     for item in report["changes"]:
         if item["kind"] != "route" or not item["explained"]:
@@ -224,7 +246,8 @@ def main():
     result = {"mode": str(ref["mode"]), "positions": [int(positions[0]), int(positions[-1])], "inputs": len(inputs),
               "torch": str(ref["torch_version"]), "transformers": str(ref["transformers_version"]),
               "min_within_one": MIN_WITHIN_ONE, "min_within_one_anywhere": MIN_WITHIN_ONE_ANYWHERE,
-              "gap_factor": GAP_FACTOR, "runs": {}}
+              "gap_factor": GAP_FACTOR, "max_gap_units": MAX_GAP_UNITS, "min_clean_share": MIN_CLEAN_SHARE,
+              "selection_gap_share": SELECTION_GAP_SHARE, "runs": {}}
     failed = []
     for name in args.runs.split(","):
         out = args.work / f"{name}.bin"
@@ -246,6 +269,9 @@ def main():
         summarize(name, report)
         result["runs"][name] = report
         if name == "forced" and int(positions[0]) == 0:
+            for item in report["layers"]:
+                if item["clean"] < MIN_CLEAN_SHARE * len(positions):
+                    failed.append(f"layer {item['layer']} made the capture's decisions at only {item['clean']} of {len(positions)} positions")
             judged = [item for item in report["layers"] if item["clean"]]
             worst = min((item["within_one"] for item in judged), default=0.0)
             least = min((item["least_within_one"] for item in judged), default=0.0)
