@@ -1971,6 +1971,10 @@ void test_route_selection() {
             gemv_bf16_ref(w.data(), n, k, x.data(), nullptr, ref);
             CHECK(qwen4_router_logits_host(w.data(), w.size(), x.data(), k, got, err) &&
                   !memcmp(got, ref, sizeof(ref)), "router_host_order", "ordered router logits mismatch");
+            uint16_t serial[n] = {};
+            CHECK(qwen4_router_logits_host(w.data(), w.size(), x.data(), k, serial, err,
+                                           HostRouterExecution::kSerial) && !memcmp(serial, got, sizeof(got)),
+                  "router_host_serial", "parallel and serial logits differ");
         }
     }
     RouteSelection sel;
