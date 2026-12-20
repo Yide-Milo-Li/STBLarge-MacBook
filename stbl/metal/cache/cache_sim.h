@@ -7,7 +7,9 @@
 // describes the model and the report.
 //
 // The replay starts cold at the first decode record and takes each decode record's layers in
-// order. At layer L of a token:
+// order. With PrefillMode::kWarm or kCount it starts cold at the trace's first record instead and
+// takes the prefill records the same way, one position at a time, as the Metal engine feeds a
+// prompt; kCount also counts them. At layer L of a token:
 //   1. The prefetches issued for L settle. A routed one is a prefetch hit. An unrouted one is
 //      wasted; under lru and tail it moves to the least recently used end, as the CUDA engine's
 //      STBL_PF_DEMOTE (on by default) moves it. Several move in the order they were issued, so the
@@ -47,7 +49,8 @@
 //
 // Not modeled: read timing and queueing, STBL_HEAT_SOFT's counts for unrouted experts (the trace
 // does not hold the layer's own router scores), the stall-time guess (STBL_SPEC_*), the L + 2
-// prefetch (STBL_PREFETCH2), the nursery, and prefill. STBL_HEAT_SOFT is on in the engine by
+// prefetch (STBL_PREFETCH2), the nursery, and a prefill that takes several positions in one
+// forward. STBL_HEAT_SOFT is on in the engine by
 // default (an unrouted expert at rank r = top_k + 1 .. 2 top_k adds 0.5^(r - top_k) uses: ranks
 // 9 to 16 for Qwen4), so tail's counts are the engine's with STBL_HEAT_SOFT=0.
 //
@@ -79,10 +82,17 @@ enum class PrefetchMode : uint32_t {
     kPrevious = 3,
 };
 
+// What the replay does with the trace's prefill records, the prompt's positions.
+enum class PrefillMode : uint32_t {
+    kSkip = 0,   // nothing: the replay starts cold at the first decode record
+    kWarm = 1,   // replays them first and counts none of them
+    kCount = 2,  // replays them and counts them as it counts decode records
+};
+
 // The tail policy's parameters, as the CUDA engine names them. A routed use at position p adds
 // exp((p - p0) / time_constant) to the expert's count, where p0 moves forward (and every count is
 // scaled to it) when (p - p0) / time_constant passes 600. Once long_after positions follow the
-// first decode position (0: never), the counts are scaled to the current position and the scan
+// first replayed position (0: never), the counts are scaled to the current position and the scan
 // switches to long_tail and long_time_constant, as STBL_EVICT_LONG does.
 struct TailParams {
     uint32_t tail = 640;             // STBL_EVICT_TAIL; 0 makes the scan plain LRU
@@ -101,14 +111,17 @@ struct SimConfig {
     uint32_t capacity = 0;            // slots
     PrefetchMode prefetch = PrefetchMode::kNone;
     uint32_t prefetch_n = 0;          // lookahead only: how many guesses per layer
-    uint64_t warmup_tokens = 0;       // decode records replayed before the counts start
+    PrefillMode prefill = PrefillMode::kSkip;
+    // Records replayed before the counts start: decode records, or with kCount records of either
+    // kind from the trace's first.
+    uint64_t warmup_tokens = 0;
     uint64_t slot_bytes = kSlotBytes;
     TailParams tail;                  // tail only
     bool demote_wrong = true;         // lru and tail: move a wasted prefetch to the LRU end
     bool hold_guesses = true;         // keep a prefetch round from evicting its own cached guesses
 };
 
-// Counts over the decode records after the warm-up.
+// Counts over the records after the warm-up: decode records, and with kCount prefill records too.
 struct LayerSimStats {
     uint64_t hits = 0;
     uint64_t prefetch_hits = 0;
@@ -119,7 +132,7 @@ struct LayerSimStats {
 
 struct SimResult {
     SimConfig config;
-    uint64_t tokens = 0;               // decode records counted
+    uint64_t tokens = 0;               // records counted
     uint64_t accesses = 0;             // tokens x layers x top_k
     uint64_t hits = 0;                 // cached before the layer, not by its own prefetch
     uint64_t prefetch_hits = 0;        // read by the prefetch issued for the layer
@@ -147,7 +160,7 @@ struct SimResult {
 // Replays trace under config. Refuses an invalid trace, a capacity below top_k (or below top_k
 // plus the guesses a prefetch round may read), a lookahead mode on a trace without L + 1
 // look-ahead scores, a prefetch_n of 0 or above experts for lookahead, and a warm-up that leaves
-// no decode record to count. eviction_log, when given, receives every evicted key
+// no record to count. eviction_log, when given, receives every evicted key
 // (layer x experts + expert) in order, the warm-up's included.
 bool simulate(const RouteTrace &trace, const SimConfig &config, SimResult &out, std::string &error,
               std::vector<uint32_t> *eviction_log = nullptr);
@@ -162,8 +175,10 @@ uint32_t prefetch_round(PrefetchMode mode, uint32_t n, uint32_t top_k);
 
 const char *policy_name(Policy p);
 const char *prefetch_name(PrefetchMode m);
+const char *prefill_name(PrefillMode m);
 bool parse_policy(const std::string &s, Policy &p);
 bool parse_prefetch(const std::string &s, PrefetchMode &m);
+bool parse_prefill(const std::string &s, PrefillMode &m);
 
 // A JSON report of the trace's header and the runs, in the order given; names no local path.
 std::string sim_report_json(const RouteTrace &trace, const std::vector<SimResult> &runs);

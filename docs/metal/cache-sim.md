@@ -32,6 +32,22 @@ at the first decode record and walks each token's layers in order. At layer L:
 Eviction never takes a pinned, held or in-flight slot. A prefetch issued while L runs
 is taken to have landed when L+1 routes.
 
+**The prompt.** A trace's prefill records are the prompt's positions. By default
+the replay skips them. The Metal engine feeds a prompt one position at a time
+through the same cache, so its cache is not empty at the first decode record.
+`--prefill` chooses:
+
+| `--prefill` | The prefill records |
+|---|---|
+| `skip` | Are not replayed. The cache is empty at the first decode record. |
+| `warm` | Are replayed first, each like a decode record, and not counted. The warm-up follows them. |
+| `count` | Are replayed and counted. The warm-up is taken from the trace's first record. |
+
+`--prefill count --warmup 0` counts every lookup of a capture run of the Metal
+decoder from an empty cache, so its misses and evictions can be compared with
+the run's own. The tail policy's switch to its long parameters counts from the
+first position replayed.
+
 | Policy | Evicts |
 |---|---|
 | `lru` | The least recently used slot. |
@@ -67,7 +83,7 @@ the two can be compared.
 - The stall-time guess (`STBL_SPEC_*`).
 - The L+2 prefetch (`STBL_PREFETCH2`).
 - The nursery.
-- Prefill.
+- A prefill that takes several positions in one forward. The CUDA engine's does.
 
 **Agreement with `trace_tool stats`.** With top-1 routes, a demand-only `lru`
 cache of C slots hits exactly the accesses whose reuse distance is below C. With
@@ -99,6 +115,11 @@ Phase 3 replay warms its cache (`--warmup N`).
 
 Other options, taken by both commands:
 
+- `--prefill skip|warm|count` replays the prompt's records (above).
+- `--limit N` replays only the first N decode records, after every prefill
+  record. A capture that ran on past the end of its reply can be cut there.
+- `--slot-bytes N` sets the bytes of one read, for a store of another format.
+  The default is a Qwen4-35B-A3B F11 slot, 4,374,528.
 - `--tail T,TC,G,LT,LTC` sets the tail parameters.
 - `--keep-wrong` turns the demotion off.
 - `--evict-guesses` stops holding cached guesses.
@@ -112,11 +133,14 @@ The simulator refuses:
   read.
 - A look-ahead mode on a trace without L+1 scores.
 - A warm-up that leaves no token to count.
+- A `--limit` above the trace's decode records.
 
 ## The report
 
 The JSON report (`stbl-cache-sim`, version 1) repeats the trace's header and
-lists one entry per run. The counts cover the tokens after the warm-up:
+lists one entry per run. The counts cover the tokens after the warm-up. A run
+with `--prefill warm` or `count` names its mode in `prefill`; a run that skips
+the prompt has no such field, as before:
 
 | Field | Meaning |
 |---|---|
@@ -163,12 +187,12 @@ make -C stbl/metal/cache test-host test-sanitize
 The tests cover:
 
 - Small traces worked out by hand: LRU against Belady, the tail scan's tie and
-  its tail limit, pins, the long switch, each prefetch mode, demotion and held
-  guesses.
+  its tail limit, pins, the long switch, each prefetch mode, demotion, held
+  guesses and the three prefill modes.
 - Every refusal.
-- 1,050 random runs (all policies, modes, capacities, warm-ups and tail
-  parameters, with demotion and held guesses on and off) compared with a
-  reference. The reference uses a `std::list` cache, the engine's `take_slot`
+- 1,400 random runs (all policies, modes, capacities, warm-ups, prefill modes
+  and tail parameters, with demotion and held guesses on and off) compared with
+  a reference. The reference uses a `std::list` cache, the engine's `take_slot`
   loop and a brute-force next use. Counts and eviction order must match.
 - Belady's bound over LRU and tail.
 - Agreement with the reuse-distance histogram.
@@ -178,3 +202,5 @@ The tests cover:
 - A run whose report keeps its `--tail`, `--warmup` and flags, and a sweep with
   no options over a trace with look-ahead scores: the default capacities,
   modes, 200-token warm-up and derived tail parameters.
+- A sweep that counts the prompt's records at another slot size, and a run on a
+  cut trace.

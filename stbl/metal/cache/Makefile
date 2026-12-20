@@ -97,8 +97,8 @@ endef
 
 # The simulator's unit tests, then its command line over a synthetic trace: a sweep whose report
 # must not depend on the thread count and must add up, a single run that keeps its options, a
-# sweep with the default matrix and warm-up over test_sim's look-ahead trace, a refusal (1) and bad
-# usage (2).
+# sweep with the default matrix and warm-up over test_sim's look-ahead trace, a sweep that counts
+# the prompt's records at another slot size, a run on a cut trace, a refusal (1) and bad usage (2).
 define RUN_SIM_TESTS
 	"$(1)/test_sim" --tmp "$(BUILD_DIR)/tmp"
 	"$(1)/trace_tool" synth --out "$(BUILD_DIR)/tmp/sim.trace" --shape 4,32,4 --prefill 3 --decode 120 --seed 5
@@ -122,6 +122,23 @@ define RUN_SIM_TESTS
 	"$(1)/cache_sim" sweep --trace "$(BUILD_DIR)/tmp/sim-lookahead.trace" --policies lru,tail \
 		--json "$(BUILD_DIR)/tmp/sweep-defaults.json" >/dev/null
 	python3 "$(TEST_DIR)/check_sim_report.py" "$(BUILD_DIR)/tmp/sweep-defaults.json" 120 defaults
+	"$(1)/cache_sim" sweep --trace "$(BUILD_DIR)/tmp/sim.trace" --capacities 12,40 --policies lru,belady --prefetch none,previous \
+		--warmup 0 --prefill count --slot-bytes 6291456 --json "$(BUILD_DIR)/tmp/sweep-count.json" >/dev/null
+	python3 "$(TEST_DIR)/check_sim_report.py" "$(BUILD_DIR)/tmp/sweep-count.json" 8
+	python3 -c 'import json, sys; r = json.load(open(sys.argv[1]))["runs"]; \
+		assert all(x["prefill"] == "count" and x["tokens"] == 123 and x["slot_bytes"] == 6291456 for x in r), r' \
+		"$(BUILD_DIR)/tmp/sweep-count.json"
+	"$(1)/cache_sim" run --trace "$(BUILD_DIR)/tmp/sim.trace" --capacity 40 --warmup 20 --prefill warm --limit 50 \
+		--json "$(BUILD_DIR)/tmp/run-warm.json"
+	python3 "$(TEST_DIR)/check_sim_report.py" "$(BUILD_DIR)/tmp/run-warm.json" 1
+	python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); t, x = r["trace"], r["runs"][0]; \
+		assert (t["prefill_records"], t["decode_records"], x["prefill"], x["tokens"]) == (3, 50, "warm", 30), r' \
+		"$(BUILD_DIR)/tmp/run-warm.json"
+	"$(1)/cache_sim" run --trace "$(BUILD_DIR)/tmp/sim.trace" --capacity 40 --warmup 0 --limit 120 >/dev/null
+	"$(1)/cache_sim" run --trace "$(BUILD_DIR)/tmp/sim.trace" --capacity 40 --warmup 0 --limit 121 2>/dev/null; test $$? -eq 1
+	"$(1)/cache_sim" run --trace "$(BUILD_DIR)/tmp/sim.trace" --capacity 40 --limit 0 2>/dev/null; test $$? -eq 2
+	"$(1)/cache_sim" run --trace "$(BUILD_DIR)/tmp/sim.trace" --capacity 40 --prefill all 2>/dev/null; test $$? -eq 2
+	"$(1)/cache_sim" run --trace "$(BUILD_DIR)/tmp/sim.trace" --capacity 40 --slot-bytes 0 2>/dev/null; test $$? -eq 2
 	"$(1)/cache_sim" run --trace "$(BUILD_DIR)/tmp/sim.trace" --capacity 3 2>/dev/null; test $$? -eq 1
 	"$(1)/cache_sim" run --trace "$(BUILD_DIR)/tmp/sim.trace" --capacity 40 --prefetch lookahead:4 2>/dev/null; test $$? -eq 1
 	"$(1)/cache_sim" run --trace "$(BUILD_DIR)/tmp/sim.trace" --capacity 40 --prefetch lookahead 2>/dev/null; test $$? -eq 2

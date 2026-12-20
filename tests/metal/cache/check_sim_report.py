@@ -48,7 +48,11 @@ def main():
         name = f'{run["policy"]} {run["prefetch"]}:{run["prefetch_n"]} at {run["capacity"]}'
         assert run["policy"] in ("lru", "tail", "belady"), name
         assert ("tail" in run) == (run["policy"] == "tail"), name
-        assert run["tokens"] == t["decode_records"] - run["warmup_tokens"], name
+        # A run names its prefill mode unless it skips the prompt's records; only "count" counts them.
+        prefill = run.get("prefill", "skip")
+        assert prefill in ("warm", "count") or "prefill" not in run, (name, prefill)
+        countable = t["decode_records"] + (t["prefill_records"] if prefill == "count" else 0)
+        assert run["tokens"] == countable - run["warmup_tokens"], name
         assert run["accesses"] == run["tokens"] * t["layers"] * t["top_k"], name
         assert run["hits"] + run["prefetch_hits"] + run["demand_misses"] == run["accesses"], name
         layers = run["layers"]

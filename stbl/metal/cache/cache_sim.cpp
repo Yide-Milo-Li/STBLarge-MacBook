@@ -189,7 +189,7 @@ private:
     std::vector<uint32_t> *log_;
     const uint32_t L_, E_, K_;
 
-    uint64_t first_ = 0;    // the first decode record
+    uint64_t first_ = 0;    // the first record replayed
     uint64_t record_ = 0;   // the record being replayed
     bool counting_ = false;
     uint64_t now_ = 0;      // (record - first_) x layers + layer
@@ -217,7 +217,10 @@ bool Simulator::run(std::string &error) {
     const uint64_t keys = static_cast<uint64_t>(L_) * E_;
     // A slot is never freed, only reused, so no more slots are handed out than there are keys.
     const uint32_t C = static_cast<uint32_t>(std::min<uint64_t>(c_.capacity, keys));
-    first_ = t_.prefill_records;
+    first_ = c_.prefill == PrefillMode::kSkip ? t_.prefill_records : 0;
+    // The counts start warmup_tokens records after the first decode record, or with kCount after
+    // the first record.
+    const uint64_t count_from = (c_.prefill == PrefillMode::kCount ? 0 : t_.prefill_records) + c_.warmup_tokens;
     slot_of_.assign(keys, kNone);
     key_of_.assign(C, 0);
     prev_.assign(C, kNone);
@@ -241,7 +244,7 @@ bool Simulator::run(std::string &error) {
 
     std::vector<uint8_t> was_cached(K_), was_prefetched(K_);
     for (record_ = first_; record_ < t_.records(); ++record_) {
-        counting_ = record_ - first_ >= c_.warmup_tokens;
+        counting_ = record_ >= count_from;
         if (counting_) ++r_.tokens;
         const double pos = static_cast<double>(t_.position(record_));
         for (uint32_t l = 0; l < L_; ++l) {
@@ -402,9 +405,15 @@ bool simulate(const RouteTrace &trace, const SimConfig &config, SimResult &out, 
                 std::to_string(guesses) + " guesses a " + prefetch_name(config.prefetch) + " prefetch round may read";
         return false;
     }
-    if (config.warmup_tokens >= trace.decode_records) {
+    if (config.prefill != PrefillMode::kSkip && config.prefill != PrefillMode::kWarm && config.prefill != PrefillMode::kCount) {
+        error = "unknown prefill mode";
+        return false;
+    }
+    const bool every_record = config.prefill == PrefillMode::kCount;
+    const uint64_t countable = every_record ? trace.records() : trace.decode_records;
+    if (config.warmup_tokens >= countable) {
         error = "a warm-up of " + std::to_string(config.warmup_tokens) + " tokens leaves none of the trace's " +
-                std::to_string(trace.decode_records) + " decode records to count";
+                std::to_string(countable) + (every_record ? " records to count" : " decode records to count");
         return false;
     }
     if (config.policy == Policy::kTail && (!(config.tail.time_constant > 0) || !(config.tail.long_time_constant > 0))) {
@@ -451,6 +460,15 @@ const char *prefetch_name(PrefetchMode m) {
     return "?";
 }
 
+const char *prefill_name(PrefillMode m) {
+    switch (m) {
+    case PrefillMode::kSkip: return "skip";
+    case PrefillMode::kWarm: return "warm";
+    case PrefillMode::kCount: return "count";
+    }
+    return "?";
+}
+
 bool parse_policy(const std::string &s, Policy &p) {
     for (Policy q : {Policy::kLru, Policy::kTail, Policy::kBelady})
         if (s == policy_name(q)) return p = q, true;
@@ -460,6 +478,12 @@ bool parse_policy(const std::string &s, Policy &p) {
 bool parse_prefetch(const std::string &s, PrefetchMode &m) {
     for (PrefetchMode q : {PrefetchMode::kNone, PrefetchMode::kOracle, PrefetchMode::kLookahead, PrefetchMode::kPrevious})
         if (s == prefetch_name(q)) return m = q, true;
+    return false;
+}
+
+bool parse_prefill(const std::string &s, PrefillMode &m) {
+    for (PrefillMode q : {PrefillMode::kSkip, PrefillMode::kWarm, PrefillMode::kCount})
+        if (s == prefill_name(q)) return m = q, true;
     return false;
 }
 
@@ -501,6 +525,8 @@ std::string sim_report_json(const RouteTrace &t, const std::vector<SimResult> &r
              std::to_string(c.prefetch == PrefetchMode::kNone ? 0 : c.prefetch == PrefetchMode::kLookahead ? c.prefetch_n : h.top_k) + ",\n";
         j += "      \"demote_wrong\": " + std::string(c.demote_wrong && c.policy != Policy::kBelady ? "true" : "false") + ",\n";
         j += "      \"hold_guesses\": " + std::string(c.hold_guesses ? "true" : "false") + ",\n";
+        // A run that skips the prefill records reports as before.
+        if (c.prefill != PrefillMode::kSkip) j += "      \"prefill\": " + quote(prefill_name(c.prefill)) + ",\n";
         j += "      \"warmup_tokens\": " + u64(c.warmup_tokens) + ",\n";
         j += "      \"slot_bytes\": " + u64(c.slot_bytes) + ",\n";
         j += "      \"tokens\": " + u64(r.tokens) + ",\n";
