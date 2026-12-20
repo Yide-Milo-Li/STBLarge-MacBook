@@ -89,7 +89,7 @@ The timing runs decode the check 1 prompt and its 256 tokens, 299 positions, thr
 | `38fdcdf` | GD | 45.7, 54.0, 93.9, 135.2 | 43.7, 45.8, 56.8, 81.5 | 29.0, 28.8 |
 | `38fdcdf` | scalar | 49.2, 57.2, 95.4, 135.4 | 47.4, 49.2, 60.4, 86.1 | 32.4, 32.2 |
 
-The first four rows ran in that order in one session, the last two in another half an hour later. `30e79fd` is the review commit that was measured first, kept on the branch `review/p418-api-2`. `38fdcdf` holds the same five commits rebased onto [`f0ca8ab`](https://github.com/Yide-Milo-Li/STBLarge-MacBook/commit/f0ca8ab), another session's change to the MoE kernels, and one more that changes a report only. The second pass is within 1.6 ms of the third in every run.
+The first four rows ran in that order in one session, the last two in another half an hour later. `30e79fd` is the review commit that was measured first, and it is not on the branch. `38fdcdf` holds the same five commits rebased onto [`f0ca8ab`](https://github.com/Yide-Milo-Li/STBLarge-MacBook/commit/f0ca8ab), another session's change to the MoE kernels, and one more that changes a report only. The second pass is within 1.6 ms of the third in every run.
 
 The first pass misses 5,942 of 95,680 lookups, one for each expert the 299 positions use. That is more than the cache holds, so 822 are evicted, and every later pass misses 2,959 again, 9.9 a token. "Warm" on this machine therefore means a full cache and not a cache that holds everything. The first position of a pass from an empty cache takes 600 to 630 ms, which is the largest value of every first pass.
 
