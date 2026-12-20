@@ -1221,6 +1221,7 @@ bool measure_grouped(const Dispatcher &disp, const WeightStore &store, const Sel
     }
     // Alternate order to avoid consistently giving one format the hotter device.
     std::vector<double> raw_grouped_gpu, raw_grouped_wall;
+    uint32_t raw_dispatches = 0, f11_dispatches = 0;
     for (unsigned sample = 0; sample < 16; ++sample) {
         for (bool f11 : {bool(sample % 2), !bool(sample % 2)}) {
             request.slots = f11 ? compressed.data() : raw.data();
@@ -1228,19 +1229,20 @@ bool measure_grouped(const Dispatcher &disp, const WeightStore &store, const Sel
             if (!run_moe_batch(disp, request, ws, ce)) return fail("grouped timing");
             const double wall = std::chrono::duration<double, std::micro>(Clock::now() - start).count();
             if (!compare(columns)) return false;
+            (f11 ? f11_dispatches : raw_dispatches) = ws.dispatches;
             (f11 ? grouped_gpu : raw_grouped_gpu).push_back(ws.gpu_seconds * 1e6 / columns);
             (f11 ? grouped_wall : raw_grouped_wall).push_back(wall / columns);
         }
     }
-    result = {layer, ws.active_experts, ws.grouped_rows, columns, ws.storage.bytes(),
+    result = {layer, ws.active_experts, ws.grouped_rows, columns, ws.storage.bytes() + ws.panels.bytes(),
               compute_mean(serial_gpu), compute_mean(serial_wall), compute_mean(grouped_gpu), compute_mean(grouped_wall),
               max_weight_ulp, compute_mean(fused_wall)};
     stats.push_back(summarize_samples("B1_dynamic_bf16" + suffix, 1, 1, 24, bf16_gpu, bf16_wall));
-    stats.push_back(summarize_samples("grouped_dynamic_bf16" + suffix, columns, 1, ws.dispatches,
+    stats.push_back(summarize_samples("grouped_dynamic_bf16" + suffix, columns, 1, raw_dispatches,
                                       raw_grouped_gpu, raw_grouped_wall));
     stats.push_back(summarize_samples("B1_dynamic_gd" + suffix, 1, 1, 24, serial_gpu, serial_wall));
     stats.push_back(summarize_samples("B1_dynamic_host" + suffix, 1, 1, 23, host_gpu, host_wall));
-    stats.push_back(summarize_samples("grouped_dynamic" + suffix, columns, 1, ws.dispatches, grouped_gpu, grouped_wall));
+    stats.push_back(summarize_samples("grouped_dynamic" + suffix, columns, 1, f11_dispatches, grouped_gpu, grouped_wall));
     printf("PASS L%u: %u columns, %u experts, %u grouped rows, %.2fx wall throughput, %.2fx GPU throughput\n",
            layer, columns, ws.active_experts, ws.grouped_rows, result.serial_wall_us / result.grouped_wall_us,
            result.serial_gpu_us / result.grouped_gpu_us);

@@ -250,7 +250,10 @@ void run(int argc, char **argv) {
     cfg.capacity = experts;
     cfg.pinned_routes = experts / ranks;
     require(ExpertStream::open(*d, *store, cfg, stream, error), "open expert stream");
-    std::cout << "{\"kind\":\"phase3_grouped_v1\",\"device\":" << report::json_escape(d->device_caps().name)
+    const auto kind = d->has_bf16_panels() ? "phase3_grouped_v4" :
+                      d->has_f11_panels() ? "phase3_grouped_v3" :
+                      d->has_intermediate_mc_widths() ? "phase3_grouped_v2" : "phase3_grouped_v1";
+    std::cout << "{\"kind\":\"" << kind << "\",\"device\":" << report::json_escape(d->device_caps().name)
               << ",\"revision\":" << report::json_escape(STBL_REPO_REVISION)
               << ",\"checkpoint\":" << report::json_escape(rev.expected)
               << ",\"kernel\":\"" << d->compiler_settings().kernel_sha256 << "\",\"trace\":\"" << trace_sha

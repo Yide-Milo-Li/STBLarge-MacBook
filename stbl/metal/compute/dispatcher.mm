@@ -10,6 +10,7 @@ using StblMTLBuffer = id<MTLBuffer>;
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -216,9 +217,15 @@ struct GemvBatchMcParams {
     uint32_t k;
     uint32_t output_flags;
     uint32_t count;
-    GemvBatchMcSlot slots[8];
+    GemvBatchMcSlot slots[Dispatcher::kMaxMcBatch];
 };
-static_assert(sizeof(GemvBatchMcParams) == 536, "GemvBatchMcParams layout");
+static_assert(sizeof(GemvBatchMcParams) == 2072, "GemvBatchMcParams layout");
+
+// Match gemv_mc's SIMD groups. Through 12 columns a group owns four
+// rows and all columns. Above that it owns eight rows and eight columns.
+constexpr NSUInteger mc_threads(uint32_t nc) {
+    return nc <= 8 ? 64u : nc == 12 ? 128u : nc * 8u;
+}
 
 struct WeightedSumCombineMcParams {
     uint64_t in_offset_bytes;
@@ -748,8 +755,12 @@ struct Dispatcher::Impl {
     id<MTLComputePipelineState> pso_gemv_bf16_routed = nil;
     id<MTLComputePipelineState> pso_wsum_combine = nil;
     id<MTLComputePipelineState> pso_gemv_f11_w = nil;
-    id<MTLComputePipelineState> pso_gemv_bf16_batched_mc[5] = {};
-    id<MTLComputePipelineState> pso_gemv_f11_batched_mc[5] = {};
+    id<MTLComputePipelineState> pso_gemv_bf16_batched_mc[std::size(kGemvMcWidths)] = {};
+    id<MTLComputePipelineState> pso_gemv_f11_batched_mc[std::size(kGemvMcWidths)] = {};
+    bool intermediate_mc_widths = false;
+    id<MTLComputePipelineState> pso_bf16_pack_panels = nil;
+    id<MTLComputePipelineState> pso_pack_panels = nil;
+    id<MTLComputePipelineState> pso_gemv_panels = nil;
     id<MTLComputePipelineState> pso_wsum_combine_mc = nil;
 
     std::shared_ptr<DispatcherState> state = std::make_shared<DispatcherState>();
@@ -982,9 +993,19 @@ bool Dispatcher::create(const std::string &kernels_path,
             return false;
         }
         if (resident) {
-            for (int mi = 0; mi < 5; ++mi) {
-                const std::string suffix = std::to_string(2u << mi) + "_view";
-                const NSUInteger threads = mi < 3 ? 64u : (mi == 3 ? 128u : 256u);
+            // A previous shader can still serve as a paired benchmark control.
+            impl->intermediate_mc_widths = [impl->library.functionNames containsObject:@"gemv_f11_k_batched_mc6_view"];
+            if ([impl->library.functionNames containsObject:@"f11_pack_panels"] &&
+                (!impl->intermediate_mc_widths || !check_pso(@"f11_pack_panels", 128, impl->pso_pack_panels) ||
+                 !check_pso(@"gemv_panels", 256, impl->pso_gemv_panels))) return false;
+            if ([impl->library.functionNames containsObject:@"bf16_pack_panels"] &&
+                (!impl->pso_gemv_panels || !check_pso(@"bf16_pack_panels", 128, impl->pso_bf16_pack_panels)))
+                return set_err(err, "panels", "incomplete BF16 panel shader");
+            for (size_t mi = 0; mi < std::size(kGemvMcWidths); ++mi) {
+                const uint32_t nc = kGemvMcWidths[mi];
+                if (!impl->intermediate_mc_widths && (nc & (nc - 1))) continue;
+                const std::string suffix = std::to_string(nc) + "_view";
+                const NSUInteger threads = mc_threads(nc);
                 if (!check_pso([NSString stringWithUTF8String:("gemv_bf16_k_batched_mc" + suffix).c_str()],
                                threads, impl->pso_gemv_bf16_batched_mc[mi]) ||
                     !check_pso([NSString stringWithUTF8String:("gemv_f11_k_batched_mc" + suffix).c_str()],
@@ -1061,6 +1082,10 @@ const CompilerSettings &Dispatcher::compiler_settings() const {
 }
 
 bool Dispatcher::has_resident_kernels() const { return impl_->pso_route_select != nil; }
+
+bool Dispatcher::has_intermediate_mc_widths() const { return impl_->intermediate_mc_widths; }
+bool Dispatcher::has_bf16_panels() const { return impl_->pso_bf16_pack_panels != nil; }
+bool Dispatcher::has_f11_panels() const { return impl_->pso_gemv_panels != nil; }
 
 bool Dispatcher::has_phase0_controls() const {
     return impl_->phase0_library != nil;
@@ -2405,8 +2430,8 @@ bool Dispatcher::encode_gemv_f11_w(CommandBatch &batch,
 }
 
 static int mc_index_for_nc(uint32_t nc) {
-    for (int i = 0; i < 5; ++i) {
-        if (nc == (2u << i)) return i;
+    for (size_t i = 0; i < std::size(kGemvMcWidths); ++i) {
+        if (nc == kGemvMcWidths[i]) return static_cast<int>(i);
     }
     return -1;
 }
@@ -2426,19 +2451,31 @@ bool Dispatcher::encode_gemv_mc(CommandBatch &batch,
 bool Dispatcher::encode_gemv_batch_mc(CommandBatch &batch,
                                       const GemvBatchMcView &view,
                                       const ProjectionBuffers *bufs,
-                                      ComputeError &err) const {
+                                      ComputeError &err,
+                                      const DeviceBuffer *panels) const {
     if (!has_resident_kernels()) return set_err(err, "kernels", "resident operations require throughput.metal");
-    if (view.nc == 1u) {
+    if (view.nc == 1u && !panels) {
         return encode_gemv_batch_fused(batch, view.slots, bufs, view.count, err);
     }
     CommandBatch::Impl *b = impl_->open_batch(batch, err);
     if (!b) return false;
-    const int mi = mc_index_for_nc(view.nc);
-    if (mi < 0 || !view.slots || !bufs || view.count == 0 || view.count > 8u) {
+    const bool is_f11 = view.layout == WeightLayout::kF11K;
+    const bool wide = has_bf16_panels();
+    // Both packers and the panel product require exact grids. Keep indexing
+    // bounded to the two expert shapes and the dense router.
+    if (panels && (!(is_f11 ? has_f11_panels() : wide) || view.count != 1 ||
+                   view.nc < 96 || view.nc > kMaxPanelColumns || view.nc % 32 ||
+                   !((view.rows == 1024 && view.k == 2048) || (view.rows == 2048 && view.k == 512) ||
+                     (!is_f11 && view.rows == 256 && view.k == 2048)))) {
         b->fail_encoding();
-        return set_err(err, "batch", "encode_gemv_batch_mc takes a power of two through 32 for nc and count in 1..8");
+        return set_err(err, "panels", "invalid panel projection");
     }
-    const bool is_f11 = (view.layout == WeightLayout::kF11K);
+    const int mi = mc_index_for_nc(panels ? 32u : view.nc);
+    if (mi < 0 || !impl_->pso_gemv_f11_batched_mc[mi] || !view.slots || !bufs ||
+        !view.count || view.count > (wide ? kMaxMcBatch : 8u)) {
+        b->fail_encoding();
+        return set_err(err, "batch", "unsupported multi-column width or projection count");
+    }
     if (view.layout != WeightLayout::kBf16RowMajor && !is_f11) {
         b->fail_encoding();
         return set_err(err, "layout", "unsupported weight layout for multi-column batch GEMV");
@@ -2497,6 +2534,16 @@ bool Dispatcher::encode_gemv_batch_mc(CommandBatch &batch,
         }
     }
 
+    if (panels) {
+        const uint64_t bytes = (rows_u + view.nc) * k_u * 2;
+        const auto scratch = panels->slice(0, bytes);
+        if (!validate_buffer_slice(scratch, bytes, 16, "panels", err) ||
+            !impl_->check_buf_matches(panels, scratch, "panels", err)) {
+            b->fail_encoding();
+            return false;
+        }
+        du.push_back({scratch, true});
+    }
     if (!disjoint_writes(du.data(), du.size(), err)) {
         b->fail_encoding();
         return false;
@@ -2516,17 +2563,30 @@ bool Dispatcher::encode_gemv_batch_mc(CommandBatch &batch,
                        pv.input.offset_bytes, x_st, has_bf16 ? pv.output_bf16.offset_bytes : 0ull, y16_st,
                        has_f32 ? pv.output_f32.offset_bytes : 0ull, y32_st};
     }
-    b->enc_state.set_pso(b->enc, is_f11 ? impl_->pso_gemv_f11_batched_mc[mi] : impl_->pso_gemv_bf16_batched_mc[mi]);
     b->enc_state.set_buf(b->enc, 0, bufs[0].weights->impl_->mtl_buf);
     b->enc_state.set_buf(b->enc, 1, is_f11 ? bufs[0].exceptions->impl_->mtl_buf : impl_->dummy_buf);
     b->enc_state.set_buf(b->enc, 2, bufs[0].input->impl_->mtl_buf);
+    constexpr size_t legacy_bytes = offsetof(GemvBatchMcParams, slots) + 8 * sizeof(GemvBatchMcSlot);
+    b->enc_state.set_bytes(b->enc, 5, &bp, wide ? sizeof(bp) : legacy_bytes);
+    if (panels) {
+        b->enc_state.set_pso(b->enc, is_f11 ? impl_->pso_pack_panels : impl_->pso_bf16_pack_panels);
+        b->enc_state.set_buf(b->enc, 3, panels->impl_->mtl_buf);
+        const NSUInteger threads = (is_f11 ? rows_u * 8 : rows_u * k_u / 4) + view.nc * k_u / 4;
+        [b->enc dispatchThreadgroups:MTLSizeMake(threads / 128, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        ++b->dispatches;
+        [b->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        b->enc_state.set_pso(b->enc, impl_->pso_gemv_panels);
+        b->enc_state.set_buf(b->enc, 0, panels->impl_->mtl_buf);
+    } else {
+        b->enc_state.set_pso(b->enc, is_f11 ? impl_->pso_gemv_f11_batched_mc[mi] : impl_->pso_gemv_bf16_batched_mc[mi]);
+    }
     b->enc_state.set_buf(b->enc, 3, y16_buf);
     b->enc_state.set_buf(b->enc, 4, y32_buf);
-    b->enc_state.set_bytes(b->enc, 5, &bp, sizeof(bp));
     const NSUInteger tile_rows = view.nc <= 8 ? 8u : 16u;
-    const NSUInteger threads = view.nc <= 8 ? 64u : view.nc * 8u;
+    const NSUInteger threads = panels ? 256 : mc_threads(view.nc);
     const NSUInteger tgs = (rows_u + tile_rows - 1u) / tile_rows;
-    [b->enc dispatchThreadgroups:MTLSizeMake(tgs, view.count, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+    const NSUInteger groups = panels ? view.nc / 32 : view.count;
+    [b->enc dispatchThreadgroups:MTLSizeMake(tgs, groups, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
     append_tile_uses(b->uses, du.data(), du.size());
     b->f11_bindings.insert(b->f11_bindings.end(), new_bindings.begin(), new_bindings.end());
     ++b->dispatches;

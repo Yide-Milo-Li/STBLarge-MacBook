@@ -32,7 +32,7 @@ def decode_routes(data, skip, tokens):
     return [struct.unpack_from("<320H", data, offset + i * stride + 8) for i in range(prefill + skip, prefill + decode)]
 
 
-def counts(routes, layer, width, limit):
+def counts(routes, layer, width, limit, intermediate=False, panels=False, wide=False):
     n = len(routes)
     if width == 1:
         return (math.ceil(n / 40), 10 * n, 8 * n, 8 * n, 8 * n)
@@ -42,20 +42,38 @@ def counts(routes, layer, width, limit):
         hits = Counter(e for row in block for e in row[layer * 8 : layer * 8 + 8])
         unique += len(hits)
         by_width = Counter()
+        runs = reused_tiles = 0
         for count in hits.values():
             full, tail = divmod(count, limit)
             by_width[limit] += full
+            rounded = 0
             if tail:
-                by_width[1 << (tail - 1).bit_length()] += 1
+                rounded = 1 << (tail - 1).bit_length()
+                if intermediate and rounded >= 8 and tail <= 3 * rounded // 4:
+                    rounded = 3 * rounded // 4
+                by_width[rounded] += 1
+            if panels and limit == 32:
+                chunks, rest = divmod(full + (rounded == 32), 16)
+                runs += chunks + (rest >= 3)
+                reused_tiles += chunks * 16 + (rest if rest >= 3 else 0)
         tiles += sum(by_width.values())
         rows += sum(w * t for w, t in by_width.items())
+        # A run uses a separate pack and product for each of gate/up and down.
+        by_width[32] -= reused_tiles
+        dispatches += 4 * runs
         # Four dense projections, two nonlinearities and one gather.
-        dispatches += 4 * math.ceil(len(block) / 256) + 3 + 2 * sum(math.ceil(t / 8) for t in by_width.values())
+        # Dense panel pairs replace two eight-tile batches, preserving the count.
+        dispatches += 4 * math.ceil(len(block) / 256) + 3
+        dispatches += 2 * sum(math.ceil(t / (32 if wide and w > 1 else 8)) for w, t in by_width.items())
     return (math.ceil(n / width), dispatches, unique, tiles, rows)
 
 
 def check(report, trace, kernels):
-    require(report["kind"] == "phase3_grouped_v1", "report kind")
+    require(report["kind"] in {f"phase3_grouped_v{i}" for i in range(1, 5)}, "report kind")
+    intermediate = report["kind"] != "phase3_grouped_v1"
+    wide = report["kind"] == "phase3_grouped_v4"
+    panels = wide or report["kind"] == "phase3_grouped_v3"
+    require(wide == (b"kernel void bf16_pack_panels(" in kernels), "batch version does not match shader")
     require(re.fullmatch(r"[0-9a-f]{40}(-dirty)?", report["revision"]) and report["device"], "build")
     require(report["kernel"] == hashlib.sha256(kernels).hexdigest(), "shader hash")
     require(report["trace"] == hashlib.sha256(trace).hexdigest(), "trace hash")
@@ -76,7 +94,9 @@ def check(report, trace, kernels):
     quiet_pairs = []
     it = iter(samples)
     for layer in range(layers):
-        expected = {cell: counts(routes, layer, *cell) for cell in cells}
+        expected = {
+            cell: counts(routes, layer, *cell, intermediate=intermediate, panels=panels, wide=wide) for cell in cells
+        }
         digest = None
         pairs = {cell: [] for cell in cells}
         for run in range(passes):

@@ -364,7 +364,10 @@ struct F11WView {
     BufferSlice output_f32;
 };
 
-// Multi-column views support powers of two through 32.
+// Width one uses the single-column path. Older throughput shaders expose
+// only the powers of two in this list.
+inline constexpr uint32_t kGemvMcWidths[] = {2, 4, 6, 8, 12, 16, 24, 32};
+
 struct GemvMcView {
     ProjectionView base;  // single-column descriptor; input/output slices must span all nc columns
     uint32_t nc = 1;

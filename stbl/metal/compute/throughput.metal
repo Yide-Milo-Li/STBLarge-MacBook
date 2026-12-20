@@ -205,8 +205,11 @@ inline uint4 f11_dec4_hi(uint raw, uint c12, uint base, uint win, thread uint& c
     // base + code is at most 255 for a code below 7 (records keep base <= 249).
     const uint4 exp8 = select(uint4(base) + code, exc_exp, is_exc);
     cursor += before.w + ex.w;
-    const uint4 r_hi = uint4(raw << 24u, raw << 16u, raw << 8u, raw);
-    return (r_hi & 0x80000000u) | (exp8 << 23u) | ((r_hi >> 8u) & 0x007f0000u);
+    // Put each sign in bit 31. An arithmetic shift keeps it there
+    // while moving the mantissa to 22:16. Discard the replicated bits
+    // in the exponent field before inserting the decoded exponent.
+    const int4 r_hi = as_type<int4>(uint4(raw << 24u, raw << 16u, raw << 8u, raw));
+    return (uint4(r_hi >> 8) & 0x807f0000u) | (exp8 << 23u);
 }
 
 // Overflow-free branchless RecK prefix exception-count sum for lane j in 0..7.
@@ -1461,113 +1464,78 @@ struct GemvBatchMcParams {
     uint k;
     uint output_flags;
     uint count;
-    GemvBatchMcSlot slots[8];
+    GemvBatchMcSlot slots[32];
 };
 
-inline uint4 unpack_c12_q(uint q, uint2 p0, uint2 p1, uint2 p2) {
-    if (q == 0u) {
-        return uint4(p0.x & 0xfffu, (p0.x >> 12u) & 0xfffu, ((p0.x >> 24u) | (p0.y << 8u)) & 0xfffu, (p0.y >> 4u) & 0xfffu);
-    } else if (q == 1u) {
-        return uint4((p0.y >> 16u) & 0xfffu, ((p0.y >> 28u) | (p1.x << 4u)) & 0xfffu, (p1.x >> 8u) & 0xfffu, ((p1.x >> 20u) | (p1.y << 12u)) & 0xfffu);
-    } else if (q == 2u) {
-        return uint4(p1.y & 0xfffu, (p1.y >> 12u) & 0xfffu, ((p1.y >> 24u) | (p2.x << 8u)) & 0xfffu, (p2.x >> 4u) & 0xfffu);
-    } else {
-        return uint4((p2.x >> 16u) & 0xfffu, ((p2.x >> 28u) | (p2.y << 4u)) & 0xfffu, (p2.y >> 8u) & 0xfffu, p2.y >> 20u);
-    }
+// Each lane owns 24 bytes of codes per segment. Read exactly the six
+// bytes for the current 16 weights, including the last group of lane 7.
+// Group starts are only two-byte aligned. Each component supplies the
+// low 12 bits consumed by the four 3-bit extracts in the decoder.
+inline uint4 f11_k_codes(device const uchar* seg, uint j, uint q) {
+    device const ushort* cp = (device const ushort*)(seg + 512u + j * 24u + q * 6u);
+    const uint lo = cp[0], mid = cp[1], hi = cp[2];
+    return uint4(lo, (lo >> 12u) | (mid << 4u), (mid >> 8u) | (hi << 8u), hi >> 4u) & 0xfffu;
 }
 
 inline float4 widen_bf16(ushort4 x) {
-    return as_type<float4>(uint4(x) << 16u);
+    return float4(as_type<bfloat4>(x));
 }
 
-// Eight lanes own one output row. Each SIMD group computes a different set of
-// columns using the same decoded rows. Alternate two tiles so the barrier that
-// publishes the next tile also protects the previous tile from being overwritten.
-template <uint NC, uint NR, uint C, bool F11>
-inline void gemv_mc(device const uchar* weights, device const uchar* exceptions,
-                    device const uchar* inputs, device uchar* y16, device uchar* y32,
-                    GemvBatchMcSlot sl, uint rows, uint k, uint flags, uint group,
-                    uint sg, uint lane, threadgroup float4* wt, threadgroup float4* xt) {
-    const uint first = group * (4u * NR);
-    const uint j = lane & 7u;
-    const uint row = min(first + 4u * sg + (lane >> 3), rows - 1u);
-    const uint segments = k >> 9;
-    const ulong pitch = ulong(segments) * 704ul;
-    device const uchar* w = weights + sl.w_offset_bytes;
-    device const ushort4* x = (device const ushort4*)(inputs + sl.x_offset_bytes);
-    device const uint* esc = (device const uint*)exceptions;
-    uint base = 0u, cursor = 0u;
-    if (F11 && sg < NR) {
-        const uint4 rec = ((device const uint4*)(w + ulong(rows) * pitch))[row];
-        base = rec.y & 255u;
-        cursor = uint(ulong(rec.x) - sl.exc_base_sub) + f11_reck_cursor_offset(rec, j);
-    }
-    float4 sums[NR][C] = {};
-    for (uint s = 0u; s < segments; ++s) {
-        device const uchar* seg = w + ulong(row) * pitch + ulong(s) * 704ul;
-        uint2 p0 = 0, p1 = 0, p2 = 0;
-        if (F11 && sg < NR) {
-            device const uint2* cp = (device const uint2*)(seg + 512u + j * 24u);
-            p0 = cp[0]; p1 = cp[1]; p2 = cp[2];
-        }
-        for (uint q = 0u; q < 4u; ++q) {
-            uint4 raw = 0, codes = 0;
-            if (F11 && sg < NR) {
-                raw = ((device const uint4*)seg)[q * 8u + j];
-                codes = unpack_c12_q(q, p0, p1, p2);
-            }
-            for (uint h = 0u; h < 2u; ++h) {
-                const uint offset = s * 128u + q * 32u + h * 16u + j;
-                threadgroup float4* ws = wt + h * NR * 64u;
-                threadgroup float4* xs = xt + h * NC * 16u;
-                const uint col = (sg * 32u + lane) >> 3;
-                if (col < NC) {
-                    const ulong xi = ulong(col) * (sl.x_col_stride_bytes >> 3u) + offset;
-                    xs[col * 16u + j] = widen_bf16(x[xi]);
-                    xs[col * 16u + j + 8u] = widen_bf16(x[xi + 8ul]);
-                }
-                if (sg < NR) {
-                    #pragma unroll
-                    for (uint b = 0u; b < 2u; ++b) {
-                        float4 wf;
-                        if (F11) {
-                            const uint wi = cursor >> 2;
-                            const uint win = f11_window_from_words(esc[wi], esc[wi + 1u], cursor);
-                            const uint index = 2u * h + b;
-                            wf = as_type<float4>(f11_dec4_hi(raw[index], codes[index], base, win, cursor));
-                        } else {
-                            const ulong wi = ulong(row) * (k >> 2) + offset + 8u * b;
-                            wf = widen_bf16(((device const ushort4*)w)[wi]);
-                        }
-                        ws[sg * 64u + b * 32u + lane] = wf;
-                    }
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                #pragma unroll
-                for (uint b = 0; b < 2; ++b) {
-                    #pragma unroll
-                    for (uint c = 0; c < C; ++c) {
-                        const float4 xv = xs[(sg * C + c) * 16u + b * 8u + j];
-                        #pragma unroll
-                        for (uint r = 0; r < NR; ++r)
-                            sums[r][c] = fma(xv, ws[r * 64u + b * 32u + lane], sums[r][c]);
-                    }
-                }
-            }
-        }
-    }
-    #pragma unroll
-    for (uint r = 0; r < NR; ++r) {
-        const uint out_row = first + r * 4u + (lane >> 3);
+// Decode one K quartet and advance the lane's exception cursor.
+inline float4 mc_decode(uint raw, uint codes, uint base, device const uint* esc, thread uint& cursor) {
+    const uint wi = cursor >> 2;
+    const uint win = f11_window_from_words(esc[wi], esc[wi + 1u], cursor);
+    return as_type<float4>(f11_dec4_hi(raw, codes, base, win, cursor));
+}
+
+// A pair exchanges the half that its partner owns. Keep the low-K
+// operand on the left even when the high lane owns the result. Make
+// each step a constant so the compiler can scalarize the accumulators.
+template <uint step, uint L>
+inline void mc_fold(thread float4 (&sums)[L], uint lane) {
+    constexpr uint count = L * step / 32u;
+    if (count) {
         #pragma unroll
-        for (uint c = 0; c < C; ++c) {
-            float4 v = sums[r][c];
-            v += simd_shuffle_xor(v, 4);
-            v += simd_shuffle_xor(v, 2);
-            v += simd_shuffle_xor(v, 1);
-            if (j == 0u && out_row < rows) {
-                const float sum = (v.x + v.z) + (v.y + v.w);
-                const ulong col = sg * C + c;
+        for (uint i = 0; i < count; ++i) {
+            const float4 lo = sums[i], hi = sums[i + count];
+            const bool upper = (lane & step) != 0u;
+            const float4 peer = simd_shuffle_xor(upper ? lo : hi, step);
+            sums[i] = (upper ? peer : lo) + (upper ? hi : peer);
+        }
+    } else {
+        sums[0] += simd_shuffle_xor(sums[0], step);
+    }
+}
+
+// Transpose four K-adjacent values per lane into four adjacent rows (or
+// columns) at a fixed K. Each lane writes a different scalar address.
+template <typename Scalar, typename Vector>
+inline void mc_store(threadgroup Vector* tile, uint group, uint lane, uint block, Vector v) {
+    threadgroup Scalar* dst = (threadgroup Scalar*)(tile + group * 128u + block * 32u);
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i)
+        dst[((lane & 7u) * 4u + i) * 4u + (lane >> 3u)] = v[i];
+}
+
+template <uint M, uint W, uint L>
+inline void mc_finish(thread float4 (&sums)[L], uint lane, uint first, uint sr, uint sc, uint rows,
+                      uint flags, GemvBatchMcSlot sl, device uchar* y16, device uchar* y32) {
+    // XOR 16, 8, 4 reduces the original eight lanes. XOR 2, 1 completes
+    // (x + z) + (y + w). Each pair keeps opposite halves of the output
+    // tile, so only the last steps have to duplicate a partial sum.
+    mc_fold<16, L>(sums, lane);
+    mc_fold<8, L>(sums, lane);
+    mc_fold<4, L>(sums, lane);
+    mc_fold<2, L>(sums, lane);
+    mc_fold<1, L>(sums, lane);
+    const uint index = lane / (32u / L);
+    if (lane % (32u / L) == 0u && index < M * W) {
+        const ulong col = sc + index % W;
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) {
+            const uint out_row = first + (sr + index / W) * 4u + i;
+            if (out_row < rows) {
+                const float sum = sums[0][i];
                 if (flags & 1u)
                     ((device ushort*)(y16 + sl.y_bf16_offset_bytes + col * sl.y_bf16_col_stride_bytes))[out_row] =
                         f32_to_bf16_rne(sum);
@@ -1578,33 +1546,333 @@ inline void gemv_mc(device const uchar* weights, device const uchar* exceptions,
     }
 }
 
-#define STBL_MC(NAME, NC, NR, C, F11)                                                \
-kernel void NAME(device const uchar* w [[buffer(0)]],                                \
-                 device const uchar* esc [[buffer(1)]],                              \
-                 device const uchar* x [[buffer(2)]],                                \
-                 device uchar* y16 [[buffer(3)]],                                    \
-                 device uchar* y32 [[buffer(4)]],                                    \
-                 constant GemvBatchMcParams& p [[buffer(5)]],                     \
-                 uint2 group [[threadgroup_position_in_grid]],                       \
-                 uint sg [[simdgroup_index_in_threadgroup]],                         \
-                 uint lane [[thread_index_in_simdgroup]]) {                          \
-    threadgroup float4 wt[2 * NR * 64], xt[2 * NC * 16];                             \
-    gemv_mc<NC, NR, C, F11>(w, esc + p.exc_offset_bytes, x, y16, y32,                \
-                             p.slots[group.y], p.rows, p.k, p.output_flags,          \
-                             group.x, sg, lane, wt, xt);                             \
+// F11 projections with at least six columns alternate two 128-K tiles.
+// Decoded weights have zero low bits, so both copies of W together
+// occupy the same space as one FP32 tile.
+template <bool DoubleBuffer>
+struct McStage {
+    using Vector = float4;
+    using Scalar = float;
+    enum : uint { banks = 1 };
+    static inline float4 pack(float4 v) { return v; }
+    static inline float4 load(float4 v) { return v; }
+};
+
+template <>
+struct McStage<true> {
+    using Vector = ushort4;
+    using Scalar = ushort;
+    enum : uint { banks = 2 };
+    static inline ushort4 pack(float4 v) { return ushort4(as_type<uint4>(v) >> 16u); }
+    static inline float4 load(ushort4 v) { return widen_bf16(v); }
+};
+
+template <uint NC, bool F11>
+using McTile = McStage<F11 && NC >= 6>;
+
+// Transpose four columns at a time. Replicate the last available
+// column into any unused components at widths two and six.
+template <uint NC>
+inline void mc_stage_x(threadgroup ushort4* tile, device const ushort4* x, ulong stride,
+                       uint xg, uint lane, uint offset) {
+    const uint col = min(xg * 4u + (lane >> 3u), NC - 1u);
+    const ulong xi = ulong(col) * stride + offset;
+    #pragma unroll
+    for (uint b = 0; b < 4; ++b)
+        mc_store<ushort>(tile, xg, lane, b, x[xi + 8ul * b]);
 }
 
-STBL_MC(gemv_f11_k_batched_mc2_view, 2, 2, 1, true)
-STBL_MC(gemv_f11_k_batched_mc4_view, 4, 2, 2, true)
-STBL_MC(gemv_f11_k_batched_mc8_view, 8, 2, 4, true)
-STBL_MC(gemv_f11_k_batched_mc16_view, 16, 4, 4, true)
-STBL_MC(gemv_f11_k_batched_mc32_view, 32, 4, 4, true)
-STBL_MC(gemv_bf16_k_batched_mc2_view, 2, 2, 1, false)
-STBL_MC(gemv_bf16_k_batched_mc4_view, 4, 2, 2, false)
-STBL_MC(gemv_bf16_k_batched_mc8_view, 8, 2, 4, false)
-STBL_MC(gemv_bf16_k_batched_mc16_view, 16, 4, 4, false)
-STBL_MC(gemv_bf16_k_batched_mc32_view, 32, 4, 4, false)
+// Each SIMD lane owns one of the 32 independent K chains, in the same
+// order as the eight float4 accumulators of a single-column projection.
+// A SIMD group computes M groups of four output rows and W columns.
+template <uint M, uint W, uint L, typename Stage>
+inline void mc_accumulate(thread float4 (&sums)[L], threadgroup const typename Stage::Vector* wtile,
+                          threadgroup const ushort4* xtile, uint sr, uint sc, uint lane) {
+    #pragma unroll
+    for (uint b = 0; b < 4; ++b) {
+        #pragma unroll
+        for (uint r = 0; r < M; ++r) {
+            const float4 wf = Stage::load(wtile[(sr + r) * 128u + b * 32u + lane]);
+            #pragma unroll
+            for (uint c = 0; c < (W + 3) / 4; ++c) {
+                const float4 xv = widen_bf16(xtile[(sc / 4u + c) * 128u + b * 32u + lane]);
+                #pragma unroll
+                for (uint i = 0; i < 4u && 4u * c + i < W; ++i) {
+                    const uint p = r * W + 4u * c + i;
+                    sums[p] = fma(float4(xv[i]), wf, sums[p]);
+                }
+            }
+        }
+    }
+}
+
+template <uint NC, uint NR, bool F11, bool SingleSegment>
+inline void gemv_mc(device const uchar* weights, device const uchar* exceptions,
+                    device const uchar* inputs, device uchar* y16, device uchar* y32,
+                    GemvBatchMcSlot sl, uint rows, uint k, uint flags, uint group,
+                    uint sg, uint lane, threadgroup typename McTile<NC, F11>::Vector* wt,
+                    threadgroup ushort4* xt) {
+    using Stage = McTile<NC, F11>;
+    constexpr uint XGroups = (NC + 3) / 4;
+    constexpr uint W = NC >= 16 ? 8 : NC;
+    constexpr uint M = NC >= 16 ? 2 : 1;
+    // Keep the butterfly a power of two. For 6 and 12 columns only
+    // the temporary reduction has extra entries. No FMA or output uses them.
+    constexpr uint L = M * (W == 6 ? 8 : W == 12 ? 16 : W);
+    const uint sr = (sg % (NR / M)) * M;
+    const uint sc = (sg / (NR / M)) * W;
+    const uint first = group * (4u * NR);
+    const uint j = lane & 7u;
+    const uint out_row = first + 4u * sg + (lane >> 3);
+    const uint row = min(out_row, rows - 1u);
+    // The routed F11 down projection has exactly one 512-value segment.
+    // Specializing it makes the row pitch and decoder loop bound constant.
+    const uint segments = SingleSegment ? 1u : k >> 9;
+    const ulong pitch = ulong(segments) * 704ul;
+    device const uchar* w = weights + sl.w_offset_bytes;
+    device const ushort4* x = (device const ushort4*)(inputs + sl.x_offset_bytes);
+    device const uint* esc = (device const uint*)exceptions;
+    uint base = 0u, cursor = 0u;
+    if (F11 && sg < NR) {
+        const uint4 rec = ((device const uint4*)(w + ulong(rows) * pitch))[row];
+        base = rec.y & 255u;
+        cursor = uint(ulong(rec.x) - sl.exc_base_sub) + f11_reck_cursor_offset(rec, j);
+    }
+    if (F11 && NC == 2) {
+        // Eight lanes own one row. Reuse each decoded quartet for both
+        // inputs without a transpose or a threadgroup rendezvous.
+        float4 acc[2] = {};
+        for (uint s = 0; s < segments; ++s) {
+            device const uchar* seg = w + ulong(row) * pitch + ulong(s) * 704ul;
+            #pragma unroll 1
+            for (uint q = 0; q < 4; ++q) {
+                const uint4 raw = ((device const uint4*)seg)[q * 8u + j];
+                const uint4 codes = f11_k_codes(seg, j, q);
+                float4 decoded[4];
+                #pragma unroll
+                for (uint b = 0; b < 4; ++b)
+                    decoded[b] = mc_decode(raw[b], codes[b], base, esc, cursor);
+                #pragma unroll
+                for (uint c = 0; c < 2; ++c) {
+                    const ulong xi = ulong(c) * (sl.x_col_stride_bytes >> 3u) + s * 128u + q * 32u + j;
+                    #pragma unroll
+                    for (uint b = 0; b < 4; ++b)
+                        acc[c] = fma(widen_bf16(x[xi + 8u * b]), decoded[b], acc[c]);
+                }
+            }
+        }
+        // Match the single-column reduction, including the final component pairs.
+        #pragma unroll
+        for (uint c = 0; c < 2; ++c) {
+            float4 v = acc[c];
+            v += simd_shuffle_xor(v, 4);
+            v += simd_shuffle_xor(v, 2);
+            v += simd_shuffle_xor(v, 1);
+            if (j == 0 && out_row < rows) {
+                const float sum = (v.x + v.z) + (v.y + v.w);
+                if (flags & 1u)
+                    ((device ushort*)(y16 + sl.y_bf16_offset_bytes + c * sl.y_bf16_col_stride_bytes))[row] =
+                        f32_to_bf16_rne(sum);
+                if (flags & 2u)
+                    ((device float*)(y32 + sl.y_f32_offset_bytes + c * sl.y_f32_col_stride_bytes))[row] = sum;
+            }
+        }
+        return;
+    }
+    constexpr bool overlap = F11 && (NC == 24 || NC == 32);
+    float4 sums[L] = {};
+    for (uint s = 0u; s < segments; ++s) {
+        device const uchar* seg = w + ulong(row) * pitch + ulong(s) * 704ul;
+        for (uint q = 0u; q < 4u; ++q) {
+            // Four tiles per segment keep the bank alternation across segments.
+            const uint bank = q % Stage::banks;
+            auto wtile = wt + bank * NR * 128u;
+            auto xtile = xt + bank * XGroups * 128u;
+            const uint offset = s * 128u + q * 32u + j;
+            const ulong stride = sl.x_col_stride_bytes >> 3u;
+            if (!overlap && sg < XGroups) mc_stage_x<NC>(xtile, x, stride, sg, lane, offset);
+            if (sg < NR) {
+                uint4 raw = 0, codes = 0;
+                if (F11) {
+                    raw = ((device const uint4*)seg)[q * 8u + j];
+                    codes = f11_k_codes(seg, j, q);
+                }
+                #pragma unroll
+                for (uint b = 0; b < 4; ++b) {
+                    float4 wf;
+                    if (F11) {
+                        wf = mc_decode(raw[b], codes[b], base, esc, cursor);
+                    } else {
+                        const ulong wi = ulong(row) * (k >> 2) + offset + 8u * b;
+                        wf = widen_bf16(((device const ushort4*)w)[wi]);
+                    }
+                    mc_store<typename Stage::Scalar>(wtile, sg, lane, b, Stage::pack(wf));
+                }
+            }
+            // Consume K-128 while staging K. No lane reads the bank being
+            // filled, and the publish barrier retires all previous readers.
+            if (overlap && (s || q)) {
+                const uint prev = bank ^ 1u;
+                mc_accumulate<M, W, L, Stage>(sums, wt + prev * NR * 128u, xt + prev * XGroups * 128u,
+                                              sr, sc, lane);
+            }
+            if (overlap && sg >= NR) {
+                // The four weight groups decode F11. Each remaining group
+                // stages three groups of columns at width 24 or two at 32.
+                constexpr uint copies = NC == 24 ? 3u : 2u;
+                #pragma unroll
+                for (uint i = 0; i < copies; ++i)
+                    mc_stage_x<NC>(xtile, x, stride, (sg - NR) * copies + i, lane, offset);
+            }
+            // Publish all 128 K values before the outer products.
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (!overlap) mc_accumulate<M, W, L, Stage>(sums, wtile, xtile, sr, sc, lane);
+            // With two banks the next publish barrier also completes all
+            // reads of this bank before any group can overwrite it.
+            if (Stage::banks == 1) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    // Four tiles per segment leave the final tile in bank one.
+    if (overlap) {
+        mc_accumulate<M, W, L, Stage>(sums, wt + NR * 128u, xt + XGroups * 128u, sr, sc, lane);
+    }
+    mc_finish<M, W, L>(sums, lane, first, sr, sc, rows, flags, sl, y16, y32);
+}
+
+#define STBL_MC(NAME, NC, NR, F11)                                                            \
+kernel void NAME(device const uchar* w [[buffer(0)]],                                         \
+                 device const uchar* esc [[buffer(1)]],                                       \
+                 device const uchar* x [[buffer(2)]],                                         \
+                 device uchar* y16 [[buffer(3)]],                                             \
+                 device uchar* y32 [[buffer(4)]],                                             \
+                 constant GemvBatchMcParams& p [[buffer(5)]],                                 \
+                 uint2 group [[threadgroup_position_in_grid]],                                \
+                 uint sg [[simdgroup_index_in_threadgroup]],                                  \
+                 uint lane [[thread_index_in_simdgroup]]) {                                   \
+    using Stage = McTile<NC, F11>;                                                            \
+    threadgroup Stage::Vector wt[Stage::banks * NR * 128];                                    \
+    threadgroup ushort4 xt[Stage::banks * ((NC + 3) / 4) * 128];                              \
+    const GemvBatchMcSlot sl = p.slots[group.y];                                              \
+    if (F11 && p.k == 512u)                                                                   \
+        gemv_mc<NC, NR, F11, true>(w, esc + p.exc_offset_bytes, x, y16, y32, sl,              \
+                                   p.rows, p.k, p.output_flags, group.x, sg, lane, wt, xt);   \
+    else                                                                                      \
+        gemv_mc<NC, NR, F11, false>(w, esc + p.exc_offset_bytes, x, y16, y32, sl,             \
+                                    p.rows, p.k, p.output_flags, group.x, sg, lane, wt, xt);  \
+}
+
+STBL_MC(gemv_f11_k_batched_mc2_view, 2, 2, true)
+STBL_MC(gemv_f11_k_batched_mc4_view, 4, 2, true)
+STBL_MC(gemv_f11_k_batched_mc6_view, 6, 2, true)
+STBL_MC(gemv_f11_k_batched_mc8_view, 8, 2, true)
+STBL_MC(gemv_f11_k_batched_mc12_view, 12, 4, true)
+STBL_MC(gemv_f11_k_batched_mc16_view, 16, 4, true)
+STBL_MC(gemv_f11_k_batched_mc24_view, 24, 4, true)
+STBL_MC(gemv_f11_k_batched_mc32_view, 32, 4, true)
+STBL_MC(gemv_bf16_k_batched_mc2_view, 2, 2, false)
+STBL_MC(gemv_bf16_k_batched_mc4_view, 4, 2, false)
+STBL_MC(gemv_bf16_k_batched_mc6_view, 6, 2, false)
+STBL_MC(gemv_bf16_k_batched_mc8_view, 8, 2, false)
+STBL_MC(gemv_bf16_k_batched_mc12_view, 12, 4, false)
+STBL_MC(gemv_bf16_k_batched_mc16_view, 16, 4, false)
+STBL_MC(gemv_bf16_k_batched_mc24_view, 24, 4, false)
+STBL_MC(gemv_bf16_k_batched_mc32_view, 32, 4, false)
 #undef STBL_MC
+
+// A panel holds eight rows (or input columns) interleaved at each K.
+// Keep the original BF16 words, including signed zeros and subnormals.
+inline void panel_store(device ushort* dst, uint row, uint k, uint at, ushort4 v) {
+    const uint start = (row & ~7u) * k + (row & 7u) + at * 8u;
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) dst[start + i * 8u] = v[i];
+}
+
+// One dispatch packs a single expert and its entire run of 32-column tiles.
+// The grid covers eight lanes per weight row followed by one per input ushort4.
+kernel void f11_pack_panels(device const uchar* weights [[buffer(0)]],
+                            device const uchar* exceptions [[buffer(1)]],
+                            device const uchar* inputs [[buffer(2)]],
+                            device ushort* panels [[buffer(3)]],
+                            constant GemvBatchMcParams& p [[buffer(5)]],
+                            uint tid [[thread_position_in_grid]]) {
+    const GemvBatchMcSlot sl = p.slots[0];
+    if (tid >= p.rows * 8u) {
+        const uint t = tid - p.rows * 8u;
+        const uint col = t / (p.k / 4u), j = t % (p.k / 4u);
+        device const uchar* x = inputs + sl.x_offset_bytes + col * sl.x_col_stride_bytes;
+        panel_store(panels + p.rows * p.k, col, p.k, j * 4u, ((device const ushort4*)x)[j]);
+        return;
+    }
+    const uint row = tid >> 3, j = tid & 7u;
+    const uint segments = p.k >> 9, pitch = segments * 704u;
+    device const uchar* w = weights + sl.w_offset_bytes;
+    device const uint* esc = (device const uint*)(exceptions + p.exc_offset_bytes);
+    const uint4 rec = ((device const uint4*)(w + p.rows * pitch))[row];
+    const uint base = rec.y & 255u;
+    uint cursor = uint(ulong(rec.x) - sl.exc_base_sub) + f11_reck_cursor_offset(rec, j);
+    for (uint s = 0; s < segments; ++s) {
+        device const uchar* seg = w + row * pitch + s * 704u;
+        for (uint q = 0; q < 4; ++q) {
+            const uint4 raw = ((device const uint4*)seg)[q * 8u + j];
+            const uint4 codes = f11_k_codes(seg, j, q);
+            #pragma unroll
+            for (uint b = 0; b < 4; ++b) {
+                const uint wi = cursor >> 2;
+                const uint win = f11_window_from_words(esc[wi], esc[wi + 1u], cursor);
+                const ushort4 bits = ushort4(f11_dec4(raw[b], codes[b], base, win, cursor));
+                panel_store(panels, row, p.k, s * 512u + q * 128u + b * 32u + j * 4u, bits);
+            }
+        }
+    }
+}
+
+// Shared projections reuse the same panel product. One thread copies four
+// unmodified BF16 words from either the matrix or a strided input column.
+kernel void bf16_pack_panels(device const uchar* weights [[buffer(0)]],
+                             device const uchar* inputs [[buffer(2)]],
+                             device ushort* panels [[buffer(3)]],
+                             constant GemvBatchMcParams& p [[buffer(5)]],
+                             uint tid [[thread_position_in_grid]]) {
+    const GemvBatchMcSlot sl = p.slots[0];
+    const uint row = tid / (p.k / 4u), j = tid % (p.k / 4u);
+    device const uchar* src = row < p.rows
+        ? weights + sl.w_offset_bytes + row * p.k * 2u
+        : inputs + sl.x_offset_bytes + (row - p.rows) * sl.x_col_stride_bytes;
+    panel_store(panels, row, p.k, j * 4u, ((device const ushort4*)src)[j]);
+}
+
+// Each SIMD group reads two panels directly and owns an 8 by 8 output.
+// Lanes retain the same 32 independent chains as gemv_mc.
+kernel void gemv_panels(device const ushort4* panels [[buffer(0)]],
+                        device uchar* y16 [[buffer(3)]],
+                        device uchar* y32 [[buffer(4)]],
+                        constant GemvBatchMcParams& p [[buffer(5)]],
+                        uint2 group [[threadgroup_position_in_grid]],
+                        uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = group.x * 16u + (sg & 1u) * 8u;
+    const uint col = group.y * 32u + (sg >> 1) * 8u;
+    device const ushort4* w = panels + row * (p.k / 4u);
+    device const ushort4* x = panels + (p.rows + col) * (p.k / 4u);
+    float4 sums[16] = {};
+    #pragma unroll 2
+    for (uint z = lane; z < p.k; z += 32u) {
+        #pragma unroll
+        for (uint r = 0; r < 2; ++r) {
+            const float4 wf = widen_bf16(w[z * 2u + r]);
+            #pragma unroll
+            for (uint c = 0; c < 2; ++c) {
+                const float4 xv = widen_bf16(x[z * 2u + c]);
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i) {
+                    const uint j = r * 8u + c * 4u + i;
+                    sums[j] = fma(float4(xv[i]), wf, sums[j]);
+                }
+            }
+        }
+    }
+    mc_finish<2, 8, 16>(sums, lane, row, 0, col, p.rows, p.output_flags, p.slots[0], y16, y32);
+}
 
 struct WeightedSumCombineMcParams {
     ulong in_offset_bytes;

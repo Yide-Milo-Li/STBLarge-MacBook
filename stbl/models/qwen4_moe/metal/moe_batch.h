@@ -29,12 +29,13 @@ struct MoeBatchRequest {
 // contain one RouteResultDevice per input, with indices into the grouped rows.
 struct MoeBatchWorkspace {
     stbl::metal::compute::DeviceBuffer storage;
+    stbl::metal::compute::DeviceBuffer panels;  // lazy scratch for one shared BF16 or routed F11 projection
     stbl::metal::compute::BufferSlice outputs, routes;
     // BF16 views for comparison with the single-column stages.
     stbl::metal::compute::BufferSlice logits, shared_gate, shared_gu, shared_mid, shared_down;
     stbl::metal::compute::BufferSlice routed_gu, routed_mid, routed_down, routed_sum;  // sum only for replay
     uint32_t active_experts = 0;
-    uint32_t expert_tiles = 0;
+    uint32_t expert_tiles = 0;  // logical tiles, including those sharing a decode
     uint32_t grouped_rows = 0;  // includes padding, never counted as input
     uint32_t submissions = 0;
     uint32_t dispatches = 0;

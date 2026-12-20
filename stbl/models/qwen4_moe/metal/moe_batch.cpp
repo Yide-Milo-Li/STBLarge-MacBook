@@ -48,24 +48,28 @@ bool swiglu(const Dispatcher &disp, CommandBatch &batch, const DeviceBuffer &buf
     return disp.encode_swiglu(batch, v, {&buf, &buf, nullptr, nullptr}, err);
 }
 
-// Pack the last partial tile to the next available width. At most 15 dummy
-// columns per expert, even for highly skewed routing. Dummy rows are discarded.
-uint32_t width_for(uint32_t remaining) {
-    uint32_t w = 2;
-    while (w < remaining && w < tile) w *= 2;
-    return w;
+// A single rounded tail avoids decoding the same expert again. The new
+// widths cap padding at seven columns per expert (15 with older shaders).
+uint32_t width_for(uint32_t remaining, bool intermediate) {
+    for (const uint32_t w : kGemvMcWidths) {
+        if (w >= remaining && (intermediate || !(w & (w - 1)))) return w;
+    }
+    return tile;
 }
 
 bool project(const Dispatcher &disp, CommandBatch &batch, const std::vector<Tile> &tiles,
              const ReadyExpertSlot *experts, const ReadyProjection *shared, bool down,
              int32_t nrows, int32_t k, const DeviceBuffer &src, BufferSlice input,
-             const DeviceBuffer &dst, BufferSlice output, ComputeError &err) {
+             const DeviceBuffer &dst, BufferSlice output, ComputeError &err, const DeviceBuffer *panels = nullptr) {
+    const uint32_t max_batch = experts && disp.has_bf16_panels() ? Dispatcher::kMaxMcBatch : 8u;
     for (size_t start = 0; start < tiles.size();) {
         const uint32_t width = tiles[start].width;
-        ProjectionView views[8]{};
-        ProjectionBuffers buffers[8]{};
+        ProjectionView views[Dispatcher::kMaxMcBatch];
+        ProjectionBuffers buffers[Dispatcher::kMaxMcBatch];
         uint32_t count = 0;
-        while (count < 8 && start < tiles.size() && tiles[start].width == width) {
+        const bool reuse = width > tile;
+        const uint32_t limit = reuse ? 1u : width == 1 ? 8u : max_batch;
+        while (count < limit && start < tiles.size() && tiles[start].width == width) {
             const Tile t = tiles[start++];
             const auto &a = shared ? *shared : (down ? experts[t.slot].down : experts[t.slot].gate_up);
             auto &v = views[count];
@@ -82,7 +86,7 @@ bool project(const Dispatcher &disp, CommandBatch &batch, const std::vector<Tile
             buffers[count++] = {a.weights, a.exceptions, &src, &dst, nullptr};
         }
         GemvBatchMcView v{width, count, nrows, k, kOutputBf16, views[0].layout, views[0].exceptions, views};
-        if (!disp.encode_gemv_batch_mc(batch, v, buffers, err)) return false;
+        if (!disp.encode_gemv_batch_mc(batch, v, buffers, err, reuse ? panels : nullptr)) return false;
     }
     return true;
 }
@@ -113,6 +117,7 @@ bool select_batch(const uint8_t *scores, uint32_t n, RouteResultDevice *map, Com
             RouteSelection selected;
             const auto *row = reinterpret_cast<const uint16_t *>(scores + c * logits);
             if (!select_routes(row, model, selected, nullptr, errors[part])) return;
+            if (!map) continue;  // replay still validates every logit and runs the full selector
             map[c].top_k = model.top_k;
             std::copy_n(selected.expert_ids, model.top_k, map[c].expert_ids);
             std::copy_n(selected.weights, model.top_k, map[c].weights);
@@ -140,7 +145,10 @@ bool run_moe_batch(const Dispatcher &disp, const MoeBatchRequest &req, MoeBatchW
     const uint32_t n = req.columns;
     const uint32_t limit = req.expert_tile_limit;
     if (!limit || limit > tile || (limit & (limit - 1))) return fail(err, "invalid expert tile limit");
-    const uint64_t capacity = uint64_t(n) * model.top_k + uint64_t(req.slot_count) * (tile / 2);
+    const bool intermediate = disp.has_intermediate_mc_widths();
+    const bool wide = disp.has_bf16_panels();
+    const uint32_t max_padding = intermediate ? 7 : 15;
+    const uint64_t capacity = uint64_t(n) * model.top_k + uint64_t(req.slot_count) * max_padding;
     if (!n || capacity * model.inter > UINT32_MAX || !req.router || !req.shared || !req.input ||
         !req.slots || req.slot_count < model.top_k || req.slot_count > model.num_experts ||
         (req.trace_routes && req.trace_routes->size() != n) ||
@@ -148,7 +156,8 @@ bool run_moe_batch(const Dispatcher &disp, const MoeBatchRequest &req, MoeBatchW
         req.inputs.buffer_id != req.input->id() || req.inputs.buffer_bytes != req.input->bytes())
         return fail(err, "invalid input or resident set");
     const auto aliases = [&](const DeviceBuffer *b) {
-        return b == &ws.storage || (b && ws.storage.valid() && b->id() == ws.storage.id());
+        return b == &ws.storage || b == &ws.panels || (b && b->valid() &&
+            (b->id() == ws.storage.id() || b->id() == ws.panels.id()));
     };
     if (aliases(req.input) || aliases(req.router->weights.weights) || aliases(req.shared->gate_up.weights) ||
         aliases(req.shared->gate_row.weights) || aliases(req.shared->down.weights))
@@ -198,6 +207,24 @@ bool run_moe_batch(const Dispatcher &disp, const MoeBatchRequest &req, MoeBatchW
     }
     std::vector<Tile> tiles;
     for (uint32_t i = 0; i < padded; i += tile) tiles.push_back({i, tile, 0, i});
+    // Above eight tiles, a pack and a product cost no more dispatches than
+    // the former eight-slot batches. The four-row shared gate stays on MC.
+    std::vector<Tile> dense;
+    const bool pack_dense = wide && padded > 8 * tile &&
+                            req.router->weights.layout == WeightLayout::kBf16RowMajor &&
+                            req.shared->gate_up.layout == WeightLayout::kBf16RowMajor &&
+                            req.shared->down.layout == WeightLayout::kBf16RowMajor;
+    if (pack_dense) {
+        for (uint32_t i = 0; i < padded;) {
+            const uint32_t left = padded - i;
+            const uint32_t width = left > 8 * tile ? std::min(left, Dispatcher::kMaxPanelColumns) : tile;
+            dense.push_back({i, width, 0, i});
+            i += width;
+        }
+        const uint64_t need = (2 * shape.shared_inter + dense.front().width) * hidden;
+        if (ws.panels.bytes() < need && !disp.alloc_shared(need, ws.panels, err)) return false;
+    }
+    const auto &shared_tiles = pack_dense ? dense : tiles;
     CommandBatch batch;
     GemvTiming t;
     auto submit = [&]() {
@@ -208,15 +235,15 @@ bool run_moe_batch(const Dispatcher &disp, const MoeBatchRequest &req, MoeBatchW
         return true;
     };
     if (!disp.begin_batch(batch, err) ||
-        !project(disp, batch, tiles, nullptr, &req.router->weights, false, model.num_experts, model.hidden,
-                 *src, input, buf, logit, err) ||
+        !project(disp, batch, shared_tiles, nullptr, &req.router->weights, false, model.num_experts, model.hidden,
+                 *src, input, buf, logit, err, &ws.panels) ||
         !project(disp, batch, tiles, nullptr, &req.shared->gate_row, false, kSharedGateRows, model.hidden,
                  *src, input, buf, sh_gate, err) ||
-        !project(disp, batch, tiles, nullptr, &req.shared->gate_up, false, 2 * shape.shared_inter, model.hidden,
-                 *src, input, buf, sh_gu, err) ||
+        !project(disp, batch, shared_tiles, nullptr, &req.shared->gate_up, false, 2 * shape.shared_inter, model.hidden,
+                 *src, input, buf, sh_gu, err, &ws.panels) ||
         !swiglu(disp, batch, buf, padded, shape.shared_inter, sh_gu, sh_mid, err) ||
-        !project(disp, batch, tiles, nullptr, &req.shared->down, true, model.hidden, shape.shared_inter,
-                 buf, sh_mid, buf, sh_dn, err) || (!req.trace_routes && !submit())) return false;
+        !project(disp, batch, shared_tiles, nullptr, &req.shared->down, true, model.hidden, shape.shared_inter,
+                 buf, sh_mid, buf, sh_dn, err, &ws.panels) || (!req.trace_routes && !submit())) return false;
 
     auto *base = static_cast<uint8_t *>(buf.contents());
     auto *map = reinterpret_cast<RouteResultDevice *>(base + routes.offset_bytes);
@@ -244,32 +271,65 @@ bool run_moe_batch(const Dispatcher &disp, const MoeBatchRequest &req, MoeBatchW
     tiles.clear();
     // With exactly top_k active experts every expert sees every column,
     // including when ranks differ. Reuse the shared input tile directly.
-    // A padded tail is safe because every possible width divides tile.
+    // Panel runs cover whole shared tiles. Smaller steps divide a shared
+    // tile, so rounding a final partial step stays within the padded input.
     const bool direct = std::count_if(by_slot.begin(), by_slot.end(),
                                       [](const auto &v) { return !v.empty(); }) == model.top_k;
     std::vector<uint32_t> source_rows;
     if (!direct) source_rows.reserve(capacity);
+    uint32_t logical_tiles = 0, max_run = 0;
     for (uint32_t i = 0; i < req.slot_count; ++i) {
         const auto &indices = by_slot[i];
         if (indices.empty()) continue;
         ++ws.active_experts;
-        for (uint32_t j = 0; j < indices.size(); j += limit) {
+        const bool reuse = limit == tile && disp.has_f11_panels() &&
+                           req.slots[i].gate_up.layout == WeightLayout::kF11K &&
+                           req.slots[i].down.layout == WeightLayout::kF11K;
+        for (uint32_t j = 0; j < indices.size();) {
             const uint32_t remaining = indices.size() - j;
-            const uint32_t width = req.trace_routes && remaining == 1 ? 1 : std::min(limit, width_for(remaining));
-            const uint32_t start = ws.grouped_rows;
-            tiles.push_back({start, width, i, direct ? j : start});
-            ws.grouped_rows += width;
-            for (uint32_t k = 0; k < width; ++k) {
-                if (j + k >= indices.size()) {
-                    if (!direct) source_rows.push_back(UINT32_MAX);
-                    continue;
+            uint32_t width = (req.trace_routes || wide) && remaining == 1
+                                 ? 1
+                                 : std::min(limit, width_for(remaining, intermediate));
+            // Count a rounded 25..31 tail as a full tile. Keep shorter tails
+            // on their existing kernels, with exactly the same gather indices.
+            if (reuse) {
+                const uint32_t full = (remaining + 7) / tile;
+                if (full >= 3) {
+                    width = std::min(full * tile, Dispatcher::kMaxPanelColumns);
+                    max_run = std::max(max_run, width);
                 }
-                const uint32_t index = indices[j + k];
-                const uint32_t c = index / model.top_k;
-                map[c].slot_indices[index % model.top_k] = start + k;
-                if (!direct) source_rows.push_back(c);
             }
+            logical_tiles += width > tile ? width / tile : 1;
+            tiles.push_back({0, width, i, j});
+            j += width;
         }
+    }
+    // Place a dispatch's inputs and outputs in adjacent rows. The route
+    // map carries the permutation, so reduction still follows rank order.
+    auto order = [](Tile a, Tile b) { return a.width > b.width; };
+    if (wide) std::stable_sort(tiles.begin(), tiles.end(), order);
+    for (auto &t : tiles) {
+        const auto &indices = by_slot[t.slot];
+        const uint32_t j = t.input_start, width = t.width, start = ws.grouped_rows;
+        t.start = start;
+        if (!direct) t.input_start = start;
+        ws.grouped_rows += width;
+        for (uint32_t k = 0; k < width; ++k) {
+            if (j + k >= indices.size()) {
+                if (!direct) source_rows.push_back(UINT32_MAX);
+                continue;
+            }
+            const uint32_t index = indices[j + k];
+            const uint32_t c = index / model.top_k;
+            map[c].slot_indices[index % model.top_k] = start + k;
+            if (!direct) source_rows.push_back(c);
+        }
+    }
+    if (!wide) std::stable_sort(tiles.begin(), tiles.end(), order);
+    if (max_run) {
+        // The gate/up panels are larger than down. Reuse their storage after SwiGLU.
+        const uint64_t bytes = (2 * model.inter + max_run) * hidden;
+        if (ws.panels.bytes() < bytes && !disp.alloc_shared(bytes, ws.panels, err)) return false;
     }
     if (!direct) {
         // Resolve the gather map once and copy contiguous chunks in parallel.
@@ -285,15 +345,14 @@ bool run_moe_batch(const Dispatcher &disp, const MoeBatchRequest &req, MoeBatchW
             }
         });
     }
-    std::sort(tiles.begin(), tiles.end(), [](Tile a, Tile b) { return a.width == b.width ? a.start < b.start : a.width > b.width; });
     const uint32_t count = ws.grouped_rows;
     if ((!req.trace_routes && !disp.begin_batch(batch, err)) ||
         !project(disp, batch, tiles, req.slots, nullptr, false, 2 * model.inter, model.hidden,
-                 direct ? *src : buf, direct ? input : packed, buf, gu, err) ||
+                 direct ? *src : buf, direct ? input : packed, buf, gu, err, &ws.panels) ||
         !swiglu(disp, batch, buf, count, model.inter, rows(gu, 0, count, mid * 2),
                 rows(activation, 0, count, mid), err) ||
         !project(disp, batch, tiles, req.slots, nullptr, true, model.hidden, model.inter,
-                 buf, activation, buf, down, err)) return false;
+                 buf, activation, buf, down, err, &ws.panels)) return false;
 
     WeightedSumCombineMcView sum{};
     sum.dim = model.hidden;
@@ -314,14 +373,8 @@ bool run_moe_batch(const Dispatcher &disp, const MoeBatchRequest &req, MoeBatchW
     const WeightedSumCombineBuffers buffers{&buf, &buf, &buf, &buf, traced ? &buf : nullptr, &buf};
     if (!disp.encode_weighted_sum_combine_mc(batch, sum, buffers, err) ||
         !submit()) return false;
-    if (req.trace_routes) {
-        for (uint32_t c = 0; c < n; ++c) {
-            RouteSelection discarded;
-            const auto *scores = reinterpret_cast<const uint16_t *>(base + logit.offset_bytes + c * logits);
-            if (!select_routes(scores, model, discarded, nullptr, err)) return false;
-        }
-    }
-    ws.expert_tiles = tiles.size();
+    if (req.trace_routes && !select_batch(base + logit.offset_bytes, n, nullptr, err)) return false;
+    ws.expert_tiles = logical_tiles;
     ws.logits = logit;
     ws.shared_gate = sh_gate;
     ws.shared_gu = sh_gu;

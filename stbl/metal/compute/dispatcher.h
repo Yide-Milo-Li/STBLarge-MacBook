@@ -195,6 +195,11 @@ public:
     const DeviceCapabilities &device_caps() const;
     const CompilerSettings &compiler_settings() const;
     bool has_resident_kernels() const;
+    bool has_intermediate_mc_widths() const;  // 6, 12 and 24 columns
+    bool has_f11_panels() const;
+    // The BF16 panel shader also widens the multi-column descriptor table.
+    bool has_bf16_panels() const;
+    static constexpr uint32_t kMaxMcBatch = 32;
     bool has_phase0_controls() const;
 
     // Names are immutable once loaded. Auxiliary sources have independent hashes.
@@ -311,10 +316,16 @@ public:
                         const GemvMcView &view,
                         const ProjectionBuffers &bufs,
                         ComputeError &err) const;
+    // Multi-column tiles share up to kMaxMcBatch descriptors (8 on older shaders).
+    // Width one keeps the fused 8-slot limit. With panels, pack one F11 or
+    // BF16 matrix and 3..16 consecutive 32-column tiles.
+    // Scratch holds (rows + nc) * k BF16 words and is overwritten on every call.
+    static constexpr uint32_t kMaxPanelColumns = 512;
     bool encode_gemv_batch_mc(CommandBatch &batch,
                               const GemvBatchMcView &view,
                               const ProjectionBuffers *bufs,
-                              ComputeError &err) const;
+                              ComputeError &err,
+                              const DeviceBuffer *panels = nullptr) const;
     bool encode_weighted_sum_combine_mc(CommandBatch &batch,
                                         const WeightedSumCombineMcView &view,
                                         const WeightedSumCombineBuffers &bufs,

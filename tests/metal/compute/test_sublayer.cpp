@@ -1681,6 +1681,208 @@ void check_chain(const Dispatcher &disp, const DeviceLayer &layer, const ExpertS
           name, "failed run exposed stale output");
 }
 
+// For each of the 16 blocks, (row, lane) enumerates every 12-bit code
+// quartet. XOR rotates each component through 0..7 twice per row, making
+// 118 the unique best base. Project the identity to observe every weight
+// individually, including consecutive exceptions and both signs.
+void check_f11_code_quartets(const Dispatcher &disp) {
+    constexpr const char *name = "f11_code_quartets";
+    // The final 6-, 12- or 24-column tile wraps around to the first identity columns.
+    constexpr uint32_t n = 512, capacity = n + 31;
+    std::vector<fixtures::RoutedExpertWeights> weights(1);
+    weights[0].gate_up.resize(2 * n * n);
+    auto &w = weights[0].down;
+    w.resize(n * n);
+    for (uint32_t r = 0; r < n; ++r) {
+        for (uint32_t k = 0; k < n; ++k) {
+            const uint32_t lane = (k / 4) % 8, block = k / 32;
+            const uint32_t quartet = (r * 8 + lane) ^ ((block % 8) * 0x249u);
+            const uint32_t code = (quartet >> (3 * (k % 4))) & 7u;
+            const uint32_t exp = code == 7 ? 127 + (k + r) % 5 : 118 + code;
+            const uint32_t raw = (r * 37 + k * 13) & 255u;
+            w[r * n + k] = ((raw & 128u) << 8) | (exp << 7) | (raw & 127u);
+        }
+    }
+    fixtures::PackedRoutedExperts packed;
+    DeviceExperts loaded;
+    ComputeError err;
+    if (!fixtures::pack_routed_experts(weights, n, n, 37, packed))
+        return fail(name, "F11 encode failed");
+    if (!load_f11(disp, packed, RoutedShape{n, n}, {0}, F11Placement{}, loaded, err))
+        return fail(name, err.format());
+    const auto &a = loaded.slots[0].down;
+    DeviceBuffer x, y16, y32;
+    if (!disp.alloc_shared(2 * capacity * n, x, err) || !disp.alloc_shared(2 * capacity * n, y16, err) ||
+        !disp.alloc_shared(4 * capacity * n, y32, err))
+        return fail(name, err.format());
+    memset(x.contents(), 0, x.bytes());
+    for (uint32_t i = 0; i < capacity; ++i)
+        static_cast<uint16_t *>(x.contents())[i * n + i % n] = 0x3f80u;
+    ProjectionView v{};
+    v.rows = v.k = n;
+    v.layout = a.layout;
+    v.weights = a.weights_slice;
+    v.exceptions = a.exceptions_slice;
+    v.exception_mode = a.exception_mode;
+    v.exception_base = a.exception_base;
+    v.exception_length = a.exception_length;
+    v.output_flags = kOutputBf16 | kOutputF32;
+    const ProjectionBuffers bufs{a.weights, a.exceptions, &x, &y16, &y32};
+    for (uint32_t width : {2u, 4u, 6u, 8u, 12u, 16u, 24u, 32u}) {
+        const uint32_t cols = (n + width - 1) / width * width;
+        memset(y16.contents(), kCanary, y16.bytes());
+        memset(y32.contents(), kCanary, y32.bytes());
+        CommandBatch batch;
+        GemvTiming timing;
+        if (!disp.begin_batch(batch, err))
+            return fail(name, err.format());
+        for (uint32_t k = 0; k < n; k += width) {
+            v.input = x.slice(2 * k * n, 2 * width * n);
+            v.output_bf16 = y16.slice(2 * k * n, 2 * width * n);
+            v.output_f32 = y32.slice(4 * k * n, 4 * width * n);
+            if (!disp.encode_gemv_mc(batch, {v, width}, bufs, err))
+                return fail(name, err.format());
+        }
+        if (!disp.commit(batch, err) || !disp.wait(batch, timing, err))
+            return fail(name, err.format());
+        ++g_submissions;
+        const auto *bf16 = static_cast<const uint16_t *>(y16.contents());
+        const auto *fp32 = static_cast<const uint32_t *>(y32.contents());
+        for (uint32_t k = 0; k < cols; ++k) {
+            for (uint32_t r = 0; r < n; ++r) {
+                const uint32_t bits = w[r * n + k % n];
+                if (bf16[k * n + r] != bits || fp32[k * n + r] != (bits << 16))
+                    return fail(name, "weight mismatch at width " + std::to_string(width) + ", row " +
+                                          std::to_string(r) + ", K " + std::to_string(k));
+            }
+        }
+    }
+}
+
+// Rounding can hide a change in the reduction tree. Compare both outputs
+// against independent one-column dispatches and include the stride gaps.
+void check_mc_projection(const Dispatcher &disp, const ReadyProjection &a, int rows, int k) {
+    constexpr const char *name = "mc_projection";
+    const bool reuse = a.layout == WeightLayout::kF11K ? disp.has_f11_panels()
+                                                       : disp.has_bf16_panels() && rows != kSharedGateRows;
+    const uint32_t cols = reuse ? Dispatcher::kMaxPanelColumns : 32;
+    const uint64_t sx = 2ull * k + 16, sy = 2ull * rows + 6, sf = 4ull * rows + 20;
+    const uint64_t plane = cols * (sy + sf);
+    ComputeError err;
+    DeviceBuffer x, y;
+    if (!disp.alloc_shared(cols * sx, x, err) || !disp.alloc_shared(2 * plane, y, err))
+        return fail(name, err.format());
+    memset(y.contents(), kCanary, y.bytes());
+    memset(x.contents(), kCanary, x.bytes());
+    for (uint32_t c = 0; c < cols; ++c) {
+        auto input = make_dense_bf16_vec(k, 0x356100ull + c, 0.125f);
+        if (c == 0) {
+            constexpr uint16_t tiny[] = {0, 0x8000, 1, 0x8001, 0x007f, 0x807f, 0x0080, 0x8080};
+            for (size_t i = 0; i < input.size(); ++i) input[i] = tiny[i % 8];
+        }
+        memcpy(bytes_of(x) + c * sx, input.data(), 2ull * k);
+    }
+    const ProjectionBuffers bufs{a.weights, a.exceptions, &x, &y, &y};
+    CommandBatch batch;
+    GemvTiming timing;
+    if (!disp.begin_batch(batch, err)) return fail(name, err.format());
+    auto view = [&](uint32_t c, uint32_t n, uint64_t at) {
+        ProjectionView v{};
+        v.k = k;
+        v.rows = rows;
+        v.layout = a.layout;
+        v.weights = a.weights_slice;
+        v.exceptions = a.exceptions_slice;
+        v.exception_mode = a.exception_mode;
+        v.exception_base = a.exception_base;
+        v.exception_length = a.exception_length;
+        v.input = x.slice(c * sx, n * sx);
+        v.output_flags = kOutputBf16 | kOutputF32;
+        v.output_bf16 = y.slice(at + c * sy, n * sy);
+        v.output_f32 = y.slice(at + cols * sy + c * sf, n * sf);
+        return v;
+    };
+    for (uint32_t c = 0; c < cols; ++c)
+        if (!disp.encode_gemv(batch, view(c, 1, 0), bufs, kF11ControlVariant, err)) return fail(name, err.format());
+    if (!disp.commit(batch, err) || !disp.wait(batch, timing, err)) return fail(name, err.format());
+    ++g_submissions;
+    DeviceBuffer panels;
+    const uint64_t capacity = 2ull * (rows + cols) * k;
+    if (reuse && !disp.alloc_shared(capacity + 16, panels, err)) return fail(name, err.format());
+    auto encode = [&](uint32_t n, const DeviceBuffer &scratch) {
+        const auto v = view(0, n, &scratch == &y ? 0 : plane);
+        GemvBatchMcView group{n, 1, rows, k, v.output_flags, v.layout, v.exceptions, &v, sx, sy, sf};
+        return disp.encode_gemv_batch_mc(batch, group, &bufs, err, &scratch);
+    };
+    for (uint32_t n : {2u, 4u, 6u, 8u, 12u, 16u, 24u, 32u, 96u, 320u, 512u}) {
+        if (n > cols) break;
+        if (n > 32) memset(panels.contents(), kCanary, panels.bytes());
+        if (!disp.begin_batch(batch, err)) return fail(name, err.format());
+        const bool ok = n > 32 ? encode(n, panels)
+                               : disp.encode_gemv_mc(batch, {view(0, n, plane), n, sx, sy, sf}, bufs, err);
+        if (!ok || !disp.commit(batch, err) || !disp.wait(batch, timing, err)) return fail(name, err.format());
+        ++g_submissions;
+        if (n > 32) {
+            const uint64_t end = 2ull * (rows + n) * k;
+            CHECK(timing.dispatches == 2 && all_bytes(bytes_of(panels) + end, panels.bytes() - end, kCanary),
+                  name, "panel dispatch count or scratch overrun");
+        }
+        const uint8_t *ref = bytes_of(y), *got = ref + plane;
+        CHECK(!memcmp(ref, got, n * sy) && !memcmp(ref + cols * sy, got + cols * sy, n * sf) &&
+              all_bytes(got + n * sy, (cols - n) * sy, kCanary) &&
+              all_bytes(got + cols * sy + n * sf, (cols - n) * sf, kCanary),
+              name, "FP32, BF16 or stride gap differs at width " + std::to_string(n));
+        memset(bytes_of(y) + plane, kCanary, plane);
+    }
+    if (!reuse) return;
+    if (disp.has_bf16_panels()) {
+        // Exercise the full descriptor table and both pipelined widths.
+        // Each slot uses distinct columns, including nonzero stride gaps.
+        ProjectionView slots[Dispatcher::kMaxMcBatch];
+        ProjectionBuffers buffers[Dispatcher::kMaxMcBatch];
+        for (uint32_t width : {2u, 24u, 32u}) {
+            const uint32_t count = std::min(Dispatcher::kMaxMcBatch, cols / width);
+            for (uint32_t i = 0; i < count; ++i) {
+                slots[i] = view(width * i, width, plane);
+                buffers[i] = bufs;
+            }
+            GemvBatchMcView group{width, count, rows, k, slots[0].output_flags, a.layout, slots[0].exceptions,
+                                  slots, sx,    sy,   sf};
+            memset(bytes_of(y) + plane, kCanary, plane);
+            if (!disp.begin_batch(batch, err) || !disp.encode_gemv_batch_mc(batch, group, buffers, err) ||
+                !disp.commit(batch, err) || !disp.wait(batch, timing, err))
+                return fail(name, err.format());
+            ++g_submissions;
+            const uint8_t *ref = bytes_of(y), *got = ref + plane;
+            const uint32_t used = width * count;
+            CHECK(timing.dispatches == 1 && !memcmp(ref, got, used * sy) &&
+                      !memcmp(ref + cols * sy, got + cols * sy, used * sf) &&
+                      all_bytes(got + used * sy, (cols - used) * sy, kCanary) &&
+                      all_bytes(got + cols * sy + used * sf, (cols - used) * sf, kCanary),
+                  name, "multi-column batch mismatch at width " + std::to_string(width));
+            group.count = Dispatcher::kMaxMcBatch + 1;
+            CHECK(disp.begin_batch(batch, err) && !disp.encode_gemv_batch_mc(batch, group, buffers, err) &&
+                      err.field == "batch" && !disp.commit(batch, err),
+                  name, "oversized batch accepted");
+            group.count = count;
+            slots[count - 1].output_f32 = slots[0].output_f32;
+            CHECK(disp.begin_batch(batch, err) && !disp.encode_gemv_batch_mc(batch, group, buffers, err) &&
+                      err.field == "overlap" && !disp.commit(batch, err),
+                  name, "overlapping final slot accepted");
+        }
+    }
+    for (uint32_t n : {1u, 32u, 64u, 97u, 544u}) {
+        CHECK(disp.begin_batch(batch, err) && !encode(n, panels) && err.field == "panels" &&
+              !disp.commit(batch, err), name, "invalid panel width accepted");
+    }
+    DeviceBuffer short_scratch;
+    if (!disp.alloc_shared(2ull * (rows + 96) * k - 16, short_scratch, err)) return fail(name, err.format());
+    CHECK(disp.begin_batch(batch, err) && !encode(96, short_scratch) && err.field == "panels" &&
+          !disp.commit(batch, err), name, "short panel scratch accepted");
+    CHECK(disp.begin_batch(batch, err) && !encode(96, y) && err.field == "overlap" &&
+          !disp.commit(batch, err), name, "panel scratch overlapping output accepted");
+}
+
 void check_resident_paths(const Dispatcher &disp, const DeviceLayer &layer, ExpertSet &experts,
                           const std::vector<uint16_t> &x, const SublayerRun &ref) {
     constexpr const char *name = "resident_paths";
@@ -1700,8 +1902,9 @@ void check_resident_paths(const Dispatcher &disp, const DeviceLayer &layer, Expe
     MoeBatchWorkspace ws;
     if (!run_moe_batch(disp, req, ws, err)) return fail(name, err.format());
     g_submissions += 2;
-    CHECK(ws.active_experts == 8 && ws.grouped_rows == 16 && ws.submissions == 2 &&
-          !memcmp(bytes_of(ws.storage) + ws.outputs.offset_bytes, ref.out.data(), bytes), name, "padded batch mismatch");
+    CHECK(ws.active_experts == 8 && ws.grouped_rows == (disp.has_bf16_panels() ? 8u : 16u) &&
+          ws.submissions == 2 &&
+          !memcmp(bytes_of(ws.storage) + ws.outputs.offset_bytes, ref.out.data(), bytes), name, "singleton batch mismatch");
     std::vector<RouteSelection> recorded{ref.selected};
     req.trace_routes = &recorded;
     if (!run_moe_batch(disp, req, ws, err)) return fail(name, err.format());
@@ -1732,12 +1935,89 @@ void check_resident_paths(const Dispatcher &disp, const DeviceLayer &layer, Expe
     req.trace_routes = nullptr;
     // Exercise the second selection chunk, including an error in its last row.
     DeviceBuffer many;
-    constexpr uint32_t columns = 65;
-    if (!disp.alloc_shared(bytes * columns, many, err)) return fail(name, err.format());
+    constexpr uint32_t columns = 65, long_run = 512 + 89;
+    if (!disp.alloc_shared(bytes * long_run, many, err)) return fail(name, err.format());
     auto *inputs = static_cast<uint16_t *>(many.contents());
-    for (uint32_t c = 0; c < columns; ++c) memcpy(inputs + c * x.size(), x.data(), bytes);
+    for (uint32_t c = 0; c < long_run; ++c) memcpy(inputs + c * x.size(), x.data(), bytes);
     req.input = &many;
-    req.inputs = many.slice(0, many.bytes());
+    // Identical inputs select the same eight experts. Each reads directly
+    // from a full tile followed by a tail that need not divide 32.
+    struct Tail {
+        uint32_t real, rounded;
+    };
+    for (const Tail tail : {Tail{5, 6}, Tail{9, 12}, Tail{17, 24}, Tail{25, 32}}) {
+        req.columns = 32 + tail.real;
+        req.inputs = many.slice(0, bytes * req.columns);
+        if (!run_moe_batch(disp, req, ws, err)) return fail(name, err.format());
+        g_submissions += 2;
+        CHECK(ws.active_experts == 8 && ws.expert_tiles == 16 && ws.grouped_rows == 8 * (32 + tail.rounded),
+              name, "unexpected direct tail schedule");
+        for (uint32_t c = 0; c < req.columns; ++c)
+            CHECK(!memcmp(bytes_of(ws.storage) + ws.outputs.offset_bytes + c * bytes, ref.out.data(), bytes),
+                  name, "direct tail output mismatch");
+    }
+    CHECK(!ws.panels.valid(), name, "short tiles allocated panel scratch");
+    if (disp.has_f11_panels()) {
+        // Fixed routes put each expert through a panel and a narrow tail.
+        // Distinct columns make accidental permutations visible at either stage.
+        constexpr uint32_t mixed = 96 + 8;
+        for (uint32_t c = 0; c < mixed; ++c) {
+            const auto column = make_dense_bf16_vec(shape.routed.hidden, 0x561200ull + c, 0.125f);
+            memcpy(inputs + c * x.size(), column.data(), bytes);
+        }
+        MoeBatchWorkspace single;
+        auto run_prefix = [&](uint32_t cols, uint32_t limit, MoeBatchWorkspace &out) {
+            recorded.assign(cols, ref.selected);
+            auto prefix = req;
+            prefix.columns = cols;
+            prefix.inputs = many.slice(0, bytes * cols);
+            prefix.trace_routes = &recorded;
+            prefix.expert_tile_limit = limit;
+            if (!run_moe_batch(disp, prefix, out, err)) return false;
+            g_submissions += out.submissions;
+            return true;
+        };
+        if (!run_prefix(mixed, 1, single)) return fail(name, err.format());
+        const auto *oracle =
+            reinterpret_cast<const RouteResultDevice *>(bytes_of(single.storage) + single.routes.offset_bytes);
+        for (uint32_t tail : {2u, 4u, 5u, 8u}) {
+            const uint32_t cols = 96 + tail, width = tail == 5 ? 6 : tail;
+            if (!run_prefix(cols, 32, ws)) return fail(name, err.format());
+            CHECK(ws.expert_tiles == 8 * 4 && ws.grouped_rows == 8 * (96 + width) && ws.dispatches == 7 + 4 * 8 + 2,
+                  name, "panel and narrow tail accounting");
+            CHECK(!memcmp(bytes_of(ws.storage) + ws.outputs.offset_bytes,
+                          bytes_of(single.storage) + single.outputs.offset_bytes, cols * bytes),
+                  name, "panel and narrow tail output mismatch");
+            const auto *map =
+                reinterpret_cast<const RouteResultDevice *>(bytes_of(ws.storage) + ws.routes.offset_bytes);
+            for (uint32_t c = 0; c < cols; ++c) {
+                for (uint32_t r = 0; r < shape.routed.top_k; ++r) {
+                    const uint32_t a = map[c].slot_indices[r], b = oracle[c].slot_indices[r];
+                    auto same = [&](BufferSlice got, BufferSlice expected, uint64_t stride) {
+                        return (a + 1ull) * stride <= got.length_bytes &&
+                               (b + 1ull) * stride <= expected.length_bytes &&
+                               !memcmp(bytes_of(ws.storage) + got.offset_bytes + a * stride,
+                                       bytes_of(single.storage) + expected.offset_bytes + b * stride, stride);
+                    };
+                    if (!same(ws.routed_gu, single.routed_gu, 4ull * shape.routed.inter) ||
+                        !same(ws.routed_down, single.routed_down, bytes))
+                        return fail(name, "panel and narrow tail projection mismatch");
+                }
+            }
+        }
+        for (uint32_t c = 0; c < mixed; ++c) memcpy(inputs + c * x.size(), x.data(), bytes);
+        // A maximum run followed by three tiles, the last with seven padded columns.
+        req.inputs = many.slice(0, many.bytes());
+        req.columns = long_run;
+        if (!run_moe_batch(disp, req, ws, err)) return fail(name, err.format());
+        g_submissions += 2;
+        CHECK(ws.expert_tiles == 8 * 19 && ws.grouped_rows == 8 * 608 && ws.panels.bytes() == 6 * 1024 * 1024 &&
+              ws.dispatches == 4 * 3 + 3 + 4 * 8 * 2, name, "panel run accounting");
+        for (uint32_t c = 0; c < long_run; ++c)
+            CHECK(!memcmp(bytes_of(ws.storage) + ws.outputs.offset_bytes + c * bytes, ref.out.data(), bytes),
+                  name, "panel split output mismatch");
+    }
+    req.inputs = many.slice(0, bytes * columns);
     req.columns = columns;
     if (!run_moe_batch(disp, req, ws, err)) return fail(name, err.format());
     g_submissions += 2;
@@ -3590,6 +3870,17 @@ int main(int argc, char **argv) {
             const SublayerRun bf16 = run_sublayer(disp, name + "_bf16", shape, layer, spec, x);
             if (!bf16.ok) continue;
             if (disp.has_resident_kernels()) {
+                if (si == 0) {
+                    check_f11_code_quartets(disp);
+                    if (disp.has_bf16_panels())
+                        check_mc_projection(disp, layer.router.weights, shape.routed.num_experts, shape.routed.hidden);
+                    check_mc_projection(disp, layer.shared.gate_row, kSharedGateRows, shape.routed.hidden);
+                    for (const auto *arrangement : {&big.bf16, &big.f11_global, &big.f11_bounded}) {
+                        const auto &slot = arrangement->slots.front();
+                        check_mc_projection(disp, slot.gate_up, 2 * shape.routed.inter, shape.routed.hidden);
+                        check_mc_projection(disp, slot.down, shape.routed.hidden, shape.routed.inter);
+                    }
+                }
                 check_resident_paths(disp, layer, big, x, bf16);
                 check_chain(disp, layer, big, x);
             }
