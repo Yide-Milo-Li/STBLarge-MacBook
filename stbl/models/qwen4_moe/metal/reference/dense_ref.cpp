@@ -3,6 +3,7 @@
 #include "models/qwen4_moe/metal/reference/dense_ref.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -20,6 +21,16 @@ using stbl::metal::compute::f32_to_bf16_rne;
 inline float val(uint16_t w) { return bf16_to_f32(w); }
 inline uint16_t word(float x) { return f32_to_bf16_rne(x); }
 inline float rnd(float x) { return val(word(x)); }
+
+// Multiplies and adds under one of the executions of Underflow.
+struct Arith {
+    Underflow mode;
+    static float flushed(float x) { return x != 0.0f && std::fabs(x) < FLT_MIN ? std::copysign(0.0f, x) : x; }
+    float in(float x) const { return mode == Underflow::kFlushAll ? flushed(x) : x; }
+    float out(float x) const { return mode == Underflow::kGradual ? x : flushed(x); }
+    float mul(float a, float b) const { return out(in(a) * in(b)); }
+    float add(float a, float b) const { return out(in(a) + in(b)); }
+};
 
 // The inverse RMS of the CUDA norms: the sum times the FP32 reciprocal of the count, plus eps.
 inline float inv_rms(float sum, uint32_t count, float eps) {
@@ -117,45 +128,83 @@ bool shape_supported(const ModelShape &s, std::string &why) {
 
 // ---- Gated residual
 
-void hc_norm(const ModelShape &s, const uint16_t *x, const uint16_t *w, NormOrder order, uint16_t *n, float *inv_rms_opt) {
+void hc_square_sums(const ModelShape &s, const uint16_t *x, NormOrder order, float *sums) {
     const uint32_t dim = s.hidden;
     for (uint32_t st = 0; st < s.streams; ++st) {
-        const uint16_t *xs = x + st * dim, *ws = w + st * dim;
+        const uint16_t *xs = x + st * dim;
         const auto square = [&](uint32_t c) { return val(xs[c]) * val(xs[c]); };
-        const float sum = order == NormOrder::kColumns ? column_sum(dim, square) : pack_sum(dim, square);
-        const float r = inv_rms(sum, dim, s.eps);
-        if (inv_rms_opt) inv_rms_opt[st] = r;
-        for (uint32_t c = 0; c < dim; ++c) n[st * dim + c] = word((val(xs[c]) * r) * (1.0f + val(ws[c])));
+        sums[st] = order == NormOrder::kColumns ? column_sum(dim, square) : pack_sum(dim, square);
     }
+}
+
+float hc_inv_rms(const ModelShape &s, float sum) { return inv_rms(sum, s.hidden, s.eps); }
+
+void hc_scale(const ModelShape &s, const uint16_t *x, const uint16_t *w, const float *inv_rms, uint16_t *n, Underflow underflow) {
+    const Arith a{underflow};
+    const uint32_t dim = s.hidden;
+    for (uint32_t st = 0; st < s.streams; ++st) {
+        for (uint32_t c = 0; c < dim; ++c) {
+            const uint32_t i = st * dim + c;
+            n[i] = word(a.mul(a.mul(val(x[i]), inv_rms[st]), a.add(1.0f, val(w[i]))));
+        }
+    }
+}
+
+void hc_norm(const ModelShape &s, const uint16_t *x, const uint16_t *w, NormOrder order, uint16_t *n, float *inv_rms_opt) {
+    float sums[kStreams], r[kStreams];
+    hc_square_sums(s, x, order, sums);
+    for (uint32_t st = 0; st < s.streams; ++st) r[st] = hc_inv_rms(s, sums[st]);
+    if (inv_rms_opt) memcpy(inv_rms_opt, r, s.streams * sizeof(float));
+    hc_scale(s, x, w, r, n);
+}
+
+void lowrank_silu(const uint16_t *down, size_t count, float *silu) {
+    for (size_t i = 0; i < count; ++i) silu[i] = silu_ref(rnd(val(down[i]) * 0.25f));
 }
 
 void lowrank_act(const uint16_t *down, size_t count, uint16_t *act) {
     for (size_t i = 0; i < count; ++i) act[i] = word(silu_ref(rnd(val(down[i]) * 0.25f)));
 }
 
-void hc_mix(const ModelShape &s, const uint16_t *n, const uint16_t *gate, const uint16_t *inject_opt, uint16_t *x, uint16_t *inj_opt) {
+void hc_mix_sigmoids(const ModelShape &s, const uint16_t *gate, const uint16_t *inject_opt, float *sig, float *inj_sig_opt) {
+    if (inject_opt && inj_sig_opt) {
+        for (uint32_t st = 0; st < s.streams; ++st) inj_sig_opt[st] = sigmoid_ref(rnd(val(inject_opt[st]) * 0.25f));
+    }
+    for (uint32_t i = 0; i < s.streams * s.hidden; ++i) sig[i] = sigmoid_ref(val(gate[i]));
+}
+
+void hc_mix_from(const ModelShape &s, const uint16_t *n, const float *sig, const float *inj_sig_opt, uint16_t *x, uint16_t *inj_opt,
+                 Underflow underflow) {
+    const Arith a{underflow};
     const uint32_t dim = s.hidden;
-    if (inject_opt && inj_opt) {
-        for (uint32_t st = 0; st < s.streams; ++st) {
-            inj_opt[st] = word(2.0f * rnd(sigmoid_ref(rnd(val(inject_opt[st]) * 0.25f))));
-        }
+    if (inj_sig_opt && inj_opt) {
+        for (uint32_t st = 0; st < s.streams; ++st) inj_opt[st] = word(a.mul(2.0f, rnd(inj_sig_opt[st])));
     }
     for (uint32_t c = 0; c < dim; ++c) {
         float total = 0.0f;
         for (uint32_t st = 0; st < s.streams; ++st) {
-            const float g = rnd(sigmoid_ref(val(gate[st * dim + c])));
-            total = total + rnd(g * val(n[st * dim + c]));
+            const float g = rnd(sig[st * dim + c]);
+            total = a.add(total, rnd(a.mul(g, val(n[st * dim + c]))));
         }
-        x[c] = word(total * 0.25f);
+        x[c] = word(a.mul(total, 0.25f));
     }
 }
 
-void hc_combine(const ModelShape &s, const uint16_t *x, const uint16_t *o, const uint16_t *inj, uint16_t *out) {
+void hc_mix(const ModelShape &s, const uint16_t *n, const uint16_t *gate, const uint16_t *inject_opt, uint16_t *x, uint16_t *inj_opt) {
+    std::vector<float> sig(static_cast<size_t>(s.streams) * s.hidden);
+    float inj_sig[kStreams];
+    const bool inject = inject_opt && inj_opt;
+    hc_mix_sigmoids(s, gate, inject ? inject_opt : nullptr, sig.data(), inject ? inj_sig : nullptr);
+    hc_mix_from(s, n, sig.data(), inject ? inj_sig : nullptr, x, inject ? inj_opt : nullptr);
+}
+
+void hc_combine(const ModelShape &s, const uint16_t *x, const uint16_t *o, const uint16_t *inj, uint16_t *out, Underflow underflow) {
+    const Arith a{underflow};
     const uint32_t dim = s.hidden;
     for (uint32_t st = 0; st < s.streams; ++st) {
         const float scale = val(inj[st]);
         for (uint32_t c = 0; c < dim; ++c) {
-            out[st * dim + c] = word(val(x[st * dim + c]) + rnd(val(o[c]) * scale));
+            out[st * dim + c] = word(a.add(val(x[st * dim + c]), rnd(a.mul(val(o[c]), scale))));
         }
     }
 }

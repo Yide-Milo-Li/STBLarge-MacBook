@@ -69,13 +69,29 @@ bool shape_supported(const ModelShape &s, std::string &why);
 // those of pack t + 256 (the norm that follows a write-back).
 enum class NormOrder { kColumns, kPacks };
 
-// n[s][c] = B(x[s][c] * r_s * (1 + w[s][c])), r_s = rsqrt(sum_s * fp32(1 / hidden) + eps).
+// How an execution treats FP32 subnormals (docs/metal/numerical-contract.md). kGradual keeps
+// them and is the reference itself. kFlushResults replaces a subnormal result of an operation
+// by the zero of its sign. kFlushAll also reads a subnormal operand as that zero. A device may
+// run either of the last two, so a device value that differs from the reference is compared
+// with them before it counts as a difference.
+enum class Underflow { kGradual, kFlushResults, kFlushAll };
+
+// n[s][c] = B((x[s][c] * r_s) * (1 + w[s][c])), r_s = rsqrt(sum_s * fp32(1 / hidden) + eps).
 // x, w and n hold streams * hidden words. inv_rms_opt takes the four r_s.
 void hc_norm(const ModelShape &s, const uint16_t *x, const uint16_t *w, NormOrder order,
              uint16_t *n, float *inv_rms_opt = nullptr);
 
+// hc_norm in two steps, for a comparison that starts from a device's own inverse RMS:
+// the sum of squares of every stream in `order`, and the scaling by given r_s.
+void hc_square_sums(const ModelShape &s, const uint16_t *x, NormOrder order, float *sums);
+float hc_inv_rms(const ModelShape &s, float sum);
+void hc_scale(const ModelShape &s, const uint16_t *x, const uint16_t *w, const float *inv_rms,
+              uint16_t *n, Underflow underflow = Underflow::kGradual);
+
 // act[i] = B(silu(B(down[i] / 4))).
 void lowrank_act(const uint16_t *down, size_t count, uint16_t *act);
+// The same before the last rounding: silu[i] = silu(B(down[i] / 4)).
+void lowrank_silu(const uint16_t *down, size_t count, float *silu);
 
 // x[c] = B((((0 + t0) + t1) + t2 + t3) / 4), t_s = B(B(sigmoid(gate[s][c])) * n[s][c]).
 // With inject (streams words, the inject projection's output):
@@ -83,9 +99,16 @@ void lowrank_act(const uint16_t *down, size_t count, uint16_t *act);
 void hc_mix(const ModelShape &s, const uint16_t *n, const uint16_t *gate, const uint16_t *inject_opt,
             uint16_t *x, uint16_t *inj_opt);
 
+// hc_mix in two steps. The FP32 sigmoids before their rounding: sig[s][c] of the gate and,
+// with inject, inj_sig[s] = sigmoid(B(inject[s] / 4)). Then the mix from given sigmoids.
+void hc_mix_sigmoids(const ModelShape &s, const uint16_t *gate, const uint16_t *inject_opt, float *sig,
+                     float *inj_sig_opt);
+void hc_mix_from(const ModelShape &s, const uint16_t *n, const float *sig, const float *inj_sig_opt,
+                 uint16_t *x, uint16_t *inj_opt, Underflow underflow = Underflow::kGradual);
+
 // out[s][c] = B(x[s][c] + B(o[c] * inj[s])). out may be x.
 void hc_combine(const ModelShape &s, const uint16_t *x, const uint16_t *o, const uint16_t *inj,
-                uint16_t *out);
+                uint16_t *out, Underflow underflow = Underflow::kGradual);
 
 // ---- Gated DeltaNet
 
