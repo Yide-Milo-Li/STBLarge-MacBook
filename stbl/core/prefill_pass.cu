@@ -454,7 +454,11 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     auto queue_read = [&](int layer, int e, bool ahead) {  // false: no free slot
         const uint64_t key = (uint64_t)layer << 32 | (uint32_t)e;
         if (pf_remote && cl_owns(m, layer, e)) return true;  // cluster support: the worker computes it
-        if (pooled.count(key) || m->ec.where.count(key)) return true;
+        if (pooled.count(key)) return true;
+        if (auto w = m->ec.where.find(key); w != m->ec.where.end()) {
+            if (sched && ahead) m->ds_use[w->second.first] = m->ds_tick;  // STBL_PF_SCHED: the next layer's, cached: take_slot skips it till then
+            return true;
+        }
         int slot;
         if (sched) {  // STBL_PF_SCHED: a slot of the pool's, a free one, the slots' queue, take_slot's (at most pool_left of these; a read
             // ahead leaves the last E of them to the demand reads)
