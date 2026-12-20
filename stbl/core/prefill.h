@@ -53,8 +53,6 @@ struct PfState {
     bool h_late = false;    // set by pf_pass around a pf_input whose rows pf_front takes next with nothing reading them in between (STBL_PF_PARTS P)
     int64_t cone_end = -1;  // STBL_PF_PARTS C: the prefill request's end position (-1: no cone), set by pf_cone_plan
     std::vector<int> cone_in, cone_out;  // C: per layer the request's trailing positions whose input / output is read (-1: every one)
-    float *far_h = nullptr;              // STBL_PF_FAR: pinned, the far guesses' router scores, layer t's rows from far_at[t] [rows][experts]
-    std::vector<size_t> far_at;          // STBL_PF_FAR: per layer its first row in far_h (SIZE_MAX: none)
     int *ring_xi = nullptr, *ring_yi = nullptr;  // STBL_PF_PARTS X (pf_x_async): pinned, a layer's pairs [ring_cap] (0: the sync before each group)
     float *ring_wts = nullptr;
     size_t ring_cap = 0;
