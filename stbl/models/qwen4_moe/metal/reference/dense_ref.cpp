@@ -211,7 +211,7 @@ void hc_combine(const ModelShape &s, const uint16_t *x, const uint16_t *o, const
 
 // ---- Gated DeltaNet
 
-void gdn_conv(const ModelShape &s, const uint16_t *x, const uint16_t *w, const uint16_t *history, int64_t pos, uint16_t *out) {
+void gdn_conv_silu(const ModelShape &s, const uint16_t *x, const uint16_t *w, const uint16_t *history, int64_t pos, float *silu) {
     const uint32_t channels = gdn_channels(s);
     for (uint32_t c = 0; c < channels; ++c) {
         float a = 0.0f;
@@ -221,12 +221,43 @@ void gdn_conv(const ModelShape &s, const uint16_t *x, const uint16_t *w, const u
             a = a + h * val(w[c * kConvTaps + t]);
         }
         a = a + val(x[c]) * val(w[c * kConvTaps + kConvHistory]);
-        out[c] = word(silu_ref(rnd(a)));
+        silu[c] = silu_ref(rnd(a));
     }
 }
 
-void gdn_prep(const ModelShape &s, const uint16_t *conv, const uint16_t *a, const uint16_t *b, const uint16_t *a_log,
-              const uint16_t *dt_bias, GdnInputs &out) {
+void gdn_conv(const ModelShape &s, const uint16_t *x, const uint16_t *w, const uint16_t *history, int64_t pos, uint16_t *out) {
+    const uint32_t channels = gdn_channels(s);
+    std::vector<float> silu(channels);
+    gdn_conv_silu(s, x, w, history, pos, silu.data());
+    for (uint32_t c = 0; c < channels; ++c) out[c] = word(silu[c]);
+}
+
+void gdn_functions(const ModelShape &s, const uint16_t *conv, const uint16_t *a, const uint16_t *b, const uint16_t *a_log,
+                   const uint16_t *dt_bias, GdnFunctions &out) {
+    const uint32_t hd = s.linear_dim, kh = s.key_heads, vh = s.value_heads;
+    out.inv_norm.assign(2 * kh, 0.0f);
+    for (auto *v : {&out.exp_a_log, &out.exp_x, &out.softplus, &out.sigmoid, &out.decay}) v->assign(vh, 0.0f);
+    for (uint32_t head = 0; head < 2 * kh; ++head) {
+        const uint16_t *src = conv + head * hd;
+        float lanes[32];
+        for (uint32_t l = 0; l < 32; ++l) {
+            float sum = 0.0f;
+            for (uint32_t i = l; i < hd; i += 32) sum = sum + val(src[i]) * val(src[i]);
+            lanes[l] = sum;
+        }
+        out.inv_norm[head] = rsqrt_ref(tree_sum32(lanes) + kL2Eps);
+    }
+    for (uint32_t h = 0; h < vh; ++h) {
+        const float x = val(a[h]) + val(dt_bias[h]);
+        out.exp_a_log[h] = exp_ref(val(a_log[h]));
+        out.exp_x[h] = x <= 20.0f ? exp_ref(x) : 0.0f;
+        out.softplus[h] = x <= 20.0f ? log1p_ref(out.exp_x[h]) : x;
+        out.sigmoid[h] = sigmoid_ref(val(b[h]));
+        out.decay[h] = exp_ref(-out.exp_a_log[h] * out.softplus[h]);
+    }
+}
+
+void gdn_prep_from(const ModelShape &s, const uint16_t *conv, const GdnFunctions &f, GdnInputs &out) {
     const uint32_t hd = s.linear_dim, kh = s.key_heads, vh = s.value_heads;
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(hd));
     out.q.assign(static_cast<size_t>(kh) * hd, 0.0f);
@@ -237,13 +268,7 @@ void gdn_prep(const ModelShape &s, const uint16_t *conv, const uint16_t *a, cons
     for (uint32_t part = 0; part < 2; ++part) {
         for (uint32_t h = 0; h < kh; ++h) {
             const uint16_t *src = conv + (part * kh + h) * hd;
-            float lanes[32];
-            for (uint32_t l = 0; l < 32; ++l) {
-                float sum = 0.0f;
-                for (uint32_t i = l; i < hd; i += 32) sum = sum + val(src[i]) * val(src[i]);
-                lanes[l] = sum;
-            }
-            const float inv = rsqrt_ref(tree_sum32(lanes) + kL2Eps);
+            const float inv = f.inv_norm[part * kh + h];
             for (uint32_t i = 0; i < hd; ++i) {
                 const float n = val(src[i]) * inv;
                 if (part == 0) out.q[h * hd + i] = n * q_scale;
@@ -252,35 +277,41 @@ void gdn_prep(const ModelShape &s, const uint16_t *conv, const uint16_t *a, cons
         }
     }
     for (uint32_t h = 0; h < vh; ++h) {
-        const float x = val(a[h]) + val(dt_bias[h]);
-        const float softplus = x <= 20.0f ? log1p_ref(exp_ref(x)) : x;
-        out.g[h] = -exp_ref(val(a_log[h])) * softplus;
-        out.beta[h] = word(sigmoid_ref(val(b[h])));
+        out.g[h] = -f.exp_a_log[h] * f.softplus[h];
+        out.beta[h] = word(f.sigmoid[h]);
     }
 }
 
-void gdn_recurrence(const ModelShape &s, const GdnInputs &in, float *state, uint16_t *o) {
+void gdn_prep(const ModelShape &s, const uint16_t *conv, const uint16_t *a, const uint16_t *b, const uint16_t *a_log,
+              const uint16_t *dt_bias, GdnInputs &out) {
+    GdnFunctions f;
+    gdn_functions(s, conv, a, b, a_log, dt_bias, f);
+    gdn_prep_from(s, conv, f, out);
+}
+
+void gdn_recurrence_from(const ModelShape &s, const GdnInputs &in, const float *decays, float *state, uint16_t *o, Underflow underflow) {
+    const Arith f{underflow};
     const uint32_t hd = s.linear_dim, vh = s.value_heads, per_key = vh / s.key_heads;
-    const auto lanes8 = [](const float *m) { return ((m[0] + m[1]) + (m[2] + m[3])) + ((m[4] + m[5]) + (m[6] + m[7])); };
+    const auto lanes8 = [&](const float *m) { return f.add(f.add(f.add(m[0], m[1]), f.add(m[2], m[3])), f.add(f.add(m[4], m[5]), f.add(m[6], m[7]))); };
     for (uint32_t h = 0; h < vh; ++h) {
         const float *k = in.k.data() + static_cast<size_t>(h / per_key) * hd;
         const float *q = in.q.data() + static_cast<size_t>(h / per_key) * hd;
-        const float decay = exp_ref(in.g[h]), beta = val(in.beta[h]);
+        const float decay = decays[h], beta = val(in.beta[h]);
         for (uint32_t r = 0; r < hd; ++r) {
             float *row = state + (static_cast<size_t>(h) * hd + r) * hd;
             float m[8] = {};
             for (uint32_t l = 0; l < 8; ++l) {
                 for (uint32_t i = l; i < hd; i += 8) {
-                    row[i] = row[i] * decay;
-                    m[l] = m[l] + row[i] * k[i];
+                    row[i] = f.mul(row[i], decay);
+                    m[l] = f.add(m[l], f.mul(row[i], k[i]));
                 }
             }
-            const float delta = (val(in.v[h * hd + r]) - lanes8(m)) * beta;
+            const float delta = f.mul(f.add(val(in.v[h * hd + r]), -lanes8(m)), beta);
             float a[8] = {};
             for (uint32_t l = 0; l < 8; ++l) {
                 for (uint32_t i = l; i < hd; i += 8) {
-                    row[i] = row[i] + delta * k[i];
-                    a[l] = a[l] + row[i] * q[i];
+                    row[i] = f.add(row[i], f.mul(delta, k[i]));
+                    a[l] = f.add(a[l], f.mul(row[i], q[i]));
                 }
             }
             o[h * hd + r] = word(lanes8(a));
@@ -288,18 +319,43 @@ void gdn_recurrence(const ModelShape &s, const GdnInputs &in, float *state, uint
     }
 }
 
-void gdn_output(const ModelShape &s, const uint16_t *o, const uint16_t *z, const uint16_t *norm_w, uint16_t *out, float *inv_rms_opt) {
+void gdn_recurrence(const ModelShape &s, const GdnInputs &in, float *state, uint16_t *o) {
+    std::vector<float> decay(s.value_heads);
+    for (uint32_t h = 0; h < s.value_heads; ++h) decay[h] = exp_ref(in.g[h]);
+    gdn_recurrence_from(s, in, decay.data(), state, o);
+}
+
+void gdn_head_sums(const ModelShape &s, const uint16_t *o, float *sums) {
+    for (uint32_t h = 0; h < s.value_heads; ++h) sums[h] = square_sum(o + h * s.linear_dim, s.linear_dim);
+}
+
+float gdn_inv_rms(const ModelShape &s, float sum) { return inv_rms(sum, s.linear_dim, s.eps); }
+
+void gdn_output_sigmoids(const ModelShape &s, const uint16_t *z, float *sig) {
+    for (uint32_t i = 0; i < s.value_heads * s.linear_dim; ++i) sig[i] = sigmoid_ref(val(z[i]));
+}
+
+void gdn_output_from(const ModelShape &s, const uint16_t *o, const uint16_t *norm_w, const float *inv_rms, const float *sig,
+                     uint16_t *out, Underflow underflow) {
+    const Arith f{underflow};
     const uint32_t hd = s.linear_dim;
     for (uint32_t h = 0; h < s.value_heads; ++h) {
-        const uint16_t *oh = o + h * hd;
-        const float r = inv_rms(square_sum(oh, hd), hd, s.eps);
-        if (inv_rms_opt) inv_rms_opt[h] = r;
         for (uint32_t i = 0; i < hd; ++i) {
-            const float nx = rnd(val(oh[i]) * r);
-            const float wx = rnd(nx * val(norm_w[i]));
-            out[h * hd + i] = word(wx * sigmoid_ref(val(z[h * hd + i])));
+            const float nx = rnd(f.mul(val(o[h * hd + i]), inv_rms[h]));
+            const float wx = rnd(f.mul(nx, val(norm_w[i])));
+            out[h * hd + i] = word(f.mul(wx, sig[h * hd + i]));
         }
     }
+}
+
+void gdn_output(const ModelShape &s, const uint16_t *o, const uint16_t *z, const uint16_t *norm_w, uint16_t *out, float *inv_rms_opt) {
+    const size_t v = static_cast<size_t>(s.value_heads) * s.linear_dim;
+    std::vector<float> sums(s.value_heads), r(s.value_heads), sig(v);
+    gdn_head_sums(s, o, sums.data());
+    for (uint32_t h = 0; h < s.value_heads; ++h) r[h] = gdn_inv_rms(s, sums[h]);
+    if (inv_rms_opt) memcpy(inv_rms_opt, r.data(), r.size() * sizeof(float));
+    gdn_output_sigmoids(s, z, sig.data());
+    gdn_output_from(s, o, norm_w, r.data(), sig.data(), out);
 }
 
 // ---- QSA and its indexer
