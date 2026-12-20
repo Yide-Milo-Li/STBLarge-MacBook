@@ -247,23 +247,15 @@ bool pf_sched() {
     }();
     return on;
 }
-// STBL_PF_SCHED_PRIO=1 (with STBL_PF_SCHED=1; 0, not set: off): in the global demand queue the prefill's demand pieces go before the
-// first queued piece of its reads ahead and far reads, each class in its own order, and a guess its layer routes while its pieces wait
-// moves up the same way (core/prefill.cu pf_submit_ahead); reads ahead and far reads hold at most about half of the reads in flight
-// counted in pieces (in place of half of the experts). STBL_PF_SCHED_USE=1 (with STBL_PF_SCHED=1): a hit adds its use count over the
-// pass with STBL_PF_RETAIN=0 too, as a read that joins the cache does.
-static int pf_sched_sub(const char *k) {
-    const char *e = getenv(k);
-    if (!e || !e[0]) return 0;
-    if (strcmp(e, "0") && strcmp(e, "1")) throw std::runtime_error(std::string(k) + "=" + e + ": 0 (off) or 1");
-    return e[0] == '1';
-}
-bool pf_sched_prio() {
-    static const bool on = pf_sched_sub("STBL_PF_SCHED_PRIO");
-    return on;
-}
+// STBL_PF_SCHED_USE=1 (with STBL_PF_SCHED=1): a hit adds its use count over the pass with STBL_PF_RETAIN=0 too, as a read that joins
+// the cache does.
 bool pf_sched_use() {
-    static const bool on = pf_sched_sub("STBL_PF_SCHED_USE");
+    static const bool on = [] {
+        const char *e = getenv("STBL_PF_SCHED_USE");
+        if (!e || !e[0]) return false;
+        if (strcmp(e, "0") && strcmp(e, "1")) throw std::runtime_error(std::string("STBL_PF_SCHED_USE=") + e + ": 0 (off) or 1");
+        return e[0] == '1';
+    }();
     return on;
 }
 // STBL_PF_SCHED_HAND=1 (with STBL_PF_SCHED=1; 0, not set: off): what a prefill request hands over to the decode path. Every slot the
@@ -1363,7 +1355,6 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 bool was_qf = false;  // (STBL_PF_FAR: a far read still queued)
                 if (pq != pooled.end() && was == 0) {
                     std::lock_guard<std::mutex> lk(rd.mu);
-                    if (sched) pq->second.second->want.store(1);  // STBL_PF_SCHED_PRIO: the reader moves its waiting pieces up
                     auto f = std::find(rd.qp.begin(), rd.qp.end(), pq->second.second);
                     if (f != rd.qp.end()) rd.qp.erase(f), rd.q.push_back(pq->second.second);
                     else if (auto g = std::find(rd.qf.begin(), rd.qf.end(), pq->second.second); g != rd.qf.end())
@@ -1626,10 +1617,8 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     if (sched)  // STBL_PF_SCHED
         fprintf(stderr, "stbl: STBL_PF_SCHED=1: a pass of %d positions: %lu reads joined the cache after their layer, %lu guesses read and not "
                 "routed went back to the free slots, %lu queued reads ahead dropped at their layer; slots from the layers run and the current "
-                "layer's unrouted experts (the coldest first) %lu, through take_slot %lu (of at most %d); STBL_PF_SCHED_PRIO=%d (demand reads queued "
-                "before guesses %llu, routed guesses moved up %llu, guesses held back %llu) STBL_PF_SCHED_USE=%d\n", n, sc_join, sc_drop, sc_cancel,
-                td_done, sc_take, p.pool_n, (int)pf_sched_prio(), (unsigned long long)rd.ahead.load(), (unsigned long long)rd.up.load(),
-                (unsigned long long)rd.held.load(), (int)pf_sched_use());
+                "layer's unrouted experts (the coldest first) %lu, through take_slot %lu (of at most %d); STBL_PF_SCHED_USE=%d\n", n, sc_join, sc_drop,
+                sc_cancel, td_done, sc_take, p.pool_n, (int)pf_sched_use());
     if (hand)  // STBL_PF_SCHED_HAND
         fprintf(stderr, "stbl: STBL_PF_SCHED_HAND=%d: a pass of %d positions%s: %lu guesses read and not routed kept at the LRU list's back, %lu "
                 "guesses not read (no free slot, no slot of their tiers); slots from cached experts by tier 1/2/3 %lu/%lu/%lu\n", hand, n,
