@@ -17,6 +17,7 @@ from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeTextCo
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "ref"))
+import stage_reference
 from run_ref_qwen4_moe_cpu import capture, model_api
 
 # The keys model_shape.cpp reads from text_config.
@@ -96,8 +97,22 @@ def main():
                   f"{len(forced['changes'])} changed decisions")
             failed += [f"{mode}: {reason}" for reason in report["failed"]]
             # On a model this small most layer positions match the capture in every word.
-            if identical < clean // 2:
+            if mode == "serial" and identical < clean // 2:
                 failed.append(f"{mode}: only {identical} of {clean} forced layer positions match the capture exactly")
+            if mode == "serial":
+                ids = [int(t) for t in result["prompt_ids"]] + [int(t) for t in result["ids"][:-1]]
+        # Stage by stage, one token at a time and with a prompt of twelve tokens in one forward,
+        # which already drops a group.
+        for prefix in (0, 12):
+            reference = stage_reference.capture(model, cfg, ids, prefix)
+            run = stage_reference.run_host(reference, tool, root, ids, root / f"stages{prefix}", True, prefix)
+            report = stage_reference.compare(reference, run, prefix, len(ids))
+            stage_reference.show(f"stages with a prompt of {prefix}", report, prefix)
+            failed += [f"stages {prefix}: {reason}" for reason in report["failed"]]
+            if report["identical"] < 0.6 * report["layer_positions"]:
+                failed.append(f"stages {prefix}: only {report['identical']} of {report['layer_positions']} layer positions identical")
+            if len(report["selections"]) > 2:
+                failed.append(f"stages {prefix}: {len(report['selections'])} positions select other tokens")
     if failed:
         raise SystemExit("FAIL " + "; ".join(failed))
     print("PASS host decode against Transformers on a five-layer synthetic model")

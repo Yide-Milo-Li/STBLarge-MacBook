@@ -14,6 +14,10 @@ capture's inputs:
 The implementations sum in different orders, so words differ by rounding. A decision that
 changes (a route, a selected token, a prediction) must be one the measured score differences
 can move: see `explained`. The forced run decides; the other two are reported.
+
+A capture that starts after position 0 (the runner's boundary mode) is reported and not judged:
+the host decode reaches its first position on its own, so the states and caches it attends to
+are not the capture's. stage_reference.py forces a long context from its first position.
 """
 import argparse
 import json
@@ -241,7 +245,7 @@ def main():
         report = compare_run(ref, read_stages(out), qsa_layers)
         summarize(name, report)
         result["runs"][name] = report
-        if name == "forced":
+        if name == "forced" and int(positions[0]) == 0:
             judged = [item for item in report["layers"] if item["clean"]]
             worst = min((item["within_one"] for item in judged), default=0.0)
             least = min((item["least_within_one"] for item in judged), default=0.0)
@@ -257,7 +261,8 @@ def main():
     if failed:
         print("NOT EXPLAINED:", "; ".join(failed))
         return 1 if args.strict else 0
-    print("PASS" if "forced" in result["runs"] else "DONE (the forced run decides)")
+    judged = "forced" in result["runs"] and int(positions[0]) == 0
+    print("PASS" if judged else "DONE (not judged: needs a forced run from position 0)")
     return 0
 
 
