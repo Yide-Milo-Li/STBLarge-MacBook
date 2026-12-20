@@ -948,7 +948,6 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             const int cfrom = cin >= n ? n : cex ? cin : cin / S * S, fout = cout >= n ? n : cex ? cfrom : cout / S * S,
                       cmode = cfrom || fout ? pf_cone_mode() : 0;
             const bool ht = !sp && l.kind == LayerKind::kMoE && pff_part(kPfpHostTop);  // STBL_PF_PARTS H
-            const bool v16 = pff_part(kPfpV16);  // STBL_PF_PARTS V
             const std::vector<float> *bvl_h = ht && !p.vl_mask.empty() ? m->recipe->pf_bias_vl(m, il) : nullptr;
             const std::vector<float> *bvl2_h = ht && !p.vl_mask.empty() && il + 1 < c.layers ? m->recipe->pf_bias_vl(m, il + 1) : nullptr;
             PfHostTop hto;  // (after what its jobs read: destroyed, so waited for, first)
@@ -994,7 +993,6 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     const std::vector<float> xh = to_host(m, p.xn, sn * c.dim);
                     dbg_x.insert(dbg_x.end(), xh.begin(), xh.end());
                 }
-                if (v16) pff_v16_use(true);  // STBL_PF_PARTS V: the routers on p.xn read the BF16 copy its norm stored (when the recipe set it)
                 if (pff_part(kPfpRouter) && pff_router_gemm(m, l, p.router, p.xn, E, c.dim, sn)) {
                     // STBL_PF_FAST=10: the layer's router as a GEMM (BF16, or FP32 on an F32 router)
                 } else if (l.gate16) stbl_pf_strided(p.router, l.gate16, 1, nullptr, p.xn, c.dim, E, E, c.dim, sn, 0, 0, m->st);
@@ -1028,7 +1026,6 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     route_scores(c.router, p.router2, r * E, m->st);
                     CK(cudaMemcpyAsync(p.far_h + (p.far_at[t] + (size_t)(a - r0)) * E, p.router2, (size_t)r * E * 4, cudaMemcpyDeviceToHost, m->st));
                 }
-                if (v16) pff_v16_use(false), pff_v16_set(nullptr, 0, 0);
                 if (far_t) {
                     CK(cudaStreamSynchronize(m->st));
                     fst.score_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - tf0).count();

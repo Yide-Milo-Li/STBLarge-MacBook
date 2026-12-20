@@ -669,18 +669,6 @@ int stbl_pf_fold2(int side, int in16, int v, float *partial, const void *x, cons
 int stbl_pf_fold2_mix(float *pre, float *post, float *comb, float *part, const float *partial, int chunks, const float *scale, const float *base, int hc,
                       int dim, int iters, float norm_eps, float hc_eps, int n_pos, cudaStream_t st);
 int stbl_pf_sum_back(void *hb, const void *eo, const float *shared, const float *post, const float *comb, int K, int hc, int dim, int n, cudaStream_t st);
-// STBL_PF_PARTS V / M / I (pf_norm_lat_topk.cu, linked last; every output bit the same; 0: a shape it does not take, nothing queued):
-// stbl_pf_pre_norm16 with its output's BF16 copy into out16 too; the compressor's latents (stbl_pf_compress_pool or the rows as they are,
-// stbl_rms_norm, stbl_pf_rope, stbl_act_quant_fp4 16 / E4M3; pre: the norm's output) and the index keys (stbl_rms_norm, stbl_pf_rope,
-// stbl_act_quant_fp4 32 / E8M0) in one kernel each; stbl_pf_index_topk guessed from the picks of the row before (guide), and its tally.
-int stbl_pf_pre_norm16c(float *out, void *out16, float *q, float *t0, const void *x, const float *pre, const float *weight, int hc, int dim, float eps,
-                        int n, cudaStream_t st);
-int stbl_pf_lat(float *lat, float *pre, const float *kv, const float *score, int ratio, int width, const float *weight, float eps, const float *table,
-                int p0, int pstep, int rope, int ng, cudaStream_t st);
-int stbl_pf_key(float *key, const float *x, const float *weight, float eps, const float *table, int p0, int pstep, int rope, int width, int ng, cudaStream_t st);
-void stbl_pf_index_topk_g(int *picks, int pstride, const float *s, size_t lds, const int *n, int nq, int k, int offset, const int *guide, int maxn,
-                          int count, cudaStream_t st);
-int stbl_pf_topk_g_stats(unsigned long long *out5, cudaStream_t st);
 // STBL_PF_PARTS Z (pf_attnz.cu, linked last): stbl_pf_sparse_attn (the same rows and arithmetic) with the window rows before position floor
 // left out; 1 queued, 0 (nothing queued) for a shape it does not take.
 int stbl_pf_attn_floor(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs, const int *picks, int pstride, int ktop,

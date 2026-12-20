@@ -68,7 +68,23 @@ void DsRecipe::pf_split_ctx(stbl_model *m, PfState &p, int il, int j0, int sn, i
     if (ratio > 1) pf_linear(m, p, ds_of(l)->comp_gate, compg + (size_t)j0 * hd, p.xn, sn, false);
     const int gs = pos0 / ratio, ng = (pos0 + sn) / ratio - gs;
     if (ng <= 0) return;
-    ds_comp_lat(m, p, il, gs, ng);  // (prefill_dense.cu: pf_front's calls, or M)
+    float *lat = ds_of(l)->comp_kv + (size_t)gs * hd;
+    if (ratio == 1) {
+        stbl_rms_norm(lat, compk + (size_t)(gs - P0) * hd, ds_of(l)->comp_norm, ng, hd, c.eps, m->st);
+    } else {
+        const long r0 = (long)gs * ratio - P0;
+        stbl_pf_compress_pool(d.lat, compk + r0 * hd, compg + r0 * hd, ratio, hd, ng, m->st);
+        stbl_rms_norm(lat, d.lat, ds_of(l)->comp_norm, ng, hd, c.eps, m->st);
+    }
+    if (ds_of(l)->index_source) {
+        float *key = ds_of(l)->idx_k + (size_t)gs * ds_of(c)->idim;
+        pf_linear(m, p, ds_of(l)->idx_wk, d.keys, lat, ng, true);
+        stbl_rms_norm(key, d.keys, ds_of(l)->idx_k_norm, ng, ds_of(c)->idim, c.eps, m->st);
+        stbl_pf_rope(key, ds_of(c)->idim, ds_of(m)->rope_comp, gs * ratio, ratio, ng, 1, ds_of(c)->idim, ds_of(c)->rope, 0, m->st);
+        stbl_act_quant_fp4(key, ng * ds_of(c)->idim, 32, 0, m->st);
+    }
+    stbl_pf_rope(lat, hd, ds_of(m)->rope_comp, gs * ratio, ratio, ng, 1, hd, ds_of(c)->rope, 0, m->st);
+    stbl_act_quant_fp4(lat, ng * hd, 16, 1, m->st);
 }
 
 // The recipe's rows [M, n) that the rest of the pass and the sequence's state read: the stream after the attention
