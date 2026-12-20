@@ -1,6 +1,6 @@
 # Phase 4.1.1 — ordered host reference and host decode for Qwen4
 
-**The host reference decodes whole tokens and agrees with Transformers up to single rounded words.** On Apple M5 Pro it was compared stage by stage with Transformers 5.27.1 on the real checkpoint: 50 positions one token at a time, and 5 positions behind a prompt of 2,047 tokens. Every prediction and every indexer selection matched. No CUDA capture exists, and the two forms the engine decodes with have no outside reference on a CPU.
+**The host reference decodes whole tokens and agrees with Transformers up to single rounded words.** On Apple M5 Pro it was compared stage by stage with Transformers 5.27.1 on the real checkpoint: 50 positions one token at a time, and 5 positions behind a prompt of 2,047 tokens. Every prediction and every indexer selection matched. The [archive](phase4-m5pro-host-reference.json) holds the per-layer and per-stage results. No CUDA capture exists, and the two forms the engine decodes with have no outside reference on a CPU.
 
 ## What was added
 
@@ -60,26 +60,35 @@ In layers 2 and 4 the attention differs exactly at the positions that attend to 
 
 50 positions (the 43 prompt IDs and seven greedy IDs of the capture) by 40 layers give 2,000 layer positions.
 
-| First difference | Layer positions | Words differing there |
-|---|---:|---|
-| None: identical in every stage | 312 | |
-| A projection (`in_proj_qkv`, `in_proj_z`, `in_proj_a`, `q_proj`, `k_proj`, `v_proj`, `index_qk_proj`) | 406 | 1 to 3, one unit away |
-| An attention output projection | 41 | 1 or 2, one unit away |
-| A gated-residual mix | 95 | Median 3 to 22 |
-| The MoE output, same routes | 22 | Median 1 to 4 |
-| The GDN output before its projection | 856 | Median 25 to 64 of 4,096 |
-| The attention before its projection | 205 | Median 7 of 4,096 |
-| Another route set | 63 | |
+| First difference | Layer positions | Words differing there: median per layer type, largest | Largest distance in units |
+|---|---:|---|---:|
+| None: identical in every stage | 312 | | |
+| A projection (`in_proj_qkv`, `in_proj_z`, `in_proj_a`, `q_proj`, `k_proj`, `v_proj`, `index_qk_proj`) | 406 | 1, at most 3 | 1 |
+| An attention output projection | 41 | 1, at most 2 | 1 |
+| A gated-residual mix | 95 | 3 to 22, at most 420 of 2,048 | 34 |
+| The MoE output, same routes | 22 | 1 to 4, at most 241 of 2,048 | 64 |
+| The GDN output before its projection | 856 | 25 to 64, at most 1,156 of 4,096 | 214 |
+| The attention before its projection | 205 | 7, at most 662 of 4,096 | 73 |
+| Another route set | 63 | | |
 
-The last two stages read kept state. A GDN layer's recurrent state is FP32, and the two sides multiply and add it in different orders from the first position on. All 50 predictions match. Their logits are identical except at one position, where 99.99% of the words are.
+A unit is the BF16 spacing of the larger of the two values, at least that of a 64th of the stream's RMS. The largest distances come from words near zero and from positions whose kept state an earlier difference changed. The mix maxima are not traced to one operation: the comparison has no hooks inside the gated residual, and layer 0 has its first difference in a mix at 9 of the 50 positions, against about 4% in the other layers.
 
-338 layer positions route to another set of experts. 2,314 of the 2,366 changed route ranks lie between experts whose BF16 logits are equal: `torch.topk` on a CPU does not order ties the way the CUDA engine does. The other 52 lie within twice the largest difference measured in the rest of their logit vector.
+The last two stages read kept state. A GDN layer's recurrent state is FP32, and the two sides multiply and add it in different orders from the first position on. They are judged by how much they move:
+
+- At position 0 nothing was kept, so a first difference there must be a rounded word: at most 16 words and 4 units. Six GDN layers have their first difference in the GDN output at position 0, and all six are within it.
+- Later each may move at most half of its words at one layer position, and a median of a tenth over all layer positions of its type. The real checkpoint moved at most 28% and a median of at most 3%.
+
+Two mutants of the host reference show that these bounds catch a wrong operation that the forced comparison otherwise hides. Over 16 positions without the GDN decay, layer 0's GDN output differs in 2,846 to 3,718 of its 4,096 words at the first seven positions reported, from position 1. With the sign of the rotary sine flipped, layer 3's attention differs in 2,697 to 3,806 words at the first seven reported, from position 2. Both pass the comparison of `e892d52`, which counted these stages without judging them, because the next layer starts from the forced stream and every prediction stays the same.
+
+All 50 predictions match. Their logits are identical except at position 43, where 99.99% of the words are.
+
+338 layer positions route to another set of experts. Counted as pairs of experts the two sides order differently, 1,560 of the 1,591 lie between experts whose BF16 logits are equal: `torch.topk` on a CPU does not order ties the way the CUDA engine does. The other 31 are at most one unit apart. Every forced layer makes the capture's decisions at 36 or more of the 50 positions.
 
 ### Behind a prompt of 2,047 tokens
 
 The indexer attends to every token up to 2,051 and drops its first group at position 2,051. Transformers took the first 2,047 tokens in one forward and the next five one by one. The host decode was forced at all 2,052.
 
-All ten QSA layers selected the same tokens at all five positions, including the group dropped at 2,051. The five predictions match. No layer position is identical in every stage, as expected after 2,047 positions of kept state. Every first difference in a projection is 1 or 2 words, one unit away.
+All ten QSA layers selected the same tokens at all five positions, including the group dropped at 2,051. The five predictions match. Their logits are identical except at position 2,049, where 96.9% of the words are. No layer position is identical in every stage, as expected after 2,047 positions of kept state. Every first difference in a projection is 1 or 2 words, one unit away. The GDN output moved a median of 119 and at most 567 of its 4,096 words, the attention a median of 53 and at most 778.
 
 An earlier run forced only the last five positions. Seven of the ten QSA layers then dropped another group at 2,051, because the host decode had built its own key rows over the prompt. That run says nothing about the selection.
 
@@ -94,11 +103,12 @@ The engine forms against the same eager capture, with every layer forced: at pos
 - **CUDA.** No capture was requested or received. The recipe is in the [groundwork report](phase4-groundwork.md).
 - **The engine forms.** The block-wise attention and the single-rounding expert sum have no outside reference on a CPU. They rest on the host tests.
 - **Ties.** Where two experts or two groups score equally, the reference follows the CUDA engine's order. Transformers on a CPU may choose the other, and the layer then differs in most words.
-- **Long sequences.** `stage_reference.py` counts first differences in the two stateful stages and does not judge them. On the real model they differ at most positions once a sequence is a few tokens long. The synthetic model is where they are checked.
+- **Long sequences.** On the real model the two stateful stages differ at most positions once a sequence is a few tokens long. `stage_reference.py` bounds how much they move, which catches an operation that is wrong everywhere but not one that is slightly off. The synthetic model, where rounding is rare, checks them by the order of the differences (its sharp attention can move a whole head for one changed key row, so the share bounds are off there).
+- **The mix.** The gated-residual mix is compared at its output only.
 
 ## Reproduce
 
-The Transformers side needs torch and a Transformers release with `qwen4_moe`. The measurements used macOS 27.3, Python 3.15, torch 2.15.0, Transformers 5.27.1 and NumPy 2.5.4, offline, at revision `e892d52`.
+The Transformers side needs torch and a Transformers release with `qwen4_moe`. The measurements used macOS 27.3, Python 3.15, torch 2.15.0, Transformers 5.27.1 and NumPy 2.5.4, offline, at revision `b832278` of a review branch. Its four comparison scripts (`compare_reference.py`, `stage_reference.py`, `test_reference_compare.py`, `summarize_reference.py`) are those of the commit that added the archive. Its host reference is that of `6f952de`; `9fdea19` later split the gated residual into steps for the device comparison.
 
 ```sh
 set -eu
@@ -117,8 +127,11 @@ python3 tests/metal/decode/stage_reference.py --npz "$out/serial.npz" --tool "$T
   --work "$out/serial_stage" --report "$out/serial_stage.json"
 python3 tests/metal/decode/stage_reference.py --npz "$out/boundary.npz" --prefix 2047 --tool "$TOOL" --ckpt "$CKPT" \
   --work "$out/boundary_stage" --report "$out/boundary_stage.json"
+python3 tests/metal/decode/summarize_reference.py --out "$out/archive.json" --revision "$(git rev-parse HEAD)" \
+  --compare "$out/serial.json" --stages "$out/serial_stage.json" "$out/boundary_stage.json" \
+  --inputs "$out/serial.npz" "$out/boundary.npz"
 ```
 
 The serial capture takes about 5 minutes and the boundary capture about 5 minutes at 26.5 GB. The host decode takes about 0.25 s a position on eight threads. The stage comparison took 4 minutes for the 50 positions at 28 GB. Behind the prompt it took 12 minutes at 33.7 GB in one run and 17 minutes at 35.4 GB in the next.
 
-`compare_reference.py` compares the streams of a saved capture: free running, forced, and forced in the engine forms. It judges a capture that starts at position 0 and reports one that starts later. The raw reports of these runs stay in the measuring checkout's build directory. They are not in the repository.
+`compare_reference.py` compares the streams of a saved capture: free running, forced, and forced in the engine forms. It judges a capture that starts at position 0 and reports one that starts later. The raw reports stay in the measuring checkout's build directory. The archive keeps their SHA-256, the limits the tools judged with, the per-layer and per-stage tables and every decision.
