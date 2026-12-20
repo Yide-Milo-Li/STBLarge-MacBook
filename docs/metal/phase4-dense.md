@@ -1,4 +1,4 @@
-# Phase 4.1.2 and 4.1.3 — the gated residual and GDN on the device
+# Phase 4.1.2 to 4.1.4 — the gated residual, GDN and QSA on the device
 
 **Every gated-residual site of the real checkpoint matches the ordered host reference bit for bit on Apple M5 Pro.** 1,296 sites (16 positions, two sites in each of 40 layers and the final mixer) gave 66.5 million values with no difference of any kind. The fused write-back and norm gives the same bits as the two separate kernels and takes 1.1 µs less GPU time, so the decode loop will use it.
 
@@ -112,13 +112,65 @@ The checked steps of the same runs read 0.69 and 1.3 ms. Tens of milliseconds of
 
 The load average was 2.8 to 3.8 during these runs. In one of them the write-back timings of the gated residual read up to three times their earlier values; the fused form stayed at three quarters of the separate one in every reading.
 
+## Phase 4.1.4 — QSA layers
+
+**Every QSA layer of the real checkpoint matches the ordered host reference on the M5 Pro in both forms, once the reference starts from the device's own `exp2` and sigmoid values.** Ten layers gave 580 steps and 21 million values with none unexplained: 50 positions with every position attended to, and eight positions a layer past the budget, where groups are selected. The attention is slow at long context: 0.83 ms a layer over 2,051 keys.
+
+### What was added
+
+| File | Content |
+|---|---|
+| [`kernels_qwen4.metal`](../../stbl/models/qwen4_moe/metal/kernels_qwen4.metal) | `qw_norm_rope`, `qw_idx_mean`, `qw_idx_scores`, `qw_qsa_attention` |
+| [`qsa.h`](../../stbl/models/qwen4_moe/metal/qsa.h) | The layouts of a layer's caches and of a step's vectors, the rotary rows, the selection, and the encoders |
+
+A position is encoded in two parts. `encode_qsa_front` runs the four projections and the three norms with their rotation. The key norm writes the key cache row and the value projection writes the value cache row. The index projection writes one of four ring slots; when a position completes a group, the mean of the four raw keys is normed and rotated into the pooled keys. `encode_qsa_attention` runs the attention and the output projection.
+
+The host writes the two rotary rows of a position and the list of key blocks to attend to. Up to 512 complete groups that list is every position, and the layer is one batch of nine dispatches, eleven when a group completes. Past that the list depends on the scores, which one more kernel computes. The host reads them, keeps the 512 best groups and the positions after the last complete group, and encodes the attention in a second batch. Selecting on the host follows what the routes already do.
+
+The attention kernel runs one threadgroup a query head. It visits the listed blocks of 128 positions in order and keeps the running maximum, the running sum and the output in the threads' registers. A block entry carries a mask of its selected slots. When the block of the current position holds no selected position, a last entry with an empty mask applies the normalization.
+
+### How a step is judged
+
+As for GDN, with these additions. The rotary rows and the block list must equal the reference's `rope_row` and what `idx_select` gives from the device's scores. The cache rows, ring slots and pooled keys a step does not own must be unchanged. The device traces every `exp2` (128 probabilities and one rescale factor a head and block) and every gate sigmoid. Their arguments are exact, so they are compared with the host's values directly. The reference then runs the attention from the traced values, and the device's FP32 softmax sum and output before the last rounding must equal its bits, as must the rounded output.
+
+### Results on the M5 Pro
+
+Revision `383ddbf`.
+
+| Run | Steps | Selecting | Values | Anchored | Unexplained |
+|---|---:|---:|---:|---:|---:|
+| Synthetic, 32-value heads, budget of two groups, 300 positions | 300 | 289 | | | |
+| Synthetic, the model's sizes: 24 positions, then 2,048 to 2,063 on a filled cache | 40 | 13 | | | |
+| Both synthetic runs | 340 | 302 | 2,476,300 | 59 | 0 |
+| Checkpoint, 16 positions and the selected form | 240 | 50 | 10,253,560 | 27 | 0 |
+| Checkpoint, 50 positions and the selected form | 580 | 50 | 20,999,080 | 29 | 0 |
+
+24 synthetic steps ended with an empty closing entry. The largest distances were 0 ULP for `rsqrt`, 1 ULP for `exp2` and 2 ULP for the sigmoid.
+
+Against the host decode's recorded vectors for the 50 positions, the queries, keys and index queries are identical at all 500 steps, and the attention output and the layer's output at 495.
+
+The selected form on the checkpoint uses the layer's real weights and the first eight positions' real inputs, on cache rows and pooled keys filled with random words up to position 2,048. It is not a real sequence of 2,052 tokens.
+
+### GPU time
+
+| | Median | Entries |
+|---|---:|---:|
+| Layer 3 at position 49 | 250 µs | 1 |
+| Layer 3 at position 2,055, selected, two batches | 1.09 to 1.10 ms | 17 |
+| Synthetic weights at position 2,050, every position | 1.07 to 1.09 ms | 17 |
+| Synthetic weights at position 2,063, selected | 1.08 to 1.11 ms | 17 |
+
+200 runs of the same position back to back after 96 warm-up runs, in three test runs. A position's 57 MB of projection weights account for the 0.25 ms. The attention over 17 blocks adds 0.83 ms. Ten layers then take 11 ms a token at this context, 8 ms of it the attention.
+
+That is the cost of the kernel's shape, and it is open. A thread runs its chain of 256 fused multiply-adds for one block, waits, and does the same for the next block, so only 128 score chains a head run at a time. The scores of all selected positions are independent of each other. A kernel with one thread a head and position would run them at once, and the block loop would keep the exponentials, the sums and the output. This was not tried.
+
 ## Host checks
 
-The private CPU stand-in of the dispatcher runs the kernels' own source through a shim that executes threadgroups on host threads, with barriers, threadgroup memory and SIMD-group shuffles. The test passed there on the synthetic sites and GDN steps and on a five-layer synthetic checkpoint, also under ASan and UBSan. The stand-in is not in the repository.
+The private CPU stand-in of the dispatcher runs the kernels' own source through a shim that executes threadgroups on host threads, with barriers, threadgroup memory and SIMD-group shuffles. The test passed there on the synthetic sites, GDN steps and QSA steps and on a five-layer synthetic checkpoint, also under ASan and UBSan. It does not know the language's type names: a kernel variable called `half` compiled there and failed on the device. The stand-in is not in the repository.
 
 ## Not covered
 
-- **The decode loop.** The sites and the GDN layers ran one at a time from host vectors. Chaining them through a token is Phase 4.1.6.
+- **The decode loop.** The sites, the GDN layers and the QSA layers ran one at a time from host vectors. Chaining them through a token is Phase 4.1.6.
 - **Staged weights.** The test copies the checkpoint's BF16 tensors to the device. The F11 resident store was checked word for word in Phase 4.0 and is not on this path.
 - **A quiet machine.** The timings ran just after another session's CPU job. They are GPU times and agreed across two runs, but no session with the machine idle was measured.
 
@@ -133,4 +185,4 @@ make -C stbl/metal/engine test-dense
 make -C stbl/metal/engine test-dense CKPT="$CKPT" IDS=ids.txt POSITIONS=16
 ```
 
-The checkpoint run with both parts took 23 seconds at 15.8 GB for 16 positions and 66 seconds at 27.7 GB for 50. The raw logs stay in the measuring checkout's build directory.
+The checkpoint run with all three parts took 32 seconds at 15.8 GB for 16 positions and 74 seconds at 27.7 GB for 50. The raw logs stay in the measuring checkout's build directory.

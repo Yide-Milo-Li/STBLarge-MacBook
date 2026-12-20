@@ -71,6 +71,11 @@ underflow in kernels, or apply a global error tolerance.
   `kExpMaxUlp`. The kernel builds `log1p` from a logarithm, a division and a
   multiplication, and the test allows it 6 ULP. Each function is compared
   with the host's function of the device's own argument.
+- **QSA.** The same test applies the rules to a QSA step. Every `exp2` of the
+  attention and every gate sigmoid keeps `kExpMaxUlp`. From the traced values
+  the FP32 softmax sum and the output before its rounding must equal the
+  reference's bits. The block list must be the reference's selection from the
+  device's scores.
 
 Run `make -C stbl/metal/compute test-host test-metal` on a Metal-capable Mac.
 The synthetic and routed reports separate FTZ differences from unexpected
