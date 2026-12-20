@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "metal/compute/benchmark_lock.h"
 #include "host_env.h"
 #include "metal/compute/reference.h"
 #include "models/qwen4_moe/metal/moe_batch.h"
@@ -313,6 +314,8 @@ void run(int argc, char **argv) {
 }  // namespace
 
 int main(int argc, char **argv) {
+    stbl::metal::BenchmarkLock benchmark_lock;
+    if (!benchmark_lock.acquire()) return 75;
     try {
         run(argc, argv);
     } catch (const std::exception &e) {

@@ -40,6 +40,7 @@
 #include <utility>
 #include <vector>
 
+#include "metal/compute/benchmark_lock.h"
 #include "core/f11_format.h"
 #include "host_env.h"
 #include "metal/cache/cache_sim.h"
@@ -696,6 +697,8 @@ int usage(const std::string &error) {
 }  // namespace
 
 int main(int argc, char **argv) {
+    stbl::metal::BenchmarkLock benchmark_lock;
+    if (!benchmark_lock.acquire()) return 75;
     Args args;
     std::string error;
     if (!parse_args(argc, argv, args, error)) return usage(error);

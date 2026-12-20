@@ -28,6 +28,7 @@
 #include <stdexcept>
 #include <tuple>
 
+#include "metal/compute/benchmark_lock.h"
 #include "metal/compute/reference.h"
 #include "models/qwen4_moe/metal/gated_residual.h"
 #include "models/qwen4_moe/metal/gdn.h"
@@ -1263,6 +1264,8 @@ void checkpoint(Dispatcher &d, const std::string &dir, const std::string &ids_pa
 }  // namespace
 
 int main(int argc, char **argv) try {
+    stbl::metal::BenchmarkLock benchmark_lock;
+    if (!benchmark_lock.acquire(stbl::metal::BenchmarkLock::Use::Checkpoint)) return 75;
     check(argc >= 4, "expected kernels.metal, kernels_dense.metal and kernels_qwen4.metal");
     bool mock = false, any_shape = false;
     std::string ckpt, ids;

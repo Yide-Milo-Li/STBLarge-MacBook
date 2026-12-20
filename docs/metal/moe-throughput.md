@@ -5,7 +5,7 @@ This experiment measures one Qwen4 main-layer MoE sublayer with its input and we
 ## Execution paths
 
 - The existing two-submission interface keeps the CPU router. Its router and sublayer use 1 and 23 dispatches. Independent dispatches can overlap, with buffer barriers before conflicting accesses. The default dispatcher uses the qualified `kernels.metal` and its original threadgroup sizes. Only the experimental targets load `throughput.metal`, whose modified dec4 kernels use smaller threadgroups. This source is outside the GD qualification. The benchmark rows named GD bind both variants explicitly and do not go through the policy.
-- [qwen4_router_logits_host](../../stbl/models/qwen4_moe/metal/route_select.h) moves the router matrix-vector product to the CPU for one input. Pass CPU-readable BF16 weights and input after all writers finish. Feed the 256 BF16 logits to `select_routes`, resolve the eight slots, then submit the usual 23-dispatch sublayer once. This trades CPU work for one fewer GPU submission and wait. The host projection keeps the reference's 32 ordered FMA chains, reduction tree and round-to-nearest-even conversion. It retains host gradual underflow. Metal can flush subnormals, so equivalence on ordinary vectors does not establish identical results for all bit patterns.
+- [qwen4_router_logits_host](../../stbl/models/qwen4_moe/metal/route_select.h) moves the router matrix-vector product to the CPU for one input. Pass CPU-readable BF16 weights and input after all writers finish. Feed the 256 BF16 logits to `select_routes`, resolve the eight slots, then submit the usual 23-dispatch sublayer once. This trades CPU work for one fewer GPU submission and wait. The host projection keeps the reference's 32 ordered FMA chains, reduction tree and round-to-nearest-even conversion. On Apple builds the default host projection uses four synchronous jobs of 64 rows each. Pass `HostRouterExecution::kSerial` as the final argument when parallelizing across inputs or limiting CPU use. Other platforms run serially. Both modes retain host gradual underflow. Metal can flush subnormals, so equivalence on ordinary vectors does not establish identical results for all bit patterns.
 - [encode_moe_sublayer_fused](../../stbl/models/qwen4_moe/metal/moe_sublayer.h) uses one submission with GPU top-k and 10 dispatches with BF16 shared weights, or 11 with packed W shared weights. Slots share buffers per projection and a common exception window. The caller supplies the candidate set before routing. Always check the result of `wait()` before consuming output. Missing experts, invalid routes or invalid W exception cursors invalidate the submission. GPU softmax can differ from CPU softmax near rounding boundaries. The benchmark tests the selected IDs, weight error and final BF16 words separately.
 - [run_moe_batch](../../stbl/models/qwen4_moe/metal/moe_batch.h) takes independent BF16 inputs in contiguous rows of 2,048 elements. It computes router logits and shared outputs, calls the CPU selection routine for every row, packs by selected expert and runs tiled gate/up, SwiGLU and down. The final gather follows each input's original rank order. The projection kernels reuse decoded weights and preserve the single-column FMA and reduction order. Padding is internal. A missing selected expert fails the call. Use one workspace per concurrent call and retain the input and resident buffers until the synchronous call returns. Copy outputs before reusing the workspace.
 
@@ -23,7 +23,24 @@ The optional [dependent MoE chain](moe-chain.md) adds a checked multi-layer path
 
 One routed projection can address any of the resident slots. The dispatcher checks the common Metal objects once per projection and validates each slot's allocation identity, size, range, shape and exception metadata. It takes a binding token for each F11 slot through the normal GEMV validator and checks every token again at commit. The 256-slot descriptor table uses a separate Metal buffer per dispatch. The in-flight ledger records every candidate range directly. Duplicate reads cost some extra ledger space, but inserting the list no longer needs a quadratic search. No routing decision or validation result is reused across inputs.
 
-## M5 Pro single-input measurements
+## Four-way host projection on M5 Pro
+
+A local paired probe linked the original host projection from `367c868` and the four-way implementation into one executable. It used the pinned `kernels.metal` (SHA-256 `eef3a22e7a4c9853c7e58dd68903f1ba3729a41a4c49de5c99744e0eb0503d90`). The standard benchmark below uses the experimental shader and the current serial implementation as its control.
+
+Each layer used 2,048 deterministic dense inputs in both orders, with 16 warmups per path. GD, original host, four-way host and current serial host rotated in 128-input blocks. Each path checked BF16 logits, ordered expert IDs, FP32 weights and BF16 outputs against the BF16 control outside timing. The table uses the first complete AC-powered, nominal, zero-swap window per layer and order. Eight other attempts failed the thermal or swap checks. A concurrent decode job shared memory bandwidth. Compare paths within each row, as load varied substantially between runs.
+
+| Layer | Order | Original p50 (µs) | Four-way p50 (µs) | Speedup | Original p95 (µs) | Four-way p95 (µs) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 0 | Forward | 733.50 | 709.00 | 1.035× | 974.52 | 945.17 |
+| 0 | Reverse | 733.27 | 710.73 | 1.032× | 947.83 | 938.76 |
+| 19 | Forward | 738.06 | 719.62 | 1.026× | 965.47 | 947.19 |
+| 19 | Reverse | 465.90 | 452.38 | 1.030× | 613.61 | 570.99 |
+| 39 | Forward | 725.31 | 698.56 | 1.038× | 951.69 | 911.67 |
+| 39 | Reverse | 487.21 | 451.98 | 1.078× | 824.43 | 840.50 |
+
+The median of the six wall p50 speedups was 1.033× over the original host projection and 1.189× over GD. Four-way won 79 of 96 paired blocks. The p95 increased in one window. Across 12,288 samples per path, projection p50 fell from 46.92 to 23.96 µs while GPU p50 moved from 524.75 to 525.25 µs. These single-sublayer results include contention and do not establish full-model token throughput.
+
+## Earlier M5 Pro single-input measurements
 
 On the local `d464d71-dirty` build with Metal source SHA-256 `6ce3ac2dd012ea9ad53142270dbb4d9a630711c37e11b7d53173808fc58acb4a`, the host projection cut median wall time by about 21%. The 10× single-input target was missed. These are measurements of a resident MoE sublayer. They do not establish token generation speed or qualify a new default kernel pair.
 
@@ -36,11 +53,22 @@ On the local `d464d71-dirty` build with Metal source SHA-256 `6ce3ac2dd012ea9ad5
 | 2 | 19 | 503.25 | 398.54 | 1.263× | 556.93 | 412.68 |
 | 2 | 39 | 505.58 | 398.96 | 1.267× | 554.77 | 413.01 |
 
-Each run used the same 6,144 vectors with 256 experts available per layer. Within a layer the benchmark ran serial BF16, explicit GD and then the host projection in separate loops. Each ratio uses the unrounded medians from the same run and layer. Each run compared 1,572,864 logits, the top-eight ranks and FP32 weights, and all output words against serial BF16 with zero differences. Serial BF16 wall p50 was 1.30–1.31× the host path’s wall p50. This comparison changes both the projection location and expert weight format.
+Each run used the same 6,144 vectors with 256 experts available per layer. In that revision the benchmark ran serial BF16, explicit GD and then the host projection in separate loops. Each ratio uses the unrounded medians from the same run and layer. Each run compared 1,572,864 logits, the top-eight ranks and FP32 weights, and all output words against serial BF16 with zero differences. Serial BF16 wall p50 was 1.30–1.31× the host path’s wall p50. This comparison changes both the projection location and expert weight format.
 
 The four accepted timing runs used the previous binary, the new binary twice, then the previous binary. Each ran on AC power at nominal thermal state with no swap activity. Three previous-binary attempts with 504, 160 and 4 swap-ins were excluded and repeated. Both binaries used the same Metal source. The experimental GPU path reached 1.25–1.27× the same-run GD wall speed and 0.980–0.993× its GPU speed. Compared with its own previous implementation, the experimental path improved by 1.18–1.23× in median wall time. These cross-build comparisons pair the first two and last two accepted runs. They do not affect the host projection results.
 
 An independent probe measured a 127.21 µs median wall time for a single no-op submission and wait. A separate GPU read probe rotated through 12 buffers of 42,352,640 bytes each, the packed bytes of eight experts plus BF16 router and shared weights, excluding exceptions. Its median GPU time was 150.50 µs. Each probe used 960 samples. Both measurements exceed the roughly 50 µs wall budget for 10× on this workload. They describe this dispatch and memory access pattern. They cannot be added together or treated as hardware limits.
+
+## Benchmark isolation and memory evidence
+
+Rebuild participating programs before measuring. The Metal benchmark executables, cache replay and grouped benchmark use a per-user advisory lock at `/tmp/stbl-metal-benchmark-<uid>.lock` across builds and checkouts. A competing measurement exits with status 75 before loading weights. The real checkpoint sweep, ready-slot tests, host decode and dense tests use shared access and wait for an active measurement. The OS releases the lock on exit, including a crash. Leave the lock file in place. Older binaries, other users and unrelated programs can still affect system-wide counters.
+
+A full `bench-throughput` report includes `memory.phases` with a starting sample and 29 contiguous intervals. Each row names the interval that just ended. Setup, initial preload, correctness, buffer allocation, warmup, fixed workloads and pool release precede per-layer preload, BF16 control, paired B=1, fused B=1, grouped warmup, grouped timing and release. The last sample covers finalization. Sampling happens outside individual timed calls. Interval durations include validation and setup work and are not per-input latencies.
+
+- `swapins_delta` and `swapouts_delta` count system-wide changes since the preceding boundary. File-backed page reads alone are expected. A swap cannot be attributed to a particular process from these counters.
+- `device_bytes`, `recommended_bytes`, `footprint_bytes` and `pressure` are boundary observations. `peak_rss_bytes` is the process high-water mark to date. Do not add Metal allocation and process footprint on unified memory.
+- The whole run must pass the original environment checks. Swap, elevated pressure or excess Metal allocation at any sampled boundary disqualifies it. Check stderr for the last sampled phase if preload aborts before a full JSON report can be written. Use a fresh report path per attempt.
+- Make passes `--require-phases` to the checker. Omit that flag only to inspect historical reports that sample just the start and end. Run `python3 -B tests/metal/compute/test_benchmark_guard.py` to check lock recovery and phase validation.
 
 ## Reproduce
 
@@ -58,7 +86,7 @@ for run in 1 2; do
 done
 ```
 
-The `test-resident` target checks real-checkpoint packed W, the host projection and selection on 48 archived cases, experimental GPU routing and multi-column projections without a timing run. It requires the same checkpoint as the benchmark. The full checkpoint sweep exercises the original sublayer interface. It does not exercise the optional host projection on every layer.
+The `test-resident` target checks real-checkpoint packed W, the host projection and selection on 48 archived cases, experimental GPU routing and multi-column projections without a timing run. It requires the same checkpoint as the benchmark. The full checkpoint sweep exercises the original sublayer interface. For each tested sublayer input it also compares all 256 host-projected BF16 logits with the device logits before checking the sublayer reference.
 
 The benchmark writes one JSON report per invocation and runs [check_throughput.py](../../tests/metal/compute/check_throughput.py). The checker recomputes counts, minima, linearly interpolated percentiles, means and ratios from the series. It checks the kernel hash and the reported correctness and environment gates. Use the strict flags below to require a specific performance goal. The default check accepts valid measurements even when a target is missed.
 
@@ -73,6 +101,7 @@ python3 -B tests/metal/compute/check_throughput.py --kernels stbl/metal/compute/
 
 ## Read the results
 
+- **Four-way host projection** compares `B1_dynamic_host_serial_L*` with `B1_dynamic_host_L*`. Each uses one submission and the same 23 dispatches. After building the serial BF16 reference, the benchmark rotates GD, serial host and parallel host in blocks of 128 inputs. Each path sees the same ordered input stream. The checker reports the serial / parallel wall p50 ratio separately from the GD comparison. Older reports lack this control.
 - **All-resident single-input latency** compares `B1_dynamic_host_L*` with `B1_dynamic_gd_L*` on the same 2,048 inputs per layer. Every sample runs a single input and a single sublayer. Wall time includes projection, CPU selection, slot lookup, encoding, submission and completion. GPU time excludes CPU work. The control uses Metal for the router projection. Both paths select on the CPU and explicitly request GD for the eight chosen experts. After timing, the benchmark compares all logits, ranked IDs, FP32 weight bits and BF16 output words with the serial BF16 control. The checker divides same-build GD p50 by host-projection p50. The `--require-resident-b1-10x` gate requires wall and GPU ratios to reach 10 on **each** of layers 0, 19 and 39. Reports without a host projection cannot pass this gate.
 - **Experimental GPU selection** uses `B1_dynamic_fused_L*` with all 256 descriptors. The checker prints its own ratios against same-build GD. These results cannot qualify the host path.
 - **Single-position latency** uses 48 archived routing cases, each with eight preloaded selected slots. Compare `B1_fused_single_cb_bf16sh` with `refactored_B1_complete_sublayer_gd` for the current build. The separate historical 10× test requires both GPU and wall p50 to reach one tenth of P2.7.6 GD forward (291.44 and 628.94 microseconds). This is a cross-build reference. Those medians come from the first P2.7 selection, which ran with serial encoders. The [current selection](phase2.7-m5pro.md) measured 209.00 and 504.77 microseconds on the concurrent dispatcher.

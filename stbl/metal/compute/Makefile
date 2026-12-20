@@ -122,7 +122,7 @@ report_bench-throughput = $(if $(JSON),$(JSON),$(BUILD_DIR)/opt-throughput.json)
 report_test-selection-pools = $(if $(JSON),$(JSON),$(BUILD_DIR)/phase2-selection-pools.json)
 report_test-ready-slots = $(if $(JSON),$(JSON),$(BUILD_DIR)/phase2-ready-slots.json)
 report_select-kernels = $(if $(JSON),$(JSON),$(BUILD_DIR)/phase2-kernel-selection.json)
-DROP_REPORTS := drop-synthetic-report drop-routed-report drop-sublayer-report drop-real-report drop-scan-report drop-bench-report
+DROP_REPORTS := drop-synthetic-report drop-routed-report drop-sublayer-report drop-real-report drop-scan-report
 
 .PHONY: all test-host test-sanitize test-metal test-routed test-sublayer test-real test-real-smoke test-real-negative test-real-faults stage-scan bench bench-select bench-throughput select-kernels test-selection-host test-selection-negative clean force_rebuild $(DROP_REPORTS) drop-smoke-reports drop-negative-reports drop-selection-negative-reports
 
@@ -386,7 +386,7 @@ stage-scan: drop-scan-report $(BUILD_DIR)/stage_scan | $(BUILD_DIR)/runs
 
 # Every F11 GEMV kernel variant and the BF16 GEMV on real expert weights. RUN names the report,
 # so two runs can be kept side by side.
-bench: drop-bench-report $(BUILD_DIR)/phase2_bench $(COMPUTE_KERNELS) | $(BUILD_DIR)/runs
+bench: $(BUILD_DIR)/phase2_bench $(COMPUTE_KERNELS) | $(BUILD_DIR)/runs
 	@test -n $(call quote,$(CKPT)) || (echo "CKPT is required" >&2; exit 2)
 	"$(BUILD_DIR)/phase2_bench" \
 		--ckpt $(call quote,$(CKPT_CLEAN)) \
@@ -460,7 +460,7 @@ bench-throughput: $(BUILD_DIR)/phase2_bench_throughput throughput.metal
 		--route-archive $(call quote,$(ROUTE_ARCHIVE)) \
 		--kernels "$(COMPUTE_KERNELS)" \
 		--json $(call quote,$(report_bench-throughput))
-	python3 "$(TEST_DIR)/check_throughput.py" --kernels "$(COMPUTE_KERNELS)" $(call quote,$(report_bench-throughput))
+	python3 "$(TEST_DIR)/check_throughput.py" --require-phases --kernels "$(COMPUTE_KERNELS)" $(call quote,$(report_bench-throughput))
 
 # Host-only kernel selection decision tool over full checkpoint gate and two bench-select runs.
 select-kernels: $(BUILD_DIR)/select_kernels | $(BUILD_DIR)/runs

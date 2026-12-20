@@ -130,10 +130,13 @@ GROUPED_KERNELS ?= $(COMPUTE_DIR)/throughput.metal
 .PHONY: bench-grouped
 bench-grouped: $(BUILD_DIR)/bench_grouped $(GROUPED_KERNELS)
 	@test -n $(call quote,$(CKPT)) && test -n $(call quote,$(TRACE)) || { echo "CKPT and TRACE are required" >&2; exit 2; }
+	@set -e; tmp=$$(mktemp $(call quote,$(GROUPED_REPORT).XXXXXXXX)); \
+	trap 'rm -f "$$tmp"' EXIT; \
 	"$(BUILD_DIR)/bench_grouped" $(call quote,$(CKPT_CLEAN)) $(call quote,$(F11_DIR)) $(call quote,$(F11RES_DIR)) \
 		$(call quote,$(GROUPED_KERNELS)) $(call quote,$(TRACE)) $(call quote,$(if $(WARMUP),$(WARMUP),0)) \
 		$(call quote,$(GROUPED_LAYERS)) $(call quote,$(GROUPED_PASSES)) \
-		$(foreach w,$(GROUPED_WIDTHS),$(call quote,$(w))) > $(call quote,$(GROUPED_REPORT))
+		$(foreach w,$(GROUPED_WIDTHS),$(call quote,$(w))) > "$$tmp"; \
+	mv -f "$$tmp" $(call quote,$(GROUPED_REPORT))
 	python3 -B "$(TEST_CACHE_DIR)/check_grouped.py" $(call quote,$(GROUPED_REPORT)) $(call quote,$(TRACE)) \
 		--kernels $(call quote,$(GROUPED_KERNELS))
 

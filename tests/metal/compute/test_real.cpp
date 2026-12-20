@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "metal/compute/benchmark_lock.h"
 #include "core/f11_format.h"
 #include "metal/compute/dispatcher.h"
 #include "metal/compute/reference.h"
@@ -1299,6 +1300,8 @@ int run_full(const ModeRun &run) {
 }  // namespace
 
 int main(int argc, char **argv) {
+    stbl::metal::BenchmarkLock benchmark_lock;
+    if (!benchmark_lock.acquire(stbl::metal::BenchmarkLock::Use::Checkpoint)) return 75;
     std::string ckpt;
     std::string f11;
     std::string f11res;

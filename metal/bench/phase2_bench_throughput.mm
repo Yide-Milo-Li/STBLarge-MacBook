@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "metal/compute/benchmark_lock.h"
 #include "core/f11_format.h"
 #include "host_env.h"
 #include "metal/compute/dispatcher.h"
@@ -1022,7 +1023,55 @@ struct GroupResult {
     double fused_wall_us = 0;
 };
 
-bool measure_grouped(const Dispatcher &disp, const WeightStore &store, const SelectionPool &pool,
+// Use adjacent boundaries so setup, allocation and teardown cannot hide VM
+// activity between timed workloads. No counter query runs inside a sample.
+class ThroughputMemory {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point last_;
+    std::vector<MemorySample> samples_;
+    std::ostringstream phases_;
+    bool valid_ = true;
+
+public:
+    bool capture(const std::string &phase) {
+        MemorySample s{};
+        if (!sample_memory(s)) {
+            fprintf(stderr, "Cannot sample memory after %s\n", phase.c_str());
+            return false;
+        }
+        const auto now = Clock::now();
+        const bool first = samples_.empty();
+        const auto &prev = first ? s : samples_.back();
+        const auto ms = first ? 0 : std::chrono::duration<double, std::milli>(now - last_).count();
+        last_ = now;
+        const auto in = s.swapins - prev.swapins, out = s.swapouts - prev.swapouts;
+        valid_ &= !memory_pressure(prev, s);
+        fprintf(stderr, "memory %-22s %8.1f ms  swap +%llu/+%llu  pressure %d  Metal %llu  footprint %llu  peak RSS %llu\n",
+                phase.c_str(), ms, in, out, s.pressure, s.device_bytes, s.footprint_bytes, s.peak_rss_bytes);
+        phases_ << (first ? "" : ",") << "\n      {\"phase\":" << json_escape(phase)
+                << ",\"elapsed_ms\":" << ms << ",\"swapins\":" << s.swapins << ",\"swapouts\":" << s.swapouts
+                << ",\"swapins_delta\":" << in << ",\"swapouts_delta\":" << out
+                << ",\"pageins\":" << s.pageins << ",\"pageouts\":" << s.pageouts
+                << ",\"pressure\":" << s.pressure << ",\"device_bytes\":" << s.device_bytes
+                << ",\"recommended_bytes\":" << s.recommended_bytes << ",\"footprint_bytes\":" << s.footprint_bytes
+                << ",\"peak_rss_bytes\":" << s.peak_rss_bytes << "}";
+        samples_.push_back(s);
+        return true;
+    }
+
+    bool valid() const { return valid_ && !memory_pressure(samples_.front(), samples_.back()); }
+
+    std::string json() const {
+        const auto &start = samples_.front(), &end = samples_.back();
+        std::ostringstream out;
+        out << "{\"swapins_delta\":" << end.swapins - start.swapins
+            << ",\"swapouts_delta\":" << end.swapouts - start.swapouts
+            << ",\"pressure_end\":" << end.pressure << ",\"phases\":[" << phases_.str() << "\n    ]}";
+        return out.str();
+    }
+};
+
+bool measure_grouped(ThroughputMemory &memory, const Dispatcher &disp, const WeightStore &store, const SelectionPool &pool,
                      uint32_t layer, uint32_t columns, std::vector<BenchmarkStat> &stats,
                      GroupResult &result, std::string &error) {
     using Clock = std::chrono::steady_clock;
@@ -1086,14 +1135,18 @@ bool measure_grouped(const Dispatcher &disp, const WeightStore &store, const Sel
     std::vector<uint16_t> expected_logits(columns * experts);
     std::vector<RouteSelection> routes(columns);
     std::vector<double> serial_gpu, serial_wall, grouped_gpu, grouped_wall, bf16_gpu, bf16_wall;
-    std::vector<double> host_gpu, host_wall;
+    std::vector<double> host_gpu, host_wall, host_serial_gpu, host_serial_wall;
     const std::string suffix = "_L" + std::to_string(layer);
-    enum class Single { Bf16, Gd, HostLogits };
+    enum class Single { Bf16, Gd, HostSerial, HostLogits };
     const auto &router_w = request.router->weights;
-    for (Single path : {Single::Bf16, Single::Gd, Single::HostLogits}) {
+    auto measure_single = [&](Single path, uint32_t begin, uint32_t end) {
         const bool f11 = path != Single::Bf16;
-        const bool host = path == Single::HostLogits;
-        for (uint32_t c = 0; c < columns; ++c) {
+        const bool serial_host = path == Single::HostSerial;
+        const bool host = serial_host || path == Single::HostLogits;
+        const auto execution = serial_host ? HostRouterExecution::kSerial : HostRouterExecution::kParallel;
+        auto &gpu = serial_host ? host_serial_gpu : (host ? host_gpu : serial_gpu);
+        auto &wall_times = serial_host ? host_serial_wall : (host ? host_wall : serial_wall);
+        for (uint32_t c = begin; c < end; ++c) {
             const auto in = inputs.slice(c * kVectorBytes, kVectorBytes);
             const auto scratch_slice = scratch.slice(0, lay.total_bytes);
             RouterRequest router{shape, request.router, &inputs, in, &scratch, scratch_slice, kMoeTraceNone};
@@ -1126,7 +1179,7 @@ bool measure_grouped(const Dispatcher &disp, const WeightStore &store, const Sel
                 if (!qwen4_router_logits_host(reinterpret_cast<const uint16_t *>(base + w.offset_bytes),
                                               w.length_bytes / 2,
                                               reinterpret_cast<const uint16_t *>(data(inputs, in.offset_bytes)),
-                                              in.length_bytes / 2, cpu_logits, ce)) return fail("host projection");
+                                              in.length_bytes / 2, cpu_logits, ce, execution)) return fail("host projection");
                 logits = cpu_logits;
             } else {
                 if (!disp.begin_batch(first, ce) || !encode_router(disp, first, router, router_plan, ce) ||
@@ -1155,11 +1208,26 @@ bool measure_grouped(const Dispatcher &disp, const WeightStore &store, const Sel
                     memcmp(sel.weights, routes[c].weights, kRanks * sizeof(float)))
                     return fail(std::string(host ? "host logits" : "serial GD") + " vs BF16 at input " +
                                 std::to_string(c));
-                (host ? host_gpu : serial_gpu).push_back((t0.gpu_seconds + t1.gpu_seconds) * 1e6);
-                (host ? host_wall : serial_wall).push_back(wall);
+                gpu.push_back((t0.gpu_seconds + t1.gpu_seconds) * 1e6);
+                wall_times.push_back(wall);
             }
         }
+        return true;
+    };
+    if (!memory.capture("preload" + suffix)) return fail("memory sample");
+    if (!measure_single(Single::Bf16, 0, columns)) return false;
+    if (!memory.capture("bf16_timing" + suffix)) return fail("memory sample");
+    // Rotate entire input blocks to balance drift without back-to-back
+    // execution of the same experts on the same input.
+    constexpr Single paths[] = {Single::Gd, Single::HostSerial, Single::HostLogits};
+    constexpr uint32_t block = 128;
+    for (uint32_t start = 0; start < columns; start += block) {
+        for (uint32_t i = 0; i < 3; ++i) {
+            const auto path = paths[(start / block + i) % 3];
+            if (!measure_single(path, start, std::min(columns, start + block))) return false;
+        }
     }
+    if (!memory.capture("paired_timing" + suffix)) return fail("memory sample");
     // Include all resident slots in the fused baseline. Route comparisons use
     // the BF16 weights consumed by the sum. Report unrounded FP32 drift separately.
     DeviceBuffer route_buffer;
@@ -1202,6 +1270,7 @@ bool measure_grouped(const Dispatcher &disp, const WeightStore &store, const Sel
     }
     stats.push_back(summarize_samples("B1_dynamic_fused" + suffix, 1, 1, 10, fused_gpu, fused_wall));
 
+    if (!memory.capture("fused_timing" + suffix)) return fail("memory sample");
     auto compare = [&](uint32_t n) {
         if (memcmp(expected.data(), data(ws.storage, ws.outputs.offset_bytes), n * kVectorBytes))
             return fail("grouped BF16 mismatch");
@@ -1219,6 +1288,7 @@ bool measure_grouped(const Dispatcher &disp, const WeightStore &store, const Sel
         if (!run_moe_batch(disp, request, ws, ce)) return fail("grouped warmup");
         if (!compare(n)) return false;
     }
+    if (!memory.capture("grouped_warmup" + suffix)) return fail("memory sample");
     // Alternate order to avoid consistently giving one format the hotter device.
     std::vector<double> raw_grouped_gpu, raw_grouped_wall;
     uint32_t raw_dispatches = 0, f11_dispatches = 0;
@@ -1234,6 +1304,7 @@ bool measure_grouped(const Dispatcher &disp, const WeightStore &store, const Sel
             (f11 ? grouped_wall : raw_grouped_wall).push_back(wall / columns);
         }
     }
+    if (!memory.capture("grouped_timing" + suffix)) return fail("memory sample");
     result = {layer, ws.active_experts, ws.grouped_rows, columns, ws.storage.bytes() + ws.panels.bytes(),
               compute_mean(serial_gpu), compute_mean(serial_wall), compute_mean(grouped_gpu), compute_mean(grouped_wall),
               max_weight_ulp, compute_mean(fused_wall)};
@@ -1241,6 +1312,7 @@ bool measure_grouped(const Dispatcher &disp, const WeightStore &store, const Sel
     stats.push_back(summarize_samples("grouped_dynamic_bf16" + suffix, columns, 1, raw_dispatches,
                                       raw_grouped_gpu, raw_grouped_wall));
     stats.push_back(summarize_samples("B1_dynamic_gd" + suffix, 1, 1, 24, serial_gpu, serial_wall));
+    stats.push_back(summarize_samples("B1_dynamic_host_serial" + suffix, 1, 1, 23, host_serial_gpu, host_serial_wall));
     stats.push_back(summarize_samples("B1_dynamic_host" + suffix, 1, 1, 23, host_gpu, host_wall));
     stats.push_back(summarize_samples("grouped_dynamic" + suffix, columns, 1, f11_dispatches, grouped_gpu, grouped_wall));
     printf("PASS L%u: %u columns, %u experts, %u grouped rows, %.2fx wall throughput, %.2fx GPU throughput\n",
@@ -1252,6 +1324,8 @@ bool measure_grouped(const Dispatcher &disp, const WeightStore &store, const Sel
 }  // namespace
 
 int main(int argc, char **argv) {
+    stbl::metal::BenchmarkLock benchmark_lock;
+    if (!benchmark_lock.acquire()) return 75;
     std::string ckpt, f11, f11res, kernels_path = "kernels.metal";
     std::string archive_path = "../../../docs/metal/phase2.6-m5pro-full.json";
     std::string json_path = "../../build/metal/compute/opt-throughput.json";
@@ -1292,11 +1366,8 @@ int main(int argc, char **argv) {
 
     const std::string started = utc_now_iso();
     HostEnvironment host_env = capture_host_environment_start();
-    MemorySample mem_start{};
-    if (!sample_memory(mem_start)) {
-        fprintf(stderr, "Failed to read initial memory counters\n");
-        return 1;
-    }
+    ThroughputMemory memory;
+    if (!memory.capture("start")) return 1;
 
     std::unique_ptr<WeightStore> store;
     Error we;
@@ -1336,16 +1407,15 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (!memory.capture("setup")) return 1;
     SelectionPool pool;
     PoolReport pool_report(PoolKind::Real);
     err = preload_pool(*disp, *store, groups, pool, pool_report);
     if (err.empty()) err = populate_real_controls(*disp, groups, pool, err) ? "" : err;
     SharedF11WStore f11w;
-    if (err.empty() && !load_shared_f11w_store(*disp, *store, f11w, err)) {
-        fprintf(stderr, "load_shared_f11w_store failed: %s\n", err.c_str());
-        return 1;
-    }
-    if (!err.empty()) {
+    const bool loaded = err.empty() && load_shared_f11w_store(*disp, *store, f11w, err);
+    if (!memory.capture("preload")) return 1;
+    if (!loaded) {
         fprintf(stderr, "Setup failed: %s\n", err.c_str());
         return 1;
     }
@@ -1384,6 +1454,7 @@ int main(int argc, char **argv) {
     }
     printf("PASS Gate 3 (fixed routes, NC=2,4,8,16,32): %llu multi-column slices verified (0 FP32 diffs, 0 BF16 diffs)\n",
            static_cast<unsigned long long>(gate3_cols));
+    if (!memory.capture("verification")) return 1;
     if (mode == "verify") {
         if (gate1_mats != 120 || gate3_cols != 2976) {
             fprintf(stderr, "Incomplete resident matrix or column coverage\n");
@@ -1413,6 +1484,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (!memory.capture("buffers")) return 1;
     // Warm up each preloaded expert group once before collecting samples.
     for (uint32_t gi = 0; gi < kSelectionGroups; ++gi) {
         CommandBatch b;
@@ -1438,6 +1510,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (!memory.capture("warmup")) return 1;
     std::vector<BenchmarkStat> stats;
     using Clock = std::chrono::steady_clock;
 
@@ -1698,6 +1771,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (!memory.capture("fixed_timing")) return 1;
     // All prior submissions have completed. Drop the 384-slot comparison pool
     // before a full layer of BF16 and packed experts is made resident. The
     // router and shared projections still point into pool.residents.
@@ -1707,18 +1781,19 @@ int main(int argc, char **argv) {
     pool.inputs = {};
     pool.down_inputs = {};
     f11w = {};
+    if (!memory.capture("release_pool")) return 1;
     std::vector<GroupResult> grouped;
     for (uint32_t layer : {0u, 19u, 39u}) {
         GroupResult result;
-        if (!measure_grouped(*disp, *store, pool, layer, 2048, stats, result, err)) {
+        if (!measure_grouped(memory, *disp, *store, pool, layer, 2048, stats, result, err)) {
             fprintf(stderr, "Grouped test failed: %s\n", err.c_str());
             return 1;
         }
+        if (!memory.capture("release_L" + std::to_string(layer))) return 1;
         grouped.push_back(result);
     }
     capture_host_environment_end(host_env);
-    MemorySample mem_end{};
-    if (!sample_memory(mem_end)) return 1;
+    if (!memory.capture("finalize")) return 1;
 
     printf("\n%-40s %4s %6s %7s %9s %9s %9s %9s\n", "Microseconds per column per sublayer",
            "NC", "Layers", "Samples", "GPU p50", "GPU p95", "Wall p50", "Wall p95");
@@ -1729,7 +1804,7 @@ int main(int argc, char **argv) {
                st.samples, st.gpu_p50_us, st.gpu_p95_us, st.wall_p50_us, st.wall_p95_us);
     }
     if (!fused) return 1;
-    const bool mem_ok = !memory_pressure(mem_start, mem_end);
+    const bool mem_ok = memory.valid();
     const bool valid = mem_ok && host_env.power_source == "ac_power" && host_env.has_low_power_mode &&
                        !host_env.low_power_mode && host_env.thermal_state_start == "nominal" &&
                        host_env.thermal_state_end == "nominal";
@@ -1759,9 +1834,7 @@ int main(int argc, char **argv) {
     js << "  \"device\": {\"name\": " << json_escape(disp->device_caps().name) << "},\n";
     js << "  \"kernel_sha256\": " << json_escape(disp->compiler_settings().kernel_sha256) << ",\n";
     js << "  \"host\": " << host_environment_json(host_env) << ",\n";
-    js << "  \"memory\": {\"swapins_delta\": " << (mem_end.swapins - mem_start.swapins)
-       << ", \"swapouts_delta\": " << (mem_end.swapouts - mem_start.swapouts)
-       << ", \"pressure_end\": " << mem_end.pressure << "},\n";
+    js << "  \"memory\": " << memory.json() << ",\n";
     js << "  \"exactness_gates\": {\n";
     js << "    \"gate1_f11w_matrices\": " << gate1_mats << ",\n";
     js << "    \"gate1_f32_diffs\": 0, \"gate1_bf16_diffs\": 0,\n";
@@ -1777,6 +1850,7 @@ int main(int argc, char **argv) {
     js << "  \"dynamic_batches\": [\n";
     for (const auto &g : grouped) {
         js << "    {\"layer\":" << g.layer << ",\"input_columns\":" << g.columns
+           << ",\"host_partitions\":4,\"host_serial_logits_checked\":" << g.columns * kQwen4RoutedShape.num_experts
            << ",\"host_logits_checked\":" << g.columns * kQwen4RoutedShape.num_experts
            << ",\"host_logit_diffs\":0,\"host_route_id_diffs\":0,\"host_weight_bit_diffs\":0,\"host_bf16_diffs\":0"
            << ",\"active_experts\":" << g.active << ",\"grouped_rows_with_padding\":" << g.padded
@@ -1822,9 +1896,7 @@ int main(int argc, char **argv) {
     printf("Report written to %s\n", json_path.c_str());
 
     if (!mem_ok) {
-        fprintf(stderr, "FAIL: memory pressure or swap activity detected (pressure=%d, swapins=%llu, swapouts=%llu)\n",
-                mem_end.pressure, static_cast<unsigned long long>(mem_end.swapins - mem_start.swapins),
-                static_cast<unsigned long long>(mem_end.swapouts - mem_start.swapouts));
+        fprintf(stderr, "FAIL: swap, memory pressure or Metal budget exceeded. See memory.phases.\n");
         return 1;
     }
     if (!valid) {

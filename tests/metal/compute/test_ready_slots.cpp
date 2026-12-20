@@ -2,6 +2,7 @@
 
 #include <map>
 
+#include "metal/compute/benchmark_lock.h"
 #include "ready_slots.h"
 #include "selection_output.h"
 
@@ -306,6 +307,8 @@ std::string control_json(const Controls &c) {
 } // namespace
 
 int main(int argc, char **argv) {
+    stbl::metal::BenchmarkLock benchmark_lock;
+    if (!benchmark_lock.acquire(stbl::metal::BenchmarkLock::Use::Checkpoint)) return 75;
     std::string ckpt, f11, f11res, kernels = "kernels.metal", json, runs, pair = "all", seed = "1";
     std::string archive = "../../../docs/metal/phase2.6-m5pro-full.json";
     const auto args = StrictArgParser::parse(argc, argv,

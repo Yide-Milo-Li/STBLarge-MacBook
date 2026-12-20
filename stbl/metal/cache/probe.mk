@@ -24,11 +24,11 @@ KERNELS ?= $(COMPUTE_DIR)/kernels.metal
 M6_SECONDS ?= 600
 REPORT_JSON := $(DOCS_DIR)/phase3-m5pro-probe.json
 
-PROBE_HDRS := $(BENCH_DIR)/phase3_probe_common.h \
+PROBE_HDRS := $(COMPUTE_DIR)/benchmark_lock.h $(BENCH_DIR)/phase3_probe_common.h \
 	$(BENCH_DIR)/phase3_probe_m1_m5_m6.h \
 	$(BENCH_DIR)/phase3_probe_m2_m3_m4.h
 
-PROBE_SRCS := $(COMPUTE_DIR)/validate.cpp \
+PROBE_SRCS := $(COMPUTE_DIR)/reference.cpp $(COMPUTE_DIR)/validate.cpp \
 	$(QWEN4_METAL_DIR)/routed_plan.cpp \
 	$(QWEN4_METAL_DIR)/routed_experts.cpp \
 	$(QWEN4_METAL_DIR)/route_select.cpp \
