@@ -13,7 +13,7 @@ REFERENCE := $(addprefix $(MODEL)/reference/,dense_ref.cpp host_decode.cpp) ../c
 HEADERS := $(wildcard $(MODEL)/*.h $(MODEL)/reference/*.h ../compute/*.h ../weights/*.h ../cache/*.h ../../core/*.h ../../*.h \
     ../../models/qwen4_exp/ngram_hash.h ../../models/qwen4_exp/kq_qsa_*.cuh)
 KERNELS := ../compute/kernels.metal $(TEST)/probe.metal
-DENSE := $(COMMON) $(addprefix $(MODEL)/,gated_residual.cpp gdn.cpp route_select.cpp reference/dense_ref.cpp reference/host_decode.cpp) \
+DENSE := $(COMMON) $(addprefix $(MODEL)/,gated_residual.cpp gdn.cpp qsa.cpp route_select.cpp reference/dense_ref.cpp reference/host_decode.cpp) \
     ../compute/dense.cpp ../compute/reference.cpp
 DENSE_KERNELS := ../compute/kernels.metal ../compute/kernels_dense.metal $(MODEL)/kernels_qwen4.metal
 

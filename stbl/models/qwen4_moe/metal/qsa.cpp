@@ -1,0 +1,323 @@
+#include "models/qwen4_moe/metal/qsa.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <numeric>
+
+#include "metal/compute/reference.h"
+#include "models/qwen4_moe/metal/gated_residual.h"
+
+namespace stbl::models::qwen4_moe::metal {
+
+using namespace stbl::metal::compute;
+
+namespace {
+
+bool refuse(ComputeError &err, const char *field, const char *why) {
+    err.field = field;
+    err.message = why;
+    return false;
+}
+
+// The parameter blocks of kernels_qwen4.metal.
+struct NormRopeParams {
+    uint32_t dim;
+    uint32_t rotary;
+    uint32_t x_stride;
+    uint32_t out_stride;
+    float inv_count;
+    float eps;
+};
+
+struct IdxMeanParams {
+    uint32_t dim;
+    uint32_t stride;
+};
+
+struct IdxScoreParams {
+    uint32_t heads;
+    uint32_t dim;
+    float scale;
+};
+
+struct AttentionParams {
+    uint32_t head_dim;
+    uint32_t kv_heads;
+    uint32_t per_kv;
+    uint32_t entries;
+    uint32_t last;
+    float scale;
+};
+
+constexpr uint32_t kGroup = 256;
+
+KernelGrid one_thread_each(uint32_t count) { return {(count + kGroup - 1) / kGroup, kGroup}; }
+
+DeviceSpan at(const DeviceSpan &base, uint64_t offset) { return {base.buffer, base.offset_bytes + offset}; }
+
+struct Cursor {
+    uint64_t next = 0;
+    uint64_t take(uint64_t bytes) {
+        const uint64_t offset = next;
+        next += (bytes + 15) & ~uint64_t{15};
+        return offset;
+    }
+};
+
+bool check_context(uint64_t context, ComputeError &err) {
+    if (context == 0 || context > (uint64_t{1} << 30)) return refuse(err, "context", "the context must be 1 to 2^30 positions");
+    return true;
+}
+
+uint64_t ring_slot_words(const ModelShape &s) { return uint64_t{s.index_heads + 1} * s.index_dim; }
+
+// One (1 + w) RMSNorm with rotation over `heads` heads of `dim` values.
+bool encode_norm_rope(const Dispatcher &d, CommandBatch &batch, const ModelShape &s, uint32_t heads, uint32_t dim,
+                      const DeviceSpan &x, uint32_t x_stride, const DeviceSpan &w, const DeviceSpan &cos_sin,
+                      const DeviceSpan &out, const DeviceSpan &inv_rms, ComputeError &err) {
+    const KernelBuffer args[5] = {
+        kernel_arg(x, (uint64_t{heads - 1} * x_stride + dim) * 2, false),
+        kernel_arg(w, uint64_t{dim} * 2, false),
+        kernel_arg(cos_sin, uint64_t{s.rotary_dim} * 2, false),
+        kernel_arg(out, uint64_t{heads} * dim * 2, true),
+        kernel_arg(inv_rms, uint64_t{heads} * 4, true),
+    };
+    const NormRopeParams params{dim, s.rotary_dim, x_stride, dim, 1.0f / static_cast<float>(dim), s.eps};
+    return d.encode_kernel(batch, kQwen4Library, "qw_norm_rope", args, 5, &params, sizeof params, {heads, dim}, err);
+}
+
+struct Spans {
+    QsaLayout lay;
+    QsaStateLayout keep;
+};
+
+bool layouts(const ModelShape &s, const QsaView &view, Spans &out, ComputeError &err) {
+    if (!qsa_layout(s, view.context, out.lay, err) || !qsa_state_layout(s, view.context, out.keep, err)) return false;
+    if (view.position >= view.context) return refuse(err, "context", "the position is past the context the layer was laid out for");
+    if (!view.scratch.buffer || view.scratch.offset_bytes % 16 != 0) return refuse(err, "scratch", "missing, or not at a multiple of 16 bytes");
+    if (!view.state.buffer || view.state.offset_bytes % 16 != 0) return refuse(err, "state", "missing, or not at a multiple of 16 bytes");
+    if (view.scratch.offset_bytes > view.scratch.buffer->bytes() ||
+        out.lay.total_bytes > view.scratch.buffer->bytes() - view.scratch.offset_bytes) {
+        return refuse(err, "scratch", "shorter than the layout");
+    }
+    return true;
+}
+
+}  // namespace
+
+bool check_qsa_shape(const ModelShape &s, ComputeError &err) {
+    err = {};
+    const auto head = [](uint32_t n) { return n >= 32 && n <= 1024 && n % 32 == 0; };
+    if (!head(s.head_dim) || !head(s.index_dim)) return refuse(err, "shape", "QSA head sizes must be multiples of 32 up to 1024");
+    if (s.heads == 0 || s.kv_heads == 0 || s.heads % s.kv_heads != 0 || s.heads > 1024) {
+        return refuse(err, "shape", "query heads must be a multiple of the key heads");
+    }
+    if (s.index_heads == 0 || s.index_heads > 64 || s.index_ratio != 4 || s.index_budget == 0 || s.index_budget % 4 != 0) {
+        return refuse(err, "shape", "the indexer pools groups of four positions");
+    }
+    if (s.rotary_dim < 2 || s.rotary_dim % 2 != 0 || s.rotary_dim > s.head_dim || s.rotary_dim > s.index_dim) {
+        return refuse(err, "shape", "the rotary size must be even and within both head sizes");
+    }
+    if (s.hidden == 0 || s.hidden % 32 != 0 || s.hidden > (1u << 20)) return refuse(err, "shape", "hidden must be a multiple of 32");
+    if (!(s.eps > 0.0f) || !std::isfinite(s.eps) || !(s.rope_theta > 0.0f)) return refuse(err, "shape", "epsilon or rotary base");
+    return true;
+}
+
+void qsa_rope_row(const ModelShape &s, uint64_t position, uint16_t *cos_sin) {
+    const uint32_t rot = s.rotary_dim, half = rot / 2;
+    for (uint32_t i = 0; i < half; ++i) {
+        const float exponent = static_cast<float>(2 * i) / static_cast<float>(rot);
+        const float inv_freq = 1.0f / static_cast<float>(std::pow(static_cast<double>(s.rope_theta), static_cast<double>(exponent)));
+        const float angle = static_cast<float>(position) * inv_freq;
+        cos_sin[i] = f32_to_bf16_rne(static_cast<float>(std::cos(static_cast<double>(angle))));
+        cos_sin[half + i] = f32_to_bf16_rne(static_cast<float>(std::sin(static_cast<double>(angle))));
+    }
+}
+
+bool qsa_selects(const ModelShape &s, uint64_t position) { return (position + 1) / 4 > s.index_budget / 4; }
+
+void qsa_select(const ModelShape &s, uint64_t position, const float *scores, std::vector<uint8_t> &selected) {
+    const uint64_t groups = (position + 1) / 4, top = s.index_budget / 4;
+    if (groups <= top) {
+        selected.assign(position + 1, 1);
+        return;
+    }
+    selected.assign(position + 1, 0);
+    std::vector<uint32_t> order(groups);
+    std::iota(order.begin(), order.end(), 0u);
+    // A stable sort keeps the lower group first among equal scores.
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return scores[a] > scores[b]; });
+    for (uint64_t i = 0; i < top; ++i) std::fill_n(selected.begin() + uint64_t{order[i]} * 4, 4, uint8_t{1});
+    std::fill(selected.begin() + groups * 4, selected.end(), uint8_t{1});
+}
+
+bool qsa_state_layout(const ModelShape &s, uint64_t context, QsaStateLayout &out, ComputeError &err) {
+    out = {};
+    if (!check_qsa_shape(s, err) || !check_context(context, err)) return false;
+    Cursor c;
+    QsaStateLayout lay;
+    const uint64_t row = uint64_t{s.kv_heads} * s.head_dim * 2;
+    lay.keys = c.take(context * row);
+    lay.values = c.take(context * row);
+    lay.ring = c.take(4 * ring_slot_words(s) * 2);
+    lay.pooled = c.take((context / 4 + 1) * s.index_dim * 2);
+    lay.total_bytes = c.next;
+    out = lay;
+    return true;
+}
+
+bool qsa_layout(const ModelShape &s, uint64_t context, QsaLayout &out, ComputeError &err) {
+    out = {};
+    if (!check_qsa_shape(s, err) || !check_context(context, err)) return false;
+    Cursor c;
+    QsaLayout lay;
+    const uint64_t q = uint64_t{s.heads} * s.head_dim;
+    lay.max_entries = static_cast<uint32_t>((context + kQsaKeyBlock - 1) / kQsaKeyBlock);
+    lay.qraw = c.take(2 * q * 2);
+    lay.kraw = c.take(uint64_t{s.kv_heads} * s.head_dim * 2);
+    lay.q = c.take(q * 2);
+    lay.iq = c.take(uint64_t{s.index_heads} * s.index_dim * 2);
+    lay.mean = c.take(uint64_t{s.index_dim} * 2);
+    lay.rope_stride = (uint64_t{s.rotary_dim} * 2 + 15) & ~uint64_t{15};
+    lay.rope = c.take(2 * lay.rope_stride);
+    lay.inv_rms = c.take(uint64_t{s.heads + s.kv_heads + s.index_heads + 1} * 4);
+    lay.scores = c.take((context / 4 + 1) * 4);
+    lay.blocks = c.take(uint64_t{lay.max_entries} * kQsaBlockWords * 4);
+    lay.o = c.take(q * 2);
+    lay.trace = c.take(uint64_t{s.heads} * lay.max_entries * kQsaTraceValues * 4);
+    lay.sig = c.take(q * 4);
+    lay.total_bytes = c.next;
+    out = lay;
+    return true;
+}
+
+bool encode_qsa_front(const Dispatcher &d, CommandBatch &batch, const ModelShape &s, const QsaView &view, ComputeError &err) {
+    Spans sp;
+    if (!layouts(s, view, sp, err)) return false;
+    const QsaLayout &lay = sp.lay;
+    const QsaStateLayout &keep = sp.keep;
+    const QsaWeights &w = view.weights;
+    const uint32_t hd = s.head_dim, id = s.index_dim, qrow = s.heads * hd, kvrow = s.kv_heads * hd;
+    const uint64_t pos = view.position, slot_words = ring_slot_words(s);
+    const bool pools = (pos + 1) % 4 == 0;
+
+    // The rotary rows of this position and of the first position of its group.
+    auto *scratch = static_cast<uint8_t *>(view.scratch.buffer->contents()) + view.scratch.offset_bytes;
+    std::vector<uint16_t> row(s.rotary_dim);
+    qsa_rope_row(s, pos, row.data());
+    memcpy(scratch + lay.rope, row.data(), row.size() * 2);
+    qsa_rope_row(s, pos - pos % 4, row.data());
+    memcpy(scratch + lay.rope + lay.rope_stride, row.data(), row.size() * 2);
+
+    const DeviceSpan qraw = at(view.scratch, lay.qraw), kraw = at(view.scratch, lay.kraw);
+    const DeviceSpan rope = at(view.scratch, lay.rope), inv_rms = at(view.scratch, lay.inv_rms);
+    const DeviceSpan slot = at(view.state, keep.ring + (pos % 4) * slot_words * 2);
+    const DeviceSpan key_row = at(view.state, keep.keys + pos * kvrow * 2);
+    const DeviceSpan value_row = at(view.state, keep.values + pos * kvrow * 2);
+
+    if (!encode_projection(d, batch, 2 * qrow, s.hidden, w.q, view.x, qraw, err) ||
+        !encode_projection(d, batch, kvrow, s.hidden, w.k, view.x, kraw, err) ||
+        !encode_projection(d, batch, kvrow, s.hidden, w.v, view.x, value_row, err) ||
+        !encode_projection(d, batch, static_cast<uint32_t>(slot_words), s.hidden, w.index_qk, view.x, slot, err)) {
+        return false;
+    }
+    if (!encode_norm_rope(d, batch, s, s.heads, hd, qraw, 2 * hd, w.q_norm, rope, at(view.scratch, lay.q), inv_rms, err) ||
+        !encode_norm_rope(d, batch, s, s.kv_heads, hd, kraw, hd, w.k_norm, rope, key_row, at(inv_rms, uint64_t{s.heads} * 4), err) ||
+        !encode_norm_rope(d, batch, s, s.index_heads, id, slot, id, w.index_q_norm, rope, at(view.scratch, lay.iq),
+                          at(inv_rms, uint64_t{s.heads + s.kv_heads} * 4), err)) {
+        return false;
+    }
+    if (pools) {
+        const uint64_t group = pos / 4;
+        const DeviceSpan mean = at(view.scratch, lay.mean);
+        // The raw key follows the index queries in every slot; the slots hold the group in order.
+        const KernelBuffer mean_args[2] = {
+            kernel_arg(at(view.state, keep.ring + uint64_t{s.index_heads} * id * 2), (3 * slot_words + id) * 2, false),
+            kernel_arg(mean, uint64_t{id} * 2, true),
+        };
+        const IdxMeanParams mean_params{id, static_cast<uint32_t>(slot_words)};
+        if (!d.encode_kernel(batch, kQwen4Library, "qw_idx_mean", mean_args, 2, &mean_params, sizeof mean_params,
+                             one_thread_each(id), err) ||
+            !encode_norm_rope(d, batch, s, 1, id, mean, id, w.index_k_norm, at(rope, lay.rope_stride),
+                              at(view.state, keep.pooled + group * id * 2),
+                              at(inv_rms, uint64_t{s.heads + s.kv_heads + s.index_heads} * 4), err)) {
+            return false;
+        }
+    }
+    if (qsa_selects(s, pos)) {
+        const uint32_t groups = static_cast<uint32_t>((pos + 1) / 4);
+        const KernelBuffer score_args[3] = {
+            kernel_arg(at(view.scratch, lay.iq), uint64_t{s.index_heads} * id * 2, false),
+            kernel_arg(at(view.state, keep.pooled), uint64_t{groups} * id * 2, false),
+            kernel_arg(at(view.scratch, lay.scores), uint64_t{groups} * 4, true),
+        };
+        const IdxScoreParams score_params{s.index_heads, id, 1.0f / std::sqrt(static_cast<float>(id))};
+        if (!d.encode_kernel(batch, kQwen4Library, "qw_idx_scores", score_args, 3, &score_params, sizeof score_params,
+                             {groups, 32}, err)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool qsa_write_blocks(const ModelShape &s, const QsaView &view, uint32_t &entries, ComputeError &err) {
+    entries = 0;
+    Spans sp;
+    if (!layouts(s, view, sp, err)) return false;
+    auto *scratch = static_cast<uint8_t *>(view.scratch.buffer->contents()) + view.scratch.offset_bytes;
+    const uint64_t pos = view.position;
+    std::vector<float> scores;
+    if (qsa_selects(s, pos)) {
+        scores.resize((pos + 1) / 4);
+        memcpy(scores.data(), scratch + sp.lay.scores, scores.size() * 4);
+    }
+    std::vector<uint8_t> selected;
+    qsa_select(s, pos, scores.data(), selected);
+    const uint32_t last = static_cast<uint32_t>(pos / kQsaKeyBlock);
+    std::vector<uint32_t> list;
+    for (uint32_t block = 0; block <= last; ++block) {
+        uint32_t mask[4] = {};
+        for (uint32_t c = 0; c < kQsaKeyBlock; ++c) {
+            const uint64_t p = uint64_t{block} * kQsaKeyBlock + c;
+            if (p <= pos && selected[p]) mask[c >> 5] |= 1u << (c & 31);
+        }
+        // The block of this position always gets an entry: it carries the normalization.
+        if ((mask[0] | mask[1] | mask[2] | mask[3]) == 0 && block != last) continue;
+        list.push_back(block);
+        list.insert(list.end(), mask, mask + 4);
+    }
+    entries = static_cast<uint32_t>(list.size() / kQsaBlockWords);
+    memcpy(scratch + sp.lay.blocks, list.data(), list.size() * 4);
+    return true;
+}
+
+bool encode_qsa_attention(const Dispatcher &d, CommandBatch &batch, const ModelShape &s, const QsaView &view, uint32_t entries,
+                          ComputeError &err) {
+    Spans sp;
+    if (!layouts(s, view, sp, err)) return false;
+    const QsaLayout &lay = sp.lay;
+    if (entries == 0 || entries > lay.max_entries) return refuse(err, "blocks", "the block list is empty or longer than the context allows");
+    const uint32_t hd = s.head_dim, qrow = s.heads * hd, kvrow = s.kv_heads * hd;
+    const uint64_t cached = (view.position + 1) * kvrow * 2;
+    const DeviceSpan o = at(view.scratch, lay.o);
+    const KernelBuffer args[8] = {
+        kernel_arg(at(view.scratch, lay.q), uint64_t{qrow} * 2, false),
+        kernel_arg(at(view.scratch, lay.qraw), uint64_t{2} * qrow * 2, false),
+        kernel_arg(at(view.state, sp.keep.keys), cached, false),
+        kernel_arg(at(view.state, sp.keep.values), cached, false),
+        kernel_arg(at(view.scratch, lay.blocks), uint64_t{entries} * kQsaBlockWords * 4, false),
+        kernel_arg(o, uint64_t{qrow} * 2, true),
+        kernel_arg(at(view.scratch, lay.trace), uint64_t{s.heads} * entries * kQsaTraceValues * 4, true),
+        kernel_arg(at(view.scratch, lay.sig), uint64_t{qrow} * 4, true),
+    };
+    const AttentionParams params{hd, s.kv_heads, s.heads / s.kv_heads, entries, static_cast<uint32_t>(view.position / kQsaKeyBlock),
+                                 1.0f / std::sqrt(static_cast<float>(hd))};
+    const uint32_t threads = hd > kQsaKeyBlock ? hd : kQsaKeyBlock;
+    if (!d.encode_kernel(batch, kQwen4Library, "qw_qsa_attention", args, 8, &params, sizeof params, {s.heads, threads}, err)) {
+        return false;
+    }
+    return encode_projection(d, batch, s.hidden, qrow, view.weights.o, o, view.out, err);
+}
+
+}  // namespace stbl::models::qwen4_moe::metal

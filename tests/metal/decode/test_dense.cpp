@@ -31,6 +31,7 @@
 #include "metal/compute/reference.h"
 #include "models/qwen4_moe/metal/gated_residual.h"
 #include "models/qwen4_moe/metal/gdn.h"
+#include "models/qwen4_moe/metal/qsa.h"
 #include "models/qwen4_moe/metal/reference/dense_ref.h"
 #include "models/qwen4_moe/metal/reference/host_decode.h"
 
@@ -116,13 +117,13 @@ struct SiteResult {
 
 Words words(const DeviceBuffer &b, uint64_t offset, size_t count) {
     Words v(count);
-    memcpy(v.data(), static_cast<const uint8_t *>(b.contents()) + offset, count * 2);
+    if (count) memcpy(v.data(), static_cast<const uint8_t *>(b.contents()) + offset, count * 2);
     return v;
 }
 
 Floats floats(const DeviceBuffer &b, uint64_t offset, size_t count) {
     Floats v(count);
-    memcpy(v.data(), static_cast<const uint8_t *>(b.contents()) + offset, count * 4);
+    if (count) memcpy(v.data(), static_cast<const uint8_t *>(b.contents()) + offset, count * 4);
     return v;
 }
 
@@ -815,6 +816,410 @@ void gdn_refusals(Dispatcher &d) {
 // Every GDN layer of the checkpoint on the host decode's layer inputs, its state kept on the device.
 void gdn_checkpoint(Dispatcher &d, const ModelShape &s, ref::WeightSource &source, const struct Capture &cap, size_t positions, bool mock);
 
+// ---- QSA
+
+struct QsaTensors {
+    const uint16_t *q = nullptr, *k = nullptr, *v = nullptr, *o = nullptr, *index_qk = nullptr;
+    const uint16_t *q_norm = nullptr, *k_norm = nullptr, *index_q_norm = nullptr, *index_k_norm = nullptr;
+};
+
+// The part of a layer's state a position can read: cache rows and pooled keys up to it.
+struct QsaState {
+    Words keys, values, ring, pooled;
+};
+
+struct QsaResult {
+    Words qraw, kraw, q, iq, mean, rope, o, out;
+    Floats inv_rms, scores, trace, sig;
+    std::vector<uint32_t> blocks;
+    uint32_t entries = 0;
+    QsaState after;
+};
+
+class QsaRig {
+public:
+    QsaRig(Dispatcher &d, const ModelShape &s, uint64_t context) : d_(d), s_(s), context_(context) {
+        ComputeError err;
+        REQUIRE(qsa_layout(s, context, lay_, err));
+        REQUIRE(qsa_state_layout(s, context, keep_, err));
+        qrow_ = size_t{s.heads} * s.head_dim, kvrow_ = size_t{s.kv_heads} * s.head_dim;
+        slot_ = size_t{s.index_heads + 1} * s.index_dim;
+        REQUIRE(d.alloc_shared(2 * qrow_ * s.hidden * 2, w_q_, err));
+        REQUIRE(d.alloc_shared(kvrow_ * s.hidden * 2, w_k_, err));
+        REQUIRE(d.alloc_shared(kvrow_ * s.hidden * 2, w_v_, err));
+        REQUIRE(d.alloc_shared(s.hidden * qrow_ * 2, w_o_, err));
+        REQUIRE(d.alloc_shared(slot_ * s.hidden * 2, w_iqk_, err));
+        REQUIRE(d.alloc_shared(size_t{4} * 1024 * 2, w_small_, err));  // four norm weights of up to 1024 words
+        REQUIRE(d.alloc_shared(size_t{s.hidden} * 2, x_, err));
+        REQUIRE(d.alloc_shared(size_t{s.hidden} * 2, out_, err));
+        REQUIRE(d.alloc_shared(keep_.total_bytes, state_, err));
+        REQUIRE(d.alloc_shared(lay_.total_bytes, scratch_, err));
+    }
+
+    void load(const QsaTensors &t) {
+        memcpy(w_q_.contents(), t.q, 2 * qrow_ * s_.hidden * 2);
+        memcpy(w_k_.contents(), t.k, kvrow_ * s_.hidden * 2);
+        memcpy(w_v_.contents(), t.v, kvrow_ * s_.hidden * 2);
+        memcpy(w_o_.contents(), t.o, s_.hidden * qrow_ * 2);
+        memcpy(w_iqk_.contents(), t.index_qk, slot_ * s_.hidden * 2);
+        auto *small = static_cast<uint8_t *>(w_small_.contents());
+        memcpy(small, t.q_norm, size_t{s_.head_dim} * 2);
+        memcpy(small + 2048, t.k_norm, size_t{s_.head_dim} * 2);
+        memcpy(small + 4096, t.index_q_norm, size_t{s_.index_dim} * 2);
+        memcpy(small + 6144, t.index_k_norm, size_t{s_.index_dim} * 2);
+        memset(state_.contents(), 0xa5, state_.bytes());  // nothing may depend on what a new sequence finds
+    }
+
+    // Random cache rows and pooled keys for the positions before `positions`, a multiple of 4.
+    void fill(uint64_t positions, uint64_t seed) {
+        const Words keys = random_words(positions * kvrow_, seed, 1.0f), values = random_words(positions * kvrow_, seed + 1, 1.0f);
+        const Words pooled = random_words(positions / 4 * s_.index_dim, seed + 2, 1.0f);
+        auto *state = static_cast<uint8_t *>(state_.contents());
+        memcpy(state + keep_.keys, keys.data(), keys.size() * 2);
+        memcpy(state + keep_.values, values.data(), values.size() * 2);
+        memcpy(state + keep_.pooled, pooled.data(), pooled.size() * 2);
+    }
+
+    QsaState state(uint64_t positions) const {
+        QsaState st;
+        st.keys = words(state_, keep_.keys, positions * kvrow_), st.values = words(state_, keep_.values, positions * kvrow_);
+        st.ring = words(state_, keep_.ring, 4 * slot_), st.pooled = words(state_, keep_.pooled, positions / 4 * s_.index_dim);
+        return st;
+    }
+
+    QsaView view(uint64_t pos) const {
+        QsaView v;
+        v.weights.q = {&w_q_, 0}, v.weights.k = {&w_k_, 0}, v.weights.v = {&w_v_, 0}, v.weights.o = {&w_o_, 0};
+        v.weights.index_qk = {&w_iqk_, 0}, v.weights.q_norm = {&w_small_, 0}, v.weights.k_norm = {&w_small_, 2048};
+        v.weights.index_q_norm = {&w_small_, 4096}, v.weights.index_k_norm = {&w_small_, 6144};
+        v.x = {&x_, 0}, v.state = {&state_, 0}, v.scratch = {&scratch_, 0}, v.out = {&out_, 0};
+        v.position = pos, v.context = context_;
+        return v;
+    }
+
+    // One position: one batch while every position is attended to, two once groups are selected.
+    // Returns the GPU time in microseconds.
+    double run(uint64_t pos, uint32_t &entries) {
+        ComputeError err;
+        CommandBatch batch;
+        GemvTiming timing;
+        const QsaView v = view(pos);
+        double gpu = 0.0;
+        REQUIRE(d_.begin_batch(batch, err));
+        REQUIRE(encode_qsa_front(d_, batch, s_, v, err));
+        const uint32_t front = 7 + ((pos + 1) % 4 == 0 ? 2 : 0) + (qsa_selects(s_, pos) ? 1 : 0);
+        check(batch.dispatches() == front, "QSA front dispatch count");
+        if (qsa_selects(s_, pos)) {
+            REQUIRE(d_.commit(batch, err));
+            REQUIRE(d_.wait(batch, timing, err));
+            gpu += timing.gpu_seconds * 1e6;
+            CommandBatch second;
+            REQUIRE(qsa_write_blocks(s_, v, entries, err));
+            REQUIRE(d_.begin_batch(second, err));
+            REQUIRE(encode_qsa_attention(d_, second, s_, v, entries, err));
+            REQUIRE(d_.commit(second, err));
+            REQUIRE(d_.wait(second, timing, err));
+        } else {
+            REQUIRE(qsa_write_blocks(s_, v, entries, err));
+            REQUIRE(encode_qsa_attention(d_, batch, s_, v, entries, err));
+            check(batch.dispatches() == front + 2, "QSA dispatch count");
+            REQUIRE(d_.commit(batch, err));
+            REQUIRE(d_.wait(batch, timing, err));
+        }
+        return gpu + timing.gpu_seconds * 1e6;
+    }
+
+    QsaResult step(const uint16_t *x, uint64_t pos) {
+        memcpy(x_.contents(), x, size_t{s_.hidden} * 2);
+        // Stale values where this step must write.
+        memset(static_cast<uint8_t *>(scratch_.contents()) + lay_.blocks, 0xff, size_t{lay_.max_entries} * kQsaBlockWords * 4);
+        QsaResult r;
+        run(pos, r.entries);
+        r.qraw = words(scratch_, lay_.qraw, 2 * qrow_), r.kraw = words(scratch_, lay_.kraw, kvrow_);
+        r.q = words(scratch_, lay_.q, qrow_), r.iq = words(scratch_, lay_.iq, size_t{s_.index_heads} * s_.index_dim);
+        r.mean = words(scratch_, lay_.mean, s_.index_dim);
+        r.rope = words(scratch_, lay_.rope, s_.rotary_dim);
+        const Words group_row = words(scratch_, lay_.rope + lay_.rope_stride, s_.rotary_dim);
+        r.rope.insert(r.rope.end(), group_row.begin(), group_row.end());
+        r.inv_rms = floats(scratch_, lay_.inv_rms, s_.heads + s_.kv_heads + s_.index_heads + 1);
+        r.scores = floats(scratch_, lay_.scores, (pos + 1) / 4);
+        r.blocks.resize(size_t{r.entries} * kQsaBlockWords);
+        memcpy(r.blocks.data(), static_cast<const uint8_t *>(scratch_.contents()) + lay_.blocks, r.blocks.size() * 4);
+        r.o = words(scratch_, lay_.o, qrow_), r.out = words(out_, 0, s_.hidden);
+        r.trace = floats(scratch_, lay_.trace, size_t{s_.heads} * r.entries * kQsaTraceValues);
+        r.sig = floats(scratch_, lay_.sig, qrow_);
+        r.after = state(pos + 1);
+        return r;
+    }
+
+    // GPU time of a position with the device warm. A position writes the same rows every time
+    // it runs, so it can repeat.
+    void time(uint64_t pos, const std::string &label) {
+        std::vector<double> gpu;
+        uint32_t entries = 0;
+        for (int i = -96; i < 200; ++i) {
+            const double us = run(pos, entries);
+            if (i >= 0) gpu.push_back(us);
+        }
+        std::sort(gpu.begin(), gpu.end());
+        std::cout << "timing qsa " << label << " position " << pos << " entries " << entries << " gpu_us step " << gpu[100] << " p10 "
+                  << gpu[20] << " p90 " << gpu[180] << "\n";
+    }
+
+private:
+    Dispatcher &d_;
+    ModelShape s_;
+    uint64_t context_;
+    QsaLayout lay_;
+    QsaStateLayout keep_;
+    size_t qrow_ = 0, kvrow_ = 0, slot_ = 0;
+    DeviceBuffer w_q_, w_k_, w_v_, w_o_, w_iqk_, w_small_, x_, out_, state_, scratch_;
+};
+
+// One position from what the device read: x, and the layer's state before it.
+Tally check_qsa_step(const ModelShape &s, const QsaTensors &w, const uint16_t *x, uint64_t pos, const QsaState &before, const QsaResult &r) {
+    Tally t;
+    const uint32_t hd = s.head_dim, id = s.index_dim, rot = s.rotary_dim;
+    const size_t qrow = size_t{s.heads} * hd, kvrow = size_t{s.kv_heads} * hd, slotw = size_t{s.index_heads + 1} * id;
+    const Words xin(x, x + s.hidden);
+    const QsaState &after = r.after;
+    const Words key_row(after.keys.begin() + pos * kvrow, after.keys.end());
+    const Words value_row(after.values.begin() + pos * kvrow, after.values.end());
+    const Words slot(after.ring.begin() + (pos % 4) * slotw, after.ring.begin() + (pos % 4 + 1) * slotw);
+    exact(t, "qsa qraw", r.qraw, gemv(w.q, 2 * qrow, s.hidden, xin));
+    exact(t, "qsa kraw", r.kraw, gemv(w.k, kvrow, s.hidden, xin));
+    exact(t, "qsa value row", value_row, gemv(w.v, kvrow, s.hidden, xin));
+    exact(t, "qsa index slot", slot, gemv(w.index_qk, slotw, s.hidden, xin));
+
+    // What the step must leave alone: earlier cache rows, the other ring slots, earlier pooled keys.
+    ++t.values;
+    const auto kept = [](const Words &now, const Words &was) { return std::equal(was.begin(), was.end(), now.begin()); };
+    if (!kept(after.keys, before.keys) || !kept(after.values, before.values) || !kept(after.pooled, before.pooled)) {
+        t.fail("qsa earlier state", pos);
+    }
+    for (uint32_t j = 0; j < 4; ++j) {
+        if (j != pos % 4 && memcmp(after.ring.data() + j * slotw, before.ring.data() + j * slotw, slotw * 2) != 0) t.fail("qsa ring slot", j);
+    }
+
+    Words rope(2 * rot);
+    ref::rope_row(s, static_cast<int64_t>(pos), rope.data());
+    ref::rope_row(s, static_cast<int64_t>(pos - pos % 4), rope.data() + rot);
+    exact(t, "qsa rotary rows", r.rope, rope);
+
+    const auto norm = [&](const std::string &stage, const uint16_t *in, uint32_t dim, const uint16_t *weight, const uint16_t *cos_sin,
+                          float device_r, const uint16_t *device_out) {
+        const float own_r = ref::norm_rope_inv_rms(s, in, dim);
+        within(t, t.ulp_rsqrt, stage + " rsqrt", 0, device_r, own_r);
+        Words v[4];
+        for (auto &o : v) o.resize(dim);
+        ref::norm_rope_from(s, in, dim, weight, cos_sin, own_r, v[0].data());
+        for (int m = 0; m < 3; ++m) ref::norm_rope_from(s, in, dim, weight, cos_sin, device_r, v[m + 1].data(), static_cast<ref::Underflow>(m));
+        classify(t, stage, Words(device_out, device_out + dim), v[0], v[1], v[2], v[3]);
+    };
+    for (uint32_t h = 0; h < s.heads; ++h) {
+        norm("qsa q", r.qraw.data() + size_t{h} * 2 * hd, hd, w.q_norm, rope.data(), r.inv_rms[h], r.q.data() + size_t{h} * hd);
+    }
+    for (uint32_t h = 0; h < s.kv_heads; ++h) {
+        norm("qsa k", r.kraw.data() + size_t{h} * hd, hd, w.k_norm, rope.data(), r.inv_rms[s.heads + h], key_row.data() + size_t{h} * hd);
+    }
+    for (uint32_t h = 0; h < s.index_heads; ++h) {
+        norm("qsa index q", slot.data() + size_t{h} * id, id, w.index_q_norm, rope.data(), r.inv_rms[s.heads + s.kv_heads + h],
+             r.iq.data() + size_t{h} * id);
+    }
+    if ((pos + 1) % 4 == 0) {
+        Words raw(4 * id), mean(id);
+        for (uint32_t j = 0; j < 4; ++j) {
+            std::copy_n(after.ring.begin() + j * slotw + size_t{s.index_heads} * id, id, raw.begin() + j * id);
+        }
+        ref::idx_mean(s, raw.data(), mean.data());
+        exact(t, "qsa mean", r.mean, mean);
+        norm("qsa pooled", r.mean.data(), id, w.index_k_norm, rope.data() + rot, r.inv_rms[s.heads + s.kv_heads + s.index_heads],
+             after.pooled.data() + (pos / 4) * id);
+    }
+
+    // The selection from the device's own scores, and the block list it must give.
+    const size_t groups = (pos + 1) / 4;
+    if (qsa_selects(s, pos)) {
+        Floats scores(groups);
+        ref::idx_scores(s, r.iq.data(), after.pooled.data(), groups, scores.data());
+        exact_f32(t, "qsa scores", r.scores, scores);
+    }
+    std::vector<int32_t> tokens;
+    ref::idx_select(s, r.scores.data(), static_cast<int64_t>(pos), tokens);
+    std::vector<uint32_t> blocks;
+    const uint32_t last = static_cast<uint32_t>(pos / kQsaKeyBlock);
+    for (int32_t token : tokens) {
+        const uint32_t block = static_cast<uint32_t>(token) / kQsaKeyBlock, c = static_cast<uint32_t>(token) % kQsaKeyBlock;
+        if (blocks.empty() || blocks[blocks.size() - kQsaBlockWords] != block) blocks.insert(blocks.end(), {block, 0u, 0u, 0u, 0u});
+        blocks[blocks.size() - 4 + (c >> 5)] |= 1u << (c & 31);
+    }
+    const size_t visited = blocks.size() / kQsaBlockWords;
+    if (blocks.empty() || blocks[blocks.size() - kQsaBlockWords] != last) blocks.insert(blocks.end(), {last, 0u, 0u, 0u, 0u});
+    ++t.values;
+    if (r.blocks != blocks) {
+        t.fail("qsa block list", pos);
+        return t;
+    }
+
+    Words gate(qrow), own_o(qrow), device_o(qrow);
+    for (uint32_t h = 0; h < s.heads; ++h) std::copy_n(r.qraw.begin() + size_t{h} * 2 * hd + hd, hd, gate.begin() + size_t{h} * hd);
+    ref::AttentionFunctions own, dev;
+    ref::qsa_attention(s, r.q.data(), gate.data(), after.keys.data(), after.values.data(), tokens.data(), tokens.size(),
+                       static_cast<int64_t>(pos), own_o.data(), nullptr, &own);
+    check(own.blocks == visited, "visited blocks");
+    dev = own;
+    for (uint32_t h = 0; h < s.heads; ++h) {
+        for (size_t e = 0; e < visited; ++e) {
+            const float *tr = r.trace.data() + (size_t{h} * r.entries + e) * kQsaTraceValues;
+            const size_t slot_index = h * visited + e;
+            dev.rescale[slot_index] = tr[0];
+            within(t, t.ulp_exp, "qsa rescale", slot_index, tr[0], own.rescale[slot_index]);
+            for (uint32_t c = 0; c < kQsaKeyBlock; ++c) {
+                dev.p[slot_index * kQsaKeyBlock + c] = tr[1 + c];
+                within(t, t.ulp_exp, "qsa exp2", slot_index * kQsaKeyBlock + c, tr[1 + c], own.p[slot_index * kQsaKeyBlock + c]);
+            }
+        }
+    }
+    dev.sigmoid = r.sig;
+    for (size_t i = 0; i < qrow; ++i) within(t, t.ulp_sigmoid, "qsa sigmoid", i, r.sig[i], own.sigmoid[i]);
+    ref::qsa_attention(s, r.q.data(), gate.data(), after.keys.data(), after.values.data(), tokens.data(), tokens.size(),
+                       static_cast<int64_t>(pos), device_o.data(), nullptr, nullptr, &dev);
+    classify(t, "qsa o", r.o, own_o, device_o, device_o, device_o);
+    exact(t, "qsa out", r.out, gemv(w.o, s.hidden, qrow, r.o));
+    return t;
+}
+
+struct QsaWeightSet {
+    Words q, k, v, o, index_qk, q_norm, k_norm, index_q_norm, index_k_norm;
+    QsaTensors tensors() const {
+        QsaTensors t;
+        t.q = q.data(), t.k = k.data(), t.v = v.data(), t.o = o.data(), t.index_qk = index_qk.data();
+        t.q_norm = q_norm.data(), t.k_norm = k_norm.data(), t.index_q_norm = index_q_norm.data(), t.index_k_norm = index_k_norm.data();
+        return t;
+    }
+};
+
+QsaWeightSet random_qsa(const ModelShape &s, uint64_t seed) {
+    const size_t qrow = size_t{s.heads} * s.head_dim, kvrow = size_t{s.kv_heads} * s.head_dim;
+    QsaWeightSet w;
+    w.q = random_words(2 * qrow * s.hidden, seed + 1, 0.05f), w.k = random_words(kvrow * s.hidden, seed + 2, 0.05f);
+    w.v = random_words(kvrow * s.hidden, seed + 3, 0.05f), w.o = random_words(s.hidden * qrow, seed + 4, 0.02f);
+    w.index_qk = random_words(size_t{s.index_heads + 1} * s.index_dim * s.hidden, seed + 5, 0.05f);
+    w.q_norm = random_words(s.head_dim, seed + 6, 0.5f), w.k_norm = random_words(s.head_dim, seed + 7, 0.5f);
+    w.index_q_norm = random_words(s.index_dim, seed + 8, 0.5f), w.index_k_norm = random_words(s.index_dim, seed + 9, 0.5f);
+    return w;
+}
+
+ModelShape qsa_shape(bool small) {
+    ModelShape s = synthetic_shape(small ? 256 : 2048, 32);
+    s.heads = small ? 4 : 16, s.kv_heads = 2, s.head_dim = small ? 32 : 256, s.rotary_dim = small ? 16 : 64;
+    s.index_heads = small ? 2 : 4, s.index_dim = small ? 32 : 128, s.index_budget = small ? 8 : 2048, s.index_ratio = 4;
+    s.rope_theta = 1e7f;
+    return s;
+}
+
+Tally qsa_synthetic(Dispatcher &d, bool mock) {
+    Tally total;
+    uint64_t steps = 0, selecting = 0, closing = 0;
+    const auto run = [&](QsaRig &rig, const ModelShape &s, const QsaTensors &w, uint64_t first, uint64_t end, uint64_t seed) {
+        for (uint64_t pos = first; pos < end; ++pos) {
+            const Words x = random_words(s.hidden, seed + pos, pos % 7 == 6 ? 0.02f : 1.0f);
+            const QsaState before = rig.state(pos);
+            const QsaResult r = rig.step(x.data(), pos);
+            const Tally t = check_qsa_step(s, w, x.data(), pos, before, r);
+            total.add(t);
+            ++steps, selecting += qsa_selects(s, pos);
+            closing += (r.blocks[r.blocks.size() - 4] | r.blocks[r.blocks.size() - 3] | r.blocks[r.blocks.size() - 2] | r.blocks.back()) == 0;
+            if (t.unexplained) {
+                total.print("qsa synthetic hidden " + std::to_string(s.hidden) + " position " + std::to_string(pos));
+                throw std::runtime_error("unexplained difference in a synthetic QSA step");
+            }
+        }
+    };
+    {
+        // A budget of two groups: selection from position 11 on, over three key blocks.
+        const ModelShape s = qsa_shape(true);
+        const QsaWeightSet w = random_qsa(s, 500);
+        QsaRig rig(d, s, 512);
+        rig.load(w.tensors());
+        run(rig, s, w.tensors(), 0, mock ? 150 : 300, 7000);
+    }
+    {
+        // The model's sizes: every position attended to, then a filled cache across the budget.
+        const ModelShape s = qsa_shape(false);
+        const QsaWeightSet w = random_qsa(s, 600);
+        QsaRig rig(d, s, 4096);
+        rig.load(w.tensors());
+        run(rig, s, w.tensors(), 0, mock ? 5 : 24, 8000);
+        rig.load(w.tensors());
+        rig.fill(2048, 8100);
+        run(rig, s, w.tensors(), 2048, mock ? 2053 : 2064, 8200);
+        if (!mock) rig.time(2050, "synthetic, every position"), rig.time(2063, "synthetic, selected");
+    }
+    check(selecting > 0 && closing > 0, "the synthetic QSA steps reached no selection or no closing entry");
+    std::cout << "qsa synthetic steps " << steps << " selecting " << selecting << " with a closing entry " << closing << "\n";
+    return total;
+}
+
+void qsa_units(Dispatcher &d) {
+    ComputeError err;
+    const ModelShape s = qsa_shape(true), big = qsa_shape(false);
+    QsaLayout lay;
+    QsaStateLayout keep;
+    check(qsa_layout(s, 512, lay, err) && qsa_state_layout(s, 512, keep, err) && lay.max_entries == 4 && lay.total_bytes % 16 == 0, "QSA layout");
+    check(!qsa_layout(s, 0, lay, err) && err.field == "context" && lay.total_bytes == 0, "empty context accepted");
+    for (int bad = 0; bad < 4; ++bad) {
+        ModelShape w = s;
+        if (bad == 0) w.head_dim = 48;
+        if (bad == 1) w.heads = 3;
+        if (bad == 2) w.rotary_dim = 34;
+        if (bad == 3) w.index_ratio = 8;
+        check(!qsa_state_layout(w, 512, keep, err) && err.field == "shape", "bad QSA shape accepted");
+    }
+    // The rotary rows and the selection against the reference's, with equal scores.
+    for (const ModelShape &m : {s, big}) {
+        for (uint64_t pos : {uint64_t{0}, uint64_t{1}, uint64_t{5}, uint64_t{2051}, uint64_t{65535}, uint64_t{1} << 24}) {
+            Words mine(m.rotary_dim), want(m.rotary_dim);
+            qsa_rope_row(m, pos, mine.data());
+            ref::rope_row(m, static_cast<int64_t>(pos), want.data());
+            check(mine == want, "rotary row at " + std::to_string(pos));
+        }
+    }
+    uint64_t seed = 40;
+    for (uint64_t pos = 0; pos < 200; ++pos) {
+        const size_t groups = (pos + 1) / 4;
+        Floats scores(groups);
+        const Words noise = random_words(groups + 1, ++seed, 1.0f);
+        for (size_t g = 0; g < groups; ++g) scores[g] = static_cast<float>(noise[g] % 5);  // many equal scores
+        std::vector<int32_t> tokens;
+        std::vector<uint8_t> selected, want(pos + 1, 0);
+        ref::idx_select(s, scores.data(), static_cast<int64_t>(pos), tokens);
+        for (int32_t token : tokens) want[token] = 1;
+        qsa_select(s, pos, scores.data(), selected);
+        check(selected == want && qsa_selects(s, pos) == (groups > 2), "selection at " + std::to_string(pos));
+    }
+    DeviceBuffer b;
+    CommandBatch batch;
+    REQUIRE(d.alloc_shared(1 << 20, b, err));
+    REQUIRE(d.begin_batch(batch, err));
+    QsaView v;
+    v.x = {&b, 0}, v.out = {&b, 1024}, v.state = {&b, 4096}, v.context = 8, v.position = 8;
+    uint32_t entries = 0;
+    check(!encode_qsa_front(d, batch, s, v, err) && err.field == "context", "position past the context accepted");
+    v.position = 3;
+    check(!encode_qsa_front(d, batch, s, v, err) && err.field == "scratch", "QSA without scratch accepted");
+    check(!qsa_write_blocks(s, v, entries, err) && err.field == "scratch", "block list without scratch accepted");
+    v.scratch = {&b, (1 << 20) - 64};
+    check(!encode_qsa_front(d, batch, s, v, err) && err.field == "scratch", "short QSA scratch accepted");
+    v.scratch = {&b, 1 << 19};
+    check(!encode_qsa_attention(d, batch, s, v, 0, err) && err.field == "blocks", "empty block list accepted");
+    check(!encode_qsa_attention(d, batch, s, v, 2, err) && err.field == "blocks", "block list past the context accepted");
+    check(!encode_qsa_front(d, batch, s, v, err) && err.field == "buffers", "QSA without weights accepted");
+    std::cout << "PASS QSA layout, rotary rows, selection and refusals\n";
+}
+
+void qsa_checkpoint(Dispatcher &d, const ModelShape &s, ref::WeightSource &source, const struct Capture &cap, size_t positions, bool mock);
+
 // ---- The checkpoint's sites on the host decode's vectors
 
 struct Capture : ref::StageSink {
@@ -822,7 +1227,7 @@ struct Capture : ref::StageSink {
     void stage(int64_t pos, int layer, const char *name, ref::StageType type, const void *data, size_t count) override {
         static const char *const keep[] = {"embed", "ple_stream", "stream", "attn_stream", "attn_out", "moe_out"};
         const std::string n = name;
-        const bool site = n.rfind("attn_", 0) == 0 || n.rfind("mlp_", 0) == 0 || n.rfind("final_", 0) == 0 || n.rfind("gdn_", 0) == 0;
+        const bool site = n.rfind("attn_", 0) == 0 || n.rfind("mlp_", 0) == 0 || n.rfind("final_", 0) == 0 || n.rfind("gdn_", 0) == 0 || n.rfind("qsa_", 0) == 0;
         if (type != ref::StageType::kBf16) return;
         if (!site && std::find_if(std::begin(keep), std::end(keep), [&](const char *k) { return n == k; }) == std::end(keep)) return;
         const auto *w = static_cast<const uint16_t *>(data);
@@ -930,6 +1335,77 @@ void gdn_checkpoint(Dispatcher &d, const ModelShape &s, ref::WeightSource &sourc
     }
     std::cout << "timing gdn checked steps (cold) gpu_us median " << median(rig.gpu_us_) << " of " << rig.gpu_us_.size() << "\n";
     std::cout << "PASS checkpoint GDN layers\n";
+}
+
+void qsa_checkpoint(Dispatcher &d, const ModelShape &s, ref::WeightSource &source, const Capture &cap, size_t positions, bool mock) {
+    std::string why;
+    const size_t qrow = size_t{s.heads} * s.head_dim, kvrow = size_t{s.kv_heads} * s.head_dim;
+    const auto tensor = [&](const std::string &name, size_t count) {
+        const uint16_t *w = source.words(name, count, why);
+        check(w != nullptr, why);
+        return w;
+    };
+    // Room for the selected form: a cache filled up to the budget, then eight positions.
+    const uint64_t filled = s.index_budget;
+    QsaRig rig(d, s, std::max<uint64_t>(positions, filled + 64));
+    Tally total;
+    Identity same;
+    uint64_t steps = 0, selecting = 0;
+    int timed = 0;
+    for (int il = 0; il < static_cast<int>(s.qsa.size()); ++il) {
+        if (!s.qsa[il]) continue;
+        const std::string p = "model.language_model.layers." + std::to_string(il) + ".self_attn.";
+        QsaTensors w;
+        w.q = tensor(p + "q_proj.weight", 2 * qrow * s.hidden), w.k = tensor(p + "k_proj.weight", kvrow * s.hidden);
+        w.v = tensor(p + "v_proj.weight", kvrow * s.hidden), w.o = tensor(p + "o_proj.weight", s.hidden * qrow);
+        w.index_qk = tensor(p + "indexer.index_qk_proj.weight", size_t{s.index_heads + 1} * s.index_dim * s.hidden);
+        w.q_norm = tensor(p + "q_norm.weight", s.head_dim), w.k_norm = tensor(p + "k_norm.weight", s.head_dim);
+        w.index_q_norm = tensor(p + "indexer.q_layernorm.weight", s.index_dim);
+        w.index_k_norm = tensor(p + "indexer.k_layernorm.weight", s.index_dim);
+        rig.load(w);
+        for (size_t pos = 0; pos < positions; ++pos) {
+            const int64_t at = static_cast<int64_t>(pos);
+            const Words &x = cap.get(at, il, "attn_x");
+            const QsaState before = rig.state(pos);
+            const QsaResult r = rig.step(x.data(), pos);
+            const Tally t = check_qsa_step(s, w, x.data(), pos, before, r);
+            total.add(t);
+            ++steps;
+            if (t.unexplained) {
+                total.print("qsa checkpoint");
+                throw std::runtime_error("unexplained difference at position " + std::to_string(pos) + " QSA layer " + std::to_string(il));
+            }
+            same.add("qsa_q", r.q, cap.get(at, il, "qsa_q"));
+            same.add("qsa_k", Words(r.after.keys.begin() + pos * kvrow, r.after.keys.end()), cap.get(at, il, "qsa_k"));
+            same.add("qsa_iq", r.iq, cap.get(at, il, "qsa_iq"));
+            same.add("qsa_o", r.o, cap.get(at, il, "qsa_o"));
+            same.add("attn_out", r.out, cap.get(at, il, "attn_out"));
+        }
+        if (!mock && timed == 0) rig.time(positions - 1, "layer " + std::to_string(il));
+        // The selected form on this layer's weights: random cache rows and pooled keys up to the
+        // budget, then the first positions' inputs again.
+        rig.load(w);
+        rig.fill(filled, 3000 + static_cast<uint64_t>(il));
+        for (uint64_t pos = filled; pos < filled + 8; ++pos) {
+            const Words &x = cap.get(static_cast<int64_t>((pos - filled) % positions), il, "attn_x");
+            const QsaState before = rig.state(pos);
+            const Tally t = check_qsa_step(s, w, x.data(), pos, before, rig.step(x.data(), pos));
+            total.add(t);
+            ++steps, selecting += qsa_selects(s, pos);
+            if (t.unexplained) {
+                total.print("qsa checkpoint, selected form");
+                throw std::runtime_error("unexplained difference at position " + std::to_string(pos) + " QSA layer " + std::to_string(il));
+            }
+        }
+        if (!mock && timed++ == 0) rig.time(filled + 7, "layer " + std::to_string(il) + ", selected");
+    }
+    check(selecting > 0, "no checkpoint QSA step selected groups");
+    total.print("qsa checkpoint positions " + std::to_string(positions) + " steps " + std::to_string(steps) + " selecting " +
+                std::to_string(selecting));
+    for (const auto &item : same.by_stage) {
+        std::cout << "identical to the host decode: " << item.first << " " << item.second.first << " of " << item.second.second << "\n";
+    }
+    std::cout << "PASS checkpoint QSA layers\n";
 }
 
 void checkpoint(Dispatcher &d, const std::string &dir, const std::string &ids_path, size_t positions, bool any_shape, bool mock) {
@@ -1042,6 +1518,7 @@ void checkpoint(Dispatcher &d, const std::string &dir, const std::string &ids_pa
     check(sites == positions * (2 * static_cast<size_t>(layers) + 1), "site count");
     std::cout << "PASS checkpoint sites\n";
     gdn_checkpoint(d, s, *source, cap, positions, mock);
+    qsa_checkpoint(d, s, *source, cap, positions, mock);
 }
 
 }  // namespace
@@ -1082,6 +1559,9 @@ int main(int argc, char **argv) try {
     gdn_refusals(*d);
     gdn_synthetic(*d, mock).print("gdn synthetic");
     std::cout << "PASS synthetic GDN steps\n";
+    qsa_units(*d);
+    qsa_synthetic(*d, mock).print("qsa synthetic");
+    std::cout << "PASS synthetic QSA steps\n";
     if (!ckpt.empty()) checkpoint(*d, ckpt, ids, positions, any_shape, mock);
     std::cout << (mock ? "PASS CPU mock\n" : "PASS Metal dense\n");
     return 0;

@@ -480,6 +480,280 @@ kernel void qw_gdn_output(device const ushort *o [[buffer(0)]],
     out[i] = f32_to_bf16_rne(wx * s);
 }
 
+// ---- QSA and its indexer
+
+#define QW_KEY_BLOCK 128u  // cache positions of one attention block
+
+struct NormRopeParams {
+    uint dim;         // values of a head, a multiple of 32 up to 1024
+    uint rotary;      // values the rotation covers; 0: no rotation
+    uint x_stride;    // words from one head's input to the next
+    uint out_stride;  // words from one head's output to the next
+    float inv_count;  // fp32(1 / dim)
+    float eps;
+};
+
+// The (1 + w) RMSNorm of a head and the rotary step on its first `rotary` values, one
+// threadgroup of `dim` threads a head. With n = B((x * r) * (1 + w)), r as in qw_gdn_output,
+// and half = rotary / 2, f = i % half:
+//   i < half:    out = B(B(n[i] c[f]) + B(-n[i + half] s[f]))
+//   i < rotary:  out = B(B(n[i] c[f]) + B(n[i - half] s[f]))
+//   otherwise:   out = n[i]
+// cos_sin holds the cosines c, then the sines s, of the position (rotary words). inv_rms
+// takes r of every head.
+kernel void qw_norm_rope(device const ushort *x [[buffer(0)]],
+                         device const ushort *w [[buffer(1)]],
+                         device const ushort *cos_sin [[buffer(2)]],
+                         device ushort *out [[buffer(3)]],
+                         device float *inv_rms [[buffer(4)]],
+                         constant NormRopeParams &p [[buffer(5)]],
+                         uint head [[threadgroup_position_in_grid]],
+                         uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    const uint t = sg * 32u + lane;
+    threadgroup float warp[32];
+    threadgroup ushort normed[1024];
+    const float value = bf16_to_f32(x[head * p.x_stride + t]);
+    float sum = simd_tree_sum(value * value);
+    if (lane == 0u) {
+        warp[sg] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tree[32];
+    const uint warps = p.dim >> 5;
+    for (uint j = 0u; j < 32u; ++j) {
+        tree[j] = j < warps ? warp[j] : 0.0f;
+    }
+    for (uint n = 32u; n > 1u; n >>= 1) {
+        for (uint j = 0u; j < (n >> 1); ++j) {
+            tree[j] = tree[2u * j] + tree[2u * j + 1u];
+        }
+    }
+    const float mean = tree[0] * p.inv_count;
+    const float r = rsqrt(mean + p.eps);
+    if (t == 0u) {
+        inv_rms[head] = r;
+    }
+    const float scaled = value * r;
+    const float gain = 1.0f + bf16_to_f32(w[t]);
+    const ushort n = f32_to_bf16_rne(scaled * gain);
+    normed[t] = n;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ushort result = n;
+    if (t < p.rotary) {
+        const uint half = p.rotary >> 1;
+        const uint f = t % half;
+        const float c = bf16_to_f32(cos_sin[f]);
+        const float sn = bf16_to_f32(cos_sin[half + f]);
+        const float a = bf16_round(bf16_to_f32(n) * c);
+        const float other = t < half ? -bf16_to_f32(normed[t + half]) : bf16_to_f32(normed[t - half]);
+        const float b = bf16_round(other * sn);
+        result = f32_to_bf16_rne(a + b);
+    }
+    out[head * p.out_stride + t] = result;
+}
+
+struct IdxMeanParams {
+    uint dim;
+    uint stride;  // words from one position's raw key to the next
+};
+
+// The mean of a completed group's four raw keys, one thread a value:
+// mean[d] = B((0 + k0 + k1 + k2 + k3) / 4), the keys in token order.
+kernel void qw_idx_mean(device const ushort *raw [[buffer(0)]],
+                        device ushort *mean [[buffer(1)]],
+                        constant IdxMeanParams &p [[buffer(2)]],
+                        uint d [[thread_position_in_grid]]) {
+    if (d >= p.dim) {
+        return;
+    }
+    float total = 0.0f;
+    for (uint t = 0u; t < 4u; ++t) {
+        total = total + bf16_to_f32(raw[t * p.stride + d]);
+    }
+    mean[d] = f32_to_bf16_rne(total * 0.25f);
+}
+
+struct IdxScoreParams {
+    uint heads;
+    uint dim;     // a multiple of 32
+    float scale;  // fp32(1 / sqrt(dim))
+};
+
+// The indexer's score of every pooled key, one SIMD-group a group:
+// score[g] = (sum over heads of max(q_h . key_g, 0)) * scale. Lane l of a dot product takes
+// elements l, l + 32, ... and the lanes add as simd_tree_sum.
+kernel void qw_idx_scores(device const ushort *q [[buffer(0)]],
+                          device const ushort *pooled [[buffer(1)]],
+                          device float *scores [[buffer(2)]],
+                          constant IdxScoreParams &p [[buffer(3)]],
+                          uint group [[threadgroup_position_in_grid]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    float score = 0.0f;
+    for (uint h = 0u; h < p.heads; ++h) {
+        float sum = 0.0f;
+        for (uint i = lane; i < p.dim; i += 32u) {
+            const float prod = bf16_to_f32(q[h * p.dim + i]) * bf16_to_f32(pooled[group * p.dim + i]);
+            sum = sum + prod;
+        }
+        const float dot = simd_tree_sum(sum);
+        score = score + (dot > 0.0f ? dot : 0.0f);
+    }
+    if (lane == 0u) {
+        scores[group] = score * p.scale;
+    }
+}
+
+#define QW_BLOCK_WORDS 5u                       // of a block list entry: the block, then a 128-bit mask
+#define QW_ATTN_TRACE (1u + QW_KEY_BLOCK)       // FP32 values traced per head and entry
+
+struct AttentionParams {
+    uint head_dim;   // a multiple of 32 up to 1024
+    uint kv_heads;
+    uint per_kv;     // query heads that share a key and value head
+    uint entries;    // of the block list
+    uint last;       // the block of this position
+    float scale;     // fp32(1 / sqrt(head_dim))
+};
+
+// The sum of a block's 128 probabilities onto `sum`, as softmax_block_sum of the reference:
+// per 32 columns four partial sums (partial j over columns 2 j, 2 j + 1, 2 j + 8, 2 j + 9, ...),
+// added as (t0 + t1) + (t2 + t3), then the four groups in order.
+#define QW_BLOCK_SUM(sum, probs)                                         \
+    for (uint grp = 0u; grp < 4u; ++grp) {                               \
+        float part[4];                                                   \
+        for (uint j = 0u; j < 4u; ++j) {                                 \
+            float acc = 0.0f;                                            \
+            for (uint c = 2u * j; c < 32u; c += 8u) {                    \
+                acc = acc + probs[32u * grp + c];                        \
+                acc = acc + probs[32u * grp + c + 1u];                   \
+            }                                                            \
+            part[j] = acc;                                               \
+        }                                                                \
+        sum = sum + ((part[0] + part[1]) + (part[2] + part[3]));         \
+    }
+
+// Attention of one query head over the selected cache positions, then the output gate: one
+// threadgroup of max(head_dim, 128) threads a head. blocks lists the blocks of 128 positions
+// that hold a selected position, ascending, each with the mask of its selected slots; when the
+// block of this position holds none, a last entry names it with an empty mask. Per entry, with
+// m the running maximum, sum the running sum and D the output (all start at -inf, 0 and 0):
+//   slot threads: S = q . k as one FMA chain from 0, y = (S * scale + 0) * log2(e)
+//   m' = max(m, max y); when m < m': r = exp2(m - m'), sum = sum * r; otherwise r = 1
+//   p = exp2(y - m') (0 for an empty slot), sum = sum + the block's p; P = B(p)
+//   output threads: O = the FMA chain over the block's slots, ascending, of P * v from 0
+//   D = O in block 0, fma(r, D, O) in later blocks, and in the block of this position
+//       a = 1 / sum, D = a * O in block 0, otherwise fma(a, O, (a * r) * D)
+// An entry with an empty mask only applies that last step with O = 0 and r = 1.
+// Then o = B(B(D) * B(sigmoid(gate))). keys and values are [position][kv_heads][head_dim];
+// qraw holds, per head, head_dim query words the kernel does not read and head_dim gate words.
+// trace takes per head and entry r and the 128 p; sig the FP32 sigmoids.
+kernel void qw_qsa_attention(device const ushort *q [[buffer(0)]],
+                             device const ushort *qraw [[buffer(1)]],
+                             device const ushort *keys [[buffer(2)]],
+                             device const ushort *values [[buffer(3)]],
+                             device const uint *blocks [[buffer(4)]],
+                             device ushort *o [[buffer(5)]],
+                             device float *trace [[buffer(6)]],
+                             device float *sig [[buffer(7)]],
+                             constant AttentionParams &p [[buffer(8)]],
+                             uint head [[threadgroup_position_in_grid]],
+                             uint sg [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    const uint t = sg * 32u + lane;
+    const uint hd = p.head_dim;
+    const uint kv = head / p.per_kv;
+    const ulong row_words = ulong(p.kv_heads) * ulong(hd);
+    const float neg_inf = -INFINITY;
+    threadgroup float logit[QW_KEY_BLOCK];
+    threadgroup float prob[QW_KEY_BLOCK];
+    threadgroup float shared_rescale;
+
+    float running = neg_inf;
+    float sum = 0.0f;
+    float d_out = 0.0f;
+    for (uint e = 0u; e < p.entries; ++e) {
+        device const uint *entry = blocks + QW_BLOCK_WORDS * e;
+        const uint block = entry[0];
+        const bool selected = t < QW_KEY_BLOCK && ((entry[1u + (t >> 5)] >> (t & 31u)) & 1u) != 0u;
+        const bool any = (entry[1] | entry[2] | entry[3] | entry[4]) != 0u;
+        const bool first = block == 0u;
+        const bool closing = block == p.last;
+        device float *tr = trace + (ulong(head) * ulong(p.entries) + ulong(e)) * ulong(QW_ATTN_TRACE);
+        float rescale = 1.0f;
+        float block_out = 0.0f;
+        if (any) {
+            if (t < QW_KEY_BLOCK) {
+                float y = neg_inf;
+                if (selected) {
+                    device const ushort *key = keys + (ulong(block) * ulong(QW_KEY_BLOCK) + ulong(t)) * row_words + ulong(kv) * ulong(hd);
+                    float score = 0.0f;
+                    for (uint d = 0u; d < hd; ++d) {
+                        score = fma(bf16_to_f32(q[head * hd + d]), bf16_to_f32(key[d]), score);
+                    }
+                    const float scaled = score * p.scale;
+                    const float plus = scaled + 0.0f;
+                    y = plus * 1.4426950408889634074f;
+                }
+                logit[t] = y;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float block_max = neg_inf;
+            for (uint c = 0u; c < QW_KEY_BLOCK; ++c) {
+                block_max = fmax(block_max, logit[c]);
+            }
+            const float new_max = fmax(running, block_max);
+            const bool rises = running < new_max;
+            const float shift = new_max == neg_inf ? 0.0f : new_max;
+            if (t == 0u) {
+                shared_rescale = rises ? exp2(running - new_max) : 1.0f;
+            }
+            if (t < QW_KEY_BLOCK) {
+                prob[t] = exp2(logit[t] - shift);
+            }
+            running = new_max;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            rescale = shared_rescale;
+            if (rises) {
+                sum = sum * rescale;
+            }
+            QW_BLOCK_SUM(sum, prob)
+            if (t == 0u) {
+                tr[0] = rescale;
+            }
+            if (t < QW_KEY_BLOCK) {
+                tr[1u + t] = prob[t];
+            }
+            if (t < hd) {
+                for (uint c = 0u; c < QW_KEY_BLOCK; ++c) {
+                    if (((entry[1u + (c >> 5)] >> (c & 31u)) & 1u) != 0u) {
+                        device const ushort *value = values + (ulong(block) * ulong(QW_KEY_BLOCK) + ulong(c)) * row_words + ulong(kv) * ulong(hd);
+                        block_out = fma(bf16_round(prob[c]), bf16_to_f32(value[t]), block_out);
+                    }
+                }
+            }
+        }
+        const float a = 1.0f / (sum == 0.0f ? 1.0f : sum);
+        if (!closing) {
+            d_out = first ? block_out : fma(rescale, d_out, block_out);
+        } else if (first && any) {
+            d_out = a * block_out;
+        } else {
+            const float ar = a * rescale;
+            const float kept = ar * d_out;
+            d_out = fma(a, block_out, kept);
+        }
+        // The next entry writes logit and prob again.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (t < hd) {
+        const uint i = head * hd + t;
+        const float s = sigmoid_precise(bf16_to_f32(qraw[head * 2u * hd + hd + t]));
+        sig[i] = s;
+        o[i] = f32_to_bf16_rne(bf16_round(d_out) * bf16_round(s));
+    }
+}
+
 // in holds FP32 a, b and c. out[0] = a * b + c written in one statement, out[1] = fma(a, b, c).
 // A caller that picks values for which the two differ sees whether the compiler fuses.
 kernel void qw_contract_probe(device const float *in [[buffer(0)]],
