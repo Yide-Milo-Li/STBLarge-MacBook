@@ -1,0 +1,44 @@
+#pragma once
+
+// Encoders for kernels_dense.metal: dense kernels for shapes kernels.metal refuses. The file is
+// an auxiliary library (Dispatcher::load_library), loaded under the name kDenseLibrary.
+
+#include <stdint.h>
+
+#include "metal/compute/dispatcher.h"
+#include "metal/compute/types.h"
+
+namespace stbl::metal::compute {
+
+inline constexpr char kDenseLibrary[] = "dense";
+
+// A run of bytes in a DeviceBuffer, from offset_bytes on. Its length follows from the shape of
+// the call that takes it.
+struct DeviceSpan {
+    const DeviceBuffer *buffer = nullptr;
+    uint64_t offset_bytes = 0;
+};
+
+// The argument of Dispatcher::encode_kernel for `bytes` bytes of a span. A span without a
+// buffer gives an argument encode_kernel refuses.
+KernelBuffer kernel_arg(const DeviceSpan &span, uint64_t bytes, bool write);
+
+// y = B(W x) in the order of gemv_bf16_ref, for any number of rows and k a multiple of 32:
+// the shapes ProjectionView refuses (k < 512, rows not a multiple of 4).
+struct GemvRowsView {
+    uint32_t rows = 0;
+    uint32_t k = 0;
+    DeviceSpan weights;      // rows * k BF16 words, row-major, at a multiple of 8 bytes
+    DeviceSpan input;        // k BF16 words, at a multiple of 8 bytes
+    DeviceSpan output_bf16;  // rows BF16 words
+    DeviceSpan output_f32;   // rows FP32 sums before the rounding; without a buffer: not written
+};
+
+// Refuses a shape or an offset the kernel cannot run ("shape", "weights", "input"), without
+// touching the batch.
+bool check_gemv_rows(const GemvRowsView &view, ComputeError &err);
+
+// One dispatch. After a false return the batch must not be committed.
+bool encode_gemv_rows(const Dispatcher &dispatcher, CommandBatch &batch, const GemvRowsView &view, ComputeError &err);
+
+}  // namespace stbl::metal::compute

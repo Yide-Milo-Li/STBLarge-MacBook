@@ -13,9 +13,12 @@ REFERENCE := $(addprefix $(MODEL)/reference/,dense_ref.cpp host_decode.cpp) ../c
 HEADERS := $(wildcard $(MODEL)/*.h $(MODEL)/reference/*.h ../compute/*.h ../weights/*.h ../cache/*.h ../../core/*.h ../../*.h \
     ../../models/qwen4_exp/ngram_hash.h ../../models/qwen4_exp/kq_qsa_*.cuh)
 KERNELS := ../compute/kernels.metal $(TEST)/probe.metal
+DENSE := $(COMMON) $(addprefix $(MODEL)/,gated_residual.cpp route_select.cpp reference/dense_ref.cpp reference/host_decode.cpp) \
+    ../compute/dense.cpp ../compute/reference.cpp
+DENSE_KERNELS := ../compute/kernels.metal ../compute/kernels_dense.metal $(MODEL)/kernels_qwen4.metal
 
 .PHONY: test-host test-metal test-guards test-sanitize test-stage test-stage-sanitize converters test-reference \
-    test-reference-sanitize
+    test-reference-sanitize test-dense
 $(BUILD):
 	mkdir -p "$@"
 
@@ -72,3 +75,11 @@ test-metal: $(BUILD)/test_metal test-host
 
 test-guards: $(BUILD)/test_metal
 	"$<" $(KERNELS) --guards
+
+$(BUILD)/test_dense: $(TEST)/test_dense.cpp $(DENSE) ../compute/dispatcher.mm $(HEADERS) $(DENSE_KERNELS) Makefile | $(BUILD)
+	$(CXX) $(FLAGS) -fobjc-arc $< $(DENSE) ../compute/dispatcher.mm -framework Foundation -framework Metal -o "$@"
+
+# The gated residual on the device. With CKPT and IDS (token IDs, one a line) also every site of
+# the checkpoint on the host decode's vectors.
+test-dense: $(BUILD)/test_dense
+	"$<" $(DENSE_KERNELS) $(if $(CKPT),--ckpt "$(CKPT)" --ids "$(IDS)" $(if $(POSITIONS),--positions $(POSITIONS)))
