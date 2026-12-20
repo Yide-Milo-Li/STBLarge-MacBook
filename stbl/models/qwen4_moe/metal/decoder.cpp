@@ -261,6 +261,7 @@ bool Qwen4Decoder::lay_out(std::string &error) {
         a.mlp = site(true);
         a.moe = take(layout_.moe.total_bytes);
         a.moe_out = take(vec);
+        if (config_.lookahead && i + 1 < layers_) a.ahead = take(uint64_t{s.experts} * 2);
     }
     layout_.final_h = take(streams);
     layout_.final_site = site(false);
@@ -419,7 +420,15 @@ bool Qwen4Decoder::encode_exit(uint32_t layer, CommandBatch &batch, ComputeError
     req.scratch_slice = router.scratch_slice;
     req.trace_flags = config_.moe_trace;
     MoeSublayerPlan plan;
-    return encode_moe_sublayer(disp_, batch, req, plan, err);
+    if (!encode_moe_sublayer(disp_, batch, req, plan, err)) return false;
+    if (!config_.lookahead || layer + 1 >= layers_) return true;
+    const ReadyProjection &ahead = routers_[layer + 1].weights;
+    return encode_projection(disp_, batch, s.experts, s.hidden, {ahead.weights, ahead.weights_slice.offset_bytes}, at(a.mlp.x), at(a.ahead), err);
+}
+
+const uint16_t *Qwen4Decoder::lookahead(uint32_t layer) const {
+    if (!config_.lookahead || layer + 1 >= layers_) return nullptr;
+    return reinterpret_cast<const uint16_t *>(static_cast<const uint8_t *>(work_.contents()) + layout_.layers[layer].ahead);
 }
 
 bool Qwen4Decoder::encode_head(CommandBatch &batch, ComputeError &err) const {
@@ -461,11 +470,12 @@ bool Qwen4Decoder::release_routes(std::string &error) {
 bool Qwen4Decoder::submit(uint32_t layer, bool reads_slots, const Encode &encode, DecodeTokenReport &report, std::string &error) {
     CommandBatch batch;
     ComputeError cerr;
+    double encode_us = 0.0;
     for (uint32_t attempt = 0;; ++attempt) {
         const auto start = Clock::now();
         if (!disp_.begin_batch(batch, cerr)) return fail(layer, "encode", cerr.format(), error);
         if (!encode(batch, cerr)) return fail(layer, "encode", cerr.format(), error);
-        report.encode_us += us_since(start);
+        encode_us += us_since(start);
         if (reads_slots && hook_) hook_(position_, layer - 1, attempt, slots_);
         if (disp_.commit(batch, cerr)) break;
         if (cerr.field != "f11_binding" || attempt != 0 || !reads_slots) return fail(layer, "commit", cerr.format(), error);
@@ -479,6 +489,9 @@ bool Qwen4Decoder::submit(uint32_t layer, bool reads_slots, const Encode &encode
     report.dispatches += timing.dispatches;
     report.gpu_us += timing.gpu_seconds * 1e6;
     report.batch_us += timing.wall_seconds * 1e6;
+    report.encode_us += encode_us;
+    report.batch_times.push_back({layer, static_cast<float>(timing.gpu_seconds * 1e6), static_cast<float>(timing.wall_seconds * 1e6),
+                                  static_cast<float>(encode_us), static_cast<float>(us_since(token_start_))});
     return true;
 }
 
@@ -491,7 +504,7 @@ bool Qwen4Decoder::step(int64_t token, int32_t &next, DecodeTokenReport &report,
     if (position_ >= config_.context) {
         return refuse(error, "position " + std::to_string(position_) + " is past the context of " + std::to_string(config_.context));
     }
-    const Clock::time_point token_start = Clock::now();
+    const Clock::time_point token_start = token_start_ = Clock::now();
     cache::ExpertCache &slots_cache = stream_.cache();
     uint8_t *work = static_cast<uint8_t *>(work_.contents());
     const uint64_t vec = uint64_t{s.hidden} * 2;

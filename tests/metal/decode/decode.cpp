@@ -33,6 +33,13 @@
 //   --digest FILE    writes position, token fed, prediction and a hash of the logits of every
 //                    position, for runs that must give the same bits
 //   --routes FILE    writes the routes of every position and layer
+//   --trace FILE     writes a route trace (metal/cache/route_trace.h, version 2) of the run: the
+//                    routes, the next layer's router logits on each layer's MoE input, the token
+//                    fed and the token chosen at every position. The first --forced positions are
+//                    its prefill records. --workload, --sample and --revision name the run in
+//                    its header. The look-ahead projections are part of the run's times.
+//   --eos ID[,ID]    tokens that end a reply: the run goes on past them, and reports the first
+//                    position that predicted one (a trace's source says so too)
 //   --oracle FILE    a --routes file of an earlier run of the same IDs: layer L + 1's routes are
 //                    hinted to the cache while layer L loads
 //   --stale-binding POS:LAYER:COUNT
@@ -70,6 +77,7 @@
 #include <sstream>
 #include <stdexcept>
 
+#include "metal/cache/route_trace.h"
 #include "metal/compute/reference.h"
 #include "metal/weights/store.h"
 #include "models/qwen4_moe/metal/decode_weights.h"
@@ -93,6 +101,8 @@ namespace {
 
 struct Args {
     std::string kernels, dense, qwen4, ckpt, ids, mode = "correct", pair, digest, routes, oracle;
+    std::string trace, workload = "unnamed", sample = "unnamed", revision;
+    std::vector<int64_t> eos;
     size_t tokens = 0, forced = SIZE_MAX, prompt = SIZE_MAX, check_every = 1, check_from = 0;
     uint32_t capacity = 2048, readers = 8;
     uint64_t context = 4096;
@@ -711,6 +721,42 @@ struct Series {
     }
 };
 
+// One submission of the run.
+struct Batch {
+    uint32_t layer;
+    float gpu_us, encode_us;
+    double done_ms;  // since the run's first token
+};
+
+// The submissions that took much longer than their layer's usually do, in GPU time ("gpu") or in
+// host encoding ("encode"): how many, what they cost beyond the median, and how far apart they
+// are in submissions and in time. A cause on a clock shows as an even gap in milliseconds, one
+// tied to the work as an even gap in submissions.
+void long_batches(const std::vector<Batch> &batches, size_t layers, const std::string &what) {
+    const bool gpu = what == "gpu";
+    const auto value = [&](const Batch &b) { return gpu ? b.gpu_us : b.encode_us; };
+    std::vector<Series> by_layer(layers + 1);
+    for (const Batch &b : batches) by_layer[b.layer].add(value(b));
+    std::vector<double> median(layers + 1);
+    for (size_t layer = 0; layer <= layers; ++layer) median[layer] = by_layer[layer].at(0.5);
+    const double least_excess_us = gpu ? 500.0 : 200.0;
+    size_t count = 0, last = SIZE_MAX;
+    double extra_us = 0.0, total_us = 0.0;
+    Series gap_batches, gap_ms;
+    for (size_t i = 0; i < batches.size(); ++i) {
+        const double v = value(batches[i]), usual = median[batches[i].layer];
+        total_us += v;
+        if (v <= 2.0 * usual || v - usual <= least_excess_us) continue;
+        ++count, extra_us += v - usual;
+        if (last != SIZE_MAX) gap_batches.add(static_cast<double>(i - last)), gap_ms.add(batches[i].done_ms - batches[last].done_ms);
+        last = i;
+    }
+    std::cout << "decode long " << what << " batches " << count << " of " << batches.size() << " extra_ms " << extra_us / 1e3 << " share "
+              << (total_us > 0.0 ? extra_us / total_us : 0.0) << " gap_submissions median " << gap_batches.at(0.5) << " min " << gap_batches.at(0.0)
+              << " max " << gap_batches.at(1.0) << " gap_ms median " << gap_ms.at(0.5) << " min " << gap_ms.at(0.0) << " max " << gap_ms.at(1.0)
+              << "\n";
+}
+
 int run(const Args &args) {
     ComputeError err;
     std::string why;
@@ -724,7 +770,8 @@ int run(const Args &args) {
     weights::Error werr;
     std::unique_ptr<weights::WeightStore> store;
     const weights::ExpectedSpec spec = args.any_shape ? weights::qwen4_moe_registry_spec() : weights::qwen4_moe_production_spec();
-    if (!weights::WeightStore::open(args.ckpt, weights::StorePaths{args.ckpt + ".f11", args.ckpt + ".f11res"}, spec, store, werr)) {
+    weights::CheckpointRevision checkpoint;
+    if (!weights::WeightStore::open(args.ckpt, weights::StorePaths{args.ckpt + ".f11", args.ckpt + ".f11res"}, spec, store, werr, &checkpoint)) {
         throw std::runtime_error("the store: " + werr.format());
     }
     const auto opened = std::chrono::steady_clock::now();
@@ -778,6 +825,7 @@ int run(const Args &args) {
     config.gate_up_variant = probe.gate_up_variant;
     config.down_variant = probe.down_variant;
     config.slot_wait_ms = args.slot_wait, config.row_wait_ms = args.row_wait;
+    config.lookahead = !args.trace.empty();
     if (args.row_fault()) config.row_fault_source = &row_faults;
     if (correct) config.moe_trace = kMoeTraceF32 | kMoeTraceTerms | kMoeTraceGated;
     std::unique_ptr<Qwen4Decoder> decoder;
@@ -988,13 +1036,30 @@ int run(const Args &args) {
               "a token outside the vocabulary was not refused");
     }
 
+    // The capture, filled position by position.
+    stbl::metal::cache::RouteTrace trace;
+    if (!args.trace.empty()) {
+        stbl::metal::cache::RouteTraceHeader &h = trace.header;
+        h.flags = stbl::metal::cache::kTraceLookahead1;
+        h.layers = static_cast<uint32_t>(layers), h.experts = s.experts, h.top_k = s.top_k;
+        h.model_revision = checkpoint.expected;
+        h.workload = args.workload, h.sample = args.sample, h.engine_revision = args.revision;
+        h.source = "tests/metal/decode/decode.cpp, IDs " + args.ids.substr(args.ids.find_last_of('/') + 1);
+        h.engine_switches = "pair=" + pair + " capacity=" + std::to_string(args.capacity) + " readers=" + std::to_string(args.readers) +
+                            " context=" + std::to_string(args.context) + " prefetch=" + (args.oracle.empty() ? "none" : "oracle");
+        h.bias.assign(layers * s.experts, 0.0f);
+        trace.prefill_records = std::min(forced, tokens), trace.decode_records = tokens - trace.prefill_records;
+    }
+    std::vector<Batch> all_batches;
+    const auto run_start = std::chrono::steady_clock::now();
+
     Tally total;
     MoeStats moe;
     Series wall, gpu, batch, read_wait, row_wait, select, lookup, encode, head;
     uint64_t checked = 0, compared = 0, agreed = 0, hits = 0, misses = 0, prefetch_hits = 0, stalled = 0, dispatches = 0, batches = 0;
     uint64_t rebuilt = 0;
     std::vector<uint64_t> hashes;
-    int64_t first_difference = -1;
+    int64_t first_difference = -1, first_eos = -1;
     std::vector<int64_t> history;
     int32_t next = -1;
     const stbl::metal::cache::CacheStats cache_before = stream->cache().stats();
@@ -1012,6 +1077,7 @@ int run(const Args &args) {
             for (const LayerArea &a : decoder->layout().layers) memset(work + a.moe, fx::kRunScratchCanary, decoder->layout().moe.total_bytes);
         }
         if ((args.slot_fault() || args.row_fault()) && pos == args.fault_pos) arm_fault(history, token);
+        const double token_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - run_start).count();
         DecodeTokenReport report;
         if (!decoder->step(token, next, report, why)) {
             if (!args.fault.empty() && pos == args.fault_pos) return fault_outcome(why, token);
@@ -1026,6 +1092,16 @@ int run(const Args &args) {
             return 0;
         }
         history.push_back(token);
+        if (first_eos < 0 && pos + 1 >= forced && std::find(args.eos.begin(), args.eos.end(), next) != args.eos.end()) first_eos = static_cast<int64_t>(pos);
+        for (const DecodeBatchTime &b : report.batch_times) all_batches.push_back({b.layer, b.gpu_us, b.encode_us, token_ms + b.done_us / 1e3});
+        if (!args.trace.empty()) {
+            trace.token_fed.push_back(static_cast<int32_t>(token)), trace.token_chosen.push_back(next);
+            for (uint32_t layer = 0; layer < layers; ++layer) {
+                for (uint32_t rank = 0; rank < s.top_k; ++rank) trace.ids.push_back(static_cast<uint16_t>(decoder->routes(layer).expert_ids[rank]));
+                const uint16_t *ahead = decoder->lookahead(layer);
+                for (uint32_t e = 0; e < s.experts; ++e) trace.lookahead1.push_back(ahead ? bf16_to_f32(ahead[e]) : 0.0f);
+            }
+        }
         if (pos == args.fault_pos) fault_wait_ms = (args.row_fault() ? report.row_wait_us : report.read_wait_us) / 1e3;
         rebuilt += report.rebuilt_batches;
         hashes.push_back(fnv1a(decoder->logits(), size_t{s.vocab} * 2));
@@ -1126,9 +1202,18 @@ int run(const Args &args) {
     std::cout << "decode batches_per_token " << static_cast<double>(batches) / static_cast<double>(tokens) << " dispatches_per_token "
               << static_cast<double>(dispatches) / static_cast<double>(tokens) << " rebuilt " << rebuilt << "\n";
     const auto line = [&](const char *name, const Series &x) {
-        std::cout << "decode time " << name << " us median " << x.at(0.5) << " mean " << x.mean() << " p95 " << x.at(0.95) << " max "
-                  << x.at(1.0) << "\n";
+        std::cout << "decode time " << name << " us median " << x.at(0.5) << " mean " << x.mean() << " p95 " << x.at(0.95) << " p99 "
+                  << x.at(0.99) << " max " << x.at(1.0) << "\n";
     };
+    long_batches(all_batches, layers, "gpu");
+    long_batches(all_batches, layers, "encode");
+    if (!args.eos.empty()) std::cout << "decode eos first_position " << first_eos << "\n";
+    if (!args.trace.empty()) {
+        if (first_eos >= 0) trace.header.source += "; the reply ended at position " + std::to_string(first_eos) + " and the run went on";
+        if (!stbl::metal::cache::write_route_trace(args.trace, trace, why)) throw std::runtime_error("the trace: " + why);
+        std::cout << "decode trace " << args.trace << " records " << trace.records() << " prefill " << trace.prefill_records << " workload "
+                  << args.workload << " sample " << args.sample << "\n";
+    }
     line("wall", wall), line("gpu", gpu), line("batch", batch), line("read_wait", read_wait), line("row_wait", row_wait);
     line("select", select), line("lookup", lookup), line("encode", encode), line("head", head);
     if (correct) {
@@ -1176,6 +1261,14 @@ int main(int argc, char **argv) try {
         else if (arg == "--digest") args.digest = value();
         else if (arg == "--routes") args.routes = value();
         else if (arg == "--oracle") args.oracle = value();
+        else if (arg == "--trace") args.trace = value();
+        else if (arg == "--workload") args.workload = value();
+        else if (arg == "--sample") args.sample = value();
+        else if (arg == "--revision") args.revision = value();
+        else if (arg == "--eos") {
+            std::stringstream list(value());
+            for (std::string id; std::getline(list, id, ',');) args.eos.push_back(std::stoll(id));
+        }
         else if (arg == "--tokens") args.tokens = std::stoul(value());
         else if (arg == "--forced") args.forced = std::stoul(value());
         else if (arg == "--prompt") args.prompt = std::stoul(value());

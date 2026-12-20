@@ -26,6 +26,7 @@
 
 #include <stdint.h>
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <string>
@@ -57,6 +58,9 @@ struct Qwen4DecoderConfig {
     stbl::metal::compute::F11GemvVariant down_variant = stbl::metal::compute::kF11ControlVariant;
     // MoeTraceFlags of every MoE sublayer, for a comparison with the host reference.
     uint32_t moe_trace = kMoeTraceNone;
+    // For a route capture: every layer but the last also runs the next layer's router on its
+    // own MoE input, one more projection a layer. A prefetch guess can rank those logits.
+    bool lookahead = false;
     // How long one layer's slots, and a token's rows, may take to load before the token fails.
     int64_t slot_wait_ms = 60000;
     int64_t row_wait_ms = 30000;
@@ -90,6 +94,7 @@ struct LayerArea {
     SiteArea mlp;
     uint64_t moe = 0;      // the MoE sublayer's scratch
     uint64_t moe_out = 0;  // [hidden]
+    uint64_t ahead = 0;    // with lookahead: [experts], the next layer's router logits on this layer's MoE input
 };
 
 struct DecodeLayout {
@@ -109,6 +114,15 @@ struct DecodeLayout {
     QsaStateLayout qsa_state;
     PleLayout ple;
     MoeSublayerLayout moe;
+};
+
+// One submission of a token.
+struct DecodeBatchTime {
+    uint32_t layer = 0;     // the layer the batch begins; the layer count for the head
+    float gpu_us = 0.0f;    // the command buffer's GPU time
+    float wall_us = 0.0f;   // commit through completion
+    float encode_us = 0.0f; // begin through the last encode
+    float done_us = 0.0f;   // from the token's start to the batch's completion
 };
 
 // What one token cost and how its lookups went.
@@ -134,6 +148,7 @@ struct DecodeTokenReport {
     uint32_t late_hits = 0;       // cached, still loading at the lookup
     uint32_t stalled_layers = 0;  // layers with a slot that was not ready at the lookup
     uint32_t guesses = 0;         // keys hinted
+    std::vector<DecodeBatchTime> batch_times;  // in the order the batches ran
 };
 
 class Qwen4Decoder {
@@ -207,6 +222,9 @@ public:
     // The routes the last step took at a layer, and the entries of a QSA layer's block list.
     const RouteSelection &routes(uint32_t layer) const { return routes_[layer]; }
     uint32_t qsa_entries(uint32_t layer) const { return qsa_entries_[layer]; }
+    // With lookahead: layer + 1's router logits on layer's MoE input at the last step, shape().experts
+    // BF16 words. Null for the last layer and without lookahead.
+    const uint16_t *lookahead(uint32_t layer) const;
     // The table rows of the last step's sixteen n-gram reads.
     const int64_t *ngram_rows() const { return ngram_rows_; }
     // A staged tensor by its checkpoint name, null when the decoder holds none of that name
@@ -281,6 +299,7 @@ private:
     stbl::metal::cache::RouteLease lease_;  // of the layer whose routed experts the next batch reads
     uint32_t lease_layer_ = 0;
     bool lease_read_ = false;  // the batch that reads the leased slots has completed
+    std::chrono::steady_clock::time_point token_start_;
     std::vector<ReadyExpertSlot> slots_;
     CommitHook hook_;
     RouteGuess guess_;
