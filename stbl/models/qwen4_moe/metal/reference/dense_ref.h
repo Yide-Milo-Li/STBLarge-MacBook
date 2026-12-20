@@ -282,6 +282,11 @@ struct PleTrace {
     uint16_t g[kStreams] = {};      // the scaled dot product
     uint16_t gate[kStreams] = {};
     std::vector<float> conv;        // [streams * hidden]: the convolution before its rounding
+    // The values that come from rsqrt, exp: the inverse RMS of the key, of the query (x) and of
+    // V per stream, the sigmoid of the gate and the SiLU of the convolution before their roundings.
+    float inv_rms_key[kStreams] = {}, inv_rms_query[kStreams] = {}, inv_rms_gated[kStreams] = {};
+    float sigmoid[kStreams] = {};
+    std::vector<float> silu;        // [streams * hidden]
 };
 
 // One position's update of the four streams x, in place.
@@ -293,8 +298,12 @@ struct PleTrace {
 //   x = B(x + B(V + B(silu(conv))))
 // key is [streams * hidden] (key_proj's output), val [hidden]. ring holds kPleRing rows of
 // streams * hidden words, U of position p in row p % kPleRing; this call writes row pos.
+// With `given`, the update starts from its inverse RMS, sigmoid and SiLU values instead of the
+// reference's own (a device's are within a few ULP). `trace` then still takes the reference's
+// own values of those functions, at the arguments this run gave them.
 void ple_update(const ModelShape &s, uint16_t *x, const uint16_t *key, const uint16_t *val,
                 const uint16_t *norm_key, const uint16_t *norm_query, const uint16_t *norm_conv,
-                const uint16_t *conv_w, uint16_t *ring, int64_t pos, PleTrace *trace = nullptr);
+                const uint16_t *conv_w, uint16_t *ring, int64_t pos, PleTrace *trace = nullptr,
+                const PleTrace *given = nullptr);
 
 }  // namespace stbl::models::qwen4_moe::metal::reference

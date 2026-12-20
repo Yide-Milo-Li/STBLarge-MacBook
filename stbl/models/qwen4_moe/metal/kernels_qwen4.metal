@@ -760,6 +760,171 @@ kernel void qw_qsa_attention(device const ushort *q [[buffer(0)]],
     }
 }
 
+// ---- N-gram (PLE) update
+
+#define QW_PLE_TRACE 5u  // FP32 values qw_ple_gate traces per stream
+#define QW_PLE_RING 10u  // positions the dilated convolution keeps
+
+struct PleGateParams {
+    uint hidden;      // a multiple of 256
+    float inv_count;  // fp32(1 / hidden)
+    float eps;
+    float inv_sqrt;   // fp32(1 / sqrt(hidden))
+    float least;      // B(1e-6), the least magnitude under the square root
+};
+
+// The gate of the n-gram update and the gated, normed value, one threadgroup of 256 a stream.
+// Every sum runs as the grouped norm's column order: thread t over columns t, t + 256, ...,
+// simd_tree_sum, then the eight group sums. With N(v, r, w) = B((v * r) * (1 + w)):
+//   rk, rq = rsqrt(sum of squares * inv_count + eps) of the key and of x
+//   dot = sum of B(N(key, rk, norm_key) * N(x, rq, norm_query)), g = B(B(dot) * inv_sqrt)
+//   gate = B(sigmoid(B(sqrt(max(|g|, least))) * sign(g)))
+//   V = B(gate * val), ru = rsqrt(sum of V^2 * inv_count + eps), U = N(V, ru, norm_conv)
+// gated takes V and ring_row U ([streams][hidden] each). trace takes per stream rk, rq, dot,
+// the sigmoid before its rounding and ru. val is [hidden].
+kernel void qw_ple_gate(device const ushort *x [[buffer(0)]],
+                        device const ushort *key [[buffer(1)]],
+                        device const ushort *val [[buffer(2)]],
+                        device const ushort *norm_key [[buffer(3)]],
+                        device const ushort *norm_query [[buffer(4)]],
+                        device const ushort *norm_conv [[buffer(5)]],
+                        device ushort *gated [[buffer(6)]],
+                        device ushort *ring_row [[buffer(7)]],
+                        device float *trace [[buffer(8)]],
+                        constant PleGateParams &p [[buffer(9)]],
+                        uint stream [[threadgroup_position_in_grid]],
+                        uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+    const uint t = sg * 32u + lane;
+    const uint base = stream * p.hidden;
+    threadgroup float warp[8];
+    threadgroup float shared_sigmoid;
+
+    float key_sq = 0.0f;
+    float x_sq = 0.0f;
+    for (uint c = t; c < p.hidden; c += QW_GROUP) {
+        const float kv = bf16_to_f32(key[base + c]);
+        const float xv = bf16_to_f32(x[base + c]);
+        const float k2 = kv * kv;
+        const float x2 = xv * xv;
+        key_sq = key_sq + k2;
+        x_sq = x_sq + x2;
+    }
+    key_sq = simd_tree_sum(key_sq);
+    if (lane == 0u) {
+        warp[sg] = key_sq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float key_mean = QW_GROUP_SUM(warp) * p.inv_count;
+    const float rk = rsqrt(key_mean + p.eps);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    x_sq = simd_tree_sum(x_sq);
+    if (lane == 0u) {
+        warp[sg] = x_sq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float x_mean = QW_GROUP_SUM(warp) * p.inv_count;
+    const float rq = rsqrt(x_mean + p.eps);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float dot = 0.0f;
+    for (uint c = t; c < p.hidden; c += QW_GROUP) {
+        const float k_scaled = bf16_to_f32(key[base + c]) * rk;
+        const float k_gain = 1.0f + bf16_to_f32(norm_key[base + c]);
+        const float kn = bf16_round(k_scaled * k_gain);
+        const float q_scaled = bf16_to_f32(x[base + c]) * rq;
+        const float q_gain = 1.0f + bf16_to_f32(norm_query[base + c]);
+        const float qn = bf16_round(q_scaled * q_gain);
+        const float prod = bf16_round(kn * qn);
+        dot = dot + prod;
+    }
+    dot = simd_tree_sum(dot);
+    if (lane == 0u) {
+        warp[sg] = dot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // block_sum's two additions of +0: they turn a sum of -0 into +0.
+    float total = QW_GROUP_SUM(warp);
+    total = total + 0.0f;
+    total = total + 0.0f;
+    const float g = bf16_round(bf16_round(total) * p.inv_sqrt);
+    if (t == 0u) {
+        const float sign = g > 0.0f ? 1.0f : (g < 0.0f ? -1.0f : 0.0f);
+        const float root = bf16_round(sqrt(fmax(fabs(g), p.least)));
+        shared_sigmoid = sigmoid_precise(root * sign);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float sigmoid = shared_sigmoid;
+    const float gate = bf16_round(sigmoid);
+
+    float v_sq = 0.0f;
+    for (uint c = t; c < p.hidden; c += QW_GROUP) {
+        const ushort word = f32_to_bf16_rne(gate * bf16_to_f32(val[c]));
+        gated[base + c] = word;
+        const float v = bf16_to_f32(word);
+        const float v2 = v * v;
+        v_sq = v_sq + v2;
+    }
+    v_sq = simd_tree_sum(v_sq);
+    if (lane == 0u) {
+        warp[sg] = v_sq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float v_mean = QW_GROUP_SUM(warp) * p.inv_count;
+    const float ru = rsqrt(v_mean + p.eps);
+    if (t == 0u) {
+        device float *tr = trace + QW_PLE_TRACE * stream;
+        tr[0] = rk;
+        tr[1] = rq;
+        tr[2] = total;
+        tr[3] = sigmoid;
+        tr[4] = ru;
+    }
+    for (uint c = t; c < p.hidden; c += QW_GROUP) {
+        const float v = bf16_to_f32(f32_to_bf16_rne(gate * bf16_to_f32(val[c])));
+        const float scaled = v * ru;
+        const float gain = 1.0f + bf16_to_f32(norm_conv[base + c]);
+        ring_row[base + c] = f32_to_bf16_rne(scaled * gain);
+    }
+}
+
+struct PleConvParams {
+    uint count;  // streams * hidden
+    uint row;    // position % 10: the ring row qw_ple_gate wrote for this position
+};
+
+// The dilated convolution over the ring and the update of the streams, one thread a value:
+//   a = the FMA chain from 0 over taps 0..3 of U(position - 9 + 3 tap) * w[tap]
+//   out = B(x + B(V + B(silu(B(a)))))
+// ring is [10][count], U of position p in row p % 10. A sequence starts from zeroed rows, which
+// is how the positions before the first read. conv takes a and silu the SiLU before its
+// rounding (FP32). w is [count][4].
+kernel void qw_ple_conv(device const ushort *x [[buffer(0)]],
+                        device const ushort *gated [[buffer(1)]],
+                        device const ushort *ring [[buffer(2)]],
+                        device const ushort *w [[buffer(3)]],
+                        device ushort *out [[buffer(4)]],
+                        device float *conv [[buffer(5)]],
+                        device float *silu [[buffer(6)]],
+                        constant PleConvParams &p [[buffer(7)]],
+                        uint c [[thread_position_in_grid]]) {
+    if (c >= p.count) {
+        return;
+    }
+    float a = 0.0f;
+    for (uint tap = 0u; tap < 4u; ++tap) {
+        // Position - 9 + 3 tap lies 1 + 3 tap rows after this position's row, modulo 10.
+        const uint row = (p.row + 1u + 3u * tap) % QW_PLE_RING;
+        a = fma(bf16_to_f32(ring[ulong(row) * ulong(p.count) + c]), bf16_to_f32(w[4u * c + tap]), a);
+    }
+    conv[c] = a;
+    const float v = bf16_round(a);
+    const float s = precise::divide(v, 1.0f + precise::exp(-v));
+    silu[c] = s;
+    const float inner = bf16_round(bf16_to_f32(gated[c]) + bf16_round(s));
+    out[c] = f32_to_bf16_rne(bf16_to_f32(x[c]) + inner);
+}
+
 // in holds FP32 a, b and c. out[0] = a * b + c written in one statement, out[1] = fma(a, b, c).
 // A caller that picks values for which the two differ sees whether the compiler fuses.
 kernel void qw_contract_probe(device const float *in [[buffer(0)]],

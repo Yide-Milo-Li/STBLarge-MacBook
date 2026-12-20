@@ -31,6 +31,7 @@
 #include "metal/compute/reference.h"
 #include "models/qwen4_moe/metal/gated_residual.h"
 #include "models/qwen4_moe/metal/gdn.h"
+#include "models/qwen4_moe/metal/ple.h"
 #include "models/qwen4_moe/metal/qsa.h"
 #include "models/qwen4_moe/metal/reference/dense_ref.h"
 #include "models/qwen4_moe/metal/reference/host_decode.h"
@@ -1239,6 +1240,163 @@ void qsa_units(Dispatcher &d) {
 
 void qsa_checkpoint(Dispatcher &d, const ModelShape &s, ref::WeightSource &source, const struct Capture &cap, size_t positions, bool mock);
 
+// ---- N-gram (PLE) update
+
+struct PleTensors {
+    const uint16_t *key = nullptr, *value = nullptr, *norm_key = nullptr, *norm_query = nullptr, *norm_conv = nullptr, *conv = nullptr;
+};
+
+struct PleResult {
+    Words key, value, gated, out, ring;
+    Floats trace, conv, silu;
+};
+
+class PleRig {
+public:
+    PleRig(Dispatcher &d, const ModelShape &s) : d_(d), s_(s) {
+        ComputeError err;
+        REQUIRE(ple_layout(s, lay_, err));
+        all_ = size_t{s.streams} * s.hidden;
+        REQUIRE(d.alloc_shared(all_ * s.hidden * 2, w_key_, err));
+        REQUIRE(d.alloc_shared(size_t{s.hidden} * s.hidden * 2, w_value_, err));
+        for (DeviceBuffer *b : {&norm_key_, &norm_query_, &norm_conv_, &x_, &out_}) REQUIRE(d.alloc_shared(all_ * 2, *b, err));
+        REQUIRE(d.alloc_shared(all_ * 4 * 2, w_conv_, err));
+        REQUIRE(d.alloc_shared(size_t{s.hidden} * 2, rows_, err));
+        REQUIRE(d.alloc_shared(ple_ring_bytes(s), ring_, err));
+        REQUIRE(d.alloc_shared(lay_.total_bytes, scratch_, err));
+    }
+
+    // Loads the weights and starts a sequence.
+    void load(const PleTensors &t) {
+        memcpy(w_key_.contents(), t.key, all_ * s_.hidden * 2);
+        memcpy(w_value_.contents(), t.value, size_t{s_.hidden} * s_.hidden * 2);
+        memcpy(norm_key_.contents(), t.norm_key, all_ * 2);
+        memcpy(norm_query_.contents(), t.norm_query, all_ * 2);
+        memcpy(norm_conv_.contents(), t.norm_conv, all_ * 2);
+        memcpy(w_conv_.contents(), t.conv, all_ * 4 * 2);
+        memset(ring_.contents(), 0, ring_.bytes());
+    }
+
+    Words ring() const { return words(ring_, 0, kPleRingRows * all_); }
+
+    PleResult step(const uint16_t *x, const uint16_t *rows, uint64_t pos) {
+        ComputeError err;
+        CommandBatch batch;
+        GemvTiming timing;
+        memcpy(x_.contents(), x, all_ * 2);
+        memcpy(rows_.contents(), rows, size_t{s_.hidden} * 2);
+        PleView v;
+        v.weights.key = {&w_key_, 0}, v.weights.value = {&w_value_, 0}, v.weights.norm_key = {&norm_key_, 0};
+        v.weights.norm_query = {&norm_query_, 0}, v.weights.norm_conv = {&norm_conv_, 0}, v.weights.conv = {&w_conv_, 0};
+        v.x = {&x_, 0}, v.rows = {&rows_, 0}, v.ring = {&ring_, 0}, v.scratch = {&scratch_, 0}, v.out = {&out_, 0}, v.position = pos;
+        REQUIRE(d_.begin_batch(batch, err));
+        REQUIRE(encode_ple(d_, batch, s_, v, err));
+        check(batch.dispatches() == 4, "PLE dispatch count");
+        REQUIRE(d_.commit(batch, err));
+        REQUIRE(d_.wait(batch, timing, err));
+        PleResult r;
+        r.key = words(scratch_, lay_.key, all_), r.value = words(scratch_, lay_.value, s_.hidden);
+        r.gated = words(scratch_, lay_.gated, all_), r.out = words(out_, 0, all_), r.ring = ring();
+        r.trace = floats(scratch_, lay_.trace, size_t{s_.streams} * kPleTraceValues);
+        r.conv = floats(scratch_, lay_.conv, all_), r.silu = floats(scratch_, lay_.silu, all_);
+        return r;
+    }
+
+private:
+    Dispatcher &d_;
+    ModelShape s_;
+    PleLayout lay_;
+    size_t all_ = 0;
+    DeviceBuffer w_key_, w_value_, norm_key_, norm_query_, norm_conv_, w_conv_, x_, rows_, out_, ring_, scratch_;
+};
+
+// One position from what the device read: the streams, the n-gram rows and the ring before it.
+Tally check_ple_step(const ModelShape &s, const PleTensors &w, const uint16_t *x, const uint16_t *rows, uint64_t pos,
+                     const Words &ring_before, const PleResult &r) {
+    Tally t;
+    const size_t all = size_t{s.streams} * s.hidden;
+    const Words e(rows, rows + s.hidden);
+    exact(t, "ple key", r.key, gemv(w.key, all, s.hidden, e));
+    exact(t, "ple value", r.value, gemv(w.value, s.hidden, s.hidden, e));
+
+    ref::PleTrace own, host, device;
+    device.silu = r.silu;
+    for (uint32_t st = 0; st < s.streams; ++st) {
+        const float *tr = r.trace.data() + size_t{st} * kPleTraceValues;
+        device.inv_rms_key[st] = tr[0], device.inv_rms_query[st] = tr[1], device.sigmoid[st] = tr[3], device.inv_rms_gated[st] = tr[4];
+    }
+    Words x_own(x, x + all), x_device(x, x + all), ring_own = ring_before, ring_device = ring_before;
+    const int64_t at = static_cast<int64_t>(pos);
+    ref::ple_update(s, x_own.data(), r.key.data(), r.value.data(), w.norm_key, w.norm_query, w.norm_conv, w.conv, ring_own.data(), at, &own);
+    ref::ple_update(s, x_device.data(), r.key.data(), r.value.data(), w.norm_key, w.norm_query, w.norm_conv, w.conv, ring_device.data(),
+                    at, &host, &device);
+    Floats dots, host_dots;
+    Words gated(all);
+    for (uint32_t st = 0; st < s.streams; ++st) {
+        const float *tr = r.trace.data() + size_t{st} * kPleTraceValues;
+        within(t, t.ulp_rsqrt, "ple key rsqrt", st, tr[0], host.inv_rms_key[st]);
+        within(t, t.ulp_rsqrt, "ple query rsqrt", st, tr[1], host.inv_rms_query[st]);
+        within(t, t.ulp_sigmoid, "ple sigmoid", st, tr[3], host.sigmoid[st]);
+        within(t, t.ulp_rsqrt, "ple value rsqrt", st, tr[4], host.inv_rms_gated[st]);
+        dots.push_back(tr[2]), host_dots.push_back(host.dot[st]);
+        const float gate = bf16_to_f32(host.gate[st]);
+        for (uint32_t c = 0; c < s.hidden; ++c) gated[st * s.hidden + c] = f32_to_bf16_rne(gate * bf16_to_f32(r.value[c]));
+    }
+    exact_f32(t, "ple dot", dots, host_dots);
+    exact(t, "ple gated value", r.gated, gated);
+    exact_f32(t, "ple convolution", r.conv, host.conv);
+    for (size_t c = 0; c < all; ++c) within(t, t.ulp_silu, "ple silu", c, r.silu[c], host.silu[c]);
+    classify(t, "ple ring", r.ring, ring_own, ring_device, ring_device, ring_device);
+    classify(t, "ple streams", r.out, x_own, x_device, x_device, x_device);
+    return t;
+}
+
+Tally ple_synthetic(Dispatcher &d, bool mock) {
+    Tally total;
+    for (uint32_t hidden : {2048u, 256u}) {
+        const ModelShape s = synthetic_shape(hidden, 32);
+        const size_t all = size_t{s.streams} * s.hidden;
+        uint64_t seed = 12000 + hidden;
+        const Words key = random_words(all * s.hidden, ++seed, 0.05f), value = random_words(size_t{s.hidden} * s.hidden, ++seed, 0.05f);
+        const Words norm_key = random_words(all, ++seed, 0.5f), norm_query = random_words(all, ++seed, 0.5f);
+        const Words norm_conv = random_words(all, ++seed, 0.5f), conv = random_words(all * 4, ++seed, 0.6f);
+        PleTensors w;
+        w.key = key.data(), w.value = value.data(), w.norm_key = norm_key.data(), w.norm_query = norm_query.data();
+        w.norm_conv = norm_conv.data(), w.conv = conv.data();
+        PleRig rig(d, s);
+        rig.load(w);
+        for (uint64_t pos = 0; pos < (mock ? 13u : 32u); ++pos) {
+            // Position 5 has rows of zeros: the dot product is zero and the gate one half.
+            const Words x = random_words(all, ++seed, 2.0f), rows = pos == 5 ? Words(s.hidden, 0) : random_words(s.hidden, ++seed, 1.0f);
+            const Words ring = rig.ring();
+            const Tally t = check_ple_step(s, w, x.data(), rows.data(), pos, ring, rig.step(x.data(), rows.data(), pos));
+            total.add(t);
+            if (t.unexplained) {
+                total.print("ple synthetic hidden " + std::to_string(hidden) + " position " + std::to_string(pos));
+                throw std::runtime_error("unexplained difference in a synthetic n-gram update");
+            }
+        }
+    }
+    ComputeError err;
+    const ModelShape s = synthetic_shape(256, 32);
+    PleLayout lay;
+    check(ple_layout(s, lay, err) && lay.total_bytes % 16 == 0 && ple_ring_bytes(s) == 10 * 1024 * 2, "PLE layout");
+    DeviceBuffer b;
+    CommandBatch batch;
+    REQUIRE(d.alloc_shared(1 << 20, b, err));
+    REQUIRE(d.begin_batch(batch, err));
+    PleView v;
+    v.x = {&b, 0}, v.rows = {&b, 4096}, v.out = {&b, 8192}, v.ring = {&b, 1 << 16};
+    check(!encode_ple(d, batch, s, v, err) && err.field == "scratch", "PLE without scratch accepted");
+    v.scratch = {&b, 1 << 18}, v.ring = {};
+    check(!encode_ple(d, batch, s, v, err) && err.field == "ring", "PLE without a ring accepted");
+    v.ring = {&b, 1 << 16};
+    check(!encode_ple(d, batch, s, v, err) && err.field == "buffers", "PLE without weights accepted");
+    return total;
+}
+
+void ple_checkpoint(Dispatcher &d, const ModelShape &s, ref::WeightSource &source, const struct Capture &cap, size_t positions);
+
 // ---- The checkpoint's sites on the host decode's vectors
 
 struct Capture : ref::StageSink {
@@ -1246,7 +1404,7 @@ struct Capture : ref::StageSink {
     void stage(int64_t pos, int layer, const char *name, ref::StageType type, const void *data, size_t count) override {
         static const char *const keep[] = {"embed", "ple_stream", "stream", "attn_stream", "attn_out", "moe_out"};
         const std::string n = name;
-        const bool site = n.rfind("attn_", 0) == 0 || n.rfind("mlp_", 0) == 0 || n.rfind("final_", 0) == 0 || n.rfind("gdn_", 0) == 0 || n.rfind("qsa_", 0) == 0;
+        const bool site = n.rfind("attn_", 0) == 0 || n.rfind("mlp_", 0) == 0 || n.rfind("final_", 0) == 0 || n.rfind("gdn_", 0) == 0 || n.rfind("qsa_", 0) == 0 || n.rfind("ple_", 0) == 0;
         if (type != ref::StageType::kBf16) return;
         if (!site && std::find_if(std::begin(keep), std::end(keep), [&](const char *k) { return n == k; }) == std::end(keep)) return;
         const auto *w = static_cast<const uint16_t *>(data);
@@ -1427,6 +1585,46 @@ void qsa_checkpoint(Dispatcher &d, const ModelShape &s, ref::WeightSource &sourc
     std::cout << "PASS checkpoint QSA layers\n";
 }
 
+void ple_checkpoint(Dispatcher &d, const ModelShape &s, ref::WeightSource &source, const Capture &cap, size_t positions) {
+    std::string why;
+    const size_t all = size_t{s.streams} * s.hidden;
+    const int il = static_cast<int>(s.ple_layer);
+    const auto tensor = [&](const std::string &name, size_t count) {
+        const uint16_t *w = source.words(name, count, why);
+        check(w != nullptr, why);
+        return w;
+    };
+    const std::string p = "model.language_model.layers." + std::to_string(il) + ".ple.";
+    PleTensors w;
+    w.key = tensor(p + "key_proj.weight", all * s.hidden), w.value = tensor(p + "value_proj.weight", size_t{s.hidden} * s.hidden);
+    w.norm_key = tensor(p + "norm_key.weight", all), w.norm_query = tensor(p + "norm_query.weight", all);
+    w.norm_conv = tensor(p + "norm_conv.weight", all), w.conv = tensor(p + "conv1d.weight", all * 4);
+    PleRig rig(d, s);
+    rig.load(w);
+    Tally total;
+    Identity same;
+    for (size_t pos = 0; pos < positions; ++pos) {
+        const int64_t at = static_cast<int64_t>(pos);
+        const Words &x = cap.get(at, il - 1, "stream"), &rows = cap.get(at, il, "ple_e");
+        const Words ring = rig.ring();
+        const PleResult r = rig.step(x.data(), rows.data(), pos);
+        const Tally t = check_ple_step(s, w, x.data(), rows.data(), pos, ring, r);
+        total.add(t);
+        if (t.unexplained) {
+            total.print("ple checkpoint");
+            throw std::runtime_error("unexplained difference in the n-gram update at position " + std::to_string(pos));
+        }
+        same.add("ple_key", r.key, cap.get(at, il, "ple_key"));
+        same.add("ple_value", r.value, cap.get(at, il, "ple_value"));
+        same.add("ple_stream", r.out, cap.get(at, il, "ple_stream"));
+    }
+    total.print("ple checkpoint positions " + std::to_string(positions));
+    for (const auto &item : same.by_stage) {
+        std::cout << "identical to the host decode: " << item.first << " " << item.second.first << " of " << item.second.second << "\n";
+    }
+    std::cout << "PASS checkpoint n-gram layer\n";
+}
+
 void checkpoint(Dispatcher &d, const std::string &dir, const std::string &ids_path, size_t positions, bool any_shape, bool mock) {
     std::string why;
     ComputeError err;
@@ -1538,6 +1736,7 @@ void checkpoint(Dispatcher &d, const std::string &dir, const std::string &ids_pa
     std::cout << "PASS checkpoint sites\n";
     gdn_checkpoint(d, s, *source, cap, positions, mock);
     qsa_checkpoint(d, s, *source, cap, positions, mock);
+    ple_checkpoint(d, s, *source, cap, positions);
 }
 
 }  // namespace
@@ -1581,6 +1780,8 @@ int main(int argc, char **argv) try {
     qsa_units(*d);
     qsa_synthetic(*d, mock).print("qsa synthetic");
     std::cout << "PASS synthetic QSA steps\n";
+    ple_synthetic(*d, mock).print("ple synthetic");
+    std::cout << "PASS synthetic n-gram updates\n";
     if (!ckpt.empty()) checkpoint(*d, ckpt, ids, positions, any_shape, mock);
     std::cout << (mock ? "PASS CPU mock\n" : "PASS Metal dense\n");
     return 0;

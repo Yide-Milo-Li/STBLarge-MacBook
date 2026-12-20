@@ -617,16 +617,17 @@ void qsa_attention_eager(const ModelShape &s, const uint16_t *q, const uint16_t 
 
 void ple_update(const ModelShape &s, uint16_t *x, const uint16_t *key, const uint16_t *val_in, const uint16_t *norm_key,
                 const uint16_t *norm_query, const uint16_t *norm_conv, const uint16_t *conv_w, uint16_t *ring, int64_t pos,
-                PleTrace *trace) {
+                PleTrace *trace, const PleTrace *given) {
     const uint32_t dim = s.hidden, all = s.streams * dim;
-    if (trace) trace->conv.assign(all, 0.0f);
+    if (trace) trace->conv.assign(all, 0.0f), trace->silu.assign(all, 0.0f);
     const float inv_sqrt = 1.0f / static_cast<float>(std::sqrt(static_cast<double>(dim)));
     std::vector<uint16_t> gated(all);
     uint16_t *u = ring + static_cast<size_t>(pos % kPleRing) * all;
     for (uint32_t st = 0; st < s.streams; ++st) {
         const uint16_t *ks = key + st * dim, *xs = x + st * dim;
-        const float rk = inv_rms(column_sum(dim, [&](uint32_t c) { return val(ks[c]) * val(ks[c]); }), dim, s.eps);
-        const float rq = inv_rms(column_sum(dim, [&](uint32_t c) { return val(xs[c]) * val(xs[c]); }), dim, s.eps);
+        const float own_rk = inv_rms(column_sum(dim, [&](uint32_t c) { return val(ks[c]) * val(ks[c]); }), dim, s.eps);
+        const float own_rq = inv_rms(column_sum(dim, [&](uint32_t c) { return val(xs[c]) * val(xs[c]); }), dim, s.eps);
+        const float rk = given ? given->inv_rms_key[st] : own_rk, rq = given ? given->inv_rms_query[st] : own_rq;
         const float dot = column_sum(dim, [&](uint32_t c) {
             const float kn = rnd((val(ks[c]) * rk) * (1.0f + val(norm_key[st * dim + c])));
             const float qn = rnd((val(xs[c]) * rq) * (1.0f + val(norm_query[st * dim + c])));
@@ -634,11 +635,17 @@ void ple_update(const ModelShape &s, uint16_t *x, const uint16_t *key, const uin
         });
         const float g = rnd(rnd(dot) * inv_sqrt);
         const float sign = g > 0.0f ? 1.0f : (g < 0.0f ? -1.0f : 0.0f);
-        const float gate = rnd(sigmoid_ref(rnd(std::sqrt(std::fmax(std::fabs(g), rnd(1e-6f)))) * sign));
+        const float own_sigmoid = sigmoid_ref(rnd(std::sqrt(std::fmax(std::fabs(g), rnd(1e-6f)))) * sign);
+        const float gate = rnd(given ? given->sigmoid[st] : own_sigmoid);
         if (trace) trace->dot[st] = dot, trace->g[st] = word(g), trace->gate[st] = word(gate);
         uint16_t *vs = gated.data() + st * dim;
         for (uint32_t c = 0; c < dim; ++c) vs[c] = word(gate * val(val_in[c]));
-        const float ru = inv_rms(column_sum(dim, [&](uint32_t c) { return val(vs[c]) * val(vs[c]); }), dim, s.eps);
+        const float own_ru = inv_rms(column_sum(dim, [&](uint32_t c) { return val(vs[c]) * val(vs[c]); }), dim, s.eps);
+        const float ru = given ? given->inv_rms_gated[st] : own_ru;
+        if (trace) {
+            trace->inv_rms_key[st] = own_rk, trace->inv_rms_query[st] = own_rq, trace->inv_rms_gated[st] = own_ru;
+            trace->sigmoid[st] = own_sigmoid;
+        }
         for (uint32_t c = 0; c < dim; ++c) u[st * dim + c] = word((val(vs[c]) * ru) * (1.0f + val(norm_conv[st * dim + c])));
     }
     for (uint32_t c = 0; c < all; ++c) {
@@ -648,8 +655,9 @@ void ple_update(const ModelShape &s, uint16_t *x, const uint16_t *key, const uin
             const float uv = p < 0 ? 0.0f : val(ring[static_cast<size_t>(p % kPleRing) * all + c]);
             a = std::fmaf(uv, val(conv_w[c * kConvTaps + tap]), a);
         }
-        if (trace) trace->conv[c] = a;
-        const float act = rnd(silu_ref(rnd(a)));
+        const float own_silu = silu_ref(rnd(a));
+        if (trace) trace->conv[c] = a, trace->silu[c] = own_silu;
+        const float act = rnd(given ? given->silu[c] : own_silu);
         x[c] = word(val(x[c]) + rnd(val(gated[c]) + act));
     }
 }
