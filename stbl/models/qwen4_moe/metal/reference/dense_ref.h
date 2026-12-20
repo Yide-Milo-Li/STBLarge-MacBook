@@ -123,6 +123,9 @@ inline uint32_t gdn_channels(const ModelShape &s) {
 // [channels][4]. The caller stores x into the history after the call.
 void gdn_conv(const ModelShape &s, const uint16_t *x, const uint16_t *w, const uint16_t *history,
               int64_t pos, uint16_t *out);
+// The same before the last rounding: silu[c] = silu(B(the sum)).
+void gdn_conv_silu(const ModelShape &s, const uint16_t *x, const uint16_t *w, const uint16_t *history,
+                   int64_t pos, float *silu);
 
 // What the recurrence reads for one position.
 struct GdnInputs {
@@ -139,18 +142,44 @@ struct GdnInputs {
 void gdn_prep(const ModelShape &s, const uint16_t *conv, const uint16_t *a, const uint16_t *b,
               const uint16_t *a_log, const uint16_t *dt_bias, GdnInputs &out);
 
+// The values of a GDN step that come from rsqrt, exp and log1p, for a comparison that starts
+// from a device's own.
+struct GdnFunctions {
+    std::vector<float> inv_norm;   // [2 * key_heads]: rsqrt(sum + 1e-6) of every query head, then every key head
+    std::vector<float> exp_a_log;  // [value_heads]: exp(A_log)
+    std::vector<float> exp_x;      // [value_heads]: exp(a + dt_bias), 0 where the sum is above 20
+    std::vector<float> softplus;   // [value_heads]: log1p(exp_x), the sum itself above 20
+    std::vector<float> sigmoid;    // [value_heads]: sigmoid(b) before its rounding
+    std::vector<float> decay;      // [value_heads]: exp(g), what the recurrence scales the state by
+};
+
+// gdn_prep and gdn_recurrence in steps: the reference's own function values, the inputs of the
+// recurrence from given ones (decay is not read), and the recurrence with a given decay.
+void gdn_functions(const ModelShape &s, const uint16_t *conv, const uint16_t *a, const uint16_t *b,
+                   const uint16_t *a_log, const uint16_t *dt_bias, GdnFunctions &out);
+void gdn_prep_from(const ModelShape &s, const uint16_t *conv, const GdnFunctions &f, GdnInputs &out);
+
 // One step of every value head h, with the key head h / (value_heads / key_heads). state is
 // [value_heads][linear_dim (value row)][linear_dim (key column)] FP32 and is updated in place.
 // Per value row r: S *= exp(g); m = S k; delta = (v[r] - m) * beta; S += delta * k; o = B(S q).
 // Each dot product runs eight lanes (lane l takes key columns l, l + 8, ... in order from 0),
 // then pairs lanes i and i ^ 1, i ^ 2, i ^ 4. Multiplies and adds are separate.
 void gdn_recurrence(const ModelShape &s, const GdnInputs &in, float *state, uint16_t *o);
+void gdn_recurrence_from(const ModelShape &s, const GdnInputs &in, const float *decay, float *state, uint16_t *o,
+                         Underflow underflow = Underflow::kGradual);
 
 // Per value head: nx = B(o * rsqrt(sum(o^2) * fp32(1 / linear_dim) + eps)) with block_sum over
 // the head's squares, wx = B(nx * w), out = B(wx * sigmoid(z)). norm_w is [linear_dim].
 // inv_rms_opt takes the rsqrt of every head.
 void gdn_output(const ModelShape &s, const uint16_t *o, const uint16_t *z, const uint16_t *norm_w,
                 uint16_t *out, float *inv_rms_opt = nullptr);
+// gdn_output in steps: the sum of squares of every value head, the inverse RMS of a sum, the
+// FP32 sigmoids of z, and the output from given inverse RMS values and sigmoids.
+void gdn_head_sums(const ModelShape &s, const uint16_t *o, float *sums);
+float gdn_inv_rms(const ModelShape &s, float sum);
+void gdn_output_sigmoids(const ModelShape &s, const uint16_t *z, float *sig);
+void gdn_output_from(const ModelShape &s, const uint16_t *o, const uint16_t *norm_w, const float *inv_rms,
+                     const float *sig, uint16_t *out, Underflow underflow = Underflow::kGradual);
 
 // ---- QSA and its indexer
 

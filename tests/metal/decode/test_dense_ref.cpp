@@ -32,6 +32,7 @@ static int failures = 0;
     } while (0)
 
 static float val(uint16_t w) { return bf16_to_f32(w); }
+static uint32_t f32_bits(float x) { return stbl::metal::compute::f32_bits(x); }
 static uint16_t word(float x) { return f32_to_bf16_rne(x); }
 static float rnd(float x) { return val(word(x)); }
 
@@ -321,6 +322,28 @@ static void test_steps(const ModelShape &s) {
         hc_mix_from(s, n2.data(), s2.data(), tiny_sig, mix.data(), inj.data(), modes[m]);
         CHECK(mix[0] == mixed[m][0] && mix[1] == mixed[m][1] && mix[2] == mixed[m][2]);
         CHECK(!memcmp(inj.data(), injected[m], sizeof injected[m]));
+    }
+
+    // The recurrence and the output norm: head 0 scales 2^-120 by 2^-10, head 1 the subnormal 2^-127 by 4.
+    const uint32_t hd = s.linear_dim, vh = s.value_heads;
+    GdnInputs in;
+    in.q.assign(size_t(s.key_heads) * hd, 0.0f), in.k = in.q;
+    in.v.assign(size_t(vh) * hd, 0), in.g.assign(vh, 0.0f), in.beta.assign(vh, 0x3f80);
+    std::vector<float> decay(vh, 1.0f);
+    decay[0] = 0x1p-10f, decay[1] = 4.0f;
+    const uint32_t kept[3][2] = {{0x00080000, 0x01000000}, {0, 0x01000000}, {0, 0}};
+    const uint16_t gated[3][2] = {{0x0008, 0x0100}, {0x0000, 0x0100}, {0x0000, 0x0000}};
+    for (int m = 0; m < 3; ++m) {
+        std::vector<float> state(size_t(vh) * hd * hd, 0.0f);
+        std::vector<uint16_t> ro(size_t(vh) * hd, 0xffff), go(size_t(vh) * hd), tiny_o(size_t(vh) * hd, 0);
+        state[0] = 0x1p-120f, state[size_t(hd) * hd] = 0x1p-127f;
+        gdn_recurrence_from(s, in, decay.data(), state.data(), ro.data(), modes[m]);
+        CHECK(f32_bits(state[0]) == kept[m][0] && f32_bits(state[size_t(hd) * hd]) == kept[m][1] && ro[0] == 0 && ro[hd] == 0);
+        std::vector<float> one_sig(size_t(vh) * hd, 1.0f);
+        const std::vector<uint16_t> unit(hd, 0x3f80);
+        tiny_o[0] = 0x0380, tiny_o[hd] = 0x0040;
+        gdn_output_from(s, tiny_o.data(), unit.data(), decay.data(), one_sig.data(), go.data(), modes[m]);
+        CHECK(go[0] == gated[m][0] && go[hd] == gated[m][1] && go[1] == 0);
     }
 }
 
