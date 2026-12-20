@@ -26,7 +26,7 @@ is made: the latest position P and the highest layer L such that, with every lay
 taken from the capture before P and the inputs of layers 1 to L taken from it from P on, the
 host decode still predicts its own token. The change then needs nothing but layers L and above
 computing on their own outputs from position P on. Each probe is a host decode up to the
-prediction (about a minute and a half on the M5 Pro for 46 positions).
+prediction. On the M5 Pro the whole comparison with one trace of 11 probes took four minutes.
 """
 import argparse
 import json
