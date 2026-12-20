@@ -647,7 +647,8 @@ struct AttentionParams {
 // An entry with an empty mask only applies that last step with O = 0 and r = 1.
 // Then o = B(B(D) * B(sigmoid(gate))). keys and values are [position][kv_heads][head_dim];
 // qraw holds, per head, head_dim query words the kernel does not read and head_dim gate words.
-// trace takes per head and entry r and the 128 p; sig the FP32 sigmoids.
+// trace takes per head and entry r and the 128 p; sig the FP32 sigmoids; closed per head the
+// final sum and the head_dim values of D before their rounding.
 kernel void qw_qsa_attention(device const ushort *q [[buffer(0)]],
                              device const ushort *qraw [[buffer(1)]],
                              device const ushort *keys [[buffer(2)]],
@@ -656,7 +657,8 @@ kernel void qw_qsa_attention(device const ushort *q [[buffer(0)]],
                              device ushort *o [[buffer(5)]],
                              device float *trace [[buffer(6)]],
                              device float *sig [[buffer(7)]],
-                             constant AttentionParams &p [[buffer(8)]],
+                             device float *closed [[buffer(8)]],
+                             constant AttentionParams &p [[buffer(9)]],
                              uint head [[threadgroup_position_in_grid]],
                              uint sg [[simdgroup_index_in_threadgroup]],
                              uint lane [[thread_index_in_simdgroup]]) {
@@ -746,8 +748,12 @@ kernel void qw_qsa_attention(device const ushort *q [[buffer(0)]],
         // The next entry writes logit and prob again.
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    if (t == 0u) {
+        closed[head * (hd + 1u)] = sum;
+    }
     if (t < hd) {
         const uint i = head * hd + t;
+        closed[head * (hd + 1u) + 1u + t] = d_out;
         const float s = sigmoid_precise(bf16_to_f32(qraw[head * 2u * hd + hd + t]));
         sig[i] = s;
         o[i] = f32_to_bf16_rne(bf16_round(d_out) * bf16_round(s));

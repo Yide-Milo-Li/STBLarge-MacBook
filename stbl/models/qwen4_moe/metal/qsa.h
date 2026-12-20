@@ -85,6 +85,7 @@ struct QsaLayout {
     uint64_t o = 0;        // [heads][head_dim]: what the output projection reads
     uint64_t trace = 0;    // [heads][entries][kQsaTraceValues] FP32
     uint64_t sig = 0;      // [heads][head_dim] FP32: the gate before its rounding
+    uint64_t closed = 0;   // [heads][1 + head_dim] FP32: the softmax sum, then the output before its rounding
     uint64_t total_bytes = 0;
     uint32_t max_entries = 0;  // blocks of `context` positions
 };

@@ -830,7 +830,7 @@ struct QsaState {
 
 struct QsaResult {
     Words qraw, kraw, q, iq, mean, rope, o, out;
-    Floats inv_rms, scores, trace, sig;
+    Floats inv_rms, scores, trace, sig, closed;
     std::vector<uint32_t> blocks;
     uint32_t entries = 0;
     QsaState after;
@@ -948,6 +948,7 @@ public:
         r.o = words(scratch_, lay_.o, qrow_), r.out = words(out_, 0, s_.hidden);
         r.trace = floats(scratch_, lay_.trace, size_t{s_.heads} * r.entries * kQsaTraceValues);
         r.sig = floats(scratch_, lay_.sig, qrow_);
+        r.closed = floats(scratch_, lay_.closed, qrow_ + s_.heads);
         r.after = state(pos + 1);
         return r;
     }
@@ -1082,8 +1083,16 @@ Tally check_qsa_step(const ModelShape &s, const QsaTensors &w, const uint16_t *x
     }
     dev.sigmoid = r.sig;
     for (size_t i = 0; i < qrow; ++i) within(t, t.ulp_sigmoid, "qsa sigmoid", i, r.sig[i], own.sigmoid[i]);
+    ref::AttentionTrace fp32;
     ref::qsa_attention(s, r.q.data(), gate.data(), after.keys.data(), after.values.data(), tokens.data(), tokens.size(),
-                       static_cast<int64_t>(pos), device_o.data(), nullptr, nullptr, &dev);
+                       static_cast<int64_t>(pos), device_o.data(), &fp32, nullptr, &dev);
+    // The FP32 sum and output the rounding hides: the block sums' order and every update of D.
+    Floats closed;
+    for (uint32_t h = 0; h < s.heads; ++h) {
+        closed.push_back(fp32.sum[h]);
+        closed.insert(closed.end(), fp32.out.begin() + size_t{h} * hd, fp32.out.begin() + size_t{h + 1} * hd);
+    }
+    exact_f32(t, "qsa sum and output", r.closed, closed);
     classify(t, "qsa o", r.o, own_o, device_o, device_o, device_o);
     exact(t, "qsa out", r.out, gemv(w.o, s.hidden, qrow, r.o));
     return t;

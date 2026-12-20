@@ -187,6 +187,7 @@ bool qsa_layout(const ModelShape &s, uint64_t context, QsaLayout &out, ComputeEr
     lay.o = c.take(q * 2);
     lay.trace = c.take(uint64_t{s.heads} * lay.max_entries * kQsaTraceValues * 4);
     lay.sig = c.take(q * 4);
+    lay.closed = c.take((q + s.heads) * 4);
     lay.total_bytes = c.next;
     out = lay;
     return true;
@@ -301,7 +302,7 @@ bool encode_qsa_attention(const Dispatcher &d, CommandBatch &batch, const ModelS
     const uint32_t hd = s.head_dim, qrow = s.heads * hd, kvrow = s.kv_heads * hd;
     const uint64_t cached = (view.position + 1) * kvrow * 2;
     const DeviceSpan o = at(view.scratch, lay.o);
-    const KernelBuffer args[8] = {
+    const KernelBuffer args[9] = {
         kernel_arg(at(view.scratch, lay.q), uint64_t{qrow} * 2, false),
         kernel_arg(at(view.scratch, lay.qraw), uint64_t{2} * qrow * 2, false),
         kernel_arg(at(view.state, sp.keep.keys), cached, false),
@@ -310,11 +311,12 @@ bool encode_qsa_attention(const Dispatcher &d, CommandBatch &batch, const ModelS
         kernel_arg(o, uint64_t{qrow} * 2, true),
         kernel_arg(at(view.scratch, lay.trace), uint64_t{s.heads} * entries * kQsaTraceValues * 4, true),
         kernel_arg(at(view.scratch, lay.sig), uint64_t{qrow} * 4, true),
+        kernel_arg(at(view.scratch, lay.closed), (uint64_t{qrow} + s.heads) * 4, true),
     };
     const AttentionParams params{hd, s.kv_heads, s.heads / s.kv_heads, entries, static_cast<uint32_t>(view.position / kQsaKeyBlock),
                                  1.0f / std::sqrt(static_cast<float>(hd))};
     const uint32_t threads = hd > kQsaKeyBlock ? hd : kQsaKeyBlock;
-    if (!d.encode_kernel(batch, kQwen4Library, "qw_qsa_attention", args, 8, &params, sizeof params, {s.heads, threads}, err)) {
+    if (!d.encode_kernel(batch, kQwen4Library, "qw_qsa_attention", args, 9, &params, sizeof params, {s.heads, threads}, err)) {
         return false;
     }
     return encode_projection(d, batch, s.hidden, qrow, view.weights.o, o, view.out, err);
