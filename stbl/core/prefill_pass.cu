@@ -57,18 +57,9 @@ int pf_read_from(stbl_model *m, const PfState &p, int il, int n, bool split) {
     return mode == 0 ? lrow : mode == 2 ? n - 1 : std::max(lrow, std::min(n - 1, n - p.keep));
 }
 
-// STBL_PF_PARTS C (or STBL_PF_CONE, in every mode): 0 off; 1 each layer only the rows read later, the rows of a sub-chunk run only for the
-// window of the rows after it through pf_front (its calls as they are); 2 those through pf_split_ctx (the recipe's, when it has one).
-int pf_cone_mode() {
-    static const int env = [] {
-        const char *e = getenv("STBL_PF_CONE");
-        if (!e || !e[0]) return -1;
-        if (strcmp(e, "0") && strcmp(e, "1") && strcmp(e, "2"))
-            throw std::runtime_error(std::string("STBL_PF_CONE=") + e + ": 0 (off), 1 (on) or 2 (on, the window rows through pf_split_ctx)");
-        return atoi(e);
-    }();
-    return env >= 0 ? env : pff_part(kPfpCone) ? 1 : 0;
-}
+// STBL_PF_PARTS C: 0 off; 2 each layer only the rows read later, the rows of a sub-chunk run only for the window of the rows after it through
+// pf_split_ctx (the recipe's, when it has one; else through pf_front, its calls as they are).
+int pf_cone_mode() { return pff_part(kPfpCone) ? 2 : 0; }
 // STBL_PF_PARTS Z (or STBL_PF_CED, in every mode; changes the output): 0 off; 1 or 2 the layers Recipe::pf_trunc gives for it only on a
 // request's last rows, their windows from the first of them (the cone's rows, so C's plan with or without C).
 int pf_ced_mode() {
@@ -126,16 +117,7 @@ int pf_cone_row(const stbl_model *m, const PfState &p, int il, int n, bool split
 // STBL_PF_PARTS X: the routed-expert groups without the host sync before each, when the recipe's groups take it (Recipe::pf_group_async):
 // a layer's groups write their pairs one after another into a pinned ring of their own (PfState::ring_*, a layer's pairs at most), so no
 // group rewrites what an earlier group's copies read; the next layer's start syncs (pf_sync) before the ring is written again.
-// STBL_PF_X_SYNC=1: the sync before each group as without it.
-bool pf_x_async(stbl_model *m) {
-    static const int env = [] {
-        const char *e = getenv("STBL_PF_X_SYNC");
-        if (!e || !e[0]) return 0;
-        if (strcmp(e, "0") && strcmp(e, "1")) throw std::runtime_error(std::string("STBL_PF_X_SYNC=") + e + ": 0 (no sync before each group) or 1");
-        return atoi(e);
-    }();
-    return pff_part(kPfpKxr) && !env && m->recipe->pf_group_async(m);
-}
+bool pf_x_async(stbl_model *m) { return pff_part(kPfpKxr) && m->recipe->pf_group_async(m); }
 
 // STBL_PF_TAKE_DONE=1 (0, not set: off): the pool's slots taken from the cache (take_slot's) are those of the cached experts of the layers
 // the pass has run, the coldest first (their decayed use counts; ties: the least recently used first; not one the current kernels read),
@@ -702,7 +684,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 m->recipe->pf_input(m, p, il, j0, sn, n);
                 p.h_late = false;
                 if (m->drafter) m->drafter->pf_layer_input(m, p, il, j0, sn, n);
-                if (ctx) {  // STBL_PF_PARTS l (or C with STBL_PF_CONE=2): only what the state and the later rows need
+                if (ctx) {  // STBL_PF_PARTS l (or C): only what the state and the later rows need
                     m->recipe->pf_split_ctx(m, p, il, j0, sn, n);
                     static bool said = false;
                     if (!said && j0 < lrow) fprintf(stderr, "stbl: STBL_PF_PARTS l: the last layer's rows before the sub-chunk holding the pass's last position take only what the state needs (said once)\n");
@@ -1373,7 +1355,7 @@ int prefill(stbl_model *m, const int *tokens, int n, float *logits) {
     if (m->drafter) m->drafter->flush(m);  // the last forward's positions, if any
     pf_settle(m);
     pf_hand_begin(m, *p, n);  // STBL_PF_SCHED_HAND
-    pf_cone_plan(m, *p, n);  // STBL_PF_PARTS C (before the slots are borrowed: it may refuse STBL_PF_CONE; pf_return ends it)
+    pf_cone_plan(m, *p, n);  // STBL_PF_PARTS C (before the slots are borrowed: it may refuse STBL_PF_CED; pf_return ends it)
     const int cap = pf_auto_cap(m, *p, n);
     pf_borrow(m, *p, std::min(cap, n));
     p->read_prev.clear();  // (STBL_PF_TIMING's)
@@ -1422,7 +1404,7 @@ int prefill_vl(stbl_model *m, const int *tokens, int n, const uint16_t *img_embe
     if (m->drafter) m->drafter->flush(m);
     pf_settle(m);
     pf_hand_begin(m, *p, n);  // STBL_PF_SCHED_HAND
-    pf_cone_plan(m, *p, n);  // STBL_PF_PARTS C (before the slots are borrowed: it may refuse STBL_PF_CONE; pf_return ends it)
+    pf_cone_plan(m, *p, n);  // STBL_PF_PARTS C (before the slots are borrowed: it may refuse STBL_PF_CED; pf_return ends it)
     const int cap = pf_auto_cap(m, *p, n);
     pf_borrow(m, *p, std::min(cap, n));
     p->read_prev.clear();  // (STBL_PF_TIMING's)

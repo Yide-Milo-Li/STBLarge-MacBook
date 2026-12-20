@@ -18,8 +18,8 @@
 // ops/pf_hcfold.cu), 9 the attention as an online softmax (o), 10 every model's layer router as a GEMM (b: BF16, FP32 on an F32 router),
 // 11 the routed experts cut to the ones the pass reads anyway (1), 12 the prefill's index picks cut to a top 256 (3).
 // Every mode from 1 also takes the parts that change no output bit of the mode (p from 1, k and c with a, u, w, e, y, h, j, t, l, r, s, P, S, B,
-// R, Q, H: kPfEng, which STBL_PF_ENG=0 leaves out and STBL_PF_ENG=1 takes in mode 0 too); O, W, D, J, T, C, X and Z only by their letters
-// (STBL_PF_PARTS; C also STBL_PF_CONE, Z also STBL_PF_CED, in every mode).
+// R, Q, H, W, D, J, T, C, X, K, G, U, A: kPfEng, which STBL_PF_ENG=0 leaves out and STBL_PF_ENG=1 takes in mode 0 too; each acts where what it
+// sits on is on); O and Z only by their letters (STBL_PF_PARTS; Z also STBL_PF_CED, in every mode).
 // STBL_PF_PARTS=<letters> (with STBL_PF_FAST 3 or more): exactly these parts on top of mode 3's dense linears, whatever the mode;
 // STBL_PF_PLAIN=<letters>: the mode's (or STBL_PF_PARTS's) parts less these (to take one apart).
 // The parts 1 and 3 change which terms the output has, not only their precision or order: 1 the routed experts of every MoE model
@@ -62,34 +62,36 @@ enum : uint64_t {
                                        // (pf_hbin.cu; the attention side's fold keeps a BF16 copy that the FFN side's reads)
     kPfpEncQ = (uint64_t)1 << 26,      // Q: with n, wq_b's, wo_b's and the shared expert's w2's inputs quantized straight into their codes (stbl_pf_rq_codes)
     kPfpHostTop = (uint64_t)1 << 27,   // H: each sub-chunk's routing top k on a host thread while the GPU runs on (core/prefill_pass.cu; the same lists)
-    kPfpMx8w = (uint64_t)1 << 28,      // W: with n, the FP8 linears through kernels_pfmx8w.cu where it takes the shape (every bit of n's; by its letter only)
+    kPfpMx8w = (uint64_t)1 << 28,      // W: with n, the FP8 linears through kernels_pfmx8w.cu where it takes the shape (every bit of n's)
     kPfpOea = (uint64_t)1 << 29,       // 1: each position's top k0 routed experts, and of its later ones those some position's top k0 holds (pff_k0; changes the output)
     kPfpTop = (uint64_t)1 << 30,       // 3: the index picks of the prefill's attention cut to the top 256 (pff_ktop; DeepSeek-V4.1; changes the output)
     kPfpW16 = (uint64_t)1 << 31,       // D: with W, wq_b's, wo_a's and the shared expert's w1 and w3 outputs in BF16, read by BF16 readers (kernels_pfw16.cu;
-                                       // every bit of W's; by its letter only)
+                                       // every bit of W's)
     kPfpX16 = (uint64_t)1 << 32,       // J: from mode 3, one BF16 conversion of an input for the BF16 linears a recipe runs on it one after another
-                                       // (pff_x16_keep; the same BF16 values; by its letter only)
-    kPfpMx8d = (uint64_t)1 << 33,      // T: with W, W's GEMMs through kernels_pfmx8d.cu where it takes the shape (every bit of W's; by its letter only)
+                                       // (pff_x16_keep; the same BF16 values)
+    kPfpMx8d = (uint64_t)1 << 33,      // T: with W, W's GEMMs through kernels_pfmx8d.cu where it takes the shape (every bit of W's)
     kPfpCone = (uint64_t)1 << 34,      // C: each layer only the rows a later layer, the state or the heads read (Recipe::pf_cone; core/prefill_pass.cu
-                                       // pf_cone_plan; every bit of the needed rows, whole sub-chunks as without it; by its letter only, or STBL_PF_CONE)
+                                       // pf_cone_plan; every bit of the needed rows, whole sub-chunks as without it; a sub-chunk run only for its window rows
+                                       // through Recipe::pf_split_ctx where the recipe has one)
     kPfpKxr = (uint64_t)1 << 35,       // X: with x, the routed experts on a persistent tensor-copy kernel (DeepSeek-V4.1 kernels_pfkxr.cu, every bit of x's),
-                                       // the shared expert on their input codes, no host sync before each group (pff_x_*; by its letter only)
+                                       // the shared expert on their input codes, no host sync before each group (pff_x_*)
     kPfpCed = (uint64_t)1 << 36,       // Z: the layers the recipe truncates (Recipe::pf_trunc) only on a request's last rows, their windows from the first
                                        // of them (core/prefill_pass.cu pf_ced_mode; changes the output; by its letter only, or STBL_PF_CED)
     kPfpAttn2 = (uint64_t)1 << 37,     // K: with D, D's attention through kernels_pfattn2.cu: q and the picks fetched in one batch, PV's B by ldmatrix .trans, the
-                                       // next stages issued early, and with h the output in BF16 for h's codes (every bit of D's and h's; by its letter only)
+                                       // next stages issued early, and with h the output in BF16 for h's codes (every bit of D's and h's)
     kPfpFold2 = (uint64_t)1 << 38,     // G: with f, the folds through pf_fold2.cu: the weights in registers, the inputs staged, the sums reduced together, fin
-                                       // and the mixes in one kernel (every bit of f's, B's and R's; by its letter only)
+                                       // and the mixes in one kernel (every bit of f's, B's and R's)
     kPfpSumBack = (uint64_t)1 << 39,   // U: with u, the routed experts' sum with the shared FFN in pf_back's pass over hb (pf_fold2.cu stbl_pf_sum_back;
-                                       // every bit of u's; by its letter only)
+                                       // every bit of u's)
     kPfpAttn3 = (uint64_t)1 << 40,     // A: with K and h, K's attention with the BF16 output through kernels_pfattn3.cu: QK by ldmatrix over 512 dims
-                                       // unrolled, the two halves of the heads' softmax behind named barriers (every bit of K's; by its letter only)
+                                       // unrolled, the two halves of the heads' softmax behind named barriers (every bit of K's)
 };
 constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPSOBRQHW13DJTCXZKGUA";
 // The parts that change no output bit of what they sit on (pff_eng): in every mode from 1 unless STBL_PF_ENG=0; STBL_PF_ENG=1 takes them
 // in mode 0 too.
 constexpr uint64_t kPfEng = kPfpFuse | kPfpWin2 | kPfpEngram | kPfpEmbRows | kPfpOutCodes | kPfpEnc1 | kPfpFoldHb | kPfpLast | kPfpXr | kPfpXs | kPfpHbPiece |
-                           kPfpOnStaged | kPfpStream16 | kPfpIn16 | kPfpEncQ | kPfpHostTop;
+                           kPfpOnStaged | kPfpStream16 | kPfpIn16 | kPfpEncQ | kPfpHostTop | kPfpMx8w | kPfpW16 | kPfpX16 | kPfpMx8d | kPfpCone | kPfpKxr |
+                           kPfpAttn2 | kPfpFold2 | kPfpSumBack | kPfpAttn3;
 constexpr int kPfModeMax = 12;
 constexpr int kPfSub7 = 2048;  // the sub-chunk of mode 7 and up when STBL_PF_SUB is not set (core/engine_load.cu)
 
