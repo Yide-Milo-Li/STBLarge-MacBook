@@ -1,8 +1,9 @@
 """Condense the reports of compare_reference.py and stage_reference.py into one archive file.
 
 The full reports list every changed route and run to megabytes. The archive keeps what the
-Phase 4.1.1 report cites: per layer and per stage, the decisions, the predictions, the limits
-the tools judged with, and the SHA-256 of every input so the full files can be matched later.
+Phase 4.1.1 report cites: per layer and per stage, the decisions, the predictions, where each
+run departs from the capture and the traces of changed predictions, the limits the tools judged
+with, and the SHA-256 of every input so the full files can be matched later.
 
   summarize_reference.py --out FILE --revision SHA --compare serial.json
                          --stages serial_stage.json boundary_stage.json --inputs serial.npz boundary.npz
@@ -36,10 +37,13 @@ def compare_run(report):
         "other_changes": [{k: rounded(v) if isinstance(v, float) else v for k, v in c.items()} for c in report["changes"] if c["kind"] != "route"],
         "unexplained": report["unexplained"],
         "predictions": [[p["position"], p["reference"], p["host"], rounded(p["margin"]), rounded(p["exact"])] for p in report["predictions"]],
+        "departure": report.get("departure"),
     }
 
 
 def stage_run(report):
+    if report is None:
+        return None
     return {
         "positions": report.get("positions"), "prefix": report.get("prefix"),
         "layer_positions": report["layer_positions"], "identical": report["identical"],
@@ -47,7 +51,9 @@ def stage_run(report):
         "first_differences": [{k: rounded(v, 2) if isinstance(v, float) else v for k, v in item.items()} for item in report["first_differences"]],
         "kinds": report["kinds"], "rows": report["rows"], "selections": report["selections"],
         "predictions": [[p["position"], p["transformers"], p["host"], rounded(p["exact"])] for p in report["predictions"]],
+        "token_groups": report.get("token_groups"),
         "failed": report["failed"],
+        "prompt": stage_run(report.get("prompt")),
     }
 
 
@@ -62,7 +68,7 @@ def main():
     args = parser.parse_args()
     compare = json.loads(args.compare.read_text())
     archive = {
-        "format": "stbl-p411-reference-1", "revision": args.revision, "environment": args.environment,
+        "format": "stbl-p411-reference-2", "revision": args.revision, "environment": args.environment,
         "files": {path.name: digest(path) for path in [args.compare, *args.stages, *args.inputs]},
         "compare": {
             "file": args.compare.name, "mode": compare["mode"], "positions": compare["positions"],
@@ -71,6 +77,7 @@ def main():
                                                "min_clean_share", "selection_gap_share")},
             "failed": compare["failed"],
             "runs": {name: compare_run(run) for name, run in compare["runs"].items()},
+            "traces": compare.get("traces"),
         },
         "stages": {path.name: stage_run(json.loads(path.read_text())) for path in args.stages},
     }
