@@ -144,7 +144,7 @@ struct DecodeTokenReport {
     double select_us = 0.0;     // select_routes and the QSA block lists
     double lookup_us = 0.0;     // release, acquire and the prefetch hint
     double encode_us = 0.0;     // the loader's check of the leased slots and the encoding
-    double head_us = 0.0;       // the scan of the logits
+    double head_us = 0.0;       // host logit scan or finite-range checks
 
     uint32_t hits = 0;
     uint32_t prefetch_hits = 0;
@@ -193,7 +193,21 @@ public:
     // anything is touched, and the sequence can go on.
     bool step(int64_t token, int32_t &next, DecodeTokenReport &report, std::string &error);
 
-    // The logits of the last step: shape().vocab BF16 words, valid until the next step.
+    // One stbl_prefill call owns a prefix. It never consumes intermediate
+    // predictions. Keep the weight bound local to that call and that decoder.
+    class PromptPrefix {
+    public:
+        explicit PromptPrefix(Qwen4Decoder &decoder) : decoder_(decoder) {}
+        bool step(int64_t token, DecodeTokenReport &report, std::string &error);
+
+    private:
+        friend class Qwen4Decoder;
+        Qwen4Decoder &decoder_;
+        bool checked_ = false;
+        bool bounded_ = false;
+    };
+
+    // The logits of the last regular step, invalidated by any step including a prefix row.
     const uint16_t *logits() const { return static_cast<const uint16_t *>(logits_.contents()); }
 
     void set_commit_hook(CommitHook hook) { hook_ = std::move(hook); }
@@ -267,7 +281,9 @@ private:
                           stbl::metal::compute::ComputeError &err, bool parallel = false);
     bool encode_exit(uint32_t layer, bool project_next, stbl::metal::compute::CommandBatch &batch,
                      stbl::metal::compute::ComputeError &err) const;
-    bool encode_head(stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err) const;
+    bool encode_head(stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err,
+                     bool project = true) const;
+    bool step_impl(int64_t token, int32_t &next, DecodeTokenReport &report, std::string &error, PromptPrefix *prefix);
     QsaView qsa_view(uint32_t layer) const;
 
     // Begins, encodes, commits and waits for one batch. `reads_slots` batches hold the routed

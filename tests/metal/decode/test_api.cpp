@@ -233,6 +233,39 @@ int main(int argc, char **argv) try {
               la[2] >= la[3] && la[3] == la[1], "inconsistent prefetch counters");
     }
 
+    // At the first length eligible to skip unobserved projections, compare
+    // against a call that must produce all rows. Include the next decode
+    // step to catch changes to the state, history or pending routes.
+    {
+        constexpr int n = 64;
+        const size_t row = static_cast<size_t>(vocab);
+        std::vector<int> prompt(n), choices(n, -1);
+        for (int i = 0; i < n; ++i) prompt[i] = ids[i % ctx];
+        std::vector<float> rows(n * row), reference(row), actual(row);
+        int continuation = -1;
+        uint64_t hits = 0, misses = 0;
+        {
+            Opened full(ckpt, n + 1, 512);
+            check(stbl_step_n(full.m, prompt.data(), n, rows.data(), choices.data()) == 0, "long stbl_step_n");
+            check(!memcmp(rows.data(), all.data(), all.size() * sizeof(float)), "stbl_step_n lost early rows");
+            for (int i = 0; i < ctx; ++i) check(choices[i] == nx[i], "stbl_step_n lost early choices");
+            continuation = stbl_step(full.m, choices.back(), reference.data());
+            check(continuation >= 0, "step after long stbl_step_n");
+            stbl_stats(full.m, &hits, &misses);
+        }
+        Opened prefix(ckpt, n + 1, 512);
+        const int last = stbl_prefill(prefix.m, prompt.data(), n, actual.data());
+        check(last >= 0 && last == choices.back() && !memcmp(rows.data() + (n - 1) * row, actual.data(), row * sizeof(float)),
+              "long prefill changed the final prediction or logits");
+        check(stbl_step(prefix.m, last, actual.data()) == continuation && !memcmp(reference.data(), actual.data(), row * sizeof(float)),
+              "long prefill changed the next prediction or logits");
+        uint64_t found = 0, loaded = 0;
+        stbl_stats(prefix.m, &found, &loaded);
+        check(hits == found && misses == loaded && found + loaded == (lookups / ctx) * (n + 1),
+              "long prefill changed expert lookups");
+        std::cout << "PASS 64-token prefill and continuation match all-row decode\n";
+    }
+
     // The dumps: every layer of every position, in order.
     const std::vector<uint8_t> streams = file_bytes(dump_path), routes = file_bytes(routes_path);
     const uint64_t layer_rows = lookups / static_cast<uint64_t>(ctx);  // layers x top_k

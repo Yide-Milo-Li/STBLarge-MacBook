@@ -194,11 +194,18 @@ void forward(stbl_model *m, const int *tokens, int n, int most, float *logits, i
     for (int j = 0; j < n; ++j) {
         if (tokens[j] < 0 || tokens[j] >= m->vocab) throw std::runtime_error("token out of range");
     }
+    Qwen4Decoder::PromptPrefix prefix(*m->decoder);
     for (int j = 0; j < n; ++j) {
         DecodeTokenReport report;
         std::string why;
         int32_t chosen = -1;
-        if (!m->decoder->step(tokens[j], chosen, report, why)) throw std::runtime_error(why);
+        // Only stbl_prefill asks for fewer than n rows. Always compute the
+        // final row and the full outputs of stbl_step and stbl_step_n.
+        if (n >= 64 && j < n - rows) {
+            if (!prefix.step(tokens[j], report, why)) throw std::runtime_error(why);
+        } else if (!m->decoder->step(tokens[j], chosen, report, why)) {
+            throw std::runtime_error(why);
+        }
         m->hits += report.hits + report.prefetch_hits;
         m->misses += report.demand_misses;
         m->seconds[kNgram] += report.row_wait_us * 1e-6;

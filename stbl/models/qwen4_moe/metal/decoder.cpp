@@ -444,7 +444,7 @@ const uint16_t *Qwen4Decoder::lookahead(uint32_t layer) const {
     return reinterpret_cast<const uint16_t *>(static_cast<const uint8_t *>(work_.contents()) + layout_.layers[layer].ahead);
 }
 
-bool Qwen4Decoder::encode_head(CommandBatch &batch, ComputeError &err) const {
+bool Qwen4Decoder::encode_head(CommandBatch &batch, ComputeError &err, bool project) const {
     const ModelShape &s = weights_.shape;
     const LayerArea &last = layout_.layers[layers_ - 1];
     const SiteArea &f = layout_.final_site;
@@ -456,7 +456,7 @@ bool Qwen4Decoder::encode_head(CommandBatch &batch, ComputeError &err) const {
     m.weights = mixer_.mix;
     m.n = at(f.n), m.scratch = at(f.mix), m.x = at(f.x);
     if (!encode_hc_mix(disp_, batch, s, m, err)) return false;
-    return encode_projection(disp_, batch, s.vocab, s.hidden, head_, at(f.x), {&logits_, 0}, err);
+    return !project || encode_projection(disp_, batch, s.vocab, s.hidden, head_, at(f.x), {&logits_, 0}, err);
 }
 
 bool Qwen4Decoder::fail(uint32_t layer, const char *stage, const std::string &why, std::string &error, bool uncertain) {
@@ -509,6 +509,26 @@ bool Qwen4Decoder::submit(uint32_t layer, bool reads_slots, const Encode &encode
 }
 
 bool Qwen4Decoder::step(int64_t token, int32_t &next, DecodeTokenReport &report, std::string &error) {
+    return step_impl(token, next, report, error, nullptr);
+}
+
+bool Qwen4Decoder::PromptPrefix::step(int64_t token, DecodeTokenReport &report, std::string &error) {
+    int32_t unused = -1;
+    return decoder_.step_impl(token, unused, report, error, this);
+}
+
+// A conservative bound for the original 2048-term dot product. Both
+// operands below 2^32 imply a sum of magnitudes below 2^75. Even allowing
+// a factor of two for all FP32 rounding leaves ample BF16 exponent range.
+// An outlier, infinity or NaN must take the usual projection and logit scan.
+static bool bounded_bf16(const DeviceSpan &span, size_t words) {
+    auto *p = reinterpret_cast<const uint16_t *>(static_cast<const uint8_t *>(span.buffer->contents()) + span.offset_bytes);
+    uint16_t maximum = 0;
+    for (size_t i = 0; i < words; ++i) maximum = std::max(maximum, static_cast<uint16_t>(p[i] & 0x7fffu));
+    return maximum < 0x4f80u;  // 2^32
+}
+
+bool Qwen4Decoder::step_impl(int64_t token, int32_t &next, DecodeTokenReport &report, std::string &error, PromptPrefix *prefix) {
     report = DecodeTokenReport{};
     report.position = position_;
     next = -1;
@@ -632,13 +652,44 @@ bool Qwen4Decoder::step(int64_t token, int32_t &next, DecodeTokenReport &report,
         report.encode_us += us_since(start);
     }
 
+    if (prefix && !prefix->checked_) {
+        const auto start = Clock::now();
+        constexpr char measured[] = "eef3a22e7a4c9853c7e58dd68903f1ba3729a41a4c49de5c99744e0eb0503d90";
+        const auto &caps = disp_.device_caps();
+        const auto &settings = disp_.compiler_settings();
+        prefix->bounded_ = s.hidden == 2048 && s.vocab == 248320 && caps.name == "Apple M5 Pro" &&
+                           caps.has_unified_memory && caps.thread_execution_width == 32 &&
+                           settings.language_version == "MTLLanguageVersion3_2" && settings.math_mode == "MTLMathModeSafe" &&
+                           settings.math_floating_point_functions == "MTLMathFloatingPointFunctionsPrecise" &&
+                           !settings.fast_math_enabled && settings.kernel_sha256 == measured &&
+                           bounded_bf16(head_, size_t{s.hidden} * s.vocab);
+        prefix->checked_ = true;
+        report.head_us = us_since(start);
+    }
+    const bool defer = prefix && prefix->bounded_;
     const Encode head = [&](CommandBatch &batch, ComputeError &err) {
-        return encode_routed(layers_ - 1, batch, err) && encode_head(batch, err);
+        return encode_routed(layers_ - 1, batch, err) && encode_head(batch, err, !defer);
     };
     if (!submit(layers_, true, head, report, error)) return false;
     auto start = Clock::now();
     if (!release_routes(why)) return fail(layers_, "release", why, error);
     report.lookup_us += us_since(start);
+
+    if (defer) {
+        const DeviceSpan x = at(layout_.final_site.x);
+        start = Clock::now();
+        const bool safe = bounded_bf16(x, s.hidden);
+        report.head_us += us_since(start);
+        if (safe) {
+            ++position_;
+            report.wall_us = us_since(token_start);
+            return true;
+        }
+        const Encode projection = [&](CommandBatch &batch, ComputeError &err) {
+            return encode_projection(disp_, batch, s.vocab, s.hidden, head_, x, {&logits_, 0}, err);
+        };
+        if (!submit(layers_, false, projection, report, error)) return false;
+    }
 
     // The first largest logit, as the engine's greedy step takes it.
     start = Clock::now();
@@ -655,7 +706,7 @@ bool Qwen4Decoder::step(int64_t token, int32_t &next, DecodeTokenReport &report,
             best = value;
         }
     }
-    report.head_us = us_since(start);
+    report.head_us += us_since(start);
     ++position_;
     report.wall_us = us_since(token_start);
     return true;
