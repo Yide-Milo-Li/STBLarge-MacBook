@@ -19,7 +19,7 @@ ROWS := row_reader.cpp $(MODEL)/token_rows.cpp ../cache/posix_files.cpp ../cache
 DENSE_KERNELS := ../compute/kernels.metal ../compute/kernels_dense.metal $(MODEL)/kernels_qwen4.metal
 
 .PHONY: test-host test-metal test-guards test-sanitize test-stage test-stage-sanitize converters test-reference \
-    test-reference-sanitize test-dense test-rows test-rows-sanitize
+    test-reference-sanitize test-reference-compare test-dense test-rows test-rows-sanitize
 $(BUILD):
 	mkdir -p "$@"
 
@@ -65,6 +65,11 @@ test-reference: $(BUILD)/test_dense_ref $(BUILD)/test_host_decode $(BUILD)/host_
 test-reference-sanitize: $(BUILD)/san_dense_ref $(BUILD)/san_host_decode $(BUILD)/host_decode
 	$(BUILD)/san_dense_ref
 	$(BUILD)/san_host_decode $(BUILD)/host_decode
+
+# The host decode against Transformers on a small synthetic model, stream by stream and stage by
+# stage. Needs torch and a Transformers release with qwen4_moe on PYTHONPATH.
+test-reference-compare: $(BUILD)/host_decode
+	python3 $(TEST)/test_reference_compare.py $(BUILD)/host_decode
 
 $(BUILD)/test_metal: $(TEST)/test_metal.cpp $(DECODE) ../compute/dispatcher.mm $(HEADERS) Makefile | $(BUILD)
 	$(CXX) $(FLAGS) -fobjc-arc $< $(DECODE) ../compute/dispatcher.mm -framework Foundation -framework Metal -o "$@"

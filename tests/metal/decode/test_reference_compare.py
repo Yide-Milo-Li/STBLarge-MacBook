@@ -87,7 +87,7 @@ def main():
             np.savez(root / f"{mode}.npz", **result)
             command = [sys.executable, str(Path(__file__).with_name("compare_reference.py")), "--npz", str(root / f"{mode}.npz"),
                        "--tool", str(tool), "--ckpt", str(root), "--work", str(root / mode), "--any-shape",
-                       "--report", str(root / f"{mode}.json")]
+                       "--report", str(root / f"{mode}.json")] + (["--trace"] if mode == "serial" else [])
             subprocess.run(command, check=True)
             report = json.loads((root / f"{mode}.json").read_text())
             forced = report["runs"]["forced"]
@@ -102,10 +102,15 @@ def main():
             if mode == "serial":
                 ids = [int(t) for t in result["prompt_ids"]] + [int(t) for t in result["ids"][:-1]]
         # Stage by stage, one token at a time and with a prompt of twelve tokens in one forward,
-        # which already drops a group.
+        # which already drops a group; there also three positions inside the prompt.
         for prefix in (0, 12):
-            reference = stage_reference.capture(model, cfg, ids, prefix)
-            run = stage_reference.run_host(reference, tool, root, ids, root / f"stages{prefix}", True, prefix)
+            sample = [0, 5, 11] if prefix else []
+            reference = stage_reference.capture(model, cfg, ids, prefix, sample)
+            run = stage_reference.run_host(reference, tool, root, ids, root / f"stages{prefix}", True, prefix, sample=sample)
+            if sample:
+                prompt = stage_reference.compare(reference, run, prefix, len(ids), judge_share=False, at=sample)
+                stage_reference.show("stages inside the prompt", prompt, sample)
+                failed += [f"stages inside the prompt: {reason}" for reason in prompt["failed"]]
             # Sharp attention moves a whole head for one changed key row here: the order of the
             # differences is checked below instead of their share.
             report = stage_reference.compare(reference, run, prefix, len(ids), judge_share=False)
