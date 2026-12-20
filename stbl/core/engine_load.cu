@@ -235,13 +235,16 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->ec.slots = slots;
     m->ec.slot_bytes = expert_bytes;
     // The load read the resident weights through the shards' mappings (about 10 GiB of mapped page cache, which reclaim can only
-    // take by unmapping). Dropped here (STBL_LOAD_DROPCACHE=0: kept): unmapped from the process, then out of the page cache, so the
-    // cache allocation right below finds free memory instead of making the kernel reclaim in a hurry, which swaps out anonymous
-    // pages (0.6 - 0.9 GiB per load, serve3 / serve4). Anything read from the mappings or files later faults in again.
-    if (const char *dc = getenv("STBL_LOAD_DROPCACHE"); !dc || !dc[0] || atoi(dc))
+    // take by unmapping). Unmapped here, so the reclaim the cache allocation below wakes can take that page cache, clean, before
+    // it swaps out anonymous pages; out of the page cache once the cache is allocated (below). Anything read from the mappings or
+    // files later faults in again. STBL_LOAD_DROPCACHE=1: out of the page cache here, before the allocation (the earlier default,
+    // which left the reclaim nothing but anonymous pages to take); 0: kept.
+    const char *ldc = getenv("STBL_LOAD_DROPCACHE");
+    const int load_drop = !ldc || !ldc[0] ? 2 : atoi(ldc);
+    if (load_drop)
         for (size_t i = 0; i < f.fd.size(); i++) {
             if (i < f.map.size()) madvise((void *)f.map[i], f.size[i], MADV_DONTNEED);
-            posix_fadvise(f.fd[i], 0, 0, POSIX_FADV_DONTNEED);
+            if (load_drop != 2) posix_fadvise(f.fd[i], 0, 0, POSIX_FADV_DONTNEED);
         }
     mg_open(m, head_gib);  // STBL_MEMGUARD: dslot_alloc maps the cache in bands
     {  // STBL_SLOT_POOLS (core/slot_pools.cu): the same bytes in pools of slots by expert size, counted in units
@@ -272,6 +275,10 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
                 sz / (double)(1 << 30), nb, cband_bytes(gran) / 1048576.0);
     }
     if (!m->ec.mem) CK(cudaMalloc(&m->ec.mem, (size_t)slots * expert_bytes));
+    if (load_drop == 2) {
+        for (int fd : f.fd) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        fprintf(stderr, "stbl: load: the shards' page cache dropped after the expert cache was allocated (STBL_LOAD_DROPCACHE=1: before)\n");
+    }
     m->ds_use.assign(slots, 0);
     if (m->mg && !m->mg->base) {  // the guard unmaps bands of the host NUMA cache only
         fprintf(stderr, "stbl: STBL_MEMGUARD off: the expert cache is not STBL_DIRECT_SLOT's host NUMA memory\n");
