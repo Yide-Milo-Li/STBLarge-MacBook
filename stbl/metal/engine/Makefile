@@ -10,15 +10,16 @@ DECODE := $(COMMON) ../compute/reference.cpp $(addprefix $(MODEL)/,resident_stag
     $(addprefix ../cache/,expert_cache.cpp slot_table.cpp eviction.cpp posix_files.cpp fault_source.cpp)
 REFERENCE := $(addprefix $(MODEL)/reference/,dense_ref.cpp host_decode.cpp) ../compute/reference.cpp \
     $(MODEL)/route_select.cpp $(MODEL)/model_shape.cpp ../../safetensors.cpp
-HEADERS := $(wildcard $(MODEL)/*.h $(MODEL)/reference/*.h ../compute/*.h ../weights/*.h ../cache/*.h ../../core/*.h ../../*.h \
+HEADERS := $(wildcard *.h $(MODEL)/*.h $(MODEL)/reference/*.h ../compute/*.h ../weights/*.h ../cache/*.h ../../core/*.h ../../*.h \
     ../../models/qwen4_exp/ngram_hash.h ../../models/qwen4_exp/kq_qsa_*.cuh)
 KERNELS := ../compute/kernels.metal $(TEST)/probe.metal
 DENSE := $(COMMON) $(addprefix $(MODEL)/,gated_residual.cpp gdn.cpp qsa.cpp ple.cpp route_select.cpp reference/dense_ref.cpp reference/host_decode.cpp) \
     ../compute/dense.cpp ../compute/reference.cpp
+ROWS := row_reader.cpp $(MODEL)/token_rows.cpp ../cache/posix_files.cpp ../cache/fault_source.cpp $(REFERENCE)
 DENSE_KERNELS := ../compute/kernels.metal ../compute/kernels_dense.metal $(MODEL)/kernels_qwen4.metal
 
 .PHONY: test-host test-metal test-guards test-sanitize test-stage test-stage-sanitize converters test-reference \
-    test-reference-sanitize test-dense
+    test-reference-sanitize test-dense test-rows test-rows-sanitize
 $(BUILD):
 	mkdir -p "$@"
 
@@ -83,3 +84,18 @@ $(BUILD)/test_dense: $(TEST)/test_dense.cpp $(DENSE) ../compute/dispatcher.mm $(
 # the checkpoint on the host decode's vectors.
 test-dense: $(BUILD)/test_dense
 	"$<" $(DENSE_KERNELS) $(if $(CKPT),--ckpt "$(CKPT)" --ids "$(IDS)" $(if $(POSITIONS),--positions $(POSITIONS)))
+
+$(BUILD)/test_rows: $(TEST)/test_rows.cpp $(ROWS) $(HEADERS) Makefile | $(BUILD)
+	$(CXX) $(FLAGS) $< $(ROWS) -o "$@"
+
+$(BUILD)/san_rows: $(TEST)/test_rows.cpp $(ROWS) $(HEADERS) Makefile | $(BUILD)
+	$(CXX) $(FLAGS) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all $< $(ROWS) -o "$@"
+
+# The row reader and a position's token rows. With CKPT and IDS also the checkpoint's rows against
+# its mapped bytes and the host decode.
+ROWARGS = $(if $(CKPT),--ckpt "$(CKPT)" --ids "$(IDS)" $(if $(POSITIONS),--positions $(POSITIONS)) $(if $(ANY_SHAPE),--any-shape))
+test-rows: $(BUILD)/test_rows
+	"$<" $(ROWARGS)
+
+test-rows-sanitize: $(BUILD)/san_rows
+	"$<" $(ROWARGS)

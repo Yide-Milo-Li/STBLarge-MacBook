@@ -1,0 +1,143 @@
+#include "metal/engine/row_reader.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+namespace stbl::metal::engine {
+
+namespace {
+
+struct Ticket {
+    size_t left = 0;  // rows not ended yet
+    bool failed = false;
+    std::string error;  // of the first row that failed
+};
+
+struct Job {
+    uint64_t ticket = 0;
+    RowRead row;
+};
+
+}  // namespace
+
+struct RowReader::Impl {
+    stbl::metal::cache::ByteSource &source;
+    mutable std::mutex mu;
+    std::condition_variable work, done;
+    std::deque<Job> queue;
+    std::map<uint64_t, Ticket> tickets;
+    std::vector<std::thread> threads;
+    uint64_t next_ticket = 1;
+    RowStats stats;
+    bool stop = false;
+
+    explicit Impl(stbl::metal::cache::ByteSource &s) : source(s) {}
+
+    // Reads the blocks that hold the row and copies the row out. False with a message.
+    bool read(const RowRead &row, std::vector<uint8_t> &block, uint64_t &read_bytes, std::string &error) {
+        const uint64_t first = row.offset & ~(kBlock - 1);
+        const uint64_t need = row.offset + row.bytes - first;         // bytes of the span the row needs
+        const uint64_t span = (need + kBlock - 1) & ~(kBlock - 1);     // whole blocks
+        if (block.size() < span + kBlock) block.resize(span + kBlock);
+        // A block-aligned address inside the vector, for a source that reads without a buffer cache.
+        uint8_t *buffer = block.data() + (kBlock - reinterpret_cast<uintptr_t>(block.data()) % kBlock) % kBlock;
+        uint64_t got = 0;
+        while (got < need) {
+            std::string why;
+            const int64_t n = source.read_at(row.file, first + got, buffer + got, span - got, why);
+            if (n < 0) {
+                error = "read of " + source.name(row.file) + " failed for the row at offset " + std::to_string(row.offset) + ": " + why;
+                return false;
+            }
+            if (n == 0) {
+                error = "short read of " + source.name(row.file) + " for the row at offset " + std::to_string(row.offset) + ": the file ends " +
+                        std::to_string(got) + " bytes into the block at " + std::to_string(first);
+                return false;
+            }
+            got += static_cast<uint64_t>(n);
+        }
+        read_bytes = got;
+        memcpy(row.dst, buffer + (row.offset - first), row.bytes);
+        return true;
+    }
+
+    void run() {
+        std::vector<uint8_t> block;
+        for (;;) {
+            Job job;
+            {
+                std::unique_lock<std::mutex> lock(mu);
+                work.wait(lock, [&] { return stop || !queue.empty(); });
+                if (stop) return;
+                job = queue.front();
+                queue.pop_front();
+            }
+            std::string error;
+            uint64_t bytes = 0;
+            const auto start = std::chrono::steady_clock::now();
+            const bool ok = read(job.row, block, bytes, error);
+            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+            std::lock_guard<std::mutex> lock(mu);
+            ++stats.rows, stats.failed += !ok, stats.read_bytes += bytes, stats.read_ns += static_cast<uint64_t>(ns);
+            Ticket &t = tickets[job.ticket];
+            if (!ok && !t.failed) t.failed = true, t.error = error;
+            if (--t.left == 0) done.notify_all();
+        }
+    }
+};
+
+RowReader::RowReader(stbl::metal::cache::ByteSource &source, unsigned threads) : impl_(std::make_unique<Impl>(source)) {
+    for (unsigned i = 0; i < (threads ? threads : 1); ++i) impl_->threads.emplace_back([this] { impl_->run(); });
+}
+
+RowReader::~RowReader() {
+    {
+        std::lock_guard<std::mutex> lock(impl_->mu);
+        impl_->stop = true;
+    }
+    impl_->work.notify_all();
+    for (auto &t : impl_->threads) t.join();
+}
+
+uint64_t RowReader::submit(const RowRead *rows, size_t count) {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    const uint64_t ticket = impl_->next_ticket++;
+    impl_->tickets[ticket].left = count;
+    for (size_t i = 0; i < count; ++i) impl_->queue.push_back({ticket, rows[i]});
+    impl_->work.notify_all();
+    return ticket;
+}
+
+RowWait RowReader::wait(uint64_t ticket, int64_t timeout_ms, std::string &error) {
+    std::unique_lock<std::mutex> lock(impl_->mu);
+    const auto it = impl_->tickets.find(ticket);
+    if (it == impl_->tickets.end()) {
+        error = "unknown row ticket " + std::to_string(ticket);
+        return RowWait::kFailed;
+    }
+    const auto ended = [&] { return it->second.left == 0; };
+    if (timeout_ms < 0) {
+        impl_->done.wait(lock, ended);
+    } else if (!impl_->done.wait_for(lock, std::chrono::milliseconds(timeout_ms), ended)) {
+        return RowWait::kTimedOut;
+    }
+    const bool failed = it->second.failed;
+    if (failed) error = it->second.error;
+    impl_->tickets.erase(it);
+    return failed ? RowWait::kFailed : RowWait::kReady;
+}
+
+RowStats RowReader::stats() const {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    return impl_->stats;
+}
+
+}  // namespace stbl::metal::engine
