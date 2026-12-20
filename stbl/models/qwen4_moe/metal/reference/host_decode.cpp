@@ -149,6 +149,7 @@ void gemv_rounded(const uint16_t *w, size_t rows, size_t k, const uint16_t *x, u
 
 struct HostDecoder::Impl {
     ModelShape s;
+    DecodeForms forms;
     unsigned threads = 1;
     std::vector<LayerWeights> layers;
     GatedResidual mixer;
@@ -280,10 +281,14 @@ struct HostDecoder::Impl {
         idx_select(s, scores.data(), pos, tokens);
         put(layer, "qsa_tokens", tokens);
         std::vector<uint16_t> o(qrow);
-        AttentionTrace trace;
-        qsa_attention(s, q.data(), gate.data(), st.keys.data(), st.values.data(), tokens.data(), tokens.size(), pos, o.data(), &trace);
-        put(layer, "qsa_out_f32", trace.out);
-        put(layer, "qsa_sum", trace.sum);
+        if (forms.eager_attention) {
+            qsa_attention_eager(s, q.data(), gate.data(), st.keys.data(), st.values.data(), tokens.data(), tokens.size(), o.data());
+        } else {
+            AttentionTrace trace;
+            qsa_attention(s, q.data(), gate.data(), st.keys.data(), st.values.data(), tokens.data(), tokens.size(), pos, o.data(), &trace);
+            put(layer, "qsa_out_f32", trace.out);
+            put(layer, "qsa_sum", trace.sum);
+        }
         put(layer, "qsa_o", o);
         return project(w.o, d, qrow, o);
     }
@@ -327,8 +332,25 @@ struct HostDecoder::Impl {
         }
         put(layer, "expert_out", expert_out);
         std::vector<uint16_t> routed(d);
-        stbl::metal::compute::weighted_sum_bf16_ref(expert_out.data(), 0, s.top_k, static_cast<int32_t>(d), routes.weights,
-                                                    routed.data(), nullptr, nullptr, 0);
+        if (forms.eager_experts) {
+            // Transformers' eager loop: one expert after another by ascending id, each weighted
+            // output rounded and added into a BF16 sum.
+            std::vector<uint32_t> order(s.top_k);
+            for (uint32_t r = 0; r < s.top_k; ++r) order[r] = r;
+            std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return routes.expert_ids[a] < routes.expert_ids[b]; });
+            for (size_t c = 0; c < d; ++c) {
+                float sum = 0.0f;
+                for (uint32_t r : order) {
+                    const float weight = bf16_to_f32(f32_to_bf16_rne(routes.weights[r]));
+                    const float term = bf16_to_f32(f32_to_bf16_rne(bf16_to_f32(expert_out[r * d + c]) * weight));
+                    sum = bf16_to_f32(f32_to_bf16_rne(sum + term));
+                }
+                routed[c] = f32_to_bf16_rne(sum);
+            }
+        } else {
+            stbl::metal::compute::weighted_sum_bf16_ref(expert_out.data(), 0, s.top_k, static_cast<int32_t>(d), routes.weights,
+                                                        routed.data(), nullptr, nullptr, 0);
+        }
         put(layer, "routed", routed);
         out.assign(d, 0);
         stbl::metal::compute::moe_combine_ref(gate[0], shared_out.data(), routed.data(), static_cast<int32_t>(d), out.data(),
@@ -364,7 +386,7 @@ struct HostDecoder::Impl {
 HostDecoder::HostDecoder() : impl_(std::make_unique<Impl>()) {}
 HostDecoder::~HostDecoder() = default;
 
-bool HostDecoder::open(const ModelShape &shape, WeightSource &weights, unsigned threads, std::string &err) {
+bool HostDecoder::open(const ModelShape &shape, WeightSource &weights, unsigned threads, std::string &err, const DecodeForms &forms) {
     if (!shape_supported(shape, err)) return false;
     if (shape.experts % 32 != 0 || shape.top_k == 0 || shape.top_k > shape.experts) {
         err = "the router takes experts in multiples of 32";
@@ -373,6 +395,7 @@ bool HostDecoder::open(const ModelShape &shape, WeightSource &weights, unsigned 
     auto impl = std::make_unique<Impl>();
     Impl &m = *impl;
     m.s = shape;
+    m.forms = forms;
     m.threads = threads ? threads : std::max(1u, std::thread::hardware_concurrency());
     const ModelShape &s = shape;
     const size_t d = s.hidden, all = s.streams * d, hd = s.head_dim, id = s.index_dim;

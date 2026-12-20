@@ -46,6 +46,17 @@ public:
 // The tensors of a checkpoint directory, memory mapped. Reads no converted store.
 std::unique_ptr<WeightSource> open_checkpoint(const std::string &dir, std::string &err);
 
+// Which form two operations take. The engine's are those the CUDA engine decodes with, which
+// follow Transformers' defaults on a GPU. The eager ones are what a Transformers CPU capture
+// runs: they round at other points, so a comparison with such a capture uses them.
+struct DecodeForms {
+    // Routed experts: false sums the weighted outputs in FP32 and rounds once
+    // (weighted_sum_bf16_ref). true adds them by ascending expert, rounding every sum to BF16.
+    bool eager_experts = false;
+    // QSA attention: false is qsa_attention, true qsa_attention_eager.
+    bool eager_attention = false;
+};
+
 enum class StageType : uint32_t { kBf16 = 0, kF32 = 1, kI32 = 2 };
 
 // Receives every vector a step computes. `layer` is the main layer, -1 for the embedding and
@@ -83,7 +94,8 @@ public:
 
     // Looks every tensor up once and starts a sequence at position 0. threads 0 uses the
     // machine's count; the result does not depend on it.
-    bool open(const ModelShape &shape, WeightSource &weights, unsigned threads, std::string &err);
+    bool open(const ModelShape &shape, WeightSource &weights, unsigned threads, std::string &err,
+              const DecodeForms &forms = DecodeForms{});
     // A new sequence: position 0, empty caches, zeroed recurrent states and rings.
     void restart();
     int64_t position() const;

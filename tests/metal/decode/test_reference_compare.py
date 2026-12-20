@@ -38,7 +38,7 @@ def main():
         layer_types=["linear_attention", "linear_attention", "full_attention", "linear_attention", "full_attention"],
         num_attention_heads=4, num_key_value_heads=2, head_dim=32, linear_num_key_heads=2, linear_num_value_heads=4,
         linear_key_head_dim=32, linear_value_head_dim=32, indexer_n_heads=2, indexer_head_dim=32, indexer_kv_heads=1,
-        indexer_budget=8, indexer_compress_ratio=4,
+        indexer_budget=8, indexer_compress_ratio=4, output_gate_type="sigmoid",
         rope_parameters={"rope_type": "default", "rope_theta": 10000000, "partial_rotary_factor": 0.5,
                          "mrope_section": [3, 3, 2]}, ple_layer_ids=[2], ple_embed_dim=256,
         ngram_vocab_size_base=32, split_ngram_parts=2, eos_token_id=3, pad_token_id=0,
@@ -63,6 +63,9 @@ def main():
         else:
             state[key] = value
     text = {key: getattr(cfg, key) for key in KEYS}
+    unset = [key for key, value in text.items() if value is None]
+    if unset:
+        raise SystemExit(f"the configuration leaves {unset} unset")
     text["rope_parameters"] = {"rope_theta": cfg.rope_parameters["rope_theta"],
                                "partial_rotary_factor": cfg.rope_parameters["partial_rotary_factor"]}
     prompt = [1, 9, 3, 17, 3, 3, 40, 2, 77, 5, 9, 3, 150, 21, 8, 60, 33, 12, 99, 4]

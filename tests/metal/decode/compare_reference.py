@@ -1,14 +1,19 @@
 """Compare the ordered host decode with a Transformers CPU capture of the same token IDs.
 
-The capture comes from ref/run_ref_qwen4_moe_cpu.py. The host decode (host_decode, built by
-stbl/metal/engine) runs twice over the capture's inputs:
+The capture comes from ref/run_ref_qwen4_moe_cpu.py, which runs Transformers' eager experts
+and eager attention. The host decode (host_decode, built by stbl/metal/engine) runs over the
+capture's inputs:
 
-  free    every layer reads what the layer before it computed, so differences accumulate
-  forced  every layer reads the capture's stream, so each layer is measured on its own
+  free    eager forms; every layer reads what the layer before it computed, so differences
+          accumulate
+  forced  eager forms; every layer reads the capture's stream, so each layer is measured on
+          its own
+  engine  as forced, with the forms the engine decodes with (one rounding of the experts'
+          sum, block-wise attention): how far those two operations move a layer
 
-The two implementations sum in different orders, so words differ by rounding. A decision that
+The implementations sum in different orders, so words differ by rounding. A decision that
 changes (a route, a selected token, a prediction) must be one the measured score differences
-can move: see `explained`. The forced run decides; the free run is reported.
+can move: see `explained`. The forced run decides; the other two are reported.
 """
 import argparse
 import json
@@ -170,8 +175,13 @@ def summarize(name, report):
     for item in report["predictions"]:
         print(f"  prediction at {item['position']}: reference {item['reference']} host {item['host']} "
               f"margin {item['margin']:.4f} exact {item['exact']:.4f} largest difference {item['max_difference']:.4f}")
+    routes = [item for item in report["changes"] if item["kind"] == "route"]
+    ties = sum(1 for item in routes if item["gap"] == 0)
+    print(f"  {len(routes)} route ranks changed, {ties} of them between equal logits, "
+          f"{sum(1 for item in routes if not item['explained'])} unexplained")
     for item in report["changes"]:
-        print("  change", json.dumps(item))
+        if item["kind"] != "route" or not item["explained"]:
+            print("  change", json.dumps(item)[:600])
 
 
 def main():
@@ -180,7 +190,7 @@ def main():
     parser.add_argument("--tool", required=True, type=Path)
     parser.add_argument("--ckpt", required=True, type=Path)
     parser.add_argument("--work", required=True, type=Path, help="an empty or new directory for the runs' files")
-    parser.add_argument("--runs", default="free,forced")
+    parser.add_argument("--runs", default="free,forced,engine")
     parser.add_argument("--any-shape", action="store_true")
     parser.add_argument("--threads", type=int, default=0)
     parser.add_argument("--report", type=Path)
@@ -205,12 +215,16 @@ def main():
                    "--from", str(int(positions[0])), "--threads", str(args.threads)]
         if args.any_shape:
             command.append("--any-shape")
-        if name == "forced":
-            command += ["--force", str(args.work / "force.bin"), "--force-from", str(int(positions[0]))]
-        elif name != "free":
+        if name not in ("free", "forced", "engine"):
             raise ValueError(f"unknown run {name}")
-        log = subprocess.run(command, check=True, capture_output=True, text=True).stdout
-        (args.work / f"{name}.log").write_text(log)
+        if name != "free":
+            command += ["--force", str(args.work / "force.bin"), "--force-from", str(int(positions[0]))]
+        if name != "engine":
+            command.append("--eager")
+        tool = subprocess.run(command, capture_output=True, text=True)
+        if tool.returncode:
+            raise RuntimeError(f"{' '.join(command)} failed: {tool.stderr.strip()}")
+        (args.work / f"{name}.log").write_text(tool.stdout)
         report = compare_run(ref, read_stages(out), qsa_layers)
         summarize(name, report)
         result["runs"][name] = report

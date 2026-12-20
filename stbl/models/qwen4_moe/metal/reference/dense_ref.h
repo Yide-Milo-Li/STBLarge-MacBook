@@ -190,6 +190,15 @@ void qsa_attention(const ModelShape &s, const uint16_t *q, const uint16_t *gate,
                    const uint16_t *values, const int32_t *tokens, size_t count, int64_t pos, uint16_t *o,
                    AttentionTrace *trace = nullptr);
 
+// Transformers' eager attention, as the CUDA engine's kq_qsa_attn computes it: not the form the
+// engine decodes with, but the one a CPU capture runs (attn_implementation "eager"). Per head:
+//   logit = B(B(q . k) * scale), the dot in 32 lanes (lane l the elements l, l + 32, ...)
+//   e = exp(logit - max); the sum with thread t of 256 taking tokens t, t + 256, ... in the
+//   list's order, then block_sum; P = B(e / sum)
+//   o = B(B(sum over the tokens in order of P * v) * B(sigmoid(gate)))
+void qsa_attention_eager(const ModelShape &s, const uint16_t *q, const uint16_t *gate, const uint16_t *keys,
+                         const uint16_t *values, const int32_t *tokens, size_t count, uint16_t *o);
+
 // sum + the block's 128 probabilities: per group of 32 columns, four partial sums (partial j
 // takes columns 2 j, 2 j + 1, 2 j + 8, 2 j + 9, 2 j + 16, ... in order from 0), combined as
 // (t0 + t1) + (t2 + t3); then (((sum + W0) + W1) + W2) + W3 over the four groups.

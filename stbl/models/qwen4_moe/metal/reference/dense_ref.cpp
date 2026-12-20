@@ -439,6 +439,46 @@ void qsa_attention(const ModelShape &s, const uint16_t *q, const uint16_t *gate,
     }
 }
 
+void qsa_attention_eager(const ModelShape &s, const uint16_t *q, const uint16_t *gate, const uint16_t *keys, const uint16_t *values,
+                         const int32_t *tokens, size_t count, uint16_t *o) {
+    const uint32_t hd = s.head_dim, per_kv = s.heads / s.kv_heads;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    std::vector<float> logits(count), acc(hd);
+    for (uint32_t h = 0; h < s.heads; ++h) {
+        const uint32_t kv = h / per_kv;
+        const uint16_t *qh = q + h * hd;
+        float top = -std::numeric_limits<float>::infinity();
+        for (size_t i = 0; i < count; ++i) {
+            const uint16_t *key = keys + (static_cast<size_t>(tokens[i]) * s.kv_heads + kv) * hd;
+            float lanes[32];
+            for (uint32_t l = 0; l < 32; ++l) {
+                float sum = 0.0f;
+                for (uint32_t d = l; d < hd; d += 32) sum = sum + val(qh[d]) * val(key[d]);
+                lanes[l] = sum;
+            }
+            logits[i] = rnd(rnd(tree_sum32(lanes)) * scale);
+            top = std::fmax(top, logits[i]);
+        }
+        float threads[256];
+        for (uint32_t t = 0; t < 256; ++t) {
+            float sum = 0.0f;
+            for (size_t i = t; i < count; i += 256) {
+                logits[i] = exp_ref(logits[i] - top);
+                sum = sum + logits[i];
+            }
+            threads[t] = sum;
+        }
+        const float total = block_sum(threads, 256);
+        std::fill(acc.begin(), acc.end(), 0.0f);
+        for (size_t i = 0; i < count; ++i) {
+            const uint16_t *value = values + (static_cast<size_t>(tokens[i]) * s.kv_heads + kv) * hd;
+            const float prob = rnd(logits[i] / total);
+            for (uint32_t d = 0; d < hd; ++d) acc[d] = acc[d] + prob * val(value[d]);
+        }
+        for (uint32_t d = 0; d < hd; ++d) o[h * hd + d] = word(rnd(acc[d]) * rnd(sigmoid_ref(val(gate[h * hd + d]))));
+    }
+}
+
 // ---- N-gram (PLE) update
 
 void ple_update(const ModelShape &s, uint16_t *x, const uint16_t *key, const uint16_t *val_in, const uint16_t *norm_key,

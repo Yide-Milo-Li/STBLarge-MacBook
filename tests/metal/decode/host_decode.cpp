@@ -2,12 +2,14 @@
 // for compare_reference.py. The tokens come from a file, one a position from position 0.
 //
 //   host_decode --ckpt DIR --ids FILE --out FILE [--stages a,b,...] [--from POS] [--threads N]
-//               [--force FILE --force-from POS] [--any-shape]
+//               [--force FILE --force-from POS] [--any-shape] [--eager]
 //
 // --force replaces every layer's input by another implementation's stream at the positions the
 // file covers: BF16 words [position][layer][streams * hidden], the stream after each layer, for
 // positions --force-from onwards. Layer 0 keeps the embedding.
 // --any-shape takes the sizes from config.json without requiring those of Qwen4-35B-A3B.
+// --eager computes the routed experts' sum and the attention as Transformers' eager
+// implementations do (DecodeForms), for a capture made with them.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -59,6 +61,7 @@ int main(int argc, char **argv) {
     int64_t from = 0, force_from = 0;
     unsigned threads = 0;
     bool any_shape = false;
+    DecodeForms forms;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         const auto value = [&]() -> std::string {
@@ -74,6 +77,7 @@ int main(int argc, char **argv) {
         else if (arg == "--force") force_path = value();
         else if (arg == "--force-from") force_from = atoll(value().c_str());
         else if (arg == "--any-shape") any_shape = true;
+        else if (arg == "--eager") forms.eager_experts = forms.eager_attention = true;
         else fail("unknown argument " + arg);
     }
     if (ckpt.empty() || ids_path.empty() || out_path.empty()) fail("--ckpt, --ids and --out are required");
@@ -120,7 +124,7 @@ int main(int argc, char **argv) {
     auto weights = open_checkpoint(ckpt, err);
     if (!weights) fail(err);
     HostDecoder decoder;
-    if (!decoder.open(shape, *weights, threads, err)) fail(err);
+    if (!decoder.open(shape, *weights, threads, err, forms)) fail(err);
     StageFile file;
     if (!file.open(out_path, stages, err)) fail(err);
     StepResult result;
@@ -131,6 +135,7 @@ int main(int argc, char **argv) {
         fflush(stdout);
     }
     if (!file.close()) fail("cannot write " + out_path);
-    printf("PASS %zu positions, %zu layers%s\n", ids.size(), shape.qsa.size(), force_path.empty() ? "" : ", layer inputs forced");
+    printf("PASS %zu positions, %zu layers%s%s\n", ids.size(), shape.qsa.size(), force_path.empty() ? "" : ", layer inputs forced",
+           forms.eager_experts ? ", eager forms" : "");
     return 0;
 }

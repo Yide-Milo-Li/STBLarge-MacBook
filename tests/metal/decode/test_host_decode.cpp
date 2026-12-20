@@ -681,6 +681,52 @@ int main(int argc, char **argv) {
     }
 
     test_checkpoint(m, recorder, seq, all_logits, argc > 1 ? argv[1] : nullptr);
+
+    // Transformers' eager forms: the experts' sum and the attention computed again from the
+    // stages they read. Everything else is the decode checked above.
+    {
+        HostDecoder eager;
+        DecodeForms forms;
+        forms.eager_experts = forms.eager_attention = true;
+        CHECK(eager.open(m.s, m.weights, 2, err, forms));
+        Recorder r;
+        std::map<int, Words> keys, values;
+        const size_t d = m.s.hidden, hd = m.s.head_dim, qrow = size_t(m.s.heads) * hd;
+        bool differs = false;
+        for (int64_t pos = 0; pos < 14; ++pos) {
+            CHECK(eager.step(seq.tokens[pos], result, &r, err));
+            differs = differs || result.logits != all_logits[pos];
+            for (int il = 0; il < int(m.s.qsa.size()); ++il) {
+                const Words out = r.w(pos, il, "expert_out");
+                const auto ids = r.i(pos, il, "routes");
+                const auto weights = r.f(pos, il, "route_weights");
+                Words routed(d);
+                for (size_t c = 0; c < d; ++c) {
+                    float sum = 0.0f;
+                    for (uint32_t e = 0; e < m.s.experts; ++e) {  // by ascending expert
+                        for (uint32_t t = 0; t < m.s.top_k; ++t) {
+                            if (ids[t] != int32_t(e)) continue;
+                            const float term = bf16_to_f32(f32_to_bf16_rne(bf16_to_f32(out[t * d + c]) * bf16_to_f32(f32_to_bf16_rne(weights[t]))));
+                            sum = bf16_to_f32(f32_to_bf16_rne(sum + term));
+                        }
+                    }
+                    routed[c] = f32_to_bf16_rne(sum);
+                }
+                expect(r.w(pos, il, "routed"), routed, pos, il, "eager routed");
+                if (!m.s.qsa[il]) continue;
+                const Words k = r.w(pos, il, "qsa_k"), v = r.w(pos, il, "qsa_v"), qraw = r.w(pos, il, "qsa_qraw");
+                keys[il].insert(keys[il].end(), k.begin(), k.end());
+                values[il].insert(values[il].end(), v.begin(), v.end());
+                Words gate(qrow), o(qrow);
+                for (uint32_t h = 0; h < m.s.heads; ++h) memcpy(gate.data() + h * hd, qraw.data() + h * 2 * hd + hd, hd * 2);
+                const auto tokens = r.i(pos, il, "qsa_tokens");
+                qsa_attention_eager(m.s, r.w(pos, il, "qsa_q").data(), gate.data(), keys[il].data(), values[il].data(), tokens.data(), tokens.size(), o.data());
+                expect(r.w(pos, il, "qsa_o"), o, pos, il, "eager qsa_o");
+                CHECK(!r.has(pos, il, "qsa_sum"));
+            }
+        }
+        CHECK(differs);
+    }
     if (const char *keep = getenv("STBL_HOST_DECODE_KEEP")) {
         // For the comparison script's own test: the model and its tokens in an existing directory.
         write_checkpoint(m, keep);
