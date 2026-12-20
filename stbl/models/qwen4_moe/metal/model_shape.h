@@ -28,6 +28,11 @@ struct DecodeTensor {
     std::vector<uint32_t> shape;  // safetensors order, outermost first
 };
 
+// The shape a config.json describes, with the checks the decode code needs at any size. Tests
+// and the host reference use it for small models. ngram_rows keeps its default: a caller with
+// another table takes it from the shards.
+bool config_shape(const CkptMeta &meta, ModelShape &out, stbl::metal::compute::ComputeError &err);
+// config_shape, then the sizes of Qwen4-35B-A3B, the only ones the Metal engine serves.
 bool model_shape(const CkptMeta &meta, ModelShape &out, stbl::metal::compute::ComputeError &err);
 std::vector<DecodeTensor> decode_tensors(const ModelShape &shape);
 bool check_tensor(const DecodeTensor &expected, const stbl::metal::weights::SourceTensorInfo &actual,

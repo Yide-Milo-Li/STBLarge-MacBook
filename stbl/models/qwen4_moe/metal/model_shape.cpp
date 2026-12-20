@@ -8,7 +8,7 @@ namespace stbl::models::qwen4_moe::metal {
 using stbl::metal::compute::ComputeError;
 using stbl::metal::weights::SourceTensorInfo;
 
-bool model_shape(const CkptMeta &g, ModelShape &out, ComputeError &err) {
+bool config_shape(const CkptMeta &g, ModelShape &out, ComputeError &err) {
     out = {};
     err = {};
     ModelShape s;
@@ -40,19 +40,14 @@ bool model_shape(const CkptMeta &g, ModelShape &out, ComputeError &err) {
             !std::isfinite(s.rope_theta) || s.rope_theta <= 0)
             throw std::runtime_error("invalid rotary parameters or normalization epsilon");
         s.rotary_dim = std::round(s.head_dim * factor);
-        // load.cu also serves a 4-bit model. This path uses the production BF16 store and GD shapes.
+        // What the decode code is written for at any size.
         const auto layers = g.u32("num_hidden_layers");
-        if (layers != 40 || s.hidden != 2048 || s.vocab != 248320 || s.eos >= s.vocab ||
-            s.experts != 256 || s.top_k != 8 || s.inter != 512 || s.shared_inter != 512 ||
-            s.streams != 4 || s.lowrank != 256 || s.key_heads != 16 || s.value_heads != 32 ||
-            s.linear_dim != 128 || g.u32("linear_value_head_dim") != s.linear_dim ||
-            g.u32("linear_conv_kernel_dim") != 4 || s.heads != 16 || s.kv_heads != 2 ||
-            s.head_dim != 256 || s.rotary_dim != 64 || s.index_heads != 4 || s.index_dim != 128 ||
-            s.index_budget != 2048 || s.index_ratio != 4 || g.u32("indexer_kv_heads") != 1 ||
+        if (!layers || s.eos >= s.vocab || g.u32("linear_value_head_dim") != s.linear_dim ||
+            g.u32("linear_conv_kernel_dim") != 4 || g.u32("indexer_kv_heads") != 1 ||
             g.strs("output_gate_type") != std::vector<std::string>{"sigmoid"} ||
             g.u32("ple_conv_kernel_size") != 4 || g.u32("ngram_size") != 3 ||
-            g.u32("heads_per_ngram") != 8 || g.u32("ple_embed_dim") != s.hidden || s.ngram_parts != 128)
-            throw std::runtime_error("unsupported Qwen4 BF16 decode shape");
+            g.u32("heads_per_ngram") != 8 || g.u32("ple_embed_dim") != s.hidden)
+            throw std::runtime_error("unsupported Qwen4 decode structure");
         const auto ple = g.uints("ple_layer_ids");
         if (ple.size() != 1 || ple.front() < 2 || ple.front() > layers)
             throw std::runtime_error("expected one PLE layer after the first");
@@ -68,6 +63,24 @@ bool model_shape(const CkptMeta &g, ModelShape &out, ComputeError &err) {
     } catch (const std::exception &e) {
         err.field = "config";
         err.message = e.what();
+        return false;
+    }
+    out = std::move(s);
+    return true;
+}
+
+bool model_shape(const CkptMeta &g, ModelShape &out, ComputeError &err) {
+    ModelShape s;
+    out = {};
+    if (!config_shape(g, s, err)) return false;
+    // load.cu also serves a 4-bit model. This path uses the production BF16 store and GD shapes.
+    if (s.qsa.size() != 40 || s.hidden != 2048 || s.vocab != 248320 || s.experts != 256 || s.top_k != 8 ||
+        s.inter != 512 || s.shared_inter != 512 || s.streams != 4 || s.lowrank != 256 || s.key_heads != 16 ||
+        s.value_heads != 32 || s.linear_dim != 128 || s.heads != 16 || s.kv_heads != 2 || s.head_dim != 256 ||
+        s.rotary_dim != 64 || s.index_heads != 4 || s.index_dim != 128 || s.index_budget != 2048 ||
+        s.index_ratio != 4 || s.ngram_parts != 128) {
+        err.field = "config";
+        err.message = "unsupported Qwen4 BF16 decode shape";
         return false;
     }
     out = std::move(s);
