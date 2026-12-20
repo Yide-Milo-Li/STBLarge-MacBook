@@ -432,7 +432,20 @@ void rows_cases(Dispatcher &d) {
         check(words(yb, 4, rows) == want16, "gemv_bf16_rows words at rows " + std::to_string(rows));
         check(!memcmp(static_cast<uint8_t *>(fb.contents()) + 8, want32.data(), rows * 4), "gemv_bf16_rows sums");
         const auto *guard = static_cast<const uint8_t *>(yb.contents());
-        check(guard[3] == 0xee && guard[4 + rows * 2] == 0xee, "gemv_bf16_rows wrote outside its rows");
+        check(guard[3] == 0xee && guard[4 + rows * 2] == 0xee, "gemv_bf16_rows_f32 wrote outside its rows");
+        // The kernel without the FP32 output.
+        DeviceBuffer pb;
+        CommandBatch plain;
+        REQUIRE(d.alloc_shared(rows * 2 + 16, pb, err));
+        memset(pb.contents(), 0xee, pb.bytes());
+        v.output_bf16 = {&pb, 4};
+        v.output_f32 = {};
+        REQUIRE(d.begin_batch(plain, err));
+        REQUIRE(encode_gemv_rows(d, plain, v, err));
+        REQUIRE(d.commit(plain, err));
+        REQUIRE(d.wait(plain, timing, err));
+        guard = static_cast<const uint8_t *>(pb.contents());
+        check(words(pb, 4, rows) == want16 && guard[3] == 0xee && guard[4 + rows * 2] == 0xee, "gemv_bf16_rows words or bounds");
     }
     GemvRowsView v;
     DeviceBuffer b;
@@ -547,18 +560,55 @@ public:
     Words history() const { return words(state_, keep_.history, 3 * ch_); }
     Floats state() const { return floats(state_, keep_.recurrent, v_ * s_.linear_dim); }
 
-    GdnResult step(const uint16_t *x, uint64_t pos) {
-        ComputeError err;
-        CommandBatch batch;
-        GemvTiming timing;
-        memcpy(x_.contents(), x, size_t{s_.hidden} * 2);
+    GdnView view(uint64_t pos) const {
         GdnView v;
         v.weights.qkv = {&w_qkv_, 0}, v.weights.z = {&w_z_, 0}, v.weights.a = {&w_a_, 0}, v.weights.b = {&w_b_, 0};
         v.weights.out = {&w_out_, 0}, v.weights.conv = {&w_conv_, 0}, v.weights.a_log = {&w_small_, 0};
         v.weights.dt_bias = {&w_small_, small_}, v.weights.norm = {&w_small_, 2 * small_};
         v.x = {&x_, 0}, v.state = {&state_, 0}, v.scratch = {&scratch_, 0}, v.out = {&out_, 0}, v.position = pos;
+        return v;
+    }
+
+    // GPU time of a step with the device warm: batches back to back, the whole step and its
+    // five projections alone, alternating. The layer's state moves on; call it after the checks.
+    void time(uint64_t pos, const std::string &label) {
+        ComputeError err;
+        constexpr int warm = 96, runs = 200;
+        std::vector<double> whole, projections;
+        const DeviceSpan x{&x_, 0};
+        const auto at = [&](uint64_t offset) { return DeviceSpan{&scratch_, offset}; };
+        for (int i = -warm; i < runs; ++i) {
+            for (int part = 0; part < 2; ++part) {
+                CommandBatch batch;
+                GemvTiming timing;
+                REQUIRE(d_.begin_batch(batch, err));
+                if (part == 0) {
+                    REQUIRE(encode_gdn(d_, batch, s_, view(pos++), err));
+                } else {
+                    REQUIRE(encode_projection(d_, batch, static_cast<uint32_t>(ch_), s_.hidden, {&w_qkv_, 0}, x, at(lay_.qkv), err));
+                    REQUIRE(encode_projection(d_, batch, static_cast<uint32_t>(v_), s_.hidden, {&w_z_, 0}, x, at(lay_.z), err));
+                    REQUIRE(encode_projection(d_, batch, s_.value_heads, s_.hidden, {&w_a_, 0}, x, at(lay_.a), err));
+                    REQUIRE(encode_projection(d_, batch, s_.value_heads, s_.hidden, {&w_b_, 0}, x, at(lay_.b), err));
+                    REQUIRE(encode_projection(d_, batch, s_.hidden, static_cast<uint32_t>(v_), {&w_out_, 0}, at(lay_.gated), {&out_, 0}, err));
+                }
+                REQUIRE(d_.commit(batch, err));
+                REQUIRE(d_.wait(batch, timing, err));
+                if (i >= 0) (part == 0 ? whole : projections).push_back(timing.gpu_seconds * 1e6);
+            }
+        }
+        std::sort(whole.begin(), whole.end());
+        std::sort(projections.begin(), projections.end());
+        std::cout << "timing gdn " << label << " gpu_us step " << whole[runs / 2] << " p10 " << whole[runs / 10] << " p90 "
+                  << whole[runs * 9 / 10] << " projections " << projections[runs / 2] << "\n";
+    }
+
+    GdnResult step(const uint16_t *x, uint64_t pos) {
+        ComputeError err;
+        CommandBatch batch;
+        GemvTiming timing;
+        memcpy(x_.contents(), x, size_t{s_.hidden} * 2);
         REQUIRE(d_.begin_batch(batch, err));
-        REQUIRE(encode_gdn(d_, batch, s_, v, err));
+        REQUIRE(encode_gdn(d_, batch, s_, view(pos), err));
         check(batch.dispatches() == 10, "GDN dispatch count");
         REQUIRE(d_.commit(batch, err));
         REQUIRE(d_.wait(batch, timing, err));
@@ -578,7 +628,7 @@ public:
         return r;
     }
 
-    std::vector<double> gpu_us_;  // of every step
+    std::vector<double> gpu_us_;  // of every checked step: the host work between them leaves the device cold
 
 private:
     Dispatcher &d_;
@@ -763,7 +813,7 @@ void gdn_refusals(Dispatcher &d) {
 }
 
 // Every GDN layer of the checkpoint on the host decode's layer inputs, its state kept on the device.
-void gdn_checkpoint(Dispatcher &d, const ModelShape &s, ref::WeightSource &source, const struct Capture &cap, size_t positions);
+void gdn_checkpoint(Dispatcher &d, const ModelShape &s, ref::WeightSource &source, const struct Capture &cap, size_t positions, bool mock);
 
 // ---- The checkpoint's sites on the host decode's vectors
 
@@ -831,7 +881,7 @@ void time_fusion(const Rig &rig, const std::string &label) {
               << " norm_and_mix " << median(site) << "\n";
 }
 
-void gdn_checkpoint(Dispatcher &d, const ModelShape &s, ref::WeightSource &source, const Capture &cap, size_t positions) {
+void gdn_checkpoint(Dispatcher &d, const ModelShape &s, ref::WeightSource &source, const Capture &cap, size_t positions, bool mock) {
     std::string why;
     const size_t ch = gdn_channels(s), vh = s.value_heads, v = vh * s.linear_dim;
     const auto tensor = [&](const std::string &name, size_t count) {
@@ -843,6 +893,7 @@ void gdn_checkpoint(Dispatcher &d, const ModelShape &s, ref::WeightSource &sourc
     Tally total;
     Identity same;
     uint64_t steps = 0;
+    int timed = 0;
     for (int il = 0; il < static_cast<int>(s.qsa.size()); ++il) {
         if (s.qsa[il]) continue;
         const std::string p = "model.language_model.layers." + std::to_string(il) + ".linear_attn.";
@@ -871,12 +922,13 @@ void gdn_checkpoint(Dispatcher &d, const ModelShape &s, ref::WeightSource &sourc
             same.add("gdn_gated", r.gated, cap.get(at, il, "gdn_gated"));
             same.add("attn_out", r.out, cap.get(at, il, "attn_out"));
         }
+        if (!mock && (timed++ == 0 || il + 2 >= static_cast<int>(s.qsa.size()))) rig.time(positions, "layer " + std::to_string(il));
     }
     total.print("gdn checkpoint positions " + std::to_string(positions) + " steps " + std::to_string(steps));
     for (const auto &item : same.by_stage) {
         std::cout << "identical to the host decode: " << item.first << " " << item.second.first << " of " << item.second.second << "\n";
     }
-    std::cout << "timing gdn step gpu_us median " << median(rig.gpu_us_) << " of " << rig.gpu_us_.size() << "\n";
+    std::cout << "timing gdn checked steps (cold) gpu_us median " << median(rig.gpu_us_) << " of " << rig.gpu_us_.size() << "\n";
     std::cout << "PASS checkpoint GDN layers\n";
 }
 
@@ -989,7 +1041,7 @@ void checkpoint(Dispatcher &d, const std::string &dir, const std::string &ids_pa
     }
     check(sites == positions * (2 * static_cast<size_t>(layers) + 1), "site count");
     std::cout << "PASS checkpoint sites\n";
-    gdn_checkpoint(d, s, *source, cap, positions);
+    gdn_checkpoint(d, s, *source, cap, positions, mock);
 }
 
 }  // namespace
