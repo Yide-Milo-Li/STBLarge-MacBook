@@ -239,11 +239,12 @@ void gdn_recurrence(const ModelShape &s, const GdnInputs &in, float *state, uint
     }
 }
 
-void gdn_output(const ModelShape &s, const uint16_t *o, const uint16_t *z, const uint16_t *norm_w, uint16_t *out) {
+void gdn_output(const ModelShape &s, const uint16_t *o, const uint16_t *z, const uint16_t *norm_w, uint16_t *out, float *inv_rms_opt) {
     const uint32_t hd = s.linear_dim;
     for (uint32_t h = 0; h < s.value_heads; ++h) {
         const uint16_t *oh = o + h * hd;
         const float r = inv_rms(square_sum(oh, hd), hd, s.eps);
+        if (inv_rms_opt) inv_rms_opt[h] = r;
         for (uint32_t i = 0; i < hd; ++i) {
             const float nx = rnd(val(oh[i]) * r);
             const float wx = rnd(nx * val(norm_w[i]));
@@ -265,9 +266,11 @@ void rope_row(const ModelShape &s, int64_t pos, uint16_t *cos_sin) {
     }
 }
 
-void norm_rope(const ModelShape &s, const uint16_t *x, uint32_t dim, const uint16_t *w, const uint16_t *cos_sin, uint16_t *out) {
+void norm_rope(const ModelShape &s, const uint16_t *x, uint32_t dim, const uint16_t *w, const uint16_t *cos_sin, uint16_t *out,
+               float *inv_rms_opt) {
     uint16_t n[1024];
     const float r = inv_rms(square_sum(x, dim), dim, s.eps);
+    if (inv_rms_opt) *inv_rms_opt = r;
     for (uint32_t d = 0; d < dim; ++d) n[d] = word((val(x[d]) * r) * (1.0f + val(w[d])));
     for (uint32_t d = 0; d < dim; ++d) out[d] = cos_sin && d < s.rotary_dim ? rotate(n, d, s.rotary_dim, cos_sin) : n[d];
 }
@@ -362,8 +365,12 @@ float softmax_block_sum(float sum, const float *p) {
 }
 
 void qsa_attention(const ModelShape &s, const uint16_t *q, const uint16_t *gate, const uint16_t *keys, const uint16_t *values,
-                   const int32_t *tokens, size_t count, int64_t pos, uint16_t *o) {
+                   const int32_t *tokens, size_t count, int64_t pos, uint16_t *o, AttentionTrace *trace) {
     const uint32_t hd = s.head_dim, per_kv = s.heads / s.kv_heads;
+    if (trace) {
+        trace->out.assign(static_cast<size_t>(s.heads) * hd, 0.0f);
+        trace->sum.assign(s.heads, 0.0f);
+    }
     const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
     const float log2e = 1.4426950408889634074f;
     const float neg_inf = -std::numeric_limits<float>::infinity();
@@ -422,6 +429,10 @@ void qsa_attention(const ModelShape &s, const uint16_t *q, const uint16_t *gate,
             const float a = 1.0f / (sum == 0.0f ? 1.0f : sum);
             for (uint32_t d = 0; d < hd; ++d) out[d] = std::fmaf(a, 0.0f, (a * 1.0f) * out[d]);
         }
+        if (trace) {
+            memcpy(trace->out.data() + static_cast<size_t>(h) * hd, out.data(), hd * sizeof(float));
+            trace->sum[h] = sum;
+        }
         for (uint32_t d = 0; d < hd; ++d) {
             o[h * hd + d] = word(rnd(out[d]) * rnd(sigmoid_ref(val(gate[h * hd + d]))));
         }
@@ -431,8 +442,10 @@ void qsa_attention(const ModelShape &s, const uint16_t *q, const uint16_t *gate,
 // ---- N-gram (PLE) update
 
 void ple_update(const ModelShape &s, uint16_t *x, const uint16_t *key, const uint16_t *val_in, const uint16_t *norm_key,
-                const uint16_t *norm_query, const uint16_t *norm_conv, const uint16_t *conv_w, uint16_t *ring, int64_t pos) {
+                const uint16_t *norm_query, const uint16_t *norm_conv, const uint16_t *conv_w, uint16_t *ring, int64_t pos,
+                PleTrace *trace) {
     const uint32_t dim = s.hidden, all = s.streams * dim;
+    if (trace) trace->conv.assign(all, 0.0f);
     const float inv_sqrt = 1.0f / static_cast<float>(std::sqrt(static_cast<double>(dim)));
     std::vector<uint16_t> gated(all);
     uint16_t *u = ring + static_cast<size_t>(pos % kPleRing) * all;
@@ -448,6 +461,7 @@ void ple_update(const ModelShape &s, uint16_t *x, const uint16_t *key, const uin
         const float g = rnd(rnd(dot) * inv_sqrt);
         const float sign = g > 0.0f ? 1.0f : (g < 0.0f ? -1.0f : 0.0f);
         const float gate = rnd(sigmoid_ref(rnd(std::sqrt(std::fmax(std::fabs(g), rnd(1e-6f)))) * sign));
+        if (trace) trace->dot[st] = dot, trace->g[st] = word(g), trace->gate[st] = word(gate);
         uint16_t *vs = gated.data() + st * dim;
         for (uint32_t c = 0; c < dim; ++c) vs[c] = word(gate * val(val_in[c]));
         const float ru = inv_rms(column_sum(dim, [&](uint32_t c) { return val(vs[c]) * val(vs[c]); }), dim, s.eps);
@@ -460,6 +474,7 @@ void ple_update(const ModelShape &s, uint16_t *x, const uint16_t *key, const uin
             const float uv = p < 0 ? 0.0f : val(ring[static_cast<size_t>(p % kPleRing) * all + c]);
             a = std::fmaf(uv, val(conv_w[c * kConvTaps + tap]), a);
         }
+        if (trace) trace->conv[c] = a;
         const float act = rnd(silu_ref(rnd(a)));
         x[c] = word(val(x[c]) + rnd(val(gated[c]) + act));
     }
