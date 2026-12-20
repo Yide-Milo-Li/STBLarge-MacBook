@@ -59,7 +59,7 @@ struct PfState {
     std::vector<uint8_t> led_mark;  // STBL_PF_LEDGER: per (layer, expert) 1 when it was cached at the end of the last pass
     int64_t ced_floor = -1;    // STBL_PF_PARTS Z: the request's first position the truncated layers compute (-1: none), set by pf_cone_plan
     std::vector<char> ced_on;  // Z: per layer whether it is truncated (its rows and window from ced_floor)
-    // STBL_PF_SCHED_HAND: the ds_tick at the last prefill request's end (slots the decode path read since carry later ticks), this request's
+    // STBL_PF_SCHED (its hand-over): the ds_tick at the last prefill request's end (slots the decode path read since carry later ticks), this request's
     // end position, and per (layer, expert) of this request 1 routed, 2 routed in its last p.keep rows, 4 read by the decode path since the
     // last prefill request, 8 a guess read and kept unrouted
     uint32_t hand_tick = 0;

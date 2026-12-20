@@ -394,7 +394,6 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     std::vector<std::pair<double, uint64_t>> td_cold;  // pf_done_cold's list for layer td_il, the next one td_next
     size_t td_next = 0;
     int td_il = -1;
-    unsigned long td_done = 0;
     // STBL_PF_LEDGER: per slot the key last put there (take_slot's evicted expert), per (layer, expert) evicted before its layer ran
     const bool led = pf_ledger();
     std::vector<uint64_t> led_slot;
@@ -446,7 +445,6 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             m->ec.lru.erase(w->second.second);
             m->ec.where.erase(w);
             if (m->evs) evs_drop(m, key);
-            td_done++;
             hd_tier[hclass(key)]++;
             if (const uint8_t b = p.hand_mark[(size_t)(key >> 32) * E + (uint32_t)key] & 6) hd_t3[ahead][b == 4 ? 0 : b == 2 ? 1 : 2]++;
             return s;
@@ -935,7 +933,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 }
                 for (auto &j : qp)
                     if (auto it = pooled.find((uint64_t)j->layer << 32 | (uint32_t)j->e); it != pooled.end() && it->second.second == j)
-                        pool_free.push_back(it->second.first), pooled.erase(it);
+                        pool_free.push_back(it->second.first), pooled.erase(it), sc_cancel += sched;
                 if (queue_read(il, e, false)) return;
                 p.short_batch++;
                 std::vector<int> got;
