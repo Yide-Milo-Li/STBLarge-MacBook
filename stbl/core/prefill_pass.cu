@@ -413,6 +413,10 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     const bool hand_last = sched && (int64_t)P0 + n == p.hand_end;
     if (sched && p.hand_mark.size() != (size_t)c.layers * E) p.hand_mark.assign((size_t)c.layers * E, 0);
     unsigned long hd_kept = 0, hd_tier[4] = {0, 0, 0, 0};
+    // STBL_PF_SCHED (reports only): tier 3's slots by demand read / read ahead and by mark (the last decode's only, the request's last rows' only,
+    // both); per layer the first read ahead refused (layer, take_slot picks left)
+    unsigned long hd_t3[2][3] = {{0, 0, 0}, {0, 0, 0}};
+    std::vector<std::pair<int, int>> ra_stop;
     auto hclass = [&](uint64_t key) -> int {
         const uint8_t b = p.hand_mark[(size_t)(key >> 32) * E + (uint32_t)key];
         return b & 6 ? 3 : b & 1 ? 2 : 1;
@@ -427,7 +431,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     };
     // STBL_PF_SCHED (through cur_il: its routed experts are marked): the coldest such cached expert of the lowest tier (by its decayed count at
     // the request's end); -1 none
-    auto tier = [&]() -> int {
+    auto tier = [&](bool ahead) -> int {
         const int lim = cur_il + 1;
         if (td_il != lim) {
             pf_done_cold(m, lim, (p.cone_end >= 0 ? p.cone_end : P0 + n) + m->ev_off, td_cold), td_next = 0, td_il = lim;
@@ -444,6 +448,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             if (m->evs) evs_drop(m, key);
             td_done++;
             hd_tier[hclass(key)]++;
+            if (const uint8_t b = p.hand_mark[(size_t)(key >> 32) * E + (uint32_t)key] & 6) hd_t3[ahead][b == 4 ? 0 : b == 2 ? 1 : 2]++;
             return s;
         }
         return -1;
@@ -467,8 +472,11 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 pool_free.pop_back();
             } else if (!m->free_slots.empty() || m->next_slot < m->ec.slots) {
                 slot = take_slot(m);  // (free or never used: none evicted)
-            } else if ((slot = tier()) < 0) {
-                if (pool_left <= (ahead ? E : 0)) return false;
+            } else if ((slot = tier(ahead)) < 0) {
+                if (pool_left <= (ahead ? E : 0)) {
+                    if (ahead && (ra_stop.empty() || ra_stop.back().first != layer)) ra_stop.push_back({layer, pool_left});
+                    return false;
+                }
                 slot = tslot(), pool_left--, sc_take++;
             }
         } else {
@@ -1198,6 +1206,14 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 "routed kept at the LRU list's back, %lu reads failed or never read (their slots freed), %lu queued reads ahead dropped at their layer; slots from cached "
                 "experts by tier 1/2/3 %lu/%lu/%lu, through take_slot %lu (of at most %d)\n", n, hand_last ? " (the request's last)" : "", sc_join,
                 hd_kept, sc_drop, sc_cancel, hd_tier[1], hd_tier[2], hd_tier[3], sc_take, p.pool_n);
+    if (sched && (led || p.timing)) {  // STBL_PF_SCHED: where reads ahead stopped short, and who took tier 3's slots
+        std::string at;
+        for (auto &[ly, left] : ra_stop) at += " " + std::to_string(ly) + ":" + std::to_string(left);
+        fprintf(stderr, "stbl: STBL_PF_SCHED=1: reads ahead in a pass of %d positions: refused at %zu layers (layer:take_slot picks left)%s; tier 3's "
+                "slots to demand reads/reads ahead %lu/%lu, of them the last decode's only %lu/%lu, the request's last rows' only %lu/%lu, both %lu/%lu\n",
+                n, ra_stop.size(), at.empty() ? " none" : at.c_str(), hd_t3[0][0] + hd_t3[0][1] + hd_t3[0][2], hd_t3[1][0] + hd_t3[1][1] + hd_t3[1][2],
+                hd_t3[0][0], hd_t3[1][0], hd_t3[0][1], hd_t3[1][1], hd_t3[0][2], hd_t3[1][2]);
+    }
     if (led) {  // STBL_PF_LEDGER
         unsigned long t = 0, ca = 0, h = 0, o = 0, ho = 0;
         std::string per;
