@@ -116,6 +116,16 @@ struct ExpertCache::Impl {
         return true;
     }
 
+    bool work_queued() const { return !demand_q.empty() || !prefetch_q.empty(); }
+
+    // Test the reader predicate under the lock. This includes promoted prefetches
+    // and partial loads even if a later lookup failed.
+    void unlock_and_notify_readers(std::unique_lock<std::mutex> &lock) {
+        const bool queued = work_queued();
+        lock.unlock();
+        if (queued) work_cv.notify_all();
+    }
+
     void note_pins() { stats.peak_pinned_slots = std::max(stats.peak_pinned_slots, table.pinned_slots()); }
 
     // A slot for key in state reading: a free one, else the policy's pick with its key dropped.
@@ -264,7 +274,7 @@ struct ExpertCache::Impl {
 void ExpertCache::Impl::reader() {
     std::unique_lock<std::mutex> lock(mu);
     for (;;) {
-        work_cv.wait(lock, [this] { return stop || !demand_q.empty() || !prefetch_q.empty(); });
+        work_cv.wait(lock, [this] { return stop || work_queued(); });
         if (stop) return;
         std::deque<std::shared_ptr<Load>> &queue = demand_q.empty() ? prefetch_q : demand_q;
         const std::shared_ptr<Load> load = queue.front();
@@ -521,8 +531,7 @@ bool ExpertCache::acquire(const ExpertKey *keys, uint32_t count, RouteLease &lea
         uint64_t generation = 0;
         if (!m.take_slot(keys[i], "demand read", s, generation, error)) {
             m.release(slots, loads, false);
-            lock.unlock();
-            m.work_cv.notify_all();
+            m.unlock_and_notify_readers(lock);
             return false;
         }
         m.policy->inserted(s);
@@ -534,8 +543,7 @@ bool ExpertCache::acquire(const ExpertKey *keys, uint32_t count, RouteLease &lea
     m.note_pins();
     lease.slots_ = std::move(slots);
     lease.loads_ = std::move(loads);
-    lock.unlock();
-    m.work_cv.notify_all();
+    m.unlock_and_notify_readers(lock);
     return true;
 }
 
@@ -646,8 +654,7 @@ bool ExpertCache::prefetch(const ExpertKey *keys, uint32_t count, std::string &e
         m.pending.push_back({keys[i], m.index(keys[i]), s, generation, true});
         ++m.stats.prefetch_reads;
     }
-    lock.unlock();
-    m.work_cv.notify_all();
+    m.unlock_and_notify_readers(lock);
     return ok;
 }
 

@@ -502,6 +502,40 @@ void test_load_and_hit() {
     CHECK(r.find(1, 4) == kNoSlot && r.find(2, 0) == kNoSlot);
 }
 
+void test_reader_wakeup() {
+    for (uint32_t readers : {1u, 8u}) {
+        Rig r(1, 8);
+        r.must_make(config(6, 2, 1, 2, readers));
+        r.touch(0, {0, 1});
+        ExpertKey warm[] = {{0, 0, 0}, {0, 0, 1}};
+        ExpertKey mixed[] = {{0, 0, 1}, {0, 0, 2}};
+        std::string error;
+        RouteLease lease;
+        for (int i = 0; i < 16; ++i) {
+            CHECK(r.cache->prefetch(warm, 2, error));
+            CHECK(r.cache->acquire(warm, 2, lease, error));
+            CHECK(r.cache->wait(lease, 0, error) == WaitResult::kReady);
+            r.cache->release(lease);
+        }
+        CHECK(r.cache->stats().loads == 2 && r.cache->stats().prefetch_reads == 0);
+        CHECK(r.cache->acquire(mixed, 2, lease, error));
+        CHECK(r.cache->wait(lease, 5000, error) == WaitResult::kReady);
+        CHECK(lease.slots().size() == 2 && r.holds(lease.slots()[0]) && r.holds(lease.slots()[1]));
+        r.cache->release(lease);
+
+        // A later catalog failure must still wake the reader of the first guess.
+        ExpertKey hints[] = {{0, 0, 3}, {0, 0, 4}};
+        r.store.missing.insert(r.store.key(hints[1]));
+        CHECK_REFUSED(r.cache->prefetch(hints, 2, error), error, "layer 0 expert 4");
+        r.cache->drain();
+        CHECK(r.cache->stats().loads == 4 && r.cache->stats().prefetch_reads == 1);
+        CHECK(r.cache->acquire(hints, 1, lease, error));
+        CHECK(r.cache->wait(lease, 0, error) == WaitResult::kReady);
+        CHECK(lease.slots().size() == 1 && lease.slots()[0].prefetched && r.holds(lease.slots()[0]));
+        r.cache->release(lease);
+    }
+}
+
 void test_acquire_refusals() {
     Rig r(2, 8);
     r.must_make(config(4, 2, 1, 2));
@@ -1268,6 +1302,7 @@ int main(int argc, char **argv) {
     test_lru_policy();
     test_setup_refusals();
     test_load_and_hit();
+    test_reader_wakeup();
     test_acquire_refusals();
     test_eviction_skips_pins();
     test_load_failures();
