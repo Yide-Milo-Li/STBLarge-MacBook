@@ -20,16 +20,33 @@ def require(ok, reason):
 
 
 def decode_routes(data, skip, tokens):
-    magic, version, flags, layers, experts, k, _, prefill, decode = struct.unpack_from("<8s6I2Q", data)
-    require((magic, version, layers, experts, k) == (b"STBLRTRC", 1, 40, 256, 8), "trace header")
+    magic, version, flags, layers, experts, k, first, prefill, decode = struct.unpack_from("<8s6I2Q", data)
+    require((magic, layers, experts, k) == (b"STBLRTRC", 40, 256, 8) and version in (1, 2), "trace header")
     require(not flags & ~7 and 0 <= skip < decode and tokens == decode - skip, "trace window")
+    # route_trace.h v2 adds a sample name and two signed token IDs before each route.
     offset = 48
-    for _ in range(5):
-        offset += 4 + struct.unpack_from("<I", data, offset)[0]
+    for _ in range(6 if version == 2 else 5):
+        length = struct.unpack_from("<I", data, offset)[0]
+        offset += 4
+        require(length <= 4096 and offset + length <= len(data), "trace string length")
+        require(b"\0" not in data[offset : offset + length], "trace string")
+        offset += length
     offset += layers * experts * 4
-    stride = 8 + 2 * layers * k + (flags & 6).bit_count() * layers * experts * 4
+    prefix = 16 if version == 2 else 8
+    stride = prefix + 2 * layers * k + (flags & 6).bit_count() * layers * experts * 4
     require(len(data) == offset + (prefill + decode) * stride + 4, "trace size")
-    return [struct.unpack_from("<320H", data, offset + i * stride + 8) for i in range(prefill + skip, prefill + decode)]
+    routes = []
+    for i in range(prefill + skip, prefill + decode):
+        at = offset + i * stride
+        require(struct.unpack_from("<II", data, at) == (first + i, 1), "decode record")
+        if version == 2:
+            fed, chosen = struct.unpack_from("<ii", data, at + 8)
+            require(fed >= 0 and chosen >= -1, "trace token")
+        ids = struct.unpack_from("<320H", data, at + prefix)
+        require(max(ids) < experts, "expert ID")
+        require(all(len(set(ids[j : j + k])) == k for j in range(0, len(ids), k)), "duplicate expert")
+        routes.append(ids)
+    return routes
 
 
 def counts(routes, layer, width, limit, intermediate=False, panels=False, wide=False):
