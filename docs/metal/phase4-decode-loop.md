@@ -1,4 +1,4 @@
-# Phase 4.1.6 — the decode loop on the device
+# Phase 4.1.6 and 4.1.7 — the decode loop on the device
 
 **Qwen4-35B-A3B decodes token by token on Apple M5 Pro, and every operation of every checked position matches the ordered host reference.** 299 positions of the check 1 prompt (43 prompt tokens and 256 generated ones) ran with the routed experts streamed from the F11 store. 100 positions were checked operation by operation: 2.65 billion values, none unexplained. Four runs with another kernel pair, cache capacity, reader count and prefetch gave the same tokens and the same logits bit for bit.
 
@@ -99,6 +99,64 @@ The host's own work is small: 2.0 ms a token to check slots and encode 41 batche
 
 The GPU time is 42 to 44 ms where the Phase 4 plan expected 32 to 33 ms at full hits. The parts measured one at a time add up to about 34 ms: 15.6 ms of MoE, 9 ms of GDN bodies, 2.5 ms of QSA at a short context, 3.2 ms of sites, 3.4 ms of `lm_head`. The gap is open. A token is 41 short command buffers with the host between them, and the dense report found that GPU time reads longer when batches are separated. That is the first thing to test.
 
+## Phase 4.1.7 — lifetimes, faults and memory
+
+**Every injected fault ended as designed on the M5 Pro. The capacity of the expert cache is not settled: another session's job ran beside the measurement.** A slot load or a row read that failed, ended short, returned other bytes or outlived its deadline failed its token with an error that names the file and the offset, and left no slot pinned. An early release was refused. A batch whose completion was not reported had its slots quarantined. A fault the run survives left the clean run's bits.
+
+### What was added
+
+A lease is the pin on the routed slots of one layer. The decoder records whether the batch that reads the leased slots has completed, and `release_routes` refuses before that: a released slot may be evicted and overwritten under a submission in flight. Every encode of routed experts checks the leased slots again (ready, the routed key, the leased generation), not only the encode after an `f11_binding` refusal.
+
+Two hooks exist for tests. A wait fault reports a batch's completion as unknown, which stands for a `Dispatcher::wait` that failed. A fault source (Phase 3's, [`fault_source.h`](../../stbl/metal/cache/fault_source.h)) can sit between the row reader and the files, as it can between the expert cache and the layer files.
+
+`make -C stbl/metal/engine test-faults` runs one fault a run over the first six tokens.
+
+### Faults on the M5 Pro
+
+Review commit with the decoder and test of [`dbbe98c`](https://github.com/Yide-Milo-Li/STBLarge-MacBook/commit/dbbe98c), real checkpoint, GD pair, 2,048 slots.
+
+| Fault | Where | Outcome |
+|---|---|---|
+| Read error in a slot load | position 0, layer 17 | Token fails at `load`: `read failed for slot 136 generation 1, file L17.f11 offset 879280128: injected read error` |
+| Short read in a slot load | position 0, layer 17 | Token fails at `load`, naming where the read stopped: `short read: 2187264 of 4374528 bytes` |
+| One bit flipped in a slot | position 0, layer 17 | Token fails at `load`: `crc failed ... block 0 has CRC32C 2750471901, the store records 3324395406` |
+| Slot load 1,500 ms late, deadline 300 ms | position 0, layer 17 | Token fails at `load`: `timed out ... still loading into slot 136 after 300 ms`. The lease is released, and the slot is ready once the read lands |
+| Slot load 400 ms late, deadline 60 s | position 0, layer 17 | The token waited 537 ms. Same bits as the clean run |
+| Read error in an n-gram row | position 1 | Token fails at `rows`: `read of model-00001-of-00033.safetensors failed for the row at offset 2781067920` |
+| Short read in the embedding row | position 1 | Token fails at `rows`: `short read ... for the row at offset 1052723000: the file ends 3896 bytes into the block at 1052721152` |
+| Row read 1,500 ms late, deadline 300 ms | position 1 | Token fails at `rows`: `timed out after 300 ms` |
+| Row read 400 ms late, deadline 30 s | position 1 | The token waited 405 ms. Same bits |
+| Routed slots released before their batch is committed | position 1, layer 17 | Refused. Same bits |
+| Completion of the batch not reported | position 1, layer 17 | Token fails at `wait`. The eight slots the batch read are quarantined |
+| The same for a batch that reads no slot | position 1, layer 0 | Token fails at `wait`. Nothing is quarantined |
+
+After each fault that fails a token the test checks four things: the faulted load or read happened exactly once, the decoder takes no further token, the cache has drained, and no slot is pinned, awaited or held. Position 0 is used for the slot faults because no expert is cached there, so the target is certain to be read.
+
+### Memory
+
+Each run decoded 7,000 positions in the time mode: the 2,053 tokens of the boundary capture, then its own predictions, at a context of 8,192. It took 400 to 470 seconds. The system's counters were sampled every five seconds, and "after warm-up" starts 120 seconds in. Pages are 16 KiB. The staged weights are 4.63 GB beside the cache.
+
+| Slots | Cache | Swapped out after warm-up | Compressed after warm-up | Most swap in use | Token wall: median, mean, 95th | Lookups that missed |
+|---:|---:|---:|---:|---:|---:|---:|
+| 6,857 | 30.0 GB | 2,025,375 pages | 29,252,933 | 9.8 GB | 57.2, 65.1, 111.6 ms | 17,165 |
+| 6,144 | 26.9 GB | 33,523 | 625,703 | 5.5 GB | 54.0, 55.1, 69.8 ms | 21,626 |
+| 5,120 | 22.4 GB | 0 | 19,017 | 4.3 GB | 55.3, 59.6, 85.9 ms | 32,116 |
+| 4,096 | 17.9 GB | 0 | 1,623,800 | 4.2 GB | 63.2, 64.3, 92.1 ms | 56,473 |
+| 5,120, 8 GiB held elsewhere | 22.4 GB | 0 | 812,245 | 10.3 GB | 55.4, 57.4, 67.5 ms | 32,116 |
+| 4,096, 8 GiB held elsewhere | 17.9 GB | 0 | 13,720 | 4.8 GB | 54.2, 55.8, 72.5 ms | 56,473 |
+
+6,857 slots do not fit with the whole model loaded: 33 GB went to swap after warm-up, and the mean and the tail of the token time rose. 6,144 slots still swapped half a gigabyte. 5,120 is the largest capacity with no swap-out after warm-up, and the engine library now opens with it when the caller names none.
+
+The plan's rule also asks for no compression, and no row meets it. This cannot be read as a property of the decoder, because the machine was not idle. Another session's benchmark ran for the whole measurement, more than 4 GB of swap stayed in use through the runs that swapped nothing out, and 4,096 slots compressed more than 5,120, which the cache's size cannot explain. With 8 GiB held by `mem_hog`, 5,120 slots swapped 8 GB out while the cache filled and nothing afterwards.
+
+Capacity changed the token time little at this length. The same 7,000 positions missed 2.5 lookups a token at 6,857 slots and 8.1 at 4,096, and the median stayed between 54 and 57 ms except in the first 4,096 run.
+
+### Not covered
+
+- **An idle machine.** The capacity needs one session with nothing else running.
+- **The check before every encode.** It cannot fire unless the decoder loses track of its lease, and no test makes it. Its refusals are those of `ready_slot`, which Phase 3 tested.
+- **Faults with prefetch on.** The slot faults ran without hints.
+
 ## Host checks
 
 The decoder ran whole tokens on the private CPU stand-in of the dispatcher. Its model is a four-layer fixture with the real sizes where the kernels need them (hidden 2,048, experts of 1,024 by 2,048 and 2,048 by 512), written by the decode test and turned into F11 stores by the real converters. 40 positions were checked operation by operation, and their logits equal the host decode's at all 40: the stand-in computes the functions with the host's library. Runs with 16, 24 and 64 slots, 2, 4 and 8 readers, hinted routes and no trace gave the same bits. 14 positions passed under ASan and UBSan.
@@ -110,7 +168,6 @@ The decoder ran whole tokens on the private CPU stand-in of the dispatcher. Its 
 - **A measured decode time.** No warm cache, no quiet machine, no repeated runs. Phase 4.1.9 measures it.
 - **The 10 ms of GPU time above the estimate.** Open, as above.
 - **The token that differs from the Transformers capture.** Located to the device's function values in general, not classified for that token.
-- **Faults and lifetimes.** Phase 4.1.7.
 - **`run.py`.** The decoder is driven by its test. The C entry points are Phase 4.1.8.
 
 ## Reproduce
@@ -126,6 +183,12 @@ make -C stbl/metal/engine decode CKPT="$CKPT" IDS=ids.txt MODE=time TOKENS=$((PR
 make -C stbl/metal/engine decode CKPT="$CKPT" IDS=ids.txt MODE=time TOKENS=$((PROMPT + 256)) \
     ARGS="--forced $PROMPT --oracle a.routes --digest c.digest"
 cmp a.digest b.digest && cmp a.digest c.digest
+make -C stbl/metal/engine test-faults CKPT="$CKPT" IDS=ids.txt
+c++ -O2 -std=c++17 tests/metal/cache/mem_hog.cpp -o mem_hog
+python3 tests/metal/decode/run_decode_capacity.py --decode stbl/build/metal/decode/decode \
+    --kernels stbl/metal/compute/kernels.metal stbl/metal/compute/kernels_dense.metal stbl/models/qwen4_moe/metal/kernels_qwen4.metal \
+    --ckpt "$CKPT" --ids long.txt --forced "$(wc -l < long.txt)" --tokens 7000 --context 8192 \
+    --capacities 6857 6144 5120 4096 --json capacity.json   # and again with --hog ./mem_hog --hog-gib 8
 ```
 
 The correct run took 5 to 7 minutes at 29 to 32 GB, most of it the host reference; a time run takes 35 seconds at 10.6 GB. The boundary run took 27 minutes. The raw logs stay in the measuring checkout's build directory.
