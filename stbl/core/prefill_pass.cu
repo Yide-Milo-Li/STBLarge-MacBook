@@ -456,14 +456,15 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         if (pf_remote && cl_owns(m, layer, e)) return true;  // cluster support: the worker computes it
         if (pooled.count(key) || m->ec.where.count(key)) return true;
         int slot;
-        if (sched) {  // STBL_PF_SCHED: a slot of the pool's, a free one, the slots' queue, take_slot's (at most pool_left of these)
+        if (sched) {  // STBL_PF_SCHED: a slot of the pool's, a free one, the slots' queue, take_slot's (at most pool_left of these; a read
+            // ahead leaves the last E of them to the demand reads)
             if (!pool_free.empty()) {
                 slot = pool_free.back();
                 pool_free.pop_back();
             } else if (!m->free_slots.empty() || m->next_slot < m->ec.slots) {
                 slot = take_slot(m);  // (free or never used: none evicted)
             } else if ((slot = tier()) < 0) {
-                if (pool_left <= 0) return false;
+                if (pool_left <= (ahead ? E : 0)) return false;
                 slot = tslot(), pool_left--, sc_take++;
             }
         } else {
@@ -1067,12 +1068,12 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 std::stable_sort(o.begin(), o.end(), [&](int a, int b) { return cnt[a] > cnt[b]; });
                 if (p.all_n > 0 && n >= p.all_n && !nx_from && !pf_read_from(m, p, il + 2, n, split < n) && !pf_cone_row(m, p, il + 2, n, split < n, true)) {
                     for (int e : o)
-                        if (!avail() || !queue_read(il + 1, e, true)) break;
+                        if ((!sched && !avail()) || !queue_read(il + 1, e, true)) break;
                     for (int e = 0; e < E && il + 2 < c.layers; e++)
-                        if (!avail() || !queue_read(il + 2, e, true)) break;
-                } else {
+                        if ((!sched && !avail()) || !queue_read(il + 2, e, true)) break;
+                } else {  // (STBL_PF_SCHED: queue_read says when no slot is left for a read ahead)
                     for (int e : o)
-                        if (!cnt[e] || (int)avail() <= E || !queue_read(il + 1, e, true)) break;
+                        if (!cnt[e] || (!sched && (int)avail() <= E) || !queue_read(il + 1, e, true)) break;
                 }
             }
             pf_mark(m, p, 6);
