@@ -221,10 +221,10 @@ struct GemvBatchMcParams {
 };
 static_assert(sizeof(GemvBatchMcParams) == 2072, "GemvBatchMcParams layout");
 
-// Match gemv_mc's SIMD groups. Through 12 columns a group owns four
-// rows and all columns. Above that it owns eight rows and eight columns.
+// Match gemv_mc's SIMD groups. Through 14 columns a group owns four
+// rows and all columns. Wider tiles use 8x8 or 16x4 groups.
 constexpr NSUInteger mc_threads(uint32_t nc) {
-    return nc <= 8 ? 64u : nc == 12 ? 128u : nc * 8u;
+    return nc <= 8 ? 64u : nc <= 14 ? 128u : nc * 8u;
 }
 
 struct WeightedSumCombineMcParams {
@@ -758,6 +758,7 @@ struct Dispatcher::Impl {
     id<MTLComputePipelineState> pso_gemv_bf16_batched_mc[std::size(kGemvMcWidths)] = {};
     id<MTLComputePipelineState> pso_gemv_f11_batched_mc[std::size(kGemvMcWidths)] = {};
     bool intermediate_mc_widths = false;
+    bool fine_mc_widths = false;
     id<MTLComputePipelineState> pso_bf16_pack_panels = nil;
     id<MTLComputePipelineState> pso_pack_panels = nil;
     id<MTLComputePipelineState> pso_gemv_panels = nil;
@@ -995,6 +996,13 @@ bool Dispatcher::create(const std::string &kernels_path,
         if (resident) {
             // A previous shader can still serve as a paired benchmark control.
             impl->intermediate_mc_widths = [impl->library.functionNames containsObject:@"gemv_f11_k_batched_mc6_view"];
+            const bool measured = simd_w == 32 && device.hasUnifiedMemory && [device.name isEqualToString:@"Apple M5 Pro"];
+            impl->fine_mc_widths = measured && [impl->library.functionNames containsObject:@"gemv_f11_k_batched_mc10_view"];
+            // The 16x4 SIMD tile helped F11 but cost time on BF16. Load a
+            // single pipeline per format and width, including on older sources.
+            const bool tall = measured && [impl->library.functionNames containsObject:@"gemv_f11_k_batched_mc16_tall_view"];
+            if (impl->fine_mc_widths && !impl->intermediate_mc_widths)
+                return set_err(err, "kernels", "fine widths require the intermediate projections");
             if ([impl->library.functionNames containsObject:@"f11_pack_panels"] &&
                 (!impl->intermediate_mc_widths || !check_pso(@"f11_pack_panels", 128, impl->pso_pack_panels) ||
                  !check_pso(@"gemv_panels", 256, impl->pso_gemv_panels))) return false;
@@ -1004,11 +1012,14 @@ bool Dispatcher::create(const std::string &kernels_path,
             for (size_t mi = 0; mi < std::size(kGemvMcWidths); ++mi) {
                 const uint32_t nc = kGemvMcWidths[mi];
                 if (!impl->intermediate_mc_widths && (nc & (nc - 1))) continue;
+                if (!impl->fine_mc_widths && is_fine_mc_width(nc)) continue;
                 const std::string suffix = std::to_string(nc) + "_view";
+                const bool use_tall = tall && (nc == 16 || nc == 24 || nc == 32);
+                const std::string f11_suffix = use_tall ? std::to_string(nc) + "_tall_view" : suffix;
                 const NSUInteger threads = mc_threads(nc);
                 if (!check_pso([NSString stringWithUTF8String:("gemv_bf16_k_batched_mc" + suffix).c_str()],
                                threads, impl->pso_gemv_bf16_batched_mc[mi]) ||
-                    !check_pso([NSString stringWithUTF8String:("gemv_f11_k_batched_mc" + suffix).c_str()],
+                    !check_pso([NSString stringWithUTF8String:("gemv_f11_k_batched_mc" + f11_suffix).c_str()],
                                threads, impl->pso_gemv_f11_batched_mc[mi])) {
                     return false;
                 }
@@ -1084,6 +1095,7 @@ const CompilerSettings &Dispatcher::compiler_settings() const {
 bool Dispatcher::has_resident_kernels() const { return impl_->pso_route_select != nil; }
 
 bool Dispatcher::has_intermediate_mc_widths() const { return impl_->intermediate_mc_widths; }
+bool Dispatcher::has_fine_mc_widths() const { return impl_->fine_mc_widths; }
 bool Dispatcher::has_bf16_panels() const { return impl_->pso_bf16_pack_panels != nil; }
 bool Dispatcher::has_f11_panels() const { return impl_->pso_gemv_panels != nil; }
 

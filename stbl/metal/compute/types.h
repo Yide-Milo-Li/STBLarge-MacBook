@@ -365,8 +365,12 @@ struct F11WView {
 };
 
 // Width one uses the single-column path. Older throughput shaders expose
-// only the powers of two in this list.
-inline constexpr uint32_t kGemvMcWidths[] = {2, 4, 6, 8, 12, 16, 24, 32};
+// the powers of two, optionally with 6, 12 and 24.
+inline constexpr uint32_t kGemvMcWidths[] = {2, 4, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32};
+
+inline constexpr bool is_fine_mc_width(uint32_t nc) {
+    return nc == 10 || nc == 14 || nc == 20 || nc == 28;
+}
 
 struct GemvMcView {
     ProjectionView base;  // single-column descriptor; input/output slices must span all nc columns

@@ -1571,7 +1571,7 @@ template <uint NC, bool F11>
 using McTile = McStage<F11 && NC >= 6>;
 
 // Transpose four columns at a time. Replicate the last available
-// column into any unused components at widths two and six.
+// column into unused components of a partial quartet.
 template <uint NC>
 inline void mc_stage_x(threadgroup ushort4* tile, device const ushort4* x, ulong stride,
                        uint xg, uint lane, uint offset) {
@@ -1606,7 +1606,7 @@ inline void mc_accumulate(thread float4 (&sums)[L], threadgroup const typename S
     }
 }
 
-template <uint NC, uint NR, bool F11, bool SingleSegment>
+template <uint NC, uint NR, bool F11, bool SingleSegment, bool Tall>
 inline void gemv_mc(device const uchar* weights, device const uchar* exceptions,
                     device const uchar* inputs, device uchar* y16, device uchar* y32,
                     GemvBatchMcSlot sl, uint rows, uint k, uint flags, uint group,
@@ -1614,11 +1614,13 @@ inline void gemv_mc(device const uchar* weights, device const uchar* exceptions,
                     threadgroup ushort4* xt) {
     using Stage = McTile<NC, F11>;
     constexpr uint XGroups = (NC + 3) / 4;
-    constexpr uint W = NC >= 16 ? 8 : NC;
-    constexpr uint M = NC >= 16 ? 2 : 1;
-    // Keep the butterfly a power of two. For 6 and 12 columns only
-    // the temporary reduction has extra entries. No FMA or output uses them.
-    constexpr uint L = M * (W == 6 ? 8 : W == 12 ? 16 : W);
+    // Both 16x4 and 8x8 SIMD tiles use 16 float4 accumulators, with the same
+    // reduction per output. Only the 16x4 tile divides widths 20 and 28.
+    constexpr bool quad = Tall || NC == 20 || NC == 28;
+    constexpr uint W = quad ? 4 : NC >= 16 ? 8 : NC;
+    constexpr uint M = quad ? 4 : NC >= 16 ? 2 : 1;
+    // Pad only the temporary butterfly. No FMA or output uses the extra entries.
+    constexpr uint L = M * (W == 6 ? 8 : W > 8 ? 16 : W);
     const uint sr = (sg % (NR / M)) * M;
     const uint sc = (sg / (NR / M)) * W;
     const uint first = group * (4u * NR);
@@ -1739,7 +1741,7 @@ inline void gemv_mc(device const uchar* weights, device const uchar* exceptions,
     mc_finish<M, W, L>(sums, lane, first, sr, sc, rows, flags, sl, y16, y32);
 }
 
-#define STBL_MC(NAME, NC, NR, F11)                                                            \
+#define STBL_MC_LAYOUT(NAME, NC, NR, F11, TALL)                                                \
 kernel void NAME(device const uchar* w [[buffer(0)]],                                         \
                  device const uchar* esc [[buffer(1)]],                                       \
                  device const uchar* x [[buffer(2)]],                                         \
@@ -1754,30 +1756,43 @@ kernel void NAME(device const uchar* w [[buffer(0)]],                           
     threadgroup ushort4 xt[Stage::banks * ((NC + 3) / 4) * 128];                              \
     const GemvBatchMcSlot sl = p.slots[group.y];                                              \
     if (F11 && p.k == 512u)                                                                   \
-        gemv_mc<NC, NR, F11, true>(w, esc + p.exc_offset_bytes, x, y16, y32, sl,              \
+        gemv_mc<NC, NR, F11, true, TALL>(w, esc + p.exc_offset_bytes, x, y16, y32, sl,        \
                                    p.rows, p.k, p.output_flags, group.x, sg, lane, wt, xt);   \
     else                                                                                      \
-        gemv_mc<NC, NR, F11, false>(w, esc + p.exc_offset_bytes, x, y16, y32, sl,             \
+        gemv_mc<NC, NR, F11, false, TALL>(w, esc + p.exc_offset_bytes, x, y16, y32, sl,       \
                                     p.rows, p.k, p.output_flags, group.x, sg, lane, wt, xt);  \
 }
 
+STBL_MC_LAYOUT(gemv_f11_k_batched_mc16_tall_view, 16, 4, true, true)
+STBL_MC_LAYOUT(gemv_f11_k_batched_mc24_tall_view, 24, 4, true, true)
+STBL_MC_LAYOUT(gemv_f11_k_batched_mc32_tall_view, 32, 4, true, true)
+#define STBL_MC(NAME, NC, NR, F11) STBL_MC_LAYOUT(NAME, NC, NR, F11, false)
 STBL_MC(gemv_f11_k_batched_mc2_view, 2, 2, true)
 STBL_MC(gemv_f11_k_batched_mc4_view, 4, 2, true)
 STBL_MC(gemv_f11_k_batched_mc6_view, 6, 2, true)
 STBL_MC(gemv_f11_k_batched_mc8_view, 8, 2, true)
+STBL_MC(gemv_f11_k_batched_mc10_view, 10, 4, true)
 STBL_MC(gemv_f11_k_batched_mc12_view, 12, 4, true)
+STBL_MC(gemv_f11_k_batched_mc14_view, 14, 4, true)
 STBL_MC(gemv_f11_k_batched_mc16_view, 16, 4, true)
+STBL_MC(gemv_f11_k_batched_mc20_view, 20, 4, true)
 STBL_MC(gemv_f11_k_batched_mc24_view, 24, 4, true)
+STBL_MC(gemv_f11_k_batched_mc28_view, 28, 4, true)
 STBL_MC(gemv_f11_k_batched_mc32_view, 32, 4, true)
 STBL_MC(gemv_bf16_k_batched_mc2_view, 2, 2, false)
 STBL_MC(gemv_bf16_k_batched_mc4_view, 4, 2, false)
 STBL_MC(gemv_bf16_k_batched_mc6_view, 6, 2, false)
 STBL_MC(gemv_bf16_k_batched_mc8_view, 8, 2, false)
+STBL_MC(gemv_bf16_k_batched_mc10_view, 10, 4, false)
 STBL_MC(gemv_bf16_k_batched_mc12_view, 12, 4, false)
+STBL_MC(gemv_bf16_k_batched_mc14_view, 14, 4, false)
 STBL_MC(gemv_bf16_k_batched_mc16_view, 16, 4, false)
+STBL_MC(gemv_bf16_k_batched_mc20_view, 20, 4, false)
 STBL_MC(gemv_bf16_k_batched_mc24_view, 24, 4, false)
+STBL_MC(gemv_bf16_k_batched_mc28_view, 28, 4, false)
 STBL_MC(gemv_bf16_k_batched_mc32_view, 32, 4, false)
 #undef STBL_MC
+#undef STBL_MC_LAYOUT
 
 // A panel holds eight rows (or input columns) interleaved at each K.
 // Keep the original BF16 words, including signed zeros and subnormals.

@@ -1687,7 +1687,7 @@ void check_chain(const Dispatcher &disp, const DeviceLayer &layer, const ExpertS
 // individually, including consecutive exceptions and both signs.
 void check_f11_code_quartets(const Dispatcher &disp) {
     constexpr const char *name = "f11_code_quartets";
-    // The final 6-, 12- or 24-column tile wraps around to the first identity columns.
+    // A partial final tile wraps around to the first identity columns.
     constexpr uint32_t n = 512, capacity = n + 31;
     std::vector<fixtures::RoutedExpertWeights> weights(1);
     weights[0].gate_up.resize(2 * n * n);
@@ -1728,7 +1728,8 @@ void check_f11_code_quartets(const Dispatcher &disp) {
     v.exception_length = a.exception_length;
     v.output_flags = kOutputBf16 | kOutputF32;
     const ProjectionBuffers bufs{a.weights, a.exceptions, &x, &y16, &y32};
-    for (uint32_t width : {2u, 4u, 6u, 8u, 12u, 16u, 24u, 32u}) {
+    for (uint32_t width : kGemvMcWidths) {
+        if (is_fine_mc_width(width) && !disp.has_fine_mc_widths()) continue;
         const uint32_t cols = (n + width - 1) / width * width;
         memset(y16.contents(), kCanary, y16.bytes());
         memset(y32.contents(), kCanary, y32.bytes());
@@ -1814,8 +1815,9 @@ void check_mc_projection(const Dispatcher &disp, const ReadyProjection &a, int r
         GemvBatchMcView group{n, 1, rows, k, v.output_flags, v.layout, v.exceptions, &v, sx, sy, sf};
         return disp.encode_gemv_batch_mc(batch, group, &bufs, err, &scratch);
     };
-    for (uint32_t n : {2u, 4u, 6u, 8u, 12u, 16u, 24u, 32u, 96u, 320u, 512u}) {
+    for (uint32_t n : {2u, 4u, 6u, 8u, 10u, 12u, 14u, 16u, 20u, 24u, 28u, 32u, 96u, 320u, 512u}) {
         if (n > cols) break;
+        if (is_fine_mc_width(n) && !disp.has_fine_mc_widths()) continue;
         if (n > 32) memset(panels.contents(), kCanary, panels.bytes());
         if (!disp.begin_batch(batch, err)) return fail(name, err.format());
         const bool ok = n > 32 ? encode(n, panels)
@@ -1958,6 +1960,23 @@ void check_resident_paths(const Dispatcher &disp, const DeviceLayer &layer, Expe
     }
     CHECK(!ws.panels.valid(), name, "short tiles allocated panel scratch");
     if (disp.has_f11_panels()) {
+        // One full panel leaves exactly one standalone tail. Check both
+        // scheduling and rank-preserving outputs with current and older shaders.
+        const bool fine = disp.has_fine_mc_widths();
+        struct PanelTail {
+            uint32_t real, older, current;
+        };
+        for (const auto tail : {PanelTail{9, 12, 10}, PanelTail{13, 16, 14}, PanelTail{17, 24, 20}, PanelTail{25, 32, 28}}) {
+            req.columns = 512 + tail.real;
+            req.inputs = many.slice(0, bytes * req.columns);
+            if (!run_moe_batch(disp, req, ws, err)) return fail(name, err.format());
+            g_submissions += ws.submissions;
+            CHECK(ws.expert_tiles == 8 * 17 && ws.grouped_rows == 8 * (512 + (fine ? tail.current : tail.older)) &&
+                  ws.submissions == 2, name, "unexpected dynamic panel tail");
+            for (uint32_t c = 0; c < req.columns; ++c)
+                CHECK(!memcmp(bytes_of(ws.storage) + ws.outputs.offset_bytes + c * bytes, ref.out.data(), bytes),
+                      name, "dynamic panel tail output mismatch");
+        }
         // Fixed routes put each expert through a panel and a narrow tail.
         // Distinct columns make accidental permutations visible at either stage.
         constexpr uint32_t mixed = 96 + 8;

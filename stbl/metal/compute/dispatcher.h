@@ -196,6 +196,7 @@ public:
     const CompilerSettings &compiler_settings() const;
     bool has_resident_kernels() const;
     bool has_intermediate_mc_widths() const;  // 6, 12 and 24 columns
+    bool has_fine_mc_widths() const;          // 10, 14, 20 and 28 columns
     bool has_f11_panels() const;
     // The BF16 panel shader also widens the multi-column descriptor table.
     bool has_bf16_panels() const;
