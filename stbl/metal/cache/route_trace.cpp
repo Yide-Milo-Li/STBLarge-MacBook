@@ -9,6 +9,7 @@
 #include <cmath>
 #include <memory>
 #include <numeric>
+#include <type_traits>
 
 #include "core/crc32c.h"
 
@@ -396,6 +397,27 @@ bool read_route_trace(const std::string &path, RouteTrace &out, std::string &err
         return false;
     }
     return validate_route_trace(out, error);
+}
+
+RouteTrace trace_head(const RouteTrace &t, uint64_t decode_records) {
+    if (decode_records >= t.decode_records) return t;
+    RouteTrace out;
+    out.header = t.header;
+    out.prefill_records = t.prefill_records;
+    out.decode_records = decode_records;
+    const uint64_t records = out.records();
+    // Each vector is empty or holds a fixed count of values for every record.
+    const auto head = [&](const auto &all, uint64_t per_record) {
+        using Vector = std::decay_t<decltype(all)>;
+        return all.empty() ? Vector() : Vector(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(records * per_record));
+    };
+    out.ids = head(t.ids, static_cast<uint64_t>(t.header.layers) * t.header.top_k);
+    const uint64_t scores = static_cast<uint64_t>(t.header.layers) * t.header.experts;
+    out.lookahead1 = head(t.lookahead1, scores);
+    out.lookahead2 = head(t.lookahead2, scores);
+    out.token_fed = head(t.token_fed, 1);
+    out.token_chosen = head(t.token_chosen, 1);
+    return out;
 }
 
 std::vector<uint32_t> lookahead_top(const RouteTrace &t, uint64_t record, uint32_t layer, uint32_t distance, uint32_t n) {

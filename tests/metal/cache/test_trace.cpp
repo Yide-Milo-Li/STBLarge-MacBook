@@ -252,6 +252,42 @@ void test_tokens() {
     }
 }
 
+// trace_head keeps the header, the prefill records and the first decode records, with whatever
+// the trace holds for them: a head of a trace with tokens still has them, so it stays valid with
+// its sample's name.
+void test_head() {
+    std::string error;
+    for (uint32_t flags : {0u, kTraceLookahead1 | kTraceLookahead2}) {
+        for (bool tokens : {false, true}) {
+            RouteTrace t = make_trace(3, 16, 3, 2, 4, flags, 7);
+            if (tokens) {
+                t.header.sample = "en-story";
+                for (uint64_t r = 0; r < t.records(); ++r) {
+                    t.token_fed.push_back(static_cast<int32_t>(r + 10));
+                    t.token_chosen.push_back(static_cast<int32_t>(r + 11));
+                }
+            }
+            const RouteTrace h = trace_head(t, 3);
+            CHECK(validate_route_trace(h, error));
+            CHECK(h.prefill_records == 2 && h.decode_records == 3 && h.version() == t.version() && h.header.sample == t.header.sample);
+            CHECK(h.header.first_position == 7 && h.header.bias == t.header.bias && h.header.flags == t.header.flags);
+            CHECK(h.ids.size() == 5 * 3 * 3 && std::equal(h.ids.begin(), h.ids.end(), t.ids.begin()));
+            CHECK(h.lookahead1.size() == (flags ? 5u * 3 * 16 : 0u) && std::equal(h.lookahead1.begin(), h.lookahead1.end(), t.lookahead1.begin()));
+            CHECK(h.lookahead2.size() == h.lookahead1.size() && std::equal(h.lookahead2.begin(), h.lookahead2.end(), t.lookahead2.begin()));
+            CHECK(h.token_fed.size() == (tokens ? 5u : 0u) && h.token_chosen.size() == h.token_fed.size());
+            if (tokens) CHECK(h.token_fed.back() == 14 && h.token_chosen.back() == 15);
+            // The head reads back as itself.
+            const std::string p = tmp_path("head.trace");
+            RouteTrace back;
+            CHECK(write_route_trace(p, h, error) && read_route_trace(p, back, error) && same_trace(h, back));
+            // Every decode record, or more than the trace has, is the trace; none leaves the prompt.
+            CHECK(same_trace(trace_head(t, 4), t) && same_trace(trace_head(t, 9), t));
+            const RouteTrace none = trace_head(t, 0);
+            CHECK(validate_route_trace(none, error) && none.records() == 2 && none.ids.size() == 2 * 3 * 3);
+        }
+    }
+}
+
 void test_truncated() {
     const RouteTrace t = make_trace(3, 16, 3, 1, 2, kTraceLookahead1);
     std::string error;
@@ -943,6 +979,7 @@ int main(int argc, char **argv) {
     const std::pair<const char *, void (*)()> tests[] = {
         {"round_trip", test_round_trip},
         {"tokens", test_tokens},
+        {"head", test_head},
         {"truncated", test_truncated},
         {"crc", test_crc},
         {"bad_ids", test_bad_ids},

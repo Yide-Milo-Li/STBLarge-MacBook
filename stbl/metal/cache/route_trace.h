@@ -118,6 +118,11 @@ bool write_route_trace(const std::string &path, const RouteTrace &trace, std::st
 // its header, a record whose position or kind disagrees with its index, and a CRC mismatch.
 bool read_route_trace(const std::string &path, RouteTrace &out, std::string &error);
 
+// The trace up to its first decode_records decode records: the header, every prefill record and
+// those decode records, with their tokens and look-ahead scores. A count at or past the trace's
+// own returns a copy.
+RouteTrace trace_head(const RouteTrace &trace, uint64_t decode_records);
+
 // The n experts the look-ahead guess picks for layer + distance from record's scores on layer's
 // input: the top n of score + bias, ties to the lower id, as the CUDA engine's top_k ranks them.
 // Empty when the trace has no look-ahead at that distance, layer + distance is not below layers,
