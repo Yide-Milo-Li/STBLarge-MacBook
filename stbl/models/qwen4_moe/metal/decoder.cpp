@@ -134,7 +134,12 @@ bool Qwen4Decoder::open(const Dispatcher &dispatcher,
     r->sources_.hash = r->weights_.hash();
     std::string why;
     if (!r->row_files_.open(paths, config.uncached_rows, why)) return refuse(error, "the row files: " + why);
-    r->rows_ = std::make_unique<engine::RowReader>(r->row_files_, config.row_threads);
+    cache::ByteSource *row_source = &r->row_files_;
+    if (config.row_fault_source) {
+        config.row_fault_source->attach(r->row_files_);
+        row_source = config.row_fault_source;
+    }
+    r->rows_ = std::make_unique<engine::RowReader>(*row_source, config.row_threads);
 
     r->routes_.resize(r->layers_);
     r->qsa_entries_.assign(r->layers_, 0);
@@ -284,9 +289,17 @@ void Qwen4Decoder::restart() {
     history_.clear();
 }
 
-bool Qwen4Decoder::encode_routed(uint32_t layer, CommandBatch &batch, ComputeError &err) const {
+bool Qwen4Decoder::encode_routed(uint32_t layer, CommandBatch &batch, ComputeError &err) {
     const LayerArea &a = layout_.layers[layer];
     const uint64_t vec = uint64_t{weights_.shape.hidden} * 2;
+    // Every encode is against slots the lease pins now: ready, holding the routed keys, of the
+    // leased generation. A slot the cache gave to another key since would hold other weights.
+    std::string why;
+    if (lease_.empty() || lease_layer_ != layer || !stream_.ready_slots(lease_, slots_, why)) {
+        err.field = "lease";
+        err.message = lease_.empty() || lease_layer_ != layer ? "no lease of layer " + std::to_string(layer) + "'s routes" : why;
+        return false;
+    }
     MoeSublayerRequest req;
     req.shape = moe_shape();
     req.parts = kMoePartRouted | kMoePartCombine;
@@ -435,15 +448,22 @@ bool Qwen4Decoder::fail(uint32_t layer, const char *stage, const std::string &wh
     return false;
 }
 
+bool Qwen4Decoder::release_routes(std::string &error) {
+    if (lease_.empty()) return true;
+    if (!lease_read_) {
+        error = "the batch that reads the routed slots of layer " + std::to_string(lease_layer_) + " has not completed";
+        return false;
+    }
+    stream_.cache().release(lease_);
+    return true;
+}
+
 bool Qwen4Decoder::submit(uint32_t layer, bool reads_slots, const Encode &encode, DecodeTokenReport &report, std::string &error) {
     CommandBatch batch;
     ComputeError cerr;
     for (uint32_t attempt = 0;; ++attempt) {
         const auto start = Clock::now();
         if (!disp_.begin_batch(batch, cerr)) return fail(layer, "encode", cerr.format(), error);
-        std::string why;
-        // A replaced binding invalidates the whole submission: check the pinned slots again.
-        if (attempt && !stream_.ready_slots(lease_, slots_, why)) return fail(layer, "slots", why, error);
         if (!encode(batch, cerr)) return fail(layer, "encode", cerr.format(), error);
         report.encode_us += us_since(start);
         if (reads_slots && hook_) hook_(position_, layer - 1, attempt, slots_);
@@ -453,6 +473,8 @@ bool Qwen4Decoder::submit(uint32_t layer, bool reads_slots, const Encode &encode
     }
     GemvTiming timing;
     if (!disp_.wait(batch, timing, cerr)) return fail(layer, "wait", cerr.format(), error, true);
+    if (wait_fault_ && !wait_fault_(position_, layer)) return fail(layer, "wait", "injected: the completion was not reported", error, true);
+    if (reads_slots) lease_read_ = true;
     ++report.batches;
     report.dispatches += timing.dispatches;
     report.gpu_us += timing.gpu_seconds * 1e6;
@@ -490,7 +512,7 @@ bool Qwen4Decoder::step(int64_t token, int32_t &next, DecodeTokenReport &report,
         const engine::RowWait waited = rows_->wait(ticket, config_.row_wait_ms, why);
         report.row_wait_us += us_since(start);
         if (waited == engine::RowWait::kReady) return true;
-        return fail(layer, "rows", waited == engine::RowWait::kTimedOut ? "timed out" : why, error);
+        return fail(layer, "rows", waited == engine::RowWait::kTimedOut ? "timed out after " + std::to_string(config_.row_wait_ms) + " ms" : why, error);
     };
     if (!await_rows(embed_ticket, 0)) return false;
     for (uint32_t st = 1; st < s.streams; ++st) memcpy(embedding + st * vec, embedding, static_cast<size_t>(vec));
@@ -506,7 +528,7 @@ bool Qwen4Decoder::step(int64_t token, int32_t &next, DecodeTokenReport &report,
         };
         if (!submit(layer, layer > 0, first, report, error)) return false;
         auto start = Clock::now();
-        if (layer > 0) slots_cache.release(lease_);
+        if (!release_routes(why)) return fail(layer, "release", why, error);
         report.lookup_us += us_since(start);
         if (split) {
             start = Clock::now();
@@ -528,6 +550,7 @@ bool Qwen4Decoder::step(int64_t token, int32_t &next, DecodeTokenReport &report,
         cache::ExpertKey keys[kMaxRoutedExperts];
         for (uint32_t rank = 0; rank < s.top_k; ++rank) keys[rank] = cache::ExpertKey{0, layer, routes_[layer].expert_ids[rank]};
         if (!slots_cache.acquire(keys, s.top_k, lease_, why)) return fail(layer, "acquire", why, error);
+        lease_layer_ = layer, lease_read_ = false;
         bool stalled = false;
         for (const cache::LeasedSlot &slot : lease_.slots()) {
             if (!slot.cached) ++report.demand_misses;
@@ -565,7 +588,7 @@ bool Qwen4Decoder::step(int64_t token, int32_t &next, DecodeTokenReport &report,
     };
     if (!submit(layers_, true, head, report, error)) return false;
     auto start = Clock::now();
-    slots_cache.release(lease_);
+    if (!release_routes(why)) return fail(layers_, "release", why, error);
     report.lookup_us += us_since(start);
 
     // The first largest logit, as the engine's greedy step takes it.

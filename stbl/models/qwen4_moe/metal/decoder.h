@@ -31,6 +31,7 @@
 #include <string>
 #include <vector>
 
+#include "metal/cache/fault_source.h"
 #include "metal/cache/posix_files.h"
 #include "metal/compute/dense.h"
 #include "metal/compute/dispatcher.h"
@@ -62,6 +63,9 @@ struct Qwen4DecoderConfig {
     unsigned row_threads = 4;
     // F_NOCACHE for the row reads on macOS, as the expert cache reads.
     bool uncached_rows = true;
+    // A test's injection (metal/cache/fault_source.h): when set, the rows are read through it.
+    // It must outlive the decoder.
+    stbl::metal::cache::FaultSource *row_fault_source = nullptr;
 };
 
 // Where one site of the gated residual keeps its vectors, as byte offsets into the work buffer.
@@ -163,9 +167,11 @@ public:
     uint64_t position() const { return position_; }
 
     // Feeds one token at the next position. `next` is the first largest logit. On failure
-    // `error` names the position, the layer and the stage (rows, encode, commit, wait, select,
-    // acquire, prefetch, load, slots, head); the slots a batch of uncertain completion may still read are
-    // quarantined, any others released, and the decoder takes no more tokens.
+    // `error` names the position, the layer and the stage (rows, encode, commit, wait, release,
+    // select, acquire, prefetch, load, slots, head); the slots a batch of uncertain completion
+    // may still read are quarantined, any others released, and the decoder takes no more tokens.
+    // A token outside the vocabulary and a position past the context are refused before
+    // anything is touched, and the sequence can go on.
     bool step(int64_t token, int32_t &next, DecodeTokenReport &report, std::string &error);
 
     // The logits of the last step: shape().vocab BF16 words, valid until the next step.
@@ -179,6 +185,18 @@ public:
     // batch. Needs a stream with a prefetch round; `max` is that round.
     using RouteGuess = std::function<uint32_t(uint64_t position, uint32_t layer, uint32_t *experts, uint32_t max)>;
     void set_route_guess(RouteGuess guess) { guess_ = std::move(guess); }
+
+    // Called after each batch has completed, with the layer the batch begins (the layer count
+    // for the head). A false return stands for a Dispatcher::wait that failed: the decoder then
+    // does not know whether the batch still runs. For fault tests.
+    using WaitFault = std::function<bool(uint64_t position, uint32_t layer)>;
+    void set_wait_fault(WaitFault fault) { wait_fault_ = std::move(fault); }
+
+    // Ends the pins of the routed slots the decoder holds. Refused until the batch that reads
+    // them has completed: a released slot may be evicted and overwritten under a submission in
+    // flight. The decoder calls this itself after that batch; a test calls it earlier to see
+    // the refusal. Nothing to release is not an error.
+    bool release_routes(std::string &error);
 
     const ModelShape &shape() const { return weights_.shape; }
     const Qwen4DecoderConfig &config() const { return config_; }
@@ -199,6 +217,8 @@ public:
     const stbl::metal::compute::DeviceBuffer &moe_residents() const { return residents_; }
     uint64_t weight_bytes() const { return weight_bytes_; }
     stbl::metal::engine::RowStats row_stats() const { return rows_->stats(); }
+    // Where the rows are read from. A range's file_id is the file's index in the reader's byte source.
+    const TokenRowSources &row_sources() const { return sources_; }
 
 private:
     struct SiteWeights {
@@ -219,7 +239,7 @@ private:
     stbl::metal::compute::DeviceSpan at(uint64_t offset) const { return {&work_, offset}; }
     MoeSublayerShape moe_shape() const;
 
-    bool encode_routed(uint32_t layer, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err) const;
+    bool encode_routed(uint32_t layer, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err);
     bool encode_entry(uint32_t layer, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err) const;
     bool encode_attention(uint32_t layer, bool front, bool back, stbl::metal::compute::CommandBatch &batch,
                           stbl::metal::compute::ComputeError &err);
@@ -259,9 +279,12 @@ private:
     std::vector<uint32_t> qsa_entries_;
     int64_t ngram_rows_[kNgramRows] = {};
     stbl::metal::cache::RouteLease lease_;  // of the layer whose routed experts the next batch reads
+    uint32_t lease_layer_ = 0;
+    bool lease_read_ = false;  // the batch that reads the leased slots has completed
     std::vector<ReadyExpertSlot> slots_;
     CommitHook hook_;
     RouteGuess guess_;
+    WaitFault wait_fault_;
     bool failed_ = false;
 };
 
