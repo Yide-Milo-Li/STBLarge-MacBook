@@ -1,0 +1,887 @@
+// Whole tokens through the Metal decoder (models/qwen4_moe/metal/decoder.h).
+//
+//   decode KERNELS DENSE QWEN4 --ckpt DIR --ids FILE [options]
+//
+// KERNELS, DENSE and QWEN4 are kernels.metal, kernels_dense.metal and kernels_qwen4.metal. DIR is
+// the checkpoint, with its stores beside it as DIR.f11 and DIR.f11res. FILE holds token IDs, one
+// a line: the first --forced of them are fed as they are, later positions take the decoder's
+// own prediction. Where FILE holds the token after a position, the prediction is compared with
+// it and the first difference is reported; that comparison is not a failure.
+//
+//   --mode correct   (default) every --check-every'th position from --check-from on is checked:
+//                    each operation of each layer against the ordered host reference computed
+//                    from the vectors the device read, under the rules of
+//                    docs/metal/numerical-contract.md (dense_checks.h and
+//                    tests/metal/compute/sublayer_compare.h). The MoE sublayers run fully traced.
+//                    Fails on the first unexplained value. The whole-token host decode
+//                    (reference/host_decode.h) runs the same tokens beside it, and the run reports
+//                    how many positions gave the same logits and the same prediction: the device's
+//                    functions are a few ULP from the host's, so this is a count and not a failure.
+//                    --no-host leaves it out.
+//   --mode time      no checks and no trace: the wall time of each token and its parts.
+//   --tokens N       positions to run (default: every ID of FILE)
+//   --forced N       IDs fed as they are (default: all of FILE)
+//   --pair gd|scalar the routed experts' kernels (default gd where the device is qualified,
+//                    else scalar). A pair that was asked for and is not in effect is refused.
+//   --capacity N     slots of the expert cache (default 2048), --readers N (default 8)
+//   --context N      positions the QSA caches are laid out for (default 4096)
+//   --digest FILE    writes position, token fed, prediction and a hash of the logits of every
+//                    position, for runs that must give the same bits
+//   --routes FILE    writes the routes of every position and layer
+//   --oracle FILE    a --routes file of an earlier run of the same IDs: layer L + 1's routes are
+//                    hinted to the cache while layer L loads
+//   --stale-binding POS:LAYER:COUNT
+//                    binds one routed slot of that layer again before the first COUNT commits of
+//                    the batch that reads it, at that position. COUNT 1 must end in one rebuilt
+//                    batch and the same bits; COUNT 2 must fail the token at its commit.
+//   --mock           a CPU stand-in of the dispatcher: no qualified pair
+//   --any-shape      a small model for the stand-in: the shape of DIR's config.json
+//   --write-fixture  writes such a model to DIR (with --any-shape builds only) and exits
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <sstream>
+#include <stdexcept>
+
+#include "metal/compute/reference.h"
+#include "metal/weights/store.h"
+#include "models/qwen4_moe/metal/decode_weights.h"
+#include "models/qwen4_moe/metal/decoder.h"
+#include "models/qwen4_moe/metal/f11_policy.h"
+#include "models/qwen4_moe/metal/reference/host_decode.h"
+
+#include "dense_checks.h"
+#include "sublayer_compare.h"
+
+using namespace stbl::metal::compute;
+using namespace stbl::models::qwen4_moe::metal;
+namespace ref = stbl::models::qwen4_moe::metal::reference;
+namespace weights = stbl::metal::weights;
+namespace fx = stbl::metal::compute::fixtures;
+using namespace decode_checks;
+
+namespace {
+
+#define REQUIRE(call) do { if (!(call)) throw std::runtime_error(std::string(#call) + " " + err.format()); } while (0)
+
+struct Args {
+    std::string kernels, dense, qwen4, ckpt, ids, mode = "correct", pair, digest, routes, oracle;
+    size_t tokens = 0, forced = SIZE_MAX, check_every = 1, check_from = 0;
+    uint32_t capacity = 2048, readers = 8;
+    uint64_t context = 4096;
+    bool mock = false, any_shape = false, write_fixture = false, host = true;
+    uint64_t stale_pos = 0;
+    uint32_t stale_layer = 0, stale_count = 0;
+};
+
+const std::string kRoot = "model.language_model.";
+
+std::string layer_name(uint32_t layer) { return kRoot + "layers." + std::to_string(layer) + "."; }
+
+// ---- The checkpoint's words for the reference
+
+struct HostModel {
+    ModelShape s;
+    ref::WeightSource *source = nullptr;
+
+    const uint16_t *w(const std::string &name, size_t count) const {
+        std::string why;
+        const uint16_t *p = source->words(name, count, why);
+        check(p != nullptr, why);
+        return p;
+    }
+    size_t all() const { return size_t{s.streams} * s.hidden; }
+
+    Site site(const std::string &prefix, bool inject) const {
+        Site site;
+        site.norm_w = w(prefix + "hc_norm.weight", all());
+        site.down_w = w(prefix + "input_mix_weight_down.weight", s.lowrank * all());
+        site.up_w = w(prefix + "input_mix_weight_up.weight", all() * s.lowrank);
+        if (inject) site.inject_w = w(prefix + "block_inject_weight.weight", s.streams * all());
+        return site;
+    }
+    GdnTensors gdn(uint32_t layer) const {
+        const std::string a = layer_name(layer) + "linear_attn.";
+        const size_t d = s.hidden, ch = ref::gdn_channels(s), v = size_t{s.value_heads} * s.linear_dim;
+        GdnTensors t;
+        t.qkv = w(a + "in_proj_qkv.weight", ch * d), t.z = w(a + "in_proj_z.weight", v * d);
+        t.a = w(a + "in_proj_a.weight", s.value_heads * d), t.b = w(a + "in_proj_b.weight", s.value_heads * d);
+        t.out = w(a + "out_proj.weight", d * v), t.conv = w(a + "conv1d.weight", ch * 4);
+        t.a_log = w(a + "A_log", s.value_heads), t.dt_bias = w(a + "dt_bias", s.value_heads), t.norm = w(a + "norm.weight", s.linear_dim);
+        return t;
+    }
+    QsaTensors qsa(uint32_t layer) const {
+        const std::string a = layer_name(layer) + "self_attn.";
+        const size_t d = s.hidden, hd = s.head_dim, id = s.index_dim;
+        QsaTensors t;
+        t.q = w(a + "q_proj.weight", 2 * s.heads * hd * d), t.k = w(a + "k_proj.weight", s.kv_heads * hd * d);
+        t.v = w(a + "v_proj.weight", s.kv_heads * hd * d), t.o = w(a + "o_proj.weight", d * s.heads * hd);
+        t.index_qk = w(a + "indexer.index_qk_proj.weight", (s.index_heads + 1) * id * d);
+        t.q_norm = w(a + "q_norm.weight", hd), t.k_norm = w(a + "k_norm.weight", hd);
+        t.index_q_norm = w(a + "indexer.q_layernorm.weight", id), t.index_k_norm = w(a + "indexer.k_layernorm.weight", id);
+        return t;
+    }
+    PleTensors ple() const {
+        const std::string p = layer_name(s.ple_layer) + "ple.";
+        PleTensors t;
+        t.key = w(p + "key_proj.weight", all() * s.hidden), t.value = w(p + "value_proj.weight", size_t{s.hidden} * s.hidden);
+        t.norm_key = w(p + "norm_key.weight", all()), t.norm_query = w(p + "norm_query.weight", all());
+        t.norm_conv = w(p + "norm_conv.weight", all()), t.conv = w(p + "conv1d.weight", all() * 4);
+        return t;
+    }
+};
+
+// ---- What the checks need from before a step
+
+struct Snapshot {
+    std::vector<Words> gdn_history;
+    std::vector<Floats> gdn_state;
+    std::vector<QsaState> qsa;
+    Words ple_ring;
+};
+
+struct QsaSizes {
+    size_t qrow, kvrow, slot;
+    explicit QsaSizes(const ModelShape &s)
+        : qrow(size_t{s.heads} * s.head_dim), kvrow(size_t{s.kv_heads} * s.head_dim), slot(size_t{s.index_heads + 1} * s.index_dim) {}
+};
+
+// The part of a QSA layer's state a step at position `positions` - 1 may have written or read.
+QsaState qsa_state(const Qwen4Decoder &d, uint32_t layer, uint64_t positions) {
+    const ModelShape &s = d.shape();
+    const DecodeLayout &lay = d.layout();
+    const QsaSizes n(s);
+    const uint64_t base = lay.state[layer];
+    QsaState st;
+    st.keys = words(d.state(), base + lay.qsa_state.keys, positions * n.kvrow);
+    st.values = words(d.state(), base + lay.qsa_state.values, positions * n.kvrow);
+    st.ring = words(d.state(), base + lay.qsa_state.ring, 4 * n.slot);
+    st.pooled = words(d.state(), base + lay.qsa_state.pooled, positions / 4 * s.index_dim);
+    return st;
+}
+
+Snapshot snapshot(const Qwen4Decoder &d) {
+    const ModelShape &s = d.shape();
+    const DecodeLayout &lay = d.layout();
+    const uint32_t layers = static_cast<uint32_t>(s.qsa.size());
+    Snapshot snap;
+    snap.gdn_history.resize(layers), snap.gdn_state.resize(layers), snap.qsa.resize(layers);
+    for (uint32_t i = 0; i < layers; ++i) {
+        if (s.qsa[i]) {
+            snap.qsa[i] = qsa_state(d, i, d.position());
+        } else {
+            snap.gdn_history[i] = words(d.state(), lay.state[i] + lay.gdn_state.history, 3 * size_t{ref::gdn_channels(s)});
+            snap.gdn_state[i] = floats(d.state(), lay.state[i] + lay.gdn_state.recurrent,
+                                       size_t{s.value_heads} * s.linear_dim * s.linear_dim);
+        }
+    }
+    snap.ple_ring = words(d.state(), lay.ple_ring, size_t{kPleRingRows} * s.streams * s.hidden);
+    return snap;
+}
+
+// ---- One checked token
+
+struct MoeStats {
+    uint64_t flushed_elements = 0;
+    uint32_t silu_ulp = 0, sig_ulp = 0, sig_rounds_apart = 0;
+};
+
+// What one site left in the work buffer. `out`, `n_next` and `trace_next` are the fused
+// write-back's, which is the only form the decoder runs.
+SiteResult site_result(const Qwen4Decoder &d, const SiteArea &a, bool inject, uint64_t out, const SiteArea *next) {
+    const ModelShape &s = d.shape();
+    const HcMixLayout &mix = d.layout().mix;
+    const size_t all = size_t{s.streams} * s.hidden;
+    const DeviceBuffer &w = d.work();
+    SiteResult r;
+    r.n = words(w, a.n, all), r.trace = floats(w, a.trace, 8);
+    r.down = words(w, a.mix + mix.down, s.lowrank), r.act = words(w, a.mix + mix.act, s.lowrank);
+    r.silu = floats(w, a.mix + mix.silu, s.lowrank), r.gate = words(w, a.mix + mix.gate, all);
+    r.sig = floats(w, a.mix + mix.sig, all + s.streams), r.x = words(w, a.x, s.hidden);
+    if (inject) r.inject = words(w, a.mix + mix.inject, s.streams), r.inj = words(w, a.inj, s.streams);
+    if (inject) r.out = r.out_fused = words(w, out, all);
+    if (next) {
+        r.n_next = r.n_fused = words(w, next->n, all);
+        r.trace_next = r.trace_fused = floats(w, next->trace, 8);
+    }
+    return r;
+}
+
+void check_gdn(const Qwen4Decoder &d, const HostModel &m, uint32_t layer, uint64_t pos, const Snapshot &before, Tally &t) {
+    const ModelShape &s = d.shape();
+    const DecodeLayout &lay = d.layout();
+    const LayerArea &a = lay.layers[layer];
+    const GdnLayout &g = lay.gdn;
+    const DeviceBuffer &w = d.work();
+    const size_t ch = ref::gdn_channels(s), v = size_t{s.value_heads} * s.linear_dim, keys = size_t{s.key_heads} * s.linear_dim;
+    GdnResult r;
+    r.qkv = words(w, a.body + g.qkv, ch), r.z = words(w, a.body + g.z, v);
+    r.a = words(w, a.body + g.a, s.value_heads), r.b = words(w, a.body + g.b, s.value_heads);
+    r.conv = words(w, a.body + g.conv, ch), r.silu = floats(w, a.body + g.silu, ch);
+    r.q = floats(w, a.body + g.q, keys), r.k = floats(w, a.body + g.k, keys);
+    r.inv_norm = floats(w, a.body + g.inv_norm, 2 * s.key_heads);
+    r.funcs = floats(w, a.body + g.funcs, size_t{s.value_heads} * kGdnFunctions);
+    r.beta = words(w, a.body + g.beta, s.value_heads), r.o = words(w, a.body + g.o, v);
+    r.gated = words(w, a.body + g.gated, v), r.inv_rms = floats(w, a.body + g.inv_rms, s.value_heads);
+    r.sig = floats(w, a.body + g.sig, v), r.out = words(w, a.att, s.hidden);
+    r.history = words(d.state(), lay.state[layer] + lay.gdn_state.history, 3 * ch);
+    r.state = floats(d.state(), lay.state[layer] + lay.gdn_state.recurrent, v * s.linear_dim);
+    const Words x = words(w, a.attn.x, s.hidden);
+    t.add(check_gdn_step(s, m.gdn(layer), x.data(), pos, before.gdn_history[layer], before.gdn_state[layer], r));
+}
+
+void check_qsa(const Qwen4Decoder &d, const HostModel &m, uint32_t layer, uint64_t pos, const Snapshot &before, Tally &t) {
+    const ModelShape &s = d.shape();
+    const DecodeLayout &lay = d.layout();
+    const LayerArea &a = lay.layers[layer];
+    const QsaLayout &q = lay.qsa;
+    const DeviceBuffer &w = d.work();
+    const QsaSizes n(s);
+    QsaResult r;
+    r.entries = d.qsa_entries(layer);
+    r.qraw = words(w, a.body + q.qraw, 2 * n.qrow), r.kraw = words(w, a.body + q.kraw, n.kvrow);
+    r.q = words(w, a.body + q.q, n.qrow), r.iq = words(w, a.body + q.iq, size_t{s.index_heads} * s.index_dim);
+    r.mean = words(w, a.body + q.mean, s.index_dim);
+    r.rope = words(w, a.body + q.rope, s.rotary_dim);
+    const Words group_row = words(w, a.body + q.rope + q.rope_stride, s.rotary_dim);
+    r.rope.insert(r.rope.end(), group_row.begin(), group_row.end());
+    r.inv_rms = floats(w, a.body + q.inv_rms, s.heads + s.kv_heads + s.index_heads + 1);
+    r.scores = floats(w, a.body + q.scores, (pos + 1) / 4);
+    r.blocks.resize(size_t{r.entries} * kQsaBlockWords);
+    if (!r.blocks.empty()) memcpy(r.blocks.data(), static_cast<const uint8_t *>(w.contents()) + a.body + q.blocks, r.blocks.size() * 4);
+    r.o = words(w, a.body + q.o, n.qrow), r.out = words(w, a.att, s.hidden);
+    r.trace = floats(w, a.body + q.trace, size_t{s.heads} * r.entries * kQsaTraceValues);
+    r.sig = floats(w, a.body + q.sig, n.qrow);
+    r.closed = floats(w, a.body + q.closed, n.qrow + s.heads);
+    r.after = qsa_state(d, layer, pos + 1);
+    const Words x = words(w, a.attn.x, s.hidden);
+    t.add(check_qsa_step(s, m.qsa(layer), x.data(), pos, before.qsa[layer], r));
+}
+
+void check_ple(const Qwen4Decoder &d, const HostModel &m, const std::vector<int64_t> &history, uint64_t pos, const Snapshot &before, Tally &t) {
+    const ModelShape &s = d.shape();
+    const DecodeLayout &lay = d.layout();
+    const LayerArea &a = lay.layers[s.ple_layer];
+    const PleLayout &p = lay.ple;
+    const DeviceBuffer &w = d.work();
+    const size_t all = size_t{s.streams} * s.hidden, part = s.hidden / kNgramRows;
+    const std::string table = layer_name(s.ple_layer) + "ple.ple_embedding.";
+
+    // The rows the reader fetched: the table rows the hash names, and their bytes in the shards.
+    std::string why;
+    QwNgramHash hash;
+    hash.mult = m.source->integers(table + "layer_multipliers", 3, why);
+    hash.off = m.source->integers(table + "ngram_heads_offsets", 16, why);
+    hash.vsz = m.source->integers(table + "ngram_heads_vocab_sizes", 16, why);
+    check(hash.mult && hash.off && hash.vsz, why);
+    hash.ngram = 3, hash.heads = 8, hash.eos = s.eos;
+    int64_t want_rows[kNgramRows];
+    hash.rows(history.data(), static_cast<int64_t>(pos), want_rows);
+    const Words rows = words(w, a.rows, s.hidden);
+    Words want(s.hidden);
+    for (uint32_t i = 0; i < kNgramRows; ++i) {
+        ++t.values;
+        if (want_rows[i] != d.ngram_rows()[i]) t.fail("n-gram row index", i);
+        const uint16_t *shard = m.w(table + "ngram_embedding.shard_" + std::to_string(want_rows[i] / s.ngram_rows) + ".weight",
+                                    size_t{s.ngram_rows} * part);
+        memcpy(want.data() + i * part, shard + static_cast<size_t>(want_rows[i] % s.ngram_rows) * part, part * 2);
+    }
+    exact(t, "n-gram rows", rows, want);
+
+    PleResult r;
+    r.key = words(w, a.ple + p.key, all), r.value = words(w, a.ple + p.value, s.hidden);
+    r.gated = words(w, a.ple + p.gated, all), r.out = words(w, a.ple_out, all);
+    r.ring = words(d.state(), lay.ple_ring, size_t{kPleRingRows} * all);
+    r.trace = floats(w, a.ple + p.trace, size_t{s.streams} * kPleTraceValues);
+    r.conv = floats(w, a.ple + p.conv, all), r.silu = floats(w, a.ple + p.silu, all);
+    const Words x = words(w, a.h, all);
+    t.add(check_ple_step(s, m.ple(), x.data(), rows.data(), pos, before.ple_ring, r));
+}
+
+// The traced MoE sublayer of a layer against its host reference from the checkpoint's words.
+void check_moe(const Qwen4Decoder &d, const HostModel &m, uint32_t layer, Tally &t, MoeStats &stats) {
+    const ModelShape &s = d.shape();
+    const DecodeLayout &lay = d.layout();
+    const LayerArea &a = lay.layers[layer];
+    const size_t hidden = s.hidden, inter = s.inter, shared_inter = s.shared_inter;
+    const std::string mlp = layer_name(layer) + "mlp.";
+    MoeSublayerShape shape;
+    shape.routed.hidden = static_cast<int32_t>(hidden), shape.routed.inter = static_cast<int32_t>(inter);
+    shape.routed.num_experts = s.experts, shape.routed.top_k = s.top_k, shape.shared_inter = static_cast<int32_t>(shared_inter);
+
+    fx::SublayerImage run;
+    run.shape = shape;
+    run.layout = lay.moe;
+    const uint8_t *scratch = static_cast<const uint8_t *>(d.work().contents()) + a.moe;
+    run.scratch.assign(scratch, scratch + lay.moe.total_bytes);
+    run.out = words(d.work(), a.moe_out, hidden);
+    const float device_sig = fx::traced_sig_f32(run);
+
+    const auto copy = [&](const std::string &name, size_t count, size_t from = 0, size_t total = 0) {
+        const uint16_t *p = m.w(name, total ? total : count);
+        return Words(p + from, p + from + count);
+    };
+    const Words router = copy(mlp + "gate.weight", s.experts * hidden);
+    fx::SharedExpertWeights shared;
+    shared.gate = copy(mlp + "shared_expert.gate_proj.weight", shared_inter * hidden);
+    shared.up = copy(mlp + "shared_expert.up_proj.weight", shared_inter * hidden);
+    shared.down = copy(mlp + "shared_expert.down_proj.weight", hidden * shared_inter);
+    shared.gate_row = copy(mlp + "shared_expert_gate.weight", hidden);
+    const RouteSelection &routes = d.routes(layer);
+    std::vector<fx::RoutedExpertWeights> experts(s.top_k);
+    const size_t gate_up = 2 * inter * hidden, down = hidden * inter;
+    for (uint32_t rank = 0; rank < s.top_k; ++rank) {
+        const size_t e = routes.expert_ids[rank];
+        experts[rank].expert_id = routes.expert_ids[rank];
+        experts[rank].gate_up = copy(mlp + "experts.gate_up_proj", gate_up, e * gate_up, s.experts * gate_up);
+        experts[rank].down = copy(mlp + "experts.down_proj", down, e * down, s.experts * down);
+    }
+    const Words x = words(d.work(), a.mlp.x, hidden);
+
+    // The reference routes by its own arithmetic from its own logits. An expert it routes that
+    // the device did not is missing from `experts`, and the reference refuses.
+    fx::SublayerReference host;
+    ++t.values;
+    if (!fx::moe_sublayer_ref(shape, router, shared, experts, x.data(), nullptr, host, &device_sig)) {
+        t.fail("moe routes of layer " + std::to_string(layer), 0, "the reference routes another expert");
+        return;
+    }
+    for (uint32_t rank = 0; rank < s.top_k; ++rank) {
+        ++t.values;
+        if (host.routes.expert_ids[rank] != routes.expert_ids[rank] || f32_bits(host.routes.weights[rank]) != f32_bits(routes.weights[rank])) {
+            t.fail("moe route of layer " + std::to_string(layer), rank);
+        }
+    }
+    fx::SublayerImage want = fx::reference_image(run, host);
+    want.flushed = fx::flushed_tails(shape, host);
+    fx::ImageDifference diff;
+    fx::ExpStageDistance exp;
+    fx::UnderflowFlushes flushes;
+    for (const fx::Region &region : fx::sublayer_regions(lay.moe, shape)) t.values += region.values * region.vectors;
+    t.values += hidden;
+    if (fx::first_image_difference(want, run, {}, {}, diff, &exp, &flushes)) {
+        t.fail("moe of layer " + std::to_string(layer), static_cast<size_t>(diff.element), diff.text);
+    }
+    const uint64_t flushed = flushes.elements_ftz + flushes.elements_ftz_daz;
+    t.underflow += flushed, stats.flushed_elements += flushed;
+    t.ulp_silu = std::max(t.ulp_silu, exp.silu_max_ulp), t.ulp_sigmoid = std::max(t.ulp_sigmoid, exp.sig_ulp);
+    stats.silu_ulp = std::max(stats.silu_ulp, exp.silu_max_ulp), stats.sig_ulp = std::max(stats.sig_ulp, exp.sig_ulp);
+    if (exp.sig_rounds_apart) ++t.anchored, ++stats.sig_rounds_apart;
+}
+
+// Every operation of the last step, from the vectors the device read.
+Tally check_token(const Qwen4Decoder &d, const HostModel &m, const Snapshot &before, const std::vector<int64_t> &history, int32_t next,
+                  MoeStats &moe) {
+    const ModelShape &s = d.shape();
+    const DecodeLayout &lay = d.layout();
+    const DeviceBuffer &w = d.work();
+    const uint64_t pos = history.size() - 1;
+    const uint32_t layers = static_cast<uint32_t>(s.qsa.size());
+    const size_t all = size_t{s.streams} * s.hidden;
+    Tally t;
+
+    // The embedding row in each of the four streams.
+    const uint16_t *row = m.w(kRoot + "embed_tokens.weight", size_t{s.vocab} * s.hidden) + static_cast<size_t>(history.back()) * s.hidden;
+    Words embedded;
+    for (uint32_t st = 0; st < s.streams; ++st) embedded.insert(embedded.end(), row, row + s.hidden);
+    exact(t, "embedding", words(w, lay.layers[0].h, all), embedded);
+
+    const Site mixer = m.site(kRoot + "hyper_connection_mixer.", false);
+    for (uint32_t i = 0; i < layers; ++i) {
+        const LayerArea &a = lay.layers[i];
+        const bool ple = i == s.ple_layer, last = i + 1 == layers;
+        const std::string base = layer_name(i);
+        if (ple) check_ple(d, m, history, pos, before, t);
+        const Words h = words(w, ple ? a.ple_out : a.h, all), att = words(w, a.att, s.hidden);
+        const Words res = words(w, a.res, all), moe_out = words(w, a.moe_out, s.hidden);
+
+        Site attn = m.site(base + "attn_hyper_connection.", true), mlp = m.site(base + "mlp_hyper_connection.", true);
+        attn.order = i == 0 || ple ? ref::NormOrder::kColumns : ref::NormOrder::kPacks;
+        attn.h = h.data(), attn.o = att.data(), attn.next_norm_w = mlp.norm_w;
+        t.add(check_site(s, attn, site_result(d, a.attn, true, a.res, &a.mlp)));
+        if (s.qsa[i]) check_qsa(d, m, i, pos, before, t);
+        else check_gdn(d, m, i, pos, before, t);
+
+        // The MoE's write-back lands in the next layer's streams and carries that layer's norm,
+        // except before the n-gram layer.
+        mlp.order = ref::NormOrder::kPacks;
+        mlp.h = res.data(), mlp.o = moe_out.data();
+        const SiteArea *next = last ? &lay.final_site : i + 1 == s.ple_layer ? nullptr : &lay.layers[i + 1].attn;
+        const Site after = last ? mixer : next ? m.site(layer_name(i + 1) + "attn_hyper_connection.", true) : Site{};
+        mlp.next_norm_w = next ? after.norm_w : nullptr;
+        t.add(check_site(s, mlp, site_result(d, a.mlp, true, last ? lay.final_h : lay.layers[i + 1].h, next)));
+        check_moe(d, m, i, t, moe);
+    }
+
+    const Words final_h = words(w, lay.final_h, all);
+    Site head = mixer;
+    head.order = ref::NormOrder::kPacks;
+    head.h = final_h.data();
+    const SiteResult final_site = site_result(d, lay.final_site, false, 0, nullptr);
+    t.add(check_site(s, head, final_site));
+    Words logits(s.vocab);
+    ref::gemv_rounded(m.w("lm_head.weight", size_t{s.vocab} * s.hidden), s.vocab, s.hidden, final_site.x.data(), logits.data(), 0);
+    exact(t, "logits", Words(d.logits(), d.logits() + s.vocab), logits);
+    ++t.values;
+    if (ref::greedy_token(d.logits(), s.vocab) != next) t.fail("first largest logit", static_cast<size_t>(next));
+    return t;
+}
+
+// ---- A small model for the CPU stand-in
+
+#ifdef STBL_DECODE_FIXTURE
+ModelShape fixture_shape() {
+    ModelShape s;
+    s.hidden = 2048, s.vocab = 128, s.experts = 32, s.top_k = 4, s.inter = 512, s.shared_inter = 512;
+    s.streams = 4, s.lowrank = 32, s.key_heads = 2, s.value_heads = 4, s.linear_dim = 32;
+    s.heads = 4, s.kv_heads = 2, s.head_dim = 32, s.rotary_dim = 16;
+    s.index_heads = 2, s.index_dim = 32, s.index_budget = 8, s.index_ratio = 4;
+    s.ple_layer = 1, s.ngram_parts = 2, s.ngram_rows = 64, s.eos = 3, s.eps = 1e-6f, s.rope_theta = 1e7f;
+    s.qsa = {false, false, true, false};
+    return s;
+}
+
+// The fixture as a checkpoint directory the converters take: one shard, its index and a
+// config.json config_shape reads the shape back from. The expert tensors of layer 0 appear a
+// second time under the MTP group's names, which the store's registry expects.
+void write_fixture(const std::string &dir) {
+    const ModelShape s = fixture_shape();
+    struct Entry {
+        std::string name, dtype, shape;
+        uint64_t bytes;
+        float scale;
+        std::string same_as;
+    };
+    std::vector<Entry> entries;
+    const auto ends = [](const std::string &name, const char *tail) {
+        const size_t n = strlen(tail);
+        return name.size() >= n && !name.compare(name.size() - n, n, tail);
+    };
+    for (const DecodeTensor &t : decode_tensors(s)) {
+        Entry e;
+        e.name = t.name;
+        e.dtype = t.kind == WeightKind::kHash ? "I64" : "BF16";
+        e.bytes = t.kind == WeightKind::kHash ? 8 : 2;
+        for (size_t i = 0; i < t.shape.size(); ++i) {
+            e.shape += (i ? "," : "") + std::to_string(t.shape[i]);
+            e.bytes *= t.shape[i];
+        }
+        // Projections keep the output of a unit input near one whatever their width.
+        e.scale = 0.08f * std::sqrt(256.0f / static_cast<float>(std::max<uint32_t>(t.shape.back(), 256)));
+        if (ends(t.name, "norm.weight") || ends(t.name, "norm_key.weight") || ends(t.name, "norm_query.weight") ||
+            ends(t.name, "norm_conv.weight") || ends(t.name, "layernorm.weight")) {
+            e.scale = 0.25f;
+        } else if (ends(t.name, "conv1d.weight") || ends(t.name, "A_log")) {
+            e.scale = 0.5f;
+        } else if (ends(t.name, "dt_bias") || t.kind == WeightKind::kEmbedding || t.kind == WeightKind::kNgram) {
+            e.scale = 1.0f;
+        }
+        entries.push_back(e);
+        if (t.kind == WeightKind::kExpert && t.name.find("layers.0.") != std::string::npos) {
+            e.same_as = e.name;
+            e.name = "mtp." + t.name.substr(kRoot.size());
+            entries.push_back(e);
+        }
+    }
+    std::ostringstream header, index;
+    header << "{";
+    index << "{\"weight_map\": {";
+    uint64_t at = 0;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const Entry &e = entries[i];
+        header << (i ? "," : "") << "\"" << e.name << "\":{\"dtype\":\"" << e.dtype << "\",\"shape\":[" << e.shape << "],\"data_offsets\":["
+               << at << "," << at + e.bytes << "]}";
+        index << (i ? "," : "") << "\"" << e.name << "\": \"model.safetensors\"";
+        at += e.bytes;
+    }
+    header << "}";
+    index << "}}";
+    std::string h = header.str();
+    while ((8 + h.size()) % 8 != 0) h += ' ';
+    const uint64_t hlen = h.size();
+    std::ofstream shard(dir + "/model.safetensors", std::ios::binary);
+    shard.write(reinterpret_cast<const char *>(&hlen), 8);
+    shard << h;
+    const int64_t mult[3] = {0x5851f42d4c957f2dLL, -0x14057b7ef767814fLL, 0x2545f4914f6cdd1dLL};
+    for (const Entry &e : entries) {
+        if (e.dtype == "I64") {
+            std::vector<int64_t> v;
+            for (int i = 0; i < 16; ++i) v.push_back(ends(e.name, "ngram_heads_offsets") ? i * 8 : 7);
+            if (ends(e.name, "layer_multipliers")) v.assign(mult, mult + 3);
+            shard.write(reinterpret_cast<const char *>(v.data()), static_cast<std::streamsize>(e.bytes));
+            continue;
+        }
+        const std::string &seed = e.same_as.empty() ? e.name : e.same_as;
+        const Words words = make_dense_bf16_vec(e.bytes / 2, std::hash<std::string>{}(seed), e.scale);
+        shard.write(reinterpret_cast<const char *>(words.data()), static_cast<std::streamsize>(e.bytes));
+    }
+    check(shard.good(), "cannot write " + dir + "/model.safetensors");
+    std::ofstream(dir + "/model.safetensors.index.json") << index.str();
+    std::ostringstream config;
+    config << "{\"model_type\": \"qwen4_moe\", \"architectures\": [\"Qwen4MoeForConditionalGeneration\"], \"text_config\": {"
+           << "\"hidden_size\": " << s.hidden << ", \"vocab_size\": " << s.vocab << ", \"num_hidden_layers\": " << s.qsa.size()
+           << ", \"mtp_num_hidden_layers\": 1, \"num_experts\": " << s.experts << ", \"num_experts_per_tok\": " << s.top_k
+           << ", \"moe_intermediate_size\": " << s.inter << ", \"shared_expert_intermediate_size\": " << s.shared_inter
+           << ", \"hc_count\": 4, \"hc_lowrank\": " << s.lowrank << ", \"linear_num_key_heads\": " << s.key_heads
+           << ", \"linear_num_value_heads\": " << s.value_heads << ", \"linear_key_head_dim\": " << s.linear_dim
+           << ", \"linear_value_head_dim\": " << s.linear_dim << ", \"linear_conv_kernel_dim\": 4, \"num_attention_heads\": " << s.heads
+           << ", \"num_key_value_heads\": " << s.kv_heads << ", \"head_dim\": " << s.head_dim << ", \"indexer_n_heads\": " << s.index_heads
+           << ", \"indexer_head_dim\": " << s.index_dim << ", \"indexer_budget\": " << s.index_budget
+           << ", \"indexer_compress_ratio\": 4, \"indexer_kv_heads\": 1, \"output_gate_type\": \"sigmoid\", \"ple_conv_kernel_size\": 4"
+           << ", \"ple_embed_dim\": " << s.hidden << ", \"ngram_size\": 3, \"heads_per_ngram\": 8, \"split_ngram_parts\": " << s.ngram_parts
+           << ", \"eos_token_id\": " << s.eos << ", \"rms_norm_eps\": 0.000001, \"ple_layer_ids\": [" << s.ple_layer + 1
+           << "], \"layer_types\": [";
+    for (size_t i = 0; i < s.qsa.size(); ++i) config << (i ? ", " : "") << (s.qsa[i] ? "\"full_attention\"" : "\"linear_attention\"");
+    config << "], \"rope_parameters\": {\"partial_rotary_factor\": " << double(s.rotary_dim) / s.head_dim << ", \"rope_theta\": 10000000}}}";
+    std::ofstream(dir + "/config.json") << config.str();
+    // Tokens that repeat, hold the segment token and run past the indexer's budget.
+    std::ofstream ids(dir + "/ids.txt");
+    for (uint32_t i = 0; i < 40; ++i) ids << (i % 9 == 4 ? s.eos : (i * 37 + (i / 7) * 11) % s.vocab) << "\n";
+    std::cout << "wrote " << entries.size() << " tensors, " << at << " bytes\n";
+}
+#endif
+
+// ---- The run
+
+uint64_t fnv1a(const void *data, size_t bytes) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < bytes; ++i) h = (h ^ static_cast<const uint8_t *>(data)[i]) * 0x100000001b3ull;
+    return h;
+}
+
+struct Series {
+    std::vector<double> v;
+    void add(double x) { v.push_back(x); }
+    double at(double q) const {
+        if (v.empty()) return 0.0;
+        std::vector<double> s = v;
+        std::sort(s.begin(), s.end());
+        return s[std::min(s.size() - 1, static_cast<size_t>(q * static_cast<double>(s.size())))];
+    }
+    double mean() const {
+        double sum = 0.0;
+        for (double x : v) sum += x;
+        return v.empty() ? 0.0 : sum / static_cast<double>(v.size());
+    }
+};
+
+int run(const Args &args) {
+    ComputeError err;
+    std::string why;
+    const bool correct = args.mode == "correct";
+    check(correct || args.mode == "time", "--mode takes correct or time");
+
+    std::unique_ptr<Dispatcher> disp;
+    REQUIRE(Dispatcher::create(args.kernels, "", disp, err));
+    REQUIRE(load_decode_libraries(*disp, args.dense, args.qwen4, err));
+
+    weights::Error werr;
+    std::unique_ptr<weights::WeightStore> store;
+    const weights::ExpectedSpec spec = args.any_shape ? weights::qwen4_moe_registry_spec() : weights::qwen4_moe_production_spec();
+    if (!weights::WeightStore::open(args.ckpt, weights::StorePaths{args.ckpt + ".f11", args.ckpt + ".f11res"}, spec, store, werr)) {
+        throw std::runtime_error("the store: " + werr.format());
+    }
+    const auto opened = std::chrono::steady_clock::now();
+    DecodeWeights staged;
+    if (args.any_shape) {
+#ifdef STBL_DECODE_FIXTURE
+        CkptMeta meta;
+        check(meta.open(args.ckpt, why), "config: " + why);
+        ModelShape shape;
+        REQUIRE(config_shape(meta, shape, err));
+        StDir files;
+        check(files.open(args.ckpt, why), why);
+        const StTensor *shard = files.tensor(layer_name(shape.ple_layer) + "ple.ple_embedding.ngram_embedding.shard_0.weight");
+        check(shard && shard->dims.size() == 2, "unexpected n-gram shard");
+        shape.ngram_rows = static_cast<uint32_t>(shard->dims[1]);
+        REQUIRE(stage_decode_fixture(*disp, *store, shape, staged, err));
+#else
+        throw std::runtime_error("--any-shape needs a build with STBL_DECODE_FIXTURE");
+#endif
+    } else {
+        REQUIRE(stage_decode_weights(*disp, *store, staged, err));
+    }
+    const ModelShape s = staged.shape;
+
+    // The pair in effect, as the policy binds it for this device and shape.
+    MoeSublayerRequest probe;
+    probe.shape.routed.hidden = static_cast<int32_t>(s.hidden), probe.shape.routed.inter = static_cast<int32_t>(s.inter);
+    probe.shape.routed.num_experts = s.experts, probe.shape.routed.top_k = s.top_k;
+    probe.shape.shared_inter = static_cast<int32_t>(s.shared_inter);
+    const RoutedShape routed = probe.shape.routed;
+    F11Policy::selected(*disp).bind(probe);
+    const bool qualified = probe.gate_up_variant.decode != kF11ControlVariant.decode || probe.down_variant.decode != kF11ControlVariant.decode;
+    check(args.pair.empty() || args.pair == "gd" || args.pair == "scalar", "--pair takes gd or scalar");
+    if (args.pair == "gd" && !qualified) throw std::runtime_error("the pair gd is not qualified for this device and shape");
+    if (args.pair == "scalar") F11Policy::scalar().bind(probe);
+    const std::string pair = args.pair == "scalar" || !qualified ? "scalar" : "gd";
+
+    ExpertStreamConfig stream_config;
+    stream_config.shape = routed;
+    stream_config.capacity = args.capacity;
+    stream_config.readers = args.readers;
+    stream_config.prefetch_round = args.oracle.empty() ? 0 : s.top_k;
+    stream_config.sample_store = false;  // the staging above has just verified the sample
+    std::unique_ptr<ExpertStream> stream;
+    if (!ExpertStream::open(*disp, *store, stream_config, stream, why)) throw std::runtime_error("the expert stream: " + why);
+
+    Qwen4DecoderConfig config;
+    config.context = args.context;
+    config.gate_up_variant = probe.gate_up_variant;
+    config.down_variant = probe.down_variant;
+    if (correct) config.moe_trace = kMoeTraceF32 | kMoeTraceTerms | kMoeTraceGated;
+    std::unique_ptr<Qwen4Decoder> decoder;
+    if (!Qwen4Decoder::open(*disp, *store, *stream, std::move(staged), config, decoder, why)) throw std::runtime_error("the decoder: " + why);
+    const double open_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - opened).count();
+    std::cout << "decode open pair " << pair << " layers " << s.qsa.size() << " capacity " << args.capacity << " readers " << args.readers
+              << " context " << args.context << " weights_bytes " << decoder->weight_bytes() << " work_bytes "
+              << decoder->layout().work_bytes << " state_bytes " << decoder->layout().state_bytes << " open_s " << open_s << (args.mock ? " mock" : "") << "\n";
+
+    std::vector<int64_t> ids;
+    {
+        std::ifstream in(args.ids);
+        for (int64_t id; in >> id;) ids.push_back(id);
+    }
+    check(!ids.empty(), "no token IDs in " + args.ids);
+    const size_t tokens = args.tokens ? args.tokens : ids.size(), forced = std::min(args.forced, ids.size());
+    check(forced > 0, "--forced 0 leaves nothing to start from");
+    check(tokens <= args.context, "--tokens exceeds --context");
+
+    // An earlier run's routes, hinted a layer ahead.
+    std::vector<uint32_t> oracle;
+    const size_t layers = s.qsa.size();
+    if (!args.oracle.empty()) {
+        std::ifstream in(args.oracle);
+        for (uint32_t v; in >> v;) oracle.push_back(v);
+        check(oracle.size() >= tokens * layers * s.top_k, "the oracle holds fewer routes than the run takes");
+        decoder->set_route_guess([&](uint64_t position, uint32_t layer, uint32_t *experts, uint32_t max) {
+            const uint32_t count = std::min(max, s.top_k);
+            for (uint32_t i = 0; i < count; ++i) experts[i] = oracle[(position * layers + layer) * s.top_k + i];
+            return count;
+        });
+    }
+
+    // The same bytes bound again: the binding is replaced by an equal one, which is enough to
+    // invalidate the batch encoded against the old one.
+    uint32_t injections = 0;
+    if (args.stale_count) {
+        check(args.stale_pos < tokens && args.stale_layer < layers, "--stale-binding names a position or a layer the run does not have");
+        decoder->set_commit_hook([&](uint64_t position, uint32_t layer, uint32_t attempt, const std::vector<ReadyExpertSlot> &slots) {
+            if (position != args.stale_pos || layer != args.stale_layer || attempt >= args.stale_count || slots.empty()) return;
+            const StoreSlotCatalog::Entry *e = stream->catalog().entry(stbl::metal::cache::ExpertKey{0, layer, slots[0].expert_id});
+            ComputeError cerr;
+            const bool bound = e && disp->bind_f11_k_block(const_cast<DeviceBuffer &>(stream->slots()),
+                                                           F11KBinding{slots[0].gate_up.weights_slice.offset_bytes, e->blocks[0].rows,
+                                                                       e->blocks[0].k, e->blocks[0].exception_base,
+                                                                       e->blocks[0].exception_length},
+                                                           stream->config().block_check, cerr);
+            check(bound, "stale binding injection: " + cerr.format());
+            ++injections;
+        });
+    }
+
+    std::unique_ptr<ref::WeightSource> source;
+    HostModel model;
+    if (correct) {
+        source = ref::open_checkpoint(args.ckpt, why);
+        check(source != nullptr, why);
+        model.s = s, model.source = source.get();
+    }
+    ref::HostDecoder host;
+    const bool with_host = correct && args.host;
+    if (with_host) check(host.open(s, *source, 0, why), why);
+    uint64_t host_logits = 0, host_tokens = 0;
+    int64_t host_first = -1;
+    float host_distance = 0.0f;
+    std::ofstream digest, routes_out;
+    if (!args.digest.empty()) digest.open(args.digest);
+    if (!args.routes.empty()) routes_out.open(args.routes);
+
+    Tally total;
+    MoeStats moe;
+    Series wall, gpu, batch, read_wait, row_wait, select, lookup, encode, head;
+    uint64_t checked = 0, compared = 0, agreed = 0, hits = 0, misses = 0, prefetch_hits = 0, stalled = 0, dispatches = 0, batches = 0;
+    uint64_t rebuilt = 0;
+    std::vector<uint64_t> hashes;
+    int64_t first_difference = -1;
+    std::vector<int64_t> history;
+    int32_t next = -1;
+    const stbl::metal::cache::CacheStats cache_before = stream->cache().stats();
+    for (size_t pos = 0; pos < tokens; ++pos) {
+        const int64_t token = pos < forced ? ids[pos] : next;
+        const bool checking = correct && pos >= args.check_from && (pos - args.check_from) % args.check_every == 0;
+        Snapshot before;
+        if (checking) {
+            before = snapshot(*decoder);
+            // What a traced sublayer leaves between its values is compared with the reference's fill.
+            uint8_t *work = static_cast<uint8_t *>(decoder->work().contents());
+            for (const LayerArea &a : decoder->layout().layers) memset(work + a.moe, fx::kRunScratchCanary, decoder->layout().moe.total_bytes);
+        }
+        DecodeTokenReport report;
+        if (!decoder->step(token, next, report, why)) {
+            if (args.stale_count < 2 || pos != args.stale_pos) throw std::runtime_error(why);
+            // The second refusal is not rebuilt: the token fails at its commit and the decoder ends.
+            check(why.find("stage commit") != std::string::npos && why.find("f11_binding") != std::string::npos && injections == 2,
+                  "the stale binding failed another way: " + why);
+            check(!decoder->step(token, next, report, why) && why.find("takes no more") != std::string::npos, "a failed decoder took a token");
+            const stbl::metal::cache::CacheStats after = stream->cache().stats();
+            check(after.quarantined_slots == 0, "a refused commit quarantined slots");
+            std::cout << "PASS decode: a binding replaced twice failed the token at its commit\n";
+            return 0;
+        }
+        history.push_back(token);
+        rebuilt += report.rebuilt_batches;
+        hashes.push_back(fnv1a(decoder->logits(), size_t{s.vocab} * 2));
+        if (with_host) {
+            ref::StepResult want;
+            check(host.step(token, want, nullptr, why), why);
+            const uint16_t *got = decoder->logits();
+            bool same = true;
+            for (uint32_t i = 0; i < s.vocab; ++i) {
+                if (got[i] == want.logits[i]) continue;
+                same = false;
+                host_distance = std::max(host_distance, std::fabs(bf16_to_f32(got[i]) - bf16_to_f32(want.logits[i])));
+            }
+            host_logits += same, host_tokens += want.next == next;
+            if (want.next != next && host_first < 0) host_first = static_cast<int64_t>(pos);
+        }
+        wall.add(report.wall_us), gpu.add(report.gpu_us), batch.add(report.batch_us), read_wait.add(report.read_wait_us);
+        row_wait.add(report.row_wait_us), select.add(report.select_us), lookup.add(report.lookup_us), encode.add(report.encode_us);
+        head.add(report.head_us);
+        hits += report.hits, misses += report.demand_misses, prefetch_hits += report.prefetch_hits, stalled += report.stalled_layers;
+        dispatches += report.dispatches, batches += report.batches;
+        if (checking) {
+            const Tally t = check_token(*decoder, model, before, history, next, moe);
+            total.add(t);
+            ++checked;
+            if (t.unexplained) {
+                total.print("decode");
+                throw std::runtime_error("unexplained difference at position " + std::to_string(pos));
+            }
+        }
+        if (pos + 1 < ids.size()) {
+            ++compared;
+            if (next == ids[pos + 1]) ++agreed;
+            else if (first_difference < 0) first_difference = static_cast<int64_t>(pos);
+        }
+        if (digest.is_open()) {
+            digest << pos << " " << token << " " << next << " " << std::hex << hashes.back() << std::dec << "\n";
+        }
+        if (routes_out.is_open()) {
+            for (uint32_t layer = 0; layer < layers; ++layer) {
+                for (uint32_t rank = 0; rank < s.top_k; ++rank) routes_out << decoder->routes(layer).expert_ids[rank] << (rank + 1 == s.top_k ? "\n" : " ");
+            }
+        }
+        if (!correct && pos < 4) {
+            std::cout << "decode token " << pos << " wall_us " << report.wall_us << " gpu_us " << report.gpu_us << " read_wait_us "
+                      << report.read_wait_us << " misses " << report.demand_misses << "\n";
+        }
+    }
+    check(args.stale_count != 1 || (injections == 1 && rebuilt == 1), "the stale binding did not end in one rebuilt batch");
+    check(args.stale_count < 2, "the stale binding did not fail its token");
+    check(args.stale_count || rebuilt == 0, "a batch was rebuilt without an injection");
+    const stbl::metal::cache::CacheStats cache_after = stream->cache().stats();
+
+    // A new sequence gives the first one's bits: nothing of the states and rings is left over.
+    decoder->restart();
+    for (size_t pos = 0; pos < std::min<size_t>(tokens, 3); ++pos) {
+        DecodeTokenReport report;
+        int32_t again = -1;
+        if (!decoder->step(history[pos], again, report, why)) throw std::runtime_error(why);
+        check(fnv1a(decoder->logits(), size_t{s.vocab} * 2) == hashes[pos], "position " + std::to_string(pos) + " differs after a restart");
+    }
+    const stbl::metal::engine::RowStats rows = decoder->row_stats();
+    const uint64_t lookups = hits + misses + prefetch_hits;
+
+    std::cout << "decode tokens " << tokens << " forced " << forced << " compared " << compared << " agreed " << agreed
+              << " first_difference " << first_difference << " last_prediction " << next << "\n";
+    std::cout << "decode cache lookups " << lookups << " hits " << hits << " prefetch_hits " << prefetch_hits << " misses " << misses
+              << " stalled_layers " << stalled << " read_bytes " << cache_after.read_bytes - cache_before.read_bytes << " evictions "
+              << cache_after.evictions - cache_before.evictions << " peak_pinned " << cache_after.peak_pinned_slots << " quarantined "
+              << cache_after.quarantined_slots << "\n";
+    std::cout << "decode rows " << rows.rows << " failed " << rows.failed << " read_bytes " << rows.read_bytes << "\n";
+    std::cout << "decode batches_per_token " << static_cast<double>(batches) / static_cast<double>(tokens) << " dispatches_per_token "
+              << static_cast<double>(dispatches) / static_cast<double>(tokens) << " rebuilt " << rebuilt << "\n";
+    const auto line = [&](const char *name, const Series &x) {
+        std::cout << "decode time " << name << " us median " << x.at(0.5) << " mean " << x.mean() << " p95 " << x.at(0.95) << " max "
+                  << x.at(1.0) << "\n";
+    };
+    line("wall", wall), line("gpu", gpu), line("batch", batch), line("read_wait", read_wait), line("row_wait", row_wait);
+    line("select", select), line("lookup", lookup), line("encode", encode), line("head", head);
+    if (correct) {
+        total.print("decode");
+        std::cout << "decode checked " << checked << " moe silu_ulp " << moe.silu_ulp << " sigmoid_ulp " << moe.sig_ulp << " sigmoid_rounds_apart "
+                  << moe.sig_rounds_apart << " flushed_elements " << moe.flushed_elements << "\n";
+        check(checked > 0 && total.unexplained == 0, "unexplained differences");
+        if (with_host) {
+            std::cout << "decode host positions " << tokens << " same_logits " << host_logits << " same_prediction " << host_tokens
+                      << " first_other_prediction " << host_first << " largest_logit_distance " << host_distance << "\n";
+        }
+        std::cout << "PASS decode: " << checked << " of " << tokens << " positions checked operation by operation\n";
+    } else {
+        std::cout << "PASS decode: " << tokens << " positions timed\n";
+    }
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char **argv) try {
+    check(argc >= 4, "expected kernels.metal, kernels_dense.metal and kernels_qwen4.metal");
+    Args args;
+    args.kernels = argv[1], args.dense = argv[2], args.qwen4 = argv[3];
+    for (int i = 4; i < argc; ++i) {
+        const std::string arg = argv[i];
+        const auto value = [&] {
+            check(i + 1 < argc, arg + " needs a value");
+            return std::string(argv[++i]);
+        };
+        if (arg == "--mock") args.mock = true;
+        else if (arg == "--any-shape") args.any_shape = true;
+        else if (arg == "--write-fixture") args.write_fixture = true;
+        else if (arg == "--no-host") args.host = false;
+        else if (arg == "--ckpt") args.ckpt = value();
+        else if (arg == "--ids") args.ids = value();
+        else if (arg == "--mode") args.mode = value();
+        else if (arg == "--pair") args.pair = value();
+        else if (arg == "--digest") args.digest = value();
+        else if (arg == "--routes") args.routes = value();
+        else if (arg == "--oracle") args.oracle = value();
+        else if (arg == "--tokens") args.tokens = std::stoul(value());
+        else if (arg == "--forced") args.forced = std::stoul(value());
+        else if (arg == "--check-every") args.check_every = std::stoul(value());
+        else if (arg == "--check-from") args.check_from = std::stoul(value());
+        else if (arg == "--stale-binding") {
+            const std::string v = value();
+            unsigned long long pos = 0;
+            unsigned layer = 0, count = 0;
+            check(sscanf(v.c_str(), "%llu:%u:%u", &pos, &layer, &count) == 3 && count > 0, "--stale-binding takes POS:LAYER:COUNT");
+            args.stale_pos = pos, args.stale_layer = layer, args.stale_count = count;
+        }
+        else if (arg == "--capacity") args.capacity = static_cast<uint32_t>(std::stoul(value()));
+        else if (arg == "--readers") args.readers = static_cast<uint32_t>(std::stoul(value()));
+        else if (arg == "--context") args.context = std::stoull(value());
+        else throw std::runtime_error("unknown argument " + arg);
+    }
+    check(!args.ckpt.empty(), "--ckpt is required");
+    check(args.check_every > 0, "--check-every takes a positive count");
+    if (args.write_fixture) {
+#ifdef STBL_DECODE_FIXTURE
+        write_fixture(args.ckpt);
+        return 0;
+#else
+        throw std::runtime_error("--write-fixture needs a build with STBL_DECODE_FIXTURE");
+#endif
+    }
+    check(!args.ids.empty(), "--ids is required");
+    return run(args);
+} catch (const std::exception &e) {
+    std::cerr << "FAILED " << e.what() << "\n";
+    return 1;
+}

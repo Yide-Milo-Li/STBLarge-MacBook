@@ -17,9 +17,11 @@ DENSE := $(COMMON) $(addprefix $(MODEL)/,gated_residual.cpp gdn.cpp qsa.cpp ple.
     ../compute/dense.cpp ../compute/reference.cpp
 ROWS := row_reader.cpp $(MODEL)/token_rows.cpp ../cache/posix_files.cpp ../cache/fault_source.cpp $(REFERENCE)
 DENSE_KERNELS := ../compute/kernels.metal ../compute/kernels_dense.metal $(MODEL)/kernels_qwen4.metal
+DECODER := $(DECODE) $(addprefix $(MODEL)/,decoder.cpp gated_residual.cpp gdn.cpp qsa.cpp ple.cpp token_rows.cpp \
+    reference/dense_ref.cpp reference/host_decode.cpp) ../compute/dense.cpp row_reader.cpp
 
 .PHONY: test-host test-metal test-guards test-sanitize test-stage test-stage-sanitize converters test-reference \
-    test-reference-sanitize test-reference-compare test-dense test-rows test-rows-sanitize
+    test-reference-sanitize test-reference-compare test-dense test-rows test-rows-sanitize decode
 $(BUILD):
 	mkdir -p "$@"
 
@@ -104,3 +106,14 @@ test-rows: $(BUILD)/test_rows
 
 test-rows-sanitize: $(BUILD)/san_rows
 	"$<" $(ROWARGS)
+
+$(BUILD)/decode: $(TEST)/decode.cpp $(DECODER) ../compute/dispatcher.mm $(HEADERS) $(TEST)/dense_checks.h $(DENSE_KERNELS) Makefile | $(BUILD)
+	$(CXX) $(FLAGS) -fobjc-arc $< $(DECODER) ../compute/dispatcher.mm -framework Foundation -framework Metal -o "$@"
+
+# Whole tokens on the device from the token IDs in IDS (one a line). MODE=correct checks every
+# operation of every CHECK_EVERY'th position against the host reference; MODE=time times the
+# tokens. ARGS passes further options of tests/metal/decode/decode.cpp.
+decode: $(BUILD)/decode
+	test -n "$(CKPT)" && test -n "$(IDS)"
+	"$<" $(DENSE_KERNELS) --ckpt "$(CKPT)" --ids "$(IDS)" --mode $(or $(MODE),correct) \
+	    $(if $(TOKENS),--tokens $(TOKENS)) $(if $(CHECK_EVERY),--check-every $(CHECK_EVERY)) $(ARGS)
