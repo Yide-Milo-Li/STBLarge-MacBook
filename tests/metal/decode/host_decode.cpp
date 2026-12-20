@@ -1,20 +1,29 @@
 // Runs the whole-token host decode over a checkpoint directory and writes its stages to a file,
 // for compare_reference.py. The tokens come from a file, one a position from position 0.
 //
-//   host_decode --ckpt DIR --ids FILE --out FILE [--stages a,b,...] [--from POS] [--threads N]
-//               [--force FILE --force-from POS] [--any-shape] [--eager]
+//   host_decode --ckpt DIR --ids FILE --out FILE [--stages a,b,...] [--from POS] [--at POS,...] [--threads N]
+//               [--force FILE --force-from POS [--force-layers N --force-layers-from POS]]
+//               [--any-shape] [--eager]
 //
 // --force replaces every layer's input by another implementation's stream at the positions the
 // file covers: BF16 words [position][layer][streams * hidden], the stream after each layer, for
-// positions --force-from onwards. Layer 0 keeps the embedding.
+// positions --force-from onwards. Layer 0 keeps the embedding. Positions outside the file run
+// on the decode's own streams.
+// --force-layers N replaces, from position --force-layers-from on (default --force-from), only
+// the inputs of layers 1 to N: the layers from N on compute from what layer N - 1 of the file
+// left. N equal to the number of layers includes the final mixer. It narrows down where a
+// changed prediction comes from (compare_reference.py --trace).
+// Stages are written from position --from on and at the positions --at lists.
 // --any-shape takes the sizes from config.json without requiring those of Qwen4-35B-A3B.
 // --eager computes the routed experts' sum and the attention as Transformers' eager
 // implementations do (DecodeForms), for a capture made with them.
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -31,10 +40,13 @@ namespace {
 struct Forced : StepForcing {
     std::vector<uint16_t> words;
     int64_t from = 0, positions = 0;
+    int64_t partial_from = 0;  // from here on only the inputs of layers 1 to partial_layers
+    int partial_layers = -1;   // -1: all layers
     size_t layers = 0, row = 0;
 
     const uint16_t *layer_input(int64_t pos, int layer) override {
         if (layer == 0 || pos < from || pos >= from + positions) return nullptr;
+        if (partial_layers >= 0 && pos >= partial_from && layer > partial_layers) return nullptr;
         return words.data() + (static_cast<size_t>(pos - from) * layers + static_cast<size_t>(layer - 1)) * row;
     }
 };
@@ -58,7 +70,9 @@ std::vector<std::string> split(const std::string &list) {
 int main(int argc, char **argv) {
     std::string ckpt, ids_path, out_path, force_path;
     std::vector<std::string> stages = {"stream", "router_logits", "routes", "route_weights", "qsa_tokens", "qsa_scores", "logits"};
-    int64_t from = 0, force_from = 0;
+    std::set<int64_t> at;
+    int64_t from = 0, force_from = 0, partial_from = -1;
+    int partial_layers = -1;
     unsigned threads = 0;
     bool any_shape = false;
     DecodeForms forms;
@@ -73,14 +87,21 @@ int main(int argc, char **argv) {
         else if (arg == "--out") out_path = value();
         else if (arg == "--stages") stages = split(value());
         else if (arg == "--from") from = atoll(value().c_str());
+        else if (arg == "--at") {
+            for (const auto &item : split(value())) at.insert(atoll(item.c_str()));
+        }
         else if (arg == "--threads") threads = static_cast<unsigned>(atoi(value().c_str()));
         else if (arg == "--force") force_path = value();
         else if (arg == "--force-from") force_from = atoll(value().c_str());
+        else if (arg == "--force-layers") partial_layers = atoi(value().c_str());
+        else if (arg == "--force-layers-from") partial_from = atoll(value().c_str());
         else if (arg == "--any-shape") any_shape = true;
         else if (arg == "--eager") forms.eager_experts = forms.eager_attention = true;
         else fail("unknown argument " + arg);
     }
     if (ckpt.empty() || ids_path.empty() || out_path.empty()) fail("--ckpt, --ids and --out are required");
+    if ((partial_layers >= 0 || partial_from >= 0) && force_path.empty()) fail("--force-layers needs --force");
+    if (partial_from >= 0 && partial_layers < 0) fail("--force-layers-from needs --force-layers");
 
     CkptMeta meta;
     std::string err;
@@ -109,6 +130,9 @@ int main(int argc, char **argv) {
     if (!force_path.empty()) {
         forced.from = force_from;
         forced.layers = shape.qsa.size();
+        if (partial_layers > static_cast<int>(forced.layers)) fail("--force-layers is larger than the number of layers");
+        forced.partial_layers = partial_layers;
+        forced.partial_from = partial_from >= 0 ? partial_from : force_from;
         forced.row = static_cast<size_t>(shape.streams) * shape.hidden;
         std::ifstream in(force_path, std::ios::binary | std::ios::ate);
         const auto bytes = static_cast<size_t>(in.tellg());
@@ -129,13 +153,28 @@ int main(int argc, char **argv) {
     if (!file.open(out_path, stages, err)) fail(err);
     StepResult result;
     for (size_t pos = 0; pos < ids.size(); ++pos) {
-        StageSink *sink = static_cast<int64_t>(pos) >= from ? &file : nullptr;
+        StageSink *sink = static_cast<int64_t>(pos) >= from || at.count(static_cast<int64_t>(pos)) ? &file : nullptr;
         if (!decoder.step(ids[pos], result, sink, err, force_path.empty() ? nullptr : &forced)) fail(err);
         printf("position %zu token %lld next %d\n", pos, static_cast<long long>(ids[pos]), result.next);
         fflush(stdout);
     }
     if (!file.close()) fail("cannot write " + out_path);
-    printf("PASS %zu positions, %zu layers%s%s\n", ids.size(), shape.qsa.size(), force_path.empty() ? "" : ", layer inputs forced",
-           forms.eager_experts ? ", eager forms" : "");
+    // Say which positions were forced: a file shorter than the token IDs leaves the rest free.
+    std::string forcing;
+    if (!force_path.empty()) {
+        const int64_t first = std::max<int64_t>(forced.from, 0);
+        const int64_t last = std::min<int64_t>(forced.from + forced.positions, static_cast<int64_t>(ids.size())) - 1;
+        if (last < first) {
+            forcing = ", no position in the forced file's range";
+        } else {
+            forcing = ", layer inputs forced at positions " + std::to_string(first) + " to " + std::to_string(last);
+            if (partial_layers >= 0 && forced.partial_from <= last) {
+                forcing += " (from position " + std::to_string(std::max(forced.partial_from, first)) + " only layers 1 to " +
+                           std::to_string(partial_layers) + ")";
+            }
+            if (first > 0 || last + 1 < static_cast<int64_t>(ids.size())) forcing += ", the other positions free";
+        }
+    }
+    printf("PASS %zu positions, %zu layers%s%s\n", ids.size(), shape.qsa.size(), forcing.c_str(), forms.eager_experts ? ", eager forms" : "");
     return 0;
 }
