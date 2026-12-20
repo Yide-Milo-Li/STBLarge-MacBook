@@ -30,7 +30,7 @@ cache.release(lease);                                // after the LAST batch tha
 
 A lease that is dropped without `release` or `quarantine` keeps its pins until the cache is destroyed.
 
-`pinned_routes` is the number of route sets a caller keeps pinned at once, and the cache refuses a capacity below `top_k × pinned_routes + prefetch_round`. The replay pins one set at a time, because the batch that reads layer L's slots completes before layer L + 1's routes are known. A decode loop that keeps two layers' experts in flight needs 2, which is the default.
+`pinned_routes` is the number of route sets a caller keeps pinned at once, and the cache refuses a capacity below `top_k × pinned_routes + prefetch_round`. The default replay pins one set at a time, because the batch that reads layer L's slots completes before layer L + 1's routes are known. A decode loop that keeps two layers' experts in flight needs 2, which is the default. The optional [offline window](moe-replay.md#offline-replay-of-known-routes) requires exact future routes from a trace.
 
 The cache holds the main group only. MTP experts are refused as keys and stay outside it.
 
@@ -73,7 +73,7 @@ From the [report](phase3-m5pro.md), the [replay's measurements](moe-replay.md#me
 | A demand read, in token time | about 1 ms each at 17 a token |
 | Both binds of a load with 320 / 2,048 / 6,857 slots bound | 5 to 6 / 18 / 39 to 57 µs |
 
-The per-token times of the MoE sublayers, with and without misses, are in the report.
+The archived costs above predate two changes to demand loads. The reader now checks each large block with three independent CRC32C chains on little-endian arm64 with CRC instructions. The dispatcher indexes validated blocks by offset. It invalidates the overlapping predecessor, if any, and the entries starting inside the written range. Lookup and commit still check binding metadata and generation tokens. See the [paired comparison](moe-replay.md#comparing-load-paths) for the updated costs.
 
 ## Defaults and their reasons
 
@@ -178,7 +178,6 @@ Once the benchmark interface can decode the same samples, run [checks 1 and 2](.
 
 - **Real route traces.** None has been captured, so the eviction policy, the prefetch default, the F11-against-BF16 storage question and every hit rate are undecided. The capture recipe is in [route-trace.md](route-trace.md); the [simulator](cache-sim.md) and the replay take a captured trace as they are. Phase 4 will produce real routes on the Mac itself.
 - **The cache's capacity**, once the memory of KV, recurrent state and n-gram rows is known.
-- **The dispatcher's binding table is searched linearly.** Binds and encoding slow down with the number of bound slots (the last row of the cost table; encoding rose from 0.95 to 1.45 ms per token). An index is worth adding before the loop grows.
 - **GPU time rises with misses** and under memory pressure. Between 100% hits and 17 misses a token it went from 8.5 ms per token to 11.6 to 12.5 ms in the archived session, and from 8.6 to 14.0 ms in an earlier one. The cause was not measured.
 - **Timing differs between sessions.** The same configuration measured 40.1 ms, 33.6 ms and 35.7 to 37.0 ms per token in three sessions, while two runs of one session agree within 4%. Compare timings only inside one session.
 - **The spin poll, early launch of cached experts, and a stand-in for the non-MoE work of a layer** were left out. The first would save 1.0 to 1.6 ms per token.

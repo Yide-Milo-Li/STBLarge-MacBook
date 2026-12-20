@@ -313,7 +313,26 @@ bool plan_moe_sublayer(const MoeSublayerRequest &req, MoeSublayerPlan &plan, Com
         if (!plan_routed_experts(rr, plan.routed, err)) {
             return false;
         }
-        dispatches += plan.routed.dispatches;
+        if (req.batch_ranks) {
+            for (const auto &v : {rr.gate_up_variant, rr.down_variant}) {
+                if (v.decode != F11DecodeKind::kDec4Words || v.stage_words != 0)
+                    return set_err(err, "f11_variant", "batched ranks require dec4w_s0");
+            }
+            for (const auto *views : {plan.routed.gate_up, plan.routed.down}) {
+                for (uint32_t t = 0; t < rr.shape.top_k; ++t) {
+                    if (views[t].layout != WeightLayout::kF11K ||
+                        views[t].weights.buffer_id != views[0].weights.buffer_id ||
+                        views[t].exceptions.buffer_id != views[0].exceptions.buffer_id ||
+                        views[t].exceptions.offset_bytes != views[0].exceptions.offset_bytes) {
+                        return set_err(err, "slots", "batched ranks require common F11 weights and exception window");
+                    }
+                }
+            }
+            // Two rank-wide projections, SwiGLU and weighted sum.
+            dispatches += 4u;
+        } else {
+            dispatches += plan.routed.dispatches;
+        }
     }
 
     // Keep everything this request writes clear of every resident slot passed in req.slots,

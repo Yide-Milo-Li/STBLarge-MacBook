@@ -169,6 +169,9 @@ struct MoeSublayerRequest {
     stbl::metal::compute::BufferSlice output_slice;
 
     uint32_t trace_flags = kMoeTraceNone;
+    // Experimental throughput.metal path. Each set of F11 ranks shares
+    // weights and exception buffers and uses dec4w_s0 for both projections.
+    bool batch_ranks = false;
 };
 
 // Copies a selection's routes into a request. The request keeps no count of its own: planning

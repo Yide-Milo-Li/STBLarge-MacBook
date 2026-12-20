@@ -648,6 +648,29 @@ void test_f11_k_bindings() {
                   table.has_token(0ull, tok_a1, err) && table.has_token(blk_bytes, tok_b0, err) &&
                   table.size() == 2,
               "tbl_insert_validated", err.format());
+
+        // A partial overwrite starts inside A and ends inside B. The abutting
+        // third block survives, even when the invalidation has no valid shape.
+        auto third = bind_a;
+        third.offset_bytes = 2 * blk_bytes;
+        CHECK(table.insert_validated(third, err), "tbl_third", err.format());
+        auto partial = bind_a;
+        partial.offset_bytes = blk_bytes - 16;
+        table.erase_overlapping(partial);
+        CHECK(table.size() == 1 && !table.has_token(0, tok_a1, err) && !table.has_token(blk_bytes, tok_b0, err),
+              "tbl_partial_overlap", err.format());
+        bad_shape.offset_bytes = third.offset_bytes - 1;
+        table.erase_overlapping(bad_shape);
+        CHECK(table.size() == 1, "tbl_abutting", err.format());
+        bad_shape.offset_bytes = third.offset_bytes + 1;
+        table.erase_overlapping(bad_shape);
+        CHECK(table.size() == 0, "tbl_interior_invalid", err.format());
+
+        third.offset_bytes = UINT64_MAX - blk_bytes;
+        CHECK(table.insert_validated(third, err), "tbl_end", err.format());
+        partial.offset_bytes = UINT64_MAX - 1;
+        table.erase_overlapping(partial);
+        CHECK(table.size() == 0, "tbl_overflow_end", err.format());
     }
 }
 
@@ -3520,6 +3543,26 @@ void test_sublayer_plan() {
         MoeSublayerPlan fplan, bplan;
         const bool planned = plan_moe_sublayer(fr, fplan, err);
         CHECK(planned, "real_plan_check_f11_plan", err.format());
+        {
+            MoeSublayerRequest grouped = fr;
+            grouped.batch_ranks = true;
+            grouped.gate_up_variant = grouped.down_variant = {F11DecodeKind::kDec4Words, 0};
+            MoeSublayerPlan fused;
+            CHECK(plan_moe_sublayer(grouped, fused, err) && fused.dispatches == 9,
+                  "batched_rank_dispatches", err.format());
+            grouped.down_variant = {F11DecodeKind::kDec4Bytes, 0};
+            CHECK(!plan_moe_sublayer(grouped, fused, err) && err.field == "f11_variant",
+                  "batched_rank_decoder", "accepted a decoder the batched kernel cannot run");
+            grouped.down_variant = grouped.gate_up_variant;
+            auto split = f11_slots;
+            grouped.slots = split.data();
+            split[fplan.routed.slot_index[3]].down.exceptions_slice.buffer_id = 651;
+            CHECK(!plan_moe_sublayer(grouped, fused, err) && err.field == "slots",
+                  "batched_rank_window", "accepted projections with different exception buffers");
+            grouped.slots = req.slots;
+            CHECK(!plan_moe_sublayer(grouped, fused, err) && err.field == "slots",
+                  "batched_rank_layout", "accepted BF16 weights in the F11 path");
+        }
         CHECK(plan_moe_sublayer(req, bplan, err), "real_plan_check_bf16_plan", err.format());
         RouteSelection sel;
         sel.top_k = 8;

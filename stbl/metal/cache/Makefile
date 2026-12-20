@@ -27,10 +27,10 @@ SIM_SRCS := cache_sim.cpp
 SIM_DEPS := $(DEPS) $(SIM_SRCS) cache_sim.h
 # The expert cache. Its test replays traces against the simulator, so it builds on both.
 CACHE_SRCS := expert_cache.cpp slot_table.cpp eviction.cpp posix_files.cpp fault_source.cpp
-CACHE_DEPS := $(SIM_DEPS) $(CACHE_SRCS) expert_cache.h slot_table.h eviction.h posix_files.h fault_source.h
+CACHE_DEPS := $(SIM_DEPS) $(CACHE_SRCS) expert_cache.h slot_crc.h slot_table.h eviction.h posix_files.h fault_source.h
 CACHE_TEST_SRCS := "$(TEST_DIR)/test_cache.cpp" $(CACHE_SRCS) $(SIM_SRCS) $(TRACE_SRCS)
 
-.PHONY: all tools test-host test-sanitize probe check-probe test-metal replay check-replay synth-trace \
+.PHONY: all tools test-host test-sanitize probe check-probe test-metal bench-grouped replay check-replay synth-trace \
 	test-faults test-pressure archive check-phase3 clean
 
 all: tools
@@ -171,6 +171,10 @@ check-probe:
 # slots. SEED, PAIRS, CHECKS and SPEC given on the command line reach it.
 test-metal:
 	$(MAKE) -f metal.mk test-metal CKPT="$(CKPT)"
+
+# Compare expert tile widths on resident, independent trace inputs.
+bench-grouped:
+	$(MAKE) -f metal.mk bench-grouped
 
 # The streaming MoE replay (Apple silicon, Metal), also in metal.mk: TRACE is replayed token by
 # token through the expert cache. MODE=correct compares it with the Phase 2 path bit for bit,

@@ -120,16 +120,28 @@ bool encode_moe_sublayer(const Dispatcher &dispatcher,
         }
     }
 
-    // Wave 1: independent gate_up / gate_row projections reading req.input into distinct scratch slices.
-    if (do_routed) {
+    if (do_routed && req.batch_ranks && !dispatcher.has_resident_kernels()) {
+        return set_err(err, "kernels", "batched ranks require throughput.metal");
+    }
+    const auto projections = [&](bool down) {
+        const auto *views = down ? plan.routed.down : plan.routed.gate_up;
+        const auto variant = down ? rreq.down_variant : rreq.gate_up_variant;
+        const char *name = down ? "down" : "gate_up";
+        ProjectionBuffers bufs[kMaxRoutedExperts];
         for (uint32_t t = 0; t < top_k; ++t) {
             const ReadyExpertSlot &slot = rreq.slots[plan.routed.slot_index[t]];
-            const ProjectionBuffers bufs{slot.gate_up.weights, slot.gate_up.exceptions, rreq.input, rreq.scratch, f32_out};
-            if (!dispatcher.encode_gemv(batch, plan.routed.gate_up[t], bufs, rreq.gate_up_variant, err)) {
-                return refuse_dispatch(err, "rank " + std::to_string(t) + " gate_up");
-            }
+            const auto &p = down ? slot.down : slot.gate_up;
+            bufs[t] = {p.weights, p.exceptions, down ? rreq.scratch : rreq.input, rreq.scratch, f32_out};
+            if (!req.batch_ranks && !dispatcher.encode_gemv(batch, views[t], bufs[t], variant, err))
+                return refuse_dispatch(err, "rank " + std::to_string(t) + " " + name);
         }
-    }
+        if (req.batch_ranks && !dispatcher.encode_gemv_batch_fused(batch, views, bufs, top_k, err))
+            return refuse_dispatch(err, std::string("batched ") + name);
+        return true;
+    };
+
+    // Wave 1: independent gate_up / gate_row projections reading req.input into distinct scratch slices.
+    if (do_routed && !projections(false)) return false;
     if (do_shared) {
         const ReadySharedExpert &sh = *req.shared;
         if (!dispatcher.encode_gemv(batch, plan.shared.gate_up, {sh.gate_up.weights, nullptr, req.input, req.scratch, f32_out},
@@ -155,15 +167,7 @@ bool encode_moe_sublayer(const Dispatcher &dispatcher,
     }
 
     // Wave 3: routed down projections and shared down projection (concurrent across distinct scratch regions).
-    if (do_routed) {
-        for (uint32_t t = 0; t < top_k; ++t) {
-            const ReadyExpertSlot &slot = rreq.slots[plan.routed.slot_index[t]];
-            const ProjectionBuffers bufs{slot.down.weights, slot.down.exceptions, rreq.scratch, rreq.scratch, f32_out};
-            if (!dispatcher.encode_gemv(batch, plan.routed.down[t], bufs, rreq.down_variant, err)) {
-                return refuse_dispatch(err, "rank " + std::to_string(t) + " down");
-            }
-        }
-    }
+    if (do_routed && !projections(true)) return false;
     if (do_shared) {
         const ReadySharedExpert &sh = *req.shared;
         if (!dispatcher.encode_gemv(batch, plan.shared.down, {sh.down.weights, nullptr, req.scratch, req.scratch, f32_out},

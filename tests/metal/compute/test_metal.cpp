@@ -619,9 +619,17 @@ int main(int argc, char **argv) {
             CommandBatch batch;
             GemvTiming timing;
             CHECK(disp->begin_batch(batch, err) &&
-                      disp->encode_gemv(batch, pending, pending_bufs, kF11ControlVariant, err) &&
-                      disp->commit(batch, err),
+                      disp->encode_gemv(batch, pending, pending_bufs, kF11ControlVariant, err),
                   "sync_pending", err.format());
+            // Exceed the local duplicate search. The first write must still
+            // exclude every conflicting reader below. Keep slice 1 free.
+            for (uint32_t i = 2; i < 66; ++i) {
+                ProjectionView extra = pending;
+                extra.output_f32.offset_bytes = i * pending.output_f32.length_bytes;
+                CHECK(disp->encode_gemv(batch, extra, pending_bufs, kF11ControlVariant, err),
+                      "sync_long_batch", err.format());
+            }
+            CHECK(disp->commit(batch, err), "sync_pending_commit", err.format());
             // Shared reads and adjacent writes are legal. Completing a synchronous call must
             // leave the pending batch's ranges protected.
             ProjectionView adjacent = pending;
