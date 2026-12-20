@@ -104,6 +104,7 @@ struct CacheConfig {
     uint32_t prefetch_round = 0;  // the most prefetch guesses outstanding at once; 0 turns prefetch off
     uint32_t readers = 8;         // reader threads, the read queue depth
     bool verify_crc = true;
+    bool parallel_crc = false;  // Allow independent checks of a slot's two blocks on Apple platforms.
 };
 
 struct CacheStats {

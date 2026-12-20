@@ -6,6 +6,9 @@
 #include <deque>
 #include <mutex>
 #include <thread>
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#endif
 
 #include "slot_crc.h"
 
@@ -337,8 +340,25 @@ void ExpertCache::Impl::reader() {
         uint64_t fail_offset = src.offset;
         t0 = std::chrono::steady_clock::now();
         if (cfg.verify_crc) {
+            uint32_t sums[kSlotBlocks] = {};
+            const auto checksum = [&](size_t b) {
+                return slot_crc32c(dst + src.blocks[b].offset, src.blocks[b].bytes);
+            };
+#ifdef __APPLE__
+            // This synchronous join keeps the slot private until both checks finish.
+            // Validate in block order, even if the second job finishes first.
+            if (cfg.parallel_crc) {
+                auto job = [&](size_t b) { sums[b] = checksum(b); };
+                dispatch_apply_f(kSlotBlocks, DISPATCH_APPLY_AUTO, &job, [](void *context, size_t part) {
+                    (*static_cast<decltype(job) *>(context))(part);
+                });
+            }
+            const bool joined = cfg.parallel_crc;
+#else
+            const bool joined = false;
+#endif
             for (uint32_t b = 0; b < kSlotBlocks && ok; ++b) {
-                const uint32_t crc = slot_crc32c(dst + src.blocks[b].offset, src.blocks[b].bytes);
+                const uint32_t crc = joined ? sums[b] : checksum(b);
                 if (crc == src.blocks[b].crc32c) continue;
                 detail = "block " + std::to_string(b) + " has CRC32C " + std::to_string(crc) + ", the store records " +
                          std::to_string(src.blocks[b].crc32c);

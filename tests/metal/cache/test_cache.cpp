@@ -1302,6 +1302,28 @@ void test_fault_source() {
     faults.arm(f);
     CHECK_REFUSED(load(), error, "layer 1 expert 3", "crc failed", "file L01.bin", block1.c_str(), "block 1 has CRC32C");
     CHECK(cache->find(target) == kNoSlot && binder.of(store.key(target)).size() == 4 && load());
+    // With two bad blocks the first one must still win. Even a good first
+    // block cannot reach the binder before the second checksum passes.
+    for (bool parallel : {false, true}) {
+        CacheConfig checks = c;
+        checks.parallel_crc = parallel;
+        for (unsigned mask : {1u, 2u, 3u}) {
+            cache.reset();
+            CHECK(ExpertCache::create(checks, buffer.data(), buffer.size(), store, faults, binder, make_lru_policy(), cache, error));
+            if (!cache) return;
+            const size_t before = binder.count();
+            const bool first = (mask & 1u) != 0;
+            f.arg = first ? kBlock0 - 1 : kBlock0;
+            faults.arm(f);
+            if (mask == 3) store.flip.insert(store.key(target));  // Also corrupt byte 70 of block 1.
+            CHECK_REFUSED(load(), error, "crc failed", first ? at.c_str() : block1.c_str(),
+                          first ? "block 0 has CRC32C" : "block 1 has CRC32C");
+            CHECK(faults.fired() == 1 && binder.count() == before && cache->find(target) == kNoSlot);
+            CHECK(cache->free_slots() == c.capacity && cache->stats().failed_loads == 1 && cache->stats().loads == 0);
+            store.flip.clear();
+            CHECK(load() && binder.count() == before + 2 && binder.all_bytes_ok());
+        }
+    }
     cache.reset();
     CHECK(ExpertCache::create(c, buffer.data(), buffer.size(), store, faults, binder, make_lru_policy(), cache, error));
     if (!cache) return;
