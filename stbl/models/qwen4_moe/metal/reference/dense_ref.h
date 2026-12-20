@@ -193,6 +193,10 @@ void rope_row(const ModelShape &s, int64_t pos, uint16_t *cos_sin);
 // block_sum, one value a thread.
 void norm_rope(const ModelShape &s, const uint16_t *x, uint32_t dim, const uint16_t *w,
                const uint16_t *cos_sin, uint16_t *out, float *inv_rms_opt = nullptr);
+// norm_rope in steps: the inverse RMS of a head, and the norm and rotation from a given one.
+float norm_rope_inv_rms(const ModelShape &s, const uint16_t *x, uint32_t dim);
+void norm_rope_from(const ModelShape &s, const uint16_t *x, uint32_t dim, const uint16_t *w, const uint16_t *cos_sin,
+                    float inv_rms, uint16_t *out, Underflow underflow = Underflow::kGradual);
 
 // qraw is q_proj's output, per head head_dim query values then head_dim gate values. kraw is
 // k_proj's output. q [heads][head_dim], gate the same, k [kv_heads][head_dim].
@@ -208,6 +212,8 @@ void idx_post(const ModelShape &s, const uint16_t *iqk, const uint16_t *q_norm, 
 // norm_rope(B((0 + k0 + k1 + k2 + k3) / 4)) rotated at the group's first position.
 void idx_pool(const ModelShape &s, const uint16_t *raw_keys, const uint16_t *k_norm, int64_t group,
               uint16_t *pooled);
+// idx_pool's first step: mean[d] = B((0 + k0 + k1 + k2 + k3) / 4) over the group's raw keys.
+void idx_mean(const ModelShape &s, const uint16_t *raw_keys, uint16_t *mean);
 
 // score[g] = (sum over heads of max(q_h . key_g, 0)) * fp32(1 / sqrt(index_dim)); each dot runs
 // 32 lanes (lane l takes elements l, l + 32, ... in order), then tree_sum32.
@@ -226,6 +232,17 @@ struct AttentionTrace {
     std::vector<float> sum;  // [heads]: the softmax sum after the last block
 };
 
+// The exp2 and sigmoid values of an attention call, for a comparison that starts from a
+// device's own. Their arguments are exact, so a device's values are compared with these by
+// distance. A block is visited when it holds a selected token; visited blocks are numbered in
+// ascending order from 0.
+struct AttentionFunctions {
+    size_t blocks = 0;            // visited blocks
+    std::vector<float> rescale;   // [heads][blocks]: exp2(old maximum - new maximum), 1 when it did not rise
+    std::vector<float> p;         // [heads][blocks][kKeyBlock]: exp2(y - maximum), 0 for a slot without a token
+    std::vector<float> sigmoid;   // [heads][head_dim]: of the gate
+};
+
 // Attention of every query head over the selected tokens, then the output gate. keys and
 // values are the caches, [position][kv_heads][head_dim]; `tokens` is idx_select's list. It
 // holds pos unless pos completes a group that was not selected. Per query head and per block
@@ -240,7 +257,8 @@ struct AttentionTrace {
 // o[h][d] = B(B(D) * B(sigmoid(gate))).
 void qsa_attention(const ModelShape &s, const uint16_t *q, const uint16_t *gate, const uint16_t *keys,
                    const uint16_t *values, const int32_t *tokens, size_t count, int64_t pos, uint16_t *o,
-                   AttentionTrace *trace = nullptr);
+                   AttentionTrace *trace = nullptr, AttentionFunctions *own = nullptr,
+                   const AttentionFunctions *given = nullptr);
 
 // Transformers' eager attention, as the CUDA engine's kq_qsa_attn computes it: not the form the
 // engine decodes with, but the one a CPU capture runs (attn_implementation "eager"). Per head:

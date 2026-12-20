@@ -72,12 +72,12 @@ float pack_sum(uint32_t dim, Term term) {
 }
 
 // The rotary step on a rounded head n, element i of its first `rot` values.
-inline uint16_t rotate(const uint16_t *n, uint32_t i, uint32_t rot, const uint16_t *cos_sin) {
+inline uint16_t rotate(const uint16_t *n, uint32_t i, uint32_t rot, const uint16_t *cos_sin, const Arith &f32) {
     const uint32_t half = rot / 2, f = i % half;
     const float c = val(cos_sin[f]), sn = val(cos_sin[half + f]);
-    const float a = rnd(val(n[i]) * c);
-    const float b = i < half ? rnd(-val(n[i + half]) * sn) : rnd(val(n[i - half]) * sn);
-    return word(a + b);
+    const float a = rnd(f32.mul(val(n[i]), c));
+    const float b = i < half ? rnd(f32.mul(-val(n[i + half]), sn)) : rnd(f32.mul(val(n[i - half]), sn));
+    return word(f32.add(a, b));
 }
 
 }  // namespace
@@ -371,13 +371,21 @@ void rope_row(const ModelShape &s, int64_t pos, uint16_t *cos_sin) {
     }
 }
 
+float norm_rope_inv_rms(const ModelShape &s, const uint16_t *x, uint32_t dim) { return inv_rms(square_sum(x, dim), dim, s.eps); }
+
+void norm_rope_from(const ModelShape &s, const uint16_t *x, uint32_t dim, const uint16_t *w, const uint16_t *cos_sin, float r,
+                    uint16_t *out, Underflow underflow) {
+    const Arith f32{underflow};
+    uint16_t n[1024];
+    for (uint32_t d = 0; d < dim; ++d) n[d] = word(f32.mul(f32.mul(val(x[d]), r), f32.add(1.0f, val(w[d]))));
+    for (uint32_t d = 0; d < dim; ++d) out[d] = cos_sin && d < s.rotary_dim ? rotate(n, d, s.rotary_dim, cos_sin, f32) : n[d];
+}
+
 void norm_rope(const ModelShape &s, const uint16_t *x, uint32_t dim, const uint16_t *w, const uint16_t *cos_sin, uint16_t *out,
                float *inv_rms_opt) {
-    uint16_t n[1024];
-    const float r = inv_rms(square_sum(x, dim), dim, s.eps);
+    const float r = norm_rope_inv_rms(s, x, dim);
     if (inv_rms_opt) *inv_rms_opt = r;
-    for (uint32_t d = 0; d < dim; ++d) n[d] = word((val(x[d]) * r) * (1.0f + val(w[d])));
-    for (uint32_t d = 0; d < dim; ++d) out[d] = cos_sin && d < s.rotary_dim ? rotate(n, d, s.rotary_dim, cos_sin) : n[d];
+    norm_rope_from(s, x, dim, w, cos_sin, r, out);
 }
 
 void qk_post(const ModelShape &s, const uint16_t *qraw, const uint16_t *kraw, const uint16_t *q_norm, const uint16_t *k_norm,
@@ -400,14 +408,19 @@ void idx_post(const ModelShape &s, const uint16_t *iqk, const uint16_t *q_norm, 
     memcpy(raw_key, iqk + s.index_heads * id, id * sizeof(uint16_t));
 }
 
-void idx_pool(const ModelShape &s, const uint16_t *raw_keys, const uint16_t *k_norm, int64_t group, uint16_t *pooled) {
+void idx_mean(const ModelShape &s, const uint16_t *raw_keys, uint16_t *mean) {
     const uint32_t id = s.index_dim;
-    uint16_t mean[1024];
     for (uint32_t d = 0; d < id; ++d) {
         float total = 0.0f;
         for (uint32_t t = 0; t < s.index_ratio; ++t) total = total + val(raw_keys[t * id + d]);
         mean[d] = word(total * 0.25f);
     }
+}
+
+void idx_pool(const ModelShape &s, const uint16_t *raw_keys, const uint16_t *k_norm, int64_t group, uint16_t *pooled) {
+    const uint32_t id = s.index_dim;
+    uint16_t mean[1024];
+    idx_mean(s, raw_keys, mean);
     std::vector<uint16_t> cos_sin(s.rotary_dim);
     rope_row(s, group * s.index_ratio, cos_sin.data());
     norm_rope(s, mean, id, k_norm, cos_sin.data(), pooled);
@@ -470,8 +483,17 @@ float softmax_block_sum(float sum, const float *p) {
 }
 
 void qsa_attention(const ModelShape &s, const uint16_t *q, const uint16_t *gate, const uint16_t *keys, const uint16_t *values,
-                   const int32_t *tokens, size_t count, int64_t pos, uint16_t *o, AttentionTrace *trace) {
+                   const int32_t *tokens, size_t count, int64_t pos, uint16_t *o, AttentionTrace *trace, AttentionFunctions *own,
+                   const AttentionFunctions *given) {
     const uint32_t hd = s.head_dim, per_kv = s.heads / s.kv_heads;
+    size_t visited = 0;
+    for (size_t i = 0; i < count; ++i) visited += i == 0 || tokens[i] / kKeyBlock != tokens[i - 1] / kKeyBlock;
+    if (own) {
+        own->blocks = visited;
+        own->rescale.assign(s.heads * visited, 1.0f);
+        own->p.assign(s.heads * visited * kKeyBlock, 0.0f);
+        own->sigmoid.assign(static_cast<size_t>(s.heads) * hd, 0.0f);
+    }
     if (trace) {
         trace->out.assign(static_cast<size_t>(s.heads) * hd, 0.0f);
         trace->sum.assign(s.heads, 0.0f);
@@ -487,8 +509,9 @@ void qsa_attention(const ModelShape &s, const uint16_t *q, const uint16_t *gate,
         float running_max = neg_inf, sum = 0.0f;
         std::fill(out.begin(), out.end(), 0.0f);
         int64_t done = -1;
-        size_t i0 = 0;
-        while (i0 < count) {
+        size_t i0 = 0, entry = 0;
+        for (; i0 < count; ++entry) {
+            const size_t slot = h * visited + entry;
             const int64_t block = tokens[i0] / kKeyBlock;
             size_t i1 = i0;
             while (i1 < count && tokens[i1] / kKeyBlock == block) ++i1;
@@ -506,12 +529,16 @@ void qsa_attention(const ModelShape &s, const uint16_t *q, const uint16_t *gate,
             const float new_max = std::fmax(running_max, block_max);
             float rescale = 1.0f;
             if (running_max < new_max) {
-                rescale = exp2_ref(running_max - new_max);
+                rescale = given ? given->rescale[slot] : exp2_ref(running_max - new_max);
                 sum = sum * rescale;
             }
             const float shift = new_max == neg_inf ? 0.0f : new_max;
             running_max = new_max;
-            for (uint32_t c = 0; c < kKeyBlock; ++c) p[c] = exp2_ref(y[c] - shift);
+            for (uint32_t c = 0; c < kKeyBlock; ++c) p[c] = given ? given->p[slot * kKeyBlock + c] : exp2_ref(y[c] - shift);
+            if (own) {
+                own->rescale[slot] = rescale;
+                memcpy(own->p.data() + slot * kKeyBlock, p, sizeof p);
+            }
             sum = softmax_block_sum(sum, p);
             std::fill(block_out.begin(), block_out.end(), 0.0f);
             for (size_t i = i0; i < i1; ++i) {
@@ -539,7 +566,9 @@ void qsa_attention(const ModelShape &s, const uint16_t *q, const uint16_t *gate,
             trace->sum[h] = sum;
         }
         for (uint32_t d = 0; d < hd; ++d) {
-            o[h * hd + d] = word(rnd(out[d]) * rnd(sigmoid_ref(val(gate[h * hd + d]))));
+            const float sig = given ? given->sigmoid[h * hd + d] : sigmoid_ref(val(gate[h * hd + d]));
+            if (own) own->sigmoid[h * hd + d] = sig;
+            o[h * hd + d] = word(rnd(out[d]) * rnd(sig));
         }
     }
 }
