@@ -2,7 +2,7 @@
 memory did meanwhile, to find the largest capacity the machine holds with the whole model loaded.
 
   run_decode_capacity.py --decode BIN --kernels K D Q --ckpt DIR --ids FILE --tokens N --context N
-                         --capacities 6857 6144 ... --json OUT [--warm-seconds 120]
+                         --capacities 6857 6144 ... --json OUT [--warm-seconds 120] [--max-seconds 1800]
                          [--hog BIN --hog-gib 8] [--forced N] [--args "further options of decode"]
 
 Each capacity is one run of tests/metal/decode/decode.cpp in its time mode. vm_stat and
@@ -68,7 +68,13 @@ def run_capacity(args, capacity):
     start = time.monotonic()
     watcher = threading.Thread(target=watch)
     watcher.start()
-    done = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=args.max_seconds)
+    except subprocess.TimeoutExpired as late:
+        # A capacity the machine cannot hold thrashes: end the run and report it as one that failed.
+        done = subprocess.CompletedProcess(cmd, -9, late.stdout or "", f"stopped after {args.max_seconds} s")
+        if isinstance(done.stdout, bytes):
+            done.stdout = done.stdout.decode(errors="replace")
     stop.set()
     watcher.join()
     samples.append((time.monotonic(), sample()))
@@ -103,6 +109,7 @@ def main():
     p.add_argument("--forced", type=int, default=0)
     p.add_argument("--capacities", type=int, nargs="+", required=True)
     p.add_argument("--warm-seconds", type=float, default=120.0)
+    p.add_argument("--max-seconds", type=float, default=1800.0)
     p.add_argument("--args", default="")
     p.add_argument("--hog")
     p.add_argument("--hog-gib", type=float, default=0.0)
