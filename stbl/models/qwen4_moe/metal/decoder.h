@@ -37,6 +37,7 @@
 #include "metal/compute/dense.h"
 #include "metal/compute/dispatcher.h"
 #include "metal/engine/row_reader.h"
+#include "metal/engine/session_state.h"
 #include "metal/weights/store.h"
 #include "models/qwen4_moe/metal/decode_weights.h"
 #include "models/qwen4_moe/metal/expert_stream.h"
@@ -180,6 +181,10 @@ public:
     // A new sequence: position 0, zeroed recurrent states and rings.
     void restart();
     uint64_t position() const { return position_; }
+    // Between steps only. A load checks the entire session before replacing any state.
+    size_t state_size() const;
+    size_t save_state(void *dst, size_t capacity) const;
+    void load_state(const void *src, size_t length);
 
     // Feeds one token at the next position. `next` is the first largest logit. On failure
     // `error` names the position, the layer and the stage (rows, encode, commit, wait, release,
@@ -254,6 +259,8 @@ private:
 
     bool bind_weights(std::string &error);
     bool lay_out(std::string &error);
+    stbl::metal::engine::SessionState session(size_t positions) const;
+    uint64_t model_id_ = 0;
     stbl::metal::compute::DeviceSpan at(uint64_t offset) const { return {&work_, offset}; }
     MoeSublayerShape moe_shape() const;
 

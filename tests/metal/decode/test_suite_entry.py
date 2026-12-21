@@ -137,6 +137,9 @@ class Library:
     def do_draft_lazy(self, m):
         return 0
 
+    def do_head_screen_mode(self, m):
+        return 0
+
     def do_draft_leaf(self, m, depth, token):
         return 0
 
@@ -149,6 +152,29 @@ class Library:
     def do_prefetch(self, m, out):
         for i in range(4):
             out[i] = 0
+
+
+class ZeroDraft(Library):
+    """An auto round that prices even the first draft above its expected saving."""
+
+    def do_draft_lazy(self, m):
+        return 1
+
+    def do_draft_auto(self, *args):
+        return 0
+
+    def do_step(self, m, token, logits):
+        nxt = [0]
+        return self.forward([token], 1, logits, 1, nxt) or nxt[0]
+
+    def do_draft_alt(self, m, alt):
+        pass
+
+    def do_lookahead(self, m, out):
+        pass
+
+    def do_timing(self, m, out, n):
+        return 9
 
 
 class CLibrary:
@@ -175,7 +201,7 @@ def no_proc(path, *args, **kwargs):
     return open(path, *args, **kwargs)
 
 
-def suite(tmp, name, turns, cap, names, env, eos_at=(), tokens=0):
+def suite(tmp, name, turns, cap, names, env, eos_at=(), tokens=0, library=Library):
     """One `bench_suite.py run` over the stand-in. Returns the library, the two JSON files the
     run wrote, its logits file, and the exception that ended it, if one did."""
     bench, out = os.path.join(tmp, "bench"), os.path.join(tmp, "out-" + name)
@@ -183,7 +209,7 @@ def suite(tmp, name, turns, cap, names, env, eos_at=(), tokens=0):
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(bench, "inputs", name + ".json"), "w") as f:
         json.dump({"name": name, "cat": "orig", "tokens": cap, "turns": [{"text": "", "ids": ids} for ids in turns]}, f)
-    lib = Library(names, eos_at)
+    lib = library(names, eos_at)
     saved = (dict(os.environ), ctypes.CDLL, run_module.Tok, list(sys.path))
     ctypes.CDLL, run_module.Tok, bench_suite.open = (lambda path: CLibrary() if path is None else lib), Tok, no_proc
     for key in [k for k in os.environ if k.startswith(("STBL_", "SUITE_"))]:
@@ -264,6 +290,10 @@ def main():
         expect(ids["fed_ids"] == fed and ids["gen_ids"] == gens, f"two turns: fed {ids['fed_ids']} and generated {ids['gen_ids']}")
         expect([t["eos"] for t in stats["turns"]] == [True, False], "two turns: which turn ended at the end token")
         expect(len(lib.fed) == stats["turns"][-1]["context_end"], "two turns: the positions the engine took against context_end")
+
+    lib, stats, ids, top, error = suite(a.tmp, "zero", [prompt], 6, names, {}, library=ZeroDraft)
+    expect(error is None and ids["gen_ids"] == greedy([prompt], 6)[1] and stats["turns"][0]["passes"] == 5,
+           f"a zero-draft auto round must still advance one token: {error!r}")
 
     # With drafts (the suite's default) the library refuses, and the suite ends with its words.
     lib, stats, ids, top, error = suite(a.tmp, "spec", [prompt], 6, names, {})

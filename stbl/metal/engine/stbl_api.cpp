@@ -5,6 +5,7 @@
 //   stbl_open, stbl_close         the store, the staged weights, the expert cache and the decoder
 //   stbl_step, stbl_step_n, stbl_prefill   one position after another; a prompt is not batched
 //   stbl_vocab, stbl_error, stbl_stats, stbl_timing, stbl_prefetch, stbl_lookahead
+//   stbl_reset, stbl_pos, stbl_state_*, stbl_cache_*, stbl_head_screen_mode
 //   stbl_rollback, stbl_rollback_path      accepted only when they keep every position
 //   stbl_draft*                   no draft head: the draft calls fail and say so
 //
@@ -33,6 +34,7 @@
 #include <vector>
 
 #include "metal/compute/dispatcher.h"
+#include "stbl.h"
 #include "metal/weights/store.h"
 #include "models/qwen4_moe/metal/decode_weights.h"
 #include "models/qwen4_moe/metal/decoder.h"
@@ -84,6 +86,10 @@ std::string library_dir() {
 void open_model(stbl_model *m, const char *path, int ctx, int expert_slots) {
     if (!path || !path[0]) throw std::runtime_error("no checkpoint directory");
     if (ctx < 1) throw std::runtime_error("bad context");
+    for (const char *option : {"STBL_QW_LEAF", "STBL_PF_FAST"}) {
+        const char *value = getenv(option);
+        if (value && *value && strcmp(value, "0")) throw std::runtime_error(std::string(option) + " is unavailable on Metal");
+    }
     const char *root_env = getenv("STBL_METAL_ROOT");
     const std::string root = root_env && root_env[0] ? root_env : library_dir();
     const std::string ckpt = path;
@@ -189,10 +195,11 @@ void write_dumps(stbl_model *m) {
     }
 }
 
-// n positions, one step each. `logits` takes `rows` rows of vocab values: the last `rows` positions'.
+// The output arrays cover the last `rows` positions. A prompt needs only its last prediction.
 void forward(stbl_model *m, const int *tokens, int n, int most, float *logits, int rows, int *next) {
     if (!m->decoder) throw std::runtime_error("the model is not open");
     if (n < 1 || n > most) throw std::runtime_error("bad position count");
+    if (!tokens) throw std::runtime_error("no tokens");
     if (m->decoder->position() + static_cast<uint64_t>(n) > static_cast<uint64_t>(m->ctx)) throw std::runtime_error("context full");
     for (int j = 0; j < n; ++j) {
         if (tokens[j] < 0 || tokens[j] >= m->vocab) throw std::runtime_error("token out of range");
@@ -209,7 +216,7 @@ void forward(stbl_model *m, const int *tokens, int n, int most, float *logits, i
         m->seconds[kExpertRead] += report.read_wait_us * 1e-6;
         m->seconds[kCompute] += (report.batch_us + report.encode_us) * 1e-6;
         m->seconds[kHead] += report.head_us * 1e-6;
-        if (next) next[j] = chosen;
+        if (next && j >= n - rows) next[j - (n - rows)] = chosen;
         if (logits && j >= n - rows) {
             float *row = logits + static_cast<size_t>(j - (n - rows)) * m->vocab;
             const uint16_t *words = m->decoder->logits();
@@ -223,6 +230,7 @@ void forward(stbl_model *m, const int *tokens, int n, int most, float *logits, i
 // Runs `call` and turns what it throws into the model's error and -1.
 template <class F>
 int guarded(stbl_model *m, F call) {
+    if (!m) return -1;
     try {
         return call();
     } catch (const std::exception &e) {
@@ -232,6 +240,7 @@ int guarded(stbl_model *m, F call) {
 }
 
 int no_draft(stbl_model *m) {
+    if (!m) return -1;
     m->err = "the Metal engine has no draft head: decode without --spec";
     return -1;
 }
@@ -279,9 +288,9 @@ int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *nex
 // logits: the last position's. Returns the greedy token after it.
 int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
     return guarded(m, [&] {
-        std::vector<int> next(static_cast<size_t>(std::max(n, 1)), -1);
-        forward(m, tokens, n, 1 << 30, logits, 1, next.data());
-        return next[static_cast<size_t>(n - 1)];
+        int next = -1;
+        forward(m, tokens, n, 1 << 30, logits, 1, &next);
+        return next;
     });
 }
 
@@ -311,6 +320,54 @@ void stbl_draft_stats(const stbl_model *, uint64_t *hits, uint64_t *misses) { *h
 int stbl_leaf_stats(const stbl_model *, double *, int) { return 0; }
 
 int stbl_vocab(const stbl_model *m) { return m->vocab; }
+int stbl_pos(const stbl_model *m) { return m ? static_cast<int>(m->decoder->position()) : 0; }
+int stbl_head_screen_mode(const stbl_model *) { return 0; }
+
+void stbl_reset(stbl_model *m) {
+    if (!m) return;
+    m->decoder->restart();
+    m->last_positions = 0;
+}
+
+size_t stbl_state_size(stbl_model *m) {
+    if (!m) return 0;
+    try {
+        return m->decoder->state_size();
+    } catch (const std::exception &e) {
+        m->err = e.what();
+        return 0;
+    }
+}
+
+int64_t stbl_state_save(stbl_model *m, void *dst, size_t cap) {
+    if (!m) return -1;
+    try {
+        return static_cast<int64_t>(m->decoder->save_state(dst, cap));
+    } catch (const std::exception &e) {
+        m->err = e.what();
+        return -1;
+    }
+}
+
+int stbl_state_load(stbl_model *m, const void *src, size_t len) {
+    return guarded(m, [&] {
+        m->decoder->load_state(src, len);
+        m->last_positions = 0;
+        return 0;
+    });
+}
+
+int stbl_cache_keys(const stbl_model *m, uint64_t *keys, int cap) {
+    if (!m) return 0;
+    return static_cast<int>(m->stream->cache().manifest(keys, static_cast<uint32_t>(std::max(0, cap))));
+}
+
+int stbl_cache_warm(stbl_model *m, const uint64_t *keys, int n) {
+    return guarded(m, [&] { return m->stream->cache().warm(keys, n, m->err); });
+}
+
+int stbl_cache_free_slots(const stbl_model *m) { return m ? static_cast<int>(m->stream->cache().free_slots()) : 0; }
+
 const char *stbl_error(const stbl_model *m) { return m->err.c_str(); }
 
 void stbl_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses) {

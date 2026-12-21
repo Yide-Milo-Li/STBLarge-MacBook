@@ -28,29 +28,7 @@
 #include "models/qwen4_moe/metal/model_shape.h"
 #include "models/qwen4_moe/metal/reference/host_decode.h"
 
-extern "C" {
-struct stbl_model;
-stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, int errlen);
-void stbl_close(stbl_model *m);
-int stbl_step(stbl_model *m, int token, float *logits);
-int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *next);
-int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits);
-int stbl_rollback(stbl_model *m, int keep);
-int stbl_rollback_path(stbl_model *m, int keep, int leaf, int k, int miss);
-int stbl_draft(stbl_model *m, int token, int *ids, float *conf);
-int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, double s, double draft_s);
-int stbl_draft_lazy(const stbl_model *m);
-int stbl_draft_leaf(const stbl_model *m, int *depth, int *token);
-void stbl_draft_alt(const stbl_model *m, int *alt);
-void stbl_draft_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses);
-int stbl_leaf_stats(const stbl_model *m, double *out, int n);
-int stbl_vocab(const stbl_model *m);
-const char *stbl_error(const stbl_model *m);
-void stbl_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses);
-int stbl_timing(const stbl_model *m, double *sec, int n);
-void stbl_prefetch(const stbl_model *m, uint64_t *out);
-void stbl_lookahead(const stbl_model *m, uint64_t *out);
-}
+#include "stbl.h"
 
 using namespace stbl::models::qwen4_moe::metal;
 namespace ref = stbl::models::qwen4_moe::metal::reference;
@@ -100,6 +78,69 @@ struct Opened {
 
 }  // namespace
 
+static std::vector<uint8_t> save(stbl_model *m) {
+    std::vector<uint8_t> bytes(stbl_state_size(m));
+    check(!bytes.empty() && stbl_state_save(m, bytes.data(), bytes.size()) == int64_t(bytes.size()), "state_save");
+    return bytes;
+}
+
+static void test_state(const std::string &ckpt, const std::vector<int> &ids, int pos) {
+    std::vector<uint8_t> saved;
+    std::vector<uint64_t> keys;
+    int next;
+    std::vector<float> logits;
+    {
+        Opened a(ckpt, pos + 2, 64);
+        auto *m = a.m;
+        check(stbl_pos(m) == 0 && !stbl_head_screen_mode(m), "initial position and screen");
+        check(stbl_prefill(m, ids.data(), pos, nullptr) >= 0 && stbl_pos(m) == pos, "state prefill");
+        saved = save(m);
+        check(stbl_state_save(m, saved.data(), saved.size() - 1) < 0, "short destination");
+        logits.resize(stbl_vocab(m));
+        next = stbl_step(m, ids[pos], logits.data());
+        const auto after = save(m);
+        check(next >= 0 && stbl_pos(m) == pos + 1, "step after save");
+        const auto reject = [&](const void *data, size_t len, const char *why) {
+            check(stbl_state_load(m, data, len) < 0 && has(stbl_error(m), why), std::string("bad session: ") + why);
+            check(stbl_pos(m) == pos + 1 && save(m) == after, "a failed load changed the sequence");
+        };
+        reject(saved.data(), saved.size() - 1, "size");
+        reject(nullptr, 0, "short");
+        auto bad = saved;
+        bad.back() ^= 1;
+        reject(bad.data(), bad.size(), "CRC");
+        bad = saved;
+        bad[bad.size() / 2] ^= 1;
+        reject(bad.data(), bad.size(), "CRC");
+        bad = saved;
+        bad[16] ^= 1;
+        reject(bad.data(), bad.size(), "model");
+        memcpy(bad.data(), "STBLSES2", 8);
+        reject(bad.data(), bad.size(), "CUDA");
+        keys.resize(stbl_cache_keys(m, nullptr, 0));
+        check(!keys.empty() && stbl_cache_keys(m, keys.data(), keys.size()) == int(keys.size()), "manifest");
+        stbl_reset(m);
+        check(!stbl_pos(m) && stbl_cache_keys(m, nullptr, 0) == int(keys.size()), "reset lost the cache");
+        check(stbl_state_load(m, saved.data(), saved.size()) == 0 && stbl_pos(m) == pos, "reload");
+        check(stbl_rollback(m, 1) < 0, "rollback before a loaded state");
+        std::vector<float> got(logits.size());
+        check(stbl_step(m, ids[pos], got.data()) == next && !memcmp(got.data(), logits.data(), got.size() * 4)
+              && save(m) == after, "state, token or logits changed on continuation");
+    }
+    {
+        Opened b(ckpt, pos + 1, 64);
+        const int free = stbl_cache_free_slots(b.m);
+        check(stbl_cache_warm(b.m, keys.data(), keys.size()) == int(keys.size()), "cache warm");
+        check(stbl_cache_free_slots(b.m) == free - int(keys.size()), "free slots after warm");
+        check(!stbl_state_load(b.m, saved.data(), saved.size()), "another fitting context");
+        std::vector<float> got(logits.size());
+        check(stbl_step(b.m, ids[pos], got.data()) == next && !memcmp(got.data(), logits.data(), got.size() * 4),
+              "changed context changed the continuation");
+    }
+    Opened small(ckpt, pos - 1, 64);
+    check(stbl_state_load(small.m, saved.data(), saved.size()) < 0 && has(stbl_error(small.m), "context"), "short context");
+}
+
 int main(int argc, char **argv) try {
     check(argc >= 3, "expected a checkpoint directory and a file of token IDs");
     const std::string ckpt = argv[1];
@@ -117,6 +158,19 @@ int main(int argc, char **argv) try {
     const int ctx = 16;
     check(ids.size() >= static_cast<size_t>(ctx), "the test takes 16 token IDs");
     if (any_shape) setenv("STBL_METAL_ANY_SHAPE", "1", 1);
+    stbl_reset(nullptr);
+    check(!stbl_state_size(nullptr) && !stbl_pos(nullptr) && !stbl_cache_keys(nullptr, nullptr, 0) &&
+          !stbl_cache_free_slots(nullptr), "empty session counters");
+    check(stbl_state_save(nullptr, nullptr, 0) < 0 && stbl_state_load(nullptr, nullptr, 0) < 0 &&
+          stbl_cache_warm(nullptr, nullptr, 0) < 0, "null session accepted");
+    for (const char *opt : {"STBL_QW_LEAF", "STBL_PF_FAST"}) {
+        char why[256] = {};
+        setenv(opt, "1", 1);
+        check(!stbl_open(ckpt.c_str(), ctx, 64, why, sizeof why) && has(why, opt), opt);
+        unsetenv(opt);
+    }
+    test_state(ckpt, ids, 3);
+    test_state(ckpt, ids, 13);
 
     // What cannot open says why and leaves nothing behind.
     char err[512] = "";

@@ -143,6 +143,24 @@ bool Qwen4Decoder::open(const Dispatcher &dispatcher,
 
     r->routes_.resize(r->layers_);
     r->qsa_entries_.assign(r->layers_, 0);
+    // Include the store's content checks as well as its source identity. Paths
+    // and context length may differ when the same checkpoint is reopened.
+    const auto &catalog = store.catalog();
+    uint32_t crc = catalog.config_crc32c;
+    const auto mix = [&](const std::string &v) { crc = stblcrc::crc32c(crc, v.c_str(), v.size() + 1); };
+    mix(catalog.model_type);
+    mix(catalog.revision.expected);
+    for (const auto &shard : catalog.source_shards) {
+        mix(shard.name);
+        mix(shard.current_sha256);
+        crc = stblcrc::crc32c(crc, &shard.header_crc32c, sizeof shard.header_crc32c);
+    }
+    r->model_id_ = uint64_t{crc} << 32;
+    for (const auto &entry : catalog.resident_store.entries)
+        crc = stblcrc::crc32c(crc, &entry.crc_block, sizeof entry.crc_block);
+    for (const auto &entry : catalog.expert_store.index_entries)
+        crc = stblcrc::crc32c(crc, &entry.crc_orig, sizeof entry.crc_orig);
+    r->model_id_ |= crc;
     r->restart();
     out = std::move(r);
     return true;
@@ -278,6 +296,7 @@ bool Qwen4Decoder::lay_out(std::string &error) {
 }
 
 void Qwen4Decoder::restart() {
+    if (failed_) return;  // an unreported completion may still own the buffers
     const ModelShape &s = weights_.shape;
     uint8_t *state = static_cast<uint8_t *>(state_.contents());
     // The QSA caches are written before they are read. The recurrent states, the convolution
@@ -288,6 +307,42 @@ void Qwen4Decoder::restart() {
     memset(state + layout_.ple_ring, 0, static_cast<size_t>(ple_ring_bytes(s)));
     position_ = 0;
     history_.clear();
+}
+
+engine::SessionState Qwen4Decoder::session(size_t positions) const {
+    if (failed_ || !lease_.empty()) throw std::runtime_error("decoder is not idle or failed during a step");
+    const auto &s = shape();
+    const auto &q = layout_.qsa_state;
+    auto *base = static_cast<uint8_t *>(state_.contents());
+    engine::SessionState file(1, model_id_);
+    for (uint32_t i = 0; i < layers_; ++i) {
+        auto *layer = base + layout_.state[i];
+        if (!s.qsa[i]) {
+            file.add(layer, layout_.gdn_state.total_bytes);
+            continue;
+        }
+        const size_t kv = positions * s.kv_heads * s.head_dim * 2;
+        file.add(layer + q.keys, kv);
+        file.add(layer + q.values, kv);
+        // Only the partial group's index projections survive. Older rows
+        // are pooled, and unused slots may still contain a previous session.
+        file.add(layer + q.ring, (positions % s.index_ratio) * (s.index_heads + 1) * s.index_dim * 2);
+        file.add(layer + q.pooled, (positions / s.index_ratio) * s.index_dim * 2);
+    }
+    file.add(base + layout_.ple_ring, ple_ring_bytes(s));
+    return file;
+}
+
+size_t Qwen4Decoder::state_size() const { return session(position_).bytes(position_); }
+
+size_t Qwen4Decoder::save_state(void *dst, size_t capacity) const {
+    return session(position_).save(history_, dst, capacity);
+}
+
+void Qwen4Decoder::load_state(const void *src, size_t length) {
+    const size_t pos = engine::SessionState(1, model_id_).position(src, length, config_.context);
+    session(pos).load(src, length, pos, shape().vocab, history_);
+    position_ = pos;
 }
 
 bool Qwen4Decoder::encode_routed(uint32_t layer, CommandBatch &batch, ComputeError &err) {

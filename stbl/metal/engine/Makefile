@@ -199,6 +199,12 @@ test-api: $(BUILD)/test_api
 	test -n "$(CKPT)" && test -n "$(IDS)"
 	STBL_METAL_ROOT="$(abspath $(STBL))" "$<" "$(CKPT)" "$(IDS)"
 
+.PHONY: test-state test-server-entry
+test-state: test-api
+
+test-server-entry: | $(BUILD)
+	python3 -B $(TEST)/test_server_entry.py
+
 $(BUILD)/libstbl_metal.so: $(API) ../compute/dispatcher.mm $(HEADERS) Makefile | $(BUILD)
 	$(CXX) $(FLAGS) -fobjc-arc -fPIC -shared $(API) ../compute/dispatcher.mm -framework Foundation -framework Metal -o "$@"
 
