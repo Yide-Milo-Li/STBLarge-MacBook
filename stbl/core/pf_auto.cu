@@ -5,7 +5,10 @@
 // and whose pinned host buffers beyond those of p.cap positions take at most half of MemAvailable now; none of them: p.cap, as
 // without it. When a pass of p.cap (of the prompt, if shorter) does not fit there either (a small cache), the longest whole
 // number of sub-chunks that does; none: pf_borrow refuses, naming the cache that would fit one sub-chunk. One pass or several
-// leave the same values (each position's arithmetic is the decode path's or the level's, whatever the pass). Cluster support
+// leave the same values in mode 0 (each position's arithmetic is the decode path's). In STBL_PF_FAST's modes a GEMM's sums can
+// follow its rows, a sub-chunk's: with several passes n / k is rounded up to whole sub-chunks (k + 1 passes when that does not
+// fit), so that every pass cuts the prompt where one pass does, and modes 1 .. 10 leave the values of one pass; part 1 (modes 11
+// and 12) also takes its experts from the rows of a pass, so that its output still follows the passes. Cluster support
 // keeps p.cap (the worker's buffers are sized for it at its load). Not a compile unit: stbl/model.cu includes it inside the
 // anonymous namespace, last.
 
@@ -48,8 +51,9 @@ int pf_auto_cap(stbl_model *m, PfState &p, int n) {
         const size_t host0 = pfa_count(m, p, p.cap);
         const uint64_t avail = pfa_mem_available();
         for (int k = 1;; k++) {
-            const int N = (n + k - 1) / k;
+            int N = (n + k - 1) / k;
             if (N <= p.cap) break;
+            if (k > 1 && pff_mode()) N = (N + p.sub - 1) / p.sub * p.sub;
             const size_t host = pfa_count(m, p, N);
             const size_t more = host > host0 ? host - host0 : 0;
             if (p.bytes <= room && (!avail || more <= avail / 2)) {
