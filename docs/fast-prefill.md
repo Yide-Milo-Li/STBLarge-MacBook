@@ -65,17 +65,15 @@ speeds, are in [nemochonk.md](nemochonk.md#stbl_pf_fast).
 
 ### Parts that change no output bit
 
-Every mode from 1 also takes a set of parts that give the mode's own output bit for bit. Each part acts in the modes whose
-kernels it builds on. On DeepSeek-V4.1 every mode from 1 makes fewer passes over the residual stream, reads each distinct
+Every mode, mode 0 included, takes a set of parts that give the mode's own output bit for bit. Each part acts in the modes whose
+kernels it builds on. On DeepSeek-V4.1 every mode makes fewer passes over the residual stream, reads each distinct
 Engram row once, reads embedding rows on several threads, and computes in each layer only the rows that a later layer, the
-state or the heads read. Modes 1 to 3 take a faster kernel for the exact attention; faster kernels for the routed experts come
+state or the heads read. Modes 0 to 3 take a faster kernel for the exact attention; faster kernels for the routed experts come
 in from mode 4, for the FP8 linears from mode 7, and for the attention from mode 9. Hy4 takes the Engram part, and every MoE
 model picks its experts on host threads while the GPU runs on.
 
 | Setting | Effect |
 |---|---|
-| `STBL_PF_ENG=0` | leaves these parts out |
-| `STBL_PF_ENG=1` | takes them in mode 0 too, whose output stays bit for bit the decode path's |
 | `STBL_PF_PLAIN=LETTERS` | leaves single parts out, to take a mode apart; the letters are at the top of `stbl/core/pf_fast.cu` |
 
 ## Why the exact prefill is slower
@@ -139,7 +137,7 @@ exact kernels do not use cuBLAS.
 ## Speed by part
 
 One machine, DeepSeek-V4.1-Flash-1017, context 262,144, `lbv2-66f39aa7` (15,834 tokens), measured on 2026-12-09 and
-2026-12-10. Mode 2 here is its GEMMs alone, without the [parts that change no output bit](#parts-that-change-no-output-bit).
+2026-12-10. Both columns are without the [parts that change no output bit](#parts-that-change-no-output-bit).
 Seconds by part (`STBL_PF_TIMING=1`, whose marks synchronize the stream, so the parts add up to slightly more than an untimed
 run):
 
