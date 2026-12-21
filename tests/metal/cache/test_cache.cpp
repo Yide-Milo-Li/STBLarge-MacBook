@@ -118,7 +118,7 @@ struct FakeStore final : SlotCatalog, ByteSource {
     std::set<uint64_t> gated, entered;
     std::vector<uint64_t> order;  // the keys in the order their reads began
 
-    uint64_t key(const ExpertKey &k) const { return static_cast<uint64_t>(k.layer) * experts + k.expert; }
+    uint64_t key(const ExpertKey &k) const { return k.ordinal(layers) * experts + k.expert; }
 
     bool locate(const ExpertKey &k, SlotSource &out, std::string &error) const override {
         std::lock_guard<std::mutex> lock(mu);
@@ -126,7 +126,7 @@ struct FakeStore final : SlotCatalog, ByteSource {
             error = "no such expert";
             return false;
         }
-        out = source_of(experts, k);
+        out = source_of(experts, {0, uint32_t(k.ordinal(layers)), k.expert});
         if (bad_block.count(key(k))) out.blocks[1].bytes += 1;
         return true;
     }
@@ -546,6 +546,42 @@ void test_manifest() {
     bad.store.flip.insert(5);
     CHECK_REFUSED(bad.cache->warm(keys, 1, error) >= 0, error, "crc");
     CHECK(bad.cache->free_slots() == 4 && bad.cache->manifest(nullptr, 0) == 0);
+}
+
+void test_draft_group() {
+    Rig r(2, 8);
+    auto cfg = config(4, 2, 1, 2);
+    cfg.mtp_layers = 1;
+    r.must_make(cfg);
+    const ExpertKey main{0, 0, 3}, mtp{1, 0, 3}, mixed[] = {main, mtp};
+    RouteLease l;
+    std::string error;
+    CHECK(!r.cache->acquire(mixed, 2, l, error));
+    for (const ExpertKey &bad : {ExpertKey{1, 1, 3}, ExpertKey{2, 0, 3}, ExpertKey{0, 2, 3}}) {
+        CHECK(!r.cache->acquire(&bad, 1, l, error));
+        CHECK(!r.cache->prefetch(&bad, 1, error));
+    }
+    CHECK(r.cache->prefetch(&mtp, 1, error));
+    r.touch(0, {3});
+    CHECK(r.cache->find(main) != r.cache->find(mtp));
+    CHECK(r.cache->acquire(&mtp, 1, l, error) && r.cache->wait(l, -1, error) == WaitResult::kReady);
+    CHECK(l.slots()[0].prefetched && r.holds(l.slots()[0]));
+    r.cache->release(l);
+    uint64_t keys[2];
+    CHECK(r.cache->manifest(keys, 2) == 2 && keys[0] == (uint64_t{2} << 32 | 3) && keys[1] == 3);
+    Rig warm(2, 8);
+    warm.must_make(cfg);
+    CHECK(warm.cache->warm(keys, 2, error) == 2);
+    CHECK(warm.cache->find(main) != warm.cache->find(mtp) && warm.binder.all_bytes_ok());
+    r.touch(1, {1, 2});
+    r.touch(1, {4});
+    CHECK(r.cache->find(main) == kNoSlot && r.cache->find(mtp) != kNoSlot);
+    const ExpertKey fault{1, 0, 4};
+    r.store.flip.insert(r.store.key(fault));
+    CHECK(r.cache->acquire(&fault, 1, l, error) && r.cache->wait(l, -1, error) == WaitResult::kFailed);
+    r.cache->release(l);
+    CHECK(r.cache->stats().draft_hits == 1 && r.cache->stats().draft_misses == 1);
+    CHECK(r.cache->find(fault) == kNoSlot && r.binder.all_bytes_ok());
 }
 
 void test_acquire_refusals() {
@@ -1317,6 +1353,7 @@ int main(int argc, char **argv) {
     test_manifest();
     test_forward_leases();
     test_acquire_refusals();
+    test_draft_group();
     test_eviction_skips_pins();
     test_load_failures();
     test_generation_and_stale_pin();

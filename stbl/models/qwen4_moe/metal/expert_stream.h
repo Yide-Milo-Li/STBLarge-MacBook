@@ -54,18 +54,20 @@ public:
         Block blocks[stbl::metal::cache::kSlotBlocks];
     };
 
-    // Reads the descriptor of every expert of the main group. Refuses a store whose slots are not
+    // Reads every enabled group's expert descriptors. Refuses a store whose slots are not
     // a gate/up block of [2 * inter, hidden] followed by a down block of [hidden, inter], back to
     // back, of one size for all experts, or whose exception ranges leave the list.
-    bool load(const stbl::metal::weights::WeightStore &store, const RoutedShape &shape, std::string &error);
+    bool load(const stbl::metal::weights::WeightStore &store, const RoutedShape &shape, std::string &error,
+              bool include_mtp = false);
 
     bool locate(const stbl::metal::cache::ExpertKey &key,
                 stbl::metal::cache::SlotSource &out,
                 std::string &error) const override;
-    // Null for a key outside the main group's layers and experts.
+    // Null for a key outside the enabled groups.
     const Entry *entry(const stbl::metal::cache::ExpertKey &key) const;
 
     uint32_t layers() const { return layers_; }
+    uint32_t mtp_layers() const { return mtp_layers_; }
     uint32_t experts() const { return experts_; }
     uint64_t slot_bytes() const { return slot_bytes_; }
     // The layer files, in the order SlotSource::file numbers them.
@@ -76,6 +78,7 @@ public:
 
 private:
     uint32_t layers_ = 0;
+    uint32_t mtp_layers_ = 0;
     uint32_t experts_ = 0;
     uint64_t slot_bytes_ = 0;
     std::vector<Entry> entries_;  // [layer * experts + expert]
@@ -122,6 +125,7 @@ struct ExpertStreamConfig {
     // through it. It must outlive the stream.
     stbl::metal::cache::FaultSource *fault_source = nullptr;
     uint32_t forward_width = 1;  // the main decoder keeps its single-position budget by default
+    bool include_mtp = false;
 };
 
 // What ExpertStream::load_all read.

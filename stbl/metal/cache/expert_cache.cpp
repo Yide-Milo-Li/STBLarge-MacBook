@@ -84,15 +84,16 @@ struct ExpertCache::Impl {
     std::vector<uint32_t> *eviction_log = nullptr;
     std::vector<std::thread> threads;
 
-    uint64_t index(const ExpertKey &key) const { return static_cast<uint64_t>(key.layer) * cfg.experts + key.expert; }
+    uint64_t index(const ExpertKey &key) const { return key.ordinal(cfg.layers) * cfg.experts + key.expert; }
 
     bool check_key(const ExpertKey &key, std::string &error) const {
-        if (key.group != 0) {
+        if (key.group != 0 && !cfg.mtp_layers) {
             error = "group " + std::to_string(key.group) + " " + key_text(key) + " is outside the cache, which holds group 0 (main) only";
             return false;
         }
-        if (key.layer >= cfg.layers || key.expert >= cfg.experts) {
-            error = key_text(key) + " is outside the cache's " + std::to_string(cfg.layers) + " layers of " +
+        const uint32_t layers = key.group == 0 ? cfg.layers : cfg.mtp_layers;
+        if (key.group > 1 || key.layer >= layers || key.expert >= cfg.experts) {
+            error = "group " + std::to_string(key.group) + " " + key_text(key) + " is outside the cache's " + std::to_string(layers) + " layers of " +
                     std::to_string(cfg.experts) + " experts";
             return false;
         }
@@ -397,12 +398,13 @@ bool ExpertCache::create(const CacheConfig &config, uint8_t *buffer, uint64_t bu
         error = "top_k " + std::to_string(config.top_k) + " is above the " + std::to_string(config.experts) + " experts of a layer";
         return false;
     }
-    const uint64_t keys = static_cast<uint64_t>(config.layers) * config.experts;
-    if (keys > UINT32_MAX) {
-        error = "a key space of " + std::to_string(keys) + " experts is too large";
+    const uint64_t layers = uint64_t{config.layers} + config.mtp_layers;
+    if (layers > UINT32_MAX / config.experts) {
+        error = "a key space of " + std::to_string(layers) + " layers of " + std::to_string(config.experts) + " experts is too large";
         return false;
     }
     const uint64_t pinned = static_cast<uint64_t>(config.top_k) * config.pinned_routes;
+    const uint64_t keys = layers * config.experts;
     if (config.capacity < pinned) {
         error = "capacity " + std::to_string(config.capacity) + " is below top_k " + std::to_string(config.top_k) + " x " +
                 std::to_string(config.pinned_routes) + " route sets pinned at once";
@@ -469,7 +471,7 @@ bool ExpertCache::acquire(const ExpertKey *keys, uint32_t count, RouteLease &lea
     }
     for (uint32_t i = 0; i < count; ++i) {
         if (!m.check_key(keys[i], error)) return false;
-        if (keys[i].layer != keys[0].layer) {
+        if (keys[i].group != keys[0].group || keys[i].layer != keys[0].layer) {
             error = "acquire takes the keys of one layer, not of layers " + std::to_string(keys[0].layer) + " and " +
                     std::to_string(keys[i].layer);
             return false;
@@ -515,6 +517,7 @@ bool ExpertCache::acquire(const ExpertKey *keys, uint32_t count, RouteLease &lea
         if (slots[i].cached) {
             m.policy->used(slots[i].slot);
             ++(slots[i].prefetched ? m.stats.prefetch_hits : m.stats.hits);
+            if (keys[i].group == 1) ++m.stats.draft_hits;
             continue;
         }
         uint32_t s = kNoSlot;
@@ -530,6 +533,7 @@ bool ExpertCache::acquire(const ExpertKey *keys, uint32_t count, RouteLease &lea
         slots[i] = {keys[i], s, generation, static_cast<uint64_t>(s) * m.cfg.slot_bytes, false, false};
         loads[i] = m.start_load(keys[i], s, generation, sources[i], true);
         ++m.stats.demand_misses;
+        if (keys[i].group == 1) ++m.stats.draft_misses;
     }
     m.note_pins();
     lease.slots_ = std::move(slots);
@@ -715,8 +719,9 @@ int ExpertCache::warm(const uint64_t *keys, int count, std::string &error) {
     std::unique_lock<std::mutex> lock(m.mu);
     std::vector<std::shared_ptr<Load>> loads;
     for (int i = 0; i < count && m.table.free_slots(); ++i) {
-        const ExpertKey key{0, uint32_t(keys[i] >> 32), uint32_t(keys[i])};
-        if (key.layer >= m.cfg.layers || key.expert >= m.cfg.experts || m.table.find(m.index(key)) != kNoSlot) continue;
+        const ExpertKey key = ExpertKey::from_ordinal(m.cfg.layers, uint32_t(keys[i] >> 32), uint32_t(keys[i]));
+        if (key.layer >= (key.group ? m.cfg.mtp_layers : m.cfg.layers) || key.expert >= m.cfg.experts ||
+            m.table.find(m.index(key)) != kNoSlot) continue;
         SlotSource src;
         uint32_t slot;
         uint64_t generation;

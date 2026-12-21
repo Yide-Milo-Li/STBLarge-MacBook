@@ -42,9 +42,15 @@
 namespace stbl::metal::cache {
 
 struct ExpertKey {
-    uint32_t group = 0;  // 0: the main layers, the only group the cache holds
+    uint32_t group = 0;  // 0: main, 1: MTP. Layer numbers are local to their group.
     uint32_t layer = 0;
     uint32_t expert = 0;
+
+    // The cache and the manifest number draft layers after all main layers.
+    uint64_t ordinal(uint32_t main_layers) const { return uint64_t{layer} + (group ? main_layers : 0); }
+    static ExpertKey from_ordinal(uint32_t main_layers, uint32_t row, uint32_t expert) {
+        return row < main_layers ? ExpertKey{0, row, expert} : ExpertKey{1, row - main_layers, expert};
+    }
 };
 
 struct BlockSpec {
@@ -97,13 +103,14 @@ public:
 struct CacheConfig {
     uint32_t capacity = 0;        // slots
     uint64_t slot_bytes = 0;
-    uint32_t layers = 0;          // the key space: layers x experts of group 0
+    uint32_t layers = 0;          // main layers
     uint32_t experts = 0;
     uint32_t top_k = 0;           // the most keys one acquire takes
     uint32_t pinned_routes = 2;   // route sets that may be pinned at once
     uint32_t prefetch_round = 0;  // the most prefetch guesses outstanding at once; 0 turns prefetch off
     uint32_t readers = 8;         // reader threads, the read queue depth
     bool verify_crc = true;
+    uint32_t mtp_layers = 0;      // zero keeps main-only caches and manifests unchanged
 };
 
 struct CacheStats {
@@ -125,6 +132,7 @@ struct CacheStats {
     uint64_t bind_ns = 0;
     uint32_t quarantined_slots = 0;
     uint32_t peak_pinned_slots = 0;
+    uint64_t draft_hits = 0, draft_misses = 0;  // subset of the totals, including prefetch hits
 };
 
 struct LeasedSlot {

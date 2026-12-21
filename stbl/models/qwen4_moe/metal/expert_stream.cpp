@@ -41,8 +41,9 @@ uint64_t exception_list_guard_bytes(const RoutedShape &shape) {
     return (std::max<uint64_t>(overrun, f11::kSlack) + 15ull) & ~15ull;
 }
 
-bool StoreSlotCatalog::load(const weights::WeightStore &store, const RoutedShape &shape, std::string &error) {
+bool StoreSlotCatalog::load(const weights::WeightStore &store, const RoutedShape &shape, std::string &error, bool include_mtp) {
     layers_ = 0;
+    mtp_layers_ = 0;
     experts_ = 0;
     slot_bytes_ = 0;
     entries_.clear();
@@ -61,9 +62,10 @@ bool StoreSlotCatalog::load(const weights::WeightStore &store, const RoutedShape
         return refuse(error, "the weight store was opened without its expert store");
     }
     const weights::ExpertStoreCatalog &es = cat.expert_store;
-    uint32_t layers = 0;
+    uint32_t layers = 0, mtp_layers = 0;
     for (const weights::ExpertGroupCatalog &g : es.groups) {
         if (g.group == weights::ExpertGroup::kMain) layers = g.layer_count;
+        if (include_mtp && g.group == weights::ExpertGroup::kMtp) mtp_layers = g.layer_count;
     }
     if (layers == 0 || es.experts == 0) {
         return refuse(error, "the expert store has no main layers or no experts");
@@ -75,16 +77,19 @@ bool StoreSlotCatalog::load(const weights::WeightStore &store, const RoutedShape
                                                       f11::expert_block_bytes(rows[1], ks[1])};
     const uint64_t slot_bytes = block_bytes[0] + block_bytes[1];
 
-    std::vector<Entry> entries(static_cast<size_t>(layers) * es.experts);
+    if (include_mtp && mtp_layers != 1) return refuse(error, "expected one MTP expert layer");
+    std::vector<Entry> entries((static_cast<size_t>(layers) + mtp_layers) * es.experts);
     std::vector<std::string> paths;
     std::map<weights::FileId, uint32_t> file_index;
     weights::FileId exception_file = weights::kInvalidFileId;
-    for (uint32_t layer = 0; layer < layers; ++layer) {
+    for (uint32_t layer = 0; layer < layers + mtp_layers; ++layer) {
+        const auto group = layer < layers ? weights::ExpertGroup::kMain : weights::ExpertGroup::kMtp;
+        const uint32_t local = layer < layers ? layer : layer - layers;
         for (uint32_t expert = 0; expert < es.experts; ++expert) {
-            const std::string name = "main layer " + std::to_string(layer) + " expert " + std::to_string(expert);
+            const std::string name = std::string(weights::expert_group_name(group)) + " layer " + std::to_string(local) + " expert " + std::to_string(expert);
             weights::ExpertDescriptor d;
             weights::Error werr;
-            if (!store.locate_expert(weights::ExpertGroup::kMain, layer, expert, d, werr)) {
+            if (!store.locate_expert(group, local, expert, d, werr)) {
                 return refuse(error, name + ": " + werr.format());
             }
             if (!validate_expert_slot_partition(d, slot_bytes, cerr)) {
@@ -131,6 +136,7 @@ bool StoreSlotCatalog::load(const weights::WeightStore &store, const RoutedShape
     }
 
     layers_ = layers;
+    mtp_layers_ = mtp_layers;
     experts_ = es.experts;
     slot_bytes_ = slot_bytes;
     entries_.swap(entries);
@@ -141,8 +147,8 @@ bool StoreSlotCatalog::load(const weights::WeightStore &store, const RoutedShape
 }
 
 const StoreSlotCatalog::Entry *StoreSlotCatalog::entry(const cache::ExpertKey &key) const {
-    if (key.group != 0 || key.layer >= layers_ || key.expert >= experts_) return nullptr;
-    return &entries_[static_cast<size_t>(key.layer) * experts_ + key.expert];
+    if (key.group > 1 || key.layer >= (key.group ? mtp_layers_ : layers_) || key.expert >= experts_) return nullptr;
+    return &entries_[key.ordinal(layers_) * experts_ + key.expert];
 }
 
 bool StoreSlotCatalog::locate(const cache::ExpertKey &key, cache::SlotSource &out, std::string &error) const {
@@ -202,7 +208,7 @@ bool ExpertStream::open(const Dispatcher &dispatcher,
 
     std::unique_ptr<ExpertStream> s(new ExpertStream());
     s->config_ = config;
-    if (!s->catalog_.load(store, config.shape, error)) return false;
+    if (!s->catalog_.load(store, config.shape, error, config.include_mtp)) return false;
     if (s->catalog_.experts() != config.shape.num_experts) {
         return refuse(error, "the store holds " + std::to_string(s->catalog_.experts()) + " experts per layer, the shape " +
                                  std::to_string(config.shape.num_experts));
@@ -250,6 +256,7 @@ bool ExpertStream::open(const Dispatcher &dispatcher,
     cc.capacity = config.capacity;
     cc.slot_bytes = s->catalog_.slot_bytes();
     cc.layers = s->catalog_.layers();
+    cc.mtp_layers = s->catalog_.mtp_layers();
     cc.experts = s->catalog_.experts();
     cc.top_k = static_cast<uint32_t>(std::min<uint64_t>(cc.experts, uint64_t{config.shape.top_k} * config.forward_width));
     cc.pinned_routes = config.pinned_routes;
@@ -273,7 +280,7 @@ bool ExpertStream::open(const Dispatcher &dispatcher,
 bool ExpertStream::ready_slot(const cache::LeasedSlot &leased, ReadyExpertSlot &out, std::string &error) const {
     const StoreSlotCatalog::Entry *e = catalog_.entry(leased.key);
     if (!e) return refuse(error, "the store has no slot for " + key_name(leased.key));
-    const uint64_t key_index = static_cast<uint64_t>(leased.key.layer) * catalog_.experts() + leased.key.expert;
+    const uint64_t key_index = leased.key.ordinal(catalog_.layers()) * catalog_.experts() + leased.key.expert;
     uint64_t slot_at = 0;
     if (leased.slot >= config_.capacity || !checked_mul_u64(leased.slot, catalog_.slot_bytes(), slot_at) ||
         leased.buffer_offset != slot_at) {
@@ -324,7 +331,7 @@ bool ExpertStream::ready_slots(const cache::RouteLease &lease,
 
 bool ExpertStream::load_all(int64_t timeout_ms, LoadAllReport &report, std::string &error) {
     report = LoadAllReport{};
-    const uint32_t layers = catalog_.layers(), experts = catalog_.experts(), top_k = config_.shape.top_k;
+    const uint32_t layers = catalog_.layers() + catalog_.mtp_layers(), experts = catalog_.experts(), top_k = config_.shape.top_k;
     const uint64_t all = static_cast<uint64_t>(layers) * experts;
     if (config_.capacity < all) {
         return refuse(error, "a cache of " + std::to_string(config_.capacity) + " slots does not hold the store's " +
@@ -337,7 +344,7 @@ bool ExpertStream::load_all(int64_t timeout_ms, LoadAllReport &report, std::stri
         // A lease takes at most top_k keys, and its loads run on the readers side by side.
         for (uint32_t first = 0; first < experts; first += top_k) {
             const uint32_t count = std::min(top_k, experts - first);
-            for (uint32_t i = 0; i < count; ++i) keys[i] = cache::ExpertKey{0, layer, first + i};
+            for (uint32_t i = 0; i < count; ++i) keys[i] = cache::ExpertKey::from_ordinal(catalog_.layers(), layer, first + i);
             cache::RouteLease lease;
             if (!cache_->acquire(keys.data(), count, lease, error)) return false;
             const cache::WaitResult landed = cache_->wait(lease, timeout_ms, error);
