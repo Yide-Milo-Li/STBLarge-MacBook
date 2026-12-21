@@ -156,35 +156,6 @@ void gemv_rounded(const uint16_t *w, size_t rows, size_t k, const uint16_t *x, u
     for (auto &t : pool) t.join();
 }
 
-uint32_t draft_rows(const ModelShape &s, const std::vector<int64_t> &history) {
-    const uint32_t special = s.eos && s.eos < s.vocab ? s.eos : s.vocab;
-    if (!special) return 0;
-    const uint64_t step = ((uint64_t{special} + 8191) / 8192) * 1024;
-    uint32_t largest = 0;
-    for (int64_t token : history)
-        if (token >= 0 && token < special) largest = std::max(largest, uint32_t(token));
-    const uint64_t rows = (largest / step + 1) * step;
-    return rows >= special ? s.vocab : uint32_t(rows);
-}
-
-DraftPrediction draft_top_two(const std::vector<uint16_t> &logits) {
-    DraftPrediction p;
-    for (size_t i = 0; i < logits.size(); ++i) {
-        if (!bf16_is_finite(logits[i])) return {};
-        const float v = word_value(logits[i]);
-        if (p.token < 0 || v > word_value(logits[p.token])) {
-            p.alternate = p.token;
-            p.token = static_cast<int32_t>(i);
-        } else if (p.alternate < 0 || v > word_value(logits[p.alternate])) {
-            p.alternate = static_cast<int32_t>(i);
-        }
-    }
-    if (p.alternate < 0) return {};
-    p.margin = word_value(logits[p.token]) - word_value(logits[p.alternate]);
-    if (!std::isfinite(p.margin)) return {};
-    return p;
-}
-
 struct HostDecoder::Impl {
     ModelShape s;
     DecodeForms forms;

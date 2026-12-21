@@ -7,13 +7,14 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
 REF = "stbl/models/qwen4_moe/metal/reference/host_decode.cpp"
+MTP = "stbl/models/qwen4_moe/metal/reference/mtp.h"
 RULE = "stbl/metal/engine/draft_rule.h"
 CASES = (
     ("projection", REF, "gemv_rounded(fc_h,", "gemv_rounded(fc_e,"),
     ("anchor", REF, "feedback(h, token, col, selection.empty());", "feedback(h, token, col, true);"),
     ("flush", REF, "a.feedback(a.carry, history[p],", "a.feedback(a.carry, history[p - 1],"),
     ("routing", REF, "route_sink(1, 0,", "route_sink(0, 0,"),
-    ("margin", REF, "p.margin = word_value(logits[p.token])", "p.margin = 1 + word_value(logits[p.token])"),
+    ("margin", MTP, "p.margin = best - second;", "p.margin = 1 + best - second;"),
     ("decision", RULE, "if (!(next < r.best))", "if (next < r.best)"),
     ("labels", RULE, "cal_.add(v, i + 1 < keep);", "cal_.add(v, i < keep);"),
     ("reload", REF, "m.mtp->rule = a.rule;", "m.mtp->rule.reset();"),

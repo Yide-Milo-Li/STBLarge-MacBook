@@ -1,0 +1,52 @@
+#pragma once
+
+#include "models/qwen4_moe/metal/decoder.h"
+#include "models/qwen4_moe/metal/reference/mtp.h"
+
+namespace stbl::models::qwen4_moe::metal {
+
+inline constexpr char kQwen4MtpLibrary[] = "qwen4_mtp";
+
+// Shares the parent's embedding source, BF16 head and expert cache. The
+// single QSA layer has its own streams, attention rows and routed lease.
+class MtpDecoder {
+public:
+    MtpDecoder(Qwen4Decoder &parent, const stbl::metal::weights::WeightStore &store,
+               const reference::MtpConfig &config);
+    void restart();
+
+    // Only the kept prefix of the last main forward may enter the cache.
+    // streams contains the final four streams for each of history's last count inputs.
+    void flush(const std::vector<int64_t> &history, const uint16_t *streams, uint32_t count);
+    std::vector<reference::DraftPrediction> draft(const std::vector<int64_t> &history, int token,
+                                                  const stbl::metal::engine::VerifyPrice *price);
+    // Call once on rollback of the matching verification block (anchor included).
+    void verdict(size_t keep);
+    uint64_t hits() const;
+    uint64_t misses() const;
+
+    // Rule words are always the last block, immediately before the file CRC.
+    void session(stbl::metal::engine::SessionState &file, size_t positions);
+    void validate_session(const void *src, size_t length) const;
+    void loaded(size_t positions);
+
+private:
+    bool encode_mtp_step(stbl::metal::compute::CommandBatch &batch, bool extension,
+                         stbl::metal::compute::ComputeError &err);
+    void project(size_t position, int token, bool extension, bool predict);
+    reference::DraftPrediction score(uint32_t rows);
+    void check_idle() const;
+
+    Qwen4Decoder &parent_;
+    Qwen4Decoder layer_;
+    reference::MtpConfig config_;
+    stbl::metal::engine::DraftRule rule_;
+    stbl::metal::engine::DraftRule::Saved saved_{};
+    std::vector<uint16_t> carry_;
+    size_t committed_ = 0;
+    std::vector<float> margins_;
+    bool awaiting_verdict_ = false;
+    double flush_seconds_ = 0, round_start_ = 0;
+};
+
+}  // namespace stbl::models::qwen4_moe::metal

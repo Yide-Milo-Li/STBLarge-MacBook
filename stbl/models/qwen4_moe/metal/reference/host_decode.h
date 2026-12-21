@@ -30,8 +30,7 @@
 #include <string>
 #include <vector>
 
-#include "models/qwen4_moe/metal/model_shape.h"
-#include "metal/engine/draft_rule.h"
+#include "models/qwen4_moe/metal/reference/mtp.h"
 
 namespace stbl::models::qwen4_moe::metal::reference {
 
@@ -83,24 +82,6 @@ struct StepResult {
     std::vector<uint16_t> logits;  // vocab BF16 words
     int32_t next = -1;             // the first largest logit
 };
-
-struct MtpConfig {
-    bool norm_per_stream = false, limit_rows = true;
-    unsigned drafts = 7;
-    stbl::metal::engine::RuleConfig rule;
-    // Monotonic seconds. Tests can supply a deterministic clock.
-    std::function<double()> now;
-    // Optional prefetch hints for true successors. Never counted as acquisitions.
-    std::function<void(int64_t, const std::vector<uint32_t> &)> hint;
-};
-
-struct DraftPrediction {
-    int32_t token = -1, alternate = -1;
-    float margin = 0;
-};
-
-uint32_t draft_rows(const ModelShape &s, const std::vector<int64_t> &history);
-DraftPrediction draft_top_two(const std::vector<uint16_t> &logits);
 
 // The first largest of `vocab` BF16 logits, -1 when one is not finite.
 int32_t greedy_token(const uint16_t *logits, size_t vocab);
