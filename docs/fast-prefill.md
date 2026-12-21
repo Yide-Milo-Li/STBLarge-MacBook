@@ -17,7 +17,7 @@ bit the decode path**, which is the property the exact prefill kernels exist to 
 | `STBL_PF_FAST_GIB` (default 2) | the arena for a layer's converted weights |
 | `STBL_PF_FAST_CHECK=N` | the first N linears also run the fast path into scratch and print how the two outputs differ; the exact outputs are used |
 
-NemoChonk-Nano-95B-A7B-Preview: what each mode does on it and its speeds are in [../nemochonk.md](../nemochonk.md#stbl_pf_fast).
+NemoChonk-Nano-95B-A7B-Preview: what each mode does on it and its speeds are in [nemochonk.md](nemochonk.md#stbl_pf_fast).
 
 ## Why the exact prefill is slow
 
@@ -62,7 +62,7 @@ chunking changes. **No quality evaluation of fast against exact prefill has been
 per-linear comparison above, the logits below and a reading of a few outputs.
 
 **Last-position logits** after the 15,834-token prompt of `lbv2-66f39aa7`, fast (`=2`) against exact, on the setup of
-[the overview](README.md): largest logit difference 2.3 to 2.5 and KL 6e-3 to 8.5e-2 over the runs (2.45 and 8.5e-2 in the
+[the cluster overview](cluster/README.md#test-setup): largest logit difference 2.3 to 2.5 and KL 6e-3 to 8.5e-2 over the runs (2.45 and 8.5e-2 in the
 last run), and the top token at the last position differs (a near-tie). On a 365-token tool-call prompt the first
 generated token differed too.
 

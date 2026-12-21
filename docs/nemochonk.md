@@ -55,7 +55,7 @@ experts (MXFP4) and every other weight keep their published bits.
 
 ## `STBL_PF_FAST`
 
-The opt-in fast prefill ([cluster/06-fast-dense-prefill.md](cluster/06-fast-dense-prefill.md)), on this model's
+The opt-in fast prefill ([fast-prefill.md](fast-prefill.md)), on this model's
 layer-wise prefill:
 
 | Mode | What goes through cuBLAS GEMMs on the tensor cores |

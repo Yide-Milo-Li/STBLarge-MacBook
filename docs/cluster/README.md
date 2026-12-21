@@ -9,7 +9,7 @@ starting from STBLarge commit `6608257` (2026-12-08). One document per fix or fe
 | 3 | [Filling a worker's expert cache over RDMA](03-network-expert-load.md) | Feature | Done, measured |
 | 4 | [Usage recording and a usage-based split](04-usage-split.md) | Feature | Done, measured |
 | 5 | [Launcher, benchmark switches and helper tools](05-tools.md) | Tooling | Done |
-| 6 | [Fast dense prefill (`STBL_PF_FAST`)](06-fast-dense-prefill.md) | Feature | Done, measured; no quality evaluation yet |
+| 6 | [Fast dense prefill (`STBL_PF_FAST`)](../fast-prefill.md) | Feature | Done, measured; no quality evaluation yet |
 | 7 | [Prefill split between the head and the worker](07-split-prefill.md) | Feature | Done, measured; bitwise equal to one machine in both modes |
 | 10 | [A pre-shared key for the two links (`STBL_CLUSTER_KEY`)](10-link-key.md) | Feature | Done, tested; off by default |
 | 9 | [What limits prefill speed on two machines](09-prefill-limits.md) | Measurements | 13 samples in four configurations, the I/O and GPU-work limits, what was tried |
@@ -72,5 +72,5 @@ Prefill of a 15,834-token prompt (lbv2-66f39aa7), same settings:
 | Seconds (tokens/s) | 62.8 (252) | 43.1 (368) | 42.4 (374) | 30.4 to 30.9 (512 to 521) |
 
 Two machines in exact mode give logits bitwise equal to one machine in exact mode, and the same generated tokens on all
-13 samples; two machines in fast mode give logits bitwise equal to one machine in fast mode (documents 6 and 7). What
+13 samples; two machines in fast mode give logits bitwise equal to one machine in fast mode ([fast prefill](../fast-prefill.md), document 7). What
 limits the figure, for short prompts the drive and for long ones the total GPU work, is in document 9.

@@ -32,7 +32,7 @@ document 7): mean decode 27.66 (exact) and 28.00 (fast) tokens/s, prefill 42 s /
 15,834-token sample and 61 s / 46 s for the 22,435-token one, every figure within run-to-run noise of the table.
 
 The generated tokens of "two, split exact" are identical to the one-machine run's on all 13 samples, in both runs. The fast column's
-tokens differ from the exact ones where fast prefill moves a near-tie (document 6); its decode figures are therefore over
+tokens differ from the exact ones where fast prefill moves a near-tie ([fast prefill](../fast-prefill.md)); its decode figures are therefore over
 slightly different texts.
 
 ## Constraint 1: short and multi-turn prompts wait for the drive, not the GPU
@@ -60,7 +60,7 @@ does not lower a long prefill's reads: 9,554 experts read with 4,302 warmed, aga
 
 ## Constraint 2: long prompts are bound by the total GPU work
 
-For the 15,834-token prompt in fast mode the stages sum to 41.6 GPU-seconds on one machine (document 6). Split in two, the
+For the 15,834-token prompt in fast mode the stages sum to 41.6 GPU-seconds on one machine ([fast prefill](../fast-prefill.md#speed-by-part)). Split in two, the
 work grows by the context the worker recomputes (1.0 s) and the packing and transfers (about 4 s), to about 46.5
 GPU-seconds: **23 s (about 680 tokens/s) is the best a perfect two-way balance could give with today's kernels**. The
 measured 30.4 s has the worker idle for about 10 s of the pass. 1,000 tokens/s (15.8 s) would need both a perfect balance
