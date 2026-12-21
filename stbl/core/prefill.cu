@@ -149,19 +149,14 @@ __attribute__((noinline)) void pf_borrow_move(stbl_model *m, int a, int k, const
                 in.size(), moved, onto);
 }
 
-void pf_return(stbl_model *m, PfState &p);
-void pf_borrow(stbl_model *m, PfState &p, int N) {
+// pf_borrow's work. It may stop after it took slots or memory (a buffer's allocation fails): pf_borrow gives them back.
+void pf_borrow_room(stbl_model *m, PfState &p, int N) {
     ExpertCache &ec = m->ec;
     pf_alloc(m, p, N, nullptr);
     if (p.own) {  // STBL_PREFILL_MAX=auto: memory the cache left free, for this prefill
         CK(cudaMalloc(&p.own_buf, p.bytes));
         p.slot0 = -1, p.nslots = 0;
-        try {
-            pf_alloc(m, p, N, p.own_buf);
-        } catch (...) {
-            pf_return(m, p);
-            throw;
-        }
+        pf_alloc(m, p, N, p.own_buf);
         return;
     }
     if (m->pf_dev) {  // STBL_DIRECT_SLOT: device memory of their own
@@ -228,6 +223,16 @@ void pf_return(stbl_model *m, PfState &p) {
     p.cone_end = -1;  // STBL_PF_PARTS C: the request's cone ends with it
     p.ced_floor = -1;  // (Z's with it)
     p.ring_xi = p.ring_yi = nullptr, p.ring_wts = nullptr, p.ring_cap = 0;  // (STBL_PF_PARTS X's, freed above)
+}
+
+// The buffers of a prefill of passes of at most N positions, till pf_return; when it throws, whatever it had taken is back.
+void pf_borrow(stbl_model *m, PfState &p, int N) {
+    try {
+        pf_borrow_room(m, p, N);
+    } catch (...) {
+        pf_return(m, p);  // (nothing taken yet: it finds nothing to give back)
+        throw;
+    }
 }
 
 struct PfMatH {  // the layout of PfMat (ops/prefill_tree.cu)

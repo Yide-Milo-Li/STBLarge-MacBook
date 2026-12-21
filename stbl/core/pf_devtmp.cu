@@ -10,7 +10,8 @@
 // in several mappings, where zeroing the borrowed slots, pf_alloc's cudaMemsetAsync, fails); a band that cannot be mapped
 // again stays out with its slots (and later prefills are refused). STBL_PF_DEVTMP_FAIL=<step> (a test of those refusals,
 // default off): malloc (its cudaMalloc fails), read (a slot it would take is in no list), map (the prefill's first band is
-// not mapped again). One line on stderr a prefill, with the times.
+// not mapped again), pin (a pinned host buffer's allocation fails after the slots' room was taken: pf_borrow gives it back).
+// One line on stderr a prefill, with the times.
 // Not a compile unit: stbl/model.cu includes it last in its first anonymous namespace (the code before keeps its place).
 
 struct PfTmp {
@@ -164,6 +165,7 @@ void pft_take(stbl_model *m, PfState &p, int N) {
     t.ms[0] = std::chrono::duration<double, std::milli>(c1 - c0).count();
     t.ms[1] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c1).count();
     p.slot0 = -1, p.nslots = 0;
+    if (pft_fail("pin")) throw std::runtime_error("STBL_PF_DEVTMP_FAIL=pin: the prefill's pinned host buffers could not be allocated");
     pf_alloc(m, p, N, t.buf);
     t.n++;
 }
