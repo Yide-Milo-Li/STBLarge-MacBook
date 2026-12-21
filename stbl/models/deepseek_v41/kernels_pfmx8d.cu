@@ -4,7 +4,7 @@
 // the inputs as A and the weights as B (W's roles).
 //
 // mx8d_gemm: a CTA tile of 128 positions x 128 weight rows, 128 K (4 blocks) a stage, two stages; at most one CTA an SM, each taking every
-// gridDim.x-th tile in the order of raster_for (W's table). A producer warp fills a stage once the compute warps let it go: lane 0 the
+// gridDim.x-th tile in the order of pf_raster_for (pf_raster.h, W's). A producer warp fills a stage once the compute warps let it go: lane 0 the
 // expected bytes and two 2D tensor copies to the CTA's own shared memory (the inputs' 128 x 128 bytes and the weights', rows of 128 bytes in
 // the hardware's 128-byte swizzle; positions past n read as zeros), every lane its scale words by 4-byte cp.async, committed and waited for
 // before its arrival on the stage's full mbarrier (1 + 32 arrivals). 4 compute warps of 64 positions x 64 rows read the fragments by
@@ -17,6 +17,7 @@
 // path never does. Host side: the tensor maps are encoded per call and the last 8 kept (under a lock: callers on several threads are safe);
 // the kernels take them by value (__grid_constant__).
 #include "ops/common.cuh"
+#include "models/deepseek_v41/pf_raster.h"
 
 #include <cuda.h>
 #include <stdio.h>
@@ -481,29 +482,6 @@ bool hw_ok() {
     }();
     return ok;
 }
-int sm_count() {
-    static const int n = [] {
-        int d = 0, v = 0;
-        if (cudaGetDevice(&d) != cudaSuccess || cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, d) != cudaSuccess || v <= 0) cudaGetLastError(), v = 1;
-        return v;
-    }();
-    return n;
-}
-
-// kernels_pfmx8w.cu's raster_for, the same table: by shape and positions (n <= 4096 as 2048, <= 11585 as 8192, else as 16384) the shapes
-// whose weights fit L2 (wq_a, wkv, w1 / w3, w2) the weight tiles fastest; wq_b along M with panels of 4 / 1 / 8; wo_b along N with panels of
-// 8 at 2048, along M with 8 above; any other shape along M with panels of 8.
-void raster_for(int rows, int k, int n, int &order, int &panel) {
-    const int mb = n <= 4096 ? 0 : n <= 11585 ? 1 : 2;
-    order = 0, panel = 8;
-    if ((rows == 1280 && k == 5120) || (rows == 512 && k == 5120) || (rows == 2304 && k == 5120) || (rows == 5120 && k == 2304)) {
-        order = 1, panel = 1;
-    } else if (rows == 32768 && k == 1280) {
-        order = 0, panel = mb == 0 ? 4 : mb == 1 ? 1 : 8;
-    } else if (rows == 5120 && k == 8192) {
-        order = mb == 0 ? 1 : 0, panel = 8;
-    }
-}
 
 // W's shapes (K, ldx and the rows multiples of 128; grouped: groups of a multiple of 128 rows), the operands 16-byte aligned, y 16-byte
 // aligned (the tensor stores), the scale bytes 4-byte aligned; any n > 0 (a tile past n: its loads read zeros, its scales the last
@@ -557,7 +535,7 @@ int run_d(const Args &a0, const float *x, cudaStream_t st) {
                 (uint64_t)a.rows * (L::B16 ? 2 : 4), 32, 64, CU_TENSOR_MAP_SWIZZLE_NONE))
         return 0;
     if (x) stbl_pf_w16_enc(x, (uint8_t *)a.xc, (uint8_t *)a.xs, (int)((size_t)a.n * a.ldx / 32), st);
-    launch(mx8d_gemm<CFG>, dim3((unsigned)min(a.tiles, sm_count())), L::THREADS, L::Smem, st, a, tx, tw, ty);
+    launch(mx8d_gemm<CFG>, dim3((unsigned)min(a.tiles, pf_raster_sms())), L::THREADS, L::Smem, st, a, tx, tw, ty);
     static std::atomic<bool> said{false};
     if (!said.exchange(true))
         fprintf(stderr, "stbl: STBL_PF_PARTS T: W's GEMMs through kernels_pfmx8d.cu (%s output, persistent tensor-copy tiles, every bit of W's; said once)\n",
@@ -571,7 +549,7 @@ int run(void *y, const void *w, const void *s, const uint8_t *xc, const uint8_t 
     Args a = {};
     a.w = (const uint8_t *)w, a.ws = (const uint8_t *)s, a.xc = xc, a.xs = xs, a.y = y;
     a.rows = rows, a.k = k, a.n = n, a.ldx = ldx, a.group_rows = group_rows, a.round_out = round_out, a.ntw = rows / kBN;
-    raster_for(rows, k, n, a.order, a.panel);
+    pf_raster_for(rows, k, ldx, n, a.order, a.panel);
     return b16 ? run_d<0x69ca>(a, x, st) : run_d<0x69c2>(a, x, st);
 }
 

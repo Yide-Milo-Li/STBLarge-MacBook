@@ -7,11 +7,12 @@
 // mx8w_gemm: a CTA tile of 128 positions x 128 weight rows, 128 K (4 blocks) a stage, two stages by cp.async, the rows padded to 144
 // bytes (the 8 rows ldmatrix reads at one 16-byte column fall on 8 distinct bank groups), 4 warps of 64 positions x 64 rows, the
 // fragments by ldmatrix.x4 (8 of them for a block's 32 MMAs), a stage's scale bytes packed: one 4-byte copy a position and a 32-row
-// tile, each MMA taking its block's byte by the scale byte selector. The CTA order by shape and positions (raster_for). B16: the output
+// tile, each MMA taking its block's byte by the scale byte selector. The CTA order by shape, positions and device (pf_raster.h). B16: the output
 // in BF16 (stbl_pf_mx8w_codes16, for the readers that take BF16: STBL_PF_PARTS D).
 // k_w8_enc is mx8_enc's expressions, kept apart so that kernels_pfmx8.cu stays as it is. A compile unit with arch-specific instructions
 // (arch_a.mk), linked after everything else; nothing else calls its kernels, and the decode path never does.
 #include "ops/common.cuh"
+#include "models/deepseek_v41/pf_raster.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -312,22 +313,6 @@ bool hw_ok() {
     return ok;
 }
 
-// The CTA order measured best on a DGX Spark (each raster x panel for each shape, against CUTLASS's and TileLang's orders) by shape
-// and positions (n <= 4096 as 2048, <= 11585 as 8192, else as 16384): the shapes whose weights fit L2 (wq_a, wkv, w1 / w3, w2) the weight
-// tiles fastest; wq_b along M with panels of 4 / 1 / 8; wo_b along N with panels of 8 at 2048, along M with 8 above; any other shape
-// along M with panels of 8 (mx8_gemm's).
-void raster_for(int rows, int k, int n, int &order, int &panel) {
-    const int mb = n <= 4096 ? 0 : n <= 11585 ? 1 : 2;
-    order = 0, panel = 8;
-    if ((rows == 1280 && k == 5120) || (rows == 512 && k == 5120) || (rows == 2304 && k == 5120) || (rows == 5120 && k == 2304)) {
-        order = 1, panel = 1;
-    } else if (rows == 32768 && k == 1280) {
-        order = 0, panel = mb == 0 ? 4 : mb == 1 ? 1 : 8;
-    } else if (rows == 5120 && k == 8192) {
-        order = mb == 0 ? 1 : 0, panel = 8;
-    }
-}
-
 bool shape_ok(const void *y, const void *w, const void *s, const void *xc, const void *xs, int ldx, int rows, int k, int n, int group_rows) {
     return n > 0 && rows % 128 == 0 && k % kKS == 0 && ldx % 128 == 0 && ldx == (group_rows > 0 ? rows / group_rows * k : k) &&
            !(group_rows > 0 && (group_rows % 128 || rows % group_rows)) && !((uintptr_t)w & 15) && !((uintptr_t)xc & 15) && !((uintptr_t)y & 7) &&
@@ -360,14 +345,14 @@ Args args_of(void *y, const void *w, const void *s, const uint8_t *xc, const uin
 
 extern "C" {
 
-// mx8w_gemm (FP32 output rounded to BF16 when round_out, the CTA order of raster_for) on inputs already in codes (xc [n][ldx], xs
+// mx8w_gemm (FP32 output rounded to BF16 when round_out, the CTA order of pf_raster_for) on inputs already in codes (xc [n][ldx], xs
 // [n][ldx / 32] as mx8_enc leaves them): y [n][rows] with every bit of stbl_pf_fp8n_codes's. 0 (nothing queued): a shape, alignment or
 // build it does not take (K and ldx multiples of 128 too); the caller then takes stbl_pf_fp8n_codes.
 int stbl_pf_mx8w_codes(float *y, const void *w, const void *s, const uint8_t *xc, const uint8_t *xs, int ldx, int rows, int k, int n, int round_out,
                        int group_rows, cudaStream_t st) {
     if (!w8::shape_ok(y, w, s, xc, xs, ldx, rows, k, n, group_rows)) return 0;
     int order, panel;
-    w8::raster_for(rows, k, n, order, panel);
+    pf_raster_for(rows, k, ldx, n, order, panel);
     static bool said = false;
     if (!said)
         fprintf(stderr, "stbl: STBL_PF_PARTS W: the FP8 linears through kernels_pfmx8w.cu (128 x 128 x 128 tiles, every bit of n's; said once)\n");
@@ -381,7 +366,7 @@ int stbl_pf_mx8w_codes16(void *y16, const void *w, const void *s, const uint8_t 
                          int group_rows, cudaStream_t st) {
     if (!w8::shape_ok(y16, w, s, xc, xs, ldx, rows, k, n, group_rows)) return 0;
     int order, panel;
-    w8::raster_for(rows, k, n, order, panel);
+    pf_raster_for(rows, k, ldx, n, order, panel);
     return w8::run_w<true>(w8::args_of(y16, w, s, xc, xs, ldx, rows, k, n, 1, group_rows, order, panel), st);
 }
 
