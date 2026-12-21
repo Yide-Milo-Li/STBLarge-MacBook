@@ -1,6 +1,6 @@
 // AI Use Disclosure: written with Claude Code (Anthropic), model Claude Opus 5.5 (claude-opus-5-5), at the author's
 // direction; docs/nemochonk.md ("AI use") says how it was directed and verified.
-// STBL_PF_FAST (core/pf_fast.cu; docs/cluster/06-fast-dense-prefill.md) on NemoChonk-Nano's layer-wise prefill: a sub-chunk's
+// STBL_PF_FAST (core/pf_fast.cu; docs/fast-prefill.md) on NemoChonk-Nano's layer-wise prefill: a sub-chunk's
 // trunk products through cuBLAS GEMMs on the tensor cores. NOT bit for bit the decode path (the same products, added in another
 // order), so off unless asked for: STBL_PF_FAST unset or 0 runs the exact kernels as before; stbl_prefill_fast and `stblarge serve
 // --prefill exact|fast` switch it at run time. As the other models' (models/qwen4_exp/prefill_fast.cu, models/hy_v4_flash/prefill.cu):
