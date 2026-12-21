@@ -1,0 +1,217 @@
+// Run against the converted decode --write-fixture checkpoint with a CPU
+// dispatcher. Feed the device head the reference main streams so that a
+// difference here belongs to the draft layer alone.
+#include <cstring>
+#include <iostream>
+#include <stdexcept>
+
+#include "models/qwen4_moe/metal/mtp_decoder.h"
+#include "models/qwen4_moe/metal/reference/host_decode.h"
+
+using namespace stbl::metal::compute;
+using namespace stbl::models::qwen4_moe::metal;
+namespace weights = stbl::metal::weights;
+namespace engine = stbl::metal::engine;
+
+namespace {
+
+void require(bool ok, const std::string &why) {
+    if (!ok) throw std::runtime_error(why);
+}
+
+struct MainOutput : reference::StageSink {
+    int last = 0;
+    std::vector<uint16_t> words;
+    void stage(int64_t, int layer, const char *name, reference::StageType, const void *data, size_t count) override {
+        if (last != layer || std::strcmp(name, "stream")) return;
+        const auto *p = static_cast<const uint16_t *>(data);
+        words.insert(words.end(), p, p + count);
+    }
+};
+
+void match(const std::vector<reference::DraftPrediction> &actual, const std::vector<reference::DraftPrediction> &expected) {
+    require(actual.size() == expected.size(), "wrong draft count");
+    for (size_t i = 0; i < actual.size(); ++i) {
+        const auto &a = actual[i], &b = expected[i];
+        require(a.token == b.token && a.alternate == b.alternate && a.margin == b.margin,
+                "draft mismatch at depth " + std::to_string(i));
+    }
+}
+
+std::vector<uint8_t> save(MtpDecoder &head, const std::vector<int64_t> &history) {
+    engine::SessionState file(1, 1);
+    head.session(file, history.size());
+    std::vector<uint8_t> bytes(file.bytes(history.size()));
+    file.save(history, bytes.data(), bytes.size());
+    return bytes;
+}
+
+void check_head(Qwen4Decoder &main, const weights::WeightStore &store, reference::WeightSource &weights, bool per_stream) {
+    const auto &s = main.shape();
+    std::string why;
+    reference::MtpConfig cfg;
+    cfg.norm_per_stream = per_stream;
+    cfg.now = [] { return 1.0; };
+    reference::HostDecoder host;
+    require(host.open(s, weights, 4, why, {}, &cfg), why);
+    MtpDecoder head(main, store, cfg);
+    MainOutput sink;
+    sink.last = static_cast<int>(s.qsa.size()) - 1;
+    std::vector<int64_t> history;
+    const auto feed = [&](const std::vector<int64_t> &tokens) {
+        sink.words.clear();
+        std::vector<reference::StepResult> results;
+        require(host.forward(tokens.data(), tokens.size(), results, &sink, why), why);
+        require(sink.words.size() == tokens.size() * s.streams * s.hidden, "missing main streams");
+        history.insert(history.end(), tokens.begin(), tokens.end());
+        head.flush(history, sink.words.data(), tokens.size());
+    };
+    const auto fixed = [&](int token) {
+        std::vector<reference::DraftPrediction> expected;
+        require(host.draft(token, cfg.drafts, expected, why), why);
+        const auto before = save(head, history);
+        const auto lookups = head.hits() + head.misses();
+        match(head.draft(history, token, nullptr), expected);
+        require(save(head, history) == before, "speculative row entered saved state");
+        require(head.hits() + head.misses() - lookups == cfg.drafts * s.top_k, "missing group 1 acquisitions");
+        return expected;
+    };
+
+    feed({1, 2, 3, 4, 5, 6, 7, 8});
+    fixed(9);
+    // The anchor at position 11 closes a pool and starts index selection.
+    // Flush a different successor after restoring the incomplete group.
+    feed({10, 11, 12, 13});
+    const auto checkpoint = save(head, history);
+    const auto expected = fixed(14);
+    head.restart();
+    head.validate_session(checkpoint.data(), checkpoint.size());
+    engine::SessionState file(1, 1);
+    head.session(file, history.size());
+    file.load(checkpoint.data(), checkpoint.size(), history.size(), s.vocab, history);
+    head.loaded(history.size());
+    match(head.draft(history, 14, nullptr), expected);
+    feed({15});
+    fixed(16);
+
+    const engine::VerifyPrice price{1.0, 0.001, 0.0};
+    std::vector<reference::DraftPrediction> automatic;
+    require(host.draft(17, cfg.drafts, automatic, why, &price), why);
+    require(!automatic.empty(), "test price never verifies a draft");
+    match(head.draft(history, 17, &price), automatic);
+    std::vector<int64_t> verify{17};
+    for (auto p : automatic) verify.push_back(p.token);
+    std::vector<reference::StepResult> outputs;
+    require(host.forward(verify.data(), verify.size(), outputs, nullptr, why) && host.rollback(1, why), why);
+    head.verdict(1);
+    auto image = save(head, history);
+    const auto state = host.rule_state();
+    auto *rule = image.data() + image.size() - sizeof(uint32_t) - sizeof state;
+    require(!std::memcmp(rule, state.data(), sizeof state), "automatic draft fit mismatch");
+    const double invalid = -1;
+    std::memcpy(rule, &invalid, sizeof invalid);
+    bool rejected = false;
+    try { head.validate_session(image.data(), image.size()); }
+    catch (const std::runtime_error &) { rejected = true; }
+    require(rejected, "invalid draft state accepted");
+}
+
+void check_timing(Qwen4Decoder &main, const weights::WeightStore &store) {
+    const auto &s = main.shape();
+    double clock = 0;
+    unsigned hints = 0;
+    reference::MtpConfig cfg;
+    cfg.drafts = 2;
+    cfg.rule.margin = false;
+    cfg.rule.dynamic = 2;
+    cfg.now = [&] { return clock++; };
+    cfg.hint = [&](int64_t pos, const std::vector<uint32_t> &ids) {
+        require(!pos && ids.size() == s.top_k, "bad successor hint");
+        ++hints;
+    };
+    MtpDecoder head(main, store, cfg);
+    std::vector<int64_t> history{1, 2};
+    std::vector<uint16_t> streams(history.size() * s.streams * s.hidden);
+    const auto lookups = head.hits() + head.misses();
+    head.flush(history, streams.data(), history.size());
+    require(hints == 1 && lookups == head.hits() + head.misses(), "flush acquired experts");
+
+    // One second per measured interval. Include the flush in round time,
+    // then observe the first and later heads individually without margins.
+    const engine::VerifyPrice price{1, 0.001, 0};
+    auto predictions = head.draft(history, 3, &price);
+    require(predictions.size() == cfg.drafts, "blind draft count");
+    head.verdict(2);
+    engine::DraftRule expected(cfg.rule);
+    auto round = expected.start(price, 1);
+    std::vector<float> margins;
+    for (unsigned i = 0; i < cfg.drafts; ++i) {
+        require(expected.worth(round, 0, 0), "bad blind test price");
+        expected.observe(i, 1);
+        margins.push_back(predictions[i].margin);
+    }
+    expected.finish(margins, 2, 6);
+    const auto bytes = save(head, history);
+    const auto words = expected.save();
+    require(!std::memcmp(bytes.data() + bytes.size() - sizeof(uint32_t) - sizeof words, words.data(), sizeof words),
+            "timing or rate update mismatch");
+    const engine::VerifyPrice expensive{0, 100, 0};
+    require(head.draft(history, 4, &expensive).empty(), "blind rule did not stop before the first projection");
+    require(head.hits() + head.misses() - lookups == cfg.drafts * s.top_k, "unexpected expert reads");
+}
+
+void check_completion(Qwen4Decoder &main, const weights::WeightStore &store, ExpertStream &stream) {
+    const auto &s = main.shape();
+    MtpDecoder head(main, store, {});
+    std::vector<uint16_t> streams(s.streams * s.hidden);
+    head.flush({1}, streams.data(), 1);
+    main.set_wait_fault([&](uint64_t, uint32_t layer) { return layer != s.qsa.size() + 1; });
+    bool failed = false;
+    try { head.draft({1}, 2, nullptr); }
+    catch (const std::runtime_error &e) { failed = std::string(e.what()).find("completion was not reported") != std::string::npos; }
+    require(failed && stream.cache().stats().quarantined_slots == s.top_k, "lost MTP completion did not quarantine slots");
+}
+
+}  // namespace
+
+int main(int argc, char **argv) try {
+    require(argc == 5, "usage: test_mtp_decoder kernels.metal kernels_dense.metal kernels_qwen4.metal CKPT");
+    std::string dir = argv[4], why, model = argv[3];
+    model.resize(model.find_last_of("/\\") + 1);
+    ComputeError err;
+    std::unique_ptr<Dispatcher> d;
+    if (!Dispatcher::create(argv[1], "", d, err) || !load_decode_libraries(*d, argv[2], argv[3], err) ||
+        !d->load_library(kQwen4MtpLibrary, model + "kernels_qwen4_mtp.metal", err)) throw std::runtime_error(err.format());
+    std::unique_ptr<weights::WeightStore> store;
+    weights::Error we;
+    if (!weights::WeightStore::open(dir, {dir + ".f11", dir + ".f11res"}, weights::qwen4_moe_registry_spec(), store, we))
+        throw std::runtime_error(we.format());
+    CkptMeta meta;
+    ModelShape s;
+    require(meta.open(dir, why), why);
+    if (!config_shape(meta, s, err)) throw std::runtime_error(err.format());
+    s.ngram_rows = 64;
+    DecodeWeights staged;
+    if (!stage_decode_fixture(*d, *store, s, staged, err)) throw std::runtime_error(err.format());
+    ExpertStreamConfig config;
+    config.shape = {static_cast<int32_t>(s.hidden), static_cast<int32_t>(s.inter), s.experts, s.top_k};
+    config.capacity = 3 * s.top_k;
+    config.include_mtp = true;
+    config.sample_store = false;
+    std::unique_ptr<ExpertStream> stream;
+    require(ExpertStream::open(*d, *store, config, stream, why), why);
+    std::unique_ptr<Qwen4Decoder> main;
+    Qwen4DecoderConfig options;
+    options.context = 13;
+    require(Qwen4Decoder::open(*d, *store, *stream, std::move(staged), options, main, why), why);
+    auto source = reference::open_checkpoint(dir, why);
+    require(bool(source), why);
+    for (bool per_stream : {false, true}) check_head(*main, *store, *source, per_stream);
+    check_timing(*main, *store);
+    check_completion(*main, *store, *stream);
+    std::cout << "PASS MTP draft parity, speculative isolation, restore, timing, fit and quarantine\n";
+    return 0;
+} catch (const std::exception &e) {
+    std::cerr << "FAIL " << e.what() << '\n';
+    return 1;
+}
