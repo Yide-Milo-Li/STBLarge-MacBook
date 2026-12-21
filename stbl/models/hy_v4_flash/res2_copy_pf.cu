@@ -29,10 +29,12 @@ void HyRes2Recipe::pf_input(stbl_model *m, PfState &p, int il, int j0, int sn, i
         while ((d = f.eng_done[(size_t)li * n + j].load()) == 0) std::this_thread::yield();
         if (d == 2) throw std::runtime_error("engram row read failed");
     }
+    pf_mark(m, p, 12);  // (STBL_PF_TIMING: the wait for the rows)
     for (int g = 0; g < sn; g += kMaxPos) {
         const int cnt = std::min(kMaxPos, sn - g), j = j0 + g;
         hy_res2_engram_on(m, il, cnt, f.S + j * H, f.eng_stage + ((size_t)li * p.ncap + j) * row, f.mask.data() + j);
     }
+    pf_mark(m, p, 13);
 }
 
 // Copy of HyRecipe::pf_shared (prefill.cu): the products through hy_res2_pf.
@@ -45,6 +47,7 @@ void HyRes2Recipe::pf_shared(stbl_model *m, PfState &p, int il, int j0, int sn) 
     stbl_silu_mul_bf16(p.mid, p.g, p.u, sn * c.inter, m->st);
     hy_res2_pf(m, l.sh_w2, p.shared + (size_t)j0 * c.dim, p.mid, c.inter, c.dim, sn);
     hy_res2_pf(m, W.lat_down, p.xq + (size_t)j0 * c.xw, p.xn, c.dim, c.xw, sn);
+    pf_mark(m, p, 10);
 }
 
 // Copy of HyRecipe::pf_dense (prefill.cu): the products through hy_res2_pf (down stays BF16: stbl_pf_strided as before).

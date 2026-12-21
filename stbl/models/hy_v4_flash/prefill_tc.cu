@@ -93,6 +93,7 @@ bool hy_pf_front_tc(stbl_model *m, PfState &p, int il, int j0, int sn) {
         float *const Sr = f.S + (j0 + r0) * H;
         hy_mixes(m, Pre, Post, Sr, W.hc_fn[0], W.hc_scale[0], W.hc_base[0], 2 * c.hc, s.c.hc_mag, rn);
         hy_pre_norm(m, X, T0, Sr, Pre, W.in_norm, rn);
+        pf_mark(m, p, 0);
         mark(m, T_ATTN);
         prod(W.gate, Gv, X, rn);
         prod(W.q_a, Qa, X, rn);
@@ -104,6 +105,7 @@ bool hy_pf_front_tc(stbl_model *m, PfState &p, int il, int j0, int sn) {
             stbl_hy_rms_norm(Kv, la, Kv, la, W.kv_a_norm, rn, R, m->c.eps, st);
         }
         prod(W.q_b, Q, Qr, rn);
+        pf_mark(m, p, 1);
         // q_absorb: Qab[j][hd][c] = sum over d < nope of q[j][hd][d] kv_b[hd (nope + vdim) + d][c] (c < rank), then q_rot as it is
         stbl_pf_gather16(Q16, Q, nullptr, QB, QB, rn, st);
         gemm_heads(CUBLAS_OP_N, R, rn, h.nope, kvb, R, (long long)(h.nope + h.vdim) * R, Q16, QB, qk, Qab, NH * la, la);
@@ -113,6 +115,7 @@ bool hy_pf_front_tc(stbl_model *m, PfState &p, int il, int j0, int sn) {
             stbl_hy_attn_rope(Qab + (size_t)g * NH * la, Kv + (size_t)g * la, Kvs + (size_t)g * la, table, nullptr, pos + g, std::min(kMaxPos, rn - g), NH, R,
                               h.rope, st);
         if (W.sparse) hy_pf_index_run(m, W, rn, pos, X, Qr, Gs, lds, gr, Pk);
+        pf_mark(m, p, 2);
         int nmax = 0;  // the most keys a position of the segment has
         for (int j = 0; j < rn; j++) {
             const int q = pos + j;
@@ -127,7 +130,9 @@ bool hy_pf_front_tc(stbl_model *m, PfState &p, int il, int j0, int sn) {
         stbl_pf_gather16(Ol16, Ol, nullptr, NH * R, NH * R, rn, st);
         gemm_heads(CUBLAS_OP_T, h.vdim, rn, R, kvb + (size_t)h.nope * R, R, (long long)(h.nope + h.vdim) * R, Ol16, NH * R, R, Vo, G, h.vdim);
         stbl_hy_tc_gate(AO, Vo, Gv, (size_t)rn * G, st);
+        pf_mark(m, p, 3);
         prod(W.o, UP, AO, rn);
+        pf_mark(m, p, 16);
         // post_proj_norm with the iHC post; the second mixes, ffn_hc's post; pre_norm into p.xn
         if (m->fuse & 1) {
             stbl_hy_norm_post(T0, Sr, Sr, UP, W.proj_norm, Post, c.hc, c.dim, c.eps, rn, st);
@@ -138,6 +143,7 @@ bool hy_pf_front_tc(stbl_model *m, PfState &p, int il, int j0, int sn) {
         mark(m, T_HC);
         hy_mixes(m, Pre, f.post + (size_t)(j0 + r0) * c.hc, Sr, W.hc_fn[1], W.hc_scale[1], W.hc_base[1], 2 * c.hc, s.c.hc_mag, rn);
         hy_pre_norm(m, p.xn + (size_t)r0 * c.dim, T0, Sr, Pre, W.post_norm, rn);
+        pf_mark(m, p, 20);
     }
     return true;
 #endif

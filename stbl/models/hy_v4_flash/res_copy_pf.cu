@@ -56,6 +56,7 @@ bool hy_res_pf_front_xb(stbl_model *m, PfState &p, int il, int j0, int sn) {
         mark(m, T_HC);
         hy_mixes(m, Pre, Post, Sr, W.hc_fn[0], W.hc_scale[0], W.hc_base[0], 2 * c.hc, s.c.hc_mag, rn);  // (1)
         hy_pre_norm(m, X, Gv, Sr, Pre, W.in_norm, rn);
+        pf_mark(m, p, 0);
         prod(W.gate, Gv, X, rn);  // (2)
         prod(W.q_a, Qa, X, rn);
         prod(W.kv_a, Kv, X, rn);
@@ -66,11 +67,13 @@ bool hy_res_pf_front_xb(stbl_model *m, PfState &p, int il, int j0, int sn) {
             stbl_hy_rms_norm(Kv, la, Kv, la, W.kv_a_norm, rn, h.kv_rank, m->c.eps, m->st);
         }
         prod(W.q_b, Q, Qr, rn);
+        pf_mark(m, p, 1);
         mark(m, T_ATTN);  // (3)
         if (wide) {
             stbl_pf_qab_xb(QA, Q, W.kv_b.w, rn, W.heads, h.nope, h.rope, h.vdim, h.kv_rank, m->st);
             if (W.sparse) hy_pf_index_run(m, W, rn, pos, X, Qr, GS, lds, run, PK);
         }
+        pf_mark(m, p, 2);
         for (int g = 0; g < rn; g += kMaxPos) {
             const int cnt = std::min(kMaxPos, rn - g);
             s.x = X + (size_t)g * D, s.qr = Qr + (size_t)g * QR, s.kv = Kv + (size_t)g * la;
@@ -85,7 +88,9 @@ bool hy_res_pf_front_xb(stbl_model *m, PfState &p, int il, int j0, int sn) {
         }
         s.x = keep.x, s.qr = keep.qr, s.kv = keep.kv, s.qab = keep.qab, s.olat = keep.olat;
         if (wide) stbl_pf_vup_xb(AO, QA, kMaxPos * QH, (size_t)W.heads * h.kv_rank, W.kv_b.w, Gv, rn, W.heads, h.nope, h.vdim, m->st);
+        pf_mark(m, p, 3);
         prod(W.o, UP, AO, rn);  // (4)
+        pf_mark(m, p, 16);
         if (m->fuse & 1) {      // (5)
             stbl_hy_norm_post(Q, Sr, Sr, UP, W.proj_norm, Post, c.hc, c.dim, c.eps, rn, m->st);
         } else {
@@ -95,6 +100,7 @@ bool hy_res_pf_front_xb(stbl_model *m, PfState &p, int il, int j0, int sn) {
         mark(m, T_HC);
         hy_mixes(m, Pre, f.post + (size_t)j * c.hc, Sr, W.hc_fn[1], W.hc_scale[1], W.hc_base[1], 2 * c.hc, s.c.hc_mag, rn);
         hy_pre_norm(m, p.xn + (size_t)r0 * c.dim, Gv, Sr, Pre, W.post_norm, rn);
+        pf_mark(m, p, 20);
     }
     return true;
 }
