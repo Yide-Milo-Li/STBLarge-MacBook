@@ -203,7 +203,7 @@ def vision_module(ckpt):
 
 def images_refused(ckpt):
     """None when the engine takes images on ckpt; else why not: a model without vision_serve.py, a checkpoint without its
-    vision part (vision_serve.missing), or one whose model.json (variant) does not set "images_checked" (the mark that the image
+    vision part (vision_serve.missing), STBL_VISION=0, or one whose model.json (variant) does not set "images_checked" (the mark that the image
     path was checked against the official implementation on that checkpoint)."""
     mod = vision_module(ckpt)
     if mod is None:
@@ -213,6 +213,8 @@ def images_refused(ckpt):
     why = mod.missing(ckpt)
     if why:
         return f"this checkpoint has no vision part ({why} missing): it takes text only"
+    if os.environ.get("STBL_VISION") == "0":
+        return "vision is off here (STBL_VISION=0)"
     try:
         checked = entry(model_type(ckpt), ckpt).get("images_checked")
     except SystemExit:  # no variant for its quantization

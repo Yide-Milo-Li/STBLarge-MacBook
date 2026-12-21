@@ -16,9 +16,9 @@ Checks (PASS / FAIL) and counter-examples (caught / NOT CAUGHT; each turns one r
              picture opens the tower again, answered as a fresh server
   reuse      a follow-up resumes by tokens with the same picture and answers as a fresh run; another picture does not resume
   gate       model.json marks the checkpoint images_checked; without the mark an image request is a 400 naming it; load_env {} through serve.image_load_env
-             (no load-time reservation unless the user sets STBL_GLM_IMAGES=1)
+             (no load-time reservation unless the user sets STBL_VISION=1)
   tower      opened on the first image only: with the memory free short of stbl_gv_need_bytes a 400 naming --reserve and
-             STBL_GLM_IMAGES=1; with STBL_GLM_IMAGES=1 (the load's reservation) opened without that check; the answers of a
+             STBL_VISION=1; with STBL_VISION=1 or its earlier name (the load's reservation) opened without that check; the answers of a
              conversation the same in both configurations
   size       no pixel bound before decoding (a 9460 x 9460 header passes vision_pre.check); an image whose decode the free
              memory cannot hold a 400 saying what it takes (vision_mem.NoRoom)
@@ -49,6 +49,7 @@ import test_serve as TS  # noqa: E402
 import test_vision_serve as TV  # noqa: E402
 import serve  # noqa: E402
 import model_registry  # noqa: E402
+import switches  # noqa: E402
 
 GLM_SPECIALS = ["<|system|>", "<|endoftext|>", "<|user|>", "<|assistant|>", "<|observation|>", "[gMASK]", "<sop>", "<think>",
                 "</think>", "<tool_call>", "</tool_call>", "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>",
@@ -250,19 +251,24 @@ def main():
         VMOD.VM.AVAILABLE = lambda: int(VMOD.VM.GUARD + 8192 * 4096 + 2.5 * GIB)  # the margin (ctx 8192) + 2.5 GiB: short of 3
         try:
             r_short = run(lambda: chat(e, q))
-            os.environ["STBL_GLM_IMAGES"] = "1"
-            try:
-                o_res, _ = chat(make(CK), q)
-            finally:
-                del os.environ["STBL_GLM_IMAGES"]
+            o_res = []
+            for name in ("STBL_VISION", "STBL_GLM_IMAGES"):
+                keep_env = dict(os.environ)
+                os.environ[name] = "1"
+                switches.apply()
+                try:
+                    o_res.append(chat(make(CK), q)[0])
+                finally:
+                    for k in set(os.environ) - set(keep_env):
+                        del os.environ[k]
         finally:
             VMOD.VM.AVAILABLE = keep_av
         o_def, _ = chat(make(CK), q)
-        say("tower: not opened for text; short of its 3 GiB a 400 naming --reserve and STBL_GLM_IMAGES=1",
+        say("tower: not opened for text; short of its 3 GiB a 400 naming --reserve and STBL_VISION=1",
             opened0 == 0 and isinstance(r_short, ValueError) and "opening the vision tower takes about 3.00 GiB" in str(r_short)
-            and "STBL_GLM_IMAGES=1" in str(r_short) and "--reserve" in str(r_short), repr(r_short)[:200])
-        say("tower: reserved at the load (STBL_GLM_IMAGES=1) it opens without the check; the answer = the default's", o_res == o_def,
-            f"{o_res[:4]} {o_def[:4]}")
+            and "STBL_VISION=1" in str(r_short) and "--reserve" in str(r_short), repr(r_short)[:200])
+        say("tower: reserved at the load (STBL_VISION=1, or STBL_GLM_IMAGES=1) it opens without the check; the answer = the default's",
+            o_res == [o_def, o_def], f"{[o[:4] for o in o_res]} {o_def[:4]}")
         keep_need = FakeLibG.stbl_gv_need_bytes
         FakeLibG.stbl_gv_need_bytes = lambda self, d, p, out, err, n: 0  # counter-example: the tower's memory not counted
         VMOD.VM.AVAILABLE = lambda: int(VMOD.VM.GUARD + 8192 * 4096 + 2.5 * GIB)

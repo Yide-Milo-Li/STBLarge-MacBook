@@ -1,5 +1,5 @@
 """Images' host memory, one pool with the engine (serve.py and the terminal run the preprocessing in the engine's process, in the same
-unified memory): nothing of it is kept out of the expert cache at the load; each use is judged against the memory free at that
+unified memory): nothing of it is kept out of the expert cache at the load (but the tower with STBL_VISION=1); each use is judged against the memory free at that
 moment. The models' vision_serve.py Images call it:
   room(need)      a with-block for one image's decode, resize and patches (peak_bytes) or the vision tower's opening: free memory
                   = MemAvailable - margin(); short of need, the pool's caches give back their least recently used entries first,
@@ -21,6 +21,7 @@ moment. The models' vision_serve.py Images call it:
 MemAvailable is read from /proc/meminfo; where there is none (the Mac's tests), free memory is unlimited unless a test sets
 AVAILABLE."""
 import contextlib
+import json
 import os
 
 GIB = 1 << 30
@@ -58,6 +59,25 @@ def _meminfo():
 
 
 AVAILABLE = _meminfo  # the bytes free now; None: unknown (no /proc), taken as unlimited
+
+
+def tower_bytes(ckpt):
+    """The bytes of the checkpoint's vision tensors, from its .safetensors headers (each starts with its length in 8 bytes)."""
+    n = 0
+    for f in sorted(os.listdir(ckpt)):
+        if f.endswith(".safetensors"):
+            with open(os.path.join(ckpt, f), "rb") as h:
+                head = json.loads(h.read(int.from_bytes(h.read(8), "little")))
+            n += sum(t["data_offsets"][1] - t["data_offsets"][0] for k, t in head.items() if "visual" in k or "vision" in k)
+    return n
+
+
+def load_env(ckpt):
+    """A vision_serve.py's load_env on a model whose engine keeps no room for the tower itself: with STBL_VISION=1 the tower's
+    weights more in the memory the load leaves for later (STBL_CACHE_RESERVE_GIB); else nothing."""
+    if os.environ.get("STBL_VISION") != "1":
+        return {}
+    return {"STBL_CACHE_RESERVE_GIB": repr(float(os.environ.get("STBL_CACHE_RESERVE_GIB") or 0) + tower_bytes(ckpt) / GIB)}
 
 
 class Lender:

@@ -91,8 +91,7 @@ def image_config(ckpt):
     return VP.config(ckpt)
 
 
-def load_env(ckpt):
-    return {}
+load_env = VM.load_env
 
 
 class Images(_Q.Images):

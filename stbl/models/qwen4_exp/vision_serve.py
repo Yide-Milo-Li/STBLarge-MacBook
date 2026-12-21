@@ -33,6 +33,7 @@ is_image, source_of, sources = _VPARTS.is_image, _VPARTS.source_of, _VPARTS.sour
 _spec = importlib.util.spec_from_file_location("stbl_vision_mem", os.path.join(HERE, "..", "..", "vision_mem.py"))
 VM = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(VM)  # the images' host memory, one pool with the engine (stbl/vision_mem.py)
+load_env = VM.load_env
 
 
 def missing(ckpt):

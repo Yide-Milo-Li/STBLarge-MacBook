@@ -12,7 +12,7 @@ Glm5NextImageProcessor's steps), so every method it inherits prepares, counts an
   memory     one pool with the engine (stbl/vision_mem.py): each image's decode, resize and patches judged against the memory
              free at that moment, the two caches counted in the same pool. The tower opens on the first image when the memory
              free then holds its weights and the largest encode (stbl_gv_need_bytes at max_image_tokens), else that request is a
-             400 saying what it needs; STBL_GLM_IMAGES=1 set by the user at the load keeps them out of the expert cache there
+             400 saying what it needs; STBL_VISION=1 set by the user at the load keeps them out of the expert cache there
              instead (load.cu GlmRecipe::load_reserve_gib). One image an encode: the largest single image's workspace bounds it.
   load_env   nothing (serve.image_load_env): a text-only load keeps every expert slot
   close      Qwen's Images.close (serve.close_images, before the model's close): the set dropped, the tower closed (stbl_gv_close)
@@ -83,7 +83,7 @@ def image_config(ckpt):
 
 def load_env(ckpt):
     """the variables serve.py sets before the load when it takes images on ckpt: none (the tower opens on the first image; the
-    user's STBL_GLM_IMAGES=1 asks for the load-time reservation)"""
+    user's STBL_VISION=1 asks for the load-time reservation)"""
     return {}
 
 
@@ -138,7 +138,7 @@ class Images(_Q.Images):
         return out
 
     def open_tower(self):
-        """the vision tower, opened on the first image: with the user's STBL_GLM_IMAGES=1 its memory was kept out of the expert
+        """the vision tower, opened on the first image: with the user's STBL_VISION=1 its memory was kept out of the expert
         cache at the load; else the memory free now must hold the tower and the largest encode (stbl_gv_need_bytes at
         max_image_tokens merged tokens; the caches' oldest entries given up first), or the request is a 400 saying so"""
         err = ctypes.create_string_buffer(512)
@@ -155,7 +155,7 @@ class Images(_Q.Images):
             if free is not None and n > free:
                 raise ValueError(f"image: opening the vision tower takes about {n / VM.GIB:.2f} GiB (its weights and the largest encode); "
                                  f"{max(free, 0) / VM.GIB:.2f} GiB is free now (after {VM.margin_text()} kept for the engine): start the "
-                                 "server with a larger --reserve, or with STBL_GLM_IMAGES=1 to keep it out of the expert cache at the load")
+                                 "server with a larger --reserve, or with STBL_VISION=1 to keep it out of the expert cache at the load")
         t0 = time.time()
         self.tower = self.typed().stbl_qv_open(self.ckpt.encode(), err, 512)
         if not self.tower:

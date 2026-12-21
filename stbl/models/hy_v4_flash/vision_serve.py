@@ -12,7 +12,7 @@ The order of the images is the chat template's (chat.py render_content). The ima
 parser's (stbl/vision_parts.py). The images' host memory is one pool with the engine's (stbl/vision_mem.py): each image's
 decode and resize judged against the memory free at that moment, the caches counted in the same pool. The vision tower opens on
 the first image when the memory free then holds it and its largest encode (stbl_hv_need_bytes at the processor's largest image),
-else that request is a 400 saying what it needs; STBL_HY_IMAGES=1 set by the user at the load keeps them out of the expert cache
+else that request is a 400 saying what it needs; STBL_VISION=1 set by the user at the load keeps them out of the expert cache
 there instead. load_env(ckpt): nothing (no load-time reservation unless the user asks for it: a text-only server keeps every
 expert slot)."""
 import ctypes
@@ -41,7 +41,7 @@ _spec.loader.exec_module(VM)  # the images' host memory, one pool with the engin
 
 def load_env(ckpt):
     """the variables serve.py sets before the load when it takes images on ckpt: none (the tower opens on the first image; the
-    user's STBL_HY_IMAGES=1 asks for the load-time reservation)"""
+    user's STBL_VISION=1 asks for the load-time reservation)"""
     return {}
 
 
@@ -178,7 +178,7 @@ class Images:
 
     # ---- the tower
     def open_tower(self):
-        """the vision tower, opened on the first image: with the user's STBL_HY_IMAGES=1 its memory was kept out of the expert cache
+        """the vision tower, opened on the first image: with the user's STBL_VISION=1 its memory was kept out of the expert cache
         at the load; else the memory free now must hold the tower and the largest encode (stbl_hv_need_bytes at the processor's
         largest image; the caches' oldest entries given up first), or the request is a 400 saying so"""
         err = ctypes.create_string_buffer(512)
@@ -195,7 +195,7 @@ class Images:
             if f is not None and n > f:
                 raise ValueError(f"image: opening the vision tower takes about {n / VM.GIB:.2f} GiB (its weights and the largest encode); "
                                  f"{max(f, 0) / VM.GIB:.2f} GiB is free now (after {VM.margin_text()} kept for the engine): start the "
-                                 "server with a larger --reserve, or with STBL_HY_IMAGES=1 to keep it out of the expert cache at the load")
+                                 "server with a larger --reserve, or with STBL_VISION=1 to keep it out of the expert cache at the load")
         t0 = time.time()
         self.tower = self.typed().stbl_hv_open(self.ckpt.encode(), err, 512)
         if not self.tower:

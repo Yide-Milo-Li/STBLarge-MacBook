@@ -47,6 +47,12 @@ same({"STBL_DRAFT": ""}, {})
 same({"STBL_DRAFT": "0", "STBL_DSPARK": "0"}, {"STBL_DSPARK": "0"})
 same({"STBL_DRAFT": "0", "STBL_DSPARK": "1"}, {"STBL_DSPARK": "0"}, "STBL_DSPARK=1 does not count")
 same({"STBL_OTHER": "1"}, {"STBL_OTHER": "1"})
+V1, V0 = ({"STBL_VISION": v, "STBL_HY_IMAGES": v, "STBL_GLM_IMAGES": v} for v in "10")  # (STBL_VISION itself: DeepSeek-V4.1's)
+same({"STBL_VISION": "1"}, V1)
+same({"STBL_VISION": "0"}, V0)
+same({"STBL_VISION": "auto"}, {"STBL_VISION": "auto"})
+same({"STBL_HY_IMAGES": "1"}, {"STBL_HY_IMAGES": "1"})
+same({"STBL_VISION": "0", "STBL_GLM_IMAGES": "1"}, V0, "STBL_GLM_IMAGES=1 does not count")
 t = switches.told("STBL_DSPARK: x has no draft head")
 check("the load's error for a model without a draft head", t == "STBL_DRAFT: x has no draft head: set STBL_DRAFT=0 to run it without one", t)
 
@@ -61,7 +67,8 @@ def fp(**env):
         session_files.content_id = keep
 
 
-check("a saved state's fingerprint: either name", fp(STBL_DRAFT="0") == fp(STBL_DSPARK="0") != fp(), "")
+check("a saved state's fingerprint: either name", fp(STBL_DRAFT="0") == fp(STBL_DSPARK="0") != fp()
+      and fp(STBL_VISION="1") == fp(STBL_HY_IMAGES="1"), "")
 
 
 # the commands apply them before anything else: each stopped at its first parse

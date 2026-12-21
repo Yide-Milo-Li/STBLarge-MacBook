@@ -13,6 +13,7 @@ _spec = importlib.util.spec_from_file_location("stbl_models_qwen4_moe_vision_bas
 _BASE = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_BASE)
 VP, Image, Images, missing, source_of, image_config = _BASE.VP, _BASE.Image, _BASE.Images, _BASE.missing, _BASE.source_of, _BASE.image_config
+load_env = _BASE.load_env
 IMAGE_TYPES, OTHER_MEDIA = ("image", "image_url"), ("video", "video_url", "audio", "audio_url")
 
 

@@ -21,9 +21,10 @@ FORMAT = "stblarge-chat 1"
 NAME_RX = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # no path separator, no leading dot
 SHA_RX = re.compile(r"[0-9a-f]{64}")
 # engine switches that do not change what a saved state holds: where the engine's files go and how much memory the expert cache
-# leaves (serve sets them itself), and the users' names of switches that are there under the engine's (switches.py); every other
-# STBL_* variable is part of a state's fingerprint
-NOT_STATE = ("STBL_STATE_DIR", "STBL_CACHE_RESERVE_GIB", "STBL_CACHE_HEADROOM_GIB", "STBL_CACHE_MAX_GIB", "STBL_OFFICIAL", *switches.USERS)
+# leaves (serve sets them itself; STBL_VISION and its earlier names: a vision tower's room), and the users' names of switches
+# that are there under the engine's (switches.py); every other STBL_* variable is part of a state's fingerprint
+NOT_STATE = ("STBL_STATE_DIR", "STBL_CACHE_RESERVE_GIB", "STBL_CACHE_HEADROOM_GIB", "STBL_CACHE_MAX_GIB", "STBL_OFFICIAL",
+             "STBL_VISION", *switches.VISION_1, *switches.USERS)
 
 
 def content_id(ckpt, name):

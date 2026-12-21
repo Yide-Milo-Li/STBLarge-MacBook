@@ -9,7 +9,7 @@ Checks (PASS / FAIL) and counter-examples (caught / NOT CAUGHT; each turns one r
                --parallel 2
   memory       (stbl/vision_mem.py) a decode the free memory cannot hold: a 400 saying what it needs and what is free; the tower
                opened on the first image when the free memory holds it and the largest encode (stbl_hv_need_bytes), else a 400
-               naming --reserve and STBL_HY_IMAGES=1; with the user's STBL_HY_IMAGES=1 no check (the load kept it)
+               naming --reserve and STBL_VISION=1; with the user's STBL_VISION=1 or its earlier name no check (the load kept it)
   text-only    no vision call, no "images" key
   one image    placeholders expanded to (h / 2)(w / 2 + 1), registered as (1, h / 2, w / 2 + 1) at their slot, fed with features,
                the features freed after the prefill; same request -> same output, another picture of the same size -> another
@@ -45,6 +45,7 @@ import test_serve as TS  # noqa: E402
 import test_vision_serve as TV  # noqa: E402
 import serve  # noqa: E402
 import model_registry  # noqa: E402
+import switches  # noqa: E402
 
 RES = {"fail": 0, "uncaught": 0}
 
@@ -318,17 +319,22 @@ def main():
             r = run(lambda: chat(e, q_t))
         finally:
             VM.Images.open_tower = orig_open
-        say("memory: the tower opened on the first image only when the free memory holds it: else a 400 naming --reserve and STBL_HY_IMAGES=1",
-            isinstance(r, ValueError) and "opening the vision tower takes about 2.16 GiB" in str(r) and "STBL_HY_IMAGES=1" in str(r)
+        say("memory: the tower opened on the first image only when the free memory holds it: else a 400 naming --reserve and STBL_VISION=1",
+            isinstance(r, ValueError) and "opening the vision tower takes about 2.16 GiB" in str(r) and "STBL_VISION=1" in str(r)
             and e.vis is not None and e.vis.tower is None, repr(r)[:240])
-        os.environ["STBL_HY_IMAGES"] = "1"
-        VM.Images.open_tower = low_then_open
+        VM.Images.open_tower, r = low_then_open, []
         try:
-            r = run(lambda: chat(make_(), q_t))
+            for name in ("STBL_VISION", "STBL_HY_IMAGES"):
+                os.environ[name] = "1"
+                switches.apply()
+                try:
+                    r.append(run(lambda: chat(make_(), q_t)))
+                finally:
+                    for k in ("STBL_VISION", *switches.VISION_1):
+                        os.environ.pop(k, None)
         finally:
             VM.Images.open_tower = orig_open
-            os.environ.pop("STBL_HY_IMAGES", None)
-        say("memory: with the user's STBL_HY_IMAGES=1 the tower opens without the check (the load kept its memory)", not isinstance(r, Exception), repr(r)[:160])
+        say("memory: with the user's STBL_VISION=1 (or STBL_HY_IMAGES=1) the tower opens without the check (the load kept its memory)", not any(isinstance(x, Exception) for x in r), repr(r)[:160])
     finally:
         MEM.AVAILABLE = keep_av
 
