@@ -343,6 +343,16 @@ void pf_route_less(stbl_model *m, const PfState &p, const Layer &L, int il, int 
     fprintf(stderr, "\n");
 }
 
+// STBL_PF_READ_FAIL=K (a test of a pass's error path, default off): the K-th demand read of each pass fails, as one the drive refused.
+struct PfReadFail {
+    long k = 0;
+};
+PfReadFail pf_read_fail() {
+    PfReadFail f;
+    if (const char *v = getenv("STBL_PF_READ_FAIL"); v && v[0]) f.k = atol(v);
+    return f;
+}
+
 // One pass: positions m->pos .. m->pos + n - 1. Returns the greedy token after the last; logits (if given) its logits.
 int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_out) {
     const Cfg &c = m->c;
@@ -376,6 +386,8 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     std::unordered_map<uint64_t, std::pair<int, std::shared_ptr<PfReader::Job>>> pooled;  // key -> (slot, read)
     PfReader rd;
     rd.th = std::thread(pf_reader_loop, m, &rd);
+    const PfReadFail rf = pf_read_fail();
+    long rf_n = 0;  // (its demand reads so far)
     bool pf_remote = false;  // cluster support: this pass is split, so the worker computes the routed experts it holds
     std::vector<std::shared_ptr<PfReader::Job>> issued;  // STBL_PF_TIMING: the reads this pass queued
     std::vector<uint8_t> routed(p.timing ? (size_t)c.layers * E : 0);  // STBL_PF_TIMING: [layer][expert] 1 when some position routes to it
@@ -484,6 +496,10 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         j->layer = layer, j->e = e, j->dst = m->ec.mem + (uint64_t)slot * m->ec.slot_bytes;
         pooled[key] = {slot, j};
         if (p.timing) issued.push_back(j);
+        if (rf.k && !ahead && ++rf_n == rf.k) {  // STBL_PF_READ_FAIL
+            j->done.store(2);
+            return true;
+        }
         {
             std::lock_guard<std::mutex> lk(rd.mu);
             (ahead ? rd.qp : rd.q).push_back(j);
