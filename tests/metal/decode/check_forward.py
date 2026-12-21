@@ -9,6 +9,7 @@ import hashlib
 import os
 from pathlib import Path
 import random
+import sys
 
 import numpy as np
 
@@ -141,7 +142,8 @@ def main():
     try:
         verify(lib, model, ids, total, a.forward, a.rollback, a.draft)
     except ValueError as exc:
-        p.error(str(exc))
+        # Status 2 stays reserved for arguments the check cannot run with.
+        sys.exit(f"check_forward: {exc}")
     finally:
         lib.stbl_close(model)
 
