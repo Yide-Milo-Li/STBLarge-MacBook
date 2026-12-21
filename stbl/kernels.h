@@ -691,6 +691,12 @@ int stbl_pf_pre_norm16n(float *out, float *q, const void *x, const float *pre, c
 // one pass (variant v; n_pos 0: whether it takes the shape); every output bit the same.
 int stbl_pf_fold2_post(int v, float *partial, const void *eo, const float *shared, const void *res, void *copy, const float *post, const float *comb,
                        const float *fn, int K, int hc, int dim, int n_pos, cudaStream_t st);
+// STBL_PF_PARTS L (models/deepseek_v41/kernels_pfattn4.cu, linked last): stbl_pf_attn3's flags 12 with that file's flags: the output in BF16 at
+// out, or (flags with 2048, out null) stbl_pf_rq_codes16's codes and scale bytes of it into xc / xs (row z for query z0 + z); every bit the same.
+// 0: a shape or flags it does not take, nothing queued.
+int stbl_pf_attn4(void *out, uint8_t *xc, uint8_t *xs, int flags, const void *q16, const float *cs, int rope, const void *win, int w, const void *kv2,
+                  const void *kvs, const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max, const float *sink, int heads,
+                  int d, float scale, long long *tick, cudaStream_t st);
 
 #ifdef __cplusplus
 }

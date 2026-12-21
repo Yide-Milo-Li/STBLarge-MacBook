@@ -10,3 +10,4 @@ ARCHA_SRCS += models/deepseek_v41/kernels_pfkxr.cu
 ARCHA_SRCS += models/deepseek_v41/kernels_pfattn2.cu
 ARCHA_SRCS += models/deepseek_v41/kernels_pfattn3.cu
 ARCHA_SRCS += models/deepseek_v41/kernels_pfidx4.cu
+ARCHA_SRCS += models/deepseek_v41/kernels_pfattn4.cu
