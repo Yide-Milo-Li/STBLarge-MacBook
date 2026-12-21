@@ -1463,6 +1463,10 @@ def check_resume(ckpt, root):
 
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--child":
+        # Background launchers can leave SIGINT ignored across exec, even
+        # in the pseudo-terminal used for the Ctrl+C tests.
+        if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
         return child(sys.argv[2], sys.argv[3:])
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
