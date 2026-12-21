@@ -14,7 +14,7 @@
 //    P's change of query), the end, all of it.
 //  - bench only: XS (32) the barrier before the early issue in PV left out -- it races; XD (64) one warp a step held 8,000 clocks at a point
 //    (before QK, before PV's first half, before its second), the warp and the point by a hash of (query, step).
-// A compile unit of its own; the engine takes flags 2048 (STBL_PF_PARTS L, models/deepseek_v41/prefill_dense.cu ds_attn2), the rest are the bench's.
+// A compile unit of its own; the engine takes flags 10240 (V H; STBL_PF_PARTS L, models/deepseek_v41/prefill_dense.cu ds_attn2), the rest are the bench's.
 #include "ops/common.cuh"
 
 namespace {
