@@ -62,6 +62,8 @@ void DsRecipe::pf_alloc(stbl_model *m, PfState &p, PfAlloc &a) {
         stbl_pf_tcx2_bufs(a.raw(stbl_pf_tcx2_bytes((int)N, p.pairs_cap, c.dim, c.inter)), (int)N, p.pairs_cap, c.dim, c.inter);
 }
 
+void ds_post_clear();  // STBL_PF_PARTS Y (below)
+
 // The pass's start: the tokens' Engram history and rows (read in the background, first engram layer first, positions in
 // order, while the layers before them run: eng_done[li * n + j] turns 1 once position j's rows of engram layer li are in, 2
 // when a read failed), the embeddings into every copy of the stream and the one-hot pre_mix (the first copy), into hb.
@@ -70,6 +72,7 @@ void DsRecipe::pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) {
     DsPf &d = ds_of(m)->pf;
     const int S = p.sub;
     const size_t H = (size_t)c.hc * c.dim;
+    ds_post_clear();  // (Y: a pass that threw may have left some)
     for (int j = 0; j < n; j++)
         ds_of(m)->history.push_back((!p.vl_mask.empty() && p.vl_mask[j]) ? kEngDead : (int64_t)ds_of(m)->token_map[tokens[j]]);
     // Engram rows of every position and engram layer, read (first engram layer first, positions in order) while the layers
@@ -155,6 +158,50 @@ bool ds_hb16_ok(const Cfg &c) {
            pff_part(kPfpFold) && pff_part(kPfpFoldHb) && pff_part(kPfpFuse);
 }
 
+// STBL_PF_PARTS Y: sub-chunks of the layer before whose pf_back (with U's sum) is not run: hb holds that layer's middle stream until the next
+// layer's attention side's fold takes the sum and hc_post with it (ds_front_mix; the layer's input then only in the BF16 copy R keeps), or
+// ds_post_settle runs stbl_pf_sum_back. Everything that reads hb as a layer's input goes through pf_input (or pf_final), which calls it for
+// its rows. A held sub-chunk reads p.eo and p.shared of its layer: the next layer writes shared's rows after their pf_front and eo in its second
+// stage, and its first stage reads every row held (C: the rows a layer computes are the rows the next one reads, pf_cone_plan); one left at
+// its first pf_back is an error.
+struct DsPostHeld {
+    int il, j0, n, K;
+    const void *eo;
+    const float *shared;
+};
+std::vector<DsPostHeld> g_ds_post;          // held, by ascending j0
+const DsPostHeld *g_ds_post_cur = nullptr;  // the held sub-chunk ds_front_mix folds (pf_input took it)
+DsPostHeld g_ds_post_taken;
+void ds_post_clear() { g_ds_post.clear(), g_ds_post_cur = nullptr; }
+// Whether pf_back of layer il may be held: the parts it needs, a next layer without Engram, no dump, no cluster link, a shape the kernel takes.
+bool ds_post_ok(stbl_model *m, const PfState &p, int il, int K) {
+    const Cfg &c = m->c;
+    return pff_part(kPfpPostNext) && pff_part(kPfpFold2) && pff_part(kPfpIn16) && ds_hb16_ok(c) && il + 1 < c.layers && ds_of(m->L[il + 1])->engram < 0 && !m->cl &&
+           !p.dump && !m->dump_attn && stbl_pf_fold2_post(0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, K, c.hc, c.dim, 0, m->st);
+}
+void ds_sum_back(stbl_model *m, int j0, int n, const void *eo, const float *shared, int K) {
+    const Cfg &c = m->c;
+    DsPf &d = ds_of(m)->pf;
+    if (!stbl_pf_sum_back(d.hb + (size_t)j0 * c.hc * c.dim, eo, shared, d.post2 + (size_t)j0 * c.hc, d.comb2 + (size_t)j0 * c.hc * c.hc, K, c.hc, c.dim, n, m->st))
+        throw std::runtime_error("STBL_PF_PARTS Y: the experts' sum refused a shape it was checked for");
+}
+// Rows j0 .. j0 + sn - 1 are about to be read as layer il's input: with fold (R reads them) a held sub-chunk of exactly these rows is taken for
+// ds_front_mix; every other held one that has a row of them runs now.
+void ds_post_settle(stbl_model *m, int il, int j0, int sn, bool fold) {
+    g_ds_post_cur = nullptr;
+    for (size_t i = 0; i < g_ds_post.size();) {
+        const DsPostHeld h = g_ds_post[i];
+        if (h.j0 >= j0 + sn || j0 >= h.j0 + h.n) {
+            i++;
+            continue;
+        }
+        if (h.il != il - 1) throw std::runtime_error("STBL_PF_PARTS Y: a held sum of another layer");
+        g_ds_post.erase(g_ds_post.begin() + i);
+        if (fold && h.j0 == j0 && h.n == sn) g_ds_post_taken = h, g_ds_post_cur = &g_ds_post_taken;
+        else ds_sum_back(m, h.j0, h.n, h.eo, h.shared, h.K);
+    }
+}
+
 // Compressor groups: the pass's rows of compk / compg start at row `lead` (the earlier positions of the first group come
 // from the state).
 void DsRecipe::pf_layer(stbl_model *m, PfState &p, int il, int n) {
@@ -180,6 +227,7 @@ void DsRecipe::pf_input(stbl_model *m, PfState &p, int il, int j0, int sn, int n
     const int erows = (ds_of(m)->eng_ngram - 1) * ds_of(m)->eng_heads;
     g_ds_in16 = p.h_late && ds_of(l)->engram < 0 && !m->dump_attn && pff_part(kPfpIn16) && ds_hb16_ok(c) &&
                 pff_scratch(m, stbl_pf_hcf_bytes(c.hc, c.dim, sn)) != nullptr;  // STBL_PF_PARTS R (the folds' scratch taken now: they must not refuse)
+    ds_post_settle(m, il, j0, sn, g_ds_in16);  // STBL_PF_PARTS Y
     g_ds_h_pend = !g_ds_in16 && p.h_late && ds_of(l)->engram < 0 && !m->dump_attn && pff_part(kPfpHbPiece) && pff_piece(sn) > 0;  // STBL_PF_PARTS P
     if (!g_ds_h_pend && !g_ds_in16) stbl_bf16_to_f32_async(d.h, d.hb + (size_t)j0 * H, (size_t)sn * H, m->st);
     pf_mark(m, p, 12);
@@ -271,7 +319,18 @@ int ds_front_mix(stbl_model *m, PfState &p, int il, int j0, int r0, int rn, bool
     float *h = d.h + (size_t)r0 * H, *pre = d.pre_attn + (size_t)r0 * c.hc, *post = d.post + (size_t)r0 * c.hc, *comb = d.comb + (size_t)r0 * c.hc * c.hc;
     if (g_ds_in16) {  // STBL_PF_PARTS R: the fold and the norm read hb; the fold keeps its rows (in h's room, as BF16) for the FFN side's fold
         const uint16_t *xb = d.hb + (size_t)(j0 + r0) * H;
-        if (!pff_hc_fold16(m, pre, post, comb, (uint16_t *)d.h + (size_t)r0 * H, xb, ds_of(l)->hc_fn[0], ds_of(l)->hc_scale[0], ds_of(l)->hc_base[0], c.hc,
+        if (const DsPostHeld *y = g_ds_post_cur) {  // STBL_PF_PARTS Y: the layer before's sum and hc_post on the way; the layer's input only in the copy
+            uint16_t *cp = (uint16_t *)d.h + (size_t)r0 * H;
+            const size_t a = (size_t)(j0 + r0);
+            if (!pff_fold2_post(m, pre, post, comb, d.part, (const uint16_t *)y->eo + (size_t)r0 * y->K * c.dim, y->shared + (size_t)r0 * c.dim, xb, cp,
+                                d.post2 + a * c.hc, d.comb2 + a * c.hc * c.hc, ds_of(l)->hc_fn[0], ds_of(l)->hc_scale[0], ds_of(l)->hc_base[0], y->K, c.hc, c.dim,
+                                ds_of(c)->sinkhorn, c.eps, ds_of(c)->hc_eps, rn))
+                throw std::runtime_error("STBL_PF_PARTS Y: the attention side's fold refused a shape it was checked for");
+            xb = cp;
+            static bool said = false;
+            if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS Y: the experts' sum and hc_post in the next layer's first fold (said once)\n");
+            said = true;
+        } else if (!pff_hc_fold16(m, pre, post, comb, (uint16_t *)d.h + (size_t)r0 * H, xb, ds_of(l)->hc_fn[0], ds_of(l)->hc_scale[0], ds_of(l)->hc_base[0], c.hc,
                            c.dim, ds_of(c)->sinkhorn, c.eps, ds_of(c)->hc_eps, rn, d.part))
             throw std::runtime_error("STBL_PF_PARTS R: the attention side's fold refused a shape it was checked for");
         pf_mark(m, p, 14);
@@ -714,6 +773,12 @@ void DsRecipe::pf_back(stbl_model *m, PfState &p, int il, int j0, int sn) {
     if (g_ds_sum.held) {  // STBL_PF_PARTS U: the sum held by ds_expert_pf_sum (prefill_pass.cu runs it right before this pf_back, for these rows)
         const DsSumHeld s = g_ds_sum;
         g_ds_sum.held = false;
+        if (!g_ds_post.empty() && g_ds_post.front().il != il)
+            throw std::runtime_error("STBL_PF_PARTS Y: a layer did not read all the rows the one before computed");
+        if (s.out == p.sub_out && s.n == sn && s.dim == c.dim && pff_part(kPfpFuse) && ds_post_ok(m, p, il, s.K)) {
+            g_ds_post.push_back({il, j0, sn, s.K, s.eo, s.shared});
+            return;
+        }
         if (s.out == p.sub_out && s.n == sn && s.dim == c.dim && !p.dump && pff_part(kPfpFuse) &&
             stbl_pf_sum_back(d.hb + (size_t)j0 * H, s.eo, s.shared, d.post2 + (size_t)j0 * c.hc, d.comb2 + (size_t)j0 * c.hc * c.hc, s.K, c.hc, c.dim, sn, m->st)) {
             static bool said = false;
@@ -748,6 +813,8 @@ void DsRecipe::pf_final(stbl_model *m, PfState &p, int j) {
     const Cfg &c = m->c;
     DsPf &d = ds_of(m)->pf;
     const size_t H = (size_t)c.hc * c.dim;
+    for (const DsPostHeld &h : g_ds_post)  // STBL_PF_PARTS Y (the last layer's pf_back is never held)
+        if (h.j0 <= j && j < h.j0 + h.n) throw std::runtime_error("STBL_PF_PARTS Y: the output head's row is still held");
     stbl_bf16_to_f32_async(d.h, d.hb + (size_t)j * H, H, m->st);
     stbl_hc_pre_n(d.t0, d.h, d.pre_mix + (size_t)j * c.hc, c.hc, c.dim, 1, m->st);
     stbl_rms_norm(p.xn, d.t0, m->out_norm, 1, c.dim, c.eps, m->st);

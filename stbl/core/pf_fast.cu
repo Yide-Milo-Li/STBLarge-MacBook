@@ -92,8 +92,10 @@ enum : uint64_t {
     kPfpIdx4 = (uint64_t)1 << 42,      // 4: with i, the indexer's scores on block-scaled FP4 MMAs (DeepSeek-V4.1 kernels_pfidx4.cu; i's bits while a dot
                                        // product's additions are exact)
     kPfpNoT0 = (uint64_t)1 << 43,      // N: with B / R, their norm without hc_pre's own output, which nothing reads (pf_resid3.cu stbl_pf_pre_norm16n; every bit)
+    kPfpPostNext = (uint64_t)1 << 44,  // Y: with G, R and U, pf_back's pass over hb left to the next layer's attention side's fold (pf_resid3.cu
+                                       // stbl_pf_fold2_post), whole sub-chunks only, else run before their first reader (every bit)
 };
-constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPS-BRQHW13DJTCXZKGUAE4N";
+constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPS-BRQHW13DJTCXZKGUAE4NY";
 // The parts that change no output bit of what they sit on: in every mode, 0 too (STBL_PF_PLAIN takes any of them away).
 constexpr uint64_t kPfEng = kPfpFuse | kPfpWin2 | kPfpEngram | kPfpEmbRows | kPfpOutCodes | kPfpEnc1 | kPfpFoldHb | kPfpLast | kPfpXr | kPfpXs | kPfpHbPiece |
                            kPfpOnStaged | kPfpStream16 | kPfpIn16 | kPfpEncQ | kPfpHostTop | kPfpMx8w | kPfpW16 | kPfpX16 | kPfpMx8d | kPfpCone | kPfpKxr |
@@ -122,7 +124,8 @@ uint64_t pff_letters(const char *what, const char *e) {
                                      "Z the truncated layers only on a request's last rows, "
                                      "K D's attention through kernels_pfattn2.cu, G the folds through pf_fold2.cu, U the experts' sum in pf_back's pass, "
                                      "A K's attention through kernels_pfattn3.cu, E one conversion for the two routers and the SwiGLU into w2's codes, "
-                                     "4 the indexer's scores on FP4 MMAs, N B's and R's norm without the output nothing reads)");
+                                     "4 the indexer's scores on FP4 MMAs, N B's and R's norm without the output nothing reads, "
+                                     "Y the experts' sum and hc_post in the next layer's first fold)");
         b |= (uint64_t)1 << (at - kPfLetters);
     }
     return b;
@@ -834,6 +837,18 @@ bool pff_fold2(stbl_model *m, float *pre, float *post, float *comb, float *part,
     return true;
 }
 
+// Y: pff_fold2's attention side on the stream stbl_pf_sum_back would have left in res, made on the way into copy (stbl_pf_fold2_post, variant 0).
+// False (nothing queued): no scratch, or a shape the kernel does not take.
+bool pff_fold2_post(stbl_model *m, float *pre, float *post, float *comb, float *part, const void *eo, const float *shared, const void *res, void *copy,
+                    const float *hp, const float *hcomb, const float *fn, const float *scale, const float *base, int K, int hc, int dim, int iters,
+                    float norm_eps, float hc_eps, int n_pos) {
+    float *partial = (float *)pff_scratch(m, stbl_pf_hcf_bytes(hc, dim, n_pos));
+    if (!partial || !stbl_pf_fold2_post(0, partial, eo, shared, res, copy, hp, hcomb, fn, K, hc, dim, n_pos, m->st)) return false;
+    stbl_pf_fold2_mix(pre, post, comb, part, partial, hc * dim / 1024, scale, base, hc, dim, iters, norm_eps, hc_eps, n_pos, m->st);  // (hc 4)
+    g_pff.fast++;
+    return true;
+}
+
 // kPfpFold (STBL_PF_FAST=8, STBL_PF_PARTS f): stbl_pf_hc_mixes with its hc_fn product and sum of squares in one pass over the stream
 // (ops/pf_hcfold.cu stbl_pf_hcf, into part's first 25 columns) -- x [n_pos][hc * dim] (res null), or, res not null, the stream
 // hc_post(x [n_pos][dim], res, hp, hcomb) written into out on the way (k_hc_post's bits) -- then the mixes as before
@@ -1325,6 +1340,10 @@ bool pff_swiglu_linear(stbl_model *, const Linear &, float *, const void *, cons
 bool pff_h_gemm_rq(stbl_model *, const Linear &, void *, const void *, const void *, int, int, int, int, int) { return false; }
 void pff_rq_linear(stbl_model *, const Linear &, float *, const void *, int) {}
 bool pff_pair16(stbl_model *, const Linear &, const Linear &, void *, void *, const float *, int, const uint8_t * = nullptr, const uint8_t * = nullptr) {
+    return false;
+}
+bool pff_fold2_post(stbl_model *, float *, float *, float *, float *, const void *, const float *, const void *, void *, const float *, const float *, const float *,
+                    const float *, const float *, int, int, int, int, float, float, int) {
     return false;
 }
 bool pff_hc_fold16(stbl_model *, float *, float *, float *, void *, const void *, const float *, const float *, const float *, int, int, int, float, float,
