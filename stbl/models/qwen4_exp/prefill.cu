@@ -94,7 +94,9 @@ void QwRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
     b.N = Ng;
     if (qw_norm_in_front(W, il)) stbl_qw_hc_norm(Ng, Xg, W.gr[0].norm, sn, (int)D, s.round->rms, m->st);
     qw_pf_gr_mix(m, W.gr[0], Ng, f.x, inj_a, sn, s.role, b);
+    if (pff_part(kPfpX16)) pff_x16_keep(b.x);  // STBL_PF_PARTS J: one BF16 conversion of b.x for the projections on it
     qw_pf_attn_pre(m, W, sn, s.role, b);
+    pff_x16_keep(nullptr);
     if (W.qsa) {
         const QwCfg &h = s.c;
         const size_t A = (size_t)h.heads * h.hd, KV = (size_t)h.kv_heads * h.hd, I = (size_t)(h.idx_heads + 1) * h.idx_dim;
@@ -122,8 +124,10 @@ void QwRecipe::pf_shared(stbl_model *m, PfState &p, int il, int j0, int sn) {
     const size_t D = c.dim, I = s.c.shared_inter;
     m->L[il].xop->in_quant(p.xq + j0 * D, p.xn, sn * c.dim, m->st);
     float *out = p.shared + j0 * D;
+    if (pff_part(kPfpX16)) pff_x16_keep(p.xn);  // STBL_PF_PARTS J
     qw_pf_lin(m, W.sh_gate, f.sg, p.xn, D, sn, s.role, f.lin_ws);
     qw_pf_lin(m, W.sh_up, f.su, p.xn, D, sn, s.role, f.lin_ws);
+    pff_x16_keep(nullptr);
     stbl_qw_shared_act(f.smid, f.sg, f.su, sn, (int)I, s.round->shared_act, m->st);
     qw_pf_lin(m, W.sh_down, out, f.smid, I, sn, s.role, f.lin_ws);
     qw_pf_lin(m, W.sh_g, f.sgate, p.xn, D, sn, s.role, f.lin_ws);

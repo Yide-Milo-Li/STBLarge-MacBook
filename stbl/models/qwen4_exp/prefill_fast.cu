@@ -61,7 +61,9 @@ void qw_pf_lin_group(stbl_model *m, const QwLinear *const *l, float *const *y, i
         bool w16 = true;
         for (int i = 0; i < cnt; i++) w16 = w16 && (l[i]->kind == QwLinKind::kBF16 || l[i]->kind == QwLinKind::kWV12 || l[i]->kind == QwLinKind::kF11);
         if (w16) {
+            if (pff_part(kPfpX16)) pff_x16_keep(x);  // STBL_PF_PARTS J: one BF16 conversion of x for the group
             for (int i = 0; i < cnt; i++) qw_pf_lin(m, *l[i], y[i], x, xs, n, role, scratch);
+            pff_x16_keep(nullptr);
             return;
         }
     }
