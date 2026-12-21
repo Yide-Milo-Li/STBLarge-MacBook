@@ -32,6 +32,7 @@
 #include <string.h>
 
 #include <atomic>
+#include <fstream>
 #include <map>
 #include <sstream>
 #include <string>
@@ -39,6 +40,7 @@
 #include <vector>
 
 #include "cache_sim.h"
+#include "draft_trace.h"
 #include "route_trace.h"
 
 using namespace stbl::metal::cache;
@@ -52,6 +54,7 @@ int usage(const std::string &why) {
     fprintf(stderr,
             "usage:\n"
             "  cache_sim forwards --trace FILE --capacities A,B,... [--json FILE]\n"
+            "  cache_sim drafts --trace FILE --capacity N [--json FILE]\n"
             "  cache_sim run   --trace FILE --capacity N [--policy lru|tail|belady] [--prefetch MODE]\n"
             "                  [--warmup N] [--prefill skip|warm|count] [--limit N] [--slot-bytes N]\n"
             "                  [--tail T,TC,G,LT,LTC] [--keep-wrong] [--evict-guesses] [--json FILE]\n"
@@ -243,6 +246,28 @@ int run_one(int argc, char **argv) {
     return 0;
 }
 
+int run_drafts(int argc, char **argv) {
+    std::map<std::string, std::string> o;
+    std::string why;
+    uint32_t cap;
+    if (!parse_options(argc, argv, {"trace", "capacity", "json"}, {}, o, why)) return usage(why);
+    if (o["trace"].empty() || !parse_u32(o["capacity"], cap) || !cap) return usage("drafts needs --trace and --capacity");
+    std::ifstream in(o["trace"]);
+    DraftReplay replay(cap);
+    try {
+        replay.read(in);
+    } catch (const std::exception &e) {
+        return refuse("drafts", e.what());
+    }
+    std::ostringstream report;
+    report << "{\"capacity\":" << cap << ",\"main_hits\":" << replay.main.hits << ",\"main_misses\":" << replay.main.misses
+           << ",\"draft_hits\":" << replay.mtp.hits << ",\"draft_misses\":" << replay.mtp.misses << "}\n";
+    if (o.count("json")) {
+        if (!write_text(o["json"], report.str(), why)) return refuse("drafts", why);
+    } else printf("%s", report.str().c_str());
+    return 0;
+}
+
 int run_forwards(int argc, char **argv) {
     std::map<std::string, std::string> o;
     std::string why;
@@ -367,6 +392,7 @@ int main(int argc, char **argv) {
     const std::string command = argv[1];
     if (command == "run") return run_one(argc, argv);
     if (command == "forwards") return run_forwards(argc, argv);
+    if (command == "drafts") return run_drafts(argc, argv);
     if (command == "sweep") return run_sweep(argc, argv);
     return usage("unknown command " + command);
 }
