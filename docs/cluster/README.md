@@ -9,14 +9,17 @@ starting from STBLarge commit `6608257` (2026-12-08). One document per fix or fe
 | 3 | [Filling a worker's expert cache over RDMA](03-network-expert-load.md) | Feature | Done, measured |
 | 4 | [Usage recording and a usage-based split](04-usage-split.md) | Feature | Done, measured |
 | 5 | [Launcher, benchmark switches and helper tools](05-tools.md) | Tooling | Done |
-| 6 | [Fast dense prefill (`STBL_PF_FAST`)](../fast-prefill.md) | Feature | Done, measured; no quality evaluation yet |
+| 6 | [Fast prefill (`STBL_PF_FAST`)](../fast-prefill.md), for one machine and, in modes 0 to 2, for two | Feature | Done, measured |
 | 7 | [Prefill split between the head and the worker](07-split-prefill.md) | Feature | Done, measured; bitwise equal to one machine in both modes |
 | 10 | [A pre-shared key for the two links (`STBL_CLUSTER_KEY`)](10-link-key.md) | Feature | Done, tested; off by default |
 | 9 | [What limits prefill speed on two machines](09-prefill-limits.md) | Measurements | 13 samples in four configurations, the I/O and GPU-work limits, what was tried |
 
-Every figure in these documents was measured on 2026-12-09 and 2026-12-10 on the setup described in each, with
-DeepSeek-V4.1-Flash-1017 at revision `1bae0e1`. Nothing here was tested on Hy4-flash, GLM-5.3-Flash or
-Qwen3.8-Flash-Next; where the code is written for DeepSeek's expert layout only, the document says so.
+The figures in these documents were measured on 2026-12-09 and 2026-12-10 on the setup described in each, with
+DeepSeek-V4.1-Flash-1017 at revision `1bae0e1`; a table measured on another setup says which. Splitting a prefill
+between the machines (document 7) works with DeepSeek-V4.1-Flash only; where other code is written for DeepSeek's
+expert layout only, the document says so. The fast prefill also runs on one machine with Hy4-flash, GLM-5.3-Flash,
+Qwen3.8-Flash-Next and the other models: [its page](../fast-prefill.md#the-modes) lists what each mode does on which
+model.
 
 ## Trust
 
