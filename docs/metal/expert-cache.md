@@ -71,7 +71,7 @@ The `acquire` of the guessed layer settles its guesses:
 
 The cache follows the [cache simulator](cache-sim.md) step for step: a layer's routes end most recently used in rank order, misses take slots in rank order, a wasted prefetch becomes least recently used. The host test replays 75 combinations of trace shape, prefetch mode and capacity through a real cache and requires the simulator's evictions, in order, and its hit, miss, prefetch and waste counts. A policy and capacity chosen in the simulator therefore describe what the cache will do, as long as every read lands before the next layer, which the simulator assumes.
 
-The simulator holds a layer's routes only until the next layer starts. The replay will keep two route sets pinned at once, so `pinned_routes` defaults to 2 and the cache refuses a capacity below `top_k × pinned_routes + prefetch_round`.
+The simulator holds a layer's routes only until the next layer starts. The replay will keep two route sets pinned at once, so `pinned_routes` defaults to 2 and the cache refuses a capacity below `top_k × pinned_routes + mtp_pins + prefetch_round`. `mtp_pins` is zero unless the stream includes the draft layer, which then reserves the model's top-k slots for a draft lease held beside the main routes.
 
 Only LRU is implemented. The eviction order sits behind [EvictionPolicy](../../stbl/metal/cache/eviction.h), so the CUDA engine's tail scan can be added if real traces show a gain.
 
