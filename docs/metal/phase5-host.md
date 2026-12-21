@@ -1,6 +1,6 @@
 # Phase 5 host checks
 
-The CPU reference can draft seven tokens, verify up to eight positions per forward and drop any suffix of its last forward. A test library runs the Python drivers against that reference. The installed Metal library still feeds one position at a time and requires `STBL_DSPARK=0`. Device rollback, multi-position kernels and MTP execution remain open.
+The CPU reference can draft seven tokens, verify up to eight positions per forward and drop any suffix of its last forward. A test library runs the Python drivers against that reference. The installed Metal library still feeds one position at a time and requires `STBL_DSPARK=0` for the server. Device rollback, multi-position decode and MTP execution remain open. The [retired two-position verifier](speculative.md) measured a different drafter and cache layout.
 
 ## What the drivers need
 
@@ -103,6 +103,18 @@ To price a run, supply a JSON file with `step`, `fixed`, `pair`, `miss` and `dra
 ```sh
 python3 tests/metal/decode/forward_cost.py "$B/1.json" prices.json
 ```
+
+## Forward and session checks on the host
+
+The [column kernel](../../stbl/metal/compute/kernels_columns.metal) has a separate library so the measured single-column shaders keep their hashes. Each SIMD group reads a weight row once and maintains a separate set of 32 FMA chains for each input. A CPU simulation of the shader on Windows under WSL matched the single-column projections on three synthetic matrices at widths one through eight. The [dense test](../../tests/metal/decode/test_dense.cpp) accepts `COLUMNS=8` through the engine Makefile. With a checkpoint it also visits the main resident projections, routers, full output head and a restricted prefix. Its GPU timing lines are individual observations.
+
+The engine Makefile routes `decode` with `FORWARD`, `ROLLBACK` or `DRAFT` to the [C API check](../../tests/metal/decode/check_forward.py). It takes `CKPT` and `IDS`. The supplied IDs are the prompt and `TOKENS` includes that prompt. The check generates any remaining positions with single steps. It compares each retained prediction and full logit row, then the serialized state, after replaying the sequence through the same library. `ROLLBACK=random` changes the dropped inputs. `DRAFT=1` measures fixed-block acceptance by depth. The check cannot tell a loop of single steps from a fused forward with the same outputs.
+
+In WSL, `test-draft-entry` exercised all eight widths with rollback on a 24-position fixture and fixed drafts over 40 positions. A separate build of the Metal C API with a CPU dispatcher passed the no-drop comparison and refused partial rollback and drafting. The same build saved and continued immediately before and after selection began at 12 visible rows on the small fixture. `test-state` derives both positions from the checkpoint and cycles the supplied IDs if the prompt is shorter. The production shape requires saves at 2,051 and 2,052 positions.
+
+The cache test holds two 64-expert main leases and an eight-expert MTP lease simultaneously. A prefetch round needs additional slots. The decoder fault runs cover demand failures with oracle hints and with prefetch during cache fill, a nonfinite final logit, and attempts to encode without the correct lease. The CPU dispatcher exercised these cases with the converted four-layer fixture.
+
+The [suite runner](../../tests/metal/decode/run_suite_session.py) keeps the original no-draft session format by default. `ARGS=--compare-drafts` selects the paired mode for `check1` and `check2`. Check 1 compares prompt IDs, generated IDs and every logit bit, excluding draft metadata. Check 2 reverses the order of the sample and mode pairs in the second round, keeps each mode's files separately and requires equal `ids.json` contents across both modes and rounds. It reports the spread for each mode, the rate difference and the number of drafts verified. A zero count means the rule never verified a proposal. The host tests exercise the schedule and archive checks with stand-ins, including a signed-zero logit change that leaves the tokens alone.
 
 ## Mac checks still open
 
