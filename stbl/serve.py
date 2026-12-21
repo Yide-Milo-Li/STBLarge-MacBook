@@ -124,7 +124,7 @@ import vision_np  # noqa: E402
 import model_registry  # noqa: E402
 import run  # noqa: E402
 import backends  # noqa: E402
-from run import CKPT, Tok, VerifyCost, apply_reserve, drafts_to_verify, reserve_arg, use_model  # noqa: E402
+from run import CKPT, Tok, VerifyCost, apply_reserve, before_stop, drafts_to_verify, reserve_arg, use_model  # noqa: E402
 
 GiB = 1 << 30
 LIST_MAX = gen_opts.LIST_MAX  # the most stop strings (and bad_words) a request gives: each is looked at for every token
@@ -1412,6 +1412,9 @@ class Engine:
             emit(out)
         t0 = time.time()
         stopped = "stop" if stopper and stopper.cut([], out) else None
+        # the tokens that end the turn: no draft from one on is fed (before_stop). Stop strings are text, not tokens; a lenient turn
+        # (draft_accept_ratio) may take a stop token in place of the model's pick, so there its stop tokens are verified as before
+        ends = self.eos_ids | (stopper.ids if stopper and not (ch is not None and ch.r) else frozenset())
         while len(out) < cap and out[-1] not in self.eos_ids and not stopped:
             if alive is not None and not alive():
                 stopped = "client left"
@@ -1431,6 +1434,8 @@ class Engine:
                 n_d = drafts_to_verify(list(conf)[:nb], cost, draft_avg)
             ld, lt = ctypes.c_int(0), ctypes.c_int(-1)  # the leaf the round hung (core/leaf.h): verify [token, drafts, leaf]
             leaf = self.lazy and self.lib.stbl_draft_leaf(self.m, ctypes.byref(ld), ctypes.byref(lt)) == 1
+            if (n_s := before_stop(d, n_d, ends)) < n_d or leaf and lt.value in ends:  # as run.py: nothing fed from an end token on
+                n_d, leaf = n_s, False
             toks = [out[-1]] + list(d)[:n_d] + ([lt.value] if leaf else [])
             g = self.step_n(toks) if ch is None else step_ch(toks, ch, n_d, leaf, ld.value)
             cost.add(n_d + 1 + leaf, time.time() - t2)

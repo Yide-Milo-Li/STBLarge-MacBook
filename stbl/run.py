@@ -281,6 +281,13 @@ def drafts_to_verify(conf, cost, draft_s):
     return best[1]
 
 
+def before_stop(d, n_d, stop):
+    """How many of the n_d drafts d to verify: those before the first one in stop (the tokens that end a generation). That draft
+    is checked against the row of the position before it, and no row past it gives a token the generation keeps, so neither it
+    nor any draft after it is fed; the tokens are those of verifying all n_d."""
+    return next((q for q in range(n_d) if d[q] in stop), n_d)
+
+
 def main():
     raise_memlock()  # before the engine library opens
     ap = argparse.ArgumentParser()
@@ -457,6 +464,10 @@ def main():
                 n_d = 1
         ld, lt = ctypes.c_int(0), ctypes.c_int(-1)  # the leaf the round hung (core/leaf.h): verify [token, drafts, leaf]
         leaf = lazy and lib.stbl_draft_leaf(m, ctypes.byref(ld), ctypes.byref(lt)) == 1
+        # no draft from an end token on (before_stop), nor a leaf then (its column follows the drafts it was hung with) or one that is
+        # an end token (the row of its depth gives that token)
+        if (n_s := before_stop(d, n_d, tok.eos_ids)) < n_d or leaf and lt.value in tok.eos_ids:
+            n_d, leaf = n_s, False
         buf, g = step_n([out_ids[-1]] + list(d)[:n_d] + ([lt.value] if leaf else []))
         if auto:
             cost.add(n_d + 1 + leaf, time.time() - t2)

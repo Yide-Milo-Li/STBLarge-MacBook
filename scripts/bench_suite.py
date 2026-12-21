@@ -225,7 +225,7 @@ def machine_state():
 
 def run(out_path, name, bench, lib_path, tokens=0):
     sys.path[:0] = [os.path.dirname(os.path.abspath(lib_path)), os.path.join(APP, "stbl")]  # 与库同一提交的 run.py 优先
-    from run import Tok, VerifyCost, drafts_to_verify
+    from run import Tok, VerifyCost, before_stop, drafts_to_verify
     tok = Tok(CKPT)
     eos, eos_ids = tok.eos_token_id, tok.eos_ids  # 补在截断一轮末尾的 EOS；任一个都结束生成
     spec = json.load(open(f"{bench}/inputs/{name}.json"))
@@ -489,6 +489,8 @@ def run(out_path, name, bench, lib_path, tokens=0):
                 n_d = drafts_to_verify(list(conf)[:nb], cost, draft_avg)
             ld, lt = ctypes.c_int(0), ctypes.c_int(-1)  # 这一轮挂的叶子：验证 [token, 草稿, 叶子]
             leaf = lazy and not nospec and has_leaf and lib.stbl_draft_leaf(m, ctypes.byref(ld), ctypes.byref(lt)) == 1
+            if (n_s := before_stop(d, n_d, eos_ids)) < n_d or leaf and lt.value in eos_ids:  # 同 run.py：结束符起的草稿不喂，这时也不喂叶子
+                n_d, leaf = n_s, False
             buf, g = step_n([out[-1]] + list(d)[:n_d] + ([lt.value] if leaf else []))
             dt = time.time() - t2
             width = n_d + 1 + leaf
