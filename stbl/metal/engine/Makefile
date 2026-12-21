@@ -18,10 +18,14 @@ REFERENCE := $(addprefix $(MODEL)/reference/,dense_ref.cpp host_decode.cpp) ../c
 HEADERS := $(wildcard *.h $(MODEL)/*.h $(MODEL)/reference/*.h ../compute/*.h ../weights/*.h ../cache/*.h ../../core/*.h ../../*.h \
     ../../models/qwen4_exp/ngram_hash.h ../../models/qwen4_exp/kq_qsa_*.cuh)
 KERNELS := ../compute/kernels.metal $(TEST)/probe.metal
-DENSE := $(COMMON) $(addprefix $(MODEL)/,gated_residual.cpp gdn.cpp qsa.cpp ple.cpp route_select.cpp reference/dense_ref.cpp reference/host_decode.cpp) \
+DENSE := $(COMMON) $(addprefix $(MODEL)/,gated_residual.cpp gated_residual_columns.cpp gdn.cpp qsa.cpp ple.cpp \
+    route_select.cpp reference/dense_ref.cpp reference/host_decode.cpp) \
     ../compute/dense.cpp ../compute/reference.cpp
 ROWS := row_reader.cpp $(MODEL)/token_rows.cpp ../cache/posix_files.cpp ../cache/fault_source.cpp $(REFERENCE)
 DENSE_KERNELS := ../compute/kernels.metal ../compute/kernels_dense.metal $(MODEL)/kernels_qwen4.metal
+COLUMN_KERNELS := ../compute/kernels_columns.metal $(MODEL)/kernels_qwen4_columns.metal
+COLUMN_ARGS = $(if $(filter command line,$(origin COLUMNS)),--columns "$(COLUMNS)" \
+    --column-library $(firstword $(COLUMN_KERNELS)) --qwen4-columns $(lastword $(COLUMN_KERNELS)))
 DECODER := $(DECODE) $(addprefix $(MODEL)/,decoder.cpp gated_residual.cpp gdn.cpp qsa.cpp ple.cpp token_rows.cpp \
     reference/dense_ref.cpp reference/host_decode.cpp) ../compute/dense.cpp row_reader.cpp ../cache/route_trace.cpp
 
@@ -116,14 +120,14 @@ test-metal: $(BUILD)/test_metal test-host
 test-guards: $(BUILD)/test_metal
 	"$<" $(KERNELS) --guards
 
-$(BUILD)/test_dense: $(TEST)/test_dense.cpp $(DENSE) ../compute/dispatcher.mm $(HEADERS) $(DENSE_KERNELS) Makefile | $(BUILD)
+$(BUILD)/test_dense: $(TEST)/test_dense.cpp $(DENSE) ../compute/dispatcher.mm $(HEADERS) $(DENSE_KERNELS) $(COLUMN_KERNELS) Makefile | $(BUILD)
 	$(CXX) $(FLAGS) -fobjc-arc $< $(DENSE) ../compute/dispatcher.mm -framework Foundation -framework Metal -o "$@"
 
-# The gated residual on the device. With CKPT and IDS (token IDs, one a line) also every site of
-# the checkpoint on the host decode's vectors.
+# COLUMNS checks widths 1 through N with distinct inputs per position. CKPT adds every
+# matrix and site. With IDS (token IDs, one a line) also check the host decode's vectors.
 test-dense: $(BUILD)/test_dense
 	"$<" $(DENSE_KERNELS) $(if $(CKPT),--ckpt "$(CKPT)" --ids "$(IDS)" $(if $(POSITIONS),--positions $(POSITIONS))) \
-	    $(if $(filter command line,$(origin COLUMNS)),--columns "$(COLUMNS)" --column-library ../compute/kernels_columns.metal)
+	    $(COLUMN_ARGS)
 
 $(BUILD)/test_rows: $(TEST)/test_rows.cpp $(ROWS) $(HEADERS) Makefile | $(BUILD)
 	$(CXX) $(FLAGS) $< $(ROWS) -o "$@"

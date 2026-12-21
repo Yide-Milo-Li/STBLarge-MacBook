@@ -2,10 +2,11 @@
 // docs/metal/numerical-contract.md.
 //
 //   test_dense KERNELS DENSE QWEN4 [--mock] [--ckpt DIR --ids FILE [--positions N] [--any-shape]]
-//              [--columns 1..8 --column-library FILE]
+//              [--columns 1..8 --column-library FILE [--qwen4-columns FILE]]
 //
 // KERNELS, DENSE and QWEN4 are kernels.metal, kernels_dense.metal and kernels_qwen4.metal.
-// Without --ckpt only the synthetic cases run. With it the host decode runs N positions of the
+// --columns checks every width through the given one on synthetic inputs, also at every site
+// and projection of --ckpt when supplied. With --ckpt and --ids the host decode runs N positions of the
 // token IDs in FILE, and every gated-residual site of every layer runs on the device from the
 // host decode's vectors with the checkpoint's weights. --mock is for a CPU stand-in of the
 // dispatcher: fewer cases and no timing.
@@ -23,6 +24,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -32,6 +34,7 @@
 #include "metal/compute/benchmark_lock.h"
 #include "metal/compute/reference.h"
 #include "models/qwen4_moe/metal/gated_residual.h"
+#include "models/qwen4_moe/metal/gated_residual_columns.h"
 #include "models/qwen4_moe/metal/gdn.h"
 #include "models/qwen4_moe/metal/ple.h"
 #include "models/qwen4_moe/metal/qsa.h"
@@ -278,12 +281,219 @@ void projection_cases(Dispatcher &d, bool loaded) {
     }
 }
 
+// Use a different input per position, even when a checkpoint is supplied without prompt IDs.
+// The oracle runs the selected single-position kernels, including any device specialization.
+void column_site(Dispatcher &d, const ModelShape &s, Site site, uint32_t width, const std::string &name,
+                 uint64_t seed, bool mock) {
+    Rig single(d, s);
+    const size_t all = size_t{s.streams} * s.hidden;
+    const bool wb = site.inject_w != nullptr;
+    Words h = random_words(width * all, ++seed, 2.0f);
+    Words o = random_words(width * s.hidden, ++seed, 1.0f);
+    plant_edges(h, seed);
+    plant_edges(o, seed + 7);
+    // Each small square is half an ULP of the large square. A pack loses all
+    // seven additions, while the column reduction pairs six of them first.
+    h[0] = f32_to_bf16_rne(128.0f);
+    std::fill_n(h.begin() + 1, 7, f32_to_bf16_rne(1.0f / 32.0f));
+    std::fill(h.begin() + 8, h.begin() + s.hidden, 0);
+    std::vector<SiteResult> want;
+    for (uint32_t c = 0; c < width; ++c) {
+        site.h = h.data() + c * all;
+        site.o = wb ? o.data() + c * s.hidden : nullptr;
+        single.load(site);
+        want.push_back(single.run());
+    }
+    const float extra = site.order == ref::NormOrder::kColumns ? 6.0f / 1024.0f : 0.0f;
+    check(want.front().trace[0] == 16384.0f + extra, name + " single norm order");
+
+    ComputeError err;
+    std::deque<DeviceBuffer> buffers;
+    const auto buffer = [&](size_t bytes, const uint16_t *data = nullptr) {
+        auto &b = buffers.emplace_back();
+        REQUIRE(d.alloc_shared(bytes + 32, b, err));
+        memset(b.contents(), 0xee, b.bytes());
+        if (data) memcpy(static_cast<uint8_t *>(b.contents()) + 16, data, bytes);
+        return DeviceSpan{&b, 16};
+    };
+    const auto order = site.order == ref::NormOrder::kColumns ? HcSumOrder::kColumns : HcSumOrder::kPacks;
+    HcNormView norm{order, buffer(h.size() * 2, h.data()), buffer(all * 2, site.norm_w),
+                    buffer(h.size() * 2), buffer(width * kHcTraceBytes)};
+    HcMixLayout maximum;
+    REQUIRE(hc_mix_columns_layout(s, width, maximum, err));
+    HcMixView mix;
+    mix.n = norm.n;
+    mix.weights.down = buffer(s.lowrank * all * 2, site.down_w);
+    mix.weights.up = buffer(all * s.lowrank * 2, site.up_w);
+    mix.scratch = buffer(maximum.total_bytes);
+    mix.x = buffer(width * s.hidden * 2);
+    HcCombineNormView fused;
+    HcNormView next;
+    HcCombineView combine;
+    if (wb) {
+        mix.weights.inject = buffer(s.streams * all * 2, site.inject_w);
+        mix.inj = buffer(width * s.streams * 2);
+        combine = {norm.x, buffer(o.size() * 2, o.data()), mix.inj, buffer(h.size() * 2)};
+        next = {HcSumOrder::kPacks, combine.out, buffer(all * 2, site.next_norm_w),
+                buffer(h.size() * 2), buffer(width * kHcTraceBytes)};
+        fused = {combine, next.weight, buffer(h.size() * 2), buffer(width * kHcTraceBytes)};
+        fused.combine.out = buffer(h.size() * 2);
+    }
+    const DeviceSpan outputs[] = {norm.n, norm.trace, mix.scratch, mix.x, mix.inj, combine.out, next.n, next.trace,
+                                  fused.combine.out, fused.n, fused.trace};
+    for (uint32_t n = 1; n <= width; ++n) {
+        HcMixLayout lay;
+        REQUIRE(hc_mix_columns_layout(s, n, lay, err));
+        const auto scratch = [&](uint64_t offset) { return DeviceSpan{mix.scratch.buffer, mix.scratch.offset_bytes + offset}; };
+        const auto label = name + " width " + std::to_string(n);
+        // Poison reused outputs so missing writes cannot pass on a previous width's prefix.
+        for (auto span : outputs) {
+            if (span.buffer) memset(span.buffer->contents(), 0xee, span.buffer->bytes());
+        }
+        CommandBatch batch;
+        GemvTiming timing;
+        REQUIRE(d.begin_batch(batch, err));
+        REQUIRE(encode_hc_norm_columns(d, batch, s, norm, n, err));
+        REQUIRE(encode_hc_mix_columns(d, batch, s, mix, n, err));
+        if (wb) {
+            REQUIRE(encode_hc_combine_columns(d, batch, s, combine, n, err));
+            REQUIRE(encode_hc_norm_columns(d, batch, s, next, n, err));
+            REQUIRE(encode_hc_combine_norm_columns(d, batch, s, fused, n, err));
+        }
+        check(batch.dispatches() == (wb ? 9u : 5u), label + " dispatch count");
+        REQUIRE(d.commit(batch, err));
+        REQUIRE(d.wait(batch, timing, err));
+        for (uint32_t c = 0; c < n; ++c) {
+            const auto &r = want[c];
+            const auto same = [&](const char *stage, DeviceSpan span, const auto &expected, size_t skip = 0) {
+                const size_t size = sizeof(expected[0]), count = expected.size() - skip;
+                const auto *p = static_cast<const uint8_t *>(span.buffer->contents()) + span.offset_bytes +
+                                c * expected.size() * size;
+                if (!memcmp(p, expected.data(), size * count)) return;
+                size_t i = 0;
+                while (i < count && !memcmp(p + size * i, &expected[i], size)) ++i;
+                throw std::runtime_error(label + " column " + std::to_string(c) + " " + stage + " word " + std::to_string(i));
+            };
+            same("norm trace", norm.trace, r.trace);
+            same("norm", norm.n, r.n);
+            same("down", scratch(lay.down), r.down);
+            same("SiLU", scratch(lay.silu), r.silu);
+            same("activation", scratch(lay.act), r.act);
+            same("gate", scratch(lay.gate), r.gate);
+            same("sigmoid", scratch(lay.sig), r.sig, wb ? 0 : s.streams);
+            same("mix", mix.x, r.x);
+            if (wb) {
+                same("inject", scratch(lay.inject), r.inject);
+                same("inj", mix.inj, r.inj);
+                same("write-back", combine.out, r.out);
+                same("next trace", next.trace, r.trace_next);
+                same("next norm", next.n, r.n_next);
+                same("fused write-back", fused.combine.out, r.out_fused);
+                same("fused trace", fused.trace, r.trace_fused);
+                same("fused norm", fused.n, r.n_fused);
+            }
+        }
+        for (auto span : outputs) {
+            if (!span.buffer) continue;
+            const auto *p = static_cast<const uint8_t *>(span.buffer->contents());
+            const size_t size = span.buffer->bytes();
+            const size_t end = span.offset_bytes + (size - 32) / width * n;
+            const auto intact = [](uint8_t b) { return b == 0xee; };
+            check(std::all_of(p, p + span.offset_bytes, intact) && std::all_of(p + end, p + size, intact),
+                  label + " wrote outside the active columns");
+        }
+        if (mock) continue;
+        const auto measure = [&](const char *operation, auto encode, const auto &view) {
+            CommandBatch timed;
+            REQUIRE(d.begin_batch(timed, err));
+            REQUIRE(encode(d, timed, s, view, n, err));
+            REQUIRE(d.commit(timed, err));
+            REQUIRE(d.wait(timed, timing, err));
+            std::cout << "columns " << n << " site " << name << " operation " << operation
+                      << " gpu_us " << timing.gpu_seconds * 1e6 << "\n";
+        };
+        measure("norm", encode_hc_norm_columns, norm);
+        measure("mix", encode_hc_mix_columns, mix);
+        if (wb) {
+            measure("write_back", encode_hc_combine_columns, combine);
+            measure("write_back_norm", encode_hc_combine_norm_columns, fused);
+        }
+    }
+}
+
+void column_sites(Dispatcher &d, const ModelShape &s, ref::WeightSource &weights, uint32_t width, bool mock) {
+    const std::string root = "model.language_model.";
+    const size_t all = size_t{s.streams} * s.hidden;
+    const size_t last = 2 * s.qsa.size();
+    const auto prefix = [&](size_t index) {
+        if (index == last) return root + "hyper_connection_mixer.";
+        return root + "layers." + std::to_string(index / 2) +
+               (index % 2 ? ".mlp_hyper_connection." : ".attn_hyper_connection.");
+    };
+    const auto tensor = [&](const std::string &name, size_t count) {
+        std::string why;
+        const auto *w = weights.words(name, count, why);
+        check(w != nullptr, name + " " + why);
+        return w;
+    };
+    for (size_t i = 0; i <= last; ++i) {
+        const std::string p = prefix(i);
+        Site site;
+        site.order = i == 0 || i == 2 * s.ple_layer ? ref::NormOrder::kColumns : ref::NormOrder::kPacks;
+        site.norm_w = tensor(p + "hc_norm.weight", all);
+        site.down_w = tensor(p + "input_mix_weight_down.weight", s.lowrank * all);
+        site.up_w = tensor(p + "input_mix_weight_up.weight", all * s.lowrank);
+        if (i != last) {
+            site.inject_w = tensor(p + "block_inject_weight.weight", s.streams * all);
+            site.next_norm_w = tensor(prefix(i + 1) + "hc_norm.weight", all);
+        }
+        column_site(d, s, site, width, p, 400 + i, mock);
+    }
+    std::cout << "PASS " << last + 1 << " checkpoint sites at widths 1.." << width << " against single sites\n";
+}
+
+void column_refusals(Dispatcher &d) {
+    const auto s = synthetic_shape(256, 32);
+    ComputeError err;
+    CommandBatch batch;
+    REQUIRE(d.begin_batch(batch, err));
+    HcMixLayout lay;
+    for (uint32_t n : {0u, 9u, UINT32_MAX}) {
+        check(!hc_mix_columns_layout(s, n, lay, err) && !lay.total_bytes && err.field == "columns", "layout width");
+        check(!encode_hc_norm_columns(d, batch, s, {}, n, err) && err.field == "columns", "norm width");
+        check(!encode_hc_mix_columns(d, batch, s, {}, n, err) && err.field == "columns", "mix width");
+        check(!encode_hc_combine_columns(d, batch, s, {}, n, err) && err.field == "columns", "write-back width");
+        check(!encode_hc_combine_norm_columns(d, batch, s, {}, n, err) && err.field == "columns", "fused width");
+    }
+    REQUIRE(hc_mix_columns_layout(s, 8, lay, err));
+    DeviceBuffer buf;
+    REQUIRE(d.alloc_shared(lay.total_bytes, buf, err));
+    HcMixView mix;
+    mix.inj = {&buf, 0};
+    check(!encode_hc_mix_columns(d, batch, s, mix, 8, err) && err.field == "inj", "unpaired inject output");
+    mix.inj = {};
+    for (uint64_t offset : {uint64_t{8}, uint64_t{16}, UINT64_MAX - 15}) {
+        mix.scratch = {&buf, offset};
+        check(!encode_hc_mix_columns(d, batch, s, mix, 8, err) && err.field == "scratch", "invalid column scratch");
+    }
+    HcNormView norm;
+    norm.order = static_cast<HcSumOrder>(2);
+    check(!encode_hc_norm_columns(d, batch, s, norm, 8, err) && err.field == "order", "invalid order");
+    check(!batch.dispatches(), "invalid column arguments dispatched work");
+    norm = {HcSumOrder::kColumns, {&buf, 0}, {&buf, 16384}, {&buf, 18432},
+            {&buf, buf.bytes() - 7 * kHcTraceBytes}};
+    check(!encode_hc_norm_columns(d, batch, s, norm, 8, err) && err.field == "buffer", "short column trace");
+    check(!d.commit(batch, err), "a refused column binding left a committable batch");
+    std::cout << "PASS column refusals\n";
+}
+
 // Compare against the dispatcher's selected single-column path, including any device specialization.
 void column_cases(Dispatcher &d, uint32_t width, const std::string &ckpt, bool any_shape, bool mock) {
+    column_refusals(d);
     ComputeError err;
     uint64_t seed = 117;
     size_t tested = 0;
-    const auto compare = [&](const std::string &name, const uint16_t *w, uint32_t rows, uint32_t k) {
+    const auto compare = [&](const std::string &name, const uint16_t *w, uint32_t rows, uint32_t k, uint32_t prefix = 0) {
         const Words x = random_words(size_t{width} * k, ++seed, 1.0f);
         DeviceBuffer wb, xb, yb, one;
         REQUIRE(d.alloc_shared(uint64_t{rows} * k * 2, wb, err));
@@ -314,26 +524,50 @@ void column_cases(Dispatcher &d, uint32_t width, const std::string &ckpt, bool a
             REQUIRE(d.wait(single, timing, err));
             memcpy(baseline.data() + size_t{c} * rows, one.contents(), size_t{rows} * 2);
         }
-        for (uint32_t n = 1; n <= width; ++n) {
-            CommandBatch batch;
-            REQUIRE(d.begin_batch(batch, err));
-            memset(yb.contents(), 0xee, yb.bytes());
-            REQUIRE(encode_gemv_columns(d, batch, v, n, err));
-            REQUIRE(d.commit(batch, err));
-            REQUIRE(d.wait(batch, timing, err));
-            const auto *p = static_cast<const uint8_t *>(yb.contents());
-            const size_t bytes = size_t{n} * rows * 2;
-            check(p[3] == 0xee && p[4 + bytes] == 0xee, "column output bounds");
-            check(!memcmp(p + 4, baseline.data(), bytes), name + " differs at width " + std::to_string(n));
-            if (!mock) std::cout << "columns " << n << " matrix " << name << " rows " << rows << " k " << k
-                                 << " gpu_us " << timing.gpu_seconds * 1e6 << "\n";
+        // Score a restricted head from the same buffer and check it against the full single-column logits.
+        for (const uint32_t active : {rows, prefix}) {
+            if (!active) continue;
+            v.rows = active;
+            const std::string label = active == rows ? name : name + "_prefix";
+            for (uint32_t n = 1; n <= width; ++n) {
+                CommandBatch batch;
+                REQUIRE(d.begin_batch(batch, err));
+                memset(yb.contents(), 0xee, yb.bytes());
+                REQUIRE(encode_gemv_columns(d, batch, v, n, err));
+                check(batch.dispatches() == 1, label + " column dispatch count");
+                REQUIRE(d.commit(batch, err));
+                REQUIRE(d.wait(batch, timing, err));
+                const auto *p = static_cast<const uint8_t *>(yb.contents());
+                const size_t bytes = size_t{n} * active * 2;
+                const auto intact = [](uint8_t b) { return b == 0xee; };
+                check(std::all_of(p, p + 4, intact) && std::all_of(p + 4 + bytes, p + yb.bytes(), intact),
+                      label + " column output bounds");
+                for (uint32_t c = 0; c < n; ++c) {
+                    check(!memcmp(p + 4 + size_t{c} * active * 2, baseline.data() + size_t{c} * rows, active * 2),
+                          label + " differs at width " + std::to_string(n) + " column " + std::to_string(c));
+                }
+                if (!mock) std::cout << "columns " << n << " matrix " << label << " rows " << active << " k " << k
+                                     << " gpu_us " << timing.gpu_seconds * 1e6 << "\n";
+            }
+            ++tested;
         }
-        ++tested;
     };
     for (auto [rows, k] : {std::pair<uint32_t, uint32_t>{5, 64}, {16, 512}, {7, 2048}}) {
         const auto w = random_words(size_t{rows} * k, ++seed, 0.15f);
-        compare("synthetic", w.data(), rows, k);
+        compare("synthetic", w.data(), rows, k, rows == 16 ? 5 : 0);
     }
+    const auto s = synthetic_shape(mock ? 256 : 2048, mock ? 32 : 256);
+    const size_t all = size_t{s.streams} * s.hidden;
+    const auto norm = random_words(all, ++seed, 0.5f), next = random_words(all, ++seed, 0.5f);
+    const auto down = random_words(s.lowrank * all, ++seed, 0.05f), up = random_words(all * s.lowrank, ++seed, 0.5f);
+    const auto inject = random_words(s.streams * all, ++seed, 0.05f);
+    Site site;
+    site.norm_w = norm.data(), site.down_w = down.data(), site.up_w = up.data();
+    site.inject_w = inject.data(), site.next_norm_w = next.data();
+    column_site(d, s, site, width, "synthetic_residual", ++seed, mock);
+    site.inject_w = nullptr, site.next_norm_w = nullptr, site.order = ref::NormOrder::kPacks;
+    column_site(d, s, site, width, "synthetic_mixer", ++seed, mock);
+    std::cout << "PASS synthetic residual and mixer at widths 1.." << width << " against single sites\n";
     if (!ckpt.empty()) {
         CkptMeta meta;
         ModelShape shape;
@@ -342,16 +576,14 @@ void column_cases(Dispatcher &d, uint32_t width, const std::string &ckpt, bool a
         REQUIRE(any_shape ? config_shape(meta, shape, err) : model_shape(meta, shape, err));
         auto weights = ref::open_checkpoint(ckpt, why);
         check(weights != nullptr, why);
+        column_sites(d, shape, *weights, width, mock);
         for (const auto &t : decode_tensors(shape)) {
             if (t.shape.size() != 2 || (t.kind != WeightKind::kResident && t.kind != WeightKind::kRaw)) continue;
             const uint32_t rows = t.shape[0], k = t.shape[1];
             const auto *w = weights->words(t.name, size_t{rows} * k, why);
             check(w != nullptr, why);
-            compare(t.name, w, rows, k);
-            if (t.name == "lm_head.weight") {
-                const auto prefix = ref::draft_rows(shape, {0});
-                if (prefix < rows) compare("draft prefix", w, prefix, k);
-            }
+            const auto prefix = t.name == "lm_head.weight" ? ref::draft_rows(shape, {0}) : 0u;
+            compare(t.name, w, rows, k, prefix < rows ? prefix : 0u);
         }
     }
     std::cout << "PASS " << tested << " BF16 matrices at widths 1.." << width << " against single projections\n";
@@ -1555,7 +1787,7 @@ int main(int argc, char **argv) try {
     std::string ckpt, ids;
     size_t positions = 8;
     uint32_t columns = 0;
-    std::string column_library;
+    std::string column_library, qwen4_columns;
     for (int i = 4; i < argc; ++i) {
         const std::string arg = argv[i];
         const auto value = [&] {
@@ -1568,6 +1800,7 @@ int main(int argc, char **argv) try {
         else if (arg == "--ids") ids = value();
         else if (arg == "--positions") positions = std::stoul(value());
         else if (arg == "--column-library") column_library = value();
+        else if (arg == "--qwen4-columns") qwen4_columns = value();
         else if (arg == "--columns") {
             const auto n = value();
             check(n.size() == 1 && n[0] >= '1' && n[0] <= '8', "--columns takes 1..8");
@@ -1594,7 +1827,14 @@ int main(int argc, char **argv) try {
     std::cout << "libraries dense " << d->library_sha256(kDenseLibrary) << " qwen4 " << d->library_sha256(kQwen4Library) << "\n";
 
     if (columns) {
-        REQUIRE(d->load_library(kColumnsLibrary, column_library, err));
+        if (qwen4_columns.empty()) {
+            const std::string single = argv[3];
+            qwen4_columns = single.substr(0, single.find_last_of('/') + 1) + "kernels_qwen4_columns.metal";
+        }
+        REQUIRE(load_column_libraries(*d, column_library, qwen4_columns, err));
+        check(d->compiler_settings().kernel_sha256 == pin, "loading the column libraries changed the pinned hash");
+        std::cout << "libraries columns " << d->library_sha256(kColumnsLibrary)
+                  << " qwen4_columns " << d->library_sha256(kQwen4ColumnsLibrary) << "\n";
         column_cases(*d, columns, ckpt, any_shape, mock);
     }
     rows_cases(*d);

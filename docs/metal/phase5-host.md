@@ -104,9 +104,22 @@ To price a run, supply a JSON file with `step`, `fixed`, `pair`, `miss` and `dra
 python3 tests/metal/decode/forward_cost.py "$B/1.json" prices.json
 ```
 
-## Forward and session checks on the host
+## Multi-column dense operations
 
-The [column kernel](../../stbl/metal/compute/kernels_columns.metal) has a separate library so the measured single-column shaders keep their hashes. Each SIMD group reads a weight row once and maintains a separate set of 32 FMA chains for each input. A CPU simulation of the shader on Windows under WSL matched the single-column projections on three synthetic matrices at widths one through eight. The [dense test](../../tests/metal/decode/test_dense.cpp) accepts `COLUMNS=8` through the engine Makefile. With a checkpoint it also visits the main resident projections, routers, full output head and a restricted prefix. Its GPU timing lines are individual observations.
+The [column projection](../../stbl/metal/compute/kernels_columns.metal) and the [Qwen4 kernels](../../stbl/models/qwen4_moe/metal/kernels_qwen4_columns.metal) use separate libraries so the measured single-column shaders keep their hashes. Each SIMD group reads one weight row and maintains 32 FMA chains per input. The [encoders](../../stbl/models/qwen4_moe/metal/gated_residual_columns.h) share weights across positions. Each scratch field holds contiguous vectors in position order. A mix takes five dispatches at any width, or four for the final mixer, which has no inject projection.
+
+At each width from 1 through `COLUMNS`, [test_dense](../../tests/metal/decode/test_dense.cpp) compares the BF16 outputs and FP32 traces bit for bit with separate single-position calls. It checks both norm orders, the mix and its intermediate vectors, the write-back and the fused write-back with the next norm. The test uses distinct inputs per position and checks the unused output space. A restricted head is compared with the same rows of the full single-position logits.
+
+Under WSL the CPU dispatcher ran the shader sources on a five-layer synthetic checkpoint. All 11 sites and 85 checkpoint matrices matched at widths 1 through 8. Three additional synthetic matrices and a five-row prefix of one of them brought the projection count to 89. The [mutation test](../../tests/metal/decode/test_column_mutations.py) caught all ten changes, including an exchange of the two norm sum orders. These checks cover the encoders and simulated arithmetic. The installed decoder still uses single positions.
+
+Run the following on a Mac from the repository root. The first command uses the checkpoint weights with generated inputs at every site and projection, including the routers and output head. Passing `IDS` also runs the separate host-decode comparison on prompt vectors. Each `gpu_us` line for a column operation measures one command batch. GPU timings and equality on the production checkpoint remain open.
+
+```sh
+make -C stbl/metal/engine test-dense CKPT="$CKPT" COLUMNS=8
+python3 tests/metal/decode/test_column_mutations.py stbl/build/metal/decode/test_dense
+```
+
+## Forward and session checks on the host
 
 The engine Makefile routes `decode` with `FORWARD`, `ROLLBACK` or `DRAFT` to the [C API check](../../tests/metal/decode/check_forward.py). It takes `CKPT` and `IDS`. The supplied IDs are the prompt and `TOKENS` includes that prompt. The check generates any remaining positions with single steps. It compares each retained prediction and full logit row, then the serialized state, after replaying the sequence through the same library. `ROLLBACK=random` changes the dropped inputs. `DRAFT=1` measures fixed-block acceptance by depth. The check cannot tell a loop of single steps from a fused forward with the same outputs.
 
