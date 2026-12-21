@@ -70,10 +70,8 @@ bool project(const Dispatcher &disp, CommandBatch &batch, const std::vector<Tile
         const bool reuse = width > tile;
         const uint32_t limit = reuse ? 1u : width == 1 ? 8u : max_batch;
         while (count < limit && start < tiles.size() && tiles[start].width == width) {
-            const Tile t = tiles[start];
+            const Tile t = tiles[start++];
             const auto &a = shared ? *shared : (down ? experts[t.slot].down : experts[t.slot].gate_up);
-            if (count && a.layout != views[0].layout) break;
-            ++start;
             auto &v = views[count];
             v.rows = nrows;
             v.k = k;
@@ -310,15 +308,6 @@ bool run_moe_batch(const Dispatcher &disp, const MoeBatchRequest &req, MoeBatchW
             tiles.push_back({0, width, i, j});
             j += width;
         }
-    }
-    // A dispatch binds one weight layout. Keep the two runs adjacent
-    // within each width instead of issuing one dispatch per cache hit.
-    if (std::any_of(tiles.begin(), tiles.end(), [&](const Tile &t) {
-            return req.slots[t.slot].gate_up.layout != req.slots[tiles.front().slot].gate_up.layout;
-        })) {
-        std::stable_partition(tiles.begin(), tiles.end(), [&](const Tile &t) {
-            return req.slots[t.slot].gate_up.layout == WeightLayout::kBf16RowMajor;
-        });
     }
     // Place a dispatch's inputs and outputs in adjacent rows. The route
     // map carries the permutation, so reduction still follows rank order.

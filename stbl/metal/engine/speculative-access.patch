@@ -1,9 +1,0 @@
---- decoder.h
-+++ decoder.h
-@@ -203,4 +203,6 @@
- private:
-+    friend class PairVerifier;
-+    friend class MtpDraft;
-     struct SiteWeights {
-         stbl::metal::compute::DeviceSpan norm;
-         GatedResidualWeights mix;

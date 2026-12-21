@@ -231,27 +231,25 @@ $(BUILD_DIR)/phase2_bench_select: $(BENCH_SELECT_SRC) $(BUILD_DIR)/dispatcher.o 
 		"$(QWEN4_METAL_DIR)/expert_single.cpp" -framework Foundation -framework Metal -o "$@"
 	$(call WRITE_STAMP,$(SELECT_STAMP))
 
-REQUEST_SRCS := ../../../metal/bench/bench_moe_requests.cpp $(QWEN4_METAL_DIR)/moe_requests.cpp $(QWEN4_METAL_DIR)/moe_hot_cache.cpp $(QWEN4_METAL_DIR)/moe_chain_weights.cpp $(QWEN4_METAL_DIR)/expert_single.cpp $(SUBLAYER_SRCS)
+REQUEST_SRCS := ../../../metal/bench/bench_moe_requests.cpp $(QWEN4_METAL_DIR)/moe_requests.cpp $(QWEN4_METAL_DIR)/moe_chain_weights.cpp $(QWEN4_METAL_DIR)/expert_single.cpp $(SUBLAYER_SRCS)
 $(BUILD_DIR)/bench_moe_requests: $(REQUEST_SRCS) $(BUILD_DIR)/dispatcher.o $(BUILD_DIR)/host_env.o $(THIS_MAKEFILE) $(call STAMP_FORCE_IF_STALE,$(BUILD_DIR)/bench_moe_requests,$(BENCH_STAMP)) | $(BUILD_DIR)
 	$(call WRITE_DEPS,$(BENCH_CXXFLAGS),$(REQUEST_SRCS))
 	$(CXX) $(BENCH_CXXFLAGS) -DSTBL_REPO_REVISION='"$(REPO_REV)"' $(REQUEST_SRCS) \
 		"$(BUILD_DIR)/dispatcher.o" "$(BUILD_DIR)/host_env.o" -framework Foundation -framework Metal -o "$@"
 	$(call WRITE_STAMP,$(BENCH_STAMP))
 
-.PHONY: test-requests bench-requests bench-hot-cache
+.PHONY: test-requests bench-requests
 REQUEST_LAYERS ?= 0 19 39
-test-requests bench-requests bench-hot-cache: $(BUILD_DIR)/bench_moe_requests throughput.metal
+test-requests bench-requests: $(BUILD_DIR)/bench_moe_requests throughput.metal
 	@test -n $(call quote,$(CKPT)) || (echo "CKPT is required" >&2; exit 2)
 	@set -e; set -- $(foreach layer,$(REQUEST_LAYERS),$(call quote,$(layer))); test "$$#" -gt 0; \
 	for layer do \
-		report="$(BUILD_DIR)/$(if $(filter bench-hot-cache,$@),hot-cache,requests)-L$$layer.json"; \
+		report="$(BUILD_DIR)/requests-L$$layer.json"; \
 		"$(BUILD_DIR)/bench_moe_requests" --ckpt $(call quote,$(CKPT_CLEAN)) --f11 $(call quote,$(F11_DIR)) \
 			--f11res $(call quote,$(F11RES_DIR)) --layer "$$layer" --kernels throughput.metal \
-			--mode $(if $(filter test-requests,$@),verify,$(if $(filter bench-hot-cache,$@),hot,benchmark)) --json "$$report"; \
+			--mode $(if $(filter test-requests,$@),verify,benchmark) --json "$$report"; \
 		if [ "$@" = bench-requests ]; then \
 			python3 -B "$(TEST_DIR)/check_moe_requests.py" --kernels throughput.metal --layer "$$layer" "$$report"; \
-		elif [ "$@" = bench-hot-cache ]; then \
-			python3 -B "$(TEST_DIR)/check_hot_cache.py" --kernels throughput.metal --layer "$$layer" "$$report"; \
 		fi; \
 	done
 

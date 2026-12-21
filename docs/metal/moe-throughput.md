@@ -57,28 +57,26 @@ Keep this result separate from the full-suite snapshot. The shader, dispatch cod
 
 ## Hot expert BF16 cache
 
-[MoeHotCache](../../stbl/models/qwen4_moe/metal/moe_hot_cache.h) is an optional per-queue cache for a resident F11 layer. A copy of one expert uses 6 MiB of additional Metal storage, 4 MiB for gate/up and 2 MiB for down. The packed originals stay resident for misses and eviction. The byte budget covers the decoded slab. The request workspace, descriptor metadata, shared weights and original F11 storage are separate. The queue never changes the checkpoint, rank order, output precision or default single-position path.
+**Retired.** The updated grouped path was faster with packed weights in
+all 18 comparisons after setup. The decoder never used this per-queue
+experiment. Revision `799121a` preserves its code, `bench-hot-cache`
+target, verification cases and report checker.
 
-1. Call `queue.enable_hot_cache(budget_bytes, err)` on an empty queue. The capacity is the number of whole experts that fit, capped by the supplied resident set. A budget smaller than one expert fails. Use the queue without enabling the cache for the packed baseline.
-2. Submit requests as usual. A successful flush counts each selected expert once per assignment. Cold experts run directly from F11. A miss does not stall the group to convert weights.
-3. Call `queue.refresh_hot_cache(err)` between groups when there is enough history. The queue selects experts by frequency since the last successful refresh, favoring resident copies on ties, then lower expert IDs. A refresh reuses retained slots and decodes replacements synchronously from the bound F11 buffers. Each promotion requires two submissions. Up to eight workers decode into disjoint ranges and join before any replacement is published. Evicted descriptors revert to F11 before their storage is reused. If a decode fails, retained copies remain valid, replacement slots stay on F11 and the queue retains the observation history for a retry. Check the return value before continuing.
-4. Inspect `queue.hot_cache()` for capacity, last-group hits and cumulative promotions and evictions. Call `queue.disable_hot_cache()` to release the copies and return to F11. Retain the original layer and its immutable weights for the queue's lifetime.
+The original experiment used the same 20,480 independent inputs per width
+and layer. After 1,024 and 10,240 inputs it copied frequent experts to
+BF16, at a cost of 6 MiB per expert on top of the F11 store. Timing includes
+setup, refresh, grouping, transfers, GPU completion and result copies.
+Every promoted word, output, request ID, logit, rank and route weight
+was compared to a separate BF16 control. The warm column excludes setup
+and the first round.
 
-The [paired test](../../metal/bench/bench_moe_requests.cpp) compares the P1 packed queue, three P2 budgets (16, 64 and 128 experts), and an already resident all-BF16 control. Each width starts cold and uses the same 20,480 distinct inputs. Each round processes 1,024 inputs per path. Rotation and reversal give each path each order position four times. Timing includes input gathering, two device submissions per batch, CPU routing, bookkeeping and result copies. The net cost also includes slab allocation and refresh after 1,024 and 10,240 inputs. Warm cost excludes the first round and refresh time. The BF16 control uses 1,536 MiB for the 256 routed experts alone and incurs no timed conversion. During the experiment all five paths coexist, so the benchmark's total allocation exceeds the deployment cost of a single queue.
+### Earlier M5 Pro cache results
 
-All timed outputs, route IDs and weights, logits and request IDs are checked against a separate serial BF16 pass. Each refresh also checks every decoded word against the checkpoint image outside timing. The [report checker](../../tests/metal/compute/check_hot_cache.py) rebuilds the hot sets and hit counts from past reference histograms, checks identical route totals across widths and rejects swap at any of 12 memory boundaries. The experiment uses deterministic dense test vectors, with no queue arrival delays or prompt traces.
-
-```sh
-export CKPT="$HOME/models/Qwen4-35B-A3B"
-make -C stbl/metal/compute test-requests
-make -C stbl/metal/compute bench-hot-cache
-python3 -B tests/metal/compute/check_hot_cache.py --layer 19 \
-  --kernels stbl/metal/compute/throughput.metal stbl/build/metal/compute/hot-cache-L19.json
-```
-
-### M5 Pro cache results
-
-Keep the cache **off by default**. With a backlog of 1,024 requests, the packed queue took 25.236 µs/input. Every cache size lost to it in all six paired runs. At 512, the 128-expert cache delivered the largest average gain (+1.79%) but cost 768 MiB per queue and more than doubled the longest observed batch. The 64-expert cache won all six pairs at 512 for a smaller +0.94%.
+These results precede the new tile widths. With 1,024 requests, every
+cache size lost in all six paired runs. At 512, the largest average
+gain (+1.79%) cost 768 MiB per queue and more than doubled the slowest
+batch time. The smaller gain at 64 experts did not persist after
+the grouped path changed.
 
 The build used `367c868` with local compute changes and throughput shader SHA-256 `894b896ef43899659dac8bba88a7dea7f171c70d69001104575e9d8e81eaef54`. Layers 0, 19 and 39 ran in ascending and descending order. All six accepted runs passed all 12 memory checks. Ten other runs had swap activity and were excluded. Each path processed 122,880 timed inputs per width, repeating the same input stream on the return pass. Percentages compare summed P1 wall time with summed candidate time for equal work. The last column charges setup to the immediately following batch and takes the maximum over all six runs.
 
