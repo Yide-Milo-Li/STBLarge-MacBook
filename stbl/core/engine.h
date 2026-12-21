@@ -362,7 +362,7 @@ struct stbl_model {
     // STBL_PF_COLDCAP=1 (default 0): a guess's count (STBL_PREFETCH / STBL_PREFETCH_VERIFY) counts the uncached experts it reads,
     // instead of its first entries (cached ones too)
     int pf_coldcap = 0;
-    // STBL_PF_DEVTMP=1 (default off; core/pf_devtmp.cu): with STBL_DIRECT_SLOT, the prefill buffers in device memory a prefill,
+    // STBL_PF_DEVTMP=1 (Recipe::pf_devtmp_default, else off; core/pf_devtmp.cu): with STBL_DIRECT_SLOT, the prefill buffers in device memory a prefill,
     // in the room of the cache's last slots (unmapped meanwhile), instead of pf_dev for the whole run
     PfTmp *pft = nullptr;
     // how dslot_alloc made the expert cache's memory, for stbl_close (not dslot, which a load clears when the reads go through the

@@ -208,4 +208,7 @@ class Recipe {
     // which experts are read and kept change, never what is computed); false: the expert pool, its leftovers and the kept rows' experts, as
     // before. Last of the class, as pf_bias_vl.
     virtual bool pf_sched_default(const stbl_model *m) const { return false; }
+    // Whether STBL_PF_DEVTMP (core/pf_devtmp.cu) is on where the environment does not set it: with STBL_DIRECT_SLOT the prefill's buffers in
+    // the room of the cache's last slots, which the cache keeps while it decodes. Last of the class, as pf_bias_vl.
+    virtual bool pf_devtmp_default() const { return false; }
 };

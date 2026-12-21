@@ -55,6 +55,7 @@ class HyRecipe final : public Recipe {
     std::unique_ptr<Drafter> drafter(stbl_model *m, const CkptMeta &g, uint64_t slot) override;  // models/hy_v4_flash/dfly.cu
     void close(stbl_model *m) override { hy_mm_close(m); }                                      // models/hy_v4_flash/images.cu
     double load_reserve_gib(const stbl_model *m, const std::string &dir) const override;        // models/hy_v4_flash/load.cu
+    bool pf_devtmp_default() const override { return true; }
 };
 
 // sigmoid scores in fp32 (the reference's fp32 router), top k of score + bias, w = s / (sum + 1e-20) * routed_scaling_factor on

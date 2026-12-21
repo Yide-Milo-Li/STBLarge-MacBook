@@ -1,4 +1,4 @@
-// STBL_PF_DEVTMP=1 (default off; only with STBL_DIRECT_SLOT on and STBL_MEMGUARD off): the layer-wise prefill's buffers in device
+// STBL_PF_DEVTMP=1 (the recipe's default, else off; only with STBL_DIRECT_SLOT on and STBL_MEMGUARD off): the layer-wise prefill's buffers in device
 // memory allocated for each prefill and freed after it, instead of device memory of their own for the whole run (pf_dev), so
 // that the cache keeps those slots while it decodes. dslot_alloc maps the cache's last `take` slots (the bytes pf_dev would
 // have had; with STBL_PREFILL_MAX=auto those of a pass of the context, at most a quarter of the cache) as bands of their own
@@ -34,9 +34,10 @@ uint64_t pft_band_at(const PfTmp &t, int b) { return t.tail_at + (uint64_t)b * t
 uint64_t pft_band_len(const PfTmp &t, int b) { return std::min<uint64_t>(t.band, t.sz - pft_band_at(t, b)); }
 
 // dslot_alloc: STBL_PF_DEVTMP=1 asked for and possible (no memory guard) -> a new state, else nullptr (a line when asked for).
+// Not set: the recipe's default (Recipe::pf_devtmp_default), which leaves the cache to STBL_MEMGUARD's and STBL_CACHE_BANDS's bands.
 PfTmp *pft_want(stbl_model *m) {
     const char *e = getenv("STBL_PF_DEVTMP");
-    if (!e || !e[0] || !atoi(e)) return nullptr;
+    if (!(e && e[0] ? atoi(e) != 0 : m->recipe->pf_devtmp_default() && !m->mg && !cband_on())) return nullptr;
     if (m->mg) {
         fprintf(stderr, "stbl: STBL_PF_DEVTMP off: STBL_MEMGUARD maps the cache in its own bands\n");
         return nullptr;
