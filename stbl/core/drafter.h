@@ -10,9 +10,11 @@
 // state_undo, as a multi-position forward does, so that stbl_rollback undoes it.
 // Not a compile unit: stbl/model.cu includes it inside the anonymous namespace, before core/recipe.h.
 
-// run.py's --conf auto: verify seconds ~ a + s * positions, draft_s the draft's seconds.
+// run.py's --conf auto: verify_s[w - 1] the seconds of a verify forward of w positions (w = 1 .. kMaxPos: the verify table,
+// stbl_verify_table), draft_s the draft's seconds.
 struct DraftRule {
-    double a, s, draft_s;
+    const double *verify_s;
+    double draft_s;
 };
 
 // A drafter's calibration (design 4.2): data fitted per draft head by a calibration script, not code. The defaults are

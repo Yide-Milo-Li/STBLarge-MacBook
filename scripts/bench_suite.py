@@ -225,7 +225,7 @@ def machine_state():
 
 def run(out_path, name, bench, lib_path, tokens=0):
     sys.path[:0] = [os.path.dirname(os.path.abspath(lib_path)), os.path.join(APP, "stbl")]  # 与库同一提交的 run.py 优先
-    from run import Tok, VerifyCost, before_stop, drafts_to_verify
+    from run import Tok, before_stop, drafts_to_verify, verify_table
     tok = Tok(CKPT)
     eos, eos_ids = tok.eos_token_id, tok.eos_ids  # 补在截断一轮末尾的 EOS；任一个都结束生成
     spec = json.load(open(f"{bench}/inputs/{name}.json"))
@@ -257,8 +257,7 @@ def run(out_path, name, bench, lib_path, tokens=0):
         lib.stbl_head_screen_mode.argtypes = [ctypes.c_void_p]
     if hasattr(lib, "stbl_draft_lazy"):  # STBL_DRAFT_LAZY：引擎内按同一规则逐个决定草稿（stbl_draft_auto）
         lib.stbl_draft_lazy.argtypes = [ctypes.c_void_p]
-        lib.stbl_draft_auto.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_double,
-                                        ctypes.c_double, ctypes.c_double]
+        lib.stbl_draft_auto.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_double]
     layerwise = os.environ.get("STBL_PREFILL_LAYERWISE", "1") not in ("", "0")  # 逐层预填充（stbl_prefill；=0 关）
     if layerwise:
         lib.stbl_prefill.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
@@ -416,6 +415,7 @@ def run(out_path, name, bench, lib_path, tokens=0):
         if lib.stbl_bw_state(ctypes.c_void_p(m), bw) == 0:
             machine.update(zip(["resident_gb", "resident_gbps", "slot_gbps"], [round(x, 2) for x in bw[3:]]))
     vocab = lib.stbl_vocab(m)
+    verify_s = None if nospec else verify_table(lib, m, tok)  # 验证价表（载入阶段，不进计时；首次运行在这里量）
     lazy = hasattr(lib, "stbl_draft_lazy") and lib.stbl_draft_lazy(m)
     screen = hasattr(lib, "stbl_head_screen_mode") and lib.stbl_head_screen_mode(m) == 1  # STBL_HEAD_SCREEN：验证不取全量 logits
     if screen:
@@ -466,27 +466,26 @@ def run(out_path, name, bench, lib_path, tokens=0):
             h_run = h1
         m0, passes, t_draft, t_verify, verified = misses(), 0, 0.0, 0.0, 0
         leaves, leaves_kept = 0, 0
-        n_hist, res_n, res_s, res_ss, t256, n256 = [0] * 8, 0, 0.0, 0.0, None, 0  # 验证长度分布、代价拟合残差、前 256 token
+        n_hist, res_n, res_s, res_ss, t256, n256 = [0] * 8, 0, 0.0, 0.0, None, 0  # 验证长度分布、验证价表的残差、前 256 token
         dh0, dm0 = ctypes.c_uint64(), ctypes.c_uint64()
         lib.stbl_draft_stats(m, ctypes.byref(dh0), ctypes.byref(dm0))
-        cost, draft_avg = VerifyCost(), 0.022
+        draft_avg = 0.022
         plog = []  # SUITE_PASSES=1：每轮（验证草稿数, 接受数, 草稿 ms, 验证 ms, 置信度）存进 json
         t0 = time.time()
         while len(out) < cap and out[-1] not in eos_ids:
             d, conf = (ctypes.c_int * 7)(), (ctypes.c_float * 7)()  # 7: STBL_DRAFT_EXT
-            ca, cs = cost.fit()  # 代价拟合残差：这一轮之前的拟合对这一轮验证秒数的预测（计时外）
             t1 = time.time()
             if nospec:
                 n_d, t2 = 0, t1
             elif lazy:
-                n_d = check(lib.stbl_draft_auto(m, out[-1], d, conf, *cost.fit(), draft_avg))
+                n_d = check(lib.stbl_draft_auto(m, out[-1], d, conf, verify_s, draft_avg))
                 t2 = time.time()
                 draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
             else:
                 nb = check(lib.stbl_draft(m, out[-1], d, conf))  # 草稿器的块长（DSpark 5）
                 t2 = time.time()
                 draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
-                n_d = drafts_to_verify(list(conf)[:nb], cost, draft_avg)
+                n_d = drafts_to_verify(list(conf)[:nb], verify_s, draft_avg)
             ld, lt = ctypes.c_int(0), ctypes.c_int(-1)  # 这一轮挂的叶子：验证 [token, 草稿, 叶子]
             leaf = lazy and not nospec and has_leaf and lib.stbl_draft_leaf(m, ctypes.byref(ld), ctypes.byref(lt)) == 1
             if (n_s := before_stop(d, n_d, eos_ids)) < n_d or leaf and lt.value in eos_ids:  # 同 run.py：结束符起的草稿不喂，这时也不喂叶子
@@ -494,10 +493,10 @@ def run(out_path, name, bench, lib_path, tokens=0):
             buf, g = step_n([out[-1]] + list(d)[:n_d] + ([lt.value] if leaf else []))
             dt = time.time() - t2
             width = n_d + 1 + leaf
-            cost.add(width, dt)
             n_hist[min(n_d, 7)] += 1
-            r = dt - (ca + cs * width)
-            res_n, res_s, res_ss = res_n + 1, res_s + r, res_ss + r * r
+            if verify_s is not None:  # 验证价表的残差：这一轮的验证秒数减表里这个宽度的秒数（计时外）
+                r = dt - verify_s[min(width, 8) - 1]
+                res_n, res_s, res_ss = res_n + 1, res_s + r, res_ss + r * r
             if os.environ.get("SUITE_PASSES"):
                 plog.append([n_d, 0, round((t2 - t1) * 1000, 2), round((time.time() - t2) * 1000, 2), [round(x, 3) for x in conf]])
             t_draft, t_verify, verified = t_draft + t2 - t1, t_verify + time.time() - t2, verified + n_d
@@ -542,8 +541,8 @@ def run(out_path, name, bench, lib_path, tokens=0):
               "misses_per_token": round((misses() - m0) / steps, 2), "draft_misses_per_pass": round((dm.value - dm0.value) / max(passes, 1), 2),
               **counter_fields(dc, steps, passes, delta(c0, c1)),
               "verify_n_hist": n_hist,
-              "cost_fit_resid_ms": {"rounds": res_n, "mean": round(res_s / res_n * 1e3, 3) if res_n else None,
-                                    "rms": round((res_ss / res_n) ** 0.5 * 1e3, 3) if res_n else None},
+              "verify_table_resid_ms": {"rounds": res_n, "mean": round(res_s / res_n * 1e3, 3) if res_n else None,
+                                        "rms": round((res_ss / res_n) ** 0.5 * 1e3, 3) if res_n else None},
               "first256_tok_s": round(n256 / (t256 - t0), 3) if t256 else None,
               "after256_tok_s": round((len(out) - 1 - n256) / (t0 + dec_s - t256), 3) if t256 and len(out) - 1 > n256 else None,
               **({"head_screen": hs_fields(h2, h1)} if has_gs else {}),

@@ -143,7 +143,7 @@
 // fixed by the cache at the draft's start, never by a read landing mid-draft. STBL_DS_NOWAIT_K=K (default 0: never wait): a
 // block with more than K such experts waits for them as before. Drafts only steer the verification; the 7-position block
 // (STBL_DRAFT_EXT) always waits. Counts per block at close.
-// STBL_CONF_LOG=FILE (measuring) writes each stbl_draft_auto round as text: "R round pos block a s dc_b head dc_m score0", per
+// STBL_CONF_LOG=FILE (measuring) writes each stbl_draft_auto round as text: "R round pos block dc_b head dc_m score0", per
 // draft looked at "k idx conf margin p tokens score", "N nv", and at its stbl_rollback "K keep seconds". STBL_CONF_FORCE=i:n,...
 // (measuring) makes round i (from 0 at open) verify n drafts whatever the rule says (n <= the block); i:n/b also drafts
 // round i from a b-position block (5 or 7) whatever the last round kept.
@@ -554,3 +554,6 @@ extern "C" {
 #define STBL_MODEL_PART STBL_PART_API
 #include "build/models.gen.cuh"
 }  // extern "C"
+
+// The verify cost table, measured at a model's first run (stbl_verify_table): last, so that the code before keeps its place
+#include "core/verify_table.cu"

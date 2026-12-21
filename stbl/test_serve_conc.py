@@ -77,12 +77,12 @@ class FakeConcLib(ts.FakeLib):
     def stbl_conc_seq_ctx(self, c, k):
         return 4096
 
-    def stbl_conc_draft(self, c, seq, token, cap, d, conf, a, s, ds):
+    def stbl_conc_draft(self, c, seq, token, cap, d, conf, vs, ds):
         """stbl_draft_auto's drafts for slot seq, at most cap, no leaf (the engine's leaf left as it was)."""
         self.stbl_conc_bind(c, seq)
         leaf, rounds, mx = self.leaf, self.rounds, self.max_drafts
         self.max_drafts = max(0, min(mx, cap))
-        n = self.stbl_draft_auto(None, token, d, conf, a, s, ds) if cap > 0 else 0
+        n = self.stbl_draft_auto(None, token, d, conf, vs, ds) if cap > 0 else 0
         self.max_drafts, self.leaf, self.rounds = mx, leaf, rounds + 1
         if cap <= 0:
             for j in range(8):

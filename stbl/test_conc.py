@@ -431,7 +431,8 @@ def main():
     gc = json.load(open(os.path.join(a.ckpt, "generation_config.json"))).get("eos_token_id")
     e.eos = gc if isinstance(gc, list) else [gc]
     m_load = mem()
-    s = conc.Scheduler(e.lib, e.m, 4, a.slot_ctx, chunk=512)
+    import run  # (the draft rule's verify table, before the slots: its measurement starts the load's sequence over)
+    s = conc.Scheduler(e.lib, e.m, 4, a.slot_ctx, chunk=512, verify_s=run.verify_table(e.lib, e.m, run.Tok(a.ckpt)))
     res = {"load_s": round(e.load_s, 1), "mem_after_load": m_load, "mem_after_slots": mem(), "samples": names, "calib_used": e.calib}
     anc = anchors(a, names) if a.anchor else {}
     res["anchors_found"] = sum(v is not None for v in anc.values())

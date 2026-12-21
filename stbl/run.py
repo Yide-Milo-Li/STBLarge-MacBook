@@ -10,9 +10,8 @@ mtp.* layers, STBL_DSPARK=1): each pass verifies the token and its 5 drafts in o
 forward and keeps the agreeing prefix; the greedy output is the same as without it. --conf T verifies drafts
 while their confidence logit is >= T; --conf auto (dynamic verification) picks each pass's draft count that minimises the expected
 time per token: drafts are accepted with p = sigmoid(1.15 conf - 0.1) (fitted on 96 prompts of 21 kinds,
-measured 2026-11-06, the same across kinds), and the verify time is fitted per run as
-a + s * positions (exponentially forgotten, with a fixed prior: DeepSeek-V4.1-Flash's measured seconds, or the shape the
-model's recipe gives at load from its bytes and the read rate, STBL_VPRIOR_AS), so its expert reads are counted in. The engine applies that
+measured 2026-11-06, the same across kinds), and the verify time of each count is the engine's verify table (verify_table:
+measured at the model's first run on this machine, kept in the state directory), so its expert reads are counted in. The engine applies that
 rule draft by draft (stbl_draft_auto; STBL_DRAFT_LAZY=0: here, after a full draft) and skips the drafts it will not verify.
 """
 
@@ -159,123 +158,59 @@ def apply_reserve(reserve, mode, ctx, default="turbo"):
     return reserve
 
 
-def c_env(name):
-    """A variable as the process environment holds it now, read through the C library: a model's recipe sets its defaults
-    when the engine loads, in the C environment, which os.environ (a copy taken at start) does not see. None: not set."""
-    getenv = ctypes.CDLL(None).getenv
-    getenv.restype, getenv.argtypes = ctypes.c_char_p, [ctypes.c_char_p]
-    return getenv(name.encode())
+VERIFY_TEXT = ("docs/server.md", "docs/server.zh-CN.md", "stbl/run.py")  # the verify table's text (verify_ids), from the repository's top
 
 
-def c_switch(name):
-    v = c_env(name)
-    return bool(v) and v != b"0"
+def verify_ids(tok):
+    """The text the verify table is measured on (stbl_verify_table: a new piece of it at every forward, as decoding feeds): the
+    engine's own docs in English and in Chinese and this file's code, each tokenized, then 64 tokens of one, of the next, in turn.
+    None of it is a speed-suite sample."""
+    root, parts = os.path.dirname(HERE), []
+    for rel in VERIFY_TEXT:
+        try:
+            with open(os.path.join(root, rel), encoding="utf-8") as f:
+                parts.append(tok.encode(f.read(), add_special_tokens=False))
+        except OSError as e:
+            sys.exit(f"stblarge: the verify table is measured on the engine's own docs and code ({', '.join(VERIFY_TEXT)} in {root}), "
+                     f"and {rel} cannot be read ({e}): restore it from the repository (git checkout -- {rel})")
+    return [t for at in range(0, max(map(len, parts)), 64) for p in parts for t in p[at:at + 64]]
 
 
-def prior_given():
-    """STBL_VPRIOR_AS = "a,s" (seconds): the verify cost's prior, set by the user or by the model's recipe at load (Qwen3.8's:
-    its bytes per forward and per further position over the read rate measured at load). None: not set (or not two numbers,
-    s >= 0): VerifyCost's own (DeepSeek-V4.1-Flash's measured 0.10 + 0.025 positions)."""
-    v = c_env("STBL_VPRIOR_AS")
-    try:
-        a, s = (float(x) for x in v.decode().split(","))
-    except (AttributeError, ValueError):
-        return None
-    return (a, s) if math.isfinite(a) and math.isfinite(s) and s >= 0 else None
+def verify_table(lib, m, tok):
+    """The verify table the draft rule prices its draft counts with (stbl_verify_table): ctypes double[8], the seconds of a verify
+    forward of 1 .. 8 positions. Kept in verify.json in the state directory; at the model's first run on this machine with this
+    library, measured on verify_ids' text before the first request (the sequence starts over after it). Exits with the engine's
+    reason when it can be neither read nor measured."""
+    lib.stbl_verify_table.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+    lib.stbl_verify_table.restype = ctypes.c_int
+    sec = (ctypes.c_double * 8)()
+    n = lib.stbl_verify_table(m, None, 0, sec, 8)
+    if n == 0:
+        ids = verify_ids(tok)
+        n = lib.stbl_verify_table(m, (ctypes.c_int * len(ids))(*ids), len(ids), sec, 8)
+    if n != 8:
+        sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
+    return sec
 
 
-class VerifyCost:
-    """Verify seconds ~ a + s * positions: weighted least squares over the run's passes (weights decay by
-    `keep` per pass) plus a fixed prior of `prior` passes at 2 and at 4 positions.
-    shape (default: STBL_VPRIOR_AS set, prior_given; the model's recipe gives it from its bytes): the prior's (a, s) is that, and
-    it is held as the cost's shape only. The level always comes from the passes (their weighted mean n, t), the slope is
-    s = (Sxy + P s0) / (Sxx + P), with Sxx, Sxy the passes' spread about that mean and P = 2 prior (= 4: what the two prior
-    passes at 2 and 4 put into Sxx about their mean). Passes all at one width cannot tell the slope from the level, and then the
-    slope stays the prior's (the level fits them); passes over several widths move it as far as their spread outweighs P.
-    No pass yet: the prior's (a, s).
-    carry (default: STBL_VCOST_CARRY set and not 0): a new instance in the same process starts where the last one with the
-    same prior left off (the passes it learned, e.g. the earlier turns of a conversation) instead of from the prior.
-    scale (default: STBL_VPRIOR_SCALE set and not 0; shape only): the prior's slope in the formula above is s0 r, r = t / (a0 + s0 n)
-    at the passes' mean (n, t): the prior's whole line scaled to the level the passes measure. Passes all at one width then give
-    r (a0, s0), the prior's shape at their level, instead of the prior's slope with the level left to make up the rest; passes
-    over several widths move the slope as before.
-    hold (default: STBL_VPRIOR_HOLD set and not 0; shape only): the passes move the slope only once they span three widths;
-    before that the slope is the prior's (scaled with scale), the level theirs, as when they are all at one width. Two widths
-    always fit a line, the third is the first that can show it wrong: the first passes of a request also read its cold experts,
-    and a wide one among them tilts a two-width line past the prior's (its level below 0, one position priced near nothing).
-    Whatever they are, only the number of drafts verified changes; the tokens are the greedy ones."""
-
-    _last = {}  # carry: the last instance by its prior
-    _said = False  # scale's line, once a process
-    _said_hold = False  # hold's line, once a process
-
-    def __init__(self, a=None, s=None, prior=2.0, keep=0.97, shape=None, carry=None, scale=None, hold=None):
-        given = prior_given() if a is None and s is None else None
-        self.shape = given is not None if shape is None else shape
-        a = (given[0] if given else 0.10) if a is None else a
-        s = (given[1] if given else 0.025) if s is None else s
-        self.keep, self.sums = keep, [0.0] * 5
-        self.prior = [0.0] * 5
-        for n in (2, 4):
-            self._add(self.prior, n, a + s * n, prior)
-        self.a0, self.s0, self.p = a, s, 2 * prior
-        self.scale = self.shape and (c_switch("STBL_VPRIOR_SCALE") if scale is None else scale)
-        if self.scale and not VerifyCost._said:
-            VerifyCost._said = True
-            print(f"stbl: STBL_VPRIOR_SCALE: the verify cost's prior {a * 1e3:.3f} + {s * 1e3:.3f} ms x positions scaled to the level "
-                  "the passes measure until they span several widths", file=sys.stderr, flush=True)
-        self.hold = self.shape and (c_switch("STBL_VPRIOR_HOLD") if hold is None else hold)
-        if self.hold and not VerifyCost._said_hold:
-            VerifyCost._said_hold = True
-            print("stbl: STBL_VPRIOR_HOLD: the verify cost's slope stays the prior's until the passes span three widths",
-                  file=sys.stderr, flush=True)
-        self.widths = set()
-        self.key = (a, s, prior, keep, self.shape) if (c_switch("STBL_VCOST_CARRY") if carry is None else carry) else None
-        last = VerifyCost._last.get(self.key) if self.key else None
-        if last:
-            self.sums = list(last.sums)
-            self.widths = set(last.widths)
-
-    @staticmethod
-    def _add(acc, n, t, w):
-        for i, v in enumerate((w, w * n, w * n * n, w * t, w * n * t)):
-            acc[i] += v
-
-    def add(self, n, t):
-        self.sums = [v * self.keep for v in self.sums]
-        self._add(self.sums, n, t, 1.0)
-        self.widths.add(n)
-        if self.key:
-            VerifyCost._last[self.key] = self
-
-    def fit(self):
-        if self.shape:
-            w, wn, wnn, wt, wnt = self.sums
-            if w <= 0:
-                return self.a0, self.s0
-            nb, tb = wn / w, wt / w
-            s0 = self.s0
-            if self.scale and self.a0 + self.s0 * nb > 0:
-                s0 *= tb / (self.a0 + self.s0 * nb)
-            if self.hold and len(self.widths) < 3:
-                return tb - s0 * nb, s0
-            s = max((wnt - wn * tb + self.p * s0) / (max(wnn - wn * nb, 0.0) + self.p), 0.0)
-            return tb - s * nb, s
-        w, wn, wnn, wt, wnt = (x + y for x, y in zip(self.sums, self.prior))
-        s = max((w * wnt - wn * wt) / (w * wnn - wn * wn), 0.0)
-        return (wt - s * wn) / w, s
+def batch_share(verify_s, R, e):
+    """A batched round's verify seconds for one of its R requests (stbl_conc_draft's verify_s), the requests drafted before it having
+    taken e draft columns: with T(n) = verify_s[n - 1] the batch's verify of n columns, w columns of its own cost it its share of the
+    R columns every request has, T(R) / R, and the table's step from there, T(R + e + w - 1) - T(R + e). R = 1, e = 0: the table."""
+    T = lambda n: verify_s[min(n, 8) - 1]  # noqa: E731
+    return (ctypes.c_double * 8)(*[T(R) / R + T(R + e + w - 1) - T(R + e) for w in range(1, 9)])
 
 
-def drafts_to_verify(conf, cost, draft_s):
-    """The draft count 0..len(conf) (the drafts stbl_draft gave) with the least expected seconds per generated token.
-    Acceptance sigmoid(1.15 conf - 0.1): DSpark's fit, the engine's DraftCalib acc_a / acc_b."""
-    a, s = cost.fit()
+def drafts_to_verify(conf, verify_s, draft_s):
+    """The draft count 0..len(conf) (the drafts stbl_draft gave) with the least expected seconds per generated token, n drafts
+    costing draft_s + verify_s[n] (the verify table's seconds of n + 1 positions). Acceptance sigmoid(1.15 conf - 0.1): DSpark's
+    fit, the engine's DraftCalib acc_a / acc_b."""
     best, acc, tokens = (float("inf"), 0), 1.0, 1.0
     for n in range(len(conf) + 1):
         if n:
             acc *= 1 / (1 + math.exp(-(1.15 * conf[n - 1] - 0.1)))
             tokens += acc
-        per_token = (draft_s + a + s * (n + 1)) / tokens
+        per_token = (draft_s + verify_s[n]) / tokens
         if per_token < best[0]:
             best = (per_token, n)
     return best[1]
@@ -367,8 +302,7 @@ def main():
     lib.stbl_draft.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
     lib.stbl_draft_alt.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.stbl_draft_lazy.argtypes = [ctypes.c_void_p]
-    lib.stbl_draft_auto.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_double,
-                                    ctypes.c_double, ctypes.c_double]
+    lib.stbl_draft_auto.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_double]
     lib.stbl_draft_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
 
     def step_n(toks):  # -> (logits [n][vocab], greedy next tokens)
@@ -391,6 +325,7 @@ def main():
         sys.exit(f"stbl: {err.value.decode()}")
     vocab = lib.stbl_vocab(m)
     print(f"stbl: loaded in {time.time() - t0:.0f}s, prompt {len(ids)} tokens", flush=True)
+    verify_s = verify_table(lib, m, tok) if a.spec and auto else None  # the draft rule's verify seconds (before any timing)
 
     logits = np.empty(vocab, np.float32)
     t0 = time.time()
@@ -436,7 +371,7 @@ def main():
     out_ids, all_logits = [], []
     t0 = time.time()
     passes, t_draft, t_verify, pass_log = 0, 0.0, 0.0, []
-    cost, draft_avg = VerifyCost(), 0.022
+    draft_avg = 0.022
     lazy = auto and lib.stbl_draft_lazy(m)
     while a.spec and len(out_ids) < a.tokens:  # out_ids[-1] / logits: the newest token and what chose it
         if not out_ids:
@@ -446,7 +381,7 @@ def main():
         d, conf = (ctypes.c_int * 7)(), (ctypes.c_float * 7)()  # 7: DSpark's long block (STBL_DRAFT_EXT); the json keeps 7
         t1 = time.time()
         if lazy:
-            n_d = lib.stbl_draft_auto(m, out_ids[-1], d, conf, *cost.fit(), draft_avg)
+            n_d = lib.stbl_draft_auto(m, out_ids[-1], d, conf, verify_s, draft_avg)
             if n_d < 0:
                 sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
             draft_avg = 0.9 * draft_avg + 0.1 * (time.time() - t1)
@@ -455,7 +390,7 @@ def main():
         t2 = time.time()
         if auto and not lazy:
             draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
-            n_d = drafts_to_verify(list(conf)[:nb], cost, draft_avg)
+            n_d = drafts_to_verify(list(conf)[:nb], verify_s, draft_avg)
         elif not auto:
             n_d = 1
             while n_d < nb and conf[n_d] >= a.conf:
@@ -469,8 +404,6 @@ def main():
         if (n_s := before_stop(d, n_d, tok.eos_ids)) < n_d or leaf and lt.value in tok.eos_ids:
             n_d, leaf = n_s, False
         buf, g = step_n([out_ids[-1]] + list(d)[:n_d] + ([lt.value] if leaf else []))
-        if auto:
-            cost.add(n_d + 1 + leaf, time.time() - t2)
         t_draft, t_verify = t_draft + t2 - t1, t_verify + time.time() - t2
         k = 0
         while k < n_d and d[k] == g[k]:
@@ -501,9 +434,7 @@ def main():
         lib.stbl_draft_stats(m, ctypes.byref(dh), ctypes.byref(dm))
         print(f"stbl: draft experts hit {dh.value} miss {dm.value} ({dm.value / max(passes, 1):.2f} misses/pass)", flush=True)
         if auto:
-            ca, cs = cost.fit()
-            print(f"stbl: conf auto: verify ~ {ca * 1000:.0f} + {cs * 1000:.1f} ms x positions at the end; drafts verified "
-                  f"{sum(p[1] for p in pass_log) / max(passes, 1):.2f} per pass", flush=True)
+            print(f"stbl: conf auto: drafts verified {sum(p[1] for p in pass_log) / max(passes, 1):.2f} per pass", flush=True)
     for step in range(0 if a.spec else a.tokens):
         out_ids.append(nxt)
         all_logits.append(logits.copy())

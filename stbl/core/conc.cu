@@ -23,7 +23,6 @@ struct ConcSeq {
     int pos = 0, ctx = 0, batch_pos0 = 0, batch_n = 0, rec_pend = 0, rec_par = 0, ext_nv = 0, draft_vocab = 0;
     bool round_open = false, ext_next = false;
     std::chrono::steady_clock::time_point round_t0;
-    double fit_a = 0, fit_s = 0;
     int *ids = nullptr;
     float *top2 = nullptr;
     std::unique_ptr<double[]> rule;  // spec.cu rule_save's words
@@ -70,7 +69,7 @@ void conc_save(stbl_conc &C, int k) {
     q.undo_mem = m->undo_mem, q.undo_used = m->undo_used;
     q.pos = m->pos, q.ctx = m->ctx, q.batch_pos0 = m->batch_pos0, q.batch_n = m->batch_n, q.rec_pend = m->rec_pend, q.rec_par = m->rec_par;
     q.ext_nv = m->ext_nv, q.draft_vocab = m->draft_vocab, q.round_open = m->round_open, q.ext_next = m->ext_next;
-    q.round_t0 = m->round_t0, q.fit_a = m->fit_a, q.fit_s = m->fit_s, q.ids = m->dh.ids, q.top2 = m->dh.top2, q.seq_bad = m->seq_bad;
+    q.round_t0 = m->round_t0, q.ids = m->dh.ids, q.top2 = m->dh.top2, q.seq_bad = m->seq_bad;
     rule_save(m, q.rule.get());
     C.ops->save(m, q.rs);
 }
@@ -83,7 +82,7 @@ void conc_load(stbl_conc &C, int k, bool list = true) {
     m->undo_mem = q.undo_mem, m->undo_used = q.undo_used;
     m->pos = q.pos, m->ctx = q.ctx, m->batch_pos0 = q.batch_pos0, m->batch_n = q.batch_n, m->rec_pend = q.rec_pend, m->rec_par = q.rec_par;
     m->ext_nv = q.ext_nv, m->draft_vocab = q.draft_vocab, m->round_open = q.round_open, m->ext_next = q.ext_next;
-    m->round_t0 = q.round_t0, m->fit_a = q.fit_a, m->fit_s = q.fit_s, m->dh.ids = q.ids, m->dh.top2 = q.top2, m->seq_bad = q.seq_bad;
+    m->round_t0 = q.round_t0, m->dh.ids = q.ids, m->dh.top2 = q.top2, m->seq_bad = q.seq_bad;
     m->top1_n = -1;
     rule_load(m, q.rule.get());
     C.ops->load(m, q.rs);
