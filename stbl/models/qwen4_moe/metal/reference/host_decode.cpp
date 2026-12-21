@@ -777,6 +777,11 @@ void HostDecoder::set_route_sink(RouteSink sink) {
     if (impl_->mtp) impl_->mtp->route_sink = std::move(sink);
 }
 
+engine::DraftRule::Saved HostDecoder::rule_state() const {
+    if (!impl_->mtp) throw std::runtime_error("the decoder has no draft head");
+    return impl_->mtp->rule.save();
+}
+
 bool HostDecoder::step(int64_t token, StepResult &out, StageSink *sink, std::string &err, StepForcing *forcing) {
     Impl &m = *impl_;
     const ModelShape &s = m.s;

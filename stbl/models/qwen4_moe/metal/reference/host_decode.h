@@ -138,6 +138,9 @@ public:
     // One callback per acquisition in order, including each draft step.
     using RouteSink = std::function<void(uint32_t group, uint32_t layer, const std::vector<uint32_t> &experts)>;
     void set_route_sink(RouteSink sink);
+    // The rule's prices, rate and fit as a save stores them, for checks against a rule fed the
+    // same times. Throws without a draft head.
+    stbl::metal::engine::DraftRule::Saved rule_state() const;
 
     // A canonical image for comparisons with the same weights. Saving commits
     // pending GDN inputs. The reference keeps different rings from the device.

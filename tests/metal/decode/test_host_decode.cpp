@@ -807,6 +807,267 @@ static void test_forwards(Model &m, const std::vector<int64_t> &ids, const Recor
     }
 }
 
+// One gated-residual site from its norm, for rows no recorder saw.
+static Words site_x(const Model &m, const std::string &prefix, const Words &n) {
+    const ModelShape &s = m.s;
+    const size_t all = s.streams * s.hidden;
+    const Words down = gemv(m.weights.at(prefix + "input_mix_weight_down.weight"), s.lowrank, all, n);
+    Words act(s.lowrank), x(s.hidden), inj(s.streams);
+    lowrank_act(down.data(), act.size(), act.data());
+    const Words gate = gemv(m.weights.at(prefix + "input_mix_weight_up.weight"), all, s.lowrank, act);
+    const Words inject = gemv(m.weights.at(prefix + "block_inject_weight.weight"), s.streams, all, n);
+    hc_mix(s, n.data(), gate.data(), inject.data(), x.data(), inj.data());
+    return x;
+}
+
+// The draft layer's input as mtp.cu defines it: fc_hidden on every normed stream plus
+// fc_embedding on the normed embedding of the token that follows. The hidden norm takes one
+// variance over all streams, or with per_stream one for each stream and its slice of the weight.
+static Words draft_feedback(const Model &m, const Words &embedding, const Words &h, int64_t token, bool per_stream) {
+    const ModelShape &s = m.s;
+    const size_t d = s.hidden, all = d * s.streams;
+    const auto &w = m.weights;
+    ModelShape one = s;
+    one.streams = 1;
+    Words e(d), n(all), x;
+    hc_norm(one, embedding.data() + token * d, w.at("mtp.pre_fc_norm_embedding.weight").data(), NormOrder::kColumns, e.data(), nullptr);
+    const Words &hidden_norm = w.at("mtp.pre_fc_norm_hidden.weight");
+    if (per_stream) {
+        for (size_t at = 0; at < all; at += d) hc_norm(one, h.data() + at, hidden_norm.data() + at, NormOrder::kColumns, n.data() + at, nullptr);
+    } else {
+        one.hidden = all;
+        hc_norm(one, h.data(), hidden_norm.data(), NormOrder::kColumns, n.data(), nullptr);
+    }
+    const Words embed = gemv(w.at("mtp.fc_embedding.weight"), d, d, e);
+    for (size_t at = 0; at < all; at += d) {
+        const Words stream = gemv(w.at("mtp.fc_hidden.weight"), d, d, Words(n.begin() + at, n.begin() + at + d));
+        for (size_t i = 0; i < d; ++i) x.push_back(f32_to_bf16_rne(bf16_to_f32(embed[i]) + bf16_to_f32(stream[i])));
+    }
+    return x;
+}
+
+// One position's K and V of the draft layer and, with `index`, its index key and the pooled
+// key of a group it completes. check_qsa's cache writes without a recorder to compare with.
+static void draft_cache_row(const Model &m, Sequence &seq, int64_t pos, const Words &x, bool index, Words *q_out = nullptr,
+                            Words *gate_out = nullptr) {
+    const ModelShape &s = m.s;
+    const std::string a = m.layer(0) + "self_attn.";
+    const size_t d = s.hidden, id = s.index_dim, qrow = size_t(s.heads) * s.head_dim, kvrow = size_t(s.kv_heads) * s.head_dim;
+    const Words qraw = gemv(m.weights.at(a + "q_proj.weight"), 2 * qrow, d, x), kraw = gemv(m.weights.at(a + "k_proj.weight"), kvrow, d, x);
+    const Words vraw = gemv(m.weights.at(a + "v_proj.weight"), kvrow, d, x);
+    Words q(qrow), gate(qrow), k(kvrow);
+    qk_post(s, qraw.data(), kraw.data(), m.weights.at(a + "q_norm.weight").data(), m.weights.at(a + "k_norm.weight").data(), pos, q.data(), gate.data(), k.data());
+    seq.keys[0].insert(seq.keys[0].end(), k.begin(), k.end());
+    seq.values[0].insert(seq.values[0].end(), vraw.begin(), vraw.end());
+    if (q_out) *q_out = q;
+    if (gate_out) *gate_out = gate;
+    if (!index) return;
+    const Words iqk = gemv(m.weights.at(a + "indexer.index_qk_proj.weight"), (s.index_heads + 1) * id, d, x);
+    Words iq(s.index_heads * id), raw(id);
+    idx_post(s, iqk.data(), m.weights.at(a + "indexer.q_layernorm.weight").data(), pos, iq.data(), raw.data());
+    auto &raws = seq.raw_keys[0];
+    raws.insert(raws.end(), raw.begin(), raw.end());
+    if ((pos + 1) % s.index_ratio) return;
+    Words pooled(id);
+    idx_pool(s, raws.data() + (pos + 1 - s.index_ratio) * id, m.weights.at(a + "indexer.k_layernorm.weight").data(), (pos + 1) / s.index_ratio - 1, pooled.data());
+    seq.pooled[0].insert(seq.pooled[0].end(), pooled.begin(), pooled.end());
+}
+
+// Every stage of a draft round from the draft layer's own tensors: the rows a flush wrote for
+// the committed positions, the anchor with its selection, the later steps on that selection,
+// the routed and shared experts, the draft mixer and the shared head. `fed` holds the tokens
+// of positions 0 to the anchor, `main` their recorded streams, `first` the token drafted after.
+static void draft_steps(Model &m, const Recorder &main, const Recorder &rec, const std::vector<int64_t> &fed, int64_t first,
+                        const std::vector<DraftPrediction> &guesses, bool per_stream) {
+    const ModelShape &s = m.s;
+    const size_t d = s.hidden, all = d * s.streams, qrow = size_t(s.heads) * s.head_dim;
+    const int anchor = int(fed.size()) - 1, last = int(s.qsa.size()) - 1;
+    const Words &embedding = m.weights.at(m.root + "embed_tokens.weight");
+    // The layer checks name tensors through Model::layer. Point them at the draft layer.
+    struct Names {
+        Model &m;
+        std::string saved;
+        explicit Names(Model &model) : m(model), saved(model.root) { m.root = "mtp."; }
+        ~Names() { m.root = saved; }
+    } names(m);
+    const std::string base = m.layer(0), attn = base + "attn_hyper_connection.", mlp = base + "mlp_hyper_connection.";
+    const std::string mixer = "mtp.hyper_connection_mixer.";
+    Sequence seq;
+    Words n(all), res(all);
+    float rms[4];
+    for (int p = 0; p < anchor; ++p) {
+        const Words x0 = draft_feedback(m, embedding, main.w(p, last, "stream"), fed[p + 1], per_stream);
+        hc_norm(s, x0.data(), m.weights.at(attn + "hc_norm.weight").data(), NormOrder::kColumns, n.data(), rms);
+        draft_cache_row(m, seq, p, site_x(m, attn, n), true);
+    }
+    Words h = main.w(anchor, last, "stream");
+    std::vector<int32_t> selected;
+    for (size_t k = 0; k < guesses.size(); ++k) {
+        const int pos = anchor + int(k);
+        const Words x0 = draft_feedback(m, embedding, h, k ? guesses[k - 1].token : first, per_stream);
+        expect(rec.w(pos, 0, "mtp_feedback"), x0, pos, 0, "mtp_feedback");
+        hc_norm(s, x0.data(), m.weights.at(attn + "hc_norm.weight").data(), NormOrder::kColumns, n.data(), rms);
+        expect(rec.w(pos, 0, "attn_norm"), n, pos, 0, "attn_norm");
+        check_site(m, rec, pos, 0, "attn", attn, true, rms);
+        const Words x = rec.w(pos, 0, "attn_x");
+        Words att;
+        if (!k) {
+            att = check_qsa(m, rec, seq, pos, 0, x);
+            selected = rec.i(pos, 0, "qsa_tokens");
+        } else {
+            // A later step writes no index key. It attends to the anchor's choice and every
+            // draft position up to its own, never to a new ranking of speculative keys.
+            CHECK(!rec.has(pos, 0, "qsa_iqk") && !rec.has(pos, 0, "qsa_scores") && !rec.has(pos, 0, "qsa_pooled"));
+            selected.push_back(pos);
+            CHECK(rec.i(pos, 0, "qsa_tokens") == selected);
+            Words q, gate, o(qrow);
+            draft_cache_row(m, seq, pos, x, false, &q, &gate);
+            expect(rec.w(pos, 0, "qsa_q"), q, pos, 0, "qsa_q");
+            AttentionTrace trace;
+            qsa_attention(s, q.data(), gate.data(), seq.keys[0].data(), seq.values[0].data(), selected.data(), selected.size(), pos, o.data(), &trace);
+            expect(rec.w(pos, 0, "qsa_o"), o, pos, 0, "qsa_o");
+            att = gemv(m.weights.at(base + "self_attn.o_proj.weight"), d, qrow, o);
+        }
+        hc_combine(s, x0.data(), att.data(), rec.w(pos, 0, "attn_inj").data(), res.data());
+        expect(rec.w(pos, 0, "attn_stream"), res, pos, 0, "attn_stream");
+        hc_norm(s, res.data(), m.weights.at(mlp + "hc_norm.weight").data(), NormOrder::kPacks, n.data(), rms);
+        expect(rec.w(pos, 0, "mlp_norm"), n, pos, 0, "mlp_norm");
+        check_site(m, rec, pos, 0, "mlp", mlp, true, rms);
+        const Words sub = check_moe(m, rec, pos, 0, rec.w(pos, 0, "mlp_x"));
+        h.assign(all, 0);
+        hc_combine(s, res.data(), sub.data(), rec.w(pos, 0, "mlp_inj").data(), h.data());
+        expect(rec.w(pos, 0, "stream"), h, pos, 0, "stream");
+        hc_norm(s, h.data(), m.weights.at(mixer + "hc_norm.weight").data(), NormOrder::kPacks, n.data(), rms);
+        expect(rec.w(pos, 1, "final_norm"), n, pos, 1, "final_norm");
+        check_site(m, rec, pos, 1, "final", mixer, false, rms);
+        auto logits = rec.w(pos, 1, "logits");
+        CHECK(logits.size() >= 2 && logits.size() <= s.vocab);
+        expect(logits, gemv(m.weights.at("lm_head.weight"), logits.size(), d, rec.w(pos, 1, "final_x")), pos, 1, "logits");
+        const auto &p = guesses[k];
+        CHECK(p.token == greedy_token(logits.data(), logits.size()));
+        const float best = bf16_to_f32(logits[p.token]);
+        logits[p.token] = 0xff7f;
+        CHECK(p.alternate == greedy_token(logits.data(), logits.size()) && p.margin == best - bf16_to_f32(logits[p.alternate]));
+    }
+}
+
+// The fixture makes a tensor when the decoder first asks for it, so a step that reads another
+// layer's tensor in its place leaves the right name missing here.
+static void check_draft_steps(Model &m, const Recorder &main, const Recorder &rec, const std::vector<int64_t> &fed, int64_t first,
+                              const std::vector<DraftPrediction> &guesses, bool per_stream) {
+    try {
+        draft_steps(m, main, rec, fed, first, guesses, per_stream);
+    } catch (const std::out_of_range &) {
+        fprintf(stderr, "FAIL the decoder never loaded a tensor of the draft layer\n");
+        ++failures;
+    }
+}
+
+// The rule of core/spec.cu written out for a serial drafter without a confidence output, so
+// that DraftRule is held to the formula and not to itself. Times are given, not measured.
+struct SpecRule {
+    int mode;          // STBL_CONF_DYN_VER
+    bool margin;       // STBL_CONF_MARGIN
+    double w1, w2;     // the acceptance curve, fixed while the calibration is off
+    double b, hm, m;   // dc_b, dc_hm, dc_m: the round's fixed part, the first step, a later step
+    double tok = 3.2, sec = 0.22;
+
+    // A round at the verify price a + s positions: `flush` seconds before the first step,
+    // steps[k] seconds for draft k and margins[k] its logit gap. Returns the drafts to verify.
+    int round(double a, double s, double draft_s, double flush, const std::vector<double> &steps, const std::vector<float> &margins) {
+        b = 0.9 * b + 0.1 * flush;
+        const double H = std::max(hm - m, 0.0), rate = tok / sec;
+        const auto score = [&](int nv, double tokens) {
+            const double draft = mode ? b + (nv ? H + nv * m : 0.0) : draft_s;
+            const double seconds = draft + a + s * (nv + 1);
+            return mode == 2 ? rate * seconds - tokens : seconds / tokens;
+        };
+        const auto right = [&](double gap) { return 1 / (1 + std::exp(-(margin ? w1 + w2 * gap : -0.1))); };
+        const auto step = [&](int k) { (k ? m : hm) = 0.9 * (k ? m : hm) + 0.1 * steps[k]; };
+        double acc = 1, tokens = 1, best = score(0, tokens);
+        int nv = 0;
+        for (int k = 0; k < int(steps.size()); ++k) {
+            // Not worth it even at an optimistic gap of 4: the head is never read.
+            if (margin && k == 0 && !(score(1, 1 + right(4.0)) < best)) break;
+            if (margin) step(k);
+            acc *= right(margin ? margins[k] : 0.0);
+            tokens += acc;
+            const double v = score(k + 1, tokens);
+            if (!(v < best)) break;
+            best = v, nv = k + 1;
+            if (!margin) step(k);
+        }
+        return nv;
+    }
+    void verdict(int keep, double elapsed) { tok = 0.97 * tok + keep, sec = 0.97 * sec + elapsed; }
+};
+
+// DraftRule driven as HostDecoder::draft drives it.
+static int rule_round(stbl::metal::engine::DraftRule &rule, bool margin, stbl::metal::engine::VerifyPrice price, double flush,
+                      const std::vector<double> &steps, const std::vector<float> &margins) {
+    auto r = rule.start(price, flush);
+    if (!rule.try_first(r)) return 0;
+    int n = 0;
+    for (size_t k = 0; k < steps.size(); ++k) {
+        if (margin) {
+            if (!rule.worth(r, margins[k], steps[k])) break;
+        } else {
+            if (!rule.worth(r, 0, 0)) break;
+            rule.observe(k, steps[k]);
+        }
+        ++n;
+    }
+    return n;
+}
+
+// Every mode against the written-out rule over prices and step times on both sides of each
+// decision, several rounds each so the moving averages and the rate carry over.
+static void test_rule_costs() {
+    using namespace stbl::metal::engine;
+    const std::vector<std::vector<float>> gaps = {{6, 5, 4, 3, 2, 1, 0.5f}, {0.25f, 3, 3, 3, 3, 3, 3}, {8, 8, 8, 0, 0, 0, 0}, {2, 2, 2, 2, 2, 2, 2}};
+    std::map<int, int> seen;
+    int cases = 0;
+    for (int mode = 0; mode < 3; ++mode)
+    for (bool margin : {true, false})
+    for (double a : {0.02, 0.3})
+    for (double s : {0.0005, 0.02})
+    for (double prior : {0.0005, 0.03})
+    for (double first : {0.001, 0.06})
+    for (double later : {0.0002, 0.008})
+    for (double flush : {0.0, 0.05}) {
+        RuleConfig config;
+        config.dynamic = mode;
+        config.margin = margin;
+        config.calibrate = false;
+        config.step_seconds = prior;
+        DraftRule rule(config);
+        SpecRule spec{mode, margin, config.intercept, config.slope, 0, prior, prior};
+        for (size_t i = 0; i < 6; ++i) {
+            const auto &gap = gaps[(i + cases) % gaps.size()];
+            // Step times drift from round to round so no average sits at its fixed point.
+            std::vector<double> steps(7, later * (1 + 0.5 * i));
+            steps[0] = first * (1 + 0.25 * i);
+            const double draft_s = 0.01 * (i % 3);
+            const int want = spec.round(a, s, draft_s, flush * (i + 1), steps, gap);
+            const int got = rule_round(rule, margin, {a, s, draft_s}, flush * (i + 1), steps, gap);
+            CHECK(got == want);
+            ++seen[want];
+            const int keep = std::min(want + 1, 1 + int((i * 3 + cases) % 8));
+            const double elapsed = flush + first + want * later + a + s * (want + 1);
+            spec.verdict(keep, elapsed);
+            rule.finish(std::vector<float>(gap.begin(), gap.begin() + want), keep, elapsed);
+            const auto words = rule.save();
+            CHECK(words[0] == spec.b && words[1] == spec.hm && words[2] == spec.m && words[3] == spec.tok && words[4] == spec.sec);
+            // With the calibration off a verdict leaves the curve where the load put it.
+            CHECK(words[5 + 3 * DraftCal::kBins] == config.intercept && words[5 + 3 * DraftCal::kBins + 1] == config.slope && words.back() == 0);
+        }
+        ++cases;
+    }
+    // The sweep is no check unless it reaches both ends and the counts between.
+    CHECK(seen.size() == 8);
+    for (int n = 0; n <= 7; ++n) CHECK(seen[n] >= 8);
+}
+
 static void test_rule() {
     using namespace stbl::metal::engine;
     RuleConfig config;
@@ -857,7 +1118,6 @@ static void test_draft(Model &m) {
     CHECK(tie.token == 1 && tie.alternate == 2 && tie.margin == 0);
     CHECK(draft_top_two({0x3f80, 0x7f80}).token == -1 && draft_top_two({1}).token == -1);
     const auto &s = m.s;
-    const size_t d = s.hidden, all = d * s.streams;
     MtpConfig cfg;
     cfg.now = [] { return 0.0; };
     std::string err;
@@ -893,36 +1153,10 @@ static void test_draft(Model &m) {
     Recorder rec;
     CHECK(spec.draft(next, 7, guesses, err, nullptr, &rec));
     CHECK(guesses.size() == 7 && calls[1] == 7 && !calls[0] && spec.save_state(42) == prefix);
-    const auto &w = m.weights;
-    ModelShape flat = s;
-    flat.streams = 1;
-    auto h = main.w(anchor, s.qsa.size() - 1, "stream");
-    auto selected = rec.i(anchor, 0, "qsa_tokens");
-    CHECK(selected.size() == s.index_budget && rec.has(anchor, 0, "qsa_scores") && rec.has(anchor, 0, "qsa_pooled"));
-    for (size_t k = 0; k < guesses.size(); ++k) {
-        const int pos = anchor + k, token = k ? guesses[k - 1].token : next;
-        if (k) selected.push_back(pos);
-        CHECK(rec.i(pos, 0, "qsa_tokens") == selected && rec.has(pos, 0, "qsa_iqk") == !k);
-        Words e(d), n(all), x;
-        flat.hidden = d;
-        hc_norm(flat, w.at(m.root + "embed_tokens.weight").data() + token * d, w.at("mtp.pre_fc_norm_embedding.weight").data(),
-                NormOrder::kColumns, e.data(), nullptr);
-        flat.hidden = all;
-        hc_norm(flat, h.data(), w.at("mtp.pre_fc_norm_hidden.weight").data(), NormOrder::kColumns, n.data(), nullptr);
-        const auto embed = gemv(w.at("mtp.fc_embedding.weight"), d, d, e);
-        for (size_t start = 0; start < all; start += d) {
-            const auto stream = gemv(w.at("mtp.fc_hidden.weight"), d, d, Words(n.begin() + start, n.begin() + start + d));
-            for (size_t i = 0; i < d; ++i) x.push_back(f32_to_bf16_rne(bf16_to_f32(embed[i]) + bf16_to_f32(stream[i])));
-        }
-        CHECK(rec.w(pos, 0, "mtp_feedback") == x);
-        h = rec.w(pos, 0, "stream");
-        auto logits = rec.w(pos, 1, "logits");
-        const auto &p = guesses[k];
-        CHECK(p.token == greedy_token(logits.data(), logits.size()));
-        const float best = bf16_to_f32(logits[p.token]);
-        logits[p.token] = 0xff7f;
-        CHECK(p.alternate == greedy_token(logits.data(), logits.size()) && p.margin == best - bf16_to_f32(logits[p.alternate]));
-    }
+    CHECK(rec.i(anchor, 0, "qsa_tokens").size() == s.index_budget && rec.has(anchor, 0, "qsa_scores") && rec.has(anchor, 0, "qsa_pooled"));
+    std::vector<int64_t> fed(anchor + 1);
+    for (int i = 0; i <= anchor; ++i) fed[i] = i;
+    check_draft_steps(m, main, rec, fed, next, guesses, false);
     // Build the correct path independently. Inject the first mismatch at each
     // depth, including no mismatch, and compare every surviving logit and byte.
     std::vector<int64_t> path{next};
@@ -966,7 +1200,17 @@ static void test_draft(Model &m) {
         CHECK(spec.step(path[keep], result, nullptr, err) && result.logits == truth[keep].logits);
     }
     CHECK(calls[0] == 18 * s.qsa.size());
-    const stbl::metal::engine::VerifyPrice cheap{1, 0, 0}, costly{0, 1, 0};
+    using stbl::metal::engine::DraftRule;
+    using stbl::metal::engine::VerifyPrice;
+    // A fixed block is no rule round. Verifying exactly what it proposed teaches the rule nothing.
+    spec.load_state(42, prefix);
+    CHECK(spec.rule_state() == DraftRule(cfg.rule).save());
+    CHECK(spec.draft(next, 7, guesses, err));
+    std::vector<int64_t> block{next};
+    for (auto g : guesses) block.push_back(g.token);
+    CHECK(spec.forward(block.data(), block.size(), rows, nullptr, err) && spec.rollback(1, err));
+    CHECK(spec.rule_state() == DraftRule(cfg.rule).save());
+    const VerifyPrice cheap{1, 0, 0}, costly{0, 1, 0};
     spec.load_state(42, prefix);
     CHECK(spec.draft(next, 7, guesses, err, &costly) && guesses.empty());
     CHECK(spec.draft(next, 7, guesses, err, &cheap) && guesses.size() == 7);
@@ -994,26 +1238,116 @@ static void test_draft(Model &m) {
     CHECK(spec.draft(path[kept], 7, resumed, err, &cheap) && resumed.size() == guesses.size());
     for (size_t i = 0; i < std::min(resumed.size(), guesses.size()); ++i)
         CHECK(guesses[i].token == resumed[i].token && guesses[i].margin == resumed[i].margin);
+    // The decoder times the flush, every step and the whole round on its clock. A scripted
+    // clock makes each interval distinct, and a rule fed those intervals must end in the same
+    // state. At the first price every draft pays, at the second none does.
+    for (bool margin : {true, false}) {
+        std::vector<double> ticks;
+        MtpConfig timed = cfg;
+        timed.rule.margin = margin;
+        timed.now = [&ticks] {
+            ticks.push_back((ticks.empty() ? 0.0 : ticks.back()) + 0.001 * (1 + ticks.size() % 5));
+            return ticks.back();
+        };
+        HostDecoder clocked;
+        CHECK(clocked.open(s, m.weights, 1, err, {}, &timed));
+        clocked.load_state(42, prefix);
+        // The session carries the prices and the fit of the decoder that saved it.
+        DraftRule want(timed.rule);
+        want.load(clocked.rule_state());
+        int64_t token = next;
+        for (const auto &[price, count] : {std::pair<VerifyPrice, size_t>{{1000, 0, 0}, 7}, {{0, 1, 0}, 0}}) {
+            ticks.clear();
+            CHECK(clocked.draft(token, 7, guesses, err, &price) && guesses.size() == count);
+            std::vector<int64_t> verify{token};
+            std::vector<float> gaps;
+            for (auto g : guesses) verify.push_back(g.token), gaps.push_back(g.margin);
+            CHECK(clocked.forward(verify.data(), verify.size(), rows, nullptr, err));
+            size_t keep = 1;
+            while (keep < verify.size() && rows[keep - 1].next == verify[keep]) ++keep;
+            CHECK(clocked.rollback(keep, err));
+            // Two readings bracket the flush and two each step. The rollback closes the round.
+            CHECK(ticks.size() == 3 + 2 * count);
+            std::vector<double> seconds;
+            for (size_t k = 0; k < gaps.size() && 3 + 2 * k < ticks.size(); ++k) seconds.push_back(ticks[3 + 2 * k] - ticks[2 + 2 * k]);
+            CHECK(rule_round(want, margin, price, ticks[1] - ticks[0], seconds, gaps) == int(count));
+            want.finish(gaps, keep, ticks.back() - ticks[0]);
+            CHECK(clocked.rule_state() == want.save());
+            token = rows[keep - 1].next;
+        }
+    }
+    // A new sequence starts from the load's priors. The comparison is with a decoder that never
+    // drafted: two that learned the same thing agree whether or not the restart resets the rule.
+    CHECK(spec.rule_state() != DraftRule(cfg.rule).save());
     spec.restart();
-    clean.restart();
-    CHECK(spec.save_state(42) == clean.save_state(42));
+    HostDecoder fresh;
+    CHECK(fresh.open(s, m.weights, 1, err, {}, &cfg));
+    CHECK(spec.rule_state() == fresh.rule_state() && spec.save_state(42) == fresh.save_state(42));
+    // A size query before the first flush counts the cache rows and the carry a save will add.
+    CHECK(fresh.step(7, result, nullptr, err));
+    size_t size = fresh.state_size();
+    CHECK(size == fresh.save_state(42).size());
+    CHECK(spec.step(7, result, nullptr, err) && spec.step(8, result, nullptr, err));
+    size = spec.state_size();
+    CHECK(size == spec.save_state(42).size());
     cfg.norm_per_stream = true;
     CHECK(clean.open(s, m.weights, 1, err, {}, &cfg));
     try { clean.load_state(42, learned); CHECK(false); } catch (const std::runtime_error &) {}
     CHECK(clean.position() == 0);
-    CHECK(clean.step(5, result, nullptr, err));
-    CHECK(clean.draft(result.next, 1, guesses, err, nullptr, &rec));
-    CHECK(rec.has(0, 0, "mtp_norm_h"));
+    // The per-stream norm through the same whole-step check, with flush rows across a pooled group.
+    Recorder streams, steps;
+    fed = {5, 9, 14, 2, 31, 8};
+    for (int64_t token : fed) CHECK(clean.step(token, result, &streams, err));
+    CHECK(clean.draft(result.next, 3, guesses, err, nullptr, &steps) && guesses.size() == 3);
+    check_draft_steps(m, streams, steps, fed, result.next, guesses, true);
+    const Words &table = m.weights.at(m.root + "embed_tokens.weight");
+    const Words last = streams.w(5, int(s.qsa.size()) - 1, "stream");
+    CHECK(draft_feedback(m, table, last, 5, true) != draft_feedback(m, table, last, 5, false));
+}
+
+// A round scores its drafts on a prefix of the shared head that covers every ordinary token
+// the sequence holds. The other fixture's vocabulary never limits a round, so this one has
+// 2,304 rows with the special tokens from 2,200 on, which makes a block 1,024 rows.
+static void test_draft_rows() {
+    Model m;
+    m.s.vocab = 2304;
+    m.s.eos = 2200;
+    MtpConfig cfg;
+    cfg.now = [] { return 0.0; };
+    std::string err;
+    HostDecoder limited, whole;
+    CHECK(limited.open(m.s, m.weights, 1, err, {}, &cfg));
+    cfg.limit_rows = false;
+    CHECK(whole.open(m.s, m.weights, 1, err, {}, &cfg));
+    StepResult result;
+    std::vector<DraftPrediction> part, all;
+    // A special token never widens the prefix. An ordinary one in the next block does, and one
+    // in the block that reaches the special tokens brings in every row.
+    const std::pair<int64_t, size_t> fed[] = {{5, 1024}, {2250, 1024}, {900, 1024}, {1024, 2048}, {2100, 2304}};
+    int64_t pos = 0;
+    for (const auto &[token, rows] : fed) {
+        CHECK(limited.step(token, result, nullptr, err));
+        const auto logits = result.logits;
+        CHECK(whole.step(token, result, nullptr, err) && result.logits == logits && logits.size() == m.s.vocab);
+        Recorder prefix, full;
+        CHECK(limited.draft(result.next, 2, part, err, nullptr, &prefix) && whole.draft(result.next, 2, all, err, nullptr, &full));
+        const Words scored = prefix.w(pos, 1, "logits"), every = full.w(pos, 1, "logits");
+        CHECK(scored.size() == rows && every.size() == m.s.vocab && std::equal(scored.begin(), scored.end(), every.begin()));
+        CHECK(part.size() == 2 && part[0].token == greedy_token(scored.data(), scored.size()) && size_t(part[1].token) < rows);
+        ++pos;
+    }
 }
 
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--draft")) {
         Model m;
         test_rule();
+        test_rule_costs();
         test_draft(m);
+        test_draft_rows();
         if (failures) return 1;
         if (argc > 2) write_checkpoint(m, argv[2]);
-        puts("PASS draft feedback, anchor, seven predictions, every rollback depth, rule and reload");
+        puts("PASS every draft stage, limited rows, every rollback depth, the rule in each mode, timing and reload");
         return 0;
     }
     test_gemv();

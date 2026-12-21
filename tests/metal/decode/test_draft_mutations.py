@@ -17,6 +17,26 @@ CASES = (
     ("decision", RULE, "if (!(next < r.best))", "if (next < r.best)"),
     ("labels", RULE, "cal_.add(v, i + 1 < keep);", "cal_.add(v, i < keep);"),
     ("reload", REF, "m.mtp->rule = a.rule;", "m.mtp->rule.reset();"),
+    # The draft layer past its feedback, and the two options no small fixture reaches by itself.
+    ("stream norm", REF, "hc_norm(options.norm_per_stream ? s : flat, h.data(), norm_h", "hc_norm(flat, h.data(), norm_h"),
+    ("mixer", REF, 'a.mixer = residual("mtp.hyper_connection_mixer.", false);', "a.mixer = m.mixer;"),
+    ("rows", REF, "a.options.limit_rows ? draft_rows(m.s, m.history) : m.s.vocab;", "m.s.vocab;"),
+    # The rule's prices in the modes that measure them.
+    ("average", RULE, "avg = 0.9 * avg + 0.1 * seconds;", "avg = seconds;"),
+    ("first step", RULE, "update(k ? later_ : first_, seconds);", "update(k ? first_ : later_, seconds);"),
+    ("overhead", RULE, "(n ? r.overhead + n * later_ : 0)", "(n ? n * later_ : 0)"),
+    ("gate", RULE, "1 + probability(4.0)", "1 + probability(0.0)"),
+    ("rate mode", RULE, "config_.dynamic == 2 ? rate_tokens_ / rate_seconds_ * total - tokens : total / tokens", "total / tokens"),
+    ("rate", RULE, "rate_tokens_ = 0.97 * rate_tokens_ + keep;", "rate_tokens_ = 0.97 * rate_tokens_ + keep + 1;"),
+    ("calibration", RULE, "if (config_.calibrate && config_.margin &&", "if (config_.margin &&"),
+    # What the decoder hands the rule and when it lets go of it.
+    ("flush time", REF, "a.rule.start(*price, a.options.now() - a.round_start);", "a.rule.start(*price, 0);"),
+    ("round time", REF, "a.rule.finish(a.margins, keep, a.options.now() - a.round_start);", "a.rule.finish(a.margins, keep, 0);"),
+    ("blind time", REF, "if (!a.options.rule.margin) a.rule.observe(k, elapsed);", "if (!a.options.rule.margin) a.rule.observe(k, 0);"),
+    ("blind stop", REF, "!a.options.rule.margin && !a.rule.worth(round, 0, 0)) break;", "!a.options.rule.margin) a.rule.worth(round, 0, 0);"),
+    ("fixed block", REF, "if (price) a.round_pos = m.pos;", "a.round_pos = m.pos;"),
+    ("restart", REF, "        a.round_pos = -1;\n        a.rule.reset();", "        a.round_pos = -1;"),
+    ("size", REF, "(a.carry.empty() ? s.streams * s.hidden : 0)", "0"),
 )
 
 
@@ -42,6 +62,6 @@ def check(case):
 
 
 if __name__ == "__main__":
-    with ThreadPoolExecutor(2) as pool:
+    with ThreadPoolExecutor(4) as pool:
         for result in pool.map(check, CASES):
             print(result, flush=True)
