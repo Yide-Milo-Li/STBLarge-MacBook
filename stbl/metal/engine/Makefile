@@ -160,8 +160,10 @@ faults-run:
 	$(FAULT_RUN) --routes "$(FAULT_DIR)/routes" --digest "$(FAULT_DIR)/clean"
 	set -e; for f in read_error:0:$(FAULT_LAYER) short_read:0:$(FAULT_LAYER) flip:0:$(FAULT_LAYER) \
 	    "stall:0:$(FAULT_LAYER):1500 --slot-wait 300" row_error:1:1 row_short:1:0 "row_stall:1:1:1500 --row-wait 300" \
-	    wait:1:$(FAULT_LAYER) wait:1:0; do \
+	    wait:1:$(FAULT_LAYER) wait:1:0 nonfinite:0:0; do \
 	    $(FAULT_RUN) --fault-routes "$(FAULT_DIR)/routes" --fault $$f; done
+	set -e; for f in read_error:0:0 short_read:0:0 flip:0:0 "stall:0:0:1500 --slot-wait 300" wait:0:1; do \
+	    $(FAULT_RUN) --oracle "$(FAULT_DIR)/routes" --fault-routes "$(FAULT_DIR)/routes" --fault $$f; done
 	set -e; for f in stall:0:$(FAULT_LAYER):400 row_stall:1:0:400 early_release:1:$(FAULT_LAYER); do \
 	    $(FAULT_RUN) --fault-routes "$(FAULT_DIR)/routes" --fault $$f --digest "$(FAULT_DIR)/faulted"; \
 	    cmp "$(FAULT_DIR)/clean" "$(FAULT_DIR)/faulted"; done
@@ -222,7 +224,9 @@ test-mtp-store: $(BUILD)/test_api
 	test -n "$(CKPT)"
 	STBL_METAL_ROOT="$(abspath $(STBL))" "$<" "$(CKPT)" "$(CKPT)/ids.txt" --mtp-store
 
-test-state: test-api
+test-state: $(BUILD)/test_api
+	test -n "$(CKPT)" && test -n "$(IDS)"
+	STBL_METAL_ROOT="$(abspath $(STBL))" "$<" "$(CKPT)" "$(IDS)" --state-boundary
 
 test-server-entry: | $(BUILD)
 	python3 -B $(TEST)/test_server_entry.py

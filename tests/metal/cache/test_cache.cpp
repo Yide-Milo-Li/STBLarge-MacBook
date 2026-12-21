@@ -505,13 +505,26 @@ void test_load_and_hit() {
 void test_forward_leases() {
     Rig r(3, 256);
     std::string error;
-    CHECK(!r.make(config(135, 64, 2, 8), error));
-    r.must_make(config(136, 64, 2, 8));
+    auto cfg = config(135, 64, 2);
+    cfg.mtp_pins = 8;
+    CHECK_REFUSED(r.make(cfg, error), error, "MTP pins");
+    cfg.mtp_layers = 1;
+    CHECK_REFUSED(r.make(cfg, error), error, "8 MTP pins");
+    cfg.capacity = 136;
+    cfg.prefetch_round = 1;
+    CHECK_REFUSED(r.make(cfg, error), error, "prefetch round");
+    cfg.prefetch_round = 0;
+    r.must_make(cfg);
     std::vector<uint32_t> all;
     for (uint32_t e = 0; e < 64; ++e) all.push_back(e);
     RouteLease a, b, c;
     CHECK(r.lease(0, all, a, error) && r.lease(1, all, b, error));
-    CHECK(r.lease(2, {0, 1, 2, 3, 4, 5, 6, 7}, c, error));
+    ExpertKey mtp[8];
+    for (uint32_t i = 0; i < 8; ++i) mtp[i] = {1, 0, i};
+    CHECK(r.cache->acquire(mtp, 8, c, error) && r.cache->wait(c, -1, error) == WaitResult::kReady);
+    CHECK(r.cache->stats().draft_misses == 8 && !r.cache->stats().draft_hits);
+    for (const auto *lease : {&a, &b, &c})
+        for (const auto &s : lease->slots()) CHECK(r.holds(s));
     CHECK(r.cache->free_slots() == 0 && r.cache->stats().peak_pinned_slots == 136);
     RouteLease extra;
     CHECK(!r.lease(2, {8}, extra, error) && extra.empty());

@@ -403,16 +403,21 @@ bool ExpertCache::create(const CacheConfig &config, uint8_t *buffer, uint64_t bu
         error = "a key space of " + std::to_string(layers) + " layers of " + std::to_string(config.experts) + " experts is too large";
         return false;
     }
-    const uint64_t pinned = static_cast<uint64_t>(config.top_k) * config.pinned_routes;
+    if (config.mtp_pins > config.top_k || (config.mtp_pins && !config.mtp_layers)) {
+        error = "MTP pins require a draft layer and cannot exceed top_k";
+        return false;
+    }
+    const uint64_t pinned = static_cast<uint64_t>(config.top_k) * config.pinned_routes + config.mtp_pins;
     const uint64_t keys = layers * config.experts;
     if (config.capacity < pinned) {
         error = "capacity " + std::to_string(config.capacity) + " is below top_k " + std::to_string(config.top_k) + " x " +
-                std::to_string(config.pinned_routes) + " route sets pinned at once";
+                std::to_string(config.pinned_routes) + " route sets pinned at once plus " + std::to_string(config.mtp_pins) + " MTP pins";
         return false;
     }
     if (config.capacity - pinned < config.prefetch_round) {
         error = "capacity " + std::to_string(config.capacity) + " is below top_k " + std::to_string(config.top_k) + " x " +
-                std::to_string(config.pinned_routes) + " route sets pinned at once plus a prefetch round of " +
+                std::to_string(config.pinned_routes) + " route sets pinned at once plus " + std::to_string(config.mtp_pins) +
+                " MTP pins plus a prefetch round of " +
                 std::to_string(config.prefetch_round);
         return false;
     }

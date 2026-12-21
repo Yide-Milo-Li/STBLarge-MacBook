@@ -111,6 +111,7 @@ struct CacheConfig {
     uint32_t readers = 8;         // reader threads, the read queue depth
     bool verify_crc = true;
     uint32_t mtp_layers = 0;      // zero keeps main-only caches and manifests unchanged
+    uint32_t mtp_pins = 0;        // draft experts held alongside the main unions, independent of hints
 };
 
 struct CacheStats {
@@ -179,7 +180,7 @@ enum class WaitResult {
 class ExpertCache {
 public:
     // `buffer` is capacity x slot_bytes bytes that outlive the cache; slot s is at s x slot_bytes.
-    // Refuses a shape with a zero, a capacity below top_k x pinned_routes + prefetch_round, a
+    // Refuses a shape with a zero, a capacity below top_k x pinned_routes + mtp_pins + prefetch_round, a
     // buffer too small, and no reader thread. The catalog, the source and the binder must outlive
     // the cache.
     static bool create(const CacheConfig &config, uint8_t *buffer, uint64_t buffer_bytes, const SlotCatalog &catalog,

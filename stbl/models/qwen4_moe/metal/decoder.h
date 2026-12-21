@@ -245,6 +245,7 @@ public:
     const TokenRowSources &row_sources() const { return sources_; }
 
 private:
+    friend struct DecoderFaultTest;
     struct SiteWeights {
         stbl::metal::compute::DeviceSpan norm;
         GatedResidualWeights mix;

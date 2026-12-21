@@ -257,6 +257,7 @@ bool ExpertStream::open(const Dispatcher &dispatcher,
     cc.slot_bytes = s->catalog_.slot_bytes();
     cc.layers = s->catalog_.layers();
     cc.mtp_layers = s->catalog_.mtp_layers();
+    cc.mtp_pins = config.include_mtp ? config.shape.top_k : 0;
     cc.experts = s->catalog_.experts();
     cc.top_k = static_cast<uint32_t>(std::min<uint64_t>(cc.experts, uint64_t{config.shape.top_k} * config.forward_width));
     cc.pinned_routes = config.pinned_routes;

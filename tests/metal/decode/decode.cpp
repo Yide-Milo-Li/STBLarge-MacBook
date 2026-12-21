@@ -72,6 +72,7 @@
 //                                   reads them is committed: refused, and the run goes on
 //                      wait         the completion of LAYER's batch is not reported: the slots it
 //                                   read are quarantined and the decoder ends
+//                      nonfinite    replace a completed head logit with a BF16 NaN
 //   --slot-wait MS, --row-wait MS   the decoder's deadlines (defaults 60000 and 30000)
 //   --mock           a CPU stand-in of the dispatcher: no qualified pair
 //   --any-shape      a small model for the stand-in: the shape of DIR's config.json
@@ -105,6 +106,22 @@ namespace ref = stbl::models::qwen4_moe::metal::reference;
 namespace weights = stbl::metal::weights;
 namespace fx = stbl::metal::compute::fixtures;
 using namespace decode_checks;
+
+namespace stbl::models::qwen4_moe::metal {
+struct DecoderFaultTest {
+    static void refuse_wrong_lease(Qwen4Decoder &decoder, uint32_t layer) {
+        CommandBatch unused;
+        ComputeError err;
+        if (decoder.encode_routed(layer, unused, err) || err.field != "lease" ||
+            err.message.find("no lease of layer") == std::string::npos)
+            throw std::runtime_error("encoding without the layer's lease was not refused");
+    }
+
+    static void corrupt_head(Qwen4Decoder &decoder) {
+        static_cast<uint16_t *>(decoder.logits_.contents())[decoder.shape().vocab - 1] = 0x7fc0;
+    }
+};
+}  // namespace stbl::models::qwen4_moe::metal
 
 namespace {
 
@@ -934,7 +951,9 @@ int run(const Args &args) {
     double fault_wait_ms = 0.0;
     if (!args.fault.empty()) {
         check(args.fault_pos < tokens && args.fault_layer <= layers && !args.stale_count, "--fault names a position or a layer the run does not have");
-        check(!args.slot_fault() || args.oracle.empty(), "a slot fault takes a run without prefetch");
+        // At layer zero a demand read can fail with next-layer hints still held.
+        // Later reads might have finished speculatively before demand joined.
+        check(!args.slot_fault() || args.oracle.empty() || args.fault_layer == 0, "with prefetch inject a demand fault at layer zero");
     }
     if (args.slot_fault()) {
         check(args.fault_layer < layers, "--fault names a layer the run does not have");
@@ -943,14 +962,23 @@ int run(const Args &args) {
         check(fault_routes.size() >= (args.fault_pos + 1) * layers * s.top_k, "--fault-routes holds fewer routes than the fault's position needs");
     }
     if (args.fault == "early_release") {
+        DecoderFaultTest::refuse_wrong_lease(*decoder, 0);
         decoder->set_commit_hook([&](uint64_t position, uint32_t layer, uint32_t attempt, const std::vector<ReadyExpertSlot> &) {
             if (position != args.fault_pos || layer != args.fault_layer || attempt != 0) return;
+            if (layers > 1) DecoderFaultTest::refuse_wrong_lease(*decoder, (layer + 1) % layers);
             std::string refusal;
             early_refusals += !decoder->release_routes(refusal) && refusal.find("has not completed") != std::string::npos;
         });
     }
     if (args.fault == "wait") {
         decoder->set_wait_fault([&](uint64_t position, uint32_t layer) { return position != args.fault_pos || layer != args.fault_layer; });
+    }
+    if (args.fault == "nonfinite") {
+        check(args.fault_layer == 0, "nonfinite takes layer 0 for the output head");
+        decoder->set_wait_fault([&](uint64_t position, uint32_t layer) {
+            if (position == args.fault_pos && layer == layers) DecoderFaultTest::corrupt_head(*decoder);
+            return true;
+        });
     }
     // Arms the read fault for the token about to be fed at args.fault_pos.
     const auto arm_fault = [&](const std::vector<int64_t> &history, int64_t token) {
@@ -1010,8 +1038,11 @@ int run(const Args &args) {
     // ended, and the cache holds nothing for it.
     const auto fault_outcome = [&](const std::string &failure, int64_t token) {
         check(!args.fault_survives(), "the token failed under a fault the run should survive: " + failure);
-        const char *stage = args.slot_fault() ? "stage load" : args.row_fault() ? "stage rows" : "stage wait";
+        const char *stage = args.slot_fault() ? "stage load" : args.row_fault() ? "stage rows" :
+                            args.fault == "nonfinite" ? "stage head" : "stage wait";
         check(failure.find(stage) != std::string::npos, "the fault failed another way: " + failure);
+        if (args.fault == "nonfinite") check(failure.find("logit " + std::to_string(s.vocab - 1) + " is not finite") !=
+                                            std::string::npos, "wrong head fault: " + failure);
         if (args.slot_fault()) check(slot_faults.fired() == 1, "the slot fault acted on " + std::to_string(slot_faults.fired()) + " loads");
         if (args.row_fault()) check(row_faults.fired() == 1, "the row fault acted on " + std::to_string(row_faults.fired()) + " reads");
         const bool timed_out = args.fault == "stall" || args.fault == "row_stall";
@@ -1040,6 +1071,7 @@ int run(const Args &args) {
         // A read that outlived its deadline lands now.
         stbl::metal::cache::ExpertCache &c = stream->cache();
         c.drain();
+        if (!args.oracle.empty() && args.slot_fault()) check(c.stats().prefetch_reads > 0, "no outstanding hints exercised");
         uint32_t busy = 0;
         for (uint32_t slot = 0; slot < args.capacity; ++slot) {
             const stbl::metal::cache::SlotInfo info = c.slot(slot);
@@ -1396,7 +1428,8 @@ int main(int argc, char **argv) try {
             const int fields = sscanf(v.c_str() + colon + 1, "%llu:%u:%llu", &pos, &layer, &fault_arg);
             check(fields >= 2, "--fault takes KIND:POS:LAYER[:ARG]");
             args.fault_pos = pos, args.fault_layer = layer, args.fault_arg = fault_arg, args.fault_has_arg = fields == 3;
-            check(args.slot_fault() || args.row_fault() || args.fault == "early_release" || args.fault == "wait", "unknown fault " + args.fault);
+            check(args.slot_fault() || args.row_fault() || args.fault == "early_release" || args.fault == "wait" ||
+                  args.fault == "nonfinite", "unknown fault " + args.fault);
         } else if (arg == "--stale-binding") {
             const std::string v = value();
             unsigned long long pos = 0;

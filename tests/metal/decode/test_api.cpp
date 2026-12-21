@@ -173,7 +173,7 @@ static void test_mtp_store(const std::string &path) {
     check(stage_mtp_weights(*d, *store, s, mtp, err) && mtp.resident.size() == 29, "MTP staging");
     ExpertStreamConfig cfg;
     cfg.include_mtp = true;
-    cfg.capacity = s.top_k * 2;
+    cfg.capacity = s.top_k * 3;
     cfg.shape = {int32_t(s.hidden), int32_t(s.inter), s.experts, s.top_k};
     std::unique_ptr<ExpertStream> stream;
     if (!ExpertStream::open(*d, *store, cfg, stream, why)) throw std::runtime_error(why);
@@ -200,10 +200,11 @@ static void test_mtp_store(const std::string &path) {
 int main(int argc, char **argv) try {
     check(argc >= 3, "expected a checkpoint directory and a file of token IDs");
     const std::string ckpt = argv[1];
-    bool with_host = false, any_shape = false;
+    bool with_host = false, any_shape = false, boundary = false;
     for (int i = 3; i < argc; ++i) {
         if (!strcmp(argv[i], "--host")) with_host = true;
         else if (!strcmp(argv[i], "--any-shape")) any_shape = true;
+        else if (!strcmp(argv[i], "--state-boundary")) boundary = true;
         else if (!strcmp(argv[i], "--mtp-store")) {
             test_mtp_store(ckpt);
             return 0;
@@ -231,6 +232,21 @@ int main(int argc, char **argv) try {
     }
     test_state(ckpt, ids, 3);
     test_state(ckpt, ids, 13);
+    if (boundary) {
+        CkptMeta meta;
+        ModelShape shape;
+        stbl::metal::compute::ComputeError error;
+        std::string why;
+        check(meta.open(ckpt, why) && config_shape(meta, shape, error), "cannot read the indexer budget");
+        // One group beyond the budget is where the indexer first drops rows.
+        const uint64_t first = uint64_t{shape.index_budget} + shape.index_ratio;
+        check(first > 1 && first < 1u << 30, "invalid indexer boundary");
+        std::vector<int> input(first + 1);
+        for (size_t i = 0; i < input.size(); ++i) input[i] = ids[i % ids.size()];
+        test_state(ckpt, input, first - 1);
+        test_state(ckpt, input, first);
+        std::cout << "PASS state before and after index selection at " << first << " visible rows\n";
+    }
 
     // What cannot open says why and leaves nothing behind.
     char err[512] = "";

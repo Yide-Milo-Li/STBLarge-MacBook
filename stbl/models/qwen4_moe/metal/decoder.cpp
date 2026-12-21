@@ -502,6 +502,8 @@ bool Qwen4Decoder::encode_head(CommandBatch &batch, ComputeError &err) const {
 }
 
 bool Qwen4Decoder::fail(uint32_t layer, const char *stage, const std::string &why, std::string &error, bool uncertain) {
+    // A failed step has no next acquire to retire its speculative holds.
+    if (guess_) stream_.cache().drop_prefetch();
     if (!lease_.empty()) {
         // Only a batch that did not report its completion may still read the slots.
         if (uncertain) stream_.cache().quarantine(lease_);
