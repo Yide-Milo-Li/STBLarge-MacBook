@@ -229,6 +229,13 @@ d.memlock(32)
 check("48 buffers (an x64 copy's 32 more) need more than 64 MiB", d.rows[0]["status"] == "warn" and "48 read buffers" in d.rows[0]["now"],
       d.rows[0])
 
+for v, row in (("12.3.0", False), ("12.9", False), ("13.0.0", True), (None, False)):
+    h = Fake("pil" + str(v))
+    h.a["pkgs"]["pillow"] = v
+    c, r, _ = rows(h)
+    got = r.get("image libraries")
+    check(f"Pillow {v}: {'a note, and the version to go back to' if row else 'no image row'}", c == 0 and bool(got) == row
+          and (not row or got["status"] == "note" and "pillow 13.0.0 (checked below 13)" in got["now"] and "'pillow>=12.3.0,<13'" in got["fix"]), got)
 for v, want in (("0", "FAIL"), ("abc", "FAIL"), ("2", "ok"), ("1", "ok"), ("", "ok")):
     c, r, _ = rows(Fake("pg" + (v or "unset"), page=65536, env={"STBL_UPLOAD_STAGE": v} if v else {}))
     check(f"64 KiB pages, STBL_UPLOAD_STAGE={v!r}: {want}", r["page size"]["status"] == want, r["page size"])

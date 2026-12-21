@@ -387,9 +387,10 @@ class Doctor:
         try:
             import tomllib
             with open(os.path.join(root, "pyproject.toml"), "rb") as f:
-                dev = tomllib.load(f)["project"]["optional-dependencies"]["dev"]
+                groups = tomllib.load(f)["project"]["optional-dependencies"]
         except (ImportError, OSError, ValueError, KeyError):
-            dev = []
+            groups = {}
+        dev = groups.get("dev", [])
         bad, old, have = [], [], []
         for r in reqs:
             name, _, low = r.partition(">=")
@@ -409,6 +410,14 @@ class Doctor:
             self.add("note", "python packages", "older than tested: " + ", ".join(old), f"{pip} -r {os.path.join(root, 'requirements.txt')}")
         else:
             self.add("ok", "python packages", f"Python {'.'.join(map(str, v))}; " + ", ".join(have))
+        new = {}  # the image libraries (the *-images groups) past the version the images were checked with
+        for r in sorted({r for g, rs in groups.items() if g.endswith("-images") for r in rs}):
+            name, top = re.split(r"[<>=!~ ]", r)[0], re.search(r"<([0-9.]+)", r)
+            got = self.h.package(name)
+            if got and top and _ver(got) >= _ver(top[1]):
+                new[r] = f"{name} {got} (checked below {top[1]})"
+        if new:
+            self.add("note", "image libraries", "newer than checked: " + ", ".join(new.values()), f"{pip} " + " ".join(f"'{r}'" for r in new), "pyproject.toml")
         miss = [r for r in dev if self.h.package(re.split(r"[<>=!~ ]", r)[0]) is None]
         if miss:
             self.add("note", "optional packages", "not installed: " + ", ".join(re.split(r"[<>=!~ ]", r)[0] for r in miss)
