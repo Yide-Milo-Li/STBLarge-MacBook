@@ -6,28 +6,11 @@
 // STBL_PF_PARTS r / s (with x): the routed experts through kernels_pftcx2.cu (1 r, 2 s); 0: kernels_pftcx.cu.
 int ds_tcx2() { return pff_part(kPfpExperts) ? (pff_part(kPfpXr) ? 1 : 0) | (pff_part(kPfpXs) ? 2 : 0) : 0; }
 // STBL_PF_PARTS X (with x): the routed experts through kernels_pfkxr.cu (over r / s: their codes are not encoded with it, a group it refuses
-// takes the tree GEMM, as r / s's). STBL_PF_X_ORDER: 1 (not set) an item's column tiles outer; 0 its row tiles outer; 2 as 0 with the CTAs'
-// entries rotated a step each round. STBL_PF_X_SHARED=0: the shared expert encodes its input itself (not set: with D it reads these codes).
+// takes the tree GEMM, as r / s's): an item's column tiles outer (ds_kxr_flags), and with D the shared expert reads these input codes
+// (ds_kxr_shared).
 bool ds_kxr() { return pff_part(kPfpExperts) && pff_part(kPfpKxr); }
-int ds_kxr_flags() {
-    static const int f = [] {
-        const char *e = getenv("STBL_PF_X_ORDER");
-        if (!e || !e[0] || !strcmp(e, "1")) return 2;
-        if (!strcmp(e, "0")) return 0;
-        if (!strcmp(e, "2")) return 16;
-        throw std::runtime_error(std::string("STBL_PF_X_ORDER=") + e + ": 1 (column tiles outer), 0 (row tiles outer) or 2 (0, the CTAs' entries rotated)");
-    }();
-    return f;
-}
-bool ds_kxr_shared() {
-    static const int v = [] {
-        const char *e = getenv("STBL_PF_X_SHARED");
-        if (!e || !e[0]) return 1;
-        if (strcmp(e, "0") && strcmp(e, "1")) throw std::runtime_error(std::string("STBL_PF_X_SHARED=") + e + ": 1 (the routed experts' codes) or 0");
-        return atoi(e);
-    }();
-    return ds_kxr() && v;
-}
+int ds_kxr_flags() { return 2; }
+bool ds_kxr_shared() { return ds_kxr(); }
 bool DsRecipe::pf_group_async(const stbl_model *) const { return ds_kxr(); }
 
 // The dense part's buffers of a pass of at most p.ncap positions, in sub-chunks of p.sub.
