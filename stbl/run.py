@@ -29,6 +29,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import model_registry  # noqa: E402
+import backends  # noqa: E402
 
 CKPT = model_registry.default_dir()
 # Memory left to other programs (--reserve GIB, default 0): the expert cache takes all the memory it can, less the engine's
@@ -63,21 +64,10 @@ def use_model(path):
     return CKPT
 
 
-def check_lib(lib):
+def check_lib(lib, backend=None):
     """Before a model is fetched, converted or loaded: the engine library is there and loads; else why, and what to do
-    (SystemExit)."""
-    try:
-        ctypes.CDLL(lib)
-    except OSError as e:
-        tree = os.path.dirname(os.path.abspath(lib))
-        if os.path.isfile(lib):
-            sys.exit(f"stblarge: the engine library {lib} does not load ({e}): build it again on this machine, with make -C {tree} "
-                     "(it needs the CUDA runtime it was built against)")
-        cuda = os.environ.get("CUDA_HOME", "/usr/local/cuda")
-        nvcc = any(os.access(os.path.join(d, "nvcc"), os.X_OK) for d in [*os.environ.get("PATH", "").split(os.pathsep), os.path.join(cuda, "bin")])
-        sys.exit(f"stblarge: the engine library {lib} is not built: build it with make -C {tree} (nothing was downloaded or loaded)"
-                 + ("" if nvcc else f"; it needs the CUDA toolkit's nvcc, and nvcc is neither on PATH nor in {cuda}/bin: install the "
-                    "CUDA toolkit, or give its directory as make -C " + tree + " CUDA_HOME=DIR"))
+    (SystemExit), in its backend's words (stbl/backends.py)."""
+    backends.check(lib, backend)
 
 
 def raise_memlock():
@@ -352,7 +342,7 @@ def main():
         messages = ([{"role": "system", "content": a.system}] if a.system else []) + [{"role": "user", "content": a.prompt}]
         ids = fmt.encode_ids(messages, "chat", tok)
 
-    lib = ctypes.CDLL(os.path.join(HERE, "libstbl.so"))
+    lib = ctypes.CDLL(backends.choose(model=CKPT))  # (STBL_BACKEND names one)
     lib.stbl_open.restype = ctypes.c_void_p
     lib.stbl_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
     lib.stbl_step.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]

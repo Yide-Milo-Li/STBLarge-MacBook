@@ -39,6 +39,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import backends  # noqa: E402
 CHILDREN = []  # converters running (stopped by their PIDs when a serve that is still preparing exits)
 
 
@@ -677,7 +678,7 @@ def chat(argv):
     ap.add_argument("--prefill-chunk-s", type=float, default=3.0, metavar="S",
                     help="a long prompt goes in pieces of about S seconds, so Ctrl+C stops it within about S seconds; the output is "
                     "the same as one call, and each piece adds a fixed part of a prefill pass (0: one call)")
-    ap.add_argument("--lib", default=os.path.join(HERE, "libstbl.so"))
+    backends.add_args(ap)
     ap.add_argument("--state-dir", default=os.path.expanduser("~/.cache/stblarge"))
     a = ap.parse_intermixed_args(argv)  # (the prompt's words may follow options: some 3.12 releases' parse_args refuse that)
     think = chat_cli.think_mode(level) if level is not None else "thinking" if a.thinking else "chat"
@@ -685,7 +686,8 @@ def chat(argv):
         ap.error(f"--think={level}: on, off or an effort the model's chat format takes (e.g. low)")
     prompt = chat_cli.prompt_of(a)  # before the load: an empty pipe is said at once
     import run
-    run.check_lib(a.lib)  # before a download or a conversion
+    a.lib = backends.choose(a.lib, a.backend, a.model)
+    run.check_lib(a.lib, a.backend)  # before a download or a conversion
     path, repo = resolve(a.model, a.revision)
     import serve as srv
     srv.CKPT = run.use_model(path)
