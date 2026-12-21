@@ -49,9 +49,9 @@ state belongs to its engine build, its checkpoint's weights and config, and the 
 with; the snapshots another build of the same model and switches saved, which this build cannot load, are removed at start
 with a line (--keep-old-prefixes: kept), and so is a snapshot of this build that does not match its checksum.
 
---reserve GIB (run.py): memory left to other programs beyond the engine's own headroom; by default 15 GiB left free in all
-(--mode agent: 11 GiB less 4 KiB per position of ctx, 10.75 at ctx 65536); --reserve 0 gives the expert cache all it can
-(--mode turbo). --headroom replaces the engine's own headroom (--reserve adds to it); --cache-max-gib bounds the cache.
+--reserve GIB (run.py): memory left to other programs beyond the engine's own headroom; by default what leaves 15 GiB free in
+all (11 GiB less 4 KiB per position of ctx: 10.75 at ctx 65536); --reserve 0 gives the expert cache all it can.
+--headroom replaces the engine's own headroom (--reserve adds to it); --cache-max-gib bounds the cache.
 On exit (SIGTERM / SIGINT) the server writes the expert cache manifest (the cached experts, most used first) to --state-dir;
 on start it reads them back into free cache slots between requests.
 
@@ -3690,11 +3690,9 @@ def main(prepare=None):
     """prepare (stblarge serve's): called in the loading thread, after the port opens, before the engine loads; it returns the
     checkpoint directory (found, fetched and converted meanwhile: every endpoint answers 503 until the engine is loaded)."""
     global CKPT, MODEL, NAMES
-    ap = argparse.ArgumentParser()
-    mem = ap.add_mutually_exclusive_group()
-    mem.add_argument("--reserve", type=reserve_arg, metavar="GIB", help="GiB of memory left to other programs beyond the engine's "
-                     "own headroom (default: --mode agent's, 15 GiB free in all)")
-    mem.add_argument("--mode", choices=["turbo", "agent"], help="older form of --reserve: turbo = 0, agent = 11 less 4 KiB per position of ctx")
+    ap = argparse.ArgumentParser(allow_abbrev=False)
+    ap.add_argument("--reserve", type=reserve_arg, metavar="GIB", help="GiB of memory left to other programs beyond the engine's "
+                    "own headroom (default: 15 GiB left free in all, 10.75 at --ctx 65536)")
     ap.add_argument("--host", default="127.0.0.1", help="address to listen on (0.0.0.0: all interfaces)")
     ap.add_argument("--port", type=int, default=8008)
     ap.add_argument("--ctx", type=int, default=65536)
@@ -3814,7 +3812,7 @@ def main(prepare=None):
         os.environ["STBL_CACHE_HEADROOM_GIB"] = str(a.headroom)
     if a.cache_max_gib is not None:
         os.environ["STBL_CACHE_MAX_GIB"] = str(a.cache_max_gib)
-    reserve = apply_reserve(a.reserve, a.mode, a.ctx, "agent")
+    reserve = apply_reserve(a.reserve, a.ctx, free=15)
     os.environ.setdefault("STBL_CACHE_RESERVE_GIB", str(a.session_budget_gib))  # the saved sessions live in host memory
     Handler.api_key, Handler.heartbeat_s = a.api_key, a.heartbeat_s
     Handler.loopback = a.host == "localhost" or is_loopback(a.host)

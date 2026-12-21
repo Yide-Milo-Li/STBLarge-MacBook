@@ -693,10 +693,8 @@ def chat(argv):
     ap.add_argument("--revision")
     ap.add_argument("-p", "--prompt", help="one prompt, as given (stdin is not read)")
     ap.add_argument("-n", "--max-tokens", type=int, default=4096, help="tokens per answer at most")
-    mem = ap.add_mutually_exclusive_group()
-    mem.add_argument("--reserve", type=run.reserve_arg, metavar="GIB",
-                     help="GiB of memory left to other programs beyond the engine's own headroom (default 0: the largest expert cache)")
-    mem.add_argument("--mode", choices=["turbo", "agent"], help="older form of --reserve: turbo = 0, agent = 11 less 4 KiB per position of ctx")
+    ap.add_argument("--reserve", type=run.reserve_arg, metavar="GIB",
+                    help="GiB of memory left to other programs beyond the engine's own headroom (default 0: the largest expert cache)")
     ap.add_argument("--ctx", type=int, default=32768)
     ap.add_argument("--system", default="", help="system prompt")
     ap.add_argument("--thinking", "--think", action="store_true", help="thinking mode (--think=LEVEL: an effort the model takes, e.g. "
@@ -754,7 +752,7 @@ def chat(argv):
             say(chat_cli.pip_hint(e))
             sys.exit(1)
     srv.MODEL = repo or os.path.basename(srv.CKPT.rstrip("/"))  # a repo's snapshot directory is named by its revision
-    run.apply_reserve(a.reserve, a.mode, a.ctx)
+    run.apply_reserve(a.reserve, a.ctx)
     has_images = bool(a.image or (prompt is not None and isinstance(a.content, list)))
     if prompt is None:  # the chat keeps its session between turns (2 GiB of host memory set aside); one prompt (-p) has no next turn
         os.environ.setdefault("STBL_CACHE_RESERVE_GIB", "2.5" if has_images else "2")

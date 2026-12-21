@@ -36,10 +36,9 @@ import backends  # noqa: E402
 
 CKPT = model_registry.default_dir()
 # Memory left to other programs (--reserve GIB, default 0): the expert cache takes all the memory it can, less the engine's
-# own headroom (STBL_CACHE_HEADROOM_GIB, by default 4 GiB plus 4 KiB per position of ctx: kTurboBaseGiB, kHostPerPos in
-# core/engine_types.h) and less --reserve GiB more. Same output either way. --mode is the older form: turbo = --reserve 0;
-# agent (15 GiB left free in all, serve.py's default) = --reserve 11 GiB less 4 KiB per position of ctx (agent_reserve).
-TURBO_BASE_GIB, HOST_PER_POS = 4.0, 4096  # = kTurboBaseGiB, kHostPerPos
+# own headroom (STBL_CACHE_HEADROOM_GIB, by default 4 GiB plus 4 KiB per position of ctx: the defaults in
+# core/engine_types.h) and less --reserve GiB more. Same output either way. serve.py's default leaves 15 GiB free in all.
+BASE_HEADROOM_GIB, HOST_PER_POS = 4.0, 4096  # core/engine_types.h
 MAX_POS = 8  # = kMaxPos (core/engine_types.h): the positions of the widest forward, a round's token, drafts and leaf
 
 
@@ -230,12 +229,7 @@ class Tok:
 
 def own_headroom(ctx):
     """The engine's default headroom at ctx, in GiB, as core/engine_load.cu computes it."""
-    return TURBO_BASE_GIB + ctx * HOST_PER_POS / 2**30
-
-
-def agent_reserve(ctx):
-    """--mode agent's --reserve at ctx: the 15 GiB it left free (STBL_CACHE_HEADROOM_GIB=15) less the engine's own headroom."""
-    return 15 - own_headroom(ctx)
+    return BASE_HEADROOM_GIB + ctx * HOST_PER_POS / 2**30
 
 
 def reserve_arg(s):
@@ -249,15 +243,12 @@ def reserve_arg(s):
     return v
 
 
-def apply_reserve(reserve, mode, ctx, default="turbo"):
+def apply_reserve(reserve, ctx, free=None):
     """Sets the engine's headroom for --reserve (before stbl_open): STBL_CACHE_HEADROOM_GIB = the headroom it has (that
-    variable, else the default at ctx) + reserve; 0 sets nothing. reserve None: --mode's (else `default`'s) value, with a line
-    on stderr when --mode was given; agent adds nothing to a headroom already in the environment, as it did. Returns it."""
+    variable, else the default at ctx) + reserve; 0 sets nothing. reserve None: 0, or with `free` what leaves that many GiB
+    free in all (nothing added to a headroom already in the environment). Returns it."""
     if reserve is None:
-        m = mode or default
-        reserve = agent_reserve(ctx) if m == "agent" and "STBL_CACHE_HEADROOM_GIB" not in os.environ else 0.0
-        if mode:
-            print(f"stbl: --mode {mode} is the older form of --reserve {reserve:.17g} (at ctx {ctx})", file=sys.stderr, flush=True)
+        reserve = free - own_headroom(ctx) if free is not None and "STBL_CACHE_HEADROOM_GIB" not in os.environ else 0.0
     if reserve:
         hr = os.environ.get("STBL_CACHE_HEADROOM_GIB")
         os.environ["STBL_CACHE_HEADROOM_GIB"] = repr((float(hr) if hr else own_headroom(ctx)) + reserve)
@@ -512,7 +503,7 @@ def before_stop(d, n_d, stop):
 def main():
     noswap()  # before anything else runs
     raise_memlock()  # before the engine library opens
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("out")
     ap.add_argument("--prompt", required=True)
     ap.add_argument("--system", default="")
@@ -523,14 +514,12 @@ def main():
     ap.add_argument("--spec", action="store_true")
     ap.add_argument("--conf", default="auto",
                     help="--spec: verify drafts only while the draft head's confidence logit is >= this (at least one), or auto")
-    mem = ap.add_mutually_exclusive_group()
-    mem.add_argument("--reserve", type=reserve_arg, metavar="GIB",
-                     help="GiB of memory left to other programs beyond the engine's own headroom (default 0: the largest expert cache)")
-    mem.add_argument("--mode", choices=["turbo", "agent"], help="older form of --reserve: turbo = 0, agent = 11 less 4 KiB per position of ctx")
+    ap.add_argument("--reserve", type=reserve_arg, metavar="GIB",
+                    help="GiB of memory left to other programs beyond the engine's own headroom (default 0: the largest expert cache)")
     ap.add_argument("--model", default=CKPT, help=f"official checkpoint directory (default: STBL_OFFICIAL or {CKPT})")
     a = ap.parse_args()
     use_model(a.model)
-    apply_reserve(a.reserve, a.mode, a.ctx)
+    apply_reserve(a.reserve, a.ctx)
     auto = a.conf == "auto"
     a.conf = 0.0 if auto else float(a.conf)
     if a.spec:

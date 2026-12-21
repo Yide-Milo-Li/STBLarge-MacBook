@@ -2,6 +2,8 @@
 inline code, a prompt after options (`stblarge run MODEL -n 40 hi`, which some 3.12 releases' argparse.parse_args refuse), and
 the model before or after options in run, serve and convert, parsed only: no download, no load. usage: test_cli_args.py"""
 import argparse
+import contextlib
+import io
 import os
 import re
 import shlex
@@ -93,12 +95,52 @@ def run_checks():
     gm = {f: parsed(list(f)) for f in models}
     check("every command: the model before or after options", all(getattr(g, "model", None) == models[f] for f, g in gm.items()),
           f"{ {' '.join(f): getattr(g, 'model', g) for f, g in gm.items()} }")
+    # an option no command has is refused, not taken for a longer one that begins like it (--model)
+    import run
+    import serve
+    for name, main, argv in (("run", cli.main, ["run", "M", "--mod", "x", "-p", "q"]), ("run.py", run.main, ["o.npz", "--prompt", "q", "--mod", "x"]),
+                             ("serve.py", serve.main, ["--mod", "x"])):
+        err, keep_argv, r = io.StringIO(), sys.argv, None
+        sys.argv = [name, *argv]
+        try:
+            with contextlib.redirect_stderr(err):
+                main()
+        except SystemExit as e:
+            r = e.code
+        finally:
+            sys.argv = keep_argv
+        check(f"{name} {' '.join(argv)}: refused", r == 2 and "unrecognized arguments: --mod" in err.getvalue(), f"{r}; {err.getvalue().splitlines()[-1:]}")
     gl = parsed(["list"])
     check("list parses", isinstance(gl, argparse.Namespace), f"{gl}")
     return got
 
 
+def reserve_checks():
+    """The headroom --reserve gives the engine (STBL_CACHE_HEADROOM_GIB; None: not set, the engine's own default), by command
+    default (run: 0; serve: 15 GiB left free in all) and with values, to the digit."""
+    import run
+    H = "STBL_CACHE_HEADROOM_GIB"
+    keep = os.environ.pop(H, None)
+    want = [((None, 4096), {}, None, None), ((None, 32768), {}, None, None), ((0.0, 65536), {"free": 15}, None, None),
+            ((None, 65536), {"free": 15}, None, "15.0"), ((None, 8192), {"free": 15}, None, "15.0"),
+            ((None, 262144), {"free": 15}, None, "15.0"), ((None, 1048576), {"free": 15}, None, "15.0"),
+            ((None, 65536), {"free": 15}, "7", "7"), ((2.0, 65536), {"free": 15}, None, "6.25"), ((2.0, 32768), {}, "7", "9.0")]
+    bad = []
+    for args, kw, had, exp in want:
+        os.environ.pop(H, None)
+        if had is not None:
+            os.environ[H] = had
+        run.apply_reserve(*args, **kw)
+        if os.environ.get(H) != exp:
+            bad.append((args, kw, had, os.environ.get(H), exp))
+    os.environ.pop(H, None)
+    if keep is not None:
+        os.environ[H] = keep
+    check("--reserve: the engine's headroom by default and by value", not bad, f"{len(want)} cases; wrong: {bad}")
+
+
 got = run_checks()
+reserve_checks()
 keep = argparse.ArgumentParser.parse_intermixed_args
 argparse.ArgumentParser.parse_intermixed_args = argparse.ArgumentParser.parse_args  # counter-example: the plain parse
 try:

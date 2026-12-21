@@ -32,7 +32,7 @@ K_STAGE = K_PIECE + 2 * K_ALIGN + K_PIECE // 16 + 2 * K_ALIGN
 URING_SETUP, CAP_IPC_LOCK = 425, 14  # io_uring_setup's system call number (every architecture); capability(7)
 MIN_CC = (9, 0)  # stbl/Makefile:3-4: the kernels need sm_90 or later
 MIN_VK = (1, 3)  # stbl/vk/Makefile: shaders target vulkan1.3
-TURBO_BASE_GIB, HOST_PER_POS, CTX = 4.0, 4096, 32768  # core/engine_types.h:44; cli.py: --ctx's default
+BASE_HEADROOM_GIB, HOST_PER_POS, CTX = 4.0, 4096, 32768  # core/engine_types.h:44; cli.py: --ctx's default
 
 
 def atoi(s):
@@ -327,7 +327,7 @@ class Doctor:
             return self.add("note", "memory", "/proc/meminfo has no MemAvailable")
         tot, av = kv.get("MemTotal", 0), kv["MemAvailable"]
         swap = kv.get("SwapTotal", 0) - kv.get("SwapFree", 0)
-        head = (TURBO_BASE_GIB + CTX * HOST_PER_POS / 2**30) * 2**30
+        head = (BASE_HEADROOM_GIB + CTX * HOST_PER_POS / 2**30) * 2**30
         now = (f"{gib(av)} available of {gib(tot)}; swap {gib(swap)} used of {gib(kv.get('SwapTotal', 0))}. The expert cache takes "
                f"what is left once the resident weights are loaded, less {gib(head)} (--ctx {CTX})")
         if av <= head:
