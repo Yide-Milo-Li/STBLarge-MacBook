@@ -1,6 +1,6 @@
 """stblarge: one command for the server and for chatting in the terminal (installed by `pip install -e .`).
 
-  stblarge run   [MODEL] [PROMPT ...] [-p PROMPT] [-n N] [--reserve GIB] [--ctx N] [--system TEXT] [--think[=LEVEL]]
+  stblarge run   [MODEL] [PROMPT ...] [-p PROMPT] [-n N] [--reserve GIB] [--ctx N] [--system TEXT] [--thinking[=LEVEL]]
                  [--hidethinking] [--verbose] [--format json]
   stblarge serve [MODEL] [--host H] [--port P] [--reserve GIB] [--ctx N] [other serve.py options]
   stblarge list
@@ -680,7 +680,7 @@ def entx_convert(argv):
 def chat(argv):
     import run
     import chat_cli
-    level = None  # --think=LEVEL / --thinking=LEVEL (a bare --think is on): taken out first, so a prompt after --think stays one
+    level = None  # --thinking=LEVEL (a bare --thinking is on; --think, the earlier name, too): taken out first, so a prompt after it stays one
     for x in list(argv):
         m = re.fullmatch(r"--think(?:ing)?=(.*)", x)
         if m:
@@ -697,8 +697,9 @@ def chat(argv):
                     help="GiB of memory left to other programs beyond the engine's own headroom (default 0: the largest expert cache)")
     ap.add_argument("--ctx", type=int, default=32768)
     ap.add_argument("--system", default="", help="system prompt")
-    ap.add_argument("--thinking", "--think", action="store_true", help="thinking mode (--think=LEVEL: an effort the model takes, e.g. "
-                    "low; --think=off: none); the reasoning shows in grey")
+    ap.add_argument("--thinking", action="store_true", help="thinking mode (--thinking=LEVEL: an effort the model takes, e.g. "
+                    "low; --thinking=off: none); the reasoning shows in grey")
+    ap.add_argument("--think", dest="thinking", action="store_true", help=argparse.SUPPRESS)  # the earlier name
     ap.add_argument("--hidethinking", action="store_true", help="do not show the reasoning")
     ap.add_argument("--verbose", action="store_true", help="after each answer: time to the first token, prefill and generation "
                     "speeds, tokens per verify forward, and the setup time the speeds do not count: tokenizing the prompt, finding "
@@ -717,7 +718,7 @@ def chat(argv):
     a = ap.parse_intermixed_args(argv)  # (the prompt's words may follow options: some 3.12 releases' parse_args refuse that)
     think = chat_cli.think_mode(level) if level is not None else "thinking" if a.thinking else "chat"
     if think is None:
-        ap.error(f"--think={level}: on, off or an effort the model's chat format takes (e.g. low)")
+        ap.error(f"--thinking={level}: on, off or an effort the model's chat format takes (e.g. low)")
     prompt = chat_cli.prompt_of(a)  # before the load: an empty pipe is said at once
     import run
     a.lib = backends.choose(a.lib, a.backend, a.model)
@@ -736,7 +737,7 @@ def chat(argv):
         try:
             model_registry.Format(srv.CKPT).encode([{"role": "user", "content": "x"}], think)
         except ValueError as e:
-            ap.error(f"--think={level}: {e}")
+            ap.error(f"--thinking={level}: {e}")
     pics = chat_cli.Pictures(srv.CKPT)
     if a.image:  # before the load
         try:

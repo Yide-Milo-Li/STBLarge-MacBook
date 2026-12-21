@@ -1208,10 +1208,11 @@ def check_chat(ckpt, root):
     rc = t.wait()
     say("P6.commands", all(res) and rc == 0, f"{sum(res)} of {len(res)} steps as expected (first failing: {res.index(False) if False in res else '-'}), rc {rc}")
 
-    # P7: thinking shown between Thinking... and ...done thinking.; --hidethinking hides it; --think=low
+    # P7: thinking shown between Thinking... and ...done thinking.; --hidethinking hides it; --thinking=low, and --think=low as before
     script = "plan it</think>\n\nThe answer."
-    for args, want, lacks in ((["--think"], r"Thinking\.\.\.\nplan it\n\.\.\.done thinking\.\n\nThe answer\.", None),
-                              (["--think", "--hidethinking"], r"The answer\.", r"Thinking"),
+    for args, want, lacks in ((["--thinking"], r"Thinking\.\.\.\nplan it\n\.\.\.done thinking\.\n\nThe answer\.", None),
+                              (["--thinking", "--hidethinking"], r"The answer\.", r"Thinking"),
+                              (["--thinking=low"], r"Thinking\.\.\.", None),
                               (["--think=low"], r"Thinking\.\.\.", None)):
         t = term(*args, FAKE_SCRIPT=script)
         t.expect(r">>> ")

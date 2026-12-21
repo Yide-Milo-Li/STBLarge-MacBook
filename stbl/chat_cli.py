@@ -377,7 +377,7 @@ class Quiet:
 
 
 def think_mode(level):
-    """The engine's thinking_mode for --think / /set think: on, off or an effort; None for a value that names none."""
+    """The engine's thinking_mode for --thinking / /set think: on, off or an effort; None for a value that names none."""
     v = str(level).strip().lower()
     if v in ("", "on", "true", "yes", "1"):
         return "thinking"

@@ -86,10 +86,12 @@ def run_checks():
     forms = {("run", "M", "-n", "40", "--state-dir", "/x", "hi"): ("M", ["hi"]),
              ("run", "-n", "40", "M", "hi", "there"): ("M", ["hi", "there"]),
              ("run", "M", "hi", "-n", "40"): ("M", ["hi"]),
-             ("run", "M", "--think", "hi"): ("M", ["hi"])}
+             ("run", "M", "--thinking", "hi"): ("M", ["hi"]), ("run", "M", "--think", "hi"): ("M", ["hi"])}
     got = {f: parsed(list(f)) for f in forms}
     check("run: the prompt after options", all(isinstance(g, argparse.Namespace) and (g.model, g.words) == forms[f] for f, g in got.items()),
           f"{ {' '.join(f): (g.model, g.words) if isinstance(g, argparse.Namespace) else g for f, g in got.items()} }")
+    on = {x: getattr(parsed(["run", "M", *x, "hi"]), "thinking", None) for x in ((), ("--thinking",), ("--think",))}
+    check("run: --thinking, and --think as before", on == {(): False, ("--thinking",): True, ("--think",): True}, f"{on}")
     models = {("serve", "--revision", "r", "M", "--port", "8080"): "M", ("serve", "M", "--revision", "r"): "M",
               ("convert", "--revision", "r", "M"): "M", ("convert", "M", "--revision", "r"): "M", ("run", "-n", "4", "M", "-p", "q"): "M"}
     gm = {f: parsed(list(f)) for f in models}

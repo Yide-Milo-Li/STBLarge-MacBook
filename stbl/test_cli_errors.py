@@ -357,7 +357,8 @@ def main():
 
     # run's own options and its prompt, before any load
     case("run: --format yaml", ["run", ds_dir, "--format", "yaml"], has=[r"invalid choice: 'yaml'"])
-    case("run: --think=a level that is no word", ["run", ds_dir, "--think=9 9", "-p", "x"], has=[r"--think=9 9: on, off or an effort"])
+    case("run: --thinking=a level that is no word", ["run", ds_dir, "--thinking=9 9", "-p", "x"], has=[r"--thinking=9 9: on, off or an effort"])
+    case("run: the same as --think=", ["run", ds_dir, "--think=9 9", "-p", "x"], has=[r"--thinking=9 9: on, off or an effort"])
     case("run: stdin empty and no prompt: the model made ready, nothing answered", ["run", ds_dir], want_rc=2,
          has=[r"no prompt \(stdin was empty", r"the model is ready"])
     case("run: a prompt given and stdin empty: not an error of the prompt", ["run", missing, "hello"], has=[r"no model in"],
