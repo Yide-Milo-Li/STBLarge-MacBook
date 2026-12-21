@@ -1,4 +1,5 @@
 #include "models/qwen4_moe/metal/model_shape.h"
+#include "models/qwen4_moe/metal/draft_config.h"
 #include "metal/compute/validate.h"
 #include <cstring>
 #include "core/f11_format.h"
@@ -81,6 +82,12 @@ int main(int argc, char **argv) {
             std::cout << '\n';
         }
         assert(names.size() == 31 && experts == 2);
+        const auto b = draft_bytes(s, 4374528, s.vocab);
+        assert(b.step == 141637120.0 + 1017118720.0 && b.slope == 40.0 * 8 * 4374528);
+        const auto fewer = draft_bytes(s, 4374528, 8192);
+        assert(fewer.fixed == b.fixed && fewer.step == 141637120.0 + 8192 * 4096);
+        const auto price = b.price(1e9);
+        assert(price.fixed == b.fixed / 1e9 && price.slope == b.slope / 1e9 && price.draft == b.step / 1e9);
         return 0;
     }
     assert(s.ple_layer == 1 && s.qsa.size() == 40 && s.lowrank == 256);

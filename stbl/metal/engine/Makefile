@@ -58,6 +58,7 @@ test-sanitize: | $(BUILD)
 	$(CXX) $(FLAGS) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
 	    $(TEST)/test_shape.cpp $(COMMON) -o $(BUILD)/san_shape
 	$(BUILD)/san_shape $(TEST)/fixture > $(BUILD)/san_inventory.txt
+	$(BUILD)/san_shape $(TEST)/fixture --mtp > $(BUILD)/san_mtp.txt
 
 $(BUILD)/test_dense_ref $(BUILD)/test_host_decode: $(BUILD)/%: $(TEST)/%.cpp $(REFERENCE) $(HEADERS) Makefile | $(BUILD)
 	$(CXX) $(FLAGS) $< $(REFERENCE) -o "$@"
@@ -68,14 +69,25 @@ $(BUILD)/san_dense_ref $(BUILD)/san_host_decode: $(BUILD)/san_%: $(TEST)/test_%.
 $(BUILD)/host_decode: $(TEST)/host_decode.cpp $(REFERENCE) $(HEADERS) Makefile | $(BUILD)
 	$(CXX) $(FLAGS) $< $(REFERENCE) -o "$@"
 
+# Test-only CPU adapter. Never install it as the device library.
+$(BUILD)/host_draft.so: $(TEST)/host_draft_api.cpp $(REFERENCE) $(HEADERS) Makefile | $(BUILD)
+	$(CXX) $(FLAGS) -fPIC -shared $< $(REFERENCE) -o "$@"
+
+.PHONY: test-draft-entry
+test-draft-entry: $(BUILD)/host_draft.so $(BUILD)/test_host_decode $(BUILD)/host_decode
+	$(MAKE) -C ../cache ../../build/metal/cache/cache_sim
+	python3 -B $(TEST)/test_draft_entry.py $(BUILD) ../../build/metal/cache/cache_sim
+
 # The ordered host reference of the dense operations and the whole-token host decode.
 test-reference: $(BUILD)/test_dense_ref $(BUILD)/test_host_decode $(BUILD)/host_decode
 	$(BUILD)/test_dense_ref
 	$(BUILD)/test_host_decode $(BUILD)/host_decode
+	$(BUILD)/test_host_decode --draft
 
 test-reference-sanitize: $(BUILD)/san_dense_ref $(BUILD)/san_host_decode $(BUILD)/host_decode
 	$(BUILD)/san_dense_ref
 	$(BUILD)/san_host_decode $(BUILD)/host_decode
+	$(BUILD)/san_host_decode --draft
 
 # The host decode against Transformers on a small synthetic model, stream by stream and stage by
 # stage. Needs torch and a Transformers release with qwen4_moe on PYTHONPATH.
@@ -199,7 +211,11 @@ test-api: $(BUILD)/test_api
 	test -n "$(CKPT)" && test -n "$(IDS)"
 	STBL_METAL_ROOT="$(abspath $(STBL))" "$<" "$(CKPT)" "$(IDS)"
 
-.PHONY: test-state test-server-entry
+.PHONY: test-state test-server-entry test-mtp-store
+test-mtp-store: $(BUILD)/test_api
+	test -n "$(CKPT)"
+	STBL_METAL_ROOT="$(abspath $(STBL))" "$<" "$(CKPT)" "$(CKPT)/ids.txt" --mtp-store
+
 test-state: test-api
 
 test-server-entry: | $(BUILD)
