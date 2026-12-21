@@ -107,7 +107,7 @@ private:
 
 struct ExpertStreamConfig {
     RoutedShape shape = kQwen4RoutedShape;
-    uint32_t capacity = 0;        // slots; at least shape.top_k * pinned_routes + prefetch_round
+    uint32_t capacity = 0;        // enough for pinned unions and the prefetch round
     uint32_t pinned_routes = 2;   // route sets that may be pinned at once
     uint32_t prefetch_round = 0;  // 0 turns prefetch off
     uint32_t readers = 8;
@@ -121,6 +121,7 @@ struct ExpertStreamConfig {
     // A test's injection (metal/cache/fault_source.h): when set, the cache reads the layer files
     // through it. It must outlive the stream.
     stbl::metal::cache::FaultSource *fault_source = nullptr;
+    uint32_t forward_width = 1;  // the main decoder keeps its single-position budget by default
 };
 
 // What ExpertStream::load_all read.

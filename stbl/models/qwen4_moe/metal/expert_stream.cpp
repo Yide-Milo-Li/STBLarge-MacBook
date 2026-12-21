@@ -9,6 +9,7 @@
 #include "core/f11_format.h"
 #include "metal/cache/eviction.h"
 #include "metal/compute/validate.h"
+#include "models/qwen4_moe/metal/forward_routes.h"
 
 namespace stbl::models::qwen4_moe::metal {
 
@@ -196,6 +197,8 @@ bool ExpertStream::open(const Dispatcher &dispatcher,
         return refuse(error, "unknown block check " + std::to_string(static_cast<int>(config.block_check)));
     }
     if (config.capacity == 0) return refuse(error, "a stream needs at least one slot");
+    if (!config.forward_width || config.forward_width > kForwardWidth)
+        return refuse(error, "forward width must be 1..8");
 
     std::unique_ptr<ExpertStream> s(new ExpertStream());
     s->config_ = config;
@@ -248,7 +251,7 @@ bool ExpertStream::open(const Dispatcher &dispatcher,
     cc.slot_bytes = s->catalog_.slot_bytes();
     cc.layers = s->catalog_.layers();
     cc.experts = s->catalog_.experts();
-    cc.top_k = config.shape.top_k;
+    cc.top_k = static_cast<uint32_t>(std::min<uint64_t>(cc.experts, uint64_t{config.shape.top_k} * config.forward_width));
     cc.pinned_routes = config.pinned_routes;
     cc.prefetch_round = config.prefetch_round;
     cc.readers = config.readers;

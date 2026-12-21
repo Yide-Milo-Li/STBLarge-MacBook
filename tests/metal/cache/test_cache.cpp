@@ -502,6 +502,28 @@ void test_load_and_hit() {
     CHECK(r.find(1, 4) == kNoSlot && r.find(2, 0) == kNoSlot);
 }
 
+void test_forward_leases() {
+    Rig r(3, 256);
+    std::string error;
+    CHECK(!r.make(config(135, 64, 2, 8), error));
+    r.must_make(config(136, 64, 2, 8));
+    std::vector<uint32_t> all;
+    for (uint32_t e = 0; e < 64; ++e) all.push_back(e);
+    RouteLease a, b, c;
+    CHECK(r.lease(0, all, a, error) && r.lease(1, all, b, error));
+    CHECK(r.lease(2, {0, 1, 2, 3, 4, 5, 6, 7}, c, error));
+    CHECK(r.cache->free_slots() == 0 && r.cache->stats().peak_pinned_slots == 136);
+    RouteLease extra;
+    CHECK(!r.lease(2, {8}, extra, error) && extra.empty());
+    r.cache->quarantine(a);
+    CHECK(r.cache->stats().quarantined_slots == 64);
+    r.cache->release(b);
+    r.cache->release(c);
+    CHECK(r.lease(2, all, extra, error));
+    for (const auto &s : extra.slots()) CHECK(r.holds(s));
+    r.cache->release(extra);
+}
+
 void test_manifest() {
     Rig r(2, 8);
     r.must_make(config(4, 2));
@@ -1293,6 +1315,7 @@ int main(int argc, char **argv) {
     test_setup_refusals();
     test_load_and_hit();
     test_manifest();
+    test_forward_leases();
     test_acquire_refusals();
     test_eviction_skips_pins();
     test_load_failures();
