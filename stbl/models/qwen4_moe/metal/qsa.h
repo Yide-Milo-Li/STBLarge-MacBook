@@ -106,12 +106,17 @@ struct QsaView {
     uint64_t context = 0;                      // the positions the state and the scratch were laid out for
 };
 
+// A flush needs only K, V and the indexer's key history. Steps extending
+// an MTP anchor use its selection and never touch that history.
+enum class QsaFront { kFull, kCacheOnly, kExtendAnchor };
+
 // Writes the rotary rows into the scratch on the host, then encodes the four projections, the
 // three norms with their rotation, the pooled key when this position completes a group (two
 // more dispatches) and the scores when qsa_selects (one more). No submission in flight may
 // use the scratch.
 bool encode_qsa_front(const stbl::metal::compute::Dispatcher &dispatcher, stbl::metal::compute::CommandBatch &batch,
-                      const ModelShape &shape, const QsaView &view, stbl::metal::compute::ComputeError &err);
+                      const ModelShape &shape, const QsaView &view, stbl::metal::compute::ComputeError &err,
+                      QsaFront mode = QsaFront::kFull);
 
 // Writes the block list for this position into the scratch on the host and returns its number
 // of entries. When qsa_selects it reads the scores, so the batch with encode_qsa_front must

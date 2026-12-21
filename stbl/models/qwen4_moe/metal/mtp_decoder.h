@@ -31,7 +31,7 @@ public:
     void loaded(size_t positions);
 
 private:
-    bool encode_mtp_step(stbl::metal::compute::CommandBatch &batch, bool extension,
+    bool encode_mtp_step(stbl::metal::compute::CommandBatch &batch, QsaFront mode,
                          stbl::metal::compute::ComputeError &err);
     void project(size_t position, int token, bool extension, bool predict);
     reference::DraftPrediction score(uint32_t rows);

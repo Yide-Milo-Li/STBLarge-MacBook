@@ -199,7 +199,8 @@ bool qsa_layout(const ModelShape &s, uint64_t context, QsaLayout &out, ComputeEr
     return true;
 }
 
-bool encode_qsa_front(const Dispatcher &d, CommandBatch &batch, const ModelShape &s, const QsaView &view, ComputeError &err) {
+bool encode_qsa_front(const Dispatcher &d, CommandBatch &batch, const ModelShape &s, const QsaView &view, ComputeError &err,
+                      QsaFront mode) {
     Spans sp;
     if (!layouts(s, view, sp, err)) return false;
     const QsaLayout &lay = sp.lay;
@@ -223,18 +224,20 @@ bool encode_qsa_front(const Dispatcher &d, CommandBatch &batch, const ModelShape
     const DeviceSpan key_row = at(view.state, keep.keys + pos * kvrow * 2);
     const DeviceSpan value_row = at(view.state, keep.values + pos * kvrow * 2);
 
-    if (!encode_projection(d, batch, 2 * qrow, s.hidden, w.q, view.x, qraw, err) ||
+    const bool query = mode != QsaFront::kCacheOnly, index = mode != QsaFront::kExtendAnchor;
+    if ((query && !encode_projection(d, batch, 2 * qrow, s.hidden, w.q, view.x, qraw, err)) ||
         !encode_projection(d, batch, kvrow, s.hidden, w.k, view.x, kraw, err) ||
         !encode_projection(d, batch, kvrow, s.hidden, w.v, view.x, value_row, err) ||
-        !encode_projection(d, batch, static_cast<uint32_t>(slot_words), s.hidden, w.index_qk, view.x, slot, err)) {
+        (index && !encode_projection(d, batch, static_cast<uint32_t>(slot_words), s.hidden, w.index_qk, view.x, slot, err))) {
         return false;
     }
-    if (!encode_norm_rope(d, batch, s, s.heads, hd, qraw, 2 * hd, w.q_norm, rope, at(view.scratch, lay.q), inv_rms, err) ||
-        !encode_norm_rope(d, batch, s, s.kv_heads, hd, kraw, hd, w.k_norm, rope, key_row, at(inv_rms, uint64_t{s.heads} * 4), err) ||
-        !encode_norm_rope(d, batch, s, s.index_heads, id, slot, id, w.index_q_norm, rope, at(view.scratch, lay.iq),
-                          at(inv_rms, uint64_t{s.heads + s.kv_heads} * 4), err)) {
+    if ((query && !encode_norm_rope(d, batch, s, s.heads, hd, qraw, 2 * hd, w.q_norm, rope, at(view.scratch, lay.q), inv_rms, err)) ||
+        !encode_norm_rope(d, batch, s, s.kv_heads, hd, kraw, hd, w.k_norm, rope, key_row, at(inv_rms, uint64_t{s.heads} * 4), err)) {
         return false;
     }
+    if (!index) return true;
+    if (query && !encode_norm_rope(d, batch, s, s.index_heads, id, slot, id, w.index_q_norm, rope, at(view.scratch, lay.iq),
+                                   at(inv_rms, uint64_t{s.heads + s.kv_heads} * 4), err)) return false;
     if (pools) {
         const uint64_t group = pos / 4;
         const DeviceSpan mean = at(view.scratch, lay.mean);
@@ -252,7 +255,7 @@ bool encode_qsa_front(const Dispatcher &d, CommandBatch &batch, const ModelShape
             return false;
         }
     }
-    if (qsa_selects(s, pos)) {
+    if (query && qsa_selects(s, pos)) {
         const uint32_t groups = static_cast<uint32_t>((pos + 1) / 4);
         const KernelBuffer score_args[3] = {
             kernel_arg(at(view.scratch, lay.iq), uint64_t{s.index_heads} * id * 2, false),
