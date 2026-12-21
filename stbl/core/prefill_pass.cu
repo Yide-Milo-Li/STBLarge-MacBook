@@ -1137,6 +1137,11 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     } catch (...) {
         if (split < n) cl_pf_end(m, P0, n, false);
         finish();
+        // the pass's slots are free again, whatever they hold (no read is in flight past finish(); pf_return drains the stream before
+        // anything takes one)
+        for (auto &kv : pooled) m->free_slots.push_back(kv.second.first);
+        for (const Stale &x : stale) m->free_slots.push_back(x.slot);
+        for (int s : pool_free) m->free_slots.push_back(s);
         m->recipe->pf_end(m, p, false);
         throw;
     }
