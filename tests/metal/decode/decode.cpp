@@ -22,6 +22,14 @@
 //                    vector, and the first vector that differs is reported with the functions'
 //                    distances at that position. --no-host leaves the host decode out.
 //   --mode time      no checks and no trace: the wall time of each token and its parts.
+//   --forward N      run blocks of 1..8 positions. In correct mode compare every column with
+//                    single steps and the folded state at each block boundary. --no-host
+//                    skips the additional host operation checks of those single steps.
+//                    With --fault or --stale-binding, feed prompt IDs and name a block start.
+//                    Timing is per forward, excluding the serial pass and standalone folds.
+//   --rollback none|random
+//                    keep every position (default), or replay rejected suffixes at reproducible
+//                    random depths, including a complete rejection. Requires --forward.
 //   --tokens N       positions to run (default: every ID of FILE)
 //   --forced N       IDs fed as they are (default: all of FILE)
 //   --prompt N       the IDs after the first N are another implementation's predictions, which
@@ -87,6 +95,8 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <random>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 
@@ -118,8 +128,8 @@ struct DecoderFaultTest {
             throw std::runtime_error("encoding without the layer's lease was not refused");
     }
 
-    static void corrupt_head(Qwen4Decoder &decoder) {
-        static_cast<uint16_t *>(decoder.logits_.contents())[decoder.shape().vocab - 1] = 0x7fc0;
+    static void corrupt_head(Qwen4Decoder &decoder, uint32_t count) {
+        static_cast<uint16_t *>(decoder.logits_.contents())[size_t{count} * decoder.shape().vocab - 1] = 0x7fc0;
     }
 };
 }  // namespace stbl::models::qwen4_moe::metal
@@ -144,6 +154,8 @@ struct Args {
     uint64_t context = 4096;
     bool mock = false, any_shape = false, write_fixture = false, host = true, preload = false;
     bool prefetch_fill = false;
+    uint32_t forward = 0;
+    std::string rollback;
     uint64_t stale_pos = 0;
     uint32_t stale_layer = 0, stale_count = 0;
     std::string fault, fault_routes;
@@ -732,8 +744,7 @@ void write_fixture(const std::string &dir) {
 
 // ---- The run
 
-uint64_t fnv1a(const void *data, size_t bytes) {
-    uint64_t h = 0xcbf29ce484222325ull;
+uint64_t fnv1a(const void *data, size_t bytes, uint64_t h = 0xcbf29ce484222325ull) {
     for (size_t i = 0; i < bytes; ++i) h = (h ^ static_cast<const uint8_t *>(data)[i]) * 0x100000001b3ull;
     return h;
 }
@@ -818,6 +829,187 @@ void long_batches(const std::vector<Batch> &batches, size_t layers, const std::s
               << "\n";
 }
 
+struct ForwardBlock {
+    size_t pos;
+    uint32_t count, keep;
+};
+
+std::vector<ForwardBlock> forward_blocks(size_t tokens, uint32_t width, bool rollback) {
+    std::mt19937 rng(1234);
+    std::vector<ForwardBlock> blocks;
+    for (size_t pos = 0; pos < tokens;) {
+        const auto count = static_cast<uint32_t>(std::min<size_t>(width, tokens - pos));
+        uint32_t keep = count;
+        // Cover a full rejection and a partial one even with just one block
+        // of IDs. Every attempt after the first must advance the sequence.
+        if (rollback) {
+            const uint32_t limit = pos == 0 && count > 1 ? count - 1 : count;
+            keep = blocks.empty() ? 0 : 1 + rng() % limit;
+        }
+        blocks.push_back({pos, count, keep});
+        pos += keep;
+    }
+    return blocks;
+}
+
+// Count from the ranked rows independently of the grouping used to acquire the lease.
+size_t route_count(const Qwen4Decoder &d, uint32_t layer, uint32_t count) {
+    std::set<uint32_t> ids;
+    for (uint32_t j = 0; j < count; ++j) {
+        const auto &row = d.routes(layer, j);
+        check(row.top_k == d.shape().top_k, "wrong number of routes in a forward column");
+        ids.insert(row.expert_ids, row.expert_ids + row.top_k);
+    }
+    return ids.size();
+}
+
+void check_forward_report(const Qwen4Decoder &d, const ForwardBlock &b, const DecodeTokenReport &report) {
+    const auto &s = d.shape();
+    size_t lookups = 0, submissions = 0;
+    const std::string where = " at position " + std::to_string(b.pos);
+    const auto submitted = [&](uint32_t layer, uint8_t part) {
+        check(submissions < report.batch_times.size() && report.batch_times[submissions].layer == layer &&
+              report.batch_times[submissions].part == part, "forward submission order differs" + where);
+        ++submissions;
+    };
+    for (uint32_t i = 0; i < s.qsa.size(); ++i) {
+        lookups += route_count(d, i, b.count);
+        const bool split = s.qsa[i] && qsa_selects(s, b.pos + b.count - 1);
+        submitted(i, split ? 1 : 0);
+        if (split) submitted(i, 2);
+    }
+    submitted(static_cast<uint32_t>(s.qsa.size()), 0);  // the head reads the last layer's lease
+    check(report.position == b.pos && d.position() == b.pos + b.count, "forward position differs" + where);
+    check(report.batches == submissions && report.batch_times.size() == submissions, "forward submission count differs" + where);
+    check(report.hits + report.prefetch_hits + report.demand_misses == lookups, "forward route union differs" + where);
+}
+
+// Reuse one decoder for both passes. Keep full BF16 logits and hash the
+// layer vectors and live state. Replayed columns get checked on every visit.
+struct ForwardChecks {
+    struct Layer {
+        uint64_t ple, attention, residual, routes, moe, output;
+    };
+    struct Row {
+        int32_t prediction = -1;
+        Words logits;
+        std::vector<Layer> layers;
+    };
+    struct State {
+        std::vector<uint64_t> layers;
+        uint64_t ple = 0;
+    };
+    std::vector<Row> rows;
+    std::map<size_t, State> states;
+
+    explicit ForwardChecks(size_t tokens) : rows(tokens) {}
+
+    void column(const Qwen4Decoder &d, size_t pos, uint32_t col, int32_t next) {
+        Row &row = rows[pos];
+        const auto &s = d.shape();
+        const auto &lay = d.layout();
+        const auto *work = static_cast<const uint8_t *>(d.work().contents());
+        const size_t streams = size_t{s.streams} * s.hidden;
+        const auto hash = [&](uint64_t offset, size_t words) {
+            return fnv1a(work + offset + col * words * 2, words * 2);
+        };
+        const bool first = row.layers.empty();
+        const std::string where = " differs at position " + std::to_string(pos);
+        if (first) row.layers.resize(lay.layers.size());
+        for (uint32_t i = 0; i < lay.layers.size(); ++i) {
+            const LayerArea &a = lay.layers[i];
+            const uint64_t out = i + 1 == lay.layers.size() ? lay.final_h : lay.layers[i + 1].h;
+            const Layer got{i == s.ple_layer ? hash(a.ple_out, streams) : 0, hash(a.att, s.hidden), hash(a.res, streams),
+                            fnv1a(d.routes(i, col).expert_ids, s.top_k * sizeof(uint32_t)), hash(a.moe_out, s.hidden), hash(out, streams)};
+            if (first) {
+                row.layers[i] = got;
+                continue;
+            }
+            const Layer &want = row.layers[i];
+            const std::string at = where + " layer " + std::to_string(i);
+            check(got.ple == want.ple, "forward PLE output" + at);
+            check(got.attention == want.attention, "forward attention output" + at);
+            check(got.residual == want.residual, "forward attention streams" + at);
+            check(got.routes == want.routes, "forward routes" + at);
+            check(got.moe == want.moe, "forward MoE output" + at);
+            check(got.output == want.output, "forward layer output" + at);
+        }
+        const auto *logits = d.logits() + size_t{col} * s.vocab;
+        if (first) {
+            row.prediction = next;
+            row.logits.assign(logits, logits + s.vocab);
+        } else {
+            check(next == row.prediction, "forward prediction" + where);
+            check(std::equal(row.logits.begin(), row.logits.end(), logits), "forward BF16 logits" + where);
+        }
+    }
+
+    void folded(const Qwen4Decoder &d, size_t pos) {
+        check(d.position() == pos, "forward folded position differs at position " + std::to_string(pos));
+        const auto &s = d.shape();
+        const auto &lay = d.layout();
+        const auto *state = static_cast<const uint8_t *>(d.state().contents());
+        const QsaSizes n(s);
+        const auto &q = lay.qsa_state;
+        State &saved = states[pos];
+        const bool first = saved.layers.empty();
+        const std::string where = " state differs at position " + std::to_string(pos) + " layer ";
+        for (uint32_t i = 0; i < lay.layers.size(); ++i) {
+            const auto *base = state + lay.state[i];
+            uint64_t h;
+            if (s.qsa[i]) {
+                // Dropped K/V and pooled rows remain allocated. Only the current
+                // incomplete group's index projections survive in a session.
+                const size_t kv = pos * n.kvrow * 2;
+                h = fnv1a(base + q.keys, kv);
+                h = fnv1a(base + q.values, kv, h);
+                h = fnv1a(base + q.ring, (pos % s.index_ratio) * n.slot * 2, h);
+                h = fnv1a(base + q.pooled, (pos / s.index_ratio) * s.index_dim * 2, h);
+            } else {
+                h = fnv1a(base, lay.gdn_state.total_bytes);
+            }
+            if (first) saved.layers.push_back(h);
+            else check(h == saved.layers[i], (s.qsa[i] ? "forward QSA" : "forward GDN") + where + std::to_string(i));
+        }
+        const auto ple = fnv1a(state + lay.ple_ring, ple_ring_bytes(s));
+        if (first) saved.ple = ple;
+        else check(ple == saved.ple, "forward PLE" + where + std::to_string(s.ple_layer));
+    }
+};
+
+// Generate the continuation with the qualified step kernels.
+// Advance only by the retained prefix so each boundary has a serial state.
+void serial_steps(Qwen4Decoder &d, const std::vector<ForwardBlock> &blocks, std::vector<int64_t> &input, size_t forced,
+                  ForwardChecks &checks, const Args &args, const HostModel &model) {
+    const bool correct = args.mode == "correct";
+    int32_t next = -1;
+    std::string why;
+    MoeStats moe;
+    for (const auto &b : blocks) {
+        for (size_t pos = b.pos; pos < b.pos + b.keep; ++pos) {
+            if (pos >= forced) input[pos] = next;
+            const bool host = correct && args.host && pos >= args.check_from && (pos - args.check_from) % args.check_every == 0;
+            Snapshot before;
+            if (host) {
+                before = snapshot(d);
+                auto *work = static_cast<uint8_t *>(d.work().contents());
+                for (const auto &a : d.layout().layers) memset(work + a.moe, fx::kRunScratchCanary, d.layout().moe.total_bytes);
+            }
+            DecodeTokenReport report;
+            if (!d.step(input[pos], next, report, why)) throw std::runtime_error("serial step: " + why);
+            if (correct) checks.column(d, pos, 0, next);
+            if (host) {
+                const Tally t = check_token(d, model, before, d.history(), next, moe);
+                if (t.unexplained) {
+                    t.print("serial step");
+                    throw std::runtime_error("unexplained difference at position " + std::to_string(pos));
+                }
+            }
+        }
+        if (correct) checks.folded(d, b.pos + b.keep);
+    }
+}
+
 int run(const Args &args) {
     ComputeError err;
     std::string why;
@@ -827,6 +1019,7 @@ int run(const Args &args) {
     std::unique_ptr<Dispatcher> disp;
     REQUIRE(Dispatcher::create(args.kernels, "", disp, err));
     REQUIRE(load_decode_libraries(*disp, args.dense, args.qwen4, err));
+    if (args.forward) REQUIRE(load_forward_libraries(*disp, args.dense, args.qwen4, false, err));
 
     weights::Error werr;
     std::unique_ptr<weights::WeightStore> store;
@@ -874,6 +1067,7 @@ int run(const Args &args) {
     stream_config.shape = routed;
     stream_config.capacity = args.capacity;
     stream_config.readers = args.readers;
+    if (args.forward) stream_config.forward_width = args.forward;
     stream_config.prefetch_round = args.prefetch_fill || !args.oracle.empty() ? s.top_k : 0;
     stream_config.sample_store = false;  // the staging above has just verified the sample
     stbl::metal::cache::FaultSource slot_faults, row_faults;
@@ -907,6 +1101,11 @@ int run(const Args &args) {
     check(forced > 0, "--forced 0 leaves nothing to start from");
     const size_t prompt = std::min(args.prompt, forced);
     check(tokens <= args.context, "--tokens exceeds --context");
+    if (args.forward && (!args.fault.empty() || args.stale_count)) {
+        check(tokens <= forced && args.rollback != "random", "forward faults require prompt IDs and --rollback none");
+        check((args.stale_count ? args.stale_pos : args.fault_pos) % args.forward == 0,
+              "forward faults must name the start of a block");
+    }
     for (const Window &w : args.windows) {
         check(w.from < (w.to ? w.to : tokens) && w.to <= tokens, "--window " + w.name + " names positions the run does not have");
     }
@@ -951,9 +1150,12 @@ int run(const Args &args) {
     uint64_t fault_block = 0, fault_span = 0;  // the blocks a row fault covers
     std::string fault_file;
     uint32_t early_refusals = 0;
+    uint32_t fault_count = 1;
+    size_t active_pos = 0;
     double fault_wait_ms = 0.0;
     if (!args.fault.empty()) {
         check(args.fault_pos < tokens && args.fault_layer <= layers && !args.stale_count, "--fault names a position or a layer the run does not have");
+        if (args.forward) fault_count = static_cast<uint32_t>(std::min<size_t>(args.forward, tokens - args.fault_pos));
         // At layer zero a demand read can fail with next-layer hints still held.
         // Later reads might have finished speculatively before demand joined.
         check(!args.slot_fault() || (args.oracle.empty() && !args.prefetch_fill) || args.fault_layer == 0,
@@ -963,7 +1165,8 @@ int run(const Args &args) {
         check(args.fault_layer < layers, "--fault names a layer the run does not have");
         std::ifstream in(args.fault_routes);
         for (uint32_t v; in >> v;) fault_routes.push_back(v);
-        check(fault_routes.size() >= (args.fault_pos + 1) * layers * s.top_k, "--fault-routes holds fewer routes than the fault's position needs");
+        check(fault_routes.size() >= (args.fault_pos + fault_count) * layers * s.top_k,
+              "--fault-routes holds fewer routes than the fault's block needs");
     }
     if (args.fault == "early_release") {
         DecoderFaultTest::refuse_wrong_lease(*decoder, 0);
@@ -975,24 +1178,30 @@ int run(const Args &args) {
         });
     }
     if (args.fault == "wait") {
-        decoder->set_wait_fault([&](uint64_t position, uint32_t layer) { return position != args.fault_pos || layer != args.fault_layer; });
+        decoder->set_wait_fault([&](uint64_t position, uint32_t layer) {
+            // A standalone fold at the preceding block's end also submits layer zero.
+            return (args.forward && active_pos != position) || position != args.fault_pos || layer != args.fault_layer;
+        });
     }
     if (args.fault == "nonfinite") {
         check(args.fault_layer == 0, "nonfinite takes layer 0 for the output head");
         decoder->set_wait_fault([&](uint64_t position, uint32_t layer) {
-            if (position == args.fault_pos && layer == layers) DecoderFaultTest::corrupt_head(*decoder);
+            if (position == args.fault_pos && layer == layers) DecoderFaultTest::corrupt_head(*decoder, fault_count);
             return true;
         });
     }
-    // Arms the read fault for the token about to be fed at args.fault_pos.
+    // Arm at the block start. A row fault targets its first column.
     const auto arm_fault = [&](const std::vector<int64_t> &history, int64_t token) {
         stbl::metal::cache::ReadFault f;
         if (args.slot_fault()) {
             const stbl::metal::cache::ExpertCache &c = stream->cache();
             const StoreSlotCatalog::Entry *target = nullptr;
-            for (uint32_t rank = 0; rank < s.top_k && !target; ++rank) {
-                fault_key = {0, args.fault_layer, fault_routes[(args.fault_pos * layers + args.fault_layer) * s.top_k + rank]};
-                if (c.find(fault_key) == stbl::metal::cache::kNoSlot) target = stream->catalog().entry(fault_key);
+            for (uint32_t j = 0; j < fault_count && !target; ++j) {
+                const size_t offset = ((args.fault_pos + j) * layers + args.fault_layer) * s.top_k;
+                for (uint32_t rank = 0; rank < s.top_k && !target; ++rank) {
+                    fault_key = {0, args.fault_layer, fault_routes[offset + rank]};
+                    if (c.find(fault_key) == stbl::metal::cache::kNoSlot) target = stream->catalog().entry(fault_key);
+                }
             }
             check(target != nullptr, "every routed expert of the fault's layer is cached: the fault has no target");
             const uint64_t slot_bytes = stream->catalog().slot_bytes();
@@ -1032,6 +1241,9 @@ int run(const Args &args) {
             f.kind = stbl::metal::cache::ReadFaultKind::kError;
         } else if (args.fault == "row_short") {
             f.kind = stbl::metal::cache::ReadFaultKind::kShort, f.arg = row.offset - first + row.bytes / 2;
+            // Several columns can read the same block concurrently. End it
+            // before the first byte so any of those readers gets a short row.
+            if (args.forward) f.arg = 0;
         } else {
             f.kind = stbl::metal::cache::ReadFaultKind::kStall, f.arg = args.fault_arg;
         }
@@ -1040,13 +1252,42 @@ int run(const Args &args) {
     };
     // After the token failed under the fault: the error names what failed, the decoder has
     // ended, and the cache holds nothing for it.
-    const auto fault_outcome = [&](const std::string &failure, int64_t token) {
+    const auto fault_outcome = [&](size_t pos, const std::string &failure, int64_t token) {
+        if (pos != (args.stale_count ? args.stale_pos : args.fault_pos)) throw std::runtime_error(failure);
+        const auto check_ended = [&] {
+            DecodeTokenReport report;
+            int32_t none = -1;
+            std::string refusal;
+            check(!decoder->step(token, none, report, refusal) && refusal.find("takes no more") != std::string::npos, "a failed decoder took a token");
+            if (args.forward) {
+                refusal.clear();
+                check(!decoder->forward(&token, 1, &none, report, refusal) && refusal.find("takes no more") != std::string::npos,
+                      "a failed decoder took another forward");
+            }
+        };
+        if (args.fault.empty()) {
+            if (args.stale_count < 2) throw std::runtime_error(failure);
+            // A second refusal must fail the commit without another rebuild.
+            check(failure.find("stage commit") != std::string::npos && failure.find("f11_binding") != std::string::npos && injections == 2,
+                  "the stale binding failed another way: " + failure);
+            check_ended();
+            check(stream->cache().stats().quarantined_slots == 0, "a refused commit quarantined slots");
+            std::cout << "PASS decode: a binding replaced twice failed the token at its commit\n";
+            return 0;
+        }
         check(!args.fault_survives(), "the token failed under a fault the run should survive: " + failure);
         const char *stage = args.slot_fault() ? "stage load" : args.row_fault() ? "stage rows" :
                             args.fault == "nonfinite" ? "stage head" : "stage wait";
         check(failure.find(stage) != std::string::npos, "the fault failed another way: " + failure);
-        if (args.fault == "nonfinite") check(failure.find("logit " + std::to_string(s.vocab - 1) + " is not finite") !=
-                                            std::string::npos, "wrong head fault: " + failure);
+        if (args.fault == "nonfinite") {
+            const std::string logit = "logit " + std::to_string(s.vocab - 1) + " is not finite in column " + std::to_string(fault_count - 1);
+            check(failure.find(logit) != std::string::npos, "wrong head fault: " + failure);
+        }
+        if (args.fault == "wait") {
+            const std::string target = "position " + std::to_string(pos) + ", layer " + std::to_string(args.fault_layer) + ", stage wait";
+            check(failure.find(target) != std::string::npos && failure.find("completion was not reported") != std::string::npos,
+                  "wrong wait fault: " + failure);
+        }
         if (args.slot_fault()) check(slot_faults.fired() == 1, "the slot fault acted on " + std::to_string(slot_faults.fired()) + " loads");
         if (args.row_fault()) check(row_faults.fired() == 1, "the row fault acted on " + std::to_string(row_faults.fired()) + " reads");
         const bool timed_out = args.fault == "stall" || args.fault == "row_stall";
@@ -1062,16 +1303,12 @@ int run(const Args &args) {
                   "the error does not name the offset " + std::to_string(fault_row_offset) + ": " + failure);
         }
         if (args.fault == "row_error" || args.fault == "row_short") {
-            // The row that met the fault is the first to read the faulted blocks: in a small table
-            // that can be another row of the position than the one the fault was aimed at.
+            // In a small table another row or column can reach the same blocks first.
             const size_t at = failure.find("row at offset ");
             const uint64_t named = at == std::string::npos ? UINT64_MAX : std::stoull(failure.substr(at + 14));
             check(named >= fault_block && named < fault_block + fault_span, "the error does not name a row of the faulted blocks: " + failure);
         }
-        DecodeTokenReport report;
-        int32_t none = -1;
-        std::string refusal;
-        check(!decoder->step(token, none, report, refusal) && refusal.find("takes no more") != std::string::npos, "a failed decoder took a token");
+        check_ended();
         // A read that outlived its deadline lands now.
         stbl::metal::cache::ExpertCache &c = stream->cache();
         c.drain();
@@ -1083,7 +1320,8 @@ int run(const Args &args) {
             busy += info.pins != 0 || info.waiters != 0 || info.holds != 0;
         }
         check(busy == 0, std::to_string(busy) + " slots stayed pinned, awaited or held");
-        const uint32_t quarantined = args.fault == "wait" && args.fault_layer > 0 ? s.top_k : 0;
+        const size_t quarantined = args.fault == "wait" && args.fault_layer > 0
+                                     ? route_count(*decoder, args.fault_layer - 1, fault_count) : 0;
         check(c.stats().quarantined_slots == quarantined, std::to_string(c.stats().quarantined_slots) + " slots are quarantined, expected " +
                                                               std::to_string(quarantined));
         if (args.fault == "stall") {
@@ -1092,6 +1330,24 @@ int run(const Args &args) {
         }
         std::cout << "PASS decode fault " << args.fault << ": " << failure << "\n";
         return 0;
+    };
+
+    const auto check_survived = [&](uint64_t rebuilt, uint64_t prefetch_hits, uint64_t misses) {
+        check(args.stale_count != 1 || (injections == 1 && rebuilt == 1), "the stale binding did not end in one rebuilt batch");
+        check(args.stale_count < 2, "the stale binding did not fail its token");
+        check(args.stale_count || rebuilt == 0, "a batch was rebuilt without an injection");
+        check(args.oracle.empty() || prefetch_hits > 0, "no guess of the oracle was routed");
+        check(!args.preload || misses == 0, "with every expert loaded the run read " + std::to_string(misses) + " on demand");
+        if (args.fault.empty()) return;
+        check(args.fault_survives(), "the run went on past its " + args.fault + " fault");
+        if (args.fault == "early_release") check(early_refusals == 1, "the early release was not refused once");
+        if (args.fault == "stall") check(slot_faults.fired() == 1, "the stall acted on " + std::to_string(slot_faults.fired()) + " loads");
+        if (args.fault == "row_stall") check(row_faults.fired() == 1, "the stall acted on " + std::to_string(row_faults.fired()) + " reads");
+        if (args.fault != "early_release") {
+            check(fault_wait_ms >= 0.9 * static_cast<double>(args.fault_arg), "the token waited " + std::to_string(fault_wait_ms) +
+                                                                                 " ms for its reads, the stall was " + std::to_string(args.fault_arg));
+        }
+        std::cout << "decode fault " << args.fault << " survived, waited_ms " << fault_wait_ms << "\n";
     };
 
     if (args.preload) {
@@ -1128,11 +1384,103 @@ int run(const Args &args) {
 
     std::unique_ptr<ref::WeightSource> source;
     HostModel model;
-    if (correct) {
+    if (correct && (!args.forward || args.host)) {
         source = ref::open_checkpoint(args.ckpt, why);
         check(source != nullptr, why);
         model.s = s, model.source = source.get();
     }
+    std::ofstream digest, routes_out;
+    if (!args.digest.empty()) digest.open(args.digest);
+    if (!args.routes.empty()) routes_out.open(args.routes);
+
+    if (args.forward) {
+        check(args.digest.empty() || digest.is_open(), "cannot open digest " + args.digest);
+        check(args.routes.empty() || routes_out.is_open(), "cannot open routes " + args.routes);
+        const bool random = args.rollback == "random";
+        const auto blocks = forward_blocks(tokens, args.forward, random);
+        ForwardChecks checks(correct ? tokens : 0);
+        std::vector<int64_t> input(ids.begin(), ids.begin() + std::min(tokens, forced));
+        input.resize(tokens);
+        // Prompt-only runs go first so a serial reference cannot bring the
+        // expert targeted by a load fault into the cache before injection.
+        if (tokens > forced) {
+            serial_steps(*decoder, blocks, input, forced, checks, args, model);
+            decoder->restart();
+        }
+        uint64_t dropped = 0, rebuilt = 0, prefetch_hits = 0, misses = 0, batches = 0;
+        size_t compared = 0, agreed = 0;
+        int64_t first_difference = -1, first_eos = -1;
+        int32_t last = -1;
+        Series wall, gpu, read_wait;
+        for (const auto &b : blocks) {
+            active_pos = b.pos;
+            if ((args.slot_fault() || args.row_fault()) && b.pos == args.fault_pos) arm_fault(decoder->history(), input[b.pos]);
+            DecodeTokenReport report;
+            int32_t next[kForwardWidth];
+            if (!decoder->forward(input.data() + b.pos, b.count, next, report, why)) return fault_outcome(b.pos, why, input[b.pos]);
+            if (b.pos == args.fault_pos) fault_wait_ms = (args.row_fault() ? report.row_wait_us : report.read_wait_us) / 1e3;
+            rebuilt += report.rebuilt_batches;
+            prefetch_hits += report.prefetch_hits;
+            misses += report.demand_misses;
+            batches += report.batches;
+            wall.add(report.wall_us), gpu.add(report.gpu_us), read_wait.add(report.read_wait_us);
+            if (correct) check_forward_report(*decoder, b, report);
+            for (uint32_t j = 0; j < b.count; ++j) {
+                const size_t pos = b.pos + j;
+                if (correct) checks.column(*decoder, pos, j, next[j]);
+                if (j >= b.keep) continue;
+                last = next[j];
+                if (first_eos < 0 && pos + 1 >= forced && std::find(args.eos.begin(), args.eos.end(), last) != args.eos.end())
+                    first_eos = static_cast<int64_t>(pos);
+                if (pos + 1 < ids.size() && pos + 1 >= prompt) {
+                    ++compared;
+                    if (last == ids[pos + 1]) ++agreed;
+                    else if (first_difference < 0) first_difference = static_cast<int64_t>(pos);
+                }
+                if (digest.is_open()) {
+                    const uint64_t hash = fnv1a(decoder->logits() + size_t{j} * s.vocab, size_t{s.vocab} * 2);
+                    digest << pos << " " << input[pos] << " " << next[j] << " " << std::hex << hash << std::dec << "\n";
+                }
+                if (routes_out.is_open()) {
+                    for (uint32_t layer = 0; layer < layers; ++layer) {
+                        const auto &row = decoder->routes(layer, j);
+                        for (uint32_t r = 0; r < s.top_k; ++r) routes_out << row.expert_ids[r] << (r + 1 == s.top_k ? "\n" : " ");
+                    }
+                }
+            }
+            if (random && !decoder->rollback(b.keep, why)) throw std::runtime_error(why);
+            dropped += b.count - b.keep;
+            const size_t end = b.pos + b.keep;
+            check(decoder->position() == end, "forward rollback position differs at position " + std::to_string(end));
+            const auto &history = decoder->history();
+            check(history.size() == end && std::equal(history.begin() + b.pos, history.end(), input.begin() + b.pos),
+                  "forward history differs at position " + std::to_string(end));
+            if (correct || end == tokens) {
+                if (!decoder->commit(why)) throw std::runtime_error(why);
+                if (correct) checks.folded(*decoder, end);
+            }
+        }
+        check(decoder->history() == input, "forward final history differs");
+        if (digest.is_open()) check(bool(digest.flush()), "cannot write digest " + args.digest);
+        if (routes_out.is_open()) check(bool(routes_out.flush()), "cannot write routes " + args.routes);
+        check_survived(rebuilt, prefetch_hits, misses);
+        if (correct && tokens <= forced) {
+            decoder->set_commit_hook({});
+            decoder->set_wait_fault({});
+            decoder->restart();
+            serial_steps(*decoder, blocks, input, forced, checks, args, model);
+        }
+        std::cout << "decode tokens " << tokens << " forced " << forced << " prompt " << prompt << " compared " << compared << " agreed " << agreed
+                  << " first_difference " << first_difference << " last_prediction " << last << "\n";
+        if (!args.eos.empty()) std::cout << "decode eos first_position " << first_eos << "\n";
+        std::cout << "decode forward width " << args.forward << " blocks " << blocks.size() << " dropped " << dropped
+                  << " batches " << batches << " misses " << misses << " prefetch_hits " << prefetch_hits
+                  << " mean_wall_us " << wall.mean() << " mean_gpu_us " << gpu.mean() << " mean_read_wait_us " << read_wait.mean() << "\n";
+        std::cout << "PASS decode forward " << args.forward << ": " << tokens
+                  << (correct ? " positions matched serial predictions, BF16 logits, layer outputs and folded state\n" : " positions timed\n");
+        return 0;
+    }
+
     ref::HostDecoder host;
     const bool with_host = correct && args.host;
     if (with_host) check(host.open(s, *source, 0, why), why);
@@ -1141,9 +1489,6 @@ int run(const Args &args) {
     float host_distance = 0.0f;
     std::string divergence;
     Tally divergence_tally;
-    std::ofstream digest, routes_out;
-    if (!args.digest.empty()) digest.open(args.digest);
-    if (!args.routes.empty()) routes_out.open(args.routes);
 
     // A token outside the vocabulary is refused before anything is touched: the sequence goes on.
     {
@@ -1198,18 +1543,7 @@ int run(const Args &args) {
         if ((args.slot_fault() || args.row_fault()) && pos == args.fault_pos) arm_fault(history, token);
         const double token_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - run_start).count();
         DecodeTokenReport report;
-        if (!decoder->step(token, next, report, why)) {
-            if (!args.fault.empty() && pos == args.fault_pos) return fault_outcome(why, token);
-            if (args.stale_count < 2 || pos != args.stale_pos) throw std::runtime_error(why);
-            // The second refusal is not rebuilt: the token fails at its commit and the decoder ends.
-            check(why.find("stage commit") != std::string::npos && why.find("f11_binding") != std::string::npos && injections == 2,
-                  "the stale binding failed another way: " + why);
-            check(!decoder->step(token, next, report, why) && why.find("takes no more") != std::string::npos, "a failed decoder took a token");
-            const stbl::metal::cache::CacheStats after = stream->cache().stats();
-            check(after.quarantined_slots == 0, "a refused commit quarantined slots");
-            std::cout << "PASS decode: a binding replaced twice failed the token at its commit\n";
-            return 0;
-        }
+        if (!decoder->step(token, next, report, why)) return fault_outcome(pos, why, token);
         history.push_back(token);
         if (first_eos < 0 && pos + 1 >= forced && std::find(args.eos.begin(), args.eos.end(), next) != args.eos.end()) first_eos = static_cast<int64_t>(pos);
         for (const DecodeBatchTime &b : report.batch_times) all_batches.push_back({b.layer, b.part, b.gpu_us, b.encode_us, token_ms + b.done_us / 1e3});
@@ -1279,22 +1613,7 @@ int run(const Args &args) {
                       << report.read_wait_us << " misses " << report.demand_misses << "\n";
         }
     }
-    check(args.stale_count != 1 || (injections == 1 && rebuilt == 1), "the stale binding did not end in one rebuilt batch");
-    check(args.stale_count < 2, "the stale binding did not fail its token");
-    check(args.stale_count || rebuilt == 0, "a batch was rebuilt without an injection");
-    check(args.oracle.empty() || prefetch_hits > 0, "no guess of the oracle was routed");
-    check(!args.preload || misses == 0, "with every expert loaded the run read " + std::to_string(misses) + " on demand");
-    if (!args.fault.empty()) {
-        check(args.fault_survives(), "the run went on past its " + args.fault + " fault");
-        if (args.fault == "early_release") check(early_refusals == 1, "the early release was not refused once");
-        if (args.fault == "stall") check(slot_faults.fired() == 1, "the stall acted on " + std::to_string(slot_faults.fired()) + " loads");
-        if (args.fault == "row_stall") check(row_faults.fired() == 1, "the stall acted on " + std::to_string(row_faults.fired()) + " reads");
-        if (args.fault != "early_release") {
-            check(fault_wait_ms >= 0.9 * static_cast<double>(args.fault_arg), "the token waited " + std::to_string(fault_wait_ms) +
-                                                                                 " ms for its reads, the stall was " + std::to_string(args.fault_arg));
-        }
-        std::cout << "decode fault " << args.fault << " survived, waited_ms " << fault_wait_ms << "\n";
-    }
+    check_survived(rebuilt, prefetch_hits, misses);
     const stbl::metal::cache::CacheStats cache_after = stream->cache().stats();
 
     // The position after the last one the caches were laid out for is refused, and the decoder goes on.
@@ -1408,6 +1727,15 @@ int main(int argc, char **argv) try {
         else if (arg == "--ckpt") args.ckpt = value();
         else if (arg == "--ids") args.ids = value();
         else if (arg == "--mode") args.mode = value();
+        else if (arg == "--forward") {
+            const std::string n = value();
+            check(n.size() == 1 && n[0] >= '1' && n[0] <= '0' + static_cast<int>(kForwardWidth), "--forward takes 1..8");
+            args.forward = n[0] - '0';
+        }
+        else if (arg == "--rollback") {
+            args.rollback = value();
+            check(args.rollback == "none" || args.rollback == "random", "--rollback takes none or random");
+        }
         else if (arg == "--pair") args.pair = value();
         else if (arg == "--digest") args.digest = value();
         else if (arg == "--routes") args.routes = value();
@@ -1470,6 +1798,9 @@ int main(int argc, char **argv) try {
     check(!args.ckpt.empty(), "--ckpt is required");
     check(!args.prefetch_fill || args.oracle.empty(), "--prefetch-fill and --oracle cannot be combined");
     check(args.check_every > 0, "--check-every takes a positive count");
+    check(args.forward || args.rollback.empty(), "--rollback needs --forward");
+    check(!args.forward || (args.trace.empty() && args.windows.empty() && args.passes == 1),
+          "--trace, --window and extra passes require single steps");
     check(args.passes >= 1 && (args.passes == 1 || (args.fault.empty() && !args.stale_count)), "--passes takes a count, and one pass with a fault");
     if (args.write_fixture) {
 #ifdef STBL_DECODE_FIXTURE
