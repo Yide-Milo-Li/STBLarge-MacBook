@@ -1406,13 +1406,6 @@ int pff_piece(int sn) {
     return rows;
 }
 
-// STBL_PF_A32S=1 (modes from 1): the attention of c and o through stbl_pf_attn32s (pf_attn32s.cu: the rows staged once a block for both
-// products) instead of stbl_pf_attn32.
-bool pff_a32s() {
-    static const bool on = [] { const char *e = getenv("STBL_PF_A32S"); return e && e[0] && strcmp(e, "0"); }();
-    return on;
-}
-
 // With e, the threads that read a pass's Engram rows: STBL_PF_ENGRAM_THREADS=<n> (1 .. 512), else kPfEngramThreads (another value: dflt,
 // RowBatch's 64). The same bytes either way. kPfEngramThreads: on a DGX Spark (GB10, its internal NVMe drive) a cold 15,834-position prompt of
 // DeepSeek-V4.1 read its 565,051 distinct rows as fast on 128 threads as on 256 (prefill 25.56 / 25.58 s, 64 threads 27.22 s): the row reads

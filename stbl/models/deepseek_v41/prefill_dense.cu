@@ -234,7 +234,7 @@ bool ds_kv16_room(stbl_model *m, int n, int w, int ncomp_pass) {
 bool ds_q16_ok(stbl_model *m, PfState &p, int il, int j0, int sn, int n) {
     const Cfg &c = m->c;
     if (!pff_part(kPfpW16) || !pff_part(kPfpMx8w) || m->dump_attn || !pff_part(kPfpAttn) || !pff_part(kPfpAttnOn) || !pff_part(kPfpOnStaged) ||
-        pff_part(kPfpAttnCodes) || pff_a32s())
+        pff_part(kPfpAttnCodes))
         return false;
     const int P0 = m->pos, pos0 = P0 + j0, ratio = ds_of(c)->ratio[il], hd = ds_of(c)->head_dim;
     const int rs = ratio ? pick_ratio(c, il) : 0, last = pos0 + sn - 1;
@@ -356,14 +356,12 @@ void ds_back_mix(stbl_model *m, PfState &p, int il, int j0, int r0, int rn, bool
 
 // The attention of c / o (a32 0 / 1) for rows j0 .. j0 + sn - 1 (out, q: from the pass's row 0; r16: ds_kv16's rows); cs: row j0's (cos, sin)
 // pairs, wo_a8 / orows / ogk: wo_a, for O. o with S (STBL_PF_PARTS S) takes pf_attn32s.cu, and with O (and h's checks) pf_attnout.cu, which
-// writes wo_a's input codes instead of out (coded: true); either refusing, the next one down (o as before). STBL_PF_A32S=1 as before: c and
-// o through pf_attn32s.cu, nothing after it. False: none took it (the caller's next path).
+// writes wo_a's input codes instead of out (coded: true); either refusing, the next one down (o as before). False: none took it (the caller's next path).
 bool ds_attn32_any(stbl_model *m, int a32, float *out, const float *q, const void *const (&r16)[3], int rs, int P0, int j0, int sn, int nmax,
                    const float *sinks, int hd, float scale, const float *cs, const void *wo_a8, int orows, int ogk, bool &coded) {
     const Cfg &c = m->c;
     DsPf &d = ds_of(m)->pf;
     const int w = ds_of(c)->window, pst = ds_of(c)->index_topk, kt = pff_ktop(pst), heads = ds_of(c)->heads;  // (STBL_PF_PARTS 3: kt)
-    if (pff_a32s()) return stbl_pf_attn32s(a32, out, q, r16[0], w, r16[1], r16[2], d.picks, pst, kt, rs, P0, j0, sn, nmax, sinks, heads, hd, scale, m->st);
     if (a32 == 1 && pff_part(kPfpOnStaged)) {
         uint8_t *xc, *xs;
         if (pff_part(kPfpAttnCodes) && wo_a8 && !m->dump_attn && pff_h_keep(m, sn, heads, hd, wo_a8, orows, ogk, ds_of(c)->o_rank, &xc, &xs) &&
@@ -374,7 +372,7 @@ bool ds_attn32_any(stbl_model *m, int a32, float *out, const float *q, const voi
             said = true;
             return coded = true;
         }
-        if (stbl_pf_attn32s(1, out, q, r16[0], w, r16[1], r16[2], d.picks, pst, kt, rs, P0, j0, sn, nmax, sinks, heads, hd, scale, m->st)) {
+        if (stbl_pf_attn32s(out, q, r16[0], w, r16[1], r16[2], d.picks, pst, kt, rs, P0, j0, sn, nmax, sinks, heads, hd, scale, m->st)) {
             static bool said = false;
             if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS S: o with its rows staged once a block (said once)\n");
             said = true;

@@ -584,10 +584,10 @@ void stbl_pff_attn_rq(float *o, size_t stride, const float *cs, int n, int heads
 int stbl_pf_sparse_attn3(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs, const int *picks, int pstride,
                          int ktop, int ratio, int first, int z0, int nq, int n_idx_max, const float *sink, int heads, int d, float scale, float *sc,
                          cudaStream_t st);
-// STBL_PF_A32S=1 (pf_attn32s.cu, linked last): stbl_pf_attn32 (same arguments, same bits) with each block's rows staged once in shared
-// memory for both products, three stages of 16 rows ahead of use.
-int stbl_pf_attn32s(int online, float *out, const float *q, const void *win, int w, const void *kv2, const void *kvs, const int *picks, int pstride,
-                    int ktop, int ratio, int first, int z0, int nq, int n_idx_max, const float *sink, int heads, int d, float scale, cudaStream_t st);
+// STBL_PF_PARTS S (pf_attn32s.cu, linked last): stbl_pf_attn32's online attention (o: the same bits) with each block's rows staged once in
+// shared memory for both products, three stages of 16 rows ahead of use.
+int stbl_pf_attn32s(float *out, const float *q, const void *win, int w, const void *kv2, const void *kvs, const int *picks, int pstride, int ktop,
+                    int ratio, int first, int z0, int nq, int n_idx_max, const float *sink, int heads, int d, float scale, cudaStream_t st);
 // STBL_PF_PARTS h, j (models/deepseek_v41/kernels_pfmx8.cu): whether stbl_pf_fp8n takes the shape; stbl_pf_fp8n on inputs already in codes (xc,
 // xs as it leaves them); the codes and bytes of stbl_rope_quant_n(x, heads * width, cs, nullptr, n, heads, width, rope, 1, 0) without writing x.
 int stbl_pf_fp8n_ok(const void *w, const void *xc, int ldx, int rows, int k, int n, int group_rows);
@@ -616,7 +616,7 @@ int stbl_pf_kxr_codes(int j0, int sn, int dim, const uint8_t **xc, const uint8_t
 int stbl_pf_kxr_experts(const uint8_t *arena, uint64_t slot_bytes, int nslots, const uint8_t *const *slot, const int *q0, const int *cnt, int ne, int widest,
                         int q, const uint64_t *at, const int *xi, const int *yi, const float *wts, void *eo, int dim, int inter, float limit, int flags,
                         cudaStream_t st);
-// STBL_PF_PARTS O (pf_attnout.cu): stbl_pf_attn32s(1, ...) whose end writes stbl_pf_rq_codes's codes and scale bytes of its output into xc / xs
+// STBL_PF_PARTS O (pf_attnout.cu): stbl_pf_attn32s whose end writes stbl_pf_rq_codes's codes and scale bytes of its output into xc / xs
 // (row z for query z0 + z; cs: query z0's (cos, sin) pairs, rope of them a query) instead of the output. 0: a shape it does not take.
 int stbl_pf_attn_codes(uint8_t *xc, uint8_t *xs, const float *q, const void *win, int w, const void *kv2, const void *kvs, const int *picks,
                        int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max, const float *sink, int heads, int d, float scale,
