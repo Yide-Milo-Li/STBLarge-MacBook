@@ -4,6 +4,7 @@
 // k_w16_enc: mx8_enc's expressions (kernels_pfmx8.cu), an FP32 input into E4M3 codes and UE8M0 bytes for a GEMM with BF16 output.
 // k_w16_rq: mx8_rq_enc's with no RoPE (a linear's input quantized straight into its codes, STBL_PF_PARTS Q) on BF16 rows.
 // k_w16_swiglu: ops/swiglu.cu's k_swiglu (one segment, weight 1) on BF16 gate and up rows.
+// k_w16_swiglu_rq (STBL_PF_PARTS E): k_w16_swiglu, then mx8_rq_enc with no RoPE on its value, in one pass; the values themselves not written.
 // k_w16_attn: pf_attn32s.cu's k_pf_attn32s_on with q read as BF16 before its RoPE, the RoPE (ops/rope.cu's k_rope, inverse 0: the
 // expressions of kernels_pfmx8.cu's mx8_rope_lane) applied as q goes into shared memory; k_rope rounds its outputs to BF16 and the
 // kernel's q in shared memory is BF16, so it holds the same values.
@@ -73,6 +74,34 @@ __global__ void k_w16_swiglu(float *out, const uint16_t *g, const uint16_t *u, f
     float gv = bf16_at(g, i), uv = bf16_at(u, i);
     if (limit > 0) { uv = fminf(fmaxf(uv, -limit), limit); gv = fminf(gv, limit); }
     out[i] = bf16r(gv / (1.f + expf(-gv)) * uv * weight);
+}
+
+// k_w16_swiglu's value v (its FP32 output) into the codes and scale bytes k_w16_rq's expressions give it: grid (hw / 256 rounded up, positions),
+// 256 threads, g and u [n][hw].
+__global__ void k_w16_swiglu_rq(const uint16_t *g, const uint16_t *u, float weight, float limit, int hw, uint8_t *codes, uint8_t *scales) {
+    pdl_wait();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, lane = threadIdx.x & 31;
+    if (i >= hw) return;  // whole warps: hw % 32 == 0
+    const size_t at = (size_t)blockIdx.y * hw + i;
+    float gv = bf16_at(g, at), uv = bf16_at(u, at);
+    if (limit > 0) { uv = fminf(fmaxf(uv, -limit), limit); gv = fminf(gv, limit); }
+    const float v = bf16r(gv / (1.f + expf(-gv)) * uv * weight);
+    const float amax = fmaxf(warp_max(fabsf(v)), 1e-4f);  // quant8_warp
+    const float sc = pow2_ceil(amax * (1.0f / 448.0f));
+    const float q = bf16r(e4m3_round(fminf(fmaxf(v / sc, -448.f), 448.f)) * sc);
+    const float m = warp_max(fabsf(q));  // mx8_enc
+    uint32_t sb = 127, code = (__float_as_uint(q) >> 24) & 0x80u;
+    if (!(m <= 3.4028235e38f)) {
+        sb = 255;
+    } else if (m > 0.f) {
+        int e = (int)((__float_as_uint(m) >> 23) & 0xffu) - 127 - 8;
+        e = max(e, -126);
+        if (__fmul_rn(m, __uint_as_float((uint32_t)(127 - e) << 23)) > 448.f) e++;
+        code = __nv_fp8_e4m3(__fmul_rn(q, __uint_as_float((uint32_t)(127 - e) << 23))).__x;
+        sb = (uint32_t)(e + 127);
+    }
+    codes[at] = (uint8_t)code;
+    if (lane == 0) scales[at / 32] = (uint8_t)sb;
 }
 
 // pf_attn32s.cu's pieces, as they are there.
@@ -323,6 +352,14 @@ int stbl_pf_w16_rq(const void *x16, int n, int k, uint8_t *xc, uint8_t *xs, cuda
 // stbl_swiglu (weight 1) on BF16 gate and up rows: out [n] FP32.
 void stbl_pf_w16_swiglu(float *out, const void *g16, const void *u16, float limit, int n, cudaStream_t st) {
     launch(w16::k_w16_swiglu, dim3(GRID(n, 256), 1), 256, 0, st, out, (const uint16_t *)g16, (const uint16_t *)u16, 1.f, limit, n);
+}
+
+// stbl_pf_w16_swiglu's values of g16 and u16 [n][k] BF16 as the codes xc [n][k] and scale bytes xs [n][k / 32] of stbl_pf_rq_codes (rope 0).
+// 0 (nothing queued): k not a multiple of 32.
+int stbl_pf_w16_swiglu_rq(const void *g16, const void *u16, float limit, int n, int k, uint8_t *xc, uint8_t *xs, cudaStream_t st) {
+    if (k <= 0 || k % 32 || n <= 0) return 0;
+    launch(w16::k_w16_swiglu_rq, dim3((unsigned)GRID(k, 256), (unsigned)n), 256, 0, st, (const uint16_t *)g16, (const uint16_t *)u16, 1.f, limit, k, xc, xs);
+    return 1;
 }
 
 // stbl_pf_attn32s(1, ...) with q16 [nq][heads * d] BF16 before its RoPE (row z at q16 + z * heads * d; cs: row z's (cos, sin) pairs at

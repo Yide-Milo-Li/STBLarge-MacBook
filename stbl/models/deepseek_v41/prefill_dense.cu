@@ -659,6 +659,10 @@ void DsRecipe::pf_shared(stbl_model *m, PfState &p, int il, int j0, int sn) {
         if (ds_tcx2()) stbl_pf_tcx2_in(xq, j0, sn, c.dim, m->st);  // STBL_PF_PARTS r / s: kernels_pftcx2.cu's
     }
     if (pff_pair16(m, l.sh_w1, l.sh_w3, d.moe_g_s, d.moe_u_s, xq, sn, xc, xs)) {  // STBL_PF_PARTS D: w1's and w3's outputs in BF16 in their rooms
+        if (pff_swiglu_linear(m, l.sh_w2, p.shared + (size_t)j0 * c.dim, d.moe_g_s, d.moe_u_s, c.swiglu_limit, sn)) {  // E: d.moe_mid_s not written
+            pf_mark(m, p, 10);
+            return;
+        }
         stbl_pf_w16_swiglu(d.moe_mid_s, d.moe_g_s, d.moe_u_s, c.swiglu_limit, sn * c.inter, m->st);
     } else {
         const bool j1 = pff_part(kPfpEnc1) && l.sh_w1.type == DT_F8_E4M3 && l.sh_w3.type == DT_F8_E4M3;  // STBL_PF_PARTS j

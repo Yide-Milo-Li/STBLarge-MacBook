@@ -86,8 +86,10 @@ enum : uint64_t {
                                        // every bit of u's)
     kPfpAttn3 = (uint64_t)1 << 40,     // A: with K and h, K's attention with the BF16 output through kernels_pfattn3.cu: QK by ldmatrix over 512 dims
                                        // unrolled, the two halves of the heads' softmax behind named barriers (every bit of K's)
+    kPfpEncPass = (uint64_t)1 << 41,   // E: with b and p, the layer's router and the read-ahead router on one BF16 conversion of their input
+                                       // (pff_x16_keep); with D and Q, the shared expert's SwiGLU straight into w2's input codes (every bit the same)
 };
-constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPS-BRQHW13DJTCXZKGUA";
+constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPS-BRQHW13DJTCXZKGUAE";
 // The parts that change no output bit of what they sit on: in every mode, 0 too (STBL_PF_PLAIN takes any of them away).
 constexpr uint64_t kPfEng = kPfpFuse | kPfpWin2 | kPfpEngram | kPfpEmbRows | kPfpOutCodes | kPfpEnc1 | kPfpFoldHb | kPfpLast | kPfpXr | kPfpXs | kPfpHbPiece |
                            kPfpOnStaged | kPfpStream16 | kPfpIn16 | kPfpEncQ | kPfpHostTop | kPfpMx8w | kPfpW16 | kPfpX16 | kPfpMx8d | kPfpCone | kPfpKxr |
@@ -115,7 +117,7 @@ uint64_t pff_letters(const char *what, const char *e) {
                                      "C each layer only the rows later layers read, X the routed experts on a persistent tensor-copy kernel, "
                                      "Z the truncated layers only on a request's last rows, "
                                      "K D's attention through kernels_pfattn2.cu, G the folds through pf_fold2.cu, U the experts' sum in pf_back's pass, "
-                                     "A K's attention through kernels_pfattn3.cu)");
+                                     "A K's attention through kernels_pfattn3.cu, E one conversion for the two routers and the SwiGLU into w2's codes)");
         b |= (uint64_t)1 << (at - kPfLetters);
     }
     return b;
@@ -432,7 +434,7 @@ void pff_x16(stbl_model *m, const float *x, int ldx, int k, int n, int rows, boo
 }
 
 // J: until pff_x16_keep(nullptr), the pff_x16 calls on x (the same rows) after the first take its BF16 copy as it is in x16. The caller keeps x
-// unchanged and runs nothing else that writes x16 in between (only pff_gemm16 on x).
+// unchanged and runs nothing else that writes x16 in between (only pff_gemm16 on x). E: the two routers (core/prefill_pass.cu) take it too.
 void pff_x16_keep(const float *x) { g_pff.x16_keep = x, g_pff.x16_x = nullptr; }
 
 // STBL_PF_FAST=3: y = w16 x as a BF16 GEMM (cuBLAS: A and B CUDA_R_16BF, C CUDA_R_32F, CUBLAS_COMPUTE_32F) on the BF16 matrix and x
@@ -1051,6 +1053,23 @@ bool pff_encq_in16(stbl_model *m, const Linear &l, float *y, const void *x16, in
     g_pff.fast++;
     return true;
 }
+// E: the SwiGLU of g16 and u16 [n][l.k] (BF16, pff_pair16's) straight into FP8 linear l's input codes (stbl_pf_w16_swiglu_rq: the codes
+// pff_encq takes of stbl_pf_w16_swiglu's output), then l into y (FP32, round_out). False (nothing queued): the part off, or pff_encq's checks.
+bool pff_swiglu_linear(stbl_model *m, const Linear &l, float *y, const void *g16, const void *u16, float limit, int n) {
+    if (!pff_part(kPfpEncPass) || l.type != DT_F8_E4M3 || !pff_mode() || pff_short(n) || !g_pff.h || !pff_part(kPfpFp8n) || !pff_part(kPfpEncQ) || l.k % 32)
+        return false;
+    uint8_t *xc = (uint8_t *)pff_keep(m, 0, (size_t)n * l.k), *xs = (uint8_t *)pff_keep(m, 1, (size_t)n * (l.k / 32));
+    if (!xc || !xs || !stbl_pf_fp8n_ok(l.w, xc, l.k, l.rows, l.k, n, 0)) return false;
+    g_pff.enc_x = nullptr;  // (j: the codes go)
+    if (!stbl_pf_w16_swiglu_rq(g16, u16, limit, n, l.k, xc, xs, m->st)) return false;
+    if (!pff_fp8n_codes(m, y, l.w, l.s, xc, xs, l.k, l.rows, l.k, n, true, 0))
+        throw std::runtime_error("STBL_PF_PARTS E: the FP8 linear refused the codes it was checked for");
+    static bool said = false;
+    if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS E: the shared expert's SwiGLU straight into w2's codes (said once)\n");
+    said = true;
+    g_pff.fast++;
+    return true;
+}
 // D: two FP8 linears on the same FP8-quantized input x [n][k] (the shared expert's w1 and w3, round_out), one encoding (stbl_pf_w16_enc, as j)
 // and their outputs in BF16 into g16 and u16. X: xc0 / xs0 not null, x's codes and scales [n][k], [n][k / 32] by the same expressions (the routed
 // experts', kernels_pfkxr.cu), read as they are: no encoding here. False (nothing written there): the caller runs them as before.
@@ -1279,6 +1298,7 @@ int pff_encq16(stbl_model *, const Linear &, void *, const float *, int) { retur
 int pff_h_gemm16(stbl_model *, void *, const void *, const void *, int, int, int, int, int) { return 0; }
 bool pff_encq16_ok(stbl_model *, const Linear &, int) { return false; }
 bool pff_encq_in16(stbl_model *, const Linear &, float *, const void *, int, bool) { return false; }
+bool pff_swiglu_linear(stbl_model *, const Linear &, float *, const void *, const void *, float, int) { return false; }
 bool pff_pair16(stbl_model *, const Linear &, const Linear &, void *, void *, const float *, int, const uint8_t * = nullptr, const uint8_t * = nullptr) {
     return false;
 }

@@ -661,6 +661,9 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     const std::vector<float> xh = to_host(m, p.xn, sn * c.dim);
                     dbg_x.insert(dbg_x.end(), xh.begin(), xh.end());
                 }
+                // STBL_PF_PARTS E: this router and the next layer's below on one BF16 conversion of p.xn (nothing in between writes either)
+                const bool x1 = pff_part(kPfpEncPass) && pff_part(kPfpRouter) && pff_part(kPfpAhead) && il + 1 < c.layers && l.gate16 && m->L[il + 1].gate16;
+                if (x1) pff_x16_keep(p.xn);
                 if (pff_part(kPfpRouter) && pff_router_gemm(m, l, p.router, p.xn, E, c.dim, sn)) {
                     // STBL_PF_FAST=10: the layer's router as a GEMM (BF16, or FP32 on an F32 router)
                 } else if (l.gate16) stbl_pf_strided(p.router, l.gate16, 1, nullptr, p.xn, c.dim, E, E, c.dim, sn, 0, 0, m->st);
@@ -676,6 +679,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     else stbl_pf_strided(p.router2, nx.gate_w, 0, nullptr, p.xn, c.dim, E, E, c.dim, sn, 0, 0, m->st);
                     CK(cudaMemcpyAsync(p.scores2_h + (size_t)j0 * E, p.router2, (size_t)sn * E * 4, cudaMemcpyDeviceToHost, m->st));
                 }
+                if (x1) pff_x16_keep(nullptr);
                 if (ht) {  // STBL_PF_PARTS H: this sub-chunk's lists once its copies are in
                     const Layer *nx = il + 1 < c.layers ? &m->L[il + 1] : nullptr;
                     hto.add(m->st, [&, j0, sn, nx] {

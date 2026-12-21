@@ -640,6 +640,8 @@ void stbl_pf_zero_rows(uint16_t *eo, const int *rows, int cnt, int width, cudaSt
 int stbl_pf_w16_enc(const float *x, uint8_t *xc, uint8_t *xs, int nblocks, cudaStream_t st);
 int stbl_pf_w16_rq(const void *x16, int n, int k, uint8_t *xc, uint8_t *xs, cudaStream_t st);
 void stbl_pf_w16_swiglu(float *out, const void *g16, const void *u16, float limit, int n, cudaStream_t st);
+// STBL_PF_PARTS E: stbl_pf_w16_swiglu, then stbl_pf_rq_codes (rope 0) on its values, in one pass (0: k not a multiple of 32, nothing queued).
+int stbl_pf_w16_swiglu_rq(const void *g16, const void *u16, float limit, int n, int k, uint8_t *xc, uint8_t *xs, cudaStream_t st);
 int stbl_pf_w16_attn(float *out, const void *q16, const float *cs, int rope, const void *win, int w, const void *kv2, const void *kvs,
                      const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max, const float *sink, int heads, int d,
                      float scale, cudaStream_t st);
