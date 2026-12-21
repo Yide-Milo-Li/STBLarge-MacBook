@@ -14,6 +14,8 @@ RESIDUAL = MODEL / "kernels_qwen4_columns.metal"
 # A compile error, timeout or unrelated failure does not count as a detected mutation.
 CASES = (
     ("projection input", GEMV, "x[c * p.k + i]", "x[i]", "synthetic differs at width 2 column 1"),
+    ("projection order", GEMV, "for (ushort mask = 16; mask; mask >>= 1)", "for (ushort mask = 1; mask <= 16; mask <<= 1)",
+     "synthetic differs at width 1 column 0"),
     ("norm order", RESIDUAL, "p.order == 0u", "p.order != 0u", "norm trace"),
     ("norm weight", RESIDUAL, "normalized(x[base + c], r, w[weight + c])", "normalized(x[base + c], r, w[c])", " norm word"),
     ("gate input", RESIDUAL, "gate[pos * all + j]", "gate[j]", " sigmoid word"),

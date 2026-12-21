@@ -28,6 +28,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <tuple>
 
@@ -281,10 +282,45 @@ void projection_cases(Dispatcher &d, bool loaded) {
     }
 }
 
+double median(std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    return v.empty() ? 0.0 : v[v.size() / 2];
+}
+
+// GPU time of one operation over n columns against n single-position dispatches of it, with the
+// device warm: host work between batches lets the GPU clock down, so the two batches alternate
+// back to back. Each batch repeats its operation `chain` times.
+template <class Columns, class Single>
+void time_columns(const Dispatcher &d, const std::string &label, uint32_t n, int chain, Columns columns, Single single) {
+    constexpr int warm = 96, runs = 200;
+    ComputeError err;
+    std::vector<double> together, apart;
+    for (int i = -warm; i < runs; ++i) {
+        for (int which = 0; which < 2; ++which) {
+            const bool batched = (which ^ (i & 1)) != 0;
+            CommandBatch batch;
+            GemvTiming timing;
+            REQUIRE(d.begin_batch(batch, err));
+            for (int r = 0; r < chain; ++r) {
+                if (batched) {
+                    REQUIRE(columns(batch, err));
+                } else {
+                    for (uint32_t c = 0; c < n; ++c) REQUIRE(single(batch, c, err));
+                }
+            }
+            REQUIRE(d.commit(batch, err));
+            REQUIRE(d.wait(batch, timing, err));
+            if (i >= 0) (batched ? together : apart).push_back(timing.gpu_seconds * 1e6 / chain);
+        }
+    }
+    std::cout << "timing columns " << n << " " << label << " gpu_us together " << median(together)
+              << " single " << median(apart) << "\n";
+}
+
 // Use a different input per position, even when a checkpoint is supplied without prompt IDs.
 // The oracle runs the selected single-position kernels, including any device specialization.
 void column_site(Dispatcher &d, const ModelShape &s, Site site, uint32_t width, const std::string &name,
-                 uint64_t seed, bool mock) {
+                 uint64_t seed, bool timed) {
     Rig single(d, s);
     const size_t all = size_t{s.streams} * s.hidden;
     const bool wb = site.inject_w != nullptr;
@@ -402,26 +438,48 @@ void column_site(Dispatcher &d, const ModelShape &s, Site site, uint32_t width, 
             check(std::all_of(p, p + span.offset_bytes, intact) && std::all_of(p + end, p + size, intact),
                   label + " wrote outside the active columns");
         }
-        if (mock) continue;
-        const auto measure = [&](const char *operation, auto encode, const auto &view) {
-            CommandBatch timed;
-            REQUIRE(d.begin_batch(timed, err));
-            REQUIRE(encode(d, timed, s, view, n, err));
-            REQUIRE(d.commit(timed, err));
-            REQUIRE(d.wait(timed, timing, err));
-            std::cout << "columns " << n << " site " << name << " operation " << operation
-                      << " gpu_us " << timing.gpu_seconds * 1e6 << "\n";
+        if (!timed) continue;
+        // Position c's part of a span that holds `bytes` a position.
+        const auto part = [](DeviceSpan span, uint32_t c, uint64_t bytes) {
+            return DeviceSpan{span.buffer, span.offset_bytes + c * bytes};
         };
-        measure("norm", encode_hc_norm_columns, norm);
-        measure("mix", encode_hc_mix_columns, mix);
-        if (wb) {
-            measure("write_back", encode_hc_combine_columns, combine);
-            measure("write_back_norm", encode_hc_combine_norm_columns, fused);
-        }
+        const auto combine_at = [&](HcCombineView v, uint32_t c) {
+            v.x = part(v.x, c, all * 2), v.o = part(v.o, c, s.hidden * 2);
+            v.inj = part(v.inj, c, s.streams * 2), v.out = part(v.out, c, all * 2);
+            return v;
+        };
+        const auto measure = [&](const char *operation, auto columns, auto single) {
+            time_columns(d, name + " " + operation, n, 8, columns, single);
+        };
+        measure("norm", [&](CommandBatch &b, ComputeError &e) { return encode_hc_norm_columns(d, b, s, norm, n, e); },
+                [&](CommandBatch &b, uint32_t c, ComputeError &e) {
+                    HcNormView v = norm;
+                    v.x = part(v.x, c, all * 2), v.n = part(v.n, c, all * 2), v.trace = part(v.trace, c, kHcTraceBytes);
+                    return encode_hc_norm(d, b, s, v, e);
+                });
+        measure("mix", [&](CommandBatch &b, ComputeError &e) { return encode_hc_mix_columns(d, b, s, mix, n, e); },
+                [&](CommandBatch &b, uint32_t c, ComputeError &e) {
+                    HcMixView v = mix;
+                    v.n = part(v.n, c, all * 2), v.scratch = part(v.scratch, c, maximum.total_bytes / width);
+                    v.x = part(v.x, c, s.hidden * 2), v.inj = part(v.inj, c, s.streams * 2);
+                    return encode_hc_mix(d, b, s, v, e);
+                });
+        if (!wb) continue;
+        measure("write_back",
+                [&](CommandBatch &b, ComputeError &e) { return encode_hc_combine_columns(d, b, s, combine, n, e); },
+                [&](CommandBatch &b, uint32_t c, ComputeError &e) { return encode_hc_combine(d, b, s, combine_at(combine, c), e); });
+        measure("write_back_norm",
+                [&](CommandBatch &b, ComputeError &e) { return encode_hc_combine_norm_columns(d, b, s, fused, n, e); },
+                [&](CommandBatch &b, uint32_t c, ComputeError &e) {
+                    HcCombineNormView v = fused;
+                    v.combine = combine_at(v.combine, c), v.n = part(v.n, c, all * 2);
+                    v.trace = part(v.trace, c, kHcTraceBytes);
+                    return encode_hc_combine_norm(d, b, s, v, e);
+                });
     }
 }
 
-void column_sites(Dispatcher &d, const ModelShape &s, ref::WeightSource &weights, uint32_t width, bool mock) {
+void column_sites(Dispatcher &d, const ModelShape &s, ref::WeightSource &weights, uint32_t width) {
     const std::string root = "model.language_model.";
     const size_t all = size_t{s.streams} * s.hidden;
     const size_t last = 2 * s.qsa.size();
@@ -447,7 +505,7 @@ void column_sites(Dispatcher &d, const ModelShape &s, ref::WeightSource &weights
             site.inject_w = tensor(p + "block_inject_weight.weight", s.streams * all);
             site.next_norm_w = tensor(prefix(i + 1) + "hc_norm.weight", all);
         }
-        column_site(d, s, site, width, p, 400 + i, mock);
+        column_site(d, s, site, width, p, 400 + i, false);
     }
     std::cout << "PASS " << last + 1 << " checkpoint sites at widths 1.." << width << " against single sites\n";
 }
@@ -493,8 +551,9 @@ void column_cases(Dispatcher &d, uint32_t width, const std::string &ckpt, bool a
     ComputeError err;
     uint64_t seed = 117;
     size_t tested = 0;
-    const auto compare = [&](const std::string &name, const uint16_t *w, uint32_t rows, uint32_t k, uint32_t prefix = 0) {
-        const Words x = random_words(size_t{width} * k, ++seed, 1.0f);
+    std::set<std::pair<uint32_t, uint32_t>> timed;  // rows and k: the time does not depend on the words
+    const auto compare = [&](const std::string &name, const uint16_t *w, const Words &x, uint32_t rows, uint32_t k,
+                             uint32_t prefix, bool time) {
         DeviceBuffer wb, xb, yb, one;
         REQUIRE(d.alloc_shared(uint64_t{rows} * k * 2, wb, err));
         REQUIRE(d.alloc_shared(x.size() * 2, xb, err));
@@ -546,15 +605,33 @@ void column_cases(Dispatcher &d, uint32_t width, const std::string &ckpt, bool a
                     check(!memcmp(p + 4 + size_t{c} * active * 2, baseline.data() + size_t{c} * rows, active * 2),
                           label + " differs at width " + std::to_string(n) + " column " + std::to_string(c));
                 }
-                if (!mock) std::cout << "columns " << n << " matrix " << label << " rows " << active << " k " << k
-                                     << " gpu_us " << timing.gpu_seconds * 1e6 << "\n";
             }
             ++tested;
+            if (!time || !timed.insert({active, k}).second) continue;
+            // The single dispatches write one 16-byte aligned vector a position.
+            const uint64_t stride = (uint64_t{active} * 2 + 15) & ~uint64_t{15};
+            DeviceBuffer out;
+            REQUIRE(d.alloc_shared(width * stride, out, err));
+            const int chain = uint64_t{active} * k <= (1u << 22) ? 8 : 1;
+            for (uint32_t n = 1; n <= width; ++n) {
+                time_columns(d, "matrix " + label + " rows " + std::to_string(active) + " k " + std::to_string(k), n, chain,
+                             [&](CommandBatch &b, ComputeError &e) { return encode_gemv_columns(d, b, v, n, e); },
+                             [&](CommandBatch &b, uint32_t c, ComputeError &e) {
+                                 return encode_projection(d, b, active, k, v.weights, {&xb, uint64_t{c} * k * 2},
+                                                          {&out, c * stride}, e);
+                             });
+            }
         }
     };
     for (auto [rows, k] : {std::pair<uint32_t, uint32_t>{5, 64}, {16, 512}, {7, 2048}}) {
-        const auto w = random_words(size_t{rows} * k, ++seed, 0.15f);
-        compare("synthetic", w.data(), rows, k, rows == 16 ? 5 : 0);
+        auto w = random_words(size_t{rows} * k, ++seed, 0.15f);
+        auto x = random_words(size_t{width} * k, ++seed, 1.0f);
+        // Row 0 sums to 1 only if 2^26 and -2^26 cancel at residue distance 16 before the 1 is
+        // added at distance 1. The rounding to BF16 hides another order in most random rows.
+        std::fill_n(w.begin(), k, 0);
+        w[0] = 0x4c80, w[16] = 0xcc80, w[1] = 0x3f80;
+        for (uint32_t c = 0; c < width; ++c) std::fill_n(x.begin() + size_t{c} * k, 32, 0x3f80);
+        compare("synthetic", w.data(), x, rows, k, rows == 16 ? 5 : 0, false);
     }
     const auto s = synthetic_shape(mock ? 256 : 2048, mock ? 32 : 256);
     const size_t all = size_t{s.streams} * s.hidden;
@@ -564,9 +641,9 @@ void column_cases(Dispatcher &d, uint32_t width, const std::string &ckpt, bool a
     Site site;
     site.norm_w = norm.data(), site.down_w = down.data(), site.up_w = up.data();
     site.inject_w = inject.data(), site.next_norm_w = next.data();
-    column_site(d, s, site, width, "synthetic_residual", ++seed, mock);
+    column_site(d, s, site, width, "synthetic_residual", ++seed, !mock);
     site.inject_w = nullptr, site.next_norm_w = nullptr, site.order = ref::NormOrder::kPacks;
-    column_site(d, s, site, width, "synthetic_mixer", ++seed, mock);
+    column_site(d, s, site, width, "synthetic_mixer", ++seed, !mock);
     std::cout << "PASS synthetic residual and mixer at widths 1.." << width << " against single sites\n";
     if (!ckpt.empty()) {
         CkptMeta meta;
@@ -576,14 +653,15 @@ void column_cases(Dispatcher &d, uint32_t width, const std::string &ckpt, bool a
         REQUIRE(any_shape ? config_shape(meta, shape, err) : model_shape(meta, shape, err));
         auto weights = ref::open_checkpoint(ckpt, why);
         check(weights != nullptr, why);
-        column_sites(d, shape, *weights, width, mock);
+        column_sites(d, shape, *weights, width);
         for (const auto &t : decode_tensors(shape)) {
             if (t.shape.size() != 2 || (t.kind != WeightKind::kResident && t.kind != WeightKind::kRaw)) continue;
             const uint32_t rows = t.shape[0], k = t.shape[1];
             const auto *w = weights->words(t.name, size_t{rows} * k, why);
             check(w != nullptr, why);
             const auto prefix = t.name == "lm_head.weight" ? ref::draft_rows(shape, {0}) : 0u;
-            compare(t.name, w, rows, k, prefix < rows ? prefix : 0u);
+            const auto x = random_words(size_t{width} * k, ++seed, 1.0f);
+            compare(t.name, w, x, rows, k, prefix < rows ? prefix : 0u, !mock);
         }
     }
     std::cout << "PASS " << tested << " BF16 matrices at widths 1.." << width << " against single projections\n";
@@ -1462,11 +1540,6 @@ struct Identity {
         c.first += device == host, ++c.second;
     }
 };
-
-double median(std::vector<double> v) {
-    std::sort(v.begin(), v.end());
-    return v.empty() ? 0.0 : v[v.size() / 2];
-}
 
 // GPU time of the write-back and the next norm as two dispatches and as the fused one, on the
 // loaded site: `chain` copies of each in a batch, the two batches alternating.
