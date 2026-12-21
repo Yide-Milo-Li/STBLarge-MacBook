@@ -12,23 +12,25 @@ def check_config(expected, actual, prefix=""):
             raise ValueError(f"unexpected config value for {prefix}{key}")
 
 
-def check_inventory(inventory, headers):
+def check_inventory(inventory, headers, mtp=False):
     rows = [line.split() for line in inventory.read_text().splitlines()]
     wanted = {name: (dtype, list(map(int, shape))) for name, dtype, *shape in rows}
     actual = {name: (h["dtype"], h["shape"]) for name, h in headers.items()
-              if name.startswith("model.language_model.") or name == "lm_head.weight"}
-    if len(wanted) != len(rows) or len(rows) != 1102:
-        raise ValueError("incomplete or duplicate decode inventory")
+              if (name.startswith("mtp.") if mtp else name.startswith("model.language_model.") or name == "lm_head.weight")}
+    label = "MTP" if mtp else "decode"
+    if len(wanted) != len(rows) or len(rows) != (31 if mtp else 1102):
+        raise ValueError(f"incomplete or duplicate {label} inventory")
     for name in sorted(wanted.keys() | actual.keys()):
         if wanted.get(name) != actual.get(name):
             raise ValueError(f"{name}: expected {wanted.get(name)}, got {actual.get(name)}")
-    print(f"PASS {len(wanted)} decode tensors among {len(headers)} indexed tensors")
+    print(f"PASS {len(wanted)} {label} tensors among {len(headers)} indexed tensors")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("inventory", type=Path)
+    parser.add_argument("--mtp", type=Path)
     args = parser.parse_args()
     root = args.checkpoint
     fixture = Path(__file__).parent / "fixture" / "config.json"
@@ -46,6 +48,11 @@ def main():
             raise ValueError(f"shard index mismatch in {name}")
         headers.update(header)
     check_inventory(args.inventory, headers)
+    if args.mtp:
+        config = json.loads((root / "config.json").read_text())["text_config"]
+        if config.get("mtp_num_hidden_layers") != 1:
+            raise ValueError("expected one MTP layer")
+        check_inventory(args.mtp, headers, mtp=True)
 
 
 if __name__ == "__main__":

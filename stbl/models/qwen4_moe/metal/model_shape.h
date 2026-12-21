@@ -35,6 +35,8 @@ bool config_shape(const CkptMeta &meta, ModelShape &out, stbl::metal::compute::C
 // config_shape, then the sizes of Qwen4-35B-A3B, the only ones the Metal engine serves.
 bool model_shape(const CkptMeta &meta, ModelShape &out, stbl::metal::compute::ComputeError &err);
 std::vector<DecodeTensor> decode_tensors(const ModelShape &shape);
+// Separate so the main decoder never stages the optional draft head.
+std::vector<DecodeTensor> mtp_tensors(const ModelShape &shape);
 bool check_tensor(const DecodeTensor &expected, const stbl::metal::weights::SourceTensorInfo &actual,
                   stbl::metal::compute::ComputeError &err);
 

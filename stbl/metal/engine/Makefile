@@ -32,6 +32,13 @@ $(BUILD)/test_shape: $(TEST)/test_shape.cpp $(COMMON) $(HEADERS) Makefile | $(BU
 
 test-host: $(BUILD)/test_shape
 	"$<" $(TEST)/fixture > $(BUILD)/inventory.txt
+	"$<" $(TEST)/fixture --mtp > $(BUILD)/mtp.txt
+	python3 -B $(TEST)/test_forward_cost.py $(BUILD)/mtp.txt
+
+.PHONY: test-mtp-headers
+test-mtp-headers: test-host
+	test -n "$(CKPT)"
+	python3 -B $(TEST)/check_headers.py "$(CKPT)" $(BUILD)/inventory.txt --mtp $(BUILD)/mtp.txt
 
 converters:
 	$(MAKE) -C ../weights host-tools
