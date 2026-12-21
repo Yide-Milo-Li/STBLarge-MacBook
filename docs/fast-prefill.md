@@ -62,8 +62,8 @@ speeds, are in [nemochonk.md](nemochonk.md#stbl_pf_fast).
 | DeepSeek-V4.1 | routed experts | block-scaled FP8 MMAs on the experts' own codes (`kernels_pftcx.cu`) |
 | Hy4 | attention | its dense products as BF16 GEMMs, its scores and weighted sums on BF16 MMAs (`prefill_tc.cu`); a sequence with images keeps the exact attention |
 | Hy4 | routed experts (gate_up, down) | one BF16 GEMM an expert on its slot's BF16 weights (`pf_gather16.cu`); with a packed `.f12` copy, an expert of more than 64 pairs is decoded to BF16 first and the others keep that copy's exact kernels |
-| Qwen3.8, Qwen4-35B-A3B | attention of the full-attention layers | BF16 MMAs over the tokens each position selects, a block a position and KV head (`qw_pftc.cu`); the linear-attention layers keep their exact recurrence |
-| Qwen3.8 (BF16), Qwen4-35B-A3B | routed experts (gate_up, down) | one BF16 GEMM an expert, on its BF16 weights or on its `.f11` block decoded to them |
+| Qwen3.8, Qwen4-35B-A3B | attention of the full-attention layers | BF16 MMAs over the tokens each position selects, a block a position and KV head (`qw_pftc.cu`); the linear-attention layers keep their exact recurrence, and a sequence with images keeps the exact attention |
+| Qwen3.8 (BF16), Qwen4-35B-A3B | routed experts (gate_up, down) | one BF16 GEMM an expert, on its BF16 weights or on its `.f11` block decoded to them; experts that run from a packed `.f12` copy keep that copy's exact kernels |
 | Qwen3.8's NVFP4 weights | routed experts (gate, up, down) | one BF16 GEMM a projection: a 4-bit code times its block's scale is a BF16 value, for the weights and for the inputs, which the model's own rule quantizes |
 
 ### Parts that change no output bit
