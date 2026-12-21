@@ -17,9 +17,9 @@
 // kPfSub7 positions), 8 the mixes' hc_fn product and sum of squares folded into the pass over the stream (f: FP32, another order;
 // ops/pf_hcfold.cu), 9 the attention as an online softmax (o), 10 every model's layer router as a GEMM (b: BF16, FP32 on an F32 router),
 // 11 the routed experts cut to the ones the pass reads anyway (1), 12 the prefill's index picks cut to a top 256 (3).
-// Every mode from 1 also takes the parts that change no output bit of the mode (p from 1, k and c with a, u, w, e, y, h, j, t, l, r, s, P, S, B,
-// R, Q, H, W, D, J, T, C, X, K, G, U, A: kPfEng, which STBL_PF_ENG=0 leaves out and STBL_PF_ENG=1 takes in mode 0 too; each acts where what it
-// sits on is on); Z only by its letter (STBL_PF_PARTS; also STBL_PF_CED, in every mode).
+// Every mode, 0 too, also takes the parts that change no output bit of the mode (p from 1, k and c with a, u, w, e, y, h, j, t, l, r, s, P, S,
+// B, R, Q, H, W, D, J, T, C, X, K, G, U, A: kPfEng; each acts where what it sits on is on, so mode 0 runs u, w, e, y, l, H, C and U); Z
+// only by its letter (STBL_PF_PARTS; also STBL_PF_CED, in every mode).
 // STBL_PF_PARTS=<letters> (with STBL_PF_FAST 3 or more): exactly these parts on top of mode 3's dense linears, whatever the mode;
 // STBL_PF_PLAIN=<letters>: the mode's (or STBL_PF_PARTS's) parts less these (to take one apart).
 // The parts 1 and 3 change which terms the output has, not only their precision or order: 1 the routed experts of every MoE model
@@ -88,8 +88,7 @@ enum : uint64_t {
                                        // unrolled, the two halves of the heads' softmax behind named barriers (every bit of K's)
 };
 constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPS-BRQHW13DJTCXZKGUA";
-// The parts that change no output bit of what they sit on (pff_eng): in every mode from 1 unless STBL_PF_ENG=0; STBL_PF_ENG=1 takes them
-// in mode 0 too.
+// The parts that change no output bit of what they sit on: in every mode, 0 too (STBL_PF_PLAIN takes any of them away).
 constexpr uint64_t kPfEng = kPfpFuse | kPfpWin2 | kPfpEngram | kPfpEmbRows | kPfpOutCodes | kPfpEnc1 | kPfpFoldHb | kPfpLast | kPfpXr | kPfpXs | kPfpHbPiece |
                            kPfpOnStaged | kPfpStream16 | kPfpIn16 | kPfpEncQ | kPfpHostTop | kPfpMx8w | kPfpW16 | kPfpX16 | kPfpMx8d | kPfpCone | kPfpKxr |
                            kPfpAttn2 | kPfpFold2 | kPfpSumBack | kPfpAttn3;
@@ -135,16 +134,6 @@ int64_t pff_parts_env() {
 uint64_t pff_plain_env() {
     const char *e = getenv("STBL_PF_PLAIN");
     return e && e[0] ? pff_letters("STBL_PF_PLAIN", e) : (uint64_t)0;
-}
-// The exact parts (kPfEng) a mode takes: STBL_PF_ENG not set, every mode from 1; 0 none; 1 every mode, 0 too. Another value is refused.
-uint64_t pff_eng(int mode) {
-    static const int env = [] {
-        const char *e = getenv("STBL_PF_ENG");
-        if (!e || !e[0]) return -1;
-        if (strcmp(e, "0") && strcmp(e, "1")) throw std::runtime_error(std::string("STBL_PF_ENG=") + e + ": 0 (the exact parts off) or 1 (on in mode 0 too)");
-        return atoi(e);
-    }();
-    return env == 0 || (env < 0 && mode == 0) ? (uint64_t)0 : kPfEng;
 }
 
 // STBL_PF_PARTS e: row_batch_read (core/row_table.cu) with each distinct row of a group read once: the first item to ask for a row reads it
@@ -383,13 +372,13 @@ uint64_t pff_parts() {
     static const uint64_t plain = pff_plain_env();
     if (env >= 0) {
         if (mode < 3) throw std::runtime_error("STBL_PF_PARTS needs STBL_PF_FAST 3 or more (the dense linears it builds on, the room kept at the load)");
-        return ((uint64_t)env | pff_eng(mode)) & ~plain;
+        return ((uint64_t)env | kPfEng) & ~plain;
     }
     constexpr uint64_t l4 = kPfpAhead | kPfpAttn | kPfpKv16 | kPfpAttn32 | kPfpExperts, l7 = l4 | kPfpMhc | kPfpIndex | kPfpFp8n;
     constexpr uint64_t l10 = l7 | kPfpFold | kPfpAttnOn | kPfpRouter;
     static const uint64_t level[kPfModeMax + 1] = {0, kPfpAhead, kPfpAhead, kPfpAhead, l4, l4 | kPfpMhc, l4 | kPfpMhc | kPfpIndex, l7, l7 | kPfpFold,
                                                    l7 | kPfpFold | kPfpAttnOn, l10, l10 | kPfpOea, l10 | kPfpOea | kPfpTop};
-    return (level[mode] | pff_eng(mode)) & ~plain;
+    return (level[mode] | kPfEng) & ~plain;
 }
 bool pff_part(uint64_t bit) { return (pff_parts() & bit) != 0; }
 bool pff_fp8n(stbl_model *m, float *y, const void *w, const void *s, const float *x, int ldx, int rows, int k, int n, bool round_out, int group_rows);
@@ -1243,10 +1232,10 @@ int pff_mode() {
     if (env > 0) throw std::runtime_error("STBL_PF_FAST: " "this build has no fast prefill: cublas_v2.h was not found when it was compiled");
     return 0;
 }
-uint64_t pff_parts() {  // (only the exact parts with STBL_PF_ENG=1: pff_mode refuses a fast mode here, and STBL_PF_PARTS needs one)
+uint64_t pff_parts() {  // (only the exact parts: pff_mode refuses a fast mode here, and STBL_PF_PARTS needs one)
     if (pff_parts_env() >= 0) throw std::runtime_error("STBL_PF_PARTS: " "this build has no fast prefill: cublas_v2.h was not found when it was compiled");
     pff_mode();
-    return pff_eng(0) & ~pff_plain_env();
+    return kPfEng & ~pff_plain_env();
 }
 bool pff_part(uint64_t bit) { return (pff_parts() & bit) != 0; }
 void pff_layer(stbl_model *) { pff_mode(); }  // (each layer of a pass comes here: a fast mode asked of this build fails the prefill, it is not ignored)
