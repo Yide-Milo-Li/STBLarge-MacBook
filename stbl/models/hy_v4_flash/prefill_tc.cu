@@ -1,9 +1,10 @@
 // STBL_PF_FAST=4 (core/pf_fast.cu pff_tc): Hy4-flash's layer-wise prefill front on the tensor cores, the first line of HyRecipe::pf_front
 // (prefill.cu) and of its copy HyResRecipe::pf_front (res_copy_pf.cu). Not bit for bit the decode front (hy_attention_at per group of
 // kMaxPos positions, attn_mla.cu); per position the same steps in the same order, over a segment of up to kHyTcSeg positions:
-//   - as the decode front, with its kernels, per group of kMaxPos: the iHC mixes and pre_norm; the q_a / kv_a norms; RoPE of the
-//     absorbed query's rope columns and of the latent row, the row as BF16 (stbl_hy_attn_rope); the indexer (hy_indexer: token keys,
-//     pooled groups, group scores, top-k); post_proj_norm with the iHC post, the second mixes, ffn_hc's post, pre_norm into p.xn;
+//   - every bit of the decode front's: the iHC mixes and pre_norm, the q_a / kv_a norms, post_proj_norm with the iHC post, the second
+//     mixes, ffn_hc's post, pre_norm into p.xn (a launch a segment: these kernels compute a position a block); the indexer
+//     (hy_pf_index_run, prefill_run.cu); per group of kMaxPos RoPE of the absorbed query's rope columns and of the latent row, the row as
+//     BF16 (stbl_hy_attn_rope);
 //   - other arithmetic, BF16 operands and FP32 accumulation (the terms of each sum the same but for the roundings named, added in
 //     another order): linear_gate, q_a, kv_a, q_b and o_proj as GEMMs on the segment (hy_pff, STBL_PF_FAST=3's; the decode kernels
 //     when it does not take one); q_absorb as one GEMM batched over the heads (q holds BF16 values; the absorbed query stays FP32);
@@ -12,13 +13,14 @@
 //     k_attn_vup_gate does (stbl_hy_tc_gate);
 //   - the segment's rows go into the cache after its attention (a position's keys at or past the segment's first position are read
 //     from the segment's rows, as the decode kernels read a forward's own rows), not per group.
-// Buffers: one process-owned scratch (pff_scratch) holding kHyTcSeg positions of every intermediate. W.picks / W.picked are left as
-// the decode front leaves them (the last group's: the groups start at the sub-chunk's first row, kMaxPos apart; the draft head reads
-// them). false (nothing queued): images in the sequence (their RoPE rows are made per group of kMaxPos), STBL_HY_SCOUT_Q4,
+// Buffers: one process-owned scratch (pff_scratch) holding kHyTcSeg positions of every intermediate. W.picks / W.picked hold the last
+// group's as after the decode front (the groups start at the sub-chunk's first row, kMaxPos apart; the draft head reads the last
+// position's). false (nothing queued): images in the sequence (their RoPE rows are made per group of kMaxPos), STBL_HY_SCOUT_Q4,
 // STBL_HY_EAGER, no cuBLAS, another weight form or shape; the caller's front runs. Not a compile unit: stbl/prefill.cuh includes
 // it inside the anonymous namespace, after models/hy_v4_flash/res_copy_pf.cu.
 
 constexpr int kHyTcSeg = 128;  // positions a segment
+constexpr size_t kHyTcGs = (size_t)8 << 20;  // floats of the group scores before a top-k launch (at least kMaxPos rows)
 
 bool hy_pf_front_tc(stbl_model *m, PfState &p, int il, int j0, int sn) {
 #ifndef STBL_HAVE_CUBLAS
@@ -33,11 +35,10 @@ bool hy_pf_front_tc(stbl_model *m, PfState &p, int il, int j0, int sn) {
     const int D = c.dim, la = h.kv_rank + h.rope, QR = h.q_rank, NH = W.heads, qk = h.nope + h.rope, G = NH * h.vdim, QB = NH * qk;
     const int R = h.kv_rank, gng = h.group_topk - 1;
     auto form = [](const Linear &l) { return l.type == kHyWv12 ? 1 : l.type == DT_BF16 ? 2 : 0; };
-    const HyMm *mx = g_hy_mm_on.load(std::memory_order_relaxed) ? hy_mm(m) : nullptr;
     // the most keys a position of this layer has, and stbl_hy_tc_attn's shape checks made before anything is queued
     const int nb = W.sparse ? std::max(h.dense_max, 4 * gng + 4) : h.window;
     const size_t ld = (size_t)(nb + 15) & ~(size_t)15;
-    if (!g_pff.h || s.q4_now || s.eager || (mx && mx->on) || h.ratio != 4 || !form(W.gate) || !form(W.q_b) || !form(W.o) || !form(W.q_a) ||
+    if (!g_pff.h || s.q4_now || s.eager || hy_pf_images(m) || h.ratio != 4 || !form(W.gate) || !form(W.q_b) || !form(W.o) || !form(W.q_a) ||
         !form(W.kv_a) || W.kv_b.type != DT_BF16 || W.gate.k != D || W.gate.rows != G || W.q_a.k != D || W.q_a.rows != QR || W.kv_a.k != D ||
         W.kv_a.rows != la || W.q_b.k != QR || W.q_b.rows != QB || W.o.k != G || W.o.rows != D || NH % 32 || la % 16 || R % 128 || R > la ||
         nb < 1 || ld * sizeof(void *) > 48 * 1024 || (W.sparse && gng < 1))
@@ -55,7 +56,10 @@ bool hy_pf_front_tc(stbl_model *m, PfState &p, int il, int j0, int sn) {
     const size_t oQab = room((size_t)S_ * NH * la * 4), oKvs = room((size_t)S_ * la * 2), oPk = room((size_t)S_ * std::max(gng, 1) * 4);
     const size_t oSc = room((size_t)S_ * NH * ld * 4), oP = room((size_t)S_ * NH * ld * 2), oOl = room((size_t)S_ * NH * R * 4);
     const size_t oOl16 = room((size_t)S_ * NH * R * 2), oVo = room((size_t)S_ * G * 4), oAo = room((size_t)S_ * G * 4);
-    const size_t oUp = room((size_t)S_ * D * 4), slot = ((size_t)kMaxPos * c.hc * 4 + 255) & ~(size_t)255, oPp = room(S_ / kMaxPos * slot);
+    const size_t oUp = room((size_t)S_ * D * 4), oT0 = room((size_t)S_ * D * 4), oPre = room((size_t)S_ * c.hc * 4), oPost = room((size_t)S_ * c.hc * 4);
+    const size_t lds = W.sparse ? ((size_t)(m->pos + j0 + sn) / h.ratio + 4) / 4 * 4 : 1;  // a position's group scores
+    const size_t oGs = room(std::max(kHyTcGs, kMaxPos * lds) * 4);
+    const int gr = (int)std::max<size_t>(std::min<size_t>(S_, kHyTcGs / lds) / kMaxPos * kMaxPos, kMaxPos);  // the rows it holds
     uint8_t *base = (uint8_t *)pff_scratch(m, at);
     if (!base) return false;
     float *const X = (float *)(base + oX), *const Gv = (float *)(base + oGv), *const Qa = (float *)(base + oQa), *const Qr = (float *)(base + oQr);
@@ -64,7 +68,7 @@ bool hy_pf_front_tc(stbl_model *m, PfState &p, int il, int j0, int sn) {
     uint16_t *const Q16 = (uint16_t *)(base + oQ16), *const Kvs = (uint16_t *)(base + oKvs), *const Pb = (uint16_t *)(base + oP);
     uint16_t *const Ol16 = (uint16_t *)(base + oOl16);
     int *const Pk = (int *)(base + oPk);
-    uint8_t *const Pp = base + oPp;
+    float *const T0 = (float *)(base + oT0), *const Pre = (float *)(base + oPre), *const Post = (float *)(base + oPost), *const Gs = (float *)(base + oGs);
     cudaStream_t st = m->st;
     auto prod = [&](const Linear &l, float *y, const float *x, int n) {
         if (hy_pff(m, l, y, x, n)) return;  // STBL_PF_FAST=3's GEMM (prefill.cu); else the decode path's product, kMaxPos columns a call
@@ -83,54 +87,32 @@ bool hy_pf_front_tc(stbl_model *m, PfState &p, int il, int j0, int sn) {
                                                               sb, &zero, y, CUDA_R_32F, ldy, sy, NH, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
         if (rc != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("STBL_PF_FAST=4: cuBLAS batched GEMM failed (status " + std::to_string((int)rc) + ")");
     };
-    struct Keep {  // s.x / s.qr back as they were (hy_res_pf_front_xb's way)
-        HyState &s;
-        float *x, *qr;
-        ~Keep() { s.x = x, s.qr = qr; }
-    } keep{s, s.x, s.qr};
     const uint16_t *kvb = (const uint16_t *)W.kv_b.w;
     for (int r0 = 0; r0 < sn; r0 += S_) {
         const int rn = std::min(S_, sn - r0), pos = (int)m->pos + j0 + r0;
-        auto groups = [&](auto &&fn) {
-            for (int g = 0; g < rn; g += kMaxPos) fn(g, std::min(kMaxPos, rn - g), j0 + r0 + g);
-        };
-        groups([&](int g, int cnt, int j) {  // the mixes and pre_norm, the post kept
-            float *Sg = f.S + j * H;
-            hy_mixes(m, s.pre, s.post, Sg, W.hc_fn[0], W.hc_scale[0], W.hc_base[0], 2 * c.hc, s.c.hc_mag, cnt);
-            hy_pre_norm(m, X + (size_t)g * D, m->t0, Sg, s.pre, W.in_norm, cnt);
-            CK(cudaMemcpyAsync(Pp + g / kMaxPos * slot, s.post, (size_t)cnt * c.hc * 4, cudaMemcpyDeviceToDevice, st));
-        });
+        float *const Sr = f.S + (j0 + r0) * H;
+        hy_mixes(m, Pre, Post, Sr, W.hc_fn[0], W.hc_scale[0], W.hc_base[0], 2 * c.hc, s.c.hc_mag, rn);
+        hy_pre_norm(m, X, T0, Sr, Pre, W.in_norm, rn);
         mark(m, T_ATTN);
         prod(W.gate, Gv, X, rn);
         prod(W.q_a, Qa, X, rn);
         prod(W.kv_a, Kv, X, rn);
-        groups([&](int g, int cnt, int) {
-            float *qa = Qa + (size_t)g * QR, *qr = Qr + (size_t)g * QR, *kv = Kv + (size_t)g * la;
-            if (m->fuse & 1) {
-                stbl_hy_rms_norm2(qr, QR, qa, QR, W.q_a_norm, QR, kv, la, kv, la, W.kv_a_norm, R, cnt, m->c.eps, st);
-            } else {
-                stbl_hy_rms_norm(qr, QR, qa, QR, W.q_a_norm, cnt, QR, m->c.eps, st);
-                stbl_hy_rms_norm(kv, la, kv, la, W.kv_a_norm, cnt, R, m->c.eps, st);
-            }
-        });
+        if (m->fuse & 1) {
+            stbl_hy_rms_norm2(Qr, QR, Qa, QR, W.q_a_norm, QR, Kv, la, Kv, la, W.kv_a_norm, R, rn, m->c.eps, st);
+        } else {
+            stbl_hy_rms_norm(Qr, QR, Qa, QR, W.q_a_norm, rn, QR, m->c.eps, st);
+            stbl_hy_rms_norm(Kv, la, Kv, la, W.kv_a_norm, rn, R, m->c.eps, st);
+        }
         prod(W.q_b, Q, Qr, rn);
         // q_absorb: Qab[j][hd][c] = sum over d < nope of q[j][hd][d] kv_b[hd (nope + vdim) + d][c] (c < rank), then q_rot as it is
         stbl_pf_gather16(Q16, Q, nullptr, QB, QB, rn, st);
         gemm_heads(CUBLAS_OP_N, R, rn, h.nope, kvb, R, (long long)(h.nope + h.vdim) * R, Q16, QB, qk, Qab, NH * la, la);
         CK(cudaMemcpy2DAsync(Qab + R, (size_t)la * 4, Q + h.nope, (size_t)qk * 4, (size_t)h.rope * 4, (size_t)rn * NH, cudaMemcpyDeviceToDevice, st));
         const float *table = hy_table(m, W.sparse);
-        groups([&](int g, int cnt, int) {  // RoPE; the rows as BF16 into Kvs
-            stbl_hy_attn_rope(Qab + (size_t)g * NH * la, Kv + (size_t)g * la, Kvs + (size_t)g * la, table, nullptr, pos + g, cnt, NH, R, h.rope, st);
-        });
-        if (W.sparse) {
-            groups([&](int g, int cnt, int) {  // the indexer, the picks kept
-                s.x = X + (size_t)g * D, s.qr = Qr + (size_t)g * QR;
-                hy_indexer(m, W, cnt, pos + g);
-                if (pos + g + cnt - 1 >= h.dense_max)
-                    CK(cudaMemcpyAsync(Pk + (size_t)g * gng, W.picks, (size_t)cnt * gng * 4, cudaMemcpyDeviceToDevice, st));
-            });
-            s.x = keep.x, s.qr = keep.qr;
-        }
+        for (int g = 0; g < rn; g += kMaxPos)  // RoPE; the rows as BF16 into Kvs
+            stbl_hy_attn_rope(Qab + (size_t)g * NH * la, Kv + (size_t)g * la, Kvs + (size_t)g * la, table, nullptr, pos + g, std::min(kMaxPos, rn - g), NH, R,
+                              h.rope, st);
+        if (W.sparse) hy_pf_index_run(m, W, rn, pos, X, Qr, Gs, lds, gr, Pk);
         int nmax = 0;  // the most keys a position of the segment has
         for (int j = 0; j < rn; j++) {
             const int q = pos + j;
@@ -146,20 +128,16 @@ bool hy_pf_front_tc(stbl_model *m, PfState &p, int il, int j0, int sn) {
         gemm_heads(CUBLAS_OP_T, h.vdim, rn, R, kvb + (size_t)h.nope * R, R, (long long)(h.nope + h.vdim) * R, Ol16, NH * R, R, Vo, G, h.vdim);
         stbl_hy_tc_gate(AO, Vo, Gv, (size_t)rn * G, st);
         prod(W.o, UP, AO, rn);
-        groups([&](int g, int cnt, int j) {  // post_proj_norm with the iHC post; the second mixes; ffn_hc's post; pre_norm into p.xn
-            float *Sg = f.S + j * H;
-            CK(cudaMemcpyAsync(s.post, Pp + g / kMaxPos * slot, (size_t)cnt * c.hc * 4, cudaMemcpyDeviceToDevice, st));
-            if (m->fuse & 1) {
-                stbl_hy_norm_post(m->sub, Sg, Sg, UP + (size_t)g * D, W.proj_norm, s.post, c.hc, c.dim, c.eps, cnt, st);
-            } else {
-                stbl_hy_rms_norm(m->sub, c.dim, UP + (size_t)g * D, c.dim, W.proj_norm, cnt, c.dim, c.eps, st);
-                stbl_hy_ihc_post(Sg, Sg, m->sub, s.post, c.hc, c.dim, cnt, st);
-            }
-            mark(m, T_HC);
-            hy_mixes(m, s.pre, s.post, Sg, W.hc_fn[1], W.hc_scale[1], W.hc_base[1], 2 * c.hc, s.c.hc_mag, cnt);
-            CK(cudaMemcpyAsync(f.post + (size_t)j * c.hc, s.post, (size_t)cnt * c.hc * 4, cudaMemcpyDeviceToDevice, st));
-            hy_pre_norm(m, p.xn + (size_t)(r0 + g) * c.dim, m->t0, Sg, s.pre, W.post_norm, cnt);
-        });
+        // post_proj_norm with the iHC post; the second mixes, ffn_hc's post; pre_norm into p.xn
+        if (m->fuse & 1) {
+            stbl_hy_norm_post(T0, Sr, Sr, UP, W.proj_norm, Post, c.hc, c.dim, c.eps, rn, st);
+        } else {
+            stbl_hy_rms_norm(T0, c.dim, UP, c.dim, W.proj_norm, rn, c.dim, c.eps, st);
+            stbl_hy_ihc_post(Sr, Sr, T0, Post, c.hc, c.dim, rn, st);
+        }
+        mark(m, T_HC);
+        hy_mixes(m, Pre, f.post + (size_t)(j0 + r0) * c.hc, Sr, W.hc_fn[1], W.hc_scale[1], W.hc_base[1], 2 * c.hc, s.c.hc_mag, rn);
+        hy_pre_norm(m, p.xn + (size_t)r0 * c.dim, T0, Sr, Pre, W.post_norm, rn);
     }
     return true;
 #endif
