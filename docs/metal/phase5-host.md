@@ -21,18 +21,18 @@ If each draft is accepted with conditional probability p, expected tokens per fu
 
 ## Host verification
 
-Run from the repository root with C++17, Python and the project's Python runtime dependencies.
+Run from the repository root with C++17, Python and the project's Python runtime dependencies. These ran on Linux under WSL with g++ 13. The cache Makefile builds with `clang++` unless `CXX` is given, and the Mac's clang has not built this code.
 
 ```sh
-make -C stbl/metal/cache test-host test-sanitize
-make -C stbl/metal/engine test-host test-sanitize test-reference test-reference-sanitize
-make -C stbl/metal/engine test-rows test-rows-sanitize test-suite-entry test-server-entry test-suite-session
+make -C stbl/metal/cache CXX=g++ test-host test-sanitize
+make -C stbl/metal/engine CXX=g++ test-host test-sanitize test-reference test-reference-sanitize
+make -C stbl/metal/engine CXX=g++ test-rows test-rows-sanitize test-suite-entry test-server-entry test-suite-session
 ```
 
-- [The reference test](../../tests/metal/decode/test_host_decode.cpp) compares every recorded stage of 40 positions across widths 1 through 8 on a five-layer fixture. It checks every two-part split and all 264 combinations of width, retained count and six starting positions. Dropped inputs differ from the continuation. The checks cross the index budget, pooled group boundaries and both ring wraps. A save after a partial rollback folds only the surviving GDN inputs. A loaded sequence has no reversible suffix.
+- [The reference test](../../tests/metal/decode/test_host_decode.cpp) compares every recorded stage of 40 positions across widths 1 through 8 on a five-layer fixture. It checks every two-part split and all 264 combinations of width, retained count and six starting positions. Dropped inputs differ from the continuation. The checks cross the index budget, pooled group boundaries and both ring wraps. A save after a partial rollback folds only the surviving GDN inputs. A load that follows a forward ends it: a rollback is then refused.
 - [The cache test](../../tests/metal/cache/test_cache.cpp) holds two disjoint sets of 64 experts and eight additional pins. It checks quarantine and tests manifest order, duplicates, invalid keys, cold insertion, CRC failure and a full cache. The default stream still budgets one position per route.
 - [The server test](../../tests/metal/decode/test_server_entry.py) runs `serve.Engine` over a stand-in whose available symbols come from the Metal source. It exercises streamed tokens, a session switch, seeded sampling and a manifest round trip. Removing each new binding in turn fails construction before open.
-- [The C API test](../../tests/metal/decode/test_api.cpp) ran with a CPU stand-in for Metal and a four-layer converted fixture. Snapshots at positions 3 and 13 straddle its indexer budget of 8. The test compares continued tokens, full logits and serialized state, including reload into a different fitting context. It checks that a malformed file leaves the current sequence intact. The Metal format uses a layout checksum, catalog identity and CRC32C. It rejects CUDA sessions and omits future rows. The reference uses a separate layout.
+- [The C API test](../../tests/metal/decode/test_api.cpp) ran with a CPU stand-in for Metal and a four-layer converted fixture. Snapshots at positions 3 and 13 straddle its indexer budget of 8. The test compares continued tokens, full logits and serialized state, including reload into a different fitting context. A second model that never ran the sequence loads the session, takes one step and saves the same bytes as the first, which covers the blocks one step's logits do not read. Before the reload the first model feeds another token at position 0, so every saved row is overwritten, and a rollback is refused after the reset and after the load. The test checks that a malformed file leaves the current sequence intact. The Metal format uses a layout checksum, catalog identity and CRC32C. It rejects CUDA sessions and omits future rows. The reference uses a separate layout.
 - All 15 [no-GPU commands](../../CONTRIBUTING.md#tests) passed in WSL. Passing an ignored SIGINT into the old test children reproduced the seven interrupt failures, including the download stub falling through to `KeyError: 'sleep'`. Both CLI suites passed with that same inherited disposition after restoring the handler in the children. The launch conditions of the earlier Mac run remain unconfirmed.
 
 To reproduce the synthetic route check, run the following with seeds 1, 2 and 3. The prompt warms the cache separately. The output counts the union of experts per layer in first-use order and all pairs in the non-overlapping decode windows, including the short tail.
@@ -46,6 +46,8 @@ done
 ```
 
 These synthetic runs exercised 168 width and capacity combinations. At width eight each layer had 64 pairs and averaged 30.42 to 30.51 distinct experts. The simulator models LRU without prefetch. A cache with 10,240 slots still has to load a key the first time it appears.
+
+These traces check the simulator and are no input for the cost model. At 5,120 slots and width one they miss 35.8 to 36.1 lookups a token, where the [device missed 9.9](phase4-m5pro-decode.md) on real routes. The shared experts per layer follow from the `--reuse` value chosen here. Both numbers have to come from the three captured traces.
 
 To price a run, supply a JSON file with `step`, `fixed`, `pair`, `miss` and `draft` in milliseconds and arrays `dense` and `head` of eight times each, in width order.
 
