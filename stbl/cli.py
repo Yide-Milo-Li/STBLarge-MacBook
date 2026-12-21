@@ -22,7 +22,7 @@ A model that takes images gets its image libraries (Pillow) the first time `run`
 was installed and how large (image_deps.py); offline or when they cannot be installed, a line says what is missing and how to
 install it, and text works as before.
 Copies that are not read this time (too little free space or a directory that cannot be written to make them, a stale copy,
-another stblarge making them, a switch set to 0) leave the model running from its checkpoint's own weights, more slowly, and a
+another stblarge making them, STBL_CONVERT=0) leave the model running from its checkpoint's own weights, more slowly, and a
 notice at each start says so, each reason with what lets it read them (slow_reasons). `run` with a prompt answers it and exits;
 without one it is a chat in the terminal (chat_cli.py; /? lists its commands). `stblarge list` shows the models on this machine and whether each is ready. `stblarge doctor` checks the machine
 (and MODEL's files) for what the engine needs and changes nothing (doctor.py). `convert` makes the copies ahead of time.
@@ -611,19 +611,19 @@ def serve(argv):
     srv.main(prepare=Prepare(a))
 
 
-CONVERTERS = {  # the derived expert stores (core/derived_store.cu): converter, directory suffix, switch, what it holds
-    "f12": ("f12conv", ".f12", "STBL_F12", "The f12 form of a checkpoint's BF16 routed experts (stbl/f12conv.cpp)"),
-    "f11": ("f12conv", ".f11", "STBL_F11", "The F11 form of a checkpoint's BF16 routed experts (stbl/f12conv.cpp --format f11)"),
-    "ent": ("entconv", ".ent", "STBL_ENT", "The entropy-coded form of a checkpoint's FP8 routed experts (stbl/entconv.cpp)"),
+CONVERTERS = {  # the derived expert stores (core/derived_store.cu): converter, directory suffix, what it holds
+    "f12": ("f12conv", ".f12", "The f12 form of a checkpoint's BF16 routed experts (stbl/f12conv.cpp)"),
+    "f11": ("f12conv", ".f11", "The F11 form of a checkpoint's BF16 routed experts (stbl/f12conv.cpp --format f11)"),
+    "ent": ("entconv", ".ent", "The entropy-coded form of a checkpoint's FP8 routed experts (stbl/entconv.cpp)"),
 }
 
 
 def convert(kind, argv):
-    exe_name, ext, sw, what = CONVERTERS[kind]
+    exe_name, ext, what = CONVERTERS[kind]
     prog = f"stblarge {kind}-convert"
-    ap = argparse.ArgumentParser(prog=prog, description=f"{what} ({sw}), in a directory beside it by default.")
+    ap = argparse.ArgumentParser(prog=prog, description=f"{what}, in a directory beside it by default.")
     ap.add_argument("model", nargs="?", help="checkpoint directory or Hugging Face repo id")
-    ap.add_argument("--out", help=f"output directory (default: the checkpoint directory + {ext}, what {sw}=1 reads and a load without {sw} looks for, on the recipes that default to it)")
+    ap.add_argument("--out", help=f"output directory (default: the checkpoint directory + {ext}, where a load looks for it, on the models that read this copy, unless STBL_CONVERT=0)")
     ap.add_argument("--threads", type=int, default=os.cpu_count() or 8)
     ap.add_argument("--min-free-gb", type=float, default=100, help="free space to keep besides the output (default 100)")
     a = ap.parse_args(argv)
@@ -652,11 +652,11 @@ def convert(kind, argv):
 
 
 def entx_convert(argv):
-    ap = argparse.ArgumentParser(prog="stblarge entx-convert", description="The x64 layout of a checkpoint's STBL_ENT directory "
-                                 "(stbl/entxconv.cpp), which STBL_GDEC and STBL_GDEC_P7 read; in a directory beside it by default.")
+    ap = argparse.ArgumentParser(prog="stblarge entx-convert", description="The entropy-coded copy of a checkpoint's FP8 routed experts "
+                                 "in the layout the GPU decodes (stbl/entxconv.cpp), from ent-convert's; in a directory beside the checkpoint by default.")
     ap.add_argument("model", nargs="?", help="checkpoint directory or Hugging Face repo id")
-    ap.add_argument("--src", help="the STBL_ENT directory it converts (default: the checkpoint directory + .ent, ent-convert's)")
-    ap.add_argument("--out", help="output directory (default: the checkpoint directory + .entx64, what a GLM-5.3-Flash load without STBL_ENT looks for first)")
+    ap.add_argument("--src", help="the copy it converts (default: the checkpoint directory + .ent, ent-convert's)")
+    ap.add_argument("--out", help="output directory (default: the checkpoint directory + .entx64, where a GLM-5.3-Flash load looks first)")
     ap.add_argument("--threads", type=int, default=os.cpu_count() or 8)
     ap.add_argument("--min-free-gb", type=float, default=100, help="free space to keep besides the output (default 100)")
     a = ap.parse_args(argv)
@@ -874,7 +874,10 @@ def _switches(step):
 
 
 def _elsewhere(step):
-    """The switches of the step set in this environment to something other than "1" (the copy beside the checkpoint)."""
+    """The switches of the step set in this environment to something other than "1" (the copy beside the checkpoint);
+    STBL_CONVERT when it turned all of them off (switches.py)."""
+    if _switches(step) and os.environ.get("STBL_CONVERT") == "0":
+        return [("STBL_CONVERT", "0")]
     return [(v, os.environ[v]) for v in _switches(step) if os.environ.get(v) and os.environ[v] != "1"]
 
 
@@ -1049,7 +1052,9 @@ def switch_off(steps):
 
 
 def _off(step):
-    """The step's switches set to 0 here (the copy turned off)."""
+    """The step's switches set to 0 here (the copy turned off); STBL_CONVERT when that turned all of them off (switches.py)."""
+    if _switches(step) and os.environ.get("STBL_CONVERT") == "0":
+        return ["STBL_CONVERT"]
     return [v for v in _switches(step) if os.environ.get(v) == "0"]
 
 

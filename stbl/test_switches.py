@@ -8,6 +8,8 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import cli  # noqa: E402
+import model_registry  # noqa: E402
 import session_files  # noqa: E402
 import switches  # noqa: E402
 
@@ -53,6 +55,16 @@ same({"STBL_VISION": "0"}, V0)
 same({"STBL_VISION": "auto"}, {"STBL_VISION": "auto"})
 same({"STBL_HY_IMAGES": "1"}, {"STBL_HY_IMAGES": "1"})
 same({"STBL_VISION": "0", "STBL_GLM_IMAGES": "1"}, V0, "STBL_GLM_IMAGES=1 does not count")
+OFF = {k: "0" for k in ("STBL_ENT", "STBL_F12", "STBL_F11", "STBL_F12_RES", "STBL_F11_RES")}
+same({"STBL_CONVERT": "0"}, OFF)
+same({"STBL_CONVERT": "1"}, {})
+same({"STBL_CONVERT": "1", "STBL_F11": "/x/copy.f11"}, {"STBL_F11": "/x/copy.f11"})
+same({"STBL_CONVERT": "0", "STBL_F11": "/x/copy.f11"}, OFF, "STBL_F11=/x/copy.f11 does not count")
+same({"STBL_CONVERT": "1", "STBL_ENT": "0"}, {"STBL_ENT": ""}, "STBL_ENT=0 does not count")
+same({"STBL_F12": "0"}, {"STBL_F12": "0"})
+sw = {x for v in model_registry.MODELS.values() for y in v.get("variants", [v]) for s in y.get("convert", []) for x in cli._switches(s)}
+check("STBL_CONVERT=0 turns off every copy a model.json lists", all(any(x in switches.COPIES for x in cli._switches(s)) for v in
+      model_registry.MODELS.values() for y in v.get("variants", [v]) for s in y.get("convert", [])), f"{sorted(sw)}")
 t = switches.told("STBL_DSPARK: x has no draft head")
 check("the load's error for a model without a draft head", t == "STBL_DRAFT: x has no draft head: set STBL_DRAFT=0 to run it without one", t)
 
@@ -89,7 +101,6 @@ def main_env(main, argv, **env):
     return got
 
 
-import cli  # noqa: E402
 import run  # noqa: E402
 import serve  # noqa: E402
 for name, main, argv in (("stblarge run", cli.main, ["stblarge", "run", "--help"]), ("stblarge serve", cli.main, ["stblarge", "serve", "--help"]),

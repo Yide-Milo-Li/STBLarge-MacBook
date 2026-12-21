@@ -367,6 +367,15 @@ c, r, _ = rows(Fake("q35off"), q)
 del os.environ["STBL_F11"]
 check("a copy switched off (STBL_F11=0): warn, which switch and to leave it out", c == 1 and r["copies"]["status"] == "warn"
       and "STBL_F11=0 is set here, which turns off the f11 copy" in r["copies"]["now"] and "leave out STBL_F11" in r["copies"]["fix"], r["copies"])
+import switches  # noqa: E402
+keep_env = dict(os.environ)
+os.environ["STBL_CONVERT"] = "0"
+switches.apply()
+c, r, _ = rows(Fake("q35conv"), q)
+os.environ.clear()
+os.environ.update(keep_env)
+check("every copy switched off (STBL_CONVERT=0): warn, one reason", c == 1 and r["copies"]["status"] == "warn" and "STBL_F1" not in str(r["copies"])
+      and "STBL_CONVERT=0 is set here, which turns off the f11, f11res copies" in r["copies"]["now"] and "leave out STBL_CONVERT" in r["copies"]["fix"], r["copies"])
 import fcntl  # noqa: E402
 held = os.open(q, os.O_RDONLY)
 fcntl.flock(held, fcntl.LOCK_EX)  # (as another stblarge making them)

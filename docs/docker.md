@@ -57,7 +57,7 @@ Not needed: `--privileged`, `--ipc=host`, `--shm-size`, extra capabilities.
 
 ## Converted copies
 
-A model that needs conversion reads its converted copies from the directories beside `M` (`M` followed by the copy's suffix, such as `M.f11`). With `M` mounted read-only, the server cannot make them. When they are missing, it runs from the model's original weights, more slowly than with them, and says so in a notice at each start, in its `listening on` line, and in the `warning` field of `/health`. To run with them, run `stblarge convert "$M"` once on the host, then also mount each copy at the same path (`-v "$M.f11:$M.f11:ro"`, one for each copy the notice names).
+A model that needs conversion reads its converted copies from the directories beside `M` (`M` followed by the copy's suffix, such as `M.f11`). With `M` mounted read-only, the server cannot make them. When they are missing, it runs from the model's original weights, more slowly than with them, and says so in a notice at each start, in its `listening on` line, and in the `warning` field of `/health`. To run with them, run `stblarge convert "$M"` once on the host, then also mount each copy at the same path (`-v "$M.f11:$M.f11:ro"`, one for each copy the notice names). With `STBL_CONVERT=0` set (`-e STBL_CONVERT=0`), no copy is made or read.
 
 ## Memory
 
