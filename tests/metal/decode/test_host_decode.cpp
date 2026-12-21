@@ -786,6 +786,13 @@ static void test_forwards(Model &m, const std::vector<int64_t> &ids, const Recor
         decoder.load_state(42, saved);
         chunk(prefix + 3, 8, nullptr);
         CHECK(decoder.save_state(42) == after);
+        // A load ends the forward before it: none of its positions can be kept or dropped.
+        decoder.load_state(42, saved);
+        chunk(prefix + 3, 8, nullptr);
+        decoder.load_state(42, saved);
+        CHECK(!decoder.rollback(1, err) && decoder.position() == int64_t(prefix + 3));
+        chunk(prefix + 3, 8, nullptr);
+        CHECK(decoder.save_state(42) == after);
     }
 }
 

@@ -85,7 +85,7 @@ static std::vector<uint8_t> save(stbl_model *m) {
 }
 
 static void test_state(const std::string &ckpt, const std::vector<int> &ids, int pos) {
-    std::vector<uint8_t> saved;
+    std::vector<uint8_t> saved, after;
     std::vector<uint64_t> keys;
     int next;
     std::vector<float> logits;
@@ -98,7 +98,7 @@ static void test_state(const std::string &ckpt, const std::vector<int> &ids, int
         check(stbl_state_save(m, saved.data(), saved.size() - 1) < 0, "short destination");
         logits.resize(stbl_vocab(m));
         next = stbl_step(m, ids[pos], logits.data());
-        const auto after = save(m);
+        after = save(m);
         check(next >= 0 && stbl_pos(m) == pos + 1, "step after save");
         const auto reject = [&](const void *data, size_t len, const char *why) {
             check(stbl_state_load(m, data, len) < 0 && has(stbl_error(m), why), std::string("bad session: ") + why);
@@ -121,8 +121,13 @@ static void test_state(const std::string &ckpt, const std::vector<int> &ids, int
         check(!keys.empty() && stbl_cache_keys(m, keys.data(), keys.size()) == int(keys.size()), "manifest");
         stbl_reset(m);
         check(!stbl_pos(m) && stbl_cache_keys(m, nullptr, 0) == int(keys.size()), "reset lost the cache");
+        // The step before the reset left one position a rollback could keep.
+        check(stbl_rollback(m, 1) < 0, "a rollback kept a position of the sequence before the reset");
+        // Another token at position 0: every row a session holds now differs from the saved
+        // one, and the engine has a forward of one position again, which the load must forget.
+        check(stbl_step(m, (ids[0] + 1) % stbl_vocab(m), nullptr) >= 0 && stbl_pos(m) == 1, "step before the reload");
         check(stbl_state_load(m, saved.data(), saved.size()) == 0 && stbl_pos(m) == pos, "reload");
-        check(stbl_rollback(m, 1) < 0, "rollback before a loaded state");
+        check(stbl_rollback(m, 1) < 0, "a rollback kept a position of the forward before the load");
         std::vector<float> got(logits.size());
         check(stbl_step(m, ids[pos], got.data()) == next && !memcmp(got.data(), logits.data(), got.size() * 4)
               && save(m) == after, "state, token or logits changed on continuation");
@@ -136,6 +141,10 @@ static void test_state(const std::string &ckpt, const std::vector<int> &ids, int
         std::vector<float> got(logits.size());
         check(stbl_step(b.m, ids[pos], got.data()) == next && !memcmp(got.data(), logits.data(), got.size() * 4),
               "changed context changed the continuation");
+        // A model that never ran the sequence has only what the session carried. The logits of
+        // one step do not read every block: the index projections of an open group are read
+        // when the group closes, so the state after the step is compared as well.
+        check(save(b.m) == after, "a session loaded into another model continued to another state");
     }
     Opened small(ckpt, pos - 1, 64);
     check(stbl_state_load(small.m, saved.data(), saved.size()) < 0 && has(stbl_error(small.m), "context"), "short context");
