@@ -23,10 +23,10 @@
 // STBL_PF_PARTS=<letters> (with STBL_PF_FAST 3 or more): exactly these parts on top of mode 3's dense linears, whatever the mode;
 // STBL_PF_PLAIN=<letters>: the mode's (or STBL_PF_PARTS's) parts less these (to take one apart).
 // The parts 1 and 3 change which terms the output has, not only their precision or order: 1 the routed experts of every MoE model
-// (core/prefill_pass.cu: a position keeps its top k0 = STBL_PF_K0 or 3 and its later ones that some position's top k0 holds, so the pass
-// reads no other expert; the kept ones' weights by the model's rule over them), 3 DeepSeek-V4.1's index picks of the prefill's attention cut
-// to the top STBL_PF_IDX_TOPK or 256. A model without the part says so once. STBL_PF_FN=1 changes what 1 leaves out and how it weights the rest
-// (pff_fn).
+// (core/prefill_pass.cu pf_route_less: a position keeps its top 2 and its later ones that some position's top 2 holds, a layer's key rows --
+// the request's last kPfKeyRows positions and the context's first kPfKeyRows -- all their routed experts and every row the ones those hold,
+// so the pass reads no other expert; a row's kept experts weighted as it routes them, the left-out ones' weight dropped), 3 DeepSeek-V4.1's
+// index picks of the prefill's attention cut to the top STBL_PF_IDX_TOPK or 256. A model without the part says so once.
 // A layer's converted weights live in an arena (STBL_PF_FAST_GIB, default 2) that is emptied at each layer; a linear that does not
 // fit takes the exact kernels. Modes 1 .. 6: a pass of fewer than 32 positions (the last pass of a long prompt) takes the exact
 // kernels for its dense linears (said once); from 7 every length takes the mode. Prompts of fewer than STBL_PF_MIN positions, and
@@ -64,7 +64,7 @@ enum : uint64_t {
     kPfpEncQ = (uint64_t)1 << 26,      // Q: with n, wq_b's, wo_b's and the shared expert's w2's inputs quantized straight into their codes (stbl_pf_rq_codes)
     kPfpHostTop = (uint64_t)1 << 27,   // H: each sub-chunk's routing top k on a host thread while the GPU runs on (core/prefill_pass.cu; the same lists)
     kPfpMx8w = (uint64_t)1 << 28,      // W: with n, the FP8 linears through kernels_pfmx8w.cu where it takes the shape (every bit of n's)
-    kPfpOea = (uint64_t)1 << 29,       // 1: each position's top k0 routed experts, and of its later ones those some position's top k0 holds (pff_k0; changes the output)
+    kPfpOea = (uint64_t)1 << 29,       // 1: each position's top k0 routed experts, and of its later ones those some position's top k0 or a key row holds (pff_k0; changes the output)
     kPfpTop = (uint64_t)1 << 30,       // 3: the index picks of the prefill's attention cut to the top 256 (pff_ktop; DeepSeek-V4.1; changes the output)
     kPfpW16 = (uint64_t)1 << 31,       // D: with W, wq_b's, wo_a's and the shared expert's w1 and w3 outputs in BF16, read by BF16 readers (kernels_pfw16.cu;
                                        // every bit of W's)
@@ -233,8 +233,9 @@ void pff_valid(int mode) {
                                  "with the BF16 matrices as BF16 GEMMs, 4 as 3 with the attention and the experts on the tensor cores, "
                                  "5 as 4 with the mHC mixes as an FP32 GEMM, 6 as 5 with the indexer on BF16 MMAs, 7 as 6 with the FP8 linears "
                                  "on block-scaled FP8 MMAs over the whole pass, 8 as 7 with the mHC mixes in the stream's pass, 9 as 8 with the "
-                                 "attention as an online softmax, 10 as 9 with the layer's router as a GEMM, 11 as 10 with each position's top "
-                                 "STBL_PF_K0 (3) routed experts and the later ones the pass reads anyway, 12 as 11 with the index picks cut to the top "
+                                 "attention as an online softmax, 10 as 9 with the layer's router as a GEMM, 11 as 10 with each position's top 2 "
+                                 "routed experts (the two ends' 32 positions all of theirs) and the later ones the pass reads anyway, 12 as 11 with "
+                                 "the index picks cut to the top "
                                  "STBL_PF_IDX_TOPK (256))");
 }
 
@@ -1315,42 +1316,24 @@ void pff_route_diag_flush() {}
 void pff_zero_pairs(stbl_model *, uint16_t *, const std::vector<int> &, int) {}
 #endif
 
-// STBL_PF_PARTS 1 (core/prefill_pass.cu): the ranks every position of a layer keeps for sure, k0 (STBL_PF_K0, 1 or more; 3 when not set);
-// K (every rank: the part off, k0 not below K, or a split pass -- cluster support, whose worker routes its own pairs) otherwise.
-// STBL_PF_FN=1 (with 1; 0, not set: off; changes the output): a layer's key rows -- the request's last kPfFnRows positions and the context's
-// first kPfFnRows -- keep all their routed experts, and every row the ones those hold; a row's kept experts are weighted as it routes them
-// (the left-out ones' weight dropped), not over the kept ones; k0 2 when STBL_PF_K0 is not set (core/prefill_pass.cu pf_route_less).
-constexpr int kPfFnRows = 32;
-bool pff_fn() {
-    static const bool on = [] {
-        const char *e = getenv("STBL_PF_FN");
-        if (!e || !e[0]) return false;
-        if (strcmp(e, "0") && strcmp(e, "1")) throw std::runtime_error(std::string("STBL_PF_FN=") + e + ": 0 (off) or 1");
-        if (e[0] == '1')
-            fprintf(stderr, "stbl: STBL_PF_FN=1: with part 1, the two ends' %d rows keep all their routed experts, the kept weights as routed "
-                    "(changes the output; said once)\n", kPfFnRows);
-        return e[0] == '1';
-    }();
-    return on && pff_part(kPfpOea);
-}
-// FN's key rows: is position q of a request ending at end one of them
-bool pff_fn_key(int64_t q, int64_t end) { return q >= end - kPfFnRows || q < kPfFnRows; }
+// STBL_PF_PARTS 1 (core/prefill_pass.cu): the ranks every position of a layer keeps for sure, k0 = kPfK0; K (every rank: the part off,
+// kPfK0 not below K, or a split pass -- cluster support, whose worker routes its own pairs) otherwise. With k0 below K, a layer's key rows --
+// the request's last kPfKeyRows positions and the context's first kPfKeyRows (pff_key_row) -- keep all their routed experts, and every row
+// the ones those hold; a row's kept experts are weighted as it routes them (the left-out ones' weight dropped), not over the kept ones
+// (core/prefill_pass.cu pf_route_less).
+constexpr int kPfK0 = 2, kPfKeyRows = 32;
+// part 1's key rows: is position q of a request ending at end one of them
+bool pff_key_row(int64_t q, int64_t end) { return q >= end - kPfKeyRows || q < kPfKeyRows; }
 
 int pff_k0(int K, bool split) {
     if (!pff_part(kPfpOea)) return K;
-    static const int env = [] {
-        const char *e = getenv("STBL_PF_K0");
-        if (!e || !e[0]) return pff_fn() ? 2 : 3;
-        if (atoi(e) < 1) throw std::runtime_error(std::string("STBL_PF_K0=") + e + ": the ranks a position keeps, 1 or more");
-        return atoi(e);
-    }();
     static bool said = false;
     if (!said)
-        fprintf(stderr, "stbl: STBL_PF_PARTS 1: each position's top %d of its %d routed experts%s (said once)\n", env, K,
-                split ? ": not in a split pass, whose worker routes its pairs" : env >= K ? ": all of them"
-                                                                                  : ", and the later ones some position's top holds");
+        fprintf(stderr, "stbl: STBL_PF_PARTS 1: each position's top %d of its %d routed experts%s (said once)\n", kPfK0, K,
+                split ? ": not in a split pass, whose worker routes its pairs" : kPfK0 >= K ? ": all of them"
+                : ", the later ones some position's top holds, and the two ends' 32 positions all of theirs");
     said = true;
-    return split || env >= K ? K : env;
+    return split || kPfK0 >= K ? K : kPfK0;
 }
 
 // STBL_PF_PARTS 3 (models/deepseek_v41): the index picks a query of the prefill's attention takes, STBL_PF_IDX_TOPK (1 .. dflt) or 256 (at most
