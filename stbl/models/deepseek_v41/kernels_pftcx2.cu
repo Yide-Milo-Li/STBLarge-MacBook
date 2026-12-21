@@ -11,7 +11,7 @@
 //      128 of an item, the rest 64 or 32 (64 + 32 above 64, 128 above 96).
 // Without s every tile is 64 columns wide (the list, no empty CTAs); without r the weights go through dec4e as in kernels_pftcx.cu.
 // r takes the 128-column tiles only: on the 64- and 32-column ones (a 16-byte slot per 8 code bytes, few columns a weight block feeds) it
-// ran slower than dec4e; those take this kernel without r (STBL_PF_TCX2_RALL=1: r on every width, to compare).
+// ran slower than dec4e; those take this kernel without r.
 // A K stage is 2 blocks; 3 stages in flight (2 for 128 columns), the scales of a stage pair in a 2-slot ring (a 4-byte copy covers 4
 // blocks). 8 warps of 32 rows x NC/2 columns; the weights prefetched into L2 12 blocks ahead.
 // STBL_PF_TCX2_CHECK=1: every group also through kernels_pftcx.cu (its buffers and input codes too), eo compared value by value and
@@ -478,13 +478,6 @@ bool check_on() {
     }();
     return v;
 }
-bool rall_env() {
-    static const bool v = [] {
-        const char *e = getenv("STBL_PF_TCX2_RALL");
-        return e && e[0] && atoi(e) != 0;
-    }();
-    return v;
-}
 
 bool hw_ok() {
     static int ok = -1;
@@ -519,18 +512,13 @@ void launch_w(Args &a, const std::vector<uint32_t> &tl, cudaStream_t st) {
     a.rows = GU ? a.inter / (kM / 2) : a.dim / kM;
     launch(k_tcx2<GU, NC, E2>, dim3((unsigned)(a.rows * a.ntiles)), 256, Lay<NC, E2>::Smem, st, a);
 }
-// E2 (r): the 128-column tiles through it, the narrower ones without it unless STBL_PF_TCX2_RALL (NE2: theirs).
-template <bool E2, bool NE2>
-void run_w(Args &a, const std::vector<uint32_t> (&tl)[3], const uint8_t *xc, const uint8_t *xs, cudaStream_t st) {
-    a.xc = xc, a.xs = xs;
-    launch_w<true, 128, E2>(a, tl[0], st), launch_w<true, 64, NE2>(a, tl[1], st), launch_w<true, 32, NE2>(a, tl[2], st);
-    a.xc = g_bufs.mc, a.xs = g_bufs.ms;
-    launch_w<false, 128, E2>(a, tl[0], st), launch_w<false, 64, NE2>(a, tl[1], st), launch_w<false, 32, NE2>(a, tl[2], st);
-}
+// E2 (r): the 128-column tiles through it, the narrower ones without it.
 template <bool E2>
 void run_all(Args &a, const std::vector<uint32_t> (&tl)[3], const uint8_t *xc, const uint8_t *xs, cudaStream_t st) {
-    if (E2 && !rall_env()) run_w<E2, false>(a, tl, xc, xs, st);
-    else run_w<E2, E2>(a, tl, xc, xs, st);
+    a.xc = xc, a.xs = xs;
+    launch_w<true, 128, E2>(a, tl[0], st), launch_w<true, 64, false>(a, tl[1], st), launch_w<true, 32, false>(a, tl[2], st);
+    a.xc = g_bufs.mc, a.xs = g_bufs.ms;
+    launch_w<false, 128, E2>(a, tl[0], st), launch_w<false, 64, false>(a, tl[1], st), launch_w<false, 32, false>(a, tl[2], st);
 }
 
 }  // namespace x2
@@ -612,7 +600,7 @@ int stbl_pf_tcx2_experts(const uint8_t *const *slot, const int *q0, const int *c
         fprintf(stderr, "stbl: STBL_PF_PARTS r/s: DeepSeek's routed experts: r %s (E2M1 through ldmatrix into the mixed MMA), s %s (tiles by width), "
                         "group 1%s%s (every bit of kernels_pftcx.cu's; said once)\n",
                 (flags & 1) ? "on" : "off", (flags & 2) ? "on" : "off", x2::check_on() ? ", STBL_PF_TCX2_CHECK on" : "",
-                !(flags & 1) ? "" : x2::rall_env() ? ", r on every width (STBL_PF_TCX2_RALL)" : ", r on the 128-column tiles");
+                (flags & 1) ? ", r on the 128-column tiles" : "");
         atexit(x2::at_exit);
     }
     bf.said = true;
