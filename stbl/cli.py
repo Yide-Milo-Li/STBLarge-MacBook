@@ -798,11 +798,9 @@ def list_models(argv):
         rows.append((repo or os.path.basename(d), d, t, file_bytes(d) / 1e9, copies, ready))
     if not rows:
         print(f"No models here (looked in the models' directories and {hub_cache()}). stblarge run REPO_ID downloads one.")
-        return
     for name, d, t, gb, copies, ready in rows:
         print(f"{name}\n  path    {d}\n  model   {t}, {gb:.1f} GB\n  copies  {copies}\n  ready   {ready}")
-    if not os.path.isfile(os.path.join(HERE, "libstbl.so")):
-        print(f"The engine library is not built yet: make -C {HERE}")
+    print("engine: " + backends.pick().line())  # the library run and serve use here
 
 
 # stblarge convert makes a model's copies from its recipe: model.json's "convert", the steps in order. A step:
