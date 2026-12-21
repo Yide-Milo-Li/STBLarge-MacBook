@@ -88,7 +88,7 @@ void pf_cone_plan(stbl_model *m, PfState &p, int n) {
     }
     static bool said = false, said_z = false;
     if (!said && any) fprintf(stderr, "stbl: STBL_PF_PARTS C: each layer only the rows later layers, the state and the heads read (said once)\n");
-    if (!said && !any) fprintf(stderr, "stbl: STBL_PF_PARTS C: %s reads every row of every layer: no cone (said once)\n", m->recipe->name());
+    if (!said && !any && pff_mode() > 0) fprintf(stderr, "stbl: STBL_PF_PARTS C: %s reads every row of every layer: no cone (said once)\n", m->recipe->name());
     said = true;
     if (ced && !said_z && tz)
         fprintf(stderr, "stbl: STBL_PF_PARTS Z: from layer %d on, a request's last %d positions only, each window from the first of them (STBL_PF_CED=%d; "
