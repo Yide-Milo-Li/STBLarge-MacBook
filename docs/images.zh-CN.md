@@ -24,6 +24,7 @@ curl -s http://127.0.0.1:8008/v1/chat/completions -H 'Content-Type: application/
 **限制。**
 
 - 一次只处理一个带图的请求，即 `--parallel 1`（默认）。`--parallel` 大于 1 只能用在有序列槽的模型上：Qwen3.8-Flash-Next（`Qwen/Qwen3.8-Flash-Next` 与 `local-inference-lab/Qwen3.8-Flash-Next-NVFP4`）与 Qwen4-35B-A3B；在那里，带图的请求返回 400，报错里点名 `--parallel`。
+- `--max-images N` 限制一个请求里最多几张图，前面各轮带的也算：超过返回 400。默认不限。
 - 视频与音频部件返回 400。
 - 一张图的 base64 最多 33,554,432 个字符，动图 GIF 或 WebP 返回 400。
 - 比模型图片处理器给模型的尺寸更大的图，照官方处理器的做法先缩小。收图时看当时空闲的内存放不放得下它的解码与缩放；放不下就返回 400，报错写明这张图要多少、现在空着多少。`--reserve` 调大能多留内存。

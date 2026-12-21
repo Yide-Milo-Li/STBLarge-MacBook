@@ -958,6 +958,7 @@ class Engine:
         self.accept_ratio = getattr(a, "draft_accept_ratio", 1.0)                    # ratio_of() when the request does not say
         self.mid_system = getattr(a, "mid_system", "inline")                         # place_system()
         self.mid_keeps = keeps_mid_system(self.E)
+        self.max_images = getattr(a, "max_images", None)                             # images_of(): None, no bound
         self.dev_keeps, dev_how = keeps_developer(self.E)                            # placed()
         err = ctypes.create_string_buffer(512)
         os.environ.setdefault("STBL_STATE_DIR", a.state_dir)  # the engine's calib.json goes beside the saved sessions
@@ -1783,6 +1784,8 @@ class Engine:
         srcs = mod.sources(msgs) if mod is not None else []
         if not srcs:
             return []
+        if self.max_images is not None and len(srcs) > self.max_images:  # before any is decoded (vLLM's words)
+            raise ValueError(f"At most {self.max_images} image(s) may be provided in one prompt: this one has {len(srcs)} (--max-images).")
         if self.vis is None:
             why = model_registry.images_refused(CKPT)
             if why:
@@ -3470,6 +3473,8 @@ def main(prepare=None):
                          "in JSON, less while the free memory does not take that much read and parsed)")
     ap.add_argument("--max-n", type=int, default=32, metavar="N",
                     help="the most choices a chat request's n asks for (generated one after another; default 32)")
+    ap.add_argument("--max-images", type=int, metavar="N",
+                    help="the most images one request's messages hold, earlier turns' included; more is a 400 (default: no bound)")
     ap.add_argument("--socket-timeout-s", type=float, default=300, metavar="S",
                     help="a connection that sends or takes nothing for S seconds is closed (a slow or stalled client; "
                          "default 300, 0: never)")
@@ -3483,6 +3488,8 @@ def main(prepare=None):
         ap.error("--parallel N: 1 <= N <= 64 (the engine's most sequence slots); --max-queue N: N >= 0")
     if (a.max_body_mib is not None and a.max_body_mib <= 0) or a.max_n < 1 or a.socket_timeout_s < 0:
         ap.error("--max-body-mib MIB: above 0; --max-n N: N >= 1; --socket-timeout-s S: S >= 0")
+    if a.max_images is not None and a.max_images < 0:
+        ap.error("--max-images N: N >= 0")
     a.session_disk_gib, why = session_disk(a.session_disk_gib, a.parallel)
     if why:
         ap.error(why)
