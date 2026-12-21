@@ -10,7 +10,8 @@
 // is, a wv12 / F11 one decoded to BF16 in the arena) and its inputs rounded to BF16, a BF16 GEMM with FP32 accumulation. The same
 // numbers as 2's where the inputs hold BF16 values; STBL_PF_FAST_XCHECK=1 gives, for each product, how many do not.
 // STBL_PF_FAST=4: as 3, and the parts a recipe moves onto the tensor cores (pff_part: kPfpAttn the attention, DeepSeek-V4.1
-// ops/pf_tc.cu, Hy4 models/hy_v4_flash/prefill_tc.cu; kPfpExperts the routed experts): BF16 MMAs or GEMMs with FP32 accumulation.
+// ops/pf_tc.cu, Hy4 models/hy_v4_flash/prefill_tc.cu, the Qwen recipe models/qwen4_exp/prefill_tc.cu; kPfpExperts the routed experts): BF16
+// MMAs or GEMMs with FP32 accumulation.
 // STBL_PF_FAST=5 .. 12: each the one before and one part more: 5 DeepSeek-V4.1's mHC mixes' hc_fn product (F32 weights, as they are)
 // as a strict FP32 GEMM, 6 its indexer's q . k on BF16 MMAs, 7 its FP8 linears on block-scaled FP8 MMAs over the whole pass (n: the
 // weights' codes and scales as they are, the products of mode 1's added in another order; with STBL_PF_SUB not set, sub-chunks of

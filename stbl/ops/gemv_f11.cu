@@ -474,4 +474,10 @@ int stbl_f11_decode(uint16_t *out, const void *blk, int rows, int k, const uint8
     return 1;
 }
 
+int stbl_f11_decode_k(uint16_t *out, const void *blk, int rows, int k, const uint8_t *esc, cudaStream_t st) {
+    if (!f11::shape_k(rows, k) || !esc || (((uintptr_t)blk | (uintptr_t)out) & 15) || ((uintptr_t)esc & 3)) return 0;
+    launch(k_f11_dec_k, GRID(rows * 8, 256), 256, 0, st, out, (const uint8_t *)blk, esc, rows, k);
+    return 1;
+}
+
 }  // extern "C"

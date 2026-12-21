@@ -10,6 +10,7 @@
 // (qw_bf16_gemv).
 
 void qw_bf16_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st) {
+    if (pff_part(kPfpExperts) && qw_experts_tc(m, p, xs, b, st)) return;  // STBL_PF_FAST=4 (prefill_tc.cu)
     const int D = m->c.dim, I = m->c.inter, GI = 2 * I, run = std::max(1, p.pairs_cap / 4);
     // STBL_QW_PF_XBATCH=1 (kernels_xbq.cu): the items of kQwXbMin pairs or more by the batched kernel, each column bit for bit the same;
     // the experts' form: BF16 rows, f12 blocks (STBL_F12) or F11 blocks (STBL_F11, m->f12->f11)

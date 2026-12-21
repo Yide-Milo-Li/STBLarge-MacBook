@@ -32,7 +32,7 @@ Each mode is the one before it and one part more.
 | 1 | the FP8 linears (and DeepSeek's grouped attention output projection) as BF16 GEMMs | DeepSeek-V4.1, Qwen3.8's NVFP4 weights (their MXFP8 projections), NemoChonk-Nano |
 | 2 | the BF16 and F32 linears as FP32 GEMMs | all |
 | 3 | the BF16 matrices (BF16, wv12, F11) as BF16 GEMMs in place of FP32 ones | all |
-| 4 | the attention and the routed experts on the tensor cores | DeepSeek-V4.1, Hy4 |
+| 4 | the attention and the routed experts on the tensor cores | DeepSeek-V4.1, Hy4, Qwen3.8, Qwen4-35B-A3B |
 | 5 | the product that gives the mHC mixing coefficients, as a strict FP32 GEMM | DeepSeek-V4.1 |
 | 6 | the attention indexer's scores on BF16 MMAs | DeepSeek-V4.1 |
 | 7 | the FP8 linears on block-scaled FP8 MMAs, from the weights' own codes and scales | DeepSeek-V4.1 |
@@ -62,6 +62,9 @@ speeds, are in [nemochonk.md](nemochonk.md#stbl_pf_fast).
 | DeepSeek-V4.1 | routed experts | block-scaled FP8 MMAs on the experts' own codes (`kernels_pftcx.cu`) |
 | Hy4 | attention | its dense products as BF16 GEMMs, its scores and weighted sums on BF16 MMAs (`prefill_tc.cu`); a sequence with images keeps the exact attention |
 | Hy4 | routed experts (gate_up, down) | one BF16 GEMM an expert on its slot's BF16 weights (`pf_gather16.cu`); with a packed `.f12` copy, an expert of more than 64 pairs is decoded to BF16 first and the others keep that copy's exact kernels |
+| Qwen3.8, Qwen4-35B-A3B | attention of the full-attention layers | BF16 MMAs over the tokens each position selects, a block a position and KV head (`qw_pftc.cu`); the linear-attention layers keep their exact recurrence |
+| Qwen3.8 (BF16), Qwen4-35B-A3B | routed experts (gate_up, down) | one BF16 GEMM an expert, on its BF16 weights or on its `.f11` block decoded to them |
+| Qwen3.8's NVFP4 weights | routed experts (gate, up, down) | one BF16 GEMM a projection: a 4-bit code times its block's scale is a BF16 value, for the weights and for the inputs, which the model's own rule quantizes |
 
 ### Parts that change no output bit
 
@@ -168,6 +171,7 @@ run):
 | `stbl/models/hy_v4_flash/prefill.cu`, `prefill_tc.cu`, `res_copy_pf.cu`, `res2_copy_pf.cu` | Hy4: its BF16 and wv12 products (`hy_pff`), mode 4's attention and experts |
 | `stbl/models/glm5_next/prefill.cu`, `res_copy_pf.cu` | GLM: the KDA projections' BF16 and wv12 products (`glm_pf_gemv`) |
 | `stbl/models/qwen4_exp/prefill_fast.cu` | Qwen3.8 and Qwen4-35B-A3B: the prefill's copies of a sub-chunk's steps (`qw_pf_lin`, `qw_pf_lin_group`); the decode path's functions are not touched |
+| `stbl/models/qwen4_exp/prefill_tc.cu`, `stbl/qw_pftc.cu` | the same models: mode 4's attention and experts, and their kernels |
 | `stbl/models/inkling2/prefill.cu`, `stbl/models/mistral_large5/prefill_fast.cu` | Inkling 2 and NemoChonk-Nano |
 | `stbl/core/optlib.h`, `stbl/core/optlib.cu` | cuBLAS as an optional library |
 

@@ -204,6 +204,27 @@ __attribute__((visibility("hidden"))) int stbl_qw_shpipe_forget(void);
 void stbl_qw_dspec(int *out, float *vals, const void *q6, const float *xq, const int *ids, int n, int all, int k, float *scratch,
                    cudaStream_t st);
 
+// ---- STBL_PF_FAST=4 (stbl/qw_pftc.cu, linked last; models/qwen4_exp/prefill_tc.cu): the layer-wise prefill's routed experts of the
+// 4-bit checkpoint as BF16 GEMM operands, and QSA's attention of n positions a launch.
+// A run's experts: item e's slot, its pairs q0[e] .. q0[e + 1] - 1 of the run's (at most 64 items).
+#define KQ_QWTC_ITEMS 64
+typedef struct {
+    const uint8_t *slot[KQ_QWTC_ITEMS];
+    int q0[KQ_QWTC_ITEMS + 1];
+    int ne;
+} QwTcItems;
+// NVFP4 weights [rows][k] (codes [rows][k / 2], 8-byte aligned; scales [rows][k / 16]) as BF16 into d (16-byte aligned): exact.
+void stbl_qwtc_nv_weights(uint16_t *d, const uint8_t *codes, const uint8_t *scales, int rows, int k, cudaStream_t st);
+// Pair q's input row x + (xi ? xi[q] : q) ldx quantized as the official rule does with its expert's input_scale of projection proj (0
+// gate, 1 up, 2 down), code times block scale as BF16 (exact) into d [q][k].
+void stbl_qwtc_nv_inputs(uint16_t *d, const float *x, const int *xi, int ldx, int k, int q, const QwTcItems *t, int proj, cudaStream_t st);
+// y [q][rows] times each pair's alpha (fc2 0: the gate's on the first half of the rows, the up's on the second; 1: the down's), to BF16.
+void stbl_qwtc_nv_finish(float *y, int rows, int q, const QwTcItems *t, int fc2, cudaStream_t st);
+// o [n][qh][256] of n positions over their selections sel [n][KQ_SEL_CAP] / nsel (ascending), as stbl_qw_qsa_attn's sdpa form on BF16
+// caches but for the order of the additions.
+void stbl_qwtc_qsa(float *o, const float *q, const float *gate, const void *kc, const void *vc, const int *sel, const int *nsel, int n, int qh,
+                   cudaStream_t st);
+
 #ifdef __cplusplus
 }
 #endif

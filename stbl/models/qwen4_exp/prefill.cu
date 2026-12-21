@@ -97,7 +97,8 @@ void QwRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
     if (pff_part(kPfpX16)) pff_x16_keep(b.x);  // STBL_PF_PARTS J: one BF16 conversion of b.x for the projections on it
     qw_pf_attn_pre(m, W, sn, s.role, b);
     pff_x16_keep(nullptr);
-    if (W.qsa) {
+    if (W.qsa && pff_part(kPfpAttn) && qw_pf_qsa_tc(m, W, sn, m->pos + j0, b)) {  // STBL_PF_FAST=4 (prefill_tc.cu)
+    } else if (W.qsa) {
         const QwCfg &h = s.c;
         const size_t A = (size_t)h.heads * h.hd, KV = (size_t)h.kv_heads * h.hd, I = (size_t)(h.idx_heads + 1) * h.idx_dim;
         for (int g = 0; g < sn; g += kMaxPos) {

@@ -45,6 +45,7 @@ void qw_nvfp4_xbatch(stbl_model *m, PfState &p, const ExpertLayout &xs, const Ex
 }
 
 void qw_nvfp4_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st) {
+    if (pff_part(kPfpExperts) && qw_experts_tc(m, p, xs, b, st)) return;  // STBL_PF_FAST=4 (prefill_tc.cu)
     const int o = qw_of(m)->x_old;  // the official FC1 tail unless kQwXOldTail (or the b12x kernels: 7)
     qw_nvfp4_xbatch(m, p, xs, b, st, qw_nvfp4_gemv, o == 7 || (o & kQwXOldTail) ? stbl_qw_nvfp4_act2 : stbl_qw_xpipe_act2);
 }

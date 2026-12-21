@@ -367,6 +367,8 @@ int stbl_f11_cols(const void *const *w, const int *nc, const float *const *x, fl
 int stbl_gemv_f11(float *y, const void *blk, int rows, int k, const float *x, size_t xs, int round_out, int n, cudaStream_t st);
 // stbl_f11_decode: the block's matrix as BF16 into out [rows][k] (esc: nullptr for a resident block's own list).
 int stbl_f11_decode(uint16_t *out, const void *blk, int rows, int k, const uint8_t *esc, cudaStream_t st);
+// stbl_f11_decode_k: the same for an expert's block (K layout at every k), its exceptions in the list esc.
+int stbl_f11_decode_k(uint16_t *out, const void *blk, int rows, int k, const uint8_t *esc, cudaStream_t st);
 // stbl_gemv_f11w_il: the W kernel on a block whose codes are lane-interleaved 4-byte words (a measurement arm of the probe).
 int stbl_gemv_f11w_il(float *y, const void *blk, int rows, int k, const float *x, size_t xs, int round_out, int n, cudaStream_t st);
 // cnt pairs of merged gate / up rows gu [cnt][2 inter] -> mid [cnt][inter] = bf16(bf16(silu(gate')) * up'), gate' = min(gate,
