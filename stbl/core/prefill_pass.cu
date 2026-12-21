@@ -36,25 +36,16 @@ bool pf_last_on(stbl_model *m, const PfState &p, int il, bool split) {
            pff_part(kPfpLast);
 }
 int pf_need_from(stbl_model *m, const PfState &p, int il, int n, bool split) { return pf_last_on(m, p, il, split) ? (n - 1) / p.sub * p.sub : 0; }
-// l in the last layer's second stage (routing, the routed experts, their sum, pf_back), STBL_PF_L1: 1 (not set) only the pass's last row is
-// computed, the experts of its last p.keep rows (from pf_need_from's) are still read and stay cached for the decode path; 2 only the last row's
-// experts are read and kept (to measure); 0 every row from pf_need_from's, as its first stage.
-int pf_l1_mode() {
-    static const int v = [] {
-        const char *e = getenv("STBL_PF_L1");
-        return e && e[0] ? (atoi(e) == 0 ? 0 : atoi(e) == 2 ? 2 : 1) : 1;
-    }();
-    return v;
-}
+// l in the last layer's second stage (routing, the routed experts, their sum, pf_back): only the pass's last row is computed; the experts of
+// its last p.keep rows (from pf_need_from's) are still read and stay cached for the decode path.
 // The first row whose second-stage output layer il computes (0: every row).
 int pf_out_from(stbl_model *m, const PfState &p, int il, int n, bool split) {
-    return !pf_last_on(m, p, il, split) ? 0 : pf_l1_mode() ? n - 1 : pf_need_from(m, p, il, n, split);
+    return pf_last_on(m, p, il, split) ? n - 1 : 0;
 }
 // The first row whose routed experts layer il reads (0: every row); the reads ahead into it count the rows from here.
 int pf_read_from(stbl_model *m, const PfState &p, int il, int n, bool split) {
     if (!pf_last_on(m, p, il, split)) return 0;
-    const int lrow = pf_need_from(m, p, il, n, split), mode = pf_l1_mode();
-    return mode == 0 ? lrow : mode == 2 ? n - 1 : std::max(lrow, std::min(n - 1, n - p.keep));
+    return std::max(pf_need_from(m, p, il, n, split), std::min(n - 1, n - p.keep));
 }
 
 // STBL_PF_PARTS C: 0 off; 2 each layer only the rows read later, the rows of a sub-chunk run only for the window of the rows after it through
@@ -289,7 +280,6 @@ void pf_route_less(stbl_model *m, const PfState &p, const Layer &L, int il, int 
         less.uf += std::count(inu.begin(), inu.end(), 1);
     }
     const bool diag = pff_route_diag_on();
-    const bool last1 = l1 && pf_l1_mode() == 2;  // STBL_PF_L1=2: the last row's experts alone kept
     std::vector<double> sh_top(K, 0.0), sh_oea(K, 0.0);  // (diag) the shares left out, summed over the rows, by r
     std::vector<float> tmp(E, 0.f);
     drop.clear();
@@ -303,7 +293,7 @@ void pf_route_less(stbl_model *m, const PfState &p, const Layer &L, int il, int 
             nk += kp[i];
             tmp[order[i]] = kp[i] ? sc[order[i]] : 0.f;
         }
-        if (last1 ? j == n - 1 : j >= n - p.keep)
+        if (j >= n - p.keep)
             for (int i = 0; i < K; i++)
                 if (kp[i]) keep_cur[order[i]] = 1;
         if (k0 < K || diag) {  // the shares of the row's own weights (its K experts by the model's rule)
@@ -731,9 +721,9 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             std::fill(keep_cur.begin(), keep_cur.end(), 0);
             // STBL_PF_PAR: every position's top k first, on several threads (the same lists)
             const std::vector<float> *bvl = p.vl_mask.empty() ? nullptr : m->recipe->pf_bias_vl(m, il);
-            // STBL_PF_PARTS l, STBL_PF_L1 not 0: the last layer computes from row ofrom = n - 1 and reads the experts of the rows from rfrom; ub
+            // STBL_PF_PARTS l: the last layer computes from row ofrom = n - 1 and reads the experts of the rows from rfrom; ub
             // takes every routed row's pairs (the use counts and last uses as without it), rdx the experts read only
-            const bool l1 = pf_last_on(m, p, il, split < n) && pf_l1_mode() != 0;
+            const bool l1 = pf_last_on(m, p, il, split < n);
             // (STBL_PF_PARTS C: every row routed, read for and computed from cout; r0: the first row routed)
             const int r0 = std::max(lrow, cout), ofrom = std::max(l1 ? n - 1 : lrow, cout), rfrom = std::max(pf_read_from(m, p, il, n, split < n), cout);
             std::vector<std::vector<std::pair<int, int>>> ub(l1 ? E : 0);
@@ -755,8 +745,8 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             if (l1) {
                 static bool said = false;
                 if (!said)
-                    fprintf(stderr, "stbl: STBL_PF_PARTS l: the last layer's experts, sum and stream for the pass's last row only, %s (STBL_PF_L1=%d; said once)\n",
-                            pf_l1_mode() == 2 ? "its experts alone read and kept" : "the experts of the last rows read and kept", pf_l1_mode());
+                    fprintf(stderr, "stbl: STBL_PF_PARTS l: the last layer's experts, sum and stream for the pass's last row only, the experts of the last "
+                            "rows read and kept (said once)\n");
                 said = true;
             }
             const int k0 = pff_k0(K, split < n);  // STBL_PF_PARTS 1: K when it is off
@@ -768,7 +758,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 const std::vector<float> &bh = (bvl && p.vl_mask[j]) ? *bvl : L.bias_h;
                 const std::vector<int> order = have ? std::vector<int>(tops.begin() + (size_t)j * K, tops.begin() + (size_t)(j + 1) * K)
                                                     : route_topk(c.router, sc, bh, E, K);
-                if (l1 && pf_l1_mode() == 2 ? j == n - 1 : j >= n - p.keep)
+                if (j >= n - p.keep)
                     for (int e : order) keep_cur[e] = 1;
                 if (l1) {
                     for (int i = 0; i < K; i++) ub[order[i]].push_back({j, i});
