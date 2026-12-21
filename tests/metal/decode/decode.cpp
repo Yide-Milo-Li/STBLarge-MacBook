@@ -26,7 +26,7 @@
 //                    single steps and the folded state at each block boundary. --no-host
 //                    skips the additional host operation checks of those single steps.
 //                    With --fault or --stale-binding, feed prompt IDs and name a block start.
-//                    Timing is per forward, excluding the serial pass and standalone folds.
+//                    Timing requires all input IDs up front to avoid warming the same routes.
 //   --rollback none|random
 //                    keep every position (default), or replay rejected suffixes at reproducible
 //                    random depths, including a complete rejection. Requires --forward.
@@ -84,10 +84,12 @@
 //                      wait         the completion of LAYER's batch is not reported: the slots it
 //                                   read are quarantined and the decoder ends
 //                      nonfinite    replace a completed head logit with a BF16 NaN
+//                      score_nan    corrupt the last column's first score in a split QSA batch
 //   --slot-wait MS, --row-wait MS   the decoder's deadlines (defaults 60000 and 30000)
 //   --mock           a CPU stand-in of the dispatcher: no qualified pair
 //   --any-shape      a small model for the stand-in: the shape of DIR's config.json
 //   --write-fixture  writes such a model to DIR (with --any-shape builds only) and exits
+//   --write-mtp-fixture  as above, with a wider vocabulary and untied head rows
 
 #include <algorithm>
 #include <chrono>
@@ -110,6 +112,7 @@
 #include "models/qwen4_moe/metal/f11_policy.h"
 #include "models/qwen4_moe/metal/draft_config.h"
 #include "models/qwen4_moe/metal/mtp_decoder.h"
+#include "models/qwen4_moe/metal/qsa_columns.h"
 #include "models/qwen4_moe/metal/reference/host_decode.h"
 
 #include "dense_checks.h"
@@ -124,6 +127,23 @@ using namespace decode_checks;
 
 namespace stbl::models::qwen4_moe::metal {
 struct DecoderFaultTest {
+    // The serial pass and rejected suffixes can leave the exact expected
+    // bytes in the cache. Poison only rows this forward must replace.
+    static void poison_future(Qwen4Decoder &d, size_t count) {
+        const auto &s = d.shape();
+        const auto &q = d.layout_.qsa_state;
+        const size_t row = size_t{s.kv_heads} * s.head_dim * 2;
+        const size_t first = d.position() / s.index_ratio;
+        const size_t groups = (d.position() + count) / s.index_ratio - first;
+        for (size_t i = 0; i < s.qsa.size(); ++i) {
+            if (!s.qsa[i]) continue;
+            auto *base = static_cast<uint8_t *>(d.state_.contents()) + d.layout_.state[i];
+            for (auto offset : {q.keys, q.values})
+                memset(base + offset + d.position() * row, 0x3f, count * row);
+            if (groups) memset(base + q.pooled + first * s.index_dim * 2, 0x3f, groups * s.index_dim * 2);
+        }
+    }
+
     static void refuse_wrong_lease(Qwen4Decoder &decoder, uint32_t layer) {
         CommandBatch unused;
         ComputeError err;
@@ -132,8 +152,28 @@ struct DecoderFaultTest {
             throw std::runtime_error("encoding without the layer's lease was not refused");
     }
 
+    static void refuse_old_position(Qwen4Decoder &d, uint32_t layer) {
+        const auto position = d.lease_position_;
+        d.lease_position_ ^= 1;
+        CommandBatch unused;
+        ComputeError err;
+        const bool encoded = d.encode_routed(layer, unused, err);
+        d.lease_position_ = position;
+        if (encoded || err.field != "lease") throw std::runtime_error("a lease from another position was accepted");
+    }
+
     static void corrupt_head(Qwen4Decoder &decoder, uint32_t count) {
         static_cast<uint16_t *>(decoder.logits_.contents())[size_t{count} * decoder.shape().vocab - 1] = 0x7fc0;
+    }
+
+    static void corrupt_score(Qwen4Decoder &d, uint32_t layer, uint32_t count) {
+        QsaLayout layout;
+        ComputeError error;
+        if (!qsa_columns_layout(d.shape(), d.config_.context, layout, error)) throw std::runtime_error(error.format());
+        const auto &one = d.layout_.qsa;
+        const auto offset = d.layout_.layers[layer].body + layout.scores + (count - 1) * (one.o - one.scores);
+        const uint32_t nan = 0x7fc00000;
+        memcpy(static_cast<uint8_t *>(d.work_.contents()) + offset, &nan, sizeof nan);
     }
 };
 }  // namespace stbl::models::qwen4_moe::metal
@@ -159,6 +199,7 @@ struct Args {
     bool mock = false, any_shape = false, write_fixture = false, host = true, preload = false;
     bool prefetch_fill = false;
     bool draft = false;
+    bool wide_fixture = false;
     uint32_t forward = 0;
     std::string rollback;
     uint64_t stale_pos = 0;
@@ -647,8 +688,12 @@ ModelShape fixture_shape() {
 // The fixture as a checkpoint directory the converters take: one shard, its index and a
 // config.json config_shape reads back. Seed MTP by its own names so routing
 // into the main group's layer zero by mistake changes the result.
-void write_fixture(const std::string &dir) {
-    const ModelShape s = fixture_shape();
+void write_fixture(const std::string &dir, bool wide) {
+    ModelShape s = fixture_shape();
+    if (wide) {
+        s.vocab = 4096;
+        s.eos = 4000;
+    }
     struct Entry {
         std::string name, dtype, shape;
         uint64_t bytes;
@@ -712,7 +757,7 @@ void write_fixture(const std::string &dir) {
             continue;
         }
         Words words = make_dense_bf16_vec(e.bytes / 2, std::hash<std::string>{}(e.name), e.scale);
-        if (e.name == "lm_head.weight") {
+        if (!wide && e.name == "lm_head.weight") {
             // Every odd row repeats the row before it: the largest logit is always tied, and the
             // prediction has to be the first of the two.
             for (uint32_t row = 1; row < s.vocab; row += 2) {
@@ -879,6 +924,10 @@ void check_forward_report(const Qwen4Decoder &d, const ForwardBlock &b, const De
     };
     for (uint32_t i = 0; i < s.qsa.size(); ++i) {
         lookups += route_count(d, i, b.count);
+        if (s.qsa[i]) for (uint32_t j = 0; j < b.count; ++j) {
+            const auto entries = d.qsa_entries(i, j);
+            check(entries && entries <= (b.pos + j) / kQsaKeyBlock + 1, "invalid QSA column entries" + where);
+        }
         const bool split = s.qsa[i] && qsa_selects(s, b.pos + b.count - 1);
         submitted(i, split ? 1 : 0);
         if (split) submitted(i, 2);
@@ -949,8 +998,8 @@ struct ForwardChecks {
         }
     }
 
-    void folded(const Qwen4Decoder &d, size_t pos) {
-        check(d.position() == pos, "forward folded position differs at position " + std::to_string(pos));
+    void folded(const Qwen4Decoder &d, size_t pos, size_t pending = 0) {
+        check(d.position() == pos + pending, "forward folded position differs at position " + std::to_string(pos));
         const auto &s = d.shape();
         const auto &lay = d.layout();
         const auto *state = static_cast<const uint8_t *>(d.state().contents());
@@ -1037,6 +1086,7 @@ int draft_rounds(Qwen4Decoder &d, const weights::WeightStore &store, std::vector
     int32_t choices[kForwardWidth];
     for (size_t pos = 0; pos < forced; pos += kForwardWidth) {
         const size_t n = std::min<size_t>(kForwardWidth, forced - pos);
+        DecoderFaultTest::poison_future(d, n);
         if (!d.forward(input.data() + pos, n, choices, report, why)) throw std::runtime_error(why);
         for (size_t i = 0; i < n; ++i) checks.column(d, pos + i, i, choices[i]);
         next = choices[n - 1];
@@ -1048,6 +1098,7 @@ int draft_rounds(Qwen4Decoder &d, const weights::WeightStore &store, std::vector
         const auto block = head->draft(d.history(), next, nullptr);
         std::vector<int64_t> verify{next};
         for (auto p : block) if (pos + verify.size() < tokens) verify.push_back(p.token);
+        DecoderFaultTest::poison_future(d, verify.size());
         if (!d.forward(verify.data(), verify.size(), choices, report, why)) throw std::runtime_error(why);
         uint32_t keep = 1;
         while (keep < verify.size() && choices[keep - 1] == verify[keep]) ++keep;
@@ -1165,6 +1216,7 @@ int run(const Args &args) {
     check(forced > 0, "--forced 0 leaves nothing to start from");
     const size_t prompt = std::min(args.prompt, forced);
     check(tokens <= args.context, "--tokens exceeds --context");
+    check(!args.forward || correct || tokens <= forced, "timed forwards require all input IDs up front");
     if (args.draft) return draft_rounds(*decoder, *store, ids, forced, tokens);
     if (args.forward && (!args.fault.empty() || args.stale_count)) {
         check(tokens <= forced && args.rollback != "random", "forward faults require prompt IDs and --rollback none");
@@ -1238,6 +1290,7 @@ int run(const Args &args) {
         decoder->set_commit_hook([&](uint64_t position, uint32_t layer, uint32_t attempt, const std::vector<ReadyExpertSlot> &) {
             if (position != args.fault_pos || layer != args.fault_layer || attempt != 0) return;
             if (layers > 1) DecoderFaultTest::refuse_wrong_lease(*decoder, (layer + 1) % layers);
+            DecoderFaultTest::refuse_old_position(*decoder, layer);
             std::string refusal;
             early_refusals += !decoder->release_routes(refusal) && refusal.find("has not completed") != std::string::npos;
         });
@@ -1252,6 +1305,15 @@ int run(const Args &args) {
         check(args.fault_layer == 0, "nonfinite takes layer 0 for the output head");
         decoder->set_wait_fault([&](uint64_t position, uint32_t layer) {
             if (position == args.fault_pos && layer == layers) DecoderFaultTest::corrupt_head(*decoder, fault_count);
+            return true;
+        });
+    }
+    if (args.fault == "score_nan") {
+        check(args.forward && args.fault_layer < layers && s.qsa[args.fault_layer] &&
+              qsa_selects(s, args.fault_pos + fault_count - 1), "score_nan needs a split QSA forward");
+        decoder->set_wait_fault([&](uint64_t position, uint32_t layer) {
+            if (position == args.fault_pos && layer == args.fault_layer)
+                DecoderFaultTest::corrupt_score(*decoder, layer, fault_count);
             return true;
         });
     }
@@ -1342,7 +1404,9 @@ int run(const Args &args) {
         }
         check(!args.fault_survives(), "the token failed under a fault the run should survive: " + failure);
         const char *stage = args.slot_fault() ? "stage load" : args.row_fault() ? "stage rows" :
-                            args.fault == "nonfinite" ? "stage head" : "stage wait";
+                            args.fault == "nonfinite" ? "stage head" : args.fault == "score_nan" ? "stage select" : "stage wait";
+        if (args.fault == "score_nan")
+            check(failure.find("indexer score 0 is not finite") != std::string::npos, "wrong indexer fault: " + failure);
         check(failure.find(stage) != std::string::npos, "the fault failed another way: " + failure);
         if (args.fault == "nonfinite") {
             const std::string logit = "logit " + std::to_string(s.vocab - 1) + " is not finite in column " + std::to_string(fault_count - 1);
@@ -1482,7 +1546,12 @@ int run(const Args &args) {
             if ((args.slot_fault() || args.row_fault()) && b.pos == args.fault_pos) arm_fault(decoder->history(), input[b.pos]);
             DecodeTokenReport report;
             int32_t next[kForwardWidth];
-            if (!decoder->forward(input.data() + b.pos, b.count, next, report, why)) return fault_outcome(b.pos, why, input[b.pos]);
+            if (correct) DecoderFaultTest::poison_future(*decoder, b.count);
+            int64_t block[kForwardWidth];
+            std::copy_n(input.data() + b.pos, b.count, block);
+            // A rejected suffix must differ from the tokens used on replay.
+            for (uint32_t j = b.keep; j < b.count; ++j) block[j] = (block[j] + 1) % s.vocab;
+            if (!decoder->forward(block, b.count, next, report, why)) return fault_outcome(b.pos, why, input[b.pos]);
             if (b.pos == args.fault_pos) fault_wait_ms = (args.row_fault() ? report.row_wait_us : report.read_wait_us) / 1e3;
             rebuilt += report.rebuilt_batches;
             prefetch_hits += report.prefetch_hits;
@@ -1490,10 +1559,12 @@ int run(const Args &args) {
             batches += report.batches;
             wall.add(report.wall_us), gpu.add(report.gpu_us), read_wait.add(report.read_wait_us);
             if (correct) check_forward_report(*decoder, b, report);
-            for (uint32_t j = 0; j < b.count; ++j) {
+            // This forward folded the previous prefix in its first submission.
+            // Its own ring rows and recurrence remain in scratch until the next one.
+            if (correct && &b != &blocks.front()) checks.folded(*decoder, b.pos, b.count);
+            for (uint32_t j = 0; j < b.keep; ++j) {
                 const size_t pos = b.pos + j;
                 if (correct) checks.column(*decoder, pos, j, next[j]);
-                if (j >= b.keep) continue;
                 last = next[j];
                 if (first_eos < 0 && pos + 1 >= forced && std::find(args.eos.begin(), args.eos.end(), last) != args.eos.end())
                     first_eos = static_cast<int64_t>(pos);
@@ -1520,7 +1591,7 @@ int run(const Args &args) {
             const auto &history = decoder->history();
             check(history.size() == end && std::equal(history.begin() + b.pos, history.end(), input.begin() + b.pos),
                   "forward history differs at position " + std::to_string(end));
-            if (correct || end == tokens) {
+            if (end == tokens) {
                 if (!decoder->commit(why)) throw std::runtime_error(why);
                 if (correct) checks.folded(*decoder, end);
             }
@@ -1787,6 +1858,7 @@ int main(int argc, char **argv) try {
         if (arg == "--mock") args.mock = true;
         else if (arg == "--any-shape") args.any_shape = true;
         else if (arg == "--write-fixture") args.write_fixture = true;
+        else if (arg == "--write-mtp-fixture") args.write_fixture = args.wide_fixture = true;
         else if (arg == "--no-host") args.host = false;
         else if (arg == "--preload") args.preload = true;
         else if (arg == "--ckpt") args.ckpt = value();
@@ -1835,7 +1907,7 @@ int main(int argc, char **argv) try {
             check(fields >= 2, "--fault takes KIND:POS:LAYER[:ARG]");
             args.fault_pos = pos, args.fault_layer = layer, args.fault_arg = fault_arg, args.fault_has_arg = fields == 3;
             check(args.slot_fault() || args.row_fault() || args.fault == "early_release" || args.fault == "wait" ||
-                  args.fault == "nonfinite", "unknown fault " + args.fault);
+                  args.fault == "nonfinite" || args.fault == "score_nan", "unknown fault " + args.fault);
         } else if (arg == "--stale-binding") {
             const std::string v = value();
             unsigned long long pos = 0;
@@ -1874,7 +1946,7 @@ int main(int argc, char **argv) try {
     check(args.passes >= 1 && (args.passes == 1 || (args.fault.empty() && !args.stale_count)), "--passes takes a count, and one pass with a fault");
     if (args.write_fixture) {
 #ifdef STBL_DECODE_FIXTURE
-        write_fixture(args.ckpt);
+        write_fixture(args.ckpt, args.wide_fixture);
         return 0;
 #else
         throw std::runtime_error("--write-fixture needs a build with STBL_DECODE_FIXTURE");

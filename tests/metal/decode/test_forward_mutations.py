@@ -11,6 +11,8 @@ is empty for the clean run. An out-of-tree build may replace just that object
 in a clean build. Never reuse another mutant's object based on timestamps.
 Send build logs to stdout, exit 2 on build or setup failure, and otherwise
 propagate decode's exit code and stderr (only its FAILED line on mismatch).
+With --mtp, the runner receives --mtp-test and runs test_mtp_decoder against
+the converted --write-mtp-fixture checkpoint instead of decode.
 """
 import argparse
 import os
@@ -32,6 +34,12 @@ CASES = (
      FORWARD, "forward GDN state" + LOCATION),
     ("qsa-prefix", "qsa_columns.cpp", "row.position += i;", "row.position += columns - 1;",
      FORWARD, "forward attention output" + LOCATION),
+    ("qsa-missing-values", "qsa_columns.cpp", "!project(kvrow, w.v, values)", "false",
+     (*FORWARD, "--forced", "1"), "forward attention output" + LOCATION),
+    ("qsa-missing-pool", "qsa_columns.cpp", "if ((pos + 1) % s.index_ratio == 0)", "if (false)",
+     (*FORWARD, "--forced", "1"), "forward QSA state" + LOCATION),
+    ("deferred-fold", "decoder.cpp", "encode_fold(fold, batch, err)", "encode_fold(0, batch, err)",
+     ("--forward", "3"), "forward GDN state" + LOCATION),
     # Only an incomplete group survives in the canonical QSA ring.
     ("qsa-ring", "qsa_columns.cpp", "pending + i * slot, slot);", "pending, slot);",
      ("--forward", "3"), "forward QSA state" + LOCATION),
@@ -47,10 +55,22 @@ CASES = (
      (*FORWARD, "--rollback", "random"), r"forward rollback position differs at position \d+"),
     ("wrong-lease", "decoder.cpp", "lease_layer_ != layer || lease_position_ != position_", "lease_position_ != position_",
      LEASE, "encoding without the layer's lease was not refused"),
+    ("wrong-position", "decoder.cpp", "lease_position_ != position_ || ", "",
+     LEASE, "a lease from another position was accepted"),
     ("early-release", "decoder.cpp", "if (!lease_read_) {", "if (!lease_read_ && !columns_) {",
      LEASE, "the early release was not refused once"),
     ("stale-binding", "decoder.cpp", "attempt != 0 || !reads_slots", "attempt > 1 || !reads_slots",
      (*FORWARD, "--stale-binding", "0:0:2"), "the stale binding did not fail its token"),
+)
+
+
+MTP = ("--mtp-test",)
+MTP_CASES = (
+    ("mtp-block", "mtp_decoder.cpp", "if (!bit)", "if (false)", MTP, r"draft mismatch at depth \d+"),
+    ("mtp-prefix", "mtp_decoder.cpp", "config_.limit_rows ? reference::draft_rows(s, history) : s.vocab",
+     "s.vocab", MTP, r"draft mismatch at depth \d+"),
+    ("mtp-gap", "mtp_decoder.cpp", "margins_.push_back(p.margin)", "margins_.push_back(0)",
+     MTP, "automatic draft fit mismatch"),
 )
 
 
@@ -68,7 +88,7 @@ def check(runner, options, case=None):
             if data.count(old.encode()) != 1:
                 raise RuntimeError(f"{label} needs exactly one mutation site in {source}")
             path.write_bytes(data.replace(old.encode(), new.encode()))
-            expected = "FAILED " + diagnostic
+            expected = ("FAIL " if options == MTP else "FAILED ") + diagnostic
         if not runner:
             print(f"staged {label} in {source}")
             return
@@ -87,12 +107,15 @@ def check(runner, options, case=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--case", action="append", choices=[c[0] for c in CASES])
+    parser.add_argument("--mtp", action="store_true")
+    parser.add_argument("--case", action="append", choices=[c[0] for c in CASES + MTP_CASES])
     parser.add_argument("runner", nargs="*")
     args = parser.parse_args()
     if args.dry_run == bool(args.runner):
         parser.error("supply either --dry-run or a runner command")
-    cases = [c for c in CASES if not args.case or c[0] in args.case]
+    cases = [c for c in (MTP_CASES if args.mtp else CASES) if not args.case or c[0] in args.case]
+    if args.case and len(cases) != len(set(args.case)):
+        parser.error("choose cases from the selected suite")
     if args.runner:
         for options in dict.fromkeys(c[4] for c in cases):
             check(args.runner, options)

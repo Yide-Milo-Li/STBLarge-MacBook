@@ -93,11 +93,21 @@ void check_head(Qwen4Decoder &main, const weights::WeightStore &store, reference
     match(head.draft(history, 14, nullptr), expected);
     feed({15});
     fixed(16);
+    if (s.vocab == 4096 && !per_stream) {
+        // Force the anchor's mask to extend into a second 128-key block.
+        while (history.size() < 127) feed(std::vector<int64_t>(std::min<size_t>(8, 127 - history.size()), 18));
+        require(reference::draft_rows(s, history) == 1024, "expected a restricted head");
+        fixed(19);
+        feed({2050});
+        require(reference::draft_rows(s, history) == 3072, "draft prefix did not expand");
+        fixed(20);
+    }
 
     const engine::VerifyPrice price{1.0, 0.001, 0.0};
     std::vector<reference::DraftPrediction> automatic;
     require(host.draft(17, cfg.drafts, automatic, why, &price), why);
     require(!automatic.empty(), "test price never verifies a draft");
+    if (s.vocab == 4096) require(automatic.front().margin > 0, "fixture needs a positive calibration gap");
     match(head.draft(history, 17, &price), automatic);
     std::vector<int64_t> verify{17};
     for (auto p : automatic) verify.push_back(p.token);
@@ -202,7 +212,7 @@ int main(int argc, char **argv) try {
     require(ExpertStream::open(*d, *store, config, stream, why), why);
     std::unique_ptr<Qwen4Decoder> main;
     Qwen4DecoderConfig options;
-    options.context = 13;
+    options.context = s.vocab == 4096 ? 136 : 13;
     require(Qwen4Decoder::open(*d, *store, *stream, std::move(staged), options, main, why), why);
     auto source = reference::open_checkpoint(dir, why);
     require(bool(source), why);

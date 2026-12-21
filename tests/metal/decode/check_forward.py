@@ -24,13 +24,15 @@ def bind(path):
         ("step_n", num, [ptr, ptr, num, ptr, ptr]), ("prefill", num, [ptr, ptr, num, ptr]),
         ("rollback", num, [ptr, num]), ("draft", num, [ptr, num, ptr, ptr]),
         ("state_size", size, [ptr]), ("state_save", ct.c_int64, [ptr, ptr, size]),
+        ("state_load", num, [ptr, ptr, size]),
     ]:
         fn = getattr(lib, "stbl_" + name)
         fn.argtypes, fn.restype = args, result
     return lib
 
 
-def verify(lib, model, ids, total, width, rollback, draft):
+def verify(lib, reopen, ids, total, width, rollback, draft):
+    model = reopen()
     def checked(result):
         if result < 0:
             raise ValueError(lib.stbl_error(model).decode(errors="replace"))
@@ -41,19 +43,20 @@ def verify(lib, model, ids, total, width, rollback, draft):
         data = ct.create_string_buffer(size)
         if not size or checked(lib.stbl_state_save(model, data, size)) != size:
             raise ValueError("invalid saved state size")
-        return hashlib.sha256(data).digest()
+        return data
 
     vocab = lib.stbl_vocab(model)
     logits = np.empty((8, vocab), np.float32)
     choices = np.empty(8, np.int32)
     reference = []
     prompt = len(ids)
+    initial = state()
     for pos in range(total):
         if pos == len(ids):
             ids.append(reference[-1][0])
         token = checked(lib.stbl_step(model, ids[pos], logits.ctypes.data))
         reference.append((token, hashlib.sha256(logits[0]).digest()))
-    expected = state()
+    expected = hashlib.sha256(state()).digest()
 
     def compare(pos, row, token):
         if (token, hashlib.sha256(logits[row]).digest()) != reference[pos]:
@@ -63,7 +66,10 @@ def verify(lib, model, ids, total, width, rollback, draft):
         n = len(block)
         checked(lib.stbl_step_n(model, (ct.c_int * n)(*block), n, logits.ctypes.data, choices.ctypes.data))
 
-    lib.stbl_reset(model)
+    # Reset deliberately keeps old K/V storage. A fresh allocation exposes
+    # missing writes. Restore the empty session to reuse the same timing prior.
+    model = reopen()
+    checked(lib.stbl_state_load(model, initial, len(initial)))
     pos, dropped, rounds = 0, 0, 0
     successes, attempts = [0] * 7, [0] * 7
     rng = random.Random(1234)
@@ -107,7 +113,7 @@ def verify(lib, model, ids, total, width, rollback, draft):
         if not keep:
             compare(pos, 0, checked(lib.stbl_step(model, ids[pos], logits.ctypes.data)))
             pos += 1
-    if lib.stbl_pos(model) != total or state() != expected:
+    if lib.stbl_pos(model) != total or hashlib.sha256(state()).digest() != expected:
         raise ValueError("final state differs from serial decoding")
     if draft:
         print(f"fixed draft rounds {rounds}, accepted/attempted by depth {list(zip(successes, attempts))}")
@@ -136,16 +142,26 @@ def main():
     os.environ["STBL_DSPARK"] = str(a.draft)
     lib = bind(a.lib)
     error = ct.create_string_buffer(1024)
-    model = lib.stbl_open(os.fsencode(a.ckpt), total + 8, a.capacity, error, len(error))
-    if not model:
-        p.error(error.value.decode(errors="replace"))
+    model = None
+
+    def reopen():
+        nonlocal model
+        if model:
+            lib.stbl_close(model)
+            model = None
+        model = lib.stbl_open(os.fsencode(a.ckpt), total + 8, a.capacity, error, len(error))
+        if not model:
+            p.error(error.value.decode(errors="replace"))
+        return model
+
     try:
-        verify(lib, model, ids, total, a.forward, a.rollback, a.draft)
+        verify(lib, reopen, ids, total, a.forward, a.rollback, a.draft)
     except ValueError as exc:
         # Status 2 stays reserved for arguments the check cannot run with.
         sys.exit(f"check_forward: {exc}")
     finally:
-        lib.stbl_close(model)
+        if model:
+            lib.stbl_close(model)
 
 
 if __name__ == "__main__":

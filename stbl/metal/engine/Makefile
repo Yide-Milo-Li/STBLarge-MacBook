@@ -192,6 +192,11 @@ faults-run:
 	set -e; for f in stall:0:$(FAULT_LAYER):400 row_stall:$(FAULT_NEXT):0:400 early_release:$(FAULT_NEXT):$(FAULT_LAYER); do \
 	    $(FAULT_RUN) --fault-routes "$(FAULT_DIR)/routes" --fault $$f --digest "$(FAULT_DIR)/faulted"; \
 	    cmp "$(FAULT_DIR)/clean" "$(FAULT_DIR)/faulted"; done
+ifneq ($(strip $(FORWARD)),)
+	$(FAULT_RUN) --fault row_stall:$(FAULT_NEXT):1:6000 --row-wait 300
+	$(FAULT_RUN) --stale-binding $(FAULT_NEXT):$(FAULT_LAYER):1 --digest "$(FAULT_DIR)/rebuilt"
+	cmp "$(FAULT_DIR)/clean" "$(FAULT_DIR)/rebuilt"
+endif
 
 # The session runner of Phase 4.2.2 (tests/metal/decode/run_decode_session.py) against a stand-in
 # for the decode tool: Python only, on any host.
@@ -236,6 +241,21 @@ test-capacity-script: | $(BUILD)
 	python3 -B $(TEST)/test_decode_capacity.py --tmp $(BUILD)/capacity-test
 
 API := stbl_api.cpp $(DECODER)
+# Use the converted wide fixture for the restricted head and 128-key boundary.
+# A local CPU dispatcher can run the same check without the Apple frameworks.
+.PHONY: test-mtp-decoder
+test-mtp-decoder: $(DENSE_KERNELS) $(FORWARD_KERNELS) | $(BUILD)
+	test -n "$(CKPT)"
+ifneq ($(strip $(MOCK_DISPATCHER)),)
+	$(CXX) $(FLAGS) -DSTBL_DECODE_FIXTURE $(MOCK_FLAGS) $(TEST)/test_mtp_decoder.cpp $(DECODER) \
+	    "$(MOCK_DISPATCHER)" -o "$(BUILD)/test_mtp_decoder"
+	MOCK_KERNEL_SHA=1 "$(BUILD)/test_mtp_decoder" $(DENSE_KERNELS) "$(CKPT)"
+else
+	$(CXX) $(FLAGS) -DSTBL_DECODE_FIXTURE -fobjc-arc $(TEST)/test_mtp_decoder.cpp $(DECODER) \
+	    ../compute/dispatcher.mm -framework Foundation -framework Metal -o "$(BUILD)/test_mtp_decoder"
+	"$(BUILD)/test_mtp_decoder" $(DENSE_KERNELS) "$(CKPT)"
+endif
+
 $(BUILD)/test_api: $(TEST)/test_api.cpp $(API) ../compute/dispatcher.mm $(HEADERS) $(DENSE_KERNELS) $(FORWARD_KERNELS) Makefile | $(BUILD)
 	$(CXX) $(FLAGS) -fobjc-arc $< $(API) ../compute/dispatcher.mm -framework Foundation -framework Metal -o "$@"
 
