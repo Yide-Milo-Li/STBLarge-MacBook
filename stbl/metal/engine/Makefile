@@ -94,6 +94,12 @@ test-reference-sanitize: $(BUILD)/san_dense_ref $(BUILD)/san_host_decode $(BUILD
 test-reference-compare: $(BUILD)/host_decode
 	python3 $(TEST)/test_reference_compare.py $(BUILD)/host_decode
 
+# The draft head against Transformers' MtpModel on such a model, with the same needs. A capture
+# made where torch is installed can be checked elsewhere: see the test's own text.
+.PHONY: test-draft-reference
+test-draft-reference: $(BUILD)/host_decode
+	python3 $(TEST)/test_draft_reference.py $(BUILD)/host_decode
+
 $(BUILD)/test_metal: $(TEST)/test_metal.cpp $(DECODE) ../compute/dispatcher.mm $(HEADERS) Makefile | $(BUILD)
 	$(CXX) $(FLAGS) -fobjc-arc $< $(DECODE) ../compute/dispatcher.mm -framework Foundation -framework Metal -o "$@"
 

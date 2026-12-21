@@ -4,9 +4,11 @@
 //   host_decode --ckpt DIR --ids FILE --out FILE [--stages a,b,...] [--from POS] [--at POS,...] [--threads N]
 //               [--force FILE --force-from POS [--force-layers N --force-layers-from POS]]
 //               [--any-shape] [--eager] [--forward N]
-//               [--draft ROUNDS [--routes FILE]]
+//               [--draft ROUNDS [--routes FILE] [--stream-norm]]
 // --draft verifies seven proposals per round after the input, printing
-// the verdict. The stage file still covers only the input positions.
+// the positions its first step attends to and the verdict. The stage file
+// still covers only the input positions. --stream-norm norms each hidden
+// stream on its own before the feedback, as Transformers does.
 //
 // --force replaces every layer's input by another implementation's stream at the positions the
 // file covers: BF16 words [position][layer][streams * hidden], the stream after each layer, for
@@ -73,6 +75,7 @@ std::vector<std::string> split(const std::string &list) {
 
 int main(int argc, char **argv) {
     std::string ckpt, ids_path, out_path, force_path, routes;
+    MtpConfig mtp;
     int rounds = 0;
     std::vector<std::string> stages = {"stream", "router_logits", "routes", "route_weights", "qsa_tokens", "qsa_scores", "logits"};
     std::set<int64_t> at;
@@ -91,6 +94,7 @@ int main(int argc, char **argv) {
         else if (arg == "--ids") ids_path = value();
         else if (arg == "--out") out_path = value();
         else if (arg == "--routes") routes = value();
+        else if (arg == "--stream-norm") mtp.norm_per_stream = true;
         else if (arg == "--draft") {
             std::istringstream n(value());
             if (!(n >> rounds) || rounds < 1 || !n.eof()) fail("--draft needs a positive round count");
@@ -118,6 +122,7 @@ int main(int argc, char **argv) {
     if (width && !force_path.empty()) fail("--forward does not take forced layer inputs");
     if (rounds && !force_path.empty()) fail("--draft does not take forced layer inputs");
     if (!rounds && !routes.empty()) fail("--routes needs --draft");
+    if (!rounds && mtp.norm_per_stream) fail("--stream-norm needs --draft");
     if ((partial_layers >= 0 || partial_from >= 0) && force_path.empty()) fail("--force-layers needs --force");
     if (partial_from >= 0 && partial_layers < 0) fail("--force-layers-from needs --force-layers");
 
@@ -166,7 +171,6 @@ int main(int argc, char **argv) {
     auto weights = open_checkpoint(ckpt, err);
     if (!weights) fail(err);
     HostDecoder decoder;
-    MtpConfig mtp;
     if (!decoder.open(shape, *weights, threads, err, forms, rounds ? &mtp : nullptr)) fail(err);
     StageFile file;
     if (!file.open(out_path, stages, err)) fail(err);
@@ -202,8 +206,19 @@ int main(int argc, char **argv) {
     }
     if (!file.close()) fail("cannot write " + out_path);
     for (int i = 0; i < rounds; ++i) {
+        // Only the first step selects. The later ones append their own position to its choice.
+        struct Anchor : StageSink {
+            int64_t first = -1;
+            void stage(int64_t pos, int, const char *name, StageType, const void *data, size_t count) override {
+                if (strcmp(name, "qsa_tokens") || (first >= 0 && pos != first)) return;
+                first = pos;
+                printf("anchor %lld attends", static_cast<long long>(pos));
+                for (size_t j = 0; j < count; ++j) printf(" %d", static_cast<const int32_t *>(data)[j]);
+                printf("\n");
+            }
+        } anchor;
         std::vector<DraftPrediction> drafts;
-        if (!decoder.draft(result.next, 7, drafts, err)) fail(err);
+        if (!decoder.draft(result.next, 7, drafts, err, nullptr, &anchor)) fail(err);
         std::vector<int64_t> block{result.next};
         printf("round %d token %d", i, result.next);
         for (auto p : drafts) {
