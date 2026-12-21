@@ -353,7 +353,7 @@ def main():
          has=[r"--parallel N: 1 <= N <= 64 \(the engine's most sequence slots\)"])
     case("other: serve --max-queue without --parallel", ["serve", ds_dir, "--max-queue", "2", "--port", str(free_port())],
          has=[r"--max-queue bounds the requests waiting for a slot of --parallel N", r"add --parallel N, or leave --max-queue out"])
-    case("other: unknown command", ["chat"], has=[r"no command .chat.", r"stblarge serve"])
+    case("other: unknown command", ["chat"], has=[r"no command .chat.: the commands are .*\bdoctor\b.*\bentx-convert\b", r"stblarge serve"])
 
     # run's own options and its prompt, before any load
     case("run: --format yaml", ["run", ds_dir, "--format", "yaml"], has=[r"invalid choice: 'yaml'"])

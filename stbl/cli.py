@@ -1237,7 +1237,7 @@ def main():
             "ent-convert": lambda a: convert("ent", a), "entx-convert": entx_convert}
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:
         if len(sys.argv) > 1 and sys.argv[1] not in ("-h", "--help"):
-            print(f"stblarge: no command {sys.argv[1]!r}: the commands are run, serve, list and convert", file=sys.stderr)
+            print(f"stblarge: no command {sys.argv[1]!r}: the commands are {', '.join(cmds)}", file=sys.stderr)
         print(__doc__.strip())
         sys.exit(0 if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help") else 2)
     setup(sys.argv[1])
