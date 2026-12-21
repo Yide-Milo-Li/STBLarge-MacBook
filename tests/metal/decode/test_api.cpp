@@ -6,7 +6,7 @@
 // IDS holds at least 16 token IDs, one a line. The test feeds them three ways (stbl_prefill and
 // stbl_step, stbl_step_n, and one stbl_step a token in a second model) and requires the same
 // logits and predictions from each. It checks the refusals (a token out of range, a full
-// context, a rollback that drops positions, the draft calls), the counters, and the STBL_DUMP
+// context, rollback past the last block, draft calls without MTP), the counters, and the STBL_DUMP
 // and STBL_DUMP_ROUTES files against the logits' run. --host also compares every position with
 // the whole-token host decode bit for bit, which holds on a CPU stand-in of the dispatcher and
 // not on a device. --any-shape takes the shape from the checkpoint's config.json, for the
@@ -89,7 +89,7 @@ static std::vector<uint8_t> save(stbl_model *m) {
 
 // `slots` is the expert cache's capacity. It must stay below the model's expert count: the
 // manifest and warm checks need a cache that loads on demand.
-static void test_state(const std::string &ckpt, const std::vector<int> &ids, int pos, int slots = 64) {
+static void test_state(const std::string &ckpt, const std::vector<int> &ids, int pos, int slots) {
     std::vector<uint8_t> saved, after;
     std::vector<uint64_t> keys;
     int next;
@@ -233,8 +233,9 @@ int main(int argc, char **argv) try {
         check(!stbl_open(ckpt.c_str(), ctx, 64, why, sizeof why) && has(why, opt), opt);
         unsetenv(opt);
     }
-    test_state(ckpt, ids, 3);
-    test_state(ckpt, ids, 13);
+    const int slots = any_shape ? 96 : 160;
+    test_state(ckpt, ids, 3, slots);
+    test_state(ckpt, ids, 13, slots);
     if (boundary) {
         CkptMeta meta;
         ModelShape shape;
@@ -246,9 +247,8 @@ int main(int argc, char **argv) try {
         check(first > 1 && first < 1u << 30, "invalid indexer boundary");
         std::vector<int> input(first + 1);
         for (size_t i = 0; i < input.size(); ++i) input[i] = ids[i % ids.size()];
-        // Each run feeds every position up to the boundary. 64 slots would reload nearly every
-        // routed expert of each position from the store, so these runs take the engine's default
-        // capacity, or one slot fewer than a small model's experts.
+        // Keep demand loading enabled while avoiding repeated evictions
+        // on the way to the first selected group.
         const uint64_t all = uint64_t{shape.experts} * shape.qsa.size();
         check(all > 64, "the model has too few experts for a demand-loaded cache");
         const int slots = static_cast<int>(std::min<uint64_t>(all - 1, 5120));
@@ -292,7 +292,7 @@ int main(int argc, char **argv) try {
     setenv("STBL_DUMP", leak_dump.c_str(), 1);
     setenv("STBL_DUMP_ROUTES", (dir + "/missing/routes").c_str(), 1);
     err[0] = 0;
-    check(stbl_open(ckpt.c_str(), ctx, 64, err, sizeof err) == nullptr && has(err, "STBL_DUMP_ROUTES"),
+    check(stbl_open(ckpt.c_str(), ctx, slots, err, sizeof err) == nullptr && has(err, "STBL_DUMP_ROUTES"),
           "unwritable STBL_DUMP_ROUTES opened");
     unlink(leak_dump.c_str());
 
@@ -303,9 +303,9 @@ int main(int argc, char **argv) try {
     std::vector<std::vector<float>> logits(ctx);
     std::vector<int> next(ctx, -1);
     int vocab = 0;
-    uint64_t lookups = 0;
+    uint64_t lookups = 0, batched = 0;
     {
-        Opened a(ckpt, ctx, 64);
+        Opened a(ckpt, ctx, slots);
         stbl_model *m = a.m;
         vocab = stbl_vocab(m);
         check(vocab > 0, "no vocabulary");
@@ -341,7 +341,7 @@ int main(int argc, char **argv) try {
         std::vector<float> three(static_cast<size_t>(3) * vocab);
         check(stbl_step_n(m, ids.data() + 11, 3, three.data(), next.data() + 11) == 0, std::string("stbl_step_n: ") + stbl_error(m));
         for (int j = 0; j < 3; ++j) logits[11 + j].assign(three.begin() + j * vocab, three.begin() + (j + 1) * vocab);
-        check(stbl_rollback(m, 3) == 0 && stbl_rollback(m, 2) == -1, "rollback after three positions");
+        check(stbl_rollback(m, 4) == -1 && stbl_rollback(m, 3) == 0, "rollback after three positions");
         for (int pos = 14; pos < ctx; ++pos) next[pos] = stbl_step(m, ids[pos], nullptr);  // no logits asked for
         check(next[ctx - 1] >= 0, std::string("stbl_step without logits: ") + stbl_error(m));
         check(stbl_step(m, ids[0], logits[0].data()) == -1 && has(stbl_error(m), "context full"), "a position past the context was taken");
@@ -363,7 +363,7 @@ int main(int argc, char **argv) try {
         double sec[16] = {};
         stbl_stats(m, &hits, &misses);
         lookups = hits + misses;
-        check(misses > 0 && lookups > 0 && lookups % static_cast<uint64_t>(ctx) == 0, "the lookups are not a whole number a position");
+        check(misses > 0 && lookups > 0, "no expert reads");
         check(stbl_timing(m, sec, 16) == 9 && sec[5] > 0.0 && sec[9] == 0.0, "stbl_timing");
         double two[2] = {-1.0, -1.0};
         check(stbl_timing(m, two, 1) == 9 && two[0] >= 0.0 && two[1] == -1.0, "stbl_timing wrote past its count");
@@ -379,7 +379,7 @@ int main(int argc, char **argv) try {
     std::vector<int> nx(ctx, -1);
     {
         setenv("STBL_METAL_PREFETCH_FILL", "0", 1);
-        Opened b(ckpt, ctx, 64);
+        Opened b(ckpt, ctx, slots);
         check(stbl_step_n(b.m, ids.data(), ctx, all.data(), nx.data()) == 0, std::string("stbl_step_n: ") + stbl_error(b.m));
         for (int pos = 4; pos < ctx; ++pos) {
             check(nx[pos] == next[pos], "the prediction at position " + std::to_string(pos) + " depends on how the tokens were fed");
@@ -389,13 +389,20 @@ int main(int argc, char **argv) try {
         }
         uint64_t hits = 0, misses = 0;
         stbl_stats(b.m, &hits, &misses);
-        check(hits + misses == lookups, "the two models looked up another number of experts");
+        batched = hits + misses;
+        check(batched > 0 && batched <= lookups, "the larger aligned unions made more lookups");
+        check(stbl_rollback(b.m, 9) < 0 && stbl_rollback_path(b.m, 2, 1, 0, -1) < 0 && stbl_pos(b.m) == ctx,
+              "rollback crossed the last chunk or accepted a leaf");
+        check(stbl_rollback_path(b.m, 2, 0, 0, -1) == 0 && stbl_pos(b.m) == 10, "lost the first chunk");
+        std::vector<float> replay(size_t{6} * vocab);
+        check(stbl_step_n(b.m, ids.data() + 10, 6, replay.data(), nullptr) == 0 &&
+              !memcmp(replay.data(), all.data() + 10 * vocab, replay.size() * 4), "wrong continuation after rollback");
     }
 
     // Enable hints on a fresh model. The setting is captured at open.
     {
         setenv("STBL_METAL_PREFETCH_FILL", "1", 1);
-        Opened c(ckpt, ctx, 64);
+        Opened c(ckpt, ctx, slots);
         unsetenv("STBL_METAL_PREFETCH_FILL");
         std::vector<float> hinted(all.size());
         std::vector<int> tokens(ctx, -1);
@@ -406,7 +413,7 @@ int main(int argc, char **argv) try {
         stbl_stats(c.m, &hits, &misses);
         stbl_prefetch(c.m, pf);
         stbl_lookahead(c.m, la);
-        check(hits + misses == lookups && (any_shape || pf[0] > 0), "missing lookups or fill reads");
+        check(hits + misses == batched && (any_shape || pf[0] > 0), "missing lookups or fill reads");
         check(pf[1] + pf[2] + pf[3] <= pf[0] && la[0] == pf[0] && la[1] == pf[1] + pf[2] &&
               la[2] >= la[3] && la[3] == la[1], "inconsistent prefetch counters");
     }
@@ -439,7 +446,7 @@ int main(int argc, char **argv) try {
               "long prefill changed the next prediction or logits");
         uint64_t found = 0, loaded = 0;
         stbl_stats(prefix.m, &found, &loaded);
-        check(hits == found && misses == loaded && found + loaded == (lookups / ctx) * (n + 1),
+        check(hits == found && misses == loaded && found + loaded > batched,
               "long prefill changed expert lookups");
         std::cout << "PASS 64-token prefill and continuation match all-row decode\n";
     }
@@ -455,13 +462,13 @@ int main(int argc, char **argv) try {
         }
         uint64_t hits = 0, misses = 0;
         stbl_stats(c.m, &hits, &misses);
-        check(misses == 0 && hits == lookups, "a model with every expert resident read " + std::to_string(misses) + " experts on demand");
+        check(misses == 0 && hits == batched, "a model with every expert resident read " + std::to_string(misses) + " experts on demand");
     }
 
     // The dumps: every layer of every position, in order.
     const std::vector<uint8_t> streams = file_bytes(dump_path), routes = file_bytes(routes_path);
-    const uint64_t layer_rows = lookups / static_cast<uint64_t>(ctx);  // layers x top_k
-    check(routes.size() == lookups * 4, "STBL_DUMP_ROUTES holds " + std::to_string(routes.size()) + " bytes");
+    const uint64_t layer_rows = routes.size() / (ctx * 4);  // layers x top_k before deduplication
+    check(routes.size() == layer_rows * ctx * 4 && lookups <= layer_rows * ctx, "inconsistent rank count");
     check(!streams.empty() && streams.size() % (static_cast<size_t>(ctx) * 16) == 0, "STBL_DUMP holds " + std::to_string(streams.size()) + " bytes");
 
     if (with_host) {

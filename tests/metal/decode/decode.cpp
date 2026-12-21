@@ -30,6 +30,8 @@
 //   --rollback none|random
 //                    keep every position (default), or replay rejected suffixes at reproducible
 //                    random depths, including a complete rejection. Requires --forward.
+//   --draft          after --forced prompt positions, print fixed MTP proposals, gaps and
+//                    verdicts through --tokens, comparing retained rows with single steps.
 //   --tokens N       positions to run (default: every ID of FILE)
 //   --forced N       IDs fed as they are (default: all of FILE)
 //   --prompt N       the IDs after the first N are another implementation's predictions, which
@@ -106,6 +108,8 @@
 #include "models/qwen4_moe/metal/decode_weights.h"
 #include "models/qwen4_moe/metal/decoder.h"
 #include "models/qwen4_moe/metal/f11_policy.h"
+#include "models/qwen4_moe/metal/draft_config.h"
+#include "models/qwen4_moe/metal/mtp_decoder.h"
 #include "models/qwen4_moe/metal/reference/host_decode.h"
 
 #include "dense_checks.h"
@@ -154,6 +158,7 @@ struct Args {
     uint64_t context = 4096;
     bool mock = false, any_shape = false, write_fixture = false, host = true, preload = false;
     bool prefetch_fill = false;
+    bool draft = false;
     uint32_t forward = 0;
     std::string rollback;
     uint64_t stale_pos = 0;
@@ -1010,6 +1015,60 @@ void serial_steps(Qwen4Decoder &d, const std::vector<ForwardBlock> &blocks, std:
     }
 }
 
+int draft_rounds(Qwen4Decoder &d, const weights::WeightStore &store, std::vector<int64_t> input,
+                 size_t forced, size_t tokens) {
+    check(tokens > forced, "--draft needs --tokens greater than the prompt length");
+    std::string why;
+    input.resize(tokens);
+    ForwardChecks checks(tokens);
+    int32_t next = -1;
+    DecodeTokenReport report;
+    for (size_t pos = 0; pos < tokens; ++pos) {
+        if (pos >= forced) input[pos] = next;
+        if (!d.step(input[pos], next, report, why)) throw std::runtime_error(why);
+        checks.column(d, pos, 0, next);
+    }
+    checks.folded(d, tokens);
+    d.restart();
+    const auto cfg = draft_config(0);
+    auto mtp = std::make_unique<MtpDecoder>(d, store, cfg);
+    auto *head = mtp.get();
+    d.attach_mtp(std::move(mtp), cfg.norm_per_stream);
+    int32_t choices[kForwardWidth];
+    for (size_t pos = 0; pos < forced; pos += kForwardWidth) {
+        const size_t n = std::min<size_t>(kForwardWidth, forced - pos);
+        if (!d.forward(input.data() + pos, n, choices, report, why)) throw std::runtime_error(why);
+        for (size_t i = 0; i < n; ++i) checks.column(d, pos + i, i, choices[i]);
+        next = choices[n - 1];
+    }
+    size_t rounds = 0;
+    while (d.position() < tokens) {
+        if (!d.commit(why)) throw std::runtime_error(why);
+        const auto pos = d.position();
+        const auto block = head->draft(d.history(), next, nullptr);
+        std::vector<int64_t> verify{next};
+        for (auto p : block) if (pos + verify.size() < tokens) verify.push_back(p.token);
+        if (!d.forward(verify.data(), verify.size(), choices, report, why)) throw std::runtime_error(why);
+        uint32_t keep = 1;
+        while (keep < verify.size() && choices[keep - 1] == verify[keep]) ++keep;
+        for (uint32_t j = 0; j < keep; ++j) checks.column(d, pos + j, j, choices[j]);
+        next = choices[keep - 1];
+        if (!d.rollback(keep, why)) throw std::runtime_error(why);
+        std::cout << "draft position " << pos << " tokens";
+        for (auto p : block) std::cout << " " << p.token;
+        std::cout << " margins";
+        for (auto p : block) std::cout << " " << p.margin;
+        std::cout << " verified " << verify.size() - 1 << " accepted " << keep - 1 << " next " << next << "\n";
+        ++rounds;
+    }
+    if (!d.commit(why)) throw std::runtime_error(why);
+    checks.folded(d, tokens);
+    check(d.history() == input, "fixed drafts changed the token history");
+    std::cout << "PASS decode draft " << rounds << " rounds, " << tokens << " positions, hits " << head->hits()
+              << " misses " << head->misses() << "\n";
+    return 0;
+}
+
 int run(const Args &args) {
     ComputeError err;
     std::string why;
@@ -1019,7 +1078,7 @@ int run(const Args &args) {
     std::unique_ptr<Dispatcher> disp;
     REQUIRE(Dispatcher::create(args.kernels, "", disp, err));
     REQUIRE(load_decode_libraries(*disp, args.dense, args.qwen4, err));
-    if (args.forward) REQUIRE(load_forward_libraries(*disp, args.dense, args.qwen4, false, err));
+    if (args.forward || args.draft) REQUIRE(load_forward_libraries(*disp, args.dense, args.qwen4, args.draft, err));
 
     weights::Error werr;
     std::unique_ptr<weights::WeightStore> store;
@@ -1068,6 +1127,10 @@ int run(const Args &args) {
     stream_config.capacity = args.capacity;
     stream_config.readers = args.readers;
     if (args.forward) stream_config.forward_width = args.forward;
+    if (args.draft) {
+        stream_config.forward_width = kForwardWidth;
+        stream_config.include_mtp = true;
+    }
     stream_config.prefetch_round = args.prefetch_fill || !args.oracle.empty() ? s.top_k : 0;
     stream_config.sample_store = false;  // the staging above has just verified the sample
     stbl::metal::cache::FaultSource slot_faults, row_faults;
@@ -1097,10 +1160,12 @@ int run(const Args &args) {
         for (int64_t id; in >> id;) ids.push_back(id);
     }
     check(!ids.empty(), "no token IDs in " + args.ids);
-    const size_t tokens = args.tokens ? args.tokens : ids.size(), forced = std::min(args.forced, ids.size());
+    const size_t forced = std::min(args.forced, ids.size());
+    const size_t tokens = args.tokens ? args.tokens : args.draft ? forced + 32 : ids.size();
     check(forced > 0, "--forced 0 leaves nothing to start from");
     const size_t prompt = std::min(args.prompt, forced);
     check(tokens <= args.context, "--tokens exceeds --context");
+    if (args.draft) return draft_rounds(*decoder, *store, ids, forced, tokens);
     if (args.forward && (!args.fault.empty() || args.stale_count)) {
         check(tokens <= forced && args.rollback != "random", "forward faults require prompt IDs and --rollback none");
         check((args.stale_count ? args.stale_pos : args.fault_pos) % args.forward == 0,
@@ -1727,6 +1792,7 @@ int main(int argc, char **argv) try {
         else if (arg == "--ckpt") args.ckpt = value();
         else if (arg == "--ids") args.ids = value();
         else if (arg == "--mode") args.mode = value();
+        else if (arg == "--draft") args.draft = true;
         else if (arg == "--forward") {
             const std::string n = value();
             check(n.size() == 1 && n[0] >= '1' && n[0] <= '0' + static_cast<int>(kForwardWidth), "--forward takes 1..8");
@@ -1799,6 +1865,10 @@ int main(int argc, char **argv) try {
     check(!args.prefetch_fill || args.oracle.empty(), "--prefetch-fill and --oracle cannot be combined");
     check(args.check_every > 0, "--check-every takes a positive count");
     check(args.forward || args.rollback.empty(), "--rollback needs --forward");
+    check(!args.draft || (!args.forward && args.mode == "correct" && args.passes == 1 && !args.preload &&
+                           args.fault.empty() && !args.stale_count && args.trace.empty() && args.windows.empty() &&
+                           args.oracle.empty() && args.digest.empty() && args.routes.empty()),
+          "--draft runs its own correctness comparison and verification blocks");
     check(!args.forward || (args.trace.empty() && args.windows.empty() && args.passes == 1),
           "--trace, --window and extra passes require single steps");
     check(args.passes >= 1 && (args.passes == 1 || (args.fault.empty() && !args.stale_count)), "--passes takes a count, and one pass with a fault");

@@ -36,9 +36,9 @@ def check_rounds(root, build, sim):
     assert r["main_misses"] and r["draft_misses"]
 
 
-def run_cli(root, lib, options, env):
+def run_cli(root, lib, options, env, *, checkpoint=None, vocab=96):
     path = root / "sample.npz"
-    argv = ["run.py", str(path), "--prompt", "test", "--tokens", "6", "--model", str(root), *options]
+    argv = ["run.py", str(path), "--prompt", "test", "--tokens", "6", "--model", str(checkpoint or root), *options]
     fmt = SimpleNamespace(encode_ids=lambda *args: PROMPT)
     native = ctypes.CDLL
 
@@ -48,7 +48,7 @@ def run_cli(root, lib, options, env):
     with patch.dict(os.environ, env), patch.object(ctypes, "CDLL", load), patch.object(sys, "argv", argv), \
             patch.object(run_module.model_registry, "Format", return_value=fmt), patch.object(run_module, "raise_memlock"):
         run_module.main()
-    assert check_arrays(path, 6)["logits"]["shape"] == [6, 96]
+    assert check_arrays(path, 6)["logits"]["shape"] == [6, vocab]
     with np.load(path) as data:
         passes = json.loads(str(data["passes"]))
         if options:
@@ -56,7 +56,7 @@ def run_cli(root, lib, options, env):
             if "--conf" in options:
                 assert all(p[1] == 7 for p in passes)
             if "STBL_DRAFT_ALT" in env:
-                assert all(len(p[3]) == 3 and all(0 <= t < 96 for t in p[3]) for p in passes)
+                assert all(len(p[3]) == 3 and all(0 <= t < vocab for t in p[3]) for p in passes)
         return data["ids"], data["logits"]
 
 
