@@ -396,6 +396,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     }
     CU(cuMemAlloc(&m->d_pos, 4));
     state_build(m);  // every state buffer exists now (the draft head's too)
+    // STBL_PF_ENGRAM_THREADS=auto: the row reads' threads into m->calib (hist, set by state_build: a recipe without it reads no Engram rows)
+    if (pff_engram_auto() && m->state.hist && pff_part(kPfpEngram)) calib_row_threads(m, ckpt_seg, ckpt_src);
     {
         size_t ulog, uring;
         state_undo_sizes(m, ulog, uring);

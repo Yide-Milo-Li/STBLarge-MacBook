@@ -1395,13 +1395,19 @@ int pff_piece(int sn) {
     return rows;
 }
 
-// With e, the threads that read a pass's Engram rows: STBL_PF_ENGRAM_THREADS=<n> (1 .. 512), else kPfEngramThreads (another value: dflt,
-// RowBatch's 64). The same bytes either way. kPfEngramThreads: on a DGX Spark (GB10, its internal NVMe drive) a cold 15,834-position prompt of
+// With e, the threads that read a pass's Engram rows: STBL_PF_ENGRAM_THREADS=<n> (1 .. 512), auto (the machine's, measured once:
+// core/calib.cu calib_row_threads; kPfEngramThreads when it is not measured), else kPfEngramThreads (another value: dflt, RowBatch's 64).
+// The same bytes either way. kPfEngramThreads: on a DGX Spark (GB10, its internal NVMe drive) a cold 15,834-position prompt of
 // DeepSeek-V4.1 read its 565,051 distinct rows as fast on 128 threads as on 256 (prefill 25.56 / 25.58 s, 64 threads 27.22 s): the row reads
 // queue on the threads, and a thread that waits for the drive takes no compute.
 constexpr int kPfEngramThreads = 128;
-int pff_engram_threads(int dflt) {
-    static const int n = [] { const char *e = getenv("STBL_PF_ENGRAM_THREADS"); return e && e[0] ? atoi(e) : kPfEngramThreads; }();
+bool pff_engram_auto() {
+    static const bool on = [] { const char *e = getenv("STBL_PF_ENGRAM_THREADS"); return e && !strcmp(e, "auto"); }();
+    return on;
+}
+int pff_engram_threads(int dflt, int measured) {
+    static const int env = [] { const char *e = getenv("STBL_PF_ENGRAM_THREADS"); return e && e[0] ? atoi(e) : kPfEngramThreads; }();
+    const int n = !pff_engram_auto() ? env : measured > 0 ? measured : kPfEngramThreads;
     if (n < 1 || n > 512) return dflt;
     static bool said = false;
     if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS e: a pass's Engram rows read on %d threads%s (said once)\n", n, getenv("STBL_PF_ENGRAM_THREADS") ? " (STBL_PF_ENGRAM_THREADS)" : "");
