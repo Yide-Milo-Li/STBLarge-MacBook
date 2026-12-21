@@ -42,7 +42,8 @@ Each mode is the one before it and one part more.
 | 11 | fewer routed experts a position | every MoE model |
 | 12 | fewer indexed positions a query | DeepSeek-V4.1 |
 
-A model without a mode's part runs that mode as the one before it. What modes 1 to 4 do on NemoChonk-Nano-95B-A7B-Preview, and its
+A model without a mode's part runs that mode as the one before it; from mode 7 on, the longer sub-chunks and the GEMMs on
+short passes ([below](#limits)) can still change its last bits. What modes 1 to 4 do on NemoChonk-Nano-95B-A7B-Preview, and its
 speeds, are in [nemochonk.md](nemochonk.md#stbl_pf_fast).
 
 - **Modes 1 to 10 compute the same terms** as the exact kernels, added in another order, with some values rounded to BF16
@@ -64,10 +65,12 @@ speeds, are in [nemochonk.md](nemochonk.md#stbl_pf_fast).
 
 ### Parts that change no output bit
 
-Every mode from 1 also takes a set of parts that give the mode's own output bit for bit. On DeepSeek-V4.1 these are fewer
-passes over the residual stream, each distinct Engram row read once, embedding rows read on several threads, only the rows
-that a later layer, the state or the heads read, and faster kernels for the FP8 linears, the experts and the attention. Hy4 takes the
-Engram part, and every MoE model picks its experts on host threads while the GPU runs on.
+Every mode from 1 also takes a set of parts that give the mode's own output bit for bit. Each part acts in the modes whose
+kernels it builds on. On DeepSeek-V4.1 every mode from 1 makes fewer passes over the residual stream, reads each distinct
+Engram row once, reads embedding rows on several threads, and computes in each layer only the rows that a later layer, the
+state or the heads read. Modes 1 to 3 take a faster kernel for the exact attention; faster kernels for the routed experts come
+in from mode 4, for the FP8 linears from mode 7, and for the attention from mode 9. Hy4 takes the Engram part, and every MoE
+model picks its experts on host threads while the GPU runs on.
 
 | Setting | Effect |
 |---|---|
