@@ -252,6 +252,16 @@ bool ds_q16_ok(stbl_model *m, PfState &p, int il, int j0, int sn, int n) {
 // sub-chunk. Each step and its arguments as pf_front's, at the piece's rows; the mixes' scratch (d.part) is a piece's at a time. A piece of
 // fewer than 32 rows in modes 3 .. 6 takes the exact mixes (pff_short), and the strict FP32 GEMM of m sees the piece's rows, as with
 // STBL_PF_SUB=<rows>.
+// stbl_pf_pre_norm16; with STBL_PF_PARTS N stbl_pf_pre_norm16n, t0 not written: after the attention side's norm the next access of d.t0 is wq_a's
+// output, after the FFN side's a later layer's (or pf_final's) write.
+int ds_pre_norm16(float *xn, float *q, float *t0, const void *x, const float *pre, const float *w, const Cfg &c, int n, cudaStream_t st) {
+    if (!pff_part(kPfpNoT0)) return stbl_pf_pre_norm16(xn, q, t0, x, pre, w, c.hc, c.dim, c.eps, n, st);
+    const int r = stbl_pf_pre_norm16n(xn, q, x, pre, w, c.hc, c.dim, c.eps, n, st);
+    static bool said = false;
+    if (r && !said) fprintf(stderr, "stbl: STBL_PF_PARTS N: the norms of B and R without hc_pre's own output (said once)\n");
+    said = said || r;
+    return r;
+}
 // The attention side's mixes, hc_pre and norm (and, with u, the FP8 codes of the norm); returns stbl_pff_pre_norm's (1: the codes written).
 int ds_front_mix(stbl_model *m, PfState &p, int il, int j0, int r0, int rn, bool fu) {
     const Cfg &c = m->c;
@@ -266,8 +276,8 @@ int ds_front_mix(stbl_model *m, PfState &p, int il, int j0, int r0, int rn, bool
             throw std::runtime_error("STBL_PF_PARTS R: the attention side's fold refused a shape it was checked for");
         pf_mark(m, p, 14);
         float *q = ds_of(l)->wq_a.type == DT_F8_E4M3 ? p.xqs + (size_t)r0 * c.dim : nullptr;
-        if (!stbl_pf_pre_norm16(p.xn + (size_t)r0 * c.dim, q, d.t0 + (size_t)r0 * c.dim, xb, d.pre_mix + (size_t)(j0 + r0) * c.hc, ds_of(l)->norm[0], c.hc,
-                                c.dim, c.eps, rn, m->st))
+        if (!ds_pre_norm16(p.xn + (size_t)r0 * c.dim, q, d.t0 + (size_t)r0 * c.dim, xb, d.pre_mix + (size_t)(j0 + r0) * c.hc, ds_of(l)->norm[0], c, rn,
+                           m->st))
             throw std::runtime_error("STBL_PF_PARTS R: the attention side's norm refused a shape it was checked for");
         pf_mark(m, p, 0);
         static bool said = false;
@@ -315,7 +325,7 @@ void ds_back_mix(stbl_model *m, PfState &p, int il, int j0, int r0, int rn, bool
             pf_mark(m, p, 18);
             pf_mark(m, p, 19);
             if (!b16) stbl_pff_pre_norm(xn, nullptr, t0, res, pa, ds_of(l)->norm[1], c.hc, c.dim, c.eps, rn, m->st);
-            else if (!stbl_pf_pre_norm16(xn, nullptr, t0, hb, pa, ds_of(l)->norm[1], c.hc, c.dim, c.eps, rn, m->st))
+            else if (!ds_pre_norm16(xn, nullptr, t0, hb, pa, ds_of(l)->norm[1], c, rn, m->st))
                 throw std::runtime_error("STBL_PF_PARTS B: the FFN side's norm refused a shape it was checked for");
             pf_mark(m, p, 20);
             pf_mark(m, p, 8);

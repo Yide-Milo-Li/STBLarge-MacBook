@@ -91,8 +91,9 @@ enum : uint64_t {
                                        // the next linear's input codes (every bit the same)
     kPfpIdx4 = (uint64_t)1 << 42,      // 4: with i, the indexer's scores on block-scaled FP4 MMAs (DeepSeek-V4.1 kernels_pfidx4.cu; i's bits while a dot
                                        // product's additions are exact)
+    kPfpNoT0 = (uint64_t)1 << 43,      // N: with B / R, their norm without hc_pre's own output, which nothing reads (pf_resid3.cu stbl_pf_pre_norm16n; every bit)
 };
-constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPS-BRQHW13DJTCXZKGUAE4";
+constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPS-BRQHW13DJTCXZKGUAE4N";
 // The parts that change no output bit of what they sit on: in every mode, 0 too (STBL_PF_PLAIN takes any of them away).
 constexpr uint64_t kPfEng = kPfpFuse | kPfpWin2 | kPfpEngram | kPfpEmbRows | kPfpOutCodes | kPfpEnc1 | kPfpFoldHb | kPfpLast | kPfpXr | kPfpXs | kPfpHbPiece |
                            kPfpOnStaged | kPfpStream16 | kPfpIn16 | kPfpEncQ | kPfpHostTop | kPfpMx8w | kPfpW16 | kPfpX16 | kPfpMx8d | kPfpCone | kPfpKxr |
@@ -121,7 +122,7 @@ uint64_t pff_letters(const char *what, const char *e) {
                                      "Z the truncated layers only on a request's last rows, "
                                      "K D's attention through kernels_pfattn2.cu, G the folds through pf_fold2.cu, U the experts' sum in pf_back's pass, "
                                      "A K's attention through kernels_pfattn3.cu, E one conversion for the two routers and the SwiGLU into w2's codes, "
-                                     "4 the indexer's scores on FP4 MMAs)");
+                                     "4 the indexer's scores on FP4 MMAs, N B's and R's norm without the output nothing reads)");
         b |= (uint64_t)1 << (at - kPfLetters);
     }
     return b;

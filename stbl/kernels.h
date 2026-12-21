@@ -685,6 +685,8 @@ int stbl_pf_attn_floor(float *out, const float *q, const float *win, int w, cons
 int stbl_pf_attn3(void *out, int flags, const void *q16, const float *cs, int rope, const void *win, int w, const void *kv2, const void *kvs,
                   const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max, const float *sink, int heads, int d,
                   float scale, const void *rwin, const void *rkvs, const void *rkv2, cudaStream_t st);
+// STBL_PF_PARTS N (pf_resid3.cu, linked last): stbl_pf_pre_norm16 without t0 (the other outputs' bits the same; the same shapes).
+int stbl_pf_pre_norm16n(float *out, float *q, const void *x, const float *pre, const float *weight, int hc, int dim, float eps, int n, cudaStream_t st);
 
 #ifdef __cplusplus
 }
