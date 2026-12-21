@@ -43,11 +43,12 @@ class Fake(doctor.Host):
         os.makedirs(cuda, exist_ok=True)
         with open(os.path.join(cuda, "version.json"), "w") as f:
             json.dump({"cuda": {"name": "CUDA SDK", "version": kw.pop("toolkit", "13.0.3")}}, f)
-        lib = os.path.join(TMP, name + "-libstbl.so")
+        where = os.path.join(TMP, name + "-stbl")  # the engine libraries' directory
+        os.makedirs(where, exist_ok=True)
         if kw.pop("built", True):
-            open(lib, "wb").close()
+            open(os.path.join(where, "libstbl.so"), "wb").close()
         super().__init__(root, {"HOME": TMP, "STBL_STATE_DIR": state, "CUDA_HOME": cuda, **kw.pop("env", {})})
-        self.lib, self.state = lib, state
+        self.where, self.state = where, state
         files = {"proc/meminfo": MEMINFO.format(t=121 * 2**20, a=115 * 2**20), "proc/sys/kernel/io_uring_disabled": "0\n",
                  "proc/self/status": "Name:\tpython3\nCapEff:\t0000000000000000\n",
                  "proc/driver/nvidia/version": "NVRM version: NVIDIA UNIX Open Kernel Module for aarch64  580.178.04\n"}
@@ -69,6 +70,7 @@ class Fake(doctor.Host):
     def memlock(self): return self.a["memlock"]
     def uring(self): return self.a["uring"]
     def smi(self): return self.a["smi"]
+    def probe(self, b): return doctor.backends.nvidia(self.a["smi"])
     def cuda_driver(self): return self.a["cudav"]
     def lib_error(self, lib): return self.a["lib_error"]
     def o_direct(self, path): return self.a["odirect"]
@@ -145,7 +147,7 @@ h = Fake("spark")
 calib(h, "spark-test")
 code, r, j = rows(h)
 check("a Spark-like machine: exit 0, every check ok", code == 0 and all(x["status"] == "ok" for x in r.values())
-      and set(r) >= {"io_uring", "locked memory", "page size", "GPU", "engine library", "memory", "python packages", "read speed"},
+      and set(r) >= {"io_uring", "locked memory", "page size", "GPU", "engine", "engine library", "memory", "python packages", "read speed"},
       f"{code} {[(k, x['status']) for k, x in r.items()]}")
 check("--json: system, checks, exit, summary", j["exit"] == 0 and j["system"][0] == "Linux" and j["container"] is False and "summary" in j)
 code, text = run(h)
@@ -208,7 +210,13 @@ c, r, _ = rows(Fake("cu131", toolkit="13.1.0"))
 check("driver CUDA 13.0, toolkit 13.1: ok (same major)", r["GPU"]["status"] == "ok", r["GPU"])
 
 c, r, _ = rows(Fake("nolib", built=False))
-check("library not built: FAIL, make", c == 2 and r["engine library"]["fix"].startswith("make -C"), r["engine library"])
+check("library not built: FAIL, make", c == 2 and r["engine"]["status"] == "FAIL" and r["engine"]["fix"].startswith("make -C")
+      and "CUDA: not built, NVIDIA GPU: NVIDIA GB10" in r["engine"]["now"] and "engine library" not in r, r["engine"])
+c, r, _ = rows(Fake("cudaenv", env={"STBL_BACKEND": "cuda"}))
+check("STBL_BACKEND=cuda: picked, said", c == 0 and r["engine"]["now"].endswith("Picked: CUDA (STBL_BACKEND=cuda)"), r["engine"])
+c, r, _ = rows(Fake("vkenv", env={"STBL_BACKEND": "vulkan"}))
+check("STBL_BACKEND of no backend here: FAIL, not another", c == 2 and r["engine"]["status"] == "FAIL" and "no such backend" in r["engine"]["now"]
+      and "engine library" not in r, r["engine"])
 c, r, _ = rows(Fake("badlib", lib_error="libcudart.so.13: cannot open shared object file"))
 check("library does not load: FAIL with the loader's words", c == 2 and "libcudart" in r["engine library"]["now"], r["engine library"])
 

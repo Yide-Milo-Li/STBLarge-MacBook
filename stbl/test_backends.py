@@ -1,0 +1,320 @@
+"""stbl/backends.py, which engine library this machine uses, on stand-in directories of built libraries and stand-in probes:
+one library built, two, none, the one named not built or not usable, a backend that does not run the model, the order of
+--lib, --backend and STBL_BACKEND, and the messages; stblarge doctor's engine line and a backend's own checks; the rows'
+fields. A second backend is a row added here (as a contributor adds one). No GPU, no engine, no network
+(python3 stbl/test_backends.py)."""
+
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+TMP = os.path.realpath(tempfile.mkdtemp(prefix="stbl-backends-"))  # left in place
+import backends  # noqa: E402
+import doctor  # noqa: E402
+
+FAILED = []
+CUDA = backends.BACKENDS[0]
+VK = {"name": "vulkan", "label": "Vulkan", "system": "Linux", "lib": "libstbl-vulkan.so", "build": "make -C {stbl}/vk lib",
+      "device": "Vulkan device", "models": None, "probe": lambda: (False, "a row added by the test"),
+      "doctor": lambda d: d.add("ok", "GPU", "the Vulkan row's own GPU line")}
+MTL = {"name": "metal", "label": "Metal", "system": "Darwin", "lib": "libstbl-metal.dylib", "build": "make -C {stbl}/mac",
+       "device": "Apple GPU", "models": ("deepseek_v41",), "probe": lambda: (True, "Apple M5 Max"),
+       "doctor": lambda d: d.add("ok", "machine", "the Metal row's own machine check")}
+
+
+def check(name, ok, detail=""):
+    print(f"{'ok  ' if ok else 'FAIL'} {name}" + (f": {detail}" if not ok else ""))
+    if not ok:
+        FAILED.append(name)
+
+
+def tree(name, *libs):
+    """A directory with these libraries built (empty files: pick looks at the files, check loads them)."""
+    d = os.path.join(TMP, name)
+    os.makedirs(d, exist_ok=True)
+    for x in libs:
+        open(os.path.join(d, x), "w").close()
+    return d
+
+
+class Probes:
+    """Stand-in probes by backend name, each call counted."""
+
+    def __init__(self, **found):
+        self.found, self.calls = found, []
+
+    def __call__(self, b):
+        self.calls.append(b["name"])
+        f = self.found.get(b["name"], False)
+        return (True, f"stand-in {b['name']} device") if f else (False, f"stand-in: no {b['name']} device")
+
+
+def pick(d, probes, rows=(CUDA, VK), env=None, **kw):
+    backends.BACKENDS[:] = list(rows)
+    try:
+        return backends.pick(env=env or {}, where=d, system=kw.pop("system", "Linux"), probe=probes, **kw)
+    finally:
+        backends.BACKENDS[:] = [CUDA]
+
+
+def model_dir(name, model_type):
+    d = os.path.join(TMP, "models", name)
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "config.json"), "w") as f:
+        json.dump({"model_type": model_type}, f)
+    return d
+
+
+def cases(pick):
+    """(name, passed) of every case, with pick (the real one, or a counter-example's)."""
+    out = []
+    one, two, none = tree("one", "libstbl.so"), tree("two", "libstbl.so", "libstbl-vulkan.so"), tree("none")
+    vk_only = tree("vk-only", "libstbl-vulkan.so")
+    pr = Probes(cuda=True, vulkan=True)
+    p = pick(one, pr, rows=(CUDA,))
+    out.append(("only CUDA built (the table as it is): it, no line, no probe", p.lib == os.path.join(one, "libstbl.so")
+                and p.row is CUDA and p.note is None and pr.calls == []))
+    pr = Probes(vulkan=True)
+    p = pick(one, pr)
+    out.append(("CUDA built, Vulkan not: CUDA without a probe, even with no NVIDIA GPU found", p.row is CUDA and pr.calls == []))
+    pr = Probes(cuda=True, vulkan=True)
+    p = pick(two, pr)
+    out.append(("both built, both devices here: CUDA (the table's order), a line naming Vulkan", p.row is CUDA
+                and "Vulkan" in (p.note or "") and "--backend vulkan" in (p.note or "") and "STBL_BACKEND=vulkan" in (p.note or "")))
+    p = pick(two, Probes(vulkan=True))
+    out.append(("both built, no NVIDIA GPU: Vulkan, no line", p.row is VK and p.lib.endswith("libstbl-vulkan.so") and p.note is None))
+    p = pick(two, Probes())
+    w = p.why() if p.lib is None else ""
+    out.append(("both built, neither device here: none, each said", p.lib is None and "CUDA: " in w and "Vulkan: " in w
+                and "is built; no NVIDIA GPU found (stand-in: no cuda device)" in w and w.endswith("More: stblarge doctor")))
+    p = pick(none, Probes(cuda=True))
+    w = p.why() if p.lib is None else ""
+    out.append(("none built: none; each not built, its make command, its device", p.lib is None and "is not built (make -C " in w
+                and "nothing was downloaded or loaded" in w and "NVIDIA GPU: stand-in cuda device" in w and "no Vulkan device found" in w))
+    out.append(("none built: the fix builds the one whose device is here", p.lib is None and (p.fixes() or "").startswith(f"make -C {none}")
+                and "vk lib" not in (p.fixes() or "")))
+    p = pick(none, Probes())
+    out.append(("none built, no device: every make command", p.lib is None and "make -C" in (p.fixes() or "") and "/vk lib" in (p.fixes() or "")))
+    # named: that one or a stop, never another
+    p = pick(one, Probes(cuda=True), backend="vulkan")
+    out.append(("--backend vulkan not built: a stop, CUDA (built) not used", p.lib is None and "--backend vulkan: " in (p.stop or "")
+                and "libstbl-vulkan.so is not built: make -C" in (p.stop or "")))
+    p = pick(two, Probes(cuda=True), backend="vulkan")
+    out.append(("--backend vulkan built, no Vulkan device: a stop, not CUDA", p.lib is None
+                and "no Vulkan device found (stand-in: no vulkan device), which the Vulkan engine runs on" in (p.stop or "")))
+    p = pick(two, Probes(cuda=True), env={"STBL_BACKEND": "hip"})
+    out.append(("STBL_BACKEND=hip, no such row: a stop naming the backends", p.lib is None and "STBL_BACKEND=hip: no such backend" in (p.stop or "")
+                and "has cuda, vulkan" in (p.stop or "")))
+    p = pick(two, Probes(cuda=True), rows=(CUDA, VK, MTL), backend="metal")
+    out.append(("--backend metal on Linux: a stop, it runs on Darwin", p.lib is None and "the Metal engine runs on Darwin, and this is Linux"
+                in (p.stop or "")))
+    # the model: a backend that does not run it is skipped, before anything is downloaded
+    vkds = dict(VK, models=("deepseek_v41",))
+    q = model_dir("Qwen4-35B-A3B", "qwen4_moe")
+    pr = Probes(cuda=True, vulkan=True)
+    p = pick(two, pr, rows=(CUDA, vkds), model=q)
+    out.append(("Vulkan runs DeepSeek only, a Qwen checkpoint: CUDA, no probe, no line", p.row is CUDA and p.note is None and pr.calls == []))
+    p = pick(vk_only, Probes(vulkan=True), rows=(CUDA, vkds), model=q)
+    w = p.why() if p.lib is None else ""
+    out.append(("only Vulkan built, a Qwen checkpoint: none, it says what Vulkan runs", p.lib is None
+                and "it runs deepseek_v41 only, and this is qwen4_moe" in w))
+    p = pick(two, Probes(cuda=True, vulkan=True), rows=(CUDA, vkds), backend="vulkan", model=q)
+    out.append(("--backend vulkan, a Qwen checkpoint: a stop", p.lib is None and "it runs deepseek_v41 only" in (p.stop or "")))
+    p = pick(two, Probes(cuda=True, vulkan=True), rows=(CUDA, vkds), model="deepseek-ai/DeepSeek-V4.1-Flash-1214")
+    out.append(("a repo id a model.json names: its model_type before any download (DeepSeek: both run it)",
+                p.model_type() == "deepseek_v41" and p.row is CUDA and p.note is not None))
+    p = pick(two, Probes(cuda=True, vulkan=True), rows=(CUDA, vkds), model="someone/unknown")
+    out.append(("a repo id no model.json names: not skipped (the library says at its load)", p.model_type() is None and p.note is not None))
+    # the order of the four ways
+    p = pick(two, Probes(), backend="vulkan", lib="/x/libstbl.so", env={"STBL_BACKEND": "cuda"})
+    out.append(("--lib over --backend over STBL_BACKEND: the path as given, the backend named for its messages",
+                p.lib == "/x/libstbl.so" and p.row is VK))
+    p = pick(two, Probes(vulkan=True), backend="vulkan", env={"STBL_BACKEND": "cuda"})
+    out.append(("--backend over STBL_BACKEND", p.row is VK and p.named[0] == "--backend vulkan"))
+    p = pick(two, Probes(vulkan=True), env={"STBL_BACKEND": "vulkan"})
+    out.append(("STBL_BACKEND over the pick (CUDA would come first)", p.row is VK and p.named[0] == "STBL_BACKEND=vulkan" and p.note is None))
+    p = pick(two, Probes(), lib="/x/libstbl-vulkan.so")
+    out.append(("--lib alone: its backend from its file name", p.row is VK and p.lib == "/x/libstbl-vulkan.so"))
+    # macOS: only its own rows
+    mac = tree("mac", "libstbl.so", "libstbl-metal.dylib")
+    p = pick(mac, Probes(), rows=(CUDA, VK, MTL), system="Darwin")
+    out.append(("macOS: Metal, a libstbl.so there not looked at", p.row is MTL and p.note is None))
+    p = pick(mac, Probes(), rows=(CUDA, VK), system="Darwin")
+    w = p.why() if p.lib is None else ""
+    out.append(("macOS without a Metal row: none, where the engines run", p.lib is None and "no engine library runs on Darwin" in w
+                and "the CUDA engine runs on Linux" in w))
+    return out
+
+
+real = cases(pick)
+for name, ok in real:
+    check(name, ok)
+
+
+def falls_back(d, probes, **kw):
+    """Counter-example: a stop falls back to the first library built, as the rule says it must not."""
+    p = pick(d, probes, **kw)
+    if p.lib is None:
+        built = [b for b in p.rows if p.built(b)]
+        if built:
+            p.row, p.lib = built[0], p.path(built[0])
+    return p
+
+
+def probes_always(d, probes, **kw):
+    """Counter-example: every backend probed even when one library is built."""
+    p = pick(d, probes, **kw)
+    for b in p.rows:
+        p.hw(b)
+    return p
+
+
+for mutant, must in ((falls_back, "--backend vulkan not built: a stop, CUDA (built) not used"),
+                     (probes_always, "only CUDA built (the table as it is): it, no line, no probe")):
+    got = dict(cases(mutant))
+    check(f"counter-example {mutant.__name__}: caught by '{must}'", got[must] is False)
+
+# ---- the messages run and serve print (choose, check)
+
+
+def choose(d, rows):
+    """backends.choose() with these rows, d as stbl/, on Linux: (library, stderr) or (None, the stop's text)."""
+    keep = backends.HERE, backends.SYSTEM
+    backends.BACKENDS[:], backends.HERE, backends.SYSTEM = list(rows), d, "Linux"
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(err):
+            return backends.choose(), err.getvalue()
+    except SystemExit as e:
+        return None, str(e.code)
+    finally:
+        backends.BACKENDS[:], (backends.HERE, backends.SYSTEM) = [CUDA], keep
+
+
+here = {"probe": lambda: (True, "stand-in")}
+lib, said = choose(tree("two"), (dict(CUDA, **here), dict(VK, **here)))
+check("choose: two usable, CUDA, the line on stderr", lib == os.path.join(TMP, "two", "libstbl.so")
+      and said.startswith("stblarge: engine: CUDA (") and "--backend vulkan" in said, said)
+lib, said = choose(tree("one"), (dict(CUDA, **here), dict(VK, **here)))
+check("choose: one built, nothing on stderr", lib == os.path.join(TMP, "one", "libstbl.so") and said == "", said)
+lib, said = choose(tree("none"), (dict(CUDA, **here),))
+check("choose: none built, a stop with each backend and More", lib is None and said.startswith("stblarge: no engine library for this machine")
+      and "CUDA: " in said and said.endswith("More: stblarge doctor"), said)
+
+
+def stop(lib, backend=None):
+    try:
+        backends.check(lib, backend)
+        return None
+    except SystemExit as e:
+        return str(e.code)
+
+
+ENV = dict(os.environ)
+os.environ.update({"PATH": os.path.join(TMP, "no-tools"), "CUDA_HOME": os.path.join(TMP, "no-cuda")})
+backends.nvidia_smi.cache_clear()
+s = stop(os.path.join(TMP, "none", "libstbl.so"))
+check("check: not built, CUDA's words and its nvcc", "is not built: build it with make -C" in (s or "") and "nothing was downloaded" in s
+      and "nvcc is neither on PATH" in s, s)
+bad = os.path.join(tree("bad"), "libstbl.so")
+with open(bad, "w") as f:
+    f.write("not a library")
+s = stop(bad)  # (no nvidia-smi on this PATH)
+check("check: built, does not load, no NVIDIA GPU found: says so, and to build it again once one is there",
+      "does not load" in (s or "") and "no NVIDIA GPU found (nvidia-smi not found" in s and "build it again on this machine, with make -C" in s, s)
+backends.BACKENDS[:] = [CUDA, dict(VK, probe=lambda: (True, "stand-in"))]
+s = stop(os.path.join(TMP, "bad", "libstbl-vulkan.so"))
+check("check: a Vulkan library not built: its own make command", "build it with make -C " + os.path.join(TMP, "bad") + "/vk lib" in (s or ""), s)
+os.rename(bad, os.path.join(TMP, "bad", "libstbl-vulkan.so"))
+s = stop(os.path.join(TMP, "bad", "libstbl-vulkan.so"))
+check("check: a Vulkan library that does not load, its device here: build it again", "build it again on this machine, with make -C" in (s or "")
+      and "/vk lib" in s, s)
+backends.BACKENDS[:] = [CUDA]
+os.environ.clear()
+os.environ.update(ENV)
+backends.nvidia_smi.cache_clear()
+
+# ---- stblarge doctor: the engine line, the picked backend's own lines
+
+
+class Host(doctor.Host):
+    def __init__(self, where, sysname, found):
+        super().__init__(os.path.join(TMP, "root"), {"HOME": TMP, "STBL_STATE_DIR": os.path.join(TMP, "state")})
+        self.where, self.sysname, self.found = where, sysname, found
+
+    def system(self): return self.sysname, "1.0-test", "arm64"
+    def probe(self, b): return Probes(**self.found)(b)
+    def lib_error(self, lib): return None
+    def package(self, name): return "99"
+    def python(self): return (3, 12, 3)
+    def hostname(self): return "test"
+
+
+def doc(h, rows, *argv):
+    backends.BACKENDS[:] = list(rows)
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = doctor.main(["--json", *argv], h)
+    finally:
+        backends.BACKENDS[:] = [CUDA]
+    j = json.loads(out.getvalue())
+    return code, {r["check"]: r for r in j["checks"]}, [r["check"] for r in j["checks"]]
+
+
+d = doctor.Doctor(Host(tree("two"), "Linux", {"vulkan": True}))
+backends.BACKENDS[:] = [CUDA, VK]
+d.engine()
+backends.BACKENDS[:] = [CUDA]
+r = {x["check"]: x for x in d.rows}
+check("doctor, both built, no NVIDIA GPU: Vulkan picked, its own GPU line, each backend in the engine line",
+      r.get("GPU", {}).get("now") == "the Vulkan row's own GPU line" and r["engine"]["status"] == "ok"
+      and "CUDA: built, no NVIDIA GPU found" in r["engine"]["now"] and r["engine"]["now"].endswith("Picked: Vulkan")
+      and r["engine library"]["now"].endswith("libstbl-vulkan.so"), d.rows)
+code, r, names = doc(Host(tree("mac"), "Darwin", {}), (CUDA, VK, MTL))
+check("doctor on macOS with a Metal row: Metal's own checks, no io_uring or /proc lines", "machine" in r and "io_uring" not in r
+      and "memory" not in r and r["engine"]["now"].endswith("Picked: Metal") and r["engine library"]["status"] == "ok", (code, r))
+code, r, names = doc(Host(tree("mac"), "Darwin", {}), (CUDA,))
+check("doctor on macOS without one: exit 2, nothing checked", code == 2 and r == {}, (code, r))
+
+# ---- the rows: the fields a contributor fills in, the file names, the order
+need = {"name", "label", "system", "lib", "build", "device", "models", "probe", "doctor"}
+for b in backends.BACKENDS:
+    check(f"row {b['name']}: every field", need <= set(b) and callable(b["probe"]) and callable(b["doctor"]), sorted(set(b)))
+    want = "libstbl.so" if b["name"] == "cuda" else f"libstbl-{b['name']}" + (".dylib" if b["system"] == "Darwin" else ".so")
+    check(f"row {b['name']}: its library is stbl/{want}", b["lib"] == want, b["lib"])
+order = ["cuda", "hip", "vulkan", "metal"]
+names = [b["name"] for b in backends.BACKENDS]
+check("rows in the order they are tried: CUDA, HIP, Vulkan (Metal: macOS)", names == [n for n in order if n in names], names)
+
+# ---- the commands: --backend, STBL_BACKEND, the list line (fresh processes, as the stblarge entry point runs)
+
+
+def cli(args, **env):
+    e = {k: v for k, v in os.environ.items() if not k.startswith(("STBL_", "HF_"))}
+    e.update({"HOME": os.path.join(TMP, "home"), "HF_HUB_CACHE": os.path.join(TMP, "hub"), "HF_HUB_OFFLINE": "1", **env})
+    p = subprocess.run([sys.executable, os.path.join(HERE, "cli.py"), *args], capture_output=True, text=True, env=e, cwd=TMP, timeout=120)
+    return p.returncode, p.stdout + p.stderr
+
+
+ds = model_dir("DeepSeek-V4.1-Flash-1214", "deepseek_v41")
+rc, out = cli(["run", ds, "-p", "x", "--backend", "vulkan"])
+check("stblarge run --backend vulkan (no such row): a stop before anything else, no traceback", rc != 0 and "--backend vulkan: no such backend" in out
+      and "Traceback" not in out, out[-600:])
+rc, out = cli(["serve", ds, "--port", "1"], STBL_BACKEND="vulkan")
+check("stblarge serve with STBL_BACKEND=vulkan: the same stop", rc != 0 and "STBL_BACKEND=vulkan: no such backend" in out and "Traceback" not in out,
+      out[-600:])
+rc, out = cli(["list"], STBL_BACKEND="vulkan")
+check("stblarge list: the engine line last", rc == 0 and out.strip().splitlines()[-1].startswith("engine: STBL_BACKEND=vulkan: no such backend"),
+      out[-600:])
+rc, out = cli(["run", "--help"])
+check("stblarge run --help: --backend", rc == 0 and "--backend NAME" in out and "--lib SO" in out, out[-600:])
+
+print(f"test_backends: {len(FAILED)} failed")
+sys.exit(1 if FAILED else 0)

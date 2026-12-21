@@ -144,15 +144,22 @@ def busy_port():
 
 
 RUNNER = '''
-"""cli.py ARGS with, when STUB_LIB is 1 and the engine library it would open (--lib, else cli.py's) is not there, a stand-in that
-loads but holds no engine (the load then fails, saying why); STUB_BROKEN turns one rule off (counter-examples)."""
+"""cli.py ARGS with, when STUB_LIB is 1 and the engine library it would open (--lib, else the CUDA one stbl/backends.py would
+pick) is not there, a stand-in that loads but holds no engine (the load then fails, saying why): without --lib, an empty file
+in a directory of its own stands for a CUDA library built on a Linux machine. STUB_BROKEN turns one rule off (counter-examples)."""
 import ctypes, os, sys
 cli_py = sys.argv[1]
 sys.argv = [cli_py, *sys.argv[2:]]
 sys.path.insert(0, os.path.dirname(cli_py))
 args = sys.argv[1:]
-lib = next((args[i + 1] for i, x in enumerate(args[:-1]) if x == "--lib"), os.path.join(os.path.dirname(cli_py), "libstbl.so"))
+import backends
+lib = next((args[i + 1] for i, x in enumerate(args[:-1]) if x == "--lib"), os.path.join(backends.HERE, backends.BACKENDS[0]["lib"]))
 if os.environ.get("STUB_LIB") == "1" and not os.path.isfile(lib):
+    if "--lib" not in args:
+        backends.HERE, backends.SYSTEM = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stub-lib"), backends.BACKENDS[0]["system"]
+        os.makedirs(backends.HERE, exist_ok=True)
+        lib = os.path.join(backends.HERE, backends.BACKENDS[0]["lib"])
+        open(lib, "w").close()
     class NoEngine:
         def __getattr__(self, name):
             raise AttributeError(f"{name}: a stand-in library without the engine")
@@ -163,7 +170,7 @@ import model_registry
 import run
 broken = os.environ.get("STUB_BROKEN", "")
 if broken == "lib_check":
-    run.check_lib = lambda lib: None
+    run.check_lib = lambda lib, backend=None: None
 elif broken == "model_files":
     model_registry.missing_files = lambda d: []
 elif broken == "xet":
