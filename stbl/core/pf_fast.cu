@@ -715,14 +715,22 @@ bool pff_mx8(stbl_model *m, const void *w, const void *s, int rows, int k, float
     return true;
 }
 
+void *pff_scratch(stbl_model *m, size_t bytes);
+
 // STBL_PF_FAST=4, grouped BF16 GEMMs (a recipe's routed experts): rows q0[g] .. q0[g] + cnt[g] - 1 of y [q][rows] = the BF16 matrix
 // [rows][k] at slot[g] + at times those rows of the inputs (row r of x at xi[r], xi null: at r; rows ldx floats apart), for g < ne;
 // the items' rows together are 0 .. q - 1. The inputs rounded to BF16 into g_pff.x16 (stbl_pf_gather16), one GEMM an item (BF16
-// operands, FP32 accumulation and output), y rounded to BF16 when round_out. False (nothing queued): no cuBLAS handle, or q < 1.
+// operands, FP32 accumulation and output), y rounded to BF16 when round_out. esc not null: the matrices are f12 blocks (their escapes in
+// esc), decoded into pff_scratch kPffF12 at a time, each batch's GEMMs before the next one's decode on the stream. False (nothing
+// queued): no cuBLAS handle, q < 1, or no scratch.
+constexpr int kPffF12 = 16;  // (Hy4-flash's gate_up: 151 MB)
 bool pff_tc_items(stbl_model *m, int ne, const uint8_t *const *slot, uint64_t at, const int *q0, const int *cnt, const float *x, const int *xi,
-                  int ldx, int rows, int k, float *y, int q, bool round_out) {
+                  int ldx, int rows, int k, float *y, int q, bool round_out, const uint16_t *esc = nullptr) {
     if (!g_pff.h || q < 1) return false;
     cudaStream_t st = m->st;
+    const size_t wn = (size_t)rows * k;
+    uint16_t *const dec = esc ? (uint16_t *)pff_scratch(m, std::min(ne, kPffF12) * wn * 2) : nullptr;
+    if (esc && !dec) return false;
     const size_t xn = (size_t)q * k;
     if (xn > g_pff.x16_cap) {
         CK(cudaStreamSynchronize(st));
@@ -734,8 +742,18 @@ bool pff_tc_items(stbl_model *m, int ne, const uint8_t *const *slot, uint64_t at
     const float one = 1.f, zero = 0.f;
     cublasSetStream(g_pff.h, st);
     for (int g = 0; g < ne; g++) {
+        const void *w = slot[g] + at;
+        if (esc) {
+            if (g % kPffF12 == 0) {
+                const uint8_t *b[kPffF12];
+                const int nb = std::min(kPffF12, ne - g);
+                for (int i = 0; i < nb; i++) b[i] = slot[g + i] + at;
+                if (!stbl_pf_f12_bf16(dec, b, nb, esc, rows, k, st)) throw std::runtime_error("STBL_PF_FAST: an f12 block the decoder does not take");
+            }
+            w = dec + (g % kPffF12) * wn;
+        }
         if (cnt[g] < 1) continue;
-        const cublasStatus_t rc = cublasGemmEx(g_pff.h, CUBLAS_OP_T, CUBLAS_OP_N, rows, cnt[g], k, &one, slot[g] + at, CUDA_R_16BF, k,
+        const cublasStatus_t rc = cublasGemmEx(g_pff.h, CUBLAS_OP_T, CUBLAS_OP_N, rows, cnt[g], k, &one, w, CUDA_R_16BF, k,
                                                g_pff.x16 + (size_t)q0[g] * k, CUDA_R_16BF, k, &zero, y + (size_t)q0[g] * rows, CUDA_R_32F, rows,
                                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
         if (rc != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("STBL_PF_FAST: cuBLAS GEMM failed (status " + std::to_string((int)rc) + ")");
@@ -1311,7 +1329,7 @@ bool pff_wv12(stbl_model *, const void *, const void *, const uint16_t *, int, i
 bool pff_f11(stbl_model *, const void *, int, int, float *, const float *, int, int, bool) { return false; }
 bool pff_mx8(stbl_model *, const void *, const void *, int, int, float *, const uint8_t *, const uint8_t *, int, bool) { return false; }
 bool pff_tc_items(stbl_model *, int, const uint8_t *const *, uint64_t, const int *, const int *, const float *, const int *, int, int, int, float *,
-                  int, bool) {
+                  int, bool, const uint16_t * = nullptr) {
     return false;
 }
 void *pff_scratch(stbl_model *, size_t) { return nullptr; }

@@ -196,31 +196,49 @@ void HyRecipe::pf_end(stbl_model *m, PfState &p, bool ok) {
 // STBL_PF_FAST=4 (core/pf_fast.cu pff_tc): the batch's experts on the tensor cores, not bit for bit the decode path. gate_up as one
 // BF16 GEMM an expert (pff_tc_items; its inputs, p.xq's rows xi, hold BF16 values, so the rounding changes none), FP32 accumulation,
 // rounded to BF16 into f.gu as hy_expert_gemv's outputs are; the SwiGLU as before; down the same way on p.mid into f.dout; the
-// scatter as before. Each output is the same terms as the decode path's, added in another order. false (nothing queued): the
-// experts' f12 form (m->f12: the slots do not hold BF16 rows) or no cuBLAS handle; the caller's path computes.
-bool hy_expert_batch_tc(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st) {
+// scatter as before. Each output is the same terms as the decode path's, added in another order. Slots in their f12 form (m->f12)
+// are decoded into BF16 first; an item of at most kHyTcMin pairs, whose weights the f12 kernels read once as they are, stays with them:
+// the batch's items come with the most pairs first, so the ones up to the last larger item are taken. Returns the items taken, 0
+// (nothing queued) without a cuBLAS handle or its scratch; the caller's path computes the rest.
+constexpr int kHyTcMin = 64;  // (hy4_xbatch.cu: the columns a read of the weights serves)
+int hy_expert_batch_tc(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st) {
     const Cfg &c = m->c;
     HyPf &f = hy_of(m)->pf;
     const int XW = c.xw, I = c.inter, GI = 2 * I;
-    if (m->f12 || !pff_tc_items(m, b.ne, b.slot, xs.mat_at[0], b.q0, b.cnt, p.xq, p.xi, XW, GI, XW, f.gu, b.q, true)) return false;
-    stbl_swiglu2_bf16(p.mid, f.gu, b.q, I, limit, st);
-    if (!pff_tc_items(m, b.ne, b.slot, xs.mat_at[1], b.q0, b.cnt, p.mid, nullptr, I, XW, I, f.dout, b.q, true))
+    const uint16_t *esc = m->f12 ? m->f12->esc : nullptr;
+    if (m->f12 && !esc) return 0;
+    int ne = b.ne;
+    while (esc && ne > 0 && b.cnt[ne - 1] <= kHyTcMin) ne--;
+    if (ne < 1) return 0;
+    const int q = ne < b.ne ? b.q0[ne] : b.q;
+    if (!pff_tc_items(m, ne, b.slot, xs.mat_at[0], b.q0, b.cnt, p.xq, p.xi, XW, GI, XW, f.gu, q, true, esc)) return 0;
+    stbl_swiglu2_bf16(p.mid, f.gu, q, I, limit, st);
+    if (!pff_tc_items(m, ne, b.slot, xs.mat_at[1], b.q0, b.cnt, p.mid, nullptr, I, XW, I, f.dout, q, true, esc))
         throw std::runtime_error("STBL_PF_FAST=4: the experts' down product not taken after their gate_up");
-    stbl_hy_scatter_bf16(p.eo, f.dout, p.yi, b.q, XW, st);
-    return true;
+    stbl_hy_scatter_bf16(p.eo, f.dout, p.yi, q, XW, st);
+    return ne;
 }
 
 // The layer-wise prefill's form (core/prefill_pass.cu): a group of experts over many pairs (host p.xi_h / p.yi_h, device p.yi),
 // each pair's gate_up, SwiGLU and down as the decode path computes its column (the same multi-column kernel: every column as
 // stbl_gemv_bf16 alone), its BF16 output into p.eo row yi (the routing weight goes to pf_sum: kOnOutput). STBL_F12 (m->f12): the
 // f12 kernel, as the decode path's.
-void hy_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st) {
+void hy_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b0, float limit, cudaStream_t st) {
     const Cfg &c = m->c;
     HyPf &f = hy_of(m)->pf;
     const int XW = c.xw, I = c.inter, GI = 2 * I;
-    if (pff_part(kPfpExperts) && hy_expert_batch_tc(m, p, xs, b, limit, st)) return;  // STBL_PF_FAST=4: the tensor cores
-    const StblXbHy4 xa = {b.ne, b.q, b.slot, b.q0, b.cnt, p.xi_h, xs.mat_at[0], xs.mat_at[1], m->f12 ? m->f12->esc : nullptr, p.xq, p.xi, f.gu,
-                          p.mid, f.dout, p.eo, p.yi, XW, I, limit, m->st, st};
+    ExpertBatch b = b0;
+    const int *xi_h = p.xi_h, *xi = p.xi, *yi = p.yi;
+    std::vector<int> q0;
+    if (const int t = pff_part(kPfpExperts) ? hy_expert_batch_tc(m, p, xs, b, limit, st) : 0) {  // STBL_PF_FAST=4: the tensor cores
+        if (t == b0.ne) return;
+        const int q = b0.q0[t];  // the rest, its pairs from 0 (the buffers of the pairs above are done with, in stream order)
+        for (int g = t; g < b0.ne; g++) q0.push_back(b0.q0[g] - q);
+        b = {b0.ne - t, *std::max_element(b0.cnt + t, b0.cnt + b0.ne), b0.q - q, b0.slot + t, q0.data(), b0.cnt + t};
+        xi_h += q, xi += q, yi += q;
+    }
+    const StblXbHy4 xa = {b.ne, b.q, b.slot, b.q0, b.cnt, xi_h, xs.mat_at[0], xs.mat_at[1], m->f12 ? m->f12->esc : nullptr, p.xq, xi, f.gu,
+                          p.mid, f.dout, p.eo, yi, XW, I, limit, m->st, st};
     const int xr = stbl_pf_xbatch_hy4x(&xa);  // STBL_PF_XBATCH (stbl/hy4_xbatch.cu): 0 the current path, 1 done, 2 check
     if (xr == 1) return;
     const auto gemv = m->f12 ? hy_expert_gemv_f12 : hy_expert_gemv;
@@ -245,10 +263,10 @@ void hy_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const Ex
             }
         flush();
     };
-    cols(xs.mat_at[0], GI, XW, [&](int q) { return (const float *)p.xq + (size_t)p.xi_h[q] * XW; }, [&](int q) { return f.gu + (size_t)q * GI; });
+    cols(xs.mat_at[0], GI, XW, [&](int q) { return (const float *)p.xq + (size_t)xi_h[q] * XW; }, [&](int q) { return f.gu + (size_t)q * GI; });
     stbl_swiglu2_bf16(p.mid, f.gu, b.q, I, limit, st);
     cols(xs.mat_at[1], XW, I, [&](int q) { return (const float *)p.mid + (size_t)q * I; }, [&](int q) { return f.dout + (size_t)q * XW; });
-    stbl_hy_scatter_bf16(p.eo, f.dout, p.yi, b.q, XW, st);
+    stbl_hy_scatter_bf16(p.eo, f.dout, yi, b.q, XW, st);
     if (xr == 2) stbl_pf_xbatch_hy4x_check(&xa);
 }
 

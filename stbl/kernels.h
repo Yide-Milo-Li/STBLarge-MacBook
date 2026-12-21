@@ -565,6 +565,9 @@ int stbl_qw_q4_take(const void *w, const void *s, const float *x, float *y, int 
 int stbl_qw_q4_pipe(const void *w, const void *s, const float *x, float *y, int rows, int k, const int *cfg, cudaStream_t st);
 // STBL_PF_FAST=4 (pf_gather16.cu, linked last): d [q][k] BF16 = x's rows xi[r] (xi null: row r; rows ldx floats apart) rounded to BF16.
 void stbl_pf_gather16(uint16_t *d, const float *x, const int *xi, int ldx, int k, int q, cudaStream_t st);
+// The same unit: ne (<= 64) f12 blocks (core/f12_format.h, format 1) w, whose escapes are in esc, into d [ne][rows][k], their BF16 bits.
+// 0 (nothing queued): a shape or an alignment it does not take.
+int stbl_pf_f12_bf16(uint16_t *d, const uint8_t *const *w, int ne, const uint16_t *esc, int rows, int k, cudaStream_t st);
 // The layer-wise prefill's absorbed-MLA attention for a run of n positions (pf_attnb.cu, linked last), each output bit for bit the decode
 // kernels'. stbl_pf_kvb_ok: whether the two kv_b products take the shape. stbl_pf_qab_xb: stbl_hy_q_absorb's outputs (qa, q 16-byte
 // aligned). stbl_pf_vup_xb: stbl_hy_attn_vup_gate's (gate null: none), position j's olat rows [heads][rank] at olat + (j / 8) * ogs +
