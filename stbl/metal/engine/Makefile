@@ -241,6 +241,8 @@ test-mtp-store: $(BUILD)/test_api
 	test -n "$(CKPT)"
 	STBL_METAL_ROOT="$(abspath $(STBL))" "$<" "$(CKPT)" "$(CKPT)/ids.txt" --mtp-store
 
+# test-api, then a session saved and continued on each side of the position where the indexer
+# starts to select. IDS is cycled to reach it: 2,052 positions for the production shape.
 test-state: $(BUILD)/test_api
 	test -n "$(CKPT)" && test -n "$(IDS)"
 	STBL_METAL_ROOT="$(abspath $(STBL))" "$<" "$(CKPT)" "$(IDS)" --state-boundary

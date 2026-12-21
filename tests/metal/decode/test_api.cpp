@@ -18,6 +18,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -86,13 +87,15 @@ static std::vector<uint8_t> save(stbl_model *m) {
     return bytes;
 }
 
-static void test_state(const std::string &ckpt, const std::vector<int> &ids, int pos) {
+// `slots` is the expert cache's capacity. It must stay below the model's expert count: the
+// manifest and warm checks need a cache that loads on demand.
+static void test_state(const std::string &ckpt, const std::vector<int> &ids, int pos, int slots = 64) {
     std::vector<uint8_t> saved, after;
     std::vector<uint64_t> keys;
     int next;
     std::vector<float> logits;
     {
-        Opened a(ckpt, pos + 2, 64);
+        Opened a(ckpt, pos + 2, slots);
         auto *m = a.m;
         check(stbl_pos(m) == 0 && !stbl_head_screen_mode(m), "initial position and screen");
         check(stbl_prefill(m, ids.data(), pos, nullptr) >= 0 && stbl_pos(m) == pos, "state prefill");
@@ -135,7 +138,7 @@ static void test_state(const std::string &ckpt, const std::vector<int> &ids, int
               && save(m) == after, "state, token or logits changed on continuation");
     }
     {
-        Opened b(ckpt, pos + 1, 64);
+        Opened b(ckpt, pos + 1, slots);
         const int free = stbl_cache_free_slots(b.m);
         check(stbl_cache_warm(b.m, keys.data(), keys.size()) == int(keys.size()), "cache warm");
         check(stbl_cache_free_slots(b.m) == free - int(keys.size()), "free slots after warm");
@@ -148,7 +151,7 @@ static void test_state(const std::string &ckpt, const std::vector<int> &ids, int
         // when the group closes, so the state after the step is compared as well.
         check(save(b.m) == after, "a session loaded into another model continued to another state");
     }
-    Opened small(ckpt, pos - 1, 64);
+    Opened small(ckpt, pos - 1, slots);
     check(stbl_state_load(small.m, saved.data(), saved.size()) < 0 && has(stbl_error(small.m), "context"), "short context");
 }
 
@@ -243,8 +246,14 @@ int main(int argc, char **argv) try {
         check(first > 1 && first < 1u << 30, "invalid indexer boundary");
         std::vector<int> input(first + 1);
         for (size_t i = 0; i < input.size(); ++i) input[i] = ids[i % ids.size()];
-        test_state(ckpt, input, first - 1);
-        test_state(ckpt, input, first);
+        // Each run feeds every position up to the boundary. 64 slots would reload nearly every
+        // routed expert of each position from the store, so these runs take the engine's default
+        // capacity, or one slot fewer than a small model's experts.
+        const uint64_t all = uint64_t{shape.experts} * shape.qsa.size();
+        check(all > 64, "the model has too few experts for a demand-loaded cache");
+        const int slots = static_cast<int>(std::min<uint64_t>(all - 1, 5120));
+        test_state(ckpt, input, first - 1, slots);
+        test_state(ckpt, input, first, slots);
         std::cout << "PASS state before and after index selection at " << first << " visible rows\n";
     }
 
