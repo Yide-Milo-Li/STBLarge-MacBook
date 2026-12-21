@@ -250,10 +250,7 @@ def apply_reserve(reserve, ctx, free=None):
     without it 0, or with `free` what leaves that many GiB free in all (nothing added to a headroom already in the environment).
     Returns it."""
     if reserve is None and os.environ.get("STBL_GLOBAL_RESERVE_GIB"):
-        try:
-            reserve = reserve_arg(os.environ["STBL_GLOBAL_RESERVE_GIB"])
-        except argparse.ArgumentTypeError as e:
-            sys.exit(f"stblarge: STBL_GLOBAL_RESERVE_GIB: {e}")
+        reserve = float(os.environ["STBL_GLOBAL_RESERVE_GIB"])  # (switches.apply has checked it)
     if reserve is None:
         reserve = free - own_headroom(ctx) if free is not None and "STBL_CACHE_HEADROOM_GIB" not in os.environ else 0.0
     if reserve:

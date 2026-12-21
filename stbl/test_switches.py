@@ -67,6 +67,22 @@ same({"STBL_F12": "0"}, {"STBL_F12": "0"})
 sw = {x for v in model_registry.MODELS.values() for y in v.get("variants", [v]) for s in y.get("convert", []) for x in cli._switches(s)}
 check("STBL_CONVERT=0 turns off every copy a model.json lists", all(any(x in switches.COPIES for x in cli._switches(s)) for v in
       model_registry.MODELS.values() for y in v.get("variants", [v]) for s in y.get("convert", [])), f"{sorted(sw)}")
+def stops(**env):
+    try:
+        return applied(**env)
+    except SystemExit as e:
+        return str(e)
+
+
+for k, good, wrong, want in (("STBL_DRAFT", "01", ("false", "2"), "0 or 1"), ("STBL_CONVERT", "01", ("/x/copy", "on"), "0 or 1"),
+                             ("STBL_VISION", ("0", "1", "auto"), ("2", "off"), "0 or 1 or auto"),
+                             ("STBL_GLOBAL_RESERVE_GIB", ("0", "2.5"), ("x", "-1", "nan", "inf"), "a number of GiB, 0 or more"),
+                             ("STBL_ENGINE_RESERVE_GIB", ("0", "2.5"), ("8G", "-1"), "a number of GiB, 0 or more")):
+    check(f"{k}: its values pass", all(isinstance(stops(**{k: v}), tuple) for v in good), f"{list(good)}")
+    got = [stops(**{k: v}) for v in wrong]
+    check(f"{k}: another value stops the command", got == [f"stblarge: {k}={v}: give it {want}" for v in wrong], got[0])
+for k, v in (("STBL_DSPARK", "false"), ("STBL_F11", "/x/copy"), ("STBL_HY_IMAGES", "2"), ("STBL_CACHE_HEADROOM_GIB", "x"), ("STBL_CACHE_RESERVE_GIB", "8G")):
+    check(f"{k}={v}, an earlier name: as before", applied(**{k: v}) == ({k: v}, ""))
 t = switches.told("STBL_DSPARK: x has no draft head")
 check("the load's error for a model without a draft head", t == "STBL_DRAFT: x has no draft head: set STBL_DRAFT=0 to run it without one", t)
 

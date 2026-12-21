@@ -12,14 +12,23 @@ calls stbl_open itself sets that one); the commands call apply() at their start,
                4 KiB a position too
   STBL_ENGINE_RESERVE_GIB  the engine reserve: GiB more for what the engine itself takes after the load, a vision tower or saved
                sessions (the library: STBL_CACHE_RESERVE_GIB)
-Both names set and not the same: the one above counts, with a line."""
+Both names set and not the same: the one above counts, with a line. A value that is none of its own (ALLOWED; a reserve: GiB, a
+number >= 0) stops the command; the earlier names take what they took."""
 import os
 import sys
 
 NAMES = {"STBL_DRAFT": "STBL_DSPARK", "STBL_ENGINE_RESERVE_GIB": "STBL_CACHE_RESERVE_GIB"}
 USERS = (*NAMES, "STBL_CONVERT", "STBL_GLOBAL_RESERVE_GIB")  # what the library does not read
 COPIES = ("STBL_ENT", "STBL_F12", "STBL_F11", "STBL_F12_RES", "STBL_F11_RES")
+ALLOWED = {"STBL_DRAFT": ("0", "1"), "STBL_CONVERT": ("0", "1"), "STBL_VISION": ("0", "1", "auto")}
 VISION_1 = ("STBL_HY_IMAGES", "STBL_GLM_IMAGES")
+
+
+def _gib(v):
+    try:
+        return 0 <= float(v) < float("inf")
+    except ValueError:
+        return False
 
 
 def _set(env, name, old, value):
@@ -31,6 +40,12 @@ def _set(env, name, old, value):
 def apply(env=None):
     """The library's names set from the users' (those set and not empty); the same again changes nothing."""
     env = os.environ if env is None else env
+    for name, ok in ALLOWED.items():
+        if env.get(name) and env[name] not in ok:
+            sys.exit(f"stblarge: {name}={env[name]}: give it {' or '.join(ok)}")
+    for name in ("STBL_GLOBAL_RESERVE_GIB", "STBL_ENGINE_RESERVE_GIB"):
+        if env.get(name) and not _gib(env[name]):
+            sys.exit(f"stblarge: {name}={env[name]}: give it a number of GiB, 0 or more")
     for name, old in NAMES.items():
         if env.get(name):
             _set(env, name, old, env[name])
