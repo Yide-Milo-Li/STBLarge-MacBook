@@ -94,9 +94,11 @@ void QwRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
     b.N = Ng;
     if (qw_norm_in_front(W, il)) stbl_qw_hc_norm(Ng, Xg, W.gr[0].norm, sn, (int)D, s.round->rms, m->st);
     qw_pf_gr_mix(m, W.gr[0], Ng, f.x, inj_a, sn, s.role, b);
+    pf_mark(m, p, 14);  // (STBL_PF_TIMING's parts: core/prefill_pass.cu names them)
     if (pff_part(kPfpX16)) pff_x16_keep(b.x);  // STBL_PF_PARTS J: one BF16 conversion of b.x for the projections on it
     qw_pf_attn_pre(m, W, sn, s.role, b);
     pff_x16_keep(nullptr);
+    pf_mark(m, p, 1);
     if (W.qsa && pff_part(kPfpAttn) && qw_pf_qsa_tc(m, W, sn, m->pos + j0, b)) {  // STBL_PF_FAST=4 (prefill_tc.cu)
     } else if (W.qsa) {
         const QwCfg &h = s.c;
@@ -110,9 +112,13 @@ void QwRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
     } else {
         qw_attn_mid(m, W, sn, m->pos + j0, b, f.rec, j0 == 0 ? m->rec_pend : 0, 1, false);
     }
+    pf_mark(m, p, W.qsa ? 3 : 2);  // QSA under "sparse attn", GDN under "compressor/indexer"
     qw_pf_attn_post(m, W, sn, s.role, b, f.att);
+    pf_mark(m, p, 17);
     stbl_qw_hc_combine_norm(Xg, Ng, Xg, f.att, inj_a, W.gr[1].norm, sn, (int)D, s.round->gr_wb, s.fma_cnorm(), m->st);
+    pf_mark(m, p, 18);
     qw_pf_gr_mix(m, W.gr[1], Ng, p.xn, inj_m, sn, s.role, b);
+    pf_mark(m, p, 19);
     (void)D;
 }
 
@@ -133,6 +139,7 @@ void QwRecipe::pf_shared(stbl_model *m, PfState &p, int il, int j0, int sn) {
     qw_pf_lin(m, W.sh_down, out, f.smid, I, sn, s.role, f.lin_ws);
     qw_pf_lin(m, W.sh_g, f.sgate, p.xn, D, sn, s.role, f.lin_ws);
     stbl_qw_shared_gate(out, out, f.sgate, sn, (int)D, s.round->shared_gate, m->st);
+    pf_mark(m, p, 10);
 }
 
 void QwRecipe::pf_back(stbl_model *m, PfState &p, int il, int j0, int sn) {
