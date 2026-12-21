@@ -66,6 +66,9 @@ struct PfState {
     int64_t hand_end = -1;
     std::vector<uint8_t> hand_mark;
     int64_t fk_end = -1;  // STBL_PF_PARTS 1: the prefill request's end position (its last rows), set by prefill / prefill_vl
+    uint64_t head_bytes = 0;     // the headroom and reserve the cache was sized with (0: a fixed count of slots)
+    bool own = false;            // STBL_PREFILL_MAX=auto: this prefill's buffers in memory of their own (pf_auto_cap, core/pf_auto.cu)
+    uint8_t *own_buf = nullptr;  // they (pf_borrow; pf_return frees them)
 };
 
 // The prefill buffers' allocator (pf_alloc): device buffers bump-allocated (256-byte aligned) from base (null: only counted

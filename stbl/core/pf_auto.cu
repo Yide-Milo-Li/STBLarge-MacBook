@@ -1,5 +1,7 @@
 // STBL_PREFILL_MAX=auto (core/engine_load.cu sets PfState::auto_cap): the passes of a prompt longer than p.cap (16384) as few as
-// fit. Passes of equal length, n / k positions for the least k whose buffers fit where pf_borrow takes them -- at most a quarter
+// fit. Passes of equal length, n / k positions for the least k whose buffers fit in memory of their own -- what MemAvailable has
+// past the load's headroom and reserve (PfState::head_bytes; a model whose experts are all in the cache leaves gigabytes), taken
+// for this prefill and freed after it, nothing evicted -- or else where pf_borrow takes them -- at most a quarter
 // of the expert cache (of its largest pool with STBL_SLOT_POOLS; the direct slots' own device buffers with STBL_DIRECT_SLOT; with
 // STBL_PF_DEVTMP the cache's last slots it lends, those of a pass of p.cap at the load) --
 // and whose pinned host buffers beyond those of p.cap positions take at most half of MemAvailable now; none of them: p.cap, as
@@ -43,8 +45,9 @@ uint64_t pfa_device_room(stbl_model *m) {
     return (uint64_t)(ec.slots / 4) * ec.slot_bytes;
 }
 
-// The passes' length for a prompt of n positions (prefill, prefill_vl).
+// The passes' length for a prompt of n positions (prefill, prefill_vl); sets p.own.
 int pf_auto_cap(stbl_model *m, PfState &p, int n) {
+    p.own = false;
     if (!p.auto_cap || m->cl) return p.cap;
     const uint64_t room = pfa_device_room(m);
     if (n > p.cap) {
@@ -56,6 +59,12 @@ int pf_auto_cap(stbl_model *m, PfState &p, int n) {
             if (k > 1 && pff_mode()) N = (N + p.sub - 1) / p.sub * p.sub;
             const size_t host = pfa_count(m, p, N);
             const size_t more = host > host0 ? host - host0 : 0;
+            if (p.head_bytes && p.bytes + more + p.head_bytes <= avail) {
+                fprintf(stderr, "stbl: STBL_PREFILL_MAX=auto: %d positions in %d pass%s of up to %d (buffers %.2f GiB of their own, %.2f GiB pinned host, "
+                        "%.2f GiB available)\n", n, k, k > 1 ? "es" : "", N, p.bytes / (double)(1 << 30), host / (double)(1 << 30), avail / (double)(1 << 30));
+                p.own = true;
+                return N;
+            }
             if (p.bytes <= room && (!avail || more <= avail / 2)) {
                 fprintf(stderr, "stbl: STBL_PREFILL_MAX=auto: %d positions in %d pass%s of up to %d (buffers %.2f GiB of the %.2f GiB the cache lends, "
                         "%.2f GiB pinned host, %.2f GiB available)\n", n, k, k > 1 ? "es" : "", N, p.bytes / (double)(1 << 30), room / (double)(1 << 30),

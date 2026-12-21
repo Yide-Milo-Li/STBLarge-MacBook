@@ -149,9 +149,21 @@ __attribute__((noinline)) void pf_borrow_move(stbl_model *m, int a, int k, const
                 in.size(), moved, onto);
 }
 
+void pf_return(stbl_model *m, PfState &p);
 void pf_borrow(stbl_model *m, PfState &p, int N) {
     ExpertCache &ec = m->ec;
     pf_alloc(m, p, N, nullptr);
+    if (p.own) {  // STBL_PREFILL_MAX=auto: memory the cache left free, for this prefill
+        CK(cudaMalloc(&p.own_buf, p.bytes));
+        p.slot0 = -1, p.nslots = 0;
+        try {
+            pf_alloc(m, p, N, p.own_buf);
+        } catch (...) {
+            pf_return(m, p);
+            throw;
+        }
+        return;
+    }
     if (m->pf_dev) {  // STBL_DIRECT_SLOT: device memory of their own
         if (p.bytes > m->pf_dev_bytes) throw std::runtime_error("prefill buffers exceed their device memory");
         p.slot0 = -1, p.nslots = 0;
@@ -208,6 +220,8 @@ void pf_return(stbl_model *m, PfState &p) {
     CK(cudaStreamSynchronize(m->st));
     for (void *h : p.pinned) CK(cudaFreeHost(h));
     p.pinned.clear();
+    if (p.own_buf) CK(cudaFree(p.own_buf));
+    p.own_buf = nullptr, p.own = false;
     if (m->pft) pft_back(m);  // STBL_PF_DEVTMP: the buffers freed, the slots' room mapped again (nothing when it lent none)
     for (int s = p.slot0; s < p.slot0 + p.nslots; s += sp_span(m, s)) m->free_slots.push_back(s);  // (pools: slots of span units)
     p.slot0 = -1, p.nslots = 0;

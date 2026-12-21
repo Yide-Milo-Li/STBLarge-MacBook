@@ -222,6 +222,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         if (clr > 0) fprintf(stderr, "stbl: cluster: %.2f GiB kept out of the expert cache for a split prefill's buffers\n", clr);
         if (vrr > 0) fprintf(stderr, "stbl: %s: %.2f GiB kept out of the expert cache for the vision tower\n", m->recipe->name(), vrr);
         head_gib = head;
+        if (m->lwp) m->lwp->head_bytes = (uint64_t)(head * (1LL << 30));  // (STBL_PREFILL_MAX=auto: core/pf_auto.cu)
         const int64_t room = (int64_t)(avail_kb << 10) - (int64_t)(head * (1LL << 30));
         slots = (int)std::max<int64_t>(0, room / (int64_t)expert_bytes);
         if (const char *ca = getenv("STBL_CACHE_CAP_ALL"); !(ca && ca[0] && !atoi(ca))) slots = cache_cap(m, slots, expert_bytes);
