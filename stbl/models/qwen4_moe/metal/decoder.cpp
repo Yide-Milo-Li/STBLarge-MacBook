@@ -405,7 +405,7 @@ bool Qwen4Decoder::encode_routed(uint32_t layer, CommandBatch &batch, ComputeErr
     std::string why;
     if (lease_.empty() || lease_layer_ != layer || lease_position_ != position_ || !stream_.ready_slots(lease_, slots_, why)) {
         err.field = "lease";
-        err.message = lease_.empty() || lease_layer_ != layer ? "no lease of layer " + std::to_string(layer) + "'s routes" : why;
+        err.message = why.empty() ? "no lease of layer " + std::to_string(layer) + "'s routes for this forward" : why;
         return false;
     }
     if (columns_) return encode_union(layer, batch, err);
@@ -632,6 +632,11 @@ bool Qwen4Decoder::PromptPrefix::step(int64_t token, DecodeTokenReport &report, 
     return decoder_.run(&token, 1, &unused, report, error, false, this);
 }
 
+bool Qwen4Decoder::PromptPrefix::forward(const int64_t *tokens, uint32_t count, DecodeTokenReport &report, std::string &error) {
+    int32_t unused[kForwardWidth];
+    return decoder_.run(tokens, count, unused, report, error, true, this);
+}
+
 // A conservative bound for the original 2048-term dot product. Both
 // operands below 2^32 imply a sum of magnitudes below 2^75. Even allowing
 // a factor of two for all FP32 rounding leaves ample BF16 exponent range.
@@ -835,14 +840,16 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
     if (defer) {
         const DeviceSpan x = at(layout_.final_site.x);
         start = Clock::now();
-        const bool safe = bounded_bf16(x, s.hidden);
+        const bool safe = bounded_bf16(x, size_t{count} * s.hidden);
         report.head_us += us_since(start);
         if (safe) {
-            ++position_;
+            position_ += count;
+            pending_ = count;
             report.wall_us = us_since(token_start);
             return true;
         }
         const Encode projection = [&](CommandBatch &batch, ComputeError &err) {
+            if (columns) return encode_gemv_columns(disp_, batch, {s.vocab, s.hidden, head_, x, {&logits_, 0}, {}}, count, err);
             return encode_projection(disp_, batch, s.vocab, s.hidden, head_, x, {&logits_, 0}, err);
         };
         if (!submit(layers_, 0, false, projection, report, error)) return false;
@@ -869,7 +876,7 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
     report.head_us += us_since(start);
     position_ += count;
     pending_ = count;
-    reversible_ = columns;
+    reversible_ = columns && !prefix;
     report.wall_us = us_since(token_start);
     return true;
 }

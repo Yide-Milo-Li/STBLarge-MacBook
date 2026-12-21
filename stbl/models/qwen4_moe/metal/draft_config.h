@@ -4,7 +4,7 @@
 #include <iomanip>
 #include <sstream>
 
-#include "models/qwen4_moe/metal/reference/host_decode.h"
+#include "models/qwen4_moe/metal/reference/mtp.h"
 
 namespace stbl::models::qwen4_moe::metal {
 
@@ -68,7 +68,7 @@ inline reference::MtpConfig draft_config(double step_seconds) {
             throw std::invalid_argument("invalid STBL_QW_CAL_PRIOR");
     }
     for (auto key : {"STBL_QW_CAL", "STBL_QW_MTP_FP8", "STBL_QW_HEAD_PIPE", "STBL_QW_LEAF", "STBL_QW_DRAFT_SPECIAL"})
-        if (draft_option(key, 0)) throw std::invalid_argument(std::string(key) + " unavailable for BF16 host drafts");
+        if (draft_option(key, 0)) throw std::invalid_argument(std::string(key) + " unavailable for BF16 drafts");
     return cfg;
 }
 

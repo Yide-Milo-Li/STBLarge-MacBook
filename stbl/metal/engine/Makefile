@@ -24,6 +24,7 @@ DENSE := $(COMMON) $(addprefix $(MODEL)/,gated_residual.cpp gated_residual_colum
 ROWS := row_reader.cpp $(MODEL)/token_rows.cpp ../cache/posix_files.cpp ../cache/fault_source.cpp $(REFERENCE)
 DENSE_KERNELS := ../compute/kernels.metal ../compute/kernels_dense.metal $(MODEL)/kernels_qwen4.metal
 COLUMN_KERNELS := ../compute/kernels_columns.metal $(MODEL)/kernels_qwen4_columns.metal
+FORWARD_KERNELS := $(COLUMN_KERNELS) $(MODEL)/kernels_qwen4_gdn_columns.metal $(MODEL)/kernels_qwen4_mtp.metal
 COLUMN_ARGS = $(if $(filter command line,$(origin COLUMNS)),--columns "$(COLUMNS)" \
     --column-library $(firstword $(COLUMN_KERNELS)) --qwen4-columns $(lastword $(COLUMN_KERNELS)))
 DECODER := $(DECODE) $(addprefix $(MODEL)/,decoder.cpp forward.cpp gated_residual.cpp gdn.cpp qsa.cpp ple.cpp token_rows.cpp \
@@ -145,15 +146,14 @@ test-rows: $(BUILD)/test_rows
 test-rows-sanitize: $(BUILD)/san_rows
 	"$<" $(ROWARGS)
 
-$(BUILD)/decode: $(TEST)/decode.cpp $(DECODER) ../compute/dispatcher.mm $(HEADERS) $(TEST)/dense_checks.h $(DENSE_KERNELS) Makefile | $(BUILD)
+$(BUILD)/decode: $(TEST)/decode.cpp $(DECODER) ../compute/dispatcher.mm $(HEADERS) $(TEST)/dense_checks.h $(DENSE_KERNELS) $(FORWARD_KERNELS) Makefile | $(BUILD)
 	$(CXX) $(FLAGS) -fobjc-arc $< $(DECODER) ../compute/dispatcher.mm -framework Foundation -framework Metal -o "$@"
 
 # Whole tokens on the device from the token IDs in IDS (one a line). MODE=correct checks every
 # operation of every CHECK_EVERY'th position against the host reference; MODE=time times the
 # tokens. ARGS passes further options of tests/metal/decode/decode.cpp.
 ifneq ($(strip $(FORWARD)$(ROLLBACK)$(DRAFT)),)
-# This path checks the actual library. Unsupported rollback and drafting must fail
-# here, even if a single-position decode would have produced the same tokens.
+# Exercise the installed ABI as well as the decoder's standalone --forward mode.
 decode: $(BUILD)/libstbl_metal.so
 	test -n "$(CKPT)" && test -n "$(IDS)" && test "$(or $(MODE),correct)" = correct
 	STBL_METAL_ROOT="$(abspath $(STBL))" python3 -B $(TEST)/check_forward.py --lib "$<" --ckpt "$(CKPT)" --ids "$(IDS)" \
@@ -173,20 +173,23 @@ endif
 FAULT_BIN ?= "$(BUILD)/decode"
 FAULT_LAYER ?= 17
 FAULT_DIR := $(BUILD)/faults
-FAULT_RUN = $(FAULT_BIN) $(DENSE_KERNELS) --ckpt "$(CKPT)" --ids "$(IDS)" --tokens 6 --no-host --check-every 6 $(ARGS)
+FAULT_NEXT = $(or $(FORWARD),1)
+FAULT_RUN = $(FAULT_BIN) $(DENSE_KERNELS) --ckpt "$(CKPT)" --ids "$(IDS)" --no-host --check-every 6 \
+    $(if $(FORWARD),--tokens 16 --forward $(FORWARD),--tokens 6) $(ARGS)
 test-faults: $(BUILD)/decode faults-run
 faults-run:
 	test -n "$(CKPT)" && test -n "$(IDS)"
 	mkdir -p "$(FAULT_DIR)"
 	$(FAULT_RUN) --routes "$(FAULT_DIR)/routes" --digest "$(FAULT_DIR)/clean"
 	set -e; for f in read_error:0:$(FAULT_LAYER) short_read:0:$(FAULT_LAYER) flip:0:$(FAULT_LAYER) \
-	    "stall:0:$(FAULT_LAYER):1500 --slot-wait 300" row_error:1:1 row_short:1:0 "row_stall:1:1:1500 --row-wait 300" \
-	    wait:1:$(FAULT_LAYER) wait:1:0 nonfinite:0:0; do \
+	    "stall:0:$(FAULT_LAYER):1500 --slot-wait 300" row_error:$(FAULT_NEXT):1 row_short:$(FAULT_NEXT):0 \
+	    "row_stall:$(FAULT_NEXT):$(if $(FORWARD),0,1):1500 --row-wait 300" \
+	    wait:$(FAULT_NEXT):$(FAULT_LAYER) wait:$(FAULT_NEXT):0 nonfinite:0:0; do \
 	    $(FAULT_RUN) --fault-routes "$(FAULT_DIR)/routes" --fault $$f; done
 	set -e; for f in read_error:0:0 short_read:0:0 flip:0:0 "stall:0:0:1500 --slot-wait 300" wait:0:1; do \
 	    $(FAULT_RUN) --oracle "$(FAULT_DIR)/routes" --fault-routes "$(FAULT_DIR)/routes" --fault $$f; \
 	    $(FAULT_RUN) --prefetch-fill --fault-routes "$(FAULT_DIR)/routes" --fault $$f; done
-	set -e; for f in stall:0:$(FAULT_LAYER):400 row_stall:1:0:400 early_release:1:$(FAULT_LAYER); do \
+	set -e; for f in stall:0:$(FAULT_LAYER):400 row_stall:$(FAULT_NEXT):0:400 early_release:$(FAULT_NEXT):$(FAULT_LAYER); do \
 	    $(FAULT_RUN) --fault-routes "$(FAULT_DIR)/routes" --fault $$f --digest "$(FAULT_DIR)/faulted"; \
 	    cmp "$(FAULT_DIR)/clean" "$(FAULT_DIR)/faulted"; done
 
@@ -233,7 +236,7 @@ test-capacity-script: | $(BUILD)
 	python3 -B $(TEST)/test_decode_capacity.py --tmp $(BUILD)/capacity-test
 
 API := stbl_api.cpp $(DECODER)
-$(BUILD)/test_api: $(TEST)/test_api.cpp $(API) ../compute/dispatcher.mm $(HEADERS) $(DENSE_KERNELS) Makefile | $(BUILD)
+$(BUILD)/test_api: $(TEST)/test_api.cpp $(API) ../compute/dispatcher.mm $(HEADERS) $(DENSE_KERNELS) $(FORWARD_KERNELS) Makefile | $(BUILD)
 	$(CXX) $(FLAGS) -fobjc-arc $< $(API) ../compute/dispatcher.mm -framework Foundation -framework Metal -o "$@"
 
 # The C entry points stbl/run.py binds, over the first 16 token IDs of IDS.
@@ -255,7 +258,7 @@ test-state: $(BUILD)/test_api
 test-server-entry: | $(BUILD)
 	python3 -B $(TEST)/test_server_entry.py
 
-$(BUILD)/libstbl_metal.so: $(API) ../compute/dispatcher.mm $(HEADERS) Makefile | $(BUILD)
+$(BUILD)/libstbl_metal.so: $(API) ../compute/dispatcher.mm $(HEADERS) $(DENSE_KERNELS) $(FORWARD_KERNELS) Makefile | $(BUILD)
 	$(CXX) $(FLAGS) -fobjc-arc -fPIC -shared $(API) ../compute/dispatcher.mm -framework Foundation -framework Metal -o "$@"
 
 # The engine library where stbl/run.py loads it. On Apple Silicon only: elsewhere stbl/libstbl.so

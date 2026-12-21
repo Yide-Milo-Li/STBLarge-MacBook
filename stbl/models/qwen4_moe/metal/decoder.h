@@ -219,6 +219,7 @@ public:
     public:
         explicit PromptPrefix(Qwen4Decoder &decoder) : decoder_(decoder) {}
         bool step(int64_t token, DecodeTokenReport &report, std::string &error);
+        bool forward(const int64_t *tokens, uint32_t count, DecodeTokenReport &report, std::string &error);
 
     private:
         friend class Qwen4Decoder;

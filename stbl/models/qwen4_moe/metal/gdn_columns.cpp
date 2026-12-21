@@ -3,6 +3,7 @@
 #include <cmath>
 
 #include "metal/compute/validate.h"
+#include "models/qwen4_moe/metal/forward_routes.h"
 #include "models/qwen4_moe/metal/gated_residual.h"
 
 namespace stbl::models::qwen4_moe::metal {
@@ -10,8 +11,6 @@ namespace stbl::models::qwen4_moe::metal {
 using namespace stbl::metal::compute;
 
 namespace {
-
-constexpr uint32_t kColumns = 8;
 
 bool refuse(ComputeError &err, const char *field, const char *why) {
     err.field = field;
@@ -37,7 +36,7 @@ bool layout(const ModelShape &s, Layout &l, ComputeError &err) {
     // Eight vectors of even a single BF16 word preserve 16-byte alignment.
     auto take = [&](uint64_t bytes) {
         const uint64_t offset = v.total_bytes;
-        v.total_bytes += kColumns * bytes;
+        v.total_bytes += kForwardWidth * bytes;
         return offset;
     };
     // The fold needs only these four runs, regardless of how many positions survive.
@@ -100,7 +99,7 @@ bool gdn_columns_layout(const ModelShape &s, GdnLayout &out, ComputeError &err) 
 
 bool encode_gdn_columns(const Dispatcher &d, CommandBatch &batch, const ModelShape &s, const GdnView &view,
                         uint32_t columns, ComputeError &err) {
-    if (!columns || columns > kColumns) return refuse(err, "columns", "GDN takes 1..8 positions");
+    if (!columns || columns > kForwardWidth) return refuse(err, "columns", "GDN takes 1..8 positions");
     Layout l;
     if (!check_view(s, view, l, err)) return false;
     const auto out = kernel_arg(view.out, uint64_t{columns} * s.hidden * 2, true).slice;
@@ -184,7 +183,7 @@ bool encode_gdn_columns(const Dispatcher &d, CommandBatch &batch, const ModelSha
 
 bool encode_gdn_fold(const Dispatcher &d, CommandBatch &batch, const ModelShape &s, const GdnView &view,
                      uint32_t keep, ComputeError &err) {
-    if (!keep || keep > kColumns) return refuse(err, "keep", "GDN fold takes 1..8 kept positions");
+    if (!keep || keep > kForwardWidth) return refuse(err, "keep", "GDN fold takes 1..8 kept positions");
     Layout l;
     if (!check_view(s, view, l, err)) return false;
     const uint32_t dim = s.linear_dim, v = s.value_heads * dim, keys = s.key_heads * dim, ch = 2 * keys + v;

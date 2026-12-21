@@ -1,7 +1,5 @@
 #include "models/qwen4_moe/metal/decoder.h"
 
-#include <cstring>
-
 #include "models/qwen4_moe/metal/gdn_columns.h"
 #include "models/qwen4_moe/metal/mtp_decoder.h"
 #include "models/qwen4_moe/metal/ple_columns.h"

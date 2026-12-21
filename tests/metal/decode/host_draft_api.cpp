@@ -13,6 +13,7 @@
 #include "metal/cache/draft_trace.h"
 #include "metal/compute/reference.h"
 #include "models/qwen4_moe/metal/draft_config.h"
+#include "models/qwen4_moe/metal/reference/host_decode.h"
 
 using namespace stbl::models::qwen4_moe::metal;
 using namespace stbl::models::qwen4_moe::metal::reference;
