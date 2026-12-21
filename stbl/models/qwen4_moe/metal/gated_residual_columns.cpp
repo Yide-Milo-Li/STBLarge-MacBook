@@ -1,5 +1,7 @@
 #include "models/qwen4_moe/metal/gated_residual_columns.h"
 
+#include "models/qwen4_moe/metal/forward_routes.h"
+
 namespace stbl::models::qwen4_moe::metal {
 
 using namespace stbl::metal::compute;
@@ -9,8 +11,8 @@ namespace {
 constexpr uint32_t kGroup = 256;
 
 bool check_columns(uint32_t columns, ComputeError &err) {
-    if (columns >= 1 && columns <= 8) return true;
-    err = {"columns", "expected 1..8 positions"};
+    if (columns >= 1 && columns <= kForwardWidth) return true;
+    err = {"columns", "expected 1.." + std::to_string(kForwardWidth) + " positions"};
     return false;
 }
 
