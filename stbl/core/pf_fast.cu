@@ -19,7 +19,7 @@
 // 11 the routed experts cut to the ones the pass reads anyway (1), 12 the prefill's index picks cut to a top 256 (3).
 // Every mode from 1 also takes the parts that change no output bit of the mode (p from 1, k and c with a, u, w, e, y, h, j, t, l, r, s, P, S, B,
 // R, Q, H, W, D, J, T, C, X, K, G, U, A: kPfEng, which STBL_PF_ENG=0 leaves out and STBL_PF_ENG=1 takes in mode 0 too; each acts where what it
-// sits on is on); O and Z only by their letters (STBL_PF_PARTS; Z also STBL_PF_CED, in every mode).
+// sits on is on); Z only by its letter (STBL_PF_PARTS; also STBL_PF_CED, in every mode).
 // STBL_PF_PARTS=<letters> (with STBL_PF_FAST 3 or more): exactly these parts on top of mode 3's dense linears, whatever the mode;
 // STBL_PF_PLAIN=<letters>: the mode's (or STBL_PF_PARTS's) parts less these (to take one apart).
 // The parts 1 and 3 change which terms the output has, not only their precision or order: 1 the routed experts of every MoE model
@@ -57,7 +57,7 @@ enum : uint64_t {
     kPfpXs = 1048576u,     // s: with x, the routed experts' tiles by width, only the non-empty ones (kernels_pftcx2.cu; every bit of x's)
     kPfpHbPiece = 2097152u,   // P: with STBL_PF_PIECE, a piece's stream from hb right before its mixes, not the sub-chunk's ahead of them (the same values)
     kPfpOnStaged = 4194304u,  // S: with o, its rows staged once a block for both products (pf_attn32s.cu; every bit of o's)
-    kPfpAttnCodes = 8388608u, // O: with o, S and h, the attention's end writes wo_a's input codes (pf_attnout.cu; h's codes, the output not written)
+    // (bit 23: no part, '-' in kPfLetters, so that the later letters keep their bits)
     kPfpStream16 = (uint64_t)1 << 24,  // B: with f, t and u, the FFN side's stream in BF16 only: its fold writes hb alone, its norm reads hb (pf_hbin.cu)
     kPfpIn16 = (uint64_t)1 << 25,      // R: with f and u, a layer's input read from hb, not copied into FP32: the folds and the attention side's norm read BF16
                                        // (pf_hbin.cu; the attention side's fold keeps a BF16 copy that the FFN side's reads)
@@ -87,7 +87,7 @@ enum : uint64_t {
     kPfpAttn3 = (uint64_t)1 << 40,     // A: with K and h, K's attention with the BF16 output through kernels_pfattn3.cu: QK by ldmatrix over 512 dims
                                        // unrolled, the two halves of the heads' softmax behind named barriers (every bit of K's)
 };
-constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPSOBRQHW13DJTCXZKGUA";
+constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPS-BRQHW13DJTCXZKGUA";
 // The parts that change no output bit of what they sit on (pff_eng): in every mode from 1 unless STBL_PF_ENG=0; STBL_PF_ENG=1 takes them
 // in mode 0 too.
 constexpr uint64_t kPfEng = kPfpFuse | kPfpWin2 | kPfpEngram | kPfpEmbRows | kPfpOutCodes | kPfpEnc1 | kPfpFoldHb | kPfpLast | kPfpXr | kPfpXs | kPfpHbPiece |
@@ -101,14 +101,14 @@ uint64_t pff_letters(const char *what, const char *e) {
     uint64_t b = 0;
     for (const char *c = e; *c; c++) {
         const char *at = strchr(kPfLetters, *c);
-        if (!at)
+        if (!at || *c == '-')
             throw std::runtime_error(std::string(what) + "=" + e + ": '" + *c + "' is not a part (a attention, x routed experts, m mHC mixes, "
                                      "p read-ahead router, i indexer, k BF16 rows, n FP8 linears, c attention scores on the chip, o online "
                                      "attention, f mHC mixes in the stream's pass, b the layer's router as a GEMM, u fewer passes over the stream, "
                                      "w exact attention scores two queries a block, e each Engram row read once, y embedding rows read on threads, "
                                      "h attention output codes straight to wo_a, j one input encoding for two linears, t the fold writes hb, l the "
                                      "last layer's rows the output needs, r the routed experts' E2M1 through ldmatrix, s their tiles by width, P a piece's stream from "
-                                     "hb right before its mixes, S o's rows staged once a block, O the attention's end straight to wo_a's codes, B the FFN side's stream in BF16 only, "
+                                     "hb right before its mixes, S o's rows staged once a block, B the FFN side's stream in BF16 only, "
                                      "R a layer's input read from hb, Q inputs quantized straight into their codes, H the routing on a host thread, "
                                      "W the FP8 linears through kernels_pfmx8w.cu, 1 each position's top k0 experts and the later ones the pass reads "
                                      "anyway, 3 the index picks cut to the top 256, D W's outputs in BF16 where their readers take BF16, "
@@ -944,7 +944,7 @@ void pff_h_gemm(stbl_model *m, float *y, const void *w, const void *s, int ldx, 
         throw std::runtime_error("STBL_PF_PARTS h: wo_a refused the codes it was checked for");
     g_pff.fast++;
 }
-// O: pff_h_begin's checks for an output of n rows; true with the buffers its codes go into (*xc, *xs: keep 0 and 1), which pff_h_gemm then
+// K: pff_h_begin's checks for an output of n rows; true with the buffers its codes go into (*xc, *xs: keep 0 and 1), which pff_h_gemm then
 // reads. False: the caller writes the output and goes on as before.
 bool pff_h_keep(stbl_model *m, int n, int heads, int width, const void *w, int rows, int k, int group_rows, uint8_t **xc, uint8_t **xs) {
     const int ldx = heads * width;

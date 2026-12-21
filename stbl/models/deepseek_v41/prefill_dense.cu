@@ -230,11 +230,10 @@ bool ds_kv16_room(stbl_model *m, int n, int w, int ncomp_pass) {
 }
 
 // STBL_PF_PARTS D: whether rows j0 .. j0 + sn - 1 of layer il take wq_b's output in BF16 -- the attention that follows is o with S
-// (stbl_pf_w16_attn reads q in BF16 and runs its RoPE; its checks made here, ds_kv16's room taken), not O, not a dump.
+// (stbl_pf_w16_attn reads q in BF16 and runs its RoPE; its checks made here, ds_kv16's room taken), not a dump.
 bool ds_q16_ok(stbl_model *m, PfState &p, int il, int j0, int sn, int n) {
     const Cfg &c = m->c;
-    if (!pff_part(kPfpW16) || !pff_part(kPfpMx8w) || m->dump_attn || !pff_part(kPfpAttn) || !pff_part(kPfpAttnOn) || !pff_part(kPfpOnStaged) ||
-        pff_part(kPfpAttnCodes))
+    if (!pff_part(kPfpW16) || !pff_part(kPfpMx8w) || m->dump_attn || !pff_part(kPfpAttn) || !pff_part(kPfpAttnOn) || !pff_part(kPfpOnStaged))
         return false;
     const int P0 = m->pos, pos0 = P0 + j0, ratio = ds_of(c)->ratio[il], hd = ds_of(c)->head_dim;
     const int rs = ratio ? pick_ratio(c, il) : 0, last = pos0 + sn - 1;
@@ -354,24 +353,14 @@ void ds_back_mix(stbl_model *m, PfState &p, int il, int j0, int r0, int rn, bool
     pf_mark(m, p, 8);
 }
 
-// The attention of c / o (a32 0 / 1) for rows j0 .. j0 + sn - 1 (out, q: from the pass's row 0; r16: ds_kv16's rows); cs: row j0's (cos, sin)
-// pairs, wo_a8 / orows / ogk: wo_a, for O. o with S (STBL_PF_PARTS S) takes pf_attn32s.cu, and with O (and h's checks) pf_attnout.cu, which
-// writes wo_a's input codes instead of out (coded: true); either refusing, the next one down (o as before). False: none took it (the caller's next path).
+// The attention of c / o (a32 0 / 1) for rows j0 .. j0 + sn - 1 (out, q: from the pass's row 0; r16: ds_kv16's rows). o with S
+// (STBL_PF_PARTS S) takes pf_attn32s.cu; it refusing, o as before. False: none took it (the caller's next path).
 bool ds_attn32_any(stbl_model *m, int a32, float *out, const float *q, const void *const (&r16)[3], int rs, int P0, int j0, int sn, int nmax,
-                   const float *sinks, int hd, float scale, const float *cs, const void *wo_a8, int orows, int ogk, bool &coded) {
+                   const float *sinks, int hd, float scale) {
     const Cfg &c = m->c;
     DsPf &d = ds_of(m)->pf;
     const int w = ds_of(c)->window, pst = ds_of(c)->index_topk, kt = pff_ktop(pst), heads = ds_of(c)->heads;  // (STBL_PF_PARTS 3: kt)
     if (a32 == 1 && pff_part(kPfpOnStaged)) {
-        uint8_t *xc, *xs;
-        if (pff_part(kPfpAttnCodes) && wo_a8 && !m->dump_attn && pff_h_keep(m, sn, heads, hd, wo_a8, orows, ogk, ds_of(c)->o_rank, &xc, &xs) &&
-            stbl_pf_attn_codes(xc, xs, q, r16[0], w, r16[1], r16[2], d.picks, pst, kt, rs, P0, j0, sn, nmax, sinks, heads, hd, scale, cs, ds_of(c)->rope,
-                               m->st)) {
-            static bool said = false;
-            if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS O: the attention's end straight to wo_a's input codes (said once)\n");
-            said = true;
-            return coded = true;
-        }
         if (stbl_pf_attn32s(out, q, r16[0], w, r16[1], r16[2], d.picks, pst, kt, rs, P0, j0, sn, nmax, sinks, heads, hd, scale, m->st)) {
             static bool said = false;
             if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS S: o with its rows staged once a block (said once)\n");
@@ -552,7 +541,7 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
                       ds_kv16(m, j0, sn, n, ds_of(l)->win_kv, ds_of(c)->window, ratio ? kv2 : nullptr, ratio ? (P0 + n) / rs : 0, ratio ? (last + 1) / rs : 0, r16);
     const int a32 = pff_part(kPfpAttnOn) ? 1 : pff_part(kPfpAttn32) ? 0 : -1;  // STBL_PF_PARTS o / c (ops/pf_attn32.cu)
     const int orows = ds_of(c)->o_groups * ds_of(c)->o_rank, ogk = (int)qd / ds_of(c)->o_groups;
-    bool coded = false;  // STBL_PF_PARTS O: the attention wrote wo_a's input codes (keep 0 and 1), not d.o
+    bool coded = false;  // STBL_PF_PARTS K: the attention wrote wo_a's input codes (keep 0 and 1), not d.o
     if (zf >= 0) {  // Z
         if (!stbl_pf_attn_floor(d.o - (size_t)j0 * qd, d.q - (size_t)j0 * qd, ds_of(l)->win_kv, ds_of(c)->window, kv2, d.kvs, d.picks, ds_of(c)->index_topk,
                                 ktp, rs, P0, j0, sn, nmax, (int)zf, ds_of(l)->sinks, ds_of(c)->heads, hd, scale, d.attn_sc, m->st))
@@ -565,8 +554,7 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
                                         ds_of(c)->heads, hd, scale, m->st)))
             throw std::runtime_error("STBL_PF_PARTS D: the attention refused the BF16 q it was checked for");
     } else if (pff_part(kPfpAttn) && kv16 && a32 >= 0 &&
-        ds_attn32_any(m, a32, d.o - (size_t)j0 * qd, d.q - (size_t)j0 * qd, r16, rs, P0, j0, sn, nmax, ds_of(l)->sinks, hd, scale,
-                      rope_t + (size_t)pos0 * ds_of(c)->rope, ds_of(l)->wo_a8, orows, ogk, coded)) {
+        ds_attn32_any(m, a32, d.o - (size_t)j0 * qd, d.q - (size_t)j0 * qd, r16, rs, P0, j0, sn, nmax, ds_of(l)->sinks, hd, scale)) {
         // c: k's bits, the scores kept on the chip; o: an online softmax
     } else if (!(pff_part(kPfpAttn) &&
           (kv16 ? stbl_pf_tc_attn16(d.o - (size_t)j0 * qd, d.q - (size_t)j0 * qd, r16[0], ds_of(c)->window, r16[1], r16[2], d.picks, ds_of(c)->index_topk,

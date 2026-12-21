@@ -81,10 +81,10 @@ GLM_VISION_LAST = models/glm5_next/vision_kernels.cu models/glm5_next/vision_tow
 PFG16_LAST = pf_gather16.cu
 # STBL_PF_FAST=4's attention kernels for Hy4-flash's prefill front (hy4_pftc.cu; models/hy_v4_flash/prefill_tc.cu): linked after everything else
 HY4TC_LAST = hy4_pftc.cu
-# The fast prefill's exact parts (pf_fuse.cu u, pf_scores3.cu w, pf_hbfold.cu t, pf_attnout.cu O, pf_hbin.cu B and R; core/pf_fast.cu), part 1's zeroed rows
+# The fast prefill's exact parts (pf_fuse.cu u, pf_scores3.cu w, pf_hbfold.cu t, pf_hbin.cu B and R; core/pf_fast.cu), part 1's zeroed rows
 # (pf_drop.cu), o with staged rows (pf_attn32s.cu, S), the rewritten folds G / U (pf_fold2.cu) and part Z's attention (pf_attnz.cu):
 # linked after everything else
-PF_PARTS_LAST = pf_fuse.cu pf_scores3.cu pf_attn32s.cu pf_hbfold.cu pf_attnout.cu pf_hbin.cu pf_drop.cu pf_fold2.cu pf_attnz.cu
+PF_PARTS_LAST = pf_fuse.cu pf_scores3.cu pf_attn32s.cu pf_hbfold.cu pf_hbin.cu pf_drop.cu pf_fold2.cu pf_attnz.cu
 libstbl.so: $(KERNEL_SRCS) $(KERNEL_LAST) $(RECIPE_HOST) $(GDEC_LAST) $(KERNEL_HDRS) model.cu safetensors.cpp ent_decode.o kernels.h prefill.cuh session.cuh safetensors.h stbl.h $(SPLIT_SRCS) $(MODELS_GEN) core/head_rows.cpp $(XBATCH_LAST) $(HY4XB_LAST) $(XSUM_LAST) $(PFFP8_LAST) $(QW_LAST) $(QW_ARCHA_OBJS) $(UPLOAD_LAST) $(VISION_LAST) $(LEDGER_LAST) $(HY_VISION_LAST) $(GLM_VISION_LAST) models/glm5_next/vision.h img_resize.o $(PFG16_LAST) $(HY4TC_LAST) $(PF_PARTS_LAST)
 	$(NVCC) $(FLAGS) -shared $(KERNEL_SRCS) model.cu safetensors.cpp ent_decode.o $(KERNEL_LAST) $(RECIPE_HOST) $(GDEC_LAST) core/head_rows.cpp $(XBATCH_LAST) $(HY4XB_LAST) $(XSUM_LAST) $(PFFP8_LAST) $(QW_LINK) $(LEAF_LAST) $(SAMPLE_LAST) $(CONC_LAST) $(UPLOAD_LAST) $(VISION_LAST) $(QW_VISION_LAST) $(LEDGER_LAST) $(HY_VISION_LAST) $(GLM_VISION_LAST)$(if $(ARCHA_LAST_OBJS), $(ARCHA_LAST_OBJS)) img_resize.o $(PFG16_LAST) $(HY4TC_LAST) $(PF_PARTS_LAST) -o $@ -lcuda -Xlinker --no-undefined
 

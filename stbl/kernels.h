@@ -616,11 +616,6 @@ int stbl_pf_kxr_codes(int j0, int sn, int dim, const uint8_t **xc, const uint8_t
 int stbl_pf_kxr_experts(const uint8_t *arena, uint64_t slot_bytes, int nslots, const uint8_t *const *slot, const int *q0, const int *cnt, int ne, int widest,
                         int q, const uint64_t *at, const int *xi, const int *yi, const float *wts, void *eo, int dim, int inter, float limit, int flags,
                         cudaStream_t st);
-// STBL_PF_PARTS O (pf_attnout.cu): stbl_pf_attn32s whose end writes stbl_pf_rq_codes's codes and scale bytes of its output into xc / xs
-// (row z for query z0 + z; cs: query z0's (cos, sin) pairs, rope of them a query) instead of the output. 0: a shape it does not take.
-int stbl_pf_attn_codes(uint8_t *xc, uint8_t *xs, const float *q, const void *win, int w, const void *kv2, const void *kvs, const int *picks,
-                       int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max, const float *sink, int heads, int d, float scale,
-                       const float *cs, int rope, cudaStream_t st);
 // STBL_PF_PARTS B / R (pf_hbin.cu): the folds and stbl_hc_pre_norm with the stream read as BF16 (the same values); stbl_pf_hcf16: x BF16, copy
 // (not null) its rows as they are; stbl_pf_hbf16: stbl_pf_hcf_hb with the residual from res16 (BF16) or res, out only when not null.
 int stbl_pf_hcf16(float *part, float *partial, void *copy, const void *x, const float *fn, int hc, int dim, int n_pos, cudaStream_t st);
