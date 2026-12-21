@@ -1,10 +1,11 @@
 // STBL_PF_DEVTMP=1 (default off; only with STBL_DIRECT_SLOT on and STBL_MEMGUARD off): the layer-wise prefill's buffers in device
 // memory allocated for each prefill and freed after it, instead of device memory of their own for the whole run (pf_dev), so
 // that the cache keeps those slots while it decodes. dslot_alloc maps the cache's last `take` slots (the bytes pf_dev would
-// have had) as bands of their own after the rest; a prefill whose buffers need k slots takes the cache's last k slots out of
+// have had; with STBL_PREFILL_MAX=auto those of a pass of the context, at most a quarter of the cache) as bands of their own
+// after the rest; a prefill whose buffers need k slots takes the cache's last k slots out of
 // every list (their experts evicted: the slots D never had), unmaps the bands inside them, and cudaMallocs its buffers in the
-// memory they gave back; at its end it frees the buffers, maps the bands again and the slots join the free list, empty. With
-// k = take (a pass at the cap) the slots the prefill sees are D's, in D's order, so it keeps the same experts. A step that
+// memory they gave back; at its end it frees the buffers, maps the bands again and the slots join the free list, empty. In
+// a pass at the cap the slots the prefill sees are D's, in D's order, so it keeps the same experts. A step that
 // fails refuses the prefill, saying why, with nothing changed: pf_borrow does not borrow slots of this cache (host NUMA memory
 // in several mappings, where zeroing the borrowed slots, pf_alloc's cudaMemsetAsync, fails); a band that cannot be mapped
 // again stays out with its slots (and later prefills are refused). STBL_PF_DEVTMP_FAIL=<step> (a test of those refusals,

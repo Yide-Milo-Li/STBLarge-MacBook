@@ -33,6 +33,7 @@ void io_piece(const stbl_model *m, const UrReq &rq, uint64_t n) {
 CUdeviceptr mg_map_bands(stbl_model *m, size_t sz, size_t gran, int slots, uint64_t slot_bytes, const CUmemAllocationProp &prop,
                          const CUmemAccessDesc *ad);  // STBL_MEMGUARD (core/memguard.cu)
 PfTmp *pft_want(stbl_model *m);                       // STBL_PF_DEVTMP (core/pf_devtmp.cu)
+uint64_t pfa_lend_bytes(stbl_model *m);               // (core/pf_auto.cu)
 void cb_record(stbl_model *m, CUdeviceptr base, size_t sz, size_t band, int slots, uint64_t slot_bytes, const CUmemAllocationProp &prop,
                const CUmemAccessDesc *ad, int nad);  // STBL_CACHE_BANDS's leases (core/lend.cu)
 CUdeviceptr pft_map(PfTmp &t, size_t sz, size_t gran, int slots, int take, uint64_t eb, const CUmemAllocationProp &prop,
@@ -129,7 +130,9 @@ uint8_t *dslot_alloc(stbl_model *m, const std::vector<std::string> &paths, int &
     ad[0].location.type = CU_MEM_LOCATION_TYPE_DEVICE, ad[0].location.id = 0, ad[0].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     ad[1].location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA, ad[1].location.id = 0, ad[1].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     if (tmp) {
-        if (!(ptr = pft_map(*tmp, sz, gran, slots, take, expert_bytes, prop, ad))) {
+        // STBL_PREFILL_MAX=auto: the bands of a longer pass too, up to a quarter of the cache; each prefill takes only its own
+        const int lend = (int)std::min<uint64_t>(slots / 4, (pfa_lend_bytes(m) + expert_bytes - 1) / expert_bytes);
+        if (!(ptr = pft_map(*tmp, sz, gran, slots, std::max(take, lend), expert_bytes, prop, ad))) {
             pft_free(tmp);
             return no("mapping the host NUMA memory in bands failed (STBL_PF_DEVTMP)");
         }

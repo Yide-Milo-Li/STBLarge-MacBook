@@ -3,7 +3,7 @@
 // past the load's headroom and reserve (PfState::head_bytes; a model whose experts are all in the cache leaves gigabytes), taken
 // for this prefill and freed after it, nothing evicted -- or else where pf_borrow takes them -- at most a quarter
 // of the expert cache (of its largest pool with STBL_SLOT_POOLS; the direct slots' own device buffers with STBL_DIRECT_SLOT; with
-// STBL_PF_DEVTMP the cache's last slots it lends, those of a pass of p.cap at the load) --
+// STBL_PF_DEVTMP the cache's last slots it lends, pfa_lend_bytes') --
 // and whose pinned host buffers beyond those of p.cap positions take at most half of MemAvailable now; none of them: p.cap, as
 // without it. When a pass of p.cap (of the prompt, if shorter) does not fit there either (a small cache), the longest whole
 // number of sub-chunks that does; none: pf_borrow refuses, naming the cache that would fit one sub-chunk. One pass or several
@@ -43,6 +43,15 @@ uint64_t pfa_device_room(stbl_model *m) {
         return (uint64_t)(P.n / 4) * P.span * ec.slot_bytes;
     }
     return (uint64_t)(ec.slots / 4) * ec.slot_bytes;
+}
+
+// dslot_alloc, STBL_PF_DEVTMP: the bytes of the longest pass a prefill may borrow for, a pass of the context (0: p.cap's are).
+uint64_t pfa_lend_bytes(stbl_model *m) {
+    if (!m->lwp || !m->lwp->auto_cap || m->ctx <= m->lwp->cap) return 0;
+    pfa_count(m, *m->lwp, m->ctx);
+    const uint64_t b = m->lwp->bytes;
+    pfa_count(m, *m->lwp, m->lwp->cap);
+    return b;
 }
 
 // The passes' length for a prompt of n positions (prefill, prefill_vl); sets p.own.
