@@ -167,7 +167,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             return v && v[0] ? atoi(v) : d;
         };
         const char *pmx = getenv("STBL_PREFILL_MAX");
-        p.auto_cap = pmx && !strcmp(pmx, "auto");  // the passes' length at each prefill (core/prefill_pass.cu pf_auto_cap), 16384 the floor
+        p.auto_cap = !pmx || !pmx[0] || !strcmp(pmx, "auto");  // the passes' length at each prefill (core/prefill_pass.cu pf_auto_cap), 16384 the floor
         p.cap = std::max(1, std::min(p.auto_cap ? 16384 : env("STBL_PREFILL_MAX", 16384), ctx));
         p.sub = std::max(8, std::min(env("STBL_PF_SUB", pff_load_sub(256)), p.cap));  // (STBL_PF_FAST 7 or more: core/pf_fast.cu)
         if (p.sub > 32768)  // a sub-chunk's positions are grid y / z dimensions (65,535 at most) and int element counts of its kernels
