@@ -26,7 +26,7 @@
 // (core/prefill_pass.cu pf_route_less: a position keeps its top 2 and its later ones that some position's top 2 holds, a layer's key rows --
 // the request's last kPfKeyRows positions and the context's first kPfKeyRows -- all their routed experts and every row the ones those hold,
 // so the pass reads no other expert; a row's kept experts weighted as it routes them, the left-out ones' weight dropped), 3 DeepSeek-V4.1's
-// index picks of the prefill's attention cut to the top STBL_PF_IDX_TOPK or 256. A model without the part says so once.
+// index picks of the prefill's attention cut to the top 256 (kPfTopPicks). A model without the part says so once.
 // A layer's converted weights live in an arena (STBL_PF_FAST_GIB, default 2) that is emptied at each layer; a linear that does not
 // fit takes the exact kernels. Modes 1 .. 6: a pass of fewer than 32 positions (the last pass of a long prompt) takes the exact
 // kernels for its dense linears (said once); from 7 every length takes the mode. Prompts of fewer than STBL_PF_MIN positions, and
@@ -235,8 +235,7 @@ void pff_valid(int mode) {
                                  "on block-scaled FP8 MMAs over the whole pass, 8 as 7 with the mHC mixes in the stream's pass, 9 as 8 with the "
                                  "attention as an online softmax, 10 as 9 with the layer's router as a GEMM, 11 as 10 with each position's top 2 "
                                  "routed experts (the two ends' 32 positions all of theirs) and the later ones the pass reads anyway, 12 as 11 with "
-                                 "the index picks cut to the top "
-                                 "STBL_PF_IDX_TOPK (256))");
+                                 "the index picks cut to the top 256)");
 }
 
 #ifdef STBL_HAVE_CUBLAS
@@ -1336,20 +1335,16 @@ int pff_k0(int K, bool split) {
     return split || kPfK0 >= K ? K : kPfK0;
 }
 
-// STBL_PF_PARTS 3 (models/deepseek_v41): the index picks a query of the prefill's attention takes, STBL_PF_IDX_TOPK (1 .. dflt) or 256 (at most
-// dflt, the model's); dflt without the part.
+// STBL_PF_PARTS 3 (models/deepseek_v41): the index picks a query of the prefill's attention takes, the top kPfTopPicks (at most dflt, the
+// model's); dflt without the part.
+constexpr int kPfTopPicks = 256;
 int pff_ktop(int dflt) {
     if (!pff_part(kPfpTop)) return dflt;
-    static const int env = [dflt] {
-        const char *e = getenv("STBL_PF_IDX_TOPK");
-        const int v = e && e[0] ? atoi(e) : 256;
-        if (v < 1 || v > dflt) throw std::runtime_error(std::string("STBL_PF_IDX_TOPK=") + (e ? e : "") + ": 1 .. " + std::to_string(dflt));
-        return v;
-    }();
+    const int k = std::min(kPfTopPicks, dflt);
     static bool said = false;
-    if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS 3: the prefill's attention takes the top %d of the %d index picks (said once)\n", env, dflt);
+    if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS 3: the prefill's attention takes the top %d of the %d index picks (said once)\n", k, dflt);
     said = true;
-    return env;
+    return k;
 }
 
 // The load (core/engine_load.cu, a model with the layer-wise prefill): a part of 1, 3 that STBL_PF_PARTS names, or that the mode STBL_PF_FAST
