@@ -30,8 +30,6 @@ def build(root, binary, tools):
             data = np.full(shape, 0x3f00 + len(tensors), dtype="<u2")
         assert data.shape == shape
         tensors.append((name, data, dtype))
-        if name.startswith("model.language_model.layers.0.mlp.experts."):
-            tensors.append((name.replace("model.language_model.", "mtp."), data, dtype))
     shard = "tiny.safetensors"
     fixture.write_safetensors_shard(root / shard, tensors)
     index = {"weight_map": {name: shard for name, _, _ in tensors}}
@@ -54,6 +52,7 @@ def main():
             ("ngram_heads_vocab_sizes", struct.pack("<q", 0), "hash"),
             ("lm_head.weight", struct.pack("<H", 0x7fc1), "nonfinite"),
             ("lm_head.weight", struct.pack("<H", 0xff80), "nonfinite"),
+            ("mtp.fc_hidden.weight", struct.pack("<H", 0x7f80), "mtp_nonfinite"),
         ]:
             shard, _, _, start, size = next(v for k, v in headers.items() if k.endswith(suffix))
             with (root / shard).open("r+b") as f:

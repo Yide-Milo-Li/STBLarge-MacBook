@@ -609,22 +609,24 @@ ModelShape fixture_shape() {
 }
 
 // The fixture as a checkpoint directory the converters take: one shard, its index and a
-// config.json config_shape reads the shape back from. The expert tensors of layer 0 appear a
-// second time under the MTP group's names, which the store's registry expects.
+// config.json config_shape reads back. Seed MTP by its own names so routing
+// into the main group's layer zero by mistake changes the result.
 void write_fixture(const std::string &dir) {
     const ModelShape s = fixture_shape();
     struct Entry {
         std::string name, dtype, shape;
         uint64_t bytes;
         float scale;
-        std::string same_as;
     };
     std::vector<Entry> entries;
     const auto ends = [](const std::string &name, const char *tail) {
         const size_t n = strlen(tail);
         return name.size() >= n && !name.compare(name.size() - n, n, tail);
     };
-    for (const DecodeTensor &t : decode_tensors(s)) {
+    auto tensors = decode_tensors(s);
+    const auto draft = mtp_tensors(s);
+    tensors.insert(tensors.end(), draft.begin(), draft.end());
+    for (const DecodeTensor &t : tensors) {
         Entry e;
         e.name = t.name;
         e.dtype = t.kind == WeightKind::kHash ? "I64" : "BF16";
@@ -644,11 +646,6 @@ void write_fixture(const std::string &dir) {
             e.scale = 1.0f;
         }
         entries.push_back(e);
-        if (t.kind == WeightKind::kExpert && t.name.find("layers.0.") != std::string::npos) {
-            e.same_as = e.name;
-            e.name = "mtp." + t.name.substr(kRoot.size());
-            entries.push_back(e);
-        }
     }
     std::ostringstream header, index;
     header << "{";
@@ -678,8 +675,7 @@ void write_fixture(const std::string &dir) {
             shard.write(reinterpret_cast<const char *>(v.data()), static_cast<std::streamsize>(e.bytes));
             continue;
         }
-        const std::string &seed = e.same_as.empty() ? e.name : e.same_as;
-        Words words = make_dense_bf16_vec(e.bytes / 2, std::hash<std::string>{}(seed), e.scale);
+        Words words = make_dense_bf16_vec(e.bytes / 2, std::hash<std::string>{}(e.name), e.scale);
         if (e.name == "lm_head.weight") {
             // Every odd row repeats the row before it: the largest logit is always tied, and the
             // prediction has to be the first of the two.

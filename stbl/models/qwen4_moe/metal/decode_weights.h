@@ -19,6 +19,16 @@ struct DecodeWeights {
     QwNgramHash hash() const { return {mult.data(), sizes.data(), offsets.data(), 3, 8, shape.eos}; }
 };
 
+// The embedding and lm_head remain owned by the main model. The two expert
+// tensors stream from group 1 and never enter this resident map.
+struct MtpWeights {
+    std::map<std::string, stbl::metal::compute::DeviceBuffer> resident;
+};
+
+bool stage_mtp_weights(const stbl::metal::compute::Dispatcher &device,
+                       const stbl::metal::weights::WeightStore &store, const ModelShape &shape,
+                       MtpWeights &out, stbl::metal::compute::ComputeError &err);
+
 bool stage_resident(const stbl::metal::compute::Dispatcher &device,
                     const stbl::metal::weights::WeightStore &store, const DecodeTensor &tensor,
                     stbl::metal::compute::DeviceBuffer &out, stbl::metal::compute::ComputeError &err);

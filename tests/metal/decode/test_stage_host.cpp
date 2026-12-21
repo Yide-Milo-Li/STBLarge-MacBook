@@ -58,7 +58,10 @@ int main(int argc, char **argv) try {
     const auto shape = small_shape();
     const auto inventory = decode_tensors(shape);
     if (argc == 1) {
-        for (const auto &t : inventory) {
+        auto tensors = inventory;
+        const auto draft = mtp_tensors(shape);
+        tensors.insert(tensors.end(), draft.begin(), draft.end());
+        for (const auto &t : tensors) {
             std::cout << t.name << (t.kind == WeightKind::kHash ? " I64" : " BF16");
             for (auto n : t.shape) std::cout << ' ' << n;
             std::cout << '\n';
@@ -79,6 +82,29 @@ int main(int argc, char **argv) try {
     out.mult[0] = -17;
     assert(!stage_decode_weights(*d, *store, out, err) && err.field == "config");
     const bool ok = stage_decode_fixture(*d, *store, shape, out, err);
+    if (fault == "clean" || fault == "mtp_nonfinite") {
+        assert(ok);
+        MtpWeights mtp;
+        if (fault == "mtp_nonfinite") {
+            assert(!stage_mtp_weights(*d, *store, shape, mtp, err) && err.field == "nonfinite");
+            assert(mtp.resident.empty());
+            return 0;
+        }
+        assert(stage_mtp_weights(*d, *store, shape, mtp, err) && mtp.resident.size() == 29);
+        for (const auto &t : mtp_tensors(shape)) {
+            if (t.kind == WeightKind::kExpert) continue;
+            weights::SourceTensorDescriptor desc;
+            assert(store->locate_source(t.name, desc, e));
+            const auto &buf = mtp.resident.at(t.name);
+            std::vector<uint8_t> raw(desc.source_range.length);
+            assert(store->read_into(desc.source_range, raw.data(), raw.size(), e));
+            assert(buf.bytes() == raw.size() && !memcmp(raw.data(), buf.contents(), raw.size()));
+        }
+        auto wrong = shape;
+        wrong.index_dim *= 2;
+        assert(!stage_mtp_weights(*d, *store, wrong, mtp, err) && err.field == "source_shape");
+        assert(mtp.resident.size() == 29);
+    }
     if (fault != "clean") {
         if (ok || err.field != fault) throw std::runtime_error("expected " + fault + ", got " + err.format());
         assert(out.mult[0] == -17 && out.resident.empty() && out.ngrams.empty());

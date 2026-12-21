@@ -61,6 +61,31 @@ bool stage_resident(const Dispatcher &device, const WeightStore &store, const De
     return true;
 }
 
+bool stage_mtp_weights(const Dispatcher &device, const WeightStore &store, const ModelShape &shape,
+                       MtpWeights &out, ComputeError &err) {
+    const auto &catalog = store.catalog();
+    if (!catalog.has_config_mtp_layers || catalog.config_mtp_layers != 1) {
+        err = {"mtp_num_hidden_layers", "expected one MTP layer"};
+        return false;
+    }
+    bool experts = false;
+    for (const auto &g : catalog.expert_store.groups)
+        if (g.group == ExpertGroup::kMtp && g.layer_count == 1) experts = true;
+    if (!experts || catalog.expert_store.experts != shape.experts) {
+        err = {"mtp", "missing or incompatible MTP expert group"};
+        return false;
+    }
+    MtpWeights staged;
+    for (const auto &t : mtp_tensors(shape)) {
+        if (t.kind == WeightKind::kExpert) {
+            ByteRange range;
+            if (!source(store, t, range, err)) return false;
+        } else if (!stage_resident(device, store, t, staged.resident[t.name], err)) return false;
+    }
+    out = std::move(staged);
+    return true;
+}
+
 static bool stage_inventory(const Dispatcher &device, const WeightStore &store, ModelShape shape,
                             DecodeWeights &out, ComputeError &err) {
     DecodeWeights staged;

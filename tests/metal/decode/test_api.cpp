@@ -26,6 +26,8 @@
 #include <vector>
 
 #include "models/qwen4_moe/metal/model_shape.h"
+#include "models/qwen4_moe/metal/decode_weights.h"
+#include "models/qwen4_moe/metal/expert_stream.h"
 #include "models/qwen4_moe/metal/reference/host_decode.h"
 
 #include "stbl.h"
@@ -150,6 +152,51 @@ static void test_state(const std::string &ckpt, const std::vector<int> &ids, int
     check(stbl_state_load(small.m, saved.data(), saved.size()) < 0 && has(stbl_error(small.m), "context"), "short context");
 }
 
+static void test_mtp_store(const std::string &path) {
+    namespace cache = stbl::metal::cache;
+    namespace weights = stbl::metal::weights;
+    using namespace stbl::metal::compute;
+    std::string why;
+    CkptMeta g;
+    ModelShape s;
+    ComputeError err;
+    weights::Error we;
+    std::unique_ptr<weights::WeightStore> store;
+    std::unique_ptr<Dispatcher> d;
+    check(g.open(path, why) && config_shape(g, s, err), "fixture shape");
+    check(weights::WeightStore::open(path, {path + ".f11", path + ".f11res"}, weights::qwen4_moe_registry_spec(), store, we),
+          "fixture store");
+    const char *root = getenv("STBL_METAL_ROOT");
+    check(root && *root, "set STBL_METAL_ROOT for the MTP fixture");
+    check(Dispatcher::create(std::string(root) + "/metal/compute/kernels.metal", "", d, err), "dispatcher");
+    MtpWeights mtp;
+    check(stage_mtp_weights(*d, *store, s, mtp, err) && mtp.resident.size() == 29, "MTP staging");
+    ExpertStreamConfig cfg;
+    cfg.include_mtp = true;
+    cfg.capacity = s.top_k * 2;
+    cfg.shape = {int32_t(s.hidden), int32_t(s.inter), s.experts, s.top_k};
+    std::unique_ptr<ExpertStream> stream;
+    if (!ExpertStream::open(*d, *store, cfg, stream, why)) throw std::runtime_error(why);
+    auto &slots_cache = stream->cache();
+    cache::RouteLease leases[2];
+    for (uint32_t group : {0u, 1u}) {
+        cache::ExpertKey key{group, 0, 0};
+        auto &lease = leases[group];
+        check(slots_cache.acquire(&key, 1, lease, why) && slots_cache.wait(lease, -1, why) == cache::WaitResult::kReady, "expert read");
+        std::vector<ReadyExpertSlot> slots;
+        check(stream->ready_slots(lease, slots, why) && slots.size() == 1, "slot handoff");
+        weights::ExpertDescriptor desc;
+        check(store->locate_expert(group ? weights::ExpertGroup::kMtp : weights::ExpertGroup::kMain, 0, 0, desc, we), "expert");
+        std::vector<uint8_t> source(desc.slot_range.length);
+        check(store->read_into(desc.slot_range, source.data(), source.size(), we), "read expected slot");
+        auto *base = static_cast<const uint8_t *>(stream->slots().contents());
+        check(!memcmp(base + lease.slots()[0].buffer_offset, source.data(), source.size()), "wrong expert group");
+        if (group) check(memcmp(base + leases[0].slots()[0].buffer_offset, source.data(), source.size()), "aliased MTP weights");
+    }
+    for (auto &lease : leases) slots_cache.release(lease);
+    std::cout << "PASS MTP stage and independent F11 bindings\n";
+}
+
 int main(int argc, char **argv) try {
     check(argc >= 3, "expected a checkpoint directory and a file of token IDs");
     const std::string ckpt = argv[1];
@@ -157,6 +204,10 @@ int main(int argc, char **argv) try {
     for (int i = 3; i < argc; ++i) {
         if (!strcmp(argv[i], "--host")) with_host = true;
         else if (!strcmp(argv[i], "--any-shape")) any_shape = true;
+        else if (!strcmp(argv[i], "--mtp-store")) {
+            test_mtp_store(ckpt);
+            return 0;
+        }
         else throw std::runtime_error(std::string("unknown argument ") + argv[i]);
     }
     std::vector<int> ids;
