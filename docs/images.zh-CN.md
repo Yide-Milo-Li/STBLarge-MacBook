@@ -72,7 +72,7 @@ STBL_IMAGE_BACKEND=pil stblarge serve "$M"
 检查点 `deepseek-ai/DeepSeek-V4.1-Flash-1214` 与 `deepseek-ai/DeepSeek-V4.1-Flash-1017` 收图。它们的图片库是依赖组 `ds-images`（Pillow）。
 
 - 视觉塔在第一张图到来时才打开，所以第一个带图的请求多花约 3.5 到 4 秒（在 DGX Spark 上用 `DeepSeek-V4.1-Flash-1214` 实测 3.46 至 3.84 秒）。
-- 视觉塔要约 2.5 GiB 内存（在 DGX Spark 上用 `DeepSeek-V4.1-Flash-1214` 实测首图到来时可用内存下降 2.45 GiB）。第一张图到来时空闲内存不够，这个请求返回 400；可调大 `--reserve` 留出更多空闲内存（终端 `stblarge run` 带图时默认预留 2.5 GiB，与 `stbl/run.py --image` 一致；设 `STBL_VISION=0` 可关闭视觉）。
+- 视觉塔要约 2.5 GiB 内存（在 DGX Spark 上用 `DeepSeek-V4.1-Flash-1214` 实测首图到来时可用内存下降 2.45 GiB）。第一张图到来时空闲内存不够，这个请求返回 400；可调大 `--reserve` 留出更多空闲内存（终端 `stblarge run` 带图时在载入时就给视觉塔留出 2.5 GiB，与 `stbl/run.py --image` 一致；设 `STBL_VISION=0` 可关闭视觉）。
 - 它不能开 `--parallel`：大于 1 时载入就拒。
 
 ## NemoChonk-Nano
