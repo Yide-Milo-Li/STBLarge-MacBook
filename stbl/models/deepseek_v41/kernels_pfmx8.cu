@@ -9,7 +9,7 @@
 // The CTA tile is 128 rows x 64 positions (8 warps of 2 x 4 m16n8 tiles), 2 K blocks a stage, two stages in flight by cp.async,
 // 20.7 KB of shared memory (two CTAs an SM), the weights' scale bytes of a stage staged with it. The CTAs run in panels of
 // kMx8Panel row tiles, every position tile of a panel before the next panel: a weight larger than L2 (wq_b, wo_b: 40 MiB) is read
-// from memory once a sub-chunk, not once per position tile (STBL_PF_MX8_RASTER=0: row tiles fastest, to take the panels apart).
+// from memory once a sub-chunk, not once per position tile (Mx8Args::raster 1).
 // The value of every output depends only on its row's and position's codes and scales and on the K order, so neither the tile
 // order nor the number of positions changes a bit. A compile unit with arch-specific instructions (arch_a.mk); nothing else calls
 // its kernels, and the decode path never does.
@@ -311,15 +311,14 @@ int stbl_pf_fp8n(float *y, const void *w, const void *s, const float *x, int ldx
     if (n <= 0 || rows % kMx8M || k % (32 * kMx8KB) || ldx % 32 || ldx != (group_rows > 0 ? rows / group_rows * k : k) ||
         (group_rows > 0 && (group_rows % kMx8M || rows % group_rows)) || ((uintptr_t)w & 15) || ((uintptr_t)xc & 15) || !mx8_hw_ok())
         return 0;
-    static const int raster = [] { const char *e = getenv("STBL_PF_MX8_RASTER"); return e && e[0] ? atoi(e) != 0 : 1; }();
     static bool said = false;
     if (!said)
-        fprintf(stderr, "stbl: STBL_PF_PARTS n: the FP8 linears on block-scaled FP8 MMAs (the products of mode 1's, added in another order; %s)\n",
-                raster ? "panels of 8 row tiles" : "STBL_PF_MX8_RASTER=0: row tiles fastest");
+        fprintf(stderr, "stbl: STBL_PF_PARTS n: the FP8 linears on block-scaled FP8 MMAs (the products of mode 1's, added in another order; panels of 8 row "
+                        "tiles)\n");
     said = true;
     const int nb = (int)((size_t)n * ldx / 32);
     launch(mx8_enc, GRID(nb, 8), 256, 0, st, x, xc, xs, nb);
-    const Mx8Args a = {(const uint8_t *)w, (const uint8_t *)s, xc, xs, y, rows, k, n, ldx, group_rows, round_out, raster};
+    const Mx8Args a = {(const uint8_t *)w, (const uint8_t *)s, xc, xs, y, rows, k, n, ldx, group_rows, round_out, 1};
     launch(mx8_gemm, dim3((unsigned)((rows / kMx8M) * GRID(n, kMx8N))), 256, kMx8Smem, st, a);
     return 1;
 }
@@ -334,8 +333,7 @@ int stbl_pf_fp8n_ok(const void *w, const void *xc, int ldx, int rows, int k, int
 int stbl_pf_fp8n_codes(float *y, const void *w, const void *s, const uint8_t *xc, const uint8_t *xs, int ldx, int rows, int k, int n, int round_out,
                        int group_rows, cudaStream_t st) {
     if (!stbl_pf_fp8n_ok(w, xc, ldx, rows, k, n, group_rows)) return 0;
-    static const int raster = [] { const char *e = getenv("STBL_PF_MX8_RASTER"); return e && e[0] ? atoi(e) != 0 : 1; }();
-    const Mx8Args a = {(const uint8_t *)w, (const uint8_t *)s, xc, xs, y, rows, k, n, ldx, group_rows, round_out, raster};
+    const Mx8Args a = {(const uint8_t *)w, (const uint8_t *)s, xc, xs, y, rows, k, n, ldx, group_rows, round_out, 1};
     launch(mx8_gemm, dim3((unsigned)((rows / kMx8M) * GRID(n, kMx8N))), 256, kMx8Smem, st, a);
     return 1;
 }
