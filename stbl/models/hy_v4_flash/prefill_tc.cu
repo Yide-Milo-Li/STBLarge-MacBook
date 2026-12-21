@@ -19,7 +19,7 @@
 // STBL_HY_EAGER, no cuBLAS, another weight form or shape; the caller's front runs. Not a compile unit: stbl/prefill.cuh includes
 // it inside the anonymous namespace, after models/hy_v4_flash/res_copy_pf.cu.
 
-constexpr int kHyTcSeg = 128;  // positions a segment
+constexpr int kHyTcSeg = 256;  // positions a segment: a product reads its weights once a segment (at 128 no faster than 15 T MAC/s at 234 GB/s)
 constexpr size_t kHyTcGs = (size_t)8 << 20;  // floats of the group scores before a top-k launch (at least kMaxPos rows)
 
 bool hy_pf_front_tc(stbl_model *m, PfState &p, int il, int j0, int sn) {
