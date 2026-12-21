@@ -112,12 +112,15 @@ struct CacheConfig {
     bool verify_crc = true;
     uint32_t mtp_layers = 0;      // zero keeps main-only caches and manifests unchanged
     uint32_t mtp_pins = 0;        // draft experts held alongside the main unions, independent of hints
+    bool parallel_crc = false;  // Allow independent checks of a slot's two blocks on Apple platforms.
 };
 
 struct CacheStats {
     uint64_t lookups = 0;            // keys acquired
     uint64_t hits = 0;               // held a slot before the lookup, not through the pending prefetch
     uint64_t prefetch_hits = 0;      // held a slot because the pending prefetch read it
+    uint64_t late_prefetch_hits = 0; // of prefetch_hits, those still loading at acquire
+    uint64_t missed_guesses = 0;     // demand misses on layers with a pending hint
     uint64_t demand_misses = 0;
     uint64_t prefetch_reads = 0;     // issued
     uint64_t prefetch_skipped = 0;   // no slot could be taken for the guess
@@ -208,7 +211,11 @@ public:
     // read at prefetch priority if a slot can be taken. All stay held until the acquire of their
     // layer, which demotes the ones it did not route and cancels their reads. Refuses a key outside
     // the key space and more than prefetch_round guesses outstanding.
-    bool prefetch(const ExpertKey *keys, uint32_t count, std::string &error);
+    // kFreeOnly skips the whole hint without holding or evicting anything
+    // unless count slots are free at admission. Invalid hints still fail.
+    enum class Admission { kAllowEviction, kFreeOnly };
+    bool prefetch(const ExpertKey *keys, uint32_t count, std::string &error,
+                  Admission admission = Admission::kAllowEviction);
     // Settles every outstanding guess as not routed.
     void drop_prefetch();
 

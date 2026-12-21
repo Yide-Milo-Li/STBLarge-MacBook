@@ -32,7 +32,7 @@ def resident_b1_speedups(rows, path):
     for layer in RESIDENT_LAYERS:
         gd = rows[f"B1_dynamic_gd_L{layer}"]
         candidate = rows[f"B1_dynamic_{path}_L{layer}"]
-        for row, dispatches in ((gd, 24), (candidate, 23 if path == "host" else 10)):
+        for row, dispatches in ((gd, 24), (candidate, 10 if path == "fused" else 23)):
             require(
                 row["dispatches_per_layer"] == dispatches, row["name"] + " dispatches"
             )
@@ -47,7 +47,75 @@ def resident_b1_speedups(rows, path):
     return speedups
 
 
-def check(report, kernels, *, require_resident_b1_10x=False):
+def check_memory(mem, *, require_phases=False):
+    require(
+        mem["swapins_delta"] == mem["swapouts_delta"] == 0 and mem["pressure_end"] == 1,
+        "memory",
+    )
+    if "phases" not in mem and not require_phases:
+        return  # Historical reports only sampled the endpoints.
+    phases = mem.get("phases")
+    require(isinstance(phases, list), "missing memory phases")
+    expected = [
+        "start",
+        "setup",
+        "preload",
+        "verification",
+        "buffers",
+        "warmup",
+        "fixed_timing",
+        "release_pool",
+    ]
+    for layer in RESIDENT_LAYERS:
+        expected.extend(
+            f"{stage}_L{layer}"
+            for stage in (
+                "preload",
+                "bf16_timing",
+                "paired_timing",
+                "fused_timing",
+                "grouped_warmup",
+                "grouped_timing",
+                "release",
+            )
+        )
+    expected.append("finalize")
+    require([p["phase"] for p in phases] == expected, "memory phase order")
+    prev = phases[0]
+    for p in phases:
+        name = p["phase"]
+        for key in (
+            "swapins",
+            "swapouts",
+            "swapins_delta",
+            "swapouts_delta",
+            "pageins",
+            "pageouts",
+            "pressure",
+            "device_bytes",
+            "recommended_bytes",
+            "footprint_bytes",
+            "peak_rss_bytes",
+        ):
+            require(type(p[key]) is int and p[key] >= 0, f"{name} {key}")
+        ms = p["elapsed_ms"]
+        require(
+            type(ms) in (float, int) and math.isfinite(ms) and ms >= 0,
+            f"{name} duration",
+        )
+        require(
+            p["pressure"] == 1
+            and p["device_bytes"] <= p["recommended_bytes"]
+            and p["recommended_bytes"] > 0,
+            f"{name} memory budget",
+        )
+        for key in ("swapins", "swapouts"):
+            require(p[key] - prev[key] == p[key + "_delta"] == 0, f"{name} {key}")
+        require(p["peak_rss_bytes"] >= prev["peak_rss_bytes"], f"{name} peak RSS")
+        prev = p
+
+
+def check(report, kernels, *, require_resident_b1_10x=False, require_phases=False):
     require(report["kind"] == "resident_moe_throughput", "kind")
     require(
         report["kernel_sha256"] == hashlib.sha256(kernels.read_bytes()).hexdigest(),
@@ -62,11 +130,7 @@ def check(report, kernels, *, require_resident_b1_10x=False):
         host["thermal_state_start"] == host["thermal_state_end"] == "nominal",
         "thermal state",
     )
-    mem = report["memory"]
-    require(
-        mem["swapins_delta"] == mem["swapouts_delta"] == 0 and mem["pressure_end"] == 1,
-        "memory",
-    )
+    check_memory(report["memory"], require_phases=require_phases)
     gates = report["exactness_gates"]
     require(
         gates["gate1_f11w_matrices"] == 120
@@ -102,7 +166,10 @@ def check(report, kernels, *, require_resident_b1_10x=False):
         expected[f"MC{width}_fixed_sublayer_independent40"] = (width, 40, 24)
     # Older reports predate the host projection. Never qualify them for its gate.
     has_host = any("host_logits_checked" in item for item in report["dynamic_batches"])
+    paired_host = any("host_partitions" in item for item in report["dynamic_batches"])
     for layer in RESIDENT_LAYERS:
+        if paired_host:
+            expected[f"B1_dynamic_host_serial_L{layer}"] = (1, 1, 2048)
         if has_host:
             expected[f"B1_dynamic_host_L{layer}"] = (1, 1, 2048)
         for fmt in ("gd", "bf16", "fused"):
@@ -156,6 +223,13 @@ def check(report, kernels, *, require_resident_b1_10x=False):
         require(
             item["input_columns"] == 2048 and 8 <= active <= 256, "dynamic input count"
         )
+        if paired_host:
+            require(
+                has_host
+                and item["host_partitions"] == 4
+                and item["host_serial_logits_checked"] == 2048 * 256,
+                "paired host projection coverage",
+            )
         if has_host:
             require(
                 item["host_logits_checked"] == 2048 * 256
@@ -206,6 +280,13 @@ def check(report, kernels, *, require_resident_b1_10x=False):
                 grouped_met &= serial / grouped >= 10
     require(report["grouped_dynamic_wall_10x_met"] is grouped_met, "grouped verdict")
     host_speedups = resident_b1_speedups(rows, "host") if has_host else {}
+    if paired_host:
+        serial = resident_b1_speedups(rows, "host_serial")
+        for layer in RESIDENT_LAYERS:
+            ratio = host_speedups[layer]["wall"] / serial[layer]["wall"]
+            print(
+                f"L{layer} resident B=1 four-way vs serial host wall p50 {ratio:.3f}x"
+            )
     for label, speedups in (
         ("host logits", host_speedups),
         ("experimental GPU router", resident_b1_speedups(rows, "fused")),
@@ -238,12 +319,18 @@ def main():
         help="Require 10x GPU and wall p50 with host logits vs same-build GD on every resident layer",
     )
     parser.add_argument("--require-grouped-wall-10x", action="store_true")
+    parser.add_argument(
+        "--require-phases",
+        action="store_true",
+        help="Require complete per-phase memory evidence",
+    )
     args = parser.parse_args()
     try:
         b1, grouped = check(
             json.loads(args.report.read_text()),
             args.kernels,
             require_resident_b1_10x=args.require_resident_b1_10x,
+            require_phases=args.require_phases,
         )
         require(not args.require_b1_10x or b1, "B=1 latency target missed")
         require(

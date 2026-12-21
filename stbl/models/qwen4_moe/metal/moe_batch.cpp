@@ -48,10 +48,10 @@ bool swiglu(const Dispatcher &disp, CommandBatch &batch, const DeviceBuffer &buf
     return disp.encode_swiglu(batch, v, {&buf, &buf, nullptr, nullptr}, err);
 }
 
-// A single rounded tail avoids decoding the same expert again. The new
-// widths cap padding at seven columns per expert (15 with older shaders).
-uint32_t width_for(uint32_t remaining, bool intermediate) {
+// Round once so a tail never needs a second decode of the same expert.
+uint32_t width_for(uint32_t remaining, bool intermediate, bool fine) {
     for (const uint32_t w : kGemvMcWidths) {
+        if (!fine && is_fine_mc_width(w)) continue;
         if (w >= remaining && (intermediate || !(w & (w - 1)))) return w;
     }
     return tile;
@@ -164,8 +164,13 @@ bool run_moe_batch(const Dispatcher &disp, const MoeBatchRequest &req, MoeBatchW
         return fail(err, "workspace aliases input or shared weights");
     std::array<uint32_t, model.num_experts> lookup;
     lookup.fill(UINT32_MAX);
+    // More widths save padding but split dispatches. Use the measured range
+    // for uniform dynamic batches only. Trace replay keeps its original tiles.
+    bool fine = !req.trace_routes && limit == tile && n >= 256 && n <= 1024 && disp.has_fine_mc_widths();
     for (uint32_t i = 0; i < req.slot_count; ++i) {
         const auto &slot = req.slots[i];
+        if (fine && (slot.gate_up.layout != req.slots[0].gate_up.layout || slot.down.layout != slot.gate_up.layout))
+            fine = false;
         if (slot.expert_id >= lookup.size() || lookup[slot.expert_id] != UINT32_MAX ||
             aliases(slot.gate_up.weights) || aliases(slot.down.weights) ||
             aliases(slot.gate_up.exceptions) || aliases(slot.down.exceptions))
@@ -289,9 +294,9 @@ bool run_moe_batch(const Dispatcher &disp, const MoeBatchRequest &req, MoeBatchW
             const uint32_t remaining = indices.size() - j;
             uint32_t width = (req.trace_routes || wide) && remaining == 1
                                  ? 1
-                                 : std::min(limit, width_for(remaining, intermediate));
-            // Count a rounded 25..31 tail as a full tile. Keep shorter tails
-            // on their existing kernels, with exactly the same gather indices.
+                                 : std::min(limit, width_for(remaining, intermediate, fine));
+            // A 25..31 tail can still complete a reusable panel run. This
+            // preserves the existing seven-column worst-case padding bound.
             if (reuse) {
                 const uint32_t full = (remaining + 7) / tile;
                 if (full >= 3) {

@@ -79,6 +79,9 @@ bool Qwen4Decoder::open(const Dispatcher &dispatcher,
                                  std::to_string(stream.catalog().layers()));
     }
     if (s.ple_layer >= r->layers_) return refuse(error, "the n-gram layer is not a layer of the model");
+    if (config.prefetch_on_fill && (!stream.config().prefetch_round || stream.config().prefetch_round > s.top_k)) {
+        return refuse(error, "cache fill requires a prefetch round between one and top_k");
+    }
     if (config.context == 0) return refuse(error, "a context of no positions");
     if (config.row_threads == 0) return refuse(error, "the row reader needs a thread");
 
@@ -110,8 +113,15 @@ bool Qwen4Decoder::open(const Dispatcher &dispatcher,
     r->weight_bytes_ = r->residents_.bytes();
     for (const auto &entry : r->weights_.resident) r->weight_bytes_ += entry.second.bytes();
 
-    if (!dispatcher.alloc_shared(r->layout_.work_bytes, r->work_, cerr) ||
-        !dispatcher.alloc_shared(r->layout_.state_bytes, r->state_, cerr) ||
+    if (!dispatcher.alloc_shared(r->layout_.work_bytes, r->work_, cerr)) {
+        // The extra storage is optional and lies at the end of the buffer.
+        if (!r->layout_.qsa_workspace) return refuse(error, "the decoder's buffers: " + cerr.format());
+        r->layout_.work_bytes = r->layout_.qsa_workspace;
+        r->layout_.qsa_workspace = 0;
+        if (!dispatcher.alloc_shared(r->layout_.work_bytes, r->work_, cerr))
+            return refuse(error, "the decoder's buffers: " + cerr.format());
+    }
+    if (!dispatcher.alloc_shared(r->layout_.state_bytes, r->state_, cerr) ||
         !dispatcher.alloc_shared(align16(uint64_t{s.vocab} * 2), r->logits_, cerr)) {
         return refuse(error, "the decoder's buffers: " + cerr.format());
     }
@@ -279,10 +289,13 @@ bool Qwen4Decoder::lay_out(std::string &error) {
         a.mlp = site(true);
         a.moe = take(layout_.moe.total_bytes);
         a.moe_out = take(vec);
-        if (config_.lookahead && i + 1 < layers_) a.ahead = take(uint64_t{s.experts} * 2);
+        if ((config_.lookahead || config_.prefetch_on_fill) && i + 1 < layers_) a.ahead = take(uint64_t{s.experts} * 2);
     }
     layout_.final_h = take(streams);
     layout_.final_site = site(false);
+    if (any_qsa && config_.context > kFirstParallelQsaPosition && supports_parallel_qsa(disp_, s)) {
+        layout_.qsa_workspace = take(parallel_qsa_bytes(layout_.qsa.max_entries));
+    }
     layout_.work_bytes = next;
 
     next = 0;
@@ -419,7 +432,7 @@ QsaView Qwen4Decoder::qsa_view(uint32_t layer) const {
     return v;
 }
 
-bool Qwen4Decoder::encode_attention(uint32_t layer, bool front, bool back, CommandBatch &batch, ComputeError &err) {
+bool Qwen4Decoder::encode_attention(uint32_t layer, bool front, bool back, CommandBatch &batch, ComputeError &err, bool parallel) {
     const ModelShape &s = weights_.shape;
     const LayerArea &a = layout_.layers[layer];
     if (!s.qsa[layer]) {
@@ -432,13 +445,13 @@ bool Qwen4Decoder::encode_attention(uint32_t layer, bool front, bool back, Comma
     const QsaView v = qsa_view(layer);
     if (front && !encode_qsa_front(disp_, batch, s, v, err)) return false;
     if (!back) return true;
-    // In one batch with the front part the list does not depend on the scores. After it, the
-    // host wrote the list from them before this call.
+    if (parallel) return encode_parallel_qsa(disp_, batch, s, v, at(layout_.qsa_workspace), err);
+    // A split submission already has the list written by the host.
     if (front && !qsa_write_blocks(s, v, qsa_entries_[layer], err)) return false;
     return encode_qsa_attention(disp_, batch, s, v, qsa_entries_[layer], err);
 }
 
-bool Qwen4Decoder::encode_exit(uint32_t layer, CommandBatch &batch, ComputeError &err) const {
+bool Qwen4Decoder::encode_exit(uint32_t layer, bool project_next, CommandBatch &batch, ComputeError &err) const {
     const ModelShape &s = weights_.shape;
     const LayerArea &a = layout_.layers[layer];
     const LayerWeights &w = layer_weights_[layer];
@@ -476,7 +489,7 @@ bool Qwen4Decoder::encode_exit(uint32_t layer, CommandBatch &batch, ComputeError
     req.trace_flags = config_.moe_trace;
     MoeSublayerPlan plan;
     if (!encode_moe_sublayer(disp_, batch, req, plan, err)) return false;
-    if (!config_.lookahead || layer + 1 >= layers_) return true;
+    if (!project_next) return true;
     const ReadyProjection &ahead = routers_[layer + 1].weights;
     return encode_projection(disp_, batch, s.experts, s.hidden, {ahead.weights, ahead.weights_slice.offset_bytes}, at(a.mlp.x), at(a.ahead), err);
 }
@@ -486,7 +499,7 @@ const uint16_t *Qwen4Decoder::lookahead(uint32_t layer) const {
     return reinterpret_cast<const uint16_t *>(static_cast<const uint8_t *>(work_.contents()) + layout_.layers[layer].ahead);
 }
 
-bool Qwen4Decoder::encode_head(CommandBatch &batch, ComputeError &err) const {
+bool Qwen4Decoder::encode_head(CommandBatch &batch, ComputeError &err, bool project) const {
     const ModelShape &s = weights_.shape;
     const LayerArea &last = layout_.layers[layers_ - 1];
     const SiteArea &f = layout_.final_site;
@@ -498,12 +511,12 @@ bool Qwen4Decoder::encode_head(CommandBatch &batch, ComputeError &err) const {
     m.weights = mixer_.mix;
     m.n = at(f.n), m.scratch = at(f.mix), m.x = at(f.x);
     if (!encode_hc_mix(disp_, batch, s, m, err)) return false;
-    return encode_projection(disp_, batch, s.vocab, s.hidden, head_, at(f.x), {&logits_, 0}, err);
+    return !project || encode_projection(disp_, batch, s.vocab, s.hidden, head_, at(f.x), {&logits_, 0}, err);
 }
 
 bool Qwen4Decoder::fail(uint32_t layer, const char *stage, const std::string &why, std::string &error, bool uncertain) {
     // A failed step has no next acquire to retire its speculative holds.
-    if (guess_) stream_.cache().drop_prefetch();
+    if (guess_ || config_.prefetch_on_fill) stream_.cache().drop_prefetch();
     if (!lease_.empty()) {
         // Only a batch that did not report its completion may still read the slots.
         if (uncertain) stream_.cache().quarantine(lease_);
@@ -553,6 +566,26 @@ bool Qwen4Decoder::submit(uint32_t layer, uint8_t part, bool reads_slots, const 
 }
 
 bool Qwen4Decoder::step(int64_t token, int32_t &next, DecodeTokenReport &report, std::string &error) {
+    return step_impl(token, next, report, error, nullptr);
+}
+
+bool Qwen4Decoder::PromptPrefix::step(int64_t token, DecodeTokenReport &report, std::string &error) {
+    int32_t unused = -1;
+    return decoder_.step_impl(token, unused, report, error, this);
+}
+
+// A conservative bound for the original 2048-term dot product. Both
+// operands below 2^32 imply a sum of magnitudes below 2^75. Even allowing
+// a factor of two for all FP32 rounding leaves ample BF16 exponent range.
+// An outlier, infinity or NaN must take the usual projection and logit scan.
+static bool bounded_bf16(const DeviceSpan &span, size_t words) {
+    auto *p = reinterpret_cast<const uint16_t *>(static_cast<const uint8_t *>(span.buffer->contents()) + span.offset_bytes);
+    uint16_t maximum = 0;
+    for (size_t i = 0; i < words; ++i) maximum = std::max(maximum, static_cast<uint16_t>(p[i] & 0x7fffu));
+    return maximum < 0x4f80u;  // 2^32
+}
+
+bool Qwen4Decoder::step_impl(int64_t token, int32_t &next, DecodeTokenReport &report, std::string &error, PromptPrefix *prefix) {
     report = DecodeTokenReport{};
     report.position = position_;
     next = -1;
@@ -608,21 +641,35 @@ bool Qwen4Decoder::step(int64_t token, int32_t &next, DecodeTokenReport &report,
             if (!await_rows(ngram_ticket, layer)) return false;
         }
         const LayerArea &a = layout_.layers[layer];
-        const bool split = s.qsa[layer] && qsa_selects(s, position_);
+        const bool parallel = s.qsa[layer] && layout_.qsa_workspace && parallel_qsa_position(position_);
+        const bool split = s.qsa[layer] && qsa_selects(s, position_) && !parallel;
+        const uint32_t round = slots_cache.config().prefetch_round;
+        const bool fill = config_.prefetch_on_fill && !guess_ && layer + 1 < layers_ &&
+                          slots_cache.free_slots() >= round;
+        const bool project_next = fill || (config_.lookahead && layer + 1 < layers_);
         const Encode first = [&](CommandBatch &batch, ComputeError &err) {
             return (layer == 0 || encode_routed(layer - 1, batch, err)) && encode_entry(layer, batch, err) &&
-                   encode_attention(layer, true, !split, batch, err) && (split || encode_exit(layer, batch, err));
+                   encode_attention(layer, true, !split, batch, err, parallel) && (split || encode_exit(layer, project_next, batch, err));
         };
         if (!submit(layer, split ? 1 : 0, layer > 0, first, report, error)) return false;
         auto start = Clock::now();
         if (!release_routes(why)) return fail(layer, "release", why, error);
         report.lookup_us += us_since(start);
+        if (parallel) {
+            // The preceding batch has completed. Save the compact count for
+            // diagnostics before the next QSA layer reuses this workspace.
+            memcpy(&qsa_entries_[layer], work + layout_.qsa_workspace, sizeof(uint32_t));
+            if (!qsa_entries_[layer] && qsa_selects(s, position_))
+                return fail(layer, "select", "indexer score is not finite", error);
+            if (!qsa_entries_[layer] || qsa_entries_[layer] > position_ / kQsaKeyBlock + 1)
+                return fail(layer, "select", "invalid device block count", error);
+        }
         if (split) {
             start = Clock::now();
             if (!qsa_write_blocks(s, qsa_view(layer), qsa_entries_[layer], cerr)) return fail(layer, "select", cerr.format(), error);
             report.select_us += us_since(start);
             const Encode second = [&](CommandBatch &batch, ComputeError &err) {
-                return encode_attention(layer, false, true, batch, err) && encode_exit(layer, batch, err);
+                return encode_attention(layer, false, true, batch, err) && encode_exit(layer, project_next, batch, err);
             };
             if (!submit(layer, 2, false, second, report, error)) return false;
         }
@@ -648,8 +695,19 @@ bool Qwen4Decoder::step(int64_t token, int32_t &next, DecodeTokenReport &report,
             if (slot.cached) ++report.late_hits;
         }
         if (stalled) ++report.stalled_layers;
-        const uint32_t round = stream_.cache().config().prefetch_round;
-        if (guess_ && round && layer + 1 < layers_) {
+        // Demand may have taken the last free slots. Never evict for a guess.
+        // A prediction is only a hint. The next layer selects its own ranks.
+        if (fill && slots_cache.free_slots() >= round) {
+            const auto *ahead = reinterpret_cast<const uint16_t *>(work + a.ahead);
+            RouteSelection predicted;
+            ComputeError ignored;
+            if (select_routes(ahead, moe.routed, predicted, nullptr, ignored)) {
+                for (uint32_t i = 0; i < round; ++i) keys[i] = {0, layer + 1, predicted.expert_ids[i]};
+                if (!slots_cache.prefetch(keys, round, why, cache::ExpertCache::Admission::kFreeOnly))
+                    return fail(layer, "prefetch", why, error);
+                report.guesses += round;
+            }
+        } else if (guess_ && round && layer + 1 < layers_) {
             std::vector<uint32_t> experts(round);
             const uint32_t count = std::min(round, guess_(position_, layer + 1, experts.data(), round));
             std::vector<cache::ExpertKey> hints;
@@ -670,13 +728,44 @@ bool Qwen4Decoder::step(int64_t token, int32_t &next, DecodeTokenReport &report,
         report.encode_us += us_since(start);
     }
 
+    if (prefix && !prefix->checked_) {
+        const auto start = Clock::now();
+        constexpr char measured[] = "eef3a22e7a4c9853c7e58dd68903f1ba3729a41a4c49de5c99744e0eb0503d90";
+        const auto &caps = disp_.device_caps();
+        const auto &settings = disp_.compiler_settings();
+        prefix->bounded_ = s.hidden == 2048 && s.vocab == 248320 && caps.name == "Apple M5 Pro" &&
+                           caps.has_unified_memory && caps.thread_execution_width == 32 &&
+                           settings.language_version == "MTLLanguageVersion3_2" && settings.math_mode == "MTLMathModeSafe" &&
+                           settings.math_floating_point_functions == "MTLMathFloatingPointFunctionsPrecise" &&
+                           !settings.fast_math_enabled && settings.kernel_sha256 == measured &&
+                           bounded_bf16(head_, size_t{s.hidden} * s.vocab);
+        prefix->checked_ = true;
+        report.head_us = us_since(start);
+    }
+    const bool defer = prefix && prefix->bounded_;
     const Encode head = [&](CommandBatch &batch, ComputeError &err) {
-        return encode_routed(layers_ - 1, batch, err) && encode_head(batch, err);
+        return encode_routed(layers_ - 1, batch, err) && encode_head(batch, err, !defer);
     };
     if (!submit(layers_, 0, true, head, report, error)) return false;
     auto start = Clock::now();
     if (!release_routes(why)) return fail(layers_, "release", why, error);
     report.lookup_us += us_since(start);
+
+    if (defer) {
+        const DeviceSpan x = at(layout_.final_site.x);
+        start = Clock::now();
+        const bool safe = bounded_bf16(x, s.hidden);
+        report.head_us += us_since(start);
+        if (safe) {
+            ++position_;
+            report.wall_us = us_since(token_start);
+            return true;
+        }
+        const Encode projection = [&](CommandBatch &batch, ComputeError &err) {
+            return encode_projection(disp_, batch, s.vocab, s.hidden, head_, x, {&logits_, 0}, err);
+        };
+        if (!submit(layers_, 0, false, projection, report, error)) return false;
+    }
 
     // The first largest logit, as the engine's greedy step takes it.
     start = Clock::now();
@@ -693,7 +782,7 @@ bool Qwen4Decoder::step(int64_t token, int32_t &next, DecodeTokenReport &report,
             best = value;
         }
     }
-    report.head_us = us_since(start);
+    report.head_us += us_since(start);
     ++position_;
     report.wall_us = us_since(token_start);
     return true;

@@ -25,13 +25,18 @@ namespace stbl::models::qwen4_moe::metal {
 // covers). The engine runs it at 256 and 512.
 constexpr uint32_t kMaxRouterExperts = 1024;
 
+// Apple builds split the 256 independent rows into four synchronous jobs.
+// Serial execution is available for callers already parallelizing across inputs.
+enum class HostRouterExecution { kParallel, kSerial };
+
 // Optional host projection for one Qwen4 position. Both arrays must already be
 // CPU-readable and free of concurrent writes. Pass the result to select_routes.
 // This uses the ordered host arithmetic, including gradual underflow.
 bool qwen4_router_logits_host(const uint16_t *weights, size_t weight_words,
                               const uint16_t *input, size_t input_words,
                               uint16_t (&logits)[kQwen4RoutedShape.num_experts],
-                              stbl::metal::compute::ComputeError &err);
+                              stbl::metal::compute::ComputeError &err,
+                              HostRouterExecution execution = HostRouterExecution::kParallel);
 
 struct RouteSelection {
     uint32_t top_k = 0;

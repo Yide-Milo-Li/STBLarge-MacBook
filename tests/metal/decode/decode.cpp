@@ -51,6 +51,7 @@
 //                    its header. The look-ahead projections are part of the run's times.
 //   --eos ID[,ID]    tokens that end a reply: the run goes on past them, and reports the first
 //                    position that predicted one (a trace's source says so too)
+//   --prefetch-fill  use the next layer's projected top_k while a round fits in free slots
 //   --oracle FILE    a --routes file of an earlier run of the same IDs: layer L + 1's routes are
 //                    hinted to the cache while layer L loads
 //   --stale-binding POS:LAYER:COUNT
@@ -142,6 +143,7 @@ struct Args {
     uint32_t capacity = 2048, readers = 8;
     uint64_t context = 4096;
     bool mock = false, any_shape = false, write_fixture = false, host = true, preload = false;
+    bool prefetch_fill = false;
     uint64_t stale_pos = 0;
     uint32_t stale_layer = 0, stale_count = 0;
     std::string fault, fault_routes;
@@ -872,7 +874,7 @@ int run(const Args &args) {
     stream_config.shape = routed;
     stream_config.capacity = args.capacity;
     stream_config.readers = args.readers;
-    stream_config.prefetch_round = args.oracle.empty() ? 0 : s.top_k;
+    stream_config.prefetch_round = args.prefetch_fill || !args.oracle.empty() ? s.top_k : 0;
     stream_config.sample_store = false;  // the staging above has just verified the sample
     stbl::metal::cache::FaultSource slot_faults, row_faults;
     if (args.slot_fault()) stream_config.fault_source = &slot_faults;
@@ -885,6 +887,7 @@ int run(const Args &args) {
     config.down_variant = probe.down_variant;
     config.slot_wait_ms = args.slot_wait, config.row_wait_ms = args.row_wait;
     config.lookahead = !args.trace.empty();
+    config.prefetch_on_fill = args.prefetch_fill;
     if (args.row_fault()) config.row_fault_source = &row_faults;
     if (correct) config.moe_trace = kMoeTraceF32 | kMoeTraceTerms | kMoeTraceGated;
     std::unique_ptr<Qwen4Decoder> decoder;
@@ -953,7 +956,8 @@ int run(const Args &args) {
         check(args.fault_pos < tokens && args.fault_layer <= layers && !args.stale_count, "--fault names a position or a layer the run does not have");
         // At layer zero a demand read can fail with next-layer hints still held.
         // Later reads might have finished speculatively before demand joined.
-        check(!args.slot_fault() || args.oracle.empty() || args.fault_layer == 0, "with prefetch inject a demand fault at layer zero");
+        check(!args.slot_fault() || (args.oracle.empty() && !args.prefetch_fill) || args.fault_layer == 0,
+              "with prefetch inject a demand fault at layer zero");
     }
     if (args.slot_fault()) {
         check(args.fault_layer < layers, "--fault names a layer the run does not have");
@@ -1071,7 +1075,8 @@ int run(const Args &args) {
         // A read that outlived its deadline lands now.
         stbl::metal::cache::ExpertCache &c = stream->cache();
         c.drain();
-        if (!args.oracle.empty() && args.slot_fault()) check(c.stats().prefetch_reads > 0, "no outstanding hints exercised");
+        if ((!args.oracle.empty() || args.prefetch_fill) && args.slot_fault())
+            check(c.stats().prefetch_reads > 0, "no outstanding hints exercised");
         uint32_t busy = 0;
         for (uint32_t slot = 0; slot < args.capacity; ++slot) {
             const stbl::metal::cache::SlotInfo info = c.slot(slot);
@@ -1158,7 +1163,8 @@ int run(const Args &args) {
         h.workload = args.workload, h.sample = args.sample, h.engine_revision = args.revision;
         h.source = "tests/metal/decode/decode.cpp, IDs " + args.ids.substr(args.ids.find_last_of('/') + 1);
         h.engine_switches = "pair=" + pair + " capacity=" + std::to_string(args.capacity) + " readers=" + std::to_string(args.readers) +
-                            " context=" + std::to_string(args.context) + " prefetch=" + (args.oracle.empty() ? "none" : "oracle");
+                            " context=" + std::to_string(args.context) + " prefetch=" +
+                            (args.prefetch_fill ? "fill" : args.oracle.empty() ? "none" : "oracle");
         h.bias.assign(layers * s.experts, 0.0f);
         trace.prefill_records = std::min(forced, tokens), trace.decode_records = tokens - trace.prefill_records;
     }
@@ -1329,6 +1335,11 @@ int run(const Args &args) {
               << " stalled_layers " << stalled << " read_bytes " << cache_after.read_bytes - cache_before.read_bytes << " evictions "
               << cache_after.evictions - cache_before.evictions << " peak_pinned " << cache_after.peak_pinned_slots << " quarantined "
               << cache_after.quarantined_slots << "\n";
+    if (args.prefetch_fill) {
+        std::cout << "decode fill issued " << cache_after.prefetch_reads - cache_before.prefetch_reads
+                  << " late " << cache_after.late_prefetch_hits - cache_before.late_prefetch_hits
+                  << " wasted " << cache_after.wasted_prefetches - cache_before.wasted_prefetches << "\n";
+    }
     std::cout << "decode rows " << rows.rows << " failed " << rows.failed << " read_bytes " << rows.read_bytes << "\n";
     std::cout << "decode batches_per_token " << static_cast<double>(batches) / static_cast<double>(tokens) << " dispatches_per_token "
               << static_cast<double>(dispatches) / static_cast<double>(tokens) << " rebuilt " << rebuilt << "\n";
@@ -1401,6 +1412,7 @@ int main(int argc, char **argv) try {
         else if (arg == "--digest") args.digest = value();
         else if (arg == "--routes") args.routes = value();
         else if (arg == "--oracle") args.oracle = value();
+        else if (arg == "--prefetch-fill") args.prefetch_fill = true;
         else if (arg == "--trace") args.trace = value();
         else if (arg == "--workload") args.workload = value();
         else if (arg == "--sample") args.sample = value();
@@ -1456,6 +1468,7 @@ int main(int argc, char **argv) try {
         else throw std::runtime_error("unknown argument " + arg);
     }
     check(!args.ckpt.empty(), "--ckpt is required");
+    check(!args.prefetch_fill || args.oracle.empty(), "--prefetch-fill and --oracle cannot be combined");
     check(args.check_every > 0, "--check-every takes a positive count");
     check(args.passes >= 1 && (args.passes == 1 || (args.fault.empty() && !args.stale_count)), "--passes takes a count, and one pass with a fault");
     if (args.write_fixture) {

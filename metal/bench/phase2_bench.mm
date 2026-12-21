@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "metal/compute/benchmark_lock.h"
 #include "core/f11_format.h"
 #include "metal/compute/dispatcher.h"
 #include "metal/compute/reference.h"
@@ -97,6 +98,8 @@ std::string series_json(const Series &s) {
 }  // namespace
 
 int main(int argc, char **argv) {
+    stbl::metal::BenchmarkLock benchmark_lock;
+    if (!benchmark_lock.acquire()) return 75;
     std::string ckpt, f11, f11res, kernels_path = "kernels.metal", json_path, runs_dir;
     uint64_t seed = 1;
     uint32_t run = 1, slots_n = 128, samples = 40;

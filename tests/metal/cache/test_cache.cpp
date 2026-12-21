@@ -502,6 +502,68 @@ void test_load_and_hit() {
     CHECK(r.find(1, 4) == kNoSlot && r.find(2, 0) == kNoSlot);
 }
 
+void test_reader_wakeup() {
+    for (uint32_t readers : {1u, 8u}) {
+        Rig r(1, 8);
+        r.must_make(config(6, 2, 1, 2, readers));
+        r.touch(0, {0, 1});
+        ExpertKey warm[] = {{0, 0, 0}, {0, 0, 1}};
+        ExpertKey mixed[] = {{0, 0, 1}, {0, 0, 2}};
+        std::string error;
+        RouteLease lease;
+        for (int i = 0; i < 16; ++i) {
+            CHECK(r.cache->prefetch(warm, 2, error));
+            CHECK(r.cache->acquire(warm, 2, lease, error));
+            CHECK(r.cache->wait(lease, 0, error) == WaitResult::kReady);
+            r.cache->release(lease);
+        }
+        CHECK(r.cache->stats().loads == 2 && r.cache->stats().prefetch_reads == 0);
+        CHECK(r.cache->acquire(mixed, 2, lease, error));
+        CHECK(r.cache->wait(lease, 5000, error) == WaitResult::kReady);
+        CHECK(lease.slots().size() == 2 && r.holds(lease.slots()[0]) && r.holds(lease.slots()[1]));
+        r.cache->release(lease);
+
+        // A later catalog failure must still wake the reader of the first guess.
+        ExpertKey hints[] = {{0, 0, 3}, {0, 0, 4}};
+        r.store.missing.insert(r.store.key(hints[1]));
+        CHECK_REFUSED(r.cache->prefetch(hints, 2, error), error, "layer 0 expert 4");
+        r.cache->drain();
+        CHECK(r.cache->stats().loads == 4 && r.cache->stats().prefetch_reads == 1);
+        CHECK(r.cache->acquire(hints, 1, lease, error));
+        CHECK(r.cache->wait(lease, 0, error) == WaitResult::kReady);
+        CHECK(lease.slots().size() == 1 && lease.slots()[0].prefetched && r.holds(lease.slots()[0]));
+        r.cache->release(lease);
+    }
+}
+
+void test_free_only_prefetch() {
+    using Admission = ExpertCache::Admission;
+    Rig r(1, 10);
+    r.must_make(config(6, 2, 1, 2, 2));
+    r.touch(0, {0, 1});
+    r.touch(0, {2, 3});
+    ExpertKey hints[] = {{0, 0, 4}, {0, 0, 5}};
+    std::string error;
+    CHECK(r.cache->prefetch(hints, 2, error, Admission::kFreeOnly));
+    r.cache->drain();
+    CHECK(r.cache->free_slots() == 0 && r.cache->stats().prefetch_reads == 2);
+    r.touch(0, {4, 5});
+    ExpertKey skipped[] = {{0, 0, 0}, {0, 0, 6}};
+    CHECK(r.cache->prefetch(skipped, 2, error, Admission::kFreeOnly));
+    r.cache->drain();
+    CHECK(r.cache->stats().evictions == 0 && r.cache->stats().prefetch_reads == 2);
+    CHECK(r.find(0, 0) != kNoSlot && r.find(0, 6) == kNoSlot);
+    ExpertKey invalid[] = {{0, 0, 10}};
+    CHECK(!r.cache->prefetch(invalid, 1, error, Admission::kFreeOnly));
+    // The skipped call cannot hold the LRU key or leave a pending guess.
+    ExpertKey normal[] = {{0, 0, 6}, {0, 0, 7}};
+    CHECK(r.cache->prefetch(normal, 2, error));
+    r.cache->drain();
+    CHECK(r.find(0, 0) == kNoSlot && r.find(0, 1) == kNoSlot);
+    CHECK(r.cache->stats().evictions == 2 && r.cache->stats().prefetch_reads == 4);
+    r.touch(0, {6, 7});
+}
+
 void test_forward_leases() {
     Rig r(3, 256);
     std::string error;
@@ -864,6 +926,7 @@ void test_demand_before_prefetch() {
     for (uint32_t e : {1u, 2u, 3u}) CHECK(r.cache->slot(r.find(1, e)).state == SlotState::kReady && r.cache->slot(r.find(1, e)).holds == 1);
     CHECK(r.lease(1, {2}, l, error) && l.slots()[0].cached && l.slots()[0].prefetched && l.slots()[0].ready);
     st = r.cache->stats();
+    CHECK(st.late_prefetch_hits == 0 && st.missed_guesses == 0);
     CHECK(st.prefetch_hits == 1 && st.wasted_prefetches == 2 && st.hits == 0 && st.demand_misses == 1 && st.cancelled_reads == 0);
     for (uint32_t e : {1u, 2u, 3u}) CHECK(r.cache->slot(r.find(1, e)).holds == 0);
     r.cache->release(l);
@@ -890,6 +953,7 @@ void test_prefetch_cancel() {
     const uint32_t s1 = r.find(1, 1);
     CHECK(s1 != kNoSlot && r.cache->slot(s1).state == SlotState::kReading && r.cache->slot(s1).holds == 0);
     CacheStats st = r.cache->stats();
+    CHECK(st.late_prefetch_hits == 1 && st.missed_guesses == 1);
     CHECK(st.wasted_prefetches == 2 && st.cancelled_reads == 1 && st.prefetch_hits == 1 && st.demand_misses == 1);
     r.store.open_gate(p1);
     CHECK(r.cache->wait(l, -1, error) == WaitResult::kReady && r.holds(l.slots()[0]) && r.holds(l.slots()[1]));
@@ -1333,6 +1397,28 @@ void test_fault_source() {
     faults.arm(f);
     CHECK_REFUSED(load(), error, "layer 1 expert 3", "crc failed", "file L01.bin", block1.c_str(), "block 1 has CRC32C");
     CHECK(cache->find(target) == kNoSlot && binder.of(store.key(target)).size() == 4 && load());
+    // With two bad blocks the first one must still win. Even a good first
+    // block cannot reach the binder before the second checksum passes.
+    for (bool parallel : {false, true}) {
+        CacheConfig checks = c;
+        checks.parallel_crc = parallel;
+        for (unsigned mask : {1u, 2u, 3u}) {
+            cache.reset();
+            CHECK(ExpertCache::create(checks, buffer.data(), buffer.size(), store, faults, binder, make_lru_policy(), cache, error));
+            if (!cache) return;
+            const size_t before = binder.count();
+            const bool first = (mask & 1u) != 0;
+            f.arg = first ? kBlock0 - 1 : kBlock0;
+            faults.arm(f);
+            if (mask == 3) store.flip.insert(store.key(target));  // Also corrupt byte 70 of block 1.
+            CHECK_REFUSED(load(), error, "crc failed", first ? at.c_str() : block1.c_str(),
+                          first ? "block 0 has CRC32C" : "block 1 has CRC32C");
+            CHECK(faults.fired() == 1 && binder.count() == before && cache->find(target) == kNoSlot);
+            CHECK(cache->free_slots() == c.capacity && cache->stats().failed_loads == 1 && cache->stats().loads == 0);
+            store.flip.clear();
+            CHECK(load() && binder.count() == before + 2 && binder.all_bytes_ok());
+        }
+    }
     cache.reset();
     CHECK(ExpertCache::create(c, buffer.data(), buffer.size(), store, faults, binder, make_lru_policy(), cache, error));
     if (!cache) return;
@@ -1363,6 +1449,8 @@ int main(int argc, char **argv) {
     test_lru_policy();
     test_setup_refusals();
     test_load_and_hit();
+    test_reader_wakeup();
+    test_free_only_prefetch();
     test_manifest();
     test_forward_leases();
     test_acquire_refusals();

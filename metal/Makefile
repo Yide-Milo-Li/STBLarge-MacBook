@@ -4,7 +4,7 @@ LDFLAGS := -framework Metal -framework Foundation -pthread
 
 TARGET := build/phase0_bench
 SRCS := bench/phase0_bench.mm
-HDRS := ../stbl/core/f11_format.h bench/phase0_budget.h bench/phase0_run_files.h bench/phase0_gemv_probe.h
+HDRS := ../stbl/metal/compute/benchmark_lock.h ../stbl/core/f11_format.h bench/phase0_budget.h bench/phase0_run_files.h bench/phase0_gemv_probe.h
 
 # The files and the budget of a run are plain C++, so their test builds without Metal.
 HOST_TEST := build/test_phase0_host

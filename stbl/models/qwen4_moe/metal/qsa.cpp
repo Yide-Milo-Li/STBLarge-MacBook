@@ -6,6 +6,7 @@
 #include <numeric>
 
 #include "metal/compute/reference.h"
+#include "metal/compute/validate.h"
 #include "models/qwen4_moe/metal/gated_residual.h"
 
 namespace stbl::models::qwen4_moe::metal {
@@ -331,6 +332,97 @@ bool encode_qsa_attention(const Dispatcher &d, CommandBatch &batch, const ModelS
         return false;
     }
     return encode_projection(d, batch, s.hidden, qrow, view.weights.o, o, view.out, err);
+}
+
+bool supports_parallel_qsa(const Dispatcher &d, const ModelShape &s) {
+    constexpr char measured[] = "dca41ebc202d9a38b0e18d7a2ff34f2e382feaa871aa53cd7554a1b525b0725f";
+    const auto &caps = d.device_caps();
+    const auto &settings = d.compiler_settings();
+    return s.hidden == 2048 && s.heads == 16 && s.kv_heads == 2 && s.head_dim == 256 && s.rotary_dim == 64 &&
+           s.index_budget == 2048 && s.index_ratio == 4 && s.index_heads == 4 && s.index_dim == 128 &&
+           caps.name == "Apple M5 Pro" && caps.has_unified_memory && caps.thread_execution_width == 32 &&
+           caps.max_total_threads_per_threadgroup >= 256 &&
+           settings.language_version == "MTLLanguageVersion3_2" && settings.math_mode == "MTLMathModeSafe" &&
+           settings.math_floating_point_functions == "MTLMathFloatingPointFunctionsPrecise" &&
+           !settings.fast_math_enabled && d.library_sha256(kQwen4Library) == measured;
+}
+
+uint64_t parallel_qsa_bytes(uint32_t max_entries) {
+    // Aligned count, one maximum and one row of partials per head and block.
+    return 16 + uint64_t{16} * std::min(max_entries, kParallelQsaBlocks) * (1 + 8 + 256) * 4;
+}
+
+bool encode_parallel_qsa(const Dispatcher &d, CommandBatch &batch, const ModelShape &s, const QsaView &view,
+                         const DeviceSpan &workspace, ComputeError &err) {
+    Spans sp;
+    if (!layouts(s, view, sp, err)) return false;
+    if (!parallel_qsa_position(view.position) || !supports_parallel_qsa(d, s)) {
+        return refuse(err, "parallel_qsa", "unsupported position, shape, device or shader");
+    }
+    const QsaLayout &lay = sp.lay;
+    const uint32_t cap = static_cast<uint32_t>(view.position / kQsaKeyBlock + 1);
+    if (view.state.offset_bytes > view.state.buffer->bytes() ||
+        sp.keep.total_bytes > view.state.buffer->bytes() - view.state.offset_bytes) {
+        return refuse(err, "state", "shorter than the QSA state layout");
+    }
+    const uint64_t bytes = parallel_qsa_bytes(cap);
+    if (!workspace.buffer || workspace.offset_bytes % 16 || workspace.offset_bytes > workspace.buffer->bytes() ||
+        bytes > workspace.buffer->bytes() - workspace.offset_bytes) {
+        return refuse(err, "workspace", "parallel QSA needs aligned block storage");
+    }
+    const BufferSlice region = workspace.buffer->slice(workspace.offset_bytes, bytes);
+    const auto overlaps = [&](const DeviceSpan &v, uint64_t n) {
+        return slices_overlap(region, kernel_arg(v, n, false).slice);
+    };
+    if (overlaps(view.scratch, lay.total_bytes) || overlaps(view.state, sp.keep.total_bytes) ||
+        overlaps(view.out, uint64_t{s.hidden} * 2) || overlaps(view.weights.o, uint64_t{s.hidden} * s.heads * s.head_dim * 2)) {
+        return refuse(err, "workspace", "parallel QSA workspace overlaps another argument");
+    }
+    const uint32_t hd = s.head_dim, qrow = s.heads * hd, pairs = s.heads * cap;
+    const uint64_t cached = (view.position + 1) * s.kv_heads * hd * 2;
+    const DeviceSpan blocks = at(view.scratch, lay.blocks);
+    const DeviceSpan trace = at(view.scratch, lay.trace);
+    const DeviceSpan maxima = at(workspace, 16);
+    const DeviceSpan terms = at(maxima, uint64_t{pairs} * 4);
+    const DeviceSpan o = at(view.scratch, lay.o);
+    const uint64_t masks = uint64_t{cap} * kQsaBlockWords * 4, traces = uint64_t{pairs} * kQsaTraceValues * 4;
+    const uint64_t products = uint64_t{pairs} * (hd + 8) * 4;
+
+    if (!qsa_selects(s, view.position)) {
+        uint32_t entries;
+        if (!qsa_write_blocks(s, view, entries, err)) return false;
+        memcpy(static_cast<uint8_t *>(workspace.buffer->contents()) + workspace.offset_bytes, &entries, sizeof entries);
+    } else {
+        const KernelBuffer args[] = {
+            kernel_arg(at(view.scratch, lay.scores), (view.position + 1) / 4 * 4, false),
+            kernel_arg(blocks, masks, true), kernel_arg(workspace, 4, true),
+        };
+        const uint32_t shape[] = {static_cast<uint32_t>(view.position + 1), s.index_budget / s.index_ratio};
+        if (!d.encode_kernel(batch, kQwen4Library, "qw_select_blocks", args, 3, shape, sizeof shape, {1, 256}, err)) return false;
+    }
+
+    const AttentionParams params{hd, s.kv_heads, s.heads / s.kv_heads, cap, cap - 1, 1.0f / std::sqrt(static_cast<float>(hd))};
+    const KernelBuffer logits[] = {
+        kernel_arg(at(view.scratch, lay.q), uint64_t{qrow} * 2, false), kernel_arg(at(view.state, sp.keep.keys), cached, false),
+        kernel_arg(blocks, masks, false), kernel_arg(trace, traces, true), kernel_arg(maxima, uint64_t{pairs} * 4, true),
+        kernel_arg(workspace, 4, false),
+    };
+    const KernelBuffer values[] = {
+        kernel_arg(at(view.state, sp.keep.values), cached, false), kernel_arg(blocks, masks, false),
+        kernel_arg(maxima, uint64_t{pairs} * 4, false), kernel_arg(trace, traces, true), kernel_arg(terms, products, true),
+        kernel_arg(workspace, 4, false),
+    };
+    const KernelBuffer reduce[] = {
+        kernel_arg(at(view.scratch, lay.qraw), uint64_t{qrow} * 4, false), kernel_arg(blocks, masks, false),
+        kernel_arg(trace, traces, false), kernel_arg(terms, products, false), kernel_arg(o, uint64_t{qrow} * 2, true),
+        kernel_arg(at(view.scratch, lay.sig), uint64_t{qrow} * 4, true),
+        kernel_arg(at(view.scratch, lay.closed), (uint64_t{qrow} + s.heads) * 4, true),
+        kernel_arg(workspace, 4, false),
+    };
+    return d.encode_kernel(batch, kQwen4Library, "qw_block_logits", logits, 6, &params, sizeof params, {pairs, kQsaKeyBlock}, err) &&
+           d.encode_kernel(batch, kQwen4Library, "qw_block_products", values, 6, &params, sizeof params, {pairs, hd}, err) &&
+           d.encode_kernel(batch, kQwen4Library, "qw_block_reduce", reduce, 8, &params, sizeof params, {s.heads, hd}, err) &&
+           encode_projection(d, batch, s.hidden, qrow, view.weights.o, o, view.out, err);
 }
 
 }  // namespace stbl::models::qwen4_moe::metal

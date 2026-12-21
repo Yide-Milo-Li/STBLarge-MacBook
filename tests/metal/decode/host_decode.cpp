@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "metal/cache/draft_trace.h"
+#include "metal/compute/benchmark_lock.h"
 #include "models/qwen4_moe/metal/model_shape.h"
 #include "models/qwen4_moe/metal/reference/host_decode.h"
 #include "safetensors.h"
@@ -74,6 +75,8 @@ std::vector<std::string> split(const std::string &list) {
 }  // namespace
 
 int main(int argc, char **argv) {
+    stbl::metal::BenchmarkLock benchmark_lock;
+    if (!benchmark_lock.acquire(stbl::metal::BenchmarkLock::Use::Checkpoint)) return 75;
     std::string ckpt, ids_path, out_path, force_path, routes;
     MtpConfig mtp;
     int rounds = 0;

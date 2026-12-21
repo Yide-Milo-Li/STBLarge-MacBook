@@ -9,6 +9,7 @@
 #include "core/f11_format.h"
 #include "metal/cache/eviction.h"
 #include "metal/compute/validate.h"
+#include "models/qwen4_moe/metal/expert_single.h"
 #include "models/qwen4_moe/metal/forward_routes.h"
 
 namespace stbl::models::qwen4_moe::metal {
@@ -265,6 +266,10 @@ bool ExpertStream::open(const Dispatcher &dispatcher,
     cc.readers = config.readers;
     // Never off here: a bind by records relies on the bytes being the store's.
     cc.verify_crc = true;
+    // Limit concurrent checks to the two measured M5 Pro cache configurations.
+    const auto &caps = dispatcher.device_caps();
+    cc.parallel_crc = config.uncached_reads && cc.readers == 8 && cc.slot_bytes == kQwen4SlotBytes &&
+                      (cc.capacity == 2048 || cc.capacity == 5120) && caps.has_unified_memory && caps.name == "Apple M5 Pro";
     cache::ByteSource *source = &s->files_;
     if (config.fault_source) {
         config.fault_source->attach(s->files_);

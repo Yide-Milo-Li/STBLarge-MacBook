@@ -9,7 +9,8 @@
 // qsa_write_blocks then lists the positions to attend to, and encode_qsa_attention runs the
 // attention over them. Up to index_budget / index_ratio complete groups every position is
 // attended to and both parts fit one batch. Past that (qsa_selects) the list depends on the
-// scores the front part computes, so its batch has to complete first.
+// scores the front part computes. The host selector waits for this batch to complete.
+// On the measured device encode_parallel_qsa can consume the scores in the same batch.
 //
 // Vectors are BF16 words in device buffers unless a comment says FP32. After an encoder
 // returns false the batch must not be committed.
@@ -121,5 +122,23 @@ bool qsa_write_blocks(const ModelShape &shape, const QsaView &view, uint32_t &en
 bool encode_qsa_attention(const stbl::metal::compute::Dispatcher &dispatcher, stbl::metal::compute::CommandBatch &batch,
                           const ModelShape &shape, const QsaView &view, uint32_t entries,
                           stbl::metal::compute::ComputeError &err);
+
+// One layer at a time can use this space, sized by the context and capped
+// at 256 blocks. The host path remains available at every position.
+constexpr uint32_t kParallelQsaBlocks = 256;
+constexpr uint32_t kFirstParallelQsaPosition = 256;
+constexpr bool parallel_qsa_position(uint64_t position) {
+    return position >= kFirstParallelQsaPosition && position < uint64_t{kParallelQsaBlocks} * kQsaKeyBlock;
+}
+bool supports_parallel_qsa(const stbl::metal::compute::Dispatcher &d, const ModelShape &shape);
+uint64_t parallel_qsa_bytes(uint32_t max_entries);
+
+// After encode_qsa_front, encode selection if needed, attention by block
+// and the output projection. No earlier submission may use the workspace.
+// Its first uint32_t holds the compact entry count after completion.
+// A zero count signals a non-finite indexer score. Discard the batch's output.
+bool encode_parallel_qsa(const stbl::metal::compute::Dispatcher &d, stbl::metal::compute::CommandBatch &batch,
+                         const ModelShape &shape, const QsaView &view, const stbl::metal::compute::DeviceSpan &workspace,
+                         stbl::metal::compute::ComputeError &err);
 
 }  // namespace stbl::models::qwen4_moe::metal

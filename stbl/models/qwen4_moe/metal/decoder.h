@@ -15,8 +15,8 @@
 //
 // Between batch L and batch L + 1 the host releases the slots of layer L - 1, selects layer L's
 // routes from its logits (route_select.h), acquires their slots and waits until they are ready.
-// A QSA layer at a position that selects key groups (qsa_selects) takes two submissions: the
-// selection reads scores its first half computes.
+// When a QSA layer selects key groups, the host selector needs a second submission.
+// The parallel encoder can consume the scores in the same submission.
 //
 // The token's embedding row and its n-gram rows are read from the checkpoint's files while the
 // first layers run (metal/engine/row_reader.h).
@@ -71,6 +71,9 @@ struct Qwen4DecoderConfig {
     // A test's injection (metal/cache/fault_source.h): when set, the rows are read through it.
     // It must outlive the decoder.
     stbl::metal::cache::FaultSource *row_fault_source = nullptr;
+    // Speculate on the next layer only while a whole round fits in free slots.
+    // An explicit RouteGuess takes precedence. Independent of full route capture.
+    bool prefetch_on_fill = false;
 };
 
 // Where one site of the gated residual keeps its vectors, as byte offsets into the work buffer.
@@ -102,6 +105,7 @@ struct DecodeLayout {
     std::vector<LayerArea> layers;
     uint64_t final_h = 0;  // [streams][hidden]: the streams after the last layer
     SiteArea final_site;   // the mixer; its x is what lm_head reads
+    uint64_t qsa_workspace = 0;  // optional block partials shared across layers, zero for the host selector
     uint64_t work_bytes = 0;
 
     std::vector<uint64_t> state;  // per layer, into the state buffer: gdn_state_layout or qsa_state_layout bytes
@@ -142,7 +146,7 @@ struct DecodeTokenReport {
     double select_us = 0.0;     // select_routes and the QSA block lists
     double lookup_us = 0.0;     // release, acquire and the prefetch hint
     double encode_us = 0.0;     // the loader's check of the leased slots and the encoding
-    double head_us = 0.0;       // the scan of the logits
+    double head_us = 0.0;       // host logit scan or finite-range checks
 
     uint32_t hits = 0;
     uint32_t prefetch_hits = 0;
@@ -195,7 +199,21 @@ public:
     // anything is touched, and the sequence can go on.
     bool step(int64_t token, int32_t &next, DecodeTokenReport &report, std::string &error);
 
-    // The logits of the last step: shape().vocab BF16 words, valid until the next step.
+    // One stbl_prefill call owns a prefix. It never consumes intermediate
+    // predictions. Keep the weight bound local to that call and that decoder.
+    class PromptPrefix {
+    public:
+        explicit PromptPrefix(Qwen4Decoder &decoder) : decoder_(decoder) {}
+        bool step(int64_t token, DecodeTokenReport &report, std::string &error);
+
+    private:
+        friend class Qwen4Decoder;
+        Qwen4Decoder &decoder_;
+        bool checked_ = false;
+        bool bounded_ = false;
+    };
+
+    // The logits of the last regular step, invalidated by any step including a prefix row.
     const uint16_t *logits() const { return static_cast<const uint16_t *>(logits_.contents()); }
 
     void set_commit_hook(CommitHook hook) { hook_ = std::move(hook); }
@@ -269,9 +287,12 @@ private:
     bool encode_routed(uint32_t layer, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err);
     bool encode_entry(uint32_t layer, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err) const;
     bool encode_attention(uint32_t layer, bool front, bool back, stbl::metal::compute::CommandBatch &batch,
-                          stbl::metal::compute::ComputeError &err);
-    bool encode_exit(uint32_t layer, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err) const;
-    bool encode_head(stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err) const;
+                          stbl::metal::compute::ComputeError &err, bool parallel = false);
+    bool encode_exit(uint32_t layer, bool project_next, stbl::metal::compute::CommandBatch &batch,
+                     stbl::metal::compute::ComputeError &err) const;
+    bool encode_head(stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err,
+                     bool project = true) const;
+    bool step_impl(int64_t token, int32_t &next, DecodeTokenReport &report, std::string &error, PromptPrefix *prefix);
     QsaView qsa_view(uint32_t layer) const;
 
     // Begins, encodes, commits and waits for one batch. `reads_slots` batches hold the routed

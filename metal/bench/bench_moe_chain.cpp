@@ -12,6 +12,7 @@
 #include <thread>
 #include <vector>
 
+#include "metal/compute/benchmark_lock.h"
 #include "host_env.h"
 #include "metal/compute/reference.h"
 #include "models/qwen4_moe/metal/moe_chain_weights.h"
@@ -91,6 +92,8 @@ int fail(const std::string &message) {
 }  // namespace
 
 int main(int argc, char **argv) {
+    stbl::metal::BenchmarkLock benchmark_lock;
+    if (!benchmark_lock.acquire()) return 75;
     std::string ckpt, f11, res, kernels = "throughput.metal", json, first = "0", samples = "256", order = "forward";
     const auto args = StrictArgParser::parse(argc, argv, {
         {"--ckpt", &ckpt}, {"--f11", &f11}, {"--f11res", &res}, {"--kernels", &kernels},

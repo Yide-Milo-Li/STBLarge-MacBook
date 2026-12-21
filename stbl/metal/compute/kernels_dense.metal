@@ -1,4 +1,4 @@
-// Dense kernels for shapes kernels.metal refuses. Dispatcher::load_library compiles this file
+// Additional dense kernels for decode. Dispatcher::load_library compiles this file
 // as an auxiliary library with its own hash, so kernels.metal and its qualification stay as
 // they are. encode_kernel binds every buffer at its slice's offset: the pointers below start
 // at the data.
@@ -81,4 +81,45 @@ kernel void gemv_bf16_rows_f32(device const ushort *w [[buffer(0)]],
     const float y = gemv_row(w, x, r, p.k);
     y_f32[r] = y;
     y_bf16[r] = f32_to_bf16_rne(y);
+}
+
+// Each half of a 32-lane SIMD group owns a row. Lane j keeps the FMA chains
+// for column residues 2*j and 2*j+1 in registers. The four shuffles then add
+// at residue distances 16, 8, 4 and 2, followed by the final distance of 1.
+// The two halves never exchange values. No threadgroup tile or barrier is needed.
+template <uint Unroll>
+inline void gemv_pairs(device const ushort2 *w, device const ushort2 *x, device ushort *y,
+                       constant GemvRowsParams &p, uint tid) {
+    const uint row = tid / 16u, lane = tid % 16u;
+    if (row >= p.rows) return;
+    const uint pairs = p.k / 2u;
+    device const ushort2 *a = w + row * pairs + lane;
+    float2 acc = float2(0.0f);
+    #pragma unroll(Unroll)
+    for (uint i = 0u; i < pairs; i += 16u) {
+        const float2 input = as_type<float2>(uint2(x[i + lane]) << 16u);
+        const float2 weight = as_type<float2>(uint2(a[i]) << 16u);
+        acc = fma(input, weight, acc);
+    }
+    acc += simd_shuffle_xor(acc, 8);
+    acc += simd_shuffle_xor(acc, 4);
+    acc += simd_shuffle_xor(acc, 2);
+    acc += simd_shuffle_xor(acc, 1);
+    if (lane == 0u) y[row] = f32_to_bf16_rne(acc.x + acc.y);
+}
+
+kernel void gemv_bf16_pairs(device const ushort2 *w [[buffer(0)]],
+                            device const ushort2 *x [[buffer(1)]],
+                            device ushort *y [[buffer(2)]],
+                            constant GemvRowsParams &p [[buffer(3)]],
+                            uint tid [[thread_position_in_grid]]) {
+    gemv_pairs<16>(w, x, y, p, tid);
+}
+
+kernel void gemv_bf16_pairs_short(device const ushort2 *w [[buffer(0)]],
+                                  device const ushort2 *x [[buffer(1)]],
+                                  device ushort *y [[buffer(2)]],
+                                  constant GemvRowsParams &p [[buffer(3)]],
+                                  uint tid [[thread_position_in_grid]]) {
+    gemv_pairs<4>(w, x, y, p, tid);
 }

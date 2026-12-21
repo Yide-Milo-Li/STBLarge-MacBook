@@ -33,6 +33,7 @@
 
 #include <CommonCrypto/CommonDigest.h>
 
+#include "metal/compute/benchmark_lock.h"
 #include "core/f11_format.h"
 #include "phase0_budget.h"
 #include "phase0_run_files.h"
@@ -3110,6 +3111,8 @@ bool want_suite(const std::string& only, const std::string& name) {
 #include "phase0_gemv_probe.h"
 
 int main(int argc, char** argv) {
+    stbl::metal::BenchmarkLock benchmark_lock;
+    if (!benchmark_lock.acquire()) return 75;
     std::string kernels_arg;
     std::string io_dir = "/tmp";
     std::string io_file;

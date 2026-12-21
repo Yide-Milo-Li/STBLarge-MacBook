@@ -3,6 +3,10 @@
 #include "models/qwen4_moe/metal/route_select.h"
 #include "metal/compute/reference.h"
 
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#endif
+
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -73,7 +77,8 @@ RouterSpecFields qwen4_router_spec_fields() {
 
 bool qwen4_router_logits_host(const uint16_t *weights, size_t weight_words,
                               const uint16_t *input, size_t input_words,
-                              uint16_t (&logits)[kQwen4RoutedShape.num_experts], ComputeError &err) {
+                              uint16_t (&logits)[kQwen4RoutedShape.num_experts], ComputeError &err,
+                              HostRouterExecution execution) {
     err = ComputeError{};
     constexpr size_t k = kQwen4RoutedShape.hidden;
     constexpr size_t rows = kQwen4RoutedShape.num_experts;
@@ -84,25 +89,47 @@ bool qwen4_router_logits_host(const uint16_t *weights, size_t weight_words,
     float x[k];
     for (size_t i = 0; i < k; ++i) x[i] = bf16_value(input[i]);
     uint16_t result[rows];
-    for (size_t r = 0; r < rows; ++r) {
-        // Preserve the ordered GEMV's 32 independent FMA chains. Unrolling
-        // across chains lets the compiler vectorize without reassociation.
-        float acc[32] = {};
-        const uint16_t *row = weights + r * k;
-        for (size_t i = 0; i < k; i += 32) {
+    const auto project = [&](size_t first, size_t end) {
+        for (size_t r = first; r < end; ++r) {
+            // Preserve the ordered GEMV's 32 independent FMA chains. Unrolling
+            // across chains lets the compiler vectorize without reassociation.
+            float acc[32] = {};
+            const uint16_t *row = weights + r * k;
+            for (size_t i = 0; i < k; i += 32) {
 #if defined(__clang__)
 #pragma clang loop unroll(full)
 #endif
-            for (size_t j = 0; j < 32; ++j) {
-                acc[j] = std::fmaf(x[i + j], bf16_value(row[i + j]), acc[j]);
+                for (size_t j = 0; j < 32; ++j) {
+                    acc[j] = std::fmaf(x[i + j], bf16_value(row[i + j]), acc[j]);
+                }
             }
+            // Only the lower half of each butterfly contributes to lane zero.
+            for (unsigned step = 16; step; step >>= 1) {
+                for (unsigned j = 0; j < step; ++j) acc[j] += acc[j + step];
+            }
+            result[r] = stbl::metal::compute::f32_to_bf16_rne(acc[0]);
         }
-        // Only the lower half of each butterfly contributes to lane zero.
-        for (unsigned step = 16; step; step >>= 1) {
-            for (unsigned j = 0; j < step; ++j) acc[j] += acc[j + step];
-        }
-        result[r] = stbl::metal::compute::f32_to_bf16_rne(acc[0]);
+    };
+#ifdef __APPLE__
+    if (execution == HostRouterExecution::kParallel) {
+        constexpr size_t parts = 4;
+        static_assert(rows % parts == 0);
+        // Each job owns disjoint rows. Finish all readers before publishing
+        // the result, including when logits aliases the input.
+        auto job = [&](size_t part) {
+            constexpr size_t count = rows / parts;
+            project(part * count, (part + 1) * count);
+        };
+        dispatch_apply_f(parts, DISPATCH_APPLY_AUTO, &job, [](void *context, size_t part) {
+            (*static_cast<decltype(job) *>(context))(part);
+        });
+    } else {
+        project(0, rows);
     }
+#else
+    (void)execution;
+    project(0, rows);
+#endif
     memcpy(logits, result, sizeof(result));
     return true;
 }

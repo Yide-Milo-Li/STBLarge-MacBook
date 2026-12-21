@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "metal/compute/benchmark_lock.h"
 #include "core/f11_format.h"
 #include "host_env.h"
 #include "metal/compute/dispatcher.h"
@@ -188,6 +189,8 @@ std::string device_manifest(const Dispatcher &disp, const WeightStore &store, co
 }  // namespace
 
 int main(int argc, char **argv) {
+    stbl::metal::BenchmarkLock benchmark_lock;
+    if (!benchmark_lock.acquire()) return 75;
     std::string ckpt, f11, f11res, kernels_path = "kernels.metal", json_path, runs_dir;
     std::string run_text = "1", order_text, seed_text = "1", mode = "benchmark";
     std::string archive_path = "../../../docs/metal/phase2.6-m5pro-full.json";

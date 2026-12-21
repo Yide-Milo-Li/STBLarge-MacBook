@@ -103,8 +103,14 @@ def busy(pattern):
     found = []
     for line in output(["ps", "-axo", "pid=,command="]).splitlines():
         pid, _, command = line.strip().partition(" ")
-        if pid.isdigit() and int(pid) != own and re.search(pattern, command) and "run_decode_session" not in command:
-            found.append(command.strip()[:160])
+        if not pid.isdigit() or int(pid) == own or "run_decode_session" in command:
+            continue
+        command = command.strip()
+        match = re.search(pattern, command)
+        if match:
+            # Shift the excerpt only as far as needed to show the matching argument.
+            start = min(match.start(), max(0, match.end() - 160))
+            found.append(command[start:start + 160])
     return found
 
 

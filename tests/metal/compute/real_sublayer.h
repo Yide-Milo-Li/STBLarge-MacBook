@@ -892,6 +892,11 @@ inline bool run_real_sublayer(const Dispatcher &disp,
     std::vector<uint16_t> host_router;
     SharedExpertWeights host_shared;
     if (!read_host_layer_sources(store, layer, shape, host_router, host_shared, err)) return false;
+    uint16_t projected[kQwen4RoutedShape.num_experts];
+    if (!qwen4_router_logits_host(host_router.data(), host_router.size(), x.data(), x.size(), projected, err))
+        return false;
+    if (memcmp(projected, logits, sizeof(projected)))
+        return fail("host_router", "host projection differs from the device BF16 logits");
     // Anchored at the sigmoid the BF16 run traced: the device's exp may round to the next BF16
     // word, and the gated vector and the output are then exact for that word, not the host's.
     SublayerReference ref;

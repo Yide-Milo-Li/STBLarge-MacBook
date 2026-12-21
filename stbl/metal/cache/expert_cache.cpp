@@ -6,6 +6,9 @@
 #include <deque>
 #include <mutex>
 #include <thread>
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#endif
 
 #include "slot_crc.h"
 
@@ -115,6 +118,16 @@ struct ExpertCache::Impl {
             }
         }
         return true;
+    }
+
+    bool work_queued() const { return !demand_q.empty() || !prefetch_q.empty(); }
+
+    // Test the reader predicate under the lock. This includes promoted prefetches
+    // and partial loads even if a later lookup failed.
+    void unlock_and_notify_readers(std::unique_lock<std::mutex> &lock) {
+        const bool queued = work_queued();
+        lock.unlock();
+        if (queued) work_cv.notify_all();
     }
 
     void note_pins() { stats.peak_pinned_slots = std::max(stats.peak_pinned_slots, table.pinned_slots()); }
@@ -265,7 +278,7 @@ struct ExpertCache::Impl {
 void ExpertCache::Impl::reader() {
     std::unique_lock<std::mutex> lock(mu);
     for (;;) {
-        work_cv.wait(lock, [this] { return stop || !demand_q.empty() || !prefetch_q.empty(); });
+        work_cv.wait(lock, [this] { return stop || work_queued(); });
         if (stop) return;
         std::deque<std::shared_ptr<Load>> &queue = demand_q.empty() ? prefetch_q : demand_q;
         const std::shared_ptr<Load> load = queue.front();
@@ -328,8 +341,25 @@ void ExpertCache::Impl::reader() {
         uint64_t fail_offset = src.offset;
         t0 = std::chrono::steady_clock::now();
         if (cfg.verify_crc) {
+            uint32_t sums[kSlotBlocks] = {};
+            const auto checksum = [&](size_t b) {
+                return slot_crc32c(dst + src.blocks[b].offset, src.blocks[b].bytes);
+            };
+#ifdef __APPLE__
+            // This synchronous join keeps the slot private until both checks finish.
+            // Validate in block order, even if the second job finishes first.
+            if (cfg.parallel_crc) {
+                auto job = [&](size_t b) { sums[b] = checksum(b); };
+                dispatch_apply_f(kSlotBlocks, DISPATCH_APPLY_AUTO, &job, [](void *context, size_t part) {
+                    (*static_cast<decltype(job) *>(context))(part);
+                });
+            }
+            const bool joined = cfg.parallel_crc;
+#else
+            const bool joined = false;
+#endif
             for (uint32_t b = 0; b < kSlotBlocks && ok; ++b) {
-                const uint32_t crc = slot_crc32c(dst + src.blocks[b].offset, src.blocks[b].bytes);
+                const uint32_t crc = joined ? sums[b] : checksum(b);
                 if (crc == src.blocks[b].crc32c) continue;
                 detail = "block " + std::to_string(b) + " has CRC32C " + std::to_string(crc) + ", the store records " +
                          std::to_string(src.blocks[b].crc32c);
@@ -490,7 +520,9 @@ bool ExpertCache::acquire(const ExpertKey *keys, uint32_t count, RouteLease &lea
 
     std::unique_lock<std::mutex> lock(m.mu);
     std::vector<uint8_t> prefetched(count, 0);
+    const size_t pending = m.pending.size();
     m.settle(keys, count, false, prefetched.data());
+    const bool hinted = m.pending.size() < pending;
 
     // Everything that can refuse a miss, before any slot changes hands.
     std::vector<SlotSource> sources(count);
@@ -523,14 +555,14 @@ bool ExpertCache::acquire(const ExpertKey *keys, uint32_t count, RouteLease &lea
             m.policy->used(slots[i].slot);
             ++(slots[i].prefetched ? m.stats.prefetch_hits : m.stats.hits);
             if (keys[i].group == 1) ++m.stats.draft_hits;
+            if (slots[i].prefetched && !slots[i].ready) ++m.stats.late_prefetch_hits;
             continue;
         }
         uint32_t s = kNoSlot;
         uint64_t generation = 0;
         if (!m.take_slot(keys[i], "demand read", s, generation, error)) {
             m.release(slots, loads, false);
-            lock.unlock();
-            m.work_cv.notify_all();
+            m.unlock_and_notify_readers(lock);
             return false;
         }
         m.policy->inserted(s);
@@ -539,12 +571,12 @@ bool ExpertCache::acquire(const ExpertKey *keys, uint32_t count, RouteLease &lea
         loads[i] = m.start_load(keys[i], s, generation, sources[i], true);
         ++m.stats.demand_misses;
         if (keys[i].group == 1) ++m.stats.draft_misses;
+        if (hinted) ++m.stats.missed_guesses;
     }
     m.note_pins();
     lease.slots_ = std::move(slots);
     lease.loads_ = std::move(loads);
-    lock.unlock();
-    m.work_cv.notify_all();
+    m.unlock_and_notify_readers(lock);
     return true;
 }
 
@@ -592,7 +624,7 @@ void ExpertCache::quarantine(RouteLease &lease) {
     lease.loads_.clear();
 }
 
-bool ExpertCache::prefetch(const ExpertKey *keys, uint32_t count, std::string &error) {
+bool ExpertCache::prefetch(const ExpertKey *keys, uint32_t count, std::string &error, Admission admission) {
     Impl &m = *impl_;
     if (m.cfg.prefetch_round == 0) {
         error = "prefetch is off: the cache was made with a prefetch round of 0";
@@ -620,6 +652,8 @@ bool ExpertCache::prefetch(const ExpertKey *keys, uint32_t count, std::string &e
                 " outstanding is above the prefetch round of " + std::to_string(m.cfg.prefetch_round);
         return false;
     }
+    // Keep the check and all slot reservations in the same critical section.
+    if (admission == Admission::kFreeOnly && m.table.free_slots() < count) return true;
     std::string ignored;
     // First hold the guesses that are cached, so the reads below cannot evict them.
     std::vector<uint32_t> missing;
@@ -655,8 +689,7 @@ bool ExpertCache::prefetch(const ExpertKey *keys, uint32_t count, std::string &e
         m.pending.push_back({keys[i], m.index(keys[i]), s, generation, true});
         ++m.stats.prefetch_reads;
     }
-    lock.unlock();
-    m.work_cv.notify_all();
+    m.unlock_and_notify_readers(lock);
     return ok;
 }
 

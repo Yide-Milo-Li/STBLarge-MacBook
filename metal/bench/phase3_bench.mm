@@ -2,6 +2,7 @@
 
 // Phase 3.1 measurement probe for STBLarge Metal port (Qwen4-35B-A3B).
 
+#include "metal/compute/benchmark_lock.h"
 #include "phase3_probe_common.h"
 #include "phase3_probe_m1_m5_m6.h"
 #include "phase3_probe_m2_m3_m4.h"
@@ -49,6 +50,8 @@ void print_usage(const char *argv0) {
 }  // namespace
 
 int main(int argc, char **argv) {
+    stbl::metal::BenchmarkLock benchmark_lock;
+    if (!benchmark_lock.acquire()) return 75;
     std::string ckpt, f11, f11res, kernels_path = "../compute/kernels.metal", only, order = "forward", json_path;
     double m6_seconds = 600.0;
 

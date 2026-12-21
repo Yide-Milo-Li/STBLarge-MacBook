@@ -15,7 +15,8 @@
 //
 // The checkpoint's stores are read from DIR.f11 and DIR.f11res beside the checkpoint directory.
 // The kernel sources are read at open from the directory this library is in (stbl/), or from
-// STBL_METAL_ROOT.
+// STBL_METAL_ROOT. STBL_METAL_PREFETCH_FILL=1 allows the next layer's
+// predicted experts to occupy free cache slots. It can increase I/O.
 //
 // STBL_DUMP=FILE and STBL_DUMP_ROUTES=FILE write what the CUDA engine writes under those names for
 // this model: after every layer of every position the four streams as FP32 (hc x dim), and the
@@ -91,6 +92,10 @@ std::string library_dir() {
 void open_model(stbl_model *m, const char *path, int ctx, int expert_slots) {
     if (!path || !path[0]) throw std::runtime_error("no checkpoint directory");
     if (ctx < 1) throw std::runtime_error("bad context");
+    const char *fill = getenv("STBL_METAL_PREFETCH_FILL");
+    if (fill && *fill && strcmp(fill, "0") && strcmp(fill, "1"))
+        throw std::runtime_error("STBL_METAL_PREFETCH_FILL must be 0 or 1");
+    const bool prefetch_on_fill = fill && !strcmp(fill, "1");
     for (const char *option : {"STBL_QW_LEAF", "STBL_PF_FAST"}) {
         const char *value = getenv(option);
         if (value && *value && strcmp(value, "0")) throw std::runtime_error(std::string(option) + " is unavailable on Metal");
@@ -145,6 +150,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots) {
 
     ExpertStreamConfig stream_config;
     stream_config.shape = probe.shape.routed;
+    stream_config.prefetch_round = prefetch_on_fill ? s.top_k : 0;
     const uint64_t all = uint64_t{s.experts} * s.qsa.size();
     stream_config.capacity = static_cast<uint32_t>(std::min<uint64_t>(all, expert_slots > 0 ? expert_slots : kDefaultSlots));
     stream_config.sample_store = false;  // the staging has just verified the sample
@@ -159,6 +165,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots) {
 
     Qwen4DecoderConfig config;
     config.context = static_cast<uint64_t>(ctx);
+    config.prefetch_on_fill = prefetch_on_fill;
     config.gate_up_variant = probe.gate_up_variant;
     config.down_variant = probe.down_variant;
     if (!Qwen4Decoder::open(*m->disp, *m->store, *m->stream, std::move(staged), config, m->decoder, why)) {
@@ -209,11 +216,18 @@ void forward(stbl_model *m, const int *tokens, int n, int most, float *logits, i
     for (int j = 0; j < n; ++j) {
         if (tokens[j] < 0 || tokens[j] >= m->vocab) throw std::runtime_error("token out of range");
     }
+    Qwen4Decoder::PromptPrefix prefix(*m->decoder);
     for (int j = 0; j < n; ++j) {
         DecodeTokenReport report;
         std::string why;
         int32_t chosen = -1;
-        if (!m->decoder->step(tokens[j], chosen, report, why)) throw std::runtime_error(why);
+        // Only stbl_prefill asks for fewer than n rows. Always compute the
+        // final row and the full outputs of stbl_step and stbl_step_n.
+        if (n >= 64 && j < n - rows) {
+            if (!prefix.step(tokens[j], report, why)) throw std::runtime_error(why);
+        } else if (!m->decoder->step(tokens[j], chosen, report, why)) {
+            throw std::runtime_error(why);
+        }
         m->hits += report.hits + report.prefetch_hits;
         m->misses += report.demand_misses;
         m->seconds[kNgram] += report.row_wait_us * 1e-6;
@@ -386,22 +400,31 @@ int stbl_timing(const stbl_model *m, double *sec, int n) {
     return kTimings;
 }
 
-// Issued, routed and landed, routed while reading, cancelled. The decoder hints nothing unless a
-// caller gives it guesses, so these stay zero here.
+// Cumulative counts for the same model, including partial fill rounds.
 void stbl_prefetch(const stbl_model *m, uint64_t *out) {
     if (!out) return;
     if (!m || !m->stream) {
         for (int i = 0; i < 4; ++i) out[i] = 0;
         return;
     }
-    const stbl::metal::cache::CacheStats stats = m->stream->cache().stats();
-    out[0] = stats.prefetch_reads, out[1] = stats.prefetch_hits, out[2] = stats.revived_reads, out[3] = stats.cancelled_reads;
+    const auto stats = m->stream->cache().stats();
+    out[0] = stats.prefetch_reads;
+    out[1] = stats.prefetch_hits - stats.late_prefetch_hits;
+    out[2] = stats.late_prefetch_hits;
+    out[3] = stats.cancelled_reads;
 }
 
-// The look-ahead guess of the CUDA engine is not computed here.
-void stbl_lookahead(const stbl_model *, uint64_t *out) {
+void stbl_lookahead(const stbl_model *m, uint64_t *out) {
     if (!out) return;
-    for (int i = 0; i < 4; ++i) out[i] = 0;
+    if (!m || !m->stream) {
+        for (int i = 0; i < 4; ++i) out[i] = 0;
+        return;
+    }
+    const auto stats = m->stream->cache().stats();
+    out[0] = stats.prefetch_reads;
+    out[1] = stats.prefetch_hits;
+    out[2] = stats.prefetch_hits + stats.missed_guesses;
+    out[3] = stats.prefetch_hits;
 }
 
 }  // extern "C"
