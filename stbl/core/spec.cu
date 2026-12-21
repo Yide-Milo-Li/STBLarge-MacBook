@@ -89,8 +89,8 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
     trace_ev(m, 'h', 0, 0);
     const int R = dr->ctx_dim();  // the draft context's width (DSpark: the markov embedding's)
     auto confidence = [&](int k, const float *ctx) { return dr->confidence(k, ctx); };
-    if (rule) {  // drafts_to_verify step by step, over every draft the block gives: the verify table is a step function (a width
-        // can cost what the next one does), so the expected time per token can rise and fall again; the least one is kept
+    if (rule) {  // drafts_to_verify step by step, past a rise too: the verify table is a step function (a width can cost what the
+        // next one does), so the expected time per token can rise and fall again; the least one is kept
         m->dc_b = 0.9 * m->dc_b + 0.1 * since(t_start);
         m->round_t0 = t_start, m->round_open = true, m->vt_lo = rule->verify_s[0], m->vt_hi = rule->verify_s[kMaxPos - 1];
         for (int k = 0; k < n; k++) ids[k] = -1, conf[k] = NAN;
@@ -215,6 +215,12 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
             if (m->conf_log) fprintf(m->conf_log, "k %d %.4f %.4f %.5f %.5f %.6f %d\n", k, conf[k], mgn, p, tokens, v, mg ? id[k] : -1);  // ... the draft
             if (force >= 0 || v < best) best = v, nv = k + 1;
             if (!mg) step(k);
+            // A further draft takes its step (dc_m: 0.1 ms in a block drafter, 2 ms and more in a serial one) whether it is verified
+            // or not. Stop once no higher count would beat the best even with every draft to come right: at the same step price the
+            // count kept is the full search's, without the steps that could not change it.
+            bool more = force >= 0;
+            for (int j = k + 2; j <= n && !more; j++) more = score(j, tokens + acc * (j - k - 1)) < best;
+            if (!more) break;
         }
         if (m->conf_log) fprintf(m->conf_log, "N %d\n", nv);
         if (m->leaf && mg && force < 0) {  // core/leaf.h: the runner-up of one draft as a leaf, where it beats the price of a position
