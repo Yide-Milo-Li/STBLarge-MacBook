@@ -1077,6 +1077,9 @@ bool pff_h_gemm_rq(stbl_model *m, const Linear &l, void *room, const void *w, co
     if (!pff_part(kPfpEncPass) || !pff_part(kPfpMx8d) || rows != l.k || !pff_encq16_ok(m, l, n) || !stbl_pf_fp8n_ok(l.w, room, l.k, l.rows, l.k, n, 0) ||
         !stbl_pf_mx8d_rq((uint8_t *)room, w, s, (const uint8_t *)g_pff.keep[0], (const uint8_t *)g_pff.keep[1], ldx, rows, k, n, group_rows, m->st))
         return false;
+    static bool said = false;
+    if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS E: wo_a's GEMM writes wo_b's input codes (said once)\n");
+    said = true;
     g_pff.fast++;
     return true;
 }
