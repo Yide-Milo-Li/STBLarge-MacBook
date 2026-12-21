@@ -25,6 +25,8 @@ public:
     virtual void demoted(uint32_t slot) = 0;
     // The slot no longer holds an expert. A slot the policy does not know is ignored.
     virtual void removed(uint32_t slot) = 0;
+    // Visit in manifest order, most valuable first.
+    virtual void visit(const std::function<void(uint32_t)> &emit) const = 0;
     // The slot to give up among those `evictable` accepts. False if it accepts none.
     virtual bool pick(const std::function<bool(uint32_t)> &evictable, uint32_t &slot) const = 0;
 };

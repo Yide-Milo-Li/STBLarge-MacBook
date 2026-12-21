@@ -214,6 +214,10 @@ public:
     const CacheConfig &config() const;
     CacheStats stats() const;
     uint32_t free_slots() const;
+    // Manifest keys are layer << 32 | expert. Warming uses only free slots and
+    // inserts at the cold end. Neither operation changes demand hit counters.
+    uint32_t manifest(uint64_t *keys, uint32_t capacity) const;
+    int warm(const uint64_t *keys, int count, std::string &error);
     // The slot's state now.
     SlotInfo slot(uint32_t slot) const;
     // The slot that holds key, or kNoSlot.

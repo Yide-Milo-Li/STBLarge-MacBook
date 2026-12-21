@@ -502,6 +502,30 @@ void test_load_and_hit() {
     CHECK(r.find(1, 4) == kNoSlot && r.find(2, 0) == kNoSlot);
 }
 
+void test_manifest() {
+    Rig r(2, 8);
+    r.must_make(config(4, 2));
+    r.touch(0, {5, 6});
+    std::string error;
+    const uint64_t layer = uint64_t{1} << 32;
+    const uint64_t keys[] = {5, UINT64_MAX, 8, layer + 3, layer + 3, 2, 0};
+    CHECK(r.cache->warm(keys, 7, error) == 2);
+    CHECK(r.cache->warm(keys, 7, error) == 0 && r.cache->free_slots() == 0);
+    CHECK(r.cache->warm(nullptr, 1, error) == -1);
+    CHECK(r.cache->stats().lookups == 2 && r.cache->stats().evictions == 0);
+    CHECK(r.cache->manifest(nullptr, 0) == 4);
+    uint64_t out[4] = {};
+    CHECK(r.cache->manifest(out, 2) == 4 && out[0] == 6 && out[1] == 5 && !out[2]);
+    CHECK(r.cache->manifest(out, 4) == 4 && out[2] == layer + 3 && out[3] == 2);
+    r.touch(0, {0});
+    CHECK(r.find(0, 2) == kNoSlot && r.find(0, 5) != kNoSlot);
+    Rig bad(1, 8);
+    bad.must_make(config(4, 2));
+    bad.store.flip.insert(5);
+    CHECK_REFUSED(bad.cache->warm(keys, 1, error) >= 0, error, "crc");
+    CHECK(bad.cache->free_slots() == 4 && bad.cache->manifest(nullptr, 0) == 0);
+}
+
 void test_acquire_refusals() {
     Rig r(2, 8);
     r.must_make(config(4, 2, 1, 2));
@@ -1268,6 +1292,7 @@ int main(int argc, char **argv) {
     test_lru_policy();
     test_setup_refusals();
     test_load_and_hit();
+    test_manifest();
     test_acquire_refusals();
     test_eviction_skips_pins();
     test_load_failures();
