@@ -65,7 +65,8 @@ __device__ __forceinline__ void wait_dyn(int n) {  // n of 0 .. 7
 // warp_sum of v[0 .. 31] at once. Step o keeps half the sums (the upper half when lane & o) and adds the partner's value of the same
 // sum; after the five steps lane l holds sum l (v[0]). Each add takes its operands in lane 0's order in warp_sum (ops/common.cuh): the
 // value from the lanes without bit o first, then the one from the lanes with it -- the lane without o adds own + partner, the lane with o
-// partner + own -- so every sum is lane 0's tree with the same operands in the same places, NaN payloads included.
+// partner + own -- so every sum is lane 0's tree. nvcc emits one FADD (own + partner) for both: the same bits, except which payload two NaN
+// operands would leave, and the GPU's FADD gives the canonical NaN.
 template <int C>
 __device__ __forceinline__ void tr_step(float (&v)[32], int lane, int o) {
     constexpr int H = C / 2;
