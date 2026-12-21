@@ -38,7 +38,7 @@ import switches  # noqa: E402
 CKPT = model_registry.default_dir()
 # Memory left to other programs (--reserve GIB, default 0): the expert cache takes all the memory it can, less the engine's
 # own headroom (STBL_CACHE_HEADROOM_GIB, by default 4 GiB plus 4 KiB per position of ctx: the defaults in
-# core/engine_types.h) and less --reserve GiB more. Same output either way. serve.py's default leaves 15 GiB free in all.
+# core/engine_types.h) and less --reserve (or STBL_GLOBAL_RESERVE_GIB) GiB more. Same output either way. serve.py's default leaves 15 GiB free in all.
 BASE_HEADROOM_GIB, HOST_PER_POS = 4.0, 4096  # core/engine_types.h
 MAX_POS = 8  # = kMaxPos (core/engine_types.h): the positions of the widest forward, a round's token, drafts and leaf
 
@@ -246,8 +246,14 @@ def reserve_arg(s):
 
 def apply_reserve(reserve, ctx, free=None):
     """Sets the engine's headroom for --reserve (before stbl_open): STBL_CACHE_HEADROOM_GIB = the headroom it has (that
-    variable, else the default at ctx) + reserve; 0 sets nothing. reserve None: 0, or with `free` what leaves that many GiB
-    free in all (nothing added to a headroom already in the environment). Returns it."""
+    variable, else the default at ctx) + reserve; 0 sets nothing. reserve None (--reserve not given): STBL_GLOBAL_RESERVE_GIB;
+    without it 0, or with `free` what leaves that many GiB free in all (nothing added to a headroom already in the environment).
+    Returns it."""
+    if reserve is None and os.environ.get("STBL_GLOBAL_RESERVE_GIB"):
+        try:
+            reserve = reserve_arg(os.environ["STBL_GLOBAL_RESERVE_GIB"])
+        except argparse.ArgumentTypeError as e:
+            sys.exit(f"stblarge: STBL_GLOBAL_RESERVE_GIB: {e}")
     if reserve is None:
         reserve = free - own_headroom(ctx) if free is not None and "STBL_CACHE_HEADROOM_GIB" not in os.environ else 0.0
     if reserve:
@@ -517,7 +523,7 @@ def main():
     ap.add_argument("--conf", default="auto",
                     help="--spec: verify drafts only while the draft head's confidence logit is >= this (at least one), or auto")
     ap.add_argument("--reserve", type=reserve_arg, metavar="GIB",
-                    help="GiB of memory left to other programs beyond the engine's own headroom (default 0: the largest expert cache)")
+                    help="GiB of memory left to other programs beyond the engine's own headroom (default STBL_GLOBAL_RESERVE_GIB, else 0: the largest expert cache)")
     ap.add_argument("--model", default=CKPT, help=f"official checkpoint directory (default: STBL_OFFICIAL or {CKPT})")
     a = ap.parse_args()
     use_model(a.model)

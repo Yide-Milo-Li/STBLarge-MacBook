@@ -3694,7 +3694,7 @@ def main(prepare=None):
     switches.apply()
     ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("--reserve", type=reserve_arg, metavar="GIB", help="GiB of memory left to other programs beyond the engine's "
-                    "own headroom (default: 15 GiB left free in all, 10.75 at --ctx 65536)")
+                    "own headroom (default: STBL_GLOBAL_RESERVE_GIB, else 15 GiB left free in all, 10.75 at --ctx 65536)")
     ap.add_argument("--host", default="127.0.0.1", help="address to listen on (0.0.0.0: all interfaces)")
     ap.add_argument("--port", type=int, default=8008)
     ap.add_argument("--ctx", type=int, default=65536)

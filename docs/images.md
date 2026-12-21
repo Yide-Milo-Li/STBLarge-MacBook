@@ -72,7 +72,7 @@ The checkpoint `zai-org/GLM-5.3-Flash` takes images. Its image libraries are the
 The checkpoints `deepseek-ai/DeepSeek-V4.1-Flash-1214` and `deepseek-ai/DeepSeek-V4.1-Flash-1017` take images. Their image libraries are the dependency group `ds-images` (Pillow).
 
 - The vision tower opens on the first image, so the first request with an image takes about 3.5 to 4 seconds more (measured 3.46 to 3.84 s on a DGX Spark with `DeepSeek-V4.1-Flash-1214`).
-- The tower needs about 2.5 GiB of memory (2.45 GiB measured free-memory drop on a DGX Spark with `DeepSeek-V4.1-Flash-1214`). If that much is not free when the first image arrives, the request is a 400; pass a larger `--reserve` to leave more memory free (`stblarge run` with an image keeps 2.5 GiB aside for the tower at the load, as `stbl/run.py --image` does; set `STBL_VISION=0` to disable vision).
+- The tower needs about 2.5 GiB of memory (2.45 GiB measured free-memory drop on a DGX Spark with `DeepSeek-V4.1-Flash-1214`). If that much is not free when the first image arrives, the request is a 400; pass a larger `--reserve` to leave more memory free (`stblarge run` with an image sets an engine reserve of 2.5 GiB for the tower (`STBL_ENGINE_RESERVE_GIB`), as `stbl/run.py --image` does; set `STBL_VISION=0` to disable vision).
 - It cannot run with `--parallel` above 1: the load refuses it.
 
 ## NemoChonk-Nano

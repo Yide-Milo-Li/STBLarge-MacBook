@@ -123,6 +123,7 @@ def reserve_checks():
     import run
     H = "STBL_CACHE_HEADROOM_GIB"
     keep = os.environ.pop(H, None)
+    G, keep_g = "STBL_GLOBAL_RESERVE_GIB", os.environ.pop("STBL_GLOBAL_RESERVE_GIB", None)
     want = [((None, 4096), {}, None, None), ((None, 32768), {}, None, None), ((0.0, 65536), {"free": 15}, None, None),
             ((None, 65536), {"free": 15}, None, "15.0"), ((None, 8192), {"free": 15}, None, "15.0"),
             ((None, 262144), {"free": 15}, None, "15.0"), ((None, 1048576), {"free": 15}, None, "15.0"),
@@ -135,9 +136,22 @@ def reserve_checks():
         run.apply_reserve(*args, **kw)
         if os.environ.get(H) != exp:
             bad.append((args, kw, had, os.environ.get(H), exp))
-    os.environ.pop(H, None)
-    if keep is not None:
-        os.environ[H] = keep
+
+    def head(reserve, ctx, env=None, had=None, **kw):
+        for k, v in ((H, had), (G, env)):
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        try:
+            run.apply_reserve(reserve, ctx, **kw)
+            return os.environ.get(H)
+        except SystemExit as e:
+            return str(e)
+    pairs = [(g, ctx, had, kw) for g in ("10", "0", "2.5") for ctx in (32768, 65536) for had in (None, "7") for kw in ({}, {"free": 15})]
+    odd = [p for p in pairs if head(None, p[1], p[0], p[2], **p[3]) != head(float(p[0]), p[1], None, p[2], **p[3])]
+    check("STBL_GLOBAL_RESERVE_GIB=N: the same headroom as --reserve N", not odd and head(None, 32768, "10") == "14.125", f"{len(pairs)} cases; other: {odd}")
+    check("--reserve given: it counts, not STBL_GLOBAL_RESERVE_GIB", head(3.0, 32768, "10") == head(3.0, 32768) == "7.125", head(3.0, 32768, "10"))
+    check("STBL_GLOBAL_RESERVE_GIB: a value --reserve refuses", "STBL_GLOBAL_RESERVE_GIB: 'x' is not" in str(head(None, 32768, "x")), head(None, 32768, "x"))
+    for k, v in ((H, keep), (G, keep_g)):
+        os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
     check("--reserve: the engine's headroom by default and by value", not bad, f"{len(want)} cases; wrong: {bad}")
 
 

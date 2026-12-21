@@ -7,12 +7,17 @@ calls stbl_open itself sets that one); the commands call apply() at their start,
   STBL_CONVERT the converted copies beside the checkpoint: 0, the engine reads the checkpoint's own weights and none are made;
                1, as without it: those that are there are read, and run and serve make the missing ones. The library has a switch
                for each format (COPIES), which 0 turns off; each still works on its own (0, or the directory of a copy elsewhere)
+  STBL_GLOBAL_RESERVE_GIB  the global reserve, GiB of memory left to other programs: --reserve for a command it is not given to
+               (run.apply_reserve). STBL_CACHE_HEADROOM_GIB, the library's, is all that is left free: the engine's own 4 GiB and
+               4 KiB a position too
+  STBL_ENGINE_RESERVE_GIB  the engine reserve: GiB more for what the engine itself takes after the load, a vision tower or saved
+               sessions (the library: STBL_CACHE_RESERVE_GIB)
 Both names set and not the same: the one above counts, with a line."""
 import os
 import sys
 
-NAMES = {"STBL_DRAFT": "STBL_DSPARK"}
-USERS = (*NAMES, "STBL_CONVERT")  # what the library does not read
+NAMES = {"STBL_DRAFT": "STBL_DSPARK", "STBL_ENGINE_RESERVE_GIB": "STBL_CACHE_RESERVE_GIB"}
+USERS = (*NAMES, "STBL_CONVERT", "STBL_GLOBAL_RESERVE_GIB")  # what the library does not read
 COPIES = ("STBL_ENT", "STBL_F12", "STBL_F11", "STBL_F12_RES", "STBL_F11_RES")
 VISION_1 = ("STBL_HY_IMAGES", "STBL_GLM_IMAGES")
 
