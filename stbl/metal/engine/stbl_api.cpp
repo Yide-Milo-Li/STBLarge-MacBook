@@ -78,6 +78,7 @@ struct stbl_model {
     std::vector<reference::DraftPrediction> predictions;
     std::vector<int> proposed;
     bool verified = false;
+    bool drafting = false;
     uint64_t hits = 0, misses = 0;
     double seconds[kTimings] = {};
     FILE *dump = nullptr, *dump_routes = nullptr;
@@ -212,7 +213,10 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots) {
         const auto price = measure_price(m);
         auto options = draft_config(price.draft);
         if (prefetch_on_fill) {
-            options.hint = [m](int64_t, const std::vector<uint32_t> &ids) {
+            options.hint = [m](int64_t pos, const std::vector<uint32_t> &ids) {
+                // Main and MTP share a single outstanding prefetch round.
+                // Only the newest true successor predicts the next draft.
+                if (!m->drafting || uint64_t(pos) + 2 != m->decoder->position()) return;
                 namespace cache = stbl::metal::cache;
                 auto &slots = m->stream->cache();
                 if (slots.free_slots() < ids.size()) return;
@@ -347,6 +351,16 @@ int predict(stbl_model *m, int token, int *ids, float *conf, const VerifyPrice *
         if (price && (!std::isfinite(price->fixed) || !std::isfinite(price->slope) ||
                       !std::isfinite(price->draft) || price->draft < 0)) throw std::runtime_error("invalid verify price");
         end_block(m);
+        // A zero-draft decision or a failed projection can leave the hint
+        // unclaimed. A main-layer acquire cannot retire group 1 holds.
+        struct DraftScope {
+            stbl_model *model;
+            ~DraftScope() {
+                model->drafting = false;
+                if (model->decoder->config().prefetch_on_fill) model->stream->cache().drop_prefetch();
+            }
+        } scope{m};
+        m->drafting = true;
         std::string why;
         if (!m->decoder->commit(why)) throw std::runtime_error(why);
         m->predictions = m->mtp->draft(m->decoder->history(), token, price);

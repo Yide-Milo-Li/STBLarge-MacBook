@@ -25,8 +25,8 @@ def check(lib, ckpt, ids, all_keeps):
     prior = b"STBL_VPRIOR_AS"
     err = ct.create_string_buffer(1024)
 
-    def opened():
-        m = lib.stbl_open(os.fsencode(ckpt), len(ids) + 16, 0, err, len(err))
+    def opened(capacity=0):
+        m = lib.stbl_open(os.fsencode(ckpt), len(ids) + 16, capacity, err, len(err))
         assert m, err.value
         return m
 
@@ -133,6 +133,22 @@ def check(lib, ckpt, ids, all_keeps):
     finally:
         lib.stbl_close(model)
     assert getenv(prior) is None
+
+    # A fully preloaded fixture has no free slots and never issues hints.
+    # Leave space for both groups and exercise a skipped round between them.
+    with patch.dict(os.environ, STBL_METAL_PREFETCH_FILL="1"):
+        model = opened(144)
+        try:
+            for token in ids[:3]:
+                ok(lib.stbl_step(model, token, None))
+            anchor = ok(lib.stbl_prefill(model, (i * 5)(*ids[3:8]), 5, None))
+            assert predict(0, 1, 0) == []
+            anchor = ok(lib.stbl_step(model, anchor, None))
+            assert len(predict()) == 7
+            ok(lib.stbl_step(model, anchor, None))
+        finally:
+            lib.stbl_close(model)
+        print("PASS interleaved main and MTP prefetch with a skipped draft")
 
     with patch.dict(os.environ, STBL_DRAFT_LAZY="0", STBL_VPRIOR_AS="11,22"):
         model = opened()
