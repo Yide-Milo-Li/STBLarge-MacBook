@@ -89,8 +89,10 @@ enum : uint64_t {
     kPfpEncPass = (uint64_t)1 << 41,   // E: with b and p, the layer's router and the read-ahead router on one BF16 conversion of their input
                                        // (pff_x16_keep); with D and Q, the shared expert's SwiGLU, and with T wo_a's output, straight into
                                        // the next linear's input codes (every bit the same)
+    kPfpIdx4 = (uint64_t)1 << 42,      // 4: with i, the indexer's scores on block-scaled FP4 MMAs (DeepSeek-V4.1 kernels_pfidx4.cu; i's bits while a dot
+                                       // product's additions are exact)
 };
-constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPS-BRQHW13DJTCXZKGUAE";
+constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPS-BRQHW13DJTCXZKGUAE4";
 // The parts that change no output bit of what they sit on: in every mode, 0 too (STBL_PF_PLAIN takes any of them away).
 constexpr uint64_t kPfEng = kPfpFuse | kPfpWin2 | kPfpEngram | kPfpEmbRows | kPfpOutCodes | kPfpEnc1 | kPfpFoldHb | kPfpLast | kPfpXr | kPfpXs | kPfpHbPiece |
                            kPfpOnStaged | kPfpStream16 | kPfpIn16 | kPfpEncQ | kPfpHostTop | kPfpMx8w | kPfpW16 | kPfpX16 | kPfpMx8d | kPfpCone | kPfpKxr |
@@ -118,7 +120,8 @@ uint64_t pff_letters(const char *what, const char *e) {
                                      "C each layer only the rows later layers read, X the routed experts on a persistent tensor-copy kernel, "
                                      "Z the truncated layers only on a request's last rows, "
                                      "K D's attention through kernels_pfattn2.cu, G the folds through pf_fold2.cu, U the experts' sum in pf_back's pass, "
-                                     "A K's attention through kernels_pfattn3.cu, E one conversion for the two routers and the SwiGLU into w2's codes)");
+                                     "A K's attention through kernels_pfattn3.cu, E one conversion for the two routers and the SwiGLU into w2's codes, "
+                                     "4 the indexer's scores on FP4 MMAs)");
         b |= (uint64_t)1 << (at - kPfLetters);
     }
     return b;

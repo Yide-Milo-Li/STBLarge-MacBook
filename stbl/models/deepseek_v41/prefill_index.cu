@@ -10,6 +10,10 @@ void pf_index(stbl_model *m, PfState &p, int il, int P0, int j0, int nq) {
     const Layer &owner = m->L[owner_of(c, il)];
     const int ratio = ds_of(c)->ratio[il];
     const int kt = pff_ktop(ds_of(c)->index_topk);  // STBL_PF_PARTS 3: the picks a query takes (index_topk without it)
+    // STBL_PF_PARTS 4: the codes of this call's queries and of the keys they can read (once, at the first group that scores all its keys)
+    const int nqr = nq * ds_of(c)->ih, nk = (P0 + j0 + nq) / ratio;
+    uint8_t *qc = d.idx4, *qs = qc + (size_t)nqr * 64, *kc = qs + (size_t)nqr * 4, *ks = kc + (size_t)nk * 64;
+    bool coded = false;
     for (int g0 = 0; g0 < nq; g0 += 64) {
         const int gn = std::min(64, nq - g0), jg = j0 + g0;
         int maxn = 0, maxm = 0, *nh = d.nq_h + jg, *nd = d.nq_dev + jg, *mh = d.nm_h + jg, *md = d.nm_dev + jg;
@@ -39,7 +43,17 @@ void pf_index(stbl_model *m, PfState &p, int il, int P0, int j0, int nq) {
                                    kt, ds_of(c)->window, m->st);
             continue;
         }
-        if (maxn > kt &&
+        if (maxn > kt && d.idx4) {
+            if (!coded) {
+                stbl_pf_f4_enc(d.idx_q, qc, qs, nqr, m->st);
+                stbl_pf_f4_enc(ds_of(owner)->idx_k, kc, ks, nk, m->st);
+                static bool said = false;
+                if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS 4: the indexer's scores on block-scaled FP4 MMAs (said once)\n");
+                coded = said = true;
+            }
+            stbl_pf_index_score_f4(d.iscore, lds, qc + (size_t)g0 * ds_of(c)->ih * 64, qs + (size_t)g0 * ds_of(c)->ih * 4, kc, ks,
+                                   d.idx_w + (size_t)g0 * ds_of(c)->ih, nd, maxn, ds_of(c)->ih, gn, m->st);
+        } else if (maxn > kt &&
             !(pff_part(kPfpIndex) &&  // STBL_PF_FAST=6: BF16 MMAs (ops/pf_tc.cu)
               stbl_pf_index_score_tc(d.iscore, lds, d.idx_q + (size_t)g0 * ds_of(c)->ih * ds_of(c)->idim, ds_of(owner)->idx_k,
                                      d.idx_w + (size_t)g0 * ds_of(c)->ih, nd, maxn, ds_of(c)->ih, gn, m->st)))

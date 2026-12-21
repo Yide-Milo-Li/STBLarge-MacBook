@@ -13,6 +13,9 @@ int ds_kxr_flags() { return 2; }
 bool ds_kxr_shared() { return ds_kxr(); }
 bool DsRecipe::pf_group_async(const stbl_model *) const { return ds_kxr(); }
 
+// STBL_PF_PARTS 4 (with i): the indexer's scores through kernels_pfidx4.cu, where it takes the shape.
+bool ds_idx4(const Cfg &c) { return pff_part(kPfpIdx4) && pff_part(kPfpIndex) && stbl_pf_index_f4_ok(ds_of(c)->ih, ds_of(c)->idim); }
+
 // The dense part's buffers of a pass of at most p.ncap positions, in sub-chunks of p.sub.
 void DsRecipe::pf_alloc(stbl_model *m, PfState &p, PfAlloc &a) {
     const Cfg &c = m->c;
@@ -28,6 +31,7 @@ void DsRecipe::pf_alloc(stbl_model *m, PfState &p, PfAlloc &a) {
     d.pre_attn = a.dev(S * c.hc), d.post = a.dev(S * c.hc), d.comb = a.dev(S * c.hc * c.hc);
     d.attn_sc = a.dev(S * stbl_pf_attn_scores_per_query());
     d.iscore = a.dev((size_t)64 * (m->ctx + 8));  // 64 queries at a time
+    d.idx4 = ds_idx4(c) ? (uint8_t *)a.raw((S * ds_of(c)->ih + m->ctx + 8) * 68) : nullptr;
     d.lat = a.dev((N / 1 + 8) * ds_of(c)->head_dim), d.keys = a.dev((N + 8) * ds_of(c)->idim);
     d.moe_g_s = a.dev(S * c.inter), d.moe_u_s = a.dev(S * c.inter), d.moe_mid_s = a.dev(S * c.inter);
     const int rows = (ds_of(m)->eng_ngram - 1) * ds_of(m)->eng_heads, nl = (int)ds_of(m)->eng_layers.size();

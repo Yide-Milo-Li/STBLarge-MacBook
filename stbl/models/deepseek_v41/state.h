@@ -53,6 +53,7 @@ struct DsPf {
     float *low = nullptr, *idx_q = nullptr, *idx_w = nullptr, *part = nullptr, *pre_attn = nullptr;
     float *post = nullptr, *comb = nullptr, *attn_sc = nullptr, *iscore = nullptr;
     float *lat = nullptr, *keys = nullptr, *moe_mid_s = nullptr, *moe_g_s = nullptr, *moe_u_s = nullptr;
+    uint8_t *idx4 = nullptr;  // STBL_PF_PARTS 4: a sub-chunk's query codes and scales, then the keys' (pf_index)
     float *eng_vals = nullptr, *eng_kv = nullptr;
     uint8_t *eng_raw = nullptr, *eng_stage = nullptr;  // device [sub][rows][264]; pinned [layer][cap][rows][264]
     int *nq_dev = nullptr, *nq_h = nullptr, *nm_dev = nullptr, *nm_h = nullptr;

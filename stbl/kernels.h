@@ -660,6 +660,13 @@ int stbl_pf_attn2(void *out, int flags, const void *q16, const float *cs, int ro
                   const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max, const float *sink, int heads, int d,
                   float scale, const void *rwin, const void *rkvs, const void *rkv2, cudaStream_t st);
 int stbl_pf_rq_codes16(const void *x16, const float *cs, int n, int heads, int width, int rope, uint8_t *xc, uint8_t *xs, cudaStream_t st);
+// STBL_PF_PARTS 4 (models/deepseek_v41/kernels_pfidx4.cu, linked last): stbl_pf_index_score_tc's scores on block-scaled FP4 MMAs, from
+// stbl_pf_f4_enc's codes [rows][64 bytes] and scales [rows][4] of the queries' nq * heads rows and of the keys (stbl_pf_index_f4_ok: whether
+// it takes the shape on this build).
+int stbl_pf_index_f4_ok(int heads, int d);
+void stbl_pf_f4_enc(const float *x, void *codes, void *scales, int rows, cudaStream_t st);
+void stbl_pf_index_score_f4(float *score, size_t lds, const void *qc, const void *qs, const void *kc, const void *ks, const float *w, const int *n, int max_n,
+                            int heads, int nq, cudaStream_t st);
 // STBL_PF_PARTS G / U (pf_fold2.cu, linked last): the folds of stbl_pf_hcf16 / stbl_pf_hcf / stbl_pf_hbf16 into partial with their reads
 // rewritten (variant v; 0: a shape or variant it does not take, nothing queued), stbl_pf_bif_fin's part with stbl_pf_hc_mixes_only's mixes in
 // one kernel, and stbl_pf_moe_sum with stbl_pff_back in one pass over hb (sub_out not written); every output bit the same.
