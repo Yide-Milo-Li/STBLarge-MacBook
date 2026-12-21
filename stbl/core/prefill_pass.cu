@@ -344,12 +344,21 @@ void pf_route_less(stbl_model *m, const PfState &p, const Layer &L, int il, int 
 }
 
 // STBL_PF_READ_FAIL=K (a test of a pass's error path, default off): the K-th demand read of each pass fails, as one the drive refused.
+// K:S it never lands instead, and the pass's wait ends after S seconds, not kPfReadWait.
 struct PfReadFail {
     long k = 0;
+    double wait = 0;
 };
+// The seconds without any read of the pass landing after which a pass that waits for one gives up. Linux aborts an NVMe command after 30 s and
+// resets the controller after 60 s (then sends the command again): four minutes are left for the reset, so a drive that recovers is waited for.
+constexpr double kPfReadWait = 300;
 PfReadFail pf_read_fail() {
     PfReadFail f;
-    if (const char *v = getenv("STBL_PF_READ_FAIL"); v && v[0]) f.k = atol(v);
+    if (const char *v = getenv("STBL_PF_READ_FAIL"); v && v[0]) {
+        char *e;
+        f.k = strtol(v, &e, 10);
+        if (*e == ':') f.wait = atof(e + 1);
+    }
     return f;
 }
 
@@ -497,7 +506,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         pooled[key] = {slot, j};
         if (p.timing) issued.push_back(j);
         if (rf.k && !ahead && ++rf_n == rf.k) {  // STBL_PF_READ_FAIL
-            j->done.store(2);
+            if (rf.wait <= 0) j->done.store(2);
             return true;
         }
         {
@@ -516,11 +525,20 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         rd.cv.notify_one();
         if (rd.th.joinable()) rd.th.join();
     };
-    // the pass's wait for an expert read to land: a read not landed after 60 s gets one line (where it is), and the wait goes on
+    // the pass's wait for an expert read to land: a read not landed after 60 s gets one line (where it is), and the wait goes on; once no
+    // read of the pass has landed for kPfReadWait it ends (the pass fails; finish() still waits for the reads the drive holds: they write
+    // into their slots until they end)
     auto wait_read = [&](const PfReader::Job &j) {
         const auto t0 = std::chrono::steady_clock::now();
+        const double most = rf.wait > 0 ? rf.wait : kPfReadWait;
+        auto t1 = t0;  // the last landing seen
+        uint64_t landed = rd.reads.load();
         for (bool said = false; j.done.load() == 0;) {
             std::this_thread::yield();
+            if (const uint64_t r = rd.reads.load(); r != landed) landed = r, t1 = std::chrono::steady_clock::now();
+            if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count() > most)
+                throw std::runtime_error("expert read failed: layer " + std::to_string(j.layer) + "'s expert " + std::to_string(j.e) +
+                                         " did not land, and no read of the prefill has for " + std::to_string((int)most) + " s");
             if (!said && std::chrono::steady_clock::now() - t0 > std::chrono::seconds(60)) {
                 said = true;
                 std::lock_guard<std::mutex> lk(rd.mu);
