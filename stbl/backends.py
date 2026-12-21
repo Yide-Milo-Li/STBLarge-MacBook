@@ -1,0 +1,251 @@
+"""Which engine library this machine uses, decided in this one place for stblarge run, serve, doctor and list, stbl/run.py
+and scripts/bench_suite.py.
+
+BACKENDS is the table, one row a backend, in the order they are tried (CUDA, HIP, Vulkan; on macOS, Metal). A row:
+  name    what --backend and STBL_BACKEND call it
+  label   what the messages call it
+  system  the operating system it runs on, as platform.system() names it
+  lib     its library's file name in stbl/: libstbl.so for CUDA, libstbl-<name>.so for the others (.dylib on macOS)
+  build   the command that builds it ({stbl}: the library's directory)
+  device  what it runs on, as the messages name it
+  models  the model_types it runs (stbl/models/<model_type>/), or None for every one
+  probe   () -> (found, detail): whether such a device is here, without starting a GPU runtime in this process (a separate
+          program such as nvidia-smi, or the driver's files), within seconds; detail names the device, else why none was found
+  doctor  (doctor.Doctor) -> None: stblarge doctor's GPU line and the checks this kind of machine needs
+  hint    optional, (directory, built) -> None or one sentence more for the messages: not built, what its build lacks here;
+          built and not loading, what it needs at run time
+pick() looks at the libraries built here first, then at the devices: when one library is built (of those that run the model),
+it is the one used, and the probe only explains an error; of several, the first whose device is here, with a line naming
+the others. --lib PATH, else --backend NAME, else STBL_BACKEND=NAME: that library, or a stop that says why, never another."""
+
+import ctypes
+import functools
+import os
+import platform
+import shutil
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SYSTEM = platform.system()
+
+
+@functools.cache
+def nvidia_smi():
+    """[(name, compute capability, driver version)] of nvidia-smi, or a reason string."""
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return "nvidia-smi not found"
+    try:
+        r = subprocess.run([exe, "--query-gpu=name,compute_cap,driver_version", "--format=csv,noheader"], capture_output=True,
+                           text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"nvidia-smi: {type(e).__name__}"
+    if r.returncode:
+        return f"nvidia-smi exited {r.returncode}: {(r.stdout + r.stderr).strip().splitlines()[:1]}"
+    return [tuple(x.strip() for x in ln.split(",")) for ln in r.stdout.strip().splitlines() if ln.count(",") == 2]
+
+
+def nvidia(smi=None):
+    """CUDA's probe: the first GPU nvidia-smi lists (smi: its answer, else nvidia-smi is run)."""
+    gpus = nvidia_smi() if smi is None else smi
+    if isinstance(gpus, list) and gpus:
+        return True, f"{gpus[0][0]} (driver {gpus[0][2]})"
+    container = any(os.path.exists(p) for p in ("/.dockerenv", "/run/.containerenv"))
+    return False, (gpus or "nvidia-smi lists no GPU") + ("; in a container: docker run --gpus all" if container else "")
+
+
+def nvcc_hint(tree, built):
+    if built:
+        return "it needs the CUDA runtime it was built against"
+    cuda = os.environ.get("CUDA_HOME", "/usr/local/cuda")
+    if any(os.access(os.path.join(d, "nvcc"), os.X_OK) for d in [*os.environ.get("PATH", "").split(os.pathsep), os.path.join(cuda, "bin")]):
+        return None
+    return (f"it needs the CUDA toolkit's nvcc, and nvcc is neither on PATH nor in {cuda}/bin: install the CUDA toolkit, or give "
+            f"its directory as make -C {tree} CUDA_HOME=DIR")
+
+
+BACKENDS = [
+    {"name": "cuda", "label": "CUDA", "system": "Linux", "lib": "libstbl.so", "build": "make -C {stbl}", "device": "NVIDIA GPU",
+     "models": None, "probe": nvidia, "doctor": lambda d: d.gpu(), "hint": nvcc_hint},
+]
+
+
+def model_type(model):
+    """MODEL's model_type (a checkpoint directory, a Hugging Face repo id a model.json names, or None: the default checkpoint),
+    or None when it cannot be told here without the network."""
+    import model_registry
+    try:
+        d = os.path.expanduser(model) if model else model_registry.default_dir()
+        if os.path.isdir(d):
+            return model_registry.model_type(d)
+        return model_registry.by_repo(model)[0]
+    except (OSError, ValueError, SystemExit):
+        return None
+
+
+def row_of(lib, name=None):
+    """The backend of library file lib: the one named, else the one whose file name it has, else the first."""
+    return (next((b for b in BACKENDS if b["name"] == name), None) or next((b for b in BACKENDS if b["lib"] == os.path.basename(lib)), None)
+            or BACKENDS[0])
+
+
+class Pick:
+    """What pick() found: row and lib (None: none to use, why() says why and fixes() what to do); note, the line to print when
+    the library picked is not the only one that runs here."""
+
+    def __init__(self, where, system, model, probe):
+        self.where, self.system, self.model, self._probe = where, system, model, probe
+        self.rows = [b for b in BACKENDS if b["system"] == system]
+        self.row = self.lib = self.note = self.stop = self.named = None
+        self.seen, self._t = {}, False
+
+    def path(self, b):
+        return os.path.join(self.where, b["lib"])
+
+    def built(self, b):
+        return os.path.isfile(self.path(b))
+
+    def hw(self, b):
+        if b["name"] not in self.seen:
+            self.seen[b["name"]] = self._probe(b)
+        return self.seen[b["name"]]
+
+    def model_type(self):
+        if self._t is False:
+            self._t = model_type(self.model)
+        return self._t
+
+    def runs(self, b):
+        return b["models"] is None or self.model_type() is None or self.model_type() in b["models"]
+
+    def build(self, b):
+        hint = b.get("hint") and b["hint"](self.where, False)
+        return b["build"].format(stbl=self.where) + (f"; {hint}" if hint else "")
+
+    def device(self, b):
+        found, detail = self.hw(b)
+        return f"{b['device']}: {detail}" if found else f"no {b['device']} found ({detail})"
+
+    def only(self, b):
+        return f"it runs {', '.join(b['models'])} only, and this is {self.model_type()}"
+
+    def state(self, b):
+        """A backend's line in why(): built or not (and how), its device, the models it runs when this one is not of them."""
+        return (f"{b['label']}: {self.path(b)} " + ("is built" if self.built(b) else f"is not built ({self.build(b)})")
+                + f"; {self.device(b)}" + ("" if self.runs(b) else f"; {self.only(b)}"))
+
+    def why(self):
+        if self.stop:
+            return f"{self.stop} (nothing was downloaded or loaded). More: stblarge doctor"
+        if not self.rows:
+            return (f"no engine library runs on {self.system}: " + "; ".join(f"the {b['label']} engine runs on {b['system']}" for b in BACKENDS)
+                    + " (nothing was downloaded or loaded)")
+        return "\n  ".join(["no engine library for this machine (nothing was downloaded or loaded):", *map(self.state, self.rows)]) + \
+            "\nMore: stblarge doctor"
+
+    def fixes(self):
+        """What to run when none was picked: building the libraries of the devices found here, else of every backend here."""
+        if self.stop:
+            b = next((x for x in self.rows if x["name"] == self.named[1]), None)
+            return self.build(b) if b and not self.built(b) else None
+        todo = [b for b in self.rows if not self.built(b) and self.runs(b)]
+        todo = [b for b in todo if self.hw(b)[0]] or todo
+        return " or ".join(self.build(b) + (f" ({b['label']})" if len(todo) > 1 else "") for b in todo) or None
+
+    def line(self):
+        """stblarge list's engine line: the library picked, else why none and what to build."""
+        if self.lib:
+            return f"{self.row['label']} ({self.lib})"
+        if self.stop or not self.rows:
+            return self.stop or f"none runs on {self.system} (" + "; ".join(f"the {b['label']} engine runs on {b['system']}" for b in BACKENDS) + ")"
+        return "none built for this machine" + (f": {self.fixes()}" if self.fixes() else f" ({'; '.join(map(self.state, self.rows))})")
+
+    def summary(self):
+        """stblarge doctor's engine line: each backend of this system, and the one picked."""
+        each = [f"{b['label']}: {'built' if self.built(b) else 'not built'}, {self.device(b)}" + ("" if self.runs(b) else f", {self.only(b)}")
+                for b in self.rows]
+        if self.row:
+            each.append(f"Picked: {self.row['label']}" + (f" ({self.named[0]})" if self.named else ""))
+        return ". ".join(each) if each else f"no backend runs on {self.system}"
+
+
+def pick(lib=None, backend=None, model=None, env=None, where=None, system=None, probe=None, look=False):
+    """The engine library to use: lib (--lib) as given; else the backend named (--backend, else env's STBL_BACKEND), when it is
+    built, runs the model and its device is here; else of the libraries built for this system that run the model, the only
+    one, or the first whose device is here. model: MODEL as run and serve take it (its model_type found when a row lists
+    models). where: the libraries' directory (default stbl/); probe: (row) -> (found, detail), default the row's; look: probe
+    every backend (doctor)."""
+    env = os.environ if env is None else env
+    p = Pick(where or HERE, system or SYSTEM, model, probe or (lambda b: b["probe"]()))
+    name = backend or env.get("STBL_BACKEND") or None
+    if lib:
+        p.lib, p.row = lib, row_of(lib, name)
+        return p
+    if name:
+        src = f"--backend {name}" if backend else f"STBL_BACKEND={name}"
+        p.named = (src, name)
+        b = next((x for x in BACKENDS if x["name"] == name), None)
+        if b is None:
+            p.stop = f"{src}: no such backend (stbl/backends.py has {', '.join(x['name'] for x in BACKENDS)})"
+        elif b["system"] != p.system:
+            p.stop = f"{src}: the {b['label']} engine runs on {b['system']}, and this is {p.system}"
+        elif not p.built(b):
+            p.stop = f"{src}: {p.path(b)} is not built: {p.build(b)}"
+        elif not p.runs(b):
+            p.stop = f"{src}: {p.only(b)}"
+        elif not p.hw(b)[0]:
+            p.stop = f"{src}: {p.device(b)}, which the {b['label']} engine runs on"
+        else:
+            p.row = b
+    else:
+        can = [b for b in p.rows if p.built(b) and p.runs(b)]
+        here = can if len(can) == 1 else [b for b in can if p.hw(b)[0]]
+        if here:
+            p.row = here[0]
+        if len(here) > 1:
+            p.note = (f"engine: {p.row['label']} ({p.path(p.row)}); " + ", ".join(f"{b['label']} ({p.path(b)})" for b in here[1:])
+                      + f" can run here too: --backend {here[1]['name']} (or STBL_BACKEND={here[1]['name']}) picks it")
+    if p.row:
+        p.lib = p.path(p.row)
+    if look:
+        for b in p.rows:
+            p.hw(b)
+    return p
+
+
+def add_args(ap):
+    """run's and serve's --lib and --backend."""
+    ap.add_argument("--lib", metavar="SO", help="the engine library to load (default: the one this machine uses, stbl/backends.py)")
+    ap.add_argument("--backend", metavar="NAME", help=f"the engine library of this backend ({', '.join(b['name'] for b in BACKENDS)}): "
+                    "it, or a stop that says why (default: STBL_BACKEND, else the one built for this machine's device)")
+
+
+def choose(lib=None, backend=None, model=None):
+    """pick()'s library for run, serve, run.py and bench_suite.py, its note on stderr; none: a stop that says why (SystemExit)."""
+    p = pick(lib, backend, model)
+    if p.lib is None:
+        sys.exit("stblarge: " + p.why())
+    if p.note:
+        print("stblarge: " + p.note, file=sys.stderr, flush=True)
+    return p.lib
+
+
+def check(lib, backend=None):
+    """Before a model is fetched, converted or loaded: the engine library is there and loads; else why, and what to do
+    (SystemExit), in the words of its backend (row_of)."""
+    try:
+        ctypes.CDLL(lib)
+    except OSError as e:
+        b, tree = row_of(lib, backend), os.path.dirname(os.path.abspath(lib))
+        build = b["build"].format(stbl=tree)
+        hint = b.get("hint") and b["hint"](tree, os.path.isfile(lib))
+        if not os.path.isfile(lib):
+            sys.exit(f"stblarge: the engine library {lib} is not built: build it with {build} (nothing was downloaded or loaded)"
+                     + (f"; {hint}" if hint else ""))
+        found, detail = b["probe"]()
+        if found:
+            sys.exit(f"stblarge: the engine library {lib} does not load ({e}): build it again on this machine, with {build}"
+                     + (f" ({hint})" if hint else ""))
+        sys.exit(f"stblarge: the engine library {lib} does not load ({e}); no {b['device']} found ({detail}), which the {b['label']} "
+                 f"engine runs on. If one is there, build it again on this machine, with {build}")
