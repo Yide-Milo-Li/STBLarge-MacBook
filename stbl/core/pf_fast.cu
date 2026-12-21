@@ -87,7 +87,8 @@ enum : uint64_t {
     kPfpAttn3 = (uint64_t)1 << 40,     // A: with K and h, K's attention with the BF16 output through kernels_pfattn3.cu: QK by ldmatrix over 512 dims
                                        // unrolled, the two halves of the heads' softmax behind named barriers (every bit of K's)
     kPfpEncPass = (uint64_t)1 << 41,   // E: with b and p, the layer's router and the read-ahead router on one BF16 conversion of their input
-                                       // (pff_x16_keep); with D and Q, the shared expert's SwiGLU straight into w2's input codes (every bit the same)
+                                       // (pff_x16_keep); with D and Q, the shared expert's SwiGLU, and with T wo_a's output, straight into
+                                       // the next linear's input codes (every bit the same)
 };
 constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPS-BRQHW13DJTCXZKGUAE";
 // The parts that change no output bit of what they sit on: in every mode, 0 too (STBL_PF_PLAIN takes any of them away).
@@ -1070,6 +1071,21 @@ bool pff_swiglu_linear(stbl_model *m, const Linear &l, float *y, const void *g16
     g_pff.fast++;
     return true;
 }
+// E: pff_h_gemm16, then FP8 linear l on its rows (pff_encq_in16), wo_a's GEMM writing l's input codes itself (stbl_pf_mx8d_rq) into room
+// [n][rows] and the scale bytes after it (n * rows * 33 / 32 bytes; not keep 0 and 1, which hold wo_a's own input). False (nothing queued).
+bool pff_h_gemm_rq(stbl_model *m, const Linear &l, void *room, const void *w, const void *s, int ldx, int rows, int k, int n, int group_rows) {
+    if (!pff_part(kPfpEncPass) || !pff_part(kPfpMx8d) || rows != l.k || !pff_encq16_ok(m, l, n) || !stbl_pf_fp8n_ok(l.w, room, l.k, l.rows, l.k, n, 0) ||
+        !stbl_pf_mx8d_rq((uint8_t *)room, w, s, (const uint8_t *)g_pff.keep[0], (const uint8_t *)g_pff.keep[1], ldx, rows, k, n, group_rows, m->st))
+        return false;
+    g_pff.fast++;
+    return true;
+}
+void pff_rq_linear(stbl_model *m, const Linear &l, float *y, const void *room, int n) {
+    const uint8_t *xc = (const uint8_t *)room;
+    if (!pff_fp8n_codes(m, y, l.w, l.s, xc, xc + (size_t)n * l.k, l.k, l.rows, l.k, n, true, 0))
+        throw std::runtime_error("STBL_PF_PARTS E: the FP8 linear refused the codes it was checked for");
+    g_pff.fast++;
+}
 // D: two FP8 linears on the same FP8-quantized input x [n][k] (the shared expert's w1 and w3, round_out), one encoding (stbl_pf_w16_enc, as j)
 // and their outputs in BF16 into g16 and u16. X: xc0 / xs0 not null, x's codes and scales [n][k], [n][k / 32] by the same expressions (the routed
 // experts', kernels_pfkxr.cu), read as they are: no encoding here. False (nothing written there): the caller runs them as before.
@@ -1299,6 +1315,8 @@ int pff_h_gemm16(stbl_model *, void *, const void *, const void *, int, int, int
 bool pff_encq16_ok(stbl_model *, const Linear &, int) { return false; }
 bool pff_encq_in16(stbl_model *, const Linear &, float *, const void *, int, bool) { return false; }
 bool pff_swiglu_linear(stbl_model *, const Linear &, float *, const void *, const void *, float, int) { return false; }
+bool pff_h_gemm_rq(stbl_model *, const Linear &, void *, const void *, const void *, int, int, int, int, int) { return false; }
+void pff_rq_linear(stbl_model *, const Linear &, float *, const void *, int) {}
 bool pff_pair16(stbl_model *, const Linear &, const Linear &, void *, void *, const float *, int, const uint8_t * = nullptr, const uint8_t * = nullptr) {
     return false;
 }

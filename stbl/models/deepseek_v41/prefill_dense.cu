@@ -579,8 +579,10 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
         stbl_act_quant_fp8(d.o, sn * (int)qd, m->st);
     }
     pf_mark(m, p, 15);
-    int low16 = 0;  // D: 2 when wo_a's output is in BF16 in d.low's room (wo_b's codes then come from it)
-    if (hx && pff_encq16_ok(m, ds_of(l)->wo_b, sn)) {
+    int low16 = 0;  // D: 2 when wo_a's output is in BF16 in d.low's room (wo_b's codes then come from it); E: 3 when wo_b's codes are there
+    if (hx && pff_h_gemm_rq(m, ds_of(l)->wo_b, d.low, ds_of(l)->wo_a8, ds_of(l)->wo_a8s, (int)qd, orows, ogk, sn, ds_of(c)->o_rank)) {
+        low16 = 3;
+    } else if (hx && pff_encq16_ok(m, ds_of(l)->wo_b, sn)) {
         low16 = pff_h_gemm16(m, d.low, ds_of(l)->wo_a8, ds_of(l)->wo_a8s, (int)qd, orows, ogk, sn, ds_of(c)->o_rank);
     } else if (hx) {
         pff_h_gemm(m, d.low, ds_of(l)->wo_a8, ds_of(l)->wo_a8s, (int)qd, orows, ogk, sn, true, ds_of(c)->o_rank);
@@ -594,7 +596,9 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
         stbl_pf_strided(d.low, ds_of(l)->wo_a.w, 1, nullptr, d.o, (int)qd, ds_of(c)->o_groups * ds_of(c)->o_rank, ds_of(c)->o_groups * ds_of(c)->o_rank,
                         (int)qd / ds_of(c)->o_groups, sn, 1, ds_of(c)->o_rank, m->st);
     pf_mark(m, p, 16);
-    if (low16 == 2) {
+    if (low16 == 3) {
+        pff_rq_linear(m, ds_of(l)->wo_b, p.sub_out, d.low, sn);
+    } else if (low16 == 2) {
         if (!pff_encq_in16(m, ds_of(l)->wo_b, p.sub_out, d.low, sn, true)) throw std::runtime_error("STBL_PF_PARTS D: wo_b refused the BF16 input it was checked for");
     } else if (!pff_encq(m, ds_of(l)->wo_b, p.sub_out, d.low, sn, true)) pf_linear(m, p, ds_of(l)->wo_b, p.sub_out, d.low, sn, true);  // (Q: as wq_b)
     pf_mark(m, p, 17);

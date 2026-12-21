@@ -11,8 +11,9 @@
 // ldmatrix.x4 (the 16-byte column XOR'd by the row's address bits 7..9); after a stage's reads each compute lane runs a proxy fence
 // (fence.proxy.async: its shared-memory reads ordered before the next tensor copies into the stage, async-proxy writes), then the warp lets
 // the stage go (empty mbarrier, 4 arrivals). The epilogue goes through each warp's 8 KiB of shared memory and 2D tensor stores (clipped at
-// n), in flight while the next tile computes. The two instances: 0x69ca (BF16 output, each the BF16 value of the FP32 one) and 0x69c2 (FP32
-// output, rounded to BF16 when round_out).
+// n), in flight while the next tile computes. The instances: 0x69ca (BF16 output, each the BF16 value of the FP32 one), 0x69c2 (FP32
+// output, rounded to BF16 when round_out) and 0xe9ca (STBL_PF_PARTS E: 0x69ca's values as the codes and scale bytes kernels_pfw16.cu's k_w16_rq
+// gives them, a block of 32 rows being one half of a warp's epilogue).
 // A compile unit with arch-specific instructions (arch_a.mk), linked after everything else; nothing else calls its kernels, and the decode
 // path never does. Host side: the tensor maps are encoded per call and the last 8 kept (under a lock: callers on several threads are safe);
 // the kernels take them by value (__grid_constant__).
@@ -43,15 +44,16 @@ namespace w8d {
 constexpr int kBN = 128, kKS = 128, kNB = kKS / 32;
 // The layout from a 1024-aligned base: the stages' tiles (inputs BM x 128 bytes, then the weights' 128 x 128), the stages' scale words (BM
 // positions, 4 weight tiles), the full and empty mbarriers, each compute warp's 8 KiB for the epilogue. CFG: 2 persistent, 8 BF16 output,
-// 0x80 the epilogue by tensor stores, 0x800 the scale words committed and waited for, 0x2000 the loads to .shared::cta, 0x4000 the proxy fence.
+// 0x80 the epilogue by tensor stores, 0x800 the scale words committed and waited for, 0x2000 the loads to .shared::cta, 0x4000 the proxy fence,
+// 0x8000 (with 8) the output as E4M3 codes and UE8M0 bytes.
 template <int CFG>
 struct DL {
-    static constexpr bool B16 = (CFG & 8) != 0;
+    static constexpr bool B16 = (CFG & 8) != 0, RQ = (CFG & 0x8000) != 0;
     static constexpr int BM = 128, NS = 2, NCW = 4, PT = 32, THREADS = 32 * NCW + PT;
     static constexpr int TX = BM * 128, TS = TX + 128 * 128, OffSC = NS * TS, SCB = BM * 4 + 16, OffBar = OffSC + NS * SCB;
     static constexpr int OffStg = (OffBar + 2 * NS * 8 + 127) & ~127, Layout = OffStg + NCW * 8192;
     static constexpr int Smem = Layout + 1024 <= 101376 ? Layout + 1024 : 101376;  // the slack for the 1024-alignment, as far as it fits
-    static_assert((CFG == 0x69ca || CFG == 0x69c2) && Layout <= 101376 && TS % 1024 == 0 && SCB % 16 == 0, "mx8d: the two instances' layout");
+    static_assert((CFG == 0x69ca || CFG == 0x69c2 || CFG == 0xe9ca) && Layout <= 101376 && TS % 1024 == 0 && SCB % 16 == 0, "mx8d: the instances' layout");
 };
 
 struct Args {
@@ -396,6 +398,67 @@ __device__ __forceinline__ void epilogue_tma(const Args &a, const CUtensorMap *t
     }
 }
 
+// epilogue_tma of 0xe9ca: each half's 32 rows of a position are a block of 32, held by a quad (8 values a lane): k_w16_rq's expressions on their
+// BF16 values, the codes through the half's buffer (32 bytes a position) and a tensor store into a.y [n][rows], the two halves' scale bytes
+// together into the rows' [n][rows / 32] that follow the codes.
+__device__ __forceinline__ float quad_max(float v) {
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
+    return fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
+}
+__device__ __forceinline__ void epilogue_rq(const Args &a, const CUtensorMap *ty, const float (&acc)[4][8][4], uint8_t *stg, int r0, int c0, int wp, int ww,
+                                            int lane) {
+    const int g = lane >> 2, t = lane & 3;
+    uint8_t *ys = (uint8_t *)a.y + (size_t)a.n * a.rows;
+    uint32_t sbs[8];
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+        uint8_t *buf = stg + h * 4096;
+        if (lane == 0) bulk_wait_read<1>();
+        __syncwarp();
+#pragma unroll
+        for (int mt = 0; mt < 4; mt++)
+#pragma unroll
+            for (int hh = 0; hh < 2; hh++) {
+                const int p = mt * 16 + g + 8 * hh, pos = c0 + wp * 64 + p;
+                float v[8], x = 0.f;
+#pragma unroll
+                for (int i = 0; i < 8; i++) v[i] = bf16r(acc[mt][4 * h + (i >> 1)][2 * hh + (i & 1)]), x = fmaxf(x, fabsf(v[i]));
+                const float amax = fmaxf(quad_max(x), 1e-4f);  // quant8_warp
+                const float sc = pow2_ceil(amax * (1.0f / 448.0f));
+                x = 0.f;
+#pragma unroll
+                for (int i = 0; i < 8; i++) v[i] = bf16r(e4m3_round(fminf(fmaxf(v[i] / sc, -448.f), 448.f)) * sc), x = fmaxf(x, fabsf(v[i]));
+                const float m = quad_max(x);  // mx8_enc
+                uint32_t sb = 127;
+                float inv = 0.f;
+                if (!(m <= 3.4028235e38f)) {
+                    sb = 255;
+                } else if (m > 0.f) {
+                    int e = (int)((__float_as_uint(m) >> 23) & 0xffu) - 127 - 8;
+                    e = max(e, -126);
+                    if (__fmul_rn(m, __uint_as_float((uint32_t)(127 - e) << 23)) > 448.f) e++;
+                    inv = __uint_as_float((uint32_t)(127 - e) << 23);
+                    sb = (uint32_t)(e + 127);
+                }
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    uint32_t c[2];
+#pragma unroll
+                    for (int i = 0; i < 2; i++) c[i] = inv != 0.f ? __nv_fp8_e4m3(__fmul_rn(v[2 * j + i], inv)).__x : (__float_as_uint(v[2 * j + i]) >> 24) & 0x80u;
+                    *(uint16_t *)(buf + p * 32 + j * 8 + 2 * t) = (uint16_t)(c[0] | c[1] << 8);
+                }
+                if (h == 0) sbs[2 * mt + hh] = sb;
+                else if (t == 0 && pos < a.n) *(uint16_t *)(ys + (size_t)pos * (a.rows / 32) + (r0 + ww * 64) / 32) = (uint16_t)(sbs[2 * mt + hh] | sb << 8);
+            }
+        fence_async_smem();
+        __syncwarp();
+        if (lane == 0) {
+            tma_store2d(ty, r0 + ww * 64 + h * 32, c0 + wp * 64, buf);
+            bulk_commit();
+        }
+    }
+}
+
 // grid: at most one CTA an SM, each taking every gridDim.x-th tile; DL<CFG>::THREADS threads, DL<CFG>::Smem bytes. The producer (warp NCW)
 // fills stage q % NS once the compute warps let it go: lane 0 the expected bytes and the two tensor copies, every lane its scale words by
 // cp.async, committed and waited for before its arrival (full: 1 + 32 arrivals); each compute warp lets a stage go after its MMAs and every
@@ -464,7 +527,8 @@ __global__ void __launch_bounds__(DL<CFG>::THREADS, 1)
             __syncwarp();
             if (lane == 0) bar_arrive(empty + buf);
         }
-        epilogue_tma<L::B16>(a, &ty, acc, sm + L::OffStg + warp * 8192, wt * 128, pt * L::BM, wp, ww, lane);
+        if constexpr (L::RQ) epilogue_rq(a, &ty, acc, sm + L::OffStg + warp * 8192, wt * 128, pt * L::BM, wp, ww, lane);
+        else epilogue_tma<L::B16>(a, &ty, acc, sm + L::OffStg + warp * 8192, wt * 128, pt * L::BM, wp, ww, lane);
     }
     if (lane == 0) bulk_wait_all();
 }
@@ -531,15 +595,15 @@ int run_d(const Args &a0, const float *x, cudaStream_t st) {
     CUtensorMap tx, tw, ty;
     if (!tmap2d(&tx, CU_TENSOR_MAP_DATA_TYPE_UINT8, a.xc, (uint64_t)a.ldx, (uint64_t)a.n, (uint64_t)a.ldx, kKS, L::BM, CU_TENSOR_MAP_SWIZZLE_128B) ||
         !tmap2d(&tw, CU_TENSOR_MAP_DATA_TYPE_UINT8, a.w, (uint64_t)a.k, (uint64_t)a.rows, (uint64_t)a.k, kKS, kBN, CU_TENSOR_MAP_SWIZZLE_128B) ||
-        !tmap2d(&ty, L::B16 ? CU_TENSOR_MAP_DATA_TYPE_BFLOAT16 : CU_TENSOR_MAP_DATA_TYPE_FLOAT32, a.y, (uint64_t)a.rows, (uint64_t)a.n,
-                (uint64_t)a.rows * (L::B16 ? 2 : 4), 32, 64, CU_TENSOR_MAP_SWIZZLE_NONE))
+        !tmap2d(&ty, L::RQ ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : L::B16 ? CU_TENSOR_MAP_DATA_TYPE_BFLOAT16 : CU_TENSOR_MAP_DATA_TYPE_FLOAT32, a.y, (uint64_t)a.rows,
+                (uint64_t)a.n, (uint64_t)a.rows * (L::RQ ? 1 : L::B16 ? 2 : 4), 32, 64, CU_TENSOR_MAP_SWIZZLE_NONE))
         return 0;
     if (x) stbl_pf_w16_enc(x, (uint8_t *)a.xc, (uint8_t *)a.xs, (int)((size_t)a.n * a.ldx / 32), st);
     launch(mx8d_gemm<CFG>, dim3((unsigned)min(a.tiles, pf_raster_sms())), L::THREADS, L::Smem, st, a, tx, tw, ty);
     static std::atomic<bool> said{false};
     if (!said.exchange(true))
         fprintf(stderr, "stbl: STBL_PF_PARTS T: W's GEMMs through kernels_pfmx8d.cu (%s output, persistent tensor-copy tiles, every bit of W's; said once)\n",
-                L::B16 ? "BF16" : "FP32");
+                L::RQ ? "FP8 codes" : L::B16 ? "BF16" : "FP32");
     return 1;
 }
 
@@ -550,7 +614,7 @@ int run(void *y, const void *w, const void *s, const uint8_t *xc, const uint8_t 
     a.w = (const uint8_t *)w, a.ws = (const uint8_t *)s, a.xc = xc, a.xs = xs, a.y = y;
     a.rows = rows, a.k = k, a.n = n, a.ldx = ldx, a.group_rows = group_rows, a.round_out = round_out, a.ntw = rows / kBN;
     pf_raster_for(rows, k, ldx, n, a.order, a.panel);
-    return b16 ? run_d<0x69ca>(a, x, st) : run_d<0x69c2>(a, x, st);
+    return b16 == 2 ? run_d<0xe9ca>(a, x, st) : b16 ? run_d<0x69ca>(a, x, st) : run_d<0x69c2>(a, x, st);
 }
 
 }  // namespace w8d
@@ -568,6 +632,12 @@ int stbl_pf_mx8d_codes(void *y, const void *w, const void *s, const uint8_t *xc,
 
 // stbl_pf_mx8w (W's, kernels_pfmx8w.cu) on mx8d_gemm: x's codes into xc / xs (mx8_enc's), then the GEMM with FP32 output. 0: as
 // stbl_pf_mx8d_codes, nothing written.
+// stbl_pf_mx8d_rq (STBL_PF_PARTS E): stbl_pf_mx8d_codes (b16 1), then stbl_pf_w16_rq on its rows, in one kernel: yc [n][rows] codes with their
+// scale bytes [n][rows / 32] right after them.
+int stbl_pf_mx8d_rq(uint8_t *yc, const void *w, const void *s, const uint8_t *xc, const uint8_t *xs, int ldx, int rows, int k, int n, int group_rows,
+                    cudaStream_t st) {
+    return w8d::run(yc, w, s, xc, xs, ldx, rows, k, n, 1, group_rows, 2, nullptr, st);
+}
 int stbl_pf_mx8d(float *y, const void *w, const void *s, const float *x, int ldx, int rows, int k, int n, int round_out, int group_rows, uint8_t *xc,
                  uint8_t *xs, cudaStream_t st) {
     return w8d::run(y, w, s, xc, xs, ldx, rows, k, n, round_out, group_rows, 0, x, st);

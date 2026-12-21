@@ -650,6 +650,8 @@ int stbl_pf_w16_attn(float *out, const void *q16, const float *cs, int rope, con
 // nothing written).
 int stbl_pf_mx8d_codes(void *y, const void *w, const void *s, const uint8_t *xc, const uint8_t *xs, int ldx, int rows, int k, int n, int round_out,
                        int group_rows, int b16, cudaStream_t st);
+int stbl_pf_mx8d_rq(uint8_t *yc, const void *w, const void *s, const uint8_t *xc, const uint8_t *xs, int ldx, int rows, int k, int n, int group_rows,
+                    cudaStream_t st);  // STBL_PF_PARTS E: b16 1's rows as stbl_pf_w16_rq's codes [n][rows], then its scale bytes [n][rows / 32]
 int stbl_pf_mx8d(float *y, const void *w, const void *s, const float *x, int ldx, int rows, int k, int n, int round_out, int group_rows, uint8_t *xc,
                  uint8_t *xs, cudaStream_t st);
 // STBL_PF_PARTS K (models/deepseek_v41/kernels_pfattn2.cu, linked last): stbl_pf_w16_attn with flags (1 K, 2 Y: the output in BF16, 8 T, 16 E;
