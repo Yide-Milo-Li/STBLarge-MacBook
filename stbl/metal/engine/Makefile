@@ -1,4 +1,9 @@
 STBL := ../..
+# The session tests deliberately detect sibling measurements, including the
+# stand-ins used by other goals. Keep the busy-machine check enabled.
+ifneq ($(filter test-session test-suite-session test-faults,$(MAKECMDGOALS)),)
+.NOTPARALLEL:
+endif
 BUILD := ../../build/metal/decode
 TEST := ../../../tests/metal/decode
 MODEL := ../../models/qwen4_moe/metal
@@ -117,7 +122,8 @@ $(BUILD)/test_dense: $(TEST)/test_dense.cpp $(DENSE) ../compute/dispatcher.mm $(
 # The gated residual on the device. With CKPT and IDS (token IDs, one a line) also every site of
 # the checkpoint on the host decode's vectors.
 test-dense: $(BUILD)/test_dense
-	"$<" $(DENSE_KERNELS) $(if $(CKPT),--ckpt "$(CKPT)" --ids "$(IDS)" $(if $(POSITIONS),--positions $(POSITIONS)))
+	"$<" $(DENSE_KERNELS) $(if $(CKPT),--ckpt "$(CKPT)" --ids "$(IDS)" $(if $(POSITIONS),--positions $(POSITIONS))) \
+	    $(if $(filter command line,$(origin COLUMNS)),--columns "$(COLUMNS)" --column-library ../compute/kernels_columns.metal)
 
 $(BUILD)/test_rows: $(TEST)/test_rows.cpp $(ROWS) $(HEADERS) Makefile | $(BUILD)
 	$(CXX) $(FLAGS) $< $(ROWS) -o "$@"
@@ -140,10 +146,20 @@ $(BUILD)/decode: $(TEST)/decode.cpp $(DECODER) ../compute/dispatcher.mm $(HEADER
 # Whole tokens on the device from the token IDs in IDS (one a line). MODE=correct checks every
 # operation of every CHECK_EVERY'th position against the host reference; MODE=time times the
 # tokens. ARGS passes further options of tests/metal/decode/decode.cpp.
+ifneq ($(strip $(FORWARD)$(ROLLBACK)$(DRAFT)),)
+# This path checks the actual library. Unsupported rollback and drafting must fail
+# here, even if a single-position decode would have produced the same tokens.
+decode: $(BUILD)/libstbl_metal.so
+	test -n "$(CKPT)" && test -n "$(IDS)" && test "$(or $(MODE),correct)" = correct
+	STBL_METAL_ROOT="$(abspath $(STBL))" python3 -B $(TEST)/check_forward.py --lib "$<" --ckpt "$(CKPT)" --ids "$(IDS)" \
+	    --forward "$(or $(FORWARD),8)" --rollback "$(or $(ROLLBACK),none)" --draft "$(or $(DRAFT),0)" \
+	    $(if $(TOKENS),--tokens $(TOKENS)) $(ARGS)
+else
 decode: $(BUILD)/decode
 	test -n "$(CKPT)" && test -n "$(IDS)"
 	"$<" $(DENSE_KERNELS) --ckpt "$(CKPT)" --ids "$(IDS)" --mode $(or $(MODE),correct) \
 	    $(if $(TOKENS),--tokens $(TOKENS)) $(if $(CHECK_EVERY),--check-every $(CHECK_EVERY)) $(ARGS)
+endif
 
 # The decoder's faults, one a run, over the first tokens of IDS: a slot load that fails, ends
 # short, returns other bytes or stalls (at position 0, where no expert is cached), a row read
@@ -163,7 +179,8 @@ faults-run:
 	    wait:1:$(FAULT_LAYER) wait:1:0 nonfinite:0:0; do \
 	    $(FAULT_RUN) --fault-routes "$(FAULT_DIR)/routes" --fault $$f; done
 	set -e; for f in read_error:0:0 short_read:0:0 flip:0:0 "stall:0:0:1500 --slot-wait 300" wait:0:1; do \
-	    $(FAULT_RUN) --oracle "$(FAULT_DIR)/routes" --fault-routes "$(FAULT_DIR)/routes" --fault $$f; done
+	    $(FAULT_RUN) --oracle "$(FAULT_DIR)/routes" --fault-routes "$(FAULT_DIR)/routes" --fault $$f; \
+	    $(FAULT_RUN) --prefetch-fill --fault-routes "$(FAULT_DIR)/routes" --fault $$f; done
 	set -e; for f in stall:0:$(FAULT_LAYER):400 row_stall:1:0:400 early_release:1:$(FAULT_LAYER); do \
 	    $(FAULT_RUN) --fault-routes "$(FAULT_DIR)/routes" --fault $$f --digest "$(FAULT_DIR)/faulted"; \
 	    cmp "$(FAULT_DIR)/clean" "$(FAULT_DIR)/faulted"; done
@@ -247,13 +264,13 @@ test-suite-entry: | $(BUILD)
 	python3 -B $(TEST)/test_suite_entry.py --tmp $(BUILD)/suite-entry-test
 
 # The session script of checks 1 and 2 (tests/metal/decode/run_suite_session.py) against
-# stand-ins for the suite, run.py and compare.py: Python and git only.
+# stand-ins for the suite, run.py and compare.py. NumPy enables the logit checks.
 test-suite-session: | $(BUILD)
 	python3 -B $(TEST)/test_suite_session.py --tmp $(BUILD)/suite-session-test
 
 # Checks 1 and 2 of CONTRIBUTING.md on the installed library (make install), recorded in SESSION:
 # the revision, the machine, the settings, and for check 2 two rounds of both samples in
-# alternating order without drafts. CKPT and BENCH are absolute paths; BENCH is the sample
+# alternating order. ARGS=--compare-drafts pairs both modes. CKPT and BENCH are absolute paths. BENCH is the sample
 # directory of `scripts/bench_suite.py fetch` and `build` for this model. A new session needs a
 # new SESSION directory.
 SESSION ?= $(abspath $(BUILD))/suite-session

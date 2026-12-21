@@ -179,10 +179,14 @@ def read_run(directory, name, paired=False):
         turns, hist = stats.get("turns", []), stats.get("verify_n_hist", [])
         passes = sum(t["passes"] for t in turns)
         if (not passes or len(hist) != 8 or any(type(x) is not int or x < 0 for x in hist) or sum(hist) != passes or
-                stats.get("nospec") and any(hist[1:]) or len(turns) != len(ids["gen_ids"]) or
+                any(type(t["passes"]) is not int or t["passes"] < 0 for t in turns) or
+                (stats.get("nospec") and any(hist[1:])) or len(turns) != len(ids["gen_ids"]) or
+                len(ids["fed_ids"]) != len(turns) or stats["name"] != name or ids["name"] != name or
                 stats["gen_tokens"] != sum(map(len, ids["gen_ids"]))):
             raise Refused(f"{name}: inconsistent draft counters or token counts")
         extra = {"passes": passes, "tokens_per_pass": stats["tokens_per_pass"], "verified_drafts": sum(i * n for i, n in enumerate(hist))}
+        if extra["tokens_per_pass"] != round((stats["gen_tokens"] - len(turns)) / passes, 3):
+            raise Refused(f"{name}: wrong tokens per pass")
         for key in ("draft_ms", "verify_ms", "draft_misses_per_pass"):
             extra[key] = round(sum(t[key] * t["passes"] for t in turns) / passes, 4)
         if any(not math.isfinite(x) or x < 0 for x in extra.values()):
@@ -237,6 +241,8 @@ def run(a):
         settings[name] = value
     paired = a.compare_drafts
     if paired:
+        # The schedule owns both switches, even if the parent shell was used
+        # for an earlier no-draft benchmark.
         for key in ("SUITE_NOSPEC", "STBL_DSPARK"):
             settings.pop(key, None)
     if settings.get("SUITE_NOSPEC", "1") in ("", "0") or settings.get("SUITE_REPLAY") or settings.get("SUITE_WARM"):
@@ -275,9 +281,12 @@ def run(a):
             if record["exit"] != 0:
                 raise Refused(f"the run of {name} in round {r} failed: {text.strip()[-400:]}")
             record.update(read_run(directory, name, paired))
-            if not valid_rate(record) or record["nospec"] == draft or record["library"] != relative:
-                raise Refused(f"the run of {name} in round {r} has no decode rate or ran with drafts in the wrong mode or library")
-            print(f"round {r} {name}: {record['decode_tok_s']} tok/s over {record['gen_tokens']} tokens, {record['seconds']} s", flush=True)
+            if record["nospec"] == draft:
+                raise Refused(f"{name} ran without drafts" if draft else f"{name} ran with drafts")
+            if not valid_rate(record) or record["library"] != relative:
+                raise Refused(f"the run of {name} in round {r} has no valid decode rate or used another library")
+            suffix = (" drafts on" if draft else " drafts off") if paired else ""
+            print(f"round {r} {name}{suffix}: {record['decode_tok_s']} tok/s over {record['gen_tokens']} tokens, {record['seconds']} s", flush=True)
         report["environment"]["power_at_end"] = environment()["power"]
         report["summary"] = summarize(report)
     finally:
@@ -366,7 +375,8 @@ def check_arrays(path, tokens):
     import numpy as np
     with np.load(path, allow_pickle=False) as data:
         ids, logits = data["ids"], data["logits"]
-        if (ids.shape != (tokens,) or logits.ndim != 2 or logits.shape[0] != tokens or not logits.shape[1]
+        if (data["prompt_ids"].ndim != 1 or not data["prompt_ids"].size or ids.shape != (tokens,)
+                or logits.ndim != 2 or logits.shape[0] != tokens or not logits.shape[1]
                 or not np.isfinite(logits).all()):
             raise Refused("invalid token or logit rows in check 1")
         # The .npz also stores draft decisions. Only the model inputs and outputs must match.
@@ -386,6 +396,8 @@ def check1(a):
     report = {"schema": "stbl-check1", "schema_version": 1, "environment": env, "library": relative, "library_sha256": library_sha256,
               "prompt": a.prompt, "tokens": a.tokens, "runs": [], "same_tokens": False}
     files = [os.path.join(out, f"check1-{i}.npz") for i in (1, 2)]
+    if any(os.path.exists(f) for f in files):
+        raise Refused("check 1 needs fresh output files")
     if a.compare_drafts:
         report.update(schema_version=2, same_arrays=False)
     try:
@@ -427,9 +439,12 @@ def verify_check1(directory):
         return
     report = load(path)
     runs = report.get("runs", [])
-    if report.get("schema") != "stbl-check1" or len(runs) != 2 or any(r["exit"] != 0 for r in runs):
+    if (report.get("schema") != "stbl-check1" or report.get("schema_version") not in (1, 2)
+            or len(runs) != 2 or any(r["exit"] != 0 for r in runs)):
         raise Refused("check1.json is not two finished runs")
     paired = report.get("schema_version") == 2
+    if not paired and ("same_arrays" in report or any("drafts" in r for r in runs)):
+        raise Refused("check 1 draft evidence in an unpaired report")
     if paired and ([r.get("drafts") for r in runs] != [False, True] or report.get("same_arrays") is not True or
                    set(runs[0].get("arrays", {})) != {"prompt_ids", "ids", "logits"} or runs[0]["arrays"] != runs[1].get("arrays")):
         raise Refused("check 1 does not show equal prompt IDs, generated IDs and full logits")
@@ -542,7 +557,7 @@ def main():
     a = p.parse_args()
     try:
         {"run": run, "check1": check1, "parity": parity, "check": check, "archive": archive}[a.action](a)
-    except Refused as e:
+    except (Refused, KeyError, TypeError, ValueError, OSError) as e:
         print(f"run_suite_session {a.action}: {e}", file=sys.stderr)
         return 1
     return 0

@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+from run_suite_session import check_arrays, read_run
 from test_suite_entry import Tok, bench_suite, run_module
 import serve
 
@@ -47,6 +48,7 @@ def run_cli(root, lib, options, env):
     with patch.dict(os.environ, env), patch.object(ctypes, "CDLL", load), patch.object(sys, "argv", argv), \
             patch.object(run_module.model_registry, "Format", return_value=fmt), patch.object(run_module, "raise_memlock"):
         run_module.main()
+    assert check_arrays(path, 6)["logits"]["shape"] == [6, 96]
     with np.load(path) as data:
         passes = json.loads(str(data["passes"]))
         if options:
@@ -67,6 +69,8 @@ def suite(root, lib, name, turns, spec):
         bench_suite.run(str(out), name, str(root), str(lib), 0)
     hist = json.loads((out / (name + ".json")).read_text())["verify_n_hist"]
     assert bool(sum(hist[1:])) == spec
+    record = read_run(out, name, paired=True)
+    assert record["nospec"] != spec and bool(record["verified_drafts"]) == spec
     return (out / (name + ".ids.json")).read_bytes()
 
 
@@ -131,6 +135,15 @@ def main(build, sim):
         (root / "tokenizer-compat" / "tokenizer.json").write_text("{}")
         (root / "inputs").mkdir()
         check_rounds(root, build, sim)
+        prompt = root / "forward-ids"
+        prompt.write_text(" ".join(map(str, range(10, 34))))
+        verify = [sys.executable, "-B", Path(__file__).with_name("check_forward.py"), "--lib", lib,
+                  "--ckpt", root, "--ids", prompt]
+        for width in range(1, 9):
+            subprocess.run([*verify, "--forward", str(width), "--rollback", "random"], check=True)
+        subprocess.run([*verify, "--draft", "1", "--tokens", "40"], check=True)
+        for flags in (["--forward", "9"], ["--rollback", "silent"], ["--draft", "1", "--forward", "4"]):
+            assert subprocess.run([*verify, *flags], capture_output=True).returncode == 2
         baseline = run_cli(root, lib, [], {})
         for options, env in ((["--spec"], PRICES), (["--spec", "--conf", "0"], PRICES),
                              (["--spec"], dict(PRICES, STBL_MTP_DRAFTS="3", STBL_DRAFT_ALT="1")),

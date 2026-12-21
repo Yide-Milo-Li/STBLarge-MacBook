@@ -395,6 +395,8 @@ def main():
     tampered(lambda v, d: v["runs"][1].update(drafts=False), "alternating order", "mislabelled draft run", out)
     tampered(lambda v, d: rewrite(d, "run-1-draft/alpha.json", lambda x: x.update(verify_n_hist=[0] * 8)),
              "inconsistent draft counters", "missing passes", out)
+    tampered(lambda v, d: rewrite(d, "run-1-draft/alpha.json", lambda x: x.update(tokens_per_pass=2)),
+             "wrong tokens per pass", "inconsistent throughput", out)
     both["alpha"][1]["gen"] = [1] * 8
     refused(session(both, "drift", ["--compare-drafts"])[0], "different tokens", "draft output drift")
     try:
@@ -412,6 +414,8 @@ def main():
                 expect(done.returncode == 0, f"paired check 1 failed: {done.stderr}")
                 tampered(lambda v, d: rewrite(d, "check1.json", lambda x: x.update(same_arrays=False)),
                          "full logits", "check 1 evidence changed", out)
+                tampered(lambda v, d: rewrite(d, "check1.json", lambda x: x.update(schema_version=1)),
+                         "unpaired report", "downgraded check 1", out)
     copy = os.path.join(tmp, "archive-both")
     done = call("archive", out, copy)
     expect(done.returncode == 0 and os.path.isfile(os.path.join(copy, "run-2-draft", "beta.ids.json")),
