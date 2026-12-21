@@ -18,8 +18,9 @@
 // ops/pf_hcfold.cu), 9 the attention as an online softmax (o), 10 every model's layer router as a GEMM (b: BF16, FP32 on an F32 router),
 // 11 the routed experts cut to the ones the pass reads anyway (1), 12 the prefill's index picks cut to a top 256 (3).
 // Every mode, 0 too, also takes the parts that change no output bit of the mode (p from 1, k and c with a, u, w, e, y, h, j, t, l, r, s, P, S,
-// B, R, Q, H, W, D, J, T, C, X, K, G, U, A: kPfEng; each acts where what it sits on is on, so mode 0 runs u, w, e, y, l, H, C and U); Z
-// only by its letter (STBL_PF_PARTS; also STBL_PF_CED, in every mode).
+// B, R, Q, H, W, D, J, T, C, X, K, G, U, A: kPfEng; each acts where what it sits on is on, so mode 0 runs u, w, e, y, l, H, C and U). No
+// mode takes E, 4, N, Y, L or Z by itself: each by its letter (STBL_PF_PARTS, from mode 3), Z in every mode by STBL_PF_CED=1 or 2 too (0: off,
+// its letter or not).
 // STBL_PF_PARTS=<letters> (with STBL_PF_FAST 3 or more): exactly these parts on top of mode 3's dense linears, whatever the mode;
 // STBL_PF_PLAIN=<letters>: the mode's (or STBL_PF_PARTS's) parts less these (to take one apart).
 // The parts 1 and 3 change which terms the output has, not only their precision or order: 1 the routed experts of every MoE model
