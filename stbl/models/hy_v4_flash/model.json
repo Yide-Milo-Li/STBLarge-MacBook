@@ -2,7 +2,7 @@
   "architecture": "HYV4FlashForConditionalGeneration",
   "dir": "~/models/Hy4-flash",
   "repo": "tencent/Hy4-flash",
-  "revision": "09aa8050d4ad90247ce3885f0dcd9ee347133f8d",
+  "revision": "d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959",
   "download": "about 441 GB",
   "images_checked": true,
   "expert_tensors": ["model.layers.{L}.mlp.experts.gate_up_proj", "model.layers.{L}.mlp.experts.down_proj"],
