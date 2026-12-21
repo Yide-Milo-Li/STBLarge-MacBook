@@ -1,9 +1,8 @@
 // DeepSeek-V4.1 prefill's residual stream, a third unit beside pf_hbin.cu and pf_fold2.cu, whose kernels stay as they are (their helpers used
 // here are copied); every output bit the same as theirs.
 //  - k_pf_pre_norm16n (STBL_PF_PARTS N): pf_hbin.cu k_pf_pre_norm16 without the store of hc_pre's own output.
-//  - k_pf_fold2p<P, S> (STBL_PF_PARTS Y): pf_fold2.cu k_pf_sum_back and k_pf_fold2<0, true, ...> of the stream it leaves in one pass: the stream
+//  - k_pf_fold2p (STBL_PF_PARTS Y): pf_fold2.cu k_pf_sum_back and k_pf_fold2<0, true, ...> of the stream it leaves in one pass: the stream
 //    computed from the routed experts' outputs, the shared FFN and the layer's middle stream, stored into copy, and folded.
-//    Template flag NS (the bench's stress control only): the __syncthreads after a stage lands left out; it races, the engine never takes it.
 // A compile unit of its own, linked last; the decode path never calls it.
 #include "ops/common.cuh"
 
@@ -115,11 +114,12 @@ __device__ __forceinline__ float tr_reduce(float (&v)[32], int lane) {
 }
 
 // STBL_PF_PARTS Y: k_pf_sum_back of n_pos positions, its stream into copy instead of res in place, and pf_fold2.cu k_pf_fold2<0, true, ...>'s partial of
-// that stream in one pass. A CTA takes P positions of one 1024-column chunk (copy j = c * 1024 / dim, its d from c * 1024 % dim): a stage holds
+// that stream in one pass. A CTA takes kPP positions of one 1024-column chunk (copy j = c * 1024 / dim, its d from c * 1024 % dim): a stage holds
 // one position's inputs for those d (res's 4 copies, the kPK experts' rows, the shared FFN's), then the new values as BF16. Each value by
 // k_pf_sum_back's expressions in their order (the experts from rank 0, the shared FFN last, bf16r; the copies from 0, bf16r), the fold by
 // pf_fold2.cu pos_acc's and tr_reduce's.
 constexpr int kPK = 6;                                          // routed experts a position
+constexpr int kPP = 16, kPS = 2;                                // a CTA's positions, its stages
 constexpr int kPIn = 4 * kC * 2 + kPK * kC * 2 + kC * 4;        // a stage's input bytes
 constexpr int kPStage = kPIn + kC * 2;                          // and its new values
 struct PostArgs {
@@ -132,27 +132,23 @@ struct PostArgs {
     const float *fn;               // [24][hc * dim]
     int dim, n_pos;
 };
-template <int S>
-__host__ __device__ constexpr size_t fold2p_smem() {
-    return (size_t)S * kPStage + 2 * 8 * kS * 4;
-}
-template <int P, int S, bool NS>
+constexpr size_t kPSmem = (size_t)kPS * kPStage + 2 * 8 * kS * 4;
 __global__ void __launch_bounds__(256, 1) k_pf_fold2p(PostArgs a) {
     extern __shared__ __align__(16) unsigned char r3_sm[];
     constexpr int hc = 4, kRes = 4 * kC * 2 / 16, kEo = kPK * kC * 2 / 16, kSeg = kC * 2 / 16;  // (16-byte pieces)
-    const int n = hc * a.dim, chunks = n / kC, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, t = threadIdx.x, c = blockIdx.x, p0 = blockIdx.y * P;
+    const int n = hc * a.dim, chunks = n / kC, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, t = threadIdx.x, c = blockIdx.x, p0 = blockIdx.y * kPP;
     const int j = c * kC / a.dim, d0 = c * kC % a.dim;
-    float *red = (float *)(r3_sm + (size_t)S * kPStage);  // [2][8][25]
+    float *red = (float *)(r3_sm + (size_t)kPS * kPStage);  // [2][8][25]
     float w[4][kMix];
 #pragma unroll
     for (int k = 0; k < 4; k++)
 #pragma unroll
         for (int m = 0; m < kMix; m++) w[k][m] = a.fn[(size_t)m * n + (size_t)c * kC + k * 256 + t];
     pdl_wait();
-    const int np = min(P, a.n_pos - p0);
-    auto issue1 = [&](int q) {  // position p0 + q's inputs into stage q % S (past the CTA's positions: an empty group)
+    const int np = min(kPP, a.n_pos - p0);
+    auto issue1 = [&](int q) {  // position p0 + q's inputs into stage q % kPS (past the CTA's positions: an empty group)
         if (q < np) {
-            uint8_t *st = r3_sm + (size_t)(q % S) * kPStage;
+            uint8_t *st = r3_sm + (size_t)(q % kPS) * kPStage;
             const size_t pos = p0 + q;
             for (int i = t; i < kPIn / 16; i += blockDim.x) {
                 const uint8_t *src;
@@ -165,13 +161,13 @@ __global__ void __launch_bounds__(256, 1) k_pf_fold2p(PostArgs a) {
         commit();
     };
 #pragma unroll
-    for (int i = 0; i < S - 1; i++) issue1(i);
+    for (int i = 0; i < kPS - 1; i++) issue1(i);
     for (int q = 0; q < np; q++) {
-        issue1(q + S - 1);
-        wait<S - 1>();
-        if (!NS) __syncthreads();
+        issue1(q + kPS - 1);
+        wait<kPS - 1>();
+        __syncthreads();
         const int pos = p0 + q;
-        uint8_t *st = r3_sm + (size_t)(q % S) * kPStage;
+        uint8_t *st = r3_sm + (size_t)(q % kPS) * kPStage;
         const __nv_bfloat16 *rs = (const __nv_bfloat16 *)st, *es = rs + 4 * kC;
         const float *sh = (const float *)(es + kPK * kC);
         __nv_bfloat16 *out = (__nv_bfloat16 *)(st + kPIn);
@@ -214,27 +210,6 @@ __global__ void __launch_bounds__(256, 1) k_pf_fold2p(PostArgs a) {
     wait<0>();
 }
 
-template <class K>
-bool grant(K *k, size_t smem, size_t &granted) {  // granted: the kernel's own (each instance its static)
-    if (smem <= granted) return true;
-    if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) != cudaSuccess) {
-        cudaGetLastError();
-        return false;
-    }
-    granted = smem;
-    return true;
-}
-
-template <int P, int S, bool NS>
-int gop(const PostArgs &a, cudaStream_t st) {
-    constexpr size_t smem = fold2p_smem<S>();
-    static size_t granted = 48 * 1024;
-    auto *k = k_pf_fold2p<P, S, NS>;
-    if (!grant(k, smem, granted)) return 0;
-    if (a.n_pos > 0) launch(k, dim3((unsigned)(4 * a.dim / kC), (unsigned)GRID(a.n_pos, P)), 256, smem, st, a);
-    return 1;
-}
-
 }  // namespace r3
 }  // namespace
 
@@ -253,21 +228,24 @@ int stbl_pf_pre_norm16n(float *out, float *q, const void *x, const float *pre, c
 }
 
 // STBL_PF_PARTS Y: stbl_pf_sum_back(res, eo, shared, post, comb, K, hc, dim, n_pos) with the stream written into copy (res as it was), and
-// stbl_pf_fold2(0, 1, ...)'s partial of that stream, in one kernel (k_pf_fold2p). Variant v: 0 P 16, 1 P 32, 2 P 16 with two stages; +16 the
-// stress control. n_pos 0: whether it takes the shape (its shared memory granted), nothing queued. 0: a shape it does not take.
-int stbl_pf_fold2_post(int v, float *partial, const void *eo, const float *shared, const void *res, void *copy, const float *post, const float *comb,
+// stbl_pf_fold2(0, 1, ...)'s partial of that stream, in one kernel (k_pf_fold2p). n_pos 0: whether it takes
+// the shape (its shared memory granted), nothing queued. 0: a shape it does not take.
+int stbl_pf_fold2_post(float *partial, const void *eo, const float *shared, const void *res, void *copy, const float *post, const float *comb,
                        const float *fn, int K, int hc, int dim, int n_pos, cudaStream_t st) {
     using namespace r3;
     if (hc != 4 || K != kPK || dim <= 0 || dim % kC || n_pos < 0) return 0;
     if (((uintptr_t)eo & 15) || ((uintptr_t)shared & 15) || ((uintptr_t)res & 15) || ((uintptr_t)copy & 15)) return 0;
     const PostArgs a{partial, (const __nv_bfloat16 *)eo, shared, (const __nv_bfloat16 *)res, (__nv_bfloat16 *)copy, post, comb, fn, dim, n_pos};
-    switch (v) {
-        case 0: return gop<16, 3, false>(a, st);
-        case 1: return gop<32, 3, false>(a, st);
-        case 2: return gop<16, 2, false>(a, st);
-        case 16: return gop<16, 3, true>(a, st);
+    static bool granted = false;
+    if (!granted) {
+        if (cudaFuncSetAttribute(k_pf_fold2p, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kPSmem) != cudaSuccess) {
+            cudaGetLastError();
+            return 0;
+        }
+        granted = true;
     }
-    return 0;
+    if (n_pos > 0) launch(k_pf_fold2p, dim3((unsigned)(4 * dim / kC), (unsigned)GRID(n_pos, kPP)), 256, kPSmem, st, a);
+    return 1;
 }
 
 }  // extern "C"

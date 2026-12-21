@@ -177,7 +177,7 @@ void ds_post_clear() { g_ds_post.clear(), g_ds_post_cur = nullptr; }
 bool ds_post_ok(stbl_model *m, const PfState &p, int il, int K) {
     const Cfg &c = m->c;
     return pff_part(kPfpPostNext) && pff_part(kPfpFold2) && pff_part(kPfpIn16) && ds_hb16_ok(c) && il + 1 < c.layers && ds_of(m->L[il + 1])->engram < 0 && !m->cl &&
-           !p.dump && !m->dump_attn && stbl_pf_fold2_post(2, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, K, c.hc, c.dim, 0, m->st);
+           !p.dump && !m->dump_attn && stbl_pf_fold2_post(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, K, c.hc, c.dim, 0, m->st);
 }
 void ds_sum_back(stbl_model *m, int j0, int n, const void *eo, const float *shared, int K) {
     const Cfg &c = m->c;
