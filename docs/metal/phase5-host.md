@@ -1,6 +1,6 @@
 # Phase 5 host checks
 
-The CPU reference can run up to eight positions per forward and drop any suffix of its last forward. The Metal library now exposes the nine calls that the server needed for single-session text generation with `STBL_DSPARK=0`. Its device path still feeds one position at a time. It cannot yet drop a suffix, batch a prompt on the GPU or draft a token.
+The CPU reference can draft seven tokens, verify up to eight positions per forward and drop any suffix of its last forward. A test library runs the Python drivers against that reference. The installed Metal library still feeds one position at a time and requires `STBL_DSPARK=0`. Device rollback, multi-position kernels and MTP execution remain open.
 
 ## What the drivers need
 
@@ -19,6 +19,34 @@ For a draft layer retaining raw index keys, each position adds 2,048 bytes for K
 
 If each draft is accepted with conditional probability p, expected tokens per full round are 1 + p + … + pⁿ⁻¹. A round pays only below that number times the single-step time on the same machine. Using 44 ms as a rounded [Phase 4 warm Pro baseline](phase4-m5pro-decode.md), a full eight-position round must finish below 62.85 ms at p = 0.3, 108.15 ms at 0.6 or 250.59 ms at 0.9. With all experts preloaded set the miss price to zero and multiply the machine's own single-step time by 1.4285, 2.4580 or 5.6953. No multi-column timing or acceptance rate has been measured here.
 
+## P5.3 on the host
+
+[The reference decoder](../../stbl/models/qwen4_moe/metal/reference/host_decode.cpp) keeps the four streams from the last main layer before the final mixer. A committed token at position p completes the draft cache row at p − 1. The flush writes K, V and index keys and can issue a router hint without reading experts. The anchor pairs the last streams with the caller's token. It selects attention positions once. Each later prediction appends one position to that selection and writes temporary K and V. Returning from the round trims all temporary rows. A verified forward retains only the streams of its kept prefix.
+
+The BF16 feedback uses a single variance across streams by default. `STBL_QW_MTP_HNORM=1` uses one per stream. The host scores a prefix of the shared BF16 head, rounded up in blocks of one eighth of the ordinary vocabulary rounded up to 1,024 rows. The prefix expands to the entire vocabulary when it reaches the special tokens. `STBL_QW_DRAFT_ROWS=0` always uses the full head. The main model always scores the full vocabulary.
+
+The [independent fixture](../../tests/metal/decode/decode.cpp) has 143 tensors. The staging test checks all 29 resident MTP tensors and rejects invalid input before publishing a new set. With the CPU dispatcher stand-in, `test_api --mtp-store` compared each group's first slot with its own converted F11 bytes while both slots were leased. Cache manifests number group 1 after all main layers. Main-only caches still reject group 1.
+
+The four-layer fixture repeats each output row twice to test tie-breaking. Both seven-draft rounds after its 16 input IDs gave zero margins, as expected. The separate five-layer fixture in the driver tests has distinct output rows and exercises nonzero margins.
+
+For a checkpoint and a file of prompt IDs, run the following from the repository root after building the host tests. Use fresh output paths. Add `--any-shape` for the small fixture.
+
+```sh
+B=stbl/build/metal
+"$B/decode/host_decode" --ckpt "$CKPT" --ids "$IDS" --out prefix.stages --forward 8 --draft 3 --routes rounds.trace
+"$B/cache/cache_sim" drafts --trace rounds.trace --capacity 5120
+```
+
+`--draft 3` runs three full rounds, printing each proposal, margin, accepted count and next main token. The stage file covers the prompt. The route file starts with `STBLDRAFT1 layers experts`. Each line that follows names `main` or `mtp`, a group-local layer and the expert IDs acquired together in first-use order. The simulator replays prompt, verify and draft acquisitions through one cold LRU and reports each group's hits and misses. It excludes hints and I/O timing. Existing fixed-width route files still use `cache_sim forwards`.
+
+## P5.4 on the host
+
+[DraftRule](../../stbl/metal/engine/draft_rule.h) follows the serial path in `core/spec.cu`. It can skip the head entirely. It stops when another draft would no longer improve the expected cost. It uses the existing `DraftCal` fit and labels only the verified prefix and first rejection. Reset restores the opening priors. A save folds the kept rows, then stores the MTP cache, last streams, costs and fit. The host rejects sessions with a different norm layout and preserves the current sequence if loading fails.
+
+[The test adapter](../../tests/metal/decode/host_draft_api.cpp) implements the draft calls, verification, rollback, state and separate route counters for a small CPU model. It derives its opening prices from tensor sizes, F11 slots and a local host memory read. It publishes `STBL_VPRIOR_AS`, `STBL_VPRIOR_SCALE`, `STBL_VCOST_CARRY` and `STBL_DRAFT_CAL` only when unset and removes its own defaults on close. These prices exercise the C environment consumed by Python. Device prices still need a Metal bandwidth measurement. The build leaves `host_draft.so` under the test output directory.
+
+[The driver test](../../tests/metal/decode/test_draft_entry.py) uses synthetic weights, prompts and a tokenizer stub. It checks full CLI logits and IDs, the suite's `ids.json` for single-turn and multi-turn samples, and streamed and seeded server turns across session switches. It runs the server defaults and also injects a low extra-position price to force nonzero verification. The fixture tests both full and automatic blocks. Its acceptance and CPU timing have no bearing on the Mac defaults.
+
 ## Host verification
 
 Run from the repository root with C++17, Python and the project's Python runtime dependencies. These ran on Linux under WSL with g++ 13. The cache Makefile builds with `clang++` unless `CXX` is given, and the Mac's clang has not built this code.
@@ -26,10 +54,13 @@ Run from the repository root with C++17, Python and the project's Python runtime
 ```sh
 make -C stbl/metal/cache CXX=g++ test-host test-sanitize
 make -C stbl/metal/engine CXX=g++ test-host test-sanitize test-reference test-reference-sanitize
+make -C stbl/metal/engine CXX=g++ test-stage test-stage-sanitize test-draft-entry
 make -C stbl/metal/engine CXX=g++ test-rows test-rows-sanitize test-suite-entry test-server-entry test-suite-session
+CXX=g++ python3 tests/metal/decode/test_draft_mutations.py
 ```
 
 - [The reference test](../../tests/metal/decode/test_host_decode.cpp) compares every recorded stage of 40 positions across widths 1 through 8 on a five-layer fixture. It checks every two-part split and all 264 combinations of width, retained count and six starting positions. Dropped inputs differ from the continuation. The checks cross the index budget, pooled group boundaries and both ring wraps. A save after a partial rollback folds only the surviving GDN inputs. A load that follows a forward ends it: a rollback is then refused.
+- The draft test recomputes feedback at all seven depths and checks the anchor past the index budget. It forces a mismatch at each depth, plus full acceptance and rollback to zero. It compares kept logits, subsequent logits, prefetch hints and serialized state with single-step execution. The mutation test changes one operation at a time in isolated copies.
 - [The cache test](../../tests/metal/cache/test_cache.cpp) holds two disjoint sets of 64 experts and eight additional pins. It checks quarantine and tests manifest order, duplicates, invalid keys, cold insertion, CRC failure and a full cache. The default stream still budgets one position per route.
 - [The server test](../../tests/metal/decode/test_server_entry.py) runs `serve.Engine` over a stand-in whose available symbols come from the Metal source. It exercises streamed tokens, a session switch, seeded sampling and a manifest round trip. Removing each new binding in turn fails construction before open.
 - [The C API test](../../tests/metal/decode/test_api.cpp) ran with a CPU stand-in for Metal and a four-layer converted fixture. Snapshots at positions 3 and 13 straddle its indexer budget of 8. The test compares continued tokens, full logits and serialized state, including reload into a different fitting context. A second model that never ran the sequence loads the session, takes one step and saves the same bytes as the first, which covers the blocks one step's logits do not read. Before the reload the first model feeds another token at position 0, so every saved row is overwritten, and a rollback is refused after the reset and after the load. The test checks that a malformed file leaves the current sequence intact. The Metal format uses a layout checksum, catalog identity and CRC32C. It rejects CUDA sessions and omits future rows. The reference uses a separate layout.
@@ -60,3 +91,5 @@ python3 tests/metal/decode/forward_cost.py "$B/1.json" prices.json
 Verify the real MTP inventory with `make -C stbl/metal/engine test-mtp-headers CKPT="$CKPT"`. Match all three original trace files to the SHA-256 values in the [decode archive](phase4-m5pro-decode.json) before running the same simulator command on each. Check the installed Transformers implementation for a draft reference. Measure the column kernels, the restricted head and the full forward before choosing the order of draft and prefill work.
 
 Run `make -C stbl/metal/engine test-state CKPT="$CKPT" IDS="$IDS"` with at least 16 token IDs and repeat the CLI tests on macOS. The real checkpoint still needs a continuation beyond the indexer's 2,048-token budget, a no-draft CLI run and a live server session. Device rollback, fault injection with eight columns and bit equality against single-position Metal kernels remain open.
+
+Run `make -C stbl/metal/engine test-mtp-store CKPT="$CKPT"` on the Mac with both converted stores. The remaining draft checks need device kernels, a device forward and rollback, and the production draft entry points. Compare acceptance at each depth on check 1 and the three trace prompts. Compare IDs and full logits with drafts disabled, then time alternating runs on the same machine before deciding whether to enable drafts.
