@@ -16,11 +16,13 @@ bool encode_qsa_front_columns(const stbl::metal::compute::Dispatcher &dispatcher
                               const ModelShape &shape, const QsaView &view, uint32_t columns,
                               stbl::metal::compute::ComputeError &err);
 
-// Writes the block lists on the host. Wait for the front batch first if
-// qsa_selects(shape, view.position + columns - 1), otherwise use the same batch.
+// Wait for the front batch first when the last column needs index selection.
+bool qsa_write_column_blocks(const ModelShape &shape, const QsaView &view, uint32_t columns,
+                             uint32_t *entries, stbl::metal::compute::ComputeError &err);
+
 bool encode_qsa_attention_columns(const stbl::metal::compute::Dispatcher &dispatcher, stbl::metal::compute::CommandBatch &batch,
                                   const ModelShape &shape, const QsaView &view, uint32_t columns,
-                                  stbl::metal::compute::ComputeError &err);
+                                  const uint32_t *counts, stbl::metal::compute::ComputeError &err);
 
 // After completion, before the next forward, step or save, with the original start
 // position and 0 <= keep <= columns. Only the indexer's ring needs a copy.

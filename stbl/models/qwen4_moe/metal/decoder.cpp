@@ -167,7 +167,7 @@ bool Qwen4Decoder::open(const Dispatcher &dispatcher,
     r->rows_ = std::make_unique<engine::RowReader>(*row_source, config.row_threads);
 
     r->routes_.resize(r->layers_ * stream.config().forward_width);
-    r->qsa_entries_.assign(r->layers_, 0);
+    r->qsa_entries_.resize(r->layers_);
     // Include the store's content checks as well as its source identity. Paths
     // and context length may differ when the same checkpoint is reopened.
     const auto &catalog = store.catalog();
@@ -488,14 +488,14 @@ bool Qwen4Decoder::encode_attention(uint32_t layer, bool front, bool back, Comma
     const QsaView v = qsa_view(layer);
     if (columns_) {
         return (!front || encode_qsa_front_columns(disp_, batch, s, v, columns_, err)) &&
-               (!back || encode_qsa_attention_columns(disp_, batch, s, v, columns_, err));
+               (!back || encode_qsa_attention_columns(disp_, batch, s, v, columns_, qsa_entries_[layer].data(), err));
     }
     if (front && !encode_qsa_front(disp_, batch, s, v, err)) return false;
     if (!back) return true;
     if (parallel) return encode_parallel_qsa(disp_, batch, s, v, at(layout_.qsa_workspace), err);
     // A split submission already has the list written by the host.
-    if (front && !qsa_write_blocks(s, v, qsa_entries_[layer], err)) return false;
-    return encode_qsa_attention(disp_, batch, s, v, qsa_entries_[layer], err);
+    if (front && !qsa_write_blocks(s, v, qsa_entries_[layer][0], err)) return false;
+    return encode_qsa_attention(disp_, batch, s, v, qsa_entries_[layer][0], err);
 }
 
 bool Qwen4Decoder::encode_exit(uint32_t layer, bool project_next, CommandBatch &batch, ComputeError &err) const {
@@ -725,6 +725,16 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
         const bool fill = config_.prefetch_on_fill && !guess_ && layer + 1 < layers_ &&
                           slots_cache.free_slots() >= round;
         const bool project_next = fill || (config_.lookahead && layer + 1 < layers_);
+        const auto select_blocks = [&] {
+            const auto start = Clock::now();
+            auto &entries = qsa_entries_[layer];
+            const bool ok = columns ? qsa_write_column_blocks(s, qsa_view(layer), count, entries.data(), cerr)
+                                    : qsa_write_blocks(s, qsa_view(layer), entries[0], cerr);
+            report.select_us += us_since(start);
+            return ok || fail(layer, "select", cerr.format(), error);
+        };
+        // A dense mask needs no device scores, so it can precede the front.
+        if (columns && s.qsa[layer] && !split && !select_blocks()) return false;
         const Encode first = [&](CommandBatch &batch, ComputeError &err) {
             return (layer == 0 ? encode_fold(fold, batch, err) : encode_routed(layer - 1, batch, err)) && encode_entry(layer, batch, err) &&
                    encode_attention(layer, true, !split, batch, err, parallel) && (split || encode_exit(layer, project_next, batch, err));
@@ -736,16 +746,15 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
         if (parallel) {
             // The preceding batch has completed. Save the compact count for
             // diagnostics before the next QSA layer reuses this workspace.
-            memcpy(&qsa_entries_[layer], work + layout_.qsa_workspace, sizeof(uint32_t));
-            if (!qsa_entries_[layer] && qsa_selects(s, position_))
+            auto &entries = qsa_entries_[layer][0];
+            memcpy(&entries, work + layout_.qsa_workspace, sizeof entries);
+            if (!entries && qsa_selects(s, position_))
                 return fail(layer, "select", "indexer score is not finite", error);
-            if (!qsa_entries_[layer] || qsa_entries_[layer] > position_ / kQsaKeyBlock + 1)
+            if (!entries || entries > position_ / kQsaKeyBlock + 1)
                 return fail(layer, "select", "invalid device block count", error);
         }
         if (split) {
-            start = Clock::now();
-            if (!columns && !qsa_write_blocks(s, qsa_view(layer), qsa_entries_[layer], cerr)) return fail(layer, "select", cerr.format(), error);
-            report.select_us += us_since(start);
+            if (!select_blocks()) return false;
             const Encode second = [&](CommandBatch &batch, ComputeError &err) {
                 return encode_attention(layer, false, true, batch, err) && encode_exit(layer, project_next, batch, err);
             };

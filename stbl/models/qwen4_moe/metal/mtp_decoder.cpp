@@ -169,7 +169,7 @@ void MtpDecoder::project(size_t position, int token, bool extension, bool predic
     const QsaFront mode = extension ? QsaFront::kExtendAnchor : route ? QsaFront::kFull : QsaFront::kCacheOnly;
     const bool split = mode == QsaFront::kFull && qsa_selects(s, position);
     const auto view = m.qsa_view(0);
-    auto &entries = m.qsa_entries_[0];
+    auto &entries = m.qsa_entries_[0][0];
     const auto finish = [&](CommandBatch &b, ComputeError &err) {
         if (extension) extend_selection(view, m.layout_.qsa, entries);
         else if (!qsa_write_blocks(s, view, entries, err)) return false;

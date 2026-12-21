@@ -26,6 +26,7 @@
 
 #include <stdint.h>
 
+#include <array>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -260,7 +261,7 @@ public:
     const stbl::metal::compute::DeviceBuffer &state() const { return state_; }
     // The routes the last step took at a layer, and the entries of a QSA layer's block list.
     const RouteSelection &routes(uint32_t layer, uint32_t column = 0) const { return routes_[layer + layers_ * column]; }
-    uint32_t qsa_entries(uint32_t layer) const { return qsa_entries_[layer]; }
+    uint32_t qsa_entries(uint32_t layer, uint32_t column = 0) const { return qsa_entries_[layer][column]; }
     // With lookahead: layer + 1's router logits on layer's MoE input at the last step, shape().experts
     // BF16 words. Null for the last layer and without lookahead.
     const uint16_t *lookahead(uint32_t layer) const;
@@ -352,7 +353,7 @@ private:
     bool reversible_ = false;
     std::vector<ForwardExpert> union_;
     std::vector<RouteSelection> routes_;
-    std::vector<uint32_t> qsa_entries_;
+    std::vector<std::array<uint32_t, kForwardWidth>> qsa_entries_;
     int64_t ngram_rows_[kForwardWidth * kNgramRows] = {};
     stbl::metal::cache::RouteLease lease_;  // of the layer whose routed experts the next batch reads
     uint32_t lease_layer_ = 0;

@@ -167,8 +167,21 @@ bool encode_qsa_front_columns(const Dispatcher &d, CommandBatch &batch, const Mo
     return true;
 }
 
+bool qsa_write_column_blocks(const ModelShape &s, const QsaView &v, uint32_t columns,
+                             uint32_t *entries, ComputeError &err) {
+    Layouts l;
+    if (!layouts(s, v, columns, l, err)) return false;
+    for (uint32_t i = 0; i < columns; ++i) {
+        QsaView row = v;
+        row.position += i;
+        row.scratch = at(v.scratch, l.columns.scores - l.step.scores + i * l.selection_stride());
+        if (!qsa_write_blocks(s, row, entries[i], err)) return false;
+    }
+    return true;
+}
+
 bool encode_qsa_attention_columns(const Dispatcher &d, CommandBatch &batch, const ModelShape &s, const QsaView &v,
-                                  uint32_t columns, ComputeError &err) {
+                                  uint32_t columns, const uint32_t *counts, ComputeError &err) {
     Layouts l;
     if (!layouts(s, v, columns, l, err)) return false;
     const QsaLayout &a = l.columns;
@@ -176,10 +189,13 @@ bool encode_qsa_attention_columns(const Dispatcher &d, CommandBatch &batch, cons
     const DeviceSpan o = at(v.scratch, a.o);
     for (uint32_t i = 0; i < columns; ++i) {
         QsaView row = v;
-        row.position += i;
+        row.position = v.position + i;
         row.scratch = at(v.scratch, a.scores - l.step.scores + i * l.selection_stride());
-        uint32_t entries;
-        if (!qsa_write_blocks(s, row, entries, err)) return false;
+        const uint32_t entries = counts[i];
+        if (!entries || entries > row.position / kQsaKeyBlock + 1) {
+            err = {"entries", "invalid QSA column block count"};
+            return false;
+        }
 
         // Later keys and values already exist. Both the mask and the bound prefix end here.
         const uint64_t cached = (row.position + 1) * kvrow * 2;
