@@ -1,6 +1,6 @@
 #pragma once
 
-// Single-token decode of Qwen4 on the device: the gated residual (gated_residual.h), the GDN and
+// Single and multi-position decode of Qwen4 on the device: the gated residual (gated_residual.h), the GDN and
 // QSA attention bodies (gdn.h, qsa.h), the n-gram update (ple.h) and the MoE sublayer
 // (moe_sublayer.h) with its routed experts leased from the expert cache (expert_stream.h).
 //
@@ -41,6 +41,7 @@
 #include "metal/weights/store.h"
 #include "models/qwen4_moe/metal/decode_weights.h"
 #include "models/qwen4_moe/metal/expert_stream.h"
+#include "models/qwen4_moe/metal/forward_routes.h"
 #include "models/qwen4_moe/metal/gated_residual.h"
 #include "models/qwen4_moe/metal/gdn.h"
 #include "models/qwen4_moe/metal/moe_sublayer.h"
@@ -50,6 +51,10 @@
 #include "models/qwen4_moe/metal/token_rows.h"
 
 namespace stbl::models::qwen4_moe::metal {
+
+class MtpDecoder;
+bool load_forward_libraries(stbl::metal::compute::Dispatcher &dispatcher, const std::string &dense_path,
+                            const std::string &qwen_path, bool mtp, stbl::metal::compute::ComputeError &err);
 
 struct Qwen4DecoderConfig {
     // Positions a sequence may reach. The QSA caches are laid out for it.
@@ -97,6 +102,7 @@ struct LayerArea {
     uint64_t res = 0;      // [streams][hidden]: the streams after the attention's write-back
     SiteArea mlp;
     uint64_t moe = 0;      // the MoE sublayer's scratch
+    uint64_t shared = 0;   // column projections, packed by field
     uint64_t moe_out = 0;  // [hidden]
     uint64_t ahead = 0;    // with lookahead: [experts], the next layer's router logits on this layer's MoE input
 };
@@ -188,7 +194,7 @@ public:
     uint64_t position() const { return position_; }
     // Between steps only. A load checks the entire session before replacing any state.
     size_t state_size() const;
-    size_t save_state(void *dst, size_t capacity) const;
+    size_t save_state(void *dst, size_t capacity);
     void load_state(const void *src, size_t length);
 
     // Feeds one token at the next position. `next` is the first largest logit. On failure
@@ -198,6 +204,14 @@ public:
     // A token outside the vocabulary and a position past the context are refused before
     // anything is touched, and the sequence can go on.
     bool step(int64_t token, int32_t &next, DecodeTokenReport &report, std::string &error);
+
+    // A forward leaves one reversible suffix. The next call that consumes
+    // the state folds its retained GDN records and commits its ring rows.
+    bool forward(const int64_t *tokens, uint32_t count, int32_t *next, DecodeTokenReport &report, std::string &error);
+    bool rollback(uint32_t keep, std::string &error);
+    bool commit(std::string &error);
+    void attach_mtp(std::unique_ptr<MtpDecoder> mtp, bool norm_per_stream);
+    const std::vector<int64_t> &history() const { return history_; }
 
     // One stbl_prefill call owns a prefix. It never consumes intermediate
     // predictions. Keep the weight bound local to that call and that decoder.
@@ -244,7 +258,7 @@ public:
     const stbl::metal::compute::DeviceBuffer &work() const { return work_; }
     const stbl::metal::compute::DeviceBuffer &state() const { return state_; }
     // The routes the last step took at a layer, and the entries of a QSA layer's block list.
-    const RouteSelection &routes(uint32_t layer) const { return routes_[layer]; }
+    const RouteSelection &routes(uint32_t layer, uint32_t column = 0) const { return routes_[layer + layers_ * column]; }
     uint32_t qsa_entries(uint32_t layer) const { return qsa_entries_[layer]; }
     // With lookahead: layer + 1's router logits on layer's MoE input at the last step, shape().experts
     // BF16 words. Null for the last layer and without lookahead.
@@ -264,6 +278,7 @@ public:
 
 private:
     friend struct DecoderFaultTest;
+    friend class MtpDecoder;
     struct SiteWeights {
         stbl::metal::compute::DeviceSpan norm;
         GatedResidualWeights mix;
@@ -275,9 +290,9 @@ private:
     };
     using Encode = std::function<bool(stbl::metal::compute::CommandBatch &, stbl::metal::compute::ComputeError &)>;
 
-    Qwen4Decoder(const stbl::metal::compute::Dispatcher &dispatcher, ExpertStream &stream) : disp_(dispatcher), stream_(stream) {}
+    Qwen4Decoder(const stbl::metal::compute::Dispatcher &dispatcher, ExpertStream &stream);
 
-    bool bind_weights(std::string &error);
+    bool bind_weights(std::string &error, bool mtp = false);
     bool lay_out(std::string &error);
     stbl::metal::engine::SessionState session(size_t positions) const;
     uint64_t model_id_ = 0;
@@ -285,6 +300,11 @@ private:
     MoeSublayerShape moe_shape() const;
 
     bool encode_routed(uint32_t layer, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err);
+    bool encode_union(uint32_t layer, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err);
+    bool prepare_fold(std::string &error);
+    bool encode_fold(uint32_t keep, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err) const;
+    bool encode_shared_columns(uint32_t layer, bool ahead, stbl::metal::compute::CommandBatch &batch,
+                               stbl::metal::compute::ComputeError &err) const;
     bool encode_entry(uint32_t layer, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err) const;
     bool encode_attention(uint32_t layer, bool front, bool back, stbl::metal::compute::CommandBatch &batch,
                           stbl::metal::compute::ComputeError &err, bool parallel = false);
@@ -292,7 +312,8 @@ private:
                      stbl::metal::compute::ComputeError &err) const;
     bool encode_head(stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err,
                      bool project = true) const;
-    bool step_impl(int64_t token, int32_t &next, DecodeTokenReport &report, std::string &error, PromptPrefix *prefix);
+    bool run(const int64_t *tokens, uint32_t count, int32_t *next, DecodeTokenReport &report, std::string &error,
+             bool columns, PromptPrefix *prefix);
     QsaView qsa_view(uint32_t layer) const;
 
     // Begins, encodes, commits and waits for one batch. `reads_slots` batches hold the routed
@@ -323,11 +344,18 @@ private:
 
     uint64_t position_ = 0;
     std::vector<int64_t> history_;
+    std::unique_ptr<MtpDecoder> mtp_;
+    uint32_t session_layout_ = 1;
+    uint32_t columns_ = 0;  // zero selects the original step kernels
+    uint32_t pending_ = 0;
+    bool reversible_ = false;
+    std::vector<ForwardExpert> union_;
     std::vector<RouteSelection> routes_;
     std::vector<uint32_t> qsa_entries_;
-    int64_t ngram_rows_[kNgramRows] = {};
+    int64_t ngram_rows_[kForwardWidth * kNgramRows] = {};
     stbl::metal::cache::RouteLease lease_;  // of the layer whose routed experts the next batch reads
     uint32_t lease_layer_ = 0;
+    uint64_t lease_position_ = 0;
     bool lease_read_ = false;  // the batch that reads the leased slots has completed
     std::chrono::steady_clock::time_point token_start_;
     std::vector<ReadyExpertSlot> slots_;

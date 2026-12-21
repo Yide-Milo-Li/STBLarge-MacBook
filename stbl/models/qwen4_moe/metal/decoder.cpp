@@ -7,6 +7,11 @@
 #include <utility>
 
 #include "models/qwen4_moe/metal/resident_stage.h"
+#include "models/qwen4_moe/metal/gated_residual_columns.h"
+#include "models/qwen4_moe/metal/gdn_columns.h"
+#include "models/qwen4_moe/metal/ple_columns.h"
+#include "models/qwen4_moe/metal/qsa_columns.h"
+#include "models/qwen4_moe/metal/mtp_decoder.h"
 
 namespace stbl::models::qwen4_moe::metal {
 
@@ -36,6 +41,16 @@ const char *const kMoeResidents[] = {"gate.weight", "shared_expert_gate.weight",
 
 }  // namespace
 
+bool load_forward_libraries(Dispatcher &d, const std::string &dense_path, const std::string &qwen_path,
+                            bool mtp, ComputeError &err) {
+    const auto dir = [](const std::string &path) { return path.substr(0, path.find_last_of("/\\") + 1); };
+    const auto model = dir(qwen_path);
+    return load_column_libraries(d, dir(dense_path) + "kernels_columns.metal", model + "kernels_qwen4_columns.metal", err) &&
+           d.load_library(kQwen4GdnColumnsLibrary, model + "kernels_qwen4_gdn_columns.metal", err) &&
+           (!mtp || d.load_library("qwen4_mtp", model + "kernels_qwen4_mtp.metal", err));
+}
+
+Qwen4Decoder::Qwen4Decoder(const Dispatcher &dispatcher, ExpertStream &stream) : disp_(dispatcher), stream_(stream) {}
 Qwen4Decoder::~Qwen4Decoder() = default;
 
 MoeSublayerShape Qwen4Decoder::moe_shape() const {
@@ -122,7 +137,7 @@ bool Qwen4Decoder::open(const Dispatcher &dispatcher,
             return refuse(error, "the decoder's buffers: " + cerr.format());
     }
     if (!dispatcher.alloc_shared(r->layout_.state_bytes, r->state_, cerr) ||
-        !dispatcher.alloc_shared(align16(uint64_t{s.vocab} * 2), r->logits_, cerr)) {
+        !dispatcher.alloc_shared(align16(uint64_t{s.vocab} * 2 * stream.config().forward_width), r->logits_, cerr)) {
         return refuse(error, "the decoder's buffers: " + cerr.format());
     }
 
@@ -151,7 +166,7 @@ bool Qwen4Decoder::open(const Dispatcher &dispatcher,
     }
     r->rows_ = std::make_unique<engine::RowReader>(*row_source, config.row_threads);
 
-    r->routes_.resize(r->layers_);
+    r->routes_.resize(r->layers_ * stream.config().forward_width);
     r->qsa_entries_.assign(r->layers_, 0);
     // Include the store's content checks as well as its source identity. Paths
     // and context length may differ when the same checkpoint is reopened.
@@ -176,7 +191,7 @@ bool Qwen4Decoder::open(const Dispatcher &dispatcher,
     return true;
 }
 
-bool Qwen4Decoder::bind_weights(std::string &error) {
+bool Qwen4Decoder::bind_weights(std::string &error, bool mtp) {
     const ModelShape &s = weights_.shape;
     const uint64_t d = s.hidden, all = uint64_t{s.streams} * d, hd = s.head_dim, id = s.index_dim;
     const uint64_t channels = (2ull * s.key_heads + s.value_heads) * s.linear_dim, v = uint64_t{s.value_heads} * s.linear_dim;
@@ -201,8 +216,8 @@ bool Qwen4Decoder::bind_weights(std::string &error) {
         if (inject) w.mix.inject = get(prefix + "block_inject_weight.weight", s.streams * all);
         return w;
     };
-    const std::string root = "model.language_model.";
-    head_ = get("lm_head.weight", uint64_t{s.vocab} * d);
+    const std::string root = mtp ? "mtp." : "model.language_model.";
+    if (!mtp) head_ = get("lm_head.weight", uint64_t{s.vocab} * d);
     mixer_ = site(root + "hyper_connection_mixer.", false);
     layer_weights_.resize(layers_);
     for (uint32_t i = 0; i < layers_ && ok; ++i) {
@@ -257,20 +272,27 @@ bool Qwen4Decoder::lay_out(std::string &error) {
                      !qsa_state_layout(s, config_.context, layout_.qsa_state, cerr)))) {
         return refuse(error, cerr.format());
     }
+    const uint32_t width = stream_.config().forward_width;
+    PleLayout ple;
+    GdnLayout gdn;
+    QsaLayout qsa;
+    if (!ple_columns_layout(s, ple, cerr) ||
+        (any_gdn && !gdn_columns_layout(s, gdn, cerr)) ||
+        (any_qsa && !qsa_columns_layout(s, config_.context, qsa, cerr))) return refuse(error, cerr.format());
     uint64_t next = 0;
     const auto take = [&](uint64_t bytes) {
         const uint64_t offset = next;
         next += align16(bytes);
         return offset;
     };
-    const uint64_t vec = uint64_t{s.hidden} * 2, streams = vec * s.streams;
+    const uint64_t vec = uint64_t{s.hidden} * 2 * width, streams = vec * s.streams;
     const auto site = [&](bool inject) {
         SiteArea a;
         a.n = take(streams);
-        a.trace = take(kHcTraceBytes);
-        a.mix = take(layout_.mix.total_bytes);
+        a.trace = take(kHcTraceBytes * width);
+        a.mix = take(layout_.mix.total_bytes * width);
         a.x = take(vec);
-        if (inject) a.inj = take(uint64_t{s.streams} * 2);
+        if (inject) a.inj = take(uint64_t{s.streams} * 2 * width);
         return a;
     };
     layout_.layers.resize(layers_);
@@ -279,17 +301,18 @@ bool Qwen4Decoder::lay_out(std::string &error) {
         a.h = take(streams);
         if (i == s.ple_layer) {
             a.rows = take(vec);
-            a.ple = take(layout_.ple.total_bytes);
+            a.ple = take(ple.total_bytes);
             a.ple_out = take(streams);
         }
         a.attn = site(true);
-        a.body = take(s.qsa[i] ? layout_.qsa.total_bytes : layout_.gdn.total_bytes);
+        a.body = take(s.qsa[i] ? qsa.total_bytes : gdn.total_bytes);
         a.att = take(vec);
         a.res = take(streams);
         a.mlp = site(true);
-        a.moe = take(layout_.moe.total_bytes);
+        a.moe = take(layout_.moe.total_bytes * width);
+        a.shared = take(layout_.moe.routed * width);
         a.moe_out = take(vec);
-        if ((config_.lookahead || config_.prefetch_on_fill) && i + 1 < layers_) a.ahead = take(uint64_t{s.experts} * 2);
+        if ((config_.lookahead || config_.prefetch_on_fill) && i + 1 < layers_) a.ahead = take(uint64_t{s.experts} * 2 * width);
     }
     layout_.final_h = take(streams);
     layout_.final_site = site(false);
@@ -320,6 +343,14 @@ void Qwen4Decoder::restart() {
     memset(state + layout_.ple_ring, 0, static_cast<size_t>(ple_ring_bytes(s)));
     position_ = 0;
     history_.clear();
+    columns_ = pending_ = 0;
+    reversible_ = false;
+    if (mtp_) mtp_->restart();
+}
+
+void Qwen4Decoder::attach_mtp(std::unique_ptr<MtpDecoder> mtp, bool norm_per_stream) {
+    mtp_ = std::move(mtp);
+    session_layout_ = norm_per_stream ? 3 : 2;
 }
 
 engine::SessionState Qwen4Decoder::session(size_t positions) const {
@@ -327,7 +358,7 @@ engine::SessionState Qwen4Decoder::session(size_t positions) const {
     const auto &s = shape();
     const auto &q = layout_.qsa_state;
     auto *base = static_cast<uint8_t *>(state_.contents());
-    engine::SessionState file(1, model_id_);
+    engine::SessionState file(session_layout_, model_id_);
     for (uint32_t i = 0; i < layers_; ++i) {
         auto *layer = base + layout_.state[i];
         if (!s.qsa[i]) {
@@ -343,18 +374,26 @@ engine::SessionState Qwen4Decoder::session(size_t positions) const {
         file.add(layer + q.pooled, (positions / s.index_ratio) * s.index_dim * 2);
     }
     file.add(base + layout_.ple_ring, ple_ring_bytes(s));
+    if (mtp_) mtp_->session(file, positions);
     return file;
 }
 
 size_t Qwen4Decoder::state_size() const { return session(position_).bytes(position_); }
 
-size_t Qwen4Decoder::save_state(void *dst, size_t capacity) const {
+size_t Qwen4Decoder::save_state(void *dst, size_t capacity) {
+    if (!dst || capacity < state_size()) throw std::runtime_error("state buffer too small");
+    std::string why;
+    if (!commit(why)) throw std::runtime_error(why);
     return session(position_).save(history_, dst, capacity);
 }
 
 void Qwen4Decoder::load_state(const void *src, size_t length) {
-    const size_t pos = engine::SessionState(1, model_id_).position(src, length, config_.context);
+    const size_t pos = engine::SessionState(session_layout_, model_id_).position(src, length, config_.context);
+    if (mtp_) mtp_->validate_session(src, length);
     session(pos).load(src, length, pos, shape().vocab, history_);
+    if (mtp_) mtp_->loaded(pos);
+    columns_ = pending_ = 0;
+    reversible_ = false;
     position_ = pos;
 }
 
@@ -364,11 +403,12 @@ bool Qwen4Decoder::encode_routed(uint32_t layer, CommandBatch &batch, ComputeErr
     // Every encode is against slots the lease pins now: ready, holding the routed keys, of the
     // leased generation. A slot the cache gave to another key since would hold other weights.
     std::string why;
-    if (lease_.empty() || lease_layer_ != layer || !stream_.ready_slots(lease_, slots_, why)) {
+    if (lease_.empty() || lease_layer_ != layer || lease_position_ != position_ || !stream_.ready_slots(lease_, slots_, why)) {
         err.field = "lease";
         err.message = lease_.empty() || lease_layer_ != layer ? "no lease of layer " + std::to_string(layer) + "'s routes" : why;
         return false;
     }
+    if (columns_) return encode_union(layer, batch, err);
     MoeSublayerRequest req;
     req.shape = moe_shape();
     req.parts = kMoePartRouted | kMoePartCombine;
@@ -402,25 +442,28 @@ bool Qwen4Decoder::encode_entry(uint32_t layer, CommandBatch &batch, ComputeErro
         HcCombineNormView v;
         v.combine.x = at(prev.res), v.combine.o = at(prev.moe_out), v.combine.inj = at(prev.mlp.inj), v.combine.out = at(a.h);
         v.weight = w.attn.norm, v.n = at(a.attn.n), v.trace = at(a.attn.trace);
-        if (ple ? !encode_hc_combine(disp_, batch, s, v.combine, err) : !encode_hc_combine_norm(disp_, batch, s, v, err)) return false;
+        if (columns_) {
+            if (ple ? !encode_hc_combine_columns(disp_, batch, s, v.combine, columns_, err)
+                    : !encode_hc_combine_norm_columns(disp_, batch, s, v, columns_, err)) return false;
+        } else if (ple ? !encode_hc_combine(disp_, batch, s, v.combine, err) : !encode_hc_combine_norm(disp_, batch, s, v, err)) return false;
     }
     if (ple) {
         PleView p;
         p.weights = ple_;
         p.x = at(a.h), p.rows = at(a.rows), p.ring = {&state_, layout_.ple_ring}, p.scratch = at(a.ple), p.out = at(a.ple_out);
         p.position = position_;
-        if (!encode_ple(disp_, batch, s, p, err)) return false;
+        if (columns_ ? !encode_ple_columns(disp_, batch, s, p, columns_, err) : !encode_ple(disp_, batch, s, p, err)) return false;
     }
     if (layer == 0 || ple) {
         HcNormView n;
         n.order = HcSumOrder::kColumns;
         n.x = at(ple ? a.ple_out : a.h), n.weight = w.attn.norm, n.n = at(a.attn.n), n.trace = at(a.attn.trace);
-        if (!encode_hc_norm(disp_, batch, s, n, err)) return false;
+        if (columns_ ? !encode_hc_norm_columns(disp_, batch, s, n, columns_, err) : !encode_hc_norm(disp_, batch, s, n, err)) return false;
     }
     HcMixView m;
     m.weights = w.attn.mix;
     m.n = at(a.attn.n), m.scratch = at(a.attn.mix), m.x = at(a.attn.x), m.inj = at(a.attn.inj);
-    return encode_hc_mix(disp_, batch, s, m, err);
+    return columns_ ? encode_hc_mix_columns(disp_, batch, s, m, columns_, err) : encode_hc_mix(disp_, batch, s, m, err);
 }
 
 QsaView Qwen4Decoder::qsa_view(uint32_t layer) const {
@@ -440,9 +483,13 @@ bool Qwen4Decoder::encode_attention(uint32_t layer, bool front, bool back, Comma
         v.weights = layer_weights_[layer].gdn;
         v.x = at(a.attn.x), v.state = {&state_, layout_.state[layer]}, v.scratch = at(a.body), v.out = at(a.att);
         v.position = position_;
-        return encode_gdn(disp_, batch, s, v, err);
+        return columns_ ? encode_gdn_columns(disp_, batch, s, v, columns_, err) : encode_gdn(disp_, batch, s, v, err);
     }
     const QsaView v = qsa_view(layer);
+    if (columns_) {
+        return (!front || encode_qsa_front_columns(disp_, batch, s, v, columns_, err)) &&
+               (!back || encode_qsa_attention_columns(disp_, batch, s, v, columns_, err));
+    }
     if (front && !encode_qsa_front(disp_, batch, s, v, err)) return false;
     if (!back) return true;
     if (parallel) return encode_parallel_qsa(disp_, batch, s, v, at(layout_.qsa_workspace), err);
@@ -460,10 +507,13 @@ bool Qwen4Decoder::encode_exit(uint32_t layer, bool project_next, CommandBatch &
     v.combine.x = at(layer == s.ple_layer ? a.ple_out : a.h), v.combine.o = at(a.att), v.combine.inj = at(a.attn.inj);
     v.combine.out = at(a.res);
     v.weight = w.mlp.norm, v.n = at(a.mlp.n), v.trace = at(a.mlp.trace);
-    if (!encode_hc_combine_norm(disp_, batch, s, v, err)) return false;
+    if (columns_ ? !encode_hc_combine_norm_columns(disp_, batch, s, v, columns_, err)
+                 : !encode_hc_combine_norm(disp_, batch, s, v, err)) return false;
     HcMixView m;
     m.weights = w.mlp.mix;
     m.n = at(a.mlp.n), m.scratch = at(a.mlp.mix), m.x = at(a.mlp.x), m.inj = at(a.mlp.inj);
+    if (columns_) return encode_hc_mix_columns(disp_, batch, s, m, columns_, err) &&
+                         encode_shared_columns(layer, project_next, batch, err);
     if (!encode_hc_mix(disp_, batch, s, m, err)) return false;
 
     RouterRequest router;
@@ -506,10 +556,14 @@ bool Qwen4Decoder::encode_head(CommandBatch &batch, ComputeError &err, bool proj
     HcCombineNormView v;
     v.combine.x = at(last.res), v.combine.o = at(last.moe_out), v.combine.inj = at(last.mlp.inj), v.combine.out = at(layout_.final_h);
     v.weight = mixer_.norm, v.n = at(f.n), v.trace = at(f.trace);
-    if (!encode_hc_combine_norm(disp_, batch, s, v, err)) return false;
+    if (columns_ ? !encode_hc_combine_norm_columns(disp_, batch, s, v, columns_, err)
+                 : !encode_hc_combine_norm(disp_, batch, s, v, err)) return false;
     HcMixView m;
     m.weights = mixer_.mix;
     m.n = at(f.n), m.scratch = at(f.mix), m.x = at(f.x);
+    if (columns_) return encode_hc_mix_columns(disp_, batch, s, m, columns_, err) &&
+                         (!project || encode_gemv_columns(disp_, batch, {s.vocab, s.hidden, head_, at(f.x), {&logits_, 0}, {}},
+                                                          columns_, err));
     if (!encode_hc_mix(disp_, batch, s, m, err)) return false;
     return !project || encode_projection(disp_, batch, s.vocab, s.hidden, head_, at(f.x), {&logits_, 0}, err);
 }
@@ -566,12 +620,16 @@ bool Qwen4Decoder::submit(uint32_t layer, uint8_t part, bool reads_slots, const 
 }
 
 bool Qwen4Decoder::step(int64_t token, int32_t &next, DecodeTokenReport &report, std::string &error) {
-    return step_impl(token, next, report, error, nullptr);
+    return run(&token, 1, &next, report, error, false, nullptr);
+}
+
+bool Qwen4Decoder::forward(const int64_t *tokens, uint32_t count, int32_t *next, DecodeTokenReport &report, std::string &error) {
+    return run(tokens, count, next, report, error, true, nullptr);
 }
 
 bool Qwen4Decoder::PromptPrefix::step(int64_t token, DecodeTokenReport &report, std::string &error) {
     int32_t unused = -1;
-    return decoder_.step_impl(token, unused, report, error, this);
+    return decoder_.run(&token, 1, &unused, report, error, false, this);
 }
 
 // A conservative bound for the original 2048-term dot product. Both
@@ -585,31 +643,43 @@ static bool bounded_bf16(const DeviceSpan &span, size_t words) {
     return maximum < 0x4f80u;  // 2^32
 }
 
-bool Qwen4Decoder::step_impl(int64_t token, int32_t &next, DecodeTokenReport &report, std::string &error, PromptPrefix *prefix) {
+bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, DecodeTokenReport &report,
+                        std::string &error, bool columns, PromptPrefix *prefix) {
     report = DecodeTokenReport{};
     report.position = position_;
-    next = -1;
+    if (!tokens || !next || !count || count > stream_.config().forward_width) return refuse(error, "bad forward width");
+    std::fill_n(next, count, -1);
     if (failed_) return refuse(error, "the decoder failed on an earlier token and takes no more");
     const ModelShape &s = weights_.shape;
-    if (position_ >= config_.context) {
+    if (count > config_.context - position_) {
         return refuse(error, "position " + std::to_string(position_) + " is past the context of " + std::to_string(config_.context));
     }
+    for (uint32_t j = 0; j < count; ++j)
+        if (tokens[j] < 0 || tokens[j] >= s.vocab) return refuse(error, "token outside the vocabulary");
     const Clock::time_point token_start = token_start_ = Clock::now();
+    if (!prepare_fold(error)) return false;
+    const uint32_t fold = columns_ ? pending_ : 0;
+    columns_ = columns ? count : 0;
+    pending_ = 0;
     cache::ExpertCache &slots_cache = stream_.cache();
     uint8_t *work = static_cast<uint8_t *>(work_.contents());
     const uint64_t vec = uint64_t{s.hidden} * 2;
 
     // The rows: the embedding into the first stream of layer 0, the n-gram rows into their layer.
-    history_.push_back(token);
-    engine::RowRead reads[kTokenRows];
+    history_.insert(history_.end(), tokens, tokens + count);
+    engine::RowRead embeddings[kForwardWidth], ngrams[kForwardWidth * kNgramRows];
     uint8_t *embedding = work + layout_.layers[0].h;
     std::string why;
-    if (!plan_token_rows(s, sources_, history_.data(), static_cast<int64_t>(position_), reinterpret_cast<uint16_t *>(embedding),
-                         reinterpret_cast<uint16_t *>(work + layout_.layers[s.ple_layer].rows), reads, ngram_rows_, why)) {
-        history_.pop_back();  // nothing was touched: the sequence can go on
-        return refuse(error, "token at position " + std::to_string(position_) + ": " + why);
+    for (uint32_t j = 0; j < count; ++j) {
+        engine::RowRead reads[kTokenRows];
+        if (!plan_token_rows(s, sources_, history_.data(), static_cast<int64_t>(position_ + j),
+                             reinterpret_cast<uint16_t *>(embedding + j * s.streams * vec),
+                             reinterpret_cast<uint16_t *>(work + layout_.layers[s.ple_layer].rows + j * vec),
+                             reads, ngram_rows_ + j * kNgramRows, why)) return fail(0, "rows", why, error);
+        embeddings[j] = reads[0];
+        std::copy_n(reads + 1, kNgramRows, ngrams + j * kNgramRows);
     }
-    const uint64_t embed_ticket = rows_->submit(reads, 1), ngram_ticket = rows_->submit(reads + 1, kNgramRows);
+    const uint64_t embed_ticket = rows_->submit(embeddings, count), ngram_ticket = rows_->submit(ngrams, count * kNgramRows);
     // Wait for ngram_ticket if step() returns early before reaching ple_layer, so worker threads
     // cannot keep writing into work_ or reading row_fault_source after failure.
     bool ngram_awaited = false;
@@ -632,7 +702,10 @@ bool Qwen4Decoder::step_impl(int64_t token, int32_t &next, DecodeTokenReport &re
         return fail(layer, "rows", waited == engine::RowWait::kTimedOut ? "timed out after " + std::to_string(config_.row_wait_ms) + " ms" : why, error);
     };
     if (!await_rows(embed_ticket, 0)) return false;
-    for (uint32_t st = 1; st < s.streams; ++st) memcpy(embedding + st * vec, embedding, static_cast<size_t>(vec));
+    for (uint32_t j = 0; j < count; ++j) {
+        auto *row = embedding + j * s.streams * vec;
+        for (uint32_t st = 1; st < s.streams; ++st) memcpy(row + st * vec, row, static_cast<size_t>(vec));
+    }
 
     ComputeError cerr;
     for (uint32_t layer = 0; layer < layers_; ++layer) {
@@ -641,14 +714,14 @@ bool Qwen4Decoder::step_impl(int64_t token, int32_t &next, DecodeTokenReport &re
             if (!await_rows(ngram_ticket, layer)) return false;
         }
         const LayerArea &a = layout_.layers[layer];
-        const bool parallel = s.qsa[layer] && layout_.qsa_workspace && parallel_qsa_position(position_);
-        const bool split = s.qsa[layer] && qsa_selects(s, position_) && !parallel;
+        const bool parallel = !columns && s.qsa[layer] && layout_.qsa_workspace && parallel_qsa_position(position_);
+        const bool split = s.qsa[layer] && qsa_selects(s, position_ + count - 1) && !parallel;
         const uint32_t round = slots_cache.config().prefetch_round;
         const bool fill = config_.prefetch_on_fill && !guess_ && layer + 1 < layers_ &&
                           slots_cache.free_slots() >= round;
         const bool project_next = fill || (config_.lookahead && layer + 1 < layers_);
         const Encode first = [&](CommandBatch &batch, ComputeError &err) {
-            return (layer == 0 || encode_routed(layer - 1, batch, err)) && encode_entry(layer, batch, err) &&
+            return (layer == 0 ? encode_fold(fold, batch, err) : encode_routed(layer - 1, batch, err)) && encode_entry(layer, batch, err) &&
                    encode_attention(layer, true, !split, batch, err, parallel) && (split || encode_exit(layer, project_next, batch, err));
         };
         if (!submit(layer, split ? 1 : 0, layer > 0, first, report, error)) return false;
@@ -666,7 +739,7 @@ bool Qwen4Decoder::step_impl(int64_t token, int32_t &next, DecodeTokenReport &re
         }
         if (split) {
             start = Clock::now();
-            if (!qsa_write_blocks(s, qsa_view(layer), qsa_entries_[layer], cerr)) return fail(layer, "select", cerr.format(), error);
+            if (!columns && !qsa_write_blocks(s, qsa_view(layer), qsa_entries_[layer], cerr)) return fail(layer, "select", cerr.format(), error);
             report.select_us += us_since(start);
             const Encode second = [&](CommandBatch &batch, ComputeError &err) {
                 return encode_attention(layer, false, true, batch, err) && encode_exit(layer, project_next, batch, err);
@@ -675,15 +748,23 @@ bool Qwen4Decoder::step_impl(int64_t token, int32_t &next, DecodeTokenReport &re
         }
 
         start = Clock::now();
-        const uint16_t *logits = reinterpret_cast<const uint16_t *>(work + a.moe + layout_.moe.logits_bf16);
+        const uint16_t *logits = reinterpret_cast<const uint16_t *>(work + (columns ? a.shared : a.moe) + layout_.moe.logits_bf16);
         const MoeSublayerShape moe = moe_shape();
-        if (!select_routes(logits, moe.routed, routes_[layer], nullptr, cerr)) return fail(layer, "select", cerr.format(), error);
+        RouteSelection selected[kForwardWidth];
+        for (uint32_t j = 0; j < count; ++j) {
+            if (!select_routes(logits + j * s.experts, moe.routed, selected[j], nullptr, cerr))
+                return fail(layer, "select", cerr.format(), error);
+            routes_[layer + j * layers_] = selected[j];
+        }
+        if (columns) union_ = forward_routes(selected, count);
         report.select_us += us_since(start);
 
         start = Clock::now();
-        cache::ExpertKey keys[kMaxRoutedExperts];
-        for (uint32_t rank = 0; rank < s.top_k; ++rank) keys[rank] = cache::ExpertKey{0, layer, routes_[layer].expert_ids[rank]};
-        if (!slots_cache.acquire(keys, s.top_k, lease_, why)) return fail(layer, "acquire", why, error);
+        cache::ExpertKey keys[kForwardWidth * kMaxRoutedExperts];
+        const uint32_t unique = columns ? static_cast<uint32_t>(union_.size()) : s.top_k;
+        for (uint32_t i = 0; i < unique; ++i) keys[i] = {0, layer, columns ? union_[i].id : selected[0].expert_ids[i]};
+        if (!slots_cache.acquire(keys, unique, lease_, why)) return fail(layer, "acquire", why, error);
+        lease_position_ = position_;
         lease_layer_ = layer, lease_read_ = false;
         bool stalled = false;
         for (const cache::LeasedSlot &slot : lease_.slots()) {
@@ -769,21 +850,26 @@ bool Qwen4Decoder::step_impl(int64_t token, int32_t &next, DecodeTokenReport &re
 
     // The first largest logit, as the engine's greedy step takes it.
     start = Clock::now();
-    const uint16_t *out = logits();
-    float best = 0.0f;
-    for (uint32_t i = 0; i < s.vocab; ++i) {
-        const uint16_t word = out[i];
-        if ((word & 0x7f80u) == 0x7f80u) return fail(layers_, "head", "logit " + std::to_string(i) + " is not finite", error);
-        const uint32_t bits = static_cast<uint32_t>(word) << 16;
-        float value;
-        memcpy(&value, &bits, sizeof value);
-        if (next < 0 || value > best) {
-            next = static_cast<int32_t>(i);
-            best = value;
+    for (uint32_t j = 0; j < count; ++j) {
+        const uint16_t *out = logits() + size_t{j} * s.vocab;
+        float best = 0.0f;
+        for (uint32_t i = 0; i < s.vocab; ++i) {
+            const uint16_t word = out[i];
+            if ((word & 0x7f80u) == 0x7f80u) return fail(layers_, "head", "logit " + std::to_string(i) +
+                                                         " is not finite in column " + std::to_string(j), error);
+            const uint32_t bits = static_cast<uint32_t>(word) << 16;
+            float value;
+            memcpy(&value, &bits, sizeof value);
+            if (next[j] < 0 || value > best) {
+                next[j] = static_cast<int32_t>(i);
+                best = value;
+            }
         }
     }
     report.head_us += us_since(start);
-    ++position_;
+    position_ += count;
+    pending_ = count;
+    reversible_ = columns;
     report.wall_us = us_since(token_start);
     return true;
 }
