@@ -1,20 +1,14 @@
-// DeepSeek-V4.1 prefill attention, a third version beside kernels_pfattn3.cu, which stays as it is: that file's kernel with its flags Q and G on
-// BF16 rows (12, what STBL_PF_PARTS A takes; flags 0 here), copied, and what is new, each on its own; every output bit the same. Flags:
-//  - P (16): kernels_pfattn3.cu's P.
-//  - H (2048): the end writes h's codes (kernels_pfattn2.cu k_ka_rqr's: the inverse RoPE, the FP8 quantization, the codes and scale bytes of blocks of 32)
+// DeepSeek-V4.1 prefill attention that ends in h's codes (STBL_PF_PARTS L, models/deepseek_v41/prefill_dense.cu ds_attn2), beside kernels_pfattn3.cu,
+// which stays as it is: that file's kernel with its flags Q and G on BF16 rows (12, what STBL_PF_PARTS A takes), copied, and two changes; every
+// output bit the same.
+//  - The end writes h's codes (kernels_pfattn2.cu k_ka_rqr's: the inverse RoPE, the FP8 quantization, the codes and scale bytes of blocks of 32)
 //    instead of the output. A thread's 64 outputs are 8 of the 32 values of 8 blocks and both dims of each RoPE pair, so the RoPE takes no
 //    shuffle and a block's maximum two (lanes t; the maximum of the same 32 values, whatever the order); v / s with s a power of two in
-//    [2^-22, 2^119] as v * (1 / s), the same rounding of the same number. The codes go through shared memory (over q's room) and out 16 bytes at a
-//    time; Hd (4096, with H): straight out, two bytes at a time.
-//  - V (8192): the fragments of PV's second half read into registers, the stage released, and its products run between the next step's
-//    QK products (the last step's at once): each accumulator takes the same products in the same order.
-//  - W (32768, not with P or V): QK and the softmax of a head half on two of its four warps, each two 16 x 8 tiles (rows rw .. rw + 15) on one
-//    read of q's fragments; every score keeps its own chain over k, every l its own.
-//  - T (16384, bench only): a query's clocks (thread 0) into tick, 4 int64 an item: the waits at the steps' tops, the start (or
-//    P's change of query), the end, all of it.
-//  - bench only: XS (32) the barrier before the early issue in PV left out -- it races; XD (64) one warp a step held 8,000 clocks at a point
-//    (before QK, before PV's first half, before its second), the warp and the point by a hash of (query, step).
-// A compile unit of its own; the engine takes flags 10240 (V H; STBL_PF_PARTS L, models/deepseek_v41/prefill_dense.cu ds_attn2), the rest are the bench's.
+//    [2^-22, 2^120] as v * (1 / s), the same rounding of the same number. The codes go through shared memory (over q's room) and out 16 bytes at a
+//    time.
+//  - The fragments of PV's second half are read into registers, the stage released, and its products run between the next step's QK products
+//    (the last step's at once): each accumulator takes the same products in the same order.
+// A compile unit of its own.
 #include "ops/common.cuh"
 
 namespace {
@@ -24,11 +18,9 @@ __device__ __forceinline__ float bf16_lo(uint32_t v) { return __uint_as_float(v 
 __device__ __forceinline__ float bf16_hi(uint32_t v) { return __uint_as_float(v & 0xffff0000u); }
 
 constexpr int kD = 512, kSH = 32, kSMax = 640, kSRing = 3, kLdq = kD + 8, kLdp = 32 + 8;
-enum : int { kFP = 16, kFXS = 32, kFXD = 64, kFH = 2048, kFHd = 4096, kFV = 8192, kFT = 16384, kFW = 32768 };
 
 struct Args {
-    void *out;  // BF16 [nq][heads][512]: query z (0 = the sub-block's first) at out + z * qd
-    size_t qd;
+    size_t qd;            // heads * 512
     const uint16_t *q16;  // [nq][heads][512]
     const float *cs;      // [nq][rope]
     int rope;
@@ -38,8 +30,7 @@ struct Args {
     const float *sink;
     float scale;
     int hblocks, items;  // items = hblocks * nq: item i is head block i % hblocks of query i / hblocks
-    uint8_t *xc, *xs;    // H: the codes [nq][qd] and scale bytes [nq][qd / 32]
-    long long *tick;     // T: [items][4]
+    uint8_t *xc, *xs;    // the codes [nq][qd] and scale bytes [nq][qd / 32]
 };
 struct Qi {
     int z, hb, pos, nwin, npick, n, steps;
@@ -127,19 +118,8 @@ __device__ __forceinline__ void s_wait() {
     asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory");
 #endif
 }
-// G: the 128 threads of a head half (barrier 1 + half; barrier 0 is __syncthreads)
+// the 128 threads of a head half (barrier 1 + half; barrier 0 is __syncthreads)
 __device__ __forceinline__ void kc_bar(int id) { asm volatile("bar.sync %0, 128;" ::"r"(id) : "memory"); }
-__device__ __forceinline__ void kc_spin(int clocks) {
-    const long long t0 = clock64();
-    while (clock64() - t0 < clocks) {
-    }
-}
-// XD: one warp a step held at one point, both by a hash of (query, step)
-__device__ __forceinline__ void kc_delay(int item, int s, int point, int warp) {
-    uint32_t h = (uint32_t)item * 0x9e3779b1u ^ (uint32_t)(s + 1) * 0x85ebca6bu;
-    h ^= h >> 15, h *= 0x2c1b3c6du, h ^= h >> 12;
-    if ((int)(h & 7u) == warp && (int)((h >> 3) % 3u) == point) kc_spin(8000);
-}
 
 // stage st's 16 rows (rows 16 st ..) into the ring's slot `slot`; an empty row zero-filled
 __device__ __forceinline__ void b_stage(__nv_bfloat16 *ring, const uint32_t *rd, int st, int slot, const Args &a) {
@@ -188,7 +168,7 @@ __device__ __forceinline__ void qk(float (&c)[4], const __nv_bfloat16 *qs, const
     }
 }
 
-// V: qk with one of the 16 held PV products after each pair of its own (af, b0 / b1 of the products 2 p, 2 p + 1 in b[p])
+// qk with one of the 16 held PV products after each pair of its own (af, b0 / b1 of the products 2 p, 2 p + 1 in b[p])
 template <int NJ>
 __device__ __forceinline__ void qk_pv(float (&c)[4], const __nv_bfloat16 *qs, const __nv_bfloat16 *r0, int hb, int lane, float (&acc)[NJ][4],
                                       const uint32_t (&af)[4], const uint32_t (&b)[NJ / 2][4]) {
@@ -205,24 +185,8 @@ __device__ __forceinline__ void qk_pv(float (&c)[4], const __nv_bfloat16 *qs, co
         s_mma(c, a1, f[2], f[3]);
     }
 }
-// W: qk of two tiles (rows r0 .. and the 8 after them) on one read of q's fragments
-__device__ __forceinline__ void qk_two(float (&c)[2][4], const __nv_bfloat16 *qs, const __nv_bfloat16 *r0, int hb, int lane) {
-    const __nv_bfloat16 *pa = qs + (size_t)(hb + (lane & 7) + 8 * ((lane >> 3) & 1)) * kLdq + 8 * (lane >> 4);
-    const __nv_bfloat16 *pb = r0 + (size_t)(lane & 7) * kLdq + 8 * (lane >> 3);
-#pragma unroll
-    for (int kp = 0; kp < kD / 32; kp++) {
-        uint32_t f[4], h[4], a0[4], a1[4];
-        s_ldsm4(f, pb + 32 * kp);
-        s_ldsm4(h, pb + 8 * kLdq + 32 * kp);
-        s_ldsm4(a0, pa + 32 * kp);
-        s_mma(c[0], a0, f[0], f[1]);
-        s_mma(c[1], a0, h[0], h[1]);
-        s_ldsm4(a1, pa + 32 * kp + 16);
-        s_mma(c[0], a1, f[2], f[3]);
-        s_mma(c[1], a1, h[2], h[3]);
-    }
-}
-// H: k_ka_rqr's codes of the thread's outputs x[j][e] (heads h0 + g and h0 + g + 8, dims dw + 8 j + 2 t + (e & 1); RoPE not yet undone): the
+
+// k_ka_rqr's codes of the thread's outputs x[j][e] (heads h0 + g and h0 + g + 8, dims dw + 8 j + 2 t + (e & 1); RoPE not yet undone): the
 // codes in place of x, the 8 blocks' scale bytes in sb (block 4 (e >> 1) + j / 4: head h0 + g + 8 (e >> 1), dims dw + 32 (j / 4) ..).
 __device__ __forceinline__ void out_codes(uint32_t (&code)[16][4], uint32_t (&sb)[8], float (&x)[16][4], int dw, int t, const float *cs, int rope) {
 #pragma unroll
@@ -284,12 +248,12 @@ __device__ __forceinline__ void out_codes(uint32_t (&code)[16][4], uint32_t (&sb
 struct Lay {
     size_t qs, ps, rows, rd, red, alpha, sum, ch, total;
 };
-__host__ __device__ inline Lay lay(int F) {
+__host__ __device__ inline Lay lay() {
     Lay L{};
     L.ps = (size_t)kSH * kLdq * 2;
     L.rows = L.ps + (size_t)kSH * kLdp * 2;
     size_t o = L.rows + (size_t)kSRing * 16 * kLdq * 2;
-    L.rd = o, o += (size_t)((F & kFP) ? 2 : 1) * kSMax * 4;
+    L.rd = o, o += (size_t)kSMax * 4;
     L.red = o, o += (size_t)kSH * 4 * 4;
     L.alpha = o, o += (size_t)kSH * 4;
     L.sum = o, o += (size_t)kSH * 4;
@@ -298,48 +262,32 @@ __host__ __device__ inline Lay lay(int F) {
     return L;
 }
 
-template <int F>
 __global__ void __launch_bounds__(256, 1) k_kc_attn(const Args a) {
     extern __shared__ __align__(16) unsigned char s_sm[];
-    constexpr bool P = F & kFP, XS = F & kFXS, XD = F & kFXD, H = F & kFH, V = F & kFV, T = F & kFT, W = F & kFW;
-    constexpr int NJ = 16, NT = W ? 2 : 1;  // PV: a warp's 16 x 8 tiles; QK: the tiles a warp takes
+    constexpr int NJ = 16;  // PV: a warp's 16 x 8 tiles
     pdl_wait();
-    long long ck[4] = {0, 0, 0, 0}, ck0 = T ? clock64() : 0, ck1 = ck0;  // T
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3, grp = warp >> 2, hb = grp * 16, rw = (warp & 3) * 8;
     const int dwb = (warp & 3) * 128;  // PV: the warp's first dim
-    const Lay L = lay(F);
+    const Lay L = lay();
     __nv_bfloat16 *qs = (__nv_bfloat16 *)(s_sm + L.qs);    // q [32][kLdq]
     __nv_bfloat16 *ps = (__nv_bfloat16 *)(s_sm + L.ps);    // the step's exps [32][kLdp]
     __nv_bfloat16 *rows = (__nv_bfloat16 *)(s_sm + L.rows);  // the rows' ring
-    uint32_t *rdb = (uint32_t *)(s_sm + L.rd);             // the rows' descriptors (P: two buffers)
+    uint32_t *rd = (uint32_t *)(s_sm + L.rd);             // the rows' descriptors
     float *red = (float *)(s_sm + L.red), *alpha = (float *)(s_sm + L.alpha), *sum = (float *)(s_sm + L.sum), *ch = (float *)(s_sm + L.ch);
-    int item = P ? (int)blockIdx.x : (int)(blockIdx.y * gridDim.x + blockIdx.x);
+    const int item = (int)(blockIdx.y * gridDim.x + blockIdx.x);
     if (item >= a.items) return;
-    Qi cur = qinfo(a, item);
-    int nitem = item + (P ? (int)gridDim.x : a.items);
-    bool has_nxt = P && nitem < a.items;
-    Qi nxt = qinfo(a, has_nxt ? nitem : item);
-    int base = 0, rdc = 0, ndue = 0, nsent = 0;  // base: the ring's stage number of the query's stage 0; ndue / nsent: the next query's stages
-    bool ready = false;                          // due / issued so far, and whether its descriptors are written
-    auto stage = [&](const uint32_t *rd, int st, int slot) { b_stage(rows, rd, st, slot, a); };
-    // the ring's stage gs into slot gs % 3, then one commit (empty past the queries this CTA has)
+    const Qi cur = qinfo(a, item);
+    // stage gs into slot gs % 3, then one commit (empty past the query's stages)
     auto issue = [&](int gs) {
-        const int u = gs - base, nc = 2 * cur.steps;
-        if (u < nc) {
-            stage(rdb + kSMax * rdc, u, gs % kSRing);
-        } else if (P && has_nxt && u - nc < 2 * nxt.steps) {
-            ndue = u - nc + 1;
-            if (ready)
-                for (; nsent < ndue; nsent++) stage(rdb + kSMax * (rdc ^ 1), nsent, (base + nc + nsent) % kSRing);
-        }
+        if (gs < 2 * cur.steps) b_stage(rows, rd, gs, gs % kSRing, a);
         s_commit();
     };
-    {  // the first query's start (k_ka_attn's K, the picks read into registers)
+    {  // the query's start (k_ka_attn's K, the picks read into registers)
         int pk[3];
         picks_load(a, cur, pk);
         q_copy(qs, a, cur);
         s_commit();
-        desc_write(rdb, a, cur, pk);
+        desc_write(rd, a, cur, pk);
         __syncthreads();
         issue(0);
         issue(1);
@@ -349,210 +297,115 @@ __global__ void __launch_bounds__(256, 1) k_kc_attn(const Args a) {
         q_rope(qs, a, cur);
         __syncthreads();
     }
-    for (;;) {
-        const uint32_t *rd = rdb + kSMax * rdc;
-        float mr0 = -1e30f, mr1 = -1e30f, l[NT][4] = {};
-        const bool act = !W || !(warp & 1);
-        float acc[NJ][4];
+    float mr0 = -1e30f, mr1 = -1e30f, l[4] = {};
+    float acc[NJ][4];
 #pragma unroll
-        for (int j = 0; j < NJ; j++)
+    for (int j = 0; j < NJ; j++)
 #pragma unroll
-            for (int e = 0; e < 4; e++) acc[j][e] = 0.f;
-        int pk[3] = {-1, -1, -1};
-        uint32_t va[4], vb[NJ / 2][4];  // V: the last step's second half of PV
-        if (T) ck[1] = clock64() - ck1;
-        for (int s = 0; s < cur.steps; s++) {
-            const long long ckw = T ? clock64() : 0;
-            s_wait<1>();  // stages 2 s, 2 s + 1 in
-            __syncthreads();
-            if (T) ck[0] += clock64() - ckw;
-            if (P && s == 0 && has_nxt) picks_load(a, nxt, pk);
-            const int sl0 = (base + 2 * s) % kSRing, sl1 = (base + 2 * s + 1) % kSRing;
-            if (XD) kc_delay(item, s, 0, warp);
-            float c[2][4] = {};
-            const __nv_bfloat16 *qr = rows + ((size_t)((rw >> 4) ? sl1 : sl0) * 16 + (rw & 15)) * kLdq;
-            if (W) {
-                if (act) qk_two(c, qs, qr, hb, lane);
-            } else if (V && s > 0) qk_pv<NJ>(c[0], qs, qr, hb, lane, acc, va, vb);
-            else qk(c[0], qs, qr, hb, lane);
-            if (act)
-#pragma unroll
-                for (int u = 0; u < NT; u++) {
-                    float x0 = -1e30f, x1 = -1e30f;
-#pragma unroll
-                    for (int e = 0; e < 4; e++) {
-                        const int col = s * 32 + rw + 8 * u + 2 * t + (e & 1);
-                        c[u][e] = col < cur.n && rd[col] != 0u ? c[u][e] * a.scale : -INFINITY;
-                        if (e < 2) x0 = fmaxf(x0, c[u][e]);
-                        else x1 = fmaxf(x1, c[u][e]);
-                    }
-                    for (int o = 1; o <= 2; o <<= 1) x0 = fmaxf(x0, __shfl_xor_sync(0xffffffffu, x0, o)), x1 = fmaxf(x1, __shfl_xor_sync(0xffffffffu, x1, o));
-                    if (t == 0) red[(hb + g) * 4 + (warp & 3) + u] = x0, red[(hb + g + 8) * 4 + (warp & 3) + u] = x1;
-                }
-            const bool last = s == cur.steps - 1;
-            if (!(P && last && has_nxt)) kc_bar(1 + grp);
-            else __syncthreads();  // (P, last step: every warp past this query's QK)
-            if (P && s == 0 && has_nxt) {
-                desc_write(rdb + kSMax * (rdc ^ 1), a, nxt, pk);
-                ready = true;
-            }
-            if (P && last && has_nxt) {
-                q_copy(qs, a, nxt);
-                s_commit();
-            }
-            float n0 = mr0, n1 = mr1;
-            for (int j = 0; j < 4; j++) n0 = fmaxf(n0, red[(hb + g) * 4 + j]), n1 = fmaxf(n1, red[(hb + g + 8) * 4 + j]);
-            const float a0 = expf(mr0 - n0), a1 = expf(mr1 - n1);
-            mr0 = n0, mr1 = n1;
-            if ((warp & 3) == 0 && t == 0) alpha[hb + g] = a0, alpha[hb + g + 8] = a1;
-            if (act)
-#pragma unroll
-                for (int u = 0; u < NT; u++)
-#pragma unroll
-                    for (int e = 0; e < 4; e++) {
-                        const float ex = expf(c[u][e] - (e < 2 ? n0 : n1));
-                        l[u][e] = l[u][e] * (e < 2 ? a0 : a1) + ex;
-                        ps[(size_t)(hb + g + 8 * (e >> 1)) * kLdp + rw + 8 * u + 2 * t + (e & 1)] = __float2bfloat16_rn(ex);
-                    }
-            kc_bar(1 + grp);
-            const float s0 = alpha[hb + g], s1 = alpha[hb + g + 8];
-#pragma unroll
-            for (int j = 0; j < NJ; j++) acc[j][0] *= s0, acc[j][1] *= s0, acc[j][2] *= s1, acc[j][3] *= s1;
-#pragma unroll
-            for (int kk = 0; kk < 32; kk += 16) {
-                if (XD) kc_delay(item, s, 1 + kk / 16, warp);
-                const __nv_bfloat16 *vs = rows + (size_t)(kk ? sl1 : sl0) * 16 * kLdq;
-                uint32_t af[4], b[NJ / 2][4];  // (b[j / 2]: b0, b1 of the tiles j, then j + 1)
-                s_frag_a(V && kk ? va : af, ps, kLdp, hb, kk, g, t);
-#pragma unroll
-                for (int j = 0; j < NJ; j += 2) {
-                    uint32_t (&bj)[4] = V && kk ? vb[j / 2] : b[j / 2];
-                    s_ldsm_t4(bj, vs + (size_t)(((lane >> 3) & 1) * 8 + (lane & 7)) * kLdq + dwb + 8 * (j + (lane >> 4)));
-                    if (V && kk) continue;
-                    s_mma(acc[j], af, bj[0], bj[1]);
-                    s_mma(acc[j + 1], af, bj[2], bj[3]);
-                }
-                if (kk == 0) {  // E: stage 2 s's slot free once every warp is past QK and the first half of PV
-                    if (!XS) __syncthreads();
-                    issue(base + 2 * s + 3);
-                }
-            }
-            __syncthreads();  // the stages, ps, alpha and red read: the next step's copies go over the stages
-            issue(base + 2 * s + 4);
-            if (V && last)
-#pragma unroll
-                for (int j = 0; j < NJ; j++) s_mma(acc[j], va, vb[j / 2][2 * (j & 1)], vb[j / 2][2 * (j & 1) + 1]);
-        }
-        const long long cke = T ? clock64() : 0;
-        if (!has_nxt) s_wait<0>();
-        if (act)
-#pragma unroll
-            for (int u = 0; u < NT; u++)
-#pragma unroll
-                for (int e = 0; e < 4; e++) ch[(hb + g + 8 * (e >> 1)) * 33 + rw + 8 * u + 2 * t + (e & 1)] = l[u][e];
-        if ((warp & 3) == 0 && t == 0) red[hb + g] = mr0, red[hb + g + 8] = mr1;
+        for (int e = 0; e < 4; e++) acc[j][e] = 0.f;
+    uint32_t va[4], vb[NJ / 2][4];  // the last step's second half of PV
+    for (int s = 0; s < cur.steps; s++) {
+        s_wait<1>();  // stages 2 s, 2 s + 1 in
         __syncthreads();
-        const int h0 = cur.hb * kSH;
-        if (threadIdx.x < kSH) {
-            const int h = threadIdx.x;
-            float v = 0.f;
-            for (int i = 0; i < 32; i++) v += ch[h * 33 + i];
-            sum[h] = v + expf(a.sink[h0 + h] - red[h]);
+        const int sl0 = 2 * s % kSRing, sl1 = (2 * s + 1) % kSRing;
+        float c[4] = {};
+        const __nv_bfloat16 *qr = rows + ((size_t)((rw >> 4) ? sl1 : sl0) * 16 + (rw & 15)) * kLdq;
+        if (s > 0) qk_pv<NJ>(c, qs, qr, hb, lane, acc, va, vb);
+        else qk(c, qs, qr, hb, lane);
+        float x0 = -1e30f, x1 = -1e30f;
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+            const int col = s * 32 + rw + 2 * t + (e & 1);
+            c[e] = col < cur.n && rd[col] != 0u ? c[e] * a.scale : -INFINITY;
+            if (e < 2) x0 = fmaxf(x0, c[e]);
+            else x1 = fmaxf(x1, c[e]);
         }
-        __syncthreads();
-        uint16_t *o16 = (uint16_t *)a.out + (size_t)cur.z * a.qd + (size_t)h0 * kD;
-        if (H) {
-            float x[16][4];
-            uint32_t code[16][4], sb[8];
+        for (int o = 1; o <= 2; o <<= 1) x0 = fmaxf(x0, __shfl_xor_sync(0xffffffffu, x0, o)), x1 = fmaxf(x1, __shfl_xor_sync(0xffffffffu, x1, o));
+        if (t == 0) red[(hb + g) * 4 + (warp & 3)] = x0, red[(hb + g + 8) * 4 + (warp & 3)] = x1;
+        const bool last = s == cur.steps - 1;
+        kc_bar(1 + grp);
+        float n0 = mr0, n1 = mr1;
+        for (int j = 0; j < 4; j++) n0 = fmaxf(n0, red[(hb + g) * 4 + j]), n1 = fmaxf(n1, red[(hb + g + 8) * 4 + j]);
+        const float a0 = expf(mr0 - n0), a1 = expf(mr1 - n1);
+        mr0 = n0, mr1 = n1;
+        if ((warp & 3) == 0 && t == 0) alpha[hb + g] = a0, alpha[hb + g + 8] = a1;
 #pragma unroll
-            for (int j = 0; j < 16; j++)
+        for (int e = 0; e < 4; e++) {
+            const float ex = expf(c[e] - (e < 2 ? n0 : n1));
+            l[e] = l[e] * (e < 2 ? a0 : a1) + ex;
+            ps[(size_t)(hb + g + 8 * (e >> 1)) * kLdp + rw + 2 * t + (e & 1)] = __float2bfloat16_rn(ex);
+        }
+        kc_bar(1 + grp);
+        const float s0 = alpha[hb + g], s1 = alpha[hb + g + 8];
 #pragma unroll
-                for (int e = 0; e < 4; e++) x[j][e] = bf16r(acc[j][e] / sum[hb + g + 8 * (e >> 1)]);
-            out_codes(code, sb, x, dwb, t, a.cs + (size_t)cur.z * a.rope, a.rope);
-            const size_t row = (size_t)cur.z * a.qd + (size_t)h0 * kD;
-            constexpr int LR = kD + 16;               // a head's codes, then its 16 scale bytes
-            uint8_t *cb = (F & kFHd) ? a.xc + row : (uint8_t *)qs;  // (q's last reads are before the step's barriers)
-            const size_t ld = (F & kFHd) ? kD : LR;
+        for (int j = 0; j < NJ; j++) acc[j][0] *= s0, acc[j][1] *= s0, acc[j][2] *= s1, acc[j][3] *= s1;
 #pragma unroll
-            for (int j = 0; j < 16; j++)
+        for (int kk = 0; kk < 32; kk += 16) {
+            const __nv_bfloat16 *vs = rows + (size_t)(kk ? sl1 : sl0) * 16 * kLdq;
+            uint32_t af[4], b[NJ / 2][4];  // (b[j / 2]: b0, b1 of the tiles j, then j + 1)
+            s_frag_a(kk ? va : af, ps, kLdp, hb, kk, g, t);
 #pragma unroll
-                for (int e = 0; e < 4; e += 2)
-                    *(uint16_t *)(cb + (size_t)(hb + g + 8 * (e >> 1)) * ld + dwb + 8 * j + 2 * t) = (uint16_t)(code[j][e] | (code[j][e + 1] << 8));
-            if (t == 0)
-#pragma unroll
-                for (int k = 0; k < 8; k++) {
-                    const int h = hb + g + 8 * (k >> 2), at = dwb / 32 + (k & 3);
-                    if (F & kFHd) a.xs[row / 32 + (size_t)h * (kD / 32) + at] = (uint8_t)sb[k];
-                    else cb[(size_t)h * LR + kD + at] = (uint8_t)sb[k];
-                }
-            if (!(F & kFHd)) {
+            for (int j = 0; j < NJ; j += 2) {
+                uint32_t (&bj)[4] = kk ? vb[j / 2] : b[j / 2];
+                s_ldsm_t4(bj, vs + (size_t)(((lane >> 3) & 1) * 8 + (lane & 7)) * kLdq + dwb + 8 * (j + (lane >> 4)));
+                if (kk) continue;
+                s_mma(acc[j], af, bj[0], bj[1]);
+                s_mma(acc[j + 1], af, bj[2], bj[3]);
+            }
+            if (kk == 0) {  // stage 2 s's slot free once every warp is past QK and the first half of PV
                 __syncthreads();
-#pragma unroll
-                for (int k = 0; k < 4; k++) {  // 32 heads x 32 pieces
-                    const int i = threadIdx.x + 256 * k;
-                    *(uint4 *)(a.xc + row + 16 * i) = *(const uint4 *)(cb + (size_t)(i >> 5) * LR + 16 * (i & 31));
-                }
-                if (threadIdx.x < kSH) *(uint4 *)(a.xs + row / 32 + 16 * threadIdx.x) = *(const uint4 *)(cb + (size_t)threadIdx.x * LR + kD);
+                issue(2 * s + 3);
             }
         }
+        __syncthreads();  // the stages, ps, alpha and red read: the next step's copies go over the stages
+        issue(2 * s + 4);
+        if (last)
 #pragma unroll
-        for (int j = 0; j < (H ? 0 : NJ); j++)
+            for (int j = 0; j < NJ; j++) s_mma(acc[j], va, vb[j / 2][2 * (j & 1)], vb[j / 2][2 * (j & 1) + 1]);
+    }
+    s_wait<0>();
 #pragma unroll
-            for (int e = 0; e < 4; e += 2) {
-                const int h = hb + g + 8 * (e >> 1), dim = dwb + 8 * j + 2 * t;
-                const uint32_t lo = __float_as_uint(bf16r(acc[j][e] / sum[h])) >> 16, hi = __float_as_uint(bf16r(acc[j][e + 1] / sum[h])) >> 16;
-                *(uint32_t *)(o16 + (size_t)h * kD + dim) = lo | (hi << 16);
+    for (int e = 0; e < 4; e++) ch[(hb + g + 8 * (e >> 1)) * 33 + rw + 2 * t + (e & 1)] = l[e];
+    if ((warp & 3) == 0 && t == 0) red[hb + g] = mr0, red[hb + g + 8] = mr1;
+    __syncthreads();
+    const int h0 = cur.hb * kSH;
+    if (threadIdx.x < kSH) {
+        const int h = threadIdx.x;
+        float v = 0.f;
+        for (int i = 0; i < 32; i++) v += ch[h * 33 + i];
+        sum[h] = v + expf(a.sink[h0 + h] - red[h]);
+    }
+    __syncthreads();
+    {
+        float x[16][4];
+        uint32_t code[16][4], sb[8];
+#pragma unroll
+        for (int j = 0; j < 16; j++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) x[j][e] = bf16r(acc[j][e] / sum[hb + g + 8 * (e >> 1)]);
+        out_codes(code, sb, x, dwb, t, a.cs + (size_t)cur.z * a.rope, a.rope);
+        const size_t row = (size_t)cur.z * a.qd + (size_t)h0 * kD;
+        constexpr int LR = kD + 16;   // a head's codes, then its 16 scale bytes
+        uint8_t *cb = (uint8_t *)qs;  // (q's last reads are before the step's barriers)
+#pragma unroll
+        for (int j = 0; j < 16; j++)
+#pragma unroll
+            for (int e = 0; e < 4; e += 2)
+                *(uint16_t *)(cb + (size_t)(hb + g + 8 * (e >> 1)) * LR + dwb + 8 * j + 2 * t) = (uint16_t)(code[j][e] | (code[j][e + 1] << 8));
+        if (t == 0)
+#pragma unroll
+            for (int k = 0; k < 8; k++) {
+                const int h = hb + g + 8 * (k >> 2), at = dwb / 32 + (k & 3);
+                cb[(size_t)h * LR + kD + at] = (uint8_t)sb[k];
             }
-        if (T && threadIdx.x == 0) {
-            const long long now = clock64();
-            long long *o = a.tick + 4 * (size_t)item;
-            o[0] = ck[0], o[1] = ck[1], o[2] = now - cke, o[3] = now - ck0;
-            ck[0] = 0, ck0 = ck1 = now;
-        }
-        if (!P || !has_nxt) break;
-        // the next query: its first three stages are in the ring or due (issued now if its descriptors came late), its q in flight
-        base += 2 * cur.steps, rdc ^= 1, cur = nxt;
-        const int due = min(3, 2 * cur.steps);
-        if (nsent < due) {
-            for (; nsent < due; nsent++) stage(rdb + kSMax * rdc, nsent, (base + nsent) % kSRing);
-            s_commit();
-            s_wait<0>();
-        } else {
-            s_wait<2>();  // (its q's group: two more came after it)
-        }
         __syncthreads();
-        q_rope(qs, a, cur);
-        __syncthreads();
-        item = nitem, nitem += (int)gridDim.x, has_nxt = nitem < a.items;
-        nxt = qinfo(a, has_nxt ? nitem : item);
-        ready = false, ndue = 0, nsent = 0;
-    }
-}
-
-static int kc_sms() {
-    static int v = [] {
-        int d = 0, n = 0;
-        if (cudaGetDevice(&d) != cudaSuccess || cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d) != cudaSuccess || n <= 0) n = 48;
-        return n;
-    }();
-    return v;
-}
-
-template <int F>
-int run(const Args &a, int nq, cudaStream_t st) {
-    const size_t smem = lay(F).total;
-    static bool granted = false;
-    if (!granted) {
-        if (cudaFuncSetAttribute(k_kc_attn<F>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) != cudaSuccess) {
-            cudaGetLastError();
-            return 0;
+#pragma unroll
+        for (int k = 0; k < 4; k++) {  // 32 heads x 32 pieces
+            const int i = threadIdx.x + 256 * k;
+            *(uint4 *)(a.xc + row + 16 * i) = *(const uint4 *)(cb + (size_t)(i >> 5) * LR + 16 * (i & 31));
         }
-        granted = true;
+        if (threadIdx.x < kSH) *(uint4 *)(a.xs + row / 32 + 16 * threadIdx.x) = *(const uint4 *)(cb + (size_t)threadIdx.x * LR + kD);
     }
-    if (nq <= 0) return 1;
-    const dim3 grid = (F & kFP) ? dim3((unsigned)min(a.items, kc_sms())) : dim3((unsigned)a.hblocks, (unsigned)nq);
-    k_kc_attn<F><<<grid, 256, smem, st>>>(a);
-    return 1;
 }
 
 }  // namespace kc
@@ -560,28 +413,29 @@ int run(const Args &a, int nq, cudaStream_t st) {
 
 extern "C" {
 
-// kernels_pfattn3.cu stbl_pf_attn3's arguments with this file's flags (file head). Without H the output in BF16 at out (its bits), xc and xs null;
-// with H, stbl_pf_rq_codes16's codes and scale bytes of that output (the same cs and rope) into xc [nq][heads * d] and xs [nq][heads * d / 32], row z
-// for query z0 + z, and out not written (null). tick: T's, else null. 0 (nothing queued): a shape or a flag set it does not take, or no grant of
-// its shared memory. nq 0: whether it takes them (and the grant made).
-int stbl_pf_attn4(void *out, uint8_t *xc, uint8_t *xs, int flags, const void *q16, const float *cs, int rope, const void *win, int w, const void *kv2,
-                  const void *kvs, const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max, const float *sink, int heads,
-                  int d, float scale, long long *tick, cudaStream_t st) {
+// stbl_pf_rq_codes16's codes and scale bytes (the same cs and rope) of kernels_pfattn3.cu stbl_pf_attn3's BF16 output (flags 12, its arguments) into
+// xc [nq][heads * d] and xs [nq][heads * d / 32], row z for query z0 + z. 0 (nothing queued): a shape it does not take, or no grant of its shared
+// memory. nq 0: whether it takes them (and the grant made).
+int stbl_pf_attn4(uint8_t *xc, uint8_t *xs, const void *q16, const float *cs, int rope, const void *win, int w, const void *kv2, const void *kvs,
+                  const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max, const float *sink, int heads, int d,
+                  float scale, cudaStream_t st) {
     using namespace kc;
     if (heads % kSH || heads <= 0 || d != kD || n_idx_max <= 0 || n_idx_max > kSMax || rope < 0 || rope > d || rope % 2 || w <= 0 || ((uintptr_t)q16 & 15))
         return 0;
-    if (!(flags & kFH) != !xc || !xc == !out || (xc && (!xs || ((uintptr_t)xc & 15) || ((uintptr_t)xs & 15))) || !(flags & kFT) != !tick) return 0;
-    const size_t qd = (size_t)heads * d;
-    const Args a{out ? (uint16_t *)out + (size_t)z0 * qd : nullptr, qd, (const uint16_t *)q16, cs, rope, (const __nv_bfloat16 *)win, (const __nv_bfloat16 *)kv2,
-                 (const __nv_bfloat16 *)kvs, picks, w, first, z0, ktop, ratio, pstride, sink, scale, heads / kSH, heads / kSH * (nq > 0 ? nq : 0), xc, xs, tick};
-#define KC_CASE(F) \
-    case F: return run<F>(a, nq, st);
-    switch (flags) {
-        KC_CASE(0) KC_CASE(2048) KC_CASE(6144) KC_CASE(8192) KC_CASE(10240) KC_CASE(32768)  // base, H, H Hd, V, V H, W
-        KC_CASE(10304) KC_CASE(10336) KC_CASE(16384) KC_CASE(16400)                         // V H with XD; with XS + XD (control); T; P T
+    if (!xc || !xs || ((uintptr_t)xc & 15) || ((uintptr_t)xs & 15)) return 0;
+    const Args a{(size_t)heads * d, (const uint16_t *)q16, cs, rope, (const __nv_bfloat16 *)win, (const __nv_bfloat16 *)kv2, (const __nv_bfloat16 *)kvs,
+                 picks, w, first, z0, ktop, ratio, pstride, sink, scale, heads / kSH, heads / kSH * (nq > 0 ? nq : 0), xc, xs};
+    const size_t smem = lay().total;
+    static bool granted = false;
+    if (!granted) {
+        if (cudaFuncSetAttribute(k_kc_attn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) != cudaSuccess) {
+            cudaGetLastError();
+            return 0;
+        }
+        granted = true;
     }
-#undef KC_CASE
-    return 0;
+    if (nq > 0) k_kc_attn<<<dim3((unsigned)a.hblocks, (unsigned)nq), 256, smem, st>>>(a);
+    return 1;
 }
 
 }  // extern "C"
