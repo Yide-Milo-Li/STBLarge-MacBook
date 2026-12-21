@@ -211,13 +211,14 @@ void hc_combine(const ModelShape &s, const uint16_t *x, const uint16_t *o, const
 
 // ---- Gated DeltaNet
 
-void gdn_conv_silu(const ModelShape &s, const uint16_t *x, const uint16_t *w, const uint16_t *history, int64_t pos, float *silu) {
+void gdn_conv_silu(const ModelShape &s, const uint16_t *x, const uint16_t *w, const uint16_t *history, int64_t pos, float *silu,
+                   uint32_t ring_rows) {
     const uint32_t channels = gdn_channels(s);
     for (uint32_t c = 0; c < channels; ++c) {
         float a = 0.0f;
         for (uint32_t t = 0; t < kConvHistory; ++t) {
             const int64_t p = pos - kConvHistory + t;
-            const float h = p < 0 ? 0.0f : val(history[static_cast<size_t>(p % kConvHistory) * channels + c]);
+            const float h = p < 0 ? 0.0f : val(history[static_cast<size_t>(p % ring_rows) * channels + c]);
             a = a + h * val(w[c * kConvTaps + t]);
         }
         a = a + val(x[c]) * val(w[c * kConvTaps + kConvHistory]);
@@ -225,10 +226,11 @@ void gdn_conv_silu(const ModelShape &s, const uint16_t *x, const uint16_t *w, co
     }
 }
 
-void gdn_conv(const ModelShape &s, const uint16_t *x, const uint16_t *w, const uint16_t *history, int64_t pos, uint16_t *out) {
+void gdn_conv(const ModelShape &s, const uint16_t *x, const uint16_t *w, const uint16_t *history, int64_t pos, uint16_t *out,
+              uint32_t ring_rows) {
     const uint32_t channels = gdn_channels(s);
     std::vector<float> silu(channels);
-    gdn_conv_silu(s, x, w, history, pos, silu.data());
+    gdn_conv_silu(s, x, w, history, pos, silu.data(), ring_rows);
     for (uint32_t c = 0; c < channels; ++c) out[c] = word(silu[c]);
 }
 
@@ -617,12 +619,12 @@ void qsa_attention_eager(const ModelShape &s, const uint16_t *q, const uint16_t 
 
 void ple_update(const ModelShape &s, uint16_t *x, const uint16_t *key, const uint16_t *val_in, const uint16_t *norm_key,
                 const uint16_t *norm_query, const uint16_t *norm_conv, const uint16_t *conv_w, uint16_t *ring, int64_t pos,
-                PleTrace *trace, const PleTrace *given) {
+                PleTrace *trace, const PleTrace *given, uint32_t ring_rows) {
     const uint32_t dim = s.hidden, all = s.streams * dim;
     if (trace) trace->conv.assign(all, 0.0f), trace->silu.assign(all, 0.0f);
     const float inv_sqrt = 1.0f / static_cast<float>(std::sqrt(static_cast<double>(dim)));
     std::vector<uint16_t> gated(all);
-    uint16_t *u = ring + static_cast<size_t>(pos % kPleRing) * all;
+    uint16_t *u = ring + static_cast<size_t>(pos % ring_rows) * all;
     for (uint32_t st = 0; st < s.streams; ++st) {
         const uint16_t *ks = key + st * dim, *xs = x + st * dim;
         const float own_rk = inv_rms(column_sum(dim, [&](uint32_t c) { return val(ks[c]) * val(ks[c]); }), dim, s.eps);
@@ -652,7 +654,7 @@ void ple_update(const ModelShape &s, uint16_t *x, const uint16_t *key, const uin
         float a = 0.0f;
         for (uint32_t tap = 0; tap < kConvTaps; ++tap) {
             const int64_t p = pos - static_cast<int64_t>(kConvTaps - 1 - tap) * kPleDilation;
-            const float uv = p < 0 ? 0.0f : val(ring[static_cast<size_t>(p % kPleRing) * all + c]);
+            const float uv = p < 0 ? 0.0f : val(ring[static_cast<size_t>(p % ring_rows) * all + c]);
             a = std::fmaf(uv, val(conv_w[c * kConvTaps + tap]), a);
         }
         const float own_silu = silu_ref(rnd(a));

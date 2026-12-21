@@ -3,7 +3,7 @@
 //
 //   host_decode --ckpt DIR --ids FILE --out FILE [--stages a,b,...] [--from POS] [--at POS,...] [--threads N]
 //               [--force FILE --force-from POS [--force-layers N --force-layers-from POS]]
-//               [--any-shape] [--eager]
+//               [--any-shape] [--eager] [--forward N]
 //
 // --force replaces every layer's input by another implementation's stream at the positions the
 // file covers: BF16 words [position][layer][streams * hidden], the stream after each layer, for
@@ -73,7 +73,7 @@ int main(int argc, char **argv) {
     std::set<int64_t> at;
     int64_t from = 0, force_from = 0, partial_from = -1;
     int partial_layers = -1;
-    unsigned threads = 0;
+    unsigned threads = 0, width = 0;
     bool any_shape = false;
     DecodeForms forms;
     for (int i = 1; i < argc; ++i) {
@@ -91,6 +91,11 @@ int main(int argc, char **argv) {
             for (const auto &item : split(value())) at.insert(atoll(item.c_str()));
         }
         else if (arg == "--threads") threads = static_cast<unsigned>(atoi(value().c_str()));
+        else if (arg == "--forward") {
+            const auto n = value();
+            if (n.size() != 1 || n[0] < '1' || n[0] > '8') fail("--forward takes 1..8");
+            width = n[0] - '0';
+        }
         else if (arg == "--force") force_path = value();
         else if (arg == "--force-from") force_from = atoll(value().c_str());
         else if (arg == "--force-layers") partial_layers = atoi(value().c_str());
@@ -100,6 +105,7 @@ int main(int argc, char **argv) {
         else fail("unknown argument " + arg);
     }
     if (ckpt.empty() || ids_path.empty() || out_path.empty()) fail("--ckpt, --ids and --out are required");
+    if (width && !force_path.empty()) fail("--forward does not take forced layer inputs");
     if ((partial_layers >= 0 || partial_from >= 0) && force_path.empty()) fail("--force-layers needs --force");
     if (partial_from >= 0 && partial_layers < 0) fail("--force-layers-from needs --force-layers");
 
@@ -152,11 +158,23 @@ int main(int argc, char **argv) {
     StageFile file;
     if (!file.open(out_path, stages, err)) fail(err);
     StepResult result;
-    for (size_t pos = 0; pos < ids.size(); ++pos) {
+    for (size_t pos = 0; pos < ids.size();) {
         StageSink *sink = static_cast<int64_t>(pos) >= from || at.count(static_cast<int64_t>(pos)) ? &file : nullptr;
+        if (width) {
+            size_t n = 1;
+            while (n < width && pos + n < ids.size() &&
+                   (static_cast<int64_t>(pos + n) >= from || at.count(pos + n)) == bool(sink)) ++n;
+            std::vector<StepResult> rows;
+            if (!decoder.forward(ids.data() + pos, n, rows, sink, err)) fail(err);
+            for (size_t j = 0; j < n; ++j)
+                printf("position %zu token %lld next %d\n", pos + j, static_cast<long long>(ids[pos + j]), rows[j].next);
+            pos += n;
+            continue;
+        }
         if (!decoder.step(ids[pos], result, sink, err, force_path.empty() ? nullptr : &forced)) fail(err);
         printf("position %zu token %lld next %d\n", pos, static_cast<long long>(ids[pos]), result.next);
         fflush(stdout);
+        ++pos;
     }
     if (!file.close()) fail("cannot write " + out_path);
     // Say which positions were forced: a file shorter than the token IDs leaves the rest free.

@@ -87,6 +87,7 @@ int32_t greedy_token(const uint16_t *logits, size_t vocab);
 
 class HostDecoder {
 public:
+    static constexpr size_t kMaxPositions = 8;
     HostDecoder();
     ~HostDecoder();
     HostDecoder(const HostDecoder &) = delete;
@@ -102,6 +103,16 @@ public:
 
     // Feeds one token at the next position.
     bool step(int64_t token, StepResult &out, StageSink *sink, std::string &err, StepForcing *forcing = nullptr);
+
+    // Stage callbacks arrive in layer order, each tagged with its absolute position.
+    // Only the last forward's suffix can be dropped. A step commits that prefix.
+    bool forward(const int64_t *tokens, size_t count, std::vector<StepResult> &out, StageSink *sink, std::string &err);
+    bool rollback(size_t keep, std::string &err);
+
+    // A canonical image for comparisons with the same weights. Saving commits
+    // pending GDN inputs. The reference keeps different rings from the device.
+    std::vector<uint8_t> save_state(uint64_t model);
+    void load_state(uint64_t model, const std::vector<uint8_t> &bytes);
 
 private:
     struct Impl;
