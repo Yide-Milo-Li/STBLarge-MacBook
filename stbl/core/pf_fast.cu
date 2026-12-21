@@ -839,13 +839,13 @@ bool pff_fold2(stbl_model *m, float *pre, float *post, float *comb, float *part,
     return true;
 }
 
-// Y: pff_fold2's attention side on the stream stbl_pf_sum_back would have left in res, made on the way into copy (stbl_pf_fold2_post, variant 0).
+// Y: pff_fold2's attention side on the stream stbl_pf_sum_back would have left in res, made on the way into copy (stbl_pf_fold2_post, variant 2).
 // False (nothing queued): no scratch, or a shape the kernel does not take.
 bool pff_fold2_post(stbl_model *m, float *pre, float *post, float *comb, float *part, const void *eo, const float *shared, const void *res, void *copy,
                     const float *hp, const float *hcomb, const float *fn, const float *scale, const float *base, int K, int hc, int dim, int iters,
                     float norm_eps, float hc_eps, int n_pos) {
     float *partial = (float *)pff_scratch(m, stbl_pf_hcf_bytes(hc, dim, n_pos));
-    if (!partial || !stbl_pf_fold2_post(0, partial, eo, shared, res, copy, hp, hcomb, fn, K, hc, dim, n_pos, m->st)) return false;
+    if (!partial || !stbl_pf_fold2_post(2, partial, eo, shared, res, copy, hp, hcomb, fn, K, hc, dim, n_pos, m->st)) return false;
     stbl_pf_fold2_mix(pre, post, comb, part, partial, hc * dim / 1024, scale, base, hc, dim, iters, norm_eps, hc_eps, n_pos, m->st);  // (hc 4)
     g_pff.fast++;
     return true;
