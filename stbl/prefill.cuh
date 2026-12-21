@@ -22,7 +22,7 @@
 // ones; the counts the decode path would give them: one use per 8-position forward, weighted by recency); afterwards the pass's
 // experts stand in the LRU order of their last use. The pool's slots of the other experts are reused oldest first, and the experts still in
 // them at the end stay cached too, with their use counts and in the same LRU order. A recipe whose Recipe::pf_sched_default is true
-// (DeepSeek-V4.1) takes its slots and reads from one order and one queue instead, with no pool (core/prefill_pass.cu pf_sched).
+// (DeepSeek-V4.1, Hy4-flash) takes its slots and reads from one order and one queue instead, with no pool (core/prefill_pass.cu pf_sched).
 // A pass reads ahead the next layer's experts that its router, on this layer's FFN input, puts in some position's
 // top k. STBL_PF_ALL=N (default 0: off): passes of at least N positions instead read every uncached expert of the next two
 // layers ahead (slower in pf9: 3823 positions 41.7 s at N = 2048, 38.9 s off; the same logits).
