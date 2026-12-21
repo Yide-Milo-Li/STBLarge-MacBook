@@ -137,6 +137,38 @@ __device__ __forceinline__ void mma(float (&c)[4], const uint32_t (&a)[4], uint3
 #endif
 }
 
+// A lane's key against the warp's QW queries (64 / QW heads each): each query's heads added in order, the queries' chains side by side (neither
+// waits for the other's additions). d16: the key's 64 dots in BF16, w: the 64 rows' weights.
+template <int QW>
+__device__ __forceinline__ void reduce(float *score, size_t lds, const uint8_t *d16, const float *w, const int *n, int nq, int z0, int key) {
+    constexpr int HD = 64 / QW;
+    float s[QW];
+#pragma unroll
+    for (int j = 0; j < QW; j++) s[j] = 0.f;
+#pragma unroll 2
+    for (int h = 0; h < HD; h += 8) {
+        uint32_t d[QW][4];
+        float f[QW][8];
+#pragma unroll
+        for (int j = 0; j < QW; j++) {
+            const uint4 x = *(const uint4 *)(d16 + (j * HD + h) * 2);
+            const float4 a = *(const float4 *)(w + j * HD + h), b = *(const float4 *)(w + j * HD + h + 4);
+            d[j][0] = x.x, d[j][1] = x.y, d[j][2] = x.z, d[j][3] = x.w;
+            f[j][0] = a.x, f[j][1] = a.y, f[j][2] = a.z, f[j][3] = a.w, f[j][4] = b.x, f[j][5] = b.y, f[j][6] = b.z, f[j][7] = b.w;
+        }
+#pragma unroll
+        for (int i = 0; i < 8; i++)
+#pragma unroll
+            for (int j = 0; j < QW; j++) {
+                const float v = __uint_as_float(i & 1 ? d[j][i >> 1] & 0xffff0000u : d[j][i >> 1] << 16);
+                s[j] += bf16r(fmaxf(v, 0.f) * f[j][i]);
+            }
+    }
+#pragma unroll
+    for (int j = 0; j < QW; j++)
+        if (z0 + j < nq && key < n[z0 + j]) score[(size_t)(z0 + j) * lds + key] = bf16r(s[j]);
+}
+
 // grid (keys / 128 rounded up, query rows / 128 rounded up), 256 threads. qc / qs: the queries' codes [nq * heads][64 bytes] and scale words
 // [nq * heads]; kc / ks: the keys' [max_n]; w [nq][heads]; query z scores keys 0 .. n[z] - 1 into score [z][lds].
 __global__ void __launch_bounds__(256, 2)
@@ -197,21 +229,9 @@ __global__ void __launch_bounds__(256, 2)
                 *(__nv_bfloat16 *)(buf + (8 * nt + 2 * t + (i & 1)) * kBufP + (16 * mt + g + 8 * (i >> 1)) * 2) = __float2bfloat16_rn(acc[mt][nt][i]);
     __syncwarp();
     const int key = k0 + wk + lane;
-    for (int j = 0; j < qw; j++) {  // the lane's key against each of the warp's queries
-        const int z = (q0 + wq) / heads + j, r0 = j * heads;
-        if (z >= nq || key >= n[z]) continue;
-        float s = 0.f;
-        for (int h = 0; h < heads; h += 8) {
-            const uint4 d = *(const uint4 *)(buf + lane * kBufP + (r0 + h) * 2);
-            const uint32_t dd[4] = {d.x, d.y, d.z, d.w};
-#pragma unroll
-            for (int i = 0; i < 8; i++) {
-                const float v = __uint_as_float(i & 1 ? dd[i >> 1] & 0xffff0000u : dd[i >> 1] << 16);
-                s += bf16r(fmaxf(v, 0.f) * W[wq + r0 + h + i]);
-            }
-        }
-        score[(size_t)z * lds + key] = bf16r(s);
-    }
+    const int z0 = (q0 + wq) / heads;
+    if (qw == 2) reduce<2>(score, lds, buf + lane * kBufP, W + wq, n, nq, z0, key);
+    else reduce<1>(score, lds, buf + lane * kBufP, W + wq, n, nq, z0, key);
 }
 
 bool hw_ok() {
