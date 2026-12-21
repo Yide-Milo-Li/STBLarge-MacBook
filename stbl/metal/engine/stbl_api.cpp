@@ -307,6 +307,8 @@ int stbl_draft_lazy(const stbl_model *) { return 0; }
 int stbl_draft_leaf(const stbl_model *, int *, int *) { return 0; }
 void stbl_draft_alt(const stbl_model *, int *) {}
 void stbl_draft_stats(const stbl_model *, uint64_t *hits, uint64_t *misses) { *hits = *misses = 0; }
+// No leaf state: scripts/bench_suite.py binds this beside stbl_draft_leaf and reads 0 as "none".
+int stbl_leaf_stats(const stbl_model *, double *, int) { return 0; }
 
 int stbl_vocab(const stbl_model *m) { return m->vocab; }
 const char *stbl_error(const stbl_model *m) { return m->err.c_str(); }

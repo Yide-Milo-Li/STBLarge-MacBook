@@ -43,6 +43,7 @@ int stbl_draft_lazy(const stbl_model *m);
 int stbl_draft_leaf(const stbl_model *m, int *depth, int *token);
 void stbl_draft_alt(const stbl_model *m, int *alt);
 void stbl_draft_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses);
+int stbl_leaf_stats(const stbl_model *m, double *out, int n);
 int stbl_vocab(const stbl_model *m);
 const char *stbl_error(const stbl_model *m);
 void stbl_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses);
@@ -175,6 +176,8 @@ int main(int argc, char **argv) try {
         stbl_draft_alt(m, d);
         stbl_draft_stats(m, &dh, &dm);
         check(dh == 0 && dm == 0, "stbl_draft_stats");
+        double leaf_counts[11] = {};
+        check(stbl_leaf_stats(m, leaf_counts, 11) == 0, "stbl_leaf_stats");
 
         uint64_t hits = 0, misses = 0, pf[4] = {9, 9, 9, 9}, la[4] = {9, 9, 9, 9};
         double sec[16] = {};
