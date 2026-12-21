@@ -29,10 +29,18 @@
 //   --pair gd|scalar the routed experts' kernels (default gd where the device is qualified,
 //                    else scalar). A pair that was asked for and is not in effect is refused.
 //   --capacity N     slots of the expert cache (default 2048), --readers N (default 8)
+//   --preload        loads every expert before the first token. The capacity must hold them all,
+//                    and the run must then read none on demand. With a read_error, short_read or
+//                    flip fault the preload itself must fail at that load and say where
 //   --context N      positions the QSA caches are laid out for (default 4096)
 //   --passes N       feeds the run's tokens N times, each a new sequence on the cache the pass
 //                    before left: the later passes must give the first one's bits and are timed
 //                    on their own
+//   --window NAME:FROM:TO
+//                    reports the first pass's positions FROM up to TO (0: the run's last) on a
+//                    line of their own: the token, GPU and slot wait times and what the cache
+//                    looked up and read for them. May be given several times, for windows that
+//                    overlap too.
 //   --digest FILE    writes position, token fed, prediction and a hash of the logits of every
 //                    position, for runs that must give the same bits
 //   --routes FILE    writes the routes of every position and layer
@@ -103,14 +111,21 @@ namespace {
 
 #define REQUIRE(call) do { if (!(call)) throw std::runtime_error(std::string(#call) + " " + err.format()); } while (0)
 
+// Positions [from, to) of the first pass, reported on their own.
+struct Window {
+    std::string name;
+    size_t from = 0, to = 0;
+};
+
 struct Args {
+    std::vector<Window> windows;
     std::string kernels, dense, qwen4, ckpt, ids, mode = "correct", pair, digest, routes, oracle;
     std::string trace, workload = "unnamed", sample = "unnamed", revision;
     std::vector<int64_t> eos;
     size_t tokens = 0, forced = SIZE_MAX, prompt = SIZE_MAX, check_every = 1, check_from = 0, passes = 1;
     uint32_t capacity = 2048, readers = 8;
     uint64_t context = 4096;
-    bool mock = false, any_shape = false, write_fixture = false, host = true;
+    bool mock = false, any_shape = false, write_fixture = false, host = true, preload = false;
     bool prefetch_fill = false;
     uint64_t stale_pos = 0;
     uint32_t stale_layer = 0, stale_count = 0;
@@ -726,9 +741,36 @@ struct Series {
     }
 };
 
+// What one position of the first pass cost, and the cache's counters after it.
+struct PositionCost {
+    double wall_us, gpu_us, read_wait_us;
+    uint32_t hits, prefetch_hits, misses, late_hits, stalled_layers;
+    stbl::metal::cache::CacheStats cache;
+};
+
+// One line for the positions of a window. `before` holds the cache's counters at the run's start.
+void print_window(const Window &w, size_t to, const std::vector<PositionCost> &costs, const stbl::metal::cache::CacheStats &before) {
+    Series wall, gpu, wait;
+    uint64_t hits = 0, prefetch_hits = 0, misses = 0, late = 0, stalled = 0;
+    for (size_t pos = w.from; pos < to; ++pos) {
+        const PositionCost &c = costs[pos];
+        wall.add(c.wall_us), gpu.add(c.gpu_us), wait.add(c.read_wait_us);
+        hits += c.hits, prefetch_hits += c.prefetch_hits, misses += c.misses, late += c.late_hits, stalled += c.stalled_layers;
+    }
+    const stbl::metal::cache::CacheStats &a = w.from ? costs[w.from - 1].cache : before, &b = costs[to - 1].cache;
+    std::cout << "decode window " << w.name << " positions " << w.from << " " << to << " wall us median " << wall.at(0.5) << " mean "
+              << wall.mean() << " p95 " << wall.at(0.95) << " p99 " << wall.at(0.99) << " gpu us median " << gpu.at(0.5) << " mean "
+              << gpu.mean() << " read_wait us median " << wait.at(0.5) << " mean " << wait.mean() << " p95 " << wait.at(0.95) << " p99 "
+              << wait.at(0.99) << " lookups " << hits + prefetch_hits + misses << " hits " << hits << " prefetch_hits " << prefetch_hits
+              << " misses " << misses << " late_hits " << late << " stalled_layers " << stalled << " read_bytes "
+              << b.read_bytes - a.read_bytes << " prefetch_reads " << b.prefetch_reads - a.prefetch_reads << " wasted_prefetches "
+              << b.wasted_prefetches - a.wasted_prefetches << " cancelled_reads " << b.cancelled_reads - a.cancelled_reads << "\n";
+}
+
 // One submission of the run.
 struct Batch {
     uint32_t layer;
+    uint8_t part;
     float gpu_us, encode_us;
     double done_ms;  // since the run's first token
 };
@@ -740,16 +782,17 @@ struct Batch {
 void long_batches(const std::vector<Batch> &batches, size_t layers, const std::string &what) {
     const bool gpu = what == "gpu";
     const auto value = [&](const Batch &b) { return gpu ? b.gpu_us : b.encode_us; };
-    std::vector<Series> by_layer(layers + 1);
-    for (const Batch &b : batches) by_layer[b.layer].add(value(b));
-    std::vector<double> median(layers + 1);
-    for (size_t layer = 0; layer <= layers; ++layer) median[layer] = by_layer[layer].at(0.5);
+    // Split QSA front/back batches have very different costs, so bucket by (layer, part).
+    std::vector<Series> by_layer((layers + 1) * 3);
+    for (const Batch &b : batches) by_layer[size_t{b.layer} * 3 + b.part].add(value(b));
+    std::vector<double> median((layers + 1) * 3);
+    for (size_t i = 0; i < by_layer.size(); ++i) median[i] = by_layer[i].at(0.5);
     const double least_excess_us = gpu ? 500.0 : 200.0;
     size_t count = 0, last = SIZE_MAX;
     double extra_us = 0.0, total_us = 0.0;
     Series gap_batches, gap_ms;
     for (size_t i = 0; i < batches.size(); ++i) {
-        const double v = value(batches[i]), usual = median[batches[i].layer];
+        const double v = value(batches[i]), usual = median[size_t{batches[i].layer} * 3 + batches[i].part];
         total_us += v;
         if (v <= 2.0 * usual || v - usual <= least_excess_us) continue;
         ++count, extra_us += v - usual;
@@ -851,6 +894,9 @@ int run(const Args &args) {
     check(forced > 0, "--forced 0 leaves nothing to start from");
     const size_t prompt = std::min(args.prompt, forced);
     check(tokens <= args.context, "--tokens exceeds --context");
+    for (const Window &w : args.windows) {
+        check(w.from < (w.to ? w.to : tokens) && w.to <= tokens, "--window " + w.name + " names positions the run does not have");
+    }
 
     // An earlier run's routes, hinted a layer ahead.
     std::vector<uint32_t> oracle;
@@ -977,6 +1023,9 @@ int run(const Args &args) {
         if (args.row_fault()) check(row_faults.fired() == 1, "the row fault acted on " + std::to_string(row_faults.fired()) + " reads");
         const bool timed_out = args.fault == "stall" || args.fault == "row_stall";
         if (timed_out) check(failure.find("timed out") != std::string::npos, "the stall did not end in a timeout: " + failure);
+        if (args.fault == "flip") {
+            check(failure.find("CRC32C") != std::string::npos, "the flipped load did not report a CRC32C failure: " + failure);
+        }
         if (args.fault == "read_error" || args.fault == "short_read" || args.fault == "row_error" || args.fault == "row_short") {
             check(failure.find(fault_file) != std::string::npos, "the error does not name the file " + fault_file + ": " + failure);
         }
@@ -1014,6 +1063,38 @@ int run(const Args &args) {
         std::cout << "PASS decode fault " << args.fault << ": " << failure << "\n";
         return 0;
     };
+
+    if (args.preload) {
+        // With a read fault given, the load of the fault's expert fails the preload, which must say
+        // where, leave nothing pinned, and load everything once the fault is gone.
+        const bool faulted = args.fault == "read_error" || args.fault == "short_read" || args.fault == "flip";
+        check(args.fault.empty() || faulted, "--preload takes a read_error, short_read or flip fault only");
+        if (faulted) arm_fault({}, 0);
+        LoadAllReport loaded;
+        const bool all = stream->load_all(args.slot_wait, loaded, why);
+        if (faulted) {
+            check(!all && slot_faults.fired() == 1, "the preload went on past its " + args.fault + " fault");
+            check(args.fault == "flip" ? why.find("CRC32C") != std::string::npos
+                                       : (why.find(fault_file) != std::string::npos &&
+                                          why.find("offset " + std::to_string(fault_row_offset)) != std::string::npos),
+                  "the error does not describe the fault (" + args.fault + "): " + why);
+            const std::string failure = why;
+            stbl::metal::cache::ExpertCache &c = stream->cache();
+            c.drain();
+            uint32_t busy = 0;
+            for (uint32_t slot = 0; slot < args.capacity; ++slot) {
+                const stbl::metal::cache::SlotInfo info = c.slot(slot);
+                busy += info.pins != 0 || info.waiters != 0 || info.holds != 0;
+            }
+            check(busy == 0, std::to_string(busy) + " slots stayed pinned, awaited or held after the failed preload");
+            slot_faults.disarm();
+            check(stream->load_all(args.slot_wait, loaded, why), "the preload after its fault: " + why);
+            std::cout << "PASS decode preload fault " << args.fault << ": " << failure << "\n";
+            return 0;
+        }
+        if (!all) throw std::runtime_error("loading every expert: " + why);
+        std::cout << "decode preload slots " << loaded.slots << " read_bytes " << loaded.read_bytes << " seconds " << loaded.seconds << "\n";
+    }
 
     std::unique_ptr<ref::WeightSource> source;
     HostModel model;
@@ -1058,6 +1139,7 @@ int run(const Args &args) {
         trace.prefill_records = std::min(forced, tokens), trace.decode_records = tokens - trace.prefill_records;
     }
     std::vector<Batch> all_batches;
+    std::vector<PositionCost> costs;
     const auto run_start = std::chrono::steady_clock::now();
 
     Tally total;
@@ -1100,7 +1182,7 @@ int run(const Args &args) {
         }
         history.push_back(token);
         if (first_eos < 0 && pos + 1 >= forced && std::find(args.eos.begin(), args.eos.end(), next) != args.eos.end()) first_eos = static_cast<int64_t>(pos);
-        for (const DecodeBatchTime &b : report.batch_times) all_batches.push_back({b.layer, b.gpu_us, b.encode_us, token_ms + b.done_us / 1e3});
+        for (const DecodeBatchTime &b : report.batch_times) all_batches.push_back({b.layer, b.part, b.gpu_us, b.encode_us, token_ms + b.done_us / 1e3});
         if (!args.trace.empty()) {
             trace.token_fed.push_back(static_cast<int32_t>(token)), trace.token_chosen.push_back(next);
             for (uint32_t layer = 0; layer < layers; ++layer) {
@@ -1135,6 +1217,10 @@ int run(const Args &args) {
         head.add(report.head_us);
         hits += report.hits, misses += report.demand_misses, prefetch_hits += report.prefetch_hits, stalled += report.stalled_layers;
         dispatches += report.dispatches, batches += report.batches;
+        if (!args.windows.empty()) {
+            costs.push_back({report.wall_us, report.gpu_us, report.read_wait_us, report.hits, report.prefetch_hits, report.demand_misses,
+                             report.late_hits, report.stalled_layers, stream->cache().stats()});
+        }
         if (checking) {
             const Tally t = check_token(*decoder, model, before, history, next, moe);
             total.add(t);
@@ -1167,6 +1253,7 @@ int run(const Args &args) {
     check(args.stale_count < 2, "the stale binding did not fail its token");
     check(args.stale_count || rebuilt == 0, "a batch was rebuilt without an injection");
     check(args.oracle.empty() || prefetch_hits > 0, "no guess of the oracle was routed");
+    check(!args.preload || misses == 0, "with every expert loaded the run read " + std::to_string(misses) + " on demand");
     if (!args.fault.empty()) {
         check(args.fault_survives(), "the run went on past its " + args.fault + " fault");
         if (args.fault == "early_release") check(early_refusals == 1, "the early release was not refused once");
@@ -1241,6 +1328,7 @@ int run(const Args &args) {
     }
     line("wall", wall), line("gpu", gpu), line("batch", batch), line("read_wait", read_wait), line("row_wait", row_wait);
     line("select", select), line("lookup", lookup), line("encode", encode), line("head", head);
+    for (const Window &w : args.windows) print_window(w, w.to ? w.to : tokens, costs, cache_before);
     for (size_t pass = 0; pass < later.size(); ++pass) {
         const Pass &p = later[pass];
         std::cout << "decode pass " << pass + 2 << " hits " << p.hits << " misses " << p.misses << " wall us median " << p.wall.at(0.5) << " mean "
@@ -1286,6 +1374,7 @@ int main(int argc, char **argv) try {
         else if (arg == "--any-shape") args.any_shape = true;
         else if (arg == "--write-fixture") args.write_fixture = true;
         else if (arg == "--no-host") args.host = false;
+        else if (arg == "--preload") args.preload = true;
         else if (arg == "--ckpt") args.ckpt = value();
         else if (arg == "--ids") args.ids = value();
         else if (arg == "--mode") args.mode = value();
@@ -1328,6 +1417,19 @@ int main(int argc, char **argv) try {
             unsigned layer = 0, count = 0;
             check(sscanf(v.c_str(), "%llu:%u:%u", &pos, &layer, &count) == 3 && count > 0, "--stale-binding takes POS:LAYER:COUNT");
             args.stale_pos = pos, args.stale_layer = layer, args.stale_count = count;
+        }
+        else if (arg == "--window") {
+            const std::string v = value();
+            const size_t colon = v.find(':');
+            unsigned long long from = 0, to = 0;
+            int consumed = 0;
+            check(colon != std::string::npos && colon > 0 && v.find(' ') == std::string::npos &&
+                      sscanf(v.c_str() + colon + 1, "%llu:%llu%n", &from, &to, &consumed) == 2 &&
+                      consumed == static_cast<int>(v.size() - colon - 1),
+                  "--window takes NAME:FROM:TO");
+            const std::string name = v.substr(0, colon);
+            for (const Window &existing : args.windows) check(existing.name != name, "duplicate --window name " + name);
+            args.windows.push_back({name, static_cast<size_t>(from), static_cast<size_t>(to)});
         }
         else if (arg == "--capacity") args.capacity = static_cast<uint32_t>(std::stoul(value()));
         else if (arg == "--readers") args.readers = static_cast<uint32_t>(std::stoul(value()));

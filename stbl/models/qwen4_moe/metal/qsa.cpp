@@ -147,8 +147,13 @@ void qsa_select(const ModelShape &s, uint64_t position, const float *scores, std
     selected.assign(position + 1, 0);
     std::vector<uint32_t> order(groups);
     std::iota(order.begin(), order.end(), 0u);
-    // A stable sort keeps the lower group first among equal scores.
-    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return scores[a] > scores[b]; });
+    // A stable sort keeps the lower group first among equal scores; non-NaN precedes NaN so the
+    // comparator stays a strict weak ordering even if a caller passes NaN directly.
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+        const bool na = std::isnan(scores[a]), nb = std::isnan(scores[b]);
+        if (na != nb) return !na;
+        return !na && scores[a] > scores[b];
+    });
     for (uint64_t i = 0; i < top; ++i) std::fill_n(selected.begin() + uint64_t{order[i]} * 4, 4, uint8_t{1});
     std::fill(selected.begin() + groups * 4, selected.end(), uint8_t{1});
 }
@@ -273,6 +278,12 @@ bool qsa_write_blocks(const ModelShape &s, const QsaView &view, uint32_t &entrie
     if (qsa_selects(s, pos)) {
         scores.resize((pos + 1) / 4);
         memcpy(scores.data(), scratch + sp.lay.scores, scores.size() * 4);
+        for (size_t g = 0; g < scores.size(); ++g) {
+            if (!std::isfinite(scores[g])) {
+                const std::string why = "indexer score " + std::to_string(g) + " is not finite";
+                return refuse(err, "scores", why.c_str());
+            }
+        }
     }
     std::vector<uint8_t> selected;
     qsa_select(s, pos, scores.data(), selected);
@@ -324,7 +335,7 @@ bool encode_qsa_attention(const Dispatcher &d, CommandBatch &batch, const ModelS
 }
 
 bool supports_parallel_qsa(const Dispatcher &d, const ModelShape &s) {
-    constexpr char measured[] = "a6817ef57e169a1a224640ffacb5947b8377956c5cb5e421bd58c817b737dfcd";
+    constexpr char measured[] = "dca41ebc202d9a38b0e18d7a2ff34f2e382feaa871aa53cd7554a1b525b0725f";
     const auto &caps = d.device_caps();
     const auto &settings = d.compiler_settings();
     return s.hidden == 2048 && s.heads == 16 && s.kv_heads == 2 && s.head_dim == 256 && s.rotary_dim == 64 &&

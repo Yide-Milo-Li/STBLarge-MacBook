@@ -197,7 +197,10 @@ def machine_state():
     """开机时长与开机以来本机跑过的测速进程数（每次 run 往 /dev/shm 里按 boot_id 命名的文件追加一行，重启即清零；
     只数 bench_suite，不数 serve / run.py / 单测）。GPU 读带宽分档随开机以来的引擎启动次数变（2026-11-19 在一台 DGX Spark 上测得），
     所以每个样本的结果都带上它。"""
-    up = float(open("/proc/uptime").read().split()[0])
+    try:
+        up = float(open("/proc/uptime").read().split()[0])
+    except OSError:  # no /proc (macOS): the uptime is not recorded
+        up = None
     try:
         boot = open("/proc/sys/kernel/random/boot_id").read().strip()
         path = f"/dev/shm/stblarge-bench-runs-{boot}"
@@ -218,7 +221,7 @@ def machine_state():
                     free[0 if k < 12 else 1 if k == 12 else 2] += int(n) * (4096 << k) / 2**30
     except OSError:
         pass
-    return {"uptime_h": round(up / 3600, 2), "bench_runs_since_boot": runs, "free_lt16_gib": round(free[0], 2),
+    return {"uptime_h": None if up is None else round(up / 3600, 2), "bench_runs_since_boot": runs, "free_lt16_gib": round(free[0], 2),
             "free16_gib": round(free[1], 2), "free32_gib": round(free[2], 2)}
 
 

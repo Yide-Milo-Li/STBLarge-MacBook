@@ -781,12 +781,14 @@ kernel void qw_select_blocks(device const uint *scores [[buffer(0)]],
     threadgroup uint counts[256];
     threadgroup uint offsets[256];
     uint keys[32];
-    // One thread per 128-key block. Convert the 32 non-NaN scores to
-    // ascending unsigned keys. Both signed zeros tie. Padding ranks last.
+    // One thread per 128-key block. Both signed zeros tie. Padding ranks
+    // last. Carry any non-finite score through the block count reduction.
+    uint invalid = 0u;
     #pragma unroll
     for (uint j = 0u; j < 32u; ++j) {
         const uint i = begin + j;
         const uint code = i < groups ? scores[i] : 0u;
+        invalid |= uint((code & 0x7f800000u) == 0x7f800000u);
         const uint bits = (code & 0x7fffffffu) == 0u ? 0u : code;
         keys[j] = i < groups ? ((bits >> 31u) ? ~bits : (bits ^ 0x80000000u)) : 0u;
     }
@@ -843,15 +845,18 @@ kernel void qw_select_blocks(device const uint *scores [[buffer(0)]],
     }
     // Keep block order and always emit the block that closes the recurrence.
     const bool present = t == last || (mask[0] | mask[1] | mask[2] | mask[3]) != 0u;
-    counts[t] = uint(present);
+    counts[t] = uint(present) | (invalid << 1u);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (t == 0u) {
-        uint index = 0u;
+        uint index = 0u, flags = 0u;
         for (uint b = 0u; b <= last; ++b) {
             offsets[b] = index;
-            index += counts[b];
+            index += counts[b] & 1u;
+            flags |= counts[b];
         }
-        used[0] = index;
+        // A valid list always includes its closing block. Zero signals
+        // failure to the decoder at its existing completion boundary.
+        used[0] = (flags & 2u) ? 0u : index;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (present) {
@@ -978,7 +983,11 @@ kernel void qw_block_reduce(device const ushort *qraw [[buffer(0)]],
                             uint head [[threadgroup_position_in_grid]],
                             uint t [[thread_index_in_threadgroup]]) {
     const uint entries = used[0];
-    if (entries == 0u || entries > p.entries) return;
+    if (entries == 0u || entries > p.entries) {
+        // The output projection is already encoded in this batch.
+        o[head * p.head_dim + t] = 0u;
+        return;
+    }
     const uint hd = p.head_dim;
     float sum = 0.0f;
     float d_out = 0.0f;

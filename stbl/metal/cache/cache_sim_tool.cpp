@@ -1,10 +1,11 @@
 // cache_sim: replays a route trace through the expert cache simulator (cache_sim.h).
 //
 //   cache_sim run   --trace FILE --capacity N [--policy lru|tail|belady] [--prefetch MODE]
-//                   [--warmup N] [--tail T,TC,G,LT,LTC] [--keep-wrong] [--evict-guesses] [--json FILE]
+//                   [--warmup N] [--prefill skip|warm|count] [--limit N] [--slot-bytes N]
+//                   [--tail T,TC,G,LT,LTC] [--keep-wrong] [--evict-guesses] [--json FILE]
 //   cache_sim sweep --trace FILE [--capacities A,B,...] [--policies P,...] [--prefetch MODE,...]
-//                   [--warmup N] [--tail T,TC,G,LT,LTC] [--keep-wrong] [--evict-guesses] [--jobs N]
-//                   [--json FILE]
+//                   [--warmup N] [--prefill skip|warm|count] [--limit N] [--slot-bytes N]
+//                   [--tail T,TC,G,LT,LTC] [--keep-wrong] [--evict-guesses] [--jobs N] [--json FILE]
 //
 // MODE is none, oracle, previous or lookahead:N. The sweep's defaults are the Phase 3 plan's
 // matrix: capacities 4000 to 8000 with 6857, every policy, and none, oracle, previous and
@@ -15,6 +16,14 @@
 // prefetch where it is in the LRU order, and --evict-guesses lets a prefetch round evict its own
 // cached guesses, as the CUDA engine does.
 //
+// --prefill says what happens to the trace's prefill records, the prompt's positions. skip (the
+// default) starts cold at the first decode record. warm replays them first, one position at a
+// time as the Metal engine feeds a prompt, and counts none of them. count also counts them, with
+// the warm-up taken from the trace's first record: `--prefill count --warmup 0` gives the lookups
+// of a capture run of the Metal decoder from an empty cache. --limit replays only the trace's
+// first N decode records, after all of its prefill records. --slot-bytes sets the bytes one read
+// takes (default: a Qwen4-35B-A3B F11 slot), for a store of another format.
+//
 // Exit status: 0 done, 1 refused (the message names why), 2 bad usage.
 
 #include <errno.h>
@@ -24,6 +33,7 @@
 
 #include <atomic>
 #include <map>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -41,11 +51,13 @@ int usage(const std::string &why) {
     fprintf(stderr, "cache_sim: %s\n", why.c_str());
     fprintf(stderr,
             "usage:\n"
+            "  cache_sim forwards --trace FILE --capacities A,B,... [--json FILE]\n"
             "  cache_sim run   --trace FILE --capacity N [--policy lru|tail|belady] [--prefetch MODE]\n"
-            "                  [--warmup N] [--tail T,TC,G,LT,LTC] [--keep-wrong] [--evict-guesses] [--json FILE]\n"
+            "                  [--warmup N] [--prefill skip|warm|count] [--limit N] [--slot-bytes N]\n"
+            "                  [--tail T,TC,G,LT,LTC] [--keep-wrong] [--evict-guesses] [--json FILE]\n"
             "  cache_sim sweep --trace FILE [--capacities A,B,...] [--policies P,...] [--prefetch MODE,...]\n"
-            "                  [--warmup N] [--tail T,TC,G,LT,LTC] [--keep-wrong] [--evict-guesses] [--jobs N]\n"
-            "                  [--json FILE]\n"
+            "                  [--warmup N] [--prefill skip|warm|count] [--limit N] [--slot-bytes N]\n"
+            "                  [--tail T,TC,G,LT,LTC] [--keep-wrong] [--evict-guesses] [--jobs N] [--json FILE]\n"
             "  MODE: none, oracle, previous or lookahead:N\n");
     return 2;
 }
@@ -153,11 +165,17 @@ std::string mode_label(const SimConfig &c) {
     return c.prefetch == PrefetchMode::kLookahead ? "lookahead:" + std::to_string(c.prefetch_n) : prefetch_name(c.prefetch);
 }
 
-void print_header(const RouteTrace &t, uint64_t warmup) {
+void print_header(const RouteTrace &t, const SimConfig &c) {
     const RouteTraceHeader &h = t.header;
-    printf("%s trace %s: layers %u, experts %u, top_k %u; %llu decode records, the first %llu warm the cache\n",
-           h.synthetic() ? "synthetic" : "captured", h.workload.c_str(), h.layers, h.experts, h.top_k,
-           static_cast<unsigned long long>(t.decode_records), static_cast<unsigned long long>(warmup));
+    const unsigned long long prefill = t.prefill_records, decode = t.decode_records, warmup = c.warmup_tokens;
+    printf("%s trace %s: layers %u, experts %u, top_k %u; ", h.synthetic() ? "synthetic" : "captured", h.workload.c_str(), h.layers,
+           h.experts, h.top_k);
+    if (c.prefill == PrefillMode::kCount)
+        printf("%llu prefill and %llu decode records, the first %llu warm the cache\n", prefill, decode, warmup);
+    else if (c.prefill == PrefillMode::kWarm)
+        printf("%llu decode records, the %llu prefill records and the first %llu warm the cache\n", decode, prefill, warmup);
+    else
+        printf("%llu decode records, the first %llu warm the cache\n", decode, warmup);
     printf("%-7s %-13s %8s %7s %8s %10s %10s %10s %9s\n", "policy", "prefetch", "capacity", "hit%", "covered%", "SSD MB/tok",
            "demand MB", "wasted MB", "stalls/tok");
 }
@@ -171,24 +189,39 @@ void print_row(const SimResult &r) {
 }
 
 // The options run and sweep share, parsed before the trace is read: the tail parameters left
-// unset derive from its shape afterwards (finish_common).
-bool parse_common(std::map<std::string, std::string> &o, SimConfig &base, std::string &why) {
+// unset derive from its shape afterwards (read_common). `limit` is --limit, 0 without one.
+bool parse_common(std::map<std::string, std::string> &o, SimConfig &base, uint64_t &limit, std::string &why) {
     base.demote_wrong = !o.count("keep-wrong");
     base.hold_guesses = !o.count("evict-guesses");
     base.warmup_tokens = kDefaultWarmup;
     if (o.count("warmup") && !parse_u64(o["warmup"], base.warmup_tokens)) return why = "--warmup takes a whole number", false;
     if (o.count("tail") && !parse_tail(o["tail"], base.tail)) return why = "--tail takes T,TC,G,LT,LTC", false;
+    if (o.count("prefill") && !parse_prefill(o["prefill"], base.prefill)) return why = "--prefill takes skip, warm or count", false;
+    if (o.count("slot-bytes") && (!parse_u64(o["slot-bytes"], base.slot_bytes) || base.slot_bytes == 0))
+        return why = "--slot-bytes takes a whole number above 0", false;
+    limit = 0;
+    if (o.count("limit") && (!parse_u64(o["limit"], limit) || limit == 0)) return why = "--limit takes a whole number above 0", false;
     return true;
 }
 
-void finish_common(std::map<std::string, std::string> &o, const RouteTrace &t, SimConfig &base) {
+// Reads the trace, cuts it to its first `limit` decode records (0: all of them) and derives what
+// depends on its shape.
+bool read_common(std::map<std::string, std::string> &o, uint64_t limit, RouteTrace &t, SimConfig &base, std::string &error) {
+    if (!read_route_trace(o["trace"], t, error)) return false;
+    if (limit > t.decode_records) {
+        error = "--limit " + std::to_string(limit) + " is above the trace's " + std::to_string(t.decode_records) + " decode records";
+        return false;
+    }
+    if (limit) t = trace_head(t, limit);
     if (!o.count("tail")) base.tail = derive_tail_params(t.header.layers, t.header.experts);
+    return true;
 }
 
 int run_one(int argc, char **argv) {
     std::map<std::string, std::string> o;
     std::string why;
-    if (!parse_options(argc, argv, {"trace", "capacity", "policy", "prefetch", "warmup", "tail", "json"}, {"keep-wrong", "evict-guesses"}, o, why))
+    if (!parse_options(argc, argv, {"trace", "capacity", "policy", "prefetch", "warmup", "prefill", "limit", "slot-bytes", "tail", "json"},
+                       {"keep-wrong", "evict-guesses"}, o, why))
         return usage(why);
     if (o["trace"].empty()) return usage("run needs --trace");
     if (o["capacity"].empty()) return usage("run needs --capacity");
@@ -197,28 +230,61 @@ int run_one(int argc, char **argv) {
     if (o.count("policy") && !parse_policy(o["policy"], c.policy)) return usage("--policy takes lru, tail or belady");
     if (o.count("prefetch") && !parse_mode(o["prefetch"], c.prefetch, c.prefetch_n))
         return usage("--prefetch takes none, oracle, previous or lookahead:N");
-    if (!parse_common(o, c, why)) return usage(why);
+    uint64_t limit = 0;
+    if (!parse_common(o, c, limit, why)) return usage(why);
     RouteTrace t;
     std::string error;
-    if (!read_route_trace(o["trace"], t, error)) return refuse("run", error);
-    finish_common(o, t, c);
+    if (!read_common(o, limit, t, c, error)) return refuse("run", error);
     SimResult r;
     if (!simulate(t, c, r, error)) return refuse("run", error);
     if (o.count("json") && !write_text(o["json"], sim_report_json(t, {r}), error)) return refuse("run", error);
-    print_header(t, c.warmup_tokens);
+    print_header(t, c);
     print_row(r);
+    return 0;
+}
+
+int run_forwards(int argc, char **argv) {
+    std::map<std::string, std::string> o;
+    std::string why;
+    if (!parse_options(argc, argv, {"trace", "capacities", "json"}, {}, o, why)) return usage(why);
+    if (o["trace"].empty() || o["capacities"].empty()) return usage("forwards needs --trace and --capacities");
+    RouteTrace t;
+    if (!read_route_trace(o["trace"], t, why)) return refuse("forwards", why);
+    std::ostringstream report;
+    report << "{\"synthetic\":" << (t.header.synthetic() ? "true" : "false")
+           << ",\"layers\":" << t.header.layers << ",\"decode\":" << t.decode_records
+           << ",\"prefill\":" << t.prefill_records << ",\"runs\":[";
+    bool first = true;
+    for (const auto &s : split(o["capacities"])) {
+        uint32_t cap;
+        if (!parse_u32(s, cap)) return usage("bad capacity");
+        for (uint32_t width = 1; width <= 8; ++width) {
+            ForwardStats r;
+            if (!simulate_forwards(t, width, cap, r, why)) return refuse("forwards", why);
+            report << (first ? "" : ",") << "\n{\"capacity\":" << cap << ",\"width\":" << width
+                   << ",\"windows\":" << r.windows << ",\"pairs\":" << r.pairs << ",\"unique\":" << r.unique
+                   << ",\"peak\":" << r.peak << ",\"misses\":" << r.misses << "}";
+            first = false;
+        }
+    }
+    report << "]}\n";
+    if (o.count("json")) {
+        if (!write_text(o["json"], report.str(), why)) return refuse("forwards", why);
+    } else printf("%s", report.str().c_str());
     return 0;
 }
 
 int run_sweep(int argc, char **argv) {
     std::map<std::string, std::string> o;
     std::string why;
-    if (!parse_options(argc, argv, {"trace", "capacities", "policies", "prefetch", "warmup", "tail", "jobs", "json"},
+    if (!parse_options(argc, argv,
+                       {"trace", "capacities", "policies", "prefetch", "warmup", "prefill", "limit", "slot-bytes", "tail", "jobs", "json"},
                        {"keep-wrong", "evict-guesses"}, o, why))
         return usage(why);
     if (o["trace"].empty()) return usage("sweep needs --trace");
     SimConfig base;
-    if (!parse_common(o, base, why)) return usage(why);
+    uint64_t limit = 0;
+    if (!parse_common(o, base, limit, why)) return usage(why);
 
     std::vector<uint32_t> capacities = {4000, 4500, 5000, 5500, 6000, 6500, 6857, 7000, 7500, 8000};
     if (o.count("capacities")) {
@@ -253,8 +319,7 @@ int run_sweep(int argc, char **argv) {
 
     RouteTrace t;
     std::string error;
-    if (!read_route_trace(o["trace"], t, error)) return refuse("sweep", error);
-    finish_common(o, t, base);
+    if (!read_common(o, limit, t, base, error)) return refuse("sweep", error);
     if (!o.count("prefetch")) {
         modes = {{PrefetchMode::kNone, 0}, {PrefetchMode::kOracle, 0}, {PrefetchMode::kPrevious, 0}};
         if (t.header.has_lookahead(1))
@@ -290,7 +355,7 @@ int run_sweep(int argc, char **argv) {
             return refuse("sweep", std::string(policy_name(configs[i].policy)) + " " + mode_label(configs[i]) + " at capacity " +
                                        std::to_string(configs[i].capacity) + ": " + errors[i]);
     if (o.count("json") && !write_text(o["json"], sim_report_json(t, results), error)) return refuse("sweep", error);
-    print_header(t, base.warmup_tokens);
+    print_header(t, base);
     for (const SimResult &r : results) print_row(r);
     return 0;
 }
@@ -301,6 +366,7 @@ int main(int argc, char **argv) {
     if (argc < 2) return usage("no command");
     const std::string command = argv[1];
     if (command == "run") return run_one(argc, argv);
+    if (command == "forwards") return run_forwards(argc, argv);
     if (command == "sweep") return run_sweep(argc, argv);
     return usage("unknown command " + command);
 }

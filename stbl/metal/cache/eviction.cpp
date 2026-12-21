@@ -37,6 +37,10 @@ public:
 
     void removed(uint32_t slot) override { unlink(slot); }
 
+    void visit(const std::function<void(uint32_t)> &emit) const override {
+        for (uint32_t s = head_; s != kNone; s = next_[s]) emit(s);
+    }
+
     bool pick(const std::function<bool(uint32_t)> &evictable, uint32_t &slot) const override {
         for (uint32_t s = back_; s != kNone; s = prev_[s]) {
             if (!evictable(s)) continue;

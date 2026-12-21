@@ -153,6 +153,24 @@ bool Qwen4Decoder::open(const Dispatcher &dispatcher,
 
     r->routes_.resize(r->layers_);
     r->qsa_entries_.assign(r->layers_, 0);
+    // Include the store's content checks as well as its source identity. Paths
+    // and context length may differ when the same checkpoint is reopened.
+    const auto &catalog = store.catalog();
+    uint32_t crc = catalog.config_crc32c;
+    const auto mix = [&](const std::string &v) { crc = stblcrc::crc32c(crc, v.c_str(), v.size() + 1); };
+    mix(catalog.model_type);
+    mix(catalog.revision.expected);
+    for (const auto &shard : catalog.source_shards) {
+        mix(shard.name);
+        mix(shard.current_sha256);
+        crc = stblcrc::crc32c(crc, &shard.header_crc32c, sizeof shard.header_crc32c);
+    }
+    r->model_id_ = uint64_t{crc} << 32;
+    for (const auto &entry : catalog.resident_store.entries)
+        crc = stblcrc::crc32c(crc, &entry.crc_block, sizeof entry.crc_block);
+    for (const auto &entry : catalog.expert_store.index_entries)
+        crc = stblcrc::crc32c(crc, &entry.crc_orig, sizeof entry.crc_orig);
+    r->model_id_ |= crc;
     r->restart();
     out = std::move(r);
     return true;
@@ -291,6 +309,7 @@ bool Qwen4Decoder::lay_out(std::string &error) {
 }
 
 void Qwen4Decoder::restart() {
+    if (failed_) return;  // an unreported completion may still own the buffers
     const ModelShape &s = weights_.shape;
     uint8_t *state = static_cast<uint8_t *>(state_.contents());
     // The QSA caches are written before they are read. The recurrent states, the convolution
@@ -301,6 +320,42 @@ void Qwen4Decoder::restart() {
     memset(state + layout_.ple_ring, 0, static_cast<size_t>(ple_ring_bytes(s)));
     position_ = 0;
     history_.clear();
+}
+
+engine::SessionState Qwen4Decoder::session(size_t positions) const {
+    if (failed_ || !lease_.empty()) throw std::runtime_error("decoder is not idle or failed during a step");
+    const auto &s = shape();
+    const auto &q = layout_.qsa_state;
+    auto *base = static_cast<uint8_t *>(state_.contents());
+    engine::SessionState file(1, model_id_);
+    for (uint32_t i = 0; i < layers_; ++i) {
+        auto *layer = base + layout_.state[i];
+        if (!s.qsa[i]) {
+            file.add(layer, layout_.gdn_state.total_bytes);
+            continue;
+        }
+        const size_t kv = positions * s.kv_heads * s.head_dim * 2;
+        file.add(layer + q.keys, kv);
+        file.add(layer + q.values, kv);
+        // Only the partial group's index projections survive. Older rows
+        // are pooled, and unused slots may still contain a previous session.
+        file.add(layer + q.ring, (positions % s.index_ratio) * (s.index_heads + 1) * s.index_dim * 2);
+        file.add(layer + q.pooled, (positions / s.index_ratio) * s.index_dim * 2);
+    }
+    file.add(base + layout_.ple_ring, ple_ring_bytes(s));
+    return file;
+}
+
+size_t Qwen4Decoder::state_size() const { return session(position_).bytes(position_); }
+
+size_t Qwen4Decoder::save_state(void *dst, size_t capacity) const {
+    return session(position_).save(history_, dst, capacity);
+}
+
+void Qwen4Decoder::load_state(const void *src, size_t length) {
+    const size_t pos = engine::SessionState(1, model_id_).position(src, length, config_.context);
+    session(pos).load(src, length, pos, shape().vocab, history_);
+    position_ = pos;
 }
 
 bool Qwen4Decoder::encode_routed(uint32_t layer, CommandBatch &batch, ComputeError &err) {
@@ -480,7 +535,7 @@ bool Qwen4Decoder::release_routes(std::string &error) {
     return true;
 }
 
-bool Qwen4Decoder::submit(uint32_t layer, bool reads_slots, const Encode &encode, DecodeTokenReport &report, std::string &error) {
+bool Qwen4Decoder::submit(uint32_t layer, uint8_t part, bool reads_slots, const Encode &encode, DecodeTokenReport &report, std::string &error) {
     CommandBatch batch;
     ComputeError cerr;
     double encode_us = 0.0;
@@ -503,7 +558,7 @@ bool Qwen4Decoder::submit(uint32_t layer, bool reads_slots, const Encode &encode
     report.gpu_us += timing.gpu_seconds * 1e6;
     report.batch_us += timing.wall_seconds * 1e6;
     report.encode_us += encode_us;
-    report.batch_times.push_back({layer, static_cast<float>(timing.gpu_seconds * 1e6), static_cast<float>(timing.wall_seconds * 1e6),
+    report.batch_times.push_back({layer, part, static_cast<float>(timing.gpu_seconds * 1e6), static_cast<float>(timing.wall_seconds * 1e6),
                                   static_cast<float>(encode_us), static_cast<float>(us_since(token_start_))});
     return true;
 }
@@ -553,6 +608,20 @@ bool Qwen4Decoder::step_impl(int64_t token, int32_t &next, DecodeTokenReport &re
         return refuse(error, "token at position " + std::to_string(position_) + ": " + why);
     }
     const uint64_t embed_ticket = rows_->submit(reads, 1), ngram_ticket = rows_->submit(reads + 1, kNgramRows);
+    // Wait for ngram_ticket if step() returns early before reaching ple_layer, so worker threads
+    // cannot keep writing into work_ or reading row_fault_source after failure.
+    bool ngram_awaited = false;
+    struct DrainNgram {
+        engine::RowReader *rows;
+        uint64_t ticket;
+        bool &awaited;
+        ~DrainNgram() {
+            if (!awaited) {
+                std::string ignored;
+                rows->wait(ticket, -1, ignored);
+            }
+        }
+    } drain_ngram{rows_.get(), ngram_ticket, ngram_awaited};
     const auto await_rows = [&](uint64_t ticket, uint32_t layer) {
         const auto start = Clock::now();
         const engine::RowWait waited = rows_->wait(ticket, config_.row_wait_ms, why);
@@ -565,7 +634,10 @@ bool Qwen4Decoder::step_impl(int64_t token, int32_t &next, DecodeTokenReport &re
 
     ComputeError cerr;
     for (uint32_t layer = 0; layer < layers_; ++layer) {
-        if (layer == s.ple_layer && !await_rows(ngram_ticket, layer)) return false;
+        if (layer == s.ple_layer) {
+            ngram_awaited = true;
+            if (!await_rows(ngram_ticket, layer)) return false;
+        }
         const LayerArea &a = layout_.layers[layer];
         const bool parallel = s.qsa[layer] && layout_.qsa_workspace && parallel_qsa_position(position_);
         const bool split = s.qsa[layer] && qsa_selects(s, position_) && !parallel;
@@ -577,7 +649,7 @@ bool Qwen4Decoder::step_impl(int64_t token, int32_t &next, DecodeTokenReport &re
             return (layer == 0 || encode_routed(layer - 1, batch, err)) && encode_entry(layer, batch, err) &&
                    encode_attention(layer, true, !split, batch, err, parallel) && (split || encode_exit(layer, project_next, batch, err));
         };
-        if (!submit(layer, layer > 0, first, report, error)) return false;
+        if (!submit(layer, split ? 1 : 0, layer > 0, first, report, error)) return false;
         auto start = Clock::now();
         if (!release_routes(why)) return fail(layer, "release", why, error);
         report.lookup_us += us_since(start);
@@ -585,6 +657,8 @@ bool Qwen4Decoder::step_impl(int64_t token, int32_t &next, DecodeTokenReport &re
             // The preceding batch has completed. Save the compact count for
             // diagnostics before the next QSA layer reuses this workspace.
             memcpy(&qsa_entries_[layer], work + layout_.qsa_workspace, sizeof(uint32_t));
+            if (!qsa_entries_[layer] && qsa_selects(s, position_))
+                return fail(layer, "select", "indexer score is not finite", error);
             if (!qsa_entries_[layer] || qsa_entries_[layer] > position_ / kQsaKeyBlock + 1)
                 return fail(layer, "select", "invalid device block count", error);
         }
@@ -595,7 +669,7 @@ bool Qwen4Decoder::step_impl(int64_t token, int32_t &next, DecodeTokenReport &re
             const Encode second = [&](CommandBatch &batch, ComputeError &err) {
                 return encode_attention(layer, false, true, batch, err) && encode_exit(layer, project_next, batch, err);
             };
-            if (!submit(layer, false, second, report, error)) return false;
+            if (!submit(layer, 2, false, second, report, error)) return false;
         }
 
         start = Clock::now();
@@ -670,7 +744,7 @@ bool Qwen4Decoder::step_impl(int64_t token, int32_t &next, DecodeTokenReport &re
     const Encode head = [&](CommandBatch &batch, ComputeError &err) {
         return encode_routed(layers_ - 1, batch, err) && encode_head(batch, err, !defer);
     };
-    if (!submit(layers_, true, head, report, error)) return false;
+    if (!submit(layers_, 0, true, head, report, error)) return false;
     auto start = Clock::now();
     if (!release_routes(why)) return fail(layers_, "release", why, error);
     report.lookup_us += us_since(start);
@@ -688,7 +762,7 @@ bool Qwen4Decoder::step_impl(int64_t token, int32_t &next, DecodeTokenReport &re
         const Encode projection = [&](CommandBatch &batch, ComputeError &err) {
             return encode_projection(disp_, batch, s.vocab, s.hidden, head_, x, {&logits_, 0}, err);
         };
-        if (!submit(layers_, false, projection, report, error)) return false;
+        if (!submit(layers_, 0, false, projection, report, error)) return false;
     }
 
     // The first largest logit, as the engine's greedy step takes it.

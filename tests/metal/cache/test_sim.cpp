@@ -295,6 +295,61 @@ void test_held_guesses_by_hand() {
     CHECK(r.hits == 2 && r.prefetch_hits == 3 && r.demand_misses == 3 && r.layers[1].demand_misses == 1);
 }
 
+// One layer, one expert per token, two slots: a b | a c b a, the first two records the prompt's.
+//   skip:  a, c, b (evicts a), a (evicts c) all miss.
+//   warm:  the prompt's a and b are read first and not counted; then a hits, c evicts b, b evicts
+//          a, a evicts c.
+//   count: the same replay with the prompt's two misses counted too.
+// Belady's future starts at the first record replayed: warmed, c evicts a (next used at record 5)
+// over b (at 4), so b hits as well.
+void test_prefill_modes_by_hand() {
+    const RouteTrace t = make_trace(1, 4, 1, {{{0}}, {{1}}, {{0}}, {{2}}, {{1}}, {{0}}}, 2);
+    SimResult r;
+    std::vector<uint32_t> log;
+    SimConfig c = config(Policy::kLru, 2);
+    CHECK(run(t, c, r, &log));
+    CHECK(r.tokens == 4 && r.accesses == 4 && r.hits == 0 && r.demand_misses == 4 && r.evictions == 2);
+    CHECK((log == std::vector<uint32_t>{0, 2}));
+
+    c.prefill = PrefillMode::kWarm;
+    CHECK(run(t, c, r, &log));
+    CHECK(r.tokens == 4 && r.accesses == 4 && r.hits == 1 && r.demand_misses == 3 && r.stalled_layers == 3 && r.evictions == 3);
+    CHECK((log == std::vector<uint32_t>{1, 0, 2}));
+    c.warmup_tokens = 1;  // the warm-up follows the prompt: the counts start at c
+    CHECK(run(t, c, r));
+    CHECK(r.tokens == 3 && r.hits == 0 && r.demand_misses == 3 && r.evictions == 3);
+
+    c.prefill = PrefillMode::kCount;
+    c.warmup_tokens = 0;
+    CHECK(run(t, c, r, &log));
+    CHECK(r.tokens == 6 && r.accesses == 6 && r.hits == 1 && r.demand_misses == 5 && r.stalled_layers == 5 && r.evictions == 3);
+    CHECK((log == std::vector<uint32_t>{1, 0, 2}));
+    c.warmup_tokens = 2;  // counted from the first record: the prompt's two are the warm-up
+    CHECK(run(t, c, r));
+    CHECK(r.tokens == 4 && r.hits == 1 && r.demand_misses == 3 && r.evictions == 3);
+    c.warmup_tokens = 5;
+    CHECK(run(t, c, r));
+    CHECK(r.tokens == 1 && r.hits == 0 && r.demand_misses == 1 && r.evictions == 1);
+
+    c = config(Policy::kBelady, 2);
+    c.prefill = PrefillMode::kWarm;
+    CHECK(run(t, c, r, &log));
+    CHECK(r.tokens == 4 && r.hits == 2 && r.demand_misses == 2 && r.evictions == 2);
+    CHECK((log == std::vector<uint32_t>{0, 2}));
+
+    // The tail policy's long parameters take over long_after positions after the first position
+    // replayed: position 2 with the prompt's two records replayed, position 4 without them.
+    const RouteTrace u = make_trace(1, 8, 2, {{{0, 1}}, {{0, 1}}, {{2, 3}}, {{1, 4}}, {{3, 2}}}, 2);
+    c = config(Policy::kTail, 4);
+    c.tail = TailParams{8, 128, 2, 8, 256};
+    CHECK(run(u, c, r));
+    CHECK(r.long_from_position == 4);
+    c.prefill = PrefillMode::kWarm;
+    CHECK(run(u, c, r, &log));
+    CHECK(r.long_from_position == 2 && r.tokens == 3);
+    CHECK((log == std::vector<uint32_t>{2, 4}));  // test_tail_scan_by_hand's evictions
+}
+
 void test_refusals() {
     RouteTrace t = make_trace(2, 4, 2, {{{0, 1}, {2, 3}}, {{1, 2}, {0, 3}}});
     SimResult r;
@@ -330,6 +385,21 @@ void test_refusals() {
     t = make_trace(2, 4, 2, {{{0, 1}, {2, 3}}}, 1);
     ok = simulate(t, config(Policy::kLru, 8), r, error);
     CHECK_REFUSED(ok, error, "warm-up of 0", "0 decode records");
+    // Replayed, the prompt's record still is not one to count, unless the mode counts it.
+    c = config(Policy::kLru, 8);
+    c.prefill = PrefillMode::kWarm;
+    ok = simulate(t, c, r, error);
+    CHECK_REFUSED(ok, error, "warm-up of 0", "0 decode records");
+    c.prefill = PrefillMode::kCount;
+    ok = simulate(t, c, r, error);
+    CHECK(ok && r.tokens == 1 && r.demand_misses == 4);
+    c.warmup_tokens = 1;
+    ok = simulate(t, c, r, error);
+    CHECK_REFUSED(ok, error, "warm-up of 1", "1 records to count");
+    c.warmup_tokens = 0;
+    c.prefill = static_cast<PrefillMode>(3);
+    ok = simulate(t, c, r, error);
+    CHECK_REFUSED(ok, error, "unknown prefill mode");
 }
 
 // ---- the reference: the same rules over a std::list, the engine's loop, a brute-force future ----
@@ -353,7 +423,8 @@ struct Reference {
     std::vector<uint32_t> evicted;
 
     Reference(const RouteTrace &trace, const SimConfig &config)
-        : t(trace), c(config), L(trace.header.layers), E(trace.header.experts), K(trace.header.top_k), first(trace.prefill_records) {}
+        : t(trace), c(config), L(trace.header.layers), E(trace.header.experts), K(trace.header.top_k),
+          first(config.prefill == PrefillMode::kSkip ? trace.prefill_records : 0) {}
 
     bool routed(uint64_t r, uint32_t l, uint32_t e) const {
         const uint16_t *route = t.route(r, l);
@@ -465,7 +536,10 @@ struct Reference {
         }
         std::vector<uint32_t> pending;
         for (rec = first; rec < t.records(); ++rec) {
-            counting = rec - first >= c.warmup_tokens;
+            // The warm-up is taken from the decode records, or with kCount from every record.
+            counting = c.prefill == PrefillMode::kCount
+                           ? rec >= c.warmup_tokens
+                           : t.kind(rec) == RecordKind::kDecode && rec - t.prefill_records >= c.warmup_tokens;
             res.tokens += counting;
             const double pos = static_cast<double>(t.position(rec));
             for (layer = 0; layer < L; ++layer) {
@@ -623,7 +697,7 @@ void test_against_reference() {
         uint32_t layers, experts, top_k;
         uint64_t prefill, decode, seed;
     };
-    const Shape shapes[] = {{4, 12, 3, 2, 60, 1}, {3, 9, 2, 0, 70, 2}, {5, 8, 1, 1, 50, 3}};
+    const Shape shapes[] = {{4, 12, 3, 2, 60, 1}, {3, 9, 2, 0, 70, 2}, {5, 8, 1, 1, 50, 3}, {4, 10, 2, 13, 50, 4}};
     const TailParams tails[] = {{3, 4, 25, 6, 9}, {0, 128, 1024, 2560, 256}, {50, 128, 0, 0, 1}, {2, 0.04, 30, 1, 0.08}};
     int runs = 0, matched = 0;
     for (const Shape &s : shapes) {
@@ -635,8 +709,9 @@ void test_against_reference() {
                 for (uint32_t cap : {s.top_k + 4, keys / 3, keys / 2, keys - 2, keys + 5})
                     for (int variant = 0; variant < (p == Policy::kTail ? 8 : p == Policy::kLru ? 4 : 2); ++variant) {
                         // demotion and held guesses on and off together (belady ignores demotion), warm-up 0
-                        // and 11, and for tail each parameter set
+                        // and 11, for tail each parameter set, and the three prefill modes in turn
                         SimConfig c = config(p, cap, m, n);
+                        c.prefill = static_cast<PrefillMode>(runs % 3);
                         c.demote_wrong = c.hold_guesses = variant % 2 == 0;
                         c.warmup_tokens = (p == Policy::kBelady ? variant : (variant / 2) % 2) ? 11 : 0;
                         c.tail = tails[p == Policy::kTail ? variant / 2 : 0];
@@ -735,6 +810,14 @@ void test_deterministic_and_report() {
     CHECK(j.find("\"schema\": \"stbl-cache-sim\"") != std::string::npos);
     CHECK(j.find("\"policy\": \"tail\"") != std::string::npos && j.find("\"long_from_position\": 34") != std::string::npos);
     CHECK(j.find("\"prefetch\": \"lookahead\"") != std::string::npos && j.find("\"prefetch_n\": 4") != std::string::npos);
+    // a run that skips the prompt reports no prefill mode, as before; the other two name theirs
+    CHECK(j.find("\"prefill\"") == std::string::npos);
+    c.prefill = PrefillMode::kWarm;
+    CHECK(run(t, c, b));
+    CHECK(b.tokens == a.tokens && sim_report_json(t, {b}).find("\"prefill\": \"warm\",\n      \"warmup_tokens\": 0") != std::string::npos);
+    c.prefill = PrefillMode::kCount;
+    CHECK(run(t, c, b));
+    CHECK(b.tokens == a.tokens + t.prefill_records && sim_report_json(t, {b}).find("\"prefill\": \"count\"") != std::string::npos);
 
     // belady never demotes, whatever demote_wrong says, and the oracle reads top_k guesses
     SimResult o;
@@ -768,6 +851,20 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: test_sim [--tmp DIR]\n");
         return 2;
     }
+    {
+        // The prompt warms 0 and 1. The first decode union must pin both hits
+        // before it installs 2. The last, partial window needs only 3.
+        const auto t = make_trace(1, 4, 2, {{{0, 1}}, {{2, 1}}, {{0, 2}}, {{3, 0}}}, 1);
+        ForwardStats r;
+        std::string why;
+        CHECK(simulate_forwards(t, 2, 3, r, why));
+        CHECK(r.windows == 2 && r.pairs == 6 && r.unique == 5 && r.misses == 2 && r.peak == 3);
+        CHECK(!simulate_forwards(t, 2, 2, r, why));
+        CHECK(!simulate_forwards(t, 9, 4, r, why));
+        CHECK(!simulate_forwards(t, 0, 4, r, why));
+        CHECK(simulate_forwards(t, 1, 3, r, why));
+        CHECK(r.windows == 3 && r.unique == 6 && r.misses == 2);
+    }
     test_lru_and_belady_by_hand();
     test_tail_scan_by_hand();
     test_derived_tail();
@@ -777,6 +874,7 @@ int main(int argc, char **argv) {
     test_lookahead_by_hand();
     test_previous_by_hand();
     test_held_guesses_by_hand();
+    test_prefill_modes_by_hand();
     test_refusals();
     test_against_reference();
     test_belady_bound();

@@ -726,6 +726,53 @@ uint32_t ExpertCache::free_slots() const {
     return m.table.free_slots();
 }
 
+uint32_t ExpertCache::manifest(uint64_t *keys, uint32_t capacity) const {
+    Impl &m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mu);
+    uint32_t n = 0;
+    m.policy->visit([&](uint32_t slot) {
+        const auto &info = m.table.at(slot);
+        if (info.state != SlotState::kReady) return;
+        if (keys && n < capacity) keys[n] = ((info.key / m.cfg.experts) << 32) | (info.key % m.cfg.experts);
+        ++n;
+    });
+    return n;
+}
+
+int ExpertCache::warm(const uint64_t *keys, int count, std::string &error) {
+    if (count < 0 || (count && !keys)) {
+        error = "bad cache manifest";
+        return -1;
+    }
+    Impl &m = *impl_;
+    std::unique_lock<std::mutex> lock(m.mu);
+    std::vector<std::shared_ptr<Load>> loads;
+    for (int i = 0; i < count && m.table.free_slots(); ++i) {
+        const ExpertKey key{0, uint32_t(keys[i] >> 32), uint32_t(keys[i])};
+        if (key.layer >= m.cfg.layers || key.expert >= m.cfg.experts || m.table.find(m.index(key)) != kNoSlot) continue;
+        SlotSource src;
+        uint32_t slot;
+        uint64_t generation;
+        if (!m.locate(key, src, error) || !m.table.place_free(m.index(key), slot, generation, error)) {
+            m.work_cv.notify_all();
+            return -1;
+        }
+        m.policy->demoted(slot);
+        loads.push_back(m.start_load(key, slot, generation, src, false));
+    }
+    m.work_cv.notify_all();
+    // Readers publish through the normal CRC and binding checks. Wait on the
+    // load itself, since another client can evict the slot as soon as it lands.
+    for (const auto &load : loads) {
+        m.done_cv.wait(lock, [&] { return load->done; });
+        if (!load->ok) {
+            error = load->error;
+            return -1;
+        }
+    }
+    return static_cast<int>(loads.size());
+}
+
 SlotInfo ExpertCache::slot(uint32_t slot) const {
     Impl &m = *impl_;
     std::lock_guard<std::mutex> lock(m.mu);

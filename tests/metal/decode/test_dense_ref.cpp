@@ -651,6 +651,10 @@ static void test_select() {
     const float zeros[5] = {};
     idx_select(s, zeros, 19, tokens);
     CHECK((tokens == std::vector<int32_t>{0, 1, 2, 3, 4, 5, 6, 7}));
+    // Regression: NaN scores sort after finite values instead of violating strict weak ordering.
+    const float with_nan[3] = {std::numeric_limits<float>::quiet_NaN(), 1.0f, 2.0f};
+    idx_select(s, with_nan, 11, tokens);
+    CHECK((tokens == std::vector<int32_t>{4, 5, 6, 7, 8, 9, 10, 11}));
     // Against a count of the groups that beat each one, on many random score sets.
     s.index_budget = 64;
     for (uint64_t seed = 0; seed < 40; ++seed) {

@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -18,6 +19,7 @@
 #include <iostream>
 #include <map>
 #include <stdexcept>
+#include <thread>
 
 #include "metal/cache/fault_source.h"
 #include "metal/cache/posix_files.h"
@@ -144,6 +146,40 @@ void reader_cases(bool uncached) {
         check(single.wait(single.submit(both.data(), both.size()), -1, error) == RowWait::kFailed && has(error, "offset 5005"),
               "the first of two failed rows: " + error);
         check(single.stats().failed == 2, "two failed rows");
+    }
+
+    // Regression: two threads waiting on the same ticket concurrently must not hit a UAF; one
+    // claims completion and the other reports the ticket as unknown.
+    {
+        faults.arm({cache::ReadFaultKind::kStall, 0, 0, 4096, 80, 1});
+        const std::vector<RowRead> shared = {{0, 32, 48, nullptr}};
+        const uint64_t ticket = fetch(shared, got);
+        std::atomic<int> ready_count{0}, unknown_count{0}, started{0};
+        std::string errs[2];
+        RowWait results[2];
+        auto waiter = [&](int idx) {
+            ++started;
+            results[idx] = reader.wait(ticket, -1, errs[idx]);
+            if (results[idx] == RowWait::kReady) ++ready_count;
+            else if (results[idx] == RowWait::kFailed && has(errs[idx], "unknown row ticket")) ++unknown_count;
+        };
+        std::thread t0(waiter, 0), t1(waiter, 1);
+        t0.join(), t1.join();
+        check(started == 2 && ready_count == 1 && unknown_count == 1 && same(shared, got),
+              "concurrent wait on one ticket: " + errs[0] + " | " + errs[1]);
+    }
+
+    // Edge cases: zero-byte row with null dst succeeds, while null dst or wrapping offset fails.
+    {
+        const RowRead empty{0, 0, 0, nullptr};
+        check(reader.wait(reader.submit(&empty, 1), -1, error) == RowWait::kReady, "zero-byte row: " + error);
+        uint8_t sink[32] = {};
+        const RowRead wrap{0, UINT64_MAX - 16, 32, sink};
+        check(reader.wait(reader.submit(&wrap, 1), -1, error) == RowWait::kFailed && has(error, "overflow"),
+              "wrapping offset: " + error);
+        const RowRead null_dst{0, 0, 16, nullptr};
+        check(reader.wait(reader.submit(&null_dst, 1), -1, error) == RowWait::kFailed && has(error, "null destination"),
+              "null destination: " + error);
     }
 
     files.close();

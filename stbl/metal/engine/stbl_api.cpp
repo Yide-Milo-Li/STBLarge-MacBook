@@ -5,8 +5,13 @@
 //   stbl_open, stbl_close         the store, the staged weights, the expert cache and the decoder
 //   stbl_step, stbl_step_n, stbl_prefill   one position after another; a prompt is not batched
 //   stbl_vocab, stbl_error, stbl_stats, stbl_timing, stbl_prefetch, stbl_lookahead
+//   stbl_reset, stbl_pos, stbl_state_*, stbl_cache_*, stbl_head_screen_mode
 //   stbl_rollback, stbl_rollback_path      accepted only when they keep every position
 //   stbl_draft*                   no draft head: the draft calls fail and say so
+//
+// stbl_open's expert_slots is the capacity of the expert cache (0: kDefaultSlots). At or above
+// the model's expert count every expert is loaded before stbl_open returns, and no step reads
+// one from the store afterwards; one line on stderr says how long that took.
 //
 // The checkpoint's stores are read from DIR.f11 and DIR.f11res beside the checkpoint directory.
 // The kernel sources are read at open from the directory this library is in (stbl/), or from
@@ -30,6 +35,7 @@
 #include <vector>
 
 #include "metal/compute/dispatcher.h"
+#include "stbl.h"
 #include "metal/weights/store.h"
 #include "models/qwen4_moe/metal/decode_weights.h"
 #include "models/qwen4_moe/metal/decoder.h"
@@ -65,6 +71,11 @@ struct stbl_model {
     uint64_t hits = 0, misses = 0;
     double seconds[kTimings] = {};
     FILE *dump = nullptr, *dump_routes = nullptr;
+
+    ~stbl_model() {
+        if (dump) fclose(dump);
+        if (dump_routes) fclose(dump_routes);
+    }
 };
 
 namespace {
@@ -85,6 +96,10 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots) {
     if (fill && *fill && strcmp(fill, "0") && strcmp(fill, "1"))
         throw std::runtime_error("STBL_METAL_PREFETCH_FILL must be 0 or 1");
     const bool prefetch_on_fill = fill && !strcmp(fill, "1");
+    for (const char *option : {"STBL_QW_LEAF", "STBL_PF_FAST"}) {
+        const char *value = getenv(option);
+        if (value && *value && strcmp(value, "0")) throw std::runtime_error(std::string(option) + " is unavailable on Metal");
+    }
     const char *root_env = getenv("STBL_METAL_ROOT");
     const std::string root = root_env && root_env[0] ? root_env : library_dir();
     const std::string ckpt = path;
@@ -141,6 +156,12 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots) {
     stream_config.sample_store = false;  // the staging has just verified the sample
     std::string why;
     if (!ExpertStream::open(*m->disp, *m->store, stream_config, m->stream, why)) throw std::runtime_error("the expert cache: " + why);
+    if (stream_config.capacity == all) {
+        LoadAllReport loaded;
+        if (!m->stream->load_all(-1, loaded, why)) throw std::runtime_error("loading every expert: " + why);
+        fprintf(stderr, "stbl: every expert is resident: %llu slots, %.2f GiB read in %.2f s\n",
+                static_cast<unsigned long long>(loaded.slots), static_cast<double>(loaded.read_bytes) / 1073741824.0, loaded.seconds);
+    }
 
     Qwen4DecoderConfig config;
     config.context = static_cast<uint64_t>(ctx);
@@ -176,20 +197,21 @@ void write_dumps(stbl_model *m) {
             // A layer's write-back lands in the next layer's streams, the last one's before the mixer.
             const uint16_t *h = reinterpret_cast<const uint16_t *>(work + (il + 1 == layers ? lay.final_h : lay.layers[il + 1].h));
             for (size_t i = 0; i < all; ++i) stream[i] = bf16_value(h[i]);
-            fwrite(stream.data(), 4, all, m->dump);
+            if (fwrite(stream.data(), 4, all, m->dump) != all) throw std::runtime_error("short write to STBL_DUMP");
         }
         if (m->dump_routes) {
             int32_t ids[kMaxRoutedExperts];
             for (uint32_t rank = 0; rank < s.top_k; ++rank) ids[rank] = static_cast<int32_t>(d.routes(static_cast<uint32_t>(il)).expert_ids[rank]);
-            fwrite(ids, 4, s.top_k, m->dump_routes);
+            if (fwrite(ids, 4, s.top_k, m->dump_routes) != s.top_k) throw std::runtime_error("short write to STBL_DUMP_ROUTES");
         }
     }
 }
 
-// n positions, one step each. `logits` takes `rows` rows of vocab values: the last `rows` positions'.
+// The output arrays cover the last `rows` positions. A prompt needs only its last prediction.
 void forward(stbl_model *m, const int *tokens, int n, int most, float *logits, int rows, int *next) {
     if (!m->decoder) throw std::runtime_error("the model is not open");
     if (n < 1 || n > most) throw std::runtime_error("bad position count");
+    if (!tokens) throw std::runtime_error("no tokens");
     if (m->decoder->position() + static_cast<uint64_t>(n) > static_cast<uint64_t>(m->ctx)) throw std::runtime_error("context full");
     for (int j = 0; j < n; ++j) {
         if (tokens[j] < 0 || tokens[j] >= m->vocab) throw std::runtime_error("token out of range");
@@ -213,7 +235,7 @@ void forward(stbl_model *m, const int *tokens, int n, int most, float *logits, i
         m->seconds[kExpertRead] += report.read_wait_us * 1e-6;
         m->seconds[kCompute] += (report.batch_us + report.encode_us) * 1e-6;
         m->seconds[kHead] += report.head_us * 1e-6;
-        if (next) next[j] = chosen;
+        if (next && j >= n - rows) next[j - (n - rows)] = chosen;
         if (logits && j >= n - rows) {
             float *row = logits + static_cast<size_t>(j - (n - rows)) * m->vocab;
             const uint16_t *words = m->decoder->logits();
@@ -227,6 +249,7 @@ void forward(stbl_model *m, const int *tokens, int n, int most, float *logits, i
 // Runs `call` and turns what it throws into the model's error and -1.
 template <class F>
 int guarded(stbl_model *m, F call) {
+    if (!m) return -1;
     try {
         return call();
     } catch (const std::exception &e) {
@@ -236,6 +259,7 @@ int guarded(stbl_model *m, F call) {
 }
 
 int no_draft(stbl_model *m) {
+    if (!m) return -1;
     m->err = "the Metal engine has no draft head: decode without --spec";
     return -1;
 }
@@ -257,12 +281,7 @@ stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, in
     }
 }
 
-void stbl_close(stbl_model *m) {
-    if (!m) return;
-    if (m->dump) fclose(m->dump);
-    if (m->dump_routes) fclose(m->dump_routes);
-    delete m;
-}
+void stbl_close(stbl_model *m) { delete m; }
 
 int stbl_step(stbl_model *m, int token, float *logits) {
     return guarded(m, [&] {
@@ -283,9 +302,9 @@ int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *nex
 // logits: the last position's. Returns the greedy token after it.
 int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
     return guarded(m, [&] {
-        std::vector<int> next(static_cast<size_t>(std::max(n, 1)), -1);
-        forward(m, tokens, n, 1 << 30, logits, 1, next.data());
-        return next[static_cast<size_t>(n - 1)];
+        int next = -1;
+        forward(m, tokens, n, 1 << 30, logits, 1, &next);
+        return next;
     });
 }
 
@@ -310,23 +329,84 @@ int stbl_draft_auto(stbl_model *m, int, int *, float *, double, double, double) 
 int stbl_draft_lazy(const stbl_model *) { return 0; }
 int stbl_draft_leaf(const stbl_model *, int *, int *) { return 0; }
 void stbl_draft_alt(const stbl_model *, int *) {}
-void stbl_draft_stats(const stbl_model *, uint64_t *hits, uint64_t *misses) { *hits = *misses = 0; }
+void stbl_draft_stats(const stbl_model *, uint64_t *hits, uint64_t *misses) {
+    if (hits) *hits = 0;
+    if (misses) *misses = 0;
+}
+// No leaf state: scripts/bench_suite.py binds this beside stbl_draft_leaf and reads 0 as "none".
+int stbl_leaf_stats(const stbl_model *, double *, int) { return 0; }
 
-int stbl_vocab(const stbl_model *m) { return m->vocab; }
-const char *stbl_error(const stbl_model *m) { return m->err.c_str(); }
+int stbl_vocab(const stbl_model *m) { return m ? m->vocab : 0; }
+int stbl_pos(const stbl_model *m) { return m ? static_cast<int>(m->decoder->position()) : 0; }
+int stbl_head_screen_mode(const stbl_model *) { return 0; }
+
+void stbl_reset(stbl_model *m) {
+    if (!m) return;
+    m->decoder->restart();
+    m->last_positions = 0;
+}
+
+size_t stbl_state_size(stbl_model *m) {
+    if (!m) return 0;
+    try {
+        return m->decoder->state_size();
+    } catch (const std::exception &e) {
+        m->err = e.what();
+        return 0;
+    }
+}
+
+int64_t stbl_state_save(stbl_model *m, void *dst, size_t cap) {
+    if (!m) return -1;
+    try {
+        return static_cast<int64_t>(m->decoder->save_state(dst, cap));
+    } catch (const std::exception &e) {
+        m->err = e.what();
+        return -1;
+    }
+}
+
+int stbl_state_load(stbl_model *m, const void *src, size_t len) {
+    return guarded(m, [&] {
+        m->decoder->load_state(src, len);
+        m->last_positions = 0;
+        return 0;
+    });
+}
+
+int stbl_cache_keys(const stbl_model *m, uint64_t *keys, int cap) {
+    if (!m) return 0;
+    return static_cast<int>(m->stream->cache().manifest(keys, static_cast<uint32_t>(std::max(0, cap))));
+}
+
+int stbl_cache_warm(stbl_model *m, const uint64_t *keys, int n) {
+    return guarded(m, [&] { return m->stream->cache().warm(keys, n, m->err); });
+}
+
+int stbl_cache_free_slots(const stbl_model *m) { return m ? static_cast<int>(m->stream->cache().free_slots()) : 0; }
+
+const char *stbl_error(const stbl_model *m) { return m ? m->err.c_str() : "null model"; }
 
 void stbl_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses) {
-    *hits = m->hits;
-    *misses = m->misses;
+    if (hits) *hits = m ? m->hits : 0;
+    if (misses) *misses = m ? m->misses : 0;
 }
 
 int stbl_timing(const stbl_model *m, double *sec, int n) {
-    for (int i = 0; i < n && i < kTimings; ++i) sec[i] = m->seconds[i];
+    if (!m) return 0;
+    if (sec) {
+        for (int i = 0; i < n && i < kTimings; ++i) sec[i] = m->seconds[i];
+    }
     return kTimings;
 }
 
 // Cumulative counts for the same model, including partial fill rounds.
 void stbl_prefetch(const stbl_model *m, uint64_t *out) {
+    if (!out) return;
+    if (!m || !m->stream) {
+        for (int i = 0; i < 4; ++i) out[i] = 0;
+        return;
+    }
     const auto stats = m->stream->cache().stats();
     out[0] = stats.prefetch_reads;
     out[1] = stats.prefetch_hits - stats.late_prefetch_hits;
@@ -335,6 +415,11 @@ void stbl_prefetch(const stbl_model *m, uint64_t *out) {
 }
 
 void stbl_lookahead(const stbl_model *m, uint64_t *out) {
+    if (!out) return;
+    if (!m || !m->stream) {
+        for (int i = 0; i < 4; ++i) out[i] = 0;
+        return;
+    }
     const auto stats = m->stream->cache().stats();
     out[0] = stats.prefetch_reads;
     out[1] = stats.prefetch_hits;

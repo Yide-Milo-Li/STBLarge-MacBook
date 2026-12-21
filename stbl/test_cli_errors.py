@@ -146,7 +146,11 @@ def busy_port():
 RUNNER = '''
 """cli.py ARGS with, when STUB_LIB is 1 and the engine library it would open (--lib, else cli.py's) is not there, a stand-in that
 loads but holds no engine (the load then fails, saying why); STUB_BROKEN turns one rule off (counter-examples)."""
-import ctypes, os, sys
+import ctypes, os, signal, sys
+# A background test runner can pass SIG_IGN through exec. The download case
+# sends this child the same interrupt it would receive at a terminal.
+if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+    signal.signal(signal.SIGINT, signal.default_int_handler)
 cli_py = sys.argv[1]
 sys.argv = [cli_py, *sys.argv[2:]]
 sys.path.insert(0, os.path.dirname(cli_py))

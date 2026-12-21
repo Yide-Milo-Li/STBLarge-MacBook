@@ -4,17 +4,27 @@ memory did meanwhile, to find the largest capacity the machine holds with the wh
   run_decode_capacity.py --decode BIN --kernels K D Q --ckpt DIR --ids FILE --tokens N --context N
                          --capacities 6857 6144 ... --json OUT [--warm-seconds 120] [--max-seconds 1800]
                          [--hog BIN --hog-gib 8] [--forced N] [--args "further options of decode"]
+  run_decode_capacity.py ... --experts 10240 --fractions 1 0.67 0.4 0.2 [--most-slots N] [--warm-positions N]
 
 Each capacity is one run of tests/metal/decode/decode.cpp in its time mode. vm_stat and
 vm.swapusage are sampled every five seconds (macOS; elsewhere the samples are empty). A run's
 counters are reported from its start and from --warm-seconds in, when the cache has filled: a
 capacity fits when nothing was compressed or swapped out after that point. With --hog, mem_hog
 holds --hog-gib GiB beside every run.
+
+With --experts, the model's count of main experts, the capacities may be given as --fractions of
+it (rounded up), and a capacity that holds them all runs with decode's --preload: every expert is
+loaded before the first token and the run fails if it reads one on demand. --warm-positions N
+reports the demand misses of the positions from N on, which must be none where every expert is
+resident. --most-slots N leaves out the capacities above N and lists them as skipped, so the
+command of a larger machine can be tried on one that holds only some of them.
 """
 import argparse
 import json
+import math
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -57,15 +67,21 @@ def run_capacity(args, capacity):
            "--context", str(args.context), "--capacity", str(capacity)]
     if args.forced:
         cmd += ["--forced", str(args.forced)]
+    resident = bool(args.experts) and capacity >= args.experts
+    if resident:
+        cmd.append("--preload")
+    if args.warm_positions:
+        cmd += ["--window", f"warm:{args.warm_positions}:0"]
     cmd += shlex.split(args.args)
-    samples, stop = [], threading.Event()
+    start = time.monotonic()
+    # Capture an initial baseline before launching decode so fast runs still have start/end samples.
+    samples = [(start, sample())]
+    stop = threading.Event()
 
     def watch():
-        while not stop.is_set():
+        while not stop.wait(5.0):
             samples.append((time.monotonic(), sample()))
-            stop.wait(5.0)
 
-    start = time.monotonic()
     watcher = threading.Thread(target=watch)
     watcher.start()
     try:
@@ -80,12 +96,14 @@ def run_capacity(args, capacity):
     samples.append((time.monotonic(), sample()))
     seconds = time.monotonic() - start
     lines = [line for line in done.stdout.splitlines() if line.startswith(("decode ", "PASS"))]
-    warm = next((s for t, s in samples if t - start >= args.warm_seconds), samples[-1][1])
+    # Require a pre-end sample at or after warm_seconds so short runs cannot compare end to end.
+    warm = next((s for t, s in samples[:-1] if t - start >= args.warm_seconds), None)
     first, last = samples[0][1], samples[-1][1]
+    after_warm = growth(warm, last) if warm is not None else {}
     report = {
         "capacity": capacity, "exit": done.returncode, "seconds": round(seconds, 1), "samples": len(samples),
-        "start": first, "warm": warm, "end": last,
-        "growth_whole_run": growth(first, last), "growth_after_warm": growth(warm, last),
+        "start": first, "warm_reached": warm is not None, "warm": warm, "end": last,
+        "growth_whole_run": growth(first, last), "growth_after_warm": after_warm,
         "least_free_pages": min((s.get("free_pages", 0) for _, s in samples), default=0),
         "most_compressor_pages": max((s.get("compressor_pages", 0) for _, s in samples), default=0),
         "most_swap_used_mb": max((s.get("swap_used_mb", 0.0) for _, s in samples), default=0.0),
@@ -95,6 +113,13 @@ def run_capacity(args, capacity):
     after = report["growth_after_warm"]
     # Without counters (not macOS) the question has no answer.
     report["fits"] = (done.returncode == 0 and after["compressions"] == 0 and after["swapouts"] == 0) if "compressions" in after else None
+    report["resident"] = resident
+    preload = next((line.split() for line in lines if line.startswith("decode preload ")), None)
+    if preload:
+        report["preload"] = {"slots": int(preload[3]), "read_bytes": int(preload[5]), "seconds": float(preload[7])}
+    warm_line = next((line.split() for line in lines if line.startswith("decode window warm ")), None)
+    if warm_line:
+        report["misses_after_warm"] = int(warm_line[warm_line.index("misses") + 1])
     return report
 
 
@@ -107,7 +132,11 @@ def main():
     p.add_argument("--tokens", type=int, required=True)
     p.add_argument("--context", type=int, default=8192)
     p.add_argument("--forced", type=int, default=0)
-    p.add_argument("--capacities", type=int, nargs="+", required=True)
+    p.add_argument("--capacities", type=int, nargs="+")
+    p.add_argument("--experts", type=int, default=0, help="the model's main experts: a capacity that holds them all preloads")
+    p.add_argument("--fractions", type=float, nargs="+", help="capacities as shares of --experts")
+    p.add_argument("--most-slots", type=int, default=0, help="skip the capacities above this")
+    p.add_argument("--warm-positions", type=int, default=0, help="count the demand misses from this position on")
     p.add_argument("--warm-seconds", type=float, default=120.0)
     p.add_argument("--max-seconds", type=float, default=1800.0)
     p.add_argument("--args", default="")
@@ -115,12 +144,20 @@ def main():
     p.add_argument("--hog-gib", type=float, default=0.0)
     p.add_argument("--json", type=Path, required=True)
     args = p.parse_args()
+    if bool(args.capacities) == bool(args.fractions) or (args.fractions and not args.experts):
+        p.error("give --capacities, or --fractions with --experts")
+    if args.fractions:
+        if not all(0 < f <= 1 for f in args.fractions):
+            p.error("--fractions takes shares above 0 and up to 1")
+        args.capacities = [math.ceil(f * args.experts - 1e-9) for f in args.fractions]
 
     hog = None
-    ready = Path(tempfile.mkdtemp()) / "hog.ready"
+    hog_dir = None
     reports = []
     try:
         if args.hog and args.hog_gib > 0:
+            hog_dir = tempfile.mkdtemp()
+            ready = Path(hog_dir) / "hog.ready"
             hog = subprocess.Popen([args.hog, "--gib", str(args.hog_gib), "--ready", str(ready)])
             deadline = time.monotonic() + 300
             while not ready.exists():
@@ -128,17 +165,33 @@ def main():
                     sys.exit("mem_hog did not come up")
                 time.sleep(0.5)
         for capacity in args.capacities:
+            if args.most_slots and capacity > args.most_slots:
+                reports.append({"capacity": capacity, "skipped": f"above the {args.most_slots} slots this machine was given"})
+                print(f"capacity {capacity} skipped: above {args.most_slots} slots", flush=True)
+                args.json.write_text(json.dumps({"runs": reports}, indent=1) + "\n")
+                continue
             report = run_capacity(args, capacity)
             report["held_elsewhere_gib"] = args.hog_gib if hog else 0.0
             reports.append(report)
             print(f"capacity {capacity} exit {report['exit']} seconds {report['seconds']} fits {report['fits']} "
-                  f"after_warm {report['growth_after_warm']} swap_mb {report['most_swap_used_mb']}", flush=True)
+                  f"after_warm {report['growth_after_warm']} swap_mb {report['most_swap_used_mb']}"
+                  + (f" preload {report['preload']}" if "preload" in report else "")
+                  + (f" misses_after_warm {report['misses_after_warm']}" if "misses_after_warm" in report else ""), flush=True)
             args.json.write_text(json.dumps({"runs": reports}, indent=1) + "\n")
     finally:
         if hog:
             hog.terminate()
             hog.wait()
-    return 0 if all(r["exit"] == 0 for r in reports) else 1
+        if hog_dir:
+            shutil.rmtree(hog_dir, ignore_errors=True)
+    ran = [r for r in reports if "skipped" not in r]
+    # Where every expert is resident, preload must have been reported and any requested warm window
+    # must explicitly report zero demand misses.
+    proved = all(
+        "preload" in r and (not args.warm_positions or ("misses_after_warm" in r and r["misses_after_warm"] == 0))
+        for r in ran if r["resident"]
+    )
+    return 0 if all(r["exit"] == 0 for r in ran) and proved else 1
 
 
 if __name__ == "__main__":

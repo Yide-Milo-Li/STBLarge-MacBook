@@ -10,7 +10,9 @@
 #include <thread>
 
 #include "metal/compute/reference.h"
+#include "metal/engine/session_state.h"
 #include "models/qwen4_exp/ngram_hash.h"
+#include "models/qwen4_moe/metal/forward_routes.h"
 #include "models/qwen4_moe/metal/reference/dense_ref.h"
 #include "models/qwen4_moe/metal/route_select.h"
 #include "safetensors.h"
@@ -102,9 +104,13 @@ struct LayerWeights {
     const uint16_t *shared_down = nullptr, *expert_gate_up = nullptr, *expert_down = nullptr;
 };
 
+constexpr uint32_t kHistoryRows = kConvHistory + HostDecoder::kMaxPositions;
+constexpr uint32_t kPleRows = kPleRing - 1 + HostDecoder::kMaxPositions;
+
 struct LayerState {
     std::vector<float> recurrent;      // GDN [value_heads][linear_dim][linear_dim]
-    std::vector<uint16_t> history;     // GDN [kConvHistory][channels]
+    std::vector<uint16_t> history;     // GDN [kHistoryRows][channels]
+    std::vector<GdnInputs> pending;    // inputs of the last forward, trimmed by rollback
     std::vector<uint16_t> keys, values, raw_keys, pooled;  // QSA, one row a position or a group
 };
 
@@ -164,6 +170,38 @@ struct HostDecoder::Impl {
     std::vector<uint16_t> ple_ring;
     std::vector<int64_t> history;  // the token of every position
     int64_t pos = 0;
+    size_t reversible = 0;
+
+    void fold() {
+        if (!reversible) return;
+        std::vector<uint16_t> unused(size_t{s.value_heads} * s.linear_dim);
+        for (auto &st : state) {
+            for (const auto &row : st.pending) gdn_recurrence(s, row, st.recurrent.data(), unused.data());
+            st.pending.clear();
+        }
+        reversible = 0;
+    }
+
+    stbl::metal::engine::SessionState session(uint64_t model, size_t positions) {
+        stbl::metal::engine::SessionState file(2, model);
+        // Only live rows, in position order. The rest may contain rejected tokens.
+        const auto ring = [&](std::vector<uint16_t> &v, size_t rows, size_t live) {
+            const size_t words = v.size() / rows;
+            for (size_t i = positions - std::min(positions, live); i < positions; ++i)
+                file.add(v.data() + (i % rows) * words, words * 2);
+        };
+        ring(ple_ring, kPleRows, kPleRing - 1);
+        for (size_t i = 0; i < state.size(); ++i) {
+            auto &st = state[i];
+            if (s.qsa[i]) {
+                for (auto *v : {&st.keys, &st.values, &st.raw_keys, &st.pooled}) file.add(v->data(), v->size() * 2);
+            } else {
+                ring(st.history, kHistoryRows, kConvHistory);
+                file.add(st.recurrent.data(), st.recurrent.size() * sizeof(float));
+            }
+        }
+        return file;
+    }
 
     StageSink *sink = nullptr;
 
@@ -209,39 +247,51 @@ struct HostDecoder::Impl {
         if (inj) put(layer, site + "_inj", *inj);
     }
 
-    std::vector<uint16_t> gdn(int layer, const std::vector<uint16_t> &x) {
+    struct Column {
+        std::vector<uint16_t> h, n, inj, qkv, z, a, b, q, gate, iq;
+        std::vector<uint16_t> res, xn, experts;
+        std::vector<float> rms;
+    };
+
+    void project_gdn(int layer, const std::vector<uint16_t> &x, Column &col) {
+        const LayerWeights &w = layers[layer];
+        const size_t d = s.hidden, channels = gdn_channels(s), v = static_cast<size_t>(s.value_heads) * s.linear_dim;
+        col.qkv = project(w.qkv, channels, d, x);
+        col.z = project(w.z, v, d, x);
+        col.a = project(w.a, s.value_heads, d, x);
+        col.b = project(w.b, s.value_heads, d, x);
+        put(layer, "gdn_qkv", col.qkv);
+        put(layer, "gdn_z", col.z);
+        put(layer, "gdn_a", col.a);
+        put(layer, "gdn_b", col.b);
+    }
+
+    std::vector<uint16_t> finish_gdn(int layer, const Column &col, float *recurrent, bool defer) {
         const LayerWeights &w = layers[layer];
         LayerState &st = state[layer];
         const size_t d = s.hidden, channels = gdn_channels(s), v = static_cast<size_t>(s.value_heads) * s.linear_dim;
-        const auto qkv = project(w.qkv, channels, d, x);
-        const auto z = project(w.z, v, d, x);
-        const auto a = project(w.a, s.value_heads, d, x);
-        const auto b = project(w.b, s.value_heads, d, x);
-        put(layer, "gdn_qkv", qkv);
-        put(layer, "gdn_z", z);
-        put(layer, "gdn_a", a);
-        put(layer, "gdn_b", b);
         std::vector<uint16_t> conv(channels);
-        gdn_conv(s, qkv.data(), w.conv, st.history.data(), pos, conv.data());
-        memcpy(st.history.data() + static_cast<size_t>(pos % kConvHistory) * channels, qkv.data(), channels * 2);
+        gdn_conv(s, col.qkv.data(), w.conv, st.history.data(), pos, conv.data(), kHistoryRows);
+        memcpy(st.history.data() + static_cast<size_t>(pos % kHistoryRows) * channels, col.qkv.data(), channels * 2);
         put(layer, "gdn_conv", conv);
         GdnInputs in;
-        gdn_prep(s, conv.data(), a.data(), b.data(), w.a_log, w.dt_bias, in);
+        gdn_prep(s, conv.data(), col.a.data(), col.b.data(), w.a_log, w.dt_bias, in);
         put(layer, "gdn_q", in.q);
         put(layer, "gdn_k", in.k);
         put(layer, "gdn_g", in.g);
         put(layer, "gdn_beta", in.beta);
         std::vector<uint16_t> o(v), gated(v);
         std::vector<float> head_rms(s.value_heads);
-        gdn_recurrence(s, in, st.recurrent.data(), o.data());
+        gdn_recurrence(s, in, recurrent, o.data());
+        if (defer) st.pending.push_back(std::move(in));
         put(layer, "gdn_o", o);
-        gdn_output(s, o.data(), z.data(), w.norm, gated.data(), head_rms.data());
+        gdn_output(s, o.data(), col.z.data(), w.norm, gated.data(), head_rms.data());
         put(layer, "gdn_rms", head_rms);
         put(layer, "gdn_gated", gated);
         return project(w.out, d, v, gated);
     }
 
-    std::vector<uint16_t> qsa(int layer, const std::vector<uint16_t> &x) {
+    void project_qsa(int layer, const std::vector<uint16_t> &x, Column &col) {
         const LayerWeights &w = layers[layer];
         LayerState &st = state[layer];
         const size_t d = s.hidden, hd = s.head_dim, id = s.index_dim;
@@ -271,6 +321,18 @@ struct HostDecoder::Impl {
             put(layer, "qsa_pooled", pooled);
             st.pooled.insert(st.pooled.end(), pooled.begin(), pooled.end());
         }
+        col.q = std::move(q);
+        col.gate = std::move(gate);
+        col.iq = std::move(iq);
+    }
+
+    std::vector<uint16_t> finish_qsa(int layer, const Column &col) {
+        const auto &w = layers[layer];
+        const auto &st = state[layer];
+        const auto &q = col.q, &gate = col.gate, &iq = col.iq;
+        const size_t d = s.hidden, qrow = size_t{s.heads} * s.head_dim;
+        // Later columns may already have completed another group.
+        const int64_t groups = (pos + 1) / s.index_ratio;
         std::vector<float> scores;
         if (groups > static_cast<int64_t>(s.index_budget / s.index_ratio)) {
             scores.resize(static_cast<size_t>(groups));
@@ -293,9 +355,9 @@ struct HostDecoder::Impl {
         return project(w.o, d, qrow, o);
     }
 
-    bool moe(int layer, const std::vector<uint16_t> &x, std::vector<uint16_t> &out, std::string &err) const {
+    bool route(int layer, const std::vector<uint16_t> &x, RouteSelection &routes, std::string &err) const {
         const LayerWeights &w = layers[layer];
-        const size_t d = s.hidden, inter = s.inter, shared = s.shared_inter;
+        const size_t d = s.hidden, inter = s.inter;
         const auto logits = project(w.router, s.experts, d, x);
         put(layer, "router_logits", logits);
         RoutedShape routed_shape;
@@ -303,7 +365,6 @@ struct HostDecoder::Impl {
         routed_shape.inter = static_cast<int32_t>(inter);
         routed_shape.num_experts = s.experts;
         routed_shape.top_k = s.top_k;
-        RouteSelection routes;
         stbl::metal::compute::ComputeError route_err;
         if (!select_routes(logits.data(), routed_shape, routes, nullptr, route_err)) {
             err = "layer " + std::to_string(layer) + " routes: " + route_err.message;
@@ -311,6 +372,22 @@ struct HostDecoder::Impl {
         }
         put(layer, "routes", std::vector<int32_t>(routes.expert_ids, routes.expert_ids + s.top_k));
         put(layer, "route_weights", std::vector<float>(routes.weights, routes.weights + s.top_k));
+        return true;
+    }
+
+    void expert(int layer, size_t e, const uint16_t *x, uint16_t *out) const {
+        const LayerWeights &w = layers[layer];
+        const size_t d = s.hidden, inter = s.inter;
+        std::vector<uint16_t> gate_up(2 * inter), mid(inter);
+        gemv_rounded(w.expert_gate_up + e * 2 * inter * d, 2 * inter, d, x, gate_up.data(), threads);
+        stbl::metal::compute::swiglu_bf16_ref(gate_up.data(), static_cast<int32_t>(inter), mid.data(), nullptr, nullptr);
+        gemv_rounded(w.expert_down + e * d * inter, d, inter, mid.data(), out, threads);
+    }
+
+    void combine(int layer, const std::vector<uint16_t> &x, const RouteSelection &routes,
+                 const std::vector<uint16_t> &expert_out, std::vector<uint16_t> &out) const {
+        const LayerWeights &w = layers[layer];
+        const size_t d = s.hidden, shared = s.shared_inter;
 
         std::vector<uint16_t> gate_up(2 * shared), mid(shared);
         gemv_rounded(w.shared_gate, shared, d, x.data(), gate_up.data(), threads);
@@ -323,13 +400,6 @@ struct HostDecoder::Impl {
         put(layer, "shared_down", shared_out);
         put(layer, "shared_gate", gate);
 
-        std::vector<uint16_t> expert_gate_up(2 * inter), expert_mid(inter), expert_out(static_cast<size_t>(s.top_k) * d);
-        for (uint32_t r = 0; r < s.top_k; ++r) {
-            const size_t e = routes.expert_ids[r];
-            gemv_rounded(w.expert_gate_up + e * 2 * inter * d, 2 * inter, d, x.data(), expert_gate_up.data(), threads);
-            stbl::metal::compute::swiglu_bf16_ref(expert_gate_up.data(), static_cast<int32_t>(inter), expert_mid.data(), nullptr, nullptr);
-            gemv_rounded(w.expert_down + e * d * inter, d, inter, expert_mid.data(), expert_out.data() + r * d, threads);
-        }
         put(layer, "expert_out", expert_out);
         std::vector<uint16_t> routed(d);
         if (forms.eager_experts) {
@@ -356,7 +426,6 @@ struct HostDecoder::Impl {
         stbl::metal::compute::moe_combine_ref(gate[0], shared_out.data(), routed.data(), static_cast<int32_t>(d), out.data(),
                                               nullptr, nullptr);
         put(layer, "moe_out", out);
-        return true;
     }
 
     void ple(int layer, std::vector<uint16_t> &h) {
@@ -375,7 +444,8 @@ struct HostDecoder::Impl {
         put(layer, "ple_key", key);
         put(layer, "ple_value", value);
         PleTrace trace;
-        ple_update(s, h.data(), key.data(), value.data(), ple_norm_key, ple_norm_query, ple_norm_conv, ple_conv, ple_ring.data(), pos, &trace);
+        ple_update(s, h.data(), key.data(), value.data(), ple_norm_key, ple_norm_query, ple_norm_conv, ple_conv,
+                   ple_ring.data(), pos, &trace, nullptr, kPleRows);
         put(layer, "ple_dot", std::vector<float>(trace.dot, trace.dot + kStreams));
         put(layer, "ple_gate", std::vector<uint16_t>(trace.gate, trace.gate + kStreams));
         put(layer, "ple_conv_f32", trace.conv);
@@ -495,14 +565,15 @@ void HostDecoder::restart() {
     Impl &m = *impl_;
     const ModelShape &s = m.s;
     m.pos = 0;
+    m.reversible = 0;
     m.history.clear();
     m.state.assign(s.qsa.size(), LayerState{});
     for (size_t i = 0; i < s.qsa.size(); ++i) {
         if (s.qsa[i]) continue;
         m.state[i].recurrent.assign(static_cast<size_t>(s.value_heads) * s.linear_dim * s.linear_dim, 0.0f);
-        m.state[i].history.assign(static_cast<size_t>(kConvHistory) * gdn_channels(s), 0);
+        m.state[i].history.assign(static_cast<size_t>(kHistoryRows) * gdn_channels(s), 0);
     }
-    m.ple_ring.assign(static_cast<size_t>(kPleRing) * s.streams * s.hidden, 0);
+    m.ple_ring.assign(static_cast<size_t>(kPleRows) * s.streams * s.hidden, 0);
 }
 
 int64_t HostDecoder::position() const { return impl_->pos; }
@@ -518,6 +589,7 @@ bool HostDecoder::step(int64_t token, StepResult &out, StageSink *sink, std::str
         err = "token " + std::to_string(token) + " is outside the vocabulary";
         return false;
     }
+    m.fold();
     m.sink = sink;
     const size_t d = s.hidden, all = s.streams * d;
     const int layers = static_cast<int>(s.qsa.size());
@@ -536,14 +608,21 @@ bool HostDecoder::step(int64_t token, StepResult &out, StageSink *sink, std::str
         if (il == 0 || ple) hc_norm(s, h.data(), w.attn.norm, NormOrder::kColumns, n.data(), rms.data());
         else if (forced) hc_norm(s, h.data(), w.attn.norm, NormOrder::kPacks, n.data(), rms.data());
         m.mix(il, "attn", w.attn, n, rms, x, &inj);
-        const auto att = s.qsa[il] ? m.qsa(il, x) : m.gdn(il, x);
+        Impl::Column col;
+        if (s.qsa[il]) m.project_qsa(il, x, col);
+        else m.project_gdn(il, x, col);
+        const auto att = s.qsa[il] ? m.finish_qsa(il, col) : m.finish_gdn(il, col, m.state[il].recurrent.data(), false);
         m.put(il, "attn_out", att);
         hc_combine(s, h.data(), att.data(), inj.data(), res.data());
         m.put(il, "attn_stream", res);
         hc_norm(s, res.data(), w.mlp.norm, NormOrder::kPacks, n.data(), rms.data());
         m.mix(il, "mlp", w.mlp, n, rms, xn, &inj);
-        ok = m.moe(il, xn, sub, err);
+        RouteSelection routes;
+        ok = m.route(il, xn, routes, err);
         if (!ok) break;
+        std::vector<uint16_t> expert_out(s.top_k * d);
+        for (uint32_t r = 0; r < s.top_k; ++r) m.expert(il, routes.expert_ids[r], xn.data(), expert_out.data() + r * d);
+        m.combine(il, xn, routes, expert_out, sub);
         hc_combine(s, res.data(), sub.data(), inj.data(), h.data());
         m.put(il, "stream", h);
         if (il + 1 == layers) hc_norm(s, h.data(), m.mixer.norm, NormOrder::kPacks, n.data(), rms.data());
@@ -572,6 +651,172 @@ bool HostDecoder::step(int64_t token, StepResult &out, StageSink *sink, std::str
     }
     ++m.pos;
     return true;
+}
+
+bool HostDecoder::forward(const int64_t *tokens, size_t count, std::vector<StepResult> &out, StageSink *sink, std::string &err) {
+    Impl &m = *impl_;
+    const auto &s = m.s;
+    if (m.layers.empty() || !tokens || !count || count > kMaxPositions) {
+        err = m.layers.empty() ? "the decoder is not open" : "expected 1 to 8 tokens";
+        return false;
+    }
+    for (size_t j = 0; j < count; ++j) {
+        if (tokens[j] < 0 || tokens[j] >= s.vocab) {
+            err = "token " + std::to_string(tokens[j]) + " is outside the vocabulary";
+            return false;
+        }
+    }
+    m.fold();
+    m.sink = sink;
+    const int64_t start = m.pos;
+    const int layers = static_cast<int>(m.layers.size());
+    const size_t d = s.hidden, all = s.streams * d;
+    const auto fail = [&] {
+        m.sink = nullptr;
+        m.layers.clear();
+        return false;
+    };
+    std::vector<Impl::Column> cols(count);
+    m.history.insert(m.history.end(), tokens, tokens + count);
+    for (size_t j = 0; j < count; ++j) {
+        m.pos = start + j;
+        auto &c = cols[j];
+        c.h.resize(all);
+        c.n.resize(all);
+        c.rms.resize(s.streams);
+        for (size_t i = 0; i < all; i += d) memcpy(c.h.data() + i, m.embed + tokens[j] * d, d * 2);
+        m.put(-1, "embed", c.h);
+    }
+    for (int il = 0; il < layers; ++il) {
+        const auto &w = m.layers[il];
+        for (size_t j = 0; j < count; ++j) {
+            m.pos = start + j;
+            auto &c = cols[j];
+            const bool ple = static_cast<uint32_t>(il) == s.ple_layer;
+            if (ple) m.ple(il, c.h);
+            if (il == 0 || ple) hc_norm(s, c.h.data(), w.attn.norm, NormOrder::kColumns, c.n.data(), c.rms.data());
+            std::vector<uint16_t> x;
+            m.mix(il, "attn", w.attn, c.n, c.rms, x, &c.inj);
+            if (s.qsa[il]) m.project_qsa(il, x, c);
+            else m.project_gdn(il, x, c);
+        }
+        // Only one layer's working recurrence is live. Its committed state
+        // changes at the next fold, once we know which columns survived.
+        auto working = m.state[il].recurrent;
+        RouteSelection routes[kForwardWidth];
+        for (size_t j = 0; j < count; ++j) {
+            m.pos = start + j;
+            auto &c = cols[j];
+            const auto att = s.qsa[il] ? m.finish_qsa(il, c) : m.finish_gdn(il, c, working.data(), true);
+            m.put(il, "attn_out", att);
+            c.res.resize(all);
+            hc_combine(s, c.h.data(), att.data(), c.inj.data(), c.res.data());
+            m.put(il, "attn_stream", c.res);
+            hc_norm(s, c.res.data(), w.mlp.norm, NormOrder::kPacks, c.n.data(), c.rms.data());
+            m.mix(il, "mlp", w.mlp, c.n, c.rms, c.xn, &c.inj);
+            if (!m.route(il, c.xn, routes[j], err)) return fail();
+            c.experts.resize(s.top_k * d);
+        }
+        for (const auto &group : forward_routes(routes, count)) {
+            for (auto pair : group.pairs) {
+                auto &c = cols[pair.column];
+                m.expert(il, group.id, c.xn.data(), c.experts.data() + pair.rank * d);
+            }
+        }
+        for (size_t j = 0; j < count; ++j) {
+            m.pos = start + j;
+            auto &c = cols[j];
+            std::vector<uint16_t> sub;
+            m.combine(il, c.xn, routes[j], c.experts, sub);
+            hc_combine(s, c.res.data(), sub.data(), c.inj.data(), c.h.data());
+            m.put(il, "stream", c.h);
+            if (il + 1 == layers || static_cast<uint32_t>(il + 1) != s.ple_layer) {
+                const auto *norm = il + 1 == layers ? m.mixer.norm : m.layers[il + 1].attn.norm;
+                hc_norm(s, c.h.data(), norm, NormOrder::kPacks, c.n.data(), c.rms.data());
+            }
+        }
+    }
+    out.resize(count);
+    for (size_t j = 0; j < count; ++j) {
+        m.pos = start + j;
+        std::vector<uint16_t> xn;
+        m.mix(layers, "final", m.mixer, cols[j].n, cols[j].rms, xn, nullptr);
+        auto &result = out[j];
+        result.logits = m.project(m.head, s.vocab, d, xn);
+        m.put(layers, "logits", result.logits);
+        result.next = greedy_token(result.logits.data(), s.vocab);
+        if (result.next < 0) {
+            err = "a logit is not finite at position " + std::to_string(m.pos);
+            return fail();
+        }
+    }
+    m.sink = nullptr;
+    m.pos = start + count;
+    m.reversible = count;
+    return true;
+}
+
+bool HostDecoder::rollback(size_t keep, std::string &err) {
+    Impl &m = *impl_;
+    if (m.layers.empty() || keep > m.reversible) {
+        err = "bad rollback";
+        return false;
+    }
+    const auto &s = m.s;
+    const size_t pos = m.history.size() - (m.reversible - keep);
+    m.history.resize(pos);
+    for (size_t i = 0; i < m.state.size(); ++i) {
+        auto &st = m.state[i];
+        if (!s.qsa[i]) {
+            st.pending.resize(keep);
+            continue;
+        }
+        st.keys.resize(pos * s.kv_heads * s.head_dim);
+        st.values.resize(st.keys.size());
+        st.raw_keys.resize(pos * s.index_dim);
+        st.pooled.resize((pos / s.index_ratio) * s.index_dim);
+    }
+    m.pos = pos;
+    m.reversible = keep;
+    return true;
+}
+
+std::vector<uint8_t> HostDecoder::save_state(uint64_t model) {
+    auto &m = *impl_;
+    if (m.layers.empty()) throw std::runtime_error("the decoder is not open");
+    m.fold();
+    auto file = m.session(model, m.pos);
+    std::vector<uint8_t> bytes(file.bytes(m.pos));
+    file.save(m.history, bytes.data(), bytes.size());
+    return bytes;
+}
+
+void HostDecoder::load_state(uint64_t model, const std::vector<uint8_t> &bytes) {
+    auto &m = *impl_;
+    if (m.layers.empty()) throw std::runtime_error("the decoder is not open");
+    const auto &s = m.s;
+    const size_t kv = size_t{s.kv_heads} * s.head_dim;
+    const size_t per_row = sizeof(int64_t) + std::count(s.qsa.begin(), s.qsa.end(), true) * (2 * kv + s.index_dim) * 2;
+    const size_t pos = stbl::metal::engine::SessionState(2, model).position(bytes.data(), bytes.size(), bytes.size() / per_row);
+    // Allocate a candidate sequence, leaving the live decoder untouched on a refusal.
+    HostDecoder next;
+    auto &candidate = *next.impl_;
+    candidate.s = s;
+    next.restart();
+    for (size_t i = 0; i < s.qsa.size(); ++i) {
+        if (!s.qsa[i]) continue;
+        auto &st = candidate.state[i];
+        st.keys.resize(pos * kv);
+        st.values.resize(pos * kv);
+        st.raw_keys.resize(pos * s.index_dim);
+        st.pooled.resize((pos / s.index_ratio) * s.index_dim);
+    }
+    candidate.session(model, pos).load(bytes.data(), bytes.size(), pos, s.vocab, candidate.history);
+    m.state.swap(candidate.state);
+    m.ple_ring.swap(candidate.ple_ring);
+    m.history.swap(candidate.history);
+    m.reversible = 0;
+    m.pos = pos;
 }
 
 struct StageFile::Impl {

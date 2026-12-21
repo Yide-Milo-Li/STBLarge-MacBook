@@ -22,7 +22,8 @@ DECODER := $(DECODE) $(addprefix $(MODEL)/,decoder.cpp gated_residual.cpp gdn.cp
 
 .PHONY: test-host test-metal test-guards test-sanitize test-stage test-stage-sanitize converters test-reference \
     test-reference-sanitize test-reference-compare test-dense test-rows test-rows-sanitize decode test-faults faults-run \
-    test-api install
+    test-api install test-session resident-session test-capacity-script test-resident \
+    test-suite-entry test-suite-session check1 check2
 $(BUILD):
 	mkdir -p "$@"
 
@@ -31,6 +32,13 @@ $(BUILD)/test_shape: $(TEST)/test_shape.cpp $(COMMON) $(HEADERS) Makefile | $(BU
 
 test-host: $(BUILD)/test_shape
 	"$<" $(TEST)/fixture > $(BUILD)/inventory.txt
+	"$<" $(TEST)/fixture --mtp > $(BUILD)/mtp.txt
+	python3 -B $(TEST)/test_forward_cost.py $(BUILD)/mtp.txt
+
+.PHONY: test-mtp-headers
+test-mtp-headers: test-host
+	test -n "$(CKPT)"
+	python3 -B $(TEST)/check_headers.py "$(CKPT)" $(BUILD)/inventory.txt --mtp $(BUILD)/mtp.txt
 
 converters:
 	$(MAKE) -C ../weights host-tools
@@ -140,6 +148,48 @@ faults-run:
 	    $(FAULT_RUN) --fault-routes "$(FAULT_DIR)/routes" --fault $$f --digest "$(FAULT_DIR)/faulted"; \
 	    cmp "$(FAULT_DIR)/clean" "$(FAULT_DIR)/faulted"; done
 
+# The session runner of Phase 4.2.2 (tests/metal/decode/run_decode_session.py) against a stand-in
+# for the decode tool: Python only, on any host.
+test-session: | $(BUILD)
+	python3 -B $(TEST)/test_decode_session.py --tmp $(BUILD)/session-test
+
+# Phase 4.2.4: the same tokens with every main expert resident and with 67%, 40% and 20% of them
+# cached, for a machine whose memory holds them all. At 100% the experts are loaded before the
+# first token and a demand read fails the run. MOST_SLOTS skips the capacities above it, which is
+# how the command is tried on a machine that holds fewer.
+EXPERTS ?= 10240
+resident-session: $(BUILD)/decode
+	test -n "$(CKPT)" && test -n "$(IDS)"
+	python3 -B $(TEST)/run_decode_capacity.py --decode "$<" --kernels $(DENSE_KERNELS) --ckpt "$(CKPT)" --ids "$(IDS)" \
+	    --tokens $(or $(TOKENS),2108) --forced $(or $(FORCED),60) --experts $(EXPERTS) --fractions 1 0.67 0.4 0.2 \
+	    $(if $(MOST_SLOTS),--most-slots $(MOST_SLOTS)) --warm-positions $(or $(WARM),260) --json $(BUILD)/resident-session.json $(ARGS)
+
+# The same on a machine that cannot hold the model's experts: a small model (4 layers of 32
+# experts) that the decode tool writes and the converters turn into a store, decoded on the device
+# with every expert loaded first. Every operation is checked against the host reference and a
+# demand read fails the run; a load that fails, ends short or returns other bytes fails the
+# preload; then the session above runs at every share of its 128 experts.
+FIXTURE := $(BUILD)/fixture/ckpt
+FIXTURE_RUN = "$(BUILD)/decode_fixture" $(DENSE_KERNELS) --any-shape --ckpt "$(FIXTURE)" --ids "$(FIXTURE)/ids.txt" --context 64 --capacity 128
+$(BUILD)/decode_fixture: $(TEST)/decode.cpp $(DECODER) ../compute/dispatcher.mm $(HEADERS) $(TEST)/dense_checks.h $(DENSE_KERNELS) Makefile | $(BUILD)
+	$(CXX) $(FLAGS) -DSTBL_DECODE_FIXTURE -fobjc-arc $< $(DECODER) ../compute/dispatcher.mm -framework Foundation -framework Metal -o "$@"
+
+test-resident: $(BUILD)/decode_fixture converters
+	rm -rf "$(BUILD)/fixture" && mkdir -p "$(FIXTURE)"
+	"$<" $(DENSE_KERNELS) --ckpt "$(FIXTURE)" --write-fixture
+	python3 -B $(TEST)/convert_fixture.py $(BUILD)/../weights "$(FIXTURE)"
+	$(FIXTURE_RUN) --preload
+	$(FIXTURE_RUN) --tokens 3 --no-host --check-every 3 --routes "$(BUILD)/fixture/routes"
+	set -e; for f in read_error short_read flip; do \
+	    $(FIXTURE_RUN) --tokens 3 --no-host --preload --fault $$f:0:2 --fault-routes "$(BUILD)/fixture/routes"; done
+	python3 -B $(TEST)/run_decode_capacity.py --decode "$<" --kernels $(DENSE_KERNELS) --ckpt "$(FIXTURE)" --ids "$(FIXTURE)/ids.txt" \
+	    --tokens 40 --context 64 --experts 128 --fractions 1 0.67 0.4 0.2 --warm-positions 8 --warm-seconds 0 --args="--any-shape" \
+	    --json "$(BUILD)/fixture/resident-session.json"
+
+# The capacity script's own options against a stand-in for the decode tool: Python only.
+test-capacity-script: | $(BUILD)
+	python3 -B $(TEST)/test_decode_capacity.py --tmp $(BUILD)/capacity-test
+
 API := stbl_api.cpp $(DECODER)
 $(BUILD)/test_api: $(TEST)/test_api.cpp $(API) ../compute/dispatcher.mm $(HEADERS) $(DENSE_KERNELS) Makefile | $(BUILD)
 	$(CXX) $(FLAGS) -fobjc-arc $< $(API) ../compute/dispatcher.mm -framework Foundation -framework Metal -o "$@"
@@ -149,6 +199,12 @@ test-api: $(BUILD)/test_api
 	test -n "$(CKPT)" && test -n "$(IDS)"
 	STBL_METAL_ROOT="$(abspath $(STBL))" "$<" "$(CKPT)" "$(IDS)"
 
+.PHONY: test-state test-server-entry
+test-state: test-api
+
+test-server-entry: | $(BUILD)
+	python3 -B $(TEST)/test_server_entry.py
+
 $(BUILD)/libstbl_metal.so: $(API) ../compute/dispatcher.mm $(HEADERS) Makefile | $(BUILD)
 	$(CXX) $(FLAGS) -fobjc-arc -fPIC -shared $(API) ../compute/dispatcher.mm -framework Foundation -framework Metal -o "$@"
 
@@ -157,3 +213,29 @@ $(BUILD)/libstbl_metal.so: $(API) ../compute/dispatcher.mm $(HEADERS) Makefile |
 install: $(BUILD)/libstbl_metal.so
 	test "$$(uname -s)" = Darwin
 	cp "$<" $(STBL)/libstbl.so
+
+# Phase 4.3. scripts/bench_suite.py run whole over a stand-in that has the entry points
+# stbl_api.cpp defines and no others: a library that lacks one the suite binds fails here, not on
+# the device. Python and NumPy only.
+test-suite-entry: | $(BUILD)
+	python3 -B $(TEST)/test_suite_entry.py --tmp $(BUILD)/suite-entry-test
+
+# The session script of checks 1 and 2 (tests/metal/decode/run_suite_session.py) against
+# stand-ins for the suite, run.py and compare.py: Python and git only.
+test-suite-session: | $(BUILD)
+	python3 -B $(TEST)/test_suite_session.py --tmp $(BUILD)/suite-session-test
+
+# Checks 1 and 2 of CONTRIBUTING.md on the installed library (make install), recorded in SESSION:
+# the revision, the machine, the settings, and for check 2 two rounds of both samples in
+# alternating order without drafts. CKPT and BENCH are absolute paths; BENCH is the sample
+# directory of `scripts/bench_suite.py fetch` and `build` for this model. A new session needs a
+# new SESSION directory.
+SESSION ?= $(abspath $(BUILD))/suite-session
+check1:
+	test -n "$(CKPT)"
+	python3 -B $(TEST)/run_suite_session.py check1 --out "$(SESSION)" --model "$(CKPT)" $(ARGS)
+
+check2:
+	test -n "$(CKPT)" && test -n "$(BENCH)"
+	python3 -B $(TEST)/run_suite_session.py run --out "$(SESSION)" --bench "$(BENCH)" --model "$(CKPT)" $(ARGS)
+	python3 -B $(TEST)/run_suite_session.py check "$(SESSION)"

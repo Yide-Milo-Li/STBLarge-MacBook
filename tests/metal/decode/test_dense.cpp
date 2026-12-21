@@ -876,7 +876,7 @@ void qsa_parallel_cases(Dispatcher &d) {
                 if (mode == 2) scores[j] = float(j);                // no selected key in block zero
                 if (mode == 3) scores[j] = float((j / 32) % 7);    // gaps and ties at the cutoff
                 if (mode == 4) {
-                    const uint32_t bits[] = {0x7f800000u, 0u, 1u, 2u, 0x80000001u, 0x80000000u, 0x007fffffu};
+                    const uint32_t bits[] = {0x7f7fffffu, 0u, 1u, 2u, 0x80000001u, 0x80000000u, 0x007fffffu};
                     memcpy(scores + j, &bits[j % 7], 4);
                 }
             }
@@ -907,6 +907,34 @@ void qsa_parallel_cases(Dispatcher &d) {
         }
     }
     std::cout << "qsa parallel exact cases " << cases << " through position 32767\n";
+
+    // The split and single-batch paths must both reject bad scores, even
+    // in a block that would lose the top-k selection or in the last lane.
+    for (uint32_t pos : {2051u, 32767u}) {
+        const QsaView view = rig.view(pos);
+        auto *scratch = static_cast<uint8_t *>(view.scratch.buffer->contents()) + view.scratch.offset_bytes;
+        auto *scores = reinterpret_cast<float *>(scratch + lay.scores);
+        const uint32_t groups = (pos + 1) / 4;
+        for (uint32_t i : {0u, groups / 2, groups - 1}) {
+            for (float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+                              -std::numeric_limits<float>::infinity()}) {
+                std::fill_n(scores, groups, 1.0f);
+                scores[i] = bad;
+                uint32_t entries = 0;
+                check(!qsa_write_blocks(s, view, entries, err) && err.field == "scores", "bad host score accepted");
+                memset(ws, 0xd6, bytes + 32);
+                CommandBatch trial;
+                GemvTiming timing;
+                REQUIRE(d.begin_batch(trial, err));
+                REQUIRE(encode_parallel_qsa(d, trial, s, view, temp, err));
+                REQUIRE(d.commit(trial, err));
+                REQUIRE(d.wait(trial, timing, err));
+                memcpy(&entries, ws + 16, sizeof entries);
+                check(!entries, "bad device score accepted");
+                check(!memcmp(ws, fence.data(), 16) && !memcmp(ws + 16 + bytes, fence.data(), 16), "bad score workspace overrun");
+            }
+        }
+    }
 }
 
 void qsa_units(Dispatcher &d) {
@@ -963,6 +991,24 @@ void qsa_units(Dispatcher &d) {
     check(!encode_qsa_attention(d, batch, s, v, 0, err) && err.field == "blocks", "empty block list accepted");
     check(!encode_qsa_attention(d, batch, s, v, 2, err) && err.field == "blocks", "block list past the context accepted");
     check(!encode_qsa_front(d, batch, s, v, err) && err.field == "buffers", "QSA without weights accepted");
+    // Regression: non-finite indexer scores are refused by qsa_write_blocks, and qsa_select orders
+    // finite scores ahead of NaN without violating strict weak ordering.
+    {
+        QsaLayout slay;
+        REQUIRE(qsa_layout(s, 16, slay, err));
+        QsaView sv = v;
+        sv.context = 16, sv.position = 11, sv.scratch = {&b, 1 << 19};
+        float bad_scores[3] = {std::numeric_limits<float>::quiet_NaN(), 1.0f, 2.0f};
+        memcpy(static_cast<uint8_t *>(b.contents()) + sv.scratch.offset_bytes + slay.scores, bad_scores, sizeof bad_scores);
+        check(!qsa_write_blocks(s, sv, entries, err) && err.field == "scores", "NaN indexer score accepted");
+        bad_scores[0] = std::numeric_limits<float>::infinity();
+        memcpy(static_cast<uint8_t *>(b.contents()) + sv.scratch.offset_bytes + slay.scores, bad_scores, sizeof bad_scores);
+        check(!qsa_write_blocks(s, sv, entries, err) && err.field == "scores", "Inf indexer score accepted");
+        bad_scores[0] = std::numeric_limits<float>::quiet_NaN();
+        std::vector<uint8_t> selected;
+        qsa_select(s, 11, bad_scores, selected);
+        check(selected == std::vector<uint8_t>({0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1}), "qsa_select NaN ordering");
+    }
     std::cout << "PASS QSA layout, rotary rows, selection and refusals\n";
 }
 

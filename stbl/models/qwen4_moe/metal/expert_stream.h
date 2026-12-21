@@ -107,7 +107,7 @@ private:
 
 struct ExpertStreamConfig {
     RoutedShape shape = kQwen4RoutedShape;
-    uint32_t capacity = 0;        // slots; at least shape.top_k * pinned_routes + prefetch_round
+    uint32_t capacity = 0;        // enough for pinned unions and the prefetch round
     uint32_t pinned_routes = 2;   // route sets that may be pinned at once
     uint32_t prefetch_round = 0;  // 0 turns prefetch off
     uint32_t readers = 8;
@@ -121,6 +121,14 @@ struct ExpertStreamConfig {
     // A test's injection (metal/cache/fault_source.h): when set, the cache reads the layer files
     // through it. It must outlive the stream.
     stbl::metal::cache::FaultSource *fault_source = nullptr;
+    uint32_t forward_width = 1;  // the main decoder keeps its single-position budget by default
+};
+
+// What ExpertStream::load_all read.
+struct LoadAllReport {
+    uint64_t slots = 0;       // experts this call loaded; the others held a slot already
+    uint64_t read_bytes = 0;
+    double seconds = 0.0;
 };
 
 class ExpertStream {
@@ -159,6 +167,13 @@ public:
     bool ready_slots(const stbl::metal::cache::RouteLease &lease,
                      std::vector<ReadyExpertSlot> &out,
                      std::string &error) const;
+
+    // Loads every main expert, top_k of a layer at a time, and returns once all are ready. With a
+    // cache that holds them all nothing is evicted afterwards, so no later lookup misses. Refuses
+    // a capacity below the store's expert count. Fails on the first load that fails or takes
+    // longer than timeout_ms (below 0: no limit), naming it; what was loaded before stays cached.
+    // Call it while no lease is out.
+    bool load_all(int64_t timeout_ms, LoadAllReport &report, std::string &error);
 
 private:
     ExpertStream() = default;

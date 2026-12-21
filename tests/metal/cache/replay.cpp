@@ -660,25 +660,6 @@ std::string stats_json(const cache::CacheStats &s) {
            ", \"bind_us_per_load\": " + num(per_load(s.bind_ns)) + "}";
 }
 
-// The trace's first `tokens` decode records, with every record before them: what the replay runs.
-cache::RouteTrace head_of(const cache::RouteTrace &t, uint64_t tokens) {
-    cache::RouteTrace out;
-    out.header = t.header;
-    out.prefill_records = t.prefill_records;
-    out.decode_records = tokens;
-    const uint64_t records = out.records();
-    const uint64_t per_ids = static_cast<uint64_t>(t.header.layers) * t.header.top_k;
-    const uint64_t per_scores = static_cast<uint64_t>(t.header.layers) * t.header.experts;
-    out.ids.assign(t.ids.begin(), t.ids.begin() + static_cast<std::ptrdiff_t>(records * per_ids));
-    if (!t.lookahead1.empty()) {
-        out.lookahead1.assign(t.lookahead1.begin(), t.lookahead1.begin() + static_cast<std::ptrdiff_t>(records * per_scores));
-    }
-    if (!t.lookahead2.empty()) {
-        out.lookahead2.assign(t.lookahead2.begin(), t.lookahead2.begin() + static_cast<std::ptrdiff_t>(records * per_scores));
-    }
-    return out;
-}
-
 int usage(const std::string &error) {
     fprintf(stderr, "replay: %s\n", error.c_str());
     fprintf(stderr,
@@ -1208,7 +1189,8 @@ int main(int argc, char **argv) {
         sc.prefetch = prefetch;
         sc.prefetch_n = prefetch_n;
         sc.slot_bytes = slot_bytes;
-        if (!cache::simulate(head_of(trace, tokens), sc, sim, error)) return finish("simulate: " + error);
+        // The records the replay runs: the first `tokens` decode records and every record before them.
+        if (!cache::simulate(cache::trace_head(trace, tokens), sc, sim, error)) return finish("simulate: " + error);
         have_sim = true;
     }
 

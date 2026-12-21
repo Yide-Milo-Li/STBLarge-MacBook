@@ -37,6 +37,7 @@
 #include "metal/compute/dense.h"
 #include "metal/compute/dispatcher.h"
 #include "metal/engine/row_reader.h"
+#include "metal/engine/session_state.h"
 #include "metal/weights/store.h"
 #include "models/qwen4_moe/metal/decode_weights.h"
 #include "models/qwen4_moe/metal/expert_stream.h"
@@ -123,6 +124,7 @@ struct DecodeLayout {
 // One submission of a token.
 struct DecodeBatchTime {
     uint32_t layer = 0;     // the layer the batch begins; the layer count for the head
+    uint8_t part = 0;       // 0: whole layer or head; 1: split QSA front; 2: split QSA back
     float gpu_us = 0.0f;    // the command buffer's GPU time
     float wall_us = 0.0f;   // commit through completion
     float encode_us = 0.0f; // begin through the last encode
@@ -184,6 +186,10 @@ public:
     // A new sequence: position 0, zeroed recurrent states and rings.
     void restart();
     uint64_t position() const { return position_; }
+    // Between steps only. A load checks the entire session before replacing any state.
+    size_t state_size() const;
+    size_t save_state(void *dst, size_t capacity) const;
+    void load_state(const void *src, size_t length);
 
     // Feeds one token at the next position. `next` is the first largest logit. On failure
     // `error` names the position, the layer and the stage (rows, encode, commit, wait, release,
@@ -272,6 +278,8 @@ private:
 
     bool bind_weights(std::string &error);
     bool lay_out(std::string &error);
+    stbl::metal::engine::SessionState session(size_t positions) const;
+    uint64_t model_id_ = 0;
     stbl::metal::compute::DeviceSpan at(uint64_t offset) const { return {&work_, offset}; }
     MoeSublayerShape moe_shape() const;
 
@@ -288,7 +296,7 @@ private:
 
     // Begins, encodes, commits and waits for one batch. `reads_slots` batches hold the routed
     // experts of the layer before `layer` and are rebuilt once after an f11_binding refusal.
-    bool submit(uint32_t layer, bool reads_slots, const Encode &encode, DecodeTokenReport &report, std::string &error);
+    bool submit(uint32_t layer, uint8_t part, bool reads_slots, const Encode &encode, DecodeTokenReport &report, std::string &error);
     bool fail(uint32_t layer, const char *stage, const std::string &why, std::string &error, bool uncertain = false);
 
     const stbl::metal::compute::Dispatcher &disp_;

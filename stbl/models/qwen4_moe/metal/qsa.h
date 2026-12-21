@@ -136,6 +136,7 @@ uint64_t parallel_qsa_bytes(uint32_t max_entries);
 // After encode_qsa_front, encode selection if needed, attention by block
 // and the output projection. No earlier submission may use the workspace.
 // Its first uint32_t holds the compact entry count after completion.
+// A zero count signals a non-finite indexer score. Discard the batch's output.
 bool encode_parallel_qsa(const stbl::metal::compute::Dispatcher &d, stbl::metal::compute::CommandBatch &batch,
                          const ModelShape &shape, const QsaView &view, const stbl::metal::compute::DeviceSpan &workspace,
                          stbl::metal::compute::ComputeError &err);

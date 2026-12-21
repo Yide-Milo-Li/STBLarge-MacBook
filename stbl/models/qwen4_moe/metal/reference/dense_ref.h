@@ -118,14 +118,14 @@ inline uint32_t gdn_channels(const ModelShape &s) {
 
 // The causal convolution over this position's input x and the three before it, then SiLU:
 // out[c] = B(silu(B((((0 + h0 w0) + h1 w1) + h2 w2) + x w3))), products and sums in FP32
-// without contraction. history holds kConvHistory rows of gdn_channels words, the input of
-// position p in row p % kConvHistory; rows of positions before 0 read as zero. w is
+// without contraction. history holds ring_rows rows of gdn_channels words, the input of
+// position p in row p % ring_rows. Rows of positions before 0 read as zero. w is
 // [channels][4]. The caller stores x into the history after the call.
 void gdn_conv(const ModelShape &s, const uint16_t *x, const uint16_t *w, const uint16_t *history,
-              int64_t pos, uint16_t *out);
+              int64_t pos, uint16_t *out, uint32_t ring_rows = kConvHistory);
 // The same before the last rounding: silu[c] = silu(B(the sum)).
 void gdn_conv_silu(const ModelShape &s, const uint16_t *x, const uint16_t *w, const uint16_t *history,
-                   int64_t pos, float *silu);
+                   int64_t pos, float *silu, uint32_t ring_rows = kConvHistory);
 
 // What the recurrence reads for one position.
 struct GdnInputs {
@@ -296,14 +296,14 @@ struct PleTrace {
 //   V = B(gate * val); U = norm(V) with the conv norm
 //   conv = B(fma chain over taps 0..3 of U(pos - 9 + 3 tap) * w[tap], from 0)
 //   x = B(x + B(V + B(silu(conv))))
-// key is [streams * hidden] (key_proj's output), val [hidden]. ring holds kPleRing rows of
-// streams * hidden words, U of position p in row p % kPleRing; this call writes row pos.
+// key is [streams * hidden] (key_proj's output), val [hidden]. ring holds ring_rows rows of
+// streams * hidden words, U of position p in row p % ring_rows. This call writes row pos.
 // With `given`, the update starts from its inverse RMS, sigmoid and SiLU values instead of the
 // reference's own (a device's are within a few ULP). `trace` then still takes the reference's
 // own values of those functions, at the arguments this run gave them.
 void ple_update(const ModelShape &s, uint16_t *x, const uint16_t *key, const uint16_t *val,
                 const uint16_t *norm_key, const uint16_t *norm_query, const uint16_t *norm_conv,
                 const uint16_t *conv_w, uint16_t *ring, int64_t pos, PleTrace *trace = nullptr,
-                const PleTrace *given = nullptr);
+                const PleTrace *given = nullptr, uint32_t ring_rows = kPleRing);
 
 }  // namespace stbl::models::qwen4_moe::metal::reference

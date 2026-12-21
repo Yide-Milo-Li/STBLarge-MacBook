@@ -154,6 +154,28 @@ std::vector<DecodeTensor> decode_tensors(const ModelShape &s) {
     return table;
 }
 
+std::vector<DecodeTensor> mtp_tensors(const ModelShape &s) {
+    const uint32_t d = s.hidden;
+    std::vector<DecodeTensor> table = {
+        {"mtp.pre_fc_norm_embedding.weight", WeightKind::kRaw, {d}},
+        {"mtp.pre_fc_norm_hidden.weight", WeightKind::kRaw, {s.streams * d}},
+        {"mtp.fc_embedding.weight", WeightKind::kRaw, {d, d}},
+        {"mtp.fc_hidden.weight", WeightKind::kRaw, {d, d}},
+    };
+    // One QSA layer and its mixer. PLE is absent, the embedding and head are shared,
+    // and only the experts have entries in a converted store.
+    ModelShape block = s;
+    block.qsa = {true};
+    block.ple_layer = 1;
+    for (auto t : decode_tensors(block)) {
+        if (t.kind == WeightKind::kEmbedding || t.name == "lm_head.weight") continue;
+        t.name.replace(0, sizeof("model.language_model.") - 1, "mtp.");
+        if (t.kind == WeightKind::kResident) t.kind = WeightKind::kRaw;
+        table.push_back(std::move(t));
+    }
+    return table;
+}
+
 bool check_tensor(const DecodeTensor &t, const SourceTensorInfo &a, ComputeError &err) {
     const auto &dims = t.shape;
     const bool hash = t.kind == WeightKind::kHash;

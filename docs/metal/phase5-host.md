@@ -1,0 +1,62 @@
+# Phase 5 host checks
+
+The CPU reference can run up to eight positions per forward and drop any suffix of its last forward. The Metal library now exposes the nine calls that the server needed for single-session text generation with `STBL_DSPARK=0`. Its device path still feeds one position at a time. It cannot yet drop a suffix, batch a prompt on the GPU or draft a token.
+
+## What the drivers need
+
+- [The CUDA entry points](../../stbl/core/engine_api.cu) limit `stbl_step_n` to eight positions. [The rollback](../../stbl/core/engine_rollback.cu) trims the last batch, the pending recurrence and the token history. [A save](../../stbl/core/state.cu) folds pending positions and flushes the drafter. Loading clears the rollback window.
+- [The draft rule](../../stbl/core/spec.cu) starts with zero drafts. It can stop there. In tests, [run.py](../../stbl/run.py), [bench_suite.py](../../scripts/bench_suite.py) and [serve.py](../../stbl/serve.py) each verified one position and advanced even when the stand-in returned zero. The default contexts in `run.py` and `stblarge run` are 4,096 and 32,768.
+- `DraftCal` compiled and ran in a C++17 translation unit with `<algorithm>` and `<math.h>`. The full `Drafter` interface depends on engine types including `ExpertGroup`. Its defining header also declares functions with `cudaStream_t`. The calibration can be reused independently.
+- The Python server uses full logits for seeded sampling. The library returns zero from `stbl_head_screen_mode`. An image request and `--parallel 2` are refused, as are `STBL_QW_LEAF` and `STBL_PF_FAST` at open. On a host without procfs, the existing unavailable RSS value is zero.
+
+## Draft inventory and cost
+
+[The inventory](../../stbl/models/qwen4_moe/metal/model_shape.cpp) follows the BF16 loader in [mtp.cu](../../stbl/models/qwen4_exp/mtp.cu). The host fixture predicts 31 tensors under `mtp.`, including two expert tensors. The other 29 occupy 106,636,800 bytes. Adding eight F11 slots of 4,374,528 bytes and one 4,096-byte embedding row gives 141,637,120 bytes per step if each is read once. Scoring adds 4,096 bytes per BF16 vocabulary row, up to 1,017,118,720 bytes. These are weight counts. Traffic also depends on reuse and attention length.
+
+For a draft layer retaining raw index keys, each position adds 2,048 bytes for K and V and 256 for its raw key. Each completed group of four adds 256 bytes for its pooled key. That averages 2,368 bytes per position before alignment. The current single-step Metal decoder instead holds the index projections in a four-row ring.
+
+[The cost calculator](../../tests/metal/decode/forward_cost.py) takes milliseconds. For a width of n, the forward costs fixed overhead + dense[n] + head[n] + pair cost × routed pairs + miss cost × demand misses. Each of the n − 1 draft steps adds its own cost. A final short window uses its actual width. A rejected suffix still incurs its compute and read costs. These scenarios assume the captured sequence's routes, so they cannot predict cache pollution from different rejected tokens.
+
+If each draft is accepted with conditional probability p, expected tokens per full round are 1 + p + … + pⁿ⁻¹. A round pays only below that number times the single-step time on the same machine. Using 44 ms as a rounded [Phase 4 warm Pro baseline](phase4-m5pro-decode.md), a full eight-position round must finish below 62.85 ms at p = 0.3, 108.15 ms at 0.6 or 250.59 ms at 0.9. With all experts preloaded set the miss price to zero and multiply the machine's own single-step time by 1.4285, 2.4580 or 5.6953. No multi-column timing or acceptance rate has been measured here.
+
+## Host verification
+
+Run from the repository root with C++17, Python and the project's Python runtime dependencies. These ran on Linux under WSL with g++ 13. The cache Makefile builds with `clang++` unless `CXX` is given, and the Mac's clang has not built this code.
+
+```sh
+make -C stbl/metal/cache CXX=g++ test-host test-sanitize
+make -C stbl/metal/engine CXX=g++ test-host test-sanitize test-reference test-reference-sanitize
+make -C stbl/metal/engine CXX=g++ test-rows test-rows-sanitize test-suite-entry test-server-entry test-suite-session
+```
+
+- [The reference test](../../tests/metal/decode/test_host_decode.cpp) compares every recorded stage of 40 positions across widths 1 through 8 on a five-layer fixture. It checks every two-part split and all 264 combinations of width, retained count and six starting positions. Dropped inputs differ from the continuation. The checks cross the index budget, pooled group boundaries and both ring wraps. A save after a partial rollback folds only the surviving GDN inputs. A load that follows a forward ends it: a rollback is then refused.
+- [The cache test](../../tests/metal/cache/test_cache.cpp) holds two disjoint sets of 64 experts and eight additional pins. It checks quarantine and tests manifest order, duplicates, invalid keys, cold insertion, CRC failure and a full cache. The default stream still budgets one position per route.
+- [The server test](../../tests/metal/decode/test_server_entry.py) runs `serve.Engine` over a stand-in whose available symbols come from the Metal source. It exercises streamed tokens, a session switch, seeded sampling and a manifest round trip. Removing each new binding in turn fails construction before open.
+- [The C API test](../../tests/metal/decode/test_api.cpp) ran with a CPU stand-in for Metal and a four-layer converted fixture. Snapshots at positions 3 and 13 straddle its indexer budget of 8. The test compares continued tokens, full logits and serialized state, including reload into a different fitting context. A second model that never ran the sequence loads the session, takes one step and saves the same bytes as the first, which covers the blocks one step's logits do not read. Before the reload the first model feeds another token at position 0, so every saved row is overwritten, and a rollback is refused after the reset and after the load. The test checks that a malformed file leaves the current sequence intact. The Metal format uses a layout checksum, catalog identity and CRC32C. It rejects CUDA sessions and omits future rows. The reference uses a separate layout.
+- All 15 [no-GPU commands](../../CONTRIBUTING.md#tests) passed in WSL. Passing an ignored SIGINT into the old test children reproduced the seven interrupt failures, including the download stub falling through to `KeyError: 'sleep'`. Both CLI suites passed with that same inherited disposition after restoring the handler in the children. The launch conditions of the earlier Mac run remain unconfirmed.
+
+To reproduce the synthetic route check, run the following with seeds 1, 2 and 3. The prompt warms the cache separately. The output counts the union of experts per layer in first-use order and all pairs in the non-overlapping decode windows, including the short tail.
+
+```sh
+B=stbl/build/metal/cache
+for seed in 1 2 3; do
+    "$B/trace_tool" synth --out "$B/$seed.trace" --shape 40,256,8 --prefill 43 --decode 2048 --seed "$seed" --reuse 0.4
+    "$B/cache_sim" forwards --trace "$B/$seed.trace" --capacities 2048,3072,4096,5120,6144,6857,10240 --json "$B/$seed.json"
+done
+```
+
+These synthetic runs exercised 168 width and capacity combinations. At width eight each layer had 64 pairs and averaged 30.42 to 30.51 distinct experts. The simulator models LRU without prefetch. A cache with 10,240 slots still has to load a key the first time it appears.
+
+These traces check the simulator and are no input for the cost model. At 5,120 slots and width one they miss 35.8 to 36.1 lookups a token, where the [device missed 9.9](phase4-m5pro-decode.md) on real routes. The shared experts per layer follow from the `--reuse` value chosen here. Both numbers have to come from the three captured traces.
+
+To price a run, supply a JSON file with `step`, `fixed`, `pair`, `miss` and `draft` in milliseconds and arrays `dense` and `head` of eight times each, in width order.
+
+```sh
+python3 tests/metal/decode/forward_cost.py "$B/1.json" prices.json
+```
+
+## Mac checks still open
+
+Verify the real MTP inventory with `make -C stbl/metal/engine test-mtp-headers CKPT="$CKPT"`. Match all three original trace files to the SHA-256 values in the [decode archive](phase4-m5pro-decode.json) before running the same simulator command on each. Check the installed Transformers implementation for a draft reference. Measure the column kernels, the restricted head and the full forward before choosing the order of draft and prefill work.
+
+Run `make -C stbl/metal/engine test-state CKPT="$CKPT" IDS="$IDS"` with at least 16 token IDs and repeat the CLI tests on macOS. The real checkpoint still needs a continuation beyond the indexer's 2,048-token budget, a no-draft CLI run and a live server session. Device rollback, fault injection with eight columns and bit equality against single-position Metal kernels remain open.

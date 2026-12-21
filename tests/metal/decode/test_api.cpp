@@ -28,28 +28,7 @@
 #include "models/qwen4_moe/metal/model_shape.h"
 #include "models/qwen4_moe/metal/reference/host_decode.h"
 
-extern "C" {
-struct stbl_model;
-stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, int errlen);
-void stbl_close(stbl_model *m);
-int stbl_step(stbl_model *m, int token, float *logits);
-int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *next);
-int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits);
-int stbl_rollback(stbl_model *m, int keep);
-int stbl_rollback_path(stbl_model *m, int keep, int leaf, int k, int miss);
-int stbl_draft(stbl_model *m, int token, int *ids, float *conf);
-int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, double s, double draft_s);
-int stbl_draft_lazy(const stbl_model *m);
-int stbl_draft_leaf(const stbl_model *m, int *depth, int *token);
-void stbl_draft_alt(const stbl_model *m, int *alt);
-void stbl_draft_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses);
-int stbl_vocab(const stbl_model *m);
-const char *stbl_error(const stbl_model *m);
-void stbl_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses);
-int stbl_timing(const stbl_model *m, double *sec, int n);
-void stbl_prefetch(const stbl_model *m, uint64_t *out);
-void stbl_lookahead(const stbl_model *m, uint64_t *out);
-}
+#include "stbl.h"
 
 using namespace stbl::models::qwen4_moe::metal;
 namespace ref = stbl::models::qwen4_moe::metal::reference;
@@ -99,6 +78,78 @@ struct Opened {
 
 }  // namespace
 
+static std::vector<uint8_t> save(stbl_model *m) {
+    std::vector<uint8_t> bytes(stbl_state_size(m));
+    check(!bytes.empty() && stbl_state_save(m, bytes.data(), bytes.size()) == int64_t(bytes.size()), "state_save");
+    return bytes;
+}
+
+static void test_state(const std::string &ckpt, const std::vector<int> &ids, int pos) {
+    std::vector<uint8_t> saved, after;
+    std::vector<uint64_t> keys;
+    int next;
+    std::vector<float> logits;
+    {
+        Opened a(ckpt, pos + 2, 64);
+        auto *m = a.m;
+        check(stbl_pos(m) == 0 && !stbl_head_screen_mode(m), "initial position and screen");
+        check(stbl_prefill(m, ids.data(), pos, nullptr) >= 0 && stbl_pos(m) == pos, "state prefill");
+        saved = save(m);
+        check(stbl_state_save(m, saved.data(), saved.size() - 1) < 0, "short destination");
+        logits.resize(stbl_vocab(m));
+        next = stbl_step(m, ids[pos], logits.data());
+        after = save(m);
+        check(next >= 0 && stbl_pos(m) == pos + 1, "step after save");
+        const auto reject = [&](const void *data, size_t len, const char *why) {
+            check(stbl_state_load(m, data, len) < 0 && has(stbl_error(m), why), std::string("bad session: ") + why);
+            check(stbl_pos(m) == pos + 1 && save(m) == after, "a failed load changed the sequence");
+        };
+        reject(saved.data(), saved.size() - 1, "size");
+        reject(nullptr, 0, "short");
+        auto bad = saved;
+        bad.back() ^= 1;
+        reject(bad.data(), bad.size(), "CRC");
+        bad = saved;
+        bad[bad.size() / 2] ^= 1;
+        reject(bad.data(), bad.size(), "CRC");
+        bad = saved;
+        bad[16] ^= 1;
+        reject(bad.data(), bad.size(), "model");
+        memcpy(bad.data(), "STBLSES2", 8);
+        reject(bad.data(), bad.size(), "CUDA");
+        keys.resize(stbl_cache_keys(m, nullptr, 0));
+        check(!keys.empty() && stbl_cache_keys(m, keys.data(), keys.size()) == int(keys.size()), "manifest");
+        stbl_reset(m);
+        check(!stbl_pos(m) && stbl_cache_keys(m, nullptr, 0) == int(keys.size()), "reset lost the cache");
+        // The step before the reset left one position a rollback could keep.
+        check(stbl_rollback(m, 1) < 0, "a rollback kept a position of the sequence before the reset");
+        // Another token at position 0: every row a session holds now differs from the saved
+        // one, and the engine has a forward of one position again, which the load must forget.
+        check(stbl_step(m, (ids[0] + 1) % stbl_vocab(m), nullptr) >= 0 && stbl_pos(m) == 1, "step before the reload");
+        check(stbl_state_load(m, saved.data(), saved.size()) == 0 && stbl_pos(m) == pos, "reload");
+        check(stbl_rollback(m, 1) < 0, "a rollback kept a position of the forward before the load");
+        std::vector<float> got(logits.size());
+        check(stbl_step(m, ids[pos], got.data()) == next && !memcmp(got.data(), logits.data(), got.size() * 4)
+              && save(m) == after, "state, token or logits changed on continuation");
+    }
+    {
+        Opened b(ckpt, pos + 1, 64);
+        const int free = stbl_cache_free_slots(b.m);
+        check(stbl_cache_warm(b.m, keys.data(), keys.size()) == int(keys.size()), "cache warm");
+        check(stbl_cache_free_slots(b.m) == free - int(keys.size()), "free slots after warm");
+        check(!stbl_state_load(b.m, saved.data(), saved.size()), "another fitting context");
+        std::vector<float> got(logits.size());
+        check(stbl_step(b.m, ids[pos], got.data()) == next && !memcmp(got.data(), logits.data(), got.size() * 4),
+              "changed context changed the continuation");
+        // A model that never ran the sequence has only what the session carried. The logits of
+        // one step do not read every block: the index projections of an open group are read
+        // when the group closes, so the state after the step is compared as well.
+        check(save(b.m) == after, "a session loaded into another model continued to another state");
+    }
+    Opened small(ckpt, pos - 1, 64);
+    check(stbl_state_load(small.m, saved.data(), saved.size()) < 0 && has(stbl_error(small.m), "context"), "short context");
+}
+
 int main(int argc, char **argv) try {
     check(argc >= 3, "expected a checkpoint directory and a file of token IDs");
     const std::string ckpt = argv[1];
@@ -116,6 +167,19 @@ int main(int argc, char **argv) try {
     const int ctx = 16;
     check(ids.size() >= static_cast<size_t>(ctx), "the test takes 16 token IDs");
     if (any_shape) setenv("STBL_METAL_ANY_SHAPE", "1", 1);
+    stbl_reset(nullptr);
+    check(!stbl_state_size(nullptr) && !stbl_pos(nullptr) && !stbl_cache_keys(nullptr, nullptr, 0) &&
+          !stbl_cache_free_slots(nullptr), "empty session counters");
+    check(stbl_state_save(nullptr, nullptr, 0) < 0 && stbl_state_load(nullptr, nullptr, 0) < 0 &&
+          stbl_cache_warm(nullptr, nullptr, 0) < 0, "null session accepted");
+    for (const char *opt : {"STBL_QW_LEAF", "STBL_PF_FAST"}) {
+        char why[256] = {};
+        setenv(opt, "1", 1);
+        check(!stbl_open(ckpt.c_str(), ctx, 64, why, sizeof why) && has(why, opt), opt);
+        unsetenv(opt);
+    }
+    test_state(ckpt, ids, 3);
+    test_state(ckpt, ids, 13);
 
     // What cannot open says why and leaves nothing behind.
     char err[512] = "";
@@ -131,6 +195,30 @@ int main(int argc, char **argv) try {
     char pattern[] = "/tmp/stbl_api.XXXXXX";
     check(mkdtemp(pattern) != nullptr, "mkdtemp");
     const std::string dir = pattern, dump_path = dir + "/streams", routes_path = dir + "/routes";
+
+    // Null model and null output pointer guards.
+    check(stbl_step(nullptr, ids[0], nullptr) == -1 && stbl_vocab(nullptr) == 0 && has(stbl_error(nullptr), "null"),
+          "null model guards");
+    check(stbl_timing(nullptr, nullptr, 9) == 0, "stbl_timing null model");
+    stbl_stats(nullptr, nullptr, nullptr);
+    stbl_draft_stats(nullptr, nullptr, nullptr);
+    stbl_prefetch(nullptr, nullptr);
+    stbl_lookahead(nullptr, nullptr);
+    uint64_t zero_pf[4] = {9, 9, 9, 9};
+    stbl_prefetch(nullptr, zero_pf);
+    for (uint64_t value : zero_pf) check(value == 0, "stbl_prefetch null model");
+    uint64_t zero_la[4] = {9, 9, 9, 9};
+    stbl_lookahead(nullptr, zero_la);
+    for (uint64_t value : zero_la) check(value == 0, "stbl_lookahead null model");
+
+    // Opening STBL_DUMP with an unwritable STBL_DUMP_ROUTES fails cleanly and closes STBL_DUMP.
+    const std::string leak_dump = dir + "/leak_streams";
+    setenv("STBL_DUMP", leak_dump.c_str(), 1);
+    setenv("STBL_DUMP_ROUTES", (dir + "/missing/routes").c_str(), 1);
+    err[0] = 0;
+    check(stbl_open(ckpt.c_str(), ctx, 64, err, sizeof err) == nullptr && has(err, "STBL_DUMP_ROUTES"),
+          "unwritable STBL_DUMP_ROUTES opened");
+    unlink(leak_dump.c_str());
 
     // Model A: a prompt of five through stbl_prefill, six single steps, three positions in one
     // stbl_step_n, then steps to the end of the context. Its dumps are kept.
@@ -152,6 +240,18 @@ int main(int argc, char **argv) try {
         check(stbl_step(m, -1, logits[0].data()) == -1, "a negative token was taken");
         check(stbl_step_n(m, ids.data(), 0, nullptr, nullptr) == -1 && has(stbl_error(m), "bad position count"), "no positions were taken");
         check(stbl_step_n(m, ids.data(), ctx + 1, nullptr, nullptr) == -1 && has(stbl_error(m), "context full"), "more positions than the context were taken");
+        // Regression: validate context bounds before allocating, and reject null token arrays.
+        check(stbl_prefill(m, ids.data(), 1 << 28, nullptr) == -1 && has(stbl_error(m), "context full"),
+              "oversized prefill count did not fail with context full");
+        check(stbl_step_n(m, nullptr, 1, nullptr, nullptr) == -1 && has(stbl_error(m), "no tokens"),
+              "stbl_step_n accepted null tokens");
+        check(stbl_prefill(m, nullptr, 1, nullptr) == -1 && has(stbl_error(m), "no tokens"),
+              "stbl_prefill accepted null tokens");
+        check(stbl_timing(m, nullptr, 9) == 9, "stbl_timing null buffer");
+        stbl_stats(m, nullptr, nullptr);
+        stbl_draft_stats(m, nullptr, nullptr);
+        stbl_prefetch(m, nullptr);
+        stbl_lookahead(m, nullptr);
 
         next[4] = stbl_prefill(m, ids.data(), 5, logits[4].data());
         check(next[4] >= 0, std::string("stbl_prefill: ") + stbl_error(m));
@@ -180,6 +280,8 @@ int main(int argc, char **argv) try {
         stbl_draft_alt(m, d);
         stbl_draft_stats(m, &dh, &dm);
         check(dh == 0 && dm == 0, "stbl_draft_stats");
+        double leaf_counts[11] = {};
+        check(stbl_leaf_stats(m, leaf_counts, 11) == 0, "stbl_leaf_stats");
 
         uint64_t hits = 0, misses = 0, pf[4] = {9, 9, 9, 9}, la[4] = {9, 9, 9, 9};
         double sec[16] = {};
@@ -264,6 +366,20 @@ int main(int argc, char **argv) try {
         check(hits == found && misses == loaded && found + loaded == (lookups / ctx) * (n + 1),
               "long prefill changed expert lookups");
         std::cout << "PASS 64-token prefill and continuation match all-row decode\n";
+    }
+
+    // Model C, for a small model only: more slots than the model has experts. Every expert is
+    // loaded at open, so no lookup of the same tokens misses, and the predictions are the same.
+    if (any_shape) {
+        Opened c(ckpt, ctx, 1 << 20);
+        std::vector<int> nx(ctx, -1);
+        check(stbl_step_n(c.m, ids.data(), ctx, nullptr, nx.data()) == 0, std::string("stbl_step_n: ") + stbl_error(c.m));
+        for (int pos = 4; pos < ctx; ++pos) {
+            check(nx[pos] == next[pos], "the prediction at position " + std::to_string(pos) + " depends on the experts being resident");
+        }
+        uint64_t hits = 0, misses = 0;
+        stbl_stats(c.m, &hits, &misses);
+        check(misses == 0 && hits == lookups, "a model with every expert resident read " + std::to_string(misses) + " experts on demand");
     }
 
     // The dumps: every layer of every position, in order.

@@ -59,7 +59,7 @@ static void test_bindings() {
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 2);
+    assert(argc == 2 || argc == 3);
     test_bindings();
     test_bf16_metadata();
     CkptMeta g;
@@ -68,6 +68,21 @@ int main(int argc, char **argv) {
     ModelShape s;
     ComputeError err;
     assert(model_shape(g, s, err));
+    if (argc == 3) {
+        assert(std::string(argv[2]) == "--mtp");
+        std::set<std::string> names;
+        uint32_t experts = 0;
+        for (const auto &t : mtp_tensors(s)) {
+            assert(t.name.rfind("mtp.", 0) == 0 && names.insert(t.name).second);
+            assert(t.kind == WeightKind::kRaw || t.kind == WeightKind::kExpert);
+            if (t.kind == WeightKind::kExpert) ++experts;
+            std::cout << t.name << " BF16";
+            for (auto n : t.shape) std::cout << ' ' << n;
+            std::cout << '\n';
+        }
+        assert(names.size() == 31 && experts == 2);
+        return 0;
+    }
     assert(s.ple_layer == 1 && s.qsa.size() == 40 && s.lowrank == 256);
     assert(s.eps == 1e-6f && s.rope_theta == 10000000 && s.rotary_dim == 64);
     for (size_t i = 0; i < s.qsa.size(); ++i) assert(s.qsa[i] == (i % 4 == 3));

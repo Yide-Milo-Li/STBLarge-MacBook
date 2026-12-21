@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "metal/compute/reference.h"
+#include "models/qwen4_moe/metal/forward_routes.h"
 #include "models/qwen4_moe/metal/reference/dense_ref.h"
 #include "models/qwen4_moe/metal/reference/host_decode.h"
 #include "models/qwen4_moe/metal/route_select.h"
@@ -623,6 +624,9 @@ static void test_checkpoint(const Model &m, const Recorder &recorder, const Sequ
         const std::string base = std::string(tool) + " --ckpt " + dir + " --ids " + dir + "/ids.txt --any-shape --stages stream,routes,route_weights,logits,qsa_tokens";
         CHECK(system((base + " --threads 2 --out " + dir + "/tool.bin > " + dir + "/tool.log").c_str()) == 0);
         check_file(dir + "/tool.bin");
+        CHECK(system((base + " --forward 8 --out " + dir + "/batch.bin > " + dir + "/batch.log").c_str()) == 0);
+        check_file(dir + "/batch.bin");
+        CHECK(system((base + " --forward 9 --out " + dir + "/bad.bin 2> " + dir + "/width.log").c_str()) != 0);
         CHECK(system((base + " --force " + dir + "/force.bin --force-from 2 --out " + dir + "/forced.bin > " + dir + "/forced.log").c_str()) == 0);
         check_file(dir + "/forced.bin");
         const auto log_has = [&](const std::string &name, const std::string &text) {
@@ -691,6 +695,107 @@ static void test_checkpoint(const Model &m, const Recorder &recorder, const Sequ
     std::filesystem::remove_all(dir);
 }
 
+static void test_forwards(Model &m, const std::vector<int64_t> &ids, const Recorder &serial, const std::vector<Words> &logits) {
+    static_assert(kForwardWidth == HostDecoder::kMaxPositions);
+    RouteSelection routes[8];
+    for (uint32_t j = 0; j < 8; ++j) {
+        routes[j].top_k = 8;
+        for (uint32_t r = 0; r < 8; ++r) routes[j].expert_ids[r] = j * 8 + r;
+    }
+    CHECK(forward_routes(routes, 8).size() == 64);
+    routes[7].expert_ids[6] = 3;
+    const auto plan = forward_routes(routes, 8);
+    CHECK(plan.size() == 63 && plan[3].pairs.size() == 2 && plan[3].pairs.back().column == 7 &&
+          plan[3].pairs.back().rank == 6 && plan.back().id == 63);
+    HostDecoder decoder;
+    std::string err;
+    CHECK(decoder.open(m.s, m.weights, 1, err));
+    std::vector<StepResult> rows;
+    StepResult one;
+    std::vector<std::vector<uint8_t>> states;
+    states.push_back(decoder.save_state(42));
+    for (auto token : ids) {
+        CHECK(decoder.step(token, one, nullptr, err));
+        states.push_back(decoder.save_state(42));
+    }
+    decoder.restart();
+    CHECK(!decoder.forward(nullptr, 1, rows, nullptr, err));
+    CHECK(!decoder.forward(ids.data(), 0, rows, nullptr, err));
+    CHECK(!decoder.forward(ids.data(), 9, rows, nullptr, err));
+    auto chunk = [&](size_t start, size_t count, Recorder *record) {
+        CHECK(decoder.forward(ids.data() + start, count, rows, record, err));
+        CHECK(decoder.position() == int64_t(start + count) && rows.size() == count);
+        for (size_t j = 0; j < count; ++j) {
+            CHECK(rows[j].logits == logits[start + j]);
+            CHECK(rows[j].next == greedy_token(logits[start + j].data(), m.s.vocab));
+        }
+    };
+    for (size_t n = 1; n <= 8; ++n) {
+        decoder.restart();
+        Recorder recorder;
+        for (size_t p = 0; p < ids.size(); p += n) chunk(p, std::min(n, ids.size() - p), &recorder);
+        CHECK(recorder.stages.size() == serial.stages.size());
+        for (const auto &[key, e] : serial.stages) {
+            const auto it = recorder.stages.find(key);
+            CHECK(it != recorder.stages.end() && it->second.type == e.type && it->second.bytes == e.bytes);
+        }
+        for (size_t cut = 1; cut < n; ++cut) {
+            decoder.restart();
+            chunk(0, cut, nullptr);
+            chunk(cut, n - cut, nullptr);
+            chunk(n, 8, nullptr);
+        }
+        // Change every discarded input. Replaying the same suffix would hide
+        // stale pooled keys and overwritten rows at a ring wrap.
+        for (size_t start : {0u, 3u, 7u, 10u, 16u, 19u}) {
+            for (size_t keep = 0; keep <= n; ++keep) {
+                decoder.restart();
+                for (size_t p = 0; p < start; p += 8) chunk(p, std::min<size_t>(8, start - p), nullptr);
+                auto trial = ids;
+                for (size_t p = start + keep; p < start + n; ++p) trial[p] = (ids[p] + 1) % m.s.vocab;
+                CHECK(decoder.forward(trial.data() + start, n, rows, nullptr, err));
+                const int64_t bad[] = {0, m.s.vocab};
+                CHECK(!decoder.forward(bad, 2, rows, nullptr, err));
+                CHECK(!decoder.rollback(n + 1, err));
+                CHECK(decoder.rollback(keep, err));
+                CHECK(!decoder.rollback(keep + 1, err));
+                const size_t pos = start + keep;
+                CHECK(decoder.position() == int64_t(pos));
+                CHECK(decoder.step(ids[pos], one, nullptr, err));
+                CHECK(one.logits == logits[pos]);
+                CHECK(!decoder.rollback(1, err));
+                chunk(pos + 1, 8, nullptr);
+                CHECK(decoder.save_state(42) == states[pos + 9]);
+            }
+        }
+    }
+    puts("checked widths 1..8, every split, all 264 rollbacks and their continuations");
+    for (size_t prefix : {0u, 7u, 11u, 17u}) {
+        decoder.restart();
+        for (size_t p = 0; p < prefix; p += 8) chunk(p, std::min<size_t>(8, prefix - p), nullptr);
+        chunk(prefix, 8, nullptr);
+        CHECK(decoder.rollback(3, err));
+        const auto saved = decoder.save_state(42);
+        CHECK(!decoder.rollback(1, err));
+        chunk(prefix + 3, 8, nullptr);
+        const auto after = decoder.save_state(42);
+        decoder.restart();
+        for (size_t p = 0; p < prefix + 3; ++p) CHECK(decoder.step(ids[p], one, nullptr, err));
+        CHECK(decoder.save_state(42) == saved);
+        decoder.restart();
+        decoder.load_state(42, saved);
+        chunk(prefix + 3, 8, nullptr);
+        CHECK(decoder.save_state(42) == after);
+        // A load ends the forward before it: none of its positions can be kept or dropped.
+        decoder.load_state(42, saved);
+        chunk(prefix + 3, 8, nullptr);
+        decoder.load_state(42, saved);
+        CHECK(!decoder.rollback(1, err) && decoder.position() == int64_t(prefix + 3));
+        chunk(prefix + 3, 8, nullptr);
+        CHECK(decoder.save_state(42) == after);
+    }
+}
+
 int main(int argc, char **argv) {
     test_gemv();
     Model m;
@@ -722,6 +827,7 @@ int main(int argc, char **argv) {
         token = result.next;
     }
     CHECK(decoder.position() == count);
+    test_forwards(m, seq.tokens, recorder, all_logits);
     // The sequence state matters: the same token at two positions gives different logits.
     CHECK(seq.tokens[5] == seq.tokens[16] && all_logits[5] != all_logits[16]);
     // The indexer dropped groups: the last position attends to fewer tokens than it can see.

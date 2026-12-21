@@ -564,6 +564,52 @@ void test_free_only_prefetch() {
     r.touch(0, {6, 7});
 }
 
+void test_forward_leases() {
+    Rig r(3, 256);
+    std::string error;
+    CHECK(!r.make(config(135, 64, 2, 8), error));
+    r.must_make(config(136, 64, 2, 8));
+    std::vector<uint32_t> all;
+    for (uint32_t e = 0; e < 64; ++e) all.push_back(e);
+    RouteLease a, b, c;
+    CHECK(r.lease(0, all, a, error) && r.lease(1, all, b, error));
+    CHECK(r.lease(2, {0, 1, 2, 3, 4, 5, 6, 7}, c, error));
+    CHECK(r.cache->free_slots() == 0 && r.cache->stats().peak_pinned_slots == 136);
+    RouteLease extra;
+    CHECK(!r.lease(2, {8}, extra, error) && extra.empty());
+    r.cache->quarantine(a);
+    CHECK(r.cache->stats().quarantined_slots == 64);
+    r.cache->release(b);
+    r.cache->release(c);
+    CHECK(r.lease(2, all, extra, error));
+    for (const auto &s : extra.slots()) CHECK(r.holds(s));
+    r.cache->release(extra);
+}
+
+void test_manifest() {
+    Rig r(2, 8);
+    r.must_make(config(4, 2));
+    r.touch(0, {5, 6});
+    std::string error;
+    const uint64_t layer = uint64_t{1} << 32;
+    const uint64_t keys[] = {5, UINT64_MAX, 8, layer + 3, layer + 3, 2, 0};
+    CHECK(r.cache->warm(keys, 7, error) == 2);
+    CHECK(r.cache->warm(keys, 7, error) == 0 && r.cache->free_slots() == 0);
+    CHECK(r.cache->warm(nullptr, 1, error) == -1);
+    CHECK(r.cache->stats().lookups == 2 && r.cache->stats().evictions == 0);
+    CHECK(r.cache->manifest(nullptr, 0) == 4);
+    uint64_t out[4] = {};
+    CHECK(r.cache->manifest(out, 2) == 4 && out[0] == 6 && out[1] == 5 && !out[2]);
+    CHECK(r.cache->manifest(out, 4) == 4 && out[2] == layer + 3 && out[3] == 2);
+    r.touch(0, {0});
+    CHECK(r.find(0, 2) == kNoSlot && r.find(0, 5) != kNoSlot);
+    Rig bad(1, 8);
+    bad.must_make(config(4, 2));
+    bad.store.flip.insert(5);
+    CHECK_REFUSED(bad.cache->warm(keys, 1, error) >= 0, error, "crc");
+    CHECK(bad.cache->free_slots() == 4 && bad.cache->manifest(nullptr, 0) == 0);
+}
+
 void test_acquire_refusals() {
     Rig r(2, 8);
     r.must_make(config(4, 2, 1, 2));
@@ -1356,6 +1402,8 @@ int main(int argc, char **argv) {
     test_load_and_hit();
     test_reader_wakeup();
     test_free_only_prefetch();
+    test_manifest();
+    test_forward_leases();
     test_acquire_refusals();
     test_eviction_skips_pins();
     test_load_failures();
