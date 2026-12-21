@@ -445,10 +445,20 @@ static void write_checkpoint(const Model &m, const std::string &dir) {
         data.append(static_cast<const char *>(bytes), size);
         first = false;
     };
+    const bool mtp = m.weights.tensors.count("mtp.fc_embedding.weight");
+    std::map<std::string, std::string> shapes;
+    if (mtp) {
+        for (const auto &table : {decode_tensors(s), mtp_tensors(s)}) {
+            for (const auto &tensor : table) {
+                auto &shape = shapes[tensor.name];
+                for (auto dim : tensor.shape) shape += (shape.empty() ? "" : ",") + std::to_string(dim);
+            }
+        }
+    }
     for (const auto &[name, words] : m.weights.tensors) {
         const bool shard = name.find("shard_") != std::string::npos;
         const std::string shape = shard ? std::to_string(s.ngram_rows) + "," + std::to_string(s.hidden / 16) : std::to_string(words.size());
-        add(name, "BF16", shape, words.data(), words.size() * 2);
+        add(name, "BF16", mtp ? shapes.at(name) : shape, words.data(), words.size() * 2);
     }
     const std::string hash = m.layer(int(s.ple_layer)) + "ple.ple_embedding.";
     for (const auto &[name, values] : m.weights.ints) add(hash + name, "I64", std::to_string(values.size()), values.data(), values.size() * 8);
@@ -462,6 +472,7 @@ static void write_checkpoint(const Model &m, const std::string &dir) {
     index << "}}";
     std::ofstream(dir + "/model.safetensors.index.json") << index.str();
     config << "{\"model_type\": \"qwen4_moe\", \"architectures\": [\"Qwen4MoeForConditionalGeneration\"], \"text_config\": {"
+           << (mtp ? "\"mtp_num_hidden_layers\": 1, " : "")
            << "\"hidden_size\": " << s.hidden << ", \"vocab_size\": " << s.vocab << ", \"num_hidden_layers\": " << s.qsa.size()
            << ", \"num_experts\": " << s.experts << ", \"num_experts_per_tok\": " << s.top_k << ", \"moe_intermediate_size\": " << s.inter
            << ", \"shared_expert_intermediate_size\": " << s.shared_inter << ", \"hc_count\": 4, \"hc_lowrank\": " << s.lowrank
@@ -796,7 +807,215 @@ static void test_forwards(Model &m, const std::vector<int64_t> &ids, const Recor
     }
 }
 
+static void test_rule() {
+    using namespace stbl::metal::engine;
+    RuleConfig config;
+    config.dynamic = 0;
+    DraftRule rule(config);
+    const auto initial = rule.save();
+    auto r = rule.start({0.1, 0.01, 0}, 0);
+    CHECK(rule.try_first(r));
+    CHECK(rule.worth(r, 4, 0.01));
+    CHECK(rule.worth(r, 2, 0.01));
+    CHECK(!rule.worth(r, 0, 0.01));
+    rule.finish({4, 2, 5}, 2, 0.05);
+    const auto learned = rule.save();
+    DraftCal ref;
+    ref.start(config.intercept, config.slope);
+    ref.add(4, true);
+    ref.add(2, false);
+    ref.fit();
+    double words[DraftCal::kWords];
+    ref.save(words);
+    CHECK(learned.back() == 2 && std::equal(words, words + DraftCal::kWords, learned.begin() + 5));
+    rule.reset();
+    CHECK(rule.save() == initial);
+    rule.load(learned);
+    CHECK(rule.save() == learned);
+    auto bad = learned;
+    ++bad.back();
+    try { rule.load(bad); CHECK(false); } catch (const std::runtime_error &) {}
+    CHECK(rule.save() == learned);
+    for (int mode : {1, 2}) {
+        config.dynamic = mode;
+        config.step_seconds = 0.5;
+        DraftRule costly(config);
+        CHECK(!costly.try_first(costly.start({0.01, 0.001, 0}, 0)));
+        config.step_seconds = 0.0001;
+        DraftRule cheap(config);
+        CHECK(cheap.try_first(cheap.start({0.01, 0.001, 1}, 0)));
+    }
+}
+
+static void test_draft(Model &m) {
+    auto wide = m.s;
+    wide.vocab = 66000;
+    wide.eos = 65000;
+    CHECK(draft_rows(wide, {0, 8191, 65000, 65500}) == 8192);
+    CHECK(draft_rows(wide, {8192}) == 16384 && draft_rows(wide, {64999}) == wide.vocab);
+    const auto tie = draft_top_two({0xbf80, 0x4000, 0x4000});
+    CHECK(tie.token == 1 && tie.alternate == 2 && tie.margin == 0);
+    CHECK(draft_top_two({0x3f80, 0x7f80}).token == -1 && draft_top_two({1}).token == -1);
+    const auto &s = m.s;
+    const size_t d = s.hidden, all = d * s.streams;
+    MtpConfig cfg;
+    cfg.now = [] { return 0.0; };
+    std::string err;
+    HostDecoder serial, spec;
+    CHECK(serial.open(s, m.weights, 1, err));
+    std::vector<std::vector<uint32_t>> hints;
+    cfg.hint = [&](int64_t p, const auto &ids) {
+        CHECK(p >= 0 && ids.size() == s.top_k);
+        hints.push_back(ids);
+    };
+    CHECK(spec.open(s, m.weights, 1, err, {}, &cfg));
+    cfg.hint = {};
+    std::vector<DraftPrediction> guesses;
+    CHECK(!spec.draft(1, 7, guesses, err));
+    StepResult result;
+    Recorder main;
+    constexpr int anchor = 15;
+    for (int i = 0; i <= anchor; ++i) {
+        CHECK(serial.step(i, result, nullptr, err));
+        const auto want = result.logits;
+        CHECK(spec.step(i, result, &main, err) && result.logits == want);
+    }
+    const auto prefix = spec.save_state(42);
+    CHECK(hints.size() == anchor);
+    const int next = result.next;
+    CHECK(!spec.draft(-1, 7, guesses, err) && !spec.draft(next, 8, guesses, err));
+    CHECK(!serial.draft(next, 7, guesses, err));
+    unsigned calls[2] = {};
+    spec.set_route_sink([&](uint32_t g, uint32_t layer, const std::vector<uint32_t> &ids) {
+        CHECK(g < 2 && layer < (g ? 1 : s.qsa.size()) && ids.size() >= s.top_k);
+        ++calls[g];
+    });
+    Recorder rec;
+    CHECK(spec.draft(next, 7, guesses, err, nullptr, &rec));
+    CHECK(guesses.size() == 7 && calls[1] == 7 && !calls[0] && spec.save_state(42) == prefix);
+    const auto &w = m.weights;
+    ModelShape flat = s;
+    flat.streams = 1;
+    auto h = main.w(anchor, s.qsa.size() - 1, "stream");
+    auto selected = rec.i(anchor, 0, "qsa_tokens");
+    CHECK(selected.size() == s.index_budget && rec.has(anchor, 0, "qsa_scores") && rec.has(anchor, 0, "qsa_pooled"));
+    for (size_t k = 0; k < guesses.size(); ++k) {
+        const int pos = anchor + k, token = k ? guesses[k - 1].token : next;
+        if (k) selected.push_back(pos);
+        CHECK(rec.i(pos, 0, "qsa_tokens") == selected && rec.has(pos, 0, "qsa_iqk") == !k);
+        Words e(d), n(all), x;
+        flat.hidden = d;
+        hc_norm(flat, w.at(m.root + "embed_tokens.weight").data() + token * d, w.at("mtp.pre_fc_norm_embedding.weight").data(),
+                NormOrder::kColumns, e.data(), nullptr);
+        flat.hidden = all;
+        hc_norm(flat, h.data(), w.at("mtp.pre_fc_norm_hidden.weight").data(), NormOrder::kColumns, n.data(), nullptr);
+        const auto embed = gemv(w.at("mtp.fc_embedding.weight"), d, d, e);
+        for (size_t start = 0; start < all; start += d) {
+            const auto stream = gemv(w.at("mtp.fc_hidden.weight"), d, d, Words(n.begin() + start, n.begin() + start + d));
+            for (size_t i = 0; i < d; ++i) x.push_back(f32_to_bf16_rne(bf16_to_f32(embed[i]) + bf16_to_f32(stream[i])));
+        }
+        CHECK(rec.w(pos, 0, "mtp_feedback") == x);
+        h = rec.w(pos, 0, "stream");
+        auto logits = rec.w(pos, 1, "logits");
+        const auto &p = guesses[k];
+        CHECK(p.token == greedy_token(logits.data(), logits.size()));
+        const float best = bf16_to_f32(logits[p.token]);
+        logits[p.token] = 0xff7f;
+        CHECK(p.alternate == greedy_token(logits.data(), logits.size()) && p.margin == best - bf16_to_f32(logits[p.alternate]));
+    }
+    // Build the correct path independently. Inject the first mismatch at each
+    // depth, including no mismatch, and compare every surviving logit and byte.
+    std::vector<int64_t> path{next};
+    std::vector<StepResult> truth, rows;
+    std::vector<std::vector<uint8_t>> states{prefix};
+    HostDecoder clean;
+    CHECK(clean.open(s, m.weights, 1, err, {}, &cfg));
+    clean.load_state(42, prefix);
+    std::vector<std::vector<uint32_t>> expected_hints;
+    clean.set_route_sink([&](uint32_t g, uint32_t, const auto &ids) {
+        if (g == 1) expected_hints.push_back(ids);
+    });
+    for (int i = 0; i < 9; ++i) {
+        CHECK(clean.draft(path.back(), 1, guesses, err));
+        CHECK(serial.step(path.back(), result, nullptr, err));
+        truth.push_back(result);
+        CHECK(clean.step(path.back(), result, nullptr, err) && result.logits == truth.back().logits);
+        states.push_back(clean.save_state(42));
+        path.push_back(result.next);
+    }
+    for (size_t keep = 0; keep <= 8; ++keep) {
+        spec.load_state(42, prefix);
+        hints.clear();
+        CHECK(spec.draft(next, 7, guesses, err));
+        std::vector<int64_t> ids(path.begin(), path.begin() + 8);
+        for (size_t i = keep; i < ids.size(); ++i) ids[i] = (ids[i] + 1) % s.vocab;
+        CHECK(spec.forward(ids.data(), ids.size(), rows, nullptr, err));
+        for (size_t i = 0; i < keep; ++i) CHECK(rows[i].logits == truth[i].logits && rows[i].next == path[i + 1]);
+        if (keep && keep < 8) CHECK(rows[keep - 1].next != ids[keep]);
+        CHECK(spec.state_size() == states[8].size());
+        CHECK(spec.rollback(keep, err));
+        CHECK(spec.state_size() == states[keep].size());
+        Recorder after, expected;
+        CHECK(spec.draft(path[keep], 2, guesses, err, nullptr, &after));
+        CHECK(hints.size() == keep && expected_hints.size() >= keep &&
+              std::equal(hints.begin(), hints.end(), expected_hints.begin()));
+        CHECK(spec.save_state(42) == states[keep]);
+        clean.load_state(42, states[keep]);
+        CHECK(clean.draft(path[keep], 2, guesses, err, nullptr, &expected));
+        for (int i = 0; i < 2; ++i) CHECK(after.w(anchor + keep + i, 1, "logits") == expected.w(anchor + keep + i, 1, "logits"));
+        CHECK(spec.step(path[keep], result, nullptr, err) && result.logits == truth[keep].logits);
+    }
+    CHECK(calls[0] == 18 * s.qsa.size());
+    const stbl::metal::engine::VerifyPrice cheap{1, 0, 0}, costly{0, 1, 0};
+    spec.load_state(42, prefix);
+    CHECK(spec.draft(next, 7, guesses, err, &costly) && guesses.empty());
+    CHECK(spec.draft(next, 7, guesses, err, &cheap) && guesses.size() == 7);
+    std::vector<int64_t> ids{next};
+    for (auto g : guesses) ids.push_back(g.token);
+    CHECK(spec.forward(ids.data(), ids.size(), rows, nullptr, err));
+    size_t kept = 1;
+    while (kept < ids.size() && rows[kept - 1].next == ids[kept]) ++kept;
+    CHECK(spec.rollback(kept, err));
+    const auto learned = spec.save_state(42);
+    CHECK(learned != states[kept]);
+    clean.load_state(42, learned);
+    CHECK(clean.save_state(42) == learned);
+    for (bool damaged : {false, true}) {
+        auto input = learned;
+        if (damaged) input.back() ^= 1;
+        try {
+            clean.load_state(42, input, damaged ? 64 : 1);
+            CHECK(false);
+        } catch (const std::runtime_error &) {}
+        CHECK(clean.save_state(42) == learned);
+    }
+    CHECK(clean.draft(path[kept], 7, guesses, err, &cheap));
+    std::vector<DraftPrediction> resumed;
+    CHECK(spec.draft(path[kept], 7, resumed, err, &cheap) && resumed.size() == guesses.size());
+    for (size_t i = 0; i < std::min(resumed.size(), guesses.size()); ++i)
+        CHECK(guesses[i].token == resumed[i].token && guesses[i].margin == resumed[i].margin);
+    spec.restart();
+    clean.restart();
+    CHECK(spec.save_state(42) == clean.save_state(42));
+    cfg.norm_per_stream = true;
+    CHECK(clean.open(s, m.weights, 1, err, {}, &cfg));
+    try { clean.load_state(42, learned); CHECK(false); } catch (const std::runtime_error &) {}
+    CHECK(clean.position() == 0);
+    CHECK(clean.step(5, result, nullptr, err));
+    CHECK(clean.draft(result.next, 1, guesses, err, nullptr, &rec));
+    CHECK(rec.has(0, 0, "mtp_norm_h"));
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--draft")) {
+        Model m;
+        test_rule();
+        test_draft(m);
+        if (failures) return 1;
+        if (argc > 2) write_checkpoint(m, argv[2]);
+        puts("PASS draft feedback, anchor, seven predictions, every rollback depth, rule and reload");
+        return 0;
+    }
     test_gemv();
     Model m;
     HostDecoder decoder;

@@ -25,11 +25,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "models/qwen4_moe/metal/model_shape.h"
+#include "metal/engine/draft_rule.h"
 
 namespace stbl::models::qwen4_moe::metal::reference {
 
@@ -82,6 +84,24 @@ struct StepResult {
     int32_t next = -1;             // the first largest logit
 };
 
+struct MtpConfig {
+    bool norm_per_stream = false, limit_rows = true;
+    unsigned drafts = 7;
+    stbl::metal::engine::RuleConfig rule;
+    // Monotonic seconds. Tests can supply a deterministic clock.
+    std::function<double()> now;
+    // Optional prefetch hints for true successors. Never counted as acquisitions.
+    std::function<void(int64_t, const std::vector<uint32_t> &)> hint;
+};
+
+struct DraftPrediction {
+    int32_t token = -1, alternate = -1;
+    float margin = 0;
+};
+
+uint32_t draft_rows(const ModelShape &s, const std::vector<int64_t> &history);
+DraftPrediction draft_top_two(const std::vector<uint16_t> &logits);
+
 // The first largest of `vocab` BF16 logits, -1 when one is not finite.
 int32_t greedy_token(const uint16_t *logits, size_t vocab);
 
@@ -96,7 +116,7 @@ public:
     // Looks every tensor up once and starts a sequence at position 0. threads 0 uses the
     // machine's count; the result does not depend on it.
     bool open(const ModelShape &shape, WeightSource &weights, unsigned threads, std::string &err,
-              const DecodeForms &forms = DecodeForms{});
+              const DecodeForms &forms = DecodeForms{}, const MtpConfig *mtp = nullptr);
     // A new sequence: position 0, empty caches, zeroed recurrent states and rings.
     void restart();
     int64_t position() const;
@@ -108,11 +128,22 @@ public:
     // Only the last forward's suffix can be dropped. A step commits that prefix.
     bool forward(const int64_t *tokens, size_t count, std::vector<StepResult> &out, StageSink *sink, std::string &err);
     bool rollback(size_t keep, std::string &err);
+    void commit();  // end a prefill without leaving a reversible suffix
+
+    // Draft after the newest predicted token. A null price requests a full block.
+    // A new round commits the previous forward's kept prefix.
+    bool draft(int64_t token, size_t limit, std::vector<DraftPrediction> &out, std::string &err,
+               const stbl::metal::engine::VerifyPrice *price = nullptr, StageSink *sink = nullptr);
+
+    // One callback per acquisition in order, including each draft step.
+    using RouteSink = std::function<void(uint32_t group, uint32_t layer, const std::vector<uint32_t> &experts)>;
+    void set_route_sink(RouteSink sink);
 
     // A canonical image for comparisons with the same weights. Saving commits
     // pending GDN inputs. The reference keeps different rings from the device.
+    size_t state_size() const;
     std::vector<uint8_t> save_state(uint64_t model);
-    void load_state(uint64_t model, const std::vector<uint8_t> &bytes);
+    void load_state(uint64_t model, const std::vector<uint8_t> &bytes, size_t context = SIZE_MAX);
 
 private:
     struct Impl;

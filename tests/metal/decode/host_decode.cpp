@@ -4,6 +4,9 @@
 //   host_decode --ckpt DIR --ids FILE --out FILE [--stages a,b,...] [--from POS] [--at POS,...] [--threads N]
 //               [--force FILE --force-from POS [--force-layers N --force-layers-from POS]]
 //               [--any-shape] [--eager] [--forward N]
+//               [--draft ROUNDS [--routes FILE]]
+// --draft verifies seven proposals per round after the input, printing
+// the verdict. The stage file still covers only the input positions.
 //
 // --force replaces every layer's input by another implementation's stream at the positions the
 // file covers: BF16 words [position][layer][streams * hidden], the stream after each layer, for
@@ -28,6 +31,7 @@
 #include <string>
 #include <vector>
 
+#include "metal/cache/draft_trace.h"
 #include "models/qwen4_moe/metal/model_shape.h"
 #include "models/qwen4_moe/metal/reference/host_decode.h"
 #include "safetensors.h"
@@ -68,7 +72,8 @@ std::vector<std::string> split(const std::string &list) {
 }  // namespace
 
 int main(int argc, char **argv) {
-    std::string ckpt, ids_path, out_path, force_path;
+    std::string ckpt, ids_path, out_path, force_path, routes;
+    int rounds = 0;
     std::vector<std::string> stages = {"stream", "router_logits", "routes", "route_weights", "qsa_tokens", "qsa_scores", "logits"};
     std::set<int64_t> at;
     int64_t from = 0, force_from = 0, partial_from = -1;
@@ -85,6 +90,11 @@ int main(int argc, char **argv) {
         if (arg == "--ckpt") ckpt = value();
         else if (arg == "--ids") ids_path = value();
         else if (arg == "--out") out_path = value();
+        else if (arg == "--routes") routes = value();
+        else if (arg == "--draft") {
+            std::istringstream n(value());
+            if (!(n >> rounds) || rounds < 1 || !n.eof()) fail("--draft needs a positive round count");
+        }
         else if (arg == "--stages") stages = split(value());
         else if (arg == "--from") from = atoll(value().c_str());
         else if (arg == "--at") {
@@ -106,6 +116,8 @@ int main(int argc, char **argv) {
     }
     if (ckpt.empty() || ids_path.empty() || out_path.empty()) fail("--ckpt, --ids and --out are required");
     if (width && !force_path.empty()) fail("--forward does not take forced layer inputs");
+    if (rounds && !force_path.empty()) fail("--draft does not take forced layer inputs");
+    if (!rounds && !routes.empty()) fail("--routes needs --draft");
     if ((partial_layers >= 0 || partial_from >= 0) && force_path.empty()) fail("--force-layers needs --force");
     if (partial_from >= 0 && partial_layers < 0) fail("--force-layers-from needs --force-layers");
 
@@ -154,9 +166,20 @@ int main(int argc, char **argv) {
     auto weights = open_checkpoint(ckpt, err);
     if (!weights) fail(err);
     HostDecoder decoder;
-    if (!decoder.open(shape, *weights, threads, err, forms)) fail(err);
+    MtpConfig mtp;
+    if (!decoder.open(shape, *weights, threads, err, forms, rounds ? &mtp : nullptr)) fail(err);
     StageFile file;
     if (!file.open(out_path, stages, err)) fail(err);
+    std::ofstream trace;
+    if (!routes.empty()) {
+        if (std::ifstream(routes)) fail("route file already exists");
+        trace.open(routes);
+        if (!trace) fail("cannot open " + routes);
+        trace << "STBLDRAFT1 " << shape.qsa.size() << ' ' << shape.experts << '\n';
+        decoder.set_route_sink([&](uint32_t group, uint32_t layer, const std::vector<uint32_t> &experts) {
+            stbl::metal::cache::DraftReplay::record(trace, group, layer, experts);
+        });
+    }
     StepResult result;
     for (size_t pos = 0; pos < ids.size();) {
         StageSink *sink = static_cast<int64_t>(pos) >= from || at.count(static_cast<int64_t>(pos)) ? &file : nullptr;
@@ -166,6 +189,7 @@ int main(int argc, char **argv) {
                    (static_cast<int64_t>(pos + n) >= from || at.count(pos + n)) == bool(sink)) ++n;
             std::vector<StepResult> rows;
             if (!decoder.forward(ids.data() + pos, n, rows, sink, err)) fail(err);
+            result.next = rows.back().next;
             for (size_t j = 0; j < n; ++j)
                 printf("position %zu token %lld next %d\n", pos + j, static_cast<long long>(ids[pos + j]), rows[j].next);
             pos += n;
@@ -177,6 +201,27 @@ int main(int argc, char **argv) {
         ++pos;
     }
     if (!file.close()) fail("cannot write " + out_path);
+    for (int i = 0; i < rounds; ++i) {
+        std::vector<DraftPrediction> drafts;
+        if (!decoder.draft(result.next, 7, drafts, err)) fail(err);
+        std::vector<int64_t> block{result.next};
+        printf("round %d token %d", i, result.next);
+        for (auto p : drafts) {
+            block.push_back(p.token);
+            printf(" draft %d margin %.9g", p.token, p.margin);
+        }
+        std::vector<StepResult> rows;
+        if (!decoder.forward(block.data(), block.size(), rows, nullptr, err)) fail(err);
+        size_t keep = 1;
+        while (keep < block.size() && rows[keep - 1].next == block[keep]) ++keep;
+        if (!decoder.rollback(keep, err)) fail(err);
+        result.next = rows[keep - 1].next;
+        printf(" accepted %zu next %d\n", keep - 1, result.next);
+    }
+    if (trace.is_open()) {
+        trace.close();
+        if (!trace) fail("cannot write " + routes);
+    }
     // Say which positions were forced: a file shorter than the token IDs leaves the rest free.
     std::string forcing;
     if (!force_path.empty()) {

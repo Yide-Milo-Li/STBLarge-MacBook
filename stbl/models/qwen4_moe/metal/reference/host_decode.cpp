@@ -3,6 +3,7 @@
 #include "models/qwen4_moe/metal/reference/host_decode.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -18,6 +19,8 @@
 #include "safetensors.h"
 
 namespace stbl::models::qwen4_moe::metal::reference {
+
+namespace engine = stbl::metal::engine;
 
 namespace {
 
@@ -153,6 +156,35 @@ void gemv_rounded(const uint16_t *w, size_t rows, size_t k, const uint16_t *x, u
     for (auto &t : pool) t.join();
 }
 
+uint32_t draft_rows(const ModelShape &s, const std::vector<int64_t> &history) {
+    const uint32_t special = s.eos && s.eos < s.vocab ? s.eos : s.vocab;
+    if (!special) return 0;
+    const uint64_t step = ((uint64_t{special} + 8191) / 8192) * 1024;
+    uint32_t largest = 0;
+    for (int64_t token : history)
+        if (token >= 0 && token < special) largest = std::max(largest, uint32_t(token));
+    const uint64_t rows = (largest / step + 1) * step;
+    return rows >= special ? s.vocab : uint32_t(rows);
+}
+
+DraftPrediction draft_top_two(const std::vector<uint16_t> &logits) {
+    DraftPrediction p;
+    for (size_t i = 0; i < logits.size(); ++i) {
+        if (!bf16_is_finite(logits[i])) return {};
+        const float v = word_value(logits[i]);
+        if (p.token < 0 || v > word_value(logits[p.token])) {
+            p.alternate = p.token;
+            p.token = static_cast<int32_t>(i);
+        } else if (p.alternate < 0 || v > word_value(logits[p.alternate])) {
+            p.alternate = static_cast<int32_t>(i);
+        }
+    }
+    if (p.alternate < 0) return {};
+    p.margin = word_value(logits[p.token]) - word_value(logits[p.alternate]);
+    if (!std::isfinite(p.margin)) return {};
+    return p;
+}
+
 struct HostDecoder::Impl {
     ModelShape s;
     DecodeForms forms;
@@ -172,7 +204,31 @@ struct HostDecoder::Impl {
     int64_t pos = 0;
     size_t reversible = 0;
 
+    // A single extra QSA layer reuses the same operators, with private weights,
+    // scratch position and caches. Only the embedding and output head are shared.
+    std::unique_ptr<Impl> mtp;
+    RouteSink route_sink;
+    const uint16_t *norm_e = nullptr, *norm_h = nullptr, *fc_e = nullptr, *fc_h = nullptr;
+    MtpConfig options;
+    engine::DraftRule rule;
+    engine::DraftRule::Saved rule_words{};
+    std::vector<uint16_t> carry;
+    std::vector<std::vector<uint16_t>> pending_streams;
+    std::vector<float> margins;
+    std::vector<int64_t> proposed;
+    int64_t round_pos = -1;
+    double round_start = 0;
+
+    void resize_qsa(size_t positions) {
+        auto &st = state[0];
+        st.keys.resize(positions * s.kv_heads * s.head_dim);
+        st.values.resize(st.keys.size());
+        st.raw_keys.resize(positions * s.index_dim);
+        st.pooled.resize((positions / s.index_ratio) * s.index_dim);
+    }
+
     void fold() {
+        if (mtp) flush_mtp();
         if (!reversible) return;
         std::vector<uint16_t> unused(size_t{s.value_heads} * s.linear_dim);
         for (auto &st : state) {
@@ -182,8 +238,10 @@ struct HostDecoder::Impl {
         reversible = 0;
     }
 
+    uint32_t layout() const { return !mtp ? 2 : mtp->options.norm_per_stream ? 4 : 3; }
+
     stbl::metal::engine::SessionState session(uint64_t model, size_t positions) {
-        stbl::metal::engine::SessionState file(2, model);
+        engine::SessionState file(layout(), model);
         // Only live rows, in position order. The rest may contain rejected tokens.
         const auto ring = [&](std::vector<uint16_t> &v, size_t rows, size_t live) {
             const size_t words = v.size() / rows;
@@ -199,6 +257,12 @@ struct HostDecoder::Impl {
                 ring(st.history, kHistoryRows, kConvHistory);
                 file.add(st.recurrent.data(), st.recurrent.size() * sizeof(float));
             }
+        }
+        if (mtp) {
+            auto &st = mtp->state[0];
+            for (auto *v : {&st.keys, &st.values, &st.raw_keys, &st.pooled, &mtp->carry})
+                file.add(v->data(), v->size() * 2);
+            file.add(mtp->rule_words.data(), mtp->rule_words.size() * sizeof(double));
         }
         return file;
     }
@@ -291,7 +355,7 @@ struct HostDecoder::Impl {
         return project(w.out, d, v, gated);
     }
 
-    void project_qsa(int layer, const std::vector<uint16_t> &x, Column &col) {
+    void project_qsa(int layer, const std::vector<uint16_t> &x, Column &col, bool index = true) {
         const LayerWeights &w = layers[layer];
         LayerState &st = state[layer];
         const size_t d = s.hidden, hd = s.head_dim, id = s.index_dim;
@@ -299,17 +363,20 @@ struct HostDecoder::Impl {
         const auto qraw = project(w.q, 2 * qrow, d, x);
         const auto kraw = project(w.k, kvrow, d, x);
         const auto vraw = project(w.v, kvrow, d, x);
-        const auto iqk = project(w.index_qk, (s.index_heads + 1) * id, d, x);
         put(layer, "qsa_qraw", qraw);
         put(layer, "qsa_kraw", kraw);
         put(layer, "qsa_v", vraw);
-        put(layer, "qsa_iqk", iqk);
         std::vector<uint16_t> q(qrow), gate(qrow), k(kvrow);
         qk_post(s, qraw.data(), kraw.data(), w.q_norm, w.k_norm, pos, q.data(), gate.data(), k.data());
         put(layer, "qsa_q", q);
         put(layer, "qsa_k", k);
         st.keys.insert(st.keys.end(), k.begin(), k.end());
         st.values.insert(st.values.end(), vraw.begin(), vraw.end());
+        col.q = std::move(q);
+        col.gate = std::move(gate);
+        if (!index) return;
+        const auto iqk = project(w.index_qk, (s.index_heads + 1) * id, d, x);
+        put(layer, "qsa_iqk", iqk);
         std::vector<uint16_t> iq(s.index_heads * id), raw(id);
         idx_post(s, iqk.data(), w.index_q_norm, pos, iq.data(), raw.data());
         put(layer, "qsa_iq", iq);
@@ -321,12 +388,10 @@ struct HostDecoder::Impl {
             put(layer, "qsa_pooled", pooled);
             st.pooled.insert(st.pooled.end(), pooled.begin(), pooled.end());
         }
-        col.q = std::move(q);
-        col.gate = std::move(gate);
         col.iq = std::move(iq);
     }
 
-    std::vector<uint16_t> finish_qsa(int layer, const Column &col) {
+    std::vector<uint16_t> finish_qsa(int layer, const Column &col, std::vector<int32_t> *selection = nullptr) {
         const auto &w = layers[layer];
         const auto &st = state[layer];
         const auto &q = col.q, &gate = col.gate, &iq = col.iq;
@@ -334,13 +399,15 @@ struct HostDecoder::Impl {
         // Later columns may already have completed another group.
         const int64_t groups = (pos + 1) / s.index_ratio;
         std::vector<float> scores;
-        if (groups > static_cast<int64_t>(s.index_budget / s.index_ratio)) {
+        if (!iq.empty() && groups > static_cast<int64_t>(s.index_budget / s.index_ratio)) {
             scores.resize(static_cast<size_t>(groups));
             idx_scores(s, iq.data(), st.pooled.data(), scores.size(), scores.data());
             put(layer, "qsa_scores", scores);
         }
-        std::vector<int32_t> tokens;
-        idx_select(s, scores.data(), pos, tokens);
+        std::vector<int32_t> local;
+        auto &tokens = selection ? *selection : local;
+        if (!iq.empty()) idx_select(s, scores.data(), pos, tokens);
+        else tokens.push_back(static_cast<int32_t>(pos));  // extend the anchor, never re-rank speculative keys
         put(layer, "qsa_tokens", tokens);
         std::vector<uint16_t> o(qrow);
         if (forms.eager_attention) {
@@ -428,6 +495,94 @@ struct HostDecoder::Impl {
         put(layer, "moe_out", out);
     }
 
+    // The hidden projection shares a matrix across streams. Only the variance
+    // of the pre-projection norm spans all four streams on the BF16 recipe.
+    void feedback(std::vector<uint16_t> &h, int64_t token, Column &col, bool index) {
+        const size_t d = s.hidden, all = d * s.streams;
+        std::vector<uint16_t> e(d), n(all), x;
+        ModelShape flat = s;
+        flat.streams = 1;
+        hc_norm(flat, embed + token * d, norm_e, NormOrder::kColumns, e.data(), nullptr);
+        flat.hidden = all;
+        hc_norm(options.norm_per_stream ? s : flat, h.data(), norm_h, NormOrder::kColumns, n.data(), nullptr);
+        put(0, "mtp_norm_e", e);
+        put(0, "mtp_norm_h", n);
+        const auto t = project(fc_e, d, d, e);
+        for (size_t i = 0; i < all; i += d) {
+            gemv_rounded(fc_h, d, d, n.data() + i, h.data() + i, threads);
+            for (size_t j = 0; j < d; ++j)
+                h[i + j] = f32_to_bf16_rne(word_value(h[i + j]) + word_value(t[j]));
+        }
+        put(0, "mtp_feedback", h);
+        const auto &w = layers[0].attn;
+        std::vector<float> rms(s.streams);
+        hc_norm(s, h.data(), w.norm, NormOrder::kColumns, n.data(), rms.data());
+        mix(0, "attn", w, n, rms, x, &col.inj);
+        project_qsa(0, x, col, index);
+    }
+
+    void flush_mtp() {
+        auto &a = *mtp;
+        size_t p = history.size() - a.pending_streams.size();
+        for (auto &h : a.pending_streams) {
+            // A committed input at p supplies the true next token for H[p-1].
+            // The last H has no successor yet and stays in carry.
+            if (p) {
+                a.pos = p - 1;
+                Column col;
+                a.feedback(a.carry, history[p], col, true);
+                if (a.options.hint) {
+                    RouteSelection routes;
+                    std::string ignored;
+                    if (a.draft_routes(a.carry, col, nullptr, routes, ignored))
+                        a.options.hint(a.pos, std::vector<uint32_t>(routes.expert_ids, routes.expert_ids + s.top_k));
+                }
+            }
+            a.carry = std::move(h);
+            ++p;
+        }
+        a.pending_streams.clear();
+    }
+
+    bool draft_routes(const std::vector<uint16_t> &h, Column &col, std::vector<int32_t> *selection,
+                      RouteSelection &routes, std::string &err) {
+        const auto att = finish_qsa(0, col, selection);
+        col.n.resize(h.size());
+        col.res.resize(h.size());
+        hc_combine(s, h.data(), att.data(), col.inj.data(), col.res.data());
+        put(0, "attn_stream", col.res);
+        std::vector<float> rms(s.streams);
+        const auto &w = layers[0].mlp;
+        hc_norm(s, col.res.data(), w.norm, NormOrder::kPacks, col.n.data(), rms.data());
+        mix(0, "mlp", w, col.n, rms, col.xn, &col.inj);
+        return route(0, col.xn, routes, err);
+    }
+
+    bool predict(std::vector<uint16_t> &h, int64_t token, std::vector<int32_t> &selection,
+                 size_t rows, DraftPrediction &result, std::string &err) {
+        const size_t d = s.hidden;
+        Column col;
+        feedback(h, token, col, selection.empty());
+        RouteSelection routes;
+        if (!draft_routes(h, col, &selection, routes, err)) return false;
+        if (route_sink) route_sink(1, 0, std::vector<uint32_t>(routes.expert_ids, routes.expert_ids + s.top_k));
+        auto &xn = col.xn;
+        std::vector<uint16_t> expert_out(s.top_k * d), sub;
+        for (uint32_t r = 0; r < s.top_k; ++r) expert(0, routes.expert_ids[r], xn.data(), expert_out.data() + r * d);
+        combine(0, xn, routes, expert_out, sub);
+        hc_combine(s, col.res.data(), sub.data(), col.inj.data(), h.data());
+        put(0, "stream", h);
+        std::vector<float> rms(s.streams);
+        hc_norm(s, h.data(), mixer.norm, NormOrder::kPacks, col.n.data(), rms.data());
+        mix(1, "final", mixer, col.n, rms, xn, nullptr);
+        const auto logits = project(head, rows, d, xn);
+        put(1, "logits", logits);
+        result = draft_top_two(logits);
+        if (result.token >= 0) return true;
+        err = "invalid draft logits";
+        return false;
+    }
+
     void ple(int layer, std::vector<uint16_t> &h) {
         const size_t d = s.hidden, all = s.streams * d, row = d / 16;
         int64_t rows[16];
@@ -456,8 +611,13 @@ struct HostDecoder::Impl {
 HostDecoder::HostDecoder() : impl_(std::make_unique<Impl>()) {}
 HostDecoder::~HostDecoder() = default;
 
-bool HostDecoder::open(const ModelShape &shape, WeightSource &weights, unsigned threads, std::string &err, const DecodeForms &forms) {
+bool HostDecoder::open(const ModelShape &shape, WeightSource &weights, unsigned threads, std::string &err,
+                       const DecodeForms &forms, const MtpConfig *mtp) {
     if (!shape_supported(shape, err)) return false;
+    if (mtp && (!mtp->drafts || mtp->drafts >= kMaxPositions || shape.vocab < 2)) {
+        err = "expected 1 to 7 drafts and at least two vocabulary rows";
+        return false;
+    }
     if (shape.experts % 32 != 0 || shape.top_k == 0 || shape.top_k > shape.experts) {
         err = "the router takes experts in multiples of 32";
         return false;
@@ -490,12 +650,38 @@ bool HostDecoder::open(const ModelShape &shape, WeightSource &weights, unsigned 
     m.head = get("lm_head.weight", static_cast<size_t>(s.vocab) * d);
     m.mixer = residual(root + "hyper_connection_mixer.", false);
     m.layers.resize(s.qsa.size());
-    for (size_t i = 0; i < s.qsa.size() && ok; ++i) {
-        LayerWeights &w = m.layers[i];
-        const std::string base = root + "layers." + std::to_string(i) + ".";
+    if (mtp) {
+        m.mtp = std::make_unique<Impl>();
+        auto &a = *m.mtp;
+        a.s = s;
+        a.forms = forms;
+        a.threads = m.threads;
+        a.embed = m.embed;
+        a.head = m.head;
+        a.layers.resize(1);
+        a.options = *mtp;
+        if (!a.options.now) a.options.now = [] {
+            return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        };
+        try {
+            a.rule = engine::DraftRule(mtp->rule);
+        } catch (const std::invalid_argument &e) {
+            err = e.what();
+            return false;
+        }
+        a.norm_e = get("mtp.pre_fc_norm_embedding.weight", d);
+        a.norm_h = get("mtp.pre_fc_norm_hidden.weight", all);
+        a.fc_e = get("mtp.fc_embedding.weight", d * d);
+        a.fc_h = get("mtp.fc_hidden.weight", d * d);
+        a.mixer = residual("mtp.hyper_connection_mixer.", false);
+    }
+    for (size_t i = 0; i < s.qsa.size() + (mtp ? 1 : 0) && ok; ++i) {
+        const bool draft = i == s.qsa.size();
+        LayerWeights &w = draft ? m.mtp->layers[0] : m.layers[i];
+        const std::string base = draft ? "mtp.layers.0." : root + "layers." + std::to_string(i) + ".";
         w.attn = residual(base + "attn_hyper_connection.", true);
         w.mlp = residual(base + "mlp_hyper_connection.", true);
-        if (s.qsa[i]) {
+        if (draft || s.qsa[i]) {
             const std::string a = base + "self_attn.";
             w.q = get(a + "q_proj.weight", 2 * s.heads * hd * d);
             w.k = get(a + "k_proj.weight", s.kv_heads * hd * d);
@@ -567,6 +753,14 @@ void HostDecoder::restart() {
     m.pos = 0;
     m.reversible = 0;
     m.history.clear();
+    if (m.mtp) {
+        auto &a = *m.mtp;
+        a.state.assign(1, LayerState{});
+        a.carry.clear();
+        a.pending_streams.clear();
+        a.round_pos = -1;
+        a.rule.reset();
+    }
     m.state.assign(s.qsa.size(), LayerState{});
     for (size_t i = 0; i < s.qsa.size(); ++i) {
         if (s.qsa[i]) continue;
@@ -577,6 +771,11 @@ void HostDecoder::restart() {
 }
 
 int64_t HostDecoder::position() const { return impl_->pos; }
+
+void HostDecoder::set_route_sink(RouteSink sink) {
+    impl_->route_sink = sink;
+    if (impl_->mtp) impl_->mtp->route_sink = std::move(sink);
+}
 
 bool HostDecoder::step(int64_t token, StepResult &out, StageSink *sink, std::string &err, StepForcing *forcing) {
     Impl &m = *impl_;
@@ -620,6 +819,7 @@ bool HostDecoder::step(int64_t token, StepResult &out, StageSink *sink, std::str
         RouteSelection routes;
         ok = m.route(il, xn, routes, err);
         if (!ok) break;
+        if (m.route_sink) m.route_sink(0, il, std::vector<uint32_t>(routes.expert_ids, routes.expert_ids + s.top_k));
         std::vector<uint16_t> expert_out(s.top_k * d);
         for (uint32_t r = 0; r < s.top_k; ++r) m.expert(il, routes.expert_ids[r], xn.data(), expert_out.data() + r * d);
         m.combine(il, xn, routes, expert_out, sub);
@@ -648,6 +848,10 @@ bool HostDecoder::step(int64_t token, StepResult &out, StageSink *sink, std::str
         // A failed step leaves caches half written: the sequence cannot go on.
         m.layers.clear();
         return false;
+    }
+    if (m.mtp) {
+        m.mtp->round_pos = -1;
+        m.mtp->pending_streams.push_back(std::move(h));
     }
     ++m.pos;
     return true;
@@ -717,7 +921,13 @@ bool HostDecoder::forward(const int64_t *tokens, size_t count, std::vector<StepR
             if (!m.route(il, c.xn, routes[j], err)) return fail();
             c.experts.resize(s.top_k * d);
         }
-        for (const auto &group : forward_routes(routes, count)) {
+        const auto groups = forward_routes(routes, count);
+        if (m.route_sink) {
+            std::vector<uint32_t> ids;
+            for (const auto &group : groups) ids.push_back(group.id);
+            m.route_sink(0, il, ids);
+        }
+        for (const auto &group : groups) {
             for (auto pair : group.pairs) {
                 auto &c = cols[pair.column];
                 m.expert(il, group.id, c.xn.data(), c.experts.data() + pair.rank * d);
@@ -751,9 +961,67 @@ bool HostDecoder::forward(const int64_t *tokens, size_t count, std::vector<StepR
         }
     }
     m.sink = nullptr;
+    if (m.mtp) {
+        for (auto &c : cols) m.mtp->pending_streams.push_back(std::move(c.h));
+    }
     m.pos = start + count;
     m.reversible = count;
     return true;
+}
+
+bool HostDecoder::draft(int64_t token, size_t limit, std::vector<DraftPrediction> &out, std::string &err,
+                        const engine::VerifyPrice *price, StageSink *sink) {
+    auto &m = *impl_;
+    if (!m.mtp || m.layers.empty() || !m.pos || token < 0 || token >= m.s.vocab || limit > m.mtp->options.drafts) {
+        err = "draft needs an open MTP decoder, a prefix, a valid token and a limit within the block";
+        return false;
+    }
+    auto &a = *m.mtp;
+    a.round_pos = -1;
+    a.round_start = a.options.now();
+    m.fold();
+    const size_t anchor = m.pos - 1;
+    // No speculative row survives the call. The next flush uses the verified
+    // token and the main streams, even when a proposal happened to be right.
+    struct Restore {
+        Impl &a;
+        size_t anchor;
+        ~Restore() { a.resize_qsa(anchor); a.sink = nullptr; }
+    } restore{a, anchor};
+    a.sink = sink;
+    out.clear();
+    engine::DraftRule::Round round{};
+    if (price) {
+        round = a.rule.start(*price, a.options.now() - a.round_start);
+        if (!a.rule.try_first(round)) limit = 0;
+    }
+    const size_t rows = a.options.limit_rows ? draft_rows(m.s, m.history) : m.s.vocab;
+    std::vector<int32_t> selection;
+    auto h = a.carry;
+    a.proposed = {token};
+    a.margins.clear();
+    for (size_t k = 0; k < limit; ++k) {
+        if (price && !a.options.rule.margin && !a.rule.worth(round, 0, 0)) break;
+        const double start = a.options.now();
+        a.pos = anchor + k;
+        DraftPrediction p;
+        if (!a.predict(h, a.proposed.back(), selection, rows, p, err)) return false;
+        if (price) {
+            const double elapsed = a.options.now() - start;
+            if (!a.options.rule.margin) a.rule.observe(k, elapsed);
+            else if (!a.rule.worth(round, p.margin, elapsed)) break;
+        }
+        out.push_back(p);
+        a.proposed.push_back(p.token);
+        a.margins.push_back(p.margin);
+    }
+    if (price) a.round_pos = m.pos;
+    return true;
+}
+
+void HostDecoder::commit() {
+    impl_->fold();
+    if (impl_->mtp) impl_->mtp->round_pos = -1;
 }
 
 bool HostDecoder::rollback(size_t keep, std::string &err) {
@@ -764,6 +1032,14 @@ bool HostDecoder::rollback(size_t keep, std::string &err) {
     }
     const auto &s = m.s;
     const size_t pos = m.history.size() - (m.reversible - keep);
+    if (m.mtp && m.reversible) {
+        auto &a = *m.mtp;
+        if (a.round_pos == m.pos - int64_t(m.reversible) && a.proposed.size() == m.reversible &&
+            std::equal(a.proposed.begin(), a.proposed.end(), m.history.begin() + a.round_pos))
+            a.rule.finish(a.margins, keep, a.options.now() - a.round_start);
+        a.round_pos = -1;
+        a.pending_streams.resize(keep);
+    }
     m.history.resize(pos);
     for (size_t i = 0; i < m.state.size(); ++i) {
         auto &st = m.state[i];
@@ -781,28 +1057,59 @@ bool HostDecoder::rollback(size_t keep, std::string &err) {
     return true;
 }
 
+size_t HostDecoder::state_size() const {
+    auto &m = *impl_;
+    if (m.layers.empty()) throw std::runtime_error("the decoder is not open");
+    size_t bytes = m.session(0, m.pos).bytes(m.pos);
+    // A size query cannot commit a forward. Account for the rows a save
+    // would flush, including any index groups completed by those rows.
+    if (m.mtp && m.pos) {
+        const auto &s = m.s;
+        const auto &a = *m.mtp;
+        const size_t rows = m.pos - 1, old = a.state[0].raw_keys.size() / s.index_dim;
+        bytes += 2 * ((rows - old) * (2 * s.kv_heads * s.head_dim + s.index_dim) +
+                      (rows / s.index_ratio - old / s.index_ratio) * s.index_dim +
+                      (a.carry.empty() ? s.streams * s.hidden : 0));
+    }
+    return bytes;
+}
+
 std::vector<uint8_t> HostDecoder::save_state(uint64_t model) {
     auto &m = *impl_;
     if (m.layers.empty()) throw std::runtime_error("the decoder is not open");
     m.fold();
+    if (m.mtp) {
+        m.mtp->rule_words = m.mtp->rule.save();
+        m.mtp->round_pos = -1;
+    }
     auto file = m.session(model, m.pos);
     std::vector<uint8_t> bytes(file.bytes(m.pos));
     file.save(m.history, bytes.data(), bytes.size());
     return bytes;
 }
 
-void HostDecoder::load_state(uint64_t model, const std::vector<uint8_t> &bytes) {
+void HostDecoder::load_state(uint64_t model, const std::vector<uint8_t> &bytes, size_t context) {
     auto &m = *impl_;
     if (m.layers.empty()) throw std::runtime_error("the decoder is not open");
     const auto &s = m.s;
     const size_t kv = size_t{s.kv_heads} * s.head_dim;
     const size_t per_row = sizeof(int64_t) + std::count(s.qsa.begin(), s.qsa.end(), true) * (2 * kv + s.index_dim) * 2;
-    const size_t pos = stbl::metal::engine::SessionState(2, model).position(bytes.data(), bytes.size(), bytes.size() / per_row);
+    const size_t pos = engine::SessionState(m.layout(), model).position(bytes.data(), bytes.size(), std::min(context, bytes.size() / per_row));
     // Allocate a candidate sequence, leaving the live decoder untouched on a refusal.
     HostDecoder next;
     auto &candidate = *next.impl_;
     candidate.s = s;
+    if (m.mtp) {
+        candidate.mtp = std::make_unique<Impl>();
+        candidate.mtp->s = s;
+        candidate.mtp->options = m.mtp->options;
+        candidate.mtp->rule = m.mtp->rule;
+    }
     next.restart();
+    if (candidate.mtp && pos) {
+        candidate.mtp->resize_qsa(pos - 1);
+        candidate.mtp->carry.resize(s.hidden * s.streams);
+    }
     for (size_t i = 0; i < s.qsa.size(); ++i) {
         if (!s.qsa[i]) continue;
         auto &st = candidate.state[i];
@@ -812,6 +1119,15 @@ void HostDecoder::load_state(uint64_t model, const std::vector<uint8_t> &bytes) 
         st.pooled.resize((pos / s.index_ratio) * s.index_dim);
     }
     candidate.session(model, pos).load(bytes.data(), bytes.size(), pos, s.vocab, candidate.history);
+    if (m.mtp) {
+        auto &a = *candidate.mtp;
+        a.rule.load(a.rule_words);
+        m.mtp->rule = a.rule;
+        m.mtp->state.swap(a.state);
+        m.mtp->carry.swap(a.carry);
+        m.mtp->pending_streams.clear();
+        m.mtp->round_pos = -1;
+    }
     m.state.swap(candidate.state);
     m.ple_ring.swap(candidate.ple_ring);
     m.history.swap(candidate.history);
