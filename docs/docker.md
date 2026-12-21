@@ -63,6 +63,7 @@ A model that needs conversion reads its converted copies from the directories be
 
 - A container memory limit (`--memory`) does not limit the engine. On DGX Spark the expert cache is GPU memory, which Docker does not count against the limit: with `--memory 48g` the engine still made a 103.5 GiB expert cache and ran normally.
 - The limit does count the engine's host memory (its Python process, saved sessions) and the page cache of what it reads. With `--memory-swap` equal to `--memory` that memory cannot go to swap, so a limit below it stops the engine (the kernel ends it for lack of memory) instead of slowing it down. Give the machine's whole memory, as above, unless you mean to cap the container.
+- The engine raises its own `oom_score_adj` to 1000: if the machine runs out of memory, the kernel ends the engine first, not another program.
 - The engine sizes its expert cache from the machine's available memory, as on the host. To leave memory to other programs, use `--reserve GIB`, or `--cache-max-gib GIB` (serve).
 
 ## Measured

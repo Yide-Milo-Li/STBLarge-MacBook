@@ -326,8 +326,10 @@ class Doctor:
                 cur = v
                 break
         unit = parts[-1] if parts else "/"
+        kill = "" if self.h.env.get("STBL_NOSWAP") == "0" else ("; run and serve raise their oom_score_adj to 1000: if memory runs out, "
+                                                                "the engine is killed first")
         if cg is not None and cur == "0":
-            return self.add("ok", "swap", f"memory.swap.max 0 ({unit}): the engine's host memory is kept out of swap")
+            return self.add("ok", "swap", f"memory.swap.max 0 ({unit}): the engine's host memory is kept out of swap" + kill)
         now = "no cgroup v2 here" if cg is None else f"memory.swap.max {cur or 'not there'} ({unit})"
         if self.h.env.get("STBL_NOSWAP") == "0":
             return self.add("note", "swap", now + "; STBL_NOSWAP=0: the kernel may swap out the engine's host memory", None,
@@ -340,7 +342,7 @@ class Doctor:
             why = None if cg is None else self.h.scope()
             if why is None and cg is not None:
                 return self.add("ok", "swap", now + ": run and serve run themselves in a systemd user scope with MemorySwapMax=0, "
-                                "which keeps the engine's host memory out of swap")
+                                "which keeps the engine's host memory out of swap" + kill)
             case, fix = "none", None
             now += "" if why is None else f"; systemd-run --user --scope -p MemorySwapMax=0 does not run here ({why})"
         try:
@@ -349,7 +351,7 @@ class Doctor:
         except ImportError:  # (a package run.py needs is missing: the python packages check says which)
             stop = False
         self.add("FAIL" if stop else "note", "swap", now + ": the kernel may swap out the engine's host memory"
-                 + ("; run and serve stop" if stop else ""), fix, "stbl/run.py noswap")
+                 + ("; run and serve stop" if stop else kill), fix, "stbl/run.py noswap")
 
     def python(self):
         v = self.h.python()

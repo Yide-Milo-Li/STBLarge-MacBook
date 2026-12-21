@@ -87,6 +87,10 @@ def raise_memlock():
 # status 2). service: a service unit that lets it swap; container: a container that lets it swap; none: no cgroup v2, or no
 # systemd user scope to be had (systemd-run --user --scope does not run, or does not apply MemorySwapMax).
 NOSWAP_UNMET = {"service": "run", "container": "run", "none": "run"}
+# The engine's /proc/self/oom_score_adj: the highest the kernel takes (OOM_SCORE_ADJ_MAX), which any process may set for itself.
+# The kernel ranks processes for an out-of-memory kill by their host memory; the expert cache is GPU memory it does not count, so
+# without this the engine would rank below the other programs and they would be killed first.
+OOM_ADJ = 1000
 _swap_max = False  # noswap's answer, once a process
 
 
@@ -95,18 +99,26 @@ def noswap():
     swaps out its own host memory (STBL_NOSWAP=0: left as it is). Before the engine library opens and before any thread. Where
     this process's cgroup (v2) lets it swap and it runs in a login session, it runs itself again, the same process ID, in a
     systemd user scope with MemorySwapMax=0 (systemd-run --user --scope); in a service unit or a container it says what to set
-    there; with no cgroup v2, or where the scope cannot be had, it says why; then runs or stops as NOSWAP_UNMET says. Nothing
-    off Linux. Returns this process's memory.swap.max ("0": kept out of swap), or None."""
+    there; with no cgroup v2, or where the scope cannot be had, it says why; then runs or stops as NOSWAP_UNMET says. In each of
+    these it also raises its oom_score_adj to OOM_ADJ (kept across the re-run and by its child processes): if the machine runs out
+    of memory, the engine is the first process killed. Nothing off Linux. Returns this process's memory.swap.max ("0": kept out
+    of swap), or None."""
     global _swap_max
     if _swap_max is not False:
         return _swap_max
     _swap_max = None
     if sys.platform != "linux" or os.environ.get("STBL_NOSWAP") == "0":
         return None
+    try:
+        with open("/proc/self/oom_score_adj", "w") as f:
+            f.write(str(OOM_ADJ))
+        oom = f"; first to be killed if the machine runs out of memory (oom_score_adj {OOM_ADJ})"
+    except OSError as e:
+        oom = f"; oom_score_adj not raised ({e.strerror})"
 
     def unmet(case, why, fix=""):
         stop = NOSWAP_UNMET[case] == "stop"
-        print(f"stbl: swap: {why}: the kernel may swap out the engine's host memory" + (f"; {fix}" if fix else "")
+        print(f"stbl: swap: {why}: the kernel may swap out the engine's host memory" + (f"; {fix}" if fix else "") + oom
               + ("; stopped" if stop else ""), file=sys.stderr, flush=True)
         if stop:
             sys.exit(2)
@@ -133,7 +145,7 @@ def noswap():
             break
     unit = parts[-1] if parts else "/"
     if _swap_max == "0":
-        print(f"stbl: swap: the engine's host memory is kept out of swap ({unit}, memory.swap.max 0)", file=sys.stderr, flush=True)
+        print(f"stbl: swap: the engine's host memory is kept out of swap ({unit}, memory.swap.max 0){oom}", file=sys.stderr, flush=True)
         return _swap_max
     now = f"memory.swap.max {_swap_max or 'not there'}"
     if os.environ.get("STBL_NOSWAP_SCOPED"):  # (set below: this is the process again, in its scope)

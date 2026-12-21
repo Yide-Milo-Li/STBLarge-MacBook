@@ -152,8 +152,8 @@ code, r, j = rows(h)
 check("a Spark-like machine: exit 0, every check ok", code == 0 and all(x["status"] == "ok" for x in r.values())
       and set(r) >= {"io_uring", "locked memory", "page size", "GPU", "engine", "engine library", "memory", "swap", "python packages",
                      "read speed"}, f"{code} {[(k, x['status']) for k, x in r.items()]}")
-check("swap in a login session: ok, the scope", "memory.swap.max max (session-3.scope)" in r["swap"]["now"]
-      and "systemd user scope with MemorySwapMax=0" in r["swap"]["now"], r["swap"])
+check("swap in a login session: ok, the scope, the engine killed first", "memory.swap.max max (session-3.scope)" in r["swap"]["now"]
+      and "systemd user scope with MemorySwapMax=0" in r["swap"]["now"] and "oom_score_adj to 1000" in r["swap"]["now"], r["swap"])
 check("--json: system, checks, exit, summary", j["exit"] == 0 and j["system"][0] == "Linux" and j["container"] is False and "summary" in j)
 code, text = run(h)
 check("the plain report: one line a check and a summary", code == 0 and text.startswith("stblarge doctor: Linux")
@@ -166,8 +166,8 @@ c, r, _ = rows(Fake("swapup", files={"proc/self/cgroup": f"0::/{SV}\n", f"sys/fs
                                      "sys/fs/cgroup/user.slice/memory.swap.max": "0\n"}))
 check("an enclosing cgroup's memory.swap.max 0: ok", c == 0 and r["swap"]["status"] == "ok", r["swap"])
 c, r, _ = rows(Fake("swapsv", files={"proc/self/cgroup": f"0::/{SV}\n", f"sys/fs/cgroup/{SV}/memory.swap.max": "max\n"}))
-check("swap in a service: note, MemorySwapMax=0 in the unit", c == 0 and r["swap"]["status"] == "note"
-      and r["swap"]["fix"] == "MemorySwapMax=0 in x.service", r["swap"])
+check("swap in a service: note, MemorySwapMax=0 in the unit, the engine killed first", c == 0 and r["swap"]["status"] == "note"
+      and r["swap"]["fix"] == "MemorySwapMax=0 in x.service" and "oom_score_adj to 1000" in r["swap"]["now"], r["swap"])
 UNMET = __import__("run").NOSWAP_UNMET
 UNMET["service"] = "stop"
 c, r, _ = rows(Fake("swapsvstop", files={"proc/self/cgroup": f"0::/{SV}\n", f"sys/fs/cgroup/{SV}/memory.swap.max": "max\n"}))
@@ -176,7 +176,8 @@ check("swap in a service where run.NOSWAP_UNMET stops: FAIL, exit 2", c == 2 and
 c, r, _ = rows(Fake("swapnoscope", scope="Failed to connect to bus: No medium found"))
 check("no user scope: note, why", c == 0 and r["swap"]["status"] == "note" and "No medium found" in r["swap"]["now"], r["swap"])
 c, r, _ = rows(Fake("swapoff", env={"STBL_NOSWAP": "0"}))
-check("STBL_NOSWAP=0: note", c == 0 and r["swap"]["status"] == "note" and "STBL_NOSWAP=0" in r["swap"]["now"], r["swap"])
+check("STBL_NOSWAP=0: note, oom_score_adj left alone", c == 0 and r["swap"]["status"] == "note" and "STBL_NOSWAP=0" in r["swap"]["now"]
+      and "oom_score_adj" not in r["swap"]["now"], r["swap"])
 c, r, _ = rows(Fake("swapctr", files={".dockerenv": "", "proc/self/cgroup": "0::/\n", "sys/fs/cgroup/memory.swap.max": "max\n"}))
 check("swap in a container: note, --memory-swap", r["swap"]["status"] == "note" and "--memory-swap" in r["swap"]["fix"], r["swap"])
 c, r, _ = rows(Fake("swapctr0", files={".dockerenv": "", "proc/self/cgroup": "0::/\n", "sys/fs/cgroup/memory.swap.max": "0\n"}))
