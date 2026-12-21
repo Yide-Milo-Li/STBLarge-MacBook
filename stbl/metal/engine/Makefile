@@ -22,7 +22,8 @@ DECODER := $(DECODE) $(addprefix $(MODEL)/,decoder.cpp gated_residual.cpp gdn.cp
 
 .PHONY: test-host test-metal test-guards test-sanitize test-stage test-stage-sanitize converters test-reference \
     test-reference-sanitize test-reference-compare test-dense test-rows test-rows-sanitize decode test-faults faults-run \
-    test-api install test-session resident-session test-capacity-script test-resident
+    test-api install test-session resident-session test-capacity-script test-resident \
+    test-suite-entry test-suite-session check1 check2
 $(BUILD):
 	mkdir -p "$@"
 
@@ -199,3 +200,29 @@ $(BUILD)/libstbl_metal.so: $(API) ../compute/dispatcher.mm $(HEADERS) Makefile |
 install: $(BUILD)/libstbl_metal.so
 	test "$$(uname -s)" = Darwin
 	cp "$<" $(STBL)/libstbl.so
+
+# Phase 4.3. scripts/bench_suite.py run whole over a stand-in that has the entry points
+# stbl_api.cpp defines and no others: a library that lacks one the suite binds fails here, not on
+# the device. Python and NumPy only.
+test-suite-entry: | $(BUILD)
+	python3 -B $(TEST)/test_suite_entry.py --tmp $(BUILD)/suite-entry-test
+
+# The session script of checks 1 and 2 (tests/metal/decode/run_suite_session.py) against
+# stand-ins for the suite, run.py and compare.py: Python and git only.
+test-suite-session: | $(BUILD)
+	python3 -B $(TEST)/test_suite_session.py --tmp $(BUILD)/suite-session-test
+
+# Checks 1 and 2 of CONTRIBUTING.md on the installed library (make install), recorded in SESSION:
+# the revision, the machine, the settings, and for check 2 two rounds of both samples in
+# alternating order without drafts. CKPT and BENCH are absolute paths; BENCH is the sample
+# directory of `scripts/bench_suite.py fetch` and `build` for this model. A new session needs a
+# new SESSION directory.
+SESSION ?= $(abspath $(BUILD))/suite-session
+check1:
+	test -n "$(CKPT)"
+	python3 -B $(TEST)/run_suite_session.py check1 --out "$(SESSION)" --model "$(CKPT)" $(ARGS)
+
+check2:
+	test -n "$(CKPT)" && test -n "$(BENCH)"
+	python3 -B $(TEST)/run_suite_session.py run --out "$(SESSION)" --bench "$(BENCH)" --model "$(CKPT)" $(ARGS)
+	python3 -B $(TEST)/run_suite_session.py check "$(SESSION)"
