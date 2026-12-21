@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "run_decode_session.py")
@@ -191,6 +192,15 @@ def main():
     refused(run(plan, modes[:2], extra=["--rounds", "1"], name="usage")[0], "at least two modes, two rounds", "one round")
     refused(run(plan, ["a=--readers 8", "a=--readers 4"], name="usage")[0], "--mode takes NAME=OPTIONS", "a name twice")
     refused(run(plan, ["a=--readers 8", "b c=--readers 4"], name="usage")[0], "--mode takes NAME=OPTIONS", "a name with a space")
+
+    # Long interpreter paths can push the matching argument beyond the report limit.
+    early = "/bin/decode " + "a" * 180
+    late = "/bin/" + "b" * 180 + "/decode --tokens 4"
+    processes = f"0 {early}\n0 {late}\n{os.getpid()} /bin/decode\n0 /bin/replayd\n"
+    with patch.object(session, "output", return_value=processes):
+        matches = session.busy(session.BUSY)
+        expect(len(matches) == 2 and matches[0] == early[:160] and "/decode" in matches[1]
+               and len(matches[1]) <= 160, "bounded process descriptions retain late matches")
 
     # Another measurement on the machine: the session waits, then ends, unless told to go on.
     # A host without ps (Windows) cannot see other processes, and the session then never waits.
