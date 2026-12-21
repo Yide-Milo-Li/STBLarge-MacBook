@@ -61,7 +61,7 @@ speeds, are in [nemochonk.md](nemochonk.md#stbl_pf_fast).
 | DeepSeek-V4.1 | sparse attention (scores and output) | BF16 MMAs (`ops/pf_attn32.cu`, `ops/pf_tc.cu`); the query and the rows are BF16 values, the exponentials are rounded to BF16 as the exact kernels round them |
 | DeepSeek-V4.1 | routed experts | block-scaled FP8 MMAs on the experts' own codes (`kernels_pftcx.cu`) |
 | Hy4 | attention | its dense products as BF16 GEMMs, its scores and weighted sums on BF16 MMAs (`prefill_tc.cu`); a sequence with images keeps the exact attention |
-| Hy4 | routed experts (gate_up, down) | one BF16 GEMM an expert on its slot's BF16 weights (`pf_gather16.cu`); experts that run from a packed `.f12` copy keep that copy's exact kernels |
+| Hy4 | routed experts (gate_up, down) | one BF16 GEMM an expert on its slot's BF16 weights (`pf_gather16.cu`); with a packed `.f12` copy, an expert of more than 64 pairs is decoded to BF16 first and the others keep that copy's exact kernels |
 
 ### Parts that change no output bit
 
