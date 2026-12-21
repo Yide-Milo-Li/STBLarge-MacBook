@@ -42,8 +42,12 @@ json.dump({"name": name, "fed_ids": [[1, 2, 3]], "gen_ids": [gen], "top": "top2"
           open(f"{out}/{name}.ids.json", "w", encoding="utf-8"), ensure_ascii=False)
 stats = {"name": name, "cat": "orig", "lib": value("--lib"), "decode_tok_s": step["rate"], "prefill_tok_s": 20.5, "prefill_tokens": 3,
          "gen_tokens": len(gen), "misses_per_token": 12.5}
-if not step.get("drafts"):
+if os.environ["SUITE_NOSPEC"] == "1" and not step.get("drafts"):
     stats["nospec"] = True
+draft = int(os.environ["SUITE_NOSPEC"] == "0")
+assert os.environ["STBL_DSPARK"] == str(draft)
+stats.update(tokens_per_pass=1.0, verify_n_hist=[7 - draft, draft] + [0] * 6,
+             turns=[dict(passes=7, draft_ms=draft * 1.5, verify_ms=8.0, draft_misses_per_pass=2 * draft)])
 json.dump(stats, open(f"{out}/{name}.json", "w"), indent=1)
 open(f"{out}/{name}.top.npz", "wb").write(b"logits")
 print(f"suite: {name} decode {step['rate']} tok/s over {len(gen) - 1} tokens; prefill 3 tokens 0s (20.5 tok/s)")
@@ -53,6 +57,16 @@ print(f"suite: {name} decode {step['rate']} tok/s over {len(gen) - 1} tokens; pr
 RUN = r'''
 import os, sys
 argv = sys.argv[1:]
+if os.environ.get("ARRAYS"):
+    import numpy as np
+    draft = "--spec" in argv
+    assert os.environ["STBL_DSPARK"] == str(int(draft))
+    n = int(argv[argv.index("--tokens") + 1])
+    logits = np.zeros((n, 8), dtype=np.float32)
+    if draft and os.environ["ARRAYS"] == "bad":
+        logits[-1, -1] = -0.0
+    np.savez(argv[0], prompt_ids=[1, 2], ids=np.arange(n), logits=logits, passes=str(draft))
+    sys.exit(0)
 contents = os.environ["FAKE_NPZ"].split(",")
 state = os.environ["FAKE_PLAN"] + ".runs"
 n = int(open(state).read()) if os.path.exists(state) else 0
@@ -64,6 +78,9 @@ open(argv[0], "w").write(argv[argv.index("--tokens") + 1] + " " + contents[n])
 '''
 COMPARE = r'''
 import sys
+if sys.argv[1].endswith(".npz") and open(sys.argv[1], "rb").read(2) == b"PK":
+    print("same 8 tokens")
+    sys.exit(0)
 a, b = (open(p).read() for p in sys.argv[1:3])
 print("  step 0: max|dlogit| 0.0000  KL 0.00e+00  ref margin 1.250")
 print(f"same {a.split()[0]} tokens; worst max|dlogit| 0.0000, worst KL 0.00e+00" if a == b else "first difference at token 3 (ref margin 0.250); before it worst max|dlogit| 0.0100, worst KL 1.00e-06")
@@ -364,6 +381,41 @@ def main():
            "4 runs at " + revision in done.stdout,
            f"the archive: {kept} {done.stderr}")
     refused(call("archive", good, dest), "is not empty", "an archive over another")
+
+    both = {name: [dict(rate=v) for v in (20, 22, 24, 21)] for name in plan}
+    done, paired, calls, out = session(both, "both", ["--compare-drafts"], env={"STBL_DSPARK": "0", "SUITE_NOSPEC": "1"})
+    expect(done.returncode == 0, f"paired session failed: {done.stderr}")
+    expect([(c["sample"], c["nospec"]) for c in calls] == [
+        ("alpha", "1"), ("alpha", "0"), ("beta", "1"), ("beta", "0"),
+        ("beta", "0"), ("beta", "1"), ("alpha", "0"), ("alpha", "1")], "paired order")
+    expect(paired["summary"]["verified_drafts"] == 4 and paired["summary"]["delta_tok_s"] == 2.5 and
+           paired["runs"][1]["draft_ms"] == 1.5 and paired["runs"][1]["draft_misses_per_pass"] == 2, "paired measurements")
+    tampered(lambda v, d: v["runs"][1]["mode"].update(STBL_DSPARK="0"), "draft settings", "wrong mode", out)
+    tampered(lambda v, d: v["runs"][1].update(verify_ms=1), "verify_ms", "wrong verify time", out)
+    tampered(lambda v, d: v["runs"][1].update(drafts=False), "alternating order", "mislabelled draft run", out)
+    tampered(lambda v, d: rewrite(d, "run-1-draft/alpha.json", lambda x: x.update(verify_n_hist=[0] * 8)),
+             "inconsistent draft counters", "missing passes", out)
+    both["alpha"][1]["gen"] = [1] * 8
+    refused(session(both, "drift", ["--compare-drafts"])[0], "different tokens", "draft output drift")
+    try:
+        import numpy  # noqa: F401
+    except ImportError:
+        print("skipped check 1 array tests (NumPy unavailable)")
+    else:
+        for case in ("good", "bad"):
+            target = out if case == "good" else os.path.join(tmp, "wrong-logits")
+            done = call("check1", "--compare-drafts", "--tokens", "8", "--out", target, "--model", "ckpt", *quiet,
+                        env={"ARRAYS": case})
+            if case == "bad":
+                refused(done, "full logits", "signed zero changed")
+            else:
+                expect(done.returncode == 0, f"paired check 1 failed: {done.stderr}")
+                tampered(lambda v, d: rewrite(d, "check1.json", lambda x: x.update(same_arrays=False)),
+                         "full logits", "check 1 evidence changed", out)
+    copy = os.path.join(tmp, "archive-both")
+    done = call("archive", out, copy)
+    expect(done.returncode == 0 and os.path.isfile(os.path.join(copy, "run-2-draft", "beta.ids.json")),
+           f"paired archive: {done.stderr}")
 
     if failures:
         print(f"test_suite_session: {failures} of {checks} checks failed", file=sys.stderr)
