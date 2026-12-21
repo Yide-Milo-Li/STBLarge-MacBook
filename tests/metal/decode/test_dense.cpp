@@ -2,6 +2,7 @@
 // docs/metal/numerical-contract.md.
 //
 //   test_dense KERNELS DENSE QWEN4 [--mock] [--ckpt DIR --ids FILE [--positions N] [--any-shape]]
+//              [--columns 1..8 --column-library FILE]
 //
 // KERNELS, DENSE and QWEN4 are kernels.metal, kernels_dense.metal and kernels_qwen4.metal.
 // Without --ckpt only the synthetic cases run. With it the host decode runs N positions of the
@@ -275,6 +276,85 @@ void projection_cases(Dispatcher &d, bool loaded) {
         reject({&wb, 16}, {&yb, 20});
         reject({&wb, 16}, {&wb, 16});
     }
+}
+
+// Compare against the dispatcher's selected single-column path, including any device specialization.
+void column_cases(Dispatcher &d, uint32_t width, const std::string &ckpt, bool any_shape, bool mock) {
+    ComputeError err;
+    uint64_t seed = 117;
+    size_t tested = 0;
+    const auto compare = [&](const std::string &name, const uint16_t *w, uint32_t rows, uint32_t k) {
+        const Words x = random_words(size_t{width} * k, ++seed, 1.0f);
+        DeviceBuffer wb, xb, yb, one;
+        REQUIRE(d.alloc_shared(uint64_t{rows} * k * 2, wb, err));
+        REQUIRE(d.alloc_shared(x.size() * 2, xb, err));
+        REQUIRE(d.alloc_shared(uint64_t{rows} * width * 2 + 8, yb, err));
+        REQUIRE(d.alloc_shared(uint64_t{rows} * 2, one, err));
+        memcpy(wb.contents(), w, size_t{rows} * k * 2);
+        memcpy(xb.contents(), x.data(), x.size() * 2);
+        GemvRowsView v{rows, k, {&wb, 0}, {&xb, 0}, {&yb, 4}, {}};
+        if (!tested) {
+            CommandBatch invalid;
+            REQUIRE(d.begin_batch(invalid, err));
+            check(!encode_gemv_columns(d, invalid, v, 0, err) && !encode_gemv_columns(d, invalid, v, 9, err), "invalid width");
+            auto bad = v;
+            bad.output_f32 = {&one, 0};
+            check(!encode_gemv_columns(d, invalid, bad, 1, err) && err.field == "output", "ignored FP32 output");
+            bad = v;
+            bad.input.offset_bytes = 8;
+            check(!encode_gemv_columns(d, invalid, bad, width, err) && err.field == "buffer", "short column input");
+        }
+        GemvTiming timing;
+        Words baseline(size_t{rows} * width);
+        for (uint32_t c = 0; c < width; ++c) {
+            CommandBatch single;
+            REQUIRE(d.begin_batch(single, err));
+            REQUIRE(encode_projection(d, single, rows, k, v.weights, {&xb, uint64_t{c} * k * 2}, {&one, 0}, err));
+            REQUIRE(d.commit(single, err));
+            REQUIRE(d.wait(single, timing, err));
+            memcpy(baseline.data() + size_t{c} * rows, one.contents(), size_t{rows} * 2);
+        }
+        for (uint32_t n = 1; n <= width; ++n) {
+            CommandBatch batch;
+            REQUIRE(d.begin_batch(batch, err));
+            memset(yb.contents(), 0xee, yb.bytes());
+            REQUIRE(encode_gemv_columns(d, batch, v, n, err));
+            REQUIRE(d.commit(batch, err));
+            REQUIRE(d.wait(batch, timing, err));
+            const auto *p = static_cast<const uint8_t *>(yb.contents());
+            const size_t bytes = size_t{n} * rows * 2;
+            check(p[3] == 0xee && p[4 + bytes] == 0xee, "column output bounds");
+            check(!memcmp(p + 4, baseline.data(), bytes), name + " differs at width " + std::to_string(n));
+            if (!mock) std::cout << "columns " << n << " matrix " << name << " rows " << rows << " k " << k
+                                 << " gpu_us " << timing.gpu_seconds * 1e6 << "\n";
+        }
+        ++tested;
+    };
+    for (auto [rows, k] : {std::pair<uint32_t, uint32_t>{5, 64}, {16, 512}, {7, 2048}}) {
+        const auto w = random_words(size_t{rows} * k, ++seed, 0.15f);
+        compare("synthetic", w.data(), rows, k);
+    }
+    if (!ckpt.empty()) {
+        CkptMeta meta;
+        ModelShape shape;
+        std::string why;
+        check(meta.open(ckpt, why), why);
+        REQUIRE(any_shape ? config_shape(meta, shape, err) : model_shape(meta, shape, err));
+        auto weights = ref::open_checkpoint(ckpt, why);
+        check(weights != nullptr, why);
+        for (const auto &t : decode_tensors(shape)) {
+            if (t.shape.size() != 2 || (t.kind != WeightKind::kResident && t.kind != WeightKind::kRaw)) continue;
+            const uint32_t rows = t.shape[0], k = t.shape[1];
+            const auto *w = weights->words(t.name, size_t{rows} * k, why);
+            check(w != nullptr, why);
+            compare(t.name, w, rows, k);
+            if (t.name == "lm_head.weight") {
+                const auto prefix = ref::draft_rows(shape, {0});
+                if (prefix < rows) compare("draft prefix", w, prefix, k);
+            }
+        }
+    }
+    std::cout << "PASS " << tested << " BF16 matrices at widths 1.." << width << " against single projections\n";
 }
 
 // gemv_bf16_rows at shapes the pinned GEMV refuses, with the sums before their rounding.
@@ -1474,6 +1554,8 @@ int main(int argc, char **argv) try {
     bool mock = false, any_shape = false;
     std::string ckpt, ids;
     size_t positions = 8;
+    uint32_t columns = 0;
+    std::string column_library;
     for (int i = 4; i < argc; ++i) {
         const std::string arg = argv[i];
         const auto value = [&] {
@@ -1485,6 +1567,12 @@ int main(int argc, char **argv) try {
         else if (arg == "--ckpt") ckpt = value();
         else if (arg == "--ids") ids = value();
         else if (arg == "--positions") positions = std::stoul(value());
+        else if (arg == "--column-library") column_library = value();
+        else if (arg == "--columns") {
+            const auto n = value();
+            check(n.size() == 1 && n[0] >= '1' && n[0] <= '8', "--columns takes 1..8");
+            columns = n[0] - '0';
+        }
         else throw std::runtime_error("unknown argument " + arg);
     }
     ComputeError err;
@@ -1505,6 +1593,10 @@ int main(int argc, char **argv) try {
     REQUIRE(check_contraction(*d, err));
     std::cout << "libraries dense " << d->library_sha256(kDenseLibrary) << " qwen4 " << d->library_sha256(kQwen4Library) << "\n";
 
+    if (columns) {
+        REQUIRE(d->load_library(kColumnsLibrary, column_library, err));
+        column_cases(*d, columns, ckpt, any_shape, mock);
+    }
     rows_cases(*d);
     refusals(*d);
     const Tally t = synthetic(*d, mock);
@@ -1519,7 +1611,7 @@ int main(int argc, char **argv) try {
     std::cout << "PASS synthetic QSA steps\n";
     ple_synthetic(*d, mock).print("ple synthetic");
     std::cout << "PASS synthetic n-gram updates\n";
-    if (!ckpt.empty()) checkpoint(*d, ckpt, ids, positions, any_shape, mock);
+    if (!ckpt.empty() && (!columns || !ids.empty())) checkpoint(*d, ckpt, ids, positions, any_shape, mock);
     std::cout << (mock ? "PASS CPU mock\n" : "PASS Metal dense\n");
     return 0;
 } catch (const std::exception &e) {

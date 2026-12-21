@@ -11,6 +11,7 @@
 namespace stbl::metal::compute {
 
 inline constexpr char kDenseLibrary[] = "dense";
+inline constexpr char kColumnsLibrary[] = "columns";
 
 // Only the measured auxiliary source may replace a general projection.
 inline constexpr char kDensePairsSha256[] = "ee6cc8f5ae42fb36e13b9783feb2d79be4f312587a5efcaaf25362b07c083493";
@@ -43,6 +44,10 @@ bool check_gemv_rows(const GemvRowsView &view, ComputeError &err);
 
 // One dispatch. After a false return the batch must not be committed.
 bool encode_gemv_rows(const Dispatcher &dispatcher, CommandBatch &batch, const GemvRowsView &view, ComputeError &err);
+
+// Each column is one contiguous vector. A restricted head uses a prefix of the weight rows.
+bool encode_gemv_columns(const Dispatcher &dispatcher, CommandBatch &batch, const GemvRowsView &view, uint32_t columns,
+                         ComputeError &err);
 
 // y = B(W x) in the order of gemv_bf16_ref. Selected M5 Pro shapes use 16 lanes per row.
 // The fallback is gemv_bf16_k_view for rows divisible by 4 and k divisible by 512,

@@ -88,6 +88,23 @@ bool encode_gemv_rows(const Dispatcher &dispatcher, CommandBatch &batch, const G
                                     f32 ? 4 : 3, &params, sizeof params, grid, err);
 }
 
+bool encode_gemv_columns(const Dispatcher &d, CommandBatch &batch, const GemvRowsView &v, uint32_t columns,
+                         ComputeError &err) {
+    if (!check_gemv_rows(v, err)) return false;
+    if (!columns || columns > 8 || v.k > UINT32_MAX / columns || v.rows > UINT32_MAX / columns ||
+        d.device_caps().thread_execution_width != 32)
+        return refuse(err, "columns", "expected 1..8 columns with 32-bit offsets and 32 SIMD lanes");
+    if (v.output_f32.buffer) return refuse(err, "output", "column projections write BF16 only");
+    const KernelBuffer args[] = {
+        kernel_arg(v.weights, uint64_t{v.rows} * v.k * 2, false),
+        kernel_arg(v.input, uint64_t{columns} * v.k * 2, false),
+        kernel_arg(v.output_bf16, uint64_t{columns} * v.rows * 2, true),
+    };
+    const uint32_t params[] = {v.rows, v.k, columns};
+    return d.encode_kernel(batch, kColumnsLibrary, "gemv_bf16_columns", args, 3, params, sizeof params,
+                           {(v.rows + 3) / 4, 128}, err);
+}
+
 bool encode_projection(const Dispatcher &dispatcher, CommandBatch &batch, uint32_t rows, uint32_t k,
                        const DeviceSpan &w, const DeviceSpan &x, const DeviceSpan &y, ComputeError &err) {
     if (!w.buffer || !x.buffer || !y.buffer) return refuse(err, "buffers", "projection without a buffer");
