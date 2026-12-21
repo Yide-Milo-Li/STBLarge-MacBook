@@ -86,6 +86,10 @@ int main(int argc, char **argv) {
         assert(b.step == 141637120.0 + 1017118720.0 && b.slope == 40.0 * 8 * 4374528);
         const auto fewer = draft_bytes(s, 4374528, 8192);
         assert(fewer.fixed == b.fixed && fewer.step == 141637120.0 + 8192 * 4096);
+        // The output head stays out of the forward's fixed part, as on CUDA.
+        auto wide = s;
+        wide.vocab *= 2;
+        assert(draft_bytes(wide, 4374528, 8192).fixed == b.fixed);
         const auto price = b.price(1e9);
         assert(price.fixed == b.fixed / 1e9 && price.slope == b.slope / 1e9 && price.draft == b.step / 1e9);
         return 0;

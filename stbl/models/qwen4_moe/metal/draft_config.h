@@ -29,7 +29,10 @@ inline DraftBytes draft_bytes(const ModelShape &s, uint64_t slot_bytes, uint32_t
         for (auto d : t.shape) n *= d;
         return n;
     };
+    // As qw_rule_defaults in qwen4_exp/load.cu prices a forward: its resident matrices without
+    // the output head, which every position reads and the measured level accounts for.
     for (const auto &t : decode_tensors(s)) {
+        if (t.name == "lm_head.weight") continue;
         if (t.kind == WeightKind::kResident || (t.kind == WeightKind::kRaw && t.shape.size() == 2)) b.fixed += bytes(t);
     }
     for (bool qsa : s.qsa) {
