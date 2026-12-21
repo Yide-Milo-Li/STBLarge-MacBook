@@ -19,7 +19,7 @@ public:
     Simulator(const RouteTrace &t, const SimConfig &c, SimResult &r, std::vector<uint32_t> *log)
         : t_(t), c_(c), r_(r), log_(log), L_(t.header.layers), E_(t.header.experts), K_(t.header.top_k) {}
 
-    bool run(std::string &error);
+    bool run(std::string &error, uint32_t width = 1, ForwardStats *stats = nullptr);
 
 private:
     // ---- the cache: slots, the key each holds, and the recency list (head: most recently used) ----
@@ -213,7 +213,7 @@ private:
     std::set<std::tuple<uint64_t, uint64_t, int32_t>> order_;
 };
 
-bool Simulator::run(std::string &error) {
+bool Simulator::run(std::string &error, uint32_t width, ForwardStats *stats) {
     const uint64_t keys = static_cast<uint64_t>(L_) * E_;
     // A slot is never freed, only reused, so no more slots are handed out than there are keys.
     const uint32_t C = static_cast<uint32_t>(std::min<uint64_t>(c_.capacity, keys));
@@ -242,15 +242,39 @@ bool Simulator::run(std::string &error) {
     }
     r_.layers.assign(L_, LayerSimStats{});
 
-    std::vector<uint8_t> was_cached(K_), was_prefetched(K_);
-    for (record_ = first_; record_ < t_.records(); ++record_) {
+    std::vector<uint8_t> was_cached(width * K_), was_prefetched(width * K_);
+    std::vector<uint16_t> group;
+    std::vector<uint64_t> seen(width > 1 ? E_ : 0);
+    uint64_t n = 1;
+    for (record_ = first_; record_ < t_.records(); record_ += n) {
+        const uint64_t end = record_ < t_.prefill_records ? t_.prefill_records : t_.records();
+        n = std::min<uint64_t>(width, end - record_);
         counting_ = record_ >= count_from;
-        if (counting_) ++r_.tokens;
+        if (counting_) r_.tokens += n;
+        if (stats && counting_) ++stats->windows;
         const double pos = static_cast<double>(t_.position(record_));
         for (uint32_t l = 0; l < L_; ++l) {
             now_ = (record_ - first_) * L_ + l;
             ++tick_;
             const uint16_t *route = t_.route(record_, l);
+            uint32_t count = K_;
+            if (n > 1) {
+                group.clear();
+                for (uint64_t j = 0; j < n; ++j) {
+                    const auto *ids = t_.route(record_ + j, l);
+                    for (uint32_t k = 0; k < K_; ++k) {
+                        if (seen[ids[k]] == tick_) continue;
+                        seen[ids[k]] = tick_;
+                        group.push_back(ids[k]);
+                    }
+                }
+                route = group.data();
+                count = static_cast<uint32_t>(group.size());
+            }
+            if (stats && counting_) {
+                stats->unique += count;
+                stats->peak = std::max(stats->peak, count);
+            }
             LayerSimStats &ls = r_.layers[l];
             // 1. the prefetches issued for this layer settle
             for (uint32_t key : pending_) {
@@ -264,7 +288,7 @@ bool Simulator::run(std::string &error) {
                 }
             }
             // 2. hits move to the front and are pinned
-            for (uint32_t k = 0; k < K_; ++k) {
+            for (uint32_t k = 0; k < count; ++k) {
                 const uint32_t key = l * E_ + route[k];
                 const int32_t s = slot_of_[key];
                 was_cached[k] = s != kNone;
@@ -279,7 +303,7 @@ bool Simulator::run(std::string &error) {
             // 4. demand misses, in rank order; as the engine's expert() does, a hit moves to the front
             // again in its turn, so the layer's routes end up at the front in rank order
             bool stalled = false;
-            for (uint32_t k = 0; k < K_; ++k) {
+            for (uint32_t k = 0; k < count; ++k) {
                 if (counting_) {
                     if (was_prefetched[k]) ++ls.prefetch_hits;
                     else if (was_cached[k]) ++ls.hits;
@@ -423,6 +447,27 @@ bool simulate(const RouteTrace &trace, const SimConfig &config, SimResult &out, 
     if (eviction_log) eviction_log->clear();
     Simulator sim(trace, config, out, eviction_log);
     return sim.run(error);
+}
+
+bool simulate_forwards(const RouteTrace &trace, uint32_t width, uint32_t capacity, ForwardStats &out, std::string &error) {
+    if (!validate_route_trace(trace, error)) return false;
+    if (!width || width > 8 || !trace.decode_records || capacity < trace.header.top_k) {
+        error = "need width 1..8, decode records and capacity at least top_k";
+        return false;
+    }
+    SimConfig c;
+    c.capacity = capacity;
+    c.policy = Policy::kLru;
+    c.prefetch = PrefetchMode::kNone;
+    c.prefill = PrefillMode::kWarm;
+    c.warmup_tokens = 0;
+    SimResult result;
+    ForwardStats stats;
+    if (!Simulator(trace, c, result, nullptr).run(error, width, &stats)) return false;
+    stats.pairs = result.accesses;
+    stats.misses = result.demand_misses;
+    out = stats;
+    return true;
 }
 
 std::vector<uint32_t> prefetch_guess(const RouteTrace &trace, PrefetchMode mode, uint32_t n, uint64_t record, uint32_t layer) {

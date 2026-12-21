@@ -851,6 +851,20 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: test_sim [--tmp DIR]\n");
         return 2;
     }
+    {
+        // The prompt warms 0 and 1. The first decode union must pin both hits
+        // before it installs 2. The last, partial window needs only 3.
+        const auto t = make_trace(1, 4, 2, {{{0, 1}}, {{2, 1}}, {{0, 2}}, {{3, 0}}}, 1);
+        ForwardStats r;
+        std::string why;
+        CHECK(simulate_forwards(t, 2, 3, r, why));
+        CHECK(r.windows == 2 && r.pairs == 6 && r.unique == 5 && r.misses == 2 && r.peak == 3);
+        CHECK(!simulate_forwards(t, 2, 2, r, why));
+        CHECK(!simulate_forwards(t, 9, 4, r, why));
+        CHECK(!simulate_forwards(t, 0, 4, r, why));
+        CHECK(simulate_forwards(t, 1, 3, r, why));
+        CHECK(r.windows == 3 && r.unique == 6 && r.misses == 2);
+    }
     test_lru_and_belady_by_hand();
     test_tail_scan_by_hand();
     test_derived_tail();

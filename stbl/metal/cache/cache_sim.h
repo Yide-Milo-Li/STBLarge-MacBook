@@ -49,8 +49,8 @@
 //
 // Not modeled: read timing and queueing, STBL_HEAT_SOFT's counts for unrouted experts (the trace
 // does not hold the layer's own router scores), the stall-time guess (STBL_SPEC_*), the L + 2
-// prefetch (STBL_PREFETCH2), the nursery, and a prefill that takes several positions in one
-// forward. STBL_HEAT_SOFT is on in the engine by
+// prefetch (STBL_PREFETCH2) and the nursery. Only simulate_forwards batches positions.
+// STBL_HEAT_SOFT is on in the engine by
 // default (an unrouted expert at rank r = top_k + 1 .. 2 top_k adds 0.5^(r - top_k) uses: ranks
 // 9 to 16 for Qwen4), so tail's counts are the engine's with STBL_HEAT_SOFT=0.
 //
@@ -164,6 +164,14 @@ struct SimResult {
 // (layer x experts + expert) in order, the warm-up's included.
 bool simulate(const RouteTrace &trace, const SimConfig &config, SimResult &out, std::string &error,
               std::vector<uint32_t> *eviction_log = nullptr);
+
+// LRU, no guesses. Warm with the prompt in separate windows. Each layer acquires
+// the union in first-use order, but still computes every (position, rank) pair.
+struct ForwardStats {
+    uint64_t windows = 0, pairs = 0, unique = 0, misses = 0;
+    uint32_t peak = 0;
+};
+bool simulate_forwards(const RouteTrace &trace, uint32_t width, uint32_t capacity, ForwardStats &out, std::string &error);
 
 // The guess a prefetch mode makes for layer + 1 while `layer` of `record` runs, in the order it is
 // read: what simulate() reads at its step 5, for a replay that issues the same hints. `n` is the

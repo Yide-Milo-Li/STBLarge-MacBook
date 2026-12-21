@@ -33,6 +33,7 @@
 
 #include <atomic>
 #include <map>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -50,6 +51,7 @@ int usage(const std::string &why) {
     fprintf(stderr, "cache_sim: %s\n", why.c_str());
     fprintf(stderr,
             "usage:\n"
+            "  cache_sim forwards --trace FILE --capacities A,B,... [--json FILE]\n"
             "  cache_sim run   --trace FILE --capacity N [--policy lru|tail|belady] [--prefetch MODE]\n"
             "                  [--warmup N] [--prefill skip|warm|count] [--limit N] [--slot-bytes N]\n"
             "                  [--tail T,TC,G,LT,LTC] [--keep-wrong] [--evict-guesses] [--json FILE]\n"
@@ -241,6 +243,37 @@ int run_one(int argc, char **argv) {
     return 0;
 }
 
+int run_forwards(int argc, char **argv) {
+    std::map<std::string, std::string> o;
+    std::string why;
+    if (!parse_options(argc, argv, {"trace", "capacities", "json"}, {}, o, why)) return usage(why);
+    if (o["trace"].empty() || o["capacities"].empty()) return usage("forwards needs --trace and --capacities");
+    RouteTrace t;
+    if (!read_route_trace(o["trace"], t, why)) return refuse("forwards", why);
+    std::ostringstream report;
+    report << "{\"synthetic\":" << (t.header.synthetic() ? "true" : "false")
+           << ",\"layers\":" << t.header.layers << ",\"decode\":" << t.decode_records
+           << ",\"prefill\":" << t.prefill_records << ",\"runs\":[";
+    bool first = true;
+    for (const auto &s : split(o["capacities"])) {
+        uint32_t cap;
+        if (!parse_u32(s, cap)) return usage("bad capacity");
+        for (uint32_t width = 1; width <= 8; ++width) {
+            ForwardStats r;
+            if (!simulate_forwards(t, width, cap, r, why)) return refuse("forwards", why);
+            report << (first ? "" : ",") << "\n{\"capacity\":" << cap << ",\"width\":" << width
+                   << ",\"windows\":" << r.windows << ",\"pairs\":" << r.pairs << ",\"unique\":" << r.unique
+                   << ",\"peak\":" << r.peak << ",\"misses\":" << r.misses << "}";
+            first = false;
+        }
+    }
+    report << "]}\n";
+    if (o.count("json")) {
+        if (!write_text(o["json"], report.str(), why)) return refuse("forwards", why);
+    } else printf("%s", report.str().c_str());
+    return 0;
+}
+
 int run_sweep(int argc, char **argv) {
     std::map<std::string, std::string> o;
     std::string why;
@@ -333,6 +366,7 @@ int main(int argc, char **argv) {
     if (argc < 2) return usage("no command");
     const std::string command = argv[1];
     if (command == "run") return run_one(argc, argv);
+    if (command == "forwards") return run_forwards(argc, argv);
     if (command == "sweep") return run_sweep(argc, argv);
     return usage("unknown command " + command);
 }

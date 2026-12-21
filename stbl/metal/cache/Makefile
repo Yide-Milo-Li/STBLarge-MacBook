@@ -103,6 +103,8 @@ endef
 define RUN_SIM_TESTS
 	"$(1)/test_sim" --tmp "$(BUILD_DIR)/tmp"
 	"$(1)/trace_tool" synth --out "$(BUILD_DIR)/tmp/sim.trace" --shape 4,32,4 --prefill 3 --decode 120 --seed 5
+	"$(1)/cache_sim" forwards --trace "$(BUILD_DIR)/tmp/sim.trace" --capacities 32,64,128 --json "$(BUILD_DIR)/tmp/forwards.json"
+	python3 -c 'import json; r=json.load(open("$(BUILD_DIR)/tmp/forwards.json"))["runs"]; assert len(r)==24 and all(x["pairs"] == 1920 and x["misses"] <= x["unique"] <= x["pairs"] for x in r)'
 	"$(1)/cache_sim" sweep --trace "$(BUILD_DIR)/tmp/sim.trace" --capacities 12,40,90,200 --warmup 20 --jobs 1 \
 		--json "$(BUILD_DIR)/tmp/sweep1.json" >/dev/null
 	"$(1)/cache_sim" sweep --trace "$(BUILD_DIR)/tmp/sim.trace" --capacities 12,40,90,200 --warmup 20 --jobs 4 \
