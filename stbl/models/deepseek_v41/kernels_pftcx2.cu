@@ -14,7 +14,6 @@
 // ran slower than dec4e; those take this kernel without r (STBL_PF_TCX2_RALL=1: r on every width, to compare).
 // A K stage is 2 blocks; 3 stages in flight (2 for 128 columns), the scales of a stage pair in a 2-slot ring (a 4-byte copy covers 4
 // blocks). 8 warps of 32 rows x NC/2 columns; the weights prefetched into L2 12 blocks ahead.
-// STBL_PF_TCX2_GROUP=<1..16>: G tiles in a row walk the row tiles together (CTA order; default 1 = each tile's row tiles in a row).
 // STBL_PF_TCX2_CHECK=1: every group also through kernels_pftcx.cu (its buffers and input codes too), eo compared value by value and
 // both timed (CUDA events, the order alternating by group); a line at exit. A compile unit with arch-specific instructions
 // (arch_a.mk), linked after everything else; nothing else calls its kernels, and the decode path never does.
@@ -74,7 +73,7 @@ struct Args {
     const float *wts;
     uint8_t *mc, *ms;
     __nv_bfloat16 *eo;
-    int dim, inter, rows, ntiles, group;  // rows: the row tiles; ntiles: this launch's tiles; group: STBL_PF_TCX2_GROUP
+    int dim, inter, rows, ntiles, group;  // rows: the row tiles; ntiles: this launch's tiles; group: the tiles in a row that walk the row tiles together (1)
     float limit;
     uint8_t tz[kMaxTiles];    // a tile's item
     uint16_t tc0[kMaxTiles];  // its first column
@@ -486,18 +485,6 @@ bool rall_env() {
     }();
     return v;
 }
-int group_env() {
-    static const int v = [] {
-        const char *e = getenv("STBL_PF_TCX2_GROUP");
-        const int g = e && e[0] ? atoi(e) : 1;
-        if (g < 1 || g > 16) {
-            fprintf(stderr, "stbl: STBL_PF_TCX2_GROUP=%s: not 1 .. 16; 1 taken\n", e);
-            return 1;
-        }
-        return g;
-    }();
-    return v;
-}
 
 bool hw_ok() {
     static int ok = -1;
@@ -623,8 +610,8 @@ int stbl_pf_tcx2_experts(const uint8_t *const *slot, const int *q0, const int *c
     }
     if (!bf.said) {
         fprintf(stderr, "stbl: STBL_PF_PARTS r/s: DeepSeek's routed experts: r %s (E2M1 through ldmatrix into the mixed MMA), s %s (tiles by width), "
-                        "group %d%s%s (every bit of kernels_pftcx.cu's; said once)\n",
-                (flags & 1) ? "on" : "off", (flags & 2) ? "on" : "off", x2::group_env(), x2::check_on() ? ", STBL_PF_TCX2_CHECK on" : "",
+                        "group 1%s%s (every bit of kernels_pftcx.cu's; said once)\n",
+                (flags & 1) ? "on" : "off", (flags & 2) ? "on" : "off", x2::check_on() ? ", STBL_PF_TCX2_CHECK on" : "",
                 !(flags & 1) ? "" : x2::rall_env() ? ", r on every width (STBL_PF_TCX2_RALL)" : ", r on the 128-column tiles");
         atexit(x2::at_exit);
     }
@@ -634,7 +621,7 @@ int stbl_pf_tcx2_experts(const uint8_t *const *slot, const int *q0, const int *c
     for (int i = 0; i < 3; i++) S.tiles[i] += (long long)tl[i].size();
     for (int m = 0; m < 3; m++) a.wc[m] = at[2 * m], a.ws[m] = at[2 * m + 1];
     a.xi = xi, a.yi = yi, a.wts = wts, a.mc = bf.mc, a.ms = bf.ms, a.eo = (__nv_bfloat16 *)eo;
-    a.dim = dim, a.inter = inter, a.limit = limit, a.group = x2::group_env();
+    a.dim = dim, a.inter = inter, a.limit = limit, a.group = 1;
     auto mine = [&] {
         if (flags & 1) x2::run_all<true>(a, tl, bf.xc, bf.xs, st);
         else x2::run_all<false>(a, tl, bf.xc, bf.xs, st);
