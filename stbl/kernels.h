@@ -565,6 +565,16 @@ int stbl_qw_q4_take(const void *w, const void *s, const float *x, float *y, int 
 int stbl_qw_q4_pipe(const void *w, const void *s, const float *x, float *y, int rows, int k, const int *cfg, cudaStream_t st);
 // STBL_PF_FAST=4 (pf_gather16.cu, linked last): d [q][k] BF16 = x's rows xi[r] (xi null: row r; rows ldx floats apart) rounded to BF16.
 void stbl_pf_gather16(uint16_t *d, const float *x, const int *xi, int ldx, int k, int q, cudaStream_t st);
+// The layer-wise prefill's absorbed-MLA attention for a run of n positions (pf_attnb.cu, linked last), each output bit for bit the decode
+// kernels'. stbl_pf_kvb_ok: whether the two kv_b products take the shape. stbl_pf_qab_xb: stbl_hy_q_absorb's outputs (qa, q 16-byte
+// aligned). stbl_pf_vup_xb: stbl_hy_attn_vup_gate's (gate null: none), position j's olat rows [heads][rank] at olat + (j / 8) * ogs +
+// (j % 8) * ors. stbl_pf_topk_xb: stbl_index_topk(picks + b * ldp, s + b * lds, n, k, 0) of the queries at pos0 + b (b < nq), n =
+// (pos0 + b) / ratio, none below qmin.
+int stbl_pf_kvb_ok(const void *kvb, int nope, int rope, int vdim, int rank);
+void stbl_pf_qab_xb(float *qa, const float *q, const void *kvb, int n, int heads, int nope, int rope, int vdim, int rank, cudaStream_t st);
+void stbl_pf_vup_xb(float *out, const float *olat, size_t ogs, size_t ors, const void *kvb, const float *gate, int n, int heads, int nope, int vdim,
+                    cudaStream_t st);
+void stbl_pf_topk_xb(int *picks, int ldp, const float *s, size_t lds, int pos0, int nq, int ratio, int qmin, int k, cudaStream_t st);
 // STBL_PF_PARTS u (pf_fuse.cu, linked last): hooks of the DeepSeek-V4.1 recipe's layer-wise prefill, each the sequence named, bit for bit.
 // stbl_bf16_to_f32_async(res, hb) + stbl_hc_post_n(h, x, res, post, comb) + stbl_f32_to_bf16_async(hb, h) over n positions (hb in place,
 // res and h not written; keep_h: the sequence).
