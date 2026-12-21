@@ -46,7 +46,9 @@ These are the caller rules of [ready-slots.md](ready-slots.md), enforced in [slo
 
 ## Loads and failures
 
-A load runs on a reader thread: one read of the whole slot, the CRC32C of each block against the catalog's value, then the binder for block 0 and block 1. Reads, checks and bindings of different slots run at the same time; the cache's lock is not held across them.
+A reader loads the whole slot and checks both CRC32C values against the catalog before binding blocks 0 and 1 in order. The cache releases its lock during reads, checks and bindings. When neither queue has work, a cache hit leaves sleeping readers alone.
+
+On an Apple M5 Pro with unified memory, `ExpertStream` enables concurrent block checks for 4,374,528-byte slots with uncached reads, eight reader threads and either 2,048 or 5,120 slots. Both checks finish before the first bind. If both fail, the error still names block 0. Other configurations keep the serial check. See the [paired measurements](m5pro-compute-cache.md#block-checks).
 
 A failed load ends every lookup that waits on it. The message names the key, the stage, the slot, the file and the offset:
 
@@ -57,6 +59,10 @@ layer 1 expert 5: read failed for slot 0 generation 1, file L01.f11 offset 496: 
 The stages are `read`, `crc`, `bind` and `publish`. File names appear without their directory.
 
 ## Prefetch
+
+The decoder can project the next router on the current MoE input during initial cache fill. Set `STBL_METAL_PREFETCH_FILL=1` for the Metal library or pass `--prefetch-fill` to the decoder test program. The default is off. This mode trades extra reads for lower initial read wait. It improved [total throughput for an initial run and one repeat](m5pro-integration.md#initial-fill-and-reuse) by 3.00% including model open and prompts. It requested 14.11% more expert loads. Repeat generation alone was 0.10% slower.
+
+The decoder uses `Admission::kFreeOnly`. The cache checks for a full round of free slots while holding the same lock that reserves them. If the round cannot fit, the whole hint is skipped. A guess cannot displace a resident expert. The real router still runs at every layer and selects the experts and weights used for computation. An external route callback takes precedence. The test program rejects combining this option with `--oracle`.
 
 `prefetch` takes guesses for a later layer. A guess that already holds a slot is held, so the round's own reads cannot evict it. A guess that holds none is read at lower priority than any demand read, if a slot can be taken; otherwise it is skipped and counted. At most `prefetch_round` guesses are outstanding.
 
