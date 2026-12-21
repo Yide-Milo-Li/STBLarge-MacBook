@@ -26,13 +26,15 @@ capacity, preload = int(value("--capacity")), "--preload" in argv
 if preload and capacity < 100:
     sys.stderr.write("FAILED loading every expert: a cache of %d slots does not hold the store's 100 experts\n" % capacity)
     sys.exit(1)
-if preload:
+if preload and os.environ.get("FAKE_OMIT_PRELOAD") != "1":
     print("decode preload slots 100 read_bytes 437452800 seconds 0.25")
 misses = json.loads(os.environ.get("FAKE_MISSES", "{}")).get(str(capacity), 0 if preload else 7)
 print(f"decode cache lookups 640 hits {640 - misses} prefetch_hits 0 misses {misses} stalled_layers 3 read_bytes 1 evictions 0 peak_pinned 4 quarantined 0")
 for i, x in enumerate(argv):
     if x == "--window":
         name, lo, hi = argv[i + 1].split(":")
+        if name == "warm" and os.environ.get("FAKE_OMIT_WARM") == "1":
+            continue
         print(f"decode window {name} positions {lo} 40 wall us median 45000 mean 46000 p95 54000 p99 75000 gpu us median 29000 mean 29500 "
               f"read_wait us median 4200 mean 6100 p95 16000 p99 41000 lookups 320 hits {320 - misses} prefetch_hits 0 misses {misses} "
               f"late_hits 0 stalled_layers 3 read_bytes 1 prefetch_reads 0 wasted_prefetches 0 cancelled_reads 0")
@@ -62,13 +64,15 @@ def main():
         f.write(f'@"{sys.executable}" "{fake}" %*\n' if os.name == "nt" else f'#!/bin/sh\nexec "{sys.executable}" "{fake}" "$@"\n')
     os.chmod(launcher, 0o755)
 
-    def run(*options, misses=None):
+    def run(*options, misses=None, extra_env=None):
         for path in (log, out):
             if os.path.exists(path):
                 os.remove(path)
         env = {**os.environ, "FAKE_LOG": log}
         if misses is not None:
             env["FAKE_MISSES"] = json.dumps(misses)
+        if extra_env:
+            env.update(extra_env)
         done = subprocess.run([sys.executable, "-B", SCRIPT, "--decode", launcher, "--kernels", "k", "d", "q", "--ckpt", "ckpt", "--ids", "ids",
                                "--tokens", "40", "--json", out, "--warm-seconds", "0", *options], capture_output=True, text=True, env=env)
         calls = [json.loads(line) for line in open(log, encoding="utf-8")] if os.path.exists(log) else []
@@ -118,6 +122,40 @@ def main():
                           (("--experts", "100", "--fractions", "1.5"), "a share above the whole")):
         done, calls, _ = run(*options)
         expect(done.returncode == 2 and not calls, f"{what}: status {done.returncode}")
+
+    # Regression: --args=--any-shape passes a flag-like value cleanly through argparse.
+    done, calls, _ = run("--experts", "100", "--fractions", "1", "--args=--any-shape")
+    expect(done.returncode == 0 and "--any-shape" in calls[0], f"--args=--any-shape forwarded: {calls}")
+
+    # Regression: missing warm window or preload output must not falsely prove residency.
+    done, _, runs = run("--experts", "100", "--fractions", "1", "--warm-positions", "8", extra_env={"FAKE_OMIT_WARM": "1"})
+    expect(done.returncode == 1 and "misses_after_warm" not in runs[0], "missing warm window fails residency proof")
+    done, _, runs = run("--experts", "100", "--fractions", "1", "--warm-positions", "8", extra_env={"FAKE_OMIT_PRELOAD": "1"})
+    expect(done.returncode == 1 and "preload" not in runs[0], "missing preload line fails residency proof")
+
+    # Regression: a run that ends before --warm-seconds must not report fits=True.
+    sys.path.insert(0, HERE)
+    import run_decode_capacity as cap
+    real_sample = cap.sample
+    seq = iter([
+        {"pageouts": 0, "swapouts": 0, "compressions": 0, "decompressions": 0, "swapins": 0},
+        {"pageouts": 1, "swapouts": 2, "compressions": 5, "decompressions": 0, "swapins": 0},
+    ])
+    cap.sample = lambda: next(seq)
+    old_log = os.environ.get("FAKE_LOG")
+    os.environ["FAKE_LOG"] = log
+    try:
+        cap_args = argparse.Namespace(decode=launcher, kernels=["k", "d", "q"], ckpt="ckpt", ids="ids", tokens=40, context=64,
+                                      forced=0, experts=100, warm_positions=8, warm_seconds=60.0, max_seconds=30.0, args="")
+        report = cap.run_capacity(cap_args, 100)
+        expect(report["warm_reached"] is False and report["warm"] is None and report["growth_after_warm"] == {} and report["fits"] is None,
+               f"unreached warm-up leaves fits unknown: {report}")
+    finally:
+        cap.sample = real_sample
+        if old_log is None:
+            os.environ.pop("FAKE_LOG", None)
+        else:
+            os.environ["FAKE_LOG"] = old_log
 
     if failures:
         print(f"{failures} of {checks} checks failed", file=sys.stderr)

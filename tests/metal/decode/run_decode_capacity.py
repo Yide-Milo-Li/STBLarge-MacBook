@@ -24,6 +24,7 @@ import json
 import math
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -72,14 +73,15 @@ def run_capacity(args, capacity):
     if args.warm_positions:
         cmd += ["--window", f"warm:{args.warm_positions}:0"]
     cmd += shlex.split(args.args)
-    samples, stop = [], threading.Event()
+    start = time.monotonic()
+    # Capture an initial baseline before launching decode so fast runs still have start/end samples.
+    samples = [(start, sample())]
+    stop = threading.Event()
 
     def watch():
-        while not stop.is_set():
+        while not stop.wait(5.0):
             samples.append((time.monotonic(), sample()))
-            stop.wait(5.0)
 
-    start = time.monotonic()
     watcher = threading.Thread(target=watch)
     watcher.start()
     try:
@@ -94,12 +96,14 @@ def run_capacity(args, capacity):
     samples.append((time.monotonic(), sample()))
     seconds = time.monotonic() - start
     lines = [line for line in done.stdout.splitlines() if line.startswith(("decode ", "PASS"))]
-    warm = next((s for t, s in samples if t - start >= args.warm_seconds), samples[-1][1])
+    # Require a pre-end sample at or after warm_seconds so short runs cannot compare end to end.
+    warm = next((s for t, s in samples[:-1] if t - start >= args.warm_seconds), None)
     first, last = samples[0][1], samples[-1][1]
+    after_warm = growth(warm, last) if warm is not None else {}
     report = {
         "capacity": capacity, "exit": done.returncode, "seconds": round(seconds, 1), "samples": len(samples),
-        "start": first, "warm": warm, "end": last,
-        "growth_whole_run": growth(first, last), "growth_after_warm": growth(warm, last),
+        "start": first, "warm_reached": warm is not None, "warm": warm, "end": last,
+        "growth_whole_run": growth(first, last), "growth_after_warm": after_warm,
         "least_free_pages": min((s.get("free_pages", 0) for _, s in samples), default=0),
         "most_compressor_pages": max((s.get("compressor_pages", 0) for _, s in samples), default=0),
         "most_swap_used_mb": max((s.get("swap_used_mb", 0.0) for _, s in samples), default=0.0),
@@ -148,10 +152,12 @@ def main():
         args.capacities = [math.ceil(f * args.experts - 1e-9) for f in args.fractions]
 
     hog = None
-    ready = Path(tempfile.mkdtemp()) / "hog.ready"
+    hog_dir = None
     reports = []
     try:
         if args.hog and args.hog_gib > 0:
+            hog_dir = tempfile.mkdtemp()
+            ready = Path(hog_dir) / "hog.ready"
             hog = subprocess.Popen([args.hog, "--gib", str(args.hog_gib), "--ready", str(ready)])
             deadline = time.monotonic() + 300
             while not ready.exists():
@@ -176,9 +182,15 @@ def main():
         if hog:
             hog.terminate()
             hog.wait()
+        if hog_dir:
+            shutil.rmtree(hog_dir, ignore_errors=True)
     ran = [r for r in reports if "skipped" not in r]
-    # Where every expert is resident, a position after the warm-up that read one fails the session.
-    proved = all(r.get("misses_after_warm", 0) == 0 for r in ran if r["resident"])
+    # Where every expert is resident, preload must have been reported and any requested warm window
+    # must explicitly report zero demand misses.
+    proved = all(
+        "preload" in r and (not args.warm_positions or ("misses_after_warm" in r and r["misses_after_warm"] == 0))
+        for r in ran if r["resident"]
+    )
     return 0 if all(r["exit"] == 0 for r in ran) and proved else 1
 
 

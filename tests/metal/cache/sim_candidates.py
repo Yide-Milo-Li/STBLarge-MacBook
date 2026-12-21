@@ -266,6 +266,8 @@ def run(a):
         name, _, path = spec.partition("=")
         if not path or name not in archive["traces"]:
             raise Refused(f"--trace takes NAME=FILE with NAME one of {', '.join(archive['traces'])}, not {spec}")
+        if name in summary["traces"]:
+            raise Refused(f"duplicate --trace {name}")
         known = archive["traces"][name]
         digest = sha256_file(path)
         if digest != known["sha256"]:

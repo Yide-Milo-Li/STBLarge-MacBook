@@ -183,7 +183,7 @@ test-resident: $(BUILD)/decode_fixture converters
 	set -e; for f in read_error short_read flip; do \
 	    $(FIXTURE_RUN) --tokens 3 --no-host --preload --fault $$f:0:2 --fault-routes "$(BUILD)/fixture/routes"; done
 	python3 -B $(TEST)/run_decode_capacity.py --decode "$<" --kernels $(DENSE_KERNELS) --ckpt "$(FIXTURE)" --ids "$(FIXTURE)/ids.txt" \
-	    --tokens 40 --context 64 --experts 128 --fractions 1 0.67 0.4 0.2 --warm-positions 8 --warm-seconds 0 --args "--any-shape" \
+	    --tokens 40 --context 64 --experts 128 --fractions 1 0.67 0.4 0.2 --warm-positions 8 --warm-seconds 0 --args="--any-shape" \
 	    --json "$(BUILD)/fixture/resident-session.json"
 
 # The capacity script's own options against a stand-in for the decode tool: Python only.

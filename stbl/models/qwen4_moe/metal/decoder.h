@@ -120,6 +120,7 @@ struct DecodeLayout {
 // One submission of a token.
 struct DecodeBatchTime {
     uint32_t layer = 0;     // the layer the batch begins; the layer count for the head
+    uint8_t part = 0;       // 0: whole layer or head; 1: split QSA front; 2: split QSA back
     float gpu_us = 0.0f;    // the command buffer's GPU time
     float wall_us = 0.0f;   // commit through completion
     float encode_us = 0.0f; // begin through the last encode
@@ -274,7 +275,7 @@ private:
 
     // Begins, encodes, commits and waits for one batch. `reads_slots` batches hold the routed
     // experts of the layer before `layer` and are rebuilt once after an f11_binding refusal.
-    bool submit(uint32_t layer, bool reads_slots, const Encode &encode, DecodeTokenReport &report, std::string &error);
+    bool submit(uint32_t layer, uint8_t part, bool reads_slots, const Encode &encode, DecodeTokenReport &report, std::string &error);
     bool fail(uint32_t layer, const char *stage, const std::string &why, std::string &error, bool uncertain = false);
 
     const stbl::metal::compute::Dispatcher &disp_;

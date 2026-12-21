@@ -330,6 +330,7 @@ def main():
     swapped = [x.replace(f"chat={traces['chat']}", f"chat={traces['code']}") for x in run_args]
     refused(call(*swapped), "the trace chat is not the archive's", "another file under a trace's name")
     refused(call(*[x.replace("chat=", "story=") for x in run_args]), "--trace takes NAME=FILE", "a name the archive does not have")
+    refused(call(*run_args, "--trace", f"chat={traces['chat']}"), "duplicate --trace chat", "a trace named twice")
     refused(call(*run_args[:run_args.index("--trace")], *options), "no --trace given", "no trace")
     short = [x if x != "100" or run_args[i - 1] != "--cold-tokens" else "301" for i, x in enumerate(run_args)]
     refused(call(*short), "too few for the windows", "a cold window past the trace")

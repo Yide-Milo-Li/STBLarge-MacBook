@@ -804,6 +804,24 @@ void qsa_units(Dispatcher &d) {
     check(!encode_qsa_attention(d, batch, s, v, 0, err) && err.field == "blocks", "empty block list accepted");
     check(!encode_qsa_attention(d, batch, s, v, 2, err) && err.field == "blocks", "block list past the context accepted");
     check(!encode_qsa_front(d, batch, s, v, err) && err.field == "buffers", "QSA without weights accepted");
+    // Regression: non-finite indexer scores are refused by qsa_write_blocks, and qsa_select orders
+    // finite scores ahead of NaN without violating strict weak ordering.
+    {
+        QsaLayout slay;
+        REQUIRE(qsa_layout(s, 16, slay, err));
+        QsaView sv = v;
+        sv.context = 16, sv.position = 11, sv.scratch = {&b, 1 << 19};
+        float bad_scores[3] = {std::numeric_limits<float>::quiet_NaN(), 1.0f, 2.0f};
+        memcpy(static_cast<uint8_t *>(b.contents()) + sv.scratch.offset_bytes + slay.scores, bad_scores, sizeof bad_scores);
+        check(!qsa_write_blocks(s, sv, entries, err) && err.field == "scores", "NaN indexer score accepted");
+        bad_scores[0] = std::numeric_limits<float>::infinity();
+        memcpy(static_cast<uint8_t *>(b.contents()) + sv.scratch.offset_bytes + slay.scores, bad_scores, sizeof bad_scores);
+        check(!qsa_write_blocks(s, sv, entries, err) && err.field == "scores", "Inf indexer score accepted");
+        bad_scores[0] = std::numeric_limits<float>::quiet_NaN();
+        std::vector<uint8_t> selected;
+        qsa_select(s, 11, bad_scores, selected);
+        check(selected == std::vector<uint8_t>({0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1}), "qsa_select NaN ordering");
+    }
     std::cout << "PASS QSA layout, rotary rows, selection and refusals\n";
 }
 

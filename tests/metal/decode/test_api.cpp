@@ -182,6 +182,27 @@ int main(int argc, char **argv) try {
     check(mkdtemp(pattern) != nullptr, "mkdtemp");
     const std::string dir = pattern, dump_path = dir + "/streams", routes_path = dir + "/routes";
 
+    // Null model and null output pointer guards.
+    check(stbl_step(nullptr, ids[0], nullptr) == -1 && stbl_vocab(nullptr) == 0 && has(stbl_error(nullptr), "null"),
+          "null model guards");
+    check(stbl_timing(nullptr, nullptr, 9) == 0, "stbl_timing null model");
+    stbl_stats(nullptr, nullptr, nullptr);
+    stbl_draft_stats(nullptr, nullptr, nullptr);
+    stbl_prefetch(nullptr, nullptr);
+    stbl_lookahead(nullptr, nullptr);
+    uint64_t zero_pf[4] = {9, 9, 9, 9};
+    stbl_prefetch(nullptr, zero_pf);
+    check(zero_pf[0] == 0 && zero_pf[3] == 0, "stbl_prefetch null model");
+
+    // Opening STBL_DUMP with an unwritable STBL_DUMP_ROUTES fails cleanly and closes STBL_DUMP.
+    const std::string leak_dump = dir + "/leak_streams";
+    setenv("STBL_DUMP", leak_dump.c_str(), 1);
+    setenv("STBL_DUMP_ROUTES", (dir + "/missing/routes").c_str(), 1);
+    err[0] = 0;
+    check(stbl_open(ckpt.c_str(), ctx, 64, err, sizeof err) == nullptr && has(err, "STBL_DUMP_ROUTES"),
+          "unwritable STBL_DUMP_ROUTES opened");
+    unlink(leak_dump.c_str());
+
     // Model A: a prompt of five through stbl_prefill, six single steps, three positions in one
     // stbl_step_n, then steps to the end of the context. Its dumps are kept.
     setenv("STBL_DUMP", dump_path.c_str(), 1);
@@ -202,6 +223,18 @@ int main(int argc, char **argv) try {
         check(stbl_step(m, -1, logits[0].data()) == -1, "a negative token was taken");
         check(stbl_step_n(m, ids.data(), 0, nullptr, nullptr) == -1 && has(stbl_error(m), "bad position count"), "no positions were taken");
         check(stbl_step_n(m, ids.data(), ctx + 1, nullptr, nullptr) == -1 && has(stbl_error(m), "context full"), "more positions than the context were taken");
+        // Regression: validate context bounds before allocating, and reject null token arrays.
+        check(stbl_prefill(m, ids.data(), 1 << 28, nullptr) == -1 && has(stbl_error(m), "context full"),
+              "oversized prefill count did not fail with context full");
+        check(stbl_step_n(m, nullptr, 1, nullptr, nullptr) == -1 && has(stbl_error(m), "no tokens"),
+              "stbl_step_n accepted null tokens");
+        check(stbl_prefill(m, nullptr, 1, nullptr) == -1 && has(stbl_error(m), "no tokens"),
+              "stbl_prefill accepted null tokens");
+        check(stbl_timing(m, nullptr, 9) == 9, "stbl_timing null buffer");
+        stbl_stats(m, nullptr, nullptr);
+        stbl_draft_stats(m, nullptr, nullptr);
+        stbl_prefetch(m, nullptr);
+        stbl_lookahead(m, nullptr);
 
         next[4] = stbl_prefill(m, ids.data(), 5, logits[4].data());
         check(next[4] >= 0, std::string("stbl_prefill: ") + stbl_error(m));

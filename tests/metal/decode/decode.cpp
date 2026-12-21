@@ -768,6 +768,7 @@ void print_window(const Window &w, size_t to, const std::vector<PositionCost> &c
 // One submission of the run.
 struct Batch {
     uint32_t layer;
+    uint8_t part;
     float gpu_us, encode_us;
     double done_ms;  // since the run's first token
 };
@@ -779,16 +780,17 @@ struct Batch {
 void long_batches(const std::vector<Batch> &batches, size_t layers, const std::string &what) {
     const bool gpu = what == "gpu";
     const auto value = [&](const Batch &b) { return gpu ? b.gpu_us : b.encode_us; };
-    std::vector<Series> by_layer(layers + 1);
-    for (const Batch &b : batches) by_layer[b.layer].add(value(b));
-    std::vector<double> median(layers + 1);
-    for (size_t layer = 0; layer <= layers; ++layer) median[layer] = by_layer[layer].at(0.5);
+    // Split QSA front/back batches have very different costs, so bucket by (layer, part).
+    std::vector<Series> by_layer((layers + 1) * 3);
+    for (const Batch &b : batches) by_layer[size_t{b.layer} * 3 + b.part].add(value(b));
+    std::vector<double> median((layers + 1) * 3);
+    for (size_t i = 0; i < by_layer.size(); ++i) median[i] = by_layer[i].at(0.5);
     const double least_excess_us = gpu ? 500.0 : 200.0;
     size_t count = 0, last = SIZE_MAX;
     double extra_us = 0.0, total_us = 0.0;
     Series gap_batches, gap_ms;
     for (size_t i = 0; i < batches.size(); ++i) {
-        const double v = value(batches[i]), usual = median[batches[i].layer];
+        const double v = value(batches[i]), usual = median[size_t{batches[i].layer} * 3 + batches[i].part];
         total_us += v;
         if (v <= 2.0 * usual || v - usual <= least_excess_us) continue;
         ++count, extra_us += v - usual;
@@ -1018,6 +1020,9 @@ int run(const Args &args) {
         if (args.row_fault()) check(row_faults.fired() == 1, "the row fault acted on " + std::to_string(row_faults.fired()) + " reads");
         const bool timed_out = args.fault == "stall" || args.fault == "row_stall";
         if (timed_out) check(failure.find("timed out") != std::string::npos, "the stall did not end in a timeout: " + failure);
+        if (args.fault == "flip") {
+            check(failure.find("CRC32C") != std::string::npos, "the flipped load did not report a CRC32C failure: " + failure);
+        }
         if (args.fault == "read_error" || args.fault == "short_read" || args.fault == "row_error" || args.fault == "row_short") {
             check(failure.find(fault_file) != std::string::npos, "the error does not name the file " + fault_file + ": " + failure);
         }
@@ -1066,9 +1071,10 @@ int run(const Args &args) {
         const bool all = stream->load_all(args.slot_wait, loaded, why);
         if (faulted) {
             check(!all && slot_faults.fired() == 1, "the preload went on past its " + args.fault + " fault");
-            check(args.fault == "flip" || (why.find(fault_file) != std::string::npos &&
-                                           why.find("offset " + std::to_string(fault_row_offset)) != std::string::npos),
-                  "the error does not name " + fault_file + " at offset " + std::to_string(fault_row_offset) + ": " + why);
+            check(args.fault == "flip" ? why.find("CRC32C") != std::string::npos
+                                       : (why.find(fault_file) != std::string::npos &&
+                                          why.find("offset " + std::to_string(fault_row_offset)) != std::string::npos),
+                  "the error does not describe the fault (" + args.fault + "): " + why);
             const std::string failure = why;
             stbl::metal::cache::ExpertCache &c = stream->cache();
             c.drain();
@@ -1172,7 +1178,7 @@ int run(const Args &args) {
         }
         history.push_back(token);
         if (first_eos < 0 && pos + 1 >= forced && std::find(args.eos.begin(), args.eos.end(), next) != args.eos.end()) first_eos = static_cast<int64_t>(pos);
-        for (const DecodeBatchTime &b : report.batch_times) all_batches.push_back({b.layer, b.gpu_us, b.encode_us, token_ms + b.done_us / 1e3});
+        for (const DecodeBatchTime &b : report.batch_times) all_batches.push_back({b.layer, b.part, b.gpu_us, b.encode_us, token_ms + b.done_us / 1e3});
         if (!args.trace.empty()) {
             trace.token_fed.push_back(static_cast<int32_t>(token)), trace.token_chosen.push_back(next);
             for (uint32_t layer = 0; layer < layers; ++layer) {
@@ -1406,10 +1412,14 @@ int main(int argc, char **argv) try {
             const std::string v = value();
             const size_t colon = v.find(':');
             unsigned long long from = 0, to = 0;
+            int consumed = 0;
             check(colon != std::string::npos && colon > 0 && v.find(' ') == std::string::npos &&
-                      sscanf(v.c_str() + colon + 1, "%llu:%llu", &from, &to) == 2,
+                      sscanf(v.c_str() + colon + 1, "%llu:%llu%n", &from, &to, &consumed) == 2 &&
+                      consumed == static_cast<int>(v.size() - colon - 1),
                   "--window takes NAME:FROM:TO");
-            args.windows.push_back({v.substr(0, colon), static_cast<size_t>(from), static_cast<size_t>(to)});
+            const std::string name = v.substr(0, colon);
+            for (const Window &existing : args.windows) check(existing.name != name, "duplicate --window name " + name);
+            args.windows.push_back({name, static_cast<size_t>(from), static_cast<size_t>(to)});
         }
         else if (arg == "--capacity") args.capacity = static_cast<uint32_t>(std::stoul(value()));
         else if (arg == "--readers") args.readers = static_cast<uint32_t>(std::stoul(value()));

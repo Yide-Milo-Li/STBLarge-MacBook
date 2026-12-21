@@ -80,7 +80,7 @@ def main():
             os.remove(out)
         cmd = [sys.executable, "-B", SCRIPT, "run", "--command", f'"{sys.executable}" "{fake}" k d q --ckpt "{tmp}/ckpt" --ids ids.txt',
                *[x for m in modes for x in ("--mode", m)], "--window", "cold:0:20", "--window", "steady:8:0", "--work", os.path.join(tmp, "work"),
-               "--json", out, "--pause", "0", "--quiet-seconds", "0", "--busy", "no process has this in its command line 7c1f", *extra]
+               "--json", out, "--pause", "0", "--quiet-seconds", "0", "--warm-seconds", "0", "--busy", "no process has this in its command line 7c1f", *extra]
         done = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, "FAKE_PLAN": plan_path})
         report = json.load(open(out, encoding="utf-8")) if os.path.exists(out) else None
         calls = json.load(open(plan_path + ".calls")) if os.path.exists(plan_path + ".calls") else []
@@ -211,20 +211,41 @@ def main():
     # The default pattern takes this repository's tools by their paths, not a daemon of a similar name.
     import re
     expect(re.search(session.BUSY, "/Users/x/stbl/build/metal/decode/decode k d q --ckpt m") and
+           re.search(session.BUSY, "/tmp/x/decode_fixture k d q") and
            re.search(session.BUSY, "/tmp/c/stbl/build/metal/cache/replay") and re.search(session.BUSY, "python3 stbl/run.py out.npz") and
            not re.search(session.BUSY, "/usr/libexec/replayd") and not re.search(session.BUSY, "/usr/bin/decoder --x"), "the default busy pattern")
 
+    # Regression: check() tolerates tiny float drift while still catching tampered figures.
+    tiny = copy.deepcopy(report)
+    tiny["verdicts"][0]["windows"]["cold"]["gain_ms"] += 1e-12
+    expect(check(tiny).returncode == 0, "tiny float drift in derived gain_ms passes check()")
+
     # The verdict's rules on their own: memory that was compressed, and a mode slower in one window only.
-    def synthetic(base, mode, fits=True):
+    def synthetic(base, mode, fits=True, extra_mode=None, extra_all=None):
         def runs(name, medians):
-            return [{"mode": name, "round": i, "digest_sha256": "d", "fits": fits if name == "m" else True,
+            out = []
+            for i, pair in enumerate(medians):
+                r = {"mode": name, "round": i, "digest_sha256": "d", "fits": fits if name == "m" else True,
                      "windows": {w: {"wall_ms": {"median": x, "p95": 60, "p99": 80}} for w, x in zip(("cold", "steady"), pair)}}
-                    for i, pair in enumerate(medians)]
+                if extra_mode and name == "m":
+                    r.update(extra_mode)
+                if extra_all:
+                    r.update(extra_all)
+                out.append(r)
+            return out
         return {"modes": [{"name": "b"}, {"name": "m"}], "runs": runs("b", base) + runs("m", mode)}
 
     j = session.judge(synthetic([(50, 45), (50.5, 45.5)], [(47, 42), (47.2, 42.2)], fits=False))["verdicts"][0]
     expect(j["verdict"] == "keep baseline" and "a run compressed or swapped out memory after its warm-up" in j["reasons"] and
            not j["windows"]["steady"]["passes"], f"a mode that does not fit: {j['reasons']}")
+    j = session.judge(synthetic([(50, 45), (50.5, 45.5)], [(47, 42), (47.2, 42.2)], fits=None,
+                                extra_mode={"warm_reached": False, "growth_whole_run": {"compressions": 5, "swapouts": 1}}))["verdicts"][0]
+    expect(j["verdict"] == "keep baseline" and not j["windows"]["steady"]["passes"] and
+           "a run ended before --warm-seconds, so memory pressure after warm-up was not measured" in j["reasons"],
+           f"unreached warm-up with macOS counters blocks adopt: {j['reasons']}")
+    j = session.judge(synthetic([(50, 45), (50.5, 45.5)], [(47, 42), (47.2, 42.2)], extra_all={"thermal_warning": True}))["verdicts"][0]
+    expect(j["verdict"] == "keep baseline" and "a run recorded a thermal warning" in j["reasons"],
+           f"thermal warning blocks adopt: {j['reasons']}")
     j = session.judge(synthetic([(50, 45), (50.5, 45.5)], [(47, 42), (47.2, 42.2)], fits=None))["verdicts"][0]
     expect(j["verdict"] == "adopt", "a host without memory counters decides on the times")
     j = session.judge(synthetic([(50, 45), (50.5, 45.5)], [(53, 42), (53.2, 42.2)]))["verdicts"][0]
@@ -271,6 +292,55 @@ def main():
             allowed = json.load(f)
         expect(ran == ["a", "b", "b", "a"] and allowed["environment"]["power"] == "battery" and allowed["verdicts"][0]["verdict"] == "adopt",
                "a session on battery power, allowed and recorded")
+
+        # Regression: mid-session switch to battery refuses unless allowed; fast runs leave fits=None.
+        real_sample, real_busy = session.sample, session.busy
+        session.run_once = real_run_once
+        session.busy = lambda pattern: []
+        env_seq = iter([
+            {"power": "AC", "thermal_warning": False, "load_average": None, "machine": None, "os": None, "revision": None},
+            {"power": "battery", "thermal_warning": False, "load_average": None, "machine": None, "os": None, "revision": None},
+        ])
+        session.environment = lambda: next(env_seq)
+        sample_seq = iter([
+            {"pageouts": 0, "swapouts": 0, "compressions": 0, "decompressions": 0, "swapins": 0},
+            {"pageouts": 0, "swapouts": 1, "compressions": 4, "decompressions": 0, "swapins": 0},
+        ])
+        session.sample = lambda: next(sample_seq)
+        with open(plan_path, "w", encoding="utf-8") as f:
+            json.dump({"8": [{"medians": [50.0, 45.0]}]}, f)
+        if os.path.exists(plan_path + ".calls"):
+            os.remove(plan_path + ".calls")
+        once_args = argparse.Namespace(work=os.path.join(tmp, "work"), window=["cold:0:20", "steady:8:0"], busy="none",
+                                       quiet_seconds=0.0, allow_busy=True, allow_battery=False, warm_seconds=60.0)
+        old_plan = os.environ.get("FAKE_PLAN")
+        os.environ["FAKE_PLAN"] = plan_path
+        try:
+            try:
+                session.run_once(once_args, [sys.executable, fake, "k", "d", "q"], "base", "--readers 8", 0, 0)
+                expect(False, "mid-session battery switch was not refused")
+            except session.Refused as e:
+                expect("switched to battery power during" in str(e), f"mid-session battery refusal: {e}")
+
+            env_seq = iter([
+                {"power": "AC", "thermal_warning": False, "load_average": None, "machine": None, "os": None, "revision": None},
+                {"power": "AC", "thermal_warning": True, "load_average": None, "machine": None, "os": None, "revision": None},
+            ])
+            sample_seq = iter([
+                {"pageouts": 0, "swapouts": 0, "compressions": 0, "decompressions": 0, "swapins": 0},
+                {"pageouts": 0, "swapouts": 1, "compressions": 4, "decompressions": 0, "swapins": 0},
+            ])
+            if os.path.exists(plan_path + ".calls"):
+                os.remove(plan_path + ".calls")
+            once_report = session.run_once(once_args, [sys.executable, fake, "k", "d", "q"], "base", "--readers 8", 0, 0)
+            expect(once_report["warm_reached"] is False and once_report["fits"] is None and once_report["thermal_warning"] is True,
+                   f"run_once warm_reached/thermal tracking: {once_report}")
+        finally:
+            if old_plan is None:
+                os.environ.pop("FAKE_PLAN", None)
+            else:
+                os.environ["FAKE_PLAN"] = old_plan
+        session.sample, session.busy = real_sample, real_busy
     finally:
         session.environment, session.run_once = real_environment, real_run_once
 

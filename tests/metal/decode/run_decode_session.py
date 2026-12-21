@@ -41,6 +41,7 @@ Exit status: 0 done, 1 a run failed, the machine was not quiet, or a check faile
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -56,7 +57,7 @@ from run_decode_capacity import growth, output, sample  # noqa: E402
 SCHEMA = "stbl-decode-session"
 # Other measurements of this repository that use the GPU or the SSD. Paths, so that a system
 # daemon such as replayd does not match.
-BUSY = r"/(decode|decode_mock|replay|test_metal|test_dense|test_api|bench_moe_chain|phase0_bench|mem_hog)( |$)|stbl/run\.py|bench_suite\.py"
+BUSY = r"/(decode|decode_mock|decode_fixture|replay|test_metal|test_dense|test_api|bench_moe_chain|phase0_bench|mem_hog)( |$)|stbl/run\.py|bench_suite\.py"
 WINDOW_TIMES = ("wall", "gpu", "read_wait")
 WINDOW_COUNTS = ("lookups", "hits", "prefetch_hits", "misses", "late_hits", "stalled_layers", "read_bytes", "prefetch_reads",
                  "wasted_prefetches", "cancelled_reads")
@@ -132,15 +133,18 @@ def run_once(a, command, mode, options, round_index, order_index):
         others = busy(a.busy)
     if others and not a.allow_busy:
         raise Refused(f"the machine is not quiet after {a.quiet_seconds} s: {others[0]}")
-    samples, stop = [], threading.Event()
+    before = environment()
+    if before["power"] == "battery" and not a.allow_battery:
+        raise Refused(f"the machine switched to battery power before round {round_index} ({mode})")
+    start = time.monotonic()
+    # Capture an initial sample before launching decode so fast runs still record start and end.
+    samples = [(start, sample())]
+    stop = threading.Event()
 
     def watch():
-        while not stop.is_set():
+        while not stop.wait(5.0):
             samples.append((time.monotonic(), sample()))
-            stop.wait(5.0)
 
-    before = environment()
-    start = time.monotonic()
     watcher = threading.Thread(target=watch)
     watcher.start()
     try:
@@ -149,15 +153,26 @@ def run_once(a, command, mode, options, round_index, order_index):
         stop.set()
         watcher.join()
     samples.append((time.monotonic(), sample()))
-    warm = next((s for t, s in samples if t - start >= a.warm_seconds), samples[-1][1])
-    after = growth(warm, samples[-1][1])
+    after_env = environment()
+    power = "battery" if "battery" in (before["power"], after_env["power"]) else before["power"]
+    if before["thermal_warning"] is True or after_env["thermal_warning"] is True:
+        thermal_warning = True
+    elif before["thermal_warning"] is False and after_env["thermal_warning"] is False:
+        thermal_warning = False
+    else:
+        thermal_warning = before["thermal_warning"]
+    # Require a pre-end sample at or after warm_seconds so short runs cannot compare end to end.
+    warm = next((s for t, s in samples[:-1] if t - start >= a.warm_seconds), None)
+    after = growth(warm, samples[-1][1]) if warm is not None else {}
     report = {"mode": mode, "round": round_index, "order": order_index, "exit": done.returncode, "seconds": round(time.monotonic() - start, 1),
               "waited_for_quiet_seconds": round(start - waited, 1), "busy": others, "load_average": before["load_average"],
-              "thermal_warning": before["thermal_warning"], "power": before["power"],
+              "thermal_warning": thermal_warning, "power": power, "warm_reached": warm is not None,
               "growth_whole_run": growth(samples[0][1], samples[-1][1]), "growth_after_warm": after,
               "most_swap_used_mb": max((s.get("swap_used_mb", 0.0) for _, s in samples), default=0.0),
-              # Without counters (not macOS) the question has no answer.
+              # Without counters (not macOS) or a pre-end warm-up sample, the question has no answer.
               "fits": (after["compressions"] == 0 and after["swapouts"] == 0) if "compressions" in after else None}
+    if power == "battery" and not a.allow_battery:
+        raise Refused(f"the machine switched to battery power during round {round_index} ({mode})")
     if done.returncode != 0:
         raise Refused(f"the {mode} run of round {round_index} failed: {(done.stderr or done.stdout).strip()[-400:]}")
     parsed = parse_decode(done.stdout)
@@ -181,6 +196,10 @@ def judge(report):
     same_tokens = len(digests) == 1
     def p(name, window, stat):
         return [r["windows"][window]["wall_ms"][stat] for r in runs[name]]
+    def warm_unmeasured(r):
+        return r.get("warm_reached") is False and "compressions" in r.get("growth_whole_run", {})
+
+    thermal_warned = any(r.get("thermal_warning") is True for r in report["runs"])
     spread = {w: max(max(p(name, w, "median")) - min(p(name, w, "median")) for name in modes) for w in windows}
     base = modes[0]
     verdicts = []
@@ -191,7 +210,7 @@ def judge(report):
             b, m = p(base, w, "median"), p(name, w, "median")
             gain = statistics.fmean(b) - statistics.fmean(m)
             tails = all(statistics.fmean(p(name, w, t)) <= max(p(base, w, t)) for t in ("p95", "p99"))
-            fits = all(r["fits"] is not False for r in runs[name])
+            fits = all(r["fits"] is not False and not warm_unmeasured(r) for r in runs[name])
             ok = max(m) < min(b) and gain > spread[w] and tails and fits
             passes += ok
             v["windows"][w] = {"baseline_median_ms": b, "median_ms": m, "gain_ms": gain, "spread_ms": spread[w], "repeatable": max(m) < min(b),
@@ -200,8 +219,12 @@ def judge(report):
                 v["reasons"].append(f"slower than the baseline by more than the spread in the {w} window")
             if not tails:
                 v["reasons"].append(f"a worse tail in the {w} window")
-        if not all(r["fits"] is not False for r in runs[name]):
+        if any(r["fits"] is False for r in runs[name]):
             v["reasons"].append("a run compressed or swapped out memory after its warm-up")
+        if any(warm_unmeasured(r) for r in runs[name]):
+            v["reasons"].append("a run ended before --warm-seconds, so memory pressure after warm-up was not measured")
+        if thermal_warned:
+            v["reasons"].append("a run recorded a thermal warning")
         if not passes:
             v["reasons"].append("no window with a repeatable gain above the spread")
         if not same_tokens:
@@ -250,6 +273,18 @@ def run(a):
         print(f"{v['mode']}: {v['verdict']}; {gains}" + ("; " + "; ".join(v["reasons"]) if v["reasons"] else ""))
 
 
+def close_enough(a, b, tol=1e-9):
+    if type(a) is bool or type(b) is bool:
+        return a is b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return math.isclose(a, b, rel_tol=tol, abs_tol=tol)
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(close_enough(a[k], b[k], tol) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(close_enough(x, y, tol) for x, y in zip(a, b))
+    return a == b
+
+
 def check(a):
     with open(a.report, encoding="utf-8") as f:
         report = json.load(f)
@@ -264,7 +299,7 @@ def check(a):
             raise Refused(f"the {r['mode']} run of round {r['round']} is incomplete")
     derived = judge(report)
     for part, value in derived.items():
-        if json.loads(json.dumps(value)) != report.get(part):
+        if not close_enough(value, report.get(part)):
             raise Refused(f"the {part} are not what the runs give")
     print(f"{a.report}: {len(report['runs'])} runs, " + ", ".join(f"{v['mode']} {v['verdict']}" for v in report["verdicts"]))
 

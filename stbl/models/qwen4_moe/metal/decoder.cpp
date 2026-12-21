@@ -522,7 +522,7 @@ bool Qwen4Decoder::release_routes(std::string &error) {
     return true;
 }
 
-bool Qwen4Decoder::submit(uint32_t layer, bool reads_slots, const Encode &encode, DecodeTokenReport &report, std::string &error) {
+bool Qwen4Decoder::submit(uint32_t layer, uint8_t part, bool reads_slots, const Encode &encode, DecodeTokenReport &report, std::string &error) {
     CommandBatch batch;
     ComputeError cerr;
     double encode_us = 0.0;
@@ -545,7 +545,7 @@ bool Qwen4Decoder::submit(uint32_t layer, bool reads_slots, const Encode &encode
     report.gpu_us += timing.gpu_seconds * 1e6;
     report.batch_us += timing.wall_seconds * 1e6;
     report.encode_us += encode_us;
-    report.batch_times.push_back({layer, static_cast<float>(timing.gpu_seconds * 1e6), static_cast<float>(timing.wall_seconds * 1e6),
+    report.batch_times.push_back({layer, part, static_cast<float>(timing.gpu_seconds * 1e6), static_cast<float>(timing.wall_seconds * 1e6),
                                   static_cast<float>(encode_us), static_cast<float>(us_since(token_start_))});
     return true;
 }
@@ -575,6 +575,20 @@ bool Qwen4Decoder::step(int64_t token, int32_t &next, DecodeTokenReport &report,
         return refuse(error, "token at position " + std::to_string(position_) + ": " + why);
     }
     const uint64_t embed_ticket = rows_->submit(reads, 1), ngram_ticket = rows_->submit(reads + 1, kNgramRows);
+    // Wait for ngram_ticket if step() returns early before reaching ple_layer, so worker threads
+    // cannot keep writing into work_ or reading row_fault_source after failure.
+    bool ngram_awaited = false;
+    struct DrainNgram {
+        engine::RowReader *rows;
+        uint64_t ticket;
+        bool &awaited;
+        ~DrainNgram() {
+            if (!awaited) {
+                std::string ignored;
+                rows->wait(ticket, -1, ignored);
+            }
+        }
+    } drain_ngram{rows_.get(), ngram_ticket, ngram_awaited};
     const auto await_rows = [&](uint64_t ticket, uint32_t layer) {
         const auto start = Clock::now();
         const engine::RowWait waited = rows_->wait(ticket, config_.row_wait_ms, why);
@@ -587,14 +601,17 @@ bool Qwen4Decoder::step(int64_t token, int32_t &next, DecodeTokenReport &report,
 
     ComputeError cerr;
     for (uint32_t layer = 0; layer < layers_; ++layer) {
-        if (layer == s.ple_layer && !await_rows(ngram_ticket, layer)) return false;
+        if (layer == s.ple_layer) {
+            ngram_awaited = true;
+            if (!await_rows(ngram_ticket, layer)) return false;
+        }
         const LayerArea &a = layout_.layers[layer];
         const bool split = s.qsa[layer] && qsa_selects(s, position_);
         const Encode first = [&](CommandBatch &batch, ComputeError &err) {
             return (layer == 0 || encode_routed(layer - 1, batch, err)) && encode_entry(layer, batch, err) &&
                    encode_attention(layer, true, !split, batch, err) && (split || encode_exit(layer, batch, err));
         };
-        if (!submit(layer, layer > 0, first, report, error)) return false;
+        if (!submit(layer, split ? 1 : 0, layer > 0, first, report, error)) return false;
         auto start = Clock::now();
         if (!release_routes(why)) return fail(layer, "release", why, error);
         report.lookup_us += us_since(start);
@@ -605,7 +622,7 @@ bool Qwen4Decoder::step(int64_t token, int32_t &next, DecodeTokenReport &report,
             const Encode second = [&](CommandBatch &batch, ComputeError &err) {
                 return encode_attention(layer, false, true, batch, err) && encode_exit(layer, batch, err);
             };
-            if (!submit(layer, false, second, report, error)) return false;
+            if (!submit(layer, 2, false, second, report, error)) return false;
         }
 
         start = Clock::now();
@@ -654,7 +671,7 @@ bool Qwen4Decoder::step(int64_t token, int32_t &next, DecodeTokenReport &report,
     const Encode head = [&](CommandBatch &batch, ComputeError &err) {
         return encode_routed(layers_ - 1, batch, err) && encode_head(batch, err);
     };
-    if (!submit(layers_, true, head, report, error)) return false;
+    if (!submit(layers_, 0, true, head, report, error)) return false;
     auto start = Clock::now();
     if (!release_routes(why)) return fail(layers_, "release", why, error);
     report.lookup_us += us_since(start);

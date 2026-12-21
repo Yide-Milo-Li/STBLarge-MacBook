@@ -70,6 +70,11 @@ struct stbl_model {
     uint64_t hits = 0, misses = 0;
     double seconds[kTimings] = {};
     FILE *dump = nullptr, *dump_routes = nullptr;
+
+    ~stbl_model() {
+        if (dump) fclose(dump);
+        if (dump_routes) fclose(dump_routes);
+    }
 };
 
 namespace {
@@ -185,12 +190,12 @@ void write_dumps(stbl_model *m) {
             // A layer's write-back lands in the next layer's streams, the last one's before the mixer.
             const uint16_t *h = reinterpret_cast<const uint16_t *>(work + (il + 1 == layers ? lay.final_h : lay.layers[il + 1].h));
             for (size_t i = 0; i < all; ++i) stream[i] = bf16_value(h[i]);
-            fwrite(stream.data(), 4, all, m->dump);
+            if (fwrite(stream.data(), 4, all, m->dump) != all) throw std::runtime_error("short write to STBL_DUMP");
         }
         if (m->dump_routes) {
             int32_t ids[kMaxRoutedExperts];
             for (uint32_t rank = 0; rank < s.top_k; ++rank) ids[rank] = static_cast<int32_t>(d.routes(static_cast<uint32_t>(il)).expert_ids[rank]);
-            fwrite(ids, 4, s.top_k, m->dump_routes);
+            if (fwrite(ids, 4, s.top_k, m->dump_routes) != s.top_k) throw std::runtime_error("short write to STBL_DUMP_ROUTES");
         }
     }
 }
@@ -262,12 +267,7 @@ stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, in
     }
 }
 
-void stbl_close(stbl_model *m) {
-    if (!m) return;
-    if (m->dump) fclose(m->dump);
-    if (m->dump_routes) fclose(m->dump_routes);
-    delete m;
-}
+void stbl_close(stbl_model *m) { delete m; }
 
 int stbl_step(stbl_model *m, int token, float *logits) {
     return guarded(m, [&] {
@@ -315,11 +315,14 @@ int stbl_draft_auto(stbl_model *m, int, int *, float *, double, double, double) 
 int stbl_draft_lazy(const stbl_model *) { return 0; }
 int stbl_draft_leaf(const stbl_model *, int *, int *) { return 0; }
 void stbl_draft_alt(const stbl_model *, int *) {}
-void stbl_draft_stats(const stbl_model *, uint64_t *hits, uint64_t *misses) { *hits = *misses = 0; }
+void stbl_draft_stats(const stbl_model *, uint64_t *hits, uint64_t *misses) {
+    if (hits) *hits = 0;
+    if (misses) *misses = 0;
+}
 // No leaf state: scripts/bench_suite.py binds this beside stbl_draft_leaf and reads 0 as "none".
 int stbl_leaf_stats(const stbl_model *, double *, int) { return 0; }
 
-int stbl_vocab(const stbl_model *m) { return m->vocab; }
+int stbl_vocab(const stbl_model *m) { return m ? m->vocab : 0; }
 int stbl_pos(const stbl_model *m) { return m ? static_cast<int>(m->decoder->position()) : 0; }
 int stbl_head_screen_mode(const stbl_model *) { return 0; }
 
@@ -368,27 +371,36 @@ int stbl_cache_warm(stbl_model *m, const uint64_t *keys, int n) {
 
 int stbl_cache_free_slots(const stbl_model *m) { return m ? static_cast<int>(m->stream->cache().free_slots()) : 0; }
 
-const char *stbl_error(const stbl_model *m) { return m->err.c_str(); }
+const char *stbl_error(const stbl_model *m) { return m ? m->err.c_str() : "null model"; }
 
 void stbl_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses) {
-    *hits = m->hits;
-    *misses = m->misses;
+    if (hits) *hits = m ? m->hits : 0;
+    if (misses) *misses = m ? m->misses : 0;
 }
 
 int stbl_timing(const stbl_model *m, double *sec, int n) {
-    for (int i = 0; i < n && i < kTimings; ++i) sec[i] = m->seconds[i];
+    if (!m) return 0;
+    if (sec) {
+        for (int i = 0; i < n && i < kTimings; ++i) sec[i] = m->seconds[i];
+    }
     return kTimings;
 }
 
 // Issued, routed and landed, routed while reading, cancelled. The decoder hints nothing unless a
 // caller gives it guesses, so these stay zero here.
 void stbl_prefetch(const stbl_model *m, uint64_t *out) {
+    if (!out) return;
+    if (!m || !m->stream) {
+        for (int i = 0; i < 4; ++i) out[i] = 0;
+        return;
+    }
     const stbl::metal::cache::CacheStats stats = m->stream->cache().stats();
     out[0] = stats.prefetch_reads, out[1] = stats.prefetch_hits, out[2] = stats.revived_reads, out[3] = stats.cancelled_reads;
 }
 
 // The look-ahead guess of the CUDA engine is not computed here.
 void stbl_lookahead(const stbl_model *, uint64_t *out) {
+    if (!out) return;
     for (int i = 0; i < 4; ++i) out[i] = 0;
 }
 

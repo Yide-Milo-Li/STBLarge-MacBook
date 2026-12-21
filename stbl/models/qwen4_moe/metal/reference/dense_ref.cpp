@@ -458,7 +458,12 @@ void idx_select(const ModelShape &s, const float *scores, int64_t pos, std::vect
     }
     std::vector<int32_t> order(static_cast<size_t>(groups));
     std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return scores[a] > scores[b]; });
+    // Non-NaN scores precede NaN so std::stable_sort preserves a strict weak ordering.
+    std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+        const bool na = std::isnan(scores[a]), nb = std::isnan(scores[b]);
+        if (na != nb) return !na;
+        return !na && scores[a] > scores[b];
+    });
     order.resize(static_cast<size_t>(top));
     std::sort(order.begin(), order.end());
     for (int32_t g : order) {

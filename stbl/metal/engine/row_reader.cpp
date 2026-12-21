@@ -33,7 +33,7 @@ struct RowReader::Impl {
     mutable std::mutex mu;
     std::condition_variable work, done;
     std::deque<Job> queue;
-    std::map<uint64_t, Ticket> tickets;
+    std::map<uint64_t, std::shared_ptr<Ticket>> tickets;
     std::vector<std::thread> threads;
     uint64_t next_ticket = 1;
     RowStats stats;
@@ -43,9 +43,22 @@ struct RowReader::Impl {
 
     // Reads the blocks that hold the row and copies the row out. False with a message.
     bool read(const RowRead &row, std::vector<uint8_t> &block, uint64_t &read_bytes, std::string &error) {
+        if (row.bytes == 0) {
+            read_bytes = 0;
+            return true;
+        }
+        if (!row.dst) {
+            error = "null destination for the row of " + source.name(row.file) + " at offset " + std::to_string(row.offset);
+            return false;
+        }
+        // Keep offset + bytes + (kBlock - 1) within uint64_t so block rounding cannot wrap.
+        if (row.offset > (UINT64_MAX & ~(kBlock - 1)) - row.bytes) {
+            error = "offset overflow reading " + source.name(row.file) + " for the row at offset " + std::to_string(row.offset);
+            return false;
+        }
         const uint64_t first = row.offset & ~(kBlock - 1);
-        const uint64_t need = row.offset + row.bytes - first;         // bytes of the span the row needs
-        const uint64_t span = (need + kBlock - 1) & ~(kBlock - 1);     // whole blocks
+        const uint64_t need = (row.offset - first) + row.bytes;       // bytes of the span the row needs
+        const uint64_t span = (need + kBlock - 1) & ~(kBlock - 1);    // whole blocks
         if (block.size() < span + kBlock) block.resize(span + kBlock);
         // A block-aligned address inside the vector, for a source that reads without a buffer cache.
         uint8_t *buffer = block.data() + (kBlock - reinterpret_cast<uintptr_t>(block.data()) % kBlock) % kBlock;
@@ -87,7 +100,9 @@ struct RowReader::Impl {
             const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
             std::lock_guard<std::mutex> lock(mu);
             ++stats.rows, stats.failed += !ok, stats.read_bytes += bytes, stats.read_ns += static_cast<uint64_t>(ns);
-            Ticket &t = tickets[job.ticket];
+            const auto it = tickets.find(job.ticket);
+            if (it == tickets.end()) continue;
+            Ticket &t = *it->second;
             if (!ok && !t.failed) t.failed = true, t.error = error;
             if (--t.left == 0) done.notify_all();
         }
@@ -110,7 +125,9 @@ RowReader::~RowReader() {
 uint64_t RowReader::submit(const RowRead *rows, size_t count) {
     std::lock_guard<std::mutex> lock(impl_->mu);
     const uint64_t ticket = impl_->next_ticket++;
-    impl_->tickets[ticket].left = count;
+    auto entry = std::make_shared<Ticket>();
+    entry->left = count;
+    impl_->tickets.emplace(ticket, std::move(entry));
     for (size_t i = 0; i < count; ++i) impl_->queue.push_back({ticket, rows[i]});
     impl_->work.notify_all();
     return ticket;
@@ -118,19 +135,27 @@ uint64_t RowReader::submit(const RowRead *rows, size_t count) {
 
 RowWait RowReader::wait(uint64_t ticket, int64_t timeout_ms, std::string &error) {
     std::unique_lock<std::mutex> lock(impl_->mu);
-    const auto it = impl_->tickets.find(ticket);
+    auto it = impl_->tickets.find(ticket);
     if (it == impl_->tickets.end()) {
         error = "unknown row ticket " + std::to_string(ticket);
         return RowWait::kFailed;
     }
-    const auto ended = [&] { return it->second.left == 0; };
+    // Pin the Ticket via shared_ptr so another concurrent waiter erasing the map entry cannot
+    // invalidate the wait predicate.
+    const std::shared_ptr<Ticket> t = it->second;
+    const auto ended = [&] { return t->left == 0; };
     if (timeout_ms < 0) {
         impl_->done.wait(lock, ended);
     } else if (!impl_->done.wait_for(lock, std::chrono::milliseconds(timeout_ms), ended)) {
         return RowWait::kTimedOut;
     }
-    const bool failed = it->second.failed;
-    if (failed) error = it->second.error;
+    it = impl_->tickets.find(ticket);
+    if (it == impl_->tickets.end()) {
+        error = "unknown row ticket " + std::to_string(ticket);
+        return RowWait::kFailed;
+    }
+    const bool failed = t->failed;
+    if (failed) error = t->error;
     impl_->tickets.erase(it);
     return failed ? RowWait::kFailed : RowWait::kReady;
 }

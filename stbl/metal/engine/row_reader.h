@@ -52,7 +52,9 @@ public:
     // Blocks until every row of the ticket has landed (kReady), one of them failed (kFailed, once
     // all of them have ended), or timeout_ms passed (below 0: no limit). A failure's message
     // names the stage ("read" or "short read"), the file and the row's offset. kReady and
-    // kFailed end the ticket; after kTimedOut it can be waited for again.
+    // kFailed end the ticket; if multiple threads wait on the same ticket concurrently, one
+    // claims that result and the others receive kFailed ("unknown row ticket"). After kTimedOut
+    // it can be waited for again.
     RowWait wait(uint64_t ticket, int64_t timeout_ms, std::string &error);
 
     RowStats stats() const;
