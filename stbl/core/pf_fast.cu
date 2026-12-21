@@ -94,8 +94,9 @@ enum : uint64_t {
     kPfpNoT0 = (uint64_t)1 << 43,      // N: with B / R, their norm without hc_pre's own output, which nothing reads (pf_resid3.cu stbl_pf_pre_norm16n; every bit)
     kPfpPostNext = (uint64_t)1 << 44,  // Y: with G, R and U, pf_back's pass over hb left to the next layer's attention side's fold (pf_resid3.cu
                                        // stbl_pf_fold2_post), whole sub-chunks only, else run before their first reader (every bit)
+    kPfpAttnEnc = (uint64_t)1 << 45,   // L: with A, its end writes h's codes, no pass over the output (kernels_pfattn4.cu; every bit)
 };
-constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPS-BRQHW13DJTCXZKGUAE4NY";
+constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPS-BRQHW13DJTCXZKGUAE4NYL";
 // The parts that change no output bit of what they sit on: in every mode, 0 too (STBL_PF_PLAIN takes any of them away).
 constexpr uint64_t kPfEng = kPfpFuse | kPfpWin2 | kPfpEngram | kPfpEmbRows | kPfpOutCodes | kPfpEnc1 | kPfpFoldHb | kPfpLast | kPfpXr | kPfpXs | kPfpHbPiece |
                            kPfpOnStaged | kPfpStream16 | kPfpIn16 | kPfpEncQ | kPfpHostTop | kPfpMx8w | kPfpW16 | kPfpX16 | kPfpMx8d | kPfpCone | kPfpKxr |
@@ -125,7 +126,7 @@ uint64_t pff_letters(const char *what, const char *e) {
                                      "K D's attention through kernels_pfattn2.cu, G the folds through pf_fold2.cu, U the experts' sum in pf_back's pass, "
                                      "A K's attention through kernels_pfattn3.cu, E one conversion for the two routers and the SwiGLU into w2's codes, "
                                      "4 the indexer's scores on FP4 MMAs, N B's and R's norm without the output nothing reads, "
-                                     "Y the experts' sum and hc_post in the next layer's first fold)");
+                                     "Y the experts' sum and hc_post in the next layer's first fold, L h's codes at A's end)");
         b |= (uint64_t)1 << (at - kPfLetters);
     }
     return b;

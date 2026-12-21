@@ -456,7 +456,15 @@ bool ds_attn2(stbl_model *m, float *out, const void *q16, const float *cs, const
     const size_t qd = (size_t)heads * hd;
     uint8_t *xc, *xs;
     const bool y = wo_a8 && !m->dump_attn && pff_part(kPfpOutCodes) && pff_h_keep(m, sn, heads, hd, wo_a8, orows, ogk, ds_of(c)->o_rank, &xc, &xs);
-    static bool said = false, said3 = false;
+    static bool said = false, said3 = false, saidc = false;
+    // STBL_PF_PARTS L: A's kernel with h's codes written at its end (kernels_pfattn4.cu flags 2048)
+    if (y && pff_part(kPfpAttn3) && pff_part(kPfpAttnEnc) &&
+        stbl_pf_attn4(nullptr, xc, xs, 2048, q16, cs, rope, r16[0], w, r16[1], r16[2], ds_of(m)->pf.picks, pst, kt, rs, P0, j0, sn, nmax, sinks, heads, hd, scale,
+                      nullptr, m->st)) {
+        if (!saidc) fprintf(stderr, "stbl: STBL_PF_PARTS L: h's codes at the attention's end (said once)\n");
+        saidc = true;
+        return coded = true;
+    }
     uint16_t *const o16 = (uint16_t *)(out + (size_t)j0 * qd) - (size_t)j0 * qd;
     // STBL_PF_PARTS A: the BF16 output through kernels_pfattn3.cu's flags 12 (Q G), else kernels_pfattn2.cu's flags 27
     const bool a3 = y && pff_part(kPfpAttn3) && stbl_pf_attn3(o16, 12, q16, cs, rope, r16[0], w, r16[1], r16[2], ds_of(m)->pf.picks, pst, kt, rs, P0, j0, sn,
