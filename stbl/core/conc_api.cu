@@ -40,13 +40,13 @@ int stbl_conc_draft(stbl_conc *c, int seq, int token, int cap, int *ids, float *
         c->ops->round(m, c->ctx, true);
         int r = 0;
         if (cap < 1) {
-            m->drafter->flush(m);
+            reads_call(m, [&] { m->drafter->flush(m); });
         } else {
             if (!verify_s) throw std::runtime_error("no verify table: give the one stbl_verify_table returns");
             const DraftRule rule{verify_s, draft_s};
             const int X = m->drafter->cal.ext;
             const int n = m->draft_ext && m->ext_next && m->pos + X <= m->ctx ? X : m->drafter->block();
-            r = draft(m, token, ids, conf, &rule, std::min(n, cap));
+            r = reads_call(m, [&] { return draft(m, token, ids, conf, &rule, std::min(n, cap)); });
         }
         m->leaf = leaf;
         c->ops->round(m, c->ctx, false);
@@ -83,7 +83,7 @@ int stbl_conc_step(stbl_conc *c, int R, const int *seqs, const int *ns, const in
             if ((seqs[i] == c->cur ? m->seq_bad : c->seq[seqs[i]].seq_bad) && m->seq_guard)
                 throw std::runtime_error("stbl_conc_step: slot " + std::to_string(seqs[i]) +
                                          " was left half written by a forward that failed: stbl_reset or a state load first");
-        conc_forward(*c, b, logits, next);
+        reads_call(m, [&] { conc_forward(*c, b, logits, next); });
         return 0;
     } catch (const std::exception &e) {
         m->err = e.what();

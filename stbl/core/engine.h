@@ -385,6 +385,7 @@ struct stbl_model {
     // (core/engine_api.cu seq_forward; a slot's own: core/conc.cu). STBL_SEQ_GUARD=0: not refused (a diagnostic).
     bool seq_bad = false, seq_guard = true;
     int test_throw_after = 0;  // STBL_TEST_THROW_AFTER=K: the K-th forward of an entry point runs whole, then fails as if it had thrown
+    int test_read_fail = 0, test_read_fail_n = 0;  // STBL_TEST_READ_FAIL=K[:N] (core/read_fail.cu): the calls to go to the last one failed, N
 };
 
 // The contiguous copy of the LRU order the eviction scan reads (core/evict_scan.cu), and its counts; plain arrays.

@@ -61,7 +61,7 @@ template <class F>
 void seq_forward(stbl_model *m, F run) {
     const int pos = m->pos, rec_par = m->rec_par, rec_pend = m->rec_pend;
     try {
-        run();
+        reads_call(m, run);
     } catch (...) {
         m->seq_bad = true;
         throw;
@@ -198,14 +198,15 @@ int stbl_draft(stbl_model *m, int token, int *ids, float *conf) {
             t = t1;
             return d;
         };
-        const int r = draft(m, token, ids, conf);
+        auto draft1 = [&](auto... a) { return reads_call(m, [&] { return draft(m, a...); }); };
+        const int r = draft1(token, ids, conf);
         const int B = r;  // the drafter's block
         if (m->draft_ext_log && B + 2 <= kMaxPos && m->pos + 1 + B + B <= m->ctx) {  // STBL_DRAFT_EXT_LOG: the longer blocks and the relay too
             float sec[4] = {lap()}, c6[kMaxPos], c7[kMaxPos], cr[kMaxPos];
             int i6[kMaxPos], i7[kMaxPos], ir[kMaxPos];
-            draft(m, token, i6, c6, nullptr, B + 1), sec[1] = lap();
-            draft(m, token, i7, c7, nullptr, B + 2), sec[2] = lap();
-            draft(m, ids[B - 1], ir, cr, nullptr, B, B), sec[3] = lap();
+            draft1(token, i6, c6, nullptr, B + 1), sec[1] = lap();
+            draft1(token, i7, c7, nullptr, B + 2), sec[2] = lap();
+            draft1(ids[B - 1], ir, cr, nullptr, B, B), sec[3] = lap();
             const int head[2] = {m->pos, token};
             fwrite(head, 4, 2, m->draft_ext_log);
             fwrite(ids, 4, B, m->draft_ext_log), fwrite(conf, 4, B, m->draft_ext_log);
@@ -239,7 +240,7 @@ int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, const doubl
         int n = m->draft_ext && m->ext_next && m->pos + X <= m->ctx ? X : m->drafter->block();
         if (m->conf_rounds < m->conf_force_blk.size() && m->conf_force_blk[m->conf_rounds] > 0 && m->pos + X <= m->ctx)
             n = m->conf_force_blk[m->conf_rounds];
-        return draft(m, token, ids, conf, &rule, n);
+        return reads_call(m, [&] { return draft(m, token, ids, conf, &rule, n); });
     } catch (const std::exception &e) {
         m->err = e.what();
         return -1;

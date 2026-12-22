@@ -44,7 +44,7 @@ int stbl_dsv_prefill(stbl_model *m, const int *tokens, int n, const uint16_t *im
                                      "image positions are not taken");
         if (m->mg) mg_poll(m);
         ev_long_set(m, false);
-        const int r = prefill_vl(m, tokens, n, img_embeds, img_pos, n_img, logits);
+        const int r = reads_call(m, [&] { return prefill_vl(m, tokens, n, img_embeds, img_pos, n_img, logits); });
         m->ev_long_from = m->pos;
         return r;
     } catch (const std::exception &e) {
