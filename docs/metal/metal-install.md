@@ -45,10 +45,15 @@ The server answers HTTP 503 during preparation. Later starts reuse both stores.
 ## If preparation stops
 
 Repeat the command after the other writer exits or after freeing space.
-Conversion resumes at a completed expert layer and restarts an unfinished
-resident file. An interrupted verification leaves `.stbl_run_meta.json` in
-the store. The next attempt checks the saved inputs and verifies the output
-before loading. Keep the marker in place.
+Ctrl+C, SIGTERM and closing the terminal of `run` or `convert` stop the converter
+with the command. If the terminal of `serve` closes, or stblarge is killed with
+SIGKILL, the converter goes on without it and keeps the checkpoint locked while
+it runs.
+
+Conversion resumes at a completed expert layer, under the tag it was started
+with, and restarts an unfinished resident file. An interrupted verification
+leaves `.stbl_run_meta.json` in the store. The next attempt checks the saved
+inputs and verifies the output before loading. Keep the marker in place.
 
 Metal requires both stores. Leave `STBL_F11` and `STBL_F11_RES` unset or set
 them to `1`. If a store belongs to another checkpoint or fails verification,
@@ -61,7 +66,8 @@ The library looks beside its own file for the shader trees in `metal/compute`
 and `models/qwen4_moe/metal`. When relocating it, preserve the relative paths
 of every `.metal` file in both trees, or set `STBL_METAL_ROOT` to the absolute
 path of the matching `stbl` directory. The installation records the file list
-in `stbl/build/metal/decode/shaders.list`.
+in `stbl/build/metal/decode/shaders.list`. With `--lib` naming the library of
+another checkout, that checkout's list is the one checked.
 
 The offline host check uses synthetic checkpoints, real converters and
 stand-ins for the Apple build and GPU. It covers fresh installs, old links,

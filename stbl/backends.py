@@ -79,7 +79,7 @@ def apple_gpu():
                             "import ctypes as c, sys; "
                             "device = c.CDLL('/System/Library/Frameworks/Metal.framework/Metal').MTLCreateSystemDefaultDevice; "
                             "device.restype = c.c_void_p; sys.exit(0 if device() else 1)"],
-                           capture_output=True, timeout=3)
+                           capture_output=True, timeout=30)  # as nvidia_smi: a loaded machine is slow to start Python and Metal
     except (OSError, subprocess.TimeoutExpired) as e:
         return False, f"Metal device probe: {type(e).__name__}"
     if r.returncode:
@@ -102,13 +102,16 @@ def legacy_metal(lib):
 
 
 def shader_error(lib, env):
-    root = Path(env.get("STBL_METAL_ROOT") or os.path.dirname(os.path.realpath(lib)))
-    # An install records its sources so a missing file is visible even in the original checkout.
+    tree = os.path.dirname(os.path.realpath(lib))
+    root = Path(env.get("STBL_METAL_ROOT") or tree)
+    # An install records its sources so a missing file is visible even in the original checkout. The library's own install
+    # comes first: --lib can name another checkout's, with other shaders. A library copied away is checked against this one's.
+    lists = [Path(d) / "build/metal/decode/shaders.list" for d in (tree, HERE)]
     try:
-        files = (Path(HERE) / "build/metal/decode/shaders.list").read_text().splitlines()
-    except FileNotFoundError:
-        files = [str(shader.relative_to(HERE)) for tree in ("metal/compute", "models/qwen4_moe/metal")
-                 for shader in (Path(HERE) / tree).glob("*.metal")]
+        files = next(f for f in lists if f.exists()).read_text().splitlines()
+    except StopIteration:
+        files = [str(shader.relative_to(HERE)) for part in ("metal/compute", "models/qwen4_moe/metal")
+                 for shader in (Path(HERE) / part).glob("*.metal")]
     except (OSError, ValueError) as e:
         return f"cannot read the Metal shader list: {e}"
     if not files:
@@ -116,7 +119,8 @@ def shader_error(lib, env):
     for name in files:
         path = root / name
         if not path.is_file():
-            return f"missing {path}. Set STBL_METAL_ROOT to the matching stbl directory"
+            return (f"missing {path}. Install the library again (make -C stbl/metal/engine install) or set STBL_METAL_ROOT to the "
+                    "matching stbl directory")
 
 
 def metal_doctor(d):

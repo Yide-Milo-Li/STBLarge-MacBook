@@ -274,7 +274,7 @@ class Doctor:
         """The picked backend's GPU line and machine checks (its row's doctor; none picked: those of the backends whose device
         is here, else of the first), then which engine library run and serve use (backends.pick) and whether it loads."""
         p = backends.pick(model=model, env=self.h.env, where=self.h.where, system=self.h.system()[0], probe=self.h.probe, look=True)
-        self.metal = p.row is backends.METAL
+        self.metal = backends.METAL in p.rows and p.runs(backends.METAL)  # built or not: without the stores there is no load
         for b in [p.row] if p.row else [b for b in p.rows if p.hw(b)[0]] or p.rows[:1]:
             b["doctor"](self)
         if not p.lib:

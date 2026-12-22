@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -30,7 +31,7 @@ def small_converters():
             args = [*args, "--spec", "registry", "--min-free-gb", "0", "--threads", "2"]
             if os.environ.get("STBL_TEST_HOLD_CONVERSION"):
                 # The writer inherits stderr. A leaked grandchild keeps the pipe open after the server exits.
-                writer = "import time; print('writer ready', flush=True); time.sleep(20)"
+                writer = "import os, time; print('writer ready', os.getpgrp(), flush=True); time.sleep(20)"
                 args = [sys.executable, "-c", f"import subprocess, sys; subprocess.run([sys.executable, '-c', {writer!r}])"]
         return popen(args, **kwargs)
 
@@ -109,6 +110,18 @@ class MetalInstall(unittest.TestCase):
         extra.unlink()
         self.assertIn(extra.name, backends.shader_error(self.lib, {}))
         self.assertIn("STBL_METAL_ROOT", backends.shader_error(self.lib, {"STBL_METAL_ROOT": str(self.root)}))
+        # --lib can name another checkout's install. Its own list counts, whichever has the more shaders.
+        with patch.object(backends, "HERE", str(self.root / "other checkout/stbl")):
+            self.assertIn(extra.name, backends.shader_error(self.lib, {}))
+            installed = self.stbl / "build/metal/decode/shaders.list"
+            other = Path(backends.HERE) / installed.relative_to(self.stbl)
+            other.parent.mkdir(parents=True)
+            shutil.move(installed, other)
+            install()
+            self.assertIsNone(backends.shader_error(self.lib, {}))
+            installed.unlink()  # a library copied away from its tree is checked against this install's list
+            self.assertIn(extra.name, backends.shader_error(self.lib, {}))
+        install()
         self.legacy.write_bytes(b"CUDA")
         for target in ("libstbl.so", "missing", "metal"):
             self.lib.unlink()
@@ -168,26 +181,63 @@ class MetalInstall(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr[-1500:])
                 self.assertEqual("nothing to convert" in result.stderr, reload)
 
-    def test_stop_during_conversion(self):
-        self.model()
-        args = [sys.executable, "-B", str(Path(__file__).resolve()), "--load", "serve", "--lib", str(self.lib),
-                str(self.ckpt), "--port", "0"]
+    @contextlib.contextmanager
+    def converting(self, sub, *extra):
+        """A real run or serve whose writer has started: (the process, the writer's process group)."""
+        args = [sys.executable, "-B", str(Path(__file__).resolve()), "--load", sub, "--lib", str(self.lib), str(self.ckpt), *extra]
         env = dict(os.environ, STBL_METAL_ROOT=str(STBL), STBL_TEST_HOLD_CONVERSION="1")
-        with subprocess.Popen(args, env=env, stderr=subprocess.PIPE, bufsize=0) as server:
+        with subprocess.Popen(args, env=env, stderr=subprocess.PIPE, bufsize=0) as process:
             try:
-                while select.select([server.stderr], [], [], 10)[0]:
-                    line = server.stderr.readline()
+                while select.select([process.stderr], [], [], 10)[0]:
+                    line = process.stderr.readline()
                     self.assertTrue(line)
-                    if line.strip() == b"writer ready":
+                    if line.startswith(b"writer ready"):
                         break
                 else:
                     self.fail("writer did not start")
+                yield process, int(line.split()[-1])
             finally:
-                server.terminate()
-            _, err = server.communicate(timeout=5)
-            self.assertEqual(server.returncode, 0, err)
-            self.assertNotIn(b"load failed", err)
+                if process.poll() is None:
+                    process.terminate()
+
+    def test_stop_during_conversion(self):
+        self.model()
+        for sub, extra, stop, code in (("serve", ["--port", "0"], signal.SIGTERM, 0), ("run", ["-p", "hello"], signal.SIGTERM, 143),
+                                       ("run", ["-p", "hello"], signal.SIGHUP, 129), ("run", ["-p", "hello"], signal.SIGINT, 130)):
+            with self.subTest(sub=sub, stop=stop.name), self.converting(sub, *extra) as (process, _):
+                process.send_signal(stop)
+                _, err = process.communicate(timeout=5)
+                self.assertEqual(process.returncode, code, err)
+                self.assertNotIn(b"load failed", err)
+        # Nothing runs on a SIGKILL. The writer that is left keeps the checkpoint locked against a second one.
+        with self.converting("run", "-p", "hello") as (process, writer):
+            process.kill()
+            process.wait()
+            try:
+                with self.assertRaises(SystemExit) as e:
+                    self.prepare()
+                self.assertEqual(e.exception.code, 8)
+            finally:
+                os.killpg(writer, signal.SIGKILL)
+            process.communicate(timeout=5)
         self.prepare()
+
+    def test_cancel_after_the_group_exited(self):
+        tools = cli.MetalTools()
+        tools.child = subprocess.Popen(["true"])
+        # macOS answers EPERM, Linux ESRCH, for a group whose last process has exited and is not reaped yet.
+        with patch.object(tools.child, "poll", return_value=None), patch.object(os, "killpg", side_effect=PermissionError):
+            tools.cancel()
+        self.assertEqual(tools.child.returncode, 0)
+
+    def test_resume_keeps_each_tag(self):
+        self.model()
+        converter = [sys.executable, str(STBL / "metal/weights/convert.py"), "--ckpt", str(self.ckpt), "--tag=-by-hand"]
+        with patch.dict(os.environ, F12CONV_STOP_AFTER="1"), subprocess.Popen(converter, stderr=subprocess.DEVNULL) as stopped:
+            self.assertEqual(stopped.wait(60), 6)
+        self.prepare()
+        self.assertIn("tag -by-hand\n", (self.experts / "f11.manifest").read_text())
+        self.assertIn("tag unknown\n", (self.resident / "res.manifest").read_text())
 
     def test_resume_both_and_reload(self):
         self.model()
@@ -207,7 +257,9 @@ class MetalInstall(unittest.TestCase):
         self.assertIn("tag old-build", manifest.read_text())
         self.assertTrue((self.resident / "res.manifest").exists())
         self.assertFalse((self.resident / ".stbl_run_meta.json").exists())
-        with patch.object(subprocess, "Popen", side_effect=AssertionError("rebuilt on reload")):
+        # Finished stores load while another start holds the lock, and from a volume that has no locks.
+        with patch.object(subprocess, "Popen", side_effect=AssertionError("rebuilt on reload")), \
+                patch.object(cli, "try_lock", side_effect=AssertionError("locked on reload")):
             self.prepare()
         (self.resident / "res.bin").unlink()
         with self.assertRaisesRegex(SystemExit, "res.bin missing"):
@@ -250,6 +302,11 @@ class MetalInstall(unittest.TestCase):
             checks = {r["check"]: r for r in doctor.Doctor(host).run(str(self.ckpt))}
             self.assertEqual(checks["copies"]["status"], "FAIL")
             self.assertNotIn("io_uring", checks)
+        self.lib.unlink()  # not built yet: still no word of running from the checkpoint's own weights
+        host.free_bytes = lambda path: 500e9
+        checks = {r["check"]: r for r in doctor.Doctor(host).run(str(self.ckpt))}
+        self.assertEqual((checks["engine"]["status"], checks["copies"]["status"]), ("FAIL", "note"), checks)
+        self.assertIn("before loading", checks["copies"]["now"])
         with patch.dict(os.environ, STBL_F11_RES="0"), self.assertRaisesRegex(SystemExit, "STBL_F11_RES"):
             self.prepare()
         fd = cli.try_lock(str(self.ckpt))

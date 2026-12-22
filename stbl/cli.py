@@ -30,6 +30,7 @@ without one it is a chat in the terminal (chat_cli.py; /? lists its commands). `
 """
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -41,6 +42,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import backends  # noqa: E402
+METAL_PENDING = ".stbl_run_meta.json"  # in a store: metal/weights/convert.py has not finished or verified it
 CHILDREN = []  # converters running (stopped by their PIDs when a serve that is still preparing exits)
 
 
@@ -400,7 +402,8 @@ def require_metal_model(model):
 
 
 class MetalTools:
-    """Keep server shutdown from missing a child between the build and conversion."""
+    """Runs the build and the conversion, each in a session of its own so that a stop reaches the converter's children too.
+    cancel() also covers the moment between the two, when no child is there to stop."""
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -415,30 +418,62 @@ class MetalTools:
                 try:
                     # The conversion wrapper also has a writer or verifier of its own.
                     os.killpg(self.child.pid, signal.SIGTERM)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):  # macOS: EPERM for a group that has just exited
                     pass
                 self.child.wait()
 
-    def run(self, args):
-        import subprocess
-        with self.lock:
-            if self.cancelled:
-                sys.exit(0)
-            self.child = subprocess.Popen(args, env=_child_env(), stdout=sys.stderr, start_new_session=True)
+    @contextlib.contextmanager
+    def _signals(self):
+        """A signal that ends stblarge does not reach the child's session: here it unwinds through run, which stops the child.
+        serve prepares outside the main thread and calls cancel itself. A signal already ignored (nohup) stays ignored."""
+        import signal
+
+        def stop(signum, frame):
+            sys.exit(128 + signum)
+        old = {}
+        if threading.current_thread() is threading.main_thread():
+            old = {s: signal.signal(s, stop) for s in (signal.SIGTERM, signal.SIGHUP) if signal.getsignal(s) == signal.SIG_DFL}
         try:
-            rc = self.child.wait()
-        except KeyboardInterrupt:
-            self.cancel()
-            raise
+            yield
+        finally:
+            for s, handler in old.items():
+                signal.signal(s, handler)
+
+    def run(self, args, lock):
+        """lock: the checkpoint's, which the child inherits. If stblarge is killed outright, the lock lasts as long as the writer."""
+        import subprocess
+        with self._signals():
+            with self.lock:
+                if self.cancelled:
+                    sys.exit(0)
+                self.child = subprocess.Popen(args, env=_child_env(), stdout=sys.stderr, start_new_session=True, pass_fds=(lock,))
+            try:
+                rc = self.child.wait()
+            except BaseException:
+                self.cancel()
+                raise
         if self.cancelled:
             sys.exit(0)
         return rc
+
+
+def _pending_tag(store):
+    """The tag a stopped conversion was started with: convert.py resumes a store only under the same one."""
+    try:
+        with open(os.path.join(store, METAL_PENDING)) as f:
+            tag = json.load(f)["tag"]
+    except (OSError, ValueError, KeyError, TypeError):  # none pending, or one that convert.py refuses with its reason
+        return "unknown"
+    return tag if isinstance(tag, str) else "unknown"
 
 
 def metal_copies(ckpt, model, revision, sub, tools=None):
     """The Metal loader opens both adjacent stores unconditionally, including after an upgrade."""
     tools = tools or MetalTools()
     steps = require_metal_model(ckpt)
+    # Finished stores need no lock: they load side by side, and from a volume that has no locks.
+    if all(st == "done" for _, st, _ in copies_state(ckpt, steps, metal=True)):
+        return say(f"{ckpt}: f11 and f11res are made: nothing to convert")
     lock = None
     try:
         lock = take_lock(ckpt, sub, model, revision)
@@ -450,12 +485,15 @@ def metal_copies(ckpt, model, revision, sub, tools=None):
         if reasons:
             sys.exit("stblarge: Metal requires both stores. " + "; ".join(f"{why}. {fix}" for why, fix in reasons))
         weights = os.path.join(HERE, "metal", "weights")
-        cmd = [sys.executable, os.path.join(weights, "convert.py"), "--ckpt", ckpt]
-        # Completed stores can come from an older revision with a different tag.
-        cmd.extend("--skip-" + s["name"] for s, st, _ in state if st == "done")
+        cmds = [["make", "-C", weights, "host-tools", "verify-tool"]]
+        # One conversion a tag. It skips the other stores: a completed one can come from an older revision with another tag.
+        tags = {s["name"]: _pending_tag(ckpt + s["copy"]) for s in todo}
+        for tag in dict.fromkeys(tags.values()):
+            cmds.append([sys.executable, os.path.join(weights, "convert.py"), "--ckpt", ckpt, f"--tag={tag}",
+                         *("--skip-" + s["name"] for s in steps if tags.get(s["name"]) != tag)])
         say(f"preparing {_copies(todo)} beside {ckpt}. If interrupted, repeat {again(sub, model, revision)}")
-        for args in (["make", "-C", weights, "host-tools", "verify-tool"], cmd):
-            rc = tools.run(args)
+        for args in cmds:
+            rc = tools.run(args, lock)
             if rc:
                 say(f"Metal preparation failed (exit {rc}). {again(sub, model, revision)} retries it")
                 sys.exit(rc if rc > 0 else 128 - rc)
@@ -1053,7 +1091,7 @@ def copies_state(ckpt, steps, *, metal=False):
     if metal:
         for s in steps:
             # convert.py removes its binding only after post-conversion verification.
-            if st[s["name"]][0] == "done" and os.path.lexists(os.path.join(ckpt + s["copy"], ".stbl_run_meta.json")):
+            if st[s["name"]][0] == "done" and os.path.lexists(os.path.join(ckpt + s["copy"], METAL_PENDING)):
                 st[s["name"]] = "to do", "verification pending"
     return [(s, "not needed", "") if st.get(s.get("until"), ("",))[0] == "done" else (s, *st[s["name"]]) for s in steps]
 
