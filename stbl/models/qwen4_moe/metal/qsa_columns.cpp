@@ -172,6 +172,14 @@ bool encode_qsa_attention_columns(const Dispatcher &d, CommandBatch &batch, cons
     Layouts l;
     if (!layouts(s, v, columns, l, err)) return false;
     const QsaLayout &a = l.columns;
+    // The output projection does not bind the committed ring or pending rows.
+    // They must both survive until the caller decides which positions to keep.
+    const auto out = kernel_arg(v.out, uint64_t{columns} * s.hidden * 2, true).slice;
+    if (slices_overlap(out, v.state.buffer->slice(v.state.offset_bytes, l.state.total_bytes)) ||
+        slices_overlap(out, v.scratch.buffer->slice(v.scratch.offset_bytes, a.total_bytes))) {
+        err = {"overlap", "QSA output overlaps state or scratch"};
+        return false;
+    }
     const uint32_t hd = s.head_dim, qrow = s.heads * hd, kvrow = s.kv_heads * hd;
     const DeviceSpan o = at(v.scratch, a.o);
     for (uint32_t i = 0; i < columns; ++i) {
