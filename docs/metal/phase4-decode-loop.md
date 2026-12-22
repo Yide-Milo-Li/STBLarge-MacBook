@@ -139,6 +139,15 @@ Review commit with the decoder and test of [`dbbe98c`](https://github.com/Yide-M
 
 After each fault that fails a token the test checks four things: the faulted load or read happened exactly once, the decoder takes no further token, the cache has drained, and no slot is pinned, awaited or held. Position 0 is used for the slot faults because no expert is cached there, so the target is certain to be read.
 
+### After a failure
+
+At the measured revision a decoder that had failed a token took no more until it was opened again. The current engine separates two cases:
+
+- **Every completion was reported.** A failed, short or damaged read, a missed row or slot deadline, a refused commit and a value that is not finite end the step. The failed sequence takes no more tokens. `stbl_reset` or `stbl_state_load` makes the model usable again.
+- **A completion was not reported.** The slots that batch read stay quarantined. `stbl_reset` and `stbl_state_load` fail with a message in `stbl_error`, and the model has to be opened again.
+
+A missed row deadline ends the step at that deadline. The step does not wait for the token's other rows. The reset or load waits for a row read that is still running, up to the row deadline. If the read has not ended by then the call fails, and it can be repeated.
+
 ### Memory
 
 Each run decoded 7,000 positions in the time mode: the 2,053 tokens of the boundary capture, then its own predictions, at a context of 8,192. It took 380 to 470 seconds. The system's counters were sampled every five seconds, and "after warm-up" starts 120 seconds in. Pages are 16 KiB. The staged weights are 4.63 GB beside the cache.

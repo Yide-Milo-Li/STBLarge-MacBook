@@ -64,7 +64,7 @@ The decoder can project the next router on the current MoE input during initial 
 
 The decoder uses `Admission::kFreeOnly`. The cache checks for a full round of free slots while holding the same lock that reserves them. If the round cannot fit, the whole hint is skipped. A guess cannot displace a resident expert. The real router still runs at every layer and selects the experts and weights used for computation. An external route callback takes precedence. The test program rejects combining this option with `--oracle`.
 
-`prefetch` takes guesses for a later layer. A guess that already holds a slot is held, so the round's own reads cannot evict it. A guess that holds none is read at lower priority than any demand read, if a slot can be taken; otherwise it is skipped and counted. At most `prefetch_round` guesses are outstanding.
+`prefetch` takes guesses for a later layer. A guess that already holds a slot is held, so the round's own reads cannot evict it. A guess that holds none is read at lower priority than any demand read, if a slot can be taken; otherwise it is skipped and counted. At most `prefetch_round` guesses are outstanding. Near the smallest capacity the cache accepts, guesses are also skipped while the reads of wasted ones still hold slots, so that the pinned routes keep theirs.
 
 The `acquire` of the guessed layer settles its guesses:
 
