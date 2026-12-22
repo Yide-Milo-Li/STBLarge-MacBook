@@ -57,7 +57,8 @@ class HyRecipe final : public Recipe {
     void close(stbl_model *m) override { hy_mm_close(m); }                                      // models/hy_v4_flash/images.cu
     double load_reserve_gib(const stbl_model *m, const std::string &dir) const override;        // models/hy_v4_flash/load.cu
     bool pf_devtmp_default() const override { return true; }
-    // One pass of a long prompt leaves the cache other experts than passes of 16384 do, and the decoding after it misses more
+    // One pass of a 32,801-token prompt (STBL_PF_FAST=10) left the cache other experts than passes of 16384 did, and the decoding after it
+    // missed more; from mode 4 the output follows the passes' length too (core/pf_auto.cu)
     bool pf_auto_default() const override { return false; }
 };
 
