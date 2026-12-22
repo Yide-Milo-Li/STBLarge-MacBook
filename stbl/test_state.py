@@ -38,7 +38,9 @@ int cudaStreamSynchronize(cudaStream_t) { return 0; }
 constexpr int kMaxPos = 8;
 
 struct stbl_model;
-struct PfState {};
+struct PfState {
+    int64_t hand_end = -1;
+};
 #include "core/state_list.h"
 struct Drafter {
     virtual ~Drafter() = default;
@@ -56,6 +58,7 @@ struct stbl_model {
     StateList state;
     Recipe *recipe = nullptr;
     std::unique_ptr<Drafter> drafter;
+    PfState *lwp = nullptr;
     cudaStream_t st = 0;
     int pos = 0, ctx = 0, batch_pos0 = 0, batch_n = 0, rec_pend = 0, ext_nv = 0, top1_n = -1, ev_long_from = 0;
     int64_t ev_off = 0;
@@ -69,6 +72,7 @@ void rule_save(const stbl_model *, double *w) { w[0] = 1, w[1] = 2; }
 void rule_load(stbl_model *, const double *) {}
 void rule_reset(stbl_model *) {}
 void ev_long_set(stbl_model *, bool) {}
+bool late_back(stbl_model *) { return true; }
 
 STATE_CU
 RESET_CU
