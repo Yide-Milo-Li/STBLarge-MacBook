@@ -13,7 +13,7 @@ from unittest.mock import patch
 import numpy as np
 
 from check_forward import bind
-from draft_experiment_analysis import MODES, check_state, report, write_json
+from draft_experiment_analysis import MODES, TIMINGS, check_state, report, write_json
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "stbl"))
 from run import VerifyCost, prior_given  # noqa: E402
@@ -39,13 +39,12 @@ def counters(lib, model):
         read(model, ct.byref(hits), ct.byref(misses))
         result[group + "_hits"] = hits.value
         result[group + "_misses"] = misses.value
-    # stbl_api.cpp only populates five slots. The CPU adapter returns no timings.
     timings = (ct.c_double * 9)()
     count = lib.stbl_timing(model, timings, len(timings))
     if count not in (0, len(timings)):
         raise ValueError("unexpected stbl_timing layout")
-    for index, key in [(1, "row_wait"), (3, "router"), (4, "expert_read"), (5, "compute"), (7, "head")]:
-        result[key + "_ms"] = 1000 * timings[index] if count else None
+    for key, index in TIMINGS.items():
+        result[key] = 1000 * timings[index] if count else None
     return result
 
 
@@ -73,12 +72,13 @@ def snapshot(lib, model, checked, position, layout, main_size, adaptive):
     end = size - 4  # CRC32C was checked by load.
     start = 32
     main_end = end if main_size is None else start + main_size
-    mtp, flush = None, None
+    mtp, flush, labels = None, None, None
     if main_size is not None:
         rule = end - (5 + 3 * 32 + 3) * 8
         if rule <= main_end:
             raise ValueError("missing MTP state")
         mtp = sha256(view[main_end:rule]).hexdigest()
+        labels = struct.unpack_from("<d", view, end - 8)[0]
         if adaptive:
             # The rule updates fixed_ with the last flush at each auto call.
             flush = 1000 * struct.unpack_from("<d", view, rule)[0]
@@ -86,7 +86,7 @@ def snapshot(lib, model, checked, position, layout, main_size, adaptive):
     main.update(view[start:main_end])
     state = dict(layout=layout, main_bytes=main_end - start, main=main.hexdigest(),
                  mtp=mtp, roundtrip=digest)
-    return state, flush
+    return state, flush, labels
 
 
 def decode(lib, model, ids, steps, mode, layout, main_size):
@@ -165,10 +165,10 @@ def decode(lib, model, ids, steps, mode, layout, main_size):
             raise ValueError(f"wrong committed position, expected {pos}")
     after = counters(lib, model)
     delta = {k: None if v is None else v - before[k] for k, v in after.items()}
-    state, flush = snapshot(lib, model, checked, pos, layout, main_size, auto)
+    state, flush, labels = snapshot(lib, model, checked, pos, layout, main_size, auto)
     return dict(mode=mode, prefill_ms=prefill, rounds=rounds, counters=delta,
                 verify_prior_s=[cost.a0, cost.s0] if cost else None,
-                flush_ema_ms=flush, flush_ms=None, state=state,
+                flush_ema_ms=flush, flush_ms=None, calibration_labels=labels, state=state,
                 token_sha256=tokens.hexdigest(), logit_sha256=bits.hexdigest())
 
 
@@ -212,8 +212,8 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.capacity < 2**31 or args.steps < 1:
         parser.error("need a nonnegative int32 capacity and positive steps")
-    if args.out.exists():
-        parser.error("use a fresh output path")
+    if args.out.exists() or not args.out.parent.is_dir():
+        parser.error("use a fresh output path in an existing directory")
     for key in ("STBL_DUMP", "STBL_DUMP_ROUTES", "STBL_DRAFT_TOPK"):
         if os.environ.get(key):
             parser.error(f"unset {key} before collecting drafts")
@@ -228,9 +228,12 @@ def main():
         if type(ratio) is not int or type(budget) is not int or min(ratio, budget) < 1:
             raise ValueError("invalid indexer budget or compression ratio")
         boundary = (budget // ratio + 1) * ratio
+        # Reject a bad later prompt before spending nine opens on each earlier one.
+        if any(min(ids) < 0 or max(ids) >= shape["vocab_size"] for ids in prompts):
+            raise ValueError("prompt ID outside the vocabulary")
         lib = library(args.lib)
-        options = {k: os.environ.get(k) for k in ("STBL_QW_DRAFT_ROWS", "STBL_QW_CAL_PRIOR", "STBL_VPRIOR_SCALE",
-                                                    "STBL_VPRIOR_HOLD", "STBL_METAL_PREFETCH_FILL")}
+        options = {k: os.environ.get(k) for k in ("STBL_QW_DRAFT_ROWS", "STBL_QW_CAL_PRIOR", "STBL_VPRIOR_AS",
+                                                    "STBL_VPRIOR_SCALE", "STBL_VPRIOR_HOLD", "STBL_METAL_PREFETCH_FILL")}
         result = dict(format="draft-experiment-v1", backend=args.backend, steps=args.steps, options=options,
                       capacity=args.capacity, first_selection_rows=boundary,
                       config_sha256=sha256(config).hexdigest(), library_sha256=sha256(args.lib.read_bytes()).hexdigest(),

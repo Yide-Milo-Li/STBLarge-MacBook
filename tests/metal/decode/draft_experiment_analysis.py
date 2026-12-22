@@ -10,6 +10,8 @@ from forward_cost import expected_tokens
 
 
 MODES = [(None, "serial")] + [(n, mode) for n in (0, 1) for mode in ("serial", "fixed", "auto", "zero")]
+# The stbl_timing slots that stbl_api.cpp fills. The CPU adapter fills none.
+TIMINGS = dict(row_wait_ms=1, router_ms=3, expert_read_ms=4, compute_ms=5, head_ms=7)
 
 
 def write_json(path, data):
@@ -69,8 +71,8 @@ def measured(run, prompt, steps, boundary, serial):
     rounds = run["rounds"]
     mode = run["mode"]
     pos, end = prompt, prompt + steps
-    draft = verify = rollback = 0.0
-    clipped = positions = 0
+    draft = verify = rollback = draft_ema = 0.0
+    clipped = positions = labels = 0
     for row in rounds:
         if count(row["position"]) != pos:
             raise ValueError("noncontiguous round positions")
@@ -84,9 +86,13 @@ def measured(run, prompt, steps, boundary, serial):
         verify += number(row["verify_ms"], positive=True)
         if mode != "serial":
             draft += number(row["draft_ms"])
+            draft_ema = 0.9 * draft_ema + 0.1 * row["draft_ms"]
             rollback += number(row["rollback_ms"])
         elif row["draft_ms"] is not None or row["rollback_ms"] is not None:
             raise ValueError("unexpected serial draft or rollback cost")
+        if mode == "auto" and width == 1 + proposed:
+            # Accepted drafts and the first rejection. A clipped block gives none.
+            labels += min(row["kept"], proposed)
     if pos != end:
         raise ValueError("incomplete decode")
     counters = run["counters"]
@@ -99,11 +105,24 @@ def measured(run, prompt, steps, boundary, serial):
     if mode in ("zero", "serial") and (counters["draft_hits"] or counters["draft_misses"]):
         raise ValueError("unexpected MTP expert access without drafting")
     if mode in ("auto", "zero"):
-        number(run["flush_ema_ms"])
+        # Every flush runs inside its draft call. The same average of those
+        # calls bounds the saved price and exposes a wrong offset or unit.
+        if number(run["flush_ema_ms"]) > draft_ema * (1 + 1e-9):
+            raise ValueError("flush average exceeds the draft calls")
     elif run["flush_ema_ms"] is not None:
         raise ValueError("only the automatic path updates the flush average")
     if run["flush_ms"] is not None:
         raise ValueError("standalone flush timing is unavailable")
+    if run["calibration_labels"] != (None if run["norm"] is None else labels):
+        raise ValueError(f"expected {labels} calibration labels, saved {run['calibration_labels']}")
+    prior = run["verify_prior_s"]
+    if mode == "auto":
+        if not isinstance(prior, list) or len(prior) != 2:
+            raise ValueError("missing verification prior")
+        number(abs(prior[0]))  # a user's intercept may be negative
+        number(prior[1])
+    elif prior is not None:
+        raise ValueError("only the automatic path has a verification prior")
     n = len(rounds)
     total = (draft + verify + rollback) / n
     return dict(mode=mode, norm=run["norm"], prefill_ms=number(run["prefill_ms"]), rounds=n,
@@ -114,6 +133,7 @@ def measured(run, prompt, steps, boundary, serial):
                 draft_ms_per_round=draft / n if mode != "serial" else None, verify_ms_per_round=verify / n,
                 rollback_ms_per_round=rollback / n if mode != "serial" else None,
                 flush_ms=run["flush_ms"], flush_ema_ms=run["flush_ema_ms"], counters=counters,
+                verify_prior_s=prior, calibration_labels=run["calibration_labels"],
                 acceptance=acceptance(rounds, end) if mode != "serial" else None,
                 **compare_price(steps / n, total, serial or total))
 
@@ -194,6 +214,8 @@ def report(data, prices=()):
             layout = base if norm is None else base + 1 + count(norm, 0, 1)
             try:
                 check_state(run, runs[0], same_norm, layout)
+                if any((run["counters"][key] is None) != (data["backend"] == "host") for key in TIMINGS):
+                    raise ValueError("component timings disagree with the backend")
                 row = measured(run, prompt, steps, boundary, serial)
             except ValueError as exc:
                 raise ValueError(f"prompt {len(cases) + 1}, norm {norm}, {run['mode']}: {exc}") from exc
@@ -204,6 +226,7 @@ def report(data, prices=()):
             summaries.append(row)
         cases.append(dict(prompt_tokens=prompt, prompt_sha256=digest(case["prompt_sha256"]), runs=summaries))
     return dict(format="draft-analysis-v1", backend=data["backend"], steps=steps, capacity=count(data["capacity"]),
+                options=data["options"],
                 first_selection_rows=boundary, config_sha256=digest(data["config_sha256"]),
                 library_sha256=digest(data["library_sha256"]), scenario_inputs=prices, cases=cases)
 

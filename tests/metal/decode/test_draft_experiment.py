@@ -4,6 +4,7 @@ from copy import deepcopy
 import ctypes as ct
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -11,7 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from draft_experiment_analysis import acceptance, measured, report, scenarios
+from draft_experiment_analysis import TIMINGS, acceptance, measured, report, scenarios
 
 
 PRICES = dict(name="test", verify_ms=list(range(2, 10)), draft_ms=0.5, flush_ms=1)
@@ -35,16 +36,26 @@ class Offline(unittest.TestCase):
         self.assertEqual(curve[2]["conditional"], 1)
         self.assertEqual(curve[2]["cumulative"], 0.5)
         self.assertEqual(curve[6]["cumulative"], 1)
+        # Seven labels from the first block and one from the third. The other
+        # proposals exceed the budget or do not exist.
         run = dict(mode="auto", norm=0, rounds=rounds, flush_ms=None, flush_ema_ms=0.25,
+                   verify_prior_s=[0.1, 0.01], calibration_labels=8,
                    prefill_ms=6, counters=dict(main_hits=1, main_misses=9, draft_hits=2, draft_misses=7))
         r = measured(run, 0, 15, 12, 2)
         self.assertEqual(r["tail_clipped_proposals"], 7)
         self.assertEqual(r["zero_proposal_rounds"], 1)
         self.assertEqual(r["verified_positions"], 20)
+        self.assertEqual((r["verified_drafts"], r["accepted_drafts"]), (15, 10))
         self.assertEqual(r["tokens_per_round"], 3)
         self.assertEqual(r["round_ms"], 3.5)
         self.assertEqual(r["break_even_tokens"], 1.75)
         self.assertEqual(r["speedup_vs_serial"], 6 / 3.5)
+        self.assertEqual(measured(dict(run, verify_prior_s=[-0.1, 0]), 0, 15, 12, 2)["verify_prior_s"], [-0.1, 0])
+        for bad in (dict(calibration_labels=9), dict(calibration_labels=None), dict(flush_ema_ms=0.5),
+                    dict(flush_ema_ms=None), dict(flush_ms=1), dict(verify_prior_s=None),
+                    dict(verify_prior_s=[0.1]), dict(verify_prior_s=[0.1, -1]), dict(verify_prior_s=[math.nan, 1])):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                measured(dict(run, **bad), 0, 15, 12, 2)
 
     def test_censored_and_rejected(self):
         curve = acceptance([row(0, 7, 1), row(1, 7, 1), row(2, 7, 1)], 3)
@@ -76,7 +87,7 @@ class Offline(unittest.TestCase):
 
 
 def host(lib_path, ckpt):
-    from draft_experiment import capture, library
+    from draft_experiment import VerifyCost, capture, library
 
     here = Path(__file__).parent
     with tempfile.TemporaryDirectory() as tmp:
@@ -94,9 +105,15 @@ def host(lib_path, ckpt):
         data = json.loads(raw.read_text())
         summary = json.loads(output.read_text())
         assert summary["first_selection_rows"] == 12 and len(summary["cases"]) == 2
-        for case in summary["cases"]:
+        # Prefill reads must not enter the counters, whatever the prompt length.
+        reads = [sum(case["runs"][0]["counters"][k] for k in ("main_hits", "main_misses")) for case in summary["cases"]]
+        assert reads[0] == reads[1] > 0
+        assert [case["runs"][0]["anchors_at_or_past_selection"] for case in summary["cases"]] == [1, 9]
+        for raw_case, case in zip(data["cases"], summary["cases"]):
             assert len(case["runs"]) == 9
-            for run in case["runs"]:
+            for captured, run in zip(raw_case["runs"], case["runs"]):
+                # Every comparison, serial MTP runs included, uses the MTP-disabled baseline.
+                assert run["break_even_round_ms"] == run["tokens_per_round"] * case["runs"][0]["ms_per_token"]
                 assert run["counters"]["compute_ms"] is None and run["flush_ms"] is None
                 if run["mode"] == "fixed":
                     assert run["counters"]["draft_misses"] > 0 and run["scenarios"][0]["full_rounds"]
@@ -104,12 +121,22 @@ def host(lib_path, ckpt):
                 elif run["mode"] == "zero":
                     assert run["zero_proposal_rounds"] == 10 and run["tokens_per_round"] == 1
                     assert run["counters"]["draft_misses"] == 0
+                    # These draft calls do nothing but flush. The saved price
+                    # must be close to the same average of their wall times.
+                    ema = 0.0
+                    for r in captured["rounds"]:
+                        ema = 0.9 * ema + 0.1 * r["draft_ms"]
+                    assert 0.5 * ema < run["flush_ema_ms"] <= ema
         for index, path, value in [
             (1, ("token_sha256",), "0" * 64), (2, ("logit_sha256",), "1" * 64),
             (3, ("state", "main"), "2" * 64), (7, ("state", "mtp"), "3" * 64),
             (4, ("rounds", 0, "proposed"), 1), (2, ("rounds", 0, "kept"), 0),
             (3, ("rounds", 1, "position"), 100), (8, ("state", "layout"), 3),
             (2, ("counters", "main_misses"), -1), (3, ("rounds", 0, "verify_ms"), math.inf),
+            (4, ("counters", "draft_misses"), 1), (1, ("counters", "draft_hits"), 1),
+            (0, ("counters", "compute_ms"), 1), (1, ("rounds", 0, "draft_ms"), 0),
+            (0, ("state", "mtp"), "4" * 64), (2, ("flush_ema_ms",), 0), (7, ("flush_ema_ms",), 1e9),
+            (2, ("calibration_labels",), 1), (0, ("calibration_labels",), 0), (4, ("verify_prior_s",), [1, 1]),
         ]:
             broken = deepcopy(data)
             target = broken["cases"][0]["runs"][index]
@@ -118,11 +145,59 @@ def host(lib_path, ckpt):
             target[path[-1]] = value
             with unittest.TestCase().assertRaises(ValueError):
                 report(broken)
-        for flags in ([], ["--steps", "0"], ["--capacity", "-1"]):
-            assert subprocess.run(cmd + flags, capture_output=True).returncode != 0
+        for change in (dict(cases=[]), dict(cases=[dict(data["cases"][0], runs=data["cases"][0]["runs"][::-1])])):
+            with unittest.TestCase().assertRaises(ValueError):
+                report(dict(data, **change))
+        # Metal numbers its layouts one lower and always returns the five
+        # timings. A lost measurement must not pass as an unavailable one.
+        device = dict(deepcopy(data), backend="mock")
+        for case in device["cases"]:
+            for run in case["runs"]:
+                run["state"]["layout"] -= 1
+                run["counters"].update(dict.fromkeys(TIMINGS, 1.0))
+        report(device)
+        for lost in (None, -1, math.nan):
+            device["cases"][1]["runs"][6]["counters"]["head_ms"] = lost
+            with unittest.TestCase().assertRaises(ValueError):
+                report(device)
+        outside = root / "outside"
+        outside.write_text("10 96")
+        fresh = ["--out", root / "fresh.json"]
+        for flags, code in (([], 2), (["--steps", "0"], 2), (["--capacity", "-1"], 2),
+                            (["--out", root / "missing" / "capture.json"], 2), ([*fresh, "--ids", outside], 1)):
+            assert subprocess.run(cmd + flags, capture_output=True).returncode == code
         assert json.loads(raw.read_text()) == data
 
     lib = library(lib_path)
+    # A cheap verifier and a confident prior force nonempty automatic blocks.
+    # One step clips the block, so only the longer run may train the fit.
+    given, draft_auto = [], lib.stbl_draft_auto
+
+    def priced(model, token, drafts, conf, a, slope, draft):
+        given.append((a, slope))
+        return draft_auto(model, token, drafts, conf, a, slope, draft)
+
+    with patch.dict(os.environ, STBL_QW_CAL_PRIOR="9,0", STBL_VPRIOR_AS="0.1,0.00001", STBL_VPRIOR_SCALE="1",
+                    STBL_VPRIOR_HOLD="0"), patch.object(lib, "stbl_draft_auto", priced):
+        for steps in (8, 1):
+            given.clear()
+            args = argparse.Namespace(backend="host", ckpt=ckpt, capacity=32, steps=steps)
+            case = capture(lib, args, [10, 11, 12])
+            autos = [run for run in case["runs"] if run["mode"] == "auto"]
+            assert all(run["rounds"][0]["proposed"] for run in autos)
+            assert all(bool(run["calibration_labels"]) == (steps == 8) for run in autos)
+            # Replay the captured rounds. The library must have received
+            # exactly the fit they produce, in seconds.
+            actual = [p for p in given if p != (0.0, 1.0)]  # without the zero control
+            for run in autos:
+                cost, pos = VerifyCost(*run["verify_prior_s"], shape=True, carry=False, scale=True, hold=False), 3
+                for r in run["rounds"]:
+                    assert actual.pop(0) == cost.fit()
+                    cost.add(min(1 + r["proposed"], 3 + steps - pos), r["verify_ms"] / 1000)
+                    pos += r["kept"]
+                measured(run, 3, steps, 12, 1)
+            assert not actual
+
     # Force both a complete success and a clipped success through the real
     # verifier. Untuned synthetic weights tend to reject the first proposal.
     step, draft = lib.stbl_step, lib.stbl_draft
@@ -160,6 +235,20 @@ def host(lib_path, ckpt):
 
     args.steps = 2
     with patch.object(lib, "stbl_step_n", flip), unittest.TestCase().assertRaisesRegex(ValueError, "logit_sha256"):
+        capture(lib, args, prompt)
+
+    # The second save of a session follows its reload.
+    saves, save = [], lib.stbl_state_save
+
+    def drift(model, data, size):
+        result = save(model, data, size)
+        saves.append(size)
+        if len(saves) == 2:
+            ct.c_uint8.from_address(ct.addressof(data) + size - 1).value ^= 1
+        return result
+
+    with patch.object(lib, "stbl_state_save", drift), \
+            unittest.TestCase().assertRaisesRegex(ValueError, "changed on reload"):
         capture(lib, args, prompt)
     print("PASS paired host capture, offline scenarios, bit changes and invalid inputs")
 

@@ -39,15 +39,16 @@ Every run must match the baseline hashes of greedy token IDs, full FP32 logit bi
 
 ## Read the measurements
 
-The capture keeps the proposed count before clipping. Verification takes at most the remaining budget including the anchor. Clipping avoids a false rejection at the end. When clipping changes an auto block, the ABI skips its calibration verdict because the block differs from the proposal. The analysis still scores the observable prefix.
+The capture keeps the proposed count before clipping. Verification takes at most the remaining budget including the anchor. Clipping avoids a false rejection at the end. When clipping changes an auto block, the ABI skips its calibration verdict because the block differs from the proposal. The analysis still scores the observable prefix. `calibration_labels` is the number of verdicts in the saved fit. The analysis requires it to equal the number implied by the unclipped auto rounds, and zero for the other MTP runs.
 
 At depth `d` from 1 through 7, `eligible` counts rounds with room for the anchor and `d` proposals. Of these, `offered` counts rounds proposing at least `d`, `reached` counts those matching the first `d - 1`, and `accepted` counts those matching all `d`. The report divides `accepted` by `reached` for conditional acceptance, by `offered` for cumulative acceptance and by `eligible` for yield including policy stops. A zero denominator gives `null`. Earlier rejections leave later conditional outcomes unknown.
 
 `verified_positions` counts all main rows evaluated, including discarded rows. `verified_tokens` counts retained anchors and accepted drafts. Dividing that count by rounds gives `tokens_per_round`. Measured round time sums the wall times of the draft, verification and rollback calls. Serial time uses the single-step call. Both include returning logits. They exclude loading, prefill, Python checks and the final save, which folds any last pending rows. These fixed-order diagnostics do not measure end-to-end throughput or control for OS file caching.
 
-- Draft call time includes any pending fold and flush. The ABI exposes no separate per-round flush timer, so `flush_ms` is `null`. Auto and zero snapshots supply `flush_ema_ms`, the rule's final moving average, initialized at zero and updated with 10% of the latest observation. The device observes [MTP flush](../../stbl/models/qwen4_moe/metal/mtp_decoder.cpp) and the CPU adapter observes the host fold. The first observation can include work for the prompt. Never add this average to the measured total.
-- `counters` subtracts the post-prefill values from the pre-save values of `stbl_stats`, `stbl_draft_stats` and the populated main-model slots of `stbl_timing`. The CPU adapter replays routes through an LRU and has no component timings. Missing timings are `null`. Component times can overlap. The API exposes neither per-draft margins nor separate GPU times for each sublayer.
+- Draft call time includes any pending fold and flush. The ABI exposes no separate per-round flush timer, so `flush_ms` is `null`. Auto and zero snapshots supply `flush_ema_ms`, the rule's final moving average, initialized at zero and updated with 10% of the latest observation. The device observes [MTP flush](../../stbl/models/qwen4_moe/metal/mtp_decoder.cpp) and the CPU adapter observes the host fold. The first observation can include work for the prompt. The analysis rejects an average above the same average of the draft calls, which contain every flush. Never add this average to the measured total.
+- `counters` subtracts the post-prefill values from the pre-save values of `stbl_stats`, `stbl_draft_stats` and the populated main-model slots of `stbl_timing`. The CPU adapter replays routes through an LRU and has no component timings, so they are `null`. The analysis refuses a `mock` or `metal` capture without them. With `STBL_METAL_PREFETCH_FILL=1`, experts read ahead of their use count as hits, so misses no longer cover every read. Component times can overlap. The API exposes neither per-draft margins nor separate GPU times for each sublayer.
 - For a serial cost of `S` ms per token, a round taking `T` ms needs more than `T / S` tokens to win. With `K` retained tokens per round, the time budget is `K * S` and the speed ratio is `K * S / T`. Comparisons use the same prompt's MTP-disabled baseline.
+- `verify_prior_s` holds the auto run's opening intercept and slope in seconds, and `options` the overrides set by the caller (`null` for the library's default).
 
 ## Try different costs offline
 
@@ -72,7 +73,7 @@ Without `acceptance`, the tool caps the observed retained lengths at each propos
 
 ## Reproduce the host checks
 
-The five-layer synthetic checkpoint has an index budget of eight and a group size of four. The host test exercises both layouts, two prompts, clipped tails, invalid captures and a logit change that preserves the token. It ran under WSL with g++ and Python 3.12.
+The five-layer synthetic checkpoint has an index budget of eight and a group size of four. The host test exercises both layouts, two prompts, clipped tails, calibration verdicts, the verification prices passed to the library, invalid captures and a logit change that preserves the token. It ran under WSL with g++ and Python 3.12. `make test-host` runs only its offline part, without NumPy or a checkpoint.
 
 ```sh
 D=tests/metal/decode
