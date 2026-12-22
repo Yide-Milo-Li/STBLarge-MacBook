@@ -2,6 +2,9 @@
 // A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
 #include "ops/common.cuh"
 #include "ops/topk.cuh"
+#include "models/deepseek_v41/pf_raster.h"
+
+#include <stdio.h>
 
 namespace {
 
@@ -514,6 +517,23 @@ void stbl_pf_index_score_q(float *score, size_t lds, const float *q, const float
                            int heads, int nq, cudaStream_t st) {
     if (max_n <= 0) return;
     k_pf_index_score_q<<<GRID(max_n, 128), 128, (size_t)heads * 128 * sizeof(float), st>>>(score, lds, q, k, w, n, heads, nq);
+}
+// Whether max_n keys fill the SMs with k_pf_index_score_q's blocks (one per 128 keys, for all queries; k_pf_index_score has one per 256 keys and
+// query): then a key read once is the faster, whether or not the keys stay in L2; with fewer blocks SMs stand idle. sms: the device's, 1 or less
+// when it does not say. 8 blocks for 3 SMs is the fewest measured faster: on a DGX Spark (48 SMs, 64 queries of 32 heads) k_pf_index_score_q took
+// 3.44, 1.79 and 1.11 of k_pf_index_score's time at 2048, 4096 and 8192 keys (1/3, 2/3 and 4/3 blocks an SM), 0.72, 0.62 and 0.38 at 16384,
+// 36864 and 61172.
+static bool pf_index_keys_once(int sms, int max_n) {
+    constexpr int kBlocks = 8, kSms = 3;
+    return sms > 1 && (int64_t)GRID(max_n, 128) * kSms >= (int64_t)sms * kBlocks;
+}
+void stbl_pf_index_score_pass(float *score, size_t lds, const float *q, const float *k, const float *w, const int *n, int max_n,
+                              int heads, int nq, cudaStream_t st) {
+    if (!pf_index_keys_once(pf_raster_sms(), max_n)) return stbl_pf_index_score(score, lds, q, k, w, n, max_n, heads, nq, st);
+    static bool said = false;
+    if (!said) fprintf(stderr, "stbl: prefill: the indexer reads each key once for all queries of a launch (%d keys; the same scores; said once)\n", max_n);
+    said = true;
+    stbl_pf_index_score_q(score, lds, q, k, w, n, max_n, heads, nq, st);
 }
 // STBL_IDX_TOPK_MB (default 1; 0: off): with rows of more than kTopkMbMin scores possible (lds), the top-k of k_pf_index_topk
 // (and of stbl_pf_cand's blocks) runs as k_pf_topk_seg (each kTopkSeg-score segment's top k in its own block) and

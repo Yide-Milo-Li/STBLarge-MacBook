@@ -226,6 +226,9 @@ void stbl_pf_index_score(float *score, size_t lds, const float *q, const float *
 // The same scores, each key read once for all nq queries (decode forwards; STBL_IDX_SHARE).
 void stbl_pf_index_score_q(float *score, size_t lds, const float *q, const float *k, const float *w, const int *n, int max_n,
                            int heads, int nq, cudaStream_t st);
+// The layer-wise prefill's: stbl_pf_index_score_q when max_n keys make blocks enough for the device's SMs, else stbl_pf_index_score.
+void stbl_pf_index_score_pass(float *score, size_t lds, const float *q, const float *k, const float *w, const int *n, int max_n,
+                              int heads, int nq, cudaStream_t st);
 // stbl_index_topk for nq queries.
 void stbl_pf_index_topk(int *picks, int pstride, const float *s, size_t lds, const int *n, int nq, int k, int offset,
                         cudaStream_t st);
