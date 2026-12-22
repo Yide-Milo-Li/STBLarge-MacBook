@@ -72,9 +72,9 @@ clock = itertools.count()
 '''
 
 
-def run(tmp):
-    root, bench, model = tmp / "checkout", tmp / "bench", tmp / "model"
-    out, calls = tmp / "full", tmp / "calls"
+def fixture(tmp):
+    """A git checkout with the real suite over the stand-in, and the options that select it."""
+    root, bench, model, calls = tmp / "checkout", tmp / "bench", tmp / "model", tmp / "calls"
     for folder in (root / "scripts", root / "stbl", bench / "inputs", model):
         folder.mkdir(parents=True)
     (model / "config.json").write_text('{"model_type":"qwen4_moe"}')
@@ -85,7 +85,6 @@ def run(tmp):
     git(root, "init", "-q")
     git(root, "add", "scripts", "stbl/run.py")
     git(root, "commit", "-qm", "test: fixture")
-    assert list(session.SUITE.items()) == [(s["name"], (s["cat"], s["tokens"])) for s in bench_suite.SUITE]
     for s in bench_suite.SUITE:
         turns = [{"ids": [10, 11, 12], "text": ""}]
         if s["cat"] == "agent":
@@ -97,7 +96,11 @@ def run(tmp):
                SUITE_NOSPEC="1", STBL_DSPARK="0", OPENBLAS_NUM_THREADS="1")
     options = ["--root", root, "--bench", bench, "--model", model, "--lib", session.METAL,
                "--pause", "0", "--busy", "(?!)", "--quiet-seconds", "0"]
+    return root, bench, model, lib, calls, env, options
 
+
+def invoker(env):
+    """A call of the runner in its own process that must succeed, or fail with the given message."""
     def invoke(*args, error=None, **extra):
         result = subprocess.run([sys.executable, "-B", HERE / "run_suite_session.py", *args],
                                 env={**env, **extra}, text=True, capture_output=True)
@@ -106,6 +109,13 @@ def run(tmp):
         else:
             assert result.returncode == 0, result
         return result.stdout
+    return invoke
+
+
+def run(tmp):
+    root, bench, model, lib, calls, env, options = fixture(tmp)
+    invoke, out = invoker(env), tmp / "full"
+    assert list(session.SUITE.items()) == [(s["name"], (s["cat"], s["tokens"])) for s in bench_suite.SUITE]
 
     def full(*args, **kwargs):
         return invoke("check3", "--out", out, *options, *args, **kwargs)

@@ -34,7 +34,7 @@ DECODER := $(DECODE) $(addprefix $(MODEL)/,decoder.cpp forward.cpp gated_residua
 .PHONY: test-host test-metal test-guards test-sanitize test-stage test-stage-sanitize converters test-reference \
     test-reference-sanitize test-reference-compare test-dense test-rows test-rows-sanitize decode test-faults faults-run \
     test-api install test-session resident-session test-capacity-script test-resident \
-    test-suite-entry test-suite-session check1 check2
+    test-suite-entry test-suite-session test-suite-check3 check1 check2
 $(BUILD):
 	mkdir -p "$@"
 
@@ -310,6 +310,12 @@ test-suite-entry: | $(BUILD)
 # stand-ins for the suite, run.py and compare.py. NumPy enables the logit checks.
 test-suite-session: | $(BUILD)
 	python3 -B $(TEST)/test_suite_session.py --tmp $(BUILD)/suite-session-test
+
+# The same script over the real bench_suite.py and a stand-in engine: Check 3, its recovery, and
+# what must not pass as a clean session. Python, NumPy and git.
+test-suite-check3:
+	python3 -B $(TEST)/test_suite_check3.py
+	python3 -B $(TEST)/test_suite_guards.py
 
 # Checks 1 and 2 of CONTRIBUTING.md on the installed library (make install), recorded in SESSION:
 # the revision, the machine, the settings, and for check 2 two rounds of both samples in

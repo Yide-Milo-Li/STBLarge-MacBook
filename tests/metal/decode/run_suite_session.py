@@ -116,6 +116,9 @@ def load(path):
 def atomic_text(path, text):
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="\n", dir=os.path.dirname(path), delete=False) as f:
         f.write(text)
+        # Without this a crash of the machine can leave the new name on an empty file.
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(f.name, path)
 
 
@@ -138,13 +141,21 @@ def revision(root):
     return output(["git", "-C", root, "rev-parse", "--verify", "HEAD"]).strip() or None
 
 
+def local_changes(root):
+    """Whether a tracked file differs from the revision, or None when git cannot tell."""
+    try:
+        done = subprocess.run(["git", "-C", root, "--no-optional-locks", "status", "--porcelain", "--untracked-files=no"],
+                              capture_output=True, text=True)
+    except OSError:
+        return None
+    return bool(done.stdout.strip()) if done.returncode == 0 else None
+
+
 def host(a):
     """The revision, the machine and its state. Refuses what makes a session worthless."""
-    def git(*args):
-        return output(["git", "-C", a.root, *args]).strip()
     env = environment()
     env["revision"] = revision(a.root)
-    env["local_changes"] = bool(git("--no-optional-locks", "status", "--porcelain", "--untracked-files=no")) if env["revision"] else None
+    env["local_changes"] = local_changes(a.root) if env["revision"] else None
     env["chip"] = output(["sysctl", "-n", "machdep.cpu.brand_string"]).strip() or None
     memory = output(["sysctl", "-n", "hw.memsize"]).strip()
     env["memory_bytes"] = int(memory) if memory.isdigit() else None
@@ -376,7 +387,8 @@ def mode_settings(draft):
 
 
 def checked_settings(a):
-    settings = {k: v for k, v in os.environ.items() if k.startswith(("STBL_", "SUITE_"))}
+    # Metal's own variables turn on validation, capture and the HUD, which change the timing.
+    settings = {k: v for k, v in os.environ.items() if k.startswith(("STBL_", "SUITE_", "MTL_", "METAL_"))}
     for option in a.set:
         key, eq, value = option.partition("=")
         if not eq or not re.fullmatch(r"(STBL|SUITE)_[A-Z0-9_]+", key):
@@ -396,8 +408,9 @@ def checked_settings(a):
             raise Refused("Metal sessions need STBL_BACKEND=metal")
         settings["STBL_BACKEND"] = "metal"
     if a.action == "check3":
-        for key, value in settings.items():
-            if value and key not in ("STBL_BACKEND", "STBL_BENCH", "STBL_OFFICIAL"):
+        # An empty value still overrides: the suite reads STBL_PREFILL_LAYERWISE= as off.
+        for key in settings:
+            if key not in ("STBL_BACKEND", "STBL_BENCH", "STBL_OFFICIAL"):
                 raise Refused(f"unset {key} for the default Check 3 protocol")
     return settings
 
@@ -410,7 +423,8 @@ def model_identity(model):
     for directory in (root, root / "tokenizer-compat", Path(model + ".f11"), Path(model + ".f11res")):
         paths = directory.iterdir() if directory.is_dir() else [directory]
         for path in paths:
-            if path.is_file():
+            # Finder writes .DS_Store into a directory it shows. The engine reads no hidden file.
+            if path.is_file() and not path.name.startswith("."):
                 info = path.stat()
                 files.append((str(path.resolve()), info.st_size, info.st_mtime_ns))
     return digest([str(root.resolve()), sorted(files)])
@@ -439,7 +453,8 @@ def configuration(a, settings):
     env = host(a)
     inputs, specs = {}, {}
     upstream = Path(a.root, a.suite).resolve() == Path(a.root, BENCH_SUITE).resolve()
-    short = upstream and samples == list(SAMPLES) and a.tokens == 512 and a.rounds == 2
+    # Only the committed suite and engine sources make an official check.
+    short = upstream and samples == list(SAMPLES) and a.tokens == 512 and a.rounds == 2 and env["local_changes"] is False
     check = 3 if full else 2 if short else None
     sources = suite_inputs(a.root) if check else {}
     for name in samples:
@@ -487,8 +502,12 @@ def timing_flags(record):
         flags.append("busy")
     if "battery" in (record["power"], record["power_at_end"]):
         flags.append("battery")
+    if {record["power"], record["power_at_end"]} - {"AC", "battery"}:
+        flags.append("power source unavailable")
     if record["thermal_warning"] or record["thermal_warning_at_end"]:
         flags.append("thermal warning")
+    if None in (record["thermal_warning"], record["thermal_warning_at_end"]):
+        flags.append("thermal state unavailable")
     if record.get("decode_tok_s") is None:
         flags.append("no decode rate")
     if not record.get("prefill_tok_s"):
@@ -580,9 +599,13 @@ def verify_tables(report):
 def markdown(report):
     title = f"Check {report['check']}" if report["check"] else "Custom short run"
     env = report["environment"]
-    lines = [f"# Metal suite · {title}", "", f"Revision `{env['revision']}` · {report['model']} · `{report['library']}`",
+    changed = "" if env["local_changes"] is False else " with local changes"
+    lines = [f"# Metal suite · {title}", "", f"Revision `{env['revision']}`{changed} · {report['model']} · `{report['library']}`",
              f"Host {env['machine']} · {env['chip']} · OS {env['os']} · kernel {env['kernel']} · page size {env['page_size']} bytes",
+             "", "Settings " + (", ".join(f"`{k}={v}`" for k, v in report["settings"].items()) or "none") + ".",
              "", "Each row starts a new process. The suite times decode after the first token of each turn.", ""]
+    if report["failures"]:
+        lines += [f"Failed or interrupted attempts run again: {len(report['failures'])}. `session.json` lists them.", ""]
     summary = report.get("summary")
     if summary:
         lines.append("All token ID files match byte for byte." if summary["same_tokens"] else
@@ -689,12 +712,15 @@ def run_sample(a, out, report, settings, lock, at, r, name, draft):
         record.update(drafts=draft, mode=mode)
 
     def verify_inputs():
+        # The engine compiles its kernels from the checkout at every start, so an edit there
+        # changes a run without changing the library or the revision.
         if (revision(a.root) != report["environment"]["revision"]
+                or local_changes(a.root) != report["environment"]["local_changes"]
                 or sha256_file(Path(a.bench) / "inputs" / (name + ".json")) != report["inputs_sha256"][name]
                 or sha256_file(Path(a.root) / a.suite) != report["suite_sha256"]
                 or library(a) != (report["library"], report["library_sha256"])
                 or model_identity(a.model) != report["model_metadata_sha256"]):
-            raise Refused("the revision, inputs, benchmark, model or library changed during the session")
+            raise Refused("the revision, tracked files, inputs, benchmark, model or library changed during the session")
 
     def ready():
         verify_inputs()
@@ -903,7 +929,7 @@ def verify_check1(directory):
     path = os.path.join(directory, "check1.json")
     if not os.path.isfile(path):
         print("check 1: not in this session")
-        return
+        return None
     report = load(path)
     runs = report.get("runs", [])
     if (report.get("schema") != "stbl-check1" or report.get("schema_version") not in (1, 2)
@@ -926,6 +952,7 @@ def verify_check1(directory):
         if paired and os.path.isfile(npz) and check_arrays(npz, report["tokens"]) != r["arrays"]:
             raise Refused("check 1 array hashes disagree with the saved output")
     print(f"check 1: {report['compare'][-1]}")
+    return report
 
 
 # ---- check and archive ----
@@ -959,6 +986,8 @@ def verify_session(directory):
         if report["check"] == 2 and (names != list(SAMPLES) or report["tokens"] != 512 or report["rounds"] != 2):
             raise Refused("Check 2 requires two rounds at 512 tokens")
         if report["check"] in (2, 3):
+            if report["environment"]["local_changes"] is not False:
+                raise Refused(f"Check {report['check']} requires a clean checkout")
             for name in names:
                 spec = report["specs"][name]
                 if spec["cap"] != (SUITE[name][1] if report["check"] == 3 else 512) or spec["cat"] != SUITE[name][0]:
@@ -981,8 +1010,13 @@ def verify_session(directory):
 
 def check(a):
     directory = os.path.abspath(a.session)
-    verify_check1(directory)
+    check1_report = verify_check1(directory)
     report = verify_session(directory)
+    if check1_report and report["schema_version"] == 3:
+        # The checks share a directory, which may still hold check 1 of an earlier build.
+        build = [(r["environment"]["revision"], r["environment"]["local_changes"], r["library_sha256"]) for r in (check1_report, report)]
+        if build[0] != build[1]:
+            raise Refused("check 1 ran another revision or library than this session")
     show(report)
     parity_path = os.path.join(directory, "cuda-parity.json")
     derived = parity_of(directory, report)
@@ -1019,7 +1053,7 @@ def main():
     sub = p.add_subparsers(dest="action", required=True)
     r = sub.add_parser("run")
     full = sub.add_parser("check3", help="suite1 at official lengths, paired drafts off and on")
-    full.set_defaults(samples=list(SUITE), rounds=1, tokens=None, set=[], suite=BENCH_SUITE, compare_drafts=True)
+    full.set_defaults(samples=list(SUITE), rounds=1, tokens=None, set=[], suite=BENCH_SUITE, compare_drafts=True, allow_changes=False)
     for s in (r, full):
         s.add_argument("--bench", required=True)
         s.add_argument("--resume", action="store_true", help="revalidate and continue an incomplete session")
@@ -1045,6 +1079,7 @@ def main():
         s.add_argument("--busy", default=BUSY)
         s.add_argument("--allow-busy", action="store_true")
         s.add_argument("--allow-battery", action="store_true")
+    for s in (r, c1):
         s.add_argument("--allow-changes", action="store_true")
     q = sub.add_parser("parity")
     q.add_argument("session")

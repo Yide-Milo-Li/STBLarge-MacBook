@@ -17,33 +17,34 @@ python3 -B "$runner" check3 --out "$FULL" --bench "$BENCH" --model "$CKPT"
 python3 -B "$runner" check "$FULL" --require-valid-timing
 ```
 
-Check 1 compares prompt IDs, generated IDs and logit bits. Check 2 runs `c-hashtable` and `en-story` twice with `--tokens 512`. The second round reverses the sample and mode order. Omit `--compare-drafts` from both commands to repeat the no-draft checks. Custom short runs still accept `--samples`, `--tokens` and `--rounds`.
+Check 1 compares prompt IDs, generated IDs and logit bits. Check 2 runs `c-hashtable` and `en-story` twice with `--tokens 512`. The second round reverses the sample and mode order. Omit `--compare-drafts` from both commands to repeat the no-draft checks. Custom short runs still accept `--samples`, `--tokens` and `--rounds`. A run from a changed checkout (`--allow-changes`) is reported as a custom short run with local changes. `check` rejects a `check1.json` from another revision or library than the session beside it.
 
-Check 3 runs the [upstream suite](../../scripts/bench_suite.py) once per mode in suite1 order, alternating off then on for each sample. Each of the 26 invocations starts a fresh process with an empty expert cache. The runner sets `SUITE_NOSPEC=1 STBL_DSPARK=0` for off and `SUITE_NOSPEC=0 STBL_DSPARK=1` for on. Clear other engine and suite overrides before Check 3. Both speed checks refuse warm starts and replay.
+Check 3 runs the [upstream suite](../../scripts/bench_suite.py) once per mode in suite1 order, alternating off then on for each sample. Each of the 26 invocations starts a fresh process with an empty expert cache. The runner sets `SUITE_NOSPEC=1 STBL_DSPARK=0` for off and `SUITE_NOSPEC=0 STBL_DSPARK=1` for on. Clear other engine and suite overrides before Check 3, including empty ones and Metal's `MTL_*` and `METAL_*` variables. The suite reads an empty `STBL_PREFILL_LAYERWISE` as off. Check 3 has no `--allow-changes`. Both speed checks refuse warm starts and replay.
 
 The full command omits `--tokens`. The runner checks the prepared inputs against suite1 before starting. The five original prompts have a cap of 1,024 tokens per turn. The three BFCL tasks, the airline trajectory and both LongBench v2 inputs have a cap of 512. The two LongBench-Write outputs have a cap of 8,192. EOS can end a turn early.
 
 ## Read the results
 
-`session.md` includes the short check's original result lines or the two tables printed by `bench_suite.py summary`. The suite excludes the first token of each turn from decode time and gives each sample with a decode rate one vote in the mean. An immediate EOS on every turn leaves no decode rate. A zero verified-draft count means the policy verified no proposals.
+`session.md` lists the settings and the number of attempts that were run again. It includes the short check's original result lines or the two tables printed by `bench_suite.py summary`. The suite excludes the first token of each turn from decode time and gives each sample with a decode rate one vote in the mean. An immediate EOS on every turn leaves no decode rate. A zero verified-draft count means the policy verified no proposals.
 
 `session.json` records the order, revision, host, settings, input hashes, run measurements and timing flags. Each `run-N` directory holds the no-draft results and `run-N-draft` holds the paired results. Keep each sample's `.json`, `.ids.json`, `.top.npz` and `.log`. Any byte difference in a sample's `.ids.json` across rounds or modes fails the session, including differences in decoded text or line endings. The separate `parity` command still accepts CUDA files.
 
-The runner samples macOS VM counters and swap usage before launch, every five seconds and after exit. Swap activity, growing compression or pageout counters, missing counters, battery power, thermal warnings, a competing process observed at launch or a missing rate invalidate timing. The counters cover the whole machine. A flag alone cannot identify the process that caused it.
+The runner samples macOS VM counters and swap usage before launch, every five seconds and after exit. Swap activity, growing compression or pageout counters, missing counters, battery power, thermal warnings, an unreadable power source or thermal state, a competing process observed at launch or a missing rate invalidate timing. The counters cover the whole machine. A flag alone cannot identify the process that caused it.
 
 Plain `check` verifies the recorded files, order, counts, rates, summaries, flags and Markdown. It can succeed with flagged timings. Use `--require-valid-timing` to reject flagged sessions and older reports without this evidence. Use `archive DIR DEST` to copy and verify the successful runs and reports. Check 1 arrays, failed attempts and lock files stay local. Inspect logs for machine-specific paths before sharing.
 
 ## Resume an interruption
 
-Repeat the same `run` or `check3` command with `--resume`. A writer lock protects the output directory. The runner checkpoints before launch and after validation, checks the completed runs again, moves the interrupted attempt's files into a `failed-*` directory and starts that sample in a fresh process. A failure during summary collection needs no new decodes.
+Repeat the same `run` or `check3` command with `--resume`. A writer lock protects the output directory. The engine compiles its kernels from the checkout at every start, so the runner checks the tracked files before and after each sample and runs a sample again if they changed. The runner checkpoints before launch and after validation, checks the completed runs again, moves the interrupted attempt's files into a `failed-*` directory and starts that sample in a fresh process. A failure during summary collection needs no new decodes.
 
-Resume requires a clean checkout at the same revision, matching recorded host properties, settings, inputs, suite and library. The checkpoint identity covers the path, config hash and file metadata for the checkpoint and converted stores. It avoids reading all weight bytes into the file cache. Use a fresh directory after changing any of these, after a completed parity failure or to repeat a flagged measurement. Version 1 and 2 sessions remain readable.
+Resume requires a clean checkout at the same revision, matching recorded host properties, settings, inputs, suite and library. The checkpoint identity covers the path, config hash and file metadata for the checkpoint and converted stores. It avoids reading all weight bytes into the file cache and ignores hidden files such as `.DS_Store`. Use a fresh directory after changing any of these, after a completed parity failure or to repeat a flagged measurement. Version 1 and 2 sessions remain readable.
 
 ## Host coverage
 
-The [integration test](../../tests/metal/decode/test_suite_check3.py) ran on WSL with Python 3.12, NumPy, synthetic inputs, a stand-in engine and a synthetic clock. It exercises the unmodified upstream CLI, including both summaries, a capped multi-turn trajectory, first-token EOS, failure recovery and corrupt artifacts. It supplies no Metal performance data. Both host tests run from the repository root.
+The [integration test](../../tests/metal/decode/test_suite_check3.py) ran on WSL with Python 3.12, NumPy, synthetic inputs, a stand-in engine and a synthetic clock. It exercises the unmodified upstream CLI, including both summaries, a capped multi-turn trajectory, first-token EOS, failure recovery and corrupt artifacts. It supplies no Metal performance data. The [guard test](../../tests/metal/decode/test_suite_guards.py) covers sources edited between runs, hidden overrides, a stale Check 1, the default busy pattern and missing timing evidence. All three host tests run from the repository root.
 
 ```sh
 python3 -B tests/metal/decode/test_suite_session.py --tmp "$(mktemp -d)/suite"
 python3 -B tests/metal/decode/test_suite_check3.py
+python3 -B tests/metal/decode/test_suite_guards.py
 ```
