@@ -264,6 +264,7 @@ struct PfFast {
     const float *x16_keep = nullptr;  // J: the input whose BF16 copy in x16 the next pff_x16 calls may take (pff_x16_keep)
     const float *x16_x = nullptr;     // J: the input x16 holds since pff_x16_keep (n positions of k, rows x16_ldx apart)
     int x16_n = 0, x16_k = 0, x16_ldx = 0;
+    uint64_t start = 0;  // what MemAvailable fell by while pff_set started cuBLAS and allocated the arena; at least the arena
 };
 PfFast g_pff;
 const float *const kEncMark = reinterpret_cast<const float *>(&g_pff);  // (j: pff_enc_mark's, never an input)
@@ -323,6 +324,8 @@ __global__ void k_pff_x16(__nv_bfloat16 *d, const float *x, int ldx, int k, size
     }
 }
 
+uint64_t pfa_mem_available();  // core/pf_auto.cu
+
 // mode: 0 the exact kernels, 1 / 2 as above; sets up cuBLAS and the arena the first time a fast mode is asked for. A fast mode
 // that cannot start stops with the reason (the mode stays as it was): it does not fall back to the exact kernels.
 void pff_set(int mode) {
@@ -331,6 +334,7 @@ void pff_set(int mode) {
         const char *g = getenv("STBL_PF_FAST_GIB");
         const size_t cap = (size_t)((g && g[0] ? atof(g) : 2.0) * (1 << 30));
         cublasHandle_t h = g_pff.h;
+        const uint64_t before = pfa_mem_available();
         if (!h && cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("STBL_PF_FAST: cuBLAS did not start");
         if ((cudaMalloc)(&g_pff.arena, cap) != cudaSuccess) {  // (the process's, not a model's: not the ledger's; pff_idle frees it)
             cudaGetLastError();
@@ -338,10 +342,11 @@ void pff_set(int mode) {
             snprintf(why, sizeof why, "STBL_PF_FAST: no device memory for its %.1f GiB arena (STBL_PF_FAST_GIB)", cap / (double)(1 << 30));
             throw std::runtime_error(why);
         }
-        g_pff.h = h, g_pff.cap = cap;
+        const uint64_t after = pfa_mem_available();
+        g_pff.h = h, g_pff.cap = cap, g_pff.start = std::max<uint64_t>(cap, before > after ? before - after : 0);
         stbl_ledger_on_idle(pff_idle);
         fprintf(stderr, "stbl: STBL_PF_FAST=%d: the prefill's dense linears through tensor-core GEMMs (not bit for bit the decode "
-                "path; arena %.1f GiB)\n", mode, g_pff.cap / (double)(1 << 30));
+                "path; arena %.1f GiB, %.2f GiB with cuBLAS's own)\n", mode, g_pff.cap / (double)(1 << 30), g_pff.start / (double)(1 << 30));
         fprintf(stderr, "stbl: STBL_PF_FAST: prompts of fewer than STBL_PF_MIN positions and every decoded token run the decode path's exact "
                 "arithmetic in every mode\n");
     }
@@ -375,6 +380,16 @@ int pff_mode() {
 // cuBLAS and the arena, when the mode is a fast one and they are not there (the load, once the expert cache is allocated).
 void pff_start() {
     if (pff_mode() > 0 && !g_pff.h) pff_set(g_pff.mode);
+}
+
+// Of the kept_gib the load kept out of the expert cache for a fast mode, the bytes not taken yet: a pass allocates the converted input, the
+// scratch, pff_keep's buffers and cuBLAS's own as it runs. Mode 0: none.
+uint64_t pff_unspent(double kept_gib) {
+    if (g_pff.mode <= 0) return 0;
+    uint64_t held = g_pff.start + g_pff.x16_cap * 2 + g_pff.scr_cap;
+    for (const size_t b : g_pff.keep_cap) held += b;
+    const uint64_t kept = (uint64_t)(kept_gib * (1LL << 30));
+    return kept > held ? kept - held : 0;
 }
 
 // Whether a pass of n positions is too short for modes 1 .. 6's GEMMs: fewer than 32 positions (the last pass of a long prompt) take
@@ -1322,6 +1337,7 @@ int pff_mode() {
     return 0;
 }
 void pff_start() { pff_mode(); }
+uint64_t pff_unspent(double) { return 0; }
 uint64_t pff_parts() {  // (only the exact parts: pff_mode refuses a fast mode here, and STBL_PF_PARTS needs one)
     if (pff_parts_env() >= 0) throw std::runtime_error("STBL_PF_PARTS: " "this build has no fast prefill: cublas_v2.h was not found when it was compiled");
     pff_mode();
