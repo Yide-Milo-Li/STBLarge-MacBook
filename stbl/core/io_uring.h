@@ -22,14 +22,14 @@ struct Piece {
 struct PfJob {
     int layer, e;
     std::vector<Piece> ps;
-    std::atomic<int> state{0};  // 0 queued, 1 reading, 2 landed, 3 cancelled, 4 failed, 5 taken on demand, 6 abandoned
+    std::atomic<int> state{0};  // 0 queued, 1 reading, 2 landed, 3 cancelled, 4 failed (none of its pieces in flight), 5 taken on demand, 6 abandoned
     std::atomic<int> done{0};   // pieces landed
     bool bg = false;            // background class (STBL_DS_NOWAIT's draft experts)
     int inflight = 0, slot = -1;  // STBL_PF_ABANDON (under pf_mu): pieces being read or copied; the cache slot
     bool spec = false;          // STBL_SPEC_PF: issued from the stall-time guess
     std::atomic<bool> urgent{false};  // STBL_PF_DEFER: its layer routed it, so its pieces land at once
     bool nur = false;           // STBL_NURSERY: slot is a nursery slot
-    std::atomic<int> gu_done{0};  // STBL_EXPERT_EARLY: gate / up pieces landed
+    std::atomic<int> gu_done{0};  // STBL_EXPERT_EARLY: gate / up pieces landed; negative: a piece failed
     int8_t bk = -1;             // STBL_PF_ADAPT: bucket (source x rank band x positions)
     bool seen = false;          // STBL_PF_ADAPT: counted at its layer's routing
     std::atomic<uint64_t> rd{0};  // stbl_io_bytes: bytes read and not yet given to a fate (pf_piece_read / pf_fate)

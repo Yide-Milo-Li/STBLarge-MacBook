@@ -68,10 +68,7 @@ void pf_settle(stbl_model *m) {
                 m->ur->cv.notify_all();
             }
             while ((state = jb.state.load()) == 1) std::this_thread::yield();
-            if (state == 4) {  // a failed read: the expert leaves; its slot (pieces may still land) is free once no read is in flight
-                if (!jb.nur) m->late_slots.push_back(jb.slot);
-                job_unmap(m, it->first, jb, false);
-            }
+            if (state == 4) job_unmap(m, it->first, jb, true);  // a failed read (no piece of it in flight: core/io_uring.cu pf_idle)
         }
         it = m->pf_jobs.erase(it);
     }

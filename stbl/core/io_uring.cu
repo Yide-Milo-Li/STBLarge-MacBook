@@ -318,6 +318,17 @@ void read_pieces(stbl_model *m, const std::vector<Piece> &ps) {
     if (!ok) throw std::runtime_error("expert read failed");
 }
 
+// A failed piece of a prefetch: its gu_done from then on (below any count the pieces still landing can bring it to).
+constexpr int kPfBad = -(1 << 20);
+
+// A prefetch with no piece in flight any more (pf_mu held): one with a failed piece is failed only now, so that until then it counts as
+// being read and its slot is not given to another expert under a piece still to land; an abandoned one frees its slot.
+void pf_idle(stbl_model *m, PfJob &jb) {
+    int state = 1;
+    if (jb.gu_done.load() < 0 && jb.state.compare_exchange_strong(state, 4)) return;
+    if (jb.state.load() == 6) (jb.nur ? m->nur_freed : m->pf_free).push_back(jb.slot);
+}
+
 // Reads queued prefetch pieces with its own pinned stage and copy stream, waiting before each piece
 // while a demand read is in flight.
 void prefetch_worker(stbl_model *m) {
@@ -349,16 +360,13 @@ void prefetch_worker(stbl_model *m) {
             job->inflight++;
         }
         const bool ok = land_piece(m, stage, job->ps[piece], st) && cudaStreamSynchronize(st) == cudaSuccess;
-        {  // as uring_done: the last piece in flight of an abandoned job frees its slot
+        {  // as uring_done
             std::lock_guard<std::mutex> lk(m->pf_mu);
             m->pf_reading--;
-            if (--job->inflight == 0 && job->state.load() == 6) (job->nur ? m->nur_freed : m->pf_free).push_back(job->slot);
+            if (!ok) job->gu_done = kPfBad;
+            if (--job->inflight == 0) pf_idle(m, *job);
         }
-        if (!ok) {
-            int st4 = job->state.load();
-            while (st4 != 6 && !job->state.compare_exchange_weak(st4, 4)) {}
-            continue;
-        }
+        if (!ok) continue;
         if (++job->done == (int)job->ps.size()) {
             int state = 1;
             job->state.compare_exchange_strong(state, 2);
@@ -440,14 +448,12 @@ void uring_done(stbl_model *m, UrReq &rq, bool ok) {
             std::lock_guard<std::mutex> lk(m->ur->mu);
             m->ur->demand_busy--;
         } else if (rq.counted) (rq.bg ? m->ur->bg_busy : m->ur->pf_busy)--;
-        if (m->pf_abandon) {
+        {
             std::lock_guard<std::mutex> lk(m->pf_mu);
-            if (--rq.job->inflight == 0 && rq.job->state.load() == 6) (rq.job->nur ? m->nur_freed : m->pf_free).push_back(rq.job->slot);
+            if (!ok) rq.job->gu_done = kPfBad;
+            if (--rq.job->inflight == 0) pf_idle(m, *rq.job);
         }
-        if (!ok) {
-            int st = rq.job->state.load();
-            while (st != 6 && !rq.job->state.compare_exchange_weak(st, 4)) {}
-        } else {
+        if (ok) {
             int down = 0;  // the last matrix (down): the pieces before it are gate / up (2 or 3 matrices)
             for (const Piece &p : rq.job->ps) down = std::max(down, (int)p.mat);
             if (rq.pc.mat < down) rq.job->gu_done++;
@@ -748,6 +754,7 @@ void pf_demand(stbl_model *m, const std::shared_ptr<PfJob> &jb) {
     std::vector<UrReq> mv;
     {
         std::lock_guard<std::mutex> lk(m->pf_mu);
+        if (jb->state.load() != 1) return;  // failed since: its layer reads it whole
         for (auto *q : {&m->pf_queue, &m->pf_bg})
             for (auto it = q->begin(); it != q->end();) {
                 if (it->first == jb) {
