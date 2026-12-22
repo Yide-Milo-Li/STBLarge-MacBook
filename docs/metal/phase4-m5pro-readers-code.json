@@ -1,0 +1,881 @@
+{
+ "schema": "stbl-decode-session",
+ "schema_version": 1,
+ "environment": {
+  "power": "AC",
+  "thermal_warning": false,
+  "load_average": [
+   2.63,
+   2.16,
+   2.09
+  ],
+  "machine": "Mac17,13",
+  "os": "27.3",
+  "revision": "c25270220cd6d55c72094bb03ab5f84dfcadbeee",
+  "processes_listed": true,
+  "f11_columns_requested": false,
+  "local_changes": false
+ },
+ "command": [
+  "decode",
+  "kernels.metal",
+  "kernels_dense.metal",
+  "kernels_qwen4.metal",
+  "--ckpt",
+  "Qwen4-35B-A3B",
+  "--ids",
+  "code.txt",
+  "--forced",
+  "60",
+  "--context",
+  "8192",
+  "--slot-crc",
+  "parallel"
+ ],
+ "program_sha256": "76d4b62ea3f696d629a67d7235269f7c500589b06d25dc2207ed853383dc0f64",
+ "modes": [
+  {
+   "name": "r8",
+   "options": "--capacity 5120 --readers 8"
+  },
+  {
+   "name": "r4",
+   "options": "--capacity 5120 --readers 4"
+  },
+  {
+   "name": "r12",
+   "options": "--capacity 5120 --readers 12"
+  }
+ ],
+ "windows": [
+  "cold:60:572",
+  "steady:260:0"
+ ],
+ "rounds": 2,
+ "warm_seconds": 60.0,
+ "runs": [
+  {
+   "mode": "r8",
+   "round": 0,
+   "order": 0,
+   "exit": 0,
+   "seconds": 109.8,
+   "waited_for_quiet_seconds": 0.1,
+   "busy": [],
+   "load_average": [
+    2.63,
+    2.16,
+    2.09
+   ],
+   "thermal_warning": false,
+   "power": "AC",
+   "warm_reached": true,
+   "growth_whole_run": {
+    "pageouts": 0,
+    "swapouts": 0,
+    "compressions": 0,
+    "decompressions": 1754,
+    "swapins": 0
+   },
+   "growth_after_warm": {
+    "pageouts": 0,
+    "swapouts": 0,
+    "compressions": 0,
+    "decompressions": 643,
+    "swapins": 0
+   },
+   "least_free_pages": 115328,
+   "most_swap_used_mb": 868.81,
+   "fits": true,
+   "digest_sha256": "713ae20d5013045d3c42e71595832f695987ee5bac74893b9b471ba41d62cd71",
+   "open": {
+    "pair": "gd",
+    "capacity": 5120,
+    "readers": 8,
+    "slot_crc": "parallel"
+   },
+   "ids": {
+    "compared": 2048,
+    "agreed": 2048,
+    "first_difference": -1
+   },
+   "cache": {
+    "lookups": 674560,
+    "hits": 642326,
+    "prefetch_hits": 0,
+    "misses": 32234,
+    "stalled_layers": 23907,
+    "read_bytes": 141008535552,
+    "evictions": 27114,
+    "peak_pinned": 8,
+    "quarantined": 0,
+    "loads": 32234,
+    "load_read_us": 26092606,
+    "load_crc_us": 3178288
+   },
+   "windows": {
+    "cold": {
+     "from": 60,
+     "to": 572,
+     "wall_ms": {
+      "median": 43.942699999999995,
+      "mean": 45.659699999999994,
+      "p95": 58.2232,
+      "p99": 76.442
+     },
+     "gpu_ms": {
+      "median": 27.1935,
+      "mean": 27.702
+     },
+     "read_wait_ms": {
+      "median": 6.23458,
+      "mean": 7.46945,
+      "p95": 17.3535,
+      "p99": 28.388099999999998
+     },
+     "lookups": 163840,
+     "hits": 157600,
+     "prefetch_hits": 0,
+     "misses": 6240,
+     "late_hits": 0,
+     "stalled_layers": 4994,
+     "read_bytes": 27297054720,
+     "prefetch_reads": 0,
+     "wasted_prefetches": 0,
+     "cancelled_reads": 0
+    },
+    "steady": {
+     "from": 260,
+     "to": 2108,
+     "wall_ms": {
+      "median": 44.901300000000006,
+      "mean": 46.0285,
+      "p95": 55.8498,
+      "p99": 65.4952
+     },
+     "gpu_ms": {
+      "median": 27.5484,
+      "mean": 27.598200000000002
+     },
+     "read_wait_ms": {
+      "median": 6.98629,
+      "mean": 7.99245,
+      "p95": 17.3535,
+      "p99": 24.878400000000003
+     },
+     "lookups": 591360,
+     "hits": 566236,
+     "prefetch_hits": 0,
+     "misses": 25124,
+     "late_hits": 0,
+     "stalled_layers": 19842,
+     "read_bytes": 109905641472,
+     "prefetch_reads": 0,
+     "wasted_prefetches": 0,
+     "cancelled_reads": 0
+    }
+   }
+  },
+  {
+   "mode": "r4",
+   "round": 0,
+   "order": 1,
+   "exit": 0,
+   "seconds": 110.2,
+   "waited_for_quiet_seconds": 0.1,
+   "busy": [],
+   "load_average": [
+    1.58,
+    1.88,
+    1.98
+   ],
+   "thermal_warning": false,
+   "power": "AC",
+   "warm_reached": true,
+   "growth_whole_run": {
+    "pageouts": 0,
+    "swapouts": 0,
+    "compressions": 0,
+    "decompressions": 200,
+    "swapins": 0
+   },
+   "growth_after_warm": {
+    "pageouts": 0,
+    "swapouts": 0,
+    "compressions": 0,
+    "decompressions": 122,
+    "swapins": 0
+   },
+   "least_free_pages": 114372,
+   "most_swap_used_mb": 868.81,
+   "fits": true,
+   "digest_sha256": "713ae20d5013045d3c42e71595832f695987ee5bac74893b9b471ba41d62cd71",
+   "open": {
+    "pair": "gd",
+    "capacity": 5120,
+    "readers": 4,
+    "slot_crc": "parallel"
+   },
+   "ids": {
+    "compared": 2048,
+    "agreed": 2048,
+    "first_difference": -1
+   },
+   "cache": {
+    "lookups": 674560,
+    "hits": 642326,
+    "prefetch_hits": 0,
+    "misses": 32234,
+    "stalled_layers": 23907,
+    "read_bytes": 141008535552,
+    "evictions": 27114,
+    "peak_pinned": 8,
+    "quarantined": 0,
+    "loads": 32234,
+    "load_read_us": 25349943,
+    "load_crc_us": 3145619
+   },
+   "windows": {
+    "cold": {
+     "from": 60,
+     "to": 572,
+     "wall_ms": {
+      "median": 43.8754,
+      "mean": 45.2007,
+      "p95": 54.594,
+      "p99": 68.0292
+     },
+     "gpu_ms": {
+      "median": 27.2302,
+      "mean": 27.4042
+     },
+     "read_wait_ms": {
+      "median": 6.14896,
+      "mean": 7.38231,
+      "p95": 16.4396,
+      "p99": 27.48
+     },
+     "lookups": 163840,
+     "hits": 157600,
+     "prefetch_hits": 0,
+     "misses": 6240,
+     "late_hits": 0,
+     "stalled_layers": 4994,
+     "read_bytes": 27297054720,
+     "prefetch_reads": 0,
+     "wasted_prefetches": 0,
+     "cancelled_reads": 0
+    },
+    "steady": {
+     "from": 260,
+     "to": 2108,
+     "wall_ms": {
+      "median": 45.206900000000005,
+      "mean": 46.3771,
+      "p95": 56.015699999999995,
+      "p99": 65.0956
+     },
+     "gpu_ms": {
+      "median": 27.639200000000002,
+      "mean": 27.736099999999997
+     },
+     "read_wait_ms": {
+      "median": 7.1001199999999995,
+      "mean": 8.16799,
+      "p95": 17.4614,
+      "p99": 25.6373
+     },
+     "lookups": 591360,
+     "hits": 566236,
+     "prefetch_hits": 0,
+     "misses": 25124,
+     "late_hits": 0,
+     "stalled_layers": 19842,
+     "read_bytes": 109905641472,
+     "prefetch_reads": 0,
+     "wasted_prefetches": 0,
+     "cancelled_reads": 0
+    }
+   }
+  },
+  {
+   "mode": "r12",
+   "round": 0,
+   "order": 2,
+   "exit": 0,
+   "seconds": 109.7,
+   "waited_for_quiet_seconds": 0.1,
+   "busy": [],
+   "load_average": [
+    1.9,
+    2.0,
+    2.01
+   ],
+   "thermal_warning": false,
+   "power": "AC",
+   "warm_reached": true,
+   "growth_whole_run": {
+    "pageouts": 0,
+    "swapouts": 0,
+    "compressions": 0,
+    "decompressions": 2130,
+    "swapins": 0
+   },
+   "growth_after_warm": {
+    "pageouts": 0,
+    "swapouts": 0,
+    "compressions": 0,
+    "decompressions": 385,
+    "swapins": 0
+   },
+   "least_free_pages": 109173,
+   "most_swap_used_mb": 868.81,
+   "fits": true,
+   "digest_sha256": "713ae20d5013045d3c42e71595832f695987ee5bac74893b9b471ba41d62cd71",
+   "open": {
+    "pair": "gd",
+    "capacity": 5120,
+    "readers": 12,
+    "slot_crc": "parallel"
+   },
+   "ids": {
+    "compared": 2048,
+    "agreed": 2048,
+    "first_difference": -1
+   },
+   "cache": {
+    "lookups": 674560,
+    "hits": 642326,
+    "prefetch_hits": 0,
+    "misses": 32234,
+    "stalled_layers": 23907,
+    "read_bytes": 141008535552,
+    "evictions": 27114,
+    "peak_pinned": 8,
+    "quarantined": 0,
+    "loads": 32234,
+    "load_read_us": 25840462,
+    "load_crc_us": 3154027
+   },
+   "windows": {
+    "cold": {
+     "from": 60,
+     "to": 572,
+     "wall_ms": {
+      "median": 43.799699999999994,
+      "mean": 45.1134,
+      "p95": 55.3399,
+      "p99": 68.503
+     },
+     "gpu_ms": {
+      "median": 27.215400000000002,
+      "mean": 27.3948
+     },
+     "read_wait_ms": {
+      "median": 6.09475,
+      "mean": 7.25629,
+      "p95": 16.215,
+      "p99": 27.3558
+     },
+     "lookups": 163840,
+     "hits": 157600,
+     "prefetch_hits": 0,
+     "misses": 6240,
+     "late_hits": 0,
+     "stalled_layers": 4994,
+     "read_bytes": 27297054720,
+     "prefetch_reads": 0,
+     "wasted_prefetches": 0,
+     "cancelled_reads": 0
+    },
+    "steady": {
+     "from": 260,
+     "to": 2108,
+     "wall_ms": {
+      "median": 44.935,
+      "mean": 46.136900000000004,
+      "p95": 56.064,
+      "p99": 65.1394
+     },
+     "gpu_ms": {
+      "median": 27.5713,
+      "mean": 27.6738
+     },
+     "read_wait_ms": {
+      "median": 6.904,
+      "mean": 7.979,
+      "p95": 16.882099999999998,
+      "p99": 25.2438
+     },
+     "lookups": 591360,
+     "hits": 566236,
+     "prefetch_hits": 0,
+     "misses": 25124,
+     "late_hits": 0,
+     "stalled_layers": 19842,
+     "read_bytes": 109905641472,
+     "prefetch_reads": 0,
+     "wasted_prefetches": 0,
+     "cancelled_reads": 0
+    }
+   }
+  },
+  {
+   "mode": "r12",
+   "round": 1,
+   "order": 3,
+   "exit": 0,
+   "seconds": 109.4,
+   "waited_for_quiet_seconds": 0.1,
+   "busy": [],
+   "load_average": [
+    1.54,
+    1.76,
+    1.91
+   ],
+   "thermal_warning": false,
+   "power": "AC",
+   "warm_reached": true,
+   "growth_whole_run": {
+    "pageouts": 0,
+    "swapouts": 0,
+    "compressions": 0,
+    "decompressions": 541,
+    "swapins": 0
+   },
+   "growth_after_warm": {
+    "pageouts": 0,
+    "swapouts": 0,
+    "compressions": 0,
+    "decompressions": 358,
+    "swapins": 0
+   },
+   "least_free_pages": 108307,
+   "most_swap_used_mb": 868.81,
+   "fits": true,
+   "digest_sha256": "713ae20d5013045d3c42e71595832f695987ee5bac74893b9b471ba41d62cd71",
+   "open": {
+    "pair": "gd",
+    "capacity": 5120,
+    "readers": 12,
+    "slot_crc": "parallel"
+   },
+   "ids": {
+    "compared": 2048,
+    "agreed": 2048,
+    "first_difference": -1
+   },
+   "cache": {
+    "lookups": 674560,
+    "hits": 642326,
+    "prefetch_hits": 0,
+    "misses": 32234,
+    "stalled_layers": 23907,
+    "read_bytes": 141008535552,
+    "evictions": 27114,
+    "peak_pinned": 8,
+    "quarantined": 0,
+    "loads": 32234,
+    "load_read_us": 25742089,
+    "load_crc_us": 3148423
+   },
+   "windows": {
+    "cold": {
+     "from": 60,
+     "to": 572,
+     "wall_ms": {
+      "median": 43.7008,
+      "mean": 45.0733,
+      "p95": 54.71,
+      "p99": 68.59219999999999
+     },
+     "gpu_ms": {
+      "median": 27.1782,
+      "mean": 27.356
+     },
+     "read_wait_ms": {
+      "median": 6.0730900000000005,
+      "mean": 7.228890000000001,
+      "p95": 16.1847,
+      "p99": 27.302400000000002
+     },
+     "lookups": 163840,
+     "hits": 157600,
+     "prefetch_hits": 0,
+     "misses": 6240,
+     "late_hits": 0,
+     "stalled_layers": 4994,
+     "read_bytes": 27297054720,
+     "prefetch_reads": 0,
+     "wasted_prefetches": 0,
+     "cancelled_reads": 0
+    },
+    "steady": {
+     "from": 260,
+     "to": 2108,
+     "wall_ms": {
+      "median": 44.838800000000006,
+      "mean": 45.978,
+      "p95": 55.993900000000004,
+      "p99": 64.9151
+     },
+     "gpu_ms": {
+      "median": 27.5006,
+      "mean": 27.6023
+     },
+     "read_wait_ms": {
+      "median": 6.84321,
+      "mean": 7.93956,
+      "p95": 17.2937,
+      "p99": 24.826900000000002
+     },
+     "lookups": 591360,
+     "hits": 566236,
+     "prefetch_hits": 0,
+     "misses": 25124,
+     "late_hits": 0,
+     "stalled_layers": 19842,
+     "read_bytes": 109905641472,
+     "prefetch_reads": 0,
+     "wasted_prefetches": 0,
+     "cancelled_reads": 0
+    }
+   }
+  },
+  {
+   "mode": "r4",
+   "round": 1,
+   "order": 4,
+   "exit": 0,
+   "seconds": 109.2,
+   "waited_for_quiet_seconds": 0.1,
+   "busy": [],
+   "load_average": [
+    1.8,
+    1.82,
+    1.91
+   ],
+   "thermal_warning": false,
+   "power": "AC",
+   "warm_reached": true,
+   "growth_whole_run": {
+    "pageouts": 0,
+    "swapouts": 0,
+    "compressions": 0,
+    "decompressions": 2708,
+    "swapins": 0
+   },
+   "growth_after_warm": {
+    "pageouts": 0,
+    "swapouts": 0,
+    "compressions": 0,
+    "decompressions": 182,
+    "swapins": 0
+   },
+   "least_free_pages": 101615,
+   "most_swap_used_mb": 868.81,
+   "fits": true,
+   "digest_sha256": "713ae20d5013045d3c42e71595832f695987ee5bac74893b9b471ba41d62cd71",
+   "open": {
+    "pair": "gd",
+    "capacity": 5120,
+    "readers": 4,
+    "slot_crc": "parallel"
+   },
+   "ids": {
+    "compared": 2048,
+    "agreed": 2048,
+    "first_difference": -1
+   },
+   "cache": {
+    "lookups": 674560,
+    "hits": 642326,
+    "prefetch_hits": 0,
+    "misses": 32234,
+    "stalled_layers": 23907,
+    "read_bytes": 141008535552,
+    "evictions": 27114,
+    "peak_pinned": 8,
+    "quarantined": 0,
+    "loads": 32234,
+    "load_read_us": 24988364,
+    "load_crc_us": 3139994
+   },
+   "windows": {
+    "cold": {
+     "from": 60,
+     "to": 572,
+     "wall_ms": {
+      "median": 43.6289,
+      "mean": 45.0092,
+      "p95": 54.421800000000005,
+      "p99": 66.96430000000001
+     },
+     "gpu_ms": {
+      "median": 27.1844,
+      "mean": 27.3755
+     },
+     "read_wait_ms": {
+      "median": 6.16967,
+      "mean": 7.28917,
+      "p95": 16.3197,
+      "p99": 27.337400000000002
+     },
+     "lookups": 163840,
+     "hits": 157600,
+     "prefetch_hits": 0,
+     "misses": 6240,
+     "late_hits": 0,
+     "stalled_layers": 4994,
+     "read_bytes": 27297054720,
+     "prefetch_reads": 0,
+     "wasted_prefetches": 0,
+     "cancelled_reads": 0
+    },
+    "steady": {
+     "from": 260,
+     "to": 2108,
+     "wall_ms": {
+      "median": 44.752300000000005,
+      "mean": 45.883900000000004,
+      "p95": 55.8115,
+      "p99": 65.5585
+     },
+     "gpu_ms": {
+      "median": 27.5661,
+      "mean": 27.6445
+     },
+     "read_wait_ms": {
+      "median": 6.95363,
+      "mean": 8.01271,
+      "p95": 17.3496,
+      "p99": 25.302599999999998
+     },
+     "lookups": 591360,
+     "hits": 566236,
+     "prefetch_hits": 0,
+     "misses": 25124,
+     "late_hits": 0,
+     "stalled_layers": 19842,
+     "read_bytes": 109905641472,
+     "prefetch_reads": 0,
+     "wasted_prefetches": 0,
+     "cancelled_reads": 0
+    }
+   }
+  },
+  {
+   "mode": "r8",
+   "round": 1,
+   "order": 5,
+   "exit": 0,
+   "seconds": 109.5,
+   "waited_for_quiet_seconds": 0.1,
+   "busy": [],
+   "load_average": [
+    2.18,
+    2.04,
+    1.99
+   ],
+   "thermal_warning": false,
+   "power": "AC",
+   "warm_reached": true,
+   "growth_whole_run": {
+    "pageouts": 0,
+    "swapouts": 0,
+    "compressions": 0,
+    "decompressions": 386,
+    "swapins": 0
+   },
+   "growth_after_warm": {
+    "pageouts": 0,
+    "swapouts": 0,
+    "compressions": 0,
+    "decompressions": 261,
+    "swapins": 0
+   },
+   "least_free_pages": 101697,
+   "most_swap_used_mb": 868.81,
+   "fits": true,
+   "digest_sha256": "713ae20d5013045d3c42e71595832f695987ee5bac74893b9b471ba41d62cd71",
+   "open": {
+    "pair": "gd",
+    "capacity": 5120,
+    "readers": 8,
+    "slot_crc": "parallel"
+   },
+   "ids": {
+    "compared": 2048,
+    "agreed": 2048,
+    "first_difference": -1
+   },
+   "cache": {
+    "lookups": 674560,
+    "hits": 642326,
+    "prefetch_hits": 0,
+    "misses": 32234,
+    "stalled_layers": 23907,
+    "read_bytes": 141008535552,
+    "evictions": 27114,
+    "peak_pinned": 8,
+    "quarantined": 0,
+    "loads": 32234,
+    "load_read_us": 26079465,
+    "load_crc_us": 3148015
+   },
+   "windows": {
+    "cold": {
+     "from": 60,
+     "to": 572,
+     "wall_ms": {
+      "median": 43.844800000000006,
+      "mean": 45.1232,
+      "p95": 55.0211,
+      "p99": 67.6415
+     },
+     "gpu_ms": {
+      "median": 27.203,
+      "mean": 27.3575
+     },
+     "read_wait_ms": {
+      "median": 6.1325,
+      "mean": 7.336609999999999,
+      "p95": 16.387,
+      "p99": 27.4429
+     },
+     "lookups": 163840,
+     "hits": 157600,
+     "prefetch_hits": 0,
+     "misses": 6240,
+     "late_hits": 0,
+     "stalled_layers": 4994,
+     "read_bytes": 27297054720,
+     "prefetch_reads": 0,
+     "wasted_prefetches": 0,
+     "cancelled_reads": 0
+    },
+    "steady": {
+     "from": 260,
+     "to": 2108,
+     "wall_ms": {
+      "median": 44.872,
+      "mean": 46.0376,
+      "p95": 55.6728,
+      "p99": 64.95009999999999
+     },
+     "gpu_ms": {
+      "median": 27.542,
+      "mean": 27.611900000000002
+     },
+     "read_wait_ms": {
+      "median": 6.95071,
+      "mean": 8.01207,
+      "p95": 16.924400000000002,
+      "p99": 25.1769
+     },
+     "lookups": 591360,
+     "hits": 566236,
+     "prefetch_hits": 0,
+     "misses": 25124,
+     "late_hits": 0,
+     "stalled_layers": 19842,
+     "read_bytes": 109905641472,
+     "prefetch_reads": 0,
+     "wasted_prefetches": 0,
+     "cancelled_reads": 0
+    }
+   }
+  }
+ ],
+ "same_tokens": true,
+ "spread_ms": {
+  "cold": 0.2464999999999975,
+  "steady": 0.4545999999999992
+ },
+ "verdicts": [
+  {
+   "mode": "r4",
+   "windows": {
+    "cold": {
+     "baseline_median_ms": [
+      43.942699999999995,
+      43.844800000000006
+     ],
+     "median_ms": [
+      43.8754,
+      43.6289
+     ],
+     "gain_ms": 0.14159999999999684,
+     "spread_ms": 0.2464999999999975,
+     "repeatable": false,
+     "tails_no_worse": true,
+     "fits": true,
+     "passes": false
+    },
+    "steady": {
+     "baseline_median_ms": [
+      44.901300000000006,
+      44.872
+     ],
+     "median_ms": [
+      45.206900000000005,
+      44.752300000000005
+     ],
+     "gain_ms": -0.09295000000000186,
+     "spread_ms": 0.4545999999999992,
+     "repeatable": false,
+     "tails_no_worse": false,
+     "fits": true,
+     "passes": false
+    }
+   },
+   "reasons": [
+    "a worse tail in the steady window",
+    "no window with a repeatable gain above the spread"
+   ],
+   "verdict": "keep baseline"
+  },
+  {
+   "mode": "r12",
+   "windows": {
+    "cold": {
+     "baseline_median_ms": [
+      43.942699999999995,
+      43.844800000000006
+     ],
+     "median_ms": [
+      43.799699999999994,
+      43.7008
+     ],
+     "gain_ms": 0.14350000000000307,
+     "spread_ms": 0.2464999999999975,
+     "repeatable": true,
+     "tails_no_worse": true,
+     "fits": true,
+     "passes": false
+    },
+    "steady": {
+     "baseline_median_ms": [
+      44.901300000000006,
+      44.872
+     ],
+     "median_ms": [
+      44.935,
+      44.838800000000006
+     ],
+     "gain_ms": -0.0002500000000011937,
+     "spread_ms": 0.4545999999999992,
+     "repeatable": false,
+     "tails_no_worse": false,
+     "fits": true,
+     "passes": false
+    }
+   },
+   "reasons": [
+    "a worse tail in the steady window",
+    "no window with a repeatable gain above the spread"
+   ],
+   "verdict": "keep baseline"
+  }
+ ]
+}

@@ -306,8 +306,9 @@ in both orders improved from 21.26 to 22.19 tok/s (+4.38%). The
 suite in the opposite order with attention and prefill enabled.
 
 A separate offline check matched the recorded cache counters by
-replaying expert IDs. Alternate capacities and eviction policies
-have simulation data only. The default remains 5,120 slots and LRU.
+replaying expert IDs. Eviction policies other than LRU have
+simulation data only. The default remains 5,120 slots and LRU after a
+[device comparison with 6,144](phase4-device-comparison.md).
 
 ## Regression coverage
 

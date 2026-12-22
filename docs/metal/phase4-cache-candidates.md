@@ -40,7 +40,7 @@ Expected gain in ms a token against LRU without prefetch at 5,120 slots, as the 
 
 ## Limits
 
-- **The gain of 6,144 slots has not shown on the device.** The [capacity runs](phase4-decode-loop.md#memory) gave the same median token at both capacities, 52.9 and 52.7 ms, on another prompt. They also left 0.21 GiB free at the lowest point with 6,144 slots, against 3.9 GiB with 5,120.
+- **The gain of 6,144 slots had not shown on the device when this was written.** The [capacity runs](phase4-decode-loop.md#memory) gave the same median token at both capacities, 52.9 and 52.7 ms, on another prompt. They also left 0.21 GiB free at the lowest point with 6,144 slots, against 3.9 GiB with 5,120.
 - **The costs are older than the current reader.** They come from runs before the [parallel CRC](m5pro-compute-cache.md), which makes a read cheaper. The expected gains are therefore more likely too high than too low. The parallel CRC is also enabled only at 2,048 and 5,120 slots, so 6,144 slots would lose it as the code stands.
 - **Prefetch gains are upper bounds.** The model takes every guessed read to land before its layer.
 - **The prompt has counts and no cost.** The captures and the simulator feed it one position at a time, and the engine library feeds up to eight in one forward. No candidate rests on it.
@@ -48,7 +48,7 @@ Expected gain in ms a token against LRU without prefetch at 5,120 slots, as the 
 
 ## What follows
 
-The device comparison of P4.2.2 should run 5,120 against 6,144 slots, with the parallel CRC enabled at both, in one session of whole decodes in alternating order, together with 4, 8 and 12 readers. 6,144 slots become the default only if the session shows a repeatable gain without worse tails or memory pressure.
+The [device comparison](phase4-device-comparison.md) of P4.2.2 has since run 5,120 against 6,144 slots, and 4, 8 and 12 readers, in whole decodes. It gave the simulated misses exactly and about 70% of the expected gain, 2.7 ms a token in the steady window and 2.1 ms in the cold one. The defaults stay, because the system compressed memory at 6,144 slots.
 
 The same Mac round also ran the streaming replay on the captured chat trace, the first version 2 trace it has read on a device. All 89 checks passed, and the 80 layers compared had no differing byte.
 
