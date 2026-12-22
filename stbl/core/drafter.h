@@ -11,11 +11,10 @@
 // Not a compile unit: stbl/model.cu includes it inside the anonymous namespace, before core/recipe.h.
 
 // run.py's --conf auto: verify_s[w - 1] the seconds of a verify forward of w positions (w = 1 .. kMaxPos: the verify table,
-// stbl_verify_table), draft_s the draft's seconds. first: the first draft takes the later ones' test in place of the gate (mg_gate).
+// stbl_verify_table), draft_s the draft's seconds.
 struct DraftRule {
     const double *verify_s;
     double draft_s;
-    bool first = false;
 };
 
 // A drafter's calibration (design 4.2): data fitted per draft head by a calibration script, not code. The defaults are

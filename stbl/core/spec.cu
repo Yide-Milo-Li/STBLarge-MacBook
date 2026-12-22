@@ -199,14 +199,9 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
         const int force = rd < m->conf_force.size() ? m->conf_force[rd] : -1;
         if (m->conf_log)  // ... and last the rows the drafts are scored on
             fprintf(m->conf_log, "R %llu %d %d %.6f %.6f %.6f %.6f %d\n", (unsigned long long)rd, m->pos, n, m->dc_b, H, m->dc_m, best, V);
-        auto can_win = [&](int k) {  // a count past k beats the best if every draft from k on comes right
-            for (int j = k + 1; j <= n; j++)
-                if (score(j, tokens + acc * (j - k)) < best) return true;
-            return false;
-        };
         for (int k = 0; k < n; k++) {
             conf[k] = confidence(k, hv);
-            if (force >= 0 ? k >= force : mg && k == 0 && !(rule->first ? can_win(0) : score(1, 1 + p_right(0, conf[0], cl.mg_gate)) < best)) {  // not even then: skip the head
+            if (force >= 0 ? k >= force : mg && k == 0 && !(score(1, 1 + p_right(0, conf[0], cl.mg_gate)) < best)) {  // not even then: skip the head
                 if (m->draft_forget && force < 0)  // STBL_DRAFT_FORGET: unobserved, the step prices move toward the priors as an observation would
                     m->dc_hm = 0.9 * m->dc_hm + 0.1 * cl.dc_hm, m->dc_m = 0.9 * m->dc_m + 0.1 * cl.dc_m;
                 break;
@@ -223,7 +218,9 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
             // A further draft takes its step (dc_m: 0.1 ms in a block drafter, 2 ms and more in a serial one) whether it is verified
             // or not. Stop once no higher count would beat the best even with every draft to come right: at the same step price the
             // count kept is the full search's, without the steps that could not change it.
-            if (force < 0 && !can_win(k + 1)) break;
+            bool more = force >= 0;
+            for (int j = k + 2; j <= n && !more; j++) more = score(j, tokens + acc * (j - k - 1)) < best;
+            if (!more) break;
         }
         if (m->conf_log) fprintf(m->conf_log, "N %d\n", nv);
         if (m->leaf && mg && force < 0) {  // core/leaf.h: the runner-up of one draft as a leaf, where it beats the price of a position
