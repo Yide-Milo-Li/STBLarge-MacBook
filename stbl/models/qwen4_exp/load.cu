@@ -1184,8 +1184,22 @@ double qw_lin_bytes(const QwLinear &l) {
     return !l.w ? 0.0 : l.kind == QwLinKind::kBF16 ? 2 * v : l.kind == QwLinKind::kMXFP8 ? v + v / 32 : l.kind == QwLinKind::kF11 ? 1.375 * v : 1.5 * v;
 }
 
-// The draft rule's defaults (the verify cost is the engine's table, core/verify_table.cu). Host side, only where the environment
-// says nothing, kept while this model is loaded (QwState::env_keep; unset when it is freed), one line:
+// The draft rule's defaults from this load's bytes over the GPU's read rate the calibration measured (calib.json's B). The 4-bit
+// checkpoint: only when every expert is resident (load: qw_warm found none missing), the bytes being then what a forward reads.
+// The BF16 checkpoint (its experts streamed from the drive): the same bytes, which price a further position's experts as if each
+// were in the cache and none shared with the other positions (the experts the positions share lower it, the drive's reads raise
+// it); the level comes from the passes from the first one on, and passes over several widths move the slope to theirs.
+// Host side (stbl/run.py VerifyCost reads them through the C environment), each only where the environment says nothing, kept
+// while this model is loaded (QwState::env_keep; unset when it is freed), one line each:
+//   STBL_VPRIOR_AS "a,s" (seconds): the verify cost a + s positions, a from a forward's resident reads (the main layers'
+//     projections and Gated Residual sites, the final mixer, the routers, the GDN states read and written; the output head left
+//     out), s from a further position's routed experts (top k of every MoE layer's slot, no overlap with the other positions
+//     counted). VerifyCost takes it as the cost's shape: its slope until the passes span several widths, its level from the
+//     passes themselves;
+//   STBL_VPRIOR_SCALE 1 (the 4-bit checkpoint, qw_keep_on; the BF16 one, keep), with that shape: its whole line scaled to the
+//     level the passes measure;
+//   STBL_VCOST_CARRY 1: what the cost learned (the machine's own seconds) carried from one turn or request to the next in the
+//     process;
 //   STBL_DRAFT_CAL 1 (the BF16 checkpoint with the draft head; the 4-bit one sets it with qw_keep_on at LoadStep::kLate2): the
 //     acceptance curve fitted on the request's own verified drafts (core/draft_cal.h).
 // STBL_QW_LEAF (the 4-bit checkpoint's default 1 where its needs below hold, qw_switch_def; 0 off; set on the BF16 one, refused):
@@ -1214,8 +1228,8 @@ void qw_leaf_open(stbl_model *m, QwState &s) {
     fprintf(stderr, "stbl: STBL_QW_LEAF: 1 (the draft head's runner-up as a leaf of the verify forward; temperature prior %g)\n", t0);
 }
 
-// A switch the core reads after the last load step (STBL_DRAFT_CAL, core/engine_load.cu) or a kernel unit reads at the first
-// forward (STBL_QW_IDX2, kernels_idx2.cu), on by default on the 4-bit checkpoint: unset or empty, "1" while this model is
+// A switch the core reads after the last load step (STBL_DRAFT_CAL, core/engine_load.cu), the host reads after the load
+// (STBL_VPRIOR_SCALE, stbl/run.py VerifyCost) or a kernel unit reads at the first forward (STBL_QW_IDX2, kernels_idx2.cu), on by default on the 4-bit checkpoint: unset or empty, "1" while this model is
 // loaded (QwState::env_keep, as qw_rule_defaults' values), with one line; set, as they read it ("0" off).
 void qw_keep_on(QwState &s, const char *k) {
     if (const char *v = getenv(k); v && v[0]) return;
@@ -1228,12 +1242,37 @@ void qw_keep_on(QwState &s, const char *k) {
 // DSpark): a draft step from its reads (QwState::mtp_step_bytes), the round's fixed part 0 (this head's blocks queue nothing;
 // the round's flush is measured from the first round on).
 void qw_rule_defaults(stbl_model *m, QwState &s) {
-    const double bw = m->calib.b_dev_gbps * 1e9;
-    if (m->drafter && s.kind == QwKind::kBf16 && !getenv("STBL_DRAFT_CAL")) {
-        setenv("STBL_DRAFT_CAL", "1", 1);
-        s.env_keep.push_back("STBL_DRAFT_CAL");
-        fprintf(stderr, "stbl: STBL_DRAFT_CAL: 1 (qwen4_exp's recipe default, not set; a value set is used as is)\n");
+    const Cfg &c = m->c;
+    double dense = 0, expert = 0;
+    auto gr = [&](const QwGr &r) { dense += qw_lin_bytes(r.down) + qw_lin_bytes(r.up) + qw_lin_bytes(r.inject); };
+    for (int il = 0; il < c.layers; il++) {
+        const QwLayer &y = s.layer[il];
+        for (const QwLinear *l : {&y.qkv, &y.z, &y.a, &y.b, &y.out, &y.q, &y.k, &y.v, &y.o, &y.idx_qk, &y.sh_gate, &y.sh_up, &y.sh_down,
+                                  &y.sh_g, &y.key, &y.value})
+            dense += qw_lin_bytes(*l);
+        gr(y.gr[0]), gr(y.gr[1]);
+        if (!y.qsa) dense += 2.0 * s.c.lv_heads * s.c.lhd * s.c.lhd * 4;  // the recurrent state, read and written
+        if (m->L[il].kind == LayerKind::kMoE) dense += m->L[il].gate16 ? 2.0 * c.experts * c.dim : 0.0, expert += (double)c.topk * m->L[il].xs.slot;
     }
+    gr(s.mixer);
+    const double bw = m->calib.b_dev_gbps * 1e9;
+    auto keep = [&](const char *k, const std::string &v, const std::string &why) {
+        if (getenv(k)) return;
+        setenv(k, v.c_str(), 1);
+        s.env_keep.push_back(k);
+        fprintf(stderr, "stbl: %s: %s (qwen4_exp's recipe default, not set%s; a value set is used as is)\n", k, v.c_str(), why.c_str());
+    };
+    if (m->drafter && s.kind == QwKind::kBf16) keep("STBL_DRAFT_CAL", "1", "");
+    if (bw > 0 && expert > 0) {
+        char v[64], why[200];
+        snprintf(v, sizeof v, "%.6f,%.6f", dense / bw, expert / bw);
+        snprintf(why, sizeof why, ": a forward's resident reads %.2f GB and a further position's experts %.2f GB over the calibrated read "
+                 "rate %.0f GB/s", dense / 1e9, expert / 1e9, bw / 1e9);
+        keep("STBL_VPRIOR_AS", v, why);
+        if (s.kind == QwKind::kNvfp4) qw_keep_on(s, "STBL_VPRIOR_SCALE");
+        if (s.kind == QwKind::kBf16) keep("STBL_VPRIOR_SCALE", "1", "; the BF16 checkpoint's, =0 off");
+    }
+    keep("STBL_VCOST_CARRY", "1", "");
     if (m->drafter && bw > 0 && s.mtp_step_bytes > 0) {
         m->dc_b = 0, m->dc_hm = m->dc_m = s.mtp_step_bytes / bw;
         fprintf(stderr, "stbl: qwen4_exp: the draft rule's step price starts at %.2f ms (%.3f GB a draft step over %.0f GB/s), the round's "

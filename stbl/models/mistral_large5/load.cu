@@ -264,6 +264,7 @@ void ml5_weights(stbl_model *m) {
     const Ml5Cfg &k = s.c;
     const int D = k.D, GV = k.gH * k.gV, Q = k.aH * k.aD;
     const size_t NP = kMaxPos;
+    const size_t up0 = g_uploaded;
     embed_open(m, need(f, "tok_embeddings.weight"));
     {  // the output head, BF16 [vocab][dim] as stored (fp32 products: the core's head GEMV)
         const StTensor &t = need(f, "output.weight");
@@ -345,6 +346,7 @@ void ml5_weights(stbl_model *m) {
             ml5_expert_srcs(f, l, "layers." + std::to_string(bs) + ".", c.experts, c.inter, k.xw);
         }
     }
+    s.dense_bytes = (double)(g_uploaded - up0);
     // the forward's device words, the GDP records, the scratch rows
     Ml5Work &w = s.w;
     w.dv = ml5_zeros<int>(4);
@@ -353,7 +355,36 @@ void ml5_weights(stbl_model *m) {
     ml5_rows(m, w, NP, [](size_t n) { return dalloc(n); }, [](size_t n) { return ml5_zeros<int>(n); });
 }
 
+// With the draft head (STBL_DSPARK), the host's verify-cost model (stbl/run.py VerifyCost) gets its shape from this model's bytes
+// over the read rate measured at load (core/calib.h): a forward reads the trunk's resident weights, each further position its
+// routed experts (top k of each MoE layer). Its prior then holds the slope until the passes span three widths and is scaled to
+// the level they measure (STBL_VPRIOR_HOLD, STBL_VPRIOR_SCALE): without them the first wide passes, which also read cold experts,
+// tilt the fitted slope (a position priced at 56 ms instead of about 7 on prompts_train.json), and the rule stops drafting. Each is
+// set only when unset, while this model is loaded (Ml5State::env_keep), with one line.
+void ml5_rule_defaults(stbl_model *m) {
+    Ml5State &s = *ml5_of(m);
+    const double bw = m->calib.b_dev_gbps * 1e9;
+    double expert = 0;
+    for (const Layer &l : m->L)
+        if (l.kind == LayerKind::kMoE) expert += (double)m->c.topk * l.xs.slot;
+    auto keep = [&](const char *k, const std::string &v, const char *why) {
+        if (const char *e = getenv(k); e && e[0]) return;
+        setenv(k, v.c_str(), 1);
+        s.env_keep.push_back(k);
+        fprintf(stderr, "stbl: %s: %s (mistral_large5's default with the draft head, not set%s; a value set is used as is)\n", k, v.c_str(), why);
+    };
+    if (!(bw > 0) || !(expert > 0)) return;
+    char v[64], why[200];
+    snprintf(v, sizeof v, "%.6f,%.6f", s.dense_bytes / bw, expert / bw);
+    snprintf(why, sizeof why, ": a forward's resident reads %.2f GB and a further position's experts %.2f GB over the read rate %.0f GB/s",
+             s.dense_bytes / 1e9, expert / 1e9, bw / 1e9);
+    keep("STBL_VPRIOR_AS", v, why);
+    keep("STBL_VPRIOR_SCALE", "1", "");
+    keep("STBL_VPRIOR_HOLD", "1", "");
+}
+
 void Ml5Recipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
+    if (step == LoadStep::kLate2 && m->drafter) return ml5_rule_defaults(m);
     if (step == LoadStep::kConfig) return ml5_config(m, g);
     if (step == LoadStep::kWeights) return ml5_weights(m);
     if (step == LoadStep::kSwitches) {
