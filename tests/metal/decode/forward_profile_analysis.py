@@ -12,7 +12,12 @@ import sys
 
 from draft_experiment_analysis import compare_price, count, digest, number
 from forward_cost import expected_tokens
-from forward_profile import checksum, schedule
+from forward_profile import F11_SHADER, checksum, schedule
+
+# Host intervals outside encoding that exist only for a stage. Ranking serves the router and
+# the routed experts, so either bound includes it.
+STAGE_HOST = dict(qsa=("qsa_select_us",), router_shared=("route_us",), head=("head_us",),
+                  routed=("route_us", "lookup_us", "slot_wait_us", "ready_us"))
 
 
 def require(condition, message):
@@ -37,13 +42,14 @@ def stage(data, active=True):
 
 
 def inspect_block(b, cfg):
-    """Return disjoint host intervals and separate, overlapping GPU envelopes."""
+    """Return disjoint host intervals, the overlapping ones each stage owns and its GPU envelopes."""
     wall = number(b["wall_us"], positive=True)
     layers, width = b["layers"], b["width"]
     require(len(layers) == cfg["layers"], "incomplete layer coverage")
     costs = Counter()
     enc = Counter(head=stage(b["head"]))
     envelope = Counter()
+    owned = Counter()
     stats = Counter()
     cache = b["cache"]
     for key in ("read_bytes", "read_ns", "crc_ns", "bind_ns", "row_bytes", "row_read_ns", "evictions"):
@@ -70,6 +76,13 @@ def inspect_block(b, cfg):
         enc["router_shared"] += shared
         enc[body] += stage(layer["attention"])
         enc["routed"] += stage(layer["routed"])
+        if i == cfg["ple_layer"]:
+            owned["ple"] += layer["row_wait_us"]  # with the embedding when this is layer 0
+    # Only a forward after another one in this pass has a retained GDN state to fold.
+    folds = bool(cfg["forward"] and b["pos"] and any(layer["body"] == "gdn" for layer in layers))
+    fold = stage(b["fold"], folds)
+    if folds:
+        enc["gdn"] += fold
     for key in ("hits", "misses", "late"):
         require(count(cache[key]) == stats[key], "cache total differs from layer counts")
     require(not cfg["preload"] or not (stats["misses"] or stats["read_bytes"]), "demand read after preload")
@@ -80,6 +93,8 @@ def inspect_block(b, cfg):
     require(within(costs["lookup_us"], number(b["lookup_us"])), "lookup total exceeds block")
     costs["lookup_us"] = b["lookup_us"]
     costs["head_us"] = number(b["head_us"])
+    for name, keys in STAGE_HOST.items():
+        owned[name] += sum(costs[key] for key in keys)
 
     submissions = b["submits"]
     index = dispatches = 0
@@ -121,6 +136,8 @@ def inspect_block(b, cfg):
                 envelope["head"] += g
             else:
                 envelope[layers[i]["body"]] += g
+                if not i and folds and part != 2 and layers[i]["body"] != "gdn":
+                    envelope["gdn"] += g  # the fold alone
                 envelope["dense_hc"] += g
                 if i == cfg["ple_layer"] and part != 2:
                     envelope["ple"] += g
@@ -129,11 +146,9 @@ def inspect_block(b, cfg):
         own = b["head"]["dispatches"] if head else sum(layers[i][k]["dispatches"] for k in ("entry", "attention", "exit"))
         if i:
             own += layers[i - 1]["routed"]["dispatches"]
-        # The successor's first submission can also fold the preceding forward.
-        if not i and b["pos"] and cfg["forward"]:
-            stats["fold_dispatches"] += count(group_count - own)
         else:
-            require(own == group_count, "composite dispatch count differs")
+            own += b["fold"]["dispatches"]
+        require(own == group_count, "composite dispatch count differs")
         dispatches += group_count
     require(index == len(submissions) and dispatches == count(b["dispatches"]), "unexpected submission or dispatch")
     total_encode = number(b["encode_us"])
@@ -142,8 +157,8 @@ def inspect_block(b, cfg):
     costs["encode_us"] = total_encode - costs["ready_us"]
     require(costs["encode_us"] >= 0 and sum(costs.values()) <= wall, "host intervals exceed block wall")
     costs["other_us"] = wall - sum(costs.values())
-    stats.update(dispatches=dispatches, submissions=index)
-    return costs, enc, envelope, stats, gpu, batch
+    stats.update(dispatches=dispatches, submissions=index, fold_dispatches=b["fold"]["dispatches"])
+    return costs, enc, owned, envelope, stats, gpu, batch
 
 
 def read_record(source, kind):
@@ -154,7 +169,7 @@ def read_record(source, kind):
     return data
 
 
-def check_header(cfg, plan, width):
+def check_header(cfg, plan, arm, width):
     require(count(cfg["version"]) == 1 and count(cfg["forward"]) == width, "wrong schema or forward width")
     for key in ("tokens", "passes", "context", "capacity", "readers"):
         require(count(cfg[key], 1) == count(plan[key], 1), f"mismatched {key}")
@@ -164,6 +179,9 @@ def check_header(cfg, plan, width):
     require(isinstance(cfg["device"], str) and cfg["device"] and re.fullmatch("[0-9a-f]{1,16}", cfg["model"]),
             "invalid device or model identity")
     require(cfg["pair"] in ("gd", "scalar") and plan["pair"] in (None, cfg["pair"]), "mismatched kernel pair")
+    # Serial steps never load the grouped F11 kernels, whatever the option says.
+    grouped = plan["builds"][arm]["shaders"].get(F11_SHADER, "") if width else ""
+    require(cfg["f11_columns"] == grouped, "grouped F11 kernels differ from the recorded option")
     require(cfg["tokens"] <= cfg["context"], "input exceeds context")
     count(cfg["ple_layer"], 0, count(cfg["layers"], 1) - 1)
     count(cfg["top_k"], 1, count(cfg["experts"], 1))
@@ -178,7 +196,7 @@ def ceiling(total, removable):
 def read_pass(source, cfg, pass_no, ids_hash):
     width, tokens = cfg["forward"] or 1, cfg["tokens"]
     walls = defaultdict(list)
-    host, stages, envelope, stats = Counter(), Counter(), Counter(), Counter()
+    host, stages, owned, envelope, stats = Counter(), Counter(), Counter(), Counter(), Counter()
     gpu = batch = 0.0
     ids, parity = sha256(), sha256()
     bodies = None
@@ -194,12 +212,13 @@ def read_pass(source, cfg, pass_no, ids_hash):
             require(re.fullmatch("[0-9a-f]{1,16}", bits), "invalid logit digest")
             ids.update(f"{fed}\n".encode())
             parity.update(f"{fed} {prediction} {bits}\n".encode())
-        costs, enc, bounds, counts, g, t = inspect_block(b, cfg)
+        costs, enc, own, bounds, counts, g, t = inspect_block(b, cfg)
         shape = [layer["body"] for layer in b["layers"]]
         require(bodies is None or bodies == shape, "layer types changed")
         bodies = shape
         host.update(costs)
         stages.update(enc)
+        owned.update(own)
         envelope.update(bounds)
         stats.update(counts)
         gpu += g
@@ -215,12 +234,15 @@ def read_pass(source, cfg, pass_no, ids_hash):
     if not cfg["mock"]:
         total = sum(map(sum, walls.values())) + final
         host["final_commit_us"] = final
+        if "gdn" in bodies:
+            owned["gdn"] += final
         result.update(total_us=total, ms_per_token=total / tokens / 1000,
                       block_mean_us={str(k): sum(v) / len(v) for k, v in walls.items()},
                       host_us=dict(host), encode_detail_us=dict(stages), gpu_us=gpu, batch_us=batch,
                       host_speedup_limits={k: ceiling(total, value) for k, value in host.items() if k != "other_us"},
-                      gpu_envelope_us=dict(envelope),
-                      stage_speedup_limits={k: ceiling(total, value + envelope[k]) for k, value in stages.items()})
+                      gpu_envelope_us=dict(envelope), stage_host_us=dict(owned),
+                      stage_speedup_limits={k: ceiling(total, value + owned[k] + envelope[k])
+                                            for k, value in stages.items()})
     return result, parity.hexdigest(), bodies
 
 
@@ -265,8 +287,9 @@ def analyze(directory, draft_ms=0.0, probability=1.0):
         repetition, arm, width = path.stem.split("-")
         with path.open(encoding="utf-8") as source:
             cfg = read_record(source, "run")
-            check_header(cfg, plan, int(width))
-            common = {k: v for k, v in cfg.items() if k != "forward"}
+            check_header(cfg, plan, arm, int(width))
+            # The grouped F11 kernels may be the difference under test. check_header covers them.
+            common = {k: v for k, v in cfg.items() if k not in ("forward", "f11_columns")}
             require(identity is None or common == identity, "incompatible device, model or configuration")
             identity = common
             for p in range(1, cfg["passes"] + 1):

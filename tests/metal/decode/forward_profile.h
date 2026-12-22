@@ -44,7 +44,7 @@ public:
     template<class Args, class Hash, class RouteCount>
     void run(const Args &args, Qwen4Decoder &d, ExpertStream &stream, ForwardProfile &profile,
              const std::vector<int64_t> &ids, size_t tokens, const std::string &pair, const std::string &device,
-             uint64_t model, Hash hash, RouteCount route_count) {
+             uint64_t model, const std::string &f11_columns, Hash hash, RouteCount route_count) {
         const auto &s = d.shape();
         const bool mock = args.mock || args.any_shape || device == "mock-cpu";
         out_ << "{\"kind\":\"run\",\"version\":1,\"mock\":" << mock << ",\"device\":" << quote(device)
@@ -52,6 +52,7 @@ public:
              << ",\"capacity\":" << args.capacity << ",\"readers\":" << args.readers << ",\"context\":" << args.context
              << ",\"preload\":" << args.preload << ",\"top_k\":" << s.top_k << ",\"experts\":" << s.experts
              << ",\"vocab\":" << s.vocab << ",\"layers\":" << s.qsa.size() << ",\"ple_layer\":" << s.ple_layer
+             << ",\"f11_columns\":" << quote(f11_columns)
              << ",\"tokens\":" << tokens << ",\"passes\":" << args.passes << ",\"forward\":" << args.forward << "}";
         emit();
         const uint32_t width = args.forward ? args.forward : 1;
@@ -79,7 +80,7 @@ public:
                      << ",\"wall_us\":" << r.wall_us << ",\"head_us\":" << r.head_us << ",\"encode_us\":" << r.encode_us
                      << ",\"slot_wait_us\":" << r.read_wait_us << ",\"row_wait_us\":" << r.row_wait_us
                      << ",\"select_us\":" << r.select_us << ",\"lookup_us\":" << r.lookup_us
-                     << ",\"dispatches\":" << r.dispatches << ",\"head\":" << profile.head
+                     << ",\"dispatches\":" << r.dispatches << ",\"head\":" << profile.head << ",\"fold\":" << profile.fold
                      << ",\"cache\":{\"hits\":" << r.hits << ",\"misses\":" << r.demand_misses << ",\"late\":" << r.late_hits
                      << ",\"evictions\":" << after.evictions - cache.evictions << ",\"read_bytes\":" << after.read_bytes - cache.read_bytes
                      << ",\"read_ns\":" << after.read_ns - cache.read_ns << ",\"crc_ns\":" << after.crc_ns - cache.crc_ns

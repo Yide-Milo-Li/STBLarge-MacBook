@@ -2,6 +2,7 @@
 import argparse
 from hashlib import file_digest, sha256
 from itertools import chain
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -15,6 +16,9 @@ SHADERS = ("metal/compute/kernels.metal", "metal/compute/kernels_dense.metal",
            "models/qwen4_moe/metal/kernels_qwen4.metal", "metal/compute/kernels_columns.metal",
            "models/qwen4_moe/metal/kernels_qwen4_columns.metal",
            "models/qwen4_moe/metal/kernels_qwen4_gdn_columns.metal")
+# The decoder loads this source only for a forward with the option set to 1.
+F11_OPTION = "STBL_METAL_F11_COLUMNS"
+F11_SHADER = "metal/compute/kernels_f11_columns.metal"
 
 
 def checksum(path):
@@ -23,17 +27,25 @@ def checksum(path):
 
 
 def fingerprint(binary, shaders):
-    return dict(binary=checksum(binary), shaders={name: checksum(path) for name, path in zip(SHADERS, shaders)})
+    return dict(binary=checksum(binary), shaders={name: checksum(path) for name, path in shaders.items()})
 
 
-def run_decode(command, raw, lock_wait):
+def child_env(f11_columns):
+    """Give the decoder only the engine options that the plan records."""
+    if F11_OPTION in os.environ:
+        raise ValueError(f"unset {F11_OPTION} and choose its builds with --f11-columns")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("STBL_METAL_")}
+    return dict(env, **{F11_OPTION: "1"}) if f11_columns else env
+
+
+def run_decode(command, raw, lock_wait, env=None):
     # A busy benchmark exits before opening the profile. Keep every refusal
     # in the log, and never retry a partial run or a different lock error.
     deadline = time.monotonic() + lock_wait
     path = raw.with_suffix(".log")
     with path.open("x") as log:
         while True:
-            result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
+            result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, env=env)
             if not result.returncode:
                 return
             remaining = deadline - time.monotonic()
@@ -54,8 +66,10 @@ def schedule(plan):
         raise ValueError("expected build a or builds a and b")
     for build in plan["builds"].values():
         digest(build["binary"])
-        for shader in SHADERS:
-            digest(build["shaders"][shader])
+        if set(build["shaders"]) - {F11_SHADER} != set(SHADERS):
+            raise ValueError("unexpected shader set")
+        for shader in build["shaders"].values():
+            digest(shader)
     rounds = count(plan["rounds"], 1)
     if len(arms) == 2 and rounds % 2:
         raise ValueError("alternating A/B needs an even number of rounds")
@@ -67,6 +81,8 @@ def schedule(plan):
 
 
 def capture(args):
+    from forward_profile_analysis import check_header, read_record
+
     words = args.ids.read_bytes().split()
     if not words or any(not re.fullmatch(rb"[0-9]+", word) for word in words):
         raise ValueError("expected decimal token IDs")
@@ -78,13 +94,19 @@ def capture(args):
                 widths=args.widths, rounds=args.rounds, builds={})
     commands = {}
     inputs = {}
+    envs = {}
+    if "b" in args.f11_columns and args.b is None:
+        raise ValueError("--f11-columns b needs --b")
     for arm, binary, root in (("a", args.a, args.root_a), ("b", args.b, args.root_b)):
         if binary is None:
             continue
-        shaders = [root / "stbl" / name for name in SHADERS]
+        grouped = arm in args.f11_columns
+        shaders = {name: root / "stbl" / name for name in SHADERS + ((F11_SHADER,) if grouped else ())}
+        envs[arm] = child_env(grouped)
         inputs[arm] = binary, shaders
         plan["builds"][arm] = fingerprint(binary, shaders)
-        commands[arm] = [binary.resolve(), *shaders[:3], "--ckpt", args.ckpt, "--ids", args.ids,
+        commands[arm] = [binary.resolve(), *(shaders[name] for name in SHADERS[:3]),
+                         "--ckpt", args.ckpt, "--ids", args.ids,
                          "--tokens", str(tokens), "--context", str(args.context), "--capacity", str(args.capacity),
                          "--readers", str(args.readers), "--passes", str(args.passes), "--mode", "time"]
         if args.mock:
@@ -105,7 +127,10 @@ def capture(args):
         if width != "0":
             command += ["--forward", width]
         print(f"Capturing {name}", flush=True)
-        run_decode(command, raw, count(args.lock_wait))
+        run_decode(command, raw, count(args.lock_wait), envs[arm])
+        # Stop here if the binary ignored an option, before the remaining runs.
+        with raw.open(encoding="utf-8") as source:
+            check_header(read_record(source, "run"), plan, arm, int(width))
         if fingerprint(*inputs[arm]) != plan["builds"][arm]:
             raise ValueError(f"{name}: decoder or shaders changed during capture")
         completed.append(dict(file=name, sha256=checksum(raw)))
@@ -118,6 +143,8 @@ def main():
     p.add_argument("--b", type=Path, help="candidate decode executable with the same profile interface")
     p.add_argument("--root-a", type=Path, default=ROOT, help="baseline checkout containing stbl/")
     p.add_argument("--root-b", type=Path, default=ROOT, help="candidate checkout containing stbl/")
+    p.add_argument("--f11-columns", nargs="+", choices=("a", "b"), default=[],
+                   help=f"builds that run with {F11_OPTION}=1, their checkouts must hold its shader")
     p.add_argument("--ckpt", type=Path, required=True)
     p.add_argument("--ids", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True, help="new directory for raw captures and logs")

@@ -1585,7 +1585,10 @@ int run(const Args &args) {
         ForwardProfile profile;
         forward_profile::Capture capture(args.forward_profile);
         const auto model_id = DecoderFaultTest::profile(*decoder, &profile);
+        // A build with the grouped F11 kernels loads this library only when its option is set.
+        // Record what this process holds, empty for none. The runner checks it against its plan.
         capture.run(args, *decoder, *stream, profile, ids, tokens, pair, disp->device_caps().name, model_id,
+                    disp->library_sha256("f11_columns"),
                     [](const void *p, size_t n) { return fnv1a(p, n); }, route_count);
         DecoderFaultTest::profile(*decoder, nullptr);
         std::cout << "PASS decode forward profile " << args.forward << " passes " << args.passes << "\n";

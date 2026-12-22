@@ -41,12 +41,14 @@ struct ForwardProfile {
     std::vector<Layer> layers;
     std::vector<Submit> submits;
     Stage head;
+    Stage fold;  // the GDN state of the forward before, in this one's first submission
 
     void reset(uint32_t count) {
         layers.assign(count, {});
         submits.clear();
         submits.reserve(2 * count + 1);
         head = {};
+        fold = {};
         previous = {};
     }
 
