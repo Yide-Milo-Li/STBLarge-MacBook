@@ -70,6 +70,7 @@ class GlmMtp final : public Drafter {
     }
     void flush(stbl_model *m) override;
     void sync(stbl_model *m) override { pend_n = 0, carry_pos = -1, anchor = -1, carry_done = false; }
+    int unwritten() const override { return carry_done ? -1 : carry_pos; }  // the carry's: written once its next token is known
     void pf_end(stbl_model *m, PfState &p, int n) override;
     void blocks(stbl_model *m, int token, int n, int shift) override;
     void features(stbl_model *m, int n) override { CK(cudaStreamSynchronize(m->st)); }
