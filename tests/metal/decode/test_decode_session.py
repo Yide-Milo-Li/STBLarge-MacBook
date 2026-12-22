@@ -127,10 +127,12 @@ def main():
         "2": [{"medians": [46.0, 41.0], "p99": 200}, {"medians": [46.1, 41.1], "p99": 220}],  # faster, with a worse tail
     }
     modes = ["base=--readers 8", "fast=--readers 4", "slow=--readers 12", "edge=--readers 6", "tail=--readers 2"]
-    done, report, calls = run(plan, modes)
+    with patch.dict(os.environ, STBL_METAL_F11_COLUMNS="1"):
+        done, report, calls = run(plan, modes)
     expect(done.returncode == 0, f"the session failed: {done.stderr.strip()}")
     if done.returncode != 0:
         return 1
+    expect(report["environment"]["f11_columns_requested"] is True, "record the requested F11 column path")
     expect(calls == ["8", "4", "12", "6", "2", "2", "6", "12", "4", "8"], f"the rounds alternate their order: {calls}")
     expect([(r["mode"], r["round"], r["order"]) for r in report["runs"]][:6] ==
            [("base", 0, 0), ("fast", 0, 1), ("slow", 0, 2), ("edge", 0, 3), ("tail", 0, 4), ("tail", 1, 5)], "the runs are recorded in order")
