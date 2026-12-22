@@ -10,8 +10,10 @@
 // number of sub-chunks that does; none: pf_borrow refuses, naming the cache that would fit one sub-chunk. One pass or several
 // leave the same values in mode 0 (each position's arithmetic is the decode path's). In STBL_PF_FAST's modes a GEMM's sums can
 // follow its rows, a sub-chunk's: with several passes n / k is rounded up to whole sub-chunks (k + 1 passes when that does not
-// fit), so that every pass cuts the prompt where one pass does, and modes 1 .. 10 leave the values of one pass; part 1 (modes 11
-// and 12) also takes its experts from the rows of a pass, so that its output still follows the passes. Cluster support
+// fit), so that every pass cuts the prompt where one pass does, and modes 1 .. 10 leave the values of one pass. Part 1 (modes 11
+// and 12) also takes its experts from the rows of a pass: its output follows the passes, so a longer prompt's are p.cap, however much more
+// would fit, and a pass that the cache does not lend for takes memory of its own, as above; shorter ones only where neither holds
+// it. Cluster support
 // keeps p.cap (the worker's buffers are sized for it at its load). Not a compile unit: stbl/model.cu includes it inside the
 // anonymous namespace, last.
 
@@ -60,10 +62,17 @@ int pf_auto_cap(stbl_model *m, PfState &p, int n) {
     p.own = false;
     if (!p.auto_cap || m->cl) return p.cap;
     const uint64_t room = pfa_device_room(m);
+    const bool fixed = pff_part(kPfpOea);
+    const auto alone = [&](uint64_t avail) {  // part 1: p's counted buffers in memory of their own, if it holds them
+        if (!fixed || !p.head_bytes || p.bytes + p.head_bytes > avail) return false;
+        fprintf(stderr, "stbl: STBL_PREFILL_MAX=auto: %d positions in passes of %d (modes 11 and 12: the output follows the passes; buffers %.2f GiB of "
+                "their own, %.2f GiB available)\n", n, p.cap, p.bytes / (double)(1 << 30), avail / (double)(1 << 30));
+        return p.own = true;
+    };
     if (n > p.cap) {
         const size_t host0 = pfa_count(m, p, p.cap);
         const uint64_t avail = pfa_mem_available();
-        for (int k = 1;; k++) {
+        for (int k = 1; !fixed; k++) {
             int N = (n + k - 1) / k;
             if (N <= p.cap) break;
             if (k > 1 && pff_mode()) N = (N + p.sub - 1) / p.sub * p.sub;
@@ -83,12 +92,13 @@ int pf_auto_cap(stbl_model *m, PfState &p, int n) {
             }
         }
         pfa_count(m, p, p.cap);
+        if (alone(avail)) return p.cap;
         if (p.bytes <= room) {
-            fprintf(stderr, "stbl: STBL_PREFILL_MAX=auto: %d positions in passes of %d (no fewer fit: %.2f GiB the cache lends, %.2f GiB available)\n", n,
-                    p.cap, room / (double)(1 << 30), avail / (double)(1 << 30));
+            fprintf(stderr, "stbl: STBL_PREFILL_MAX=auto: %d positions in passes of %d (%s: %.2f GiB the cache lends, %.2f GiB available)\n", n,
+                    p.cap, fixed ? "modes 11 and 12: the output follows the passes" : "no fewer fit", room / (double)(1 << 30), avail / (double)(1 << 30));
             return p.cap;
         }
-    } else if (pfa_count(m, p, n), p.bytes <= room) {
+    } else if (pfa_count(m, p, n), p.bytes <= room || alone(pfa_mem_available())) {
         return p.cap;
     }
     // a pass of min(p.cap, n) does not fit: the longest whole number of sub-chunks that does (the sub-chunk as at the load)
