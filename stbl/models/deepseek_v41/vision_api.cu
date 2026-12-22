@@ -43,8 +43,11 @@ int stbl_dsv_prefill(stbl_model *m, const int *tokens, int n, const uint16_t *im
             throw std::runtime_error("deepseek_v41 vision: off (STBL_VISION=0, or no valid vision config or bias_vl in the checkpoint); "
                                      "image positions are not taken");
         if (m->mg) mg_poll(m);
+        seq_ready(m);
+        seq_checks(m, tokens, n, 1 << 30);
         ev_long_set(m, false);
-        const int r = reads_call(m, [&] { return prefill_vl(m, tokens, n, img_embeds, img_pos, n_img, logits); });
+        int r = 0;
+        seq_forward(m, [&] { r = prefill_vl(m, tokens, n, img_embeds, img_pos, n_img, logits); });
         m->ev_long_from = m->pos;
         return r;
     } catch (const std::exception &e) {
