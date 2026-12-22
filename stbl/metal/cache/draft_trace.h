@@ -9,6 +9,7 @@
 #include <ostream>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -62,6 +63,9 @@ public:
         out << '\n';
     }
 
+    // The last line. A trace that was cut short has none, or one that counts other rows.
+    static void finish(std::ostream &out, uint64_t rows) { out << "end " << rows << '\n'; }
+
     void read(std::istream &in) {
         std::string line, tag, extra;
         int64_t layers, experts;
@@ -69,10 +73,19 @@ public:
         std::istringstream header(line);
         if (!(header >> tag >> layers >> experts) || tag != "STBLDRAFT1" || layers < 1 || layers > UINT32_MAX ||
             experts < 1 || experts > UINT32_MAX || header >> extra) throw std::runtime_error("bad draft trace header");
-        size_t count = 0;
-        while (std::getline(in, line)) {
+        int64_t count = 0;
+        bool ended = false;
+        while (!ended && std::getline(in, line)) {
             std::istringstream row(line);
             int64_t layer, id;
+            if (line.compare(0, 4, "end ") == 0) {
+                int64_t rows;
+                if (!(row >> tag >> rows) || row >> extra || rows != count)
+                    throw std::runtime_error("the draft trace ends with '" + line + "' after " + std::to_string(count) + " rows");
+                if (std::getline(in, line)) throw std::runtime_error("the draft trace goes on after its end line");
+                ended = true;
+                continue;
+            }
             if (!(row >> tag >> layer) || (tag != "main" && tag != "mtp") || layer < 0 || layer >= layers)
                 throw std::runtime_error("bad draft trace group or layer");
             std::vector<uint32_t> ids;
@@ -83,7 +96,12 @@ public:
             acquire(tag == "mtp", layer, ids);
             ++count;
         }
-        if (!count || !in.eof()) throw std::runtime_error("incomplete draft trace");
+        if (!ended) {
+            throw std::runtime_error("incomplete draft trace: no end line after " + std::to_string(count) +
+                                     " rows. Capture it again; to a trace from before the end line that is known to be whole, append 'end " +
+                                     std::to_string(count) + "'");
+        }
+        if (!count) throw std::runtime_error("the draft trace has no rows");
     }
 
 private:

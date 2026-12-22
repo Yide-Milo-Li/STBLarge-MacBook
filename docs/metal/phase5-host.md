@@ -39,7 +39,7 @@ B=stbl/build/metal
 "$B/cache/cache_sim" drafts --trace rounds.trace --capacity 5120
 ```
 
-`--draft 3` runs three full rounds, printing each proposal, margin, accepted count and next main token. The stage file covers the prompt. The route file starts with `STBLDRAFT1 layers experts`. Each line that follows names `main` or `mtp`, a group-local layer and the expert IDs acquired together in first-use order. The simulator replays prompt, verify and draft acquisitions through one cold LRU and reports each group's hits and misses. It excludes hints and I/O timing. Existing fixed-width route files still use `cache_sim forwards`.
+`--draft 3` runs three full rounds, printing each proposal, margin, accepted count and next main token. The stage file covers the prompt. The route file starts with `STBLDRAFT1 layers experts`. Each line that follows names `main` or `mtp`, a group-local layer and the expert IDs acquired together in first-use order. The last line is `end` and the number of those lines; `cache_sim drafts` refuses a file without it as cut short. The simulator replays prompt, verify and draft acquisitions through one cold LRU and reports each group's hits and misses. It excludes hints and I/O timing. Existing fixed-width route files still use `cache_sim forwards`.
 
 ### Against Transformers
 

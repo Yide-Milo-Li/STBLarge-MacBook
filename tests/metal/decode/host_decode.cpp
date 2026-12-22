@@ -178,6 +178,7 @@ int main(int argc, char **argv) {
     StageFile file;
     if (!file.open(out_path, stages, err)) fail(err);
     std::ofstream trace;
+    uint64_t trace_rows = 0;
     if (!routes.empty()) {
         if (std::ifstream(routes)) fail("route file already exists");
         trace.open(routes);
@@ -185,6 +186,7 @@ int main(int argc, char **argv) {
         trace << "STBLDRAFT1 " << shape.qsa.size() << ' ' << shape.experts << '\n';
         decoder.set_route_sink([&](uint32_t group, uint32_t layer, const std::vector<uint32_t> &experts) {
             stbl::metal::cache::DraftReplay::record(trace, group, layer, experts);
+            ++trace_rows;
         });
     }
     StepResult result;
@@ -237,6 +239,7 @@ int main(int argc, char **argv) {
         printf(" accepted %zu next %d\n", keep - 1, result.next);
     }
     if (trace.is_open()) {
+        stbl::metal::cache::DraftReplay::finish(trace, trace_rows);
         trace.close();
         if (!trace) fail("cannot write " + routes);
     }

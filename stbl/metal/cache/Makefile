@@ -102,11 +102,13 @@ endef
 # Last, the candidates script (sim_candidates.py) over three synthetic traces.
 define RUN_SIM_TESTS
 	"$(1)/test_sim" --tmp "$(BUILD_DIR)/tmp"
-	printf 'STBLDRAFT1 2 4\nmain 0 1 2\nmtp 0 1\nmain 0 3 1\nmtp 0 1 2\n' > "$(BUILD_DIR)/tmp/draft.trace"
+	printf 'STBLDRAFT1 2 4\nmain 0 1 2\nmtp 0 1\nmain 0 3 1\nmtp 0 1 2\nend 4\n' > "$(BUILD_DIR)/tmp/draft.trace"
 	"$(1)/cache_sim" drafts --trace "$(BUILD_DIR)/tmp/draft.trace" --capacity 3 --json "$(BUILD_DIR)/tmp/draft.json"
 	python3 -c 'import json; assert json.load(open("$(BUILD_DIR)/tmp/draft.json")) == dict(capacity=3,main_hits=1,main_misses=3,draft_hits=1,draft_misses=2)'
-	printf 'mtp 1 0\n' >> "$(BUILD_DIR)/tmp/draft.trace"
-	"$(1)/cache_sim" drafts --trace "$(BUILD_DIR)/tmp/draft.trace" --capacity 3 && exit 1 || test $$? -eq 1
+	set -e; for bad in 'mtp 1 0\nend 1\n' 'main 0 1 2\nmain 1 3\n' 'main 0 1 2\nmain 1 3\nend 1\n' 'main 0 1 2\nend 1\nmain 1 3\n' 'end 0\n'; do \
+		printf "STBLDRAFT1 2 4\n$$bad" > "$(BUILD_DIR)/tmp/draft-bad.trace"; \
+		if "$(1)/cache_sim" drafts --trace "$(BUILD_DIR)/tmp/draft-bad.trace" --capacity 3; then echo "accepted: $$bad" >&2; exit 1; else test $$? -eq 1; fi; \
+	done
 	"$(1)/trace_tool" synth --out "$(BUILD_DIR)/tmp/sim.trace" --shape 4,32,4 --prefill 3 --decode 120 --seed 5
 	"$(1)/cache_sim" forwards --trace "$(BUILD_DIR)/tmp/sim.trace" --capacities 32,64,128 --json "$(BUILD_DIR)/tmp/forwards.json"
 	python3 -c 'import json; r=json.load(open("$(BUILD_DIR)/tmp/forwards.json"))["runs"]; assert len(r)==24 and all(x["pairs"] == 1920 and x["misses"] <= x["unique"] <= x["pairs"] for x in r)'
