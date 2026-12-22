@@ -258,10 +258,15 @@ template <class F>
 void pf_par(int threads, int n, F f) {
     std::vector<std::thread> th;
     const int per = (n + threads - 1) / threads;
-    for (int a = 0; a < n; a += per)
-        th.emplace_back([&, a] {
-            for (int j = a; j < std::min(n, a + per); j++) f(j);
-        });
+    int a = 0;
+    try {
+        for (; a < n; a += per)
+            th.emplace_back([&, a] {
+                for (int j = a; j < std::min(n, a + per); j++) f(j);
+            });
+    } catch (const std::system_error &) {  // (a limit on threads: the ranges without one on this thread)
+        for (; a < n; a++) f(a);
+    }
     for (auto &t : th) t.join();
 }
 
