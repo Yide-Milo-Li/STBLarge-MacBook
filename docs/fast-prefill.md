@@ -73,8 +73,11 @@ speeds, are in [nemochonk.md](nemochonk.md#stbl_pf_fast).
 
 Every mode, mode 0 included, takes a set of parts that give the mode's own output bit for bit. Each part acts in the modes whose
 kernels it builds on. On DeepSeek-V4.1 every mode makes fewer passes over the residual stream, reads each distinct
-Engram row once, reads embedding rows on several threads, and computes in each layer only the rows that a later layer, the
-state or the heads read. Modes 0 to 3 take a faster kernel for the exact attention; faster kernels for the routed experts come
+Engram row once, and reads embedding rows on several threads. A layer can also compute only the rows that a later layer,
+the state or the heads read. Modes 11 and 12 always do so; modes 0 to 10 do so once the request has used at least as
+many experts as the expert cache has slots. Until then they compute every row, so that the experts of all rows stay
+cached for the decoding.
+Modes 0 to 3 take a faster kernel for the exact attention; faster kernels for the routed experts come
 in from mode 4, for the FP8 linears from mode 7, and for the attention from mode 9. Hy4 takes the Engram part, and every MoE
 model picks its experts on host threads while the GPU runs on.
 
