@@ -5,10 +5,8 @@ import math
 from pathlib import Path
 
 
-def estimate(run, prices, acceptance, tail=0):
-    # A rejected suffix still reads its experts. The main model contributes one
-    # token even when it rejects the very first draft.
-    width, windows = run["width"], run["windows"]
+def expected_tokens(width, acceptance, windows=1, tail=0):
+    """One guaranteed token plus the probability of reaching each accepted depth."""
     if not 1 <= width <= 8 or not windows or not 0 <= tail < width or len(acceptance) < width - 1:
         raise ValueError("bad window count, width or acceptance curve")
     saved = reach = 1.0
@@ -17,6 +15,13 @@ def estimate(run, prices, acceptance, tail=0):
             raise ValueError("acceptance must be in [0,1]")
         reach *= p
         saved += reach * (1 - int(0 < tail <= depth) / windows)
+    return saved
+
+
+def estimate(run, prices, acceptance, tail=0):
+    # A rejected suffix still reads its experts.
+    width, windows = run["width"], run["windows"]
+    saved = expected_tokens(width, acceptance, windows, tail)
 
     def average(times):
         full = times[width - 1]
