@@ -79,11 +79,11 @@ class Client:
         with closing(HTTPConnection(HOST, self.port, timeout=self.timeout)) as conn:
             conn.request("POST", CHAT, json.dumps(body).encode(), {"Content-Type": "application/json"})
 
-    def cut_short(self, body):
-        """Promise more body than is sent, then end the sending side only."""
+    def declared_length(self, body, length):
+        """End the sending side after the supplied bytes, even for an invalid length."""
         with closing(HTTPConnection(HOST, self.port, timeout=self.timeout)) as conn:
             conn.putrequest("POST", CHAT)
-            conn.putheader("Content-Length", str(len(body) + 100))
+            conn.putheader("Content-Length", str(length))
             conn.endheaders(body)
             conn.sock.shutdown(socket.SHUT_WR)
             with conn.getresponse() as response:
@@ -163,13 +163,16 @@ def user(text):
 
 
 def refused(client, mock):
-    status, reply = client.cut_short(b'{"messages":')
+    status, reply = client.declared_length(b'{"messages":', 100)
     assert status == 400 and reply["error"]["message"] == "bad JSON", (status, reply)
+    status, reply = client.declared_length(b"", -1)
+    assert status == 400 and "Content-Length" in reply["error"]["message"], (status, reply)
     # The mock checkpoint has every vision file, so only the library can refuse.
     # A real one may be text only, and the server then names the missing files.
     no_images = "stbl_qv_open" if mock else "images: "
     image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
-    for body, why in [(b'{"messages":', "bad JSON"), (b"\xff", "UTF-8"), ({"messages": "no"}, "messages required"),
+    for body, why in [(b'{"messages":', "bad JSON"), (b"\xff", "UTF-8"), (b"[]", "JSON object"),
+                      (b"null", "JSON object"), ({"messages": "no"}, "messages required"),
                       ({"messages": [user("hi")], "max_tokens": 0}, "max_tokens"),
                       ({"messages": [user("hi")], "max_tokens": CTX}, "maximum context length"),
                       ({"messages": [user([image])]}, no_images)]:

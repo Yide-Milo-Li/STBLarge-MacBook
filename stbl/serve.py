@@ -2599,6 +2599,9 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:  # (the body's end is not known: the connection closes after the reply)
             self.close_connection = True
             return self.fail(400, f"Content-Length {self.headers.get('Content-Length', '')[:40]!r} is not a number")
+        if n < 0:  # read(-1) would wait for EOF on a persistent connection.
+            self.close_connection = True
+            return self.fail(400, "Content-Length must be nonnegative")
         if self.refused(n):  # before the body is read: a client without the key sends no body into memory
             return
         if n > self.max_body:
@@ -2615,6 +2618,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.fail(400, f"the request body is not UTF-8, the encoding JSON is exchanged in (RFC 8259): {e.reason} at byte {e.start}")
         except (ValueError, RecursionError):  # RecursionError: nested past Python's limit
             return self.fail(400, "bad JSON")
+        if not isinstance(req, dict):
+            return self.fail(400, "the request body must be a JSON object")
         if not self.gate():
             return
         eng, path = self.eng, self.path.split("?")[0]
