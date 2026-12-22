@@ -14,9 +14,10 @@ traces came from, with their lookup counts and times. NAME is a trace's key in i
   2. Replays it as its capture ran (the archive's capacity, LRU, no prefetch, every record from an
      empty cache) and compares the simulator's misses and evictions with the device's. They must
      be equal: the candidates below are only as good as that agreement.
-  3. Sweeps every policy, prefetch mode and capacity over two windows: "steady", the decode
-     records after the prompt and a warm-up, and "cold", the prompt and the first decode tokens
-     from an empty cache, which is what a benchmark sample in its own process runs.
+  3. Sweeps every policy, prefetch mode and capacity over three windows: "steady", the decode
+     records after the prompt and a warm-up; "prompt", the prompt from an empty cache; and
+     "cold", the first decode tokens after it. A benchmark sample in its own process runs the
+     last two.
   4. Replays the BF16 question: fewer slots of 6,291,456 bytes in the memory of an F11 capacity.
 Per-layer counts stay in the sweep reports under DIR; the summary holds one row a run and the
 SHA-256 of each report. It names no local path.
@@ -29,12 +30,16 @@ milliseconds a token, both taken from the archive's runs without prefetch:
 A run's cost is wait x demand misses + gpu x (demand misses + prefetch reads), a token. For a
 prefetch mode this takes every prefetched read to land before its layer, so its gain over the
 baseline is an upper bound. A run of another slot size scales both costs by the bytes of a read.
+The prompt has counts and no cost: the simulator and the captures feed it one position at a time,
+and the engine library feeds up to 8 in one forward, whose layers wait once for all their reads.
 
 Candidates are single changes to the baseline (the archive's capacity, LRU, no prefetch): another
 policy, a prefetch mode, another capacity up to --max-capacity. A change is a candidate when its
-gain, averaged over the traces, reaches the noise of a timing session in at least one window; of
-each kind the one with the largest gain over both windows is kept, so there are at most three.
-Belady, the oracle and capacities above --max-capacity are reported as bounds only.
+gain, averaged over the traces, reaches the noise of a timing session in the steady or the cold
+window; of each kind the one with the largest gain over both is kept, so there are at most three.
+Belady, the oracle and capacities above --max-capacity are reported apart, never chosen. Belady is
+a bound for the policies' demand misses only in counts that start from an empty cache: the
+prompt's, and those of the prompt and the cold window together.
 
 `check` recomputes everything derived (costs, noise, candidates) from the summary's rows and the
 archive and compares, and checks that the rows add up. With the sweep reports of the run (--work)
@@ -58,7 +63,9 @@ POLICIES = ["lru", "tail", "belady"]
 BOUND_POLICIES = {"belady"}   # needs the future
 BOUND_PREFETCH = {"oracle"}   # needs the routes before they are computed
 BF16_SLOT_BYTES = 6291456     # a Qwen4-35B-A3B expert as three BF16 matrices
-WINDOWS = ["steady", "cold"]
+WINDOWS = ["steady", "cold"]  # the windows with a cost, on which the candidates rest
+PROMPT_LIMIT = ("The prompt's counts are for one position a forward, as the captures fed it. The engine library feeds up to 8 "
+                "positions in one forward, so they have no cost and no candidate rests on them.")
 
 
 class Refused(Exception):
@@ -129,6 +136,12 @@ def calibrate(archive):
 
 def key_of(row):
     return tuple(row[:4])
+
+
+def prompt_rows(whole, cold):
+    """The prompt's rows: a sweep that counts the prompt and the cold window, less the cold window."""
+    first = COLUMNS.index("tokens")
+    return [w[:first] + [x - y for x, y in zip(w[first:], c[first:])] for w, c in zip(whole, cold)]
 
 
 def label(key):
@@ -250,6 +263,7 @@ def run(a):
     summary = {
         "schema": SCHEMA,
         "schema_version": 1,
+        "prompt_limit": PROMPT_LIMIT,
         "decode_archive_sha256": sha256_lf(a.archive),
         "options": {"capacities": capacities, "max_capacity": a.max_capacity, "warmup_tokens": a.warmup, "cold_tokens": a.cold_tokens,
                     "lookahead": a.lookahead, "bf16_budgets": a.bf16_budgets, "bf16_slot_bytes": BF16_SLOT_BYTES},
@@ -293,11 +307,13 @@ def run(a):
         windows, reports = {}, {"capture": sha256_file(work("capture"))}
         runs = {
             "steady": ["--prefill", "warm", "--warmup", str(a.warmup)],
-            "cold": ["--prefill", "count", "--warmup", "0", "--limit", str(a.cold_tokens)],
+            "cold": ["--prefill", "warm", "--warmup", "0", "--limit", str(a.cold_tokens)],
+            "prompt": ["--prefill", "count", "--warmup", "0", "--limit", str(a.cold_tokens)],  # and the cold window
         }
         for window, options in runs.items():
             _, windows[window] = simulate(a.sim, ["sweep", "--trace", path, *matrix, *options], work(window))
             reports[window] = sha256_file(work(window))
+        windows["prompt"] = prompt_rows(windows["prompt"], windows["cold"])
         # The memory of an F11 capacity holds this many BF16 slots.
         slot_bytes = windows["steady"][0][COLUMNS.index("slot_bytes")]
         bf16 = [budget * slot_bytes // BF16_SLOT_BYTES for budget in a.bf16_budgets]
@@ -361,6 +377,7 @@ def check(a):
     need(s.get("schema") == SCHEMA and s.get("schema_version") == 1, "not a cache-sim-candidates summary")
     need(s["decode_archive_sha256"] == sha256_lf(a.archive), "the summary was made from another decode archive")
     need(s["columns"] == COLUMNS, "the summary's columns are not this script's")
+    need(s["prompt_limit"] == PROMPT_LIMIT, "the summary does not say what the prompt's counts leave out")
     need(same(s["calibration"], calibrate(archive)), "the calibration is not what the archive's runs give")
     o, b = s["options"], s["baseline"]
     need(b == {"policy": "lru", "prefetch": "none", "prefetch_n": 0, "capacity": archive["switches"]["capacity"]},
@@ -378,9 +395,9 @@ def check(a):
              (v["positions"], v["device_misses"], v["device_evictions"]), f"{name}: the simulator did not reproduce the device's counts")
         need(v["positions"] == t["prefill_records"] + t["decode_records"], f"{name}: the capture ran other positions than the trace holds")
         per_token = t["layers"] * t["top_k"]
-        tokens = {"steady": t["decode_records"] - o["warmup_tokens"], "cold": t["prefill_records"] + o["cold_tokens"]}
+        tokens = {"steady": t["decode_records"] - o["warmup_tokens"], "cold": o["cold_tokens"], "prompt": t["prefill_records"]}
         tokens["bf16"] = tokens["steady"]
-        need(list(t["windows"]) == WINDOWS + ["bf16"], f"{name}: not the windows steady, cold and bf16")
+        need(list(t["windows"]) == WINDOWS + ["prompt", "bf16"], f"{name}: not the windows steady, cold, prompt and bf16")
         slot_bytes = set()
         for window, rows in t["windows"].items():
             runs = {}
@@ -405,22 +422,26 @@ def check(a):
             need(list(runs) == matrix, f"{name} {window}: not the whole sweep in its order")
             slot_bytes |= {r["slot_bytes"] for r in runs.values()}
             need(len(slot_bytes) == 1, f"{name}: runs of more than one slot size")
-            for m, n in modes:
-                for c in o["capacities"]:
-                    # Belady is optimal for demand reads alone.
-                    if m == "none":
-                        need(all(runs[("belady", m, n, c)]["demand_misses"] <= runs[(p, m, n, c)]["demand_misses"] for p in POLICIES),
-                             f"{name} {window}: belady misses more than another policy at {c}")
         if a.work:
             for part, digest in t["reports_sha256"].items():
                 path = os.path.join(a.work, f"{name}-{part}.json")
                 need(os.path.exists(path) and sha256_file(path) == digest, f"{name}: the {part} report is not the one the summary was made from")
                 if part != "capture":
-                    need(reduce_report(path)[1] == t["windows"][part], f"{name}: the {part} rows are not the report's")
+                    rows = reduce_report(path)[1]
+                    if part == "prompt":
+                        rows = prompt_rows(rows, t["windows"]["cold"])
+                    need(rows == t["windows"][part], f"{name}: the {part} rows are not the report's")
         need(sorted(t["reports_sha256"]) == sorted(["capture", *t["windows"]]), f"{name}: not one report a replay")
-        # The capture's replay is the cold window's baseline run, cut short.
-        need(t["windows"]["cold"][matrix.index(tuple(b[c] for c in COLUMNS[:4]))][COLUMNS.index("demand_misses")] <= v["simulated_misses"],
-             f"{name}: the cold window misses more than the whole capture")
+        # The prompt and the cold window are one replay from an empty cache.
+        misses = COLUMNS.index("demand_misses")
+        first = {key_of(p): p[misses] + r[misses] for p, r in zip(t["windows"]["prompt"], t["windows"]["cold"])}
+        # The capture's replay is its baseline run, longer.
+        need(first[tuple(b[c] for c in COLUMNS[:4])] <= v["simulated_misses"], f"{name}: the first windows miss more than the whole capture")
+        # Belady's pick is optimal for demand reads alone and for counts that start with the cache
+        # empty. After a warm-up another policy can miss less: it paid for that during the warm-up.
+        for c in o["capacities"]:
+            need(all(first[("belady", "none", 0, c)] <= first[(p, "none", 0, c)] for p in POLICIES),
+                 f"{name}: belady misses more than another policy from an empty cache at {c}")
     need(len({(t["layers"], t["experts"], t["top_k"]) for t in s["traces"].values()}) == 1, "the traces are of different shapes")
     chosen = choose(s)
     for part in ("candidates", "bounds", "combined", "bf16_gain_ms"):
@@ -459,6 +480,12 @@ def table(s):
             name_gains = ", ".join("%+.2f" % g[name] for name in names)
             out.append(f"| {label(key)}{' (baseline)' if key == base else ''} | {per(lambda r: r[col['demand_misses']])} | "
                        f"{per(lambda r: r[col['demand_misses']] + r[col['prefetch_reads']])} | {name_gains} | {g['mean']:+.2f} |")
+    out += ["", f"Window prompt: demand misses and reads of the whole prompt ({', '.join(names)}). {s['prompt_limit']}", "",
+            "| Policy, prefetch, capacity | Demand misses | Reads |", "|---|---:|---:|"]
+    for rows in zip(*(s["traces"][name]["windows"]["prompt"] for name in names)):
+        demand = ", ".join(f"{r[col['demand_misses']]:,}" for r in rows)
+        reads = ", ".join(f"{r[col['demand_misses']] + r[col['prefetch_reads']]:,}" for r in rows)
+        out.append(f"| {label(key_of(rows[0]))}{' (baseline)' if key_of(rows[0]) == base else ''} | {demand} | {reads} |")
     out += ["", "BF16 slots in the memory of an F11 capacity, window steady (LRU, no prefetch): demand misses and MB read a token, "
             "and the gain in read cost against the F11 capacity:", "",
             "| F11 slots | BF16 slots | Demand misses | MB read | Gain | Mean |", "|---:|---:|---:|---:|---:|---:|"]
@@ -497,7 +524,7 @@ def main():
     r.add_argument("--capacities", type=numbers, default=[2048, 3072, 4096, 5120, 6144, 6857])
     r.add_argument("--max-capacity", type=int, default=6144, help="the most slots a candidate may take")
     r.add_argument("--warmup", type=int, default=200, help="decode tokens before the steady window")
-    r.add_argument("--cold-tokens", type=int, default=512, help="decode tokens of the cold window")
+    r.add_argument("--cold-tokens", type=int, default=512, help="decode tokens after the prompt in the cold window")
     r.add_argument("--lookahead", type=numbers, default=[8, 16, 28])
     r.add_argument("--bf16-budgets", type=numbers, default=[5120, 6144, 6857], help="F11 capacities whose memory BF16 slots get")
     r.add_argument("--jobs", type=int, default=os.cpu_count() or 1)

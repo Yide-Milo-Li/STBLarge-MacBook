@@ -8,7 +8,7 @@
 //
 // The replay starts cold at the first decode record and takes each decode record's layers in
 // order. With PrefillMode::kWarm or kCount it starts cold at the trace's first record instead and
-// takes the prefill records the same way, one position at a time, as the Metal engine feeds a
+// takes the prefill records the same way, one position at a time, as a capture feeds its
 // prompt; kCount also counts them. At layer L of a token:
 //   1. The prefetches issued for L settle. A routed one is a prefetch hit. An unrouted one is
 //      wasted; under lru and tail it moves to the least recently used end, as the CUDA engine's
@@ -37,8 +37,8 @@
 //           first `tail` evictable slots, ties to the less recently used, stopping at a count of 0.
 //           A held slot is passed over like a pinned one.
 //   belady  the slot whose next use in the trace is farthest away, never used again first, ties
-//           to the less recently used. Optimal for demand reads alone; with a prefetch mode it is
-//           a reference, not a bound.
+//           to the less recently used. Optimal for demand reads alone, counted from the first
+//           record replayed; after a warm-up or with a prefetch mode it is a reference, not a bound.
 //
 // Prefetch modes, the guess for layer L + 1 while layer L runs:
 //   none       no prefetch.

@@ -131,10 +131,11 @@ def main():
     for name, t in summary["traces"].items():
         expect(t["validation"]["match"] and t["validation"]["simulated_misses"] == archive["traces"][name]["capture"]["misses"],
                f"{name}: the capture counts")
-        expect([len(t["windows"][w]) for w in ("steady", "cold", "bf16")] == [3 * 5 * 5, 3 * 5 * 5, 3], f"{name}: the sweep's size")
+        expect([len(t["windows"][w]) for w in ("steady", "cold", "prompt", "bf16")] == [3 * 5 * 5] * 3 + [3], f"{name}: the sweep's size")
         slots = [row[3] for row in t["windows"]["bf16"]]
         expect(slots == [41, 55, 66], f"{name}: the BF16 slot counts")  # 60, 80 and 95 x 4,374,528 / 6,291,456, rounded down
-        expect(t["windows"]["cold"][0][5] == t["prefill_records"] + 100 and t["windows"]["steady"][0][5] == 250, f"{name}: the windows' tokens")
+        expect([t["windows"][w][0][5] for w in ("steady", "cold", "prompt")] == [250, 100, t["prefill_records"]], f"{name}: the windows' tokens")
+    expect("one position a forward" in summary["prompt_limit"], "the summary says what the prompt's counts leave out")
     kinds = [e["kind"] for e in summary["candidates"]]
     expect(len(kinds) == len(set(kinds)) <= 3 and set(kinds) <= {"policy", "prefetch", "capacity"}, "at most one candidate a kind")
     for e in summary["candidates"]:
@@ -184,6 +185,22 @@ def main():
         with open(report, encoding="utf-8") as f:
             return json.load(f)["runs"][0]["hits"]
 
+    # The cold window counts what follows the prompt, the prompt window the prompt: the two together
+    # are the replay of both from an empty cache, whatever the policy and the prefetch mode.
+    def counted(prefill, policy, prefetch):
+        report = os.path.join(tmp, f"first-{prefill}.json")
+        subprocess.run([a.sim, "run", "--trace", traces["long"], "--capacity", str(CAPACITY), "--policy", policy, "--prefetch", prefetch,
+                        "--prefill", prefill, "--warmup", "0", "--limit", "100", "--json", report], check=True, capture_output=True)
+        with open(report, encoding="utf-8") as f:
+            counts = json.load(f)["runs"][0]
+        return [counts[c] for c in summary["columns"][5:]]
+
+    for policy, prefetch, key in (("lru", "none", base_key), ("tail", "lookahead:4", ("tail", "lookahead", 4, CAPACITY))):
+        cold, prompt = row_of("long", "cold", key)[5:], row_of("long", "prompt", key)[5:]
+        expect(cold == counted("warm", policy, prefetch), f"{policy}, {prefetch}: the cold window counts the decode tokens alone")
+        expect([p + c for p, c in zip(prompt, cold)] == counted("count", policy, prefetch) and prompt[3] > 0,
+               f"{policy}, {prefetch}: the prompt's counts")
+
     expect(tail_hits("warm") != tail_hits("skip"), "the long trace's prompt changes nothing: the test cannot tell the modes apart")
     expect(row_of("long", "steady", ("tail", "none", 0, CAPACITY))[6] == tail_hits("warm"), "the steady window replays the prompt")
 
@@ -198,7 +215,7 @@ def main():
     expect(done.returncode == 0, f"check without the reports failed: {done.stderr.strip()}")
     done = call("table", out)
     expect(done.returncode == 0 and "| lru, none, 60 (baseline) |" in done.stdout and "| 80 | 55 |" in done.stdout and
-           "| 95 | 66 |" in done.stdout and "not swept" in done.stdout, "the table")
+           "| 95 | 66 |" in done.stdout and "not swept" in done.stdout and summary["prompt_limit"] in done.stdout, "the table")
 
     # Tamperings of the summary, each refused for its reason.
     def tampered(edit, fragment, what, with_work=False):
@@ -224,17 +241,27 @@ def main():
              "a hit turned into a miss in a row no candidate reads", with_work=True)
     tampered(row_edit("cold", 3, 5, 1), "tokens counted", "a token added")
     tampered(row_edit("steady", 0, 10, 1), "prefetch reads do not add up", "a prefetch read no count explains")
-    # Row 20 is lru, oracle, 40; row 50 is belady, none, 40, set to one miss more than lru's row 0.
+    # Row 20 is lru, oracle, 40.
     tampered(lambda s: (row_edit("steady", 20, 10, 1)(s), row_edit("steady", 20, 11, 1)(s)), "the oracle wasted a read", "a wasted oracle read")
     tampered(row_edit("steady", 0, 9, 100000), "stalled layers do not go with the misses", "more stalled layers than misses")
     tampered(row_edit("steady", 0, 12, 100000), "more evictions than reads", "more evictions than reads")
 
-    def belady_worse(s):
-        rows = chat(s)["windows"]["steady"]
-        extra = rows[0][8] + 1 - rows[50][8]
-        rows[50][8] += extra
-        rows[50][6] -= extra
-    tampered(belady_worse, "belady misses more", "belady above lru")
+    # Row 50 is belady, none, 40, set to one miss more than lru's row 0. The prompt starts from an
+    # empty cache, where belady is a bound. The steady window follows a warm-up, where it is not.
+    def belady_worse(window):
+        def edit(s):
+            rows, cold = chat(s)["windows"][window], chat(s)["windows"]["cold"]
+            extra = rows[0][8] + 1 - rows[50][8] + (cold[0][8] - cold[50][8] if window == "prompt" else 0)
+            rows[50][8] += extra
+            rows[50][6] -= extra
+        return edit
+    tampered(belady_worse("prompt"), "belady misses more", "belady above lru from an empty cache")
+    after_warmup = copy.deepcopy(summary)
+    belady_worse("steady")(after_warmup)
+    write(os.path.join(tmp, "after-warmup.json"), after_warmup)
+    done = call("check", "--archive", archive_path, os.path.join(tmp, "after-warmup.json"))
+    expect(done.returncode == 0, f"belady above lru after a warm-up: {done.stderr.strip()}")
+    tampered(lambda s: s.update(prompt_limit=""), "what the prompt's counts leave out", "the prompt's limit dropped")
     tampered(lambda s: chat(s)["windows"].pop("bf16"), "not the windows", "a window dropped")
     tampered(lambda s: s["columns"].reverse(), "columns", "other columns")
     tampered(lambda s: s["traces"]["code"].update(top_k=2), "do not add up", "another shape")
@@ -249,8 +276,10 @@ def main():
              "reads without a prefetch mode", "a prefetch hit without a prefetch mode")
     tampered(row_edit("steady", 3, 4, 1), "more than one slot size", "another slot size in the sweep")
     tampered(lambda s: chat(s)["reports_sha256"].pop("cold"), "not one report a replay", "a report's digest dropped")
-    tampered(lambda s: (row_edit("cold", 1, 8, 100000)(s), row_edit("cold", 1, 6, -100000)(s)), "cold window misses more",
-             "more cold misses than the capture has")
+    tampered(lambda s: (row_edit("prompt", 1, 8, 100000)(s), row_edit("prompt", 1, 6, -100000)(s)), "first windows miss more",
+             "more misses in the first windows than the capture has")
+    tampered(lambda s: (row_edit("prompt", 35, 6, -1)(s), row_edit("prompt", 35, 8, 1)(s)), "the prompt rows are not the report's",
+             "a hit turned into a miss in the prompt", with_work=True)
     tampered(lambda s: s["traces"]["code"].update(experts=64), "different shapes", "a trace of another shape")
     tampered(lambda s: chat(s)["windows"]["steady"].pop(), "not the whole sweep", "a run dropped")
     tampered(lambda s: chat(s)["windows"]["steady"].reverse(), "not the whole sweep", "the sweep reordered")

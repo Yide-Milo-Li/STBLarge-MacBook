@@ -18,7 +18,7 @@
 //
 // --prefill says what happens to the trace's prefill records, the prompt's positions. skip (the
 // default) starts cold at the first decode record. warm replays them first, one position at a
-// time as the Metal engine feeds a prompt, and counts none of them. count also counts them, with
+// time as a capture feeds its prompt, and counts none of them. count also counts them, with
 // the warm-up taken from the trace's first record: `--prefill count --warmup 0` gives the lookups
 // of a capture run of the Metal decoder from an empty cache. --limit replays only the trace's
 // first N decode records, after all of its prefill records. --slot-bytes sets the bytes one read
