@@ -85,8 +85,18 @@ bool encode_hc_mix_columns(const Dispatcher &d, CommandBatch &batch, const Model
     }
     const auto at = [&](uint64_t offset) { return DeviceSpan{v.scratch.buffer, v.scratch.offset_bytes + offset}; };
     const uint32_t all = s.streams * s.hidden;
+    // On the M5 Pro the mixer's paired projections run faster one position at a
+    // time than as a shared weight read (161 against 423 us for seven positions).
+    // They write disjoint vectors, so the concurrent encoder still overlaps them.
     const auto project = [&](uint32_t rows, uint32_t k, DeviceSpan weights, DeviceSpan input, DeviceSpan output) {
-        return encode_gemv_columns(d, batch, {rows, k, weights, input, output, {}}, columns, err);
+        if (!projection_uses_pairs(d, rows, k))
+            return encode_gemv_columns(d, batch, {rows, k, weights, input, output, {}}, columns, err);
+        for (uint32_t c = 0; c < columns; ++c) {
+            const DeviceSpan x{input.buffer, input.offset_bytes + uint64_t{c} * k * 2};
+            const DeviceSpan y{output.buffer, output.offset_bytes + uint64_t{c} * rows * 2};
+            if (!encode_projection(d, batch, rows, k, weights, x, y, err)) return false;
+        }
+        return true;
     };
     if (!project(s.lowrank, all, v.weights.down, v.n, at(lay.down))) return false;
     if (inject && !project(s.streams, all, v.weights.inject, v.n, at(lay.inject))) return false;

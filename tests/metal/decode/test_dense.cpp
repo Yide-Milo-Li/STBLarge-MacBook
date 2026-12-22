@@ -396,7 +396,9 @@ void column_site(Dispatcher &d, const ModelShape &s, Site site, uint32_t width, 
             REQUIRE(encode_hc_norm_columns(d, batch, s, next, n, err));
             REQUIRE(encode_hc_combine_norm_columns(d, batch, s, fused, n, err));
         }
-        check(batch.dispatches() == (wb ? 9u : 5u), label + " dispatch count");
+        // Paired mixer projections take one dispatch per position.
+        const uint32_t each = projection_uses_pairs(d, s.lowrank, static_cast<uint32_t>(all)) ? n : 1;
+        check(batch.dispatches() == (wb ? 6 + 3 * each : 3 + 2 * each), label + " dispatch count");
         REQUIRE(d.commit(batch, err));
         REQUIRE(d.wait(batch, timing, err));
         for (uint32_t c = 0; c < n; ++c) {
