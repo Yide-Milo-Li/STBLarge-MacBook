@@ -223,6 +223,7 @@ class QwMtp final : public Drafter {
         pend_n = 0, carry_pos = -1, anchor = -1, carry_done = false, ctx_pending = false;
         lab_steps = lab_n = 0;
     }
+    int unwritten() const override { return carry_done ? -1 : carry_pos; }  // the carry's: written once its next token is known
     void pf_end(stbl_model *m, PfState &p, int n) override;
     void blocks(stbl_model *m, int token, int n, int shift) override {
         if (shift || n < 1 || n > drafts) throw std::runtime_error("mtp: drafts come one at a time from the newest kept position");
