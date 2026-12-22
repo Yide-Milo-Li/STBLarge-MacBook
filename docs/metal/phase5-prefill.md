@@ -29,7 +29,7 @@ The budget excludes allocator overhead, per-operator temporaries, weights, persi
 Run from the repository root with a C++17 compiler. The [tests](../../tests/metal/decode/test_prefill.cpp) ran on x86-64 Linux under WSL2 with g++ 13.
 
 ```sh
-make -C stbl/metal/engine -f Makefile -f ../../../tests/metal/decode/prefill.mk CXX=g++ -j2 test-prefill test-prefill-sanitize
+make -C stbl/metal/engine CXX=g++ -j2 test-prefill test-prefill-sanitize
 ```
 
 The four-layer fixture compares spans of 1, 7, 8, 9, 11, 12, 13, 16, 17, 19 and 41 positions with consecutive forwards of eight and a short final forward when needed. The span of 19 uses 512 hidden columns. At 256 the two norm orders agree on every stream the n-gram layer leaves in this fixture, so the narrower cases cannot detect a swapped order there. It checks every recorded stage by position, every logit and greedy token, MTP hints before saving, the state CRC32C and full bytes, and seven draft predictions when enabled. Both the live and the reloaded decoder then run five more positions as one forward, roll it back to the last prompt position, repeat it keeping two positions, and take three single steps. The cases include a partially rolled-back prefix, both draft norm layouts and the eager arithmetic.

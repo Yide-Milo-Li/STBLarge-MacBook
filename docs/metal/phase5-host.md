@@ -59,6 +59,25 @@ Transformers runs the row made from the main streams of position p at position p
 
 ## Host verification
 
+Run the five Phase 5 checks together from the repository root with Python 3.12, the runtime packages and a C++17 compiler. The HTTP test binds a temporary loopback port. The suite tests start child processes and use a temporary Git repository.
+
+```sh
+make -C stbl/metal/engine CXX=g++ test-phase5-host
+make -C stbl/metal/engine CXX=g++ test-prefill-sanitize
+```
+
+| Check | What the host tests exercise |
+| --- | --- |
+| [HTTP server](phase5-server-http.md) | Streaming, reconnects, saved sessions and seeded output with drafts off and on |
+| [Draft experiment](phase5-draft-experiment.md) | Acceptance by depth, logit bits, state and the cost of verification |
+| [Layer-wise prefill](phase5-prefill.md) | CPU reference and slot simulation against forwards of eight |
+| [Capacity scan](phase5-capacity.md) | Main and MTP slot budgets, pressure signals and stop conditions |
+| [Paired suite](phase5-suite.md) | Check 2 and all 13 Check 3 samples with a stand-in engine, including interrupted runs |
+
+On Apple Silicon, `make -C stbl/metal/engine check3 CKPT="$CKPT" BENCH="$BENCH" FULL_SESSION="$FULL"` runs the full paired suite and requires valid timing. Use absolute paths to the local checkpoint, prepared inputs and a new output directory. See the [suite instructions](phase5-suite.md) for installation, timing exclusions and resume. Host timings do not establish Metal throughput.
+
+### Individual checks
+
 Run from the repository root with C++17, Python and the project's Python runtime dependencies. These ran on Linux under WSL with g++ 13. The cache Makefile builds with `clang++` unless `CXX` is given, and the Mac's clang has not built this code.
 
 ```sh

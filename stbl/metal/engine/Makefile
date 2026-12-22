@@ -1,7 +1,7 @@
 STBL := ../..
 # The session tests deliberately detect sibling measurements, including the
 # stand-ins used by other goals. Keep the busy-machine check enabled.
-ifneq ($(filter test-session test-suite-session test-faults,$(MAKECMDGOALS)),)
+ifneq ($(filter test-phase5-host test-session test-suite-session test-suite-check3 test-faults check1 check2 check3,$(MAKECMDGOALS)),)
 .NOTPARALLEL:
 endif
 BUILD := ../../build/metal/decode
@@ -34,7 +34,7 @@ DECODER := $(DECODE) $(addprefix $(MODEL)/,decoder.cpp forward.cpp gated_residua
 .PHONY: test-host test-metal test-guards test-sanitize test-stage test-stage-sanitize converters test-reference \
     test-reference-sanitize test-reference-compare test-dense test-rows test-rows-sanitize decode test-faults faults-run \
     test-api install test-session resident-session test-capacity-script test-resident \
-    test-suite-entry test-suite-session test-suite-check3 check1 check2
+    test-suite-entry test-suite-session test-suite-check3 check1 check2 check3
 $(BUILD):
 	mkdir -p "$@"
 
@@ -89,6 +89,12 @@ $(BUILD)/host_draft.so: $(TEST)/host_draft_api.cpp $(REFERENCE) $(HEADERS) Makef
 test-draft-entry: $(BUILD)/host_draft.so $(BUILD)/test_host_decode $(BUILD)/host_decode
 	$(MAKE) -C ../cache ../../build/metal/cache/cache_sim
 	python3 -B $(TEST)/test_draft_entry.py $(BUILD) ../../build/metal/cache/cache_sim
+
+.PHONY: test-draft-experiment
+test-draft-experiment: $(BUILD)/host_draft.so $(BUILD)/test_host_decode
+	mkdir -p "$(BUILD)/draft-experiment"
+	$(BUILD)/test_host_decode --draft "$(BUILD)/draft-experiment"
+	python3 -B $(TEST)/test_draft_experiment.py --lib "$(BUILD)/host_draft.so" --ckpt "$(BUILD)/draft-experiment"
 
 # The ordered host reference of the dense operations and the whole-token host decode.
 test-reference: $(BUILD)/test_dense_ref $(BUILD)/test_host_decode $(BUILD)/host_decode
@@ -291,6 +297,10 @@ test-state: $(BUILD)/test_api
 test-server-entry: | $(BUILD)
 	python3 -B $(TEST)/test_server_entry.py
 
+.PHONY: test-server-http
+test-server-http:
+	python3 -B $(TEST)/test_server_http.py --mock
+
 $(BUILD)/libstbl_metal.so: $(API) ../compute/dispatcher.mm $(HEADERS) $(DENSE_KERNELS) $(FORWARD_KERNELS) Makefile | $(BUILD)
 	$(CXX) $(FLAGS) -fobjc-arc -fPIC -shared $(API) ../compute/dispatcher.mm -framework Foundation -framework Metal -o "$@"
 
@@ -332,3 +342,16 @@ check2:
 	test -n "$(CKPT)" && test -n "$(BENCH)"
 	python3 -B $(TEST)/run_suite_session.py run --out "$(SESSION)" --bench "$(BENCH)" --model "$(CKPT)" $(ARGS)
 	python3 -B $(TEST)/run_suite_session.py check "$(SESSION)"
+
+# The full suite owns its output directory and always pairs drafts off and on.
+FULL_SESSION ?= $(abspath $(BUILD))/suite-full
+check3:
+	test -n "$(CKPT)" && test -n "$(BENCH)"
+	python3 -B $(TEST)/run_suite_session.py check3 --out "$(FULL_SESSION)" --bench "$(BENCH)" --model "$(CKPT)" $(ARGS)
+	python3 -B $(TEST)/run_suite_session.py check "$(FULL_SESSION)" --require-valid-timing
+
+include $(TEST)/prefill.mk
+
+.PHONY: test-phase5-host
+test-phase5-host: test-host test-reference test-prefill test-draft-entry test-draft-experiment \
+    test-server-entry test-server-http test-capacity-script test-suite-entry test-suite-session test-suite-check3

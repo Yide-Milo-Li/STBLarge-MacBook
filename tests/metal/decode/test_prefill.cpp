@@ -26,6 +26,7 @@ constexpr size_t kBlockHeader = alignof(std::max_align_t);
 // std::stable_sort takes its buffer from the nothrow form. A sanitizer runtime
 // has its own, so replace both.
 [[gnu::noinline]] void *operator new(size_t n, const std::nothrow_t &) noexcept {
+    if (n > SIZE_MAX - kBlockHeader) return nullptr;
     auto *block = static_cast<char *>(std::malloc(n + kBlockHeader));
     if (!block) return nullptr;
     std::memcpy(block, &n, sizeof n);
