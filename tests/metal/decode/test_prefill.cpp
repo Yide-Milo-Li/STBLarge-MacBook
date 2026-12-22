@@ -1,8 +1,11 @@
 // The oracle uses ordinary reversible forwards. Compare the committed pass
 // before a save or a draft has a chance to repair missing prompt rows.
+#include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <map>
+#include <new>
 #include <set>
 #include <tuple>
 
@@ -12,6 +15,40 @@
 
 using namespace stbl::models::qwen4_moe::metal;
 using namespace stbl::models::qwen4_moe::metal::reference;
+
+// Count the live heap bytes, so the scratch estimate answers to what a pass
+// really allocates. The size sits in front of each block, which still ends
+// where malloc's does. These decoders run on one thread. Inlined, the header
+// arithmetic trips GCC's array bounds warning.
+static size_t live_bytes = 0;
+constexpr size_t kBlockHeader = alignof(std::max_align_t);
+
+// std::stable_sort takes its buffer from the nothrow form. A sanitizer runtime
+// has its own, so replace both.
+[[gnu::noinline]] void *operator new(size_t n, const std::nothrow_t &) noexcept {
+    auto *block = static_cast<char *>(std::malloc(n + kBlockHeader));
+    if (!block) return nullptr;
+    std::memcpy(block, &n, sizeof n);
+    live_bytes += n;
+    return block + kBlockHeader;
+}
+
+void *operator new(size_t n) {
+    if (void *p = operator new(n, std::nothrow)) return p;
+    throw std::bad_alloc();
+}
+
+[[gnu::noinline]] void operator delete(void *p) noexcept {
+    if (!p) return;
+    auto *block = static_cast<char *>(p) - kBlockHeader;
+    size_t n;
+    std::memcpy(&n, block, sizeof n);
+    live_bytes -= n;
+    std::free(block);
+}
+
+void operator delete(void *p, size_t) noexcept { operator delete(p); }
+void operator delete(void *p, const std::nothrow_t &) noexcept { operator delete(p); }
 
 namespace {
 
@@ -29,10 +66,11 @@ ModelShape shape() {
 }
 
 struct Weights final : WeightSource {
+    const uint32_t hidden;
     std::map<std::string, std::vector<uint16_t>> tensors;
     int64_t mult[3] = {127, 853, 1013}, sizes[16], offsets[16];
 
-    Weights() {
+    explicit Weights(uint32_t width = 256) : hidden(width) {
         for (int i = 0; i < 16; ++i) sizes[i] = 7, offsets[i] = i * 8;
     }
     const int64_t *integers(const std::string &name, size_t n, std::string &) override {
@@ -123,7 +161,8 @@ void check_cache(const ModelShape &s, const Trace &expected, const std::map<int,
 }
 
 void compare(Weights &weights, size_t count, size_t width, size_t prefix, int draft, bool eager = false) {
-    const auto s = shape();
+    auto s = shape();
+    s.hidden = weights.hidden;
     std::string err;
     HostDecoder oracle, pass, restored;
     Hints hints[2];
@@ -187,6 +226,22 @@ void compare(Weights &weights, size_t count, size_t width, size_t prefix, int dr
             CHECK(!memcmp(&a[i].margin, &b[i].margin, sizeof(float)));
         }
     }
+    // The pass cannot be undone, but a forward on top of it can, back to the
+    // last prompt position. The rings and draft rows must hold there too.
+    for (size_t keep : {0, 2}) {
+        const int64_t next[] = {token, 5, s.eos, 40, 41};
+        std::vector<StepResult> chunk[3];
+        HostDecoder *decoders[] = {&oracle, &pass, &restored};
+        for (int i = 0; i < 3; ++i) {
+            CHECK(decoders[i]->forward(next, 5, chunk[i], nullptr, err) && decoders[i]->rollback(keep, err));
+            CHECK(decoders[i]->position() == int64_t(prefix + count + keep));
+        }
+        for (size_t j = 0; j < 5; ++j) {
+            same(chunk[0][j], chunk[1][j]);
+            same(chunk[0][j], chunk[2][j]);
+        }
+        if (keep) token = chunk[0][keep - 1].next;
+    }
     for (int j = 0; j < 3; ++j) {
         StepResult a, b, c;
         CHECK(oracle.step(token, a, nullptr, err) && pass.step(token, b, nullptr, err) && restored.step(token, c, nullptr, err));
@@ -237,8 +292,61 @@ void warm_passes() {
             }
         }
         if (round) CHECK(reused > 0);
+        // The next pass must not inherit rows from a proposal nobody verified.
+        std::vector<DraftPrediction> c, d;
+        CHECK(oracle.draft(9, 3, c, err) && pass.draft(9, 3, d, err) && c.size() == 3 && d.size() == 3);
+        for (size_t i = 0; i < c.size(); ++i) CHECK(c[i].token == d[i].token);
     }
     same_state(oracle, pass);
+}
+
+// Hold the estimate against the heap. GDN runs first, so no K/V row grows
+// before the first lease, and its projections are the larger of the two tiles.
+void scratch() {
+    struct Probe final : StageSink {
+        size_t base = 0, tile = 0;
+        void stage(int64_t, int, const char *name, StageType, const void *, size_t) override {
+            if (!tile && !strcmp(name, "attn_out")) tile = live_bytes - base;
+        }
+    };
+    auto s = shape();
+    s.qsa = {false, false, true};
+    Weights weights;
+    HostDecoder decoder;
+    std::string err;
+    CHECK(decoder.open(s, weights, 1, err));
+    constexpr size_t count = 24;
+    int64_t tokens[count];
+    for (size_t j = 0; j < count; ++j) tokens[j] = (j * 17 + 11) % s.vocab;
+    PrefillPlan plan;
+    plan.pool_slots = 5;
+    plan.slots.resize(40);
+    size_t budget[2], tile[2], leased[2];
+    for (int wide = 0; wide < 2; ++wide) {
+        plan.dense_width = wide ? 8 : 1;
+        budget[wide] = plan.scratch_bytes = decoder.prefill_scratch(count, plan);
+        // The first run leaves the token history its capacity.
+        for (int run = 0; run < 2; ++run) {
+            decoder.restart();
+            auto cold = plan;
+            std::vector<StepResult> results;
+            Probe probe;
+            leased[wide] = 0;
+            decoder.set_route_sink([&](uint32_t, uint32_t, const Ids &) {
+                if (!leased[wide]) leased[wide] = live_bytes - probe.base;
+            });
+            probe.base = live_bytes;
+            CHECK(decoder.prefill(tokens, count, cold, results, &probe, err));
+            tile[wide] = probe.tile;
+        }
+        decoder.set_route_sink({});
+    }
+    const size_t columns = budget[1] - budget[0];
+    CHECK(tile[1] > tile[0] && tile[1] - tile[0] <= columns);
+    // During a lease every pass buffer but the projection tile is live. The
+    // result headers belong to the caller.
+    const size_t others = budget[0] - columns / 7;
+    for (size_t bytes : leased) CHECK(bytes > count * sizeof(StepResult) && bytes - count * sizeof(StepResult) <= others);
 }
 
 void scheduling() {
@@ -353,6 +461,15 @@ void refusals(Weights &weights) {
     refuse(bad, ids, 9);
     bad.slots[1] = {{0, 0, 2}, UINT64_MAX};
     refuse(bad, ids, 9);
+    bad = plan;
+    bad.slots[0].pinned = true;
+    refuse(bad, ids, 9);
+    // Positions are 32-bit in the token lists, counting the pending prefix.
+    CHECK(decoder.prefill_scratch(INT32_MAX - 4, plan) > plan.scratch_bytes);
+    try {
+        decoder.prefill_scratch(INT32_MAX - 3, plan);
+        CHECK(false);
+    } catch (const std::invalid_argument &) {}
     CHECK(decoder.rollback(2, err));
     same_state(oracle, decoder);
 
@@ -372,6 +489,7 @@ void refusals(Weights &weights) {
 int main() try {
     scheduling();
     warm_passes();
+    scratch();
     Weights weights;
     refusals(weights);
     compare(weights, 1, 8, 0, 1);
@@ -384,7 +502,11 @@ int main() try {
     compare(weights, 16, 8, 5, 0);
     compare(weights, 17, 7, 3, 2, true);
     compare(weights, 41, 8, 5, 1);
-    std::cout << "PASS layer-major prefill: 10 prompts, warm passes, grouped leases, stages, cache, state, drafts and continuation\n";
+    // At 256 columns the two norm orders agree on every stream the n-gram layer
+    // leaves in this fixture. Two columns a thread tell them apart.
+    Weights wide(512);
+    compare(wide, 19, 5, 3, 1);
+    std::cout << "PASS layer-major prefill: 11 prompts, warm passes, grouped leases, scratch, stages, cache, state, drafts, rollback and continuation\n";
     return 0;
 } catch (const std::exception &e) {
     std::cerr << "FAIL prefill: " << e.what() << "\n";
