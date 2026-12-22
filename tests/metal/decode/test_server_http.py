@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -62,13 +63,31 @@ class Client:
             return json.loads(data)
 
     def drafts(self):
+        """The draft tokens verified and accepted since the server started."""
         with self.request("/metrics") as response:
             assert response.status == 200
             metrics = response.read().decode()
-        name = f'stblarge:spec_decode_num_draft_tokens_total{{model_name="{MODEL}"}}'
-        values = [int(row.split()[-1]) for row in metrics.splitlines() if row.startswith(name + " ")]
-        assert len(values) == 1, values
-        return values[0]
+        counts = []
+        for kind in ("draft", "accepted"):
+            name = f'stblarge:spec_decode_num_{kind}_tokens_total{{model_name="{MODEL}"}} '
+            value, = [int(row.split()[-1]) for row in metrics.splitlines() if row.startswith(name)]
+            counts.append(value)
+        return counts
+
+    def abandon(self, body):
+        """Send a whole chat request and leave without reading the reply."""
+        with closing(HTTPConnection(HOST, self.port, timeout=self.timeout)) as conn:
+            conn.request("POST", CHAT, json.dumps(body).encode(), {"Content-Type": "application/json"})
+
+    def cut_short(self, body):
+        """Promise more body than is sent, then end the sending side only."""
+        with closing(HTTPConnection(HOST, self.port, timeout=self.timeout)) as conn:
+            conn.putrequest("POST", CHAT)
+            conn.putheader("Content-Length", str(len(body) + 100))
+            conn.endheaders(body)
+            conn.sock.shutdown(socket.SHUT_WR)
+            with conn.getresponse() as response:
+                return response.status, json.loads(response.read())
 
 
 def ready(process, log, timeout):
@@ -143,12 +162,17 @@ def user(text):
     return {"role": "user", "content": text}
 
 
-def refused(client):
+def refused(client, mock):
+    status, reply = client.cut_short(b'{"messages":')
+    assert status == 400 and reply["error"]["message"] == "bad JSON", (status, reply)
+    # The mock checkpoint has every vision file, so only the library can refuse.
+    # A real one may be text only, and the server then names the missing files.
+    no_images = "stbl_qv_open" if mock else "images: "
     image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
     for body, why in [(b'{"messages":', "bad JSON"), (b"\xff", "UTF-8"), ({"messages": "no"}, "messages required"),
                       ({"messages": [user("hi")], "max_tokens": 0}, "max_tokens"),
                       ({"messages": [user("hi")], "max_tokens": CTX}, "maximum context length"),
-                      ({"messages": [user([image])]}, "stbl_qv_open")]:
+                      ({"messages": [user([image])]}, no_images)]:
         error = client.json(CHAT, body, 400)["error"]
         assert error["type"] == "invalid_request_error" and error["code"] == 400 and why in error["message"], error
     stats = client.json(STATS)
@@ -186,6 +210,7 @@ def stream(client, body, disconnect=False):
                 assert event["id"] == chunks[0]["id"]
             chunks.append(event)
             if disconnect and event["choices"] and event["choices"][0]["delta"].get("content"):
+                client.abandon(dict(body, conversation_id="queued"))  # this stream still holds the engine
                 return  # close both response and socket during generation
     assert not disconnect, "stream ended before a content delta"
     *messages, finish, usage = chunks
@@ -224,7 +249,7 @@ def exercise(args, state, draft):
     other = [user("Count from 1 to 20, separated by commas.")]
     sample = dict(seed=123, temperature=1.0, top_k=2, min_tokens=8)
     with server(args, state, draft) as client:
-        refused(client)
+        refused(client, args.mock)
         # A single forced letter round-trips exactly through the Qwen4
         # history encoder, which trims outer spaces on a replayed answer.
         letter, = client.json("/tokenize", {"content": "A"})["tokens"]
@@ -247,7 +272,7 @@ def exercise(args, state, draft):
         assert restored["gen_tokens"] == sum(s["gen_tokens"] for s in (a, b, resumed))
         assert restored["prompt_tokens"] == sum(s["prefill_tokens"] for s in (a, b, resumed))
         assert restored["expert_hits"] + restored["expert_misses"] > 0
-        verified = client.drafts()
+        verified, _ = client.drafts()
         assert (verified > 0 if draft else verified == 0), (draft, verified)
 
         # /v1/stbl/stats takes the same engine lock as generation. The token delta
@@ -255,9 +280,19 @@ def exercise(args, state, draft):
         stream(client, dict(conversation_id="cut", messages=other, max_tokens=64, min_tokens=64), disconnect=True)
         cut = client.json(STATS)
         assert cut["current"] == "cut" and 0 < cut["gen_tokens"] - restored["gen_tokens"] < 64, cut
-        again, recovered = chat(client, "recovery", other, 10, min_tokens=10)
+        # Every turn so far had an option that makes the server pick from the
+        # logits. Without one it takes the library's own greedy tokens, which
+        # must give the same reply, with drafts verified on that path too.
+        verified, _ = client.drafts()
+        again, recovered = chat(client, "recovery", other, 10)
         assert (again, recovered["ids"]) == (content.strip(), b["ids"])
-    assert '"stopped": "client left"' in (state / "server.log").read_text()
+        total, accepted = client.drafts()
+        assert (total > verified if draft else total == 0), (draft, verified, total)
+        if args.mock and draft:
+            assert 0 < accepted < total, "the fixture must have drafts both kept and rolled back"
+        assert client.json(STATS)["requests"] == cut["requests"] + 1, "a client that left the queue got a turn"
+    log = (state / "server.log").read_text()
+    assert '"stopped": "client left"' in log and "queued: the client left before its turn" in log
     manifest = json.loads((state / "cache-manifest.json").read_text())
     keys = manifest["keys"]
     assert manifest["model"] == MODEL and keys and len(keys) == len(set(keys))
@@ -286,8 +321,25 @@ def exercise(args, state, draft):
             # This seed picks the runner-up at least once on the fixture.
             _, greedy = chat(client, "greedy", history, 8)
             assert greedy["ids"] != full["ids"], "the sampler returned the greedy sequence"
-    print(f"draft={int(draft)} verified={verified} warmed={len(keys)} seeded_ids={resumed['ids']}", flush=True)
+    print(f"draft={int(draft)} verified={total} accepted={accepted} warmed={len(keys)} seeded_ids={resumed['ids']}", flush=True)
     return a["ids"], b["ids"], content, resumed["ids"], continuation
+
+
+def stopped(args, root):
+    """Stop another run while its server is up. The server and its files must go too."""
+    root.mkdir()
+    cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "--mock", "--timeout", str(args.timeout)]
+    run = subprocess.Popen(cmd, env=dict(os.environ, TMPDIR=str(root)), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline, bound = time.monotonic() + args.timeout, None
+    while not bound and run.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+        for log in root.glob("*/off/server.log"):
+            bound = re.search(r"^bound port (\d+)$", log.read_text(), re.M)
+    run.terminate()
+    assert run.wait(args.timeout) == 128 + signal.SIGTERM and bound, (run.returncode, bound)
+    with socket.socket() as probe:
+        assert probe.connect_ex((HOST, int(bound[1]))) != 0, "the server outlived its test run"
+    assert not list(root.iterdir()), "the stopped run left its files"
 
 
 def main():
@@ -302,6 +354,8 @@ def main():
         parser.error("use a positive timeout and run Python with assertions enabled")
     if (args.mock and args.ckpt) or (args.lib and not args.ckpt):
         parser.error("pass --mock alone or --lib and --ckpt together")
+    # Unwind through server() when stopped, or the child keeps running with the model loaded.
+    signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         if args.mock:
@@ -316,6 +370,8 @@ def main():
         off = exercise(args, root / "off", False)
         on = exercise(args, root / "on", True)
         assert off == on, (off, on)
+        if args.mock:
+            stopped(args, root / "stopped")
     print("PASS", "CPU mock" if args.mock else "supplied library", "HTTP/SSE, session restore, draft parity, refusals and exit")
 
 

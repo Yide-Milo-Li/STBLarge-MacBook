@@ -22,8 +22,6 @@ def checkpoint(root):
     vocab = {s: i for i, s in enumerate((controls + list(chars))[:VOCAB])}
     assert vocab["<|im_end|>"] == EOS
     tok = Tokenizer(models.BPE(vocab, []))
-    if not hasattr(tok, "encode"):
-        raise SystemExit("Use tokenizers>=0.22.2,<1 from requirements.txt for the server's encode API")
     tok.add_special_tokens(controls)
     tok.decoder = decoders.Fuse()
     (root / "tokenizer-compat").mkdir(parents=True)
