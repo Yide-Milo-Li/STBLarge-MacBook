@@ -87,7 +87,7 @@ class Offline(unittest.TestCase):
 
 
 def host(lib_path, ckpt):
-    from draft_experiment import VerifyCost, capture, library
+    from draft_experiment import VerifyCost, capture, counters, library
 
     here = Path(__file__).parent
     with tempfile.TemporaryDirectory() as tmp:
@@ -166,9 +166,21 @@ def host(lib_path, ckpt):
         for flags, code in (([], 2), (["--steps", "0"], 2), (["--capacity", "-1"], 2),
                             (["--out", root / "missing" / "capture.json"], 2), ([*fresh, "--ids", outside], 1)):
             assert subprocess.run(cmd + flags, capture_output=True).returncode == code
+        wrong = subprocess.run([*cmd, *fresh, "--backend", "metal"], capture_output=True, text=True)
+        assert wrong.returncode == 1 and "Metal-linked library" in wrong.stderr and not (root / "fresh.json").exists()
         assert json.loads(raw.read_text()) == data
 
     lib = library(lib_path)
+    # Each slot has a distinct value in seconds. The capture reports milliseconds.
+    def timings(model, values, count):
+        values[:] = range(count)
+        return count
+
+    with patch.object(lib, "stbl_timing", timings), patch.object(lib, "stbl_stats"), patch.object(lib, "stbl_draft_stats"):
+        sample = counters(lib, None)
+        assert {k: v for k, v in sample.items() if k.endswith("_ms")} == dict(
+            row_wait_ms=1000, router_ms=3000, expert_read_ms=4000, compute_ms=5000, head_ms=7000)
+
     # A cheap verifier and a confident prior force nonempty automatic blocks.
     # One step clips the block, so only the longer run may train the fit.
     given, draft_auto = [], lib.stbl_draft_auto

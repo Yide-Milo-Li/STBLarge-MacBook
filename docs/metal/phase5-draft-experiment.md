@@ -4,7 +4,7 @@
 
 ## Run a comparison
 
-Start at the repository root. Set `CKPT` to the checkpoint directory, `LIB` to the library and `BACKEND` to `host` for the CPU adapter, `mock` for the Metal API with a CPU dispatcher, or `metal` for the device. The backend label comes from the caller. The capture records hashes of the library, config and prompt IDs. Keep the checkout revision and machine details with the capture.
+Start at the repository root. Set `CKPT` to the checkpoint directory, `LIB` to the library and `BACKEND` to `host` for the CPU adapter, `mock` for the Metal API with a CPU dispatcher, or `metal` for the device. The capture checks the Metal label against the platform and library linkage using the [capacity probe](../../tests/metal/decode/capacity_probe.py). It records hashes of the library, config and prompt IDs. Keep the checkout revision and machine details with the capture.
 
 For Apple Silicon, the [engine Makefile](../../stbl/metal/engine/Makefile) target `../../build/metal/decode/libstbl_metal.so` builds the library under `stbl/build/metal/decode`. Set `STBL_METAL_ROOT` to the absolute path of `stbl` for that build. The checkpoint needs both converted stores with MTP weights. Leave dump options unset. The tool opens a fresh model nine times per prompt, one at a time. `--capacity` sets expert slots for every open and defaults to the library's choice.
 
