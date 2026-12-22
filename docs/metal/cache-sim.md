@@ -192,14 +192,12 @@ Each run also lists the same counts per layer. The report names no local path.
 
 ## What is still open
 
-The policy, the capacity and the default prefetch mode are to be chosen from
-real traces. Three were captured with the Metal decoder on the M5 Pro
-([decode report](phase4-m5pro-decode.md#the-traces)), so no CUDA capture is
-needed. The committed reports hold no comparison of policies or capacities on
-them. For LRU at 5,120 slots, the
-[compute and cache report](m5pro-compute-cache.md#prefetch-during-fill) gives
-the simulated reads with and without eight look-ahead guesses. The defaults
-remain LRU and no prefetch. Synthetic traces test the mechanics only.
+The policies, prefetch modes and capacities were compared on the three real
+traces of the [decode report](phase4-m5pro-decode.md#the-traces). The
+[candidates report](phase4-cache-candidates.md) keeps LRU and no prefetch and
+names one change to test on the device, 6,144 slots in place of 5,120. That
+comparison of whole decodes is still open. Synthetic traces test the mechanics
+only.
 
 Token times on real routes are measured in the decode report. An estimate for a
 configuration that was not run is built from measured stage costs, as the

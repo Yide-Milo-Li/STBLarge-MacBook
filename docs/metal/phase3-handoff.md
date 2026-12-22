@@ -178,7 +178,7 @@ Once the benchmark interface can decode the same samples, run [checks 1 and 2](.
 
 ## Open when Phase 4 starts
 
-Two of these have changed since. Phase 4 captured three [real traces](phase4-m5pro-decode.md#the-traces) and measured the [capacity](phase4-decode-loop.md#memory) with the whole model loaded. The eviction policy, the prefetch default and the storage question are still undecided.
+Two of these have changed since. Phase 4 captured three [real traces](phase4-m5pro-decode.md#the-traces) and measured the [capacity](phase4-decode-loop.md#memory) with the whole model loaded. The [simulator on those traces](phase4-cache-candidates.md) kept LRU, no prefetch and F11 storage. Whether 6,144 slots replace 5,120 is still to be measured.
 
 - **Real route traces.** None has been captured, so the eviction policy, the prefetch default, the F11-against-BF16 storage question and every hit rate are undecided. The capture recipe is in [route-trace.md](route-trace.md); the [simulator](cache-sim.md) and the replay take a captured trace as they are. Phase 4 will produce real routes on the Mac itself.
 - **The cache's capacity**, once the memory of KV, recurrent state and n-gram rows is known.
