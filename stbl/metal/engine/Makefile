@@ -101,6 +101,7 @@ test-reference: $(BUILD)/test_dense_ref $(BUILD)/test_host_decode $(BUILD)/host_
 	$(BUILD)/test_dense_ref
 	$(BUILD)/test_host_decode $(BUILD)/host_decode
 	$(BUILD)/test_host_decode --draft
+	python3 -B $(TEST)/test_selection_gap.py
 
 test-reference-sanitize: $(BUILD)/san_dense_ref $(BUILD)/san_host_decode $(BUILD)/host_decode
 	$(BUILD)/san_dense_ref

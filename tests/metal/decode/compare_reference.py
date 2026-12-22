@@ -169,7 +169,10 @@ def compare_run(ref, run, qsa_layers):
                     if scores is not None and len(change["reference_only"]) == len(change["host_only"]) > 0:
                         dropped = sorted({t // 4 for t in change["reference_only"]})
                         taken = sorted({t // 4 for t in change["host_only"]})
-                        gap = float(min(scores[g] for g in taken) - max(scores[g] for g in dropped))
+                        # Rounding moves only groups at the cut, so all that changed places
+                        # score alike. A close pair among them does not excuse the others.
+                        swapped = [float(scores[g]) for g in dropped + taken]
+                        gap = max(swapped) - min(swapped)
                         scale = float(np.abs(scores).max())
                         change.update(gap=gap, scale=scale)
                         ok = gap <= SELECTION_GAP_SHARE * scale
