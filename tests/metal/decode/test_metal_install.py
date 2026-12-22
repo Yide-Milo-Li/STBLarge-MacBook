@@ -1,0 +1,326 @@
+"""Offline install, upgrade and first load with the real host converters and a stand-in for the GPU."""
+
+import contextlib
+import io
+import os
+from pathlib import Path
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+STBL = HERE.parents[2] / "stbl"
+sys.path[:0] = [str(STBL), str(HERE.parent / "weights")]
+import backends
+import cli
+import doctor
+import fixture
+
+
+def small_converters():
+    # Only the synthetic fixture uses registry shapes and a smaller space reserve.
+    popen = subprocess.Popen
+
+    def small(args, **kwargs):
+        if len(args) > 1 and args[1].endswith("/convert.py"):
+            args = [*args, "--spec", "registry", "--min-free-gb", "0", "--threads", "2"]
+            if os.environ.get("STBL_TEST_HOLD_CONVERSION"):
+                # The writer inherits stderr. A leaked grandchild keeps the pipe open after the server exits.
+                writer = "import os, time; print('writer ready', os.getpgrp(), flush=True); time.sleep(20)"
+                args = [sys.executable, "-c", f"import subprocess, sys; subprocess.run([sys.executable, '-c', {writer!r}])"]
+        return popen(args, **kwargs)
+
+    return patch.object(subprocess, "Popen", small)
+
+
+def load_child():
+    import serve
+
+    def opened(args):
+        path = os.environ["STBL_OFFICIAL"]
+        if serve.CKPT != path or not all(Path(path + name).is_file() for name in (".f11/f11.manifest", ".f11res/res.manifest")):
+            os._exit(10)
+        os._exit(0)  # Also ends the server's main thread after a successful prepare.
+
+    sys.argv.pop(1)
+    backends.SYSTEM = "Darwin"
+    backends.METAL["probe"] = lambda: (True, "mock Apple GPU")
+    backends.load_library = lambda *args: None
+    serve.Engine = opened
+    cli.free_gb = lambda path: 500
+    with small_converters():
+        cli.main()
+
+
+class MetalInstall(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="metal install ")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.stbl = self.root / "stbl"
+        self.stbl.mkdir()
+        self.lib = self.stbl / backends.METAL["lib"]
+        self.legacy = self.stbl / "libstbl.so"
+        self.ckpt = self.root / "small model"
+        self.experts = self.ckpt.with_suffix(".f11")
+        self.resident = self.ckpt.with_suffix(".f11res")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("HF_", "STBL_", "F12"))}
+        env.update(HOME=str(self.root), HF_HUB_OFFLINE="1", HF_HUB_CACHE=str(self.root / "hub"))
+        self.enterContext(patch.dict(os.environ, env, clear=True))
+        self.enterContext(patch.object(backends, "SYSTEM", "Darwin"))
+        self.enterContext(patch.object(backends, "HERE", str(self.stbl)))
+        self.enterContext(patch.dict(backends.METAL, probe=lambda: (True, "mock Apple GPU")))
+        self.enterContext(contextlib.chdir(self.root))
+
+    def test_fresh_install_and_upgrade(self):
+        shutil.copytree(STBL, self.stbl, dirs_exist_ok=True, ignore=shutil.ignore_patterns("build", "*.so", "*.dylib", "__pycache__"))
+        tests = self.root / "tests/metal/decode"
+        tests.mkdir(parents=True)
+        for fragment in HERE.glob("*.mk"):
+            shutil.copy2(fragment, tests)
+        # Exercise the actual install recipe without Apple frameworks or a compiler targeting Darwin.
+        for name, script in {
+            "uname": 'case "$1" in -s) echo Darwin;; -m) echo arm64;; esac',
+            "mock-cxx": 'while [ "$1" != -o ]; do shift; done\nprintf "%s" "$2" > "$2"\nchmod +x "$2"',
+        }.items():
+            file = self.root / name
+            file.write_text("#!/bin/sh\nset -eu\n" + script + "\n")
+            file.chmod(0o755)
+        env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"])
+
+        def install():
+            subprocess.run(["make", "-C", "stbl/metal/engine", "CXX=mock-cxx", "install"], env=env,
+                           check=True, stdout=subprocess.DEVNULL)
+            self.assertFalse(self.lib.is_symlink())
+            self.assertTrue(self.lib.read_text().endswith("/libstbl-metal.dylib"))
+            for tool in ("f12conv", "f12resconv", "verify"):
+                self.assertTrue(os.access(self.stbl / "build/metal/weights" / tool, os.X_OK))
+
+        install()
+        self.assertFalse(self.legacy.exists())
+        extra = self.stbl / "metal/compute/kernels_new.metal"
+        extra.touch()
+        install()
+        self.assertIsNone(backends.shader_error(self.lib, {}))
+        extra.unlink()
+        self.assertIn(extra.name, backends.shader_error(self.lib, {}))
+        self.assertIn("STBL_METAL_ROOT", backends.shader_error(self.lib, {"STBL_METAL_ROOT": str(self.root)}))
+        # --lib can name another checkout's install. Its own list counts, whichever has the more shaders.
+        with patch.object(backends, "HERE", str(self.root / "other checkout/stbl")):
+            self.assertIn(extra.name, backends.shader_error(self.lib, {}))
+            installed = self.stbl / "build/metal/decode/shaders.list"
+            other = Path(backends.HERE) / installed.relative_to(self.stbl)
+            other.parent.mkdir(parents=True)
+            shutil.move(installed, other)
+            install()
+            self.assertIsNone(backends.shader_error(self.lib, {}))
+            installed.unlink()  # a library copied away from its tree is checked against this install's list
+            self.assertIn(extra.name, backends.shader_error(self.lib, {}))
+        install()
+        self.legacy.write_bytes(b"CUDA")
+        for target in ("libstbl.so", "missing", "metal"):
+            self.lib.unlink()
+            self.lib.symlink_to(target)
+            install()
+            self.assertEqual(self.legacy.read_bytes(), b"CUDA")
+        self.assertFalse(list(self.stbl.glob(".libstbl-metal.*")))
+        self.assertFalse(list((self.stbl / "metal").glob(".libstbl-metal.*")))
+
+    def test_selection_and_preflight(self):
+        self.legacy.touch()
+        model = "Qwen/Qwen4-35B-A3B"
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"library:\n /Metal.framework/Metal")):
+            self.assertEqual(backends.choose(model=model), str(self.legacy))
+            self.lib.symlink_to(self.legacy)
+            self.assertEqual(backends.choose(model=model), str(self.lib))
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"libcuda")):
+            self.assertIsNone(backends.pick(model=model).lib)
+            self.lib.unlink()
+            self.assertIsNone(backends.pick(model=model).lib)
+        self.lib.touch()
+        self.assertEqual(backends.choose(model=model), str(self.lib))
+        with patch.object(backends.ctypes, "CDLL", return_value=object()), self.assertRaisesRegex(SystemExit, "stbl_open"):
+            backends.check(str(self.lib))
+        with patch.object(cli, "resolve", side_effect=AssertionError("download attempted")):
+            unsupported = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+            for args in ([], ["--lib", str(self.lib)], ["--backend", "metal"]):
+                with self.assertRaisesRegex(SystemExit, "qwen4_moe only"):
+                    cli.chat([unsupported, "-p", "hello", *args])
+            with patch.object(sys, "argv", []), self.assertRaisesRegex(SystemExit, "qwen4_moe only"):
+                cli.serve(["--backend", "metal", unsupported])
+        with self.assertRaisesRegex(SystemExit, "qwen4_moe only"):
+            cli.resolve("unlisted/unknown", metal=True)
+
+    def model(self):
+        fixture.build_fixture(self.ckpt)
+        (self.ckpt / "tokenizer-compat").mkdir()
+        (self.ckpt / "tokenizer-compat/tokenizer.json").write_text("{}")
+        os.environ["STBL_OFFICIAL"] = str(self.ckpt)
+        self.enterContext(patch.object(cli, "free_gb", return_value=500))
+        self.enterContext(small_converters())
+
+    def prepare(self):
+        cli.metal_copies(str(self.ckpt), str(self.ckpt), None, "run")
+
+    def test_run_and_serve_first_load(self):
+        self.model()
+        os.environ["STBL_METAL_ROOT"] = str(STBL)
+        for sub, extra in (("run", ["-p", "hello"]), ("serve", ["--port", "0"])):
+            path = self.root / (sub + " model")
+            shutil.copytree(self.ckpt, path)
+            args = [sys.executable, "-B", str(Path(__file__).resolve()), "--load", sub, "--lib", str(self.lib),
+                    str(path) + "/", *extra]
+            for reload in (False, True):
+                result = subprocess.run(args, env=dict(os.environ, STBL_OFFICIAL=str(path)), timeout=60,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr[-1500:])
+                self.assertEqual("nothing to convert" in result.stderr, reload)
+
+    @contextlib.contextmanager
+    def converting(self, sub, *extra):
+        """A real run or serve whose writer has started: (the process, the writer's process group)."""
+        args = [sys.executable, "-B", str(Path(__file__).resolve()), "--load", sub, "--lib", str(self.lib), str(self.ckpt), *extra]
+        env = dict(os.environ, STBL_METAL_ROOT=str(STBL), STBL_TEST_HOLD_CONVERSION="1")
+        with subprocess.Popen(args, env=env, stderr=subprocess.PIPE, bufsize=0) as process:
+            try:
+                while select.select([process.stderr], [], [], 10)[0]:
+                    line = process.stderr.readline()
+                    self.assertTrue(line)
+                    if line.startswith(b"writer ready"):
+                        break
+                else:
+                    self.fail("writer did not start")
+                yield process, int(line.split()[-1])
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+
+    def test_stop_during_conversion(self):
+        self.model()
+        for sub, extra, stop, code in (("serve", ["--port", "0"], signal.SIGTERM, 0), ("run", ["-p", "hello"], signal.SIGTERM, 143),
+                                       ("run", ["-p", "hello"], signal.SIGHUP, 129), ("run", ["-p", "hello"], signal.SIGINT, 130)):
+            with self.subTest(sub=sub, stop=stop.name), self.converting(sub, *extra) as (process, _):
+                process.send_signal(stop)
+                _, err = process.communicate(timeout=5)
+                self.assertEqual(process.returncode, code, err)
+                self.assertNotIn(b"load failed", err)
+        # Nothing runs on a SIGKILL. The writer that is left keeps the checkpoint locked against a second one.
+        with self.converting("run", "-p", "hello") as (process, writer):
+            process.kill()
+            process.wait()
+            try:
+                with self.assertRaises(SystemExit) as e:
+                    self.prepare()
+                self.assertEqual(e.exception.code, 8)
+            finally:
+                os.killpg(writer, signal.SIGKILL)
+            process.communicate(timeout=5)
+        self.prepare()
+
+    def test_cancel_after_the_group_exited(self):
+        tools = cli.MetalTools()
+        tools.child = subprocess.Popen(["true"])
+        # macOS answers EPERM, Linux ESRCH, for a group whose last process has exited and is not reaped yet.
+        with patch.object(tools.child, "poll", return_value=None), patch.object(os, "killpg", side_effect=PermissionError):
+            tools.cancel()
+        self.assertEqual(tools.child.returncode, 0)
+
+    def test_resume_keeps_each_tag(self):
+        self.model()
+        converter = [sys.executable, str(STBL / "metal/weights/convert.py"), "--ckpt", str(self.ckpt), "--tag=-by-hand"]
+        with patch.dict(os.environ, F12CONV_STOP_AFTER="1"), subprocess.Popen(converter, stderr=subprocess.DEVNULL) as stopped:
+            self.assertEqual(stopped.wait(60), 6)
+        self.prepare()
+        self.assertIn("tag -by-hand\n", (self.experts / "f11.manifest").read_text())
+        self.assertIn("tag unknown\n", (self.resident / "res.manifest").read_text())
+
+    def test_resume_both_and_reload(self):
+        self.model()
+        with patch.dict(os.environ, F12CONV_STOP_AFTER="1"), self.assertRaises(SystemExit) as e:
+            self.prepare()
+        self.assertEqual(e.exception.code, 6)
+        first = self.experts / "L00.f11"
+        stamp = first.stat().st_mtime_ns
+        with patch.dict(os.environ, F12RESCONV_STOP_MID="2"), self.assertRaises(SystemExit) as e:
+            self.prepare()
+        self.assertEqual(e.exception.code, 7)
+        self.assertEqual(first.stat().st_mtime_ns, stamp)
+        self.assertTrue((self.resident / "res.bin").exists())
+        manifest = self.experts / "f11.manifest"
+        manifest.write_text(manifest.read_text().replace("tag unknown", "tag old-build"))
+        cli.convert_model([str(self.ckpt)])
+        self.assertIn("tag old-build", manifest.read_text())
+        self.assertTrue((self.resident / "res.manifest").exists())
+        self.assertFalse((self.resident / ".stbl_run_meta.json").exists())
+        # Finished stores load while another start holds the lock, and from a volume that has no locks.
+        with patch.object(subprocess, "Popen", side_effect=AssertionError("rebuilt on reload")), \
+                patch.object(cli, "try_lock", side_effect=AssertionError("locked on reload")):
+            self.prepare()
+        (self.resident / "res.bin").unlink()
+        with self.assertRaisesRegex(SystemExit, "res.bin missing"):
+            self.prepare()
+
+    def test_pending_verification_and_changed_source(self):
+        self.model()
+        with patch.dict(os.environ, F12RESCONV_STOP_MID="1"), self.assertRaises(SystemExit):
+            self.prepare()
+        meta = self.resident / ".stbl_run_meta.json"
+        binding = meta.read_bytes()
+        self.prepare()
+        # A crash between the manifest rename and verification must not let the next load skip verification.
+        meta.write_bytes(binding)
+        config = self.ckpt / "config.json"
+        original = config.read_bytes()
+        config.write_bytes(original + b" ")
+        with self.assertRaises(SystemExit):
+            self.prepare()
+        self.assertEqual(meta.read_bytes(), binding)
+        config.write_bytes(original)
+        self.prepare()
+        self.assertFalse(meta.exists())
+
+    def test_doctor_list_and_blocked_conversion(self):
+        self.model()
+        self.lib.touch()
+        host = doctor.Host()
+        host.system = lambda: ("Darwin", "25", "arm64")
+        host.lib_error = lambda lib: None
+        host.free_bytes = lambda path: 0
+        with patch.object(cli, "free_gb", return_value=0):
+            with self.assertRaisesRegex(SystemExit, "GB short"):
+                self.prepare()
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                cli.list_models([])
+            self.assertIn("ready   no: Metal requires", output.getvalue())
+            self.assertIn("engine: Metal", output.getvalue())
+            checks = {r["check"]: r for r in doctor.Doctor(host).run(str(self.ckpt))}
+            self.assertEqual(checks["copies"]["status"], "FAIL")
+            self.assertNotIn("io_uring", checks)
+        self.lib.unlink()  # not built yet: still no word of running from the checkpoint's own weights
+        host.free_bytes = lambda path: 500e9
+        checks = {r["check"]: r for r in doctor.Doctor(host).run(str(self.ckpt))}
+        self.assertEqual((checks["engine"]["status"], checks["copies"]["status"]), ("FAIL", "note"), checks)
+        self.assertIn("before loading", checks["copies"]["now"])
+        with patch.dict(os.environ, STBL_F11_RES="0"), self.assertRaisesRegex(SystemExit, "STBL_F11_RES"):
+            self.prepare()
+        fd = cli.try_lock(str(self.ckpt))
+        try:
+            with self.assertRaises(SystemExit) as e:
+                self.prepare()
+            self.assertEqual(e.exception.code, 8)
+        finally:
+            os.close(fd)
+        self.assertFalse(self.experts.exists())
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--load"]:
+        load_child()
+    else:
+        unittest.main()

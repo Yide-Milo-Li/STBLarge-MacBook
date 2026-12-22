@@ -306,15 +306,30 @@ test-server-entry: | $(BUILD)
 test-server-http:
 	python3 -B $(TEST)/test_server_http.py --mock
 
-$(BUILD)/libstbl_metal.so: $(API) ../compute/dispatcher.mm $(HEADERS) $(DENSE_KERNELS) $(FORWARD_KERNELS) Makefile | $(BUILD)
-	$(CXX) $(FLAGS) -fobjc-arc -fPIC -shared $(API) ../compute/dispatcher.mm -framework Foundation -framework Metal -o "$@"
+# The editable install keeps both shader trees beside the library. The old build
+# target is also used directly by the device checks.
+SHADERS := $(wildcard ../compute/*.metal $(MODEL)/*.metal)
+$(BUILD)/libstbl-metal.dylib $(BUILD)/libstbl_metal.so: $(API) ../compute/dispatcher.mm $(HEADERS) $(SHADERS) Makefile | $(BUILD)
+	$(CXX) $(FLAGS) -fobjc-arc -fPIC -dynamiclib $(API) ../compute/dispatcher.mm -framework Foundation -framework Metal -o "$@"
 
-# The engine library where stbl/run.py loads it. On Apple Silicon only: elsewhere stbl/libstbl.so
-# is the CUDA engine's, which the top-level Makefile builds.
-install: $(BUILD)/libstbl_metal.so
-	test "$$(uname -s)" = Darwin
-	cp "$<" $(STBL)/libstbl.so.new && mv -f $(STBL)/libstbl.so.new $(STBL)/libstbl.so
-	ln -sfn libstbl.so $(STBL)/libstbl-metal.dylib
+# A previous install may have left the destination pointing at CUDA's filename.
+# Replace the directory entry itself, only once the library and tools are ready.
+.PHONY: check-metal-host
+check-metal-host:
+	test "$$(uname -s)" = Darwin && test "$$(uname -m)" = arm64
+
+$(BUILD)/libstbl-metal.dylib: | check-metal-host
+install: $(BUILD)/libstbl-metal.dylib
+	$(MAKE) -C ../weights host-tools verify-tool
+	printf '%s\n' $(patsubst ../compute/%,metal/compute/%,$(patsubst ../../%,%,$(SHADERS))) > "$(BUILD)/shaders.list"
+	set -e; tmp=$$(mktemp "$(STBL)/.libstbl-metal.XXXXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
+	    cp -p "$<" "$$tmp"; \
+	    python3 -c 'import os, sys; os.replace(*sys.argv[1:])' "$$tmp" "$(STBL)/libstbl-metal.dylib"
+
+.PHONY: test-metal-install
+test-metal-install: converters
+	$(MAKE) -C ../weights verify-tool
+	python3 -B $(TEST)/test_metal_install.py
 
 # Phase 4.3. scripts/bench_suite.py run whole over a stand-in that has the entry points
 # stbl_api.cpp defines and no others: a library that lacks one the suite binds fails here, not on

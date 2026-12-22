@@ -284,10 +284,12 @@ check("doctor on macOS with a Metal row: Metal's own checks, no io_uring or /pro
 code, r, names = doc(Host(tree("mac"), "Darwin", {}), (CUDA,))
 check("doctor on macOS without one: exit 2, nothing checked", code == 2 and r == {}, (code, r))
 
-for filename in ("libstbl-metal.dylib", "libstbl.so"):
-    d = tree("metal-" + filename, filename)
-    p = pick(d, Probes(metal=True), rows=ROWS, system="Darwin", backend="metal", model="Qwen/Qwen4-35B-A3B")
-    check("Metal selects " + filename, p.lib == os.path.join(d, filename), p.stop)
+d = tree("metal", "libstbl-metal.dylib", "libstbl.so")
+p = pick(d, Probes(metal=True), rows=ROWS, system="Darwin", backend="metal", model="Qwen/Qwen4-35B-A3B")
+check("Metal selects its own library", p.lib == os.path.join(d, "libstbl-metal.dylib"), p.stop)
+d = tree("metal-unidentified", "libstbl.so")
+p = pick(d, Probes(metal=True), rows=ROWS, system="Darwin", backend="metal", model="Qwen/Qwen4-35B-A3B")
+check("Metal refuses an unidentified libstbl.so", p.lib is None and "install" in p.stop, p.stop)
 
 # ---- the rows: the fields a contributor fills in, the file names, the order
 need = {"name", "label", "system", "lib", "build", "device", "models", "probe", "doctor"}
