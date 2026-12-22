@@ -266,10 +266,12 @@ bool ExpertStream::open(const Dispatcher &dispatcher,
     cc.readers = config.readers;
     // Never off here: a bind by records relies on the bytes being the store's.
     cc.verify_crc = true;
-    // Limit concurrent checks to the two measured M5 Pro cache configurations.
+    // Unless a caller chooses, limit concurrent checks to the two measured M5 Pro cache configurations.
     const auto &caps = dispatcher.device_caps();
-    cc.parallel_crc = config.uncached_reads && cc.readers == 8 && cc.slot_bytes == kQwen4SlotBytes &&
-                      (cc.capacity == 2048 || cc.capacity == 5120) && caps.has_unified_memory && caps.name == "Apple M5 Pro";
+    const bool measured = config.uncached_reads && cc.readers == 8 && cc.slot_bytes == kQwen4SlotBytes &&
+                          (cc.capacity == 2048 || cc.capacity == 5120) && caps.has_unified_memory && caps.name == "Apple M5 Pro";
+    cc.parallel_crc = config.slot_crc == SlotCrc::kParallel || (config.slot_crc == SlotCrc::kMeasured && measured);
+    s->parallel_crc_ = cc.parallel_crc;
     cache::ByteSource *source = &s->files_;
     if (config.fault_source) {
         config.fault_source->attach(s->files_);

@@ -87,7 +87,12 @@ def parse_decode(text):
         words = line.split()
         if line.startswith("decode open "):
             fields = dict(zip(words[2::2], words[3::2]))
-            out["open"] = {"pair": fields["pair"], "capacity": int(fields["capacity"]), "readers": int(fields["readers"])}
+            out["open"] = {"pair": fields["pair"], "capacity": int(fields["capacity"]), "readers": int(fields["readers"]),
+                           "slot_crc": fields.get("slot_crc")}
+        elif line.startswith("decode tokens "):
+            # The predictions compared with the IDs after the prompt, and the first position that differs (-1: none).
+            fields = dict(zip(words[1::2], words[2::2]))
+            out["ids"] = {k: int(fields[k]) for k in ("compared", "agreed", "first_difference")}
         elif line.startswith("decode cache "):
             out["cache"] = {k: int(v) for k, v in zip(words[2::2], words[3::2])}
         elif line.startswith("decode window "):
@@ -196,6 +201,7 @@ def run_once(a, command, mode, options, round_index, order_index):
               "busy": others if others or before.get("processes_listed", True) else None, "load_average": before["load_average"],
               "thermal_warning": thermal_warning, "power": power, "warm_reached": bool(reached),
               "growth_whole_run": growth(counted[0], counted[-1]), "growth_after_warm": after,
+              "least_free_pages": min((s["free_pages"] for s in counted if "free_pages" in s), default=None),
               "most_swap_used_mb": max((s.get("swap_used_mb", 0.0) for _, s in samples), default=0.0),
               # Without counters (not macOS) or a pre-end warm-up sample, the question has no answer.
               "fits": (after["compressions"] == 0 and after["swapouts"] == 0) if "compressions" in after else None}
@@ -208,7 +214,7 @@ def run_once(a, command, mode, options, round_index, order_index):
         raise Refused(f"the {mode} run of round {round_index} did not report its windows")
     with open(digest, "rb") as f:
         report["digest_sha256"] = hashlib.sha256(f.read()).hexdigest()
-    report.update(open=parsed.get("open"), cache=parsed.get("cache"), windows=parsed["windows"])
+    report.update(open=parsed.get("open"), ids=parsed.get("ids"), cache=parsed.get("cache"), windows=parsed["windows"])
     return report
 
 

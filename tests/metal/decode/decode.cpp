@@ -40,6 +40,10 @@
 //   --pair gd|scalar the routed experts' kernels (default gd where the device is qualified,
 //                    else scalar). A pair that was asked for and is not in effect is refused.
 //   --capacity N     slots of the expert cache (default 2048), --readers N (default 8)
+//   --slot-crc measured|serial|parallel
+//                    how a reader checks a slot's two blocks (default measured: at once only in
+//                    the configurations where that was measured, which a comparison of capacities
+//                    or readers would mix with its own setting). The open line says which it is.
 //   --preload        loads every expert before the first token. The capacity must hold them all,
 //                    and the run must then read none on demand. With a read_error, short_read or
 //                    flip fault the preload itself must fail at that load and say where
@@ -203,6 +207,7 @@ struct Args {
     std::vector<int64_t> eos;
     size_t tokens = 0, forced = SIZE_MAX, prompt = SIZE_MAX, check_every = 1, check_from = 0, passes = 1;
     uint32_t capacity = 2048, readers = 8;
+    SlotCrc slot_crc = SlotCrc::kMeasured;
     uint64_t context = 4096;
     bool mock = false, any_shape = false, write_fixture = false, host = true, preload = false;
     bool prefetch_fill = false;
@@ -1186,6 +1191,7 @@ int run(const Args &args) {
     stream_config.shape = routed;
     stream_config.capacity = args.capacity;
     stream_config.readers = args.readers;
+    stream_config.slot_crc = args.slot_crc;
     if (args.forward) stream_config.forward_width = args.forward;
     if (args.draft) {
         stream_config.forward_width = kForwardWidth;
@@ -1212,7 +1218,8 @@ int run(const Args &args) {
     const double open_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - opened).count();
     std::cout << "decode open pair " << pair << " layers " << s.qsa.size() << " capacity " << args.capacity << " readers " << args.readers
               << " context " << args.context << " weights_bytes " << decoder->weight_bytes() << " work_bytes "
-              << decoder->layout().work_bytes << " state_bytes " << decoder->layout().state_bytes << " open_s " << open_s << (args.mock ? " mock" : "") << "\n";
+              << decoder->layout().work_bytes << " state_bytes " << decoder->layout().state_bytes << " open_s " << open_s << " slot_crc "
+              << (stream->parallel_crc() ? "parallel" : "serial") << (args.mock ? " mock" : "") << "\n";
 
     std::vector<int64_t> ids;
     {
@@ -1881,7 +1888,9 @@ int run(const Args &args) {
     std::cout << "decode cache lookups " << lookups << " hits " << hits << " prefetch_hits " << prefetch_hits << " misses " << misses
               << " stalled_layers " << stalled << " read_bytes " << cache_after.read_bytes - cache_before.read_bytes << " evictions "
               << cache_after.evictions - cache_before.evictions << " peak_pinned " << cache_after.peak_pinned_slots << " quarantined "
-              << cache_after.quarantined_slots << "\n";
+              << cache_after.quarantined_slots << " loads " << cache_after.loads - cache_before.loads << " load_read_us "
+              << (cache_after.read_ns - cache_before.read_ns) / 1000 << " load_crc_us " << (cache_after.crc_ns - cache_before.crc_ns) / 1000
+              << "\n";
     if (args.prefetch_fill) {
         std::cout << "decode fill issued " << cache_after.prefetch_reads - cache_before.prefetch_reads
                   << " late " << cache_after.late_prefetch_hits - cache_before.late_prefetch_hits
@@ -2026,6 +2035,11 @@ int main(int argc, char **argv) try {
         }
         else if (arg == "--capacity") args.capacity = static_cast<uint32_t>(std::stoul(value()));
         else if (arg == "--readers") args.readers = static_cast<uint32_t>(std::stoul(value()));
+        else if (arg == "--slot-crc") {
+            const std::string v = value();
+            check(v == "measured" || v == "serial" || v == "parallel", "--slot-crc takes measured, serial or parallel");
+            args.slot_crc = v == "serial" ? SlotCrc::kSerial : v == "parallel" ? SlotCrc::kParallel : SlotCrc::kMeasured;
+        }
         else if (arg == "--context") args.context = std::stoull(value());
         else throw std::runtime_error("unknown argument " + arg);
     }

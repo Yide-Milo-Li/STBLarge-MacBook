@@ -108,6 +108,11 @@ private:
     stbl::metal::compute::F11KBlockCheck check_;
 };
 
+// Whether a reader checks the CRC32C of a slot's two blocks one after the other or at once (macOS
+// only). kMeasured runs them at once in the configurations where that was measured to be faster;
+// the other two are for runs that compare settings. Both blocks are always checked before a bind.
+enum class SlotCrc : uint8_t { kMeasured, kSerial, kParallel };
+
 struct ExpertStreamConfig {
     RoutedShape shape = kQwen4RoutedShape;
     uint32_t capacity = 0;        // enough for pinned unions and the prefetch round
@@ -117,6 +122,7 @@ struct ExpertStreamConfig {
     stbl::metal::compute::F11KBlockCheck block_check = stbl::metal::compute::F11KBlockCheck::kRecords;
     // F_NOCACHE and no read-ahead on macOS, as the Phase 0 baseline measured the drive.
     bool uncached_reads = true;
+    SlotCrc slot_crc = SlotCrc::kMeasured;
     // The store's sample verification when the stream opens. A caller that has just run it on the
     // same open store may turn it off.
     bool sample_store = true;
@@ -156,6 +162,8 @@ public:
     const stbl::metal::cache::ExpertCache &cache() const { return *cache_; }
     const StoreSlotCatalog &catalog() const { return catalog_; }
     const ExpertStreamConfig &config() const { return config_; }
+    // What config().slot_crc came to on this device.
+    bool parallel_crc() const { return parallel_crc_; }
     const stbl::metal::compute::DeviceBuffer &slots() const { return slots_; }
     // The store's whole exception list, then the guard.
     const stbl::metal::compute::DeviceBuffer &exceptions() const { return exceptions_; }
@@ -183,6 +191,7 @@ private:
     ExpertStream() = default;
 
     ExpertStreamConfig config_;
+    bool parallel_crc_ = false;
     StoreSlotCatalog catalog_;
     stbl::metal::weights::VerifyReport sample_report_;
     stbl::metal::compute::DeviceBuffer slots_;
