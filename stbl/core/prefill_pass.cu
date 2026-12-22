@@ -48,9 +48,9 @@ int pf_read_from(stbl_model *m, const PfState &p, int il, int n, bool split) {
     return std::max(pf_need_from(m, p, il, n, split), std::min(n - 1, n - p.keep));
 }
 
-// STBL_PF_PARTS C: 0 off; 2 each layer only the rows read later, the rows of a sub-chunk run only for the window of the rows after it through
-// pf_split_ctx (the recipe's, when it has one; else through pf_front, its calls as they are). In mode 0 every row is computed: the experts of
-// the rows C leaves out are not read, and the decode after a long prompt would miss them in the later layers.
+// STBL_PF_PARTS C with part 1 or with Z (without them pf_cone_full decides, in mode 0 too): 0 off; 2 each layer only the rows read later, the
+// rows of a sub-chunk run only for the window of the rows after it through pf_split_ctx (the recipe's, when it has one; else through pf_front,
+// its calls as they are). Mode 0 comes here only with Z (part 1 starts at mode 3) and gets 0: Z's window rows go through pf_front.
 int pf_cone_mode() { return pff_part(kPfpCone) && pff_mode() > 0 ? 2 : 0; }
 // STBL_PF_PARTS Z (or STBL_PF_CED, in every mode; changes the output): 0 off; 1 or 2 the layers Recipe::pf_trunc gives for it only on a
 // request's last rows, their windows from the first of them (the cone's rows, so C's plan with or without C).
@@ -64,15 +64,29 @@ int pf_ced_mode() {
     }();
     return env >= 0 ? env : pff_part(kPfpCed) ? 1 : 0;
 }
+// STBL_PF_PARTS C in every mode, 0 too, without part 1 and without Z: the request decides (pf_pass, PfState::cone_end kConePlanned). The first
+// layer that computes only some rows is about to be read ahead; when the layers before it have routed the request to at least as many experts
+// as the cache has slots now (those the prefill borrows left out), a later layer's expert can stay only in place of one of theirs, and the
+// request takes its cone. With fewer, the slots left would have kept the experts of the rows C leaves out, and the decode after it would miss
+// them: every row is computed. Both sides are counts of this request and this cache: there is no constant here, and none is to be tuned.
+bool pf_cone_full() { return pff_part(kPfpCone) && !pff_part(kPfpOea) && !pf_ced_mode(); }
+constexpr int64_t kConePlanned = -2;
+void pf_cone_say() {
+    static bool said = false;
+    if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS C: each layer only the rows later layers, the state and the heads read (said once)\n");
+    said = true;
+}
 // A prefill request of n positions from m->pos: its cone (PfState::cone_*). Going back from the last layer, whose output the request reads at
 // its last max(1, p.keep) positions (the rows whose experts stay cached), each layer's input at Recipe::pf_cone of its output (and at the draft
 // head's rows), the layer before's output there, until a layer reads every position. Off (cone_end -1) without it, with a dump, or when the
 // recipe keeps every row. Z: a layer Recipe::pf_trunc truncates to t rows reads them, not what pf_cone gives (still every row where pf_cone
 // does); ced_floor = the request's end less t when that is past its start (else every row is computed and nothing is truncated).
+// With pf_cone_full the cone is planned only.
 void pf_cone_plan(stbl_model *m, PfState &p, int n) {
     p.cone_end = -1, p.ced_floor = -1;
     const int ced = pf_ced_mode();
-    if ((!pf_cone_mode() && !ced) || m->dump_moe || m->dump_attn || p.dump) return;
+    const bool full = pf_cone_full();
+    if ((!full && !pf_cone_mode() && !ced) || m->dump_moe || m->dump_attn || p.dump) return;
     const int L = m->c.layers, dr = m->drafter ? n - m->drafter->pf_first_row(n) : 0;
     p.cone_in.assign(L, -1), p.cone_out.assign(L, -1), p.ced_on.assign(L, 0);
     bool any = false;
@@ -88,7 +102,7 @@ void pf_cone_plan(stbl_model *m, PfState &p, int n) {
         p.cone_in[il] = q = k;
     }
     static bool said = false, said_z = false;
-    if (!said && any) fprintf(stderr, "stbl: STBL_PF_PARTS C: each layer only the rows later layers, the state and the heads read (said once)\n");
+    if (any && !full) pf_cone_say();
     if (!said && !any && pff_mode() > 0) fprintf(stderr, "stbl: STBL_PF_PARTS C: %s reads every row of every layer: no cone (said once)\n", m->recipe->name());
     said = true;
     if (ced && !said_z && tz)
@@ -96,7 +110,7 @@ void pf_cone_plan(stbl_model *m, PfState &p, int n) {
                 "changes the output; said once)\n", z0, tz, ced);
     if (ced && !said_z && !tz) fprintf(stderr, "stbl: STBL_PF_PARTS Z: %s truncates no layer: not truncated (STBL_PF_CED=%d; said once)\n", m->recipe->name(), ced);
     said_z = said_z || ced;
-    if (any) p.cone_end = m->pos + n;
+    if (any) p.cone_end = full ? kConePlanned : m->pos + n;
     if (any && tz && n > tz) p.ced_floor = m->pos + n - tz;
 }
 // C: the pass's first row (0 .. n; n: none) of layer il whose input (out false) / output (out true) the request reads; 0 without the cone.
@@ -649,7 +663,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             // before cin are not computed, and its windows start at ced_floor, so nothing reads them)
             const bool cex = cin > 0 && cin < n && p.ced_floor >= 0 && p.ced_on[il] && p.cone_in[il] >= 0;
             const int cfrom = cin >= n ? n : cex ? cin : cin / S * S, fout = cout >= n ? n : cex ? cfrom : cout / S * S,
-                      cmode = cfrom || fout ? pf_cone_mode() : 0;
+                      cmode = cfrom || fout ? (pf_cone_full() ? 2 : pf_cone_mode()) : 0;
             const bool ht = !sp && l.kind == LayerKind::kMoE && pff_part(kPfpHostTop);  // STBL_PF_PARTS H
             const std::vector<float> *bvl_h = ht && !p.vl_mask.empty() ? m->recipe->pf_bias_vl(m, il) : nullptr;
             const std::vector<float> *bvl2_h = ht && !p.vl_mask.empty() && il + 1 < c.layers ? m->recipe->pf_bias_vl(m, il + 1) : nullptr;
@@ -1010,6 +1024,17 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                         if (w == m->ec.where.end() && led_early[(size_t)il * E + e]) led_back++;
                     }
                 }
+            // STBL_PF_PARTS C, planned: this layer is the last that computes every row (pf_cone_full; a split pass computes them all). Once taken,
+            // the request's later passes keep it (the rows left out have no state in those layers); not taken, its next pass asks again.
+            if (p.cone_end == kConePlanned && split >= n && il + 1 < c.layers && p.cone_out[il] < 0 && p.cone_out[il + 1] >= 0) {
+                size_t used = 0;  // (routed by the request so far; none are marked without STBL_PF_SCHED: not taken)
+                for (size_t i = 0; sched && i < (size_t)(il + 1) * E; i++) used += p.hand_mark[i] & 1;
+                const size_t room = m->ec.where.size() + m->free_slots.size() + (m->ec.slots - m->next_slot) + pool_free.size() + stale.size() + pooled.size();
+                if (sched && used >= room) p.cone_end = p.hand_end, pf_cone_say();
+                if (led)
+                    fprintf(stderr, "stbl: STBL_PF_LEDGER: a pass of %d positions: STBL_PF_PARTS C %s: layers 0 to %d routed the request to %zu experts, the "
+                            "cache has %zu slots\n", n, p.cone_end >= 0 ? "taken" : "not taken", il, used, room);
+            }
             std::vector<int> rem;  // cluster support: the worker's experts among them
             for (int e : need) {
                 const uint64_t key = (uint64_t)il << 32 | (uint32_t)e;
@@ -1106,7 +1131,9 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 std::vector<int> o(E);
                 std::iota(o.begin(), o.end(), 0);
                 std::stable_sort(o.begin(), o.end(), [&](int a, int b) { return cnt[a] > cnt[b]; });
-                if (p.all_n > 0 && n >= p.all_n && !nx_from && !pf_read_from(m, p, il + 2, n, split < n) && !pf_cone_row(m, p, il + 2, n, split < n, true)) {
+                const bool planned = p.cone_end == kConePlanned && il + 2 < c.layers && p.cone_out[il + 2] >= 0;  // (C may still leave out rows there)
+                if (p.all_n > 0 && n >= p.all_n && !planned && !nx_from && !pf_read_from(m, p, il + 2, n, split < n) &&
+                    !pf_cone_row(m, p, il + 2, n, split < n, true)) {
                     for (int e : o)
                         if ((!sched && !avail()) || !queue_read(il + 1, e, true)) break;
                     for (int e = 0; e < E && il + 2 < c.layers; e++)

@@ -94,6 +94,7 @@ void conc_bind(stbl_conc &C, int k) {
     if (k == C.cur) return;
     conc_save(C, C.cur);
     conc_load(C, k);
+    if (C.m->lwp) C.m->lwp->hand_end = -1;  // (a prompt fed in pieces does not go on across it: core/prefill_pass.cu pf_hand_begin)
     C.cur = k;
 }
 
