@@ -17,7 +17,8 @@ Each round runs every mode once, each in its own process and so from an empty ca
 alternate their order (forward, reversed, forward, ...), so a drift of the machine falls on
 every mode alike. Before a run the script waits until no other benchmark or test of this
 repository runs (--busy, at most --quiet-seconds; then the session ends unless --allow-busy), and
-it refuses to start on battery power. While a run lasts, the system's memory counters are
+it refuses to start on battery power. Where the processes cannot be listed it does not wait, and
+the report gives them as unknown (null). While a run lasts, the system's memory counters are
 sampled as run_decode_capacity.py samples them.
 
 The verdict follows the Phase 4 plan: a setting replaces the baseline only for a repeatable gain
@@ -55,9 +56,18 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from run_decode_capacity import growth, output, sample  # noqa: E402
 
 SCHEMA = "stbl-decode-session"
-# Other measurements of this repository that use the GPU or the SSD. Paths, so that a system
-# daemon such as replayd does not match.
-BUSY = r"/(decode|decode_mock|decode_fixture|replay|test_metal|test_dense|test_api|bench_moe_chain|phase0_bench|mem_hog)( |$)|stbl/run\.py|bench_suite\.py"
+# Other work of this repository that uses the GPU, the memory or the SSD: every program below
+# build/metal, the named ones wherever they lie, and the Python entry points and tests. Only what a
+# process runs counts and not what its arguments name: an editor has stbl/run.py open, a shell or
+# make starts this session, and two sessions that counted each other would both wait. A directory
+# may hold a space, so a path ends only at an option or an assignment. The groups leave out the
+# directories of this machine; busy() shows a process from there on.
+_PATH = r"(?:(?! -)[^=])*?"
+BUSY = "|".join((
+    rf"^(?:{_PATH}/)?(build/metal/(?:[^\s/]+/)*\w+)(?: |$)",
+    r"^\S*(/(?:decode|decode_mock|decode_fixture|replay|test_metal|test_dense|test_api|bench_moe_chain|phase0_bench|test_phase0_host|mem_hog))(?: |$)",
+    rf"^(?:{_PATH}[Pp]ython[\d.]*(?: -\S+(?: \w+)?)* (?:{_PATH}/)?|\S*/)?"
+    r"(stbl/(?:run|serve|cli)\.py|(?:scripts/)?bench_suite\.py|stblarge|tests/metal/\w+/(?!run_\w+_session)\w+\.py)(?: |$)"))
 WINDOW_TIMES = ("wall", "gpu", "read_wait")
 WINDOW_COUNTS = ("lookups", "hits", "prefetch_hits", "misses", "late_hits", "stalled_layers", "read_bytes", "prefetch_reads",
                  "wasted_prefetches", "cancelled_reads")
@@ -97,20 +107,25 @@ def parse_decode(text):
     return out
 
 
+def processes():
+    """Every process as "PID COMMAND". Empty where they cannot be listed: a host without ps
+    (Windows) or a sandbox that refuses it. -ww: COLUMNS would otherwise cut the lines."""
+    return output(["ps", "-axwwo", "pid=,command="]).splitlines()
+
+
 def busy(pattern):
-    """The other measurements running now, as their command lines."""
+    """The other measurements running now: the command line of each from the match, or the group
+    in it, on."""
     own = os.getpid()
     found = []
-    for line in output(["ps", "-axo", "pid=,command="]).splitlines():
+    for line in processes():
         pid, _, command = line.strip().partition(" ")
         if not pid.isdigit() or int(pid) == own or "run_decode_session" in command:
             continue
         command = command.strip()
         match = re.search(pattern, command)
         if match:
-            # Shift the excerpt only as far as needed to show the matching argument.
-            start = min(match.start(), max(0, match.end() - 160))
-            found.append(command[start:start + 160])
+            found.append(command[match.start(match.lastindex or 0):][:160])
     return found
 
 
@@ -126,7 +141,8 @@ def environment():
     return {"power": power, "thermal_warning": warning, "load_average": load,
             "machine": output(["sysctl", "-n", "hw.model"]).strip() or None,
             "os": output(["sw_vers", "-productVersion"]).strip() or None,
-            "revision": output(["git", "rev-parse", "HEAD"]).strip() or None}
+            "revision": output(["git", "rev-parse", "HEAD"]).strip() or None,
+            "processes_listed": bool(processes())}
 
 
 def run_once(a, command, mode, options, round_index, order_index):
@@ -174,7 +190,7 @@ def run_once(a, command, mode, options, round_index, order_index):
     counted = [s for _, s in samples if s] or [{}]
     report = {"mode": mode, "round": round_index, "order": order_index, "exit": done.returncode, "seconds": round(time.monotonic() - start, 1),
               "waited_for_quiet_seconds": round(start - waited, 1),
-              "busy": others, "load_average": before["load_average"],
+              "busy": others if others or before.get("processes_listed", True) else None, "load_average": before["load_average"],
               "thermal_warning": thermal_warning, "power": power, "warm_reached": bool(reached),
               "growth_whole_run": growth(counted[0], counted[-1]), "growth_after_warm": after,
               "most_swap_used_mb": max((s.get("swap_used_mb", 0.0) for _, s in samples), default=0.0),
@@ -263,6 +279,8 @@ def run(a):
     if env["power"] == "battery" and not a.allow_battery:
         raise Refused("the machine is on battery power")
     os.makedirs(a.work, exist_ok=True)
+    if not env.get("processes_listed", True):
+        print("the processes of this machine cannot be listed: another measurement would go unseen", flush=True)
     command = shlex.split(a.command)
     # The command as given, without the directories of its files.
     report = {"schema": SCHEMA, "schema_version": 1, "environment": env,

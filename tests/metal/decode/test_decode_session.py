@@ -5,8 +5,11 @@ Usage: test_decode_session.py --tmp DIR
 """
 import argparse
 import copy
+import glob
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -14,6 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 SCRIPT = os.path.join(HERE, "run_decode_session.py")
 sys.path.insert(0, HERE)
 import run_decode_session as session  # noqa: E402
@@ -63,6 +67,26 @@ def expect(ok, what):
         print(f"FAIL: {what}", file=sys.stderr)
 
 
+def makefile_programs():
+    """The program of every command the Metal Makefiles would run, from a dry run of each of their
+    targets. None where there is no make."""
+    if not shutil.which("make"):
+        return None
+    found = set()
+    for path in sorted(glob.glob(os.path.join(REPO, "stbl", "metal", "*", "Makefile")) + glob.glob(os.path.join(REPO, "stbl", "metal", "*", "*.mk")) +
+                       [os.path.join(REPO, "metal", "Makefile")]):
+        with open(path, encoding="utf-8") as f:
+            targets = sorted({t for line in re.findall(r"^\.PHONY:(.*)$", f.read().replace("\\\n", " "), re.M) for t in line.split()})
+        for target in targets:
+            text = subprocess.run(["make", "-n", "-C", os.path.dirname(path), "-f", os.path.basename(path), target, "CKPT=/ckpt", "IDS=/ids",
+                                   "TRACE=/trace", "TRACES=a=/trace", "BENCH=/bench"], capture_output=True, text=True).stdout
+            for command in re.split(r"[\n;|&]+|\b(?:do|then|exec|caffeinate(?: -\w+)*)\b", text.replace("\\\n", " ")):
+                program = re.match(r'\s*(?:[A-Z_][A-Z_0-9]*=\S* +)*"?([^\s"]*/build/[^\s"]*\w)"?(?:\s|$)', command)
+                if program:
+                    found.add(program[1])
+    return found
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--tmp", required=True)
@@ -83,7 +107,7 @@ def main():
             os.remove(out)
         cmd = [sys.executable, "-B", SCRIPT, "run", "--command", f'"{sys.executable}" "{fake}" k d q --ckpt "{tmp}/ckpt" --ids ids.txt',
                *[x for m in modes for x in ("--mode", m)], "--window", "cold:0:20", "--window", "steady:8:0", "--work", os.path.join(tmp, "work"),
-               "--json", out, "--pause", "0", "--quiet-seconds", "0", "--warm-seconds", "0", "--busy", "no process has this in its command line 7c1f", *extra]
+               "--json", out, "--pause", "0", "--quiet-seconds", "0", "--warm-seconds", "0", "--busy", "(?!)", *extra]
         done = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, "FAKE_PLAN": plan_path})
         report = json.load(open(out, encoding="utf-8")) if os.path.exists(out) else None
         calls = json.load(open(plan_path + ".calls")) if os.path.exists(plan_path + ".calls") else []
@@ -195,14 +219,13 @@ def main():
     refused(run(plan, ["a=--readers 8", "a=--readers 4"], name="usage")[0], "--mode takes NAME=OPTIONS", "a name twice")
     refused(run(plan, ["a=--readers 8", "b c=--readers 4"], name="usage")[0], "--mode takes NAME=OPTIONS", "a name with a space")
 
-    # Long interpreter paths can push the matching argument beyond the report limit.
+    # A long directory can push the program beyond the report limit, and names this machine.
     early = "/bin/decode " + "a" * 180
     late = "/bin/" + "b" * 180 + "/decode --tokens 4"
     processes = f"0 {early}\n0 {late}\n{os.getpid()} /bin/decode\n0 /bin/replayd\n"
     with patch.object(session, "output", return_value=processes):
         matches = session.busy(session.BUSY)
-        expect(len(matches) == 2 and matches[0] == early[:160] and "/decode" in matches[1]
-               and len(matches[1]) <= 160, "bounded process descriptions retain late matches")
+        expect(matches == ["/decode " + "a" * 152, "/decode --tokens 4"], f"bounded process descriptions start at the program: {matches}")
 
     # Another measurement on the machine: the session waits, then ends, unless told to go on.
     # A host without ps (Windows) cannot see other processes, and the session then never waits.
@@ -220,12 +243,51 @@ def main():
     finally:
         sleeper.kill()
         sleeper.wait()
-    # The default pattern takes this repository's tools by their paths, not a daemon of a similar name.
-    import re
-    expect(re.search(session.BUSY, "/Users/x/stbl/build/metal/decode/decode k d q --ckpt m") and
-           re.search(session.BUSY, "/tmp/x/decode_fixture k d q") and
-           re.search(session.BUSY, "/tmp/c/stbl/build/metal/cache/replay") and re.search(session.BUSY, "python3 stbl/run.py out.npz") and
-           not re.search(session.BUSY, "/usr/libexec/replayd") and not re.search(session.BUSY, "/usr/bin/decoder --x"), "the default busy pattern")
+    # The default pattern takes what a process of this repository runs, wherever its directories lie.
+    for command in ("/Users/x/stbl/build/metal/decode/decode k d q --ckpt m", "/Users/x/My Projects/stbl/build/metal/decode/decode k d q",
+                    "/tmp/x/decode_fixture k d q", "/tmp/c/stbl/build/metal/cache/replay", "./build/phase0_bench --out-dir runs",
+                    "../../build/metal/compute/san/test_host", "python3 stbl/run.py out.npz", "python3 -B stbl/cli.py run m",
+                    "/opt/a b/Python.app/Contents/MacOS/Python -X dev /Users/x/My Projects/r/stbl/serve.py m", "/x/bin/python3.15 /x/bin/stblarge run m",
+                    "python3 -B scripts/bench_suite.py run out chat", "python3 -B ../../../tests/metal/decode/check_forward.py --lib l"):
+        expect(re.search(session.BUSY, command), f"not seen as a measurement: {command}")
+    # Not what an argument names, nor the processes that lead to this session or to one that waits as it does.
+    for command in ("/usr/libexec/replayd", "/usr/bin/decoder --x", "vim stbl/run.py", "/usr/bin/vim /Users/x/r/stbl/run.py",
+                    "emacs /Users/x/r/tests/metal/decode/decode.cpp", "/Applications/Some Editor.app/Contents/MacOS/Editor -n /Users/x/r/stbl/serve.py",
+                    "/usr/libexec/clangd --compile-commands-dir=/x/stbl/build/metal/decode", "/bin/sh -c cd /x; python3 -B stbl/run.py a.npz",
+                    "/bin/zsh /tmp/round.sh", "make -C stbl/metal/engine check2 SESSION=/x/stbl/build/metal/decode/s1",
+                    "make check2 SESSION=/x/stbl/build/metal/decode/s1 CKPT=/m",
+                    "python3 -B ../../../tests/metal/decode/run_suite_session.py run --out /x/stbl/build/metal/decode/s1",
+                    "python3 -B tests/metal/decode/run_decode_session.py run --command /x/decode k d q"):
+        expect(not re.search(session.BUSY, command), f"taken for a measurement: {command}")
+    # What it shows of a process still matches, and names none of the machine's directories.
+    shown = "0 /Users/x/r/stbl/build/metal/decode/decode k d q\n0 /x/bin/python3 -B /Users/x/r/stbl/run.py out.npz\n"
+    with patch.object(session, "output", return_value=shown):
+        found = session.busy(session.BUSY)
+    expect(found == ["build/metal/decode/decode k d q", "stbl/run.py out.npz"] and all(re.search(session.BUSY, x) for x in found), f"what is shown: {found}")
+    programs = makefile_programs()
+    if programs is None:
+        print("no make on this host: the Makefiles' programs are not compared with the busy pattern")
+    else:
+        names = {os.path.basename(x) for x in programs}
+        expect(len(programs) > 40 and {"decode", "replay", "phase0_bench", "phase2_bench_throughput", "phase3_bench", "test_sublayer"} <= names,
+               f"the Makefiles' programs were not read: {sorted(programs)}")
+        unseen = sorted(x for x in programs if not re.search(session.BUSY, x + " --option"))
+        expect(not unseen, f"add to BUSY what the Makefiles run: {unseen}")
+    for path in glob.glob(os.path.join(REPO, "tests", "metal", "*", "*.py")):
+        name = "/".join(path.split(os.sep)[-4:])
+        expect(bool(re.search(session.BUSY, "python3 -B " + name)) != bool(re.search(r"/run_\w+_session\.py$", name)), f"the busy pattern and {name}")
+
+    # COLUMNS does not cut a process's line, and a list that cannot be read is unknown and not quiet.
+    if session.processes():
+        with patch.dict(os.environ, COLUMNS="40"):
+            sleeper = subprocess.Popen([sys.executable, "-c", "import sys, time; time.sleep(120)", "x" * 80, marker])
+            try:
+                expect(session.busy(marker), "a narrow COLUMNS hid a process")
+            finally:
+                sleeper.kill()
+                sleeper.wait()
+    with patch.object(session, "output", return_value=""):
+        expect(session.environment()["processes_listed"] is False, "a process list that cannot be read")
 
     # Regression: check() tolerates tiny float drift while still catching tampered figures.
     tiny = copy.deepcopy(report)
@@ -359,8 +421,9 @@ def main():
             once_report = session.run_once(once_args, [sys.executable, fake, "k", "d", "q"], "base", "--readers 8", 0, 0)
             expect(once_report["warm_reached"] is False and once_report["fits"] is None and once_report["thermal_warning"] is True,
                    f"run_once warm_reached/thermal tracking: {once_report}")
+            expect(once_report["busy"] == [], "a quiet machine")
 
-            # vm_stat fails once. The watcher samples at once here.
+            # vm_stat fails once, on a machine whose processes cannot be listed. The watcher samples at once here.
             class Prompt(threading.Event):
                 asked = False
 
@@ -374,13 +437,14 @@ def main():
             zero = {"pageouts": 0, "swapouts": 0, "compressions": 0, "decompressions": 0, "swapins": 0}
             some, more = {**zero, "compressions": 5000}, {**zero, "compressions": 9000}
             for what, taken, fits in (("the first", [{}, some, more], False), ("the last", [zero, more, {}], None)):
-                env_seq = iter([{"power": "AC", "thermal_warning": False, "load_average": None}] * 2)
+                env_seq = iter([{"power": "AC", "thermal_warning": False, "load_average": None, "processes_listed": False}] * 2)
                 sample_seq = iter(taken)
                 os.remove(plan_path + ".calls")
                 with patch.object(session, "threading", SimpleNamespace(Event=Prompt, Thread=threading.Thread)):
                     once_report = session.run_once(once_args, [sys.executable, fake, "k", "d", "q"], "base", "--readers 8", 0, 0)
                 expect(once_report["warm_reached"] and once_report["fits"] is fits and once_report["growth_whole_run"]["compressions"] > 0,
                        f"{what} sample without counters: {once_report}")
+            expect(once_report["busy"] is None, "processes that cannot be listed are unknown, not quiet")
         finally:
             if old_plan is None:
                 os.environ.pop("FAKE_PLAN", None)
