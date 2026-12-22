@@ -2,6 +2,7 @@ __pycache__/
 *.so
 /bench/
 /.venv/
+/.local/
 *.egg-info/
 /stbl/build/
 /stbl/entconv
