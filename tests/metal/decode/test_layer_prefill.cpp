@@ -1,0 +1,189 @@
+// Faults and lease lifetime on a converted --write-fixture checkpoint.
+#include <algorithm>
+#include <iostream>
+#include <set>
+#include <stdexcept>
+
+#include "models/qwen4_moe/metal/layer_prefill.h"
+#include "models/qwen4_moe/metal/mtp_decoder.h"
+
+using namespace stbl::metal::compute;
+using namespace stbl::models::qwen4_moe::metal;
+namespace weights = stbl::metal::weights;
+namespace cache = stbl::metal::cache;
+namespace engine = stbl::metal::engine;
+
+namespace {
+
+void require(bool condition, const std::string &message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+template <class F>
+void refused(F call, const std::string &reason) {
+    try {
+        call();
+    } catch (const std::exception &e) {
+        require(std::string(e.what()).find(reason) != std::string::npos, e.what());
+        return;
+    }
+    throw std::runtime_error("missing refusal for " + reason);
+}
+
+std::vector<uint8_t> save(Qwen4Decoder &d) {
+    std::vector<uint8_t> blob(d.state_size());
+    require(d.save_state(blob.data(), blob.size()) == blob.size(), "short save");
+    return blob;
+}
+
+void check(Qwen4Decoder &d, Dispatcher &device, ExpertStream &stream, cache::FaultSource &faults) {
+    constexpr uint32_t n = 13;
+    int tokens[n] = {1, 7, 3, 11, 12, 1, 20, 14, 9, 25, 19, 0, 4};
+    constexpr uint64_t budget = 4ull << 20;
+    DecodeTokenReport report;
+    std::string why;
+    int next = -1;
+    const auto run = [&] {
+        require(layer_prefill(d, tokens, n, budget, next, report, 1), "unexpected prefill fallback");
+    };
+    const auto no_pins = [&] {
+        stream.cache().drain();
+        for (uint32_t i = 0; i < stream.config().capacity; ++i)
+            require(!stream.cache().slot(i).pins, "a completed batch still pins a slot");
+    };
+
+    int32_t chosen[kForwardWidth];
+    int64_t input[n];
+    std::copy_n(tokens, n, input);
+    require(d.forward(input, 2, chosen, report, why), why);
+    require(!layer_prefill(d, tokens, n, 1, next, report), "insufficient budget accepted");
+    require(!layer_prefill(d, tokens, n, budget, next, report, 0), "empty slot pool accepted");
+    tokens[n - 1] = -1;
+    refused(run, "token out of range");
+    tokens[n - 1] = input[n - 1];
+    require(d.rollback(0, why), "preflight changed the pending suffix");
+    require(d.forward(input, kForwardWidth, chosen, report, why), why);
+    require(d.forward(input + kForwardWidth, n - kForwardWidth, chosen, report, why), why);
+    const int expected = chosen[n - kForwardWidth - 1];
+    const auto state = save(d);
+    d.restart();
+
+    // Fail a read in tile two, after the first GDN fold has completed.
+    const auto &table = d.row_sources().embedding;
+    const uint64_t block = engine::RowReader::kBlock;
+    const uint64_t offset = table.offset + tokens[kForwardWidth] * d.shape().hidden * 2ull;
+    faults.arm({cache::ReadFaultKind::kError, table.file_id, offset / block * block, block, 0, 1});
+    refused(run, "rows");
+    require(faults.fired() == 1 && !d.position() && !d.step(1, chosen[0], report, why), "continued a partial fold");
+    faults.disarm();
+    d.restart();
+
+    // Invalidate the first binding between encode and commit. A retry must
+    // replay the same pairs under the same pin and consume no extra key.
+    unsigned injected = 0;
+    std::set<std::pair<uint32_t, uint32_t>> seen;
+    d.set_commit_hook([&](uint64_t, uint32_t layer, uint32_t attempt, const std::vector<ReadyExpertSlot> &slots) {
+        require(slots.size() == 1 && !d.release_routes(why), "lease size or early release");
+        const auto &slot = slots.front();
+        if (!attempt) require(seen.emplace(layer, slot.expert_id).second, "expert leased twice across tiles");
+        if (injected) return;
+        const auto *entry = stream.catalog().entry({0, layer, slot.expert_id});
+        require(entry, "unknown routed key");
+        const auto &b = entry->blocks[0];
+        F11KBinding binding{slot.gate_up.weights_slice.offset_bytes, b.rows, b.k, b.exception_base, b.exception_length};
+        ComputeError err;
+        if (!device.bind_f11_k_block(const_cast<DeviceBuffer &>(stream.slots()), binding, stream.config().block_check, err))
+            throw std::runtime_error(err.format());
+        ++injected;
+    });
+    run();
+    require(injected == 1 && report.rebuilt_batches == 1, "stale binding was not rebuilt once");
+    require(report.hits + report.demand_misses == seen.size(), "lookup count differs from the layer unions");
+    require(next == expected && save(d) == state, "single-slot prefill changed output or state");
+    no_pins();
+    d.restart();
+
+    d.set_commit_hook([](auto, auto, auto, const auto &) { throw std::runtime_error("before commit"); });
+    refused(run, "before commit");
+    no_pins();
+    d.load_state(state.data(), state.size());
+    require(save(d) == state, "load did not recover a failed pass");
+    d.restart();
+
+    // Arm a read only after the main embeddings have landed. Token 7 is
+    // the first true successor the MTP layer needs during the head pass.
+    d.set_commit_hook({});
+    const uint64_t successor = table.offset + tokens[1] * d.shape().hidden * 2ull;
+    d.set_wait_fault([&](uint64_t, uint32_t layer) {
+        if (layer == d.shape().qsa.size())
+            faults.arm({cache::ReadFaultKind::kError, table.file_id, successor / block * block, block, 0, 1});
+        return true;
+    });
+    refused(run, "MTP embedding");
+    require(faults.fired() == 1, "missing MTP fault");
+    d.set_wait_fault({});
+    faults.disarm();
+    d.restart();
+
+    auto *head = static_cast<uint16_t *>(d.tensor("lm_head.weight")->contents());
+    const auto old = head[0];
+    head[0] = 0x7fc0;
+    refused(run, "nonfinite prompt logit");
+    head[0] = old;
+    refused([&] { d.state_size(); }, "failed");
+    no_pins();
+    d.restart();
+
+    bool reading = false;
+    d.set_commit_hook([&](auto, auto, auto, const auto &) { reading = true; });
+    d.set_wait_fault([&](auto, auto) { return !reading; });
+    refused(run, "completion was not reported");
+    require(stream.cache().stats().quarantined_slots == 1, "lost completion did not quarantine the lease");
+    refused([&] { d.restart(); }, "not reported");
+    refused([&] { d.load_state(state.data(), state.size()); }, "not reported");
+}
+
+}  // namespace
+
+int main(int argc, char **argv) try {
+    require(argc == 5, "usage: test_layer_prefill kernels.metal kernels_dense.metal kernels_qwen4.metal CKPT");
+    std::string dir = argv[4], why;
+    ComputeError err;
+    std::unique_ptr<Dispatcher> device;
+    if (!Dispatcher::create(argv[1], "", device, err) || !load_decode_libraries(*device, argv[2], argv[3], err) ||
+        !load_forward_libraries(*device, argv[2], argv[3], true, err)) throw std::runtime_error(err.format());
+    std::unique_ptr<weights::WeightStore> store;
+    weights::Error we;
+    if (!weights::WeightStore::open(dir, {dir + ".f11", dir + ".f11res"}, weights::qwen4_moe_registry_spec(), store, we))
+        throw std::runtime_error(we.format());
+    CkptMeta meta;
+    ModelShape s;
+    require(meta.open(dir, why), why);
+    if (!config_shape(meta, s, err)) throw std::runtime_error(err.format());
+    s.ngram_rows = 64;  // decode --write-fixture
+    DecodeWeights staged;
+    if (!stage_decode_fixture(*device, *store, s, staged, err)) throw std::runtime_error(err.format());
+    ExpertStreamConfig config;
+    config.shape = {static_cast<int32_t>(s.hidden), static_cast<int32_t>(s.inter), s.experts, s.top_k};
+    config.forward_width = kForwardWidth;
+    config.capacity = (2 * kForwardWidth + 1) * s.top_k;
+    config.include_mtp = true;
+    config.sample_store = false;
+    std::unique_ptr<ExpertStream> stream;
+    require(ExpertStream::open(*device, *store, config, stream, why), why);
+    cache::FaultSource faults;
+    std::unique_ptr<Qwen4Decoder> decoder;
+    Qwen4DecoderConfig options;
+    options.context = 32;
+    options.row_fault_source = &faults;
+    require(Qwen4Decoder::open(*device, *store, *stream, std::move(staged), options, decoder, why), why);
+    reference::MtpConfig mtp;
+    mtp.norm_per_stream = true;
+    decoder->attach_mtp(std::make_unique<MtpDecoder>(*decoder, *store, mtp), mtp.norm_per_stream);
+    check(*decoder, *device, *stream, faults);
+    std::cout << "PASS layer prefill preflight, single-slot unions, binding retry, recovery and quarantine\n";
+    return 0;
+} catch (const std::exception &e) {
+    std::cerr << "FAIL " << e.what() << '\n';
+    return 1;
+}

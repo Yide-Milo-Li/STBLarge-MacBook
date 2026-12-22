@@ -285,6 +285,7 @@ public:
 private:
     friend struct DecoderFaultTest;
     friend class MtpDecoder;
+    friend class LayerPrefill;
     struct SiteWeights {
         stbl::metal::compute::DeviceSpan norm;
         GatedResidualWeights mix;
@@ -345,6 +346,8 @@ private:
     std::vector<ReadyRouter> routers_;
     std::vector<ReadySharedExpert> shareds_;
     stbl::metal::compute::DeviceBuffer residents_, work_, state_, logits_;
+    // Keep the pass buffer alive if a routed submission lost completion.
+    stbl::metal::compute::DeviceBuffer uncertain_prefill_;
 
     TokenRowSources sources_;
     stbl::metal::cache::PosixFiles row_files_;

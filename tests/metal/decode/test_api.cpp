@@ -487,8 +487,13 @@ int main(int argc, char **argv) try {
         std::vector<float> rows(n * row), reference(row), actual(row);
         int continuation = -1;
         uint64_t hits = 0, misses = 0;
+        const char *flag = getenv("STBL_METAL_LAYER_PREFILL");
+        const bool layered = flag && !strcmp(flag, "1");
+        const std::string full_routes = dir + "/full_routes";
+        if (layered) setenv("STBL_DUMP_ROUTES", full_routes.c_str(), 1);
         {
             Opened full(ckpt, n + 1, 512);
+            if (layered) unsetenv("STBL_DUMP_ROUTES");
             check(stbl_step_n(full.m, prompt.data(), n, rows.data(), choices.data()) == 0, "long stbl_step_n");
             check(!memcmp(rows.data(), all.data(), all.size() * sizeof(float)), "stbl_step_n lost early rows");
             for (int i = 0; i < ctx; ++i) check(choices[i] == nx[i], "stbl_step_n lost early choices");
@@ -504,8 +509,31 @@ int main(int argc, char **argv) try {
               "long prefill changed the next prediction or logits");
         uint64_t found = 0, loaded = 0;
         stbl_stats(prefix.m, &found, &loaded);
-        check(hits == found && misses == loaded && found + loaded > batched,
-              "long prefill changed expert lookups");
+        if (layered) {
+            // Derive the union independently from the all-row route dump.
+            // The continuation is a separate lookup of every layer's top_k.
+            CkptMeta meta;
+            ModelShape s;
+            stbl::metal::compute::ComputeError error;
+            std::string why;
+            check(meta.open(ckpt, why) && config_shape(meta, s, error), "cannot read the route dimensions");
+            std::ifstream file(full_routes, std::ios::binary);
+            std::vector<int32_t> ids((n + 1) * s.qsa.size() * s.top_k);
+            check(bool(file.read(reinterpret_cast<char *>(ids.data()), ids.size() * sizeof(int32_t))), "short route dump");
+            unlink(full_routes.c_str());
+            std::vector<bool> seen(s.qsa.size() * s.experts);
+            for (size_t i = 0; i < n * s.qsa.size() * s.top_k; ++i) {
+                check(ids[i] >= 0 && uint32_t(ids[i]) < s.experts, "invalid expert in route dump");
+                seen[(i / s.top_k % s.qsa.size()) * s.experts + ids[i]] = true;
+            }
+            const auto minimum = std::count(seen.begin(), seen.end(), true) + s.qsa.size() * s.top_k;
+            const auto *limit = getenv("STBL_METAL_LAYER_PREFILL_BYTES");
+            check(found + loaded >= minimum && found + loaded <= hits + misses &&
+                  ((limit && *limit) || found + loaded == minimum), "wrong layer prefill lookup count");
+        } else {
+            check(hits == found && misses == loaded && found + loaded > batched,
+                  "long prefill changed expert lookups");
+        }
         std::cout << "PASS 64-token prefill and continuation match all-row decode\n";
     }
 
