@@ -16,7 +16,7 @@ DECODE := $(COMMON) ../compute/reference.cpp $(addprefix $(MODEL)/,resident_stag
 REFERENCE := $(addprefix $(MODEL)/reference/,dense_ref.cpp host_decode.cpp) ../compute/reference.cpp \
     $(MODEL)/route_select.cpp $(MODEL)/model_shape.cpp ../../safetensors.cpp
 HEADERS := $(wildcard *.h $(MODEL)/*.h $(MODEL)/reference/*.h ../compute/*.h ../weights/*.h ../cache/*.h ../../core/*.h ../../*.h \
-    ../../models/qwen4_exp/ngram_hash.h ../../models/qwen4_exp/kq_qsa_*.cuh)
+    ../../models/qwen4_exp/ngram_hash.h ../../models/qwen4_exp/kq_qsa_*.cuh $(TEST)/*.h $(TEST)/../compute/*.h)
 KERNELS := ../compute/kernels.metal $(TEST)/probe.metal
 DENSE := $(COMMON) $(addprefix $(MODEL)/,gated_residual.cpp gated_residual_columns.cpp gdn.cpp qsa.cpp ple.cpp \
     route_select.cpp reference/dense_ref.cpp reference/host_decode.cpp) \
@@ -153,7 +153,7 @@ test-rows: $(BUILD)/test_rows
 test-rows-sanitize: $(BUILD)/san_rows
 	"$<" $(ROWARGS)
 
-$(BUILD)/decode: $(TEST)/decode.cpp $(DECODER) ../compute/dispatcher.mm $(HEADERS) $(TEST)/dense_checks.h $(DENSE_KERNELS) $(FORWARD_KERNELS) Makefile | $(BUILD)
+$(BUILD)/decode: $(TEST)/decode.cpp $(DECODER) ../compute/dispatcher.mm $(HEADERS) $(DENSE_KERNELS) $(FORWARD_KERNELS) Makefile | $(BUILD)
 	$(CXX) $(FLAGS) -fobjc-arc $< $(DECODER) ../compute/dispatcher.mm -framework Foundation -framework Metal -o "$@"
 
 # Whole tokens on the device from the token IDs in IDS (one a line). MODE=correct checks every
@@ -232,7 +232,7 @@ resident-session: $(BUILD)/decode
 # preload; then the session above runs at every share of its 128 experts.
 FIXTURE := $(BUILD)/fixture/ckpt
 FIXTURE_RUN = "$(BUILD)/decode_fixture" $(DENSE_KERNELS) --any-shape --ckpt "$(FIXTURE)" --ids "$(FIXTURE)/ids.txt" --context 64 --capacity 128
-$(BUILD)/decode_fixture: $(TEST)/decode.cpp $(DECODER) ../compute/dispatcher.mm $(HEADERS) $(TEST)/dense_checks.h $(DENSE_KERNELS) Makefile | $(BUILD)
+$(BUILD)/decode_fixture: $(TEST)/decode.cpp $(DECODER) ../compute/dispatcher.mm $(HEADERS) $(DENSE_KERNELS) Makefile | $(BUILD)
 	$(CXX) $(FLAGS) -DSTBL_DECODE_FIXTURE -fobjc-arc $< $(DECODER) ../compute/dispatcher.mm -framework Foundation -framework Metal -o "$@"
 
 test-resident: $(BUILD)/decode_fixture converters
