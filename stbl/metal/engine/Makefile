@@ -312,7 +312,7 @@ $(BUILD)/libstbl_metal.so: $(API) ../compute/dispatcher.mm $(HEADERS) $(DENSE_KE
 # is the CUDA engine's, which the top-level Makefile builds.
 install: $(BUILD)/libstbl_metal.so
 	test "$$(uname -s)" = Darwin
-	cp "$<" $(STBL)/libstbl.so
+	cp "$<" $(STBL)/libstbl.so.new && mv -f $(STBL)/libstbl.so.new $(STBL)/libstbl.so
 	ln -sfn libstbl.so $(STBL)/libstbl-metal.dylib
 
 # Phase 4.3. scripts/bench_suite.py run whole over a stand-in that has the entry points
