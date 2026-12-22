@@ -15,8 +15,82 @@ struct TestReadFail {
     }
 };
 
+// Whether no read into a cache slot is queued or in flight: a moment of it is enough for a slot no new read is queued into. The host thread
+// is the only one that queues reads here, so each class, once seen empty, holds none of the earlier reads; no two locks are held together.
+// The reader thread raises pf_busy and bg_busy under pf_mu, so none of its pieces is missed here; it lowers them without the lock, once
+// the piece is in its slot, so a value read here can only be too high (one more look), and an aligned int is read whole.
+bool reads_idle(stbl_model *m) {
+    if (m->pf_defer) return false;  // STBL_PF_DEFER (experimental): its staged pieces are in no count, such slots stay out till the close
+    {
+        std::lock_guard<std::mutex> lk(m->pf_mu);
+        if (m->pf_reading) return false;
+        if (m->ur && (__atomic_load_n(&m->ur->pf_busy, __ATOMIC_ACQUIRE) || __atomic_load_n(&m->ur->bg_busy, __ATOMIC_ACQUIRE))) return false;
+    }
+    if (!m->ur) return true;  // (read_pieces has joined its threads)
+    std::lock_guard<std::mutex> lk(m->ur->mu);
+    return m->ur->demand.empty() && !m->ur->demand_busy;
+}
+
+// stbl_model::late_slots to the free list once no read can write into them; false: not yet.
+bool late_back(stbl_model *m) {
+    if (m->late_slots.empty()) return true;
+    if (!reads_idle(m)) return false;
+    m->free_slots.insert(m->free_slots.end(), m->late_slots.begin(), m->late_slots.end());
+    m->late_slots.clear();
+    return true;
+}
+
+// A failed call waits this long for the reads in flight. A drive that works lands everything in flight (at most 64 pieces of 2 MiB) in
+// well under a second; one that does not gives a command back after 30 s at the earliest (Linux's nvme timeout), which is not waited for.
+constexpr std::chrono::milliseconds kLateWait{1000};
+
+// A call failed with experts of its layer in the cache's map whose bytes never came (a miss is mapped before it is read), and maybe with
+// prefetches its layer had taken over still being read. Every expert the layer touched leaves the cache, and so does every prefetch not
+// landed; the slots are free once no read is in flight, at the latest at a later reset, prefill or lease (late_back).
+void reads_failed(stbl_model *m) {
+    const auto until = std::chrono::steady_clock::now() + kLateWait;
+    for (int s = 0; s < m->nur_n; s++)  // STBL_NURSERY: before pf_settle moves them into the cache; these slots stay out of use
+        if (m->nur[s].tick == m->nur_tick && s != m->nur_copying) nur_unmap(m, s);
+    {
+        std::lock_guard<std::mutex> lk(m->pf_mu);
+        m->pf_queue.clear(), m->pf_bg.clear();  // no piece not started is read any more
+        for (auto it = m->pf_jobs.begin(); it != m->pf_jobs.end();) {
+            PfJob &jb = *it->second;
+            int state = 0;
+            const bool queued = jb.state.compare_exchange_strong(state, 3);
+            if (!queued && state != 1) {
+                ++it;
+                continue;
+            }
+            if (!queued && !jb.nur) m->late_slots.push_back(jb.slot);
+            job_unmap(m, it->first, jb, queued);
+            m->pf[3]++;
+            it = m->pf_jobs.erase(it);
+        }
+    }
+    pf_settle(m);
+    ExpertCache &ec = m->ec;
+    for (auto it = ec.where.begin(); it != ec.where.end();) {
+        const int s = it->second.first;
+        if (m->ds_use[s] != m->ds_tick) {
+            ++it;
+            continue;
+        }
+        m->late_slots.push_back(s);
+        if (m->evs) evs_drop(m, it->first);
+        ec.lru.erase(it->second.second);
+        it = ec.where.erase(it);
+    }
+    while (!late_back(m) && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::microseconds(100));
+}
+
 template <class F>
 auto reads_call(stbl_model *m, F run) {
     TestReadFail t(m);
-    return run();
+    try {
+        return run();
+    } catch (...) {
+        reads_failed(m);
+        throw;
+    }
 }

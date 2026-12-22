@@ -170,6 +170,7 @@ int stbl_memguard_poll(stbl_model *m) {
 
 void stbl_reset(stbl_model *m) {
     m->seq_bad = false;
+    late_back(m);
     ev_long_set(m, false);
     m->ev_off += m->pos;  // the eviction clock carries on
     m->pos = 0;

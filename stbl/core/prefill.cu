@@ -49,11 +49,13 @@ void pf_alloc(stbl_model *m, PfState &p, int N_, uint8_t *base) {
     if (base) CK(cudaMemsetAsync(base, 0, p.bytes, m->st));  // zeroed, as cudaMalloc + memset gave them
 }
 
+bool late_back(stbl_model *m);  // core/read_fail.cu
+
 // Prefetches of the decode path still queued are cancelled (their slots freed) and the ones being read are waited for, so
 // every expert in the cache has landed and no read lands in a slot the prefill takes; abandoned prefetches' slots whose
 // reads are over are freed (the ones still being read stay out of every list). STBL_NURSERY: then the nursery empties.
 void pf_settle(stbl_model *m) {
-    if (m->pf_jobs.empty() && m->pf_free.empty() && m->nur_freed.empty()) return nur_flush(m);
+    if (m->pf_jobs.empty() && m->pf_free.empty() && m->nur_freed.empty() && m->late_slots.empty()) return nur_flush(m);
     for (auto it = m->pf_jobs.begin(); it != m->pf_jobs.end();) {
         PfJob &jb = *it->second;
         int state = 0;
@@ -66,7 +68,10 @@ void pf_settle(stbl_model *m) {
                 m->ur->cv.notify_all();
             }
             while ((state = jb.state.load()) == 1) std::this_thread::yield();
-            if (state == 4) job_unmap(m, it->first, jb, false);  // a failed read: the expert leaves; its slot (pieces may still land) stays out of use
+            if (state == 4) {  // a failed read: the expert leaves; its slot (pieces may still land) is free once no read is in flight
+                if (!jb.nur) m->late_slots.push_back(jb.slot);
+                job_unmap(m, it->first, jb, false);
+            }
         }
         it = m->pf_jobs.erase(it);
     }
@@ -77,6 +82,7 @@ void pf_settle(stbl_model *m) {
         m->nur_free.insert(m->nur_free.end(), m->nur_freed.begin(), m->nur_freed.end());
         m->nur_freed.clear();
     }
+    late_back(m);
     nur_flush(m);  // STBL_NURSERY: the prefill and its retention see only the cache
 }
 

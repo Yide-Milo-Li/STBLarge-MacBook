@@ -386,6 +386,10 @@ struct stbl_model {
     bool seq_bad = false, seq_guard = true;
     int test_throw_after = 0;  // STBL_TEST_THROW_AFTER=K: the K-th forward of an entry point runs whole, then fails as if it had thrown
     int test_read_fail = 0, test_read_fail_n = 0;  // STBL_TEST_READ_FAIL=K[:N] (core/read_fail.cu): the calls to go to the last one failed, N
+    // cache slots in no list because a read may still write into them after its expert left the cache (core/read_fail.cu): free again once
+    // no read is in flight
+    std::vector<int> late_slots;
+    int pf_reading = 0;  // pf_mu: prefetch_worker's pieces taken off the queue and not done (with io_uring: Uring::pf_busy / bg_busy)
 };
 
 // The contiguous copy of the LRU order the eviction scan reads (core/evict_scan.cu), and its counts; plain arrays.
