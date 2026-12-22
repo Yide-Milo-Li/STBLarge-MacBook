@@ -15,6 +15,7 @@
 #include "models/qwen4_exp/ngram_hash.h"
 #include "models/qwen4_moe/metal/forward_routes.h"
 #include "models/qwen4_moe/metal/reference/dense_ref.h"
+#include "models/qwen4_moe/metal/reference/prefill.h"
 #include "models/qwen4_moe/metal/route_select.h"
 #include "safetensors.h"
 
@@ -288,6 +289,10 @@ struct HostDecoder::Impl {
         std::vector<float> rms;
     };
 
+    struct PrefillRow {
+        std::vector<uint16_t> h, inj, xn, experts;
+    };
+
     void project_gdn(int layer, const std::vector<uint16_t> &x, Column &col) {
         const LayerWeights &w = layers[layer];
         const size_t d = s.hidden, channels = gdn_channels(s), v = static_cast<size_t>(s.value_heads) * s.linear_dim;
@@ -492,26 +497,28 @@ struct HostDecoder::Impl {
         project_qsa(0, x, col, index);
     }
 
+    void commit_stream(size_t p, std::vector<uint16_t> &h) {
+        auto &a = *mtp;
+        // A committed input at p supplies the true next token for H[p-1].
+        // The last H has no successor yet and stays in carry.
+        if (p) {
+            a.pos = p - 1;
+            Column col;
+            a.feedback(a.carry, history[p], col, true);
+            if (a.options.hint) {
+                RouteSelection routes;
+                std::string ignored;
+                if (a.draft_routes(a.carry, col, nullptr, routes, ignored))
+                    a.options.hint(a.pos, std::vector<uint32_t>(routes.expert_ids, routes.expert_ids + s.top_k));
+            }
+        }
+        a.carry = std::move(h);
+    }
+
     void flush_mtp() {
         auto &a = *mtp;
         size_t p = history.size() - a.pending_streams.size();
-        for (auto &h : a.pending_streams) {
-            // A committed input at p supplies the true next token for H[p-1].
-            // The last H has no successor yet and stays in carry.
-            if (p) {
-                a.pos = p - 1;
-                Column col;
-                a.feedback(a.carry, history[p], col, true);
-                if (a.options.hint) {
-                    RouteSelection routes;
-                    std::string ignored;
-                    if (a.draft_routes(a.carry, col, nullptr, routes, ignored))
-                        a.options.hint(a.pos, std::vector<uint32_t>(routes.expert_ids, routes.expert_ids + s.top_k));
-                }
-            }
-            a.carry = std::move(h);
-            ++p;
-        }
+        for (auto &h : a.pending_streams) commit_stream(p++, h);
         a.pending_streams.clear();
     }
 
@@ -942,6 +949,167 @@ bool HostDecoder::forward(const int64_t *tokens, size_t count, std::vector<StepR
     }
     m.pos = start + count;
     m.reversible = count;
+    return true;
+}
+
+size_t HostDecoder::prefill_scratch(size_t count, const PrefillPlan &plan) const {
+    const auto &m = *impl_;
+    const auto &s = m.s;
+    if (m.layers.empty()) throw std::invalid_argument("the decoder is not open");
+    if (!count || count > INT32_MAX || m.history.size() > INT32_MAX - count)
+        throw std::invalid_argument("invalid prefill position count");
+    if (!plan.dense_width || plan.dense_width > kMaxPositions || !plan.pool_slots ||
+        plan.pool_slots > plan.slots.size())
+        throw std::invalid_argument("invalid prefill dense width or slot pool");
+    if (!s.top_k || s.top_k > kMaxRoutedExperts || s.experts > kMaxRouterExperts || s.qsa.size() > INT32_MAX)
+        throw std::invalid_argument("unsupported prefill router or layer count");
+
+    size_t bytes = 0;
+    const auto add = [&](size_t rows, size_t stride) {
+        if (rows > (SIZE_MAX - bytes) / stride) throw std::overflow_error("prefill scratch overflow");
+        bytes += rows * stride;
+    };
+    const size_t d = s.hidden, all = d * s.streams;
+    add(count, sizeof(Impl::PrefillRow) + sizeof(RouteSelection) + s.top_k * sizeof(prefill::Pair));
+    add(count, (all + s.streams + d + s.top_k * d) * sizeof(uint16_t));
+    add(plan.slots.size(), sizeof(PrefillSlot));
+    add(s.experts, sizeof(prefill::Group));
+    add(std::min<size_t>(s.experts, plan.pool_slots), sizeof(uint32_t));
+    // One norm workspace and one projection tile, reused across layers.
+    add(all, sizeof(uint16_t));
+    add(s.streams, sizeof(float));
+    const size_t gdn = (size_t{s.key_heads} + s.value_heads) * 2 * s.linear_dim + 2 * size_t{s.value_heads};
+    const size_t qsa = size_t{s.heads} * 2 * s.head_dim + size_t{s.index_heads} * s.index_dim;
+    add(std::min(count, plan.dense_width), sizeof(Impl::Column) + (s.streams + std::max(gdn, qsa)) * sizeof(uint16_t));
+    return bytes;
+}
+
+bool HostDecoder::prefill(const int64_t *tokens, size_t count, PrefillPlan &plan, std::vector<StepResult> &out,
+                          StageSink *sink, std::string &err) {
+    auto &m = *impl_;
+    const auto &s = m.s;
+    uint64_t clock;
+    try {
+        const size_t bytes = prefill_scratch(count, plan);
+        if (bytes > plan.scratch_bytes) throw std::invalid_argument("prefill scratch needs " + std::to_string(bytes) + " bytes");
+        if (!tokens) throw std::invalid_argument("missing prefill tokens");
+        clock = prefill::start_clock(s, bool(m.mtp), count, plan);
+    } catch (const std::exception &e) {
+        err = e.what();
+        return false;
+    }
+    for (size_t j = 0; j < count; ++j) {
+        if (tokens[j] < 0 || tokens[j] >= s.vocab) {
+            err = "token " + std::to_string(tokens[j]) + " is outside the vocabulary";
+            return false;
+        }
+    }
+    auto slots = plan.slots;
+    const size_t start = m.history.size(), d = s.hidden, all = s.streams * d;
+    const int layers = static_cast<int>(m.layers.size());
+    std::vector<Impl::PrefillRow> rows(count);
+    std::vector<RouteSelection> routes(count);
+    std::vector<uint16_t> norm(all);
+    std::vector<float> rms(s.streams);
+    std::vector<StepResult> results(count);
+    // Once a ring has advanced there is no reversible suffix. As for a failed
+    // step, refuse further decoding until open() replaces the partial state.
+    struct Pass {
+        Impl &m;
+        bool complete = false;
+        ~Pass() {
+            m.sink = nullptr;
+            if (!complete) m.layers.clear();
+        }
+    } pass{m};
+    commit();
+    m.sink = sink;
+    m.history.insert(m.history.end(), tokens, tokens + count);
+    for (size_t j = 0; j < count; ++j) {
+        m.pos = start + j;
+        auto &h = rows[j].h;
+        h.resize(all);
+        for (size_t i = 0; i < all; i += d) memcpy(h.data() + i, m.embed + tokens[j] * d, d * 2);
+        m.put(-1, "embed", h);
+    }
+    for (int il = 0; il < layers; ++il) {
+        const auto &w = m.layers[il];
+        const bool ple = static_cast<uint32_t>(il) == s.ple_layer;
+        for (size_t first = 0; first < count; first += plan.dense_width) {
+            std::vector<Impl::Column> tile(std::min(plan.dense_width, count - first));
+            for (size_t i = 0; i < tile.size(); ++i) {
+                m.pos = start + first + i;
+                auto &h = rows[first + i].h;
+                if (ple) m.ple(il, h);
+                const auto order = !il || ple ? NormOrder::kColumns : NormOrder::kPacks;
+                hc_norm(s, h.data(), w.attn.norm, order, norm.data(), rms.data());
+                std::vector<uint16_t> x;
+                m.mix(il, "attn", w.attn, norm, rms, x, &tile[i].inj);
+                if (s.qsa[il]) m.project_qsa(il, x, tile[i]);
+                else m.project_gdn(il, x, tile[i]);
+            }
+            for (size_t i = 0; i < tile.size(); ++i) {
+                const size_t j = first + i;
+                m.pos = start + j;
+                auto &row = rows[j];
+                const auto &c = tile[i];
+                const auto att = s.qsa[il] ? m.finish_qsa(il, c)
+                                           : m.finish_gdn(il, c, m.state[il].recurrent.data(), false);
+                m.put(il, "attn_out", att);
+                hc_combine(s, row.h.data(), att.data(), c.inj.data(), row.h.data());
+                m.put(il, "attn_stream", row.h);
+                hc_norm(s, row.h.data(), w.mlp.norm, NormOrder::kPacks, norm.data(), rms.data());
+                m.mix(il, "mlp", w.mlp, norm, rms, row.xn, &row.inj);
+                if (!m.route(il, row.xn, routes[j], err)) return false;
+                row.experts.resize(s.top_k * d);
+            }
+        }
+        prefill::schedule(s, il, clock, routes, slots, plan.pool_slots,
+                          [&](const prefill::Group *groups, size_t n, const prefill::Pair *pairs) {
+            if (m.route_sink) {
+                std::vector<uint32_t> ids(n);
+                for (size_t i = 0; i < n; ++i) ids[i] = groups[i].id;
+                m.route_sink(0, il, ids);
+            }
+            for (size_t i = 0; i < n; ++i) {
+                const auto &g = groups[i];
+                for (size_t k = 0; k < g.count; ++k) {
+                    const auto pair = pairs[g.begin + k];
+                    auto &row = rows[pair.column];
+                    m.expert(il, g.id, row.xn.data(), row.experts.data() + pair.rank * d);
+                }
+            }
+        });
+        for (size_t j = 0; j < count; ++j) {
+            m.pos = start + j;
+            auto &row = rows[j];
+            std::vector<uint16_t> sub;
+            m.combine(il, row.xn, routes[j], row.experts, sub);
+            hc_combine(s, row.h.data(), sub.data(), row.inj.data(), row.h.data());
+            m.put(il, "stream", row.h);
+        }
+    }
+    for (size_t j = 0; j < count; ++j) {
+        m.pos = start + j;
+        auto &h = rows[j].h;
+        hc_norm(s, h.data(), m.mixer.norm, NormOrder::kPacks, norm.data(), rms.data());
+        std::vector<uint16_t> x;
+        m.mix(layers, "final", m.mixer, norm, rms, x, nullptr);
+        auto &result = results[j];
+        result.logits = m.project(m.head, s.vocab, d, x);
+        m.put(layers, "logits", result.logits);
+        result.next = greedy_token(result.logits.data(), s.vocab);
+        if (result.next < 0) {
+            err = "a logit is not finite at position " + std::to_string(m.pos);
+            return false;
+        }
+    }
+    if (m.mtp)
+        for (size_t j = 0; j < count; ++j) m.commit_stream(start + j, rows[j].h);
+    m.pos = start + count;
+    plan.slots.swap(slots);
+    out.swap(results);
+    pass.complete = true;
     return true;
 }
 
