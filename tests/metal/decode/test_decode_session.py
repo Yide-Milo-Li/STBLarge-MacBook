@@ -9,6 +9,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+from types import SimpleNamespace
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -253,6 +255,18 @@ def main():
     expect(j["verdict"] == "keep baseline" and not j["windows"]["steady"]["passes"] and
            "a run ended before --warm-seconds, so memory pressure after warm-up was not measured" in j["reasons"],
            f"unreached warm-up with macOS counters blocks adopt: {j['reasons']}")
+    faster = ([(50, 45), (50.5, 45.5)], [(47, 42), (47.2, 42.2)])
+    j = session.judge(synthetic(*faster, extra_mode={"growth_after_warm": {"compressions": 0, "swapouts": 0, "swapins": 186}}))["verdicts"][0]
+    expect(j["verdict"] == "keep baseline" and j["reasons"][0] == "a run swapped memory in after its warm-up" and
+           not j["windows"]["steady"]["passes"], f"a mode that was swapped in: {j['reasons']}")
+    base_pressed = synthetic(*faster)
+    base_pressed["runs"][1]["fits"] = False
+    j = session.judge(base_pressed)["verdicts"][0]
+    expect(j["verdict"] == "keep baseline" and j["reasons"][0] == "a run of the baseline compressed or swapped out memory after its warm-up" and
+           not j["windows"]["steady"]["passes"], f"a baseline that does not fit makes no mode faster: {j['reasons']}")
+    j = session.judge(synthetic(*faster, fits=None, extra_mode={"warm_reached": True, "growth_after_warm": {},
+                                                                "growth_whole_run": {"compressions": 9000, "swapouts": 100}}))["verdicts"][0]
+    expect(j["verdict"] == "keep baseline" and j["reasons"][0] == "a run has no memory counters after its warm-up", f"a missing sample: {j['reasons']}")
     j = session.judge(synthetic([(50, 45), (50.5, 45.5)], [(47, 42), (47.2, 42.2)], extra_all={"thermal_warning": True}))["verdicts"][0]
     expect(j["verdict"] == "keep baseline" and "a run recorded a thermal warning" in j["reasons"],
            f"thermal warning blocks adopt: {j['reasons']}")
@@ -345,6 +359,28 @@ def main():
             once_report = session.run_once(once_args, [sys.executable, fake, "k", "d", "q"], "base", "--readers 8", 0, 0)
             expect(once_report["warm_reached"] is False and once_report["fits"] is None and once_report["thermal_warning"] is True,
                    f"run_once warm_reached/thermal tracking: {once_report}")
+
+            # vm_stat fails once. The watcher samples at once here.
+            class Prompt(threading.Event):
+                asked = False
+
+                def wait(self, timeout=None):
+                    if self.asked:
+                        return super().wait(timeout)
+                    self.asked = True
+                    return False
+
+            once_args.warm_seconds = 0.0
+            zero = {"pageouts": 0, "swapouts": 0, "compressions": 0, "decompressions": 0, "swapins": 0}
+            some, more = {**zero, "compressions": 5000}, {**zero, "compressions": 9000}
+            for what, taken, fits in (("the first", [{}, some, more], False), ("the last", [zero, more, {}], None)):
+                env_seq = iter([{"power": "AC", "thermal_warning": False, "load_average": None}] * 2)
+                sample_seq = iter(taken)
+                os.remove(plan_path + ".calls")
+                with patch.object(session, "threading", SimpleNamespace(Event=Prompt, Thread=threading.Thread)):
+                    once_report = session.run_once(once_args, [sys.executable, fake, "k", "d", "q"], "base", "--readers 8", 0, 0)
+                expect(once_report["warm_reached"] and once_report["fits"] is fits and once_report["growth_whole_run"]["compressions"] > 0,
+                       f"{what} sample without counters: {once_report}")
         finally:
             if old_plan is None:
                 os.environ.pop("FAKE_PLAN", None)

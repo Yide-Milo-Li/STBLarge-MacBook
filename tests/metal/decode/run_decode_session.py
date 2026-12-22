@@ -27,8 +27,8 @@ are no worse and the same tokens. In numbers, for one window:
   repeatable  every run of the mode is faster at the median than every run of the baseline
   gain        mean of the baseline's medians minus mean of the mode's; it must exceed the spread
   tails       the mode's mean 95th and 99th percentile are not above the baseline's largest
-  memory      after --warm-seconds no run of the mode compressed or swapped out anything
-              (where the counters exist)
+  memory      after --warm-seconds no run of the mode or of the baseline compressed anything or
+              swapped it out or in, and the counters were read (where they exist)
 A mode is "adopt" when it passes in at least one window and in no window is slower than the
 baseline by more than the spread or worse in a tail; and when every run of the session wrote
 the same digest, that is the same tokens and logits. Otherwise it is "keep baseline", with the
@@ -168,12 +168,15 @@ def run_once(a, command, mode, options, round_index, order_index):
     else:
         thermal_warning = before["thermal_warning"]
     # Require a pre-end sample at or after warm_seconds so short runs cannot compare end to end.
-    warm = next((s for t, s in samples[:-1] if t - start >= a.warm_seconds), None)
-    after = growth(warm, samples[-1][1]) if warm is not None else {}
+    # vm_stat can fail once under pressure: take the next sample that has counters.
+    reached = [s for t, s in samples[:-1] if t - start >= a.warm_seconds]
+    after = growth(next(filter(None, reached), {}), samples[-1][1])
+    counted = [s for _, s in samples if s] or [{}]
     report = {"mode": mode, "round": round_index, "order": order_index, "exit": done.returncode, "seconds": round(time.monotonic() - start, 1),
-              "waited_for_quiet_seconds": round(start - waited, 1), "busy": others, "load_average": before["load_average"],
-              "thermal_warning": thermal_warning, "power": power, "warm_reached": warm is not None,
-              "growth_whole_run": growth(samples[0][1], samples[-1][1]), "growth_after_warm": after,
+              "waited_for_quiet_seconds": round(start - waited, 1),
+              "busy": others, "load_average": before["load_average"],
+              "thermal_warning": thermal_warning, "power": power, "warm_reached": bool(reached),
+              "growth_whole_run": growth(counted[0], counted[-1]), "growth_after_warm": after,
               "most_swap_used_mb": max((s.get("swap_used_mb", 0.0) for _, s in samples), default=0.0),
               # Without counters (not macOS) or a pre-end warm-up sample, the question has no answer.
               "fits": (after["compressions"] == 0 and after["swapouts"] == 0) if "compressions" in after else None}
@@ -202,21 +205,31 @@ def judge(report):
     same_tokens = len(digests) == 1
     def p(name, window, stat):
         return [r["windows"][window]["wall_ms"][stat] for r in runs[name]]
-    def warm_unmeasured(r):
-        return r.get("warm_reached") is False and "compressions" in r.get("growth_whole_run", {})
+    def pressure(name):
+        """What the memory counters hold against the runs of a mode. Its times are then no
+        measure of the setting, neither the mode's nor the baseline's."""
+        # A host without the counters has none for the whole run either.
+        unread = [r for r in runs[name] if r["fits"] is None and "compressions" in r.get("growth_whole_run", {})]
+        return [what for what, found in (
+            ("compressed or swapped out memory after its warm-up", any(r["fits"] is False for r in runs[name])),
+            ("swapped memory in after its warm-up", any(r.get("growth_after_warm", {}).get("swapins") for r in runs[name])),
+            ("ended before --warm-seconds, so memory pressure after warm-up was not measured", any(r.get("warm_reached") is False for r in unread)),
+            ("has no memory counters after its warm-up", any(r.get("warm_reached") is not False for r in unread))) if found]
 
     thermal_warned = any(r.get("thermal_warning") is True for r in report["runs"])
     spread = {w: max(max(p(name, w, "median")) - min(p(name, w, "median")) for name in modes) for w in windows}
     base = modes[0]
+    base_pressure = pressure(base)
     verdicts = []
     for name in modes[1:]:
         v = {"mode": name, "windows": {}, "reasons": []}
+        mode_pressure = pressure(name)
+        fits = not mode_pressure and not base_pressure
         passes = 0
         for w in windows:
             b, m = p(base, w, "median"), p(name, w, "median")
             gain = statistics.fmean(b) - statistics.fmean(m)
             tails = all(statistics.fmean(p(name, w, t)) <= max(p(base, w, t)) for t in ("p95", "p99"))
-            fits = all(r["fits"] is not False and not warm_unmeasured(r) for r in runs[name])
             ok = max(m) < min(b) and gain > spread[w] and tails and fits
             passes += ok
             v["windows"][w] = {"baseline_median_ms": b, "median_ms": m, "gain_ms": gain, "spread_ms": spread[w], "repeatable": max(m) < min(b),
@@ -225,10 +238,7 @@ def judge(report):
                 v["reasons"].append(f"slower than the baseline by more than the spread in the {w} window")
             if not tails:
                 v["reasons"].append(f"a worse tail in the {w} window")
-        if any(r["fits"] is False for r in runs[name]):
-            v["reasons"].append("a run compressed or swapped out memory after its warm-up")
-        if any(warm_unmeasured(r) for r in runs[name]):
-            v["reasons"].append("a run ended before --warm-seconds, so memory pressure after warm-up was not measured")
+        v["reasons"] += [f"a run {what}" for what in mode_pressure] + [f"a run of the baseline {what}" for what in base_pressure]
         if thermal_warned:
             v["reasons"].append("a run recorded a thermal warning")
         if not passes:
