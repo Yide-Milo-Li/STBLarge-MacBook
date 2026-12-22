@@ -105,6 +105,7 @@
 #include <stdexcept>
 
 #include "metal/cache/route_trace.h"
+#include "metal/compute/benchmark_lock.h"
 #include "metal/compute/reference.h"
 #include "metal/weights/store.h"
 #include "models/qwen4_moe/metal/decode_weights.h"
@@ -2019,6 +2020,10 @@ int main(int argc, char **argv) try {
 #endif
     }
     check(!args.ids.empty(), "--ids is required");
+    // Timed decodes and the other measurements refuse to overlap. A check waits for either.
+    using Lock = stbl::metal::BenchmarkLock;
+    Lock benchmark_lock;
+    if (!benchmark_lock.acquire(args.mode == "time" ? Lock::Use::Measurement : Lock::Use::Checkpoint)) return 75;
     return run(args);
 } catch (const std::exception &e) {
     std::cerr << "FAILED " << e.what() << "\n";

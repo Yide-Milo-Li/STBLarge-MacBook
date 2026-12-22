@@ -119,7 +119,7 @@ The runner reads the power source at the start, before every run and at the end.
 
 The [M5 Pro session](phase0-session-m5pro/summary.md) is archived with its manifest and raw results; `--check-session` on that directory checks it. Its hashes are of the files with LF line ends, and the check reads CRLF as LF, so it also passes in a Windows checkout.
 
-The session refuses a checkout with local changes, because the manifest's revision would then not name what ran. It also needs the machine to itself: another benchmark on the same machine changes the numbers. Since `bbb63b2` the Phase 0 benchmark and the dispatcher's benchmark take the [benchmark lock](moe-throughput.md#benchmark-isolation-and-memory-evidence). A run that starts while another participating program of the same user holds it ends at once, and the session lists it as failed. The session cannot detect a program that does not take the lock, such as `stbl/run.py` or the decode test.
+The session refuses a checkout with local changes, because the manifest's revision would then not name what ran. It also needs the machine to itself: another benchmark on the same machine changes the numbers. Since `bbb63b2` the Phase 0 benchmark and the dispatcher's benchmark take the [benchmark lock](moe-throughput.md#benchmark-isolation-and-memory-evidence). A run that starts while another participating program of the same user holds it ends at once, and the session lists it as failed. The session cannot detect a program that does not take the lock, such as `stbl/run.py`.
 
 Options go through `SESSION_ARGS`:
 
