@@ -253,15 +253,40 @@ def check_probe(path: pathlib.Path) -> None:
             m3_cells[(o, "wait_until_completed", "queued")]["round_trip_us"]["p50"],
             0.05,
         )
-    if dc["dispatcher_change_justified"]:
-        # A justified change must not rely on an experimental spin poll with mismatches,
-        # and must beat waitUntilCompleted consistently in both orders.
-        if dc["recommended_mechanism"] == "cpu_spin_poll":
-            assert spin_mismatches == 0
+    # The choice again, as probe.mk makes it: the fastest mechanism of each condition over both
+    # orders, a spin poll only if it never read a stale word. A change of the dispatcher is
+    # justified when the best queued one beats waitUntilCompleted by 15% in every order and condition.
+    mechanisms = [
+        m
+        for m in (
+            "wait_until_completed",
+            "completion_handler_semaphore",
+            "shared_event_listener",
+            "shared_event_sync",
+            "cpu_spin_poll",
+        )
+        if m3_cells[("forward", m, "idle")]["available"] and (m != "cpu_spin_poll" or spin_mismatches == 0)
+    ]
+
+    def trip(order: str, mechanism: str, condition: str) -> float:
+        return m3_cells[(order, mechanism, condition)]["round_trip_us"]["p50"]
+
+    best = {}
+    for cond in ("idle", "queued"):
+        best[cond] = min(mechanisms, key=lambda m: 0.5 * (trip("forward", m, cond) + trip("reverse", m, cond)))
+        assert dc[f"{cond}_best_mechanism"] == best[cond], f"decision c: {cond} best is not {best[cond]}"
         for o in ("forward", "reverse"):
-            rec_idle = m3_cells[(o, dc["recommended_mechanism"], "idle")]["round_trip_us"]["p50"]
-            wait_idle = m3_cells[(o, "wait_until_completed", "idle")]["round_trip_us"]["p50"]
-            assert rec_idle < wait_idle * 0.9
+            wait, fastest = trip(o, "wait_until_completed", cond), trip(o, best[cond], cond)
+            assert approx_eq(dc[f"{cond}_best_p50_us"][o], fastest, 0.05), f"decision c: {cond} {o} best p50"
+            assert approx_eq(dc[f"{cond}_speedup_p50"][o], wait / fastest, 1e-3), f"decision c: {cond} {o} speedup"
+    justified = best["queued"] != "wait_until_completed" and all(
+        trip(o, best["queued"], cond) < 0.85 * trip(o, "wait_until_completed", cond)
+        for o in ("forward", "reverse")
+        for cond in ("idle", "queued")
+    )
+    assert dc["dispatcher_change_justified"] is justified, f"decision c: justified is not {justified}"
+    recommended = best["queued"] if justified else "wait_until_completed"
+    assert dc["recommended_mechanism"] == recommended, f"decision c: recommended is not {recommended}"
 
     # Decision (d)
     dd = dec["d_moe_time_per_token"]
