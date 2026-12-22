@@ -113,7 +113,9 @@ struct DecodeLayout {
     std::vector<LayerArea> layers;
     uint64_t final_h = 0;  // [streams][hidden]: the streams after the last layer
     SiteArea final_site;   // the mixer; its x is what lm_head reads
-    uint64_t qsa_workspace = 0;  // optional block partials shared across layers, zero for the host selector
+    // Optional block partials, one part per position of a forward and shared across
+    // layers. Zero for the host selector.
+    uint64_t qsa_workspace = 0;
     uint64_t work_bytes = 0;
 
     std::vector<uint64_t> state;  // per layer, into the state buffer: gdn_state_layout or qsa_state_layout bytes
@@ -267,6 +269,11 @@ public:
     // The routes the last step took at a layer, and the entries of a QSA layer's block list.
     const RouteSelection &routes(uint32_t layer, uint32_t column = 0) const { return routes_[layer + layers_ * column]; }
     uint32_t qsa_entries(uint32_t layer, uint32_t column = 0) const { return qsa_entries_[layer][column]; }
+    // Whether a QSA layer selects and attends by block in one submission for these positions.
+    bool parallel_qsa(uint32_t layer, uint64_t position, uint32_t count) const {
+        return weights_.shape.qsa[layer] && layout_.qsa_workspace && parallel_qsa_position(position) &&
+               parallel_qsa_position(position + count - 1);
+    }
     // With lookahead: layer + 1's router logits on layer's MoE input at the last step, shape().experts
     // BF16 words. Null for the last layer and without lookahead.
     const uint16_t *lookahead(uint32_t layer) const;
@@ -323,6 +330,8 @@ private:
     bool run(const int64_t *tokens, uint32_t count, int32_t *next, DecodeTokenReport &report, std::string &error,
              bool columns, PromptPrefix *prefix);
     QsaView qsa_view(uint32_t layer) const;
+    // Records the block counts a completed parallel batch left for `count` positions.
+    bool read_parallel_blocks(uint32_t layer, uint32_t count, std::string &why);
 
     // Begins, encodes, commits and waits for one batch. `reads_slots` batches hold the routed
     // experts of the layer before `layer` and are rebuilt once after an f11_binding refusal.

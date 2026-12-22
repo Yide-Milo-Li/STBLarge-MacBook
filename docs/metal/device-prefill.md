@@ -4,7 +4,7 @@
 
 ## What runs on the device
 
-The [pass](../../stbl/models/qwen4_moe/metal/layer_prefill.cpp) visits each main layer once per span. It feeds up to eight positions at a time through the existing Metal encoders. Each tile folds its GDN deltas and advances the QSA and PLE rings before the next tile uses them. The host reads the QSA scores only after the front submission completes. It also reads the router logits and keeps each position's ranked routes.
+The [pass](../../stbl/models/qwen4_moe/metal/layer_prefill.cpp) visits each main layer once per span. It feeds up to eight positions at a time through the existing Metal encoders. Each tile folds its GDN deltas and advances the QSA and PLE rings before the next tile uses them. Where the host selects the QSA blocks, it reads the scores only after the front submission completes. The M5 Pro's [parallel attention](m5pro-attention.md#attention) selects in the same submission. It also reads the router logits and keeps each position's ranked routes.
 
 The [CPU scheduler](../../stbl/models/qwen4_moe/metal/reference/prefill.h) groups all tiles of the layer by expert. It orders resident keys first, then misses by decreasing use count and ascending ID. The device pass borrows at most the cache's acquisition limit at once. The real cache controls slot placement and eviction in acquisition order. It does not implement the reference simulator's position-based recency or issue next-layer prefetch guesses during the pass. With `STBL_METAL_PREFETCH_FILL=1`, the last tile's MTP flush also ends inside the pass, so the first draft after it gets no expert hint.
 

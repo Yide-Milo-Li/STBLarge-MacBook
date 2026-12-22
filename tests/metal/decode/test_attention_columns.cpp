@@ -3,7 +3,9 @@
 #include <cstring>
 #include <deque>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
+#include <vector>
 
 #include "metal/compute/reference.h"
 #include "models/qwen4_moe/metal/forward_routes.h"
@@ -184,6 +186,135 @@ void run(Dispatcher &d, uint32_t start, uint32_t n) {
     std::cout << "PASS start " << start << " columns " << n << " folds " << n + 1 << std::endl;
 }
 
+// Compare block-parallel columns with the serial ones on the same K/V, queries and
+// scores. Only the measured device and shape may take this path.
+void parallel(Dispatcher &d) {
+    ModelShape s;
+    s.hidden = 2048, s.eps = 1e-6f, s.heads = 16, s.kv_heads = 2, s.head_dim = 256, s.rotary_dim = 64, s.rope_theta = 1e7f;
+    s.index_heads = 4, s.index_dim = 128, s.index_ratio = 4, s.index_budget = 2048;
+    if (!supports_parallel_qsa(d, s)) {
+        std::cout << "skipped parallel columns: not the measured device" << std::endl;
+        return;
+    }
+    ComputeError err;
+    constexpr uint64_t context = 32768;
+    const uint64_t hidden = s.hidden * 2, qrow = s.heads * s.head_dim, kvrow = s.kv_heads * s.head_dim;
+    QsaLayout lay, step;
+    QsaStateLayout state;
+    REQUIRE(qsa_columns_layout(s, context, lay, err));
+    REQUIRE(qsa_layout(s, context, step, err));
+    REQUIRE(qsa_state_layout(s, context, state, err));
+    const uint64_t part = parallel_qsa_column_bytes(s, step.max_entries), bytes = kForwardWidth * part;
+    Buffers b{d, {}};
+    QsaView v;
+    v.context = context;
+    v.weights.o = b.make(hidden * qrow, 0.05f);
+    v.state = b.make(state.total_bytes, 1), v.scratch = b.make(lay.total_bytes), v.out = b.make(kForwardWidth * hidden);
+    const DeviceSpan workspace = b.make(bytes + 16);
+    const auto queries = make_dense_bf16_vec(kForwardWidth * qrow, 61, 1), raw = make_dense_bf16_vec(2 * kForwardWidth * qrow, 62, 1);
+    const auto scores = [&](uint32_t c) {
+        return reinterpret_cast<float *>(data(v.scratch) + lay.scores + c * (step.o - step.scores));
+    };
+    const auto fill = [&](uint32_t n, int pattern) {
+        memset(data(v.scratch), 0x55, lay.total_bytes);
+        memset(data(v.out), 0x33, kForwardWidth * hidden);
+        memset(data(workspace), 0x55, bytes + 16);  // neither path writes the trace of an empty block
+        memcpy(data(v.scratch) + lay.q, queries.data(), queries.size() * 2);
+        memcpy(data(v.scratch) + lay.qraw, raw.data(), raw.size() * 2);
+        for (uint32_t c = 0; c < n; ++c) {
+            // Distinct selections per column, ties, or gaps that leave empty blocks.
+            for (uint32_t j = 0; j < (v.position + c + 1) / 4; ++j)
+                scores(c)[j] = pattern == 0 ? float((j * 7933u + 977u * c) % 8563u) : pattern == 1 ? 0.0f : float((j / 32 + c) % 7);
+        }
+    };
+    const auto refused = [&](uint32_t n, DeviceSpan ws, const char *field) {
+        CommandBatch batch;
+        REQUIRE(d.begin_batch(batch, err));
+        REQUIRE(!encode_parallel_qsa_columns(d, batch, s, v, n, ws, err) && err.field == field && !batch.dispatches());
+    };
+    v.position = kFirstParallelQsaPosition - 1;
+    refused(2, workspace, "parallel_qsa");
+    v.position = 4096;
+    refused(0, workspace, "columns");
+    refused(kForwardWidth, {}, "workspace");
+    refused(kForwardWidth, at(workspace, 8), "workspace");
+    refused(kForwardWidth, at(workspace, 32), "workspace");
+    refused(kForwardWidth, v.scratch, "workspace");
+    refused(kForwardWidth, v.state, "workspace");
+
+    // The list becomes sparse at 2,051. Blocks close at multiples of 128.
+    const struct { uint32_t start, n; } blocks[] = {{256, 8}, {380, 8}, {2047, 8}, {2051, 1}, {2173, 5}, {4093, 7}, {32760, 8}};
+    for (const auto [start, n] : blocks) {
+        v.position = start;
+        for (int pattern = 0; pattern < (qsa_selects(s, start + n - 1) ? 3 : 1); ++pattern) {
+            CommandBatch batch;
+            uint32_t counts[kForwardWidth];
+            fill(n, pattern);
+            REQUIRE(qsa_write_column_blocks(s, v, n, counts, err));
+            REQUIRE(d.begin_batch(batch, err));
+            REQUIRE(encode_qsa_attention_columns(d, batch, s, v, n, counts, err));
+            submit(d, batch);
+            const std::vector<uint8_t> expected(data(v.scratch), data(v.scratch) + lay.total_bytes);
+            const std::vector<uint8_t> output(data(v.out), data(v.out) + kForwardWidth * hidden);
+
+            fill(n, pattern);
+            uint32_t selecting = 0;
+            for (uint32_t c = 0; c < n; ++c) selecting += qsa_selects(s, start + c);
+            REQUIRE(d.begin_batch(batch, err));
+            REQUIRE(encode_parallel_qsa_columns(d, batch, s, v, n, workspace, err));
+            REQUIRE(batch.dispatches() == 3 * n + selecting + 1);
+            submit(d, batch);
+            const auto matches = [&](const uint8_t *got, uint64_t offset, uint64_t size, const char *name, uint32_t c) {
+                if (memcmp(got, expected.data() + offset, size))
+                    throw std::runtime_error("parallel " + std::string(name) + " differs at " + std::to_string(start) + " column " +
+                                             std::to_string(c) + " pattern " + std::to_string(pattern));
+            };
+            for (uint32_t c = 0; c < n; ++c) {
+                uint32_t entries;
+                memcpy(&entries, data(workspace) + c * part, sizeof entries);
+                REQUIRE(entries == counts[c]);
+                const uint64_t list = lay.blocks + c * (step.o - step.scores);
+                matches(data(v.scratch) + list, list, uint64_t{entries} * kQsaBlockWords * 4, "block list", c);
+                const uint64_t o = lay.o + c * qrow * 2;
+                matches(data(v.scratch) + o, o, qrow * 2, "gated output", c);
+            }
+            // The serial columns keep the FP32 values of the last one only. An empty
+            // block writes no trace, so an earlier column's values remain there.
+            const uint32_t last = n - 1;
+            const auto *own = data(workspace) + last * part;
+            const uint64_t trace = parallel_qsa_bytes(step.max_entries);
+            const uint64_t closed = part - (((qrow + s.heads) * 4 + 15) & ~uint64_t{15});
+            const auto *list = reinterpret_cast<const uint32_t *>(expected.data() + lay.blocks + last * (step.o - step.scores));
+            for (uint32_t pair = 0; pair < s.heads * counts[last]; ++pair) {
+                const uint32_t *entry = list + pair % counts[last] * kQsaBlockWords;
+                if (!(entry[1] | entry[2] | entry[3] | entry[4])) continue;
+                const uint64_t offset = uint64_t{pair} * kQsaTraceValues * 4;
+                matches(own + trace + offset, lay.trace + offset, kQsaTraceValues * 4, "trace", last);
+            }
+            matches(own + closed - qrow * 4, lay.sig, qrow * 4, "gate", last);
+            matches(own + closed, lay.closed, (qrow + s.heads) * 4, "sum", last);
+            if (memcmp(data(v.out), output.data(), output.size())) throw std::runtime_error("parallel output differs at " + std::to_string(start));
+            for (uint64_t i = n * part; i < bytes + 16; ++i) REQUIRE(data(workspace)[i] == 0x55);
+        }
+        std::cout << "PASS parallel start " << start << " columns " << n << std::endl;
+    }
+    // A bad score zeroes its own column's count and no other.
+    v.position = 4096;
+    for (uint32_t bad = 0; bad < 3; ++bad) {
+        fill(3, 0);
+        scores(bad)[bad * 511] = std::numeric_limits<float>::quiet_NaN();
+        CommandBatch batch;
+        REQUIRE(d.begin_batch(batch, err));
+        REQUIRE(encode_parallel_qsa_columns(d, batch, s, v, 3, workspace, err));
+        submit(d, batch);
+        for (uint32_t c = 0; c < 3; ++c) {
+            uint32_t entries;
+            memcpy(&entries, data(workspace) + c * part, sizeof entries);
+            REQUIRE(!entries == (c == bad));
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char **argv) try {
@@ -197,6 +328,7 @@ int main(int argc, char **argv) try {
     for (uint32_t n = 1; n <= kForwardWidth; ++n) run(*d, 7 + n % 4, n);
     run(*d, 0, kForwardWidth);
     run(*d, 127, kForwardWidth);
+    parallel(*d);
     return 0;
 } catch (const std::exception &e) {
     std::cerr << e.what() << "\n";

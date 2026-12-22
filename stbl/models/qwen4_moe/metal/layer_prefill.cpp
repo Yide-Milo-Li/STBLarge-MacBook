@@ -185,7 +185,8 @@ void LayerPrefill::dense(uint32_t first) {
     if (layer) restore(layer - 1, first);
     const auto &a = d.layout_.layers[layer];
     const auto width = d.columns_;
-    const bool split = s.qsa[layer] && qsa_selects(s, d.position_ + width - 1);
+    const bool parallel = d.parallel_qsa(layer, d.position_, width);
+    const bool split = s.qsa[layer] && qsa_selects(s, d.position_ + width - 1) && !parallel;
     const auto select = [&] {
         ComputeError err;
         const auto start = Clock::now();
@@ -193,9 +194,9 @@ void LayerPrefill::dense(uint32_t first) {
             throw std::runtime_error("QSA select: " + err.format());
         stats.select_us += elapsed(start);
     };
-    if (s.qsa[layer] && !split) select();
+    if (s.qsa[layer] && !split && !parallel) select();
     submit([&](CommandBatch &batch, ComputeError &err) {
-        if (!d.encode_entry(layer, batch, err) || !d.encode_attention(layer, true, !split, batch, err)) return false;
+        if (!d.encode_entry(layer, batch, err) || !d.encode_attention(layer, true, !split, batch, err, parallel)) return false;
         if (split) return true;
         if (!d.encode_exit(layer, false, batch, err)) return false;
         if (s.qsa[layer]) return true;
@@ -205,6 +206,7 @@ void LayerPrefill::dense(uint32_t first) {
         v.scratch = d.at(a.body);
         return encode_gdn_fold(d.disp_, batch, s, v, width, err);
     }, false, split ? 1 : 0);
+    if (parallel && !d.read_parallel_blocks(layer, width, why)) throw std::runtime_error("QSA select: " + why);
     if (split) {
         select();
         submit([&](CommandBatch &batch, ComputeError &err) {

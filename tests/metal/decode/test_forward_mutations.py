@@ -32,7 +32,7 @@ IGNORE = shutil.ignore_patterns("build", "__pycache__", "*.o", "*.so", "*.dylib"
 CASES = (
     ("gdn-fold", "gdn_columns.cpp", "recurrence(s, view, keep);", "recurrence(s, view, 1);",
      FORWARD, "forward GDN state" + LOCATION),
-    ("qsa-prefix", "qsa_columns.cpp", "row.position += i;", "row.position += columns - 1;",
+    ("qsa-prefix", "qsa_columns.cpp", "row.position += i;", "row.position += kForwardWidth - 1;",
      FORWARD, "forward attention output" + LOCATION),
     ("qsa-missing-values", "qsa_columns.cpp", "!project(kvrow, w.v, values)", "false",
      (*FORWARD, "--forced", "1"), "forward attention output" + LOCATION),

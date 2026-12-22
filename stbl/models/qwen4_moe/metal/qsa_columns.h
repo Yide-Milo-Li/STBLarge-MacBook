@@ -24,6 +24,18 @@ bool encode_qsa_attention_columns(const stbl::metal::compute::Dispatcher &dispat
                                   const ModelShape &shape, const QsaView &view, uint32_t columns,
                                   const uint32_t *counts, stbl::metal::compute::ComputeError &err);
 
+// Room for one position's block partials, trace and gate in the workspace below.
+uint64_t parallel_qsa_column_bytes(const ModelShape &shape, uint32_t max_entries);
+
+// The same attention through encode_parallel_qsa's kernels, with the selection
+// in this batch. Every position must satisfy parallel_qsa_position. The
+// workspace holds parallel_qsa_column_bytes(max_entries of view.context) per
+// position. After completion each part starts with that position's uint32_t
+// entry count, where zero signals a non-finite score. Discard the batch then.
+bool encode_parallel_qsa_columns(const stbl::metal::compute::Dispatcher &dispatcher, stbl::metal::compute::CommandBatch &batch,
+                                 const ModelShape &shape, const QsaView &view, uint32_t columns,
+                                 const stbl::metal::compute::DeviceSpan &workspace, stbl::metal::compute::ComputeError &err);
+
 // After completion, before the next forward, step or save, with the original start
 // position and 0 <= keep <= columns. Only the indexer's ring needs a copy.
 void fold_qsa_columns(const ModelShape &shape, const QsaView &view, uint32_t keep);

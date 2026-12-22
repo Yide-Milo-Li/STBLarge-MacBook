@@ -49,6 +49,9 @@ bool encode_gemv_rows(const Dispatcher &dispatcher, CommandBatch &batch, const G
 bool encode_gemv_columns(const Dispatcher &dispatcher, CommandBatch &batch, const GemvRowsView &view, uint32_t columns,
                          ComputeError &err);
 
+// Whether encode_projection takes the 16-lane kernels for this shape and device.
+bool projection_uses_pairs(const Dispatcher &dispatcher, uint32_t rows, uint32_t k);
+
 // y = B(W x) in the order of gemv_bf16_ref. Selected M5 Pro shapes use 16 lanes per row.
 // The fallback is gemv_bf16_k_view for rows divisible by 4 and k divisible by 512,
 // and gemv_bf16_rows for the other shapes.

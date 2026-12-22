@@ -324,7 +324,8 @@ bool Qwen4Decoder::lay_out(std::string &error) {
     layout_.final_h = take(streams);
     layout_.final_site = site(false);
     if (any_qsa && config_.context > kFirstParallelQsaPosition && supports_parallel_qsa(disp_, s)) {
-        layout_.qsa_workspace = take(parallel_qsa_bytes(layout_.qsa.max_entries));
+        // A step uses only the start of the first position's part.
+        layout_.qsa_workspace = take(width * parallel_qsa_column_bytes(s, layout_.qsa.max_entries));
     }
     layout_.work_bytes = next;
 
@@ -508,6 +509,20 @@ QsaView Qwen4Decoder::qsa_view(uint32_t layer) const {
     return v;
 }
 
+bool Qwen4Decoder::read_parallel_blocks(uint32_t layer, uint32_t count, std::string &why) {
+    const ModelShape &s = weights_.shape;
+    const auto *parts = static_cast<const uint8_t *>(work_.contents()) + layout_.qsa_workspace;
+    const uint64_t stride = parallel_qsa_column_bytes(s, layout_.qsa.max_entries);
+    for (uint32_t j = 0; j < count; ++j) {
+        uint32_t &entries = qsa_entries_[layer][j];
+        memcpy(&entries, parts + j * stride, sizeof entries);
+        if (entries && entries <= (position_ + j) / kQsaKeyBlock + 1) continue;
+        why = !entries && qsa_selects(s, position_ + j) ? "indexer score is not finite" : "invalid device block count";
+        return false;
+    }
+    return true;
+}
+
 bool Qwen4Decoder::encode_attention(uint32_t layer, bool front, bool back, CommandBatch &batch, ComputeError &err, bool parallel) {
     ForwardProfile::Scope timer(batch, forward_profile_ ? &forward_profile_->layers[layer].attention : nullptr);
     const ModelShape &s = weights_.shape;
@@ -521,8 +536,10 @@ bool Qwen4Decoder::encode_attention(uint32_t layer, bool front, bool back, Comma
     }
     const QsaView v = qsa_view(layer);
     if (columns_) {
-        return (!front || encode_qsa_front_columns(disp_, batch, s, v, columns_, err)) &&
-               (!back || encode_qsa_attention_columns(disp_, batch, s, v, columns_, qsa_entries_[layer].data(), err));
+        if (front && !encode_qsa_front_columns(disp_, batch, s, v, columns_, err)) return false;
+        if (!back) return true;
+        if (parallel) return encode_parallel_qsa_columns(disp_, batch, s, v, columns_, at(layout_.qsa_workspace), err);
+        return encode_qsa_attention_columns(disp_, batch, s, v, columns_, qsa_entries_[layer].data(), err);
     }
     if (front && !encode_qsa_front(disp_, batch, s, v, err)) return false;
     if (!back) return true;
@@ -752,7 +769,7 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
     for (uint32_t layer = 0; layer < layers_; ++layer) {
         if (layer == s.ple_layer && !await_rows(tickets.ngram, layer)) return false;
         const LayerArea &a = layout_.layers[layer];
-        const bool parallel = !columns && s.qsa[layer] && layout_.qsa_workspace && parallel_qsa_position(position_);
+        const bool parallel = parallel_qsa(layer, position_, count);
         const bool split = s.qsa[layer] && qsa_selects(s, position_ + count - 1) && !parallel;
         const uint32_t round = slots_cache.config().prefetch_round;
         const bool fill = config_.prefetch_on_fill && !guess_ && layer + 1 < layers_ &&
@@ -769,7 +786,7 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
             return ok || fail(layer, "select", cerr.format(), error);
         };
         // A dense mask needs no device scores, so it can precede the front.
-        if (columns && s.qsa[layer] && !split && !select_blocks()) return false;
+        if (columns && s.qsa[layer] && !split && !parallel && !select_blocks()) return false;
         const Encode first = [&](CommandBatch &batch, ComputeError &err) {
             return (layer == 0 ? encode_fold(fold, batch, err) : encode_routed(layer - 1, batch, err)) && encode_entry(layer, batch, err) &&
                    encode_attention(layer, true, !split, batch, err, parallel) && (split || encode_exit(layer, project_next, batch, err));
@@ -778,16 +795,9 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
         auto start = Clock::now();
         if (!release_routes(why)) return fail(layer, "release", why, error);
         report.lookup_us += us_since(start);
-        if (parallel) {
-            // The preceding batch has completed. Save the compact count for
-            // diagnostics before the next QSA layer reuses this workspace.
-            auto &entries = qsa_entries_[layer][0];
-            memcpy(&entries, work + layout_.qsa_workspace, sizeof entries);
-            if (!entries && qsa_selects(s, position_))
-                return fail(layer, "select", "indexer score is not finite", error);
-            if (!entries || entries > position_ / kQsaKeyBlock + 1)
-                return fail(layer, "select", "invalid device block count", error);
-        }
+        // The preceding batch has completed. Save the compact counts for
+        // diagnostics before the next QSA layer reuses this workspace.
+        if (parallel && !read_parallel_blocks(layer, count, why)) return fail(layer, "select", why, error);
         if (split) {
             if (!select_blocks()) return false;
             const Encode second = [&](CommandBatch &batch, ComputeError &err) {

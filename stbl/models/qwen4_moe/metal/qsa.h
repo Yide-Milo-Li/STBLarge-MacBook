@@ -146,4 +146,23 @@ bool encode_parallel_qsa(const stbl::metal::compute::Dispatcher &d, stbl::metal:
                          const ModelShape &shape, const QsaView &view, const stbl::metal::compute::DeviceSpan &workspace,
                          stbl::metal::compute::ComputeError &err);
 
+// Where one position's parallel attention keeps its vectors. The fields match
+// QsaLayout, and workspace holds parallel_qsa_bytes of its own.
+struct ParallelQsaSpans {
+    stbl::metal::compute::DeviceSpan q, qraw, scores, blocks, trace, o, sig, closed, workspace;
+};
+
+// Each stage reads what the one before it wrote. Encoding a stage for every
+// position before the next one lets the positions share its barrier.
+enum class ParallelQsaStage { kSelect, kLogits, kProducts, kReduce };
+inline constexpr ParallelQsaStage kParallelQsaStages[] = {ParallelQsaStage::kSelect, ParallelQsaStage::kLogits,
+                                                          ParallelQsaStage::kProducts, ParallelQsaStage::kReduce};
+
+// One stage at view.position, without the output projection. The caller has
+// checked the device, position and spans. Where the position does not select,
+// kSelect encodes nothing: the caller writes the block list and its count.
+bool encode_parallel_qsa_stage(const stbl::metal::compute::Dispatcher &d, stbl::metal::compute::CommandBatch &batch,
+                               const ModelShape &shape, const QsaView &view, const ParallelQsaSpans &spans,
+                               ParallelQsaStage stage, stbl::metal::compute::ComputeError &err);
+
 }  // namespace stbl::models::qwen4_moe::metal
