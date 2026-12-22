@@ -1,0 +1,699 @@
+{
+ "schema": "stbl-suite-session",
+ "schema_version": 3,
+ "check": 2,
+ "paired": false,
+ "label": {
+  "drafts": false,
+  "prefill": "engine default",
+  "cache": "empty at the start of every run",
+  "tokens": 512
+ },
+ "environment": {
+  "power": "AC",
+  "thermal_warning": false,
+  "load_average": [
+   2.9,
+   2.7,
+   2.24
+  ],
+  "machine": "Mac17,13",
+  "os": "27.3",
+  "revision": "84d7c7b477d826071810c736f8293ec1690aa0b2",
+  "processes_listed": true,
+  "local_changes": false,
+  "chip": "Apple M5 Pro",
+  "memory_bytes": 51539607552,
+  "python": "3.15.2",
+  "kernel": "27.3.0",
+  "page_size": 16384,
+  "power_at_end": "AC"
+ },
+ "library": "stbl/libstbl-metal.dylib",
+ "library_sha256": "eb3ce76384b0d7e13eb72b174acf642c635854f22a9f4b4522035d51ca5dbb22",
+ "model": "Qwen4-35B-A3B",
+ "model_metadata_sha256": "f7dd1a74bef89c97e9dbed29475e9a3e3f31fa4a857c44b61e95f8f561522976",
+ "config_sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+ "suite_sha256": "30f0fd8623d632e0c21b9dcb146915c608d0315ea27ac1fd0701e6f9909e736e",
+ "settings_sha256": "8ba0d968f8e32d462adfc2fef0b8a56ff12eb4b7cc908a3cc4db9f9adf8a3a94",
+ "settings": {
+  "STBL_BACKEND": "metal",
+  "SUITE_NOSPEC": "1"
+ },
+ "samples": [
+  "c-hashtable",
+  "en-story"
+ ],
+ "rounds": 2,
+ "tokens": 512,
+ "inputs_sha256": {
+  "c-hashtable": "c1dcb705db462c6b1d44d62ac6fb8cff6338f4113894430c89f2354a153a7af3",
+  "en-story": "e8e60101c8bfeb5655af76527abe8f8fc1b48fb70f61cfc2003462c5a4e851e0"
+ },
+ "specs": {
+  "c-hashtable": {
+   "cat": "orig",
+   "cap": 512,
+   "prompts": [
+    "04624b8b09d8392553eb04586d24079c2647ec9562e9179c89855e529edd19cd"
+   ]
+  },
+  "en-story": {
+   "cat": "orig",
+   "cap": 512,
+   "prompts": [
+    "824185e01c796cf4548a57e3e21747722e8e75f5daa63e707575b3570d2d2ae5"
+   ]
+  }
+ },
+ "runs": [
+  {
+   "round": 1,
+   "order": 0,
+   "sample": "c-hashtable",
+   "exit": 0,
+   "seconds": 36.0,
+   "waited_for_quiet_seconds": 0.1,
+   "busy": [],
+   "load_average": [
+    2.9,
+    2.7,
+    2.24
+   ],
+   "thermal_warning": false,
+   "power": "AC",
+   "power_at_end": "AC",
+   "thermal_warning_at_end": false,
+   "memory": [
+    {
+     "pageins": 695603152,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485149,
+     "free_pages": 1785921,
+     "compressor_pages": 56703,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695618405,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485149,
+     "free_pages": 1564198,
+     "compressor_pages": 56703,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695618421,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485149,
+     "free_pages": 21424,
+     "compressor_pages": 56703,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695618541,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485149,
+     "free_pages": 16989,
+     "compressor_pages": 56703,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695618563,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485153,
+     "free_pages": 18763,
+     "compressor_pages": 56703,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695618586,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485153,
+     "free_pages": 20469,
+     "compressor_pages": 56703,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695618602,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485153,
+     "free_pages": 21531,
+     "compressor_pages": 56703,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695618774,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485190,
+     "free_pages": 20499,
+     "compressor_pages": 56694,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695618776,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485190,
+     "free_pages": 431566,
+     "compressor_pages": 56694,
+     "swap_used_mb": 868.81
+    }
+   ],
+   "memory_growth": {
+    "pageouts": 0,
+    "swapouts": 0,
+    "compressions": 0,
+    "decompressions": 41,
+    "swapins": 0
+   },
+   "most_swap_used_mb": 868.81,
+   "passes": 511,
+   "tokens_per_pass": 1.0,
+   "verified_drafts": 0,
+   "draft_ms": 0.0,
+   "verify_ms": 45.8,
+   "draft_misses_per_pass": 0.0,
+   "turns": 1,
+   "prefill_s": 3.3,
+   "decode_s": 23.6,
+   "suite_line": "suite: c-hashtable decode 21.638 tok/s over 511 tokens; prefill 60 tokens 3s (18.07 tok/s)",
+   "log_sha256": "0e54a1cff6958b7d801479f85513dc98ae012f518c54fc832a810dae9070d582",
+   "top_sha256": "9fc79e8f6b162797b43606a312146590e57e62b800aa1e87305fd0eb44f9fac1",
+   "decode_tok_s": 21.638,
+   "prefill_tok_s": 18.07,
+   "prefill_tokens": 60,
+   "gen_tokens": 512,
+   "misses_per_token": 12.21,
+   "nospec": true,
+   "library": "stbl/libstbl-metal.dylib",
+   "stats_sha256": "396ff85490a2855ff970479df4bbf7187c86a1ce0ae238620701c4c16f0b861c",
+   "ids_sha256": "4f18708f44439f65a1fe87bdb2099a4cc29840491e06c4c10f7ed289514484ad",
+   "tokens_sha256": "d0b81e3a45576b70e1747e37acf5f2fcd48d697243091e3f1a94dc31e088fcaa",
+   "timing_flags": []
+  },
+  {
+   "round": 1,
+   "order": 1,
+   "sample": "en-story",
+   "exit": 0,
+   "seconds": 33.9,
+   "waited_for_quiet_seconds": 0.1,
+   "busy": [],
+   "load_average": [
+    2.78,
+    2.72,
+    2.28
+   ],
+   "thermal_warning": false,
+   "power": "AC",
+   "power_at_end": "AC",
+   "thermal_warning_at_end": false,
+   "memory": [
+    {
+     "pageins": 695619016,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485193,
+     "free_pages": 1768951,
+     "compressor_pages": 56694,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695619458,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485194,
+     "free_pages": 1562116,
+     "compressor_pages": 56694,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695619482,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485194,
+     "free_pages": 20282,
+     "compressor_pages": 56694,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695623189,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485206,
+     "free_pages": 15369,
+     "compressor_pages": 56689,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695623275,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485206,
+     "free_pages": 15815,
+     "compressor_pages": 56689,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695623301,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485206,
+     "free_pages": 19743,
+     "compressor_pages": 56689,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695623324,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485206,
+     "free_pages": 21709,
+     "compressor_pages": 56689,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695623340,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485206,
+     "free_pages": 416285,
+     "compressor_pages": 56689,
+     "swap_used_mb": 868.81
+    }
+   ],
+   "memory_growth": {
+    "pageouts": 0,
+    "swapouts": 0,
+    "compressions": 0,
+    "decompressions": 13,
+    "swapins": 0
+   },
+   "most_swap_used_mb": 868.81,
+   "passes": 511,
+   "tokens_per_pass": 1.0,
+   "verified_drafts": 0,
+   "draft_ms": 0.0,
+   "verify_ms": 42.5,
+   "draft_misses_per_pass": 0.0,
+   "turns": 1,
+   "prefill_s": 3.0,
+   "decode_s": 22.0,
+   "suite_line": "suite: en-story decode 23.245 tok/s over 511 tokens; prefill 53 tokens 3s (17.7 tok/s)",
+   "log_sha256": "8b1beb40d57a51c00e350efe800f2160c1f24477d24e985edcea422bbef443f1",
+   "top_sha256": "c33f19e2cec145cd194a6480880c5c46d8adffb1fcfb12c39af26fac4adae968",
+   "decode_tok_s": 23.245,
+   "prefill_tok_s": 17.7,
+   "prefill_tokens": 53,
+   "gen_tokens": 512,
+   "misses_per_token": 6.24,
+   "nospec": true,
+   "library": "stbl/libstbl-metal.dylib",
+   "stats_sha256": "1f286e359d8b37911c0c4d2c43817f82264fd5602171ec300405637c71018eb2",
+   "ids_sha256": "6b4b710e9f5de701872cfb2b2c578b36b606e7e610a30e139d1f0593e1ce584c",
+   "tokens_sha256": "cafb390da7e5ac1f72f5df8f8c977a316db57ce59581d86a44c4dca1f7b3b87e",
+   "timing_flags": []
+  },
+  {
+   "round": 2,
+   "order": 2,
+   "sample": "en-story",
+   "exit": 0,
+   "seconds": 33.7,
+   "waited_for_quiet_seconds": 0.1,
+   "busy": [],
+   "load_average": [
+    2.81,
+    2.74,
+    2.31
+   ],
+   "thermal_warning": false,
+   "power": "AC",
+   "power_at_end": "AC",
+   "thermal_warning_at_end": false,
+   "memory": [
+    {
+     "pageins": 695623513,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485213,
+     "free_pages": 1769834,
+     "compressor_pages": 56688,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695628322,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485213,
+     "free_pages": 1556124,
+     "compressor_pages": 56688,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695628342,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485213,
+     "free_pages": 16308,
+     "compressor_pages": 56688,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695628469,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485213,
+     "free_pages": 15288,
+     "compressor_pages": 56688,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695628489,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485213,
+     "free_pages": 15225,
+     "compressor_pages": 56688,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695628582,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485214,
+     "free_pages": 14957,
+     "compressor_pages": 56688,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695628602,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485214,
+     "free_pages": 18078,
+     "compressor_pages": 56688,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695628618,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485214,
+     "free_pages": 389415,
+     "compressor_pages": 56688,
+     "swap_used_mb": 868.81
+    }
+   ],
+   "memory_growth": {
+    "pageouts": 0,
+    "swapouts": 0,
+    "compressions": 0,
+    "decompressions": 1,
+    "swapins": 0
+   },
+   "most_swap_used_mb": 868.81,
+   "passes": 511,
+   "tokens_per_pass": 1.0,
+   "verified_drafts": 0,
+   "draft_ms": 0.0,
+   "verify_ms": 42.3,
+   "draft_misses_per_pass": 0.0,
+   "turns": 1,
+   "prefill_s": 3.0,
+   "decode_s": 21.9,
+   "suite_line": "suite: en-story decode 23.36 tok/s over 511 tokens; prefill 53 tokens 3s (17.85 tok/s)",
+   "log_sha256": "e1979d351063b501b685d0854df282cd33d20a21f237a988d38ccd4888b4016f",
+   "top_sha256": "c33f19e2cec145cd194a6480880c5c46d8adffb1fcfb12c39af26fac4adae968",
+   "decode_tok_s": 23.36,
+   "prefill_tok_s": 17.85,
+   "prefill_tokens": 53,
+   "gen_tokens": 512,
+   "misses_per_token": 6.24,
+   "nospec": true,
+   "library": "stbl/libstbl-metal.dylib",
+   "stats_sha256": "fbb74a00a4d4ad519c7bcae1640d7c7abd05fbec70211dfb01fbd85d7cce4431",
+   "ids_sha256": "6b4b710e9f5de701872cfb2b2c578b36b606e7e610a30e139d1f0593e1ce584c",
+   "tokens_sha256": "cafb390da7e5ac1f72f5df8f8c977a316db57ce59581d86a44c4dca1f7b3b87e",
+   "timing_flags": []
+  },
+  {
+   "round": 2,
+   "order": 3,
+   "sample": "c-hashtable",
+   "exit": 0,
+   "seconds": 35.8,
+   "waited_for_quiet_seconds": 0.1,
+   "busy": [],
+   "load_average": [
+    2.74,
+    2.75,
+    2.34
+   ],
+   "thermal_warning": false,
+   "power": "AC",
+   "power_at_end": "AC",
+   "thermal_warning_at_end": false,
+   "memory": [
+    {
+     "pageins": 695628878,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485253,
+     "free_pages": 1768512,
+     "compressor_pages": 56658,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695630468,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485253,
+     "free_pages": 1558606,
+     "compressor_pages": 56658,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695630491,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485256,
+     "free_pages": 18185,
+     "compressor_pages": 56657,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695630508,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485259,
+     "free_pages": 17676,
+     "compressor_pages": 56656,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695630532,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485259,
+     "free_pages": 17733,
+     "compressor_pages": 56656,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695630548,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485259,
+     "free_pages": 17716,
+     "compressor_pages": 56656,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695630577,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485260,
+     "free_pages": 14789,
+     "compressor_pages": 56656,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695630596,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485260,
+     "free_pages": 17677,
+     "compressor_pages": 56656,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695630599,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485260,
+     "free_pages": 393412,
+     "compressor_pages": 56656,
+     "swap_used_mb": 868.81
+    }
+   ],
+   "memory_growth": {
+    "pageouts": 0,
+    "swapouts": 0,
+    "compressions": 0,
+    "decompressions": 7,
+    "swapins": 0
+   },
+   "most_swap_used_mb": 868.81,
+   "passes": 511,
+   "tokens_per_pass": 1.0,
+   "verified_drafts": 0,
+   "draft_ms": 0.0,
+   "verify_ms": 45.8,
+   "draft_misses_per_pass": 0.0,
+   "turns": 1,
+   "prefill_s": 3.3,
+   "decode_s": 23.6,
+   "suite_line": "suite: c-hashtable decode 21.654 tok/s over 511 tokens; prefill 60 tokens 3s (18.11 tok/s)",
+   "log_sha256": "8bef55c6a41cc083f707ca7c36834b44d97052aef48424ad7c64f20178d18111",
+   "top_sha256": "9fc79e8f6b162797b43606a312146590e57e62b800aa1e87305fd0eb44f9fac1",
+   "decode_tok_s": 21.654,
+   "prefill_tok_s": 18.11,
+   "prefill_tokens": 60,
+   "gen_tokens": 512,
+   "misses_per_token": 12.21,
+   "nospec": true,
+   "library": "stbl/libstbl-metal.dylib",
+   "stats_sha256": "e37ec7ea77d175dc9e4e7700e70b26dde70f3ed710a4d65ef3a824d7d49edd1f",
+   "ids_sha256": "4f18708f44439f65a1fe87bdb2099a4cc29840491e06c4c10f7ed289514484ad",
+   "tokens_sha256": "d0b81e3a45576b70e1747e37acf5f2fcd48d697243091e3f1a94dc31e088fcaa",
+   "timing_flags": []
+  }
+ ],
+ "failures": [],
+ "timing_valid": true,
+ "summary": {
+  "samples": {
+   "c-hashtable": {
+    "decode_tok_s": [
+     21.638,
+     21.654
+    ],
+    "mean": 21.646,
+    "spread": 0.016,
+    "spread_percent": 0.07,
+    "gen_tokens": [
+     512,
+     512
+    ],
+    "misses_per_token": [
+     12.21,
+     12.21
+    ],
+    "same_tokens": true
+   },
+   "en-story": {
+    "decode_tok_s": [
+     23.245,
+     23.36
+    ],
+    "mean": 23.303,
+    "spread": 0.115,
+    "spread_percent": 0.49,
+    "gen_tokens": [
+     512,
+     512
+    ],
+    "misses_per_token": [
+     6.24,
+     6.24
+    ],
+    "same_tokens": true
+   }
+  },
+  "round_mean_tok_s": [
+   22.442,
+   22.507
+  ],
+  "mean_tok_s": 22.474,
+  "noise_percent": 0.49,
+  "same_tokens": true
+ },
+ "state_sha256": "3d8769a94a890939c5bebf28eb41e2caf628ed31f2e94020690c6819e438c236"
+}

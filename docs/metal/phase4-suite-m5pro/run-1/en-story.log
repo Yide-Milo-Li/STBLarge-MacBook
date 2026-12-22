@@ -1,0 +1,3 @@
+suite: en-story loaded in 9s, ctx 768, 1 turns, cap 512
+suite: turn 0 prefill 53 tokens 3.0s (17.7 tok/s); decode 512 tokens 22.0s (23.245 tok/s), 1.0 tokens/pass, verify 42.5 ms, 6.24 misses/token, eos False
+suite: en-story decode 23.245 tok/s over 511 tokens; prefill 53 tokens 3s (17.7 tok/s)

@@ -174,6 +174,8 @@ Integrate the remaining layer work described above, embedding and n-gram reads, 
 
 ### P4.3 — Cross-device validation
 
+Checks 1 and 2 [passed on the M5 Pro](phase4-suite.md). The CUDA comparison and the Ultra run are pending.
+
 Once the benchmark interface can decode the same samples, run [checks 1 and 2](../../CONTRIBUTING.md) for one model on Pro and request the same run on Ultra. Archive each sample's `NAME.ids.json` and `NAME.json` with the run manifest. [Upstream accepts branch-only data on Apple Silicon](https://github.com/joyzhang14-14/STBLarge/discussions/22#discussioncomment-20518268). Track CUDA token parity independently and mark unavailable comparisons as pending.
 
 ## Open when Phase 4 starts

@@ -1,0 +1,83 @@
+{
+ "name": "en-story",
+ "cat": "orig",
+ "lib": "stbl/libstbl-metal.dylib",
+ "ctx": 768,
+ "turns": [
+  {
+   "turn": 0,
+   "prefill_tokens": 53,
+   "prefill_s": 2.995,
+   "gen_tokens": 512,
+   "decode_s": 21.983,
+   "decode_tok_s": 23.245,
+   "passes": 511,
+   "tokens_per_pass": 1.0,
+   "drafts_verified_per_pass": 0.0,
+   "leaves": 0,
+   "leaves_kept": 0,
+   "leaf_stats": null,
+   "draft_ms": 0.0,
+   "verify_ms": 42.5,
+   "misses_per_token": 6.24,
+   "draft_misses_per_pass": 0.0,
+   "pf": {
+    "issued": 0,
+    "routed_landed": 0,
+    "routed_reading": 0,
+    "cancelled": 0
+   },
+   "verify_n_hist": [
+    511,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "cost_fit_resid_ms": {
+    "rounds": 511,
+    "mean": -3.2,
+    "rms": 5.904
+   },
+   "first256_tok_s": 22.067,
+   "after256_tok_s": 24.562,
+   "eos": false,
+   "context_end": 564
+  }
+ ],
+ "decode_tok_s": 23.245,
+ "gen_tokens": 512,
+ "prefill_tokens": 53,
+ "prefill_s": 3.0,
+ "decode_s": 22.0,
+ "prefill_tok_s": 17.7,
+ "misses_per_token": 6.24,
+ "tokens_per_pass": 1.0,
+ "pf": {
+  "issued": 0,
+  "routed_landed": 0,
+  "routed_reading": 0,
+  "cancelled": 0
+ },
+ "nospec": true,
+ "verify_n_hist": [
+  511,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0
+ ],
+ "machine": {
+  "uptime_h": null,
+  "bench_runs_since_boot": null,
+  "free_lt16_gib": 0.0,
+  "free16_gib": 0.0,
+  "free32_gib": 0.0
+ }
+}
