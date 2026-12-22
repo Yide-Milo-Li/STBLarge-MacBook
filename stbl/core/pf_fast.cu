@@ -13,15 +13,16 @@
 // ops/pf_tc.cu, Hy4 models/hy_v4_flash/prefill_tc.cu, the Qwen recipe models/qwen4_exp/prefill_tc.cu; kPfpExperts the routed experts): BF16
 // MMAs or GEMMs with FP32 accumulation.
 // STBL_PF_FAST=5 .. 12: each the one before and one part more: 5 DeepSeek-V4.1's mHC mixes' hc_fn product (F32 weights, as they are)
-// as a strict FP32 GEMM, 6 its indexer's q . k on BF16 MMAs, 7 its FP8 linears on block-scaled FP8 MMAs over the whole pass (n: the
-// weights' codes and scales as they are, the products of mode 1's added in another order; with STBL_PF_SUB not set, sub-chunks of
-// kPfSub7 positions), 8 the mixes' hc_fn product and sum of squares folded into the pass over the stream (f: FP32, another order;
+// as a strict FP32 GEMM, 6 its indexer's q . k on FP4 MMAs (4; i: on BF16 MMAs over the lists of candidate keys), 7 its FP8 linears on
+// block-scaled FP8 MMAs over the whole pass (n: the weights' codes and scales as they are, the products of mode 1's added in another
+// order; with STBL_PF_SUB not set, sub-chunks of kPfSub7 positions), 8 the mixes' hc_fn product and sum of squares folded into the
+// pass over the stream (f: FP32, another order;
 // ops/pf_hcfold.cu), 9 the attention as an online softmax (o), 10 every model's layer router as a GEMM (b: BF16, FP32 on an F32 router),
 // 11 the routed experts cut to the ones the pass reads anyway (1), 12 the prefill's index picks cut to a top 256 (3).
 // Every mode, 0 too, also takes the parts that change no output bit of the mode (p from 1, k and c with a, u, w, e, y, h, j, t, l, r, s, P, S,
 // B, R, Q, H, W, D, J, T, C, X, K, G, U, A, E, N, Y, L: kPfEng; each acts where what it sits on is on, so mode 0 runs u, w, e, y, l, H, C and U,
-// and E starts at mode 7, N and Y at 8, L at 9). No mode takes 4 or Z by itself: each by its letter (STBL_PF_PARTS, from mode 3), Z in every
-// mode by STBL_PF_CED=1 or 2 too (0: off, its letter or not).
+// and E starts at mode 7, N and Y at 8, L at 9). No mode takes Z by itself: by its letter (STBL_PF_PARTS, from mode 3), or in every mode by
+// STBL_PF_CED=1 or 2 (0: off, its letter or not).
 // STBL_PF_PARTS=<letters> (with STBL_PF_FAST 3 or more): exactly these parts on top of mode 3's dense linears, whatever the mode;
 // STBL_PF_PLAIN=<letters>: the mode's (or STBL_PF_PARTS's) parts less these (to take one apart).
 // The parts 1 and 3 change which terms the output has, not only their precision or order: 1 the routed experts of every MoE model
@@ -233,7 +234,7 @@ void pff_valid(int mode) {
     if (mode < 0 || mode > kPfModeMax)
         throw std::runtime_error("STBL_PF_FAST=" + std::to_string(mode) + ": not a mode (0 exact, 1 the FP8 linears, 2 every dense linear, 3 as 2 "
                                  "with the BF16 matrices as BF16 GEMMs, 4 as 3 with the attention and the experts on the tensor cores, "
-                                 "5 as 4 with the mHC mixes as an FP32 GEMM, 6 as 5 with the indexer on BF16 MMAs, 7 as 6 with the FP8 linears "
+                                 "5 as 4 with the mHC mixes as an FP32 GEMM, 6 as 5 with the indexer on FP4 and BF16 MMAs, 7 as 6 with the FP8 linears "
                                  "on block-scaled FP8 MMAs over the whole pass, 8 as 7 with the mHC mixes in the stream's pass, 9 as 8 with the "
                                  "attention as an online softmax, 10 as 9 with the layer's router as a GEMM, 11 as 10 with each position's top 2 "
                                  "routed experts (the two ends' 32 positions all of theirs) and the later ones the pass reads anyway, 12 as 11 with "
@@ -387,9 +388,9 @@ uint64_t pff_parts() {
         if (mode < 3) throw std::runtime_error("STBL_PF_PARTS needs STBL_PF_FAST 3 or more (the dense linears it builds on, the room kept at the load)");
         return ((uint64_t)env | kPfEng) & ~plain;
     }
-    constexpr uint64_t l4 = kPfpAhead | kPfpAttn | kPfpKv16 | kPfpAttn32 | kPfpExperts, l7 = l4 | kPfpMhc | kPfpIndex | kPfpFp8n;
+    constexpr uint64_t l4 = kPfpAhead | kPfpAttn | kPfpKv16 | kPfpAttn32 | kPfpExperts, l6 = l4 | kPfpMhc | kPfpIndex | kPfpIdx4, l7 = l6 | kPfpFp8n;
     constexpr uint64_t l10 = l7 | kPfpFold | kPfpAttnOn | kPfpRouter;
-    static const uint64_t level[kPfModeMax + 1] = {0, kPfpAhead, kPfpAhead, kPfpAhead, l4, l4 | kPfpMhc, l4 | kPfpMhc | kPfpIndex, l7, l7 | kPfpFold,
+    static const uint64_t level[kPfModeMax + 1] = {0, kPfpAhead, kPfpAhead, kPfpAhead, l4, l4 | kPfpMhc, l6, l7, l7 | kPfpFold,
                                                    l7 | kPfpFold | kPfpAttnOn, l10, l10 | kPfpOea, l10 | kPfpOea | kPfpTop};
     return (level[mode] | kPfEng) & ~plain;
 }

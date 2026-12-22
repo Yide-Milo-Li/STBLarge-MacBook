@@ -1,4 +1,4 @@
-// STBL_PF_PARTS 4 (core/pf_fast.cu, with i; default off): the indexer's scores (ops/pf_tc.cu k_pf_index_tc) on block-scaled FP4 MMAs, the
+// STBL_PF_PARTS 4 (core/pf_fast.cu, with i; from mode 6): the indexer's scores (ops/pf_tc.cu k_pf_index_tc) on block-scaled FP4 MMAs, the
 // queries and keys as E2M1 codes and UE8M0 bytes instead of FP32 values.
 //
 // The indexer's queries and keys are quantized by the model's rule (ops/act_quant.cu k_act_quant_fp4, blocks of 32, E8M0 scales), so a block's
