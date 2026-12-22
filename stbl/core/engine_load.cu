@@ -216,13 +216,15 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         const double pfr = pff_load_reserve_gib();  // STBL_PF_FAST set at the load: room for cuBLAS and its arena (core/pf_fast.cu)
         const double kvr = ds_pf_rows_reserve_gib(m);  // and for the attention rows' BF16 copies, which grow with the context
         const double vrr = m->recipe->load_reserve_gib(m, dir);  // the recipe's own later allocations (a vision tower)
-        const double head = (hr && hr[0] ? atof(hr) : kTurboBaseGiB + (double)ctx * kHostPerPos / (1LL << 30)) + (rs && rs[0] ? atof(rs) : 0.0) + pfr + clr + vrr + kvr;
+        const double own = kTurboBaseGiB + (double)ctx * kHostPerPos / (1LL << 30), hrg = hr && hr[0] ? atof(hr) : own;
+        const double head = hrg + (rs && rs[0] ? atof(rs) : 0.0) + pfr + clr + vrr + kvr;
         if (pfr > 0) fprintf(stderr, "stbl: STBL_PF_FAST: %.2f GiB kept out of the expert cache for cuBLAS and its arena\n", pfr);
         if (kvr > 0) fprintf(stderr, "stbl: STBL_PF_FAST: %.2f GiB more kept out of the expert cache for the attention rows' BF16 copies (ctx %d)\n", kvr, ctx);
         if (clr > 0) fprintf(stderr, "stbl: cluster: %.2f GiB kept out of the expert cache for a split prefill's buffers\n", clr);
         if (vrr > 0) fprintf(stderr, "stbl: %s: %.2f GiB kept out of the expert cache for the vision tower\n", m->recipe->name(), vrr);
         head_gib = head;
-        if (m->lwp) m->lwp->head_bytes = (uint64_t)(head * (1LL << 30));  // (STBL_PREFILL_MAX=auto: core/pf_auto.cu)
+        if (m->lwp)  // (STBL_PREFILL_MAX=auto: core/pf_auto.cu)
+            m->lwp->head_bytes = (uint64_t)(head * (1LL << 30)), m->lwp->reserve_bytes = (uint64_t)(std::max(0.0, hrg - own) * (1LL << 30));
         const int64_t room = (int64_t)(avail_kb << 10) - (int64_t)(head * (1LL << 30));
         slots = (int)std::max<int64_t>(0, room / (int64_t)expert_bytes);
         if (const char *ca = getenv("STBL_CACHE_CAP_ALL"); !(ca && ca[0] && !atoi(ca))) slots = cache_cap(m, slots, expert_bytes);

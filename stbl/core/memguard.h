@@ -18,13 +18,17 @@ struct MemGuard;  // core/memguard.cu (stbl_model::mg)
 struct SlotPools;  // core/slot_pools.h (stbl_model::sp): STBL_SLOT_POOLS
 struct CacheBands;  // core/lend.cu (stbl_model::cb): STBL_CACHE_BANDS's bands and leases
 
+// What the engine leaves the machine while it runs: a shrink of the cache frees up to it, and a prefill's longer passes keep this much
+// MemAvailable past the user's --reserve (core/pf_auto.cu).
+constexpr double kMemFloor = 2.0 * (1ull << 30);
+
 // The thresholds (defaults set from measured runs on a DGX Spark, 2026-11-19).
 struct MgCfg {
     int mode = 0;                        // STBL_MEMGUARD: 0 off, 1 the engine's own lack, 2 also the other processes'
     double win_s = 2.0;                  // the rates are over the samples of the last win_s seconds since the last action
     double lo_free = 1.0 * (1ull << 30); // STBL_MEMGUARD_FREE_GIB: a lack counts while the window's lowest MemFree is below this
                                          // (normal turbo runs go down to 0.64 - 1.0 GiB with the engine never swapped)
-    double target_free = 2.0 * (1ull << 30);  // a shrink frees up to this MemFree
+    double target_free = kMemFloor;           // a shrink frees up to this MemFree
     double grow_avail = 5.0 * (1ull << 30);   // a growth leaves at least this MemAvailable (the load's headroom + 1 GiB), or
                                               // the running level (the median of the first base_s with the full cache) + 0.5
                                               // GiB when lower (turbo runs sit at 2.7 - 2.9 GiB, agent ones at 13.4: stress2)

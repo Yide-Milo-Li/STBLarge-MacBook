@@ -4,7 +4,8 @@
 // for this prefill and freed after it, nothing evicted -- or else where pf_borrow takes them -- at most a quarter
 // of the expert cache (of its largest pool with STBL_SLOT_POOLS; the direct slots' own device buffers with STBL_DIRECT_SLOT; with
 // STBL_PF_DEVTMP the cache's last slots it lends, pfa_lend_bytes') --
-// and whose pinned host buffers beyond those of p.cap positions take at most half of MemAvailable now; none of them: p.cap, as
+// and whose pinned host buffers leave, of MemAvailable now, the user's --reserve (PfState::reserve_bytes) and kMemFloor
+// (core/memguard.h): the passes' length is fixed here and nothing gives memory back inside a pass; none of them: p.cap, as
 // without it. When a pass of p.cap (of the prompt, if shorter) does not fit there either (a small cache), the longest whole
 // number of sub-chunks that does; none: pf_borrow refuses, naming the cache that would fit one sub-chunk. One pass or several
 // leave the same values in mode 0 (each position's arithmetic is the decode path's). In STBL_PF_FAST's modes a GEMM's sums can
@@ -74,7 +75,7 @@ int pf_auto_cap(stbl_model *m, PfState &p, int n) {
                 p.own = true;
                 return N;
             }
-            if (p.bytes <= room && (!avail || more <= avail / 2)) {
+            if (p.bytes <= room && (!avail || host + p.reserve_bytes + (uint64_t)kMemFloor <= avail)) {
                 fprintf(stderr, "stbl: STBL_PREFILL_MAX=auto: %d positions in %d pass%s of up to %d (buffers %.2f GiB of the %.2f GiB the cache lends, "
                         "%.2f GiB pinned host, %.2f GiB available)\n", n, k, k > 1 ? "es" : "", N, p.bytes / (double)(1 << 30), room / (double)(1 << 30),
                         host / (double)(1 << 30), avail / (double)(1 << 30));

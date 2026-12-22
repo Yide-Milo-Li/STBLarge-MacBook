@@ -69,6 +69,7 @@ struct PfState {
     uint64_t head_bytes = 0;     // the headroom and reserve the cache was sized with (0: a fixed count of slots)
     bool own = false;            // STBL_PREFILL_MAX=auto: this prefill's buffers in memory of their own (pf_auto_cap, core/pf_auto.cu)
     uint8_t *own_buf = nullptr;  // they (pf_borrow; pf_return frees them)
+    uint64_t reserve_bytes = 0;  // of head_bytes, the user's --reserve: STBL_CACHE_HEADROOM_GIB past the engine's own headroom
 };
 
 // The prefill buffers' allocator (pf_alloc): device buffers bump-allocated (256-byte aligned) from base (null: only counted
