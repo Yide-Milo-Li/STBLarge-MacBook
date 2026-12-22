@@ -607,7 +607,7 @@ void stbl_pf_tcx2_in(const float *xq, int j0, int sn, int dim, cudaStream_t st);
 int stbl_pf_tcx2_experts(const uint8_t *const *slot, const int *q0, const int *cnt, int ne, int widest, int q, const uint64_t *at, const int *xi,
                          const int *yi, const float *wts, void *eo, int dim, int inter, float limit, int flags, cudaStream_t st);
 // STBL_PF_PARTS X (models/deepseek_v41/kernels_pfkxr.cu): stbl_pf_tcx_experts with every output bit the same on a persistent tensor-copy kernel,
-// the weights read from the expert arena (nslots slots of slot_bytes); flags 2 order 1, 16 order 0 rotated (others: kernel-level arms).
+// the weights read from the expert arena (nslots slots of slot_bytes); flags 2 order 1, 4 every tile 128 columns, 16 order 0 rotated.
 // stbl_pf_kxr_codes: the input codes stbl_pf_kxr_in wrote for rows j0 .. j0 + sn - 1.
 size_t stbl_pf_kxr_bytes(int N, int pairs, int dim, int inter, int xt);
 void stbl_pf_kxr_bufs(void *base, int N, int pairs, int dim, int inter, int xt);

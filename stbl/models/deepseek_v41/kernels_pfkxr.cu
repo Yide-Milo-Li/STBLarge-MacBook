@@ -12,12 +12,11 @@
 // outer). A producer warp fills a stage once the compute warps let it go: lane 0 the expected bytes and the weights' 3D tensor copies (the
 // expert arena as [slot][row][K] E2M1, CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B: each 16 codes of a row into a 16-byte slot, its first 8 bytes,
 // the layout ldmatrix .b4x16_p64 reads; rows of 128 bytes in the hardware's 128-byte swizzle), GU's inputs gathered by the pairs' rows
-// (16-byte cp.async into the same swizzle) or, with XT, from a pair-ordered copy by a 2D tensor copy as down's inputs (mc is pair-ordered),
-// every lane its scale words by 4-byte cp.async, then cp.async.mbarrier.arrive.noinc (full: 1 + 32 arrivals). 4 compute warps of 64 rows
+// (16-byte cp.async into the same swizzle), down's by a 2D tensor copy (mc is pair-ordered), every lane its scale words by 4-byte cp.async, then cp.async.mbarrier.arrive.noinc (full: 1 + 32 arrivals). 4 compute warps of 64 rows
 // (GU: 32 gate + the same 32 up rows) x w / 2 columns read the fragments by ldmatrix (the weights' .m8n16.x4.b8x16.b4x16_p64, each byte's
 // value then shifted into bits [5:2] as in kernels_pftcx2.cu; the inputs' .m8n8.x4.b16), the 16-byte column XOR'd by the row's address bits
 // 7..9; after a stage's reads each compute lane runs a proxy fence (fence.proxy.async: its shared-memory reads ordered before the next tensor
-// copies into the stage; F, on in every instance but the control one), then the warp lets the stage go (empty mbarrier, 4 arrivals). Each
+// copies into the stage), then the warp lets the stage go (empty mbarrier, 4 arrivals). Each
 // warp's epilogue goes through its own 8 KiB of shared memory, so the producer keeps filling the next entry's stages meanwhile.
 // A compile unit with arch-specific instructions; only the prefill's routed experts call its kernels (STBL_PF_PARTS X), the decode path
 // never does. Host side: the tensor
@@ -68,7 +67,7 @@ struct Args {
 };
 
 struct Bufs {
-    uint8_t *xc = nullptr, *xs = nullptr, *mc = nullptr, *ms = nullptr, *xg = nullptr;
+    uint8_t *xc = nullptr, *xs = nullptr, *mc = nullptr, *ms = nullptr;
     int N = 0, pairs = 0, dim = 0, inter = 0;
     bool said = false, said_no = false;
 } g_bufs;
@@ -415,15 +414,6 @@ __global__ void k_kx_enc(const float *x, uint8_t *codes, uint8_t *scales, int nb
     if (lane == 0) scales[b] = (uint8_t)sb;
 }
 
-// XT: GU's input rows in pair order, xg[p] = xc[xi[p]] (16 bytes a thread).
-__global__ void k_kx_pairs(const uint8_t *xc, const int *xi, uint8_t *xg, int q, int dim) {
-    pdl_wait();
-    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x, per = (size_t)dim / 16;
-    if (i >= (size_t)q * per) return;
-    const size_t p = i / per, c = i - p * per;
-    *(uint4 *)(xg + p * dim + c * 16) = *(const uint4 *)(xc + (size_t)xi[p] * dim + c * 16);
-}
-
 // A weight row tile's 4 A tiles of 16 rows for a compute warp (wr = warp & 1): GU rows wr * 32 .. + 31 of the gate (A tiles 0, 1) and the same
 // rows of the up half (64 + ..: A tiles 2, 3), so each thread holds a gate value and its up value in acc[mt] and acc[mt + 2]; down rows wr * 64 ..
 template <bool GU>
@@ -542,7 +532,8 @@ __device__ __forceinline__ void run_entry(const Args &a, const Ent &t, uint8_t *
 
 // grid: at most one CTA an SM, each taking every gridDim.x-th entry; THREADS threads, Smem bytes. GU (K = dim, row tile rt = gate and up rows
 // rt * 64 .. + 63) or down (K = inter, rows rt * 128 ..). tA / tB: the weights' maps (GU gate / up; down: both the down one); tX0..2: the
-// inputs' maps for columns of 32 / 64 / 128 (down: mc; GU with XT: the pair-ordered copy; GU without XT: not read).
+// inputs' maps for columns of 32 / 64 / 128 (down: mc; GU: not read). Two instances, <1, 0, 1> and <0, 0, 1>: XT (GU's inputs by a tensor
+// copy too) is off, F (the proxy fence) on.
 template <bool GU, bool XT, bool F>
 __global__ void __launch_bounds__(THREADS, 1)
     kxr_gemm(const Args a, const __grid_constant__ CUtensorMap tA, const __grid_constant__ CUtensorMap tB, const __grid_constant__ CUtensorMap tX0,
@@ -696,14 +687,13 @@ void launch_k(const Args &a, const CUtensorMap &tA, const CUtensorMap &tB, const
 
 extern "C" {
 
-// The unit's buffers: GU's input codes and scales [N][dim], [N][dim / 32]; GU's outputs [pairs][inter], [pairs][inter / 32]; xt: the
-// pair-ordered input rows [pairs][dim] too.
-size_t stbl_pf_kxr_bytes(int N, int pairs, int dim, int inter, int xt) {
+// The unit's buffers: GU's input codes and scales [N][dim], [N][dim / 32]; GU's outputs [pairs][inter], [pairs][inter / 32].
+size_t stbl_pf_kxr_bytes(int N, int pairs, int dim, int inter, int /*xt: not read*/) {
     auto up = [](size_t b) { return (b + 1023) & ~(size_t)1023; };
-    return up((size_t)N * dim) + up((size_t)N * (dim / 32)) + up((size_t)pairs * inter) + up((size_t)pairs * (inter / 32)) + (xt ? up((size_t)pairs * dim) : 0);
+    return up((size_t)N * dim) + up((size_t)N * (dim / 32)) + up((size_t)pairs * inter) + up((size_t)pairs * (inter / 32));
 }
 
-void stbl_pf_kxr_bufs(void *base, int N, int pairs, int dim, int inter, int xt) {
+void stbl_pf_kxr_bufs(void *base, int N, int pairs, int dim, int inter, int /*xt: not read*/) {
     if (!base) return;
     auto up = [](size_t b) { return (b + 1023) & ~(size_t)1023; };
     kxr::Bufs &b = kxr::g_bufs;
@@ -711,8 +701,7 @@ void stbl_pf_kxr_bufs(void *base, int N, int pairs, int dim, int inter, int xt) 
     b.xc = p, p += up((size_t)N * dim);
     b.xs = p, p += up((size_t)N * (dim / 32));
     b.mc = p, p += up((size_t)pairs * inter);
-    b.ms = p, p += up((size_t)pairs * (inter / 32));
-    b.xg = xt ? p : nullptr;
+    b.ms = p;
     b.N = N, b.pairs = pairs, b.dim = dim, b.inter = inter;
 }
 
@@ -733,10 +722,9 @@ int stbl_pf_kxr_codes(int j0, int sn, int dim, const uint8_t **xc, const uint8_t
 }
 
 // One group of routed-expert items (as stbl_pf_tcx2_experts, every bit the same), the weights in the arena of nslots slots of slot_bytes each
-// (every slot[z] one of them; at: a slot's gate, gate scales, up, up scales, down, down scales offsets). flags: 1 XT (GU's inputs through a
-// pair-ordered copy and 2D tensor copies), 2 order 1 (an item's column tiles outer), 4 every tile 128 columns, 8 no proxy fence (a control
-// that can corrupt, for the kernel-level stress only), 16 the CTAs' entries rotated a step each round (with order 0). 1 when the group ran
-// here, 0 when refused (nothing written).
+// (every slot[z] one of them; at: a slot's gate, gate scales, up, up scales, down, down scales offsets). flags: 2 order 1
+// (an item's column tiles outer), 4 every tile 128 columns, 16 the CTAs' entries rotated a step each round (with order 0). 1 when the group
+// ran here, 0 when refused (nothing written).
 int stbl_pf_kxr_experts(const uint8_t *arena, uint64_t slot_bytes, int nslots, const uint8_t *const *slot, const int *q0, const int *cnt, int ne, int widest,
                         int q, const uint64_t *at, const int *xi, const int *yi, const float *wts, void *eo, int dim, int inter, float limit, int flags,
                         cudaStream_t st) {
@@ -747,8 +735,7 @@ int stbl_pf_kxr_experts(const uint8_t *arena, uint64_t slot_bytes, int nslots, c
     else if (ne <= 0 || ne > kxr::kItems || widest <= 0) why = "more items than a launch takes";
     else if (dim % 128 || inter % 128) why = "dim or inter not a multiple of 128";
     else if (!arena || ((uintptr_t)arena & 31) || slot_bytes % 32 || nslots <= 0) why = "the arena not 32-byte aligned or its slots not multiples of 32 bytes";
-    else if ((flags & 1) && !bf.xg) why = "XT without its buffer";
-    else if ((flags & ~31) || ((flags & 16) && (flags & 2))) why = "a flag it does not know";
+    else if ((flags & ~22) || ((flags & 16) && (flags & 2))) why = "a flag it does not know";
     else if (!kxr::hw_ok()) why = "no block-scaled MMA in this build";
     for (int m = 0; m < 3 && !why; m++)
         if ((at[2 * m] & 31) || (at[2 * m + 1] & 3)) why = "weights not aligned";
@@ -773,45 +760,30 @@ int stbl_pf_kxr_experts(const uint8_t *arena, uint64_t slot_bytes, int nslots, c
         }
     }
     if (!why && !e0) why = "no pairs";
-    CUtensorMap tg, tu, td, tx[3], tg2[3];
+    CUtensorMap tg, tu, td, tx[3];
     if (!why) {
         const bool ok = kxr::wmap(&tg, arena, at[0], slot_bytes, nslots, dim, inter, 64) && kxr::wmap(&tu, arena, at[2], slot_bytes, nslots, dim, inter, 64) &&
                         kxr::wmap(&td, arena, at[4], slot_bytes, nslots, inter, dim, 128) && kxr::xmap(&tx[0], bf.mc, bf.pairs, inter, 32) &&
-                        kxr::xmap(&tx[1], bf.mc, bf.pairs, inter, 64) && kxr::xmap(&tx[2], bf.mc, bf.pairs, inter, 128) &&
-                        (!(flags & 1) || (kxr::xmap(&tg2[0], bf.xg, bf.pairs, dim, 32) && kxr::xmap(&tg2[1], bf.xg, bf.pairs, dim, 64) &&
-                                          kxr::xmap(&tg2[2], bf.xg, bf.pairs, dim, 128)));
+                        kxr::xmap(&tx[1], bf.mc, bf.pairs, inter, 64) && kxr::xmap(&tx[2], bf.mc, bf.pairs, inter, 128);
         if (!ok) why = "a tensor map the driver does not encode";
     }
-    if (!why) {
-        const bool nf = (flags & 8) != 0;
-        const bool ok = ((flags & 1) ? kxr::attr_ok<true, true, true>() : nf ? kxr::attr_ok<true, false, false>() : kxr::attr_ok<true, false, true>()) &&
-                        (nf ? kxr::attr_ok<false, false, false>() : kxr::attr_ok<false, false, true>());
-        if (!ok) why = "the kernel's shared memory attribute refused";
-    }
+    if (!why && !(kxr::attr_ok<true, false, true>() && kxr::attr_ok<false, false, true>())) why = "the kernel's shared memory attribute refused";
     if (why) {
         if (!bf.said_no) fprintf(stderr, "stbl: kernels_pfkxr.cu: DeepSeek's routed experts: a group refused (%s; said once)\n", why);
         bf.said_no = true;
         return 0;
     }
-    if (!(flags & 1)) tg2[0] = tg2[1] = tg2[2] = tx[0];  // (not read)
+    const CUtensorMap none[3] = {tx[0], tx[0], tx[0]};  // (GU's input maps: not read)
     a.ent0[ne] = e0;
     a.arena = arena, a.sbytes = slot_bytes, a.wsc[0] = at[1], a.wsc[1] = at[3], a.wsc[2] = at[5];
     a.xc = bf.xc, a.xs = bf.xs, a.xi = xi, a.yi = yi, a.wts = wts, a.mc = bf.mc, a.ms = bf.ms, a.eo = (__nv_bfloat16 *)eo;
     a.ne = ne, a.dim = dim, a.inter = inter, a.order = (flags & 2) ? 1 : 0, a.wide = (flags & 4) ? 1 : 0, a.limit = limit, a.rot = (flags & 16) ? 1 : 0;
     // GU, then down
     a.total = e0, a.rows = R0;
-    if (flags & 1) {
-        launch(kxr::k_kx_pairs, GRID((size_t)q * (dim / 16), 256), 256, 0, st, (const uint8_t *)bf.xc, xi, bf.xg, q, dim);
-        kxr::launch_k<true, true, true>(a, tg, tu, tg2, st);
-    } else if (flags & 8) {
-        kxr::launch_k<true, false, false>(a, tg, tu, tg2, st);
-    } else {
-        kxr::launch_k<true, false, true>(a, tg, tu, tg2, st);
-    }
+    kxr::launch_k<true, false, true>(a, tg, tu, none, st);
     for (int z = 0; z < ne; z++) a.ent0[z] = ent1[z];
     a.ent0[ne] = e1, a.total = e1, a.rows = R1;
-    if (flags & 8) kxr::launch_k<false, false, false>(a, td, td, tx, st);
-    else kxr::launch_k<false, false, true>(a, td, td, tx, st);
+    kxr::launch_k<false, false, true>(a, td, td, tx, st);
     if (!bf.said) fprintf(stderr, "stbl: kernels_pfkxr.cu: DeepSeek's routed experts on the persistent tensor-copy kernel (flags %d; said once)\n", flags);
     bf.said = true;
     kxr::Stats &S = kxr::g_st;
