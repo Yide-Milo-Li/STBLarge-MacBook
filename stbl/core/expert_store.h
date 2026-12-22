@@ -55,11 +55,13 @@ struct ExpertGroup {
 // A group of the layer-wise prefill's routed experts (ExpertOp::batch; core/prefill_pass.cu): expert g, in slot[g], has the
 // pairs q0[g] .. q0[g] + cnt[g] - 1 of the pair arrays the core filled on the device (PfState xi / yi / wts: each pair's row of
 // the experts' input p.xq, its row of the outputs p.eo, position * topk + rank, and its routing weight); q pairs in all,
-// widest the most pairs of one expert.
+// widest the most pairs of one item. An expert of more than 2048 pairs comes as several items: tot[g] is all the pairs item g's
+// expert has in the pass (null: not given).
 struct ExpertBatch {
     int ne = 0, widest = 0, q = 0;
     const uint8_t *const *slot = nullptr;
     const int *q0 = nullptr, *cnt = nullptr;
+    const int *tot = nullptr;
 };
 
 // The routed experts' arithmetic (S4 of the generic-engine migration; design 3.2): a function table per layer that the

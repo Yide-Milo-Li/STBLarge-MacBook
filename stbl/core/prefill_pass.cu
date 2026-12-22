@@ -951,10 +951,10 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     }
                     // the pairs: input row (position), output row (position * K + rank), routing weight; the ExpertOp's batch
                     std::vector<const uint8_t *> gslot;
-                    std::vector<int> gq0, gcnt;
+                    std::vector<int> gq0, gcnt, gtot;
                     int q = 0;
                     for (auto &[e, a0, cnt] : grp) {
-                        gslot.push_back(wslot[e]), gq0.push_back(q), gcnt.push_back(cnt);
+                        gslot.push_back(wslot[e]), gq0.push_back(q), gcnt.push_back(cnt), gtot.push_back((int)by[e].size());
                         for (int t = a0; t < a0 + cnt; t++) {
                             const auto [j, i] = by[e][t];
                             xi_h[q] = j, yi_h[q] = j * K + i, wts_h[q] = wpair[(size_t)j * K + i];
@@ -964,7 +964,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     CK(cudaMemcpyAsync(p.xi, xi_h, q * sizeof(int), cudaMemcpyHostToDevice, m->st));
                     CK(cudaMemcpyAsync(p.yi, yi_h, q * sizeof(int), cudaMemcpyHostToDevice, m->st));
                     CK(cudaMemcpyAsync(p.wts, wts_h, q * sizeof(float), cudaMemcpyHostToDevice, m->st));
-                    const ExpertBatch b{(int)grp.size(), widest, q, gslot.data(), gq0.data(), gcnt.data()};
+                    const ExpertBatch b{(int)grp.size(), widest, q, gslot.data(), gq0.data(), gcnt.data(), gtot.data()};
                     xo.batch(m, p, L.xs, b, c.swiglu_limit, m->st);
                 }
             };

@@ -200,8 +200,9 @@ void HyRecipe::pf_end(stbl_model *m, PfState &p, bool ok) {
 // BF16 GEMM an expert (pff_tc_items; its inputs, p.xq's rows xi, hold BF16 values, so the rounding changes none), FP32 accumulation,
 // rounded to BF16 into f.gu as hy_expert_gemv's outputs are; the SwiGLU as before; down the same way on p.mid into f.dout; the
 // scatter as before. Each output is the same terms as the decode path's, added in another order. Slots in their f12 form (m->f12)
-// are decoded into BF16 first; an item of at most kHyTcMin pairs, whose weights the f12 kernels read once as they are, stays with them:
-// the batch's items come with the most pairs first, so the ones up to the last larger item are taken. Returns the items taken, 0
+// are decoded into BF16 first; an expert of at most kHyTcMin pairs in the pass, whose weights the f12 kernels read once as they are, stays
+// with them. By the expert's pairs (b.tot), not the item's: an item's place in a batch follows which reads have landed. The batch's
+// experts come with the most pairs first, so the items up to the last larger expert's are taken. Returns the items taken, 0
 // (nothing queued) without a cuBLAS handle or its scratch; the caller's path computes the rest.
 constexpr int kHyTcMin = 64;  // (hy4_xbatch.cu: the columns a read of the weights serves)
 int hy_expert_batch_tc(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st) {
@@ -210,8 +211,9 @@ int hy_expert_batch_tc(stbl_model *m, PfState &p, const ExpertLayout &xs, const 
     const int XW = c.xw, I = c.inter, GI = 2 * I;
     const uint16_t *esc = m->f12 ? m->f12->esc : nullptr;
     if (m->f12 && !esc) return 0;
+    const int *tot = b.tot ? b.tot : b.cnt;
     int ne = b.ne;
-    while (esc && ne > 0 && b.cnt[ne - 1] <= kHyTcMin) ne--;
+    while (esc && ne > 0 && tot[ne - 1] <= kHyTcMin) ne--;
     if (ne < 1) return 0;
     const int q = ne < b.ne ? b.q0[ne] : b.q;
     if (!pff_tc_items(m, ne, b.slot, xs.mat_at[0], b.q0, b.cnt, p.xq, p.xi, XW, GI, XW, f.gu, q, true, esc)) return 0;
@@ -237,7 +239,7 @@ void hy_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const Ex
         if (t == b0.ne) return;
         const int q = b0.q0[t];  // the rest, its pairs from 0 (the buffers of the pairs above are done with, in stream order)
         for (int g = t; g < b0.ne; g++) q0.push_back(b0.q0[g] - q);
-        b = {b0.ne - t, *std::max_element(b0.cnt + t, b0.cnt + b0.ne), b0.q - q, b0.slot + t, q0.data(), b0.cnt + t};
+        b = {b0.ne - t, *std::max_element(b0.cnt + t, b0.cnt + b0.ne), b0.q - q, b0.slot + t, q0.data(), b0.cnt + t};  // (tot not kept: the pick is made)
         xi_h += q, xi += q, yi += q;
     }
     const StblXbHy4 xa = {b.ne, b.q, b.slot, b.q0, b.cnt, xi_h, xs.mat_at[0], xs.mat_at[1], m->f12 ? m->f12->esc : nullptr, p.xq, xi, f.gu,
