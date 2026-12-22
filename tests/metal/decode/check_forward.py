@@ -99,7 +99,8 @@ def verify(lib, reopen, ids, total, width, rollback, draft):
             if rollback == "random":
                 # Include a full rejection, then guarantee progress. Make every
                 # rejected token different from the continuation it would poison.
-                keep = 0 if pos == 0 else rng.randint(1, len(block))
+                # A block of one runs as a single step, which cannot be dropped.
+                keep = 0 if pos == 0 and len(block) > 1 else rng.randint(1, len(block))
                 for i in range(keep, len(block)):
                     block[i] = (block[i] + 1) % vocab
             forward(block)

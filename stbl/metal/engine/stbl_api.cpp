@@ -6,7 +6,8 @@
 //   stbl_step, stbl_step_n, stbl_prefill   single steps and chunks of up to eight positions
 //   stbl_vocab, stbl_error, stbl_stats, stbl_timing, stbl_prefetch, stbl_lookahead
 //   stbl_reset, stbl_pos, stbl_state_*, stbl_cache_*, stbl_head_screen_mode
-//   stbl_rollback, stbl_rollback_path      keep a prefix of the last verification block
+//   stbl_rollback, stbl_rollback_path      keep a prefix of the last verification block; a block of
+//                                 one position runs as stbl_step does and cannot be dropped
 //   stbl_draft*                   an optional Qwen4 MTP layer sharing the cache
 //
 // stbl_open's expert_slots is the capacity of the expert cache (0: kDefaultSlots). At or above
@@ -281,9 +282,10 @@ void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, 
     for (int j = 0; j < n; ++j) {
         if (tokens[j] < 0 || tokens[j] >= m->vocab) throw std::runtime_error("token out of range");
     }
-    m->verified = feed == Feed::Verify && size_t(n) == m->proposed.size() &&
-                  std::equal(m->proposed.begin(), m->proposed.end(), tokens);
+    const bool verified = feed == Feed::Verify && size_t(n) == m->proposed.size() &&
+                          std::equal(m->proposed.begin(), m->proposed.end(), tokens);
     m->proposed.clear();
+    m->verified = false;
     m->reversible = false;
     m->last_positions = 0;
     Qwen4Decoder::PromptPrefix prefix(*m->decoder);
@@ -296,7 +298,9 @@ void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, 
         std::copy_n(tokens + j, count, input);
         if (feed == Feed::Prefill && n >= 64 && j + count < n) {
             if (!prefix.forward(input, count, report, why)) throw std::runtime_error(why);
-        } else if (feed == Feed::Step) {
+        } else if (count == 1) {
+            // The measured path of a single position. Its attention and selection stay in one submission a
+            // layer, which the column kernels do not offer. A greedy round always keeps its first position.
             if (!m->decoder->step(input[0], chosen[0], report, why)) throw std::runtime_error(why);
         } else if (!m->decoder->forward(input, count, chosen, report, why)) {
             throw std::runtime_error(why);
@@ -322,6 +326,7 @@ void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, 
         m->last_positions = feed == Feed::Verify ? count : n;
     }
     m->reversible = feed == Feed::Verify;
+    m->verified = verified;
 }
 
 // Runs `call` and turns what it throws into the model's error and -1.
@@ -424,12 +429,11 @@ int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
 // A long call commits each full chunk before starting the next one.
 int stbl_rollback(stbl_model *m, int keep) {
     return guarded(m, [&] {
-        if (!m->reversible) {
-            if (keep != m->last_positions) throw std::runtime_error("cannot drop committed positions");
-            return 0;
+        if (keep != m->last_positions) {
+            std::string why;
+            if (!m->reversible) throw std::runtime_error("cannot drop committed positions");
+            if (!m->decoder->rollback(keep, why)) throw std::runtime_error(why);
         }
-        std::string why;
-        if (!m->decoder->rollback(keep, why)) throw std::runtime_error(why);
         if (m->verified) m->mtp->verdict(keep);
         m->verified = false;
         m->last_positions = keep;

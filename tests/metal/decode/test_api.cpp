@@ -4,7 +4,7 @@
 //   test_api CKPT IDS [--host] [--any-shape]
 //
 // IDS holds at least 16 token IDs, one a line. The test feeds them three ways (stbl_prefill and
-// stbl_step, stbl_step_n, and one stbl_step a token in a second model) and requires the same
+// stbl_step, stbl_step_n, and all of them in one stbl_step_n in a second model) and requires the same
 // logits and predictions from each. It checks the refusals (a token out of range, a full
 // context, rollback past the last block, draft calls without MTP), the counters, and the STBL_DUMP
 // and STBL_DUMP_ROUTES files against the logits' run. --host also compares every position with
@@ -450,6 +450,11 @@ int main(int argc, char **argv) try {
         std::vector<float> replay(size_t{6} * vocab);
         check(stbl_step_n(b.m, ids.data() + 10, 6, replay.data(), nullptr) == 0 &&
               !memcmp(replay.data(), all.data() + 10 * vocab, replay.size() * 4), "wrong continuation after rollback");
+        // One position runs as stbl_step does, which has nothing to roll back.
+        check(stbl_rollback(b.m, 5) == 0 && stbl_step_n(b.m, ids.data() + 15, 1, replay.data(), nullptr) == 0 &&
+              !memcmp(replay.data(), all.data() + 15 * vocab, size_t(vocab) * 4), "a block of one differs");
+        check(stbl_rollback(b.m, 0) == -1 && has(stbl_error(b.m), "cannot drop") && stbl_rollback(b.m, 1) == 0 && stbl_pos(b.m) == ctx,
+              "rollback after a block of one");
     }
 
     // Enable hints on a fresh model. The setting is captured at open.

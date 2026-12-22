@@ -89,12 +89,13 @@ def check(lib, ckpt, ids, all_keeps):
                 ok(lib.stbl_step(model, token, None))
                 expected.append(save())
             for width in range(1, 9):
-                for keep in range(width + 1):
+                # A block of one runs as a single step, which always stays.
+                for keep in range(int(width == 1), width + 1):
                     reload(initial)
                     block = inputs[:keep] + [(x + 1) % vocab for x in inputs[keep:width]]
                     assert verify(block, keep) == expected[keep], (width, keep)
             reload(initial)
-            print("PASS all 44 forward widths and retained prefixes with MTP state")
+            print("PASS all 43 forward widths and retained prefixes with MTP state")
         before = stats()
         fixed = predict()
         assert len(fixed) == 7 and stats() > before
