@@ -57,9 +57,9 @@ def sample(pressure=False):
         m = re.search(re.escape(label) + r":\s+(\d+)", text)
         if m:
             out[key] = int(m.group(1))
-    swap = re.search(r"used\s*=\s*(\d+(?:\.\d+)?)M", output(["sysctl", "-n", "vm.swapusage"]))
+    swap = re.search(r"used\s*=\s*(\d+(?:[.,]\d+)?)M", output(["sysctl", "-n", "vm.swapusage"]))
     if swap:
-        out["swap_used_mb"] = float(swap.group(1))
+        out["swap_used_mb"] = float(swap.group(1).replace(",", "."))  # sysctl uses the locale's decimal sign
     if pressure:
         page = re.search(r"page size of (\d+) bytes", text)
         if page:

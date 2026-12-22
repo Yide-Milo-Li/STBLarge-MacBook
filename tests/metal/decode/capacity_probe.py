@@ -5,8 +5,12 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
+import time
 
 WIDTH = 8
+SAMPLE_SECONDS = 1.0  # between the supervisor's memory samples
+FILL_POLLS = 600  # a tenth of a second each, for reads in flight
 
 
 def bind(path):
@@ -22,6 +26,19 @@ def bind(path):
         fn = getattr(lib, "stbl_" + name)
         fn.argtypes, fn.restype = args, result
     return lib
+
+
+def backend(lib):
+    """A CPU stand-in for the dispatcher exports the same ABI but does not link the Metal framework."""
+    # dlsym on a library's handle also searches the libraries it links.
+    return "metal" if sys.platform == "darwin" and hasattr(lib, "MTLCreateSystemDefaultDevice") else "simulated"
+
+
+def follow(supervisor):
+    """End this process when its supervisor dies: nothing else stops a loaded model under memory pressure."""
+    while os.getppid() == supervisor:
+        time.sleep(SAMPLE_SECONDS)
+    os._exit(1)
 
 
 def exercise(lib, model, ids, case):
@@ -63,12 +80,19 @@ def exercise(lib, model, ids, case):
 
     # A repeated prompt may use very few distinct experts. Touch the rest
     # before measuring the continuation so unused slots cannot hide pressure.
-    warmed = 0
-    if lib.stbl_cache_free_slots(model):
-        experts = case["experts"]
-        keys = (ct.c_uint64 * case["total_slots"])(*(
-            (layer << 32) | expert for expert in range(experts) for layer in range(case["layers"] + mtp)))
-        warmed = checked(lib.stbl_cache_warm(model, keys, len(keys)))
+    # A cancelled prefetch read holds its slot until it lands, which can be
+    # after a warm call has returned. Repeat until every slot is ready.
+    warmed = idle = 0
+    keys = (ct.c_uint64 * case["total_slots"])(*(
+        (layer << 32) | expert for expert in range(case["experts"]) for layer in range(case["layers"] + mtp)))
+    while lib.stbl_cache_keys(model, None, 0) != slots:
+        loaded = checked(lib.stbl_cache_warm(model, keys, len(keys)))
+        warmed += loaded
+        if not loaded:
+            idle += 1
+            if idle > FILL_POLLS:
+                raise ValueError("cache did not fill with ready experts")
+            time.sleep(0.1)
 
     proposals, conf = (ct.c_int * (WIDTH - 1))(), (ct.c_float * (WIDTH - 1))()
     if not mtp:
@@ -123,6 +147,9 @@ def exercise(lib, model, ids, case):
     draft_keys = sum(key >> 32 == case["layers"] for key in keys)
     if (not mtp and draft_keys) or (resident and mtp and draft_keys != case["experts"]):
         raise ValueError("unexpected MTP cache inventory")
+    # The pressure level is not cumulative. Keep the full cache and context
+    # allocated until the supervisor has sampled them at least once.
+    time.sleep(2.5 * SAMPLE_SECONDS)
     digest = hashlib.sha256(bytes((ct.c_int * (WIDTH + 1))(*continuation, anchor))).hexdigest()
     return dict(positions=pos, at_open=initial, main=main, mtp=draft, draft_rounds=rounds, verified_proposals=verified,
                 prefetch=dict(zip(("reads", "early_hits", "late_hits", "cancelled"), prefetch)),
@@ -142,7 +169,7 @@ def probe(path, ckpt, ids, case):
     if not model:
         raise ValueError("stbl_open failed: " + error.value.decode(errors="replace"))
     try:
-        result = exercise(lib, model, ids, case)
+        result = dict(exercise(lib, model, ids, case), backend=backend(lib))
         if sys.platform == "darwin":
             import resource
             result["process_peak_rss_bytes"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
@@ -155,6 +182,7 @@ if __name__ == "__main__":
     try:
         library, checkpoint, source, settings = sys.argv[1:]
         case = json.loads(settings)
+        threading.Thread(target=follow, args=(case["supervisor"],), daemon=True).start()
         contents = Path(source).read_bytes()
         if hashlib.sha256(contents).hexdigest() != case["ids_sha256"]:
             raise ValueError("prompt IDs changed during scan")

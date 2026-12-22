@@ -48,7 +48,8 @@ class ScanTests(unittest.TestCase):
         self.out = Path(tmp.name) / "runs.json"
         self.argv = ["--lib", __file__, "--ckpt", str(self.root), "--ids", str(self.root / "ids"), "--json", str(self.out)]
 
-    def invoke(self, *options, counters=None, memory=64 << 30, error="", malformed=False, mismatch=False):
+    def invoke(self, *options, counters=None, memory=64 << 30, error="", malformed=False, mismatch=False,
+               backend="metal", exit_code=1):
         calls = []
         self.out.unlink(missing_ok=True)
 
@@ -60,8 +61,9 @@ class ScanTests(unittest.TestCase):
             data = dict(positions=case["positions"], ready_main=case["capacity"] - ready_mtp, ready_mtp=ready_mtp,
                         main=dict(hits=2, misses=0), mtp=dict(hits=enabled, misses=0),
                         continuation_sha256=("1" if mismatch and enabled else "0") * 64,
-                        draft_rounds=enabled, verified_proposals=7 * enabled, process_peak_rss_bytes=777)
-            proc = Mock(returncode=int(bool(error)))
+                        draft_rounds=enabled, verified_proposals=7 * enabled, process_peak_rss_bytes=777,
+                        backend=backend)
+            proc = Mock(returncode=exit_code if error or exit_code < 0 else 0)
             proc.communicate.return_value = ("{}" if malformed else json.dumps(data), error)
             proc.poll.return_value = proc.returncode
             return proc
@@ -89,6 +91,11 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(b["mtp_qsa"], 4102 * 2048 + 4 * 5 * 256 + (4102 // 4 + 1) * 256)
         self.assertEqual(a["main_gdn"], 30 * (3 * 8192 * 2 + 32 * 128 * 128 * 4))
         self.assertGreater(larger["estimated_bytes"]["main_qsa"], a["main_qsa"])
+        # The state buffers Qwen4Decoder::lay_out reserves for this shape.
+        for context, main, draft in ((4096, 151114240, 8832512), (32768, 756666880, 69387776)):
+            c = next(r["estimated_bytes"] for r in report["runs"] if r["context"] == context and r["mtp"])
+            ring = c["ple_rings"] // 2
+            self.assertEqual((c["main_qsa"] + c["main_gdn"] + ring, c["mtp_qsa"] + ring), (main, draft))
         self.assertEqual(on["measured"]["process_peak_rss_bytes"], 777)
         self.assertTrue(all(row["fits"] for row in report["runs"]))
 
@@ -117,6 +124,36 @@ class ScanTests(unittest.TestCase):
             self.assertTrue(all(r["status"] == status and r["fits"] is None for r in report["runs"]))
             self.assertFalse(report["largest_fit"])
         self.assertFalse(report["runs"][0]["vm"]["growth_whole_run"]["swapouts"])
+
+    def test_simulated_backend_is_not_a_fit(self):
+        code, calls, report = self.invoke("--capacities", "144", backend="simulated")
+        self.assertEqual((code, len(calls), report["largest_fit"]), (0, 8, {}))
+        self.assertTrue(all(r["status"] == "simulated" and r["fits"] is None for r in report["runs"]))
+        code, calls, report = self.invoke("--capacities", "144", backend="simulated", mismatch=True)
+        self.assertEqual((code, len(calls), report["runs"][1]["status"]), (1, 2, "continuation_mismatch"))
+        code, calls, report = self.invoke("--capacities", "144", backend="unknown")
+        self.assertEqual((code, report["runs"][0]["status"]), (1, "invalid_result"))
+
+    def test_failure_cause(self):
+        # A sample taken after the worker failed must not replace its cause,
+        # and only a launched worker can show that a capacity does not fit.
+        late = [QUIET, dict(QUIET, compressions=10)]
+        gpu = "stage wait: [command_batch]: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)"
+        for status, fits, params in (
+                ("pressure", None, dict(counters=[dict(QUIET, pressure_level=2)])),
+                ("probe_error", None, dict(error="missing MTP weights", counters=late)),
+                ("invalid_result", None, dict(malformed=True, counters=late)),
+                ("probe_error", None, dict(error="context full")),
+                ("probe_error", None, dict(exit_code=-9)),
+                ("compression", False, dict(exit_code=-9, counters=late)),
+                ("compression", False, dict(counters=late)),
+                ("capacity_error", False, dict(error="what(): std::bad_alloc", exit_code=-6, counters=late)),
+                ("capacity_error", False, dict(error="the decoder's buffers: [alloc_shared]: newBufferWithLength failed")),
+                ("capacity_error", False, dict(error=gpu, counters=late))):
+            with self.subTest(params=params):
+                code, _, report = self.invoke("--capacities", "144", **params)
+                row = report["runs"][0]
+                self.assertEqual((code, row["status"], row["fits"]), (1, status, fits))
 
     def test_no_escalation(self):
         for failure, params in (
@@ -165,7 +202,8 @@ class ScanTests(unittest.TestCase):
         warm = dict(QUIET, free_pages=50, compressions=12)
         end = dict(warm, free_pages=501)
         data = dict(positions=16, main=dict(hits=9, misses=3), mtp=dict(hits=0, misses=0),
-                    ready_main=128, ready_mtp=0, draft_rounds=0, verified_proposals=0, continuation_sha256="0" * 64)
+                    ready_main=128, ready_mtp=0, draft_rounds=0, verified_proposals=0, continuation_sha256="0" * 64,
+                    backend="metal")
         proc = Mock(returncode=0)
         proc.poll.side_effect = [None, 0]
         proc.communicate.side_effect = [subprocess.TimeoutExpired("probe", 1), (json.dumps(data), "")]
@@ -194,9 +232,10 @@ class ScanTests(unittest.TestCase):
             model.read_model(self.root)
 
     def test_vm_output(self):
-        with patch.object(runner, "output", side_effect=["(page size of 16384 bytes)\nSwapins: 3.\nSwapouts: 4.\nCompressions: 9.\n",
-                                                       "total = 200M  used =   12.50M  free = 187.50M", "1\n"]):
-            self.assertEqual(runner.sample(pressure=True), dict(QUIET, page_bytes=16384))
+        for swap in ("total = 200M  used =   12.50M  free = 187.50M", "total = 200,00M  used = 12,50M  free = 187,50M"):
+            with patch.object(runner, "output", side_effect=[
+                    "(page size of 16384 bytes)\nSwapins: 3.\nSwapouts: 4.\nCompressions: 9.\n", swap, "1\n"]):
+                self.assertEqual(runner.sample(pressure=True), dict(QUIET, page_bytes=16384))
 
 
 class ProbeTests(unittest.TestCase):
@@ -211,6 +250,18 @@ class ProbeTests(unittest.TestCase):
             resident = True
         lib = Mock()
         pos = 0
+        ready = slots if resident else 0
+        # Four slots belong to cancelled prefetch reads. They are neither free
+        # nor ready until those reads land, after the first warm call.
+        warming = [(1, slots - 4), (0, slots - 4), (4, slots)]
+
+        def warm(m, wanted, count):
+            nonlocal ready
+            self.assertEqual(len(set(wanted)), case["total_slots"])
+            if failure == "never_full":
+                return 0
+            loaded, ready = warming.pop(0)
+            return loaded
 
         def prefill(m, inputs, count, logits):
             nonlocal pos
@@ -241,7 +292,7 @@ class ProbeTests(unittest.TestCase):
 
         def keys(m, out, count):
             if out is None:
-                return slots if resident else 0
+                return ready
             for index in range(count):
                 out[index] = ((index // 32) << 32) | (index % 32)
             if failure == "duplicate":
@@ -255,8 +306,8 @@ class ProbeTests(unittest.TestCase):
         lib.stbl_open.return_value = 123
         lib.stbl_vocab.return_value = 128
         lib.stbl_error.return_value = b"no draft head: open with STBL_DSPARK=1"
-        lib.stbl_cache_free_slots.side_effect = [0, 0, 0] if resident else [slots, 1, 0]
-        lib.stbl_cache_warm.return_value = 1
+        lib.stbl_cache_free_slots.side_effect = [0, 0] if resident else [slots, 0]
+        lib.stbl_cache_warm.side_effect = warm
         lib.stbl_cache_keys.side_effect = keys
         lib.stbl_stats.side_effect = stats
         if mtp and failure != "no_activity":
@@ -267,7 +318,9 @@ class ProbeTests(unittest.TestCase):
         lib.stbl_step.side_effect = step
         lib.stbl_step_n.side_effect = verify
         lib.stbl_rollback.side_effect = rollback
-        with patch.dict(os.environ, STBL_DSPARK=str(int(not mtp))), patch.object(ct, "CDLL", return_value=lib):
+        holds = []
+        with (patch.dict(os.environ, STBL_DSPARK=str(int(not mtp))), patch.object(ct, "CDLL", return_value=lib),
+              patch.object(probe.time, "sleep", side_effect=lambda seconds: holds.append((seconds, pos)))):
             try:
                 result = probe.probe("mock", "ckpt", [0, 1], case)
             finally:
@@ -277,12 +330,14 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(lib.stbl_open.call_args.args[1:3], (4096, slots))
             self.assertEqual(lib.stbl_open.restype, ct.c_void_p)
             self.assertEqual(lib.stbl_step_n.call_count, 4 if mtp else 0)
+            # The full context stays allocated for at least one live sample.
+            self.assertEqual(holds[-1], (2.5 * probe.SAMPLE_SECONDS, 16))
             return result
 
     def test_paired(self):
         off, on = self.run_model(False), self.run_model(True)
         self.assertEqual(off["continuation_sha256"], on["continuation_sha256"])
-        self.assertEqual((off["draft_rounds"], on["draft_rounds"], on["warmed_slots"]), (0, 4, 1))
+        self.assertEqual((off["draft_rounds"], on["draft_rounds"], on["warmed_slots"]), (0, 4, 5))
 
     def test_preload_misses_are_not_decode_misses(self):
         full = self.run_model(True, resident=True)
@@ -290,9 +345,23 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual((full["mtp"]["misses"], full["ready_mtp"]), (0, 32))
 
     def test_incomplete_or_wrong_mode(self):
-        for failure in ("ignores_off", "empty", "no_activity", "unfilled", "duplicate", "resident_miss"):
+        for failure in ("ignores_off", "empty", "no_activity", "unfilled", "never_full", "duplicate", "resident_miss"):
             with self.subTest(failure=failure), self.assertRaises(ValueError):
                 self.run_model(failure != "ignores_off", failure, failure == "resident_miss")
+
+    def test_backend(self):
+        # Mock has every attribute, object() has no Metal symbol.
+        for platform, lib, expected in (("darwin", Mock(), "metal"), ("darwin", object(), "simulated"),
+                                        ("linux", Mock(), "simulated")):
+            with patch.object(probe.sys, "platform", platform):
+                self.assertEqual(probe.backend(lib), expected)
+
+    def test_worker_ends_with_its_supervisor(self):
+        with (patch.object(os, "getppid", side_effect=[7, 7, 1]), patch.object(probe.time, "sleep") as wait,
+              patch.object(os, "_exit", side_effect=SystemExit) as end, self.assertRaises(SystemExit)):
+            probe.follow(7)
+        self.assertEqual(wait.call_count, 2)
+        end.assert_called_once()
 
 
 if __name__ == "__main__":

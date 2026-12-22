@@ -2,6 +2,7 @@
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -10,10 +11,11 @@ import tempfile
 import time
 
 from capacity_model import budget, estimate, read_model
-from capacity_probe import WIDTH
+from capacity_probe import SAMPLE_SECONDS, WIDTH
 
 CONTEXTS = (4096, 8192, 16384, 32768)
 REQUIRED = {"swapins", "swapouts", "swap_used_mb", "compressions", "pressure_level"}
+COMPLETE = ("fit", "short_probe", "simulated")  # valid runs. Only a fit answers whether the device holds the capacity.
 
 
 def plan(args, model, config):
@@ -68,6 +70,7 @@ def check_result(row, data):
         return False
     if (data["positions"] != row["positions"] or data["ready_main"] + data["ready_mtp"] != slots or
             data["ready_main"] > row["cache"]["main_slots"] or data["ready_mtp"] > row["cache"]["mtp_slots"] or
+            data["backend"] not in ("metal", "simulated") or
             not re.fullmatch("[0-9a-f]{64}", data["continuation_sha256"])):
         return False
     if slots == row["cache"]["total_slots"] and (data["main"]["misses"] or data["mtp"]["misses"]):
@@ -79,8 +82,8 @@ def check_result(row, data):
 
 def run_probe(args, report, row, sample, growth):
     case = {key: row[key] for key in ("context", "positions", "capacity", "mtp")}
-    case.update(total_slots=row["cache"]["total_slots"], prefetch_fill=args.prefetch_fill, ids_sha256=report["ids_sha256"],
-                **{key: report["model"][key] for key in ("vocab", "layers", "experts")})
+    case.update(supervisor=os.getpid(), total_slots=row["cache"]["total_slots"], prefetch_fill=args.prefetch_fill,
+                ids_sha256=report["ids_sha256"], **{key: report["model"][key] for key in ("vocab", "layers", "experts")})
     cmd = [sys.executable, "-B", str(Path(__file__).with_name("capacity_probe.py")), str(args.lib),
            str(Path(args.ckpt)), args.ids, json.dumps(case)]
     row["vm"] = vm = {"samples": 0}
@@ -115,10 +118,10 @@ def run_probe(args, report, row, sample, growth):
                 reason = "timeout"
                 break
             try:
-                stdout, stderr = proc.communicate(timeout=min(remaining, 1.0))
+                stdout, stderr = proc.communicate(timeout=min(remaining, SAMPLE_SECONDS))
                 break
             except subprocess.TimeoutExpired:
-                if remaining <= 1:
+                if remaining <= SAMPLE_SECONDS:
                     reason = "timeout"
                     break
                 now = observe()
@@ -140,26 +143,35 @@ def run_probe(args, report, row, sample, growth):
     end = observe()
     vm.update(end=end, warm=warm,
               growth_whole_run=growth(first, end), growth_after_warm=growth(warm, end) if warm else None)
-    reason = reason or alarm(previous, end, warm)
+    late = alarm(previous, end, warm)
     if proc.returncode:
         for path in (args.ckpt, args.ids, args.lib, Path.home()):
             stderr = stderr.replace(str(Path(path).absolute()), "<path>")
         row["error"] = stderr.strip()[-1000:] or f"probe exit {proc.returncode}"
-        if re.search(r"capacity \d+ is below|no slot can be taken|cache buffer of|out of memory|alloc_shared|"
-                     r"allocation failed|bad_alloc|context full|maxBufferLength|cannot allocate", stderr, re.I):
-            return reason or "capacity_error"
-        return reason or "probe_error"
+        if reason:
+            return reason
+        # The worker's own error explains its exit better than a sample taken
+        # afterwards. Only a worker killed by a signal needs that sample.
+        if re.search(r"capacity \d+ is below|no slot can be taken|cache buffer of|out of memory|OutOfMemory|"
+                     r"insufficient memory|alloc_shared|allocation failed|bad_alloc|maxBufferLength|cannot allocate",
+                     stderr, re.I):
+            return "capacity_error"
+        return (late if proc.returncode < 0 else None) or "probe_error"
+    if reason:
+        return reason
     try:
         measured = json.loads(stdout)
         if not check_result(row, measured):
-            return reason or "invalid_result"
+            return "invalid_result"
     except (ValueError, KeyError, TypeError):
-        return reason or "invalid_result"
+        return "invalid_result"
     row["measured"] = measured
-    if reason:
-        return reason
+    if late:
+        return late
     if warm is None:
         return "warmup_incomplete"
+    if measured["backend"] != "metal":
+        return "simulated"
     return "fit" if row["positions"] == row["context"] else "short_probe"
 
 
@@ -204,19 +216,20 @@ def scan(args, sample, output, growth):
             else:
                 print(f"starting context {context} mtp {int(mtp)} capacity {slots}", flush=True)
                 row["status"] = run_probe(args, report, row, sample, growth)
-            if row["status"] in ("fit", "short_probe"):
+            if row["status"] in COMPLETE:
                 digest = row["measured"]["continuation_sha256"]
                 if digests.setdefault(context, digest) != digest:
                     row["status"] = "continuation_mismatch"
             if row["status"] == "fit":
                 row["fits"] = True
                 report["largest_fit"].setdefault(str(context), {})["mtp_on" if mtp else "mtp_off"] = slots
-            elif row["status"] != "short_probe" and not stop:
+            elif row["status"] not in COMPLETE and not stop:
                 stop = row["status"]
-                if stop in ("swap", "compression", "pressure", "capacity_error"):
+                # Pressure before the launch says nothing about this capacity.
+                if stop == "capacity_error" or (stop in ("swap", "compression", "pressure") and "exit" in row):
                     row["fits"] = False
             save(args.json, report)
         print(f"context {context} mtp {int(mtp)} capacity {slots} minimum {row['cache']['minimum_slots']} "
               f"estimated subtotal {row['estimated_bytes']['subtotal']} bytes {row['status']}", flush=True)
-    completed = any(r["status"] in ("fit", "short_probe", "planned") for r in runs)
+    completed = any(r["status"] in (*COMPLETE, "planned") for r in runs)
     return 0 if completed and not stop and not any(r["status"] == "below_minimum" for r in runs) else 1
