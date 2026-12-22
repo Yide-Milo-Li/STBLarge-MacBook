@@ -1,18 +1,28 @@
 #!/usr/bin/env python3
-"""Fail when kernels.metal is not the kernel source that F11Policy qualifies.
+"""Fail when a shader is not the source that the code measured on it names by hash.
 
-F11Policy::selected() binds the selected F11 kernels only when the dispatcher reports the
-SHA-256 of the kernel source the selection was measured on. For any other source it binds
-scalar and reports nothing, so an edit to kernels.metal without a new pin costs the
-selection silently. This check makes that state a test failure.
+Some paths run only when the dispatcher reports the SHA-256 of the shader they were measured
+on. F11Policy::selected() binds the selected F11 kernels that way, and the decoder, the QSA
+layers and the dense projections choose faster forms. For any other source they fall back and
+report nothing, so an edit to a shader without a new pin costs them silently. So does a new pin
+in one file while another still names the old source. This check makes both a test failure.
 """
 
 import argparse
 import hashlib
-import os
 import re
 import sys
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+COMPUTE = ROOT / "stbl/metal/compute"
+MODEL = ROOT / "stbl/models/qwen4_moe/metal"
+PIN = re.compile(r'"([0-9a-f]{64})"')
+
+
+def lf_sha256(path):
+    # A Windows checkout may hold CRLF. The dispatcher only ever reads the committed LF bytes.
+    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 
 
 def main():
@@ -21,24 +31,32 @@ def main():
     parser.add_argument("--policy", type=Path, required=True)
     args = parser.parse_args()
 
-    pins = re.findall(r'kernel_sha256\s*==\s*"([0-9a-f]{64})"', args.policy.read_text())
-    if len(pins) != 1:
-        sys.exit(f"kernel pin: FAIL ({args.policy} holds {len(pins)} pinned kernel hashes, expected 1)")
+    shaders = {
+        args.policy.resolve(): args.kernels,
+        MODEL / "decoder.cpp": args.kernels,
+        MODEL / "qsa.cpp": MODEL / "kernels_qwen4.metal",
+        COMPUTE / "dense.h": COMPUTE / "kernels_dense.metal",
+    }
+    failures = []
+    for source, shader in shaders.items():
+        pins = PIN.findall(source.read_text(encoding="utf-8"))
+        if len(pins) != 1:
+            failures.append(f"{source.name} holds {len(pins)} pinned hashes, expected 1")
+        elif pins[0] != lf_sha256(shader):
+            failures.append(f"{source.name} pins {pins[0]}\n    but {shader.name} hashes to {lf_sha256(shader)}")
 
-    source = args.kernels.read_bytes()
-    if os.name == "nt":
-        # A Windows checkout may hold CRLF. The dispatcher only ever reads the committed LF bytes.
-        source = source.replace(b"\r\n", b"\n")
-    actual = hashlib.sha256(source).hexdigest()
-    if actual != pins[0]:
+    # A pin this list does not know would go unchecked.
+    for path in sorted(p for d in (ROOT / "stbl/metal", MODEL) for p in d.rglob("*")):
+        if path.suffix in (".h", ".cpp", ".mm") and path not in shaders and PIN.search(path.read_text(encoding="utf-8")):
+            failures.append(f"{path.name} pins a hash that this check does not know: add it to the list in {Path(__file__).name}")
+
+    if failures:
         sys.exit(
-            f"kernel pin: FAIL\n"
-            f"  {args.kernels} hashes to {actual}\n"
-            f"  {args.policy} qualifies  {pins[0]}\n"
-            "  F11Policy::selected() binds scalar for this kernel source. Either restore the file,\n"
-            "  or rerun the kernel selection on it and pin the new hash where the old one is named."
+            "kernel pin: FAIL\n  " + "\n  ".join(failures) + "\n"
+            "  Code behind a stale pin falls back without a message. Either restore the shader, or repeat\n"
+            "  the measurement behind every pin of it and name the new hash in each file."
         )
-    print(f"kernel pin: PASS ({actual})")
+    print(f"kernel pin: PASS ({lf_sha256(args.kernels)}, {len(shaders)} pins)")
 
 
 if __name__ == "__main__":
