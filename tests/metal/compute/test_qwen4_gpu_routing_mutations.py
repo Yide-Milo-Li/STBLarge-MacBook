@@ -26,6 +26,7 @@ CASES = (
     ("one-bit", "routes[2u * i + 1u] = rows[2u * i + 1u];",
      "routes[2u * i + 1u] = rows[2u * i + 1u] ^ 1u;", "fp32_bits"),
     ("slot", "routes[2u * i] = slot;", "routes[2u * i] = 0;", "rank_slot"),
+    ("forget-earlier-row", "uint slot = 0;", "uint slot = count > p.k ? count - p.k : 0u;", "count_or_status"),
     ("bad-column", "| (i / p.k);", ";", "count_or_status"),
 )
 

@@ -99,6 +99,10 @@ inline std::vector<Case> cases() {
             all.push_back({"shape", s, x});
         }
     }
+    // A, B, A must reuse A's first slot even though the previous row only used B.
+    std::vector<uint16_t> revisit(3 * 32, 0);
+    for (uint32_t i : {17u, 32u + 8u, 64u + 17u}) revisit[i] = 0x3f80;
+    all.push_back({"revisit", {3, 32, 1}, revisit});
     return all;
 }
 

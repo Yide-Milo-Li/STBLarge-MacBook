@@ -195,6 +195,7 @@ int main(int argc, char **argv) try {
         auto packet = reference(test);
         if (test.name == "disjoint") REQUIRE(packet[0] == test.shape.pairs());
         if (test.name == "overlap") REQUIRE(packet[0] == (test.shape.columns + 1) * test.shape.k / 2);
+        if (test.name == "revisit") REQUIRE(packet[0] == 2 && packet[1] == 17 && packet[2] == 8 && packet[8] == 0);
     }
     std::cout << "CPU routing cases=" << fixtures.size() << " packet mutations=5\n";
 #endif

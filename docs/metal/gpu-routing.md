@@ -88,6 +88,11 @@ of every odd expert by one ULP. The simulator uses host math for
 exponentiation and division. This evidence covers indexing, ordering,
 subnormal handling and the parity check only.
 
+A separate 161st case routes three positions to A, B and A at K = 1.
+The third position must reuse the first slot. The WSL simulator matched
+all 161 cases and caught all ten shader mutations, including a search
+that forgets earlier slots.
+
 Apple GPU compilation, FP32 parity and performance remain unverified.
 On the M5 Pro, sigmoid and SiLU were up to
 [2 ULP](phase4-dense.md) from the host, so expect `exp` alone to differ for
