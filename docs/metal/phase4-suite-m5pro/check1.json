@@ -1,0 +1,224 @@
+{
+ "schema": "stbl-check1",
+ "schema_version": 1,
+ "environment": {
+  "power": "AC",
+  "thermal_warning": false,
+  "load_average": [
+   3.3,
+   2.7,
+   2.2
+  ],
+  "machine": "Mac17,13",
+  "os": "27.3",
+  "revision": "84d7c7b477d826071810c736f8293ec1690aa0b2",
+  "processes_listed": true,
+  "local_changes": false,
+  "chip": "Apple M5 Pro",
+  "memory_bytes": 51539607552,
+  "python": "3.15.2",
+  "kernel": "27.3.0",
+  "page_size": 16384
+ },
+ "library": "stbl/libstbl-metal.dylib",
+ "library_sha256": "eb3ce76384b0d7e13eb72b174acf642c635854f22a9f4b4522035d51ca5dbb22",
+ "model_metadata_sha256": "f7dd1a74bef89c97e9dbed29475e9a3e3f31fa4a857c44b61e95f8f561522976",
+ "config_sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+ "prompt": "Write a short story about a lighthouse keeper who finds a message in a bottle from the future.",
+ "tokens": 256,
+ "runs": [
+  {
+   "exit": 0,
+   "seconds": 23.8,
+   "waited_for_quiet_seconds": 0.1,
+   "busy": [],
+   "load_average": [
+    3.3,
+    2.7,
+    2.2
+   ],
+   "thermal_warning": false,
+   "power": "AC",
+   "power_at_end": "AC",
+   "thermal_warning_at_end": false,
+   "memory": [
+    {
+     "pageins": 695565453,
+     "pageouts": 127885,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485107,
+     "free_pages": 1797408,
+     "compressor_pages": 56709,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695565551,
+     "pageouts": 127885,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485109,
+     "free_pages": 1597161,
+     "compressor_pages": 56707,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695565578,
+     "pageouts": 127885,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485137,
+     "free_pages": 34284,
+     "compressor_pages": 56707,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695565701,
+     "pageouts": 127885,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485143,
+     "free_pages": 30295,
+     "compressor_pages": 56706,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695565728,
+     "pageouts": 127885,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485143,
+     "free_pages": 23212,
+     "compressor_pages": 56706,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695565766,
+     "pageouts": 127886,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485143,
+     "free_pages": 1802395,
+     "compressor_pages": 56706,
+     "swap_used_mb": 868.81
+    }
+   ],
+   "memory_growth": {
+    "pageouts": 1,
+    "swapouts": 0,
+    "compressions": 0,
+    "decompressions": 36,
+    "swapins": 0
+   },
+   "most_swap_used_mb": 868.81,
+   "npz_sha256": "bf925f17c7d31adaeef8555a45872b86fb7317f3884821a3501e255afc7c67ff"
+  },
+  {
+   "exit": 0,
+   "seconds": 23.7,
+   "waited_for_quiet_seconds": 0.1,
+   "busy": [],
+   "load_average": [
+    3.12,
+    2.73,
+    2.24
+   ],
+   "thermal_warning": false,
+   "power": "AC",
+   "power_at_end": "AC",
+   "thermal_warning_at_end": false,
+   "memory": [
+    {
+     "pageins": 695566256,
+     "pageouts": 127886,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485145,
+     "free_pages": 1808044,
+     "compressor_pages": 56703,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695587033,
+     "pageouts": 127886,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485148,
+     "free_pages": 1585736,
+     "compressor_pages": 56703,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695587069,
+     "pageouts": 127886,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485149,
+     "free_pages": 21948,
+     "compressor_pages": 56703,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695587093,
+     "pageouts": 127886,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485149,
+     "free_pages": 17934,
+     "compressor_pages": 56703,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695587110,
+     "pageouts": 127886,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485149,
+     "free_pages": 10775,
+     "compressor_pages": 56703,
+     "swap_used_mb": 868.81
+    },
+    {
+     "pageins": 695587180,
+     "pageouts": 127896,
+     "swapins": 9783064,
+     "swapouts": 10846988,
+     "compressions": 581615000,
+     "decompressions": 548485149,
+     "free_pages": 774642,
+     "compressor_pages": 56703,
+     "swap_used_mb": 868.81
+    }
+   ],
+   "memory_growth": {
+    "pageouts": 10,
+    "swapouts": 0,
+    "compressions": 0,
+    "decompressions": 4,
+    "swapins": 0
+   },
+   "most_swap_used_mb": 868.81,
+   "npz_sha256": "bf925f17c7d31adaeef8555a45872b86fb7317f3884821a3501e255afc7c67ff"
+  }
+ ],
+ "same_tokens": true,
+ "compare": [
+  "step 0: max|dlogit| 0.0000  KL 0.00e+00  ref margin 9.000",
+  "  step 1: max|dlogit| 0.0000  KL 0.00e+00  ref margin 8.000",
+  "  step 2: max|dlogit| 0.0000  KL 0.00e+00  ref margin 0.938",
+  "  step 255: max|dlogit| 0.0000  KL 0.00e+00  ref margin 12.875",
+  "same 256 tokens; worst max|dlogit| 0.0000, worst KL 0.00e+00"
+ ],
+ "same_bytes": true
+}

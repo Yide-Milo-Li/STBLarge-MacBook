@@ -1,5 +1,6 @@
 # Archived reports are compared by SHA-256, so every checkout must hold the committed bytes.
 docs/metal/*.json -text
+docs/metal/phase4-suite-m5pro/** -text
 # Shader selection and the Qwen test fixture check the original file bytes.
 *.metal text eol=lf
 stbl/testdata/Qwen3.8-Flash-Next/*.json text eol=lf

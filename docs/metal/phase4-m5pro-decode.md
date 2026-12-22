@@ -209,7 +209,7 @@ Which operation at which layer first reverses the two candidates has not been bi
 - **What makes a submission long.** Recurs in GPU time without a period. Not measured.
 - **The seven command-line cases that failed on macOS.** They failed on `main` too, and [have passed since](#the-tests-that-need-no-gpu).
 - **A CUDA capture.** None exists, so the dump has nothing to compare with and the only outside reference is eight tokens long.
-- **An idle machine.** No benchmark ran beside these runs, but the desktop did, at a load average above 2. Runs were not alternated often enough to give a noise figure. Check 2 in Phase 4.3 does that.
+- **An idle machine.** No benchmark ran beside these runs, but the desktop did, at a load average above 2. Runs were not alternated often enough to give a noise figure. [Check 2 in Phase 4.3](phase4-suite.md) has since measured it: 0.49%.
 - **Prefill.** The prompt was fed a token at a time. This report does not time the forwards of eight positions that came later.
 - **Capacity, eviction, prefetch and the reader count.** All runs used 5,120 slots, LRU, no prefetch and 8 readers. Phase 4.2 decides them from the traces.
 

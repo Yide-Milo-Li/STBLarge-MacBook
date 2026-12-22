@@ -1,0 +1,160 @@
+{
+ "runs": [
+  {
+   "capacity": 10240,
+   "skipped": "above the 5120 slots this machine was given"
+  },
+  {
+   "capacity": 6861,
+   "skipped": "above the 5120 slots this machine was given"
+  },
+  {
+   "capacity": 4096,
+   "exit": 0,
+   "seconds": 114.9,
+   "samples": 24,
+   "start": {
+    "pageins": 695635669,
+    "pageouts": 127896,
+    "swapins": 9783064,
+    "swapouts": 10846988,
+    "compressions": 581615000,
+    "decompressions": 548485260,
+    "free_pages": 1767822,
+    "compressor_pages": 56656,
+    "swap_used_mb": 868.81
+   },
+   "warm_reached": false,
+   "warm": null,
+   "end": {
+    "pageins": 695661502,
+    "pageouts": 127896,
+    "swapins": 9783064,
+    "swapouts": 10846988,
+    "compressions": 581615000,
+    "decompressions": 548487600,
+    "free_pages": 577229,
+    "compressor_pages": 55000,
+    "swap_used_mb": 868.81
+   },
+   "growth_whole_run": {
+    "pageouts": 0,
+    "swapouts": 0,
+    "compressions": 0,
+    "decompressions": 2340,
+    "swapins": 0
+   },
+   "growth_after_warm": {},
+   "least_free_pages": 229543,
+   "most_compressor_pages": 56656,
+   "most_swap_used_mb": 868.81,
+   "decode": [
+    "decode open pair gd layers 40 capacity 4096 readers 8 context 8192 weights_bytes 4634077440 work_bytes 56368544 state_bytes 237621760 open_s 8.46019 slot_crc serial",
+    "decode tokens 2108 forced 51 prompt 51 compared 0 agreed 0 first_difference -1 last_prediction 271",
+    "decode cache lookups 674560 hits 638150 prefetch_hits 0 misses 36410 stalled_layers 25615 read_bytes 159276564480 evictions 32314 peak_pinned 8 quarantined 0 loads 36410 load_read_us 30286989 load_crc_us 5282213",
+    "decode rows 35887 failed 0 read_bytes 164683776",
+    "decode batches_per_token 41 dispatches_per_token 1864.11 rebuilt 0",
+    "decode long gpu batches 219 of 86428 extra_ms 196.058 share 0.00324931 gap_submissions median 2 min 1 max 34912 gap_ms median 4.61433 min 1.42571 max 39506.3",
+    "decode long encode batches 7 of 86428 extra_ms 3.21762 share 0.000712589 gap_submissions median 11799 min 4 max 21198 gap_ms median 13710.7 min 4.88633 max 23849.7",
+    "decode time wall us median 47007.8 mean 49755.3 p95 66200.3 p99 89252.7 max 530845",
+    "decode time gpu us median 28128.7 mean 28623.6 p95 30116.2 p99 39638.8 max 71576.4",
+    "decode time batch us median 35685.3 mean 36436.2 p95 38744.4 p99 49656 max 386341",
+    "decode time read_wait us median 8285.34 mean 10342 p95 24576.3 p99 43287.5 max 137957",
+    "decode time row_wait us median 167.75 mean 124.252 p95 199.958 p99 305.25 max 2250.42",
+    "decode time select us median 177.46 mean 177.068 p95 201.081 p99 216.293 max 424.707",
+    "decode time lookup us median 167.332 mean 194.22 p95 384.501 p99 590.454 max 1021.92",
+    "decode time encode us median 2181.92 mean 2195.1 p95 2396.33 p99 3115.5 max 4534.58",
+    "decode time head us median 122.416 mean 120.44 p95 149.875 p99 166.167 max 223.042",
+    "decode window warm positions 260 2108 wall us median 47007.8 mean 49118.2 p95 64896.8 p99 80224.4 gpu us median 28173 mean 28655.4 read_wait us median 8272.66 mean 9887.36 p95 22594.5 p99 33975.8 lookups 591360 hits 561057 prefetch_hits 0 misses 30303 late_hits 0 stalled_layers 22079 read_bytes 132561321984 prefetch_reads 0 wasted_prefetches 0 cancelled_reads 0",
+    "PASS decode: 2108 positions timed"
+   ],
+   "stderr": "",
+   "fits": null,
+   "resident": false,
+   "misses_after_warm": 30303,
+   "held_elsewhere_gib": 0.0
+  },
+  {
+   "capacity": 2048,
+   "exit": 0,
+   "seconds": 155.2,
+   "samples": 32,
+   "start": {
+    "pageins": 695661504,
+    "pageouts": 127896,
+    "swapins": 9783064,
+    "swapouts": 10846988,
+    "compressions": 581615000,
+    "decompressions": 548487600,
+    "free_pages": 577224,
+    "compressor_pages": 55000,
+    "swap_used_mb": 868.81
+   },
+   "warm_reached": true,
+   "warm": {
+    "pageins": 695665771,
+    "pageouts": 127896,
+    "swapins": 9783064,
+    "swapouts": 10846988,
+    "compressions": 581615000,
+    "decompressions": 548487609,
+    "free_pages": 801991,
+    "compressor_pages": 55000,
+    "swap_used_mb": 868.81
+   },
+   "end": {
+    "pageins": 695667592,
+    "pageouts": 127896,
+    "swapins": 9783064,
+    "swapouts": 10846988,
+    "compressions": 581615000,
+    "decompressions": 548487627,
+    "free_pages": 1185290,
+    "compressor_pages": 54998,
+    "swap_used_mb": 868.81
+   },
+   "growth_whole_run": {
+    "pageouts": 0,
+    "swapouts": 0,
+    "compressions": 0,
+    "decompressions": 27,
+    "swapins": 0
+   },
+   "growth_after_warm": {
+    "pageouts": 0,
+    "swapouts": 0,
+    "compressions": 0,
+    "decompressions": 18,
+    "swapins": 0
+   },
+   "least_free_pages": 577224,
+   "most_compressor_pages": 55000,
+   "most_swap_used_mb": 868.81,
+   "decode": [
+    "decode open pair gd layers 40 capacity 2048 readers 8 context 8192 weights_bytes 4634077440 work_bytes 56368544 state_bytes 237621760 open_s 8.55224 slot_crc parallel",
+    "decode tokens 2108 forced 51 prompt 51 compared 0 agreed 0 first_difference -1 last_prediction 271",
+    "decode cache lookups 674560 hits 557950 prefetch_hits 0 misses 116610 stalled_layers 56627 read_bytes 510113710080 evictions 114562 peak_pinned 8 quarantined 0 loads 116610 load_read_us 126985731 load_crc_us 11841232",
+    "decode rows 35887 failed 0 read_bytes 164683776",
+    "decode batches_per_token 41 dispatches_per_token 1864.11 rebuilt 0",
+    "decode long gpu batches 391 of 86428 extra_ms 466.47 share 0.00750244 gap_submissions median 1 min 1 max 6510 gap_ms median 5.69342 min 1.48675 max 9504.98",
+    "decode long encode batches 8 of 86428 extra_ms 3.28546 share 0.00079048 gap_submissions median 11249 min 10 max 24938 gap_ms median 16707.9 min 23.5916 max 38552.1",
+    "decode time wall us median 66099.8 mean 68864.7 p95 98626.2 p99 119592 max 389991",
+    "decode time gpu us median 29035.7 mean 29495.2 p95 31585.9 p99 38404.2 max 83352.6",
+    "decode time batch us median 37157 mean 38396.3 p95 44068.6 p99 51299.9 max 246410",
+    "decode time read_wait us median 25817.8 mean 27416.3 p95 51592.8 p99 65044 max 137882",
+    "decode time row_wait us median 163.25 mean 149.568 p95 211.458 p99 1239.33 max 3209.17",
+    "decode time select us median 179.963 mean 180.836 p95 205.832 p99 219.625 max 464.502",
+    "decode time lookup us median 391.542 mean 390.189 p95 576.794 p99 633.04 max 907.165",
+    "decode time encode us median 1979.88 mean 2016.88 p95 2225.58 p99 2917.91 max 3915.66",
+    "decode time head us median 152.708 mean 144.942 p95 160.458 p99 186.5 max 361.334",
+    "decode window warm positions 260 2108 wall us median 66956.4 mean 69389.8 p95 98748.4 p99 117351 gpu us median 29082.4 mean 29572.5 read_wait us median 26478 mean 27886.4 p95 51709.4 p99 64366.8 lookups 591360 hits 486964 prefetch_hits 0 misses 104396 late_hits 0 stalled_layers 50194 read_bytes 456683225088 prefetch_reads 0 wasted_prefetches 0 cancelled_reads 0",
+    "PASS decode: 2108 positions timed"
+   ],
+   "stderr": "",
+   "fits": true,
+   "resident": false,
+   "misses_after_warm": 104396,
+   "held_elsewhere_gib": 0.0
+  }
+ ]
+}

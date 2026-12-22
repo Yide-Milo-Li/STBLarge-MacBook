@@ -106,6 +106,8 @@ def child(tree, argv):
     import serve  # noqa: F401  (TREE's, before test_serve puts its own directory first)
     import cli
     import chat_cli  # noqa: F401  (TREE's too)
+    if hasattr(cli, "backends"):  # (a --base tree can be older) the stand-in is a CUDA library: on macOS --lib would pick Metal
+        cli.backends.SYSTEM = "Linux"
     spec = importlib.util.spec_from_file_location("test_serve", os.path.join(HERE, "test_serve.py"))
     ts = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ts)

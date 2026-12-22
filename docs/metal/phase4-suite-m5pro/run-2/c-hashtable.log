@@ -1,0 +1,3 @@
+suite: c-hashtable loaded in 8s, ctx 768, 1 turns, cap 512
+suite: turn 0 prefill 60 tokens 3.3s (18.1 tok/s); decode 512 tokens 23.6s (21.655 tok/s), 1.0 tokens/pass, verify 45.8 ms, 12.21 misses/token, eos False
+suite: c-hashtable decode 21.654 tok/s over 511 tokens; prefill 60 tokens 3s (18.11 tok/s)

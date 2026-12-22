@@ -158,9 +158,12 @@ sys.path.insert(0, os.path.dirname(cli_py))
 args = sys.argv[1:]
 import backends
 lib = next((args[i + 1] for i, x in enumerate(args[:-1]) if x == "--lib"), os.path.join(backends.HERE, backends.BACKENDS[0]["lib"]))
-if os.environ.get("STUB_LIB") == "1" and (not os.path.isfile(lib) or ("--lib" not in args and backends.SYSTEM != "Linux")):
+elsewhere = backends.SYSTEM != "Linux"
+# The cases are about CUDA's models and library. On macOS even --lib picks Metal, which refuses those models before a download.
+backends.SYSTEM = backends.BACKENDS[0]["system"]
+if os.environ.get("STUB_LIB") == "1" and (not os.path.isfile(lib) or ("--lib" not in args and elsewhere)):
     if "--lib" not in args:
-        backends.HERE, backends.SYSTEM = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stub-lib"), backends.BACKENDS[0]["system"]
+        backends.HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stub-lib")
         os.makedirs(backends.HERE, exist_ok=True)
         lib = os.path.join(backends.HERE, backends.BACKENDS[0]["lib"])
         open(lib, "w").close()
