@@ -829,6 +829,11 @@ void test_deterministic_and_report() {
     char rates[128];
     snprintf(rates, sizeof rates, "\"hit_rate\": %.6f,\n      \"covered_rate\": %.6f,", o.hit_rate(), o.covered_rate());
     CHECK(o.prefetch_hits > 0 && jo.find(rates) != std::string::npos);
+
+    // A trace's strings are bytes and the report is UTF-8, as in trace_tool's stats.
+    RouteTrace u = t;
+    u.header.workload = "caf\xe9 \"\xe2\x82\xac\"";
+    CHECK(sim_report_json(u, {o}).find("\"workload\": \"caf\\ufffd \\\"\xe2\x82\xac\\\"\"") != std::string::npos);
 }
 
 // The command line tests' trace with look-ahead scores: 4 layers of 32 experts, top-4, 230 decode

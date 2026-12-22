@@ -20,7 +20,7 @@ TSAN_ENV := TSAN_OPTIONS=halt_on_error=1
 TSAN_RUN := $(if $(filter Linux,$(shell uname -s)),setarch $(shell uname -m) -R)
 
 TRACE_SRCS := route_trace.cpp guess_log.cpp synth_trace.cpp trace_stats.cpp
-TRACE_HDRS := route_trace.h guess_log.h synth_trace.h trace_stats.h $(STBL_DIR)/core/crc32c.h
+TRACE_HDRS := route_trace.h guess_log.h synth_trace.h trace_stats.h json_string.h $(STBL_DIR)/core/crc32c.h
 # Every product lists this file, so a change to a flag or a recipe rebuilds it.
 DEPS := $(TRACE_SRCS) $(TRACE_HDRS) Makefile
 SIM_SRCS := cache_sim.cpp

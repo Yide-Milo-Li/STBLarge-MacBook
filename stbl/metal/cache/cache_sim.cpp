@@ -7,6 +7,8 @@
 #include <set>
 #include <tuple>
 
+#include "json_string.h"
+
 namespace stbl::metal::cache {
 
 namespace {
@@ -349,24 +351,6 @@ bool Simulator::run(std::string &error, uint32_t width, ForwardStats *stats) {
     }
     r_.accesses = r_.tokens * L_ * K_;
     return true;
-}
-
-std::string quote(const std::string &s) {
-    std::string out = "\"";
-    for (char c : s) {
-        const unsigned char u = static_cast<unsigned char>(c);
-        if (c == '"' || c == '\\') {
-            out += '\\';
-            out += c;
-        } else if (u < 0x20) {
-            char buf[8];
-            snprintf(buf, sizeof buf, "\\u%04x", u);
-            out += buf;
-        } else {
-            out += c;
-        }
-    }
-    return out + "\"";
 }
 
 std::string number(double v) {
