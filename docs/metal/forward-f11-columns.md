@@ -47,7 +47,8 @@ make -C stbl/metal/engine -j2 test-forward-f11-columns \
 
 The first target needs no checkpoint. It checks widths 2–8 with shuffled
 inputs and destinations, both exception binding modes, untouched padding,
-FP32 and BF16 bits, invalid views, stale generations and in-flight rebinding.
+FP32 and BF16 bits, invalid views, stale generations, in-flight rebinding and
+a conflict with every input and output range of an in-flight group.
 The second includes the first and compares two decoder opens across widths
 1–8. It checks ranked intermediates, logits, predictions and serialized
 state after full and partial rollback. One repeated down projection is
@@ -74,7 +75,7 @@ STBL_METAL_F11_COLUMNS=1 make -C stbl/metal/engine -j2 decode \
 
 ```sh
 make -C stbl/metal/engine -j2 bench-forward-f11-columns \
-    CKPT="$CKPT" IDS="$IDS" F11_SLOTS=2048 F11_WIDTH=8
+    CKPT="$CKPT" IDS="$IDS" F11_WIDTH=8
 ```
 
 The benchmark acquires the exclusive Metal benchmark lock. Exit 75 means
@@ -82,7 +83,14 @@ the machine is busy. A uses the control and B enables grouping. Each pass in
 A/B then B/A order opens a fresh model, warms up once and measures three
 untraced forwards of the same first block. Each forward starts at position
 zero with the expert cache retained. `F11_WIDTH` accepts 2–8. A width with
-no repeated routes cannot demonstrate this candidate.
+no repeated routes cannot demonstrate this candidate. `F11_SLOTS` defaults to
+2560 here, enough for eight experts at eight positions in 40 layers. The run
+fails if a measured forward still has to load an expert.
+
+Each pass first prints the kernels of its single projections. B always uses
+the four-value decoder for a group. On a device or shape that `F11Policy` has
+not qualified, including the fixture, A keeps the scalar decoder. Such a run
+measures the change of decoder together with the grouping.
 
 Compare wall, GPU, encode and read-wait microseconds per block alongside
 misses and dispatches. The reported interval covers `Qwen4Decoder::forward`

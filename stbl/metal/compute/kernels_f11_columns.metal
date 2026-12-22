@@ -35,8 +35,11 @@ inline float4 decode4(uint raw, uint codes, uint base, device const uint* esc, t
 
 template <uint Width>
 inline void project(device const uchar* w, device const uint* esc, device const uchar* inputs,
-                    device uchar* y16, device uchar* y32, constant F11ColumnsParams& p, uint tid) {
-    const uint row = tid >> 3, j = tid & 7u;
+                    device uchar* y16, device uchar* y32, constant F11ColumnsParams& p,
+                    uint group, uint lane) {
+    // The reduction exchanges SIMD lanes, so the lane itself has to pick the row
+    // and residue. A grid position does not promise the same order.
+    const uint row = group * 4u + (lane >> 3), j = lane & 7u;
     const uint segments = p.k >> 9;
     const ulong pitch = ulong(segments) * 704ul;
     const uint4 rec = ((device const uint4*)(w + ulong(p.rows) * pitch))[row];
@@ -91,8 +94,9 @@ kernel void gemv_f11_columns(device const uchar* w [[buffer(0)]],
                              device uchar* y16 [[buffer(3)]],
                              device uchar* y32 [[buffer(4)]],
                              constant F11ColumnsParams& p [[buffer(5)]],
-                             uint tid [[thread_position_in_grid]]) {
-    if (p.count == 2) project<2>(w, esc, inputs, y16, y32, p, tid);
-    else if (p.count <= 4) project<4>(w, esc, inputs, y16, y32, p, tid);
-    else project<8>(w, esc, inputs, y16, y32, p, tid);
+                             uint group [[threadgroup_position_in_grid]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    if (p.count == 2) project<2>(w, esc, inputs, y16, y32, p, group, lane);
+    else if (p.count <= 4) project<4>(w, esc, inputs, y16, y32, p, group, lane);
+    else project<8>(w, esc, inputs, y16, y32, p, group, lane);
 }

@@ -28,10 +28,10 @@ void check(Dispatcher &d, ExceptionBindingMode mode) {
     const auto skip = mode == ExceptionBindingMode::kGlobalList ? 0u : base;
     list.resize(list.size() + f11_k_records_overrun_bytes(k) + f11::kSlack);
     ComputeError err;
-    DeviceBuffer w, esc, work;
+    DeviceBuffer w, esc, work, spare;
     const uint64_t input_bytes = width * k * 2, stride = rows * 6 + 8;
     if (!d.alloc_shared(start + packed.size(), w, err) || !d.alloc_shared(start + list.size() - skip, esc, err) ||
-        !d.alloc_shared(input_bytes + width * stride, work, err)) throw std::runtime_error(err.format());
+        !d.alloc_shared(input_bytes + width * stride, work, err) || !d.alloc_shared(k * 2, spare, err)) throw std::runtime_error(err.format());
     std::memcpy(static_cast<uint8_t *>(w.contents()) + start, packed.data(), packed.size());
     std::memcpy(static_cast<uint8_t *>(esc.contents()) + start, list.data() + skip, list.size() - skip);
     auto *bytes = static_cast<uint8_t *>(work.contents());
@@ -113,15 +113,32 @@ void check(Dispatcher &d, ExceptionBindingMode mode) {
         for (unsigned i = 0; i < n; ++i)
             if (!d.encode_gemv(batch, v[i], bufs, {F11DecodeKind::kDec4Words, 0}, err)) throw std::runtime_error(err.format());
         if (!d.commit(batch, err) || !d.wait(batch, timing, err)) throw std::runtime_error(err.format());
-        const std::vector<uint8_t> expected(bytes + input_bytes, bytes + work.bytes());
+        // Include the inputs. An unused column has zero offsets, so a write for it lands there.
+        const std::vector<uint8_t> expected(bytes, bytes + work.bytes());
         reset();
         begin();
         if (!encode(n) || !d.commit(batch, err)) throw std::runtime_error(err.format());
         require(!bind() && err.field == "in_flight", "rebound an in-flight group");
+        // The ranges that guard a submission also place the barriers inside a batch.
+        // A column left out of them would let the next wave race this one.
+        for (unsigned i = 0; i < n; ++i) {
+            for (const auto &held : {v[i].input, v[i].output_bf16, v[i].output_f32}) {
+                auto writer = v[i];
+                writer.input = spare.slice(0, k * 2);
+                writer.output_bf16 = work.slice(held.offset_bytes, rows * 2);
+                writer.output_flags = kOutputBf16;
+                CommandBatch rival;
+                if (!d.begin_batch(rival, err) ||
+                    !d.encode_gemv(rival, writer, {&w, &esc, &spare, &work, nullptr}, {F11DecodeKind::kDec4Words, 0}, err))
+                    throw std::runtime_error(err.format());
+                require(!d.commit(rival, err) && err.field == "in_flight",
+                        "column " + std::to_string(i) + " of " + std::to_string(n) + " has an unguarded range");
+            }
+        }
         if (!d.wait(batch, timing, err)) throw std::runtime_error(err.format());
         require(timing.dispatches == 1, "group did not run as one projection");
-        require(!std::memcmp(bytes + input_bytes, expected.data(), expected.size()),
-                "BF16, FP32 or padding changed at width " + std::to_string(n));
+        require(!std::memcmp(bytes, expected.data(), expected.size()),
+                "BF16, FP32, inputs or padding changed at width " + std::to_string(n));
     }
 }
 

@@ -13,6 +13,9 @@ test-f11-column-views: $(BUILD)/test_f11_column_views
 
 test-forward-f11-columns: $(BUILD)/test_forward_f11_columns test-f11-column-views
 bench-forward-f11-columns: $(BUILD)/test_forward_f11_columns
+# At most eight experts for each of eight positions in 40 layers, so no measured
+# forward has to read one again.
+bench-forward-f11-columns: F11_SLOTS := $(or $(F11_SLOTS),2560)
 test-forward-f11-columns bench-forward-f11-columns:
 	test -n "$(CKPT)" && test -n "$(IDS)"
 	"$<" $(DENSE_KERNELS) "$(CKPT)" "$(IDS)" $(or $(F11_SLOTS),128) \

@@ -135,10 +135,17 @@ Pass run(char **argv, const int64_t *ids, bool candidate, uint32_t bench_width, 
     int32_t next[kForwardWidth];
     DecodeTokenReport report;
     if (bench_width) {
+        // B always decodes four values at once. An unqualified device or shape leaves
+        // A on the scalar pair, and the times then differ by more than the grouping.
+        std::cout << (candidate ? "B" : "A") << " single gate_up " << f11_gemv_variant_name(probe.gate_up_variant)
+                  << " down " << f11_gemv_variant_name(probe.down_variant) << '\n';
         for (unsigned round = 0; round <= 3; ++round) {
             d->restart();
             require(d->forward(ids, bench_width, next, report, why), why);
             if (!round) continue;
+            // A read from the drive would swamp the dispatches this compares.
+            require(!report.demand_misses, std::to_string(report.demand_misses) +
+                    " experts missed after the warm-up, raise F11_SLOTS");
             pass.blocks.push_back(capture(*d, bench_width, next, report));
             std::cout << (candidate ? "B" : "A") << " round " << round << " width " << bench_width
                       << " dispatches " << report.dispatches << " misses " << report.demand_misses
