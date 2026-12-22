@@ -116,6 +116,7 @@ class Ml5Mtp final : public Drafter {
         CK(cudaStreamSynchronize(m->st));
         if (w == m->pos - 1) carry_pos = w;
     }
+    int unwritten() const override { return carry_done ? -1 : carry_pos; }  // the carry's: written once its next token is known
     void pf_end(stbl_model *m, PfState &p, int n) override;
     void pf_end_rows(stbl_model *m, PfState &p, int n);
     void blocks(stbl_model *m, int token, int n, int shift) override {
