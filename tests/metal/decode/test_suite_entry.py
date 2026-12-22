@@ -26,7 +26,7 @@ import bench_suite  # noqa: E402
 import run as run_module  # noqa: E402
 
 VOCAB, EOS = 97, 3
-NO_DRAFT = "the Metal engine has no draft head: decode without --spec"
+NO_DRAFT = "no draft head: open with STBL_DSPARK=1"
 failures = 0
 checks = 0
 
@@ -261,6 +261,8 @@ def main():
     os.makedirs(a.tmp)
     names = exported()
     expect({"stbl_open", "stbl_step_n", "stbl_prefill", "stbl_close"} <= names, f"the entry points of {API} were not read: {sorted(names)}")
+    with open(API, encoding="utf-8") as f:
+        expect(f'"{NO_DRAFT}"' in f.read(), "the stand-in does not refuse a draft in the library's words")
     nospec = {"SUITE_NOSPEC": "1"}
 
     # One turn, cut at the cap.
@@ -295,7 +297,7 @@ def main():
     expect(error is None and ids["gen_ids"] == greedy([prompt], 6)[1] and stats["turns"][0]["passes"] == 5,
            f"a zero-draft auto round must still advance one token: {error!r}")
 
-    # With drafts (the suite's default) the library refuses, and the suite ends with its words.
+    # A library whose draft call fails, as the engine's does without a draft head: the suite ends with its words.
     lib, stats, ids, top, error = suite(a.tmp, "spec", [prompt], 6, names, {})
     expect(isinstance(error, SystemExit) and "no draft head" in str(error.code), f"a run with drafts ended with {error!r}")
 

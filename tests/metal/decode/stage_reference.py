@@ -37,7 +37,7 @@ bounds of a rounded word; later by the share of their words that differ. A small
 rounding is rare, checks them more tightly (test_reference_compare.py).
 
   stage_reference.py --ckpt DIR --tool host_decode --work DIR (--npz CAPTURE | --ids FILE)
-                     [--positions N] [--prefix M [--prefix-sample K]] [--any-shape] [--report FILE]
+                     [--positions N] [--prefix M [--prefix-sample K]] [--threads N] [--report FILE]
 
 --prefix M feeds the first M tokens to Transformers in one forward, as a prompt is, and the
 rest one by one; the host decode is forced at all of them. It makes a long context affordable:
