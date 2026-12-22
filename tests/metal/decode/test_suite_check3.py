@@ -128,7 +128,9 @@ def run(tmp):
 
         check_selected(session.METAL)
         lib.rename(root / session.LEGACY)
-        check_selected(session.LEGACY)
+        # The stand-in library links no Metal framework, which backends.py asks of the old file name.
+        with patch.object(bench_suite.backends, "legacy_metal", return_value=True):
+            check_selected(session.LEGACY)
         (root / session.LEGACY).rename(lib)
         with patch.dict(os.environ, {"STBL_BACKEND": "cuda"}):
             try:
