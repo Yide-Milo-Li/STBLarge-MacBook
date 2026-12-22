@@ -1,6 +1,6 @@
 # Revisions before the rebase of 2026-12-19
 
-On 2026-12-19 `feat/metal-apple-silicon` was rebased onto a newer `main`. Every Metal commit got a new hash. The rebase brought in changes to the server, the CLI and the contributing guide only; no file under `docs/metal`, `metal`, `stbl/metal`, `stbl/models/qwen4_moe`, `tests/metal` or `ref` differs between an old commit and its new one.
+On 2026-12-19 `feat/metal-apple-silicon` was rebased onto a newer `main`. Every commit after `3742380` got a new hash. That commit and the Metal commits before it kept theirs. The rebase brought in changes to the server, the CLI and the contributing guide only. Except for `8e1aeec` (below the table), no file under `docs/metal`, `metal`, `stbl/metal`, `stbl/models/qwen4_moe`, `tests/metal` or `ref` differs between an old commit and its new one.
 
 The archives in this directory record the commits and trees they were measured at, and `check_groundwork.py` and `check_phase27.py` check against those. The tag `metal-before-rebase-2026-12-19` keeps that history reachable. A clone fetches it by default; otherwise `git fetch origin tag metal-before-rebase-2026-12-19`.
 
@@ -20,6 +20,6 @@ The archives in this directory record the commits and trees they were measured a
 | `3208a85` | `367c868` | perf(metal): reduce MoE replay synchronization and benchmark grouped expert reuse |
 | `8e1aeec` | `163a5a0` | test(metal): name the operation inside the mix and the MoE where the stage comparison first differs |
 
-`8e1aeec` was a review commit, three commits on top of `3208a85`; the tag points at it. The Git trees that [phase4-groundwork.md](phase4-groundwork.md) names (`81f08f0`, `987bb0e`, `b3ecb85`) are trees of the old history and have no counterpart on the branch.
+`8e1aeec` was a review commit, three commits on top of `3208a85`; the tag points at it. On the branch its counterpart `163a5a0` comes after the QSA and n-gram commits, so it also holds their files. The Git trees that [phase4-groundwork.md](phase4-groundwork.md) names (`81f08f0`, `987bb0e`, `b3ecb85`) are trees of the old history and have no counterpart on the branch.
 
 Two review commits were never published: `e188a4d` is `2282ef3` with a device script added, and `bda02f9` is `22f53e8` with a device script added ([moe-replay.md](moe-replay.md)).

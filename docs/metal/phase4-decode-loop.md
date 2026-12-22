@@ -2,7 +2,8 @@
 
 For later work on the same device, see the [post-merge comparison](m5pro-integration.md),
 the [attention report](m5pro-attention.md) and the [compute and cache comparison](m5pro-compute-cache.md).
-The timings and reference comparisons below describe the original loop.
+The [Phase 5 host checks](phase5-host.md) cover forwards of several positions.
+The timings, submission counts and reference comparisons below describe the original loop.
 
 **Qwen4-35B-A3B decodes token by token on Apple M5 Pro, and every operation of every checked position matches the ordered host reference.** 299 positions of the check 1 prompt (43 prompt tokens and 256 generated ones) ran with the routed experts streamed from the F11 store. 100 positions were checked operation by operation: 2.65 billion values, none unexplained. Four runs with another kernel pair, cache capacity, reader count and prefetch gave the same tokens and the same logits bit for bit.
 
@@ -178,14 +179,18 @@ Capacity changed the token time little at this length in either session. The sam
 
 ### Not covered
 
-- **The check before every encode.** It cannot fire unless the decoder loses track of its lease, and no test makes it. Its refusals are those of `ready_slot`, which Phase 3 tested.
-- **Faults with prefetch on.** The slot faults ran without hints.
+The runs above left out two cases. `make -C stbl/metal/engine test-faults` has covered both since:
+
+- **The check before every encode.** No test made it fire. Since `e5f3d1f` the `early_release` run also encodes against another layer's lease, and since `977e332` against another position's. Both must be refused.
+- **Faults with prefetch on.** The slot faults ran without hints. Since `e5f3d1f` they also run with `--oracle` and with `--prefetch-fill`.
+
+`e5f3d1f` also added the `nonfinite` fault. It replaces a head logit with a NaN, and the token must fail at `head`.
 
 ## Host checks
 
 The decoder ran whole tokens on the private CPU stand-in of the dispatcher. Its model is a four-layer fixture with the real sizes where the kernels need them (hidden 2,048, experts of 1,024 by 2,048 and 2,048 by 512), written by the decode test and turned into F11 stores by the real converters. 40 positions were checked operation by operation, and their logits equal the host decode's at all 40: the stand-in computes the functions with the host's library. Runs with 16, 24 and 64 slots, 2, 4 and 8 readers, hinted routes and no trace gave the same bits. 14 positions passed under ASan and UBSan.
 
-25 mutants of the decoder ran against this setup: a wrong vector at a site, a norm in the other order, a missing n-gram norm, a position off by one, a state not zeroed at a restart, routes of another layer, a lease not released, a QSA layer not split, the last largest logit taken in place of the first, a second rebuild, a guess hinted for the wrong layer. 24 were killed. The one that survives removes the refusal of a logit that is not finite, which no test input reaches. 14 mutants of the row reader and the row plan ran against the reader's test. Two survived the first run, which of two failed rows a ticket reports and the length check of an n-gram shard, and each got a test.
+25 mutants of the decoder ran against this setup: a wrong vector at a site, a norm in the other order, a missing n-gram norm, a position off by one, a state not zeroed at a restart, routes of another layer, a lease not released, a QSA layer not split, the last largest logit taken in place of the first, a second rebuild, a guess hinted for the wrong layer. 24 were killed. The one that survives removes the refusal of a logit that is not finite, which no test input reached then. The `nonfinite` fault now does. 14 mutants of the row reader and the row plan ran against the reader's test. Two survived the first run, which of two failed rows a ticket reports and the length check of an n-gram shard, and each got a test.
 
 ## Not covered
 
@@ -197,14 +202,15 @@ The [decode report](phase4-m5pro-decode.md) of Phase 4.1.8 and 4.1.9 covers what
 set -eu
 CKPT="$HOME/models/Qwen4-35B-A3B"   # with its stores beside it as $CKPT.f11 and $CKPT.f11res
 # One token ID a line: the prompt, then any reference predictions. PROMPT is the prompt's length.
-make -C stbl/metal/engine decode CKPT="$CKPT" IDS=ids.txt MODE=correct TOKENS=$((PROMPT + 256)) CHECK_EVERY=7 \
-    ARGS="--forced $PROMPT --digest a.digest --routes a.routes"
-make -C stbl/metal/engine decode CKPT="$CKPT" IDS=ids.txt MODE=time TOKENS=$((PROMPT + 256)) \
-    ARGS="--forced $PROMPT --pair scalar --capacity 1024 --readers 4 --digest b.digest"
-make -C stbl/metal/engine decode CKPT="$CKPT" IDS=ids.txt MODE=time TOKENS=$((PROMPT + 256)) \
-    ARGS="--forced $PROMPT --oracle a.routes --digest c.digest"
+# make runs in stbl/metal/engine, so the paths it gets are absolute.
+make -C stbl/metal/engine decode CKPT="$CKPT" IDS="$PWD/ids.txt" MODE=correct TOKENS=$((PROMPT + 256)) CHECK_EVERY=7 \
+    ARGS="--forced $PROMPT --digest '$PWD/a.digest' --routes '$PWD/a.routes'"
+make -C stbl/metal/engine decode CKPT="$CKPT" IDS="$PWD/ids.txt" MODE=time TOKENS=$((PROMPT + 256)) \
+    ARGS="--forced $PROMPT --pair scalar --capacity 1024 --readers 4 --digest '$PWD/b.digest'"
+make -C stbl/metal/engine decode CKPT="$CKPT" IDS="$PWD/ids.txt" MODE=time TOKENS=$((PROMPT + 256)) \
+    ARGS="--forced $PROMPT --oracle '$PWD/a.routes' --digest '$PWD/c.digest'"
 cmp a.digest b.digest && cmp a.digest c.digest
-make -C stbl/metal/engine test-faults CKPT="$CKPT" IDS=ids.txt
+make -C stbl/metal/engine test-faults CKPT="$CKPT" IDS="$PWD/ids.txt"
 c++ -O2 -std=c++17 tests/metal/cache/mem_hog.cpp -o mem_hog
 python3 tests/metal/decode/run_decode_capacity.py --decode stbl/build/metal/decode/decode \
     --kernels stbl/metal/compute/kernels.metal stbl/metal/compute/kernels_dense.metal stbl/models/qwen4_moe/metal/kernels_qwen4.metal \

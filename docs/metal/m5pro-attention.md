@@ -1,8 +1,8 @@
 # Qwen4 on M5 Pro, exact attention and prompt processing
 
 This report covers the builds before the session API merge. See the
-[post-merge comparison](m5pro-integration.md) for the current baseline,
-additional checks and results.
+[post-merge comparison](m5pro-integration.md) for the later baseline,
+measured up to `fcfeb78`, with additional checks and results.
 
 On the 48 GiB M5 Pro, the integrated decoder improved generation by
 **7.59%** on the seven public workloads that passed the timing checks.

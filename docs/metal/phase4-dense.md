@@ -1,5 +1,9 @@
 # Phase 4.1.2 to 4.1.5 — the gated residual, GDN, QSA and the n-gram update on the device
 
+For later work on the same device, see the [decode loop report](phase4-decode-loop.md),
+the [attention report](m5pro-attention.md) and the [compute and cache comparison](m5pro-compute-cache.md).
+The kernels and timings below are those of the revisions each section names.
+
 **Every gated-residual site of the real checkpoint matches the ordered host reference bit for bit on Apple M5 Pro.** 1,296 sites (16 positions, two sites in each of 40 layers and the final mixer) gave 66.5 million values with no difference of any kind. The fused write-back and norm gives the same bits as the two separate kernels and takes 1.1 µs less GPU time, so the decode loop will use it.
 
 ## What was added
@@ -74,7 +78,7 @@ A norm and a mix together take 41 µs of GPU time a site, 3.3 ms over a token's 
 |---|---|
 | [`kernels_qwen4.metal`](../../stbl/models/qwen4_moe/metal/kernels_qwen4.metal) | `qw_gdn_conv`, `qw_gdn_l2norm`, `qw_gdn_gates`, `qw_gdn_recurrence`, `qw_gdn_output` |
 | [`gdn.h`](../../stbl/models/qwen4_moe/metal/gdn.h) | The layouts of a layer's kept state and of a step's vectors, and `encode_gdn` |
-| [`dense.h`](../../stbl/metal/compute/dense.h) | `encode_projection`: the pinned GEMV where it takes the shape, `gemv_bf16_rows` elsewhere |
+| [`dense.h`](../../stbl/metal/compute/dense.h) | `encode_projection`: the pinned GEMV where it takes the shape, `gemv_bf16_rows` elsewhere. Since `3274f55` four shapes (4 and 256 × 8,192, 32 × 2,048 and 8,192 × 256) use the pair kernels of `kernels_dense.metal` on the measured M5 Pro profile |
 
 A step is ten dispatches: four input projections, the convolution, the L2 norm of the queries and keys, the gates, the recurrence, the output norm and the output projection. A layer keeps 2.1 MB between positions: three rows of convolution inputs and the FP32 state of 32 heads of 128 × 128. A sequence starts from zeroed bytes. The state is updated in the step itself.
 
@@ -114,7 +118,7 @@ The load average was 2.8 to 3.8 during these runs. In one of them the write-back
 
 ## Phase 4.1.4 — QSA layers
 
-**Every QSA layer of the real checkpoint matches the ordered host reference on the M5 Pro in both forms, once the reference starts from the device's own `exp2` and sigmoid values.** Ten layers gave 580 steps and 21 million values with none unexplained: 50 positions with every position attended to, and eight positions a layer past the budget, where groups are selected. The attention is slow at long context: 0.83 ms a layer over 2,051 keys.
+**Every QSA layer of the real checkpoint matches the ordered host reference on the M5 Pro in both forms, once the reference starts from the device's own `exp2` and sigmoid values.** Ten layers gave 580 steps and 21 million values with none unexplained: 50 positions with every position attended to, and eight positions a layer past the budget, where groups are selected. The attention is slow at long context: 0.83 ms a layer over 2,051 keys. `21a3ef0` replaced this kernel on the M5 Pro for single steps at positions 256 to 32,767 ([attention report](m5pro-attention.md#attention)).
 
 ### What was added
 
@@ -125,7 +129,7 @@ The load average was 2.8 to 3.8 during these runs. In one of them the write-back
 
 A position is encoded in two parts. `encode_qsa_front` runs the four projections and the three norms with their rotation. The key norm writes the key cache row and the value projection writes the value cache row. The index projection writes one of four ring slots; when a position completes a group, the mean of the four raw keys is normed and rotated into the pooled keys. `encode_qsa_attention` runs the attention and the output projection.
 
-The host writes the two rotary rows of a position and the list of key blocks to attend to. Up to 512 complete groups that list is every position, and the layer is one batch of nine dispatches, eleven when a group completes. Past that the list depends on the scores, which one more kernel computes. The host reads them, keeps the 512 best groups and the positions after the last complete group, and encodes the attention in a second batch. Selecting on the host follows what the routes already do.
+The host writes the two rotary rows of a position and the list of key blocks to attend to. Up to 512 complete groups that list is every position, and the layer is one batch of nine dispatches, eleven when a group completes. Past that the list depends on the scores, which one more kernel computes. The host reads them, keeps the 512 best groups and the positions after the last complete group, and encodes the attention in a second batch. Selecting on the host follows what the routes already do. Since `21a3ef0` a single step on the measured M5 Pro profile selects on the device, in the same batch.
 
 The attention kernel runs one threadgroup a query head. It visits the listed blocks of 128 positions in order and keeps the running maximum, the running sum and the output in the threads' registers. A block entry carries a mask of its selected slots. When the block of the current position holds no selected position, a last entry with an empty mask applies the normalization.
 
@@ -162,7 +166,7 @@ The selected form on the checkpoint uses the layer's real weights and the first 
 
 200 runs of the same position back to back after 96 warm-up runs, in three test runs. A position's 57 MB of projection weights account for the 0.25 ms. The attention over 17 blocks adds 0.83 ms. Ten layers then take 11 ms a token at this context, 8 ms of it the attention.
 
-That is the cost of the kernel's shape, and it is open. A thread runs its chain of 256 fused multiply-adds for one block, waits, and does the same for the next block, so only 128 score chains a head run at a time. The scores of all selected positions are independent of each other. A kernel with one thread a head and position would run them at once, and the block loop would keep the exponentials, the sums and the output. This was not tried.
+That is the cost of the kernel's shape. A thread runs its chain of 256 fused multiply-adds for one block, waits, and does the same for the next block, so only 128 score chains a head run at a time. The scores of all selected positions are independent of each other. A kernel with one thread a head and position would run them at once, and the block loop would keep the exponentials, the sums and the output. This was not tried here. `21a3ef0` later ran the blocks of a head in parallel and folded their results in the original order. Over 16 blocks the median GPU time fell from 644 to 125 µs ([measurements](m5pro-attention.md#isolated-measurements-and-qualification)).
 
 ## Phase 4.1.5 — the n-gram update and a position's rows
 
@@ -233,8 +237,8 @@ CKPT="$HOME/models/Qwen4-35B-A3B"
 make -C stbl/metal/engine test-reference
 make -C stbl/metal/engine test-dense
 # One token ID a line; the measurements used the IDs of the Phase 4.1.1 serial capture.
-make -C stbl/metal/engine test-dense CKPT="$CKPT" IDS=ids.txt POSITIONS=16
-make -C stbl/metal/engine test-rows test-rows-sanitize CKPT="$CKPT" IDS=ids.txt POSITIONS=50
+make -C stbl/metal/engine test-dense CKPT="$CKPT" IDS="$PWD/ids.txt" POSITIONS=16
+make -C stbl/metal/engine test-rows test-rows-sanitize CKPT="$CKPT" IDS="$PWD/ids.txt" POSITIONS=50
 ```
 
 The checkpoint run with all three parts took 32 seconds at 15.8 GB for 16 positions and 74 seconds at 27.7 GB for 50. The raw logs stay in the measuring checkout's build directory.

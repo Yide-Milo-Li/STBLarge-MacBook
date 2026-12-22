@@ -1,6 +1,6 @@
 # M5 Pro results after the session and cache merges
 
-On the final build, default generation rose from **21.50 to 22.79 tokens/s**
+On the last build measured here, `fcfeb78`, default generation rose from **21.50 to 22.79 tokens/s**
 (**+6.03%**) in four 512-token comparisons covering
 code and story in both execution orders. Including their prompts gave
 +5.51%. On three shorter inputs with one model
@@ -27,13 +27,19 @@ The [compute and cache report](m5pro-compute-cache.md) and
 [attention and prompt report](m5pro-attention.md) isolate individual changes
 on earlier builds. Their gains overlap.
 
+These results end at `fcfeb78`. The engine has since gained forwards of up to
+eight positions for `stbl_step_n` and `stbl_prefill`, rollback of part of a
+block, and MTP drafts on the device ([Phase 5 host checks](phase5-host.md)).
+This report measures none of them. Its prompt times are those of a prompt fed
+one position at a time.
+
 ## What shipped
 
 | Area | Decision and evidence |
 | --- | --- |
 | Router and grouped requests | Keep ordered host projections and independent request grouping. Use the smaller tiles and revised wide F11 projection shapes on qualified hardware. Grouping applies to independent inputs at one resident layer. |
 | Projections and cache | Read adjacent BF16 lanes for four shapes. Avoid waking idle readers with no queued work. Verify both CRC32C blocks concurrently only at the measured reader counts and capacities. Both must pass before binding. |
-| Attention | Keep ordered parallel QSA from position 256 through 32,767 on the qualified profile. Perform stable selection in the existing submission. At positions 2,051 through 32,767 the ten selection splits are removed, reducing submissions from 51 to 41. |
+| Attention | Keep ordered parallel QSA from position 256 through 32,767 on the qualified profile. Perform stable selection in the existing submission. At positions 2,051 through 32,767 the ten selection splits are removed, reducing the submissions of a single step from 51 to 41. |
 | Prompt | Skip unused vocabulary rows only when the finite-range bound proves them safe. Keep the full last projection, all requested outputs and the fallback. |
 | Expert prefetch | Keep initial-fill hints opt-in with `STBL_METAL_PREFETCH_FILL=1`. Guesses can reserve free slots and cannot displace a resident expert. Actual selection uses the original router. |
 | Retired | Drop the hot BF16 expert promotion and two-position MTP experiments. Packed grouping won all 18 post-setup comparisons. The [six completed MTP pairs](speculative.md) matched on outputs but fell from 14.592 to 13.700 tokens/s (−6.11%). The later Phase 5 host reference is separate. |
@@ -262,7 +268,7 @@ measured 8.50× to 8.58× at width 1,024 on different inputs and schedules.
   test covered 649 matrices at eight widths.
   The draft reference and its 25 mutation
   checks ran on the host. Neither result establishes a multi-column
-  production decoder or Metal MTP throughput.
+  production decoder or Metal MTP throughput. Both were added after `fcfeb78`.
 - The first attempt at the archive checker ran in a source snapshot and
   failed its Git-relative path check. It passed at the repository root.
   The two session harness failures on long process names passed after

@@ -78,7 +78,7 @@ On Apple Silicon, `make -C stbl/metal/engine check3 CKPT="$CKPT" BENCH="$BENCH" 
 
 ### Individual checks
 
-Run from the repository root with C++17, Python and the project's Python runtime dependencies. These ran on Linux under WSL with g++ 13. The cache Makefile builds with `clang++` unless `CXX` is given, and the Mac's clang has not built this code.
+Run from the repository root with C++17, Python and the project's Python runtime dependencies. These ran on Linux under WSL with g++ 13. The cache Makefile builds with `clang++` unless `CXX` is given. The [post-merge comparison](m5pro-integration.md) covers Mac builds up to `fcfeb78`, and no committed report covers a Mac build of the device forwards and drafts that came after it.
 
 ```sh
 make -C stbl/metal/cache CXX=g++ test-host test-sanitize
@@ -131,7 +131,7 @@ At each width from 1 through `COLUMNS`, [test_dense](../../tests/metal/decode/te
 
 Under WSL the CPU dispatcher ran the shader sources on a five-layer synthetic checkpoint. All 11 sites and 85 checkpoint matrices matched at widths 1 through 8. Three additional synthetic matrices and a five-row prefix of one of them brought the projection count to 89. The [mutation test](../../tests/metal/decode/test_column_mutations.py) caught all eleven changes, including an exchange of the two norm sum orders and a reversed reduction in the column projection.
 
-Run the following on a Mac from the repository root. The first command uses the checkpoint weights with generated inputs at every site and projection, including the routers and output head. Passing `IDS` also runs the separate host-decode comparison on prompt vectors. Each `timing columns` line gives the median GPU time of 200 batches after 96 warm-up batches, for one operation over n positions (`together`) and for n single-position dispatches of it (`single`). The two kinds of batch alternate. The residual operations are timed on synthetic inputs with 2,048 hidden values and a low rank of 256, the projections once per matrix shape of the checkpoint. GPU timings and equality on the production checkpoint remain open.
+Run the following on a Mac from the repository root. The first command uses the checkpoint weights with generated inputs at every site and projection, including the routers and output head. Passing `IDS` also runs the separate host-decode comparison on prompt vectors. Each `timing columns` line gives the median GPU time of 200 batches after 96 warm-up batches, for one operation over n positions (`together`) and for n single-position dispatches of it (`single`). The two kinds of batch alternate. The residual operations are timed on synthetic inputs with 2,048 hidden values and a low rank of 256, the projections once per matrix shape of the checkpoint. At `fcfeb78` the Mac compared the column projections of the production checkpoint at all eight widths ([649 matrices](m5pro-integration.md#verification-and-limits), three of them synthetic). The committed reports hold no such result for the residual operations and no GPU timing of either.
 
 ```sh
 make -C stbl/metal/engine test-dense CKPT="$CKPT" COLUMNS=8
@@ -174,6 +174,6 @@ The [suite runner](../../tests/metal/decode/run_suite_session.py) runs without d
 
 Verify the real MTP inventory with `make -C stbl/metal/engine test-mtp-headers CKPT="$CKPT"`. Match all three original trace files to the SHA-256 values in the [decode archive](phase4-m5pro-decode.json) before running the same simulator command on each. Run `make -C stbl/metal/engine test-draft-reference` where torch and the tool share a machine. Measure the column kernels, the restricted head and the full forward before choosing the order of draft and prefill work.
 
-Run `make -C stbl/metal/engine test-state CKPT="$CKPT" IDS="$IDS"` with at least 16 token IDs and repeat the CLI tests on macOS. The real checkpoint still needs a continuation beyond the indexer's 2,048-token budget, a no-draft CLI run and a live server session. Device rollback, fault injection with eight columns and bit equality against single-position Metal kernels remain open.
+Run `make -C stbl/metal/engine test-state CKPT="$CKPT" IDS="$IDS"` with at least 16 token IDs and repeat the CLI tests on macOS. The [post-merge comparison](m5pro-integration.md#verification-and-limits) covers both at `fcfeb78`, with continuations of prompts of 2,053 and 22,900 tokens, CLI runs without drafts and sessions through `serve.Engine` without its HTTP transport. That build fed prompts one position at a time, so the decoder that came after it needs the same checks. Device rollback, fault injection with eight columns and bit equality against single-position Metal kernels remain open.
 
 Run `make -C stbl/metal/engine test-mtp-store CKPT="$CKPT"` on the Mac with both converted stores. Compare acceptance at each depth on check 1 and the three trace prompts, in both norm layouts. Measure it on a prompt past 2,051 tokens as well before deciding whether draft rows should sit at Transformers' positions. Compare IDs and full logits with drafts disabled, then time alternating runs on the same machine before deciding whether to enable drafts by default.

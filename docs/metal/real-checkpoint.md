@@ -231,8 +231,10 @@ describes version 3. Version 3 keeps the field names of version 2, but
 several of them count other things, so do not compare those fields across
 the two versions; the older scopes are under "Changes from schema 2".
 `check_failure_report.py` refuses a report whose `schema_version` is not the
-integer 3. The committed `docs/metal/phase2.*-m5pro-*.json` reports are
-version 3, made at the revision in their `repo_revision`. The version 2
+integer 3. The committed `phase2.3` to `phase2.6` reports in `docs/metal/`
+are version 3, made at the revision in their `repo_revision`. In the Phase 2.7
+archive the full report is version 3, and the decision and the two replays are
+version 4, which `check_selection_report.py` reads. The version 2
 reports they replaced are in the git history, and the smoke runs at
 `0449cf7` are version 2.
 

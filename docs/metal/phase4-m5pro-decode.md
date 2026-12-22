@@ -1,8 +1,12 @@
 # Phase 4.1.8 and 4.1.9 — check 1 and the first decode times on the M5 Pro
 
+For later work on the same device, see the [post-merge comparison](m5pro-integration.md),
+the [attention report](m5pro-attention.md) and the [compute and cache comparison](m5pro-compute-cache.md).
+The results below are those of the revisions they name.
+
 **`stbl/run.py` runs Qwen4-35B-A3B on the Metal engine, and two runs give the same 256 tokens with the same logits.** On Apple M5 Pro a token takes 44 to 46 ms at the median once the cache has been filled, about 22 tokens a second, with 5,120 slots and ten misses a token. Three real route traces of 2,048 decode tokens each are captured. The [archive](phase4-m5pro-decode.json) holds every number below.
 
-Two things are not done. The decode time is 7 to 9 ms above the Phase 3 estimate after the reads are taken out, and the time sits between a submission's commit and its completion, outside the GPU's own time. And two of the fifteen tests that need no GPU fail on this Mac, on `main` as on this branch.
+Two things are not done. The decode time is 7 to 9 ms above the Phase 3 estimate after the reads are taken out, and the time sits between a submission's commit and its completion, outside the GPU's own time. And two of the fifteen tests that need no GPU fail on this Mac, on `main` as on this branch. They have passed on the Mac [since](#the-tests-that-need-no-gpu).
 
 ## What was added
 
@@ -14,7 +18,7 @@ Two things are not done. The decode time is 7 to 9 ms above the Phase 3 estimate
 | [`decode.cpp`](../../tests/metal/decode/decode.cpp) | `--trace` captures a trace with look-ahead scores, `--passes` times later passes on the cache the first one left, and every submission's time is kept |
 | [`prompt_ids.py`](../../tests/metal/decode/prompt_ids.py) | A chat prompt as the token IDs `run.py` feeds |
 
-`make -C stbl/metal/engine install` builds the library and copies it to `stbl/libstbl.so`, where `run.py` looks. It opens with 5,120 slots when the caller names no capacity. `STBL_METAL_ROOT` names the directory of the kernels when the library is moved away from its source tree.
+`make -C stbl/metal/engine install` builds the library and copies it to `stbl/libstbl.so`, where `run.py` looked at these revisions. It now also links it as `stbl/libstbl-metal.dylib`, the name `stbl/backends.py` looks for first. It opens with 5,120 slots when the caller names no capacity. `STBL_METAL_ROOT` names the directory of the kernels when the library is moved away from its source tree.
 
 ## Check 1
 
@@ -28,13 +32,13 @@ python3 scripts/compare.py a.npz b.npz
 
 The 256 tokens are those the decode test of [Phase 4.1.6](phase4-decode-loop.md) produced for the same prompt, where every third position was checked operation by operation. A third run after the branch was rebased onto another session's change to the MoE kernels gave the same tokens and the same logits again.
 
-`run.py` reported 18.1, 19.9 and 21.4 tokens a second for the three runs, with 10.2 misses a token, and loaded the model in 8 to 10 seconds. It feeds the prompt one token at a time, because the engine has no batched prefill yet.
+`run.py` reported 18.1, 19.9 and 21.4 tokens a second for the three runs, with 10.2 misses a token, and loaded the model in 8 to 10 seconds. It fed the prompt one token at a time, because the engine had no batched prefill. Since `b463f62` `stbl_prefill` takes up to eight positions a forward.
 
 With `STBL_DUMP` and `STBL_DUMP_ROUTES` set, a run of 8 tokens wrote the four streams after every layer as FP32 and the routes in rank order: 65,536,000 and 64,000 bytes for 50 positions, the sizes the CUDA engine's layout gives. On the CPU stand-in of the dispatcher those files equal the host decode's streams and routes. No CUDA capture exists to compare them with.
 
 ### The entry points
 
-`test_api` feeds 16 positions as a prefill with single steps, as one `stbl_step_n`, and through a second model opened beside the first. The three give the same tokens and logits. It also checks the refusals, each with its message in `stbl_error`: a missing checkpoint, a token outside the vocabulary, a position past the context, a rollback further than the engine keeps, and the draft calls, which this engine does not have. And it checks that the counters `run.py` prints add up. It passed on the device at both revisions. On the stand-in it also compares with the host decode, and passed there under ASan and UBSan.
+`test_api` feeds 16 positions as a prefill with single steps, as one `stbl_step_n`, and through a second model opened beside the first. The three give the same tokens and logits. It also checks the refusals, each with its message in `stbl_error`: a missing checkpoint, a token outside the vocabulary, a position past the context, a rollback further than the engine keeps, and the draft calls, which the engine did not have. The rollback of a partial block and [MTP drafts](phase5-host.md#mtp-through-the-metal-api) came later. And it checks that the counters `run.py` prints add up. It passed on the device at both revisions. On the stand-in it also compares with the host decode, and passed there under ASan and UBSan.
 
 ### The tests that need no GPU
 
@@ -45,7 +49,9 @@ The fifteen tests of [CONTRIBUTING.md](../../CONTRIBUTING.md) ran on the Mac wit
 | `test_cli_errors.py` | `2 run Ctrl+C during a download` (the CLI reports `KeyError: 'sleep'`) |
 | `test_cli_run.py` | `E.download_stopped`, `E.part_not_taken_as_whole`, `E.download_resumed`, `E.conversion_stopped_half_copy_not_made`, `E.conversion_resumed_same_bytes`, `P9.ctrl_c_while_loading` |
 
-They fail with the same cases on `main` at `5c35cda`, on this branch before the engine library is built, and on this branch with the library installed. All seven cases interrupt a download, a conversion or a load. They exercise the command line with a stand-in engine and do not reach the Metal code. Why they fail on macOS has not been looked into.
+They fail with the same cases on `main` at `5c35cda`, on this branch before the engine library is built, and on this branch with the library installed. All seven cases interrupt a download, a conversion or a load. They exercise the command line with a stand-in engine and do not reach the Metal code. Why they fail on macOS was not looked into here.
+
+Under WSL the same seven cases fail when the tests inherit an ignored SIGINT, and `78870fd` restores the handler in their children. Whether the Mac run above had inherited one is not known. The fifteen tests passed on the Mac for both builds of the [post-merge comparison](m5pro-integration.md#verification-and-limits).
 
 ## The traces
 
@@ -122,7 +128,7 @@ The two are not the same condition, because the estimate has no misses. Taking t
 - **7.4 to 8.0 ms lie between commit and completion outside the GPU's time**, in every run and for both pairs. That is 0.18 to 0.19 ms for each of the 41 submissions. The estimate counted GPU time and did not count this.
 - **The host's own work is 3.2 ms**, most of it encoding.
 
-What the 0.18 ms a submission consists of has not been measured. The candidates are the scheduling of a command buffer after its commit and the wake-up of the thread that waits for it. Fewer submissions a token would shrink it whatever the cause, and that is the first thing for Phase 4.2 to try.
+What the 0.18 ms a submission consists of has not been measured. The candidates are the scheduling of a command buffer after its commit and the wake-up of the thread that waits for it. Fewer submissions a token would shrink it whatever the cause, and that is the first thing for Phase 4.2 to try. An early shared-event signal was tried later and [dropped](m5pro-compute-cache.md#synchronization-experiments). The ten extra submissions past 2,051 positions were [removed](m5pro-attention.md#attention) for single steps.
 
 ### The captures
 
@@ -201,10 +207,10 @@ Which operation at which layer first reverses the two candidates has not been bi
 
 - **The 0.18 ms a submission.** Located, not explained.
 - **What makes a submission long.** Recurs in GPU time without a period. Not measured.
-- **The seven command-line cases that fail on macOS.** They fail on `main` too.
+- **The seven command-line cases that failed on macOS.** They failed on `main` too, and [have passed since](#the-tests-that-need-no-gpu).
 - **A CUDA capture.** None exists, so the dump has nothing to compare with and the only outside reference is eight tokens long.
 - **An idle machine.** No benchmark ran beside these runs, but the desktop did, at a load average above 2. Runs were not alternated often enough to give a noise figure. Check 2 in Phase 4.3 does that.
-- **Prefill.** The prompt is fed a token at a time.
+- **Prefill.** The prompt was fed a token at a time. This report does not time the forwards of eight positions that came later.
 - **Capacity, eviction, prefetch and the reader count.** All runs used 5,120 slots, LRU, no prefetch and 8 readers. Phase 4.2 decides them from the traces.
 
 ## Reproduce
@@ -214,7 +220,7 @@ set -eu
 CKPT="$HOME/models/Qwen4-35B-A3B"   # with its stores beside it as $CKPT.f11 and $CKPT.f11res
 K="stbl/metal/compute/kernels.metal stbl/metal/compute/kernels_dense.metal stbl/models/qwen4_moe/metal/kernels_qwen4.metal"
 make -C stbl/metal/engine ../../build/metal/decode/decode install
-make -C stbl/metal/engine test-api CKPT="$CKPT" IDS=serial.txt   # at least 16 token IDs, one a line
+make -C stbl/metal/engine test-api CKPT="$CKPT" IDS="$PWD/serial.txt"   # at least 16 token IDs, one a line
 
 # Check 1 is the three commands at the top of this report.
 

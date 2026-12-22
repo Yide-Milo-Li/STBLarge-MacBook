@@ -1,8 +1,8 @@
 # Qwen4 on M5 Pro, compute and cache measurements
 
 This report covers the builds before the session API merge. See the
-[post-merge comparison](m5pro-integration.md) for the current baseline,
-additional checks and results.
+[post-merge comparison](m5pro-integration.md) for the later baseline,
+measured up to `fcfeb78`, with additional checks and results.
 
 `7e83851` is the control after updating the branch. `5fb58e7` is the measured decoder.
 Both use checkpoint `c93e56b88723044caa5fb44d752795e41f7a0cc8` on a 48 GiB

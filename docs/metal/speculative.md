@@ -2,7 +2,9 @@
 
 **Retired after all six pairs qualified.** The P3 verifier, benchmark,
 correctness checks and sanitizer target are archived in revision `7e83851`.
-The production Metal decoder uses ordinary autoregressive generation.
+The current engine does not use this verifier. Its optional MTP drafting
+(`STBL_DSPARK=1`) is a separate, later implementation, described in the
+[Phase 5 host checks](phase5-host.md#mtp-through-the-metal-api).
 All paths and reproduction commands below refer to the archived revision.
 
 This experiment measured a single Qwen4-35B-A3B sequence. The serial reference and the verifier run all 40 layers, eight dynamically selected experts per layer, the full vocabulary projection and greedy selection. Both read losslessly packed F11 experts through the same GD policy and use BF16 resident weights. The [independent request benchmark](moe-throughput.md) measures a different workload.

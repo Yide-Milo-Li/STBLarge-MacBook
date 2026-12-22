@@ -1,6 +1,6 @@
 # Phase 0 Hardware Characterization Baseline: Apple M5 Pro for Qwen4-35B-A3B (BF16 / Lossless F11)
 
-This document records the double-checked and verified Phase 0 hardware characterization baseline measured on the local Apple Silicon machine, along with quantitative verdicts for **Decision Gates A–E**. All raw values come directly from [phase0-m5pro-results.json](phase0-m5pro-results.json).
+This document records the double-checked and verified Phase 0 hardware characterization baseline measured on the local Apple Silicon machine, along with quantitative verdicts for **Decision Gates A–E**. All raw values come directly from [phase0-m5pro-results.json](phase0-m5pro-results.json), except those labelled Pass 2, whose result file is not archived.
 
 ---
 
