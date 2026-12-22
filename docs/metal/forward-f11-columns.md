@@ -57,7 +57,8 @@ routed uses at widths 2, 4 and 8 repeated an expert of another position. The
 isolated benchmark below was too noisy to show the gain at width 2.
 
 The device checks below passed, as did the C API with random rollback at width
-8 and with drafts. All timings used one document, so other text may repeat
+8 and with drafts. At `cac6b3e` they also confirmed that the path is on by
+default on this device. All timings used one document, so other text may repeat
 experts more or less often. The full 16,652 tokens were not timed with this
 path.
 
