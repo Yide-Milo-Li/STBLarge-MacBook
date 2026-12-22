@@ -1664,6 +1664,14 @@ int run(const Args &args) {
             decoder->restart();
             serial_steps(*decoder, blocks, input, forced, checks, args, model);
         }
+        if (correct) {
+            // On the profile the pair was qualified on, a prompt prefix has to drop its vocabulary projection.
+            decoder->restart();
+            Qwen4Decoder::PromptPrefix prefix(*decoder);
+            DecodeTokenReport report;
+            if (!prefix.forward(input.data(), static_cast<uint32_t>(std::min<size_t>(args.forward, tokens)), report, why)) throw std::runtime_error(why);
+            check(report.head_skipped || !qualified, "a prompt prefix ran its vocabulary projection");
+        }
         std::cout << "decode tokens " << tokens << " forced " << forced << " prompt " << prompt << " compared " << compared << " agreed " << agreed
                   << " first_difference " << first_difference << " last_prediction " << last << "\n";
         if (!args.eos.empty()) std::cout << "decode eos first_position " << first_eos << "\n";

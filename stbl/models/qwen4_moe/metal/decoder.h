@@ -154,6 +154,7 @@ struct DecodeTokenReport {
     double lookup_us = 0.0;     // release, acquire and the prefetch hint
     double encode_us = 0.0;     // the loader's check of the leased slots and the encoding
     double head_us = 0.0;       // host logit scan or finite-range checks
+    bool head_skipped = false;  // a prompt prefix whose vocabulary projection was proved unnecessary
 
     uint32_t hits = 0;
     uint32_t prefetch_hits = 0;
@@ -223,7 +224,6 @@ public:
     class PromptPrefix {
     public:
         explicit PromptPrefix(Qwen4Decoder &decoder) : decoder_(decoder) {}
-        bool step(int64_t token, DecodeTokenReport &report, std::string &error);
         bool forward(const int64_t *tokens, uint32_t count, DecodeTokenReport &report, std::string &error);
 
     private:

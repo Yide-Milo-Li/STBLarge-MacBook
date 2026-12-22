@@ -651,11 +651,6 @@ bool Qwen4Decoder::forward(const int64_t *tokens, uint32_t count, int32_t *next,
     return run(tokens, count, next, report, error, true, nullptr);
 }
 
-bool Qwen4Decoder::PromptPrefix::step(int64_t token, DecodeTokenReport &report, std::string &error) {
-    int32_t unused = -1;
-    return decoder_.run(&token, 1, &unused, report, error, false, this);
-}
-
 bool Qwen4Decoder::PromptPrefix::forward(const int64_t *tokens, uint32_t count, DecodeTokenReport &report, std::string &error) {
     int32_t unused[kForwardWidth];
     return decoder_.run(tokens, count, unused, report, error, true, this);
@@ -871,6 +866,7 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
         if (safe) {
             position_ += count;
             pending_ = count;
+            report.head_skipped = true;
             report.wall_us = us_since(token_start);
             return true;
         }
