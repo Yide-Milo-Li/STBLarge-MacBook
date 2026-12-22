@@ -190,10 +190,14 @@ public:
     Qwen4Decoder(const Qwen4Decoder &) = delete;
     Qwen4Decoder &operator=(const Qwen4Decoder &) = delete;
 
-    // A new sequence: position 0, zeroed recurrent states and rings.
+    // A new sequence: position 0, zeroed recurrent states and rings. Also the way on after a
+    // failed token, unless a submission's completion was not reported: the device may then still
+    // use the buffers. Throws in that case, and when a row read of the failed token has not ended
+    // within row_wait_ms; the decoder goes on refusing tokens.
     void restart();
     uint64_t position() const { return position_; }
-    // Between steps only. A load checks the entire session before replacing any state.
+    // Between steps only. A load checks the entire session before replacing any state. After a
+    // failed token it restarts first, so a session it then refuses leaves an empty sequence.
     size_t state_size() const;
     size_t save_state(void *dst, size_t capacity);
     void load_state(const void *src, size_t length);
@@ -201,8 +205,8 @@ public:
     // Feeds one token at the next position. `next` is the first largest logit. On failure
     // `error` names the position, the layer and the stage (rows, encode, commit, wait, release,
     // select, acquire, prefetch, load, slots, head); the slots a batch of uncertain completion
-    // may still read are quarantined, any others released, and the decoder takes no more tokens.
-    // A token outside the vocabulary and a position past the context are refused before
+    // may still read are quarantined, any others released, and the decoder takes no more tokens
+    // until restart() or load_state(). A token outside the vocabulary and a position past the context are refused before
     // anything is touched, and the sequence can go on.
     bool step(int64_t token, int32_t &next, DecodeTokenReport &report, std::string &error);
 
@@ -322,6 +326,9 @@ private:
     // experts of the layer before `layer` and are rebuilt once after an f11_binding refusal.
     bool submit(uint32_t layer, uint8_t part, bool reads_slots, const Encode &encode, DecodeTokenReport &report, std::string &error);
     bool fail(uint32_t layer, const char *stage, const std::string &why, std::string &error, bool uncertain = false);
+    void abandon_rows(uint64_t ticket);
+    // Makes a failed decoder's buffers safe to write again. Its sequence stays unusable.
+    bool recover(std::string &error);
 
     const stbl::metal::compute::Dispatcher &disp_;
     ExpertStream &stream_;
@@ -365,6 +372,8 @@ private:
     RouteGuess guess_;
     WaitFault wait_fault_;
     bool failed_ = false;
+    bool uncertain_ = false;           // a submission may still be running
+    std::vector<uint64_t> late_rows_;  // tickets of failed tokens with a read that may still write into work_
 };
 
 }  // namespace stbl::models::qwen4_moe::metal

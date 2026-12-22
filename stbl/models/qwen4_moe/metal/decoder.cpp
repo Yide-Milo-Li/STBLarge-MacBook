@@ -331,8 +331,31 @@ bool Qwen4Decoder::lay_out(std::string &error) {
     return true;
 }
 
+void Qwen4Decoder::abandon_rows(uint64_t ticket) {
+    if (rows_->cancel(ticket, 0) == engine::RowWait::kTimedOut) late_rows_.push_back(ticket);
+}
+
+bool Qwen4Decoder::recover(std::string &error) {
+    if (!failed_) return true;
+    if (uncertain_) return refuse(error, "the completion of a submission was not reported, so the device may still use the buffers; open the model again");
+    while (!late_rows_.empty()) {
+        if (rows_->cancel(late_rows_.back(), config_.row_wait_ms) == engine::RowWait::kTimedOut)
+            return refuse(error, "a row read of the failed token still runs after " + std::to_string(config_.row_wait_ms) + " ms");
+        late_rows_.pop_back();
+    }
+    failed_ = false;
+    return true;
+}
+
 void Qwen4Decoder::restart() {
-    if (failed_) return;  // an unreported completion may still own the buffers
+    std::string why;
+    try {
+        if (mtp_) mtp_->restart();
+        if (!recover(why)) throw std::runtime_error("cannot start over: " + why);
+    } catch (...) {
+        failed_ = true;  // neither sequence may go on with half of the pair restarted
+        throw;
+    }
     const ModelShape &s = weights_.shape;
     uint8_t *state = static_cast<uint8_t *>(state_.contents());
     // The QSA caches are written before they are read. The recurrent states, the convolution
@@ -345,7 +368,6 @@ void Qwen4Decoder::restart() {
     history_.clear();
     columns_ = pending_ = 0;
     reversible_ = false;
-    if (mtp_) mtp_->restart();
 }
 
 void Qwen4Decoder::attach_mtp(std::unique_ptr<MtpDecoder> mtp, bool norm_per_stream) {
@@ -390,6 +412,7 @@ size_t Qwen4Decoder::save_state(void *dst, size_t capacity) {
 void Qwen4Decoder::load_state(const void *src, size_t length) {
     const size_t pos = engine::SessionState(session_layout_, model_id_).position(src, length, config_.context);
     if (mtp_) mtp_->validate_session(src, length);
+    if (failed_ || (mtp_ && mtp_->failed())) restart();
     session(pos).load(src, length, pos, shape().vocab, history_);
     if (mtp_) mtp_->loaded(pos);
     columns_ = pending_ = 0;
@@ -577,6 +600,7 @@ bool Qwen4Decoder::fail(uint32_t layer, const char *stage, const std::string &wh
         else stream_.cache().release(lease_);
     }
     failed_ = true;
+    uncertain_ |= uncertain;
     error = "token at position " + std::to_string(position_) + ", layer " + std::to_string(layer) + ", stage " + stage + ": " + why;
     return false;
 }
@@ -684,29 +708,25 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
         embeddings[j] = reads[0];
         std::copy_n(reads + 1, kNgramRows, ngrams + j * kNgramRows);
     }
-    const uint64_t embed_ticket = rows_->submit(embeddings, count), ngram_ticket = rows_->submit(ngrams, count * kNgramRows);
-    // Wait for ngram_ticket if step() returns early before reaching ple_layer, so worker threads
-    // cannot keep writing into work_ or reading row_fault_source after failure.
-    bool ngram_awaited = false;
-    struct DrainNgram {
-        engine::RowReader *rows;
-        uint64_t ticket;
-        bool &awaited;
-        ~DrainNgram() {
-            if (!awaited) {
-                std::string ignored;
-                rows->wait(ticket, -1, ignored);
-            }
+    // A step that returns early gives its rows up without waiting for a slow drive. One already
+    // being read still writes into work_ when it ends, which restart() waits for.
+    struct Tickets {
+        Qwen4Decoder &decoder;
+        uint64_t embedding, ngram;  // 0 once ended
+        ~Tickets() {
+            for (uint64_t ticket : {embedding, ngram})
+                if (ticket) decoder.abandon_rows(ticket);
         }
-    } drain_ngram{rows_.get(), ngram_ticket, ngram_awaited};
-    const auto await_rows = [&](uint64_t ticket, uint32_t layer) {
+    } tickets{*this, rows_->submit(embeddings, count), rows_->submit(ngrams, count * kNgramRows)};
+    const auto await_rows = [&](uint64_t &ticket, uint32_t layer) {
         const auto start = Clock::now();
         const engine::RowWait waited = rows_->wait(ticket, config_.row_wait_ms, why);
         report.row_wait_us += us_since(start);
+        if (waited != engine::RowWait::kTimedOut) ticket = 0;
         if (waited == engine::RowWait::kReady) return true;
         return fail(layer, "rows", waited == engine::RowWait::kTimedOut ? "timed out after " + std::to_string(config_.row_wait_ms) + " ms" : why, error);
     };
-    if (!await_rows(embed_ticket, 0)) return false;
+    if (!await_rows(tickets.embedding, 0)) return false;
     for (uint32_t j = 0; j < count; ++j) {
         auto *row = embedding + j * s.streams * vec;
         for (uint32_t st = 1; st < s.streams; ++st) memcpy(row + st * vec, row, static_cast<size_t>(vec));
@@ -714,10 +734,7 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
 
     ComputeError cerr;
     for (uint32_t layer = 0; layer < layers_; ++layer) {
-        if (layer == s.ple_layer) {
-            ngram_awaited = true;
-            if (!await_rows(ngram_ticket, layer)) return false;
-        }
+        if (layer == s.ple_layer && !await_rows(tickets.ngram, layer)) return false;
         const LayerArea &a = layout_.layers[layer];
         const bool parallel = !columns && s.qsa[layer] && layout_.qsa_workspace && parallel_qsa_position(position_);
         const bool split = s.qsa[layer] && qsa_selects(s, position_ + count - 1) && !parallel;

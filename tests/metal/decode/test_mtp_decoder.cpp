@@ -11,6 +11,7 @@
 using namespace stbl::metal::compute;
 using namespace stbl::models::qwen4_moe::metal;
 namespace weights = stbl::metal::weights;
+namespace cache = stbl::metal::cache;
 namespace engine = stbl::metal::engine;
 
 namespace {
@@ -170,6 +171,26 @@ void check_timing(Qwen4Decoder &main, const weights::WeightStore &store) {
     require(head.hits() + head.misses() - lookups == cfg.drafts * s.top_k, "unexpected expert reads");
 }
 
+void check_failed_row(Qwen4Decoder &main, const weights::WeightStore &store, cache::FaultSource &faults) {
+    const auto &s = main.shape();
+    MtpDecoder head(main, store, {});
+    std::vector<uint16_t> streams(s.streams * s.hidden);
+    head.flush({1}, streams.data(), 1);
+    const auto expected = head.draft({1}, 2, nullptr);
+    // The first block of token 2's row, where the reader begins.
+    const auto &table = main.row_sources().embedding;
+    const uint64_t block = engine::RowReader::kBlock, row = table.offset + 2ull * s.hidden * 2;
+    faults.arm({cache::ReadFaultKind::kError, table.file_id, row / block * block, block, 0, 1});
+    bool failed = false;
+    try { head.draft({1}, 2, nullptr); }
+    catch (const std::runtime_error &e) { failed = std::string(e.what()).find("MTP embedding") != std::string::npos; }
+    faults.disarm();
+    require(failed && head.failed(), "a failed embedding read did not end the draft");
+    head.restart();
+    head.flush({1}, streams.data(), 1);
+    match(head.draft({1}, 2, nullptr), expected);
+}
+
 void check_completion(Qwen4Decoder &main, const weights::WeightStore &store, ExpertStream &stream) {
     const auto &s = main.shape();
     MtpDecoder head(main, store, {});
@@ -180,6 +201,10 @@ void check_completion(Qwen4Decoder &main, const weights::WeightStore &store, Exp
     try { head.draft({1}, 2, nullptr); }
     catch (const std::runtime_error &e) { failed = std::string(e.what()).find("completion was not reported") != std::string::npos; }
     require(failed && stream.cache().stats().quarantined_slots == s.top_k, "lost MTP completion did not quarantine slots");
+    failed = false;
+    try { head.restart(); }
+    catch (const std::runtime_error &e) { failed = std::string(e.what()).find("not reported") != std::string::npos; }
+    require(failed && head.failed(), "MTP restarted under a submission that may still run");
 }
 
 }  // namespace
@@ -213,11 +238,14 @@ int main(int argc, char **argv) try {
     std::unique_ptr<Qwen4Decoder> main;
     Qwen4DecoderConfig options;
     options.context = s.vocab == 4096 ? 136 : 13;
+    cache::FaultSource faults;
+    options.row_fault_source = &faults;
     require(Qwen4Decoder::open(*d, *store, *stream, std::move(staged), options, main, why), why);
     auto source = reference::open_checkpoint(dir, why);
     require(bool(source), why);
     for (bool per_stream : {false, true}) check_head(*main, *store, *source, per_stream);
     check_timing(*main, *store);
+    check_failed_row(*main, *store, faults);
     check_completion(*main, *store, *stream);
     std::cout << "PASS MTP draft parity, speculative isolation, restore, timing, fit and quarantine\n";
     return 0;

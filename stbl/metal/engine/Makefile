@@ -175,8 +175,10 @@ endif
 
 # The decoder's faults, one a run, over the first tokens of IDS: a slot load that fails, ends
 # short, returns other bytes or stalls (at position 0, where no expert is cached), a row read
-# that fails, ends short or stalls, an early release and a completion that is not reported.
-# A fault the run survives must leave the bits of the clean run.
+# that fails, ends short or stalls, an early release, a completion that is not reported, and a
+# binding replaced between encode and commit. A fault the run survives must leave the bits of the
+# clean run. After one that fails a token the decoder starts over and must give them as well,
+# unless a completion was not reported.
 FAULT_BIN ?= "$(BUILD)/decode"
 FAULT_LAYER ?= 17
 FAULT_DIR := $(BUILD)/faults
@@ -190,19 +192,21 @@ faults-run:
 	$(FAULT_RUN) --routes "$(FAULT_DIR)/routes" --digest "$(FAULT_DIR)/clean"
 	set -e; for f in read_error:0:$(FAULT_LAYER) short_read:0:$(FAULT_LAYER) flip:0:$(FAULT_LAYER) \
 	    "stall:0:$(FAULT_LAYER):1500 --slot-wait 300" row_error:$(FAULT_NEXT):1 row_short:$(FAULT_NEXT):0 \
-	    "row_stall:$(FAULT_NEXT):$(if $(FORWARD),0,1):1500 --row-wait 300" \
-	    wait:$(FAULT_NEXT):$(FAULT_LAYER) wait:$(FAULT_NEXT):0 nonfinite:0:0; do \
-	    $(FAULT_RUN) --fault-routes "$(FAULT_DIR)/routes" --fault $$f; done
+	    "row_stall:$(FAULT_NEXT):$(if $(FORWARD),0,1):1500 --row-wait 300" nonfinite:0:0; do \
+	    $(FAULT_RUN) --fault-routes "$(FAULT_DIR)/routes" --fault $$f --digest "$(FAULT_DIR)/again"; \
+	    cmp "$(FAULT_DIR)/clean" "$(FAULT_DIR)/again"; done
+	set -e; for f in wait:$(FAULT_NEXT):$(FAULT_LAYER) wait:$(FAULT_NEXT):0; do $(FAULT_RUN) --fault $$f; done
 	set -e; for f in read_error:0:0 short_read:0:0 flip:0:0 "stall:0:0:1500 --slot-wait 300" wait:0:1; do \
 	    $(FAULT_RUN) --oracle "$(FAULT_DIR)/routes" --fault-routes "$(FAULT_DIR)/routes" --fault $$f; \
 	    $(FAULT_RUN) --prefetch-fill --fault-routes "$(FAULT_DIR)/routes" --fault $$f; done
 	set -e; for f in stall:0:$(FAULT_LAYER):400 row_stall:$(FAULT_NEXT):0:400 early_release:$(FAULT_NEXT):$(FAULT_LAYER); do \
 	    $(FAULT_RUN) --fault-routes "$(FAULT_DIR)/routes" --fault $$f --digest "$(FAULT_DIR)/faulted"; \
 	    cmp "$(FAULT_DIR)/clean" "$(FAULT_DIR)/faulted"; done
+	set -e; for count in 1 2; do \
+	    $(FAULT_RUN) --stale-binding $(FAULT_NEXT):$(FAULT_LAYER):$$count --digest "$(FAULT_DIR)/rebuilt"; \
+	    cmp "$(FAULT_DIR)/clean" "$(FAULT_DIR)/rebuilt"; done
 ifneq ($(strip $(FORWARD)),)
 	$(FAULT_RUN) --fault row_stall:$(FAULT_NEXT):1:6000 --row-wait 300
-	$(FAULT_RUN) --stale-binding $(FAULT_NEXT):$(FAULT_LAYER):1 --digest "$(FAULT_DIR)/rebuilt"
-	cmp "$(FAULT_DIR)/clean" "$(FAULT_DIR)/rebuilt"
 endif
 
 # The session runner of Phase 4.2.2 (tests/metal/decode/run_decode_session.py) against a stand-in

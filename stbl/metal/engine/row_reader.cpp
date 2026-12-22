@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -158,6 +159,24 @@ RowWait RowReader::wait(uint64_t ticket, int64_t timeout_ms, std::string &error)
     if (failed) error = t->error;
     impl_->tickets.erase(it);
     return failed ? RowWait::kFailed : RowWait::kReady;
+}
+
+RowWait RowReader::cancel(uint64_t ticket, int64_t timeout_ms) {
+    std::unique_lock<std::mutex> lock(impl_->mu);
+    const auto it = impl_->tickets.find(ticket);
+    if (it == impl_->tickets.end()) return RowWait::kReady;
+    const std::shared_ptr<Ticket> t = it->second;
+    auto &queue = impl_->queue;
+    const auto kept = std::remove_if(queue.begin(), queue.end(), [&](const Job &job) { return job.ticket == ticket; });
+    if (kept != queue.end() && !t->failed) t->failed = true, t->error = "the row ticket was cancelled";
+    t->left -= static_cast<size_t>(queue.end() - kept);
+    queue.erase(kept, queue.end());
+    const auto ended = [&] { return t->left == 0; };
+    if (ended()) impl_->done.notify_all();
+    if (timeout_ms < 0) impl_->done.wait(lock, ended);
+    else if (!impl_->done.wait_for(lock, std::chrono::milliseconds(timeout_ms), ended)) return RowWait::kTimedOut;
+    impl_->tickets.erase(ticket);
+    return RowWait::kReady;
 }
 
 RowStats RowReader::stats() const {

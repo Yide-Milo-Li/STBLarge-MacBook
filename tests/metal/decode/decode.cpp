@@ -1270,6 +1270,7 @@ int run(const Args &args) {
     uint32_t fault_count = 1;
     size_t active_pos = 0;
     double fault_wait_ms = 0.0;
+    std::ofstream digest, routes_out;
     if (!args.fault.empty()) {
         check(args.fault_pos < tokens && args.fault_layer <= layers && !args.stale_count, "--fault names a position or a layer the run does not have");
         if (args.forward) fault_count = static_cast<uint32_t>(std::min<size_t>(args.forward, tokens - args.fault_pos));
@@ -1377,7 +1378,52 @@ int run(const Args &args) {
         row_faults.arm(f);
         fault_file = row_faults.name(row.file);
     };
-    // After the token failed under the fault: the error names what failed, the decoder has
+    // The failed token ended the sequence, not the decoder. From position 0 it gives the bits of a
+    // run without the fault, which --digest records in place of the positions before the fault.
+    const auto start_over = [&] {
+        slot_faults.disarm(), row_faults.disarm();
+        decoder->set_commit_hook({}), decoder->set_wait_fault({});
+        // A stalled row still writes into the decoder's buffers when it ends.
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(args.fault_arg + 5000);
+        for (uint32_t refused = 0;; ++refused) {
+            try {
+                decoder->restart();
+                check(refused || args.fault != "row_stall" || static_cast<int64_t>(args.fault_arg) < 10 * args.row_wait,
+                      "the decoder started over while a row was still being read");
+                break;
+            } catch (const std::runtime_error &e) {
+                check(args.fault == "row_stall" && std::string(e.what()).find("still runs") != std::string::npos &&
+                          std::chrono::steady_clock::now() < limit, std::string("the decoder did not start over: ") + e.what());
+            }
+        }
+        if (!args.digest.empty()) digest.close(), digest.open(args.digest, std::ios::trunc);
+        const size_t width = args.forward ? args.forward : 1;
+        uint32_t late = 0;
+        int32_t next[kForwardWidth] = {};
+        for (size_t pos = 0; pos < tokens; pos += width) {
+            const uint32_t count = static_cast<uint32_t>(std::min(width, tokens - pos));
+            int64_t fed[kForwardWidth];
+            for (uint32_t j = 0; j < count; ++j) fed[j] = pos + j < forced ? ids[pos + j] : next[0];
+            DecodeTokenReport report;
+            const bool ok = args.forward ? decoder->forward(fed, count, next, report, why) : decoder->step(fed[0], next[0], report, why);
+            // A stall run's deadline is so short that a busy machine's ordinary reads can miss it. Each
+            // attempt leaves more of them cached.
+            if (!ok && args.fault == "stall" && why.find("stage load: timed out") != std::string::npos && ++late < 20) {
+                stream->cache().drain();
+                decoder->restart();
+                if (digest.is_open()) digest.close(), digest.open(args.digest, std::ios::trunc);
+                pos = 0 - width;
+                continue;
+            }
+            check(ok, "a new sequence after the fault: " + why);
+            for (uint32_t j = 0; j < count && digest.is_open(); ++j) {
+                digest << pos + j << " " << fed[j] << " " << next[j] << " " << std::hex
+                       << fnv1a(decoder->logits() + size_t{j} * s.vocab, size_t{s.vocab} * 2) << std::dec << "\n";
+            }
+        }
+        if (digest.is_open()) check(bool(digest.flush()), "cannot write digest " + args.digest);
+    };
+    // After the token failed under the fault: the error names what failed, the sequence has
     // ended, and the cache holds nothing for it.
     const auto fault_outcome = [&](size_t pos, const std::string &failure, int64_t token) {
         if (pos != (args.stale_count ? args.stale_pos : args.fault_pos)) throw std::runtime_error(failure);
@@ -1399,6 +1445,7 @@ int run(const Args &args) {
                   "the stale binding failed another way: " + failure);
             check_ended();
             check(stream->cache().stats().quarantined_slots == 0, "a refused commit quarantined slots");
+            start_over();
             std::cout << "PASS decode: a binding replaced twice failed the token at its commit\n";
             return 0;
         }
@@ -1456,6 +1503,18 @@ int run(const Args &args) {
         if (args.fault == "stall") {
             const uint32_t held = c.find(fault_key);
             check(held != stbl::metal::cache::kNoSlot && c.slot(held).state == stbl::metal::cache::SlotState::kReady, "the stalled slot did not land");
+        }
+        if (args.fault == "wait") {
+            std::string refusal;
+            try {
+                decoder->restart();
+            } catch (const std::runtime_error &e) {
+                refusal = e.what();
+            }
+            check(refusal.find("not reported") != std::string::npos, "the decoder started over under a batch that may still run");
+            check_ended();
+        } else {
+            start_over();
         }
         std::cout << "PASS decode fault " << args.fault << ": " << failure << "\n";
         return 0;
@@ -1518,7 +1577,6 @@ int run(const Args &args) {
         check(source != nullptr, why);
         model.s = s, model.source = source.get();
     }
-    std::ofstream digest, routes_out;
     if (!args.digest.empty()) digest.open(args.digest);
     if (!args.routes.empty()) routes_out.open(args.routes);
 

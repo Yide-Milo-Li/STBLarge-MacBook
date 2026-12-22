@@ -12,6 +12,8 @@
 // not on a device. --any-shape takes the shape from the checkpoint's config.json, for the
 // stand-in's small model.
 
+#include <dlfcn.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +21,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -80,6 +83,19 @@ struct Opened {
 };
 
 }  // namespace
+
+// Fails that many reads of the engine, whose byte source calls pread. The engine is linked into
+// this program, so its calls resolve here.
+static std::atomic<int> failing_reads{0};
+extern "C" ssize_t pread(int fd, void *dst, size_t bytes, off_t offset) {
+    using Read = ssize_t (*)(int, void *, size_t, off_t);
+    static const Read real = reinterpret_cast<Read>(dlsym(RTLD_NEXT, "pread"));
+    int left = failing_reads.load();
+    while (left > 0 && !failing_reads.compare_exchange_weak(left, left - 1)) {}
+    if (left <= 0) return real(fd, dst, bytes, offset);
+    errno = EIO;
+    return -1;
+}
 
 static std::vector<uint8_t> save(stbl_model *m) {
     std::vector<uint8_t> bytes(stbl_state_size(m));
@@ -153,6 +169,42 @@ static void test_state(const std::string &ckpt, const std::vector<int> &ids, int
     }
     Opened small(ckpt, pos - 1, slots);
     check(stbl_state_load(small.m, saved.data(), saved.size()) < 0 && has(stbl_error(small.m), "context"), "short context");
+}
+
+// A read that fails once ends the sequence, not the model: a reset or a session load goes on.
+static void test_failed_read(const std::string &ckpt, const std::vector<int> &ids, int slots) {
+    Opened a(ckpt, 8, slots);
+    auto *m = a.m;
+    std::vector<float> want(stbl_vocab(m)), got(want.size());
+    check(stbl_prefill(m, ids.data(), 3, nullptr) >= 0, "prefill before the fault");
+    const auto saved = save(m);
+    const int next = stbl_step(m, ids[3], want.data());
+    const auto after = save(m);
+    const auto fail = [&] {
+        failing_reads = 1;
+        check(stbl_step(m, ids[4], nullptr) == -1 && has(stbl_error(m), "stage rows") && failing_reads == 0, "a failed read was missed");
+        check(stbl_step(m, ids[4], nullptr) == -1 && has(stbl_error(m), "takes no more") && !stbl_state_size(m),
+              "a failed sequence took another token");
+    };
+    const auto go_on = [&](const char *how) {
+        check(stbl_pos(m) == 3 && stbl_step(m, ids[3], got.data()) == next && got == want && save(m) == after,
+              std::string("another continuation after a failed read and ") + how);
+    };
+    fail();
+    stbl_reset(m);
+    check(stbl_pos(m) == 0 && stbl_prefill(m, ids.data(), 3, nullptr) >= 0, std::string("prefill after a failed read: ") + stbl_error(m));
+    go_on("a reset");
+    fail();
+    check(stbl_state_load(m, saved.data(), saved.size()) == 0, std::string("load after a failed read: ") + stbl_error(m));
+    go_on("a load");
+    // What the load refuses after its header leaves an empty sequence, not the failed one.
+    fail();
+    auto bad = saved;
+    bad.back() ^= 1;
+    check(stbl_state_load(m, bad.data(), bad.size()) < 0 && has(stbl_error(m), "CRC") && stbl_pos(m) == 0 &&
+          stbl_prefill(m, ids.data(), 3, nullptr) >= 0, "a refused load after a failed read");
+    go_on("a refused load");
+    std::cout << "PASS reset and load after a failed read\n";
 }
 
 static void test_mtp_store(const std::string &path) {
@@ -234,6 +286,7 @@ int main(int argc, char **argv) try {
         unsetenv(opt);
     }
     const int slots = any_shape ? 96 : 160;
+    test_failed_read(ckpt, ids, slots);
     test_state(ckpt, ids, 3, slots);
     test_state(ckpt, ids, 13, slots);
     if (boundary) {

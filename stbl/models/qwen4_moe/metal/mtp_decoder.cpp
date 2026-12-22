@@ -162,7 +162,10 @@ void MtpDecoder::project(size_t position, int token, bool extension, bool predic
     const auto row = m.rows_->wait(ticket, m.config_.row_wait_ms, why);
     if (row != engine::RowWait::kReady) {
         m.failed_ = true;
-        if (row == engine::RowWait::kTimedOut) why = "timed out after " + std::to_string(m.config_.row_wait_ms) + " ms";
+        if (row == engine::RowWait::kTimedOut) {
+            m.abandon_rows(ticket);
+            why = "timed out after " + std::to_string(m.config_.row_wait_ms) + " ms";
+        }
         throw std::runtime_error("MTP embedding: " + why);
     }
     const bool route = predict || config_.hint;
@@ -231,6 +234,8 @@ void MtpDecoder::check_idle() const {
 }
 
 void MtpDecoder::restart() {
+    std::string why;
+    if (!layer_.recover(why)) throw std::runtime_error("cannot restart MTP: " + why);
     check_idle();
     committed_ = 0;
     awaiting_verdict_ = false;

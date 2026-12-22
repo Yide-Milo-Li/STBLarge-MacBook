@@ -13,7 +13,9 @@ class MtpDecoder {
 public:
     MtpDecoder(Qwen4Decoder &parent, const stbl::metal::weights::WeightStore &store,
                const reference::MtpConfig &config);
+    // Throws where Qwen4Decoder::restart() would.
     void restart();
+    bool failed() const { return layer_.failed_; }
 
     // Only the kept prefix of the last main forward may enter the cache.
     // streams contains the final four streams for each of history's last count inputs.

@@ -137,6 +137,23 @@ void reader_cases(bool uncached) {
     check(reader.wait(ticket, -1, error) == RowWait::kReady && same(slow, got), "a stalled row did not land");
     check(reader.stats().failed == 3, "failed row count");
 
+    // A cancelled ticket: the row being read ends and lands, the queued ones are dropped.
+    {
+        RowReader single(faults, 1);
+        faults.arm({cache::ReadFaultKind::kStall, 0, 0, 4096, 300, 1});
+        std::vector<std::vector<uint8_t>> out(3, std::vector<uint8_t>(32, 0xee));
+        std::vector<RowRead> rows = {{0, 16, 32, out[0].data()}, {0, 4100, 32, out[1].data()}, {1, 64, 32, out[2].data()}};
+        const uint64_t late = single.submit(rows.data(), rows.size());
+        check(faults.wait_fired(1, 5000), "the stalled row did not start");
+        check(single.cancel(late, 0) == RowWait::kTimedOut, "a row under way ended with its ticket");
+        check(single.cancel(late, -1) == RowWait::kReady && !memcmp(out[0].data(), data[0].data() + 16, 32), "the row under way did not land");
+        check(single.stats().rows == 1 && out[1] == std::vector<uint8_t>(32, 0xee) && out[2] == out[1], "a cancelled row was read");
+        check(single.wait(late, 0, error) == RowWait::kFailed && has(error, "unknown row ticket"), "a cancelled ticket was left");
+        check(single.cancel(late, 0) == RowWait::kReady, "an ended ticket cannot be cancelled");
+        check(single.wait(single.submit(&rows[1], 1), -1, error) == RowWait::kReady && !memcmp(out[1].data(), data[0].data() + 4100, 32),
+              "a row after a cancelled ticket: " + error);
+    }
+
     // Two rows of a ticket that both fail: the ticket reports the first. One thread reads them in order.
     {
         RowReader single(faults, 1);
