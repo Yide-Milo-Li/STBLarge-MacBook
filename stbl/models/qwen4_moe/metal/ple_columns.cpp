@@ -62,7 +62,16 @@ bool encode_ple_columns(const Dispatcher &d, CommandBatch &batch, const ModelSha
     const DeviceSpan history = at(v.scratch, lay.total_bytes - (kHistory + kForwardWidth) * bytes);
     const PleWeights &w = v.weights;
     const auto streams = kernel_arg(v.x, columns * bytes, false).slice;
-    if (!validate_buffer_slice(streams, columns * bytes, 2, "x", err)) return false;
+    const auto out = kernel_arg(v.out, columns * bytes, true).slice;
+    if (!validate_buffer_slice(streams, columns * bytes, 2, "x", err) ||
+        !validate_buffer_slice(out, columns * bytes, 2, "out", err)) return false;
+    // Each convolution binds a single column. Check the whole output before an
+    // earlier column can overwrite a later input or a row needed at fold time.
+    if (slices_overlap(out, streams) || slices_overlap(out, v.ring.buffer->slice(v.ring.offset_bytes, ple_ring_bytes(s))) ||
+        slices_overlap(out, v.scratch.buffer->slice(v.scratch.offset_bytes, lay.total_bytes))) {
+        err = {"overlap", "PLE output overlaps streams, ring or scratch"};
+        return false;
+    }
 
     if (!encode_gemv_columns(d, batch, {all, s.hidden, w.key, v.rows, key, {}}, columns, err) ||
         !encode_gemv_columns(d, batch, {s.hidden, s.hidden, w.value, v.rows, value, {}}, columns, err)) return false;
