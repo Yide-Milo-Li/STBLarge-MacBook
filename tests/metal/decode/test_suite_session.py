@@ -171,7 +171,7 @@ def main():
     settings = {"STBL_X": "file.bin", "SUITE_CTX": "512", "SUITE_NOSPEC": "1"}
     if sys.platform == "darwin":
         settings["STBL_BACKEND"] = "metal"
-    expect(report["label"] == {"drafts": False, "prefill": "one position a forward", "cache": "empty at the start of every run", "tokens": 8} and
+    expect(report["label"] == {"drafts": False, "prefill": "blocks of up to eight positions", "cache": "empty at the start of every run", "tokens": 8} and
            report["settings"] == settings, f"the label and the settings: {report['settings']}")
     text = json.dumps(report)  # the setting's directory, the model's and the checkout's
     expect("private" not in text and "models" not in text and "checkout" not in text, "the report names a directory of this machine")
@@ -233,6 +233,19 @@ def main():
         [sys.executable, "-B", "-c", "import json, sys; sys.path.insert(0, sys.argv[1]); import run_suite_session as s; "
          "print(json.dumps(s.read_run(sys.argv[2], 'alpha')))", HERE, os.path.join(d, "run-1")], capture_output=True, text=True, check=True).stdout
     tampered(with_drafts, "not a run of this library without drafts", "a run that had drafts")
+
+    # A session recorded while the library fed a prompt one position at a time still checks and is archived.
+    old = os.path.join(tmp, "old-label")
+    shutil.copytree(good, old)
+    def as_recorded(v):  # its schema had no check, mode or state of its own
+        v["label"].update(prefill="one position a forward")
+        for k in ("check", "paired", "state_sha256"):
+            v.pop(k, None)
+        v["schema_version"] = 1
+    rewrite(old, "session.json", as_recorded)
+    done = call("archive", old, os.path.join(tmp, "old-label-archive"))
+    expect(done.returncode == 0 and "one position a forward" in done.stdout, f"a session with the label of an older library: {done.stderr}")
+    tampered(lambda v, d: v["label"].update(prefill="whole layers"), "label", "a prefill the library never had")
 
     # A copy with other line ends gives the same hashes, whichever this host wrote.
     for ends in (b"\n", b"\r\n"):

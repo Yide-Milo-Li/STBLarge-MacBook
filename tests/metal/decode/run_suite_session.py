@@ -92,6 +92,8 @@ PROMPT = "Write a short story about a lighthouse keeper who finds a message in a
 LABEL = {"drafts": False, "prefill": "one position a forward", "cache": "empty at the start of every run"}
 PAIRED = {"drafts": "off and on", "prefill": "engine default", "cache": LABEL["cache"]}
 RUN_FIELDS = ("decode_tok_s", "prefill_tok_s", "prefill_tokens", "gen_tokens", "misses_per_token")
+# The library takes a prompt in blocks. The text above stands in the sessions recorded before it did.
+OLD_LABEL, LABEL = LABEL, {**LABEL, "prefill": "blocks of up to eight positions"}
 
 
 def sha256_lf(path):
@@ -983,7 +985,8 @@ def verify_session(directory):
     paired = is_paired(report)
     label = session_label(paired, report["tokens"], bool(report.get("specs")))
     settings = report["settings"]
-    if (report["label"] != label or
+    labels = [label] + ([{**label, "prefill": OLD_LABEL["prefill"]}] if label["prefill"] == LABEL["prefill"] else [])
+    if (report["label"] not in labels or
             settings.get("SUITE_NOSPEC") != (None if paired else "1") or
             settings.get("SUITE_REPLAY") or settings.get("SUITE_WARM") or (paired and "STBL_DSPARK" in settings)):
         raise Refused("the session label disagrees with the draft settings")
