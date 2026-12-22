@@ -7,7 +7,8 @@
                            [--allow-changes] [--compare-drafts] [--resume]
   run_suite_session.py check3 --out DIR --bench BENCH --model CKPT [--resume]
   run_suite_session.py parity DIR [--cuda CUDA_OUT]
-  run_suite_session.py check DIR [--require-valid-timing]
+  run_suite_session.py check DIR [--require-valid-timing] [--require-cuda]
+  run_suite_session.py check-phase5 SHORT FULL [--capacity-report FILE] [--require-valid-timing] [--require-cuda]
   run_suite_session.py archive DIR DEST
 
 `check1` runs stbl/run.py twice and scripts/compare.py over the two files, and writes
@@ -38,6 +39,9 @@ file is "pending", and so is every sample until this ran; `check` prints that.
 the runs, and the summary and the parity recomputed from the runs. `archive` copies what a
 report cites, including the suite's logs and top logits in version 3, to DEST and checks
 the copy. --require-valid-timing also rejects flagged or unverified measurements.
+--require-cuda requires matching inputs and outputs for every turn of every sample.
+`check-phase5` also checks that the paired short and full sessions describe the same
+build, checkpoint and host configuration, and agree on the overlapping samples.
 
 Before a run the script waits until no other benchmark or test of this repository runs, and it
 refuses to start on battery power or from a checkout with local changes, whose revision would
@@ -813,10 +817,10 @@ def show(report):
 def compare_ids(ours, theirs):
     """The first generated token that differs, by turn. Later turns are fed earlier output, so
     the comparison ends there."""
-    if ours["fed_ids"][0] != theirs["fed_ids"][0]:
-        return {"state": "inputs differ"}
     before = 0
     for turn, (x, y) in enumerate(zip(ours["gen_ids"], theirs["gen_ids"])):
+        if ours["fed_ids"][turn] != theirs["fed_ids"][turn]:
+            return {"state": "inputs differ", **({"turn": turn} if turn else {})}
         n = min(len(x), len(y))
         k = next((i for i in range(n) if x[i] != y[i]), None if len(x) == len(y) else n)
         if k is not None:
@@ -828,6 +832,15 @@ def compare_ids(ours, theirs):
     return {"state": "same", "tokens": before}
 
 
+def cuda_ids(path, name):
+    ids = load(path)
+    if (not isinstance(ids, dict) or ids.get("name", name) != name or
+            any(not isinstance(ids.get(key), list) or not ids[key] or not all(map(valid_ids, ids[key]))
+                for key in ("fed_ids", "gen_ids")) or len(ids["fed_ids"]) != len(ids["gen_ids"])):
+        raise Refused(f"{name}: invalid CUDA sample, turns or token IDs")
+    return ids
+
+
 def parity_of(directory, report):
     samples = {}
     for name in report["samples"]:
@@ -835,7 +848,8 @@ def parity_of(directory, report):
         if not os.path.isfile(theirs):
             samples[name] = {"state": "pending"}
             continue
-        samples[name] = {**compare_ids(load(os.path.join(directory, "run-1", name + ".ids.json")), load(theirs)), "cuda_ids_sha256": sha256_lf(theirs)}
+        ours = load(os.path.join(directory, "run-1", name + ".ids.json"))
+        samples[name] = {**compare_ids(ours, cuda_ids(theirs, name)), "cuda_ids_sha256": sha256_lf(theirs)}
     return {"schema": "stbl-suite-cuda-parity", "schema_version": 1, "tokens": report["tokens"], "samples": samples}
 
 
@@ -843,7 +857,8 @@ def show_parity(parity):
     for name, v in parity["samples"].items():
         detail = {"same": lambda: f"the same {v['tokens']} tokens",
                   "differs": lambda: f"first difference at token {v['token']} of turn {v['turn']} (ours {v['ours']}, CUDA {v['cuda']}), {v['same_before']} the same before it",
-                  "inputs differ": lambda: "the prompts are not the same token IDs", "pending": lambda: "pending (no CUDA run supplied)"}[v["state"]]()
+                  "inputs differ": lambda: f"the prompts are not the same token IDs at turn {v.get('turn', 0)}",
+                  "pending": lambda: "pending (no CUDA run supplied)"}[v["state"]]()
         print(f"CUDA parity {name}: {detail}")
 
 
@@ -851,11 +866,16 @@ def parity(a):
     directory = os.path.abspath(a.session)
     report = verify_session(directory)
     if a.cuda:
+        # Validate the whole incoming batch before replacing any archived sample.
+        sources = {name: Path(a.cuda, name + ".ids.json") for name in report["samples"]}
+        imports = {name: path for name, path in sources.items() if path.is_file()}
+        if not imports:
+            raise Refused("no matching CUDA samples in the supplied directory")
+        for name, path in imports.items():
+            cuda_ids(path, name)
         os.makedirs(os.path.join(directory, "cuda"), exist_ok=True)
-        for name in report["samples"]:
-            source = os.path.join(a.cuda, name + ".ids.json")
-            if os.path.isfile(source):
-                shutil.copyfile(source, os.path.join(directory, "cuda", name + ".ids.json"))
+        for path in imports.values():
+            shutil.copyfile(path, Path(directory, "cuda", path.name))
     result = parity_of(directory, report)
     write(os.path.join(directory, "cuda-parity.json"), result)
     show_parity(result)
@@ -959,6 +979,17 @@ def verify_check1(directory):
     if paired and ([r.get("drafts") for r in runs] != [False, True] or report.get("same_arrays") is not True or
                    set(runs[0].get("arrays", {})) != {"prompt_ids", "ids", "logits"} or runs[0]["arrays"] != runs[1].get("arrays")):
         raise Refused("check 1 does not show equal prompt IDs, generated IDs and full logits")
+    if paired:
+        # The large arrays stay on the measuring machine. A pair of identical
+        # but incomplete descriptors cannot establish parity in a portable archive.
+        arrays = runs[0]["arrays"]
+        for name, desc in arrays.items():
+            shape = desc["shape"]
+            if (not re.fullmatch("[0-9a-f]{64}", desc["sha256"]) or
+                    not re.fullmatch(r"[<>=]f[248]" if name == "logits" else r"[<>=][iu][248]", desc["dtype"]) or
+                    len(shape) != (2 if name == "logits" else 1) or any(type(n) is not int or n <= 0 for n in shape) or
+                    (name != "prompt_ids" and shape[0] != report["tokens"])):
+                raise Refused(f"check 1: invalid {name} array evidence")
     if report["same_tokens"] is not True or not report["compare"][-1].startswith(f"same {report['tokens']} tokens"):
         raise Refused("check 1 did not give the same tokens twice")
     if report["same_bytes"] != (runs[0]["npz_sha256"] == runs[1]["npz_sha256"]):
@@ -1027,8 +1058,8 @@ def verify_session(directory):
     return report
 
 
-def check(a):
-    directory = os.path.abspath(a.session)
+def check_directory(path, *, require_cuda=False, require_valid_timing=False):
+    directory = os.path.abspath(path)
     check1_report = verify_check1(directory)
     report = verify_session(directory)
     if check1_report and report["schema_version"] == 3:
@@ -1047,9 +1078,77 @@ def check(a):
     if os.path.isfile(parity_path) and load(parity_path) != json.loads(json.dumps(derived)):
         raise Refused("cuda-parity.json is not what the CUDA files give")
     show_parity(derived)
-    if getattr(a, "require_valid_timing", False) and report.get("timing_valid") is not True:
+    if require_cuda:
+        for name, sample in derived["samples"].items():
+            if sample["state"] != "same":
+                raise Refused(f"CUDA parity {name}: {sample['state']}")
+    if require_valid_timing and report.get("timing_valid") is not True:
         raise Refused("timing is invalid or unverified")
-    print(f"{a.session}: {len(report['runs'])} runs at {report['environment']['revision']}")
+    print(f"{path}: {len(report['runs'])} runs at {report['environment']['revision']}")
+    return check1_report, report
+
+
+def check(a):
+    check_directory(a.session, require_cuda=a.require_cuda, require_valid_timing=a.require_valid_timing)
+
+
+def check_phase5(a):
+    """Read the original sessions or their archived copies without opening the model."""
+    options = dict(require_cuda=a.require_cuda, require_valid_timing=a.require_valid_timing)
+    first, short = check_directory(a.short, **options)
+    if (not first or first["schema_version"] != 2 or first["tokens"] != 256 or first["prompt"] != PROMPT):
+        raise Refused("expected paired Check 1 on the official prompt at 256 tokens")
+    if short.get("check") != 2 or not is_paired(short):
+        raise Refused("expected paired Check 2 in the short directory")
+    _, full = check_directory(a.full, **options)
+    if full.get("check") != 3:
+        raise Refused("expected Check 3 in the full directory")
+
+    # Power, load and wall time vary between invocations. Compare the stable fields
+    # that the Mac reports without collecting a machine serial number.
+    for key in ("revision", "machine", "chip", "memory_bytes", "os", "kernel", "page_size", "python"):
+        value = first["environment"].get(key)
+        if not value or any(r["environment"].get(key) != value for r in (short, full)):
+            raise Refused(f"missing or mismatched host field: {key}")
+    for key in ("library_sha256", "model_metadata_sha256", "config_sha256", "suite_sha256", "settings_sha256"):
+        value = short[key]
+        reports = (full,) if key in ("suite_sha256", "settings_sha256") else (first, full)
+        if not re.fullmatch("[0-9a-f]{64}", value) or any(r.get(key) != value for r in reports):
+            raise Refused(f"missing or mismatched {key}")
+    for report in (short, full):
+        if report["settings"].get("STBL_BACKEND") != "metal":
+            raise Refused("expected the Metal backend for both speed checks")
+        if report["settings"].keys() - {"STBL_BACKEND", "STBL_BENCH", "STBL_OFFICIAL"}:
+            raise Refused("unexpected engine overrides in the speed checks")
+
+    # Both samples have one turn. Check 2 caps the same input at 512, while
+    # Check 3 can keep generating to 1024. EOS can stop either run early.
+    for name in SAMPLES:
+        if short["inputs_sha256"][name] != full["inputs_sha256"][name]:
+            raise Refused(f"{name}: the prepared inputs differ across Checks 2 and 3")
+        left, right = [load(path / "run-1" / (name + ".ids.json")) for path in (a.short, a.full)]
+        if (len(left["gen_ids"]) != 1 or left["fed_ids"] != right["fed_ids"] or
+                left["gen_ids"][0] != right["gen_ids"][0][:short["tokens"]]):
+            raise Refused(f"{name}: generated prefix or prompt differs across Checks 2 and 3")
+    if a.capacity_report:
+        from capacity_scan import verify_pair
+        scan = load(a.capacity_report)
+        # Phase 4.2 retained 5,120 slots on the 48 GiB M5 Pro. The probe
+        # covers the CLI's full context, even for a short benchmark session.
+        verify_pair(scan, 32768, 5120, growth)
+        if scan["physical_bytes"] != short["environment"]["memory_bytes"] or scan["prefetch_fill"]:
+            raise Refused("expected the same memory size and default prefetch setting for the capacity scan")
+        hashes = ("library_sha256", "config_sha256")
+        if not any(key in scan for key in hashes):
+            print("Capacity: 32K at 5120 slots passed separately. Legacy scan has no library or config hashes.")
+        elif any(scan.get(key) != short[key] for key in hashes):
+            raise Refused("the capacity scan used another library or model config")
+        else:
+            print("Capacity: 32K at 5120 slots passed with matching library and config hashes.")
+    print("Paired Checks 1-3 agree on the build, checkpoint, host configuration and shared samples.")
+    for report in (short, full):
+        print(f"Check {report['check']}: {report['summary']['verified_drafts']} verified drafts, "
+              f"timing {'valid' if report['timing_valid'] else 'flagged'}")
 
 
 def archive(a):
@@ -1067,8 +1166,7 @@ def archive(a):
     for name in kept:
         os.makedirs(os.path.dirname(os.path.join(dest, name)), exist_ok=True)
         shutil.copyfile(os.path.join(source, name), os.path.join(dest, name))
-    a.session = a.dest
-    check(a)
+    check_directory(dest)
     print(f"archived {len(kept)} files")
 
 
@@ -1110,13 +1208,20 @@ def main():
     q.add_argument("--cuda")
     c = sub.add_parser("check")
     c.add_argument("session")
-    c.add_argument("--require-valid-timing", action="store_true", help="also fail on flagged or unverified timing")
+    phase5 = sub.add_parser("check-phase5", help="cross-check the paired archives of checks 1, 2 and 3")
+    phase5.add_argument("short", type=Path)
+    phase5.add_argument("full", type=Path)
+    phase5.add_argument("--capacity-report", type=Path, help="also verify the M5 Pro 32K scan at 5120 slots")
+    for s in (c, phase5):
+        s.add_argument("--require-valid-timing", action="store_true", help="also fail on flagged or unverified timing")
+        s.add_argument("--require-cuda", action="store_true", help="require equal CUDA tokens on every sample")
     v = sub.add_parser("archive")
     v.add_argument("session")
     v.add_argument("dest")
     a = p.parse_args()
     try:
-        {"run": run, "check3": run, "check1": check1, "parity": parity, "check": check, "archive": archive}[a.action](a)
+        {"run": run, "check3": run, "check1": check1, "parity": parity, "check": check,
+         "check-phase5": check_phase5, "archive": archive}[a.action](a)
     except (Refused, KeyError, IndexError, AttributeError, TypeError, ValueError, OverflowError, OSError, zipfile.BadZipFile) as e:
         print(f"run_suite_session {a.action}: {e}", file=sys.stderr)
         return 1

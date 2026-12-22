@@ -35,6 +35,31 @@ The runner samples macOS VM counters and swap usage before launch, every five se
 
 Plain `check` verifies the recorded files, order, counts, rates, summaries, flags and Markdown. It can succeed with flagged timings. Use `--require-valid-timing` to reject flagged sessions and older reports without this evidence. Use `archive DIR DEST` to copy and verify the successful runs and reports. Check 1 arrays, failed attempts and lock files stay local. Inspect logs for machine-specific paths before sharing.
 
+## Verify a pair of archives on Windows or Linux
+
+Run these commands on the measuring Mac to make two portable copies. Use fresh destinations. Copy both directories and the [capacity report](phase5-capacity.md) as binary files. For a Git archive, keep both directories under `docs/metal/phase5-suite-m5pro/` so a Windows checkout preserves the bytes of the logs and token files.
+
+```sh
+python3 -B "$runner" archive "$SHORT" "$OUT/short"
+python3 -B "$runner" archive "$FULL" "$OUT/full"
+```
+
+From the receiving checkout, with the three files or directories under `results`, run the following in PowerShell. The verifier reads the stored results without opening a model or loading Metal.
+
+```powershell
+python -B tests/metal/decode/run_suite_session.py check-phase5 results/short results/full --require-valid-timing --capacity-report results/capacity.json
+```
+
+`check-phase5` expects the paired 256-token Check 1, eight Check 2 runs and 26 Check 3 runs. It checks the revision, library and checkpoint metadata across the three checks and compares the suite and settings hashes across the speed checks. Matching hardware, OS and Python fields establish the same recorded configuration. They cannot identify a particular physical machine. The two shared samples must use identical inputs and generate the same first 512 tokens, or the same shorter answer through EOS. A run with zero verified drafts provides no evidence of a successful draft verification.
+
+Omit `--capacity-report` to check the suite alone. Omit `--require-valid-timing` to investigate correctness when timing is flagged. The latter keeps the timing warnings visible. The [Phase 4 archive](phase4-suite.md) used drafts off throughout and remains readable with `check`.
+
+### Compare a CUDA run
+
+Collect CUDA outputs separately for the short and full lengths. Import each into the corresponding archive with `parity DIR --cuda CUDA_OUT`. An import validates the incoming samples before copying them and keeps previously imported samples that are absent from the new directory. Use fresh archives when changing CUDA builds. The comparison stops at the first differing input or generated token, including on later turns. It compares token IDs only.
+
+Missing CUDA results stay pending. Add `--require-cuda` to `check DIR` or `check-phase5 SHORT FULL` to require a match for every sample. The default lets the Metal checks proceed while a CUDA capture is unavailable.
+
 ## Resume an interruption
 
 Repeat the same `run` or `check3` command with `--resume`. A writer lock protects the output directory. The engine compiles its kernels from the checkout at every start, so the runner checks the tracked files before and after each sample and runs a sample again if they changed. The runner checkpoints before launch and after validation, checks the completed runs again, moves the interrupted attempt's files into a `failed-*` directory and starts that sample in a fresh process. A failure during summary collection needs no new decodes.

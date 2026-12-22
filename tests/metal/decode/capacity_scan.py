@@ -80,6 +80,42 @@ def check_result(row, data):
             bool(data["draft_rounds"]) == mtp and bool(data["verified_proposals"]) == mtp)
 
 
+def verify_pair(report, context, capacity, growth):
+    """Recheck one full-context pair offline, using the samples retained by the supervisor."""
+    if (report["schema_version"] != 1 or report["mode"] != "metal_abi" or report["platform"] != "darwin" or
+            not re.fullmatch("[0-9a-f]{64}", report["ids_sha256"]) or type(report["prefetch_fill"]) is not bool):
+        raise ValueError("expected a recorded macOS ABI capacity scan")
+    rows = [r for r in report["runs"] if r["context"] == context and r["capacity"] == capacity]
+    if len(rows) != 2 or rows[0]["mtp"] is not False or rows[1]["mtp"] is not True:
+        raise ValueError(f"expected one MTP off/on pair at context {context}, capacity {capacity}")
+    for row in rows:
+        mode = "mtp_on" if row["mtp"] else "mtp_off"
+        if (row["status"] != "fit" or row["fits"] is not True or row["positions"] != context or row["exit"] != 0):
+            raise ValueError(f"{mode}: no full-context fit ({row['status']})")
+        cache = budget(report["model"], row["mtp"], report["prefetch_fill"])
+        if (row["cache"] != cache or not cache["minimum_slots"] <= capacity <= cache["total_slots"] or
+                row["estimated_bytes"]["subtotal"] >= report["physical_bytes"]):
+            raise ValueError(f"{mode}: invalid slot or memory budget")
+        data = row["measured"]
+        if data["backend"] != "metal" or not check_result(row, data):
+            raise ValueError(f"{mode}: invalid Metal measurements")
+        vm = row["vm"]
+        start, warm, end = vm["start"], vm["warm"], vm["end"]
+        if (not warm or vm.get("alarm") or vm["samples"] < 2 + int(report["warm_seconds"] > 0) or
+                not 0 <= report["warm_seconds"] <= row["seconds"] <= report["max_seconds"] or
+                (not report["warm_seconds"] and warm != start) or
+                alarm(None, start, None) or alarm(start, warm, None) or alarm(warm, end, warm) or
+                vm["peak_pressure_level"] != 1 or vm["peak_swap_used_mb"] != start["swap_used_mb"] or
+                vm["growth_whole_run"] != growth(start, end) or vm["growth_after_warm"] != growth(warm, end)):
+            raise ValueError(f"{mode}: invalid memory evidence")
+        largest = max(r["capacity"] for r in report["runs"] if r["context"] == context and
+                      r["mtp"] == row["mtp"] and r["status"] == "fit")
+        if report["largest_fit"][str(context)][mode] != largest:
+            raise ValueError(f"{mode}: inconsistent largest_fit")
+    if rows[0]["measured"]["continuation_sha256"] != rows[1]["measured"]["continuation_sha256"]:
+        raise ValueError("the capacity probes disagree on the continuation")
+
+
 def run_probe(args, report, row, sample, growth):
     case = {key: row[key] for key in ("context", "positions", "capacity", "mtp")}
     case.update(supervisor=os.getpid(), total_slots=row["cache"]["total_slots"], prefetch_fill=args.prefetch_fill,
@@ -199,6 +235,10 @@ def scan(args, sample, output, growth):
                   platform=sys.platform, ids_sha256=hashlib.sha256(source).hexdigest(),
                   prefetch_fill=args.prefetch_fill, warm_seconds=args.warm_seconds, max_seconds=args.max_seconds,
                   most_slots=args.most_slots, runs=runs, largest_fit={})
+    if not args.plan_only:
+        with args.lib.open("rb") as library:
+            report["library_sha256"] = hashlib.file_digest(library, "sha256").hexdigest()
+        report["config_sha256"] = hashlib.sha256((Path(args.ckpt) / "config.json").read_bytes()).hexdigest()
     args.json.touch(exist_ok=False)
     save(args.json, report)
     stop = None

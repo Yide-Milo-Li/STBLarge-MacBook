@@ -36,6 +36,20 @@ One pool holds both groups. Full residency needs `num_experts * (num_hidden_laye
 * A `fit` requires the Metal backend, the full context, a full cache, valid execution evidence and a clean memory interval. The parent samples before launch, about once a second and after exit. It stops on elevated pressure, swap-in, swap-out, rising swap use or compression after warm-up. The default `--warm-seconds 0` includes model open. A positive value allows initial compression only. Missing or reset counters, an incomplete warm-up, timeout, worker error or mismatched continuation also stop the sweep. Later runnable cases become `aborted`. If the worker fails by itself, the status names its error even when the sample after its exit shows pressure.
 * `largest_fit` gives the largest passing tested capacity per context and mode. Plans, short probes, simulated runs, skipped cases, pressure before a launch and inconclusive runs have `fits: null`. `above_store` avoids the ABI's silent clamp. `above_limit` respects the requested ceiling. `below_minimum` records a failed capacity without launching it. Exit status 1 means a failure or no eligible case. Status 2 indicates an input or setup error. A plan or short probe can exit successfully without establishing a fit.
 
+## Verify the M5 Pro scan offline
+
+For the paired suite, use its installed library and default prefetch setting. Give the scan a fresh output file and leave `--tokens` unset.
+
+```sh
+python3 -B tests/metal/decode/run_decode_capacity.py \
+  --lib stbl/libstbl-metal.dylib --ckpt "$CKPT" --ids "$IDS" \
+  --contexts 32768 --capacities 5120 --warm-seconds 60 --max-seconds 5400 --json "$OUT/capacity.json"
+```
+
+The [paired archive check](phase5-suite.md#verify-a-pair-of-archives-on-windows-or-linux) accepts this report with `--capacity-report`. It rechecks both full-context fits, slot budgets, ready counts, draft activity, continuation hashes and the stored memory samples and peaks. The report retains the start, warm and end samples, so the offline check cannot replay every observation the supervisor made.
+
+New scans record the library and model config hashes at launch. The verifier compares them with the suite and rejects a mismatch or a missing member of the pair. Older scans with neither hash are identified separately. They can show a fit on that machine but cannot tie it to the suite build.
+
 ## Host coverage
 
 `make -C stbl/metal/engine test-capacity-script` runs the legacy tests and the paired scan tests with Python stand-ins. WSL also exercised the ABI with the simulated Metal dispatcher and a four-layer synthetic checkpoint. With prefetch enabled, 16 positions gave matching continuation hashes at 72 and 128 slots in both modes and at 160 slots with MTP. The last run counted 32 MTP misses at open and zero afterward. The scan labels these runs `simulated`. The memory samples in that integration check were mocked. These checks establish no Mac capacity or throughput result.

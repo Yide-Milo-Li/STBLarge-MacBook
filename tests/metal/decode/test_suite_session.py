@@ -337,11 +337,18 @@ def main():
     # The comparison of two runs' tokens over several turns.
     ours = {"fed_ids": [[1, 2], [9]], "gen_ids": [[5, 6, 7], [8, 9, 10, 11]]}
     same = suite_session.compare_ids(ours, json.loads(json.dumps(ours)))
-    later = suite_session.compare_ids(ours, {"fed_ids": [[1, 2], [0]], "gen_ids": [[5, 6, 7], [8, 9, 0, 11]]})
+    later = suite_session.compare_ids(ours, {"fed_ids": ours["fed_ids"], "gen_ids": [[5, 6, 7], [8, 9, 0, 11]]})
     fewer = suite_session.compare_ids(ours, {"fed_ids": [[1, 2]], "gen_ids": [[5, 6, 7]]})
     expect(same == {"state": "same", "tokens": 7}, f"two turns, the same: {same}")
     expect(later == {"state": "differs", "turn": 1, "token": 2, "same_before": 5, "ours": 10, "cuda": 0}, f"a difference in the second turn: {later}")
     expect(fewer["state"] == "differs" and fewer["turn"] == 1 and fewer["same_before"] == 3, f"a run of fewer turns: {fewer}")
+    # The second tool result can differ even if the model gives the same answer.
+    other_feed = [[1, 2], [0]]
+    changed = suite_session.compare_ids(ours, {**ours, "fed_ids": other_feed})
+    expect(changed == {"state": "inputs differ", "turn": 1}, f"changed second prompt: {changed}")
+    earlier = suite_session.compare_ids(ours, {"fed_ids": other_feed, "gen_ids": [[5, 0, 7], [8]]})
+    expect(earlier["state"] == "differs" and earlier["turn"] == 0 and earlier["token"] == 1,
+           "a later prompt cannot hide the first generated difference")
 
     # CUDA parity: pending, the same, a first difference, other prompts.
     cuda = os.path.join(tmp, "cuda-out")
@@ -351,16 +358,26 @@ def main():
     expect(done.returncode == 0 and "CUDA parity alpha: pending" in done.stdout and "CUDA parity beta: pending" in done.stdout, "parity without a CUDA run")
     done = call("parity", good, "--cuda", cuda)
     result = json.load(open(os.path.join(good, "cuda-parity.json")))
+    refused(call("check", good, "--require-cuda"), "beta: pending", "a partial CUDA archive")
+    # Reject malformed input before replacing an already verified CUDA result.
+    for wrong in ({"fed_ids": []}, {"gen_ids": [[100.0]]}, {"name": "beta"}, {"gen_ids": [[True]]}):
+        rewrite(cuda, "alpha.ids.json", lambda x: x.update(wrong))
+        refused(call("parity", good, "--cuda", cuda), "invalid CUDA", "bad CUDA IDs")
+        shutil.copyfile(os.path.join(good, "run-1", "alpha.ids.json"), os.path.join(cuda, "alpha.ids.json"))
     expect(done.returncode == 0 and result["samples"]["alpha"]["state"] == "same" and result["samples"]["alpha"]["tokens"] == 8 and
            result["samples"]["beta"] == {"state": "pending"} and "alpha: the same 8 tokens" in done.stdout, f"parity with one CUDA file: {result}")
     done = call("check", good)
     expect(done.returncode == 0 and "CUDA parity alpha: the same 8 tokens" in done.stdout and "CUDA parity beta: pending" in done.stdout,
            f"a session with a parity file checks: {done.stderr}")
+    shutil.copyfile(os.path.join(good, "run-1", "beta.ids.json"), os.path.join(cuda, "beta.ids.json"))
+    expect(call("parity", good, "--cuda", cuda).returncode == 0 and call("check", good, "--require-cuda").returncode == 0,
+           "two matching CUDA samples satisfy a strict comparison")
     rewrite(cuda, "alpha.ids.json", lambda x: x["gen_ids"][0].__setitem__(5, 7))
     with open(os.path.join(cuda, "beta.ids.json"), "w") as f:
         json.dump({"fed_ids": [[1, 2, 4]], "gen_ids": [[100]]}, f)
     done = call("parity", good, "--cuda", cuda)
     result = json.load(open(os.path.join(good, "cuda-parity.json")))["samples"]
+    refused(call("check", good, "--require-cuda"), "alpha: differs", "different CUDA output")
     expect({k: result["alpha"][k] for k in ("state", "turn", "token", "same_before", "ours", "cuda")} ==
            {"state": "differs", "turn": 0, "token": 5, "same_before": 5, "ours": 105, "cuda": 7} and result["beta"]["state"] == "inputs differ" and
            "first difference at token 5 of turn 0 (ours 105, CUDA 7)" in done.stdout, f"parity with a difference: {result}")

@@ -1,5 +1,6 @@
 """Exercise the ABI probe, planner and macOS memory guard with no weights or device."""
 import contextlib
+from copy import deepcopy
 import ctypes as ct
 import io
 import json
@@ -124,6 +125,32 @@ class ScanTests(unittest.TestCase):
             self.assertTrue(all(r["status"] == status and r["fits"] is None for r in report["runs"]))
             self.assertFalse(report["largest_fit"])
         self.assertFalse(report["runs"][0]["vm"]["growth_whole_run"]["swapouts"])
+
+    def test_offline_pair(self):
+        code, _, report = self.invoke("--contexts", "32768", "--capacities", "5120")
+        self.assertEqual(code, 0)
+        report["platform"] = "darwin"  # the fake worker above supplies macOS counters
+        self.assertRegex(report["library_sha256"], r"^[0-9a-f]{64}$")
+        self.assertRegex(report["config_sha256"], r"^[0-9a-f]{64}$")
+        scan.verify_pair(report, 32768, 5120, runner.growth)
+        # A fit label alone must never turn a partial, simulated or noisy probe
+        # into evidence. Mutate the saved JSON after the supervisor has exited.
+        for change, reason in (
+            (lambda r: r["runs"].pop(), "off/on pair"),
+            (lambda r: r["runs"][1].update(positions=16), "full-context"),
+            (lambda r: r["runs"][1]["measured"].update(backend="simulated"), "Metal measurements"),
+            (lambda r: r["runs"][0]["measured"].update(ready_main=5119), "Metal measurements"),
+            (lambda r: r["runs"][1]["measured"].update(verified_proposals=0), "Metal measurements"),
+            (lambda r: r["runs"][1]["vm"].update(peak_pressure_level=2), "memory evidence"),
+            (lambda r: r["runs"][0]["vm"]["end"].update(swapins=99), "memory evidence"),
+            (lambda r: r["runs"][0]["vm"].update(warm=None), "memory evidence"),
+            (lambda r: r["runs"][1]["measured"].update(continuation_sha256="1" * 64), "continuation"),
+            (lambda r: r["largest_fit"]["32768"].update(mtp_on=6144), "largest_fit"),
+        ):
+            changed = deepcopy(report)
+            change(changed)
+            with self.assertRaisesRegex(ValueError, reason):
+                scan.verify_pair(changed, 32768, 5120, runner.growth)
 
     def test_simulated_backend_is_not_a_fit(self):
         code, calls, report = self.invoke("--capacities", "144", backend="simulated")

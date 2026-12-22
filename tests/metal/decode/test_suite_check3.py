@@ -112,6 +112,55 @@ def invoker(env):
     return invoke
 
 
+def check_phase5(invoke, short, full):
+    """Use the actual paired suite outputs, with a synthetic Mac host and archived Check 1."""
+    reports = []
+    for path in (short, full):
+        report = session.load(path / "session.json")
+        report["environment"].update(chip="Test chip", os="test", machine="Test Mac", memory_bytes=48 << 30)
+        report["settings"] = {"STBL_BACKEND": "metal"}
+        report["settings_sha256"] = session.digest(report["settings"])
+        session.save(path, report)
+        reports.append(report)
+    second, third = reports
+    invoke("check-phase5", short, full, error="expected paired Check 1")
+    arrays = {name: {"dtype": dtype, "shape": shape, "sha256": "1" * 64}
+              for name, dtype, shape in (("prompt_ids", "<i8", [2]), ("ids", "<i8", [256]), ("logits", "<f4", [256, 8]))}
+    first = {k: second[k] for k in ("environment", "library", "library_sha256", "config_sha256", "model_metadata_sha256")}
+    first.update(schema="stbl-check1", schema_version=2, tokens=256, prompt=session.PROMPT, same_arrays=True, same_tokens=True,
+                 same_bytes=False, compare=["same 256 tokens"],
+                 runs=[dict(exit=0, drafts=draft, arrays=arrays, npz_sha256=str(int(draft)) * 64) for draft in (False, True)])
+    session.write(short / "check1.json", first)
+    assert "Paired Checks 1" in invoke("check-phase5", short, full)
+    invoke("check-phase5", short, full, "--require-cuda", error="pending")
+    invoke("check-phase5", short, full, "--require-valid-timing", error="timing is invalid")
+    arrays["logits"]["shape"][0] = 255
+    session.write(short / "check1.json", first)
+    invoke("check-phase5", short, full, error="invalid logits array")
+    arrays["logits"]["shape"][0] = 256
+    session.write(short / "check1.json", first)
+    for key in ("model_metadata_sha256", "config_sha256", "library_sha256", "settings_sha256", "suite_sha256"):
+        session.save(full, {**third, key: "0" * 64})
+        invoke("check-phase5", short, full, error=key)
+    for field in ("chip", "revision"):
+        session.save(full, {**third, "environment": {**third["environment"], field: "other"}})
+        invoke("check-phase5", short, full, error=field)
+    session.save(full, {**third, "inputs_sha256": {**third["inputs_sha256"], "en-story": "0" * 64}})
+    invoke("check-phase5", short, full, error="prepared inputs differ")
+    session.save(full, third)
+    # Both modes agree inside Check 3, but one token differs from Check 2.
+    for run in third["runs"]:
+        if run["sample"] == "en-story":
+            directory = full / session.run_dir(1, run["drafts"])
+            path = directory / "en-story.ids.json"
+            ids = session.load(path)
+            ids["gen_ids"][0][0] += 1
+            session.write(path, ids)
+            run.update(session.raw_run(directory, third, "en-story"))
+    session.save(full, third)
+    invoke("check-phase5", short, full, error="generated prefix or prompt differs")
+
+
 def run(tmp):
     root, bench, model, lib, calls, env, options = fixture(tmp)
     invoke, out = invoker(env), tmp / "full"
@@ -271,6 +320,7 @@ def run(tmp):
             contextlib.redirect_stdout(io.StringIO()):
         assert session.main() == 0
     assert invoke("check", clean, "--require-valid-timing").count("Combined mean (13/13") == 2
+    check_phase5(invoke, short, clean)
     print("PASS test_suite_check3: upstream run and summary, two full sessions, paired short check, recovery and mutations")
 
 

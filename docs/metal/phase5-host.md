@@ -1,6 +1,6 @@
 # Phase 5 host checks
 
-The Qwen4 Metal decoder and CPU reference can draft seven tokens, verify up to eight positions per forward and drop a suffix of the last forward. The Metal C API ran under WSL with a CPU dispatcher and a converted synthetic checkpoint. The [retired two-position verifier](speculative.md) measured a different drafter and cache layout. All Phase 5 results on this page concern host execution.
+The Qwen4 Metal decoder and CPU reference can draft seven tokens, verify up to eight positions per forward and drop a suffix of the last forward. The Metal C API ran under WSL with a CPU dispatcher and a converted synthetic checkpoint. The [retired two-position verifier](speculative.md) measured a different drafter and cache layout. The [Phase 5 handoff](phase5-handoff.md) separates these host tests from the M5 Pro measurements and lists the remaining checks.
 
 ## What the drivers need
 
@@ -78,7 +78,7 @@ On Apple Silicon, `make -C stbl/metal/engine check3 CKPT="$CKPT" BENCH="$BENCH" 
 
 ### Individual checks
 
-Run from the repository root with C++17, Python and the project's Python runtime dependencies. These ran on Linux under WSL with g++ 13. The cache Makefile builds with `clang++` unless `CXX` is given. The [post-merge comparison](m5pro-integration.md) covers Mac builds up to `fcfeb78`, and no committed report covers a Mac build of the device forwards and drafts that came after it.
+Run from the repository root with C++17, Python and the project's Python runtime dependencies. These ran on Linux under WSL with g++ 13. The cache Makefile builds with `clang++` unless `CXX` is given. The [post-merge comparison](m5pro-integration.md) ends at `fcfeb78`. Later M5 Pro runs measured [grouped forwards](forward-f11-columns.md) and [MTP drafts](phase5-draft-width.md).
 
 ```sh
 make -C stbl/metal/cache CXX=g++ test-host test-sanitize
@@ -101,7 +101,7 @@ python3 tests/metal/decode/test_draft_reference.py stbl/build/metal/decode/host_
 - [The cache test](../../tests/metal/cache/test_cache.cpp) holds two disjoint sets of 64 experts and eight additional pins. It checks quarantine and tests manifest order, duplicates, invalid keys, cold insertion, CRC failure and a full cache. The default stream still budgets one position per route.
 - [The server test](../../tests/metal/decode/test_server_entry.py) runs `serve.Engine` over a stand-in whose available symbols come from the Metal source. It exercises streamed tokens, a session switch, seeded sampling and a manifest round trip. Removing each new binding in turn fails construction before open.
 - [The C API test](../../tests/metal/decode/test_api.cpp) ran with a CPU stand-in for Metal and a four-layer converted fixture. Snapshots at positions 3 and 13 straddle its indexer budget of 8. The test compares continued tokens, full logits and serialized state, including reload into a different fitting context. A second model that never ran the sequence loads the session, takes one step and saves the same bytes as the first, which covers the blocks one step's logits do not read. Before the reload the first model feeds another token at position 0, so every saved row is overwritten, and a rollback is refused after the reset and after the load. The test checks that a malformed file leaves the current sequence intact. The Metal format uses a layout checksum, catalog identity and CRC32C. It rejects CUDA sessions and omits future rows. The reference uses a separate layout.
-- All 15 [no-GPU commands](../../CONTRIBUTING.md#tests) passed in WSL. Passing an ignored SIGINT into the old test children reproduced the seven interrupt failures, including the download stub falling through to `KeyError: 'sleep'`. Both CLI suites passed with that same inherited disposition after restoring the handler in the children. The launch conditions of the earlier Mac run remain unconfirmed.
+- All 21 [no-GPU commands](../../CONTRIBUTING.md#tests) at `8e9dbb4` passed in WSL. The Qwen and Mistral registry tests need `HF_HUB_OFFLINE` unset to exercise their download stubs. The optional checks for real tokenizers and Mistral image pixels skipped because the files or OpenCV were unavailable. In an earlier run, passing an ignored SIGINT into the old test children reproduced the seven interrupt failures, including the download stub falling through to `KeyError: 'sleep'`. Both CLI suites passed with that same inherited disposition after restoring the handler in the children.
 
 To reproduce the synthetic route check, run the following with seeds 1, 2 and 3. The prompt warms the cache separately. The output counts the union of experts per layer in first-use order and all pairs in the non-overlapping decode windows, including the short tail.
 
@@ -202,11 +202,11 @@ With `--all-keeps` the same test saved the sequence after 13 inputs, then compar
 
 The [suite runner](../../tests/metal/decode/run_suite_session.py) runs without drafts by default. `ARGS=--compare-drafts` selects the paired mode for `check1` and `check2`. Check 1 compares prompt IDs, generated IDs and every logit bit, excluding draft metadata. Check 2 reverses the order of the sample and mode pairs in the second round, keeps each mode's files separately and requires equal `ids.json` contents across both modes and rounds. It reports the spread for each mode, the rate difference and the number of drafts verified. A zero count means the rule never verified a proposal. The host tests exercise the schedule and archive checks with stand-ins, including a signed-zero logit change that leaves the tokens alone.
 
-## Mac checks still open
+## Repeat on a candidate Mac build
 
 Verify the real MTP inventory with `make -C stbl/metal/engine test-mtp-headers CKPT="$CKPT"`. Match all three original trace files to the SHA-256 values in the [decode archive](phase4-m5pro-decode.json) before running the same simulator command on each. Run `make -C stbl/metal/engine test-draft-reference` where torch and the tool share a machine. Measure the column kernels, the restricted head and the full forward before choosing the order of draft and prefill work.
 
-Run `make -C stbl/metal/engine test-state CKPT="$CKPT" IDS="$IDS"` with at least 16 token IDs and repeat the CLI tests on macOS. The [post-merge comparison](m5pro-integration.md#verification-and-limits) covers both at `fcfeb78`, with continuations of prompts of 2,053 and 22,900 tokens, CLI runs without drafts and sessions through `serve.Engine` without its HTTP transport. That build fed prompts one position at a time, so the decoder that came after it needs the same checks. Device rollback, fault injection with eight columns and bit equality against single-position Metal kernels remain open.
+Run `make -C stbl/metal/engine test-state CKPT="$CKPT" IDS="$IDS"` with at least 16 token IDs and repeat the CLI tests on macOS. Both passed in the [Phase 4 suite session](phase4-suite.md#host-tests-on-the-mac) at `84d7c7b`. The [F11 comparison](forward-f11-columns.md#results-on-the-m5-pro) covered random rollback at width eight. Run all eight widths, fault recovery and the [HTTP test](phase5-server-http.md) against the library used for the paired suite.
 
 Run `make -C stbl/metal/engine test-mtp-store CKPT="$CKPT"` on the Mac with both converted stores. Compare acceptance at each depth on check 1 and the three trace prompts, in both norm layouts. Measure it on a prompt past 2,051 tokens as well before deciding whether draft rows should sit at Transformers' positions.
 
