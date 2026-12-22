@@ -17,15 +17,14 @@ namespace stblvt {
 constexpr int kWidths = 8;    // a verify forward's positions, 1 .. kMaxPos (core/engine_types.h)
 constexpr int kReps = 5;      // counted passes over the widths, after one that is not counted (the first reads cold)
 constexpr int kPrompt = 512;  // tokens prefilled before the passes (fewer when the context is short)
-constexpr int kVersion = 2;   // the measuring method's version: an entry of another one is measured again (2: shape's fit)
+constexpr int kVersion = 1;   // the measuring method's version: an entry of another one is measured again
 
 // Tokens the passes take after the prompt: every forward feeds new text.
 constexpr int pass_tokens() { return (kReps + 1) * kWidths * (kWidths + 1) / 2; }
 
 // The table (ms[w - 1]: w positions) from the counted forwards (sec[w - 1]: their seconds at w positions): per width the
-// median, the mean of the middle two of an even count, then the closest non-decreasing sequence to those medians in least
-// squares (pool adjacent violators: a width measured below a narrower one is averaged with it, each width weighing the same), so
-// that verifying more positions never costs less and a width measured low does not lift the wider ones to the narrower one's.
+// median, the mean of the middle two of an even count, then from the narrowest up the running maximum, so that verifying more
+// positions never costs less.
 inline std::vector<double> shape(const std::vector<std::vector<double>> &sec) {
     std::vector<double> ms;
     for (std::vector<double> v : sec) {
@@ -33,19 +32,7 @@ inline std::vector<double> shape(const std::vector<std::vector<double>> &sec) {
         const size_t h = v.size() / 2;
         ms.push_back(v.empty() ? 0.0 : (v.size() % 2 ? v[h] : (v[h - 1] + v[h]) / 2) * 1e3);
     }
-    std::vector<std::pair<double, int>> pool;  // (mean, widths) of the blocks so far
-    for (double x : ms) {
-        pool.push_back({x, 1});
-        while (pool.size() > 1 && pool[pool.size() - 2].first > pool.back().first) {
-            const auto b = pool.back();
-            pool.pop_back();
-            auto &a = pool.back();
-            a.first = (a.first * a.second + b.first * b.second) / (a.second + b.second), a.second += b.second;
-        }
-    }
-    size_t i = 0;
-    for (const auto &[mean, n] : pool)
-        for (int j = 0; j < n; j++) ms[i++] = mean;
+    for (size_t i = 1; i < ms.size(); i++) ms[i] = std::max(ms[i], ms[i - 1]);
     return ms;
 }
 

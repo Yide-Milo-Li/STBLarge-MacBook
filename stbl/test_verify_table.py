@@ -1,8 +1,8 @@
 """The verify table's host side on the CPU: no GPU, no engine library, no model.
-  - core/verify_table.h (a C++ driver built against it): the table from the measured forwards (per width the median, then the
-    least-squares non-decreasing fit to the medians), its verify.json entry written and read back, the entries of other keys
-    kept, entries refused when they are of another version, short, or not non-decreasing; the key changes with the machine, the
-    checkpoint directory and the library, and holds no quote, backslash or line end.
+  - core/verify_table.h (a C++ driver built against it): the table from the measured forwards (per width the median, then never
+    below a narrower width's), its verify.json entry written and read back, the entries of other keys kept, entries refused when
+    they are of another version, short, or not non-decreasing; the key changes with the machine, the checkpoint directory and the
+    library, and holds no quote, backslash or line end.
   - stbl/run.py: drafts_to_verify picks the draft count with the least expected seconds per token under the table (against every
     count tried); a table with steeper steps verifies no more drafts; batch_share is the table for one request, and a batched round's
     members' seconds for the columns they take add up to the table's seconds of all the columns.
@@ -37,7 +37,7 @@ static std::string esc(const std::string &s) {
 }
 
 int main() {
-    // shape: widths 1 .. 8, five samples each (seconds), width 5 below widths 3 and 4 (pooled with them), width 2 an even count
+    // shape: widths 1 .. 8, five samples each (seconds), width 5 below width 4 (raised to it), width 2 an even count
     std::vector<std::vector<double>> sec(kWidths);
     for (int w = 1; w <= kWidths; w++)
         for (int r = 0; r < 5; r++) sec[w - 1].push_back((60 + 20 * w + (r == 2 ? 0 : (r < 2 ? -5 : 7))) / 1e3);
@@ -61,7 +61,7 @@ int main() {
         return !parse(ln, kk, v);
     };
     std::string other_version = line0;
-    other_version.replace(other_version.find("\"verify_version\": 2"), 19, "\"verify_version\": 1");  // an entry of the method before
+    other_version.replace(other_version.find("\"verify_version\": 1"), 19, "\"verify_version\": 2");
     std::vector<double> seven(ms.begin() + 1, ms.end()), falling(ms), zero(ms);
     falling[0] = 999, zero[0] = 0;
     printf("], \"refuse_version\": %d, \"refuse_seven\": %d, \"refuse_falling\": %d, \"refuse_zero\": %d, \"refuse_plain\": %d", refused(other_version),
@@ -102,9 +102,8 @@ def header():
     if r.returncode:
         sys.exit(f"the driver failed (exit {r.returncode}): {r.stderr[-800:]}")
     d = json.loads(r.stdout)
-    # by hand: medians 80 105 120 140 70 180 200 220 (width 2 of four: 105); 140 and 70 pool to 105, below 120: 120 140 70 pool to 110
-    med = [80.0, 105.0, 110.0, 110.0, 110.0, 180.0, 200.0, 220.0]
-    check("shape.median_then_monotone_fit", all(abs(x - y) < 1e-9 for x, y in zip(d["shape"], med)), f"{d['shape']} (expected {med})")
+    med = [80.0, 105.0, 120.0, 140.0, 140.0, 180.0, 200.0, 220.0]  # by hand: medians (width 2 of four: 105), width 5 (70) raised to 140
+    check("shape.median_then_running_max", all(abs(x - y) < 1e-9 for x, y in zip(d["shape"], med)), f"{d['shape']} (expected {med})")
     check("entry.round_trip", d["parsed"] == 1 and d["parsed_key_same"] == 1 and all(abs(x - y) < 1e-3 for x, y in zip(d["back"], med)),
           d["line"])
     check("entry.is_json", isinstance(json.loads("{" + d["line"] + "}")[d["key"]]["verify_ms"], list), "one line of verify.json")
