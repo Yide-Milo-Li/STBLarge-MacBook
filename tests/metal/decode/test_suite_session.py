@@ -40,6 +40,9 @@ if step.get("exit"):
 gen = step.get("gen", list(range(100, 100 + int(value("--tokens")))))
 json.dump({"name": name, "fed_ids": [[1, 2, 3]], "gen_ids": [gen], "top": "top2", "text": ["文本"]},
           open(f"{out}/{name}.ids.json", "w", encoding="utf-8"), ensure_ascii=False)
+if "ending" in step:
+    with open(f"{out}/{name}.ids.json", "ab") as f:
+        f.write(step["ending"].encode())
 stats = {"name": name, "cat": "orig", "lib": value("--lib"), "decode_tok_s": step["rate"], "prefill_tok_s": 20.5, "prefill_tokens": 3,
          "gen_tokens": len(gen), "misses_per_token": 12.5}
 if os.environ["SUITE_NOSPEC"] == "1" and not step.get("drafts"):
@@ -131,10 +134,11 @@ def main():
     revision = git(root, "rev-parse", "HEAD")
     with open(os.path.join(root, "stbl", "libstbl.so"), "wb") as f:  # untracked, as the installed library is
         f.write(b"library")
-    quiet = ["--pause", "0", "--quiet-seconds", "0", "--busy", "no process has this in its command line 7c1f", "--root", root]
+    quiet = ["--pause", "0", "--quiet-seconds", "0", "--busy", "(?!)", "--root", root]
 
     def call(*args, env=None):
-        return subprocess.run([sys.executable, "-B", SCRIPT, *args], capture_output=True, text=True, env={**os.environ, "FAKE_PLAN": plan_path, **(env or {})})
+        clean = {k: v for k, v in os.environ.items() if not k.startswith(("STBL_", "SUITE_"))}
+        return subprocess.run([sys.executable, "-B", SCRIPT, *args], capture_output=True, text=True, env={**clean, "FAKE_PLAN": plan_path, **(env or {})})
 
     def session(plan, name, extra=(), samples=("alpha", "beta"), env=None):
         with open(plan_path, "w", encoding="utf-8") as f:
@@ -164,8 +168,11 @@ def main():
            os.path.normcase(os.path.realpath(first["cwd"])) == os.path.normcase(os.path.realpath(root)) and
            first["x"] == os.path.join(tmp, "private", "file.bin") and os.path.isabs(first["model"]), f"what a run was given: {first}")
     expect(report["environment"]["revision"] == revision and report["environment"]["local_changes"] is False, "the revision of the checkout")
+    settings = {"STBL_X": "file.bin", "SUITE_CTX": "512", "SUITE_NOSPEC": "1"}
+    if sys.platform == "darwin":
+        settings["STBL_BACKEND"] = "metal"
     expect(report["label"] == {"drafts": False, "prefill": "one position a forward", "cache": "empty at the start of every run", "tokens": 8} and
-           report["settings"] == {"STBL_X": "file.bin", "SUITE_CTX": "512", "SUITE_NOSPEC": "1"}, f"the label and the settings: {report['settings']}")
+           report["settings"] == settings, f"the label and the settings: {report['settings']}")
     text = json.dumps(report)  # the setting's directory, the model's and the checkout's
     expect("private" not in text and "models" not in text and "checkout" not in text, "the report names a directory of this machine")
     expect([(r["round"], r["order"], r["sample"]) for r in report["runs"]] == [(1, 0, "alpha"), (1, 1, "beta"), (2, 2, "beta"), (2, 3, "alpha")] and
@@ -250,6 +257,13 @@ def main():
     expect(report is not None and [r["exit"] for r in report["runs"]] == [0, 3] and "summary" not in report and len(calls) == 2,
            "a failed run ends the session and stays in its report")
     refused(call("check", out), "alternating order", "the check of a session that ended early")
+    with open(plan_path, "w", encoding="utf-8") as f:
+        json.dump({"alpha": plan["alpha"], "beta": [{"exit": 3}, *plan["beta"]]}, f)
+    resumed = call("run", "--resume", "--out", out, "--model", os.path.join(tmp, "models", "ckpt"),
+                   "--bench", bench, "--suite", "scripts/suite.py", "--samples", "alpha", "beta", "--tokens", "8", *quiet)
+    expect(resumed.returncode == 0 and [c["sample"] for c in json.load(open(plan_path + ".calls"))] ==
+           ["alpha", "beta", "beta", "beta", "alpha"] and call("check", out).returncode == 0,
+           f"short resume repeated a completed run or failed: {resumed.stderr}")
     done, report, calls, out = session({"alpha": [{"rate": 20.0, "drafts": True}], "beta": plan["beta"]}, "drafts")
     refused(done, "ran with drafts", "a run that does not say it had no drafts")
 
@@ -277,7 +291,7 @@ def main():
 
     # Another measurement on the machine: the session waits, then ends, unless told to go on.
     # A host without ps (Windows) cannot see other processes, and the session then never waits.
-    marker = "suite-session-test-sleeper-9a4c"
+    marker = f"suite-session-test-sleeper-{os.getpid()}-end"
     sleeper = subprocess.Popen([sys.executable, "-c", "import sys, time; time.sleep(120)", marker])
     try:
         if suite_session.busy(marker):
@@ -371,20 +385,20 @@ def main():
         shutil.copyfile(os.path.join(out, "check1.json"), os.path.join(tmp, name + "-session", "check1.json"))
         expect(call("check", os.path.join(tmp, name + "-session")).returncode == 1, "a session with a failed check 1 checks")
 
-    # The archive: the manifests, each run's two files and the CUDA files, and nothing else.
+    # Keep the evidence needed to check a run without the original checkout.
     dest = os.path.join(tmp, "archive")
     done = call("archive", good, dest)
     kept = sorted(os.path.relpath(os.path.join(d, f), dest).replace(os.sep, "/") for d, _, files in os.walk(dest) for f in files)
-    expect(done.returncode == 0 and kept == ["check1.json", "cuda-parity.json", "cuda/alpha.ids.json", "cuda/beta.ids.json", "run-1/alpha.ids.json",
-                                             "run-1/alpha.json", "run-1/beta.ids.json", "run-1/beta.json", "run-2/alpha.ids.json", "run-2/alpha.json",
-                                             "run-2/beta.ids.json", "run-2/beta.json", "session.json"] and "archived 13 files" in done.stdout and
-           "4 runs at " + revision in done.stdout,
+    expected = ["check1.json", "cuda-parity.json", "cuda/alpha.ids.json", "cuda/beta.ids.json", "session.json", "session.md"]
+    expected += [f"run-{r}/{name}{ext}" for r in (1, 2) for name in ("alpha", "beta") for ext in (".json", ".ids.json", ".top.npz", ".log")]
+    expect(done.returncode == 0 and kept == sorted(expected) and "archived 22 files" in done.stdout and "4 runs at " + revision in done.stdout,
            f"the archive: {kept} {done.stderr}")
     refused(call("archive", good, dest), "is not empty", "an archive over another")
 
     both = {name: [dict(rate=v) for v in (20, 22, 24, 21)] for name in plan}
-    done, paired, calls, out = session(both, "both", ["--compare-drafts"], env={"STBL_DSPARK": "0", "SUITE_NOSPEC": "1"})
+    done, paired, calls, out = session(both, "both", ["--compare-drafts"], env={"STBL_DSPARK": "0", "SUITE_NOSPEC": "1", "STBL_CLUSTER_KEY": "test"})
     expect(done.returncode == 0, f"paired session failed: {done.stderr}")
+    expect(paired["settings"]["STBL_CLUSTER_KEY"] == "[redacted]", "a private setting was recorded")
     expect([(c["sample"], c["nospec"]) for c in calls] == [
         ("alpha", "1"), ("alpha", "0"), ("beta", "1"), ("beta", "0"),
         ("beta", "0"), ("beta", "1"), ("alpha", "0"), ("alpha", "1")], "paired order")
@@ -397,6 +411,9 @@ def main():
              "inconsistent draft counters", "missing passes", out)
     tampered(lambda v, d: rewrite(d, "run-1-draft/alpha.json", lambda x: x.update(tokens_per_pass=2)),
              "wrong tokens per pass", "inconsistent throughput", out)
+    # Matching token arrays and LF-normalized hashes are weaker than upstream cmp.
+    endings = {name: [dict(rate=20, ending=e) for e in ("\n", "\r\n", "\r\n", "\n")] for name in both}
+    refused(session(endings, "line-endings", ["--compare-drafts"])[0], "different ids.json bytes", "JSON byte drift")
     both["alpha"][1]["gen"] = [1] * 8
     refused(session(both, "drift", ["--compare-drafts"])[0], "different tokens", "draft output drift")
     try:
