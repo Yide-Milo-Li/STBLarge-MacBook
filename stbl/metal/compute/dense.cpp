@@ -20,6 +20,24 @@ struct GemvRowsParams {
 
 constexpr uint32_t kThreadsPerGroup = 256;
 
+// The device, compiler settings and auxiliary source of the dense measurements.
+bool measured_dense(const Dispatcher &d) {
+    const auto &caps = d.device_caps();
+    const auto &settings = d.compiler_settings();
+    return caps.name == "Apple M5 Pro" && caps.has_unified_memory && caps.thread_execution_width == 32 &&
+           settings.language_version == "MTLLanguageVersion3_2" && settings.math_mode == "MTLMathModeSafe" &&
+           settings.math_floating_point_functions == "MTLMathFloatingPointFunctionsPrecise" &&
+           !settings.fast_math_enabled && d.library_sha256(kDenseLibrary) == kDensePairsSha256;
+}
+
+// The auxiliary library is optional for the regular K512 projections.
+// Keep the original encoder for an absent or different library or device.
+bool use_pairs(const Dispatcher &d, uint32_t rows, uint32_t k) {
+    const bool measured = (k == 8192 && (rows == 4 || rows == 256)) ||
+                          (k == 2048 && rows == 32) || (k == 256 && rows == 8192);
+    return measured && measured_dense(d);
+}
+
 bool encode_pairs(const Dispatcher &d, CommandBatch &batch, uint32_t rows, uint32_t k,
                   const DeviceSpan &w, const DeviceSpan &x, const DeviceSpan &y, ComputeError &err) {
     const KernelBuffer args[] = {
@@ -35,20 +53,6 @@ bool encode_pairs(const Dispatcher &d, CommandBatch &batch, uint32_t rows, uint3
 }
 
 }  // namespace
-
-// The auxiliary library is optional for the regular K512 projections.
-// Keep the original encoder for an absent or different library or device.
-bool projection_uses_pairs(const Dispatcher &d, uint32_t rows, uint32_t k) {
-    const bool measured = (k == 8192 && (rows == 4 || rows == 256)) ||
-                          (k == 2048 && rows == 32) || (k == 256 && rows == 8192);
-    if (!measured) return false;
-    const auto &caps = d.device_caps();
-    const auto &settings = d.compiler_settings();
-    return caps.name == "Apple M5 Pro" && caps.has_unified_memory && caps.thread_execution_width == 32 &&
-           settings.language_version == "MTLLanguageVersion3_2" && settings.math_mode == "MTLMathModeSafe" &&
-           settings.math_floating_point_functions == "MTLMathFloatingPointFunctionsPrecise" &&
-           !settings.fast_math_enabled && d.library_sha256(kDenseLibrary) == kDensePairsSha256;
-}
 
 KernelBuffer kernel_arg(const DeviceSpan &span, uint64_t bytes, bool write) {
     if (!span.buffer) return {nullptr, BufferSlice{}, write};
@@ -73,7 +77,7 @@ bool check_gemv_rows(const GemvRowsView &view, ComputeError &err) {
 bool encode_gemv_rows(const Dispatcher &dispatcher, CommandBatch &batch, const GemvRowsView &view, ComputeError &err) {
     if (!check_gemv_rows(view, err)) return false;
     const bool f32 = view.output_f32.buffer != nullptr;
-    if (!f32 && projection_uses_pairs(dispatcher, view.rows, view.k)) {
+    if (!f32 && use_pairs(dispatcher, view.rows, view.k)) {
         return encode_pairs(dispatcher, batch, view.rows, view.k, view.weights, view.input, view.output_bf16, err);
     }
     KernelBuffer args[4] = {
@@ -123,10 +127,25 @@ bool encode_projection(const Dispatcher &dispatcher, CommandBatch &batch, uint32
     v.output_flags = kOutputBf16;
     // The auxiliary encoder requires four-byte offsets. Leave two-byte outputs
     // and invalid views to the original encoder, including its error handling.
-    if (y.offset_bytes % 4 == 0 && projection_uses_pairs(dispatcher, rows, k) && validate_projection_view(v, err)) {
+    if (y.offset_bytes % 4 == 0 && use_pairs(dispatcher, rows, k) && validate_projection_view(v, err)) {
         return encode_pairs(dispatcher, batch, rows, k, w, x, y, err);
     }
     return dispatcher.encode_gemv(batch, v, {w.buffer, nullptr, x.buffer, y.buffer, nullptr}, kF11ControlVariant, err);
+}
+
+bool splits_projection_columns(const Dispatcher &d, uint32_t rows) { return rows % 2 == 0 && measured_dense(d); }
+
+bool encode_projection_columns(const Dispatcher &d, CommandBatch &batch, const GemvRowsView &v, uint32_t columns,
+                               ComputeError &err) {
+    if (!splits_projection_columns(d, v.rows)) return encode_gemv_columns(d, batch, v, columns, err);
+    if (!columns || columns > 8) return refuse(err, "columns", "expected 1..8 columns");
+    if (v.output_f32.buffer) return refuse(err, "output", "column projections write BF16 only");
+    for (uint32_t c = 0; c < columns; ++c) {
+        const DeviceSpan x{v.input.buffer, v.input.offset_bytes + uint64_t{c} * v.k * 2};
+        const DeviceSpan y{v.output_bf16.buffer, v.output_bf16.offset_bytes + uint64_t{c} * v.rows * 2};
+        if (!encode_projection(d, batch, v.rows, v.k, v.weights, x, y, err)) return false;
+    }
+    return true;
 }
 
 }  // namespace stbl::metal::compute

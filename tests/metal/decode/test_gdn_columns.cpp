@@ -134,7 +134,9 @@ void compare(Dispatcher &d, uint32_t hidden, uint32_t kh, uint32_t vh, uint32_t 
             memcpy(data(view.state), before, state.total_bytes);
             memset(data(view.scratch), 0xa5, multi.total_bytes);
             REQUIRE(d.begin_batch(batch, err) && encode_gdn_columns(d, batch, s, view, width, err));
-            REQUIRE(batch.dispatches() == 10);
+            // Of the five projections, those with split columns take one dispatch a position.
+            const auto projection = [&](uint32_t rows) { return splits_projection_columns(d, rows) ? width : 1; };
+            REQUIRE(batch.dispatches() == 5 + projection(ch) + projection(values) + 2 * projection(vh) + projection(hidden));
             submit();
             REQUIRE(!memcmp(data(view.state), before, state.total_bytes));  // keep = 0
             REQUIRE(!memcmp(data(view.out), outputs.data() + start * stride, width * stride));

@@ -262,7 +262,7 @@ void parallel(Dispatcher &d) {
             for (uint32_t c = 0; c < n; ++c) selecting += qsa_selects(s, start + c);
             REQUIRE(d.begin_batch(batch, err));
             REQUIRE(encode_parallel_qsa_columns(d, batch, s, v, n, workspace, err));
-            REQUIRE(batch.dispatches() == 3 * n + selecting + 1);
+            REQUIRE(batch.dispatches() == 3 * n + selecting + (splits_projection_columns(d, s.hidden) ? n : 1));
             submit(d, batch);
             const auto matches = [&](const uint8_t *got, uint64_t offset, uint64_t size, const char *name, uint32_t c) {
                 if (memcmp(got, expected.data() + offset, size))

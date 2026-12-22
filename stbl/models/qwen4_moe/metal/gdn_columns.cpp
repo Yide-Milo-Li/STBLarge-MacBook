@@ -114,7 +114,7 @@ bool encode_gdn_columns(const Dispatcher &d, CommandBatch &batch, const ModelSha
     const GdnWeights &w = view.weights;
     auto scratch = [&](uint64_t offset) { return at(view.scratch, offset); };
     auto project = [&](uint32_t rows, DeviceSpan weights, uint64_t offset) {
-        return encode_gemv_columns(d, batch, {rows, s.hidden, weights, view.x, scratch(offset), {}}, columns, err);
+        return encode_projection_columns(d, batch, {rows, s.hidden, weights, view.x, scratch(offset), {}}, columns, err);
     };
     if (!project(ch, w.qkv, a.qkv) || !project(v, w.z, a.z) || !project(vh, w.a, a.a) || !project(vh, w.b, a.b))
         return false;
@@ -178,7 +178,7 @@ bool encode_gdn_columns(const Dispatcher &d, CommandBatch &batch, const ModelSha
     };
     if (!d.encode_kernel(batch, kQwen4Library, "qw_gdn_output", out_args, 6, &output, sizeof output,
                          {columns * vh, dim}, err)) return false;
-    return encode_gemv_columns(d, batch, {s.hidden, v, w.out, scratch(a.gated), view.out, {}}, columns, err);
+    return encode_projection_columns(d, batch, {s.hidden, v, w.out, scratch(a.gated), view.out, {}}, columns, err);
 }
 
 bool encode_gdn_fold(const Dispatcher &d, CommandBatch &batch, const ModelShape &s, const GdnView &view,
