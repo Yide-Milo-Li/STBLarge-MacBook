@@ -937,7 +937,7 @@ void check_forward_report(const Qwen4Decoder &d, const ForwardBlock &b, const De
             const auto entries = d.qsa_entries(i, j);
             check(entries && entries <= (b.pos + j) / kQsaKeyBlock + 1, "invalid QSA column entries" + where);
         }
-        const bool split = s.qsa[i] && qsa_selects(s, b.pos + b.count - 1);
+        const bool split = s.qsa[i] && qsa_selects(s, b.pos + b.count - 1) && !d.parallel_qsa(i, b.pos, b.count);
         submitted(i, split ? 1 : 0);
         if (split) submitted(i, 2);
     }
@@ -1322,7 +1322,8 @@ int run(const Args &args) {
     }
     if (args.fault == "score_nan") {
         check(args.forward && args.fault_layer < layers && s.qsa[args.fault_layer] &&
-              qsa_selects(s, args.fault_pos + fault_count - 1), "score_nan needs a split QSA forward");
+              qsa_selects(s, args.fault_pos + fault_count - 1) &&
+              !decoder->parallel_qsa(args.fault_layer, args.fault_pos, fault_count), "score_nan needs a split QSA forward");
         decoder->set_wait_fault([&](uint64_t position, uint32_t layer) {
             if (position == args.fault_pos && layer == args.fault_layer)
                 DecoderFaultTest::corrupt_score(*decoder, layer, fault_count);

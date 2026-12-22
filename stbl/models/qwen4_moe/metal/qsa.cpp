@@ -381,51 +381,69 @@ bool encode_parallel_qsa(const Dispatcher &d, CommandBatch &batch, const ModelSh
         overlaps(view.out, uint64_t{s.hidden} * 2) || overlaps(view.weights.o, uint64_t{s.hidden} * s.heads * s.head_dim * 2)) {
         return refuse(err, "workspace", "parallel QSA workspace overlaps another argument");
     }
-    const uint32_t hd = s.head_dim, qrow = s.heads * hd, pairs = s.heads * cap;
-    const uint64_t cached = (view.position + 1) * s.kv_heads * hd * 2;
-    const DeviceSpan blocks = at(view.scratch, lay.blocks);
-    const DeviceSpan trace = at(view.scratch, lay.trace);
-    const DeviceSpan maxima = at(workspace, 16);
-    const DeviceSpan terms = at(maxima, uint64_t{pairs} * 4);
-    const DeviceSpan o = at(view.scratch, lay.o);
-    const uint64_t masks = uint64_t{cap} * kQsaBlockWords * 4, traces = uint64_t{pairs} * kQsaTraceValues * 4;
-    const uint64_t products = uint64_t{pairs} * (hd + 8) * 4;
-
     if (!qsa_selects(s, view.position)) {
         uint32_t entries;
         if (!qsa_write_blocks(s, view, entries, err)) return false;
         memcpy(static_cast<uint8_t *>(workspace.buffer->contents()) + workspace.offset_bytes, &entries, sizeof entries);
-    } else {
+    }
+    const auto scratch = [&](uint64_t offset) { return at(view.scratch, offset); };
+    const ParallelQsaSpans spans{scratch(lay.q),     scratch(lay.qraw), scratch(lay.scores), scratch(lay.blocks), scratch(lay.trace),
+                                 scratch(lay.o),     scratch(lay.sig),  scratch(lay.closed), workspace};
+    for (const auto stage : kParallelQsaStages) {
+        if (!encode_parallel_qsa_stage(d, batch, s, view, spans, stage, err)) return false;
+    }
+    return encode_projection(d, batch, s.hidden, s.heads * s.head_dim, view.weights.o, spans.o, view.out, err);
+}
+
+bool encode_parallel_qsa_stage(const Dispatcher &d, CommandBatch &batch, const ModelShape &s, const QsaView &view,
+                               const ParallelQsaSpans &v, ParallelQsaStage stage, ComputeError &err) {
+    QsaStateLayout keep;
+    if (!qsa_state_layout(s, view.context, keep, err)) return false;
+    const uint32_t cap = static_cast<uint32_t>(view.position / kQsaKeyBlock + 1);
+    const uint32_t hd = s.head_dim, qrow = s.heads * hd, pairs = s.heads * cap;
+    const uint64_t cached = (view.position + 1) * s.kv_heads * hd * 2;
+    const DeviceSpan maxima = at(v.workspace, 16);
+    const DeviceSpan terms = at(maxima, uint64_t{pairs} * 4);
+    const uint64_t masks = uint64_t{cap} * kQsaBlockWords * 4, traces = uint64_t{pairs} * kQsaTraceValues * 4;
+    const uint64_t products = uint64_t{pairs} * (hd + 8) * 4;
+    const AttentionParams params{hd, s.kv_heads, s.heads / s.kv_heads, cap, cap - 1, 1.0f / std::sqrt(static_cast<float>(hd))};
+    switch (stage) {
+    case ParallelQsaStage::kSelect: {
+        if (!qsa_selects(s, view.position)) return true;
         const KernelBuffer args[] = {
-            kernel_arg(at(view.scratch, lay.scores), (view.position + 1) / 4 * 4, false),
-            kernel_arg(blocks, masks, true), kernel_arg(workspace, 4, true),
+            kernel_arg(v.scores, (view.position + 1) / 4 * 4, false),
+            kernel_arg(v.blocks, masks, true), kernel_arg(v.workspace, 4, true),
         };
         const uint32_t shape[] = {static_cast<uint32_t>(view.position + 1), s.index_budget / s.index_ratio};
-        if (!d.encode_kernel(batch, kQwen4Library, "qw_select_blocks", args, 3, shape, sizeof shape, {1, 256}, err)) return false;
+        return d.encode_kernel(batch, kQwen4Library, "qw_select_blocks", args, 3, shape, sizeof shape, {1, 256}, err);
     }
-
-    const AttentionParams params{hd, s.kv_heads, s.heads / s.kv_heads, cap, cap - 1, 1.0f / std::sqrt(static_cast<float>(hd))};
-    const KernelBuffer logits[] = {
-        kernel_arg(at(view.scratch, lay.q), uint64_t{qrow} * 2, false), kernel_arg(at(view.state, sp.keep.keys), cached, false),
-        kernel_arg(blocks, masks, false), kernel_arg(trace, traces, true), kernel_arg(maxima, uint64_t{pairs} * 4, true),
-        kernel_arg(workspace, 4, false),
-    };
-    const KernelBuffer values[] = {
-        kernel_arg(at(view.state, sp.keep.values), cached, false), kernel_arg(blocks, masks, false),
-        kernel_arg(maxima, uint64_t{pairs} * 4, false), kernel_arg(trace, traces, true), kernel_arg(terms, products, true),
-        kernel_arg(workspace, 4, false),
-    };
-    const KernelBuffer reduce[] = {
-        kernel_arg(at(view.scratch, lay.qraw), uint64_t{qrow} * 4, false), kernel_arg(blocks, masks, false),
-        kernel_arg(trace, traces, false), kernel_arg(terms, products, false), kernel_arg(o, uint64_t{qrow} * 2, true),
-        kernel_arg(at(view.scratch, lay.sig), uint64_t{qrow} * 4, true),
-        kernel_arg(at(view.scratch, lay.closed), (uint64_t{qrow} + s.heads) * 4, true),
-        kernel_arg(workspace, 4, false),
-    };
-    return d.encode_kernel(batch, kQwen4Library, "qw_block_logits", logits, 6, &params, sizeof params, {pairs, kQsaKeyBlock}, err) &&
-           d.encode_kernel(batch, kQwen4Library, "qw_block_products", values, 6, &params, sizeof params, {pairs, hd}, err) &&
-           d.encode_kernel(batch, kQwen4Library, "qw_block_reduce", reduce, 8, &params, sizeof params, {s.heads, hd}, err) &&
-           encode_projection(d, batch, s.hidden, qrow, view.weights.o, o, view.out, err);
+    case ParallelQsaStage::kLogits: {
+        const KernelBuffer args[] = {
+            kernel_arg(v.q, uint64_t{qrow} * 2, false), kernel_arg(at(view.state, keep.keys), cached, false),
+            kernel_arg(v.blocks, masks, false), kernel_arg(v.trace, traces, true), kernel_arg(maxima, uint64_t{pairs} * 4, true),
+            kernel_arg(v.workspace, 4, false),
+        };
+        return d.encode_kernel(batch, kQwen4Library, "qw_block_logits", args, 6, &params, sizeof params, {pairs, kQsaKeyBlock}, err);
+    }
+    case ParallelQsaStage::kProducts: {
+        const KernelBuffer args[] = {
+            kernel_arg(at(view.state, keep.values), cached, false), kernel_arg(v.blocks, masks, false),
+            kernel_arg(maxima, uint64_t{pairs} * 4, false), kernel_arg(v.trace, traces, true), kernel_arg(terms, products, true),
+            kernel_arg(v.workspace, 4, false),
+        };
+        return d.encode_kernel(batch, kQwen4Library, "qw_block_products", args, 6, &params, sizeof params, {pairs, hd}, err);
+    }
+    case ParallelQsaStage::kReduce: {
+        const KernelBuffer args[] = {
+            kernel_arg(v.qraw, uint64_t{qrow} * 4, false), kernel_arg(v.blocks, masks, false),
+            kernel_arg(v.trace, traces, false), kernel_arg(terms, products, false), kernel_arg(v.o, uint64_t{qrow} * 2, true),
+            kernel_arg(v.sig, uint64_t{qrow} * 4, true), kernel_arg(v.closed, (uint64_t{qrow} + s.heads) * 4, true),
+            kernel_arg(v.workspace, 4, false),
+        };
+        return d.encode_kernel(batch, kQwen4Library, "qw_block_reduce", args, 8, &params, sizeof params, {s.heads, hd}, err);
+    }
+    }
+    return refuse(err, "stage", "unknown parallel QSA stage");
 }
 
 }  // namespace stbl::models::qwen4_moe::metal

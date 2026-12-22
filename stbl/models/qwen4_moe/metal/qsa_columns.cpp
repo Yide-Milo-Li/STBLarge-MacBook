@@ -18,6 +18,8 @@ DeviceSpan at(DeviceSpan base, uint64_t offset) { return {base.buffer, base.offs
 
 uint8_t *data(DeviceSpan span) { return static_cast<uint8_t *>(span.buffer->contents()) + span.offset_bytes; }
 
+uint64_t align16(uint64_t bytes) { return (bytes + 15) & ~uint64_t{15}; }
+
 uint32_t slot_words(const ModelShape &s) { return (s.index_heads + 1) * s.index_dim; }
 
 struct Layouts {
@@ -72,6 +74,28 @@ bool layouts(const ModelShape &s, const QsaView &v, uint32_t columns, Layouts &l
         return false;
     }
     return true;
+}
+
+// One position's part of the parallel workspace. The block partials come first.
+struct ParallelPart {
+    uint64_t trace, sig, closed, total;
+
+    ParallelPart(const ModelShape &s, uint32_t max_entries) {
+        const uint64_t qrow = uint64_t{s.heads} * s.head_dim;
+        trace = align16(parallel_qsa_bytes(max_entries));
+        sig = trace + align16(uint64_t{s.heads} * std::min(max_entries, kParallelQsaBlocks) * kQsaTraceValues * 4);
+        closed = sig + align16(qrow * 4);
+        total = closed + align16((qrow + s.heads) * 4);
+    }
+};
+
+// Column i for the single-position selector. Its scores and block list are at the
+// step layout's offsets. No other field of that layout is valid in this view.
+QsaView column_view(const QsaView &v, const Layouts &l, uint32_t i) {
+    QsaView row = v;
+    row.position += i;
+    row.scratch = at(v.scratch, l.columns.scores - l.step.scores + i * l.selection_stride());
+    return row;
 }
 
 // Bind the single-position kernel to one column of the projections.
@@ -172,10 +196,7 @@ bool qsa_write_column_blocks(const ModelShape &s, const QsaView &v, uint32_t col
     Layouts l;
     if (!layouts(s, v, columns, l, err)) return false;
     for (uint32_t i = 0; i < columns; ++i) {
-        QsaView row = v;
-        row.position += i;
-        row.scratch = at(v.scratch, l.columns.scores - l.step.scores + i * l.selection_stride());
-        if (!qsa_write_blocks(s, row, entries[i], err)) return false;
+        if (!qsa_write_blocks(s, column_view(v, l, i), entries[i], err)) return false;
     }
     return true;
 }
@@ -227,6 +248,62 @@ bool encode_qsa_attention_columns(const Dispatcher &d, CommandBatch &batch, cons
                              {s.heads, std::max(hd, kQsaKeyBlock)}, err)) return false;
     }
     return encode_gemv_columns(d, batch, {s.hidden, qrow, v.weights.o, o, v.out, {}}, columns, err);
+}
+
+uint64_t parallel_qsa_column_bytes(const ModelShape &s, uint32_t max_entries) { return ParallelPart(s, max_entries).total; }
+
+bool encode_parallel_qsa_columns(const Dispatcher &d, CommandBatch &batch, const ModelShape &s, const QsaView &v,
+                                 uint32_t columns, const DeviceSpan &workspace, ComputeError &err) {
+    Layouts l;
+    if (!layouts(s, v, columns, l, err)) return false;
+    if (!parallel_qsa_position(v.position) || !parallel_qsa_position(v.position + columns - 1) || !supports_parallel_qsa(d, s)) {
+        err = {"parallel_qsa", "unsupported position, shape, device or shader"};
+        return false;
+    }
+    const ParallelPart part(s, l.step.max_entries);
+    const uint64_t bytes = columns * part.total;
+    if (!workspace.buffer || workspace.offset_bytes % 16 || workspace.offset_bytes > workspace.buffer->bytes() ||
+        bytes > workspace.buffer->bytes() - workspace.offset_bytes) {
+        err = {"workspace", "parallel QSA needs aligned block storage for every position"};
+        return false;
+    }
+    const uint64_t qrow = uint64_t{s.heads} * s.head_dim;
+    const BufferSlice region = workspace.buffer->slice(workspace.offset_bytes, bytes);
+    const auto overlaps = [&](const DeviceSpan &span, uint64_t n) { return slices_overlap(region, kernel_arg(span, n, false).slice); };
+    if (overlaps(v.scratch, l.columns.total_bytes) || overlaps(v.state, l.state.total_bytes) ||
+        overlaps(v.out, uint64_t{columns} * s.hidden * 2) || overlaps(v.weights.o, s.hidden * qrow * 2)) {
+        err = {"workspace", "parallel QSA workspace overlaps another argument"};
+        return false;
+    }
+    const auto out = kernel_arg(v.out, uint64_t{columns} * s.hidden * 2, true).slice;
+    if (slices_overlap(out, v.state.buffer->slice(v.state.offset_bytes, l.state.total_bytes)) ||
+        slices_overlap(out, v.scratch.buffer->slice(v.scratch.offset_bytes, l.columns.total_bytes))) {
+        err = {"overlap", "QSA output overlaps state or scratch"};
+        return false;
+    }
+
+    const QsaLayout &a = l.columns;
+    QsaView rows[kForwardWidth];
+    ParallelQsaSpans spans[kForwardWidth];
+    for (uint32_t i = 0; i < columns; ++i) {
+        rows[i] = column_view(v, l, i);
+        const DeviceSpan own = at(workspace, i * part.total);
+        spans[i] = {at(v.scratch, a.q + i * qrow * 2), at(v.scratch, a.qraw + i * qrow * 4),
+                    at(rows[i].scratch, l.step.scores), at(rows[i].scratch, l.step.blocks),
+                    at(own, part.trace), at(v.scratch, a.o + i * qrow * 2), at(own, part.sig), at(own, part.closed), own};
+        if (!qsa_selects(s, rows[i].position)) {
+            uint32_t entries;
+            if (!qsa_write_blocks(s, rows[i], entries, err)) return false;
+            memcpy(data(own), &entries, sizeof entries);
+        }
+    }
+    for (const auto stage : kParallelQsaStages) {
+        for (uint32_t i = 0; i < columns; ++i) {
+            if (!encode_parallel_qsa_stage(d, batch, s, rows[i], spans[i], stage, err)) return false;
+        }
+    }
+    return encode_gemv_columns(d, batch, {s.hidden, static_cast<uint32_t>(qrow), v.weights.o, at(v.scratch, a.o), v.out, {}},
+                               columns, err);
 }
 
 void fold_qsa_columns(const ModelShape &s, const QsaView &v, uint32_t keep) {
