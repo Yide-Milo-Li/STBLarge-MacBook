@@ -211,4 +211,7 @@ class Recipe {
     // Whether STBL_PF_DEVTMP (core/pf_devtmp.cu) is on where the environment does not set it: with STBL_DIRECT_SLOT the prefill's buffers in
     // the room of the cache's last slots, which the cache keeps while it decodes. Last of the class, as pf_bias_vl.
     virtual bool pf_devtmp_default() const { return false; }
+    // Whether the layer-wise prefill's router and read-ahead router take one BF16 conversion of their input (STBL_PF_PARTS E,
+    // core/prefill_pass.cu; the same bits): true for a recipe it was run on. Last of the class, as pf_bias_vl.
+    virtual bool pf_routers_x16() const { return false; }
 };

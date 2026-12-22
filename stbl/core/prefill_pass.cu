@@ -696,7 +696,8 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     dbg_x.insert(dbg_x.end(), xh.begin(), xh.end());
                 }
                 // STBL_PF_PARTS E: this router and the next layer's below on one BF16 conversion of p.xn (nothing in between writes either)
-                const bool x1 = pff_part(kPfpEncPass) && pff_part(kPfpRouter) && pff_part(kPfpAhead) && il + 1 < c.layers && l.gate16 && m->L[il + 1].gate16;
+                const bool x1 = m->recipe->pf_routers_x16() && pff_part(kPfpEncPass) && pff_part(kPfpRouter) && pff_part(kPfpAhead) && il + 1 < c.layers &&
+                                l.gate16 && m->L[il + 1].gate16;
                 if (x1) pff_x16_keep(p.xn);
                 if (pff_part(kPfpRouter) && pff_router_gemm(m, l, p.router, p.xn, E, c.dim, sn)) {
                     // STBL_PF_FAST=10: the layer's router as a GEMM (BF16, or FP32 on an F32 router)

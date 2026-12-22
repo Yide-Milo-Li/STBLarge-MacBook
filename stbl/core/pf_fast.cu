@@ -89,7 +89,7 @@ enum : uint64_t {
     kPfpAttn3 = (uint64_t)1 << 40,     // A: with K and h, K's attention with the BF16 output through kernels_pfattn3.cu: QK by ldmatrix over 512 dims
                                        // unrolled, the two halves of the heads' softmax behind named barriers (every bit of K's)
     kPfpEncPass = (uint64_t)1 << 41,   // E: with b and p, the layer's router and the read-ahead router on one BF16 conversion of their input
-                                       // (pff_x16_keep); with D and Q, the shared expert's SwiGLU, and with T wo_a's output, straight into
+                                       // (pff_x16_keep; Recipe::pf_routers_x16); with D and Q, the shared expert's SwiGLU, and with T wo_a's output, straight into
                                        // the next linear's input codes (every bit the same)
     kPfpIdx4 = (uint64_t)1 << 42,      // 4: with i, the indexer's scores on block-scaled FP4 MMAs (DeepSeek-V4.1 kernels_pfidx4.cu; i's bits while a dot
                                        // product's additions are exact)
