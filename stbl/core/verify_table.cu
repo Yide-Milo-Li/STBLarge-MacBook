@@ -107,14 +107,6 @@ int vt_measure(stbl_model *m, const int *ids, int n, std::vector<double> &ms) {
     ms = stblvt::shape(sec);
     return prompt;
 }
-
-// stbl_draft_auto's prices: the straight line through the table; verify.json and verify_s stay as measured.
-void vt_line(stbl_model *m, const std::vector<double> &ms) {
-    if (!m->drafter) return;
-    const std::vector<double> v = stblvt::straight(ms);
-    for (int i = 0; i < kMaxPos; i++) m->draft_line[i] = v[i] / 1e3;
-    fprintf(stderr, "stbl: draft prices, a straight line: %s ms; measured: %s ms\n", vt_text(v).c_str(), vt_text(ms).c_str());
-}
 }  // namespace
 
 extern "C" int stbl_verify_table(stbl_model *m, const int *ids, int n, double *verify_s, int cap) {
@@ -138,7 +130,6 @@ extern "C" int stbl_verify_table(stbl_model *m, const int *ids, int n, double *v
             if (!vt_write(path, key, stblvt::line(key, ms, s, prompt)))
                 fprintf(stderr, "stbl: cannot write %s (the next load measures the verify table again)\n", path.c_str());
         }
-        vt_line(m, ms);
         for (int i = 0; i < kMaxPos; i++) verify_s[i] = ms[i] / 1e3;
         return kMaxPos;
     } catch (const std::exception &e) {

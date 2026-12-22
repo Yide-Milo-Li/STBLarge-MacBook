@@ -110,7 +110,7 @@ int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, const doubl
 // (STBL_STATE_DIR, beside calib.json; STBL_CALIB=redo measures again). With nothing kept: when ids holds text (n tokens of real text,
 // a new piece of it fed at every forward: 728 tokens, fewer at a context under 568), measures it there (the sequence then starts
 // over, as after stbl_reset) and keeps it; ids NULL: returns 0 and measures nothing. Returns 8, 0, or -1 (stbl_error: too little
-// text, a context too short, a forward that failed). stbl_draft_auto prices its counts by the straight line through this table, made here.
+// text, a context too short, a forward that failed).
 int stbl_verify_table(stbl_model *m, const int *ids, int n, double *verify_s, int cap);
 // The draft head's runner-up as a leaf (core/leaf.h; a recipe's switch, e.g. STBL_QW_LEAF): 1 when the last stbl_draft_auto hung one
 // for the forward at the current position, with its depth (1: the runner-up of the first draft) and token, and the caller verifies

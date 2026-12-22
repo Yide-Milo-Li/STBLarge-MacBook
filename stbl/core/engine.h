@@ -390,8 +390,6 @@ struct stbl_model {
     // no read is in flight
     std::vector<int> late_slots;
     int pf_reading = 0;  // pf_mu: prefetch_worker's pieces taken off the queue and not done (with io_uring: Uring::pf_busy / bg_busy)
-    // the straight line through the verify table (core/verify_table.cu vt_line; seconds, [0] 0: none): stbl_draft_auto's prices
-    double draft_line[kMaxPos] = {};
 };
 
 // The contiguous copy of the LRU order the eviction scan reads (core/evict_scan.cu), and its counts; plain arrays.

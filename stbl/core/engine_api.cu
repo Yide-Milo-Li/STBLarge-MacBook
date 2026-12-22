@@ -238,9 +238,8 @@ int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, const doubl
         if (!verify_s) throw std::runtime_error("no verify table: give the one stbl_verify_table returns");
         // A draft head without a confidence output gives the first-draft gate nothing of the round to see: a verify table that shuts
         // it would end drafting for good, though some drafts pay. There the first draft is judged by its margin (--parallel's slots
-        // keep the gate and the table's own steps).
-        const bool one = !m->concs;
-        const DraftRule rule{one && m->draft_line[0] > 0 ? m->draft_line : verify_s, draft_s, one && m->drafter->cal.mg_w[0] == 0};
+        // keep the gate).
+        const DraftRule rule{verify_s, draft_s, m->drafter->cal.mg_w[0] == 0 && !m->concs};
         const int X = m->drafter->cal.ext;  // STBL_DRAFT_EXT's long block
         int n = m->draft_ext && m->ext_next && m->pos + X <= m->ctx ? X : m->drafter->block();
         if (m->conf_rounds < m->conf_force_blk.size() && m->conf_force_blk[m->conf_rounds] > 0 && m->pos + X <= m->ctx)
