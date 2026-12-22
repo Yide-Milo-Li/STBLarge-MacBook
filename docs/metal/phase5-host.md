@@ -210,4 +210,4 @@ Run `make -C stbl/metal/engine test-state CKPT="$CKPT" IDS="$IDS"` with at least
 
 Run `make -C stbl/metal/engine test-mtp-store CKPT="$CKPT"` on the Mac with both converted stores. Compare acceptance at each depth on check 1 and the three trace prompts, in both norm layouts. Measure it on a prompt past 2,051 tokens as well before deciding whether draft rows should sit at Transformers' positions.
 
-The [draft measurement](phase5-draft-width.md) compared IDs, full logits and times with drafts disabled. Drafts gained 11 to 12% on short prompts and lost on a prompt of 2,200 tokens, whose answer had only 24 tokens. Repeat the long case with longer answers and several documents before changing any default.
+The [draft measurement](phase5-draft-width.md) compared IDs, full logits and times with drafts disabled. Drafts gained 11 to 12% on short prompts and lost on a prompt of 2,200 tokens, whose answer had only 24 tokens. With 256-token answers, [14 prompts of 2,513 to 7,993 tokens](phase5-draft-length.md) all gained, 12% together, so no length limit was added.

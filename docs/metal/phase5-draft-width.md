@@ -1,6 +1,6 @@
 # MTP drafts on the M5 Pro
 
-**Drafts made short prompts faster and the one long prompt slower. The defaults stay as they are.** Over six short prompts, the rule with up to seven drafts generated 11 to 12% more tokens a second than single steps. One draft a round gained 7 to 9%. After a prompt of 2,200 tokens every draft mode lost 8 to 15%, on an answer of only 24 tokens. Every mode gave the same tokens and logits.
+**Drafts made short prompts faster and the one long prompt slower. The defaults stay as they are.** Over six short prompts, the rule with up to seven drafts generated 11 to 12% more tokens a second than single steps. One draft a round gained 7 to 9%. After a prompt of 2,200 tokens every draft mode lost 8 to 15%, on an answer of only 24 tokens. [Longer answers to 14 long prompts](phase5-draft-length.md) later showed a gain instead. Every mode gave the same tokens and logits.
 
 [The archive](phase5-m5pro-draft-width.json) holds all 122 runs.
 
@@ -54,7 +54,7 @@ With the draft layer open, every prompt position also passes through it. On the 
 Before the run, one draft was to become the default if it beat single steps on every kind of prompt, cold and warm, without slowing the long one, and if it also beat the limit of seven. It failed on both the long prompt and the limit of seven. Nothing changed:
 
 - The library and `run.py` load no draft layer unless asked.
-- `serve.py` and `bench_suite.py` set `STBL_DSPARK=1` by default and use the rule with up to seven drafts. These results support that for short prompts. For long ones they suggest a loss, which needs a longer answer to confirm.
+- `serve.py` and `bench_suite.py` set `STBL_DSPARK=1` by default and use the rule with up to seven drafts. These results support that for short prompts. For long ones they suggested a loss, which the [later measurement](phase5-draft-length.md) did not confirm.
 
 ## Checks and limits
 
