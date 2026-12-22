@@ -88,7 +88,7 @@ void DsRecipe::pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) {
         rb.rows_of = [](const void *ctx, int li, int64_t q) { return engram_rows((const stbl_model *)ctx, li, (int)q); };
         rb.ctx = m, rb.direct = (ds_of(m)->eng_direct & 1) != 0, rb.align = m->dio_align;
         rb.skip = p.vl_mask.empty() ? nullptr : p.vl_mask.data();
-        if (pff_part(kPfpEngram)) rb.threads = pff_engram_threads(rb.threads, m->calib.row_threads);  // STBL_PF_ENGRAM_THREADS
+        if (pff_part(kPfpEngram)) rb.threads = pff_engram_threads(rb.threads);  // STBL_PF_ENGRAM_THREADS
         d.eng_read = pff_part(kPfpEngram) ? pff_row_batch_dedup(rb, d.eng_done.get()) : row_batch_read(rb, d.eng_done.get());  // STBL_PF_PARTS e
     }
     // embedding and the one-hot pre_mix, sub-chunk by sub-chunk into hb (p.tok_dev holds the tokens)

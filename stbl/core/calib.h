@@ -19,7 +19,6 @@ struct Calib {
     std::string from = "reference";  // "calib.json", "measured", "reference" (STBL_CALIB=0 or nothing to measure with)
     bool forced = false;             // STBL_DISK_GBPS set: disk_gbps is that
     bool provisional = false;        // measured while the drive was busy or unsteady: kept for this load, measured again at the next
-    int row_threads = 0;             // threads for a pass's 4 KiB row reads (calib_row_threads); 0: not measured. After the flags: no offset moves
     // STBL_SPEC_WAIT's read estimate in bytes per millisecond: D on the 12.3e6 it was tuned with at the reference drive
     // (the reference: 12.3e6 exactly)
     double disk_bpms() const { return disk_gbps / kRefDiskGbps * 12.3e6; }

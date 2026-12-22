@@ -8,10 +8,7 @@
 //   t0  a read's start-up latency: 64 random 4 KiB reads one at a time, the median;
 //   B   the GPU's read bandwidth: the BF16 GEMV over the output head, 5 times (device memory), and over the expert cache's
 //       memory when it is host NUMA memory (STBL_DIRECT_SLOT);
-//   wake  a sleeping thread's wake-up: 200 handovers between two threads, the median (STBL_IO_SPIN's reason);
-//   row threads  how many threads read the rows of a pass (4 KiB reads) fastest beside expert reads: only at a load that asks for it
-//       (STBL_PF_ENGRAM_THREADS=auto, core/pf_fast.cu), added to the entry then. The other numbers are measured as before it, so an
-//       entry without it stays valid (kCalibVersion as it was).
+//   wake  a sleeping thread's wake-up: 200 handovers between two threads, the median (STBL_IO_SPIN's reason).
 // STBL_CALIB=redo measures again and prints the old values beside the new; STBL_CALIB=0 measures nothing and keeps the
 // reference values (this Spark's: 10.72 GB/s, 0.35 ms, 240 GB/s, 145 us). STBL_DISK_GBPS=X forces D whatever the file says
 // (X = 10.72, the reference D: the read estimate and the derived switches as before S9). Not a compile unit: stbl/model.cu
@@ -56,8 +53,7 @@ std::string calib_key(const stbl_model *m) {
 }
 
 // calib.json: one entry per line, "key": {"disk_gbps": .., "t0_ms": .., "b_dev_gbps": .., "b_host_gbps": .., "wake_us": ..,
-// "provisional": .., "calib_version": ..}, and "row_threads": .. once measured; an entry of another kCalibVersion does not parse
-// (core/calib.h).
+// "provisional": .., "calib_version": ..}; an entry of another kCalibVersion does not parse (core/calib.h).
 bool calib_parse(const std::string &line, std::string &key, Calib &c) {
     const size_t a = line.find('"'), b = a == std::string::npos ? a : line.find('"', a + 1);
     if (b == std::string::npos || line.find('{', b) == std::string::npos) return false;
@@ -72,8 +68,6 @@ bool calib_parse(const std::string &line, std::string &key, Calib &c) {
     if (num("provisional", prov)) c.provisional = prov != 0;  // (absent in files written before it: a settled value)
     num("calib_version", ver);  // (absent in files written before it: version 1)
     if (ver != kCalibVersion) return false;
-    double rows = 0;
-    if (num("row_threads", rows)) c.row_threads = rows >= 1 && rows <= 512 ? (int)rows : 0;
     return num("disk_gbps", c.disk_gbps) && num("t0_ms", c.t0_ms) && num("b_dev_gbps", c.b_dev_gbps) &&
            num("b_host_gbps", c.b_host_gbps) && num("wake_us", c.wake_us);
 }
@@ -81,9 +75,9 @@ bool calib_parse(const std::string &line, std::string &key, Calib &c) {
 std::string calib_line(const std::string &key, const Calib &c) {
     char v[256];
     snprintf(v, sizeof v, "{\"disk_gbps\": %.3f, \"t0_ms\": %.4f, \"b_dev_gbps\": %.1f, \"b_host_gbps\": %.1f, \"wake_us\": %.1f, "
-             "\"provisional\": %d, \"calib_version\": %d", c.disk_gbps, c.t0_ms, c.b_dev_gbps, c.b_host_gbps, c.wake_us, c.provisional ? 1 : 0,
+             "\"provisional\": %d, \"calib_version\": %d}", c.disk_gbps, c.t0_ms, c.b_dev_gbps, c.b_host_gbps, c.wake_us, c.provisional ? 1 : 0,
              kCalibVersion);
-    return "\"" + key + "\": " + v + (c.row_threads > 0 ? ", \"row_threads\": " + std::to_string(c.row_threads) : "") + "}";
+    return "\"" + key + "\": " + v;
 }
 
 bool calib_read(const std::string &path, const std::string &key, Calib &c) {
@@ -93,7 +87,7 @@ bool calib_read(const std::string &path, const std::string &key, Calib &c) {
         Calib v;
         if (calib_parse(line, k, v) && k == key) {
             c.disk_gbps = v.disk_gbps, c.t0_ms = v.t0_ms, c.b_dev_gbps = v.b_dev_gbps, c.b_host_gbps = v.b_host_gbps, c.wake_us = v.wake_us;
-            c.provisional = v.provisional, c.row_threads = v.row_threads;
+            c.provisional = v.provisional;
             return true;
         }
     }
@@ -231,95 +225,6 @@ void calib_disk(stbl_model *m, Calib &cal, const std::vector<uint64_t> &ckpt_seg
     free(buf);
     std::sort(ms.begin(), ms.end());
     cal.t0_ms = ms[ms.size() / 2];
-}
-
-// The arm to take of the thread counts measured twice each (rate[i], rows a second; fewest threads first): the fewest threads whose mean
-// is within the spread of the fastest arm's two runs of its mean, so a gain inside the noise takes no more threads.
-int row_threads_pick(const std::vector<int> &arms, const std::vector<std::pair<double, double>> &rate) {
-    size_t best = 0;
-    for (size_t i = 1; i < arms.size(); i++)
-        if (rate[i].first + rate[i].second > rate[best].first + rate[best].second) best = i;
-    for (size_t i = 0; i < best; i++)
-        if ((rate[i].first + rate[i].second) / 2 >= (rate[best].first + rate[best].second) / 2 - fabs(rate[best].first - rate[best].second)) return arms[i];
-    return arms[best];
-}
-
-// cal.row_threads, unless calib.json has it (or STBL_CALIB=0, or no O_DIRECT descriptors: 0 stays): random 4 KiB reads of the experts'
-// segments (the rows' drive, every shard's) on 32 .. 256 threads for 0.1 s each, twice, the second time in the other order, while 16
-// threads read 2 MiB pieces as the pass's expert reads do: a row's latency beside them is what decides how many threads pay. A read that
-// fails leaves it unmeasured. Then into calib.json's entry (read again: STBL_DISK_GBPS's value does not go into the file).
-void calib_row_threads(stbl_model *m, const std::vector<uint64_t> &ckpt_seg, const std::vector<uint64_t> &ckpt_src) {
-    Calib &cal = m->calib;
-    const char *mode = getenv("STBL_CALIB");
-    if (cal.row_threads > 0 || !m->direct || (mode && !strcmp(mode, "0"))) return;
-    std::vector<uint64_t> fsz(m->rfd.size(), 0);
-    for (size_t i = 0; i < fsz.size(); i++)
-        if (struct stat fs; fstat(m->rfd[i], &fs) == 0) fsz[i] = (uint64_t)fs.st_size;
-    std::atomic<bool> bad{false};
-    struct Readers {
-        std::vector<std::thread> th;
-        std::atomic<bool> stop{false};
-        std::atomic<uint64_t> n{0};
-        ~Readers() {
-            stop = true;
-            for (auto &t : th) t.join();
-        }
-    };
-    auto start = [&](Readers &r, int threads, uint64_t len, uint64_t seed) {
-        for (int t = 0; t < threads && !bad; t++) try {
-                r.th.emplace_back([&, len, seed, t] {
-                    uint8_t *buf = (uint8_t *)aligned_alloc(4096, len);
-                    std::mt19937_64 rng(seed + t);
-                    while (buf && !r.stop && !bad) {
-                        const auto [sh, off] = calib_pick<kExpSegs>(rng, len, m->c.layers, m->c.experts, m->xg, ckpt_seg, ckpt_src, fsz);
-                        if (pread(m->rfd[sh], buf, len, (off_t)off) != (ssize_t)len) bad = true;
-                        else r.n++;
-                    }
-                    if (!buf) bad = true;
-                    free(buf);
-                });
-            } catch (const std::system_error &) {  // no more threads here
-                bad = true;
-            }
-    };
-    using Clock = std::chrono::steady_clock;
-    const auto t0 = Clock::now();
-    const std::vector<int> arms = {32, 64, 128, 256};
-    std::vector<std::pair<double, double>> rate(arms.size());
-    double gb = 0, s = 0;
-    {
-        Readers pieces;
-        start(pieces, 16, 2ull << 20, 0x9e0);
-        for (int r = 0; r < 2; r++)
-            for (size_t k = 0; k < arms.size() && !bad; k++) {
-                const size_t i = r ? arms.size() - 1 - k : k;
-                Readers rows;
-                start(rows, arms[i], 4096, 0x40000 + 1000 * (2 * i + r));
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));  // (every thread reading)
-                const uint64_t a = rows.n, p = pieces.n;
-                const auto ta = Clock::now();
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                const double dt = std::chrono::duration<double>(Clock::now() - ta).count();
-                (r ? rate[i].second : rate[i].first) = (rows.n - a) / dt, gb += (pieces.n - p) * (double)(2ull << 20) / 1e9, s += dt;
-            }
-    }
-    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-    if (bad) {
-        fprintf(stderr, "stbl: calib: row threads not measured (a read or a thread failed)\n");
-        return;
-    }
-    cal.row_threads = row_threads_pick(arms, rate);
-    std::string all;
-    for (size_t i = 0; i < arms.size(); i++) {
-        char b[64];
-        snprintf(b, sizeof b, "%s%d %.0f/%.0f", i ? ", " : "", arms[i], rate[i].first / 1e3, rate[i].second / 1e3);
-        all += b;
-    }
-    fprintf(stderr, "stbl: calib: 4 KiB row reads beside expert reads (%.2f GB/s) by threads, thousands a second: %s: %d threads (%.0f ms)\n", gb / s,
-            all.c_str(), cal.row_threads, ms);
-    const std::string path = state_dir() + "/calib.json", key = calib_key(m);
-    Calib kept;
-    if (calib_read(path, key, kept)) kept.row_threads = cal.row_threads, calib_write(path, key, kept);
 }
 
 // GB/s of the BF16 GEMV of [vocab][dim] at w (one position), over 5 launches after one to warm up.

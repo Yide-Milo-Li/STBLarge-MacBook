@@ -61,7 +61,7 @@ void HyRecipe::pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) {
             return r;
         };
         rb.ctx = m, rb.direct = (s.eng_direct & 1) != 0, rb.align = m->dio_align;
-        if (pff_part(kPfpEngram)) rb.threads = pff_engram_threads(rb.threads, m->calib.row_threads);  // STBL_PF_ENGRAM_THREADS
+        if (pff_part(kPfpEngram)) rb.threads = pff_engram_threads(rb.threads);  // STBL_PF_ENGRAM_THREADS
         f.eng_read =pff_part(kPfpEngram) ? pff_row_batch_dedup(rb, f.eng_done.get()) : row_batch_read(rb, f.eng_done.get());  // STBL_PF_PARTS e
     }
     for (int j0 = 0; j0 < n; j0 += S) {
