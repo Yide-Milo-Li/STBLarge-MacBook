@@ -91,7 +91,7 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
     auto confidence = [&](int k, const float *ctx) { return dr->confidence(k, ctx); };
     if (rule) {  // drafts_to_verify step by step: its expected time per token falls to one minimum, so stop at the first rise
         m->dc_b = 0.9 * m->dc_b + 0.1 * since(t_start);
-        m->round_t0 = t_start, m->round_open = true, m->vt_lo = rule->verify_s[0], m->vt_hi = rule->verify_s[kMaxPos - 1];
+        m->round_t0 = t_start, m->round_open = true, m->fit_a = rule->a, m->fit_s = rule->s;
         for (int k = 0; k < n; k++) ids[k] = -1, conf[k] = NAN;
         if (m->draft_forget) {  // STBL_DRAFT_FORGET: the drafter's online calibration fades a round's weight first
             dr->round_start(m);
@@ -102,7 +102,7 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
         const double H = std::max(m->dc_hm - m->dc_m, 0.0), rate = m->rt_tok / m->rt_sec;
         auto score = [&](int nv, double tokens) {  // the rule minimises this over the draft count nv
             const double draft = m->conf_dyn_ver ? m->dc_b + (nv ? H + nv * m->dc_m : 0.0) : rule->draft_s;
-            const double sec = draft + rule->verify_s[std::min(nv, kMaxPos - 1)];  // the verify table's seconds of nv + 1 positions
+            const double sec = draft + rule->a + rule->s * (nv + 1);
             return m->conf_dyn_ver == 2 ? rate * sec - tokens : sec / tokens;
         };
         const DraftCalib &cl = dr->cal;
@@ -197,7 +197,8 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
         const uint64_t rd = m->conf_rounds;
         const int force = rd < m->conf_force.size() ? m->conf_force[rd] : -1;
         if (m->conf_log)  // ... and last the rows the drafts are scored on
-            fprintf(m->conf_log, "R %llu %d %d %.6f %.6f %.6f %.6f %d\n", (unsigned long long)rd, m->pos, n, m->dc_b, H, m->dc_m, best, V);
+            fprintf(m->conf_log, "R %llu %d %d %.6f %.6f %.6f %.6f %.6f %.6f %d\n", (unsigned long long)rd, m->pos, n, rule->a, rule->s,
+                    m->dc_b, H, m->dc_m, best, V);
         for (int k = 0; k < n; k++) {
             conf[k] = confidence(k, hv);
             if (force >= 0 ? k >= force : mg && k == 0 && !(score(1, 1 + p_right(0, conf[0], cl.mg_gate)) < best)) {  // not even then: skip the head
@@ -218,9 +219,7 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
         }
         if (m->conf_log) fprintf(m->conf_log, "N %d\n", nv);
         if (m->leaf && mg && force < 0) {  // core/leaf.h: the runner-up of one draft as a leaf, where it beats the price of a position
-            // (the table's step from nv + 1 to nv + 2 positions; past kMaxPos the leaf does not fit, its last step stands in)
-            const int w = std::min(nv + 2, kMaxPos);
-            const int lf = stbl_leaf_choose(m->leaf, nv, best, m->conf_dyn_ver == 2, rate, rule->verify_s[w - 1] - rule->verify_s[w - 2], m->st);
+            const int lf = stbl_leaf_choose(m->leaf, nv, best, m->conf_dyn_ver == 2, rate, rule->s, m->st);
             int lp0, ld, lt, lc;
             if (m->conf_log && lf && stbl_leaf_get(m->leaf, &lp0, &ld, &lt, &lc)) fprintf(m->conf_log, "L %d %d %.4f\n", ld, lt, stbl_leaf_t(m->leaf));
         }

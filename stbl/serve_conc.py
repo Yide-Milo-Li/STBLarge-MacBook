@@ -36,7 +36,7 @@ from contextlib import contextmanager, nullcontext
 import numpy as np
 
 import model_registry
-from run import batch_share
+from run import VerifyCost
 
 ROUND_START = ("stbl_draft_auto", "stbl_draft")
 # the model types whose recipe has sequence slots: Qwen3.8-Flash-Next (both checkpoints; the BF16 one's experts read from the drive),
@@ -99,6 +99,7 @@ class Sched:
         self.raw, self.m, self.c, self.nslots, self.chunk, self.max_r, self.cols = raw, m, c, slots, chunk, max_r, cols
         self.cv = threading.Condition()
         self.jobs, self.lanes, self.round, self.last_kind = [], set(), None, "prefill"
+        self.cost = {}                  # R -> VerifyCost of the batched forwards of R requests
         self.rates = {1: Rate()}        # 1: single rounds; R: batched rounds of R requests
         self.probe = {}                 # R -> [rounds since the losing choice was measured, the rounds before measuring it again]
         self.events = log               # tests: a list the scheduler appends its rounds, chunks and calls to
@@ -351,12 +352,12 @@ class Sched:
             self.round = rd = Round("batch", lanes)
             for x in lanes:
                 x.phase = "round"
+        a, s = self.cost.setdefault(R, VerifyCost()).fit()
         rem = self.cols - R
         for i, job in enumerate(jobs):
-            _, token, d, conf, verify_s, draft_s = job.args
+            _, token, d, conf, _, _, draft_s = job.args
             cap = -(-rem // (R - i))
-            vs = batch_share(verify_s, R, self.cols - R - rem)  # the members before it already take cols - R - rem draft columns
-            n_d = self.raw.stbl_conc_draft(self.c, job.lane.slot, token, cap, d, conf, vs, draft_s)
+            n_d = self.raw.stbl_conc_draft(self.c, job.lane.slot, token, cap, d, conf, a / R, s, draft_s)
             if n_d < 0:
                 job.lane.err = self.raw.stbl_error(self.m)
                 with self.cv:
@@ -400,8 +401,10 @@ class Sched:
         want = any(j.args[3] for j in jobs)
         big = np.empty((N, self.vocab), np.float32) if want else None
         nx = (ctypes.c_int * N)()
+        t0 = time.time()
         r = self.raw.stbl_conc_step(self.c, R, seqs, (ctypes.c_int * R)(*ns), (ctypes.c_int * N)(*flat),
                                     None if big is None else big.ctypes.data, nx)
+        self.cost.setdefault(R, VerifyCost()).add(N, time.time() - t0)
         err = self.raw.stbl_error(self.m) if r < 0 else b""
         if self.events is not None:
             self.events.append(("batch", [j.lane.slot for j in jobs], ns))
@@ -584,7 +587,7 @@ def conc_engine(srv):
             V, I = ctypes.c_void_p, ctypes.c_int
             for name, (args, res) in {"stbl_conc_open": ([V, I, I], V), "stbl_conc_bind": ([V, I], I), "stbl_conc_seq_pos": ([V, I], I),
                                       "stbl_conc_seq_ctx": ([V, I], I), "stbl_conc_rollback": ([V, I, I], I),
-                                      "stbl_conc_draft": ([V, I, I, I, V, V, V, ctypes.c_double], I),
+                                      "stbl_conc_draft": ([V, I, I, I, V, V, ctypes.c_double, ctypes.c_double, ctypes.c_double], I),
                                       "stbl_conc_step": ([V, I, V, V, V, V, V], I)}.items():
                 try:
                     f = getattr(raw, name)

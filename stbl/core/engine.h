@@ -255,8 +255,7 @@ struct stbl_model {
     // and of a later markov step (moving averages), the rounds' tokens and seconds (decaying sums) and the open round's start
     int conf_dyn_ver = 1, draft_vocab = 0;  // and STBL_DRAFT_VOCAB
     bool conf_margin = true;
-    // + the verify table's seconds at 1 and at kMaxPos positions the last rule round priced with (stbl_close's line)
-    double dc_b = 0.0065, dc_hm = 0.0035, dc_m = 0.0004, rt_tok = 3.2, rt_sec = 0.22, vt_lo = 0, vt_hi = 0;
+    double dc_b = 0.0065, dc_hm = 0.0035, dc_m = 0.0004, rt_tok = 3.2, rt_sec = 0.22, fit_a = 0, fit_s = 0;  // + the caller's last fit
     uint64_t conf_rounds = 0;
     bool round_open = false;
     std::chrono::steady_clock::time_point round_t0;

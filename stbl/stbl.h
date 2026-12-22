@@ -98,20 +98,12 @@ int stbl_slot_pools(const stbl_model *m, int64_t *out, int cap);
 int stbl_draft(stbl_model *m, int token, int *ids, float *conf);
 // STBL_DRAFT_LAZY (default 1; 0 off) at open and no draft measurement on: 1, and stbl_draft_auto is the way to draft.
 int stbl_draft_lazy(const stbl_model *m);
-// stbl_draft with run.py's --conf auto rule (dynamic verification) decided inside (verify_s[w - 1] the seconds of a verify of w positions,
-// w = 1 .. 8: the table stbl_verify_table gives; draft_s seconds per draft): computes the drafts up to the last one worth verifying (none:
-// no output head) and returns their count (0 .. the block), or -1 (verify_s NULL among the errors);
+// stbl_draft with run.py's --conf auto rule (dynamic verification) decided inside (verify seconds ~ a + s * positions, draft_s seconds per draft):
+// computes the drafts up to the last one worth verifying (none: no output head) and returns their count (0 .. the block);
 // ids / conf past them are -1 / NaN (conf is set up to the draft that decided). STBL_CONF_DYN_VER / STBL_CONF_MARGIN (model.cu) change
 // the rule; with STBL_CONF_DYN_VER the engine measures the draft's cost itself and draft_s is unused.
 // STBL_DRAFT_EXT=1 (model.cu): up to the drafter's long block (DSpark: 7), so ids / conf need room for 8.
-int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, const double *verify_s, double draft_s);
-// The verify table (core/verify_table.cu): verify_s[w - 1] = the seconds of a verify forward of w positions, w = 1 .. 8 (cap >= 8),
-// as measured at this model's first run on this machine with this library and kept in verify.json in the state directory
-// (STBL_STATE_DIR, beside calib.json; STBL_CALIB=redo measures again). With nothing kept: when ids holds text (n tokens of real text,
-// a new piece of it fed at every forward: 728 tokens, fewer at a context under 568), measures it there (the sequence then starts
-// over, as after stbl_reset) and keeps it; ids NULL: returns 0 and measures nothing. Returns 8, 0, or -1 (stbl_error: too little
-// text, a context too short, a forward that failed).
-int stbl_verify_table(stbl_model *m, const int *ids, int n, double *verify_s, int cap);
+int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, double s, double draft_s);
 // The draft head's runner-up as a leaf (core/leaf.h; a recipe's switch, e.g. STBL_QW_LEAF): 1 when the last stbl_draft_auto hung one
 // for the forward at the current position, with its depth (1: the runner-up of the first draft) and token, and the caller verifies
 // [token, drafts, leaf]; 0: none. Then stbl_rollback_path in place of stbl_rollback: leaf 1 when the leaf is kept (the drafts before
@@ -216,8 +208,8 @@ void stbl_close(stbl_model *m);
 // stbl_conc_step runs R slots' positions in one verify forward (R distinct slots, ns[i] positions each from the slot's position, at
 // most 8 in all, each slot prefilled first): next[j] the greedy token after column j's position, logits [N][vocab] when not null; each
 // slot's logits are bit for bit those of its own stbl_step_n. stbl_conc_draft / stbl_conc_rollback: a batched round's draft (at most cap
-// drafts, no leaf; verify_s as stbl_draft_auto's: the slot's share of the batch's verify seconds) and rollback of one slot. The slots
-// live as long as the model: stbl_close frees them with it (the handle is not used after).
+// drafts, no leaf) and rollback of one slot. The slots live as long as the model: stbl_close frees them with it (the handle is not
+// used after).
 typedef struct stbl_conc stbl_conc;
 stbl_conc *stbl_conc_open(stbl_model *m, int seqs, int ctx_each);
 int stbl_conc_bind(stbl_conc *c, int seq);
@@ -225,7 +217,7 @@ int stbl_conc_bound(const stbl_conc *c);
 int stbl_conc_slots(const stbl_conc *c);
 int stbl_conc_seq_ctx(const stbl_conc *c, int seq);
 int stbl_conc_seq_pos(const stbl_conc *c, int seq);
-int stbl_conc_draft(stbl_conc *c, int seq, int token, int cap, int *ids, float *conf, const double *verify_s, double draft_s);
+int stbl_conc_draft(stbl_conc *c, int seq, int token, int cap, int *ids, float *conf, double a, double s, double draft_s);
 int stbl_conc_step(stbl_conc *c, int R, const int *seqs, const int *ns, const int *tokens, float *logits, int *next);
 int stbl_conc_rollback(stbl_conc *c, int seq, int keep);
 // A slot's rows of the last batched forward it was in, right after it (before its rollback and any other forward): stbl_top1,

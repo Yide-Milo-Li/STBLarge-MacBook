@@ -96,7 +96,6 @@ class FakeLib:
         self.last_rows, self.logit_at_calls, self.logit_at_shift = None, 0, 0  # logit_at_shift: a counter-example's wrong row
         # stbl_sample_gpu (make_engine(sgpu=True)): calls; counter-examples: the noise at the position + sg_shift, the winner left out
         self.batch_rows, self.sg_calls, self.sg_shift, self.sg_drop = None, 0, 0, False
-        self.vt_kept, self.vt_text = True, 0  # stbl_verify_table: a table kept (as after a first run); the tokens it was measured on
 
     # helpers
     def _fail(self, msg):
@@ -152,23 +151,9 @@ class FakeLib:
         self._write(logits, [z])
         return int(np.argmax(z))
 
-    def stbl_verify_table(self, m, ids, n, sec, cap):
-        """The verify table (core/verify_table.cu): with none kept (vt_kept False: a first run), 0 without text, else measured on
-        the text given (its token count noted in vt_text) and kept."""
-        if not self.vt_kept and not ids:
-            return 0
-        if not self.vt_kept:
-            self.vt_text, self.vt_kept = n, True
-        for w in range(8):
-            sec[w] = 0.07 + 0.02 * w
-        return 8
-
-    def stbl_draft_auto(self, m, token, d, conf, verify_s, draft_s):
+    def stbl_draft_auto(self, m, token, d, conf, a, s, draft_s):
         """Drafts: the greedy continuation after `token`, every fourth position's draft the runner-up (a miss); a count that
-        varies with the position. Hangs a leaf (the first draft's runner-up at depth 1) every leaf_every rounds. No verify
-        table: refused (as the engine)."""
-        if not verify_s:
-            return self._fail("no verify table: give the one stbl_verify_table returns")
+        varies with the position. Hangs a leaf (the first draft's runner-up at depth 1) every leaf_every rounds."""
         self.rounds += 1
         pos = len(self.seq)
         nd = min(self.max_drafts, 1 + pos % 5)
@@ -946,8 +931,8 @@ def check_stop_drafts(ckpt):
         fed, n, dropped = [], [0], [0]  # dropped: forwards without the leaf the round hung
         draft0, step0 = e.lib.stbl_draft_auto, e.lib.stbl_step_n
 
-        def draft(mm, token, d, conf, vs, ds):  # every third round: draft 1 the end token, and a leaf's token the end token
-            nd = draft0(mm, token, d, conf, vs, ds)
+        def draft(mm, token, d, conf, a, s, ds):  # every third round: draft 1 the end token, and a leaf's token the end token
+            nd = draft0(mm, token, d, conf, a, s, ds)
             n[0] += 1
             if n[0] % 3 == 0 and nd >= 3:
                 d[1] = EOS

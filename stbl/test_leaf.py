@@ -48,7 +48,7 @@ sig = {"stbl_open": ([ctypes.c_char_p, I_, I_, ctypes.c_char_p, I_], V_), "stbl_
        "stbl_step_n": ([V_, V_, I_, V_, V_], I_), "stbl_prefill": ([V_, V_, I_, V_], I_), "stbl_rollback": ([V_, I_], I_),
        "stbl_rollback_path": ([V_, I_, I_, I_, I_], I_), "stbl_leaf_test": ([V_, I_, I_, I_], I_), "stbl_leaf_stats": ([V_, V_, I_], I_),
        "stbl_draft_leaf": ([V_, P_(I_), P_(I_)], I_), "stbl_draft": ([V_, I_, V_, V_], I_),
-       "stbl_draft_auto": ([V_, I_, V_, V_, V_, ctypes.c_double], I_), "stbl_reset": ([V_], None),
+       "stbl_draft_auto": ([V_, I_, V_, V_, ctypes.c_double, ctypes.c_double, ctypes.c_double], I_), "stbl_reset": ([V_], None),
        "stbl_pos": ([V_], I_), "stbl_state_size": ([V_], ctypes.c_size_t), "stbl_state_save": ([V_, V_, ctypes.c_size_t], ctypes.c_int64),
        "stbl_state_load": ([V_, V_, ctypes.c_size_t], I_), "stbl_close": ([V_], None)}
 for k, (args, res) in sig.items():
@@ -127,9 +127,6 @@ def bits(x):
     return np.ascontiguousarray(x).view(np.uint32)
 
 
-PRICE = (ctypes.c_double * 8)(*[0.032 + 0.004 * w for w in range(1, 9)])  # a fixed verify table: 32 ms + 4 ms a position
-
-
 def rule_rounds(first, n_rounds):
     """n_rounds rounds as bench_suite.py runs them (stbl_draft_auto with a fixed price, the leaf, stbl_rollback_path): their tokens."""
     out, leaves, kept = [first], 0, 0
@@ -137,7 +134,7 @@ def rule_rounds(first, n_rounds):
         if out[-1] in eos_ids:
             break
         d, conf = (ctypes.c_int * 8)(), (ctypes.c_float * 8)()
-        n_d = ck(lib.stbl_draft_auto(m, out[-1], d, conf, PRICE, 0.003))
+        n_d = ck(lib.stbl_draft_auto(m, out[-1], d, conf, 0.032, 0.004, 0.003))
         ld, lt = ctypes.c_int(0), ctypes.c_int(-1)
         leaf = lib.stbl_draft_leaf(m, ctypes.byref(ld), ctypes.byref(lt)) == 1
         _, g = fwd([out[-1]] + list(d)[:n_d] + ([lt.value] if leaf else []))

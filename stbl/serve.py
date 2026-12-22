@@ -124,7 +124,7 @@ import vision_np  # noqa: E402
 import model_registry  # noqa: E402
 import run  # noqa: E402
 import backends  # noqa: E402
-from run import CKPT, Tok, apply_reserve, before_stop, drafts_to_verify, reserve_arg, use_model, verify_table  # noqa: E402
+from run import CKPT, Tok, VerifyCost, apply_reserve, before_stop, drafts_to_verify, reserve_arg, use_model  # noqa: E402
 
 GiB = 1 << 30
 LIST_MAX = gen_opts.LIST_MAX  # the most stop strings (and bad_words) a request gives: each is looked at for every token
@@ -821,7 +821,7 @@ class Engine:
         sig = {"stbl_open": ([ctypes.c_char_p, I, I, ctypes.c_char_p, I], V), "stbl_vocab": ([V], I),
                "stbl_error": ([V], ctypes.c_char_p), "stbl_stats": ([V, P(U64), P(U64)], None),
                "stbl_step_n": ([V, V, I, V, V], I), "stbl_rollback": ([V, I], I), "stbl_draft": ([V, I, V, V], I),
-               "stbl_draft_lazy": ([V], I), "stbl_draft_auto": ([V, I, V, V, V, ctypes.c_double], I),
+               "stbl_draft_lazy": ([V], I), "stbl_draft_auto": ([V, I, V, V, ctypes.c_double, ctypes.c_double, ctypes.c_double], I),
                "stbl_head_screen_mode": ([V], I), "stbl_prefill": ([V, V, I, V], I), "stbl_reset": ([V], None),
                "stbl_close": ([V], None), "stbl_state_size": ([V], ctypes.c_size_t),
                "stbl_state_save": ([V, V, ctypes.c_size_t], ctypes.c_int64), "stbl_state_load": ([V, V, ctypes.c_size_t], I),
@@ -882,7 +882,6 @@ class Engine:
         self.vocab = lib.stbl_vocab(self.m)
         dsp = os.environ.get("STBL_DSPARK", "")
         self.draft = dsp not in ("", "0")  # the draft head loaded (core/engine_load.cu: STBL_DSPARK set and not 0)
-        self.verify_s = verify_table(lib, self.m, self.tok) if self.draft else None  # the draft rule's verify seconds (run.py)
         self.lazy = bool(lib.stbl_draft_lazy(self.m))
         self.screen = lib.stbl_head_screen_mode(self.m) == 1
         self.sg_cap = self.sgpu(self.m, 0, None, 0, 0, 1.0, 0, None, None, None, None, None) if self.sgpu else -2
@@ -1415,7 +1414,7 @@ class Engine:
         if todo:
             self.vis.done(self.pos())  # their features are in the caches now
         h0, m0 = self.misses()
-        passes, draft_avg = 0, 0.022
+        passes, cost, draft_avg = 0, VerifyCost(), 0.022
         self.turn_prompt = (pos0 + len(feed), pos0 - fed_before)  # (prompt tokens, cached), for a stream's first event
         if emit:
             emit(out)
@@ -1431,7 +1430,7 @@ class Engine:
             d, conf = (ctypes.c_int * 8)(), (ctypes.c_float * 8)()  # 8: the most a round gives (STBL_DRAFT_EXT)
             t1 = time.time()
             if self.lazy:
-                n_d = self.check(self.lib.stbl_draft_auto(self.m, out[-1], d, conf, self.verify_s, draft_avg))
+                n_d = self.check(self.lib.stbl_draft_auto(self.m, out[-1], d, conf, *cost.fit(), draft_avg))
                 t2 = time.time()
                 draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
             elif not self.draft:  # no draft head: one token a forward
@@ -1440,13 +1439,14 @@ class Engine:
                 nb = self.check(self.lib.stbl_draft(self.m, out[-1], d, conf))  # the drafter's block
                 t2 = time.time()
                 draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
-                n_d = drafts_to_verify(list(conf)[:nb], self.verify_s, draft_avg)
+                n_d = drafts_to_verify(list(conf)[:nb], cost, draft_avg)
             ld, lt = ctypes.c_int(0), ctypes.c_int(-1)  # the leaf the round hung (core/leaf.h): verify [token, drafts, leaf]
             leaf = self.lazy and self.lib.stbl_draft_leaf(self.m, ctypes.byref(ld), ctypes.byref(lt)) == 1
             if (n_s := before_stop(d, n_d, ends)) < n_d or leaf and lt.value in ends:  # as run.py: nothing fed from an end token on
                 n_d, leaf = n_s, False
             toks = [out[-1]] + list(d)[:n_d] + ([lt.value] if leaf else [])
             g = self.step_n(toks) if ch is None else step_ch(toks, ch, n_d, leaf, ld.value)
+            cost.add(n_d + 1 + leaf, time.time() - t2)
             k = 0
             while k < n_d and d[k] == g[k]:
                 k += 1

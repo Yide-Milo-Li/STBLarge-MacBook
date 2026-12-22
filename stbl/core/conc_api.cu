@@ -29,7 +29,7 @@ int stbl_conc_seq_pos(const stbl_conc *c, int seq) { return seq >= 0 && seq < c-
 
 // A batched round's draft for slot seq: stbl_draft_auto with at most cap drafts, no leaf (core/leaf.h keeps one round's state, and several
 // drafts precede the batched forward) and the model's per-round reads off (ConcOps::round). cap 0: none (its pending positions flushed).
-int stbl_conc_draft(stbl_conc *c, int seq, int token, int cap, int *ids, float *conf, const double *verify_s, double draft_s) {
+int stbl_conc_draft(stbl_conc *c, int seq, int token, int cap, int *ids, float *conf, double a, double s, double draft_s) {
     stbl_model *m = c->m;
     StblLeaf *leaf = nullptr;
     try {
@@ -42,8 +42,7 @@ int stbl_conc_draft(stbl_conc *c, int seq, int token, int cap, int *ids, float *
         if (cap < 1) {
             reads_call(m, [&] { m->drafter->flush(m); });
         } else {
-            if (!verify_s) throw std::runtime_error("no verify table: give the one stbl_verify_table returns");
-            const DraftRule rule{verify_s, draft_s};
+            const DraftRule rule{a, s, draft_s};
             const int X = m->drafter->cal.ext;
             const int n = m->draft_ext && m->ext_next && m->pos + X <= m->ctx ? X : m->drafter->block();
             r = reads_call(m, [&] { return draft(m, token, ids, conf, &rule, std::min(n, cap)); });

@@ -1,8 +1,8 @@
 """Several requests at once on one loaded model: the engine's sequence slots (stbl.h stbl_conc_*) and a scheduler over them: test_conc.py's
 reference scheduler (its ids and --speed checks). serve --parallel has its own (serve_conc.py); nothing else imports this file.
 
-Scheduler(..., slots=R, ctx_each=CTX, verify_s=T): R slots, slot 0 the load's own sequence (the load's context), the others CTX positions each
-(default 32768, at most the load's); T the model's verify table (run.verify_table).
+Scheduler(..., slots=R, ctx_each=CTX): R slots, slot 0 the load's own sequence (the load's context), the others CTX positions each (default
+32768, at most the load's).
 
 A request (Req) holds a slot from its first prefill chunk to its end: its prompt is prefilled in chunks (`chunk` tokens, default 512)
 between rounds, then it decodes in rounds. Each scheduler step does one unit of work and returns:
@@ -14,8 +14,9 @@ between rounds, then it decodes in rounds. Each scheduler step does one unit of 
       handed out in turn, a share a request leaves unused going to the ones after it; no leaf), one verify forward of every request's
       positions (stbl_conc_step), then each request's accepted tokens and rollback (stbl_conc_rollback).
 Every request's tokens are those it would get alone (greedy: bit for bit; a Choice's picks come from the same logits): a batched forward
-gives each sequence the logits of its own forward. The draft counts follow each request's own rule; it prices them with the verify table
-(verify_s, run.verify_table) by the batch's columns, each request paying its share (run.batch_share; R = 1: the table, as serve.py).
+gives each sequence the logits of its own forward. The draft counts follow each request's own rule; the verify cost line it prices
+them with is fitted per batch size R (seconds ~ a_R + s_R x columns over the batched forwards of R requests) and each request pays
+a_R / R and s_R (R = 1: the single path's own line, as serve.py's).
 
 Req.phase is "queued" (no slot yet; queue_pos its place), "prefill" (prefilled / len(feed) tokens fed), "decode" or "done"; the
 scheduler calls on_progress(req) after each unit of work that touched it (a server sends its heartbeat bytes from there).
@@ -27,7 +28,7 @@ from collections import deque
 
 import numpy as np
 
-from run import batch_share, before_stop
+from run import VerifyCost, before_stop
 
 
 def bind_lib(lib):
@@ -35,12 +36,12 @@ def bind_lib(lib):
     V, I, D, P = ctypes.c_void_p, ctypes.c_int, ctypes.c_double, ctypes.POINTER
     sig = {"stbl_conc_open": ([V, I, I], V), "stbl_conc_bind": ([V, I], I), "stbl_conc_bound": ([V], I), "stbl_conc_slots": ([V], I),
            "stbl_conc_seq_ctx": ([V, I], I), "stbl_conc_seq_pos": ([V, I], I),
-           "stbl_conc_draft": ([V, I, I, I, V, V, V, D], I), "stbl_conc_step": ([V, I, V, V, V, V, V], I),
+           "stbl_conc_draft": ([V, I, I, I, V, V, D, D, D], I), "stbl_conc_step": ([V, I, V, V, V, V, V], I),
            "stbl_conc_rollback": ([V, I, I], I),
            # the single-sequence entry points the scheduler calls on a bound slot
            "stbl_vocab": ([V], I), "stbl_error": ([V], ctypes.c_char_p), "stbl_draft_lazy": ([V], I), "stbl_reset": ([V], None),
            "stbl_prefill": ([V, V, I, V], I), "stbl_step_n": ([V, V, I, V, V], I),
-           "stbl_draft_auto": ([V, I, V, V, V, D], I), "stbl_draft_leaf": ([V, P(I), P(I)], I),
+           "stbl_draft_auto": ([V, I, V, V, D, D, D], I), "stbl_draft_leaf": ([V, P(I), P(I)], I),
            "stbl_rollback_path": ([V, I, I, I, I], I), "stbl_stats": ([V, P(ctypes.c_uint64), P(ctypes.c_uint64)], None)}
     for name, (args, res) in sig.items():
         f = getattr(lib, name)
@@ -59,7 +60,7 @@ class Req:
         self.choice, self.stopper, self.emit, self.alive, self.tag = choice, stopper, emit, alive, tag
         self.want_slot, self.slot = slot, None  # want_slot: a given slot (its sequence goes on), else any free one
         self.phase, self.prefilled, self.queue_pos, self.out, self.stopped = "queued", 0, 0, [], None
-        self.draft_avg = 0.022  # the single-path rounds' draft seconds (serve.py's)
+        self.cost, self.draft_avg = VerifyCost(), 0.022  # the single-path rounds' line (serve.py's)
         self.t_submit, self.t_first, self.t_done, self.t_decode0 = time.time(), None, None, None
         self.rounds, self.batched_rounds = 0, 0
 
@@ -69,8 +70,8 @@ class Req:
 
 
 class Scheduler:
-    def __init__(self, lib, m, slots, ctx_each=32768, mode="batch", chunk=512, on_progress=None, record=None, *, verify_s):
-        self.lib, self.m, self.verify_s = bind_lib(lib), m, verify_s  # verify_s: the model's verify table (run.verify_table)
+    def __init__(self, lib, m, slots, ctx_each=32768, mode="batch", chunk=512, on_progress=None, record=None):
+        self.lib, self.m = bind_lib(lib), m
         self.c = lib.stbl_conc_open(m, slots, ctx_each)
         if not self.c:
             raise RuntimeError(f"stbl_conc_open: {lib.stbl_error(m).decode()}")
@@ -79,6 +80,7 @@ class Scheduler:
         self.lazy = bool(lib.stbl_draft_lazy(m))
         self.queue, self.active, self.free = deque(), [], list(range(slots))
         self.turn = 0            # whose turn: the decode rounds and the prefill chunks take turns; the batch's start rotates
+        self.cost = {}           # R -> VerifyCost of the batched forwards of R requests
         self.logits = np.empty(self.vocab, np.float32)
         self.prefill_first = False  # True: every prompt prefilled before any decode round (measurements: the requests decode together)
 
@@ -210,7 +212,7 @@ class Scheduler:
         self.bind(r.slot)
         d, conf = (ctypes.c_int * 8)(), (ctypes.c_float * 8)()
         t1 = time.time()
-        n_d = self.check(lib.stbl_draft_auto(m, r.out[-1], d, conf, self.verify_s, r.draft_avg))
+        n_d = self.check(lib.stbl_draft_auto(m, r.out[-1], d, conf, *r.cost.fit(), r.draft_avg))
         t2 = time.time()
         r.draft_avg = 0.9 * r.draft_avg + 0.1 * (t2 - t1)
         ld, lt = ctypes.c_int(0), ctypes.c_int(-1)
@@ -225,6 +227,7 @@ class Scheduler:
         self.check(lib.stbl_step_n(m, arr, len(toks), None if buf is None else buf.ctypes.data, nx))
         t3 = time.time()
         g = r.choice.round(buf, toks, n_d, leaf, ld.value, p, list(nx)) if r.choice is not None else list(nx)
+        r.cost.add(len(toks), t3 - t2)
         gk, k, keep, kept = self.accept(r, toks, n_d, leaf, ld.value, g, None)
         self.check(lib.stbl_rollback_path(m, keep, int(kept and keep == len(gk)), k, g[k] if k < n_d else -1))
         self.rec("single", [r], [len(toks)], t2 - t1, t3 - t2, self.hits() - h0, [keep])
@@ -235,14 +238,15 @@ class Scheduler:
         R = min(len(dec), 8)
         start = self.turn // 2 % len(dec)
         reqs = (dec[start:] + dec[:start])[:R]
+        cost = self.cost.setdefault(R, VerifyCost())
+        a, s = cost.fit()
         rem, cols = 8 - R, []
         t1 = time.time()
         for i, r in enumerate(reqs):
             cap = -(-rem // (R - i))
             d, conf = (ctypes.c_int * 8)(), (ctypes.c_float * 8)()
             t0 = time.time()
-            vs = batch_share(self.verify_s, R, 8 - R - rem)  # the drafts of the requests before it already take 8 - R - rem columns
-            n_d = self.check(lib.stbl_conc_draft(self.c, r.slot, r.out[-1], cap, d, conf, vs, r.draft_avg))
+            n_d = self.check(lib.stbl_conc_draft(self.c, r.slot, r.out[-1], cap, d, conf, a / R, s, r.draft_avg))
             n_d = before_stop(d, n_d, self.ends(r))  # the columns from an end token on go to the requests after it
             r.draft_avg = 0.9 * r.draft_avg + 0.1 * (time.time() - t0)
             rem -= n_d
@@ -260,6 +264,7 @@ class Scheduler:
         h0 = self.hits()
         self.check(lib.stbl_conc_step(self.c, R, seqs, nsa, arr, None if buf is None else buf.ctypes.data, nx))
         t3 = time.time()
+        cost.add(N, t3 - t2)
         nx, col, keeps = list(nx), 0, []
         for i, r in enumerate(reqs):
             n = ns[i]

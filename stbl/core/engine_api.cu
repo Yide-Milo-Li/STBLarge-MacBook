@@ -232,11 +232,10 @@ int stbl_top1(const stbl_model *m, float *out) {
 
 int stbl_draft_lazy(const stbl_model *m) { return m->drafter && m->draft_lazy; }
 
-int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, const double *verify_s, double draft_s) {
+int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, double s, double draft_s) {
     try {
-        const DraftRule rule{verify_s, draft_s};
+        const DraftRule rule{a, s, draft_s};
         if (!m->drafter) throw std::runtime_error("no draft head loaded (STBL_DSPARK)");
-        if (!verify_s) throw std::runtime_error("no verify table: give the one stbl_verify_table returns");
         const int X = m->drafter->cal.ext;  // STBL_DRAFT_EXT's long block
         int n = m->draft_ext && m->ext_next && m->pos + X <= m->ctx ? X : m->drafter->block();
         if (m->conf_rounds < m->conf_force_blk.size() && m->conf_force_blk[m->conf_rounds] > 0 && m->pos + X <= m->ctx)
@@ -429,8 +428,8 @@ void stbl_close(stbl_model *m) {
     if (m && m->guess_log) fclose(m->guess_log);
     if (m && m->conf_rounds)
         fprintf(stderr, "stbl: conf auto: draft blocks %.2f ms, first draft (output head + markov) %.2f ms, later markov step "
-                "%.2f ms; rate %.2f tok/s over the last rounds; verify table %.1f .. %.1f ms over 1 .. %d positions\n", m->dc_b * 1e3,
-                m->dc_hm * 1e3, m->dc_m * 1e3, m->rt_tok / m->rt_sec, m->vt_lo * 1e3, m->vt_hi * 1e3, kMaxPos);
+                "%.2f ms; rate %.2f tok/s over the last rounds; verify fit %.1f + %.1f ms x positions\n", m->dc_b * 1e3, m->dc_hm * 1e3,
+                m->dc_m * 1e3, m->rt_tok / m->rt_sec, m->fit_a * 1e3, m->fit_s * 1e3);
     if (m && m->dcal)
         fprintf(stderr, "stbl: draft cal: %.0f labels, curve %.4f + %.4f margin (from %.4f + %.4f): p at margin 0 / 2 / 4 %.3f / %.3f / %.3f\n",
                 m->dcal->labels, m->dcal->w1, m->dcal->w2, m->dcal->p1, m->dcal->p2, 1 / (1 + exp(-m->dcal->w1)),
