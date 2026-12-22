@@ -34,7 +34,7 @@ Each mode is the one before it and one part more.
 | 3 | the BF16 matrices (BF16, wv12, F11) as BF16 GEMMs in place of FP32 ones | all |
 | 4 | the attention and the routed experts on the tensor cores | DeepSeek-V4.1, Hy4, Qwen3.8, Qwen4-35B-A3B |
 | 5 | the product that gives the mHC mixing coefficients, as a strict FP32 GEMM | DeepSeek-V4.1 |
-| 6 | the attention indexer's scores on BF16 MMAs | DeepSeek-V4.1 |
+| 6 | the attention indexer's scores on FP4 MMAs, from the 4-bit codes of its queries and keys; on a long prompt, the layers that score only chosen blocks of positions use BF16 MMAs | DeepSeek-V4.1 |
 | 7 | the FP8 linears on block-scaled FP8 MMAs, from the weights' own codes and scales | DeepSeek-V4.1 |
 | 8 | the mHC product and its sum of squares in the pass over the residual stream | DeepSeek-V4.1 |
 | 9 | the attention as an online softmax | DeepSeek-V4.1 |
