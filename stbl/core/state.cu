@@ -59,7 +59,7 @@ size_t state_size(stbl_model *m, int64_t pos, int64_t ver = kStateVer) {
 }
 
 // Zeroes in a saved copy (o: its first block) the rows this sequence never wrote: the buffers are not cleared between sequences, so
-// they hold an earlier one's. Only the host copy changes, and none of these rows has a reader:
+// they hold an earlier one's. Only the host copy changes, and the main model reads none of these rows:
 //   a ring's or a slot's from pos on while pos is below its rows (readers stop at position 0; a slot group is read once it is whole);
 //   an appended row of `per` positions that pos has not completed (read once complete, and written whole then);
 //   a recurrent state at position 0 (the recipe zeroes it when position 0 begins);
