@@ -63,7 +63,9 @@ class ServerLibrary(Library):
 
 def zero_drafts(root):
     fmt = SimpleNamespace(encode_ids=lambda *args: [10, 11, 12])
-    with patch.object(run_module, "Tok", Tok), patch.object(run_module, "raise_memlock"), \
+    # Select the stand-in before run.py checks for an installed backend on this host.
+    with patch.object(run_module.backends, "choose", return_value=API), \
+            patch.object(run_module, "Tok", Tok), patch.object(run_module, "raise_memlock"), \
             patch.object(run_module.model_registry, "Format", return_value=fmt):
         results = []
         for options in ([], ["--spec"]):
