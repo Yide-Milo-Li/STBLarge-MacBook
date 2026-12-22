@@ -129,9 +129,7 @@ std::future<void> row_batch_read(const RowBatch &b, std::atomic<uint8_t> *done) 
             }
             free(bounce);
         };
-        std::vector<std::thread> pool;
-        for (int t = 0; t < b.threads; t++) pool.emplace_back(work);
-        for (auto &t : pool) t.join();
+        run_pool(b.threads, work);
         if (!ok) throw std::runtime_error("row read failed");
     });
 }
