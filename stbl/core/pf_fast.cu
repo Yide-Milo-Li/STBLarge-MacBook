@@ -20,9 +20,9 @@
 // ops/pf_hcfold.cu), 9 the attention as an online softmax (o), 10 every model's layer router as a GEMM (b: BF16, FP32 on an F32 router),
 // 11 the routed experts cut to the ones the pass reads anyway (1), 12 the prefill's index picks cut to a top 256 (3).
 // Every mode, 0 too, also takes the parts that change no output bit of the mode (p from 1, k and c with a, u, w, e, y, h, j, t, l, r, s, P, S,
-// B, R, Q, H, W, D, J, T, C, X, K, G, U, A, E, N, Y, L: kPfEng; each acts where what it sits on is on, so mode 0 runs u, w, e, y, l, H, C and U,
-// and E starts at mode 7, N and Y at 8, L at 9). No mode takes Z by itself: by its letter (STBL_PF_PARTS, from mode 3), or in every mode by
-// STBL_PF_CED=1 or 2 (0: off, its letter or not).
+// B, R, Q, H, W, D, J, T, C, X, K, G, U, A, E, N, Y, L: kPfEng; each acts where what it sits on is on, so mode 0 runs u, w, e, y, l, H and U,
+// and C starts at mode 1, E at 7, N and Y at 8, L at 9). No mode takes Z by itself: by its letter (STBL_PF_PARTS, from mode 3), or in every mode
+// by STBL_PF_CED=1 or 2 (0: off, its letter or not).
 // STBL_PF_PARTS=<letters> (with STBL_PF_FAST 3 or more): exactly these parts on top of mode 3's dense linears, whatever the mode;
 // STBL_PF_PLAIN=<letters>: the mode's (or STBL_PF_PARTS's) parts less these (to take one apart).
 // The parts 1 and 3 change which terms the output has, not only their precision or order: 1 the routed experts of every MoE model
@@ -100,7 +100,8 @@ enum : uint64_t {
     kPfpAttnEnc = (uint64_t)1 << 45,   // L: with A, its end writes h's codes, no pass over the output (kernels_pfattn4.cu; every bit)
 };
 constexpr char kPfLetters[] = "axmpikncofbuweyhjtlrsPS-BRQHW13DJTCXZKGUAE4NYL";
-// The parts that change no output bit of what they sit on: in every mode, 0 too (STBL_PF_PLAIN takes any of them away).
+// The parts that change no output bit of what they sit on: in every mode, 0 too (C from mode 1: core/prefill_pass.cu
+// pf_cone_mode; STBL_PF_PLAIN takes any of them away).
 constexpr uint64_t kPfEng = kPfpFuse | kPfpWin2 | kPfpEngram | kPfpEmbRows | kPfpOutCodes | kPfpEnc1 | kPfpFoldHb | kPfpLast | kPfpXr | kPfpXs | kPfpHbPiece |
                            kPfpOnStaged | kPfpStream16 | kPfpIn16 | kPfpEncQ | kPfpHostTop | kPfpMx8w | kPfpW16 | kPfpX16 | kPfpMx8d | kPfpCone | kPfpKxr |
                            kPfpAttn2 | kPfpFold2 | kPfpSumBack | kPfpAttn3 | kPfpEncPass | kPfpNoT0 | kPfpPostNext | kPfpAttnEnc;

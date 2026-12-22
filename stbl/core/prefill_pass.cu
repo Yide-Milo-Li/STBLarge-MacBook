@@ -49,8 +49,9 @@ int pf_read_from(stbl_model *m, const PfState &p, int il, int n, bool split) {
 }
 
 // STBL_PF_PARTS C: 0 off; 2 each layer only the rows read later, the rows of a sub-chunk run only for the window of the rows after it through
-// pf_split_ctx (the recipe's, when it has one; else through pf_front, its calls as they are).
-int pf_cone_mode() { return pff_part(kPfpCone) ? 2 : 0; }
+// pf_split_ctx (the recipe's, when it has one; else through pf_front, its calls as they are). In mode 0 every row is computed: the experts of
+// the rows C leaves out are not read, and the decode after a long prompt would miss them in the later layers.
+int pf_cone_mode() { return pff_part(kPfpCone) && pff_mode() > 0 ? 2 : 0; }
 // STBL_PF_PARTS Z (or STBL_PF_CED, in every mode; changes the output): 0 off; 1 or 2 the layers Recipe::pf_trunc gives for it only on a
 // request's last rows, their windows from the first of them (the cone's rows, so C's plan with or without C).
 int pf_ced_mode() {
