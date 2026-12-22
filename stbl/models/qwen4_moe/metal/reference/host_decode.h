@@ -83,6 +83,8 @@ struct StepResult {
     int32_t next = -1;             // the first largest logit
 };
 
+struct PrefillPlan;
+
 // The first largest of `vocab` BF16 logits, -1 when one is not finite.
 int32_t greedy_token(const uint16_t *logits, size_t vocab);
 
@@ -110,6 +112,12 @@ public:
     bool forward(const int64_t *tokens, size_t count, std::vector<StepResult> &out, StageSink *sink, std::string &err);
     bool rollback(size_t keep, std::string &err);
     void commit();  // end a prefill without leaving a reversible suffix
+
+    // One committed layer-major pass. The budget covers pass buffers, excluding the
+    // returned logits, decoder state and individual operators' private temporaries.
+    size_t prefill_scratch(size_t count, const PrefillPlan &plan) const;
+    bool prefill(const int64_t *tokens, size_t count, PrefillPlan &plan, std::vector<StepResult> &out,
+                 StageSink *sink, std::string &err);
 
     // Draft after the newest predicted token. A null price requests a full block.
     // A new round commits the previous forward's kept prefix.
