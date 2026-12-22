@@ -184,6 +184,9 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots) {
     probe.shape.routed.num_experts = s.experts, probe.shape.routed.top_k = s.top_k;
     probe.shape.shared_inter = static_cast<int32_t>(s.shared_inter);
     F11Policy::selected(*m->disp).bind(probe);
+    if (!fixture && probe.gate_up_variant.decode == kF11ControlVariant.decode)
+        fprintf(stderr, "stbl: %s with these Metal settings is not the profile the faster F11 kernels were qualified on: "
+                        "experts run the scalar kernels, with the same results\n", m->disp->device_caps().name.c_str());
 
     ExpertStreamConfig stream_config;
     stream_config.shape = probe.shape.routed;
