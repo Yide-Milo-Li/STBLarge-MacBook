@@ -24,9 +24,9 @@ KERNELS ?= $(COMPUTE_DIR)/kernels.metal
 M6_SECONDS ?= 600
 REPORT_JSON := $(DOCS_DIR)/phase3-m5pro-probe.json
 
-PROBE_HDRS := $(COMPUTE_DIR)/benchmark_lock.h $(BENCH_DIR)/phase3_probe_common.h \
-	$(BENCH_DIR)/phase3_probe_m1_m5_m6.h \
-	$(BENCH_DIR)/phase3_probe_m2_m3_m4.h
+# Every header a source here may include, so an edit to one rebuilds the probe.
+PROBE_HDRS := $(wildcard $(BENCH_DIR)/phase3_probe_*.h $(COMPUTE_DIR)/*.h $(WEIGHTS_DIR)/*.h $(QWEN4_METAL_DIR)/*.h \
+	$(STBL_DIR)/core/*.h $(STBL_DIR)/*.h $(TEST_COMPUTE_DIR)/report.h $(TEST_COMPUTE_DIR)/host_env.h)
 
 PROBE_SRCS := $(COMPUTE_DIR)/reference.cpp $(COMPUTE_DIR)/validate.cpp \
 	$(QWEN4_METAL_DIR)/routed_plan.cpp \
@@ -46,10 +46,10 @@ all: build
 $(BUILD_DIR):
 	@mkdir -p "$@"
 
-$(BUILD_DIR)/probe_dispatcher.o: $(COMPUTE_DIR)/dispatcher.mm $(COMPUTE_DIR)/dispatcher.h $(COMPUTE_DIR)/types.h $(COMPUTE_DIR)/validate.h probe.mk | $(BUILD_DIR)
+$(BUILD_DIR)/probe_dispatcher.o: $(COMPUTE_DIR)/dispatcher.mm $(PROBE_HDRS) probe.mk | $(BUILD_DIR)
 	$(CXX) $(OBJCXX_FLAGS) -c "$(COMPUTE_DIR)/dispatcher.mm" -o "$@"
 
-$(BUILD_DIR)/probe_host_env.o: $(TEST_COMPUTE_DIR)/host_env.mm $(TEST_COMPUTE_DIR)/host_env.h probe.mk | $(BUILD_DIR)
+$(BUILD_DIR)/probe_host_env.o: $(TEST_COMPUTE_DIR)/host_env.mm $(TEST_COMPUTE_DIR)/host_env.h $(TEST_COMPUTE_DIR)/report.h probe.mk | $(BUILD_DIR)
 	$(CXX) $(OBJCXX_FLAGS) -c "$(TEST_COMPUTE_DIR)/host_env.mm" -o "$@"
 
 $(BUILD_DIR)/phase3_bench: $(BENCH_DIR)/phase3_bench.mm $(PROBE_HDRS) $(PROBE_SRCS) $(BUILD_DIR)/probe_dispatcher.o $(BUILD_DIR)/probe_host_env.o probe.mk | $(BUILD_DIR)
