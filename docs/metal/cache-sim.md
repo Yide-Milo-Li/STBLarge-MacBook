@@ -195,8 +195,10 @@ Each run also lists the same counts per layer. The report names no local path.
 The policies, prefetch modes and capacities were compared on the three real
 traces of the [decode report](phase4-m5pro-decode.md#the-traces). The
 [candidates report](phase4-cache-candidates.md) keeps LRU and no prefetch and
-names one change to test on the device, 6,144 slots in place of 5,120. That
-comparison of whole decodes is still open. Synthetic traces test the mechanics
+names one change to test on the device, 6,144 slots in place of 5,120. The
+[device comparison](phase4-device-comparison.md) measured the simulated misses
+and about 70% of the expected gain. The default stays at 5,120 because of the
+memory pressure at 6,144. Synthetic traces test the mechanics
 only.
 
 Token times on real routes are measured in the decode report. An estimate for a

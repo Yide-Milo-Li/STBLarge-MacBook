@@ -44,7 +44,8 @@ if step.get("exit"):
     sys.exit(step["exit"])
 open(value("--digest"), "w").write(step.get("digest", "0 1 2 abc\n"))
 assert value("--mode") == "time"
-print(f"decode open pair gd layers 4 capacity 24 readers {readers} context 64 weights_bytes 1 work_bytes 2 state_bytes 3 open_s 0.5 mock")
+print(f"decode open pair gd layers 4 capacity 24 readers {readers} context 64 weights_bytes 1 work_bytes 2 state_bytes 3 open_s 0.5 slot_crc parallel mock")
+print("decode tokens 40 forced 8 prompt 8 compared 32 agreed 30 first_difference 21 last_prediction 5")
 print("decode cache lookups 640 hits 88 prefetch_hits 0 misses 552 stalled_layers 160 read_bytes 2414739456 evictions 528 peak_pinned 4 quarantined 0")
 windows = [argv[i + 1] for i, x in enumerate(argv) if x == "--window"]
 for w, median in zip(windows, step["medians"]):
@@ -141,7 +142,8 @@ def main():
     with open(sys.executable, "rb") as f:  # the program of this command is the stand-in's interpreter
         expect(report["program_sha256"] == hashlib.sha256(f.read()).hexdigest() and "local_changes" in report["environment"], "what ran")
     first = report["runs"][0]
-    expect(first["open"] == {"pair": "gd", "capacity": 24, "readers": 8} and first["cache"]["misses"] == 552 and
+    expect(first["open"] == {"pair": "gd", "capacity": 24, "readers": 8, "slot_crc": "parallel"} and
+           first["ids"] == {"compared": 32, "agreed": 30, "first_difference": 21} and first["cache"]["misses"] == 552 and
            first["windows"]["cold"]["from"] == 0 and first["windows"]["cold"]["to"] == 20 and first["windows"]["steady"]["to"] == 0, "a run's settings")
     w = first["windows"]["steady"]
     expect(w["wall_ms"] == {"median": 45.0, "mean": 45.9, "p95": 54.0, "p99": 75.0} and w["gpu_ms"] == {"median": 29.0, "mean": 29.5005} and
