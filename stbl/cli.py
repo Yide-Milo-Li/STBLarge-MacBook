@@ -676,7 +676,8 @@ def chat(argv):
     ap.add_argument("--log", action="store_true", help="show the engine's own lines here (on a terminal they go to run.log beside "
                     "the history file by default)")
     ap.add_argument("--prefill-chunk-s", type=float, default=3.0, metavar="S",
-                    help="a long prompt goes in pieces of about S seconds, so Ctrl+C stops it within about S seconds; the output is "
+                    help="a long prompt goes in pieces of about S seconds, so Ctrl+C stops it at the next piece (a model whose "
+                    "experts are read from the drive: pieces of at least 2048 tokens, which can take longer); the output is "
                     "the same as one call, and each piece adds a fixed part of a prefill pass (0: one call)")
     backends.add_args(ap)
     ap.add_argument("--state-dir", default=os.path.expanduser("~/.cache/stblarge"))
