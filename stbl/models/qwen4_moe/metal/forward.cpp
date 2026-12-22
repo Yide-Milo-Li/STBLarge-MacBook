@@ -1,5 +1,6 @@
 #include "models/qwen4_moe/metal/decoder.h"
 
+#include "models/qwen4_moe/metal/forward_profile.h"
 #include "models/qwen4_moe/metal/gdn_columns.h"
 #include "models/qwen4_moe/metal/mtp_decoder.h"
 #include "models/qwen4_moe/metal/ple_columns.h"
@@ -56,6 +57,7 @@ bool Qwen4Decoder::prepare_fold(std::string &error) {
 
 bool Qwen4Decoder::encode_fold(uint32_t keep, CommandBatch &batch, ComputeError &err) const {
     if (!keep) return true;
+    ForwardProfile::Scope timer(batch, forward_profile_ ? &forward_profile_->fold : nullptr);
     for (uint32_t i = 0; i < layers_; ++i) {
         if (shape().qsa[i]) continue;
         GdnView v;

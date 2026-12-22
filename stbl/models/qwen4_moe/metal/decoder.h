@@ -54,6 +54,7 @@
 namespace stbl::models::qwen4_moe::metal {
 
 class MtpDecoder;
+struct ForwardProfile;
 bool load_forward_libraries(stbl::metal::compute::Dispatcher &dispatcher, const std::string &dense_path,
                             const std::string &qwen_path, bool mtp, stbl::metal::compute::ComputeError &err);
 
@@ -372,6 +373,7 @@ private:
     CommitHook hook_;
     RouteGuess guess_;
     WaitFault wait_fault_;
+    ForwardProfile *forward_profile_ = nullptr;  // borrowed by the diagnostic driver only
     bool failed_ = false;
     bool uncertain_ = false;           // a submission may still be running
     std::vector<uint64_t> late_rows_;  // tickets of failed tokens with a read that may still write into work_

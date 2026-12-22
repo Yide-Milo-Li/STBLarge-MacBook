@@ -1,4 +1,5 @@
 #include "models/qwen4_moe/metal/decoder.h"
+#include "models/qwen4_moe/metal/forward_profile.h"
 
 #include <string.h>
 
@@ -427,6 +428,7 @@ void Qwen4Decoder::load_state(const void *src, size_t length) {
 }
 
 bool Qwen4Decoder::encode_routed(uint32_t layer, CommandBatch &batch, ComputeError &err) {
+    ForwardProfile::Scope timer(batch, forward_profile_ ? &forward_profile_->layers[layer].routed : nullptr);
     const LayerArea &a = layout_.layers[layer];
     const uint64_t vec = uint64_t{weights_.shape.hidden} * 2;
     // Every encode is against slots the lease pins now: ready, holding the routed keys, of the
@@ -460,6 +462,7 @@ bool Qwen4Decoder::encode_routed(uint32_t layer, CommandBatch &batch, ComputeErr
 }
 
 bool Qwen4Decoder::encode_entry(uint32_t layer, CommandBatch &batch, ComputeError &err) const {
+    ForwardProfile::Scope timer(batch, forward_profile_ ? &forward_profile_->layers[layer].entry : nullptr);
     const ModelShape &s = weights_.shape;
     const LayerArea &a = layout_.layers[layer];
     const LayerWeights &w = layer_weights_[layer];
@@ -477,6 +480,7 @@ bool Qwen4Decoder::encode_entry(uint32_t layer, CommandBatch &batch, ComputeErro
         } else if (ple ? !encode_hc_combine(disp_, batch, s, v.combine, err) : !encode_hc_combine_norm(disp_, batch, s, v, err)) return false;
     }
     if (ple) {
+        ForwardProfile::Scope update(batch, forward_profile_ ? &forward_profile_->layers[layer].ple : nullptr);
         PleView p;
         p.weights = ple_;
         p.x = at(a.h), p.rows = at(a.rows), p.ring = {&state_, layout_.ple_ring}, p.scratch = at(a.ple), p.out = at(a.ple_out);
@@ -505,6 +509,7 @@ QsaView Qwen4Decoder::qsa_view(uint32_t layer) const {
 }
 
 bool Qwen4Decoder::encode_attention(uint32_t layer, bool front, bool back, CommandBatch &batch, ComputeError &err, bool parallel) {
+    ForwardProfile::Scope timer(batch, forward_profile_ ? &forward_profile_->layers[layer].attention : nullptr);
     const ModelShape &s = weights_.shape;
     const LayerArea &a = layout_.layers[layer];
     if (!s.qsa[layer]) {
@@ -528,6 +533,7 @@ bool Qwen4Decoder::encode_attention(uint32_t layer, bool front, bool back, Comma
 }
 
 bool Qwen4Decoder::encode_exit(uint32_t layer, bool project_next, CommandBatch &batch, ComputeError &err) const {
+    ForwardProfile::Scope timer(batch, forward_profile_ ? &forward_profile_->layers[layer].exit : nullptr);
     const ModelShape &s = weights_.shape;
     const LayerArea &a = layout_.layers[layer];
     const LayerWeights &w = layer_weights_[layer];
@@ -541,9 +547,9 @@ bool Qwen4Decoder::encode_exit(uint32_t layer, bool project_next, CommandBatch &
     HcMixView m;
     m.weights = w.mlp.mix;
     m.n = at(a.mlp.n), m.scratch = at(a.mlp.mix), m.x = at(a.mlp.x), m.inj = at(a.mlp.inj);
-    if (columns_) return encode_hc_mix_columns(disp_, batch, s, m, columns_, err) &&
-                         encode_shared_columns(layer, project_next, batch, err);
-    if (!encode_hc_mix(disp_, batch, s, m, err)) return false;
+    if (columns_ ? !encode_hc_mix_columns(disp_, batch, s, m, columns_, err) : !encode_hc_mix(disp_, batch, s, m, err)) return false;
+    ForwardProfile::Scope projections(batch, forward_profile_ ? &forward_profile_->layers[layer].router_shared : nullptr);
+    if (columns_) return encode_shared_columns(layer, project_next, batch, err);
 
     RouterRequest router;
     router.shape = moe_shape();
@@ -579,6 +585,7 @@ const uint16_t *Qwen4Decoder::lookahead(uint32_t layer) const {
 }
 
 bool Qwen4Decoder::encode_head(CommandBatch &batch, ComputeError &err, bool project) const {
+    ForwardProfile::Scope timer(batch, forward_profile_ ? &forward_profile_->head : nullptr);
     const ModelShape &s = weights_.shape;
     const LayerArea &last = layout_.layers[layers_ - 1];
     const SiteArea &f = layout_.final_site;
@@ -625,18 +632,25 @@ bool Qwen4Decoder::submit(uint32_t layer, uint8_t part, bool reads_slots, const 
     CommandBatch batch;
     ComputeError cerr;
     double encode_us = 0.0;
+    Clock::time_point commit_start;
     for (uint32_t attempt = 0;; ++attempt) {
         const auto start = Clock::now();
         if (!disp_.begin_batch(batch, cerr)) return fail(layer, "encode", cerr.format(), error);
         if (!encode(batch, cerr)) return fail(layer, "encode", cerr.format(), error);
         encode_us += us_since(start);
         if (reads_slots && hook_) hook_(position_, layer - 1, attempt, slots_);
+        if (forward_profile_) commit_start = Clock::now();
         if (disp_.commit(batch, cerr)) break;
         if (cerr.field != "f11_binding" || attempt != 0 || !reads_slots) return fail(layer, "commit", cerr.format(), error);
         ++report.rebuilt_batches;
     }
     GemvTiming timing;
+    const auto wait_start = forward_profile_ ? Clock::now() : Clock::time_point{};
     if (!disp_.wait(batch, timing, cerr)) return fail(layer, "wait", cerr.format(), error, true);
+    if (forward_profile_) {
+        const double commit_us = std::chrono::duration<double, std::micro>(wait_start - commit_start).count();
+        forward_profile_->submits.push_back({timing.dispatches, commit_us, us_since(wait_start)});
+    }
     if (wait_fault_ && !wait_fault_(position_, layer)) return fail(layer, "wait", "injected: the completion was not reported", error, true);
     if (reads_slots) lease_read_ = true;
     ++report.batches;
@@ -686,6 +700,7 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
     }
     for (uint32_t j = 0; j < count; ++j)
         if (tokens[j] < 0 || tokens[j] >= s.vocab) return refuse(error, "token outside the vocabulary");
+    if (forward_profile_) forward_profile_->reset(layers_);
     const Clock::time_point token_start = token_start_ = Clock::now();
     if (!prepare_fold(error)) return false;
     const uint32_t fold = columns_ ? pending_ : 0;
@@ -748,7 +763,9 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
             auto &entries = qsa_entries_[layer];
             const bool ok = columns ? qsa_write_column_blocks(s, qsa_view(layer), count, entries.data(), cerr)
                                     : qsa_write_blocks(s, qsa_view(layer), entries[0], cerr);
-            report.select_us += us_since(start);
+            const double elapsed = us_since(start);
+            report.select_us += elapsed;
+            if (forward_profile_) forward_profile_->layers[layer].qsa_select_us = elapsed;
             return ok || fail(layer, "select", cerr.format(), error);
         };
         // A dense mask needs no device scores, so it can precede the front.
@@ -838,7 +855,12 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
         }
         start = Clock::now();
         if (!stream_.ready_slots(lease_, slots_, why)) return fail(layer, "slots", why, error);
-        report.encode_us += us_since(start);
+        const double ready_us = us_since(start);
+        report.encode_us += ready_us;
+        if (forward_profile_) {
+            forward_profile_->layers[layer].ready_us = ready_us;
+            forward_profile_->finish_layer(layer, report);
+        }
     }
 
     if (prefix && !prefix->checked_) {

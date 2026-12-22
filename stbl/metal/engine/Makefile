@@ -45,6 +45,7 @@ test-host: $(BUILD)/test_shape
 	"$<" $(TEST)/fixture > $(BUILD)/inventory.txt
 	"$<" $(TEST)/fixture --mtp > $(BUILD)/mtp.txt
 	python3 -B $(TEST)/test_forward_cost.py $(BUILD)/mtp.txt
+	python3 -B $(TEST)/test_forward_profile.py
 	python3 -B $(TEST)/test_draft_experiment.py
 
 .PHONY: test-mtp-headers
