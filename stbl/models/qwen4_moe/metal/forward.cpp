@@ -135,6 +135,24 @@ bool Qwen4Decoder::encode_union(uint32_t layer, CommandBatch &batch, ComputeErro
     const auto *fp = config_.moe_trace & kMoeTraceF32 ? &work_ : nullptr;
     const auto wave = [&](bool down) {
         for (const auto &group : union_) {
+            if (f11_columns_ && group.pairs.size() > 1) {
+                const auto first = group.pairs.front();
+                const auto &slot = slots_[plans[first.column].routed.slot_index[first.rank]];
+                const auto &w = down ? slot.down : slot.gate_up;
+                if (w.layout == WeightLayout::kF11K) {
+                    // A group has at most one rank per column. Use the plans from this
+                    // encode attempt so a binding retry never reuses a stale descriptor.
+                    const ProjectionView *views[kForwardWidth];
+                    uint32_t n = 0;
+                    for (const auto &pair : group.pairs) {
+                        const auto &p = plans[pair.column].routed;
+                        views[n++] = down ? &p.down[pair.rank] : &p.gate_up[pair.rank];
+                    }
+                    if (!disp_.encode_gemv_f11_columns(batch, views, n, {w.weights, w.exceptions, &work_, &work_, fp}, err))
+                        return false;
+                    continue;
+                }
+            }
             for (const auto &pair : group.pairs) {
                 const auto &p = plans[pair.column].routed;
                 const auto &slot = slots_[p.slot_index[pair.rank]];

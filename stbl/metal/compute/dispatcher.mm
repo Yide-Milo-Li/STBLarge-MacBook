@@ -1787,6 +1787,86 @@ bool Dispatcher::encode_gemv(CommandBatch &batch,
     return true;
 }
 
+bool Dispatcher::encode_gemv_f11_columns(CommandBatch &batch, const ProjectionView *const *columns, uint32_t count,
+                                          const ProjectionBuffers &bufs, ComputeError &err) const {
+    auto *b = impl_->open_batch(batch, err);
+    if (!b) return false;
+    const auto reject = [&](const char *field, const char *why) {
+        b->fail_encoding();
+        return set_err(err, field, why);
+    };
+    if (!columns || count < 2 || count > 8 || !columns[0])
+        return reject("columns", "expected 2..8 views of one F11 K projection");
+    const auto &v = *columns[0];
+    struct Params {
+        uint64_t exception_base_sub;
+        uint32_t rows, k, count, flags;
+        struct Column { uint64_t input, bf16, f32; } offsets[8];
+    } p{};
+    static_assert(sizeof(Params) == 216, "F11ColumnsParams layout");
+    SliceUse uses[2 + 3 * 8] = {{v.weights, false}, {v.exceptions, false}};
+    size_t n = 2;
+    F11KBindingToken generation = kInvalidF11KBindingToken;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!columns[i]) return reject("columns", "missing projection view");
+        const auto &c = *columns[i];
+        if (c.layout != WeightLayout::kF11K || c.rows != v.rows || c.k != v.k ||
+            c.expert_id != v.expert_id || c.physical_slot != v.physical_slot || c.output_flags != v.output_flags ||
+            c.weights.offset_bytes != v.weights.offset_bytes || c.weights.length_bytes != v.weights.length_bytes ||
+            c.exception_mode != v.exception_mode || c.exception_base != v.exception_base ||
+            c.exception_length != v.exception_length || c.exceptions.offset_bytes != v.exceptions.offset_bytes ||
+            c.exceptions.length_bytes != v.exceptions.length_bytes)
+            return reject("columns", "columns must name the same F11 K projection");
+        F11KBindingToken token = kInvalidF11KBindingToken;
+        if (!impl_->check_gemv(c, bufs, {F11DecodeKind::kDec4Words, 0}, nullptr, err, &token)) {
+            b->fail_encoding();
+            return false;
+        }
+        if (i && token != generation) return reject("f11_binding", "projection changed during encode");
+        generation = token;
+        p.offsets[i] = {c.input.offset_bytes, c.output_bf16.offset_bytes, c.output_f32.offset_bytes};
+        uses[n++] = {c.input, false};
+        if (c.output_flags & kOutputBf16) uses[n++] = {c.output_bf16, true};
+        if (c.output_flags & kOutputF32) uses[n++] = {c.output_f32, true};
+    }
+    if (!disjoint_writes(uses, n, err)) {
+        b->fail_encoding();
+        return false;
+    }
+    p.exception_base_sub = exception_base_sub(v.exception_mode, v.exception_base);
+    p.rows = static_cast<uint32_t>(v.rows);
+    p.k = static_cast<uint32_t>(v.k);
+    p.count = count;
+    p.flags = v.output_flags;
+
+    id<MTLComputePipelineState> pso = nil;
+    {
+        std::lock_guard<std::mutex> lock(impl_->library_mu);
+        auto lib = impl_->libraries.find(kF11ColumnsLibrary);
+        if (lib == impl_->libraries.end()) return reject("library", "missing kernels_f11_columns.metal");
+        auto fn = lib->second.pipelines.find("gemv_f11_columns");
+        if (fn == lib->second.pipelines.end()) return reject("kernel_function", "missing gemv_f11_columns");
+        pso = fn->second;
+    }
+    if (pso.maxTotalThreadsPerThreadgroup < 32) return reject("grid", "F11 columns need a full SIMD group");
+    // Declare each rank separately. The gaps can hold another group's inputs or
+    // outputs, and the SwiGLU between the two waves must see every gate/up write.
+    auto &state = b->enc_state;
+    state.prepare_wave(b->enc, uses, n);
+    state.set_pso(b->enc, pso);
+    state.set_buf(b->enc, 0, bufs.weights->impl_->mtl_buf, v.weights.offset_bytes);
+    state.set_buf(b->enc, 1, bufs.exceptions->impl_->mtl_buf, v.exceptions.offset_bytes);
+    state.set_buf(b->enc, 2, bufs.input->impl_->mtl_buf);
+    state.set_buf(b->enc, 3, p.flags & kOutputBf16 ? bufs.output_bf16->impl_->mtl_buf : impl_->dummy_buf);
+    state.set_buf(b->enc, 4, p.flags & kOutputF32 ? bufs.output_f32->impl_->mtl_buf : impl_->dummy_buf);
+    state.set_bytes(b->enc, 5, &p, sizeof(p));
+    [b->enc dispatchThreadgroups:MTLSizeMake(p.rows / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    append_recent_uses(b->uses, uses, n);
+    b->f11_bindings.push_back({bufs.weights->impl_->f11_k_bindings, v.weights.offset_bytes, generation});
+    ++b->dispatches;
+    return true;
+}
+
 bool Dispatcher::encode_swiglu(CommandBatch &batch,
                                const SwiGluView &view,
                                const SwiGluBuffers &bufs,
