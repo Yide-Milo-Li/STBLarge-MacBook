@@ -22,7 +22,7 @@ If the budget cannot hold a span longer than one tile or the initial buffer allo
 
 The [ABI comparison](../../tests/metal/decode/test_layer_prefill.py) ran on x86-64 Linux under WSL2 with g++ 13.3, a private CPU dispatcher and the converted four-layer Qwen4 fixture. It begins with three kept positions from a five-position verification block. It checks the greedy token, all output logit bits, the serialized session, fixed drafts when enabled and two more steps with their final session.
 
-With 80 cache slots, each comparison matched bit for bit.
+With 80 cache slots, each comparison matched bit for bit. The nine-token case uses the wide checkpoint's own `ids.txt` from `--write-mtp-fixture`. The standard fixture has different token IDs and yields different lookup counts.
 
 | Prompt tokens | Case | Layer lookups | Chunked lookups |
 |---:|---|---:|---:|

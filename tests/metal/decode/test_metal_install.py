@@ -16,10 +16,10 @@ from unittest.mock import patch
 HERE = Path(__file__).resolve().parent
 STBL = HERE.parents[2] / "stbl"
 sys.path[:0] = [str(STBL), str(HERE.parent / "weights")]
-import backends
-import cli
-import doctor
-import fixture
+import backends  # noqa: E402
+import cli  # noqa: E402
+import doctor  # noqa: E402
+import fixture  # noqa: E402
 
 
 def small_converters():
