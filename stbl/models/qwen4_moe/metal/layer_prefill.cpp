@@ -66,6 +66,14 @@ private:
     DeviceBuffer span;
     std::vector<RouteSelection> routes;
     std::vector<reference::PrefillSlot> residents;
+    // One (position, rank) pair of the submission being encoded.
+    struct Job {
+        size_t slot = 0;  // index in the lease
+        pf::Pair pair{};
+        ProjectionView gate_up, down;
+        SwiGluView swiglu;
+    };
+    std::vector<Job> jobs;
     std::string why;
 
     uint8_t *work(uint64_t at) { return static_cast<uint8_t *>(d.work_.contents()) + at; }
@@ -77,7 +85,8 @@ private:
     void dense(uint32_t first);
     void experts();
     void lease(const pf::Group *groups, size_t n, const pf::Pair *pairs);
-    bool dispatch(CommandBatch &batch, const ReadyExpertSlot &slot, pf::Pair pair, ComputeError &err);
+    bool prepare(Job &job, ComputeError &err);
+    bool encode_jobs(CommandBatch &batch, size_t count, ComputeError &err);
     void reduce(uint32_t first);
     int head(const int *tokens, uint32_t count);
 };
@@ -114,6 +123,7 @@ bool LayerPrefill::reserve(uint32_t count, uint64_t budget) {
     if (!d.disp_.alloc_shared(bytes, span, err)) return false;
     routes.reserve(capacity);
     residents.resize(s.experts);
+    jobs.resize(size_t{kForwardWidth} * s.top_k);
     d.history_.reserve(d.position_ + count);
     d.late_rows_.reserve(1);
     return true;
@@ -228,7 +238,9 @@ void LayerPrefill::dense(uint32_t first) {
 
 // Plan a single rank against its live slot. Only the projections and SwiGLU
 // run here. The full weighted sum waits for every lease of this layer.
-bool LayerPrefill::dispatch(CommandBatch &batch, const ReadyExpertSlot &slot, pf::Pair pair, ComputeError &err) {
+bool LayerPrefill::prepare(Job &job, ComputeError &err) {
+    const auto &slot = d.slots_[job.slot];
+    const auto pair = job.pair;
     RoutedExpertsRequest r;
     r.shape = d.moe_shape().routed;
     r.shape.top_k = 1;
@@ -242,12 +254,28 @@ bool LayerPrefill::dispatch(CommandBatch &batch, const ReadyExpertSlot &slot, pf
     r.scratch_slice = span.slice(ranks + index * rank.total_bytes, rank.total_bytes);
     RoutedExpertsPlan plan;
     if (!plan_routed_experts(r, plan, err)) return false;
-    const auto buffers = [&](const ReadyProjection &p) {
-        return ProjectionBuffers{p.weights, p.exceptions, &span, &span, nullptr};
+    job.gate_up = plan.gate_up[0];
+    job.swiglu = plan.swiglu;
+    job.down = plan.down[0];
+    return true;
+}
+
+// Encode by stage, as the forward's union does. The encoder is concurrent and
+// a hazard puts a barrier before every later dispatch, so chaining each pair's
+// three stages would run the experts one after another.
+bool LayerPrefill::encode_jobs(CommandBatch &batch, size_t count, ComputeError &err) {
+    const auto project = [&](const ReadyProjection &p, const ProjectionView &view, F11GemvVariant variant) {
+        return d.disp_.encode_gemv(batch, view, {p.weights, p.exceptions, &span, &span, nullptr}, variant, err);
     };
-    return d.disp_.encode_gemv(batch, plan.gate_up[0], buffers(slot.gate_up), d.config_.gate_up_variant, err) &&
-           d.disp_.encode_swiglu(batch, plan.swiglu, {&span, &span, nullptr, nullptr}, err) &&
-           d.disp_.encode_gemv(batch, plan.down[0], buffers(slot.down), d.config_.down_variant, err);
+    for (size_t j = 0; j < count; ++j)
+        if (!prepare(jobs[j], err)) return false;
+    for (size_t j = 0; j < count; ++j)
+        if (!project(d.slots_[jobs[j].slot].gate_up, jobs[j].gate_up, d.config_.gate_up_variant)) return false;
+    for (size_t j = 0; j < count; ++j)
+        if (!d.disp_.encode_swiglu(batch, jobs[j].swiglu, {&span, &span, nullptr, nullptr}, err)) return false;
+    for (size_t j = 0; j < count; ++j)
+        if (!project(d.slots_[jobs[j].slot].down, jobs[j].down, d.config_.down_variant)) return false;
+    return true;
 }
 
 void LayerPrefill::lease(const pf::Group *groups, size_t n, const pf::Pair *pairs) {
@@ -272,8 +300,6 @@ void LayerPrefill::lease(const pf::Group *groups, size_t n, const pf::Pair *pair
 
     // Bound command buffers independently of the lease. Every retry starts
     // with the same pairs and revalidates slot generations before encoding.
-    struct Job { size_t slot; pf::Pair pair; };
-    Job jobs[kForwardWidth * kMaxRoutedExperts];
     size_t count = 0;
     const auto flush = [&] {
         submit([&](CommandBatch &batch, ComputeError &err) {
@@ -282,17 +308,16 @@ void LayerPrefill::lease(const pf::Group *groups, size_t n, const pf::Pair *pair
                 err.message = why;
                 return false;
             }
-            for (size_t j = 0; j < count; ++j)
-                if (!dispatch(batch, d.slots_[jobs[j].slot], jobs[j].pair, err)) return false;
-            return true;
+            return encode_jobs(batch, count, err);
         }, true);
         count = 0;
     };
     for (size_t i = 0; i < n; ++i) {
         const auto &group = groups[i];
         for (size_t j = 0; j < group.count; ++j) {
-            jobs[count++] = {i, pairs[group.begin + j]};
-            if (count == kForwardWidth * s.top_k) flush();
+            jobs[count].slot = i;
+            jobs[count++].pair = pairs[group.begin + j];
+            if (count == jobs.size()) flush();
         }
     }
     if (count) flush();
