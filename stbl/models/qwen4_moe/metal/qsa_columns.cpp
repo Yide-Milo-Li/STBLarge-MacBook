@@ -136,7 +136,7 @@ bool encode_qsa_front_columns(const Dispatcher &d, CommandBatch &batch, const Mo
     const DeviceSpan pending = at(v.scratch, a.total_bytes - kForwardWidth * slot);
     const DeviceSpan values = at(v.state, l.state.values + v.position * kvrow * 2);
     const auto project = [&](uint32_t rows, DeviceSpan weights, DeviceSpan out) {
-        return encode_gemv_columns(d, batch, {rows, s.hidden, weights, v.x, out, {}}, columns, err);
+        return encode_projection_columns(d, batch, {rows, s.hidden, weights, v.x, out, {}}, columns, err);
     };
     if (!project(2 * qrow, w.q, at(v.scratch, a.qraw)) || !project(kvrow, w.k, at(v.scratch, a.kraw)) ||
         !project(kvrow, w.v, values) || !project(slot_words(s), w.index_qk, pending)) return false;
@@ -247,7 +247,7 @@ bool encode_qsa_attention_columns(const Dispatcher &d, CommandBatch &batch, cons
         if (!d.encode_kernel(batch, kQwen4Library, "qw_qsa_attention", args, 9, &params, sizeof params,
                              {s.heads, std::max(hd, kQsaKeyBlock)}, err)) return false;
     }
-    return encode_gemv_columns(d, batch, {s.hidden, qrow, v.weights.o, o, v.out, {}}, columns, err);
+    return encode_projection_columns(d, batch, {s.hidden, qrow, v.weights.o, o, v.out, {}}, columns, err);
 }
 
 uint64_t parallel_qsa_column_bytes(const ModelShape &s, uint32_t max_entries) { return ParallelPart(s, max_entries).total; }
@@ -302,7 +302,7 @@ bool encode_parallel_qsa_columns(const Dispatcher &d, CommandBatch &batch, const
             if (!encode_parallel_qsa_stage(d, batch, s, rows[i], spans[i], stage, err)) return false;
         }
     }
-    return encode_gemv_columns(d, batch, {s.hidden, static_cast<uint32_t>(qrow), v.weights.o, at(v.scratch, a.o), v.out, {}},
+    return encode_projection_columns(d, batch, {s.hidden, static_cast<uint32_t>(qrow), v.weights.o, at(v.scratch, a.o), v.out, {}},
                                columns, err);
 }
 

@@ -118,7 +118,7 @@ VerifyPrice measure_price(stbl_model *m) {
     for (int run = 0; run < 2; ++run) {
         CommandBatch b;
         if (!m->disp->begin_batch(b, err) ||
-            !encode_gemv_columns(*m->disp, b, {s.vocab, s.hidden, {head, 0}, {&x, 0}, {&y, 0}, {}}, 1, err) ||
+            !encode_projection_columns(*m->disp, b, {s.vocab, s.hidden, {head, 0}, {&x, 0}, {&y, 0}, {}}, 1, err) ||
             !m->disp->commit(b, err) || !m->disp->wait(b, t, err)) throw std::runtime_error("MTP prior: " + err.format());
     }
     const double seconds = t.gpu_seconds > 0 ? t.gpu_seconds : t.wall_seconds;

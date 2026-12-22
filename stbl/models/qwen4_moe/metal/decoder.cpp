@@ -615,7 +615,7 @@ bool Qwen4Decoder::encode_head(CommandBatch &batch, ComputeError &err, bool proj
     m.weights = mixer_.mix;
     m.n = at(f.n), m.scratch = at(f.mix), m.x = at(f.x);
     if (columns_) return encode_hc_mix_columns(disp_, batch, s, m, columns_, err) &&
-                         (!project || encode_gemv_columns(disp_, batch, {s.vocab, s.hidden, head_, at(f.x), {&logits_, 0}, {}},
+                         (!project || encode_projection_columns(disp_, batch, {s.vocab, s.hidden, head_, at(f.x), {&logits_, 0}, {}},
                                                           columns_, err));
     if (!encode_hc_mix(disp_, batch, s, m, err)) return false;
     return !project || encode_projection(disp_, batch, s.vocab, s.hidden, head_, at(f.x), {&logits_, 0}, err);
@@ -909,7 +909,7 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
             return true;
         }
         const Encode projection = [&](CommandBatch &batch, ComputeError &err) {
-            if (columns) return encode_gemv_columns(disp_, batch, {s.vocab, s.hidden, head_, x, {&logits_, 0}, {}}, count, err);
+            if (columns) return encode_projection_columns(disp_, batch, {s.vocab, s.hidden, head_, x, {&logits_, 0}, {}}, count, err);
             return encode_projection(disp_, batch, s.vocab, s.hidden, head_, x, {&logits_, 0}, err);
         };
         if (!submit(layers_, 0, false, projection, report, error)) return false;

@@ -142,7 +142,7 @@ python3 tests/metal/decode/test_column_mutations.py stbl/build/metal/decode/test
 
 The engine Makefile routes `decode` with `FORWARD`, `ROLLBACK` or `DRAFT` to the [C API check](../../tests/metal/decode/check_forward.py). It takes `CKPT` and `IDS`. The supplied IDs are the prompt and `TOKENS` includes that prompt. The check generates any remaining positions with single steps. It compares each retained prediction and full logit row, then the serialized state, after replaying the sequence through the same library. `ROLLBACK=random` changes the dropped inputs. `DRAFT=1` measures fixed-block acceptance by depth. The check cannot tell a loop of single steps from a fused forward with the same outputs.
 
-The [Metal decoder](../../stbl/models/qwen4_moe/metal/decoder.cpp) retains the original `step` path for comparison. A forward queues one embedding and 16 n-gram rows per position. It acquires each layer's union of experts once, runs each selected pair with the configured F11 kernels and reduces each column in rank order. A layer uses one submission, split into two when QSA needs host selection. The head adds one more. On the qualified M5 Pro profile, a block whose positions all lie in 256 through 32,767 runs the [parallel attention](m5pro-attention.md#attention) for each column and selects in the same submission. The columns share the barriers between its stages, so each needs its own block partials, trace and gate. At a context of 32,768 that workspace takes about 52 MB, shared by all layers. The gated residual's mixer runs its three paired projections once per column there, because a shared weight read took longer than separate dispatches. On the four-layer fixture, two blocks of eight took 11 submissions. Only the second block crossed the indexer's budget.
+The [Metal decoder](../../stbl/models/qwen4_moe/metal/decoder.cpp) retains the original `step` path for comparison. A forward queues one embedding and 16 n-gram rows per position. It acquires each layer's union of experts once, runs each selected pair with the configured F11 kernels and reduces each column in rank order. A layer uses one submission, split into two when QSA needs host selection. The head adds one more. On the qualified M5 Pro profile, a block whose positions all lie in 256 through 32,767 runs the [parallel attention](m5pro-attention.md#attention) for each column and selects in the same submission. The columns share the barriers between its stages, so each needs its own block partials, trace and gate. At a context of 32,768 that workspace takes about 52 MB, shared by all layers. There, every BF16 projection of a forward also runs once per column, because a shared weight read took longer than separate dispatches. Other devices keep the shared read. On the four-layer fixture, two blocks of eight took 11 submissions. Only the second block crossed the indexer's budget.
 
 On the 48 GiB M5 Pro, `c59be8c` was compared with `e3e1dc8`, which lacks the parallel columns and the separate mixer projections. Both prefilled the same 4,096 LongBench tokens in blocks of eight from an empty cache, in the order base, new, new, base. All four runs gave the same token, logits and session.
 
@@ -157,7 +157,20 @@ On the 48 GiB M5 Pro, `c59be8c` was compared with `e3e1dc8`, which lacks the par
 
 The rows for blocks come from one profiled pass per build. The full 16,652 tokens took 501.7 s on `c59be8c`. The width sweep at `2a2f646` took 778.7 and 779.5 s in blocks and 773.3 s in single steps, in a different session. The C API check also passed at width eight with random rollback through 2,120 positions.
 
-At width eight, the shared weight read was slower than eight separate dispatches for every BF16 matrix timed, including the vocabulary head (31.2 against 26.9 ms). Only the mixer avoids it so far.
+At width eight, the shared weight read was slower than eight separate dispatches for every BF16 matrix timed, including the vocabulary head (31.2 against 26.9 ms). `c59be8c` avoided it in the mixer only.
+
+`9e7c455` applies separate dispatches to every projection. It was compared with `14d92b9`, the merge of the changes above, with the same input and order. The four 4,096-token runs again gave the same token, logits and session. All 650 BF16 matrices matched their single projections at widths one through eight with both encoders. For every timed shape and width the shared read was slower, by 1.16 times at the least (the head at width eight).
+
+| Measurement | `14d92b9` | `9e7c455` |
+|---|---:|---:|
+| Prefill of 4,096 tokens, both runs (s) | 121.71, 121.68 | 104.20, 104.22 |
+| Prefill of 16,652 tokens, one run (s) | 501.7 on `c59be8c` | 432.6 |
+| Block of eight, positions 2,056 to 4,095 (ms) | 265.0 | 225.4 |
+| GPU time of that block (ms) | 198.0 | 157.0 |
+| Encoding time of that block (ms) | 8.8 | 9.9 |
+| Warm block of 2, 4 and 8 positions (ms) | 85.8, 144.0, 264.6 | 71.0, 121.0, 224.9 |
+
+Warm blocks are means over the second and third pass of the same 304 tokens. A single step took 45.1 ms there.
 
 The [fold](../../stbl/models/qwen4_moe/metal/forward.cpp) commits just the retained GDN deltas and ring rows. QSA can leave rejected K/V and pooled rows allocated because subsequent attention and session writes stop at the live prefix. A new forward folds into its first submission. Saving or drafting can submit the fold on its own. `stbl_step_n` chunks inputs above eight and only its final chunk remains reversible. A final chunk of two to eight positions rolls back to any prefix. A chunk of one position runs the single-step path. On the M5 Pro that path has the [parallel attention](m5pro-attention.md#attention) and takes one submission a layer. `stbl_rollback(0)` after it is refused. `stbl_prefill` commits the prompt in blocks of eight and returns the last prediction. A leaf is refused.
 

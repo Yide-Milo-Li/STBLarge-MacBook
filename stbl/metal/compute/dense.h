@@ -46,11 +46,9 @@ bool check_gemv_rows(const GemvRowsView &view, ComputeError &err);
 bool encode_gemv_rows(const Dispatcher &dispatcher, CommandBatch &batch, const GemvRowsView &view, ComputeError &err);
 
 // Each column is one contiguous vector. A restricted head uses a prefix of the weight rows.
+// One dispatch reads each weight once for every column.
 bool encode_gemv_columns(const Dispatcher &dispatcher, CommandBatch &batch, const GemvRowsView &view, uint32_t columns,
                          ComputeError &err);
-
-// Whether encode_projection takes the 16-lane kernels for this shape and device.
-bool projection_uses_pairs(const Dispatcher &dispatcher, uint32_t rows, uint32_t k);
 
 // y = B(W x) in the order of gemv_bf16_ref. Selected M5 Pro shapes use 16 lanes per row.
 // The fallback is gemv_bf16_k_view for rows divisible by 4 and k divisible by 512,
@@ -59,5 +57,14 @@ bool projection_uses_pairs(const Dispatcher &dispatcher, uint32_t rows, uint32_t
 bool encode_projection(const Dispatcher &dispatcher, CommandBatch &batch, uint32_t rows, uint32_t k,
                        const DeviceSpan &weights, const DeviceSpan &input, const DeviceSpan &output_bf16,
                        ComputeError &err);
+
+// The arguments and bits of encode_gemv_columns, as one encode_projection a column where that
+// is faster. On the measured M5 Pro configuration eight separate dispatches beat the shared
+// read for every matrix of the model. The columns do not depend on one another, so the
+// concurrent encoder overlaps them. Outputs with an odd row count keep the shared read, since
+// a column could start at a two-byte offset.
+bool splits_projection_columns(const Dispatcher &dispatcher, uint32_t rows);
+bool encode_projection_columns(const Dispatcher &dispatcher, CommandBatch &batch, const GemvRowsView &view,
+                               uint32_t columns, ComputeError &err);
 
 }  // namespace stbl::metal::compute

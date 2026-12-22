@@ -88,7 +88,7 @@ bool Qwen4Decoder::encode_shared_columns(uint32_t layer, bool ahead, CommandBatc
     const auto &m = layout_.moe;
     const auto field = [&](uint64_t offset) { return at(a.shared + columns_ * offset); };
     const auto project = [&](const ReadyProjection &w, uint32_t rows, uint32_t k, DeviceSpan x, DeviceSpan out) {
-        return encode_gemv_columns(disp_, batch, {rows, k, {w.weights, w.weights_slice.offset_bytes}, x, out, {}},
+        return encode_projection_columns(disp_, batch, {rows, k, {w.weights, w.weights_slice.offset_bytes}, x, out, {}},
                                    columns_, err);
     };
     const auto x = at(a.mlp.x);

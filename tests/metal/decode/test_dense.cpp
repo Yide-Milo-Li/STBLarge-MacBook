@@ -396,8 +396,7 @@ void column_site(Dispatcher &d, const ModelShape &s, Site site, uint32_t width, 
             REQUIRE(encode_hc_norm_columns(d, batch, s, next, n, err));
             REQUIRE(encode_hc_combine_norm_columns(d, batch, s, fused, n, err));
         }
-        // Paired mixer projections take one dispatch per position.
-        const uint32_t each = projection_uses_pairs(d, s.lowrank, static_cast<uint32_t>(all)) ? n : 1;
+        const uint32_t each = splits_projection_columns(d, s.lowrank) ? n : 1;
         check(batch.dispatches() == (wb ? 6 + 3 * each : 3 + 2 * each), label + " dispatch count");
         REQUIRE(d.commit(batch, err));
         REQUIRE(d.wait(batch, timing, err));
@@ -567,7 +566,8 @@ void column_cases(Dispatcher &d, uint32_t width, const std::string &ckpt, bool a
         if (!tested) {
             CommandBatch invalid;
             REQUIRE(d.begin_batch(invalid, err));
-            check(!encode_gemv_columns(d, invalid, v, 0, err) && !encode_gemv_columns(d, invalid, v, 9, err), "invalid width");
+            for (uint32_t bad : {0u, 9u})
+                check(!encode_gemv_columns(d, invalid, v, bad, err) && !encode_projection_columns(d, invalid, v, bad, err), "invalid width");
             auto bad = v;
             bad.output_f32 = {&one, 0};
             check(!encode_gemv_columns(d, invalid, bad, 1, err) && err.field == "output", "ignored FP32 output");
@@ -590,12 +590,15 @@ void column_cases(Dispatcher &d, uint32_t width, const std::string &ckpt, bool a
             if (!active) continue;
             v.rows = active;
             const std::string label = active == rows ? name : name + "_prefix";
-            for (uint32_t n = 1; n <= width; ++n) {
+            for (uint32_t i = 0; i < 2 * width; ++i) {
+                // The shared read, then the encoder the model uses.
+                const uint32_t n = i / 2 + 1;
+                const bool chosen = i % 2 != 0;
                 CommandBatch batch;
                 REQUIRE(d.begin_batch(batch, err));
                 memset(yb.contents(), 0xee, yb.bytes());
-                REQUIRE(encode_gemv_columns(d, batch, v, n, err));
-                check(batch.dispatches() == 1, label + " column dispatch count");
+                REQUIRE((chosen ? encode_projection_columns : encode_gemv_columns)(d, batch, v, n, err));
+                check(batch.dispatches() == (chosen && splits_projection_columns(d, active) ? n : 1), label + " column dispatch count");
                 REQUIRE(d.commit(batch, err));
                 REQUIRE(d.wait(batch, timing, err));
                 const auto *p = static_cast<const uint8_t *>(yb.contents());

@@ -73,8 +73,8 @@ bool encode_ple_columns(const Dispatcher &d, CommandBatch &batch, const ModelSha
         return false;
     }
 
-    if (!encode_gemv_columns(d, batch, {all, s.hidden, w.key, v.rows, key, {}}, columns, err) ||
-        !encode_gemv_columns(d, batch, {s.hidden, s.hidden, w.value, v.rows, value, {}}, columns, err)) return false;
+    if (!encode_projection_columns(d, batch, {all, s.hidden, w.key, v.rows, key, {}}, columns, err) ||
+        !encode_projection_columns(d, batch, {s.hidden, s.hidden, w.value, v.rows, value, {}}, columns, err)) return false;
 
     // Unroll the nine preceding rows in time order. Each column now sees a ten-row
     // window with its own normalized gate at row nine, even across a ring wrap.
