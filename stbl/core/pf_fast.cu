@@ -359,12 +359,22 @@ double pff_load_reserve_gib() {
     return (g && g[0] ? atof(g) : 2.0) + 1.75;
 }
 
+// The mode in use; before pff_set, the one STBL_PF_FAST asks for. Starts nothing: the load asks for the parts while it counts the
+// prefill's buffers, before it sizes the expert cache, and pff_load_reserve_gib's room is for what pff_set takes.
+int pff_want() {
+    if (g_pff.mode >= 0) return g_pff.mode;
+    const char *e = getenv("STBL_PF_FAST");
+    const int mode = e && e[0] ? atoi(e) : 0;
+    pff_valid(mode);
+    return mode;
+}
 int pff_mode() {
-    if (g_pff.mode < 0) {
-        const char *e = getenv("STBL_PF_FAST");
-        pff_set(e && e[0] ? atoi(e) : 0);
-    }
+    if (g_pff.mode < 0) pff_set(pff_want());
     return g_pff.mode;
+}
+// cuBLAS and the arena, when the mode is a fast one and they are not there (the load, once the expert cache is allocated).
+void pff_start() {
+    if (pff_mode() > 0 && !g_pff.h) pff_set(g_pff.mode);
 }
 
 // Whether a pass of n positions is too short for modes 1 .. 6's GEMMs: fewer than 32 positions (the last pass of a long prompt) take
@@ -381,7 +391,7 @@ bool pff_short(int n) {
 
 // The parts beyond the dense linears: STBL_PF_PARTS's (mode 3 or more), else the mode's; less STBL_PF_PLAIN's.
 uint64_t pff_parts() {
-    const int mode = pff_mode();
+    const int mode = pff_want();
     static const int64_t env = pff_parts_env();
     static const uint64_t plain = pff_plain_env();
     if (env >= 0) {
@@ -1311,6 +1321,7 @@ int pff_mode() {
     if (env > 0) throw std::runtime_error("STBL_PF_FAST: " "this build has no fast prefill: cublas_v2.h was not found when it was compiled");
     return 0;
 }
+void pff_start() { pff_mode(); }
 uint64_t pff_parts() {  // (only the exact parts: pff_mode refuses a fast mode here, and STBL_PF_PARTS needs one)
     if (pff_parts_env() >= 0) throw std::runtime_error("STBL_PF_PARTS: " "this build has no fast prefill: cublas_v2.h was not found when it was compiled");
     pff_mode();

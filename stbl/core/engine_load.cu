@@ -282,6 +282,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         for (int fd : f.fd) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
         fprintf(stderr, "stbl: load: the shards' page cache dropped after the expert cache was allocated (STBL_LOAD_DROPCACHE=1: before)\n");
     }
+    if (m->lwp) pff_start();  // STBL_PF_FAST: into the room kept for it above, before a prefill reads what is free (core/pf_auto.cu)
     m->ds_use.assign(slots, 0);
     if (m->mg && !m->mg->base) {  // the guard unmaps bands of the host NUMA cache only
         fprintf(stderr, "stbl: STBL_MEMGUARD off: the expert cache is not STBL_DIRECT_SLOT's host NUMA memory\n");
