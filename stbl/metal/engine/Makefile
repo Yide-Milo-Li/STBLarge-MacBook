@@ -241,13 +241,17 @@ test-capacity-script: | $(BUILD)
 	python3 -B $(TEST)/test_decode_capacity.py --tmp $(BUILD)/capacity-test
 
 API := stbl_api.cpp $(DECODER)
-.PHONY: test-attention-columns
-test-attention-columns: $(DENSE_KERNELS) ../compute/kernels_columns.metal | $(BUILD)
-	$(CXX) $(FLAGS) $(if $(MOCK_DISPATCHER),$(MOCK_FLAGS),-fobjc-arc) $(TEST)/test_attention_columns.cpp \
-	    $(DENSE) $(MODEL)/qsa_columns.cpp $(MODEL)/ple_columns.cpp \
+.PHONY: test-attention-columns test-gdn-columns
+test-attention-columns: COLUMN_SOURCES := $(MODEL)/qsa_columns.cpp $(MODEL)/ple_columns.cpp
+test-gdn-columns: COLUMN_SOURCES := $(MODEL)/gdn_columns.cpp
+test-gdn-columns: $(MODEL)/kernels_qwen4_gdn_columns.metal
+test-attention-columns test-gdn-columns: $(DENSE_KERNELS) ../compute/kernels_columns.metal | $(BUILD)
+	$(CXX) $(FLAGS) $(if $(MOCK_DISPATCHER),$(MOCK_FLAGS),-fobjc-arc) $(TEST)/$(subst -,_,$@).cpp \
+	    $(DENSE) $(COLUMN_SOURCES) \
 	    $(if $(MOCK_DISPATCHER),"$(MOCK_DISPATCHER)",../compute/dispatcher.mm -framework Foundation -framework Metal) \
-	    -o "$(BUILD)/test_attention_columns"
-	$(if $(MOCK_DISPATCHER),MOCK_KERNEL_SHA=1) "$(BUILD)/test_attention_columns" $(DENSE_KERNELS) ../compute/kernels_columns.metal
+	    -o "$(BUILD)/$(subst -,_,$@)"
+	$(if $(MOCK_DISPATCHER),MOCK_KERNEL_SHA=1) "$(BUILD)/$(subst -,_,$@)" $(DENSE_KERNELS) ../compute/kernels_columns.metal \
+	    $(if $(filter test-gdn-columns,$@),$(MODEL)/kernels_qwen4_gdn_columns.metal)
 
 # Use the converted wide fixture for the restricted head and 128-key boundary.
 # A local CPU dispatcher can run the same check without the Apple frameworks.
