@@ -269,7 +269,8 @@ def _check_faults(ar, faults, manifest, raw_dir):
     ar.need(suite.get("repo_revision") == manifest["measured_revision"], "faults: built at another revision")
     p = suite["parameters"]
     ar.need(p["pair"] == manifest["pair"], "faults: the suite ran another pair")
-    cases = check_fault_report.suite_cases(p["layer"], p["capacity"], p["pinned_capacity"], p["revive_capacity"], p["revive_ms"])
+    cases = check_fault_report.suite_cases(p["layer"], p["capacity"], p["pinned_capacity"], p["revive_capacity"], p["revive_ms"],
+                                           p.get("prefetch_fault", False))
     refusals = check_fault_report.refusal_cases(p["layer"], p["capacity"])
     for kind, listed, wanted in (("case", suite["cases"], cases), ("refusal", suite["refusals"], refusals)):
         ar.need([e["name"] for e in listed] == [c["name"] for c in wanted], f"faults: the {kind}s are not the suite's")

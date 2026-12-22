@@ -22,6 +22,7 @@
 //   revive:T:L[:MS]       a look-ahead guess for layer L of token T that the layer does not route
 //                         is still being read (stalled MS ms, default 1000) when token T + 1 routes
 //                         it. The trace is edited in memory to stage this.
+// read_error, short_read and flip also run with a prefetch when L is 0, whose reads no guess makes.
 // A run that fails names the token, the layer, the stage and the expert; the report's "fault" object
 // says what was injected, and what the cache held and could still load afterwards.
 //
@@ -696,7 +697,10 @@ int main(int argc, char **argv) {
     if (!args.fault.empty() && !parse_fault(args.fault, plan)) {
         return usage("--fault is read_error:T:L, short_read:T:L[:BYTES], flip:T:L:BLOCK, stall:T:L:MS, pinned:T or revive:T:L[:MS]");
     }
-    if ((plan.one_read() || plan.kind == FaultKind::kPinned) && prefetch != cache::PrefetchMode::kNone) {
+    // Nothing is hinted for layer 0, so what it misses is a demand read under any prefetch. The settled
+    // hints of the run would absorb a stall.
+    const bool layer0_failure = plan.one_read() && plan.kind != FaultKind::kStall && plan.layer == 0;
+    if ((plan.one_read() || plan.kind == FaultKind::kPinned) && !layer0_failure && prefetch != cache::PrefetchMode::kNone) {
         return usage("a " + std::string(fault_name(plan.kind)) + " fault needs --prefetch none: the read it acts on is a demand read");
     }
     if (plan.kind == FaultKind::kRevive && (prefetch != cache::PrefetchMode::kLookahead || args.settle)) {
@@ -1097,7 +1101,7 @@ int main(int argc, char **argv) {
             if (!fo.armed) error = "token " + u64(t) + " routes only cached experts";
             return fo.armed;
         }
-        // With no prefetch, an expert of layer L without a slot now is read at layer L of this token.
+        // With no prefetch, or in layer 0, an expert of layer L without a slot now is read at layer L of this token.
         for (uint32_t rank = 0; rank < top_k; ++rank) {
             const uint32_t expert = trace.route(record, plan.layer)[rank];
             if (c.find(cache::ExpertKey{0, plan.layer, expert}) != cache::kNoSlot) continue;

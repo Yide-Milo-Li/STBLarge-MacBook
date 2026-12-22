@@ -54,7 +54,7 @@ def main():
     if not 1 <= layer < layers:
         sys.exit("FAIL: --layer must be from 1 to the last layer (a revived read needs the layer before it)")
 
-    cases = suite_cases(layer, args.capacity, args.pinned_capacity, args.revive_capacity, args.revive_ms)
+    cases = suite_cases(layer, args.capacity, args.pinned_capacity, args.revive_capacity, args.revive_ms, prefetch_fault=True)
     refusals = refusal_cases(layer, args.capacity)
     complete = args.cases is None
     if not complete:
@@ -145,7 +145,8 @@ def main():
             "kernel_sha256": ctx["pinned_sha256"],
             "altered_kernel_sha256": ctx["altered_sha256"],
             "parameters": {"layer": layer, "capacity": args.capacity, "pinned_capacity": args.pinned_capacity,
-                           "revive_capacity": args.revive_capacity, "revive_ms": args.revive_ms, "shape": args.shape, "seed": args.seed, "pair": args.pair},
+                           "revive_capacity": args.revive_capacity, "revive_ms": args.revive_ms, "prefetch_fault": True,
+                           "shape": args.shape, "seed": args.seed, "pair": args.pair},
             "protected_reports": len(before),
             "protected_reports_unchanged": unchanged,
             "cases": entries,

@@ -230,6 +230,8 @@ bool MoeReplay::run_token(const cache::RouteTrace &trace, uint64_t record, MoeTo
             if (distance < uncertain) slots_cache.quarantine(leases[i]);
             else slots_cache.release(leases[i]);
         }
+        // No later acquire of this replay retires its guesses, and the stream outlives it.
+        slots_cache.drop_prefetch();
         failed_ = true;
         error = "token at position " + std::to_string(trace.position(record)) + " (record " + std::to_string(record) +
                 "), layer " + std::to_string(layer) + ", stage " + stage + ": " + why;

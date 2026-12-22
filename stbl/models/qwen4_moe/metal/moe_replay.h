@@ -126,8 +126,8 @@ public:
 
     // Replays one record of a trace accepts() passed. On failure `error` names the token, the
     // layer and the stage (select, acquire, prefetch, load, slots, encode, commit, wait); the slots the
-    // failed batch may still read are quarantined, any others released, and the replay refuses
-    // further tokens.
+    // failed batch may still read are quarantined, any others released, the outstanding guesses
+    // dropped, and the replay refuses further tokens.
     bool run_token(const stbl::metal::cache::RouteTrace &trace, uint64_t record, MoeTokenReport &report, std::string &error);
 
     void set_commit_hook(CommitHook hook) { hook_ = std::move(hook); }

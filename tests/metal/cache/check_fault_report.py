@@ -34,9 +34,10 @@ REVIVE_MS = 1000
 REVIVE_GUESSES = 8
 
 
-def suite_cases(layer, capacity, pinned_capacity, revive_capacity, revive_ms=REVIVE_MS):
+def suite_cases(layer, capacity, pinned_capacity, revive_capacity, revive_ms=REVIVE_MS, prefetch_fault=False):
     """Every case: its name, its fault, its trace and kernel file, its options and its exit status.
-    revive_ms is how long the revived read is stalled: longer than one token of the replay."""
+    revive_ms is how long the revived read is stalled: longer than one token of the replay.
+    prefetch_fault adds the failure with guesses outstanding, which suites archived before it do not hold."""
     def correct(cap, *more):
         return ["--mode", "correct", "--tokens", str(TOKENS), "--check-every", "1", "--capacity", str(cap), *more]
 
@@ -44,7 +45,7 @@ def suite_cases(layer, capacity, pinned_capacity, revive_capacity, revive_ms=REV
         return {"name": name, "fault": fault, "trace": "plain", "kernels": "pinned", "exit": status,
                 "args": correct(capacity, *more)}
 
-    return [
+    cases = [
         one("control", None, 0),
         one("read-error", f"read_error:{FAULT_TOKEN}:{layer}", 1),
         one("short-read", f"short_read:{FAULT_TOKEN}:{layer}", 1),
@@ -63,6 +64,9 @@ def suite_cases(layer, capacity, pinned_capacity, revive_capacity, revive_ms=REV
         {"name": "kernel-file-correct", "fault": None, "trace": "plain", "kernels": "altered", "exit": 1, "pair": "selected",
          "args": correct(capacity)},
     ]
+    if prefetch_fault:
+        cases.append(one("read-error-with-prefetch", f"read_error:{FAULT_TOKEN}:0", 1, "--prefetch", "oracle"))
+    return cases
 
 
 def refusal_cases(layer, capacity):
@@ -252,7 +256,8 @@ def check_suite(directory):
     if re.search(r"/Users/|/home/|[A-Za-z]:\\\\", text) is not None:
         problems.append("the summary holds a local path")
     p = summary["parameters"]
-    cases = suite_cases(p["layer"], p["capacity"], p["pinned_capacity"], p["revive_capacity"], p["revive_ms"])
+    cases = suite_cases(p["layer"], p["capacity"], p["pinned_capacity"], p["revive_capacity"], p["revive_ms"],
+                        p.get("prefetch_fault", False))
     ctx = {"pair": p["pair"], "pinned_sha256": summary["kernel_sha256"], "altered_sha256": summary["altered_kernel_sha256"]}
     listed = {c["name"]: c for c in summary["cases"]}
     if sorted(listed) != sorted(c["name"] for c in cases):
