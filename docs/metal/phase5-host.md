@@ -159,6 +159,19 @@ The rows for blocks come from one profiled pass per build. The full 16,652 token
 
 At width eight, the shared weight read was slower than eight separate dispatches for every BF16 matrix timed, including the vocabulary head (31.2 against 26.9 ms). `c59be8c` avoided it in the mixer only.
 
+`9e7c455` applies separate dispatches to every projection. It was compared with `14d92b9`, the merge of the changes above, with the same input and order. The four 4,096-token runs again gave the same token, logits and session. All 650 BF16 matrices matched their single projections at widths one through eight with both encoders. For every timed shape and width the shared read was slower, by 1.16 times at the least (the head at width eight).
+
+| Measurement | `14d92b9` | `9e7c455` |
+|---|---:|---:|
+| Prefill of 4,096 tokens, both runs (s) | 121.71, 121.68 | 104.20, 104.22 |
+| Prefill of 16,652 tokens, one run (s) | 501.7 on `c59be8c` | 432.6 |
+| Block of eight, positions 2,056 to 4,095 (ms) | 265.0 | 225.4 |
+| GPU time of that block (ms) | 198.0 | 157.0 |
+| Encoding time of that block (ms) | 8.8 | 9.9 |
+| Warm block of 2, 4 and 8 positions (ms) | 85.8, 144.0, 264.6 | 71.0, 121.0, 224.9 |
+
+Warm blocks are means over the second and third pass of the same 304 tokens. A single step took 45.1 ms there.
+
 The [fold](../../stbl/models/qwen4_moe/metal/forward.cpp) commits just the retained GDN deltas and ring rows. QSA can leave rejected K/V and pooled rows allocated because subsequent attention and session writes stop at the live prefix. A new forward folds into its first submission. Saving or drafting can submit the fold on its own. `stbl_step_n` chunks inputs above eight and only its final chunk remains reversible. A final chunk of two to eight positions rolls back to any prefix. A chunk of one position runs the single-step path. On the M5 Pro that path has the [parallel attention](m5pro-attention.md#attention) and takes one submission a layer. `stbl_rollback(0)` after it is refused. `stbl_prefill` commits the prompt in blocks of eight and returns the last prediction. A leaf is refused.
 
 The [standalone decoder](../../tests/metal/decode/decode.cpp) checks the number and order of submissions, counts distinct experts independently, and compares layer outputs, BF16 logits and hashes of live state against single steps. It checks each intermediate fold after the next forward has run, changes rejected inputs and poisons future QSA rows before reuse. The C API check opens a fresh model for replay and restores the empty session to preserve the starting price estimates. Timed forwards require all input IDs up front so generating them cannot warm the same routes.
