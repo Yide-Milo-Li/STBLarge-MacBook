@@ -234,9 +234,12 @@ int stbl_draft_lazy(const stbl_model *m) { return m->drafter && m->draft_lazy; }
 
 int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, const double *verify_s, double draft_s) {
     try {
-        const DraftRule rule{verify_s, draft_s};
         if (!m->drafter) throw std::runtime_error("no draft head loaded (STBL_DSPARK)");
         if (!verify_s) throw std::runtime_error("no verify table: give the one stbl_verify_table returns");
+        // A draft head without a confidence output gives the first-draft gate nothing of the round to see: a verify table that shuts
+        // it would end drafting for good, though some drafts pay. There the first draft is judged by its margin (--parallel's slots
+        // keep the gate).
+        const DraftRule rule{verify_s, draft_s, m->drafter->cal.mg_w[0] == 0 && !m->concs};
         const int X = m->drafter->cal.ext;  // STBL_DRAFT_EXT's long block
         int n = m->draft_ext && m->ext_next && m->pos + X <= m->ctx ? X : m->drafter->block();
         if (m->conf_rounds < m->conf_force_blk.size() && m->conf_force_blk[m->conf_rounds] > 0 && m->pos + X <= m->ctx)
