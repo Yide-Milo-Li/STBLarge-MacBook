@@ -326,6 +326,7 @@ test-metal: drop-synthetic-report drop-routed-report drop-sublayer-report $(BUIL
 	"$(BUILD_DIR)/test_metal" \
 		--kernels "$(COMPUTE_KERNELS)" \
 		--phase0-kernels "$(PHASE0_KERNELS)" \
+		--seed "$(SEED)" \
 		--json "$(report_synthetic)" \
 		--runs-dir "$(BUILD_DIR)/runs"
 	"$(BUILD_DIR)/test_routed" \
