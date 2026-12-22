@@ -36,7 +36,8 @@ std::vector<uint8_t> save(Qwen4Decoder &d) {
     return blob;
 }
 
-void check(Qwen4Decoder &d, Dispatcher &device, ExpertStream &stream, cache::FaultSource &faults) {
+void check(Qwen4Decoder &d, Dispatcher &device, ExpertStream &stream, cache::FaultSource &faults,
+           cache::FaultSource &expert_faults) {
     constexpr uint32_t n = 13;
     int tokens[n] = {1, 7, 3, 11, 12, 1, 20, 14, 9, 25, 19, 0, 4};
     constexpr uint64_t budget = 4ull << 20;
@@ -78,6 +79,37 @@ void check(Qwen4Decoder &d, Dispatcher &device, ExpertStream &stream, cache::Fau
     faults.disarm();
     d.restart();
 
+    // The same row again, ending only after the pass gave up on it. Its late
+    // copy lands in the tile buffer, so restart must wait before the next pass.
+    faults.arm({cache::ReadFaultKind::kStall, table.file_id, offset / block * block, block, uint64_t(d.config().row_wait_ms) * 3 / 2, 1});
+    refused(run, "rows timed out");
+    require(faults.fired() == 1, "missing row stall");
+    const auto landed = d.row_stats().rows;
+    d.restart();
+    require(d.row_stats().rows > landed, "restart did not wait for the late row");
+    faults.disarm();
+
+    // Replace the binding under both attempts. The second refusal must fail
+    // the pass and release its lease.
+    const auto rebind = [&](uint32_t layer, const ReadyExpertSlot &slot) {
+        const auto *entry = stream.catalog().entry({0, layer, slot.expert_id});
+        require(entry, "unknown routed key");
+        const auto &b = entry->blocks[0];
+        F11KBinding binding{slot.gate_up.weights_slice.offset_bytes, b.rows, b.k, b.exception_base, b.exception_length};
+        ComputeError err;
+        if (!device.bind_f11_k_block(const_cast<DeviceBuffer &>(stream.slots()), binding, stream.config().block_check, err))
+            throw std::runtime_error(err.format());
+    };
+    unsigned attempts = 0;
+    d.set_commit_hook([&](uint64_t, uint32_t layer, uint32_t, const std::vector<ReadyExpertSlot> &slots) {
+        ++attempts;
+        rebind(layer, slots.front());
+    });
+    refused(run, "stage commit");
+    require(attempts == 2, "a lost binding was not retried exactly once");
+    no_pins();
+    d.restart();
+
     // Invalidate the first binding between encode and commit. A retry must
     // replay the same pairs under the same pin and consume no extra key.
     unsigned injected = 0;
@@ -87,19 +119,27 @@ void check(Qwen4Decoder &d, Dispatcher &device, ExpertStream &stream, cache::Fau
         const auto &slot = slots.front();
         if (!attempt) require(seen.emplace(layer, slot.expert_id).second, "expert leased twice across tiles");
         if (injected) return;
-        const auto *entry = stream.catalog().entry({0, layer, slot.expert_id});
-        require(entry, "unknown routed key");
-        const auto &b = entry->blocks[0];
-        F11KBinding binding{slot.gate_up.weights_slice.offset_bytes, b.rows, b.k, b.exception_base, b.exception_length};
-        ComputeError err;
-        if (!device.bind_f11_k_block(const_cast<DeviceBuffer &>(stream.slots()), binding, stream.config().block_check, err))
-            throw std::runtime_error(err.format());
+        rebind(layer, slot);
         ++injected;
     });
     run();
     require(injected == 1 && report.rebuilt_batches == 1, "stale binding was not rebuilt once");
     require(report.hits + report.demand_misses == seen.size(), "lookup count differs from the layer unions");
     require(next == expected && save(d) == state, "single-slot prefill changed output or state");
+    no_pins();
+    d.restart();
+    d.set_commit_hook({});
+
+    // Fail the load of an expert that the pass routes and has since evicted.
+    const auto victim = std::find_if(seen.begin(), seen.end(), [&](const auto &key) {
+        return stream.cache().find({0, key.first, key.second}) == cache::kNoSlot;
+    });
+    require(victim != seen.end(), "the fixture's unions fit the cache");
+    const auto &source = stream.catalog().entry({0, victim->first, victim->second})->source;
+    expert_faults.arm({cache::ReadFaultKind::kError, source.file, source.offset, stream.catalog().slot_bytes(), 0, 1});
+    refused(run, "expert load");
+    require(expert_faults.fired() == 1, "missing expert read fault");
+    expert_faults.disarm();
     no_pins();
     d.restart();
 
@@ -169,19 +209,21 @@ int main(int argc, char **argv) try {
     config.capacity = (2 * kForwardWidth + 1) * s.top_k;
     config.include_mtp = true;
     config.sample_store = false;
+    cache::FaultSource faults, expert_faults;
+    config.fault_source = &expert_faults;
     std::unique_ptr<ExpertStream> stream;
     require(ExpertStream::open(*device, *store, config, stream, why), why);
-    cache::FaultSource faults;
     std::unique_ptr<Qwen4Decoder> decoder;
     Qwen4DecoderConfig options;
     options.context = 32;
     options.row_fault_source = &faults;
+    options.row_wait_ms = 2000;
     require(Qwen4Decoder::open(*device, *store, *stream, std::move(staged), options, decoder, why), why);
     reference::MtpConfig mtp;
     mtp.norm_per_stream = true;
     decoder->attach_mtp(std::make_unique<MtpDecoder>(*decoder, *store, mtp), mtp.norm_per_stream);
-    check(*decoder, *device, *stream, faults);
-    std::cout << "PASS layer prefill preflight, single-slot unions, binding retry, recovery and quarantine\n";
+    check(*decoder, *device, *stream, faults, expert_faults);
+    std::cout << "PASS layer prefill preflight, single-slot unions, binding retries, row and expert faults, recovery and quarantine\n";
     return 0;
 } catch (const std::exception &e) {
     std::cerr << "FAIL " << e.what() << '\n';
