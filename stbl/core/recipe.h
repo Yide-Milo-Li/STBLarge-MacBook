@@ -216,5 +216,5 @@ class Recipe {
     virtual bool pf_routers_x16() const { return false; }
     // Whether STBL_PREFILL_MAX is auto (core/pf_auto.cu) where the environment does not set it; false: passes of 16384 positions, as a
     // number. Last of the class, as pf_bias_vl.
-    virtual bool pf_auto_default() const { return true; }
+    virtual bool pf_auto_default() const { return false; }
 };

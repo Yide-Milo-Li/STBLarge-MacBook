@@ -1,4 +1,4 @@
-// STBL_PREFILL_MAX=auto, the default (but Recipe::pf_auto_default; core/engine_load.cu sets PfState::auto_cap): the passes of a prompt longer than p.cap (16384) as few as
+// STBL_PREFILL_MAX=auto (not set: Recipe::pf_auto_default; core/engine_load.cu sets PfState::auto_cap): the passes of a prompt longer than p.cap (16384) as few as
 // fit. Passes of equal length, n / k positions for the least k whose buffers fit in memory of their own -- what MemAvailable has
 // past the load's headroom and reserve (PfState::head_bytes; a model whose experts are all in the cache leaves gigabytes), taken
 // for this prefill and freed after it, nothing evicted -- or else where pf_borrow takes them -- at most a quarter
@@ -10,7 +10,8 @@
 // number of sub-chunks that does; none: pf_borrow refuses, naming the cache that would fit one sub-chunk. One pass or several
 // leave the same values in mode 0 (each position's arithmetic is the decode path's). In STBL_PF_FAST's modes a GEMM's sums can
 // follow its rows, a sub-chunk's: with several passes n / k is rounded up to whole sub-chunks (k + 1 passes when that does not
-// fit), so that every pass cuts the prompt where one pass does, and modes 1 .. 10 leave the values of one pass. Part 1 (modes 11
+// fit), so that every pass cuts the prompt where one pass does, and modes 1 .. 10 leave the values of one pass, but
+// for Hy4-flash from mode 4 (an expert's kernel goes by its rows in the pass) and Qwen3.8's BF16 weights in mode 10. Part 1 (modes 11
 // and 12) also takes its experts from the rows of a pass: its output follows the passes, so a longer prompt's are p.cap, however much more
 // would fit, and a pass that the cache does not lend for takes memory of its own, as above; shorter ones only where neither holds
 // it. Cluster support

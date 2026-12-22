@@ -52,10 +52,10 @@ speeds, are in [nemochonk.md](nemochonk.md#stbl_pf_fast).
   the pass reads anyway: the ones in some position's top 2, or used by the prompt's last 32 or the context's first 32
   positions, which keep all of theirs. The kept experts are weighted as the position routes them, and the weight of the
   others is dropped. The pass then reads fewer experts from the drive. In mode 12 the attention takes the indexer's top 256
-  positions (`STBL_PF_IDX_TOPK`) in place of the model's own count. Because the experts kept depend on the pass, both modes
-  run a longer prompt in passes of 16,384 positions, however much memory is free. Where neither the expert cache nor the free
-  memory holds a pass (of the prompt, if shorter), a prompt of any length runs in shorter passes, and the output is then another;
-  `STBL_PREFILL_MAX=16384` has such a prompt refused instead, and another number sets another length.
+  positions (`STBL_PF_IDX_TOPK`) in place of the model's own count. Because the experts kept depend on the pass, the output of
+  both modes follows the passes' length: 16,384 positions (with `STBL_PREFILL_MAX=auto` too), or `STBL_PREFILL_MAX`'s number. A prompt whose
+  pass the expert cache has no room for is refused; `auto` takes free memory outside the cache for it, or, where that does not hold
+  it either, runs shorter passes, and the output is then another.
 
 ### `STBL_PF_FAST=4`
 
