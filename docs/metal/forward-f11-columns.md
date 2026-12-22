@@ -1,11 +1,13 @@
 # Grouped F11 projections in Qwen4 Forward
 
-Set `STBL_METAL_F11_COLUMNS=1` before opening the model to try this candidate.
-The standalone decoder and the C library use the same Forward loader. Only the
-exact value `1` loads `metal/compute/kernels_f11_columns.metal` beside
-`kernels_dense.metal`. A missing or invalid source fails that open. The
-dispatcher keeps the choice until close. Unset the variable and reopen for
-the control.
+This path is on by default where `F11Policy` qualifies the four-value decoder,
+which is the measured Apple M5 Pro configuration. `STBL_METAL_F11_COLUMNS=0`
+turns it off and `1` turns it on for another device. An empty value counts as
+unset and any other value turns it off. The standalone decoder and the C
+library use the same Forward loader and read the variable when a model opens.
+When the path is on, the loader compiles `metal/compute/kernels_f11_columns.metal`
+beside `kernels_dense.metal`. A missing or invalid source fails that open. The
+dispatcher keeps the choice until close.
 
 ## What changes
 
@@ -28,8 +30,36 @@ The dispatcher checks each view against the same block and exception range,
 tracks its binding generation through commit and records the individual
 input and output ranges. The existing lease protects the slot through
 completion. A stale binding triggers the decoder's usual single rebuild.
-The option adds an auxiliary compilation at open and more registers per
+The path adds an auxiliary compilation at open and more registers per
 thread. The benefit depends on repeated routes, cache misses and GPU costs.
+
+## Results on the M5 Pro
+
+Both sides ran the same build of `8c98f6e` on 2026-12-22, with 5,120 slots and
+the 16,652-token LongBench input of the [width sweep](phase5-host.md). Only the
+option differed.
+
+| Measurement | Off | On |
+| --- | ---: | ---: |
+| Prefill of 4,096 tokens, both runs (s) | 105.63, 104.58 | 100.24, 100.11 |
+| Block of eight, positions 2,056 to 4,095 (ms) | 226.2 | 217.1 |
+| GPU time of that block (ms) | 157.1 | 148.9 |
+| Encoding time of that block (ms) | 9.9 | 9.0 |
+| Warm block of 2 positions, both rounds (ms) | 70.43, 70.42 | 69.29, 69.55 |
+| Warm block of 4 positions, both rounds (ms) | 120.86, 120.84 | 116.55, 116.80 |
+| Warm block of 8 positions, both rounds (ms) | 225.06, 225.97 | 216.55, 213.59 |
+
+The prefill runs alternated as off, on, on, off and gave the same token, logits
+and session. The rows for one block come from a single profiled pass per side.
+Warm blocks are means over the second pass of the first 304 tokens. A single
+step took 45.3 ms on both sides. In those warm blocks 19%, 35% and 48% of the
+routed uses at widths 2, 4 and 8 repeated an expert of another position. The
+isolated benchmark below was too noisy to show the gain at width 2.
+
+The device checks below passed, as did the C API with random rollback at width
+8 and with drafts. All timings used one document, so other text may repeat
+experts more or less often. The full 16,652 tokens were not timed with this
+path.
 
 ## Check on Apple Silicon
 
@@ -49,8 +79,8 @@ The first target needs no checkpoint. It checks widths 2–8 with shuffled
 inputs and destinations, both exception binding modes, untouched padding,
 FP32 and BF16 bits, invalid views, stale generations, in-flight rebinding and
 a conflict with every input and output range of an in-flight group.
-The second includes the first and compares two decoder opens across widths
-1–8. It checks ranked intermediates, logits, predictions and serialized
+The second includes the first, checks the default for the device and compares
+two decoder opens across widths 1–8. It checks ranked intermediates, logits, predictions and serialized
 state after full and partial rollback. One repeated down projection is
 rebound before commit to force a retry. For each extra occurrence of an
 expert, exactly two dispatches must disappear with no change in submission
@@ -60,13 +90,14 @@ For an existing converted `decode_fixture --write-fixture` model, use
 `F11_FIXTURE=1 F11_SLOTS=96`, with `CKPT` pointing to the fixture and
 `IDS` to its `ids.txt`. Only the test binary enables fixture staging.
 
-Run the standalone decoder and the C API comparison separately.
+Run the standalone decoder and the C API comparison separately. On another
+device, set `STBL_METAL_F11_COLUMNS=1` for both.
 
 ```sh
-STBL_METAL_F11_COLUMNS=1 make -C stbl/metal/engine -j2 decode \
+make -C stbl/metal/engine -j2 decode \
     CKPT="$CKPT" IDS="$IDS" MODE=correct TOKENS=8 \
     ARGS="--forward 8 --capacity 2048 --no-host"
-STBL_METAL_F11_COLUMNS=1 make -C stbl/metal/engine -j2 decode \
+make -C stbl/metal/engine -j2 decode \
     CKPT="$CKPT" IDS="$IDS" FORWARD=8 ROLLBACK=random \
     ARGS="--capacity 2048"
 ```
@@ -97,6 +128,6 @@ misses and dispatches. The reported interval covers `Qwen4Decoder::forward`
 through logit selection. It excludes model open, restart, inspection and
 the final state fold. The runner compares output bits and dispatch counts
 for both pairs. This isolated experiment does not establish a change in
-end-to-end generation speed. CPU simulation can check the comparisons and
+end-to-end speed. CPU simulation can check the comparisons and
 failure paths only. Metal compilation, device parity and performance need
 an Apple Silicon run.

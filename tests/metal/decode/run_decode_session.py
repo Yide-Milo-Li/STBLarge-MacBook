@@ -292,7 +292,9 @@ def run(a):
         raise Refused(f"{a.json} already holds a report")
     env = environment()
     # A request does not guarantee a grouped dispatch: singleton experts still use GEMV.
-    env["f11_columns_requested"] = os.environ.get("STBL_METAL_F11_COLUMNS") == "1"
+    # Null leaves the choice to the decoder, which groups by default on the M5 Pro.
+    option = os.environ.get("STBL_METAL_F11_COLUMNS")
+    env["f11_columns_requested"] = option == "1" if option else None
     if env["power"] == "battery" and not a.allow_battery:
         raise Refused("the machine is on battery power")
     os.makedirs(a.work, exist_ok=True)

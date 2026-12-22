@@ -288,10 +288,10 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(builds["b"]["shaders"][F11_SHADER], checksum(self.root / "checkout/stbl" / F11_SHADER))
             self.assertEqual(len(seen), 8)
             for arm, _, options in seen:
-                self.assertEqual(options, {F11_OPTION: "1"} if arm == "b" else {})
+                self.assertEqual(options, {F11_OPTION: "1" if arm == "b" else "0"})
             builds, seen = self.capture("control", [])
             self.assertEqual(set(builds["b"]["shaders"]), set(SHADERS))
-            self.assertFalse(any(options for *_, options in seen))
+            self.assertTrue(all(options == {F11_OPTION: "0"} for *_, options in seen))
             # A binary without the option stops the capture at its first forward.
             with self.assertRaisesRegex(ValueError, "grouped F11"):
                 self.capture("unsupported", ["a"], supported=False)

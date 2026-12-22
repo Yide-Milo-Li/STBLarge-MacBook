@@ -172,6 +172,8 @@ At width eight, the shared weight read was slower than eight separate dispatches
 
 Warm blocks are means over the second and third pass of the same 304 tokens. A single step took 45.1 ms there.
 
+[Grouped F11 columns](forward-f11-columns.md#results-on-the-m5-pro) are now the default on the M5 Pro. They took the same 4,096-token prefill from 105.1 to 100.2 s on average.
+
 The [fold](../../stbl/models/qwen4_moe/metal/forward.cpp) commits just the retained GDN deltas and ring rows. QSA can leave rejected K/V and pooled rows allocated because subsequent attention and session writes stop at the live prefix. A new forward folds into its first submission. Saving or drafting can submit the fold on its own. `stbl_step_n` chunks inputs above eight and only its final chunk remains reversible. A final chunk of two to eight positions rolls back to any prefix. A chunk of one position runs the single-step path. On the M5 Pro that path has the [parallel attention](m5pro-attention.md#attention) and takes one submission a layer. `stbl_rollback(0)` after it is refused. `stbl_prefill` commits the prompt in blocks of eight and returns the last prediction. A leaf is refused.
 
 The [standalone decoder](../../tests/metal/decode/decode.cpp) checks the number and order of submissions, counts distinct experts independently, and compares layer outputs, BF16 logits and hashes of live state against single steps. It checks each intermediate fold after the next forward has run, changes rejected inputs and poisons future QSA rows before reuse. The C API check opens a fresh model for replay and restores the empty session to preserve the starting price estimates. Timed forwards require all input IDs up front so generating them cannot warm the same routes.

@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <utility>
 
+#include "models/qwen4_moe/metal/f11_policy.h"
 #include "models/qwen4_moe/metal/resident_stage.h"
 #include "models/qwen4_moe/metal/gated_residual_columns.h"
 #include "models/qwen4_moe/metal/gdn_columns.h"
@@ -41,14 +42,21 @@ bool refuse(std::string &error, const std::string &why) {
 const char *const kMoeResidents[] = {"gate.weight", "shared_expert_gate.weight", "shared_expert.gate_proj.weight",
                                      "shared_expert.up_proj.weight", "shared_expert.down_proj.weight"};
 
+// One dispatch for all positions that route to the same F11 expert. It uses the four-value
+// decoder, so it is on where F11Policy qualifies that decoder. STBL_METAL_F11_COLUMNS=1 turns
+// it on elsewhere and any other value turns it off.
+bool groups_f11_columns(const Dispatcher &d) {
+    const char *option = std::getenv("STBL_METAL_F11_COLUMNS");
+    return option && *option ? !strcmp(option, "1") : F11Policy::selected(d).qualified();
+}
+
 }  // namespace
 
 bool load_forward_libraries(Dispatcher &d, const std::string &dense_path, const std::string &qwen_path,
                             bool mtp, ComputeError &err) {
     const auto dir = [](const std::string &path) { return path.substr(0, path.find_last_of("/\\") + 1); };
     const auto model = dir(qwen_path);
-    const char *columns = std::getenv("STBL_METAL_F11_COLUMNS");
-    if (columns && !strcmp(columns, "1") &&
+    if (groups_f11_columns(d) &&
         !d.load_library(Dispatcher::kF11ColumnsLibrary, dir(dense_path) + "kernels_f11_columns.metal", err)) return false;
     return load_column_libraries(d, dir(dense_path) + "kernels_columns.metal", model + "kernels_qwen4_columns.metal", err) &&
            d.load_library(kQwen4GdnColumnsLibrary, model + "kernels_qwen4_gdn_columns.metal", err) &&

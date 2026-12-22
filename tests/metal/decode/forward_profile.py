@@ -16,7 +16,7 @@ SHADERS = ("metal/compute/kernels.metal", "metal/compute/kernels_dense.metal",
            "models/qwen4_moe/metal/kernels_qwen4.metal", "metal/compute/kernels_columns.metal",
            "models/qwen4_moe/metal/kernels_qwen4_columns.metal",
            "models/qwen4_moe/metal/kernels_qwen4_gdn_columns.metal")
-# The decoder loads this source only for a forward with the option set to 1.
+# A forward loads this source by default on the M5 Pro. The runner always sets the option to 0 or 1.
 F11_OPTION = "STBL_METAL_F11_COLUMNS"
 F11_SHADER = "metal/compute/kernels_f11_columns.metal"
 
@@ -35,7 +35,7 @@ def child_env(f11_columns):
     if F11_OPTION in os.environ:
         raise ValueError(f"unset {F11_OPTION} and choose its builds with --f11-columns")
     env = {k: v for k, v in os.environ.items() if not k.startswith("STBL_METAL_")}
-    return dict(env, **{F11_OPTION: "1"}) if f11_columns else env
+    return dict(env, **{F11_OPTION: "1" if f11_columns else "0"})
 
 
 def run_decode(command, raw, lock_wait, env=None):
@@ -144,7 +144,7 @@ def main():
     p.add_argument("--root-a", type=Path, default=ROOT, help="baseline checkout containing stbl/")
     p.add_argument("--root-b", type=Path, default=ROOT, help="candidate checkout containing stbl/")
     p.add_argument("--f11-columns", nargs="+", choices=("a", "b"), default=[],
-                   help=f"builds that run with {F11_OPTION}=1, their checkouts must hold its shader")
+                   help=f"builds that run with {F11_OPTION}=1, their checkouts must hold its shader. Others run with 0")
     p.add_argument("--ckpt", type=Path, required=True)
     p.add_argument("--ids", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True, help="new directory for raw captures and logs")
