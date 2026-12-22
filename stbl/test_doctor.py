@@ -264,9 +264,12 @@ c, r, _ = rows(h)
 check("STBL_CALIB=0: note", r["read speed"]["status"] == "note" and "STBL_CALIB=0" in r["read speed"]["now"], r["read speed"])
 
 mac = Fake("mac", sys=("Darwin", "25.6.0", "arm64"))
+open(os.path.join(mac.where, "libstbl-metal.dylib"), "wb").close()
+mac.env["STBL_METAL_ROOT"] = HERE
 mac.probe = lambda b: (True, "Darwin arm64")
 c, r, _ = rows(mac)
 check("Apple Silicon selects Metal", r["Apple Silicon"]["status"] == "ok" and "Picked: Metal" in r["engine"]["now"], r)
+check("Metal checks its shaders and skips CUDA calibration", r["Metal shaders"]["status"] == "ok" and "read speed" not in r, r)
 c, text = run(Fake("unsupported", sys=("FreeBSD", "14", "amd64")))
 check("unsupported OS: exit 2, says what it runs on", c == 2 and "runs on Linux" in text and "nothing was checked" in text, text)
 c, text = run(doctor.Host())

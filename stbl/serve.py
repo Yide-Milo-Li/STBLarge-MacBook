@@ -3291,6 +3291,8 @@ def main(prepare=None):
         global CKPT
         try:
             if prepare is not None:
+                if hasattr(prepare, "backend"):
+                    prepare.backend = backends.row_of(a.lib, a.backend)
                 CKPT = prepare()
                 Handler.slow = getattr(prepare, "slow", None)
             if a.parallel > 1:
@@ -3299,6 +3301,8 @@ def main(prepare=None):
             else:
                 eng = Engine(a)
         except BaseException as e:  # noqa: BLE001  (stbl_open failing exits with its reason)
+            if stop.is_set():  # shutdown cancelled preparation and owns the exit status
+                return
             log(f"load failed: {e}")
             os._exit(1)
         eng.t_start = time.time()

@@ -21,7 +21,8 @@ on from where it stopped. Both check the free space first and say what they foun
 A model that takes images gets its image libraries (Pillow) the first time `run` or `serve` starts it, with a line saying what
 was installed and how large (image_deps.py); offline or when they cannot be installed, a line says what is missing and how to
 install it, and text works as before.
-Copies that are not read this time (too little free space or a directory that cannot be written to make them, a stale copy,
+Metal requires both F11 stores and stops if it cannot prepare them. On CUDA, copies that are not read this time
+(too little free space or a directory that cannot be written to make them, a stale copy,
 another stblarge making them, a switch set to 0) leave the model running from its checkpoint's own weights, more slowly, and a
 notice at each start says so, each reason with what lets it read them (slow_reasons). `run` with a prompt answers it and exits;
 without one it is a chat in the terminal (chat_cli.py; /? lists its commands). `stblarge list` shows the models on this machine and whether each is ready. `stblarge doctor` checks the machine
@@ -253,10 +254,9 @@ def fetch_files(model, d, lack):
 ELSEWHERE_HINT = "if it is already downloaded somewhere else (hf download --local-dir, git clone), give that directory: stblarge run DIR"
 
 
-def resolve(model, revision=None, copies=True, sub="run"):
+def resolve(model, revision=None, copies=True, sub="run", *, metal=False):
     """(checkpoint directory, served name): a local directory as is; a repo id where it already is (locate), else fetched into
-    the Hugging Face cache (after a check of the free space: for the download, and for the copies too under stblarge convert;
-    run and serve say when the copies will not fit, unless copies is False)."""
+    the Hugging Face cache (check room for the download and, for Metal or stblarge convert, the copies too)."""
     import run
     if model is None:
         return run.CKPT, None
@@ -266,6 +266,8 @@ def resolve(model, revision=None, copies=True, sub="run"):
     found = locate(model, revision)
     if found[0]:
         path, where, note, lack = found
+        if metal:
+            require_metal_model(path)
         if lack:
             n = fetch_files(model, path, lack)
             say(f"using the local copy of {model} at {path} ({where}{note}), which lacked {', '.join(lack)}: fetched "
@@ -274,6 +276,8 @@ def resolve(model, revision=None, copies=True, sub="run"):
             say(f"using the local copy of {model} at {path} ({where}{note}): nothing to download")
         return path, model
     _, looked, partial = found
+    if metal:
+        require_metal_model(model)
     os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")  # stblarge's own line (Ticker) instead of a bar per file
     from huggingface_hub import errors, snapshot_download
     import model_registry
@@ -298,7 +302,7 @@ def resolve(model, revision=None, copies=True, sub="run"):
         need, made = space_gb(steps)
         dl = max((total or 0) - have, 0) / 1e9
         free = free_gb(hub_cache())
-        conv = sub == "convert"  # run and serve: copies that do not fit are not made, and the model runs without them
+        conv = sub == "convert" or metal  # Metal has no fallback to unconverted weights.
         hard = dl + need if conv else dl
         if free < hard:
             temp = sum(s["gb"] for s in steps if s.get("until"))
@@ -383,6 +387,88 @@ def remote_sha(model):
 
 
 # ---- the copies, made when missing
+def require_metal_model(model):
+    import model_registry
+    t = backends.model_type(model)
+    if t not in backends.METAL["models"]:
+        sys.exit(f"stblarge: Metal runs qwen4_moe only. Give Qwen/Qwen4-35B-A3B or its local directory (got {model})")
+    steps = model_registry.entry(t)["convert"]
+    for s in steps:
+        if _elsewhere(s):
+            sys.exit(f"stblarge: Metal requires the adjacent {s['copy']} store. Unset {s['switch']} or set it to 1")
+    return steps
+
+
+class MetalTools:
+    """Keep server shutdown from missing a child between the build and conversion."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.child = None
+        self.cancelled = False
+
+    def cancel(self):
+        import signal
+        with self.lock:
+            self.cancelled = True
+            if self.child and self.child.poll() is None:
+                try:
+                    # The conversion wrapper also has a writer or verifier of its own.
+                    os.killpg(self.child.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                self.child.wait()
+
+    def run(self, args):
+        import subprocess
+        with self.lock:
+            if self.cancelled:
+                sys.exit(0)
+            self.child = subprocess.Popen(args, env=_child_env(), stdout=sys.stderr, start_new_session=True)
+        try:
+            rc = self.child.wait()
+        except KeyboardInterrupt:
+            self.cancel()
+            raise
+        if self.cancelled:
+            sys.exit(0)
+        return rc
+
+
+def metal_copies(ckpt, model, revision, sub, tools=None):
+    """The Metal loader opens both adjacent stores unconditionally, including after an upgrade."""
+    tools = tools or MetalTools()
+    steps = require_metal_model(ckpt)
+    lock = None
+    try:
+        lock = take_lock(ckpt, sub, model, revision)
+        state = copies_state(ckpt, steps, metal=True)
+        todo = [s for s, st, _ in state if st != "done"]
+        if not todo:
+            return say(f"{ckpt}: f11 and f11res are made: nothing to convert")
+        reasons = slow_reasons(ckpt, state, free_gb(os.path.dirname(ckpt)), model, revision, metal=True)
+        if reasons:
+            sys.exit("stblarge: Metal requires both stores. " + "; ".join(f"{why}. {fix}" for why, fix in reasons))
+        weights = os.path.join(HERE, "metal", "weights")
+        cmd = [sys.executable, os.path.join(weights, "convert.py"), "--ckpt", ckpt]
+        # Completed stores can come from an older revision with a different tag.
+        cmd.extend("--skip-" + s["name"] for s, st, _ in state if st == "done")
+        say(f"preparing {_copies(todo)} beside {ckpt}. If interrupted, repeat {again(sub, model, revision)}")
+        for args in (["make", "-C", weights, "host-tools", "verify-tool"], cmd):
+            rc = tools.run(args)
+            if rc:
+                say(f"Metal preparation failed (exit {rc}). {again(sub, model, revision)} retries it")
+                sys.exit(rc if rc > 0 else 128 - rc)
+        for s, st, why in copies_state(ckpt, steps, metal=True):
+            if st != "done":
+                sys.exit(f"stblarge: {ckpt}{s['copy']} is incomplete after conversion: {why or st}")
+    except OSError as e:
+        sys.exit(f"stblarge: cannot prepare the Metal stores: {e}")
+    finally:
+        if lock is not None:
+            os.close(lock)
+
+
 def ensure_copies(path, model, revision, sub):
     """Before a load: one line on what the model's recipe copies are; those not made yet are made now (make_copies), after a
     check of the free space and of their directory, unless another stblarge holds the checkpoint's lock (it is making them) or a
@@ -536,11 +622,14 @@ class Prepare:
     copies are not read (serve shows it on /health and in its "listening on" line)."""
 
     def __init__(self, a):
-        self.a, self.slow = a, None
+        self.a, self.slow, self.backend = a, None, None
+        self.metal_tools = MetalTools()
 
     def __call__(self):
         import run
         a = self.a
+        if self.backend is backends.METAL:
+            return prepare_metal(a, "serve", self.metal_tools)[0]
         path, _ = resolve(a.model, a.revision, sub="serve")
         path = run.use_model(path)
         self.slow = ensure_copies(path, a.model, a.revision, "serve")
@@ -548,8 +637,8 @@ class Prepare:
         image_deps.ensure(path, say)  # the model's image libraries, the first time it runs (image_deps.py)
         return path
 
-    @staticmethod
-    def cancel():
+    def cancel(self):
+        self.metal_tools.cancel()
         for p in list(CHILDREN):
             p.terminate()  # by its PID
             p.wait()
@@ -559,13 +648,19 @@ def serve(argv):
     ap = argparse.ArgumentParser(prog="stblarge serve", add_help=False)
     ap.add_argument("model", nargs="?")
     ap.add_argument("--revision")
+    backends.add_args(ap)
     a, rest = ap.parse_known_args(argv)
+    if a.lib:
+        rest.extend(["--lib", a.lib])
+    if a.backend:
+        rest.extend(["--backend", a.backend])
     import serve as srv
     if "-h" in rest or "--help" in rest:  # before resolve: no download, no load
         print("usage: stblarge serve [MODEL] [--revision REV] [the serve.py options below]\n\n"
               "The model is found, fetched and converted after the port opens; until it is loaded every endpoint answers 503.\n"
-              "HF_HUB_OFFLINE=1: nothing is downloaded. Copies not read this time (not makeable now, stale, being made by another\n"
-              "stblarge, switched off) leave it running from the checkpoint's own weights, more slowly; it says why at the start,\n"
+              "HF_HUB_OFFLINE=1: nothing is downloaded. Metal requires both F11 stores. On CUDA, copies not read this time\n"
+              "(not makeable now, stale, being made by another stblarge, switched off) leave it running from the checkpoint's\n"
+              "own weights, more slowly. It says why at the start,\n"
               "in its \"listening on\" line and on /health.\n")
         sys.argv = ["stblarge serve", *rest]
         return srv.main()
@@ -643,6 +738,15 @@ def entx_convert(argv):
     os.execv(exe,cmd)
 
 
+def prepare_metal(a, sub, tools=None):
+    import run
+    path, repo = resolve(a.model, a.revision, sub=sub, metal=True)
+    # The C entry point appends .f11 and .f11res directly, even to a trailing slash.
+    path = run.use_model(os.path.abspath(path))
+    metal_copies(path, a.model, a.revision, sub, tools)
+    return path, repo
+
+
 def chat(argv):
     import run
     import chat_cli
@@ -688,12 +792,15 @@ def chat(argv):
     import run
     a.lib = backends.choose(a.lib, a.backend, a.model)
     run.check_lib(a.lib, a.backend)  # before a download or a conversion
-    path, repo = resolve(a.model, a.revision)
     import serve as srv
-    srv.CKPT = run.use_model(path)
-    ensure_copies(srv.CKPT, a.model, a.revision, "run")
-    import image_deps
-    image_deps.ensure(srv.CKPT, say)  # the model's image libraries, the first time it runs (image_deps.py)
+    if backends.row_of(a.lib, a.backend) is backends.METAL:
+        srv.CKPT, repo = prepare_metal(a, "run")
+    else:
+        path, repo = resolve(a.model, a.revision)
+        srv.CKPT = run.use_model(path)
+        ensure_copies(srv.CKPT, a.model, a.revision, "run")
+        import image_deps
+        image_deps.ensure(srv.CKPT, say)  # the model's image libraries, the first time it runs (image_deps.py)
     if prompt == "":
         say(f"no prompt (stdin was empty, and no PROMPT or -p): the model is ready; {again('run', a.model, a.revision)} \"PROMPT\" answers one")
         sys.exit(2)
@@ -751,6 +858,8 @@ def list_models(argv):
     snapshots of a model this engine runs), each with its size, its copies and whether it is ready to run."""
     import model_registry
     argparse.ArgumentParser(prog="stblarge list", description=list_models.__doc__.split(":", 1)[1].strip()).parse_args(argv)
+    engine = backends.pick()
+    metal = engine.row is backends.METAL or backends.SYSTEM == "Darwin"
     found = {}
     for t, m in model_registry.MODELS.items():
         for v in m.get("variants", [m]):
@@ -777,7 +886,7 @@ def list_models(argv):
         except SystemExit:
             continue  # not a model this engine runs
         miss = missing_files(d)
-        state = copies_state(d.rstrip("/"), steps)
+        state = copies_state(d.rstrip("/"), steps, metal=metal)
         todo = [s["name"] for s, st, _ in state if st in ("to do", "stale") and not _elsewhere(s)]
         made = [s for s, st, _ in state if st == "done"]
         spare = [s for s, st, _ in state if st == "not needed" and os.path.isdir(d + s["copy"])]
@@ -787,8 +896,10 @@ def list_models(argv):
         if fresh and len(fresh) == len(todo):  # another stblarge making them: its lock held (tried, not kept)
             fd = try_lock(ck)
             busy = progress(ck, fresh) if fd is None else os.close(fd)
-        slow = [] if miss else slow_reasons(ck, state, free_gb(os.path.dirname(ck)), repo or d, None, busy)
-        ready = (f"no: download not whole ({len(miss)} files missing; stblarge run {repo or d} resumes it)" if miss
+        slow = [] if miss else slow_reasons(ck, state, free_gb(os.path.dirname(ck)), repo or d, None, busy, metal=metal)
+        ready = ("no: Metal runs qwen4_moe only" if metal and t not in backends.METAL["models"]
+                 else f"no: download not whole ({len(miss)} files missing; stblarge run {repo or d} resumes it)" if miss
+                 else "no: Metal requires both stores. " + "; ".join(w for w, _ in slow) if metal and slow
                  else f"yes, more slowly than with the converted copies: {_copies(unread_steps(ck, state, busy))} not read "
                       f"({'; '.join(w for w, _ in slow)})" if slow
                  else f"yes, after its copies are made ({', '.join(todo)}; stblarge run makes them)" if todo else "yes")
@@ -800,7 +911,7 @@ def list_models(argv):
         print(f"No models here (looked in the models' directories and {hub_cache()}). stblarge run REPO_ID downloads one.")
     for name, d, t, gb, copies, ready in rows:
         print(f"{name}\n  path    {d}\n  model   {t}, {gb:.1f} GB\n  copies  {copies}\n  ready   {ready}")
-    print("engine: " + backends.pick().line())  # the library run and serve use here
+    print("engine: " + engine.line())  # the library run and serve use here
 
 
 # stblarge convert makes a model's copies from its recipe: model.json's "convert", the steps in order. A step:
@@ -875,7 +986,8 @@ def _stale(step, ckpt):
     """Why the finished copy (its manifest there) does not fit this checkpoint or this version's format; None when it does."""
     d = ckpt + step["copy"]
     try:
-        lines = open(os.path.join(d, step["done"]), errors="replace").read().splitlines()
+        with open(os.path.join(d, step["done"]), errors="replace") as f:
+            lines = f.read().splitlines()
     except OSError as e:
         return f"{step['done']}: {e.strerror}"
 
@@ -912,7 +1024,7 @@ def _stale(step, ckpt):
             e, st = int(kv["experts"][0]), int(kv["expert_stride"][0])
             want = {**{f: e * st for f in layers}, "index.bin": len(layers) * e * int(kv["pieces"][0]) * 16,
                     "tables.bin": len(layers) * int(kv["segs"][0]) * 16}
-        elif kind == "stbl-f12res":
+        elif kind in ("stbl-f12res", "stbl-f11res"):
             want = {"res.bin": int(total[2])}
     except (KeyError, IndexError, ValueError):
         return f"{step['done']} unreadable"
@@ -935,9 +1047,14 @@ def copy_state(step, ckpt):
     return ("stale", why) if why else ("done", "")
 
 
-def copies_state(ckpt, steps):
+def copies_state(ckpt, steps, *, metal=False):
     """[(step, state, why)], state "done", "to do", "stale" or "not needed" (an intermediate copy whose later step is done)."""
     st = {s["name"]: copy_state(s, ckpt) for s in steps}
+    if metal:
+        for s in steps:
+            # convert.py removes its binding only after post-conversion verification.
+            if st[s["name"]][0] == "done" and os.path.lexists(os.path.join(ckpt + s["copy"], ".stbl_run_meta.json")):
+                st[s["name"]] = "to do", "verification pending"
     return [(s, "not needed", "") if st.get(s.get("until"), ("",))[0] == "done" else (s, *st[s["name"]]) for s in steps]
 
 
@@ -1040,13 +1157,19 @@ def unread_steps(ckpt, state, busy=None):
     return [s for s, st, _ in state if st != "not needed" and (_off(s) or st in ("to do", "stale") and not _elsewhere(s) or s["copy"] in dirs)]
 
 
-def slow_reasons(ckpt, state, free, model, revision, busy=None, writable=lambda p: os.access(p, os.W_OK)):
+def slow_reasons(ckpt, state, free, model, revision, busy=None, writable=lambda p: os.access(p, os.W_OK), *, metal=False):
     """Why a load does not read every copy of the recipe, each with what lets it read them: [(why, how)]; [] when it reads them
     all. state: copies_state's; free: the GB free beside the checkpoint; busy: progress's line when another stblarge holds the
     checkpoint's lock. One reason a line: a switch set to 0, a stale copy, another process making them, a directory that cannot
     be written, too little free space, and a conversion that stopped part of the way (said with the reason that keeps it from
     going on)."""
     conv, out = again("convert", model, revision), []
+    if metal:
+        for s, _, _ in state:
+            for v, _ in _elsewhere(s):
+                out.append((f"{v} overrides the required {s['copy']} store", f"unset {v} or set it to 1"))
+        if out:
+            return out
     off = {}
     for s, st, _ in state:
         if st != "not needed":
@@ -1067,7 +1190,9 @@ def slow_reasons(ckpt, state, free, model, revision, busy=None, writable=lambda 
             out.append(("another stblarge is making them now" + (f" ({busy})" if busy else ""),
                         "when it has finished, run the same command again"))
         else:
-            no = blocked(ckpt, todo, free, model, revision, writable)
+            # A Metal store awaiting verification already occupies its full output space.
+            writing = [s for s in todo if not metal or not os.path.isfile(os.path.join(ckpt + s["copy"], s["done"]))]
+            no = writing and blocked(ckpt, writing, free, model, revision, writable)
             if no:
                 out.append(no[:2])
     held = bool(out) and busy is None  # a stopped conversion goes on once nothing holds it back
@@ -1118,6 +1243,9 @@ def convert_model(argv):
         print(f"stblarge convert: {text}", flush=True)
 
     t, v = model_registry.by_repo(a.model)
+    if backends.SYSTEM == "Darwin" and (t in backends.METAL["models"] or backends.model_type(a.model) in backends.METAL["models"]):
+        prepare_metal(a, "convert")
+        return
     if t and not v.get("convert"):  # a repo id with nothing to make: no download
         return say(f"{a.model} needs no copies: {again('run', a.model, a.revision)} reads its checkpoint as is")
     if t:  # a repo id: what the copies will need, before a download

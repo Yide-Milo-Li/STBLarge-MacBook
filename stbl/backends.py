@@ -21,7 +21,9 @@ the others. --lib PATH, else --backend NAME, else STBL_BACKEND=NAME: that librar
 import ctypes
 import functools
 import os
+from pathlib import Path
 import platform
+import shlex
 import shutil
 import subprocess
 import sys
@@ -65,14 +67,69 @@ def nvcc_hint(tree, built):
             f"its directory as make -C {tree} CUDA_HOME=DIR")
 
 
+@functools.cache
 def apple_gpu():
     machine = platform.machine()
-    return (machine == "arm64" and SYSTEM == "Darwin", f"{SYSTEM} {machine}")
+    if SYSTEM != "Darwin" or machine != "arm64":
+        return False, f"{SYSTEM} {machine}"
+    version = platform.mac_ver()[0]
+    # Keep Metal initialization out of the CLI process, even for doctor.
+    try:
+        r = subprocess.run([sys.executable, "-c",
+                            "import ctypes as c, sys; "
+                            "device = c.CDLL('/System/Library/Frameworks/Metal.framework/Metal').MTLCreateSystemDefaultDevice; "
+                            "device.restype = c.c_void_p; sys.exit(0 if device() else 1)"],
+                           capture_output=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f"Metal device probe: {type(e).__name__}"
+    if r.returncode:
+        return False, f"no default Metal device on macOS {version}"
+    try:
+        chip = subprocess.check_output(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"],
+                                       stderr=subprocess.DEVNULL, text=True, timeout=1).strip()
+    except (OSError, subprocess.SubprocessError):
+        chip = machine
+    return True, f"{chip}, default Metal device, macOS {version}"
+
+
+def legacy_metal(lib):
+    """Only reuse an old shared filename when it links the Metal framework."""
+    try:
+        r = subprocess.run(["/usr/bin/otool", "-L", lib], capture_output=True, timeout=3)
+        return not r.returncode and any(b"/Metal.framework/" in dep for dep in r.stdout.splitlines()[1:])
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def shader_error(lib, env):
+    root = Path(env.get("STBL_METAL_ROOT") or os.path.dirname(os.path.realpath(lib)))
+    # An install records its sources so a missing file is visible even in the original checkout.
+    try:
+        files = (Path(HERE) / "build/metal/decode/shaders.list").read_text().splitlines()
+    except FileNotFoundError:
+        files = [str(shader.relative_to(HERE)) for tree in ("metal/compute", "models/qwen4_moe/metal")
+                 for shader in (Path(HERE) / tree).glob("*.metal")]
+    except (OSError, ValueError) as e:
+        return f"cannot read the Metal shader list: {e}"
+    if not files:
+        return "no Metal shader sources found. Run make -C stbl/metal/engine install"
+    for name in files:
+        path = root / name
+        if not path.is_file():
+            return f"missing {path}. Set STBL_METAL_ROOT to the matching stbl directory"
 
 
 def metal_doctor(d):
     found, detail = d.h.probe(METAL)
-    d.add("ok" if found else "FAIL", "Apple Silicon", detail)
+    d.add("ok" if found else "FAIL", "Apple Silicon", f"{detail}. Requires Apple Silicon and Metal Shading Language 3.2",
+          None if found else "use native arm64 Python on an Apple Silicon Mac with an up-to-date macOS")
+    tools = Path(d.h.where) / "build/metal/weights"
+    missing = [name for name in ("f12conv", "f12resconv", "verify") if not os.access(tools / name, os.X_OK)]
+    if missing:
+        d.add("note", "Metal converters", "run and serve build missing tools on first conversion: " + ", ".join(missing),
+              METAL["build"].format(stbl=shlex.quote(d.h.where)))
+    else:
+        d.add("ok", "Metal converters", str(tools))
 
 
 METAL = {"name": "metal", "label": "Metal", "system": "Darwin", "lib": "libstbl-metal.dylib",
@@ -102,6 +159,8 @@ def model_type(model):
 
 def row_of(lib, name=None):
     """The backend of library file lib: the one named, else the one whose file name it has, else the first."""
+    if not name and SYSTEM == "Darwin" and METAL in BACKENDS:
+        return METAL
     return (next((b for b in BACKENDS if b["name"] == name), None) or next((b for b in BACKENDS if b["lib"] == os.path.basename(lib)), None)
             or BACKENDS[0])
 
@@ -114,19 +173,25 @@ class Pick:
         self.where, self.system, self.model, self._probe = where, system, model, probe
         self.rows = [b for b in BACKENDS if b["system"] == system]
         self.row = self.lib = self.note = self.stop = self.named = None
-        self.seen, self._t = {}, False
+        self.seen, self._t, self._legacy = {}, False, None
 
     def path(self, b):
         path = os.path.join(self.where, b["lib"])
         # Earlier Apple Silicon installs used the same filename as CUDA on Linux.
-        if b is METAL and not os.path.isfile(path):
+        if b is METAL and not os.path.lexists(path):
             legacy = os.path.join(self.where, "libstbl.so")
-            if os.path.isfile(legacy):
+            if os.path.isfile(legacy) and self.legacy(legacy):
                 return legacy
         return path
 
+    def legacy(self, path):
+        if self._legacy is None:
+            self._legacy = legacy_metal(path)
+        return self._legacy
+
     def built(self, b):
-        return os.path.isfile(self.path(b))
+        path = self.path(b)
+        return os.path.isfile(path) and (b is not METAL or not os.path.islink(path) or self.legacy(path))
 
     def hw(self, b):
         if b["name"] not in self.seen:
@@ -143,7 +208,7 @@ class Pick:
 
     def build(self, b):
         hint = b.get("hint") and b["hint"](self.where, False)
-        return b["build"].format(stbl=self.where) + (f"; {hint}" if hint else "")
+        return b["build"].format(stbl=shlex.quote(self.where)) + (f"; {hint}" if hint else "")
 
     def device(self, b):
         found, detail = self.hw(b)
@@ -169,7 +234,7 @@ class Pick:
     def fixes(self):
         """What to run when none was picked: building the libraries of the devices found here, else of every backend here."""
         if self.stop:
-            b = next((x for x in self.rows if x["name"] == self.named[1]), None)
+            b = next((x for x in self.rows if self.named and x["name"] == self.named[1]), None)
             return self.build(b) if b and not self.built(b) else None
         todo = [b for b in self.rows if not self.built(b) and self.runs(b)]
         todo = [b for b in todo if self.hw(b)[0]] or todo
@@ -203,6 +268,9 @@ def pick(lib=None, backend=None, model=None, env=None, where=None, system=None, 
     name = backend or env.get("STBL_BACKEND") or None
     if lib:
         p.lib, p.row = lib, row_of(lib, name)
+        if p.row is METAL and not p.runs(p.row):
+            p.stop = f"{lib}: {p.only(p.row)}"
+            p.lib = p.row = None
         return p
     if name:
         src = f"--backend {name}" if backend else f"STBL_BACKEND={name}"
@@ -253,14 +321,22 @@ def choose(lib=None, backend=None, model=None):
     return p.lib
 
 
+def load_library(lib, backend=None):
+    engine = ctypes.CDLL(lib)
+    if row_of(lib, backend) is METAL:
+        for name in ("stbl_open", "stbl_step_n", "stbl_prefill", "stbl_close"):
+            if not hasattr(engine, name):
+                raise OSError(f"missing engine symbol {name}")
+
+
 def check(lib, backend=None):
     """Before a model is fetched, converted or loaded: the engine library is there and loads; else why, and what to do
     (SystemExit), in the words of its backend (row_of)."""
     try:
-        ctypes.CDLL(lib)
+        load_library(lib, backend)
     except OSError as e:
         b, tree = row_of(lib, backend), os.path.dirname(os.path.abspath(lib))
-        build = b["build"].format(stbl=tree)
+        build = b["build"].format(stbl=shlex.quote(tree))
         hint = b.get("hint") and b["hint"](tree, os.path.isfile(lib))
         if not os.path.isfile(lib):
             sys.exit(f"stblarge: the engine library {lib} is not built: build it with {build} (nothing was downloaded or loaded)"
@@ -271,3 +347,7 @@ def check(lib, backend=None):
                      + (f" ({hint})" if hint else ""))
         sys.exit(f"stblarge: the engine library {lib} does not load ({e}); no {b['device']} found ({detail}), which the {b['label']} "
                  f"engine runs on. If one is there, build it again on this machine, with {build}")
+    if row_of(lib, backend) is METAL:
+        problem = shader_error(lib, os.environ)
+        if problem:
+            sys.exit("stblarge: " + problem)

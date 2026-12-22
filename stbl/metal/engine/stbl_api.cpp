@@ -1,5 +1,5 @@
 // The C entry points of the engine library on Apple Silicon: the symbols stbl/run.py binds from
-// libstbl.so, over the Metal decoder of Qwen4 (models/qwen4_moe/metal/decoder.h). The signatures
+// libstbl-metal.dylib, over the Metal decoder of Qwen4 (models/qwen4_moe/metal/decoder.h). The signatures
 // are those of the CUDA engine (core/engine_api.cu), so the Python side runs unchanged.
 //
 //   stbl_open, stbl_close         the store, the staged weights, the expert cache and the decoder
@@ -24,6 +24,7 @@
 // layer's routed experts as int32 in rank order.
 
 #include <dlfcn.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -92,14 +93,15 @@ struct stbl_model {
 
 namespace {
 
-// The directory of this library: stbl/, which holds the kernel sources at their places.
+// Resolve a relative dlopen path and any symlinks before the caller can change directories.
 std::string library_dir() {
     Dl_info info;
-    if (!dladdr(reinterpret_cast<const void *>(&library_dir), &info) || !info.dli_fname) return ".";
-    const std::string path = info.dli_fname;
-    const size_t slash = path.find_last_of('/');
-    return slash == std::string::npos ? "." : path.substr(0, slash);
+    char path[PATH_MAX];
+    if (!dladdr(reinterpret_cast<const void *>(&library_dir), &info) || !info.dli_fname || !realpath(info.dli_fname, path))
+        return {};
+    return std::string(path, strrchr(path, '/') - path);
 }
+const std::string installed_dir = library_dir();
 
 // Price matrix traffic from a timed read of the staged output head. The
 // first command builds the pipeline. Only the second enters the prior.
@@ -136,7 +138,8 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots) {
         if (value && *value && strcmp(value, "0")) throw std::runtime_error(std::string(option) + " is unavailable on Metal");
     }
     const char *root_env = getenv("STBL_METAL_ROOT");
-    const std::string root = root_env && root_env[0] ? root_env : library_dir();
+    const std::string root = root_env && root_env[0] ? root_env : installed_dir;
+    if (root.empty()) throw std::runtime_error("cannot locate the Metal library; set STBL_METAL_ROOT to its shader directory");
     const std::string ckpt = path;
     ComputeError err;
     if (!Dispatcher::create(root + "/metal/compute/kernels.metal", "", m->disp, err) ||
