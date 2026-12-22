@@ -22,6 +22,7 @@
 //                    vector, and the first vector that differs is reported with the functions'
 //                    distances at that position. --no-host leaves the host decode out.
 //   --mode time      no checks and no trace: the wall time of each token and its parts.
+//   --forward-profile FILE   new JSONL file for fixed IDs in time mode, serial or --forward
 //   --forward N      run blocks of 1..8 positions. In correct mode compare every column with
 //                    single steps and the folded state at each block boundary. --no-host
 //                    skips the additional host operation checks of those single steps.
@@ -117,6 +118,7 @@
 #include "models/qwen4_moe/metal/reference/host_decode.h"
 
 #include "dense_checks.h"
+#include "forward_profile.h"
 #include "sublayer_compare.h"
 
 using namespace stbl::metal::compute;
@@ -128,6 +130,11 @@ using namespace decode_checks;
 
 namespace stbl::models::qwen4_moe::metal {
 struct DecoderFaultTest {
+    static uint64_t profile(Qwen4Decoder &d, ForwardProfile *capture) {
+        d.forward_profile_ = capture;
+        return d.model_id_;
+    }
+
     // The serial pass and rejected suffixes can leave the exact expected
     // bytes in the cache. Poison only rows this forward must replace.
     static void poison_future(Qwen4Decoder &d, size_t count) {
@@ -203,6 +210,7 @@ struct Args {
     bool wide_fixture = false;
     uint32_t forward = 0;
     std::string rollback;
+    std::string forward_profile;
     uint64_t stale_pos = 0;
     uint32_t stale_layer = 0, stale_count = 0;
     std::string fault, fault_routes;
@@ -1210,6 +1218,7 @@ int run(const Args &args) {
     {
         std::ifstream in(args.ids);
         for (int64_t id; in >> id;) ids.push_back(id);
+        if (!args.forward_profile.empty()) check(in.eof(), "invalid profile token IDs");
     }
     check(!ids.empty(), "no token IDs in " + args.ids);
     const size_t forced = std::min(args.forced, ids.size());
@@ -1218,6 +1227,7 @@ int run(const Args &args) {
     const size_t prompt = std::min(args.prompt, forced);
     check(tokens <= args.context, "--tokens exceeds --context");
     check(!args.forward || correct || tokens <= forced, "timed forwards require all input IDs up front");
+    check(args.forward_profile.empty() || tokens <= forced, "forward profiling requires all input IDs up front");
     if (args.draft) return draft_rounds(*decoder, *store, ids, forced, tokens);
     if (args.forward && (!args.fault.empty() || args.stale_count)) {
         check(tokens <= forced && args.rollback != "random", "forward faults require prompt IDs and --rollback none");
@@ -1569,6 +1579,17 @@ int run(const Args &args) {
         }
         if (!all) throw std::runtime_error("loading every expert: " + why);
         std::cout << "decode preload slots " << loaded.slots << " read_bytes " << loaded.read_bytes << " seconds " << loaded.seconds << "\n";
+    }
+
+    if (!args.forward_profile.empty()) {
+        ForwardProfile profile;
+        forward_profile::Capture capture(args.forward_profile);
+        const auto model_id = DecoderFaultTest::profile(*decoder, &profile);
+        capture.run(args, *decoder, *stream, profile, ids, tokens, pair, disp->device_caps().name, model_id,
+                    [](const void *p, size_t n) { return fnv1a(p, n); }, route_count);
+        DecoderFaultTest::profile(*decoder, nullptr);
+        std::cout << "PASS decode forward profile " << args.forward << " passes " << args.passes << "\n";
+        return 0;
     }
 
     std::unique_ptr<ref::WeightSource> source;
@@ -1931,6 +1952,10 @@ int main(int argc, char **argv) try {
         else if (arg == "--ckpt") args.ckpt = value();
         else if (arg == "--ids") args.ids = value();
         else if (arg == "--mode") args.mode = value();
+        else if (arg == "--forward-profile") {
+            args.forward_profile = value();
+            check(!args.forward_profile.empty(), "--forward-profile needs a file");
+        }
         else if (arg == "--draft") args.draft = true;
         else if (arg == "--forward") {
             const std::string n = value();
@@ -2008,7 +2033,12 @@ int main(int argc, char **argv) try {
                            args.fault.empty() && !args.stale_count && args.trace.empty() && args.windows.empty() &&
                            args.oracle.empty() && args.digest.empty() && args.routes.empty()),
           "--draft runs its own correctness comparison and verification blocks");
-    check(!args.forward || (args.trace.empty() && args.windows.empty() && args.passes == 1),
+    check(args.forward_profile.empty() || (args.mode == "time" && !args.draft && !args.write_fixture &&
+          args.fault.empty() && !args.stale_count && args.rollback != "random" && args.trace.empty() &&
+          args.windows.empty() && args.oracle.empty() && !args.prefetch_fill && args.routes.empty() &&
+          args.digest.empty() && args.eos.empty()), "--forward-profile needs plain fixed-input --mode time");
+    check(args.forward_profile.empty() || args.passes <= INT32_MAX, "profile pass count out of range");
+    check(!args.forward || (args.trace.empty() && args.windows.empty() && (args.passes == 1 || !args.forward_profile.empty())),
           "--trace, --window and extra passes require single steps");
     check(args.passes >= 1 && (args.passes == 1 || (args.fault.empty() && !args.stale_count)), "--passes takes a count, and one pass with a fault");
     if (args.write_fixture) {
