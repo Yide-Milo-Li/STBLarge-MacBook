@@ -216,6 +216,8 @@ def main():
     done = call("table", out)
     expect(done.returncode == 0 and "| lru, none, 60 (baseline) |" in done.stdout and "| 80 | 55 |" in done.stdout and
            "| 95 | 66 |" in done.stdout and "not swept" in done.stdout and summary["prompt_limit"] in done.stdout, "the table")
+    refused(call("check", "--archive", archive_path, os.path.join(tmp, "never-archived.json")), "never-archived.json is pending",
+            "the check of a summary that does not exist")
 
     # Tamperings of the summary, each refused for its reason.
     def tampered(edit, fragment, what, with_work=False):

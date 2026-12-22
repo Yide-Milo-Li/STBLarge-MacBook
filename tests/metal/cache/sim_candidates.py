@@ -373,6 +373,7 @@ def need(ok, why):
 
 
 def check(a):
+    need(os.path.exists(a.summary), f"{os.path.basename(a.summary)} is pending: `run` has not been archived under that name yet")
     archive, s = load_json(a.archive), load_json(a.summary)
     need(s.get("schema") == SCHEMA and s.get("schema_version") == 1, "not a cache-sim-candidates summary")
     need(s["decode_archive_sha256"] == sha256_lf(a.archive), "the summary was made from another decode archive")

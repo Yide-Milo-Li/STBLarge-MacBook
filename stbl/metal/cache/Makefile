@@ -234,10 +234,10 @@ archive:
 check-phase3:
 	python3 -B "$(TEST_DIR)/check_phase3.py"
 
-# Phase 4.2.1 (docs/metal/phase4-cache-candidates.md): the simulator over the captured traces of
-# the decode archive, TRACES="chat=FILE code=FILE long=FILE", on any host that has them. The
-# summary and the sweep reports land in the build directory. `check-sim-candidates` checks the
-# archived summary in docs/metal with Python alone.
+# Phase 4.2.1: the simulator over the captured traces of the decode archive, TRACES="chat=FILE
+# code=FILE long=FILE", on any host that has them. The summary and the sweep reports land in the
+# build directory. `check-sim-candidates` checks the archived summary in docs/metal with Python
+# alone, and says so while no summary has been archived.
 DECODE_ARCHIVE := ../../../docs/metal/phase4-m5pro-decode.json
 SIM_SUMMARY := ../../../docs/metal/phase4-m5pro-cache-candidates.json
 
