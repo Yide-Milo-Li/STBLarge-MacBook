@@ -103,8 +103,9 @@ def run_capacity(args, capacity):
         done = subprocess.CompletedProcess(cmd, -9, late.stdout or "", f"stopped after {args.max_seconds} s")
         if isinstance(done.stdout, bytes):
             done.stdout = done.stdout.decode(errors="replace")
-    stop.set()
-    watcher.join()
+    finally:  # also after Ctrl-C or a tool that does not start: the interpreter waits for the thread
+        stop.set()
+        watcher.join()
     samples.append((time.monotonic(), sample()))
     seconds = time.monotonic() - start
     lines = [line for line in done.stdout.splitlines() if line.startswith(("decode ", "PASS"))]
@@ -223,7 +224,9 @@ def main(argv=None):
         "preload" in r and (not args.warm_positions or ("misses_after_warm" in r and r["misses_after_warm"] == 0))
         for r in ran if r["resident"]
     )
-    return 0 if all(r["exit"] == 0 for r in ran) and proved else 1
+    if not ran:
+        print("no capacity was measured", file=sys.stderr)
+    return 0 if ran and all(r["exit"] == 0 for r in ran) and proved else 1
 
 
 if __name__ == "__main__":

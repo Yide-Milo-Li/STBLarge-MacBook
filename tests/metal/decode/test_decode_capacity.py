@@ -5,8 +5,10 @@ Usage: test_decode_capacity.py --tmp DIR
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "run_decode_capacity.py")
@@ -21,6 +23,9 @@ argv = sys.argv[1:]
 value = lambda name: argv[argv.index(name) + 1]
 with open(os.environ["FAKE_LOG"], "a") as log:
     log.write(json.dumps(argv) + "\n")
+if os.environ.get("FAKE_SLEEP"):
+    import time
+    time.sleep(float(os.environ["FAKE_SLEEP"]))
 capacity, preload = int(value("--capacity")), "--preload" in argv
 if preload and capacity < 100:
     sys.stderr.write("FAILED loading every expert: a cache of %d slots does not hold the store's 100 experts\n" % capacity)
@@ -96,6 +101,10 @@ def main():
     expect([("skipped" in r, r["capacity"]) for r in runs] == [(True, 100), (True, 67), (False, 40), (False, 20)] and
            "above the 40 slots" in runs[0]["skipped"] and "capacity 100 skipped" in done.stdout, "and are listed as skipped")
 
+    # A machine that holds none of them measured nothing, which is no session.
+    done, calls, runs = run("--experts", "100", "--fractions", "1", "0.67", "--most-slots", "10")
+    expect(done.returncode == 1 and not calls and len(runs) == 2 and "no capacity was measured" in done.stderr, "a session that skipped everything")
+
     # A demand read where every expert is resident fails the session; elsewhere it is expected.
     done, _, runs = run("--experts", "100", "--fractions", "1", "0.4", "--warm-positions", "8", misses={"100": 2})
     expect(done.returncode == 1 and runs[0]["misses_after_warm"] == 2 and runs[0]["exit"] == 0, "a miss with every expert resident")
@@ -131,6 +140,34 @@ def main():
     expect(done.returncode == 1 and "misses_after_warm" not in runs[0], "missing warm window fails residency proof")
     done, _, runs = run("--experts", "100", "--fractions", "1", "--warm-positions", "8", extra_env={"FAKE_OMIT_PRELOAD": "1"})
     expect(done.returncode == 1 and "preload" not in runs[0], "missing preload line fails residency proof")
+
+    # A tool that does not start and Ctrl-C both end the script. A sampling thread left running
+    # would keep the interpreter alive.
+    base = ["--kernels", "k", "d", "q", "--ckpt", "ckpt", "--ids", "ids", "--tokens", "40", "--capacities", "30", "--json", out]
+    try:
+        done = subprocess.run([sys.executable, "-B", SCRIPT, "--decode", os.path.join(tmp, "no-such-tool"), *base], capture_output=True, text=True, timeout=30)
+        expect(done.returncode != 0 and "FileNotFoundError" in done.stderr, "a tool that does not exist")
+    except subprocess.TimeoutExpired:
+        expect(False, "the script outlives a tool that does not start")
+    if os.name != "nt":
+        if os.path.exists(log):
+            os.remove(log)
+        # A background runner can leave SIGINT ignored in its children; a terminal does not.
+        interruptible = ("import runpy, signal, sys; signal.signal(signal.SIGINT, signal.default_int_handler); "
+                         "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')")
+        script = subprocess.Popen([sys.executable, "-B", "-c", interruptible, SCRIPT, "--decode", launcher, *base],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**os.environ, "FAKE_LOG": log, "FAKE_SLEEP": "60"})
+        try:
+            deadline = time.monotonic() + 30
+            while not os.path.exists(log) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            script.send_signal(signal.SIGINT)
+            expect(script.wait(30) != 0, "an interrupted session")
+        except subprocess.TimeoutExpired:
+            expect(False, "the script outlives Ctrl-C")
+        finally:
+            script.kill()
+            script.wait()
 
     # Regression: a run that ends before --warm-seconds must not report fits=True.
     sys.path.insert(0, HERE)
