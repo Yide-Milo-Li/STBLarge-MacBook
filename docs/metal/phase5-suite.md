@@ -17,7 +17,9 @@ python3 -B "$runner" check3 --out "$FULL" --bench "$BENCH" --model "$CKPT"
 python3 -B "$runner" check "$FULL" --require-valid-timing
 ```
 
-Check 1 compares prompt IDs, generated IDs and logit bits. Check 2 runs `c-hashtable` and `en-story` twice with `--tokens 512`. The second round reverses the sample and mode order. Omit `--compare-drafts` from both commands to repeat the no-draft checks. Custom short runs still accept `--samples`, `--tokens` and `--rounds`. A run from a changed checkout (`--allow-changes`) is reported as a custom short run with local changes. `check` rejects a `check1.json` from another revision or library than the session beside it.
+Check 1 compares prompt IDs, generated IDs and logit bits. Check 2 runs `c-hashtable` and `en-story` twice with `--tokens 512`. The second round reverses the sample and mode order. Omit `--compare-drafts` from both commands to repeat the no-draft checks. Custom short runs still accept `--samples`, `--tokens` and `--rounds`. A run from a changed checkout (`--allow-changes`) is reported as a custom short run with local changes.
+
+When Checks 1 and 2 share a directory, `check` compares the revision, library, checkpoint metadata and config hash. Older Check 1 reports lack the last two fields and cannot establish checkpoint identity.
 
 Check 3 runs the [upstream suite](../../scripts/bench_suite.py) once per mode in suite1 order, alternating off then on for each sample. Each of the 26 invocations starts a fresh process with an empty expert cache. The runner sets `SUITE_NOSPEC=1 STBL_DSPARK=0` for off and `SUITE_NOSPEC=0 STBL_DSPARK=1` for on. Clear other engine and suite overrides before Check 3, including empty ones and Metal's `MTL_*` and `METAL_*` variables. The suite reads an empty `STBL_PREFILL_LAYERWISE` as off. Check 3 has no `--allow-changes`. Both speed checks refuse warm starts and replay.
 

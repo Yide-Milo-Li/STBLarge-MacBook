@@ -359,12 +359,17 @@ def main():
              "a CUDA file changed after the comparison")
 
     # Check 1: the same twice, a difference, a failed run.
-    done = call("check1", "--out", good, "--model", "ckpt", *quiet, env={"FAKE_NPZ": "x,x"})
+    model = os.path.join(tmp, "models", "ckpt")
+    done = call("check1", "--out", good, "--model", model, *quiet, env={"FAKE_NPZ": "x,x"})
     record = json.load(open(os.path.join(good, "check1.json")))
     expect(done.returncode == 0 and record["same_tokens"] is True and record["same_bytes"] is True and record["tokens"] == 256 and
            record["compare"][-1].startswith("same 256 tokens") and len(record["runs"]) == 2 and record["environment"]["revision"] == revision and
            "the two files are the same bytes" in done.stdout, f"check 1: {done.stdout} {done.stderr}")
     expect("check 1: same 256 tokens" in call("check", good).stdout, "the session's check reads check 1")
+    expect(record["model_metadata_sha256"] == suite_session.model_identity(model), "check 1 checkpoint metadata")
+    for field in ("model_metadata_sha256", "config_sha256"):
+        tampered(lambda v, d: rewrite(d, "check1.json", lambda x: x.update({field: "0" * 64})),
+                 "another checkpoint", f"check 1 with stale {field}")
     refused(call("check1", "--out", good, "--model", "ckpt", *quiet, env={"FAKE_NPZ": "x,x"}), "already holds check 1", "check 1 twice in one directory")
     tampered(lambda v, d: rewrite(d, "check1.json", lambda x: x.update(same_bytes=False)), "same_bytes", "check 1 with another same_bytes")
     tampered(lambda v, d: open(os.path.join(d, "check1-2.npz"), "w").write("256 y"), "check1-2.npz is not the file", "check 1 with another file")
@@ -423,7 +428,7 @@ def main():
     else:
         for case in ("good", "bad"):
             target = out if case == "good" else os.path.join(tmp, "wrong-logits")
-            done = call("check1", "--compare-drafts", "--tokens", "8", "--out", target, "--model", "ckpt", *quiet,
+            done = call("check1", "--compare-drafts", "--tokens", "8", "--out", target, "--model", model, *quiet,
                         env={"ARRAYS": case})
             if case == "bad":
                 refused(done, "full logits", "signed zero changed")

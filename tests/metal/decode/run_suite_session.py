@@ -430,6 +430,12 @@ def model_identity(model):
     return digest([str(root.resolve()), sorted(files)])
 
 
+def checkpoint_evidence(model):
+    config = Path(model) / "config.json"
+    return {"model_metadata_sha256": model_identity(model),
+            "config_sha256": sha256_file(config) if config.is_file() else None}
+
+
 def suite_inputs(root):
     # Read only the benchmark's definitions. The subprocess keeps its imports
     # and model registry isolated from the session runner and its --root.
@@ -474,11 +480,9 @@ def configuration(a, settings):
                 raise Refused(f"{name}: rebuild the suite1 input with the official category, source, turns and cap")
             specs[name] = {"cat": data["cat"], "cap": data["tokens"] if full else min(a.tokens, data["tokens"]),
                            "prompts": [digest(t["ids"]) for t in data["turns"]]}
-    config = Path(a.model) / "config.json"
     return {"schema": SCHEMA, "schema_version": 3, "check": check, "paired": a.compare_drafts,
             "label": session_label(a.compare_drafts, a.tokens, upstream), "environment": env, "library": relative, "library_sha256": library_sha256,
-            "model": Path(a.model).name, "model_metadata_sha256": model_identity(a.model),
-            "config_sha256": sha256_file(config) if config.is_file() else None,
+            "model": Path(a.model).name, **checkpoint_evidence(a.model),
             "suite_sha256": sha256_file(os.path.join(a.root, a.suite)), "settings_sha256": digest(settings),
             "settings": {k: public(k, v) for k, v in sorted(settings.items())},
             "samples": samples, "rounds": a.rounds, "tokens": a.tokens, "inputs_sha256": inputs, "specs": specs}
@@ -719,7 +723,7 @@ def run_sample(a, out, report, settings, lock, at, r, name, draft):
                 or sha256_file(Path(a.bench) / "inputs" / (name + ".json")) != report["inputs_sha256"][name]
                 or sha256_file(Path(a.root) / a.suite) != report["suite_sha256"]
                 or library(a) != (report["library"], report["library_sha256"])
-                or model_identity(a.model) != report["model_metadata_sha256"]):
+                or any(report[k] != v for k, v in checkpoint_evidence(a.model).items())):
             raise Refused("the revision, tracked files, inputs, benchmark, model or library changed during the session")
 
     def ready():
@@ -878,6 +882,8 @@ def check1(a):
     selected = default_lib(a.root)
     if not os.path.samefile(Path(a.root) / relative, Path(a.root) / selected):
         raise Refused(f"check 1 uses {selected} through run.py")
+    # An explicit legacy name can be a symlink to the backend selected by run.py.
+    a.lib = None
     relative = selected
     backend = {}
     if platform.system() == "Darwin":
@@ -887,7 +893,15 @@ def check1(a):
     env = host(a)
     os.makedirs(out, exist_ok=True)
     report = {"schema": "stbl-check1", "schema_version": 1, "environment": env, "library": relative, "library_sha256": library_sha256,
+              **checkpoint_evidence(a.model),
               "prompt": a.prompt, "tokens": a.tokens, "runs": [], "same_tokens": False}
+
+    def verify_inputs():
+        if (revision(a.root) != env["revision"] or local_changes(a.root) != env["local_changes"]
+                or library(a) != (relative, library_sha256)
+                or any(report[k] != v for k, v in checkpoint_evidence(a.model).items())):
+            raise Refused("the checkout, library or checkpoint changed during check 1")
+
     files = [os.path.join(out, f"check1-{i}.npz") for i in (1, 2)]
     if any(os.path.exists(f) for f in files):
         raise Refused("check 1 needs fresh output files")
@@ -901,10 +915,12 @@ def check1(a):
             draft = bool(i and a.compare_drafts)
             if draft:
                 cmd.append("--spec")
-            record, text = measured(a, cmd, {**os.environ, **backend, "STBL_DSPARK": str(int(draft))}, os.path.join(out, f"check1-{i + 1}.log"))
+            record, text = measured(a, cmd, {**os.environ, **backend, "STBL_DSPARK": str(int(draft))},
+                                    os.path.join(out, f"check1-{i + 1}.log"), ready=verify_inputs)
             report["runs"].append(record)
             if record["exit"] != 0 or not os.path.isfile(path):
                 raise Refused(f"run {i + 1} of check 1 failed: {text.strip()[-400:]}")
+            verify_inputs()
             record["npz_sha256"] = sha256_file(path)
             if a.compare_drafts:
                 record.update(drafts=draft, arrays=check_arrays(path, a.tokens))
@@ -1017,6 +1033,11 @@ def check(a):
         build = [(r["environment"]["revision"], r["environment"]["local_changes"], r["library_sha256"]) for r in (check1_report, report)]
         if build[0] != build[1]:
             raise Refused("check 1 ran another revision or library than this session")
+        # Older Check 1 reports contain neither field.
+        keys = ("model_metadata_sha256", "config_sha256")
+        if any(k in check1_report for k in keys) and any(
+                k not in check1_report or check1_report[k] != report[k] for k in keys):
+            raise Refused("check 1 used another checkpoint than this session")
     show(report)
     parity_path = os.path.join(directory, "cuda-parity.json")
     derived = parity_of(directory, report)
