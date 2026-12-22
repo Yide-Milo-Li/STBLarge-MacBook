@@ -1,0 +1,299 @@
+"""Exercise the ABI probe, planner and macOS memory guard with no weights or device."""
+import contextlib
+import ctypes as ct
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+import capacity_model as model
+import capacity_probe as probe
+import capacity_scan as scan
+import run_decode_capacity as runner
+
+QUIET = dict(swapins=3, swapouts=4, swap_used_mb=12.5, compressions=9, pressure_level=1)
+
+
+def fixture(root):
+    cfg = json.loads(Path(__file__).with_name("fixture").joinpath("config.json").read_text())
+    cfg["text_config"]["mtp_num_hidden_layers"] = 1
+    root.mkdir()
+    (root / "config.json").write_text(json.dumps(cfg))
+    (root / "ids").write_text("0 1 2 3")
+    names = {"lm_head.weight": 22, "model.language_model.embed_tokens.weight": 1000,
+             "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": 1024,
+             "model.language_model.layers.0.mlp.shared_expert_gate.weight": 8,
+             "mtp.pre_fc_norm_embedding.weight": 32, "mtp.layers.0.mlp.experts.down_proj": 500}
+    header = json.dumps({k: dict(shape=[v], dtype="BF16") for k, v in names.items()}).encode()
+    (root / "shard").write_bytes(len(header).to_bytes(8, "little") + header)
+    (root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": dict.fromkeys(names, "shard")}))
+    store = Path(str(root) + ".f11")
+    store.mkdir()
+    (store / "exc.bin").write_bytes(bytes(12))
+    (store / "f11.manifest").write_text(
+        "stbl-f11 1\nexperts 256\nexpert_bytes 4374528\npattern 0 mtp.layers.{L}.mlp.experts.gate_up_proj from 40\n"
+        + "".join(f"layer {i} L{i} 0 0\n" for i in range(41)) + "end\n")
+
+
+class ScanTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "ckpt"
+        fixture(self.root)
+        self.out = Path(tmp.name) / "runs.json"
+        self.argv = ["--lib", __file__, "--ckpt", str(self.root), "--ids", str(self.root / "ids"), "--json", str(self.out)]
+
+    def invoke(self, *options, counters=None, memory=64 << 30, error="", malformed=False, mismatch=False):
+        calls = []
+        self.out.unlink(missing_ok=True)
+
+        def launch(cmd, **kwargs):
+            case = json.loads(cmd[-1])
+            calls.append(case)
+            enabled = int(case["mtp"])
+            ready_mtp = max(enabled, case["capacity"] - case["layers"] * case["experts"])
+            data = dict(positions=case["positions"], ready_main=case["capacity"] - ready_mtp, ready_mtp=ready_mtp,
+                        main=dict(hits=2, misses=0), mtp=dict(hits=enabled, misses=0),
+                        continuation_sha256=("1" if mismatch and enabled else "0") * 64,
+                        draft_rounds=enabled, verified_proposals=7 * enabled, process_peak_rss_bytes=777)
+            proc = Mock(returncode=int(bool(error)))
+            proc.communicate.return_value = ("{}" if malformed else json.dumps(data), error)
+            proc.poll.return_value = proc.returncode
+            return proc
+
+        with (patch.object(runner, "output", return_value=str(memory)),
+              patch.object(runner, "sample", return_value=QUIET, side_effect=counters),
+              patch.object(subprocess, "Popen", side_effect=launch), contextlib.redirect_stdout(io.StringIO())):
+            code = runner.main(self.argv + list(options))
+        return code, calls, json.loads(self.out.read_text())
+
+    def test_matrix(self):
+        code, calls, report = self.invoke("--capacities", "257", "144", "144", "--prefetch-fill")
+        self.assertEqual(code, 0)
+        self.assertEqual([(c["capacity"], c["context"], c["mtp"]) for c in calls],
+                         [(n, ctx, mtp) for n in (144, 257) for ctx in (4096, 8192, 16384, 32768) for mtp in (False, True)])
+        self.assertTrue(all(c["prefetch_fill"] and c["positions"] == c["context"] for c in calls))
+        self.assertEqual(report["largest_fit"]["32768"], {"mtp_off": 257, "mtp_on": 257})
+        off, on, larger = report["runs"][:3]
+        self.assertEqual((off["cache"]["minimum_slots"], on["cache"]["minimum_slots"]), (136, 144))
+        self.assertEqual((off["cache"]["total_slots"], on["cache"]["total_slots"]), (10240, 10496))
+        a, b = off["estimated_bytes"], on["estimated_bytes"]
+        self.assertEqual(a["shared_slots"], 144 * 4374528)
+        self.assertEqual(a["shared_slots"], b["shared_slots"])
+        self.assertEqual((a["main_weights"], a["mtp_weights"], b["mtp_weights"]), (108, 0, 64))
+        self.assertEqual(b["mtp_qsa"], 4102 * 2048 + 4 * 5 * 256 + (4102 // 4 + 1) * 256)
+        self.assertEqual(a["main_gdn"], 30 * (3 * 8192 * 2 + 32 * 128 * 128 * 4))
+        self.assertGreater(larger["estimated_bytes"]["main_qsa"], a["main_qsa"])
+        self.assertEqual(on["measured"]["process_peak_rss_bytes"], 777)
+        self.assertTrue(all(row["fits"] for row in report["runs"]))
+
+    def test_union_and_prefetch(self):
+        small = dict(layers=4, experts=24, top_k=4)
+        self.assertEqual(model.budget(small, False, False)["minimum_slots"], 48)
+        self.assertEqual(model.budget(small, True, True)["minimum_slots"], 56)
+        code, calls, report = self.invoke("--capacities", "127", "128", "136", "--contexts", "16")
+        self.assertEqual(code, 1)
+        self.assertEqual([(c["capacity"], c["mtp"]) for c in calls], [(128, False), (136, False), (136, True)])
+        self.assertEqual(report["runs"][3]["status"], "below_minimum")
+
+    def test_clamp_and_slot_limit(self):
+        code, calls, report = self.invoke("--capacities", "10496", "10500", "--contexts", "16", "--most-slots", "10496")
+        self.assertEqual(code, 0)
+        self.assertEqual([r["status"] for r in report["runs"]], ["above_store", "fit", "above_limit", "above_limit"])
+        self.assertEqual(len(calls), 1)
+        code, calls, _ = self.invoke("--capacities", "144", "--most-slots", "80")
+        self.assertEqual((code, calls), (1, []))
+
+    def test_no_unmeasured_fit(self):
+        for option, status in ((["--plan-only"], "planned"), (["--tokens", "16"], "short_probe")):
+            code, calls, report = self.invoke("--capacities", "144", *option)
+            self.assertEqual(code, 0)
+            self.assertEqual(len(calls), 0 if status == "planned" else 8)
+            self.assertTrue(all(r["status"] == status and r["fits"] is None for r in report["runs"]))
+            self.assertFalse(report["largest_fit"])
+        self.assertFalse(report["runs"][0]["vm"]["growth_whole_run"]["swapouts"])
+
+    def test_no_escalation(self):
+        for failure, params in (
+                ("pressure", dict(counters=[dict(QUIET, pressure_level=2)])),
+                ("missing_counters", dict(counters=[{}])),
+                ("counter_reset", dict(counters=[QUIET, dict(QUIET, swapins=0)])),
+                ("swap", dict(counters=[QUIET, dict(QUIET, swap_used_mb=13)])),
+                ("swap", dict(counters=[QUIET, dict(QUIET, swapouts=5)])),
+                ("compression", dict(counters=[QUIET, dict(QUIET, compressions=10)])),
+                ("capacity_error", dict(memory=1024)), ("missing_memory_size", dict(memory="")),
+                ("capacity_error", dict(error="stbl_open failed: cache buffer of 111 bytes")),
+                ("probe_error", dict(error="missing MTP weights")), ("invalid_result", dict(malformed=True))):
+            with self.subTest(failure=failure):
+                code, calls, report = self.invoke("--capacities", "144", "256", **params)
+                self.assertEqual(code, 1)
+                self.assertLessEqual(len(calls), 1)
+                self.assertEqual(report["runs"][0]["status"], failure)
+                self.assertTrue(all(r["status"] == "aborted" for r in report["runs"][1:]))
+                self.assertFalse(report["largest_fit"])
+        code, calls, report = self.invoke("--capacities", "144", "--warm-seconds", "1")
+        self.assertEqual((code, len(calls), report["runs"][0]["status"]), (1, 1, "warmup_incomplete"))
+        code, calls, report = self.invoke("--capacities", "144", mismatch=True)
+        self.assertEqual((code, len(calls), report["runs"][1]["status"]), (1, 2, "continuation_mismatch"))
+
+    def test_live_guard(self):
+        for reason, now in (("timeout", QUIET), ("swap", dict(QUIET, swapins=9)), ("pressure", dict(QUIET, pressure_level=4))):
+            self.out.unlink(missing_ok=True)
+            proc = Mock(returncode=-9)
+            proc.poll.return_value = None
+            proc.communicate.side_effect = [subprocess.TimeoutExpired("probe", 1), ("", "")]
+            with (patch.object(runner, "output", return_value=str(64 << 30)),
+                  patch.object(runner, "sample", side_effect=[QUIET, now, QUIET]),
+                  patch.object(subprocess, "Popen", return_value=proc) as start,
+                  patch.object(scan.time, "monotonic", side_effect=[0, 0, 2, 2]), contextlib.redirect_stdout(io.StringIO())):
+                self.assertEqual(runner.main(self.argv + ["--capacities", "144", "--max-seconds", "2"]), 1)
+            start.assert_called_once()
+            proc.kill.assert_called_once()
+            row = json.loads(self.out.read_text())["runs"][0]
+            self.assertEqual((row["status"], row["exit"]), (reason, -9))
+            self.assertEqual(row["vm"]["peak_pressure_level"], now["pressure_level"])
+
+    def test_warm_window(self):
+        # Allow compression before the first live warm sample. Preserve a
+        # transient dip in free pages even when the process frees everything.
+        first = dict(QUIET, free_pages=500)
+        warm = dict(QUIET, free_pages=50, compressions=12)
+        end = dict(warm, free_pages=501)
+        data = dict(positions=16, main=dict(hits=9, misses=3), mtp=dict(hits=0, misses=0),
+                    ready_main=128, ready_mtp=0, draft_rounds=0, verified_proposals=0, continuation_sha256="0" * 64)
+        proc = Mock(returncode=0)
+        proc.poll.side_effect = [None, 0]
+        proc.communicate.side_effect = [subprocess.TimeoutExpired("probe", 1), (json.dumps(data), "")]
+        with (patch.object(runner, "output", return_value=str(64 << 30)),
+              patch.object(runner, "sample", side_effect=[first, warm, end]),
+              patch.object(subprocess, "Popen", return_value=proc),
+              patch.object(scan.time, "monotonic", side_effect=[0, 0, 1, 1, 2]), contextlib.redirect_stdout(io.StringIO())):
+            # Only the control meets the 128-slot floor.
+            code = runner.main(self.argv + ["--contexts", "16", "--capacities", "128", "--warm-seconds", "1"])
+        self.assertEqual(code, 1)
+        row = json.loads(self.out.read_text())["runs"][0]
+        self.assertTrue(row["fits"])
+        self.assertEqual(row["vm"]["least_free_pages"], 50)
+        self.assertEqual(row["vm"]["growth_after_warm"]["compressions"], 0)
+        self.assertEqual(row["vm"]["growth_whole_run"]["compressions"], 3)
+
+    def test_bad_inputs(self):
+        for bad in (["--capacities", "0"], ["--capacities", "2147483648"], ["--tokens", "15"],
+                    ["--contexts", "0"], ["--args=--draft"], ["--max-seconds", "nan"], ["--warm-seconds", "-1"]):
+            with self.subTest(bad=bad), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+                self.invoke("--capacities", "144", *bad)
+            self.assertEqual(exc.exception.code, 2)
+        manifest = Path(str(self.root) + ".f11") / "f11.manifest"
+        manifest.write_text(manifest.read_text().replace("from 40", "from 39"))
+        with self.assertRaisesRegex(ValueError, "manifest"):
+            model.read_model(self.root)
+
+    def test_vm_output(self):
+        with patch.object(runner, "output", side_effect=["(page size of 16384 bytes)\nSwapins: 3.\nSwapouts: 4.\nCompressions: 9.\n",
+                                                       "total = 200M  used =   12.50M  free = 187.50M", "1\n"]):
+            self.assertEqual(runner.sample(pressure=True), dict(QUIET, page_bytes=16384))
+
+
+class ProbeTests(unittest.TestCase):
+    def run_model(self, mtp, failure=None, resident=False):
+        # Greedy predictions increment the input. Accept only the first draft
+        # in each block so the probe must roll back the remaining columns.
+        slots = 96 if resident else 72
+        case = dict(vocab=128, positions=16, context=4096, capacity=slots, experts=32, layers=2,
+                    total_slots=96 if mtp else 64, mtp=mtp, prefetch_fill=True)
+        if not mtp:
+            case["capacity"] = slots = 64
+            resident = True
+        lib = Mock()
+        pos = 0
+
+        def prefill(m, inputs, count, logits):
+            nonlocal pos
+            self.assertEqual(list(inputs), [0, 1] * 4)
+            pos = count
+            return 2
+
+        def step(m, token, logits):
+            nonlocal pos
+            pos += 1
+            return token + 1
+
+        def draft(m, token, ids, conf):
+            if not mtp and failure != "ignores_off":
+                return -1
+            ids[0] = token + 1
+            return 0 if failure == "empty" else 7
+
+        def verify(m, inputs, count, logits, choices):
+            for i in range(count):
+                choices[i] = inputs[i] + 1
+            return 0
+
+        def rollback(m, keep):
+            nonlocal pos
+            pos += keep
+            return 0
+
+        def keys(m, out, count):
+            if out is None:
+                return slots if resident else 0
+            for index in range(count):
+                out[index] = ((index // 32) << 32) | (index % 32)
+            if failure == "duplicate":
+                out[0] = out[1]
+            return count - int(failure == "unfilled")
+
+        def stats(m, hits, misses, preload=0):
+            ct.cast(hits, ct.POINTER(ct.c_uint64))[0] = 22 if pos else 0
+            ct.cast(misses, ct.POINTER(ct.c_uint64))[0] = preload + int(bool(pos) and failure == "resident_miss")
+
+        lib.stbl_open.return_value = 123
+        lib.stbl_vocab.return_value = 128
+        lib.stbl_error.return_value = b"no draft head: open with STBL_DSPARK=1"
+        lib.stbl_cache_free_slots.side_effect = [0, 0, 0] if resident else [slots, 1, 0]
+        lib.stbl_cache_warm.return_value = 1
+        lib.stbl_cache_keys.side_effect = keys
+        lib.stbl_stats.side_effect = stats
+        if mtp and failure != "no_activity":
+            lib.stbl_draft_stats.side_effect = lambda *args: stats(*args, preload=32 if resident else 0)
+        lib.stbl_prefill.side_effect = prefill
+        lib.stbl_pos.side_effect = lambda m: pos
+        lib.stbl_draft.side_effect = draft
+        lib.stbl_step.side_effect = step
+        lib.stbl_step_n.side_effect = verify
+        lib.stbl_rollback.side_effect = rollback
+        with patch.dict(os.environ, STBL_DSPARK=str(int(not mtp))), patch.object(ct, "CDLL", return_value=lib):
+            try:
+                result = probe.probe("mock", "ckpt", [0, 1], case)
+            finally:
+                lib.stbl_close.assert_called_once_with(123)
+            self.assertEqual(os.environ["STBL_DSPARK"], str(int(mtp)))
+            self.assertEqual(os.environ["STBL_METAL_PREFETCH_FILL"], "1")
+            self.assertEqual(lib.stbl_open.call_args.args[1:3], (4096, slots))
+            self.assertEqual(lib.stbl_open.restype, ct.c_void_p)
+            self.assertEqual(lib.stbl_step_n.call_count, 4 if mtp else 0)
+            return result
+
+    def test_paired(self):
+        off, on = self.run_model(False), self.run_model(True)
+        self.assertEqual(off["continuation_sha256"], on["continuation_sha256"])
+        self.assertEqual((off["draft_rounds"], on["draft_rounds"], on["warmed_slots"]), (0, 4, 1))
+
+    def test_preload_misses_are_not_decode_misses(self):
+        full = self.run_model(True, resident=True)
+        self.assertEqual(full["at_open"]["mtp"]["misses"], 32)
+        self.assertEqual((full["mtp"]["misses"], full["ready_mtp"]), (0, 32))
+
+    def test_incomplete_or_wrong_mode(self):
+        for failure in ("ignores_off", "empty", "no_activity", "unfilled", "duplicate", "resident_miss"):
+            with self.subTest(failure=failure), self.assertRaises(ValueError):
+                self.run_model(failure != "ignores_off", failure, failure == "resident_miss")
+
+
+if __name__ == "__main__":
+    unittest.main()

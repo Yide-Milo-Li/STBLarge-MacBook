@@ -1,0 +1,164 @@
+"""Run one Metal ABI capacity probe in a fresh process owned by capacity_scan."""
+import ctypes as ct
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+
+WIDTH = 8
+
+
+def bind(path):
+    lib = ct.CDLL(str(Path(path).resolve()))
+    p, i = ct.c_void_p, ct.c_int
+    for name, result, args in [
+        ("open", p, [ct.c_char_p, i, i, p, i]), ("close", None, [p]), ("error", ct.c_char_p, [p]),
+        ("vocab", i, [p]), ("pos", i, [p]), ("prefill", i, [p, p, i, p]), ("step", i, [p, i, p]),
+        ("step_n", i, [p, p, i, p, p]), ("rollback", i, [p, i]), ("draft", i, [p, i, p, p]),
+        ("stats", None, [p, p, p]), ("draft_stats", None, [p, p, p]), ("prefetch", None, [p, p]),
+        ("cache_free_slots", i, [p]), ("cache_keys", i, [p, p, i]), ("cache_warm", i, [p, p, i]),
+    ]:
+        fn = getattr(lib, "stbl_" + name)
+        fn.argtypes, fn.restype = args, result
+    return lib
+
+
+def exercise(lib, model, ids, case):
+    def checked(result):
+        if result < 0:
+            raise ValueError(lib.stbl_error(model).decode(errors="replace"))
+        return result
+
+    def stats(fn, before=None):
+        hits, misses = ct.c_uint64(), ct.c_uint64()
+        fn(model, ct.byref(hits), ct.byref(misses))
+        counts = {"hits": hits.value, "misses": misses.value}
+        if before:
+            counts = {k: v - before[k] for k, v in counts.items()}
+            if min(counts.values()) < 0:
+                raise ValueError("expert counters decreased")
+        return counts
+
+    vocab = lib.stbl_vocab(model)
+    if vocab != case["vocab"] or not ids or not all(0 <= x < vocab for x in ids):
+        raise ValueError("invalid vocabulary or prompt IDs")
+    mtp, slots = case["mtp"], case["capacity"]
+    resident = slots == case["total_slots"]
+    free = lib.stbl_cache_free_slots(model)
+    ready = lib.stbl_cache_keys(model, None, 0)
+    if free != (0 if resident else slots) or ready != slots - free:
+        raise ValueError("unexpected cache size or missing automatic preload at open")
+    # load_all acquires group 1 through the cache. stbl_draft_stats includes
+    # those misses, while stbl_stats only counts main forwards.
+    initial = dict(ready_slots=ready, main=stats(lib.stbl_stats), mtp=stats(lib.stbl_draft_stats))
+
+    # Both runs traverse the same prefix at width eight. Leave one block for
+    # real greedy decode, including rejected proposals near the context limit.
+    pos = case["positions"] - WIDTH
+    prompt = (ct.c_int * pos)(*(ids[j % len(ids)] for j in range(pos)))
+    anchor = checked(lib.stbl_prefill(model, prompt, pos, None))
+    if lib.stbl_pos(model) != pos:
+        raise ValueError("prefill position differs")
+
+    # A repeated prompt may use very few distinct experts. Touch the rest
+    # before measuring the continuation so unused slots cannot hide pressure.
+    warmed = 0
+    if lib.stbl_cache_free_slots(model):
+        experts = case["experts"]
+        keys = (ct.c_uint64 * case["total_slots"])(*(
+            (layer << 32) | expert for expert in range(experts) for layer in range(case["layers"] + mtp)))
+        warmed = checked(lib.stbl_cache_warm(model, keys, len(keys)))
+
+    proposals, conf = (ct.c_int * (WIDTH - 1))(), (ct.c_float * (WIDTH - 1))()
+    if not mtp:
+        # A library ignoring STBL_DSPARK=0 must fail the control run even if
+        # it happens to return zero draft counters.
+        if lib.stbl_draft(model, anchor, proposals, conf) >= 0 or b"no draft head" not in lib.stbl_error(model):
+            raise ValueError("MTP was not confirmed disabled")
+    continuation = []
+    rounds = verified = 0
+    while pos < case["positions"]:
+        if not 0 <= anchor < vocab:
+            raise ValueError("invalid greedy prediction")
+        if mtp:
+            n = checked(lib.stbl_draft(model, anchor, proposals, conf))
+            if n != WIDTH - 1 or not all(0 <= x < vocab for x in proposals):
+                raise ValueError("expected seven valid fixed MTP proposals")
+            count = min(WIDTH, case["positions"] - pos)
+            block = (ct.c_int * count)(anchor, *proposals[:count - 1])
+            choices = (ct.c_int * count)()
+            checked(lib.stbl_step_n(model, block, count, None, choices))
+            keep = 1
+            while keep < count and choices[keep - 1] == block[keep]:
+                keep += 1
+            checked(lib.stbl_rollback(model, keep))
+            continuation.extend(block[:keep])
+            anchor = choices[keep - 1]
+            rounds += 1
+            verified += count - 1
+        else:
+            continuation.append(anchor)
+            anchor = checked(lib.stbl_step(model, anchor, None))
+        pos = case["positions"] - WIDTH + len(continuation)
+        if lib.stbl_pos(model) != pos:
+            raise ValueError("wrong retained position")
+
+    main = stats(lib.stbl_stats, initial["main"])
+    draft = stats(lib.stbl_draft_stats, initial["mtp"])
+    if not 0 <= anchor < vocab:
+        raise ValueError("invalid final greedy prediction")
+    if not sum(main.values()) or bool(sum(draft.values())) != mtp:
+        raise ValueError("missing main lookups or unexpected MTP activity")
+    if resident and (main["misses"] or draft["misses"]):
+        raise ValueError("demand miss after full preload")
+    prefetch = (ct.c_uint64 * 4)()
+    lib.stbl_prefetch(model, prefetch)
+    keys = (ct.c_uint64 * slots)()
+    if lib.stbl_cache_keys(model, keys, slots) != slots or lib.stbl_cache_free_slots(model):
+        raise ValueError("cache did not fill with ready experts")
+    if len(set(keys)) != slots or any((key >> 32) >= case["layers"] + mtp or
+                                      (key & 0xffffffff) >= case["experts"] for key in keys):
+        raise ValueError("duplicate or out-of-range ready expert")
+    draft_keys = sum(key >> 32 == case["layers"] for key in keys)
+    if (not mtp and draft_keys) or (resident and mtp and draft_keys != case["experts"]):
+        raise ValueError("unexpected MTP cache inventory")
+    digest = hashlib.sha256(bytes((ct.c_int * (WIDTH + 1))(*continuation, anchor))).hexdigest()
+    return dict(positions=pos, at_open=initial, main=main, mtp=draft, draft_rounds=rounds, verified_proposals=verified,
+                prefetch=dict(zip(("reads", "early_hits", "late_hits", "cancelled"), prefetch)),
+                warmed_slots=warmed, ready_main=slots - draft_keys, ready_mtp=draft_keys, continuation_sha256=digest)
+
+
+def probe(path, ckpt, ids, case):
+    os.environ.update(STBL_DSPARK=str(int(case["mtp"])), STBL_MTP_DRAFTS=str(WIDTH - 1),
+                      STBL_METAL_PREFETCH_FILL=str(int(case["prefetch_fill"])))
+    for key in ("STBL_DUMP", "STBL_DUMP_ROUTES", "STBL_DRAFT_TOPK"):
+        os.environ.pop(key, None)
+    if not os.environ.get("STBL_METAL_ROOT"):
+        os.environ["STBL_METAL_ROOT"] = str(Path(__file__).resolve().parents[3] / "stbl")
+    lib = bind(path)
+    error = ct.create_string_buffer(2048)
+    model = lib.stbl_open(os.fsencode(ckpt), case["context"], case["capacity"], error, len(error))
+    if not model:
+        raise ValueError("stbl_open failed: " + error.value.decode(errors="replace"))
+    try:
+        result = exercise(lib, model, ids, case)
+        if sys.platform == "darwin":
+            import resource
+            result["process_peak_rss_bytes"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return result
+    finally:
+        lib.stbl_close(model)
+
+
+if __name__ == "__main__":
+    try:
+        library, checkpoint, source, settings = sys.argv[1:]
+        case = json.loads(settings)
+        contents = Path(source).read_bytes()
+        if hashlib.sha256(contents).hexdigest() != case["ids_sha256"]:
+            raise ValueError("prompt IDs changed during scan")
+        tokens = [int(x) for x in contents.split()]
+        print(json.dumps(probe(library, checkpoint, tokens, case)))
+    except (OSError, AttributeError, ValueError) as exc:
+        sys.exit(str(exc))
