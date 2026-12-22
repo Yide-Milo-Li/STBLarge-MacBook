@@ -1351,8 +1351,10 @@ int main(int argc, char **argv) {
     check(totals.peak_pinned_slots <= shape.routed.top_k * args.trace_window && totals.peak_pinned_slots > 0, "pins",
           "peak pinned slots outside the trace window: " + std::to_string(totals.peak_pinned_slots));
     // A wasted guess whose read had not landed when its layer routed is dropped, where the
-    // simulator keeps it cached; without one the cache's contents are the simulator's.
-    comparable = totals.cancelled_reads == 0 && totals.prefetch_skipped == 0;
+    // simulator keeps it cached. If a lookup asks for it again first, its slot could not be
+    // evicted in between, where the simulator evicts it before any other. Without either the
+    // cache's contents are the simulator's.
+    comparable = totals.cancelled_reads == 0 && totals.revived_reads == 0 && totals.prefetch_skipped == 0;
     matches = totals.lookups == sim.accesses && totals.hits == sim.hits && totals.prefetch_hits == sim.prefetch_hits &&
               totals.demand_misses == sim.demand_misses && totals.prefetch_reads == sim.prefetch_reads &&
               totals.wasted_prefetches == sim.wasted_prefetches && totals.evictions == sim.evictions;

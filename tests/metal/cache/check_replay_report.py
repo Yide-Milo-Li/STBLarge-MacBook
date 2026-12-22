@@ -105,7 +105,7 @@ def check_common(r, args):
 
     sim = r["simulator"]
     need(sim is not None and sim["accesses"] == accesses, "the simulator did not run the same lookups")
-    comparable = cache["cancelled_reads"] == 0 and cache["prefetch_skipped"] == 0
+    comparable = cache["cancelled_reads"] == 0 and cache["revived_reads"] == 0 and cache["prefetch_skipped"] == 0
     need(r["simulator_comparable"] is comparable, "simulator_comparable disagrees with the counters")
     same = sim is not None and all(cache[k] == sim[k] for k in SIM_KEYS)
     need(r["matches_simulator"] is same, "matches_simulator disagrees with the counters")

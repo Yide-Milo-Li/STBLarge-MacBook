@@ -170,6 +170,7 @@ test-host: $(BUILD_DIR)/test_trace $(BUILD_DIR)/trace_tool $(BUILD_DIR)/test_sim
 	$(call RUN_SIM_TESTS,$(BUILD_DIR))
 	$(call RUN_CACHE_TESTS,$(BUILD_DIR))
 	python3 -B "$(TEST_DIR)/test_grouped.py"
+	python3 -B "$(TEST_DIR)/test_report_checkers.py"
 
 # The address and undefined-behavior build of everything, then the thread build of the cache.
 test-sanitize: $(BUILD_DIR)/san/test_trace $(BUILD_DIR)/san/trace_tool $(BUILD_DIR)/san/test_sim $(BUILD_DIR)/san/cache_sim \
