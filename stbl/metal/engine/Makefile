@@ -356,8 +356,8 @@ check3:
 	python3 -B $(TEST)/run_suite_session.py check3 --out "$(FULL_SESSION)" --bench "$(BENCH)" --model "$(CKPT)" $(ARGS)
 	python3 -B $(TEST)/run_suite_session.py check "$(FULL_SESSION)" --require-valid-timing
 
-include $(TEST)/prefill.mk
 include $(TEST)/layer_prefill.mk
+include $(TEST)/prefill.mk
 
 .PHONY: test-phase5-host
 test-phase5-host: test-host test-reference test-prefill test-draft-entry test-draft-experiment \
