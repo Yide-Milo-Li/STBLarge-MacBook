@@ -138,7 +138,7 @@ struct RoutedExpertsPlan {
 // Everything that can refuse a request without a device: the shape ("shape", "top_k"), the
 // routes ("expert_ids", "weights"), the slot of every route ("slots"), the input, scratch and
 // output ranges ("input", "scratch", "output", "overlap") and each dispatch's view (the field
-// Checks scratch/output non-overlap against every slot in `slots` (including unselected
+// its validator names). Checks scratch/output non-overlap against every slot in `slots` (including unselected
 // resident slots; every slot in `slots` must therefore have non-empty, in-bounds weights_slice
 // and, for kF11K, exceptions_slice), while validating full projection metadata only on the
 // routed `top_k` slots. Keeping any resident slots omitted from `slots` disjoint remains the
