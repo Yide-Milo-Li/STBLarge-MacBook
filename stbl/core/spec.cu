@@ -89,8 +89,7 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
     trace_ev(m, 'h', 0, 0);
     const int R = dr->ctx_dim();  // the draft context's width (DSpark: the markov embedding's)
     auto confidence = [&](int k, const float *ctx) { return dr->confidence(k, ctx); };
-    if (rule) {  // drafts_to_verify step by step, over every draft the block gives: the verify table is a step function (a width
-        // can cost what the next one does), so the expected time per token can rise and fall again; the least one is kept
+    if (rule) {  // drafts_to_verify step by step: its expected time per token falls to one minimum, so stop at the first rise
         m->dc_b = 0.9 * m->dc_b + 0.1 * since(t_start);
         m->round_t0 = t_start, m->round_open = true, m->vt_lo = rule->verify_s[0], m->vt_hi = rule->verify_s[kMaxPos - 1];
         for (int k = 0; k < n; k++) ids[k] = -1, conf[k] = NAN;
@@ -213,7 +212,8 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
             tokens += acc;
             const double v = score(k + 1, tokens);
             if (m->conf_log) fprintf(m->conf_log, "k %d %.4f %.4f %.5f %.5f %.6f %d\n", k, conf[k], mgn, p, tokens, v, mg ? id[k] : -1);  // ... the draft
-            if (force >= 0 || v < best) best = v, nv = k + 1;
+            if (force < 0 && !(v < best)) break;
+            best = v, nv = k + 1;
             if (!mg) step(k);
         }
         if (m->conf_log) fprintf(m->conf_log, "N %d\n", nv);
