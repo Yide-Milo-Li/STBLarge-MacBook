@@ -33,9 +33,11 @@ Eviction never takes a pinned, held or in-flight slot. A prefetch issued while L
 is taken to have landed when L+1 routes.
 
 **The prompt.** A trace's prefill records are the prompt's positions. By default
-the replay skips them. The Metal engine feeds a prompt one position at a time
-through the same cache, so its cache is not empty at the first decode record.
-`--prefill` chooses:
+the replay skips them. The Metal engine feeds a prompt through the same cache,
+so its cache is not empty at the first decode record. `run` and `sweep` replay
+the prompt one position at a time, as the captures of the Metal decoder fed it.
+Since `b463f62` the engine library's `stbl_prefill` takes up to eight positions
+a forward, which [`forwards`](#forwards-and-drafts) models. `--prefill` chooses:
 
 | `--prefill` | The prefill records |
 |---|---|
@@ -52,7 +54,7 @@ first position replayed.
 |---|---|
 | `lru` | The least recently used slot. |
 | `tail` | The CUDA engine's tail scan (`core/evict_scan.cu`, `take_slot`'s loop), condition for condition. Starting from the least recently used end, it takes the lowest decayed use count among the first `tail` evictable slots. Ties go to the less recently used slot, and the scan stops at a count of 0. A use at position p adds exp((p − p0) / time constant); unrouted experts add nothing, since `STBL_HEAT_SOFT` is not modeled. After `long_after` decode positions it switches to the long tail and the long time constant, as `STBL_EVICT_LONG` does. The defaults derive from the shape as `core/knobs.cu` derives them: 640 and 2,560 for 40 × 256, with time constants 128 and 256 and a switch after 1,024 positions. |
-| `belady` | The slot whose next use is farthest away. Slots never used again go first, and ties go to the less recently used. This is optimal for demand reads, so with no prefetch it bounds every policy. With a prefetch mode it is a reference, not a bound. |
+| `belady` | The slot whose next use is farthest away. Slots never used again go first, and ties go to the less recently used. This is optimal for the demand reads of the whole replay. With no prefetch it bounds every policy when the counts start at the first record replayed (`--warmup 0` with `--prefill skip` or `count`). After a warm-up another policy can miss less in the counted part. With a prefetch mode it is a reference, not a bound. |
 
 | Prefetch mode | Guess for L+1 while L runs |
 |---|---|
@@ -83,7 +85,8 @@ the two can be compared.
 - The stall-time guess (`STBL_SPEC_*`).
 - The L+2 prefetch (`STBL_PREFETCH2`).
 - The nursery.
-- A prefill that takes several positions in one forward. The CUDA engine's does.
+- Forwards of several positions, in `run` and `sweep`. `forwards` models them
+  for LRU without prefetch.
 
 **Agreement with `trace_tool stats`.** With top-1 routes, a demand-only `lru`
 cache of C slots hits exactly the accesses whose reuse distance is below C. With
@@ -124,6 +127,37 @@ Other options, taken by both commands:
 - `--keep-wrong` turns the demotion off.
 - `--evict-guesses` stops holding cached guesses.
 
+### Forwards and drafts
+
+```sh
+$S forwards --trace chat.trace --capacities 5120,6144 --json chat-forwards.json
+$S drafts --trace rounds.trace --capacity 5120
+```
+
+`forwards` replays the trace in windows of 1 to 8 positions at each capacity,
+under LRU and without prefetch. A window stands for one forward. Each layer
+acquires the experts its positions route once, in first-use order. The prompt's
+records run first in windows of the same width and are not counted, and no
+window holds both prompt and decode records. The report has one entry per
+capacity and width:
+
+| Field | Meaning |
+|---|---|
+| `windows` | The forwards counted. |
+| `pairs` | The (position, rank) pairs of every layer. |
+| `unique` | The experts acquired, summed over windows and layers. |
+| `peak` | The most experts one layer acquired in one window. |
+| `misses` | The acquired experts that were not cached. |
+
+`drafts` replays a route file of the host decode (`host_decode --draft N --routes FILE`,
+[format](phase5-host.md#p53-on-the-host)) through one LRU cache that starts
+empty. The main and the draft layers share it. The report counts the hits and
+misses of each. It leaves out hints.
+
+Neither takes the options above. Without `--json` they print their report.
+
+### Exit status and refusals
+
 Exit status: 0 done, 1 refused, 2 bad usage.
 
 The simulator refuses:
@@ -137,10 +171,10 @@ The simulator refuses:
 
 ## The report
 
-The JSON report (`stbl-cache-sim`, version 1) repeats the trace's header and
-lists one entry per run. The counts cover the tokens after the warm-up. A run
-with `--prefill warm` or `count` names its mode in `prefill`; a run that skips
-the prompt has no such field, as before:
+The JSON report of `run` and `sweep` (`stbl-cache-sim`, version 1) repeats the
+trace's header and lists one entry per run. The counts cover the tokens after
+the warm-up. A run with `--prefill warm` or `count` names its mode in
+`prefill`; a run that skips the prompt has no such field, as before:
 
 | Field | Meaning |
 |---|---|
@@ -151,21 +185,26 @@ the prompt has no such field, as before:
 | `prefetch_reads`, `wasted_prefetches` | Reads issued for a layer, and those the layer did not route. |
 | `hit_rate` | `hits / accesses`. With no prefetch this is the Phase 0 roofline's cache hit rate, whose SSD reads per token are (1 − rate) × 320 slots. A prefetch mode also reads its wasted guesses, so its SSD reads per token are (1 − rate) × 320 slots plus the wasted ones. |
 | `covered_rate` | `(hits + prefetch_hits) / accesses`. These accesses did not wait on a read. |
-| `ssd_bytes_per_token` | Demand and prefetch reads × 4,374,528 bytes per slot, per token. |
+| `ssd_bytes_per_token` | Demand and prefetch reads × the slot's bytes (`--slot-bytes`, 4,374,528 by default), per token. |
 | `demand_bytes_per_token`, `wasted_bytes_per_token` | The parts on the critical path and wasted. |
 
 Each run also lists the same counts per layer. The report names no local path.
 
 ## What is still open
 
-The plan chooses the policy and the default prefetch mode from real traces, and
-those need a CUDA capture of the pinned checkpoint
-([route-trace.md](route-trace.md#capturing-a-real-trace-on-a-cuda-host)).
-Synthetic traces test the mechanics only.
+The policy, the capacity and the default prefetch mode are to be chosen from
+real traces. Three were captured with the Metal decoder on the M5 Pro
+([decode report](phase4-m5pro-decode.md#the-traces)), so no CUDA capture is
+needed. The committed reports hold no comparison of policies or capacities on
+them. For LRU at 5,120 slots, the
+[compute and cache report](m5pro-compute-cache.md#prefetch-during-fill) gives
+the simulated reads with and without eight look-ahead guesses. The defaults
+remain LRU and no prefetch. Synthetic traces test the mechanics only.
 
-The first tok/s estimate based on real routes is built from measured stage
-costs, as the [Phase 3 report](phase3-m5pro.md#the-estimate) builds its own on
-synthetic traces: the MoE sublayers of a token at 100% hits, the reads that do
+Token times on real routes are measured in the decode report. An estimate for a
+configuration that was not run is built from measured stage costs, as the
+[Phase 3 report](phase3-m5pro.md#the-estimate) builds its own on synthetic
+traces: the MoE sublayers of a token at 100% hits, the reads that do
 not overlap compute, and the modeled cost of the rest of a token at both of its
 bounds. A simulator run supplies the reads: `demand_bytes_per_token` at the
 measured read rate, plus one read latency per stalled layer (`stalled_layers`).

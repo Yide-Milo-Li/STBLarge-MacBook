@@ -2,9 +2,11 @@
 
 A route trace records the routed experts of every position and main MoE layer of
 one generated sequence. The Phase 3 cache simulator and streaming replay read
-these traces. The Metal engine cannot route real tokens until Phase 4, so the
-real traces come from CUDA engine captures and the synthetic ones come from a
-generator. The code lives in `stbl/metal/cache/`, and
+these traces. Real traces come from the Metal decoder (`decode --trace`, since
+Phase 4) or from a converted CUDA engine capture, and the synthetic ones come
+from a generator. The [decode report](phase4-m5pro-decode.md#the-traces)
+describes three captures of the Metal decoder. The code lives in
+`stbl/metal/cache/`, and
 [`route_trace.h`](../../stbl/metal/cache/route_trace.h) defines the byte layout.
 
 ## Format

@@ -10,7 +10,7 @@ The cache does not know Qwen4 or Metal. It reaches the rest through three interf
 | `ByteSource` | the bytes | [PosixFiles](../../stbl/metal/cache/posix_files.h): `pread`, with `F_NOCACHE` and no read-ahead on macOS |
 | `SlotBinder` | validation and device binding of one block | `MetalSlotBinder`, which calls `Dispatcher::bind_f11_k_block` |
 
-A key is (group, layer, expert). Only group 0, the main layers, is cached; a key of another group is refused.
+A key is (group, layer, expert). Group 0 is the main layers. Group 1 is the draft (MTP) layer, and only a cache opened with it (`mtp_layers` above 0) takes its keys. A key of any other group is refused. Layers are numbered within their group.
 
 ## One layer
 
@@ -50,7 +50,7 @@ A reader loads the whole slot and checks both CRC32C values against the catalog 
 
 On an Apple M5 Pro with unified memory, `ExpertStream` enables concurrent block checks for 4,374,528-byte slots with uncached reads, eight reader threads and either 2,048 or 5,120 slots. Both checks finish before the first bind. If both fail, the error still names block 0. Other configurations keep the serial check. See the [paired measurements](m5pro-compute-cache.md#block-checks).
 
-A failed load ends every lookup that waits on it. The message names the key, the stage, the slot, the file and the offset:
+A failed load ends every lookup that waits on it. The message names the key, the stage, the slot, the file and the offset. A main expert's reads as below, and a draft expert's also names the MTP group:
 
 ```text
 layer 1 expert 5: read failed for slot 0 generation 1, file L01.f11 offset 496: short read: 48 of 96 bytes
@@ -77,7 +77,7 @@ The `acquire` of the guessed layer settles its guesses:
 
 The cache follows the [cache simulator](cache-sim.md) step for step: a layer's routes end most recently used in rank order, misses take slots in rank order, a wasted prefetch becomes least recently used. The host test replays 75 combinations of trace shape, prefetch mode and capacity through a real cache and requires the simulator's evictions, in order, and its hit, miss, prefetch and waste counts. A policy and capacity chosen in the simulator therefore describe what the cache will do, as long as every read lands before the next layer, which the simulator assumes.
 
-The simulator holds a layer's routes only until the next layer starts. The replay will keep two route sets pinned at once, so `pinned_routes` defaults to 2 and the cache refuses a capacity below `top_k × pinned_routes + mtp_pins + prefetch_round`. `mtp_pins` is zero unless the stream includes the draft layer, which then reserves the model's top-k slots for a draft lease held beside the main routes.
+The simulator holds a layer's routes only until the next layer starts. A caller may keep two route sets pinned at once, so `pinned_routes` defaults to 2 (the replay opens with 1 unless it is given a trace window), and the cache refuses a capacity below `top_k × pinned_routes + mtp_pins + prefetch_round`. `top_k` is the most keys one `acquire` takes. `ExpertStream` sets it to the model's top-k times the positions of a forward, 64 for the engine library's eight. `mtp_pins` is zero unless the stream includes the draft layer, which then reserves the model's top-k slots for a draft lease held beside the main routes.
 
 Only LRU is implemented. The eviction order sits behind [EvictionPolicy](../../stbl/metal/cache/eviction.h), so the CUDA engine's tail scan can be added if real traces show a gain.
 
@@ -110,6 +110,7 @@ This follows the CUDA engine ([f11_store.cu](../../stbl/core/f11_store.cu)), whi
 |---|---|---|
 | Conversion | `make -C stbl/metal/weights verify MODE=full`: every block decoded and compared with the checkpoint | once per store |
 | `ExpertStream::open` | `WeightStore::verify` in sample mode: one random expert of every layer file, both blocks, against the checkpoint's words | once per run |
+| `ExpertStream::open` | `exc.bin`, the exception list, is read whole into memory. The store checks the file's size. Its bytes have no checksum, and nothing checks them at open except the ranges of the sampled experts | once per run |
 | Every load, reader thread | CRC32C of each block against the store's index | 0.39 ms per slot |
 | Every load, reader thread | bind by the row records alone (`F11KBlockCheck::kRecords`): shape, bounds, records chained over exactly the block's exception range | O(rows) |
 
@@ -126,7 +127,7 @@ With the guard, a kernel that reads the bound exceptions directly (`stage_words`
 
 ## Threads
 
-Every method may be called from any thread. The binder and the byte source are called from the reader threads without the cache's lock, for several slots at once. The catalog is called under the lock and must not call back into the cache. The caller keeps the buffer, the catalog, the source and the binder alive longer than the cache. A lease that is dropped without `release` keeps its pins.
+Every method may be called from any thread. The binder and the byte source's `read_at` are called from the reader threads without the cache's lock, for several slots at once. The catalog and the byte source's `name` are called under the lock and must not call back into the cache. The caller keeps the buffer, the catalog, the source and the binder alive longer than the cache. A lease that is dropped without `release` keeps its pins.
 
 ## Tests
 

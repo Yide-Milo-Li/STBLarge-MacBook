@@ -4,6 +4,8 @@ Phase 3 leaves Phase 4 an expert cache that streams routed experts from the F11 
 
 Everything here was measured on synthetic route traces. The mechanics and their costs carry over. The hit rates do not, so the eviction policy and the prefetch default are still open ([below](#open-when-phase-4-starts)).
 
+This page records the state at the end of Phase 3. The [expert cache page](expert-cache.md) describes the current cache, and the [decode loop](phase4-decode-loop.md) and [decode](phase4-m5pro-decode.md) reports what Phase 4 built on it.
+
 ## The calls
 
 Open one [ExpertStream](../../stbl/models/qwen4_moe/metal/expert_stream.h) per dispatcher. It verifies a sample of the store, allocates the cache buffer and the exception list, and starts the reader threads. Then, for every layer of every position:
@@ -30,9 +32,9 @@ cache.release(lease);                                // after the LAST batch tha
 
 A lease that is dropped without `release` or `quarantine` keeps its pins until the cache is destroyed.
 
-`pinned_routes` is the number of route sets a caller keeps pinned at once, and the cache refuses a capacity below `top_k × pinned_routes + prefetch_round`. The default replay pins one set at a time, because the batch that reads layer L's slots completes before layer L + 1's routes are known. A decode loop that keeps two layers' experts in flight needs 2, which is the default. The optional [offline window](moe-replay.md#offline-replay-of-known-routes) requires exact future routes from a trace.
+`pinned_routes` is the number of route sets a caller keeps pinned at once, and the cache refuses a capacity below `top_k × pinned_routes + mtp_pins + prefetch_round`. `mtp_pins` came with the draft layer and is 0 without it. The default replay pins one set at a time, because the batch that reads layer L's slots completes before layer L + 1's routes are known. A decode loop that keeps two layers' experts in flight needs 2, which is the default. The optional [offline window](moe-replay.md#offline-replay-of-known-routes) requires exact future routes from a trace.
 
-The cache holds the main group only. MTP experts are refused as keys and stay outside it.
+As handed over, the cache holds the main group only and refuses MTP experts as keys. Since `c4fe2ad` a stream opened with `include_mtp` also caches the draft layer's experts, as group 1.
 
 ## The batch shape that was measured
 
@@ -175,6 +177,8 @@ Integrate the remaining layer work described above, embedding and n-gram reads, 
 Once the benchmark interface can decode the same samples, run [checks 1 and 2](../../CONTRIBUTING.md) for one model on Pro and request the same run on Ultra. Archive each sample's `NAME.ids.json` and `NAME.json` with the run manifest. [Upstream accepts branch-only data on Apple Silicon](https://github.com/joyzhang14-14/STBLarge/discussions/22#discussioncomment-20518268). Track CUDA token parity independently and mark unavailable comparisons as pending.
 
 ## Open when Phase 4 starts
+
+Two of these have changed since. Phase 4 captured three [real traces](phase4-m5pro-decode.md#the-traces) and measured the [capacity](phase4-decode-loop.md#memory) with the whole model loaded. The eviction policy, the prefetch default and the storage question are still undecided.
 
 - **Real route traces.** None has been captured, so the eviction policy, the prefetch default, the F11-against-BF16 storage question and every hit rate are undecided. The capture recipe is in [route-trace.md](route-trace.md); the [simulator](cache-sim.md) and the replay take a captured trace as they are. Phase 4 will produce real routes on the Mac itself.
 - **The cache's capacity**, once the memory of KV, recurrent state and n-gram rows is known.

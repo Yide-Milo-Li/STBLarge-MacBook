@@ -1093,7 +1093,7 @@ Timing, per token, p50 / p95 in ms over 400 timed tokens (320 for the all-hit tr
 - **Wasted guesses are paid for in reads.** Eight look-ahead guesses a layer, of which 19% of the reads were routed, still beat no prefetch (32.8 against 40.1 ms). Sixteen read 593 MB a token and were slower than none. With 2,048 slots the eight guesses were also slower than none.
 - **Reader threads**: 43.3, 40.1 to 40.3 and 38.5 ms with 4, 8 and 12 on this trace.
 - **Repeatability**: the two all-hit runs agree within 0.1% at p50, the two runs without prefetch within 0.6%.
-- **The bind and the encoding slow down as more slots are bound**: a load's two binds took 5 to 6 µs with 320 slots bound, 18 µs at 2,048 and 39 to 57 µs at 6,857, and encoding a token rose from 0.95 to 1.45 ms. The dispatcher's binding table is searched linearly. Small beside a read today; worth an index before Phase 4.
+- **The bind and the encoding slow down as more slots are bound**: a load's two binds took 5 to 6 µs with 320 slots bound, 18 µs at 2,048 and 39 to 57 µs at 6,857, and encoding a token rose from 0.95 to 1.45 ms. At this revision the dispatcher searched its binding table linearly. Phase 4.0 replaced the table with an [ordered map](phase4-groundwork.md#m5-pro-measurements).
 
 Six source mutants of the driver were run on the device against a 12-token correctness run. Five failed it: the routes of another layer, a missing combine, the router of layer 0, a hint for the same layer, and slots that are never released. One passed: looking a layer's keys up in reverse rank order changes neither the slots nor the output, only the order in which the cache ages them, and without prefetch that did not move a count in 12 tokens. The host runs catch it through the simulator's counts under the oracle prefetch.
 
@@ -1121,7 +1121,7 @@ For Phase 4 this bounds the budget from above: whatever the KV cache and the mod
 
 ## What it does not show yet
 
-- **Real routes.** The repository holds no captured trace, so no hit rate or token time from this replay describes the model. The capture recipe is in [route-trace.md](route-trace.md).
+- **Real routes.** The repository holds no captured trace, so no hit rate or token time from this replay describes the model. The capture recipe is in [route-trace.md](route-trace.md). Phase 4 has since captured [three traces](phase4-m5pro-decode.md#the-traces) on the Mac. No figure on this page uses them.
 - **Faults of the device and the file system themselves.** The fault suite injects its faults between the cache and the files; a failing drive, a full disk or a GPU error was not produced. `--stale-binding TOKEN:LAYER:COUNT` (`MODE=correct`) remains the injection for a binding replaced between encode and commit: once, the batch is encoded again and the token must still match; twice, the token must fail at stage `commit`.
-- **Memory pressure beyond one case.** One size of the other process, one trace, one run per condition; no run with a smaller cache that leaves the 8 GiB free.
+- **Memory pressure beyond one case.** One size of the other process, one trace, one run per condition; no run with a smaller cache that leaves the 8 GiB free. The decode loop was later measured at [5,120 and 4,096 slots](phase4-decode-loop.md#memory) beside 8 GiB held elsewhere.
 - **The non-MoE work of a layer.** Reads overlap only the MoE compute, which is shorter than a real layer. A stand-in for the rest is an optional later step.

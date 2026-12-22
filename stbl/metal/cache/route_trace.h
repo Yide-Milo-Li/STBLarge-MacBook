@@ -2,8 +2,8 @@
 
 // Route traces: the routed experts of every position and main MoE layer of one generated sequence,
 // in rank order, with the look-ahead router scores when the capture recorded them. The Phase 3
-// cache simulator and the streaming replay read them; the Metal engine cannot route real tokens
-// before Phase 4, so real traces are converted from CUDA engine captures (guess_log.h) and
+// cache simulator and the streaming replay read them. Real traces are captured with the Metal
+// decoder (tests/metal/decode/decode.cpp) or converted from CUDA engine captures (guess_log.h);
 // synthetic ones come from synth_trace.h. docs/metal/route-trace.md describes the file.
 //
 // File layout, little-endian, no padding between fields. Version 2 adds what a capture of the
