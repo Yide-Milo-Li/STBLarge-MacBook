@@ -58,6 +58,27 @@ size_t state_size(stbl_model *m, int64_t pos, int64_t ver = kStateVer) {
     return n;
 }
 
+// Zeroes in a saved copy (o: its first block) the rows this sequence never wrote: the buffers are not cleared between sequences, so
+// they hold an earlier one's. Only the host copy changes, and none of these rows has a reader:
+//   a ring's or a slot's from pos on while pos is below its rows (readers stop at position 0; a slot group is read once it is whole);
+//   an appended row of `per` positions that pos has not completed (read once complete, and written whole then);
+//   a recurrent state at position 0 (the recipe zeroes it when position 0 begins);
+//   the draft head's at the position it has yet to write (Drafter::unwritten), and the group that position completes (past a ring's
+//   first round its row holds this sequence's own older position). A draft head that does not save what it needs to write them
+//   later drafts from them after a load: from zeros, not from another sequence.
+void state_clear(const stbl_model *m, float *o) {
+    const int64_t pos = m->pos, u = m->drafter ? m->drafter->unwritten() : -1;
+    for (const StateEntry &e : m->state.e) {
+        const bool app = e.kind == StateKind::kAppend;
+        const int64_t rows = app ? (pos + e.per - 1) / e.per : e.rows;
+        const int64_t own = e.kind == StateKind::kRecurrent && pos > 0 ? rows : std::min(pos / e.per, rows);
+        std::fill(o + (size_t)own * e.row, o + (size_t)rows * e.row, 0.f);
+        if (u >= 0 && u / e.per < rows && e.layer >= m->c.layers && (app || e.kind == StateKind::kRing))
+            std::fill_n(o + (size_t)(u / e.per) * e.row, e.row, 0.f);
+        o += (size_t)rows * e.row;
+    }
+}
+
 size_t state_save(stbl_model *m, void *dst, size_t cap) {
     if (m->drafter) m->drafter->flush(m);  // the last forward's kept positions (the next forward would write the same)
     if (m->state.recurrent && m->rec_pend > 0) {  // kRecurrent: the kept positions folded into the committed state first
@@ -77,6 +98,7 @@ size_t state_save(stbl_model *m, void *dst, size_t cap) {
         memcpy(o, hs->data(), (size_t)m->pos * 8);
         o += (size_t)m->pos * 8;
     }
+    float *const blocks = (float *)o;
     for (const StateBlk &b : state_blocks(m, m->pos)) {
         CK(cudaMemcpyAsync(o, b.p, b.n * 4, cudaMemcpyDeviceToHost, m->st));
         o += b.n * 4;
@@ -87,6 +109,7 @@ size_t state_save(stbl_model *m, void *dst, size_t cap) {
     rule_save(m, w.data());
     memcpy(o + 8, w.data(), (size_t)nw * 8);
     CK(cudaStreamSynchronize(m->st));
+    state_clear(m, blocks);
     return need;
 }
 

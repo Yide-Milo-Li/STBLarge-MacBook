@@ -128,4 +128,7 @@ class Drafter {
     // Cluster support: the first row of a pass of n whose layer inputs pf_layer_input reads (the rows before it are not shown
     // to it when another machine computes them: core/cluster_pf.cu). 0: every row.
     virtual int pf_first_row(int n) const { return 0; }
+    // After flush: the newest kept position when its rows wait for the token after it (what the state's buffers hold there is not
+    // this sequence's), else -1. A state save zeroes them in its copy (core/state.cu state_clear).
+    virtual int unwritten() const { return -1; }
 };
