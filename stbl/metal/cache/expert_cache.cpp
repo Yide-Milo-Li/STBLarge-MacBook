@@ -51,8 +51,11 @@ struct Pending {
     bool issued = false;  // the round started a read for it; false: it was cached and is only held
 };
 
+// Layer numbers are local to their group, so a message names the draft group.
+std::string group_text(const ExpertKey &key) { return key.group == 1 ? "MTP " : ""; }
+
 std::string key_text(const ExpertKey &key) {
-    return "layer " + std::to_string(key.layer) + " expert " + std::to_string(key.expert);
+    return group_text(key) + "layer " + std::to_string(key.layer) + " expert " + std::to_string(key.expert);
 }
 
 uint64_t elapsed_ns(std::chrono::steady_clock::time_point from) {
@@ -519,8 +522,8 @@ bool ExpertCache::acquire(const ExpertKey *keys, uint32_t count, RouteLease &lea
     for (uint32_t i = 0; i < count; ++i) {
         if (!m.check_key(keys[i], error)) return false;
         if (keys[i].group != keys[0].group || keys[i].layer != keys[0].layer) {
-            error = "acquire takes the keys of one layer, not of layers " + std::to_string(keys[0].layer) + " and " +
-                    std::to_string(keys[i].layer);
+            error = "acquire takes the keys of one layer, not of layers " + group_text(keys[0]) + std::to_string(keys[0].layer) + " and " +
+                    group_text(keys[i]) + std::to_string(keys[i].layer);
             return false;
         }
         for (uint32_t j = 0; j < i; ++j) {

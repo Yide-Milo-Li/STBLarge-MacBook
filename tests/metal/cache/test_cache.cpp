@@ -631,7 +631,7 @@ void test_draft_group() {
     const ExpertKey main{0, 0, 3}, mtp{1, 0, 3}, mixed[] = {main, mtp};
     RouteLease l;
     std::string error;
-    CHECK(!r.cache->acquire(mixed, 2, l, error));
+    CHECK(!r.cache->acquire(mixed, 2, l, error) && error == "acquire takes the keys of one layer, not of layers 0 and MTP 0");
     for (const ExpertKey &bad : {ExpertKey{1, 1, 3}, ExpertKey{2, 0, 3}, ExpertKey{0, 2, 3}}) {
         CHECK(!r.cache->acquire(&bad, 1, l, error));
         CHECK(!r.cache->prefetch(&bad, 1, error));
@@ -654,9 +654,14 @@ void test_draft_group() {
     const ExpertKey fault{1, 0, 4};
     r.store.flip.insert(r.store.key(fault));
     CHECK(r.cache->acquire(&fault, 1, l, error) && r.cache->wait(l, -1, error) == WaitResult::kFailed);
+    CHECK(error.rfind("MTP layer 0 expert 4: crc failed for slot ", 0) == 0);
     r.cache->release(l);
     CHECK(r.cache->stats().draft_hits == 1 && r.cache->stats().draft_misses == 1);
     CHECK(r.cache->find(fault) == kNoSlot && r.binder.all_bytes_ok());
+    // The same numbers in the main group keep their message.
+    r.store.flip.insert(r.store.key({0, 0, 4}));
+    CHECK(!r.lease(0, {4}, l, error) && error.rfind("layer 0 expert 4: crc failed for slot ", 0) == 0);
+    r.cache->release(l);
 }
 
 void test_acquire_refusals() {
