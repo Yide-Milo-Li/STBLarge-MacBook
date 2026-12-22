@@ -21,9 +21,10 @@ COST = {
     "chain": (1, 44, 8),
 }
 REVISION = "c93e56b88723044caa5fb44d752795e41f7a0cc8"
+SHADER = "stbl/metal/compute/throughput.metal"
 
 
-def check(doc, kernels, strict=False):
+def check(doc, shader_sha256, strict=False):
     require(doc["kind"] == "resident_moe_chain" and doc["passed"] is True, "run")
     require(
         doc["status"] == "passed" and doc["batch"] == 1 and doc["layers"] == 4, "shape"
@@ -31,10 +32,7 @@ def check(doc, kernels, strict=False):
     require(
         doc["expected_revision"] == doc["source_revision"] == REVISION, "checkpoint"
     )
-    require(
-        doc["kernel_sha256"] == hashlib.sha256(kernels.read_bytes()).hexdigest(),
-        "shader",
-    )
+    require(doc["kernel_sha256"] == shader_sha256, "shader")
     n = doc["samples"]
     require(
         type(n) is int and 8 <= n <= 4096 and n % 8 == 0 and doc["warmup"] == 16,
@@ -130,7 +128,7 @@ def check(doc, kernels, strict=False):
     return ratios
 
 
-def check_archive(archive, kernels, strict=False):
+def check_archive(archive, strict=False):
     require(archive["kind"] == "resident_moe_chain_archive", "archive kind")
     reports = archive["reports"]
     require(len(reports) == 6 and len({r["run_id"] for r in reports}) == 6, "run IDs")
@@ -151,7 +149,9 @@ def check_archive(archive, kernels, strict=False):
             "seed",
         ):
             require(a[key] == b[key], "window mismatch " + key)
-    ratios = {f"L{r['first']}-{r['order']}": check(r, kernels) for r in reports}
+    # The runs were measured on the shader of their time, which the archive records beside them.
+    shader_sha256 = archive["sha256"][SHADER]
+    ratios = {f"L{r['first']}-{r['order']}": check(r, shader_sha256) for r in reports}
     if strict:
         require(
             all(
@@ -168,16 +168,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
     parser.add_argument(
-        "--kernels", type=Path, default=Path("stbl/metal/compute/throughput.metal")
+        "--kernels",
+        type=Path,
+        default=Path(SHADER),
+        help="shader of a single report; an archive names its own",
     )
     parser.add_argument("--require-10x", action="store_true")
     args = parser.parse_args()
     try:
         doc = json.loads(args.report.read_text())
-        validate = (
-            check_archive if doc["kind"] == "resident_moe_chain_archive" else check
-        )
-        ratios = validate(doc, args.kernels, args.require_10x)
+        if doc["kind"] == "resident_moe_chain_archive":
+            ratios = check_archive(doc, args.require_10x)
+        else:
+            shader_sha256 = hashlib.sha256(args.kernels.read_bytes()).hexdigest()
+            ratios = check(doc, shader_sha256, args.require_10x)
     except (KeyError, TypeError, ValueError, OSError, OverflowError) as exc:
         parser.error(str(exc))
     print(json.dumps(ratios, sort_keys=True))

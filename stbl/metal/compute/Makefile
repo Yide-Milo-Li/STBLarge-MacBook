@@ -41,6 +41,7 @@ BENCH_THROUGHPUT_SRC := ../../../metal/bench/phase2_bench_throughput.mm
 RUNS ?= 1 2
 FULL_REPORT ?= $(BUILD_DIR)/phase2-real-full.json
 ROUTE_ARCHIVE := ../../../docs/metal/phase2.6-m5pro-full.json
+CHAIN_ARCHIVE := ../../../docs/metal/moe-chain-m5pro.json
 SESSION_MANIFEST ?=
 JSON ?=
 quote = '$(subst ','"'"',$(1))'
@@ -294,8 +295,12 @@ $(BUILD_DIR)/san/test_selection_schedule: $(SCHEDULE_SRCS) $(SCHEDULE_HDRS) $(TH
 	$(CXX) $(SAN_CXXFLAGS) $(SCHEDULE_SRCS) -o "$@"
 	$(call WRITE_STAMP,$(SAN_STAMP))
 
+# Also the two checks of the archived chain runs that docs/metal/moe-chain.md describes.
 test-host: $(BUILD_DIR)/test_host
 	"$(BUILD_DIR)/test_host"
+	python3 -B "$(TEST_DIR)/check_moe_chain.py" "$(CHAIN_ARCHIVE)" > /dev/null
+	@python3 -B "$(TEST_DIR)/check_moe_chain.py" --require-10x "$(CHAIN_ARCHIVE)" 2>&1 | grep -q "10x target missed" || \
+		{ echo "check_moe_chain.py --require-10x does not reject $(CHAIN_ARCHIVE) for the 10x target" >&2; exit 1; }
 
 test-sanitize: $(BUILD_DIR)/san/test_host $(BUILD_DIR)/san/test_selection_host $(BUILD_DIR)/san/test_selection_schedule
 	$(SAN_ENV) "$(BUILD_DIR)/san/test_host"

@@ -59,7 +59,7 @@ A separate instrumented run found 503 differing MoE words and 198 differing brid
 
 ## Reproduction
 
-Validate the archived runs from the repository root without a device or checkpoint. Adding `--require-10x` rejects this archive with `10x target missed`.
+Validate the archived runs from the repository root without a device or checkpoint. The shader has changed since, so the checker compares these runs with the SHA-256 of `throughput.metal` that the archive records. Adding `--require-10x` rejects this archive with `10x target missed`. `make -C stbl/metal/compute test-host` makes both checks.
 
 ```sh
 python3 -B tests/metal/compute/check_moe_chain.py docs/metal/moe-chain-m5pro.json
@@ -77,7 +77,7 @@ for first in 0 16 36; do
 done
 ```
 
-The [checker](../../tests/metal/compute/check_moe_chain.py) verifies the shader hash, checkpoint revision, sample counts, dispatches, submissions, hits, replay costs, power, thermal state and memory counters. It recomputes p50 and p95 at fractional index `q * (n - 1)`. A successful check means the run is valid. To require at least 10× on both median wall and GPU time relative to same-run GD, use the additional gate below.
+The [checker](../../tests/metal/compute/check_moe_chain.py) verifies the shader hash (that of `--kernels` for a new report), checkpoint revision, sample counts, dispatches, submissions, hits, replay costs, power, thermal state and memory counters. It recomputes p50 and p95 at fractional index `q * (n - 1)`. A successful check means the run is valid. To require at least 10× on both median wall and GPU time relative to same-run GD, use the additional gate below.
 
 ```sh
 python3 -B tests/metal/compute/check_moe_chain.py --require-10x stbl/build/metal/compute/moe-chain-0-forward.json
