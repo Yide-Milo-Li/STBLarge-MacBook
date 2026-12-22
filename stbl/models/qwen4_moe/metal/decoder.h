@@ -356,6 +356,7 @@ private:
     std::unique_ptr<MtpDecoder> mtp_;
     uint32_t session_layout_ = 1;
     uint32_t columns_ = 0;  // zero selects the original step kernels
+    bool f11_columns_ = false;
     uint32_t pending_ = 0;
     bool reversible_ = false;
     std::vector<ForwardExpert> union_;

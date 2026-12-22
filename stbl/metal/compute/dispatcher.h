@@ -280,6 +280,11 @@ public:
                      const ProjectionBuffers &bufs,
                      const F11GemvVariant &f11_variant,
                      ComputeError &err) const;
+    // One bound F11 K projection, 2..8 independent input and output slices.
+    // Unlike uniform tiles, each column may occupy a different route rank.
+    static constexpr const char *kF11ColumnsLibrary = "f11_columns";
+    bool encode_gemv_f11_columns(CommandBatch &batch, const ProjectionView *const *columns, uint32_t count,
+                                 const ProjectionBuffers &bufs, ComputeError &err) const;
     bool encode_swiglu(CommandBatch &batch, const SwiGluView &view, const SwiGluBuffers &bufs, ComputeError &err) const;
     bool encode_weighted_sum(CommandBatch &batch,
                              const WeightedSumView &view,

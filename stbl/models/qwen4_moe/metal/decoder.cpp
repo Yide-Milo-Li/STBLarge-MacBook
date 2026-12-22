@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <utility>
 
 #include "models/qwen4_moe/metal/resident_stage.h"
@@ -45,6 +46,9 @@ bool load_forward_libraries(Dispatcher &d, const std::string &dense_path, const 
                             bool mtp, ComputeError &err) {
     const auto dir = [](const std::string &path) { return path.substr(0, path.find_last_of("/\\") + 1); };
     const auto model = dir(qwen_path);
+    const char *columns = std::getenv("STBL_METAL_F11_COLUMNS");
+    if (columns && !strcmp(columns, "1") &&
+        !d.load_library(Dispatcher::kF11ColumnsLibrary, dir(dense_path) + "kernels_f11_columns.metal", err)) return false;
     return load_column_libraries(d, dir(dense_path) + "kernels_columns.metal", model + "kernels_qwen4_columns.metal", err) &&
            d.load_library(kQwen4GdnColumnsLibrary, model + "kernels_qwen4_gdn_columns.metal", err) &&
            (!mtp || d.load_library("qwen4_mtp", model + "kernels_qwen4_mtp.metal", err));
@@ -82,6 +86,8 @@ bool Qwen4Decoder::open(const Dispatcher &dispatcher,
     r->config_ = config;
     r->weights_ = std::move(weights);
     const ModelShape &s = r->weights_.shape;
+    r->f11_columns_ = s.hidden == kQwen4RoutedShape.hidden && s.inter == kQwen4RoutedShape.inter &&
+                      !dispatcher.library_sha256(Dispatcher::kF11ColumnsLibrary).empty();
     r->layers_ = static_cast<uint32_t>(s.qsa.size());
     const RoutedShape &have = stream.config().shape;
     const MoeSublayerShape moe = r->moe_shape();
