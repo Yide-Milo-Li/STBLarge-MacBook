@@ -35,7 +35,8 @@ baseline by more than the spread or worse in a tail; and when every run of the s
 the same digest, that is the same tokens and logits. Otherwise it is "keep baseline", with the
 reasons. One session supports one comparison; its times do not compare with another session's.
 
-`check` recomputes the verdicts of a report from its runs and compares.
+`check` recomputes the verdicts of a report from its runs and compares. `run` never writes over
+an existing report.
 
 Exit status: 0 done, 1 a run failed, the machine was not quiet, or a check failed, 2 bad usage.
 """
@@ -46,13 +47,15 @@ import math
 import os
 import re
 import shlex
+import shutil
 import statistics
 import subprocess
 import sys
 import threading
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
 from run_decode_capacity import growth, output, sample  # noqa: E402
 
 SCHEMA = "stbl-decode-session"
@@ -141,7 +144,7 @@ def environment():
     return {"power": power, "thermal_warning": warning, "load_average": load,
             "machine": output(["sysctl", "-n", "hw.model"]).strip() or None,
             "os": output(["sw_vers", "-productVersion"]).strip() or None,
-            "revision": output(["git", "rev-parse", "HEAD"]).strip() or None,
+            "revision": output(["git", "-C", HERE, "rev-parse", "HEAD"]).strip() or None,
             "processes_listed": bool(processes())}
 
 
@@ -266,6 +269,11 @@ def judge(report):
     return {"same_tokens": same_tokens, "spread_ms": spread, "verdicts": verdicts}
 
 
+def enough(modes, rounds, windows):
+    if len(modes) < 2 or rounds < 2 or not windows:
+        raise Refused("a session needs at least two modes, two rounds and one window")
+
+
 def run(a):
     modes = []
     for spec in a.mode:
@@ -273,18 +281,26 @@ def run(a):
         if not eq or not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or name in [m["name"] for m in modes]:
             raise Refused(f"--mode takes NAME=OPTIONS with a name of its own, not {spec}")
         modes.append({"name": name, "options": options})
-    if len(modes) < 2 or a.rounds < 2 or not a.window:
-        raise Refused("a session needs at least two modes, two rounds and one window")
+    enough(modes, a.rounds, a.window)
+    if os.path.exists(a.json):
+        raise Refused(f"{a.json} already holds a report")
     env = environment()
     if env["power"] == "battery" and not a.allow_battery:
         raise Refused("the machine is on battery power")
     os.makedirs(a.work, exist_ok=True)
     if not env.get("processes_listed", True):
         print("the processes of this machine cannot be listed: another measurement would go unseen", flush=True)
+    env["local_changes"] = (bool(output(["git", "-C", HERE, "--no-optional-locks", "status", "--porcelain", "--untracked-files=no"]).strip())
+                            if env["revision"] else None)
     command = shlex.split(a.command)
+    program, program_sha256 = shutil.which(command[0]), None
+    if program:
+        with open(program, "rb") as f:
+            program_sha256 = hashlib.sha256(f.read()).hexdigest()
     # The command as given, without the directories of its files.
     report = {"schema": SCHEMA, "schema_version": 1, "environment": env,
               "command": [os.path.basename(x) if os.sep in x or "/" in x else x for x in command],
+              "program_sha256": program_sha256,
               "modes": modes, "windows": a.window, "rounds": a.rounds, "warm_seconds": a.warm_seconds, "runs": []}
     order = 0
     try:
@@ -299,9 +315,10 @@ def run(a):
                 print(f"round {r} {m['name']}: {result['seconds']} s, first window median {first['wall_ms']['median']:.2f} ms", flush=True)
         report.update(judge(report))
     finally:
-        with open(a.json, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(report, f, indent=1)
-            f.write("\n")
+        if report["runs"]:  # a session that never started leaves its report's name free
+            with open(a.json, "w", encoding="utf-8", newline="\n") as f:
+                json.dump(report, f, indent=1)
+                f.write("\n")
     for v in report["verdicts"]:
         gains = ", ".join(f"{w} {x['gain_ms']:+.2f} ms (spread {x['spread_ms']:.2f})" for w, x in v["windows"].items())
         print(f"{v['mode']}: {v['verdict']}; {gains}" + ("; " + "; ".join(v["reasons"]) if v["reasons"] else ""))
@@ -325,6 +342,7 @@ def check(a):
     if report.get("schema") != SCHEMA or report.get("schema_version") != 1:
         raise Refused("not a decode session report")
     modes = [m["name"] for m in report["modes"]]
+    enough(modes, report["rounds"], report["windows"])
     want = [(r, m) for r in range(report["rounds"]) for m in (modes if r % 2 == 0 else modes[::-1])]
     if [(r["round"], r["mode"]) for r in report["runs"]] != want or [r["order"] for r in report["runs"]] != list(range(len(want))):
         raise Refused("the runs are not every mode once a round in alternating order")

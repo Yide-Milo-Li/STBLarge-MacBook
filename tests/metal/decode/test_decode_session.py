@@ -6,6 +6,7 @@ Usage: test_decode_session.py --tmp DIR
 import argparse
 import copy
 import glob
+import hashlib
 import json
 import os
 import re
@@ -135,6 +136,8 @@ def main():
            [("base", 0, 0), ("fast", 0, 1), ("slow", 0, 2), ("edge", 0, 3), ("tail", 0, 4), ("tail", 1, 5)], "the runs are recorded in order")
     text = json.dumps(report)
     expect(tmp not in text and report["command"][1] == "decode" and report["command"][6] == "ckpt", "the report names no directory")
+    with open(sys.executable, "rb") as f:  # the program of this command is the stand-in's interpreter
+        expect(report["program_sha256"] == hashlib.sha256(f.read()).hexdigest() and "local_changes" in report["environment"], "what ran")
     first = report["runs"][0]
     expect(first["open"] == {"pair": "gd", "capacity": 24, "readers": 8} and first["cache"]["misses"] == 552 and
            first["windows"]["cold"]["from"] == 0 and first["windows"]["cold"]["to"] == 20 and first["windows"]["steady"]["to"] == 0, "a run's settings")
@@ -167,6 +170,9 @@ def main():
         return subprocess.run([sys.executable, "-B", SCRIPT, "check", path], capture_output=True, text=True)
 
     expect(check(report).returncode == 0, "the check of the session's own report")
+    older = copy.deepcopy(report)
+    del older["program_sha256"], older["environment"]["local_changes"], older["environment"]["processes_listed"]
+    expect(check(older).returncode == 0, "the check of a report from before it named the program and the checkout's state")
     bad = copy.deepcopy(report)
     bad["runs"][1]["windows"]["steady"]["wall_ms"]["median"] = 46.0
     refused(check(bad), "are not what the runs give", "a median changed")
@@ -185,6 +191,25 @@ def main():
     bad = copy.deepcopy(report)
     bad["schema"] = "other"
     refused(check(bad), "not a decode session report", "another schema")
+    bad = copy.deepcopy(report)
+    bad.update(rounds=1, runs=bad["runs"][:5])
+    bad.update(session.judge(bad))
+    expect(bad["verdicts"][0]["verdict"] == "adopt", "one round has no spread, so its rule alone would adopt")
+    refused(check(bad), "two rounds", "a report of one round")
+
+    # A session under the name of a finished report is refused, and one that ran nothing leaves no report.
+    kept = os.path.join(tmp, "kept.json")
+    shutil.copyfile(os.path.join(tmp, "report.json"), kept)
+    command = [sys.executable, "-B", SCRIPT, "run", "--command", f'"{sys.executable}" -c pass', "--mode", "a=", "--mode", "b=", "--window", "cold:0:20",
+               "--work", os.path.join(tmp, "work"), "--pause", "0", "--busy", "(?!)", "--json"]
+    refused(subprocess.run([*command, kept], capture_output=True, text=True), "already holds a report", "a report's name used again")
+    with open(kept, encoding="utf-8") as f:
+        expect(json.load(f) == report, "the finished report is as it was")
+    never = os.path.join(tmp, "never.json")
+    if os.path.exists(never):
+        os.remove(never)
+    expect(subprocess.run([*command, never], capture_output=True, text=True).returncode == 1 and not os.path.exists(never),
+           "a session whose first run failed left a report")
 
     # One run with another digest: the tokens differ, and nothing is adopted.
     other = copy.deepcopy(plan)
@@ -288,6 +313,8 @@ def main():
                 sleeper.wait()
     with patch.object(session, "output", return_value=""):
         expect(session.environment()["processes_listed"] is False, "a process list that cannot be read")
+    with patch.object(session, "output", side_effect=" ".join):  # what was asked, as the answer
+        expect(session.environment()["revision"] == f"git -C {HERE} rev-parse HEAD", "the revision is this script's checkout's, wherever it is started")
 
     # Regression: check() tolerates tiny float drift while still catching tampered figures.
     tiny = copy.deepcopy(report)
