@@ -26,6 +26,9 @@ public:
                          settings.kernel_sha256 == "eef3a22e7a4c9853c7e58dd68903f1ba3729a41a4c49de5c99744e0eb0503d90");
     }
 
+    // The four-value decoder is measured on this device. The shape still decides in bind.
+    bool qualified() const { return qualified_; }
+
     void bind(RoutedExpertsRequest &req) const {
         apply(req, matches(req.shape));
     }

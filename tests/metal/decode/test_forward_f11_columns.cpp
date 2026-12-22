@@ -82,7 +82,7 @@ void compare(const Pass &control, const Pass &candidate) {
 
 Pass run(char **argv, const int64_t *ids, bool candidate, uint32_t bench_width, uint32_t capacity, bool fixture) {
     const char *option = "STBL_METAL_F11_COLUMNS";
-    require((candidate ? setenv(option, "1", 1) : unsetenv(option)) == 0, "cannot set A/B mode");
+    require(setenv(option, candidate ? "1" : "0", 1) == 0, "cannot set A/B mode");
     ComputeError err;
     std::unique_ptr<Dispatcher> disp;
     if (!Dispatcher::create(argv[1], "", disp, err) || !load_decode_libraries(*disp, argv[2], argv[3], err) ||
@@ -198,6 +198,18 @@ Pass run(char **argv, const int64_t *ids, bool candidate, uint32_t bench_width, 
     return pass;
 }
 
+// Without the option, the grouped kernels load exactly where F11Policy qualifies their decoder.
+void check_default(char **argv) {
+    require(unsetenv("STBL_METAL_F11_COLUMNS") == 0, "cannot clear the option");
+    ComputeError err;
+    std::unique_ptr<Dispatcher> disp;
+    if (!Dispatcher::create(argv[1], "", disp, err) || !load_decode_libraries(*disp, argv[2], argv[3], err) ||
+        !load_forward_libraries(*disp, argv[2], argv[3], false, err)) throw std::runtime_error(err.format());
+    const bool loaded = !disp->library_sha256(Dispatcher::kF11ColumnsLibrary).empty();
+    require(loaded == F11Policy::selected(*disp).qualified(), "wrong default for this device");
+    std::cout << "PASS grouped F11 columns are " << (loaded ? "on" : "off") << " by default on " << disp->device_caps().name << '\n';
+}
+
 uint32_t number(const char *text) {
     size_t end = 0;
     const auto n = std::stoul(text, &end);
@@ -218,6 +230,7 @@ int main(int argc, char **argv) try {
     using Lock = stbl::metal::BenchmarkLock;
     Lock lock;
     if (!lock.acquire(width ? Lock::Use::Measurement : Lock::Use::Checkpoint)) return 75;
+    check_default(argv);
     const auto pass = [&](bool enabled) { return run(argv, ids, enabled, width, capacity, argc == 9); };
     {
         const auto control = pass(false);

@@ -218,7 +218,10 @@ def main():
     # One run with another digest: the tokens differ, and nothing is adopted.
     other = copy.deepcopy(plan)
     other["4"][1]["digest"] = "0 1 3 abd\n"
-    done, report2, _ = run(other, modes[:2], name="digest")
+    with patch.dict(os.environ):
+        os.environ.pop("STBL_METAL_F11_COLUMNS", None)
+        done, report2, _ = run(other, modes[:2], name="digest")
+    expect(report2["environment"]["f11_columns_requested"] is None, "an unset F11 option is not a request")
     expect(done.returncode == 0 and not report2["same_tokens"] and report2["verdicts"][0]["verdict"] == "keep baseline" and
            report2["verdicts"][0]["reasons"] == ["the session's runs did not all give the same tokens"] and
            report2["verdicts"][0]["windows"]["steady"]["passes"], "runs of different tokens")
