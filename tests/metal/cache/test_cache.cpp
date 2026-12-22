@@ -1085,6 +1085,29 @@ void test_prefetch_at_the_floor() {
     r.cache->release(l);
 }
 
+// The cache is destroyed with one read under way and two queued behind it.
+void test_close_with_loads() {
+    Rig r(2, 8);
+    r.must_make(config(8, 1, 2, 1, 1));
+    std::string error;
+    const uint64_t running = r.store.key({0, 0, 1}), queued = r.store.key({0, 0, 2});
+    r.store.gate(running);
+    RouteLease a, b;
+    ExpertKey first[1] = {{0, 0, 1}}, second[1] = {{0, 0, 2}};
+    CHECK(r.cache->acquire(first, 1, a, error));
+    r.store.wait_entered(running);
+    CHECK(r.cache->acquire(second, 1, b, error) && r.prefetch(1, {3}, error));
+    const LeasedSlot kept = a.slots()[0];
+    ExpertCache *closing = r.cache.release();
+    std::thread closer([closing] { delete closing; });
+    // The queued load ends at once, before the gated one, which the destructor waits for.
+    CHECK(closing->wait(b, 5000, error) == WaitResult::kFailed && error == "layer 0 expert 2: the cache was closed");
+    r.store.open_gate(running);
+    closer.join();
+    CHECK(r.store.read_order() == std::vector<uint64_t>({running}) && r.binder.of(queued).empty());
+    CHECK(r.holds(kept) && r.binder.of(running).size() == 2 && r.binder.all_bytes_ok());
+}
+
 // ---- against the simulator ----
 
 uint64_t g_random = 0x853C49E6748FEA9Bull;
@@ -1502,6 +1525,7 @@ int main(int argc, char **argv) {
     test_cancelled_prefetch_wanted_again();
     test_prefetch_holds_and_demotes();
     test_prefetch_at_the_floor();
+    test_close_with_loads();
     test_against_simulator();
     test_threads();
     test_fault_source();
