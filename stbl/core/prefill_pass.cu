@@ -120,6 +120,18 @@ int pf_cone_row(const stbl_model *m, const PfState &p, int il, int n, bool split
     return t < 0 ? 0 : (int)std::max<int64_t>(0, std::min<int64_t>(n, p.cone_end - t - m->pos));
 }
 
+// STBL_PF_PARTS 1: the first layer Recipe::pf_cone cuts to the rows read later, with or without part C (-1: none). From it on pf_pass asks in
+// every layer whether the request fills the cache: while the layers up to this one have routed it to fewer experts than the cache has slots
+// now (those the prefill borrows left out), the reads ahead that no row takes are kept, as the expert pool keeps them: their slots would
+// stay empty, and the decode after it reads some of them again. Once there are as many, a read more only puts another expert out, and they
+// are dropped from there on. Both sides are counts of this request and this cache: no constant here.
+int pf_cut_from(const stbl_model *m, const PfState &p) {
+    const int L = m->c.layers;
+    int il = L - 1;
+    for (int q = std::max(1, p.keep); il > 0 && (q = m->recipe->pf_cone(m, il, q)) >= 0;) il--;
+    return il < L - 1 ? il : -1;
+}
+
 // STBL_PF_PARTS X: the routed-expert groups without the host sync before each, when the recipe's groups take it (Recipe::pf_group_async):
 // a layer's groups write their pairs one after another into a pinned ring of their own (PfState::ring_*, a layer's pairs at most), so no
 // group rewrites what an earlier group's copies read; the next layer's start syncs (pf_sync) before the ring is written again.
@@ -136,7 +148,8 @@ bool pf_x_async(stbl_model *m) { return pff_part(kPfpKxr) && m->recipe->pf_group
 // layer's cached experts are marked (none of its reads takes their slots) before its first read. A read joins the cache once its layer has
 // run, with its use count over the pass, at the LRU list's front (no pool of slots kept apart, no KEEP / RETAIN quotas: what stays is what
 // that order leaves); a read ahead its layer routes to no position stays cached at the LRU list's back with its count 0 (tier 1: the first a
-// later read takes), and a queued one is dropped there (its slot free); the reader keeps reads ahead to at most half of its reads in flight
+// later read takes), and a queued one is dropped there (its slot free; not in the cut layers of a request with part 1 that leaves the cache
+// room: pf_cut_from); the reader keeps reads ahead to at most half of its reads in flight
 // (core/prefill.cu); a hit adds its use count over the pass, as a read that joins the cache does. pf_borrow moves the run's warmer experts
 // into free or colder slots outside it instead of dropping them. The decode path's reads are those of slots whose ds_use is past the last
 // prefill request's ds_tick (PfState::hand_tick); a prefill call that starts where the last one ended with no decode call in between (a
@@ -480,6 +493,8 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     // STBL_PF_SCHED: per (layer, expert) 1 once a layer routes a position to it in this pass; the counts of its line
     std::vector<uint8_t> sc_routed(sched ? (size_t)c.layers * E : 0);
     unsigned long sc_join = 0, sc_drop = 0, sc_cancel = 0, sc_take = 0;
+    const int cut = sched && pff_part(kPfpOea) ? pf_cut_from(m, p) : -1;  // (part 1: pf_cut_from)
+    bool keep_ahead = false;  // the reads ahead from cut on that no row takes
     auto queue_read = [&](int layer, int e, bool ahead) {  // false: no free slot
         const uint64_t key = (uint64_t)layer << 32 | (uint32_t)e;
         if (pf_remote && cl_owns(m, layer, e)) return true;  // cluster support: the worker computes it
@@ -1026,14 +1041,21 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 }
             // STBL_PF_PARTS C, planned: this layer is the last that computes every row (pf_cone_full; a split pass computes them all). Once taken,
             // the request's later passes keep it (the rows left out have no state in those layers); not taken, its next pass asks again.
-            if (p.cone_end == kConePlanned && split >= n && il + 1 < c.layers && p.cone_out[il] < 0 && p.cone_out[il + 1] >= 0) {
+            // Part 1 asks the same there and in each layer after it (cut, pf_cut_from): never both, a planned cone has no part 1.
+            const bool ask_cone = p.cone_end == kConePlanned && split >= n && il + 1 < c.layers && p.cone_out[il] < 0 && p.cone_out[il + 1] >= 0;
+            if (ask_cone || (cut > 0 && il + 1 >= cut && split >= n)) {
                 size_t used = 0;  // (routed by the request so far; none are marked without STBL_PF_SCHED: not taken)
                 for (size_t i = 0; sched && i < (size_t)(il + 1) * E; i++) used += p.hand_mark[i] & 1;
                 const size_t room = m->ec.where.size() + m->free_slots.size() + (m->ec.slots - m->next_slot) + pool_free.size() + stale.size() + pooled.size();
-                if (sched && used >= room) p.cone_end = p.hand_end, pf_cone_say();
-                if (led)
+                if (ask_cone && sched && used >= room) p.cone_end = p.hand_end, pf_cone_say();
+                if (led && ask_cone)
                     fprintf(stderr, "stbl: STBL_PF_LEDGER: a pass of %d positions: STBL_PF_PARTS C %s: layers 0 to %d routed the request to %zu experts, the "
                             "cache has %zu slots\n", n, p.cone_end >= 0 ? "taken" : "not taken", il, used, room);
+                const bool was = keep_ahead;
+                keep_ahead = !ask_cone && used < room;
+                if (led && !ask_cone && (il + 1 == cut || keep_ahead != was))
+                    fprintf(stderr, "stbl: STBL_PF_LEDGER: a pass of %d positions: reads ahead no row takes %s from layer %d on: layers 0 to %d routed the "
+                            "request to %zu experts, the cache has %zu slots\n", n, keep_ahead ? "kept" : "dropped", std::max(cut, il), il, used, room);
             }
             std::vector<int> rem;  // cluster support: the worker's experts among them
             for (int e : need) {
@@ -1065,7 +1087,8 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 wjob[e] = pe.second;
                 m->ec.misses++;
             }
-            if (sched) {  // STBL_PF_SCHED: reads ahead still queued that their layer (this one or before) routes no position to: dropped
+            // STBL_PF_SCHED: reads ahead still queued that their layer (this one or before) routes no position to: dropped (kept: pf_cut_from)
+            if (sched && (il < cut || !keep_ahead)) {
                 std::vector<std::shared_ptr<PfReader::Job>> gone;
                 {
                     std::lock_guard<std::mutex> lk(rd.mu);
