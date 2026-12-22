@@ -1,6 +1,7 @@
 """Device mutants for the ready-slot replay (Phase 2.7.5). Run at the root of a scratch clone on
 the Mac: python3 tests/metal/compute/mutate_p275_device.py "$CKPT". Each mutant removes one guard of the dispatcher
-or of the Qwen4 planner. The replay must fail on every one of them. One line per mutant."""
+or of the Qwen4 planner. The replay must fail on every one of them. One line per mutant.
+With --check-patterns it only checks, on any host, that every mutant still applies."""
 import subprocess
 import sys
 import time
@@ -40,8 +41,8 @@ MUTANTS = [
      "    if (binding_failed) {\n        b->fail_encoding();\n        return false;",
      "    if (binding_failed) {\n        return false;"),
     ("token_ignored", V,
-     "    if (it == bindings_.end() || it->binding.offset_bytes != offset_bytes || it->token != token) {",
-     "    if (it == bindings_.end() || it->binding.offset_bytes != offset_bytes) {"),
+     "    if (it == bindings_.end() || it->second.token != token) {",
+     "    if (it == bindings_.end()) {"),
     ("exception_base_off_by_one", D,
      "            exception_base_sub(view.exception_mode, view.exception_base),\n            stats ? stats->slice.offset_bytes : 0ull,",
      "            exception_base_sub(view.exception_mode, view.exception_base) + 1ull,\n            stats ? stats->slice.offset_bytes : 0ull,"),
@@ -77,6 +78,13 @@ MUTANTS = [
      "    if (false) {\n        return set_err(err, \"overlap\", \"scratch overlaps the router's weights\");"),
 ]
 
+if ckpt == "--check-patterns":
+    root = Path(__file__).resolve().parents[3]
+    counts = [(name, path, (root / path).read_text(encoding="utf-8").count(old)) for name, path, old, _ in MUTANTS]
+    if stale := [f"{name}: {n} matches in {path}" for name, path, n in counts if n != 1]:
+        sys.exit("mutant patterns: FAIL\n  " + "\n  ".join(stale))
+    print(f"mutant patterns: PASS ({len(MUTANTS)} patterns, each found once)")
+    sys.exit()
 
 if only - {m[0] for m in MUTANTS}:
     sys.exit("unknown mutant name")

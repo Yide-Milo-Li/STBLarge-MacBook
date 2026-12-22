@@ -310,6 +310,7 @@ test-sanitize: $(BUILD_DIR)/san/test_host $(BUILD_DIR)/san/test_selection_host $
 test-selection-host: $(BUILD_DIR)/test_selection_host test-selection-schedule
 	"$(BUILD_DIR)/test_selection_host"
 	python3 "$(TEST_DIR)/check_kernel_pin.py" --kernels "$(COMPUTE_KERNELS)" --policy "$(QWEN4_METAL_DIR)/f11_policy.h"
+	python3 -B "$(TEST_DIR)/mutate_p275_device.py" --check-patterns
 
 test-selection-schedule: $(BUILD_DIR)/test_selection_schedule
 	"$(BUILD_DIR)/test_selection_schedule"
