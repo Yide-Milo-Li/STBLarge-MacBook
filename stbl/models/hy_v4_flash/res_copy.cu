@@ -130,6 +130,7 @@ class HyResRecipe final : public Recipe {
     void close(stbl_model *m) override { r.close(m); }
     double load_reserve_gib(const stbl_model *m, const std::string &dir) const override { return r.load_reserve_gib(m, dir); }
     bool pf_devtmp_default() const override { return r.pf_devtmp_default(); }
+    bool pf_auto_default() const override { return r.pf_auto_default(); }
 };
 
 // Copy of HyRecipe::front (recipe.cu): hy_res_attn_pre / hy_res_attn_post for hy_attn_pre / hy_attn_post.

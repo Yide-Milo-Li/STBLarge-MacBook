@@ -1,4 +1,4 @@
-// STBL_PREFILL_MAX=auto, the default (core/engine_load.cu sets PfState::auto_cap): the passes of a prompt longer than p.cap (16384) as few as
+// STBL_PREFILL_MAX=auto, the default (but Recipe::pf_auto_default; core/engine_load.cu sets PfState::auto_cap): the passes of a prompt longer than p.cap (16384) as few as
 // fit. Passes of equal length, n / k positions for the least k whose buffers fit in memory of their own -- what MemAvailable has
 // past the load's headroom and reserve (PfState::head_bytes; a model whose experts are all in the cache leaves gigabytes), taken
 // for this prefill and freed after it, nothing evicted -- or else where pf_borrow takes them -- at most a quarter

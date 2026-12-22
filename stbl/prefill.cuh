@@ -4,7 +4,7 @@
 // slots borrowed for the prefill, the next layer's likely ones read while this layer computes). Every value is computed
 // with the additions of the decode kernels (ops/prefill_*.cu), so the caches, the residual stream and the logits are
 // bit for bit those of feeding the same positions through stbl_step_n.
-// STBL_PREFILL_MAX (default auto): positions per pass; auto takes a prompt longer than 16384 in the fewest passes whose buffers fit
+// STBL_PREFILL_MAX (default auto; 16384 where Recipe::pf_auto_default is false): positions per pass; auto takes a prompt longer than 16384 in the fewest passes whose buffers fit
 // (core/pf_auto.cu), a number fixes the passes' length (each pass reads the experts again). The work buffers (about 140 KB per position of the longest pass, device memory) live in a run of contiguous
 // expert cache slots borrowed for the prefill (the run whose cached experts are the least used; their experts are dropped)
 // and returned afterwards, so the cache keeps its full size for decoding; the pinned host buffers are allocated for the

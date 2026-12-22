@@ -191,6 +191,7 @@ class HyRes2Recipe final : public Recipe {
     void close(stbl_model *m) override { r.close(m); }
     double load_reserve_gib(const stbl_model *m, const std::string &dir) const override { return r.load_reserve_gib(m, dir); }
     bool pf_devtmp_default() const override { return r.pf_devtmp_default(); }
+    bool pf_auto_default() const override { return r.pf_auto_default(); }
 };
 
 // Copy of HyResRecipe::guess_front (res_copy.cu): hy_res2_guess_front for hy_res_guess_front.

@@ -214,4 +214,7 @@ class Recipe {
     // Whether the layer-wise prefill's router and read-ahead router take one BF16 conversion of their input (STBL_PF_PARTS E,
     // core/prefill_pass.cu; the same bits): true for a recipe it was run on. Last of the class, as pf_bias_vl.
     virtual bool pf_routers_x16() const { return false; }
+    // Whether STBL_PREFILL_MAX is auto (core/pf_auto.cu) where the environment does not set it; false: passes of 16384 positions, as a
+    // number. Last of the class, as pf_bias_vl.
+    virtual bool pf_auto_default() const { return true; }
 };
