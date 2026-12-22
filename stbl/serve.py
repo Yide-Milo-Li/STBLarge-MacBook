@@ -1,7 +1,7 @@
 """STBLarge persistent server: the model and its expert cache stay loaded across requests.
 
 usage: serve.py [--reserve GIB] [--port 8008] [--ctx 65536] [--headroom GIB] [--cache-max-gib GIB]
-                [--session-budget-gib 2] [--state-dir DIR] [--no-warm] [--lib SO] [--model DIR]
+                [--session-budget-gib 2] [--state-dir DIR] [--no-warm] [--lib SO] [--backend NAME] [--model DIR]
                 [--host 127.0.0.1] [--served-model-name NAME] [--api-key KEY] [--parallel N] [--max-queue N]
 
 OpenAI-compatible POST /v1/chat/completions (stream or not; messages, tools, max_tokens, temperature / top_k / top_p / seed),
@@ -123,6 +123,7 @@ import metrics_hist  # noqa: E402
 import vision_np  # noqa: E402
 import model_registry  # noqa: E402
 import run  # noqa: E402
+import backends  # noqa: E402
 from run import CKPT, Tok, VerifyCost, apply_reserve, drafts_to_verify, reserve_arg, use_model  # noqa: E402
 
 GiB = 1 << 30
@@ -1748,6 +1749,8 @@ class Engine:
         if self.E.thinks(think) and self.E.thinking_end not in text:  # the thinking never closed (cut by max_tokens or a
             # stop): all of it is reasoning, as the stream (Streamer.deltas) and vLLM's reasoning parsers give it
             body = text[:-len(eos)] if text.endswith(eos) else text
+            # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+            body = body.removeprefix(getattr(getattr(self.E, "chat", None), "thinking_start_token", ""))  # a model that opens it
             msg = {"role": "assistant", "content": "", "reasoning_content": body, "tool_calls": []}
         if not calls and msg.get("tool_calls"):  # the text after the thinking (and the template's white space after it)
             body, end = text[:-len(eos)] if text.endswith(eos) else text, self.E.thinking_end
@@ -2171,7 +2174,8 @@ ANTHROPIC_EFFORTS = ("low", "medium", "high", "xhigh", "max")  # output_config.e
 TEMPLATE_EFFORTS = {"qwen4_exp": (("low", "medium", "xhigh"), "thinking:{}"), "glm5_next": (("low", "high", "max"), "thinking:{}"),
                     "hy_v4_flash": (("high", "max"), "thinking:{}"), "deepseek_v41": (("low", "high", "max"), "thinking:{}"),
                     "qwen4_moe": (("low", "high", "xhigh"), "thinking:{}"),
-                    "inkling2": (("low", "medium", "high", "xhigh", "max"), "thinking:{}")}
+                    "inkling2": (("low", "medium", "high", "xhigh", "max"), "thinking:{}"),
+                    "mistral_large5": (("low", "high", "max"), "thinking:{}")}  # NemoChonk-Nano: its tekken.json's levels
 
 
 def template_effort(model_type, effort):
@@ -3190,7 +3194,7 @@ def main(prepare=None):
                          "comes back changed then starts over from the system prefix)")
     ap.add_argument("--state-dir", default=os.path.expanduser("~/.cache/stblarge"))
     ap.add_argument("--no-warm", action="store_true", help="do not read the expert cache manifest back at start")
-    ap.add_argument("--lib", default=os.path.join(HERE, "libstbl.so"))
+    backends.add_args(ap)
     ap.add_argument("--model", default=CKPT, help=f"official checkpoint directory (default: STBL_OFFICIAL or {CKPT})")
     ap.add_argument("--served-model-name", nargs="+", help="model ids in /v1/models, the names a request may give (default: the "
                     "directory name); responses carry the request's, else the first")
@@ -3256,7 +3260,8 @@ def main(prepare=None):
     Handler.max_body, Handler.max_n, Handler.timeout = int(a.max_body_mib * (1 << 20)), a.max_n, a.socket_timeout_s or None
     Handler.resp_store, Handler.strict_tools = responses_api.Store(a.responses_store), a.responses_strict_tools
     Handler.slot_dir = a.slot_save_path
-    run.check_lib(a.lib)  # before the port opens and anything is fetched
+    a.lib = backends.choose(a.lib, a.backend, a.model)
+    run.check_lib(a.lib, a.backend)  # before the port opens and anything is fetched
     run.raise_memlock()  # before any thread (stblarge serve: done already)
     try:  # before the load: a port in use costs no memory
         httpd = ThreadingHTTPServer((a.host, a.port), Handler)

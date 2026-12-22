@@ -23,6 +23,7 @@ import sysconfig
 HERE = os.path.dirname(os.path.abspath(__file__))
 PYPROJECT = os.path.join(HERE, os.pardir, "pyproject.toml")
 IMPORT_NAME = {"pillow": "PIL"}  # a distribution whose module is named otherwise
+IMPORT_NAME["opencv-python-headless"] = "cv2"  # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 
 def target_dir():

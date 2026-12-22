@@ -72,3 +72,17 @@ STBL_IMAGE_BACKEND=pil stblarge serve "$M"
 - 视觉塔在第一张图到来时才打开，所以第一个带图的请求多花约 3.5 到 4 秒（在 DGX Spark 上用 `DeepSeek-V4.1-Flash-1214` 实测 3.46 至 3.84 秒）。
 - 视觉塔要约 2.5 GiB 内存（在 DGX Spark 上用 `DeepSeek-V4.1-Flash-1214` 实测首图到来时可用内存下降 2.45 GiB）。第一张图到来时空闲内存不够，这个请求返回 400；可调大 `--reserve` 留出更多空闲内存（终端 `stblarge run` 带图时默认预留 2.5 GiB，与 `stbl/run.py --image` 一致；设 `STBL_VISION=0` 可关闭视觉）。
 - 它不能开 `--parallel`：大于 1 时载入就拒。
+
+## NemoChonk-Nano
+
+<!-- NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com> -->
+检查点 `mistralai/NemoChonk-Nano-95B-A7B-Preview` 收图。它的图片库是依赖组 `mistral-images`（Pillow 与 OpenCV，`opencv-python-headless`）。
+
+- 图片放在 user 或 tool 消息里。放在 system 或 assistant 消息里返回 400，与官方编码器（mistral_common）的拒绝一致。一条消息是文字后跟一张图时，图放到文字前面，与官方编码器的位置一致。
+- 像素值与官方处理器一致：vLLM 的 Pillow 载入（应用 EXIF 方向，透明部分叠在白底上），再用 mistral_common 的做法以 OpenCV 的 `INTER_AREA` 缩放到 28 像素的整格，每边最多 1540 像素。在 665 张生成的图上（`stbl/test_mistral_images.py` 的夹具 65 张，`--official` 用两个种子另加 600 张），从 1 x 1 到 3000 x 1 和 3080 x 3080，PNG、JPEG、GIF、WebP，与官方分支的 BF16 像素值逐位相同。`STBL_IMAGE_BACKEND` 不改变它们：这里官方处理器只有一条路径。
+- 预处理耗时：900 x 560 的 PNG 16 毫秒，1540 x 1540 的 PNG 77 毫秒，4032 x 3024 的 JPEG 128 毫秒（在 DGX Spark 上实测）。
+- 限制：PNG、JPEG、GIF 或 WebP；只有一帧（官方载入会取动画的第一帧，这里返回 400）；每张图最多 178,956,970 像素，一个请求的所有图合计也最多这么多，与官方服务的解码预算一致。
+- 视觉塔在第一张图到来时才打开，所以第一个带图的请求多花约 7 秒（在 DGX Spark 上经 `stblarge serve` 实测多 6.9 秒：从检查点读出并上传视觉塔权重用 6.7 秒，再加编码）。
+- 视觉塔要约 3.2 GiB 内存：3.11 GiB 权重，加上随图变大的工作区（900 x 560 的图 68 MiB，1540 x 1540 的图 311 MiB；在 DGX Spark 上经 `stblarge serve`，第一张图时空闲内存下降 3.3 GiB）。第一张图到来时空闲内存不够，专家缓存会借出差额，直到这个请求的图编码完；借不出时请求返回 400，并说明需要多少。
+- `--parallel` 大于 1 时，带图的请求返回 400（引擎只为一个序列记图的位置）。
+

@@ -105,7 +105,8 @@ def variants_part(root):
     sys.modules["huggingface_hub"], sys.modules["huggingface_hub.errors"] = hub, hub.errors
     cli.free_gb = lambda path: 1e9  # the sizes here are the real models': the free space is not what is tested
     others = [t for t in R.MODELS if "variants" not in R.MODELS[t]]
-    check("four model.json without variants", sorted(others) == ["glm5_next", "hy_v4_flash", "inkling2", "qwen4_moe"], str(sorted(R.MODELS)))
+    # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+    check("five model.json without variants", sorted(others) == ["glm5_next", "hy_v4_flash", "inkling2", "mistral_large5", "qwen4_moe"], str(sorted(R.MODELS)))
     for t in others:
         v = R.MODELS[t]
         d = ckpt_dir(root, t, {"model_type": t, "architectures": [v["architecture"]], "quantization_config": {"quant_method": "fp8"}})

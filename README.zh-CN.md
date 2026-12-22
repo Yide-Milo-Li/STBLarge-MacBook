@@ -26,12 +26,12 @@
 </p>
 
 <details>
-<summary>GLM-5.3-Flash</summary>
+<summary>NemoChonk-Nano-95B-A7B-Preview（由 <a href="https://github.com/yhayato">yhayato</a> 贡献）、GLM-5.3-Flash</summary>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/speed-glm-dark.zh-CN.png">
-    <img src=".github/assets/speed-glm.zh-CN.png" alt="GLM-5.3-Flash 在一台 DGX Spark 上每个样本的速度与平均" width="880">
+    <img src=".github/assets/speed-glm.zh-CN.png" alt="NemoChonk-Nano-95B-A7B-Preview 与 GLM-5.3-Flash 在一台 DGX Spark 上每个样本的速度与平均" width="880">
   </picture>
 </p>
 </details>
@@ -159,6 +159,12 @@ stblarge run huginnfork/Qwen3.8-Flash-Next-NVFP4-Abliterated
 
 ```bash
 stblarge run Qwen/Qwen4-35B-A3B
+```
+
+**[NemoChonk-Nano-95B-A7B-Preview，MXFP4 权重](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)**（下载 63 GB）
+
+```bash
+stblarge run mistralai/NemoChonk-Nano-95B-A7B-Preview
 ```
 
 `stblarge run` 开始前会先检查盘上的空闲空间。`stblarge list` 列出本机已有的模型，以及那份中间副本的路径。对需要转换的模型，`stblarge convert 模型` 只下载和转换，不进入对话。

@@ -29,6 +29,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import model_registry  # noqa: E402
+import backends  # noqa: E402
 
 CKPT = model_registry.default_dir()
 # Memory left to other programs (--reserve GIB, default 0): the expert cache takes all the memory it can, less the engine's
@@ -46,7 +47,8 @@ def use_model(path):
     name = os.path.basename(os.path.abspath(CKPT))  # a model's own directory name names its repo
     each = [x for v in model_registry.MODELS.values() for x in v.get("variants", [v])]  # a model.json's checkpoints
     repos = [x["repo"] for x in each if os.path.basename(os.path.expanduser(x["dir"])) == name] or [x["repo"] for x in each]
-    if not os.path.isfile(os.path.join(CKPT, "config.json")):
+    # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+    if not os.path.isfile(os.path.join(CKPT, "config.json")) and not model_registry.ckpt_native.is_native(CKPT):
         sys.exit(f"stblarge: no model in {CKPT} (config.json missing): give the directory that holds it, or its Hugging Face repo "
                  f"id ({' or '.join(repos)}), which is downloaded if needed (README, \"Use it\")")
     miss = model_registry.missing_files(CKPT)
@@ -62,21 +64,10 @@ def use_model(path):
     return CKPT
 
 
-def check_lib(lib):
+def check_lib(lib, backend=None):
     """Before a model is fetched, converted or loaded: the engine library is there and loads; else why, and what to do
-    (SystemExit)."""
-    try:
-        ctypes.CDLL(lib)
-    except OSError as e:
-        tree = os.path.dirname(os.path.abspath(lib))
-        if os.path.isfile(lib):
-            sys.exit(f"stblarge: the engine library {lib} does not load ({e}): build it again on this machine, with make -C {tree} "
-                     "(it needs the CUDA runtime it was built against)")
-        cuda = os.environ.get("CUDA_HOME", "/usr/local/cuda")
-        nvcc = any(os.access(os.path.join(d, "nvcc"), os.X_OK) for d in [*os.environ.get("PATH", "").split(os.pathsep), os.path.join(cuda, "bin")])
-        sys.exit(f"stblarge: the engine library {lib} is not built: build it with make -C {tree} (nothing was downloaded or loaded)"
-                 + ("" if nvcc else f"; it needs the CUDA toolkit's nvcc, and nvcc is neither on PATH nor in {cuda}/bin: install the "
-                    "CUDA toolkit, or give its directory as make -C " + tree + " CUDA_HOME=DIR"))
+    (SystemExit), in its backend's words (stbl/backends.py)."""
+    backends.check(lib, backend)
 
 
 def raise_memlock():
@@ -100,6 +91,9 @@ class Tok:
     generation_config eos_token_id, any of which ends a generation (GLM-5.3-Flash lists three)."""
 
     def __init__(self, ckpt):
+        # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+        if model_registry.ckpt_native.tekken_tok(self, ckpt):  # a Mistral tekken.json, no tokenizer.json
+            return
         from tokenizers import Tokenizer
         path = os.path.join(ckpt, "tokenizer.json")
         compat = os.path.join(ckpt, "tokenizer-compat", "tokenizer.json")  # Qwen4: its tokenizers-format file (ids: chat.py encode_ids)
@@ -348,7 +342,7 @@ def main():
         messages = ([{"role": "system", "content": a.system}] if a.system else []) + [{"role": "user", "content": a.prompt}]
         ids = fmt.encode_ids(messages, "chat", tok)
 
-    lib = ctypes.CDLL(os.path.join(HERE, "libstbl.so"))
+    lib = ctypes.CDLL(backends.choose(model=CKPT))  # (STBL_BACKEND names one)
     lib.stbl_open.restype = ctypes.c_void_p
     lib.stbl_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
     lib.stbl_step.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]

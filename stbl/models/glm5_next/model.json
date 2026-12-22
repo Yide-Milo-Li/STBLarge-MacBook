@@ -2,7 +2,7 @@
   "architecture": "Glm5NextForConditionalGeneration",
   "dir": "~/models/GLM-5.3-Flash",
   "repo": "zai-org/GLM-5.3-Flash",
-  "revision": "2e28dddabe14c6e4a89807fba567e656bb434517",
+  "revision": "46a050bec13002ad29ee795c16e61cf4fa3c4a9c",
   "download": "about 328 GB",
   "images_checked": true,
   "expert_tensors": ["model.language_model.layers.{L}.mlp.experts.{E}.gate_proj.weight",

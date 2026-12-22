@@ -39,6 +39,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import backends  # noqa: E402
 CHILDREN = []  # converters running (stopped by their PIDs when a serve that is still preparing exits)
 
 
@@ -84,6 +85,10 @@ def snapshots(repo, revision=None):
 def missing_files(d):
     """What a checkpoint directory lacks to be loaded ([]: nothing): config.json, a tokenizer, and the weights (every shard the
     safetensors index names, or model.safetensors). In the Hugging Face cache a file appears only once its download is whole."""
+    # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+    import ckpt_native
+    if ckpt_native.is_native(d):
+        return ckpt_native.missing_files(d)
     need = ["config.json", "tokenizer.json" if not os.path.isfile(os.path.join(d, "tokenizer-compat", "tokenizer.json")) else None]
     idx = os.path.join(d, "model.safetensors.index.json")
     if os.path.isfile(idx):
@@ -282,7 +287,8 @@ def resolve(model, revision=None, copies=True, sub="run"):
         d = None
         if model not in repos:  # another repo: its config.json says whether it runs here, before its weights are fetched
             from huggingface_hub import hf_hub_download
-            d = os.path.dirname(hf_hub_download(model, "config.json", revision=rev))
+            # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+            d = model_registry.ckpt_native.hub_dir(hf_hub_download, errors, model, rev)  # else its params.json (Mistral native)
             v = model_registry.entry(model_registry.model_type(d), d)
         known = pin(model)[0]  # one of the models here (its model.json gives the download size when the Hub does not)
         total = remote_bytes(model, rev)
@@ -672,7 +678,7 @@ def chat(argv):
     ap.add_argument("--prefill-chunk-s", type=float, default=3.0, metavar="S",
                     help="a long prompt goes in pieces of about S seconds, so Ctrl+C stops it within about S seconds; the output is "
                     "the same as one call, and each piece adds a fixed part of a prefill pass (0: one call)")
-    ap.add_argument("--lib", default=os.path.join(HERE, "libstbl.so"))
+    backends.add_args(ap)
     ap.add_argument("--state-dir", default=os.path.expanduser("~/.cache/stblarge"))
     a = ap.parse_intermixed_args(argv)  # (the prompt's words may follow options: some 3.12 releases' parse_args refuse that)
     think = chat_cli.think_mode(level) if level is not None else "thinking" if a.thinking else "chat"
@@ -680,7 +686,8 @@ def chat(argv):
         ap.error(f"--think={level}: on, off or an effort the model's chat format takes (e.g. low)")
     prompt = chat_cli.prompt_of(a)  # before the load: an empty pipe is said at once
     import run
-    run.check_lib(a.lib)  # before a download or a conversion
+    a.lib = backends.choose(a.lib, a.backend, a.model)
+    run.check_lib(a.lib, a.backend)  # before a download or a conversion
     path, repo = resolve(a.model, a.revision)
     import serve as srv
     srv.CKPT = run.use_model(path)
@@ -761,7 +768,8 @@ def list_models(argv):
                 found.setdefault(s, repo)
     rows = []
     for d, repo in found.items():
-        if not os.path.isfile(os.path.join(d, "config.json")):
+        # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+        if not os.path.isfile(os.path.join(d, "config.json")) and not model_registry.ckpt_native.is_native(d):
             continue
         try:
             t = model_registry.model_type(d)
@@ -790,11 +798,9 @@ def list_models(argv):
         rows.append((repo or os.path.basename(d), d, t, file_bytes(d) / 1e9, copies, ready))
     if not rows:
         print(f"No models here (looked in the models' directories and {hub_cache()}). stblarge run REPO_ID downloads one.")
-        return
     for name, d, t, gb, copies, ready in rows:
         print(f"{name}\n  path    {d}\n  model   {t}, {gb:.1f} GB\n  copies  {copies}\n  ready   {ready}")
-    if not os.path.isfile(os.path.join(HERE, "libstbl.so")):
-        print(f"The engine library is not built yet: make -C {HERE}")
+    print("engine: " + backends.pick().line())  # the library run and serve use here
 
 
 # stblarge convert makes a model's copies from its recipe: model.json's "convert", the steps in order. A step:

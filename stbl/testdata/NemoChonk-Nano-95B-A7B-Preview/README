@@ -1,0 +1,14 @@
+params.json and LICENSE.md are from the Hugging Face repository mistralai/NemoChonk-Nano-95B-A7B-Preview at revision
+734979ee6f2e51b194a223139ce58b00f7a6dde2, unchanged. They are distributed under that repository's license, LICENSE.md here
+(Mistral 5 Ecosystem Open-Weight License, 2026 - Mistral), and only the tests read them: the model's configuration (how a
+Mistral native checkpoint is told apart, model_registry.params_model_type).
+chat_ids.json is not from the repository: scripts/gen_mistral_chat_fixtures.py wrote it with mistral_common 2.0.0rc1 from the
+repository's tekken.json at the same revision (its sha256 is in the file). It holds the official encoder's token ids of the
+conversations stbl/test_mistral_chat.py checks, and the ids of each text the encoder tokenized, so that the test needs neither
+mistral_common nor tekken.json (33 MB; not kept here: give the checkpoint directory, or STBL_MISTRAL, to check with it too).
+image_ref.json is not from the repository either: scripts/gen_mistral_image_fixtures.py wrote it with Mistral's vLLM fork
+(16916ca), mistral_common 2.0.0rc1, Pillow 13.0.0 and OpenCV 5.1.0 from the image settings of the same tekken.json. For each
+image the test makes (its description), it holds the official loader's and image processor's result: the token grid and the
+sha256 of the image tokens and of the BF16 pixel values (or the loader's error), so that stbl/test_mistral_images.py checks
+models/mistral_large5/vision_pre.py without vLLM.
+The rest of this repository is under AGPL-3.0.

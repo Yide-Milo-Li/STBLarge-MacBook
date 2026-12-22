@@ -1,6 +1,5 @@
 """Drive the compiled CPU decoder through the three Python clients, including real rejections."""
 import copy
-import ctypes
 import json
 import os
 from pathlib import Path
@@ -40,12 +39,7 @@ def run_cli(root, lib, options, env, *, checkpoint=None, vocab=96):
     path = root / "sample.npz"
     argv = ["run.py", str(path), "--prompt", "test", "--tokens", "6", "--model", str(checkpoint or root), *options]
     fmt = SimpleNamespace(encode_ids=lambda *args: PROMPT)
-    native = ctypes.CDLL
-
-    def load(name, *args, **kwargs):
-        return native(lib if name and Path(name).name == "libstbl.so" else name, *args, **kwargs)
-
-    with patch.dict(os.environ, env), patch.object(ctypes, "CDLL", load), patch.object(sys, "argv", argv), \
+    with patch.dict(os.environ, env), patch.object(run_module.backends, "choose", return_value=lib), patch.object(sys, "argv", argv), \
             patch.object(run_module.model_registry, "Format", return_value=fmt), patch.object(run_module, "raise_memlock"):
         run_module.main()
     assert check_arrays(path, 6)["logits"]["shape"] == [6, vocab]

@@ -26,12 +26,12 @@
 </p>
 
 <details>
-<summary>GLM-5.3-Flash</summary>
+<summary>NemoChonk-Nano-95B-A7B-Preview (by <a href="https://github.com/yhayato">yhayato</a>), GLM-5.3-Flash</summary>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/speed-glm-dark.png">
-    <img src=".github/assets/speed-glm.png" alt="Speed of each sample and the average, for GLM-5.3-Flash on one DGX Spark" width="880">
+    <img src=".github/assets/speed-glm.png" alt="Speed of each sample and the average, for NemoChonk-Nano-95B-A7B-Preview and GLM-5.3-Flash on one DGX Spark" width="880">
   </picture>
 </p>
 </details>
@@ -159,6 +159,12 @@ stblarge run huginnfork/Qwen3.8-Flash-Next-NVFP4-Abliterated
 
 ```bash
 stblarge run Qwen/Qwen4-35B-A3B
+```
+
+**[NemoChonk-Nano-95B-A7B-Preview, MXFP4 weights](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)** (63 GB download)
+
+```bash
+stblarge run mistralai/NemoChonk-Nano-95B-A7B-Preview
 ```
 
 `stblarge run` checks the free space before it starts. `stblarge list` shows the models on this machine and the path of that intermediate copy. For a model that needs conversion, `stblarge convert MODEL` downloads and converts it without opening a chat.

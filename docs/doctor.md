@@ -12,7 +12,7 @@ A repo id is looked for only where it already is on this machine, as `stblarge r
 
 ## What it does not do
 
-It changes nothing on the machine. It writes no file, changes no setting, needs no root, and uses no network. To look, it reads files under `/proc` and the state directory, opens and closes one io_uring and one `O_DIRECT` descriptor, loads `stbl/libstbl.so` and the driver's `libcuda`, and runs `nvidia-smi`. The read speed comes from the engine's own calibration file. The doctor does not measure the drive.
+It changes nothing on the machine. It writes no file, changes no setting, needs no root, and uses no network. To look, it reads files under `/proc` and the state directory, opens and closes one io_uring and one `O_DIRECT` descriptor, loads the engine library that `stblarge run` would use and the driver's `libcuda`, and runs `nvidia-smi`. The read speed comes from the engine's own calibration file. The doctor does not measure the drive.
 
 It checks Linux machines only, because the engine reads weights through io_uring, a Linux interface. On another system it says so and exits with status 2.
 
@@ -26,7 +26,8 @@ Each line is `ok`, `note` (a fact to know), `warn` (the engine runs, with the fa
 | locked memory | The hard `RLIMIT_MEMLOCK`, against the read buffers io_uring registers: 16 buffers of 2,244,608 bytes, rounded up to whole pages (more with `STBL_URING_DEPTH`, and 32 more for a model with an x64 copy) | warn. Reads go on without registered buffers. |
 | page size | The kernel's page size | FAIL only with pages larger than 4 KiB and `STBL_UPLOAD_STAGE=0`. That setting copies the resident weights straight from the file mapping, the copy that hung loads on a 64 KiB-page kernel. |
 | GPU | `nvidia-smi`: the GPU, its compute capability, the driver; the CUDA version the driver supports; the toolkit in `CUDA_HOME` | FAIL with no GPU, a compute capability below 9.0, or a toolkit of a newer major CUDA version than the driver's. |
-| engine library | `stbl/libstbl.so` is built and loads | FAIL. The fix is `make -C stbl`. |
+| engine | Which engine library `run` and `serve` use: for each backend in `stbl/backends.py` (CUDA: `stbl/libstbl.so`), whether its library is built and its device is there, and the one picked. `STBL_BACKEND=NAME` picks that one | FAIL when none can be picked. The fix builds the library of the device found (`make -C stbl`). |
+| engine library | The picked library loads | FAIL. The fix is `make -C stbl`, on this machine. |
 | memory | Available memory and swap from `/proc/meminfo` | FAIL only when less than the engine's own headroom (4 GiB plus 4 KiB per position of context) is available. Otherwise it reports the numbers. |
 | python packages | The packages in `requirements.txt`; the dev extra | FAIL when one in `requirements.txt` is missing. A missing dev package is a note, since only the tests and tools use them. |
 | model | `config.json`, a model this engine runs, every shard and file its chat format reads, and each shard as long as its header says | FAIL. |

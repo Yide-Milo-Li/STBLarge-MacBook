@@ -159,6 +159,9 @@ std::vector<uint8_t> slurp(const std::string &path) {
     return v;
 }
 
+// NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+#include "ckpt_native.h"  // Mistral native checkpoints (params.json, no config.json)
+
 // SHA-256 (FIPS 180-4) as lowercase hex: names the tokenizer.json an Engram layout file was made from (as sha256sum prints it).
 std::string sha256_hex(const std::vector<uint8_t> &data) {
     static const uint32_t K[64] = {
@@ -210,7 +213,8 @@ bool StDir::open(const std::string &dir, std::string &err) {
     try {
         std::vector<char> idx;
         {
-            FILE *f = fopen((dir + "/model.safetensors.index.json").c_str(), "rb");
+            // NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+            FILE *f = fopen(native_index(dir).c_str(), "rb");
             if (!f) throw std::runtime_error("cannot open " + dir + "/model.safetensors.index.json");
             char buf[1 << 16];
             for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) idx.insert(idx.end(), buf, buf + n);
@@ -335,6 +339,11 @@ bool CkptMeta::open(const std::string &dir, std::string &err) {
         // config.json's text_config, flattened: an object's members as key.member (DeepSeek-V4.1: rope_scaling.*), the values
         // Json::scalars keeps; the recipe adds its own records after (Recipe::meta). A config without text_config (a text-only
         // checkpoint) is read the same way from its top level.
+        // NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+        if (native_ckpt(dir)) {  // params.json in place of config.json: its top level, flattened the same way
+            add_json(dir + "/params.json", "", "");
+            return true;
+        }
         const std::vector<uint8_t> cfg = slurp(dir + "/config.json");
         Json j{(const char *)cfg.data(), (const char *)cfg.data() + cfg.size()};
         std::vector<std::string> v;
@@ -436,6 +445,8 @@ const std::vector<std::string> &CkptMeta::strs(const std::string &key) const {
 }
 
 bool ckpt_arch(const std::string &dir, std::string &model_type, std::vector<std::string> &architectures, std::string &err) {
+    // NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+    if (native_ckpt(dir)) return native_arch(dir, model_type, architectures, err);
     try {
         std::vector<char> text;
         FILE *f = fopen((dir + "/config.json").c_str(), "rb");
