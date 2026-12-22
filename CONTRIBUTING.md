@@ -20,6 +20,7 @@ The engine is worth using only if its output and its measured speed can be trust
 - **No machine-specific numbers.** A constant tuned on one machine is scaled by what the engine measures when it loads, or its comment says which machine it was tuned on. Sizes and switches come from the checkpoint, its config, or what the engine measures on the machine when it loads. Nothing needs root. Support for other machines is welcome. See [Changes for other hardware](#changes-for-other-hardware) below.
 - **Model-specific code stays with its model.** A new model goes in its own directory under `stbl/models/`. New code and C functions that serve only one model go there too, with names that say which model they serve, not in shared directories such as `stbl/core/`. Layer counts, expert counts, and sizes come from the model's config.
 - **Existing kernels stay as they are.** A change that adds a model or an optional feature leaves the existing kernels unchanged. If it needs different behavior, it adds a new kernel.
+- **New top-level files and folders.** New files and folders at the top of the repository, and renaming or merging folders, are discussed in an issue first.
 - **Model fields stay in the model's state.** A field that only one model needs goes in that model's own state, the struct in its `state.h` that derives from `RecipeState`, not in a shared struct.
 
 New kernels go in a new `kernels_*.cu` file in the model's directory, and new host-only state in a new `.cpp` file there. `stbl/Makefile` compiles each of these as a unit of its own, so that the existing kernels compile as before. Before we merge a pull request that adds a model or an optional feature, we compare the built library with that of `main`, function by function. The decoding path and the existing kernels must come out unchanged, so that every other model keeps its output and its speed.
@@ -28,7 +29,7 @@ New kernels go in a new `kernels_*.cu` file in the model's directory, and new ho
 
 - **No renames.** Keep the existing options, environment variables, C entry points, and log lines as they are. Add new ones beside them.
 - **Nothing on the network by default.** This rule is for safety. Apart from downloading weights, a feature that listens beyond this machine or connects to another machine is off by default. Its documentation says whether it authenticates clients.
-- **New dependencies.** We keep the runtime lightweight, so please open an issue to discuss before adding a new dependency. Without the optional libraries and packages, the engine still builds and runs.
+- **New dependencies.** We keep the runtime lightweight, so please open an issue to discuss before adding a new dependency. Without the optional libraries and packages, the engine still builds and runs. Give each dependency a lower bound that you have tested and an upper bound below the next major version, such as `pillow>=12.3.0,<13`.
 - **Options with a cost.** An optional feature can relax one of these rules, such as a faster approximation that changes the output. It must be off by default. Its documentation says what it costs.
 - **Clear errors.** When something a feature needs is missing, such as a library, a package, a weight, or a config key, the message names what is missing. A feature that is asked for stops with that message, and a feature that is on by default turns itself off with a one-line reason. It does not fall back to other weights or another computation.
 - **Input from a request.** A feature that takes images or files in a request checks each one before decoding it. The format must be one that the feature lists, and the size must be within its limit. Anything else gets a clear error.
@@ -64,6 +65,21 @@ We check ourselves that the existing models stay unchanged, and the README credi
 
 We'd love to see STBLarge run on more hardware! But we cannot test every machine ourselves before each release. For changes that only other hardware can test, such as several machines or another GPU, attach the raw data from `main` and from your branch, which are each sample's `SAMPLE.ids.json` and `SAMPLE.json` from the output directories. If `main` does not run on that hardware yet, attach the data from your branch alone.
 
+A port to another machine works there the way the engine works on a DGX Spark: after the install steps in the README, one `stblarge run MODEL` or `stblarge serve MODEL` downloads the model and runs it.
+
+- The packages that the machine needs come with the install. Packages that only that machine needs go in an optional extra, with the version bounds that **New dependencies** describes.
+- Any file that the engine needs besides the download, such as a converted or packed copy of the weights, is made by `stblarge run` and `stblarge serve` the first time, in the place where they look for it. Later runs start from it.
+- The port is a library under `stbl/`, named `stbl/libstbl-BACKEND.so` (`.dylib` on macOS) and built with one make command. It does not write `stbl/libstbl.so`, and it builds beside the other libraries without overwriting their intermediate files.
+- The library exports the required functions of `stbl/stbl.h`, with the same prototypes, which are the ones that `stbl/serve.py` loads. A function that the port adds of its own is optional, so that the server works without it, as it does without the optional functions already there.
+- Files that the library reads at run time, such as shaders, are found from the library file's own location, not from the current directory or the source tree.
+- The port adds one row for its backend to `BACKENDS` in `stbl/backends.py`: its name, the library's file name, the command that builds it, the models it runs, a probe, and its lines in `stblarge doctor`. `stblarge run` and `stblarge serve` pick the library from that table, and `--backend NAME` or `STBL_BACKEND=NAME` picks one by hand.
+- The probe answers within a few seconds whether the device is there, and why not, without starting the GPU in the `stblarge` process.
+- `stblarge doctor` shows a line for the GPU (the device, the driver, the minimum it needs, and how to fix it), and the checks that this kind of machine needs.
+- The row lists the models that the port runs, so that `stblarge run` stops before the download for any other model. When the library is asked to open a model it does not run, its error names the ones it runs.
+- `stblarge doctor` and `stblarge list` work on that machine too.
+
+If one of these cannot work on your machine, please say which and why in the pull request.
+
 A feature that can only work inside the decoding path, such as handing experts to another machine, can change it, as long as, with the feature off, the output is bit-identical to that of `main` and the full check shows no slowdown.
 
 ### A bug fix
@@ -98,6 +114,12 @@ python3 stbl/test_vision_serve.py
 python3 stbl/test_cli_images.py
 python3 stbl/test_doctor.py
 python3 stbl/test_cluster_key.py
+python3 stbl/test_backends.py
+python3 stbl/test_mistral_chat.py
+python3 stbl/test_mistral_native.py
+python3 stbl/test_mistral_security.py
+python3 stbl/test_mistral_serve.py
+python3 stbl/test_mistral_images.py
 ```
 
 A test passes when it exits with status 0. A new feature comes with tests for it, and a fix with the test that [A bug fix](#a-bug-fix) describes. Please don't add a test that depends on the wording of `README.md`, because we edit that file by hand.

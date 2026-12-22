@@ -13,6 +13,9 @@ import inspect
 import json
 import os
 
+# NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+import ckpt_native  # Mistral native checkpoints (params.json, no config.json)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -48,6 +51,9 @@ def default_dir():
 
 
 def model_type(ckpt):
+    # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+    if ckpt_native.is_native(ckpt):
+        return ckpt_native.model_type(ckpt)
     with open(os.path.join(ckpt, "config.json")) as f:
         cfg = json.load(f)
     t = cfg.get("model_type") or ""
@@ -62,6 +68,9 @@ def model_type(ckpt):
 
 def quant_method(ckpt):
     """The checkpoint's config.json quantization_config.quant_method (None without one)."""
+    # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+    if ckpt_native.is_native(ckpt):  # no config.json
+        return None
     with open(os.path.join(ckpt, "config.json")) as f:
         return (json.load(f).get("quantization_config") or {}).get("quant_method")
 

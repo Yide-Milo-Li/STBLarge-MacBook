@@ -72,3 +72,30 @@ The checkpoints `deepseek-ai/DeepSeek-V4.1-Flash-1214` and `deepseek-ai/DeepSeek
 - The vision tower opens on the first image, so the first request with an image takes about 3.5 to 4 seconds more (measured 3.46 to 3.84 s on a DGX Spark with `DeepSeek-V4.1-Flash-1214`).
 - The tower needs about 2.5 GiB of memory (2.45 GiB measured free-memory drop on a DGX Spark with `DeepSeek-V4.1-Flash-1214`). If that much is not free when the first image arrives, the request is a 400; pass a larger `--reserve` to leave more memory free (`stblarge run` with an image sets a 2.5 GiB default reserve, matching `stbl/run.py --image`; set `STBL_VISION=0` to disable vision).
 - It cannot run with `--parallel` above 1: the load refuses it.
+
+## NemoChonk-Nano
+
+<!-- NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com> -->
+The checkpoint `mistralai/NemoChonk-Nano-95B-A7B-Preview` takes images. Its image libraries are the dependency group
+`mistral-images` (Pillow and OpenCV, `opencv-python-headless`).
+
+- An image goes in a user's or a tool's message. One in a system or an assistant message is a 400, as the official encoder
+  (mistral_common) refuses it. When a message is text followed by one image, the image goes before the text, as the official
+  encoder puts it.
+- The pixels are the official processor's: vLLM's Pillow loader (the EXIF orientation applied, transparency over white), then
+  mistral_common's resize with OpenCV's `INTER_AREA` to whole cells of 28 pixels, at most 1540 pixels a side. They matched the
+  official fork's BF16 pixel values bit for bit on 665 generated images (65 in `stbl/test_mistral_images.py`'s fixture, 600 more
+  with `--official` and two seeds), from 1 x 1 to 3000 x 1 and 3080 x 3080, in PNG, JPEG, GIF and WebP.
+  `STBL_IMAGE_BACKEND` does not change them: the official processor has one path here.
+- Preprocessing takes 16 ms for a 900 x 560 PNG, 77 ms for a 1540 x 1540 PNG and 128 ms for a 4032 x 3024 JPEG (measured on a DGX
+  Spark).
+- Limits: a PNG, JPEG, GIF or WebP; one frame (the official loader would take an animation's first frame; here it is a 400); at
+  most 178,956,970 pixels an image, and the images of one request together at most that many, as the official server's decode
+  budget.
+- The vision tower opens on the first image, so the first request with an image takes about 7 seconds more (6.9 s measured
+  through `stblarge serve` on a DGX Spark: the tower's weights read from the checkpoint and uploaded in 6.7 s, then the encode).
+- The tower needs about 3.2 GiB of memory: 3.11 GiB of weights and a workspace that grows with the image (68 MiB for a 900 x
+  560 image, 311 MiB for 1540 x 1540; free memory dropped 3.3 GiB at the first image through `stblarge serve` on a DGX Spark). If that much is not free when the first image arrives, the expert
+  cache lends the rest until the request's images are encoded; if it cannot, the request is a 400 that says what it needs.
+- With `--parallel` above 1 a request with an image is a 400 (the engine keeps the image positions of one sequence).
+

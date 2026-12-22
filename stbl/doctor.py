@@ -6,8 +6,9 @@ not met prints the command that fixes it, for the user to run.
   stblarge doctor [MODEL] [--json]
 
 Each check is ok, note (a fact to know), warn (the engine runs, with the fallback the line names) or FAIL (the engine does not
-run here). Exit status: 0 no warn and no FAIL, 1 a warn and no FAIL, 2 a FAIL (or not Linux). Where each requirement comes
-from is beside its constant below."""
+run here). Exit status: 0 no warn and no FAIL, 1 a warn and no FAIL, 2 a FAIL (or a system no backend runs on). The engine
+line is stbl/backends.py's pick, as run and serve make it; the GPU line and the checks of that kind of machine are the picked
+backend's own (its row's doctor). Where each requirement comes from is beside its constant below."""
 
 import argparse
 import ctypes
@@ -16,10 +17,10 @@ import json
 import os
 import platform
 import re
-import shutil
 import socket
-import subprocess
 import sys
+
+import backends
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -47,7 +48,7 @@ class Host:
 
     def __init__(self, root="/", env=None):
         self.root, self.env = root, os.environ if env is None else env
-        self.lib = os.path.join(HERE, "libstbl.so")
+        self.where = backends.HERE  # where the engine libraries are built
 
     def path(self, p):
         return os.path.join(self.root, p.lstrip("/"))
@@ -85,17 +86,11 @@ class Host:
 
     def smi(self):
         """[(name, compute capability, driver version)] of nvidia-smi, or a reason string."""
-        exe = shutil.which("nvidia-smi")
-        if not exe:
-            return "nvidia-smi not found"
-        try:
-            r = subprocess.run([exe, "--query-gpu=name,compute_cap,driver_version", "--format=csv,noheader"], capture_output=True,
-                               text=True, timeout=30)
-        except (OSError, subprocess.TimeoutExpired) as e:
-            return f"nvidia-smi: {type(e).__name__}"
-        if r.returncode:
-            return f"nvidia-smi exited {r.returncode}: {(r.stdout + r.stderr).strip().splitlines()[:1]}"
-        return [tuple(x.strip() for x in ln.split(",")) for ln in r.stdout.strip().splitlines() if ln.count(",") == 2]
+        return backends.nvidia_smi()
+
+    def probe(self, b):
+        """Backend b's probe (stbl/backends.py): (found, detail)."""
+        return b["probe"]()
 
     def cuda_driver(self):
         """The CUDA version the driver supports (cuDriverGetVersion: 13000 = 13.0), or None."""
@@ -274,13 +269,19 @@ class Doctor:
                             "(make -C stbl CUDA_HOME=DIR)", "stbl/run.py:73-74: the library needs the CUDA runtime it was built against")
         self.add("ok", "GPU", now + (f"; CUDA toolkit {tk} in {home}" if tk else ""))
 
-    def library(self):
-        lib = self.h.lib
-        if not os.path.isfile(lib):
-            return self.add("FAIL", "engine library", f"{lib} is not built", f"make -C {HERE}", "stbl/run.py:65-79")
+    def engine(self, model=None):
+        """The picked backend's GPU line and machine checks (its row's doctor; none picked: those of the backends whose device
+        is here, else of the first), then which engine library run and serve use (backends.pick) and whether it loads."""
+        p = backends.pick(model=model, env=self.h.env, where=self.h.where, system=self.h.system()[0], probe=self.h.probe, look=True)
+        for b in [p.row] if p.row else [b for b in p.rows if p.hw(b)[0]] or p.rows[:1]:
+            b["doctor"](self)
+        if not p.lib:
+            return self.add("FAIL", "engine", p.summary() + (f". {p.stop}" if p.stop else ""), p.fixes(), "stbl/backends.py")
+        self.add("ok", "engine", p.summary())
+        lib, build = p.lib, p.row["build"].format(stbl=p.where)
         e = self.h.lib_error(lib)
         if e:
-            return self.add("FAIL", "engine library", f"{lib} does not load ({e})", f"make -C {HERE} (on this machine)", "stbl/run.py:65-79")
+            return self.add("FAIL", "engine library", f"{lib} does not load ({e})", f"{build} (on this machine)", "stbl/backends.py: check")
         self.add("ok", "engine library", lib)
 
     def memory(self):
@@ -393,7 +394,8 @@ class Doctor:
             path, lack = found[0], found[3]
             if lack:
                 return self.add("FAIL", "model", f"{path} lacks {', '.join(lack)}", f"stblarge run {model} (fetches them alone)"), None
-        if not os.path.isfile(os.path.join(path, "config.json")):
+        # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+        if not os.path.isfile(os.path.join(path, "config.json")) and not model_registry.ckpt_native.is_native(path):
             return self.add("FAIL", "model", f"no config.json in {path}", "give the directory that holds the checkpoint"), None
         try:
             t = model_registry.model_type(path)
@@ -472,19 +474,22 @@ class Doctor:
                 if any(s.get("copy") == ".entx64" and s.get("done") and os.path.isfile(os.path.join(ckpt + s["copy"], s["done"])) for s in steps):
                     gh = self.h.env.get("STBL_GDEC_HOLD")
                     extra = max(1, atoi(gh) if gh else 32)
-        self.uring()
-        self.memlock(extra)
-        self.pages()
-        self.gpu()
-        self.library()
-        self.memory()
+        linux = self.h.system()[0] == "Linux"  # (io_uring, the locked memory, the page size, /proc: the Linux engines')
+        if linux:
+            self.uring()
+            self.memlock(extra)
+            self.pages()
+        self.engine(found[0] if found and found[0] else model)
+        if linux:
+            self.memory()
         self.python()
         self.rows += mine
         drive = None
         if found and found[0]:
             path, (t, v, shards) = found
             self.copies(path, t, v)
-            self.direct(path, shards)
+            if linux:
+                self.direct(path, shards)
             try:
                 d = os.stat(os.path.join(path, shards[0])).st_dev
                 drive = f"{os.major(d)}:{os.minor(d)}"
@@ -499,6 +504,10 @@ def _ver(s):
 
 
 def _shards(path):
+    # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+    import ckpt_native
+    if ckpt_native.is_native(path):
+        return ckpt_native.shards(path)
     idx = os.path.join(path, "model.safetensors.index.json")
     if os.path.isfile(idx):
         with open(idx) as f:
@@ -549,9 +558,9 @@ def main(argv, host=None):
     a = ap.parse_args(argv)
     h = host or Host()
     sysname, rel, mach = h.system()
-    if sysname != "Linux":
-        msg = (f"this is {sysname}; the engine runs on Linux (it reads the checkpoint through io_uring, a Linux interface), so nothing "
-               "was checked")
+    if not any(b["system"] == sysname for b in backends.BACKENDS):
+        on = {b["system"]: [x["label"] for x in backends.BACKENDS if x["system"] == b["system"]] for b in backends.BACKENDS}
+        msg = f"this is {sysname}; the engine runs on " + " and ".join(f"{s} ({', '.join(x)})" for s, x in on.items()) + ", so nothing was checked"
         if a.json:
             print(json.dumps({"system": [sysname, rel, mach], "checks": [], "exit": 2, "summary": msg}, indent=1))
         else:
@@ -564,7 +573,7 @@ def main(argv, host=None):
         print(json.dumps({"system": [sysname, rel, mach], "container": d.container, "checks": rows, "exit": code, "summary": summary},
                          indent=1))
     else:
-        print(f"stblarge doctor: Linux {rel} {mach}" + (", in a container" if d.container else ""))
+        print(f"stblarge doctor: {sysname} {rel} {mach}" + (", in a container" if d.container else ""))
         report(rows)
         n = {s: sum(r["status"] == s for r in rows) for s in ("FAIL", "warn", "note")}
         print(f"stblarge doctor: {n['FAIL']} FAIL, {n['warn']} warn, {n['note']} note: {summary}"

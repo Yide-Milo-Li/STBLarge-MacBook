@@ -3,7 +3,8 @@ real install. The model registry's images_refused and vision_module are replaced
 group; pyproject.toml is the real one (its groups read), the install a stand-in command that writes a distribution where the
 real one would put it.
 Checks (PASS / FAIL) and counter-examples (caught / NOT CAUGHT):
-  groups     pyproject.toml's qwen-images, hy4-images and glm-images are Pillow alone (no torch, no torchvision)
+  groups     pyproject.toml's qwen-images, hy4-images and glm-images are Pillow alone (no torch, no torchvision); every *-images
+             group's Pillow requirement is the dev group's, upper bound included
   present    the group's packages importable: nothing installed, nothing said, True
   offline    HF_HUB_OFFLINE=1 or STBL_IMAGE_INSTALL=0: no install; one line naming what is missing and the pip command; False
   install    a writable environment: the install command is the installer's with the missing packages alone (no --target);
@@ -85,6 +86,23 @@ real_groups, real_run, real_writable, real_installer = D.group_requirements, sub
 groups = {g: real_groups(g) for g in ("qwen-images", "hy4-images", "glm-images", "ds-images")}
 say_("groups: qwen-images, hy4-images, glm-images, ds-images are Pillow alone", all(v and all(r.lower().startswith("pillow") for r in v) for v in groups.values())
      and not any("torch" in r for v in groups.values() for r in v), groups)
+import tomllib  # noqa: E402
+with open(D.PYPROJECT, "rb") as f:
+    extras = tomllib.load(f)["project"]["optional-dependencies"]
+dev_pillow = [r for r in extras["dev"] if r.lower().startswith("pillow")]
+image_groups = {g: v for g, v in extras.items() if g.endswith("-images")}
+
+
+def pillow_as_dev(gs):
+    """every group's Pillow requirement is the dev group's, both bounds"""
+    return len(dev_pillow) == 1 and "<" in dev_pillow[0] and bool(gs) and all([r for r in v if r.lower().startswith("pillow")] == dev_pillow
+                                                                            for v in gs.values())
+
+
+say_("groups: every *-images group's Pillow requirement is the dev group's, upper bound included", pillow_as_dev(image_groups),
+     (image_groups, dev_pillow))
+caught("groups counter-example: an image group with no upper bound", not pillow_as_dev(dict(image_groups, **{"ds-images": ["pillow>=12.3.0"]})),
+       dev_pillow)
 
 D.group_requirements = lambda g: ["pillow>=1.0"] if g == "present" else [f"{PKG}>=1.0"]
 stand_in("present")

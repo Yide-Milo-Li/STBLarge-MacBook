@@ -1,0 +1,10 @@
+{
+  "architecture": "MistralLarge5ForCausalLM",
+  "params_keys": ["hybrid_layer_pattern", "gdp"],
+  "files": ["tekken.json"],
+  "dir": "~/models/NemoChonk-Nano-95B-A7B-Preview",
+  "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+  "revision": "734979ee6f2e51b194a223139ce58b00f7a6dde2",
+  "download": "about 63 GB",
+  "images_checked": true
+}

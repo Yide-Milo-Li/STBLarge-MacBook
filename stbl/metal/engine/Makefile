@@ -298,6 +298,7 @@ $(BUILD)/libstbl_metal.so: $(API) ../compute/dispatcher.mm $(HEADERS) $(DENSE_KE
 install: $(BUILD)/libstbl_metal.so
 	test "$$(uname -s)" = Darwin
 	cp "$<" $(STBL)/libstbl.so
+	ln -sfn libstbl.so $(STBL)/libstbl-metal.dylib
 
 # Phase 4.3. scripts/bench_suite.py run whole over a stand-in that has the entry points
 # stbl_api.cpp defines and no others: a library that lacks one the suite binds fails here, not on

@@ -88,16 +88,20 @@ LIB = None  # the engine library serve.py loads (it sets this), read by every co
 
 def _clib():
     """(stbl_img_pass, stbl_img_patches) of STBL_IMG_LIB, else of the library serve.py loads (vision_np.LIB: the models' vision_pre.py
-    each run a copy of this file of their own), else of the libstbl.so next to this file; or None (NumPy then)"""
+    each run a copy of this file of their own), else of the one this machine uses (stbl/backends.py); or None (NumPy then)"""
     global _C
     if _C is None:
         _C = False
-        path = (os.environ.get("STBL_IMG_LIB") or getattr(sys.modules.get("vision_np"), "LIB", None)
-                or os.path.join(os.path.dirname(os.path.abspath(__file__)), "libstbl.so"))
+        path = os.environ.get("STBL_IMG_LIB") or getattr(sys.modules.get("vision_np"), "LIB", None)
         try:
+            if not path:
+                import backends
+                path = backends.pick().lib
+            if not path:
+                return None
             lib = ctypes.CDLL(path)
             f, g = lib.stbl_img_pass, lib.stbl_img_patches
-        except (OSError, AttributeError):
+        except (ImportError, OSError, AttributeError):
             return None
         P, I, N = ctypes.c_void_p, ctypes.c_int64, ctypes.c_int
         f.argtypes, f.restype = [P, P, I, I, I, I, N, I, P, P, P, I, N, N], N

@@ -1,5 +1,6 @@
 __pycache__/
 *.so
+/stbl/libstbl-metal.dylib
 /bench/
 /.venv/
 /.local/
@@ -20,6 +21,8 @@ __pycache__/
 !/scripts/bench_suite.py
 !/scripts/compare.py
 !/scripts/cmp_build.sh
+# NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+!/scripts/*mistral*.py
 !/scripts/prompts_train.json
 !/scripts/f12/
 !/scripts/cluster/

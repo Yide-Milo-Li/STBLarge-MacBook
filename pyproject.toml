@@ -13,7 +13,7 @@ dynamic = ["dependencies"]
 
 [project.optional-dependencies]
 # Optional image preprocessing for DeepSeek-V4.1 (no PyTorch; text-only works without Pillow).
-ds-images = ["pillow>=12.3.0"]
+ds-images = ["pillow>=12.3.0,<13"]
 # Tests and tools (stbl/test_*.py, stbl/cmp_*.py, ref/, sim/, scripts/, stbl/ckpt_meta.py): the official inference code
 # imports torch, sympy and PIL (image_processor.py). On ARM64 Linux the PyPI torch wheels are CUDA builds (2.15.0+cu132
 # runs on GB10).
@@ -21,14 +21,18 @@ dev = ["torch>=2.14.0,<3", "transformers>=4.57.6,<5", "sympy>=1.14.0,<2", "safet
 # Image preprocessing for Qwen3.8-Flash-Next and Qwen4-35B-A3B (stbl/models/qwen4_exp/vision_pre.py: Pillow and NumPy, the
 # default backend's values as torchvision's); stblarge run / serve install it the first time they start the model
 # (stbl/image_deps.py); the serve runs text-only without it.
-qwen-images = ["pillow>=12.3.0"]
+qwen-images = ["pillow>=12.3.0,<13"]
 # The same for Hy4-flash (stbl/models/hy_v4_flash/vision_pre.py).
-hy4-images = ["pillow>=12.3.0"]
+hy4-images = ["pillow>=12.3.0,<13"]
 # The same for GLM-5.3-Flash (stbl/models/glm5_next/vision_pre.py).
-glm-images = ["pillow>=12.3.0"]
+glm-images = ["pillow>=12.3.0,<13"]
 # Images on Inkling 2 Small (stbl/models/inkling2/vision_pre.py: Pillow decodes; the tower is the engine's, no PyTorch); the
 # serve runs text-only without it.
-inkling-images = ["pillow>=12.3.0"]
+inkling-images = ["pillow>=12.3.0,<13"]
+# NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+# Images on NemoChonk-Nano (stbl/models/mistral_large5/vision_pre.py: Pillow decodes, OpenCV's INTER_AREA resize as the official
+# processor calls it); the serve runs text-only without it.
+mistral-images = ["pillow>=12.3.0,<13", "opencv-python-headless>=5.1.0,<6"]
 
 [project.scripts]
 stblarge = "stbl.cli:main"

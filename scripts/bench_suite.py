@@ -32,6 +32,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 APP = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(APP, "stbl"))
 import model_registry  # noqa: E402
+import backends  # noqa: E402
 
 CKPT = model_registry.default_dir()
 BENCH = os.path.expanduser(os.environ.get("STBL_BENCH", os.path.join(APP, "bench")))  # --bench 优先
@@ -610,19 +611,20 @@ def main():
     ap.add_argument("cmd", choices=["fetch", "build", "run", "summary"])
     ap.add_argument("args", nargs="*")
     ap.add_argument("--bench", default=BENCH)
-    ap.add_argument("--lib", default=os.path.join(APP, "stbl", "libstbl.so"))
+    ap.add_argument("--lib", help="the engine library (default: the one this machine uses, stbl/backends.py; STBL_BACKEND names one)")
     ap.add_argument("--tokens", type=int, default=0, help="run: the most tokens generated a turn (default: the suite's own)")
     ap.add_argument("--model", default=CKPT, help="官方检查点目录")
     a = ap.parse_args()
     CKPT = os.path.expanduser(a.model)
-    if a.cmd in ("build", "run") and not os.path.isfile(os.path.join(CKPT, "config.json")):
+    # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+    if a.cmd in ("build", "run") and not os.path.isfile(os.path.join(CKPT, "config.json")) and not model_registry.ckpt_native.is_native(CKPT):
         sys.exit(f"{CKPT} 里没有官方检查点（缺 config.json）：按 README「快速开始」下载，或用 --model DIR / STBL_OFFICIAL=DIR 指定")
     if a.cmd == "fetch":
         fetch(a.bench)
     elif a.cmd == "build":
         build(a.bench)
     elif a.cmd == "run":
-        run(out_dir(a.args[0]), a.args[1], a.bench, a.lib, a.tokens)
+        run(out_dir(a.args[0]), a.args[1], a.bench, a.lib or backends.choose(model=CKPT), a.tokens)
     else:
         print(summary(a.args[0]))
 
