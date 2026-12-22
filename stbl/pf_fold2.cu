@@ -1,19 +1,17 @@
 // DeepSeek-V4.1 prefill's mHC folds with their reads rewritten, every output bit the same (STBL_PF_PARTS G: core/pf_fast.cu pff_hc_fold,
 // pff_hc_fold16 and pff_hc_fold_hb16 take variants 1, 2 and 3; U: models/deepseek_v41/prefill_dense.cu pf_back takes stbl_pf_sum_back).
-//  - k_pf_fold2<SIDE, IN16, P, RED, PF, S>: pf_hbin.cu k_pf_hcf16 (SIDE 0, IN16; ops/pf_hcfold.cu k_pf_hcf<false> with FP32 x) and
-//    k_pf_hbf16<RES16, false> (SIDE 1) with each thread's columns, its fmaf chains (columns in order from 0), warp_sum's tree (or RED 1:
-//    the same pairs, a + b with the operands in warp_sum's order, 32 sums at once: lane l ends with sum l), the 8 warps in order and the
+//  - k_pf_fold2<SIDE, IN16, P, S>: pf_hbin.cu k_pf_hcf16 (SIDE 0, IN16; ops/pf_hcfold.cu k_pf_hcf<false> with FP32 x) and
+//    k_pf_hbf16<RES16, false> (SIDE 1) with each thread's columns, its fmaf chains (columns in order from 0), warp_sum's tree (the
+//    same pairs, a + b with the operands in warp_sum's order, 32 sums at once: lane l ends with sum l), the 8 warps in order and the
 //    chunks' layout as there; what changes is where the values come from: a CTA takes P positions of one 1024-column chunk, its 96 weights
 //    read once into registers (before pdl_wait: they are the layer's), the positions' inputs two at a time through a ring of S stages in
-//    shared memory by 16-byte cp.async (PF: stage g + S's lines prefetched into L2 when stage g is issued), the copy (SIDE 0) and hb
-//    (SIDE 1) written back from shared memory 16 bytes at a time.
+//    shared memory by 16-byte cp.async, the copy (SIDE 0) and hb (SIDE 1) written back from shared memory 16 bytes at a time.
 //  - k_pf_fold2m<SIDE>: the same with the 24 products in two batches of 12 (48 weight registers, two CTAs an SM): SIDE 0 holds its 16
 //    positions' inputs in shared memory for both batches, SIDE 1 its 8 positions' new stream (written in the first batch).
 //  - k_pf_fold2_mix: pf_hbin.cu k_pf_bif_fin (the chunks of a position in order) and ops/prefill_ops.cu k_pf_hc_mixes (as it is there) in one
 //    kernel: part written as k_pf_bif_fin writes it, the mixes from the same values.
 //  - k_pf_sum_back: ops/prefill_ops.cu k_pf_moe_sum's expressions and pf_fuse.cu k_pff_back's in one pass (a thread per (position, d), hb in
 //    place as there): sub_out's value is used where it is made, not stored and read back.
-// Template flag NS (the bench's stress control only): the __syncthreads after a stage lands left out; it races, the engine never takes it.
 // A compile unit of its own; the decode path never calls it.
 #include "ops/common.cuh"
 
@@ -64,13 +62,7 @@ __device__ __forceinline__ void wait_dyn(int n) {  // n of 0 .. 7
         default: wait<7>(); break;
     }
 }
-__device__ __forceinline__ void pf_l2(const void *p) {
-#if defined(__CUDA_ARCH__)
-    asm volatile("prefetch.global.L2 [%0];" ::"l"(p));
-#endif
-}
-
-// RED 1: warp_sum of v[0 .. 31] at once. Step o keeps half the sums (the upper half when lane & o) and adds the partner's value of the same
+// warp_sum of v[0 .. 31] at once. Step o keeps half the sums (the upper half when lane & o) and adds the partner's value of the same
 // sum; after the five steps lane l holds sum l (v[0]). Each add takes its operands in lane 0's order in warp_sum (ops/common.cuh): the
 // value from the lanes without bit o first, then the one from the lanes with it -- the lane without o adds own + partner, the lane with o
 // partner + own -- so every sum is lane 0's tree with the same operands in the same places, NaN payloads included.
@@ -108,8 +100,8 @@ __host__ __device__ constexpr size_t fold2_smem() {
     return (size_t)S * stage_bytes<SIDE, IN16>() + 2 * 8 * 2 * kS * 4;
 }
 
-// stage gi (positions p0 + 2 gi, + 1) of chunk c into its slot; PF: stage gi + S's lines into L2 as well
-template <int SIDE, bool IN16, bool PF, int S>
+// stage gi (positions p0 + 2 gi, + 1) of chunk c into its slot
+template <int SIDE, bool IN16, int S>
 __device__ __forceinline__ void issue(const Args &a, uint8_t *ring, int c, int p0, int gi, int ng) {
     constexpr int IB = in_bytes<SIDE, IN16>(), ES = IN16 ? 2 : 4;
     if (gi < ng) {
@@ -129,10 +121,6 @@ __device__ __forceinline__ void issue(const Args &a, uint8_t *ring, int c, int p
                 src = (const uint8_t *)a.x + ((size_t)pos * a.dim + d0) * 4 + 16 * (ci - 4 * kC * ES / 16);
             }
             cp16(st + (size_t)pp * IB + 16 * ci, src);
-            if (PF && gi + S < ng && !(ci & 7)) {
-                const int pq = p0 + 2 * (gi + S) + pp;
-                if (pq < a.n_pos) pf_l2(src + ((ptrdiff_t)pq - pos) * (SIDE == 0 || ci < 4 * kC * ES / 16 ? (ptrdiff_t)n * ES : (ptrdiff_t)a.dim * 4));
-            }
         }
     }
     commit();
@@ -175,7 +163,7 @@ __device__ __forceinline__ void pos_acc(float (&acc)[kS], const float (&w)[4][kM
     }
 }
 
-template <int SIDE, bool IN16, int P, int RED, bool PF, int S, bool NS>
+template <int SIDE, bool IN16, int P, int S>
 __global__ void __launch_bounds__(256, 1) k_pf_fold2(Args a) {
     extern __shared__ __align__(16) unsigned char f2_sm[];
     constexpr int IB = in_bytes<SIDE, IN16>(), SB = stage_bytes<SIDE, IN16>();
@@ -190,9 +178,9 @@ __global__ void __launch_bounds__(256, 1) k_pf_fold2(Args a) {
     pdl_wait();
     const int np = min(P, a.n_pos - p0), ng = (np + 1) / 2;
 #pragma unroll
-    for (int i = 0; i < S - 1; i++) issue<SIDE, IN16, PF, S>(a, ring, c, p0, i, ng);
+    for (int i = 0; i < S - 1; i++) issue<SIDE, IN16, S>(a, ring, c, p0, i, ng);
     for (int gi = 0; gi < ng; gi++) {
-        issue<SIDE, IN16, PF, S>(a, ring, c, p0, gi + S - 1, ng);
+        issue<SIDE, IN16, S>(a, ring, c, p0, gi + S - 1, ng);
         wait<S - 1>();
         const uint8_t *st = ring + (size_t)(gi % S) * SB;
         if (SIDE == 0 && IN16 && a.copy) {  // this thread's own chunks, landed: the copy as they are
@@ -201,7 +189,7 @@ __global__ void __launch_bounds__(256, 1) k_pf_fold2(Args a) {
                 if (pos < a.n_pos) *(uint4 *)((uint8_t *)a.copy + ((size_t)pos * n + (size_t)c * kC) * 2 + 16 * ci) = *(const uint4 *)(st + (size_t)pp * IB + 16 * ci);
             }
         }
-        if (!NS) __syncthreads();
+        __syncthreads();
         float *rb = red + (size_t)(gi & 1) * 8 * 2 * kS;
 #pragma unroll
         for (int pp = 0; pp < 2; pp++) {
@@ -211,19 +199,11 @@ __global__ void __launch_bounds__(256, 1) k_pf_fold2(Args a) {
 #pragma unroll
             for (int m = 0; m < kS; m++) acc[m] = 0.f;
             pos_acc<SIDE, IN16>(acc, w, st + (size_t)pp * IB, (__nv_bfloat16 *)(st + 2 * IB) + (size_t)pp * kC, a, pos, c);
-            if (RED) {
-                float v[32];
+            float v[32];
 #pragma unroll
-                for (int m = 0; m < 32; m++) v[m] = m < kS ? acc[m] : 0.f;
-                const float s = tr_reduce(v, lane);
-                if (lane < kS) rb[warp * 2 * kS + pp * kS + lane] = s;
-            } else {
-#pragma unroll
-                for (int m = 0; m < kS; m++) {
-                    const float s = warp_sum(acc[m]);
-                    if (lane == 0) rb[warp * 2 * kS + pp * kS + m] = s;
-                }
-            }
+            for (int m = 0; m < 32; m++) v[m] = m < kS ? acc[m] : 0.f;
+            const float s = tr_reduce(v, lane);
+            if (lane < kS) rb[warp * 2 * kS + pp * kS + lane] = s;
         }
         __syncthreads();
         if (threadIdx.x < 2 * kS) {
@@ -242,8 +222,8 @@ __global__ void __launch_bounds__(256, 1) k_pf_fold2(Args a) {
     wait<0>();
 }
 
-// two batches of 12 products (and the sum of squares with the second): RED 1's reduction over 2 positions x 16 sums (lane l: position l / 16,
-// sum l % 16 of the batch). SIDE 0: P 16, the 16 positions' inputs (8 groups of 2) issued at the start and kept; SIDE 1: P 8, a ring of two
+// two batches of 12 products (and the sum of squares with the second): the same reduction over 2 positions x 16 sums (lane l:
+// position l / 16, sum l % 16 of the batch). SIDE 0: P 16, the 16 positions' inputs (8 groups of 2) issued at the start and kept; SIDE 1: P 8, a ring of two
 // one-position stages, the new stream kept in shared memory (BF16) for the second batch.
 template <int SIDE>
 __host__ __device__ constexpr int m_P() {
@@ -253,7 +233,7 @@ template <int SIDE>
 __host__ __device__ constexpr size_t fold2m_smem() {
     return SIDE == 0 ? (size_t)16 * kC * 2 + (size_t)8 * 16 * kS * 4 : (size_t)2 * in_bytes<1, true>() + (size_t)8 * kC * 2 + (size_t)8 * 8 * kS * 4;
 }
-template <int SIDE, bool NS>
+template <int SIDE>
 __global__ void __launch_bounds__(256, 2) k_pf_fold2m(Args a) {
     extern __shared__ __align__(16) unsigned char f2_sm[];
     constexpr int P = m_P<SIDE>(), IB1 = in_bytes<1, true>();
@@ -306,7 +286,7 @@ __global__ void __launch_bounds__(256, 2) k_pf_fold2m(Args a) {
                     const int pp = i / (kC * 2 / 16), ci = i % (kC * 2 / 16), pos = p0 + 2 * g2 + pp;
                     if (pos < a.n_pos) *(uint4 *)((uint8_t *)a.copy + ((size_t)pos * n + (size_t)c * kC) * 2 + 16 * ci) = *(const uint4 *)((uint8_t *)vs + ((size_t)(2 * g2 + pp) * kC) * 2 + 16 * ci);
                 }
-            if (!NS) __syncthreads();
+            __syncthreads();
 #pragma unroll
             for (int pp = 0; pp < 2; pp++) {
                 if (2 * g2 + pp >= np) break;
@@ -324,7 +304,7 @@ __global__ void __launch_bounds__(256, 2) k_pf_fold2m(Args a) {
                 if (q >= np) break;
                 issue1(q + 1);
                 wait<1>();
-                if (!NS) __syncthreads();
+                __syncthreads();
                 const uint8_t *st = ring + (size_t)(q % 2) * IB1;
                 constexpr int hc = 4;
                 const int pos = p0 + q, j = c * kC / a.dim;
@@ -476,20 +456,20 @@ bool grant(K *k, size_t smem, size_t &granted) {  // granted: the kernel's own (
     granted = smem;
     return true;
 }
-template <int SIDE, bool IN16, int P, int RED, bool PF, int S, bool NS>
+template <int SIDE, bool IN16, int P, int S>
 int go(const Args &a, cudaStream_t st) {
     constexpr size_t smem = fold2_smem<SIDE, IN16, S>();
     static size_t granted = 48 * 1024;
-    auto *k = k_pf_fold2<SIDE, IN16, P, RED, PF, S, NS>;
+    auto *k = k_pf_fold2<SIDE, IN16, P, S>;
     if (!grant(k, smem, granted)) return 0;
     launch(k, dim3((unsigned)(4 * a.dim / kC), (unsigned)GRID(a.n_pos, P)), 256, smem, st, a);
     return 1;
 }
-template <int SIDE, bool NS>
+template <int SIDE>
 int gom(const Args &a, cudaStream_t st) {
     constexpr size_t smem = fold2m_smem<SIDE>();
     static size_t granted = 48 * 1024;
-    auto *k = k_pf_fold2m<SIDE, NS>;
+    auto *k = k_pf_fold2m<SIDE>;
     if (!grant(k, smem, granted)) return 0;
     launch(k, dim3((unsigned)(4 * a.dim / kC), (unsigned)GRID(a.n_pos, m_P<SIDE>())), 256, smem, st, a);
     return 1;
@@ -500,9 +480,8 @@ int gom(const Args &a, cudaStream_t st) {
 
 extern "C" {
 
-// The folds of pf_hbin.cu / ops/pf_hcfold.cu into partial (stbl_pf_hcf_bytes of it), variant v (the bench's arms):
-//   0 P 32, warp_sum; 1 P 32, RED 1; 2 P 16, RED 1; 3 two batches of 12 (k_pf_fold2m, BF16 only); 4 = 1 with the L2 prefetch;
-//   +16: the stress control (the __syncthreads after a stage lands left out; 1 and 3 only).
+// The folds of pf_hbin.cu / ops/pf_hcfold.cu into partial (stbl_pf_hcf_bytes of it), variant v:
+//   1 P 32 (FP32 only); 2 P 16 (side 0, BF16 only); 3 two batches of 12 (k_pf_fold2m, side 1, BF16 only).
 // side 0: x [n_pos][hc * dim] (in16: BF16, copy not null gets its rows; else FP32, copy null) -- k_pf_hcf16 / k_pf_hcf<false>;
 // side 1: x = sub_out [n_pos][dim] FP32, res [n_pos][hc][dim] (in16: BF16, else FP32), hb written -- k_pf_hbf16<RES16, false>.
 // 0 (nothing queued): a shape or variant it does not take (hc not 4, dim not a multiple of 1024, no grant of its shared memory).
@@ -514,22 +493,10 @@ int stbl_pf_fold2(int side, int in16, int v, float *partial, const void *x, cons
     const Args a{partial, x, res, copy, (__nv_bfloat16 *)hb, post, comb, fn, dim, n_pos};
     const int key = side * 1000 + in16 * 100 + v;
     switch (key) {
-        case 100: return go<0, true, 32, 0, false, 8, false>(a, st);
-        case 101: return go<0, true, 32, 1, false, 8, false>(a, st);
-        case 102: return go<0, true, 16, 1, false, 8, false>(a, st);
-        case 103: return gom<0, false>(a, st);
-        case 104: return go<0, true, 32, 1, true, 8, false>(a, st);
-        case 117: return go<0, true, 32, 1, false, 8, true>(a, st);
-        case 119: return gom<0, true>(a, st);
-        case 1: return go<0, false, 32, 1, false, 6, false>(a, st);
-        case 1100: return go<1, true, 32, 0, false, 3, false>(a, st);
-        case 1101: return go<1, true, 32, 1, false, 3, false>(a, st);
-        case 1102: return go<1, true, 16, 1, false, 3, false>(a, st);
-        case 1103: return gom<1, false>(a, st);
-        case 1104: return go<1, true, 32, 1, true, 3, false>(a, st);
-        case 1117: return go<1, true, 32, 1, false, 3, true>(a, st);
-        case 1119: return gom<1, true>(a, st);
-        case 1001: return go<1, false, 32, 1, false, 2, false>(a, st);
+        case 102: return go<0, true, 16, 8>(a, st);
+        case 1: return go<0, false, 32, 6>(a, st);
+        case 1103: return gom<1>(a, st);
+        case 1001: return go<1, false, 32, 2>(a, st);
     }
     return 0;
 }

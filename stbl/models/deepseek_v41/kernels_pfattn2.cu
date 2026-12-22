@@ -8,14 +8,11 @@
 //  - C (flag 4, with K): the rows read as their quantized records -- a window or pass row 528 bytes (512 E4M3 codes, 16 UE8M0 bytes), a
 //    compressed row 288 bytes (256 bytes of E2M1 codes, low nibble first, 32 E4M3 scales of 16) -- into a ring of three 16-row stages,
 //    each step's 32 rows expanded once into BF16 in shared memory. A record's value is code x scale, at most 6 significant bits, exactly the
-//    value ops/act_quant.cu wrote (bf16r of the same product), so the BF16 rows are those k_w16_attn reads. stbl_pf_kv_rec8 / _rec4 are
-//    k_act_quant_fp8 / k_act_quant_fp4 (block 16, E4M3 scales) that also write the records, from the same expressions.
+//    value ops/act_quant.cu wrote (bf16r of the same product), so the BF16 rows are those k_w16_attn reads.
 //  - T (flag 8): PV's B fragments by ldmatrix .trans (thread (g, t) gets rows 2t, 2t + 1 of column g of an 8 x 8 tile: the values s_pair
 //    reads), the same MMAs.
 //  - E (flag 16): the next stages issued as soon as their slots are free (C: right after the expansion; the BF16 ring: stage 2s + 3 after
 //    the first half of PV, behind one more __syncthreads), not at the end of the step.
-//  - flag 32: a control for the bench's stress run only (one __syncthreads left out: C the one after the expansion, the ring the one
-//    before E's early issue); it races and the engine never takes it.
 // Each step's 32 rows, the QK / softmax / PV expressions and their order, and the denominators' chain are k_w16_attn's.
 // A compile unit of its own; the decode path never calls it.
 #include "ops/common.cuh"
@@ -34,7 +31,7 @@ constexpr int kSMax = kSSteps * 32;
 constexpr int kSRing = 3;  // stages of 16 rows in the ring
 constexpr int kPk = 512;   // picks K holds in shared memory
 constexpr int kR8 = 528, kR4 = 288;  // record bytes of a 512-wide row: E4M3 + UE8M0, E2M1 + E4M3
-enum : int { kFK = 1, kFY = 2, kFC = 4, kFT = 8, kFE = 16, kFNS = 32 };
+enum : int { kFK = 1, kFY = 2, kFC = 4, kFT = 8, kFE = 16 };
 
 // kernels_pfw16.cu SRows, as it is there, and row_s: row with the picks read from shared memory (pks: the query's picks from its first).
 struct SRows {
@@ -262,7 +259,7 @@ template <int F>
 __global__ void __launch_bounds__(256, 1) k_ka_attn(void *out, size_t ostride, SRows rows, const uint16_t *q16, size_t qstride, const float *cs,
                                                     int rope, const float *sink, float scale, SRec rec) {
     extern __shared__ __align__(16) unsigned char s_sm[];
-    constexpr bool K = F & kFK, Y = F & kFY, C = F & kFC, T = F & kFT, E = F & kFE, NS = F & kFNS;
+    constexpr bool K = F & kFK, Y = F & kFY, C = F & kFC, T = F & kFT, E = F & kFE;
     constexpr int CHS = K ? 33 : 32;
     pdl_wait();
     const int d = rows.d, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3, h0 = blockIdx.x * kSH;
@@ -331,7 +328,7 @@ __global__ void __launch_bounds__(256, 1) k_ka_attn(void *out, size_t ostride, S
         __syncthreads();
         if (C) {
             c_expand(ring, raw, rd, s, ldq);
-            if (!NS) __syncthreads();  // the step's rows in BF16; the raw slots of stages 2 s, 2 s + 1 free
+            __syncthreads();  // the step's rows in BF16; the raw slots of stages 2 s, 2 s + 1 free
             if (E) {
                 c_issue(raw, rd, 2 * s + 3, nch, rec);
                 c_issue(raw, rd, 2 * s + 4, nch, rec);
@@ -399,7 +396,7 @@ __global__ void __launch_bounds__(256, 1) k_ka_attn(void *out, size_t ostride, S
                 }
             }
             if (!C && E && kk == 0) {  // E: stage 2 s's slot free once every warp is past QK and the first half of PV
-                if (!NS) __syncthreads();
+                __syncthreads();
                 s_issue(ring, rp, 2 * s + 3, nch, d, ldq);
             }
         }
@@ -494,48 +491,6 @@ __global__ void k_ka_rqr(const uint16_t *x16, const float *cs, int width, int ro
     if (lane == 0) scales[at / 32] = (uint8_t)sb;
 }
 
-// ops/act_quant.cu k_act_quant_fp8 on x [rows][hd] in place, and the rows' records rec [rows][hd + hd / 32] (the E4M3 code of each value,
-// then the UE8M0 byte of each block of 32: the exponent of its scale, a power of two). One warp a block of 32, as there.
-__global__ void k_ka_rec8(float *x, uint8_t *rec, int hd, int n_blocks) {
-    pdl_wait();
-    const int b = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
-    if (b >= n_blocks) return;
-    float v = x[b * 32 + lane];
-    const float amax = fmaxf(warp_max(fabsf(v)), 1e-4f);
-    const float s = pow2_ceil(amax * (1.0f / 448.0f));
-    const __nv_fp8_e4m3 q8(fminf(fmaxf(v / s, -448.f), 448.f));
-    x[b * 32 + lane] = bf16r((float)q8 * s);
-    const int row = b * 32 / hd, col = b * 32 % hd + lane;
-    uint8_t *r = rec + (size_t)row * (hd + hd / 32);
-    r[col] = q8.__x;
-    if (lane == 0) r[hd + col / 32] = (uint8_t)(__float_as_uint(s) >> 23);
-}
-// k_act_quant_fp4 (block 16, E4M3 scales) on x [rows][hd] in place, and the records rec [rows][hd / 2 + hd / 16]: the E2M1 codes (two a
-// byte, the even value in the low nibble), then each block of 16's E4M3 scale.
-__global__ void k_ka_rec4(float *x, uint8_t *rec, int hd, int n) {
-    pdl_wait();
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    float v = i < n ? x[i] : 0.f;
-    float a = fabsf(v);
-    for (int o = 16 / 2; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-    a = fmaxf(a, 6.f * exp2f(-9.f));
-    const __nv_fp8_e4m3 s8(a / 6.f);
-    const float s = (float)s8;
-    const float f = fp4_round(fminf(fmaxf(v / s, -6.f), 6.f));
-    const float af = fabsf(f);
-    const uint32_t ub = __float_as_uint(af);
-    uint32_t c = af == 0.f ? 0u : af == .5f ? 1u : 2u + 2u * (((ub >> 23) & 0xffu) - 127u) + ((ub >> 22) & 1u);
-    c |= signbit(f) ? 8u : 0u;
-    const uint32_t other = __shfl_xor_sync(0xffffffffu, c, 1);
-    if (i < n) {
-        x[i] = bf16r(f * s);
-        const int row = i / hd, col = i % hd;
-        uint8_t *r = rec + (size_t)row * (hd / 2 + hd / 16);
-        if (!(col & 1)) r[col / 2] = (uint8_t)(c | (other << 4));
-        if (!(col & 15)) r[hd / 2 + col / 16] = s8.__x;
-    }
-}
-
 template <int F>
 int run(void *out, const SRows &rows, const uint16_t *q16, const float *cs, int rope, const float *sink, float scale, const SRec &rec, int heads,
         int d, int nq, cudaStream_t st) {
@@ -560,7 +515,7 @@ int run(void *out, const SRows &rows, const uint16_t *q16, const float *cs, int 
 
 extern "C" {
 
-// stbl_pf_w16_attn with flags (file head: 1 K, 2 Y, 4 C (with K), 8 T, 16 E; 32 the bench's control) -- out FP32, or with Y BF16 [nq][heads][d];
+// stbl_pf_w16_attn with flags (file head: 1 K, 2 Y, 4 C (with K), 8 T, 16 E) -- out FP32, or with Y BF16 [nq][heads][d];
 // C reads the rows from rwin / rkvs / rkv2 (the records of win / kvs / kv2, which it then does not read). 0 (nothing queued): a shape or a
 // flag set it does not take, or no grant of its shared memory. nq 0: whether it takes them (and the grant made), nothing queued.
 int stbl_pf_attn2(void *out, int flags, const void *q16, const float *cs, int rope, const void *win, int w, const void *kv2, const void *kvs,
@@ -578,8 +533,7 @@ int stbl_pf_attn2(void *out, int flags, const void *q16, const float *cs, int ro
 #define KA_CASE(F) \
     case F: return run<F>(out, rows, q, cs, rope, sink, scale, rec, heads, d, nq, st);
     switch (flags) {
-        KA_CASE(0) KA_CASE(1) KA_CASE(2) KA_CASE(3) KA_CASE(11) KA_CASE(19) KA_CASE(27) KA_CASE(7) KA_CASE(15) KA_CASE(23) KA_CASE(31)
-        KA_CASE(51) KA_CASE(55)
+        KA_CASE(1) KA_CASE(27)
     }
 #undef KA_CASE
     return 0;
@@ -590,22 +544,6 @@ int stbl_pf_rq_codes16(const void *x16, const float *cs, int n, int heads, int w
     const int hw = heads * width;
     if (n <= 0 || width % 32 || rope % 2 || rope > width || hw % 32 || ((uintptr_t)xc & 15)) return 0;
     launch(ka::k_ka_rqr, dim3((unsigned)GRID(hw, 256), (unsigned)n), 256, 0, st, (const uint16_t *)x16, cs, width, rope, hw, xc, xs);
-    return 1;
-}
-
-// stbl_act_quant_fp8 of x [rows][hd] (in place, the same values) that also writes the rows' records rec [rows][hd + hd / 32]. 0: hd not a
-// multiple of 32.
-int stbl_pf_kv_rec8(float *x, void *rec, int rows, int hd, cudaStream_t st) {
-    if (hd <= 0 || hd % 32 || rows <= 0) return 0;
-    const int nb = rows * hd / 32;
-    launch(ka::k_ka_rec8, GRID(nb, 8), 256, 0, st, x, (uint8_t *)rec, hd, nb);
-    return 1;
-}
-// stbl_act_quant_fp4(x, rows * hd, 16, 1) (in place, the same values) that also writes the records rec [rows][hd / 2 + hd / 16]. 0: hd not
-// a multiple of 32.
-int stbl_pf_kv_rec4(float *x, void *rec, int rows, int hd, cudaStream_t st) {
-    if (hd <= 0 || hd % 32 || rows <= 0) return 0;
-    launch(ka::k_ka_rec4, GRID(rows * hd, 256), 256, 0, st, x, (uint8_t *)rec, hd, rows * hd);
     return 1;
 }
 
