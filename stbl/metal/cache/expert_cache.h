@@ -123,7 +123,7 @@ struct CacheStats {
     uint64_t missed_guesses = 0;     // demand misses on layers with a pending hint
     uint64_t demand_misses = 0;
     uint64_t prefetch_reads = 0;     // issued
-    uint64_t prefetch_skipped = 0;   // no slot could be taken for the guess
+    uint64_t prefetch_skipped = 0;   // no slot could be taken for the guess, or none to spare beside the pinned routes
     uint64_t wasted_prefetches = 0;  // issued, not routed by their layer
     uint64_t cancelled_reads = 0;    // wasted prefetches dropped before or right after their read
     uint64_t revived_reads = 0;      // wasted prefetches still being read when a lookup or a guess asked for them again
@@ -209,8 +209,10 @@ public:
 
     // Hints: keys a later layer may route. A key that holds a slot is held; one that does not is
     // read at prefetch priority if a slot can be taken. All stay held until the acquire of their
-    // layer, which demotes the ones it did not route and cancels their reads. Refuses a key outside
-    // the key space and more than prefetch_round guesses outstanding.
+    // layer, which demotes the ones it did not route and cancels their reads. A cancelled read that
+    // has started keeps its slot until it lands: near the capacity's lower bound, guesses are skipped
+    // while such reads fill the room beside the pinned routes. Refuses a key outside the key space
+    // and more than prefetch_round guesses outstanding.
     // kFreeOnly skips the whole hint without holding or evicting anything
     // unless count slots are free at admission. Invalid hints still fail.
     enum class Admission { kAllowEviction, kFreeOnly };

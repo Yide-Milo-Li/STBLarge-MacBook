@@ -1047,6 +1047,39 @@ void test_prefetch_holds_and_demotes() {
     for (RouteLease *l : {&a, &b, &c}) p.cache->release(*l);
 }
 
+// The smallest capacity create() takes, with a reader for every guess of two rounds: the reads of
+// wasted guesses are still under way when the next round is hinted.
+void test_prefetch_at_the_floor() {
+    Rig r(4, 16);
+    r.must_make(config(4, 2, 1, 2, 8));
+    std::string error;
+    r.touch(0, {0, 1});
+    // Both guesses of layer 1 and of layer 2 would be slow reads.
+    const uint64_t slow[] = {r.store.key({0, 1, 0}), r.store.key({0, 1, 1}), r.store.key({0, 2, 0}), r.store.key({0, 2, 1})};
+    for (uint64_t k : slow) r.store.gate(k);
+    CHECK(r.prefetch(1, {0, 1}, error) && r.cache->stats().prefetch_reads == 2);
+    r.store.wait_entered(slow[0]);
+    r.store.wait_entered(slow[1]);
+    r.touch(1, {2, 3});
+    // Two slots hold those reads. A guess, cached or not, could keep one of the other two from layer 2.
+    CHECK(r.prefetch(2, {0, 1}, error) && r.prefetch(1, {2}, error));
+    CHECK(r.cache->stats().prefetch_reads == 2 && r.cache->stats().prefetch_skipped == 3);
+    CHECK(r.cache->slot(r.find(1, 2)).holds == 0);
+    // A guess that names one of the reads under way takes no other slot.
+    CHECK(r.prefetch(1, {0}, error) && r.cache->stats().revived_reads == 1 && r.cache->slot(r.find(1, 0)).holds == 1);
+    RouteLease l;
+    CHECK(r.lease(2, {4, 5}, l, error) && r.holds(l.slots()[0]) && r.holds(l.slots()[1]));
+    r.cache->release(l);
+    for (uint64_t k : slow) r.store.open_gate(k);
+    r.cache->drain();
+    // Once they landed the round is whole again.
+    r.cache->drop_prefetch();
+    CHECK(r.prefetch(3, {0, 1}, error) && r.cache->stats().prefetch_reads == 4 && r.cache->stats().prefetch_skipped == 3);
+    r.cache->drain();
+    CHECK(r.lease(3, {0, 1}, l, error) && l.slots()[0].prefetched && l.slots()[1].prefetched);
+    r.cache->release(l);
+}
+
 // ---- against the simulator ----
 
 uint64_t g_random = 0x853C49E6748FEA9Bull;
@@ -1463,6 +1496,7 @@ int main(int argc, char **argv) {
     test_prefetch_cancel();
     test_cancelled_prefetch_wanted_again();
     test_prefetch_holds_and_demotes();
+    test_prefetch_at_the_floor();
     test_against_simulator();
     test_threads();
     test_fault_source();

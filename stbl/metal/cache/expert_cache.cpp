@@ -132,6 +132,18 @@ struct ExpertCache::Impl {
 
     void note_pins() { stats.peak_pinned_slots = std::max(stats.peak_pinned_slots, table.pinned_slots()); }
 
+    // Whether one more guess leaves the slots create() counts for the pinned routes. A wasted guess
+    // whose read is under way keeps its slot without a hold until it lands, so it counts as well.
+    bool guess_fits() const {
+        const size_t spare = size_t{cfg.capacity} - size_t{cfg.top_k} * cfg.pinned_routes - cfg.mtp_pins;
+        size_t taken = pending.size();
+        // Only a cache close to that floor has to look at its slots.
+        if (taken + demand_q.size() + prefetch_q.size() + active < spare) return true;
+        for (const std::shared_ptr<Load> &load : load_of)
+            if (load && table.at(load->slot).waiters == 0 && table.at(load->slot).holds == 0) ++taken;
+        return taken < spare;
+    }
+
     // A slot for key in state reading: a free one, else the policy's pick with its key dropped.
     bool take_slot(const ExpertKey &key, const char *what, uint32_t &slot, uint64_t &generation, std::string &error) {
         if (table.free_slots() > 0) return table.place_free(index(key), slot, generation, error);
@@ -666,6 +678,11 @@ bool ExpertCache::prefetch(const ExpertKey *keys, uint32_t count, std::string &e
         }
         const uint64_t generation = m.table.at(s).generation;
         m.table.hold(s, generation, ignored);
+        if (!m.guess_fits()) {
+            m.table.unhold(s, generation);
+            ++m.stats.prefetch_skipped;
+            continue;
+        }
         // A wasted prefetch still being read is wanted again.
         if (m.load_of[s]) m.revive(m.load_of[s]);
         m.pending.push_back({keys[i], k, s, generation, false});
@@ -679,7 +696,7 @@ bool ExpertCache::prefetch(const ExpertKey *keys, uint32_t count, std::string &e
         }
         uint32_t s = kNoSlot;
         uint64_t generation = 0;
-        if (!m.take_slot(keys[i], "prefetch", s, generation, ignored)) {
+        if (!m.guess_fits() || !m.take_slot(keys[i], "prefetch", s, generation, ignored)) {
             ++m.stats.prefetch_skipped;
             continue;
         }
