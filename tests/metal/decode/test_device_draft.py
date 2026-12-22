@@ -46,7 +46,7 @@ def check(lib, ckpt, ids, all_keeps):
     def stats():
         hits, misses = ct.c_uint64(), ct.c_uint64()
         lib.stbl_draft_stats(model, ct.byref(hits), ct.byref(misses))
-        return hits.value + misses.value
+        return hits.value, misses.value
 
     # run.py gives the C calls seven output slots. Catch a write of the anchor.
     proposed = (i * 8)(*([-9] * 8))
@@ -98,7 +98,7 @@ def check(lib, ckpt, ids, all_keeps):
             print("PASS all 43 forward widths and retained prefixes with MTP state")
         before = stats()
         fixed = predict()
-        assert len(fixed) == 7 and stats() > before
+        assert len(fixed) == 7 and sum(stats()) > sum(before)
         alternate = (i * 7)()
         lib.stbl_draft_alt(model, alternate)
         assert all(0 <= alt < lib.stbl_vocab(model) and alt != token for alt, token in zip(alternate, fixed))
@@ -134,6 +134,15 @@ def check(lib, ckpt, ids, all_keeps):
     finally:
         lib.stbl_close(model)
     assert getenv(prior) is None
+
+    # Loading every expert at open is not a draft's miss.
+    model = opened(1 << 20)
+    try:
+        assert stats() == (0, 0)
+        anchor = ok(lib.stbl_prefill(model, (i * len(ids))(*ids), len(ids), None))
+        assert predict() == fixed and stats()[0] > 0 and stats()[1] == 0
+    finally:
+        lib.stbl_close(model)
 
     # A fully preloaded fixture has no free slots and never issues hints.
     # Leave space for both groups and exercise a skipped round between them.

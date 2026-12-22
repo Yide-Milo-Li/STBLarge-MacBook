@@ -118,6 +118,9 @@ MtpDecoder::MtpDecoder(Qwen4Decoder &parent, const stbl::metal::weights::WeightS
     m.wait_fault_ = [this](uint64_t pos, uint32_t layer) {
         return !layer || !parent_.wait_fault_ || parent_.wait_fault_(pos, parent_.layers_ + 1);
     };
+    // Loading every expert before the first token acquires group 1 as well. That is no draft's miss.
+    const auto stats = m.stream_.cache().stats();
+    opened_hits_ = stats.draft_hits, opened_misses_ = stats.draft_misses;
 }
 
 bool MtpDecoder::encode_mtp_step(CommandBatch &batch, QsaFront mode, ComputeError &err) {
@@ -306,8 +309,8 @@ void MtpDecoder::verdict(size_t keep) {
     awaiting_verdict_ = false;
 }
 
-uint64_t MtpDecoder::hits() const { return layer_.stream_.cache().stats().draft_hits; }
-uint64_t MtpDecoder::misses() const { return layer_.stream_.cache().stats().draft_misses; }
+uint64_t MtpDecoder::hits() const { return layer_.stream_.cache().stats().draft_hits - opened_hits_; }
+uint64_t MtpDecoder::misses() const { return layer_.stream_.cache().stats().draft_misses - opened_misses_; }
 
 void MtpDecoder::session(engine::SessionState &file, size_t positions) {
     check_idle();

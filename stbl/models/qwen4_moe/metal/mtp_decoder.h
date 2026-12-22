@@ -49,6 +49,7 @@ private:
     std::vector<float> margins_;
     bool awaiting_verdict_ = false;
     double flush_seconds_ = 0, round_start_ = 0;
+    uint64_t opened_hits_ = 0, opened_misses_ = 0;  // the cache's group 1 counts before the first draft
 };
 
 }  // namespace stbl::models::qwen4_moe::metal
