@@ -30,6 +30,7 @@ COLUMN_ARGS = $(if $(filter command line,$(origin COLUMNS)),--columns "$(COLUMNS
 DECODER := $(DECODE) $(addprefix $(MODEL)/,decoder.cpp forward.cpp gated_residual.cpp gdn.cpp qsa.cpp ple.cpp token_rows.cpp \
     gated_residual_columns.cpp gdn_columns.cpp qsa_columns.cpp ple_columns.cpp mtp_decoder.cpp \
     reference/dense_ref.cpp reference/host_decode.cpp) ../compute/dense.cpp row_reader.cpp ../cache/route_trace.cpp
+DECODER += $(MODEL)/layer_prefill.cpp
 
 .PHONY: test-host test-metal test-guards test-sanitize test-stage test-stage-sanitize converters test-reference \
     test-reference-sanitize test-reference-compare test-dense test-rows test-rows-sanitize decode test-faults faults-run \
@@ -371,6 +372,7 @@ check3:
 	python3 -B $(TEST)/run_suite_session.py check3 --out "$(FULL_SESSION)" --bench "$(BENCH)" --model "$(CKPT)" $(ARGS)
 	python3 -B $(TEST)/run_suite_session.py check "$(FULL_SESSION)" --require-valid-timing
 
+include $(TEST)/layer_prefill.mk
 include $(TEST)/prefill.mk
 include $(TEST)/forward_f11_columns.mk
 

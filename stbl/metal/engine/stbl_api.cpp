@@ -45,6 +45,7 @@
 #include "models/qwen4_moe/metal/f11_policy.h"
 #include "models/qwen4_moe/metal/draft_config.h"
 #include "models/qwen4_moe/metal/mtp_decoder.h"
+#include "models/qwen4_moe/metal/layer_prefill.h"
 
 namespace {
 
@@ -288,12 +289,34 @@ void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, 
     for (int j = 0; j < n; ++j) {
         if (tokens[j] < 0 || tokens[j] >= m->vocab) throw std::runtime_error("token out of range");
     }
+    const auto budget = feed == Feed::Prefill && n > int(kForwardWidth) && !m->dump && !m->dump_routes
+                            ? layer_prefill_budget() : 0;
     const bool verified = feed == Feed::Verify && size_t(n) == m->proposed.size() &&
                           std::equal(m->proposed.begin(), m->proposed.end(), tokens);
     m->proposed.clear();
     m->verified = false;
     m->reversible = false;
     m->last_positions = 0;
+    const auto account = [&](const DecodeTokenReport &report) {
+        m->hits += report.hits + report.prefetch_hits;
+        m->misses += report.demand_misses;
+        m->seconds[kNgram] += report.row_wait_us * 1e-6;
+        m->seconds[kRouter] += (report.select_us + report.lookup_us) * 1e-6;
+        m->seconds[kExpertRead] += report.read_wait_us * 1e-6;
+        m->seconds[kCompute] += (report.batch_us + report.encode_us) * 1e-6;
+        m->seconds[kHead] += report.head_us * 1e-6;
+    };
+    if (budget) {
+        DecodeTokenReport report;
+        int chosen;
+        if (layer_prefill(*m->decoder, tokens, n, budget, chosen, report)) {
+            account(report);
+            if (next) *next = chosen;
+            if (logits) std::transform(m->decoder->logits(), m->decoder->logits() + m->vocab, logits, bf16_value);
+            m->last_positions = n;
+            return;
+        }
+    }
     Qwen4Decoder::PromptPrefix prefix(*m->decoder);
     for (int j = 0; j < n; j += kForwardWidth) {
         DecodeTokenReport report;
@@ -311,13 +334,7 @@ void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, 
         } else if (!m->decoder->forward(input, count, chosen, report, why)) {
             throw std::runtime_error(why);
         }
-        m->hits += report.hits + report.prefetch_hits;
-        m->misses += report.demand_misses;
-        m->seconds[kNgram] += report.row_wait_us * 1e-6;
-        m->seconds[kRouter] += (report.select_us + report.lookup_us) * 1e-6;
-        m->seconds[kExpertRead] += report.read_wait_us * 1e-6;
-        m->seconds[kCompute] += (report.batch_us + report.encode_us) * 1e-6;
-        m->seconds[kHead] += report.head_us * 1e-6;
+        account(report);
         for (int c = 0; c < count; ++c) {
             if (m->dump || m->dump_routes) write_dumps(m, c);
             const int index = j + c - (n - rows);
