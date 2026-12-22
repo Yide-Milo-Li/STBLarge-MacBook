@@ -49,6 +49,19 @@ inline std::vector<double> shape(const std::vector<std::vector<double>> &sec) {
     return ms;
 }
 
+// The least-squares straight line through the table ms (kWidths values): from the measured values alone, for any model. A width's
+// milliseconds carry what the few texts it was measured on read (other experts, the drive), which moves single steps; the line
+// averages that out. ms never falls (shape, parse), so neither does the line; ms itself when the line is not > 0 at 1 position.
+inline std::vector<double> straight(const std::vector<double> &ms) {
+    const int n = kWidths;
+    const double mid = (n - 1) / 2.0;
+    double mean = 0, sxy = 0, sxx = 0;
+    for (int i = 0; i < n; i++) mean += ms[i] / n, sxy += (i - mid) * ms[i], sxx += (i - mid) * (i - mid);
+    std::vector<double> v;
+    for (int i = 0; i < n; i++) v.push_back(mean + sxy / sxx * (i - mid));
+    return v[0] > 0 ? v : ms;
+}
+
 // The key: the machine (core/calib.cu calib_key: host | drive | GPU), the model (its recipe, its checkpoint directory) and the
 // engine library (its file's crc32c and bytes); quotes, backslashes and line ends left out (it is a JSON key).
 inline std::string key(const std::string &machine, const std::string &recipe, const std::string &ckpt, uint32_t lib_crc, uint64_t lib_bytes) {

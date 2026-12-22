@@ -2,7 +2,7 @@
   - core/verify_table.h (a C++ driver built against it): the table from the measured forwards (per width the median, then the
     least-squares non-decreasing fit to the medians), its verify.json entry written and read back, the entries of other keys
     kept, entries refused when they are of another version, short, or not non-decreasing; the key changes with the machine, the
-    checkpoint directory and the library, and holds no quote, backslash or line end.
+    checkpoint directory and the library, and holds no quote, backslash or line end; the straight line through a table.
   - stbl/run.py: drafts_to_verify picks the draft count with the least expected seconds per token under the table (against every
     count tried); a table with steeper steps verifies no more drafts; batch_share is the table for one request, and a batched round's
     members' seconds for the columns they take add up to the table's seconds of all the columns.
@@ -74,6 +74,11 @@ int main() {
            key0 != key("spark | 259:2 DRIVE | GPU", "deepseek_v41", "/m/DeepSeek", 0xabcdef01u, 123457u),
            key0 != key("spark | 259:2 DRIVE | GPU", "deepseek_v41", "/m/DeepSeek-1017", 0xabcdef01u, 123456u),
            key0 != key("other | 259:2 DRIVE | GPU", "deepseek_v41", "/m/DeepSeek", 0xabcdef01u, 123456u));
+    // the straight line: through the 8 widths; a table whose line is below 0 at 1 position stays
+    const std::vector<double> stair{160, 300, 430, 460, 640, 680, 920, 920}, l8 = straight(stair), cliff{1, 1, 1, 1, 1, 1, 1, 100};
+    printf(", \"line_cliff\": %d, \"line8\": [", straight(cliff) == cliff);
+    for (int i = 0; i < kWidths; i++) printf("%s%.6f", i ? ", " : "", l8[i]);
+    printf("]");
     // merged: two other entries kept, this key's old entry replaced
     std::vector<double> old(ms);
     for (double &x : old) x *= 2;
@@ -112,6 +117,9 @@ def header():
           {k: d[k] for k in d if k.startswith("refuse")})
     check("key.clean_and_distinct", all(d[k] == 1 for k in ("key_clean", "key_lib", "key_bytes", "key_ckpt", "key_machine")),
           {k: d[k] for k in d if k.startswith("key_")})
+    # by hand: the mean of 160 300 430 460 640 680 920 920 is 563.75, the slope 4675 / 42
+    line8 = [563.75 + 4675 / 42 * (i - 3.5) for i in range(8)]
+    check("draft_line.least_squares", d["line_cliff"] == 1 and all(abs(x - y) < 1e-5 for x, y in zip(d["line8"], line8)), f"{d['line8']}")
     mj, me = json.loads(d["merged"]), json.loads(d["merged_empty"])
     check("file.merged", list(mj) == ["other A", "other B", d["key"]] and mj[d["key"]]["verify_ms"] == mj["other A"]["verify_ms"]
           and mj["other B"]["prompt"] == 64 and list(me) == [d["key"]], d["merged"])
