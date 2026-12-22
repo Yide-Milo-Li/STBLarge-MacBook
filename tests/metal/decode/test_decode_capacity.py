@@ -1,5 +1,4 @@
-"""Host test of run_decode_capacity.py's options for a session with every expert resident,
-against a stand-in for the decode tool that prints what decode prints.
+"""Host tests of the standalone decode and paired ABI capacity scans.
 
 Usage: test_decode_capacity.py --tmp DIR
 """
@@ -161,7 +160,7 @@ def main():
         print(f"{failures} of {checks} checks failed", file=sys.stderr)
         return 1
     print(f"decode capacity script tests passed ({checks} checks)")
-    return 0
+    return subprocess.run([sys.executable, "-B", os.path.join(HERE, "test_capacity_scan.py")]).returncode
 
 
 if __name__ == "__main__":

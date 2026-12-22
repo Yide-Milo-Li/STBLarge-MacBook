@@ -5,8 +5,13 @@ memory did meanwhile, to find the largest capacity the machine holds with the wh
                          --capacities 6857 6144 ... --json OUT [--warm-seconds 120] [--max-seconds 1800]
                          [--hog BIN --hog-gib 8] [--forced N] [--args "further options of decode"]
   run_decode_capacity.py ... --experts 10240 --fractions 1 0.67 0.4 0.2 [--most-slots N] [--warm-positions N]
+  run_decode_capacity.py --lib LIB --ckpt DIR --ids FILE --capacities N ... --json OUT
+                         [--contexts 4096 8192 16384 32768] [--prefetch-fill] [--plan-only]
 
-Each capacity is one run of tests/metal/decode/decode.cpp in its time mode. vm_stat and
+With --lib, scan the Metal ABI with MTP off and on in separate processes. Each run fills its
+context unless --tokens limits the probe. See docs/metal/phase5-capacity.md for the fit criteria.
+
+With --decode each capacity is one run of tests/metal/decode/decode.cpp in its time mode. vm_stat and
 vm.swapusage are sampled every five seconds (macOS; elsewhere the samples are empty). A run's
 counters are reported from its start and from --warm-seconds in, when the cache has filled: a
 capacity fits when nothing was compressed or swapped out after that point. With --hog, mem_hog
@@ -44,7 +49,7 @@ def output(cmd):
         return ""
 
 
-def sample():
+def sample(pressure=False):
     """The system's memory counters now. Empty where vm_stat does not exist."""
     text = output(["vm_stat"])
     out = {}
@@ -52,9 +57,16 @@ def sample():
         m = re.search(re.escape(label) + r":\s+(\d+)", text)
         if m:
             out[key] = int(m.group(1))
-    swap = re.search(r"used = ([0-9.]+)M", output(["sysctl", "-n", "vm.swapusage"]))
+    swap = re.search(r"used\s*=\s*(\d+(?:[.,]\d+)?)M", output(["sysctl", "-n", "vm.swapusage"]))
     if swap:
-        out["swap_used_mb"] = float(swap.group(1))
+        out["swap_used_mb"] = float(swap.group(1).replace(",", "."))  # sysctl uses the locale's decimal sign
+    if pressure:
+        page = re.search(r"page size of (\d+) bytes", text)
+        if page:
+            out["page_bytes"] = int(page.group(1))
+        level = output(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"]).strip()
+        if level.isdigit():
+            out["pressure_level"] = int(level)
     return out
 
 
@@ -123,27 +135,47 @@ def run_capacity(args, capacity):
     return report
 
 
-def main():
+def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--decode", required=True)
-    p.add_argument("--kernels", nargs=3, required=True)
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--decode")
+    mode.add_argument("--lib", type=Path, help="Metal C API library for a paired MTP scan")
+    p.add_argument("--kernels", nargs=3)
     p.add_argument("--ckpt", required=True)
     p.add_argument("--ids", required=True)
-    p.add_argument("--tokens", type=int, required=True)
-    p.add_argument("--context", type=int, default=8192)
+    p.add_argument("--tokens", type=int)
+    p.add_argument("--context", type=int)
+    p.add_argument("--contexts", type=int, nargs="+", help="ABI contexts, default 4096 8192 16384 32768")
+    p.add_argument("--prefetch-fill", action="store_true", help="reserve and enable one shared ABI prefetch round")
+    p.add_argument("--plan-only", action="store_true", help="write ABI estimates without opening the library")
     p.add_argument("--forced", type=int, default=0)
     p.add_argument("--capacities", type=int, nargs="+")
     p.add_argument("--experts", type=int, default=0, help="the model's main experts: a capacity that holds them all preloads")
     p.add_argument("--fractions", type=float, nargs="+", help="capacities as shares of --experts")
     p.add_argument("--most-slots", type=int, default=0, help="skip the capacities above this")
     p.add_argument("--warm-positions", type=int, default=0, help="count the demand misses from this position on")
-    p.add_argument("--warm-seconds", type=float, default=120.0)
+    p.add_argument("--warm-seconds", type=float, help="default 120 for --decode, 0 for --lib")
     p.add_argument("--max-seconds", type=float, default=1800.0)
     p.add_argument("--args", default="")
     p.add_argument("--hog")
     p.add_argument("--hog-gib", type=float, default=0.0)
     p.add_argument("--json", type=Path, required=True)
-    args = p.parse_args()
+    args = p.parse_args(argv)
+    if args.lib:
+        if not args.capacities or args.fractions or args.experts or args.kernels or args.context is not None or (
+                args.forced or args.warm_positions or args.args or args.hog or args.hog_gib):
+            p.error("--lib needs --capacities and does not accept standalone decode options")
+        from capacity_scan import scan
+        try:
+            return scan(args, sample, output, growth)
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            p.error(str(exc))
+    if not args.kernels or args.tokens is None or args.contexts or args.prefetch_fill or args.plan_only:
+        p.error("--decode needs --kernels and --tokens and does not accept ABI scan options")
+    if args.context is None:
+        args.context = 8192
+    if args.warm_seconds is None:
+        args.warm_seconds = 120.0
     if bool(args.capacities) == bool(args.fractions) or (args.fractions and not args.experts):
         p.error("give --capacities, or --fractions with --experts")
     if args.fractions:
