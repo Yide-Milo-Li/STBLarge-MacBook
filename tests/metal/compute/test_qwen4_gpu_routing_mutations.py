@@ -15,6 +15,10 @@ BASE = ROOT / "stbl/metal/compute/kernels.metal"
 ROUTING = ROOT / "stbl/models/qwen4_moe/metal/kernels_qwen4_routing.metal"
 
 CASES = (
+    ("exp-ulp", "scores[e] = precise::exp(x - largest);",
+     "scores[e] = as_type<float>(as_type<uint>(precise::exp(x - largest)) - (e & 1u));", "fp32_bits"),
+    ("span-limit", "kMinExpArg = -80.0f;", "kMinExpArg = -80.5f;", "count_or_status"),
+    ("span-scan", "if (x < smallest) smallest = x;", "smallest = x;", "count_or_status"),
     ("tie-membership", "value == best && other < id", "value == best && other > id", "union"),
     ("torch-order", "scores[a] > scores[b]", "scores[a] >= scores[b]", "union"),
     ("rank-tree", "selected += simd_shuffle_xor(selected, h)",
@@ -22,7 +26,7 @@ CASES = (
     ("one-bit", "routes[2u * i + 1u] = rows[2u * i + 1u];",
      "routes[2u * i + 1u] = rows[2u * i + 1u] ^ 1u;", "fp32_bits"),
     ("slot", "routes[2u * i] = slot;", "routes[2u * i] = 0;", "rank_slot"),
-    ("bad-column", "0x80000000u | (i / p.k)", "0x80000000u", "count_or_status"),
+    ("bad-column", "| (i / p.k);", ";", "count_or_status"),
 )
 
 

@@ -1,7 +1,10 @@
+#include <cfloat>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <map>
 
 #include "qwen4_gpu_routing_cases.h"
 
@@ -17,6 +20,7 @@ using namespace qwen4_routing_test;
 
 struct Differences {
     size_t status = 0, ids = 0, slots = 0, weights = 0;
+    std::map<std::string, size_t> fixtures;  // differing words by fixture name
     bool ok() const { return !status && !ids && !slots && !weights; }
 
     void compare(const Case &test, const Packet &expected, const Packet &actual, bool report = true) {
@@ -27,6 +31,7 @@ struct Differences {
                              field, i, expected[word], actual[word]);
             }
             ++count;
+            ++fixtures[test.name];
         };
         REQUIRE(actual.size() == test.shape.packet_words());
         if (actual[0] != expected[0]) mismatch(status, "count/rejection", 0, 0);
@@ -61,15 +66,17 @@ void host_checks() {
     }
     REQUIRE(diff.status == 1 && diff.ids == 1 && diff.slots == 1 && diff.weights == 1);
 
-    // A zero route weight must stay positive zero even though -0 == +0.
-    tied.logits[0] = 0x7f7f;
-    Packet extreme = reference(tied);
-    size_t zero = 1 + tied.shape.pairs() + 3;
-    REQUIRE(extreme[zero] == 0);
-    Packet changed = extreme;
-    changed[zero] = 0x80000000u;
-    diff.compare(tied, extreme, changed, false);
-    REQUIRE(diff.weights == 2);
+    // The reason for a rejection is part of the packet too.
+    Case wide{"mutations", {1, 32, 1}, std::vector<uint16_t>(32), kGpuRouteRejected | kGpuRouteUnderflow};
+    wide.logits[31] = f32_to_bf16_rne(-80.5f);
+    const Packet rejected = reference(wide);
+    Packet changed(wide.shape.packet_words());
+    changed[0] = rejected[0] ^ kGpuRouteUnderflow;
+    diff.compare(wide, rejected, changed, false);
+    REQUIRE(diff.status == 2 && diff.fixtures.at("mutations") == 5);
+
+    // The accepted span keeps the smallest score of the largest row normal.
+    REQUIRE(std::exp(kGpuRoutingMinExpArg) / float(kMaxRouterExperts) > 1.25f * FLT_MIN);
 }
 
 #ifdef QWEN4_ROUTING_DEVICE
@@ -175,6 +182,9 @@ int main(int argc, char **argv) try {
     std::printf("cases=%zu mismatches count_or_status=%zu union=%zu rank_slot=%zu fp32_bits=%zu\n",
                 fixtures.size(), diff.status, diff.ids, diff.slots, diff.weights);
     if (!diff.ok()) {
+        // Fixtures with equal logits need no accurate exp. Differences there
+        // point at selection, ordering or the union instead of device math.
+        for (const auto &f : diff.fixtures) std::printf("differs fixture=%s words=%zu\n", f.first.c_str(), f.second);
         std::cerr << "GPU routing parity failed. Keep CPU selection.\n";
         return 1;
     }

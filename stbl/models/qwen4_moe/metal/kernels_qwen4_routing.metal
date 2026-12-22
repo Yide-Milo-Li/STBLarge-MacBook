@@ -7,8 +7,12 @@ struct RoutingParams {
     uint columns, experts, k;
 };
 
+// Mirrors kGpuRoutingMinExpArg in gpu_routing.h, where the bound is derived.
+constant float kMinExpArg = -80.0f;
+
 // One 32-lane group per position. Rows contain (expert, FP32 weight bits)
-// pairs. An out-of-range first expert rejects the entire window.
+// pairs. An out-of-range first expert rejects the entire window: p.experts
+// for nonfinite values, p.experts + 1 for a possible underflow.
 kernel void qw_route_rows(device const ushort *logits [[buffer(0)]],
                           device uint *rows [[buffer(1)]],
                           constant RoutingParams &p [[buffer(2)]],
@@ -20,20 +24,29 @@ kernel void qw_route_rows(device const ushort *logits [[buffer(0)]],
     device uint *row = rows + col * p.k * 2u;
 
     uint bad = 0;
-    float largest = -INFINITY;
+    float largest = -INFINITY, smallest = INFINITY;
     for (uint e = lane; e < p.experts; e += 32u) {
         uint bits = uint(input[e]) << 16;
         bad |= uint((bits & 0x7f800000u) == 0x7f800000u);
         float x = as_type<float>(bits);
         if (x > largest) largest = x;
+        if (x < smallest) smallest = x;
     }
     for (uint h = 16; h; h >>= 1) {
         bad |= simd_shuffle_xor(bad, h);
         float other = simd_shuffle_xor(largest, h);
         if (other > largest) largest = other;
+        other = simd_shuffle_xor(smallest, h);
+        if (other < smallest) smallest = other;
     }
     if (bad) {
         if (!lane) row[0] = p.experts;
+        return;
+    }
+    // The device flushes FP32 subnormals and the CPU keeps them. Refuse the
+    // row before one can change a tie, a rank or the sum.
+    if (smallest - largest < kMinExpArg) {
+        if (!lane) row[0] = p.experts + 1u;
         return;
     }
 
@@ -48,8 +61,7 @@ kernel void qw_route_rows(device const ushort *logits [[buffer(0)]],
     for (uint e = lane; e < p.experts; e += 32u)
         scores[e] = precise::divide(scores[e], sum);
 
-    // Each lane owns up to 32 candidates. Pick the lowest ID on ties,
-    // including ties between zero scores after underflow.
+    // Each lane owns up to 32 candidates. Pick the lowest ID on ties.
     uint taken = 0;
     for (uint r = 0; r < p.k; ++r) {
         uint id = p.experts;
@@ -126,8 +138,9 @@ kernel void qw_route_union(device const uint *rows [[buffer(0)]],
                            constant RoutingParams &p [[buffer(2)]]) {
     uint pairs = p.columns * p.k;
     for (uint i = 0; i < pairs; ++i) {
-        if (rows[2u * i] >= p.experts) {
-            packet[0] = 0x80000000u | (i / p.k);
+        uint id = rows[2u * i];
+        if (id >= p.experts) {
+            packet[0] = 0x80000000u | (id > p.experts ? 0x40000000u : 0u) | (i / p.k);
             return;
         }
     }

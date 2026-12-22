@@ -26,8 +26,17 @@ static_assert(kForwardWidth == 8 && kMaxRouterExperts == 1024 && kMaxRoutedExper
 // Packet words after wait(): count, pairs() first-use IDs (zero padded),
 // then (union slot, FP32 weight bits) for each position and rank. If the
 // high bit of count is set, the low bits name the first rejected position
-// and the rest of the packet is undefined.
+// and the rest of the packet is undefined. kGpuRouteUnderflow is also set
+// when that position is finite but spans more than kGpuRoutingMinExpArg.
 inline constexpr uint32_t kGpuRouteRejected = 0x80000000u;
+inline constexpr uint32_t kGpuRouteUnderflow = 0x40000000u;
+
+// The smallest accepted (logit - largest logit) in a position. Metal may
+// flush subnormals that select_routes keeps. exp(-80) exceeds 2^-116 and at
+// most 1024 scores, none above 1, enter the sum. Every exp, probability and
+// weight therefore stays a normal FP32 value, with room for a few ULP of
+// device error. Route a rejected window on the CPU.
+inline constexpr float kGpuRoutingMinExpArg = -80.0f;
 
 // Experimental only. Load kGpuRoutingLibrary once, keep all three buffers
 // distinct and discard the batch on failure. Check against select_routes

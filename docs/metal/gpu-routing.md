@@ -28,7 +28,8 @@ The timing lines give mean microseconds per window. `encode` covers
 completion. `gpu` is the device interval inside that wait. `readback` is
 the CPU copy from the shared packet after completion. Buffer allocation,
 logit upload and CPU verification are outside these intervals. The test
-does not time projection, cache acquisition or decode.
+does not time CPU selection, projection, cache acquisition or decode, so
+its numbers alone do not show a speedup.
 
 ## Data and ordering
 
@@ -52,28 +53,45 @@ in multiples of 32. K ranges from 1 to 8. Qwen4 uses 256 experts and K = 8.
 For N = positions × K, scratch uses 2N 32-bit words. Readback uses 1 + 3N
 words, independent of the number of experts. Word zero gives the unique
 count, followed by N expert IDs padded with zeros, then N pairs of union
-slot and raw FP32 weight bits. A high bit in word zero rejects the whole
-window. Its low bits give the first invalid position, starting at zero.
-Ignore all other words on rejection.
+slot and raw FP32 weight bits. Bit 31 in word zero rejects the whole
+window. Its low bits give the first rejected position, starting at zero.
+Ignore all other words on rejection and route the window on the CPU.
+
+A position is rejected for a nonfinite logit, or with bit 30 also set when
+its smallest logit is more than 80 below its largest. The CPU accepts such
+finite rows. The [M5 Pro flushes subnormals](phase4-dense.md) and the CPU
+keeps them, which can change a tie at the cutoff and so the selected
+experts. Within the limit, every exponential, probability and weight is a
+normal FP32 value for up to 1024 experts.
 
 ## Evidence and acceptance
 
 The harness compares every valid word with a packet built by CPU
 `select_routes` and `forward_routes`. A difference in count, first-use ID,
-rank slot or any weight bit exits with status 1. Nonfinite fixtures must
-report the same first rejection. Setup and dispatch errors exit with status 2.
-The first mismatches show the fixture, shape, field index and hexadecimal
-words. Slot and weight indices are flattened as position × K + rank.
+rank slot or any weight bit exits with status 1. A rejected fixture must
+report the expected position and reason. Setup and dispatch errors exit with
+status 2. The first mismatches show the fixture, shape, field index and
+hexadecimal words. Slot and weight indices are flattened as position × K +
+rank. A failed run also lists the differing words per fixture. The `equal`
+and `signed-zero-and-subnormal` fixtures only take the exponential of zero
+or of a negligible difference, so an error there points at selection,
+ordering or the union.
 
-On x86-64 Ubuntu 24.04 under WSL, GCC 13.3 ran 120 synthetic cases through
+On x86-64 Ubuntu 24.04 under WSL, GCC 13.3 ran 160 synthetic cases through
 a local CPU dispatcher and a simulator compiling the two shader functions
-as C++. The cases include equal logits, signed zeros, cutoff ties,
-underflow, nonfinite inputs, shared experts and disjoint windows. All
-packets matched. Five host packet mutations and six shader mutations were
-detected. The simulator uses host math for exponentiation and division.
-This evidence covers indexing, ordering and the parity check only.
+as C++. The cases include equal logits, signed zeros, cutoff ties, the
+widest accepted span, underflow and nonfinite rejections, shared experts
+and disjoint windows. All packets matched, both with gradual underflow and
+with the shader code running under FTZ and DAZ. Five host packet mutations
+and nine shader mutations were detected. One of them moves the exponential
+of every odd expert by one ULP. The simulator uses host math for
+exponentiation and division. This evidence covers indexing, ordering,
+subnormal handling and the parity check only.
 
 Apple GPU compilation, FP32 parity and performance remain unverified.
-Device exponentiation, division or subnormal handling can change a rank
-or a weight bit. Keep the CPU result authoritative even when a difference
-would disappear at BF16 precision.
+On the M5 Pro, sigmoid and SiLU were up to
+[2 ULP](phase4-dense.md) from the host, so expect `exp` alone to differ for
+some logits and the FP32 weight check to fail there. The gate has no
+tolerance for this. The mutation target needs a clean baseline and cannot
+run until the weights match. Keep the CPU result authoritative even when a
+difference would disappear at BF16 precision.
