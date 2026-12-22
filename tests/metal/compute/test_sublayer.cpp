@@ -1885,6 +1885,69 @@ void check_mc_projection(const Dispatcher &disp, const ReadyProjection &a, int r
           !disp.commit(batch, err), name, "panel scratch overlapping output accepted");
 }
 
+// Two route sets over twelve experts. With more than top_k experts active, run_moe_batch gathers
+// the routed inputs into rows of their own. A column on its own has eight and reads its input
+// directly, so those runs are the reference: a tile limit of one gathers too and would repeat a
+// wrong gather.
+void check_gathered_routes(const Dispatcher &disp, const DeviceLayer &layer, const ExpertSet &experts) {
+    constexpr const char *name = "gathered_routes";
+    constexpr auto model = kQwen4MoeSublayerShape.routed;
+    const auto &slots = experts.f11_global.slots;
+    // The experts of one set see 19 or 18 columns, those of both sets 37. All of them end in a
+    // padded tile, and the rows pass the 256 that one part of the parallel copy takes.
+    constexpr uint32_t cols = 37;
+    const uint32_t rows = disp.has_intermediate_mc_widths() ? 4 * 24 + 4 * (32 + 6) + 4 * 24 : 4 * 32 + 4 * (32 + 8) + 4 * 32;
+    constexpr uint64_t bytes = 2ull * model.hidden, gate_up = 4ull * model.inter;
+    if (slots.size() < 12) return fail(name, "the fixture needs twelve experts");
+    ComputeError err;
+    DeviceBuffer input;
+    if (!disp.alloc_shared(cols * bytes, input, err)) return fail(name, err.format());
+    std::vector<RouteSelection> routes(cols);
+    for (uint32_t c = 0; c < cols; ++c) {
+        const auto column = make_dense_bf16_vec(model.hidden, 0x6a7e00ull + c, 0.125f);
+        memcpy(bytes_of(input) + c * bytes, column.data(), bytes);
+        routes[c].top_k = model.top_k;
+        for (uint32_t r = 0; r < model.top_k; ++r) {
+            routes[c].expert_ids[r] = slots[(c % 2 ? 4 : 0) + (r + c) % 8].expert_id;
+            routes[c].weights[r] = 0.25f / static_cast<float>(r + 1);
+        }
+    }
+    const auto run = [&](uint32_t first, uint32_t n, uint32_t limit, MoeBatchWorkspace &ws) {
+        const std::vector<RouteSelection> recorded(routes.begin() + first, routes.begin() + first + n);
+        const MoeBatchRequest req{&layer.router, &layer.shared, slots.data(), static_cast<uint32_t>(slots.size()),
+                                  &input, input.slice(first * bytes, n * bytes), n, &recorded, limit};
+        if (!run_moe_batch(disp, req, ws, err)) return false;
+        g_submissions += ws.submissions;
+        return true;
+    };
+    MoeBatchWorkspace wide, narrow;
+    if (!run(0, cols, 32, wide) || !run(0, cols, 1, narrow)) return fail(name, err.format());
+    CHECK(wide.active_experts == 12 && wide.grouped_rows == rows && narrow.active_experts == 12 &&
+              narrow.grouped_rows == cols * model.top_k,
+          name, "unexpected gather schedule");
+    const auto routes_of = [](const MoeBatchWorkspace &ws) {
+        return reinterpret_cast<const RouteResultDevice *>(bytes_of(ws.storage) + ws.routes.offset_bytes);
+    };
+    for (uint32_t c = 0; c < cols; ++c) {
+        MoeBatchWorkspace alone;
+        if (!run(c, 1, 32, alone)) return fail(name, err.format());
+        CHECK(alone.active_experts == 8, name, "a single column must read its input directly");
+        for (const MoeBatchWorkspace *ws : {&wide, &narrow}) {
+            const std::string where = std::string(ws == &wide ? "tiles" : "single rows") + ", column " + std::to_string(c);
+            CHECK(!memcmp(bytes_of(ws->storage) + ws->outputs.offset_bytes + c * bytes,
+                          bytes_of(alone.storage) + alone.outputs.offset_bytes, bytes),
+                  name, "output mismatch in " + where);
+            for (uint32_t r = 0; r < model.top_k; ++r) {
+                const uint32_t a = routes_of(*ws)[c].slot_indices[r], b = routes_of(alone)[0].slot_indices[r];
+                if (a >= ws->grouped_rows || b >= alone.grouped_rows ||
+                    memcmp(bytes_of(ws->storage) + ws->routed_gu.offset_bytes + a * gate_up,
+                           bytes_of(alone.storage) + alone.routed_gu.offset_bytes + b * gate_up, gate_up))
+                    return fail(name, "gate/up mismatch in " + where + ", rank " + std::to_string(r));
+            }
+        }
+    }
+}
+
 void check_resident_paths(const Dispatcher &disp, const DeviceLayer &layer, ExpertSet &experts,
                           const std::vector<uint16_t> &x, const SublayerRun &ref) {
     constexpr const char *name = "resident_paths";
@@ -3901,6 +3964,7 @@ int main(int argc, char **argv) {
                     }
                 }
                 check_resident_paths(disp, layer, big, x, bf16);
+                if (si == 0) check_gathered_routes(disp, layer, big);
                 check_chain(disp, layer, big, x);
             }
             const float dev_sig = fixtures::traced_sig_f32(bf16);
