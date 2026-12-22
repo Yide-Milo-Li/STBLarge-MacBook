@@ -216,7 +216,10 @@ struct PfHostTop {
             q.push_back({e, std::move(f)});
         }
         cv.notify_one();
-        if (!th.joinable()) th = std::thread([this] { loop(); });
+        if (!th.joinable()) try {
+                th = std::thread([this] { loop(); });
+            } catch (const std::system_error &) {  // (a limit on threads: the next add tries again, else wait() runs them)
+            }
     }
     void loop() {
         for (;;) {
@@ -246,6 +249,7 @@ struct PfHostTop {
         }
         cv.notify_one();
         if (th.joinable()) th.join();
+        else loop();
         if (err) std::rethrow_exception(err);
     }
     ~PfHostTop() {
@@ -399,6 +403,8 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     // a forward that threw left the recipe's host history (Engram) ahead of m->pos: cut it back before this pass appends
     m->recipe->quiesce(m);
     if (m->state.hist && m->state.hist->size() > (size_t)P0) m->state.hist->resize(P0);
+    PfReader rd;  // before the row reads: they write into the pass's pinned memory, so nothing may throw past pf_end once they run
+    rd.th = std::thread(pf_reader_loop, m, &rd);
     try {  // the stream's initial value, the recipe's row reads started
         m->recipe->pf_begin(m, p, tokens, n);
     } catch (...) {
@@ -421,8 +427,6 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     std::deque<Stale> stale;
     auto avail = [&] { return pool_free.size() + stale.size() + (size_t)pool_left; };
     std::unordered_map<uint64_t, std::pair<int, std::shared_ptr<PfReader::Job>>> pooled;  // key -> (slot, read)
-    PfReader rd;
-    rd.th = std::thread(pf_reader_loop, m, &rd);
     const PfReadFail rf = pf_read_fail();
     long rf_n = 0;  // (its demand reads so far)
     bool pf_remote = false;  // cluster support: this pass is split, so the worker computes the routed experts it holds

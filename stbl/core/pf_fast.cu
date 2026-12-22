@@ -216,9 +216,7 @@ std::future<void> pff_row_batch_dedup(const RowBatch &b, std::atomic<uint8_t> *d
             }
             free(bounce);
         };
-        std::vector<std::thread> pool;
-        for (int t = 0; t < b.threads; t++) pool.emplace_back(work);
-        for (auto &t : pool) t.join();
+        run_pool(b.threads, work);
         g_pff_rows_asked += asked.load(), g_pff_rows_read += nread.load();
         if (!ok) throw std::runtime_error("row read failed");
     });
@@ -1459,10 +1457,8 @@ bool pff_emb_rows(stbl_model *m, const int *tokens, int n, uint8_t *dst) {
         for (int j; ok && (j = next++) < n;)
             if (!row_read(m->emb, (uint64_t)tokens[j], dst + (size_t)j * row)) ok = false;
     };
-    std::vector<std::thread> pool;
     const int th = std::min(16, (n + 15) / 16);
-    for (int t = 0; t < th; t++) pool.emplace_back(work);
-    for (auto &t : pool) t.join();
+    run_pool(th, work);
     static bool said = false;
     if (!said) fprintf(stderr, "stbl: STBL_PF_PARTS y: %d embedding rows on %d threads (said once)\n", n, th);
     said = true;

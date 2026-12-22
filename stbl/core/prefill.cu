@@ -355,6 +355,15 @@ struct PfReader {
     bool stop = false;
     std::thread th;
     std::atomic<uint64_t> reads{0};
+    ~PfReader() {  // (a pass that threw before its reads began)
+        if (!th.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv.notify_one();
+        th.join();
+    }
 };
 
 void pf_reader_loop(stbl_model *m, PfReader *r) {

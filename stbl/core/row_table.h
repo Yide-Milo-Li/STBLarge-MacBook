@@ -33,6 +33,19 @@ struct RowBatch {
     const uint8_t *skip = nullptr;  // optional [n] mask: non-zero positions skip SSD row reads (vision tokens)
 };
 
+// work() on n threads until every one returns; under a limit on threads on those that start, or on this one when none does. work takes its
+// items from a shared counter, so any number of threads does all of them.
+template <class F>
+void run_pool(int n, F &work) {
+    std::vector<std::thread> pool;
+    try {
+        for (int t = 0; t < n; t++) pool.emplace_back(work);
+    } catch (const std::system_error &) {
+        if (pool.empty()) work();
+    }
+    for (auto &t : pool) t.join();
+}
+
 // A ring read of whole O_DIRECT blocks, and where its bytes go once it has completed.
 struct RowCopy {
     uint8_t *dst;
