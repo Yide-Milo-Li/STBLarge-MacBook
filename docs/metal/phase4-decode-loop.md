@@ -1,5 +1,9 @@
 # Phase 4.1.6 and 4.1.7 — the decode loop on the device
 
+For later work on the same device, see the [post-merge comparison](m5pro-integration.md),
+the [attention report](m5pro-attention.md) and the [compute and cache comparison](m5pro-compute-cache.md).
+The timings and reference comparisons below describe the original loop.
+
 **Qwen4-35B-A3B decodes token by token on Apple M5 Pro, and every operation of every checked position matches the ordered host reference.** 299 positions of the check 1 prompt (43 prompt tokens and 256 generated ones) ran with the routed experts streamed from the F11 store. 100 positions were checked operation by operation: 2.65 billion values, none unexplained. Four runs with another kernel pair, cache capacity, reader count and prefetch gave the same tokens and the same logits bit for bit.
 
 **The tokens are the device's own, not the host decode's.** The device's `exp` is one ULP from the host's in places. The first vector that differs is one word of a GDN layer's output at position 2. From there the two runs drift apart: the device predicts the same token as the host decode at 269 of 299 positions, and it leaves the Transformers capture at the fifth generated token. The host decode agreed with that capture on all eight. This was expected of any second implementation. The [decode report](phase4-m5pro-decode.md) classifies that token.

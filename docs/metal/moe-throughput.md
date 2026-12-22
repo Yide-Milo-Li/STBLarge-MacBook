@@ -17,6 +17,12 @@ The [dependent L38 case](moe-chain.md#l38-rounding-and-recovery) reproduced a BF
 
 ## Independent request batching
 
+The [M5 Pro comparison](m5pro-compute-cache.md#independent-requests)
+measures the change in tile widths and F11 threadgroup shape against
+the previous grouped path. It holds the inputs and queue sizes fixed across
+builds. See the [integrated decoder results](m5pro-integration.md) for
+single-sequence throughput.
+
 [MoeRequestBatcher](../../stbl/models/qwen4_moe/metal/moe_requests.h) collects one hidden vector per independent request at the same resident layer. It uses the existing dynamic [run_moe_batch](../../stbl/models/qwen4_moe/metal/moe_batch.cpp) implementation. Each group computes new router logits, selects all eight experts on the host, groups by expert and gathers in rank order. The normal single-position and replay paths are unchanged.
 
 Use one queue per worker and resident layer. Keep the dispatcher and the underlying weight buffers alive and immutable. The caller owns scheduling and backpressure.
@@ -57,8 +63,8 @@ Keep this result separate from the full-suite snapshot. The shader, dispatch cod
 
 ## Hot expert BF16 cache
 
-**Retired.** The updated grouped path was faster with packed weights in
-all 18 comparisons after setup. The decoder never used this per-queue
+**Retired.** The [updated grouped path](m5pro-compute-cache.md#independent-requests)
+was faster with packed weights in all 18 comparisons after setup. The decoder never used this per-queue
 experiment. Revision `799121a` preserves its code, `bench-hot-cache`
 target, verification cases and report checker.
 
