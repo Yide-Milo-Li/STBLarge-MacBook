@@ -39,8 +39,8 @@
 
 namespace stbl::models::qwen4_moe::metal {
 
-// Where every main expert's slot is in the store, read once from the store's catalog so that a
-// lookup under the cache's lock is an array index.
+// Where the slot of every main expert, and of every MTP expert if they are included, is in the
+// store, read once from the store's catalog so that a lookup under the cache's lock is an array index.
 class StoreSlotCatalog final : public stbl::metal::cache::SlotCatalog {
 public:
     struct Block {
@@ -172,9 +172,9 @@ public:
                      std::vector<ReadyExpertSlot> &out,
                      std::string &error) const;
 
-    // Loads every main expert, top_k of a layer at a time, and returns once all are ready. With a
-    // cache that holds them all nothing is evicted afterwards, so no later lookup misses. Refuses
-    // a capacity below the store's expert count. Fails on the first load that fails or takes
+    // Loads every expert of the catalog, top_k of a layer at a time, and returns once all are ready.
+    // With a cache that holds them all nothing is evicted afterwards, so no later lookup misses.
+    // Refuses a capacity below the catalog's expert count. Fails on the first load that fails or takes
     // longer than timeout_ms (below 0: no limit), naming it; what was loaded before stays cached.
     // Call it while no lease is out.
     bool load_all(int64_t timeout_ms, LoadAllReport &report, std::string &error);

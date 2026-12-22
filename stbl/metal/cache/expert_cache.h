@@ -25,9 +25,10 @@
 // only when all of that succeeded; otherwise it returns to the free list and every lookup waiting
 // on it fails with a message naming the key, the stage, the file and the offset.
 //
-// Thread safety: every method may be called from any thread. The binder and the byte source are
-// called from the reader threads, without the cache's lock, for several slots at once. The catalog
-// is called under the lock and must not call back into the cache.
+// Thread safety: every method may be called from any thread. The binder and the byte source's reads
+// are called from the reader threads, without the cache's lock, for several slots at once. The
+// catalog, and the byte source's name for the message of a failed load, are called under the lock
+// and must not call back into the cache.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -196,8 +197,9 @@ public:
     ExpertCache &operator=(const ExpertCache &) = delete;
 
     // Looks up 1..top_k distinct keys of one layer, in rank order, into an empty lease. Returns at
-    // once: the slots may still be loading. Refuses a key outside the key space (any group but 0
-    // included), and fails when a miss finds no slot to take; the lease is then left empty.
+    // once: the slots may still be loading. Refuses a key outside the key space (group 1 included in
+    // a cache without MTP layers), and fails when a miss finds no slot to take; the lease is then left
+    // empty.
     bool acquire(const ExpertKey *keys, uint32_t count, RouteLease &lease, std::string &error);
     // Blocks until every slot of the lease is ready, a load failed, or timeout_ms passed (below 0:
     // no limit). After kFailed the lease must still be released.
