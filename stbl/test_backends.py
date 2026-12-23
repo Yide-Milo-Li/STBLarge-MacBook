@@ -317,7 +317,8 @@ def refused(lib, given, system, **kw):
 
 s = refused("/x/custom.so", ["--reserve 4", "STBL_CACHE_MAX_GIB=20"], "Darwin", instead="--experts N")
 check("Metal refuses each limit by name, also with a library of another name", "not supported on Metal: --reserve 4, STBL_CACHE_MAX_GIB=20."
-      in (s or "") and "Leave them out; --experts N" in s and "nothing was downloaded" in s, s)
+      in (s or "") and "fixed by the device, not by free memory or the context." in s and "Leave them out; --experts N" in s
+      and "nothing was downloaded" in s, s)
 check("Metal without a limit, CUDA with one: no stop", refused("/x/custom.so", [], "Darwin") is None
       and refused("/x/libstbl.so", ["--reserve 4"], "Linux") is None)
 
