@@ -1,10 +1,13 @@
 // Faults and lease lifetime on a converted --write-fixture checkpoint.
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <iostream>
 #include <set>
 #include <stdexcept>
+#include <thread>
 
+#include "fail_allocation.h"
 #include "models/qwen4_moe/metal/layer_prefill.h"
 #include "models/qwen4_moe/metal/f11_policy.h"
 #include "models/qwen4_moe/metal/mtp_decoder.h"
@@ -150,9 +153,41 @@ void check(Qwen4Decoder &d, Dispatcher &device, ExpertStream &stream, cache::Fau
     const auto state = save(d);
     d.restart();
 
-    // Fail a read in tile two, after the first GDN fold has completed.
     const auto &table = d.row_sources().embedding;
     const uint64_t block = engine::RowReader::kBlock;
+
+    // Regression: fail each allocation of a forward in turn, up to the first one after its two row
+    // requests. Every failure must end the sequence, and restart must leave no row that still
+    // lands: the slow embedding row would show one.
+    const uint64_t slow = table.offset + tokens[0] * d.shape().hidden * 2ull;
+    unsigned failures = 0;
+    for (bool requested = false; !requested; failures += !requested) {
+        faults.arm({cache::ReadFaultKind::kStall, table.file_id, slow / block * block, block, 50, 1});
+        bool ok = false;
+        why.clear();
+        allocations_left = failures;
+        try {
+            ok = d.forward(input, kForwardWidth, chosen, report, why);
+        } catch (const std::bad_alloc &) {
+        }
+        allocations_left = -1;
+        requested = why.find("stage rows: std::bad_alloc") == std::string::npos;
+        require(!ok && !d.position() && !d.step(1, chosen[0], report, why) &&
+                    why.find("failed on an earlier token") != std::string::npos,
+                "a step followed a forward that ran out of memory at allocation " + std::to_string(failures));
+        d.restart();
+        faults.disarm();
+        const auto ended = d.row_stats().rows;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        require(d.row_stats().rows == ended, "a row landed after the restart");
+    }
+    require(failures >= 4, "the row requests did not fail");  // each allocates a ticket and its map entry
+    require(d.forward(input, kForwardWidth, chosen, report, why), why);
+    require(d.forward(input + kForwardWidth, n - kForwardWidth, chosen, report, why), why);
+    require(chosen[n - kForwardWidth - 1] == expected && save(d) == state, "a failed row request changed the next sequence");
+    d.restart();
+
+    // Fail a read in tile two, after the first GDN fold has completed.
     const uint64_t offset = table.offset + tokens[kForwardWidth] * d.shape().hidden * 2ull;
     faults.arm({cache::ReadFaultKind::kError, table.file_id, offset / block * block, block, 0, 1});
     refused(run, "rows");
