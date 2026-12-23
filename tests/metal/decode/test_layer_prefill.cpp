@@ -1,16 +1,20 @@
 // Faults and lease lifetime on a converted --write-fixture checkpoint.
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <set>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 
 #include "fail_allocation.h"
 #include "models/qwen4_moe/metal/layer_prefill.h"
 #include "models/qwen4_moe/metal/f11_policy.h"
 #include "models/qwen4_moe/metal/mtp_decoder.h"
+#include "models/qwen4_moe/metal/prefill_batch.h"
+#include "models/qwen4_moe/metal/reference/prefill.h"
 
 using namespace stbl::metal::compute;
 using namespace stbl::models::qwen4_moe::metal;
@@ -186,6 +190,50 @@ void check(Qwen4Decoder &d, Dispatcher &device, ExpertStream &stream, cache::Fau
     const auto state = save(d);
     d.restart();
 
+    const char *option = "STBL_METAL_PREFILL_BATCH_SWIGLU";
+    const char *value = std::getenv(option);
+    const bool packed = value && !std::strcmp(value, "1");
+    DecodeTokenReport control;
+    if (packed) {
+        // A failed reservation must leave a pending verification block reversible.
+        require(d.forward(input, 2, chosen, report, why), why);
+        allocations_left = 0;
+        const bool started = layer_prefill(d, tokens, n, budget, next, report, 1);
+        allocations_left = -1;
+        require(!started && d.rollback(0, why), "allocation failure consumed the pending block");
+        d.restart();
+
+        require(!setenv(option, "01", 1), "cannot select the control");
+        run();
+        control = report;
+        require(next == expected && save(d) == state, "control changed state");
+        d.restart();
+        require(!setenv(option, "1", 1), "cannot enable batched SwiGLU");
+        const auto &s = d.shape();
+        const size_t jobs = kForwardWidth * s.top_k;
+        const size_t bytes = control.span_bytes - (n * s.top_k - jobs) * 6ull * s.inter;
+        const size_t host = s.experts * (sizeof(reference::prefill::Group) + sizeof(reference::PrefillSlot)) +
+                            jobs * sizeof(PrefillJob) + n * (sizeof(RouteSelection) + s.top_k * sizeof(ForwardExpert::Pair));
+        // With 13 positions both small fields require padding. Losing one
+        // byte would force an eight-position split, too short for this pass.
+        require(!layer_prefill(d, tokens, n, bytes + host - 1, next, report, 1), "short packed budget accepted");
+        require(layer_prefill(d, tokens, n, bytes + host, next, report, 1), "exact packed budget refused");
+        require(report.span_capacity == n && report.span_bytes == bytes && next == expected,
+                "wrong packed layout or prediction at the exact budget");
+        // Saving commits pending work. Step directly first so it cannot mask
+        // an unfinished fold or an incorrect MTP carry.
+        const auto advance = [&] {
+            int32_t prediction;
+            require(d.step(expected, prediction, report, why), why);
+            auto logits = std::vector<uint16_t>(d.logits(), d.logits() + s.vocab);
+            return std::make_tuple(prediction, logits, save(d));
+        };
+        const auto live = advance();
+        d.load_state(state.data(), state.size());
+        require(advance() == live, "packed continuation changed after restore");
+        d.restart();
+    }
+
     const auto &table = d.row_sources().embedding;
     const uint64_t block = engine::RowReader::kBlock;
 
@@ -302,6 +350,16 @@ void check(Qwen4Decoder &d, Dispatcher &device, ExpertStream &stream, cache::Fau
     require(injected == 1 && report.rebuilt_batches == 1, "stale binding was not rebuilt once");
     require(report.hits + report.demand_misses == seen.size(), "lookup count differs from the layer unions");
     require(next == expected && save(d) == state, "single-slot prefill changed output or state");
+    if (packed) {
+        // At most 13 jobs share each single-slot lease. The refused commit
+        // must not add a submission or an activation to the totals.
+        const size_t jobs = n * d.shape().top_k * d.shape().qsa.size();
+        require(report.span_capacity == control.span_capacity && report.batches == control.batches &&
+                report.dispatches + jobs == control.dispatches + seen.size() && jobs > seen.size(),
+                "expected one routed SwiGLU per nonempty submission");
+        std::cout << "PASS packed span " << report.span_capacity << ", shared bytes " << control.span_bytes << " -> "
+                  << report.span_bytes << ", routed SwiGLU " << jobs << " -> " << seen.size() << '\n';
+    }
     no_pins();
     d.restart();
     d.set_commit_hook({});

@@ -3,10 +3,12 @@
 
 #include "models/qwen4_moe/metal/routed_experts.h"
 
+#include <bitset>
 #include <cstring>
 #include <string>
 
 #include "metal/compute/validate.h"
+#include "models/qwen4_moe/metal/prefill_batch.h"
 
 namespace stbl::models::qwen4_moe::metal {
 
@@ -284,6 +286,81 @@ bool plan_routed_experts(const RoutedExpertsRequest &req, RoutedExpertsPlan &pla
     if (!validate_weighted_sum_view(sum, err)) return refuse_view(err, "weighted sum");
 
     plan.dispatches = 2u * top_k + 2u;
+    return true;
+}
+
+bool plan_prefill_batch(const RoutedShape &shape, const std::vector<RouteSelection> &routes,
+                        const std::vector<ReadyExpertSlot> &slots, std::vector<PrefillJob> &jobs, size_t count,
+                        const BufferSlice &inputs, const BufferSlice &workspace, const BufferSlice &ranks,
+                        ComputeError &err) {
+    err = {};
+    if (!validate_shape(shape, err)) return false;
+    if (!count || count > jobs.size() || count > kForwardWidth * shape.top_k || routes.empty() || routes.size() > INT32_MAX)
+        return set_err(err, "count", "invalid routed prefill batch size");
+    const uint64_t vec = 2ull * shape.hidden, mid = 2ull * shape.inter, gu = 2 * mid;
+    uint64_t rank_bytes;
+    if (!checked_mul_u64(vec * shape.top_k, routes.size(), rank_bytes))
+        return set_err(err, "ranks", "prefill rank storage overflows");
+    if (!validate_buffer_slice(inputs, routes.size() * vec, 16, "inputs", err) ||
+        !validate_buffer_slice(workspace, count * (gu + mid), 16, "workspace", err) ||
+        !validate_buffer_slice(ranks, rank_bytes, 16, "ranks", err)) return false;
+    if (slices_overlap(inputs, workspace) || slices_overlap(inputs, ranks) || slices_overlap(workspace, ranks))
+        return set_err(err, "overlap", "prefill inputs, workspace and ranks must be disjoint");
+    // A projection validator only sees its own writes. The whole lease stays
+    // readable through both waves, including the down weights during gate/up.
+    std::bitset<kMaxRouterExperts> seen;
+    for (const auto &slot : slots) {
+        if (slot.expert_id >= shape.num_experts || slot.expert_id >= seen.size() || seen[slot.expert_id])
+            return set_err(err, "slots", "invalid or repeated expert in the prefill lease");
+        seen.set(slot.expert_id);
+        for (const auto *p : {&slot.gate_up, &slot.down}) {
+            for (const auto *dst : {&workspace, &ranks}) {
+                if (slices_overlap(*dst, p->weights_slice) ||
+                    (p->layout == WeightLayout::kF11K && slices_overlap(*dst, p->exceptions_slice)))
+                    return set_err(err, "overlap", "prefill scratch overlaps a leased expert");
+            }
+        }
+    }
+
+    auto &sw = jobs.front().swiglu;
+    sw = {};
+    sw.inter = shape.inter;
+    sw.count = static_cast<uint32_t>(count);
+    sw.gate_up_bf16 = scratch_part(workspace, 0, count * gu);
+    sw.gate_up_stride_elems = gu / 2;
+    sw.mid_bf16 = scratch_part(workspace, count * gu, count * mid);
+    sw.mid_stride_elems = mid / 2;
+    if (!validate_swiglu_view(sw, err)) return false;
+    for (size_t j = 0; j < count; ++j) {
+        auto &job = jobs[j];
+        const auto [column, rank] = job.pair;
+        if (job.slot >= slots.size() || column >= routes.size() || rank >= shape.top_k)
+            return set_err(err, "job", "prefill job outside its lease or span");
+        const auto &slot = slots[job.slot];
+        if (routes[column].top_k != shape.top_k || routes[column].expert_ids[rank] != slot.expert_id)
+            return set_err(err, "job", "leased expert does not match the routed rank");
+        // Each expert occurs once per lease and at most once per position.
+        if (j && (job.slot < jobs[j - 1].slot ||
+                  (job.slot == jobs[j - 1].slot && column <= jobs[j - 1].pair.column)))
+            return set_err(err, "job", "duplicate or unordered prefill job");
+
+        auto &up = job.gate_up;
+        auto &down = job.down;
+        up = down = {};
+        up.route_rank = down.route_rank = rank;
+        up.expert_id = down.expert_id = slot.expert_id;
+        up.physical_slot = down.physical_slot = slot.physical_slot;
+        up.rows = 2 * shape.inter;
+        up.k = down.rows = shape.hidden;
+        down.k = shape.inter;
+        fill_weights(slot.gate_up, up);
+        fill_weights(slot.down, down);
+        up.input = scratch_part(inputs, column * vec, vec);
+        up.output_bf16 = scratch_part(sw.gate_up_bf16, j * gu, gu);
+        down.input = scratch_part(sw.mid_bf16, j * mid, mid);
+        down.output_bf16 = scratch_part(ranks, (uint64_t{column} * shape.top_k + rank) * vec, vec);
+        if (!validate_projection_view(up, err) || !validate_projection_view(down, err)) return false;
+    }
     return true;
 }
 

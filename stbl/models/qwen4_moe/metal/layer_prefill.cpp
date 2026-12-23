@@ -10,6 +10,7 @@
 #include "models/qwen4_moe/metal/gdn_columns.h"
 #include "models/qwen4_moe/metal/mtp_decoder.h"
 #include "models/qwen4_moe/metal/ple_columns.h"
+#include "models/qwen4_moe/metal/prefill_storage.h"
 #include "models/qwen4_moe/metal/qsa_columns.h"
 #include "models/qwen4_moe/metal/reference/prefill.h"
 
@@ -62,18 +63,12 @@ private:
     const uint64_t vec, streams, inj;
     uint32_t capacity = 0, layer = 0;
     uint64_t res = 0, coeff = 0, x = 0, shared = 0, gate = 0, out = 0, ranks = 0;
-    RoutedScratchLayout rank;
+    PrefillStorage storage;
+    uint64_t workspace = 0;
     DeviceBuffer span;
     std::vector<RouteSelection> routes;
     std::vector<reference::PrefillSlot> residents;
-    // One (position, rank) pair of the submission being encoded.
-    struct Job {
-        size_t slot = 0;  // index in the lease
-        pf::Pair pair{};
-        ProjectionView gate_up, down;
-        SwiGluView swiglu;
-    };
-    std::vector<Job> jobs;
+    std::vector<PrefillJob> jobs;
     std::string why;
 
     uint8_t *work(uint64_t at) { return static_cast<uint8_t *>(d.work_.contents()) + at; }
@@ -85,7 +80,7 @@ private:
     void dense(uint32_t first);
     void experts();
     void lease(const pf::Group *groups, size_t n, const pf::Pair *pairs);
-    bool prepare(Job &job, ComputeError &err);
+    bool prepare(PrefillJob &job, ComputeError &err);
     bool encode_jobs(CommandBatch &batch, size_t count, ComputeError &err);
     void reduce(uint32_t first, uint32_t end);
     int head(const int *tokens, uint32_t count, bool final_span, bool bounded);
@@ -97,16 +92,12 @@ bool LayerPrefill::reserve(uint32_t count, uint64_t budget) {
     ComputeError err;
     auto one = d.moe_shape().routed;
     one.top_k = 1;
+    RoutedScratchLayout rank;
     if (!routed_scratch_layout(one, kRoutedTraceNone, rank, err)) throw std::runtime_error(err.format());
-    // Charge the scheduler's temporary index too. Each of the seven device
-    // fields can lose at most 15 bytes to alignment. Split only at tile ends.
-    const uint64_t fixed = 7 * 15 + uint64_t{s.experts} * (sizeof(pf::Group) + sizeof(reference::PrefillSlot));
-    const uint64_t stride = streams + inj + 3 * vec + kSharedGateRows * 2 + sizeof(RouteSelection) +
-                            s.top_k * (rank.total_bytes + sizeof(pf::Pair));
-    if (budget <= fixed) return false;
-    capacity = static_cast<uint32_t>(std::min<uint64_t>(count, (budget - fixed) / stride));
-    if (capacity < count) capacity -= capacity % kForwardWidth;
-    if (capacity <= kForwardWidth) return false;
+    const char *flag = std::getenv("STBL_METAL_PREFILL_BATCH_SWIGLU");
+    storage = prefill_storage(s, rank, count, budget, flag && !std::strcmp(flag, "1"));
+    capacity = storage.capacity;
+    if (!capacity) return false;
     uint64_t bytes = 0;
     const auto take = [&](uint64_t width) {
         const auto offset = bytes;
@@ -119,7 +110,11 @@ bool LayerPrefill::reserve(uint32_t count, uint64_t budget) {
     shared = take(vec);
     gate = take(kSharedGateRows * 2);
     out = take(vec);
-    ranks = take(s.top_k * rank.total_bytes);
+    ranks = take(s.top_k * storage.rank_stride);
+    // submit() waits before reuse. Keeping scratch in the same allocation
+    // also retains it with the ranks if completion becomes uncertain.
+    workspace = bytes;
+    bytes += storage.workspace_bytes;
     if (!d.disp_.alloc_shared(bytes, span, err)) return false;
     routes.reserve(capacity);
     residents.resize(s.experts);
@@ -240,7 +235,7 @@ void LayerPrefill::dense(uint32_t first) {
 
 // Plan a single rank against its live slot. Only the projections and SwiGLU
 // run here. The full weighted sum waits for every lease of this layer.
-bool LayerPrefill::prepare(Job &job, ComputeError &err) {
+bool LayerPrefill::prepare(PrefillJob &job, ComputeError &err) {
     const auto &slot = d.slots_[job.slot];
     const auto pair = job.pair;
     RoutedExpertsRequest r;
@@ -253,7 +248,7 @@ bool LayerPrefill::prepare(Job &job, ComputeError &err) {
     r.input_slice = span.slice(x + pair.column * vec, vec);
     r.output_slice = span.slice(out + pair.column * vec, vec);
     const uint64_t index = uint64_t{pair.column} * s.top_k + pair.rank;
-    r.scratch_slice = span.slice(ranks + index * rank.total_bytes, rank.total_bytes);
+    r.scratch_slice = span.slice(ranks + index * storage.rank_stride, storage.rank_stride);
     RoutedExpertsPlan plan;
     if (!plan_routed_experts(r, plan, err)) return false;
     job.gate_up = plan.gate_up[0];
@@ -290,10 +285,17 @@ bool LayerPrefill::encode_jobs(CommandBatch &batch, size_t count, ComputeError &
         }
         return true;
     };
-    for (size_t j = 0; j < count; ++j)
-        if (!prepare(jobs[j], err)) return false;
+    if (storage.workspace_bytes) {
+        if (!plan_prefill_batch(d.moe_shape().routed, routes, d.slots_, jobs, count,
+                                span.slice(x, routes.size() * vec), span.slice(workspace, storage.workspace_bytes),
+                                span.slice(ranks, routes.size() * s.top_k * storage.rank_stride), err)) return false;
+    } else {
+        for (size_t j = 0; j < count; ++j)
+            if (!prepare(jobs[j], err)) return false;
+    }
     if (!project(false)) return false;
-    for (size_t j = 0; j < count; ++j)
+    const size_t activations = storage.workspace_bytes ? 1 : count;
+    for (size_t j = 0; j < activations; ++j)
         if (!d.disp_.encode_swiglu(batch, jobs[j].swiglu, {&span, &span, nullptr, nullptr}, err)) return false;
     return project(true);
 }
@@ -366,9 +368,9 @@ void LayerPrefill::reduce(uint32_t first, uint32_t end) {
             sum.dim = s.hidden;
             sum.count = s.top_k;
             std::copy_n(routes[i].weights, s.top_k, sum.weights);
-            sum.input_stride_elems = rank.total_bytes / 2;
-            sum.inputs_bf16 = span.slice(ranks + uint64_t{i} * s.top_k * rank.total_bytes + rank.down_bf16,
-                                         (s.top_k - 1) * rank.total_bytes + vec);
+            sum.input_stride_elems = storage.rank_stride / 2;
+            sum.inputs_bf16 = span.slice(ranks + uint64_t{i} * s.top_k * storage.rank_stride + storage.down_offset,
+                                         (s.top_k - 1) * storage.rank_stride + vec);
             // Every expert has consumed x, so its row can hold the routed sum.
             sum.sum_bf16 = span.slice(x + i * vec, vec);
             if (!d.disp_.encode_weighted_sum(batch, sum, {&span, &span, nullptr, nullptr}, err)) return false;
