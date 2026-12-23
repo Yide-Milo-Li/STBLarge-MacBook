@@ -135,8 +135,9 @@ class ObservedEngine(serve.Engine):
         assert prompt[cached:cached + len(self.fed)] == self.fed
         assert self.last_logits or not count
         # Use the server's existing history checkpoint. Taking a new save
-        # during generation would itself flush the MTP layer.
-        history = hashlib.sha256(self.cur.ckpt).hexdigest() if self.check_history else None
+        # during generation would itself flush the MTP layer. A cancelled turn
+        # may have no checkpoint, and hashing one would add to its latency.
+        history = hashlib.sha256(self.cur.ckpt).hexdigest() if self.check_history and st["stopped"] is None else None
         self.record(dict(start=started, first=first, end=ended, calls=self.calls, prompt=prompt,
                          how=st["how"], cached_tokens=cached, reported_prefill=st["prefill_tokens"],
                          pending=len(self.cur.pending), position=self.pos(), stopped=st["stopped"],

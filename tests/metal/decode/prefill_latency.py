@@ -241,7 +241,7 @@ def launch(args, report, name, chunk=None, cancel=False):
         cmd.extend(["--prefill-chunk-s", str(chunk)])
     if server:
         cmd.extend(["--host", HOST, "--port", "0", "--served-model-name", MODEL, "--session-disk-gib", "0", "--no-warm"])
-        if name == "http-sessions":
+        if name.startswith(("http-sessions", "http-cancel")):
             cmd.extend(["--slot-save-path", str(state / "slots")])
         if args.mock:
             cmd.extend(["--heartbeat-s", "0.01"])
@@ -380,6 +380,9 @@ def cancellation(args, report):
                     clean, _ = run.turn("clean", continuation, sid="clean")
                     assert clean["how"] == "fresh" and not clean["cached_tokens"]
                     same(clean, resumed)
+                    # Damaged MTP state would only change later drafts, never these logits.
+                    assert clean["history_state_sha256"] and clean["history_state_sha256"] == resumed["history_state_sha256"], (
+                        "saved history differs after cancellation")
                 else:
                     terminal = resumed
 

@@ -64,7 +64,10 @@ class Latency(unittest.TestCase):
             self.assertEqual(len(row["continuation_logits_sha256"]), 3)
             self.assertEqual(row["calls"][0]["length"] == 512, name in ("chat", "http-stream-three"))
         for mode in ("chat", "http"):
-            cut, recovered, *_ = runs[f"{mode}-cancel-pieces"]["turns"]
+            cut, recovered, *clean = runs[f"{mode}-cancel-pieces"]["turns"]
+            for row in clean:
+                self.assertTrue(row["history_state_sha256"])
+                self.assertEqual(row["history_state_sha256"], recovered["history_state_sha256"])
             self.assertEqual((cut["ids"], cut["ttft_s"], cut["pending"]), ([], None, 513))
             self.assertEqual(recovered["cached_tokens"], 512)
             whole = runs[f"{mode}-cancel-whole"]["turns"][0]

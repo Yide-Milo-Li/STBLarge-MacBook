@@ -65,7 +65,8 @@ effective slots and CRC mode. The short tail can still use the chunked path.
   between pieces leaves the rest of the prompt and a closing EOS pending.
   With the piece limit off, the first generated token can be committed before
   the next cancellation check. The next message must resume the session and
-  match a clean replay of the full conversation. Use at least 1,024 tokens.
+  match a clean replay of the full conversation. On HTTP the saved history
+  must match too, including the MTP cache. Use at least 1,024 tokens.
 
 The default runs all three scenarios. `--tokens` counts the rendered input
 including the generation prompt. The runner repeats the ordered `--mix prose`
@@ -100,14 +101,16 @@ parsed completion after trimming outer whitespace. A text match alone says
 nothing about logit equality.
 
 Session checks compare the server's serialized history checkpoint before
-generation. With MTP off they also compare the entire saved state after
+generation. So do the HTTP cancellation checks, between the resumed and the
+clean turn of one process. With MTP off they also compare the entire saved state after
 continuation. With MTP on, [the draft rule](../../stbl/metal/engine/draft_rule.h)
 stores measured times in the state, so two live decode passes can produce
 different state bytes. Use the [fixed-draft ABI check](../../tests/metal/decode/test_layer_prefill.py)
 for that comparison.
 
 Treat these instrumented timings as application diagnostics. The observer
-adds work, including logit hashing during decode. `completed` records that the
+adds work, including logit hashing during decode and state hashing at the end
+of a turn. `completed` records that the
 checks ran to completion. It gives no speed verdict. Discard timing comparisons
 with host flags, a missing revision or changed inputs. The VM samples bracket
 each process and can miss transient pressure. Compare clean control and
