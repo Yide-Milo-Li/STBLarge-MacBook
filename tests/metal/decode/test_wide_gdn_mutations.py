@@ -29,6 +29,10 @@ CASES = (
      "    float a[N] = {}, b[N] = {};\n    if (x[p.positions * p.k] == 1) a[0] = 1;", OVERRUN),
     ("weights past their declared range", SHADER, "    float a[N] = {}, b[N] = {};",
      "    float a[N] = {}, b[N] = {};\n    if (w[p.rows * p.k] == 1) a[0] = 1;", OVERRUN),
+    ("first row unfused", SHADER, "a[c] = fma(v, w0, a[c]);", "a[c] = v * w0 + a[c];", "BF16 mismatch at position 0 byte 12"),
+    ("second row unfused", SHADER, "b[c] = fma(v, w1, b[c]);", "b[c] = v * w1 + b[c];", "BF16 mismatch at position 0 byte 14"),
+    ("chains start at -0", SHADER, "    float a[N] = {}, b[N] = {};",
+     "    float a[N], b[N];\n    for (uint c = 0; c < N; ++c) a[c] = b[c] = -0.0f;", "BF16 mismatch at position 1 byte 17"),
 )
 
 

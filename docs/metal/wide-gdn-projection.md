@@ -52,8 +52,9 @@ their existing paths.
 The driver records the device, compiler, math settings, both shader hashes
 and seed. It captures 32 split projections with FP32 traces and checks
 each active prefix against the same device's results byte for byte. The
-inputs include signed zeros, subnormals, extreme finite values, cancellation
-and ties in both directions. See the [numerical contract](numerical-contract.md).
+inputs include signed zeros, subnormals, extreme finite values, cancellation,
+ties in both directions, a product that overflows unless the add is fused
+and a row whose products are all negative zero. See the [numerical contract](numerical-contract.md).
 The active lengths are 1, 7, 8, 9, 15, 16, 17, 31 and 32. The driver also
 forces a single position through each of the two wider kernels.
 

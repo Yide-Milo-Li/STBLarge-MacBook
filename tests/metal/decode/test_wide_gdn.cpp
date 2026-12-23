@@ -75,13 +75,20 @@ struct Matrix {
         auto w = make_dense_bf16_vec(rows * k, kSeed, 0.0625f);
         // Two cancellation rows distinguish a changed XOR order from a
         // changed K traversal within one residue. Row 1 tests both RNE ties.
-        std::fill_n(w.begin(), 6 * k, 0);
+        std::fill_n(w.begin(), 8 * k, 0);
         w[0] = w[k + 1] = w[2 * k + 12] = w[5 * k + 70] = 0x3f80;
         w[k + 2] = 0x3b80;
         w[2 * k + 4] = w[5 * k + 6] = 0x4c80;
         w[2 * k + 20] = w[5 * k + 38] = 0xcc80;
         w[3 * k + 3] = 0xbb00;
         w[4 * k + 5] = 0xff7f;
+        // In rows 6 and 7 a product of 2^128 meets a sum of -2^127. Only a
+        // fused multiply-add stays finite.
+        w[6 * k + 96] = w[7 * k + 96] = 0xff00;
+        w[6 * k + 128] = w[7 * k + 128] = 0x7f00;
+        // Rows 8 and 9 give -0 products alone at the second position of a
+        // bank. Chains that start at +0 still end there.
+        std::fill_n(w.begin() + 8 * k, 2 * k, 0x8000);
         std::memcpy(data(v.weights), w.data(), w.size() * 2);
         for (uint32_t b = 0; b < v.input.size(); ++b) {
             v.input[b] = allocate(kForwardWidth * k * 2, 16 * (b + 1));
@@ -90,10 +97,12 @@ struct Matrix {
             for (uint32_t c = 0; c < kForwardWidth; ++c) {
                 const uint16_t edge[] = {0x8000, 0, 1, 0x8001, 0x0080, 0x8080, 0x7f7f, 0xff7f};
                 auto *x = input.data() + c * k;
+                if (c == 1) for (uint32_t i = 0; i < k; ++i) x[i] &= 0x7fff;
                 x[0] = edge[c];
                 x[1] = 0x3f80 + (c & 1);
                 x[3] = 0x0080;
-                x[2] = x[4] = x[5] = x[6] = x[12] = x[20] = x[38] = x[70] = 0x3f80;
+                x[2] = x[4] = x[5] = x[6] = x[12] = x[20] = x[38] = x[70] = x[96] = 0x3f80;
+                x[128] = 0x4000;
             }
             std::memcpy(data(v.input[b]), input.data(), input.size() * 2);
         }
@@ -176,7 +185,8 @@ struct Matrix {
             if (capture) {
                 std::memcpy(ref, y, rows * 2);
                 std::memcpy(ref32, f, rows * 4);
-                REQUIRE(ref[1] == (c % 2 ? 0x3f82 : 0x3f80) && ref[2] == 0x3f80 && ref[5] == 0x3f80);
+                REQUIRE(ref[1] == (c % 2 ? 0x3f82 : 0x3f80) && ref[2] == 0x3f80 && ref[5] == 0x3f80 &&
+                        ref[6] == 0x7f00 && ref[7] == 0x7f00);
                 for (uint32_t r = 0; r < rows; ++r)
                     REQUIRE(bf16_is_finite(ref[r]) && std::isfinite(f32_from_bits(ref32[r])));
                 continue;
