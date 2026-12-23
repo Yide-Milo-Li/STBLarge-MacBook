@@ -14,7 +14,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -23,6 +22,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include "fail_allocation.h"
 #include "metal/cache/fault_source.h"
 #include "metal/cache/posix_files.h"
 #include "metal/engine/row_reader.h"
@@ -34,24 +34,6 @@ using namespace stbl::metal::engine;
 using namespace stbl::models::qwen4_moe::metal;
 namespace cache = stbl::metal::cache;
 namespace ref = stbl::models::qwen4_moe::metal::reference;
-
-namespace {
-
-// Allocations this thread may still make before one fails; below 0: no limit. Per thread, so that
-// the reader's own threads never see the injected failure.
-thread_local int64_t allocations_left = -1;
-
-}  // namespace
-
-// Not inlined: GCC would see malloc() beside operator delete and warn of a mismatched pair.
-__attribute__((noinline)) void *operator new(size_t bytes) {
-    if (allocations_left == 0) throw std::bad_alloc();
-    if (allocations_left > 0) --allocations_left;
-    if (void *p = std::malloc(bytes ? bytes : 1)) return p;
-    throw std::bad_alloc();
-}
-__attribute__((noinline)) void operator delete(void *p) noexcept { std::free(p); }
-__attribute__((noinline)) void operator delete(void *p, size_t) noexcept { std::free(p); }
 
 namespace {
 

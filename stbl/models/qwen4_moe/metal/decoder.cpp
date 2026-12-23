@@ -761,30 +761,44 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
     uint8_t *work = static_cast<uint8_t *>(work_.contents());
     const uint64_t vec = uint64_t{s.hidden} * 2;
 
-    // The rows: the embedding into the first stream of layer 0, the n-gram rows into their layer.
-    history_.insert(history_.end(), tokens, tokens + count);
-    engine::RowRead embeddings[kForwardWidth], ngrams[kForwardWidth * kNgramRows];
-    uint8_t *embedding = work + layout_.layers[0].h;
-    std::string why;
-    for (uint32_t j = 0; j < count; ++j) {
-        engine::RowRead reads[kTokenRows];
-        if (!plan_token_rows(s, sources_, history_.data(), static_cast<int64_t>(position_ + j),
-                             reinterpret_cast<uint16_t *>(embedding + j * s.streams * vec),
-                             reinterpret_cast<uint16_t *>(work + layout_.layers[s.ple_layer].rows + j * vec),
-                             reads, ngram_rows_ + j * kNgramRows, why)) return fail(0, "rows", why, error);
-        embeddings[j] = reads[0];
-        std::copy_n(reads + 1, kNgramRows, ngrams + j * kNgramRows);
-    }
     // A step that returns early gives its rows up without waiting for a slow drive. One already
-    // being read still writes into work_ when it ends, which restart() waits for.
+    // being read still writes into work_ when it ends, which restart() waits for. It does so for a
+    // failed decoder only, and an exception leaves the step without fail().
     struct Tickets {
         Qwen4Decoder &decoder;
-        uint64_t embedding, ngram;  // 0 once ended
+        uint64_t embedding = 0, ngram = 0;  // 0 before the submit and once ended
         ~Tickets() {
-            for (uint64_t ticket : {embedding, ngram})
-                if (ticket) decoder.abandon_rows(ticket);
+            for (uint64_t ticket : {embedding, ngram}) {
+                if (!ticket) continue;
+                decoder.failed_ = true;
+                decoder.abandon_rows(ticket);
+            }
         }
-    } tickets{*this, rows_->submit(embeddings, count), rows_->submit(ngrams, count * kNgramRows)};
+    } tickets{*this};
+
+    // The rows: the embedding into the first stream of layer 0, the n-gram rows into their layer.
+    // The pending fold is already given up and history_ runs ahead of position_, so a request that
+    // throws has to fail the step like any other: the next one would compute from that state.
+    uint8_t *embedding = work + layout_.layers[0].h;
+    std::string why;
+    try {
+        late_rows_.reserve(2);  // ~Tickets may add both and must not throw
+        history_.insert(history_.end(), tokens, tokens + count);
+        engine::RowRead embeddings[kForwardWidth], ngrams[kForwardWidth * kNgramRows];
+        for (uint32_t j = 0; j < count; ++j) {
+            engine::RowRead reads[kTokenRows];
+            if (!plan_token_rows(s, sources_, history_.data(), static_cast<int64_t>(position_ + j),
+                                 reinterpret_cast<uint16_t *>(embedding + j * s.streams * vec),
+                                 reinterpret_cast<uint16_t *>(work + layout_.layers[s.ple_layer].rows + j * vec),
+                                 reads, ngram_rows_ + j * kNgramRows, why)) return fail(0, "rows", why, error);
+            embeddings[j] = reads[0];
+            std::copy_n(reads + 1, kNgramRows, ngrams + j * kNgramRows);
+        }
+        tickets.embedding = rows_->submit(embeddings, count);
+        tickets.ngram = rows_->submit(ngrams, count * kNgramRows);
+    } catch (const std::exception &e) {
+        return fail(0, "rows", e.what(), error);
+    }
     const auto await_rows = [&](uint64_t &ticket, uint32_t layer) {
         const auto start = Clock::now();
         const engine::RowWait waited = rows_->wait(ticket, config_.row_wait_ms, why);
