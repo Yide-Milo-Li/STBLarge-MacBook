@@ -1,7 +1,8 @@
 """Exercise the real entry points with the CPU library and check trace failures."""
 
+from contextlib import nullcontext, redirect_stdout
 from copy import deepcopy
-from io import BytesIO
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
@@ -184,6 +185,32 @@ class Latency(unittest.TestCase):
                 pass
         inherited = {k for k in start.call_args.kwargs["env"] if k.startswith(("STBL_", "MTL_", "METAL_"))}
         self.assertEqual(inherited, {"STBL_METAL_ROOT", "STBL_DSPARK", "STBL_METAL_LAYER_PREFILL"})
+
+    def test_library_replaced_during_a_run(self):
+        # Take the native branch of main() with stand-ins for the machine and the scenario.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            server_http_mock.checkpoint(root / "model")
+            for store, manifest in ((".f11", "f11.manifest"), (".f11res", "res.manifest")):
+                Path(f"{root / 'model'}{store}").mkdir()
+                Path(f"{root / 'model'}{store}", manifest).touch()
+            lib = root / "libstbl-metal.dylib"
+            argv = ["prefill_latency.py", "--lib", str(lib), "--ckpt", str(root / "model"), "--scenario", "fresh"]
+            for replacement in (b"first", b"second"):
+                lib.write_bytes(b"first")
+                out = StringIO()
+                with (patch.object(sys, "argv", argv), patch.object(sys, "platform", "darwin"), redirect_stdout(out),
+                      patch.object(probe, "benchmark_lock", nullcontext), patch.object(signal, "signal"),
+                      patch.object(child.cli, "copies_state", lambda ckpt, steps, metal: [(s, "done", "") for s in steps]),
+                      patch.object(probe, "fresh", lambda *_: lib.write_bytes(replacement))):
+                    if replacement == b"first":
+                        probe.main()
+                    else:
+                        with self.assertRaisesRegex(AssertionError, "changed during the run"):
+                            probe.main()
+                report = json.loads(out.getvalue())
+                self.assertEqual((report["backend"], report["completed"]), ("metal", replacement == b"first"))
+                self.assertEqual(set(report["stores"]), {"f11", "f11res"})
 
     def test_host_flags(self):
         counters = dict(compressions=0, swapins=0, swapouts=0, swap_used_mb=0, pageouts=0, pressure_level=1)

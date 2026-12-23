@@ -76,7 +76,8 @@ length again. It checks the actual
 prompt IDs against a separate encoding. The report includes their SHA-256
 over little-endian int32 values, the tokenizer hash, and the repository's
 revision pin for the native tokenizer. A pin alone cannot establish the
-provenance of a local file.
+provenance of a local file. The revision, library, shaders and store manifests
+are read again after the last process. A run whose inputs changed fails.
 
 ## Read the report
 

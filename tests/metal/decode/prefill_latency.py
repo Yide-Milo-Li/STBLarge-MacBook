@@ -437,6 +437,19 @@ def sessions(args, report):
             assert row["history_state_sha256"] == new["history_state_sha256"]
 
 
+def inputs(args, steps):
+    """What every process of a report must share. Each engine start compiles the checkout's shaders again."""
+    found = dict(revision=revision(ROOT), local_changes=local_changes(ROOT),
+                 tokenizer_sha256=sha256_file(args.ckpt / "tokenizer-compat/tokenizer.json"))
+    if not args.mock:
+        found["library_sha256"] = sha256_file(args.lib)
+        found["stores"] = {s["name"]: sha256_file(Path(str(args.ckpt) + s["copy"]) / s["done"]) for s in steps}
+        found["shaders"] = {str(p.relative_to(STBL)): sha256_file(p)
+                            for d in ("metal/compute", "models/qwen4_moe/metal")
+                            for p in sorted((STBL / d).glob("*.metal"))}
+    return found
+
+
 @contextmanager
 def benchmark_lock():
     import fcntl
@@ -484,6 +497,7 @@ def main():
         import cli
         import model_registry
 
+        steps = []
         if args.mock:
             import server_http_mock
             args.ckpt, args.lib = args.root / "fixture", Path(server_http_mock.API)
@@ -495,21 +509,16 @@ def main():
                 parser.error("prepare both adjacent Metal stores before measuring")
         args.fmt = model_registry.Format(str(args.ckpt))
         args.prompt = make_prompt(args.fmt, args.mix, args.tokens)
-        report = dict(backend="mock" if args.mock else "metal", revision=revision(ROOT), local_changes=local_changes(ROOT),
+        measured = inputs(args, steps)
+        report = dict(backend="mock" if args.mock else "metal", **measured,
                       tokenizer_pin=model_registry.entry("qwen4_moe")["revision"] if not args.mock else None,
-                      tokenizer_sha256=sha256_file(args.ckpt / "tokenizer-compat/tokenizer.json"),
                       mix=MIXES[args.mix], tokens=args.tokens, ctx=args.ctx, mtp=args.mtp, layer_bytes=args.layer_bytes,
                       scenario=args.scenario, runs=[], completed=False)
-        if not args.mock:
-            report["library_sha256"] = sha256_file(args.lib)
-            report["stores"] = {s["name"]: sha256_file(Path(str(args.ckpt) + s["copy"]) / s["done"]) for s in steps}
-            report["shaders"] = {str(p.relative_to(STBL)): sha256_file(p)
-                                 for d in ("metal/compute", "models/qwen4_moe/metal")
-                                 for p in sorted((STBL / d).glob("*.metal"))}
         try:
             for name, fn in (("fresh", fresh), ("sessions", sessions), ("cancel", cancellation)):
                 if args.scenario in ("all", name):
                     fn(args, report)
+            assert inputs(args, steps) == measured, "the checkout, library, tokenizer or stores changed during the run"
             report["completed"] = True
         finally:
             print(json.dumps(report, indent=2, allow_nan=False))
