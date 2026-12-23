@@ -127,6 +127,10 @@ int main(int argc, char **argv) try {
             job.pair = {column, rank};
         }
     }
+    // Whole columns of ranks, long enough for the inputs or for the workspace of one job.
+    const auto ranks_slice = [&](uint64_t first) {
+        return BufferSlice{ranks.buffer_id, ranks.buffer_bytes, ranks.offset_bytes + first * vec, shape.top_k * vec};
+    };
     const auto plan = [&](size_t n) { return plan_prefill_batch(shape, routes, slots, jobs, n, inputs, work, ranks, err); };
     // Reuse the same job table from a full submission down to a one-job tail.
     for (size_t n = width; n; --n) {
@@ -164,6 +168,20 @@ int main(int argc, char **argv) try {
     work = {ranks.buffer_id, ranks.buffer_bytes, ranks.offset_bytes, scratch};
     require(!plan(width) && err.field == "overlap", "workspace overwrote a rank");
     work = saved;
+    // One job touches the first input and rank 1 only. Every case overlaps
+    // rows of other jobs, which the projection validators cannot see.
+    const auto refuse_shared = [&](BufferSlice &slice, const BufferSlice &shared, const char *why) {
+        const auto original = slice;
+        slice = shared;
+        require(!plan(1) && err.field == "overlap" && err.message.find("disjoint") != std::string::npos, why);
+        slice = original;
+    };
+    const uint64_t last_column = (kForwardWidth - 1) * vec;
+    refuse_shared(work, ranks_slice(shape.top_k), "workspace overlapped the ranks of an earlier submission");
+    refuse_shared(work, {inputs.buffer_id, inputs.buffer_bytes, inputs.offset_bytes + last_column, gu + mid},
+                  "workspace overlapped an input that a later submission reads");
+    refuse_shared(inputs, ranks_slice(last_column / vec * shape.top_k), "inputs overlapped the ranks of another column");
+    if (!plan(width)) throw std::runtime_error(err.format());
     const auto weights = slots.back().down.weights_slice;
     slots.back().down.weights_slice = work;
     require(!plan(1) && err.field == "overlap", "workspace overlapped a later expert");
