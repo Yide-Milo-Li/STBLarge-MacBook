@@ -2,6 +2,23 @@
 
 The [session runner](../../tests/metal/decode/run_suite_session.py) compares drafts off and on at one revision. Checks 1 and 2 can share a directory. Give Check 3 its own directory. Follow [CONTRIBUTING](../../CONTRIBUTING.md#checks-before-you-open-a-pull-request) for comparisons against another revision on the same machine. Keep the 13 samples out of tuning.
 
+## M5 Pro results at `f0a7f9b`
+
+The [acceptance record](phase5-m5pro-f0a7f9b.json) covers one clean build on a 48 GiB M5 Pro with the BF16 Qwen4-35B-A3B checkpoint. **Checks 1–3 passed for output equality. Neither speed check passed strict timing.** The [32K scan](phase5-capacity.md#verify-the-m5-pro-scan-offline) stopped twice with MTP off.
+
+Check 1 matched the prompt, 256 generated IDs and every bit of the 256 × 248,320 FP32 logits across draft modes. The two NPZ files had different hashes. The Mac compared the arrays directly and kept them with the raw evidence. Both modes also matched the corresponding outputs at `cc35f11`. The two revisions recorded different draft pass counts.
+
+Each row below covers a complete session without retries. Compression or pageouts invalidated the timing comparison in both sessions. **The rates are diagnostic only.**
+
+| Check | Cold runs | Flagged runs | Verified drafts | Drafts off, tok/s | Drafts on, tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2 | 8 | 3 | 1,193 | 22.617 | 26.316 |
+| 3 | 26 | 11 | 12,852 | 21.531 | 24.614 |
+
+Check 2 had a maximum spread of 1.95% with drafts off and 1.08% with drafts on. Check 3 generated 24,746 tokens per mode at the original caps. All 13 pairs of ID files matched byte for byte, including the 22-turn airline sample. Windows also compared the stored FP16 top-two logits for each turn. All 34 pairs matched.
+
+The Mac and Windows both accepted the portable pair with `check-phase5`. Adding `--require-valid-timing` rejected it. Adding either capacity report to the plain check also failed. Windows verified the archive hash and all 144 files listed in its manifest. The record above contains hashes, per-run measurements and exit codes. The portable bundle stays separate from the repository.
+
 ## Run on Apple Silicon
 
 Use a clean checkout, AC power and a quiet machine. Install the Metal engine with the `install` target in [stbl/metal/engine](../../stbl/metal/engine/Makefile). The runner selects `STBL_BACKEND=metal` on macOS and records the hash of `stbl/libstbl-metal.dylib`, falling back to `stbl/libstbl.so` for an older install. Check 1 uses the backend selected by `stbl/run.py`. The suite gets the corresponding relative path through `--lib`.

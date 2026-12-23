@@ -51,6 +51,10 @@ At `a7c9d00`, fresh opens on the same machine confirmed 5,120 automatic slots at
 
 **At `cc35f11` the automatic 32K run passed with MTP off and on**, after a restart of the machine. Both cases filled 32,768 positions with 4,096 slots, in 659.0 and 660.2 seconds, and gave the same continuation digest. Compressions, pageouts, swap-ins, swap-outs and swap in use did not change between launch and exit, and pressure stayed at level 1. The worker's peak RSS was 23.8 and 23.9 GB. With MTP on the scan verified 14 proposals in four rounds. This is one scan on one machine with little else open. The [verification archive](phase5-m5pro-verification.json) holds the counters.
 
+**At `f0a7f9b` neither scan completed.** The first MTP-off probe stopped at 371.815 s after four system-wide swap-ins. After the suite and recovery tests, the Mac recorded 603 s of stable idle counters. A second probe with the same library, config, input IDs and limits stopped at 654.542 s after eight swap-ins. In both cases pressure stayed at level 1, swap use held at 1.19 MiB and there were no swap-outs, compressions or pageouts after warm-up. The first probe recorded two pageouts during warm-up.
+
+The [recorded counters](phase5-m5pro-f0a7f9b.json) show that the guard stopped both workers before they returned a final inventory or continuation. MTP on never started. The counters cannot identify the process responsible. The earlier fit at `cc35f11` remains specific to that build and run.
+
 For the paired suite, use its installed library and default prefetch setting. Give the scan a fresh output file and leave `--tokens` unset. With `--expect-default` the probe passes zero to `stbl_open`, checks the actual slot count before prefill and verifies the full inventory after decoding. An explicit request for 4,096 slots leaves the same cache but does not test the policy.
 
 ```sh

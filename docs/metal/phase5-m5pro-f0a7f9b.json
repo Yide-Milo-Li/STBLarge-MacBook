@@ -1,0 +1,164 @@
+{
+  "format": "metal-acceptance-v1",
+  "date_utc": "2026-12-23",
+  "revision": "f0a7f9b6274f79b178819927a96fc4f4240e1e01",
+  "device": "Apple M5 Pro, 48 GiB",
+  "macos": "27.3",
+  "model": "Qwen4-35B-A3B BF16",
+  "library_sha256": "5c0e231b46f544db7ce5943e5d52e9f9aa0066fadb14d289d3e5f31cd45104a9",
+  "config_sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+  "model_metadata_sha256": "f7dd1a74bef89c97e9dbed29475e9a3e3f31fa4a857c44b61e95f8f561522976",
+  "suite_sha256": "30f0fd8623d632e0c21b9dcb146915c608d0315ea27ac1fd0701e6f9909e736e",
+  "settings_sha256": "9444cd3b4dd26b40d469736071ca35e0eec1db5be5b3d90a4c4de235437d40c3",
+  "archive": {
+    "sha256": "53ae37f3b14d8de349eae61e5999cd9038ac90715124b4c577c57278f80f52c0",
+    "manifest_sha256": "c1bcce52d83688ca91112f476c015c45790d88f6c758f88e9da48aac3d2658da",
+    "report_sha256": "adab4b3521833da4831934cd5a8a25768af6c1e8ad34b5bb924d3b143d410300",
+    "verified_files": 144
+  },
+  "native": {
+    "late_successor": "pass",
+    "draft_and_random_rollback": "predictions, logits and state match serial steps",
+    "width_eight_recovery_sha256": "1ebd12a64460ed0adf5c62bdd3f3d9f41e4d1051618f1972a3d26b111c9288d2"
+  },
+  "check1": {
+    "report_sha256": "3dbf255269fe5c06c128dbf481fa9f41724c6facad12d8e060ec77ce999fb791",
+    "tokens": 256,
+    "same_arrays": true,
+    "same_npz_bytes": false,
+    "arrays": {
+      "prompt_ids": {
+        "dtype": "<i8",
+        "shape": [43],
+        "sha256": "1ae3cdca68f0057ccc59b389f1dfd213a01d1fabf06e31b1725ab4da05a44268"
+      },
+      "ids": {
+        "dtype": "<i8",
+        "shape": [256],
+        "sha256": "a8c669f5c082ad290cca151ea3c1b49dc8350644b82f1ceb26d674af3a8bb5c7"
+      },
+      "logits": {
+        "dtype": "<f4",
+        "shape": [256, 248320],
+        "sha256": "b80e128597fabc44e2892f6b14f48343623dcbdad15811a48b6c7963a458b36e"
+      }
+    }
+  },
+  "timing_note": "All rates are diagnostic. Both sessions failed the strict timing check.",
+  "run_columns": ["sample", "round", "drafts", "generated", "verified_drafts", "decode_tok_s", "compressions", "pageouts", "swapins", "swapouts"],
+  "check2": {
+    "session_sha256": "07e42e704500668abc90420526b51066914196ed67c36f0b3be782b716e7f649",
+    "same_id_files": true,
+    "verified_drafts": 1193,
+    "timing_valid": false,
+    "flagged_runs": 3,
+    "mean_tok_s": {
+      "off": 22.617,
+      "on": 26.316
+    },
+    "max_spread_percent": {
+      "off": 1.95,
+      "on": 1.08
+    },
+    "matching_top_two_array_comparisons": 6,
+    "runs": [
+      ["c-hashtable", 1, false, 512, 0, 21.969, 0, 0, 0, 0],
+      ["c-hashtable", 1, true, 512, 382, 28.559, 0, 0, 0, 0],
+      ["en-story", 1, false, 512, 0, 23.682, 0, 0, 0, 0],
+      ["en-story", 1, true, 512, 206, 24.06, 806, 75, 0, 0],
+      ["en-story", 2, true, 512, 205, 24.322, 244, 0, 0, 0],
+      ["en-story", 2, false, 512, 0, 23.225, 0, 0, 0, 0],
+      ["c-hashtable", 2, true, 512, 400, 28.32, 0, 14, 0, 0],
+      ["c-hashtable", 2, false, 512, 0, 21.595, 0, 0, 0, 0]
+    ]
+  },
+  "check3": {
+    "session_sha256": "325ee00af0f868508dbe256facb6aa6c6c1048c021cd74bd8c6e8c9e7ced886b",
+    "same_id_files": true,
+    "verified_drafts": 12852,
+    "timing_valid": false,
+    "flagged_runs": 11,
+    "mean_tok_s": {
+      "off": 21.53123076923077,
+      "on": 24.61376923076923
+    },
+    "matching_top_two_array_comparisons": 34,
+    "runs": [
+      ["c-hashtable", 1, false, 1024, 0, 21.708, 6716, 108, 0, 0],
+      ["c-hashtable", 1, true, 1024, 825, 29.103, 0, 62, 0, 0],
+      ["py-lru", 1, false, 1024, 0, 21.348, 0, 0, 0, 0],
+      ["py-lru", 1, true, 1024, 807, 26.487, 1399, 56, 0, 0],
+      ["en-story", 1, false, 815, 0, 23.969, 0, 0, 0, 0],
+      ["en-story", 1, true, 815, 333, 24.704, 752, 12, 0, 0],
+      ["zh-essay", 1, false, 746, 0, 23.61, 0, 0, 0, 0],
+      ["zh-essay", 1, true, 746, 278, 23.295, 479, 60, 0, 0],
+      ["chat", 1, false, 462, 0, 22.968, 0, 0, 0, 0],
+      ["chat", 1, true, 462, 244, 25.317, 0, 0, 0, 0],
+      ["bfcl-simple_python_0", 1, false, 53, 0, 21.259, 0, 0, 0, 0],
+      ["bfcl-simple_python_0", 1, true, 53, 47, 28.23, 0, 0, 0, 0],
+      ["bfcl-multiple_0", 1, false, 138, 0, 19.485, 0, 3, 0, 0],
+      ["bfcl-multiple_0", 1, true, 138, 109, 24.823, 157, 30, 0, 0],
+      ["bfcl-parallel_0", 1, false, 83, 0, 21.349, 0, 0, 0, 0],
+      ["bfcl-parallel_0", 1, true, 83, 70, 29.317, 0, 0, 0, 0],
+      ["tau-airline-113", 1, false, 4906, 0, 19.82, 0, 0, 0, 0],
+      ["tau-airline-113", 1, true, 4906, 3141, 21.969, 0, 0, 0, 0],
+      ["lbv2-66f39aa7", 1, false, 512, 0, 18.781, 0, 0, 0, 0],
+      ["lbv2-66f39aa7", 1, true, 512, 272, 19.536, 0, 0, 0, 0],
+      ["lbv2-66fcf2f2", 1, false, 512, 0, 17.808, 0, 0, 0, 0],
+      ["lbv2-66fcf2f2", 1, true, 512, 330, 19.017, 0, 0, 0, 0],
+      ["lbw-en-98", 1, false, 8192, 0, 24.299, 29872, 21, 0, 0],
+      ["lbw-en-98", 1, true, 8192, 3841, 24.837, 15157, 15, 0, 0],
+      ["lbw-zh-95", 1, false, 6279, 0, 23.502, 3, 82, 0, 0],
+      ["lbw-zh-95", 1, true, 6279, 2555, 23.344, 1123, 1, 0, 0]
+    ]
+  },
+  "capacity": {
+    "context": 32768,
+    "expected_automatic_slots": 4096,
+    "warm_seconds": 60,
+    "max_seconds": 5400,
+    "ids_sha256": "40b7d4da0d88d83f4a0c091d937cdd4566d91c0f01d214413d85ce6ab91a1282",
+    "counter_columns": ["compressions", "pageouts", "swapins", "swapouts", "swap_used_mb", "pressure_level"],
+    "attempts": [
+      {
+        "attempt": "initial",
+        "report_sha256": "818238d4ca0d5209e0c488f3c02ea0354c3c30ef722c562b33a8602cf9b62f5f",
+        "mtp_off_status": "swap",
+        "mtp_on_status": "aborted",
+        "seconds": 371.815,
+        "mtp_off_exit": -9,
+        "start": [1504953, 300, 36, 76, 1.19, 1],
+        "warm": [1504953, 302, 36, 76, 1.19, 1],
+        "alarm": [1504953, 302, 40, 76, 1.19, 1],
+        "end": [1504953, 302, 40, 76, 1.19, 1]
+      },
+      {
+        "attempt": "confirmation",
+        "report_sha256": "897954320b6dec5d7120b22d5d618206a26db9ffb17d9758a677775d12259cb0",
+        "mtp_off_status": "swap",
+        "mtp_on_status": "aborted",
+        "seconds": 654.542,
+        "mtp_off_exit": -9,
+        "stable_seconds_before_scan": 603.314,
+        "start": [1635112, 1097, 40, 76, 1.19, 1],
+        "warm": [1635112, 1097, 40, 76, 1.19, 1],
+        "alarm": [1635112, 1097, 48, 76, 1.19, 1],
+        "end": [1635112, 1097, 48, 76, 1.19, 1]
+      }
+    ]
+  },
+  "offline_exit_codes": {
+    "shortcheck": 0,
+    "shortstrict": 1,
+    "fullcheck": 0,
+    "fullstrict": 1,
+    "pair": 0,
+    "pairstrict": 1,
+    "checkcapacity": 1,
+    "checkconfirmation": 1,
+    "combined": 1,
+    "confirmcombined": 1,
+    "combinedstrict": 1,
+    "confirmstrict": 1
+  }
+}
