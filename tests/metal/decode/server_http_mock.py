@@ -32,11 +32,17 @@ def checkpoint(root):
     (root / "preprocessor_config.json").write_text("{}")
 
 
+UNSAVABLE = "@"  # a sequence that generated and fed this letter cannot be saved
+SAVE_ERROR = "MTP acquire: the mock's read failed"
+
+
 class Library(ServerLibrary):
     def __init__(self):
         super().__init__(exported())
         self.keys.clear()
         self.draft = os.environ["STBL_DSPARK"] == "1"
+        self.failed = False
+        self.unsavable = 4 + (string.ascii_letters + string.digits + " \n" + string.punctuation).index(UNSAVABLE)
 
     def prediction(self, token):
         # Different histories of the same length must affect the next token.
@@ -48,6 +54,31 @@ class Library(ServerLibrary):
         nxt = self.prediction(token)
         self.fed.append(token)
         return nxt
+
+    # As in the Metal decoder, a save flushes the MTP layer first. A failed flush
+    # leaves an engine that takes only a reset or a load and has no state size.
+    def do_state_save(self, m, dst, size):
+        if self.failed or self.unsavable in self.fed:
+            self.err, self.failed = SAVE_ERROR, True
+            return -1
+        return super().do_state_save(m, dst, size)
+
+    def do_state_size(self, m):
+        return 0 if self.failed else super().do_state_size(m)
+
+    def do_reset(self, m):
+        self.failed = False
+        super().do_reset(m)
+
+    def do_state_load(self, m, src, length):
+        self.failed = False
+        return super().do_state_load(m, src, length)
+
+    def forward(self, *args):
+        if self.failed:
+            self.err = "the decoder failed on an earlier token and takes no more"
+            return -1
+        return super().forward(*args)
 
     def do_draft_lazy(self, m):
         return self.draft

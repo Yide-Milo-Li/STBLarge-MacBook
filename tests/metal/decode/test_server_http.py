@@ -115,11 +115,11 @@ def launch(args, state, draft):
     cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "--mock-child" if args.mock else "--child",
            "--model", args.ckpt, "--served-model-name", MODEL, "--ctx", str(CTX), "--host", HOST, "--port", "0",
            "--state-dir", state, "--slot-save-path", state / "slots", "--session-disk-gib", "0"]
-    if not args.mock:
-        cmd.extend(["--lib", args.lib])
+    # Naming the backend runs the Metal startup checks on every host, as macOS does.
+    # The mock's --lib is stbl_api.cpp, and no shaders lie beside that source file.
+    cmd.extend(["--backend", "metal"] if args.mock else ["--lib", args.lib])
     env = {k: v for k, v in os.environ.items() if not k.startswith("STBL_")}
-    if not args.mock:
-        env["STBL_METAL_ROOT"] = os.environ.get("STBL_METAL_ROOT", str(STBL))
+    env["STBL_METAL_ROOT"] = str(STBL) if args.mock else os.environ.get("STBL_METAL_ROOT", str(STBL))
     env["STBL_DSPARK"] = str(int(draft))
     if draft:
         # As in test_draft_entry.py, price extra columns cheaply. /metrics
@@ -328,6 +328,46 @@ def exercise(args, state, draft):
     return a["ids"], b["ids"], content, resumed["ids"], continuation
 
 
+def save_failures(args, state):
+    """A sequence the engine cannot save fails one request, and costs no other conversation."""
+    from server_http_mock import SAVE_ERROR, UNSAVABLE
+
+    first = [user("Which comes first, A or B?")]
+    other = [user("Count from 1 to 20, separated by commas.")]
+    with server(args, state, True) as client:
+        letter, = client.json("/tokenize", {"content": UNSAVABLE})["tokens"]
+
+        def spoil(sid):
+            """Leave the engine with a conversation it cannot save."""
+            assert chat(client, sid, other, 2, logit_bias={letter: 100})[0] == UNSAVABLE * 2
+            assert client.json(STATS)["current"] == sid
+
+        answer, kept = chat(client, "kept", first, 4)
+        saved = client.json("/slots/kept?action=save", {"filename": "kept"})
+        history = first + [{"role": "assistant", "content": answer}, user("List ten more letters.")]
+        body = dict(model=MODEL, conversation_id="kept", messages=history, max_tokens=4)
+        for streamed in (False, True):
+            spoil("spoiled")
+            error = client.json(CHAT, dict(body, stream=streamed), 500)["error"]
+            assert error["type"] == "server_error" and error["message"] == f"stbl: {SAVE_ERROR}", error
+            assert client.json(STATS)["current"] is None
+            chat(client, f"independent-{streamed}", other, 4)
+        _, resumed = chat(client, "kept", history, 4)
+        assert resumed["how"] == "resumed" and resumed["cached_tokens"] == kept["prompt_tokens"] + kept["gen_tokens"] - 1, resumed
+
+        spoil("spoiled")
+        files = {path: path.read_bytes() for path in (state / "slots").iterdir()}
+        error = client.json("/slots/spoiled?action=save", {"filename": "kept"}, 500)["error"]
+        assert error["type"] == "server_error" and SAVE_ERROR in error["message"], error
+        assert len(files) == 2 and files == {path: path.read_bytes() for path in (state / "slots").iterdir()}
+        chat(client, "independent", other, 4)
+        assert client.json("/slots/restored?action=restore", {"filename": "kept"})["n_restored"] == saved["n_saved"]
+        _, restored = chat(client, "restored", history, 4)
+        _, control = chat(client, "control", history, 4)
+        assert restored["how"] == "resumed" and control["how"] == "fresh"
+        assert resumed["ids"] == restored["ids"] == control["ids"]
+
+
 def stopped(args, root):
     """Stop another run while its server is up. The server and its files must go too."""
     root.mkdir()
@@ -374,6 +414,7 @@ def main():
         on = exercise(args, root / "on", True)
         assert off == on, (off, on)
         if args.mock:
+            save_failures(args, root / "save")
             stopped(args, root / "stopped")
     print("PASS", "CPU mock" if args.mock else "supplied library", "HTTP/SSE, session restore, draft parity, refusals and exit")
 

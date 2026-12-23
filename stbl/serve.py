@@ -226,6 +226,10 @@ class Session:
         self.imgs, self.ckpt_imgs = [], []
         self.disk = None
 
+    def saved(self):
+        """Whether a state of it is kept outside the engine: in memory, on disk or at a checkpoint."""
+        return self.state is not None or self.disk is not None or self.ckpt is not None or bool(self.marks)
+
 
 class Sessions:
     """The conversations and the prefix snapshots kept in host memory between requests, least recently used first, within
@@ -748,6 +752,11 @@ class PrefillStopped(Exception):
     """A prefill fed in pieces stopped between two of them (the turn's alive() said no): the engine has what was fed so far."""
 
 
+class SwitchFailed(RuntimeError):
+    """The engine could not leave the sequence it held, or cannot take another one. The request's own conversation was not touched:
+    the states saved of it are as they were."""
+
+
 class Stopper:
     """A request's stop strings and stop_token_ids. cut() tells how many of a round's tokens to keep: through the token that
     completes a stop string (also one that began in earlier tokens) or that is a stop id; `hit` is what stopped it."""
@@ -911,9 +920,21 @@ class Engine:
 
     def load_state(self, buf):
         t0 = time.time()
-        self.check(self.lib.stbl_state_load(self.m, buf.ctypes.data, buf.nbytes))
+        try:
+            self.check(self.lib.stbl_state_load(self.m, buf.ctypes.data, buf.nbytes))
+        except RuntimeError:
+            self.reset()  # SwitchFailed when it is the engine that takes no state, not this state that is refused
+            raise
         self.counters["state_load_s"] += time.time() - t0
         self.counters["loads"] += 1
+
+    def reset(self):
+        """An empty sequence in the engine; SwitchFailed when it cannot start one. stbl_reset returns nothing, but an engine whose
+        failed step may still be using its buffers (Metal: wait, or open the model again) has no state to size either."""
+        self.lib.stbl_reset(self.m)
+        why = self.lib.stbl_error(self.m)  # before stbl_state_size puts its own
+        if not self.lib.stbl_state_size(self.m):
+            raise SwitchFailed(f"stbl: {why.decode()}")
 
     def prefill(self, ids, logits=None):
         """Prefill ids; the greedy token after them (the last position's logits in self.logits when the output head is not
@@ -1109,14 +1130,36 @@ class Engine:
             self.cur = None
         return s is not None
 
+    def lose(self, sess):
+        """sess's sequence in the engine cannot be kept. The states saved earlier in it (its checkpoints) are still good: they stay
+        under its id, for a prompt that starts with their tokens; without any the session goes."""
+        self.drop(sess.sid)
+        if sess.ckpt is not None or sess.marks:
+            kept = self.store.put(Session(sess.sid))
+            kept.ckpt, kept.ckpt_ids, kept.ckpt_imgs, kept.marks = sess.ckpt, sess.ckpt_ids, sess.ckpt_imgs, sess.marks
+
+    def park(self):
+        """The current sequence saved to its session, so that another can have the engine. One the engine cannot save is lost there
+        and then: left current, it would be saved again, and fail again, before every other conversation's turn."""
+        s, self.cur = self.cur, None
+        if s is None or self.sessions.get(s.sid) is not s:
+            return
+        try:
+            s.state = self.save_state()
+        except Exception as e:  # (MemoryError too: what cannot be saved cannot make room)
+            self.lose(s)
+            log(f"{s.sid}: its engine state could not be saved and is dropped: {e}")
+            raise SwitchFailed(str(e)) from e
+
     def switch_to(self, sess, at_checkpoint=False):
         """Makes sess's sequence the engine's (saving the current one first); a session without saved state starts empty.
         at_checkpoint: sess goes back to its checkpoint (its tokens after it and its saved state are dropped)."""
-        if self.cur is sess and not at_checkpoint:
+        if self.cur is not sess:
+            self.park()
+        elif not at_checkpoint:
             return
-        if self.cur is not None and self.cur is not sess and self.sessions.get(self.cur.sid) is self.cur:
-            self.cur.state = self.save_state()
-        self.cur = None
+        else:  # its sequence goes now: were the checkpoint's load to fail, its tokens would be taken for ones the engine has
+            self.cur, sess.hist, sess.pending, sess.imgs = None, array("i"), [], []
         if isinstance(at_checkpoint, tuple):  # a message checkpoint (tokens, state, imgs)
             self.load_state(at_checkpoint[1])
             sess.state, sess.hist, sess.pending = None, array("i", at_checkpoint[0]), []
@@ -1134,12 +1177,15 @@ class Engine:
                 if buf is None:
                     raise RuntimeError("its state file is gone")
                 self.load_state(buf)
+            except SwitchFailed:
+                sess.state = buf  # its file is removed by now: the state stays in memory
+                raise
             except RuntimeError as e:
                 log(f"{sess.sid}: state from disk not used ({e}): fed again")
-                self.lib.stbl_reset(self.m)
                 sess.hist, sess.pending = array("i"), []
+                self.reset()
         else:
-            self.lib.stbl_reset(self.m)
+            self.reset()
         if sess.imgs and self.vis is None:  # a conversation restored from its files (session_files.py) before any image request
             self.vis = model_registry.vision_module(CKPT).Images(CKPT, self.lib, self.m)
             getattr(self.vis, "set_ctx", lambda c: None)(self.ctx)  # the images' memory bounds (vision_mem.py)
@@ -1154,6 +1200,7 @@ class Engine:
         if fresh or old is None:
             if old is self.cur and old is not None:
                 self.cur = None
+            self.park()  # before old goes: if this fails, so does the request, and old is still there
             return self.store.put(Session(sid))
         return self.store.put(old)
 
@@ -2694,8 +2741,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.chat(req, sid, stream, bool(given))
             self.end_stream()
         except Exception as e:  # noqa: BLE001
-            eng.drop(sid)  # its engine state may be half way: start it over next time
-            eng.drop(eng.last_sid)
+            untouched = isinstance(e, SwitchFailed)  # the engine never got to the request's conversation
+            for s in (sid, eng.last_sid):  # its engine state may be half way: start it over next time
+                if not (untouched and (sess := eng.store.get(s)) is not None and sess.saved()):
+                    eng.drop(s)
             log(f"{sid} error: {e!r}")
             self.error_out(path, 400 if isinstance(e, (ValueError, NotImplementedError)) else 500, str(e))  # NotImplementedError: images
         finally:
@@ -2756,7 +2805,13 @@ class Handler(BaseHTTPRequestHandler):
                 if sess is None or not sess.turns or (eng.cur is not sess and sess.state is None):
                     return self.fail(404, f"no conversation {sid!r} with an engine state to save: send a request with this conversation_id "
                                           "first")
-                n, nb = session_files.save(eng, sess, base, {"messages": sess.msgs or [], "settings": {}})
+                try:
+                    n, nb = session_files.save(eng, sess, base, {"messages": sess.msgs or [], "settings": {}})
+                except Exception as e:  # noqa: BLE001
+                    log(f"{sid}: slot save error: {e!r}")
+                    if isinstance(e, RuntimeError) and eng.cur is sess:  # the engine's error, not the files': as in Engine.park
+                        eng.lose(sess)
+                    return self.fail(500, f"cannot save {req['filename']!r}: {getattr(e, 'strerror', None) or e}")
                 return self.reply(200, {"id_slot": sid, "filename": req["filename"], "n_saved": n, "n_written": nb,
                                         "timings": {"save_ms": round((time.time() - t0) * 1000, 3)}})
             try:
