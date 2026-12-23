@@ -34,19 +34,24 @@ def health():
 
 def measurement(job, i, manifest):
     case = job["case"]
+    opened = dict(OPENED, slots=4096 if case["context"] > 16384 else 5120)
     pf = dict(interval(0, [100, 80, 81, 101][i % 4]), token=1, logits=HASH, pos=case["n"],
-              settings=cases.settings(case, job["arm"], None), stats=OPENED.copy())
-    pf["after"]["main"] = pf["delta"]["main"] = [200000, 21000]
+              settings=cases.settings(case, job["arm"], None), stats=opened.copy())
+    # Two mixes of the same length route to different experts.
+    scale, other = case["n"] // 4096, 500 * (case["mix"] == "code")
+    pf["after"]["main"] = pf["delta"]["main"] = [200000 * scale + other, 21000]
     if job["arm"] == "B":
-        pf["stats"].update(spans=6, span_capacity=776, span_bytes=64 << 20)
-        pf["after"]["main"] = pf["delta"]["main"] = [13000, 3200]
+        pf["stats"].update(spans=(case["n"] + 775) // 776, span_capacity=776, span_bytes=64 << 20)
+        pf["after"]["main"] = pf["delta"]["main"] = [13000 * scale + other, 3200]
     first = dict(interval(1, 2), tokens=[1] * 128, next=1, pos=case["n"] + 128)
     steady = dict(interval(2, 2), tokens=[1] * 128, next=1, pos=case["n"] + 256)
     for prev, w in ((pf, first), (first, steady)):
         w["before"] = prev["after"]
         w["after"]["main"] = [a + b for a, b in zip(w["before"]["main"], w["delta"]["main"])]
+        w["delta"]["draft"] = [900 * case["mtp"], 0]
+        w["after"]["draft"] = [w["before"]["draft"][0] + 900 * case["mtp"], 0]
     return dict(seq=i, pid=i + 1, job=job, manifest=manifest, prefill=pf, open_seconds=10, backend="metal",
-                peak_rss_bytes=1024, ready=0, free=5120, slots_argument=0, opened=OPENED.copy(),
+                peak_rss_bytes=1024, ready=0, free=opened["slots"], slots_argument=0, opened=opened,
                 first=first, steady=steady, open_to_token_seconds=111)
 
 
@@ -62,10 +67,13 @@ class Profile(unittest.TestCase):
         host = dict(power="AC", thermal_warning=False, processes_listed=True, local_changes=False,
                     chip="Apple M5 Pro", memory_bytes=48 << 30, machine="host", os="os", revision="0" * 40,
                     python="test", kernel="test", page_size=16384)
-        source = self.out / "prose-4096.ids"
-        source.write_bytes(b"1\n" * 4096)
+        files = {}
+        for case in cases.cases(matrix, 64):
+            path = self.out / cases.input_name(case)
+            path.write_bytes(b"1\n" * case["n"])
+            files[path.name] = dict(count=case["n"], cycle=1, sha256=suite.sha256_file(path))
         inputs = dict(training_sha256=suite.sha256_lf(cases.TRAIN), keys=cases.MIXES, reserved=cases.RESERVED,
-                      files={source.name: dict(count=4096, cycle=1, sha256=suite.sha256_file(source))},
+                      files=files,
                       tokenizer_version="test", registry_revision="0" * 40)
         shaders = {p.name: HASH for base in (cases.ROOT / "stbl/metal/compute", cases.MODEL / "metal")
                    for p in base.glob("*.metal")}
@@ -138,6 +146,33 @@ class Profile(unittest.TestCase):
                 suite.write(self.out / "attempts.json", attempts)
                 with self.assertRaises(ValueError):
                     check.check(self.out)
+
+    def shift_hits(self, out, i, hits):
+        # Move every later snapshot too, so that each delta of the run still adds up.
+        data = suite.load(out / f"{i:03}.json")
+        for row, keys in (("prefill", ("after", "delta")), ("first", ("before", "after")), ("steady", ("before", "after"))):
+            for key in keys:
+                data[row][key]["main"][0] += hits
+        suite.write(out / f"{i:03}.json", data)
+        attempts = suite.load(out / "attempts.json")
+        attempts[i]["json"] = suite.sha256_file(out / f"{i:03}.json")
+        suite.write(out / "attempts.json", attempts)
+
+    def test_lookups_repeat(self):
+        # The routes fix the number of lookups, so a run that differs from its twin took another path.
+        for i in (2, 3):
+            self.create()
+            self.shift_hits(self.out, i, 7000)
+            with self.subTest(run=i), self.assertRaisesRegex(ValueError, "lookups"):
+                check.check(self.out)
+
+    def test_acceptance_matrix(self):
+        self.create("confirm")
+        results = check.check(self.out)["results"]
+        self.assertEqual(len(results), 12)
+        self.assertEqual({(r["case"]["mix"], r["case"]["mtp"]) for r in results},
+                         {(mix, mtp) for mix in cases.MIXES for mtp in (False, True)})
+        self.assertTrue(all("comparison" in r for r in results))
 
     def test_bad_attempt(self):
         original = self.create()
@@ -226,6 +261,12 @@ class Profile(unittest.TestCase):
         self.assertEqual(len(report["results"][0]["comparison"]["gains"]), 4)
         with self.assertRaisesRegex(ValueError, "reused session"):
             check.confirm(first, first, parity)
+        for i in (1, 2):
+            self.shift_hits(repeat, i, 7000)
+        with self.assertRaisesRegex(ValueError, "between sessions"):
+            check.confirm(first, repeat, parity)
+        for i in (1, 2):
+            self.shift_hits(repeat, i, -7000)
         # A whole session can agree internally yet differ from the other process group.
         attempts = suite.load(repeat / "attempts.json")
         for i, row in enumerate(attempts):

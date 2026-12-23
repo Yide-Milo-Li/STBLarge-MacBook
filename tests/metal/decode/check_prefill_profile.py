@@ -286,8 +286,10 @@ def check(out):
             output.append(data["trace"]["jobs_by_layer_expert"])
         key = (input_name(case), case["context"], case["mtp"])
         require(predictions.setdefault(key, output) == output, "different greedy token, logits or decode")
-        path = (case["n"], suite.digest(pf["settings"]), case["context"])
-        require(spans.setdefault(path, pf["stats"]) == pf["stats"], "inconsistent layer spans")
+        path = (input_name(case), case["context"], suite.digest(pf["settings"]))
+        # Routes and spans fix the lookups of a path. Its misses can also depend on when the reads land.
+        ran = (pf["stats"], sum(pf["delta"]["main"]))
+        require(spans.setdefault(path, ran) == ran, "inconsistent layer spans or expert lookups")
         if mock:
             result["runs"].append(dict(arm=data["job"]["arm"], stats=pf["stats"],
                                        **({"trace": data["trace"]} if "trace" in data else {})))
@@ -332,8 +334,9 @@ def confirm(out, repeat, parity_dir):
                 require(row["opened"] == ref["opened"] and all(row["prefill"][k] == expected[k]
                         for k in ("token", "logits")), "cold run differs from same-open comparison")
             require(left["prefill"]["stats"] == right["prefill"]["stats"] and
+                    sum(left["prefill"]["delta"]["main"]) == sum(right["prefill"]["delta"]["main"]) and
                     all(left[k]["tokens"] == right[k]["tokens"] and left[k]["next"] == right[k]["next"]
-                        for k in ("first", "steady")), "span or continuation changed between sessions")
+                        for k in ("first", "steady")), "spans, lookups or continuation changed between sessions")
         case = first["case"]
         results.append(dict(case=case, runs=runs, comparison=comparison([r["seconds"] for r in runs], case["n"])))
     return dict(label="repeated native timing with parity", plan=baseline["plan"],
