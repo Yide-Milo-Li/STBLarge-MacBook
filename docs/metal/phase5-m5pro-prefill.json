@@ -1,0 +1,79 @@
+{
+  "format": "metal-prefill-v1",
+  "device": "Apple M5 Pro, 48 GiB",
+  "positions": 4096,
+  "context": 8192,
+  "slots": 5120,
+  "draft": false,
+  "timed_call": "stbl_prefill",
+  "fresh_process_per_run": true,
+  "revision": "74139f3204945ab2077f542d887df6a45e41bea6",
+  "library_sha256": "38d8d3bb14934602b587daca64c9c23a833d1c23321b0765a08d5f378826fb41",
+  "parallel_crc": true,
+  "mode_order": ["chunked", "64", "128", "192", "384"],
+  "mode_units": "MiB for the layer-wise modes",
+  "layout_columns": ["spans", "span_capacity", "shared_buffer_bytes"],
+  "layout": [
+    [0, 0, 0],
+    [6, 776, 66760832],
+    [3, 1552, 133521664],
+    [2, 2328, 200282496],
+    [1, 4096, 352387072]
+  ],
+  "training": {
+    "source": "scripts/prompts_train.json",
+    "prompt_count": 91,
+    "joined_tokens": 1923,
+    "construction": "Join the values with blank lines, then cycle the token IDs to 4096 positions.",
+    "token": 271,
+    "identical_token_logits_and_state": true,
+    "lookups": [675808, 47443, 27233, 18512, 10062],
+    "misses": [63536, 47443, 27233, 18512, 10062],
+    "forward_reverse": {
+      "revision": "a7c9d005c5623682b4ddec6f43496aa55422d668",
+      "runs": 10,
+      "diagnostic_mean_seconds": [105.38, 86.0536, 79.6969, 76.7188, 77.9768],
+      "runs_with_compressions": 10,
+      "runs_with_pageouts": 9,
+      "runs_with_swapins": 1,
+      "swapins": 4
+    },
+    "instrumented_single_pass": {
+      "revision": "74139f3204945ab2077f542d887df6a45e41bea6",
+      "diagnostic_seconds": [105.824, 85.77, 79.214, 76.22, 76.336],
+      "unflagged_modes": ["64"]
+    },
+    "selected_budget_mib": null
+  },
+  "held_out": {
+    "sample": "lbv2-66f39aa7",
+    "used_for_selection": false,
+    "source_json_sha256": "e2cd9bc04bdeb64e82529824db4d01edd7302b25ce25a3c239b6145a84aedc05",
+    "source_16652_lines_sha256": "6f6c1d7e94e45cd3229974016dac0af85db01c1438ec29f61f28f0283352455d",
+    "prefix_4096_lines_sha256": "3a2d6aef1b04cacc9a425b91b8eac8c82bc3b3b33f451ea268c75389480ede66",
+    "input_int32_sha256": "4afac47c39dce1264bd4d5e1034a7a04897b2b7ec3ffae4aeaeb42e96cabd429",
+    "token": 6187,
+    "final_logits_fp32_sha256": "fccb21e45fc1871be35863a5dba2eb55f3ce6047f5cadf7e5339aa11f338b156",
+    "state_sha256": "354ebdcef4b26e4149388d90642e00b5dd9da87bfcae42b069e365c5a25cbbe3",
+    "identical_token_logits_and_state": true,
+    "lookups": [710843, 42836, 23667, 16345, 8610],
+    "misses": [52028, 42836, 23667, 16345, 8610],
+    "source_summary_sha256": "71403b726a1ac6ca832ce0e0ded1e66f2625b333b8e89911d55e8c2d5aa53267",
+    "peak_rss": "Process ru_maxrss in bytes, including state save",
+    "vm_counters": "System-wide deltas over the process lifetime unless labeled call",
+    "health_exclusion": "System process at 120.5% CPU in the exit snapshot",
+    "columns": ["mode", "order", "seconds", "peak_rss_bytes", "compressions", "call_compressions", "pageouts", "swapins", "swapouts", "flag", "raw_json_sha256"],
+    "runs": [
+      ["chunked", "forward", 100.889768, 28703293440, 0, 0, 0, 0, 0, "clean", "3ace6f2ca3c63ddc3c5ea8dc0b157c9aa441360478ec71e26f4c4aea1a65e3a1"],
+      ["64", "forward", 84.266632, 28714336256, 0, 0, 0, 0, 0, "clean", "a988d798890b11e7487fc63edafa86258eef4ff29e64d9daf3687df232c9ad5e"],
+      ["128", "forward", 78.245538, 28714352640, 14, 14, 0, 0, 0, "compressions", "4e455d0a75d5c60679b542aa653493a7c54af7e2ec29b6d8168e7563c3bc0690"],
+      ["192", "forward", 75.487811, 28714270720, 0, 0, 0, 0, 0, "clean", "143b4d8b3a1b6cbae1a9502b139e92f1754bd40d5d411030cd39b9019b918210"],
+      ["384", "forward", 76.314952, 26356826112, 177764, 177764, 0, 0, 0, "compressions", "37559a7c3499d773996e47189089611cc5e58e5a75cf0b28c4d749f91e1bc695"],
+      ["384", "reverse", 75.997758, 28714188800, 0, 0, 0, 0, 0, "clean", "096d3d7d2d8d94a65e357463518bbaa058a69c01d3e607126d8f6a18252d9bab"],
+      ["192", "reverse", 75.38252, 28780937216, 345, 0, 0, 0, 0, "compressions", "90d5a165f5ce7226082452215379ae0c11e8b6d91ed040b6cc9f7ea55a80acf7"],
+      ["128", "reverse", 78.469127, 28661465088, 4809, 0, 0, 0, 0, "compressions", "a04d92d4a9ff31991b44369789c3be80dafb0a03c6b90aed7b72f9e2423f9279"],
+      ["64", "reverse", 84.31703, 28714303488, 0, 0, 0, 0, 0, "clean", "0a8440c394ec332f3ad926c67c33aab1d2b90bb624def3d597db69a390a5dda2"],
+      ["chunked", "reverse", 100.180455, 28703621120, 0, 0, 0, 0, 0, "health", "1d07ceac9611c44d61424db88155a1a8926e92117ef9482650803ba31520e6e5"]
+    ]
+  }
+}
