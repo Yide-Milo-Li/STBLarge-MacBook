@@ -2519,6 +2519,7 @@ class Handler(BaseHTTPRequestHandler):
     resp_store = responses_api.Store(256)  # --responses-store: stored responses (previous_response_id, GET /v1/responses/{id})
     strict_tools = False  # --responses-strict-tools: a tool type /v1/responses cannot hand the model is a 400, not skipped
     slot_dir = None  # --slot-save-path: where POST /slots/{id}?action=save / restore keep conversations
+    trim = None  # malloc_trim, called after each POST (give_back)
     slow = None  # stblarge serve's line when the model's copies are not read (on /health)
     loopback = False  # --host is a loopback address (cross_site: the Host a request names is checked)
     allow_hosts = frozenset()  # --allow-host: Host values taken on a loopback --host besides localhost and IP addresses
@@ -2648,6 +2649,13 @@ class Handler(BaseHTTPRequestHandler):
                        for n, t, h, v in rows) + e.mets.text(MODEL)
 
     def do_POST(self):
+        try:
+            self.take_post()
+        finally:
+            if self.trim:
+                self.trim(0)
+
+    def take_post(self):
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:  # (the body's end is not known: the connection closes after the reply)
@@ -3183,6 +3191,21 @@ def listen_queue(httpd):
     httpd.socket.listen(socket.SOMAXCONN)
 
 
+def give_back():
+    """(glibc) What a request is done with goes back to the system instead of staying free inside the process: blocks of 1 MiB and
+    more get a mapping of their own, gone when freed, and do_POST calls the function returned (malloc_trim) for the free pages
+    among the smaller ones. None on a C library that lacks either."""
+    try:
+        c = ctypes.CDLL(None)
+        mallopt, trim = c.mallopt, c.malloc_trim
+    except AttributeError:
+        return None
+    mallopt(-3, 1 << 20)  # M_MMAP_THRESHOLD: set, it no longer grows with the blocks freed
+    mallopt(-1, 128 << 10)  # M_TRIM_THRESHOLD, at its default: it may have grown before this
+    trim.argtypes = [ctypes.c_size_t]
+    return trim
+
+
 def main(prepare=None):
     """prepare (stblarge serve's): called in the loading thread, after the port opens, before the engine loads; it returns the
     checkpoint directory (found, fetched and converted meanwhile: every endpoint answers 503 until the engine is loaded)."""
@@ -3318,6 +3341,7 @@ def main(prepare=None):
     a.lib = backends.choose(a.lib, a.backend, a.model)
     run.check_lib(a.lib, a.backend)  # before the port opens and anything is fetched
     run.raise_memlock()  # before any thread (stblarge serve: done already)
+    Handler.trim = give_back()  # after noswap, which may run this process again
     try:  # before the load: a port in use costs no memory
         httpd = ThreadingHTTPServer((a.host, a.port), Handler)
     except OSError as e:
