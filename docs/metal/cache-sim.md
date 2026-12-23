@@ -198,8 +198,8 @@ traces of the [decode report](phase4-m5pro-decode.md#the-traces). The
 names one change to test on the device, 6,144 slots in place of 5,120. The
 [device comparison](phase4-device-comparison.md) measured the simulated misses
 and about 70% of the expected gain. The default stayed at 5,120 because of the
-memory pressure at 6,144. The 48 GiB M5 Pro has since moved to
-[4,096 slots](phase5-capacity.md#verify-the-m5-pro-scan-offline). Synthetic traces test the mechanics
+memory pressure at 6,144. The 48 GiB M5 Pro opens
+[4,096 slots](phase5-capacity.md#verify-the-m5-pro-scan-offline) above 16,384 positions. Synthetic traces test the mechanics
 only.
 
 Token times on real routes are measured in the decode report. An estimate for a

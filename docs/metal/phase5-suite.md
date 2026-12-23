@@ -2,6 +2,20 @@
 
 The [session runner](../../tests/metal/decode/run_suite_session.py) compares drafts off and on at one revision. Checks 1 and 2 can share a directory. Give Check 3 its own directory. Follow [CONTRIBUTING](../../CONTRIBUTING.md#checks-before-you-open-a-pull-request) for comparisons against another revision on the same machine. Keep the 13 samples out of tuning.
 
+## 5,120 slots again at `ec842dd`
+
+`ec842dd` opens 5,120 slots up to 16,384 positions and keeps the uncached weight reads of `ab5826e`. [Checks 1 and 2](phase5-m5pro-ec842dd.json) ran five and a half hours after the last restart, after ten minutes without other work, with `--vm-quiet-seconds 60`. **Check 2 passed strict timing at the speed of `f0a7f9b`:**
+
+| Revision | Slots | Weight reads | Flagged runs | Drafts off, tok/s | Drafts on, tok/s |
+| --- | ---: | --- | ---: | ---: | ---: |
+| `f0a7f9b` | 5,120 | File cache | 3/8 | 22.617 | 26.316 |
+| `ab5826e` | 4,096 | Uncached | 0/8 | 21.262 | 24.122 |
+| `ec842dd` | 5,120 | Uncached | 0/8 | 22.649 | 26.339 |
+
+All token IDs and stored top-two arrays equal those of the other two sessions, and Check 1 gave the same 256 IDs and FP32 logits. Misses per token are those of `f0a7f9b`, 12.21 on `c-hashtable` and 6.24 on `en-story` with drafts off. The two rounds differ by at most 2.1%.
+
+Memory stays tight at this size. At least 25.9 GiB were free before each run of Check 2 and 0.24 GiB at the lowest point. Check 1, which is not timed, recorded 83,151 compressions, 40 pageouts and 16 swap-outs in its first run and 5,887 compressions in the second. The runs of Check 2 recorded none. The preflight, the staging and the free memory at the start all differ from `f0a7f9b`, so the session does not show which of them kept the timing clean. Check 3 and the 32K scan were not repeated on this build.
+
 ## M5 Pro retest at `ab5826e`
 
 The [retest](phase5-m5pro-ab5826e.json) passed the automatic 32K scan and strict Check 2. The first Check 3 session failed strict timing on one run. A separate run of all 13 pairs passed strict timing together with the original short session and capacity report.

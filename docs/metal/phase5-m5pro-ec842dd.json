@@ -1,0 +1,16 @@
+{"format": "metal-slots-by-context-v1", "revision": "ec842dd40450503d38079dcf65b064ac8dd2881d", "device": "Apple M5 Pro, 48 GiB", "macos": "27.3", "model": "Qwen4-35B-A3B", "boot": "Wed Dec 23 01:46:45 2026", "start": "Wed Dec 23 07:15:32 PST 2026", "short_context_slots": 5120, "page_bytes": 16384, "library_sha256": "e400820c1633eaa85502f53db0edc3fcda6ab74dac55eeffc9a4b3a43904d9b3", "config_sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba", "model_metadata_sha256": "f7dd1a74bef89c97e9dbed29475e9a3e3f31fa4a857c44b61e95f8f561522976", "bundle_sha256": "3c4865bc3c74616ea8710e097de4321ed337545c79771f2d2d41cc05bc226b59", "memory_growth": ["pageouts", "swapouts", "compressions", "decompressions", "swapins"],
+"check1": {"same_tokens": true, "same_arrays": true, "columns": ["drafts", "ids_sha256", "logits_sha256", "npz_sha256", "memory_growth", "min_free_pages", "seconds"], "runs": [
+[false, "a8c669f5c082ad290cca151ea3c1b49dc8350644b82f1ceb26d674af3a8bb5c7", "b80e128597fabc44e2892f6b14f48343623dcbdad15811a48b6c7963a458b36e", "bf925f17c7d31adaeef8555a45872b86fb7317f3884821a3501e255afc7c67ff", [40, 16, 83151, 1743, 0], 7664, 24.3],
+[true, "a8c669f5c082ad290cca151ea3c1b49dc8350644b82f1ceb26d674af3a8bb5c7", "b80e128597fabc44e2892f6b14f48343623dcbdad15811a48b6c7963a458b36e", "e2524611f9c310c2a02a315375ba582372adc70bd3311baaa78fa44f86232754", [2, 0, 5887, 154, 0], 13976, 24.1]]},
+"check2": {"timing_valid": true, "samples": {
+"c-hashtable": {"ids_sha256": "4f18708f44439f65a1fe87bdb2099a4cc29840491e06c4c10f7ed289514484ad", "tokens_sha256": "d0b81e3a45576b70e1747e37acf5f2fcd48d697243091e3f1a94dc31e088fcaa", "top_sha256": "9fc79e8f6b162797b43606a312146590e57e62b800aa1e87305fd0eb44f9fac1"},
+"en-story": {"ids_sha256": "6b4b710e9f5de701872cfb2b2c578b36b606e7e610a30e139d1f0593e1ce584c", "tokens_sha256": "cafb390da7e5ac1f72f5df8f8c977a316db57ce59581d86a44c4dca1f7b3b87e", "top_sha256": "c33f19e2cec145cd194a6480880c5c46d8adffb1fcfb12c39af26fac4adae968"}},
+"columns": ["sample", "round", "order", "drafts", "decode_tok_s", "decode_s", "prefill_s", "gen_tokens", "passes", "verified_drafts", "misses_per_token", "draft_misses_per_pass", "memory_growth", "min_free_pages", "start_free_pages", "preflight_seconds", "timing_flags"], "runs": [
+["c-hashtable", 1, 0, false, 21.543, 23.7, 3.2, 512, 511, 0, 12.21, 0.0, [0, 0, 0, 10, 0], 16163, 1700501, 60.307, []],
+["c-hashtable", 1, 1, true, 27.934, 18.3, 3.2, 512, 148, 396, 13.61, 1.43, [0, 0, 0, 107, 0], 16282, 1767528, 60.318, []],
+["en-story", 1, 2, false, 23.522, 21.7, 2.9, 512, 511, 0, 6.24, 0.0, [0, 0, 0, 18, 0], 19196, 1778953, 60.316, []],
+["en-story", 1, 3, true, 24.499, 20.9, 2.8, 512, 347, 205, 6.75, 0.63, [0, 0, 0, 50, 0], 15748, 1776906, 60.331, []],
+["en-story", 2, 4, true, 24.618, 20.8, 2.9, 512, 347, 205, 6.75, 0.63, [0, 0, 0, 0, 0], 17946, 1774555, 60.277, []],
+["en-story", 2, 5, false, 23.53, 21.7, 2.9, 512, 511, 0, 6.24, 0.0, [0, 0, 0, 4, 0], 22174, 1774802, 60.314, []],
+["c-hashtable", 2, 6, true, 28.306, 18.1, 3.2, 512, 149, 389, 13.46, 1.4, [0, 0, 0, 2, 0], 16053, 1771823, 60.312, []],
+["c-hashtable", 2, 7, false, 22.003, 23.2, 3.2, 512, 511, 0, 12.21, 0.0, [0, 0, 0, 1, 0], 24398, 1775516, 60.324, []]]}}

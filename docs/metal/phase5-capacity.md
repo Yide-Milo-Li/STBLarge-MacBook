@@ -43,11 +43,13 @@ A lookup count does not show that the verifier saw a proposal, so the scan also 
 
 ## Verify the M5 Pro scan offline
 
-The Metal library uses 4,096 slots at every context length on the 48 GiB M5 Pro profile. Other devices keep 5,120. A positive slot request still takes precedence. The cache never exceeds the number of enabled experts. Compared with the previous short-context policy, the smaller pool saves 4.17 GiB at 4,374,528 bytes per slot. It can increase expert reads. It also moves short contexts on this profile from the [parallel CRC](expert-cache.md#loads-and-failures), which is on by default only at 2,048 and 5,120 slots, to the serial one. The [short suite](phase5-suite.md#m5-pro-retest-at-ab5826e) measured the new default at short contexts. The [decoder runs at 8,192 positions](#m5-pro-cache-and-crc-results) compare both sizes, but memory activity invalidated that comparison.
+The Metal library uses 5,120 slots. On the 48 GiB M5 Pro profile it uses 4,096 above 16,384 positions, which saves 4.17 GiB at 4,374,528 bytes per slot. A positive slot request still takes precedence. The cache never exceeds the number of enabled experts. The smaller pool reads more experts and checks them with the serial CRC, since the [parallel one](expert-cache.md#loads-and-failures) is on by default only at 2,048 and 5,120 slots.
+
+`ab5826e` used 4,096 slots at every context length. That build passed strict timing in the second of two full sessions, but short contexts lost [7 to 11% of their throughput](phase5-suite.md#throughput-against-f0a7f9b). `ec842dd` returned to 5,120 slots there and kept the uncached staging described below. Its [short suite](phase5-suite.md#5120-slots-again-at-ec842dd) passed strict timing at the speed of `f0a7f9b`.
 
 On the same M5 Pro profile, the library asks macOS to skip file caching and read-ahead on the weight store descriptors before verifying and staging weights. The store still checks the same source words and block CRCs. This can increase cold load time. A repeated open can no longer rely on the file cache for these reads. The open log records the effective slot count and context. The standalone decoder's explicit settings are unchanged.
 
-At `8e9dbb4`, 5,120 slots on the 48 GiB M5 Pro triggered 2,637 compressions after warm-up with MTP off. The worker stopped before completing the context. MTP on did not run. The next policy selected 4,096 slots above 16,384 positions and kept 5,120 at shorter lengths.
+At `8e9dbb4`, 5,120 slots on the 48 GiB M5 Pro triggered 2,637 compressions after warm-up with MTP off. The worker stopped before completing the context. MTP on did not run. The current policy, 4,096 slots above 16,384 positions, dates from that run.
 
 The [run command](../../stbl/cli.py) defaults to 32,768 positions. The [server](../../stbl/serve.py) defaults to 65,536. Both open 4,096 slots on this profile. **65,536 positions remain untested.** The scan stops at 32,768.
 
