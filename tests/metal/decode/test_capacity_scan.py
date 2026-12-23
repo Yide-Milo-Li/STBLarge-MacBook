@@ -712,7 +712,9 @@ class ProbeTests(unittest.TestCase):
         lib.stbl_step_n.side_effect = verify
         lib.stbl_rollback.side_effect = rollback
         holds = []
-        with (patch.dict(os.environ, STBL_DSPARK=str(int(not mtp))), patch.object(ct, "CDLL", return_value=lib),
+        experiments = ("STBL_METAL_PREFILL_BATCH_SWIGLU", "STBL_METAL_PREFILL_PIPELINE")
+        with (patch.dict(os.environ, dict.fromkeys(experiments, "1"), STBL_DSPARK=str(int(not mtp))),
+              patch.object(ct, "CDLL", return_value=lib),
               patch.object(probe.time, "sleep", side_effect=lambda seconds: holds.append((seconds, pos)))):
             try:
                 result = probe.probe("mock", "ckpt", [0, 1], case)
@@ -720,6 +722,8 @@ class ProbeTests(unittest.TestCase):
                 lib.stbl_close.assert_called_once_with(123)
             self.assertEqual(os.environ["STBL_DSPARK"], str(int(mtp)))
             self.assertEqual(os.environ["STBL_METAL_PREFETCH_FILL"], "1")
+            for key in experiments:
+                self.assertIsNone(os.environ.get(key), key)
             self.assertEqual(lib.stbl_open.call_args.args[1:3], (4096, 0 if automatic else slots))
             self.assertEqual(result["slots_argument"], lib.stbl_open.call_args.args[2])
             preloaded = slots if resident else 0

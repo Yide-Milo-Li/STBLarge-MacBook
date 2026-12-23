@@ -19,6 +19,8 @@ For an Apple Silicon run, build the `../../build/metal/decode/libstbl_metal.so` 
 * `--max-seconds` limits each child process, including model open and prefill. The default is 1800 seconds. Long contexts can require a larger limit. A short probe can still read an entire cache of experts.
 * By default the worker forces chunked prefill, even if the parent shell enables layer-wise prefill. For a separate [layer-wise scan](device-prefill.md#span-budgets), pass `--layer-prefill-bytes` with a positive byte count. The plan adds that entire budget to the subtotal. The scan requires more than 16 total positions and rejects a missing diagnostic, a chunked fallback or inconsistent span counts. Use a separate JSON path for each budget.
 
+The worker clears inherited `STBL_METAL_PREFILL_BATCH_SWIGLU` and `STBL_METAL_PREFILL_PIPELINE` settings before opening the library. A layer-wise scan measures the original workspace layout and sequential leases. It cannot establish memory fit for either experimental path.
+
 ## What a case exercises
 
 The [worker](../../tests/metal/decode/capacity_probe.py) sets `STBL_DSPARK` and `STBL_METAL_PREFETCH_FILL` before open. It cycles the IDs through a width-eight prefill, leaving eight positions for greedy decoding. If the prompt leaves unoccupied slots, `stbl_cache_warm` fills them from the enabled groups. A cancelled prefetch read releases its slot only when it lands, so the worker repeats the call until every slot is ready. After decoding it holds the full cache and context for 2.5 seconds, long enough for a live sample. The worker exits if the scan that started it dies.

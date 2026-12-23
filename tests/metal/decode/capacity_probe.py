@@ -198,7 +198,9 @@ def probe(path, ckpt, ids, case):
     os.environ.update(STBL_METAL_LAYER_PREFILL=str(int(bool(budget))), STBL_METAL_LAYER_PREFILL_BYTES=str(budget))
     os.environ.update(STBL_DSPARK=str(int(case["mtp"])), STBL_MTP_DRAFTS=str(WIDTH - 1),
                       STBL_METAL_PREFETCH_FILL=str(int(case["prefetch_fill"])))
-    for key in ("STBL_DUMP", "STBL_DUMP_ROUTES", "STBL_DRAFT_TOPK"):
+    # The capacity report describes the baseline span layout and lease schedule.
+    for key in ("STBL_DUMP", "STBL_DUMP_ROUTES", "STBL_DRAFT_TOPK",
+                "STBL_METAL_PREFILL_BATCH_SWIGLU", "STBL_METAL_PREFILL_PIPELINE"):
         os.environ.pop(key, None)
     if not os.environ.get("STBL_METAL_ROOT"):
         os.environ["STBL_METAL_ROOT"] = str(Path(__file__).resolve().parents[3] / "stbl")
