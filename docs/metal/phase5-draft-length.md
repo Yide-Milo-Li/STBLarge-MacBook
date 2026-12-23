@@ -95,7 +95,7 @@ The simulation fits the slow run but does not prove what happened in it, because
 
 ### Trying again: `STBL_DRAFT_RETRY=1`
 
-This setting is off by default and takes `0` or `1`. **It has not been measured on a device.** With it on, the rule offers one draft after N rounds in a row without any, whatever the prices say.
+This setting is off by default and takes `0` or `1`. A [first screen](#first-screen-on-the-m5-pro) on the M5 Pro shortened the long streaks and slowed no prompt. With it on, the rule offers one draft after N rounds in a row without any, whatever the prices say.
 
 - **The wait follows from the cost.** A failed retry costs D + S. N is 50 × (D + S) / R, rounded up, so that this is at most 2% of the time of the rounds before it. N is never more than 50, because a draft that costs more than a round cannot pay and its price may be stale.
 - **Failures double the wait**, twice at most. If every retry fails, the overhead per token is at most 2% of R, then 1%, then 0.5%. The longest streak is 50 rounds before the first retry and 200 later. With the times above (10 + 29 of 54 ms), N is 36 and a failed retry adds 1.1 ms a token, then 0.5 and 0.3 ms.
@@ -118,6 +118,18 @@ Only the number of drafts changes. Tokens, logits and the saved sequence stay th
 A conversation that is loaded for each answer and always stops before N rounds therefore never reaches a retry.
 
 Two alternatives were rejected after a simulation with the same times, which is not in the repository. Limiting each step to three times the average handles a slow step, but not a low P. Letting D and P fade towards their starting values in every silent round, as `STBL_DRAFT_FORGET` does on CUDA, resumed soonest. It has no back-off, and where every draft was wrong it took 24% longer than the current rule, against 0.3% with the retry.
+
+### First screen on the M5 Pro
+
+[Four cold processes](phase5-m5pro-draft-retry.json) answered three of the archived prompts with the setting 0, 1, 1 and 0. The build was `ca96eef`, this branch on top of `ec842dd`, with 5,120 slots. All four gave the same tokens for a prompt, and no process had a compression, pageout or swap:
+
+| Prompt | ms a token, off | ms a token, on | Change of the mean | Longest streak, off | Longest streak, on |
+|---|---:|---:|---:|---:|---:|
+| `essay-2600` | 45.46, 45.33 | 44.96, 45.38 | -0.5% | 34, 35 | 9, 34 |
+| `edit-2600` | 42.56, 43.74 | 43.06, 41.79 | -1.7% | 29, 23 | 36, 15 |
+| `edit-8000` | 52.82, 52.88 | 44.64, 47.51 | **-12.8%** | 137, 138 | 33, 37 |
+
+Both `edit-8000` answers without the setting went silent the same way. The third round verified seven drafts and kept one, and no draft followed for more than 130 rounds. With the setting on, the rule tried again after 33 and 37 rounds, and every later draft was right. The other two prompts changed by less than the runs of one setting differ. Two runs a setting and three prompts do not justify a new default. The longer comparison below is still to be run.
 
 ### Measuring it
 
@@ -204,7 +216,7 @@ The setting is worth turning on only if it shortens the long streaks and no prom
 
 Before the run, drafts were to be disabled past 2,051 positions if the default rule was slower there overall and on most tasks. It was faster on all of them. The defaults stay as they are.
 
-Feeding prompt positions to the draft layer [in blocks](#blocks-of-eight) has since removed most of the extra prompt time. The rule can now [try a draft again](#trying-again-stbl_draft_retry1) after a long streak without one. This is off by default until it has been measured.
+Feeding prompt positions to the draft layer [in blocks](#blocks-of-eight) has since removed most of the extra prompt time. The rule can now [try a draft again](#trying-again-stbl_draft_retry1) after a long streak without one. This is off by default until the longer comparison has been run.
 
 ## Checks and limits
 
