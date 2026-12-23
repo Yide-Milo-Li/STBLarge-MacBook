@@ -5,12 +5,16 @@ WIDE_GDN_SIM := $(TEST)/wide_gdn_sim
 WIDE_GDN_DEPS := $(WIDE_GDN_SRC) $(HEADERS) Makefile $(TEST)/wide_gdn.mk $(WIDE_GDN_LIB) ../compute/kernels.metal
 WIDE_GDN_ARGS := ../compute/kernels.metal $(WIDE_GDN_LIB) $(TEST)/fixture
 
-.PHONY: test-wide-gdn-host test-wide-gdn-host-sanitize test-wide-gdn bench-wide-gdn
+.PHONY: test-wide-gdn-host test-wide-gdn-host-sanitize test-wide-gdn-mutations test-wide-gdn bench-wide-gdn
 test-wide-gdn-host: $(BUILD)/test_wide_gdn_host
 	"$<" $(WIDE_GDN_ARGS)
 
 test-wide-gdn-host-sanitize: $(BUILD)/san_wide_gdn_host
 	"$<" $(WIDE_GDN_ARGS)
+
+# Changed copies of the shader and encoder, each of which the host test must catch.
+test-wide-gdn-mutations:
+	python3 -B $(TEST)/test_wide_gdn_mutations.py --cxx "$(CXX)"
 
 $(BUILD)/san_wide_gdn_host: WIDE_GDN_SAN := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
 $(BUILD)/test_wide_gdn_host $(BUILD)/san_wide_gdn_host: $(WIDE_GDN_DEPS) $(WIDE_GDN_SIM)/dispatcher.cpp \

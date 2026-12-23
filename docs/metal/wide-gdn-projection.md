@@ -18,14 +18,19 @@ Run from the repository root. The host tests require a C++17 compiler.
 ```sh
 make -C stbl/metal/engine -j2 test-wide-gdn-host
 make -C stbl/metal/engine -j2 test-wide-gdn-host-sanitize
+make -C stbl/metal/engine test-wide-gdn-mutations
 ```
 
 On Linux under WSL, the host tests compiled the [shader](../../stbl/models/qwen4_moe/metal/kernels_qwen4_wide_gdn.metal)
 as C++ and compared it with the ordered CPU reference. The simulator runs
 each SIMD group in descending lane order and records the operands needed
 for lane zero. It checks the gather, both rows of each tile, every FP32
-sum, BF16 rounding and the scatter. It cannot verify Metal compilation,
-device arithmetic, barriers, register use or timing.
+sum, BF16 rounding and the scatter. Each kernel runs on copies of exactly
+the ranges its dispatch declares, so the sanitizer build also reports an
+access outside them. The [mutation check](../../tests/metal/decode/test_wide_gdn_mutations.py)
+changes the shader or the encoder and requires the sanitizer build to fail
+as expected. None of this can verify Metal compilation, device arithmetic,
+barriers, register use or timing.
 
 For a native run, use an Apple Silicon Mac with Metal 3.2. The following
 dry run shows the build and the shader paths.

@@ -1,5 +1,6 @@
 // Test-only dispatcher. Compile the candidate source as C++ and use the
 // independent ordered GEMV reference for the split control.
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <functional>
@@ -81,6 +82,28 @@ static uint16_t *words(const DeviceBuffer *b, BufferSlice s) {
     return reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(b->contents()) + s.offset_bytes);
 }
 
+struct DeclaredRange {
+    uint16_t *words;
+    uint64_t bytes;
+    bool write;
+};
+
+// Metal's dispatcher derives barriers and conflict checks from the declared
+// ranges alone. Run each shader on allocations of exactly those sizes, so the
+// sanitizer build reports an access outside a range even when it stays inside
+// the device buffer. Writes return to the buffers afterwards.
+template <size_t N, typename Run>
+static void on_declared_ranges(const DeclaredRange (&args)[N], Run run) {
+    std::vector<uint8_t> copies[N];
+    for (size_t i = 0; i < N; ++i) {
+        const auto *bytes = reinterpret_cast<const uint8_t *>(args[i].words);
+        copies[i].assign(bytes, bytes + args[i].bytes);
+    }
+    run(copies);
+    for (size_t i = 0; i < N; ++i)
+        if (args[i].write) std::copy(copies[i].begin(), copies[i].end(), reinterpret_cast<uint8_t *>(args[i].words));
+}
+
 bool Dispatcher::encode_gemv(CommandBatch &batch, const ProjectionView &v, const ProjectionBuffers &b,
                              const F11GemvVariant &, ComputeError &err) const {
     if (!validate_projection_view(v, err) || v.layout != WeightLayout::kBf16RowMajor) return false;
@@ -103,14 +126,18 @@ bool Dispatcher::encode_kernel(CommandBatch &batch, const std::string &library, 
         if (index >= count || args[index].write != write || args[index].slice.length_bytes != size ||
             !validate_buffer_slice(args[index].slice, size, 4, "buffer", err))
             throw std::runtime_error("bad kernel argument " + std::to_string(index));
-        return words(args[index].buffer, args[index].slice);
+        return DeclaredRange{words(args[index].buffer, args[index].slice), size, write};
     };
     if (function == "qw_wide_gdn_copy") {
         const auto n = grid.groups * grid.threads_per_group;
         if (count != 2 || params || bytes) throw std::runtime_error("bad copy ABI");
-        auto *src = arg(0, 2 * n, false), *dst = arg(1, 2 * n, true);
+        const DeclaredRange ranges[] = {arg(0, 2 * n, false), arg(1, 2 * n, true)};
         batch.impl_->ops.emplace_back([=] {
-            for (uint32_t i = 0; i < n; ++i) sim::qw_wide_gdn_copy(src, dst, i);
+            on_declared_ranges(ranges, [&](std::vector<uint8_t> *data) {
+                const auto *src = reinterpret_cast<const uint16_t *>(data[0].data());
+                auto *dst = reinterpret_cast<uint16_t *>(data[1].data());
+                for (uint32_t i = 0; i < n; ++i) sim::qw_wide_gdn_copy(src, dst, i);
+            });
         });
         return true;
     }
@@ -121,22 +148,31 @@ bool Dispatcher::encode_kernel(CommandBatch &batch, const std::string &library, 
                       function == "qw_wide_gdn_32" ? 32u : 0u;
     if (!p.positions || p.positions > tile || p.trace > 1 || grid.groups * 8 != p.rows ||
         grid.threads_per_group != 128) throw std::runtime_error("bad projection grid or function");
-    auto *w = arg(0, 2 * p.rows * p.k, false), *x = arg(1, 2 * p.k * p.positions, false);
-    auto *y = arg(2, 2 * p.rows * p.positions, true);
-    auto *sums = reinterpret_cast<float *>(arg(3, p.trace ? 4 * p.rows * p.positions : 4, true));
-    auto *width = reinterpret_cast<uint32_t *>(arg(4, 4, true));
+    const DeclaredRange ranges[] = {
+        arg(0, 2 * p.rows * p.k, false),      arg(1, 2 * p.k * p.positions, false),
+        arg(2, 2 * p.rows * p.positions, true), arg(3, p.trace ? 4 * p.rows * p.positions : 4, true),
+        arg(4, 4, true),
+    };
     const auto run = tile == 8 ? sim::qw_wide_gdn_8 : tile == 16 ? sim::qw_wide_gdn_16 : sim::qw_wide_gdn_32;
     batch.impl_->ops.emplace_back([=] {
-        for (uint32_t g = 0; g < grid.groups; ++g) {
-            for (uint32_t sg = 0; sg < grid.threads_per_group / 32; ++sg) {
-                for (int lane = 31; lane >= 0; --lane) {
-                    sim::current_lane = lane;
-                    sim::shuffle_index = 0;
-                    run(w, x, y, sums, width, p, g, sg, lane);
-                    if (sim::shuffle_index != 10 * p.positions) throw std::runtime_error("missing shader reduction");
+        on_declared_ranges(ranges, [&](std::vector<uint8_t> *data) {
+            const auto *w = reinterpret_cast<const uint16_t *>(data[0].data());
+            const auto *x = reinterpret_cast<const uint16_t *>(data[1].data());
+            auto *y = reinterpret_cast<uint16_t *>(data[2].data());
+            auto *sums = reinterpret_cast<float *>(data[3].data());
+            auto *width = reinterpret_cast<uint32_t *>(data[4].data());
+            for (uint32_t g = 0; g < grid.groups; ++g) {
+                for (uint32_t sg = 0; sg < grid.threads_per_group / 32; ++sg) {
+                    for (int lane = 31; lane >= 0; --lane) {
+                        sim::current_lane = lane;
+                        sim::shuffle_index = 0;
+                        run(w, x, y, sums, width, p, g, sg, lane);
+                        if (sim::shuffle_index != 10 * p.positions)
+                            throw std::runtime_error("missing shader reduction");
+                    }
                 }
             }
-        }
+        });
     });
     return true;
 }
