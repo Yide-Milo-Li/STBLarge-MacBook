@@ -175,6 +175,16 @@ class Latency(unittest.TestCase):
                 opened = json.loads((root / "trace.jsonl").read_text())
                 self.assertEqual(opened["draft"], not requested)
 
+    def test_metal_settings_stay_out(self):
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, STBL_CTX_X="1", MTL_SHADER_VALIDATION="1",
+                                                               METAL_DEVICE_WRAPPER_TYPE="1"),
+              patch.object(probe.subprocess, "Popen", side_effect=OSError) as start, self.assertRaises(OSError)):
+            args = SimpleNamespace(root=Path(tmp), ckpt="c", lib="l", prompt="p", ctx=2048, mock=True, mtp=0, layer_bytes=0)
+            with probe.launch(args, dict(runs=[]), "run"):
+                pass
+        inherited = {k for k in start.call_args.kwargs["env"] if k.startswith(("STBL_", "MTL_", "METAL_"))}
+        self.assertEqual(inherited, {"STBL_METAL_ROOT", "STBL_DSPARK", "STBL_METAL_LAYER_PREFILL"})
+
     def test_host_flags(self):
         counters = dict(compressions=0, swapins=0, swapouts=0, swap_used_mb=0, pageouts=0, pressure_level=1)
         host = dict(power="AC", thermal_warning=False, revision="a")

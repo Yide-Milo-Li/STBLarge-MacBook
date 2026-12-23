@@ -253,7 +253,8 @@ def launch(args, report, name, chunk=None, cancel=False):
         (state / "cancel").touch()
     if args.mock:
         (state / "mock").touch()
-    env = {k: v for k, v in os.environ.items() if not k.startswith("STBL_")}
+    # Metal's own variables turn on validation, capture and the HUD, which change the timing.
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("STBL_", "MTL_", "METAL_"))}
     env.update(HF_HUB_OFFLINE="1", XDG_STATE_HOME=str(state), STBL_METAL_ROOT=str(STBL),
                STBL_DSPARK=str(args.mtp), STBL_METAL_LAYER_PREFILL=str(int(bool(args.layer_bytes))))
     if args.layer_bytes:

@@ -38,8 +38,8 @@ and both completed adjacent F11 stores. The native path requires the Metal
 framework, the benchmark lock, AC power, a quiet host and a 60-second VM
 preflight before each process. The only execution evidence here is from WSL.
 
-The runner removes inherited `STBL_*` settings in the child. It uses this
-checkout's shaders, forces the chunked engine control by default, and sets
+The runner removes inherited `STBL_*`, `MTL_*` and `METAL_*` settings in the
+child. It uses this checkout's shaders, forces the chunked engine control by default, and sets
 `STBL_DSPARK` from `--mtp 0` or `--mtp 1`. For a candidate, add
 `--layer-bytes 67108864` for 64 MiB or give a different budget in decimal
 bytes. A native call longer than eight positions must show valid layer spans
