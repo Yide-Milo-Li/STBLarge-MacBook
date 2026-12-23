@@ -1158,6 +1158,7 @@ bool HostDecoder::draft(int64_t token, size_t limit, std::vector<DraftPrediction
         out.push_back(p);
         a.proposed.push_back(p.token);
         a.margins.push_back(p.margin);
+        if (round.last) break;
     }
     if (price) a.round_pos = m.pos;
     return true;

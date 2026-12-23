@@ -5,6 +5,7 @@
 #include <cmath>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace stbl::metal::engine {
@@ -23,6 +24,7 @@ struct RuleConfig {
     bool margin = true, calibrate = true;
     double intercept = -0.8429, slope = 0.4208;  // core/drafter.h, DraftCalib
     double step_seconds = 0;
+    bool retry = false;  // offer one draft after a long run of rounds without any
 };
 
 // The serial, no-leaf branch of core/spec.cu. The caller measures the work
@@ -30,6 +32,10 @@ struct RuleConfig {
 class DraftRule {
 public:
     using Saved = std::array<double, 5 + DraftCal::kWords>;
+    // A retry that fails may cost 1/50 of the time of the rounds without a draft before it. Each
+    // failure in a row halves that, twice at most.
+    static constexpr double kRetryRounds = 50;
+    static constexpr unsigned kRetryDoublings = 2;
 
     explicit DraftRule(RuleConfig c = {}) : config_(c) {
         if (c.dynamic < 0 || c.dynamic > 2 || !std::isfinite(c.intercept) || !std::isfinite(c.slope) ||
@@ -43,12 +49,15 @@ public:
         first_ = later_ = config_.step_seconds;
         rate_tokens_ = 3.2;
         rate_seconds_ = 0.22;
+        streak_ = {};
     }
 
     struct Round {
         VerifyPrice price;
         double overhead, best, reach = 1, tokens = 1;
         unsigned count = 0;
+        bool retry = false;  // the first draft is offered whatever its price
+        bool last = false;   // no draft may follow an accepted one
     };
 
     Round start(VerifyPrice price, double flush_seconds) {
@@ -57,21 +66,46 @@ public:
         update(fixed_, flush_seconds);
         Round r{price, std::max(0.0, first_ - later_), 0};
         r.best = cost(r, 0, 1);
+        // The gate assumes a margin of 4 and can stay shut although the text gives larger ones. The
+        // round after a retry that paid passes it, and the rule goes on with the margins it reads.
+        const bool paid = std::exchange(streak_.paid, false);
+        r.last = config_.retry && streak_.rounds >= retry_after(r);
+        r.retry = r.last || (paid && !try_first(r));
+        streak_.alone = r.retry ? round_seconds(r, 0) : 0;
+        ++streak_.rounds;
+        ++streak_.missed;
         return r;
     }
 
     // Before reading the first head, try the recipe's optimistic margin.
     bool try_first(const Round &r) const {
-        return !config_.margin || cost(r, 1, 1 + probability(4.0)) < r.best;
+        return r.retry || !config_.margin || cost(r, 1, 1 + probability(4.0)) < r.best;
     }
 
-    void observe(unsigned k, double seconds) { update(k ? later_ : first_, seconds); }
+    void observe(unsigned k, double seconds) {
+        update(k ? later_ : first_, seconds);
+        // Nothing updates these averages while the gate is shut. The step of a retry stands in for
+        // every round they missed. A single draft is priced at the dearer one, so both change.
+        const unsigned missed = std::exchange(streak_.missed, 0u);
+        for (unsigned n = 1; streak_.alone && n < missed; ++n) {
+            update(first_, seconds);
+            if (later_ > seconds) update(later_, seconds);
+        }
+    }
 
     bool worth(Round &r, double margin, double seconds) {
         if (config_.margin) observe(r.count, seconds);
         const double reach = r.reach * probability(margin);
         const double next = cost(r, r.count + 1, r.tokens + reach);
-        if (!(next < r.best)) return false;
+        const bool refused = !(next < r.best);
+        if (refused && (!r.retry || r.count)) return false;
+        if (!r.count) {
+            r.last = r.last || refused;
+            // A retry counts as failed until finish() finds that it paid. A block that the caller
+            // changed never gets there.
+            streak_.failed = r.retry ? std::min(streak_.failed + 1, kRetryDoublings) : 0;
+            streak_.rounds = 0;
+        }
         r.reach = reach;
         r.tokens += reach;
         r.best = next;
@@ -103,6 +137,11 @@ public:
             }
             cal_.fit();
         }
+        // Faster per token than rounds without drafts?
+        if (keep && right && elapsed < (right + 1) * streak_.alone) {
+            streak_.paid = true;
+            streak_.failed = 0;
+        }
         rate_tokens_ = 0.97 * rate_tokens_ + keep;
         rate_seconds_ = 0.97 * rate_seconds_ + elapsed;
     }
@@ -132,6 +171,7 @@ public:
         rate_tokens_ = v[3];
         rate_seconds_ = v[4];
         cal_ = candidate;
+        streak_ = {};
     }
 
     double probability(double margin) const {
@@ -147,14 +187,37 @@ private:
         avg = 0.9 * avg + 0.1 * seconds;
     }
 
-    double cost(const Round &r, unsigned n, double tokens) const {
+    double round_seconds(const Round &r, unsigned n) const {
         const double draft = config_.dynamic ? fixed_ + (n ? r.overhead + n * later_ : 0) : r.price.draft;
-        const double total = draft + r.price.fixed + (n + 1) * r.price.slope;
+        return draft + r.price.fixed + (n + 1) * r.price.slope;
+    }
+
+    double cost(const Round &r, unsigned n, double tokens) const {
+        const double total = round_seconds(r, n);
         return config_.dynamic == 2 ? rate_tokens_ / rate_seconds_ * total - tokens : total / tokens;
     }
 
+    // How many rounds without a draft pay for the next retry. One that fails costs a step and one
+    // more verified position. `share` relates that to a round without drafts.
+    double retry_after(const Round &r) const {
+        const double share = (std::max(first_, later_) + r.price.slope) / round_seconds(r, 0);
+        // A right draft saves one round. A price above that is either stale, and must not stretch
+        // the wait, or true, and the longer waits after a failure limit it.
+        return std::ceil(kRetryRounds * (share > 0 && share < 1 ? share : 1)) * (1u << streak_.failed);
+    }
+
+    // Not saved with a session: a loaded or new sequence starts a new streak.
+    struct Streak {
+        unsigned rounds = 0;  // without an offer
+        unsigned failed = 0;  // doublings of the wait
+        unsigned missed = 0;  // without a measured step, this round included
+        double alone = 0;     // in a retry, the seconds of a round without drafts
+        bool paid = false;    // the last round was a retry that paid
+    };
+
     RuleConfig config_;
     DraftCal cal_;
+    Streak streak_;
     double fixed_, first_, later_, rate_tokens_, rate_seconds_;
 };
 

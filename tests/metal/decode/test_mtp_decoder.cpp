@@ -128,6 +128,75 @@ void check_head(Qwen4Decoder &main, const weights::WeightStore &store, reference
     require(rejected, "invalid draft state accepted");
 }
 
+// A retry of the rule is one draft, the same as the host reference's, and the rule's words agree
+// after every round. A new and a loaded sequence start a new streak.
+void check_retry(Qwen4Decoder &main, const weights::WeightStore &store, reference::WeightSource &weights) {
+    const auto &s = main.shape();
+    std::string why;
+    reference::MtpConfig cfg;
+    cfg.now = [] { return 1.0; };
+    cfg.rule.intercept = -4;
+    cfg.rule.slope = 0;
+    cfg.rule.calibrate = false;
+    cfg.rule.retry = true;
+    // Never worth a draft at a chance of 2%. Two rounds pay for a retry: 50 * 31 / 1000.
+    const engine::VerifyPrice price{969, 31, 0};
+    reference::HostDecoder host;
+    require(host.open(s, weights, 4, why, {}, &cfg), why);
+    MtpDecoder head(main, store, cfg);
+    MainOutput sink;
+    sink.last = static_cast<int>(s.qsa.size()) - 1;
+    std::vector<int64_t> history;
+    const auto restart = [&] {
+        host.restart();
+        head.restart();
+        history = {1, 2};
+        sink.words.clear();
+        std::vector<reference::StepResult> results;
+        require(host.forward(history.data(), history.size(), results, &sink, why), why);
+        head.flush(history, sink.words.data(), 2);
+    };
+    // One round that keeps its anchor alone. Returns the drafts offered, of which `matched` were right.
+    const auto round = [&](size_t matched) {
+        const int64_t token = 3 + history.size() % 5;
+        std::vector<reference::DraftPrediction> expected;
+        require(host.draft(token, cfg.drafts, expected, why, &price), why);
+        const auto lookups = head.hits() + head.misses();
+        const auto actual = head.draft(history, token, &price);
+        match(actual, expected);
+        require(head.hits() + head.misses() - lookups == actual.size() * s.top_k, "a retry projected more than it offered");
+        std::vector<int64_t> block{token};
+        for (const auto &p : actual) block.push_back(p.token);
+        matched = std::min(matched, actual.size());
+        sink.words.clear();
+        std::vector<reference::StepResult> results;
+        require(host.forward(block.data(), block.size(), results, &sink, why) && host.rollback(1, why, matched), why);
+        head.verdict(1, matched);
+        history.push_back(token);
+        head.flush(history, sink.words.data(), 1);
+        const auto image = save(head, history);
+        const auto words = host.rule_state();
+        require(!std::memcmp(image.data() + image.size() - sizeof(uint32_t) - sizeof words, words.data(), sizeof words),
+                "retry rule state mismatch");
+        return actual.size();
+    };
+    const auto wait = [&](size_t matched) {
+        for (int n = 0; n < 6; ++n) if (const size_t drafts = round(matched)) return drafts == 1 ? n : -1;
+        return -1;
+    };
+    restart();
+    require(wait(0) == 2 && wait(0) == 4, "wrong waits between failed retries");
+    restart();
+    require(wait(1) == 2 && round(1) == 1, "a retry that paid did not earn the next one");
+    const auto image = save(head, history);
+    engine::SessionState file(1, 1);
+    head.session(file, history.size());
+    file.load(image.data(), image.size(), history.size(), s.vocab, history);
+    head.loaded(history.size());
+    host.load_state(1, host.save_state(1));
+    require(wait(0) == 2, "a loaded session kept the streak");
+}
+
 // A block of committed positions must leave the cache rows, the indexer's
 // ring and pools and the carry of one flush per position, byte for byte.
 void check_blocks(Qwen4Decoder &main, const weights::WeightStore &store, bool per_stream) {
@@ -437,13 +506,14 @@ int main(int argc, char **argv) try {
     auto source = reference::open_checkpoint(dir, why);
     require(bool(source), why);
     for (bool per_stream : {false, true}) check_head(*main, *store, *source, per_stream);
+    check_retry(*main, *store, *source);
     for (bool per_stream : {false, true}) check_blocks(*main, *store, per_stream);
     check_timing(*main, *store);
     check_flush_charge(*main, *store);
     check_failed_row(*main, *store, faults);
     check_completion(*main, *store, *stream);
     check_attached_failure(*main, *store, faults);
-    std::cout << "PASS MTP draft parity, block flushes, speculative isolation, restore, timing, fit, failure and quarantine\n";
+    std::cout << "PASS MTP draft parity, retries, block flushes, speculative isolation, restore, timing, fit, failure and quarantine\n";
     return 0;
 } catch (const std::exception &e) {
     std::cerr << "FAIL " << e.what() << '\n';

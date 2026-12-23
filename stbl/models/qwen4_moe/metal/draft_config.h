@@ -60,6 +60,7 @@ inline reference::MtpConfig draft_config(double step_seconds) {
     cfg.rule.dynamic = draft_option("STBL_CONF_DYN_VER", 1, 0, 2);
     cfg.rule.margin = draft_option("STBL_CONF_MARGIN", 1);
     cfg.rule.calibrate = draft_option("STBL_DRAFT_CAL", 1);
+    cfg.rule.retry = draft_option("STBL_DRAFT_RETRY", 0);
     cfg.rule.step_seconds = step_seconds;
     if (const char *v = std::getenv("STBL_QW_CAL_PRIOR"); v && *v) {
         std::istringstream in(v);

@@ -3,14 +3,19 @@ of a Metal or host library.
 
 A verify can confirm more drafts than the caller keeps: a token cap, an end or stop token and the
 thinking budget all cut the block. The labels must follow the drafts confirmed, the rate the tokens kept.
+
+STBL_DRAFT_RETRY may change the rounds of an answer and nothing else.
 """
 import argparse
 import ctypes as ct
+from hashlib import sha256
 import os
 from pathlib import Path
 import struct
 import tempfile
 from unittest.mock import patch
+
+import numpy as np
 
 from check_forward import bind
 
@@ -20,16 +25,20 @@ BINS = 32  # DraftCal::kBins
 RULE = struct.Struct(f"<{5 + 3 * BINS + 3}d")
 FULL_BLOCK = (1e6, 0, 0)  # a verify price at which every draft pays
 CONTEXT = 64
+# At a chance of 5% no draft is worth 110 s more on a round of 1,010 s. 50 * 110 / 1010 rounds pay for a retry.
+SHUT, WAIT = (900, 110, 0), 6
+SHUT_ENV = dict(STBL_QW_CAL_PRIOR="-3,0", STBL_DRAFT_CAL="0")
+ANSWER = 26  # rounds for two retries, the second after twice the wait
 
 
 class Model:
-    def __init__(self, lib, ckpt, **env):
+    def __init__(self, lib, ckpt, context=CONTEXT, **env):
         i, p, d = ct.c_int, ct.c_void_p, ct.c_double
         lib.stbl_draft_auto.argtypes, lib.stbl_draft_auto.restype = [p, i, p, p, d, d, d], i
         lib.stbl_rollback_path.argtypes, lib.stbl_rollback_path.restype = [p, i, i, i, i], i
         err = ct.create_string_buffer(1024)
         with patch.dict(os.environ, env):
-            self.m = lib.stbl_open(os.fsencode(ckpt), CONTEXT, 0, err, len(err))
+            self.m = lib.stbl_open(os.fsencode(ckpt), context, 0, err, len(err))
         assert self.m, err.value
         self.lib = lib
 
@@ -156,10 +165,93 @@ def check_refused_dump(lib, ckpt):
         assert lib.stbl_draft_lazy(model.m) == 1
 
 
+def offer(model, anchor):
+    """The drafts of one round at the price that keeps the rule's gate shut."""
+    ids, conf = (ct.c_int * 8)(), (ct.c_float * 8)()
+    n = model.ok(model.lib.stbl_draft_auto(model.m, anchor, ids, conf, *SHUT))
+    return ids[:n]
+
+
+def answer(lib, ckpt, prompt, pick, **env):
+    """Fills a short context after the prompt. Returns the tokens, the hash of their logits, the (offered, right) of
+    each round, with None for right where the end of the context cut the offer, and the state."""
+    drafts, context = env.get("STBL_DSPARK") != "0", len(prompt) + ANSWER
+    with Model(lib, ckpt, context, **SHUT_ENV, **env) as model:
+        logits, choices = np.empty((8, lib.stbl_vocab(model.m)), np.float32), (ct.c_int * 8)()
+        anchor, pos = model.prefill(prompt), len(prompt)
+        tokens, bits, rounds = [anchor], sha256(), []
+        while pos < context:
+            proposed = offer(model, anchor) if drafts else []
+            block = [anchor, *proposed][:context - pos]
+            model.ok(lib.stbl_step_n(model.m, (ct.c_int * len(block))(*block), len(block), logits.ctypes.data, choices))
+            k = 0
+            while pick(logits[k], pos + k) == dict(enumerate(block)).get(k + 1):
+                k += 1
+            model.ok(lib.stbl_rollback_path(model.m, k + 1, 0, k, -1))
+            for row in range(k + 1):
+                tokens.append(pick(logits[row], pos + row))
+                bits.update(logits[row])
+            rounds.append((len(proposed), k if len(block) == len(proposed) + 1 else None))
+            anchor, pos = tokens[-1], pos + k + 1
+            assert lib.stbl_pos(model.m) == pos
+        return tokens, bits.hexdigest(), rounds, model.save()
+
+
+def check_retry(lib, ckpt, prompt):
+    def sampled(row, position):  # any choice that depends on the logits and the position alone
+        top = np.argsort(-row, kind="stable")[:4]
+        return int(top[position * 7 % 4])
+
+    for pick, values in ((lambda row, position: int(row.argmax()), "01"), (sampled, "1")):
+        plain = answer(lib, ckpt, prompt, pick, STBL_DSPARK="0")
+        runs = [answer(lib, ckpt, prompt, pick, STBL_DRAFT_RETRY=value) for value in values]
+        for value, run in zip(values, runs):
+            assert run[:2] == plain[:2], f"STBL_DRAFT_RETRY={value} changed the answer"
+            # The main sequence follows the header. The MTP rows and carry come next, the rule last.
+            assert run[3][32:].startswith(plain[3][32:-4]), f"STBL_DRAFT_RETRY={value} changed the main state"
+            assert run[3][:-4 - RULE.size] == runs[0][3][:-4 - RULE.size], "a retry changed the MTP state"
+            assert any(n for n, _ in run[2]) == (value == "1"), run[2]
+        played = runs[-1][2]
+        idle = failed = retries = 0
+        paid = False
+        for offered, right in played:
+            assert offered == (paid or idle >= WAIT << failed), played
+            paid = bool(offered and right)
+            idle, failed = (0, 0 if paid else min(failed + 1, 2)) if offered else (idle + 1, failed)
+            retries += offered
+        assert retries >= 2, played
+
+    with Model(lib, ckpt, **SHUT_ENV, STBL_DRAFT_RETRY="1") as model:
+        def rounds(count, anchor):
+            """The drafts offered in each of `count` rounds that keep their anchor."""
+            result = []
+            for _ in range(count):
+                result.append(len(offer(model, anchor)))
+                model.ok(lib.stbl_step_n(model.m, (ct.c_int * 1)(anchor), 1, None, (ct.c_int * 1)()))
+                model.ok(lib.stbl_rollback(model.m, 1))
+            return result
+
+        full = [0] * WAIT + [1]
+        anchor = model.prefill(prompt)
+        assert rounds(WAIT - 1, anchor) == full[1:-1]
+        model.load(model.save())
+        assert rounds(WAIT + 1, anchor) == full, "a loaded session kept the streak"
+        anchor = model.prefill(prompt)
+        assert rounds(WAIT + 1, anchor) == full, "a new sequence kept the back-off"
+
+    err = ct.create_string_buffer(1024)
+    for value in ("2", "-1", "on", "01"):
+        with patch.dict(os.environ, STBL_DRAFT_RETRY=value):
+            assert not lib.stbl_open(os.fsencode(ckpt), CONTEXT, 0, err, len(err))
+        assert err.value == b"invalid STBL_DRAFT_RETRY", err.value
+
+
 def check(lib, ckpt, prompt):
     check_cuts(lib, ckpt, prompt)
     check_capped_reply(lib, ckpt)
     print("PASS draft labels follow the verify and the rate follows the tokens kept")
+    check_retry(lib, ckpt, prompt)
+    print("PASS retries leave tokens, logits and state alone and start over with a sequence")
     check_refused_dump(lib, ckpt)
     print("PASS STBL_DRAFT_TOPK is refused at open")
 

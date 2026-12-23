@@ -25,6 +25,8 @@ import serve
 PRICES = dict(STBL_CONF_DYN_VER="0", STBL_VPRIOR_AS="0.1,0.00001", STBL_VCOST_CARRY="0")
 PROMPT = [10, 11, 12]
 FIXED, CAP3 = ["--spec", "--conf", "0"], dict(PRICES, STBL_MTP_DRAFTS="3")
+# A draft never pays at a chance of 1 in 8,000. A retry comes after at most 50 rounds, whatever they take.
+SHUT = dict(STBL_VPRIOR_AS="0.09,0.011", STBL_VCOST_CARRY="0", STBL_QW_CAL_PRIOR="-9,0", STBL_DRAFT_CAL="0")
 
 
 def check_rounds(root, build, sim):
@@ -230,7 +232,7 @@ def server(root, lib, mode):
     state.mkdir()
     args = SimpleNamespace(lib=str(lib), ctx=128, state_dir=str(state), session_budget_gib=1, max_prefixes=1, prefix_min=1)
     fmt = SimpleNamespace(encode=lambda msgs, mode: " ".join(m["content"] for m in msgs))
-    env = {"off": {"STBL_DSPARK": "0"}, "default": {}, "priced": PRICES}[mode]
+    env = {"off": {"STBL_DSPARK": "0"}, "default": {}, "priced": PRICES, "retry": dict(SHUT, STBL_DRAFT_RETRY="1")}[mode]
     with patch.dict(os.environ, env), patch.multiple(serve, CKPT=str(root), Tok=Tok), \
             patch.object(serve.model_registry, "Format", return_value=fmt):
         eng = serve.Engine(args)
@@ -269,7 +271,13 @@ def server(root, lib, mode):
             assert second == resume()
             if mode == "priced":
                 assert max(widths) > 1, widths
-            return first, second
+            widths.clear()
+            eng.lib.stbl_reset(eng.m)
+            choice = serve.Choice(sampler=serve.Sampler(0.8, top_k=4, seed=29))
+            third, _ = eng.turn(serve.Session("three"), PROMPT, 100, ch=choice)
+            if mode == "retry":
+                assert max(widths) == 2, widths
+            return first, second, third
         finally:
             eng.lib.stbl_close(eng.m)
 
@@ -303,13 +311,17 @@ def main(build, sim):
             assert len(actual[0]) > 1 and all(np.array_equal(a, b) for a, b in zip(actual, baseline))
         check_bounds(lambda options, env, tokens, ctx: cli(root, lib, options, env, tokens=tokens, ctx=ctx))
         check_bursts(root, lib)
+        serial = cli(root, lib, [], {}, tokens=64)
+        for retry in "01":
+            actual = cli(root, lib, ["--spec"], dict(SHUT, STBL_DRAFT_RETRY=retry), tokens=64)
+            assert same(actual, serial) and any(p[1] for p in actual[2]) == (retry == "1"), actual[2]
         for name, turns in (("one", [PROMPT]), ("two", [list(range(16)), [13, 14]])):
             assert suite(root, lib, name, turns, False) == suite(root, lib, name, turns, True)
         expected = server(root, lib, "off")
-        for mode in ("default", "priced"):
+        for mode in ("default", "priced", "retry"):
             assert server(root, lib, mode) == expected
             assert run_module.c_env("STBL_VPRIOR_AS") is None
-    print("PASS host draft CLI logits, context bounds, accepted bursts, two suite samples, default server, session switch and seeded sampling")
+    print("PASS host draft CLI logits, context bounds, accepted bursts, two suite samples, default server, retries, session switch and seeded sampling")
 
 
 if __name__ == "__main__":
