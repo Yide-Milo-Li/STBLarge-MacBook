@@ -1,6 +1,7 @@
 // Run against the converted decode --write-fixture checkpoint with a CPU
 // dispatcher. Feed the device head the reference main streams so that a
 // difference here belongs to the draft layer alone.
+#include <algorithm>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -127,6 +128,62 @@ void check_head(Qwen4Decoder &main, const weights::WeightStore &store, reference
     require(rejected, "invalid draft state accepted");
 }
 
+// A block of committed positions must leave the cache rows, the indexer's
+// ring and pools and the carry of one flush per position, byte for byte.
+void check_blocks(Qwen4Decoder &main, const weights::WeightStore &store, bool per_stream) {
+    const auto &s = main.shape();
+    const size_t all = size_t{s.streams} * s.hidden, context = main.config().context;
+    std::vector<int64_t> tokens(context);
+    std::vector<uint16_t> streams(context * all);
+    uint32_t seed = 1;
+    const auto next = [&] { return seed = seed * 1664525u + 1013904223u; };
+    for (auto &t : tokens) t = (next() >> 16) % 64;
+    // Finite BF16 words of either sign between 1/8 and 2.
+    for (auto &w : streams) w = static_cast<uint16_t>((next() >> 16 & 0x81ffu) + 0x3e00u);
+    reference::MtpConfig cfg;
+    cfg.norm_per_stream = per_stream;
+    MtpDecoder serial(main, store, cfg), block(main, store, cfg);
+    std::vector<int64_t> hints;
+    cfg.hint = [&](int64_t pos, const std::vector<uint32_t> &) { hints.push_back(pos); };
+    MtpDecoder hinted(main, store, cfg);
+    const auto prefix = [&](size_t n) { return std::vector<int64_t>(tokens.begin(), tokens.begin() + n); };
+    const auto feed = [&](MtpDecoder &head, size_t from, size_t count) {
+        head.flush(prefix(from + count), streams.data() + from * all, static_cast<uint32_t>(count));
+    };
+    // The state after each prefix, one position at a time.
+    std::vector<std::vector<uint8_t>> expected(context + 1);
+    for (size_t p = 0; p < context; ++p) {
+        feed(serial, p, 1);
+        expected[p + 1] = save(serial, prefix(p + 1));
+    }
+    // Every width at every offset within a group of four, and from an empty cache.
+    for (uint32_t width = 2; width <= kForwardWidth; ++width) {
+        for (size_t lead = 0; lead < 5 && lead + width <= context; ++lead) {
+            const size_t end = lead + width;
+            const std::string where = " of " + std::to_string(width) + " after " + std::to_string(lead);
+            for (auto *head : {&block, &hinted}) {
+                head->restart();
+                if (lead) feed(*head, 0, lead);
+                hints.clear();
+                feed(*head, lead, width);
+                require(save(*head, prefix(end)) == expected[end], "state differs for a block" + where);
+            }
+            require(!hints.empty() && hints.back() == int64_t(end) - 2, "missing newest hint for a block" + where);
+            require(hints.size() == 1 || width == 2 || (!lead && width == 3), "extra hints for a block" + where);
+        }
+    }
+    // Cross the index budget and, on the wide fixture, a 128-key block. The
+    // drafts before each block write past its start and must not leak into it.
+    block.restart();
+    for (size_t p = 0; p < context; p += kForwardWidth) {
+        const size_t end = std::min<size_t>(context, p + kForwardWidth);
+        feed(block, p, end - p);
+        require(save(block, prefix(end)) == expected[end], "state differs for a block at " + std::to_string(p));
+        if (end == context || p % 32 == 0) block.draft(prefix(end), 7, nullptr);
+    }
+    match(block.draft(tokens, 7, nullptr), serial.draft(tokens, 7, nullptr));
+}
+
 void check_timing(Qwen4Decoder &main, const weights::WeightStore &store) {
     const auto &s = main.shape();
     double clock = 0;
@@ -189,6 +246,20 @@ void check_failed_row(Qwen4Decoder &main, const weights::WeightStore &store, cac
     head.restart();
     head.flush({1}, streams.data(), 1);
     match(head.draft({1}, 2, nullptr), expected);
+
+    // The same row as the second of a block, and a clean single row after it.
+    std::vector<uint16_t> more(4 * streams.size());
+    head.restart();
+    head.flush({1}, streams.data(), 1);
+    faults.arm({cache::ReadFaultKind::kError, table.file_id, row / block * block, block, 0, 1});
+    failed = false;
+    try { head.flush({1, 40, 2, 41, 42}, more.data(), 4); }
+    catch (const std::runtime_error &e) { failed = std::string(e.what()).find("MTP embedding") != std::string::npos; }
+    faults.disarm();
+    require(failed && head.failed(), "a failed embedding read did not end the block");
+    head.restart();
+    head.flush({1}, streams.data(), 1);
+    match(head.draft({1}, 2, nullptr), expected);
 }
 
 void check_completion(Qwen4Decoder &main, const weights::WeightStore &store, ExpertStream &stream) {
@@ -211,12 +282,11 @@ void check_completion(Qwen4Decoder &main, const weights::WeightStore &store, Exp
 
 int main(int argc, char **argv) try {
     require(argc == 5, "usage: test_mtp_decoder kernels.metal kernels_dense.metal kernels_qwen4.metal CKPT");
-    std::string dir = argv[4], why, model = argv[3];
-    model.resize(model.find_last_of("/\\") + 1);
+    std::string dir = argv[4], why;
     ComputeError err;
     std::unique_ptr<Dispatcher> d;
     if (!Dispatcher::create(argv[1], "", d, err) || !load_decode_libraries(*d, argv[2], argv[3], err) ||
-        !d->load_library(kQwen4MtpLibrary, model + "kernels_qwen4_mtp.metal", err)) throw std::runtime_error(err.format());
+        !load_forward_libraries(*d, argv[2], argv[3], true, err)) throw std::runtime_error(err.format());
     std::unique_ptr<weights::WeightStore> store;
     weights::Error we;
     if (!weights::WeightStore::open(dir, {dir + ".f11", dir + ".f11res"}, weights::qwen4_moe_registry_spec(), store, we))
@@ -230,7 +300,8 @@ int main(int argc, char **argv) try {
     if (!stage_decode_fixture(*d, *store, s, staged, err)) throw std::runtime_error(err.format());
     ExpertStreamConfig config;
     config.shape = {static_cast<int32_t>(s.hidden), static_cast<int32_t>(s.inter), s.experts, s.top_k};
-    config.capacity = 3 * s.top_k;
+    config.forward_width = kForwardWidth;
+    config.capacity = 2 * std::min(s.experts, kForwardWidth * s.top_k) + s.top_k;
     config.include_mtp = true;
     config.sample_store = false;
     std::unique_ptr<ExpertStream> stream;
@@ -244,10 +315,11 @@ int main(int argc, char **argv) try {
     auto source = reference::open_checkpoint(dir, why);
     require(bool(source), why);
     for (bool per_stream : {false, true}) check_head(*main, *store, *source, per_stream);
+    for (bool per_stream : {false, true}) check_blocks(*main, *store, per_stream);
     check_timing(*main, *store);
     check_failed_row(*main, *store, faults);
     check_completion(*main, *store, *stream);
-    std::cout << "PASS MTP draft parity, speculative isolation, restore, timing, fit and quarantine\n";
+    std::cout << "PASS MTP draft parity, block flushes, speculative isolation, restore, timing, fit and quarantine\n";
     return 0;
 } catch (const std::exception &e) {
     std::cerr << "FAIL " << e.what() << '\n';

@@ -126,9 +126,14 @@ bool qsa_columns_layout(const ModelShape &s, uint64_t context, QsaLayout &out, C
 }
 
 bool encode_qsa_front_columns(const Dispatcher &d, CommandBatch &batch, const ModelShape &s, const QsaView &v,
-                              uint32_t columns, ComputeError &err) {
+                              uint32_t columns, ComputeError &err, QsaFront mode) {
     Layouts l;
     if (!layouts(s, v, columns, l, err)) return false;
+    if (mode == QsaFront::kExtendAnchor) {
+        err = {"mode", "QSA columns cannot extend an anchor"};
+        return false;
+    }
+    const bool query = mode == QsaFront::kFull;
     const QsaLayout &a = l.columns;
     const QsaWeights &w = v.weights;
     const uint32_t hd = s.head_dim, id = s.index_dim, qrow = s.heads * hd, kvrow = s.kv_heads * hd;
@@ -138,7 +143,7 @@ bool encode_qsa_front_columns(const Dispatcher &d, CommandBatch &batch, const Mo
     const auto project = [&](uint32_t rows, DeviceSpan weights, DeviceSpan out) {
         return encode_projection_columns(d, batch, {rows, s.hidden, weights, v.x, out, {}}, columns, err);
     };
-    if (!project(2 * qrow, w.q, at(v.scratch, a.qraw)) || !project(kvrow, w.k, at(v.scratch, a.kraw)) ||
+    if ((query && !project(2 * qrow, w.q, at(v.scratch, a.qraw))) || !project(kvrow, w.k, at(v.scratch, a.kraw)) ||
         !project(kvrow, w.v, values) || !project(slot_words(s), w.index_qk, pending)) return false;
 
     // Prefix the contiguous projections with the incomplete group. Every group that
@@ -152,12 +157,12 @@ bool encode_qsa_front_columns(const Dispatcher &d, CommandBatch &batch, const Mo
         const DeviceSpan iq = at(v.scratch, a.iq + i * s.index_heads * id * 2);
         const DeviceSpan key = at(v.state, l.state.keys + pos * kvrow * 2);
         qsa_rope_row(s, pos, reinterpret_cast<uint16_t *>(data(rope)));
-        if (!norm_rope(d, batch, s, s.heads, hd, at(v.scratch, a.qraw + i * qrow * 4), 2 * hd, w.q_norm, rope,
-                       at(v.scratch, a.q + i * qrow * 2), inv, err) ||
+        if ((query && !norm_rope(d, batch, s, s.heads, hd, at(v.scratch, a.qraw + i * qrow * 4), 2 * hd, w.q_norm, rope,
+                                 at(v.scratch, a.q + i * qrow * 2), inv, err)) ||
             !norm_rope(d, batch, s, s.kv_heads, hd, at(v.scratch, a.kraw + i * kvrow * 2), hd, w.k_norm, rope,
                        key, at(inv, s.heads * 4), err) ||
-            !norm_rope(d, batch, s, s.index_heads, id, at(pending, i * slot), id, w.index_q_norm, rope,
-                       iq, at(inv, (s.heads + s.kv_heads) * 4), err)) return false;
+            (query && !norm_rope(d, batch, s, s.index_heads, id, at(pending, i * slot), id, w.index_q_norm, rope,
+                                 iq, at(inv, (s.heads + s.kv_heads) * 4), err))) return false;
 
         const uint32_t groups = static_cast<uint32_t>((pos + 1) / s.index_ratio);
         if ((pos + 1) % s.index_ratio == 0) {
@@ -174,7 +179,7 @@ bool encode_qsa_front_columns(const Dispatcher &d, CommandBatch &batch, const Mo
                            at(v.state, l.state.pooled + uint64_t{groups - 1} * id * 2),
                            at(inv, (s.heads + s.kv_heads + s.index_heads) * 4), err)) return false;
         }
-        if (qsa_selects(s, pos)) {
+        if (query && qsa_selects(s, pos)) {
             const KernelBuffer args[] = {
                 kernel_arg(iq, s.index_heads * id * 2, false),
                 kernel_arg(at(v.state, l.state.pooled), uint64_t{groups} * id * 2, false),

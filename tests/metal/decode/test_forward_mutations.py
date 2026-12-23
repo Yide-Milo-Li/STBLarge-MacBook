@@ -71,6 +71,10 @@ MTP_CASES = (
      "s.vocab", MTP, r"draft mismatch at depth \d+"),
     ("mtp-gap", "mtp_decoder.cpp", "margins_.push_back(p.margin)", "margins_.push_back(0)",
      MTP, "automatic draft fit mismatch"),
+    ("mtp-columns-carry", "mtp_decoder.cpp", "h + carry_.size());", "h);", MTP, r"(draft mismatch at depth|state differs for a block) .*"),
+    ("mtp-columns-fold", "mtp_decoder.cpp", "fold_qsa_columns(m.shape(), m.qsa_view(0), count);", "", MTP,
+     r"(draft mismatch at depth|state differs for a block) .*"),
+    ("mtp-columns-width", "mtp_decoder.cpp", "~Width() { columns = 0; }", "~Width() {}", MTP, r".+"),
 )
 
 
