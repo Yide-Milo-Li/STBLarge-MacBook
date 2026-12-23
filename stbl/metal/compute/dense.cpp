@@ -38,6 +38,31 @@ bool use_pairs(const Dispatcher &d, uint32_t rows, uint32_t k) {
     return measured && measured_dense(d);
 }
 
+// The shapes encode_projection runs as a ProjectionView, which takes weights and input only at
+// multiples of 16 bytes. The others run as a GemvRowsView, at multiples of 8.
+bool projection_view_shape(uint32_t rows, uint32_t k) {
+    return rows % 4 == 0 && k % 512 == 0 && rows <= INT32_MAX && k <= INT32_MAX;
+}
+
+// Whether one encode_projection a column may replace the shared read of this view. Those calls
+// each check their own column only: they miss an output that overwrites the input of a later
+// column, and they reach a range that ends early with the columns before it already encoded.
+// So the ranges of all columns are checked here, before the first dispatch.
+bool columns_can_split(const GemvRowsView &v, uint32_t columns) {
+    ComputeError unused;
+    if (!columns || columns > 8 || v.output_f32.buffer || !check_gemv_rows(v, unused)) return false;
+    const BufferSlice w = kernel_arg(v.weights, uint64_t{v.rows} * v.k * 2, false).slice;
+    const BufferSlice x = kernel_arg(v.input, uint64_t{columns} * v.k * 2, false).slice;
+    const BufferSlice y = kernel_arg(v.output_bf16, uint64_t{columns} * v.rows * 2, true).slice;
+    // The offsets of column 0 decide for the others: with k a multiple of 32 and an even row
+    // count, every column starts at the same alignment.
+    const bool view = projection_view_shape(v.rows, v.k);
+    return validate_buffer_slice(w, 1, view ? 16 : 8, "weights", unused) &&
+           validate_buffer_slice(x, 1, view ? 16 : 8, "input", unused) &&
+           validate_buffer_slice(y, 1, view ? 2 : 4, "output", unused) &&
+           !slices_overlap(y, w) && !slices_overlap(y, x);
+}
+
 bool encode_pairs(const Dispatcher &d, CommandBatch &batch, uint32_t rows, uint32_t k,
                   const DeviceSpan &w, const DeviceSpan &x, const DeviceSpan &y, ComputeError &err) {
     const KernelBuffer args[] = {
@@ -112,7 +137,7 @@ bool encode_gemv_columns(const Dispatcher &d, CommandBatch &batch, const GemvRow
 bool encode_projection(const Dispatcher &dispatcher, CommandBatch &batch, uint32_t rows, uint32_t k,
                        const DeviceSpan &w, const DeviceSpan &x, const DeviceSpan &y, ComputeError &err) {
     if (!w.buffer || !x.buffer || !y.buffer) return refuse(err, "buffers", "projection without a buffer");
-    if (rows % 4 != 0 || k % 512 != 0 || rows > INT32_MAX || k > INT32_MAX) {
+    if (!projection_view_shape(rows, k)) {
         GemvRowsView v;
         v.rows = rows, v.k = k, v.weights = w, v.input = x, v.output_bf16 = y;
         return encode_gemv_rows(dispatcher, batch, v, err);
@@ -137,9 +162,10 @@ bool splits_projection_columns(const Dispatcher &d, uint32_t rows) { return rows
 
 bool encode_projection_columns(const Dispatcher &d, CommandBatch &batch, const GemvRowsView &v, uint32_t columns,
                                ComputeError &err) {
-    if (!splits_projection_columns(d, v.rows)) return encode_gemv_columns(d, batch, v, columns, err);
-    if (!columns || columns > 8) return refuse(err, "columns", "expected 1..8 columns");
-    if (v.output_f32.buffer) return refuse(err, "output", "column projections write BF16 only");
+    // The shared read runs the views only it can take. It also refuses the invalid ones, so
+    // the error and the state of the batch are the same on every device.
+    if (!splits_projection_columns(d, v.rows) || !columns_can_split(v, columns))
+        return encode_gemv_columns(d, batch, v, columns, err);
     for (uint32_t c = 0; c < columns; ++c) {
         const DeviceSpan x{v.input.buffer, v.input.offset_bytes + uint64_t{c} * v.k * 2};
         const DeviceSpan y{v.output_bf16.buffer, v.output_bf16.offset_bytes + uint64_t{c} * v.rows * 2};

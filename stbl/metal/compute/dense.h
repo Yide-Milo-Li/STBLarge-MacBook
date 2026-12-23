@@ -62,7 +62,11 @@ bool encode_projection(const Dispatcher &dispatcher, CommandBatch &batch, uint32
 // is faster. On the measured M5 Pro configuration eight separate dispatches beat the shared
 // read for every matrix of the model. The columns do not depend on one another, so the
 // concurrent encoder overlaps them. Outputs with an odd row count keep the shared read, since
-// a column could start at a two-byte offset.
+// a column could start at a two-byte offset. So does a view whose weights or input are at a
+// multiple of 8 but not of 16 bytes, in the shapes where encode_projection needs 16.
+// The ranges of all columns are checked before the first dispatch: the output may not overlap
+// the weights or the input of any column.
+// splits_projection_columns answers for the device and the row count, not for the offsets.
 bool splits_projection_columns(const Dispatcher &dispatcher, uint32_t rows);
 bool encode_projection_columns(const Dispatcher &dispatcher, CommandBatch &batch, const GemvRowsView &view,
                                uint32_t columns, ComputeError &err);

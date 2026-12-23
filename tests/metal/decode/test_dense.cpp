@@ -42,6 +42,7 @@
 #include "models/qwen4_moe/metal/reference/dense_ref.h"
 #include "models/qwen4_moe/metal/reference/host_decode.h"
 
+#include "column_layout_checks.h"
 #include "dense_checks.h"
 
 using namespace stbl::metal::compute;
@@ -669,6 +670,7 @@ void column_cases(Dispatcher &d, uint32_t width, const std::string &ckpt, bool a
             compare(t.name, w, x, rows, k, prefix < rows ? prefix : 0u, !mock);
         }
     }
+    column_layout_checks::column_layout_cases(d);
     std::cout << "PASS " << tested << " BF16 matrices at widths 1.." << width << " against single projections\n";
 }
 
