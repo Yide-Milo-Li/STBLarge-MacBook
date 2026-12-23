@@ -403,8 +403,8 @@ def given_limits(reserve=None, mode=None, headroom=None, cache_max_gib=None, env
 
 def refuse_limits(lib, backend, given, instead=None):
     """A stop (SystemExit) when given (given_limits) has a limit the library does not apply: Metal's expert cache is sized by the
-    device and the enabled experts alone (expert_capacity in models/qwen4_moe/metal/expert_stream.h). instead: what the caller has there."""
+    device and the context alone (expert_capacity in models/qwen4_moe/metal/expert_stream.h). instead: what the caller has there."""
     if given and row_of(lib, backend) is METAL:
-        sys.exit(f"stblarge: not supported on Metal: {', '.join(given)}. The size of its expert cache is fixed by the device, "
-                 f"not by free memory or the context. Leave {'it' if len(given) == 1 else 'them'} out" + (f"; {instead}" if instead else "")
+        sys.exit(f"stblarge: not supported on Metal: {', '.join(given)}. The size of its expert cache is fixed by the device and "
+                 f"the context, not by free memory. Leave {'it' if len(given) == 1 else 'them'} out" + (f"; {instead}" if instead else "")
                  + " (nothing was downloaded or loaded)")

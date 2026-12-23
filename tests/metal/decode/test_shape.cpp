@@ -17,10 +17,10 @@ static void test_capacity() {
     caps.name = "Apple M5 Pro";
     caps.has_unified_memory = true;
     caps.max_buffer_length_bytes = 30150672384ULL;
-    assert(expert_capacity(caps, 1024, 0, 10240) == 4096);
-    assert(expert_capacity(caps, 8192, 0, 10496) == 4096);
-    assert(expert_capacity(caps, 16384, 0, 10240) == 4096);
-    assert(expert_capacity(caps, 8192, 5120, 10496) == 5120);
+    assert(expert_capacity(caps, 1024, 0, 10240) == 5120);
+    assert(expert_capacity(caps, 8192, 0, 10496) == 5120);
+    assert(expert_capacity(caps, 16384, 0, 10240) == 5120);
+    assert(expert_capacity(caps, 8192, 4096, 10496) == 4096);
     assert(expert_capacity(caps, 16385, 0, 10240) == 4096);
     assert(expert_capacity(caps, 32768, 0, 10496) == 4096);
     assert(expert_capacity(caps, 32768, 5120, 10496) == 5120);
@@ -28,7 +28,7 @@ static void test_capacity() {
     assert(expert_capacity(caps, 32768, 0, 160) == 160);
     assert(expert_capacity(caps, 32768, 20000, 10496) == 10496);
     caps.has_unified_memory = false;
-    assert(expert_capacity(caps, 1024, 0, 10240) == 5120);
+    assert(expert_capacity(caps, 32768, 0, 10240) == 5120);
     caps.has_unified_memory = true;
     caps.max_buffer_length_bytes *= 2;
     assert(expert_capacity(caps, 32768, 0, 10496) == 5120);

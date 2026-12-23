@@ -11,7 +11,7 @@
 //                                 second also tells the draft rule how many drafts were right
 //   stbl_draft*                   an optional Qwen4 MTP layer sharing the cache
 //
-// stbl_open's expert_slots is the capacity of the expert cache (0: device default). At or above
+// stbl_open's expert_slots is the capacity of the expert cache (0: device and context default). At or above
 // the model's expert count every expert is loaded before stbl_open returns, and no step reads
 // one from the store afterwards; one line on stderr says how long that took.
 //
