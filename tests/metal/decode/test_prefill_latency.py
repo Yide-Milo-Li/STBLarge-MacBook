@@ -16,7 +16,9 @@ import unittest
 from unittest.mock import patch
 
 import prefill_latency as probe
+import prefill_latency_child as child
 from run_decode_session import processes
+import server_http_mock
 
 
 class Latency(unittest.TestCase):
@@ -48,6 +50,8 @@ class Latency(unittest.TestCase):
             self.assertTrue(run["draft"])
             for turn in run["turns"]:
                 self.assertTrue(all(c["metal"] is None for c in turn["calls"]))
+                # The mock proposes two tokens in every round.
+                self.assertEqual(turn["verified_drafts"] > 0, len(turn["ids"]) > 1)
                 self.assertEqual(turn["prompt_tokens"], turn["new_tokens"] + turn["cached_tokens"] + turn["unfed_tokens"])
                 if turn["case"] == "cancel":
                     self.assertGreaterEqual(turn["cancel_ready_s"], turn["cancel_engine_s"])
@@ -154,6 +158,22 @@ class Latency(unittest.TestCase):
             signal.signal(signal.SIGALRM, old)
             os.close(master)
             os.close(slave)
+
+    def test_library_reports_mtp(self):
+        # A library that ignores STBL_DSPARK must not be filed under the requested mode.
+        for requested in (False, True):
+            with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, STBL_DSPARK=str(int(requested))),
+                  patch.object(child.cli, "metal_copies"), patch.object(child.serve, "log"),
+                  patch.object(server_http_mock.Library, "do_draft_lazy", lambda *_: not requested)):
+                root = Path(tmp)
+                server_http_mock.checkpoint(root / "fixture")
+                (root / "mock").touch()
+                args = SimpleNamespace(lib=server_http_mock.API, ctx=256, state_dir=tmp, session_budget_gib=1,
+                                       max_prefixes=1, prefix_min=64)
+                with patch.object(child.serve, "CKPT", str(root / "fixture")), child.mock_library():
+                    child.ObservedEngine(args)
+                opened = json.loads((root / "trace.jsonl").read_text())
+                self.assertEqual(opened["draft"], not requested)
 
     def test_host_flags(self):
         counters = dict(compressions=0, swapins=0, swapouts=0, swap_used_mb=0, pageouts=0, pressure_level=1)

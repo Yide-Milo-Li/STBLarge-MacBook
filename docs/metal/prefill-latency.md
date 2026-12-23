@@ -88,6 +88,7 @@ provenance of a local file.
 | `first_text_s` | First visible terminal output, nonempty SSE content delta or complete JSON reply with text. A heartbeat, empty role delta or usage record cannot count. Null if no text was observed. |
 | `cancel_engine_s`, `cancel_ready_s` | From signal or socket close to turn return and to the next terminal prompt or successful locked stats request. The latter includes client overhead. |
 | `calls` | Offset, length and elapsed seconds around each synchronous `stbl_prefill`, with native span statistics when available. |
+| `draft`, `verified_drafts` | Whether the library loaded MTP, and how many proposals the turn verified. The draft rule may offer none, so `--mtp 1` alone does not show that a rejected row was exercised. |
 | `cached_tokens`, `new_tokens`, `unfed_tokens` | Already resident prompt positions, positions fed by this request, and input still pending. Their sum equals `prompt_tokens`. A newly built system prefix counts as new work even though the server's `reported_prefill` excludes it. |
 
 The [child observer](../../tests/metal/decode/prefill_latency_child.py) reads

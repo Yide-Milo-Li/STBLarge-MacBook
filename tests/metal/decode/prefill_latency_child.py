@@ -59,8 +59,10 @@ class ObservedEngine(serve.Engine):
         if not self.mock:
             assert backend(self.lib) == "metal", "expected a native Metal library"
             self.slots = self.lib.stbl_cache_free_slots(self.m) + self.lib.stbl_cache_keys(self.m, None, 0)
+        # Engine.draft only repeats STBL_DSPARK. With the other draft settings
+        # removed, lazy is the library's own answer: whether it loaded MTP.
         self.record(dict(open_s=self.load_s, chunk_s=self.chunk_s, streams_only=self.chunk_streams_only,
-                         fingerprint=self.fp, draft=self.draft))
+                         fingerprint=self.fp, draft=self.lazy))
         # Keep the original ctypes objects (including their signatures). Count
         # actual ABI calls, even for a prefix created outside Engine.turn.
         self.feed = self.lib.stbl_prefill
@@ -97,6 +99,7 @@ class ObservedEngine(serve.Engine):
         pos = self.pos()
         result = self.verify(model, tokens, n, logits, choices)
         if result >= 0:
+            self.verified_drafts += n - 1
             # The next verification overwrites hashes for rejected drafts.
             # Hash now, while Engine.step_n still owns its logits buffer.
             assert logits
@@ -108,6 +111,7 @@ class ObservedEngine(serve.Engine):
 
     def chat(self, req, sid, emit, given=True, alive=None):
         self.calls, self.fed, self.rows = [], [], {}
+        self.verified_drafts = 0
         first = None
 
         def observe(out):
@@ -136,7 +140,8 @@ class ObservedEngine(serve.Engine):
         self.record(dict(start=started, first=first, end=ended, calls=self.calls, prompt=prompt,
                          how=st["how"], cached_tokens=cached, reported_prefill=st["prefill_tokens"],
                          pending=len(self.cur.pending), position=self.pos(), stopped=st["stopped"],
-                         ids=out if count else [], content=self.parse(out, "chat").get("content") or "",
+                         ids=out if count else [], verified_drafts=self.verified_drafts,
+                         content=self.parse(out, "chat").get("content") or "",
                          history_state_sha256=history,
                          logits_sha256=hashlib.sha256(self.logits).hexdigest() if count else None,
                          continuation_logits_sha256=[self.rows[i] for i in range(total, self.pos())]))
