@@ -28,6 +28,13 @@ double elapsed(Clock::time_point start) {
     return std::chrono::duration<double, std::micro>(Clock::now() - start).count();
 }
 
+bool pipeline_enabled(const cache::CacheConfig &cfg, uint32_t pool) {
+    const char *flag = std::getenv("STBL_METAL_PREFILL_PIPELINE");
+    // ExpertCache reserves each route set in addition to MTP pins and a
+    // prefetch round. Spare slots alone do not grant a second route set.
+    return flag && !std::strcmp(flag, "1") && cfg.pinned_routes >= 2 && pool >= 2;
+}
+
 }  // namespace
 
 uint64_t layer_prefill_budget() {
@@ -48,8 +55,8 @@ class LayerPrefill {
 public:
     LayerPrefill(Qwen4Decoder &decoder, DecodeTokenReport &report, uint32_t pool_slots)
         : d(decoder), s(d.shape()), cache_(d.stream_.cache()), stats(report),
-          pool(std::min(pool_slots, cache_.config().top_k)), vec(uint64_t{s.hidden} * 2),
-          streams(vec * s.streams), inj(uint64_t{s.streams} * 2) {}
+          pool(std::min(pool_slots, s.experts)), pipeline(pipeline_enabled(cache_.config(), pool)),
+          vec(uint64_t{s.hidden} * 2), streams(vec * s.streams), inj(uint64_t{s.streams} * 2) {}
 
     bool run(const int *tokens, uint32_t count, uint64_t budget, int &next);
 
@@ -59,6 +66,7 @@ private:
     cache::ExpertCache &cache_;
     DecodeTokenReport &stats;
     const uint32_t pool;
+    const bool pipeline;
     const uint64_t vec, streams, inj;
     uint32_t capacity = 0, layer = 0;
     uint64_t res = 0, coeff = 0, x = 0, shared = 0, gate = 0, out = 0, ranks = 0;
@@ -84,7 +92,9 @@ private:
     void restore(uint32_t previous, uint32_t first);
     void dense(uint32_t first);
     void experts();
-    void lease(const pf::Group *groups, size_t n, const pf::Pair *pairs);
+    void acquire(const pf::Group *groups, size_t n, cache::RouteLease &lease);
+    void lease(const pf::Group *groups, size_t n, const pf::Pair *pairs, size_t next);
+    [[noreturn]] void abort_pass(uint64_t original, const char *message);
     bool prepare(Job &job, ComputeError &err);
     bool encode_jobs(CommandBatch &batch, size_t count, ComputeError &err);
     void reduce(uint32_t first, uint32_t end);
@@ -298,31 +308,54 @@ bool LayerPrefill::encode_jobs(CommandBatch &batch, size_t count, ComputeError &
     return project(true);
 }
 
-void LayerPrefill::lease(const pf::Group *groups, size_t n, const pf::Pair *pairs) {
+void LayerPrefill::acquire(const pf::Group *groups, size_t n, cache::RouteLease &lease) {
     cache::ExpertKey keys[kForwardWidth * kMaxRoutedExperts];
     for (size_t i = 0; i < n; ++i) keys[i] = {0, layer, groups[i].id};
-    auto start = Clock::now();
-    if (!cache_.acquire(keys, n, d.lease_, why)) throw std::runtime_error("acquire: " + why);
-    d.lease_position_ = d.position_;
-    d.lease_layer_ = layer;
-    d.lease_read_ = false;
-    for (const auto &slot : d.lease_.slots()) {
+    const auto start = Clock::now();
+    if (!cache_.acquire(keys, n, lease, why)) throw std::runtime_error("acquire: " + why);
+    for (const auto &slot : lease.slots()) {
         if (!slot.cached) ++stats.demand_misses;
         else if (slot.prefetched) ++stats.prefetch_hits;
         else ++stats.hits;
     }
     stats.lookup_us += elapsed(start);
-    start = Clock::now();
+}
+
+void LayerPrefill::lease(const pf::Group *groups, size_t n, const pf::Pair *pairs, size_t next) {
+    d.lease_position_ = d.position_;
+    d.lease_layer_ = layer;
+    d.lease_read_ = false;
+    auto start = Clock::now();
     const auto waited = cache_.wait(d.lease_, d.config_.slot_wait_ms, why);
     stats.read_wait_us += elapsed(start);
     if (waited != cache::WaitResult::kReady)
         throw std::runtime_error(waited == cache::WaitResult::kTimedOut ? "expert load timed out" : "expert load: " + why);
+
+    // Only d.lease_ can reach the encoder. On abort, release the other
+    // lease even if the current batch lost its completion. The cache keeps
+    // unfinished reads in their slots until the readers finish.
+    struct Pending {
+        cache::ExpertCache &cache;
+        cache::RouteLease lease;
+        ~Pending() { if (!lease.empty()) cache.release(lease); }
+    } pending{cache_, {}};
+    if (next) acquire(groups + n, next, pending.lease);
 
     // Bound command buffers independently of the lease. Every retry starts
     // with the same pairs and revalidates slot generations before encoding.
     size_t count = 0;
     const auto flush = [&] {
         submit([&](CommandBatch &batch, ComputeError &err) {
+            const auto &owned = d.lease_.slots();
+            const auto matches = [&](const cache::LeasedSlot &slot, const pf::Group &group) {
+                return !slot.key.group && slot.key.layer == layer && slot.key.expert == group.id;
+            };
+            if (d.lease_position_ != d.position_ || d.lease_layer_ != layer || owned.size() != n ||
+                !std::equal(owned.begin(), owned.end(), groups, matches)) {
+                err.field = "lease";
+                err.message = "the current lease does not match the scheduled prefill batch";
+                return false;
+            }
             if (!d.stream_.ready_slots(d.lease_, d.slots_, why)) {
                 err.field = "lease";
                 err.message = why;
@@ -344,6 +377,7 @@ void LayerPrefill::lease(const pf::Group *groups, size_t n, const pf::Pair *pair
     start = Clock::now();
     if (!d.release_routes(why)) throw std::runtime_error("release: " + why);
     stats.lookup_us += elapsed(start);
+    if (next) std::swap(d.lease_, pending.lease);
 }
 
 void LayerPrefill::experts() {
@@ -355,8 +389,18 @@ void LayerPrefill::experts() {
         r.key = {0, layer, id};
         r.last_use = cache_.find(r.key) != cache::kNoSlot;
     }
-    pf::schedule(s, layer, 1, routes, residents, pool,
-                 [&](const pf::Group *groups, size_t n, const pf::Pair *pairs) { lease(groups, n, pairs); });
+    // The scratch table has one entry per expert, so the pipeline can see
+    // the entire sorted union in one callback. Both real leases together
+    // must fit the caller's pool, and each must fit one acquisition.
+    const size_t width = std::min(cache_.config().top_k, pipeline ? pool / 2 : pool);
+    const auto run = [&](const pf::Group *groups, size_t count, const pf::Pair *pairs) {
+        acquire(groups, std::min(width, count), d.lease_);
+        for (size_t first = 0; first < count; first += width) {
+            const auto n = std::min(width, count - first);
+            lease(groups + first, n, pairs, std::min(width, count - first - n));
+        }
+    };
+    pf::schedule(s, layer, 1, routes, residents, pipeline ? s.experts : width, run);
 }
 
 void LayerPrefill::reduce(uint32_t first, uint32_t end) {
@@ -491,13 +535,21 @@ bool LayerPrefill::run(const int *tokens, uint32_t count, uint64_t budget, int &
         stats.wall_us = elapsed(start);
         return true;
     } catch (const std::exception &e) {
-        if (d.uncertain_) d.uncertain_prefill_ = std::move(span);
-        if (d.failed_) why = e.what();  // an exception through submit() leaves no message in why
-        else d.fail(layer, "layer prefill", e.what(), why);
-        d.position_ = original;
-        d.history_.resize(original);
-        throw std::runtime_error(why);
+        abort_pass(original, e.what());
+    } catch (...) {
+        abort_pass(original, "unknown exception during layer prefill");
     }
+}
+
+void LayerPrefill::abort_pass(uint64_t original, const char *message) {
+    // submit() settles the exposed lease even when a wait throws. Keep the
+    // command's other destination alive before formatting any diagnostic.
+    if (d.uncertain_) d.uncertain_prefill_ = std::move(span);
+    const bool settled = d.failed_;
+    if (!settled) d.fail(layer, "layer prefill", message, why);
+    d.position_ = original;
+    d.history_.resize(original);
+    throw std::runtime_error(settled ? message : why.c_str());
 }
 
 bool layer_prefill(Qwen4Decoder &decoder, const int *tokens, uint32_t count, uint64_t budget,

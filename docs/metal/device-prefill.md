@@ -6,7 +6,7 @@
 
 The [pass](../../stbl/models/qwen4_moe/metal/layer_prefill.cpp) visits each main layer once per span. It feeds up to eight positions at a time through the existing Metal encoders. Each tile folds its GDN deltas and advances the QSA and PLE rings before the next tile uses them. Where the host selects the QSA blocks, it reads the scores only after the front submission completes. The M5 Pro's [parallel attention](m5pro-attention.md#attention) selects in the same submission. It also reads the router logits and keeps each position's ranked routes.
 
-The [CPU scheduler](../../stbl/models/qwen4_moe/metal/reference/prefill.h) groups all tiles of the layer by expert. It orders resident keys first, then misses by decreasing use count and ascending ID. The device pass borrows at most the cache's acquisition limit at once. The real cache controls slot placement and eviction in acquisition order. It does not implement the reference simulator's position-based recency or issue next-layer prefetch guesses during the pass. The last tile's MTP flush also ends inside the pass. The first draft after it is not charged for that time and, with `STBL_METAL_PREFETCH_FILL=1`, gets no expert hint.
+The [CPU scheduler](../../stbl/models/qwen4_moe/metal/reference/prefill.h) groups all tiles of the layer by expert. It orders resident keys first, then misses by decreasing use count and ascending ID. Each lease respects the cache's acquisition limit. The real cache controls slot placement and eviction in acquisition order. It does not implement the reference simulator's position-based recency or issue next-layer prefetch guesses during the pass. The last tile's MTP flush also ends inside the pass. The first draft after it is not charged for that time and, with `STBL_METAL_PREFETCH_FILL=1`, gets no expert hint.
 
 Each lease stays pinned through the last submission that reads it. A submission holds up to eight positions' worth of routed ranks. It encodes every gate/up projection, then every SwiGLU, then every down projection, so the concurrent encoder needs two barriers rather than two per rank. Each result goes to its original position and rank. The device reduces ranks in router order, combines the shared expert and carries the residual, injection coefficients and MoE output into the next layer. The host copies those fields between the span and the decoder's tile buffers while both are idle.
 
@@ -14,11 +14,19 @@ On the measured M5 Pro profile, a lease can now use [grouped F11 projections](fo
 
 Prompts of at least 64 positions use the chunked path's finite-range test. On a qualified device it checks the BF16 head once per prompt and the mixer output of each intermediate tile before skipping its vocabulary projection. An outlier forces the full projection and logit scan. The last tile of the last span always runs both. With MTP enabled, each true successor completes the preceding draft row. The final streams remain in carry for the next call. The prompt has no reversible suffix.
 
+## Overlapping expert reads
+
+With layer-wise prefill active, `STBL_METAL_PREFILL_PIPELINE=1` starts demand reads for the next scheduled batch as soon as the current batch is ready. The reader threads can load and check those experts while the current batch runs. Only one command buffer runs at a time. The decoder waits for the next lease after the last submission using the current one completes. By default, or with any other switch value, it acquires each batch only after releasing the previous one.
+
+The pipeline can pin two batches in the existing cache, leaving fewer slots available for eviction. It splits the layer's slot pool between them and keeps the MTP and prefetch reservations intact. A one-slot pool or a cache configured for one pinned route set keeps the sequential path. A failed pass releases the unused lease. A late read retains its destination until it finishes.
+
+The [`test-prefill-pipeline` target](../../tests/metal/decode/test_prefill_pipeline.cpp) ran on x86-64 WSL2 with g++ 13.3, a CPU dispatcher and the converted four-layer Qwen4 fixture. It observed a stalled read across the current submission and compared logits and saved MTP state with sequential prefill. Native Metal timing, memory pressure and demand misses during subsequent decoding still need measurement.
+
 ## Space and recovery
 
 `STBL_METAL_LAYER_PREFILL_BYTES` sets the extra span budget in unsigned decimal bytes. The default is 64 MiB. It covers the shared buffer, route selections, expert groups, position/rank pairs and the scheduler's membership table. The existing tile buffers, cache, persistent history and state, fixed-size dispatch temporaries and allocator overhead are outside that budget. The same storage serves all layers. A span that ends before the prompt ends takes a whole number of eight-position tiles.
 
-If the budget cannot hold a span longer than one tile or the initial buffer allocation fails, the decoder uses chunked prefill before committing the previous block. Zero disables the pass. Invalid byte counts fail before consuming input. Once the pass starts, a failure stops decoding until reset or state restore. If a submission loses its completion notification, the decoder retains the buffer, quarantines any live lease and requires a reopen.
+If the budget cannot hold a span longer than one tile or the initial buffer allocation fails, the decoder uses chunked prefill before committing the previous block. Zero disables the pass. Invalid byte counts fail before consuming input. Once the pass starts, a failure stops decoding until reset or state restore. If a submission loses its completion notification, the decoder retains the buffer, quarantines the lease that submission could read and requires a reopen.
 
 ## Span budgets
 
