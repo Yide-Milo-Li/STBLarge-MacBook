@@ -46,7 +46,8 @@ public:
     RowReader &operator=(const RowReader &) = delete;
 
     // Queues the rows and returns a ticket for wait(). Every dst must stay valid until wait()
-    // has returned kReady or kFailed for the ticket, or the reader is destroyed.
+    // has returned kReady or kFailed for the ticket, or the reader is destroyed. When it throws
+    // (out of memory), none of the rows is queued.
     uint64_t submit(const RowRead *rows, size_t count);
 
     // Blocks until every row of the ticket has landed (kReady), one of them failed (kFailed, once

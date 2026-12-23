@@ -125,11 +125,22 @@ RowReader::~RowReader() {
 
 uint64_t RowReader::submit(const RowRead *rows, size_t count) {
     std::lock_guard<std::mutex> lock(impl_->mu);
+    auto &queue = impl_->queue;
+    const size_t queued = queue.size();
     const uint64_t ticket = impl_->next_ticket++;
     auto entry = std::make_shared<Ticket>();
     entry->left = count;
     impl_->tickets.emplace(ticket, std::move(entry));
-    for (size_t i = 0; i < count; ++i) impl_->queue.push_back({ticket, rows[i]});
+    try {
+        for (size_t i = 0; i < count; ++i) queue.push_back({ticket, rows[i]});
+    } catch (...) {
+        // Without a ticket the caller can neither wait for these rows nor cancel them, so one left
+        // behind would write into a dst that is already reused. The lock is held since `queued`
+        // was read: no thread has taken a row, and this batch is exactly the queue's tail.
+        queue.resize(queued);
+        impl_->tickets.erase(ticket);
+        throw;
+    }
     impl_->work.notify_all();
     return ticket;
 }
