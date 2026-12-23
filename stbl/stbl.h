@@ -174,8 +174,9 @@ int stbl_pf_disposition(const stbl_model *m, uint64_t *out, int n);
 // (STBL_SPEC_LATE=0). Returns 209.
 int stbl_guess_stats(const stbl_model *m, uint64_t *out, int n);
 // STBL_HEAD_SCREEN: the candidate counts of the screened positions from the from-th on (stbl_head_screen_stats's [5] of an
-// earlier call), 9 values: positions, median, P90, P99, max; then all positions so far, screened forwards, forwards that fell
-// back to the full head, mismatches (=2). Returns 9.
+// earlier call), 9 values: positions, median, P90, P99, max; then all positions kept (stbl_prefill and stbl_dsv_prefill
+// start them over past 4096: a from of before it no longer fits), and since the load screened forwards, forwards that fell back
+// to the full head, mismatches (=2). Returns 9.
 int stbl_head_screen_stats(const stbl_model *m, uint64_t from, uint64_t *out);
 // Test hook: run Engram (if layer il has one) and block il alone at position pos, on the given residual
 // stream h_in (hc*dim fp32) and incoming pre_mix (hc); writes h_out and the outgoing pre_mix. Only that

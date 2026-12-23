@@ -112,6 +112,10 @@ int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
         if (m->mg) mg_poll(m);
         seq_ready(m);
         seq_checks(m, tokens, n, 1 << 30);
+        // the screens' candidate counts: sampling reads the last forward's, stbl_head_screen_stats and the close's lines all of them;
+        // past 4096 they start over here, so their memory does not grow with the requests served
+        if (m->hs_counts.size() > 4096) m->hs_counts.clear();
+        if (m->dh.counts.size() > 4096) m->dh.counts.clear();
         ev_long_set(m, false);
         int r = 0;
         seq_forward(m, [&] { r = prefill(m, tokens, n, logits); });
