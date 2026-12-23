@@ -29,7 +29,7 @@ are no worse and the same tokens. In numbers, for one window:
   gain        mean of the baseline's medians minus mean of the mode's; it must exceed the spread
   tails       the mode's mean 95th and 99th percentile are not above the baseline's largest
   memory      after --warm-seconds no run of the mode or of the baseline compressed anything or
-              swapped it out or in, and the counters were read (where they exist)
+              swapped it out or in, and all three counters were read (on a host that has any)
 A mode is "adopt" when it passes in at least one window and in no window is slower than the
 baseline by more than the spread or worse in a tail; and when every run of the session wrote
 the same digest, that is the same tokens and logits. Otherwise it is "keep baseline", with the
@@ -71,6 +71,7 @@ BUSY = "|".join((
     r"^\S*(/(?:decode|decode_mock|decode_fixture|replay|test_metal|test_dense|test_api|bench_moe_chain|phase0_bench|test_phase0_host|mem_hog))(?: |$)",
     rf"^(?:{_PATH}[Pp]ython[\d.]*(?: -\S+(?: \w+)?)* (?:{_PATH}/)?|\S*/)?"
     r"(stbl/(?:run|serve|cli)\.py|(?:scripts/)?bench_suite\.py|stblarge|tests/metal/\w+/(?!run_\w+_session)\w+\.py)(?: |$)"))
+MEMORY_RULE = ("compressions", "swapouts", "swapins")  # the counters the verdict's memory rule needs
 WINDOW_TIMES = ("wall", "gpu", "read_wait")
 WINDOW_COUNTS = ("lookups", "hits", "prefetch_hits", "misses", "late_hits", "stalled_layers", "read_bytes", "prefetch_reads",
                  "wasted_prefetches", "cancelled_reads")
@@ -153,6 +154,15 @@ def environment():
             "processes_listed": bool(processes())}
 
 
+def first_readings(samples):
+    """Each counter from the first sample that has it. vm_stat can fail under pressure while sysctl
+    still gives the swap in use, so a sample that is not empty may lack the counters of the rule."""
+    out = {}
+    for s in samples:
+        out = {**s, **out}
+    return out
+
+
 def run_once(a, command, mode, options, round_index, order_index):
     digest = os.path.join(a.work, f"{mode}-{round_index}.digest")
     cmd = [*command, "--mode", "time", "--digest", digest, *[x for w in a.window for x in ("--window", w)], *shlex.split(options)]
@@ -192,19 +202,30 @@ def run_once(a, command, mode, options, round_index, order_index):
     else:
         thermal_warning = before["thermal_warning"]
     # Require a pre-end sample at or after warm_seconds so short runs cannot compare end to end.
-    # vm_stat can fail once under pressure: take the next sample that has counters.
+    early = [s for t, s in samples[:-1] if t - start < a.warm_seconds]
     reached = [s for t, s in samples[:-1] if t - start >= a.warm_seconds]
-    after = growth(next(filter(None, reached), {}), samples[-1][1])
-    counted = [s for _, s in samples if s] or [{}]
+    # Where the warm-up's own sample lacks a counter, the next one that has it gives the least growth since.
+    # The last sample has no substitute: an earlier one would leave the end of the run unmeasured.
+    warm = first_readings(reached)
+    after = growth(warm, samples[-1][1])
+    # That growth is all of it only if the counter stood still since the last reading up to the warm-up.
+    latest = first_readings(reached[:1] + early[::-1])
+    measured = {k for k in after if latest.get(k) == warm[k]}
+    # One counter that grew is an answer. That nothing grew takes every counter of the rule: without
+    # them (not macOS, a failed reading, no pre-end warm-up sample) the question has none.
+    if after.get("compressions") or after.get("swapouts"):
+        fits = False
+    else:
+        fits = True if measured.issuperset(MEMORY_RULE) else None
+    taken = [s for _, s in samples]
     report = {"mode": mode, "round": round_index, "order": order_index, "exit": done.returncode, "seconds": round(time.monotonic() - start, 1),
               "waited_for_quiet_seconds": round(start - waited, 1),
               "busy": others if others or before.get("processes_listed", True) else None, "load_average": before["load_average"],
               "thermal_warning": thermal_warning, "power": power, "warm_reached": bool(reached),
-              "growth_whole_run": growth(counted[0], counted[-1]), "growth_after_warm": after,
-              "least_free_pages": min((s["free_pages"] for s in counted if "free_pages" in s), default=None),
-              "most_swap_used_mb": max((s.get("swap_used_mb", 0.0) for _, s in samples), default=0.0),
-              # Without counters (not macOS) or a pre-end warm-up sample, the question has no answer.
-              "fits": (after["compressions"] == 0 and after["swapouts"] == 0) if "compressions" in after else None}
+              "counters_seen": any(taken),
+              "growth_whole_run": growth(first_readings(taken), first_readings(taken[::-1])), "growth_after_warm": after,
+              "least_free_pages": min((s["free_pages"] for s in taken if "free_pages" in s), default=None),
+              "most_swap_used_mb": max((s.get("swap_used_mb", 0.0) for s in taken), default=0.0), "fits": fits}
     if power == "battery" and not a.allow_battery:
         raise Refused(f"the machine switched to battery power during round {round_index} ({mode})")
     if done.returncode != 0:
@@ -230,11 +251,17 @@ def judge(report):
     same_tokens = len(digests) == 1
     def p(name, window, stat):
         return [r["windows"][window]["wall_ms"][stat] for r in runs[name]]
+    def counted(r):
+        """Whether a run read any memory counter. A report without counters_seen shows it in its figures."""
+        return r.get("counters_seen") or r.get("growth_whole_run") or r.get("least_free_pages") is not None or r.get("most_swap_used_mb")
+    # The times alone decide only on a host without the counters. A run that read none of them is no
+    # sign of one: macOS (the only system with a version from sw_vers) has them, as has a host where
+    # another run of the session read one.
+    has_counters = report.get("environment", {}).get("os") is not None or any(counted(r) for r in report["runs"])
     def pressure(name):
         """What the memory counters hold against the runs of a mode. Its times are then no
         measure of the setting, neither the mode's nor the baseline's."""
-        # A host without the counters has none for the whole run either.
-        unread = [r for r in runs[name] if r["fits"] is None and "compressions" in r.get("growth_whole_run", {})]
+        unread = [r for r in runs[name] if r["fits"] is None and has_counters]
         return [what for what, found in (
             ("compressed or swapped out memory after its warm-up", any(r["fits"] is False for r in runs[name])),
             ("swapped memory in after its warm-up", any(r.get("growth_after_warm", {}).get("swapins") for r in runs[name])),

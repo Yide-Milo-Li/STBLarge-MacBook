@@ -38,7 +38,8 @@ file is "pending", and so is every sample until this ran; `check` prints that.
 `check` reads a session directory again: the files against their recorded hashes, the order of
 the runs, and the summary and the parity recomputed from the runs. `archive` copies what a
 report cites, including the suite's logs and top logits in version 3, to DEST and checks
-the copy. --require-valid-timing also rejects flagged or unverified measurements.
+the copy. Check 1's .npz files are too large to copy, so it checks those still in DIR against
+their record first. --require-valid-timing also rejects flagged or unverified measurements.
 --require-cuda requires matching inputs and outputs for every turn of every sample.
 `check-phase5` also checks that the paired short and full sessions describe the same
 build, checkpoint and host configuration, and agree on the overlapping samples.
@@ -1163,6 +1164,8 @@ def archive(a):
     if os.path.exists(dest) and os.listdir(dest):
         raise Refused(f"{a.dest} is not empty")
     report = verify_session(source)
+    # The copy leaves out check 1's .npz files, so only here can they still contradict their record.
+    verify_check1(source)
     kept = ["session.json"] + [n for n in ("check1.json", "cuda-parity.json") if os.path.isfile(os.path.join(source, n))]
     artifacts = (".json", ".ids.json")
     if report["schema_version"] == 3:
