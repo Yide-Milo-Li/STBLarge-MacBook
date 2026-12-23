@@ -139,6 +139,11 @@ struct Matrix {
         reject(bad, 32, 32, "scratch");
         bad.scratch = {};
         reject(bad, 1, 32, "scratch");
+        // Every buffer ends 16 bytes after its range. Eight bytes further
+        // on, only the alignment is wrong.
+        bad = v;
+        bad.scratch.offset_bytes += 8;
+        reject(bad, 32, 32, "scratch");
         bad = v;
         bad.trace = v.scratch;
         reject(bad, 16, 16, "trace");
@@ -147,10 +152,16 @@ struct Matrix {
             bad.weights.offset_bytes = UINT64_MAX - 15;
             reject(bad, 32, tile, "weights");
             bad = v;
+            bad.weights.offset_bytes += 8;
+            reject(bad, 32, tile, "weights");
+            bad = v;
             bad.trace.offset_bytes += 20;
             reject(bad, 32, tile, "trace");
             bad = v;
             bad.input[3].offset_bytes += 32;
+            reject(bad, 32, tile, "input");
+            bad = v;
+            bad.input[3].offset_bytes += 8;
             reject(bad, 32, tile, "input");
             bad = v;
             bad.output[3].offset_bytes += 2;
@@ -165,6 +176,18 @@ struct Matrix {
             bad.output[2] = v.trace;
             reject(bad, 17, tile, "output");
         }
+#ifdef STBL_WIDE_GDN_SIM
+        // Metal's dispatcher never reports these settings. The simulator's
+        // fields are not const, so change them for one refusal each.
+        auto &lanes = const_cast<DeviceCapabilities &>(d.device_caps()).thread_execution_width;
+        lanes = 16;
+        reject(v, 16, 16, "device");
+        lanes = 32;
+        auto &fast_math = const_cast<CompilerSettings &>(d.compiler_settings()).fast_math_enabled;
+        fast_math = true;
+        reject(v, 16, 16, "device");
+        fast_math = false;
+#endif
     }
 
     void verify(uint32_t n, uint32_t tile, bool trace, bool capture, uint64_t scratch) {

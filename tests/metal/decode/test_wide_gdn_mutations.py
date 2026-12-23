@@ -22,6 +22,7 @@ FLAGS = ["-std=c++17", "-O1", "-g", "-pthread", "-ffp-contract=off", "-fsanitize
 
 # Label, file, original, replacement, expected failure. A compile error or another failure does not count.
 OVERRUN = "AddressSanitizer: heap-buffer-overflow"
+REFUSAL = "FAIL wide GDN: !encode_wide_gdn("
 CASES = (
     ("input past the active positions", SHADER, "            if (c < p.positions) {\n                const float v",
      "            {\n                const float v", OVERRUN),
@@ -33,6 +34,11 @@ CASES = (
     ("second row unfused", SHADER, "b[c] = fma(v, w1, b[c]);", "b[c] = v * w1 + b[c];", "BF16 mismatch at position 0 byte 14"),
     ("chains start at -0", SHADER, "    float a[N] = {}, b[N] = {};",
      "    float a[N], b[N];\n    for (uint c = 0; c < N; ++c) a[c] = b[c] = -0.0f;", "BF16 mismatch at position 1 byte 17"),
+    ("any SIMD width", ENCODER, "d.device_caps().thread_execution_width != 32 || ", "", REFUSAL),
+    ("fast math", ENCODER, " || d.compiler_settings().fast_math_enabled", "", REFUSAL),
+    ("weight alignment", ENCODER, '* v.k * 2, 16, "weights"', '* v.k * 2, 4, "weights"', REFUSAL),
+    ("scratch alignment", ENCODER, 'plan.scratch_bytes, 16, "scratch"', 'plan.scratch_bytes, 4, "scratch"', REFUSAL),
+    ("input alignment", ENCODER, 'size * v.k * 2, 16, "input"', 'size * v.k * 2, 4, "input"', "batch.dispatches()"),
 )
 
 
