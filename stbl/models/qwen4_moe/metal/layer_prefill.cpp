@@ -551,10 +551,18 @@ void LayerPrefill::abort_pass(uint64_t original, const char *message) {
     // submit() settles the exposed lease even when a wait throws. Keep the
     // command's other destination alive before formatting any diagnostic.
     if (d.uncertain_) d.uncertain_prefill_ = std::move(span);
+    // fail() names the position where the pass stopped, so rewind on the way
+    // out. That also covers running out of memory for the message.
+    struct Rewind {
+        Qwen4Decoder &d;
+        const uint64_t position;
+        ~Rewind() {
+            d.position_ = position;
+            d.history_.resize(position);
+        }
+    } rewind{d, original};
     const bool settled = d.failed_;
     if (!settled) d.fail(layer, "layer prefill", message, why);
-    d.position_ = original;
-    d.history_.resize(original);
     throw std::runtime_error(settled ? message : why.c_str());
 }
 

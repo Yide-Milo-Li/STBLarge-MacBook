@@ -5,6 +5,7 @@
 #include <iterator>
 #include <stdexcept>
 
+#include "fail_allocation.h"
 #include "models/qwen4_moe/metal/layer_prefill.h"
 #include "models/qwen4_moe/metal/mtp_decoder.h"
 
@@ -216,6 +217,33 @@ void check_pipeline(Fixture &f) {
     f.idle();
     f.decoder->restart();
     f.decoder->set_commit_hook({});
+
+    // Regression: memory runs out for good after either tile of the first
+    // layer, so the pass cannot format its message either. It must still give
+    // up its positions. The one allocation left is submit()'s timing record.
+    for (unsigned tile : {1u, 2u}) {
+        unsigned completions = 0;
+        f.decoder->set_wait_fault([&](auto, auto) {
+            if (++completions == tile) {
+                allocations_left = 1;
+                keep_failing = true;
+            }
+            return true;
+        });
+        bool starved = false;
+        try {
+            f.run();
+        } catch (const std::bad_alloc &) {
+            starved = true;
+        }
+        allocations_left = -1;
+        keep_failing = false;
+        f.decoder->set_wait_fault({});
+        require(starved && !f.decoder->position() && f.decoder->history().empty(),
+                "a pass without memory kept its positions");
+        f.idle();
+        f.decoder->restart();
+    }
     f.check(expected, f.run(1));
     require(f.report.hits == total, "one-slot fallback lost a route");
 
