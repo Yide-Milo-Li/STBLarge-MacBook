@@ -1,0 +1,98 @@
+{
+  "format": "metal-crc-comparison-v1",
+  "revision": "74139f3204945ab2077f542d887df6a45e41bea6",
+  "device": "Apple M5 Pro, 48 GiB",
+  "decode_sha256": "d5acc4860dc57309a89547406a288748a0e04225388d30bf717c23ab72b2c724",
+  "prompt_file": "scripts/prompts_train.json",
+  "prompt_key": "code-c-1",
+  "chat_ids_text_sha256": "1d81aee90fa6a0391bb129b7bfbdad37dc768afa2f0266265ddd6380839769d5",
+  "context": 8192,
+  "readers": 8,
+  "forced_positions": 40,
+  "greedy_positions": 2048,
+  "modes": {
+    "serial": {
+      "slots": 4096,
+      "slot_crc": "serial"
+    },
+    "parallel": {
+      "slots": 4096,
+      "slot_crc": "parallel"
+    },
+    "serial5120": {
+      "slots": 5120,
+      "slot_crc": "serial"
+    }
+  },
+  "validation": {
+    "positions": 80,
+    "modes": ["serial", "parallel"],
+    "equal_digests": true,
+    "digest_sha256": "0c3a7f1a50d1f6ebe88e45cd7521d5b4a677c83d435a612bb13b733ddb90f5c2"
+  },
+  "faults": {
+    "mode": "parallel",
+    "target": "test-faults",
+    "exit": 0,
+    "seconds": 270.743,
+    "confirmed_opens": 26,
+    "fault_reports": 20,
+    "repeated_binding_replacement_refused": true,
+    "normal_or_recovered_passes": 5,
+    "identical_digests": ["clean", "again", "faulted", "rebuilt"],
+    "digest_sha256": "db87a2311b4877acdad05c35d1e0e27c57a65968a86809265c72ebf51a4a8851"
+  },
+  "session": {
+    "source_sha256": {
+      "crc.json": "4f75d89b01757ab4be359069b78468be39f4e6ac3c76ad45b098faa6fff785b1",
+      "crc-numbers.json": "1e818d7cc46078d584b17d7d277be2369937b1b939bc8a24dfb58f0605824f83",
+      "crc-watch.jsonl": "235d06aecbd938dbdb74e61d28d923b1c30f0ab5a0baa6a1bdb5b3ee0015d386"
+    },
+    "equal_digests": true,
+    "first_80_match_validation": true,
+    "digest_sha256": "73100b01dc26116c8dd2341abc26ac9bd77cc57775f95251dc49df746f005927",
+    "window_bounds": "inclusive start, exclusive end",
+    "steady": [240, 2088],
+    "cold": [40, 552],
+    "wall_time_unit": "ms per token",
+    "warm_seconds": 60,
+    "vm_counter_order": ["compressions", "pageouts", "swapins", "swapouts"],
+    "rss_sample_interval_seconds": 5,
+    "observations": 157,
+    "pressure_level": 1,
+    "swap_used_mib": [860.81, 860.81],
+    "ac_power": true,
+    "thermal_warning": false,
+    "competing_jobs": false,
+    "columns": [
+      "order",
+      "direction",
+      "mode",
+      "steady_p50",
+      "steady_p95",
+      "steady_p99",
+      "steady_misses_per_token",
+      "cold_p50",
+      "cold_p95",
+      "cold_p99",
+      "cold_misses_per_token",
+      "max_sampled_rss_bytes",
+      "vm_whole_run",
+      "vm_after_warm",
+      "flags"
+    ],
+    "runs": [
+      [1, "forward", "serial", 49.335, 66.7318, 82.8645, 21.303571, 50.0218, 63.9181, 70.2816, 21.511719, 23793287168, [0, 0, 0, 0], [0, 0, 0, 0], "clean"],
+      [2, "forward", "parallel", 48.883, 65.3794, 81.0565, 21.303571, 49.7158, 62.9747, 69.0878, 21.511719, 23793188864, [0, 0, 0, 0], [0, 0, 0, 0], "clean"],
+      [3, "forward", "serial5120", 44.2255, 55.4971, 69.3672, 11.867965, 45.0608, 57.8446, 69.0049, 13.802734, 28221014016, [17046, 144, 0, 0], [1554, 0, 0, 0], "compressions,pageouts,health or guard"],
+      [4, "reverse", "serial5120", 44.2504, 56.024, 69.3295, 11.867965, 46.2923, 59.7395, 71.5763, 13.802734, 28273049600, [8505, 64, 0, 0], [3051, 0, 0, 0], "compressions,pageouts,health or guard"],
+      [5, "reverse", "parallel", 49.3177, 66.3413, 82.4469, 21.303571, 50.7988, 64.5662, 69.0232, 21.511719, 23793401856, [0, 0, 0, 0], [0, 0, 0, 0], "clean"],
+      [6, "reverse", "serial", 49.5033, 66.401, 82.8222, 21.303571, 50.074, 64.14, 70.7251, 21.511719, 23792959488, [0, 0, 4, 0], [0, 0, 4, 0], "swapins"]
+    ],
+    "verdicts": {
+      "parallel": "keep baseline",
+      "serial5120": "keep baseline"
+    },
+    "timing_valid": false
+  }
+}

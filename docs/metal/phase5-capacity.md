@@ -63,6 +63,27 @@ Scans now write `schema_version` 2, which requires the slots argument, both inve
 
 Scans record the library and model config hashes before planning and check both files around every case. The verifier compares them with the suite and rejects a mismatch or a missing member of the pair. Older scans with neither hash are identified separately. They can show a fit on that machine but cannot tie it to the suite build.
 
+## M5 Pro cache and CRC results
+
+**Keep serial CRC at 4,096 slots.** The [six runs](phase5-m5pro-crc.json) at `74139f3` agreed on every token and logit digest. The session runner returned `keep baseline` for both alternatives. The 4,096-slot parallel runs were clean, but their steady median gain of 0.3188 ms per token was smaller than the 0.4347 ms spread between runs. In the cold window the parallel median increased by 0.2094 ms per token.
+
+The standalone decoder used eight readers and an 8,192-position context on a 48 GiB M5 Pro. Each process started with an empty cache and the same 40 forced IDs from the chat rendering of [training prompt](../../scripts/prompts_train.json) `code-c-1`, then generated 2,048 greedy tokens. The first round ran the three settings in table order and the second reversed them. All six open records confirmed the requested settings. The separate 80-position serial and parallel digests matched each other and the first 80 rows of all six full runs.
+
+The figures below are **diagnostic only**. Each percentile is the mean of the two per-run wall-time percentiles, in ms per token. The cold window covers positions [40, 552) and the steady window covers [240, 2088). They overlap.
+
+| Window | Slots | CRC | Misses/token | p50 | p95 | p99 |
+|---|---:|---|---:|---:|---:|---:|
+| Steady | 4,096 | Serial | 21.304 | 49.42 | 66.57 | 82.84 |
+| Steady | 4,096 | Parallel | 21.304 | 49.10 | 65.86 | 81.75 |
+| Steady | 5,120 | Serial | 11.868 | 44.24 | 55.76 | 69.35 |
+| Cold | 4,096 | Serial | 21.512 | 50.05 | 64.03 | 70.50 |
+| Cold | 4,096 | Parallel | 21.512 | 50.26 | 63.77 | 69.06 |
+| Cold | 5,120 | Serial | 13.803 | 45.68 | 58.79 | 70.29 |
+
+With CRC fixed to serial, reducing the cache from 5,120 to 4,096 slots added 9.436 steady misses per token on this trace. The observed median difference was 5.1812 ms per token. Both 5,120-slot runs recorded compression after the 60-second warm-up (1,554 and 3,051 compressions). The reverse 4,096-slot serial run recorded four swap-ins after warm-up. These events invalidate the timing comparison. The cost at 32K remains unknown. The explicit 5,120-slot serial control also differs from the automatic parallel CRC policy at that size.
+
+`test-faults` passed at 4,096 slots with eight readers and parallel CRC. All 26 opens confirmed the setting. The clean, restarted, fault-injected and rebuilt digests were identical. Replacing a binding twice triggered the expected refusal. The [archive](phase5-m5pro-crc.json) retains the digest hashes and the process and post-warm-up memory deltas. Its five-second RSS samples give lower bounds on peak process RSS.
+
 ## Compare cache sizes and CRC modes
 
 At 4,374,528 bytes per expert, 4,608 slots save 2.09 GiB relative to 5,120, and 4,864 save 1.04 GiB. Try 4,608 only after both automatic 4,096-slot probes fit, then 4,864 only if both 4,608-slot probes fit. For each step repeat the command above with the explicit count, omit `--expect-default` and choose a fresh output file. Keep the same IDs, CRC mode and memory limits. Check a proposed layer budget separately at the selected size with `--layer-prefill-bytes`. The paired suite accepts only the chunked control as evidence for the default.
