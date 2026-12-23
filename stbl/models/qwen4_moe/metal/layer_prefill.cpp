@@ -92,7 +92,7 @@ private:
     void restore(uint32_t previous, uint32_t first);
     void dense(uint32_t first);
     void experts();
-    void acquire(const pf::Group *groups, size_t n, cache::RouteLease &lease);
+    bool acquire(const pf::Group *groups, size_t n, cache::RouteLease &lease, bool optional = false);
     void lease(const pf::Group *groups, size_t n, const pf::Pair *pairs, size_t next);
     [[noreturn]] void abort_pass(uint64_t original, const char *message);
     bool prepare(Job &job, ComputeError &err);
@@ -308,17 +308,20 @@ bool LayerPrefill::encode_jobs(CommandBatch &batch, size_t count, ComputeError &
     return project(true);
 }
 
-void LayerPrefill::acquire(const pf::Group *groups, size_t n, cache::RouteLease &lease) {
+// An optional acquire returns false with an empty lease when the cache refuses it.
+bool LayerPrefill::acquire(const pf::Group *groups, size_t n, cache::RouteLease &lease, bool optional) {
     cache::ExpertKey keys[kForwardWidth * kMaxRoutedExperts];
     for (size_t i = 0; i < n; ++i) keys[i] = {0, layer, groups[i].id};
     const auto start = Clock::now();
-    if (!cache_.acquire(keys, n, lease, why)) throw std::runtime_error("acquire: " + why);
+    const bool ok = cache_.acquire(keys, n, lease, why);
+    if (!ok && !optional) throw std::runtime_error("acquire: " + why);
     for (const auto &slot : lease.slots()) {
         if (!slot.cached) ++stats.demand_misses;
         else if (slot.prefetched) ++stats.prefetch_hits;
         else ++stats.hits;
     }
     stats.lookup_us += elapsed(start);
+    return ok;
 }
 
 void LayerPrefill::lease(const pf::Group *groups, size_t n, const pf::Pair *pairs, size_t next) {
@@ -339,7 +342,9 @@ void LayerPrefill::lease(const pf::Group *groups, size_t n, const pf::Pair *pair
         cache::RouteLease lease;
         ~Pending() { if (!lease.empty()) cache.release(lease); }
     } pending{cache_, {}};
-    if (next) acquire(groups + n, next, pending.lease);
+    // Reads left by an earlier failed pass can hold the slots this lease
+    // needs. Then the next batch waits until this one has released its own.
+    const bool ahead = next && acquire(groups + n, next, pending.lease, true);
 
     // Bound command buffers independently of the lease. Every retry starts
     // with the same pairs and revalidates slot generations before encoding.
@@ -377,7 +382,8 @@ void LayerPrefill::lease(const pf::Group *groups, size_t n, const pf::Pair *pair
     start = Clock::now();
     if (!d.release_routes(why)) throw std::runtime_error("release: " + why);
     stats.lookup_us += elapsed(start);
-    if (next) std::swap(d.lease_, pending.lease);
+    if (ahead) std::swap(d.lease_, pending.lease);
+    else if (next) acquire(groups + n, next, d.lease_);
 }
 
 void LayerPrefill::experts() {

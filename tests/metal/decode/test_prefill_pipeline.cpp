@@ -223,6 +223,30 @@ void check_pipeline(Fixture &f) {
     f.check(expected, f.run(kWidth));
     require(f.stream->cache().stats().peak_pinned_slots == kWidth, "one route set allowed two leases");
 
+    // Regression: slots outside the pass can take the room of the second
+    // lease, as reads left by a timed-out pass do. Leave one lease and one
+    // slot, so the read ahead starts a load before it runs out of slots.
+    f.open(2);
+    {
+        auto &c = f.stream->cache();
+        std::vector<cache::RouteLease> held;
+        uint32_t left = c.config().capacity - kWidth - 1;
+        const uint32_t layers = f.s.qsa.size();
+        for (uint32_t row = layers; left; --row) {
+            std::vector<cache::ExpertKey> keys;
+            for (uint32_t i = 0; i < std::min({left, f.s.experts, c.config().top_k}); ++i)
+                keys.push_back(cache::ExpertKey::from_ordinal(layers, row, i));
+            left -= keys.size();
+            held.emplace_back();
+            require(c.acquire(keys.data(), keys.size(), held.back(), f.why) &&
+                    c.wait(held.back(), -1, f.why) == cache::WaitResult::kReady, f.why);
+        }
+        const auto actual = f.run();
+        require(f.report.hits + f.report.demand_misses == total, "a refused read ahead lost a route");
+        for (auto &lease : held) c.release(lease);
+        f.check(expected, actual);
+    }
+
     // At the cache floor, keep a full MTP lease and a disjoint prefetch
     // round live across the cold pass. Main-layer evictions may touch neither.
     std::vector<uint64_t> control_keys;
