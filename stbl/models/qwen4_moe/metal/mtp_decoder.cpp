@@ -360,6 +360,7 @@ std::vector<reference::DraftPrediction> MtpDecoder::draft(const std::vector<int6
         out.push_back(p);
         margins_.push_back(p.margin);
         token = p.token;
+        if (round.last) break;
     }
     awaiting_verdict_ = price != nullptr;
     return out;

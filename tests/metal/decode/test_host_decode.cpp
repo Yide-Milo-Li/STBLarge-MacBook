@@ -1017,6 +1017,7 @@ static int rule_round(stbl::metal::engine::DraftRule &rule, bool margin, stbl::m
             rule.observe(k, steps[k]);
         }
         ++n;
+        if (r.last) break;
     }
     return n;
 }
@@ -1136,6 +1137,247 @@ static void test_rule() {
         config.step_seconds = 0.0001;
         DraftRule cheap(config);
         CHECK(cheap.try_first(cheap.start({0.01, 0.001, 1}, 0)));
+    }
+}
+
+// VerifyCost of stbl/run.py as the Metal library sets it up: what a caller hands the rule.
+struct VerifyFit {
+    double a, s;  // the prior. Only its shape counts once a block is measured.
+    double w = 0, n = 0, nn = 0, t = 0, nt = 0;
+    void add(double width, double seconds) {
+        for (double *sum : {&w, &n, &nn, &t, &nt}) *sum *= 0.97;
+        w += 1, n += width, nn += width * width, t += seconds, nt += width * seconds;
+    }
+    stbl::metal::engine::VerifyPrice price() const {
+        if (w <= 0) return {a, s, 0};
+        const double width = n / w, level = t / w, prior = s * level / (a + s * width);
+        const double fit = std::max((nt - n * level + 4 * prior) / (std::max(nn - n * width, 0.0) + 4), 0.0);
+        return {level - fit * width, fit, 0};
+    }
+};
+
+// A greedy answer on a clock that only the work moves. One position and each further one take the
+// averages of the edit-8000 runs in docs/metal/phase5-m5pro-draft-length.json. The draft steps
+// average the 7 ms of its faster run with drafts.
+struct Answer {
+    static constexpr double kSingle = 0.0538, kWider = 0.029, kFirst = 0.010, kLater = 0.007, kFlush = 0.0005;
+    struct Guess { bool right; float margin; };
+    std::function<Guess(size_t)> text;  // the draft of each token
+    int stalled = -1;                   // in the fourth round, the draft step that takes 0.4 s
+    std::vector<unsigned> drafts;       // offered in each round
+    std::vector<size_t> at;             // the token each round starts at
+    double seconds = 0;
+
+    void run(stbl::metal::engine::DraftRule &rule, VerifyFit &fit, size_t tokens) {
+        for (size_t token = 0; token < tokens;) {
+            auto r = rule.start(fit.price(), kFlush);
+            double elapsed = kFlush;
+            std::vector<float> margins;
+            if (rule.try_first(r)) {
+                for (size_t k = 0; k < 7; ++k) {
+                    const double step = drafts.size() == 3 && int(k) == stalled ? 0.4 : k ? kLater : kFirst;
+                    elapsed += step;
+                    const float margin = text(token + k).margin;
+                    if (!rule.worth(r, margin, step)) break;
+                    margins.push_back(margin);
+                    if (r.last) break;
+                }
+            }
+            size_t right = 0;
+            while (right < margins.size() && text(token + right).right) ++right;
+            const double verify = kSingle + kWider * margins.size();
+            fit.add(margins.size() + 1, verify);
+            elapsed += verify;
+            seconds += elapsed;
+            rule.finish(margins, right + 1, elapsed, right);
+            drafts.push_back(margins.size());
+            at.push_back(token);
+            token += right + 1;
+        }
+    }
+    int longest() const {
+        int best = 0, streak = 0;
+        for (unsigned n : drafts) best = std::max(best, streak = n ? 0 : streak + 1);
+        return best;
+    }
+};
+
+// The gate reads step prices and a fit that only a draft can change. Three ways it shuts for more
+// than 100 rounds, and what the retry does about each.
+static void test_rule_streak() {
+    using namespace stbl::metal::engine;
+    const auto play = [](bool retry, bool carried, size_t tokens, auto text, int stalled = -1) {
+        RuleConfig config;
+        config.step_seconds = 0.0008;
+        config.retry = retry;
+        DraftRule rule(config);
+        VerifyFit fit{0.0163, 0.0061};  // the model's bytes at 230 GB/s
+        // The answer before it left its blocks in the fit: 12 single tokens and 40 of six positions.
+        if (carried) for (int i = 0; i < 52; ++i) {
+            const int drafts = i % 13 < 3 ? 0 : 5;
+            fit.add(drafts + 1, Answer::kSingle + Answer::kWider * drafts);
+        }
+        Answer answer;
+        answer.text = text;
+        answer.stalled = stalled;
+        answer.run(rule, fit, tokens);
+        return std::make_pair(answer, rule.save());
+    };
+
+    // Two confident first drafts are wrong. All later ones are right, and the rule does not ask.
+    const auto early = [](size_t token) { return Answer::Guess{token > 1, token > 1 ? 9.0f : 6.0f}; };
+    const auto stuck = play(false, true, 256, early).first, freed = play(true, true, 256, early).first;
+    CHECK(stuck.longest() > 100 && freed.longest() <= int(DraftRule::kRetryRounds));
+    CHECK(freed.seconds < stuck.seconds);
+    // The two decide alike up to the first retry, which offers one draft.
+    const size_t same = std::mismatch(freed.drafts.begin(), freed.drafts.end(), stuck.drafts.begin()).first - freed.drafts.begin();
+    CHECK(same < freed.drafts.size() && freed.drafts[same] == 1 && !stuck.drafts[same]);
+    // It was right, so the next round goes on with the margins it reads.
+    CHECK(*std::max_element(freed.drafts.begin() + same, freed.drafts.end()) == 7);
+
+    // One step takes 0.4 s, a first one and a later one. The average keeps it for good.
+    const auto right = [](size_t) { return Answer::Guess{true, 9.0f}; };
+    for (int stalled : {0, 1}) {
+        const auto [shut, frozen] = play(false, false, 1000, right, stalled);
+        CHECK(shut.longest() > 900 && frozen[1 + stalled] > 0.04);
+        const auto [open, renewed] = play(true, false, 1000, right, stalled);
+        CHECK(open.longest() <= int(DraftRule::kRetryRounds) && open.drafts.back() == 7);
+        CHECK(renewed[1] < 0.011 && renewed[2] < 0.011);
+        // The one retry is enough: no second streak.
+        CHECK(std::count(open.drafts.begin(), open.drafts.end(), 0u) == open.longest());
+    }
+
+    // The waits bound the cost of the retries, not of the rule at the price they renew. Every draft
+    // is wrong here at a small margin. The first retry opens the gate, and each later round pays for
+    // a step whose draft it refuses, as the rule does with neither the slow step nor the setting.
+    const auto poor = [](size_t) { return Answer::Guess{false, 0.5f}; };
+    const auto quiet = play(false, false, 1000, poor, 0).first, failing = play(true, false, 1000, poor, 0).first;
+    const auto usual = play(false, false, 1000, poor).first;
+    CHECK(std::count(failing.drafts.begin(), failing.drafts.end(), 0u) >= 980);
+    CHECK(failing.seconds > 1.15 * quiet.seconds && std::abs(failing.seconds / usual.seconds - 1) < 0.01);
+
+    // Drafts fail for 300 tokens and are right from then on.
+    const auto change = [](size_t token) { return Answer::Guess{token >= 300, token >= 300 ? 9.0f : 5.0f}; };
+    const auto resumed = [](const Answer &a) {
+        for (size_t i = 0; i < a.drafts.size(); ++i) if (a.at[i] >= 300 && a.drafts[i] > 1) return a.at[i];
+        return size_t{1000};
+    };
+    const auto late = play(false, false, 1000, change).first, again = play(true, false, 1000, change).first;
+    CHECK(late.longest() > 200 && resumed(again) <= 300 + 4 * size_t(DraftRule::kRetryRounds) && resumed(again) < resumed(late));
+}
+
+// The waits between retries at a constant price, where a draft has a chance of 5% and every step
+// takes 20 ms. A failed retry costs 30 ms and a round without a draft 40 ms.
+static void test_rule_retry() {
+    using namespace stbl::metal::engine;
+    RuleConfig config;
+    config.intercept = -3;
+    config.slope = 0;
+    config.calibrate = false;
+    config.step_seconds = 0.02;
+    config.retry = true;
+    const VerifyPrice price{0.03, 0.01, 0};
+    double step = config.step_seconds;
+    const auto go = [&](DraftRule &rule, size_t matched, const VerifyPrice &p, bool margin = true) {
+        const int n = rule_round(rule, margin, p, 0, std::vector<double>(7, step), std::vector<float>(7, 4));
+        const size_t right = std::min(matched, size_t(n));
+        rule.finish(std::vector<float>(n, 4), right + 1, std::max(0.0, step * n + p.fixed + p.slope * (n + 1)), right);
+        return n;
+    };
+    // The rounds without a draft before the next one, whose drafts are then right or wrong.
+    const auto wait = [&](DraftRule &rule, size_t matched, const VerifyPrice &p, bool margin = true) {
+        for (int n = 0; n < 1000; ++n) if (const int drafts = go(rule, matched, p, margin)) { CHECK(drafts == 1); return n; }
+        return 1000;
+    };
+    // 50 * 30 / 40 rounds, so that the retry costs at most 2% of them, then half and a quarter of that.
+    DraftRule rule(config);
+    for (int rounds : {38, 76, 152, 152}) CHECK(wait(rule, 0, price) == rounds);
+    CHECK(0.03 <= 0.02 * 38 * 0.04 && 0.03 <= 0.01 * 76 * 0.04 && 0.03 <= 0.005 * 152 * 0.04);
+    // Two tokens in 70 ms beat two rounds of 40 ms: the next round tries again. The first failure
+    // after that waits like any other.
+    CHECK(wait(rule, 1, price) == 152 && go(rule, 1, price) == 1 && go(rule, 0, price) == 1);
+    CHECK(wait(rule, 0, price) == 76);
+
+    // A right draft that costs more than the round it saves is a failure as well.
+    step = 0.04;
+    rule.reset();
+    for (int rounds : {38, 100, 200, 200}) CHECK(wait(rule, 1, price) == rounds);
+    step = config.step_seconds;
+
+    // The step of one retry replaces an average that has stood still, whichever of the two it is.
+    for (int average : {1, 2}) {
+        rule.reset();
+        auto words = rule.save();
+        words[average] = 0.4;
+        rule.load(words);
+        CHECK(wait(rule, 0, price) == 50 && rule.save()[average] < 0.03);
+    }
+    // At this price the gate opens and a margin of 0 is refused. Those rounds measured their step,
+    // so a slow one in the retry counts once.
+    RuleConfig usual;
+    usual.step_seconds = 0.02;
+    usual.retry = true;
+    DraftRule open(usual);
+    for (int i = 0; i < 26; ++i) CHECK(rule_round(open, true, {0.0395, 0.0005, 0}, 0, {0.02}, {0}) == 0);
+    CHECK(rule_round(open, true, {0.0395, 0.0005, 0}, 0, {0.4}, {0}) == 1 && open.save()[1] < 0.06);
+
+    // A new sequence and a loaded one start over, in the middle of a streak, after a failure and
+    // after a retry that paid. The session holds nothing about it.
+    for (bool load : {false, true}) for (size_t matched : {0, 1}) {
+        const auto renew = [&] {
+            const auto words = rule.save();
+            if (load) rule.load(words);
+            else rule.reset();
+        };
+        renew();
+        for (int i = 0; i < 30; ++i) CHECK(!go(rule, 0, price));
+        renew();
+        CHECK(wait(rule, matched, price) == 38);
+        renew();
+        CHECK(wait(rule, 0, price) == 38);
+    }
+    config.retry = false;
+    DraftRule off(config);
+    rule.reset();
+    for (int i = 0; i < 38; ++i) CHECK(!go(rule, 0, price) && !go(off, 0, price) && rule.save() == off.save());
+    CHECK(wait(off, 0, price) == 1000);
+    config.retry = true;
+
+    // The rounds of a caller that allows no draft pay for the retry too. It stays due.
+    rule.reset();
+    for (int i = 0; i < 60; ++i) rule.finish({}, (rule.start(price, 0), 1), 0.04);
+    CHECK(wait(rule, 0, price) == 0 && wait(rule, 0, price) == 76);
+    // A block without a verdict failed. One dropped with its anchor did as well. One cut to the
+    // anchor's token was still right.
+    const auto offer = [&] {
+        rule.reset();
+        for (int i = 0; i < 38; ++i) go(rule, 0, price);
+        auto r = rule.start(price, 0);
+        CHECK(rule.try_first(r) && rule.worth(r, 4, step) && r.last);
+    };
+    offer();
+    CHECK(wait(rule, 0, price) == 76);
+    offer();
+    rule.finish({4}, 0, 0.07, 1);
+    CHECK(wait(rule, 0, price) == 76);
+    offer();
+    rule.finish({4}, 1, 0.07, 1);
+    CHECK(wait(rule, 0, price) == 0);
+    // An offer the rule makes by itself ends the back-off.
+    rule.reset();
+    CHECK(wait(rule, 0, price) == 38 && go(rule, 0, {10, 0, 0}) > 1 && wait(rule, 0, price) == 38);
+
+    // A price above a round, or none at all, waits as long as one round per retry asks for.
+    for (const VerifyPrice &p : {VerifyPrice{0, 1, 0}, VerifyPrice{0, 0, 0}, VerifyPrice{-0.02, 0.01, 0}}) {
+        rule.reset();
+        CHECK(wait(rule, 0, p) == int(DraftRule::kRetryRounds));
+    }
+    for (int mode : {0, 1, 2}) for (bool margin : {true, false}) {
+        config.dynamic = mode;
+        config.margin = margin;
+        DraftRule other(config);
+        // Without margins the chance is 48%, which this price still refuses.
+        CHECK(wait(other, 0, {0.02, 0.02, 0}, margin) == 50 && go(other, 0, {0.02, 0.02, 0}, margin) == 0);
     }
 }
 
@@ -1350,6 +1592,108 @@ static void test_draft(Model &m) {
     CHECK(draft_feedback(m, table, last, 5, true) != draft_feedback(m, table, last, 5, false));
 }
 
+// One answer without a draft head, with one, and with one that tries again. Only the rounds may
+// differ. The clock stands still, so the price alone sets the waits: 50 * 110 / 1010 rounds.
+static void test_retry_rounds(Model &m) {
+    using stbl::metal::engine::VerifyPrice;
+    const VerifyPrice price{900, 110, 0};
+    constexpr size_t kWait = 6, kRule = sizeof(stbl::metal::engine::DraftRule::Saved) + sizeof(uint32_t);
+    MtpConfig cfg;
+    cfg.now = [] { return 0.0; };
+    cfg.rule.intercept = -3;
+    cfg.rule.slope = 0;
+    cfg.rule.calibrate = false;
+    std::string err;
+    HostDecoder serial, off, on;
+    CHECK(serial.open(m.s, m.weights, 1, err) && off.open(m.s, m.weights, 1, err, {}, &cfg));
+    cfg.rule.retry = true;
+    CHECK(on.open(m.s, m.weights, 1, err, {}, &cfg));
+    size_t projected = 0;  // by the draft layer, group 1
+    on.set_route_sink([&](uint32_t group, uint32_t, const std::vector<uint32_t> &) { projected += group; });
+    std::vector<DraftPrediction> guesses;
+    std::vector<StepResult> rows;
+    StepResult result, plain, retried;
+    // The state without the rule's words and the CRC. They hold prices, not the sequence.
+    const auto sequence = [](HostDecoder &d) {
+        auto bytes = d.save_state(42);
+        bytes.resize(bytes.size() - kRule);
+        return bytes;
+    };
+    for (int64_t token : {5, 9, 14}) {
+        CHECK(serial.step(token, result, nullptr, err) && off.step(token, plain, nullptr, err) && on.step(token, retried, nullptr, err));
+        CHECK(result.logits == plain.logits && result.logits == retried.logits);
+    }
+    const auto start = on.save_state(42);
+    // Feeds the next greedy token through all three and returns what the retry offered. `matched`
+    // replaces the outcome the caller reports, and `clip` drops the offer before the verification.
+    const auto round = [&](std::optional<size_t> matched = {}, bool clip = false, size_t limit = 7) {
+        const int64_t token = result.next;
+        CHECK(off.draft(token, limit, guesses, err, &price) && guesses.empty());
+        projected = 0;
+        CHECK(on.draft(token, limit, guesses, err, &price) && projected == guesses.size());
+        const size_t offered = guesses.size();
+        if (offered) {
+            // The same draft as a fixed round gives, scored on the same rows.
+            std::vector<DraftPrediction> fixed;
+            HostDecoder other;
+            CHECK(other.open(m.s, m.weights, 1, err, {}, &cfg));
+            other.load_state(42, off.save_state(42));
+            CHECK(other.draft(token, 1, fixed, err) && fixed[0].token == guesses[0].token && fixed[0].margin == guesses[0].margin);
+        }
+        std::vector<int64_t> block{token};
+        if (!clip) for (const auto &g : guesses) block.push_back(g.token);
+        CHECK(serial.step(token, result, nullptr, err) && off.forward(&token, 1, rows, nullptr, err) && off.rollback(1, err));
+        CHECK(rows[0].logits == result.logits);
+        CHECK(on.forward(block.data(), block.size(), rows, nullptr, err) && rows[0].logits == result.logits && rows[0].next == result.next);
+        // Keep the anchor alone: the other two decoders take one position a round.
+        CHECK(on.rollback(1, err, clip ? std::optional<size_t>{} : std::min(matched.value_or(0), offered)));
+        return offered;
+    };
+    const auto wait = [&](std::optional<size_t> matched = {}, bool clip = false) {
+        size_t n = 0;
+        while (n < 40) {
+            const size_t offered = round(matched, clip);
+            CHECK(offered < 2);
+            if (offered) break;
+            ++n;
+        }
+        CHECK(sequence(on) == sequence(off));
+        const auto main = serial.save_state(42), both = off.save_state(42);
+        CHECK(std::equal(main.begin() + 32, main.end() - sizeof(uint32_t), both.begin() + 32));
+        return n;
+    };
+    // Every retry fails, then one is right and the next round follows it.
+    CHECK(wait() == kWait && wait() == 2 * kWait && wait() == 4 * kWait);
+    CHECK(wait(1) == 4 * kWait && round() == 1 && wait({}, true) == 2 * kWait && wait() == 4 * kWait);
+    // Fixed drafts neither count nor end the streak. A limit of none leaves the retry due.
+    const auto fill = [&](size_t rounds) { for (size_t i = 0; i < rounds; ++i) CHECK(round() == 0); };
+    fill(4 * kWait);
+    CHECK(on.draft(result.next, 7, guesses, err) && guesses.size() == 7);
+    CHECK(round({}, false, 0) == 0 && round({}, false, 0) == 0 && round() == 1);
+    // A loaded session starts a new streak, whatever the decoder did before.
+    fill(3);
+    on.load_state(42, on.save_state(42));
+    CHECK(wait(1) == kWait);
+    on.load_state(42, on.save_state(42));
+    CHECK(wait() == kWait);
+    // So does a new sequence.
+    fill(3);
+    serial.restart(), off.restart(), on.restart();
+    CHECK(serial.step(5, result, nullptr, err) && off.step(5, plain, nullptr, err) && on.step(5, retried, nullptr, err));
+    CHECK(wait() == kWait);
+    // Dropping the anchor with its draft teaches nothing and counts as a failure.
+    on.load_state(42, start);
+    int64_t token = retried.next;
+    for (size_t i = 0; i < kWait; ++i) {
+        CHECK(on.draft(token, 7, guesses, err, &price) && guesses.empty() && on.forward(&token, 1, rows, nullptr, err) && on.rollback(0, err));
+    }
+    CHECK(on.draft(token, 7, guesses, err, &price) && guesses.size() == 1);
+    const int64_t block[] = {token, guesses[0].token};
+    CHECK(on.forward(block, 2, rows, nullptr, err) && on.rollback(0, err) && on.position() == 3);
+    CHECK(on.draft(token, 7, guesses, err, &price) && guesses.empty());
+    CHECK(sequence(on) == std::vector<uint8_t>(start.begin(), start.end() - kRule));
+}
+
 // A round scores its drafts on a prefix of the shared head that covers every ordinary token
 // the sequence holds. The other fixture's vocabulary never limits a round, so this one has
 // 2,304 rows with the special tokens from 2,200 on, which makes a block 1,024 rows.
@@ -1388,11 +1732,14 @@ int main(int argc, char **argv) {
         Model m;
         test_rule();
         test_rule_costs();
+        test_rule_streak();
+        test_rule_retry();
         test_draft(m);
+        test_retry_rounds(m);
         test_draft_rows();
         if (failures) return 1;
         if (argc > 2) write_checkpoint(m, argv[2]);
-        puts("PASS every draft stage, limited rows, every rollback depth, the rule in each mode, timing and reload");
+        puts("PASS every draft stage, limited rows, every rollback depth, the rule in each mode, retries, timing and reload");
         return 0;
     }
     test_gemv();

@@ -85,11 +85,30 @@ static void test_bindings() {
     assert(table.size() == 6855);
 }
 
+static void test_retry_setting() {
+    const char *name = "STBL_DRAFT_RETRY";
+    const auto retry = [&](const char *value) {
+        assert(!(value ? setenv(name, value, 1) : unsetenv(name)));
+        return draft_config(0).rule.retry;
+    };
+    assert(!retry(nullptr) && !retry("") && !retry("0") && retry("1"));
+    for (const char *bad : {"2", "-1", "01", "1 ", "on"}) {
+        try {
+            retry(bad);
+            assert(false);
+        } catch (const std::invalid_argument &e) {
+            assert(e.what() == std::string("invalid ") + name);
+        }
+    }
+    unsetenv(name);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2 || argc == 3);
     test_bindings();
     test_bf16_metadata();
     test_capacity();
+    test_retry_setting();
     CkptMeta g;
     std::string why;
     assert(g.open(argv[1], why));

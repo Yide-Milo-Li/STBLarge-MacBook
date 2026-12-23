@@ -235,7 +235,7 @@ def main():
         lib = library(args.lib)
         if (args.backend == "metal") != (backend(lib) == "metal"):
             raise ValueError("--backend metal requires a Metal-linked library on macOS and vice versa")
-        options = {k: os.environ.get(k) for k in ("STBL_QW_DRAFT_ROWS", "STBL_QW_CAL_PRIOR", "STBL_VPRIOR_AS",
+        options = {k: os.environ.get(k) for k in ("STBL_DRAFT_RETRY", "STBL_QW_DRAFT_ROWS", "STBL_QW_CAL_PRIOR", "STBL_VPRIOR_AS",
                                                     "STBL_VPRIOR_SCALE", "STBL_VPRIOR_HOLD", "STBL_METAL_PREFETCH_FILL")}
         result = dict(format="draft-experiment-v1", backend=args.backend, steps=args.steps, options=options,
                       capacity=args.capacity, first_selection_rows=boundary,
