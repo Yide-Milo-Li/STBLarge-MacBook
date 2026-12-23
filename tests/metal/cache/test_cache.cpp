@@ -5,12 +5,15 @@
 // Usage: test_cache [--tmp DIR]; with DIR it also runs the cache over real files written there.
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <mutex>
+#include <new>
 #include <set>
 #include <string>
 #include <thread>
@@ -27,6 +30,20 @@
 #include "metal/cache/synth_trace.h"
 
 using namespace stbl::metal::cache;
+
+// Allocations this thread may still make before operator new throws; below 0: no limit. The reader
+// threads keep their own, so a limit interrupts only the call under test. The operators stay out of
+// line because GCC, when it inlines only one of a pair, takes malloc and free for a mismatch.
+static thread_local int64_t t_allocations_left = -1;
+
+__attribute__((noinline)) void *operator new(size_t bytes) {
+    if (t_allocations_left == 0) throw std::bad_alloc();
+    if (t_allocations_left > 0) --t_allocations_left;
+    if (void *p = malloc(bytes ? bytes : 1)) return p;
+    throw std::bad_alloc();
+}
+__attribute__((noinline)) void operator delete(void *p) noexcept { free(p); }
+__attribute__((noinline)) void operator delete(void *p, size_t) noexcept { free(p); }
 
 namespace {
 
@@ -1085,6 +1102,139 @@ void test_prefetch_at_the_floor() {
     r.cache->release(l);
 }
 
+// Whether every load ends in time, leaving each slot free or ready. drain() has no deadline, so a
+// load that no reader takes would hang the test there.
+bool loads_end(const ExpertCache &cache) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (uint32_t s = 0; s < cache.config().capacity;) {
+        const SlotState state = cache.slot(s).state;
+        if (state != SlotState::kReading && state != SlotState::kBinding) {
+            ++s;
+            continue;
+        }
+        if (std::chrono::steady_clock::now() > deadline) return false;
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    return true;
+}
+
+// Runs `call` on a fresh cache with memory running out at its first allocation, then at its
+// second, and so on until it gets all it asks for. Memory stays short while the exception unwinds,
+// so the cleanup may not allocate either. After each interruption the loads already queued must
+// land, no pin, waiter or hold may be left behind, and `retry` must succeed on the same cache.
+void interrupt_each_allocation(const CacheConfig &c, const std::function<void(Rig &)> &prepare,
+                               const std::function<bool(Rig &, std::string &)> &call,
+                               const std::function<void(Rig &)> &retry) {
+    int64_t allowed = 0;
+    for (bool interrupted = true; interrupted; ++allowed) {
+        Rig r(2, 128);
+        r.must_make(c);
+        prepare(r);
+        const int failures = g_failures;
+        std::string error;
+        interrupted = false;
+        t_allocations_left = allowed;
+        try {
+            CHECK(call(r, error));
+        } catch (const std::bad_alloc &) {
+            interrupted = true;
+        }
+        t_allocations_left = -1;
+        for (uint64_t k : std::set<uint64_t>(r.store.gated)) r.store.open_gate(k);
+        CHECK(loads_end(*r.cache));
+        if (g_failures == failures && interrupted) {
+            r.cache->drop_prefetch();
+            uint32_t ready = 0;
+            for (uint32_t s = 0; s < c.capacity; ++s) {
+                const SlotInfo info = r.cache->slot(s);
+                CHECK(info.pins == 0 && info.waiters == 0 && info.holds == 0);
+                ready += info.state == SlotState::kReady;
+            }
+            CHECK(ready + r.cache->free_slots() == c.capacity);
+            CHECK(r.cache->stats().evictions == r.evicted.size());
+            retry(r);
+            CHECK(r.cache->stats().failed_loads == 0 && r.binder.all_bytes_ok());
+        }
+        if (g_failures != failures) {
+            fprintf(stderr, "with %lld allocations allowed\n", static_cast<long long>(allowed));
+            return;  // a stranded load makes every later round wait for its deadline as well
+        }
+    }
+    CHECK(allowed > 40);  // at least one interruption per load
+}
+
+// A call that runs out of memory while it schedules loads leaves a cache that still works.
+void test_interrupted_scheduling() {
+    // More loads than a block of libstdc++'s deque holds (32), so that some push onto a load queue
+    // allocates whatever the queue's position.
+    constexpr uint32_t kLoads = 40;
+    std::vector<ExpertKey> guesses, misses, route = {{0, 0, 0}};
+    std::vector<uint64_t> manifest;
+    for (uint32_t i = 1; i <= kLoads; ++i) {
+        guesses.push_back({0, 0, i});
+        misses.push_back({0, 0, kLoads + i});
+        manifest.push_back(i);
+    }
+    route.insert(route.end(), guesses.begin(), guesses.end());
+    route.insert(route.end(), misses.begin(), misses.end());
+    const uint32_t width = static_cast<uint32_t>(route.size());
+
+    // acquire: one key is ready, 40 join guesses still queued behind a gated read, and 40 miss with
+    // too few free slots, so the last ones evict.
+    RouteLease lease;
+    interrupt_each_allocation(
+        config(width + kLoads + 1, width, 1, kLoads + 1, 1),
+        [&](Rig &r) {
+            std::vector<uint32_t> resident = {0};
+            for (uint32_t e = width; e < 128; ++e) resident.push_back(e);
+            r.touch(0, resident);
+            const uint64_t blocker = r.store.key({0, 1, 0});
+            r.store.gate(blocker);
+            std::string error;
+            CHECK(r.prefetch(1, {0}, error));
+            r.store.wait_entered(blocker);
+            CHECK(r.cache->prefetch(guesses.data(), kLoads, error) && r.cache->stats().prefetch_skipped == 0);
+            CHECK(r.cache->free_slots() < kLoads);
+        },
+        [&](Rig &r, std::string &error) { return r.cache->acquire(route.data(), width, lease, error); },
+        [&](Rig &r) {
+            std::string error;
+            CHECK(lease.empty());
+            CHECK(r.cache->acquire(route.data(), width, lease, error));
+            CHECK(r.cache->wait(lease, 5000, error) == WaitResult::kReady && lease.slots().size() == width);
+            for (const LeasedSlot &s : lease.slots()) CHECK(r.holds(s) && r.cache->slot(s.slot).pins == 1);
+            r.cache->release(lease);
+            // Every read that was counted was published, once.
+            const CacheStats st = r.cache->stats();
+            CHECK(st.loads == st.demand_misses + st.prefetch_reads);
+        });
+
+    // prefetch: two guesses are cached and only held, 40 are read.
+    std::vector<ExpertKey> hints = {{0, 0, 0}, {0, 0, 127}};
+    hints.insert(hints.end(), guesses.begin(), guesses.end());
+    const uint32_t round = static_cast<uint32_t>(hints.size());
+    interrupt_each_allocation(
+        config(round + 2, 2, 1, round, 1), [](Rig &r) { r.touch(0, {0, 127}); },
+        [&](Rig &r, std::string &error) { return r.cache->prefetch(hints.data(), round, error); },
+        [&](Rig &r) {
+            std::string error;
+            CHECK(r.cache->prefetch(hints.data(), round, error) && loads_end(*r.cache));
+            for (const ExpertKey &k : hints) CHECK(r.cache->slot(r.cache->find(k)).holds == 1);
+            CHECK(r.cache->stats().prefetch_reads == kLoads && r.cache->stats().prefetch_skipped == 0);
+        });
+
+    // warm: 40 free slots are filled from a manifest.
+    interrupt_each_allocation(
+        config(kLoads, 2, 1, 0, 1), [](Rig &) {},
+        [&](Rig &r, std::string &error) { return r.cache->warm(manifest.data(), kLoads, error) == int(kLoads); },
+        [&](Rig &r) {
+            std::string error;
+            const int left = static_cast<int>(r.cache->free_slots());
+            CHECK(r.cache->warm(manifest.data(), kLoads, error) == left);
+            CHECK(r.cache->manifest(nullptr, 0) == kLoads && r.cache->stats().loads == kLoads);
+        });
+}
+
 // The cache is destroyed with one read under way and two queued behind it.
 void test_close_with_loads() {
     Rig r(2, 8);
@@ -1525,6 +1675,7 @@ int main(int argc, char **argv) {
     test_cancelled_prefetch_wanted_again();
     test_prefetch_holds_and_demotes();
     test_prefetch_at_the_floor();
+    test_interrupted_scheduling();
     test_close_with_loads();
     test_against_simulator();
     test_threads();
