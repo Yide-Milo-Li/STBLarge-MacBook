@@ -325,12 +325,31 @@ def choose(lib=None, backend=None, model=None):
     return p.lib
 
 
+# The entry points serve.Engine, which both run and serve load, binds on every library. The others it uses are optional: it
+# goes on without stbl_draft_leaf, stbl_logit_at, stbl_top1, stbl_sample_gpu, and the image and sequence slot ones.
+ENGINE_SYMBOLS = (
+    "stbl_open", "stbl_close", "stbl_error", "stbl_vocab", "stbl_stats", "stbl_step_n", "stbl_prefill", "stbl_rollback", "stbl_reset",
+    "stbl_pos", "stbl_head_screen_mode", "stbl_draft", "stbl_draft_lazy", "stbl_draft_auto", "stbl_state_size", "stbl_state_save",
+    "stbl_state_load", "stbl_cache_keys", "stbl_cache_warm", "stbl_cache_free_slots")
+
+
+class OldLibrary(OSError):
+    """An engine library that loads, but lacks entry points run and serve need."""
+
+
+def missing_symbols(engine):
+    need = [*ENGINE_SYMBOLS]
+    if hasattr(engine, "stbl_draft_leaf"):  # serve.Engine then ends every round with stbl_rollback_path
+        need.append("stbl_rollback_path")
+    return [name for name in need if not hasattr(engine, name)]
+
+
 def load_library(lib, backend=None):
     engine = ctypes.CDLL(lib)
     if row_of(lib, backend) is METAL:
-        for name in ("stbl_open", "stbl_step_n", "stbl_prefill", "stbl_close"):
-            if not hasattr(engine, name):
-                raise OSError(f"missing engine symbol {name}")
+        missing = missing_symbols(engine)
+        if missing:
+            raise OldLibrary(f"an older build, without {', '.join(missing)}, which run and serve need")
 
 
 def check(lib, backend=None):
@@ -338,6 +357,11 @@ def check(lib, backend=None):
     (SystemExit), in the words of its backend (row_of)."""
     try:
         load_library(lib, backend)
+    except OldLibrary as e:
+        # Built from this checkout, whose serve.py needs them: --lib can name another checkout's, which would come out the same.
+        new = os.path.join(HERE, METAL["lib"])
+        sys.exit(f"stblarge: the engine library {lib} is {e}: install it again with {METAL['build'].format(stbl=shlex.quote(HERE))}"
+                 + ("" if os.path.abspath(lib) == new else f", then leave --lib out or name {new}") + " (nothing was downloaded or loaded)")
     except OSError as e:
         b, tree = row_of(lib, backend), os.path.dirname(os.path.abspath(lib))
         build = b["build"].format(stbl=shlex.quote(tree))
@@ -355,3 +379,32 @@ def check(lib, backend=None):
         problem = shader_error(lib, os.environ)
         if problem:
             sys.exit("stblarge: " + problem)
+
+
+def given_limits(reserve=None, mode=None, headroom=None, cache_max_gib=None, env=None):
+    """The memory limits the user gave, by option or environment, as the messages name them. Called before run and serve put
+    their own defaults into the same STBL_CACHE_* variables. A value that limits nothing on CUDA either (--reserve 0,
+    --mode turbo, a bound of 0) is not one; a headroom of 0 is, as it replaces the engine's own."""
+    env = os.environ if env is None else env
+
+    def positive(v):
+        try:
+            return float(v) > 0
+        except ValueError:
+            return True  # not a number: refused with the others rather than dropped
+    given = [f"--reserve {reserve:g}"] if reserve else []
+    given += ["--mode agent"] if mode == "agent" else []
+    given += [f"--headroom {headroom:g}"] if headroom is not None else []
+    given += [f"--cache-max-gib {cache_max_gib:g}"] if cache_max_gib is not None and cache_max_gib > 0 else []
+    given += [f"{k}={env[k]}" for k in ("STBL_CACHE_HEADROOM_GIB", "STBL_CACHE_RESERVE_GIB", "STBL_CACHE_MAX_GIB")
+              if env.get(k) and (k == "STBL_CACHE_HEADROOM_GIB" or positive(env[k]))]
+    return given
+
+
+def refuse_limits(lib, backend, given, instead=None):
+    """A stop (SystemExit) when given (given_limits) has a limit the library does not apply: Metal's expert cache is sized by the
+    device and the context alone (expert_capacity in models/qwen4_moe/metal/expert_stream.h). instead: what the caller has there."""
+    if given and row_of(lib, backend) is METAL:
+        sys.exit(f"stblarge: not supported on Metal: {', '.join(given)}. The size of its expert cache is fixed by the device and "
+                 f"the context, not by free memory. Leave {'it' if len(given) == 1 else 'them'} out" + (f"; {instead}" if instead else "")
+                 + " (nothing was downloaded or loaded)")

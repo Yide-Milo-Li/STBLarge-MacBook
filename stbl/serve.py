@@ -3251,6 +3251,7 @@ def main(prepare=None):
         CKPT = use_model(a.model)
     NAMES = a.served_model_name or [os.path.basename(os.path.expanduser(a.model).rstrip("/"))]
     MODEL = NAMES[0]
+    limits = backends.given_limits(a.reserve, a.mode, a.headroom, a.cache_max_gib)  # before the defaults set below
     if a.headroom is not None:
         os.environ["STBL_CACHE_HEADROOM_GIB"] = str(a.headroom)
     if a.cache_max_gib is not None:
@@ -3267,6 +3268,7 @@ def main(prepare=None):
     Handler.slot_dir = a.slot_save_path
     a.lib = backends.choose(a.lib, a.backend, a.model)
     run.check_lib(a.lib, a.backend)  # before the port opens and anything is fetched
+    backends.refuse_limits(a.lib, a.backend, limits)
     run.raise_memlock()  # before any thread (stblarge serve: done already)
     try:  # before the load: a port in use costs no memory
         httpd = ThreadingHTTPServer((a.host, a.port), Handler)

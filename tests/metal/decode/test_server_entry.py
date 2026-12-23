@@ -13,6 +13,7 @@ from unittest.mock import patch
 import numpy as np
 
 from test_suite_entry import API, CLibrary, Library, Tok, ZeroDraft, exported, no_proc, run_module
+import backends
 import serve
 import serve_conc
 
@@ -133,9 +134,14 @@ def exercise(a):
         else:
             raise AssertionError("a second slot opened")
 
-    for name in ("stbl_reset", "stbl_pos", "stbl_head_screen_mode", "stbl_cache_keys", "stbl_cache_warm",
-                 "stbl_cache_free_slots", "stbl_state_size", "stbl_state_save", "stbl_state_load"):
+    # backends.ENGINE_SYMBOLS is the server's list: each of them is needed, and no other.
+    need = set(backends.ENGINE_SYMBOLS)
+    assert not backends.missing_symbols(lib)
+    with patch.object(ctypes, "CDLL", lambda path: ServerLibrary(need) if path else CLibrary()):
+        serve.Engine(a)
+    for name in (*backends.ENGINE_SYMBOLS, "stbl_rollback_path"):
         broken = ServerLibrary(names - {name})
+        assert backends.missing_symbols(broken) == [name]
         with patch.object(ctypes, "CDLL", return_value=broken):
             try:
                 serve.Engine(a)

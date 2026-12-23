@@ -1,8 +1,8 @@
 """stbl/backends.py, which engine library this machine uses, on stand-in directories of built libraries and stand-in probes:
 one library built, two, none, the one named not built or not usable, a backend that does not run the model, the order of
---lib, --backend and STBL_BACKEND, and the messages; stblarge doctor's engine line and a backend's own checks; the rows'
-fields. A second backend is a row added here (as a contributor adds one). No GPU, no engine, no network
-(python3 stbl/test_backends.py)."""
+--lib, --backend and STBL_BACKEND, and the messages; the entry points a Metal library must have and the memory limits it
+refuses; stblarge doctor's engine line and a backend's own checks; the rows' fields. A second backend is a row added here (as
+a contributor adds one). No GPU, no engine, no network (python3 stbl/test_backends.py)."""
 
 import contextlib
 import io
@@ -240,6 +240,86 @@ backends.BACKENDS[:] = ROWS
 os.environ.clear()
 os.environ.update(ENV)
 backends.nvidia_smi.cache_clear()
+
+# ---- Metal: the entry points run and serve need, checked before a download
+
+
+class Exports:
+    """What ctypes.CDLL returns for a library with these entry points and no others."""
+
+    def __init__(self, names):
+        self.__dict__.update(dict.fromkeys(names, True))
+
+
+def preflight(names, lib=None, system="Darwin"):
+    """check()'s stop (None: it passes) on a library that exports names, its shaders found."""
+    keep = backends.SYSTEM, backends.ctypes.CDLL, os.environ.get("STBL_METAL_ROOT")
+    backends.SYSTEM, backends.ctypes.CDLL = system, lambda path: Exports(names)
+    os.environ["STBL_METAL_ROOT"] = HERE
+    try:
+        return stop(lib or os.path.join(HERE, "libstbl-metal.dylib"))
+    finally:
+        backends.SYSTEM, backends.ctypes.CDLL = keep[:2]
+        os.environ.pop("STBL_METAL_ROOT")
+        if keep[2] is not None:
+            os.environ["STBL_METAL_ROOT"] = keep[2]
+
+
+NEED = set(backends.ENGINE_SYMBOLS)
+LEAF = {"stbl_draft_leaf", "stbl_rollback_path"}
+# What the Metal library of d82a046 exported: enough for run.py, not for the server.
+OLD = LEAF | {"stbl_open", "stbl_close", "stbl_step", "stbl_step_n", "stbl_prefill", "stbl_rollback", "stbl_draft", "stbl_draft_auto",
+              "stbl_draft_lazy", "stbl_draft_alt", "stbl_draft_stats", "stbl_leaf_stats", "stbl_vocab", "stbl_error", "stbl_stats",
+              "stbl_timing", "stbl_prefetch", "stbl_lookahead"}
+reinstall = f"install it again with make -C {backends.shlex.quote(HERE)}/metal/engine install"
+s = preflight(NEED)
+check("Metal: every required entry point and no optional one: passes", s is None, s)
+s = preflight(NEED | LEAF | {"stbl_logit_at", "stbl_top1", "stbl_sample_gpu"})
+check("Metal: the optional ones too: passes", s is None, s)
+for name in backends.ENGINE_SYMBOLS:
+    s = preflight(NEED - {name})
+    check(f"Metal without {name}: a stop that names it and how to install", f"without {name}, " in (s or "") and reinstall in s
+          and "nothing was downloaded" in s and "--lib" not in s, s)
+s = preflight(NEED | LEAF - {"stbl_rollback_path"})
+check("Metal with a leaf and no stbl_rollback_path: a stop", "without stbl_rollback_path, " in (s or ""), s)
+s = preflight(OLD, os.path.join(TMP, "one", "libstbl.so"))
+check("Metal's libstbl.so of d82a046: a stop with all it lacks, and the file to use after the install", s is not None
+      and all(name in s for name in NEED - OLD) and "stbl_head_screen_mode" in s and reinstall in s
+      and f"leave --lib out or name {os.path.join(HERE, 'libstbl-metal.dylib')}" in s, s)
+s = preflight(set(), os.path.join(TMP, "one", "libstbl.so"), "Linux")
+check("CUDA: no entry point is looked at before the load", s is None, s)
+backends.SYSTEM, backends.ctypes.CDLL, keep = "Darwin", lambda path: Exports(OLD), (backends.SYSTEM, backends.ctypes.CDLL)
+s = doctor.Host().lib_error("libstbl.so")
+backends.SYSTEM, backends.ctypes.CDLL = keep
+check("doctor on that library: what it lacks", "stbl_head_screen_mode" in (s or ""), s)
+
+# ---- the memory limits a user gives, which Metal's fixed expert cache does not apply
+
+ENV3 = {"STBL_CACHE_HEADROOM_GIB": "15", "STBL_CACHE_RESERVE_GIB": "2", "STBL_CACHE_MAX_GIB": "20"}
+for kw, want in (({}, []), ({"reserve": 0.0}, []), ({"mode": "turbo"}, []), ({"cache_max_gib": 0.0}, []),
+                 ({"env": dict.fromkeys(ENV3, "")}, []), ({"env": {"STBL_CACHE_RESERVE_GIB": "0", "STBL_CACHE_MAX_GIB": "0"}}, []),
+                 ({"reserve": 4.5}, ["--reserve 4.5"]), ({"mode": "agent"}, ["--mode agent"]), ({"headroom": 0.0}, ["--headroom 0"]),
+                 ({"cache_max_gib": 20.0}, ["--cache-max-gib 20"]), ({"env": {"STBL_CACHE_HEADROOM_GIB": "0"}}, ["STBL_CACHE_HEADROOM_GIB=0"]),
+                 ({"env": {"STBL_CACHE_MAX_GIB": "20G"}}, ["STBL_CACHE_MAX_GIB=20G"]), ({"env": ENV3}, [f"{k}={v}" for k, v in ENV3.items()])):
+    got = backends.given_limits(**{"env": {}, **kw})
+    check(f"limits given by {kw}: {want or 'none'}", got == want, got)
+
+
+def refused(lib, given, system, **kw):
+    keep, backends.SYSTEM = backends.SYSTEM, system
+    try:
+        return backends.refuse_limits(lib, None, given, **kw)
+    except SystemExit as e:
+        return str(e.code)
+    finally:
+        backends.SYSTEM = keep
+
+
+s = refused("/x/custom.so", ["--reserve 4", "STBL_CACHE_MAX_GIB=20"], "Darwin", instead="--experts N")
+check("Metal refuses each limit by name, also with a library of another name", "not supported on Metal: --reserve 4, STBL_CACHE_MAX_GIB=20."
+      in (s or "") and "Leave them out; --experts N" in s and "nothing was downloaded" in s, s)
+check("Metal without a limit, CUDA with one: no stop", refused("/x/custom.so", [], "Darwin") is None
+      and refused("/x/libstbl.so", ["--reserve 4"], "Linux") is None)
 
 # ---- stblarge doctor: the engine line, the picked backend's own lines
 
