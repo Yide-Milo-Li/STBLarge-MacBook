@@ -181,6 +181,7 @@ void MtpDecoder::read_embeddings(const int64_t *tokens, uint32_t count) {
     engine::RowRead reads[kForwardWidth];
     for (uint32_t i = 0; i < count; ++i)
         reads[i] = {table.file_id, table.offset + static_cast<uint64_t>(tokens[i]) * bytes, bytes, dst + size_t{i} * bytes};
+    m.late_rows_.reserve(1);  // abandon_rows() must not throw after a missed deadline
     const auto ticket = m.rows_->submit(reads, count);
     std::string why;
     const auto row = m.rows_->wait(ticket, m.config_.row_wait_ms, why);
