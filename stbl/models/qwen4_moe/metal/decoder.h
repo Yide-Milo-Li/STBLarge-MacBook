@@ -327,6 +327,9 @@ private:
                      stbl::metal::compute::ComputeError &err) const;
     bool encode_head(stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err,
                      bool project = true) const;
+    bool bounded_head() const;
+    bool bounded_head_input(uint32_t count) const;
+    bool project_head(stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err) const;
     bool run(const int64_t *tokens, uint32_t count, int32_t *next, DecodeTokenReport &report, std::string &error,
              bool columns, PromptPrefix *prefix);
     QsaView qsa_view(uint32_t layer) const;

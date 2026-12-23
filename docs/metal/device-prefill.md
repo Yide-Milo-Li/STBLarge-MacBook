@@ -10,7 +10,9 @@ The [CPU scheduler](../../stbl/models/qwen4_moe/metal/reference/prefill.h) group
 
 Each lease stays pinned through the last submission that reads it. A submission holds up to eight positions' worth of routed ranks. It encodes every gate/up projection, then every SwiGLU, then every down projection, so the concurrent encoder needs two barriers rather than two per rank. Each result goes to its original position and rank. The device reduces ranks in router order, combines the shared expert and carries the residual, injection coefficients and MoE output into the next layer. The host copies those fields between the span and the decoder's tile buffers while both are idle.
 
-The head projects and checks every tile, including intermediate rows that chunked prefill can sometimes skip. Only the last row reaches the caller. With MTP enabled, each true successor completes the preceding draft row. The final streams remain in carry for the next call. The prompt has no reversible suffix.
+On the measured M5 Pro profile, a lease can now use [grouped F11 projections](forward-f11-columns.md) for up to eight uses of the same expert. Groups never cross a submission or lease boundary. The reduction submits up to 64 rows together, encoding independent sums before their dependent combines.
+
+Prompts of at least 64 positions use the chunked path's finite-range test. On a qualified device it checks the BF16 head once per prompt and the mixer output of each intermediate tile before skipping its vocabulary projection. An outlier forces the full projection and logit scan. The last tile of the last span always runs both. With MTP enabled, each true successor completes the preceding draft row. The final streams remain in carry for the next call. The prompt has no reversible suffix.
 
 ## Space and recovery
 
@@ -35,4 +37,4 @@ A one-byte budget and a switch value of `01` each reproduced the chunked counts 
 
 The [fixture test](../../tests/metal/decode/test_layer_prefill.cpp) uses a one-slot lease limit. It checks the layer unions, an F11 binding lost once or on both attempts, main and MTP row errors, a row that lands after its timeout, a failed expert load, nonfinite head output, recovery and lost completion. The `test-layer-prefill` target takes the converted `--write-fixture` directory as `CKPT`. The ABI comparison takes a library, checkpoint and token IDs through `--lib`, `--ckpt` and `--ids`. Use `--draft` for MTP and `--guards` for the fallback checks.
 
-These checks cover CPU execution of the dispatch path. Lookup counts include hits. They establish neither physical read counts nor performance or correctness on Apple hardware.
+At `8e9dbb4` the M5 Pro passed the 17-, 129- and 2,052-position checks with drafts off and on. Four fresh processes ran 4,096 input positions in off/on/on/off order, with 5,120 slots and drafts off. The layer pass averaged 109.857 seconds against 100.379 seconds for chunked prefill, 9.44% longer despite fewer lookups. Lookup counts include hits. Repeat that comparison on the revised path before drawing any performance conclusion or changing the default.

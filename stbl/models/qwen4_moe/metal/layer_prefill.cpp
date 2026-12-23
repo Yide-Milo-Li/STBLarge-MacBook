@@ -87,8 +87,8 @@ private:
     void lease(const pf::Group *groups, size_t n, const pf::Pair *pairs);
     bool prepare(Job &job, ComputeError &err);
     bool encode_jobs(CommandBatch &batch, size_t count, ComputeError &err);
-    void reduce(uint32_t first);
-    int head(const int *tokens, uint32_t count);
+    void reduce(uint32_t first, uint32_t end);
+    int head(const int *tokens, uint32_t count, bool final_span, bool bounded);
 };
 
 bool LayerPrefill::reserve(uint32_t count, uint64_t budget) {
@@ -266,18 +266,36 @@ bool LayerPrefill::prepare(Job &job, ComputeError &err) {
 // a hazard puts a barrier before every later dispatch, so chaining each pair's
 // three stages would run the experts one after another.
 bool LayerPrefill::encode_jobs(CommandBatch &batch, size_t count, ComputeError &err) {
-    const auto project = [&](const ReadyProjection &p, const ProjectionView &view, F11GemvVariant variant) {
-        return d.disp_.encode_gemv(batch, view, {p.weights, p.exceptions, &span, &span, nullptr}, variant, err);
+    // The scheduler emits consecutive jobs for one expert, possibly across
+    // many tiles. Keep its lease and the original per-rank output slices.
+    const auto project = [&](bool down) {
+        for (size_t j = 0; j < count;) {
+            const auto &slot = d.slots_[jobs[j].slot];
+            const auto &p = down ? slot.down : slot.gate_up;
+            const ProjectionBuffers buffers{p.weights, p.exceptions, &span, &span, nullptr};
+            const ProjectionView *views[kForwardWidth];
+            uint32_t n = 0;
+            do {
+                const auto &job = jobs[j + n];
+                views[n++] = down ? &job.down : &job.gate_up;
+            } while (d.f11_columns_ && p.layout == WeightLayout::kF11K && n < kForwardWidth &&
+                     j + n < count && jobs[j + n].slot == jobs[j].slot);
+            if (n > 1) {
+                if (!d.disp_.encode_gemv_f11_columns(batch, views, n, buffers, err)) return false;
+            } else {
+                const auto variant = down ? d.config_.down_variant : d.config_.gate_up_variant;
+                if (!d.disp_.encode_gemv(batch, *views[0], buffers, variant, err)) return false;
+            }
+            j += n;
+        }
+        return true;
     };
     for (size_t j = 0; j < count; ++j)
         if (!prepare(jobs[j], err)) return false;
-    for (size_t j = 0; j < count; ++j)
-        if (!project(d.slots_[jobs[j].slot].gate_up, jobs[j].gate_up, d.config_.gate_up_variant)) return false;
+    if (!project(false)) return false;
     for (size_t j = 0; j < count; ++j)
         if (!d.disp_.encode_swiglu(batch, jobs[j].swiglu, {&span, &span, nullptr, nullptr}, err)) return false;
-    for (size_t j = 0; j < count; ++j)
-        if (!project(d.slots_[jobs[j].slot].down, jobs[j].down, d.config_.down_variant)) return false;
-    return true;
+    return project(true);
 }
 
 void LayerPrefill::lease(const pf::Group *groups, size_t n, const pf::Pair *pairs) {
@@ -341,9 +359,9 @@ void LayerPrefill::experts() {
                  [&](const pf::Group *groups, size_t n, const pf::Pair *pairs) { lease(groups, n, pairs); });
 }
 
-void LayerPrefill::reduce(uint32_t first) {
+void LayerPrefill::reduce(uint32_t first, uint32_t end) {
     submit([&](CommandBatch &batch, ComputeError &err) {
-        for (uint32_t i = first; i < first + d.columns_; ++i) {
+        for (uint32_t i = first; i < end; ++i) {
             WeightedSumView sum;
             sum.dim = s.hidden;
             sum.count = s.top_k;
@@ -353,20 +371,24 @@ void LayerPrefill::reduce(uint32_t first) {
                                          (s.top_k - 1) * rank.total_bytes + vec);
             // Every expert has consumed x, so its row can hold the routed sum.
             sum.sum_bf16 = span.slice(x + i * vec, vec);
+            if (!d.disp_.encode_weighted_sum(batch, sum, {&span, &span, nullptr, nullptr}, err)) return false;
+        }
+        // All sums are independent. Group the dependent combines after them
+        // so the concurrent encoder only needs one inter-stage barrier.
+        for (uint32_t i = first; i < end; ++i) {
             CombineView mix;
             mix.dim = s.hidden;
             mix.gate_bf16 = span.slice(gate + i * kSharedGateRows * 2ull, 2);
             mix.shared_bf16 = span.slice(shared + i * vec, vec);
-            mix.routed_bf16 = sum.sum_bf16;
+            mix.routed_bf16 = span.slice(x + i * vec, vec);
             mix.out_bf16 = span.slice(out + i * vec, vec);
-            if (!d.disp_.encode_weighted_sum(batch, sum, {&span, &span, nullptr, nullptr}, err) ||
-                !d.disp_.encode_combine(batch, mix, {&span, &span, &span, &span, nullptr, nullptr}, err)) return false;
+            if (!d.disp_.encode_combine(batch, mix, {&span, &span, &span, &span, nullptr, nullptr}, err)) return false;
         }
         return true;
     });
 }
 
-int LayerPrefill::head(const int *tokens, uint32_t count) {
+int LayerPrefill::head(const int *tokens, uint32_t count, bool final_span, bool bounded) {
     const uint64_t base = d.position_;
     int next = -1;
     // Flush one tile at a time. The draft rule prices the last flush, and
@@ -376,12 +398,22 @@ int LayerPrefill::head(const int *tokens, uint32_t count) {
         d.position_ = base + first;
         d.columns_ = std::min(kForwardWidth, count - first);
         restore(layer - 1, first);
-        submit([&](CommandBatch &batch, ComputeError &err) { return d.encode_head(batch, err); });
+        const bool final_tile = final_span && first + d.columns_ == count;
+        const bool defer = bounded && !final_tile;
+        // Keep the final streams for every MTP flush. Only a proven finite,
+        // unobserved vocabulary projection can be omitted.
+        submit([&](CommandBatch &batch, ComputeError &err) { return d.encode_head(batch, err, !defer); });
+        const bool skip = defer && d.bounded_head_input(d.columns_);
+        if (defer && !skip)
+            submit([&](CommandBatch &batch, ComputeError &err) { return d.project_head(batch, err); });
+        stats.head_skipped |= skip;
         const auto start = Clock::now();
         const auto *last = d.logits() + size_t{d.columns_ - 1} * s.vocab;
-        for (auto p = d.logits(); p < last + s.vocab; ++p)
-            if ((*p & 0x7f80u) == 0x7f80u) throw std::runtime_error("nonfinite prompt logit");
-        if (first + d.columns_ == count) {
+        if (!skip) {
+            for (auto p = d.logits(); p < last + s.vocab; ++p)
+                if ((*p & 0x7f80u) == 0x7f80u) throw std::runtime_error("nonfinite prompt logit");
+        }
+        if (final_tile) {
             float best = 0;
             for (uint32_t i = 0; i < s.vocab; ++i) {
                 const uint32_t bits = uint32_t{last[i]} << 16;
@@ -425,6 +457,7 @@ bool LayerPrefill::run(const int *tokens, uint32_t count, uint64_t budget, int &
         // Any failure requires recovery, even if no logits have been returned.
         if (!d.commit(why)) throw std::runtime_error(why);
         d.token_start_ = start;
+        const bool bounded = count >= 64 && d.bounded_head();
         while (count) {
             const auto base = d.position_;
             const auto n = std::min(capacity, count);
@@ -438,14 +471,13 @@ bool LayerPrefill::run(const int *tokens, uint32_t count, uint64_t budget, int &
                 }
                 d.position_ = base;
                 experts();
-                for (uint32_t first = 0; first < n; first += kForwardWidth) {
-                    d.position_ = base + first;
-                    d.columns_ = std::min(kForwardWidth, n - first);
-                    reduce(first);
-                }
+                // Reduction reads only span storage, independent of tile state.
+                constexpr uint32_t batch_rows = kForwardWidth * kMaxRoutedExperts;
+                for (uint32_t first = 0; first < n; first += batch_rows)
+                    reduce(first, std::min(first + batch_rows, n));
             }
             d.position_ = base;
-            const auto prediction = head(tokens, n);
+            const auto prediction = head(tokens, n, count == n, bounded);
             if (count == n) next = prediction;
             tokens += n;
             count -= n;

@@ -622,11 +622,16 @@ bool Qwen4Decoder::encode_head(CommandBatch &batch, ComputeError &err, bool proj
     HcMixView m;
     m.weights = mixer_.mix;
     m.n = at(f.n), m.scratch = at(f.mix), m.x = at(f.x);
-    if (columns_) return encode_hc_mix_columns(disp_, batch, s, m, columns_, err) &&
-                         (!project || encode_projection_columns(disp_, batch, {s.vocab, s.hidden, head_, at(f.x), {&logits_, 0}, {}},
-                                                          columns_, err));
-    if (!encode_hc_mix(disp_, batch, s, m, err)) return false;
-    return !project || encode_projection(disp_, batch, s.vocab, s.hidden, head_, at(f.x), {&logits_, 0}, err);
+    if (columns_ ? !encode_hc_mix_columns(disp_, batch, s, m, columns_, err)
+                 : !encode_hc_mix(disp_, batch, s, m, err)) return false;
+    return !project || project_head(batch, err);
+}
+
+bool Qwen4Decoder::project_head(CommandBatch &batch, ComputeError &err) const {
+    const auto &s = shape();
+    const auto x = at(layout_.final_site.x);
+    if (columns_) return encode_projection_columns(disp_, batch, {s.vocab, s.hidden, head_, x, {&logits_, 0}, {}}, columns_, err);
+    return encode_projection(disp_, batch, s.vocab, s.hidden, head_, x, {&logits_, 0}, err);
 }
 
 bool Qwen4Decoder::fail(uint32_t layer, const char *stage, const std::string &why, std::string &error, bool uncertain) {
@@ -710,6 +715,27 @@ static bool bounded_bf16(const DeviceSpan &span, size_t words) {
     uint16_t maximum = 0;
     for (size_t i = 0; i < words; ++i) maximum = std::max(maximum, static_cast<uint16_t>(p[i] & 0x7fffu));
     return maximum < 0x4f80u;  // 2^32
+}
+
+bool Qwen4Decoder::bounded_head() const {
+    constexpr char measured[] = "eef3a22e7a4c9853c7e58dd68903f1ba3729a41a4c49de5c99744e0eb0503d90";
+    const auto &caps = disp_.device_caps();
+    const auto &settings = disp_.compiler_settings();
+    const auto &s = shape();
+    bool supported = s.vocab == 248320;
+#ifdef STBL_DECODE_FIXTURE
+    supported |= s.vocab == 128;  // Same dot-product length in the four-layer fixture.
+#endif
+    return s.hidden == 2048 && supported && caps.name == "Apple M5 Pro" &&
+           caps.has_unified_memory && caps.thread_execution_width == 32 &&
+           settings.language_version == "MTLLanguageVersion3_2" && settings.math_mode == "MTLMathModeSafe" &&
+           settings.math_floating_point_functions == "MTLMathFloatingPointFunctionsPrecise" &&
+           !settings.fast_math_enabled && settings.kernel_sha256 == measured &&
+           bounded_bf16(head_, size_t{s.hidden} * s.vocab);
+}
+
+bool Qwen4Decoder::bounded_head_input(uint32_t count) const {
+    return bounded_bf16(at(layout_.final_site.x), size_t{count} * shape().hidden);
 }
 
 bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, DecodeTokenReport &report,
@@ -883,15 +909,7 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
 
     if (prefix && !prefix->checked_) {
         const auto start = Clock::now();
-        constexpr char measured[] = "eef3a22e7a4c9853c7e58dd68903f1ba3729a41a4c49de5c99744e0eb0503d90";
-        const auto &caps = disp_.device_caps();
-        const auto &settings = disp_.compiler_settings();
-        prefix->bounded_ = s.hidden == 2048 && s.vocab == 248320 && caps.name == "Apple M5 Pro" &&
-                           caps.has_unified_memory && caps.thread_execution_width == 32 &&
-                           settings.language_version == "MTLLanguageVersion3_2" && settings.math_mode == "MTLMathModeSafe" &&
-                           settings.math_floating_point_functions == "MTLMathFloatingPointFunctionsPrecise" &&
-                           !settings.fast_math_enabled && settings.kernel_sha256 == measured &&
-                           bounded_bf16(head_, size_t{s.hidden} * s.vocab);
+        prefix->bounded_ = bounded_head();
         prefix->checked_ = true;
         report.head_us = us_since(start);
     }
@@ -905,9 +923,8 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
     report.lookup_us += us_since(start);
 
     if (defer) {
-        const DeviceSpan x = at(layout_.final_site.x);
         start = Clock::now();
-        const bool safe = bounded_bf16(x, size_t{count} * s.hidden);
+        const bool safe = bounded_head_input(count);
         report.head_us += us_since(start);
         if (safe) {
             position_ += count;
@@ -916,10 +933,7 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
             report.wall_us = us_since(token_start);
             return true;
         }
-        const Encode projection = [&](CommandBatch &batch, ComputeError &err) {
-            if (columns) return encode_projection_columns(disp_, batch, {s.vocab, s.hidden, head_, x, {&logits_, 0}, {}}, count, err);
-            return encode_projection(disp_, batch, s.vocab, s.hidden, head_, x, {&logits_, 0}, err);
-        };
+        const Encode projection = [&](CommandBatch &batch, ComputeError &err) { return project_head(batch, err); };
         if (!submit(layers_, 0, false, projection, report, error)) return false;
     }
 

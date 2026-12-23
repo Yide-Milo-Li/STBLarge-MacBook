@@ -5,6 +5,7 @@
 #include <stdexcept>
 
 #include "models/qwen4_moe/metal/layer_prefill.h"
+#include "models/qwen4_moe/metal/f11_policy.h"
 #include "models/qwen4_moe/metal/mtp_decoder.h"
 
 using namespace stbl::metal::compute;
@@ -130,6 +131,29 @@ void check(Qwen4Decoder &d, Dispatcher &device, ExpertStream &stream, cache::Fau
     d.restart();
     d.set_commit_hook({});
 
+    // Cross both a 64-row reduction boundary and the last partial tile.
+    // The final prediction, the MTP carry and the folded state must survive.
+    {
+        int prompt[65];
+        for (unsigned j = 0; j < 65; ++j) prompt[j] = tokens[j % n];
+        int32_t choice = -1;
+        for (unsigned first = 0; first < 65; first += kForwardWidth) {
+            const auto width = std::min(65u - first, kForwardWidth);
+            int64_t block[kForwardWidth];
+            std::copy_n(prompt + first, width, block);
+            require(d.forward(block, width, chosen, report, why), why);
+            choice = chosen[width - 1];
+        }
+        const auto reference = save(d);
+        d.restart();
+        require(layer_prefill(d, prompt, 65, 64ull << 20, next, report), "long prefill fallback");
+        require(next == choice && save(d) == reference, "long prefill changed the prediction or saved state");
+        if (F11Policy::selected(device).qualified())
+            require(report.head_skipped, "bounded prompt still projected every intermediate tile");
+        no_pins();
+        d.restart();
+    }
+
     // Fail the load of an expert that the pass routes and has since evicted.
     const auto victim = std::find_if(seen.begin(), seen.end(), [&](const auto &key) {
         return stream.cache().find({0, key.first, key.second}) == cache::kNoSlot;
@@ -215,7 +239,7 @@ int main(int argc, char **argv) try {
     require(ExpertStream::open(*device, *store, config, stream, why), why);
     std::unique_ptr<Qwen4Decoder> decoder;
     Qwen4DecoderConfig options;
-    options.context = 32;
+    options.context = 80;
     options.row_fault_source = &faults;
     options.row_wait_ms = 2000;
     require(Qwen4Decoder::open(*device, *store, *stream, std::move(staged), options, decoder, why), why);
