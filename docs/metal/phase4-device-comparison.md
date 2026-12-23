@@ -1,6 +1,6 @@
 # Phase 4.2.2: capacity and readers in whole decodes
 
-**The defaults stay at 5,120 slots and 8 readers.** 6,144 slots were faster in every run of the three routes, by 1.9 to 3.6 ms a token at the median after warm-up, and the tails were no worse. But the system compressed memory after warm-up in 8 of the 9 runs at 6,144 slots, with 0.13 to 0.20 GiB free at the lowest point. The session's rule asks for no compression, so its verdict is "keep baseline". 4 and 12 readers gave the same times as 8.
+**The defaults stay at 5,120 slots and 8 readers.** 6,144 slots were faster in every run of the three routes, by 1.9 to 3.6 ms a token at the median after warm-up, and the tails were no worse. But the system compressed memory after warm-up in 8 of the 9 runs at 6,144 slots, with 0.13 to 0.20 GiB free at the lowest point. The session's rule asks for no compression, so its verdict is "keep baseline". 4 and 12 readers gave the same times as 8. Phase 5 later lowered the library's default on this 48 GiB machine to [4,096 slots](phase5-capacity.md#verify-the-m5-pro-scan-offline).
 
 The five session reports hold the numbers below: capacity on [chat](phase4-m5pro-capacity-chat.json), [code](phase4-m5pro-capacity-code.json) and the [long document](phase4-m5pro-capacity-long.json), and readers on [chat](phase4-m5pro-readers-chat.json) and [code](phase4-m5pro-readers-code.json).
 

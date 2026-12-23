@@ -307,8 +307,10 @@ suite in the opposite order with attention and prefill enabled.
 
 A separate offline check matched the recorded cache counters by
 replaying expert IDs. Eviction policies other than LRU have
-simulation data only. The default remains 5,120 slots and LRU after a
-[device comparison with 6,144](phase4-device-comparison.md).
+simulation data only. The default remained 5,120 slots and LRU after a
+[device comparison with 6,144](phase4-device-comparison.md). The library
+now opens [4,096 slots](phase5-capacity.md#verify-the-m5-pro-scan-offline)
+on the 48 GiB M5 Pro.
 
 ## Regression coverage
 

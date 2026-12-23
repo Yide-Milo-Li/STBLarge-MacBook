@@ -167,7 +167,7 @@ Nothing was swapped out in any run, and the 1.4 GB of swap that was in use befor
 
 6,144 is the largest capacity with no swap-out and no compression after warm-up, which is the plan's rule. It gets there with 0.2 GiB free at the lowest point and 5,546 pages compressed while the cache filled. 5,120 is the largest that compressed nothing during the whole run, and it leaves 3.9 GiB free. 6,857 does not fit: it was still compressing after warm-up.
 
-The engine library keeps 5,120 as its default. 6,144 passes only with nothing else running, since the first session below swapped half a gigabyte out at that capacity, and it bought no token time here: the medians are 52.9 and 52.7 ms. Phase 4.2 compared both capacities on the route traces. There 6,144 was 1.9 to 3.6 ms a token faster after warm-up, and the [default stayed at 5,120](phase4-device-comparison.md#memory) because memory was compressed.
+The engine library kept 5,120 as its default until Phase 5 lowered it to [4,096 slots](phase5-capacity.md#verify-the-m5-pro-scan-offline) on this machine. 6,144 passes only with nothing else running, since the first session below swapped half a gigabyte out at that capacity, and it bought no token time here: the medians are 52.9 and 52.7 ms. Phase 4.2 compared both capacities on the route traces. There 6,144 was 1.9 to 3.6 ms a token faster after warm-up, and the [default stayed at 5,120](phase4-device-comparison.md#memory) because memory was compressed.
 
 With 8 GiB held by `mem_hog` neither capacity is free of compression after warm-up, though 4,096 comes close with 482 pages. So the default assumes that the model has the machine's memory mostly to itself.
 
