@@ -28,6 +28,11 @@ bool Qwen4Decoder::prepare_fold(std::string &error) {
         error = "the decoder failed on an earlier token and takes no more";
         return false;
     }
+    // A failed draft may leave nothing pending, so no later flush would report it.
+    if (mtp_ && mtp_->failed()) {
+        error = "MTP failed on an earlier draft and the decoder takes no more";
+        return false;
+    }
     reversible_ = false;
     if (!pending_) return true;
     const auto &s = shape();

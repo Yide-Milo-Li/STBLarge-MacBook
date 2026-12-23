@@ -20,6 +20,9 @@ public:
     // Only the kept prefix of the last main forward may enter the cache.
     // streams contains the final four streams for each of history's last count inputs.
     void flush(const std::vector<int64_t> &history, const uint16_t *streams, uint32_t count);
+    // The next draft is charged for the last flush. A forward, save or prompt pass
+    // that ran the flush itself must drop that time before it returns.
+    void discard_flush_time() { flush_seconds_ = 0; }
     std::vector<reference::DraftPrediction> draft(const std::vector<int64_t> &history, int token,
                                                   const stbl::metal::engine::VerifyPrice *price);
     // Call once on rollback of the matching verification block (anchor included).

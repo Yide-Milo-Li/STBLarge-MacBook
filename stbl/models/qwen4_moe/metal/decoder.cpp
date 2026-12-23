@@ -422,6 +422,8 @@ size_t Qwen4Decoder::save_state(void *dst, size_t capacity) {
     if (!dst || capacity < state_size()) throw std::runtime_error("state buffer too small");
     std::string why;
     if (!commit(why)) throw std::runtime_error(why);
+    // The image has no flush time. Continuing here must draft as a reload would.
+    if (mtp_) mtp_->discard_flush_time();
     return session(position_).save(history_, dst, capacity);
 }
 
@@ -754,6 +756,8 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
     if (forward_profile_) forward_profile_->reset(layers_);
     const Clock::time_point token_start = token_start_ = Clock::now();
     if (!prepare_fold(error)) return false;
+    // This forward paid for the flush. Rolling all of it back leaves the next draft none of its own.
+    if (mtp_) mtp_->discard_flush_time();
     const uint32_t fold = columns_ ? pending_ : 0;
     columns_ = columns ? count : 0;
     pending_ = 0;

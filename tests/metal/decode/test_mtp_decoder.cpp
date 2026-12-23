@@ -171,16 +171,86 @@ void check_timing(Qwen4Decoder &main, const weights::WeightStore &store) {
     require(head.hits() + head.misses() - lookups == cfg.drafts * s.top_k, "unexpected expert reads");
 }
 
+std::vector<uint8_t> save(Qwen4Decoder &d) {
+    std::vector<uint8_t> image(d.state_size());
+    require(d.save_state(image.data(), image.size()) == image.size(), "short save");
+    return image;
+}
+
+// The rule words end the image, before its CRC. Their first is the moving average of the flushes.
+double flush_average(const std::vector<uint8_t> &image) {
+    double value;
+    std::memcpy(&value, image.data() + image.size() - sizeof(uint32_t) - sizeof(engine::DraftRule::Saved), sizeof value);
+    return value;
+}
+
+void step(Qwen4Decoder &d, int64_t token) {
+    int32_t next;
+    DecodeTokenReport report;
+    std::string why;
+    require(d.step(token, next, report, why), why);
+}
+
+// A draft pays for the flush its own commit runs, once, and for no other.
+void check_flush_charge(Qwen4Decoder &main, const weights::WeightStore &store) {
+    constexpr double kFlush = 0.125;  // exact in binary, so the averages compare exactly
+    double clock = 0;
+    reference::MtpConfig cfg;
+    cfg.rule.step_seconds = 0.001;
+    cfg.now = [&] { return clock; };
+    // Only a flush reports a successor, so no other work takes time.
+    cfg.hint = [&](int64_t, const std::vector<uint32_t> &) { clock += kFlush; };
+    auto layer = std::make_unique<MtpDecoder>(main, store, cfg);
+    auto &head = *layer;
+    main.restart();
+    main.attach_mtp(std::move(layer), cfg.norm_per_stream);
+    // One more position costs as much as a draft step. Only a slow flush makes a proposal worthwhile.
+    const engine::VerifyPrice price{0, 0.001, 0};
+    const auto commit = [&] {
+        std::string why;
+        require(main.commit(why), why);
+    };
+    const auto draft = [&] {
+        commit();
+        return head.draft(main.history(), 5, &price).size();
+    };
+
+    step(main, 1);
+    step(main, 2);
+    const auto session = save(main);
+    require(clock == kFlush, "the save did not flush the last position");
+    const auto width = draft();
+    const auto continued = save(main);
+    main.load_state(session.data(), session.size());
+    require(!draft() && !width, "a draft after a save was charged for the save's flush");
+    require(save(main) == continued, "a reloaded session drafts differently from the one that was saved");
+
+    step(main, 3);
+    commit();
+    main.state_size();
+    require(draft(), "a state size query dropped the flush of a draft");
+    require(flush_average(save(main)) == 0.1 * kFlush, "a draft was not charged for its own flush");
+    step(main, 4);
+    draft();
+    draft();
+    require(flush_average(save(main)) == 0.9 * (0.9 * (0.1 * kFlush) + 0.1 * kFlush), "two drafts were charged for one flush");
+    main.attach_mtp(nullptr, false);  // the clock ends here
+}
+
+// The first block of the token's row, where the reader begins.
+void fail_embedding(cache::FaultSource &faults, const Qwen4Decoder &main, int token) {
+    const auto &table = main.row_sources().embedding;
+    const uint64_t block = engine::RowReader::kBlock, row = table.offset + uint64_t(token) * main.shape().hidden * 2;
+    faults.arm({cache::ReadFaultKind::kError, table.file_id, row / block * block, block, 0, 1});
+}
+
 void check_failed_row(Qwen4Decoder &main, const weights::WeightStore &store, cache::FaultSource &faults) {
     const auto &s = main.shape();
     MtpDecoder head(main, store, {});
     std::vector<uint16_t> streams(s.streams * s.hidden);
     head.flush({1}, streams.data(), 1);
     const auto expected = head.draft({1}, 2, nullptr);
-    // The first block of token 2's row, where the reader begins.
-    const auto &table = main.row_sources().embedding;
-    const uint64_t block = engine::RowReader::kBlock, row = table.offset + 2ull * s.hidden * 2;
-    faults.arm({cache::ReadFaultKind::kError, table.file_id, row / block * block, block, 0, 1});
+    fail_embedding(faults, main, 2);
     bool failed = false;
     try { head.draft({1}, 2, nullptr); }
     catch (const std::runtime_error &e) { failed = std::string(e.what()).find("MTP embedding") != std::string::npos; }
@@ -205,6 +275,58 @@ void check_completion(Qwen4Decoder &main, const weights::WeightStore &store, Exp
     try { head.restart(); }
     catch (const std::runtime_error &e) { failed = std::string(e.what()).find("not reported") != std::string::npos; }
     require(failed && head.failed(), "MTP restarted under a submission that may still run");
+    main.set_wait_fault({});
+}
+
+// A draft fails after its commit, when the main decoder has nothing left to
+// flush. The next forward must not extend the main state without its MTP rows.
+void check_attached_failure(Qwen4Decoder &main, const weights::WeightStore &store, cache::FaultSource &faults) {
+    auto layer = std::make_unique<MtpDecoder>(main, store, reference::MtpConfig{});
+    auto &head = *layer;
+    main.restart();
+    main.attach_mtp(std::move(layer), false);
+    const auto refused = [](auto call, const std::string &reason) {
+        try { call(); }
+        catch (const std::exception &e) { return std::string(e.what()).find(reason) != std::string::npos; }
+        return false;
+    };
+    const auto stopped = [&] {
+        int32_t next;
+        DecodeTokenReport report;
+        std::string why;
+        // The second call would also be refused by a main decoder that had failed late.
+        for (int i = 0; i < 2; ++i)
+            if (main.step(3, next, report, why) || why.find("MTP failed") == std::string::npos) return false;
+        return !main.commit(why) && main.position() == 1 && main.history() == std::vector<int64_t>{1};
+    };
+    const auto draft = [&] { head.draft(main.history(), 2, nullptr); };
+
+    step(main, 1);
+    const auto session = save(main);
+    step(main, 3);
+    const auto expected = save(main);
+    for (bool reload : {true, false}) {
+        main.load_state(session.data(), session.size());
+        fail_embedding(faults, main, 2);
+        require(refused(draft, "MTP embedding") && head.failed(), "missing draft fault");
+        faults.disarm();
+        require(stopped(), "the main decoder went on after its MTP layer failed");
+        if (reload) {
+            main.load_state(session.data(), session.size());
+        } else {
+            main.restart();
+            step(main, 1);
+        }
+        step(main, 3);
+        require(save(main) == expected, "a failed draft changed the sequence after recovery");
+    }
+
+    main.load_state(session.data(), session.size());
+    main.set_wait_fault([&](uint64_t, uint32_t layer) { return layer != main.shape().qsa.size() + 1; });
+    require(refused(draft, "completion was not reported"), "missing completion fault");
+    require(stopped(), "the main decoder went on after its MTP layer lost a completion");
+    require(refused([&] { main.load_state(session.data(), session.size()); }, "not reported") &&
+            refused([&] { main.restart(); }, "not reported"), "a lost MTP completion did not require a new decoder");
 }
 
 }  // namespace
@@ -245,9 +367,11 @@ int main(int argc, char **argv) try {
     require(bool(source), why);
     for (bool per_stream : {false, true}) check_head(*main, *store, *source, per_stream);
     check_timing(*main, *store);
+    check_flush_charge(*main, *store);
     check_failed_row(*main, *store, faults);
     check_completion(*main, *store, *stream);
-    std::cout << "PASS MTP draft parity, speculative isolation, restore, timing, fit and quarantine\n";
+    check_attached_failure(*main, *store, faults);
+    std::cout << "PASS MTP draft parity, speculative isolation, restore, timing, fit, failure and quarantine\n";
     return 0;
 } catch (const std::exception &e) {
     std::cerr << "FAIL " << e.what() << '\n';
