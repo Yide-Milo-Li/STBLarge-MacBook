@@ -375,6 +375,7 @@ check3:
 include $(TEST)/layer_prefill.mk
 include $(TEST)/prefill.mk
 include $(TEST)/forward_f11_columns.mk
+include $(TEST)/dense_host.mk
 
 .PHONY: test-phase5-host
 test-phase5-host: test-host test-reference test-prefill test-draft-entry test-draft-experiment \
