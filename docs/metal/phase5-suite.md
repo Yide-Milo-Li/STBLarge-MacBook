@@ -15,6 +15,14 @@ The 48 GiB M5 Pro had just restarted and swap use was zero. The library opened 4
 
 Check 2's maximum spread was 0.17% with drafts off and 0.25% with drafts on. The observed rates fell 6.0% and 8.3% from `f0a7f9b`. Without drafts, cache misses per token rose from 12.21 to 19.50 on `c-hashtable` and from 6.24 to 8.93 on `en-story`. The cold load logs showed nine seconds, up from eight in the earlier short session. The earlier timing was flagged, and the slot count, CRC policy, read mode and machine state changed together. This comparison cannot isolate their individual costs.
 
+The slowdown also appears in the 19 pairs where neither run had a flag. Each pair matches the check, sample, round, context and draft mode across revisions. The table gives each pair one vote, with throughput change calculated relative to `f0a7f9b`. The subset helps diagnose the cost of the smaller pool. It does not replace the verdict for either complete session.
+
+| Context | Slots before and after | Drafts | Pairs | Mean change in misses per token | Mean change in tok/s |
+| --- | --- | --- | ---: | ---: | ---: |
+| Up to 16K | 5,120 to 4,096 | Off | 10 | +5.45 | −7.1% |
+| Up to 16K | 5,120 to 4,096 | On | 4 | +7.88 | −10.7% |
+| Above 16K | 4,096 in both | Both modes | 5 | +0.004 | −2.1% |
+
 The only flag in Check 3 came from 2,653 system-wide compressions during `tau-airline-113` with drafts off. None of the 34 speed runs recorded pageouts or swap activity. The same 13 pairs generated 24,746 tokens per mode. Windows checked the 143 files in the manifest and reproduced both timing verdicts. All 34 ID files and their stored top-two logit arrays matched `f0a7f9b`. Check 1 matched all 256 generated IDs and the full FP32 logits across modes and revisions.
 
 ## M5 Pro results at `f0a7f9b`
