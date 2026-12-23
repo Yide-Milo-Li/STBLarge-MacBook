@@ -252,6 +252,16 @@ class Profile(unittest.TestCase):
             self.assertEqual(b[key], "1")
             self.assertNotIn("STBL_METAL_PREFILL_TRACE_FILE", a)
 
+    def test_inputs(self):
+        # Each mix is as long as the training prompts allow, and a report shows how often it repeats.
+        training = suite.load(cases.TRAIN)
+        self.assertLessEqual(set(cases.RESERVED), set(training))
+        self.assertEqual(sorted(sum(cases.MIXES.values(), cases.RESERVED)), sorted(training))
+        self.assertTrue(all(key.startswith("code-") for key in cases.MIXES["code"]))
+        self.create("confirm")
+        for result in check.check(self.out)["results"]:
+            self.assertEqual(result["input"], dict(cycle=1, repeats=result["case"]["n"]))
+
     def test_environment(self):
         # Metal's validation, capture and HUD switches in the calling shell would slow every timed call.
         job = cases.schedule(dict(matrix="screen", mib=64, mode="time", switch=None))[0]

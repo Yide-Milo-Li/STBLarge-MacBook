@@ -9,11 +9,11 @@ MODEL = ROOT / "stbl/models/qwen4_moe"
 BUDGETS = (64, 128, 192, 384)
 MATRICES = ("screen", "budgets", "crossover", "confirm", "smoke")
 SWITCHES = {"batch-swiglu": "STBL_METAL_PREFILL_BATCH_SWIGLU", "pipeline": "STBL_METAL_PREFILL_PIPELINE"}
-MIXES = {
-    "prose": ["en-story-2", "zh-essay-3", "en-essay-1", "en-story-5", "zh-essay-6", "en-story-4"],
-    "code": ["code-review-1", "code-c-2", "code-py-3", "code-js-1", "code-sql-1", "code-rust-2", "code-go-1"],
-}
 RESERVED = ["zh-essay-8", "en-story-6", "code-py-2", "code-swift-1"]
+# Use every other prompt. A cycle of a few prompts would repeat dozens of times in 4,096 tokens and
+# route to few distinct experts, which can understate the misses of a real prompt.
+MIXES = {mix: [key for key in suite.load(TRAIN) if key not in RESERVED and key.startswith("code-") == (mix == "code")]
+         for mix in ("prose", "code")}
 SCHEMA = "stbl-metal-prefill-1"
 TIMING = ("norm", "row_wait", "attention", "router", "expert_read", "compute", "shared", "head", "per_position")
 

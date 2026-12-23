@@ -281,7 +281,8 @@ def check(out):
         read_ids(out, case, source, m["model"]["vocab"])
         require(policies.setdefault(case["context"], data["opened"]) == data["opened"], "cache settings changed")
         if data["job"]["index"] == 0:
-            results.append(dict(case=case, runs=[]))
+            cycle = source["files"][input_name(case)]["cycle"]
+            results.append(dict(case=case, input=dict(cycle=cycle, repeats=round(case["n"] / cycle, 1)), runs=[]))
         result = results[-1]
         pf = data["parity"][-1]["prefill"] if plan["mode"] == "parity" else data["prefill"]
         if pf["stats"]["spans"]:
@@ -351,7 +352,7 @@ def confirm(out, repeat, parity_dir):
                     all(left[k]["tokens"] == right[k]["tokens"] and left[k]["next"] == right[k]["next"]
                         for k in ("first", "steady")), "spans, lookups or continuation changed between sessions")
         case = first["case"]
-        results.append(dict(case=case, runs=runs,
+        results.append(dict(case=case, input=first["input"], runs=runs,
                             comparison=comparison([r["seconds"] for r in runs], case["n"], baseline(reference["plan"]))))
     return dict(label="repeated native timing with parity", plan=reference["plan"], baseline=baseline(reference["plan"]),
                 sessions=[r["session"] for r in reports], results=results)
