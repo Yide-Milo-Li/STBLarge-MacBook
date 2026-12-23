@@ -174,6 +174,26 @@ def main():
         return subprocess.run([sys.executable, "-B", SCRIPT, "check", path], capture_output=True, text=True)
 
     expect(check(report).returncode == 0, "the check of the session's own report")
+    for field, flag, value in (("capacity", "--capacity", 25), ("readers", "--readers", 9),
+                               ("slot_crc", "--slot-crc", "serial")):
+        bad = copy.deepcopy(report)
+        bad["modes"][0]["options"] += f" {flag} {value}"
+        refused(check(bad), f"{flag} requested", f"a report with a mislabeled {field}")
+    bad = copy.deepcopy(report)
+    bad["command"] += ["--slot-crc", "serial"]
+    for mode in bad["modes"]:
+        mode["options"] += " --slot-crc parallel"
+    expect(check(bad).returncode == 0, "per-mode CRC overrides the common option")
+    bad = copy.deepcopy(report)
+    bad["command"] += ["--slot-crc", "measured", "--capacity", "024"]
+    expect(check(bad).returncode == 0, "measured CRC resolved to a concrete policy")
+    bad["runs"][0]["open"]["slot_crc"] = "measured"
+    refused(check(bad), "--slot-crc requested", "unresolved measured CRC policy")
+    bad = copy.deepcopy(report)
+    del bad["modes"][0]["options"]
+    refused(check(bad), "mode options", "a mode without its options")
+    refused(run(plan, ["base=--readers 8 --slot-crc serial", "other=--readers 4"], name="wrong-crc")[0],
+            "--slot-crc requested", "a decoder that ignores the CRC setting")
     older = copy.deepcopy(report)
     del older["program_sha256"], older["environment"]["local_changes"], older["environment"]["processes_listed"]
     expect(check(older).returncode == 0, "the check of a report from before it named the program and the checkout's state")

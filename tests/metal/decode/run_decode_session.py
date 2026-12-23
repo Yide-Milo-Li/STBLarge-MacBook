@@ -115,6 +115,31 @@ def parse_decode(text):
     return out
 
 
+def check_settings(command, options, actual):
+    """A mode label cannot establish which CRC or cache the decoder used."""
+    if not isinstance(command, list) or not all(isinstance(x, str) for x in command) or not isinstance(options, str):
+        raise Refused("missing or invalid decoder command or mode options")
+    try:
+        args = [*command, *shlex.split(options)]
+    except ValueError as exc:
+        raise Refused(f"invalid mode options: {exc}") from exc
+    for flag, field in (("--slot-crc", "slot_crc"), ("--capacity", "capacity"), ("--readers", "readers")):
+        # decode parses options in order, so a per-mode setting overrides the common one.
+        if flag not in args:
+            continue
+        pos = len(args) - args[::-1].index(flag)
+        if pos == len(args):
+            raise Refused(f"missing value for {flag}")
+        expected = args[pos]
+        observed = actual.get(field) if isinstance(actual, dict) else None
+        if flag == "--slot-crc":
+            matches = observed in ("parallel", "serial") and expected in ("measured", observed)
+        else:
+            matches = type(observed) is int and expected.isdecimal() and observed == int(expected)
+        if not matches:
+            raise Refused(f"{flag} requested {expected}, decoder reported {observed}")
+
+
 def processes():
     """Every process as "PID COMMAND". Empty where they cannot be listed: a host without ps
     (Windows) or a sandbox that refuses it. -ww: COLUMNS would otherwise cut the lines."""
@@ -210,6 +235,7 @@ def run_once(a, command, mode, options, round_index, order_index):
     if done.returncode != 0:
         raise Refused(f"the {mode} run of round {round_index} failed: {(done.stderr or done.stdout).strip()[-400:]}")
     parsed = parse_decode(done.stdout)
+    check_settings(command, options, parsed.get("open"))
     if not parsed["passed"] or set(parsed["windows"]) != {w.split(":")[0] for w in a.window}:
         raise Refused(f"the {mode} run of round {round_index} did not report its windows")
     with open(digest, "rb") as f:
@@ -352,6 +378,7 @@ def check(a):
     if report.get("schema") != SCHEMA or report.get("schema_version") != 1:
         raise Refused("not a decode session report")
     modes = [m["name"] for m in report["modes"]]
+    options = {m["name"]: m.get("options") for m in report["modes"]}
     enough(modes, report["rounds"], report["windows"])
     want = [(r, m) for r in range(report["rounds"]) for m in (modes if r % 2 == 0 else modes[::-1])]
     if [(r["round"], r["mode"]) for r in report["runs"]] != want or [r["order"] for r in report["runs"]] != list(range(len(want))):
@@ -359,6 +386,7 @@ def check(a):
     for r in report["runs"]:
         if r["exit"] != 0 or set(r["windows"]) != {w.split(":")[0] for w in report["windows"]}:
             raise Refused(f"the {r['mode']} run of round {r['round']} is incomplete")
+        check_settings(report.get("command"), options[r["mode"]], r.get("open"))
     derived = judge(report)
     for part, value in derived.items():
         if not close_enough(value, report.get(part)):
