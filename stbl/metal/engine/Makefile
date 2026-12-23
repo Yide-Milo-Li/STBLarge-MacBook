@@ -148,6 +148,21 @@ test-dense: $(BUILD)/test_dense
 	"$<" $(DENSE_KERNELS) $(if $(CKPT),--ckpt "$(CKPT)" --ids "$(IDS)" $(if $(POSITIONS),--positions $(POSITIONS))) \
 	    $(COLUMN_ARGS)
 
+# Candidate BF16 projections that read each weight once for all columns, against single projections.
+# bench-bf16-tiles takes the measurement lock, needs no checkpoint and writes TILES_JSON.
+TILE_KERNELS := $(DENSE_KERNELS) ../compute/kernels_columns.metal ../compute/kernels_bf16_tiles.metal
+TILES_JSON ?= $(BUILD)/bf16-tiles.json
+.PHONY: test-bf16-tiles bench-bf16-tiles
+$(BUILD)/test_bf16_tiles: $(TEST)/test_bf16_tiles.cpp ../compute/bf16_tiles.cpp $(DENSE) ../compute/dispatcher.mm $(HEADERS) Makefile | $(BUILD)
+	$(CXX) $(FLAGS) -fobjc-arc $< ../compute/bf16_tiles.cpp $(DENSE) ../compute/dispatcher.mm \
+	    -framework Foundation -framework Metal -o "$@"
+
+test-bf16-tiles: $(BUILD)/test_bf16_tiles
+	"$<" $(TILE_KERNELS) $(if $(CKPT),--ckpt "$(CKPT)")
+
+bench-bf16-tiles: $(BUILD)/test_bf16_tiles
+	"$<" $(TILE_KERNELS) --time --json "$(TILES_JSON)" $(ARGS)
+
 $(BUILD)/test_rows: $(TEST)/test_rows.cpp $(ROWS) $(HEADERS) Makefile | $(BUILD)
 	$(CXX) $(FLAGS) $< $(ROWS) -o "$@"
 
