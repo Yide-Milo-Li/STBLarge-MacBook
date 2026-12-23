@@ -111,8 +111,9 @@ def trace_summary(path, case, model, pf, readers):
             ("reduce" in stages) == layer and ("mtp" in stages) == case["mtp"], "missing trace stages")
     require("mixed" in kinds and not (kinds.keys() - stages.keys() - {"mixed"}), "invalid submission labels")
     require(sum(count(s["dispatches"], 1) for s in stages.values()) == totals["dispatches"], "dispatch mismatch")
-    for stage in stages.values():
-        number(stage["encode_us"])
+    # Opening the batches and encoding a dropped attempt have no stage, so the stages can only add up to less.
+    require(sum(number(s["encode_us"]) for s in stages.values()) <= totals["encode_us"] * (1 + 1e-6),
+            "stages exceed the encoding time")
     for key in ("row_wait_us", "slot_wait_us", "lookup_us", "route_us", "qsa_select_us", "head_scan_us", "mtp_flush_us"):
         number(summary[key])
     elapsed = pf["delta"]["seconds"]

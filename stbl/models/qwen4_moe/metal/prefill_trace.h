@@ -64,12 +64,16 @@ struct PrefillTrace {
         start = Clock::now();
     }
     void mark(const Batch &batch, const char *next) {
-        const auto now = Clock::now();
-        auto &s = stages[stage];
-        s.us += std::chrono::duration<double, std::micro>(now - start).count();
-        s.count += batch.dispatches() - first;
-        first = batch.dispatches();
-        start = now;
+        // Host work before a stage's first dispatch, such as a lease check, belongs
+        // to that stage. submitted() drops a stage without dispatches and its time.
+        if (const uint32_t count = batch.dispatches() - first) {
+            const auto now = Clock::now();
+            auto &s = stages[stage];
+            s.us += std::chrono::duration<double, std::micro>(now - start).count();
+            s.count += count;
+            first += count;
+            start = now;
+        }
         if (!mtp) stage = next;
     }
     void submitted(uint32_t dispatches, double gpu, double encode) {

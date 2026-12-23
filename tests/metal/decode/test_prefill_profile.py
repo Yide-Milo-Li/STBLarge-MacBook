@@ -339,6 +339,8 @@ class Profile(unittest.TestCase):
                        dict(slot_wait_us=2), dict(jobs_by_layer_expert=[16, 0, 0, 15]), dict(stages={})):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 read(**change)
+        with self.assertRaisesRegex(ValueError, "encoding time"):
+            read(stages=dict(stages, gdn=dict(encode_us=2, dispatches=1)))
         submit["dispatches"] = 7
         with self.assertRaisesRegex(ValueError, "dispatch mismatch"):
             read()

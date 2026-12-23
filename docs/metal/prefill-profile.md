@@ -32,7 +32,7 @@ A forces chunked prefill. B enables layer prefill at 64 MiB unless `--mib` selec
 
 Each timed worker continues greedily for two windows of 128 retained tokens. Drafts use seven fixed proposals and keep the matching prefix. The fixture uses two tokens per window. The raw output keeps snapshots and deltas for main and draft hits and misses and the nine `stbl_timing` slots in [TIMING order](../../tests/metal/decode/prefill_cases.py). Lookups include cache hits. Each report also records the observed slot count, parallel CRC mode, span size, process peak RSS and VM counter changes. The manifest pins the build's eight-reader default. Trace mode checks it against the live stream.
 
-Each trace line gives one submission's dispatch count and host encode, commit, wait and GPU microseconds. A submission covering several stages is `mixed`. The last line gives stage encoding costs, exposed row and slot waits, route and QSA selection, lookup and head costs, logical tiles, spans, the group-size histogram and job totals in layer-major expert order. Copy bytes cover embedding replication, span transfers, the final layer-path logit move and MTP carry transfers. They exclude ring updates, device memory traffic and format conversion. MTP flush includes its own submissions. Chunked prefill can leave the final tile pending until the next call. Never add GPU, host wait and MTP intervals together.
+Each trace line gives one submission's dispatch count and host encode, commit, wait and GPU microseconds. A submission covering several stages is `mixed`. The last line gives stage encoding costs, which leave out opening each batch and any dropped attempt, exposed row and slot waits, route and QSA selection, lookup and head costs, logical tiles, spans, the group-size histogram and job totals in layer-major expert order. Copy bytes cover embedding replication, span transfers, the final layer-path logit move and MTP carry transfers. They exclude ring updates, device memory traffic and format conversion. MTP flush includes its own submissions. Chunked prefill can leave the final tile pending until the next call. Never add GPU, host wait and MTP intervals together.
 
 ## Read the results
 
@@ -46,7 +46,8 @@ For each case the gain is `1 - B / A` in adjacent pairs. Each report names its `
 
 ```sh
 python3 -B tests/metal/decode/test_prefill_profile.py
+make -C stbl/metal/engine CXX=g++ -f ../../../tests/metal/decode/prefill_profile.mk test-prefill-profile
 make -s -n -C stbl/metal/engine -f ../../../tests/metal/decode/prefill_profile.mk prefill-trace
 ```
 
-The offline checks ran on Windows and WSL. The make command prints the trace build recipe. Omit `-n` on an Apple Silicon build host to compile it. The capture commands above ran in WSL with the four-layer Qwen4 CPU simulator, `smoke`, and local fixture IDs. The simulator checks both paths, the evidence format and failure handling. Native Apple Silicon correctness, memory fit and speed require separate device runs.
+The offline checks ran on Windows and WSL. The second command adds a WSL test of how the trace divides a submission among its stages. The last one prints the trace build recipe. Omit `-n` on an Apple Silicon build host to compile it. The capture commands above ran in WSL with the four-layer Qwen4 CPU simulator, `smoke`, and local fixture IDs. The simulator checks both paths, the evidence format and failure handling. Native Apple Silicon correctness, memory fit and speed require separate device runs.
