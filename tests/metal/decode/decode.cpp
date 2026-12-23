@@ -39,6 +39,8 @@
 //                    the decoder's are compared with (default: --forced)
 //   --pair gd|scalar the routed experts' kernels (default gd where the device is qualified,
 //                    else scalar). A pair that was asked for and is not in effect is refused.
+//                    An explicit scalar also keeps the repeated experts of a --forward or --draft
+//                    block ungrouped, and those modes then refuse STBL_METAL_F11_COLUMNS=1.
 //   --capacity N     slots of the expert cache (default 2048), --readers N (default 8)
 //   --slot-crc measured|serial|parallel
 //                    how a reader checks a slot's two blocks (default measured: at once only in
@@ -1143,7 +1145,12 @@ int run(const Args &args) {
     std::unique_ptr<Dispatcher> disp;
     REQUIRE(Dispatcher::create(args.kernels, "", disp, err));
     REQUIRE(load_decode_libraries(*disp, args.dense, args.qwen4, err));
-    if (args.forward || args.draft) REQUIRE(load_forward_libraries(*disp, args.dense, args.qwen4, args.draft, err));
+    if (args.forward || args.draft) {
+        // Loading the grouped kernels is what turns them on, so an explicit scalar control has to
+        // exclude them here, before the store gives the shape that the pair is bound for.
+        const auto grouping = args.pair == "scalar" ? F11Grouping::kNever : F11Grouping::kAuto;
+        REQUIRE(load_forward_libraries(*disp, args.dense, args.qwen4, args.draft, err, grouping));
+    }
 
     weights::Error werr;
     std::unique_ptr<weights::WeightStore> store;
@@ -1593,7 +1600,8 @@ int run(const Args &args) {
         ForwardProfile profile;
         forward_profile::Capture capture(args.forward_profile);
         const auto model_id = DecoderFaultTest::profile(*decoder, &profile);
-        // The grouped F11 kernels load by default on the qualified device or by option.
+        // The grouped F11 kernels load by default on the qualified device or by option, but
+        // never with --pair scalar.
         // Record what this process holds, empty for none. The runner checks it against its plan.
         capture.run(args, *decoder, *stream, profile, ids, tokens, pair, disp->device_caps().name, model_id,
                     disp->library_sha256("f11_columns"),

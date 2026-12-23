@@ -68,6 +68,9 @@ def schedule(plan):
         digest(build["binary"])
         if set(build["shaders"]) - {F11_SHADER} != set(SHADERS):
             raise ValueError("unexpected shader set")
+        # The decoder refuses this pair of options. Stop before the serial runs, which would pass.
+        if plan["pair"] == "scalar" and F11_SHADER in build["shaders"]:
+            raise ValueError("--pair scalar runs without grouped F11 columns, drop it or --f11-columns")
         for shader in build["shaders"].values():
             digest(shader)
     rounds = count(plan["rounds"], 1)
@@ -144,7 +147,8 @@ def main():
     p.add_argument("--root-a", type=Path, default=ROOT, help="baseline checkout containing stbl/")
     p.add_argument("--root-b", type=Path, default=ROOT, help="candidate checkout containing stbl/")
     p.add_argument("--f11-columns", nargs="+", choices=("a", "b"), default=[],
-                   help=f"builds that run with {F11_OPTION}=1, their checkouts must hold its shader. Others run with 0")
+                   help=f"builds that run with {F11_OPTION}=1, their checkouts must hold its shader. Others run with 0. "
+                        "Not with --pair scalar")
     p.add_argument("--ckpt", type=Path, required=True)
     p.add_argument("--ids", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True, help="new directory for raw captures and logs")
