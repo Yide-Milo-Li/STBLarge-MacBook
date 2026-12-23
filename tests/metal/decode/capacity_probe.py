@@ -97,10 +97,11 @@ def exercise(lib, model, ids, case):
     free = lib.stbl_cache_free_slots(model)
     ready = lib.stbl_cache_keys(model, None, 0)
     if free != (0 if resident else slots) or ready != slots - free:
-        raise ValueError("unexpected cache size or missing automatic preload at open")
-    # load_all acquires group 1 through the cache. stbl_draft_stats includes
-    # those misses, while stbl_stats only counts main forwards.
-    initial = dict(ready_slots=ready, main=stats(lib.stbl_stats), mtp=stats(lib.stbl_draft_stats))
+        raise ValueError("unexpected cache size or missing automatic preload at open: "
+                         f"{free} free and {ready} ready, expected {slots} slots")
+    # Subtract the counts at open below, so that loading every expert can
+    # never pass for decode activity.
+    initial = dict(ready_slots=ready, free_slots=free, main=stats(lib.stbl_stats), mtp=stats(lib.stbl_draft_stats))
 
     # Both runs traverse the same prefix at width eight. Leave one block for
     # real greedy decode, including rejected proposals near the context limit.
@@ -173,7 +174,8 @@ def exercise(lib, model, ids, case):
     prefetch = (ct.c_uint64 * 4)()
     lib.stbl_prefetch(model, prefetch)
     keys = (ct.c_uint64 * slots)()
-    if lib.stbl_cache_keys(model, keys, slots) != slots or lib.stbl_cache_free_slots(model):
+    ready, free = lib.stbl_cache_keys(model, keys, slots), lib.stbl_cache_free_slots(model)
+    if ready != slots or free:
         raise ValueError("cache did not fill with ready experts")
     if len(set(keys)) != slots or any((key >> 32) >= case["layers"] + mtp or
                                       (key & 0xffffffff) >= case["experts"] for key in keys):
@@ -185,9 +187,10 @@ def exercise(lib, model, ids, case):
     # allocated until the supervisor has sampled them at least once.
     time.sleep(2.5 * SAMPLE_SECONDS)
     digest = hashlib.sha256(bytes((ct.c_int * (WIDTH + 1))(*continuation, anchor))).hexdigest()
-    return dict(positions=pos, at_open=initial, prefill=spans, main=main, mtp=draft, draft_rounds=rounds, verified_proposals=verified,
+    return dict(positions=pos, at_open=initial, at_end=dict(ready_slots=ready, free_slots=free),
+                prefill=spans, main=main, mtp=draft, draft_rounds=rounds, verified_proposals=verified,
                 prefetch=dict(zip(("reads", "early_hits", "late_hits", "cancelled"), prefetch)),
-                warmed_slots=warmed, ready_main=slots - draft_keys, ready_mtp=draft_keys, continuation_sha256=digest)
+                warmed_slots=warmed, ready_main=ready - draft_keys, ready_mtp=draft_keys, continuation_sha256=digest)
 
 
 def probe(path, ckpt, ids, case):
@@ -208,7 +211,9 @@ def probe(path, ckpt, ids, case):
     if not model:
         raise ValueError("stbl_open failed: " + error.value.decode(errors="replace"))
     try:
-        result = dict(exercise(lib, model, ids, case), backend=backend(lib))
+        # The parent needs the argument itself: an explicit request for the
+        # default size leaves the same cache as the automatic policy.
+        result = dict(exercise(lib, model, ids, case), slots_argument=slots, backend=backend(lib))
         if sys.platform == "darwin":
             import resource
             result["process_peak_rss_bytes"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss

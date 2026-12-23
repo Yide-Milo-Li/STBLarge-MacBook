@@ -66,6 +66,29 @@ def alarm(previous, now, warm):
     return None
 
 
+def check_cache(row, data, default, legacy=False):
+    """Match the slots argument and the observed inventories with the requested capacity and selection mode."""
+    slots = row["capacity"]
+    # stbl_open preloads only a cache that holds every expert.
+    preloaded = slots if slots == row["cache"]["total_slots"] else 0
+    counts = [(data["at_open"]["ready_slots"], preloaded)]
+    if not legacy:
+        counts += [(data["slots_argument"], 0 if default else slots),
+                   (data["at_open"]["free_slots"], slots - preloaded),
+                   (data["at_end"]["ready_slots"], slots), (data["at_end"]["free_slots"], 0)]
+    return all(type(seen) is int and seen == expected for seen, expected in counts)
+
+
+def check_drafts(rounds, verified):
+    """Whether this many draft rounds over the last WIDTH positions can verify this many proposals."""
+    # A round verifies one proposal fewer than the positions left. The first
+    # always verifies WIDTH - 1. Every round keeps at least its anchor, so the
+    # later ones verify distinct smaller counts, from WIDTH - 2 down to 0.
+    later = rounds - 1
+    return (0 <= later < WIDTH and
+            sum(range(later)) <= verified - (WIDTH - 1) <= sum(range(WIDTH - 1 - later, WIDTH - 1)))
+
+
 def check_result(row, data):
     """Only count completed work with matching cache, position and draft evidence."""
     mtp, slots = row["mtp"], row["capacity"]
@@ -83,14 +106,27 @@ def check_result(row, data):
         return False
     return (bool(data["main"]["hits"] + data["main"]["misses"]) and
             bool(data["mtp"]["hits"] + data["mtp"]["misses"]) == mtp and
-            bool(data["draft_rounds"]) == mtp and bool(data["verified_proposals"]) == mtp)
+            (check_drafts(data["draft_rounds"], data["verified_proposals"]) if mtp else
+             not data["draft_rounds"] and not data["verified_proposals"]))
 
 
 def verify_pair(report, context, capacity, growth):
     """Recheck one full-context pair offline, using the samples retained by the supervisor."""
-    if (report["schema_version"] != 1 or report["mode"] != "metal_abi" or report["platform"] != "darwin" or
+    if (report["schema_version"] not in (1, 2) or report["mode"] != "metal_abi" or report["platform"] != "darwin" or
             not re.fullmatch("[0-9a-f]{64}", report["ids_sha256"]) or type(report["prefetch_fill"]) is not bool):
         raise ValueError("expected a recorded macOS ABI capacity scan")
+    default = report.get("expect_default", False)
+    if type(default) is not bool:
+        raise ValueError("invalid capacity selection mode")
+    # Schema 1 has neither the stbl_open argument nor the free and final slot
+    # counts. Its explicit scans keep the checks that their fields allow.
+    legacy = report["schema_version"] == 1
+    if legacy and default:
+        raise ValueError("a schema 1 scan does not record the stbl_open slots argument, "
+                         "so its automatic capacity is unverified: run the scan again")
+    if not legacy and not all(re.fullmatch("[0-9a-f]{64}", str(report.get(key)))
+                              for key in ("library_sha256", "config_sha256")):
+        raise ValueError("missing or invalid library or config hash")
     rows = [r for r in report["runs"] if r["context"] == context and r["capacity"] == capacity]
     if len(rows) != 2 or rows[0]["mtp"] is not False or rows[1]["mtp"] is not True:
         raise ValueError(f"expected one MTP off/on pair at context {context}, capacity {capacity}")
@@ -110,6 +146,9 @@ def verify_pair(report, context, capacity, growth):
                 (budget_bytes and sizes["subtotal"] != sum(v for k, v in sizes.items() if k != "subtotal"))):
             raise ValueError(f"{mode}: inconsistent span budget")
         validate_prefill(data.get("prefill"), context - WIDTH, capacity, budget_bytes)
+        if not check_cache(row, data, default, legacy):
+            raise ValueError(f"{mode}: the slots argument or cache inventory does not match "
+                             f"{'an automatic' if default else 'an explicit'} capacity of {capacity}")
         if data["backend"] != "metal" or not check_result(row, data):
             raise ValueError(f"{mode}: invalid Metal measurements")
         vm = row["vm"]
@@ -233,7 +272,7 @@ def run_probe(args, report, row, sample, growth):
     try:
         measured = json.loads(stdout)
         validate_prefill(measured.get("prefill"), row["positions"] - WIDTH, row["capacity"], case["layer_prefill_bytes"])
-        if not check_result(row, measured):
+        if not check_cache(row, measured, args.expect_default) or not check_result(row, measured):
             return "invalid_result"
     except (ValueError, KeyError, TypeError):
         return "invalid_result"
@@ -247,6 +286,45 @@ def run_probe(args, report, row, sample, growth):
     return "fit" if row["positions"] == row["context"] else "short_probe"
 
 
+def input_files(args):
+    """The files whose hashes tie a report to one build and model config."""
+    return {"library_sha256": args.lib, "config_sha256": Path(args.ckpt) / "config.json"}
+
+
+def file_hash(path):
+    with path.open("rb") as data:
+        return hashlib.file_digest(data, "sha256").hexdigest()
+
+
+def changed_inputs(args, report):
+    """Give the current hash of each file that differs from the report, or None for one that cannot be read."""
+    changed = {}
+    for key, path in input_files(args).items():
+        try:
+            now = file_hash(path)
+        except OSError:
+            now = None
+        if now != report[key]:
+            changed[key] = now
+    return changed
+
+
+def guard_probe(args, report, row, sample, growth):
+    """Run one case, but only accept its verdict if it ran on the files the report identifies."""
+    changed = changed_inputs(args, report)
+    if not changed:
+        print(f"starting context {row['context']} mtp {int(row['mtp'])} capacity {row['capacity']}", flush=True)
+        status = run_probe(args, report, row, sample, growth)
+        # The worker opens both files by path at some point after its launch.
+        # Unless they still match, nothing shows which versions it opened.
+        changed = changed_inputs(args, report)
+        if not changed:
+            return status
+        row["probe_status"] = status
+    row["changed_inputs"] = changed
+    return "inputs_changed"
+
+
 def save(path, report):
     # Preserve the last complete JSON if a long run is interrupted.
     with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as out:
@@ -256,6 +334,13 @@ def save(path, report):
 
 
 def scan(args, sample, output, growth):
+    hashes = {}
+    if not args.plan_only:
+        if not args.lib.is_file():
+            raise ValueError("missing Metal --lib")
+        # Hash before planning, so that a config replaced since then cannot
+        # leave budgets that belong to another model than the recorded one.
+        hashes = {key: file_hash(path) for key, path in input_files(args).items()}
     model, config = read_model(args.ckpt)
     args.warm_seconds = args.warm_seconds or 0.0
     runs = list(plan(args, model, config))
@@ -263,19 +348,14 @@ def scan(args, sample, output, growth):
     ids = [int(x) for x in source.split()]
     if not ids or not all(0 <= token < model["vocab"] for token in ids):
         raise ValueError("expected nonempty in-vocabulary --ids")
-    if not args.plan_only and not args.lib.is_file():
-        raise ValueError("missing Metal --lib")
     physical = "" if args.plan_only else output(["sysctl", "-n", "hw.memsize"]).strip()
     memory = int(physical) if physical.isdigit() else None
-    report = dict(schema_version=1, mode="plan" if args.plan_only else "metal_abi", model=model, physical_bytes=memory,
+    report = dict(schema_version=2, mode="plan" if args.plan_only else "metal_abi", model=model, physical_bytes=memory,
                   platform=sys.platform, ids_sha256=hashlib.sha256(source).hexdigest(),
                   layer_prefill_bytes=args.layer_prefill_bytes or 0,
                   prefetch_fill=args.prefetch_fill, warm_seconds=args.warm_seconds, max_seconds=args.max_seconds,
-                  most_slots=args.most_slots, expect_default=args.expect_default, runs=runs, largest_fit={})
-    if not args.plan_only:
-        with args.lib.open("rb") as library:
-            report["library_sha256"] = hashlib.file_digest(library, "sha256").hexdigest()
-        report["config_sha256"] = hashlib.sha256((Path(args.ckpt) / "config.json").read_bytes()).hexdigest()
+                  most_slots=args.most_slots, expect_default=args.expect_default, runs=runs, largest_fit={},
+                  **hashes)
     args.json.touch(exist_ok=False)
     save(args.json, report)
     stop = None
@@ -292,8 +372,7 @@ def scan(args, sample, output, growth):
                 row["status"] = "capacity_error"
                 row["error"] = "estimated buffers alone reach physical memory"
             else:
-                print(f"starting context {context} mtp {int(mtp)} capacity {slots}", flush=True)
-                row["status"] = run_probe(args, report, row, sample, growth)
+                row["status"] = guard_probe(args, report, row, sample, growth)
             if row["status"] in COMPLETE:
                 digest = row["measured"]["continuation_sha256"]
                 policy = row["measured"].get("prefill")
