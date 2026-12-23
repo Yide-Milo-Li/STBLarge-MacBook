@@ -4,6 +4,7 @@ from copy import deepcopy
 import ctypes as ct
 import hashlib
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -41,6 +42,16 @@ def fixture(root):
         + "".join(f"layer {i} L{i} 0 0\n" for i in range(41)) + "end\n")
 
 
+def legacy(report):
+    """The schema 1 form of a scan: the same run by a probe that reported less of what it checked."""
+    old = deepcopy(report)
+    old["schema_version"] = 1
+    for row in old["runs"]:
+        data = row["measured"]
+        del data["slots_argument"], data["at_open"]["free_slots"], data["at_end"]
+    return old
+
+
 class ScanTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -51,21 +62,27 @@ class ScanTests(unittest.TestCase):
         self.argv = ["--lib", __file__, "--ckpt", str(self.root), "--ids", str(self.root / "ids"), "--json", str(self.out)]
 
     def invoke(self, *options, counters=None, memory=64 << 30, error="", malformed=False, mismatch=False,
-               backend="metal", exit_code=1, during=None):
-        """Scan with fake workers. during(n) runs while the nth worker holds the model."""
+               backend="metal", exit_code=1, during=None, alter=None):
+        """Scan with fake workers. during(n) runs while the nth worker holds the model, alter(data) edits its report."""
         calls = []
         self.out.unlink(missing_ok=True)
 
         def launch(cmd, **kwargs):
             case = json.loads(cmd[-1])
             calls.append(case)
-            enabled = int(case["mtp"])
-            ready_mtp = max(enabled, case["capacity"] - case["layers"] * case["experts"])
-            data = dict(positions=case["positions"], ready_main=case["capacity"] - ready_mtp, ready_mtp=ready_mtp,
+            enabled, slots = int(case["mtp"]), case["capacity"]
+            ready_mtp = max(enabled, slots - case["layers"] * case["experts"])
+            preloaded = slots if slots == case["total_slots"] else 0
+            data = dict(positions=case["positions"], ready_main=slots - ready_mtp, ready_mtp=ready_mtp,
+                        slots_argument=0 if case["expect_default"] else slots,
+                        at_open=dict(ready_slots=preloaded, free_slots=slots - preloaded),
+                        at_end=dict(ready_slots=slots, free_slots=0),
                         main=dict(hits=2, misses=0), mtp=dict(hits=enabled, misses=0),
                         continuation_sha256=("1" if mismatch and enabled else "0") * 64,
                         draft_rounds=enabled, verified_proposals=7 * enabled, process_peak_rss_bytes=777,
                         backend=backend)
+            if alter:
+                alter(data)
             proc = Mock(returncode=exit_code if error or exit_code < 0 else 0)
 
             def communicate(timeout=None):
@@ -149,6 +166,12 @@ class ScanTests(unittest.TestCase):
             (lambda r: r["runs"][1]["measured"].update(backend="simulated"), "Metal measurements"),
             (lambda r: r["runs"][0]["measured"].update(ready_main=5119), "Metal measurements"),
             (lambda r: r["runs"][1]["measured"].update(verified_proposals=0), "Metal measurements"),
+            (lambda r: r["runs"][1]["measured"].update(verified_proposals=1), "Metal measurements"),
+            (lambda r: r["runs"][1]["measured"].update(draft_rounds=9, verified_proposals=28), "Metal measurements"),
+            (lambda r: r["runs"][0]["measured"].update(draft_rounds=1, verified_proposals=7), "Metal measurements"),
+            (lambda r: r.update(schema_version=3), "capacity scan"),
+            (lambda r: r.update(expect_default=1), "selection mode"),
+            (lambda r: r.pop("config_sha256"), "config hash"),
             (lambda r: r["runs"][1]["vm"].update(peak_pressure_level=2), "memory evidence"),
             (lambda r: r["runs"][0]["vm"]["end"].update(swapins=99), "memory evidence"),
             (lambda r: r["runs"][0]["vm"].update(warm=None), "memory evidence"),
@@ -159,6 +182,94 @@ class ScanTests(unittest.TestCase):
             change(changed)
             with self.assertRaisesRegex(ValueError, reason):
                 scan.verify_pair(changed, 32768, 5120, runner.growth)
+
+    def test_offline_cache_evidence(self):
+        for option, wrong in (([], 0), (["--expect-default"], 5120)):
+            _, _, report = self.invoke("--contexts", "32768", "--capacities", "5120", *option)
+            report["platform"] = "darwin"
+            scan.verify_pair(report, 32768, 5120, runner.growth)
+            for index, change in itertools.product((0, 1), (
+                    lambda data: data.update(slots_argument=wrong),
+                    lambda data: data.update(slots_argument=4096),
+                    lambda data: data["at_open"].update(ready_slots=5120),
+                    lambda data: data["at_open"].update(ready_slots=5120, free_slots=0),
+                    lambda data: data["at_open"].update(ready_slots=False),
+                    lambda data: data["at_open"].update(free_slots=4096),
+                    lambda data: data["at_end"].update(ready_slots=5119),
+                    lambda data: data["at_end"].update(free_slots=1))):
+                changed = deepcopy(report)
+                change(changed["runs"][index]["measured"])
+                with self.assertRaisesRegex(ValueError, "slots argument or cache inventory"):
+                    scan.verify_pair(changed, 32768, 5120, runner.growth)
+            for name in ("slots_argument", "at_open", "at_end"):
+                changed = deepcopy(report)
+                del changed["runs"][1]["measured"][name]
+                with self.assertRaisesRegex(KeyError, name):
+                    scan.verify_pair(changed, 32768, 5120, runner.growth)
+
+    def test_preloaded_cache_evidence(self):
+        # The capacity that holds every expert differs between the modes. Its
+        # cache must already be full at open, for either selection mode.
+        for option in ([], ["--expect-default"]):
+            code, _, report = self.invoke("--contexts", "16", "--capacities", "10496", *option)
+            self.assertEqual(code, 0)
+            self.assertEqual(report["runs"][1]["measured"]["at_open"], dict(ready_slots=10496, free_slots=0))
+        code, _, report = self.invoke("--contexts", "16", "--capacities", "10496",
+                                      alter=lambda data: data["at_open"].update(ready_slots=0, free_slots=10496))
+        self.assertEqual((code, report["runs"][1]["status"]), (1, "invalid_result"))
+
+    def test_legacy_report(self):
+        _, _, report = self.invoke("--contexts", "32768", "--capacities", "5120")
+        report["platform"] = "darwin"
+        old = legacy(report)
+        scan.verify_pair(old, 32768, 5120, runner.growth)
+        # The first scans recorded neither a selection mode nor any hashes.
+        for name in ("expect_default", "library_sha256", "config_sha256"):
+            del old[name]
+        scan.verify_pair(old, 32768, 5120, runner.growth)
+        for change, reason in (
+                (lambda r: r.update(expect_default=True), "automatic capacity is unverified"),
+                (lambda r: r["runs"][0]["measured"]["at_open"].update(ready_slots=5120), "cache inventory"),
+                (lambda r: r["runs"][1]["measured"].update(verified_proposals=1), "Metal measurements")):
+            changed = deepcopy(old)
+            change(changed)
+            with self.assertRaisesRegex(ValueError, reason):
+                scan.verify_pair(changed, 32768, 5120, runner.growth)
+
+    def test_worker_evidence(self):
+        # The supervisor applies the offline checks before it records a fit.
+        for alter in (lambda data: data.update(slots_argument=144 - data["slots_argument"]),
+                      lambda data: data.pop("slots_argument"),
+                      lambda data: data["at_open"].update(ready_slots=144),
+                      lambda data: data["at_open"].pop("free_slots"),
+                      lambda data: data["at_end"].update(free_slots=1),
+                      lambda data: data.pop("at_end"),
+                      lambda data: data.update(draft_rounds=1, verified_proposals=1)):
+            for option in ([], ["--expect-default"]):
+                code, calls, report = self.invoke("--capacities", "144", *option, alter=alter)
+                self.assertEqual((code, len(calls), report["runs"][0]["status"]), (1, 1, "invalid_result"))
+                self.assertFalse(report["largest_fit"])
+
+        def shorten(data):
+            data["verified_proposals"] = min(data["verified_proposals"], 1)
+
+        code, calls, report = self.invoke("--capacities", "144", alter=shorten)
+        self.assertEqual((code, len(calls), report["runs"][1]["status"]), (1, 2, "invalid_result"))
+
+    def test_draft_totals(self):
+        # Enumerate every way to retain the last WIDTH positions, as the probe
+        # does: verify what is left, then keep between one and all of it.
+        possible = set()
+
+        def retain(left, rounds, verified):
+            if not left:
+                possible.add((rounds, verified))
+            for keep in range(1, left + 1):
+                retain(left - keep, rounds + 1, verified + left - 1)
+
+        retain(probe.WIDTH, 0, 0)
+        accepted = {pair for pair in itertools.product(range(12), range(80)) if scan.check_drafts(*pair)}
+        self.assertEqual(accepted, possible)
 
     def input_files(self):
         """Private copies of the files a scan identifies by hash, for tests that replace them."""
@@ -268,6 +379,16 @@ class ScanTests(unittest.TestCase):
         scan.verify_pair(report, 32768, 4096, runner.growth)
         with self.assertRaisesRegex(ValueError, "off/on pair"):
             scan.verify_pair(report, 32768, 5120, runner.growth)
+        # An explicit request for the default size gives the same cache, but
+        # it says nothing about the policy that picks that size.
+        _, _, explicit = self.invoke("--contexts", "32768", "--capacities", "4096")
+        explicit["platform"] = "darwin"
+        scan.verify_pair(explicit, 32768, 4096, runner.growth)
+        for changed in (dict(report, expect_default=False), dict(explicit, expect_default=True)):
+            with self.assertRaisesRegex(ValueError, "slots argument"):
+                scan.verify_pair(changed, 32768, 4096, runner.growth)
+        with self.assertRaisesRegex(ValueError, "automatic capacity is unverified"):
+            scan.verify_pair(legacy(report), 32768, 4096, runner.growth)
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             self.invoke("--capacities", "4096", "5120", "--expect-default")
 
@@ -348,8 +469,9 @@ class ScanTests(unittest.TestCase):
         warm = dict(QUIET, free_pages=50, compressions=12)
         end = dict(warm, free_pages=501)
         data = dict(positions=16, main=dict(hits=9, misses=3), mtp=dict(hits=0, misses=0),
-                    ready_main=128, ready_mtp=0, draft_rounds=0, verified_proposals=0, continuation_sha256="0" * 64,
-                    backend="metal")
+                    slots_argument=128, at_open=dict(ready_slots=0, free_slots=128),
+                    at_end=dict(ready_slots=128, free_slots=0), ready_main=128, ready_mtp=0, draft_rounds=0,
+                    verified_proposals=0, continuation_sha256="0" * 64, backend="metal")
         proc = Mock(returncode=0)
         proc.poll.side_effect = [None, 0]
         proc.communicate.side_effect = [subprocess.TimeoutExpired("probe", 1), (json.dumps(data), "")]
@@ -474,6 +596,16 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(os.environ["STBL_DSPARK"], str(int(mtp)))
             self.assertEqual(os.environ["STBL_METAL_PREFETCH_FILL"], "1")
             self.assertEqual(lib.stbl_open.call_args.args[1:3], (4096, 0 if automatic else slots))
+            self.assertEqual(result["slots_argument"], lib.stbl_open.call_args.args[2])
+            preloaded = slots if resident else 0
+            opened = result["at_open"]
+            self.assertEqual((opened["ready_slots"], opened["free_slots"]), (preloaded, slots - preloaded))
+            self.assertEqual(result["at_end"], dict(ready_slots=slots, free_slots=0))
+            # What the real worker reports must pass the supervisor's checks.
+            row = dict(case, cache=dict(total_slots=case["total_slots"], main_slots=64, mtp_slots=32 * mtp))
+            self.assertTrue(scan.check_cache(row, result, automatic))
+            self.assertFalse(scan.check_cache(row, result, not automatic))
+            self.assertTrue(scan.check_result(row, dict(result, backend="simulated")))
             self.assertEqual(lib.stbl_open.restype, ct.c_void_p)
             self.assertEqual(lib.stbl_step_n.call_count, 4 if mtp else 0)
             # The full context stays allocated for at least one live sample.
@@ -487,7 +619,8 @@ class ProbeTests(unittest.TestCase):
 
     def test_default_observed_at_open(self):
         self.run_model(True, automatic=True)
-        with self.assertRaisesRegex(ValueError, "unexpected cache size"):
+        self.run_model(True, resident=True, automatic=True)
+        with self.assertRaisesRegex(ValueError, "unexpected cache size.*: 73 free and 0 ready, expected 72 slots"):
             self.run_model(True, failure="wrong_slots", automatic=True)
 
     def test_preload_misses_are_not_decode_misses(self):

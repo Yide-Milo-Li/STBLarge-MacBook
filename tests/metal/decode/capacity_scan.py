@@ -60,6 +60,29 @@ def alarm(previous, now, warm):
     return None
 
 
+def check_cache(row, data, default, legacy=False):
+    """Match the slots argument and the observed inventories with the requested capacity and selection mode."""
+    slots = row["capacity"]
+    # stbl_open preloads only a cache that holds every expert.
+    preloaded = slots if slots == row["cache"]["total_slots"] else 0
+    counts = [(data["at_open"]["ready_slots"], preloaded)]
+    if not legacy:
+        counts += [(data["slots_argument"], 0 if default else slots),
+                   (data["at_open"]["free_slots"], slots - preloaded),
+                   (data["at_end"]["ready_slots"], slots), (data["at_end"]["free_slots"], 0)]
+    return all(type(seen) is int and seen == expected for seen, expected in counts)
+
+
+def check_drafts(rounds, verified):
+    """Whether this many draft rounds over the last WIDTH positions can verify this many proposals."""
+    # A round verifies one proposal fewer than the positions left. The first
+    # always verifies WIDTH - 1. Every round keeps at least its anchor, so the
+    # later ones verify distinct smaller counts, from WIDTH - 2 down to 0.
+    later = rounds - 1
+    return (0 <= later < WIDTH and
+            sum(range(later)) <= verified - (WIDTH - 1) <= sum(range(WIDTH - 1 - later, WIDTH - 1)))
+
+
 def check_result(row, data):
     """Only count completed work with matching cache, position and draft evidence."""
     mtp, slots = row["mtp"], row["capacity"]
@@ -77,14 +100,27 @@ def check_result(row, data):
         return False
     return (bool(data["main"]["hits"] + data["main"]["misses"]) and
             bool(data["mtp"]["hits"] + data["mtp"]["misses"]) == mtp and
-            bool(data["draft_rounds"]) == mtp and bool(data["verified_proposals"]) == mtp)
+            (check_drafts(data["draft_rounds"], data["verified_proposals"]) if mtp else
+             not data["draft_rounds"] and not data["verified_proposals"]))
 
 
 def verify_pair(report, context, capacity, growth):
     """Recheck one full-context pair offline, using the samples retained by the supervisor."""
-    if (report["schema_version"] != 1 or report["mode"] != "metal_abi" or report["platform"] != "darwin" or
+    if (report["schema_version"] not in (1, 2) or report["mode"] != "metal_abi" or report["platform"] != "darwin" or
             not re.fullmatch("[0-9a-f]{64}", report["ids_sha256"]) or type(report["prefetch_fill"]) is not bool):
         raise ValueError("expected a recorded macOS ABI capacity scan")
+    default = report.get("expect_default", False)
+    if type(default) is not bool:
+        raise ValueError("invalid capacity selection mode")
+    # Schema 1 has neither the stbl_open argument nor the free and final slot
+    # counts. Its explicit scans keep the checks that their fields allow.
+    legacy = report["schema_version"] == 1
+    if legacy and default:
+        raise ValueError("a schema 1 scan does not record the stbl_open slots argument, "
+                         "so its automatic capacity is unverified: run the scan again")
+    if not legacy and not all(re.fullmatch("[0-9a-f]{64}", str(report.get(key)))
+                              for key in ("library_sha256", "config_sha256")):
+        raise ValueError("missing or invalid library or config hash")
     rows = [r for r in report["runs"] if r["context"] == context and r["capacity"] == capacity]
     if len(rows) != 2 or rows[0]["mtp"] is not False or rows[1]["mtp"] is not True:
         raise ValueError(f"expected one MTP off/on pair at context {context}, capacity {capacity}")
@@ -97,6 +133,9 @@ def verify_pair(report, context, capacity, growth):
                 row["estimated_bytes"]["subtotal"] >= report["physical_bytes"]):
             raise ValueError(f"{mode}: invalid slot or memory budget")
         data = row["measured"]
+        if not check_cache(row, data, default, legacy):
+            raise ValueError(f"{mode}: the slots argument or cache inventory does not match "
+                             f"{'an automatic' if default else 'an explicit'} capacity of {capacity}")
         if data["backend"] != "metal" or not check_result(row, data):
             raise ValueError(f"{mode}: invalid Metal measurements")
         vm = row["vm"]
@@ -198,7 +237,7 @@ def run_probe(args, report, row, sample, growth):
         return reason
     try:
         measured = json.loads(stdout)
-        if not check_result(row, measured):
+        if not check_cache(row, measured, args.expect_default) or not check_result(row, measured):
             return "invalid_result"
     except (ValueError, KeyError, TypeError):
         return "invalid_result"
@@ -276,7 +315,7 @@ def scan(args, sample, output, growth):
         raise ValueError("expected nonempty in-vocabulary --ids")
     physical = "" if args.plan_only else output(["sysctl", "-n", "hw.memsize"]).strip()
     memory = int(physical) if physical.isdigit() else None
-    report = dict(schema_version=1, mode="plan" if args.plan_only else "metal_abi", model=model, physical_bytes=memory,
+    report = dict(schema_version=2, mode="plan" if args.plan_only else "metal_abi", model=model, physical_bytes=memory,
                   platform=sys.platform, ids_sha256=hashlib.sha256(source).hexdigest(),
                   prefetch_fill=args.prefetch_fill, warm_seconds=args.warm_seconds, max_seconds=args.max_seconds,
                   most_slots=args.most_slots, expect_default=args.expect_default, runs=runs, largest_fit={},
