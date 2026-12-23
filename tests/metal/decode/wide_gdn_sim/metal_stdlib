@@ -1,0 +1,31 @@
+// Only the host simulation has this directory on its include path.
+#define device
+#define constant const
+#define kernel
+
+namespace metal {
+using uint = uint32_t;
+using ushort = uint16_t;
+using std::fma;
+
+template <typename To, typename From>
+To as_type(From value) {
+    static_assert(sizeof(To) == sizeof(From));
+    To result;
+    std::memcpy(&result, &value, sizeof result);
+    return result;
+}
+
+// Run lanes from 31 down to 0. At distance d only lanes below d
+// contribute to the final lane-zero store. Their partners have already
+// recorded the pre-add value at this exact shuffle in the shader.
+static uint current_lane, shuffle_index;
+static float operands[32 * 2 * 5][32];
+inline float simd_shuffle_xor(float value, ushort mask) {
+    if (shuffle_index >= 32 * 2 * 5 || mask != (16u >> (shuffle_index % 5)))
+        throw std::runtime_error("unexpected FP32 reduction order");
+    auto &v = operands[shuffle_index++];
+    v[current_lane] = value;
+    return current_lane < mask ? v[current_lane ^ mask] : 0.0f;
+}
+}  // namespace metal
