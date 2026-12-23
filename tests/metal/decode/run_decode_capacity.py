@@ -123,9 +123,13 @@ def run_capacity(args, capacity):
         "decode": [line for line in lines if not line.startswith("decode token ")],
         "stderr": done.stderr[-600:],
     }
-    after = report["growth_after_warm"]
-    # Without counters (not macOS) the question has no answer.
-    report["fits"] = (done.returncode == 0 and after["compressions"] == 0 and after["swapouts"] == 0) if "compressions" in after else None
+    # vm_stat can fail or leave out a line, so either counter may be missing. One that grew, or a failed
+    # run, is an answer. That the capacity fits takes both. Without either (not macOS) there is none.
+    grown = [after_warm[k] for k in ("compressions", "swapouts") if k in after_warm]
+    if grown and (done.returncode != 0 or any(grown)):
+        report["fits"] = False
+    else:
+        report["fits"] = True if len(grown) == 2 else None
     report["resident"] = resident
     preload = next((line.split() for line in lines if line.startswith("decode preload ")), None)
     if preload:
