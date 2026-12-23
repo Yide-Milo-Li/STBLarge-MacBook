@@ -159,7 +159,7 @@ The rows for blocks come from one profiled pass per build. The full 16,652 token
 
 At width eight, the shared weight read was slower than eight separate dispatches for every BF16 matrix timed, including the vocabulary head (31.2 against 26.9 ms). `c59be8c` avoided it in the mixer only.
 
-`9e7c455` applies separate dispatches to every projection. It was compared with `14d92b9`, the merge of the changes above, with the same input and order. The four 4,096-token runs again gave the same token, logits and session. All 650 BF16 matrices matched their single projections at widths one through eight with both encoders. For every timed shape and width the shared read was slower, by 1.16 times at the least (the head at width eight).
+`9e7c455` applies separate dispatches to every projection. It was compared with `14d92b9`, the merge of the changes above, with the same input and order. The four 4,096-token runs again gave the same token, logits and session. All 650 BF16 matrices matched their single projections at widths one through eight with both encoders. For every timed shape and width the shared read was slower, by 1.16 times at the least (the head at width eight). [Other shared kernels](bf16-tiles.md) are written and not yet measured.
 
 | Measurement | `14d92b9` | `9e7c455` |
 |---|---:|---:|
