@@ -13,6 +13,9 @@ def wait_for_vm_quiet(sample, seconds):
     previous = stable = None
     count = 0
     while True:
+        # A slow sample may return long after it read its counters. Only the
+        # time up to its start is known to be quiet.
+        began = time.monotonic()
         counters = sample(pressure=True)
         count += 1
         now = time.monotonic()
@@ -23,8 +26,8 @@ def wait_for_vm_quiet(sample, seconds):
             stable = None
         elif stable is None or values != previous:
             stable = now
-        elif now - stable >= seconds:
-            return dict(requested_seconds=seconds, stable_seconds=round(now - stable, 3),
+        elif began - stable >= seconds:
+            return dict(requested_seconds=seconds, stable_seconds=round(began - stable, 3),
                         waited_seconds=round(now - start, 3), samples=count, end=counters)
         if now >= deadline:
             raise ValueError(f"VM counters did not stay quiet for {seconds} s")

@@ -521,15 +521,33 @@ class ScanTests(unittest.TestCase):
         baseline = dict(QUIET, pageouts=7)
         for field in ("compressions", "swapins", "swapouts", "swap_used_mb", "pageouts", "pressure_level"):
             with self.subTest(field=field), patch.object(vm_quiet.time, "sleep"), \
-                    patch.object(vm_quiet.time, "monotonic", side_effect=[0, 0, 5, 10, 15, 20]):
+                    patch.object(vm_quiet.time, "monotonic", side_effect=[0, *(t for t in (0, 5, 10, 15, 20) for _ in range(2))]):
                 changed = {**baseline, field: baseline[field] + 1}
                 read = Mock(side_effect=[baseline, changed, baseline, baseline, baseline])
                 result = vm_quiet.wait_for_vm_quiet(read, 10)
                 self.assertEqual((result["samples"], result["stable_seconds"], result["waited_seconds"]), (5, 10, 20))
 
+    def test_vm_preflight_ignores_slow_samples(self):
+        # The counters were read at 0 and 5. A sample that returns 12 seconds
+        # later says nothing about those seconds.
+        now, reads = [0], []
+
+        def read(pressure):
+            reads.append(now[0])
+            now[0] += 12 if len(reads) == 2 else 0
+            return dict(QUIET, pageouts=0)
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        with patch.object(vm_quiet.time, "sleep", side_effect=sleep), \
+                patch.object(vm_quiet.time, "monotonic", side_effect=lambda: now[0]):
+            result = vm_quiet.wait_for_vm_quiet(read, 15)
+        self.assertEqual((reads, result["stable_seconds"], result["waited_seconds"]), ([0, 5, 22], 22, 22))
+
     def test_vm_preflight_refuses_launch(self):
         for counters in ([QUIET], [dict(QUIET, pageouts=0, pressure_level=2)] * 2):
-            with patch.object(vm_quiet.time, "sleep"), patch.object(vm_quiet.time, "monotonic", side_effect=[0, 0, 600]):
+            with patch.object(vm_quiet.time, "sleep"), patch.object(vm_quiet.time, "monotonic", side_effect=[0, 0, 0, 600, 600]):
                 code, calls, report = self.invoke("--capacities", "144", "--vm-quiet-seconds", "5", counters=counters)
             first, second = report["runs"][:2]
             self.assertEqual((code, calls, first["status"], first["fits"], second["status"]),
@@ -537,7 +555,7 @@ class ScanTests(unittest.TestCase):
 
     def test_vm_preflight_does_not_hide_swap(self):
         quiet = dict(QUIET, pageouts=0)
-        with patch.object(vm_quiet.time, "sleep"), patch.object(vm_quiet.time, "monotonic", side_effect=[0, 0, 5, 6, 6, 7]):
+        with patch.object(vm_quiet.time, "sleep"), patch.object(vm_quiet.time, "monotonic", side_effect=[0, 0, 0, 5, 5, 6, 6, 7]):
             code, calls, report = self.invoke("--capacities", "144", "--vm-quiet-seconds", "5",
                                               counters=[quiet, quiet, quiet, dict(quiet, swapins=4)])
         first = report["runs"][0]
