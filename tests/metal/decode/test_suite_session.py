@@ -429,6 +429,23 @@ def main():
     expect(done.returncode == 0 and kept == sorted(expected) and "archived 22 files" in done.stdout and "4 runs at " + revision in done.stdout,
            f"the archive: {kept} {done.stderr}")
     refused(call("archive", good, dest), "is not empty", "an archive over another")
+    done = call("archive", dest, os.path.join(tmp, "archive-again"))
+    expect(done.returncode == 0, f"an archive, which has no check 1 output, archived again: {done.stderr}")
+
+    def not_archived(source, change, fragment, what):
+        """The archive leaves out check 1's .npz files, so one that changed must stop it before it copies."""
+        copy, target = os.path.join(tmp, "changed-check1"), os.path.join(tmp, "not-archived")
+        shutil.rmtree(copy, ignore_errors=True)
+        shutil.copytree(source, copy)
+        change(copy)
+        for args in (("check", copy), ("archive", copy, target)):
+            refused(call(*args), fragment, f"{args[0]} of {what}")
+        expect(not os.path.exists(target), f"{what} left an archive")
+
+    def other_output(d):
+        with open(os.path.join(d, "check1-2.npz"), "w") as f:
+            f.write("256 y")
+    not_archived(good, other_output, "check1-2.npz is not the file", "a changed check 1 output")
 
     both = {name: [dict(rate=v) for v in (20, 22, 24, 21)] for name in plan}
     done, paired, calls, out = session(both, "both", ["--compare-drafts"], env={"STBL_DSPARK": "0", "SUITE_NOSPEC": "1", "STBL_CLUSTER_KEY": "test"})
@@ -452,7 +469,7 @@ def main():
     both["alpha"][1]["gen"] = [1] * 8
     refused(session(both, "drift", ["--compare-drafts"])[0], "different tokens", "draft output drift")
     try:
-        import numpy  # noqa: F401
+        import numpy as np
     except ImportError:
         print("skipped check 1 array tests (NumPy unavailable)")
     else:
@@ -468,10 +485,21 @@ def main():
                          "full logits", "check 1 evidence changed", out)
                 tampered(lambda v, d: rewrite(d, "check1.json", lambda x: x.update(schema_version=1)),
                          "unpaired report", "downgraded check 1", out)
+
+        def other_logits(d, record=False):
+            path = os.path.join(d, "check1-2.npz")
+            with np.load(path) as data:
+                arrays = dict(data)
+            arrays["logits"][-1, -1] = 1
+            np.savez(path, **arrays)
+            if record:  # the file's hash follows the change, and the arrays' hashes do not
+                rewrite(d, "check1.json", lambda x: x["runs"][1].update(npz_sha256=suite_session.sha256_file(path)))
+        not_archived(out, other_logits, "check1-2.npz is not the file", "changed logits")
+        not_archived(out, lambda d: other_logits(d, record=True), "array hashes disagree", "changed logits under a new file hash")
     copy = os.path.join(tmp, "archive-both")
     done = call("archive", out, copy)
-    expect(done.returncode == 0 and os.path.isfile(os.path.join(copy, "run-2-draft", "beta.ids.json")),
-           f"paired archive: {done.stderr}")
+    expect(done.returncode == 0 and os.path.isfile(os.path.join(copy, "run-2-draft", "beta.ids.json")) and
+           not any(name.startswith("check1-") for name in os.listdir(copy)), f"paired archive: {done.stderr}")
 
     if failures:
         print(f"test_suite_session: {failures} of {checks} checks failed", file=sys.stderr)

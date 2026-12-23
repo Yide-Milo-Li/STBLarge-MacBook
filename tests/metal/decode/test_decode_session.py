@@ -7,6 +7,7 @@ import argparse
 import copy
 import glob
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -366,8 +367,17 @@ def main():
     j = session.judge(synthetic([(50, 45), (50.5, 45.5)], [(47, 42), (47.2, 42.2)], extra_all={"thermal_warning": True}))["verdicts"][0]
     expect(j["verdict"] == "keep baseline" and "a run recorded a thermal warning" in j["reasons"],
            f"thermal warning blocks adopt: {j['reasons']}")
-    j = session.judge(synthetic([(50, 45), (50.5, 45.5)], [(47, 42), (47.2, 42.2)], fits=None))["verdicts"][0]
-    expect(j["verdict"] == "adopt", "a host without memory counters decides on the times")
+    # What a run on a host without the counters records. A report from before counters_seen tells a failed
+    # last reading from such a host by its other figures.
+    none = {"fits": None, "warm_reached": True, "growth_whole_run": {}, "growth_after_warm": {}, "least_free_pages": None, "most_swap_used_mb": 0.0}
+    for what, read, verdict in (("a host without memory counters decides on the times", {}, "adopt"),
+                                ("an older report whose free pages were read", {"least_free_pages": 9000}, "keep baseline"),
+                                ("an older report whose swap was read", {"most_swap_used_mb": 868.81}, "keep baseline")):
+        j = session.judge(synthetic(*faster, extra_all={**none, **read}))["verdicts"][0]
+        expect(j["verdict"] == verdict, f"{what}: {j['reasons']}")
+    unread = synthetic(*faster, extra_all=none)
+    unread["environment"] = {"os": "27.3"}
+    expect(session.judge(unread)["verdicts"][0]["verdict"] == "keep baseline", "macOS has the counters even if no run could read one")
     j = session.judge(synthetic([(50, 45), (50.5, 45.5)], [(53, 42), (53.2, 42.2)]))["verdicts"][0]
     expect(j["verdict"] == "keep baseline" and j["windows"]["steady"]["passes"] and
            j["reasons"] == ["slower than the baseline by more than the spread in the cold window"], f"faster warm, slower cold: {j['reasons']}")
@@ -457,28 +467,80 @@ def main():
                    f"run_once warm_reached/thermal tracking: {once_report}")
             expect(once_report["busy"] == [], "a quiet machine")
 
-            # vm_stat fails once, on a machine whose processes cannot be listed. The watcher samples at once here.
+            # vm_stat fails, on a machine whose processes cannot be listed. The watcher samples at once here.
             class Prompt(threading.Event):
-                asked = False
+                left = 0
 
                 def wait(self, timeout=None):
-                    if self.asked:
+                    if not self.left:
                         return super().wait(timeout)
-                    self.asked = True
+                    self.left -= 1
                     return False
 
-            once_args.warm_seconds = 0.0
-            zero = {"pageouts": 0, "swapouts": 0, "compressions": 0, "decompressions": 0, "swapins": 0}
+            def sampled(taken, warm_seconds=0):
+                """The report of a run with these samples, one a second. The first is taken at 0 s."""
+                env = {"power": "AC", "thermal_warning": False, "load_average": None, "processes_listed": False}
+                Prompt.left = len(taken) - 2  # all but the first and the last are the watcher's
+                once_args.warm_seconds = warm_seconds
+                if os.path.exists(plan_path + ".calls"):
+                    os.remove(plan_path + ".calls")
+                with patch.object(session, "threading", SimpleNamespace(Event=Prompt, Thread=threading.Thread)), \
+                        patch.object(session, "time", SimpleNamespace(monotonic=itertools.count().__next__)), \
+                        patch.object(session, "environment", return_value=env), patch.object(session, "sample", side_effect=taken):
+                    return session.run_once(once_args, [sys.executable, fake, "k", "d", "q"], "base", "--readers 8", 0, 0)
+
+            zero = {"pageouts": 0, "swapouts": 0, "compressions": 0, "decompressions": 0, "swapins": 0, "swap_used_mb": 0.0}
             some, more = {**zero, "compressions": 5000}, {**zero, "compressions": 9000}
-            for what, taken, fits in (("the first", [{}, some, more], False), ("the last", [zero, more, {}], None)):
-                env_seq = iter([{"power": "AC", "thermal_warning": False, "load_average": None, "processes_listed": False}] * 2)
-                sample_seq = iter(taken)
-                os.remove(plan_path + ".calls")
-                with patch.object(session, "threading", SimpleNamespace(Event=Prompt, Thread=threading.Thread)):
-                    once_report = session.run_once(once_args, [sys.executable, fake, "k", "d", "q"], "base", "--readers 8", 0, 0)
-                expect(once_report["warm_reached"] and once_report["fits"] is fits and once_report["growth_whole_run"]["compressions"] > 0,
-                       f"{what} sample without counters: {once_report}")
+            # sysctl answers where vm_stat fails: a sample that is not empty and has no counter of the memory rule.
+            swap_only = {"swap_used_mb": 0.0}
+            def without(name):
+                return {k: v for k, v in zero.items() if k != name}
+
+            for what, taken, warm_seconds, fits, compressed in (
+                    ("complete", [zero] * 3, 0, True, 0),
+                    ("empty first", [{}, some, more], 0, False, 4000),
+                    ("empty last", [zero, more, {}], 0, None, 9000),
+                    ("swap-only first", [swap_only, some, more], 0, False, 4000),
+                    ("swap-only first, unknown before the next", [swap_only, some, some], 0, None, 0),
+                    ("swap-only before the warm-up", [swap_only, some, some], 1, True, 0),
+                    ("swap-only last", [zero, more, swap_only], 0, None, 9000),
+                    ("last without swapins", [zero, zero, without("swapins")], 0, None, 0),
+                    ("last without swapouts", [zero, zero, without("swapouts")], 0, None, 0),
+                    ("last without compressions", [zero, zero, without("compressions")], 0, None, 0),
+                    # The warm-up's sample is the second. Compression between the readings around it can lie on either side.
+                    ("swap-only warm-up, still around it", [some, swap_only, some, some], 1, True, 0),
+                    ("swap-only warm-up, grown around it", [zero, swap_only, some, some], 1, None, 5000),
+                    ("empty warm-up, grown around it", [zero, {}, some, some], 1, None, 5000),
+                    ("swap-only warm-up, grown later", [zero, swap_only, some, more], 1, False, 9000),
+                    # A partial warm-up sample gives the counters it has, here compressions, and leaves swapins open.
+                    ("warm-up without swapins, grown later", [zero, without("swapins"), some, some], 1, False, 5000),
+                    ("warm-up without swapins, swapped in around it", [zero, without("swapins"), *[{**zero, "swapins": 3}] * 2], 1, None, 0)):
+                once_report = sampled(taken, warm_seconds)
+                expect(once_report["warm_reached"] and once_report.get("counters_seen") is True and once_report["fits"] is fits and
+                       once_report["growth_whole_run"].get("compressions") == compressed, f"{what} samples: {once_report}")
             expect(once_report["busy"] is None, "processes that cannot be listed are unknown, not quiet")
+
+            # The verdict on such runs, with times that alone would adopt the mode.
+            quiet, failed_end, blind, absent = [zero] * 3, [zero, more, swap_only], [swap_only] * 3, [{}] * 3
+            lacks = "has no memory counters after its warm-up"
+            for what, base, mode, reasons in (
+                    ("complete counters", quiet, quiet, []),
+                    ("a host without counters", absent, absent, []),
+                    ("the mode's last sample", quiet, failed_end, ["a run " + lacks]),
+                    ("the baseline's last sample", failed_end, quiet, ["a run of the baseline " + lacks]),
+                    ("the mode's last swapins", quiet, [zero, zero, without("swapins")], ["a run " + lacks]),
+                    ("the mode's first sample, compressed by the next", quiet, [swap_only, some, some], ["a run " + lacks]),
+                    ("every sample of the mode", quiet, blind, ["a run " + lacks]),
+                    ("every sample of the session", blind, blind, ["a run " + lacks, "a run of the baseline " + lacks]),
+                    ("the mode without any counter", quiet, absent, ["a run " + lacks]),
+                    ("the baseline without any counter", absent, quiet, ["a run of the baseline " + lacks])):
+                measured = synthetic(*faster)
+                memory = {"b": sampled(base), "m": sampled(mode)}
+                for r in measured["runs"]:
+                    r.update({k: v for k, v in memory[r["mode"]].items() if k not in ("mode", "round", "digest_sha256", "windows")})
+                j = session.judge(measured)["verdicts"][0]
+                expect(j["reasons"] == (reasons + ["no window with a repeatable gain above the spread"] if reasons else []) and
+                       j["verdict"] == ("keep baseline" if reasons else "adopt"), f"counters missing in {what}: {j['verdict']}, {j['reasons']}")
         finally:
             if old_plan is None:
                 os.environ.pop("FAKE_PLAN", None)
