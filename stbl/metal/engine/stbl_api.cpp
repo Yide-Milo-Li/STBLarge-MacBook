@@ -137,6 +137,9 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots) {
         const char *value = getenv(option);
         if (value && *value && strcmp(value, "0")) throw std::runtime_error(std::string(option) + " is unavailable on Metal");
     }
+    // Its value names a file, so "0" asks for a dump as well.
+    if (const char *file = getenv("STBL_DRAFT_TOPK"); file && *file)
+        throw std::runtime_error("STBL_DRAFT_TOPK is unavailable on Metal: nothing writes the draft candidates to its file");
     const char *root_env = getenv("STBL_METAL_ROOT");
     const std::string root = root_env && root_env[0] ? root_env : installed_dir;
     if (root.empty()) throw std::runtime_error("cannot locate the Metal library; set STBL_METAL_ROOT to its shader directory");
@@ -237,8 +240,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots) {
         auto layer = std::make_unique<MtpDecoder>(*m->decoder, *m->store, options);
         m->mtp = layer.get();
         m->decoder->attach_mtp(std::move(layer), options.norm_per_stream);
-        const char *dump = getenv("STBL_DRAFT_TOPK");
-        m->lazy = draft_option("STBL_DRAFT_LAZY", 1) && !draft_option("STBL_DRAFT_ALT", 0) && !(dump && *dump);
+        m->lazy = draft_option("STBL_DRAFT_LAZY", 1) && !draft_option("STBL_DRAFT_ALT", 0);
         m->environment.publish(price);
     }
     const char *dump = getenv("STBL_DUMP");

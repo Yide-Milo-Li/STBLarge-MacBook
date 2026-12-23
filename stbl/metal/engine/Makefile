@@ -98,7 +98,7 @@ test-draft-experiment: $(BUILD)/host_draft.so $(BUILD)/test_host_decode
 	$(BUILD)/test_host_decode --draft "$(BUILD)/draft-experiment"
 	python3 -B $(TEST)/test_draft_experiment.py --lib "$(BUILD)/host_draft.so" --ckpt "$(BUILD)/draft-experiment"
 
-# What a rollback teaches the draft rule. test_device_draft.py runs the same check on the device library.
+# What a rollback teaches the draft rule, and the refused candidate dump. test_device_draft.py runs the same check on the device library.
 .PHONY: test-draft-outcome
 test-draft-outcome: $(BUILD)/host_draft.so $(BUILD)/test_host_decode
 	mkdir -p "$(BUILD)/draft-outcome"

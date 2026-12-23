@@ -7,7 +7,7 @@ The Qwen4 Metal decoder and CPU reference can draft seven tokens, verify up to e
 - [The CUDA entry points](../../stbl/core/engine_api.cu) limit `stbl_step_n` to eight positions. [The rollback](../../stbl/core/engine_rollback.cu) trims the last batch, the pending recurrence and the token history. [A save](../../stbl/core/state.cu) folds pending positions and flushes the drafter. Loading clears the rollback window.
 - [The draft rule](../../stbl/core/spec.cu) starts with zero drafts. It can stop there. In tests, [run.py](../../stbl/run.py), [bench_suite.py](../../scripts/bench_suite.py) and [serve.py](../../stbl/serve.py) each verified one position and advanced even when the stand-in returned zero. The default contexts in `run.py` and `stblarge run` are 4,096 and 32,768.
 - `DraftCal` compiled and ran in a C++17 translation unit with `<algorithm>` and `<math.h>`. The full `Drafter` interface depends on engine types including `ExpertGroup`. Its defining header also declares functions with `cudaStream_t`. The calibration can be reused independently.
-- The Python server uses full logits for seeded sampling. The library returns zero from `stbl_head_screen_mode`. An image request and `--parallel 2` are refused, as are `STBL_QW_LEAF` and `STBL_PF_FAST` at open. On a host without procfs, the existing unavailable RSS value is zero.
+- The Python server uses full logits for seeded sampling. The library returns zero from `stbl_head_screen_mode`. An image request and `--parallel 2` are refused, as are `STBL_QW_LEAF`, `STBL_PF_FAST` and `STBL_DRAFT_TOPK` at open. On a host without procfs, the existing unavailable RSS value is zero.
 
 ## Draft inventory and cost
 

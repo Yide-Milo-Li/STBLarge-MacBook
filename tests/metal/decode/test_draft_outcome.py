@@ -1,4 +1,5 @@
-"""Check what a rollback teaches the draft rule, through the C API of a Metal or host library.
+"""Check what a rollback teaches the draft rule and that a candidate dump is refused, through the C API
+of a Metal or host library.
 
 A verify can confirm more drafts than the caller keeps: a token cap, an end or stop token and the
 thinking budget all cut the block. The labels must follow the drafts confirmed, the rate the tokens kept.
@@ -8,6 +9,7 @@ import ctypes as ct
 import os
 from pathlib import Path
 import struct
+import tempfile
 from unittest.mock import patch
 
 from check_forward import bind
@@ -138,10 +140,28 @@ def check_capped_reply(lib, ckpt):
         assert got == (1, 1), f"prompt [{token}], anchor {anchor}, confirmed draft {drafts[0]}: labels {got}"
 
 
+def check_refused_dump(lib, ckpt):
+    """No Metal library writes STBL_DRAFT_TOPK's file, so asking for one stops the open."""
+    err = ct.create_string_buffer(1024)
+    with tempfile.TemporaryDirectory() as tmp:
+        dump = Path(tmp) / "topk.bin"
+        for value in (str(dump), "0"):  # a file name either way
+            for drafts in "01":
+                with patch.dict(os.environ, STBL_DRAFT_TOPK=value, STBL_DSPARK=drafts):
+                    assert not lib.stbl_open(os.fsencode(ckpt), CONTEXT, 0, err, len(err))
+                assert b"STBL_DRAFT_TOPK is unavailable on Metal" in err.value, err.value
+        assert not dump.exists()
+    lib.stbl_draft_lazy.argtypes, lib.stbl_draft_lazy.restype = [ct.c_void_p], ct.c_int
+    with Model(lib, ckpt, STBL_DRAFT_TOPK="") as model:
+        assert lib.stbl_draft_lazy(model.m) == 1
+
+
 def check(lib, ckpt, prompt):
     check_cuts(lib, ckpt, prompt)
     check_capped_reply(lib, ckpt)
     print("PASS draft labels follow the verify and the rate follows the tokens kept")
+    check_refused_dump(lib, ckpt)
+    print("PASS STBL_DRAFT_TOPK is refused at open")
 
 
 def main():
