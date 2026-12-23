@@ -1,5 +1,8 @@
 """Drive the compiled CPU decoder through the three Python clients, including real rejections."""
+import contextlib
 import copy
+import ctypes
+import io
 import json
 import os
 from pathlib import Path
@@ -11,6 +14,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+from check_forward import bind
 from run_suite_session import check_arrays, read_run
 from test_suite_entry import Tok, bench_suite, run_module
 import serve
@@ -64,6 +68,10 @@ def run_cli(root, lib, options, env, **kwargs):
     return ids, logits
 
 
+def same(actual, serial):
+    return all(a.shape == b.shape and a.tobytes() == b.tobytes() for a, b in zip(actual[:2], serial[:2]))
+
+
 def check_bounds(run, contexts=(3, 8, 10, 11, 14)):
     """Replies that exactly fill their context: drafts change neither the output nor where it stops.
 
@@ -72,9 +80,6 @@ def check_bounds(run, contexts=(3, 8, 10, 11, 14)):
     """
     modes = [(["--spec"], PRICES), (FIXED, PRICES), (["--spec"], CAP3), (FIXED, CAP3),
              (["--spec"], dict(CAP3, STBL_DRAFT_ALT="1"))]
-
-    def same(actual, serial):
-        return all(a.shape == b.shape and a.tobytes() == b.tobytes() for a, b in zip(actual[:2], serial[:2]))
 
     for ctx in contexts:
         tokens = ctx - len(PROMPT) + 1  # the last token is never fed
@@ -111,6 +116,99 @@ def check_bounds(run, contexts=(3, 8, 10, 11, 14)):
             assert str(e).startswith("stbl: ")
         else:
             raise AssertionError(f"{options} ran past its context")
+
+
+def burst(root, lib, text, options, tokens, ctx, depth):
+    """run.py on the host decoder with the next tokens of text as drafts, so that their verification accepts them all.
+
+    With depth, draft depth - 1 is wrong and the right token there is the leaf, the forward's last column. The host has
+    no leaf, so the leaf's path runs as a forward of its own from the same state, and again when the leaf is kept.
+    Returns cli()'s results, the printed (step, token) pairs, the stbl_rollback_path calls (keep, leaf, k) and the
+    positions the engine held at the close.
+    """
+    host = bind(Path(lib))
+    step_n, rollback, close = host.stbl_step_n, host.stbl_rollback, host.stbl_close
+    rollbacks, positions, drafted, path, state = [], [], [], [], []
+
+    def draft(m, token, out, conf, *price):
+        p = host.stbl_pos(m)
+        assert text[p] == token
+        out[:7] = text[p + 1:p + 8]
+        drafted.append(p)
+        if depth:
+            out[depth - 1] = (out[depth - 1] + 1) % host.stbl_vocab(m)
+        return 6 if depth else 7  # the leaf takes the eighth column
+
+    def draft_leaf(m, at, token):
+        assert drafted and drafted[-1] == host.stbl_pos(m), "a leaf asked for without a draft"
+        at._obj.value, token._obj.value = depth, text[drafted[-1] + depth]
+        return int(depth > 0)
+
+    def leaf_path(m, logits=None, choices=None):
+        n = len(path)
+        assert step_n(m, (ctypes.c_int * n)(*path), n, logits, choices) == 0
+
+    def verify(m, ids, n, logits, choices):
+        path.clear()
+        if not (depth and drafted[-1] == host.stbl_pos(m)):
+            return step_n(m, ids, n, logits, choices)
+        path.extend([*ids[:depth], ids[n - 1]])
+        size, row = host.stbl_state_size(m), 4 * host.stbl_vocab(m)
+        state[:] = [ctypes.create_string_buffer(size), size]
+        assert host.stbl_state_save(m, *state) == size
+        rows, picks = ctypes.create_string_buffer(len(path) * row), (ctypes.c_int * len(path))()
+        leaf_path(m, rows, picks)
+        assert host.stbl_state_load(m, *state) == 0
+        ctypes.memmove(logits.value + (n - 1) * row, rows.raw[-row:], row)
+        choices[n - 1] = picks[-1]
+        return step_n(m, ids, n - 1, logits, choices)
+
+    def rollback_path(m, keep, leaf, k, miss):
+        rollbacks.append((keep, leaf, k))
+        if leaf:
+            assert host.stbl_state_load(m, *state) == 0
+            leaf_path(m)
+        return rollback(m, keep)
+
+    def closing(m):
+        positions.append(host.stbl_pos(m))
+        close(m)
+
+    host.stbl_draft = host.stbl_draft_auto = draft
+    host.stbl_draft_leaf, host.stbl_step_n, host.stbl_rollback_path, host.stbl_close = draft_leaf, verify, rollback_path, closing
+    load, log = ctypes.CDLL, io.StringIO()
+    with patch.object(ctypes, "CDLL", lambda name: host if name == lib else load(name)), contextlib.redirect_stdout(log):
+        result = cli(root, lib, options, PRICES, tokens=tokens, ctx=ctx)
+    steps = [line.split() for line in log.getvalue().splitlines() if line.startswith("stbl: step ")]
+    return result, [(int(s[2]), int(s[4])) for s in steps], rollbacks, positions
+
+
+def check_bursts(root, lib):
+    """A round accepted past the end of the reply prints and keeps only the reply, but reports all its matches."""
+    serial = cli(root, lib, [], {}, tokens=24)
+    ids = serial[0].tolist()
+    # (--tokens, --ctx, the end token's index in the reply, the leaf's depth) -> the rollbacks (keep, leaf, k)
+    cases = [((4, 4096, None, 0), [(3, 0, 7)]),
+             ((12, 4096, None, 0), [(8, 0, 7), (3, 0, 7)]),
+             ((14, 4096, 4, 0), [(4, 0, 7)]),
+             ((10, 12, None, 0), [(8, 0, 7), (1, 0, 0)]),  # one position left: no draft, and no leaf to ask for
+             ((3, 4096, None, 2), [(2, 0, 1)]),            # the leaf's token is the last one: output, not kept
+             ((4, 4096, None, 2), [(3, 1, 1)]),
+             ((6, 4096, None, 2), [(3, 1, 1), (2, 0, 1)]),
+             ((14, 4096, 2, 2), [(2, 0, 1)]),              # the leaf is the end token
+             ((14, 4096, 3, 2), [(3, 1, 1)])]              # the leaf's own next token is
+    for (tokens, ctx, end, depth), expected in cases:
+        assert end is None or ids.index(ids[end]) == end
+        n = tokens if end is None else end + 1
+        # Only lazy drafts hang a leaf.
+        for options in (["--spec"],) if depth else (["--spec"], FIXED):
+            with patch.object(Tok, "eos_ids", {ids[end]} if end is not None else Tok.eos_ids):
+                actual, steps, rollbacks, positions = burst(root, lib, PROMPT + ids, options, tokens, ctx, depth)
+            case = options, tokens, ctx, end, depth
+            assert same(actual, [a[:n] for a in serial[:2]]), case
+            assert steps == list(enumerate(ids[:n]))[1:], (case, steps)
+            assert rollbacks == expected and [p[2] for p in actual[2]] == [r[2] for r in expected], (case, rollbacks)
+            assert positions == [len(PROMPT) + n - 1], (case, positions)  # the last token is never fed
 
 
 def suite(root, lib, name, turns, spec):
@@ -204,13 +302,14 @@ def main(build, sim):
             actual = run_cli(root, lib, options, env)
             assert len(actual[0]) > 1 and all(np.array_equal(a, b) for a, b in zip(actual, baseline))
         check_bounds(lambda options, env, tokens, ctx: cli(root, lib, options, env, tokens=tokens, ctx=ctx))
+        check_bursts(root, lib)
         for name, turns in (("one", [PROMPT]), ("two", [list(range(16)), [13, 14]])):
             assert suite(root, lib, name, turns, False) == suite(root, lib, name, turns, True)
         expected = server(root, lib, "off")
         for mode in ("default", "priced"):
             assert server(root, lib, mode) == expected
             assert run_module.c_env("STBL_VPRIOR_AS") is None
-    print("PASS host draft CLI logits, context bounds, two suite samples, default server, session switch and seeded sampling")
+    print("PASS host draft CLI logits, context bounds, accepted bursts, two suite samples, default server, session switch and seeded sampling")
 
 
 if __name__ == "__main__":
