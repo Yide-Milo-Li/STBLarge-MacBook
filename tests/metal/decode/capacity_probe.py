@@ -165,7 +165,10 @@ def probe(path, ckpt, ids, case):
         os.environ["STBL_METAL_ROOT"] = str(Path(__file__).resolve().parents[3] / "stbl")
     lib = bind(path)
     error = ct.create_string_buffer(2048)
-    model = lib.stbl_open(os.fsencode(ckpt), case["context"], case["capacity"], error, len(error))
+    # exercise() checks free + ready slots at open against the requested
+    # capacity, including when the production policy picks that number.
+    slots = 0 if case.get("expect_default") else case["capacity"]
+    model = lib.stbl_open(os.fsencode(ckpt), case["context"], slots, error, len(error))
     if not model:
         raise ValueError("stbl_open failed: " + error.value.decode(errors="replace"))
     try:

@@ -39,6 +39,17 @@
 
 namespace stbl::models::qwen4_moe::metal {
 
+// The 48 GiB M5 Pro compressed memory during the 32K scan at 5,120 slots.
+// Above the 16K scan tier, reserve another 1,024 F11 slots (4.17 GiB)
+// for context and system headroom. An explicit request always wins.
+inline uint32_t expert_capacity(const stbl::metal::compute::DeviceCapabilities &caps,
+                                uint32_t context, int requested, uint64_t total) {
+    const bool long_pro = context > 16384 && caps.has_unified_memory && caps.name == "Apple M5 Pro" &&
+                          caps.max_buffer_length_bytes == 30150672384ULL;
+    const uint32_t slots = requested > 0 ? static_cast<uint32_t>(requested) : (long_pro ? 4096u : 5120u);
+    return total < slots ? static_cast<uint32_t>(total) : slots;
+}
+
 // Where the slot of every main expert, and of every MTP expert if they are included, is in the
 // store, read once from the store's catalog so that a lookup under the cache's lock is an array index.
 class StoreSlotCatalog final : public stbl::metal::cache::SlotCatalog {

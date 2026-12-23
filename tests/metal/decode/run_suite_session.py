@@ -1133,18 +1133,25 @@ def check_phase5(a):
     if a.capacity_report:
         from capacity_scan import verify_pair
         scan = load(a.capacity_report)
-        # Phase 4.2 retained 5,120 slots on the 48 GiB M5 Pro. The probe
-        # covers the CLI's full context, even for a short benchmark session.
-        verify_pair(scan, 32768, 5120, growth)
+        # Keep the explicit 5,120-slot baseline distinct from a test of the
+        # new M5 Pro default. Never infer a pass at a higher slot count.
+        default = scan.get("expect_default", False)
+        if type(default) is not bool:
+            raise Refused("invalid capacity selection mode")
+        slots = 4096 if default else 5120
+        verify_pair(scan, 32768, slots, growth)
+        label = f"32K at {slots} slots ({'automatic' if default else 'explicit'})"
         if scan["physical_bytes"] != short["environment"]["memory_bytes"] or scan["prefetch_fill"]:
             raise Refused("expected the same memory size and default prefetch setting for the capacity scan")
         hashes = ("library_sha256", "config_sha256")
         if not any(key in scan for key in hashes):
-            print("Capacity: 32K at 5120 slots passed separately. Legacy scan has no library or config hashes.")
+            if default:
+                raise Refused("missing library and config hashes for automatic capacity")
+            print(f"Capacity: {label} passed separately. Legacy scan has no library or config hashes.")
         elif any(scan.get(key) != short[key] for key in hashes):
             raise Refused("the capacity scan used another library or model config")
         else:
-            print("Capacity: 32K at 5120 slots passed with matching library and config hashes.")
+            print(f"Capacity: {label} passed with matching library and config hashes.")
     print("Paired Checks 1-3 agree on the build, checkpoint, host configuration and shared samples.")
     for report in (short, full):
         print(f"Check {report['check']}: {report['summary']['verified_drafts']} verified drafts, "
@@ -1211,7 +1218,7 @@ def main():
     phase5 = sub.add_parser("check-phase5", help="cross-check the paired archives of checks 1, 2 and 3")
     phase5.add_argument("short", type=Path)
     phase5.add_argument("full", type=Path)
-    phase5.add_argument("--capacity-report", type=Path, help="also verify the M5 Pro 32K scan at 5120 slots")
+    phase5.add_argument("--capacity-report", type=Path, help="also verify the M5 Pro 32K default or explicit baseline")
     for s in (c, phase5):
         s.add_argument("--require-valid-timing", action="store_true", help="also fail on flagged or unverified timing")
         s.add_argument("--require-cuda", action="store_true", help="require equal CUDA tokens on every sample")

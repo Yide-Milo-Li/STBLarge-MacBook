@@ -1,5 +1,6 @@
 #include "models/qwen4_moe/metal/model_shape.h"
 #include "models/qwen4_moe/metal/draft_config.h"
+#include "models/qwen4_moe/metal/expert_stream.h"
 #include "metal/compute/validate.h"
 #include <cstring>
 #include "core/f11_format.h"
@@ -10,6 +11,25 @@
 
 using namespace stbl::models::qwen4_moe::metal;
 using namespace stbl::metal::compute;
+
+static void test_capacity() {
+    DeviceCapabilities caps;
+    caps.name = "Apple M5 Pro";
+    caps.has_unified_memory = true;
+    caps.max_buffer_length_bytes = 30150672384ULL;
+    assert(expert_capacity(caps, 16384, 0, 10240) == 5120);
+    assert(expert_capacity(caps, 16385, 0, 10240) == 4096);
+    assert(expert_capacity(caps, 32768, 0, 10496) == 4096);
+    assert(expert_capacity(caps, 32768, 5120, 10496) == 5120);
+    assert(expert_capacity(caps, 32768, 2048, 10240) == 2048);
+    assert(expert_capacity(caps, 32768, 0, 160) == 160);
+    assert(expert_capacity(caps, 32768, 20000, 10496) == 10496);
+    caps.max_buffer_length_bytes *= 2;
+    assert(expert_capacity(caps, 32768, 0, 10496) == 5120);
+    caps.max_buffer_length_bytes /= 2;
+    caps.name = "other";
+    assert(expert_capacity(caps, 32768, 0, 10240) == 5120);
+}
 
 static void test_bf16_metadata() {
     const DecodeTensor t{"projection", WeightKind::kExpert, {2, 8, 512}};
@@ -63,6 +83,7 @@ int main(int argc, char **argv) {
     assert(argc == 2 || argc == 3);
     test_bindings();
     test_bf16_metadata();
+    test_capacity();
     CkptMeta g;
     std::string why;
     assert(g.open(argv[1], why));

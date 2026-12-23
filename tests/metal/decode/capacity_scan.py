@@ -118,6 +118,7 @@ def verify_pair(report, context, capacity, growth):
 
 def run_probe(args, report, row, sample, growth):
     case = {key: row[key] for key in ("context", "positions", "capacity", "mtp")}
+    case["expect_default"] = args.expect_default
     case.update(supervisor=os.getpid(), total_slots=row["cache"]["total_slots"], prefetch_fill=args.prefetch_fill,
                 ids_sha256=report["ids_sha256"], **{key: report["model"][key] for key in ("vocab", "layers", "experts")})
     cmd = [sys.executable, "-B", str(Path(__file__).with_name("capacity_probe.py")), str(args.lib),
@@ -234,7 +235,7 @@ def scan(args, sample, output, growth):
     report = dict(schema_version=1, mode="plan" if args.plan_only else "metal_abi", model=model, physical_bytes=memory,
                   platform=sys.platform, ids_sha256=hashlib.sha256(source).hexdigest(),
                   prefetch_fill=args.prefetch_fill, warm_seconds=args.warm_seconds, max_seconds=args.max_seconds,
-                  most_slots=args.most_slots, runs=runs, largest_fit={})
+                  most_slots=args.most_slots, expect_default=args.expect_default, runs=runs, largest_fit={})
     if not args.plan_only:
         with args.lib.open("rb") as library:
             report["library_sha256"] = hashlib.file_digest(library, "sha256").hexdigest()

@@ -10,7 +10,7 @@
 //                                 one position runs as stbl_step does and cannot be dropped
 //   stbl_draft*                   an optional Qwen4 MTP layer sharing the cache
 //
-// stbl_open's expert_slots is the capacity of the expert cache (0: kDefaultSlots). At or above
+// stbl_open's expert_slots is the capacity of the expert cache (0: device and context default). At or above
 // the model's expert count every expert is loaded before stbl_open returns, and no step reads
 // one from the store afterwards; one line on stderr says how long that took.
 //
@@ -58,10 +58,6 @@ using stbl::metal::engine::VerifyPrice;
 // a whole layer, so the GPU's work cannot be told apart by part: all of it, with the host's
 // encoding, is under kCompute. The parts with no time of their own stay zero.
 enum Timing { kNorm = 0, kNgram = 1, kAttention = 2, kRouter = 3, kExpertRead = 4, kCompute = 5, kShared = 6, kHead = 7, kPerPosition = 8, kTimings = 9 };
-
-// Slots of the expert cache when stbl_open is given none: the most the 48 GiB M5 Pro held
-// without swapping once the cache had filled (docs/metal/phase4-decode-loop.md).
-constexpr int kDefaultSlots = 5120;
 
 }  // namespace
 
@@ -198,7 +194,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots) {
     stream_config.forward_width = kForwardWidth;
     stream_config.include_mtp = drafts;
     const uint64_t all = uint64_t{s.experts} * (s.qsa.size() + drafts);
-    stream_config.capacity = static_cast<uint32_t>(std::min<uint64_t>(all, expert_slots > 0 ? expert_slots : kDefaultSlots));
+    stream_config.capacity = expert_capacity(m->disp->device_caps(), ctx, expert_slots, all);
     stream_config.sample_store = false;  // the staging has just verified the sample
     std::string why;
     if (!ExpertStream::open(*m->disp, *m->store, stream_config, m->stream, why)) throw std::runtime_error("the expert cache: " + why);

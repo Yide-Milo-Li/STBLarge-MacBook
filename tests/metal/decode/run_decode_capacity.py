@@ -151,6 +151,8 @@ def main(argv=None):
     p.add_argument("--plan-only", action="store_true", help="write ABI estimates without opening the library")
     p.add_argument("--forced", type=int, default=0)
     p.add_argument("--capacities", type=int, nargs="+")
+    p.add_argument("--expect-default", action="store_true",
+                   help="pass zero slots to stbl_open and verify it selects the single requested capacity")
     p.add_argument("--experts", type=int, default=0, help="the model's main experts: a capacity that holds them all preloads")
     p.add_argument("--fractions", type=float, nargs="+", help="capacities as shares of --experts")
     p.add_argument("--most-slots", type=int, default=0, help="skip the capacities above this")
@@ -162,6 +164,8 @@ def main(argv=None):
     p.add_argument("--hog-gib", type=float, default=0.0)
     p.add_argument("--json", type=Path, required=True)
     args = p.parse_args(argv)
+    if args.expect_default and (not args.lib or len(args.capacities or []) != 1):
+        p.error("--expect-default needs --lib and one expected value in --capacities")
     if args.lib:
         if not args.capacities or args.fractions or args.experts or args.kernels or args.context is not None or (
                 args.forced or args.warm_positions or args.args or args.hog or args.hog_gib):

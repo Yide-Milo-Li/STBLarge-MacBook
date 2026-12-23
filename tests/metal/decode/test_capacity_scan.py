@@ -152,6 +152,18 @@ class ScanTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, reason):
                 scan.verify_pair(changed, 32768, 5120, runner.growth)
 
+    def test_default_pair(self):
+        code, calls, report = self.invoke("--contexts", "32768", "--capacities", "4096", "--expect-default")
+        self.assertEqual(code, 0)
+        self.assertTrue(report["expect_default"])
+        self.assertEqual([(c["capacity"], c["expect_default"]) for c in calls], [(4096, True)] * 2)
+        report["platform"] = "darwin"
+        scan.verify_pair(report, 32768, 4096, runner.growth)
+        with self.assertRaisesRegex(ValueError, "off/on pair"):
+            scan.verify_pair(report, 32768, 5120, runner.growth)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.invoke("--capacities", "4096", "5120", "--expect-default")
+
     def test_simulated_backend_is_not_a_fit(self):
         code, calls, report = self.invoke("--capacities", "144", backend="simulated")
         self.assertEqual((code, len(calls), report["largest_fit"]), (0, 8, {}))
@@ -266,12 +278,12 @@ class ScanTests(unittest.TestCase):
 
 
 class ProbeTests(unittest.TestCase):
-    def run_model(self, mtp, failure=None, resident=False):
+    def run_model(self, mtp, failure=None, resident=False, automatic=False):
         # Greedy predictions increment the input. Accept only the first draft
         # in each block so the probe must roll back the remaining columns.
         slots = 96 if resident else 72
         case = dict(vocab=128, positions=16, context=4096, capacity=slots, experts=32, layers=2,
-                    total_slots=96 if mtp else 64, mtp=mtp, prefetch_fill=True)
+                    total_slots=96 if mtp else 64, mtp=mtp, prefetch_fill=True, expect_default=automatic)
         if not mtp:
             case["capacity"] = slots = 64
             resident = True
@@ -333,7 +345,7 @@ class ProbeTests(unittest.TestCase):
         lib.stbl_open.return_value = 123
         lib.stbl_vocab.return_value = 128
         lib.stbl_error.return_value = b"no draft head: open with STBL_DSPARK=1"
-        lib.stbl_cache_free_slots.side_effect = [0, 0] if resident else [slots, 0]
+        lib.stbl_cache_free_slots.side_effect = [0, 0] if resident else [slots + int(failure == "wrong_slots"), 0]
         lib.stbl_cache_warm.side_effect = warm
         lib.stbl_cache_keys.side_effect = keys
         lib.stbl_stats.side_effect = stats
@@ -354,7 +366,7 @@ class ProbeTests(unittest.TestCase):
                 lib.stbl_close.assert_called_once_with(123)
             self.assertEqual(os.environ["STBL_DSPARK"], str(int(mtp)))
             self.assertEqual(os.environ["STBL_METAL_PREFETCH_FILL"], "1")
-            self.assertEqual(lib.stbl_open.call_args.args[1:3], (4096, slots))
+            self.assertEqual(lib.stbl_open.call_args.args[1:3], (4096, 0 if automatic else slots))
             self.assertEqual(lib.stbl_open.restype, ct.c_void_p)
             self.assertEqual(lib.stbl_step_n.call_count, 4 if mtp else 0)
             # The full context stays allocated for at least one live sample.
@@ -365,6 +377,11 @@ class ProbeTests(unittest.TestCase):
         off, on = self.run_model(False), self.run_model(True)
         self.assertEqual(off["continuation_sha256"], on["continuation_sha256"])
         self.assertEqual((off["draft_rounds"], on["draft_rounds"], on["warmed_slots"]), (0, 4, 5))
+
+    def test_default_observed_at_open(self):
+        self.run_model(True, automatic=True)
+        with self.assertRaisesRegex(ValueError, "unexpected cache size"):
+            self.run_model(True, failure="wrong_slots", automatic=True)
 
     def test_preload_misses_are_not_decode_misses(self):
         full = self.run_model(True, resident=True)

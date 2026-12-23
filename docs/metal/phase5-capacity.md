@@ -38,15 +38,17 @@ One pool holds both groups. Full residency needs `num_experts * (num_hidden_laye
 
 ## Verify the M5 Pro scan offline
 
-For the paired suite, use its installed library and default prefetch setting. Give the scan a fresh output file and leave `--tokens` unset.
+At `8e9dbb4`, 5,120 slots on the 48 GiB M5 Pro triggered 2,637 compressions after warm-up with MTP off. The worker stopped before completing the context. MTP on did not run. The revised automatic policy reserves an extra 4.17 GiB on that device profile by selecting 4,096 slots above 16,384 positions. Shorter contexts retain 5,120 slots. The reduction can increase expert reads. A positive slot request still takes precedence.
+
+For the paired suite, use its installed library and default prefetch setting. Give the scan a fresh output file and leave `--tokens` unset. With `--expect-default` the probe passes zero to `stbl_open`, checks the actual slot count before prefill and verifies the full inventory after decoding.
 
 ```sh
 python3 -B tests/metal/decode/run_decode_capacity.py \
   --lib stbl/libstbl-metal.dylib --ckpt "$CKPT" --ids "$IDS" \
-  --contexts 32768 --capacities 5120 --warm-seconds 60 --max-seconds 5400 --json "$OUT/capacity.json"
+  --contexts 32768 --capacities 4096 --expect-default --warm-seconds 60 --max-seconds 5400 --json "$OUT/capacity.json"
 ```
 
-The [paired archive check](phase5-suite.md#verify-a-pair-of-archives-on-windows-or-linux) accepts this report with `--capacity-report`. It rechecks both full-context fits, slot budgets, ready counts, draft activity, continuation hashes and the stored memory samples and peaks. The report retains the start, warm and end samples, so the offline check cannot replay every observation the supervisor made.
+The [paired archive check](phase5-suite.md#verify-a-pair-of-archives-on-windows-or-linux) accepts this report with `--capacity-report`. It distinguishes the automatic 4,096-slot result from the explicit 5,120-slot control. It rechecks both full-context fits, slot budgets, ready counts, draft activity, continuation hashes and the stored memory samples and peaks. The report retains the start, warm and end samples, so the offline check cannot replay every observation the supervisor made.
 
 New scans record the library and model config hashes at launch. The verifier compares them with the suite and rejects a mismatch or a missing member of the pair. Older scans with neither hash are identified separately. They can show a fit on that machine but cannot tie it to the suite build.
 
