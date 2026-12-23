@@ -13,9 +13,10 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 HERE = Path(__file__).resolve().parent
 STBL = HERE.parents[2] / "stbl"
@@ -222,6 +223,40 @@ class MetalInstall(unittest.TestCase):
                     for name in ("run", "run.py"):
                         self.assertNotIsInstance(client(name, "--reserve", "2"), str)
                     self.assertEqual(client("run.py", "--reserve", "2"), {"STBL_CACHE_HEADROOM_GIB": "8.0"})
+
+    def test_reserve_in_the_log(self):
+        """The server's "listening on" line gives a reserve only where the engine applies it."""
+        import serve
+        lines, listening = [], threading.Event()
+
+        def log(line):
+            lines.append(line)
+            if line.startswith("listening on"):
+                listening.set()
+
+        class Served(Exception):
+            """Ends main() once the model is loaded, in place of serve_forever."""
+
+        def serve_forever():
+            self.assertTrue(listening.wait(10), lines)
+            raise Served
+
+        self.lib.touch()
+        self.legacy.touch()
+        with patch.multiple(serve, log=log, Engine=MagicMock(), use_model=lambda path: path, CKPT=None), \
+                patch.multiple(serve.Handler, eng=None, slow=None), patch.object(serve.run, "raise_memlock"), \
+                patch.object(serve.signal, "signal"), patch.object(serve, "ThreadingHTTPServer") as server, \
+                patch.object(backends, "load_library"), patch.object(backends, "shader_error", return_value=None):
+            server.return_value.serve_forever = serve_forever
+            for system, args, reserve in (("Darwin", [], "not applied on Metal"), ("Darwin", ["--reserve", "0"], "not applied on Metal"),
+                                          ("Linux", [], "10.75 GiB"), ("Linux", ["--reserve", "2"], "2 GiB")):
+                lines.clear()
+                listening.clear()
+                argv = ["serve.py", "--model", str(self.ckpt), "--port", "1", "--no-warm", *args]
+                with self.subTest(system=system, args=args), patch.object(backends, "SYSTEM", system), patch.dict(os.environ), \
+                        patch.object(sys, "argv", argv), self.assertRaises(Served):
+                    serve.main()
+                self.assertIn(f"listening on 127.0.0.1:1, reserve {reserve}", lines)
 
     def test_old_library(self):
         """The Metal library of an older checkout stops run and serve before a download, whichever way it was named."""

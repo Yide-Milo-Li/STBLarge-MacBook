@@ -3366,7 +3366,9 @@ def main(prepare=None):
         Handler.eng = eng
         if not a.no_warm:
             threading.Thread(target=eng.warm, args=(stop,), daemon=True).start()
-        log(f"listening on {a.host}:{a.port}, reserve {reserve:.17g} GiB" + (f"; {Handler.slow}" if Handler.slow else ""))
+        # Metal sizes its cache without the headroom apply_reserve set, so it keeps no such reserve.
+        kept = "not applied on Metal" if backends.row_of(a.lib, a.backend) is backends.METAL else f"{reserve:.17g} GiB"
+        log(f"listening on {a.host}:{a.port}, reserve {kept}" + (f"; {Handler.slow}" if Handler.slow else ""))
     threading.Thread(target=load, daemon=True).start()
     log(f"port {a.host}:{a.port} open, loading the model (503 until it is ready)")
     httpd.serve_forever()
