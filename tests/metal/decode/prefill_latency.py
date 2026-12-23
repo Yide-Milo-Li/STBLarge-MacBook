@@ -228,7 +228,7 @@ def launch(args, report, name, chunk=None, cancel=False):
     state = args.root / name
     state.mkdir()
     server, chat = name.startswith("http"), name.startswith("chat")
-    cmd = [sys.executable, "-B", str(HERE / "prefill_latency_child.py"), str(state),
+    cmd = [sys.executable, "-B", str(HERE / "prefill_latency_child.py"), str(os.getpid()), str(state),
            "serve" if server else "run", str(args.ckpt), "--backend", "metal", "--lib", str(args.lib),
            "--ctx", str(args.ctx), "--state-dir", str(state)]
     if chunk is not None:

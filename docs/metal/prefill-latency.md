@@ -27,6 +27,10 @@ long calls so a heartbeat or cancellation can arrive during prefill. It skips
 store preparation. Mock timings have no performance meaning. Its `metal`
 fields are null.
 
+SIGTERM and Ctrl-C stop the child and remove the temporary directory. After
+SIGKILL the child ends itself within about a second once its current engine
+call lets Python run, but the directory remains.
+
 For Apple Silicon, replace `--mock` with
 `--lib stbl/libstbl-metal.dylib --ckpt "$CKPT"`. Use the matching checkout,
 its installed library and a local Qwen4-35B-A3B checkpoint with the tokenizer

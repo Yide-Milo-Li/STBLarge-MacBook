@@ -4,14 +4,18 @@ from copy import deepcopy
 from io import BytesIO
 import json
 import os
+from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import prefill_latency as probe
+from run_decode_session import processes
 
 
 class Latency(unittest.TestCase):
@@ -101,6 +105,30 @@ class Latency(unittest.TestCase):
                         dict(first=1), dict(position=1), dict(content="x")):
             with self.assertRaises(AssertionError):
                 probe.check_turn(deepcopy(row | changes), [1, 2], 0, 5, 4, "b")
+
+    def test_child_ends_with_the_runner(self):
+        def children():
+            return [int(line.split()[0]) for line in processes() if "prefill_latency_child" in line and tmp in line]
+
+        def wait_until(done):
+            deadline = time.monotonic() + 20
+            while not done() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            return done()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = subprocess.Popen([sys.executable, "-B", probe.__file__, "--mock", "--scenario", "sessions"],
+                                      env=dict(os.environ, TMPDIR=tmp), stdout=subprocess.DEVNULL)
+            try:
+                self.assertTrue(wait_until(children))
+                runner.kill()  # no cleanup in the runner can stop the server now
+                runner.wait()
+                self.assertTrue(wait_until(lambda: not children()), "the server outlived its runner")
+            finally:
+                runner.kill()
+                runner.wait()
+                for pid in children():
+                    os.kill(pid, signal.SIGKILL)
 
     def test_host_flags(self):
         counters = dict(compressions=0, swapins=0, swapouts=0, swap_used_mb=0, pageouts=0, pressure_level=1)

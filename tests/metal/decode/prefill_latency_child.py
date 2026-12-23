@@ -6,10 +6,11 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
 from time import monotonic, sleep
 from unittest.mock import patch
 
-from capacity_probe import backend, prefill_stats, validate_prefill
+from capacity_probe import backend, follow, prefill_stats, validate_prefill
 from test_server_http import STBL
 
 sys.path.insert(0, str(STBL))
@@ -143,6 +144,8 @@ class ObservedEngine(serve.Engine):
 
 
 def main():
+    # A killed runner cannot stop a server that holds the model and the benchmark lock.
+    threading.Thread(target=follow, args=(int(sys.argv.pop(1)),), daemon=True).start()
     state = Path(sys.argv.pop(1))
     sys.argv[0] = "stblarge"
     serve.Engine = ObservedEngine
