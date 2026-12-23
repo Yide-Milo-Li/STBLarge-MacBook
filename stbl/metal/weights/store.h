@@ -149,6 +149,8 @@ public:
                      CheckpointRevision *revision = nullptr);
 
     const WeightCatalog &catalog() const { return catalog_; }
+    // Set before sampling or staging. Other readers use separate descriptors.
+    bool use_uncached_reads(Error &err);
     size_t file_count() const { return files_.size(); }
     const std::string &file_path(FileId id) const;
     uint64_t file_size(FileId id) const;

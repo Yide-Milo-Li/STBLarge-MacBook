@@ -75,6 +75,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 sys.path.insert(0, HERE)
 from run_decode_capacity import growth, output, sample  # noqa: E402
 from run_decode_session import BUSY, Refused, busy, environment  # noqa: E402
+from vm_quiet import wait_for_vm_quiet  # noqa: E402
 
 SCHEMA = "stbl-suite-session"
 SAMPLES = ("c-hashtable", "en-story")  # check 2 of CONTRIBUTING.md
@@ -202,6 +203,10 @@ def measured(a, cmd, env, log, ready=None, lock=None):
     while others and time.monotonic() - waited < a.quiet_seconds:
         time.sleep(5.0)
         others = busy(a.busy)
+    preflight = None
+    if a.vm_quiet_seconds and (not others or a.allow_busy):
+        preflight = wait_for_vm_quiet(sample, a.vm_quiet_seconds)
+        others = busy(a.busy)
     # A competing command may contain private paths and arguments.
     others = [match[0] if (match := re.search(a.busy, line)) else "matching process" for line in others]
     if others and not a.allow_busy:
@@ -235,6 +240,8 @@ def measured(a, cmd, env, log, ready=None, lock=None):
               "power_at_end": after["power"], "thermal_warning_at_end": after["thermal_warning"], "memory": samples,
               "memory_growth": growth(samples[0], samples[-1]),
               "most_swap_used_mb": max((s.get("swap_used_mb", 0.0) for s in samples), default=0.0)}
+    if preflight:
+        record["vm_preflight"] = preflight
     with open(log, encoding="utf-8", errors="replace") as f:
         text = f.read()
     return record, text
@@ -1222,6 +1229,8 @@ def main():
         s.add_argument("--root", default=REPO, help="the checkout (the default is this script's)")
         s.add_argument("--pause", type=float, default=20.0, help="seconds between two runs")
         s.add_argument("--quiet-seconds", type=float, default=600.0)
+        s.add_argument("--vm-quiet-seconds", type=int, default=0,
+                       help="wait for stable VM counters before each cold process (0 disables)")
         s.add_argument("--busy", default=BUSY)
         s.add_argument("--allow-busy", action="store_true")
         s.add_argument("--allow-battery", action="store_true")
@@ -1248,6 +1257,8 @@ def main():
     v.add_argument("session")
     v.add_argument("dest")
     a = p.parse_args()
+    if not 0 <= getattr(a, "vm_quiet_seconds", 0) <= 600:
+        p.error("--vm-quiet-seconds accepts 0 to 600 seconds")
     try:
         {"run": run, "check3": run, "check1": check1, "parity": parity, "check": check,
          "check-capacity": check_capacity, "check-phase5": check_phase5, "archive": archive}[a.action](a)

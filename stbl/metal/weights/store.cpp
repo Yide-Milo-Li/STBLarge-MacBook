@@ -92,6 +92,20 @@ WeightStore::~WeightStore() {
     }
 }
 
+bool WeightStore::use_uncached_reads(Error &err) {
+#if defined(__APPLE__)
+    // These reads populate the engine's own buffers. Avoid a second copy
+    // in the file cache, including the checkpoint reads used for validation.
+    for (const auto &file : files_) {
+        if (fcntl(file.fd, F_NOCACHE, 1) != 0 || fcntl(file.fd, F_RDAHEAD, 0) != 0)
+            return set_err(err, file.path, "uncached_reads", strerror(errno));
+    }
+#else
+    (void)err;
+#endif
+    return true;
+}
+
 const std::string &WeightStore::file_path(FileId id) const {
     static const std::string kEmpty;
     return id < files_.size() ? files_[id].path : kEmpty;

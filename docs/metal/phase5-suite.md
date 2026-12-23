@@ -25,6 +25,8 @@ Use a clean checkout, AC power and a quiet machine. Install the Metal engine wit
 
 Set `CKPT` to the Qwen4-35B-A3B checkpoint with the converted stores and MTP weights. Set `BENCH` to the directory prepared for this checkpoint by the upstream [fetch and build steps](../../CONTRIBUTING.md#2-the-speed-short-check). Set `SHORT` and `FULL` to fresh directories for this revision. Run the checks from the repository root.
 
+To wait for memory activity to settle, add `--vm-quiet-seconds 15` to `check1`, `run` and `check3`. The option accepts 0 (off, the default) through 600 seconds. Before each cold process, the runner samples memory pressure and waits for level 1 with stable compression, pageout, swap-in, swap-out and swap usage counters. It records the interval in `vm_preflight`. Missing counters or a wait longer than ten minutes or twice the requested interval, whichever is greater, stop the launch. The runner rechecks competing processes after the wait. No samples from the measured process are discarded.
+
 ```sh
 runner=tests/metal/decode/run_suite_session.py
 python3 -B "$runner" check1 --compare-drafts --out "$SHORT" --model "$CKPT"

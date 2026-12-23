@@ -3,6 +3,7 @@ of another build, and timings without evidence. Uses the stand-in of test_suite_
 
 Usage: test_suite_guards.py        (Python, NumPy and git, on any host with POSIX file locks)
 """
+import argparse
 import contextlib
 import io
 import os
@@ -104,6 +105,35 @@ def test_production_busy_pattern(tmp):
             assert session.main() == 1
         assert "not quiet after 0.0 s: bench_suite.py" in errors.getvalue() and "/private" not in errors.getvalue(), errors.getvalue()
         assert not calls.exists() and not (tmp / action / "session.json").exists()
+
+
+def test_vm_preflight(tmp):
+    args = argparse.Namespace(busy="matcher", quiet_seconds=0, allow_busy=False, vm_quiet_seconds=5,
+                              allow_battery=False, root=tmp)
+    with patch.object(session, "busy", return_value=[]), patch.object(session, "sample", return_value={}), \
+            patch.object(session.subprocess, "run") as launch:
+        try:
+            session.measured(args, [], {}, tmp / "log")
+            raise AssertionError("started without VM counters")
+        except ValueError as exc:
+            assert "preflight" in str(exc)
+        launch.assert_not_called()
+
+    machine = dict(power="AC", thermal_warning=False, load_average=0)
+    with patch.object(session, "busy", return_value=[]), patch.object(session, "environment", return_value=machine), \
+            patch.object(session, "wait_for_vm_quiet", return_value={"stable_seconds": 5}) as wait, \
+            patch.object(session, "sample", side_effect=[QUIET, dict(QUIET, pageouts=1)]):
+        record, _ = session.measured(args, [sys.executable, "-c", "pass"], {}, tmp / "log")
+        wait.assert_called_once_with(session.sample, 5)
+    assert record["vm_preflight"]["stable_seconds"] == 5
+    assert session.timing_flags(dict(record, decode_tok_s=1, prefill_tok_s=1)) == ["memory pressure"]
+
+    with patch.object(session, "busy", side_effect=[[], ["matcher"]]), patch.object(session, "wait_for_vm_quiet"):
+        try:
+            session.measured(args, [], {}, tmp / "log")
+            raise AssertionError("started despite a competing job during preflight")
+        except session.Refused as exc:
+            assert "not quiet" in str(exc)
 
 
 def test_timing_evidence(tmp):

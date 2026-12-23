@@ -43,7 +43,11 @@ A lookup count does not show that the verifier saw a proposal, so the scan also 
 
 ## Verify the M5 Pro scan offline
 
-At `8e9dbb4`, 5,120 slots on the 48 GiB M5 Pro triggered 2,637 compressions after warm-up with MTP off. The worker stopped before completing the context. MTP on did not run. The revised automatic policy reserves an extra 4.17 GiB on that device profile by selecting 4,096 slots above 16,384 positions. Shorter contexts retain 5,120 slots. The reduction can increase expert reads. A positive slot request still takes precedence.
+The Metal library uses 4,096 slots at every context length on the 48 GiB M5 Pro profile. Other devices keep 5,120. A positive slot request still takes precedence. The cache never exceeds the number of enabled experts. Compared with the previous short-context policy, the smaller pool saves 4.17 GiB at 4,374,528 bytes per slot. It can increase expert reads and uses the existing serial CRC policy at 4,096.
+
+On the same M5 Pro profile, the library asks macOS to skip file caching and read-ahead on the weight store descriptors before verifying and staging weights. The store still checks the same source words and block CRCs. This can increase cold load time. The open log records the effective slot count and context. The standalone decoder's explicit settings are unchanged.
+
+At `8e9dbb4`, 5,120 slots on the 48 GiB M5 Pro triggered 2,637 compressions after warm-up with MTP off. The worker stopped before completing the context. MTP on did not run. The next policy selected 4,096 slots above 16,384 positions and kept 5,120 at shorter lengths.
 
 The [run command](../../stbl/cli.py) defaults to 32,768 positions. The [server](../../stbl/serve.py) defaults to 65,536. Both use the long-context policy on this device. **65,536 positions remain untested.** The scan stops at 32,768.
 
@@ -56,6 +60,8 @@ At `a7c9d00`, fresh opens on the same machine confirmed 5,120 automatic slots at
 The [recorded counters](phase5-m5pro-f0a7f9b.json) show that the guard stopped both workers before they returned a final inventory or continuation. MTP on never started. The counters cannot identify the process responsible. The earlier fit at `cc35f11` remains specific to that build and run.
 
 For the paired suite, use its installed library and default prefetch setting. Give the scan a fresh output file and leave `--tokens` unset. With `--expect-default` the probe passes zero to `stbl_open`, checks the actual slot count before prefill and verifies the full inventory after decoding. An explicit request for 4,096 slots leaves the same cache but does not test the policy.
+
+For an idle start, add [`--vm-quiet-seconds 60`](phase5-suite.md#run-on-apple-silicon) to a live ABI scan. The supervisor checks each mode separately before it launches a worker. A `vm_not_quiet` result records a preflight failure with no capacity verdict. The warm-up clock starts at launch. Any swap-in during the scan still stops it.
 
 ```sh
 python3 -B tests/metal/decode/run_decode_capacity.py \

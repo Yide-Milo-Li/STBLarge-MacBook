@@ -18,6 +18,7 @@ import capacity_model as model
 import capacity_probe as probe
 import capacity_scan as scan
 import run_decode_capacity as runner
+import vm_quiet
 
 QUIET = dict(swapins=3, swapouts=4, swap_used_mb=12.5, compressions=9, pressure_level=1)
 
@@ -515,6 +516,33 @@ class ScanTests(unittest.TestCase):
         self.assertEqual((code, len(calls), report["runs"][0]["status"]), (1, 1, "warmup_incomplete"))
         code, calls, report = self.invoke("--capacities", "144", mismatch="continuation")
         self.assertEqual((code, len(calls), report["runs"][1]["status"]), (1, 2, "continuation_mismatch"))
+
+    def test_vm_preflight_restarts(self):
+        baseline = dict(QUIET, pageouts=7)
+        for field in ("compressions", "swapins", "swapouts", "swap_used_mb", "pageouts", "pressure_level"):
+            with self.subTest(field=field), patch.object(vm_quiet.time, "sleep"), \
+                    patch.object(vm_quiet.time, "monotonic", side_effect=[0, 0, 5, 10, 15, 20]):
+                changed = {**baseline, field: baseline[field] + 1}
+                read = Mock(side_effect=[baseline, changed, baseline, baseline, baseline])
+                result = vm_quiet.wait_for_vm_quiet(read, 10)
+                self.assertEqual((result["samples"], result["stable_seconds"], result["waited_seconds"]), (5, 10, 20))
+
+    def test_vm_preflight_refuses_launch(self):
+        for counters in ([QUIET], [dict(QUIET, pageouts=0, pressure_level=2)] * 2):
+            with patch.object(vm_quiet.time, "sleep"), patch.object(vm_quiet.time, "monotonic", side_effect=[0, 0, 600]):
+                code, calls, report = self.invoke("--capacities", "144", "--vm-quiet-seconds", "5", counters=counters)
+            first, second = report["runs"][:2]
+            self.assertEqual((code, calls, first["status"], first["fits"], second["status"]),
+                             (1, [], "vm_not_quiet", None, "aborted"))
+
+    def test_vm_preflight_does_not_hide_swap(self):
+        quiet = dict(QUIET, pageouts=0)
+        with patch.object(vm_quiet.time, "sleep"), patch.object(vm_quiet.time, "monotonic", side_effect=[0, 0, 5, 6, 6, 7]):
+            code, calls, report = self.invoke("--capacities", "144", "--vm-quiet-seconds", "5",
+                                              counters=[quiet, quiet, quiet, dict(quiet, swapins=4)])
+        first = report["runs"][0]
+        self.assertEqual(first["vm_preflight"]["stable_seconds"], 5)
+        self.assertEqual((code, len(calls), first["status"], first["fits"]), (1, 1, "swap", False))
 
     def test_live_guard(self):
         for reason, now in (("timeout", QUIET), ("swap", dict(QUIET, swapins=9)), ("pressure", dict(QUIET, pressure_level=4))):

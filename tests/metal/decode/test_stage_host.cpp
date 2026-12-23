@@ -75,6 +75,7 @@ int main(int argc, char **argv) try {
     if (!weights::WeightStore::open(path, {path + ".f11", path + ".f11res"},
                                     weights::qwen4_moe_registry_spec(), store, e))
         throw std::runtime_error(e.format());
+    if (!store->use_uncached_reads(e)) throw std::runtime_error(e.format());
     ComputeError err;
     std::unique_ptr<Dispatcher> d;
     assert(Dispatcher::create("", "", d, err));

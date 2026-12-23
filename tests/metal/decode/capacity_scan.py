@@ -12,6 +12,7 @@ import time
 
 from capacity_model import budget, estimate, read_model
 from capacity_probe import SAMPLE_SECONDS, WIDTH, validate_prefill
+from vm_quiet import wait_for_vm_quiet
 
 CONTEXTS = (4096, 8192, 16384, 32768)
 REQUIRED = {"swapins", "swapouts", "swap_used_mb", "compressions", "pressure_level"}
@@ -311,6 +312,12 @@ def changed_inputs(args, report):
 
 def guard_probe(args, report, row, sample, growth):
     """Run one case, but only accept its verdict if it ran on the files the report identifies."""
+    if args.vm_quiet_seconds:
+        try:
+            row["vm_preflight"] = wait_for_vm_quiet(sample, args.vm_quiet_seconds)
+        except ValueError as exc:
+            row["error"] = str(exc)
+            return "vm_not_quiet"
     changed = changed_inputs(args, report)
     if not changed:
         print(f"starting context {row['context']} mtp {int(row['mtp'])} capacity {row['capacity']}", flush=True)

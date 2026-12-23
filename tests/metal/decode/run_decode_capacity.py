@@ -163,12 +163,16 @@ def main(argv=None):
     p.add_argument("--most-slots", type=int, default=0, help="skip the capacities above this")
     p.add_argument("--warm-positions", type=int, default=0, help="count the demand misses from this position on")
     p.add_argument("--warm-seconds", type=float, help="default 120 for --decode, 0 for --lib")
+    p.add_argument("--vm-quiet-seconds", type=int, default=0,
+                   help="wait for stable VM counters before each ABI probe (0 disables)")
     p.add_argument("--max-seconds", type=float, default=1800.0)
     p.add_argument("--args", default="")
     p.add_argument("--hog")
     p.add_argument("--hog-gib", type=float, default=0.0)
     p.add_argument("--json", type=Path, required=True)
     args = p.parse_args(argv)
+    if not 0 <= args.vm_quiet_seconds <= 600 or (args.vm_quiet_seconds and (not args.lib or args.plan_only)):
+        p.error("--vm-quiet-seconds needs a live --lib scan and accepts 0 to 600 seconds")
     if args.layer_prefill_bytes is not None and (not args.lib or not 0 < args.layer_prefill_bytes < 2**64):
         p.error("--layer-prefill-bytes requires --lib and a positive uint64 byte count")
     if args.expect_default and (not args.lib or len(args.capacities or []) != 1):

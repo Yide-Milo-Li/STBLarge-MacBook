@@ -11,7 +11,7 @@
 //                                 second also tells the draft rule how many drafts were right
 //   stbl_draft*                   an optional Qwen4 MTP layer sharing the cache
 //
-// stbl_open's expert_slots is the capacity of the expert cache (0: device and context default). At or above
+// stbl_open's expert_slots is the capacity of the expert cache (0: device default). At or above
 // the model's expert count every expert is loaded before stbl_open returns, and no step reads
 // one from the store afterwards; one line on stderr says how long that took.
 //
@@ -165,6 +165,9 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots) {
     if (!weights::WeightStore::open(ckpt, weights::StorePaths{ckpt + ".f11", ckpt + ".f11res"}, spec, m->store, werr)) {
         throw std::runtime_error("the weight store of " + ckpt + ": " + werr.format());
     }
+    const bool stream_weights = m5_pro_48g(m->disp->device_caps());
+    if (stream_weights && !m->store->use_uncached_reads(werr))
+        throw std::runtime_error("the weight store: " + werr.format());
     if (fixture) {
 #ifdef STBL_DECODE_FIXTURE
         std::string why;
@@ -205,6 +208,8 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots) {
     stream_config.sample_store = false;  // the staging has just verified the sample
     std::string why;
     if (!ExpertStream::open(*m->disp, *m->store, stream_config, m->stream, why)) throw std::runtime_error("the expert cache: " + why);
+    if (stream_weights)
+        fprintf(stderr, "stbl: uncached weight staging, %u expert slots, ctx %d\n", stream_config.capacity, ctx);
     if (stream_config.capacity == all) {
         LoadAllReport loaded;
         if (!m->stream->load_all(-1, loaded, why)) throw std::runtime_error("loading every expert: " + why);
