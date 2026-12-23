@@ -4,26 +4,36 @@ The [session runner](../../tests/metal/decode/run_suite_session.py) compares dra
 
 ## M5 Pro retest at `ab5826e`
 
-The [retest](phase5-m5pro-ab5826e.json) passed the automatic 32K scan and strict Check 2. Check 3 passed for output equality. Its first session failed strict timing on one of 26 runs.
+The [retest](phase5-m5pro-ab5826e.json) passed the automatic 32K scan and strict Check 2. The first Check 3 session failed strict timing on one run. A separate run of all 13 pairs passed strict timing together with the original short session and capacity report.
 
-The 48 GiB M5 Pro had just restarted and swap use was zero. The library opened 4,096 slots in every speed check and requested uncached weight reads. The runner waited for 15 seconds of stable VM counters before each cold process. The sample order, caps, pauses and timed intervals stayed the same.
+The 48 GiB M5 Pro had just restarted and swap use was zero. The library opened 4,096 slots in every speed check and requested uncached weight reads. The first session required 15 seconds of stable VM counters before each cold process. The confirmation used the same library, sample order, caps, pauses and timed intervals.
 
 | Check | Flagged runs | Verified drafts | Drafts off, tok/s | Drafts on, tok/s |
 | --- | ---: | ---: | ---: | ---: |
 | 2 | 0/8 | 1,172 | 21.262 | 24.122 |
-| 3, diagnostic | 1/26 | 12,706 | 20.072 | 22.642 |
+| 3, first session (diagnostic) | 1/26 | 12,706 | 20.072 | 22.642 |
+| 3, independent confirmation | 0/26 | 12,448 | 20.117 | 22.699 |
+
+The first session recorded 2,653 system-wide compressions during `tau-airline-113` with drafts off. The counters cannot identify which process caused them. No speed run recorded pageouts or swap activity.
+
+Before the confirmation the Mac stayed on AC for ten minutes with normal pressure, stable counters and zero swap use. Free memory stayed above 25 GiB. The runner then required `--vm-quiet-seconds 60` before each of the 26 cold starts. None recorded new compressions. The minimum sampled free memory across Check 3 rose from 9,610 to 38,404 pages of 16 KiB each. One passing session cannot establish how often the longer wait helps.
+
+Both full sessions produced 24,746 tokens per mode. Windows verified all 143 files in each manifest and reproduced both strict verdicts. The short session and capacity report were byte-identical between archives. All 34 ID files and their stored top-two logit arrays in each archive matched `f0a7f9b`. Check 1 matched all 256 generated IDs and the full FP32 logits across modes and revisions.
+
+### Throughput against `f0a7f9b`
 
 Check 2's maximum spread was 0.17% with drafts off and 0.25% with drafts on. The observed rates fell 6.0% and 8.3% from `f0a7f9b`. Without drafts, cache misses per token rose from 12.21 to 19.50 on `c-hashtable` and from 6.24 to 8.93 on `en-story`. The cold load logs showed nine seconds, up from eight in the earlier short session. The earlier timing was flagged, and the slot count, CRC policy, read mode and machine state changed together. This comparison cannot isolate their individual costs.
 
-The slowdown also appears in the 19 pairs where neither run had a flag. Each pair matches the check, sample, round, context and draft mode across revisions. The table gives each pair one vote, with throughput change calculated relative to `f0a7f9b`. The subset helps diagnose the cost of the smaller pool. It does not replace the verdict for either complete session.
+The confirmation averaged 6.6% less throughput with drafts off and 7.8% less with drafts on than the flagged full session at `f0a7f9b`. Throughput also fell in every pair where both runs had valid timing. The table matches each run to `f0a7f9b` by check, sample, round, context and draft mode. It weights each pair equally. Both archives contain the same Check 2 runs, so their pair counts overlap. These subsets help diagnose the cost of the smaller pool. They do not replace the verdicts for the complete sessions.
 
-| Context | Slots before and after | Drafts | Pairs | Mean change in misses per token | Mean change in tok/s |
-| --- | --- | --- | ---: | ---: | ---: |
-| Up to 16K | 5,120 to 4,096 | Off | 10 | +5.45 | −7.1% |
-| Up to 16K | 5,120 to 4,096 | On | 4 | +7.88 | −10.7% |
-| Above 16K | 4,096 in both | Both modes | 5 | +0.004 | −2.1% |
-
-The only flag in Check 3 came from 2,653 system-wide compressions during `tau-airline-113` with drafts off. None of the 34 speed runs recorded pageouts or swap activity. The same 13 pairs generated 24,746 tokens per mode. Windows checked the 143 files in the manifest and reproduced both timing verdicts. All 34 ID files and their stored top-two logit arrays matched `f0a7f9b`. Check 1 matched all 256 generated IDs and the full FP32 logits across modes and revisions.
+| Archive | Context | Slots before and after | Drafts | Pairs | Mean change in misses per token | Mean change in tok/s |
+| --- | --- | --- | --- | ---: | ---: | ---: |
+| First | Up to 16K | 5,120 to 4,096 | Off | 10 | +5.45 | −7.1% |
+| First | Up to 16K | 5,120 to 4,096 | On | 4 | +7.88 | −10.7% |
+| First | Above 16K | 4,096 in both | Both modes | 5 | +0.004 | −2.1% |
+| Confirmation | Up to 16K | 5,120 to 4,096 | Off | 10 | +5.45 | −6.6% |
+| Confirmation | Up to 16K | 5,120 to 4,096 | On | 4 | +7.89 | −10.7% |
+| Confirmation | Above 16K | 4,096 in both | Both modes | 6 | −0.027 | −1.6% |
 
 ## M5 Pro results at `f0a7f9b`
 

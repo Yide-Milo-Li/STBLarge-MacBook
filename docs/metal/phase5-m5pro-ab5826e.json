@@ -190,5 +190,77 @@
     "paired_with_capacity": 0,
     "paired_with_capacity_strict": 1
   },
-  "timing_note": "Check 2 passed strict timing. The full suite rates are diagnostic. The earlier comparison sessions at f0a7f9b failed strict timing."
+  "check3_confirmation": {
+    "archive": {
+      "sha256": "a705b9fa5fc1f0bd105ac9bea2e2f272bfb8d92b18df1468fe8cc20b3a0730ad",
+      "manifest_sha256": "e319e81b0c2498a6541613371d03ae35c3aaef7af43ac4dbb15e222541972131",
+      "files_verified": 143,
+      "report_sha256": "810ef147560cfd7eedc70d02cae86e2b3993d6a9855bdd66ad941959ddee8627"
+    },
+    "reused_check1_report_sha256": "b22b48447904d7c21a970a544931b1ff40e023c97882b3687582d31428df757d",
+    "reused_check2_session_sha256": "b424f051ea3f305fe4a6d6177821f5fab40fda55feec6ef5db559b9d663261e9",
+    "reused_capacity_report_sha256": "fd0efccf51a49adc13699a0992e78854a092fa3a845b6b6a8c6b2d9e37643604",
+    "idle_window": {
+      "samples": 21,
+      "seconds": 600.04,
+      "minimum_free_bytes": 27349483520,
+      "required_free_bytes": 24996151296,
+      "pressure_level": 1,
+      "swap_used_mb": 0
+    },
+    "requested_preflight_seconds": 60,
+    "session_sha256": "0e867ac5ca14660568957d7d3935b104be5c6c34f864d2105482143ece81051c",
+    "verified_drafts": 12448,
+    "timing_valid": true,
+    "flagged_runs": 0,
+    "mean_tok_s": {
+      "off": 20.117,
+      "on": 22.69884615384615
+    },
+    "least_free_pages": 38404,
+    "page_bytes": 16384,
+    "minimum_preflight_seconds": 60.271,
+    "runs": [
+      ["c-hashtable", 1, false, 1024, 0, 19.499, 20.9, 9, 0, 0, 0, 0, ""],
+      ["c-hashtable", 1, true, 1024, 813, 25.176, 23.12, 9, 0, 0, 0, 0, ""],
+      ["py-lru", 1, false, 1024, 0, 19.128, 22.9, 9, 0, 0, 0, 0, ""],
+      ["py-lru", 1, true, 1024, 786, 22.924, 25.71, 9, 0, 0, 0, 0, ""],
+      ["en-story", 1, false, 815, 0, 23.033, 8.04, 9, 0, 0, 0, 0, ""],
+      ["en-story", 1, true, 815, 314, 23.279, 9.41, 9, 0, 0, 0, 0, ""],
+      ["zh-essay", 1, false, 746, 0, 22.762, 7.08, 9, 0, 0, 0, 0, ""],
+      ["zh-essay", 1, true, 746, 265, 22.366, 8.1, 9, 0, 0, 0, 0, ""],
+      ["chat", 1, false, 462, 0, 21.983, 10.62, 9, 0, 0, 0, 0, ""],
+      ["chat", 1, true, 462, 233, 23.762, 11.72, 9, 0, 0, 0, 0, ""],
+      ["bfcl-simple_python_0", 1, false, 53, 0, 19.374, 22.48, 9, 0, 0, 0, 0, ""],
+      ["bfcl-simple_python_0", 1, true, 53, 47, 24.94, 24.69, 9, 0, 0, 0, 0, ""],
+      ["bfcl-multiple_0", 1, false, 138, 0, 15.813, 32.97, 9, 0, 0, 0, 0, ""],
+      ["bfcl-multiple_0", 1, true, 138, 108, 22.186, 34.99, 9, 0, 0, 0, 0, ""],
+      ["bfcl-parallel_0", 1, false, 83, 0, 19.052, 23.77, 9, 0, 0, 0, 0, ""],
+      ["bfcl-parallel_0", 1, true, 83, 70, 25.794, 26.37, 9, 0, 0, 0, 0, ""],
+      ["tau-airline-113", 1, false, 4906, 0, 19.589, 17.97, 9, 0, 0, 0, 0, ""],
+      ["tau-airline-113", 1, true, 4906, 3128, 21.877, 19.92, 9, 0, 0, 0, 0, ""],
+      ["lbv2-66f39aa7", 1, false, 512, 0, 18.492, 20.66, 9, 0, 0, 0, 0, ""],
+      ["lbv2-66f39aa7", 1, true, 512, 198, 18.638, 22.67, 9, 0, 0, 0, 0, ""],
+      ["lbv2-66fcf2f2", 1, false, 512, 0, 17.469, 25.18, 9, 0, 0, 0, 0, ""],
+      ["lbv2-66fcf2f2", 1, true, 512, 338, 18.993, 28.18, 9, 0, 0, 0, 0, ""],
+      ["lbw-en-98", 1, false, 8192, 0, 23.097, 6.31, 9, 0, 0, 0, 0, ""],
+      ["lbw-en-98", 1, true, 8192, 3714, 23.268, 7.46, 9, 0, 0, 0, 0, ""],
+      ["lbw-zh-95", 1, false, 6279, 0, 22.23, 7.85, 9, 0, 0, 0, 0, ""],
+      ["lbw-zh-95", 1, true, 6279, 2434, 21.882, 9.09, 9, 0, 0, 0, 0, ""]
+    ],
+    "matches_first_session_id_and_top_files": 26,
+    "matches_f0a7f9b_id_and_top_files": 26,
+    "offline_exit_codes": {
+      "capacity": 0,
+      "short": 0,
+      "short_strict": 0,
+      "full": 0,
+      "full_strict": 0,
+      "paired": 0,
+      "paired_strict": 0,
+      "paired_with_capacity": 0,
+      "paired_with_capacity_strict": 0
+    }
+  },
+  "timing_note": "The first Check 3 session failed strict timing. The confirmation passed with the original Check 2 session and 32K scan. The reference sessions at f0a7f9b failed strict timing."
 }
