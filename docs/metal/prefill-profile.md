@@ -36,6 +36,8 @@ Each trace line gives one submission's dispatch count and host encode, commit, w
 
 For layer-wise traces, `rank_swiglu` counts one dispatch per routed pair and `batch_swiglu` counts one per completed routed batch. The checker compares the active stage with the requested switch and checks the dispatch count against the job count or `routed_batches`. The `routed` stage holds the projections and their host setup. A rebuilt attempt contributes no extra batch.
 
+With `--switch pipeline`, the candidate trace must show at least one successful early lease acquisition (`ahead_leases`). The checker rejects a sequential fallback or an input too short to exercise the pipeline. `deferred_leases` counts early attempts that had to wait until the current lease was released. An early lease can consist entirely of hits. Measure exposed read wait separately to assess I/O overlap.
+
 ## Read the results
 
 Native timing uses the shared Metal benchmark lock, suite host checks, a clean checkout, AC power and a 60-second VM preflight before each worker. OS file cache state is uncontrolled. The checkpoint identity combines the config and store manifest hashes with a metadata fingerprint of the files, avoiding a full read of the weights. Keep the entire session directory private, including logs. A failed or flagged timing stops the sweep. Keep its evidence and rerun the sequence in a fresh directory.

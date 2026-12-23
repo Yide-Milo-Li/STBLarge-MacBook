@@ -348,6 +348,15 @@ class Profile(unittest.TestCase):
             check.activation_trace(dict(stages, rank_swiglu={"dispatches": 32}), True, 4, 32)
         check.activation_trace({"rank_swiglu": {"dispatches": 32}}, False, 4, 32)
 
+    def test_pipeline_trace(self):
+        observed = dict(ahead_leases=3, deferred_leases=1)
+        check.pipeline_trace(observed, True, 8)
+        check.pipeline_trace(dict(ahead_leases=0, deferred_leases=0), False, 8)
+        for counts, enabled in ((observed, False), (dict(ahead_leases=0, deferred_leases=4), True),
+                                (dict(ahead_leases=6, deferred_leases=2), True)):
+            with self.assertRaisesRegex(ValueError, "lease"):
+                check.pipeline_trace(counts, enabled, 8)
+
     def test_trace(self):
         path = self.out / "trace"
         stages = {name: dict(encode_us=1, dispatches=1) for name in

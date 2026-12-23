@@ -1,11 +1,11 @@
-.PHONY: test-layer-prefill
-test-layer-prefill: $(DENSE_KERNELS) $(FORWARD_KERNELS) | $(BUILD)
+.PHONY: test-layer-prefill test-prefill-pipeline
+test-layer-prefill test-prefill-pipeline: $(DENSE_KERNELS) $(FORWARD_KERNELS) | $(BUILD)
 	test -n "$(CKPT)"
 	$(CXX) $(FLAGS) -DSTBL_DECODE_FIXTURE $(if $(MOCK_DISPATCHER),$(MOCK_FLAGS),-fobjc-arc) \
-	    $(TEST)/test_layer_prefill.cpp $(DECODER) \
+	    $(TEST)/$(subst -,_,$@).cpp $(DECODER) \
 	    $(if $(MOCK_DISPATCHER),"$(MOCK_DISPATCHER)",../compute/dispatcher.mm -framework Foundation -framework Metal) \
-	    -o "$(BUILD)/test_layer_prefill"
-	$(if $(MOCK_DISPATCHER),MOCK_KERNEL_SHA=1) "$(BUILD)/test_layer_prefill" $(DENSE_KERNELS) "$(CKPT)"
+	    -o "$(BUILD)/$(subst -,_,$@)"
+	$(if $(MOCK_DISPATCHER),MOCK_KERNEL_SHA=1) "$(BUILD)/$(subst -,_,$@)" $(DENSE_KERNELS) "$(CKPT)"
 
 PREFILL_BATCH := $(TEST)/test_prefill_batch.cpp $(MODEL)/routed_plan.cpp $(COMMON)
 .PHONY: test-prefill-batch test-prefill-batch-sanitize test-prefill-batch-device

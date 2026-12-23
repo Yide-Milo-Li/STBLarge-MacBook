@@ -80,6 +80,14 @@ def activation_trace(stages, packed, batches, jobs):
             stages[expected]["dispatches"] == (batches if packed else jobs), "wrong routed SwiGLU path or count")
 
 
+def pipeline_trace(summary, enabled, batches):
+    ahead = count(summary["ahead_leases"])
+    deferred = count(summary["deferred_leases"])
+    # At least the first lease is acquired synchronously. A lease can feed several batches.
+    require(ahead + deferred < batches and (ahead > 0 if enabled else ahead + deferred == 0),
+            "no evidence for the requested lease schedule")
+
+
 def trace_summary(path, case, model, pf, readers):
     totals, kinds, gpu = Counter(), Counter(), Counter()
     summary = None
@@ -115,6 +123,7 @@ def trace_summary(path, case, model, pf, readers):
     stages = summary["stages"]
     if layer:
         batches = count(summary["routed_batches"], 1, totals["submissions"])
+        pipeline_trace(summary, pf["settings"]["STBL_METAL_PREFILL_PIPELINE"] == "1", batches)
         activation_trace(stages, pf["settings"]["STBL_METAL_PREFILL_BATCH_SWIGLU"] == "1",
                          batches, n * model["layers"] * model["top_k"])
     require({"routed", "head", "vocabulary", "router_shared", "gdn", "qsa", "ple"} <= stages.keys() and
