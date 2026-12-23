@@ -422,7 +422,12 @@ class Doctor:
         if cut:
             return self.add("FAIL", "model", f"{len(cut)} shards end early: {'; '.join(cut[:3])}",
                             "download those files again (a stopped download leaves them short)"), None
-        self.add("ok", "model", f"{t} at {path}: {len(shards)} shards whole (their headers' sizes)")
+        whole = f"{t} at {path}: {len(shards)} shards whole (their headers' sizes)"
+        doubt = cli.unconfirmed_revision(path, v) if on_metal and t in backends.METAL["models"] else None
+        if doubt:  # its copies are still looked at: settling the revision leaves files that match as they are
+            self.add("FAIL", "model", f"{whole}. {doubt[0]}", doubt[1])
+        else:
+            self.add("ok", "model", whole)
         return path, (t, v, shards)
 
     def copies(self, path, t, v):
