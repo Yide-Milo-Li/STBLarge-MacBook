@@ -1,0 +1,116 @@
+"""Exercise the real entry points with the CPU library and check trace failures."""
+
+from copy import deepcopy
+from io import BytesIO
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import prefill_latency as probe
+
+
+class Latency(unittest.TestCase):
+    def test_skipped_token_length(self):
+        def encode_ids(messages):
+            text = messages[0]["content"]
+            # A tokenizer that jumps from 127 to 129 inside a word.
+            words = 0
+            while text.endswith(" a"):
+                words += 1
+                text = text[:-2]
+            return range(2 * len(text) + 1 + words)
+
+        result = probe.make_prompt(SimpleNamespace(encode_ids=encode_ids), "prose", 128)
+        self.assertEqual(len(encode_ids([probe.user(result)])), 128)
+
+    def test_frontends(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = subprocess.check_output([sys.executable, "-B", probe.__file__, "--mock", "--mtp", "1", "--mix", "code"],
+                                           env=dict(os.environ, TMPDIR=tmp), timeout=180)
+            self.assertEqual(os.listdir(tmp), [])
+        result = json.loads(data)
+        self.assertTrue(result["completed"])
+        self.assertEqual(result["backend"], "mock")
+        runs = {run["name"]: run for run in result["runs"]}
+        self.assertEqual(len(runs), 12)
+        for run in runs.values():
+            self.assertEqual(run["exit"], 0)
+            self.assertTrue(run["draft"])
+            for turn in run["turns"]:
+                self.assertTrue(all(c["metal"] is None for c in turn["calls"]))
+                self.assertEqual(turn["prompt_tokens"], turn["new_tokens"] + turn["cached_tokens"] + turn["unfed_tokens"])
+                if turn["case"] == "cancel":
+                    self.assertGreaterEqual(turn["cancel_ready_s"], turn["cancel_engine_s"])
+                else:
+                    self.assertLessEqual(turn["ttft_s"], turn["first_text_s"])
+        for name in ("run", "chat", "chat-zero", "http-json", "http-json-three", "http-stream", "http-stream-three"):
+            row, = runs[name]["turns"]
+            self.assertEqual(row["new_tokens"], 1024)
+            self.assertEqual(len(row["continuation_logits_sha256"]), 3)
+            self.assertEqual(row["calls"][0]["length"] == 512, name in ("chat", "http-stream-three"))
+        for mode in ("chat", "http"):
+            cut, recovered, *_ = runs[f"{mode}-cancel-pieces"]["turns"]
+            self.assertEqual((cut["ids"], cut["ttft_s"], cut["pending"]), ([], None, 513))
+            self.assertEqual(recovered["cached_tokens"], 512)
+            whole = runs[f"{mode}-cancel-whole"]["turns"][0]
+            self.assertEqual((len(whole["ids"]), whole["unfed_tokens"]), (1, 0))
+        rows = {row["case"]: row for row in runs["http-sessions"]["turns"]}
+        self.assertTrue(rows["live"]["history_state_sha256"])
+        self.assertEqual(rows["live"]["history_state_sha256"], rows["restored"]["history_state_sha256"])
+        new, hit = rows["prefix-new"], rows["prefix-hit"]
+        self.assertEqual(new["new_tokens"] - new["reported_prefill"], hit["cached_tokens"])
+        self.assertEqual(hit["new_tokens"], new["reported_prefill"])
+        self.assertEqual(rows["prefix-changed"]["cached_tokens"], 0)
+        for key in ("logits_sha256", "continuation_logits_sha256", "ids", "position", "prompt_sha256"):
+            mutated = dict(rows["restored"], **{key: None})
+            with self.assertRaisesRegex(AssertionError, key):
+                probe.same(rows["live"], mutated)
+
+    def test_heartbeat_is_not_text(self):
+        class Response(BytesIO):
+            status, chunked = 200, True
+            headers = SimpleNamespace(get_content_type=lambda: "text/event-stream")
+
+        def event(content, finish=None, **extra):
+            delta = dict(content=content)
+            if not content and not finish:
+                delta["role"] = "assistant"
+            record = dict(choices=[dict(delta=delta, finish_reason=finish)], **extra)
+            return b"data: " + json.dumps(record).encode() + b"\n\n"
+
+        data = (b": keep-alive\n\n" + event("") + event("a") + event("b") + event("", "length", stbl=dict(ids=[1, 2]))
+                + b'data: {"choices":[],"usage":{"completion_tokens":2}}\n\ndata: [DONE]\n\n')
+        response = Response(data)
+        # Count bytes consumed at the first timestamp, independent of scheduler timing.
+        with patch.object(probe, "monotonic", response.tell):
+            text, first, _, _ = probe.streamed(response, 1)
+        self.assertEqual(text, "ab")
+        self.assertEqual(first, data.index(event("b")))
+
+    def test_inconsistent_turn(self):
+        row = dict(prompt=[1, 2], cached_tokens=0, calls=[dict(offset=0, length=2, start=1, end=2)],
+                   how="fresh", reported_prefill=2, start=1, first=3, end=4, position=2,
+                   ids=[4], logits_sha256="a", continuation_logits_sha256=[], content="b")
+        probe.check_turn(deepcopy(row), [1, 2], 0, 5, 4, "b")
+        for changes in (dict(prompt=[1, 3]), dict(cached_tokens=1), dict(reported_prefill=1),
+                        dict(first=1), dict(position=1), dict(content="x")):
+            with self.assertRaises(AssertionError):
+                probe.check_turn(deepcopy(row | changes), [1, 2], 0, 5, 4, "b")
+
+    def test_host_flags(self):
+        counters = dict(compressions=0, swapins=0, swapouts=0, swap_used_mb=0, pageouts=0, pressure_level=1)
+        host = dict(power="AC", thermal_warning=False, revision="a")
+        run = dict(preflight=dict(end=counters), vm_end=counters.copy(), host=host, host_end=host.copy())
+        self.assertEqual(probe.host_flags(run), [])
+        run["vm_end"].update(swapouts=1, pressure_level=2)
+        run["host_end"].update(power="battery", thermal_warning=None)
+        self.assertCountEqual(probe.host_flags(run), ["pressure", "swapouts", "power", "thermal"])
+
+
+if __name__ == "__main__":
+    unittest.main()
