@@ -39,8 +39,8 @@ framework, the benchmark lock, AC power, a quiet host and a 60-second VM
 preflight before each process. The only execution evidence here is from WSL.
 
 The runner removes inherited `STBL_*`, `MTL_*` and `METAL_*` settings in the
-child. It uses this checkout's shaders, forces the chunked engine control by default, and sets
-`STBL_DSPARK` from `--mtp 0` or `--mtp 1`. For a candidate, add
+child. It uses this checkout's shaders, forces the chunked engine control by
+default, and sets `STBL_DSPARK` from `--mtp 0` or `--mtp 1`. For a candidate, add
 `--layer-bytes 67108864` for 64 MiB or give a different budget in decimal
 bytes. A native call longer than eight positions must show valid layer spans
 when requested. Check the per-call span count, capacity, scratch bytes,
@@ -101,17 +101,16 @@ parsed completion after trimming outer whitespace. A text match alone says
 nothing about logit equality.
 
 Session checks compare the server's serialized history checkpoint before
-generation. So do the HTTP cancellation checks, between the resumed and the
-clean turn of one process. With MTP off they also compare the entire saved state after
-continuation. With MTP on, [the draft rule](../../stbl/metal/engine/draft_rule.h)
+generation. The HTTP cancellation checks do the same for the resumed and the
+clean turn of one process. With MTP off the session checks also compare the
+entire saved state after continuation. With MTP on, [the draft rule](../../stbl/metal/engine/draft_rule.h)
 stores measured times in the state, so two live decode passes can produce
 different state bytes. Use the [fixed-draft ABI check](../../tests/metal/decode/test_layer_prefill.py)
 for that comparison.
 
 Treat these instrumented timings as application diagnostics. The observer
 adds work, including logit hashing during decode and state hashing at the end
-of a turn. `completed` records that the
-checks ran to completion. It gives no speed verdict. Discard timing comparisons
+of a turn. `completed` records that the checks ran to completion. It gives no speed verdict. Discard timing comparisons
 with host flags, a missing revision or changed inputs. The VM samples bracket
 each process and can miss transient pressure. Compare clean control and
 candidate reports in both orders, one mix, context and MTP mode at a time.
