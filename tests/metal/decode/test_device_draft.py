@@ -186,7 +186,7 @@ def main():
         os.environ.update(STBL_DSPARK="1", STBL_METAL_ANY_SHAPE="1")
         check(bind(args.lib), args.ckpt, ids, args.all_keeps)
         if args.cli:
-            from test_draft_entry import PRICES, Tok, run_cli, run_module
+            from test_draft_entry import PRICES, Tok, check_bounds, cli, run_cli, run_module
 
             # The synthetic checkpoint has no tokenizer. Only its ID codec and
             # chat format are replaced. All reads and predictions use the library.
@@ -202,7 +202,10 @@ def main():
                 for flags in (["--spec"], ["--spec", "--conf", "0"]):
                     result = run(flags, PRICES)
                     assert all(a.tobytes() == b.tobytes() for a, b in zip(baseline, result))
-            print("PASS run.py IDs and logit bits with fixed and lazy drafts")
+                check_bounds(lambda flags, env, tokens, ctx: cli(
+                    Path(tmp), str(args.lib.resolve()), flags, env if flags else {"STBL_DSPARK": "0"},
+                    checkpoint=args.ckpt.resolve(), vocab=128, tokens=tokens, ctx=ctx), contexts=(3, 8, 14))
+            print("PASS run.py IDs and logit bits with fixed and lazy drafts, up to the end of the context")
     print("PASS Metal draft ABI, lazy prices, conditional fit and session restore")
 
 

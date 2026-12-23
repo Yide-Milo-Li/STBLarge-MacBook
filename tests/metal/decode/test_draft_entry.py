@@ -20,6 +20,7 @@ import serve
 # initialized fixture always exercises nonempty blocks, even under load.
 PRICES = dict(STBL_CONF_DYN_VER="0", STBL_VPRIOR_AS="0.1,0.00001", STBL_VCOST_CARRY="0")
 PROMPT = [10, 11, 12]
+FIXED, CAP3 = ["--spec", "--conf", "0"], dict(PRICES, STBL_MTP_DRAFTS="3")
 
 
 def check_rounds(root, build, sim):
@@ -35,23 +36,81 @@ def check_rounds(root, build, sim):
     assert r["main_misses"] and r["draft_misses"]
 
 
-def run_cli(root, lib, options, env, *, checkpoint=None, vocab=96):
+def cli(root, lib, options, env, *, checkpoint=None, vocab=96, tokens=6, ctx=4096):
+    """One run of run.py: its token IDs, logits and passes."""
     path = root / "sample.npz"
-    argv = ["run.py", str(path), "--prompt", "test", "--tokens", "6", "--model", str(checkpoint or root), *options]
+    argv = ["run.py", str(path), "--prompt", "test", "--tokens", str(tokens), "--ctx", str(ctx),
+            "--model", str(checkpoint or root), *options]
     fmt = SimpleNamespace(encode_ids=lambda *args: PROMPT)
     with patch.dict(os.environ, env), patch.object(run_module.backends, "choose", return_value=lib), patch.object(sys, "argv", argv), \
             patch.object(run_module.model_registry, "Format", return_value=fmt), patch.object(run_module, "raise_memlock"):
         run_module.main()
-    assert check_arrays(path, 6)["logits"]["shape"] == [6, vocab]
     with np.load(path) as data:
-        passes = json.loads(str(data["passes"]))
-        if options:
-            assert any(p[1] > p[2] for p in passes), passes
-            if "--conf" in options:
-                assert all(p[1] == 7 for p in passes)
-            if "STBL_DRAFT_ALT" in env:
-                assert all(len(p[3]) == 3 and all(0 <= t < vocab for t in p[3]) for p in passes)
-        return data["ids"], data["logits"]
+        ids, logits, passes = data["ids"], data["logits"], json.loads(str(data["passes"]))
+    assert check_arrays(path, len(ids))["logits"]["shape"] == [len(ids), vocab]
+    return ids, logits, passes
+
+
+def run_cli(root, lib, options, env, **kwargs):
+    ids, logits, passes = cli(root, lib, options, env, **kwargs)
+    assert len(ids) == 6
+    if options:
+        assert any(p[1] > p[2] for p in passes), passes
+        if "--conf" in options:
+            assert all(p[1] == 7 for p in passes)
+        if "STBL_DRAFT_ALT" in env:
+            vocab = logits.shape[1]
+            assert all(len(p[3]) == 3 and all(0 <= t < vocab for t in p[3]) for p in passes)
+    return ids, logits
+
+
+def check_bounds(run, contexts=(3, 8, 10, 11, 14)):
+    """Replies that exactly fill their context: drafts change neither the output nor where it stops.
+
+    run(options, env, tokens, ctx) is cli() on one checkpoint. With the three prompt tokens the contexts leave no
+    position, five, one too few for the widest forward, exactly enough, and enough for several rounds of drafts.
+    """
+    modes = [(["--spec"], PRICES), (FIXED, PRICES), (["--spec"], CAP3), (FIXED, CAP3),
+             (["--spec"], dict(CAP3, STBL_DRAFT_ALT="1"))]
+
+    def same(actual, serial):
+        return all(a.shape == b.shape and a.tobytes() == b.tobytes() for a, b in zip(actual[:2], serial[:2]))
+
+    for ctx in contexts:
+        tokens = ctx - len(PROMPT) + 1  # the last token is never fed
+        serial = run([], {}, tokens, ctx)
+        assert len(serial[0]) == tokens
+        for options, env in modes:
+            actual, cap = run(options, env, tokens, ctx), int(env.get("STBL_MTP_DRAFTS", 7))
+            passes, room = actual[2], ctx - len(PROMPT)
+            assert same(actual, serial), (ctx, options, env)
+            assert bool(passes) == (tokens > 1)
+            assert any(p[1] for p in passes) == (room >= 8), (ctx, options, passes)
+            for conf, drafts, kept, *alt in passes:
+                drafted = room >= 8  # the widest forward: no draft head runs with less
+                assert drafts <= (cap if drafted else 0) and drafts < room, (ctx, options, passes)
+                if options == FIXED:
+                    assert drafts == cap * drafted
+                if alt:
+                    assert len(alt[0]) == cap * drafted
+                room -= kept + 1
+
+    # The last serial run is the longest. End it at the token whose first occurrence comes last.
+    ids = serial[0].tolist()
+    stop = max(map(ids.index, ids))
+    with patch.object(Tok, "eos_ids", {ids[stop]}):
+        for options, env in [([], {}), *modes]:
+            ended = run(options, env, tokens, ctx)
+            assert same(ended, [a[:stop + 1] for a in serial[:2]]), (options, env, ended[0])
+
+    # One token more than the context holds is an error with drafts as without.
+    for options, env in [([], {}), *modes]:
+        try:
+            run(options, env, 7, 8)
+        except SystemExit as e:
+            assert str(e).startswith("stbl: ")
+        else:
+            raise AssertionError(f"{options} ran past its context")
 
 
 def suite(root, lib, name, turns, spec):
@@ -144,13 +203,14 @@ def main(build, sim):
                              (["--spec"], dict(PRICES, STBL_CONF_MARGIN="0", STBL_QW_MTP_HNORM="1"))):
             actual = run_cli(root, lib, options, env)
             assert len(actual[0]) > 1 and all(np.array_equal(a, b) for a, b in zip(actual, baseline))
+        check_bounds(lambda options, env, tokens, ctx: cli(root, lib, options, env, tokens=tokens, ctx=ctx))
         for name, turns in (("one", [PROMPT]), ("two", [list(range(16)), [13, 14]])):
             assert suite(root, lib, name, turns, False) == suite(root, lib, name, turns, True)
         expected = server(root, lib, "off")
         for mode in ("default", "priced"):
             assert server(root, lib, mode) == expected
             assert run_module.c_env("STBL_VPRIOR_AS") is None
-    print("PASS host draft CLI logits, two suite samples, default server, session switch and seeded sampling")
+    print("PASS host draft CLI logits, context bounds, two suite samples, default server, session switch and seeded sampling")
 
 
 if __name__ == "__main__":
