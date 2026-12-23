@@ -23,7 +23,8 @@ public:
     std::vector<reference::DraftPrediction> draft(const std::vector<int64_t> &history, int token,
                                                   const stbl::metal::engine::VerifyPrice *price);
     // Call once on rollback of the matching verification block (anchor included).
-    void verdict(size_t keep);
+    // matched: the leading drafts that were right, keep - 1 when not given.
+    void verdict(size_t keep, std::optional<size_t> matched = {});
     uint64_t hits() const;
     uint64_t misses() const;
 

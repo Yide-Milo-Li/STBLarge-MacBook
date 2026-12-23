@@ -166,8 +166,11 @@ void stbl_draft_alt(const stbl_model *m, int *out) {
 int stbl_rollback(stbl_model *m, int keep) {
     return checked(m, [&] { return m->decoder.rollback(keep, m->error) ? 0 : -1; });
 }
-int stbl_rollback_path(stbl_model *m, int keep, int leaf, int, int) {
-    return leaf ? -1 : stbl_rollback(m, keep);
+int stbl_rollback_path(stbl_model *m, int keep, int leaf, int k, int) {
+    return checked(m, [&] {
+        if (leaf) throw std::runtime_error("STBL_QW_LEAF is unavailable on Metal");
+        return m->decoder.rollback(keep, m->error, size_t(k)) ? 0 : -1;
+    });
 }
 
 void stbl_reset(stbl_model *m) {

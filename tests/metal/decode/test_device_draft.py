@@ -9,6 +9,7 @@ import tempfile
 from unittest.mock import patch
 
 from check_forward import bind
+import test_draft_outcome
 
 
 def check(lib, ckpt, ids, all_keeps):
@@ -185,6 +186,7 @@ def main():
                 del os.environ[key]
         os.environ.update(STBL_DSPARK="1", STBL_METAL_ANY_SHAPE="1")
         check(bind(args.lib), args.ckpt, ids, args.all_keeps)
+        test_draft_outcome.check(bind(args.lib), args.ckpt, ids)
         if args.cli:
             from test_draft_entry import PRICES, Tok, run_cli, run_module
 

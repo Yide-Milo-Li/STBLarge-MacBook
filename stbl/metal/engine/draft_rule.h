@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -78,16 +79,27 @@ public:
         return true;
     }
 
+    // Whether a verified round of `drafts` can keep `keep` positions, the
+    // anchor included, when its first `matched` drafts were right. Fewer than
+    // matched + 1 is a cut (token cap, end or stop token, thinking budget).
+    static bool consistent(size_t drafts, size_t keep, size_t matched) {
+        return matched <= drafts && keep <= matched + 1;
+    }
+
     // Labels are conditional on all earlier drafts matching. Never train on
-    // hypothetical positions past the first rejection.
-    void finish(const std::vector<float> &margins, size_t keep, double elapsed) {
-        if (keep > margins.size() + 1 || !std::isfinite(elapsed) || elapsed < 0)
+    // hypothetical positions past the first rejection. A cut keeps fewer tokens
+    // than the verify confirmed, so the labels follow `matched` and the rate
+    // follows `keep`. Without `matched` the round is taken as not cut.
+    void finish(const std::vector<float> &margins, size_t keep, double elapsed,
+                std::optional<size_t> matched = {}) {
+        const size_t right = matched.value_or(keep ? keep - 1 : 0);
+        if (!consistent(margins.size(), keep, right) || !std::isfinite(elapsed) || elapsed < 0)
             throw std::invalid_argument("invalid draft verdict");
         if (config_.calibrate && config_.margin && keep && !margins.empty()) {
-            for (size_t i = 0; i < std::min(keep, margins.size()); ++i) {
+            for (size_t i = 0; i < std::min(right + 1, margins.size()); ++i) {
                 // Bound the bin conversion in DraftCal even for extreme BF16 logits.
                 const double v = margins[i];
-                if (v >= 0 && v < 1e9) cal_.add(v, i + 1 < keep);
+                if (v >= 0 && v < 1e9) cal_.add(v, i < right);
             }
             cal_.fit();
         }

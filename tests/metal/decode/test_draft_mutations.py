@@ -16,7 +16,9 @@ CASES = (
     ("routing", REF, "route_sink(1, 0,", "route_sink(0, 0,"),
     ("margin", MTP, "p.margin = best - second;", "p.margin = 1 + best - second;"),
     ("decision", RULE, "if (!(next < r.best))", "if (next < r.best)"),
-    ("labels", RULE, "cal_.add(v, i + 1 < keep);", "cal_.add(v, i < keep);"),
+    ("labels", RULE, "cal_.add(v, i < right);", "cal_.add(v, i <= right);"),
+    ("cut labels", RULE, "matched.value_or(keep ? keep - 1 : 0);", "keep ? keep - 1 : 0;"),
+    ("cut outcome", REF, "a.options.now() - a.round_start, matched);", "a.options.now() - a.round_start);"),
     ("reload", REF, "m.mtp->rule = a.rule;", "m.mtp->rule.reset();"),
     # The draft layer past its feedback, and the two options no small fixture reaches by itself.
     ("stream norm", REF, "hc_norm(options.norm_per_stream ? s : flat, h.data(), norm_h", "hc_norm(flat, h.data(), norm_h"),
@@ -32,7 +34,7 @@ CASES = (
     ("calibration", RULE, "if (config_.calibrate && config_.margin &&", "if (config_.margin &&"),
     # What the decoder hands the rule and when it lets go of it.
     ("flush time", REF, "a.rule.start(*price, a.options.now() - a.round_start);", "a.rule.start(*price, 0);"),
-    ("round time", REF, "a.rule.finish(a.margins, keep, a.options.now() - a.round_start);", "a.rule.finish(a.margins, keep, 0);"),
+    ("round time", REF, "a.rule.finish(a.margins, keep, a.options.now() - a.round_start, matched);", "a.rule.finish(a.margins, keep, 0, matched);"),
     ("blind time", REF, "if (!a.options.rule.margin) a.rule.observe(k, elapsed);", "if (!a.options.rule.margin) a.rule.observe(k, 0);"),
     ("blind stop", REF, "!a.options.rule.margin && !a.rule.worth(round, 0, 0)) break;", "!a.options.rule.margin) a.rule.worth(round, 0, 0);"),
     ("fixed block", REF, "if (price) a.round_pos = m.pos;", "a.round_pos = m.pos;"),

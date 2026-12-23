@@ -98,6 +98,13 @@ test-draft-experiment: $(BUILD)/host_draft.so $(BUILD)/test_host_decode
 	$(BUILD)/test_host_decode --draft "$(BUILD)/draft-experiment"
 	python3 -B $(TEST)/test_draft_experiment.py --lib "$(BUILD)/host_draft.so" --ckpt "$(BUILD)/draft-experiment"
 
+# What a rollback teaches the draft rule. test_device_draft.py runs the same check on the device library.
+.PHONY: test-draft-outcome
+test-draft-outcome: $(BUILD)/host_draft.so $(BUILD)/test_host_decode
+	mkdir -p "$(BUILD)/draft-outcome"
+	$(BUILD)/test_host_decode --draft "$(BUILD)/draft-outcome"
+	python3 -B $(TEST)/test_draft_outcome.py --lib "$(BUILD)/host_draft.so" --ckpt "$(BUILD)/draft-outcome"
+
 # The ordered host reference of the dense operations and the whole-token host decode.
 test-reference: $(BUILD)/test_dense_ref $(BUILD)/test_host_decode $(BUILD)/host_decode
 	$(BUILD)/test_dense_ref
@@ -377,5 +384,5 @@ include $(TEST)/prefill.mk
 include $(TEST)/forward_f11_columns.mk
 
 .PHONY: test-phase5-host
-test-phase5-host: test-host test-reference test-prefill test-draft-entry test-draft-experiment \
+test-phase5-host: test-host test-reference test-prefill test-draft-entry test-draft-experiment test-draft-outcome \
     test-server-entry test-server-http test-capacity-script test-suite-entry test-suite-session test-suite-check3
