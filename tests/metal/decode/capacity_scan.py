@@ -256,6 +256,8 @@ def run_probe(args, report, row, sample, growth):
               growth_whole_run=growth(first, end), growth_after_warm=growth(warm, end) if warm else None)
     late = alarm(previous, end, warm)
     if proc.returncode:
+        # The M5 Pro library logs its settings at open. That line explains no exit.
+        stderr = re.sub(r"(?m)^stbl: uncached weight staging, .*$", "", stderr)
         for path in (args.ckpt, args.ids, args.lib, Path.home()):
             stderr = stderr.replace(str(Path(path).absolute()), "<path>")
         row["error"] = stderr.strip()[-1000:] or f"probe exit {proc.returncode}"

@@ -494,6 +494,13 @@ class ScanTests(unittest.TestCase):
                 row = report["runs"][0]
                 self.assertEqual((code, row["status"], row["fits"]), (1, status, fits))
 
+    def test_open_notice_is_not_an_error(self):
+        # The M5 Pro library writes this line at every open, also for a worker the supervisor then stops.
+        notice = "stbl: uncached weight staging, 4096 expert slots, ctx 32768\n"
+        for more, error in (("", "probe exit -9"), ("context full", "context full")):
+            _, _, report = self.invoke("--capacities", "144", error=notice + more, exit_code=-9)
+            self.assertEqual(report["runs"][0]["error"], error)
+
     def test_no_escalation(self):
         for failure, params in (
                 ("pressure", dict(counters=[dict(QUIET, pressure_level=2)])),
