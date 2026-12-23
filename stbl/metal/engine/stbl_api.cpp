@@ -7,7 +7,8 @@
 //   stbl_vocab, stbl_error, stbl_stats, stbl_timing, stbl_prefetch, stbl_lookahead
 //   stbl_reset, stbl_pos, stbl_state_*, stbl_cache_*, stbl_head_screen_mode
 //   stbl_rollback, stbl_rollback_path      keep a prefix of the last verification block; a block of
-//                                 one position runs as stbl_step does and cannot be dropped
+//                                 one position runs as stbl_step does and cannot be dropped. The
+//                                 second also tells the draft rule how many drafts were right
 //   stbl_draft*                   an optional Qwen4 MTP layer sharing the cache
 //
 // stbl_open's expert_slots is the capacity of the expert cache (0: device and context default). At or above
@@ -33,6 +34,7 @@
 #include <algorithm>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -52,6 +54,7 @@ namespace {
 using namespace stbl::metal::compute;
 using namespace stbl::models::qwen4_moe::metal;
 namespace weights = stbl::metal::weights;
+using stbl::metal::engine::DraftRule;
 using stbl::metal::engine::VerifyPrice;
 
 // The seconds stbl_timing reports, in the order stbl/run.py names them. A command buffer holds
@@ -134,6 +137,9 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots) {
         const char *value = getenv(option);
         if (value && *value && strcmp(value, "0")) throw std::runtime_error(std::string(option) + " is unavailable on Metal");
     }
+    // Its value names a file, so "0" asks for a dump as well.
+    if (const char *file = getenv("STBL_DRAFT_TOPK"); file && *file)
+        throw std::runtime_error("STBL_DRAFT_TOPK is unavailable on Metal: nothing writes the draft candidates to its file");
     const char *root_env = getenv("STBL_METAL_ROOT");
     const std::string root = root_env && root_env[0] ? root_env : installed_dir;
     if (root.empty()) throw std::runtime_error("cannot locate the Metal library; set STBL_METAL_ROOT to its shader directory");
@@ -234,8 +240,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots) {
         auto layer = std::make_unique<MtpDecoder>(*m->decoder, *m->store, options);
         m->mtp = layer.get();
         m->decoder->attach_mtp(std::move(layer), options.norm_per_stream);
-        const char *dump = getenv("STBL_DRAFT_TOPK");
-        m->lazy = draft_option("STBL_DRAFT_LAZY", 1) && !draft_option("STBL_DRAFT_ALT", 0) && !(dump && *dump);
+        m->lazy = draft_option("STBL_DRAFT_LAZY", 1) && !draft_option("STBL_DRAFT_ALT", 0);
         m->environment.publish(price);
     }
     const char *dump = getenv("STBL_DUMP");
@@ -367,6 +372,24 @@ void end_block(stbl_model *m) {
     m->predictions.clear();
 }
 
+// matched: the drafts that were right, or nothing when the caller only knows what it keeps.
+int keep_prefix(stbl_model *m, int keep, std::optional<size_t> matched) {
+    return guarded(m, [&] {
+        // Check before the decoder drops anything, so the caller can still correct the call.
+        if (m->verified && matched && !DraftRule::consistent(m->predictions.size(), keep, *matched))
+            throw std::runtime_error("kept positions and matched drafts contradict the verified round");
+        if (keep != m->last_positions) {
+            std::string why;
+            if (!m->reversible) throw std::runtime_error("cannot drop committed positions");
+            if (!m->decoder->rollback(keep, why)) throw std::runtime_error(why);
+        }
+        if (m->verified) m->mtp->verdict(keep, matched);
+        m->verified = false;
+        m->last_positions = keep;
+        return 0;
+    });
+}
+
 int predict(stbl_model *m, int token, int *ids, float *conf, const VerifyPrice *price) {
     return guarded(m, [&] {
         if (!m->mtp) throw std::runtime_error("no draft head: open with STBL_DSPARK=1");
@@ -446,22 +469,12 @@ int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
 }
 
 // A long call commits each full chunk before starting the next one.
-int stbl_rollback(stbl_model *m, int keep) {
-    return guarded(m, [&] {
-        if (keep != m->last_positions) {
-            std::string why;
-            if (!m->reversible) throw std::runtime_error("cannot drop committed positions");
-            if (!m->decoder->rollback(keep, why)) throw std::runtime_error(why);
-        }
-        if (m->verified) m->mtp->verdict(keep);
-        m->verified = false;
-        m->last_positions = keep;
-        return 0;
-    });
-}
+int stbl_rollback(stbl_model *m, int keep) { return keep_prefix(m, keep, {}); }
 
-int stbl_rollback_path(stbl_model *m, int keep, int leaf, int, int) {
-    if (!leaf) return stbl_rollback(m, keep);
+// k: the first rejected draft, or the number verified when none was. A negative one becomes too large
+// to pass the check of a verified round. The token the model wanted there would only label a leaf.
+int stbl_rollback_path(stbl_model *m, int keep, int leaf, int k, int) {
+    if (!leaf) return keep_prefix(m, keep, static_cast<size_t>(k));
     return guarded(m, []() -> int { throw std::runtime_error("STBL_QW_LEAF is unavailable on Metal"); });
 }
 

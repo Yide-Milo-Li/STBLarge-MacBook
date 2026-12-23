@@ -303,9 +303,9 @@ std::vector<reference::DraftPrediction> MtpDecoder::draft(const std::vector<int6
     return out;
 }
 
-void MtpDecoder::verdict(size_t keep) {
+void MtpDecoder::verdict(size_t keep, std::optional<size_t> matched) {
     if (!awaiting_verdict_) return;
-    rule_.finish(margins_, keep, config_.now() - round_start_);
+    rule_.finish(margins_, keep, config_.now() - round_start_, matched);
     awaiting_verdict_ = false;
 }
 

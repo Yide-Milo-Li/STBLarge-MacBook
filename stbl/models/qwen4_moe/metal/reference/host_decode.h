@@ -27,6 +27,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -110,7 +111,9 @@ public:
     // Stage callbacks arrive in layer order, each tagged with its absolute position.
     // Only the last forward's suffix can be dropped. A step commits that prefix.
     bool forward(const int64_t *tokens, size_t count, std::vector<StepResult> &out, StageSink *sink, std::string &err);
-    bool rollback(size_t keep, std::string &err);
+    // matched: how many leading drafts of a priced round were right, keep - 1 when not given.
+    // It is ignored unless the forward verified exactly that round's proposal.
+    bool rollback(size_t keep, std::string &err, std::optional<size_t> matched = {});
     void commit();  // end a prefill without leaving a reversible suffix
 
     // One committed layer-major pass. The budget covers pass buffers, excluding the

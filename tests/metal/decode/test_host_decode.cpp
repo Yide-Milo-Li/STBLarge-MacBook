@@ -13,6 +13,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <numeric>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -1091,6 +1092,36 @@ static void test_rule() {
     CHECK(learned.back() == 2 && std::equal(words, words + DraftCal::kWords, learned.begin() + 5));
     rule.reset();
     CHECK(rule.save() == initial);
+    // Every outcome of three verified drafts and every cut of what it allows. The labels depend
+    // on the drafts that matched alone, the rate on the tokens kept alone.
+    const std::vector<float> gaps{4, 2, 5};
+    for (size_t matched = 0; matched <= gaps.size(); ++matched) {
+        ref.start(config.intercept, config.slope);
+        for (size_t i = 0; i < matched; ++i) ref.add(gaps[i], true);
+        if (matched < gaps.size()) ref.add(gaps[matched], false);
+        ref.fit();
+        ref.save(words);
+        for (size_t keep = 1; keep <= matched + 1; ++keep) {
+            rule.reset();
+            rule.finish(gaps, keep, 0.05, matched);
+            const auto cut = rule.save();
+            CHECK(std::equal(words, words + DraftCal::kWords, cut.begin() + 5));
+            CHECK(cut[3] == 0.97 * initial[3] + keep && cut[4] == 0.97 * initial[4] + 0.05);
+        }
+        // With the matches not given, the round counts as kept whole.
+        rule.reset();
+        rule.finish(gaps, matched + 1, 0.05);
+        CHECK(std::equal(words, words + DraftCal::kWords, rule.save().begin() + 5));
+    }
+    // A block dropped with its anchor teaches nothing.
+    rule.reset();
+    rule.finish(gaps, 0, 0.05, 2);
+    CHECK(rule.save().back() == 0);
+    rule.reset();
+    for (const auto &[keep, matched] : {std::pair<size_t, size_t>{1, 4}, {3, 1}, {1, SIZE_MAX}, {5, 3}}) {
+        try { rule.finish(gaps, keep, 0.05, matched); CHECK(false); } catch (const std::invalid_argument &) {}
+        CHECK(rule.save() == initial);
+    }
     rule.load(learned);
     CHECK(rule.save() == learned);
     auto bad = learned;
@@ -1211,6 +1242,20 @@ static void test_draft(Model &m) {
     CHECK(spec.forward(block.data(), block.size(), rows, nullptr, err) && spec.rollback(1, err));
     CHECK(spec.rule_state() == DraftRule(cfg.rule).save());
     const VerifyPrice cheap{1, 0, 0}, costly{0, 1, 0};
+    // A cut keeps the anchor's token alone although two drafts were right. An outcome the kept
+    // rows contradict is refused, and the block still takes the right one.
+    spec.load_state(42, prefix);
+    CHECK(spec.draft(next, 7, guesses, err, &cheap) && guesses.size() == 7);
+    CHECK(spec.forward(block.data(), block.size(), rows, nullptr, err));
+    CHECK(!spec.rollback(3, err, 1) && !spec.rollback(1, err, 8) && !spec.rollback(1, err, SIZE_MAX));
+    CHECK(spec.position() == int64_t(anchor + 1 + block.size()) && spec.rule_state().back() == 0);
+    CHECK(spec.rollback(1, err, 2) && spec.position() == anchor + 2);
+    const auto cut = spec.rule_state();
+    CHECK(cut.back() == 3 && std::accumulate(cut.begin() + 5, cut.begin() + 5 + stbl::metal::engine::DraftCal::kBins, 0.0) == 2);
+    // The fixed round above proposed the same tokens but learns nothing, whatever the caller reports.
+    spec.load_state(42, prefix);
+    CHECK(spec.draft(next, 7, guesses, err) && spec.forward(block.data(), block.size(), rows, nullptr, err));
+    CHECK(spec.rollback(1, err, SIZE_MAX) && spec.rule_state() == DraftRule(cfg.rule).save());
     spec.load_state(42, prefix);
     CHECK(spec.draft(next, 7, guesses, err, &costly) && guesses.empty());
     CHECK(spec.draft(next, 7, guesses, err, &cheap) && guesses.size() == 7);

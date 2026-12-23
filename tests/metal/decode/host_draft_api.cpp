@@ -78,6 +78,9 @@ int predict(stbl_model *m, int token, int *ids, float *conf, const VerifyPrice *
 stbl_model *stbl_open(const char *path, int ctx, int slots, char *err, int len) {
     try {
         if (!path || ctx < 1 || slots < 0) throw std::invalid_argument("bad host configuration");
+        // As stbl_open of the device library.
+        if (const char *file = std::getenv("STBL_DRAFT_TOPK"); file && *file)
+            throw std::runtime_error("STBL_DRAFT_TOPK is unavailable on Metal: nothing writes the draft candidates to its file");
         CkptMeta meta;
         StDir dir;
         std::string why;
@@ -101,8 +104,7 @@ stbl_model *stbl_open(const char *path, int ctx, int slots, char *err, int len) 
             const auto price = draft_bytes(s, slot, s.vocab).price(host_bandwidth());
             cfg = draft_config(price.draft);
             m->drafts = cfg.drafts;
-            const char *dump = std::getenv("STBL_DRAFT_TOPK");
-            m->lazy = draft_option("STBL_DRAFT_LAZY", 1) && !draft_option("STBL_DRAFT_ALT", 0) && !(dump && *dump);
+            m->lazy = draft_option("STBL_DRAFT_LAZY", 1) && !draft_option("STBL_DRAFT_ALT", 0);
             m->env.publish(price);
         }
         if (!m->decoder.open(s, *m->weights, 1, why, {}, m->drafts ? &cfg : nullptr)) throw std::runtime_error(why);
@@ -166,8 +168,11 @@ void stbl_draft_alt(const stbl_model *m, int *out) {
 int stbl_rollback(stbl_model *m, int keep) {
     return checked(m, [&] { return m->decoder.rollback(keep, m->error) ? 0 : -1; });
 }
-int stbl_rollback_path(stbl_model *m, int keep, int leaf, int, int) {
-    return leaf ? -1 : stbl_rollback(m, keep);
+int stbl_rollback_path(stbl_model *m, int keep, int leaf, int k, int) {
+    return checked(m, [&] {
+        if (leaf) throw std::runtime_error("STBL_QW_LEAF is unavailable on Metal");
+        return m->decoder.rollback(keep, m->error, size_t(k)) ? 0 : -1;
+    });
 }
 
 void stbl_reset(stbl_model *m) {

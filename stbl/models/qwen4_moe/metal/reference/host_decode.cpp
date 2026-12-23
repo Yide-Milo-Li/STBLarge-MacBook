@@ -1168,7 +1168,7 @@ void HostDecoder::commit() {
     if (impl_->mtp) impl_->mtp->round_pos = -1;
 }
 
-bool HostDecoder::rollback(size_t keep, std::string &err) {
+bool HostDecoder::rollback(size_t keep, std::string &err, std::optional<size_t> matched) {
     Impl &m = *impl_;
     if (m.layers.empty() || keep > m.reversible) {
         err = "bad rollback";
@@ -1179,8 +1179,13 @@ bool HostDecoder::rollback(size_t keep, std::string &err) {
     if (m.mtp && m.reversible) {
         auto &a = *m.mtp;
         if (a.round_pos == m.pos - int64_t(m.reversible) && a.proposed.size() == m.reversible &&
-            std::equal(a.proposed.begin(), a.proposed.end(), m.history.begin() + a.round_pos))
-            a.rule.finish(a.margins, keep, a.options.now() - a.round_start);
+            std::equal(a.proposed.begin(), a.proposed.end(), m.history.begin() + a.round_pos)) {
+            if (matched && !engine::DraftRule::consistent(a.margins.size(), keep, *matched)) {
+                err = "kept positions and matched drafts contradict the verified round";
+                return false;
+            }
+            a.rule.finish(a.margins, keep, a.options.now() - a.round_start, matched);
+        }
         a.round_pos = -1;
         a.pending_streams.resize(keep);
     }
