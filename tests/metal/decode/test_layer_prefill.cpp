@@ -76,35 +76,61 @@ void check(Qwen4Decoder &d, Dispatcher &device, ExpertStream &stream, cache::Fau
     const auto &table = d.row_sources().embedding;
     const uint64_t block = engine::RowReader::kBlock;
 
-    // Regression: fail each allocation of a forward in turn, up to the first one after its two row
-    // requests. Every failure must end the sequence, and restart must leave no row that still
-    // lands: the slow embedding row would show one.
+    const auto ended_at = [&](uint64_t position) {
+        return d.position() == position && !d.step(1, chosen[0], report, why) &&
+               why.find("failed on an earlier token") != std::string::npos;
+    };
+    const auto replay = [&] {
+        require(d.forward(input, kForwardWidth, chosen, report, why), why);
+        require(d.forward(input + kForwardWidth, n - kForwardWidth, chosen, report, why), why);
+        require(chosen[n - kForwardWidth - 1] == expected && save(d) == state, "a failed forward changed the next sequence");
+        d.restart();
+    };
+
+    // Regression: fail each of a forward's first allocations, alone and with all that follow. They
+    // cover its two row requests and the start of layer 0. Every failure must end the sequence,
+    // and restart must leave no row that still lands: the slow embedding row would show one.
     const uint64_t slow = table.offset + tokens[0] * d.shape().hidden * 2ull;
-    unsigned failures = 0;
-    for (bool requested = false; !requested; failures += !requested) {
+    for (unsigned i = 0; i < 40; ++i) {
         faults.arm({cache::ReadFaultKind::kStall, table.file_id, slow / block * block, block, 50, 1});
         bool ok = false;
-        why.clear();
-        allocations_left = failures;
+        keep_failing = i % 2;
+        allocations_left = i / 2;
         try {
             ok = d.forward(input, kForwardWidth, chosen, report, why);
         } catch (const std::bad_alloc &) {
         }
         allocations_left = -1;
-        requested = why.find("stage rows: std::bad_alloc") == std::string::npos;
-        require(!ok && !d.position() && !d.step(1, chosen[0], report, why) &&
-                    why.find("failed on an earlier token") != std::string::npos,
-                "a step followed a forward that ran out of memory at allocation " + std::to_string(failures));
+        require(!ok && ended_at(0), "a step followed a forward that ran out of memory at allocation " + std::to_string(i / 2));
         d.restart();
         faults.disarm();
         const auto ended = d.row_stats().rows;
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         require(d.row_stats().rows == ended, "a row landed after the restart");
     }
-    require(failures >= 4, "the row requests did not fail");  // each allocates a ticket and its map entry
+    replay();
+
+    // Regression: the same for an exception once both row requests have ended. The hook throws while
+    // the lease holds the experts of the n-gram layer and no batch reads them.
+    const auto throw_before_commit = [&](const int64_t *block_tokens, uint32_t width) {
+        const uint64_t position = d.position();
+        d.set_commit_hook([&](uint64_t, uint32_t layer, uint32_t, const std::vector<ReadyExpertSlot> &) {
+            if (layer == d.shape().ple_layer) throw std::runtime_error("before commit");
+        });
+        refused([&] { d.forward(block_tokens, width, chosen, report, why); }, "before commit");
+        d.set_commit_hook({});
+        no_pins();
+        require(!stream.cache().stats().quarantined_slots, "an idle lease was quarantined");
+        require(ended_at(position), "a step followed a forward whose hook threw");
+        refused([&] { d.state_size(); }, "failed");
+    };
+    throw_before_commit(input, kForwardWidth);
+    d.restart();
+    replay();
     require(d.forward(input, kForwardWidth, chosen, report, why), why);
-    require(d.forward(input + kForwardWidth, n - kForwardWidth, chosen, report, why), why);
-    require(chosen[n - kForwardWidth - 1] == expected && save(d) == state, "a failed row request changed the next sequence");
+    throw_before_commit(input + kForwardWidth, n - kForwardWidth);
+    d.load_state(state.data(), state.size());
+    require(save(d) == state, "load did not recover a forward whose hook threw");
     d.restart();
 
     // Fail a read in tile two, after the first GDN fold has completed.
@@ -242,6 +268,22 @@ void check(Qwen4Decoder &d, Dispatcher &device, ExpertStream &stream, cache::Fau
     refused([&] { d.load_state(state.data(), state.size()); }, "not reported");
 }
 
+// The wait for the batch that reads a layer's experts throws, so nobody knows whether it still runs.
+// Needs a decoder of its own, which cannot go on afterwards.
+void check_lost_wait(Qwen4Decoder &d, ExpertStream &stream) {
+    const auto quarantined = stream.cache().stats().quarantined_slots;
+    d.set_wait_fault([&](uint64_t, uint32_t layer) {
+        if (layer > d.shape().ple_layer) throw std::runtime_error("lost wait");
+        return true;
+    });
+    DecodeTokenReport report;
+    std::string why;
+    int32_t next = -1;
+    refused([&] { d.step(1, next, report, why); }, "lost wait");
+    require(stream.cache().stats().quarantined_slots == quarantined + d.shape().top_k, "a wait that threw did not quarantine the lease");
+    refused([&] { d.restart(); }, "not reported");
+}
+
 }  // namespace
 
 int main(int argc, char **argv) try {
@@ -282,6 +324,12 @@ int main(int argc, char **argv) try {
     mtp.norm_per_stream = true;
     decoder->attach_mtp(std::make_unique<MtpDecoder>(*decoder, *store, mtp), mtp.norm_per_stream);
     check(*decoder, *device, *stream, faults, expert_faults);
+
+    decoder.reset();
+    DecodeWeights again;
+    if (!stage_decode_fixture(*device, *store, s, again, err)) throw std::runtime_error(err.format());
+    require(Qwen4Decoder::open(*device, *store, *stream, std::move(again), options, decoder, why), why);
+    check_lost_wait(*decoder, *stream);
     std::cout << "PASS layer prefill preflight, single-slot unions, binding retries, row and expert faults, recovery and quarantine\n";
     return 0;
 } catch (const std::exception &e) {

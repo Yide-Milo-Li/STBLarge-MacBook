@@ -61,7 +61,7 @@ public:
     // Gives a ticket up: its queued rows are dropped, the ones being read run to their end, whose
     // results nobody gets. kReady once none is left, and for a ticket that has already ended; the
     // ticket is then gone. kTimedOut while a read still runs after timeout_ms: its dst must stay
-    // valid, and cancel() can be called again.
+    // valid, and cancel() can be called again. Allocates nothing, so a destructor may call it.
     RowWait cancel(uint64_t ticket, int64_t timeout_ms);
 
     RowStats stats() const;

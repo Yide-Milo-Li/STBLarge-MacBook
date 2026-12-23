@@ -359,7 +359,7 @@ bool Qwen4Decoder::recover(std::string &error) {
             return refuse(error, "a row read of the failed token still runs after " + std::to_string(config_.row_wait_ms) + " ms");
         late_rows_.pop_back();
     }
-    failed_ = false;
+    failed_ = submitted_ = false;
     return true;
 }
 
@@ -634,7 +634,9 @@ bool Qwen4Decoder::project_head(CommandBatch &batch, ComputeError &err) const {
     return encode_projection(disp_, batch, s.vocab, s.hidden, head_, x, {&logits_, 0}, err);
 }
 
-bool Qwen4Decoder::fail(uint32_t layer, const char *stage, const std::string &why, std::string &error, bool uncertain) {
+void Qwen4Decoder::end_sequence(bool uncertain) {
+    failed_ = true;
+    uncertain_ |= uncertain;
     // A failed step has no next acquire to retire its speculative holds.
     if (guess_ || config_.prefetch_on_fill) stream_.cache().drop_prefetch();
     if (!lease_.empty()) {
@@ -642,8 +644,10 @@ bool Qwen4Decoder::fail(uint32_t layer, const char *stage, const std::string &wh
         if (uncertain) stream_.cache().quarantine(lease_);
         else stream_.cache().release(lease_);
     }
-    failed_ = true;
-    uncertain_ |= uncertain;
+}
+
+bool Qwen4Decoder::fail(uint32_t layer, const char *stage, const std::string &why, std::string &error, bool uncertain) {
+    end_sequence(uncertain);
     error = "token at position " + std::to_string(position_) + ", layer " + std::to_string(layer) + ", stage " + stage + ": " + why;
     return false;
 }
@@ -674,6 +678,7 @@ bool Qwen4Decoder::submit(uint32_t layer, uint8_t part, bool reads_slots, const 
         if (cerr.field != "f11_binding" || attempt != 0 || !reads_slots) return fail(layer, "commit", cerr.format(), error);
         ++report.rebuilt_batches;
     }
+    submitted_ = true;
     GemvTiming timing;
     const auto wait_start = forward_profile_ ? Clock::now() : Clock::time_point{};
     if (!disp_.wait(batch, timing, cerr)) return fail(layer, "wait", cerr.format(), error, true);
@@ -682,6 +687,7 @@ bool Qwen4Decoder::submit(uint32_t layer, uint8_t part, bool reads_slots, const 
         forward_profile_->submits.push_back({timing.dispatches, commit_us, us_since(wait_start)});
     }
     if (wait_fault_ && !wait_fault_(position_, layer)) return fail(layer, "wait", "injected: the completion was not reported", error, true);
+    submitted_ = false;
     if (reads_slots) lease_read_ = true;
     ++report.batches;
     report.dispatches += timing.dispatches;
@@ -739,7 +745,7 @@ bool Qwen4Decoder::bounded_head_input(uint32_t count) const {
 }
 
 bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, DecodeTokenReport &report,
-                        std::string &error, bool columns, PromptPrefix *prefix) {
+                        std::string &error, bool columns, PromptPrefix *prefix) try {
     report = DecodeTokenReport{};
     report.position = position_;
     if (!tokens || !next || !count || count > stream_.config().forward_width) return refuse(error, "bad forward width");
@@ -762,17 +768,13 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
     const uint64_t vec = uint64_t{s.hidden} * 2;
 
     // A step that returns early gives its rows up without waiting for a slow drive. One already
-    // being read still writes into work_ when it ends, which restart() waits for. It does so for a
-    // failed decoder only, and an exception leaves the step without fail().
+    // being read still writes into work_ when it ends, which restart() waits for.
     struct Tickets {
         Qwen4Decoder &decoder;
         uint64_t embedding = 0, ngram = 0;  // 0 before the submit and once ended
         ~Tickets() {
-            for (uint64_t ticket : {embedding, ngram}) {
-                if (!ticket) continue;
-                decoder.failed_ = true;
-                decoder.abandon_rows(ticket);
-            }
+            for (uint64_t ticket : {embedding, ngram})
+                if (ticket) decoder.abandon_rows(ticket);
         }
     } tickets{*this};
 
@@ -975,6 +977,11 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
     reversible_ = columns && !prefix;
     report.wall_us = us_since(token_start);
     return true;
+} catch (...) {
+    // A hook or an allocation threw, so no fail() ran. history_ and the pending fold may no longer
+    // match position_, and the lease may still pin a layer's experts.
+    end_sequence(submitted_);
+    throw;
 }
 
 }  // namespace stbl::models::qwen4_moe::metal

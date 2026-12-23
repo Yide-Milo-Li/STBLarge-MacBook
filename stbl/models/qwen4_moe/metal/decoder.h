@@ -210,8 +210,9 @@ public:
     // `error` names the position, the layer and the stage (rows, encode, commit, wait, release,
     // select, acquire, prefetch, load, slots, head); the slots a batch of uncertain completion
     // may still read are quarantined, any others released, and the decoder takes no more tokens
-    // until restart() or load_state(). A token outside the vocabulary and a position past the context are refused before
-    // anything is touched, and the sequence can go on.
+    // until restart() or load_state(). An exception, such as a hook's, ends the sequence in the
+    // same way before it leaves. A token outside the vocabulary and a position past the context are
+    // refused before anything is touched, and the sequence can go on.
     bool step(int64_t token, int32_t &next, DecodeTokenReport &report, std::string &error);
 
     // A forward leaves one reversible suffix. The next call that consumes
@@ -249,8 +250,8 @@ public:
     void set_route_guess(RouteGuess guess) { guess_ = std::move(guess); }
 
     // Called after each batch has completed, with the layer the batch begins (the layer count
-    // for the head). A false return stands for a Dispatcher::wait that failed: the decoder then
-    // does not know whether the batch still runs. For fault tests.
+    // for the head). A false return or an exception stands for a Dispatcher::wait that failed: the
+    // decoder then does not know whether the batch still runs. For fault tests.
     using WaitFault = std::function<bool(uint64_t position, uint32_t layer)>;
     void set_wait_fault(WaitFault fault) { wait_fault_ = std::move(fault); }
 
@@ -340,6 +341,8 @@ private:
     // experts of the layer before `layer` and are rebuilt once after an f11_binding refusal.
     bool submit(uint32_t layer, uint8_t part, bool reads_slots, const Encode &encode, DecodeTokenReport &report, std::string &error);
     bool fail(uint32_t layer, const char *stage, const std::string &why, std::string &error, bool uncertain = false);
+    // Gives up what a failed step holds and refuses further steps.
+    void end_sequence(bool uncertain);
     void abandon_rows(uint64_t ticket);
     // Makes a failed decoder's buffers safe to write again. Its sequence stays unusable.
     bool recover(std::string &error);
@@ -391,6 +394,7 @@ private:
     ForwardProfile *forward_profile_ = nullptr;  // borrowed by the diagnostic driver only
     bool failed_ = false;
     bool uncertain_ = false;           // a submission may still be running
+    bool submitted_ = false;           // a batch is committed and its completion not reported yet
     std::vector<uint64_t> late_rows_;  // tickets of failed tokens with a read that may still write into work_
 };
 
