@@ -2,6 +2,21 @@
 
 The [session runner](../../tests/metal/decode/run_suite_session.py) compares drafts off and on at one revision. Checks 1 and 2 can share a directory. Give Check 3 its own directory. Follow [CONTRIBUTING](../../CONTRIBUTING.md#checks-before-you-open-a-pull-request) for comparisons against another revision on the same machine. Keep the 13 samples out of tuning.
 
+## M5 Pro retest at `ab5826e`
+
+The [retest](phase5-m5pro-ab5826e.json) passed the automatic 32K scan and strict Check 2. Check 3 passed for output equality. Its first session failed strict timing on one of 26 runs.
+
+The 48 GiB M5 Pro had just restarted and swap use was zero. The library opened 4,096 slots in every speed check and requested uncached weight reads. The runner waited for 15 seconds of stable VM counters before each cold process. The sample order, caps, pauses and timed intervals stayed the same.
+
+| Check | Flagged runs | Verified drafts | Drafts off, tok/s | Drafts on, tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| 2 | 0/8 | 1,172 | 21.262 | 24.122 |
+| 3, diagnostic | 1/26 | 12,706 | 20.072 | 22.642 |
+
+Check 2's maximum spread was 0.17% with drafts off and 0.25% with drafts on. The observed rates fell 6.0% and 8.3% from `f0a7f9b`. Without drafts, cache misses per token rose from 12.21 to 19.50 on `c-hashtable` and from 6.24 to 8.93 on `en-story`. The cold load logs showed nine seconds, up from eight in the earlier short session. The earlier timing was flagged, and the slot count, CRC policy, read mode and machine state changed together. This comparison cannot isolate their individual costs.
+
+The only flag in Check 3 came from 2,653 system-wide compressions during `tau-airline-113` with drafts off. None of the 34 speed runs recorded pageouts or swap activity. The same 13 pairs generated 24,746 tokens per mode. Windows checked the 143 files in the manifest and reproduced both timing verdicts. All 34 ID files and their stored top-two logit arrays matched `f0a7f9b`. Check 1 matched all 256 generated IDs and the full FP32 logits across modes and revisions.
+
 ## M5 Pro results at `f0a7f9b`
 
 The [acceptance record](phase5-m5pro-f0a7f9b.json) covers one clean build on a 48 GiB M5 Pro with the BF16 Qwen4-35B-A3B checkpoint. **Checks 1–3 passed for output equality. Neither speed check passed strict timing.** The [32K scan](phase5-capacity.md#verify-the-m5-pro-scan-offline) stopped twice with MTP off.
