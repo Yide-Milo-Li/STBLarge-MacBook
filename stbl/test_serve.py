@@ -5866,6 +5866,168 @@ def check_checksums(ckpt):
         h.close()
 
 
+# ---- run.py --spec: the reply of a run without drafts, up to the context's last position and to the reply's last token
+class RunLib(FakeLib):
+    """What run.py calls besides: single steps, a whole block of drafts, counters. A forward past the context is refused, as
+    core/engine_api.cu does. close: drafts asked for with fewer positions left than the widest forward takes."""
+
+    def __init__(self, model, lazy):
+        super().__init__(model)
+        self.lazy, self.ctx, self.close, self.kept_rows, self.at_close = lazy, 0, 0, [], None
+
+    def _write(self, addr, rows):
+        super()._write(getattr(addr, "value", addr), rows)
+
+    def _drafting(self):
+        self.close += self.ctx - len(self.seq) < 8
+
+    def stbl_open(self, path, ctx, x, err, n):
+        self.ctx = ctx
+        return 1
+
+    def stbl_prefill(self, m, arr, n, logits):
+        return self._fail("context full") if len(self.seq) + n > self.ctx else super().stbl_prefill(m, arr, n, logits)
+
+    def stbl_step(self, m, token, logits):
+        if len(self.seq) + 1 > self.ctx:
+            return self._fail("context full")
+        self.seq.append(token)
+        z = self.M.logits(self.seq)
+        self._write(logits, [z])
+        return int(np.argmax(z))
+
+    def stbl_step_n(self, m, arr, n, logits, nx):
+        return self._fail("context full") if len(self.seq) + n > self.ctx else super().stbl_step_n(m, arr, n, logits, nx)
+
+    def stbl_draft_lazy(self, m):
+        return int(self.lazy)
+
+    def stbl_draft_auto(self, m, token, d, conf, a, s, draft_s):
+        self._drafting()
+        d8, conf8 = (ctypes.c_int * 8)(), (ctypes.c_float * 8)()  # FakeLib fills serve.py's 8, run.py passes 7
+        nd = super().stbl_draft_auto(m, token, d8, conf8, a, s, draft_s)
+        d[:], conf[:] = d8[:7], conf8[:7]
+        return nd
+
+    def stbl_draft(self, m, token, d, conf):
+        """A block of 7: the greedy continuation, every fourth position's draft the token of rank miss_rank."""
+        self._drafting()
+        ctx = self.seq + [token]
+        for j in range(7):
+            top = np.argsort(-self.M.logits(ctx), kind="stable")
+            d[j], conf[j] = int(top[self.miss_rank if (len(self.seq) + j) % 4 == 3 else 0]), 2.0
+            ctx = ctx + [d[j]]
+        return 7
+
+    def stbl_rollback_path(self, m, keep, leaf, k, miss):
+        self.kept_rows.append((keep, leaf))
+        return super().stbl_rollback_path(m, keep, leaf, k, miss)
+
+    def stbl_close(self, m):
+        self.at_close = len(self.seq)
+
+    def stbl_draft_stats(self, m, h, mi):
+        h._obj.value, mi._obj.value = 0, 0
+
+    def stbl_timing(self, m, sec, n):
+        return 0
+
+    def stbl_prefetch(self, m, out):
+        return 0
+
+    stbl_lookahead = stbl_draft_alt = stbl_prefetch
+
+
+def run_py(ckpt, text, tokens, ctx, *options, lazy=True, miss_rank=1, leaf_every=0):
+    """run.py's main on RunLib, whose model answers with text and an end token: (ids, the logits' bytes, the (step, token) lines,
+    the library), or the message it stopped with. ctx: positions beyond the prompt's."""
+    import io
+    import run as gen
+    lib = RunLib(Model(), lazy)
+    lib.M.script = FakeTok().encode(text) + [EOS]
+    lib.miss_rank, lib.leaf_every = miss_rank, leaf_every
+    prompt = FakeTok().encode(gen.model_registry.Format(ckpt).encode([{"role": "user", "content": "q"}], "chat"))
+    work = tempfile.mkdtemp(prefix="stbl-test-run-")
+    so, out = os.path.join(work, "fake.so"), os.path.join(work, "out.npz")
+    real, log = ctypes.CDLL, io.StringIO()
+    keep = gen.Tok, gen.CKPT, gen.backends.choose, sys.argv, dict(os.environ)
+    ctypes.CDLL = lambda name, *a, **k: LibProxy(lib) if name == so else real(name, *a, **k)
+    gen.Tok, gen.backends.choose = lambda ck: FakeTok(), lambda *a, **k: so
+    sys.argv = ["run.py", out, "--model", ckpt, "--prompt", "q", "--tokens", str(tokens), "--ctx", str(len(prompt) + ctx), *options]
+    try:
+        for name in [x for x in os.environ if x.startswith("STBL_") and x != "STBL_OFFICIAL"]:
+            del os.environ[name]
+        with contextlib.redirect_stdout(log):
+            gen.main()
+    except SystemExit as e:
+        return str(e)
+    finally:
+        ctypes.CDLL = real
+        gen.Tok, gen.CKPT, gen.backends.choose, sys.argv = keep[:4]
+        os.environ.clear()
+        os.environ.update(keep[4])
+    with np.load(out) as z:
+        ids, logits = z["ids"].tolist(), z["logits"].tobytes()
+    steps = [ln.split() for ln in log.getvalue().splitlines() if ln.startswith("stbl: step ")]
+    lib.at_close -= len(prompt)
+    return ids, logits, [(int(x[2]), int(x[4])) for x in steps], lib
+
+
+def check_run_spec(ckpt):
+    import run as gen
+    text = "abcdefghijklmnopqrstuvwxyz0123456789"
+    modes = {"auto": (("--spec",), {}), "auto, a leaf": (("--spec",), {"leaf_every": 1}), "auto, whole blocks": (("--spec",), {"lazy": False}),
+             "fixed": (("--spec", "--conf", "0"), {"lazy": False})}
+
+    def differs(got, serial):
+        """What a run with drafts changed of the serial one, or None. The first token is the prefill's: no step prints it."""
+        if isinstance(got, str) or isinstance(serial, str):
+            return None if got == serial else f"{got if isinstance(got, str) else 'ran'}"
+        n = len(serial[0])
+        if got[:2] != serial[:2]:
+            return f"{len(got[0])} ids for {n}, or other logits"
+        if got[2] != serial[2][1:]:
+            return f"{len(got[2])} steps printed for {n - 1}"
+        return None if got[3].at_close == n - 1 else f"{got[3].at_close} reply tokens kept in the engine for {n - 1}"
+
+    # replies that fill the context exactly (the last token is never fed): from no position left to several rounds of drafts
+    bad, close, drafted = [], 0, 0
+    for ctx in (0, 1, 5, 7, 8, 9, 15, 24):
+        serial = run_py(ckpt, text, ctx + 1, ctx)
+        for name, (options, kw) in modes.items():
+            for rank in (0, 1):
+                got = run_py(ckpt, text, ctx + 1, ctx, *options, miss_rank=rank, **kw)
+                why = differs(got, serial)
+                if why or len(serial[0]) != ctx + 1:
+                    bad.append(f"{name}, {ctx} positions: {why}")
+                else:
+                    close, drafted = close + got[3].close, drafted + (max((k for k, _ in got[3].kept_rows), default=0) > 1)
+    say("run_spec.context_filled", not bad and close == 0 and drafted > 0,
+        f"{drafted} runs kept drafts; drafts asked for with under 8 positions left: {close}; bad: {bad[:3]}")
+    r = [run_py(ckpt, text, 10, 8, *options, **kw) for options, kw in [((), {}), *modes.values()]]
+    say("run_spec.past_context", all(x == "stbl: context full" for x in r), f"one token too many: {[x if isinstance(x, str) else 'ran' for x in r]}")
+    # replies cut by --tokens or an end token inside a round whose drafts are all accepted
+    bad = []
+    for n in range(1, 18):
+        for name, (options, kw) in modes.items():
+            for what, reply, tokens in (("--tokens", text, n), ("an end token", text[:n - 1], 30)):
+                why = differs(run_py(ckpt, reply, tokens, 60, *options, miss_rank=0, **kw), run_py(ckpt, reply, tokens, 60))
+                if why:
+                    bad.append(f"{name}, {what} at {n}: {why}")
+    say("run_spec.reply_end", not bad, f"17 lengths, cut by --tokens and by an end token; bad: {len(bad)} {bad[:3]}")
+    # a leaf is the right token where the draft missed: kept with its own next token, or only output as the reply's last one
+    leaf = [run_py(ckpt, text, n, 60, "--spec", miss_rank=1, leaf_every=1) for n in range(1, 18)]
+    kept = [k for x in leaf for k in x[3].kept_rows]
+    same = all(differs(x, run_py(ckpt, text, n, 60)) is None for n, x in enumerate(leaf, 1))
+    say("run_spec.leaf", same and any(lf for _, lf in kept), f"17 lengths the same {same}; rounds that kept a leaf {sum(lf for _, lf in kept)}")
+    keep, gen.MAX_POS = gen.MAX_POS, 0
+    try:
+        r = run_py(ckpt, text, 10, 9, "--spec", "--conf", "0", lazy=False)
+        caught("run_spec.no_room_check", differs(r, run_py(ckpt, text, 10, 9)) is not None, r if isinstance(r, str) else "ran")
+    finally:
+        gen.MAX_POS = keep
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
@@ -5887,7 +6049,7 @@ def main():
               "mid_system": check_mid_system,
               "queue": check_queue, "stream_end": check_stream_end, "native_ids": check_native_ids,
               "prefix_disk": check_prefix_disk, "prefix_fp": check_prefix_fp, "prune": check_prune, "spill": check_spill,
-              "sums": check_checksums}
+              "sums": check_checksums, "run_spec": check_run_spec}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):
