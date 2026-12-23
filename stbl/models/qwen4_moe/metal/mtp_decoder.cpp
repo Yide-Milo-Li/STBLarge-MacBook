@@ -1,4 +1,5 @@
 #include "models/qwen4_moe/metal/mtp_decoder.h"
+#include "models/qwen4_moe/metal/prefill_trace.h"
 
 #include <algorithm>
 #include <chrono>
@@ -305,6 +306,7 @@ void MtpDecoder::flush(const std::vector<int64_t> &history, const uint16_t *stre
         throw std::invalid_argument("MTP flush requires the next committed prefix");
     awaiting_verdict_ = false;
     const double start = config_.now();
+    STBL_PREFILL_OBSERVE(trace->mtp = true; trace->flushed += count);
     for (size_t p = committed_; p < history.size(); ++p)
         if (history[p] < 0 || history[p] >= layer_.shape().vocab) throw std::invalid_argument("invalid MTP flush token");
     const uint32_t width = layer_.stream_.config().forward_width;
@@ -319,11 +321,13 @@ void MtpDecoder::flush(const std::vector<int64_t> &history, const uint16_t *stre
         if (n > 1) project_columns(p - 1, history.data() + p, streams, n);
         else if (p) project(p - 1, static_cast<int>(history[p]), false, false);
         std::copy_n(streams + (n - 1) * carry_.size(), carry_.size(), carry_.begin());
+        STBL_PREFILL_OBSERVE(trace->copies += (1 + (p ? n : 0)) * carry_.size() * 2);
         streams += n * carry_.size();
         p += n;
     }
     committed_ = history.size();
     flush_seconds_ = config_.now() - start;
+    STBL_PREFILL_OBSERVE(trace->mtp = false; trace->flush += flush_seconds_ * 1e6);
 }
 
 std::vector<reference::DraftPrediction> MtpDecoder::draft(const std::vector<int64_t> &history, int token,

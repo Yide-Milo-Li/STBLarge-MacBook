@@ -1,0 +1,256 @@
+"""Offline tests. Construct a complete session, then corrupt one fact at a time."""
+from copy import deepcopy
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+import check_prefill_profile as check
+import prefill_cases as cases
+from prefill_profile import environment
+import run_suite_session as suite
+
+HASH = "1" * 64
+OPENED = dict(slots=5120, parallel_crc=1, spans=0, span_capacity=0, span_bytes=0)
+
+
+def interval(start, seconds):
+    def snapshot(i):
+        return dict(main=[i * 40000, i * 960], draft=[0, 0], seconds=[0, 0, 0, i / 32, 0, i / 8, 0, 0, 0])
+
+    return dict(seconds=seconds, before=snapshot(start), after=snapshot(start + 1), delta=snapshot(1))
+
+
+def health():
+    vm = dict(swap_used_mb=0, swapouts=1, swapins=1, compressions=1, pageouts=0)
+    return dict(exit=0, memory=[vm.copy(), vm.copy()], memory_growth=suite.growth(vm, vm),
+                most_swap_used_mb=0, busy=[], power="AC", power_at_end="AC",
+                thermal_warning=False, thermal_warning_at_end=False,
+                vm_preflight=dict(requested_seconds=60, stable_seconds=60, waited_seconds=61, samples=13,
+                                  end=dict(vm, pressure_level=1)))
+
+
+def measurement(job, i, manifest):
+    case = job["case"]
+    pf = dict(interval(0, [100, 80, 81, 101][i % 4]), token=1, logits=HASH, pos=case["n"],
+              settings=cases.settings(case, job["arm"], None), stats=OPENED.copy())
+    pf["after"]["main"] = pf["delta"]["main"] = [200000, 21000]
+    if job["arm"] == "B":
+        pf["stats"].update(spans=6, span_capacity=776, span_bytes=64 << 20)
+        pf["after"]["main"] = pf["delta"]["main"] = [13000, 3200]
+    first = dict(interval(1, 2), tokens=[1] * 128, next=1, pos=case["n"] + 128)
+    steady = dict(interval(2, 2), tokens=[1] * 128, next=1, pos=case["n"] + 256)
+    for prev, w in ((pf, first), (first, steady)):
+        w["before"] = prev["after"]
+        w["after"]["main"] = [a + b for a, b in zip(w["before"]["main"], w["delta"]["main"])]
+    return dict(seq=i, pid=i + 1, job=job, manifest=manifest, prefill=pf, open_seconds=10, backend="metal",
+                peak_rss_bytes=1024, ready=0, free=5120, slots_argument=0, opened=OPENED.copy(),
+                first=first, steady=steady, open_to_token_seconds=111)
+
+
+class Profile(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.out = Path(tmp.name)
+
+    def create(self, matrix="screen", mode="time", session="a"):
+        plan = dict(matrix=matrix, mode=mode, switch=None, mib=64)
+        jobs = cases.schedule(plan)
+        host = dict(power="AC", thermal_warning=False, processes_listed=True, local_changes=False,
+                    chip="Apple M5 Pro", memory_bytes=48 << 30, machine="host", os="os", revision="0" * 40,
+                    python="test", kernel="test", page_size=16384)
+        source = self.out / "prose-4096.ids"
+        source.write_bytes(b"1\n" * 4096)
+        inputs = dict(training_sha256=suite.sha256_lf(cases.TRAIN), keys=cases.MIXES, reserved=cases.RESERVED,
+                      files={source.name: dict(count=4096, cycle=1, sha256=suite.sha256_file(source))},
+                      tokenizer_version="test", registry_revision="0" * 40)
+        shaders = {p.name: HASH for base in (cases.ROOT / "stbl/metal/compute", cases.MODEL / "metal")
+                   for p in base.glob("*.metal")}
+        build = dict(library=HASH, f11=HASH, f11res=HASH, makefile=HASH, dispatcher=HASH, tokenizer=HASH,
+                     shaders=shaders, checkpoint=dict(config_sha256=HASH, model_metadata_sha256=HASH))
+        manifest = dict(schema=cases.SCHEMA, session=session * 32, plan=plan, jobs=jobs, readers=8, compiler="test",
+                        os_file_cache="uncontrolled", source=inputs, host=host, build=build,
+                        model=dict(vocab=128, layers=40, top_k=8, experts=256))
+        suite.write(self.out / "manifest.json", manifest)
+        attempts = []
+        for i, job in enumerate(jobs):
+            data = measurement(job, i, suite.digest(manifest))
+            if mode == "parity":
+                data["parity"] = self.parity_records()
+                for key in ("prefill", "first", "steady"):
+                    del data[key]
+            log, raw = self.out / f"{i:03}.log", self.out / f"{i:03}.json"
+            log.write_bytes(b"")
+            suite.write(raw, data)
+            attempts.append(dict(seq=i, job=job, manifest=data["manifest"], health=health(),
+                                 verified_build=suite.digest(build), json=suite.sha256_file(raw), log=suite.sha256_file(log)))
+        suite.write(self.out / "attempts.json", attempts)
+        return attempts
+
+    def test_clean(self):
+        self.create("budgets")
+        report = check.check(self.out)
+        self.assertEqual(report["screen_budget_bytes"], 64 << 20)
+        result = report["results"][0]
+        self.assertEqual([r["arm"] for r in result["runs"]], list("ABBA"))
+        self.assertEqual(result["runs"][1]["misses"], 3200)
+        cmp = result["comparison"]
+        self.assertAlmostEqual(cmp["gains"][1], 1 - 81 / 101)
+        self.assertAlmostEqual(cmp["noise"], 1 / 80.5)
+        self.assertTrue(cmp["meets_15_percent"] and cmp["meets_50_tokens_s"])
+        self.assertFalse(check.comparison([100, 45, 101, 100], 4096)["meets_15_percent"])
+        suite.write(self.out / "summary.json", report)
+        self.assertEqual(check.check(self.out), report)
+        suite.write(self.out / "summary.json", {})
+        with self.assertRaisesRegex(ValueError, "summary"):
+            check.check(self.out)
+
+    def test_bad_measurement_even_with_new_hash(self):
+        attempts = self.create()
+        raw = self.out / "001.json"
+        original = suite.load(raw)
+        for key, change in {
+            "wrong arm": lambda d: d["job"].update(arm="A"),
+            "mixed trace": lambda d: d.update(trace={}),
+            "different build": lambda d: d.update(manifest="2" * 64),
+            "settings": lambda d: d["prefill"]["settings"].update(STBL_METAL_PREFILL_PIPELINE="1"),
+            "logits": lambda d: d["prefill"].update(logits="2" * 64),
+            "decode": lambda d: d["steady"]["tokens"].__setitem__(-1, 0),
+            "reused": lambda d: d.update(pid=1),
+            "mock": lambda d: d.update(backend="simulated"),
+            "stale": lambda d: d["prefill"]["before"].update(main=[100, 1]),
+            "timing": lambda d: d["prefill"]["delta"].update(seconds=[0] * 9),
+            "fallback": lambda d: d["prefill"].update(stats=OPENED),
+            "CRC": lambda d: d["prefill"]["stats"].update(parallel_crc=0),
+            "spans": lambda d: d["prefill"]["stats"].update(spans=2),
+            "warm": lambda d: d.update(ready=1),
+            "missing draft": lambda d: d["first"]["delta"].update(draft=[1, 0]),
+            "incomplete decode": lambda d: d["first"]["tokens"].pop(),
+        }.items():
+            with self.subTest(key=key):
+                data = deepcopy(original)
+                change(data)
+                suite.write(raw, data)
+                attempts[1]["json"] = suite.sha256_file(raw)
+                suite.write(self.out / "attempts.json", attempts)
+                with self.assertRaises(ValueError):
+                    check.check(self.out)
+
+    def test_bad_attempt(self):
+        original = self.create()
+        for field, value in [("busy", ["benchmark"]), ("exit", 1), ("power_at_end", "battery"),
+                             ("thermal_warning", None), ("thermal_warning_at_end", True),
+                             ("memory_growth", {}), ("vm_preflight", dict(requested_seconds=0))]:
+            attempts = deepcopy(original)
+            attempts[-1]["health"][field] = value
+            suite.write(self.out / "attempts.json", attempts)
+            with self.subTest(field=field), self.assertRaises((ValueError, suite.Refused)):
+                check.check(self.out)
+        attempts = deepcopy(original)
+        attempts[-1]["health"]["memory"][-1]["swapins"] += 1
+        attempts[-1]["health"]["memory_growth"]["swapins"] += 1
+        refused = deepcopy(original)
+        refused[0]["refused"] = "busy"
+        for rows in (attempts, refused, original[::-1], original[:-1], original + original):
+            suite.write(self.out / "attempts.json", rows)
+            with self.assertRaises(ValueError):
+                check.check(self.out)
+
+    def test_hashes(self):
+        self.create()
+        for name in ("003.log", "003.json", "prose-4096.ids"):
+            path = self.out / name
+            old = path.read_bytes()
+            path.write_bytes(old + b"\n")
+            with self.assertRaises(ValueError):
+                check.check(self.out)
+            path.write_bytes(old)
+        (self.out / "003.json").unlink()
+        with self.assertRaises(ValueError):
+            check.check(self.out)
+
+    def test_plan(self):
+        self.assertEqual(len(cases.cases("confirm", 192)), 12)
+        self.assertEqual([c["n"] for c in cases.cases("crossover", 64)], [128, 256, 512, 1024, 2048, 4096, 8192])
+        for mix in cases.MIXES:
+            training = suite.load(cases.TRAIN)
+            self.assertFalse(set(cases.MIXES[mix]) & set(cases.RESERVED))
+            self.assertEqual(cases.training_cycle(list, mix), list("".join(training[k] + "\n\n" for k in cases.MIXES[mix])))
+        for name, key in cases.SWITCHES.items():
+            jobs = cases.schedule(dict(matrix="screen", mib=192, mode="time", switch=name))
+            a, b = [environment(j, name, False, None) for j in jobs[:2]]
+            self.assertEqual({k for k in a if a[k] != b[k]}, {key})
+            self.assertEqual(a["STBL_METAL_LAYER_PREFILL_BYTES"], str(192 << 20))
+            self.assertEqual(b[key], "1")
+            self.assertNotIn("STBL_METAL_PREFILL_TRACE_FILE", a)
+
+    def parity_records(self):
+        plan = dict(matrix="screen", mib=64, mode="time", switch=None)
+        jobs = cases.schedule(plan)
+        more = dict(steps=[[1, HASH], [2, HASH]], drafts=[], pos=4098, state=HASH)
+        return [dict(arm=j["arm"], restored=r, prefill=measurement(j, i, HASH)["prefill"],
+                     state=HASH, continuation=deepcopy(more)) for i, j in enumerate(jobs[:2]) for r in (False, True)]
+
+    def test_restore(self):
+        case = cases.cases("screen", 64)[0]
+        model = dict(vocab=128, layers=40, top_k=8, experts=256)
+        records = self.parity_records()
+        check.parity(records, case, None, OPENED, model)
+        records[-1]["state"] = "3" * 64
+        with self.assertRaisesRegex(ValueError, "serialized"):
+            check.parity(records, case, None, OPENED, model)
+        records[-1]["state"] = HASH
+        records[-1]["continuation"]["steps"][-1][1] = "3" * 64
+        with self.assertRaisesRegex(ValueError, "continuation"):
+            check.parity(records, case, None, OPENED, model)
+
+    def test_confirm(self):
+        first, repeat, parity = (self.out / k for k in ("first", "repeat", "parity"))
+        for directory, mode, key in [(first, "time", "a"), (repeat, "time", "b"), (parity, "parity", "c")]:
+            directory.mkdir()
+            self.out = directory
+            self.create(mode=mode, session=key)
+        report = check.confirm(first, repeat, parity)
+        self.assertEqual(len(report["results"][0]["comparison"]["gains"]), 4)
+        with self.assertRaisesRegex(ValueError, "reused session"):
+            check.confirm(first, first, parity)
+        # A whole session can agree internally yet differ from the other process group.
+        attempts = suite.load(repeat / "attempts.json")
+        for i, row in enumerate(attempts):
+            path = repeat / f"{i:03}.json"
+            data = suite.load(path)
+            data["prefill"]["logits"] = "f" * 64
+            suite.write(path, data)
+            row["json"] = suite.sha256_file(path)
+        suite.write(repeat / "attempts.json", attempts)
+        with self.assertRaisesRegex(ValueError, "cold run"):
+            check.confirm(first, repeat, parity)
+
+    def test_trace(self):
+        path = self.out / "trace"
+        stages = {name: dict(encode_us=1, dispatches=1) for name in
+                  ("gdn", "qsa", "head", "vocabulary", "ple", "router_shared", "routed", "mtp")}
+        submit = dict(kind="mixed", encode_us=8, wait_us=4, gpu_us=3, commit_us=1, dispatches=8)
+        summary = dict(positions=16, readers=8, spans=0, tiles=2, retries=0, copies_bytes=512,
+                       jobs_by_layer_expert=[16, 0, 0, 16], jobs_per_expert={"8": 4}, stages=stages,
+                       lookup_us=1, route_us=2, qsa_select_us=3, row_wait_us=4, slot_wait_us=5,
+                       head_scan_us=6, mtp_flush_us=10, mtp_positions=8)
+        pf = dict(stats=OPENED, delta=dict(main=[0, 4], seconds=[0, 4e-6, 0, 6e-6, 5e-6, 0, 0, 6e-6, 0]))
+
+        def read(**change):
+            path.write_text(json.dumps(submit) + "\n" + json.dumps(dict(summary, **change)) + "\n")
+            return check.trace_summary(path, dict(n=16, mtp=True), dict(layers=2, experts=2, top_k=1), pf, 8)
+
+        self.assertEqual(read()["gpu_us_by_kind"], {"mixed": 3})
+        for change in (dict(tiles=1), dict(mtp_positions=16), dict(jobs_per_expert={"8": 3}),
+                       dict(slot_wait_us=2), dict(jobs_by_layer_expert=[16, 0, 0, 15]), dict(stages={})):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                read(**change)
+        submit["dispatches"] = 7
+        with self.assertRaisesRegex(ValueError, "dispatch mismatch"):
+            read()
+
+
+if __name__ == "__main__":
+    unittest.main()

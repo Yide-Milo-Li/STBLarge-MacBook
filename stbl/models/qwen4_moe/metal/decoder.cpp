@@ -1,5 +1,6 @@
 #include "models/qwen4_moe/metal/decoder.h"
 #include "models/qwen4_moe/metal/forward_profile.h"
+#include "models/qwen4_moe/metal/prefill_trace.h"
 
 #include <string.h>
 
@@ -449,6 +450,7 @@ void Qwen4Decoder::load_state(const void *src, size_t length) {
 }
 
 bool Qwen4Decoder::encode_routed(uint32_t layer, CommandBatch &batch, ComputeError &err) {
+    STBL_PREFILL_OBSERVE(trace->mark(batch, "routed"));
     ForwardProfile::Scope timer(batch, forward_profile_ ? &forward_profile_->layers[layer].routed : nullptr);
     const LayerArea &a = layout_.layers[layer];
     const uint64_t vec = uint64_t{weights_.shape.hidden} * 2;
@@ -483,6 +485,7 @@ bool Qwen4Decoder::encode_routed(uint32_t layer, CommandBatch &batch, ComputeErr
 }
 
 bool Qwen4Decoder::encode_entry(uint32_t layer, CommandBatch &batch, ComputeError &err) const {
+    STBL_PREFILL_OBSERVE(trace->mark(batch, "entry"));
     ForwardProfile::Scope timer(batch, forward_profile_ ? &forward_profile_->layers[layer].entry : nullptr);
     const ModelShape &s = weights_.shape;
     const LayerArea &a = layout_.layers[layer];
@@ -502,11 +505,13 @@ bool Qwen4Decoder::encode_entry(uint32_t layer, CommandBatch &batch, ComputeErro
     }
     if (ple) {
         ForwardProfile::Scope update(batch, forward_profile_ ? &forward_profile_->layers[layer].ple : nullptr);
+        STBL_PREFILL_OBSERVE(trace->mark(batch, "ple"));
         PleView p;
         p.weights = ple_;
         p.x = at(a.h), p.rows = at(a.rows), p.ring = {&state_, layout_.ple_ring}, p.scratch = at(a.ple), p.out = at(a.ple_out);
         p.position = position_;
         if (columns_ ? !encode_ple_columns(disp_, batch, s, p, columns_, err) : !encode_ple(disp_, batch, s, p, err)) return false;
+        STBL_PREFILL_OBSERVE(trace->mark(batch, "entry"));
     }
     if (layer == 0 || ple) {
         HcNormView n;
@@ -544,6 +549,7 @@ bool Qwen4Decoder::read_parallel_blocks(uint32_t layer, uint32_t count, std::str
 }
 
 bool Qwen4Decoder::encode_attention(uint32_t layer, bool front, bool back, CommandBatch &batch, ComputeError &err, bool parallel) {
+    STBL_PREFILL_OBSERVE(trace->mark(batch, weights_.shape.qsa[layer] ? "qsa" : "gdn"));
     ForwardProfile::Scope timer(batch, forward_profile_ ? &forward_profile_->layers[layer].attention : nullptr);
     const ModelShape &s = weights_.shape;
     const LayerArea &a = layout_.layers[layer];
@@ -570,6 +576,7 @@ bool Qwen4Decoder::encode_attention(uint32_t layer, bool front, bool back, Comma
 }
 
 bool Qwen4Decoder::encode_exit(uint32_t layer, bool project_next, CommandBatch &batch, ComputeError &err) const {
+    STBL_PREFILL_OBSERVE(trace->mark(batch, "exit"));
     ForwardProfile::Scope timer(batch, forward_profile_ ? &forward_profile_->layers[layer].exit : nullptr);
     const ModelShape &s = weights_.shape;
     const LayerArea &a = layout_.layers[layer];
@@ -586,6 +593,7 @@ bool Qwen4Decoder::encode_exit(uint32_t layer, bool project_next, CommandBatch &
     m.n = at(a.mlp.n), m.scratch = at(a.mlp.mix), m.x = at(a.mlp.x), m.inj = at(a.mlp.inj);
     if (columns_ ? !encode_hc_mix_columns(disp_, batch, s, m, columns_, err) : !encode_hc_mix(disp_, batch, s, m, err)) return false;
     ForwardProfile::Scope projections(batch, forward_profile_ ? &forward_profile_->layers[layer].router_shared : nullptr);
+    STBL_PREFILL_OBSERVE(trace->mark(batch, "router_shared"));
     if (columns_) return encode_shared_columns(layer, project_next, batch, err);
 
     RouterRequest router;
@@ -622,6 +630,7 @@ const uint16_t *Qwen4Decoder::lookahead(uint32_t layer) const {
 }
 
 bool Qwen4Decoder::encode_head(CommandBatch &batch, ComputeError &err, bool project) const {
+    STBL_PREFILL_OBSERVE(trace->mark(batch, "head"));
     ForwardProfile::Scope timer(batch, forward_profile_ ? &forward_profile_->head : nullptr);
     const ModelShape &s = weights_.shape;
     const LayerArea &last = layout_.layers[layers_ - 1];
@@ -640,6 +649,7 @@ bool Qwen4Decoder::encode_head(CommandBatch &batch, ComputeError &err, bool proj
 }
 
 bool Qwen4Decoder::project_head(CommandBatch &batch, ComputeError &err) const {
+    STBL_PREFILL_OBSERVE(trace->mark(batch, "vocabulary"));
     const auto &s = shape();
     const auto x = at(layout_.final_site.x);
     if (columns_) return encode_projection_columns(disp_, batch, {s.vocab, s.hidden, head_, x, {&logits_, 0}, {}}, columns_, err);
@@ -682,10 +692,13 @@ bool Qwen4Decoder::submit(uint32_t layer, uint8_t part, bool reads_slots, const 
     for (uint32_t attempt = 0;; ++attempt) {
         const auto start = Clock::now();
         if (!disp_.begin_batch(batch, cerr)) return fail(layer, "encode", cerr.format(), error);
+        STBL_PREFILL_OBSERVE(trace->begin());
         if (!encode(batch, cerr)) return fail(layer, "encode", cerr.format(), error);
+        STBL_PREFILL_OBSERVE(trace->mark(batch, "end"));
         encode_us += us_since(start);
         if (reads_slots && hook_) hook_(position_, layer - 1, attempt, slots_);
         if (forward_profile_) commit_start = Clock::now();
+        STBL_PREFILL_OBSERVE(trace->commit_start = Clock::now());
         if (disp_.commit(batch, cerr)) break;
         if (cerr.field != "f11_binding" || attempt != 0 || !reads_slots) return fail(layer, "commit", cerr.format(), error);
         ++report.rebuilt_batches;
@@ -693,6 +706,7 @@ bool Qwen4Decoder::submit(uint32_t layer, uint8_t part, bool reads_slots, const 
     submitted_ = true;
     GemvTiming timing;
     const auto wait_start = forward_profile_ ? Clock::now() : Clock::time_point{};
+    STBL_PREFILL_OBSERVE(trace->wait_start = Clock::now());
     if (!disp_.wait(batch, timing, cerr)) return fail(layer, "wait", cerr.format(), error, true);
     if (forward_profile_) {
         const double commit_us = std::chrono::duration<double, std::micro>(wait_start - commit_start).count();
@@ -701,6 +715,7 @@ bool Qwen4Decoder::submit(uint32_t layer, uint8_t part, bool reads_slots, const 
     if (wait_fault_ && !wait_fault_(position_, layer)) return fail(layer, "wait", "injected: the completion was not reported", error, true);
     submitted_ = false;
     if (reads_slots) lease_read_ = true;
+    STBL_PREFILL_OBSERVE(trace->submitted(timing.dispatches, timing.gpu_seconds * 1e6, encode_us));
     ++report.batches;
     report.dispatches += timing.dispatches;
     report.gpu_us += timing.gpu_seconds * 1e6;
@@ -829,6 +844,7 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
         return fail(layer, "rows", waited == engine::RowWait::kTimedOut ? "timed out after " + std::to_string(config_.row_wait_ms) + " ms" : why, error);
     };
     if (!await_rows(tickets.embedding, 0)) return false;
+    STBL_PREFILL_OBSERVE(++trace->tiles; trace->copies += count * (s.streams - 1) * vec);
     for (uint32_t j = 0; j < count; ++j) {
         auto *row = embedding + j * s.streams * vec;
         for (uint32_t st = 1; st < s.streams; ++st) memcpy(row + st * vec, row, static_cast<size_t>(vec));
@@ -852,6 +868,7 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
             const double elapsed = us_since(start);
             report.select_us += elapsed;
             if (forward_profile_) forward_profile_->layers[layer].qsa_select_us = elapsed;
+            STBL_PREFILL_OBSERVE(trace->qsa += elapsed);
             return ok || fail(layer, "select", cerr.format(), error);
         };
         // A dense mask needs no device scores, so it can precede the front.
@@ -886,6 +903,7 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
         }
         if (columns) union_ = forward_routes(selected, count);
         report.select_us += us_since(start);
+        STBL_PREFILL_OBSERVE(trace->routes(layer, selected, count, s.experts));
 
         start = Clock::now();
         cache::ExpertKey keys[kForwardWidth * kMaxRoutedExperts];
