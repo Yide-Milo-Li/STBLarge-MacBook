@@ -303,8 +303,10 @@ bool LayerPrefill::encode_jobs(CommandBatch &batch, size_t count, ComputeError &
     }
     if (!project(false)) return false;
     const size_t activations = storage.workspace_bytes ? 1 : count;
+    STBL_PREFILL_OBSERVE(trace->mark(batch, storage.workspace_bytes ? "batch_swiglu" : "rank_swiglu"));
     for (size_t j = 0; j < activations; ++j)
         if (!d.disp_.encode_swiglu(batch, jobs[j].swiglu, {&span, &span, nullptr, nullptr}, err)) return false;
+    STBL_PREFILL_OBSERVE(trace->mark(batch, "routed"));
     return project(true);
 }
 
@@ -340,6 +342,7 @@ void LayerPrefill::lease(const pf::Group *groups, size_t n, const pf::Pair *pair
             }
             return encode_jobs(batch, count, err);
         }, true);
+        STBL_PREFILL_OBSERVE(++trace->routed_batches);
         count = 0;
     };
     for (size_t i = 0; i < n; ++i) {

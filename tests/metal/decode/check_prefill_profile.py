@@ -74,6 +74,12 @@ def parity(records, case, switch, opened, model):
                 for k in ("token", "logits")), "logits, fixed drafts or continuation differ")
 
 
+def activation_trace(stages, packed, batches, jobs):
+    expected, other = ("batch_swiglu", "rank_swiglu") if packed else ("rank_swiglu", "batch_swiglu")
+    require(expected in stages and other not in stages and
+            stages[expected]["dispatches"] == (batches if packed else jobs), "wrong routed SwiGLU path or count")
+
+
 def trace_summary(path, case, model, pf, readers):
     totals, kinds, gpu = Counter(), Counter(), Counter()
     summary = None
@@ -107,6 +113,10 @@ def trace_summary(path, case, model, pf, readers):
             == n * model["layers"] * model["top_k"] and sum(groups.values()) == sum(pf["delta"]["main"]),
             "wrong count of expert jobs")
     stages = summary["stages"]
+    if layer:
+        batches = count(summary["routed_batches"], 1, totals["submissions"])
+        activation_trace(stages, pf["settings"]["STBL_METAL_PREFILL_BATCH_SWIGLU"] == "1",
+                         batches, n * model["layers"] * model["top_k"])
     require({"routed", "head", "vocabulary", "router_shared", "gdn", "qsa", "ple"} <= stages.keys() and
             ("reduce" in stages) == layer and ("mtp" in stages) == case["mtp"], "missing trace stages")
     require("mixed" in kinds and not (kinds.keys() - stages.keys() - {"mixed"}), "invalid submission labels")

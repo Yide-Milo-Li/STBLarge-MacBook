@@ -93,6 +93,7 @@ struct PrefillTrace {
     void finish(uint32_t readers) {
         file << "{\"positions\":" << positions << ",\"spans\":" << spans << ",\"tiles\":" << tiles
              << ",\"readers\":" << readers << ",\"copies_bytes\":" << copies << ",\"retries\":" << retries
+             << ",\"routed_batches\":" << routed_batches
              << ",\"row_wait_us\":" << row_wait << ",\"slot_wait_us\":" << slot_wait
              << ",\"lookup_us\":" << lookup << ",\"route_us\":" << selection - qsa
              << ",\"qsa_select_us\":" << qsa << ",\"head_scan_us\":" << scan
@@ -119,7 +120,7 @@ struct PrefillTrace {
     std::ofstream file;
     int positions;
     bool mtp = false;
-    uint64_t copies = 0, tiles = 0, spans = 0, retries = 0, flushed = 0;
+    uint64_t copies = 0, tiles = 0, spans = 0, retries = 0, flushed = 0, routed_batches = 0;
     double row_wait = 0, slot_wait = 0, lookup = 0, selection = 0, scan = 0, qsa = 0, flush = 0;
     std::map<uint32_t, uint64_t> groups;
     std::vector<uint64_t> by_expert;

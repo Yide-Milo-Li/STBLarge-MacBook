@@ -337,6 +337,17 @@ class Profile(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cold run"):
             check.confirm(first, repeat, parity)
 
+    def test_activation_trace(self):
+        stages = {"batch_swiglu": {"dispatches": 4}}
+        check.activation_trace(stages, True, 4, 32)
+        with self.assertRaisesRegex(ValueError, "SwiGLU"):
+            check.activation_trace(stages, False, 4, 32)
+        with self.assertRaisesRegex(ValueError, "SwiGLU"):
+            check.activation_trace(stages, True, 3, 32)
+        with self.assertRaisesRegex(ValueError, "SwiGLU"):
+            check.activation_trace(dict(stages, rank_swiglu={"dispatches": 32}), True, 4, 32)
+        check.activation_trace({"rank_swiglu": {"dispatches": 32}}, False, 4, 32)
+
     def test_trace(self):
         path = self.out / "trace"
         stages = {name: dict(encode_us=1, dispatches=1) for name in
