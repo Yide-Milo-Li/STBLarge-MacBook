@@ -10,6 +10,7 @@
 #include "models/qwen4_moe/metal/gdn_columns.h"
 #include "models/qwen4_moe/metal/mtp_decoder.h"
 #include "models/qwen4_moe/metal/ple_columns.h"
+#include "models/qwen4_moe/metal/prefill_trace.h"
 #include "models/qwen4_moe/metal/qsa_columns.h"
 #include "models/qwen4_moe/metal/reference/prefill.h"
 
@@ -165,6 +166,7 @@ void LayerPrefill::rows() {
     }
     if (waited != engine::RowWait::kReady) throw std::runtime_error("rows: " + why);
     if (embed) {
+        STBL_PREFILL_OBSERVE(++trace->tiles; trace->copies += d.columns_ * (s.streams - 1) * vec);
         for (uint32_t j = 0; j < d.columns_; ++j)
             for (uint32_t i = 1; i < s.streams; ++i)
                 std::memcpy(h + j * streams + i * vec, h + j * streams, vec);
@@ -174,6 +176,7 @@ void LayerPrefill::rows() {
 // encode_entry fuses the previous MLP write-back with this layer's norm.
 // Retaining the three operands preserves its sum order, including at PLE.
 void LayerPrefill::restore(uint32_t previous, uint32_t first) {
+    STBL_PREFILL_OBSERVE(trace->copies += d.columns_ * (streams + inj + vec));
     const auto &a = d.layout_.layers[previous];
     std::memcpy(work(a.res), data(res + first * streams), d.columns_ * streams);
     std::memcpy(work(a.mlp.inj), data(coeff + first * inj), d.columns_ * inj);
@@ -192,7 +195,9 @@ void LayerPrefill::dense(uint32_t first) {
         const auto start = Clock::now();
         if (!qsa_write_column_blocks(s, d.qsa_view(layer), width, d.qsa_entries_[layer].data(), err))
             throw std::runtime_error("QSA select: " + err.format());
-        stats.select_us += elapsed(start);
+        const auto us = elapsed(start);
+        stats.select_us += us;
+        STBL_PREFILL_OBSERVE(trace->qsa += us);
     };
     if (s.qsa[layer] && !split && !parallel) select();
     submit([&](CommandBatch &batch, ComputeError &err) {
@@ -204,6 +209,7 @@ void LayerPrefill::dense(uint32_t first) {
         v.position = d.position_;
         v.state = {&d.state_, d.layout_.state[layer]};
         v.scratch = d.at(a.body);
+        STBL_PREFILL_OBSERVE(trace->mark(batch, "fold"));
         return encode_gdn_fold(d.disp_, batch, s, v, width, err);
     }, false, split ? 1 : 0);
     if (parallel && !d.read_parallel_blocks(layer, width, why)) throw std::runtime_error("QSA select: " + why);
@@ -231,6 +237,7 @@ void LayerPrefill::dense(uint32_t first) {
             throw std::runtime_error("route select: " + err.format());
     }
     stats.select_us += elapsed(start);
+    STBL_PREFILL_OBSERVE(trace->copies += width * (streams + inj + 2 * vec + kSharedGateRows * 2));
     std::memcpy(data(res + first * streams), work(a.res), width * streams);
     std::memcpy(data(coeff + first * inj), work(a.mlp.inj), width * inj);
     std::memcpy(data(x + first * vec), work(a.mlp.x), width * vec);
@@ -266,6 +273,7 @@ bool LayerPrefill::prepare(Job &job, ComputeError &err) {
 // a hazard puts a barrier before every later dispatch, so chaining each pair's
 // three stages would run the experts one after another.
 bool LayerPrefill::encode_jobs(CommandBatch &batch, size_t count, ComputeError &err) {
+    STBL_PREFILL_OBSERVE(trace->mark(batch, "routed"));
     // The scheduler emits consecutive jobs for one expert, possibly across
     // many tiles. Keep its lease and the original per-rank output slices.
     const auto project = [&](bool down) {
@@ -347,6 +355,7 @@ void LayerPrefill::lease(const pf::Group *groups, size_t n, const pf::Pair *pair
 }
 
 void LayerPrefill::experts() {
+    STBL_PREFILL_OBSERVE(trace->routes(layer, routes.data(), routes.size(), s.experts));
     // The reference scheduler needs only membership to order the union.
     // Its scratch slot numbers never name device slots. ExpertCache owns
     // admission, eviction, generations and pins for each actual lease.
@@ -361,6 +370,7 @@ void LayerPrefill::experts() {
 
 void LayerPrefill::reduce(uint32_t first, uint32_t end) {
     submit([&](CommandBatch &batch, ComputeError &err) {
+        STBL_PREFILL_OBSERVE(trace->mark(batch, "reduce"));
         for (uint32_t i = first; i < end; ++i) {
             WeightedSumView sum;
             sum.dim = s.hidden;
@@ -425,6 +435,7 @@ int LayerPrefill::head(const int *tokens, uint32_t count, bool final_span, bool 
                 }
             }
             std::memmove(d.logits_.contents(), last, size_t{s.vocab} * 2);
+            STBL_PREFILL_OBSERVE(trace->copies += size_t{s.vocab} * 2);
         }
         stats.head_us += elapsed(start);
         d.position_ += d.columns_;

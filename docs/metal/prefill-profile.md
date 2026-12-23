@@ -1,0 +1,53 @@
+# Measuring Qwen4 prefill
+
+Use [prefill_profile.py](../../tests/metal/decode/prefill_profile.py) for a cold, synchronous `stbl_prefill` call. The [forward profiler](forward-profile.md) projects every vocabulary row. The production prefill path can skip some projections. Keep these experiments separate from the [suite](phase5-suite.md).
+
+## Run a session
+
+Start from the repository root. Set `CKPT` to the local checkpoint beside its converted F11 stores, `LIB` to the engine library and `OUT` to a new directory outside the checkout. Set `COMPILER` to the compiler version and flags used to build the library, omitting local paths. Choose `MATRIX` and `MODE` below.
+
+```sh
+tests=tests/metal/decode
+python3 -B "$tests/prefill_profile.py" --ckpt "$CKPT" --lib "$LIB" --out "$OUT" --matrix "$MATRIX" --mode "$MODE" --compiler "$COMPILER"
+python3 -B "$tests/check_prefill_profile.py" "$OUT"
+```
+
+| Matrix | New tokens / context | Input and drafts |
+|---|---|---|
+| `screen` | 4096 / 8192 | Prose, off |
+| `budgets` | 4096 / 8192 at 64, 128, 192 and 384 MiB, in order | Prose, off |
+| `crossover` | 128, 256, 512, 1024, 2048 and 4096 / 8192, then 8192 / 16384 | Prose, off |
+| `confirm` | 4096 / 8192, 8192 / 16384 and 8192 / 32768 | Prose and code, each off and on |
+| `smoke` | 17 / 64 | Four-layer CPU fixture, off and on |
+
+A forces chunked prefill. B enables layer prefill at 64 MiB unless `--mib` selects another listed size. The runner supplies decimal bytes. For an isolated comparison at the same budget, `--switch batch-swiglu` or `--switch pipeline` makes A the unmodified layer path and enables only `STBL_METAL_PREFILL_BATCH_SWIGLU` or `STBL_METAL_PREFILL_PIPELINE` in B. These experiments require a build containing that switch. The checker verifies the layer spans and rejects a chunked fallback. The switch name in a binary alone cannot prove that a particular kernel or lease schedule ran. Check the candidate's own diagnostics before attributing a gain to it.
+
+[Input generation](../../tests/metal/decode/prefill_cases.py) uses only [training prompts](../../scripts/prompts_train.json). The code mix takes the `code-` prompts and the prose mix all others, except the reserved ones. Encode each string followed by two newlines with the local tokenizer, without special tokens. Repeat the concatenated cycle and truncate at the requested count. The file is short: all 91 prompts gave [1,923 IDs](device-prefill.md#m5-pro-span-measurements), so the code cycle repeats many times in a long input and reuses more experts than real code would. Each result reports its `cycle` in tokens and the number of `repeats`. The manifest records key order, reserved keys, the model registry revision, tokenizer version and file digest, cycle lengths and ID digests. Keep the reserved prompts and suite samples out of tuning.
+
+## Choose the evidence
+
+- `time` starts four processes per case in A/B then B/A order. Each opens once at position zero with an empty expert cache. IDs and the last-row FP32 buffer are ready before the timer. The worker reads the counters and hashes the logits after return. Open time and open-to-first-token time are separate. The latter includes ABI setup between open and prefill. It excludes application startup, tokenization and streaming.
+- `parity` uses one open per case to hold the draft price fixed. It compares forced chunked with the candidate and, for a switch, its layer parent. It checks the next token, all logit bits, committed position, rollback refusal, fixed drafts, two continuation steps and serialized state by SHA-256. A second pass saves and reloads before continuing because saving itself can flush pending work.
+- `trace` runs A then B with a separate diagnostic library. The `prefill-trace` target in [prefill_profile.mk](../../tests/metal/decode/prefill_profile.mk) takes the engine Makefile as its base and builds `stbl/build/metal/decode/libstbl-prefill-trace.dylib` with `STBL_METAL_PREFILL_TRACE`. It leaves the installed library alone. This build requires the worker's `STBL_METAL_PREFILL_TRACE_FILE`. It adds timers, route counting and JSONL writes during prefill. Use the ordinary library for timing and parity.
+
+Each timed worker continues greedily for two windows of 128 retained tokens. Drafts use seven fixed proposals and keep the matching prefix. The fixture uses two tokens per window. The raw output keeps snapshots and deltas for main and draft hits and misses and the nine `stbl_timing` slots in [TIMING order](../../tests/metal/decode/prefill_cases.py). Lookups include cache hits. Each report also records the observed slot count, parallel CRC mode, span size, process peak RSS and VM counter changes. The manifest pins the build's eight-reader default. Trace mode checks it against the live stream.
+
+Each trace line gives one submission's dispatch count and host encode, commit, wait and GPU microseconds. A submission covering several stages is `mixed`. The last line gives stage encoding costs, exposed row and slot waits, route and QSA selection, lookup and head costs, logical tiles, spans, the group-size histogram and job totals in layer-major expert order. Stage costs leave out opening each batch and any attempt dropped for a lost binding. Copy bytes cover embedding replication, span transfers, the final layer-path logit move and MTP carry transfers. They exclude ring updates, device memory traffic and format conversion. MTP flush includes its own submissions. Chunked prefill can leave the final tile pending until the next call. Never add GPU, host wait and MTP intervals together.
+
+## Read the results
+
+Native timing uses the shared Metal benchmark lock, suite host checks, a clean checkout, AC power and a 60-second VM preflight before each worker. OS file cache state is uncontrolled. The checkpoint identity combines the config and store manifest hashes with a metadata fingerprint of the files, avoiding a full read of the weights. Keep the entire session directory private, including logs. A failed or flagged timing stops the sweep. Keep its evidence and rerun the sequence in a fresh directory.
+
+The offline checker recomputes the order, hashes, counters, outputs and summary. Add `--require-timing` to reject mock, trace or parity evidence. On a first timing directory, `--confirm REPEAT PARITY` also checks a second independent timing directory and the matching same-open parity directory. Use the same build and experiment settings throughout.
+
+For each case the gain is `1 - B / A` in adjacent pairs. Each report names its `baseline`, which is `chunked` or, for `--switch`, the `layer` parent. The 15% rule compares with chunked prefill, so `meets_15_percent` is null for a switch. Divide each arm's range by its median and take the larger ratio as repeat noise. Throughput uses input length divided by median seconds. The report gives the saving needed for each target as `median_seconds - positions / target_rate`. The budget screen suggests the smallest size faster in both orders within the fastest candidate's repeat noise. A screen alone cannot establish memory fit, decode safety or a new default.
+
+## Host coverage
+
+```sh
+python3 -B tests/metal/decode/test_prefill_profile.py
+make -C stbl/metal/engine CXX=g++ -f ../../../tests/metal/decode/prefill_profile.mk test-prefill-profile
+make -s -n -C stbl/metal/engine -f ../../../tests/metal/decode/prefill_profile.mk prefill-trace
+```
+
+The offline checks ran on Windows and WSL. The second command adds a WSL test of how the trace divides a submission among its stages. The last one prints the trace build recipe. Omit `-n` on an Apple Silicon build host to compile it. The capture commands above ran in WSL with the four-layer Qwen4 CPU simulator, `smoke`, and local fixture IDs. The simulator checks both paths, the evidence format and failure handling. Native Apple Silicon correctness, memory fit and speed require separate device runs.

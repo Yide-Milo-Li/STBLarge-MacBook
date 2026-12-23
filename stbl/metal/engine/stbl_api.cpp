@@ -48,6 +48,7 @@
 #include "models/qwen4_moe/metal/draft_config.h"
 #include "models/qwen4_moe/metal/mtp_decoder.h"
 #include "models/qwen4_moe/metal/layer_prefill.h"
+#include "models/qwen4_moe/metal/prefill_trace.h"
 
 namespace {
 
@@ -305,6 +306,7 @@ void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, 
     m->reversible = false;
     m->last_positions = 0;
     const auto account = [&](const DecodeTokenReport &report) {
+        STBL_PREFILL_OBSERVE(trace->account(report));
         m->hits += report.hits + report.prefetch_hits;
         m->misses += report.demand_misses;
         m->seconds[kNgram] += report.row_wait_us * 1e-6;
@@ -473,7 +475,13 @@ int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
     return guarded(m, [&] {
         m->prefill_spans = m->span_capacity = m->span_bytes = 0;
         int next = -1;
+#ifdef STBL_METAL_PREFILL_TRACE
+        PrefillTrace trace(n);
+#endif
         forward(m, tokens, n, Feed::Prefill, logits, &next);
+#ifdef STBL_METAL_PREFILL_TRACE
+        trace.finish(m->stream->config().readers);
+#endif
         return next;
     });
 }
