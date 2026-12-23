@@ -358,6 +358,7 @@ def cancellation(args, report):
     messages = [user(args.prompt)]
     for split in (True, False):
         label = "pieces" if split else "whole"
+        terminal = None
         for http in (False, True):
             name = ("http-" if http else "chat-") + "cancel-" + label
             chunk = (3 if split else None) if http else (None if split else 0)
@@ -376,6 +377,7 @@ def cancellation(args, report):
                 if split:
                     assert resumed["cached_tokens"] == cut["position"]
                 if http:
+                    assert terminal is not None, "missing terminal recovery for " + label
                     same(terminal, resumed)
                     clean, _ = run.turn("clean", continuation, sid="clean")
                     assert clean["how"] == "fresh" and not clean["cached_tokens"]
