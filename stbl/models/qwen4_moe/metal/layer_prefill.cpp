@@ -487,7 +487,8 @@ bool LayerPrefill::run(const int *tokens, uint32_t count, uint64_t budget, int &
         return true;
     } catch (const std::exception &e) {
         if (d.uncertain_) d.uncertain_prefill_ = std::move(span);
-        if (!d.failed_) d.fail(layer, "layer prefill", e.what(), why);
+        if (d.failed_) why = e.what();  // an exception through submit() leaves no message in why
+        else d.fail(layer, "layer prefill", e.what(), why);
         d.position_ = original;
         d.history_.resize(original);
         throw std::runtime_error(why);
