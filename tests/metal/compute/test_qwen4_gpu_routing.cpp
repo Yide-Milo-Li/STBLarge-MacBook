@@ -7,6 +7,7 @@
 #include <map>
 
 #include "qwen4_gpu_routing_cases.h"
+#include "models/qwen4_moe/metal/routing_exp.h"
 
 #ifdef QWEN4_ROUTING_DEVICE
 #include "metal/compute/benchmark_lock.h"
@@ -87,7 +88,7 @@ struct Totals {
     unsigned n = 0;
 };
 
-void device_checks(Dispatcher &d) {
+void device_checks(Dispatcher &d, const DeviceBuffer &table) {
     ComputeError err;
     const GpuRoutingShape s{1, 256, 8};
     DeviceBuffer x, rows, packet, small;
@@ -99,7 +100,7 @@ void device_checks(Dispatcher &d) {
                        const DeviceBuffer &out, const char *field) {
         CommandBatch batch;
         REQUIRE(d.begin_batch(batch, err));
-        REQUIRE(!encode_gpu_routing(d, batch, shape, input, scratch, out, err));
+        REQUIRE(!encode_gpu_routing(d, batch, shape, table, input, scratch, out, err));
         REQUIRE(err.field == field);
     };
     refuses({9, 256, 8}, x, rows, packet, "shape");
@@ -109,9 +110,14 @@ void device_checks(Dispatcher &d) {
     refuses(s, x, rows, x, "buffers");
     refuses(s, x, x, packet, "buffers");
     refuses(s, x, rows, rows, "buffers");
+    refuses(s, x, rows, table, "buffers");
+    CommandBatch batch;
+    REQUIRE(d.begin_batch(batch, err));
+    REQUIRE(!encode_gpu_routing(d, batch, s, small, x, rows, packet, err));
+    REQUIRE(err.field == "buffer");
 }
 
-void run(Dispatcher &d, const Case &test, const Packet &expected, Differences &diff, Totals *totals) {
+void run(Dispatcher &d, const DeviceBuffer &table, const Case &test, const Packet &expected, Differences &diff, Totals *totals) {
     ComputeError err;
     DeviceBuffer x, rows, packet;
     const auto s = test.shape;
@@ -128,7 +134,7 @@ void run(Dispatcher &d, const Case &test, const Packet &expected, Differences &d
         CommandBatch batch;
         GemvTiming timing;
         const auto begin = Clock::now();
-        if (!d.begin_batch(batch, err) || !encode_gpu_routing(d, batch, s, x, rows, packet, err))
+        if (!d.begin_batch(batch, err) || !encode_gpu_routing(d, batch, s, table, x, rows, packet, err))
             throw std::runtime_error(err.format());
         const auto encoded = Clock::now();
         if (!d.commit(batch, err) || !d.wait(batch, timing, err)) throw std::runtime_error(err.format());
@@ -167,11 +173,16 @@ int main(int argc, char **argv) try {
         throw std::runtime_error(err.format());
     std::cout << "device=" << d->device_caps().name << " math=" << d->compiler_settings().math_mode
               << " routing_sha256=" << d->library_sha256(kGpuRoutingLibrary) << '\n';
-    device_checks(*d);
+    DeviceBuffer table;
+    const auto start = Clock::now();
+    if (!prepare_routing_exp(*d, table, err)) throw std::runtime_error(err.format());
+    std::cout << "exp_table_bytes=" << table.bytes() << " setup_ms="
+              << std::chrono::duration<double, std::milli>(Clock::now() - start).count() << '\n';
+    device_checks(*d, table);
     Differences diff;
     Totals totals[kForwardWidth + 1];
     for (const auto &test : fixtures)
-        run(*d, test, reference(test), diff, check_only ? nullptr : &totals[test.shape.columns]);
+        run(*d, table, test, reference(test), diff, check_only ? nullptr : &totals[test.shape.columns]);
     for (uint32_t width = 1; width <= kForwardWidth; ++width) {
         const auto &t = totals[width];
         if (!t.n) continue;
@@ -191,6 +202,32 @@ int main(int argc, char **argv) try {
 #else
     (void)argc;
     (void)argv;
+    // Cover both signs of the smaller operand, including cancellation and
+    // the half-ulp boundary when the exponent gap reaches 24.
+    std::vector<uint32_t> table(routing_exp::words);
+    REQUIRE(routing_exp::build(table.data()));
+    for (int gap = 0; gap <= 26; ++gap) {
+        for (int a = 128; a < 256; ++a) {
+            for (int b = 128; b < 256; ++b) {
+                for (int sign : {-1, 1}) {
+                    const float delta = std::abs(a + std::ldexp(float(sign * b), -gap));
+                    for (int power : {-35, -32, -23, -8, -2}) {
+                        const float d = std::ldexp(delta, power);
+                        if (d > 80.0f) continue;
+                        const auto bits = f32_bits(d);
+                        uint32_t result = f32_bits(1.0f);
+                        if (bits >= routing_exp::first) {
+                            const auto tail = table[bits % routing_exp::grid];
+                            REQUIRE(tail < routing_exp::tails);
+                            const auto page = (bits - routing_exp::first) / routing_exp::grid;
+                            result = table.at(routing_exp::grid + page * routing_exp::tails + tail);
+                        }
+                        REQUIRE(result == f32_bits(std::exp(-d)));
+                    }
+                }
+            }
+        }
+    }
     for (const auto &test : fixtures) {
         auto packet = reference(test);
         if (test.name == "disjoint") REQUIRE(packet[0] == test.shape.pairs());

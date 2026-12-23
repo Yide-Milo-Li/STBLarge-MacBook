@@ -10,12 +10,42 @@ struct RoutingParams {
 // Mirrors kGpuRoutingMinExpArg in gpu_routing.h, where the bound is derived.
 constant float kMinExpArg = -80.0f;
 
+// routing_exp.h packs every reachable tail of a BF16 difference. The
+// table is device-resident and independent of the input window.
+inline float route_exp(device const uint *table, float distance) {
+    uint bits = as_type<uint>(distance) & 0x7fffffffu;
+    if (bits < 0x32800000u) return 1.0f;
+    uint tail = table[bits & 32767u];
+    if (tail >= 2048u || bits >= 0x43000000u) return -1.0f;
+    uint page = (bits - 0x32800000u) >> 15;
+    return as_type<float>(table[32768u + page * 2048u + tail]);
+}
+
+// Both operands and the result are positive normal floats within the span
+// limit. Form the 24-bit quotient and round the remainder once, ties to even.
+inline float route_divide(float numerator, float denominator) {
+    uint x = as_type<uint>(numerator), y = as_type<uint>(denominator);
+    uint exponent = 127u + (x >> 23) - (y >> 23);
+    uint a = 0x800000u | (x & 0x7fffffu);
+    uint b = 0x800000u | (y & 0x7fffffu);
+    if (a < b) { a <<= 1; --exponent; }
+    uint q = 0;
+    for (uint bit = 0; bit < 24; ++bit) {
+        bool take = a >= b;
+        q = (q << 1) | uint(take);
+        a = (a - (take ? b : 0u)) << 1;
+    }
+    q += uint(a > b || (a == b && (q & 1u)));
+    return as_type<float>(((exponent - 1u) << 23) + q);
+}
+
 // One 32-lane group per position. Rows contain (expert, FP32 weight bits)
 // pairs. An out-of-range first expert rejects the entire window: p.experts
 // for nonfinite values, p.experts + 1 for a possible underflow.
 kernel void qw_route_rows(device const ushort *logits [[buffer(0)]],
                           device uint *rows [[buffer(1)]],
-                          constant RoutingParams &p [[buffer(2)]],
+                          device const uint *table [[buffer(2)]],
+                          constant RoutingParams &p [[buffer(3)]],
                           uint col [[threadgroup_position_in_grid]],
                           uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float scores[1024];
@@ -54,12 +84,21 @@ kernel void qw_route_rows(device const ushort *logits [[buffer(0)]],
     float sum = 0.0f;
     for (uint e = lane; e < p.experts; e += 32u) {
         float x = as_type<float>(uint(input[e]) << 16);
-        scores[e] = precise::exp(x - largest);
+        scores[e] = route_exp(table, largest - x);
+        bad |= uint(scores[e] <= 0.0f);
         sum += scores[e];
     }
-    for (uint h = 16; h; h >>= 1) sum += simd_shuffle_xor(sum, h);
+    for (uint h = 16; h; h >>= 1) {
+        bad |= simd_shuffle_xor(bad, h);
+        sum += simd_shuffle_xor(sum, h);
+    }
+    if (bad) {
+        if (!lane) row[0] = p.experts;
+        return;
+    }
     for (uint e = lane; e < p.experts; e += 32u)
-        scores[e] = precise::divide(scores[e], sum);
+        scores[e] = route_divide(scores[e], sum);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Each lane owns up to 32 candidates. Pick the lowest ID on ties.
     uint taken = 0;
@@ -127,7 +166,7 @@ kernel void qw_route_rows(device const ushort *logits [[buffer(0)]],
     for (uint h = padded >> 1; h; h >>= 1) selected += simd_shuffle_xor(selected, h);
     if (lane < p.k) {
         row[2u * lane] = id;
-        row[2u * lane + 1u] = as_type<uint>(precise::divide(score, selected + 1e-20f));
+        row[2u * lane + 1u] = as_type<uint>(route_divide(score, selected + 1e-20f));
     }
 }
 

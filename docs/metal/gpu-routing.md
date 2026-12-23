@@ -33,8 +33,10 @@ its numbers alone do not show a speedup.
 
 ## Data and ordering
 
-`encode_gpu_routing` takes three distinct dispatcher buffers, all starting
-at offset zero. Keep them alive through `wait`. Discard a failed batch.
+`prepare_routing_exp` fills one read-only buffer per dispatcher. Pass it to
+`encode_gpu_routing` alongside the three distinct dispatcher buffers for
+logits, scratch and output. All start at offset zero. Keep them alive
+through `wait`. Discard a failed batch.
 The input holds 1 to 8 contiguous positions with 32 to 1024 experts each
 in multiples of 32. K ranges from 1 to 8. Qwen4 uses 256 experts and K = 8.
 
@@ -63,6 +65,29 @@ finite rows. The [M5 Pro flushes subnormals](phase4-dense.md) and the CPU
 keeps them, which can change a tie at the cutoff and so the selected
 experts. Within the limit, every exponential, probability and weight is a
 normal FP32 value for up to 1024 experts.
+
+## Matching the host arithmetic
+
+At `8e9dbb4` the M5 Pro selected the same IDs and ranks as the CPU but
+the check-only run found 420 different FP32 weight words. The first
+disjoint row differed by one ULP. That comparison did not isolate the
+contributions of exponentiation and division.
+
+The revised prototype tabulates the host's scalar exponential once, before
+it sees any input. For a positive difference with exponent E, one of the
+two BF16 operands has magnitude at least 2^(E−1). That operand falls on a
+grid spaced 32,768 FP32 ulps apart. The other operand leaves a remainder
+whose distance to the nearest grid point has at most eight significant
+bits. [The generator](../../stbl/models/qwen4_moe/metal/routing_exp.h)
+packs the 2,048 possible remainders for each grid interval. Differences
+below 2^−26 give a rounded exponential of one. The GPU looks up the
+remaining values and divides positive normal floats with a 24-bit
+quotient and a final round to nearest, ties to even.
+
+The prototype allocates 69,337,088 bytes for this table. The executable
+reports setup time separately. The production decoder allocates none of
+it. Selection, normalization, ordering and the union run on the GPU in
+the prototype. The CPU oracle and its exact comparison are unchanged.
 
 ## Evidence and acceptance
 
@@ -93,10 +118,6 @@ The third position must reuse the first slot. The WSL simulator matched
 all 161 cases and caught all ten shader mutations, including a search
 that forgets earlier slots.
 
-Apple GPU compilation, FP32 parity and performance remain unverified.
-On the M5 Pro, sigmoid and SiLU were up to
-[2 ULP](phase4-dense.md) from the host, so expect `exp` alone to differ for
-some logits and the FP32 weight check to fail there. The gate has no
-tolerance for this. The mutation target needs a clean baseline and cannot
-run until the weights match. Keep the CPU result authoritative even when a
-difference would disappear at BF16 precision.
+The revised shader matched all 161 simulated cases and caught 11 mutations,
+including truncated division. It still needs a native Apple GPU run of
+both targets. Keep CPU selection authoritative until then.

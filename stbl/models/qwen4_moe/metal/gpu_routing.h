@@ -38,11 +38,16 @@ inline constexpr uint32_t kGpuRouteUnderflow = 0x40000000u;
 // device error. Route a rejected window on the CPU.
 inline constexpr float kGpuRoutingMinExpArg = -80.0f;
 
-// Experimental only. Load kGpuRoutingLibrary once, keep all three buffers
+// Experimental only. Prepare the lookup once per device, keep all four buffers
 // distinct and discard the batch on failure. Check against select_routes
 // before trusting any packet. CPU routing remains authoritative.
+bool prepare_routing_exp(const stbl::metal::compute::Dispatcher &dispatcher,
+                         stbl::metal::compute::DeviceBuffer &table,
+                         stbl::metal::compute::ComputeError &err);
+
 bool encode_gpu_routing(const stbl::metal::compute::Dispatcher &dispatcher,
                         stbl::metal::compute::CommandBatch &batch, GpuRoutingShape shape,
+                        const stbl::metal::compute::DeviceBuffer &table,
                         const stbl::metal::compute::DeviceBuffer &logits,
                         const stbl::metal::compute::DeviceBuffer &rows,
                         const stbl::metal::compute::DeviceBuffer &packet,

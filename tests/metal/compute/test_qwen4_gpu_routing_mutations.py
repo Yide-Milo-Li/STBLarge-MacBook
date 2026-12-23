@@ -15,8 +15,9 @@ BASE = ROOT / "stbl/metal/compute/kernels.metal"
 ROUTING = ROOT / "stbl/models/qwen4_moe/metal/kernels_qwen4_routing.metal"
 
 CASES = (
-    ("exp-ulp", "scores[e] = precise::exp(x - largest);",
-     "scores[e] = as_type<float>(as_type<uint>(precise::exp(x - largest)) - (e & 1u));", "fp32_bits"),
+    ("exp-ulp", "scores[e] = route_exp(table, largest - x);",
+     "scores[e] = as_type<float>(as_type<uint>(route_exp(table, largest - x)) - (e & 1u));", "fp32_bits"),
+    ("truncate-division", "q += uint(a > b || (a == b && (q & 1u)));", "", "fp32_bits"),
     ("span-limit", "kMinExpArg = -80.0f;", "kMinExpArg = -80.5f;", "count_or_status"),
     ("span-scan", "if (x < smallest) smallest = x;", "smallest = x;", "count_or_status"),
     ("tie-membership", "value == best && other < id", "value == best && other > id", "union"),
