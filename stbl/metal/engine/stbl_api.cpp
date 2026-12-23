@@ -71,6 +71,7 @@ struct stbl_model {
     int ctx = 0;
     int vocab = 0;
     int last_positions = 0;
+    uint64_t prefill_spans = 0, span_capacity = 0, span_bytes = 0;
     bool reversible = false, lazy = false;
     DraftEnvironment environment;
     MtpDecoder *mtp = nullptr;  // owned by decoder
@@ -309,6 +310,9 @@ void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, 
             account(report);
             if (next) *next = chosen;
             if (logits) std::transform(m->decoder->logits(), m->decoder->logits() + m->vocab, logits, bf16_value);
+            m->prefill_spans = report.prefill_spans;
+            m->span_capacity = report.span_capacity;
+            m->span_bytes = report.span_bytes;
             m->last_positions = n;
             return;
         }
@@ -439,10 +443,22 @@ int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *nex
 // logits: the last position's. Returns the greedy token after it.
 int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
     return guarded(m, [&] {
+        m->prefill_spans = m->span_capacity = m->span_bytes = 0;
         int next = -1;
         forward(m, tokens, n, Feed::Prefill, logits, &next);
         return next;
     });
+}
+
+// Optional Metal diagnostics. A fallback or failed prefill leaves no span
+// evidence. Report the effective cache settings, including device defaults.
+int stbl_metal_prefill_stats(const stbl_model *m, uint64_t *out, int n) {
+    if (!m || !m->stream) return 0;
+    const uint64_t values[] = {m->prefill_spans, m->span_capacity, m->span_bytes,
+                               m->stream->config().capacity, m->stream->parallel_crc()};
+    constexpr int count = sizeof values / sizeof values[0];
+    if (out && n > 0) std::copy_n(values, std::min(n, count), out);
+    return count;
 }
 
 // A long call commits each full chunk before starting the next one.
@@ -490,6 +506,7 @@ void stbl_reset(stbl_model *m) {
     if (!m) return;
     try {
         m->decoder->restart();
+        m->prefill_spans = m->span_capacity = m->span_bytes = 0;
         end_block(m);
     } catch (const std::exception &e) { m->err = e.what(); }
 }
@@ -519,6 +536,7 @@ int64_t stbl_state_save(stbl_model *m, void *dst, size_t cap) {
 int stbl_state_load(stbl_model *m, const void *src, size_t len) {
     return guarded(m, [&] {
         m->decoder->load_state(src, len);
+        m->prefill_spans = m->span_capacity = m->span_bytes = 0;
         end_block(m);
         return 0;
     });

@@ -20,6 +20,21 @@ Prompts of at least 64 positions use the chunked path's finite-range test. On a 
 
 If the budget cannot hold a span longer than one tile or the initial buffer allocation fails, the decoder uses chunked prefill before committing the previous block. Zero disables the pass. Invalid byte counts fail before consuming input. Once the pass starts, a failure stops decoding until reset or state restore. If a submission loses its completion notification, the decoder retains the buffer, quarantines any live lease and requires a reopen.
 
+## Span budgets
+
+For the 40-layer, 256-expert checkpoint, the x86-64 host layout charges 18,537 fixed bytes and 86,200 bytes per position. One 4,096-position span needs about 337 MiB. A single 32,768-position span would need about 2.63 GiB. The byte limit bounds the extra allocation independently of the context length.
+
+| Limit | Bytes | Full span when split | Spans for 4,096 positions |
+|---:|---:|---:|---:|
+| 64 MiB | 67108864 | 776 | 6 |
+| 128 MiB | 134217728 | 1,552 | 3 |
+| 192 MiB | 201326592 | 2,328 | 2 |
+| 384 MiB | 402653184 | 4,664 | 1 |
+
+These are layout estimates. The optional Metal function `stbl_metal_prefill_stats(model, out, count)` returns the field count and writes up to five unsigned 64-bit values in order. They give the number of completed spans, maximum positions in one span for this call, bytes of the shared Metal buffer, effective cache slots and parallel CRC flag. Host scheduler data also counts against the budget. Chunked prefill, fallback, failed prefill, reset and state restore clear the first three fields. Query the statistics outside the timed call.
+
+For each budget and the chunked control, use a fresh process, 8,192 context positions, 5,120 slots and drafts off. Time only `stbl_prefill` and repeat in reverse order. Compare the predicted token, every bit of the last logits and the serialized session. Record lookups, misses, peak RSS and memory counter deltas. Choose candidates on independent training prompts. Check a longer prompt and a [full 32K capacity scan](phase5-capacity.md#compare-cache-sizes-and-crc-modes) with the chosen budget before drawing conclusions about speed or memory headroom.
+
 ## Verification
 
 The [ABI comparison](../../tests/metal/decode/test_layer_prefill.py) ran on x86-64 Linux under WSL2 with g++ 13.3, a private CPU dispatcher and the converted four-layer Qwen4 fixture. It begins with three kept positions from a five-position verification block. It checks the greedy token, all output logit bits, the serialized session, fixed drafts when enabled and two more steps with their final session.
@@ -38,3 +53,5 @@ A one-byte budget and a switch value of `01` each reproduced the chunked counts 
 The [fixture test](../../tests/metal/decode/test_layer_prefill.cpp) uses a one-slot lease limit. It checks the layer unions, an F11 binding lost once or on both attempts, main and MTP row errors, a row that lands after its timeout, a failed expert load, nonfinite head output, recovery and lost completion. The `test-layer-prefill` target takes the converted `--write-fixture` directory as `CKPT`. The ABI comparison takes a library, checkpoint and token IDs through `--lib`, `--ckpt` and `--ids`. Use `--draft` for MTP and `--guards` for the fallback checks.
 
 At `8e9dbb4` the M5 Pro passed the 17-, 129- and 2,052-position checks with drafts off and on. Four fresh processes ran 4,096 input positions in off/on/on/off order, with 5,120 slots and drafts off. The layer pass averaged 109.857 seconds against 100.379 seconds for chunked prefill, 9.44% longer despite fewer lookups. Lookup counts include hits. Repeat that comparison on the revised path before drawing any performance conclusion or changing the default.
+
+At `a7c9d00` the six prompt and draft combinations passed again. All four 4,096-position processes produced token 6187 with identical final logits and session bytes. The chunked path made 710,843 lookups with 52,028 misses. The 64 MiB layer pass made 42,836 lookups, all misses. In the clean first pair, chunked took 100.4398 seconds and layer-wise took 84.1674 seconds, 16.20% less time. The reverse pair recorded four swap-ins during layer-wise prefill and one pageout during the chunked process. That pair fails the timing check, so the result does not establish a repeatable speedup.

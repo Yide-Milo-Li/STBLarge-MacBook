@@ -28,6 +28,38 @@ def bind(path):
     return lib
 
 
+def prefill_stats(lib, model):
+    """Read the last completed prefill, including which cache policy actually ran."""
+    get = getattr(lib, "stbl_metal_prefill_stats", None)
+    if get is None:
+        return None
+    get.argtypes, get.restype = [ct.c_void_p, ct.c_void_p, ct.c_int], ct.c_int
+    fields = ("spans", "span_capacity", "span_bytes", "slots", "parallel_crc")
+    values = (ct.c_uint64 * len(fields))()
+    if get(model, values, len(fields)) != len(fields):
+        raise ValueError("incomplete Metal prefill statistics")
+    return dict(zip(fields, values))
+
+
+def validate_prefill(stats, positions, slots, budget):
+    """Do not count a chunked fallback as a successful layer-wise measurement."""
+    if stats is None:
+        if budget:
+            raise ValueError("missing Metal prefill statistics for a layer-wise pass")
+        return  # Older libraries can still run the original capacity scan.
+    if (any(type(stats[k]) is not int or stats[k] < 0 for k in
+            ("spans", "span_capacity", "span_bytes", "slots", "parallel_crc")) or
+            stats["parallel_crc"] > 1 or stats["slots"] != slots):
+        raise ValueError("invalid effective cache settings")
+    n = stats["span_capacity"]
+    if not budget:
+        if n or stats["spans"] or stats["span_bytes"]:
+            raise ValueError("unexpected layer-wise prefill")
+    elif (not WIDTH < n <= positions or (n < positions and n % WIDTH) or
+          stats["spans"] != (positions + n - 1) // n or not 0 < stats["span_bytes"] <= budget):
+        raise ValueError("missing or inconsistent layer-wise spans")
+
+
 def backend(lib):
     """A CPU stand-in for the dispatcher exports the same ABI but does not link the Metal framework."""
     # dlsym on a library's handle also searches the libraries it links.
@@ -77,6 +109,8 @@ def exercise(lib, model, ids, case):
     anchor = checked(lib.stbl_prefill(model, prompt, pos, None))
     if lib.stbl_pos(model) != pos:
         raise ValueError("prefill position differs")
+    spans = prefill_stats(lib, model)
+    validate_prefill(spans, pos, slots, case.get("layer_prefill_bytes", 0))
 
     # A repeated prompt may use very few distinct experts. Touch the rest
     # before measuring the continuation so unused slots cannot hide pressure.
@@ -151,12 +185,14 @@ def exercise(lib, model, ids, case):
     # allocated until the supervisor has sampled them at least once.
     time.sleep(2.5 * SAMPLE_SECONDS)
     digest = hashlib.sha256(bytes((ct.c_int * (WIDTH + 1))(*continuation, anchor))).hexdigest()
-    return dict(positions=pos, at_open=initial, main=main, mtp=draft, draft_rounds=rounds, verified_proposals=verified,
+    return dict(positions=pos, at_open=initial, prefill=spans, main=main, mtp=draft, draft_rounds=rounds, verified_proposals=verified,
                 prefetch=dict(zip(("reads", "early_hits", "late_hits", "cancelled"), prefetch)),
                 warmed_slots=warmed, ready_main=slots - draft_keys, ready_mtp=draft_keys, continuation_sha256=digest)
 
 
 def probe(path, ckpt, ids, case):
+    budget = case.get("layer_prefill_bytes", 0)
+    os.environ.update(STBL_METAL_LAYER_PREFILL=str(int(bool(budget))), STBL_METAL_LAYER_PREFILL_BYTES=str(budget))
     os.environ.update(STBL_DSPARK=str(int(case["mtp"])), STBL_MTP_DRAFTS=str(WIDTH - 1),
                       STBL_METAL_PREFETCH_FILL=str(int(case["prefetch_fill"])))
     for key in ("STBL_DUMP", "STBL_DUMP_ROUTES", "STBL_DRAFT_TOPK"):

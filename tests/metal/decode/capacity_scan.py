@@ -11,7 +11,7 @@ import tempfile
 import time
 
 from capacity_model import budget, estimate, read_model
-from capacity_probe import SAMPLE_SECONDS, WIDTH
+from capacity_probe import SAMPLE_SECONDS, WIDTH, validate_prefill
 
 CONTEXTS = (4096, 8192, 16384, 32768)
 REQUIRED = {"swapins", "swapouts", "swap_used_mb", "compressions", "pressure_level"}
@@ -40,8 +40,14 @@ def plan(args, model, config):
                 elif slots > cache["total_slots"]:
                     # stbl_open would clamp this to the number of experts.
                     status = "above_store"
+                sizes = estimate(model, config, context, slots, mtp, args.prefetch_fill)
+                if args.layer_prefill_bytes:
+                    if (args.tokens or context) <= 2 * WIDTH:
+                        raise ValueError("a layer-wise probe needs more than 16 total positions")
+                    sizes["span_budget"] = args.layer_prefill_bytes
+                    sizes["subtotal"] += args.layer_prefill_bytes
                 yield dict(context=context, positions=args.tokens or context, mtp=mtp, capacity=slots, cache=cache,
-                           estimated_bytes=estimate(model, config, context, slots, mtp, args.prefetch_fill),
+                           estimated_bytes=sizes,
                            status=status, fits=False if status == "below_minimum" else None)
 
 
@@ -97,6 +103,13 @@ def verify_pair(report, context, capacity, growth):
                 row["estimated_bytes"]["subtotal"] >= report["physical_bytes"]):
             raise ValueError(f"{mode}: invalid slot or memory budget")
         data = row["measured"]
+        budget_bytes = report.get("layer_prefill_bytes", 0)
+        sizes = row["estimated_bytes"]
+        if (type(budget_bytes) is not int or not 0 <= budget_bytes < 2**64 or
+                sizes.get("span_budget", 0) != budget_bytes or
+                (budget_bytes and sizes["subtotal"] != sum(v for k, v in sizes.items() if k != "subtotal"))):
+            raise ValueError(f"{mode}: inconsistent span budget")
+        validate_prefill(data.get("prefill"), context - WIDTH, capacity, budget_bytes)
         if data["backend"] != "metal" or not check_result(row, data):
             raise ValueError(f"{mode}: invalid Metal measurements")
         vm = row["vm"]
@@ -114,11 +127,32 @@ def verify_pair(report, context, capacity, growth):
             raise ValueError(f"{mode}: inconsistent largest_fit")
     if rows[0]["measured"]["continuation_sha256"] != rows[1]["measured"]["continuation_sha256"]:
         raise ValueError("the capacity probes disagree on the continuation")
+    if rows[0]["measured"].get("prefill") != rows[1]["measured"].get("prefill"):
+        raise ValueError("the capacity probes used different span or CRC settings")
+    return rows[0]["measured"]
+
+
+def verify_comparison(control, layer, context, capacity, growth):
+    """Compare two complete off/on pairs with only the prefill path changed."""
+    if control.get("layer_prefill_bytes") or not layer.get("layer_prefill_bytes"):
+        raise ValueError("expected a chunked control and a layer-wise scan")
+    a = verify_pair(control, context, capacity, growth)
+    b = verify_pair(layer, context, capacity, growth)
+    for key in ("library_sha256", "config_sha256", "ids_sha256", "model", "physical_bytes",
+                "expect_default", "prefetch_fill", "warm_seconds", "max_seconds"):
+        if (key.endswith("_sha256") and not re.fullmatch("[0-9a-f]{64}", control.get(key, ""))) or control[key] != layer[key]:
+            raise ValueError(f"missing or mismatched {key} across prefill scans")
+    if not a.get("prefill") or a["prefill"]["parallel_crc"] != b["prefill"]["parallel_crc"]:
+        raise ValueError("missing or mismatched CRC policy across prefill scans")
+    if a["continuation_sha256"] != b["continuation_sha256"]:
+        raise ValueError("chunked and layer-wise continuations differ")
+    return b["prefill"]
 
 
 def run_probe(args, report, row, sample, growth):
     case = {key: row[key] for key in ("context", "positions", "capacity", "mtp")}
     case["expect_default"] = args.expect_default
+    case["layer_prefill_bytes"] = args.layer_prefill_bytes or 0
     case.update(supervisor=os.getpid(), total_slots=row["cache"]["total_slots"], prefetch_fill=args.prefetch_fill,
                 ids_sha256=report["ids_sha256"], **{key: report["model"][key] for key in ("vocab", "layers", "experts")})
     cmd = [sys.executable, "-B", str(Path(__file__).with_name("capacity_probe.py")), str(args.lib),
@@ -198,6 +232,7 @@ def run_probe(args, report, row, sample, growth):
         return reason
     try:
         measured = json.loads(stdout)
+        validate_prefill(measured.get("prefill"), row["positions"] - WIDTH, row["capacity"], case["layer_prefill_bytes"])
         if not check_result(row, measured):
             return "invalid_result"
     except (ValueError, KeyError, TypeError):
@@ -234,6 +269,7 @@ def scan(args, sample, output, growth):
     memory = int(physical) if physical.isdigit() else None
     report = dict(schema_version=1, mode="plan" if args.plan_only else "metal_abi", model=model, physical_bytes=memory,
                   platform=sys.platform, ids_sha256=hashlib.sha256(source).hexdigest(),
+                  layer_prefill_bytes=args.layer_prefill_bytes or 0,
                   prefetch_fill=args.prefetch_fill, warm_seconds=args.warm_seconds, max_seconds=args.max_seconds,
                   most_slots=args.most_slots, expect_default=args.expect_default, runs=runs, largest_fit={})
     if not args.plan_only:
@@ -244,6 +280,7 @@ def scan(args, sample, output, growth):
     save(args.json, report)
     stop = None
     digests = {}
+    policies = {}
     for row in runs:
         context, mtp, slots = row["context"], row["mtp"], row["capacity"]
         if row["status"] == "pending":
@@ -259,8 +296,11 @@ def scan(args, sample, output, growth):
                 row["status"] = run_probe(args, report, row, sample, growth)
             if row["status"] in COMPLETE:
                 digest = row["measured"]["continuation_sha256"]
+                policy = row["measured"].get("prefill")
                 if digests.setdefault(context, digest) != digest:
                     row["status"] = "continuation_mismatch"
+                elif policies.setdefault((context, slots), policy) != policy:
+                    row["status"] = "prefill_mismatch"
             if row["status"] == "fit":
                 row["fits"] = True
                 report["largest_fit"].setdefault(str(context), {})["mtp_on" if mtp else "mtp_off"] = slots
