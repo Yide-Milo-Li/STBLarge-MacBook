@@ -12,6 +12,7 @@ import tempfile
 from unittest.mock import patch
 
 import run_suite_session as session
+from test_capacity_scan import ScanTests, legacy
 from test_suite_entry import bench_suite
 from test_suite_session import git
 
@@ -112,6 +113,39 @@ def invoker(env):
     return invoke
 
 
+def check_capacity(invoke, short, full):
+    """Pass capacity reports from fake workers through the archive check, relabelled and unchanged."""
+    suite = session.load(short / "session.json")
+    path = short.parent / "capacity.json"
+    memory = suite["environment"]["memory_bytes"]
+    scans = ScanTests()
+    scans.setUp()
+    try:
+        automatic, explicit, control = (
+            scans.invoke("--contexts", "32768", "--capacities", *options, memory=memory)[2]
+            for options in (("4096", "--expect-default"), ("4096",), ("5120",)))
+    finally:
+        scans.doCleanups()
+
+    def verify(report, **options):
+        session.write(path, {**report, "platform": "darwin"})
+        return invoke("check-phase5", short, full, "--capacity-report", path, **options)
+
+    for report in (automatic, explicit, control):
+        report.update({key: suite[key] for key in ("library_sha256", "config_sha256")})
+    assert "32K at 4096 slots (automatic) passed with matching" in verify(automatic)
+    assert "32K at 5120 slots (explicit) passed with matching" in verify(control)
+    old = legacy(control)
+    assert "32K at 5120 slots (explicit) passed with matching" in verify(old)
+    for key in ("expect_default", "library_sha256", "config_sha256"):
+        del old[key]
+    assert "Legacy scan has no library or config hashes" in verify(old)
+    verify({**explicit, "expect_default": True}, error="does not match an automatic capacity of 4096")
+    verify(legacy(automatic), error="automatic capacity is unverified")
+    verify({**control, "library_sha256": None}, error="missing or invalid library")
+    verify({**control, "library_sha256": "0" * 64}, error="another library or model config")
+
+
 def check_phase5(invoke, short, full):
     """Use the actual paired suite outputs, with a synthetic Mac host and archived Check 1."""
     reports = []
@@ -134,6 +168,7 @@ def check_phase5(invoke, short, full):
     assert "Paired Checks 1" in invoke("check-phase5", short, full)
     invoke("check-phase5", short, full, "--require-cuda", error="pending")
     invoke("check-phase5", short, full, "--require-valid-timing", error="timing is invalid")
+    check_capacity(invoke, short, full)
     arrays["logits"]["shape"][0] = 255
     session.write(short / "check1.json", first)
     invoke("check-phase5", short, full, error="invalid logits array")
