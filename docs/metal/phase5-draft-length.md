@@ -98,8 +98,9 @@ The simulation fits the slow run but does not prove what happened in it, because
 This setting is off by default and takes `0` or `1`. [Two sessions](#measured-on-the-m5-pro) on the M5 Pro found no streak above 37 rounds with it, against up to 138 without. With it on, the rule offers one draft after N rounds in a row without any, whatever the prices say.
 
 - **The wait follows from the cost.** A failed retry costs D + S. N is 50 × (D + S) / R, rounded up, so that this is at most 2% of the time of the rounds before it. N is never more than 50, because a draft that costs more than a round cannot pay and its price may be stale.
-- **Failures double the wait**, twice at most. If every retry fails, the overhead per token is at most 2% of R, then 1%, then 0.5%. The longest streak is 50 rounds before the first retry and 200 later. With the times above (10 + 29 of 54 ms), N is 36 and a failed retry adds 1.1 ms a token, then 0.5 and 0.3 ms.
+- **Failures double the wait**, twice at most. If every retry fails, the retries themselves cost at most 2% of R a token, then 1%, then 0.5%. The longest streak is 50 rounds before the first retry and 200 later. With the times above (10 + 29 of 54 ms), N is 36 and a failed retry adds 1.1 ms a token, then 0.5 and 0.3 ms.
 - **The bound uses the rule's own averages.** If D + S is in truth more than R, the overhead is (D + S) / 50 a token, then half and a quarter of that. Experts that a wrong draft pushes out of the cache are not in the price.
+- **The bound leaves out what follows a retry.** A failed retry can replace a stale D and so open the comparison above. The rule then projects a draft in every round, and each one that it refuses at its margin costs D. In the simulation above, with one step of 0.4 s and every draft wrong at a margin of 0.5, an answer of 256 tokens took 15% longer than with the setting off, and one of 1,000 tokens 18%. Without the slow step the rule costs about the same there with the setting off.
 - **The step of a retry renews both averages of D.** It counts once for every round that measured no step.
 - **A retry pays if its round was faster per token than rounds without drafts.** The wait then returns to N. If the comparison above still refuses the next round, that round offers its first draft anyway, at any margin. Further drafts need their price as usual, at the margins the rule reads, which can be much larger than 4. If the draft offered anyway does not pay, it counts as the first failure.
 
@@ -135,7 +136,7 @@ Two sessions used 5,120 slots and one cold process per setting and pass. The [fi
 - **The other answers did not change measurably.** The means of `summary-8000` and `explain-2600` differ by less than the answers of one setting do. Without the flagged process they are equal within 0.1%.
 - **`essay-2600` was 0.6% slower, 1.1% in the second session.** That is more than the range without the setting and less than the range with it. The two slowest answers, 47.01 and 45.84 ms, contain no retry. A retry offers exactly one draft after a streak, and neither answer has such a block after more than 12 rounds without one. So the difference is not the price of a retry.
 
-Retries are not logged. In the 26 answers with the setting on, eleven blocks fit one. The five prompts come from this repository's files, with one greedy answer of 257 tokens each. Text on which every retry fails was not measured. Its bound above is a calculation.
+Retries are not logged. In the 26 answers with the setting on, eleven blocks fit one. The five prompts come from this repository's files, with one greedy answer of 257 tokens each. Text on which every retry fails was not measured. Its costs above are a calculation and a simulation.
 
 ### Measuring it
 

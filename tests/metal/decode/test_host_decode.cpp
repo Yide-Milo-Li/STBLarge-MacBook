@@ -1247,6 +1247,15 @@ static void test_rule_streak() {
         CHECK(std::count(open.drafts.begin(), open.drafts.end(), 0u) == open.longest());
     }
 
+    // The waits bound the cost of the retries, not of the rule at the price they renew. Every draft
+    // is wrong here at a small margin. The first retry opens the gate, and each later round pays for
+    // a step whose draft it refuses, as the rule does with neither the slow step nor the setting.
+    const auto poor = [](size_t) { return Answer::Guess{false, 0.5f}; };
+    const auto quiet = play(false, false, 1000, poor, 0).first, failing = play(true, false, 1000, poor, 0).first;
+    const auto usual = play(false, false, 1000, poor).first;
+    CHECK(std::count(failing.drafts.begin(), failing.drafts.end(), 0u) >= 980);
+    CHECK(failing.seconds > 1.15 * quiet.seconds && std::abs(failing.seconds / usual.seconds - 1) < 0.01);
+
     // Drafts fail for 300 tokens and are right from then on.
     const auto change = [](size_t token) { return Answer::Guess{token >= 300, token >= 300 ? 9.0f : 5.0f}; };
     const auto resumed = [](const Answer &a) {
