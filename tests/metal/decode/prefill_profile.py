@@ -29,7 +29,7 @@ def benchmark_lock():
 
 def environment(job, switch, mock, trace):
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("STBL_", "P5_", "MOCK_", "DYLD_", "MTL_", "SUITE_"))}
+           if not k.startswith(("STBL_", "P5_", "MOCK_", "DYLD_", "METAL_", "MTL_", "SUITE_"))}
     env.update(settings(job["case"], job["arm"], switch))
     env.update(STBL_METAL_ROOT=str(ROOT / "stbl"), OPENBLAS_NUM_THREADS="1")
     if mock:

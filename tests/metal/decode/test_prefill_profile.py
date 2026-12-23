@@ -1,9 +1,11 @@
 """Offline tests. Construct a complete session, then corrupt one fact at a time."""
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import check_prefill_profile as check
 import prefill_cases as cases
@@ -184,6 +186,15 @@ class Profile(unittest.TestCase):
             self.assertEqual(a["STBL_METAL_LAYER_PREFILL_BYTES"], str(192 << 20))
             self.assertEqual(b[key], "1")
             self.assertNotIn("STBL_METAL_PREFILL_TRACE_FILE", a)
+
+    def test_environment(self):
+        # Metal's validation, capture and HUD switches in the calling shell would slow every timed call.
+        job = cases.schedule(dict(matrix="screen", mib=64, mode="time", switch=None))[0]
+        with patch.dict(os.environ, METAL_DEVICE_WRAPPER_TYPE="1", METAL_CAPTURE_ENABLED="1", MTL_HUD_ENABLED="1",
+                        STBL_METAL_F11_COLUMNS="0"):
+            env = environment(job, None, False, None)
+        kept = {k for k in env if k.startswith(("METAL_", "MTL_", "STBL_"))}
+        self.assertEqual(kept, set(cases.settings(job["case"], "A", None)) | {"STBL_METAL_ROOT"})
 
     def parity_records(self):
         plan = dict(matrix="screen", mib=64, mode="time", switch=None)
