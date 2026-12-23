@@ -467,7 +467,7 @@ def main():
             if conf[0] < a.conf:
                 n_d = 1
         ld, lt = ctypes.c_int(0), ctypes.c_int(-1)  # the leaf the round hung (core/leaf.h): verify [token, drafts, leaf]
-        leaf = lazy and lib.stbl_draft_leaf(m, ctypes.byref(ld), ctypes.byref(lt)) == 1
+        leaf = lazy and room >= MAX_POS and lib.stbl_draft_leaf(m, ctypes.byref(ld), ctypes.byref(lt)) == 1
         buf, g = step_n([out_ids[-1]] + list(d)[:n_d] + ([lt.value] if leaf else []))
         if auto:
             cost.add(n_d + 1 + leaf, time.time() - t2)
@@ -485,16 +485,15 @@ def main():
             pass_log.append((list(conf), n_d, k))
         kept = leaf and k == ld.value - 1 and g[k] == lt.value  # the leaf kept: its depth's tokens, then its own next one
         rows = list(range(ld.value)) + [n_d + 1] if kept else list(range(k + 1))
-        if lib.stbl_rollback_path(m, len(rows), int(kept), k, g[k] if k < n_d else -1) < 0:
+        # up to an end token or --tokens; a leaf whose own next token is cut off is not kept, its token is only output
+        keep = min(next((i + 1 for i, q in enumerate(rows) if g[q] in tok.eos_ids), len(rows)), a.tokens - len(out_ids))
+        if lib.stbl_rollback_path(m, keep, int(kept and keep == len(rows)), k, g[k] if k < n_d else -1) < 0:
             sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
         passes += 1
-        for q in rows:
+        for q in rows[:keep]:
             out_ids.append(g[q]), all_logits.append(buf[q].copy())
             print(f"stbl: step {len(out_ids) - 1} token {g[q]} {tok.decode([g[q]])!r}", flush=True)
-            if g[q] in tok.eos_ids:
-                break
     if a.spec:
-        del out_ids[a.tokens:], all_logits[a.tokens:]
         print(f"stbl: spec {passes} passes, {(len(out_ids) - 1) / max(passes, 1):.2f} tokens per pass; per pass "
               f"draft {t_draft / max(passes, 1) * 1000:.0f} ms, verify {t_verify / max(passes, 1) * 1000:.0f} ms", flush=True)
         dh, dm = ctypes.c_uint64(), ctypes.c_uint64()
