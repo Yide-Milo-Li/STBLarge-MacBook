@@ -122,7 +122,7 @@ Two alternatives were rejected after a simulation with the same times, which is 
 
 ### Measured on the M5 Pro
 
-Two sessions used 5,120 slots and one cold process per setting and pass. The [first](phase5-m5pro-draft-retry.json) answered three archived prompts with the setting 0, 1, 1, 0, the [second](phase5-m5pro-draft-retry-full.json) five prompts with 0, 1, 1, 0, 1, 0, 0, 1. All answers to a prompt had the same tokens. The first process of the second session, with the setting off, recorded 45,402 compressions and 4 pageouts. The other eleven recorded neither.
+Two sessions used 5,120 slots and one cold process per setting and pass. The [first](phase5-m5pro-draft-retry.json) answered three archived prompts with the setting 0, 1, 1, 0, the [second](phase5-m5pro-draft-retry-full.json) five prompts with 0, 1, 1, 0, 1, 0, 0, 1. The records name the builds that were measured, `ca96eef` and `c8329b7`. Neither is in this history. Their engine source is that of `b793a09` apart from a comment. All answers to a prompt had the same tokens. The first process of the second session, with the setting off, recorded 45,402 compressions and 4 pageouts. The other eleven recorded neither.
 
 | Prompt | Answers a setting | ms a token, off: mean (range) | ms a token, on: mean (range) | Change | Longest streak, off | Longest streak, on |
 |---|---:|---:|---:|---:|---:|---:|
