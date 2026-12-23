@@ -29,6 +29,11 @@
 // are called from the reader threads, without the cache's lock, for several slots at once. The
 // catalog, and the byte source's name for the message of a failed load, are called under the lock
 // and must not call back into the cache.
+//
+// Exceptions: acquire, prefetch and warm may run out of memory, or the catalog may throw, after they
+// started some of their loads. Those loads still land and are published, a key without a load holds
+// no slot, and an acquire keeps no pin and leaves its lease empty. The same call can then be made
+// again; it finds the published keys cached.
 
 #include <stddef.h>
 #include <stdint.h>

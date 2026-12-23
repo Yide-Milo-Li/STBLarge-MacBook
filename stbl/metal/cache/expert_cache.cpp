@@ -83,7 +83,7 @@ struct ExpertCache::Impl {
     SlotTable table;
     std::vector<std::shared_ptr<Load>> load_of;  // by slot, while it is reading or binding
     std::deque<std::shared_ptr<Load>> demand_q, prefetch_q;
-    std::vector<Pending> pending;
+    std::vector<Pending> pending;  // create() reserves a whole round, so recording a guess cannot throw
     uint32_t active = 0;  // loads a reader is working on
     bool stop = false;
     CacheStats stats;
@@ -147,7 +147,8 @@ struct ExpertCache::Impl {
         return taken < spare;
     }
 
-    // A slot for key in state reading: a free one, else the policy's pick with its key dropped.
+    // A slot for key in state reading: a free one, else the policy's pick with its key dropped. It
+    // may throw only before the slot changes hands.
     bool take_slot(const ExpertKey &key, const char *what, uint32_t &slot, uint64_t &generation, std::string &error) {
         if (table.free_slots() > 0) return table.place_free(index(key), slot, generation, error);
         uint32_t victim = kNoSlot;
@@ -156,27 +157,40 @@ struct ExpertCache::Impl {
                     std::to_string(cfg.capacity) + " are pinned, awaited, held, loading or quarantined";
             return false;
         }
-        const uint64_t old = table.at(victim).key;
-        if (!table.replace(victim, index(key), generation, error)) return false;
+        // Logged first, because growing the log may throw.
+        if (eviction_log) eviction_log->push_back(static_cast<uint32_t>(table.at(victim).key));
+        if (!table.replace(victim, index(key), generation, error)) {
+            if (eviction_log) eviction_log->pop_back();
+            return false;
+        }
         policy->removed(victim);
         ++stats.evictions;
-        if (eviction_log) eviction_log->push_back(static_cast<uint32_t>(old));
         slot = victim;
         return true;
     }
 
+    // Queues the read of a slot just given to key. Only a load ends the state reading, so if one
+    // cannot be queued the slot goes back to the free list, with its waiter or hold, before the
+    // exception leaves.
     std::shared_ptr<Load> start_load(const ExpertKey &key, uint32_t slot, uint64_t generation, const SlotSource &src,
                                      bool demand) {
-        auto load = std::make_shared<Load>();
-        load->key = key;
-        load->key_index = index(key);
-        load->slot = slot;
-        load->generation = generation;
-        load->source = src;
-        load->demand = demand;
-        load_of[slot] = load;
-        (demand ? demand_q : prefetch_q).push_back(load);
-        return load;
+        try {
+            auto load = std::make_shared<Load>();
+            load->key = key;
+            load->key_index = index(key);
+            load->slot = slot;
+            load->generation = generation;
+            load->source = src;
+            load->demand = demand;
+            (demand ? demand_q : prefetch_q).push_back(load);
+            load_of[slot] = load;
+            return load;
+        } catch (...) {
+            std::string ignored;
+            table.abandon(slot, generation, ignored);
+            policy->removed(slot);
+            throw;
+        }
     }
 
     // A wasted prefetch whose read is under way is wanted after all: it is published when it lands.
@@ -190,12 +204,13 @@ struct ExpertCache::Impl {
     void promote(const std::shared_ptr<Load> &load) {
         revive(load);
         if (load->demand) return;
+        const auto it = load->started ? prefetch_q.end() : std::find(prefetch_q.begin(), prefetch_q.end(), load);
+        if (it != prefetch_q.end()) {
+            // In this order, so that a push that throws leaves the load on the queue it had.
+            demand_q.push_back(load);
+            prefetch_q.erase(it);
+        }
         load->demand = true;
-        if (load->started) return;
-        const auto it = std::find(prefetch_q.begin(), prefetch_q.end(), load);
-        if (it == prefetch_q.end()) return;
-        prefetch_q.erase(it);
-        demand_q.push_back(load);
     }
 
     // Returns a loading slot to the free list and ends its load with `why`.
@@ -286,6 +301,22 @@ struct ExpertCache::Impl {
             if (table.quarantine(s.slot, s.generation, ignored)) policy->removed(s.slot);
         }
     }
+
+    // What a call that queues loads has collected so far. A call that ends before it unlocks, by a
+    // refusal or an exception, gives up the pins and waiters no lease took over, and wakes the
+    // readers for the loads it did queue. Nothing here allocates, since memory may just have run out.
+    struct Scheduling {
+        Impl &m;
+        std::unique_lock<std::mutex> &lock;
+        std::vector<LeasedSlot> slots;
+        std::vector<std::shared_ptr<Load>> loads;
+
+        ~Scheduling() {
+            if (!lock.owns_lock()) return;
+            m.release(slots, loads, false);
+            m.unlock_and_notify_readers(lock);
+        }
+    };
 
     void reader();
 };
@@ -484,6 +515,7 @@ bool ExpertCache::create(const CacheConfig &config, uint8_t *buffer, uint64_t bu
     if (!impl->table.init(config.capacity, keys, error)) return false;
     impl->policy->reset(config.capacity);
     impl->load_of.resize(config.capacity);
+    impl->pending.reserve(config.prefetch_round);
     Impl *raw = impl.get();
     out.reset(new ExpertCache(std::move(impl)));
     for (uint32_t i = 0; i < config.readers; ++i) raw->threads.emplace_back([raw] { raw->reader(); });
@@ -544,8 +576,9 @@ bool ExpertCache::acquire(const ExpertKey *keys, uint32_t count, RouteLease &lea
     for (uint32_t i = 0; i < count; ++i)
         if (m.table.find(m.index(keys[i])) == kNoSlot && !m.locate(keys[i], sources[i], error)) return false;
 
-    std::vector<LeasedSlot> slots(count);
-    std::vector<std::shared_ptr<Load>> loads(count);
+    Impl::Scheduling scheduling{m, lock, std::vector<LeasedSlot>(count), std::vector<std::shared_ptr<Load>>(count)};
+    std::vector<LeasedSlot> &slots = scheduling.slots;
+    std::vector<std::shared_ptr<Load>> &loads = scheduling.loads;
     std::string ignored;
     // The keys that hold a slot are kept first, so the misses below cannot evict them.
     for (uint32_t i = 0; i < count; ++i) {
@@ -575,15 +608,11 @@ bool ExpertCache::acquire(const ExpertKey *keys, uint32_t count, RouteLease &lea
         }
         uint32_t s = kNoSlot;
         uint64_t generation = 0;
-        if (!m.take_slot(keys[i], "demand read", s, generation, error)) {
-            m.release(slots, loads, false);
-            m.unlock_and_notify_readers(lock);
-            return false;
-        }
+        if (!m.take_slot(keys[i], "demand read", s, generation, error)) return false;
         m.policy->inserted(s);
         m.table.add_waiter(s, generation, ignored);
-        slots[i] = {keys[i], s, generation, static_cast<uint64_t>(s) * m.cfg.slot_bytes, false, false};
         loads[i] = m.start_load(keys[i], s, generation, sources[i], true);
+        slots[i] = {keys[i], s, generation, static_cast<uint64_t>(s) * m.cfg.slot_bytes, false, false};
         ++m.stats.demand_misses;
         if (keys[i].group == 1) ++m.stats.draft_misses;
         if (hinted) ++m.stats.missed_guesses;
@@ -691,6 +720,7 @@ bool ExpertCache::prefetch(const ExpertKey *keys, uint32_t count, std::string &e
         m.pending.push_back({keys[i], k, s, generation, false});
     }
     bool ok = true;
+    Impl::Scheduling scheduling{m, lock, {}, {}};
     for (uint32_t i : missing) {
         SlotSource src;
         if (!m.locate(keys[i], src, error)) {
@@ -776,6 +806,7 @@ int ExpertCache::warm(const uint64_t *keys, int count, std::string &error) {
     Impl &m = *impl_;
     std::unique_lock<std::mutex> lock(m.mu);
     std::vector<std::shared_ptr<Load>> loads;
+    Impl::Scheduling scheduling{m, lock, {}, {}};
     for (int i = 0; i < count && m.table.free_slots(); ++i) {
         const ExpertKey key = ExpertKey::from_ordinal(m.cfg.layers, uint32_t(keys[i] >> 32), uint32_t(keys[i]));
         if (key.layer >= (key.group ? m.cfg.mtp_layers : m.cfg.layers) || key.expert >= m.cfg.experts ||
@@ -783,10 +814,7 @@ int ExpertCache::warm(const uint64_t *keys, int count, std::string &error) {
         SlotSource src;
         uint32_t slot;
         uint64_t generation;
-        if (!m.locate(key, src, error) || !m.table.place_free(m.index(key), slot, generation, error)) {
-            m.work_cv.notify_all();
-            return -1;
-        }
+        if (!m.locate(key, src, error) || !m.table.place_free(m.index(key), slot, generation, error)) return -1;
         m.policy->demoted(slot);
         loads.push_back(m.start_load(key, slot, generation, src, false));
     }
