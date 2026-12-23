@@ -326,6 +326,15 @@ class MetalInstall(unittest.TestCase):
             link.symlink_to(blob)
         return snap
 
+    def note(self, ckpt, *revisions, when=4102444800):
+        """The notes `hf download --local-dir` leaves for the first shards of ckpt, one a revision: commit, etag, time."""
+        notes = ckpt / ".cache/huggingface/download"
+        notes.mkdir(parents=True, exist_ok=True)
+        for shard, revision in zip(fixture.SHARDS, revisions):
+            digest = hashlib.sha256((ckpt / shard).read_bytes()).hexdigest()
+            (notes / (shard + ".metadata")).write_text(f"{revision}\n{digest}\n{when}\n")
+        return notes
+
     def convert(self, ckpt):
         """Both stores beside ckpt, by the converter alone: as an earlier version of the CLI made them for any revision."""
         subprocess.run([sys.executable, str(STBL / "metal/weights/convert.py"), "--ckpt", str(ckpt)], check=True,
@@ -351,7 +360,7 @@ class MetalInstall(unittest.TestCase):
         self.assertRegex(ready[str(old)], f"^no: holds revision {OLD[:7]}, and Metal loads {REPO} at its pinned {PIN[:7]} only")
         checks = self.doctor(REPO)
         self.assertIn(str(pinned), checks["model"]["now"])
-        self.assertEqual(checks["copies"]["status"], "ok")
+        self.assertEqual((checks["model"]["status"], checks["copies"]["status"]), ("ok", "ok"))
         # The older one given by its directory: stores made or not, no load and no conversion can succeed.
         self.assertEqual(self.doctor(old)["model"]["status"], "FAIL")
         with patch.object(subprocess, "Popen", side_effect=AssertionError("converted")), \
@@ -383,21 +392,94 @@ class MetalInstall(unittest.TestCase):
         own = Path(os.path.expanduser(cli.pin(REPO)[0]["dir"]))
         shutil.copytree(self.ckpt, own)
         self.assertEqual(cli.resolve(REPO, metal=True)[0], str(pinned))  # nothing tells own's revision
-        notes = own / ".cache/huggingface/download"
-        notes.mkdir(parents=True)
-
-        def note(*revisions):  # as `hf download --local-dir` leaves them: commit, etag, time
-            for shard, revision in zip(fixture.SHARDS, revisions, strict=True):
-                digest = hashlib.sha256((own / shard).read_bytes()).hexdigest()
-                (notes / (shard + ".metadata")).write_text(f"{revision}\n{digest}\n4102444800\n")
-        note(PIN, PIN)
+        notes = self.note(own, PIN, PIN)
         self.assertEqual(cli.resolve(REPO, metal=True)[0], str(own))
-        note(PIN, OLD)
+        self.note(own, PIN, OLD)
         self.assertEqual(cli.resolve(REPO, metal=True)[0], str(pinned))
         self.assertRegex(self.listed()[str(own)], f"^no: holds revision {OLD[:7]}")
         shutil.rmtree(notes)
         shutil.rmtree(pinned)
         self.assertEqual(cli.resolve(REPO, metal=True)[0], str(own))  # and it stays usable when it is the only one
+
+    def test_revision_evidence_as_the_loader_takes_it(self):
+        self.model()
+        # The production loader compares these counts before the revision, and looks for the stores after it.
+        config = self.ckpt / "config.json"
+        counts = json.loads(config.read_text())
+        counts["text_config"].update(num_hidden_layers=40, num_experts=256)
+        config.write_text(json.dumps(counts))
+        weights = STBL / "metal/weights"
+        subprocess.run(["make", "-C", str(weights), "verify-tool"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def cases():
+            own = self.ckpt
+            yield "no notes", own, False
+            self.note(own, PIN)
+            yield "a shard without a note", own, False
+            notes = self.note(own, PIN, PIN)
+            yield "notes of the pin", own, True
+            self.note(own, PIN, PIN, when=0)
+            yield "expired notes", own, False
+            self.note(own, PIN, "main")
+            yield "a note without a commit", own, False
+            self.note(own, PIN, OLD)
+            yield "a shard of another revision", own, False
+            self.note(own, PIN, PIN)
+            (notes / (fixture.SHARDS[1] + ".metadata")).write_text(PIN)
+            yield "a note cut short", own, False
+            shutil.rmtree(own / ".cache")
+            snap = self.snapshot(PIN)
+            yield "a snapshot of links", snap, True
+            linked = self.root / "links elsewhere"
+            shutil.copytree(snap, linked, symlinks=True)
+            yield "a snapshot's links outside the cache", linked, False
+            copied = self.root / "copied/snapshots" / PIN
+            shutil.copytree(snap, copied)
+            yield "a snapshot of files", copied, False
+            self.note(copied, PIN, PIN)
+            yield "a snapshot of files with notes", copied, True
+            self.note(snap, OLD)
+            yield "a snapshot with another revision's note", snap, False
+        for name, d, confirmed in cases():
+            with self.subTest(name):
+                loader = subprocess.run([str(STBL / "build/metal/weights/verify"), "--ckpt", str(d), "--mode", "metadata", "--spec",
+                                         "production"], capture_output=True, text=True).stderr
+                self.assertIn("verify open failed", loader)  # with the revision confirmed, at the stores that are not there
+                self.assertEqual("[source_revision]" not in loader, confirmed, loader)
+                entry = cli.pin(REPO)[0]
+                self.assertEqual(not (cli.other_revision(d, entry) or cli.unconfirmed_revision(d, entry)), confirmed)
+
+    def test_unconfirmed_directory_is_not_ready(self):
+        self.model()
+        with patch.object(cli, "say") as said:
+            self.prepare()  # made all the same: the fixture's registry spec pins no revision
+        command = f"hf download {REPO} --revision {PIN} --local-dir '{self.ckpt}'"
+        self.assertRegex(said.call_args_list[0].args[0], f"Metal cannot confirm .*{re.escape(command)}")
+
+        def refused(stores):
+            before = self.files(self.ckpt, self.experts, self.resident)
+            ready = self.listed()[str(self.ckpt)]
+            self.assertRegex(ready, f"^no: Metal cannot confirm that this is {REPO} at its pinned {PIN[:7]}")
+            self.assertIn(command, ready)
+            checks = self.doctor(self.ckpt)
+            self.assertEqual((checks["model"]["status"], checks["copies"]["status"]), ("FAIL", stores))
+            self.assertIn(command, checks["model"]["fix"])
+            self.assertEqual(doctor.verdict(checks.values())[0], 2)
+            self.assertEqual(self.files(self.ckpt, self.experts, self.resident), before)
+        refused("ok")
+        self.note(self.ckpt, PIN, PIN, when=0)
+        refused("ok")
+        with patch.object(backends, "SYSTEM", "Linux"):  # the other backends ask for no such evidence
+            self.assertNotIn("confirm", self.listed()[str(self.ckpt)])
+        self.note(self.ckpt, PIN, PIN)
+        self.assertEqual(self.listed()[str(self.ckpt)], "yes")
+        checks = self.doctor(self.ckpt)
+        self.assertEqual((checks["model"]["status"], checks["copies"]["status"]), ("ok", "ok"))
+        shutil.rmtree(self.experts)
+        shutil.rmtree(self.resident)
+        self.assertRegex(self.listed()[str(self.ckpt)], "^yes, after its copies are made")
+        shutil.rmtree(self.ckpt / ".cache")
+        refused("note")
 
     def test_download_takes_the_pin_and_counts_only_its_files(self):
         import huggingface_hub
@@ -445,6 +527,7 @@ class MetalInstall(unittest.TestCase):
 
     def test_finished_stores_of_a_changed_checkpoint(self):
         self.model()
+        self.note(self.ckpt, PIN, PIN)
         self.prepare()
         steps = cli.require_metal_model(str(self.ckpt))
         config, shard = self.ckpt / "config.json", self.ckpt / fixture.SHARDS[0]
@@ -485,7 +568,8 @@ class MetalInstall(unittest.TestCase):
                 patch.object(cli, "try_lock", side_effect=AssertionError("locked")):
             self.prepare()
             self.assertEqual(self.listed()[str(self.ckpt)], "yes")
-            self.assertEqual(self.doctor(self.ckpt)["copies"]["status"], "ok")
+            checks = self.doctor(self.ckpt)
+            self.assertEqual((checks["model"]["status"], checks["copies"]["status"]), ("ok", "ok"))
 
     def test_doctor_list_and_blocked_conversion(self):
         self.model()

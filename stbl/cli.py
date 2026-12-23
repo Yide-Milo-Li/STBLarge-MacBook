@@ -189,39 +189,60 @@ def pin(model):
 
 
 def source_revision(d, pinned):
-    """The revision checkpoint directory d is known to hold, by what the Metal loader goes by (check_source_revision in
-    metal/weights/catalog.cpp) and without reading a weight: its snapshot's name in the Hugging Face cache, and the commit
-    `hf download --local-dir` noted for each shard. One shard of another revision than `pinned` is enough for the loader to
-    refuse d, so that revision is the answer then; None when nothing tells."""
+    """(revision, doubt) of checkpoint directory d, by the evidence the Metal loader takes (check_source_revision in
+    metal/weights/catalog.cpp) and without reading a weight: (pinned, None) where the loader confirms it; (another, None) where a
+    commit is known, of the snapshot or of a single shard, that is not the pinned one; else (None, why it cannot be confirmed).
+    A snapshot in the Hugging Face cache is named by its commit and links each shard to a blob named by its sha256. In another
+    directory both come from the note `hf download --local-dir` left for each shard, valid while the shard is not newer."""
     d = os.path.realpath(d)
     parent, name = os.path.split(d)
     snap = name if os.path.basename(parent) == "snapshots" and re.fullmatch(r"[0-9a-f]{40}", name) else None
     if snap and snap != pinned:
-        return snap
+        return snap, None
     try:
         with open(os.path.join(d, "model.safetensors.index.json")) as f:
-            shards = set(json.load(f)["weight_map"].values())
+            shards = sorted(set(json.load(f)["weight_map"].values()))
     except (OSError, ValueError, KeyError, AttributeError, TypeError):
-        return None
-    sure = bool(shards)
+        shards = []
+    doubt = None if shards else "its model.safetensors.index.json names no shards or cannot be read"
     for name in shards:
+        sha = content_sha256(d, name)
         try:
-            with open(os.path.join(d, ".cache", "huggingface", "download", name + ".metadata"), errors="replace") as f:
-                commit = f.readline().strip()
+            with open(os.path.join(d, ".cache", "huggingface", "download", name + ".metadata"), errors="replace", newline="\n") as f:
+                commit, etag = (f.readline().rstrip("\r\n ") for _ in range(2))
+        except FileNotFoundError:
+            commit, etag = snap, sha
         except OSError:
-            commit = snap  # a snapshot has no notes: its own name is the commit
+            commit = etag = None
         if commit and commit != pinned and re.fullmatch(r"[0-9a-f]{40}", commit):
-            return commit
-        sure = sure and commit == pinned and content_sha256(d, name) is not None
-    return pinned if sure else None
+            return commit, None  # the loader refuses it for this shard alone, whatever is in doubt about the others
+        if not doubt and sha is None:
+            doubt = f"no sha256 is noted for {name}, or the file is newer than its note"
+        elif not doubt and (commit != pinned or etag != sha):
+            doubt = f"no download note gives the revision of {name}"
+    return (None, doubt) if doubt else (pinned, None)
 
 
 def other_revision(d, v):
     """Why Metal cannot load checkpoint directory d, of model.json entry v, whatever its stores: it is known to hold another
-    revision than the pinned one. None when it holds that one or nothing tells (the loader then says what it lacks)."""
+    revision than the pinned one. None when it holds that one or nothing tells (unconfirmed_revision)."""
     pinned = v.get("revision")
-    held = source_revision(d, pinned) if pinned else None
+    held = source_revision(d, pinned)[0] if pinned else None
     return None if held in (None, pinned) else f"holds revision {held[:7]}, and Metal loads {v['repo']} at its pinned {pinned[:7]} only"
+
+
+def unconfirmed_revision(d, v):
+    """(why, how) when nothing shows which revision checkpoint directory d, of model.json entry v, holds: it is not ready then, as
+    the production converter's preflight and the Metal loader refuse it too. It may be the right one, so it is not passed over
+    for a download. None when it is confirmed, or known to be another revision (other_revision)."""
+    import shlex
+    pinned = v.get("revision")
+    doubt = source_revision(d, pinned)[1] if pinned else None
+    if not doubt:
+        return None
+    return (f"Metal cannot confirm that this is {v['repo']} at its pinned {pinned[:7]}, and does not load it: {doubt}",
+            f"hf download {v['repo']} --revision {pinned} --local-dir {shlex.quote(os.path.abspath(d))} compares the weights there with "
+            "that revision, replaces files that differ, and notes the revision")
 
 
 def refused_copies(model):
@@ -282,7 +303,7 @@ def locate(model, revision, *, metal=False):
     here = [(*c, missing_files(c[0])) for c in cands if os.path.isdir(c[0])]
     here = [c for c in here if set(c[3]) <= set(model_registry.missing_files(c[0]))]
     if metal and pinned:
-        here = [c for c in here if source_revision(c[0], pinned) == pinned] or here
+        here = [c for c in here if source_revision(c[0], pinned)[0] == pinned] or here
     whole = [c for c in here if not c[3]]
     if whole:
         best = max(whole, key=lambda c: ready_count(c[0], metal=metal)) if len(whole) > 1 else whole[0]
@@ -565,6 +586,9 @@ def metal_copies(ckpt, model, revision, sub, tools=None):
     if why:
         sys.exit(f"stblarge: {ckpt} {why}. {again(sub, v['repo'], None)} uses a copy of that revision, or downloads one. Nothing here "
                  "was changed")
+    doubt = unconfirmed_revision(ckpt, v)
+    if doubt:  # said, not refused here: that is the converter's preflight's and the loader's to do, by the spec they run with
+        say(f"{ckpt}: {'. '.join(doubt)}")
 
     def require_makeable(state):
         reasons = slow_reasons(ckpt, state, free_gb(os.path.dirname(ckpt)), model, revision, metal=True)
@@ -1026,7 +1050,7 @@ def list_models(argv):
         steps = v.get("convert") or []
         miss = missing_files(d)
         ours = metal and t in backends.METAL["models"]
-        other = other_revision(d, v) if ours else None
+        other, doubt = (other_revision(d, v), unconfirmed_revision(d, v)) if ours else (None, None)
         state = copies_state(d.rstrip("/"), steps, metal=ours)
         todo = [s["name"] for s, st, _ in state if st in ("to do", "stale") and not _elsewhere(s)]
         made = [s for s, st, _ in state if st == "done"]
@@ -1038,10 +1062,12 @@ def list_models(argv):
             fd = try_lock(ck)
             busy = progress(ck, fresh) if fd is None else os.close(fd)
         slow = [] if miss else slow_reasons(ck, state, free_gb(os.path.dirname(ck)), repo or d, None, busy, metal=metal)
+        lacks = ["Metal requires both stores. " + "; ".join(w for w, _ in slow)] if ours and slow else []
+        lacks += [". ".join(doubt)] if doubt else []
         ready = ("no: Metal runs qwen4_moe only" if metal and not ours
                  else f"no: {other}" if other
                  else f"no: download not whole ({len(miss)} files missing; stblarge run {repo or d} resumes it)" if miss
-                 else "no: Metal requires both stores. " + "; ".join(w for w, _ in slow) if metal and slow
+                 else f"no: {'; '.join(lacks)}" if lacks
                  else f"yes, more slowly than with the converted copies: {_copies(unread_steps(ck, state, busy))} not read "
                       f"({'; '.join(w for w, _ in slow)})" if slow
                  else f"yes, after its copies are made ({', '.join(todo)}; stblarge run makes them)" if todo else "yes")

@@ -35,8 +35,14 @@ use, omit those limits. On macOS the CLI selects Metal automatically.
 It accepts the registered Qwen4 model and checks
 local copies before fetching missing files. The Metal loader takes the pinned
 revision only, so a local copy known to hold another one is passed over, and
-`--revision` naming another one stops before the download. Give a local
-directory for a checkpoint from an unregistered repo.
+`--revision` naming another one stops before the download.
+
+The loader confirms the revision by the name and links of a Hugging Face cache
+snapshot, or by the notes `hf download --local-dir` leaves for each shard. The
+converter and the loader refuse a directory cloned or copied without the notes,
+or with a shard newer than its note. `stblarge list` and `stblarge doctor` say
+so and print the `hf download` command that compares its weights with the
+pinned revision and writes the notes. Nothing is downloaded until you run it.
 
 Both commands make the expert store `$CKPT.f11` and the resident matrices
 `$CKPT.f11res` beside the checkpoint. The first conversion builds any missing
