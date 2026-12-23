@@ -18,6 +18,12 @@ namespace weights = stbl::metal::weights;
 namespace cache = stbl::metal::cache;
 namespace engine = stbl::metal::engine;
 
+namespace stbl::models::qwen4_moe::metal {
+struct DecoderFaultTest {
+    static bool keeps_prefill_span(const Qwen4Decoder &d) { return d.uncertain_prefill_.valid(); }
+};
+}  // namespace stbl::models::qwen4_moe::metal
+
 namespace {
 
 void require(bool condition, const std::string &message) {
@@ -181,6 +187,7 @@ void check(Qwen4Decoder &d, Dispatcher &device, ExpertStream &stream, cache::Fau
         } catch (const std::bad_alloc &) {
         }
         allocations_left = -1;
+        keep_failing = false;
         require(!ok && ended_at(0), "a step followed a forward that ran out of memory at allocation " + std::to_string(i / 2));
         d.restart();
         faults.disarm();
@@ -348,19 +355,68 @@ void check(Qwen4Decoder &d, Dispatcher &device, ExpertStream &stream, cache::Fau
     refused([&] { d.load_state(state.data(), state.size()); }, "not reported");
 }
 
-// The wait for the batch that reads a layer's experts throws, so nobody knows whether it still runs.
-// Needs a decoder of its own, which cannot go on afterwards.
-void check_lost_wait(Qwen4Decoder &d, ExpertStream &stream) {
-    const auto quarantined = stream.cache().stats().quarantined_slots;
-    d.set_wait_fault([&](uint64_t, uint32_t layer) {
-        if (layer > d.shape().ple_layer) throw std::runtime_error("lost wait");
-        return true;
-    });
+enum class Caller { kStep, kPrefill, kCommit, kDraft };
+
+// Regression: a wait that throws leaves it unknown whether the batch still runs, whoever submitted
+// it. Each case needs a decoder of its own, which cannot go on afterwards.
+void check_lost_wait(Caller caller, Qwen4Decoder &d, const weights::WeightStore &store, ExpertStream &stream) {
+    const auto &s = d.shape();
+    const int tokens[kForwardWidth + 1] = {1, 7, 3, 11, 12, 1, 20, 14, 9};
+    int64_t input[kForwardWidth];
+    std::copy_n(tokens, kForwardWidth, input);
+    int32_t chosen[kForwardWidth];
     DecodeTokenReport report;
     std::string why;
-    int32_t next = -1;
-    refused([&] { d.step(1, next, report, why); }, "lost wait");
-    require(stream.cache().stats().quarantined_slots == quarantined + d.shape().top_k, "a wait that threw did not quarantine the lease");
+    int next = -1;
+    const auto quarantined = stream.cache().stats().quarantined_slots;
+    // The layer the lost batch begins: the one after the leased layer, or 0 for a fold.
+    const auto lose = [&](uint32_t lost) {
+        d.set_wait_fault([lost](uint64_t, uint32_t layer) {
+            if (layer == lost) throw std::runtime_error("lost wait");
+            return true;
+        });
+    };
+    const auto stopped = [&] {
+        return !d.step(1, chosen[0], report, why) && why.find("failed on an earlier token") != std::string::npos;
+    };
+    uint32_t leased = 0;
+    switch (caller) {
+    case Caller::kStep:
+        leased = s.top_k;
+        lose(s.ple_layer + 1);
+        refused([&] { d.step(1, chosen[0], report, why); }, "lost wait");
+        break;
+    case Caller::kPrefill:
+        leased = 1;
+        lose(s.ple_layer + 1);
+        refused([&] { layer_prefill(d, tokens, kForwardWidth + 1, 4ull << 20, next, report, leased); }, "lost wait");
+        break;
+    case Caller::kCommit:
+        // An exception before the fold is committed ends the sequence too, but it can start over.
+        require(d.forward(input, kForwardWidth, chosen, report, why), why);
+        allocations_left = 0;
+        refused([&] { d.commit(why); }, "bad_alloc");
+        require(stopped(), "a step followed a fold that ran out of memory");
+        d.restart();
+        require(d.forward(input, kForwardWidth, chosen, report, why), why);
+        lose(0);
+        refused([&] { d.commit(why); }, "lost wait");
+        break;
+    case Caller::kDraft: {
+        auto owned = std::make_unique<MtpDecoder>(d, store, reference::MtpConfig{});
+        auto &head = *owned;
+        d.attach_mtp(std::move(owned), false);
+        require(d.forward(input, kForwardWidth, chosen, report, why) && d.commit(why), why);
+        leased = s.top_k;
+        lose(static_cast<uint32_t>(s.qsa.size()) + 1);
+        refused([&] { head.draft(d.history(), tokens[kForwardWidth], nullptr); }, "lost wait");
+        require(head.failed(), "a draft head went on after a lost wait");
+        break;
+    }
+    }
+    require(stream.cache().stats().quarantined_slots == quarantined + leased, "a lost wait did not quarantine exactly its lease");
+    require(DecoderFaultTest::keeps_prefill_span(d) == (caller == Caller::kPrefill), "wrong owner of the prefill span");
+    require(caller == Caller::kDraft || stopped(), "a step followed a lost wait");
     refused([&] { d.restart(); }, "not reported");
 }
 
@@ -410,11 +466,13 @@ int main(int argc, char **argv) try {
     check_failed_draft(*decoder, head, faults);
     check(*decoder, *device, *stream, faults, expert_faults);
 
-    decoder.reset();
-    DecodeWeights again;
-    if (!stage_decode_fixture(*device, *store, s, again, err)) throw std::runtime_error(err.format());
-    require(Qwen4Decoder::open(*device, *store, *stream, std::move(again), options, decoder, why), why);
-    check_lost_wait(*decoder, *stream);
+    for (Caller caller : {Caller::kStep, Caller::kPrefill, Caller::kCommit, Caller::kDraft}) {
+        decoder.reset();
+        DecodeWeights again;
+        if (!stage_decode_fixture(*device, *store, s, again, err)) throw std::runtime_error(err.format());
+        require(Qwen4Decoder::open(*device, *store, *stream, std::move(again), options, decoder, why), why);
+        check_lost_wait(caller, *decoder, *store, *stream);
+    }
     std::cout << "PASS layer prefill flush charges, failed drafts, preflight, single-slot unions, binding retries, row and expert faults, recovery and quarantine\n";
     return 0;
 } catch (const std::exception &e) {

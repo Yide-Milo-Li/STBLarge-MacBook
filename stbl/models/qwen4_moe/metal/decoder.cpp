@@ -369,7 +369,7 @@ bool Qwen4Decoder::recover(std::string &error) {
             return refuse(error, "a row read of the failed token still runs after " + std::to_string(config_.row_wait_ms) + " ms");
         late_rows_.pop_back();
     }
-    failed_ = submitted_ = false;
+    failed_ = false;
     return true;
 }
 
@@ -674,7 +674,7 @@ bool Qwen4Decoder::release_routes(std::string &error) {
     return true;
 }
 
-bool Qwen4Decoder::submit(uint32_t layer, uint8_t part, bool reads_slots, const Encode &encode, DecodeTokenReport &report, std::string &error) {
+bool Qwen4Decoder::submit(uint32_t layer, uint8_t part, bool reads_slots, const Encode &encode, DecodeTokenReport &report, std::string &error) try {
     CommandBatch batch;
     ComputeError cerr;
     double encode_us = 0.0;
@@ -709,6 +709,11 @@ bool Qwen4Decoder::submit(uint32_t layer, uint8_t part, bool reads_slots, const 
     report.batch_times.push_back({layer, part, static_cast<float>(timing.gpu_seconds * 1e6), static_cast<float>(timing.wall_seconds * 1e6),
                                   static_cast<float>(encode_us), static_cast<float>(us_since(token_start_))});
     return true;
+} catch (...) {
+    // Only here is it known whether the batch may still run. Settle the lease before a caller
+    // unwinds: steps, layer prefill, commit() and the draft head would release it as idle.
+    end_sequence(submitted_);
+    throw;
 }
 
 bool Qwen4Decoder::step(int64_t token, int32_t &next, DecodeTokenReport &report, std::string &error) {
@@ -992,9 +997,9 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
     report.wall_us = us_since(token_start);
     return true;
 } catch (...) {
-    // A hook or an allocation threw, so no fail() ran. history_ and the pending fold may no longer
-    // match position_, and the lease may still pin a layer's experts.
-    end_sequence(submitted_);
+    // An exception from between the batches, or one submit() has settled already. history_ and the
+    // pending fold may no longer match position_, and the lease may still pin a layer's experts.
+    end_sequence(false);
     throw;
 }
 
