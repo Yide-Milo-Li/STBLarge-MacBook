@@ -23,7 +23,10 @@ def benchmark_lock():
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
             raise ValueError("unsafe benchmark lock")
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise suite.Refused("another Metal benchmark or checkpoint test holds the lock") from exc
         yield lock
 
 
@@ -111,10 +114,12 @@ def main():
     a.allow_changes = a.allow_busy = a.allow_battery = mock
     a.quiet_seconds = 0 if mock else 600
     a.vm_quiet_seconds = 0 if mock else 60
-    a.out.mkdir(parents=True, exist_ok=False)
-    # A simulated smoke test must not block an independent device measurement.
-    with (suite.session_lock(a.out) if mock else benchmark_lock()) as lock:
-        capture(a, lock)
+    # A simulated smoke test must not block an independent device measurement. Take the
+    # shared lock before creating the directory, so that a busy machine leaves none behind.
+    with (contextlib.nullcontext() if mock else benchmark_lock()) as shared:
+        a.out.mkdir(parents=True, exist_ok=False)
+        with suite.session_lock(a.out) as own:
+            capture(a, shared or own)
 
 
 if __name__ == "__main__":

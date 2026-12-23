@@ -3,12 +3,14 @@ from copy import deepcopy
 import json
 import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 import check_prefill_profile as check
 import prefill_cases as cases
+import prefill_profile
 from prefill_profile import environment
 import run_suite_session as suite
 
@@ -270,6 +272,22 @@ class Profile(unittest.TestCase):
             env = environment(job, None, False, None)
         kept = {k for k in env if k.startswith(("METAL_", "MTL_", "STBL_"))}
         self.assertEqual(kept, set(cases.settings(job["case"], "A", None)) | {"STBL_METAL_ROOT"})
+
+    def test_busy_lock(self):
+        # Another measurement holds the lock. The retry can then use the same --out.
+        out = self.out / "session"
+        argv = ["prefill_profile.py", "--ckpt", ".", "--lib", ".", "--out", str(out), "--compiler", "test"]
+        with patch.object(sys, "argv", argv), patch.object(sys, "platform", "darwin"), \
+                patch.object(prefill_profile, "benchmark_lock", side_effect=suite.Refused("busy")), \
+                self.assertRaises(suite.Refused):
+            prefill_profile.main()
+        self.assertFalse(out.exists())
+
+    @unittest.skipUnless(os.name == "posix", "needs flock")
+    def test_busy_lock_message(self):
+        with patch("fcntl.flock", side_effect=BlockingIOError), self.assertRaisesRegex(suite.Refused, "Metal benchmark"):
+            with prefill_profile.benchmark_lock():
+                pass
 
     def parity_records(self):
         plan = dict(matrix="screen", mib=64, mode="time", switch=None)
