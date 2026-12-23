@@ -66,8 +66,8 @@ public:
         update(fixed_, flush_seconds);
         Round r{price, std::max(0.0, first_ - later_), 0};
         r.best = cost(r, 0, 1);
-        // The gate assumes a margin of 4 and can stay shut although the text gives larger ones. The
-        // round after a retry that paid passes it, and the rule goes on with the margins it reads.
+        // The gate assumes a margin of 4 and can stay shut although the text gives larger ones. Where it
+        // does, the round after a retry that paid offers its first draft at any margin and more by theirs.
         const bool paid = std::exchange(streak_.paid, false);
         r.last = config_.retry && streak_.rounds >= retry_after(r);
         r.retry = r.last || (paid && !try_first(r));

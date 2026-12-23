@@ -101,7 +101,7 @@ This setting is off by default and takes `0` or `1`. [Two sessions](#measured-on
 - **Failures double the wait**, twice at most. If every retry fails, the overhead per token is at most 2% of R, then 1%, then 0.5%. The longest streak is 50 rounds before the first retry and 200 later. With the times above (10 + 29 of 54 ms), N is 36 and a failed retry adds 1.1 ms a token, then 0.5 and 0.3 ms.
 - **The bound uses the rule's own averages.** If D + S is in truth more than R, the overhead is (D + S) / 50 a token, then half and a quarter of that. Experts that a wrong draft pushes out of the cache are not in the price.
 - **The step of a retry renews both averages of D.** It counts once for every round that measured no step.
-- **A retry pays if its round was faster per token than rounds without drafts.** The wait then returns to N, and the next round skips the comparison above. The rule goes on with the margins it reads, which can be much larger than 4. If that round does not pay, the wait starts again.
+- **A retry pays if its round was faster per token than rounds without drafts.** The wait then returns to N. If the comparison above still refuses the next round, that round offers its first draft anyway, at any margin. Further drafts need their price as usual, at the margins the rule reads, which can be much larger than 4. If the draft offered anyway does not pay, it counts as the first failure.
 
 Only the number of drafts changes. Tokens, logits and the saved sequence stay the same. A saved session differs only in the rule's own prices and fit, which every draft changes. With the setting off, every decision is the same as before.
 
