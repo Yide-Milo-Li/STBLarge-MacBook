@@ -104,7 +104,7 @@ This setting is off by default and takes `0` or `1`. [Two sessions](#measured-on
 - **The step of a retry renews both averages of D.** It counts once for every round that measured no step.
 - **A retry pays if its round was faster per token than rounds without drafts.** The wait then returns to N. If the comparison above still refuses the next round, that round offers its first draft anyway, at any margin. Further drafts need their price as usual, at the margins the rule reads, which can be much larger than 4. If the draft offered anyway does not pay, it counts as the first failure.
 
-Only the number of drafts changes. Tokens, logits and the saved sequence stay the same. A saved session differs only in the rule's own prices and fit, which every draft changes. With the setting off, every decision is the same as before.
+Only the number of drafts changes. Tokens, logits and the saved sequence stay the same. The exception is a server request with [`draft_accept_ratio`](../server.md) below 1, which also accepts drafts that the model would not have chosen. Its tokens depend on the drafts offered, with or without this setting. A saved session differs only in the rule's own prices and fit, which every draft changes. With the setting off, every decision is the same as before.
 
 | Event | Streak |
 |---|---|
