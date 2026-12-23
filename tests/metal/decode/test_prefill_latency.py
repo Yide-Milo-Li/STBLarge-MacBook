@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tty
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -129,6 +130,30 @@ class Latency(unittest.TestCase):
                 runner.wait()
                 for pid in children():
                     os.kill(pid, signal.SIGKILL)
+
+    def test_terminal_input_timeout(self):
+        def expired(*_):
+            raise AssertionError("writing to the terminal ignored the timeout")
+
+        master, slave = os.openpty()
+        old = signal.signal(signal.SIGALRM, expired)
+        try:
+            tty.setraw(slave)
+            os.set_blocking(master, False)
+            # Show one prompt and exit. Nothing reads the message after that.
+            chat = subprocess.Popen([sys.executable, "-c", "print('>>> ', end='')"], stdin=slave, stdout=subprocess.PIPE)
+            with chat, tempfile.TemporaryDirectory() as tmp:
+                args = SimpleNamespace(timeout=1)
+                run = probe.Run(args, Path(tmp), None, chat, master, time.monotonic(), "chat", dict(turns=[]))
+                chat.wait()
+                signal.alarm(10)
+                with self.assertRaisesRegex(TimeoutError, "terminal input"):
+                    run.turn("fresh", [probe.user("a" * 200000)])
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, old)
+            os.close(master)
+            os.close(slave)
 
     def test_host_flags(self):
         counters = dict(compressions=0, swapins=0, swapouts=0, swap_used_mb=0, pageouts=0, pressure_level=1)

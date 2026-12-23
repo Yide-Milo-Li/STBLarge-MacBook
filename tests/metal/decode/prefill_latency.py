@@ -161,6 +161,14 @@ class Run:
         elif master is not None:
             terminal_output(process.stdout, True, args.timeout)
 
+    def type(self, data):
+        """Write to the terminal. A chat that stopped reading must not block the runner."""
+        deadline = monotonic() + self.args.timeout
+        while data:
+            if not select.select([], [self.master], [], max(0, deadline - monotonic()))[1]:
+                raise TimeoutError("chat stopped reading its terminal input")
+            data = data[os.write(self.master, data):]
+
     def interrupt(self, action):
         deadline = monotonic() + self.args.timeout
         while not (self.state / "in-flight").exists():
@@ -200,9 +208,7 @@ class Run:
                 stats, usage = reply["stbl"], reply["usage"]
         else:
             if self.master is not None:
-                data = (messages[-1]["content"] + "\n").encode()
-                while data:
-                    data = data[os.write(self.master, data):]
+                self.type((messages[-1]["content"] + "\n").encode())
                 if cut:
                     cancel = self.interrupt(lambda: self.process.send_signal(signal.SIGINT))
             else:
@@ -268,6 +274,7 @@ def launch(args, report, name, chunk=None, cancel=False):
         if chat:
             master, slave = os.openpty()
             tty.setraw(slave)
+            os.set_blocking(master, False)
         with log.open("wb") as stderr:
             launched = monotonic()
             process = subprocess.Popen(cmd, stdin=slave if chat else subprocess.DEVNULL, env=env,
@@ -278,7 +285,7 @@ def launch(args, report, name, chunk=None, cancel=False):
             if server:
                 process.terminate()
             if chat:
-                os.write(master, b"/bye\n")
+                run.type(b"/bye\n")
             assert process.wait(args.timeout) == 0
             opened = json.loads(run.trace.read_text().splitlines()[0])
             assert opened["chunk_s"] == (chunk if chunk is not None else 0 if server else 3)
