@@ -147,13 +147,22 @@ void reader_cases(bool uncached) {
         std::vector<RowRead> rows = {{0, 16, 32, out[0].data()}, {0, 4100, 32, out[1].data()}, {1, 64, 32, out[2].data()}};
         const uint64_t late = single.submit(rows.data(), rows.size());
         check(faults.wait_fired(1, 5000), "the stalled row did not start");
-        check(single.cancel(late, 0) == RowWait::kTimedOut, "a row under way ended with its ticket");
+        allocations_left = 0;  // a decoder cancels in a destructor, where bad_alloc would end the process
+        const RowWait cancelled = single.cancel(late, 0);
+        allocations_left = -1;
+        check(cancelled == RowWait::kTimedOut, "a row under way ended with its ticket");
         check(single.cancel(late, -1) == RowWait::kReady && !memcmp(out[0].data(), data[0].data() + 16, 32), "the row under way did not land");
         check(single.stats().rows == 1 && out[1] == std::vector<uint8_t>(32, 0xee) && out[2] == out[1], "a cancelled row was read");
         check(single.wait(late, 0, error) == RowWait::kFailed && has(error, "unknown row ticket"), "a cancelled ticket was left");
         check(single.cancel(late, 0) == RowWait::kReady, "an ended ticket cannot be cancelled");
         check(single.wait(single.submit(&rows[1], 1), -1, error) == RowWait::kReady && !memcmp(out[1].data(), data[0].data() + 4100, 32),
               "a row after a cancelled ticket: " + error);
+
+        // A wait for a ticket that cancel() has not ended yet says why it fails.
+        faults.arm({cache::ReadFaultKind::kStall, 0, 0, 4096, 100, 1});
+        const uint64_t dropped = single.submit(rows.data(), rows.size());
+        check(faults.wait_fired(1, 5000) && single.cancel(dropped, 0) == RowWait::kTimedOut, "the second stalled row did not start");
+        check(single.wait(dropped, -1, error) == RowWait::kFailed && has(error, "was cancelled"), "a wait for a cancelled ticket: " + error);
     }
 
     // Regression: a submit that runs out of memory at any of its allocations queues none of its rows

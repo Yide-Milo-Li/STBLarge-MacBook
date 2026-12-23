@@ -167,7 +167,8 @@ RowWait RowReader::wait(uint64_t ticket, int64_t timeout_ms, std::string &error)
         return RowWait::kFailed;
     }
     const bool failed = t->failed;
-    if (failed) error = t->error;
+    // cancel() leaves no message, since it must not allocate.
+    if (failed) error = t->error.empty() ? "the row ticket was cancelled" : t->error;
     impl_->tickets.erase(it);
     return failed ? RowWait::kFailed : RowWait::kReady;
 }
@@ -179,7 +180,7 @@ RowWait RowReader::cancel(uint64_t ticket, int64_t timeout_ms) {
     const std::shared_ptr<Ticket> t = it->second;
     auto &queue = impl_->queue;
     const auto kept = std::remove_if(queue.begin(), queue.end(), [&](const Job &job) { return job.ticket == ticket; });
-    if (kept != queue.end() && !t->failed) t->failed = true, t->error = "the row ticket was cancelled";
+    if (kept != queue.end()) t->failed = true;
     t->left -= static_cast<size_t>(queue.end() - kept);
     queue.erase(kept, queue.end());
     const auto ended = [&] { return t->left == 0; };
