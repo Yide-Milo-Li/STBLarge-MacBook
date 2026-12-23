@@ -3,10 +3,10 @@
 //   test_rows [--ckpt DIR --ids FILE [--positions N] [--any-shape]]
 //
 // Without --ckpt: rows of temporary files against their bytes, several tickets at once, a row
-// past the end of a file, and an injected read error, short read and stall. With it: the
-// embedding row and the sixteen n-gram rows of the first N token IDs in FILE and of random
-// histories with segment starts, against the checkpoint's mapped bytes and against the rows the
-// host decode reads.
+// past the end of a file, an injected read error, short read and stall, and a submit that runs
+// out of memory. With it: the embedding row and the sixteen n-gram rows of the first N token IDs
+// in FILE and of random histories with segment starts, against the checkpoint's mapped bytes and
+// against the rows the host decode reads.
 
 #include <unistd.h>
 
@@ -14,10 +14,12 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <new>
 #include <stdexcept>
 #include <thread>
 
@@ -32,6 +34,24 @@ using namespace stbl::metal::engine;
 using namespace stbl::models::qwen4_moe::metal;
 namespace cache = stbl::metal::cache;
 namespace ref = stbl::models::qwen4_moe::metal::reference;
+
+namespace {
+
+// Allocations this thread may still make before one fails; below 0: no limit. Per thread, so that
+// the reader's own threads never see the injected failure.
+thread_local int64_t allocations_left = -1;
+
+}  // namespace
+
+// Not inlined: GCC would see malloc() beside operator delete and warn of a mismatched pair.
+__attribute__((noinline)) void *operator new(size_t bytes) {
+    if (allocations_left == 0) throw std::bad_alloc();
+    if (allocations_left > 0) --allocations_left;
+    if (void *p = std::malloc(bytes ? bytes : 1)) return p;
+    throw std::bad_alloc();
+}
+__attribute__((noinline)) void operator delete(void *p) noexcept { std::free(p); }
+__attribute__((noinline)) void operator delete(void *p, size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -152,6 +172,47 @@ void reader_cases(bool uncached) {
         check(single.cancel(late, 0) == RowWait::kReady, "an ended ticket cannot be cancelled");
         check(single.wait(single.submit(&rows[1], 1), -1, error) == RowWait::kReady && !memcmp(out[1].data(), data[0].data() + 4100, 32),
               "a row after a cancelled ticket: " + error);
+    }
+
+    // Regression: a submit that runs out of memory at any of its allocations queues none of its rows
+    // and leaves the other tickets alone. One thread reads in order, so a row left behind would have
+    // been read, and counted, by the time a later ticket ends.
+    {
+        RowReader single(faults, 1);
+        // Keeps the thread busy, so that `kept` still has queued rows when the submits fail.
+        faults.arm({cache::ReadFaultKind::kStall, 0, 0, 4096, 300, 1});
+        const std::vector<RowRead> before = {{0, 16, 32, nullptr}, {0, 4100, 64, nullptr}, {1, 64, 32, nullptr}};
+        std::vector<std::vector<uint8_t>> before_got;
+        std::vector<RowRead> rows = before;
+        for (const RowRead &row : before) before_got.emplace_back(row.bytes + 2, 0xee);
+        for (size_t i = 0; i < rows.size(); ++i) rows[i].dst = before_got[i].data() + 1;
+        const uint64_t kept = single.submit(rows.data(), rows.size());
+        check(faults.wait_fired(1, 5000), "the stalled row did not start");
+
+        // Fail the first allocation, then the second, and so on until one submit gets through. The
+        // batch is large enough for the queue itself to allocate several times.
+        std::vector<uint8_t> landed(1000, 0xee);
+        std::vector<RowRead> batch(landed.size());
+        for (size_t i = 0; i < batch.size(); ++i) batch[i] = {0, 4096 + i, 1, landed.data() + i};
+        size_t failures = 0;
+        uint64_t after = 0;
+        while (!after) {
+            allocations_left = static_cast<int64_t>(failures);
+            try {
+                after = single.submit(batch.data(), batch.size());
+            } catch (const std::bad_alloc &) {
+                ++failures;
+            }
+            allocations_left = -1;
+        }
+        check(failures > 4, "no submit failed between two rows");
+
+        check(single.wait(kept, -1, error) == RowWait::kReady && same(before, before_got), "a ticket queued before a failed submit: " + error);
+        check(single.wait(after, -1, error) == RowWait::kReady && !memcmp(landed.data(), data[0].data() + 4096, landed.size()),
+              "a ticket queued after a failed submit: " + error);
+        check(single.stats().rows == before.size() + batch.size(), "a failed submit left rows queued");
+        for (uint64_t t = kept + 1; t < after; ++t)
+            check(single.wait(t, 0, error) == RowWait::kFailed && has(error, "unknown row ticket"), "a failed submit left its ticket");
     }
 
     // Two rows of a ticket that both fail: the ticket reports the first. One thread reads them in order.
