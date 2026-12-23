@@ -1,0 +1,133 @@
+{
+  "format": "metal-verification-v1",
+  "device": "Apple M5 Pro, 48 GiB",
+  "date": "2026-12-22",
+  "revision": "cc35f119632da7a8fdc74959e7b0e6738be0a2a9",
+  "library_sha256": "da843b1ea784a9af244e9f07186d6f183e317e46b90d5e98ff9018078b6299c7",
+  "report_sha256": "49cbda6e4ac93adcd7fdf9e702ef5d9f889f9d1788180668ef57ca47ad04a3ee",
+  "counter_order": ["compressions", "pageouts", "swapins", "swapouts"],
+  "counter_note": "system-wide deltas in pages of 16,384 bytes",
+  "prefill": {
+    "sample": "lbv2-66f39aa7",
+    "positions": 4096,
+    "context": 8192,
+    "slots": 5120,
+    "draft": false,
+    "token": 6187,
+    "final_logits_fp32_sha256": "fccb21e45fc1871be35863a5dba2eb55f3ce6047f5cadf7e5339aa11f338b156",
+    "state_sha256": "354ebdcef4b26e4149388d90642e00b5dd9da87bfcae42b069e365c5a25cbbe3",
+    "columns": ["mode", "seconds", "lookups", "misses", "peak_rss_bytes", "call", "call_end_to_exit"],
+    "runs": [
+      ["chunked", 101.694677, 710843, 52028, 25610158080, [287246, 37, 12, 16], [4368, 0, 0, 0]],
+      ["64", 84.45542, 42836, 42836, 28738764800, [47724, 20, 0, 0], [4948, 0, 0, 0]],
+      ["64", 84.22341, 42836, 42836, 28738535424, [1116, 6, 0, 0], [6061, 2, 0, 0]],
+      ["chunked", 100.288364, 710843, 52028, 28705456128, [0, 0, 0, 0], [2299, 0, 0, 0]],
+      ["chunked", 100.810112, 710843, 52028, 28705538048, [6337, 15, 0, 0], [6023, 0, 0, 0]],
+      ["64", 84.662492, 42836, 42836, 28738584576, [2079, 7, 0, 0], [2165, 0, 0, 0]],
+      ["64", 84.04085, 42836, 42836, 28716548096, [0, 0, 0, 0], [1337, 2, 0, 0]],
+      ["chunked", 100.018116, 710843, 52028, 28470312960, [27079, 3, 0, 0], [0, 0, 0, 0]]
+    ]
+  },
+  "capacity": {
+    "schema_version": 2,
+    "source_sha256": "17ac39df5940939c30c17387214ca678e3683fd5660a456cfefbc2d1ded038dd",
+    "context": 32768,
+    "slots_argument": 0,
+    "slots": 4096,
+    "warm_seconds": 60,
+    "continuation_sha256": "6c29ce5844396e25c051f9940f1ae24b2fa0d75932f05ed5b4ba13490b4f48ea",
+    "peak_pressure": 1,
+    "counters_at_launch_warm_and_exit": [398782, 92, 12, 16],
+    "swap_used_mb": 0.25,
+    "runs": [
+      {
+        "mtp": false,
+        "status": "fit",
+        "seconds": 658.986,
+        "positions": 32768,
+        "ready_main_mtp": [4096, 0],
+        "main_hits_misses": [5166631, 70257],
+        "mtp_hits_misses": [0, 0],
+        "draft_rounds": 0,
+        "verified_proposals": 0,
+        "estimated_bytes": 24248037030,
+        "process_peak_rss_bytes": 23817486336
+      },
+      {
+        "mtp": true,
+        "status": "fit",
+        "seconds": 660.239,
+        "positions": 32768,
+        "ready_main_mtp": [3989, 107],
+        "main_hits_misses": [5167335, 70638],
+        "mtp_hits_misses": [117, 107],
+        "draft_rounds": 4,
+        "verified_proposals": 14,
+        "estimated_bytes": 24424586918,
+        "process_peak_rss_bytes": 23930191872
+      }
+    ]
+  },
+  "check2": {
+    "columns": ["sample", "drafts", "round", "tokens_per_second", "misses_per_token", "verified_drafts", "counters"],
+    "note": "in execution order, one list per session",
+    "sessions": {
+      "cc35f119632da7a8fdc74959e7b0e6738be0a2a9": [
+        [
+          ["c-hashtable", 0, 1, 20.755, 12.21, 0, [2072, 1, 0, 0]],
+          ["c-hashtable", 1, 1, 28.277, 13.4, 383, [37, 0, 0, 0]],
+          ["en-story", 0, 1, 22.213, 6.24, 0, [0, 0, 0, 0]],
+          ["en-story", 1, 1, 23.731, 6.71, 200, [3727, 45, 0, 0]],
+          ["en-story", 1, 2, 24.293, 6.74, 210, [0, 2, 0, 0]],
+          ["en-story", 0, 2, 23.134, 6.24, 0, [0, 0, 0, 0]],
+          ["c-hashtable", 1, 2, 28.34, 13.44, 398, [0, 0, 0, 0]],
+          ["c-hashtable", 0, 2, 20.867, 12.21, 0, [0, 0, 0, 0]]
+        ]
+      ],
+      "a7c9d005c5623682b4ddec6f43496aa55422d668": [
+        [
+          ["c-hashtable", 0, 1, 21.504, 12.21, 0, [1837, 0, 0, 0]],
+          ["c-hashtable", 1, 1, 28.038, 13.47, 399, [7892, 26, 0, 0]],
+          ["en-story", 0, 1, 23.254, 6.24, 0, [226, 4, 0, 0]],
+          ["en-story", 1, 1, 24.309, 6.73, 206, [19301, 101, 4, 0]],
+          ["en-story", 1, 2, 24.262, 6.73, 206, [3512, 46, 0, 0]],
+          ["en-story", 0, 2, 23.287, 6.24, 0, [1498, 84, 3, 0]],
+          ["c-hashtable", 1, 2, 27.875, 13.5, 392, [9385, 3, 0, 0]],
+          ["c-hashtable", 0, 2, 21.571, 12.21, 0, [3878, 0, 0, 0]]
+        ]
+      ],
+      "8e9dbb46929af312fbef524a023cac0382f309c8": [
+        [
+          ["c-hashtable", 0, 1, 21.825, 12.21, 0, [12, 0, 0, 0]],
+          ["c-hashtable", 1, 1, 28.097, 13.55, 402, [0, 0, 0, 0]],
+          ["en-story", 0, 1, 23.71, 6.24, 0, [0, 0, 0, 0]],
+          ["en-story", 1, 1, 24.525, 6.75, 208, [0, 0, 0, 0]],
+          ["en-story", 1, 2, 24.796, 6.73, 206, [139, 0, 0, 0]],
+          ["en-story", 0, 2, 23.701, 6.24, 0, [0, 0, 0, 0]],
+          ["c-hashtable", 1, 2, 28.19, 13.44, 398, [0, 0, 0, 0]],
+          ["c-hashtable", 0, 2, 21.902, 12.21, 0, [0, 0, 0, 0]]
+        ],
+        [
+          ["c-hashtable", 0, 1, 21.893, 12.21, 0, [4, 8, 0, 0]],
+          ["c-hashtable", 1, 1, 28.324, 13.5, 400, [0, 2, 0, 0]],
+          ["en-story", 0, 1, 23.707, 6.24, 0, [0, 0, 0, 0]],
+          ["en-story", 1, 1, 24.83, 6.73, 205, [0, 0, 0, 0]],
+          ["en-story", 1, 2, 24.809, 6.73, 205, [0, 0, 0, 0]],
+          ["en-story", 0, 2, 23.718, 6.24, 0, [0, 0, 0, 0]],
+          ["c-hashtable", 1, 2, 28.111, 13.47, 390, [0, 0, 0, 0]],
+          ["c-hashtable", 0, 2, 21.919, 12.21, 0, [0, 0, 0, 0]]
+        ],
+        [
+          ["c-hashtable", 0, 1, 21.906, 12.21, 0, [0, 0, 0, 0]],
+          ["c-hashtable", 1, 1, 28.266, 13.58, 399, [0, 2, 0, 0]],
+          ["en-story", 0, 1, 23.676, 6.24, 0, [0, 0, 0, 0]],
+          ["en-story", 1, 1, 24.83, 6.74, 206, [0, 0, 0, 0]],
+          ["en-story", 1, 2, 24.753, 6.75, 207, [0, 0, 0, 0]],
+          ["en-story", 0, 2, 23.702, 6.24, 0, [0, 0, 0, 0]],
+          ["c-hashtable", 1, 2, 28.057, 13.34, 382, [0, 0, 0, 0]],
+          ["c-hashtable", 0, 2, 21.899, 12.21, 0, [0, 4, 0, 0]]
+        ]
+      ]
+    }
+  }
+}

@@ -49,6 +49,8 @@ The [run command](../../stbl/cli.py) defaults to 32,768 positions. The [server](
 
 At `a7c9d00`, fresh opens on the same machine confirmed 5,120 automatic slots at 16,384 positions and 4,096 at 32,768. An explicit request for 5,120 at 32,768 still opened 5,120. **The automatic 32K run did not pass.** After the 60-second warm-up, four system-wide swap-ins stopped the MTP-off worker at 239.429 seconds. There were no compressions, pageouts or swap-outs, and pressure stayed at level 1. The counters cannot identify which process caused the swap-ins. MTP on and both larger candidate sizes were skipped. Opening the cache alone does not establish a fit.
 
+**At `cc35f11` the automatic 32K run passed with MTP off and on**, after a restart of the machine. Both cases filled 32,768 positions with 4,096 slots, in 659.0 and 660.2 seconds, and gave the same continuation digest. Compressions, pageouts, swap-ins, swap-outs and swap in use did not change between launch and exit, and pressure stayed at level 1. The worker's peak RSS was 23.8 and 23.9 GB. With MTP on the scan verified 14 proposals in four rounds. This is one scan on one machine with little else open. The [verification archive](phase5-m5pro-verification.json) holds the counters.
+
 For the paired suite, use its installed library and default prefetch setting. Give the scan a fresh output file and leave `--tokens` unset. With `--expect-default` the probe passes zero to `stbl_open`, checks the actual slot count before prefill and verifies the full inventory after decoding. An explicit request for 4,096 slots leaves the same cache but does not test the policy.
 
 ```sh
