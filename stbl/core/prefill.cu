@@ -14,6 +14,10 @@ void pf_alloc(stbl_model *m, PfState &p, int N_, uint8_t *base) {
     p.ncap = N_;
     p.pairs_cap = (int)std::min<size_t>(8192, N * c.topk);  // >= any expert's pairs (<= N); the grouping of 8192 when it fits
     p.bytes = 0;
+    // STBL_PF_DEVTMP_FAIL=pin (a test of pf_borrow's way back, default off, read each time): the pinned host buffers fail after
+    // the slots or the device memory of `base` were taken
+    if (const char *v = base ? getenv("STBL_PF_DEVTMP_FAIL") : nullptr; v && !strcmp(v, "pin"))
+        throw std::runtime_error("STBL_PF_DEVTMP_FAIL=pin: the prefill's pinned host buffers could not be allocated");
     PfAlloc a{p, base};
     p.eo = a.dev16(N * c.topk * c.xw);
     p.xq = a.dev(N * std::max(c.dim, c.xw)), p.shared = a.dev(N * c.dim);
