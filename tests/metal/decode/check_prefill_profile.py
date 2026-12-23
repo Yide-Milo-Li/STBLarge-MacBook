@@ -262,7 +262,7 @@ def check(out):
             "changed training mixes")
     attempts = suite.load(out / "attempts.json")
     require(len(attempts) == len(m["jobs"]), "incomplete sequence")
-    results, pids, policies, predictions, spans = [], set(), {}, {}, {}
+    results, pids, policies, predictions, spans, held = [], set(), {}, {}, {}, {}
     expected = {f"{i:03}.{ext}" for i in range(len(attempts)) for ext in
                 (("json", "jsonl", "log") if plan["mode"] == "trace" else ("json", "log"))}
     require({p.name for p in out.iterdir() if re.fullmatch(r"\d+\.(jsonl?|log)", p.name)} == expected,
@@ -277,10 +277,12 @@ def check(out):
         if data["job"]["index"] == 0:
             results.append(dict(case=case, runs=[]))
         result = results[-1]
+        pf = data["parity"][-1]["prefill"] if plan["mode"] == "parity" else data["prefill"]
+        if pf["stats"]["spans"]:
+            held[case["budget"]] = pf["stats"]["span_capacity"]
         if plan["mode"] == "parity":
             result["runs"].append(dict(same_open=True, calls=len(data["parity"])))
             continue
-        pf = data["prefill"]
         output = [pf["token"], pf["logits"]] + [(data[k]["tokens"], data[k]["next"]) for k in ("first", "steady")]
         if "trace" in data:
             output.append(data["trace"]["jobs_by_layer_expert"])
@@ -297,6 +299,10 @@ def check(out):
             result["runs"].append(summarize(data, row))
         if timed and len(result["runs"]) == 4:
             result["comparison"] = comparison([r["seconds"] for r in result["runs"]], case["n"])
+    if plan["matrix"] == "budgets":
+        # A library that ignored the byte count would time one span size under four labels.
+        sizes = [held[b] for b in sorted(held)]
+        require(all(a < b or a == b == case["n"] for a, b in zip(sizes, sizes[1:])), "spans do not follow the budget")
     report = dict(session=m["session"], label="mock " + plan["mode"] if mock else plan["mode"], results=results)
     if timed and plan["matrix"] == "budgets":
         best = min(results, key=lambda r: r["comparison"]["B"]["median_s"])["comparison"]

@@ -13,6 +13,7 @@ from prefill_profile import environment
 import run_suite_session as suite
 
 HASH = "1" * 64
+SPANS = {64: (776, 66760832), 128: (1552, 133521664), 192: (2328, 200282496), 384: (4664, 401260544)}  # M5 Pro
 OPENED = dict(slots=5120, parallel_crc=1, spans=0, span_capacity=0, span_bytes=0)
 
 
@@ -38,11 +39,13 @@ def measurement(job, i, manifest):
     pf = dict(interval(0, [100, 80, 81, 101][i % 4]), token=1, logits=HASH, pos=case["n"],
               settings=cases.settings(case, job["arm"], None), stats=opened.copy())
     # Two mixes of the same length route to different experts.
-    scale, other = case["n"] // 4096, 500 * (case["mix"] == "code")
-    pf["after"]["main"] = pf["delta"]["main"] = [200000 * scale + other, 21000]
+    other = 500 * (case["mix"] == "code")
+    pf["after"]["main"] = pf["delta"]["main"] = [50 * case["n"] + other, 21000]
     if job["arm"] == "B":
-        pf["stats"].update(spans=(case["n"] + 775) // 776, span_capacity=776, span_bytes=64 << 20)
-        pf["after"]["main"] = pf["delta"]["main"] = [13000 * scale + other, 3200]
+        capacity, size = SPANS[case["budget"] >> 20]
+        whole = min(capacity, case["n"])
+        pf["stats"].update(spans=(case["n"] + whole - 1) // whole, span_capacity=whole, span_bytes=size * whole // capacity)
+        pf["after"]["main"] = pf["delta"]["main"] = [2000 * pf["stats"]["spans"] + other, 3200]
     first = dict(interval(1, 2), tokens=[1] * 128, next=1, pos=case["n"] + 128)
     steady = dict(interval(2, 2), tokens=[1] * 128, next=1, pos=case["n"] + 256)
     for prev, w in ((pf, first), (first, steady)):
@@ -173,6 +176,20 @@ class Profile(unittest.TestCase):
         self.assertEqual({(r["case"]["mix"], r["case"]["mtp"]) for r in results},
                          {(mix, mtp) for mix in cases.MIXES for mtp in (False, True)})
         self.assertTrue(all("comparison" in r for r in results))
+
+    def test_budget_reaches_the_engine(self):
+        # Every run of the sweep reports the 64 MiB span, as a library that ignores the budget would.
+        attempts = self.create("budgets")
+        span = suite.load(self.out / "001.json")["prefill"]["stats"]
+        for i, row in enumerate(attempts):
+            if row["job"]["arm"] == "B":
+                data = suite.load(self.out / f"{i:03}.json")
+                data["prefill"]["stats"] = span
+                suite.write(self.out / f"{i:03}.json", data)
+                row["json"] = suite.sha256_file(self.out / f"{i:03}.json")
+        suite.write(self.out / "attempts.json", attempts)
+        with self.assertRaisesRegex(ValueError, "budget"):
+            check.check(self.out)
 
     def test_bad_attempt(self):
         original = self.create()
