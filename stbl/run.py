@@ -303,6 +303,7 @@ def main():
     ap.add_argument("--model", default=CKPT, help=f"official checkpoint directory (default: STBL_OFFICIAL or {CKPT})")
     a = ap.parse_args()
     use_model(a.model)
+    limits = backends.given_limits(a.reserve, a.mode)  # before the defaults set below
     apply_reserve(a.reserve, a.mode, a.ctx)
     auto = a.conf == "auto"
     a.conf = 0.0 if auto else float(a.conf)
@@ -344,7 +345,9 @@ def main():
         messages = ([{"role": "system", "content": a.system}] if a.system else []) + [{"role": "user", "content": a.prompt}]
         ids = fmt.encode_ids(messages, "chat", tok)
 
-    lib = ctypes.CDLL(backends.choose(model=CKPT))  # (STBL_BACKEND names one)
+    path = backends.choose(model=CKPT)  # (STBL_BACKEND names one)
+    backends.refuse_limits(path, None, limits, "--experts N sets its size in experts")
+    lib = ctypes.CDLL(path)
     lib.stbl_open.restype = ctypes.c_void_p
     lib.stbl_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
     lib.stbl_step.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]

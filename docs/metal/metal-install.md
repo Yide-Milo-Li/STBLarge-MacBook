@@ -50,6 +50,20 @@ host tools. The [recipe](../../stbl/models/qwen4_moe/model.json) estimates
 46.8 GB and 2.7 GB for the stores. The converters keep another 100 GB free.
 The server answers HTTP 503 during preparation. Later starts reuse both stores.
 
+If the library is an older build that lacks entry points `run` and `serve` need,
+both stop before downloading or converting anything and name them. Install it
+again as above.
+
+## Memory limits
+
+The size of the expert cache follows from the device and `--ctx`. It does not
+depend on free memory, so `run` and `serve` stop on `--reserve`, `--mode agent`,
+`--headroom`, `--cache-max-gib`, `STBL_CACHE_HEADROOM_GIB`,
+`STBL_CACHE_RESERVE_GIB` and `STBL_CACHE_MAX_GIB`. `--reserve 0`,
+`--mode turbo` and a maximum of 0 ask for no limit and are accepted.
+`stbl/run.py` refuses the same limits and takes `--experts N`, the number of
+experts the cache holds.
+
 ## If preparation stops
 
 Repeat the command after the other writer exits or after freeing space.

@@ -954,6 +954,7 @@ def chat(argv):
     import run
     a.lib = backends.choose(a.lib, a.backend, a.model)
     run.check_lib(a.lib, a.backend)  # before a download or a conversion
+    backends.refuse_limits(a.lib, a.backend, backends.given_limits(a.reserve, a.mode))
     import serve as srv
     if backends.row_of(a.lib, a.backend) is backends.METAL:
         srv.CKPT, repo = prepare_metal(a, "run")

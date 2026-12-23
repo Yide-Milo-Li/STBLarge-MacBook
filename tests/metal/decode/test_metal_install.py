@@ -164,6 +164,80 @@ class MetalInstall(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "qwen4_moe only"):
             cli.resolve("unlisted/unknown", metal=True)
 
+    def test_limits(self):
+        """A memory limit given to Metal stops each client before a download, the port or a load. CUDA still applies it."""
+        import run
+        import serve
+        self.lib.touch()
+        self.ckpt.mkdir()
+        (self.ckpt / "config.json").write_text('{"model_type": "qwen4_moe"}')
+
+        class Reached(Exception):
+            pass
+
+        def client(name, *args):
+            """The STBL_CACHE_* variables where the client goes on past its preflight, else its stop."""
+            argv = ["run.py", str(self.root / "out.npz"), "--prompt", "hi", "--model", str(self.ckpt), *args]
+            call = {"run": lambda: cli.chat([str(self.ckpt), "-p", "hi", *args]),
+                    "serve": lambda: cli.serve([str(self.ckpt), "--port", "0", *args]), "run.py": run.main}[name]
+            with patch.dict(os.environ), patch.object(sys, "argv", argv), contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    call()
+                except Reached:
+                    return {k: v for k, v in os.environ.items() if k.startswith("STBL_CACHE_")}
+                except SystemExit as e:
+                    return str(e.code)
+
+        self.enterContext(patch.object(cli, "resolve", side_effect=Reached))
+        self.enterContext(patch.object(serve, "ThreadingHTTPServer", side_effect=Reached))
+        self.enterContext(patch.object(run, "raise_memlock"))
+        self.enterContext(patch.object(run, "use_model", lambda path: path))
+        self.enterContext(patch.object(run, "Tok"))
+        self.enterContext(patch.object(run.model_registry, "Format"))
+        with patch.object(backends, "load_library"), patch.object(backends, "shader_error", return_value=None), \
+                patch.object(run.ctypes, "CDLL", side_effect=Reached):
+            limits = [["--reserve", "4"], ["--mode", "agent"]]
+            for name, options in (("run", limits), ("run.py", limits),
+                                  ("serve", [*limits, ["--headroom", "0"], ["--cache-max-gib", "20"]])):
+                for args in options:
+                    with self.subTest(client=name, args=args):
+                        self.assertIn("not supported on Metal: " + " ".join(args), client(name, *args))
+                for variable in ("STBL_CACHE_HEADROOM_GIB", "STBL_CACHE_RESERVE_GIB", "STBL_CACHE_MAX_GIB"):
+                    with self.subTest(client=name, variable=variable), patch.dict(os.environ, {variable: "3"}):
+                        self.assertIn(f"not supported on Metal: {variable}=3.", client(name))
+                # The clients' own defaults are no limit of the user's, nor are the options that ask for none.
+                for args in ([], ["--reserve", "0"], ["--mode", "turbo"]):
+                    with self.subTest(client=name, args=args):
+                        self.assertIsInstance(client(name, *args), dict)
+            self.assertIn("--experts N", client("run.py", "--reserve", "4"))
+            self.assertEqual(client("serve", "--session-budget-gib", "3"),
+                             {"STBL_CACHE_HEADROOM_GIB": "15.0", "STBL_CACHE_RESERVE_GIB": "3.0"})
+
+            cuda = self.stbl / "libstbl.so"
+            cuda.touch()
+            with patch.object(backends, "SYSTEM", "Linux"):
+                self.assertEqual(client("serve", "--headroom", "6", "--reserve", "2", "--cache-max-gib", "20"),
+                                 {"STBL_CACHE_HEADROOM_GIB": "8.0", "STBL_CACHE_MAX_GIB": "20.0", "STBL_CACHE_RESERVE_GIB": "2.0"})
+                with patch.dict(os.environ, STBL_CACHE_HEADROOM_GIB="6"):
+                    for name in ("run", "run.py"):
+                        self.assertNotIsInstance(client(name, "--reserve", "2"), str)
+                    self.assertEqual(client("run.py", "--reserve", "2"), {"STBL_CACHE_HEADROOM_GIB": "8.0"})
+
+    def test_old_library(self):
+        """The Metal library of an older checkout stops run and serve before a download, whichever way it was named."""
+        class Old:  # the entry points the preflight looked at when the server needed no more
+            stbl_open = stbl_step_n = stbl_prefill = stbl_close = None
+
+        self.legacy.touch()
+        model = "Qwen/Qwen4-35B-A3B"
+        with patch.object(backends, "legacy_metal", return_value=True), patch.object(backends.ctypes, "CDLL", return_value=Old()), \
+                patch.object(cli, "resolve", side_effect=AssertionError("download attempted")), patch.object(sys, "argv", []):
+            for args in ([], ["--lib", str(self.legacy)], ["--backend", "metal"]):
+                for call in (cli.chat, cli.serve):
+                    with self.subTest(call=call.__name__, args=args), self.assertRaises(SystemExit) as stop:
+                        call([model, *args, *(["-p", "hi"] if call is cli.chat else ["--port", "0"])])
+                    self.assertRegex(str(stop.exception), "stbl_head_screen_mode.*metal/engine install.*nothing was downloaded")
+
     def model(self):
         fixture.build_fixture(self.ckpt)
         (self.ckpt / "tokenizer-compat").mkdir()
