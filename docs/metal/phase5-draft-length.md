@@ -74,13 +74,137 @@ Logits and 64 generated tokens were equal in all three modes. The saved states o
 
 ## The rule can stop trying
 
-In one of the two `edit-8000` runs the rule offered no draft for 121 rounds in a row and generated at 51.53 ms a token. The other run took 41.52 ms for the same text. Ten other runs had 12 to 28 such rounds in a row. In the long streak the rule spent almost no time drafting, so it gave up before the first projection and had no new evidence to change its mind. The cause was not isolated.
+In one of the two `edit-8000` runs the rule offered no draft for 121 rounds in a row and generated at 51.53 ms a token. The other run took 41.52 ms for the same text. Ten other runs had 12 to 28 such rounds in a row. In the long streak the rule spent almost no time drafting, so it gave up before the first projection and had no new evidence to change its mind.
+
+### Why it stays silent
+
+Before the first draft of a round, the [rule](../../stbl/metal/engine/draft_rule.h) compares two prices. A round without a draft takes R, its flush and the verification of one position. A draft adds one step D and one more verified position S, and is right with a chance P, taken at an assumed margin of 4. The rule projects nothing unless D + S < P × R. While it projects nothing, most of this stands still:
+
+- **D** is the dearer of two moving averages, one of first and one of later draft steps. Only a draft step updates them, so one slow step stays in the price.
+- **P** comes from the acceptance fit. Only the verdict on a draft changes it, so a few wrong drafts keep it low.
+- **S** is the caller's fit of the verification time over the block width. Rounds without a draft move it back towards its prior, but only at 3% a round. Earlier blocks of six to eight positions can outweigh them for more than 100 rounds.
+
+Nothing else limits the streak. `test_rule_streak` in [test_host_decode.cpp](../../tests/metal/decode/test_host_decode.cpp) shows it with the real rule on a simulated clock. It uses the average verification times of the `edit-8000` runs above and draft steps of 10 and 7 ms:
+
+| | Rounds | With drafts | Drafts | Longest streak |
+|---|---:|---:|---:|---:|
+| Slow run in the archive | 221 | 10 | 42 | 121 |
+| Simulation, first two drafts confident but wrong, all later ones right | 219 | 14 | 40 | 110 |
+
+The simulation fits the slow run but does not prove what happened in it, because its rounds are not in the archive. In the same model, one step of 0.4 s stops the drafts for the rest of an answer of 1,000 tokens.
+
+### Trying again: `STBL_DRAFT_RETRY=1`
+
+This setting is off by default and takes `0` or `1`. **It has not been measured on a device.** With it on, the rule offers one draft after N rounds in a row without any, whatever the prices say.
+
+- **The wait follows from the cost.** A failed retry costs D + S. N is 50 × (D + S) / R, rounded up, so that this is at most 2% of the time of the rounds before it. N is never more than 50, because a draft that costs more than a round cannot pay and its price may be stale.
+- **Failures double the wait**, twice at most. If every retry fails, the overhead per token is at most 2% of R, then 1%, then 0.5%. The longest streak is 50 rounds before the first retry and 200 later. With the times above (10 + 29 of 54 ms), N is 36 and a failed retry adds 1.1 ms a token, then 0.5 and 0.3 ms.
+- **The bound uses the rule's own averages.** If D + S is in truth more than R, the overhead is (D + S) / 50 a token, then half and a quarter of that. Experts that a wrong draft pushes out of the cache are not in the price.
+- **The step of a retry renews both averages of D.** It counts once for every round that measured no step.
+- **A retry pays if its round was faster per token than rounds without drafts.** The wait then returns to N, and the next round skips the comparison above. The rule goes on with the margins it reads, which can be much larger than 4. If that round does not pay, the wait starts again.
+
+Only the number of drafts changes. Tokens, logits and the saved sequence stay the same. A saved session differs only in the rule's own prices and fit, which every draft changes. With the setting off, every decision is the same as before.
+
+| Event | Streak |
+|---|---|
+| The rule offers a draft by itself | Ends. The wait returns to N |
+| Fixed drafts, or a forward without asking the rule, as `run.py` does near the end of the context | Not counted |
+| A caller's limit of no drafts | Counted. The retry stays due |
+| The caller shortens or changes the offered block before the verification | The retry failed, because there is no verdict |
+| The answer is cut after the verification, by its token limit or a stop | The verdict counts in full |
+| Rollback of the whole block | The retry failed |
+| A new sequence or a loaded session | Starts at zero. The session format did not change |
+
+A conversation that is loaded for each answer and always stops before N rounds therefore never reaches a retry.
+
+Two alternatives were rejected after a simulation with the same times, which is not in the repository. Limiting each step to three times the average handles a slow step, but not a low P. Letting D and P fade towards their starting values in every silent round, as `STBL_DRAFT_FORGET` does on CUDA, resumed soonest. It has no back-off, and where every draft was wrong it took 24% longer than the current rule, against 0.3% with the retry.
+
+### Measuring it
+
+Run this from a clean checkout on the Mac, with the engine installed, AC power and a quiet machine as in [the draft checks](phase5-suite.md#run-on-apple-silicon). Set `CKPT` to the checkpoint. The first command rebuilds five prompts of the archive, including `edit-8000`, and checks their lengths.
+
+```sh
+export OUT=$(mktemp -d)
+mkdir "$OUT/inputs"
+python3 -B - "$CKPT" "$OUT/inputs" <<'PY'
+import json, pathlib, subprocess, sys
+sys.path.insert(0, "stbl")
+import model_registry, run
+ckpt = run.use_model(sys.argv[1])
+fmt, tok = model_registry.Format(ckpt), run.Tok(ckpt)
+EDIT = "Rewrite the file above with type hints on every function. Output the complete file from its first line in one code block, with everything else unchanged."
+TASKS = {
+    "edit-2600": (["stbl/run.py"], EDIT),
+    "edit-8000": (["stbl/run.py"], EDIT),
+    "summary-8000": (["docs/server.md", "docs/images.md", "docs/docker.md", "docs/doctor.md", "README.md"],
+                     "Write a detailed summary of the documentation above, section by section, in at least 600 words of plain prose."),
+    "explain-2600": (["stbl/serve_conc.py"], "Explain how the code above works to a new maintainer. Cover its main classes and functions and how they interact, in at least 600 words."),
+    "essay-2600": (["docs/metal/phase5-host.md"], "Using the notes above only as background, write an original essay of at least 600 words on how engineers decide when a performance optimization is worth keeping."),
+}
+archive = {r[0]: r[3] for r in json.load(open("docs/metal/phase5-m5pro-draft-length.json"))["runs"]}
+for name, (files, ask) in TASKS.items():
+    text = "\n\n".join(subprocess.check_output(["git", "show", "8e9dbb4:" + f], encoding="utf-8") for f in files)
+    lines, low = text.splitlines(keepends=True), 1
+    def ids(n):
+        return fmt.encode_ids([{"role": "user", "content": "".join(lines[:n]) + "\n\n---\n\n" + ask}], "chat", tok)
+    high = len(lines)
+    while low < high:
+        mid = (low + high + 1) // 2
+        low, high = (mid, high) if len(ids(mid)) <= int(name.split("-")[1]) else (low, mid - 1)
+    prompt = [int(t) for t in ids(low)]
+    assert len(prompt) == archive[name], (name, len(prompt))
+    spec = dict(name=name, cat="long-in", tokens=257, turns=[dict(ids=prompt, text="")])
+    pathlib.Path(sys.argv[2], name + ".json").write_text(json.dumps(spec))
+PY
+```
+
+Each process then answers the five prompts with one setting, through [bench_suite.py](../../scripts/bench_suite.py) and an empty expert cache for each. The settings run in both orders. The fixed prior lets an answer start from the verification fit of the one before it, as in the slow run and in a server. By the archived prompt times, the eight processes take almost two hours, nearly all of it for the prompts.
+
+```sh
+export STBL_BACKEND=metal STBL_VPRIOR_AS=0.0163,0.0061 SUITE_PASSES=1
+n=0
+for retry in 0 1 1 0 1 0 0 1; do
+    STBL_DRAFT_RETRY=$retry caffeinate -dims python3 -B - "$CKPT" "$OUT" "$OUT/$n-$retry" <<'PY'
+import pathlib, sys
+sys.path[:0] = ["scripts", "stbl"]
+import bench_suite
+bench_suite.CKPT, bench, out = sys.argv[1:]
+pathlib.Path(out).mkdir()
+lib = bench_suite.backends.choose(model=bench_suite.CKPT)
+for name in ("edit-2600", "edit-8000", "summary-8000", "explain-2600", "essay-2600"):
+    bench_suite.run(out, name, bench, lib)
+PY
+    n=$((n + 1))
+done
+```
+
+The last command requires equal tokens in all runs of a prompt and lists the time a token and the longest streak:
+
+```sh
+python3 -B - "$OUT" <<'PY'
+import json, pathlib, sys
+runs = sorted(pathlib.Path(sys.argv[1]).glob("[0-9]-[01]"))
+for path in sorted(runs[0].glob("*.ids.json")):
+    name = path.name[:-len(".ids.json")]
+    assert len({(run / path.name).read_bytes() for run in runs}) == 1, name
+    for run in runs:
+        turn = json.loads((run / (name + ".json")).read_text())["turns"][0]
+        longest = streak = 0
+        for drafts, *_ in turn["passes_log"]:
+            streak = 0 if drafts else streak + 1
+            longest = max(longest, streak)
+        ms = 1000 * turn["decode_s"] / (turn["gen_tokens"] - 1)
+        print(f"{name} retry {run.name[-1]}: {ms:.2f} ms a token, {turn['passes']} rounds, longest streak {longest}")
+PY
+```
+
+The setting is worth turning on only if it shortens the long streaks and no prompt gets slower by more than the spread between equal runs.
 
 ## Decision
 
 Before the run, drafts were to be disabled past 2,051 positions if the default rule was slower there overall and on most tasks. It was faster on all of them. The defaults stay as they are.
 
-Feeding prompt positions to the draft layer [in blocks](#blocks-of-eight) has since removed most of the extra prompt time. Making the rule try a draft again after a long streak without one has not been tried.
+Feeding prompt positions to the draft layer [in blocks](#blocks-of-eight) has since removed most of the extra prompt time. The rule can now [try a draft again](#trying-again-stbl_draft_retry1) after a long streak without one. This is off by default until it has been measured.
 
 ## Checks and limits
 
