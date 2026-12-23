@@ -47,7 +47,30 @@ Every prompt position also passes through the draft layer. At 2,600 tokens, one 
 | `summary` | 73.59 s | 75.42 s | 1.84 s | about 280 tokens |
 | `essay` | 69.55 s | 70.95 s | 1.40 s | about 1,200 tokens |
 
-A short answer to a long new prompt therefore takes slightly longer in total, by up to 2 or 3%. Skipping drafts during generation would not recover this, because the layer has already seen the prompt. Having the layer loaded without asking it for drafts cost nothing measurable per token.
+At this revision a short answer to a long new prompt therefore takes slightly longer in total, by up to 2 or 3%. Skipping drafts during generation would not recover this, because the layer has already seen the prompt. Having the layer loaded without asking it for drafts cost nothing measurable per token.
+
+### Blocks of eight
+
+The layer now takes up to eight committed positions in one submission instead of one each. This reduced the extra time on all three prompts. Revision `f3f0b95` was compared with its merge of the change, `e0c7545`, again with one prefill each:
+
+| Prompt | Without the layer | One at a time | In blocks | Extra before | Extra now |
+|---|---:|---:|---:|---:|---:|
+| `edit` | 79.36 s | 82.02 s | 79.98 s | 2.67 s | 0.62 s |
+| `summary` | 73.33 s | 74.64 s | 73.61 s | 1.31 s | 0.28 s |
+| `essay` | 69.95 s | 70.54 s | 70.29 s | 0.59 s | 0.34 s |
+
+The time to fold and flush the kept positions of one forward, as the mean of two runs' medians:
+
+| Positions | One at a time | In a block |
+|---:|---:|---:|
+| 1 | 0.46 ms | 0.54 ms |
+| 2 | 1.62 ms | 1.41 ms |
+| 4 | 2.70 ms | 1.74 ms |
+| 8 | 4.79 ms | 2.55 ms |
+
+A single position keeps its old path. The two old runs took 0.39 and 0.54 ms and the two new ones 0.54 ms, so its difference is within the spread. With 256 tokens fed repeatedly, the median of the later passes was 7.03 s without the layer, 7.10 s one at a time and 7.02 s in blocks.
+
+Logits and 64 generated tokens were equal in all three modes. The saved states of 14 sequences were equal byte for byte between old and new, except for the draft price that opening the model measures. They cover prompts of 2 to 2,588 tokens and forwards of 1, 3 and 8 positions. `test-mtp-decoder` passed on the device. There was no thermal warning and no swapout. [The archive](phase5-m5pro-draft-flush.json) holds the runs.
 
 ## The rule can stop trying
 
@@ -57,7 +80,7 @@ In one of the two `edit-8000` runs the rule offered no draft for 121 rounds in a
 
 Before the run, drafts were to be disabled past 2,051 positions if the default rule was slower there overall and on most tasks. It was faster on all of them. The defaults stay as they are.
 
-Two changes could gain more than a length limit, and neither has been tried: feeding prompt positions to the draft layer in blocks instead of one at a time, and making the rule try a draft again after a long streak without one.
+Feeding prompt positions to the draft layer [in blocks](#blocks-of-eight) has since removed most of the extra prompt time. Making the rule try a draft again after a long streak without one has not been tried.
 
 ## Checks and limits
 

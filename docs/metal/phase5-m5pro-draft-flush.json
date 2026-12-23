@@ -1,0 +1,41 @@
+{
+  "format": "draft-flush-v1",
+  "old": "f3f0b954f2d3cd8530d1f806d3a10cbcd6004a57",
+  "new": "e0c75459933fd91198db10cf7d888ed19b19a48c",
+  "date": "2026-12-22",
+  "device": "Apple M5 Pro, 48 GiB",
+  "slots": 5120,
+  "modes": {"none": "old without the draft layer", "old": "one position at a time", "new": "blocks of up to 8"},
+  "round_columns": ["mode", "width_1_ms", "width_2_ms", "width_4_ms", "width_8_ms"],
+  "round_note": "median and mean of 63 samples for each width",
+  "rounds": [
+    ["old", [0.535, 0.537], [1.752, 1.751], [2.938, 2.907], [5.179, 5.192]],
+    ["new", [0.539, 0.547], [1.399, 1.394], [1.73, 1.719], [2.549, 2.527]],
+    ["new", [0.541, 0.554], [1.413, 1.408], [1.742, 1.73], [2.541, 2.559]],
+    ["old", [0.392, 0.437], [1.482, 1.538], [2.465, 2.487], [4.393, 4.425]]
+  ],
+  "warm_columns": ["mode", "prefill_ms"],
+  "warm_note": "the first 256 tokens of the summary prompt, five passes, 7673 expert misses in the first and 4931 in each later one",
+  "warm": [
+    ["none", [8344.2, 6989.9, 7046.9, 7033.6, 7045.0]],
+    ["old", [8520.0, 7106.3, 7118.9, 7115.2, 7072.6]],
+    ["new", [8357.3, 7015.2, 7028.9, 7045.0, 6994.0]],
+    ["new", [8375.9, 7125.1, 7084.6, 6971.0, 6921.4]],
+    ["old", [8552.6, 7103.2, 7098.5, 7084.4, 7093.6]],
+    ["none", [8388.9, 6961.6, 7021.8, 6945.7, 7063.7]]
+  ],
+  "long_columns": ["prompt", "mode", "prompt_tokens", "prefill_ms", "main_misses", "expert_read_ms", "compute_ms", "ms_token", "drafts", "logits", "answer"],
+  "long": [
+    ["edit", "none", 2588, 79355.1, 70314, 26921.4, 51509.5, 55.37, 0, "bfa53c3009fb6948", "89ae175e3c3402be"],
+    ["edit", "old", 2588, 82023.8, 70314, 26997.4, 51164.4, 44.64, 52, "bfa53c3009fb6948", "89ae175e3c3402be"],
+    ["edit", "new", 2588, 79975.9, 70314, 26966.5, 51445.9, 44.03, 52, "bfa53c3009fb6948", "89ae175e3c3402be"],
+    ["summary", "new", 2584, 73612.9, 52047, 21145.1, 50912.1, 51.88, 35, "404f600bc6bd1a45", "687c8ebbc41ef53c"],
+    ["summary", "none", 2584, 73333.9, 52047, 21285.1, 51054.7, 49.92, 0, "404f600bc6bd1a45", "687c8ebbc41ef53c"],
+    ["summary", "old", 2584, 74644.2, 52047, 21058.2, 50174.9, 54.42, 33, "404f600bc6bd1a45", "687c8ebbc41ef53c"],
+    ["essay", "old", 2513, 70538.4, 47912, 19560.4, 48033.2, 47.54, 24, "2641156fa994ba9a", "7328ae28b1d318b8"],
+    ["essay", "new", 2513, 70286.1, 47912, 19812.9, 48916.6, 47.52, 24, "2641156fa994ba9a", "7328ae28b1d318b8"],
+    ["essay", "none", 2513, 69945.6, 47912, 19807.1, 49185.1, 45.89, 0, "2641156fa994ba9a", "7328ae28b1d318b8"]
+  ],
+  "state_note": "bytes of each saved state. Old and new differ in none of them outside the timed price rule and the CRC",
+  "states": {"edit": 124716868, "prefill-2": 64640116, "prefill-3": 64676732, "prefill-5": 64696460, "prefill-9": 64789420, "prefill-10": 64826036, "prefill-16": 64943588, "prefill-17": 64975340, "prefill-33": 65347180, "prefill-65": 66090860, "prefill-256": 70521188, "step-1": 66090860, "step-3": 66090860, "step-8": 66090860}
+}
