@@ -126,6 +126,33 @@ void check_failed_draft(Qwen4Decoder &d, MtpDecoder &head, cache::FaultSource &f
     d.restart();
 }
 
+// Regression: a row of a flushed block misses its deadline and the allocation after that fails. The
+// row still lands in the draft layer's buffer, so a restart has to wait for it all the same.
+void check_late_successor(Qwen4Decoder &d, cache::FaultSource &faults) {
+    using Clock = std::chrono::steady_clock;
+    const std::chrono::milliseconds wait(d.config().row_wait_ms), stall = wait * 3 / 2;
+    const auto &table = d.row_sources().embedding;
+    const uint64_t block = engine::RowReader::kBlock, row = table.offset + kPrompt[1] * d.shape().hidden * 2ull;
+    std::string why;
+    // The first allocations belong to the row request. Skip the ones that fail before its deadline.
+    for (unsigned i = 0;; ++i) {
+        require(i < 100, "no allocation follows the missed deadline");
+        feed(d, 0, kForwardWidth);
+        faults.arm({cache::ReadFaultKind::kStall, table.file_id, row / block * block, block, uint64_t(stall.count()), 1});
+        const auto start = Clock::now();
+        allocations_left = i;
+        const bool ok = d.commit(why);
+        allocations_left = -1;
+        const bool late = Clock::now() - start >= wait;
+        require(!ok && why.find("draft flush") != std::string::npos, "a flush went on without memory: " + why);
+        d.restart();
+        faults.disarm();
+        if (!late) continue;
+        require(Clock::now() - start >= stall, "restart did not wait for a late row of the draft layer");
+        return;
+    }
+}
+
 void check(Qwen4Decoder &d, Dispatcher &device, ExpertStream &stream, cache::FaultSource &faults,
            cache::FaultSource &expert_faults) {
     constexpr uint32_t n = 13;
@@ -466,6 +493,7 @@ int main(int argc, char **argv) try {
     decoder->attach_mtp(std::move(layer), mtp.norm_per_stream);
     check_flush_charge(*decoder, head);
     check_failed_draft(*decoder, head, faults);
+    check_late_successor(*decoder, faults);
     check(*decoder, *device, *stream, faults, expert_faults);
 
     for (Caller caller : {Caller::kStep, Caller::kPrefill, Caller::kCommit, Caller::kDraft}) {
