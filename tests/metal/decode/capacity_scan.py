@@ -212,6 +212,45 @@ def run_probe(args, report, row, sample, growth):
     return "fit" if row["positions"] == row["context"] else "short_probe"
 
 
+def input_files(args):
+    """The files whose hashes tie a report to one build and model config."""
+    return {"library_sha256": args.lib, "config_sha256": Path(args.ckpt) / "config.json"}
+
+
+def file_hash(path):
+    with path.open("rb") as data:
+        return hashlib.file_digest(data, "sha256").hexdigest()
+
+
+def changed_inputs(args, report):
+    """Give the current hash of each file that differs from the report, or None for one that cannot be read."""
+    changed = {}
+    for key, path in input_files(args).items():
+        try:
+            now = file_hash(path)
+        except OSError:
+            now = None
+        if now != report[key]:
+            changed[key] = now
+    return changed
+
+
+def guard_probe(args, report, row, sample, growth):
+    """Run one case, but only accept its verdict if it ran on the files the report identifies."""
+    changed = changed_inputs(args, report)
+    if not changed:
+        print(f"starting context {row['context']} mtp {int(row['mtp'])} capacity {row['capacity']}", flush=True)
+        status = run_probe(args, report, row, sample, growth)
+        # The worker opens both files by path at some point after its launch.
+        # Unless they still match, nothing shows which versions it opened.
+        changed = changed_inputs(args, report)
+        if not changed:
+            return status
+        row["probe_status"] = status
+    row["changed_inputs"] = changed
+    return "inputs_changed"
+
+
 def save(path, report):
     # Preserve the last complete JSON if a long run is interrupted.
     with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as out:
@@ -221,6 +260,13 @@ def save(path, report):
 
 
 def scan(args, sample, output, growth):
+    hashes = {}
+    if not args.plan_only:
+        if not args.lib.is_file():
+            raise ValueError("missing Metal --lib")
+        # Hash before planning, so that a config replaced since then cannot
+        # leave budgets that belong to another model than the recorded one.
+        hashes = {key: file_hash(path) for key, path in input_files(args).items()}
     model, config = read_model(args.ckpt)
     args.warm_seconds = args.warm_seconds or 0.0
     runs = list(plan(args, model, config))
@@ -228,18 +274,13 @@ def scan(args, sample, output, growth):
     ids = [int(x) for x in source.split()]
     if not ids or not all(0 <= token < model["vocab"] for token in ids):
         raise ValueError("expected nonempty in-vocabulary --ids")
-    if not args.plan_only and not args.lib.is_file():
-        raise ValueError("missing Metal --lib")
     physical = "" if args.plan_only else output(["sysctl", "-n", "hw.memsize"]).strip()
     memory = int(physical) if physical.isdigit() else None
     report = dict(schema_version=1, mode="plan" if args.plan_only else "metal_abi", model=model, physical_bytes=memory,
                   platform=sys.platform, ids_sha256=hashlib.sha256(source).hexdigest(),
                   prefetch_fill=args.prefetch_fill, warm_seconds=args.warm_seconds, max_seconds=args.max_seconds,
-                  most_slots=args.most_slots, expect_default=args.expect_default, runs=runs, largest_fit={})
-    if not args.plan_only:
-        with args.lib.open("rb") as library:
-            report["library_sha256"] = hashlib.file_digest(library, "sha256").hexdigest()
-        report["config_sha256"] = hashlib.sha256((Path(args.ckpt) / "config.json").read_bytes()).hexdigest()
+                  most_slots=args.most_slots, expect_default=args.expect_default, runs=runs, largest_fit={},
+                  **hashes)
     args.json.touch(exist_ok=False)
     save(args.json, report)
     stop = None
@@ -255,8 +296,7 @@ def scan(args, sample, output, growth):
                 row["status"] = "capacity_error"
                 row["error"] = "estimated buffers alone reach physical memory"
             else:
-                print(f"starting context {context} mtp {int(mtp)} capacity {slots}", flush=True)
-                row["status"] = run_probe(args, report, row, sample, growth)
+                row["status"] = guard_probe(args, report, row, sample, growth)
             if row["status"] in COMPLETE:
                 digest = row["measured"]["continuation_sha256"]
                 if digests.setdefault(context, digest) != digest:

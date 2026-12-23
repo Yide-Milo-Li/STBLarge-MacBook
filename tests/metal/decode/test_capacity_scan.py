@@ -2,6 +2,7 @@
 import contextlib
 from copy import deepcopy
 import ctypes as ct
+import hashlib
 import io
 import json
 import os
@@ -50,7 +51,8 @@ class ScanTests(unittest.TestCase):
         self.argv = ["--lib", __file__, "--ckpt", str(self.root), "--ids", str(self.root / "ids"), "--json", str(self.out)]
 
     def invoke(self, *options, counters=None, memory=64 << 30, error="", malformed=False, mismatch=False,
-               backend="metal", exit_code=1):
+               backend="metal", exit_code=1, during=None):
+        """Scan with fake workers. during(n) runs while the nth worker holds the model."""
         calls = []
         self.out.unlink(missing_ok=True)
 
@@ -65,7 +67,13 @@ class ScanTests(unittest.TestCase):
                         draft_rounds=enabled, verified_proposals=7 * enabled, process_peak_rss_bytes=777,
                         backend=backend)
             proc = Mock(returncode=exit_code if error or exit_code < 0 else 0)
-            proc.communicate.return_value = ("{}" if malformed else json.dumps(data), error)
+
+            def communicate(timeout=None):
+                if during:
+                    during(len(calls))
+                return "{}" if malformed else json.dumps(data), error
+
+            proc.communicate.side_effect = communicate
             proc.poll.return_value = proc.returncode
             return proc
 
@@ -151,6 +159,105 @@ class ScanTests(unittest.TestCase):
             change(changed)
             with self.assertRaisesRegex(ValueError, reason):
                 scan.verify_pair(changed, 32768, 5120, runner.growth)
+
+    def input_files(self):
+        """Private copies of the files a scan identifies by hash, for tests that replace them."""
+        library = self.root.parent / "libstbl.so"
+        library.write_bytes(b"first build")
+        self.argv[self.argv.index("--lib") + 1] = str(library)
+        return {"library_sha256": library, "config_sha256": self.root / "config.json"}
+
+    def invoke_with_edit(self, moment, edit):
+        """Scan two capacities at one context and call edit() once, at the named moment."""
+        save, read_model = scan.save, scan.read_model
+        # The scan saves its report before the first case and after each one,
+        # so the first two saves mark the gaps around the first launch.
+        gaps = iter(("before first", "between"))
+
+        def reached(now):
+            if now == moment:
+                edit()
+
+        def saving(*args):
+            save(*args)
+            reached(next(gaps, None))
+
+        def planning(*args):
+            plan = read_model(*args)
+            reached("planning")
+            return plan
+
+        with patch.object(scan, "save", saving), patch.object(scan, "read_model", planning):
+            return self.invoke("--contexts", "4096", "--capacities", "144", "256", during=lambda n: reached(f"probe {n}"))
+
+    def test_changed_inputs(self):
+        # A report carries one pair of hashes, and run_suite_session relies on
+        # them to tie both fits to its build. A file replaced after they were
+        # taken, as make install does, must never yield a pair of fits.
+        files = self.input_files()
+        original = {key: path.read_bytes() for key, path in files.items()}
+        launch_hashes = {key: hashlib.sha256(data).hexdigest() for key, data in original.items()}
+        for moment, launches, fits in (("planning", 0, 0), ("before first", 0, 0), ("probe 1", 1, 0),
+                                       ("between", 1, 1), ("probe 2", 2, 1)):
+            for key, path in files.items():
+                for content in (original[key] + b" ", None):
+                    with self.subTest(moment=moment, key=key, removed=content is None):
+                        for name, data in original.items():
+                            files[name].write_bytes(data)
+                        code, calls, report = self.invoke_with_edit(
+                            moment, path.unlink if content is None else lambda: path.write_bytes(content))
+                        self.assertEqual((code, len(calls)), (1, launches))
+                        rows, changed = report["runs"], report["runs"][fits]
+                        self.assertEqual([(r["status"], r["fits"]) for r in rows],
+                                         [("fit", True)] * fits + [("inputs_changed", None)] +
+                                         [("aborted", None)] * (3 - fits))
+                        self.assertEqual({r["reason"] for r in rows[fits + 1:]}, {"inputs_changed"})
+                        self.assertEqual(changed["changed_inputs"],
+                                         {key: content and hashlib.sha256(content).hexdigest()})
+                        # Only a case that was launched has a verdict of its own to keep.
+                        self.assertEqual(changed.get("probe_status"), "fit" if launches > fits else None)
+                        self.assertEqual({name: report[name] for name in files}, launch_hashes)
+                        self.assertEqual(report["largest_fit"], {"4096": {"mtp_off": 144}} if fits else {})
+                        report["platform"] = "darwin"
+                        with self.assertRaisesRegex(ValueError, "no full-context fit"):
+                            scan.verify_pair(report, 4096, 144, runner.growth)
+
+    def test_changed_inputs_outrank_probe_failure(self):
+        # A capacity failure on other files must not fail that capacity for
+        # the recorded build. The report still keeps what the probe ran into.
+        library = self.input_files()["library_sha256"]
+        for status, params in (("swap", dict(counters=[QUIET, dict(QUIET, swapouts=5)])),
+                               ("capacity_error", dict(error="what(): std::bad_alloc")),
+                               ("probe_error", dict(error="cannot open shared object file"))):
+            with self.subTest(status=status):
+                library.write_bytes(b"first build")
+                code, calls, report = self.invoke("--capacities", "144", during=lambda n: library.unlink(), **params)
+                row = report["runs"][0]
+                self.assertEqual((code, len(calls), row["status"], row["fits"]), (1, 1, "inputs_changed", None))
+                self.assertEqual((row["probe_status"], row.get("error")), (status, params.get("error")))
+
+    def test_unchanged_inputs(self):
+        files = self.input_files()
+
+        def reinstall(n):
+            # Installing the same bytes again replaces the file but not the build.
+            for path in files.values():
+                copy = path.with_name("reinstalled")
+                copy.write_bytes(path.read_bytes())
+                copy.replace(path)
+
+        for during in (None, reinstall):
+            with self.subTest(reinstalled=during is not None):
+                code, calls, report = self.invoke("--contexts", "4096", "--capacities", "144", during=during)
+                self.assertEqual((code, len(calls)), (0, 2))
+                self.assertFalse(any("changed_inputs" in row or "probe_status" in row for row in report["runs"]))
+                report["platform"] = "darwin"
+                scan.verify_pair(report, 4096, 144, runner.growth)
+        # A plan never opens the library, so it needs none and claims no build.
+        files["library_sha256"].unlink()
+        code, calls, report = self.invoke("--capacities", "144", "--plan-only")
+        self.assertEqual((code, calls), (0, []))
+        self.assertFalse(files.keys() & report.keys())
 
     def test_default_pair(self):
         code, calls, report = self.invoke("--contexts", "32768", "--capacities", "4096", "--expect-default")
