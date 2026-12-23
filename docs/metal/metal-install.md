@@ -33,8 +33,10 @@ STBL_BACKEND=metal stblarge serve "$CKPT" --ctx 64 --no-warm
 The short context and single output token are for a load check. For regular
 use, omit those limits. On macOS the CLI selects Metal automatically.
 It accepts the registered Qwen4 model and checks
-local copies before fetching missing files. Give a local directory for a
-checkpoint from an unregistered repo.
+local copies before fetching missing files. The Metal loader takes the pinned
+revision only, so a local copy known to hold another one is passed over, and
+`--revision` naming another one stops before the download. Give a local
+directory for a checkpoint from an unregistered repo.
 
 Both commands make the expert store `$CKPT.f11` and the resident matrices
 `$CKPT.f11res` beside the checkpoint. The first conversion builds any missing
@@ -58,6 +60,9 @@ inputs and verifies the output before loading. Keep the marker in place.
 Metal requires both stores. Leave `STBL_F11` and `STBL_F11_RES` unset or set
 them to `1`. If a store belongs to another checkpoint or fails verification,
 move the affected directory aside and retry. Keep the original weights.
+Finished stores are compared with `config.json` and the shard headers at each
+start, so even an edit to the whitespace of `config.json` stops the load.
+Putting the original file back makes the stores fit again.
 `stblarge doctor "$CKPT"` checks the local files without starting a conversion.
 
 ## Shader location and host checks

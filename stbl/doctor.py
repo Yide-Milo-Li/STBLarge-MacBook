@@ -392,8 +392,10 @@ class Doctor:
         import cli
         import model_registry
         path = os.path.expanduser(model)
+        on_metal = self.h.system()[0] == backends.METAL["system"]
         if not os.path.isdir(path) and not model.startswith((".", "/", "~")) and model.count("/") == 1:
-            found = cli.locate(model, None)
+            metal = on_metal and model_registry.by_repo(model)[0] in backends.METAL["models"]
+            found = cli.locate(model, None, metal=True) if metal else cli.locate(model, None)
             if not found[0]:
                 return self.add("FAIL", "model", f"{model} is not here whole (looked in {', '.join(found[1])})",
                                 f"stblarge run {model} (downloads it; a stopped download resumes)"), None
@@ -408,6 +410,9 @@ class Doctor:
             v = model_registry.entry(t, path)
         except SystemExit as e:
             return self.add("FAIL", "model", str(e)), None
+        other = cli.other_revision(path, v) if on_metal and t in backends.METAL["models"] else None
+        if other:
+            return self.add("FAIL", "model", f"{path} {other}", f"stblarge run {v['repo']} (uses a copy of that revision, or downloads one)"), None
         miss = cli.missing_files(path)
         if miss:
             return self.add("FAIL", "model", f"{path} lacks {len(miss)} files: {', '.join(miss[:4])}" + (" ..." if len(miss) > 4 else ""),

@@ -1,15 +1,19 @@
 """Offline install, upgrade and first load with the real host converters and a stand-in for the GPU."""
 
 import contextlib
+import hashlib
 import io
+import json
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -20,6 +24,10 @@ import backends  # noqa: E402
 import cli  # noqa: E402
 import doctor  # noqa: E402
 import fixture  # noqa: E402
+
+REPO = "Qwen/Qwen4-35B-A3B"
+PIN = cli.pin(REPO)[1]
+OLD = "1" * 40
 
 
 def small_converters():
@@ -283,6 +291,201 @@ class MetalInstall(unittest.TestCase):
         config.write_bytes(original)
         self.prepare()
         self.assertFalse(meta.exists())
+
+    def files(self, *dirs):
+        """The files under dirs with their contents and times: equal before and after a command that only looked."""
+        return {p: (p.read_bytes(), p.stat().st_mtime_ns) for d in dirs for p in sorted(d.rglob("*")) if p.is_file()}
+
+    def listed(self):
+        """stblarge list's "ready" line of each checkpoint directory."""
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            cli.list_models([])
+        return dict(re.findall(r"^  path    (.+)\n(?:  .+\n)*?  ready   (.+)$", output.getvalue(), re.M))
+
+    def doctor(self, model):
+        self.lib.touch()
+        host = doctor.Host()
+        host.system = lambda: ("Darwin", "25", "arm64")
+        host.lib_error = lambda lib: None
+        host.free_bytes = lambda path: 500e9
+        return {r["check"]: r for r in doctor.Doctor(host).run(str(model))}
+
+    def snapshot(self, revision, config=b""):
+        """The fixture as the Hugging Face cache holds it at revision: links to blobs, which snapshots share. config: bytes that
+        make this revision's config.json another one."""
+        cache = Path(cli.repo_cache(REPO))
+        snap = cache / "snapshots" / revision
+        (cache / "blobs").mkdir(parents=True, exist_ok=True)
+        for file in (p for p in self.ckpt.rglob("*") if p.is_file()):
+            data = file.read_bytes() + (config if file.name == "config.json" else b"")
+            blob = cache / "blobs" / hashlib.sha256(data).hexdigest()
+            blob.write_bytes(data)
+            link = snap / file.relative_to(self.ckpt)
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(blob)
+        return snap
+
+    def convert(self, ckpt):
+        """Both stores beside ckpt, by the converter alone: as an earlier version of the CLI made them for any revision."""
+        subprocess.run([sys.executable, str(STBL / "metal/weights/convert.py"), "--ckpt", str(ckpt)], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def test_pin_is_the_loaders(self):
+        catalog = (STBL / "metal/weights/catalog.cpp").read_text()
+        self.assertEqual(re.findall(r'expected_revision = "(\w+)"', catalog), [PIN])
+
+    def test_pinned_snapshot_before_a_converted_older_one(self):
+        self.model()
+        old, pinned = self.snapshot(OLD, b" "), self.snapshot(PIN)
+        self.convert(old)
+        before = self.files(old, old.with_suffix(".f11"), old.with_suffix(".f11res"))
+        self.assertEqual(cli.resolve(REPO)[0], str(old))  # the other backends still take the converted one
+        self.assertEqual(cli.resolve(REPO, metal=True)[0], str(pinned))
+        self.assertEqual(self.doctor(REPO)["copies"]["now"], "run and serve prepare the f11, f11res copies before loading")
+        cli.convert_model([REPO])
+        for suffix, manifest in ((".f11", "f11.manifest"), (".f11res", "res.manifest")):
+            self.assertTrue((pinned.with_suffix(suffix) / manifest).is_file())
+        ready = self.listed()
+        self.assertEqual(ready[str(pinned)], "yes")
+        self.assertRegex(ready[str(old)], f"^no: holds revision {OLD[:7]}, and Metal loads {REPO} at its pinned {PIN[:7]} only")
+        checks = self.doctor(REPO)
+        self.assertIn(str(pinned), checks["model"]["now"])
+        self.assertEqual(checks["copies"]["status"], "ok")
+        # The older one given by its directory: stores made or not, no load and no conversion can succeed.
+        self.assertEqual(self.doctor(old)["model"]["status"], "FAIL")
+        with patch.object(subprocess, "Popen", side_effect=AssertionError("converted")), \
+                patch.object(cli, "try_lock", side_effect=AssertionError("locked")), \
+                self.assertRaisesRegex(SystemExit, f"holds revision {OLD[:7]}.*stblarge run {REPO}"):
+            cli.metal_copies(str(old), str(old), None, "run")
+        self.assertEqual(self.files(old, old.with_suffix(".f11"), old.with_suffix(".f11res")), before)
+
+    def test_older_snapshot_alone_is_not_the_model(self):
+        self.model()
+        old = self.snapshot(OLD)
+        self.assertEqual(cli.resolve(REPO)[0], str(old))
+        with self.assertRaisesRegex(SystemExit, f"is not here .*{OLD} holds revision {OLD[:7]}.*HF_HUB_OFFLINE is set"):
+            cli.resolve(REPO, metal=True)
+        model = self.doctor(REPO)["model"]
+        self.assertEqual(model["status"], "FAIL")
+        self.assertIn(f"holds revision {OLD[:7]}", model["now"])
+        refs = Path(cli.repo_cache(REPO)) / "refs"
+        refs.mkdir()
+        (refs / "main").write_text(OLD)
+        with patch.object(cli, "locate", side_effect=AssertionError("looked for it")):
+            for revision in (OLD, "main"):  # both known here without the network
+                with self.assertRaisesRegex(SystemExit, f"--revision {revision} is {OLD[:7]}.*Leave out --revision"):
+                    cli.resolve(REPO, revision, metal=True)
+
+    def test_model_directory_by_its_download_notes(self):
+        self.model()
+        pinned = self.snapshot(PIN)
+        own = Path(os.path.expanduser(cli.pin(REPO)[0]["dir"]))
+        shutil.copytree(self.ckpt, own)
+        self.assertEqual(cli.resolve(REPO, metal=True)[0], str(pinned))  # nothing tells own's revision
+        notes = own / ".cache/huggingface/download"
+        notes.mkdir(parents=True)
+
+        def note(*revisions):  # as `hf download --local-dir` leaves them: commit, etag, time
+            for shard, revision in zip(fixture.SHARDS, revisions, strict=True):
+                digest = hashlib.sha256((own / shard).read_bytes()).hexdigest()
+                (notes / (shard + ".metadata")).write_text(f"{revision}\n{digest}\n4102444800\n")
+        note(PIN, PIN)
+        self.assertEqual(cli.resolve(REPO, metal=True)[0], str(own))
+        note(PIN, OLD)
+        self.assertEqual(cli.resolve(REPO, metal=True)[0], str(pinned))
+        self.assertRegex(self.listed()[str(own)], f"^no: holds revision {OLD[:7]}")
+        shutil.rmtree(notes)
+        shutil.rmtree(pinned)
+        self.assertEqual(cli.resolve(REPO, metal=True)[0], str(own))  # and it stays usable when it is the only one
+
+    def test_download_takes_the_pin_and_counts_only_its_files(self):
+        import huggingface_hub
+        self.model()
+        old = self.snapshot(OLD, b" ")
+        shared = [p for p in self.ckpt.rglob("*") if p.is_file()]
+        large = 100 * 10 ** 9  # each revision has a file of this size that the other lacks (here a sparse one)
+        blob = Path(cli.repo_cache(REPO)) / "blobs" / ("e" * 64)
+        blob.touch()
+        os.truncate(blob, large)
+        (old / "old.safetensors").symlink_to(blob)
+        siblings = [SimpleNamespace(size=p.stat().st_size, blob_id="git", lfs=SimpleNamespace(sha256=hashlib.sha256(p.read_bytes()).hexdigest()))
+                    for p in shared] + [SimpleNamespace(size=large, blob_id="git", lfs=SimpleNamespace(sha256="f" * 64))]
+        calls = []
+
+        class Hub:
+            def model_info(self, repo, revision=None, files_metadata=False):
+                return SimpleNamespace(siblings=siblings, sha={None: OLD, "main": OLD}.get(revision, revision))
+
+        def download(repo, revision=None):
+            calls.append(revision)
+            return str(self.snapshot(revision))
+        with patch.dict(os.environ, HF_HUB_OFFLINE=""), patch.object(huggingface_hub, "HfApi", Hub), \
+                patch.object(huggingface_hub, "snapshot_download", download):
+            with self.assertRaisesRegex(SystemExit, f"--revision main is {OLD[:7]}"):
+                cli.resolve(REPO, "main", metal=True)
+            self.assertEqual(calls, [])
+            self.assertEqual(cli.other_blobs(REPO, PIN, [str(old)]), large + (old / "config.json").stat().st_size)
+            with patch.object(cli, "free_gb", return_value=200), self.assertRaisesRegex(SystemExit, "needs about 250 GB free .* 0 GB of it"):
+                cli.resolve(REPO, metal=True)
+            self.assertEqual(calls, [])
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                path = cli.resolve(REPO, metal=True)[0]
+        self.assertEqual((calls, Path(path).name), ([PIN], PIN))
+        self.assertIn(f"{old} holds revision {OLD[:7]}", err.getvalue())
+        self.assertNotIn("takes the newer one", err.getvalue())
+
+    def verify(self):
+        """What the loader's own checks say of the stores: the error line, or "" when they fit."""
+        tool = STBL / "build/metal/weights/verify"
+        r = subprocess.run([str(tool), "--ckpt", str(self.ckpt), "--mode", "metadata", "--spec", "registry"], capture_output=True, text=True)
+        self.assertEqual(r.returncode == 0, "open failed" not in r.stderr, r.stderr)
+        return "" if r.returncode == 0 else r.stderr
+
+    def test_finished_stores_of_a_changed_checkpoint(self):
+        self.model()
+        self.prepare()
+        steps = cli.require_metal_model(str(self.ckpt))
+        config, shard = self.ckpt / "config.json", self.ckpt / fixture.SHARDS[0]
+        data = shard.read_bytes()
+        n = 8 + int.from_bytes(data[:8], "little")
+        header = json.dumps(dict(reversed(json.loads(data[8:n]).items())), separators=(",", ":")).encode().ljust(n - 8)
+        stores = self.files(self.experts, self.resident)
+        # Both changes keep every size: only the manifests' CRC-32Cs tell. The verifier is the judge of what a load refuses.
+        for file, changed, field, why in ((config, config.read_bytes() + b" \n", "config_crc32c", "another config.json"),
+                                          (shard, data[:8] + header + data[n:], "header_crc32c", f"another {shard.name}")):
+            with self.subTest(file=file.name):
+                original = file.read_bytes()
+                file.write_bytes(changed)
+                self.assertIn(field, self.verify())
+                self.assertEqual({st for _, st, _ in cli.copies_state(str(self.ckpt), steps, metal=True)}, {"stale"})
+                if file is shard:
+                    self.assertEqual(len(original), len(changed))
+                self.assertEqual({st for _, st, _ in cli.copies_state(str(self.ckpt), steps)}, {"done"})  # the other backends'
+                for command in (self.prepare, lambda: cli.convert_model([str(self.ckpt)])):
+                    with patch.object(subprocess, "Popen", side_effect=AssertionError("converted")), \
+                            patch.object(cli, "try_lock", side_effect=AssertionError("locked")), \
+                            self.assertRaisesRegex(SystemExit, f"{why}.*move that directory away"):
+                        command()
+                self.assertRegex(self.listed()[str(self.ckpt)], f"^no: Metal requires both stores.*{why}")
+                copies = self.doctor(self.ckpt)["copies"]
+                self.assertEqual(copies["status"], "FAIL")
+                self.assertIn(why, copies["now"])
+                file.write_bytes(original)
+                self.assertEqual(self.verify(), "")
+        self.assertEqual(self.files(self.experts, self.resident), stores)
+        # The checkpoint as it was, on a volume that cannot be written and has no locks: ready, with nothing built or locked.
+        dirs = [self.experts, self.resident, self.ckpt, self.root]
+        self.lib.touch()
+        for d in dirs:
+            self.addCleanup(d.chmod, 0o755)
+            d.chmod(0o555)
+        with patch.object(subprocess, "Popen", side_effect=AssertionError("built")), \
+                patch.object(cli, "try_lock", side_effect=AssertionError("locked")):
+            self.prepare()
+            self.assertEqual(self.listed()[str(self.ckpt)], "yes")
+            self.assertEqual(self.doctor(self.ckpt)["copies"]["status"], "ok")
 
     def test_doctor_list_and_blocked_conversion(self):
         self.model()
