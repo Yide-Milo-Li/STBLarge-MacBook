@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -78,9 +79,12 @@ class ScanTests(unittest.TestCase):
                         at_open=dict(ready_slots=preloaded, free_slots=slots - preloaded),
                         at_end=dict(ready_slots=slots, free_slots=0),
                         main=dict(hits=2, misses=0), mtp=dict(hits=enabled, misses=0),
-                        continuation_sha256=("1" if mismatch and enabled else "0") * 64,
+                        continuation_sha256=("1" if mismatch == "continuation" and enabled else "0") * 64,
                         draft_rounds=enabled, verified_proposals=7 * enabled, process_peak_rss_bytes=777,
                         backend=backend)
+            if case["layer_prefill_bytes"]:
+                data["prefill"] = dict(spans=8, span_capacity=4096, span_bytes=340000000,
+                                       slots=slots, parallel_crc=enabled if mismatch == "crc" else 0)
             if alter:
                 alter(data)
             proc = Mock(returncode=exit_code if error or exit_code < 0 else 0)
@@ -392,11 +396,78 @@ class ScanTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             self.invoke("--capacities", "4096", "5120", "--expect-default")
 
+    def test_layer_budget_and_actual_spans(self):
+        args = ("--contexts", "32768", "--capacities", "4608")
+        _, _, baseline = self.invoke(*args, "--plan-only")
+        code, calls, report = self.invoke(*args, "--layer-prefill-bytes", str(384 << 20))
+        self.assertEqual(code, 0)
+        self.assertEqual([c["layer_prefill_bytes"] for c in calls], [384 << 20] * 2)
+        for a, b in zip(baseline["runs"], report["runs"]):
+            self.assertEqual(b["estimated_bytes"]["subtotal"] - a["estimated_bytes"]["subtotal"], 384 << 20)
+        report["platform"] = "darwin"
+        scan.verify_pair(report, 32768, 4608, runner.growth)
+        for change in ({"spans": 0}, {"span_capacity": 4095}, {"span_bytes": 385 << 20},
+                       {"slots": 4096}, {"parallel_crc": 1}):
+            bad = deepcopy(report)
+            bad["runs"][1]["measured"]["prefill"].update(change)
+            with self.assertRaises(ValueError):
+                scan.verify_pair(bad, 32768, 4608, runner.growth)
+        for size in (0, -1, 1 << 64):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.invoke(*args, "--layer-prefill-bytes", str(size))
+        bad = deepcopy(report)
+        bad["runs"][0]["estimated_bytes"]["subtotal"] -= 384 << 20
+        with self.assertRaisesRegex(ValueError, "inconsistent span budget"):
+            scan.verify_pair(bad, 32768, 4608, runner.growth)
+        code, _, mixed = self.invoke(*args, "--layer-prefill-bytes", str(384 << 20), mismatch="crc")
+        self.assertEqual((code, mixed["runs"][1]["status"]), (1, "prefill_mismatch"))
+        with self.assertRaisesRegex(ValueError, "missing Metal prefill statistics"):
+            probe.validate_prefill(None, 4096, 4608, 384 << 20)
+        self.assertEqual(self.invoke(*args, "--layer-prefill-bytes", "1")[2]["runs"][0]["status"], "invalid_result")
+
+    def test_compare_prefill_scans(self):
+        args = ("--contexts", "32768", "--capacities", "4096")
+        budget = ("--layer-prefill-bytes", str(384 << 20))
+        _, _, control = self.invoke(*args, "--expect-default")
+        _, _, layer = self.invoke(*args, "--expect-default", *budget)
+        control["platform"] = layer["platform"] = "darwin"
+        for row in control["runs"]:
+            row["measured"]["prefill"] = dict(spans=0, span_capacity=0, span_bytes=0, slots=4096, parallel_crc=0)
+        baseline = self.out.with_name("control.json")
+        baseline.write_text(json.dumps(control))
+        self.out.write_text(json.dumps(layer))
+        command = [sys.executable, "-B", Path(__file__).with_name("run_suite_session.py"), "check-capacity",
+                   baseline, "--capacity", "4096", "--layer-report", self.out]
+        result = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("8 spans", result.stdout)
+        for key, value in (("library_sha256", "1" * 64), ("config_sha256", "2" * 64), ("ids_sha256", "3" * 64),
+                           ("max_seconds", 3600)):
+            with self.assertRaisesRegex(ValueError, key):
+                scan.verify_comparison(control, {**layer, key: value}, 32768, 4096, runner.growth)
+        # A mislabeled scan fails on its own. Two valid scans can still differ
+        # in how they selected the same number of slots.
+        with self.assertRaisesRegex(ValueError, "slots argument"):
+            scan.verify_comparison(control, {**layer, "expect_default": False}, 32768, 4096, runner.growth)
+        _, _, explicit = self.invoke(*args, *budget)
+        explicit["platform"] = "darwin"
+        scan.verify_pair(explicit, 32768, 4096, runner.growth)
+        with self.assertRaisesRegex(ValueError, "expect_default"):
+            scan.verify_comparison(control, explicit, 32768, 4096, runner.growth)
+        for row in layer["runs"]:
+            row["measured"]["continuation_sha256"] = "4" * 64
+        with self.assertRaisesRegex(ValueError, "continuations differ"):
+            scan.verify_comparison(control, layer, 32768, 4096, runner.growth)
+        for row in control["runs"]:
+            row["measured"]["prefill"]["parallel_crc"] = 1
+        with self.assertRaisesRegex(ValueError, "CRC policy"):
+            scan.verify_comparison(control, layer, 32768, 4096, runner.growth)
+
     def test_simulated_backend_is_not_a_fit(self):
         code, calls, report = self.invoke("--capacities", "144", backend="simulated")
         self.assertEqual((code, len(calls), report["largest_fit"]), (0, 8, {}))
         self.assertTrue(all(r["status"] == "simulated" and r["fits"] is None for r in report["runs"]))
-        code, calls, report = self.invoke("--capacities", "144", backend="simulated", mismatch=True)
+        code, calls, report = self.invoke("--capacities", "144", backend="simulated", mismatch="continuation")
         self.assertEqual((code, len(calls), report["runs"][1]["status"]), (1, 2, "continuation_mismatch"))
         code, calls, report = self.invoke("--capacities", "144", backend="unknown")
         self.assertEqual((code, report["runs"][0]["status"]), (1, "invalid_result"))
@@ -442,7 +513,7 @@ class ScanTests(unittest.TestCase):
                 self.assertFalse(report["largest_fit"])
         code, calls, report = self.invoke("--capacities", "144", "--warm-seconds", "1")
         self.assertEqual((code, len(calls), report["runs"][0]["status"]), (1, 1, "warmup_incomplete"))
-        code, calls, report = self.invoke("--capacities", "144", mismatch=True)
+        code, calls, report = self.invoke("--capacities", "144", mismatch="continuation")
         self.assertEqual((code, len(calls), report["runs"][1]["status"]), (1, 2, "continuation_mismatch"))
 
     def test_live_guard(self):
@@ -572,6 +643,7 @@ class ProbeTests(unittest.TestCase):
             ct.cast(misses, ct.POINTER(ct.c_uint64))[0] = preload + int(bool(pos) and failure == "resident_miss")
 
         lib.stbl_open.return_value = 123
+        lib.stbl_metal_prefill_stats = None  # old libraries support only the uninstrumented control
         lib.stbl_vocab.return_value = 128
         lib.stbl_error.return_value = b"no draft head: open with STBL_DSPARK=1"
         lib.stbl_cache_free_slots.side_effect = [0, 0] if resident else [slots + int(failure == "wrong_slots"), 0]

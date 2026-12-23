@@ -1,6 +1,6 @@
 # Qwen4 Metal acceptance and upstream handoff
 
-The [Mac installation guide](metal-install.md) covers the BF16 Qwen4-35B-A3B checkpoint, the two converted stores and the separate Metal library. The evidence below covers the branch through `8e9dbb4`. Each result belongs to the revision that ran it.
+The [Mac installation guide](metal-install.md) covers the BF16 Qwen4-35B-A3B checkpoint, the two converted stores and the separate Metal library. Each result below belongs to the revision that ran it.
 
 ## What the M5 Pro runs establish
 
@@ -9,8 +9,10 @@ The [Mac installation guide](metal-install.md) covers the BF16 Qwen4-35B-A3B che
 | `84d7c7b` | [Checks 1 and 2](phase4-suite.md) reproduced 256 generated tokens and their logits. The two short samples averaged 22.47 tokens/s with drafts off. | This predates grouped F11 as the default. |
 | `8c98f6e` | [Grouped F11](forward-f11-columns.md) reduced the average 4,096-token prefill from 105.1 to 100.2 seconds. Token, logits and session matched. | One document. The full 16,652 positions were not timed on that path. |
 | `cac6b3e` | [Draft comparison](phase5-draft-width.md) reproduced the tokens and logits in all modes and checked that grouped F11 loads by default on the measured configuration. | Up to seven drafts helped on six short prompts in aggregate. The only long prompt produced 24 tokens. The run cannot establish a general length threshold. |
+| `a7c9d00` | Both [native GPU routing checks](gpu-routing.md#evidence-and-acceptance) matched the CPU on 161 cases. Checks 1 and 2 matched the earlier outputs at `8e9dbb4`, including the complete Check 1 logits. | Routing remains a standalone experiment. All eight Check 2 timings were flagged. Check 3 was deferred for the final build. |
+| `74139f3` | The [prefill comparison](device-prefill.md#m5-pro-span-measurements) matched the final logits and state in all ten held-out runs. The [CRC comparison](phase5-capacity.md#m5-pro-cache-and-crc-results) matched all six digests and passed fault recovery at 4,096 slots. | Neither experiment qualified a new default. The CRC session reserved 8,192 positions. |
 
-The [capacity and reader comparison](phase4-device-comparison.md) retained 5,120 slots and eight readers. A separate run must establish whether the full 32,768-position context fits with MTP enabled.
+The [capacity and reader comparison](phase4-device-comparison.md) retained 5,120 slots and eight readers for shorter contexts. At `a7c9d00` the [automatic 32K scan](phase5-capacity.md#verify-the-m5-pro-scan-offline) opened 4,096 slots. Four system-wide swap-ins stopped the MTP-off run before completion. MTP on did not run. Neither 32,768 nor 65,536 positions has a confirmed fit.
 
 ## What the host tests cover
 

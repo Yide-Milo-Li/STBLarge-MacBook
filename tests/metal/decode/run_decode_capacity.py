@@ -152,6 +152,7 @@ def main(argv=None):
     p.add_argument("--context", type=int)
     p.add_argument("--contexts", type=int, nargs="+", help="ABI contexts, default 4096 8192 16384 32768")
     p.add_argument("--prefetch-fill", action="store_true", help="reserve and enable one shared ABI prefetch round")
+    p.add_argument("--layer-prefill-bytes", type=int, help="require layer-wise ABI prefill with this span budget")
     p.add_argument("--plan-only", action="store_true", help="write ABI estimates without opening the library")
     p.add_argument("--forced", type=int, default=0)
     p.add_argument("--capacities", type=int, nargs="+")
@@ -168,6 +169,8 @@ def main(argv=None):
     p.add_argument("--hog-gib", type=float, default=0.0)
     p.add_argument("--json", type=Path, required=True)
     args = p.parse_args(argv)
+    if args.layer_prefill_bytes is not None and (not args.lib or not 0 < args.layer_prefill_bytes < 2**64):
+        p.error("--layer-prefill-bytes requires --lib and a positive uint64 byte count")
     if args.expect_default and (not args.lib or len(args.capacities or []) != 1):
         p.error("--expect-default needs --lib and one expected value in --capacities")
     if args.lib:

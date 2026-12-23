@@ -295,6 +295,8 @@ void check(Qwen4Decoder &d, Dispatcher &device, ExpertStream &stream, cache::Fau
         const auto reference = save(d);
         d.restart();
         require(layer_prefill(d, prompt, 65, 64ull << 20, next, report), "long prefill fallback");
+        require(report.prefill_spans == 1 && report.span_capacity == 65 && report.span_bytes > 0 &&
+                report.span_bytes <= (64ull << 20), "incorrect prefill span accounting");
         require(next == choice && save(d) == reference, "long prefill changed the prediction or saved state");
         if (F11Policy::selected(device).qualified())
             require(report.head_skipped, "bounded prompt still projected every intermediate tile");

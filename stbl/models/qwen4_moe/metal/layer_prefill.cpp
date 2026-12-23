@@ -453,6 +453,8 @@ bool LayerPrefill::run(const int *tokens, uint32_t count, uint64_t budget, int &
     const auto start = Clock::now();
     stats = {};
     stats.position = original;
+    stats.span_capacity = capacity;
+    stats.span_bytes = span.bytes();
     try {
         // From this point state can advance independently at each layer.
         // Any failure requires recovery, even if no logits have been returned.
@@ -479,6 +481,7 @@ bool LayerPrefill::run(const int *tokens, uint32_t count, uint64_t budget, int &
             }
             d.position_ = base;
             const auto prediction = head(tokens, n, count == n, bounded);
+            ++stats.prefill_spans;
             if (count == n) next = prediction;
             tokens += n;
             count -= n;

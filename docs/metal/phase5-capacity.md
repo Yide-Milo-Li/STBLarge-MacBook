@@ -17,6 +17,7 @@ For an Apple Silicon run, build the `../../build/metal/decode/libstbl_metal.so` 
 * The default contexts are 4096, 8192, 16384 and 32768. Use `--contexts` for a subset. Each run fills its context. For a shorter probe, `--tokens` limits total positions, including prefill, to a value between 16 and the smallest context.
 * Supply one or more integers after `--capacities`. The scan tries distinct capacities in ascending order, then ascending contexts, with MTP off first. `--most-slots` sets a hard ceiling. Omit `--prefetch-fill` for a separate scan with fill disabled.
 * `--max-seconds` limits each child process, including model open and prefill. The default is 1800 seconds. Long contexts can require a larger limit. A short probe can still read an entire cache of experts.
+* By default the worker forces chunked prefill, even if the parent shell enables layer-wise prefill. For a separate [layer-wise scan](device-prefill.md#span-budgets), pass `--layer-prefill-bytes` with a positive byte count. The plan adds that entire budget to the subtotal. The scan requires more than 16 total positions and rejects a missing diagnostic, a chunked fallback or inconsistent span counts. Use a separate JSON path for each budget.
 
 ## What a case exercises
 
@@ -34,6 +35,7 @@ A lookup count does not show that the verifier saw a proposal, so the scan also 
 
 * `estimated_bytes` covers the shared F11 pool and exception list, staged BF16 tensors, main and MTP attention state, GDN state, PLE rings, MTP carry, logits and prefetch scores. The MTP layout reserves six extra attention positions. The subtotal omits other scratch space, temporary staging, runtime overhead and driver allocations. For the production shape the layouts put the decoder scratch at 0.13 GB for 4096 positions and 0.16 GB for 32768, MTP included. If these selected buffers alone reach physical memory, the child never starts.
 * `measured` records positions, proposal counts, cache activity, ready experts by group and the continuation digest. `slots_argument` is the value the worker passed to `stbl_open`, where 0 selects the automatic policy. `at_open` and `at_end` hold the ready and free slot counts that the library returned after open and after decoding. On macOS, `process_peak_rss_bytes` is the worker's peak RSS through decoding. It includes Python and does not measure Metal allocations separately. `vm` holds system-wide samples and counter changes. Other processes can affect them.
+* On an instrumented build, `measured.prefill` reports completed spans, positions per full span, shared buffer bytes, effective cache slots and whether CRC ran in parallel. The first three fields are zero for chunked prefill. Both MTP modes must report the same settings at a given context and slot count. Older libraries support only the chunked control.
 * `measured.backend` is `metal` only on macOS with a library that links the Metal framework. Any other run is `simulated`. It can complete and check parity, but it is never a `fit`.
 * A `fit` requires the Metal backend, the full context, a full cache, valid execution evidence and a clean memory interval. The parent samples before launch, about once a second and after exit. It stops on elevated pressure, swap-in, swap-out, rising swap use or compression after warm-up. The default `--warm-seconds 0` includes model open. A positive value allows initial compression only. Missing or reset counters, an incomplete warm-up, timeout, worker error or mismatched continuation also stop the sweep. Later runnable cases become `aborted`. If the worker fails by itself, the status names its error even when the sample after its exit shows pressure.
 * `inputs_changed` means that the library or `config.json` no longer matched the report's hashes just before or after a case. The scan stops there and leaves `fits: null`. `changed_inputs` gives the new hash of each changed file, or null if it cannot be read. If the case ran, `probe_status` keeps its own outcome.
@@ -42,6 +44,10 @@ A lookup count does not show that the verifier saw a proposal, so the scan also 
 ## Verify the M5 Pro scan offline
 
 At `8e9dbb4`, 5,120 slots on the 48 GiB M5 Pro triggered 2,637 compressions after warm-up with MTP off. The worker stopped before completing the context. MTP on did not run. The revised automatic policy reserves an extra 4.17 GiB on that device profile by selecting 4,096 slots above 16,384 positions. Shorter contexts retain 5,120 slots. The reduction can increase expert reads. A positive slot request still takes precedence.
+
+The [run command](../../stbl/cli.py) defaults to 32,768 positions. The [server](../../stbl/serve.py) defaults to 65,536. Both use the long-context policy on this device. **65,536 positions remain untested.** The scan stops at 32,768.
+
+At `a7c9d00`, fresh opens on the same machine confirmed 5,120 automatic slots at 16,384 positions and 4,096 at 32,768. An explicit request for 5,120 at 32,768 still opened 5,120. **The automatic 32K run did not pass.** After the 60-second warm-up, four system-wide swap-ins stopped the MTP-off worker at 239.429 seconds. There were no compressions, pageouts or swap-outs, and pressure stayed at level 1. The counters cannot identify which process caused the swap-ins. MTP on and both larger candidate sizes were skipped. Opening the cache alone does not establish a fit.
 
 For the paired suite, use its installed library and default prefetch setting. Give the scan a fresh output file and leave `--tokens` unset. With `--expect-default` the probe passes zero to `stbl_open`, checks the actual slot count before prefill and verifies the full inventory after decoding. An explicit request for 4,096 slots leaves the same cache but does not test the policy.
 
@@ -57,6 +63,49 @@ Scans now write `schema_version` 2, which requires the slots argument, both inve
 
 Scans record the library and model config hashes before planning and check both files around every case. The verifier compares them with the suite and rejects a mismatch or a missing member of the pair. Older scans with neither hash are identified separately. They can show a fit on that machine but cannot tie it to the suite build.
 
+## M5 Pro cache and CRC results
+
+**Keep serial CRC at 4,096 slots.** The [six runs](phase5-m5pro-crc.json) at `74139f3` agreed on every token and logit digest. The session runner returned `keep baseline` for both alternatives. The 4,096-slot parallel runs were clean, but their steady median gain of 0.3188 ms per token was smaller than the 0.4347 ms spread between runs. In the cold window the parallel median increased by 0.2094 ms per token.
+
+The standalone decoder used eight readers and an 8,192-position context on a 48 GiB M5 Pro. Each process started with an empty cache and the same 40 forced IDs from the chat rendering of [training prompt](../../scripts/prompts_train.json) `code-c-1`, then generated 2,048 greedy tokens. The first round ran the three settings in table order and the second reversed them. All six open records confirmed the requested settings. The separate 80-position serial and parallel digests matched each other and the first 80 rows of all six full runs.
+
+The figures below are **diagnostic only**. Each percentile is the mean of the two per-run wall-time percentiles, in ms per token. The cold window covers positions [40, 552) and the steady window covers [240, 2088). They overlap.
+
+| Window | Slots | CRC | Misses/token | p50 | p95 | p99 |
+|---|---:|---|---:|---:|---:|---:|
+| Steady | 4,096 | Serial | 21.304 | 49.42 | 66.57 | 82.84 |
+| Steady | 4,096 | Parallel | 21.304 | 49.10 | 65.86 | 81.75 |
+| Steady | 5,120 | Serial | 11.868 | 44.24 | 55.76 | 69.35 |
+| Cold | 4,096 | Serial | 21.512 | 50.05 | 64.03 | 70.50 |
+| Cold | 4,096 | Parallel | 21.512 | 50.26 | 63.77 | 69.06 |
+| Cold | 5,120 | Serial | 13.803 | 45.68 | 58.79 | 70.29 |
+
+With CRC fixed to serial, reducing the cache from 5,120 to 4,096 slots added 9.436 steady misses per token on this trace. The observed median difference was 5.1812 ms per token. Both 5,120-slot runs recorded compression after the 60-second warm-up (1,554 and 3,051 compressions). The reverse 4,096-slot serial run recorded four swap-ins after warm-up. These events invalidate the timing comparison. The cost at 32K remains unknown. The explicit 5,120-slot serial control also differs from the automatic parallel CRC policy at that size.
+
+`test-faults` passed at 4,096 slots with eight readers and parallel CRC. All 26 opens confirmed the setting. The clean, restarted, fault-injected and rebuilt digests were identical. Replacing a binding twice triggered the expected refusal. The [archive](phase5-m5pro-crc.json) retains the digest hashes and the process and post-warm-up memory deltas. Its five-second RSS samples give lower bounds on peak process RSS.
+
+## Compare cache sizes and CRC modes
+
+At 4,374,528 bytes per expert, 4,608 slots save 2.09 GiB relative to 5,120, and 4,864 save 1.04 GiB. Try 4,608 only after both automatic 4,096-slot probes fit, then 4,864 only if both 4,608-slot probes fit. For each step repeat the command above with the explicit count, omit `--expect-default` and choose a fresh output file. Keep the same IDs, CRC mode and memory limits. Check a proposed layer budget separately at the selected size with `--layer-prefill-bytes`. The paired suite accepts only the chunked control as evidence for the default.
+
+The [historical archive](phase5-m5pro-draft-length.json) gives a rough estimate of the cost of a miss. Across 44 runs without speculation, a linear fit of generation time per token against main cache misses per token gives 39.13 ms plus 0.621 ms per miss. The [8.3](phase4-device-comparison.md) and [16.4](phase4-suite.md) misses per token came from different sessions. Their projected difference of about 5 ms per token does not measure the effect of changing the slot count.
+
+For a direct comparison, use the same forced training trace, eight readers, the same CRC mode and identical timing windows at all three sizes. Record misses per token and median, p95 and p99 wall time per token in both orders. Compare serial and parallel CRC separately at each candidate size. The [session runner](../../tests/metal/decode/run_decode_session.py) checks the requested slots, readers and CRC against the decoder's open line during collection and offline verification. Require matching token and logit digests and run the fault tests before considering parallel CRC for the automatic policy.
+
+```sh
+make -C stbl/metal/engine test-faults CKPT="$CKPT" IDS="$IDS" \
+  ARGS="--capacity $SLOTS --readers 8 --slot-crc parallel"
+```
+
+To verify a 32K pair independently of Checks 1–3, use the command below with the tested slot count. Omit `--layer-report` to check just one scan. With both reports the verifier requires matching library, config and input hashes, model, host memory size, cache selection, CRC, prefetch and time limits. It checks both MTP pairs and compares their continuation hashes. This does not verify the full logits or serialized state. Use the [ABI comparison](device-prefill.md#verification) for those.
+
+```sh
+python3 -B tests/metal/decode/run_suite_session.py check-capacity "$OUT/capacity.json" \
+  --capacity "$SLOTS" --context 32768 --layer-report "$OUT/capacity-layer.json"
+```
+
 ## Host coverage
+
+The four-layer WSL fixture also ran with 80 slots and 32,768 reserved positions. It consumed only 25 prompt positions and eight continuation positions. With a 1 MiB budget, the layer pass reported two spans, a capacity of 16 and a 917,760-byte shared buffer. Chunked and layer-wise prefill produced the same continuation hash with MTP off and on.
 
 `make -C stbl/metal/engine test-capacity-script` runs the legacy tests and the paired scan tests with Python stand-ins. WSL also exercised the ABI with the simulated Metal dispatcher and a four-layer synthetic checkpoint. With prefetch enabled, 16 positions gave matching continuation hashes at 72 and 128 slots in both modes and at 160 slots with MTP. The two full caches, 128 slots without MTP and 160 with it, were ready at open and had no demand misses afterward. An automatic run with MTP passed 0 and got all 160 slots. The offline check accepted the explicit worker data once it was relabelled as a Mac result, and rejected it when `expect_default` was switched to true. The scan labels these runs `simulated`. The memory samples in that integration check were mocked. These checks establish no Mac capacity or throughput result.

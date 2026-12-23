@@ -8,6 +8,7 @@
   run_suite_session.py check3 --out DIR --bench BENCH --model CKPT [--resume]
   run_suite_session.py parity DIR [--cuda CUDA_OUT]
   run_suite_session.py check DIR [--require-valid-timing] [--require-cuda]
+  run_suite_session.py check-capacity CONTROL --capacity N [--context 32768] [--layer-report FILE]
   run_suite_session.py check-phase5 SHORT FULL [--capacity-report FILE] [--require-valid-timing] [--require-cuda]
   run_suite_session.py archive DIR DEST
 
@@ -1093,6 +1094,17 @@ def check(a):
     check_directory(a.session, require_cuda=a.require_cuda, require_valid_timing=a.require_valid_timing)
 
 
+def check_capacity(a):
+    from capacity_scan import verify_comparison, verify_pair
+    control = load(a.control)
+    if a.layer_report:
+        stats = verify_comparison(control, load(a.layer_report), a.context, a.capacity, growth)
+        print(f"Layer-wise and chunked continuations match at {stats['spans']} spans, {stats['span_bytes']} buffer bytes.")
+    else:
+        verify_pair(control, a.context, a.capacity, growth)
+    print(f"Verified MTP off/on fit at {a.context} positions and {a.capacity} slots.")
+
+
 def check_phase5(a):
     """Read the original sessions or their archived copies without opening the model."""
     options = dict(require_cuda=a.require_cuda, require_valid_timing=a.require_valid_timing)
@@ -1134,6 +1146,8 @@ def check_phase5(a):
     if a.capacity_report:
         from capacity_scan import verify_pair
         scan = load(a.capacity_report)
+        if scan.get("layer_prefill_bytes"):
+            raise Refused("check the optional layer prefill scan separately from default capacity")
         # Keep the explicit 5,120-slot baseline distinct from a test of the
         # new M5 Pro default. Never infer a pass at a higher slot count.
         default = scan.get("expect_default", False)
@@ -1218,6 +1232,11 @@ def main():
     q.add_argument("--cuda")
     c = sub.add_parser("check")
     c.add_argument("session")
+    capacity = sub.add_parser("check-capacity", help="verify an MTP pair and optionally compare a layer-wise scan")
+    capacity.add_argument("control", type=Path)
+    capacity.add_argument("--capacity", type=int, required=True)
+    capacity.add_argument("--context", type=int, default=32768)
+    capacity.add_argument("--layer-report", type=Path)
     phase5 = sub.add_parser("check-phase5", help="cross-check the paired archives of checks 1, 2 and 3")
     phase5.add_argument("short", type=Path)
     phase5.add_argument("full", type=Path)
@@ -1231,7 +1250,7 @@ def main():
     a = p.parse_args()
     try:
         {"run": run, "check3": run, "check1": check1, "parity": parity, "check": check,
-         "check-phase5": check_phase5, "archive": archive}[a.action](a)
+         "check-capacity": check_capacity, "check-phase5": check_phase5, "archive": archive}[a.action](a)
     except (Refused, KeyError, IndexError, AttributeError, TypeError, ValueError, OverflowError, OSError, zipfile.BadZipFile) as e:
         print(f"run_suite_session {a.action}: {e}", file=sys.stderr)
         return 1

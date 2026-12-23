@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
+from capacity_probe import prefill_stats, validate_prefill
 from check_forward import bind
 
 
@@ -35,9 +36,21 @@ def check(lib, model, prompt, draft, budget, guards):
         return hits.value + misses.value
 
     initial = save()
+    opened = prefill_stats(lib, model)
+    slots = 0
+    if opened is not None:
+        lib.stbl_cache_free_slots.argtypes = [ct.c_void_p]
+        lib.stbl_cache_keys.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_int]
+        slots = lib.stbl_cache_free_slots(model) + lib.stbl_cache_keys(model, None, 0)
+        validate_prefill(opened, n, slots, 0)
+
+    def restore():
+        ok(lib.stbl_state_load(model, initial, len(initial)))
+        if prefill_stats(lib, model) != opened:
+            raise ValueError("state restore retained stale span statistics")
 
     def run(enabled, limit):
-        ok(lib.stbl_state_load(model, initial, len(initial)))
+        restore()
         # Enter with a partial verification block. Its kept suffix has not
         # reached the GDN matrices, rings or MTP successor cache yet.
         block = (ct.c_int * 5)(*prompt[:5])
@@ -47,6 +60,10 @@ def check(lib, model, prompt, draft, budget, guards):
         with patch.dict(os.environ, STBL_METAL_LAYER_PREFILL=enabled, STBL_METAL_LAYER_PREFILL_BYTES=limit):
             choice = ok(lib.stbl_prefill(model, tokens, n, logits))
         total = lookups() - before
+        stats = prefill_stats(lib, model)
+        if stats is not None:
+            requested = int(limit or (64 << 20)) if enabled == "1" and limit != "1" else 0
+            validate_prefill(stats, n, slots, requested)
         if lib.stbl_pos(model) != n + 3 or lib.stbl_rollback(model, n - 1) >= 0:
             raise ValueError("wrong committed prompt length")
         ok(lib.stbl_rollback(model, n))
@@ -61,11 +78,13 @@ def check(lib, model, prompt, draft, budget, guards):
             choice = ok(lib.stbl_step(model, choice, logits))
             result[f"continuation {i}"] = (choice, bytes(logits))
         result["continued state"] = save()
-        return total, result
+        if prefill_stats(lib, model) != stats:
+            raise ValueError("continuation changed the last prefill statistics")
+        return total, result, stats
 
-    baseline, expected = run("0", "")
+    baseline, expected, control = run("0", "")
     for flag, limit in [("1", budget)] + ([("1", "1"), ("01", "")] if guards else []):
-        accessed, actual = run(flag, limit)
+        accessed, actual, observed = run(flag, limit)
         for field in expected:
             if expected[field] != actual[field]:
                 raise ValueError(f"{field} differs for flag {flag}, budget {limit or 'default'}")
@@ -73,14 +92,22 @@ def check(lib, model, prompt, draft, budget, guards):
         fallback = flag != "1" or limit == "1"
         if (accessed != baseline if fallback else accessed >= baseline):
             raise ValueError(f"unexpected expert lookups {accessed} vs {baseline} for flag {flag}, budget {limit}")
+        if control and any(observed[k] != control[k] for k in ("slots", "parallel_crc")):
+            raise ValueError("cache settings changed during comparison")
+        if observed:
+            print(f"Metal prefill: {observed}", flush=True)
         print(f"PASS {n} prompt positions, draft={draft}, flag={flag}, budget={limit or 'default'}, "
               f"{accessed}/{baseline} lookups, equal token, logits, session and continuation", flush=True)
 
-    if guards:
-        with patch.dict(os.environ, STBL_METAL_LAYER_PREFILL="1", STBL_METAL_LAYER_PREFILL_BYTES="18446744073709551616"):
-            before = save()
-            if lib.stbl_prefill(model, tokens, n, None) >= 0 or save() != before:
-                raise ValueError("overflowing scratch limit did not preserve the session")
+        # Check the failure while there is still a successful layer pass to clear.
+        if guards and not fallback:
+            with patch.dict(os.environ, STBL_METAL_LAYER_PREFILL="1", STBL_METAL_LAYER_PREFILL_BYTES="18446744073709551616"):
+                before = save()
+                if lib.stbl_prefill(model, tokens, n, None) >= 0 or save() != before:
+                    raise ValueError("overflowing scratch limit did not preserve the session")
+                if prefill_stats(lib, model) != opened:
+                    raise ValueError("failed prefill retained stale span statistics")
+    restore()
 
 
 def main():

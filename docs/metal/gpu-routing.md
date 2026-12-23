@@ -119,5 +119,15 @@ all 161 cases and caught all ten shader mutations, including a search
 that forgets earlier slots.
 
 The revised shader matched all 161 simulated cases and caught 11 mutations,
-including truncated division. It still needs a native Apple GPU run of
-both targets. Keep CPU selection authoritative until then.
+including truncated division.
+
+At `a7c9d00` on the M5 Pro, both the timed and check-only native runs
+matched all 161 cases. Neither run found a difference in the count,
+first-use IDs, rank slots or FP32 weights. The host detected all five
+packet mutations. The GPU test detected all 11 shader mutations, including
+918 changed weight words for the one-ULP exponential mutation and 798 for
+truncated division. Preparing the table took 18.7563 ms in this run.
+
+This establishes parity for the standalone fixtures. The production decoder
+still selects routes on the CPU. The test does not measure end-to-end decode
+with GPU routing.

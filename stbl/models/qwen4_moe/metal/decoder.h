@@ -164,6 +164,9 @@ struct DecodeTokenReport {
     double encode_us = 0.0;     // the loader's check of the leased slots and the encoding
     double head_us = 0.0;       // host logit scan or finite-range checks
     bool head_skipped = false;  // a prompt prefix whose vocabulary projection was proved unnecessary
+    uint32_t prefill_spans = 0;
+    uint32_t span_capacity = 0;
+    uint64_t span_bytes = 0;
 
     uint32_t hits = 0;
     uint32_t prefetch_hits = 0;
