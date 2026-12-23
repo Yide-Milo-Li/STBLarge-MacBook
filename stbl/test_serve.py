@@ -3124,6 +3124,176 @@ def check_slots(ckpt):
         h.close()
 
 
+# ---- a state the engine cannot save: the sequence it holds is lost, no other conversation is, and the next request goes on
+SAVE_ERROR = "MTP acquire: the expert read failed"
+
+
+def break_saves(eng):
+    """Makes eng's library fail in its saves. The next save after st["fail"] is set fails, and from then on every
+    call, until a reset or a load starts the engine over; while st["stuck"] (a submission never reported its completion) those
+    fail too, and only opening the model again would help. stbl_reset returns nothing and stbl_state_size 0 then."""
+    st = {"fail": False, "failed": False, "stuck": False}
+
+    def wrap(name, error, starts_over=False):
+        fn = getattr(eng.lib, name)
+        real = fn.f
+
+        def call(*a):
+            if name == "stbl_state_save" and st["fail"]:
+                st.update(fail=False, failed=True)
+                return eng.fake._fail(SAVE_ERROR)
+            if st["failed"] and (st["stuck"] or not starts_over):
+                eng.fake._fail("cannot start over: open the model again" if starts_over else "the decoder failed on an earlier token")
+                return error
+            st["failed"] = False
+            return real(*a)
+        fn.f = call
+    for name in ("stbl_prefill", "stbl_step_n", "stbl_draft_auto", "stbl_state_save"):
+        wrap(name, -1)
+    wrap("stbl_state_size", 0)
+    wrap("stbl_reset", None, starts_over=True)
+    wrap("stbl_state_load", -1, starts_over=True)
+    return st
+
+
+def check_save_fail(ckpt):
+    import serve
+    import session_files
+    first = {s: [SYS, {"role": "user", "content": f"{s}: the first question"}] for s in ("a", "b", "c", "d", "e")}
+    d = tempfile.mkdtemp(prefix="stbl-test-save-fail-")
+    keep_dir, keep_eng = serve.Handler.slot_dir, serve.Handler.eng
+    serve.Handler.slot_dir = os.path.join(d, "slots")
+
+    def ask(h, sid, msgs, given=True):
+        body = {"messages": msgs, "max_tokens": 12, "stbl_ids": True, **({"conversation_id": sid} if given else {})}
+        code, r = h.post("/v1/chat/completions", body)
+        return code, (r["stbl"]["how"], r["stbl"]["ids"], r["choices"][0]["message"]) if code == 200 else r["error"]["message"]
+
+    def second(sid, answer):
+        return first[sid] + [answer[2], {"role": "user", "content": "and the second question"}]
+
+    def start(**kw):
+        eng = make_engine(ckpt, **kw)
+        return eng, break_saves(eng), Http(eng)
+
+    ref = make_engine(ckpt)
+    h = Http(ref)
+    want1 = {s: ask(h, s, first[s])[1] for s in first}
+    want2 = {s: ask(h, s, second(s, want1[s]))[1][1] for s in first}
+    h.close()
+    servers = []
+    try:
+        # b's state in memory, a's in the engine: the switch to b cannot save a
+        for given in (True, False):
+            eng, st, h = start()
+            servers.append(h)
+            for s in ("b", "a"):
+                ask(h, s, first[s])
+            names = {s.ckpt_ids.tobytes(): s.sid for s in eng.sessions.values()}
+            st["fail"] = True
+            c1, e1 = ask(h, "b", second("b", want1["b"]), given)
+            left = {names.get(s.ckpt_ids.tobytes()): (s.state is not None, len(s.hist) > 0) for s in eng.sessions.values()}
+            c2, r2 = ask(h, "c", first["c"], given)
+            c3, r3 = ask(h, "b", second("b", want1["b"]), given)
+            c4, r4 = ask(h, "a", second("a", want1["a"]), given)
+            say(f"save_fail.switch.{'named' if given else 'by_tokens'}", c1 == 500 and e1 == f"stbl: {SAVE_ERROR}"
+                and left == {"b": (True, True), "a": (False, False)}
+                and c2 == 200 and r2[1] == want1["c"][1] and c3 == 200 and r3[0].startswith("resumed") and r3[1] == want2["b"]
+                and c4 == 200 and r4[0] == "resumed at checkpoint" and r4[1] == want2["a"],
+                f"b {c1} {e1!r}; left (state, tokens) {left}; then c {c2}, b {c3} {r3[0]!r}, a {c4} {r4[0]!r}, "
+                f"ids equal {[r2[1] == want1['c'][1], r3[1] == want2['b'], r4[1] == want2['a']]}")
+        # a request that starts b anew, or a conversation never seen, fails before it replaces or adds anything
+        eng, st, h = start()
+        servers.append(h)
+        for s in ("b", "a"):
+            ask(h, s, first[s])
+        old = eng.store.get("b")
+        st["fail"] = True
+        c1, _ = ask(h, "b", first["d"])
+        ask(h, "a", first["a"])
+        st["fail"] = True
+        c2, _ = ask(h, "new", first["e"])
+        say("save_fail.fresh", c1 == c2 == 500 and eng.store.get("b") is old and "new" not in eng.sessions,
+            f"{c1}, {c2}; b the same session {eng.store.get('b') is old}, sessions {sorted(eng.sessions)}")
+        # b's state on disk: its file is neither read nor removed by the request that failed
+        eng, st, h = start(budget_gib=1500 / 2**30)
+        servers.append(h)
+        eng.store.spill = session_files.Spill(os.path.join(d, "sessions"), 1 << 20)
+        for s in ("b", "a"):
+            ask(h, s, first[s])
+        path = eng.store.get("b").disk[0]
+        data = open(path, "rb").read()
+        st["fail"] = True
+        c1, _ = ask(h, "b", second("b", want1["b"]))
+        same = os.path.exists(path) and open(path, "rb").read() == data
+        c2, r2 = ask(h, "b", second("b", want1["b"]))
+        say("save_fail.disk", c1 == 500 and same and c2 == 200 and r2[0] == "resumed" and r2[1] == want2["b"],
+            f"b {c1}, its file as it was {same}; then {c2} {r2[0]!r}")
+        # an engine that must be opened again: every request says so, and what is saved is still there to be saved to files
+        eng, st, h = start(budget_gib=1500 / 2**30)
+        servers.append(h)
+        eng.store.spill = session_files.Spill(os.path.join(d, "stuck"), 1 << 20)
+        for s in ("b", "a"):
+            ask(h, s, first[s])
+        st.update(fail=True, stuck=True)
+        c1, e1 = ask(h, "d", first["d"])
+        got = [ask(h, s, m, g) for s, m, g in (("c", first["c"], True), ("b", second("b", want1["b"]), True), ("e", first["e"], False),
+                                               ("b", second("b", want1["b"]), False))]
+        c2, s2 = h.post("/slots/b?action=save", {"filename": "b"})
+        kept = sorted(eng.sessions)
+        st["stuck"] = False
+        c3, r3 = ask(h, "b", second("b", want1["b"]))
+        say("save_fail.stuck", c1 == 500 and SAVE_ERROR in e1 and all(c == 500 and "open the model again" in e for c, e in got)
+            and "b" in kept and not {"c", "d", "e"} & set(kept) and len(kept) <= 2 and c2 == 200 and s2["n_saved"] > 0
+            and c3 == 200 and r3[0] == "resumed" and r3[1] == want2["b"],
+            f"{c1} {e1!r}, then {got}; sessions {kept}, b saved to files {c2}; had it recovered: {c3} {r3[0]!r}")
+
+        # /slots: the engine's error loses the live sequence, a file error nothing; both are answered, with the save before kept
+        eng, st, h = start()
+        servers.append(h)
+        for s in ("b", "a"):
+            ask(h, s, first[s])
+        h.post("/slots/a?action=save", {"filename": "a"})
+        files = {f: open(os.path.join(serve.Handler.slot_dir, f), "rb").read() for f in ("a.json", "a.state")}
+        good, serve.Handler.slot_dir = serve.Handler.slot_dir, os.path.join(d, "file", "slots")
+        open(os.path.join(d, "file"), "w").close()  # a file where the directory's parent should be
+        c1, e1 = h.post("/slots/a?action=save", {"filename": "a"})
+        serve.Handler.slot_dir = good
+        live = eng.cur is eng.store.get("a") is not None
+        st["fail"] = True
+        c2, e2 = h.post("/slots/a?action=save", {"filename": "a"})
+        now = {f: open(os.path.join(good, f), "rb").read() for f in files}
+        c3, _ = h.post("/slots/a?action=save", {"filename": "a"})
+        c4, r4 = ask(h, "c", first["c"])
+        c5, r5 = ask(h, "b", second("b", want1["b"]))
+        c6, _ = h.post("/slots/a?action=restore", {"filename": "a"})
+        c7, r7 = ask(h, "a", second("a", want1["a"]))
+        say("save_fail.slots", c1 == c2 == 500 and d not in e1["error"]["message"] and live and SAVE_ERROR in e2["error"]["message"]
+            and e1["error"]["type"] == e2["error"]["type"] == "server_error" and now == files and c3 == 404
+            and [c4, c5, c6, c7] == [200] * 4 and r4[1] == want1["c"][1] and r5[1] == want2["b"] and r7[0] == "resumed" and r7[1] == want2["a"],
+            f"files {c1} {e1['error']}, still live {live}; engine {c2} {e2['error']}, the save before as it was {now == files}, "
+            f"again {c3}; then c {c4}, b {c5} {r5[0]!r}, restored {c6}, a {c7} {r7[0]!r}")
+
+        def park(self):  # counter-example: the sequence that cannot be saved stays the engine's
+            if self.cur is not None and self.sessions.get(self.cur.sid) is self.cur:
+                self.cur.state = self.save_state()
+            self.cur = None
+        keep, serve.Engine.park = serve.Engine.park, park
+        try:
+            eng, st, h = start()
+            servers.append(h)
+            ask(h, "a", first["a"])
+            st["fail"] = True
+            codes = [ask(h, s, first[s])[0] for s in ("b", "c", "d")]
+        finally:
+            serve.Engine.park = keep
+        caught("save_fail.kept_current", codes == [500] * 3, f"b, c, d: {codes}")
+    finally:
+        serve.Handler.slot_dir, serve.Handler.eng = keep_dir, keep_eng
+        for h in servers:
+            h.close()
+
+
 # ---- DRY, XTC, mirostat (only when given)
 def ref_dry(z, ctx, m, b, a, brk):
     """DRY after ctx (written apart from gen_opts.LogitProc.apply_dry: plain loops)."""
@@ -5879,6 +6049,7 @@ def main():
               "procs": check_procs, "budget": check_budget, "think_cut": check_think_cut, "cmpl_lp": check_cmpl_lp,
               "prefill": check_prefill, "choice": check_choice, "strict_obj": check_strict_obj,
               "responses": check_responses, "anthropic": check_anthropic, "marks": check_marks, "metrics": check_metrics, "slots": check_slots,
+              "save_fail": check_save_fail,
               "samplers": check_more_samplers, "pfchunk": check_pfchunk, "cmpl_struct": check_cmpl_struct,
               "endpoint_keys": check_endpoint_keys, "anthropic_effort": check_anthropic_effort,
               "thinks": check_thinks, "anthropic_tools": check_anthropic_tools, "shapes": check_shapes, "end_token": check_end_token,
