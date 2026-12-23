@@ -14,7 +14,7 @@ The [session runner](../../tests/metal/decode/run_suite_session.py) compares dra
 
 All token IDs and stored top-two arrays equal those of the other two sessions, and Check 1 gave the same 256 IDs and FP32 logits. Misses per token are those of `f0a7f9b`, 12.21 on `c-hashtable` and 6.24 on `en-story` with drafts off. The two rounds differ by at most 2.1%.
 
-Memory stays tight at this size. At least 25.9 GiB were free before each run of Check 2 and 0.24 GiB at the lowest point. Check 1, which is not timed, recorded 83,151 compressions, 40 pageouts and 16 swap-outs in its first run and 5,887 compressions in the second. The runs of Check 2 recorded none. The preflight and the staging differ from `f0a7f9b`, and the record does not hold the swap or compressor use at the start, so the session does not show what kept the timing clean. Free memory at the start averaged 26.9 GiB in both sessions. Check 3 and the 32K scan were not repeated on this build.
+Memory stays tight at this size. At least 25.9 GiB were free before each run of Check 2 and 0.24 GiB at the lowest point. Check 1, which is not timed, recorded 83,151 compressions, 40 pageouts and 16 swap-outs in its first run and 5,887 compressions and 2 pageouts in the second. The runs of Check 2 recorded none. The preflight and the staging differ from `f0a7f9b`, and the record does not hold the swap or compressor use at the start, so the session does not show what kept the timing clean. Free memory at the start averaged 26.9 GiB in both sessions. Check 3 and the 32K scan were not repeated on this build.
 
 ## M5 Pro retest at `ab5826e`
 
