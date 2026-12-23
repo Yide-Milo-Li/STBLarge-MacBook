@@ -201,7 +201,11 @@ def validate_attempt(out, manifest, seq, row):
     return data
 
 
-def comparison(seconds, n):
+def baseline(plan):
+    return "layer" if plan["switch"] else "chunked"
+
+
+def comparison(seconds, n, control="chunked"):
     require(len(seconds) in (4, 8), "expected one or two ABBA sequences")
     a = [s for i, s in enumerate(seconds) if i % 4 in (0, 3)]
     b = [s for i, s in enumerate(seconds) if i % 4 in (1, 2)]
@@ -215,7 +219,9 @@ def comparison(seconds, n):
 
     return dict(A=stats(a), B=stats(b), gains=gains, median_gain=median(gains), noise=noise,
                 faster_both=min(gains) > 0, clears_noise=min(gains) > 0 and median(gains) > noise,
-                meets_15_percent=min(gains) > 0 and median(gains) >= .15, meets_50_tokens_s=n / median(b) >= 50)
+                # The rule for a new default needs chunked prefill as its control.
+                meets_15_percent=min(gains) > 0 and median(gains) >= .15 if control == "chunked" else None,
+                meets_50_tokens_s=n / median(b) >= 50)
 
 
 def summarize(data, row):
@@ -298,12 +304,13 @@ def check(out):
         else:
             result["runs"].append(summarize(data, row))
         if timed and len(result["runs"]) == 4:
-            result["comparison"] = comparison([r["seconds"] for r in result["runs"]], case["n"])
+            result["comparison"] = comparison([r["seconds"] for r in result["runs"]], case["n"], baseline(plan))
     if plan["matrix"] == "budgets":
         # A library that ignored the byte count would time one span size under four labels.
         sizes = [held[b] for b in sorted(held)]
         require(all(a < b or a == b == case["n"] for a, b in zip(sizes, sizes[1:])), "spans do not follow the budget")
-    report = dict(session=m["session"], label="mock " + plan["mode"] if mock else plan["mode"], results=results)
+    report = dict(session=m["session"], label="mock " + plan["mode"] if mock else plan["mode"],
+                  baseline=baseline(plan), switch=plan["switch"], results=results)
     if timed and plan["matrix"] == "budgets":
         best = min(results, key=lambda r: r["comparison"]["B"]["median_s"])["comparison"]
         report["screen_budget_bytes"] = next((r["case"]["budget"] for r in results
@@ -322,11 +329,11 @@ def confirm(out, repeat, parity_dir):
     require([r["label"] for r in reports] == ["time", "time", "parity"], "need two native timings and parity")
     require(len({r["session"] for r in reports}) == 3, "reused session")
     manifests = [suite.load(path / "manifest.json") for path in dirs]
-    baseline = manifests[0]
+    reference = manifests[0]
     for m in manifests[1:]:
-        require(all(m[k] == baseline[k] for k in ("build", "model", "source", "compiler", "readers")) and
-                dict(m["plan"], mode="time") == baseline["plan"], "experiment changed between sessions")
-        require(all(m["host"][k] == baseline["host"][k] for k in
+        require(all(m[k] == reference[k] for k in ("build", "model", "source", "compiler", "readers")) and
+                dict(m["plan"], mode="time") == reference["plan"], "experiment changed between sessions")
+        require(all(m["host"][k] == reference["host"][k] for k in
                     ("revision", "os", "machine", "memory_bytes", "chip", "python", "kernel", "page_size")),
                 "host changed between sessions")
     results = []
@@ -344,8 +351,9 @@ def confirm(out, repeat, parity_dir):
                     all(left[k]["tokens"] == right[k]["tokens"] and left[k]["next"] == right[k]["next"]
                         for k in ("first", "steady")), "spans, lookups or continuation changed between sessions")
         case = first["case"]
-        results.append(dict(case=case, runs=runs, comparison=comparison([r["seconds"] for r in runs], case["n"])))
-    return dict(label="repeated native timing with parity", plan=baseline["plan"],
+        results.append(dict(case=case, runs=runs,
+                            comparison=comparison([r["seconds"] for r in runs], case["n"], baseline(reference["plan"]))))
+    return dict(label="repeated native timing with parity", plan=reference["plan"], baseline=baseline(reference["plan"]),
                 sessions=[r["session"] for r in reports], results=results)
 
 

@@ -33,15 +33,15 @@ def health():
                                   end=dict(vm, pressure_level=1)))
 
 
-def measurement(job, i, manifest):
+def measurement(job, i, manifest, switch=None):
     case = job["case"]
     opened = dict(OPENED, slots=4096 if case["context"] > 16384 else 5120)
     pf = dict(interval(0, [100, 80, 81, 101][i % 4]), token=1, logits=HASH, pos=case["n"],
-              settings=cases.settings(case, job["arm"], None), stats=opened.copy())
+              settings=cases.settings(case, job["arm"], switch), stats=opened.copy())
     # Two mixes of the same length route to different experts.
     other = 500 * (case["mix"] == "code")
     pf["after"]["main"] = pf["delta"]["main"] = [50 * case["n"] + other, 21000]
-    if job["arm"] == "B":
+    if job["arm"] == "B" or switch:
         capacity, size = SPANS[case["budget"] >> 20]
         whole = min(capacity, case["n"])
         pf["stats"].update(spans=(case["n"] + whole - 1) // whole, span_capacity=whole, span_bytes=size * whole // capacity)
@@ -64,8 +64,8 @@ class Profile(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.out = Path(tmp.name)
 
-    def create(self, matrix="screen", mode="time", session="a"):
-        plan = dict(matrix=matrix, mode=mode, switch=None, mib=64)
+    def create(self, matrix="screen", mode="time", session="a", switch=None):
+        plan = dict(matrix=matrix, mode=mode, switch=switch, mib=64)
         jobs = cases.schedule(plan)
         host = dict(power="AC", thermal_warning=False, processes_listed=True, local_changes=False,
                     chip="Apple M5 Pro", memory_bytes=48 << 30, machine="host", os="os", revision="0" * 40,
@@ -88,7 +88,7 @@ class Profile(unittest.TestCase):
         suite.write(self.out / "manifest.json", manifest)
         attempts = []
         for i, job in enumerate(jobs):
-            data = measurement(job, i, suite.digest(manifest))
+            data = measurement(job, i, suite.digest(manifest), switch)
             if mode == "parity":
                 data["parity"] = self.parity_records()
                 for key in ("prefill", "first", "steady"):
@@ -190,6 +190,19 @@ class Profile(unittest.TestCase):
         suite.write(self.out / "attempts.json", attempts)
         with self.assertRaisesRegex(ValueError, "budget"):
             check.check(self.out)
+
+    def test_baseline(self):
+        # The 15% rule compares with chunked prefill. A switch measures its gain over the layer pass.
+        self.create()
+        report = check.check(self.out)
+        self.assertEqual((report["baseline"], report["switch"]), ("chunked", None))
+        self.assertIs(report["results"][0]["comparison"]["meets_15_percent"], True)
+        self.create(switch="pipeline")
+        report = check.check(self.out)
+        self.assertEqual((report["baseline"], report["switch"]), ("layer", "pipeline"))
+        self.assertTrue(report["results"][0]["runs"][0]["spans"])
+        self.assertGreater(report["results"][0]["comparison"]["median_gain"], .15)
+        self.assertIsNone(report["results"][0]["comparison"]["meets_15_percent"])
 
     def test_bad_attempt(self):
         original = self.create()
