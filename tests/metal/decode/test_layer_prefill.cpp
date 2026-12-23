@@ -1,5 +1,6 @@
 // Faults and lease lifetime on a converted --write-fixture checkpoint.
 #include <algorithm>
+#include <cstring>
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -35,6 +36,85 @@ std::vector<uint8_t> save(Qwen4Decoder &d) {
     std::vector<uint8_t> blob(d.state_size());
     require(d.save_state(blob.data(), blob.size()) == blob.size(), "short save");
     return blob;
+}
+
+const std::vector<int> kPrompt{1, 7, 3, 11, 12, 1, 20, 14, 9};  // one tile and one position
+
+void feed(Qwen4Decoder &d, size_t first, uint32_t count) {
+    const std::vector<int64_t> input(kPrompt.begin(), kPrompt.end());
+    int32_t chosen[kForwardWidth];
+    DecodeTokenReport report;
+    std::string why;
+    require(d.forward(input.data() + first, count, chosen, report, why), why);
+}
+
+// The decoder's clock advances one second a reading, so each flush takes one.
+void check_flush_charge(Qwen4Decoder &d, MtpDecoder &head) {
+    // The average of the flushes the rule was charged, after a draft at the next position.
+    // A second per verified position makes any proposal a loss, so no expert is read.
+    const auto charged = [&] {
+        std::string why;
+        require(d.commit(why), why);
+        const engine::VerifyPrice price{0, 1, 0};
+        require(head.draft(d.history(), 5, &price).empty(), "a losing draft was proposed");
+        const auto image = save(d);
+        double average;
+        std::memcpy(&average, image.data() + image.size() - sizeof(uint32_t) - sizeof(engine::DraftRule::Saved), sizeof average);
+        return average;
+    };
+    std::string why;
+    feed(d, 0, kForwardWidth);
+    feed(d, kForwardWidth, 1);
+    require(charged() == 0.1, "a draft was not charged for the block it folded");
+    d.restart();
+    DecodeTokenReport report;
+    int next;
+    require(layer_prefill(d, kPrompt.data(), kPrompt.size(), 4ull << 20, next, report), "unexpected prefill fallback");
+    require(charged() == 0, "the first draft was charged for a flush of the prompt");
+    // The second block flushed the first. Dropping it whole leaves the draft no flush.
+    feed(d, 0, 2);
+    feed(d, 2, 2);
+    require(d.rollback(0, why), why);
+    require(charged() == 0, "a draft was charged for the flush of the block before");
+    d.restart();
+}
+
+// The draft fails after its commit, so no path has a flush that would report it.
+void check_failed_draft(Qwen4Decoder &d, MtpDecoder &head, cache::FaultSource &faults) {
+    feed(d, 0, kForwardWidth);
+    const auto session = save(d);
+    const auto history = d.history();
+    constexpr int anchor = 5;
+    const auto &table = d.row_sources().embedding;
+    const uint64_t block = engine::RowReader::kBlock, row = table.offset + anchor * d.shape().hidden * 2ull;
+    faults.arm({cache::ReadFaultKind::kError, table.file_id, row / block * block, block, 0, 1});
+    refused([&] { head.draft(history, anchor, nullptr); }, "MTP embedding");
+    faults.disarm();
+
+    const int64_t input[] = {9, 25};
+    int32_t chosen[2];
+    int next;
+    DecodeTokenReport report;
+    std::string why;
+    const auto stopped = [&](const char *path) {
+        require(why.find("MTP failed") != std::string::npos && d.position() == history.size() && d.history() == history,
+                std::string(path) + " went on after its MTP layer failed: " + why);
+        why.clear();
+    };
+    // First, so that the later refusals also show that it left the main decoder usable.
+    refused([&] { layer_prefill(d, kPrompt.data(), kPrompt.size(), 4ull << 20, next, report); }, "MTP failed");
+    require(!d.step(input[0], chosen[0], report, why), "step accepted a token without its MTP layer");
+    stopped("step");
+    require(!d.forward(input, 2, chosen, report, why), "forward accepted tokens without its MTP layer");
+    stopped("forward");
+    require(!Qwen4Decoder::PromptPrefix(d).forward(input, 2, report, why), "a prompt went on without its MTP layer");
+    stopped("prompt prefix");
+    require(!d.commit(why), "commit accepted a failed MTP layer");
+    stopped("commit");
+    d.load_state(session.data(), session.size());
+    require(save(d) == session, "load did not recover a failed draft");
+    feed(d, kForwardWidth, 1);
+    d.restart();
 }
 
 void check(Qwen4Decoder &d, Dispatcher &device, ExpertStream &stream, cache::FaultSource &faults,
@@ -245,9 +325,14 @@ int main(int argc, char **argv) try {
     require(Qwen4Decoder::open(*device, *store, *stream, std::move(staged), options, decoder, why), why);
     reference::MtpConfig mtp;
     mtp.norm_per_stream = true;
-    decoder->attach_mtp(std::make_unique<MtpDecoder>(*decoder, *store, mtp), mtp.norm_per_stream);
+    mtp.now = [clock = 0.0]() mutable { return clock += 1; };
+    auto layer = std::make_unique<MtpDecoder>(*decoder, *store, mtp);
+    auto &head = *layer;
+    decoder->attach_mtp(std::move(layer), mtp.norm_per_stream);
+    check_flush_charge(*decoder, head);
+    check_failed_draft(*decoder, head, faults);
     check(*decoder, *device, *stream, faults, expert_faults);
-    std::cout << "PASS layer prefill preflight, single-slot unions, binding retries, row and expert faults, recovery and quarantine\n";
+    std::cout << "PASS layer prefill flush charges, failed drafts, preflight, single-slot unions, binding retries, row and expert faults, recovery and quarantine\n";
     return 0;
 } catch (const std::exception &e) {
     std::cerr << "FAIL " << e.what() << '\n';

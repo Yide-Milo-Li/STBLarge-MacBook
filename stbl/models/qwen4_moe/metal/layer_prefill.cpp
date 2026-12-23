@@ -391,8 +391,8 @@ void LayerPrefill::reduce(uint32_t first, uint32_t end) {
 int LayerPrefill::head(const int *tokens, uint32_t count, bool final_span, bool bounded) {
     const uint64_t base = d.position_;
     int next = -1;
-    // Flush one tile at a time. The draft rule prices the last flush, and
-    // each successor must see exactly the prefix ending at that tile.
+    // Flush one tile at a time. Each successor must see exactly the prefix
+    // ending at that tile.
     if (d.mtp_) d.history_.resize(base);
     for (uint32_t first = 0; first < count; first += kForwardWidth) {
         d.position_ = base + first;
@@ -439,6 +439,7 @@ int LayerPrefill::head(const int *tokens, uint32_t count, bool final_span, bool 
 
 bool LayerPrefill::run(const int *tokens, uint32_t count, uint64_t budget, int &next) {
     if (d.failed_) throw std::runtime_error("the decoder failed on an earlier token and takes no more");
+    if (d.mtp_ && d.mtp_->failed()) throw std::runtime_error("MTP failed on an earlier draft and the decoder takes no more");
     if (!tokens || !count || count > INT32_MAX || count > d.config_.context - d.position_)
         throw std::invalid_argument("invalid layer prefill span");
     for (uint32_t i = 0; i < count; ++i)
@@ -483,6 +484,7 @@ bool LayerPrefill::run(const int *tokens, uint32_t count, uint64_t budget, int &
             count -= n;
         }
         d.columns_ = 0;
+        if (d.mtp_) d.mtp_->discard_flush_time();  // part of the prompt, not of the first draft
         stats.wall_us = elapsed(start);
         return true;
     } catch (const std::exception &e) {
