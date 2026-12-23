@@ -39,7 +39,11 @@ public:
 private:
     bool encode_mtp_step(stbl::metal::compute::CommandBatch &batch, QsaFront mode,
                          stbl::metal::compute::ComputeError &err);
+    void read_embeddings(const int64_t *tokens, uint32_t count);
     void project(size_t position, int token, bool extension, bool predict);
+    // Writes the cache rows of 2..8 committed positions in one submission. The first row's
+    // main output is carry_, the later ones' are streams.
+    void project_columns(size_t position, const int64_t *tokens, const uint16_t *streams, uint32_t count);
     reference::DraftPrediction score(uint32_t rows);
     void check_idle() const;
 

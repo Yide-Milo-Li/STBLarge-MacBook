@@ -18,6 +18,7 @@ struct MtpConfig {
     // Monotonic seconds. Tests can supply a deterministic clock.
     std::function<double()> now;
     // Optional prefetch hints for true successors. Never counted as acquisitions.
+    // The device may leave out all but the newest successor of a flush.
     std::function<void(int64_t, const std::vector<uint32_t> &)> hint;
 };
 

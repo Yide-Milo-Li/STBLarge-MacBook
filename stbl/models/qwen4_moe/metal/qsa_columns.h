@@ -11,10 +11,11 @@ bool qsa_columns_layout(const ModelShape &shape, uint64_t context, QsaLayout &ou
 
 // x and out contain contiguous vectors starting at view.position. The host reads the
 // committed partial group and writes rotary rows, so the ring and scratch must be idle.
-// Keep each layer's scratch until fold or discard.
+// Keep each layer's scratch until fold or discard. kCacheOnly leaves out the queries and the
+// scores. No attention may follow it. kExtendAnchor is refused: it takes single positions.
 bool encode_qsa_front_columns(const stbl::metal::compute::Dispatcher &dispatcher, stbl::metal::compute::CommandBatch &batch,
                               const ModelShape &shape, const QsaView &view, uint32_t columns,
-                              stbl::metal::compute::ComputeError &err);
+                              stbl::metal::compute::ComputeError &err, QsaFront mode = QsaFront::kFull);
 
 // Wait for the front batch first when the last column needs index selection.
 bool qsa_write_column_blocks(const ModelShape &shape, const QsaView &view, uint32_t columns,
