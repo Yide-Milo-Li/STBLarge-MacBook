@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import time
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "run_decode_capacity.py")
@@ -186,6 +187,31 @@ def main():
         report = cap.run_capacity(cap_args, 100)
         expect(report["warm_reached"] is False and report["warm"] is None and report["growth_after_warm"] == {} and report["fits"] is None,
                f"unreached warm-up leaves fits unknown: {report}")
+
+        # Regression: a sample can lack one counter. What is unknown is no fit, and what was read still counts.
+        # The run is over before the watcher's first sample, so the first sample is also the warm-up's.
+        cap_args.warm_seconds = 0.0
+        full = {"compressions": 1, "swapouts": 0}
+        for what, first, last, fits in (
+                ("both counters still", full, full, True),
+                ("both counters grown", full, {"compressions": 5, "swapouts": 2}, False),
+                ("no counters", {}, {}, None),
+                ("the last sample without swapouts", full, {"compressions": 1}, None),
+                ("the last sample without compressions", full, {"swapouts": 0}, None),
+                ("the warm-up sample without swapouts", {"compressions": 1}, full, None),
+                ("the warm-up sample without compressions", {"swapouts": 0}, full, None),
+                ("the last sample with the swap in use only", full, {"swap_used_mb": 0.0}, None),
+                ("compressed, swapouts not read", full, {"compressions": 5}, False),
+                ("swapped out, compressions not read", full, {"swapouts": 2}, False)):
+            with patch.object(cap, "sample", side_effect=[first, last]):
+                report = cap.run_capacity(cap_args, 100)
+            expect(report["exit"] == 0 and report["warm_reached"] and report["fits"] is fits, f"{what}: {report}")
+        # The stand-in fails when told to preload fewer than its 100 experts.
+        cap_args.experts = 50
+        for what, last, fits in (("both counters", full, False), ("no swapouts", {"compressions": 1}, False), ("no counters", {}, None)):
+            with patch.object(cap, "sample", side_effect=[full, last]):
+                report = cap.run_capacity(cap_args, 60)
+            expect(report["exit"] == 1 and report["fits"] is fits, f"a failed run with {what}: {report}")
     finally:
         cap.sample = real_sample
         if old_log is None:
