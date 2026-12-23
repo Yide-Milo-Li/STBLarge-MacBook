@@ -1,6 +1,9 @@
 // Exercise every group width even when a checkpoint's routes rarely repeat.
+#include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <vector>
 
@@ -142,6 +145,25 @@ void check(Dispatcher &d, ExceptionBindingMode mode) {
     }
 }
 
+// A valid source that lost its entry must fail the load. Once accepted, only a forward with a
+// repeated expert would notice, and the name could not be loaded again.
+void check_entry(Dispatcher &d, const std::string &shader, const std::string &scratch) {
+    std::ifstream in(shader, std::ios::binary);
+    std::string source((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const std::string entry = "kernel void gemv_f11_columns(", renamed = "kernel void gemv_f11_renamed(";
+    const auto at = source.find(entry);
+    require(at != std::string::npos && source.find(entry, at + 1) == std::string::npos, "expected one grouped entry");
+    std::ofstream(scratch, std::ios::binary) << source.replace(at, entry.size(), renamed);
+    ComputeError err;
+    const bool accepted = d.load_library(Dispatcher::kF11ColumnsLibrary, scratch, err);
+    require(!accepted && err.field == "kernel_function" && err.message.find("gemv_f11_columns") != std::string::npos,
+            "a grouped library without its entry: " + (accepted ? "accepted" : err.format()));
+    require(d.library_sha256(Dispatcher::kF11ColumnsLibrary).empty(), "a refused library was published");
+    // The requirement belongs to that name. Any other library still takes the same source.
+    if (!d.load_library("f11_renamed", scratch, err)) throw std::runtime_error(err.format());
+    std::remove(scratch.c_str());
+}
+
 }  // namespace
 
 int main(int argc, char **argv) try {
@@ -150,11 +172,12 @@ int main(int argc, char **argv) try {
     if (!lock.acquire(stbl::metal::BenchmarkLock::Use::Checkpoint)) return 75;
     std::unique_ptr<Dispatcher> d;
     ComputeError err;
-    if (!Dispatcher::create(argv[1], "", d, err) || !d->load_library(Dispatcher::kF11ColumnsLibrary, argv[2], err))
-        throw std::runtime_error(err.format());
+    if (!Dispatcher::create(argv[1], "", d, err)) throw std::runtime_error(err.format());
+    check_entry(*d, argv[2], std::string(argv[0]) + ".renamed.metal");
+    if (!d->load_library(Dispatcher::kF11ColumnsLibrary, argv[2], err)) throw std::runtime_error(err.format());
     check(*d, ExceptionBindingMode::kGlobalList);
     check(*d, ExceptionBindingMode::kBoundedWindow);
-    std::cout << "PASS F11 columns 2..8, BF16/FP32, sparse offsets, both exception modes and binding guards\n";
+    std::cout << "PASS F11 columns 2..8, BF16/FP32, sparse offsets, both exception modes, binding guards and the entry\n";
     return 0;
 } catch (const std::exception &e) {
     std::cerr << "FAIL " << e.what() << '\n';

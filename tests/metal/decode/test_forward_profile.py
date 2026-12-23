@@ -229,6 +229,8 @@ class ProfileTests(unittest.TestCase):
             analyze(self.root)
 
     def test_grouped_f11_record(self):
+        # An explicit scalar pair excludes the grouped kernels, so leave the pair to the decoder.
+        self.plan["pair"] = None
         # Only the forwards of build b hold the library, with the source the plan names.
         self.plan["builds"]["b"] = dict(self.plan["builds"]["b"], shaders={
             **{name: "1" * 64 for name in SHADERS}, F11_SHADER: "2" * 64})
@@ -242,6 +244,10 @@ class ProfileTests(unittest.TestCase):
                 records[0]["f11_columns"] = "2" * 64
                 self.save(item["file"], records)
         self.assertIn("comparisons", analyze(self.root))
+        (self.root / "plan.json").write_text(json.dumps(dict(self.plan, pair="scalar")))
+        with self.assertRaisesRegex(ValueError, "--pair scalar"):
+            analyze(self.root)
+        (self.root / "plan.json").write_text(json.dumps(self.plan))
         self.reject_change(lambda r: r[0].update(f11_columns="3" * 64))
         self.raw = "1-a-2.jsonl"
         self.reject_change(lambda r: r[0].update(f11_columns="2" * 64))
@@ -249,7 +255,7 @@ class ProfileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "shader set"):
             list(schedule(self.plan))
 
-    def capture(self, out, f11_columns, supported=True, b=True):
+    def capture(self, out, f11_columns, supported=True, b=True, pair=None):
         """Run the real capture loop on a stand-in decoder that reports the library it would load."""
         checkout = self.root / "checkout"
         for name in (*SHADERS, F11_SHADER):
@@ -266,7 +272,7 @@ class ProfileTests(unittest.TestCase):
             seen.append((arm, width, {k: v for k, v in env.items() if k.startswith("STBL_METAL_")}))
             loaded = supported and width and env.get(F11_OPTION) == "1"
             header = dict(kind="run", version=1, forward=width, tokens=3, passes=1, context=8, capacity=16, readers=2,
-                          mock=True, preload=False, pair="gd", device="mock-cpu", model="aa", top_k=1, experts=4,
+                          mock=True, preload=False, pair=pair or "gd", device="mock-cpu", model="aa", top_k=1, experts=4,
                           layers=1, ple_layer=0, vocab=8,
                           f11_columns=checksum(checkout / "stbl" / F11_SHADER) if loaded else "")
             command[command.index("--forward-profile") + 1].write_text(json.dumps(header) + "\n")
@@ -274,7 +280,7 @@ class ProfileTests(unittest.TestCase):
 
         args = Namespace(a=self.root / "decode-a", b=self.root / "decode-b" if b else None, root_a=checkout,
                          root_b=checkout, ckpt=self.root, ids=self.root / "ids", out=self.root / out, widths=[2],
-                         rounds=2, lock_wait=0, passes=1, tokens=None, context=8, capacity=16, readers=2, pair=None,
+                         rounds=2, lock_wait=0, passes=1, tokens=None, context=8, capacity=16, readers=2, pair=pair,
                          preload=False, mock=True, f11_columns=f11_columns)
         with patch("forward_profile.subprocess.run", side_effect=decode), patch("builtins.print"):
             capture(args)
@@ -299,6 +305,13 @@ class ProfileTests(unittest.TestCase):
             self.assertFalse((self.root / "unsupported/1-b-2.jsonl").exists())
             with self.assertRaisesRegex(ValueError, "needs --b"):
                 self.capture("single", ["b"], b=False)
+            # Every forward of such a build would be refused, so nothing is captured at all.
+            for arms in (["a"], ["b"], ["a", "b"]):
+                with self.assertRaisesRegex(ValueError, "--pair scalar"):
+                    self.capture("conflict", arms, pair="scalar")
+            self.assertFalse((self.root / "conflict").exists())
+            _, seen = self.capture("scalar", [], pair="scalar")
+            self.assertTrue(all(options == {F11_OPTION: "0"} for *_, options in seen))
             for value in ("1", "0", ""):
                 with patch.dict(os.environ, {F11_OPTION: value}), self.assertRaisesRegex(ValueError, "unset"):
                     self.capture("inherited", ["b"])

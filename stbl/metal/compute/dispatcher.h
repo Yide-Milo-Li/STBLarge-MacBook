@@ -282,6 +282,7 @@ public:
                      ComputeError &err) const;
     // One bound F11 K projection, 2..8 independent input and output slices.
     // Unlike uniform tiles, each column may occupy a different route rank.
+    // load_library refuses this name for a source without a usable gemv_f11_columns.
     static constexpr const char *kF11ColumnsLibrary = "f11_columns";
     bool encode_gemv_f11_columns(CommandBatch &batch, const ProjectionView *const *columns, uint32_t count,
                                  const ProjectionBuffers &bufs, ComputeError &err) const;

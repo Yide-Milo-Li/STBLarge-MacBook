@@ -347,6 +347,10 @@ bool read_file_string(const std::string &path, std::string &out, const char *fie
     return true;
 }
 
+// The entry of kF11ColumnsLibrary and the full SIMD group it is dispatched with.
+constexpr const char *kF11ColumnsKernel = "gemv_f11_columns";
+constexpr NSUInteger kF11ColumnsThreads = 32;
+
 bool make_checked_pso(id<MTLDevice> device,
                       id<MTLLibrary> lib,
                       NSString *fn_name,
@@ -1844,11 +1848,11 @@ bool Dispatcher::encode_gemv_f11_columns(CommandBatch &batch, const ProjectionVi
         std::lock_guard<std::mutex> lock(impl_->library_mu);
         auto lib = impl_->libraries.find(kF11ColumnsLibrary);
         if (lib == impl_->libraries.end()) return reject("library", "missing kernels_f11_columns.metal");
-        auto fn = lib->second.pipelines.find("gemv_f11_columns");
+        auto fn = lib->second.pipelines.find(kF11ColumnsKernel);
         if (fn == lib->second.pipelines.end()) return reject("kernel_function", "missing gemv_f11_columns");
         pso = fn->second;
     }
-    if (pso.maxTotalThreadsPerThreadgroup < 32) return reject("grid", "F11 columns need a full SIMD group");
+    if (pso.maxTotalThreadsPerThreadgroup < kF11ColumnsThreads) return reject("grid", "F11 columns need a full SIMD group");
     // Declare each rank separately. The gaps can hold another group's inputs or
     // outputs, and the SwiGLU between the two waves must see every gate/up write.
     auto &state = b->enc_state;
@@ -1954,12 +1958,18 @@ bool Dispatcher::load_library(const std::string &name, const std::string &path, 
         if (!lib) return set_err(err, "compile", error ? error.localizedDescription.UTF8String : "MSL error");
         Impl::Auxiliary aux;
         aux.hash = sha256_bytes_hex(source);
+        // A forward groups columns only when two positions route to the same expert. Refuse an
+        // unusable source here, or the model opens and fails at its first repeated route.
+        const bool f11_columns = name == kF11ColumnsLibrary;
+        const NSUInteger min_threads = f11_columns ? kF11ColumnsThreads : 1;
         for (NSString *fn in lib.functionNames) {
             uint32_t width = 0, limit = 0;
-            if (!make_checked_pso(impl_->device, lib, fn, 1, 32, aux.pipelines[fn.UTF8String],
+            if (!make_checked_pso(impl_->device, lib, fn, min_threads, 32, aux.pipelines[fn.UTF8String],
                                   width, limit, err)) return false;
         }
         if (aux.pipelines.empty()) return set_err(err, "library", "no kernels");
+        if (f11_columns && !aux.pipelines.count(kF11ColumnsKernel))
+            return set_err(err, "kernel_function", std::string("missing Metal kernel: ") + kF11ColumnsKernel);
         std::lock_guard<std::mutex> lock(impl_->library_mu);
         if (!impl_->libraries.emplace(name, std::move(aux)).second)
             return set_err(err, "library", "duplicate library name");

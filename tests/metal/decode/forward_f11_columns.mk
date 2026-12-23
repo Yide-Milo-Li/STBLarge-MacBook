@@ -11,7 +11,9 @@ $(BUILD)/test_forward_f11_columns: $(TEST)/test_forward_f11_columns.cpp $(DECODE
 test-f11-column-views: $(BUILD)/test_f11_column_views
 	"$<" ../compute/kernels.metal $(F11_COLUMNS_KERNEL)
 
-test-forward-f11-columns: $(BUILD)/test_forward_f11_columns test-f11-column-views
+# The decode tool's own choice of kernels, in the build that stages the given checkpoint.
+F11_DECODE := $(BUILD)/$(if $(filter 1,$(F11_FIXTURE)),decode_fixture,decode)
+test-forward-f11-columns: $(BUILD)/test_forward_f11_columns test-f11-column-views $(F11_DECODE)
 bench-forward-f11-columns: $(BUILD)/test_forward_f11_columns
 # At most eight experts for each of eight positions in 40 layers, so no measured
 # forward has to read one again.
@@ -20,3 +22,5 @@ test-forward-f11-columns bench-forward-f11-columns:
 	test -n "$(CKPT)" && test -n "$(IDS)"
 	"$<" $(DENSE_KERNELS) "$(CKPT)" "$(IDS)" $(or $(F11_SLOTS),128) \
 	    $(if $(filter bench-forward-f11-columns,$@),$(or $(F11_WIDTH),8),0) $(if $(filter 1,$(F11_FIXTURE)),--fixture)
+	$(if $(filter test-forward-f11-columns,$@),python3 -B $(TEST)/test_decode_f11_pair.py "$(F11_DECODE)" $(DENSE_KERNELS) \
+	    --ckpt "$(CKPT)" --ids "$(IDS)" --capacity $(or $(F11_SLOTS),128) $(if $(filter 1,$(F11_FIXTURE)),--any-shape))

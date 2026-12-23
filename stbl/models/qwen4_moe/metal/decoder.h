@@ -55,8 +55,14 @@ namespace stbl::models::qwen4_moe::metal {
 
 class MtpDecoder;
 struct ForwardProfile;
+
+// Whether positions that route to the same F11 expert may share a dispatch. The grouped kernel
+// always decodes four values at once, so a run that must stay on the scalar decoder passes kNever.
+// kAuto follows STBL_METAL_F11_COLUMNS, then the device. kNever refuses that option set to 1.
+enum class F11Grouping { kAuto, kNever };
 bool load_forward_libraries(stbl::metal::compute::Dispatcher &dispatcher, const std::string &dense_path,
-                            const std::string &qwen_path, bool mtp, stbl::metal::compute::ComputeError &err);
+                            const std::string &qwen_path, bool mtp, stbl::metal::compute::ComputeError &err,
+                            F11Grouping grouping = F11Grouping::kAuto);
 
 struct Qwen4DecoderConfig {
     // Positions a sequence may reach. The QSA caches are laid out for it.

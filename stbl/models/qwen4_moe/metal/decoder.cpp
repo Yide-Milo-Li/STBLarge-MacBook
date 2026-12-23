@@ -45,18 +45,28 @@ const char *const kMoeResidents[] = {"gate.weight", "shared_expert_gate.weight",
 // One dispatch for all positions that route to the same F11 expert. It uses the four-value
 // decoder, so it is on where F11Policy qualifies that decoder. STBL_METAL_F11_COLUMNS=1 turns
 // it on elsewhere and any other value turns it off.
-bool groups_f11_columns(const Dispatcher &d) {
+bool choose_f11_columns(const Dispatcher &d, F11Grouping grouping, bool &grouped, ComputeError &err) {
     const char *option = std::getenv("STBL_METAL_F11_COLUMNS");
-    return option && *option ? !strcmp(option, "1") : F11Policy::selected(d).qualified();
+    const bool requested = option && !strcmp(option, "1");
+    if (grouping == F11Grouping::kNever) {
+        grouped = false;
+        if (!requested) return true;
+        err = {"f11_columns", "STBL_METAL_F11_COLUMNS=1 conflicts with the scalar pair, which runs without grouped F11 columns"};
+        return false;
+    }
+    grouped = option && *option ? requested : F11Policy::selected(d).qualified();
+    return true;
 }
 
 }  // namespace
 
 bool load_forward_libraries(Dispatcher &d, const std::string &dense_path, const std::string &qwen_path,
-                            bool mtp, ComputeError &err) {
+                            bool mtp, ComputeError &err, F11Grouping grouping) {
+    bool grouped = false;
+    if (!choose_f11_columns(d, grouping, grouped, err)) return false;
     const auto dir = [](const std::string &path) { return path.substr(0, path.find_last_of("/\\") + 1); };
     const auto model = dir(qwen_path);
-    if (groups_f11_columns(d) &&
+    if (grouped &&
         !d.load_library(Dispatcher::kF11ColumnsLibrary, dir(dense_path) + "kernels_f11_columns.metal", err)) return false;
     return load_column_libraries(d, dir(dense_path) + "kernels_columns.metal", model + "kernels_qwen4_columns.metal", err) &&
            d.load_library(kQwen4GdnColumnsLibrary, model + "kernels_qwen4_gdn_columns.metal", err) &&

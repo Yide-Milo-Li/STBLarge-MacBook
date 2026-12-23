@@ -198,6 +198,24 @@ Pass run(char **argv, const int64_t *ids, bool candidate, uint32_t bench_width, 
     return pass;
 }
 
+// A scalar control stays ungrouped on the device that groups by default, and says so when the
+// option asks for the opposite.
+void check_scalar_control(char **argv) {
+    const char *option = "STBL_METAL_F11_COLUMNS";
+    ComputeError err;
+    std::unique_ptr<Dispatcher> disp;
+    if (!Dispatcher::create(argv[1], "", disp, err) || !load_decode_libraries(*disp, argv[2], argv[3], err))
+        throw std::runtime_error(err.format());
+    const auto load = [&] { return load_forward_libraries(*disp, argv[2], argv[3], false, err, F11Grouping::kNever); };
+    require(setenv(option, "1", 1) == 0, "cannot set the option");
+    require(!load() && err.field == "f11_columns" && err.message.find(option) != std::string::npos,
+            "the option was not refused for a scalar control");
+    require(unsetenv(option) == 0, "cannot clear the option");
+    if (!load()) throw std::runtime_error(err.format());
+    require(disp->library_sha256(Dispatcher::kF11ColumnsLibrary).empty(), "a scalar control loaded the grouped kernels");
+    std::cout << "PASS a scalar control stays ungrouped on " << disp->device_caps().name << '\n';
+}
+
 // Without the option, the grouped kernels load exactly where F11Policy qualifies their decoder.
 void check_default(char **argv) {
     require(unsetenv("STBL_METAL_F11_COLUMNS") == 0, "cannot clear the option");
@@ -230,6 +248,7 @@ int main(int argc, char **argv) try {
     using Lock = stbl::metal::BenchmarkLock;
     Lock lock;
     if (!lock.acquire(width ? Lock::Use::Measurement : Lock::Use::Checkpoint)) return 75;
+    check_scalar_control(argv);
     check_default(argv);
     const auto pass = [&](bool enabled) { return run(argv, ids, enabled, width, capacity, argc == 9); };
     {

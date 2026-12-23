@@ -6,8 +6,14 @@ turns it off and `1` turns it on for another device. An empty value counts as
 unset and any other value turns it off. The standalone decoder and the C
 library use the same Forward loader and read the variable when a model opens.
 When the path is on, the loader compiles `metal/compute/kernels_f11_columns.metal`
-beside `kernels_dense.metal`. A missing or invalid source fails that open. The
-dispatcher keeps the choice until close.
+beside `kernels_dense.metal`. A missing or invalid source fails that open, and so
+does one without `gemv_f11_columns` or whose pipeline allows fewer than 32 threads
+per threadgroup. The dispatcher keeps the choice until close.
+
+The grouped kernel always decodes four values at once, so an explicit
+`--pair scalar` of the standalone decoder turns this path off on every device.
+With `--forward` or `--draft` it refuses `STBL_METAL_F11_COLUMNS=1` before it opens
+the stores. Without `--pair scalar` the option and the device decide as above.
 
 ## What changes
 
@@ -76,7 +82,8 @@ make -C stbl/metal/engine -j2 test-forward-f11-columns \
     CKPT="$CKPT" IDS="$IDS" F11_SLOTS=2048
 ```
 
-The first target needs no checkpoint. It checks widths 2–8 with shuffled
+The first target needs no checkpoint. It checks that a source with a renamed
+entry is refused and leaves the library name free, then widths 2–8 with shuffled
 inputs and destinations, both exception binding modes, untouched padding,
 FP32 and BF16 bits, invalid views, stale generations, in-flight rebinding and
 a conflict with every input and output range of an in-flight group.
@@ -85,7 +92,10 @@ two decoder opens across widths 1–8. It checks ranked intermediates, logits, p
 state after full and partial rollback. One repeated down projection is
 rebound before commit to force a retry. For each extra occurrence of an
 expert, exactly two dispatches must disappear with no change in submission
-count. The check fails if it sees no repeated expert.
+count. The check fails if it sees no repeated expert. The target then profiles one
+block of eight through the standalone decoder. `--pair scalar` must run ungrouped,
+with those two dispatches more per extra occurrence than the grouped run and the
+same logits, and must refuse `STBL_METAL_F11_COLUMNS=1`.
 
 For an existing converted `decode_fixture --write-fixture` model, use
 `F11_FIXTURE=1 F11_SLOTS=96`, with `CKPT` pointing to the fixture and
