@@ -111,7 +111,7 @@ def path_trace(summary, env, capacity, n, model, submissions, direct_counter):
                 "wrong number of reduction dispatches")
     direct = env.get("STBL_METAL_PREFILL_DIRECT_SPAN") == "1"
     # A diagnostic build predating direct span can only describe the older paths.
-    if direct_counter or direct or fused or "direct_span_tiles" in summary:
+    if direct_counter or direct or "direct_span_tiles" in summary:
         tiles = model["layers"] * ((n + 7) // 8) if layer and direct else 0
         require("direct_span_tiles" in summary and count(summary["direct_span_tiles"]) == tiles,
                 "wrong or missing direct span tile count")

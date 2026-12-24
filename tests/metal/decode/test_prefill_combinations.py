@@ -236,6 +236,15 @@ class Combinations(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "reduction"):
                             checker.path_trace(summary, env, capacity, n, model, 30000, True)
 
+    def test_trace_from_a_build_without_direct_span(self):
+        # The fused reduction alone can come from a library that has no direct span counter.
+        summary = dict(stages=dict(rank_swiglu=dict(dispatches=272), fused_reduce=dict(dispatches=4)),
+                       routed_batches=12, ahead_leases=0, deferred_leases=0)
+        env = arms.arm_settings("fused-reduce", BUDGET)
+        checker.path_trace(summary, env, 17, 17, dict(layers=4, top_k=4), 40, False)
+        with self.assertRaisesRegex(ValueError, "tile"):
+            checker.path_trace(summary, env, 17, 17, dict(layers=4, top_k=4), 40, True)
+
     def test_capacity_child(self):
         case = dict(arm=ALL, layer_prefill_bytes=BUDGET, context=64, capacity=80, mtp=True, prefetch_fill=False)
         expected = arms.arm_settings(ALL, BUDGET)
