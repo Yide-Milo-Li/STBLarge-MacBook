@@ -12,7 +12,9 @@ while their confidence logit is >= T; --conf auto (dynamic verification) picks e
 time per token: drafts are accepted with p = sigmoid(1.15 conf - 0.1) (fitted on 96 prompts of 21 kinds,
 measured 2026-11-06, the same across kinds), and the verify time is fitted per run as
 a + s * positions (exponentially forgotten, with a fixed prior: DeepSeek-V4.1-Flash's measured seconds, or the shape the
-model's recipe gives at load from its bytes and the read rate, STBL_VPRIOR_AS), so its expert reads are counted in. The engine applies that
+model's recipe gives at load from its bytes and the read rate, STBL_VPRIOR_AS), so its expert reads are counted in; on a model
+whose model.json sets "verify_table" (DeepSeek-V4.1) s is not below the slope of the table the engine measured at the model's
+first run on this machine (verify_floor). The engine applies that
 rule draft by draft (stbl_draft_auto; STBL_DRAFT_LAZY=0: here, after a full draft) and skips the drafts it will not verify.
 """
 
@@ -179,7 +181,10 @@ class Tok:
     tokenizer_config's eos_token (else generation_config's first), which closes a cut turn; eos_ids: it and every
     generation_config eos_token_id, any of which ends a generation (GLM-5.3-Flash lists three)."""
 
+    ckpt = None  # the last one's checkpoint directory: the process's model, for VerifyCost's line
+
     def __init__(self, ckpt):
+        Tok.ckpt = ckpt
         # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
         if model_registry.ckpt_native.tekken_tok(self, ckpt):  # a Mistral tekken.json, no tokenizer.json
             return
@@ -273,9 +278,18 @@ def prior_given():
     return (a, s) if math.isfinite(a) and math.isfinite(s) and s >= 0 else None
 
 
+OWN_PRICES = "the drafts are priced by the run's own passes alone"
+
+
+def table_model(ckpt):
+    """Whether ckpt's model has a verify table (its model.json's "verify_table")."""
+    return model_registry.MODELS[model_registry.model_type(ckpt)].get("verify_table") is True
+
+
 def slope_floor():
-    """The slope, in seconds, of the verify table in effect, which the engine puts in
-    STBL_VERIFY_SLOPE when stbl_open finds a kept one or stbl_verify_table measures it (core/verify_table.cu). None in effect, or STBL_CALIB=0: 0."""
+    """The least s of VerifyCost's fit: the slope, in seconds, of the verify table in effect, which the engine puts in
+    STBL_VERIFY_SLOPE when stbl_open finds a kept one or stbl_verify_table measures it (core/verify_table.cu). None in effect, or
+    STBL_CALIB=0: 0."""
     if os.environ.get("STBL_CALIB") == "0":
         return 0.0
     try:
@@ -304,17 +318,25 @@ class VerifyCost:
     before that the slope is the prior's (scaled with scale), the level theirs, as when they are all at one width. Two widths
     always fit a line, the third is the first that can show it wrong: the first passes of a request also read its cold experts,
     and a wide one among them tilts a two-width line past the prior's (its level below 0, one position priced near nothing).
+    floor (default: slope_floor; not with shape): the fitted slope is not below it. Passes nearly all at one width with one slow
+    narrow pass among them otherwise fit a slope of 0, every draft is then verified, and passes of one width hardly correct it.
     Whatever they are, only the number of drafts verified changes; the tokens are the greedy ones."""
 
     _last = {}  # carry: the last instance by its prior
     _said = False  # scale's line, once a process
     _said_hold = False  # hold's line, once a process
+    _said_floor = False  # the line of a model that has a verify table and runs without one, once a process
 
-    def __init__(self, a=None, s=None, prior=2.0, keep=0.97, shape=None, carry=None, scale=None, hold=None):
+    def __init__(self, a=None, s=None, prior=2.0, keep=0.97, shape=None, carry=None, scale=None, hold=None, floor=None):
         given = prior_given() if a is None and s is None else None
         self.shape = given is not None if shape is None else shape
         a = (given[0] if given else 0.10) if a is None else a
         s = (given[1] if given else 0.025) if s is None else s
+        self.floor = slope_floor() if floor is None else floor
+        if not (self.floor or self.shape or VerifyCost._said_floor) and Tok.ckpt and os.environ.get("STBL_DSPARK", "") not in ("", "0"):
+            VerifyCost._said_floor = True
+            if table_model(Tok.ckpt):
+                print(f"stbl: no verify table in effect: {OWN_PRICES}", file=sys.stderr, flush=True)
         self.keep, self.sums = keep, [0.0] * 5
         self.prior = [0.0] * 5
         for n in (2, 4):
@@ -363,7 +385,7 @@ class VerifyCost:
             s = max((wnt - wn * tb + self.p * s0) / (max(wnn - wn * nb, 0.0) + self.p), 0.0)
             return tb - s * nb, s
         w, wn, wnn, wt, wnt = (x + y for x, y in zip(self.sums, self.prior))
-        s = max((w * wnt - wn * wt) / (w * wnn - wn * wn), 0.0)
+        s = max((w * wnt - wn * wt) / (w * wnn - wn * wn), self.floor)
         return (wt - s * wn) / w, s
 
 
@@ -384,9 +406,9 @@ def verify_ids(tok):
 def verify_floor(lib, m, tok, ckpt):
     """After stbl_open, before the first request: on a model whose model.json sets "verify_table", a verify table in effect
     (slope_floor). stbl_open has put a kept one in effect; with none for this machine, checkpoint and library (or STBL_CALIB=redo) it
-    is measured here. When it cannot be, or STBL_CALIB=0 measures nothing, one line says why and the run goes on. Returns whether a
-    forward ran for it (first_run then opens the model again)."""
-    if model_registry.MODELS[model_registry.model_type(ckpt)].get("verify_table") is not True:
+    is measured here. When it cannot be, or STBL_CALIB=0 measures nothing, one line says why and the cost is
+    the turn's own fit with a least slope of 0. Returns whether a forward ran for it (first_run then opens the model again)."""
+    if not table_model(ckpt):
         os.unsetenv("STBL_VERIFY_SLOPE")  # (in the C environment, where slope_floor looks)
         return False
     mode, ran, why = os.environ.get("STBL_CALIB"), False, "STBL_CALIB=0"
@@ -411,7 +433,8 @@ def verify_floor(lib, m, tok, ckpt):
         if r == 1:
             return True
         why = "measured twice, more positions took no longer" if r == 0 else lib.stbl_error(m).decode()
-    print(f"stbl: no verify table ({why})", file=sys.stderr, flush=True)
+    print(f"stbl: no verify table ({why}): {OWN_PRICES}", file=sys.stderr, flush=True)
+    VerifyCost._said_floor = True
     return ran
 
 
@@ -426,8 +449,8 @@ def first_run(lib, m, tok, ckpt, load):
     lib.stbl_close.argtypes = [ctypes.c_void_p]
     lib.stbl_close(m)
     m = load()
-    if s and not slope_floor():
-        os.putenv("STBL_VERIFY_SLOPE", repr(s))  # (in the C environment, as the engine puts it)
+    if s != slope_floor():  # (not kept; with STBL_CALIB=redo the open may also have read an older table)
+        os.putenv("STBL_VERIFY_SLOPE", repr(s)) if s else os.unsetenv("STBL_VERIFY_SLOPE")  # (the C environment, as the engine does)
     return m
 
 

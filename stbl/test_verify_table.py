@@ -9,12 +9,15 @@
     a full disk: the old file as it was and no file left open.
   - run.first_run: the model closed and opened again once after a measurement, whatever came of it, and not measured again (a version
     that does is caught); not opened again when no forward ran.
-  - run.verify_floor: only the models whose model.json sets "verify_table" have a table. Every way it can fail leaves the run going.
+  - run.verify_floor: only the models whose model.json sets "verify_table" have a table; on each of the others the price of every
+    pass is bit for bit the fit's own. With a table no pass is priced below its slope. Every way it can fail leaves the run going.
+  - run.VerifyCost: one line, once, where a model that has a table runs without one; none on another model.
 usage: python3 stbl/test_verify_table.py   (exit 0 when all hold; c++ builds the drivers: CXX overrides it)"""
 import contextlib
 import io
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -223,7 +226,7 @@ def engine():
         return x is not None and 0.0005 < x < 0.003  # (the stand-in's 1 ms a position, on a machine that may be busy)
     v, log, kept = go("a/b")
     check("engine.measured_and_kept", v["r"] == 1 and v["open"] is None and ms(v["after"]) and v["pos"] == 0 and v["measured"] == 1 and v["fresh"] and len(json.loads(kept)) == 1
-          and "a further position adds" in log, [v, log.strip()[-160:]])
+          and "a further position is priced at" in log, [v, log.strip()[-160:]])
     o, log, _ = go("a/b", "open")
     y = next(iter(json.loads(kept).values()))["verify_ms"]
     want = sum((i - 3.5) * (x - sum(y) / 8) for i, x in enumerate(y)) / 42 / 1e3
@@ -292,6 +295,43 @@ class Tok:
         return [ord(c) for c in text]
 
 
+def passes(seed, n=400):
+    """(positions, seconds) of n passes: mixed widths, then mostly one width with slow narrow ones among them."""
+    r = random.Random(seed)
+    out = []
+    for i in range(n):
+        w = r.randint(1, 8) if i < n // 2 else 6 if r.random() < 0.95 else 1
+        out.append((w, r.uniform(0.05, 0.4) if w == 1 else 0.06 + 0.02 * w * r.uniform(0.2, 1.8)))
+    return out
+
+
+def fits(cost, ps):
+    out = [cost.fit()]
+    for w, t in ps:
+        cost.add(w, t)
+        out.append(cost.fit())
+    return out
+
+
+def own_fit(ps, a=0.10, s=0.025):
+    """The fit without a floor, written out on its own (a least slope of 0.0)."""
+    p, q = [0.0] * 5, [0.0] * 5
+    for n in (2, 4):
+        t = a + s * n
+        for i, v in enumerate((2.0, 2.0 * n, 2.0 * n * n, 2.0 * t, 2.0 * n * t)):
+            p[i] += v
+    out = []
+    for w, t in [(None, None), *ps]:
+        if w is not None:
+            q = [v * 0.97 for v in q]
+            for i, v in enumerate((1.0, 1.0 * w, 1.0 * w * w, 1.0 * t, 1.0 * w * t)):
+                q[i] += v
+        k, kn, knn, kt, knt = (x + y for x, y in zip(q, p))
+        z = max((k * knt - kn * kt) / (k * knn - kn * kn), 0.0)
+        out.append(((kt - z * kn) / k, z))
+    return out
+
+
 def quiet(f, *a):
     e = io.StringIO()
     with contextlib.redirect_stderr(e):
@@ -305,16 +345,23 @@ def chosen():
     keep, M.model_type = M.model_type, lambda ckpt: ckpt  # the model_type in place of a checkpoint directory
     try:
         marked = [t for t, v in M.MODELS.items() if v.get("verify_table") is True]
-        rows = {}
+        rows, ps = {}, [passes(k) for k in range(8)]
         for t in M.MODELS:
             slope(0.5)  # left by another load: an unmarked model does not use it
             lib = Lib(1)
             if t in marked:
                 slope(None)
             quiet(run.verify_floor, lib, 1, Tok(), t)
-            rows[t] = (len(lib.calls), run.slope_floor())
-        check("floor.by_model_json", marked == ["deepseek_v41"] and all(rows[t] == ((1, 0.0158) if t in marked else (0, 0.0)) for t in rows), rows)
+            rows[t] = (len(lib.calls), all(fits(run.VerifyCost(), p) == own_fit(p) for p in ps), min(s for p in ps for _, s in fits(run.VerifyCost(), p)))
+        check("floor.by_model_json", marked == ["deepseek_v41"] and all(rows[t][0] == (t in marked) for t in rows), {t: r[0] for t, r in rows.items()})
+        check("floor.unmarked_bit_for_bit", all(rows[t][1] for t in rows if t not in marked) and len(rows) - len(marked) >= 5, f"{sum(map(len, ps))} passes on each of {[t for t in rows if t not in marked]}")
+        check("floor.marked_not_below (and the fit alone is, counter-example)", rows[marked[0]][2] == 0.0158 and rows["glm5_next"][2] == 0.0, {t: r[2] for t, r in rows.items()})
         slope(0.0158)
+        both = [(f, g) for p in ps for f, g in zip(fits(run.VerifyCost(), p), own_fit(p))]
+        check("floor.above_it_unchanged", all(f == g for f, g in both if g[1] > 0.0158) and all(f[1] == 0.0158 for f, g in both if g[1] <= 0.0158),
+              f"{sum(g[1] > 0.0158 for _, g in both)} above, {sum(g[1] <= 0.0158 for _, g in both)} at the floor")
+        c = [run.VerifyCost(0.09, 0.02, shape=True), run.VerifyCost(0.09, 0.02, shape=True, floor=0.0)]
+        check("floor.not_with_shape", fits(c[0], ps[0]) == fits(c[1], ps[0]), "a recipe's shape is priced as before")
         os.environ["STBL_CALIB"] = "redo"
         lib = Lib(1)
         quiet(run.verify_floor, lib, 1, Tok(), marked[0])
@@ -349,9 +396,23 @@ def chosen():
                 e = quiet(run.verify_floor, lib, 1, Tok(), marked[0])
             finally:
                 run.VERIFY_TEXT = text
-            check(f"floor.{name}_goes_on", word in e and "no verify table" in e and run.slope_floor() == 0.0, e.strip().splitlines()[-1])
+            check(f"floor.{name}_goes_on", word in e and "no verify table" in e and fits(run.VerifyCost(), ps[1]) == own_fit(ps[1]), e.strip().splitlines()[-1])
         slope(None)
         check("floor.library_before_it", quiet(run.verify_floor, object(), 1, Tok(), marked[0]) == "" and run.slope_floor() == 0.0, "no table, no line")
+        said = {}
+        for name, ckpt, s, env, told in (("no table", marked[0], None, {"STBL_DSPARK": "1"}, False), ("table", marked[0], 0.0158, {"STBL_DSPARK": "1"}, False), ("other model", "glm5_next", None, {"STBL_DSPARK": "1"}, False),
+                                         ("no drafts", marked[0], None, {"STBL_DSPARK": "0"}, False), ("STBL_CALIB=0", marked[0], 0.0158, {"STBL_DSPARK": "1", "STBL_CALIB": "0"}, False), ("reason given", marked[0], None, {"STBL_DSPARK": "1"}, True)):
+            run.VerifyCost._said_floor, run.Tok.ckpt = False, ckpt
+            os.environ.update(env)
+            slope(s)
+            if told:
+                quiet(run.verify_floor, Lib(0), 1, Tok(), ckpt)
+            said[name] = quiet(lambda: [run.VerifyCost() for _ in range(3)]).count("no verify table in effect")
+            for k in env:
+                del os.environ[k]
+        run.Tok.ckpt = None
+        slope(None)
+        check("cost.line_without_a_table", said == {"no table": 1, "table": 0, "other model": 0, "no drafts": 0, "STBL_CALIB=0": 1, "reason given": 0}, said)
         for bad in ("x", "nan", "inf", "-1", "0", ""):
             os.putenv("STBL_VERIFY_SLOPE", bad)
             if run.slope_floor() != 0.0:
@@ -367,8 +428,9 @@ def reopened():
     import run
 
     def start(kind, first=run.first_run):
-        """One process's start; returns the calls in order, then the slope in effect."""
-        log, disk = [], [0.0158] if kind == "kept" else []
+        """One process's start; returns the calls in order, then the slope in effect. "redo ...": STBL_CALIB=redo over an older table."""
+        kind, redo = kind.removeprefix("redo "), kind.startswith("redo ")
+        log, disk = [], [0.0149] if redo else [0.0158] if kind == "kept" else []
 
         class E(Lib):
             def __init__(self):
@@ -392,8 +454,8 @@ def reopened():
             log.append(f"open {m}")
             slope(disk[-1] if disk else None)
             return m
-        if kind == "calib 0":
-            os.environ["STBL_CALIB"] = "0"
+        if redo or kind == "calib 0":
+            os.environ["STBL_CALIB"] = "redo" if redo else "0"
         try:
             quiet(lambda: log.append(f"use {first(E(), load(), Tok(), 'glm5_next' if kind == 'unmarked' else 'deepseek_v41', load)}"))
             return log, run.slope_floor()
@@ -404,7 +466,7 @@ def reopened():
     try:
         again, once = ["open 1", "measure 1", "close 1", "open 2", "use 2"], ["open 1", "use 1"]
         want = {"measured": (again, 0.0158), "unwritable": (again, 0.0158), "flat": (again, 0.0), "fails": (again, 0.0),
-                "refused": (["open 1", "measure 1", "use 1"], 0.0), "kept": (once, 0.0158), "calib 0": (once, 0.0), "unmarked": (once, 0.0)}
+                "refused": (["open 1", "measure 1", "use 1"], 0.0), "redo measured": (again, 0.0158), "redo unwritable": (again, 0.0158), "redo flat": (again, 0.0), "redo fails": (again, 0.0), "kept": (once, 0.0158), "calib 0": (once, 0.0), "unmarked": (once, 0.0)}
         got = {k: start(k) for k in want}
         check("first_run.once_in_order", got == want, got)
 
@@ -412,7 +474,7 @@ def reopened():
             m = run.first_run(lib, m, tok, ckpt, load)
             return run.first_run(lib, m, tok, ckpt, load)
         bad = {k: start(k, wrong) for k in want}
-        check("first_run.measured_again_is_caught (counter-example)", [k for k in want if bad[k] != want[k]] == ["flat", "fails", "refused"] and bad["flat"][0].count("open 3") == 1, bad)
+        check("first_run.measured_again_is_caught (counter-example)", [k for k in want if bad[k] != want[k]] == ["flat", "fails", "refused", "redo measured", "redo unwritable", "redo flat", "redo fails"] and bad["flat"][0].count("open 3") == 1, bad)
     finally:
         M.model_type = keep
 

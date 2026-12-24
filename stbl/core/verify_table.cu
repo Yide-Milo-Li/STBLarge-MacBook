@@ -1,7 +1,7 @@
 // The verify cost table (stbl.h stbl_verify_table; core/verify_table.h): the seconds of a verify forward of 1 .. kMaxPos
 // positions, measured at a model's first run on a machine with an engine library and kept in <state dir>/verify.json (beside
 // calib.json). What is used of it is its slope, the milliseconds a further position adds: put in the environment as
-// STBL_VERIFY_SLOPE (seconds; run.py slope_floor reads it). stbl_open reads a kept
+// STBL_VERIFY_SLOPE (seconds), where run.py's VerifyCost reads it, as it reads a recipe's STBL_VPRIOR_AS. stbl_open reads a kept
 // table (verify_table_open) and measures nothing; another machine, checkpoint directory or library measures again, and so does
 // STBL_CALIB=redo (the old table printed beside the new). The measurement feeds the caller's text, a new piece at every
 // forward, as decoding does (an input repeated, or one placeholder token, routes the positions to the same experts and prices a
@@ -121,7 +121,7 @@ void vt_use(const std::vector<double> &ms, const std::string &from) {
     char x[40];
     snprintf(x, sizeof x, "%.17g", s / 1e3);
     setenv("STBL_VERIFY_SLOPE", x, 1);
-    fprintf(stderr, "stbl: verify table (%s): %s ms over 1 .. %d positions; a further position adds %.3f ms\n", from.c_str(),
+    fprintf(stderr, "stbl: verify table (%s): %s ms over 1 .. %d positions; a further position is priced at %.3f ms or more\n", from.c_str(),
             vt_text(ms).c_str(), kMaxPos, s);
 }
 

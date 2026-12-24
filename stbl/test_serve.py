@@ -975,6 +975,55 @@ def check_first_run(ckpt):
     say("first_run.second_load_refused", got["no second load"] == (["open 101", "measure 101", "close 101"], "stbl: no room"), got["no second load"])
 
 
+def check_verify_price(ckpt):
+    """What a turn's draft rule is priced with: on a model whose model.json sets "verify_table" the turn's own fit with a slope not
+    below the table's, measured once, when the engine starts; on another the fit alone, bit for bit, no table asked for. Same tokens."""
+    import model_registry as M
+    import run
+    v = M.MODELS[M.model_type(ckpt)]
+    had, keep_add, slope = v.get("verify_table"), run.VerifyCost.add, 0.02
+
+    def table(self, m, ids, n):
+        calls.append(n)
+        os.putenv("STBL_VERIFY_SLOPE", repr(slope))  # as the engine does
+        return 1
+
+    def turns(mark):
+        v["verify_table"] = mark
+        seen, fits = [], []
+
+        def add(self, n, t):  # the same seconds in both runs: one width slow, the others alike, which fits a slope of 0
+            keep_add(self, n, 0.4 if n == 1 else 0.05)
+            fits.append((self.fit(), run.VerifyCost.fit(type("Own", (), {"shape": False, "sums": self.sums, "prior": self.prior, "floor": 0.0}))))
+        run.VerifyCost.add = add
+        try:
+            e = make_engine(ckpt)
+            draft0 = e.lib.stbl_draft_auto
+
+            def draft(mm, token, d, conf, a, s, ds):
+                seen.append((a, s))
+                return draft0(mm, token, d, conf, a, s, ds)
+            e.lib.stbl_draft_auto = draft
+            outs = [chat(e, {"messages": [{"role": "user", "content": c}], "max_tokens": 60})[0] for c in ("say it", "and again")]
+            return outs, seen, fits
+        finally:
+            run.VerifyCost.add = keep_add
+            os.unsetenv("STBL_VERIFY_SLOPE")
+            v.pop("verify_table") if had is None else v.update(verify_table=had)
+    FakeLib.stbl_verify_table, calls = table, []
+    try:
+        t_out, t_seen, t_fits = turns(True)
+        t_calls = len(calls)
+        f_out, f_seen, f_fits = turns(False)
+    finally:
+        del FakeLib.stbl_verify_table
+    say("price.floor", t_calls == 1 and min(s for _, s in t_seen) == slope and all(f == g for f, g in t_fits if g[1] > slope),
+        f"{len(t_seen)} rounds of 2 turns, the least slope {min(s for _, s in t_seen) * 1e3:.1f} ms; tables measured {t_calls}")
+    caught("price.fit_alone", len(calls) == 1 and all(f == g for f, g in f_fits) and min(s for _, s in f_seen) < slope,
+           f"without the mark: the least slope {min(s for _, s in f_seen) * 1e3:.1f} ms in {len(f_seen)} rounds; tables measured {len(calls) - t_calls}")
+    say("price.same_tokens", t_out == f_out and min(map(len, t_out)) > 0, f"{[len(o) for o in t_out]} tokens")
+
+
 def check_stop_drafts(ckpt):
     """No verify forward feeds a draft from an end token on (an eos id or a request's stop_token_ids; the scripted answers' drafts
     run into the end token and past it, and every third round a draft is turned into the end token, which the model rejects), nor
@@ -6054,7 +6103,7 @@ def main():
     groups = {"p1": check_p1, "p2": check_p2, "ckpt": check_ckpt, "p3": check_p3, "sample": check_sampling, "io": check_stream_io,
               "tools": check_tools, "defaults": check_defaults, "limits": check_limits, "stop": check_stop, "misc": check_misc, "p4": check_p4, "shift": check_shift,
               "lenient": check_lenient, "light": check_light, "json_cut": check_json_cut,
-              "fastpick": check_fastpick, "sample_gpu": check_sample_gpu, "noleaf": check_noleaf, "nodraft": check_nodraft, "first_run": check_first_run, "stop_drafts": check_stop_drafts, "forced": check_forced,
+              "fastpick": check_fastpick, "sample_gpu": check_sample_gpu, "noleaf": check_noleaf, "nodraft": check_nodraft, "first_run": check_first_run, "price": check_verify_price, "stop_drafts": check_stop_drafts, "forced": check_forced,
               "procs": check_procs, "budget": check_budget, "think_cut": check_think_cut, "cmpl_lp": check_cmpl_lp,
               "prefill": check_prefill, "choice": check_choice, "strict_obj": check_strict_obj,
               "responses": check_responses, "anthropic": check_anthropic, "marks": check_marks, "metrics": check_metrics, "slots": check_slots,
