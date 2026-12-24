@@ -108,7 +108,9 @@ python3 -B "$tests/prefill_compare.py" latency "$OUT"/latency-{0,1,2,3}.json > "
 For native application runs replace `--mock` with the production `--lib` and
 `--ckpt`. Keep mix, token count, context, MTP and scenario fixed for all four
 runs. The checker rejects overlapping or reordered sessions and reports
-call lengths by turn. Native runs also report
+call lengths by turn. With MTP off it also compares the saved session state
+between processes. With MTP on that state includes draft costs measured in
+each process, so use the same-open parity session. Native runs also report
 first-token, first-text and cancellation times where present. Add
 `--profile "$OUT/first"` to either offline comparison to check its build,
 arms and budget against the ordinary native timing session.

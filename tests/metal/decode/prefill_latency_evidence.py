@@ -149,11 +149,17 @@ def compare(reports):
     policies, hosts = set(), set()
     runs = [checked_runs(r, mock, policies, hosts) for r in reports]
     require(len(policies) <= 1 and len(hosts) <= 1, "application cache settings or hosts differ")
+    # Without MTP the saved state depends only on the tokens. With it the image also
+    # holds draft costs that each process measures for itself.
+    stable = () if first["mtp"] else ("history_state_sha256",)
+    if stable:
+        for processes in zip(*(r["runs"] for r in reports), strict=True):
+            require(len({p.get("continued_state_sha256") for p in processes}) == 1, "continued application state differs")
     results = []
     for name, case in runs[0]:
         rows = [r[name, case] for r in runs]
         keys = ("stream", "how", "prompt_sha256", "prompt_tokens", "cached_tokens", "new_tokens", "unfed_tokens",
-                "position", "pending", "ids", "logits_sha256", "continuation_logits_sha256", "text_sha256")
+                "position", "pending", "ids", "logits_sha256", "continuation_logits_sha256", "text_sha256", *stable)
         require(all(row[k] == rows[0][k] for row in rows for k in keys), "application prompt or outputs differ")
         result = dict(name=name, case=case, new_tokens=rows[0]["new_tokens"], cached_tokens=rows[0]["cached_tokens"],
                       calls=[[c["length"] for c in row["calls"]] for row in rows])

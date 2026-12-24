@@ -335,6 +335,21 @@ class Combinations(unittest.TestCase):
             mutate(bad[1])
             with self.assertRaises(ValueError):
                 latency.compare(bad)
+        # Saved state bytes match across processes without MTP. With it they hold a draft price measured at open.
+        bad = deepcopy(reports)
+        bad[1]["runs"][3]["turns"][0]["history_state_sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "outputs differ"):
+            latency.compare(bad)
+        bad = deepcopy(reports)
+        bad[2]["runs"][3]["continued_state_sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "state differs"):
+            latency.compare(bad)
+        for report in bad:
+            report["mtp"] = 1
+            for run in report["runs"]:
+                run["draft"] = True
+        bad[1]["runs"][3]["turns"][0]["history_state_sha256"] = "0" * 64
+        latency.compare(bad)
         # Exercise the offline native branch with the mock's real call boundaries.
         with TemporaryDirectory() as tmp:
             seed = fixture.Profile()
