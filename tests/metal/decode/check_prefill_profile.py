@@ -167,8 +167,10 @@ def trace_summary(path, case, model, pf, readers, direct_counter=False, check_gr
         # Correct totals can hide a wrong owner, range or stage. Replay each submission before matching the case.
         replay = analyze(path)
         a = replay["attribution"]
+        width = 0 if not layer else 512 if pf.get("settings", {}).get(COALESCE) == "1" else 64
         require(a["start"] == 0 and a["context"] == case["context"]
                 and a["mtp"] == case["mtp"] and a["span_capacity"] == pf["stats"]["span_capacity"]
+                and a["reduce_rows"] == width
                 and len(a["layer_types"]) == model["layers"] and a["layer_types"].count("Q") == model["qsa_layers"]
                 and a["top_k"] == model["top_k"] and a["experts"] == model["experts"],
                 "trace attribution disagrees with the cold prefill")

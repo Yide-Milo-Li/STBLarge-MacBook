@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 from check_prefill_profile import trace_summary
-from prefill_arms import SWITCHES
+from prefill_arms import COALESCE, SWITCHES
 from prefill_attribution import CALL_TIMES, TIMES, analyze
 
 
@@ -216,12 +216,21 @@ class Attribution(unittest.TestCase):
                 del bad[dense][key]
                 self.profile(bad)
 
+    def test_reduction_width_follows_the_switch(self):
+        raw = capture(65, start=0, mtp=False)
+        settings = {k: "1" for k in (*SWITCHES.values(), COALESCE)}
+        settings[SWITCHES["pipeline"]] = "0"
+        self.assertEqual(self.profile(raw, settings=settings)["attribution"]["reduce_rows"], 512)
+        for value in ("0", None):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "cold prefill"):
+                self.profile(raw, settings=dict(settings, **{COALESCE: value}))
+
     def test_clocks_fit_the_call(self):
         # The submissions and other host intervals follow each other. They cannot add up to more than the call.
         steps = [k for k in TIMES if k != "gpu_us"]
         for chunked in (True, False):
             raw = capture(17, start=0, chunked=chunked)
-            settings = {k: "1" for k in SWITCHES.values()}
+            settings = {k: "1" for k in (*SWITCHES.values(), COALESCE)}
             settings[SWITCHES["pipeline"]] = "0"
             # An MTP flush stands for the submissions inside it.
             host = raw[-1]["mtp_flush_us"] + sum(r[k] for r in raw[:-1] if r["phase"] != "mtp" for k in steps)
