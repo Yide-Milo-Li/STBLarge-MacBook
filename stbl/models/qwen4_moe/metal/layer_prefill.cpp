@@ -471,8 +471,14 @@ void LayerPrefill::reduce(uint32_t first, uint32_t end) {
     if (fused_reduce) {
         submit([&](CommandBatch &batch, ComputeError &err) {
             STBL_PREFILL_OBSERVE(trace->mark(batch, "fused_reduce"));
-            const PrefillReduceView view{s, storage, routes, first, end, ranks, gate, shared, out};
-            return encode_prefill_reduce(d.disp_, batch, span, view, err);
+            // The dispatcher copies each argument block. Only the span stays
+            // bound, with disjoint inputs and outputs for each row range.
+            for (uint32_t row = first; row < end; row += kPrefillReduceRows) {
+                const auto stop = std::min(row + kPrefillReduceRows, end);
+                const PrefillReduceView view{s, storage, routes, row, stop, ranks, gate, shared, out};
+                if (!encode_prefill_reduce(d.disp_, batch, span, view, err)) return false;
+            }
+            return true;
         });
         return;
     }
@@ -574,6 +580,12 @@ bool LayerPrefill::run(const int *tokens, uint32_t count, uint64_t budget, int &
     stats.span_capacity = capacity;
     stats.span_bytes = span.bytes();
     try {
+        // Keep the four slices per dispatch within the 32 entries that
+        // begin_batch reserves for both batch and wave tracking.
+        constexpr uint32_t max_dispatches = 32 / 4;
+        const char *coalesce = fused_reduce ? std::getenv("STBL_METAL_PREFILL_COALESCE_REDUCE") : nullptr;
+        const bool enabled = coalesce && !std::strcmp(coalesce, "1");
+        const uint32_t reduce_rows = kPrefillReduceRows * (enabled ? max_dispatches : 1);
         // From this point state can advance independently at each layer.
         // Any failure requires recovery, even if no logits have been returned.
         if (!d.commit(why)) throw std::runtime_error(why);
@@ -593,8 +605,8 @@ bool LayerPrefill::run(const int *tokens, uint32_t count, uint64_t budget, int &
                 d.position_ = base;
                 experts();
                 // Reduction reads only span storage, independent of tile state.
-                for (uint32_t first = 0; first < n; first += kPrefillReduceRows)
-                    reduce(first, std::min(first + kPrefillReduceRows, n));
+                for (uint32_t first = 0; first < n; first += reduce_rows)
+                    reduce(first, std::min(first + reduce_rows, n));
             }
             d.position_ = base;
             const auto prediction = head(tokens, n, count == n, bounded);
