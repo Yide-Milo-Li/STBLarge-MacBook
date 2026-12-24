@@ -61,7 +61,8 @@ Use `screen` or `confirm` in place of `smoke`. Time the ordinary build in
 A/B then B/A order and repeat the full sequence in a second session.
 Parity compares both arms and forced chunked prefill within one open.
 If either arm uses `fused-reduce`, the worker opens with that switch on to
-load its shader, then sets it for each prefill call. The control turns it off.
+load its shader, then sets it for each prefill call. The forced chunked
+control turns it off.
 The profile, capacity and native application comparisons require the digest
 of `kernels_qwen4_prefill_reduce.metal` whenever the pair uses this switch.
 Only a chunked control gets the 15% comparison. Each case keeps its own

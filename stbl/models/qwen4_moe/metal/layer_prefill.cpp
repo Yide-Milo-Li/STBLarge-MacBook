@@ -84,6 +84,8 @@ private:
     PrefillStorage storage;
     uint64_t workspace = 0;
     DeviceBuffer span;
+    bool direct = false;
+    Qwen4Decoder::PrefillTile tile;
     std::vector<RouteSelection> routes;
     std::vector<reference::PrefillSlot> residents;
     std::vector<PrefillJob> jobs;
@@ -94,7 +96,7 @@ private:
     bool reserve(uint32_t count, uint64_t budget);
     void submit(const Qwen4Decoder::Encode &encode, bool leased = false, uint8_t part = 0);
     void rows();
-    void restore(uint32_t previous, uint32_t first);
+    const Qwen4Decoder::PrefillTile *bind_tile(uint32_t first);
     void dense(uint32_t first);
     void experts();
     bool acquire(const pf::Group *groups, size_t n, cache::RouteLease &lease, bool optional = false);
@@ -118,6 +120,8 @@ bool LayerPrefill::reserve(uint32_t count, uint64_t budget) {
     storage = prefill_storage(s, rank, count, budget, flag && !std::strcmp(flag, "1"));
     capacity = storage.capacity;
     if (!capacity) return false;
+    const char *views = std::getenv("STBL_METAL_PREFILL_DIRECT_SPAN");
+    direct = views && !std::strcmp(views, "1");
     fused_reduce = use_fused_prefill_reduce(d.disp_);
     uint64_t bytes = 0;
     const auto take = [&](uint64_t width) {
@@ -188,19 +192,40 @@ void LayerPrefill::rows() {
     }
 }
 
-// encode_entry fuses the previous MLP write-back with this layer's norm.
-// Retaining the three operands preserves its sum order, including at PLE.
-void LayerPrefill::restore(uint32_t previous, uint32_t first) {
+// The offsets are relative to this span, even for a nonzero prompt prefix.
+// Each field ends before the next aligned field. The encoders declare only
+// the live columns so the dispatcher sees the entry reads before exit writes.
+const Qwen4Decoder::PrefillTile *LayerPrefill::bind_tile(uint32_t first) {
+    if (direct) {
+        if (!d.columns_ || d.columns_ > kForwardWidth || first % kForwardWidth ||
+            first >= routes.size() || d.columns_ > routes.size() - first)
+            throw std::logic_error("invalid prefill tile");
+        const auto field = [&](uint64_t start, uint64_t stride, uint64_t limit) -> DeviceSpan {
+            if (start > limit || limit > span.bytes() || first + d.columns_ > (limit - start) / stride)
+                throw std::logic_error("prefill tile exceeds its span field");
+            return {&span, start + first * stride};
+        };
+        tile.res = field(res, streams, coeff);
+        tile.coeff = field(coeff, inj, x);
+        tile.x = field(x, vec, shared);
+        tile.shared = field(shared, vec, gate);
+        tile.gate = field(gate, kSharedGateRows * 2, out);
+        tile.out = field(out, vec, ranks);
+        return &tile;
+    }
+    if (!layer) return nullptr;
+    // The control restores all three operands to preserve the fused sum order.
     STBL_PREFILL_OBSERVE(trace->copies += d.columns_ * (streams + inj + vec));
-    const auto &a = d.layout_.layers[previous];
+    const auto &a = d.layout_.layers[layer - 1];
     std::memcpy(work(a.res), data(res + first * streams), d.columns_ * streams);
     std::memcpy(work(a.mlp.inj), data(coeff + first * inj), d.columns_ * inj);
     std::memcpy(work(a.moe_out), data(out + first * vec), d.columns_ * vec);
+    return nullptr;
 }
 
 void LayerPrefill::dense(uint32_t first) {
     rows();
-    if (layer) restore(layer - 1, first);
+    const auto *views = bind_tile(first);
     const auto &a = d.layout_.layers[layer];
     const auto width = d.columns_;
     const bool parallel = d.parallel_qsa(layer, d.position_, width);
@@ -216,9 +241,9 @@ void LayerPrefill::dense(uint32_t first) {
     };
     if (s.qsa[layer] && !split && !parallel) select();
     submit([&](CommandBatch &batch, ComputeError &err) {
-        if (!d.encode_entry(layer, batch, err) || !d.encode_attention(layer, true, !split, batch, err, parallel)) return false;
+        if (!d.encode_entry(layer, batch, err, views) || !d.encode_attention(layer, true, !split, batch, err, parallel)) return false;
         if (split) return true;
-        if (!d.encode_exit(layer, false, batch, err)) return false;
+        if (!d.encode_exit(layer, false, batch, err, views)) return false;
         if (s.qsa[layer]) return true;
         GdnView v;
         v.position = d.position_;
@@ -231,7 +256,7 @@ void LayerPrefill::dense(uint32_t first) {
     if (split) {
         select();
         submit([&](CommandBatch &batch, ComputeError &err) {
-            return d.encode_attention(layer, false, true, batch, err) && d.encode_exit(layer, false, batch, err);
+            return d.encode_attention(layer, false, true, batch, err) && d.encode_exit(layer, false, batch, err, views);
         }, false, 2);
     }
     if (s.qsa[layer]) fold_qsa_columns(s, d.qsa_view(layer), width);
@@ -252,6 +277,10 @@ void LayerPrefill::dense(uint32_t first) {
             throw std::runtime_error("route select: " + err.format());
     }
     stats.select_us += elapsed(start);
+    if (views) {
+        STBL_PREFILL_OBSERVE(++trace->direct_span_tiles);
+        return;
+    }
     STBL_PREFILL_OBSERVE(trace->copies += width * (streams + inj + 2 * vec + kSharedGateRows * 2));
     std::memcpy(data(res + first * streams), work(a.res), width * streams);
     std::memcpy(data(coeff + first * inj), work(a.mlp.inj), width * inj);
@@ -484,12 +513,12 @@ int LayerPrefill::head(const int *tokens, uint32_t count, bool final_span, bool 
     for (uint32_t first = 0; first < count; first += kForwardWidth) {
         d.position_ = base + first;
         d.columns_ = std::min(kForwardWidth, count - first);
-        restore(layer - 1, first);
+        const auto *views = bind_tile(first);
         const bool final_tile = final_span && first + d.columns_ == count;
         const bool defer = bounded && !final_tile;
         // Keep the final streams for every MTP flush. Only a proven finite,
         // unobserved vocabulary projection can be omitted.
-        submit([&](CommandBatch &batch, ComputeError &err) { return d.encode_head(batch, err, !defer); });
+        submit([&](CommandBatch &batch, ComputeError &err) { return d.encode_head(batch, err, !defer, views); });
         const bool skip = defer && d.bounded_head_input(d.columns_);
         if (defer && !skip)
             submit([&](CommandBatch &batch, ComputeError &err) { return d.project_head(batch, err); });

@@ -487,7 +487,12 @@ bool Qwen4Decoder::encode_routed(uint32_t layer, CommandBatch &batch, ComputeErr
     return encode_moe_sublayer(disp_, batch, req, plan, err);
 }
 
-bool Qwen4Decoder::encode_entry(uint32_t layer, CommandBatch &batch, ComputeError &err) const {
+HcCombineView Qwen4Decoder::writeback(const LayerArea &previous, uint64_t dest, const PrefillTile *tile) const {
+    if (tile) return {tile->res, tile->out, tile->coeff, at(dest)};
+    return {at(previous.res), at(previous.moe_out), at(previous.mlp.inj), at(dest)};
+}
+
+bool Qwen4Decoder::encode_entry(uint32_t layer, CommandBatch &batch, ComputeError &err, const PrefillTile *tile) const {
     STBL_PREFILL_OBSERVE(trace->mark(batch, "entry"));
     ForwardProfile::Scope timer(batch, forward_profile_ ? &forward_profile_->layers[layer].entry : nullptr);
     const ModelShape &s = weights_.shape;
@@ -497,9 +502,8 @@ bool Qwen4Decoder::encode_entry(uint32_t layer, CommandBatch &batch, ComputeErro
     if (layer > 0) {
         // The write-back of the layer before. Its norm belongs to this layer's first site, which
         // the n-gram layer takes after its update instead.
-        const LayerArea &prev = layout_.layers[layer - 1];
         HcCombineNormView v;
-        v.combine.x = at(prev.res), v.combine.o = at(prev.moe_out), v.combine.inj = at(prev.mlp.inj), v.combine.out = at(a.h);
+        v.combine = writeback(layout_.layers[layer - 1], a.h, tile);
         v.weight = w.attn.norm, v.n = at(a.attn.n), v.trace = at(a.attn.trace);
         if (columns_) {
             if (ple ? !encode_hc_combine_columns(disp_, batch, s, v.combine, columns_, err)
@@ -578,7 +582,8 @@ bool Qwen4Decoder::encode_attention(uint32_t layer, bool front, bool back, Comma
     return encode_qsa_attention(disp_, batch, s, v, qsa_entries_[layer][0], err);
 }
 
-bool Qwen4Decoder::encode_exit(uint32_t layer, bool project_next, CommandBatch &batch, ComputeError &err) const {
+bool Qwen4Decoder::encode_exit(uint32_t layer, bool project_next, CommandBatch &batch, ComputeError &err,
+                                const PrefillTile *tile) const {
     STBL_PREFILL_OBSERVE(trace->mark(batch, "exit"));
     ForwardProfile::Scope timer(batch, forward_profile_ ? &forward_profile_->layers[layer].exit : nullptr);
     const ModelShape &s = weights_.shape;
@@ -587,17 +592,19 @@ bool Qwen4Decoder::encode_exit(uint32_t layer, bool project_next, CommandBatch &
     const uint64_t vec = uint64_t{s.hidden} * 2;
     HcCombineNormView v;
     v.combine.x = at(layer == s.ple_layer ? a.ple_out : a.h), v.combine.o = at(a.att), v.combine.inj = at(a.attn.inj);
-    v.combine.out = at(a.res);
+    v.combine.out = tile ? tile->res : at(a.res);
     v.weight = w.mlp.norm, v.n = at(a.mlp.n), v.trace = at(a.mlp.trace);
     if (columns_ ? !encode_hc_combine_norm_columns(disp_, batch, s, v, columns_, err)
                  : !encode_hc_combine_norm(disp_, batch, s, v, err)) return false;
     HcMixView m;
     m.weights = w.mlp.mix;
-    m.n = at(a.mlp.n), m.scratch = at(a.mlp.mix), m.x = at(a.mlp.x), m.inj = at(a.mlp.inj);
+    m.n = at(a.mlp.n), m.scratch = at(a.mlp.mix);
+    m.x = tile ? tile->x : at(a.mlp.x);
+    m.inj = tile ? tile->coeff : at(a.mlp.inj);
     if (columns_ ? !encode_hc_mix_columns(disp_, batch, s, m, columns_, err) : !encode_hc_mix(disp_, batch, s, m, err)) return false;
     ForwardProfile::Scope projections(batch, forward_profile_ ? &forward_profile_->layers[layer].router_shared : nullptr);
     STBL_PREFILL_OBSERVE(trace->mark(batch, "router_shared"));
-    if (columns_) return encode_shared_columns(layer, project_next, batch, err);
+    if (columns_) return encode_shared_columns(layer, project_next, batch, err, tile);
 
     RouterRequest router;
     router.shape = moe_shape();
@@ -632,14 +639,13 @@ const uint16_t *Qwen4Decoder::lookahead(uint32_t layer) const {
     return reinterpret_cast<const uint16_t *>(static_cast<const uint8_t *>(work_.contents()) + layout_.layers[layer].ahead);
 }
 
-bool Qwen4Decoder::encode_head(CommandBatch &batch, ComputeError &err, bool project) const {
+bool Qwen4Decoder::encode_head(CommandBatch &batch, ComputeError &err, bool project, const PrefillTile *tile) const {
     STBL_PREFILL_OBSERVE(trace->mark(batch, "head"));
     ForwardProfile::Scope timer(batch, forward_profile_ ? &forward_profile_->head : nullptr);
     const ModelShape &s = weights_.shape;
-    const LayerArea &last = layout_.layers[layers_ - 1];
     const SiteArea &f = layout_.final_site;
     HcCombineNormView v;
-    v.combine.x = at(last.res), v.combine.o = at(last.moe_out), v.combine.inj = at(last.mlp.inj), v.combine.out = at(layout_.final_h);
+    v.combine = writeback(layout_.layers[layers_ - 1], layout_.final_h, tile);
     v.weight = mixer_.norm, v.n = at(f.n), v.trace = at(f.trace);
     if (columns_ ? !encode_hc_combine_norm_columns(disp_, batch, s, v, columns_, err)
                  : !encode_hc_combine_norm(disp_, batch, s, v, err)) return false;
