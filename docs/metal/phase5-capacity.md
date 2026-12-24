@@ -19,7 +19,7 @@ For an Apple Silicon run, build the `../../build/metal/decode/libstbl_metal.so` 
 * `--max-seconds` limits each child process, including model open and prefill. The default is 1800 seconds. Long contexts can require a larger limit. A short probe can still read an entire cache of experts.
 * By default the worker forces chunked prefill, even if the parent shell enables layer-wise prefill. For a separate [layer-wise scan](device-prefill.md#span-budgets), pass `--layer-prefill-bytes` with a positive byte count. The plan adds that entire budget to the subtotal. The scan requires more than 16 total positions and rejects a missing diagnostic, a chunked fallback or inconsistent span counts. Use a separate JSON path for each budget.
 
-The worker clears inherited `STBL_METAL_PREFILL_BATCH_SWIGLU` and `STBL_METAL_PREFILL_PIPELINE` settings before opening the library. A layer-wise scan measures the original workspace layout and sequential leases. It cannot establish memory fit for either experimental path.
+The worker clears the inherited [prefill switches](prefill-combinations.md) and trace path before opening the library. Without `--arm`, a layer-wise scan measures the original workspace layout, sequential leases, split reductions and tile copies. It cannot establish memory fit for an experimental path.
 
 ## What a case exercises
 

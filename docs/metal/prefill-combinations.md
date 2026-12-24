@@ -68,6 +68,8 @@ input, context, MTP setting, repeat noise and first and steady decode windows.
 The checker matches the ordinary library hash recorded at trace capture,
 compiler description, host, shaders, checkpoint, input, cache policy, spans,
 lookups, logits and continuation. The diagnostic library has its own digest.
+Pass the ordinary build's `--compiler` text to the trace session as well. An
+extra trace flag in that text makes the sessions differ.
 The binary switch names detect missing options. Only the trace shows activation,
 and only for its own calls. A trace from an older library can lack
 `direct_span_tiles` on the earlier paths. A build exposing direct span must
