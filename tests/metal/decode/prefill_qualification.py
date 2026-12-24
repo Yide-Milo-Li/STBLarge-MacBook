@@ -185,9 +185,11 @@ def report(first, **options):
     except (FileNotFoundError, evidence.Incomplete) as exc:
         status = "incomplete"
         reason = f"Missing {Path(exc.filename).name}" if isinstance(exc, FileNotFoundError) else str(exc)
-    except (OSError, ValueError, TypeError, KeyError, IndexError, ArithmeticError, AttributeError, suite.Refused) as exc:
+    except (OSError, ValueError, TypeError, KeyError, IndexError, ArithmeticError, AttributeError, RecursionError,
+            suite.Refused) as exc:
         status = "failed"
-        reason = exc.strerror if isinstance(exc, OSError) else str(exc)
+        reason = (exc.strerror if isinstance(exc, OSError) else
+                  f"missing field {exc}" if isinstance(exc, KeyError) else str(exc))
     return dict(schema=SCHEMA, default_qualified=False, status=status, cases=[], reasons=[reason], external_gates=EXTERNAL)
 
 

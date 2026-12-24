@@ -273,6 +273,12 @@ class Qualification(unittest.TestCase):
         self.assertIn("duplicate", tool.report(self.first)["reasons"][0])
         path.write_text('[{"seconds":1e999}]')
         self.assertEqual(tool.report(self.first)["status"], "failed")
+        path.write_text("[" * 100000 + "]" * 100000)
+        self.assertEqual(tool.report(self.first)["status"], "failed")
+        rows = deepcopy(original)
+        del rows[1]["health"]["vm_preflight"]
+        suite.write(path, rows)
+        self.assertIn("missing field 'vm_preflight'", tool.report(self.first)["reasons"][0])
         path.unlink()
         self.assertEqual(tool.report(self.first)["status"], "incomplete")
 
