@@ -242,6 +242,8 @@ def main():
     fixture = a.source == "fixture"
     if not fixture and (sys.platform != "darwin" or not a.compiler):
         p.error("production training inputs require macOS and --compiler")
+    if sys.platform == "win32":
+        p.error("the worker needs Linux or macOS. On Windows run the fixture under WSL")
     a.arm = a.arm or "layer"
     config = {k: v for k, v in vars(a).items() if k not in ("ckpt", "lib", "ids", "out", "source", "compiler")}
     a.root, a.busy = str(cases.ROOT), suite.BUSY

@@ -30,8 +30,8 @@ chunked fails the experiment.
 The following Bash commands use Python 3.12 on x86-64 WSL2, a four-layer
 Qwen4 MoE fixture with converted F11 stores (`CKPT`) and a CPU dispatcher
 library built with fixture support (`LIB`). Choose an `OUT` path outside the
-checkout where both `$OUT` and `$OUT.ids` are new. The fast tests run
-without a checkpoint or library.
+checkout where both `$OUT` and `$OUT.ids` are new. Captures need Linux or
+macOS. The fast tests also run on Windows, without a checkpoint or library.
 
 ```bash
 tests=tests/metal/decode

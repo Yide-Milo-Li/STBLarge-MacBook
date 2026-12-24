@@ -1,7 +1,9 @@
 """Fast negative checks for the hybrid experiment. No checkpoint, GPU or dispatcher needed."""
 import argparse
+from contextlib import redirect_stderr
 from copy import deepcopy
 import ctypes as ct
+from io import StringIO
 import os
 from pathlib import Path
 import sys
@@ -10,7 +12,7 @@ from types import ModuleType
 import unittest
 from unittest.mock import Mock, patch
 
-from prefill_hybrid import compare, decimal, environment, read_input, schedule, settings, validate
+from prefill_hybrid import compare, decimal, environment, main, read_input, schedule, settings, validate
 
 # Only the POSIX worker reads peak RSS. Keep the offline checks usable on Windows.
 with patch.dict(sys.modules, {"resource": ModuleType("resource")} if sys.platform == "win32" else {}):
@@ -54,6 +56,18 @@ class Planning(unittest.TestCase):
                            ("span_cap", 15), ("span_cap", 2**32), ("arm", "chunked"), ("arm", "short-tail=8")):
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 validate(ids, 40, dict(CONFIG, **{key: value}))
+
+    def test_windows_refusal(self):
+        """The worker needs POSIX. Say so before creating an output directory for a run that cannot start."""
+        argv = ["hybrid", "--source", "fixture", "--context", "44"]
+        for name in ("ckpt", "lib", "ids", "out"):
+            argv += ["--" + name, name]
+        with (patch.object(sys, "argv", argv), patch.object(sys, "platform", "win32"),
+              patch("prefill_hybrid.capture") as capture, redirect_stderr(StringIO()) as error):
+            with self.assertRaises(SystemExit):
+                main()
+        capture.assert_not_called()
+        self.assertIn("WSL", error.getvalue())
 
     def test_input_source(self):
         with TemporaryDirectory() as tmp:
