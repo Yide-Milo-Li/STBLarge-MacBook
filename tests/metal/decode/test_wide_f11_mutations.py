@@ -56,6 +56,8 @@ CASES = (
      "wrong control decoder"),
     ("unguarded input", PLAN, "plan.uses[plan.used++] = {c.input, false};",
      "if (i) plan.uses[plan.used++] = {c.input, false};", "missing in-flight reservation"),
+    ("BF16 write as a read", PLAN, "{c.output_bf16, true}", "{c.output_bf16, false}", "output not reserved as a write"),
+    ("FP32 write as a read", PLAN, "{c.output_f32, true}", "{c.output_f32, false}", "output not reserved as a write"),
     ("fast math", PLAN, " || d.compiler_settings().fast_math_enabled", "", "expected refusal in device"),
     ("selection alias", PLAN, "if (slices_overlap(selected.slice,", "if (false && slices_overlap(selected.slice,",
      "invalid marker accepted"),

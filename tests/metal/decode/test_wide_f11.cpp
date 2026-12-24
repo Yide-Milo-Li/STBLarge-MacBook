@@ -247,6 +247,25 @@ void guards(Expert &e, Expert &rival) {
     settings.fast_math_enabled = false;
 #endif
     e.reset();
+    // A reader still in flight must hold off each kind of output. A write
+    // declared as a read would also lose the barrier before SwiGLU.
+    for (auto flag : {kOutputBf16, kOutputF32}) {
+        for (auto &job : v) job.output_flags = flag;
+        const auto held = flag == kOutputBf16 ? good.output_bf16 : good.output_f32;
+        auto job = rival.jobs[0];
+        job.input = e.work.slice((held.offset_bytes + 15) & ~15ull, job.k * 2);
+        CommandBatch reader;
+        checked(d.begin_batch(reader, err), err);
+        checked(d.encode_wide_f11_group(reader, &job, 1, {&rival.weights, &rival.exceptions, &e.work, &rival.work, &rival.work},
+                                        false, e.marker(), err), err);
+        checked(d.commit(reader, err), err);
+        checked(d.begin_batch(batch, err), err);
+        e.encode(batch, true);
+        require(!d.commit(batch, err) && err.field == "in_flight", "output not reserved as a write");
+        GemvTiming timing;
+        checked(d.wait(reader, timing, err), err);
+    }
+    for (auto &job : v) job.output_flags = both;
     for (int attempt = 0; attempt < 2; ++attempt) {
         checked(d.begin_batch(batch, err), err);
         e.encode(batch, true);
