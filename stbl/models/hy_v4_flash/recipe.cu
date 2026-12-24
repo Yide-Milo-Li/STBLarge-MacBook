@@ -52,11 +52,9 @@ class HyRecipe final : public Recipe {
     void pf_back(stbl_model *m, PfState &p, int il, int j0, int sn) override;
     void pf_final(stbl_model *m, PfState &p, int j) override;
     void pf_end(stbl_model *m, PfState &p, bool ok) override;
-    bool pf_sched_default(const stbl_model *) const override { return true; }  // one slot order and read queue (core/prefill_pass.cu pf_sched)
     std::unique_ptr<Drafter> drafter(stbl_model *m, const CkptMeta &g, uint64_t slot) override;  // models/hy_v4_flash/dfly.cu
     void close(stbl_model *m) override { hy_mm_close(m); }                                      // models/hy_v4_flash/images.cu
     double load_reserve_gib(const stbl_model *m, const std::string &dir) const override;        // models/hy_v4_flash/load.cu
-    bool pf_devtmp_default() const override { return true; }
     // One pass of a 32,801-token prompt (STBL_PF_FAST=10) left the cache other experts than passes of 16384 did, and the decoding after it
     // missed more; from mode 4 the output follows the passes' length too (core/pf_auto.cu)
     bool pf_auto_default() const override { return false; }
