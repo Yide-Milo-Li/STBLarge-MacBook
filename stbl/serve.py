@@ -3192,7 +3192,7 @@ def listen_queue(httpd):
 
 
 def give_back():
-    """(glibc) What a request is done with goes back to the system instead of staying free inside the process: blocks of 1 MiB and
+    """(glibc) What a request is done with goes back to the system instead of staying free inside the process: blocks of 8 MiB and
     more get a mapping of their own, gone when freed, and do_POST calls the function returned (malloc_trim) for the free pages
     among the smaller ones. None on a C library that lacks either."""
     try:
@@ -3200,8 +3200,8 @@ def give_back():
         mallopt, trim = c.mallopt, c.malloc_trim
     except AttributeError:
         return None
-    mallopt(-3, 1 << 20)  # M_MMAP_THRESHOLD: set, it no longer grows with the blocks freed
-    mallopt(-1, 128 << 10)  # M_TRIM_THRESHOLD, at its default: it may have grown before this
+    mallopt(-3, 8 << 20)  # M_MMAP_THRESHOLD: set, it no longer grows with the blocks freed; above the arrays of a sampling step
+    mallopt(-1, 16 << 20)  # M_TRIM_THRESHOLD: the free room kept at a heap's top, so the next sampling step finds its pages
     trim.argtypes = [ctypes.c_size_t]
     return trim
 
