@@ -54,7 +54,7 @@ def extract(stream, output):
     # submissions in memory or start the runner before seeing that summary.
     digest = hashlib.sha256()
     summary = None
-    jobs = batches = runs = largest = longest = grouped_total = 0
+    jobs = batches = runs = largest = longest = grouped_total = submitted = 0
     # A capture uses the same projection and activation modes throughout.
     modes = {(columns, packed) for columns in (False, True) for packed in (False, True)}
     for line in iter(lambda: stream.readline(4 * 1024 * 1024 + 1), b""):
@@ -67,6 +67,7 @@ def extract(stream, output):
             summary = row
             continue
         require(type(row.get("kind")) is str, "missing submission kind")
+        submitted += integer(row["dispatches"], 1 << 30)
         if "expert_runs" not in row and "expert_jobs" not in row:
             continue
         sizes = row["expert_runs"]
@@ -97,6 +98,9 @@ def extract(stream, output):
             integer(summary["expert_run_jobs"], jobs) == jobs and integer(summary["expert_run_count"], jobs) == runs and
             integer(summary["routed_batches"], jobs) == batches, "wrong run totals")
     stages = summary["stages"]
+    # The stages count every submission of the call, dense ones included.
+    require(type(stages) is dict and submitted == sum(integer(s["dispatches"], submitted) for s in stages.values()),
+            "submissions disagree with the stage totals")
     packed = "batch_swiglu" in stages
     activation = "batch_swiglu" if packed else "rank_swiglu"
     projected = integer(stages["routed"]["dispatches"], 2 * jobs)

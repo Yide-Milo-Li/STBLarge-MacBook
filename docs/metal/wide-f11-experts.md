@@ -91,7 +91,8 @@ The [reader](../../tests/metal/decode/wide_f11_replay.py) checks each batch,
 both projection and activation dispatch counts, and the final
 `expert_run_count`, `expert_run_jobs` and `routed_batches`. Job totals must
 match the per-layer counts and `positions × expert_layers × expert_top_k`.
-It rejects incomplete, concatenated, chunked and older traces.
+The dispatches of all submissions, dense ones included, must add up to the
+stage totals. It rejects incomplete, concatenated, chunked and older traces.
 `jobs_per_expert` counts a whole span and loses the submission boundaries.
 The reader limits each JSONL record to 4 MiB and spools the counts to a
 temporary file. The runner reuses at most 64 synthetic experts.

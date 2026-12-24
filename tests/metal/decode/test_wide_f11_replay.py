@@ -46,6 +46,13 @@ def traces(path, producer):
     for bad in (rows[:-1], rows + rows, [first, *rows], [summary], rows[1:],
                 [{k: v for k, v in row.items() if k not in {"expert_jobs", "expert_runs"}} for row in rows]):
         reject(replay.extract, encode(bad), io.StringIO())
+    # An aborted call can leave dense submissions before the first routed one.
+    # A lost line can be dense too. The run totals alone show neither.
+    dense = dict(kind="gdn", dispatches=7)
+    both = dict(summary, stages=dict(summary["stages"], gdn={"dispatches": 14}))
+    replay.extract(encode([dense, dense, *rows[:-1], both]), io.StringIO())
+    reject(replay.extract, encode([dense, *rows]), io.StringIO())
+    reject(replay.extract, encode([dense, *rows[:-1], both]), io.StringIO())
     for raw in (b"", b'{"positions":3,"positions":4}', b"[" * (4 * 1024 * 1024 + 1)):
         reject(replay.extract, io.BytesIO(raw), io.StringIO())
 
