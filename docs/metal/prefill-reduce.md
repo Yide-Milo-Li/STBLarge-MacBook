@@ -78,7 +78,8 @@ It compares the split, fused and coalesced paths from the same saved state,
 including all logits, the next token, session bytes and continuation after
 restore. It counts reduction waits separately from the decoder's batch
 totals. The cases cover batched SwiGLU, lease pipelining, direct span views,
-MTP, a corrupt state image and a lost reduction completion.
+MTP and a corrupt state image. In a 513-position span the first coalesced
+submission completes with eight dispatches and the second loses its completion.
 
 With 65 positions in one span, the CPU dispatcher recorded eight fused
 dispatches in eight submissions with coalescing off and four submissions

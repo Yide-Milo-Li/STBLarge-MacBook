@@ -48,7 +48,7 @@ Image save(Qwen4Decoder &d) {
 
 void check(Qwen4Decoder &d, ExpertStream &stream, bool mtp) {
     const auto &s = d.shape();
-    std::vector<int> tokens(145);
+    std::vector<int> tokens(513);
     for (size_t j = 0; j < tokens.size(); ++j) tokens[j] = (13 * j + 7) % s.vocab;
     const auto initial = save(d);
     std::string why;
@@ -119,16 +119,26 @@ void check(Qwen4Decoder &d, ExpertStream &stream, bool mtp) {
     }
 
     // After layer zero's first leased projection all further expert waits
-    // name layer one. The next layer-zero wait is the reduction itself.
+    // name layer one. The next layer-zero waits are the reductions. Lose the
+    // second, which holds only the row beyond a full group of eight dispatches.
     d.restart();
     bool routed = false;
-    d.set_commit_hook([&](auto, auto, auto, const auto &) { routed = true; });
-    d.set_wait_fault([&](auto, uint32_t layer) { return !routed || layer != 0; });
+    uint32_t reductions = 0, batches = 0, dispatches = 0;
     int next = -1;
     DecodeTokenReport report;
-    require(!layer_prefill(d, tokens.data(), 65, 1, next, report, 2) && !routed && save(d) == initial,
+    d.set_commit_hook([&](auto, auto, auto, const auto &) { routed = true; });
+    d.set_wait_fault([&](auto, uint32_t layer) {
+        if (!routed || layer != 0) return true;
+        // The report does not include the submission being waited for yet.
+        batches = report.batches - batches;
+        dispatches = report.dispatches - dispatches;
+        return ++reductions < 2;
+    });
+    require(!layer_prefill(d, tokens.data(), 513, 1, next, report, 2) && !routed && save(d) == initial,
             "insufficient budget consumed a prompt");
-    refused([&] { layer_prefill(d, tokens.data(), 65, budget, next, report, 2); }, "completion was not reported");
+    refused([&] { layer_prefill(d, tokens.data(), 513, budget, next, report, 2); }, "completion was not reported");
+    require(report.span_capacity == 513 && reductions == 2 && batches == 1 && dispatches == 8,
+            "expected 512 rows in one submission of eight dispatches before the tail");
     require(routed && !d.position() && d.history().empty() && DecoderFaultTest::retained(d) &&
             !stream.cache().stats().quarantined_slots, "lost reduction completion released the span or held a lease");
     refused([&] { d.restart(); }, "not reported");
@@ -173,7 +183,7 @@ int main(int argc, char **argv) try {
         DecodeWeights staged;
         if (!stage_decode_fixture(*device, *store, s, staged, err)) throw std::runtime_error(err.format());
         Qwen4DecoderConfig options;
-        options.context = 160;
+        options.context = 520;
         std::unique_ptr<Qwen4Decoder> decoder;
         require(Qwen4Decoder::open(*device, *store, *stream, std::move(staged), options, decoder, why), why);
         if (mtp) decoder->attach_mtp(std::make_unique<MtpDecoder>(*decoder, *store, reference::MtpConfig{}), false);
