@@ -5,6 +5,7 @@
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 
 #include "metal/compute/benchmark_lock.h"
@@ -133,6 +134,44 @@ struct Fixture {
         cursor = {start, start + n};
     }
 
+    // Dispatches check only their own arguments. A write that reaches the
+    // last words of any other range must be refused before the first one.
+    void overlaps(const WideGdnStage &valid) {
+        auto bad = valid;
+        const uint64_t all = stride, heads = s.value_heads * 2;
+        const struct {
+            const char *name;
+            DeviceSpan *span;
+            uint64_t bytes;
+        } ranges[] = {
+            {"residual", &bad.residual, all}, {"entry_norm", &bad.entry_norm, all}, {"exit_norm", &bad.exit_norm, all},
+            {"down", &bad.mix.down, s.lowrank * all}, {"up", &bad.mix.up, s.lowrank * all},
+            {"inject", &bad.mix.inject, s.streams * all},
+            {"qkv", &bad.gdn.qkv, ch * s.hidden * 2}, {"z", &bad.gdn.z, values * s.hidden * 2},
+            {"a", &bad.gdn.a, heads * s.hidden}, {"b", &bad.gdn.b, heads * s.hidden},
+            {"out", &bad.gdn.out, s.hidden * values * 2}, {"conv", &bad.gdn.conv, ch * 8},
+            {"a_log", &bad.gdn.a_log, heads}, {"dt_bias", &bad.gdn.dt_bias, heads},
+            {"norm", &bad.gdn.norm, s.linear_dim * 2},
+            {"state", &bad.state, state.total_bytes}, {"combined", &bad.combined, all},
+            {"normalized", &bad.normalized, all}, {"scratch", &bad.scratch, 0},
+        };
+        constexpr size_t kReadOnly = 15;
+        // Room for the largest range followed by the largest writable one.
+        const auto arena = allocate(ch * s.hidden * 2 + valid.budget);
+        for (size_t j = kReadOnly; j < std::size(ranges); ++j) {
+            for (size_t i = 0; i < j; ++i) {
+                bad = valid;
+                *ranges[i].span = arena;
+                *ranges[j].span = {arena.buffer, arena.offset_bytes + ranges[i].bytes - 16};
+                WideGdnStageReport r;
+                if (run_wide_gdn_stage(d, s, bad, cursor, 1, 16, true, r, err) || err.field != "overlap")
+                    throw std::runtime_error(std::string("missed overlap of ") + ranges[i].name + " and " +
+                                             ranges[j].name + " " + err.format());
+            }
+        }
+        guard(arena, 0);
+    }
+
     void refusals(const char *wide_path) {
         WideGdnStagePlan p;
         REQUIRE(plan_wide_gdn_stage(s, 32, 32, true, p, err));
@@ -202,6 +241,7 @@ struct Fixture {
         bad = test;
         bad.state = test.scratch;
         reject(bad, "overlap");
+        overlaps(test);
         ModelShape wrong = s;
         wrong.value_heads = UINT32_MAX;
         REQUIRE(!plan_wide_gdn_stage(wrong, 16, 16, true, p, err) && err.field == "shape" && !p.scratch_bytes);

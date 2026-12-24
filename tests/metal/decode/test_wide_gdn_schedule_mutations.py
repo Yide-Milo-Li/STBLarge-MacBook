@@ -9,6 +9,9 @@ import tempfile
 
 CASES = (
     ("budget", "if (scratch_bytes > v.budget)", "if (false)", "!run_wide_gdn_stage(d, s, bad"),
+    ("unchecked weight", '{"a_log", w.a_log, s.value_heads * 2}, ', "", "missed overlap of a_log and state"),
+    ("read-only state", '{"state", v.state, state_bytes, true}', '{"state", v.state, state_bytes}',
+     "missed overlap of residual and state"),
     ("resume after lost wait", "if (!d.wait(batch, timing, err)) return false;",
      "if (!d.wait(batch, timing, err)) { cursor.failed = false; return false; }", "cursor.failed && cursor.position"),
     ("one-row fold", "encode_gdn_fold(d, batch, s, view, count(b), err)",

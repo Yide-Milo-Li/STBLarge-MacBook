@@ -80,6 +80,8 @@ matrix and BF16 outputs against the single-step reference. It defers
 reads to the wait and runs auxiliary kernels on copies of their declared
 ranges. Fault cases cover missing storage, a missing library, late encode
 failure, commit refusal, lost completion and an incomplete dispatch count.
+Both builds let each writable range reach the last 16 bytes of every
+other range and require a refusal.
 The mutation test requires the expected diagnostic for each changed source.
 
 Both builds compare the three FP32 projections and their BF16 rounding
