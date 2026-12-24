@@ -142,7 +142,9 @@ A/B/B/A. Each sample sums submission times from batch creation through
 completion, with separate encode and GPU totals. File reads, width selection,
 input reset and verification are outside the timer. The trace supplies job
 counts and boundaries. Weights, input vectors and rank destinations are
-synthetic. This measures isolated projections and cannot qualify a prefill
+synthetic. Every replayed expert has about 2.6% exceptions, the
+[average of real checkpoints](phase0-m5pro-baseline.md), and each section
+prints the range it used. This measures isolated projections and cannot qualify a prefill
 default or show a change in end-to-end latency.
 
 ## Native checks and timing

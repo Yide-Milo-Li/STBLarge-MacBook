@@ -40,22 +40,27 @@ struct Expert {
     uint32_t count;
 
     Expert(Dispatcher &dispatcher, bool down, ExceptionBindingMode mode, uint32_t n, uint32_t id = 0,
-           bool compact = false)
+           bool replayed = false)
         : d(dispatcher), jobs(n), count(n) {
         const int rows = down ? 2048 : 1024, k = down ? 512 : 2048;
         const uint64_t offset = 16, base = 13 + 4 * id;
         std::vector<uint16_t> dense(rows * k);
         // The second expert in the skew mix exercises an empty exception list.
+        // A replay gives every expert the 2.6% average of real checkpoints
+        // (docs/metal/phase0-m5pro-baseline.md). The control decodes the
+        // exceptions once per eight jobs, so a denser list favors wide tiles.
+        const bool empty = id == 1 && !replayed;
+        const double outliers = empty ? 0.0 : replayed ? 0.026 : 0.19;
         for (size_t i = 0; i < dense.size(); ++i)
-            dense[i] = fixtures::routed_weight(fixtures::mix64((uint64_t{id} << 32) + i), id == 1 ? 0.0 : 0.19);
+            dense[i] = fixtures::routed_weight(fixtures::mix64((uint64_t{id} << 32) + i), outliers);
         // Row 5 adds 2^128 to a sum of -2^127, which only a fused multiply-add
         // keeps finite. The -0 products of row 6 leave a +0 chain at +0. The
-        // extreme exponents of row 5 would give the second expert exceptions.
+        // extreme exponents of row 5 would add exceptions to an empty list.
         std::fill_n(dense.begin() + 5 * k, 2 * k, 0);
-        if (id != 1) dense[5 * k + 96] = 0xff00, dense[5 * k + 128] = 0x7f00;
+        if (!empty) dense[5 * k + 96] = 0xff00, dense[5 * k + 128] = 0x7f00;
         std::fill_n(dense.begin() + 6 * k, k, 0x8000);
         std::vector<uint8_t> packed(f11::expert_block_bytes(rows, k)), list(base, 0xab);
-        require(f11::encode_k(dense.data(), rows, k, packed.data(), list, 0) && (list.size() == base) == (id == 1),
+        require(f11::encode_k(dense.data(), rows, k, packed.data(), list, 0) && (list.size() == base) == empty,
                 "F11 fixture");
         binding = {offset, rows, k, base, list.size() - base};
         const uint64_t skip = mode == ExceptionBindingMode::kGlobalList ? 0 : base;
@@ -71,7 +76,7 @@ struct Expert {
         const uint64_t in_stride = 2 * k + 16, out_stride = 6 * rows + 16;
         // Replaying many sparse runs would reset and check 64 columns for
         // each one. Both odd strides permute any power-of-two capacity.
-        uint32_t capacity = compact ? 1 : kWideF11Jobs;
+        uint32_t capacity = replayed ? 1 : kWideF11Jobs;
         while (capacity < n) capacity *= 2;
         const uint64_t outputs = 32 + capacity * in_stride;
         initial.assign(outputs + capacity * out_stride, 0xa5);
@@ -108,7 +113,7 @@ struct Expert {
                           reinterpret_cast<float *>(reference.data() + v.output_f32.offset_bytes),
                           reinterpret_cast<uint16_t *>(reference.data() + v.output_bf16.offset_bytes));
             const auto *y = reinterpret_cast<uint16_t *>(reference.data() + v.output_bf16.offset_bytes);
-            require(id == 1 || y[5] == 0x7f00, "fused fixture");
+            require(empty || y[5] == 0x7f00, "fused fixture");
         }
     }
 
@@ -292,6 +297,13 @@ void replay_trace(Dispatcher &d, ReplayInput &trace, bool down, ExceptionBinding
     std::cout << "projection=" << (down ? "down" : "gate_up") << " binding=" << exception_binding_mode_name(mode)
               << " costs_1_to_8_16_32_64=";
     for (size_t i = 0; i < costs.size(); ++i) std::cout << (i ? "," : "") << costs[i];
+    double low = 100, high = 0;
+    for (const auto &e : workload.experts) {
+        const double share = 100.0 * e->binding.exception_length / (uint64_t{e->binding.rows} * e->binding.k);
+        low = std::min(low, share);
+        high = std::max(high, share);
+    }
+    std::cout << " exceptions_pct_min_max=" << low << ',' << high;
     for (uint32_t i = 8, width = 16; i < costs.size(); ++i, width *= 2)
         if (costs[i] != available[i]) std::cout << " unsupported=" << width;
     std::cout << '\n';

@@ -97,6 +97,9 @@ def exercise(tmp, runner):
                                                (10, 16, 14, 26)):
         check(section.startswith(shape) and f"jobs=33 runs=4 plan={plan} " in section and
               "verified=A dispatches=26\n" in section and f"verified=B dispatches={dispatches}\n" in section, section)
+        # Each control group decodes the exceptions again, so their share sets the gain of a wide tile.
+        low, high = map(float, section.split("exceptions_pct_min_max=")[1].split()[0].split(","))
+        check(2 < low <= high < 3, f"exceptions {low} to {high}% in the replay, about 2.6% in real checkpoints")
 
     # The C++ reader must not trust a truncated or altered spool either.
     header = ("0 " * 11 + "\n") * 4
