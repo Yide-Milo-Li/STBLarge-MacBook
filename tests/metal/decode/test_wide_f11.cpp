@@ -200,7 +200,11 @@ void guards(Expert &e, Expert &rival) {
     v.back() = good;
     v.back().output_f32 = v.front().output_f32;
     reject("overlap");
-    reject("overlap", 64, false);
+    // Control A stays what production encodes. A barrier orders two dispatches
+    // that write one rank, so no check of the whole group adds to its time.
+    checked(d.begin_batch(batch, err), err);
+    checked(d.encode_wide_f11_group(batch, v.data(), 64, e.buffers(), false, e.marker(), err), err);
+    require(batch.dispatches() == 8, "control did not run in groups of eight");
     v.back() = good;
     v.back().output_bf16.offset_bytes = v.front().input.offset_bytes;
     reject("overlap");

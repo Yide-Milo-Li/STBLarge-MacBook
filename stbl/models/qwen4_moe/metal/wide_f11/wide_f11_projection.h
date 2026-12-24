@@ -27,8 +27,14 @@ struct WideF11Plan {
 // A zero grid selects the existing 1..8 kernels. The wide grid writes its
 // actual column capacity to the caller's disjoint selection word.
 bool plan_wide_f11(const stbl::metal::compute::Dispatcher &dispatcher,
-                   const stbl::metal::compute::ProjectionView *jobs, uint32_t count, bool wide,
+                   const stbl::metal::compute::ProjectionView *jobs, uint32_t count,
                    stbl::metal::compute::KernelBuffer selected, WideF11Plan &plan,
                    stbl::metal::compute::ComputeError &err);
+
+// Groups of eight and a remainder, encoded as LayerPrefill does. No check or
+// plan precedes the calls, since production would not pay for one either.
+bool encode_split_f11(const stbl::metal::compute::Dispatcher &dispatcher, stbl::metal::compute::CommandBatch &batch,
+                      const stbl::metal::compute::ProjectionView *jobs, uint32_t count,
+                      const stbl::metal::compute::ProjectionBuffers &bufs, stbl::metal::compute::ComputeError &err);
 
 }  // namespace stbl::models::qwen4_moe::metal

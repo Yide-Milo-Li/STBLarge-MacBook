@@ -1,10 +1,12 @@
 #include "models/qwen4_moe/metal/wide_f11/wide_f11_projection.h"
 
+#include <algorithm>
+
 namespace stbl::models::qwen4_moe::metal {
 
 using namespace stbl::metal::compute;
 
-bool plan_wide_f11(const Dispatcher &d, const ProjectionView *jobs, uint32_t count, bool wide,
+bool plan_wide_f11(const Dispatcher &d, const ProjectionView *jobs, uint32_t count,
                    KernelBuffer selected, WideF11Plan &plan, ComputeError &err) {
     plan = WideF11Plan{};
     if (!jobs || !count || count > kWideF11Jobs) {
@@ -18,7 +20,6 @@ bool plan_wide_f11(const Dispatcher &d, const ProjectionView *jobs, uint32_t cou
         err = {"shape", "expected a Qwen4 F11 K gate/up or down projection"};
         return false;
     }
-    // Also reject aliases between different dispatches of the split control.
     if (!validate_projection_batch(jobs, count, err)) return false;
     auto &p = plan.params;
     p.exception_base_sub = exception_base_sub(v.exception_mode, v.exception_base);
@@ -44,7 +45,7 @@ bool plan_wide_f11(const Dispatcher &d, const ProjectionView *jobs, uint32_t cou
         if (p.flags & kOutputBf16) plan.uses[plan.used++] = {c.output_bf16, true};
         if (p.flags & kOutputF32) plan.uses[plan.used++] = {c.output_f32, true};
     }
-    if (!wide || count <= 8) return true;
+    if (count <= 8) return true;
     const auto &caps = d.device_caps();
     const uint32_t tile = count <= 16 ? 16 : count <= 32 ? 32 : 64;
     if (caps.thread_execution_width != 32 || caps.max_threadgroup_memory_bytes < 16384 ||
@@ -65,6 +66,19 @@ bool plan_wide_f11(const Dispatcher &d, const ProjectionView *jobs, uint32_t cou
     }
     plan.uses[plan.used++] = {selected.slice, true};
     plan.grid = {p.rows / 4, tile / 8 * 32};
+    return true;
+}
+
+bool encode_split_f11(const Dispatcher &d, CommandBatch &batch, const ProjectionView *jobs, uint32_t count,
+                      const ProjectionBuffers &bufs, ComputeError &err) {
+    for (uint32_t start = 0; start < count; start += 8) {
+        const uint32_t n = std::min<uint32_t>(8, count - start);
+        const ProjectionView *columns[8];
+        for (uint32_t i = 0; i < n; ++i) columns[i] = jobs + start + i;
+        const F11GemvVariant single{columns[0]->k == 512 ? F11DecodeKind::kDec4Bytes : F11DecodeKind::kDec4Words, 0};
+        if (!(n == 1 ? d.encode_gemv(batch, *columns[0], bufs, single, err)
+                     : d.encode_gemv_f11_columns(batch, columns, n, bufs, err))) return false;
+    }
     return true;
 }
 

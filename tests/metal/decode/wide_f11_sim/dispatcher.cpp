@@ -1,5 +1,6 @@
 // The standalone simulator reuses the real planner, block validators and
-// ledger. The control decodes to dense BF16 and runs an independent oracle.
+// ledger. The control's dispatches decode to dense BF16 and run an independent
+// oracle. Their grouping comes from the real encoder.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -56,7 +57,7 @@ static void check_unpack() {
 }
 
 struct DeviceBuffer::Impl {
-    const Dispatcher *owner;
+    const void *owner;
     std::vector<uint8_t> bytes;
     std::shared_ptr<F11KBindingTable> table = std::make_shared<F11KBindingTable>();
 };
@@ -96,6 +97,11 @@ struct Dispatcher::Impl {
     bool wide = false;
     uint64_t next = 1;
     InFlightLedger ledger;
+    bool matches(const DeviceBuffer *buf, BufferSlice s, const char *field, ComputeError &err) const;
+    bool check(CommandBatch::Impl &b, const ProjectionView *const *views, uint32_t count, const ProjectionBuffers &bufs,
+               ComputeError &err) const;
+    bool control(CommandBatch::Impl &b, const ProjectionView *const *columns, uint32_t count, const ProjectionBuffers &bufs,
+                 ComputeError &err) const;
 };
 Dispatcher::Dispatcher(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 Dispatcher::~Dispatcher() = default;
@@ -116,7 +122,7 @@ bool Dispatcher::load_library(const std::string &name, const std::string &, Comp
 }
 bool Dispatcher::alloc_shared(uint64_t bytes, DeviceBuffer &out, ComputeError &) const {
     out.impl_ = std::make_unique<DeviceBuffer::Impl>();
-    out.impl_->owner = this;
+    out.impl_->owner = impl_.get();
     out.impl_->bytes.resize(bytes);
     return true;
 }
@@ -173,18 +179,6 @@ static void project(const WideF11Plan &plan, ProjectionBuffers bufs, KernelBuffe
     auto *w = data(bufs.weights, plan.uses[0].slice.offset_bytes);
     auto *exc = data(bufs.exceptions, plan.uses[1].slice.offset_bytes);
     auto *x = data(bufs.input), *y = data(bufs.output_bf16), *trace = data(bufs.output_f32);
-    if (!plan.grid.groups) {
-        std::vector<uint16_t> dense(p.rows * p.k);
-        if (!f11::decode_k(w, p.rows, p.k, exc, p.exception_base_sub, plan.uses[1].slice.length_bytes, dense.data()))
-            throw std::runtime_error("invalid control weights");
-        for (uint32_t i = 0; i < p.count; ++i) {
-            const auto &c = p.offsets[i];
-            gemv_bf16_ref(dense.data(), p.rows, p.k, reinterpret_cast<uint16_t *>(x + c.input),
-                          p.flags & kOutputF32 ? reinterpret_cast<float *>(trace + c.f32) : nullptr,
-                          p.flags & kOutputBf16 ? reinterpret_cast<uint16_t *>(y + c.bf16) : nullptr);
-        }
-        return;
-    }
     const auto groups = plan.grid.threads_per_group / 32;
     auto *word = reinterpret_cast<uint32_t *>(data(selected.buffer, selected.slice.offset_bytes));
     for (uint32_t g = 0; g < plan.grid.groups; ++g) {
@@ -204,42 +198,107 @@ static void project(const WideF11Plan &plan, ProjectionBuffers bufs, KernelBuffe
     }
 }
 
+bool Dispatcher::Impl::matches(const DeviceBuffer *buf, BufferSlice s, const char *field, ComputeError &err) const {
+    if (buf && buf->valid() && buf->impl_->owner == this && buf->id() == s.buffer_id && buf->bytes() == s.buffer_bytes)
+        return true;
+    err = {field, "buffer mismatch"};
+    return false;
+}
+
+// Dispatcher::Impl::check_gemv for each view of one dispatch.
+bool Dispatcher::Impl::check(CommandBatch::Impl &b, const ProjectionView *const *views, uint32_t count,
+                             const ProjectionBuffers &bufs, ComputeError &err) const {
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &v = *views[i];
+        if (!validate_projection_view(v, err) || !matches(bufs.weights, v.weights, "weights", err) ||
+            !matches(bufs.exceptions, v.exceptions, "exceptions", err) || !matches(bufs.input, v.input, "input", err) ||
+            ((v.output_flags & kOutputBf16) && !matches(bufs.output_bf16, v.output_bf16, "output_bf16", err)) ||
+            ((v.output_flags & kOutputF32) && !matches(bufs.output_f32, v.output_f32, "output_f32", err))) return false;
+        F11KBindingToken token;
+        F11KBlockCheck checked;
+        auto &table = bufs.weights->impl_->table;
+        if (!table->match(v.weights, v.rows, v.k, v.exception_base, v.exception_length, err, &token, &checked) ||
+            !validate_f11_k_exception_guard(checked, v.exception_mode, v.exceptions, v.exception_base,
+                                            v.exception_length, v.k, err)) return false;
+        if (!i) b.bindings.push_back({table, v.weights.offset_bytes, token});
+    }
+    return true;
+}
+
+bool Dispatcher::encode_gemv_f11_columns(CommandBatch &batch, const ProjectionView *const *columns, uint32_t count,
+                                         const ProjectionBuffers &bufs, ComputeError &err) const {
+    if (count < 2 || count > 8) throw std::runtime_error("wrong control group");
+    return impl_->control(*batch.impl_, columns, count, bufs, err);
+}
+bool Dispatcher::encode_gemv(CommandBatch &batch, const ProjectionView &view, const ProjectionBuffers &bufs,
+                             const F11GemvVariant &variant, ComputeError &err) const {
+    if (variant.stage_words || variant.decode != (view.k == 512 ? F11DecodeKind::kDec4Bytes : F11DecodeKind::kDec4Words))
+        throw std::runtime_error("wrong control decoder");
+    const ProjectionView *column = &view;
+    return impl_->control(*batch.impl_, &column, 1, bufs, err);
+}
+
+// One existing dispatch. Later ones may write the same rank, in encode order.
+bool Dispatcher::Impl::control(CommandBatch::Impl &b, const ProjectionView *const *columns, uint32_t count,
+                               const ProjectionBuffers &bufs, ComputeError &err) const {
+    if (!b.open) {
+        err = {"batch", "an earlier encode failed"};
+        return false;
+    }
+    b.open = false;
+    std::vector<ProjectionView> views;
+    for (uint32_t i = 0; i < count; ++i) views.push_back(*columns[i]);
+    if (!check(b, columns, count, bufs, err) || !validate_projection_batch(views.data(), count, err)) return false;
+    for (const auto &v : views) {
+        b.uses.push_back({v.weights, false});
+        b.uses.push_back({v.exceptions, false});
+        b.uses.push_back({v.input, false});
+        if (v.output_flags & kOutputBf16) b.uses.push_back({v.output_bf16, true});
+        if (v.output_flags & kOutputF32) b.uses.push_back({v.output_f32, true});
+    }
+    b.operations.emplace_back([=] {
+        const auto &p = views[0];
+        std::vector<uint16_t> dense(p.rows * p.k);
+        if (!f11::decode_k(data(bufs.weights, p.weights.offset_bytes), p.rows, p.k,
+                           data(bufs.exceptions, p.exceptions.offset_bytes),
+                           exception_base_sub(p.exception_mode, p.exception_base), p.exceptions.length_bytes, dense.data()))
+            throw std::runtime_error("invalid control weights");
+        for (const auto &v : views) {
+            gemv_bf16_ref(dense.data(), v.rows, v.k, reinterpret_cast<uint16_t *>(data(bufs.input, v.input.offset_bytes)),
+                          v.output_flags & kOutputF32 ? reinterpret_cast<float *>(data(bufs.output_f32, v.output_f32.offset_bytes)) : nullptr,
+                          v.output_flags & kOutputBf16 ? reinterpret_cast<uint16_t *>(data(bufs.output_bf16, v.output_bf16.offset_bytes)) : nullptr);
+        }
+    });
+    ++b.dispatches;
+    b.open = true;
+    return true;
+}
+
+// The branches and their order follow wide_f11_dispatch.mm.
 bool Dispatcher::encode_wide_f11_group(CommandBatch &batch, const ProjectionView *jobs, uint32_t count,
                                        const ProjectionBuffers &bufs, bool wide, KernelBuffer selected,
                                        ComputeError &err) const {
     auto &b = *batch.impl_;
     if (!b.open) return false;
+    if (!wide) return encode_split_f11(*this, batch, jobs, count, bufs, err);
     b.open = false;
     WideF11Plan plan;
-    if (!plan_wide_f11(*this, jobs, count, wide, selected, plan, err)) return false;
-    auto matches = [&](const DeviceBuffer *buf, BufferSlice s, const char *field) {
-        if (buf && buf->valid() && buf->impl_->owner == this && buf->id() == s.buffer_id && buf->bytes() == s.buffer_bytes)
-            return true;
-        err = {field, "buffer mismatch"};
-        return false;
-    };
-    if (plan.grid.groups && !impl_->wide) {
+    if (!plan_wide_f11(*this, jobs, count, selected, plan, err)) return false;
+    if (!plan.grid.groups) {
+        b.open = true;
+        return encode_split_f11(*this, batch, jobs, count, bufs, err);
+    }
+    if (!impl_->wide) {
         err = {"kernel_function", "missing wide F11"};
         return false;
     }
-    if (plan.grid.groups && !matches(selected.buffer, selected.slice, "selected")) return false;
-    for (uint32_t i = 0; i < count; ++i) {
-        const auto &v = jobs[i];
-        if (!matches(bufs.weights, v.weights, "weights") || !matches(bufs.exceptions, v.exceptions, "exceptions") ||
-            !matches(bufs.input, v.input, "input") ||
-            ((v.output_flags & kOutputBf16) && !matches(bufs.output_bf16, v.output_bf16, "output_bf16")) ||
-            ((v.output_flags & kOutputF32) && !matches(bufs.output_f32, v.output_f32, "output_f32"))) return false;
-        F11KBindingToken token;
-        F11KBlockCheck check;
-        auto &table = bufs.weights->impl_->table;
-        if (!table->match(v.weights, v.rows, v.k, v.exception_base, v.exception_length, err, &token, &check) ||
-            !validate_f11_k_exception_guard(check, v.exception_mode, v.exceptions, v.exception_base,
-                                            v.exception_length, v.k, err)) return false;
-        if (!i) b.bindings.push_back({table, v.weights.offset_bytes, token});
-    }
+    if (!impl_->matches(selected.buffer, selected.slice, "selected", err)) return false;
+    const ProjectionView *views[kWideF11Jobs];
+    for (uint32_t i = 0; i < count; ++i) views[i] = jobs + i;
+    if (!impl_->check(b, views, count, bufs, err)) return false;
     b.uses.insert(b.uses.end(), plan.uses, plan.uses + plan.used);
     b.operations.emplace_back([=] { project(plan, bufs, selected); });
-    b.dispatches += plan.grid.groups ? 1 : (count + 7) / 8;
+    ++b.dispatches;
     b.open = true;
     return true;
 }

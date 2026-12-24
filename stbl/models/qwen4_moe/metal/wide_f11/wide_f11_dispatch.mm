@@ -15,20 +15,11 @@ bool Dispatcher::encode_wide_f11_group(CommandBatch &batch, const ProjectionView
         b->fail_encoding();
         return false;
     };
+    if (!wide) return encode_split_f11(*this, batch, jobs, count, bufs, err);
     WideF11Plan plan;
-    if (!plan_wide_f11(*this, jobs, count, wide, selected, plan, err)) return fail();
+    if (!plan_wide_f11(*this, jobs, count, selected, plan, err)) return fail();
+    if (!plan.grid.groups) return encode_split_f11(*this, batch, jobs, count, bufs, err);
     const auto &v = jobs[0];
-    if (!plan.grid.groups) {
-        const F11GemvVariant single{v.k == 512 ? F11DecodeKind::kDec4Bytes : F11DecodeKind::kDec4Words, 0};
-        for (uint32_t start = 0; start < count; start += 8) {
-            const uint32_t n = std::min(8u, count - start);
-            const ProjectionView *columns[8];
-            for (uint32_t i = 0; i < n; ++i) columns[i] = jobs + start + i;
-            if (!(n == 1 ? encode_gemv(batch, *columns[0], bufs, single, err)
-                         : encode_gemv_f11_columns(batch, columns, n, bufs, err))) return false;
-        }
-        return true;
-    }
     if (!impl_->check_buf_matches(selected.buffer, selected.slice, "selected", err)) return fail();
     F11KBindingToken generation = kInvalidF11KBindingToken;
     for (uint32_t i = 0; i < count; ++i) {

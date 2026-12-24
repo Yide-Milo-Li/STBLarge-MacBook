@@ -38,10 +38,12 @@ translation unit includes the existing dispatcher once, giving the new
 encoder access to the same block checks and commit ledger as grouped F11.
 The model subdirectory stays outside the installed shader list.
 
-The encoder validates the complete group for aliases, including across
-control dispatches. Every wide job must match one validated binding
-generation. The batch tracks that token, the packed block, exception slice,
-selection word and individual input and output slices through completion.
+The wide encoder validates the complete group for aliases. Control A makes
+the calls of `LayerPrefill::encode_jobs` with no check of the whole group.
+A barrier orders control dispatches that share a rank. Every wide job must
+match one validated binding generation. The batch tracks that token, the
+packed block, exception slice, selection word and individual input and
+output slices through completion.
 An unavailable wide pipeline fails the encode. Discard the failed batch.
 If a rebind invalidates a submission before commit, rebuild from current
 views while the caller still owns the slot.
@@ -88,7 +90,7 @@ individual group sizes and a synthetic 64-job mix of six distinct experts
 with counts 33, 16, 9, 3, 2 and 1. Each shape and workload gets one warmup
 per mode and three A/B/B/A rounds. The workload uses global exceptions and
 BF16 output. Wall time starts before batch creation and ends after the
-wait. Allocation, input reset and verification are outside that interval.
+wait. It includes the group plan of mode B, which no control run makes. Allocation, input reset and verification are outside that interval.
 The runner prints raw encode, GPU and wall microseconds, paired wall gains
 and the wall median and range per mode.
 
