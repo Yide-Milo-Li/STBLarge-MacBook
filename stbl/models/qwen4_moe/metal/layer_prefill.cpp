@@ -54,6 +54,21 @@ uint64_t layer_prefill_budget() {
     return bytes;
 }
 
+PrefillSpanLimits layer_prefill_limits() {
+    const auto positions = [](const char *name) -> uint32_t {
+        const char *p = std::getenv(name);
+        if (!p) return 0;
+        uint32_t n = 0;
+        do {
+            if (*p < '0' || *p > '9' || n > (UINT32_MAX - (*p - '0')) / 10)
+                throw std::invalid_argument(std::string(name) + " requires an unsigned 32-bit position count");
+            n = n * 10 + (*p - '0');
+        } while (*++p);
+        return n;
+    };
+    return {positions("STBL_METAL_PREFILL_SPAN_CAP"), positions("STBL_METAL_PREFILL_SHORT_TAIL")};
+}
+
 bool use_fused_prefill_reduce(const Dispatcher &dispatcher) {
     if (!fused_reduce_requested()) return false;
     if (dispatcher.library_sha256(kPrefillReduceLibrary).empty())
@@ -68,7 +83,7 @@ public:
           pool(std::min(pool_slots, s.experts)), pipeline(pipeline_enabled(cache_.config(), pool)),
           vec(uint64_t{s.hidden} * 2), streams(vec * s.streams), inj(uint64_t{s.streams} * 2) {}
 
-    bool run(const int *tokens, uint32_t count, uint64_t budget, int &next);
+    bool run(const int *tokens, uint32_t count, uint64_t budget, PrefillSpanLimits limits, int &next);
 
 private:
     Qwen4Decoder &d;
@@ -93,7 +108,7 @@ private:
 
     uint8_t *work(uint64_t at) { return static_cast<uint8_t *>(d.work_.contents()) + at; }
     uint8_t *data(uint64_t at) { return static_cast<uint8_t *>(span.contents()) + at; }
-    bool reserve(uint32_t count, uint64_t budget);
+    bool reserve(uint32_t count, uint64_t budget, PrefillSpanLimits limits);
     void submit(const Qwen4Decoder::Encode &encode, bool leased = false, uint8_t part = 0);
     void rows();
     const Qwen4Decoder::PrefillTile *bind_tile(uint32_t first);
@@ -108,7 +123,7 @@ private:
     int head(const int *tokens, uint32_t count, bool final_span, bool bounded);
 };
 
-bool LayerPrefill::reserve(uint32_t count, uint64_t budget) {
+bool LayerPrefill::reserve(uint32_t count, uint64_t budget, PrefillSpanLimits limits) {
     if (!pool || count <= kForwardWidth || d.stream_.config().forward_width != kForwardWidth ||
         d.config_.moe_trace || d.config_.lookahead || d.guess_) return false;
     ComputeError err;
@@ -117,7 +132,7 @@ bool LayerPrefill::reserve(uint32_t count, uint64_t budget) {
     RoutedScratchLayout rank;
     if (!routed_scratch_layout(one, kRoutedTraceNone, rank, err)) throw std::runtime_error(err.format());
     const char *flag = std::getenv("STBL_METAL_PREFILL_BATCH_SWIGLU");
-    storage = prefill_storage(s, rank, count, budget, flag && !std::strcmp(flag, "1"));
+    storage = prefill_storage(s, rank, count, budget, flag && !std::strcmp(flag, "1"), limits);
     capacity = storage.capacity;
     if (!capacity) return false;
     const char *views = std::getenv("STBL_METAL_PREFILL_DIRECT_SPAN");
@@ -561,7 +576,7 @@ int LayerPrefill::head(const int *tokens, uint32_t count, bool final_span, bool 
     return next;
 }
 
-bool LayerPrefill::run(const int *tokens, uint32_t count, uint64_t budget, int &next) {
+bool LayerPrefill::run(const int *tokens, uint32_t count, uint64_t budget, PrefillSpanLimits limits, int &next) {
     if (d.failed_) throw std::runtime_error("the decoder failed on an earlier token and takes no more");
     if (d.mtp_ && d.mtp_->failed()) throw std::runtime_error("MTP failed on an earlier draft and the decoder takes no more");
     if (!tokens || !count || count > INT32_MAX || count > d.config_.context - d.position_)
@@ -569,7 +584,7 @@ bool LayerPrefill::run(const int *tokens, uint32_t count, uint64_t budget, int &
     for (uint32_t i = 0; i < count; ++i)
         if (tokens[i] < 0 || uint32_t(tokens[i]) >= s.vocab) throw std::invalid_argument("token out of range");
     try {
-        if (!reserve(count, budget)) return false;
+        if (!reserve(count, budget, limits)) return false;
     } catch (const std::bad_alloc &) {
         return false;
     }
@@ -647,7 +662,13 @@ void LayerPrefill::abort_pass(uint64_t original, const char *message) {
 
 bool layer_prefill(Qwen4Decoder &decoder, const int *tokens, uint32_t count, uint64_t budget,
                    int &next, DecodeTokenReport &report, uint32_t pool_slots) {
-    return LayerPrefill(decoder, report, pool_slots).run(tokens, count, budget, next);
+    const auto limits = budget && count > kForwardWidth ? layer_prefill_limits() : PrefillSpanLimits{};
+    return layer_prefill(decoder, tokens, count, budget, limits, next, report, pool_slots);
+}
+
+bool layer_prefill(Qwen4Decoder &decoder, const int *tokens, uint32_t count, uint64_t budget,
+                   PrefillSpanLimits limits, int &next, DecodeTokenReport &report, uint32_t pool_slots) {
+    return LayerPrefill(decoder, report, pool_slots).run(tokens, count, budget, limits, next);
 }
 
 }  // namespace stbl::models::qwen4_moe::metal
