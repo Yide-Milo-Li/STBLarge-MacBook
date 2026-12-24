@@ -23,7 +23,7 @@ def crc32c(data):
     return crc ^ 0xffffffff
 
 
-def write_trace(path, routes, experts, prompt, *, start=0, tokens=False, bad_chain=False, bad_kind=False):
+def write_trace(path, routes, experts, prompt, *, start=0, tokens=False, bad_chain=None, bad_kind=False):
     """Write small ordered fixtures independently of the C++ reader and generator."""
     layers, k = len(routes[0]), len(routes[0][0])
     data = bytearray(struct.pack("<8s6I2Q", b"STBLRTRC", 2 if tokens else 1, 1, layers, experts, k,
@@ -33,7 +33,7 @@ def write_trace(path, routes, experts, prompt, *, start=0, tokens=False, bad_cha
     for i, row in enumerate(routes):
         data += struct.pack("<II", start + i, (i >= prompt) ^ (bad_kind and i == prompt))
         if tokens:
-            data += struct.pack("<ii", i + int(bad_chain and i == prompt), i + 1)
+            data += struct.pack("<ii", i + int(i == bad_chain), i + 1)
         flat = [expert for route in row for expert in route]
         record = struct.pack(f"<{layers * k}H", *flat)
         ids += record
@@ -215,7 +215,7 @@ def refusals(path):
         invoke(path, option, value, status=2)
     for name, value, reason in (("--spans", 8, "span"), ("--spans", 15, "span"), ("--capacities", 7, "capacity"),
                                 ("--capacities", 10, "capacity"), ("--pinned-routes", 2, "capacity"),
-                                ("--first", 2**32 - 1, "insufficient")):
+                                ("--first", 2**32 - 1, "insufficient"), ("--steady", 2, "insufficient")):
         bad = args.copy()
         bad[bad.index(name) + 1] = value
         invoke(path, *bad, status=1, reason=reason)
@@ -225,8 +225,10 @@ def refusals(path):
     invoke(path, *args, status=1, reason="bytes")
     write_trace(path, routes, 9, 17, bad_kind=True)
     invoke(path, *args, status=1, reason="kind")
-    write_trace(path, routes, 9, 17, tokens=True, bad_chain=True)
-    invoke(path, *args, status=1, reason="chain")
+    # The first decode input follows the prompt. The second follows a decode step.
+    for record in (17, 18):
+        write_trace(path, routes, 9, 17, tokens=True, bad_chain=record)
+        invoke(path, *args, status=1, reason=f"chain at record {record}")
     write_trace(path, routes, 9, 17, start=1)
     invoke(path, *args, status=1, reason="position zero")
     for length in (0, 8):
