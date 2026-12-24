@@ -562,6 +562,73 @@ void parity(Dispatcher &d, bool down, ExceptionBindingMode mode) {
               << " widths 1..9,15,16,17,31,32,33,63,64, skew and binding guards\n" << std::flush;
 }
 
+#ifdef STBL_WIDE_F11_CALIBRATION_REVISION
+long long nanoseconds(double seconds) {
+    require(std::isfinite(seconds) && seconds > 0 && seconds <= INT32_MAX * 1e-9, "invalid calibration timing");
+    const auto ns = std::llround(seconds * 1e9);
+    require(ns > 0 && ns <= INT32_MAX, "calibration timing out of range");
+    return ns;
+}
+#endif
+
+#if defined(STBL_WIDE_F11_CALIBRATION_REVISION) || defined(STBL_WIDE_F11_SIM)
+void calibration(Dispatcher &d, const std::string &session) {
+#ifdef STBL_WIDE_F11_SIM
+    std::cout << "wide-f11-v1\tsimulation\tno-timing\n";
+    constexpr int rounds = 1, slots = 2, repeats = 1;
+#else
+    const auto &s = d.compiler_settings();
+    require(!s.fast_math_enabled, "calibration requires safe math");
+    std::cout << "wide-f11-v1\tmetal\t" << session << '\t' << STBL_WIDE_F11_CALIBRATION_REVISION
+              << '\t' << d.device_caps().name << '\t' << s.language_version << '\t' << s.math_mode
+              << '\t' << s.math_floating_point_functions << '\t' << s.kernel_sha256
+              << '\t' << d.library_sha256(Dispatcher::kF11ColumnsLibrary) << '\t' << d.library_sha256(kWideF11Library)
+              << '\t' << __VERSION__ << std::endl;
+    constexpr int rounds = 3, slots = 4, repeats = 8;
+#endif
+    for (bool down : {false, true}) {
+        for (auto mode : {ExceptionBindingMode::kGlobalList, ExceptionBindingMode::kBoundedWindow}) {
+            Workload workload(d);
+            // Use replay's packed fixture and hold the input and rank permutation fixed across sizes.
+            auto &e = *workload.experts.emplace_back(std::make_unique<Expert>(d, down, mode, 64, 0, true));
+            for (auto &job : e.jobs) job.output_flags = kOutputBf16;
+            for (uint32_t n = 1; n <= kWideF11Jobs; ++n) {
+                e.count = n;
+#ifndef STBL_WIDE_F11_SIM
+                workload.run(false);
+                workload.run(n > 8);
+#endif
+                for (int round = 0; round < rounds; ++round) {
+                    for (int slot = 0; slot < slots; ++slot) {
+                        // Both arms measure the original dispatch at 1..8. Above eight,
+                        // A splits the same jobs that B evaluates with one masked tile.
+                        const bool candidate = slot == 1 || slot == 2;
+                        for (int rep = 0; rep < repeats; ++rep) {
+                            const auto t = workload.run(candidate && n > 8);
+                            uint32_t witness;
+                            std::memcpy(&witness, static_cast<uint8_t *>(e.work.contents()) + e.marker().slice.offset_bytes, 4);
+                            const auto &v = e.jobs.front();
+                            std::cout << session << '\t' << (down ? "down" : "gate_up") << '\t'
+                                      << exception_binding_mode_name(v.exception_mode) << '\t' << v.rows << '\t' << v.k
+                                      << '\t' << v.exception_length << '\t' << n << '\t' << round << '\t' << slot
+                                      << '\t' << (candidate ? 'B' : 'A') << '\t' << rep << '\t' << t.dispatches
+                                      << '\t' << (witness == 0xa5a5a5a5u ? 0 : witness);
+#ifndef STBL_WIDE_F11_SIM
+                            std::cout << '\t' << nanoseconds(t.encode_seconds) << '\t' << nanoseconds(t.gpu_seconds)
+                                      << '\t' << nanoseconds(t.wall_seconds);
+#endif
+                            std::cout << '\n';
+                        }
+                    }
+                }
+                std::cout.flush();
+            }
+        }
+    }
+    std::cout << "complete\t" << session << std::endl;
+}
+#endif
+
 #ifndef STBL_WIDE_F11_SIM
 void benchmark(Dispatcher &d, bool down, const std::vector<uint32_t> &counts) {
     Workload workload(d);
@@ -607,21 +674,28 @@ void benchmark(Dispatcher &d, bool down, const std::vector<uint32_t> &counts) {
 int main(int argc, char **argv) try {
     const bool bench = argc == 5 && std::string(argv[4]) == "--bench";
     const bool replaying = argc == 6 && std::string(argv[4]) == "--replay";
-    require(argc == 4 || bench || replaying, "usage: test_wide_f11 kernels.metal grouped.metal wide.metal [--bench | --replay WORKLOAD]");
+#if defined(STBL_WIDE_F11_CALIBRATION_REVISION) || defined(STBL_WIDE_F11_SIM)
+    const bool calibrating = argc == 6 && std::string(argv[4]) == "--calibrate";
+#else
+    constexpr bool calibrating = false;
+#endif
+    require(argc == 4 || bench || replaying || calibrating,
+            "usage: test_wide_f11 kernels.metal grouped.metal wide.metal [--bench | --replay WORKLOAD]");
     std::unique_ptr<ReplayInput> trace;
     if (replaying) trace = std::make_unique<ReplayInput>(argv[5]);
 #ifdef STBL_WIDE_F11_SIM
     require(!bench, "benchmark requires native Metal");
+    require(!calibrating || std::string(argv[5]) == "simulation", "calibration timing requires native Metal");
 #else
     stbl::metal::BenchmarkLock lock;
     using Use = stbl::metal::BenchmarkLock::Use;
-    if (!lock.acquire(bench || replaying ? Use::Measurement : Use::Checkpoint)) return 75;
+    if (!lock.acquire(bench || replaying || calibrating ? Use::Measurement : Use::Checkpoint)) return 75;
 #endif
     std::unique_ptr<Dispatcher> d;
     ComputeError err;
     checked(Dispatcher::create(argv[1], "", d, err), err);
     checked(d->load_library(Dispatcher::kF11ColumnsLibrary, argv[2], err), err);
-    if (!bench && !replaying) {
+    if (!bench && !replaying && !calibrating) {
         Expert probe(*d, false, ExceptionBindingMode::kGlobalList, 9);
         require(!supports(probe, 16), "replay accepted a missing pipeline");
         CommandBatch batch;
@@ -634,6 +708,12 @@ int main(int argc, char **argv) try {
     const bool loaded = d->load_library(kWideF11Library, argv[3], err);
     if (!loaded && replaying) std::cout << "wide unavailable: " << err.format() << '\n';
     else checked(loaded, err);
+#if defined(STBL_WIDE_F11_CALIBRATION_REVISION) || defined(STBL_WIDE_F11_SIM)
+    if (calibrating) {
+        calibration(*d, argv[5]);
+        return 0;
+    }
+#endif
 #ifndef STBL_WIDE_F11_SIM
     const auto &settings = d->compiler_settings();
     std::cout << "device=" << d->device_caps().name << " math=" << settings.math_mode

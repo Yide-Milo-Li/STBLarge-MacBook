@@ -62,6 +62,7 @@ Run from the repository root with a C++17 compiler and Python 3.
 make -C stbl/metal/engine -j2 test-wide-f11-host test-wide-f11-host-sanitize
 make -C stbl/metal/engine -j2 test-wide-f11-replay
 make -C stbl/metal/engine -j2 test-wide-f11-mutations
+make -C stbl/metal/engine -j2 test-wide-f11-calibration test-wide-f11-calibration-sanitize
 ```
 
 The WSL checks on x86-64 Ubuntu 24.04 with GCC 13.3 compile the candidate
@@ -151,6 +152,83 @@ prints the range it used. Run `i` of every submission reads the same
 expert, whose weights can stay in a cache between submissions. A prefill
 moves on to other experts. This measures isolated projections and cannot
 qualify a prefill default or show a change in end-to-end latency.
+
+## Calibrate replay costs
+
+The [calibration tool](../../tests/metal/decode/wide_f11_calibration.py)
+uses the same fixture and output checks as replay. Each projection runs with
+both a global list and a bounded window. The four rows each cover all 64
+active job counts. Expert 0 has 54,385 exceptions in gate/up and 27,226
+in down, about 2.6% in each. Inputs, ranks and exception bytes stay fixed
+between arms. No prompts or suite samples enter calibration.
+
+| Active jobs | A | B |
+| --- | --- | --- |
+| 1–8 | One control dispatch | Same control dispatch |
+| 9–16 | Original split into eights and a tail | One 16-column tile |
+| 17–32 | Original split | One 32-column tile |
+| 33–64 | Original split | One 64-column tile |
+
+On a quiet Apple Silicon Mac on AC power, use a clean checkout and a new
+absolute directory for `CALIBRATION`. Set `TRACE` to a checked training
+trace and reserve a separate trace for validation. Run these commands
+one at a time from the repository root.
+
+```sh
+make -C stbl/metal/engine test-wide-f11
+make -C stbl/metal/engine calibrate-wide-f11 CALIBRATION="$CALIBRATION"
+make -C stbl/metal/engine check-wide-f11-calibration CALIBRATION="$CALIBRATION"
+make -C stbl/metal/engine bench-wide-f11-replay TRACE="$TRACE" COSTS="$CALIBRATION/costs.json"
+```
+
+The measurement target builds a separate executable. The suite checks
+for competing processes and requires 60 seconds of quiet VM counters.
+The runner takes the exclusive benchmark lock. For each job count it
+warms up both arms, then runs three A/B/B/A rounds with eight submissions
+per slot. Every submission must match the dense BF16 reference bit for bit,
+preserve all unused bytes and pass the dispatch and selection word checks.
+Wall time starts before batch creation and ends after completion.
+
+Keep the directory with the build. `manifest.json` identifies the session,
+host, revision, executable, flags and shader hashes. `attempt.json` records
+the launch, health checks and raw digest. The header in `raw.tsv` identifies
+the Metal device, math settings and compiler. Each data line records the
+manifest digest, projection, binding, rows, K, exception count, jobs,
+round, slot, arm, repeat, dispatch count, selection word (zero for control)
+and encode, GPU and wall nanoseconds. A failed or flagged attempt leaves
+its evidence and issues no prices. Investigate before using a fresh directory.
+
+### How a row qualifies
+
+Each slot contributes its mean per submission. `summary.json` reports the
+median, range, six adjacent paired gains (`1 - B/A`), repeat noise and
+reasons for withholding prices. Noise is range divided by median, taking
+the larger of the two arms. The identical control arms at 1–8 jobs form
+one pool. A GPU or wall spread above 10% drops the affected width. A noisy
+control drops its whole row. This is a screening limit for this experiment.
+
+Replay adds dispatch costs, so the tool prices single dispatches in GPU
+nanoseconds. Summing wall times would charge a separate command buffer
+and wait for every piece. Each control costs its median rounded down.
+A width costs the largest median across its full tile and all reachable
+masked tails, rounded up. On the full tile, and wherever that price would
+beat the control split, both GPU and wall time must improve in every pair
+and their median gains must exceed their respective noise. Otherwise the
+width drops out. The full tile always counts because the planner can put it
+ahead of a cheaper tail, even at a price that only ties its own split.
+The original planner keeps control on ties or missing rows.
+
+Dispatches in one batch can overlap on the GPU. A sum of single prices
+ignores that. The paired rows time whole submissions, but B is always one
+tile there. Only replay times a plan that combines several pieces.
+
+Only a fresh native run can issue `costs.json`. The check target recomputes
+the report and costs against the same host, build and shaders. Run it before
+reusing the file. Replay itself accepts plain JSON and cannot verify its
+origin. The host targets run one A/B pass per cell without timing and test
+the pricing rules with temporary synthetic records. They provide no measured
+prices. Validate any promising plan on held-out route skew and in a full
+prefill before drawing performance conclusions.
 
 ## Native checks and timing
 
