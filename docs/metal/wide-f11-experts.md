@@ -218,6 +218,10 @@ width drops out. The full tile always counts because the planner can put it
 ahead of a cheaper tail, even at a price that only ties its own split.
 The original planner keeps control on ties or missing rows.
 
+Dispatches in one batch can overlap on the GPU. A sum of single prices
+ignores that. The paired rows time whole submissions, but B is always one
+tile there. Only replay times a plan that combines several pieces.
+
 Only a fresh native run can issue `costs.json`. The check target recomputes
 the report and costs against the same host, build and shaders. Run it before
 reusing the file. Replay itself accepts plain JSON and cannot verify its
