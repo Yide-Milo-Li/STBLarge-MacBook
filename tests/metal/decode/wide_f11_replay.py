@@ -102,7 +102,8 @@ def extract(stream, output):
     # The routes give the size of each expert's group in a span, apart from
     # the encoder. Only a full batch can end inside a group, at most one each.
     groups = summary["jobs_per_expert"]
-    require(type(groups) is dict, "invalid routed expert groups")
+    require(type(groups) is dict and all(size.isascii() and size.isdecimal() and not size.startswith("0")
+                                         for size in groups), "invalid routed expert groups")
     groups = {integer(int(size), n): integer(v, jobs) for size, v in groups.items()}
     require(sum(size * v for size, v in groups.items()) == jobs and longest <= max(groups) and
             sum((size + 8 * k - 1) // (8 * k) * v for size, v in groups.items()) <= runs
