@@ -89,8 +89,13 @@ void storage() {
         for (uint32_t n : {9u, 15u, 16u, 17u, 63u, 64u, 65u, 775u, 776u, 777u, 1080u, 1081u}) {
             const auto exact = charge(n, packed);
             const auto previous = enumerate(n, n - 1, 0);
-            require(plan(n, exact, {n, 0}) == n && plan(n, exact - 1, {n, 0}) == previous,
-                    "incorrect allocation at a byte boundary");
+            // Either setting alone charges the job table. This tail target never shortens a span.
+            for (PrefillSpanLimits limits : {PrefillSpanLimits{n, 0}, PrefillSpanLimits{0, UINT32_MAX}})
+                require(plan(n, exact, limits) == n && plan(n, exact - 1, limits) == previous,
+                        "incorrect allocation at a byte boundary");
+            // Without a limit, a split span keeps the documented cost and leaves the job table out.
+            const uint64_t control = packed ? exact : 18537 + 86200ull * n;
+            require(plan(n, control, {}) == n && plan(n, control - 1, {}) == previous, "default span boundary moved");
             require(plan(n + 1, exact, {n, 0}) == enumerate(n + 1, n, 0), "partial tile in a nonfinal span");
         }
         require(plan(33, 1, {24, 1}) == 0 && plan(33, budget, {15, 1}) == 0, "single-tile fallback lost");
