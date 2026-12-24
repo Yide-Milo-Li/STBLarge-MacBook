@@ -5,6 +5,9 @@
 #include "metal/compute/validate.h"
 #include "models/qwen4_moe/metal/forward_routes.h"
 #include "models/qwen4_moe/metal/gated_residual.h"
+#ifdef STBL_WIDE_GDN_SCHEDULE
+#include "models/qwen4_moe/metal/wide_gdn_schedule.h"
+#endif
 
 namespace stbl::models::qwen4_moe::metal {
 
@@ -97,8 +100,14 @@ bool gdn_columns_layout(const ModelShape &s, GdnLayout &out, ComputeError &err) 
     return ok;
 }
 
+#ifdef STBL_WIDE_GDN_SCHEDULE
+static bool encode_columns(const Dispatcher &d, CommandBatch &batch, const ModelShape &s, const GdnView &view,
+                           uint32_t columns, bool projected, ComputeError &err) {
+#else
 bool encode_gdn_columns(const Dispatcher &d, CommandBatch &batch, const ModelShape &s, const GdnView &view,
                         uint32_t columns, ComputeError &err) {
+    constexpr bool projected = false;
+#endif
     if (!columns || columns > kForwardWidth) return refuse(err, "columns", "GDN takes 1..8 positions");
     Layout l;
     if (!check_view(s, view, l, err)) return false;
@@ -116,8 +125,8 @@ bool encode_gdn_columns(const Dispatcher &d, CommandBatch &batch, const ModelSha
     auto project = [&](uint32_t rows, DeviceSpan weights, uint64_t offset) {
         return encode_projection_columns(d, batch, {rows, s.hidden, weights, view.x, scratch(offset), {}}, columns, err);
     };
-    if (!project(ch, w.qkv, a.qkv) || !project(v, w.z, a.z) || !project(vh, w.a, a.a) || !project(vh, w.b, a.b))
-        return false;
+    if (!projected && (!project(ch, w.qkv, a.qkv) || !project(v, w.z, a.z))) return false;
+    if (!project(vh, w.a, a.a) || !project(vh, w.b, a.b)) return false;
 
     const RecParams rec = recurrence(s, view, columns);
     const ConvParams conv{ch, rec.row, columns};
@@ -178,8 +187,20 @@ bool encode_gdn_columns(const Dispatcher &d, CommandBatch &batch, const ModelSha
     };
     if (!d.encode_kernel(batch, kQwen4Library, "qw_gdn_output", out_args, 6, &output, sizeof output,
                          {columns * vh, dim}, err)) return false;
-    return encode_projection_columns(d, batch, {s.hidden, v, w.out, scratch(a.gated), view.out, {}}, columns, err);
+    return projected || encode_projection_columns(d, batch, {s.hidden, v, w.out, scratch(a.gated), view.out, {}}, columns, err);
 }
+
+#ifdef STBL_WIDE_GDN_SCHEDULE
+bool encode_gdn_columns(const Dispatcher &d, CommandBatch &batch, const ModelShape &s, const GdnView &view,
+                        uint32_t columns, ComputeError &err) {
+    return encode_columns(d, batch, s, view, columns, false, err);
+}
+
+bool detail::encode_projected_gdn_columns(const Dispatcher &d, CommandBatch &batch, const ModelShape &s,
+                                          const GdnView &view, uint32_t columns, ComputeError &err) {
+    return encode_columns(d, batch, s, view, columns, true, err);
+}
+#endif
 
 bool encode_gdn_fold(const Dispatcher &d, CommandBatch &batch, const ModelShape &s, const GdnView &view,
                      uint32_t keep, ComputeError &err) {
