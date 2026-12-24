@@ -183,6 +183,46 @@ void compare(const Case &c) {
 #else
 std::unique_ptr<Dispatcher> dispatcher;
 
+bool encode_rows(CommandBatch &batch, const DeviceBuffer &span, const Case &c, ComputeError &err) {
+    auto v = c.view();
+    for (; v.first < c.end; v.first += kPrefillReduceRows) {
+        v.end = std::min(c.end, v.first + kPrefillReduceRows);
+        if (!encode_prefill_reduce(*dispatcher, batch, span, v, err)) return false;
+    }
+    return true;
+}
+
+void refuse_batch() {
+    Case c(66, 8, 3, 65, false);
+    DeviceBuffer span;
+    ComputeError err;
+    auto &d = *dispatcher;
+    if (!d.alloc_shared(c.span.bytes, span, err)) throw std::runtime_error(err.format());
+    std::memcpy(span.contents(), c.data.data(), c.span.bytes);
+    {
+        CommandBatch batch;
+        if (!d.begin_batch(batch, err)) throw std::runtime_error(err.format());
+        c.routes.back().top_k = 0;
+        require(!encode_rows(batch, span, c, err) && err.field == "top_k" && batch.dispatches() == 1,
+                "expected the tail to fail after one valid dispatch");
+        c.routes.back().top_k = c.s.top_k;
+    }
+    require(!std::memcmp(span.contents(), c.data.data(), c.span.bytes), "abandoned batch wrote its first rows");
+
+    // Hold only the tail in flight. The second dispatch must participate in
+    // the commit ledger, and refusal must leave the first 64 rows untouched.
+    auto tail = c.view();
+    tail.first = tail.end - 1;
+    CommandBatch busy, batch;
+    if (!d.begin_batch(busy, err) || !encode_prefill_reduce(d, busy, span, tail, err) || !d.commit(busy, err) ||
+        !d.begin_batch(batch, err) || !encode_rows(batch, span, c, err)) throw std::runtime_error(err.format());
+    require(batch.dispatches() == 2 && !d.commit(batch, err) && err.field == "in_flight" && !batch.in_flight(),
+            "expected overlapping tail to refuse the whole submission");
+    GemvTiming timing;
+    if (!d.wait(busy, timing, err)) throw std::runtime_error(err.format());
+    require(!std::memcmp(span.contents(), c.data.data(), 2 * c.out(tail.first)), "refused batch wrote its first rows");
+}
+
 void compare(const Case &c) {
     auto &d = *dispatcher;
     ComputeError err;
@@ -195,7 +235,7 @@ void compare(const Case &c) {
         CommandBatch batch;
         if (!d.begin_batch(batch, err)) throw std::runtime_error(err.format());
         if (fused) {
-            if (!encode_prefill_reduce(d, batch, span, c.view(), err)) throw std::runtime_error(err.format());
+            if (!encode_rows(batch, span, c, err)) throw std::runtime_error(err.format());
         } else {
             for (auto i = c.first; i < c.end; ++i) {
                 WeightedSumView sum;
@@ -221,7 +261,8 @@ void compare(const Case &c) {
         }
         GemvTiming timing;
         if (!d.commit(batch, err) || !d.wait(batch, timing, err)) throw std::runtime_error(err.format());
-        require(timing.dispatches == (fused ? 1u : 2 * (c.end - c.first)), "wrong dispatch count");
+        const uint32_t rows = c.end - c.first;
+        require(timing.dispatches == (fused ? (rows + 63) / 64 : 2 * rows), "wrong dispatch count");
         const auto *words = static_cast<uint16_t *>(span.contents());
         return Words(words, words + c.data.size());
     };
@@ -238,6 +279,7 @@ int main(int argc, char **argv) try {
     ComputeError err;
     if (!Dispatcher::create(argv[1], "", dispatcher, err) ||
         !dispatcher->load_library(kPrefillReduceLibrary, argv[2], err)) throw std::runtime_error(err.format());
+    refuse_batch();
 #else
     (void)argc;
     (void)argv;
@@ -248,6 +290,11 @@ int main(int argc, char **argv) try {
         // must leave the following output row and every other field alone.
         for (uint32_t n = 1; n <= 64; ++n) compare(Case(66, (n - 1) % 8 + 1, 3, n, packed));
         for (uint32_t n : {1u, 63u, 64u}) compare(Case(2048, 8, 64, n, packed));
+#ifdef STBL_PREFILL_REDUCE_DEVICE
+        // Each dispatch needs its own weights and offsets even when the last
+        // argument block declares a single row.
+        for (uint32_t n : {65u, 129u, 512u}) compare(Case(66, 8, 3, n, packed));
+#endif
     }
     std::cout << "PASS prefill reduction, both layouts, 1..64 rows, 1..8 ranks and range checks\n";
     return 0;
