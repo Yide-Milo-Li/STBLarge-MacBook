@@ -40,3 +40,25 @@ replay-wide-f11-host: $(BUILD)/test_wide_f11_host
 bench-wide-f11-replay: $(BUILD)/test_wide_f11
 replay-wide-f11-host bench-wide-f11-replay:
 	python3 -B $(TEST)/wide_f11_replay.py --trace "$(TRACE)" $(if $(COSTS),--costs "$(COSTS)") "$<" $(WIDE_F11_ARGS)
+
+.PHONY: test-wide-f11-calibration test-wide-f11-calibration-sanitize calibrate-wide-f11 check-wide-f11-calibration
+test-wide-f11-calibration: $(BUILD)/test_wide_f11_host
+test-wide-f11-calibration-sanitize: $(BUILD)/san_wide_f11_host
+test-wide-f11-calibration test-wide-f11-calibration-sanitize:
+	python3 -B $(TEST)/test_wide_f11_calibration.py "$<" $(WIDE_F11_ARGS)
+
+# Rebuild for each native session. Keep the revision in the executable so a
+# different checkout cannot silently reuse it for a new set of measurements.
+WIDE_F11_CAL := $(BUILD)/calibrate_wide_f11
+WIDE_F11_NATIVE := $(WIDE_F11_FLAGS) -fobjc-arc
+calibrate-wide-f11: | $(BUILD)
+	test -n "$(CALIBRATION)"
+	$(CXX) $(WIDE_F11_NATIVE) -DSTBL_WIDE_F11_CALIBRATION_REVISION=\"$$(git rev-parse --verify HEAD)\" \
+	    $(WIDE_F11_SRC) $(WIDE_F11_MODEL)/wide_f11_dispatch.mm -framework Foundation -framework Metal -o "$(WIDE_F11_CAL)"
+	python3 -B $(TEST)/wide_f11_calibration.py measure --out "$(CALIBRATION)" --flags="$(WIDE_F11_NATIVE)" \
+	    "$(WIDE_F11_CAL)" $(WIDE_F11_ARGS)
+
+check-wide-f11-calibration:
+	test -n "$(CALIBRATION)"
+	python3 -B $(TEST)/wide_f11_calibration.py check --out "$(CALIBRATION)" --flags="$(WIDE_F11_NATIVE)" \
+	    "$(WIDE_F11_CAL)" $(WIDE_F11_ARGS)
