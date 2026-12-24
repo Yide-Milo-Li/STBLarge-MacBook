@@ -121,7 +121,10 @@ commit to completion and `gpu_s` is the command buffer's GPU interval.
 
 `setup_s` covers scratch planning and allocation. `with_setup_s` adds it
 to the stage interval. `guard_s` reports the test fill, including any
-first-touch cost. `total_s` includes all three intervals. Fixture creation,
-state reset and byte comparisons are outside these measurements.
+first-touch cost. `total_s` includes all three intervals. Every sample
+allocates new scratch, so `elapsed_s` and `commit_s` also contain the
+GPU's first use of that buffer. Compare `scratch_bytes` before reading a
+small difference as kernel time. Fixture creation, state reset and byte
+comparisons are outside these measurements.
 Discard runs with any failed check or memory pressure. A production
 decision also needs native parity and improvement on an untraced prompt.
