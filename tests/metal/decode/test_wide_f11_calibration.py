@@ -224,6 +224,17 @@ class Calibration(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             cal.check(args)
 
+    def test_refused_host_leaves_no_directory(self):
+        # A refusal before launch has no evidence to keep. The same path must
+        # work once the cause is gone.
+        args = Namespace(runner=self.runner, flags="fixture", out=Path(self.tmp.name) / "refused")
+        for change in (dict(power="unknown"), dict(thermal_warning=None), dict(thermal_warning=True),
+                       dict(processes_listed=False), dict(local_changes=None), dict(revision=None), dict(chip="Intel")):
+            with self.subTest(change=change), patch.object(cal.suite, "host", lambda _: dict(host(_), **change)):
+                with self.assertRaises((ValueError, TypeError, AttributeError)):
+                    cal.measure(args)
+                self.assertFalse(args.out.exists())
+
     @patch.object(cal.suite, "host", host)
     def test_failures_keep_raw_without_prices(self):
         for i, record in enumerate((health(), dict(health(), exit=75), dict(health(), busy=["other"]))):

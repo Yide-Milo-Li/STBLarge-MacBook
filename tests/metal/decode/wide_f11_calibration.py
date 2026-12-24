@@ -225,8 +225,8 @@ def results(out, manifest, attempt):
 
 def measure(args):
     out = args.out
-    out.mkdir(parents=True, exist_ok=False)
     manifest = identity(args, uuid.uuid4().hex)
+    out.mkdir(parents=True, exist_ok=False)
     tag = suite.digest(manifest)
     suite.write(out / "manifest.json", manifest)
     attempt = {"manifest": tag}
