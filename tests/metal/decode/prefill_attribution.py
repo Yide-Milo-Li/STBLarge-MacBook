@@ -94,8 +94,11 @@ class Capture:
                 sum(count(n, 1) for n in counts.values()) == count(row["dispatches"], 1),
                 f"submission {seq}: wrong stages or dispatches")
         require(not count(row["retry"], 0, 1) or "routed" in stages, "retry without a lease")
-        require(not row["qsa_select_us"] or (phase == "dense" and layer_type == "qsa" and
-                                             part != 1 and not parallel), "unexpected host QSA selection")
+        # The host selects before a whole tile or between the halves of a split.
+        # A chunked single position does it inside the encoder, without a timer.
+        selects = (phase == "dense" and layer_type == "qsa" and part != 1 and not parallel and
+                   (part == 2 or rows > 1 or self.capacity > 0))
+        require(bool(row["qsa_select_us"]) == selects, "wrong host QSA selection")
         values = dict(submissions=1, dispatches=row["dispatches"], retries=row["retry"],
                       **{key: number(row[key]) for key in TIMES})
         # Bucket by inclusive causal lengths. Keep work crossing a boundary together,

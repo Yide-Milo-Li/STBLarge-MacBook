@@ -48,8 +48,9 @@ def capture(n=11, *, chunked=False, mtp=True, parallel=False, start=2042):
             add("dense", p, width, front, 1, routed_layer=0 if chunked else -1, part=1)
             add("dense", p, width, "qsa exit router_shared", 1, part=2, qsa_select_us=1)
         else:
+            # A chunked single position selects inside its encoder, without a timer.
             add("dense", p, width, front + " exit router_shared", 1, routed_layer=0 if chunked else -1,
-                parallel=int(parallel), qsa_select_us=int(not parallel))
+                parallel=int(parallel), qsa_select_us=int(not parallel and (width > 1 or not chunked)))
 
     draft(base, size)
     blocks = [(start + i, min(8, n - i)) for i in range(0, n, 8)]
@@ -152,6 +153,21 @@ class Attribution(unittest.TestCase):
                 broken = deepcopy(raw)
                 next(r for r in broken if r["phase"] == phase)[key] = value
                 self.read(broken)
+
+    def test_selection_time_identifies_the_path(self):
+        # Below the index budget, no other field shows that QSA ran in parallel.
+        for chunked in (False, True):
+            raw = capture(9, chunked=chunked, parallel=True, start=1000)
+            self.read(raw)
+            with self.subTest(chunked=chunked), self.assertRaisesRegex(ValueError, "host QSA selection"):
+                self.read([dict(r, parallel=0) if "parallel" in r else r for r in raw])
+        # Move the time to a record that has none. The summary still agrees.
+        for source, target in ((dict(part=2), dict(part=1)), (dict(layer=1, rows=8), dict(layer=1, rows=1))):
+            raw = capture(9 if "rows" in target else 11, chunked=True)
+            a, b = (next(r for r in raw if want.items() <= r.items()) for want in (source, target))
+            a["qsa_select_us"], b["qsa_select_us"] = b["qsa_select_us"], a["qsa_select_us"]
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "host QSA selection"):
+                self.read(raw)
 
     def test_stale_summary_and_split(self):
         for key in ("retries", "tiles", "spans", "mtp_positions", "qsa_select_us", "routed_batches",
