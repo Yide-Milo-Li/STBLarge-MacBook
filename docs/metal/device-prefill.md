@@ -24,7 +24,7 @@ The [`test-prefill-pipeline` target](../../tests/metal/decode/test_prefill_pipel
 
 ## Space and recovery
 
-`STBL_METAL_LAYER_PREFILL_BYTES` sets the extra span budget in unsigned decimal bytes. The default is 64 MiB. It covers the shared buffer, route selections, expert groups, position/rank pairs and the scheduler's membership table. The existing tile buffers, cache, persistent history and state, fixed-size dispatch temporaries and allocator overhead are outside that budget. The same storage serves all layers. A span that ends before the prompt ends takes a whole number of eight-position tiles.
+`STBL_METAL_LAYER_PREFILL_BYTES` sets the extra span budget in unsigned decimal bytes. The default is 64 MiB. It covers the shared buffer, route selections, expert groups, position/rank pairs and the scheduler's membership table. The existing tile buffers, cache, persistent history and state, fixed-size dispatch temporaries and allocator overhead are outside that budget. The same storage serves all layers. A span that ends before the prompt ends takes a whole number of eight-position tiles. [Span limits](prefill-span.md) can shorten the spans within this budget.
 
 If the budget cannot hold a span longer than one tile or the initial buffer allocation fails, the decoder uses chunked prefill before committing the previous block. Zero disables the pass. Invalid byte counts fail before consuming input. Once the pass starts, a failure stops decoding until reset or state restore. If a submission loses its completion notification, the decoder retains the buffer, quarantines the lease that submission could read and requires a reopen.
 
