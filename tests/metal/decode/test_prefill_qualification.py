@@ -176,7 +176,7 @@ class Qualification(unittest.TestCase):
         self.assertFalse(result["default_qualified"])
         missed = dict(n=4096, context=8192, mix="code", mtp=True, budget=64 << 20)
         for directory in (self.first, self.repeat):
-            edit(directory, lambda r, m: r["prefill"].update(seconds=90)
+            edit(directory, lambda r, m: r["prefill"].update(seconds=90 + r["seq"] / 100)
                  if r["job"]["case"] == missed and r["job"]["arm"] == "B" else None)
         group, = tool.report(self.first, repeat=self.repeat, parity=self.parity)["coverage"]
         self.assertFalse(group["primary_50_tokens_s"])
@@ -285,6 +285,23 @@ class Qualification(unittest.TestCase):
                 result = tool.report(self.first, repeat=self.repeat)
                 self.assertEqual(result["status"], "failed", result["reasons"])
                 self.assertFalse(result["cases"])
+
+    def test_copied_workers(self):
+        session(self.first, "a")
+        rows = [suite.load(self.first / f"{i:03}.json") for i in range(4)]
+        session(self.repeat, "b")
+        session(self.parity, "c", mode="parity")
+        self.assertEqual(tool.report(self.first, repeat=self.repeat, parity=self.parity)["status"], "promising")
+        for directory, order in ((self.repeat, (0, 1, 2, 3)), (self.repeat, (3, 2, 1, 0)), (self.first, (0, 1, 1, 0))):
+            with self.subTest(directory=directory.name, order=order):
+                session(self.first, "a")
+                session(self.repeat, "b")
+                # Keep the labels of the new slot and take the measurements from another one.
+                edit(directory, lambda r, m: r.update({k: v for k, v in rows[order[r["seq"]]].items()
+                                                       if k not in ("seq", "pid", "job", "manifest")}))
+                result = tool.report(self.first, repeat=self.repeat, parity=self.parity)
+                self.assertEqual(result["status"], "failed")
+                self.assertIn("duplicate timing worker", result["reasons"][0])
 
     def test_trace_and_cli(self):
         for directory, mode in zip((self.first, self.repeat, self.parity, self.trace),

@@ -119,16 +119,17 @@ def match_calls(reference, rows, role):
                 sum(pf["delta"]["main"]) == sum(other["delta"]["main"]) and
                 all(row[w][k] == expected[w][k] for w in ("first", "steady") for k in ("tokens", "next")),
                 f"{role} outputs, settings, spans or lookups differ")
-        if role == "repeat":
-            # Relabelling a worker or changing its PID cannot produce a new observation.
-            original = reference[row["seq"]]
-            require(dict(row, manifest=original["manifest"], pid=original["pid"]) != original,
-                    "duplicate timing worker across sessions")
+
+
+def observation(row):
+    """Identify the measurements of a worker without the labels of its session, process and slot."""
+    job = {k: v for k, v in row["job"].items() if k != "index"}
+    return suite.digest(dict(row, job=job, manifest=None, pid=None, seq=None))
 
 
 def sessions(first, repeat=None, parity=None, trace=None, revision=None, library=None):
     directories = dict(first=first, repeat=repeat, parity=parity, trace=trace)
-    evidence = {}
+    evidence, observed = {}, set()
     for role, directory in directories.items():
         if directory is None:
             continue
@@ -154,6 +155,12 @@ def sessions(first, repeat=None, parity=None, trace=None, revision=None, library
             first_rows = rows
         else:
             match_calls(first_rows, rows, role)
+        if mode == "time":
+            # A copied worker adds no observation, even in another ABBA slot, and can shrink the noise.
+            for row in rows:
+                key = observation(row)
+                require(key not in observed, "duplicate timing worker")
+                observed.add(key)
         evidence[role] = dict(session=manifest["session"], manifest_sha256=suite.digest(manifest),
                               attempts_sha256=suite.digest(attempts), library=manifest["build"]["library"])
         if role == "first":

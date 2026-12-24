@@ -42,7 +42,8 @@ budget, slots and CRC. JSON includes raw timings in acquisition order,
 main and draft misses, span statistics, model open, open-to-token time,
 process peak RSS and VM changes. OS file cache state remains uncontrolled.
 The checker also records session IDs and hashes of the parsed manifests
-and attempts. It rejects copied workers and repeated session IDs. The
+and attempts. It rejects repeated session IDs and timing workers copied
+with new labels, in the same or another ABBA slot. The
 profile format has no acquisition timestamps to prove how far apart two
 sessions ran.
 
