@@ -10,6 +10,7 @@
 #include "models/qwen4_moe/metal/gdn_columns.h"
 #include "models/qwen4_moe/metal/mtp_decoder.h"
 #include "models/qwen4_moe/metal/ple_columns.h"
+#include "models/qwen4_moe/metal/prefill_reduce.h"
 #include "models/qwen4_moe/metal/prefill_storage.h"
 #include "models/qwen4_moe/metal/prefill_trace.h"
 #include "models/qwen4_moe/metal/qsa_columns.h"
@@ -53,6 +54,13 @@ uint64_t layer_prefill_budget() {
     return bytes;
 }
 
+bool use_fused_prefill_reduce(const Dispatcher &dispatcher) {
+    if (!fused_reduce_requested()) return false;
+    if (dispatcher.library_sha256(kPrefillReduceLibrary).empty())
+        throw std::runtime_error("set STBL_METAL_PREFILL_FUSED_REDUCE=1 before opening the model");
+    return true;
+}
+
 class LayerPrefill {
 public:
     LayerPrefill(Qwen4Decoder &decoder, DecodeTokenReport &report, uint32_t pool_slots)
@@ -69,6 +77,7 @@ private:
     DecodeTokenReport &stats;
     const uint32_t pool;
     const bool pipeline;
+    bool fused_reduce = false;
     const uint64_t vec, streams, inj;
     uint32_t capacity = 0, layer = 0;
     uint64_t res = 0, coeff = 0, x = 0, shared = 0, gate = 0, out = 0, ranks = 0;
@@ -109,6 +118,7 @@ bool LayerPrefill::reserve(uint32_t count, uint64_t budget) {
     storage = prefill_storage(s, rank, count, budget, flag && !std::strcmp(flag, "1"));
     capacity = storage.capacity;
     if (!capacity) return false;
+    fused_reduce = use_fused_prefill_reduce(d.disp_);
     uint64_t bytes = 0;
     const auto take = [&](uint64_t width) {
         const auto offset = bytes;
@@ -428,6 +438,14 @@ void LayerPrefill::experts() {
 }
 
 void LayerPrefill::reduce(uint32_t first, uint32_t end) {
+    if (fused_reduce) {
+        submit([&](CommandBatch &batch, ComputeError &err) {
+            STBL_PREFILL_OBSERVE(trace->mark(batch, "fused_reduce"));
+            const PrefillReduceView view{s, storage, routes, first, end, ranks, gate, shared, out};
+            return encode_prefill_reduce(d.disp_, batch, span, view, err);
+        });
+        return;
+    }
     submit([&](CommandBatch &batch, ComputeError &err) {
         STBL_PREFILL_OBSERVE(trace->mark(batch, "reduce"));
         for (uint32_t i = first; i < end; ++i) {
@@ -545,9 +563,8 @@ bool LayerPrefill::run(const int *tokens, uint32_t count, uint64_t budget, int &
                 d.position_ = base;
                 experts();
                 // Reduction reads only span storage, independent of tile state.
-                constexpr uint32_t batch_rows = kForwardWidth * kMaxRoutedExperts;
-                for (uint32_t first = 0; first < n; first += batch_rows)
-                    reduce(first, std::min(first + batch_rows, n));
+                for (uint32_t first = 0; first < n; first += kPrefillReduceRows)
+                    reduce(first, std::min(first + kPrefillReduceRows, n));
             }
             d.position_ = base;
             const auto prediction = head(tokens, n, count == n, bounded);

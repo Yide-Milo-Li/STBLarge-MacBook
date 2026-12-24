@@ -380,6 +380,7 @@ check3:
 	python3 -B $(TEST)/run_suite_session.py check "$(FULL_SESSION)" --require-valid-timing
 
 include $(TEST)/layer_prefill.mk
+include $(TEST)/prefill_reduce.mk
 include $(TEST)/prefill.mk
 include $(TEST)/forward_f11_columns.mk
 include $(TEST)/dense_host.mk
