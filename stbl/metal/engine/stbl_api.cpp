@@ -299,6 +299,7 @@ void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, 
     }
     const auto budget = feed == Feed::Prefill && n > int(kForwardWidth) && !m->dump && !m->dump_routes
                             ? layer_prefill_budget() : 0;
+    if (budget) use_fused_prefill_reduce(*m->disp);
     const bool verified = feed == Feed::Verify && size_t(n) == m->proposed.size() &&
                           std::equal(m->proposed.begin(), m->proposed.end(), tokens);
     m->proposed.clear();

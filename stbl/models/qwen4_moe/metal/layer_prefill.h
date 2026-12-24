@@ -7,6 +7,9 @@ namespace stbl::models::qwen4_moe::metal {
 // The additional span storage, independent of the decoder's existing tile buffers.
 uint64_t layer_prefill_budget();
 
+// The ABI checks this before discarding a pending verification block.
+bool use_fused_prefill_reduce(const stbl::metal::compute::Dispatcher &dispatcher);
+
 // False permits ordinary chunked prefill, before committing even a pending
 // verification suffix. Errors throw. Success leaves the last logits in row 0
 // and commits all positions, including the MTP successor rows.

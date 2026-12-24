@@ -14,6 +14,7 @@
 #include "models/qwen4_moe/metal/gated_residual_columns.h"
 #include "models/qwen4_moe/metal/gdn_columns.h"
 #include "models/qwen4_moe/metal/ple_columns.h"
+#include "models/qwen4_moe/metal/prefill_reduce.h"
 #include "models/qwen4_moe/metal/qsa_columns.h"
 #include "models/qwen4_moe/metal/mtp_decoder.h"
 
@@ -69,6 +70,8 @@ bool load_forward_libraries(Dispatcher &d, const std::string &dense_path, const 
     const auto model = dir(qwen_path);
     if (grouped &&
         !d.load_library(Dispatcher::kF11ColumnsLibrary, dir(dense_path) + "kernels_f11_columns.metal", err)) return false;
+    if (fused_reduce_requested() &&
+        !d.load_library(kPrefillReduceLibrary, model + "kernels_qwen4_prefill_reduce.metal", err)) return false;
     return load_column_libraries(d, dir(dense_path) + "kernels_columns.metal", model + "kernels_qwen4_columns.metal", err) &&
            d.load_library(kQwen4GdnColumnsLibrary, model + "kernels_qwen4_gdn_columns.metal", err) &&
            (!mtp || d.load_library("qwen4_mtp", model + "kernels_qwen4_mtp.metal", err));
