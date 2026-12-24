@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 
-from prefill_arms import SWITCHES, arm_settings, observed_settings
+from prefill_arms import arm_settings, observed_settings
 
 WIDTH = 8
 SAMPLE_SECONDS = 1.0  # between the supervisor's memory samples
@@ -200,9 +200,10 @@ def probe(path, ckpt, ids, case):
     os.environ.update(STBL_METAL_LAYER_PREFILL=str(int(bool(budget))), STBL_METAL_LAYER_PREFILL_BYTES=str(budget))
     os.environ.update(STBL_DSPARK=str(int(case["mtp"])), STBL_MTP_DRAFTS=str(WIDTH - 1),
                       STBL_METAL_PREFETCH_FILL=str(int(case["prefetch_fill"])))
-    for key in ("STBL_DUMP", "STBL_DUMP_ROUTES", "STBL_DRAFT_TOPK", "STBL_METAL_PREFILL_TRACE_FILE",
-                *SWITCHES.values()):
-        os.environ.pop(key, None)
+    # A default scan inherits the shell, including experiments outside the arm matrix.
+    for key in tuple(os.environ):
+        if key.startswith("STBL_METAL_PREFILL_") or key in ("STBL_DUMP", "STBL_DUMP_ROUTES", "STBL_DRAFT_TOPK"):
+            del os.environ[key]
     if "arm" in case:
         os.environ.update(arm_settings(case["arm"], budget))
     if not os.environ.get("STBL_METAL_ROOT"):

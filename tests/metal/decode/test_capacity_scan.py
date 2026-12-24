@@ -712,7 +712,9 @@ class ProbeTests(unittest.TestCase):
         lib.stbl_step_n.side_effect = verify
         lib.stbl_rollback.side_effect = rollback
         holds = []
-        experiments = ("STBL_METAL_PREFILL_BATCH_SWIGLU", "STBL_METAL_PREFILL_PIPELINE")
+        experiments = tuple("STBL_METAL_PREFILL_" + name for name in (
+            "BATCH_SWIGLU", "PIPELINE", "FUSED_REDUCE", "DIRECT_SPAN", "SPAN_CAP", "SHORT_TAIL",
+            "COALESCE_REDUCE", "TRACE_FILE"))
         with (patch.dict(os.environ, dict.fromkeys(experiments, "1"), STBL_DSPARK=str(int(not mtp))),
               patch.object(ct, "CDLL", return_value=lib),
               patch.object(probe.time, "sleep", side_effect=lambda seconds: holds.append((seconds, pos)))):
