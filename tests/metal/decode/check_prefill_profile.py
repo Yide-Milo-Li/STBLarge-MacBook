@@ -412,6 +412,8 @@ def confirm(out, repeat, parity_dir, *, mock=False):
         ref = suite.load(parity_dir / f"{i:03}.json")
         expected = ref["parity"][0]["prefill"]
         spans = {r["arm"]: r["prefill"]["stats"] for r in ref["parity"]}
+        require("arms" not in reference["plan"] or all(r["prefill"]["stats"] == spans[r["arm"]] for r in ref["parity"]),
+                "the live and restored parity calls used different spans")
         runs = first["runs"] + second["runs"]
         for j in range(4):
             left, right = [suite.load(d / f"{4*i+j:03}.json") for d in dirs[:2]]

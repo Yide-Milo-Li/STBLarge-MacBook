@@ -105,6 +105,16 @@ class Combinations(unittest.TestCase):
             self.assertEqual(diag["exposed_us"]["wait_us"], 6)
             self.assertEqual(diag["counts"]["direct_span_tiles"], 20480)
             self.assertEqual(case["change_B_minus_A_us"]["slot_wait_us"], 0)
+            # The live and restored calls of one arm must report the same spans.
+            raw, attempts = dirs[2] / "000.json", dirs[2] / "attempts.json"
+            data, rows = suite.load(raw), suite.load(attempts)
+            data["parity"][2]["prefill"]["stats"]["span_bytes"] -= 1
+            suite.write(raw, data)
+            rows[0]["json"] = suite.sha256_file(raw)
+            suite.write(attempts, rows)
+            with self.assertRaisesRegex(ValueError, "live and restored"):
+                compare.compare_profile(*dirs)
+            session(dirs[2], "parity", "c")
             manifest = suite.load(dirs[0] / "manifest.json")
             candidate = dict(build=manifest["build"], revision=manifest["host"]["revision"],
                              runs=[dict(host=manifest["host"], host_end=manifest["host"])])
