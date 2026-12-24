@@ -28,7 +28,7 @@ from collections import deque
 
 import numpy as np
 
-from run import VerifyCost
+from run import VerifyCost, before_stop
 
 
 def bind_lib(lib):
@@ -183,6 +183,12 @@ class Scheduler:
             self.finish(r, why)
         return why is not None
 
+    @staticmethod
+    def ends(r):
+        """The tokens that end r's generation, as serve.py's turn takes them: its eos ids, and its stop_token_ids unless its Choice is
+        lenient (stop strings are text: not here)."""
+        return r.eos_ids | (r.stopper.ids if r.stopper and not (r.choice is not None and r.choice.r) else frozenset())
+
     def accept(self, r, toks, n_d, leaf, depth, g, k_rows):
         """r's kept tokens of a verify forward (g: its columns' picks), its rollback; returns (keep, leaf kept)."""
         d = toks[1:1 + n_d]
@@ -211,6 +217,8 @@ class Scheduler:
         r.draft_avg = 0.9 * r.draft_avg + 0.1 * (t2 - t1)
         ld, lt = ctypes.c_int(0), ctypes.c_int(-1)
         leaf = self.lazy and lib.stbl_draft_leaf(m, ctypes.byref(ld), ctypes.byref(lt)) == 1
+        if (n_s := before_stop(d, n_d, self.ends(r))) < n_d or leaf and lt.value in self.ends(r):  # as serve.py
+            n_d, leaf = n_s, False
         toks = [r.out[-1]] + list(d)[:n_d] + ([lt.value] if leaf else [])
         p = self.pos(r.slot)
         arr, nx = (ctypes.c_int * len(toks))(*toks), (ctypes.c_int * len(toks))()
@@ -239,6 +247,7 @@ class Scheduler:
             d, conf = (ctypes.c_int * 8)(), (ctypes.c_float * 8)()
             t0 = time.time()
             n_d = self.check(lib.stbl_conc_draft(self.c, r.slot, r.out[-1], cap, d, conf, a / R, s, r.draft_avg))
+            n_d = before_stop(d, n_d, self.ends(r))  # the columns from an end token on go to the requests after it
             r.draft_avg = 0.9 * r.draft_avg + 0.1 * (time.time() - t0)
             rem -= n_d
             cols.append([r.out[-1]] + list(d)[:n_d])

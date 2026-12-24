@@ -906,6 +906,68 @@ def check_nodraft(ckpt):
     caught("nodraft.draft_called", isinstance(x, str) and "no draft head" in x, x[:80] if isinstance(x, str) else "no error")
 
 
+def check_stop_drafts(ckpt):
+    """No verify forward feeds a draft from an end token on (an eos id or a request's stop_token_ids; the scripted answers' drafts
+    run into the end token and past it, and every third round a draft is turned into the end token, which the model rejects), nor
+    a leaf then or one that is an end token; greedy and sampled outputs are those of verifying every draft and of one token a
+    forward."""
+    import serve
+    m = [{"role": "user", "content": "say it"}]
+    texts = ["ok", "alpha beta", "one two three four five", "x! y! z", "a b c d e f g h i j"]
+    cases = [({"messages": m, "max_tokens": 60}, t) for t in texts] + [
+        ({"messages": m, "max_tokens": 60, "stop_token_ids": [BASE + ord("!")]}, "x y! z"),
+        ({"messages": m, "max_tokens": 9}, "a b c d e f g h i j"),
+        ({"messages": m, "max_tokens": 60, "temperature": 0.7, "top_k": 20, "seed": 7}, None),
+        ({"messages": m, "max_tokens": 60, "temperature": 1.0, "seed": 3}, None),
+        ({"messages": m, "max_tokens": 60, "draft_accept_ratio": 0.3, "stop_token_ids": [BASE + ord("!")]}, None)]  # (lenient: its stop ids verified)
+
+    def run_case(req, text, leaf_every, drafts=True):
+        e = make_engine(ckpt)
+        e.fake.leaf_every = leaf_every
+        if not drafts:
+            e.fake.max_drafts = 0
+        script(e, text)
+        ends = FakeTok.eos_ids | (set() if req.get("draft_accept_ratio") else set(req.get("stop_token_ids", [])))
+        fed, n, dropped = [], [0], [0]  # dropped: forwards without the leaf the round hung
+        draft0, step0 = e.lib.stbl_draft_auto, e.lib.stbl_step_n
+
+        def draft(mm, token, d, conf, a, s, ds):  # every third round: draft 1 the end token, and a leaf's token the end token
+            nd = draft0(mm, token, d, conf, a, s, ds)
+            n[0] += 1
+            if n[0] % 3 == 0 and nd >= 3:
+                d[1] = EOS
+            if n[0] % 3 == 1 and e.fake.leaf:
+                e.fake.leaf = e.fake.leaf[:2] + (EOS,) + e.fake.leaf[3:]
+            return nd
+
+        def step(mm, arr, k, logits, nx):
+            fed.append([arr[j] for j in range(k)])
+            lf = e.fake.leaf
+            dropped[0] += bool(lf and lf[0] == len(e.fake.seq) and lf[3] != k - 1)
+            return step0(mm, arr, k, logits, nx)
+        e.lib.stbl_draft_auto, e.lib.stbl_step_n = draft, step
+        o, _ = chat(e, req)
+        return o, sum(any(t in ends for t in f[1:]) for f in fed), len(fed), dropped[0]
+
+    res = []
+    for req, text in cases:
+        for lf in (0, 2):
+            a = run_case(req, text, lf)
+            one = run_case(req, text, lf, drafts=False)
+            keep = serve.before_stop
+            serve.before_stop = lambda d, n_d, stop: n_d  # counter-example: every draft the rule gives verified
+            try:
+                b = run_case(req, text, lf)
+            finally:
+                serve.before_stop = keep
+            res.append((a[0] == b[0] and (a[0] == one[0] or "draft_accept_ratio" in req), a[1], b[1], a[2], b[2], a[3]))
+    say("stop_drafts.none_fed", all(r[1] == 0 for r in res) and sum(r[5] for r in res) > 0,
+        f"{len(res)} runs (without / with leaves): forwards feeding an end token or past it {[r[1] for r in res]}; leaves not fed {[r[5] for r in res]}")
+    say("stop_drafts.same_tokens", all(r[0] for r in res), f"= every draft verified = one token a forward (lenient: the first) {[r[0] for r in res]}; "
+        f"forwards {[r[3] for r in res]} (every draft verified {[r[4] for r in res]})")
+    caught("stop_drafts.all_verified", sum(r[2] for r in res) > 0, f"every draft verified: forwards feeding an end token or past it {[r[2] for r in res]}")
+
+
 def Sampler_of(req):
     import serve
     return serve.Sampler.of(req)
@@ -2465,7 +2527,12 @@ def check_lenient(ckpt):
     caught("lenient.before_exact_leaf", not rounds_good, f"lenient {n}")
     tok_ok, rounds_good, n = lenient_run(0.3, None, EosNear)
     say("lenient.end_token_refused", tok_ok and rounds_good, f"the end token always second, 0.2 below the top: lenient {n}")
-    tok_ok, _, n = swap("loose", lambda self, row, t, state: float(row[t]) >= float(row.max()) + self.ln_r, lambda: lenient_run(0.3, None, EosNear))
+    keep_bs = serve.before_stop
+    serve.before_stop = lambda d, n_d, stop: n_d  # (an end-token draft is otherwise not verified at all: the check needs it verified)
+    try:
+        tok_ok, _, n = swap("loose", lambda self, row, t, state: float(row[t]) >= float(row.max()) + self.ln_r, lambda: lenient_run(0.3, None, EosNear))
+    finally:
+        serve.before_stop = keep_bs
     caught("lenient.end_token", not tok_ok, f"end tokens not refused: lenient {n}")
 
 
@@ -5918,7 +5985,7 @@ def main():
     groups = {"p1": check_p1, "p2": check_p2, "ckpt": check_ckpt, "p3": check_p3, "sample": check_sampling, "io": check_stream_io,
               "tools": check_tools, "defaults": check_defaults, "limits": check_limits, "stop": check_stop, "misc": check_misc, "p4": check_p4, "shift": check_shift,
               "lenient": check_lenient, "light": check_light, "json_cut": check_json_cut,
-              "fastpick": check_fastpick, "sample_gpu": check_sample_gpu, "noleaf": check_noleaf, "nodraft": check_nodraft, "forced": check_forced,
+              "fastpick": check_fastpick, "sample_gpu": check_sample_gpu, "noleaf": check_noleaf, "nodraft": check_nodraft, "stop_drafts": check_stop_drafts, "forced": check_forced,
               "procs": check_procs, "budget": check_budget, "think_cut": check_think_cut, "cmpl_lp": check_cmpl_lp,
               "prefill": check_prefill, "choice": check_choice, "strict_obj": check_strict_obj,
               "responses": check_responses, "anthropic": check_anthropic, "marks": check_marks, "metrics": check_metrics, "slots": check_slots,
