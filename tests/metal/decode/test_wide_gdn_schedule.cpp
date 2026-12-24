@@ -246,6 +246,18 @@ struct Fixture {
         wrong.value_heads = UINT32_MAX;
         REQUIRE(!plan_wide_gdn_stage(wrong, 16, 16, true, p, err) && err.field == "shape" && !p.scratch_bytes);
 #ifdef STBL_GDN_STAGE_SIM
+        // Metal's dispatcher never reports these settings. The projection has
+        // its own check, but only after the stage has encoded every entry.
+        auto &lanes = const_cast<DeviceCapabilities &>(d.device_caps()).thread_execution_width;
+        auto &fast_math = const_cast<CompilerSettings &>(d.compiler_settings()).fast_math_enabled;
+        for (uint32_t tile : {0u, 32u}) {
+            lanes = 16;
+            reject(test, "device", 32, tile);
+            lanes = 32;
+            fast_math = true;
+            reject(test, "device", 32, tile);
+            fast_math = false;
+        }
         REQUIRE(stage_sim::starts == starts);
         using stage_sim::Fault;
         stage_sim::fault = Fault::Allocation;
