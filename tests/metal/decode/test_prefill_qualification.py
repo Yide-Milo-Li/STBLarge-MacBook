@@ -365,6 +365,19 @@ class Qualification(unittest.TestCase):
         result = tool.report(self.first, latency=[self.write(app_reports(self.first))])
         self.assertIn("for sessions, cancel.", "\n".join(result["reasons"]))
 
+    def test_application_regressions(self):
+        session(self.first, "a")
+        for key, slow in (("first_text_s", 3.9), ("ttft_s", 2.6), ("engine_ttft_s", 1.3)):
+            with self.subTest(key=key):
+                reports = app_reports(self.first)
+                for report in reports[1:3]:
+                    report["runs"][3]["turns"][0][key] = slow
+                result = tool.report(self.first, latency=[self.write(reports)])
+                self.assertTrue(result["latency"][0]["results"][3][key]["regression"])
+                self.assertIn(f"beyond noise in {key}.", "\n".join(result["reasons"]))
+                line, = (t for t in tool.readable(result) if "(regression)" in t)
+                self.assertIn(key, line)
+
     def test_capacity_observation(self):
         session(self.first, "a", "confirm")
         manifest = suite.load(self.first / "manifest.json")

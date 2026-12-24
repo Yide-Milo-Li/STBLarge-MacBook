@@ -15,6 +15,7 @@ import run_suite_session as suite
 
 SCHEMA = "stbl-metal-prefill-qualification-1"
 WINDOWS = ("first", "steady")
+APPLICATION = ("ttft_s", "engine_ttft_s", "first_text_s", "cancel_engine_s", "cancel_ready_s")
 EXTERNAL = [
     "Frozen policy, held-out output and state parity, and unmodified Checks 1-3 on both builds.",
     "Fault recovery, boundary cases, budget overrides and opt-out checks.",
@@ -123,7 +124,7 @@ def qualify(first, *, repeat=None, parity=None, trace=None, revision=None, libra
     apps = [evidence.application(paths, base, raw, used) for paths in latency]
     for app in apps:
         for turn in app["results"]:
-            for key in ("ttft_s", "engine_ttft_s", "first_text_s", "cancel_engine_s", "cancel_ready_s"):
+            for key in APPLICATION:
                 if key in turn and turn[key]["noise"] is not None:
                     turn[key].update(slowdown(turn[key]["seconds"]))
     repeated = repeat is not None and parity is not None
@@ -161,8 +162,11 @@ def qualify(first, *, repeat=None, parity=None, trace=None, revision=None, libra
     missing = [name for name in ("fresh", "sessions", "cancel") if not scenarios & {name, "all"}]
     if missing:
         reasons.append(f"Missing matched application ABBA diagnostics for {', '.join(missing)}.")
-    if any(turn.get("ttft_s", {}).get("regression") for app in apps for turn in app["results"]):
-        reasons.append("Instrumented first-token latency regressed beyond noise. Investigate before qualification.")
+    slower = [key for key in APPLICATION
+              if any(turn.get(key, {}).get("regression") for app in apps for turn in app["results"])]
+    if slower:
+        reasons.append(f"Instrumented application latency regressed beyond noise in {', '.join(slower)}. "
+                       "Investigate before qualification.")
     return dict(status=status, reasons=reasons, arms=arms, plan=plan, profile_schema=base["schema"],
                 revision=base["host"]["revision"], library=base["build"]["library"],
                 build_sha256=suite.digest(base["build"]), host_sha256=suite.digest(base["host"]),
@@ -227,11 +231,12 @@ def readable(result):
                "| instrumented diagnostics only")
         for turn in app["results"]:
             yield (f"  {turn['name']} {turn['case']}, {turn['new_tokens']} new, {turn['cached_tokens']} cached")
-            for key in ("ttft_s", "cancel_ready_s"):
-                if key in turn:
-                    t = turn[key]
+            for key in APPLICATION:
+                t = turn.get(key, {})
+                if t and (key in ("ttft_s", "cancel_ready_s") or t.get("regression")):
                     change = f", slowdown {t['median_slowdown']:.2%}, noise {t['noise']:.2%}" if "regression" in t else ""
-                    yield f"    {key} {t['median_A']:.4f} -> {t['median_B']:.4f}{change}"
+                    mark = " (regression)" if t.get("regression") else ""
+                    yield f"    {key} {t['median_A']:.4f} -> {t['median_B']:.4f}{change}{mark}"
     for reason in result["reasons"]:
         yield f"- {reason}"
     yield "Separate default checks still required"

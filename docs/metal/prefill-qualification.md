@@ -86,7 +86,9 @@ met while decode still regresses.
   policy. The reasons list the `fresh`, `sessions` and `cancel` scenarios that
   no group covers. Chat rendering changes the input IDs. The checker compares
   application outputs within the group and reports each turn separately.
-  Instrumented latency remains diagnostic.
+  A first-token, first-text or cancellation time that regresses beyond noise
+  appears in the reasons. Instrumented latency remains diagnostic and does not
+  change the status.
 
 The offline tests use synthetic reports on Windows and WSL. WSL also
 replayed four directories from the four-layer CPU simulator and withheld
