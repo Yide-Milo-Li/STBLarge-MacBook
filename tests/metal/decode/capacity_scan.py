@@ -12,11 +12,12 @@ import time
 
 from capacity_model import budget, estimate, read_model
 from capacity_probe import SAMPLE_SECONDS, WIDTH, validate_prefill
+from prefill_arms import arm_settings, check_library
 from vm_quiet import wait_for_vm_quiet
 
 CONTEXTS = (4096, 8192, 16384, 32768)
 REQUIRED = {"swapins", "swapouts", "swap_used_mb", "compressions", "pressure_level"}
-COMPLETE = ("fit", "short_probe", "simulated")  # valid runs. Only a fit answers whether the device holds the capacity.
+COMPLETE = ("fit", "short_probe", "simulated", "observed")
 
 
 def plan(args, model, config):
@@ -111,9 +112,11 @@ def check_result(row, data):
              not data["draft_rounds"] and not data["verified_proposals"]))
 
 
-def verify_pair(report, context, capacity, growth):
+def verify_pair(report, context, capacity, growth, *, arm=None):
     """Recheck one full-context pair offline, using the samples retained by the supervisor."""
-    if (report["schema_version"] not in (1, 2) or report["mode"] != "metal_abi" or report["platform"] != "darwin" or
+    versions = (3,) if arm else (1, 2)
+    if (report["schema_version"] not in versions or report.get("arm") != arm or
+            report["mode"] != "metal_abi" or report["platform"] != "darwin" or
             not re.fullmatch("[0-9a-f]{64}", report["ids_sha256"]) or type(report["prefetch_fill"]) is not bool):
         raise ValueError("expected a recorded macOS ABI capacity scan")
     default = report.get("expect_default", False)
@@ -133,7 +136,8 @@ def verify_pair(report, context, capacity, growth):
         raise ValueError(f"expected one MTP off/on pair at context {context}, capacity {capacity}")
     for row in rows:
         mode = "mtp_on" if row["mtp"] else "mtp_off"
-        if (row["status"] != "fit" or row["fits"] is not True or row["positions"] != context or row["exit"] != 0):
+        status, fit = ("observed", None) if arm else ("fit", True)
+        if (row["status"] != status or row["fits"] is not fit or row["positions"] != context or row["exit"] != 0):
             raise ValueError(f"{mode}: no full-context fit ({row['status']})")
         cache = budget(report["model"], row["mtp"], report["prefetch_fill"])
         if (row["cache"] != cache or not cache["minimum_slots"] <= capacity <= cache["total_slots"] or
@@ -147,6 +151,11 @@ def verify_pair(report, context, capacity, growth):
                 (budget_bytes and sizes["subtotal"] != sum(v for k, v in sizes.items() if k != "subtotal"))):
             raise ValueError(f"{mode}: inconsistent span budget")
         validate_prefill(data.get("prefill"), context - WIDTH, capacity, budget_bytes)
+        if arm:
+            if not data.get("prefill") or data["prefill_settings"] != arm_settings(arm, budget_bytes):
+                raise ValueError("missing or changed explicit prefill settings")
+        elif "prefill_settings" in data:
+            raise ValueError("unexpected experimental prefill settings")
         if not check_cache(row, data, default, legacy):
             raise ValueError(f"{mode}: the slots argument or cache inventory does not match "
                              f"{'an automatic' if default else 'an explicit'} capacity of {capacity}")
@@ -161,6 +170,10 @@ def verify_pair(report, context, capacity, growth):
                 vm["peak_pressure_level"] != 1 or vm["peak_swap_used_mb"] != start["swap_used_mb"] or
                 vm["growth_whole_run"] != growth(start, end) or vm["growth_after_warm"] != growth(warm, end)):
             raise ValueError(f"{mode}: invalid memory evidence")
+        if arm:
+            if report["largest_fit"]:
+                raise ValueError("unverified activation cannot establish a fit")
+            continue
         largest = max(r["capacity"] for r in report["runs"] if r["context"] == context and
                       r["mtp"] == row["mtp"] and r["status"] == "fit")
         if report["largest_fit"][str(context)][mode] != largest:
@@ -193,6 +206,10 @@ def run_probe(args, report, row, sample, growth):
     case = {key: row[key] for key in ("context", "positions", "capacity", "mtp")}
     case["expect_default"] = args.expect_default
     case["layer_prefill_bytes"] = args.layer_prefill_bytes or 0
+    env = None
+    if "arm" in report:
+        case["arm"] = report["arm"]
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("STBL_", "MTL_", "METAL_", "DYLD_", "MOCK_"))}
     case.update(supervisor=os.getpid(), total_slots=row["cache"]["total_slots"], prefetch_fill=args.prefetch_fill,
                 ids_sha256=report["ids_sha256"], **{key: report["model"][key] for key in ("vocab", "layers", "experts")})
     cmd = [sys.executable, "-B", str(Path(__file__).with_name("capacity_probe.py")), str(args.lib),
@@ -218,7 +235,7 @@ def run_probe(args, report, row, sample, growth):
     previous = first
     start = time.monotonic()
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", env=env)
     except OSError as exc:
         row["error"] = exc.strerror
         return "launch_error"
@@ -275,6 +292,9 @@ def run_probe(args, report, row, sample, growth):
     try:
         measured = json.loads(stdout)
         validate_prefill(measured.get("prefill"), row["positions"] - WIDTH, row["capacity"], case["layer_prefill_bytes"])
+        if "arm" in case and (not measured.get("prefill") or
+                              measured["prefill_settings"] != arm_settings(case["arm"], case["layer_prefill_bytes"])):
+            return "invalid_result"
         if not check_cache(row, measured, args.expect_default) or not check_result(row, measured):
             return "invalid_result"
     except (ValueError, KeyError, TypeError):
@@ -286,7 +306,10 @@ def run_probe(args, report, row, sample, growth):
         return "warmup_incomplete"
     if measured["backend"] != "metal":
         return "simulated"
-    return "fit" if row["positions"] == row["context"] else "short_probe"
+    if row["positions"] != row["context"]:
+        return "short_probe"
+    # The capacity ABI exposes spans, but cannot prove which kernels or leases ran.
+    return "observed" if "arm" in report else "fit"
 
 
 def input_files(args):
@@ -302,6 +325,13 @@ def file_hash(path):
 def changed_inputs(args, report):
     """Give the current hash of each file that differs from the report, or None for one that cannot be read."""
     changed = {}
+    if "arm" in report:
+        from prefill_cases import engine_identity
+        try:
+            if engine_identity(Path(args.ckpt), args.lib) != report["build"]:
+                changed["build"] = "changed"
+        except OSError:
+            changed["build"] = None
     for key, path in input_files(args).items():
         try:
             now = file_hash(path)
@@ -350,6 +380,10 @@ def scan(args, sample, output, growth):
         # Hash before planning, so that a config replaced since then cannot
         # leave budgets that belong to another model than the recorded one.
         hashes = {key: file_hash(path) for key, path in input_files(args).items()}
+        if args.arm:
+            from prefill_cases import engine_identity
+            check_library(args.lib, args.arm)
+            hashes["build"] = engine_identity(Path(args.ckpt), args.lib)
     model, config = read_model(args.ckpt)
     args.warm_seconds = args.warm_seconds or 0.0
     runs = list(plan(args, model, config))
@@ -365,6 +399,8 @@ def scan(args, sample, output, growth):
                   prefetch_fill=args.prefetch_fill, warm_seconds=args.warm_seconds, max_seconds=args.max_seconds,
                   most_slots=args.most_slots, expect_default=args.expect_default, runs=runs, largest_fit={},
                   **hashes)
+    if args.arm:
+        report.update(schema_version=3, arm=args.arm, activation="unverified", vm_quiet_seconds=args.vm_quiet_seconds)
     args.json.touch(exist_ok=False)
     save(args.json, report)
     stop = None

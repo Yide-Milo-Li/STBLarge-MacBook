@@ -11,8 +11,8 @@ import sys
 import capacity_probe
 import run_suite_session as suite
 from draft_experiment_analysis import count, digest, number
-from prefill_cases import (MIXES, RESERVED, SCHEMA, TIMING, TRAIN, input_name, read_ids, schedule,
-                           settings)
+from prefill_cases import (MIXES, RESERVED, SCHEMA, TIMING, TRAIN, input_name, labels, read_ids, schedule,
+                           selection, settings)
 
 
 def require(ok, message):
@@ -53,7 +53,7 @@ def validate_prefill(pf, case, opened, env, model, cold):
 
 
 def parity(records, case, switch, opened, model):
-    arms = ("control", "A", "B") if switch else ("A", "B")
+    arms = ("control", "A", "B") if labels(switch)["A"] != "chunked" else ("A", "B")
     expected = [(a, r) for a in arms for r in (False, True)]
     require([(r["arm"], r["restored"]) for r in records] == expected, "incomplete same-open comparison")
     for i, record in enumerate(records):
@@ -88,7 +88,29 @@ def pipeline_trace(summary, enabled, batches):
             "no evidence for the requested lease schedule")
 
 
-def trace_summary(path, case, model, pf, readers):
+def path_trace(summary, env, layer, n, model, submissions, direct_counter):
+    stages = summary["stages"]
+    if layer:
+        batches = count(summary["routed_batches"], 1, submissions)
+        pipeline_trace(summary, env["STBL_METAL_PREFILL_PIPELINE"] == "1", batches)
+        activation_trace(stages, env["STBL_METAL_PREFILL_BATCH_SWIGLU"] == "1",
+                         batches, n * model["layers"] * model["top_k"])
+    else:
+        require(not ({"batch_swiglu", "rank_swiglu"} & stages.keys()) and
+                not any(count(summary.get(k, 0)) for k in ("routed_batches", "ahead_leases", "deferred_leases")),
+                "layer work in chunked trace")
+    fused = env.get("STBL_METAL_PREFILL_FUSED_REDUCE") == "1"
+    require(("reduce" in stages) == (layer and not fused) and ("fused_reduce" in stages) == (layer and fused),
+            "wrong reduction stage")
+    direct = env.get("STBL_METAL_PREFILL_DIRECT_SPAN") == "1"
+    # A diagnostic build predating direct span can only describe the older paths.
+    if direct_counter or direct or fused or "direct_span_tiles" in summary:
+        tiles = model["layers"] * ((n + 7) // 8) if layer and direct else 0
+        require("direct_span_tiles" in summary and count(summary["direct_span_tiles"]) == tiles,
+                "wrong or missing direct span tile count")
+
+
+def trace_summary(path, case, model, pf, readers, direct_counter=False):
     totals, kinds, gpu = Counter(), Counter(), Counter()
     summary = None
     with path.open(encoding="utf-8") as stream:
@@ -121,13 +143,9 @@ def trace_summary(path, case, model, pf, readers):
             == n * model["layers"] * model["top_k"] and sum(groups.values()) == sum(pf["delta"]["main"]),
             "wrong count of expert jobs")
     stages = summary["stages"]
-    if layer:
-        batches = count(summary["routed_batches"], 1, totals["submissions"])
-        pipeline_trace(summary, pf["settings"]["STBL_METAL_PREFILL_PIPELINE"] == "1", batches)
-        activation_trace(stages, pf["settings"]["STBL_METAL_PREFILL_BATCH_SWIGLU"] == "1",
-                         batches, n * model["layers"] * model["top_k"])
+    path_trace(summary, pf.get("settings", {}), layer, n, model, totals["submissions"], direct_counter)
     require({"routed", "head", "vocabulary", "router_shared", "gdn", "qsa", "ple"} <= stages.keys() and
-            ("reduce" in stages) == layer and ("mtp" in stages) == case["mtp"], "missing trace stages")
+            ("mtp" in stages) == case["mtp"], "missing trace stages")
     require("mixed" in kinds and not (kinds.keys() - stages.keys() - {"mixed"}), "invalid submission labels")
     require(sum(count(s["dispatches"], 1) for s in stages.values()) == totals["dispatches"], "dispatch mismatch")
     # Opening the batches and encoding a dropped attempt have no stage, so the stages can only add up to less.
@@ -153,9 +171,12 @@ def health(record, data):
     for snap in [pre["end"], *record["memory"]]:
         for k in ("compressions", "pageouts", "swapins", "swapouts", "swap_used_mb"):
             require(number(snap[k]) == pre["end"][k], "VM activity during capture")
-    pf = data["prefill"]
-    flags = suite.timing_flags(dict(record, prefill_tok_s=pf["pos"] / pf["seconds"],
-                                    decode_tok_s=len(data["first"]["tokens"]) / data["first"]["seconds"]))
+    if "parity" in data:
+        flags = [f for f in suite.timing_flags(record) if f not in ("no decode rate", "no prefill rate")]
+    else:
+        pf = data["prefill"]
+        flags = suite.timing_flags(dict(record, prefill_tok_s=pf["pos"] / pf["seconds"],
+                                        decode_tok_s=len(data["first"]["tokens"]) / data["first"]["seconds"]))
     require(not flags, f"flagged timing: {flags}")
 
 
@@ -195,10 +216,12 @@ def validate_attempt(out, manifest, seq, row):
     elif manifest["host"]["chip"] == "Apple M5 Pro" and manifest["host"]["memory_bytes"] == 48 << 30:
         require(slots == (4096 if case["context"] > 16384 else 5120), "unexpected M5 Pro default capacity")
     if arm == "P":
-        parity(data["parity"], case, plan["switch"], opened, model)
+        parity(data["parity"], case, selection(plan), opened, model)
+        if not mock and "arms" in plan:
+            health(row["health"], data)
         return data
     pf = data["prefill"]
-    validate_prefill(pf, case, opened, settings(case, arm, plan["switch"]), model, True)
+    validate_prefill(pf, case, opened, settings(case, arm, selection(plan)), model, True)
     require(number(data["open_to_token_seconds"]) >= data["open_seconds"] + pf["seconds"], "invalid TTFT")
     prev, token, pos = pf, pf["token"], case["n"]
     width = 2 if mock else 128
@@ -215,14 +238,15 @@ def validate_attempt(out, manifest, seq, row):
             count(t, 0, model["vocab"] - 1)
         prev, token = window, window["next"]
     if trace:
-        data["trace"] = trace_summary(out / f"{seq:03}.jsonl", case, model, pf, manifest["readers"])
-    elif not mock:
+        data["trace"] = trace_summary(out / f"{seq:03}.jsonl", case, model, pf, manifest["readers"],
+                                      manifest.get("direct_span_counter", False))
+    if not mock and (not trace or "arms" in plan):
         health(row["health"], data)
     return data
 
 
 def baseline(plan):
-    return "layer" if plan["switch"] else "chunked"
+    return labels(selection(plan))["A"]
 
 
 def comparison(seconds, n, control="chunked"):
@@ -259,6 +283,18 @@ def summarize(data, row):
     return sample
 
 
+def validate_build(build):
+    for key in ("library", "f11", "f11res", "makefile", "dispatcher"):
+        digest(build[key])
+    for key in ("config_sha256", "model_metadata_sha256"):
+        digest(build["checkpoint"][key])
+    require({"kernels.metal", "kernels_dense.metal", "kernels_columns.metal", "kernels_f11_columns.metal",
+             "kernels_qwen4.metal", "kernels_qwen4_columns.metal", "kernels_qwen4_gdn_columns.metal",
+             "kernels_qwen4_mtp.metal"} <= build["shaders"].keys(), "incomplete shader identity")
+    for value in build["shaders"].values():
+        digest(value)
+
+
 def check(out):
     m = suite.load(out / "manifest.json")
     plan, source = m["plan"], m["source"]
@@ -268,15 +304,12 @@ def check(out):
             m["compiler"].strip() and m["os_file_cache"] == "uncontrolled", "invalid plan or settings")
     require(re.fullmatch("[0-9a-f]{32}", m["session"]), "invalid session ID")
     build = m["build"]
-    for key in ("library", "f11", "f11res", "makefile", "dispatcher", "tokenizer"):
-        digest(build[key])
-    for key in ("config_sha256", "model_metadata_sha256"):
-        digest(build["checkpoint"][key])
-    require({"kernels.metal", "kernels_dense.metal", "kernels_columns.metal", "kernels_f11_columns.metal",
-             "kernels_qwen4.metal", "kernels_qwen4_columns.metal", "kernels_qwen4_gdn_columns.metal",
-             "kernels_qwen4_mtp.metal"} <= build["shaders"].keys(), "incomplete shader identity")
-    for value in build["shaders"].values():
-        digest(value)
+    if "arms" in plan and plan["mode"] == "trace":
+        require(digest(m["timing_library"]) != build["library"] and type(m["direct_span_counter"]) is bool and
+                (m["direct_span_counter"] or "direct-span" not in plan["arms"]["B"].split("+")),
+                "missing separate trace build or capabilities")
+    validate_build(build)
+    digest(build["tokenizer"])
     if not mock:
         h = m["host"]
         require(h["power"] == "AC" and h["processes_listed"] is True and h["thermal_warning"] is False and
@@ -332,6 +365,8 @@ def check(out):
         require(all(a < b or a == b == case["n"] for a, b in zip(sizes, sizes[1:])), "spans do not follow the budget")
     report = dict(session=m["session"], label="mock " + plan["mode"] if mock else plan["mode"],
                   baseline=baseline(plan), switch=plan["switch"], results=results)
+    if "arms" in plan:
+        report.update(arms=plan["arms"], activation="trace only" if plan["mode"] == "trace" else "unverified")
     if timed and plan["matrix"] == "budgets":
         best = min(results, key=lambda r: r["comparison"]["B"]["median_s"])["comparison"]
         report["screen_budget_bytes"] = next((r["case"]["budget"] for r in results
@@ -343,39 +378,55 @@ def check(out):
     return report
 
 
-def confirm(out, repeat, parity_dir):
+def match_session(reference, other):
+    require(all(other[k] == reference[k] for k in ("schema", "build", "model", "source", "compiler", "readers")) and
+            dict(other["plan"], mode="time") == reference["plan"], "experiment changed between sessions")
+    require(all(other["host"][k] == reference["host"][k] for k in
+                ("revision", "os", "machine", "memory_bytes", "chip", "python", "kernel", "page_size")),
+            "host changed between sessions")
+
+
+def confirm(out, repeat, parity_dir, *, mock=False):
     """Join two independent timing sessions and the matching same-open comparison."""
     dirs = [out, repeat, parity_dir]
     reports = [check(path) for path in dirs]
-    require([r["label"] for r in reports] == ["time", "time", "parity"], "need two native timings and parity")
+    labels_needed = ["time", "time", "parity"]
+    if mock:
+        labels_needed = ["mock " + k for k in labels_needed]
+    require([r["label"] for r in reports] == labels_needed, "need matching timing, repeat and parity sessions")
     require(len({r["session"] for r in reports}) == 3, "reused session")
     manifests = [suite.load(path / "manifest.json") for path in dirs]
     reference = manifests[0]
     for m in manifests[1:]:
-        require(all(m[k] == reference[k] for k in ("build", "model", "source", "compiler", "readers")) and
-                dict(m["plan"], mode="time") == reference["plan"], "experiment changed between sessions")
-        require(all(m["host"][k] == reference["host"][k] for k in
-                    ("revision", "os", "machine", "memory_bytes", "chip", "python", "kernel", "page_size")),
-                "host changed between sessions")
+        match_session(reference, m)
     results = []
     for i, (first, second) in enumerate(zip(reports[0]["results"], reports[1]["results"], strict=True)):
         ref = suite.load(parity_dir / f"{i:03}.json")
         expected = ref["parity"][0]["prefill"]
+        spans = {r["arm"]: r["prefill"]["stats"] for r in ref["parity"]}
         runs = first["runs"] + second["runs"]
         for j in range(4):
             left, right = [suite.load(d / f"{4*i+j:03}.json") for d in dirs[:2]]
             for row in (left, right):
                 require(row["opened"] == ref["opened"] and all(row["prefill"][k] == expected[k]
                         for k in ("token", "logits")), "cold run differs from same-open comparison")
+                if "arms" in reference["plan"]:
+                    require(row["prefill"]["stats"] == spans[row["job"]["arm"]], "parity spans differ from timing")
             require(left["prefill"]["stats"] == right["prefill"]["stats"] and
                     sum(left["prefill"]["delta"]["main"]) == sum(right["prefill"]["delta"]["main"]) and
                     all(left[k]["tokens"] == right[k]["tokens"] and left[k]["next"] == right[k]["next"]
                         for k in ("first", "steady")), "spans, lookups or continuation changed between sessions")
         case = first["case"]
-        results.append(dict(case=case, input=first["input"], runs=runs,
-                            comparison=comparison([r["seconds"] for r in runs], case["n"], baseline(reference["plan"]))))
-    return dict(label="repeated native timing with parity", plan=reference["plan"], baseline=baseline(reference["plan"]),
-                sessions=[r["session"] for r in reports], results=results)
+        result = dict(case=case, input=first["input"], runs=runs)
+        if not mock:
+            result["comparison"] = comparison([r["seconds"] for r in runs], case["n"], baseline(reference["plan"]))
+        results.append(result)
+    report = dict(label="mock replay with parity" if mock else "repeated native timing with parity",
+                  plan=reference["plan"], baseline=baseline(reference["plan"]),
+                  sessions=[r["session"] for r in reports], results=results)
+    if "arms" in reference["plan"]:
+        report["activation"] = "unverified"
+    return report
 
 
 if __name__ == "__main__":

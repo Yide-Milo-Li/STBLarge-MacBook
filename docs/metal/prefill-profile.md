@@ -4,6 +4,8 @@ Use [prefill_profile.py](../../tests/metal/decode/prefill_profile.py) for a cold
 
 ## Run a session
 
+For explicit combinations, incremental comparisons and matching capacity or application runs, see [Comparing Qwen4 prefill switches](prefill-combinations.md).
+
 Start from the repository root. Set `CKPT` to the local checkpoint beside its converted F11 stores, `LIB` to the engine library and `OUT` to a new directory outside the checkout. Set `COMPILER` to the compiler version and flags used to build the library, omitting local paths. Choose `MATRIX` and `MODE` below.
 
 ```sh

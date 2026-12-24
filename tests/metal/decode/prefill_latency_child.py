@@ -11,6 +11,7 @@ from time import monotonic, sleep
 from unittest.mock import patch
 
 from capacity_probe import backend, follow, prefill_stats, validate_prefill
+from prefill_arms import observed_settings
 from test_server_http import STBL
 
 sys.path.insert(0, str(STBL))
@@ -62,7 +63,7 @@ class ObservedEngine(serve.Engine):
         # Engine.draft only repeats STBL_DSPARK. With the other draft settings
         # removed, lazy is the library's own answer: whether it loaded MTP.
         self.record(dict(open_s=self.load_s, chunk_s=self.chunk_s, streams_only=self.chunk_streams_only,
-                         fingerprint=self.fp, draft=self.lazy))
+                         fingerprint=self.fp, draft=self.lazy, prefill_settings=observed_settings(os.environ)))
         # Keep the original ctypes objects (including their signatures). Count
         # actual ABI calls, even for a prefix created outside Engine.turn.
         self.feed = self.lib.stbl_prefill
@@ -91,7 +92,8 @@ class ObservedEngine(serve.Engine):
             assert stats is not None
             budget = int(os.environ.get("STBL_METAL_LAYER_PREFILL_BYTES", "0"))
             validate_prefill(stats, n, self.slots, budget if n > 8 else 0)
-        self.calls.append(dict(offset=start, length=n, start=before, end=after, metal=stats))
+        self.calls.append(dict(offset=start, length=n, start=before, end=after, metal=stats,
+                               prefill_settings=observed_settings(os.environ)))
         self.last_logits = bool(logits)
         return token
 

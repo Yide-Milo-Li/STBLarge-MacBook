@@ -14,10 +14,13 @@ import struct
 import subprocess
 import sys
 import tempfile
-from time import monotonic, sleep
+from time import monotonic, sleep, time_ns
 import tty
+import uuid
 
 from run_suite_session import BUSY, busy, environment, local_changes, revision, sample, sha256_file, wait_for_vm_quiet
+from prefill_arms import add_arm, arm_settings, check_library
+from prefill_latency_evidence import host_flags
 from test_server_http import CHAT, HERE, HOST, MODEL, STATS, STBL, events, ready, user
 
 ROOT = STBL.parent
@@ -254,11 +257,13 @@ def launch(args, report, name, chunk=None, cancel=False):
     if args.mock:
         (state / "mock").touch()
     # Metal's own variables turn on validation, capture and the HUD, which change the timing.
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("STBL_", "MTL_", "METAL_"))}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("STBL_", "MTL_", "METAL_", "MOCK_", "DYLD_"))}
     env.update(HF_HUB_OFFLINE="1", XDG_STATE_HOME=str(state), STBL_METAL_ROOT=str(STBL),
                STBL_DSPARK=str(args.mtp), STBL_METAL_LAYER_PREFILL=str(int(bool(args.layer_bytes))))
     if args.layer_bytes:
         env["STBL_METAL_LAYER_PREFILL_BYTES"] = str(args.layer_bytes)
+    if getattr(args, "arm", None):
+        env.update(arm_settings(args.arm, args.layer_bytes))
     result = dict(name=name, turns=[])
     report["runs"].append(result)
     if not args.mock:
@@ -291,6 +296,11 @@ def launch(args, report, name, chunk=None, cancel=False):
             opened = json.loads(run.trace.read_text().splitlines()[0])
             assert opened["chunk_s"] == (chunk if chunk is not None else 0 if server else 3)
             assert opened["streams_only"] == server and opened["draft"] == bool(args.mtp)
+            if getattr(args, "arm", None):
+                expected = arm_settings(args.arm, args.layer_bytes)
+                assert opened["prefill_settings"] == expected, "child opened under different prefill settings"
+                assert all(c["prefill_settings"] == expected for t in result["turns"] for c in t["calls"]), (
+                    "child prefill settings changed")
             result.update(opened)
     except BaseException:
         if log.exists():
@@ -311,23 +321,6 @@ def launch(args, report, name, chunk=None, cancel=False):
             result["vm_end"] = sample(pressure=True)
             result["host_end"] = environment()
             result["flags"] = host_flags(result)
-
-
-def host_flags(result):
-    before, after = result["preflight"]["end"], result["vm_end"]
-    flags = []
-    for k in ("compressions", "pageouts", "swapins", "swapouts", "swap_used_mb"):
-        if after.get(k) != before[k]:
-            flags.append(k)
-    if after.get("pressure_level") != 1:
-        flags.append("pressure")
-    if result["host_end"]["power"] != "AC":
-        flags.append("power")
-    if any(result[k]["thermal_warning"] is not False for k in ("host", "host_end")):
-        flags.append("thermal")
-    if result["host_end"]["revision"] != result["host"]["revision"]:
-        flags.append("revision")
-    return flags
 
 
 def fresh(args, report):
@@ -448,6 +441,9 @@ def inputs(args, steps):
                  tokenizer_sha256=sha256_file(args.ckpt / "tokenizer-compat/tokenizer.json"))
     if not args.mock:
         found["library_sha256"] = sha256_file(args.lib)
+        if args.arm:
+            from prefill_cases import engine_identity
+            found["build"] = engine_identity(args.ckpt, args.lib)
         found["stores"] = {s["name"]: sha256_file(Path(str(args.ckpt) + s["copy"]) / s["done"]) for s in steps}
         found["shaders"] = {str(p.relative_to(STBL)): sha256_file(p)
                             for d in ("metal/compute", "models/qwen4_moe/metal")
@@ -484,16 +480,27 @@ def main():
     parser.add_argument("--mix", choices=MIXES, default="prose")
     parser.add_argument("--mtp", type=int, choices=(0, 1), default=0)
     parser.add_argument("--layer-bytes", type=int, default=0, help="request layer prefill with this byte budget")
+    add_arm(parser)
     parser.add_argument("--timeout", type=int, default=900)
     args = parser.parse_args()
     if not __debug__ or args.timeout <= 0 or args.tokens < 128 or args.ctx < max(1024, args.tokens + 128):
         parser.error("enable assertions, use a positive timeout, at least 128 tokens and ctx >= max(1024, tokens + 128)")
     if args.scenario in ("all", "cancel") and args.tokens < 1024:
         parser.error("cancellation needs at least 1024 prompt tokens")
-    if args.layer_bytes < 0 or (args.mock and (args.ckpt or args.layer_bytes)):
-        parser.error("--mock takes no checkpoint or layer budget, --layer-bytes must be nonnegative")
+    if not 0 <= args.layer_bytes < 2**64 or (args.mock and (args.ckpt or (args.layer_bytes and not args.arm))):
+        parser.error("--mock takes no checkpoint and requires --arm for a layer budget, use uint64 bytes")
+    if args.arm:
+        try:
+            arm_settings(args.arm, args.layer_bytes)
+        except ValueError as exc:
+            parser.error(str(exc))
     if not args.mock and (not args.ckpt or not args.lib.is_file() or sys.platform != "darwin"):
         parser.error("native runs require macOS, --lib FILE and --ckpt DIR")
+    if args.arm and not args.mock:
+        try:
+            check_library(args.lib, args.arm)
+        except ValueError as exc:
+            parser.error(str(exc))
     signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
     lock = nullcontext() if args.mock else benchmark_lock()
     with tempfile.TemporaryDirectory() as tmp, lock as args.lock:
@@ -519,6 +526,8 @@ def main():
                       tokenizer_pin=model_registry.entry("qwen4_moe")["revision"] if not args.mock else None,
                       mix=MIXES[args.mix], tokens=args.tokens, ctx=args.ctx, mtp=args.mtp, layer_bytes=args.layer_bytes,
                       scenario=args.scenario, runs=[], completed=False)
+        if args.arm:
+            report.update(arm=args.arm, session=uuid.uuid4().hex, activation="unverified", started_ns=time_ns())
         try:
             for name, fn in (("fresh", fresh), ("sessions", sessions), ("cancel", cancellation)):
                 if args.scenario in ("all", name):
@@ -526,6 +535,8 @@ def main():
             assert inputs(args, steps) == measured, "the checkout, library, tokenizer or stores changed during the run"
             report["completed"] = True
         finally:
+            if args.arm:
+                report["finished_ns"] = time_ns()
             print(json.dumps(report, indent=2, allow_nan=False))
 
 

@@ -1,0 +1,317 @@
+"""Adversarial checks for explicit prefill comparisons. No device or checkpoint needed."""
+from contextlib import redirect_stderr
+from copy import deepcopy
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import capacity_probe
+import capacity_scan
+import check_prefill_profile as checker
+import prefill_arms as arms
+import prefill_cases as cases
+import prefill_compare as compare
+import prefill_latency_evidence as latency
+import prefill_profile
+import run_decode_capacity
+import run_suite_session as suite
+import test_capacity_scan as scan_fixture
+import test_prefill_profile as fixture
+
+ALL = "batch-swiglu+pipeline+fused-reduce+direct-span"
+BASE = "batch-swiglu+pipeline+fused-reduce"
+PAIR = dict(A=BASE, B=ALL)
+BUDGET = 64 << 20
+
+
+def write_trace(path, arm, pf):
+    # Two mixed submissions suffice to exercise the stage and lease checks.
+    stages = {k: dict(encode_us=1, dispatches=1) for k in
+              ("routed", "head", "vocabulary", "router_shared", "gdn", "qsa", "ple", "fused_reduce")}
+    stages["batch_swiglu"] = dict(encode_us=1, dispatches=2)
+    submit = dict(kind="mixed", dispatches=5, encode_us=8, gpu_us=5, commit_us=1, wait_us=3)
+    n = pf["pos"]
+    lookups = sum(pf["delta"]["main"])
+    group, extra = divmod(n * 40 * 8, lookups)
+    summary = dict(positions=n, readers=8, spans=pf["stats"]["spans"], tiles=n // 8,
+                   direct_span_tiles=40 * (n // 8) if arm == "B" else 0, retries=0, copies_bytes=1024,
+                   jobs_by_layer_expert=[n // 32] * (40 * 256),
+                   jobs_per_expert={str(group): lookups - extra, str(group + 1): extra}, stages=stages,
+                   lookup_us=31250, route_us=0, qsa_select_us=0, row_wait_us=0, slot_wait_us=0, head_scan_us=0,
+                   mtp_flush_us=0, mtp_positions=0, routed_batches=2, ahead_leases=1, deferred_leases=0)
+    path.write_text((json.dumps(submit) + "\n") * 2 + json.dumps(summary) + "\n")
+
+
+def session(path, mode, key, companion=fixture.HASH):
+    path.mkdir(exist_ok=True)
+    seed = fixture.Profile()
+    seed.out = path
+    attempts = seed.create(mode=mode, session=key, switch="pipeline")
+    manifest = suite.load(path / "manifest.json")
+    manifest["plan"].update(switch=None, arms=PAIR)
+    if mode == "trace":
+        manifest["build"]["library"] = "f" * 64
+        manifest.update(timing_library=companion, direct_span_counter=True)
+    suite.write(path / "manifest.json", manifest)
+    for i, row in enumerate(attempts):
+        raw = path / f"{i:03}.json"
+        data = suite.load(raw)
+        arm, case = row["job"]["arm"], row["job"]["case"]
+        data["manifest"] = row["manifest"] = suite.digest(manifest)
+        row["verified_build"] = suite.digest(manifest["build"])
+        if mode == "parity":
+            records = data["parity"]
+            records[2:2] = deepcopy(records[2:])
+            for j, record in enumerate(records):
+                record["arm"] = ("control", "A", "B")[j // 2]
+                record["prefill"]["settings"] = cases.settings(case, record["arm"], PAIR)
+        else:
+            data["prefill"]["settings"] = cases.settings(case, arm, PAIR)
+            if mode == "trace":
+                trace = raw.with_suffix(".jsonl")
+                write_trace(trace, arm, data["prefill"])
+                row["jsonl"] = suite.sha256_file(trace)
+        suite.write(raw, data)
+        row["json"] = suite.sha256_file(raw)
+    suite.write(path / "attempts.json", attempts)
+
+
+class Combinations(unittest.TestCase):
+    def test_joined_profile(self):
+        with TemporaryDirectory() as tmp:
+            dirs = [Path(tmp) / k for k in "abcd"]
+            for path, mode in zip(dirs, ("time", "time", "parity", "trace")):
+                session(path, mode, path.name)
+            result = compare.compare_profile(*dirs)
+            self.assertEqual(result["plan"]["arms"], PAIR)
+            self.assertEqual(result["activation"], "diagnostic build only")
+            case, = result["results"]
+            self.assertIsNone(case["comparison"]["meets_15_percent"])
+            self.assertEqual(len(case["comparison"]["gains"]), 4)
+            diag = case["diagnostics"]["B"]
+            self.assertEqual(diag["gpu_us_by_kind"], {"mixed": 10})
+            self.assertEqual(diag["exposed_us"]["wait_us"], 6)
+            self.assertEqual(diag["counts"]["direct_span_tiles"], 20480)
+            self.assertEqual(case["change_B_minus_A_us"]["slot_wait_us"], 0)
+            manifest = suite.load(dirs[0] / "manifest.json")
+            candidate = dict(build=manifest["build"], revision=manifest["host"]["revision"])
+            del candidate["build"]["tokenizer"]
+            link = dict(arms=PAIR)
+            compare.match_profile(dirs[0], link, candidate, BUDGET)
+            self.assertEqual(link["profile_session"], "a" * 32)
+            candidate["build"]["library"] = "2" * 64
+            with self.assertRaisesRegex(ValueError, "profile build"):
+                compare.match_profile(dirs[0], link, candidate, BUDGET)
+            attempts = dirs[3] / "attempts.json"
+            rows = suite.load(attempts)
+            rows[0]["health"]["busy"] = ["other benchmark"]
+            suite.write(attempts, rows)
+            with self.assertRaisesRegex(ValueError, "flagged"):
+                compare.compare_profile(*dirs)
+            session(dirs[3], "trace", "d", companion="2" * 64)
+            with self.assertRaisesRegex(ValueError, "experiment changed"):
+                compare.compare_profile(*dirs)
+
+    def test_matrix(self):
+        matrix = arms.matrix(ALL, 64)
+        self.assertEqual(len(matrix["arms"]), 17)
+        self.assertEqual(len(matrix["pairs"]), 59)
+        edges = {(p["A"], p["B"]) for p in matrix["pairs"]}
+        self.assertEqual(len(edges), 59)
+        for a in ("chunked", "layer", BASE, "pipeline+fused-reduce+direct-span"):
+            self.assertIn((a, ALL), edges)
+        self.assertEqual(arms.canonical("pipeline+batch-swiglu"), "batch-swiglu+pipeline")
+        for name in ("", "layer+pipeline", "pipeline+", "pipeline+pipeline", "missing"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                arms.canonical(name)
+        for a, b in (("layer", "layer"), ("pipeline", "chunked"), ("pipeline", "batch-swiglu"), ("pipeline", ALL)):
+            with self.assertRaises(ValueError):
+                arms.pair(a, b)
+        for mode, order in (("trace", "AB"), ("time", "ABBA"), ("parity", "P")):
+            jobs = cases.schedule(dict(mode=mode, switch=None, arms=PAIR, mib=64, matrix="screen"))
+            self.assertEqual("".join(job["arm"] for job in jobs), order)
+        for switch, matrix in (("pipeline", "screen"), (None, "budgets")):
+            with self.assertRaises(ValueError):
+                cases.schedule(dict(mode="time", switch=switch, arms=PAIR, mib=64, matrix=matrix))
+
+    def test_no_ambient_settings(self):
+        case = cases.cases("screen", 64)[0]
+        with patch.dict(os.environ, dict.fromkeys(arms.SWITCHES.values(), "1"), STBL_METAL_PREFILL_TRACE_FILE="old"):
+            for arm in ("A", "B", "control"):
+                env = prefill_profile.environment(dict(case=case, arm=arm), PAIR, False, None)
+                name = PAIR.get(arm, "chunked")
+                self.assertEqual(arms.observed_settings(env), arms.arm_settings(name, 0 if arm == "control" else BUDGET))
+                self.assertNotIn("STBL_METAL_PREFILL_TRACE_FILE", env)
+        with TemporaryDirectory() as tmp:
+            lib = Path(tmp) / "library"
+            lib.write_text(" ".join(list(arms.SWITCHES.values())[:2]))
+            self.assertFalse(arms.check_library(lib, "batch-swiglu+pipeline"))
+            with self.assertRaisesRegex(ValueError, "fused-reduce"):
+                arms.check_library(lib, ALL)
+
+    def test_reject_ignored_or_missing_options(self):
+        for name, budget in (("chunked", 1), ("layer", 0), ("pipeline", 0), (ALL, 2**64)):
+            with self.assertRaises(ValueError):
+                arms.arm_settings(name, budget)
+        for args in (["--arm", "layer", "--switch", "pipeline"], ["--against", "layer"],
+                     ["--arm", ALL, "--mode", "trace"], ["--timing-lib", "."],
+                     ["--arm", ALL, "--arm", "layer"]):
+            argv = ["profile", "--ckpt", ".", "--lib", ".", "--out", ".", "--matrix", "smoke", *args]
+            with patch.object(sys, "argv", argv), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                prefill_profile.main()
+        for flags in (["--arm", ALL], ["--arm", "chunked", "--layer-prefill-bytes", "1"]):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                run_decode_capacity.main(["--lib", ".", "--ckpt", ".", "--ids", ".", "--json", ".", *flags])
+
+    def test_dispatch_evidence(self):
+        env = arms.arm_settings(ALL, BUDGET)
+        summary = dict(stages={"batch_swiglu": dict(dispatches=4), "fused_reduce": dict(dispatches=2)},
+                       routed_batches=4, ahead_leases=1, deferred_leases=0, direct_span_tiles=12)
+        model = dict(layers=4, top_k=4)
+        checker.path_trace(summary, env, True, 17, model, 8, True)
+        for key, value in (("direct_span_tiles", 8), ("direct_span_tiles", 0), ("ahead_leases", 0),
+                           ("routed_batches", 5), ("stages", dict(summary["stages"], reduce={})),
+                           ("stages", dict(summary["stages"], rank_swiglu={})),
+                           ("stages", dict(batch_swiglu=dict(dispatches=4), reduce={}))):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                checker.path_trace({**summary, key: value}, env, True, 17, model, 8, True)
+        del summary["direct_span_tiles"]
+        with self.assertRaisesRegex(ValueError, "tile"):
+            checker.path_trace(summary, env, True, 17, model, 8, False)
+        legacy = arms.arm_settings("batch-swiglu+pipeline", BUDGET)
+        summary["stages"]["reduce"] = summary["stages"].pop("fused_reduce")
+        checker.path_trace(summary, legacy, True, 17, model, 8, False)
+        with self.assertRaisesRegex(ValueError, "tile"):
+            checker.path_trace(summary, legacy, True, 17, model, 8, True)
+        with self.assertRaisesRegex(ValueError, "tile"):
+            checker.path_trace(dict(summary, direct_span_tiles=12), legacy, True, 17, model, 8, True)
+
+    def test_capacity_child(self):
+        case = dict(arm=ALL, layer_prefill_bytes=BUDGET, context=64, capacity=80, mtp=True, prefetch_fill=False)
+        expected = arms.arm_settings(ALL, BUDGET)
+        with (patch.dict(os.environ, dict.fromkeys(arms.SWITCHES.values(), "0")),
+              patch.object(capacity_probe, "bind") as bind, patch.object(capacity_probe, "exercise", return_value={})):
+            bind.return_value.stbl_open.side_effect = lambda *_: arms.observed_settings(os.environ)
+            data = capacity_probe.probe("mock", "fixture", [0], case)
+            self.assertEqual(data["prefill_settings"], expected)
+            bind.return_value.stbl_close.assert_called_once_with(expected)
+
+    def test_capacity(self):
+        scan = scan_fixture.ScanTests()
+        scan.setUp()
+        self.addCleanup(scan.doCleanups)
+        res = Path(str(scan.root) + ".f11res")
+        res.mkdir()
+        (res / "res.manifest").touch()
+        lib = scan.root.parent / "library"
+        lib.write_text(" ".join(arms.SWITCHES.values()))
+        scan.argv[1] = str(lib)
+        args = ("--contexts", "32768", "--capacities", "4096", "--layer-prefill-bytes", str(384 << 20))
+        reports = []
+        for arm in (BASE, ALL):
+            settings = arms.arm_settings(arm, 384 << 20)
+            code, calls, report = scan.invoke(*args, "--arm", arm, alter=lambda d: d.update(prefill_settings=settings))
+            self.assertEqual(code, 0)
+            self.assertEqual([c["arm"] for c in calls], [arm, arm])
+            self.assertTrue(all(r["fits"] is None and r["status"] == "observed" for r in report["runs"]))
+            report["platform"] = "darwin"
+            reports.append(report)
+            with self.assertRaises(ValueError):
+                capacity_scan.verify_pair(report, 32768, 4096, suite.growth)
+        a, b = reports
+        self.assertEqual(compare.compare_capacity(a, b, 32768, 4096)["activation"], "unverified")
+        for mutate in (lambda d: d.update(library_sha256="0" * 64), lambda d: d.update(arm=BASE),
+                       lambda d: d["runs"][1]["measured"]["prefill_settings"].pop(arms.SWITCHES["direct-span"]),
+                       lambda d: d["runs"][0]["vm"].update(alarm=True),
+                       lambda d: d["runs"][0].update(fits=True)):
+            bad = deepcopy(b)
+            mutate(bad)
+            with self.assertRaises(ValueError):
+                compare.compare_capacity(a, bad, 32768, 4096)
+        self.assertEqual(scan.invoke(*args, "--arm", ALL)[2]["runs"][0]["status"], "invalid_result")
+
+    @unittest.skipUnless(os.name == "posix", "terminal chat requires a pseudo-terminal")
+    def test_native_application_launch(self):
+        import prefill_latency as app
+
+        pre = fixture.health()["vm_preflight"]
+        host = dict(power="AC", thermal_warning=False, revision="a" * 40, processes_listed=True)
+        with (TemporaryDirectory() as tmp, patch.object(app, "wait_for_vm_quiet", return_value=pre),
+              patch.object(app, "busy", return_value=False), patch.object(app, "environment", return_value=host),
+              patch.object(app, "sample", return_value=pre["end"]), patch.dict(os.environ, MTL_HUD_ENABLED="1",
+              STBL_METAL_PREFILL_TRACE_FILE="old", STBL_METAL_PREFILL_DIRECT_SPAN="1")):
+            args = SimpleNamespace(root=Path(tmp), ckpt="fixture", lib="library", prompt="text", ctx=8192,
+                                   mock=False, mtp=1, layer_bytes=BUDGET, arm=BASE, lock=123)
+            for name in ("run", "http-json"):
+                # Stop at the OS boundary so this exercises native launch arguments even on Linux.
+                with patch.object(app.subprocess, "Popen", side_effect=OSError) as start, self.assertRaises(OSError):
+                    with app.launch(args, dict(runs=[]), name):
+                        pass
+                env = start.call_args.kwargs["env"]
+                self.assertEqual(arms.observed_settings(env), arms.arm_settings(BASE, BUDGET))
+                self.assertEqual(env["STBL_DSPARK"], "1")
+                self.assertNotIn("MTL_HUD_ENABLED", env)
+                self.assertNotIn("STBL_METAL_PREFILL_TRACE_FILE", env)
+
+    @unittest.skipUnless(os.name == "posix", "terminal chat requires a pseudo-terminal")
+    def test_application(self):
+        reports = []
+        for key in "ABBA":
+            out = subprocess.check_output([sys.executable, "-B", Path(__file__).with_name("prefill_latency.py"),
+                                           "--mock", "--scenario", "fresh", "--tokens", "128",
+                                           "--arm", PAIR[key], "--layer-bytes", str(BUDGET)],
+                                          env=dict(os.environ, STBL_METAL_PREFILL_DIRECT_SPAN="1"))
+            reports.append(json.loads(out))
+        result = latency.compare(reports)
+        self.assertEqual(len(result["results"]), 7)
+        self.assertFalse(any("ttft_s" in r for r in result["results"]))
+        with self.assertRaisesRegex(ValueError, "reordered"):
+            latency.compare(reports[::-1])
+        for mutate in (lambda d: d.update(session=reports[0]["session"]), lambda d: d.update(completed=False),
+                       lambda d: d.update(arm=BASE), lambda d: d["runs"].pop(),
+                       lambda d: d["runs"][2]["turns"][0].update(logits_sha256="0" * 64),
+                       lambda d: d["runs"][1]["turns"][0]["calls"][0]["prefill_settings"].update(
+                           STBL_METAL_PREFILL_DIRECT_SPAN="0")):
+            bad = deepcopy(reports)
+            mutate(bad[1])
+            with self.assertRaises(ValueError):
+                latency.compare(bad)
+        # Exercise the offline native branch with the mock's real call boundaries.
+        with TemporaryDirectory() as tmp:
+            seed = fixture.Profile()
+            seed.out = Path(tmp)
+            seed.create()
+            build = suite.load(seed.out / "manifest.json")["build"]
+            del build["tokenizer"]
+        for report in reports:
+            report.update(backend="metal", local_changes=False, revision="a" * 40, tokenizer_pin="b" * 40,
+                          library_sha256=build["library"], build=build, shaders=build["shaders"],
+                          stores={k: build[k] for k in ("f11", "f11res")})
+            for run in report["runs"]:
+                pre = fixture.health()["vm_preflight"]
+                host = dict(power="AC", thermal_warning=False, revision=report["revision"], processes_listed=True,
+                            machine="host", os="os")
+                run.update(preflight=pre, host=host, host_end=host.copy(), flags=[], vm_end=pre["end"].copy())
+                for call in run["turns"][0]["calls"]:
+                    call["metal"] = dict(fixture.OPENED)
+                    if call["length"] > 8:
+                        call["metal"].update(spans=1, span_capacity=call["length"], span_bytes=1024)
+        data = latency.compare(reports)
+        self.assertEqual(len(data["results"][0]["ttft_s"]["gains"]), 2)
+        for mutate in (lambda r: r["runs"][1]["vm_end"].update(swapins=5), lambda r: r.update(library_sha256="c" * 64),
+                       lambda r: r["runs"][0]["turns"][0]["calls"][0].update(metal=fixture.OPENED)):
+            bad = deepcopy(reports)
+            mutate(bad[1])
+            with self.assertRaises(ValueError):
+                latency.compare(bad)
+
+
+if __name__ == "__main__":
+    unittest.main()

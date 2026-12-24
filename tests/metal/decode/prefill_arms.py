@@ -1,0 +1,95 @@
+"""Explicit prefill settings shared by the ABI, capacity and application workers."""
+import argparse
+from itertools import combinations
+
+SWITCHES = {
+    "batch-swiglu": "STBL_METAL_PREFILL_BATCH_SWIGLU",
+    "pipeline": "STBL_METAL_PREFILL_PIPELINE",
+    "fused-reduce": "STBL_METAL_PREFILL_FUSED_REDUCE",
+    "direct-span": "STBL_METAL_PREFILL_DIRECT_SPAN",
+}
+
+
+def switches(arm):
+    if not isinstance(arm, str):
+        raise ValueError("expected a prefill arm name")
+    if arm in ("chunked", "layer"):
+        return ()
+    names = arm.split("+")
+    selected = tuple(k for k in SWITCHES if k in names)
+    if len(selected) != len(names):
+        raise ValueError(f"unknown, empty or duplicate prefill switch in {arm!r}")
+    return selected
+
+
+def canonical(arm):
+    return "+".join(switches(arm)) or arm
+
+
+class Once(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            parser.error(f"repeated {option_string}")
+        setattr(namespace, self.dest, values)
+
+
+def add_arm(parser, option="--arm"):
+    parser.add_argument(option, type=canonical, action=Once,
+                        help="chunked, layer, or a '+' combination of " + ", ".join(SWITCHES))
+
+
+def pair(a, b):
+    """Only an immediate parent isolates an incremental contribution."""
+    before, after = set(switches(a)), set(switches(b))
+    if (a != canonical(a) or b != canonical(b) or a == b or b == "chunked" or
+            (before and (not before.issubset(after) or len(after - before) != 1))):
+        raise ValueError("expected chunked, layer or an immediate parent against a different layer arm")
+    return dict(A=a, B=b)
+
+
+def matrix(arm, mib):
+    names = switches(arm)
+    if arm == "chunked":
+        raise ValueError("select layer or the switches to combine")
+    variants = ["chunked", "layer"] + ["+".join(c) for n in range(1, len(names) + 1)
+                                       for c in combinations(names, n)]
+    rows = []
+    for b in variants[1:]:
+        active = switches(b)
+        parents = ["chunked"]
+        if active:
+            parents.append("layer")
+        if len(active) > 1:
+            parents.extend("+".join(k for k in active if k != removed) for removed in active)
+        for a in parents:
+            rows.append(dict(**pair(a, b), added=[k for k in active if k not in switches(a)],
+                             profile=["--against", a, "--arm", b, "--mib", str(mib)]))
+    arms = {}
+    for name in variants:
+        args = ["--arm", name]
+        budget = [] if name == "chunked" else [str(mib << 20)]
+        arms[name] = dict(capacity=args + (["--layer-prefill-bytes"] + budget if budget else []),
+                          latency=args + (["--layer-bytes"] + budget if budget else []))
+    return dict(arms=arms, pairs=rows, order=dict(time="ABBA", latency="ABBA", trace="AB", capacity="AB"))
+
+
+def arm_settings(arm, budget):
+    if (type(budget) is not int or not 0 <= budget < 2**64 or
+            (arm == "chunked") != (budget == 0) or arm != canonical(arm)):
+        raise ValueError("give a positive uint64 byte budget for a layer arm only")
+    enabled = switches(arm)
+    return dict(STBL_METAL_LAYER_PREFILL=str(int(bool(budget))), STBL_METAL_LAYER_PREFILL_BYTES=str(budget),
+                **{key: str(int(name in enabled)) for name, key in SWITCHES.items()})
+
+
+def observed_settings(env):
+    return {k: env.get(k) for k in ("STBL_METAL_LAYER_PREFILL", "STBL_METAL_LAYER_PREFILL_BYTES", *SWITCHES.values())}
+
+
+def check_library(path, arm):
+    """Reject known incompatible builds early. Only the trace can demonstrate activation."""
+    binary = path.read_bytes()
+    for name in switches(arm):
+        if SWITCHES[name].encode() not in binary:
+            raise ValueError(f"library does not recognize the requested switch {name}")
+    return SWITCHES["direct-span"].encode() in binary
