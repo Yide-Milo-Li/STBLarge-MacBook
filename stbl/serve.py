@@ -864,7 +864,6 @@ class Engine:
         self.chunk_s = getattr(a, "prefill_chunk_s", 3.0)  # a turn's prefill in pieces of about this many seconds (0: one call)
         self.chunk_streams_only = getattr(a, "prefill_chunk_streams_only", False)  # serve: only a stream's prefill in pieces
         self.pf_rate, self.pf_alive, self.pf_stream = None, None, False  # tokens / s measured on the pieces; the turn's alive() and stream
-        self.pf_min = 0  # PF_LONG once pieces of PF_PROBE tokens are slow: pf_piece()
         self.accept_ratio = getattr(a, "draft_accept_ratio", 1.0)                    # ratio_of() when the request does not say
         self.mid_system = getattr(a, "mid_system", "inline")                         # place_system()
         self.mid_keeps = keeps_mid_system(self.E)
@@ -979,8 +978,7 @@ class Engine:
         screened, or when logits is true). In a turn that can be stopped (pf_alive set, chunk_s > 0) a long prompt goes in
         pieces, alive() asked before each: stbl_prefill is bit for bit stbl_step_n in chunks of 8 (stbl.h), so any split
         gives the same state and the same last logits. A piece is about chunk_s seconds at the rate measured on the
-        pieces before it (the first one, with no rate yet, PF_PROBE tokens; at least PF_LONG where the experts' reads set its
-        time: pf_piece); PrefillStopped when alive() says no."""
+        pieces before it (the first one, with no rate yet, PF_PROBE tokens); PrefillStopped when alive() says no."""
         full = logits or not self.screen
         if self.pf_alive is None or self.chunk_s <= 0 or (self.chunk_streams_only and not self.pf_stream):
             return self.prefill_call(ids, full)
@@ -1001,18 +999,12 @@ class Engine:
                 return g
 
     PF_PROBE = 512  # the first piece with no rate measured yet: a size the layer-wise prefill already takes as a batch
-    PF_LONG = 2048  # the shortest piece once PF_PROBE tokens take over PF_SLOW_S seconds
-    PF_SLOW_S = 3.0
 
     def pf_piece(self):
-        """The tokens of the next piece: chunk_s seconds at the measured rate, a multiple of 8, at least PF_PROBE, and at
-        least PF_LONG from the first rate under PF_PROBE tokens in PF_SLOW_S seconds on: such a piece's time is the reads of the
-        experts it routes to, nearly as many for PF_PROBE tokens as for PF_LONG, and short pieces read them again each."""
+        """The tokens of the next piece: chunk_s seconds at the measured rate, a multiple of 8, at least PF_PROBE."""
         if self.pf_rate is None:
             return self.PF_PROBE
-        if self.pf_rate * self.PF_SLOW_S < self.PF_PROBE:
-            self.pf_min = self.PF_LONG
-        return max(self.PF_PROBE, self.pf_min, int(self.pf_rate * self.chunk_s) // 8 * 8)
+        return max(self.PF_PROBE, int(self.pf_rate * self.chunk_s) // 8 * 8)
 
     def prefill_call(self, ids, logits):
         if self.vis is not None and hasattr(self.vis, "prefill"):
@@ -3241,8 +3233,7 @@ def main(prepare=None):
                          "output may differ: usage.lenient_tokens counts the tokens taken that way)")
     ap.add_argument("--prefill-chunk-s", type=float, default=0.0, metavar="S",
                     help="a streamed request's long prefill goes in pieces of about S seconds (sized by the prefill rate measured on the "
-                         "pieces before; at least 2048 tokens where the experts are read from the drive), so a client that leaves stops "
-                         "it at the next piece; the state is bit for bit the same as "
+                         "pieces before), so a client that leaves stops it within about S seconds; the state is bit for bit the same as "
                          "one call, and each piece adds a fixed part of a prefill pass (0, the default: one call, and a client that "
                          "leaves stops the turn after its prefill; a request that does not stream: always one call)")
     ap.add_argument("--heartbeat-s", type=float, default=15.0,

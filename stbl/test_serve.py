@@ -3281,15 +3281,6 @@ def check_pfchunk(ckpt):
     nf = [n for n, _ in f.rec]
     say("pfchunk.piece_from_rate", len(nf) >= 3 and nf[0] == probe and nf[1] > probe and nf[1] % 8 == 0,
         f"pieces {nf} (the rate after the first: {f.pf_rate and round(f.pf_rate)} tokens/s)")
-    f, got = engine(3.0), []
-    for rate in (None, 365.0, 171.0, 40.0, 365.0, 1000.0):  # under 512 tokens in 3 s: pieces of 2048 at least from then on
-        f.pf_rate = rate
-        got.append(f.pf_piece())
-    say("pfchunk.long_piece_when_slow", got == [probe, 1088, 512, 2048, 2048, 3000], f"pieces by rate {got}")
-    f = engine(3.0)
-    f.pf_rate = 40.0  # as a model that reads its experts from the drive measures
-    of, _ = f.chat(req(msgs1), "s", None, True, lambda: True)
-    say("pfchunk.slow_same_tokens", of == oa and f.rec[0][0] == 2048 and sum(n for n, _ in f.rec) == sum(na), f"pieces {[n for n, _ in f.rec]}")
     k = [0]
 
     def gone_after_two():
