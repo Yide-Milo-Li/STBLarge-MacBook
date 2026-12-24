@@ -1,6 +1,6 @@
 # Phase 4.2.2: capacity and readers in whole decodes
 
-**The defaults stay at 5,120 slots and 8 readers.** 6,144 slots were faster in every run of the three routes, by 1.9 to 3.6 ms a token at the median after warm-up, and the tails were no worse. But the system compressed memory after warm-up in 8 of the 9 runs at 6,144 slots, with 0.13 to 0.20 GiB free at the lowest point. The session's rule asks for no compression, so its verdict is "keep baseline". 4 and 12 readers gave the same times as 8. Phase 5 later lowered the library's default above 16,384 positions on this 48 GiB machine to [4,096 slots](phase5-capacity.md#verify-the-m5-pro-scan-offline).
+**Phase 4 kept 5,120 slots and 8 readers.** 6,144 slots were faster in every run of the three routes, by 1.9 to 3.6 ms a token at the median after warm-up, and the tails were no worse. But the system compressed memory after warm-up in 8 of the 9 runs at 6,144 slots, with 0.13 to 0.20 GiB free at the lowest point. The session's rule asks for no compression, so its verdict is "keep baseline". 4 and 12 readers gave the same times as 8. The [Phase 5 library](phase5-capacity.md#verify-the-m5-pro-scan-offline) on this 48 GiB machine now opens 4,608 slots through 16,384 positions and 4,096 above that.
 
 The five session reports hold the numbers below: capacity on [chat](phase4-m5pro-capacity-chat.json), [code](phase4-m5pro-capacity-code.json) and the [long document](phase4-m5pro-capacity-long.json), and readers on [chat](phase4-m5pro-readers-chat.json) and [code](phase4-m5pro-readers-code.json).
 
@@ -63,7 +63,7 @@ No difference exceeds the spread. The largest mean gain of a median is 0.14 ms. 
 ## What this decides
 
 - **8 readers stay.** Neither other count gains anything.
-- **5,120 slots stay the default.** 6,144 can still be asked for through `expert_slots` of `stbl_open`. In the engine library it then runs with the serial CRC, which was not measured here.
+- **This comparison kept 5,120 slots.** 6,144 can still be asked for through `expert_slots` of `stbl_open`. In the engine library it then runs with the serial CRC, which was not measured here.
 - **The gain is there if the memory is.** Making 6,144 the default would mean accepting compression on a 48 GiB machine that runs little else. Before that it needs a run beside the MTP weights and runs with memory held elsewhere, and the parallel CRC has to be enabled at that capacity.
 
 ## Limits

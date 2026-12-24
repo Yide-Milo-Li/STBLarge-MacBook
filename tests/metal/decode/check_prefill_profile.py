@@ -14,6 +14,8 @@ from draft_experiment_analysis import count, digest, number
 from prefill_cases import (MIXES, RESERVED, SCHEMA, TIMING, TRAIN, input_name, read_ids, schedule,
                            settings)
 
+LEGACY_SCHEMA = "stbl-metal-prefill-1"
+
 
 def require(ok, message):
     if not ok:
@@ -193,7 +195,10 @@ def validate_attempt(out, manifest, seq, row):
     if mock:
         require(slots == 80, "wrong fixture capacity")
     elif manifest["host"]["chip"] == "Apple M5 Pro" and manifest["host"]["memory_bytes"] == 48 << 30:
-        require(slots == (4096 if case["context"] > 16384 else 5120), "unexpected M5 Pro default capacity")
+        # Older captures used the larger cache and parallel CRC through 16K.
+        short_slots = 5120 if manifest["schema"] == LEGACY_SCHEMA else 4608
+        require(slots == (4096 if case["context"] > 16384 else short_slots), "unexpected M5 Pro default capacity")
+        require(opened["parallel_crc"] == int(slots == 5120), "unexpected M5 Pro default CRC")
     if arm == "P":
         parity(data["parity"], case, plan["switch"], opened, model)
         return data
@@ -264,7 +269,7 @@ def check(out):
     plan, source = m["plan"], m["source"]
     mock = plan["matrix"] == "smoke"
     timed = plan["mode"] == "time" and not mock
-    require(m["schema"] == SCHEMA and m["jobs"] == schedule(plan) and m["readers"] == 8 and
+    require(m["schema"] in (SCHEMA, LEGACY_SCHEMA) and m["jobs"] == schedule(plan) and m["readers"] == 8 and
             m["compiler"].strip() and m["os_file_cache"] == "uncontrolled", "invalid plan or settings")
     require(re.fullmatch("[0-9a-f]{32}", m["session"]), "invalid session ID")
     build = m["build"]
@@ -352,7 +357,7 @@ def confirm(out, repeat, parity_dir):
     manifests = [suite.load(path / "manifest.json") for path in dirs]
     reference = manifests[0]
     for m in manifests[1:]:
-        require(all(m[k] == reference[k] for k in ("build", "model", "source", "compiler", "readers")) and
+        require(all(m[k] == reference[k] for k in ("schema", "build", "model", "source", "compiler", "readers")) and
                 dict(m["plan"], mode="time") == reference["plan"], "experiment changed between sessions")
         require(all(m["host"][k] == reference["host"][k] for k in
                     ("revision", "os", "machine", "memory_bytes", "chip", "python", "kernel", "page_size")),

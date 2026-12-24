@@ -16,7 +16,7 @@ import run_suite_session as suite
 
 HASH = "1" * 64
 SPANS = {64: (776, 66760832), 128: (1552, 133521664), 192: (2328, 200282496), 384: (4664, 401260544)}  # M5 Pro
-OPENED = dict(slots=5120, parallel_crc=1, spans=0, span_capacity=0, span_bytes=0)
+OPENED = dict(slots=4608, parallel_crc=0, spans=0, span_capacity=0, span_bytes=0)
 
 
 def interval(start, seconds):
@@ -37,7 +37,9 @@ def health():
 
 def measurement(job, i, manifest, switch=None):
     case = job["case"]
-    opened = dict(OPENED, slots=4096 if case["context"] > 16384 else 5120)
+    opened = OPENED.copy()
+    if case["context"] > 16384:
+        opened.update(slots=4096, parallel_crc=0)
     pf = dict(interval(0, [100, 80, 81, 101][i % 4]), token=1, logits=HASH, pos=case["n"],
               settings=cases.settings(case, job["arm"], switch), stats=opened.copy())
     # Two mixes of the same length route to different experts.
@@ -137,7 +139,7 @@ class Profile(unittest.TestCase):
             "stale": lambda d: d["prefill"]["before"].update(main=[100, 1]),
             "timing": lambda d: d["prefill"]["delta"].update(seconds=[0] * 9),
             "fallback": lambda d: d["prefill"].update(stats=OPENED),
-            "CRC": lambda d: d["prefill"]["stats"].update(parallel_crc=0),
+            "CRC": lambda d: d["prefill"]["stats"].update(parallel_crc=1),
             "spans": lambda d: d["prefill"]["stats"].update(spans=2),
             "warm": lambda d: d.update(ready=1),
             "missing draft": lambda d: d["first"]["delta"].update(draft=[1, 0]),
@@ -169,6 +171,24 @@ class Profile(unittest.TestCase):
             self.create()
             self.shift_hits(self.out, i, 7000)
             with self.subTest(run=i), self.assertRaisesRegex(ValueError, "lookups"):
+                check.check(self.out)
+
+    def test_m5_pro_cache_policy(self):
+        # Keep the rest of the evidence internally consistent, including its hashes.
+        with patch.dict(OPENED, slots=5120, parallel_crc=1):
+            self.create()
+            with self.assertRaisesRegex(ValueError, "capacity"):
+                check.check(self.out)
+            with patch.object(cases, "SCHEMA", "stbl-metal-prefill-1"):
+                self.create()
+                check.check(self.out)
+        with patch.object(cases, "SCHEMA", "stbl-metal-prefill-1"):
+            self.create()
+            with self.assertRaisesRegex(ValueError, "capacity"):
+                check.check(self.out)
+        with patch.dict(OPENED, parallel_crc=1):
+            self.create()
+            with self.assertRaisesRegex(ValueError, "CRC"):
                 check.check(self.out)
 
     def test_acceptance_matrix(self):

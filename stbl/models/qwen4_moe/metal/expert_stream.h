@@ -43,13 +43,13 @@ inline bool m5_pro_48g(const stbl::metal::compute::DeviceCapabilities &caps) {
     return caps.has_unified_memory && caps.name == "Apple M5 Pro" && caps.max_buffer_length_bytes == 30150672384ULL;
 }
 
-// The 48 GiB M5 Pro compressed memory during the 32K scan at 5,120 slots.
-// Above the 16K scan tier, reserve another 1,024 F11 slots (4.17 GiB)
-// for context and system headroom. An explicit request always wins.
+// On the 48 GiB M5 Pro, leave 2.09 GiB more headroom than a 5,120-slot
+// cache at short contexts and 4.17 GiB more above 16K.
 inline uint32_t expert_capacity(const stbl::metal::compute::DeviceCapabilities &caps,
                                 uint32_t context, int requested, uint64_t total) {
-    const bool long_pro = context > 16384 && m5_pro_48g(caps);
-    const uint32_t slots = requested > 0 ? static_cast<uint32_t>(requested) : (long_pro ? 4096u : 5120u);
+    uint32_t slots = 5120;
+    if (requested > 0) slots = static_cast<uint32_t>(requested);
+    else if (m5_pro_48g(caps)) slots = context <= 16384 ? 4608 : 4096;
     return total < slots ? static_cast<uint32_t>(total) : slots;
 }
 

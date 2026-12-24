@@ -2,6 +2,21 @@
 
 The [session runner](../../tests/metal/decode/run_suite_session.py) compares drafts off and on at one revision. Checks 1 and 2 can share a directory. Give Check 3 its own directory. Follow [CONTRIBUTING](../../CONTRIBUTING.md#checks-before-you-open-a-pull-request) for comparisons against another revision on the same machine. Keep the 13 samples out of tuning.
 
+## 4,608 slots on the 48 GiB M5 Pro
+
+The [library default](phase5-capacity.md#verify-the-m5-pro-scan-offline) uses 4,608 slots through 16,384 positions and 4,096 above that. The choice came from two [training prompts](../../scripts/prompts_train.json), `code-c-1` and `en-story-2`, at an 8,192-position context on `60c1254`. Each size ran twice in opposite order with drafts off and on. The 4,608-slot runs beat the matching 4,096-slot runs in all eight cases. Both sizes had eight valid timings. At 5,120 slots, pageouts or compression flagged five of eight timings. Only that size used parallel CRC. In a separate standalone decoder test, one of two 4,608-slot runs recorded compression after warm-up.
+
+The candidate `0f4659a4` then ran the unmodified suite with a 60-second VM preflight per cold process. Check 1 matched all 256 IDs and every FP32 logit across draft modes. The IDs and stored top-two arrays from all 34 speed runs matched `ab5826e` and `f0a7f9b`. Both speed checks passed strict timing.
+
+| Check | Slots | Cold runs | Verified drafts | Drafts off, tok/s | Drafts on, tok/s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 2 | 4,608 | 8 | 1,182 | 22.053 | 25.431 |
+| 3 | Both sizes | 26 | 12,526 | 20.761 | 23.571 |
+| 3, up to 16K | 4,608 | 20 | 8,907 | 21.560 | 24.708 |
+| 3, above 16K | 4,096 | 6 | 3,619 | 18.095 | 19.780 |
+
+Check 2 ran 2.6% slower with drafts off and 3.4% slower with drafts on than the 5,120-slot session at `ec842dd`. In Check 3 the ten shorter prompts each ran faster in both modes than in the 4,096-slot confirmation at `ab5826e`. The two length groups contain different prompts. The longest context was 23,552 positions. This run did not test 32K capacity.
+
 ## 5,120 slots again at `ec842dd`
 
 `ec842dd` opens 5,120 slots up to 16,384 positions and keeps the uncached weight reads of `ab5826e`. [Checks 1 and 2](phase5-m5pro-ec842dd.json) ran five and a half hours after the last restart, after ten minutes without other work, with `--vm-quiet-seconds 60`. **Check 2 passed strict timing at the speed of `f0a7f9b`:**

@@ -56,8 +56,9 @@ again as above.
 
 ## Memory limits
 
-The [expert cache](phase5-capacity.md#verify-the-m5-pro-scan-offline) defaults to 5,120 slots,
-or 4,096 above 16,384 positions on the 48 GiB M5 Pro, capped at the enabled expert count. Its size does not
+On the 48 GiB M5 Pro, the [expert cache](phase5-capacity.md#verify-the-m5-pro-scan-offline) defaults to
+4,608 slots through 16,384 positions and 4,096 above that. Other devices default to 5,120 slots.
+The cache holds at most the number of enabled experts. Its size does not
 depend on free memory, so `run` and `serve` stop on `--reserve`, `--mode agent`,
 `--headroom`, `--cache-max-gib`, `STBL_CACHE_HEADROOM_GIB`,
 `STBL_CACHE_RESERVE_GIB` and `STBL_CACHE_MAX_GIB`. `--reserve 0`,

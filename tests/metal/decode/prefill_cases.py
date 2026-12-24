@@ -14,7 +14,7 @@ RESERVED = ["zh-essay-8", "en-story-6", "code-py-2", "code-swift-1"]
 # route to few distinct experts, which can understate the misses of a real prompt.
 MIXES = {mix: [key for key in suite.load(TRAIN) if key not in RESERVED and key.startswith("code-") == (mix == "code")]
          for mix in ("prose", "code")}
-SCHEMA = "stbl-metal-prefill-1"
+SCHEMA = "stbl-metal-prefill-2"
 TIMING = ("norm", "row_wait", "attention", "router", "expert_read", "compute", "shared", "head", "per_position")
 
 
