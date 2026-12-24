@@ -254,7 +254,10 @@ class Run:
         done = monotonic()
         lines = self.trace.read_text().splitlines()
         assert len(lines) == len(self.result["turns"]) + 2
-        row = dict(case=case, stream=stream, **json.loads(lines[-1]))
+        observed = json.loads(lines[-1])
+        # A chat prompts again after an engine error. Its record then holds only the completed calls.
+        assert not observed.get("incomplete"), "the engine failed during the turn, see the child's stderr"
+        row = dict(case=case, stream=stream, **observed)
         if self.name.startswith("http") and not cut:
             assert stats, "missing HTTP turn statistics"
             assert stats["ids"] == row["ids"] and stats["conversation_id"] == sid

@@ -190,6 +190,43 @@ class PiecePolicies(unittest.TestCase):
         self.assertEqual((self.capture / "run/trace.jsonl").read_bytes(), b"")
         self.assertNotIn(str(self.root), out.getvalue())
 
+    def failed_turn(self, fault, message):
+        """Run the real clients with a child that fails in its third prefill call. Only chat makes three."""
+        (self.root / "prefill_latency_child.py").write_text(f"""import os, sys
+sys.path.insert(0, {str(probe.HERE)!r})
+import prefill_latency_child as child
+import server_http_mock as mock
+
+real, calls = mock.Library.do_prefill, []
+
+def do_prefill(self, m, tokens, n, logits):
+    calls.append(n)
+    if len(calls) == 3:
+        {fault}
+    return real(self, m, tokens, n, logits)
+
+mock.Library.do_prefill = do_prefill
+child.main()
+""")
+        argv = ["probe", "--mock", "--scenario", "fresh", "--capture-dir", str(self.capture)]
+        out = StringIO()
+        with (patch.object(sys, "argv", argv), patch.object(probe.signal, "signal"), redirect_stdout(out),
+              patch.object(probe, "HERE", self.root), self.assertRaisesRegex(AssertionError, message)):
+            probe.main()
+        report = json.loads(out.getvalue())
+        self.assertFalse(report["completed"])
+        self.assertEqual([r["name"] for r in report["runs"]], ["run", "chat"])
+        self.assertEqual([r["capture"]["complete"] for r in report["runs"]], [True, False])
+        return [json.loads(line) for line in (self.capture / "chat/trace.jsonl").read_text().splitlines()]
+
+    def test_engine_failure_in_chat(self):
+        # The chat survives an engine error and prompts again, so only the
+        # trace tells the runner that the turn has no result.
+        _, failed = self.failed_turn("self.err = 'injected engine failure'; return -1", "engine failed")
+        self.assertTrue(failed["incomplete"])
+        self.assertEqual([c["length"] for c in failed["calls"]], [512, 499])
+        self.assertIn("injected engine failure", (self.capture / "chat/stderr").read_text())
+
     def test_ordinary_capture(self):
         out = subprocess.check_output([sys.executable, "-B", probe.__file__, "--mock", "--arm", "chunked",
                                        "--scenario", "sessions", "--capture-dir", self.capture], timeout=120)
