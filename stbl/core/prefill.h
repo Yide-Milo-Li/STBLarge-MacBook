@@ -63,6 +63,7 @@ struct PfState {
     // end position, and per (layer, expert) of this request 1 routed, 2 routed in its last p.keep rows, 4 read by the decode path since the
     // last prefill request, 8 a guess read and kept unrouted (the draft head's groups after the layers, as in ev_freq: always 0)
     uint32_t hand_tick = 0;
+    bool hand_pool = false;  // this request takes the expert pool: the cache is too small for the one order (pf_hand_begin; pf_sched reads it)
     int64_t hand_end = -1;
     std::vector<uint8_t> hand_mark;
     int64_t fk_end = -1;  // STBL_PF_PARTS 1: the prefill request's end position (its last rows), set by prefill / prefill_vl

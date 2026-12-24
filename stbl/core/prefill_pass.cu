@@ -159,7 +159,8 @@ bool pf_x_async(stbl_model *m) { return pff_part(kPfpKxr) && m->recipe->pf_group
 // prefill request's ds_tick (PfState::hand_tick); a prefill call that starts where the last one ended with no decode call in between (a
 // prompt fed in pieces) goes on with the same request. Only which experts are read, when and into which slot change, never what is
 // computed. With STBL_PF_LEDGER a line per prefill call of what it handed over. Not with STBL_SLOT_POOLS or without decay counts
-// (STBL_EVICT_TAIL 0): the pool then.
+// (STBL_EVICT_TAIL 0): the pool then. A request that finds the cache too small for its reads ahead (pf_room below 0) takes the pool too:
+// the order would empty the front layers, which the decode path asks for first. Chosen once a request, before pf_borrow moves slots.
 bool pf_sched(const stbl_model *m) {
     static const int env = [] {
         const char *e = getenv("STBL_PF_SCHED");
@@ -167,7 +168,26 @@ bool pf_sched(const stbl_model *m) {
         if (strcmp(e, "0") && strcmp(e, "1")) throw std::runtime_error(std::string("STBL_PF_SCHED=") + e + ": 0 (the expert pool) or 1 (one slot order)");
         return atoi(e);
     }();
-    return (env < 0 ? m->recipe->pf_sched_default(m) : env == 1) && m->ev_tail > 0 && !m->sp;
+    return (env < 0 ? m->recipe->pf_sched_default(m) : env == 1) && m->ev_tail > 0 && !m->sp && !m->lwp->hand_pool;
+}
+// The slots the one order has left for the reads ahead of a request of n positions, at the layer that has the fewest (below 0: a read
+// ahead would find none): the cache's slots now (pf_borrow has taken none yet), less those of the cached experts of the layers after the
+// next one (the order leaves them alone until their layer runs; the draft head's go first and do not count), less the most that the layer
+// and the next one can route to, plus take_slot's picks open to reads ahead (pool_left past a layer's experts, as in queue_read). All of
+// it counts of this request, this model and this cache: no constant here.
+int pf_room(const stbl_model *m, const PfState &p, int n) {
+    const int L = m->c.layers, E = m->c.experts;
+    std::vector<int> held(L + 1, 0);
+    for (auto &kv : m->ec.where)
+        if (const int ly = (int)(kv.first >> 32); ly < L) held[ly]++;
+    const int slots = (int)(m->ec.where.size() + m->free_slots.size()) + m->ec.slots - m->next_slot;
+    const int most = (int)std::min<int64_t>((int64_t)n * m->c.topk, E), picks = std::max(0, p.pool_n - E);
+    int room = INT32_MAX;
+    for (int il = L - 2, later = 0; il >= 0; il--) {  // (the last layer reads ahead for none)
+        later += held[il + 2];
+        room = std::min(room, slots - later - 2 * most + picks);
+    }
+    return room;
 }
 // STBL_PF_LEDGER=1 (0, not set: off; reports only): a line per pass of how the cache served it -- per layer the experts it routes to,
 // those cached, those cached at the end of the previous pass -- the cached experts at its start and how many of them were there at
@@ -1371,10 +1391,10 @@ int pf_auto_cap(stbl_model *m, PfState &p, int n);  // STBL_PREFILL_MAX=auto: co
 void pf_auto_line(stbl_model *m, PfState &p, int ctx);
 
 // STBL_PF_SCHED: a prefill request of n positions from m->pos starts (before pf_borrow moves slots): its end, its marks cleared, the cached
-// experts the decode path read since the last request marked; one that starts at the last call's end with no decode call since (ds_tick
-// unchanged) goes on with that request's marks, its last rows' no longer the last
+// experts the decode path read since the last request marked, its slot order chosen (hand_pool); one that starts at the last call's end
+// with no decode call since (ds_tick unchanged) goes on with that request's marks and order, its last rows' no longer the last
 __attribute__((noinline)) void pf_hand_begin(stbl_model *m, PfState &p, int n) {
-    if (!pf_sched(m)) return;
+    if (!pf_sched(m) && !p.hand_pool) return;  // (hand_pool: the last request's choice, pf_sched's other terms held)
     const int L = m->c.layers, E = m->c.experts;
     const bool cont = m->ds_tick == p.hand_tick && m->pos == p.hand_end && p.hand_mark.size() == m->xg.size() * E;
     p.hand_end = m->pos + n;
@@ -1382,6 +1402,10 @@ __attribute__((noinline)) void pf_hand_begin(stbl_model *m, PfState &p, int n) {
         for (uint8_t &b : p.hand_mark) b &= (uint8_t)~2;
         return;
     }
+    const int room = pf_room(m, p, n);
+    p.hand_pool = room < 0;
+    fprintf(stderr, "stbl: prefill of %d positions: %s (%d slots to spare for reads ahead at the tightest layer)\n", n,
+            p.hand_pool ? "the expert pool, the cache is too small for the one slot order" : "the one slot order", room);
     p.hand_mark.assign(m->xg.size() * E, 0);
     for (auto &kv : m->ec.where)
         if (const uint32_t u = m->ds_use[kv.second.first]; (int)(kv.first >> 32) < L && u > p.hand_tick && u <= m->ds_tick)
@@ -1389,9 +1413,9 @@ __attribute__((noinline)) void pf_hand_begin(stbl_model *m, PfState &p, int n) {
 }
 // the request ends (after pf_return): the decode path's reads from here on; STBL_PF_LEDGER: a line of what the cache hands over
 __attribute__((noinline)) void pf_hand_end(stbl_model *m, PfState &p) {
-    if (!pf_sched(m)) return;
-    p.hand_tick = m->ds_tick;
-    if (!pf_ledger()) return;
+    if (!pf_sched(m) && !p.hand_pool) return;
+    p.hand_tick = m->ds_tick;  // (the pool's requests too: the next one marks what the decode path reads from here, not what this one read)
+    if (!pf_ledger() || p.hand_pool) return;
     const int L = m->c.layers, E = m->c.experts;
     unsigned long q[4] = {0, 0, 0, 0}, dec = 0, dec_kept = 0, guess = 0;
     for (uint8_t b : p.hand_mark) dec += (b & 4) != 0;
