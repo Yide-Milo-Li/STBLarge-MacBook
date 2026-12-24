@@ -4,6 +4,8 @@ Use [prefill_profile.py](../../tests/metal/decode/prefill_profile.py) for a cold
 
 ## Run a session
 
+For explicit combinations, incremental comparisons and matching capacity or application runs, see [Comparing Qwen4 prefill switches](prefill-combinations.md).
+
 Start from the repository root. Set `CKPT` to the local checkpoint beside its converted F11 stores, `LIB` to the engine library and `OUT` to a new directory outside the checkout. Set `COMPILER` to the compiler version and flags used to build the library, omitting local paths. Choose `MATRIX` and `MODE` below.
 
 ```sh
@@ -20,7 +22,7 @@ python3 -B "$tests/check_prefill_profile.py" "$OUT"
 | `confirm` | 4096 / 8192, 8192 / 16384 and 8192 / 32768 | Prose and code, each off and on |
 | `smoke` | 17 / 64 | Four-layer CPU fixture, off and on |
 
-A forces chunked prefill. B enables layer prefill at 64 MiB unless `--mib` selects another listed size. The runner supplies decimal bytes. For an isolated comparison at the same budget, `--switch batch-swiglu` or `--switch pipeline` makes A the unmodified layer path and enables only `STBL_METAL_PREFILL_BATCH_SWIGLU` or `STBL_METAL_PREFILL_PIPELINE` in B. These experiments require a build containing that switch. The checker verifies the layer spans and rejects a chunked fallback. The switch name in a binary alone cannot prove that a particular kernel or lease schedule ran. Check the candidate's own diagnostics before attributing a gain to it.
+A forces chunked prefill. B enables layer prefill at 64 MiB unless `--mib` selects another listed size. The runner supplies decimal bytes. For an isolated comparison at the same budget, `--switch` with one of the four [switch names](prefill-combinations.md) makes A the unmodified layer path and enables only that switch in B. These experiments require a build containing that switch. The checker verifies the layer spans and rejects a chunked fallback. The switch name in a binary alone cannot prove that a particular kernel or lease schedule ran. Check the candidate's own diagnostics before attributing a gain to it.
 
 [Input generation](../../tests/metal/decode/prefill_cases.py) uses only [training prompts](../../scripts/prompts_train.json). The code mix takes the `code-` prompts and the prose mix all others, except the reserved ones. Encode each string followed by two newlines with the local tokenizer, without special tokens. Repeat the concatenated cycle and truncate at the requested count. The file is short: all 91 prompts gave [1,923 IDs](device-prefill.md#m5-pro-span-measurements), so the code cycle repeats many times in a long input and reuses more experts than real code would. Each result reports its `cycle` in tokens and the number of `repeats`. The manifest records key order, reserved keys, the model registry revision, tokenizer version and file digest, cycle lengths and ID digests. Keep the reserved prompts and suite samples out of tuning.
 

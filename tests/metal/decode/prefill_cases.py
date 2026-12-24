@@ -2,13 +2,13 @@
 from pathlib import Path
 
 import run_suite_session as suite
+from prefill_arms import SWITCHES, arm_settings, pair, switches
 
 ROOT = Path(__file__).resolve().parents[3]
 TRAIN = ROOT / "scripts/prompts_train.json"
 MODEL = ROOT / "stbl/models/qwen4_moe"
 BUDGETS = (64, 128, 192, 384)
 MATRICES = ("screen", "budgets", "crossover", "confirm", "smoke")
-SWITCHES = {"batch-swiglu": "STBL_METAL_PREFILL_BATCH_SWIGLU", "pipeline": "STBL_METAL_PREFILL_PIPELINE"}
 RESERVED = ["zh-essay-8", "en-story-6", "code-py-2", "code-swift-1"]
 # Use every other prompt. A cycle of a few prompts would repeat dozens of times in 4,096 tokens and
 # route to few distinct experts, which can understate the misses of a real prompt.
@@ -37,20 +37,42 @@ def cases(matrix, mib):
 
 def schedule(plan):
     mode, switch = plan["mode"], plan["switch"]
-    if (switch is not None and switch not in SWITCHES) or (switch and plan["matrix"] == "budgets"):
+    if (switch is not None and switch not in SWITCHES) or (selection(plan) and plan["matrix"] == "budgets"):
         raise ValueError("screen budgets without other switches")
     arms = {"time": "ABBA", "trace": "AB", "parity": "P"}[mode]
     return [dict(case=case, arm=arm, index=i) for case in cases(plan["matrix"], plan["mib"])
             for i, arm in enumerate(arms)]
 
 
+def selection(plan):
+    if "arms" not in plan:
+        return plan["switch"]
+    arms = plan["arms"]
+    if plan["switch"] is not None or arms != pair(arms["A"], arms["B"]):
+        raise ValueError("invalid explicit prefill comparison")
+    return arms
+
+
+def labels(switch):
+    if isinstance(switch, dict):
+        return switch
+    return pair("layer", switch) if switch else pair("chunked", "layer")
+
+
 def settings(case, arm, switch):
-    # For a single optimization, A is its immediate parent at the very same budget.
-    enabled = arm == "B" or (arm == "A" and switch is not None)
-    return dict(STBL_DSPARK=str(int(case["mtp"])), STBL_MTP_DRAFTS="7", STBL_METAL_PREFETCH_FILL="0",
-                STBL_METAL_LAYER_PREFILL=str(int(enabled)),
-                STBL_METAL_LAYER_PREFILL_BYTES=str(case["budget"] if enabled else 0),
-                **{key: str(int(arm == "B" and name == switch)) for name, key in SWITCHES.items()})
+    # Same-open parity starts from a forced chunked state.
+    name = "chunked" if arm in ("P", "control") else labels(switch)[arm]
+    env = arm_settings(name, 0 if name == "chunked" else case["budget"])
+    # Preserve the exact manifest and worker settings of the original paired runner.
+    # Its launch environment drops every inherited STBL_ variable.
+    if switch in (None, "batch-swiglu", "pipeline"):
+        for key in ("fused-reduce", "direct-span"):
+            del env[SWITCHES[key]]
+    elif arm == "P" and any("fused-reduce" in switches(name) for name in labels(switch).values()):
+        # The engine loads the reduction shader at open and refuses a later request without it.
+        # The worker sets the switch again for the control, A and B before each prefill.
+        env[SWITCHES["fused-reduce"]] = "1"
+    return dict(STBL_DSPARK=str(int(case["mtp"])), STBL_MTP_DRAFTS="7", STBL_METAL_PREFETCH_FILL="0", **env)
 
 
 def tokenizer_path(ckpt):
@@ -58,16 +80,20 @@ def tokenizer_path(ckpt):
     return path if path.exists() else ckpt / "tokenizer-compat/tokenizer.json"
 
 
-def fingerprint(ckpt, lib, mock):
+def engine_identity(ckpt, lib):
     # Hash the store manifests and stat the payloads without warming all the weights.
     shaders = [p for root in (ROOT / "stbl/metal/compute", MODEL / "metal") for p in root.glob("*.metal")]
     return dict(library=suite.sha256_file(lib), shaders={p.name: suite.sha256_file(p) for p in sorted(shaders)},
                 checkpoint=suite.checkpoint_evidence(str(ckpt)),
                 f11=suite.sha256_file(Path(str(ckpt) + ".f11") / "f11.manifest"),
                 f11res=suite.sha256_file(Path(str(ckpt) + ".f11res") / "res.manifest"),
-                tokenizer=suite.sha256_file(ckpt / "ids.txt" if mock else tokenizer_path(ckpt)),
                 makefile=suite.sha256_lf(ROOT / "stbl/metal/engine/Makefile"),
                 dispatcher=suite.sha256_lf(ROOT / "stbl/metal/compute/dispatcher.mm"))
+
+
+def fingerprint(ckpt, lib, mock):
+    return dict(engine_identity(ckpt, lib),
+                tokenizer=suite.sha256_file(ckpt / "ids.txt" if mock else tokenizer_path(ckpt)))
 
 
 def training_cycle(encode, mix):

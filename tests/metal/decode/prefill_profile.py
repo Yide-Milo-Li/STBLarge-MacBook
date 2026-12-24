@@ -9,8 +9,9 @@ import uuid
 
 import capacity_model
 import run_suite_session as suite
+from prefill_arms import Once, add_arm, check_library, pair
 from prefill_cases import (BUDGETS, MATRICES, ROOT, SCHEMA, SWITCHES, fingerprint, inputs, schedule,
-                           settings)
+                           selection, settings)
 
 
 @contextlib.contextmanager
@@ -47,9 +48,10 @@ def capture(a, lock):
     out, ckpt, lib = a.out, a.ckpt, a.lib
     mock = a.matrix == "smoke"
     plan = dict(matrix=a.matrix, mib=a.mib, switch=a.switch, mode=a.mode)
+    if a.arm:
+        plan["arms"] = pair(a.against or "chunked", a.arm)
     jobs = schedule(plan)
-    if a.switch and SWITCHES[a.switch].encode() not in lib.read_bytes():
-        raise ValueError("library does not recognize the requested switch")
+    direct = check_library(lib, a.arm or a.switch or "layer")
     host = suite.host(a)
     if not mock and (host["power"] != "AC" or host["thermal_warning"] is not False or not host["processes_listed"]):
         raise ValueError("need AC, thermal status and a visible process list")
@@ -57,13 +59,20 @@ def capture(a, lock):
     manifest = dict(schema=SCHEMA, session=uuid.uuid4().hex, plan=plan, jobs=jobs, host=host, model=model,
                     source=inputs(ckpt, out, plan), build=fingerprint(ckpt, lib, mock), readers=8,
                     compiler=a.compiler, os_file_cache="uncontrolled")
+    if a.mode == "trace" and a.arm:
+        if check_library(a.timing_lib, a.arm) != direct:
+            raise ValueError("trace and timing builds disagree on direct span support")
+        manifest["timing_library"] = suite.sha256_file(a.timing_lib)
+        if manifest["timing_library"] == manifest["build"]["library"]:
+            raise ValueError("use a separate diagnostic library for tracing")
+        manifest["direct_span_counter"] = direct
     suite.write(out / "manifest.json", manifest)
     attempts = []
     for seq, job in enumerate(jobs):
         print(f"{seq + 1}/{len(jobs)} {job}", flush=True)
         log, raw = out / f"{seq:03}.log", out / f"{seq:03}.json"
         trace = out / f"{seq:03}.jsonl" if a.mode == "trace" else None
-        env = environment(job, a.switch, mock, trace)
+        env = environment(job, selection(plan), mock, trace)
         command = [sys.executable, "-B", str(Path(__file__).with_name("prefill_worker.py")),
                    str(ckpt), str(lib), str(out), str(seq), str(os.getpid())]
         row = dict(seq=seq, job=job, manifest=suite.digest(manifest))
@@ -82,7 +91,8 @@ def capture(a, lock):
                 if path and path.exists():
                     row[path.suffix[1:]] = suite.sha256_file(path)
             suite.write(out / "attempts.json", attempts)
-        if fingerprint(ckpt, lib, mock) != manifest["build"] or (not mock and
+        companion_changed = a.timing_lib and suite.sha256_file(a.timing_lib) != manifest["timing_library"]
+        if companion_changed or fingerprint(ckpt, lib, mock) != manifest["build"] or (not mock and
                 (suite.revision(ROOT) != host["revision"] or suite.local_changes(ROOT) is not False)):
             raise ValueError("build, checkout or checkpoint changed during capture")
         row["verified_build"] = suite.digest(manifest["build"])
@@ -101,9 +111,17 @@ def main():
     p.add_argument("--matrix", choices=MATRICES, default="screen")
     p.add_argument("--mode", choices=("time", "parity", "trace"), default="time")
     p.add_argument("--mib", type=int, choices=BUDGETS, default=64)
-    p.add_argument("--switch", choices=SWITCHES, help="compare one layer optimization against its layer parent")
+    choice = p.add_mutually_exclusive_group()
+    choice.add_argument("--switch", choices=SWITCHES, action=Once, help="compare one optimization with layer")
+    add_arm(choice)
+    add_arm(p, "--against")
+    p.add_argument("--timing-lib", type=Path, action=Once, help="ordinary build paired with an explicit --arm trace")
     p.add_argument("--compiler", help="compiler version and build flags used for this library, without local paths")
     a = p.parse_args()
+    if a.against and not a.arm:
+        p.error("--against needs --arm")
+    if bool(a.timing_lib) != bool(a.arm and a.mode == "trace"):
+        p.error("--timing-lib is required only for --arm with --mode trace")
     mock = a.matrix == "smoke"
     if not mock and (sys.platform != "darwin" or not a.compiler):
         p.error("production capture needs macOS and --compiler")

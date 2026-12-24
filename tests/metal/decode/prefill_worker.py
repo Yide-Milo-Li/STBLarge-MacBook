@@ -10,7 +10,7 @@ from time import perf_counter
 
 import capacity_probe
 import run_suite_session as suite
-from prefill_cases import ROOT, TIMING, fingerprint, read_ids, settings
+from prefill_cases import ROOT, TIMING, fingerprint, labels, read_ids, selection, settings
 
 
 def sha(data):
@@ -143,7 +143,7 @@ class Probe:
         # then replay the prompt from the same initial image for the restore test.
         initial = self.save()
         records = []
-        for arm in ("control", "A", "B") if switch else ("A", "B"):
+        for arm in ("control", "A", "B") if labels(switch)["A"] != "chunked" else ("A", "B"):
             env = settings(self.case, arm, switch)
             os.environ.update(env)
             for restore in (False, True):
@@ -194,9 +194,9 @@ def worker(ckpt, lib_path, out, seq):
                       backend=capacity_probe.backend(lib), slots_argument=slots, free=probe.free,
                       ready=probe.ready, opened=probe.opened, open_seconds=opened - start)
         if arm == "P":
-            result["parity"] = probe.parity(plan["switch"])
+            result["parity"] = probe.parity(selection(plan))
         else:
-            pf, end = probe.prefill(settings(case, arm, plan["switch"]))
+            pf, end = probe.prefill(settings(case, arm, selection(plan)))
             result.update(prefill=pf, open_to_token_seconds=end - start)
             if not case["mtp"]:
                 probe.drafts(pf["token"])

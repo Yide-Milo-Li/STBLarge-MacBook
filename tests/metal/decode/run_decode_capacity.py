@@ -37,6 +37,8 @@ import threading
 import time
 from pathlib import Path
 
+from prefill_arms import add_arm, arm_settings
+
 COUNTERS = {"pageins": "Pageins", "pageouts": "Pageouts", "swapins": "Swapins", "swapouts": "Swapouts",
             "compressions": "Compressions", "decompressions": "Decompressions",
             "free_pages": "Pages free", "compressor_pages": "Pages occupied by compressor"}
@@ -153,6 +155,7 @@ def main(argv=None):
     p.add_argument("--contexts", type=int, nargs="+", help="ABI contexts, default 4096 8192 16384 32768")
     p.add_argument("--prefetch-fill", action="store_true", help="reserve and enable one shared ABI prefetch round")
     p.add_argument("--layer-prefill-bytes", type=int, help="require layer-wise ABI prefill with this span budget")
+    add_arm(p)
     p.add_argument("--plan-only", action="store_true", help="write ABI estimates without opening the library")
     p.add_argument("--forced", type=int, default=0)
     p.add_argument("--capacities", type=int, nargs="+")
@@ -171,6 +174,13 @@ def main(argv=None):
     p.add_argument("--hog-gib", type=float, default=0.0)
     p.add_argument("--json", type=Path, required=True)
     args = p.parse_args(argv)
+    if args.arm:
+        if not args.lib:
+            p.error("--arm requires --lib")
+        try:
+            arm_settings(args.arm, args.layer_prefill_bytes or 0)
+        except ValueError as exc:
+            p.error(str(exc))
     if not 0 <= args.vm_quiet_seconds <= 600 or (args.vm_quiet_seconds and (not args.lib or args.plan_only)):
         p.error("--vm-quiet-seconds needs a live --lib scan and accepts 0 to 600 seconds")
     if args.layer_prefill_bytes is not None and (not args.lib or not 0 < args.layer_prefill_bytes < 2**64):

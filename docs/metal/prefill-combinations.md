@@ -1,0 +1,130 @@
+# Comparing Qwen4 prefill switches
+
+Use `--arm` to select `chunked`, the original `layer` pass, or one or more
+layer optimizations joined by `+`. The tools set every switch explicitly for
+these runs. They leave the engine defaults and the [paired suite](phase5-suite.md)
+unchanged.
+
+| Name | Environment variable | Evidence in a layer trace |
+| --- | --- | --- |
+| `batch-swiglu` | `STBL_METAL_PREFILL_BATCH_SWIGLU` | One `batch_swiglu` dispatch per routed batch. The control has one `rank_swiglu` per job. |
+| `pipeline` | `STBL_METAL_PREFILL_PIPELINE` | At least one successful `ahead_leases` acquisition. Deferred attempts alone fail. |
+| `fused-reduce` | `STBL_METAL_PREFILL_FUSED_REDUCE` | Only `fused_reduce` appears for reduction, with `ceil(rows / 64)` dispatches per span and layer. The control has two `reduce` dispatches per position and layer. |
+| `direct-span` | `STBL_METAL_PREFILL_DIRECT_SPAN` | `direct_span_tiles` equals the layer count times the number of eight-position tiles, rounding the tail up. |
+
+## Choose a comparison
+
+From the repository root, print the matrix or run the offline tests.
+
+```sh
+tests=tests/metal/decode
+python3 -B "$tests/prefill_compare.py" matrix
+python3 -B "$tests/test_prefill_combinations.py"
+```
+
+The matrix lists 17 arms and 59 distinct pairs. Each pair gives the
+[profile](prefill-profile.md) arguments. Each arm gives the corresponding
+capacity and application arguments. Select a smaller set with
+`matrix --arm batch-swiglu+pipeline`. The matrix generator launches no workers.
+Use `--mib` to choose a common budget. Both layer arms must use the same
+budget. Chunked takes no budget in the capacity or application commands.
+For profiles, `--arm` selects B. The control A defaults to chunked.
+
+Compare the combination with `--against chunked` for total prefill gain and
+with `--against layer` for the gain over grouping alone. To measure the
+incremental effect of one switch, remove just that switch from the candidate
+and use the resulting arm as the control. For example, the commands below
+measure what pipeline adds to batch SwiGLU. The original `--switch pipeline`
+compares pipeline alone with layer. Keep the budget sweep separate.
+
+## Collect and verify one pair
+
+The following Bash commands ran on x86-64 WSL with Python 3.12, the four-layer
+Qwen4 CPU fixture and the two switches present in its libraries. Set `CKPT`
+to the fixture beside its converted stores, `LIB` to the ordinary CPU library,
+`TRACE` to its separate diagnostic build and `OUT` to an empty directory outside
+the checkout. Keep each failed or flagged attempt and use fresh paths for a retry.
+
+```bash
+python3 -B "$tests/prefill_profile.py" --ckpt "$CKPT" --lib "$TRACE" --out "$OUT/trace" --matrix smoke --mode trace --timing-lib "$LIB" --against batch-swiglu --arm batch-swiglu+pipeline
+for run in first repeat parity; do
+  mode=time
+  if [ "$run" = parity ]; then mode=parity; fi
+  python3 -B "$tests/prefill_profile.py" --ckpt "$CKPT" --lib "$LIB" --out "$OUT/$run" --matrix smoke --mode "$mode" --against batch-swiglu --arm batch-swiglu+pipeline
+done
+python3 -B "$tests/prefill_compare.py" profile "$OUT/first" "$OUT/repeat" "$OUT/parity" "$OUT/trace" > "$OUT/comparison.json"
+```
+
+For native capture use the production checkpoint, both matching libraries
+and the [profile runner's compiler and host settings](prefill-profile.md#run-a-session).
+Use `screen` or `confirm` in place of `smoke`. Time the ordinary build in
+A/B then B/A order and repeat the full sequence in a second session.
+Parity compares both arms and forced chunked prefill within one open.
+If either arm uses `fused-reduce`, the worker opens with that switch on to
+load its shader, then sets it for each prefill call. The control turns it off.
+The profile, capacity and native application comparisons require the digest
+of `kernels_qwen4_prefill_reduce.metal` whenever the pair uses this switch.
+Only a chunked control gets the 15% comparison. Each case keeps its own
+input, context, MTP setting, repeat noise and first and steady decode windows.
+
+The checker matches the ordinary library hash recorded at trace capture,
+compiler description, host, shaders, checkpoint, input, cache policy, spans,
+lookups, logits and continuation. The diagnostic library has its own digest.
+Pass the ordinary build's `--compiler` text to the trace session as well. An
+extra trace flag in that text makes the sessions differ.
+The binary switch names detect missing options. Only the trace shows activation,
+and only for its own calls. A trace from an older library can lack
+`direct_span_tiles` on the earlier paths. A build exposing direct span must
+report zero when it is off. Native trace differences subtract A from B.
+Do not add GPU time to the exposed row, slot or
+submission waits. Mixed submissions stay under `mixed`. MTP flush can include
+the same intervals.
+
+## Check capacity and application behavior
+
+This capacity plan reads the fixture metadata without opening a library.
+
+```sh
+python3 -B "$tests/run_decode_capacity.py" --lib "$LIB" --ckpt "$CKPT" --ids "$CKPT/ids.txt" --capacities 80 --contexts 64 --layer-prefill-bytes 67108864 --arm batch-swiglu+pipeline --plan-only --json "$OUT/capacity-plan.json"
+```
+
+For a native [scan](phase5-capacity.md), use production IDs, the target capacity
+and context, a 60-second VM preflight and separate JSON paths for A and B.
+Omit `--plan-only` and run both MTP modes to the context limit. Pass the files
+in A/B order to `prefill_compare.py capacity` with `--capacity` and `--context`.
+Explicit arms use capacity schema 3. A completed native pair records memory
+observations with `fits: null`. Keep the original default-capacity checks
+separate. They do not accept these experimental scans.
+
+The [application probe](prefill-latency.md) uses a separate tokenizer fixture
+and a mock library for this check. It runs the checkout's CLI and loopback
+server, including cancellation, session restore and prefix reuse.
+
+```bash
+for i in 0 1 2 3; do
+  arm=batch-swiglu
+  if [ "$i" = 1 ] || [ "$i" = 2 ]; then arm=batch-swiglu+pipeline; fi
+  python3 -B "$tests/prefill_latency.py" --mock --arm "$arm" --layer-bytes 67108864 > "$OUT/latency-$i.json"
+done
+python3 -B "$tests/prefill_compare.py" latency "$OUT"/latency-{0,1,2,3}.json > "$OUT/latency.json"
+```
+
+For native application runs replace `--mock` with the production `--lib` and
+`--ckpt`. Keep mix, token count, context, MTP and scenario fixed for all four
+runs. The checker rejects overlapping or reordered sessions and reports
+call lengths by turn. With MTP off it also compares the saved session state
+between processes. With MTP on that state includes draft costs measured in
+each process, so use the same-open parity session. Native runs also report
+first-token, first-text and cancellation times where present. Add
+`--profile "$OUT/first"` to either offline comparison to check its build,
+arms and budget against the ordinary native timing session.
+
+The capacity and application workers record the settings they received
+and check native spans. The ordinary ABI cannot identify the selected
+reduction, buffer layout or lease schedule. Activation stays unverified.
+The application mock checks propagation only. A separate WSL run with
+the CPU dispatcher exercised all four switches together on a four-layer
+fixture. The 17-token profile matched chunked prefill and the original
+layer pass with MTP off and on. A 33-token prompt at 1 MiB exercised
+two 16-token spans and a one-token tail. GPU arithmetic, memory use and
+speed still need verification on Apple Silicon.

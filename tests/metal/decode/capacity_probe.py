@@ -8,6 +8,8 @@ import sys
 import threading
 import time
 
+from prefill_arms import SWITCHES, arm_settings, observed_settings
+
 WIDTH = 8
 SAMPLE_SECONDS = 1.0  # between the supervisor's memory samples
 FILL_POLLS = 600  # a tenth of a second each, for reads in flight
@@ -198,10 +200,11 @@ def probe(path, ckpt, ids, case):
     os.environ.update(STBL_METAL_LAYER_PREFILL=str(int(bool(budget))), STBL_METAL_LAYER_PREFILL_BYTES=str(budget))
     os.environ.update(STBL_DSPARK=str(int(case["mtp"])), STBL_MTP_DRAFTS=str(WIDTH - 1),
                       STBL_METAL_PREFETCH_FILL=str(int(case["prefetch_fill"])))
-    # The capacity report describes the baseline span layout and lease schedule.
-    for key in ("STBL_DUMP", "STBL_DUMP_ROUTES", "STBL_DRAFT_TOPK",
-                "STBL_METAL_PREFILL_BATCH_SWIGLU", "STBL_METAL_PREFILL_PIPELINE"):
+    for key in ("STBL_DUMP", "STBL_DUMP_ROUTES", "STBL_DRAFT_TOPK", "STBL_METAL_PREFILL_TRACE_FILE",
+                *SWITCHES.values()):
         os.environ.pop(key, None)
+    if "arm" in case:
+        os.environ.update(arm_settings(case["arm"], budget))
     if not os.environ.get("STBL_METAL_ROOT"):
         os.environ["STBL_METAL_ROOT"] = str(Path(__file__).resolve().parents[3] / "stbl")
     lib = bind(path)
@@ -216,6 +219,8 @@ def probe(path, ckpt, ids, case):
         # The parent needs the argument itself: an explicit request for the
         # default size leaves the same cache as the automatic policy.
         result = dict(exercise(lib, model, ids, case), slots_argument=slots, backend=backend(lib))
+        if "arm" in case:
+            result["prefill_settings"] = observed_settings(os.environ)
         if sys.platform == "darwin":
             import resource
             result["process_peak_rss_bytes"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
