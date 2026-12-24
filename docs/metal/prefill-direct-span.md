@@ -62,6 +62,16 @@ matched. Both direct passes counted 16 dense tiles.
 | All three on | 5,356,128 | 848,128 |
 
 The test guards unused tile fields and injects lost dense and head
-completions. These host checks establish copy counts and simulated parity.
-Native Metal synchronization, device parity, memory pressure and throughput
-require Apple Silicon measurements.
+completions. It also passed with grouped F11 on, for this fixture and for one
+with eight ranks and 96 experts, at the same copy counts. With
+`STBL_METAL_PREFILL_DIRECT_SPAN=1` in the environment, the
+[fault test](../../tests/metal/decode/test_layer_prefill.cpp) and the
+[pipeline test](../../tests/metal/decode/test_prefill_pipeline.cpp) passed with
+packed SwiGLU off and on. They cover late rows, failed expert reads, binding
+retries, allocation failures and quarantined leases. Only the fault test then
+compares direct views with chunked prefill. The pipeline test's sequential
+reference inherits the switch.
+
+These host checks establish copy counts and simulated parity. Native Metal
+synchronization, device parity, memory pressure and throughput require Apple
+Silicon measurements.
