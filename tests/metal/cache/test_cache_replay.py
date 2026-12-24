@@ -367,6 +367,19 @@ def refusals(path):
             invoke(path, *args, "--schedule", "layer:17", name, value, status=2)
     invoke(path, *args, "--schedule", "layer:17", "--schedule", "chunked:17", status=2, reason="repeated")
     invoke(path, *args, "--schedule", "chunked:17", "--json", path.parent, status=1, reason="cannot write")
+    # A scheduled report is streamed, so a missed check here would truncate the trace.
+    captured = path.read_bytes()
+    invoke(path, *args, "--schedule", "layer:17", "--json", path, status=2, reason="overwrite")
+    assert path.read_bytes() == captured
+    # These reports can fit in the output buffer, where only the final flush can fail.
+    full = Path("/dev/full")
+    if full.exists():
+        for extra in ([], ["--schedule", "layer:17", "--pipeline", "off"]):
+            invoke(path, *args, *extra, "--json", full, status=1, reason="cannot write /dev/full")
+            with full.open("w") as stdout:
+                result = subprocess.run([REPLAY, "--trace", str(path), *map(str, args + extra)], text=True,
+                                        stdout=stdout, stderr=subprocess.PIPE)
+            assert (result.returncode, result.stderr) == (1, "cache_replay: cannot write stdout\n"), result
     output = path.with_suffix(".json")
     output.write_text("untouched")
     for bad in ("layer:16", "chunked:18", "layer:17,chunked:1", "layer:4294967295,chunked:18"):
