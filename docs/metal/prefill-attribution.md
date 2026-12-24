@@ -11,11 +11,12 @@ gain. The diagnostic build adds host work and writes JSONL during the call.
 
 From the repository root, set `SESSION` to the trace session directory,
 `TRACE` to one complete JSONL call and `OUT` to a separate private directory.
-The session reader runs the profile checker, including the input, build,
-output and counter checks. The single-file reader checks the recorded
-schedule without the manifest. It also accepts calls that start after a
-prefix. Use a fresh file for each call. An appended second call, a missing
-summary or a mixed call ID fails validation.
+The profile checker replays the recorded schedule of each attributed call.
+It also checks the input, build, output and counters. The session reader
+runs it before grouping the calls. The single-file reader checks the
+schedule without the manifest and accepts calls that start after a prefix.
+Use a fresh file for each call. An appended second call, a missing summary
+or a mixed call ID fails validation.
 
 ```sh
 tests=tests/metal/decode

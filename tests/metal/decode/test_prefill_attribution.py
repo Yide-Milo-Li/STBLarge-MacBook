@@ -170,32 +170,48 @@ class Attribution(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.read(bad)
 
+    def profile(self, data, seconds=1.0, settings=None):
+        """Pass a capture to the session checker with the matching case, model and counters."""
+        self.path.write_text("".join(json.dumps(row) + "\n" for row in data), encoding="utf-8")
+        s = data[-1]
+        case = dict(n=s["positions"], mtp="mtp" in s["stages"], context=32768)
+        pf = dict(stats=dict(spans=s["spans"], span_capacity=s["positions"] * s["spans"]), seconds=seconds, settings=settings or {},
+                  delta=dict(main=[0, sum(s["jobs_per_expert"].values())],
+                             seconds=[0, 0, 0, s["qsa_select_us"] * 1e-6, 0, 0, 0, 0, 0]))
+        return trace_summary(self.path, case, dict(layers=2, experts=1, top_k=1, qsa_layers=1), pf, 8)
+
     def test_profile_identity_and_legacy_trace(self):
         raw = capture(17, start=0, chunked=True)
-        case = dict(n=17, mtp=True, context=32768)
-        model = dict(layers=2, experts=1, top_k=1, qsa_layers=1)
-        pf = dict(stats=dict(spans=0, span_capacity=0),
-                  delta=dict(main=[0, 6], seconds=[0, 0, 0, 3e-6, 0, 0, 0, 0, 0]))
-
-        def check(data):
-            self.path.write_text("".join(json.dumps(row) + "\n" for row in data), encoding="utf-8")
-            return trace_summary(self.path, case, model, pf, 8)
-
-        self.assertEqual(check(raw)["submissions"], len(raw) - 1)
+        self.assertEqual(self.profile(raw)["submissions"], len(raw) - 1)
         bad = deepcopy(raw)
         bad[1]["call_id"] = "5"
         with self.assertRaisesRegex(ValueError, "mixed"):
-            check(bad)
+            self.profile(bad)
         bad = deepcopy(raw)
         bad[-1]["attribution"]["context"] = 16384
         with self.assertRaisesRegex(ValueError, "cold prefill"):
-            check(bad)
+            self.profile(bad)
         legacy = [{k: r[k] for k in ("kind", "dispatches", "encode_us", "wait_us", "commit_us", "gpu_us")}
                   for r in raw[:-1]]
         legacy.append({k: v for k, v in raw[-1].items() if k != "attribution"})
-        self.assertEqual(check(legacy)["submissions"], len(raw) - 1)
+        self.assertEqual(self.profile(legacy)["submissions"], len(raw) - 1)
         with self.assertRaisesRegex(ValueError, "attribution trace"):
             analyze(self.path)
+
+    def test_profile_replays_the_schedule(self):
+        # The profile totals still agree in every case below.
+        raw = capture(17, start=0, chunked=True)
+        dense = next(i for i, r in enumerate(raw) if r.get("layer") == 1)
+        for i, key, value in [(dense, "layer", 0), (dense, "first", 8), (dense, "layer_type", "gdn"),
+                              (dense, "stage_dispatches", {}), (dense, "retry", 1), (dense, "routed_layer", None),
+                              (-1, "attribution", None), (-1, "attribution", dict(raw[-1]["attribution"], ple_layer=1))]:
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                self.profile([*raw[:i], dict(raw[i], **{key: value}), *raw[i:][1:]])
+        for key in ("span_start", "phase", "qsa_select_us"):
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                bad = deepcopy(raw)
+                del bad[dense][key]
+                self.profile(bad)
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ import capacity_probe
 import run_suite_session as suite
 from draft_experiment_analysis import count, digest, number
 from prefill_arms import COALESCE, switches
+from prefill_attribution import analyze
 from prefill_cases import (MIXES, RESERVED, SCHEMA, TIMING, TRAIN, input_name, labels, read_ids, schedule,
                            selection, settings)
 
@@ -163,9 +164,9 @@ def trace_summary(path, case, model, pf, readers, direct_counter=False, check_gr
             summary["spans"] == pf["stats"]["spans"] and summary["tiles"] == (n + 7) // 8,
             "incomplete prefill trace")
     if "attribution" in summary or call_id is not None:
-        a = summary.get("attribution", {})
-        require(call_id and a.get("call_id") == call_id and a["version"] == 1 and a["count"] == totals["submissions"]
-                and a["start"] == a["pending"] == a["pending_fold"] == 0 and a["context"] == case["context"]
+        # Correct totals can hide a wrong owner, range or stage. Replay each submission before matching the case.
+        a = analyze(path)["attribution"]
+        require(a["start"] == 0 and a["context"] == case["context"]
                 and a["mtp"] == case["mtp"] and a["span_capacity"] == pf["stats"]["span_capacity"]
                 and len(a["layer_types"]) == model["layers"] and a["layer_types"].count("Q") == model["qsa_layers"]
                 and a["top_k"] == model["top_k"] and a["experts"] == model["experts"],
