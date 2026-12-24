@@ -96,6 +96,11 @@ def read_input(ckpt, path, source):
     return ids, dict(info, cycle=len(cycle), file_sha256=hashlib.sha256(raw).hexdigest())
 
 
+def outcome(row):
+    """Drop what may vary between processes. Total lookups follow from the routes, unlike hits and misses."""
+    return {k: v for k, v in row.items() if k not in ("before", "after", "delta", "seconds")}
+
+
 def compare(rows, parity, config):
     """Compare only matched cold observations. Never use same-open counters here."""
     control = rows["chunked"]
@@ -107,6 +112,8 @@ def compare(rows, parity, config):
         require(row["arm"] == arm and row["mtp"] == control["mtp"] and row["opened"] == control["opened"]
                 and row["backend"] == control["backend"] and row["input"] == control["input"],
                 f"{arm}: unmatched model, input or cache policy")
+        require(list(map(outcome, row["setup"])) == list(map(outcome, control["setup"])),
+                f"{arm}: different history before the prompt")
         offset = config["prefix"]
         for call, piece in zip(row["calls"], arms[arm], strict=True):
             env = settings(config, row["mtp"], piece["path"], piece.get("target", 0))
@@ -124,17 +131,14 @@ def compare(rows, parity, config):
                         for c, p in zip(row["calls"], parity["calls"][arm], strict=True)),
                     f"{arm}: cold prefill differs from parity")
         for window in ("first", "steady"):
-            require(all(row[window][k] == control[window][k] for k in ("tokens", "next", "pos")),
-                    f"{arm}: mismatched {window} decode window")
+            require(outcome(row[window]) == outcome(control[window]), f"{arm}: mismatched {window} decode window")
     pairs = []
     for tail in config["tails"]:
         split, hybrid = rows.get(f"split-layer:{tail}"), rows.get(f"hybrid:{tail}")
         if not hybrid:
             continue
         if split:
-            a, b = split["calls"][0], hybrid["calls"][0]
-            require(all(a[k] == b[k] for k in ("offset", "positions", "settings", "stats", "token", "logits")),
-                    "different first calls at the same split")
+            require(outcome(split["calls"][0]) == outcome(hybrid["calls"][0]), "different first calls at the same split")
         full = rows["layer"]["prefill_seconds"]
         pairs.append(dict(mtp=control["mtp"], tail=tail,
                           split_overhead_seconds=split["prefill_seconds"] - full if split else None,

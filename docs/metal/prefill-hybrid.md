@@ -100,7 +100,8 @@ after any failure.
   `calls` contains absolute zero-based offsets, lengths, settings, logit
   hashes, raw span counters and reconstructed span lengths (tile widths
   for chunked calls). `first` and `steady` use consecutive greedy decode
-  windows with matching tokens across arms. Each window and call reports
+  windows with matching tokens and total lookups across arms. Only the split
+  into hits and misses can differ. Each window and call reports
   main and draft lookups, `delta.main` and `delta.draft` as hits then misses,
   and `delta.seconds` in `timing_fields` order, including router time.
   Each interval must start from the counters where the previous one ended,

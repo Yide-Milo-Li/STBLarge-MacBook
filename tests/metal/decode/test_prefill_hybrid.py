@@ -227,16 +227,17 @@ class Calls(unittest.TestCase):
 class Comparisons(unittest.TestCase):
     def test_cache_and_split(self):
         config = dict(CONFIG, tails=[16])
-        window = dict(tokens=[1, 2], next=3, pos=42)
+        window = dict(tokens=[1, 2], next=3, pos=42, lookups=32, draft_lookups=0)
+        history = dict(path="verify", offset=0, positions=5, kept=3, pos=3, lookups=66, draft_lookups=0)
         base = dict(mtp=False, opened=EMPTY, ready=0, free=80, backend="simulated", input="ids",
-                    first=window, steady=dict(window, pos=44))
+                    setup=[history], first=window, steady=dict(window, pos=44))
         rows = {}
         for i, (arm, pieces) in enumerate(schedule(37, [16])[0].items(), 1):
             offset, calls = 3, []
             for p in pieces:
                 env = settings(config, False, p["path"], p.get("target", 0))
                 calls.append(dict(**p, token=1, logits="same", offset=offset, pos=offset + p["positions"],
-                                  settings=env, stats=EMPTY))
+                                  settings=env, stats=EMPTY, lookups=90, draft_lookups=0))
                 offset += p["positions"]
             rows[arm] = dict(base, arm=arm, calls=calls, prefill_seconds=i)
         pair, = compare(rows, None, config)
@@ -248,7 +249,11 @@ class Comparisons(unittest.TestCase):
                            ("calls", [dict(first, positions=22), end]), ("calls", [first, dict(end, logits="other")]),
                            ("calls", [first, dict(end, settings=first["settings"])]),
                            ("calls", [first, dict(end, offset=23)]),
-                           ("first", dict(window, next=4)), ("steady", dict(window, pos=44, tokens=[2, 1]))):
+                           ("first", dict(window, next=4)), ("steady", dict(window, pos=44, tokens=[2, 1])),
+                           # Fewer counted lookups can look like fewer misses.
+                           ("first", dict(window, lookups=29)), ("steady", dict(window, pos=44, draft_lookups=1)),
+                           ("calls", [dict(first, lookups=89), end]),
+                           ("setup", []), ("setup", [dict(history, lookups=65)])):
             damaged = deepcopy(rows)
             damaged["hybrid:16"][key] = value
             with self.subTest(key=key), self.assertRaises(ValueError):
