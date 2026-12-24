@@ -104,7 +104,10 @@ def match_profile(directory, result, candidate, budget):
             build == candidate["build"] and budget == manifest["plan"]["mib"] << 20,
             "ordinary profile build, arms or budget differ")
     if "revision" in candidate:
-        require(manifest["host"]["revision"] == candidate["revision"], "application revision differs")
+        host = manifest["host"]
+        require(host["revision"] == candidate["revision"], "application revision differs")
+        require(all((h["machine"], h["os"]) == (host["machine"], host["os"]) for run in candidate["runs"]
+                    for h in (run["host"], run["host_end"])), "application host differs from the profile")
     else:
         require(manifest["model"] == candidate["model"] and manifest["host"]["memory_bytes"] == candidate["physical_bytes"],
                 "capacity model or physical memory differs")

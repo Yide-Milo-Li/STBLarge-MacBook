@@ -106,11 +106,16 @@ class Combinations(unittest.TestCase):
             self.assertEqual(diag["counts"]["direct_span_tiles"], 20480)
             self.assertEqual(case["change_B_minus_A_us"]["slot_wait_us"], 0)
             manifest = suite.load(dirs[0] / "manifest.json")
-            candidate = dict(build=manifest["build"], revision=manifest["host"]["revision"])
+            candidate = dict(build=manifest["build"], revision=manifest["host"]["revision"],
+                             runs=[dict(host=manifest["host"], host_end=manifest["host"])])
             del candidate["build"]["tokenizer"]
             link = dict(arms=PAIR)
             compare.match_profile(dirs[0], link, candidate, BUDGET)
             self.assertEqual(link["profile_session"], "a" * 32)
+            candidate["runs"].append(dict(host=manifest["host"], host_end=dict(manifest["host"], machine="other")))
+            with self.assertRaisesRegex(ValueError, "application host"):
+                compare.match_profile(dirs[0], link, candidate, BUDGET)
+            candidate["runs"].pop()
             candidate["build"]["library"] = "2" * 64
             with self.assertRaisesRegex(ValueError, "profile build"):
                 compare.match_profile(dirs[0], link, candidate, BUDGET)
