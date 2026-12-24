@@ -46,6 +46,14 @@ def traces(path, producer):
     for bad in (rows[:-1], rows + rows, [first, *rows], [summary], rows[1:],
                 [{k: v for k, v in row.items() if k not in {"expert_jobs", "expert_runs"}} for row in rows]):
         reject(replay.extract, encode(bad), io.StringIO())
+    # Split a run, then merge two experts. Every batch, dispatch and run total
+    # still adds up. Only the independent route histogram disagrees.
+    for i, sizes in ((0, [32, 32]), (1, [64])):
+        changed = [*rows[:-1], dict(summary, expert_run_count=16 + len(sizes) - len(rows[i]["expert_runs"]))]
+        changed[i] = dict(rows[i], expert_runs=sizes)
+        reject(replay.extract, encode(changed), io.StringIO())
+    for groups in ({"65": 7}, {"26": 20}, {"40": 13}, {"520": 1}, {"65": 8.0}, {"-65": -8}, {}, []):
+        reject(replay.extract, encode([*rows[:-1], dict(summary, jobs_per_expert=groups)]), io.StringIO())
     # An aborted call can leave dense submissions before the first routed one.
     # A lost line can be dense too. The run totals alone show neither.
     dense = dict(kind="gdn", dispatches=7)
@@ -73,7 +81,8 @@ def exercise(tmp, runner):
     rows.append(dict(kind="mixed", expert_jobs=33, expert_runs=[16, 9, 7, 1], dispatches=13))
     rows.append(dict(positions=33, spans=1, expert_layers=1, expert_top_k=5, expert_run_count=8, routed_batches=5,
                      stages={"routed": {"dispatches": 52}, "batch_swiglu": {"dispatches": 5}},
-                     expert_run_jobs=165, jobs_by_layer_expert=[33] * 4 + [16, 9, 7, 1]))
+                     expert_run_jobs=165, jobs_per_expert={"33": 4, "16": 1, "9": 1, "7": 1, "1": 1},
+                     jobs_by_layer_expert=[33] * 4 + [16, 9, 7, 1]))
     trace.write_bytes(encode(rows).getvalue())
     control = [2] * 8
     prices.write_text(json.dumps({"gate_up": {"global": {"control": control, "64": 3},

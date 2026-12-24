@@ -94,6 +94,8 @@ match the per-layer counts and `positions × expert_layers × expert_top_k`.
 The dispatches of all submissions, dense ones included, must add up to the
 stage totals. It rejects incomplete, concatenated, chunked and older traces.
 `jobs_per_expert` counts a whole span and loses the submission boundaries.
+It comes from the route selection, so the reader uses it to bound the number
+and length of the runs. A full batch can cut at most one group in two.
 The reader limits each JSONL record to 4 MiB and spools the counts to a
 temporary file. The runner reuses at most 64 synthetic experts.
 

@@ -1,6 +1,7 @@
 """Validate one layer-prefill JSONL and stream its submission boundaries to the standalone F11 runner."""
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 from pathlib import Path
@@ -54,7 +55,8 @@ def extract(stream, output):
     # submissions in memory or start the runner before seeing that summary.
     digest = hashlib.sha256()
     summary = None
-    jobs = batches = runs = largest = longest = grouped_total = submitted = 0
+    jobs = runs = longest = grouped_total = submitted = 0
+    batch_jobs = Counter()  # at most 64 sizes
     # A capture uses the same projection and activation modes throughout.
     modes = {(columns, packed) for columns in (False, True) for packed in (False, True)}
     for line in iter(lambda: stream.readline(4 * 1024 * 1024 + 1), b""):
@@ -84,19 +86,27 @@ def extract(stream, output):
         grouped_total += grouped
         print(count, len(sizes), *sizes, file=output)
         jobs += count
-        batches += 1
+        batch_jobs[count] += 1
         runs += len(sizes)
-        largest = max(largest, count)
         longest = max(longest, max(sizes))
 
+    batches = sum(batch_jobs.values())
     require(summary and batches, "need a completed layer trace with expert runs")
     n = integer(summary["positions"], 1 << 30, 9)
     integer(summary["spans"], n)
     k = integer(summary["expert_top_k"], 8)
     layers = integer(summary["expert_layers"], 1024)
-    require(largest <= 8 * k and longest <= n and jobs == n * k * layers and
+    require(max(batch_jobs) <= 8 * k and longest <= n and jobs == n * k * layers and
             integer(summary["expert_run_jobs"], jobs) == jobs and integer(summary["expert_run_count"], jobs) == runs and
             integer(summary["routed_batches"], jobs) == batches, "wrong run totals")
+    # The routes give the size of each expert's group in a span, apart from
+    # the encoder. Only a full batch can end inside a group, at most one each.
+    groups = summary["jobs_per_expert"]
+    require(type(groups) is dict, "invalid routed expert groups")
+    groups = {integer(int(size), n): integer(v, jobs) for size, v in groups.items()}
+    require(sum(size * v for size, v in groups.items()) == jobs and longest <= max(groups) and
+            sum((size + 8 * k - 1) // (8 * k) * v for size, v in groups.items()) <= runs
+            <= sum(groups.values()) + batch_jobs[8 * k], "runs disagree with the routed expert groups")
     stages = summary["stages"]
     # The stages count every submission of the call, dense ones included.
     require(type(stages) is dict and submitted == sum(integer(s["dispatches"], submitted) for s in stages.values()),
