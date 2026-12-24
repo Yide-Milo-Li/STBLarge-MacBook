@@ -52,10 +52,10 @@ Decode slowdown is `B/A - 1`, separately for the first 128 retained tokens
 and the next 128. For each window, divide each arm's range by its median
 elapsed time and take the larger ratio as noise. A median paired slowdown
 strictly above noise fails the screen. A prefill gain must exceed noise too.
-The checker compares exact decimal ratios, so a tie counts as noise. Check each session and the pooled
-measurements so that drift between sessions cannot hide a regression.
-Raw peaks can inform a separate memory investigation. They cannot establish
-a memory fit.
+The checker compares exact decimal ratios, so a change equal to noise does
+not exceed it. Check each session and the pooled measurements so that drift
+between sessions cannot hide a regression. Raw peaks can inform a separate
+memory investigation. They cannot establish a memory fit.
 
 The 15% test uses the pooled median paired prefill gain and requires a
 positive gain in every pair against chunked. A layer or immediate parent
