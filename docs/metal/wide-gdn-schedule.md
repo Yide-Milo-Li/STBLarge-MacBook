@@ -81,7 +81,9 @@ reads to the wait and runs auxiliary kernels on copies of their declared
 ranges. Fault cases cover missing storage, a missing library, late encode
 failure, commit refusal, lost completion and an incomplete dispatch count.
 Both builds let each writable range reach the last 16 bytes of every
-other range and require a refusal.
+other range and require a refusal. After a lost completion or a wrong
+count, the host test restores the state and position, reuses the dirty
+scratch and compares the outputs with a clean run.
 The mutation test requires the expected diagnostic for each changed source.
 
 Both builds compare the three FP32 projections and their BF16 rounding

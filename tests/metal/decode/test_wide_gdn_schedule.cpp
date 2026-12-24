@@ -134,6 +134,12 @@ struct Fixture {
         cursor = {start, start + n};
     }
 
+    void outputs(uint32_t n, Result &r) const {
+        r.state.assign(data(v.state), data(v.state) + state.total_bytes);
+        r.combined.assign(data(v.combined), data(v.combined) + n * stride);
+        r.normalized.assign(data(v.normalized), data(v.normalized) + n * stride);
+    }
+
     // Dispatches check only their own arguments. A write that reaches the
     // last words of any other range must be refused before the first one.
     void overlaps(const WideGdnStage &valid) {
@@ -271,17 +277,30 @@ struct Fixture {
         stage_sim::fault = Fault::Commit;
         reject(test, "commit");
         REQUIRE(stage_sim::submissions == commits);
+        // Two banks, so a failed group has already folded twice.
+        constexpr uint32_t n = 9;
+        stage_sim::fault = Fault::None;
+        const auto clean = run({n}, 16, false);
+        reset(kSequence);
         for (auto fault : {Fault::Wait, Fault::ShortCount}) {
             stage_sim::fault = fault;
             WideGdnStageReport r;
-            REQUIRE(!run_wide_gdn_stage(d, s, test, cursor, 1, 16, true, r, err));
+            REQUIRE(!run_wide_gdn_stage(d, s, test, cursor, n, 16, false, r, err));
             REQUIRE(cursor.failed && cursor.position == kStart && !r.timing.dispatches && !r.layout.scratch_bytes);
             REQUIRE(err.field == (fault == Fault::Wait ? "wait" : "dispatches"));
             REQUIRE(std::memcmp(data(v.state), initial.data(), initial.size()));
             const auto count = stage_sim::starts;
             stage_sim::fault = Fault::None;
-            REQUIRE(!run_wide_gdn_stage(d, s, test, cursor, 1, 16, true, r, err));
+            REQUIRE(!run_wide_gdn_stage(d, s, test, cursor, n, 16, false, r, err));
             REQUIRE(err.field == "state" && stage_sim::starts == count);
+            // Restore the state and position, but resume in the scratch that
+            // still holds the failed group's vectors and pending deltas.
+            reset(kSequence);
+            REQUIRE(run_wide_gdn_stage(d, s, test, cursor, n, 16, false, r, err));
+            REQUIRE(!cursor.failed && cursor.position == kStart + n);
+            Result resumed;
+            outputs(n, resumed);
+            compare(resumed, clean, false);
             reset(kSequence);
         }
 #endif
@@ -409,9 +428,7 @@ struct Fixture {
         }
         REQUIRE(cursor.position == cursor.context);
         exact("retained residual", data(v.residual), input.data(), input.size());
-        result.state.assign(data(v.state), data(v.state) + state.total_bytes);
-        result.combined.assign(data(v.combined), data(v.combined) + total * stride);
-        result.normalized.assign(data(v.normalized), data(v.normalized) + total * stride);
+        outputs(total, result);
         return result;
     }
 
