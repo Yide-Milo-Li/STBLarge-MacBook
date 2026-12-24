@@ -51,7 +51,8 @@ Pair adjacent runs in each ABBA sequence. Prefill gain is `1 - B/A`.
 Decode slowdown is `B/A - 1`, separately for the first 128 retained tokens
 and the next 128. For each window, divide each arm's range by its median
 elapsed time and take the larger ratio as noise. A median paired slowdown
-strictly above noise fails the screen. Check each session and the pooled
+strictly above noise fails the screen. A prefill gain must exceed noise too.
+The checker compares exact decimal ratios, so a tie counts as noise. Check each session and the pooled
 measurements so that drift between sessions cannot hide a regression.
 Raw peaks can inform a separate memory investigation. They cannot establish
 a memory fit.

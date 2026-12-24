@@ -152,6 +152,22 @@ class Qualification(unittest.TestCase):
         edit(self.first, lambda r, m: r["prefill"].update(seconds=[100, 81.92, 81.92, 100][r["seq"]]))
         self.assertTrue(tool.report(self.first)["cases"][0]["meets_50_tokens_s"])
 
+    def test_prefill_ties(self):
+        session(self.parity, "c", mode="parity")
+        # Binary floating point puts the first gain above its equal noise and the second gain below 15%.
+        for seconds, gain, clears in (([92, 77.28, 90.72, 108], .16, False), ([90, 76.5, 88.4, 104], .15, True)):
+            with self.subTest(gain=gain):
+                for directory, key in ((self.first, "a"), (self.repeat, "b")):
+                    session(directory, key)
+                    edit(directory, lambda r, m: (r["prefill"].update(seconds=seconds[r["seq"]]),
+                                                  r.update(open_to_token_seconds=200)))
+                result = tool.report(self.first, repeat=self.repeat, parity=self.parity)
+                case, = result["cases"]
+                self.assertAlmostEqual(case["pooled"]["prefill"]["median_gain"], gain)
+                self.assertTrue(case["meets_15_percent"])
+                self.assertIs(case["clears_prefill_noise"], clears)
+                self.assertEqual(result["status"], "promising" if clears else "incomplete")
+
     def test_pooled_noise_cannot_erase_first_session(self):
         session(self.first, "a")
         session(self.repeat, "b")

@@ -31,14 +31,19 @@ def distribution(values):
     return dict(median=median(values), range=[min(values), max(values)])
 
 
-def slowdown(seconds):
-    # Exact decimal ratios avoid reporting a regression when the slowdown equals
-    # the spread, e.g. 1.1 - 1 rounds above 0.1 in binary floating point.
+def paired_changes(seconds):
+    """Return B/A - 1 for each adjacent pair and the repeat noise."""
+    # Exact decimal ratios keep a change that equals the noise or the 15% gate
+    # on the right side of it, e.g. 1.1 - 1 rounds above 0.1 in binary floating point.
     values = [Fraction(str(t)) for t in seconds]
     a = [t for i, t in enumerate(values) if i % 4 in (0, 3)]
     b = [t for i, t in enumerate(values) if i % 4 in (1, 2)]
     changes = [y / x - 1 for x, y in zip(a, b, strict=True)]
-    noise = max((max(t) - min(t)) / median(t) for t in (a, b))
+    return changes, max((max(t) - min(t)) / median(t) for t in (a, b))
+
+
+def slowdown(seconds):
+    changes, noise = paired_changes(seconds)
     return dict(paired_slowdowns=list(map(float, changes)), median_slowdown=float(median(changes)),
                 noise=float(noise), regression=median(changes) > noise)
 
@@ -57,7 +62,11 @@ def decode(rows, window):
 def comparison(rows, n, control):
     seconds = [r["seconds"] for r in rows]
     prefill = profile.comparison(seconds, n, control)
-    prefill["regression"] = slowdown(seconds)["regression"]
+    changes, noise = paired_changes(seconds)
+    faster, gain = max(changes) < 0, -median(changes)
+    prefill.update(regression=-gain > noise, clears_noise=faster and gain > noise)
+    if prefill["meets_15_percent"] is not None:
+        prefill["meets_15_percent"] = faster and gain >= Fraction(15, 100)
     for field in ("lookups", "misses", "peak_rss_bytes", "open_s", "open_to_token_s"):
         for key, values in by_arm(rows, field).items():
             prefill[key][field] = distribution(values)
