@@ -192,11 +192,16 @@ The example shows the default slot and span lists. Use measured span caps
 in positions. A cap above the prompt length clips to it. A split cap must
 be a multiple of eight above eight. Each slot count must fit the main
 catalog and cover `--pinned-routes` (default 2) times the acquisition
-limit `min(experts, 8 * top_k)`. The layer pool (`--pool`) defaults to all
-experts in one layer. `--pipeline off|on|both` defaults to both. Sequential
-leases can use the pool up to the acquisition limit. Overlap halves the
-pool per lease, rounding down, and acquires the next batch before releasing
-the current one. A single route set or pool slot forces sequential execution.
+limit `min(experts, 8 * top_k)`. With drafts off, the engine loads the
+whole catalog at open when the slots hold it and then never misses. At that
+size the replay still starts empty and counts each expert's first use as a
+miss.
+
+The layer pool (`--pool`) defaults to all experts in one layer.
+`--pipeline off|on|both` defaults to both. Sequential leases can use the
+pool up to the acquisition limit. Overlap halves the pool per lease,
+rounding down, and acquires the next batch before releasing the current
+one. A single route set or pool slot forces sequential execution.
 
 **Retention.** Each layer schedule runs four times from empty. Only `lru`
 models the current cache. The other runs change which unpinned key to evict
