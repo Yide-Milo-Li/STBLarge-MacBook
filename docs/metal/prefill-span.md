@@ -12,6 +12,13 @@ nonempty span. A shorter final pass can change which experts the first decode
 step finds in the cache. It costs an extra visit to every layer. Measure
 prefill time separately from decode time and cache misses.
 
+Each `stbl_prefill` call plans its own spans. By default terminal chat
+[feeds a long prompt in several calls](prefill-latency.md#what-to-compare),
+and a saved history checkpoint can split one too. A tail target applies to
+every such piece. At 64 MiB, a target of 64 turns a 512-token piece from one
+pass into 504 + 8 in either layout. To compare schedules, time a single call
+for the whole prompt.
+
 Both settings take unsigned decimal position counts through 4294967295.
 Unset or zero disables each one. Empty strings, signs, whitespace, other
 characters and overflow fail before the call can commit a pending verification
