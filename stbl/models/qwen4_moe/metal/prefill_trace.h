@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <map>
+#include <random>
 #include <stdexcept>
 #include <string>
 
@@ -32,6 +33,37 @@ struct PrefillTrace {
         active = this;
     }
     ~PrefillTrace() { active = nullptr; }
+
+    // The first prepare_fold may flush work retained by a previous API call.
+    // Keep its own range until the first new span (or chunk) begins.
+    void prepare(const Qwen4Decoder &decoder, uint32_t pending, bool columns, bool drafts,
+                 uint32_t capacity = 0, uint32_t reduction = 0) {
+        if (model) return;
+        model = &decoder.shape();
+        std::random_device random;
+        call_id = std::to_string((uint64_t{random()} << 32) | random());
+        origin = decoder.position();
+        context = decoder.config().context;
+        prefix = pending;
+        prefix_fold = columns ? pending : 0;
+        with_mtp = drafts;
+        span_capacity = capacity;
+        reduce_rows = reduction;
+        span(origin - pending, pending);
+        work("fold", span_start, pending);
+    }
+    void span(uint64_t base, uint32_t n) {
+        span_start = base;
+        span_rows = n;
+    }
+    void work(const char *role, uint64_t base, uint32_t n, int layer = -1,
+              bool parallel = false, uint32_t fold = 0) {
+        current = {role, base, n, layer, parallel, fold};
+    }
+    void selected(double us) {
+        qsa += us;
+        pending_selection = us;
+    }
 
     void account(const DecodeTokenReport &r) {
         row_wait += r.row_wait_us;
@@ -58,9 +90,16 @@ struct PrefillTrace {
 
     // Mark boundaries in the encoder without changing command buffers. Drop
     // the previous dispatch counts if a binding forces a rebuild.
-    void begin() {
+    void begin(uint32_t attempt = 0, uint8_t part = 0, uint64_t position = 0, uint32_t columns = 0) {
         stages.clear();
         pending_jobs = pending_runs = 0;
+        retry = attempt;
+        split_part = part;
+        routed_layer = -1;
+        // MTP encodes the anchor one position before the true successor.
+        // The surrounding main tile must survive a nested flush.
+        batch_work = mtp ? Work{"mtp", position, columns ? columns : 1, 0, false, 0} : current;
+        if (part == 2) batch_work.fold = 0;
         first = 0;
         stage = mtp ? "mtp" : "fold";
         start = Clock::now();
@@ -73,6 +112,7 @@ struct PrefillTrace {
             throw std::runtime_error("invalid routed trace batch");
         for (size_t j = 0; j < count; ++j) {
             if (jobs[j].pair.rank >= top_k) throw std::runtime_error("invalid routed trace rank");
+            job_positions[j] = span_start + jobs[j].pair.column;
             if (!j || jobs[j].slot != jobs[j - 1].slot) runs[pending_runs++] = 0;
             ++runs[pending_runs - 1];
         }
@@ -116,7 +156,31 @@ struct PrefillTrace {
             run_count += pending_runs;
             ++run_batches;
         }
+        if (model) write_work();
+        pending_selection = 0;
         file << "}\n";
+    }
+    void write_work() {
+        const auto &w = batch_work;
+        const char *type = w.layer < 0 ? "none" : (mtp || model->qsa.at(w.layer) ? "qsa" : "gdn");
+        file << ",\"call_id\":\"" << call_id << "\",\"seq\":" << submissions++
+             << ",\"span_start\":" << span_start << ",\"span_rows\":" << span_rows
+             << ",\"phase\":\"" << w.phase << "\",\"first\":" << w.first << ",\"rows\":" << w.rows
+             << ",\"layer\":" << w.layer << ",\"layer_type\":\"" << type << "\",\"routed_layer\":" << routed_layer
+             << ",\"fold_rows\":" << w.fold << ",\"parallel\":" << w.parallel << ",\"part\":" << split_part
+             << ",\"retry\":" << retry << ",\"qsa_select_us\":" << pending_selection << ",\"stage_dispatches\":{";
+        bool comma = false;
+        for (const auto &[name, s] : stages) {
+            file << (comma ? ",\"" : "\"") << name << "\":" << s.count;
+            comma = true;
+        }
+        file << '}';
+        // An expert batch can gather nonadjacent positions across many tiles.
+        if (pending_jobs) {
+            file << ",\"job_positions\":[";
+            for (size_t i = 0; i < pending_jobs; ++i) file << (i ? "," : "") << job_positions[i];
+            file << ']';
+        }
     }
     void finish(uint32_t readers) {
         if (spans) {
@@ -130,6 +194,17 @@ struct PrefillTrace {
              << ",\"readers\":" << readers << ",\"copies_bytes\":" << copies << ",\"retries\":" << retries
              << ",\"direct_span_tiles\":" << direct_span_tiles
              << ",\"routed_batches\":" << routed_batches;
+        if (model) {
+            file << ",\"attribution\":{\"version\":1,\"call_id\":\"" << call_id << "\",\"count\":" << submissions
+                 << ",\"start\":" << origin << ",\"context\":" << context << ",\"pending\":" << prefix
+                 << ",\"pending_fold\":" << prefix_fold << ",\"mtp\":" << with_mtp
+                 << ",\"span_capacity\":" << span_capacity << ",\"reduce_rows\":" << reduce_rows
+                 << ",\"top_k\":" << model->top_k << ",\"experts\":" << model->experts
+                 << ",\"index_budget\":" << model->index_budget << ",\"ple_layer\":" << model->ple_layer
+                 << ",\"layer_types\":\"";
+            for (bool is_qsa : model->qsa) file << (is_qsa ? 'Q' : 'G');
+            file << "\"}";
+        }
         if (spans) file << ",\"expert_run_count\":" << run_count << ",\"expert_run_jobs\":" << run_jobs
                         << ",\"expert_top_k\":" << run_top_k << ",\"expert_layers\":" << run_layers;
         file << ",\"ahead_leases\":" << ahead_leases << ",\"deferred_leases\":" << deferred_leases
@@ -157,6 +232,23 @@ struct PrefillTrace {
     }
 
     std::ofstream file;
+    struct Work {
+        const char *phase;
+        uint64_t first;
+        uint32_t rows;
+        int layer;
+        bool parallel;
+        uint32_t fold;
+    };
+    Work current{}, batch_work{};
+    const ModelShape *model = nullptr;
+    std::string call_id;
+    uint64_t origin = 0, context = 0, span_start = 0, submissions = 0;
+    uint64_t job_positions[kForwardWidth * kMaxRoutedExperts]{};
+    uint32_t prefix = 0, prefix_fold = 0, span_capacity = 0, reduce_rows = 0, span_rows = 0, retry = 0, split_part = 0;
+    int routed_layer = -1;
+    bool with_mtp = false;
+    double pending_selection = 0;
     int positions;
     bool mtp = false;
     uint64_t copies = 0, tiles = 0, spans = 0, retries = 0, flushed = 0, routed_batches = 0;

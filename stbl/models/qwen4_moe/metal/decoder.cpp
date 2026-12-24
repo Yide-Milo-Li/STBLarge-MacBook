@@ -453,7 +453,7 @@ void Qwen4Decoder::load_state(const void *src, size_t length) {
 }
 
 bool Qwen4Decoder::encode_routed(uint32_t layer, CommandBatch &batch, ComputeError &err) {
-    STBL_PREFILL_OBSERVE(trace->mark(batch, "routed"));
+    STBL_PREFILL_OBSERVE(trace->routed_layer = layer; trace->mark(batch, "routed"));
     ForwardProfile::Scope timer(batch, forward_profile_ ? &forward_profile_->layers[layer].routed : nullptr);
     const LayerArea &a = layout_.layers[layer];
     const uint64_t vec = uint64_t{weights_.shape.hidden} * 2;
@@ -701,7 +701,7 @@ bool Qwen4Decoder::submit(uint32_t layer, uint8_t part, bool reads_slots, const 
     for (uint32_t attempt = 0;; ++attempt) {
         const auto start = Clock::now();
         if (!disp_.begin_batch(batch, cerr)) return fail(layer, "encode", cerr.format(), error);
-        STBL_PREFILL_OBSERVE(trace->begin());
+        STBL_PREFILL_OBSERVE(trace->begin(attempt, part, position_, columns_));
         if (!encode(batch, cerr)) return fail(layer, "encode", cerr.format(), error);
         STBL_PREFILL_OBSERVE(trace->mark(batch, "end"));
         encode_us += us_since(start);
@@ -800,10 +800,12 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
         if (tokens[j] < 0 || tokens[j] >= s.vocab) return refuse(error, "token outside the vocabulary");
     if (forward_profile_) forward_profile_->reset(layers_);
     const Clock::time_point token_start = token_start_ = Clock::now();
+    STBL_PREFILL_OBSERVE(trace->prepare(*this, pending_, columns_ != 0, mtp_ != nullptr));
     if (!prepare_fold(error)) return false;
     // This forward paid for the flush. Rolling all of it back leaves the next draft none of its own.
     if (mtp_) mtp_->discard_flush_time();
     const uint32_t fold = columns_ ? pending_ : 0;
+    STBL_PREFILL_OBSERVE(trace->span(position_, count));
     columns_ = columns ? count : 0;
     pending_ = 0;
     cache::ExpertCache &slots_cache = stream_.cache();
@@ -865,6 +867,7 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
         const LayerArea &a = layout_.layers[layer];
         const bool parallel = parallel_qsa(layer, position_, count);
         const bool split = s.qsa[layer] && qsa_selects(s, position_ + count - 1) && !parallel;
+        STBL_PREFILL_OBSERVE(trace->work("dense", position_, count, layer, parallel, layer ? 0 : fold));
         const uint32_t round = slots_cache.config().prefetch_round;
         const bool fill = config_.prefetch_on_fill && !guess_ && layer + 1 < layers_ &&
                           slots_cache.free_slots() >= round;
@@ -877,7 +880,7 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
             const double elapsed = us_since(start);
             report.select_us += elapsed;
             if (forward_profile_) forward_profile_->layers[layer].qsa_select_us = elapsed;
-            STBL_PREFILL_OBSERVE(trace->qsa += elapsed);
+            STBL_PREFILL_OBSERVE(trace->selected(elapsed));
             return ok || fail(layer, "select", cerr.format(), error);
         };
         // A dense mask needs no device scores, so it can precede the front.
@@ -976,6 +979,7 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
         report.head_us = us_since(start);
     }
     const bool defer = prefix && prefix->bounded_;
+    STBL_PREFILL_OBSERVE(trace->work("head", position_, count));
     const Encode head = [&](CommandBatch &batch, ComputeError &err) {
         return encode_routed(layers_ - 1, batch, err) && encode_head(batch, err, !defer);
     };

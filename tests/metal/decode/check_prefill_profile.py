@@ -136,6 +136,7 @@ def trace_summary(path, case, model, pf, readers, direct_counter=False, check_gr
     totals, kinds, gpu = Counter(), Counter(), Counter()
     fused_batches = [] if check_groups else None
     summary = None
+    call_id = None
     with path.open(encoding="utf-8") as stream:
         for line in stream:
             row = json.loads(line)
@@ -143,6 +144,11 @@ def trace_summary(path, case, model, pf, readers, direct_counter=False, check_gr
             if "positions" in row:
                 summary = row
                 continue
+            if "call_id" in row or call_id is not None:
+                if not totals["submissions"]:
+                    call_id = row["call_id"]
+                require(isinstance(call_id, str) and call_id and row.get("call_id") == call_id and
+                        count(row["seq"]) == totals["submissions"], "mixed or reordered prefill submissions")
             kinds[row["kind"]] += 1
             totals["submissions"] += 1
             totals["dispatches"] += count(row["dispatches"], 1)
@@ -156,6 +162,14 @@ def trace_summary(path, case, model, pf, readers, direct_counter=False, check_gr
     require(summary and summary["positions"] == n and summary["readers"] == readers and
             summary["spans"] == pf["stats"]["spans"] and summary["tiles"] == (n + 7) // 8,
             "incomplete prefill trace")
+    if "attribution" in summary or call_id is not None:
+        a = summary.get("attribution", {})
+        require(call_id and a.get("call_id") == call_id and a["version"] == 1 and a["count"] == totals["submissions"]
+                and a["start"] == a["pending"] == a["pending_fold"] == 0 and a["context"] == case["context"]
+                and a["mtp"] == case["mtp"] and a["span_capacity"] == pf["stats"]["span_capacity"]
+                and len(a["layer_types"]) == model["layers"] and a["layer_types"].count("Q") == model["qsa_layers"]
+                and a["top_k"] == model["top_k"] and a["experts"] == model["experts"],
+                "trace attribution disagrees with the cold prefill")
     count(summary["copies_bytes"], 1, 2**64 - 1)
     count(summary["retries"])
     groups = summary["jobs_per_expert"]
