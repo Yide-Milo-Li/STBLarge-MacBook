@@ -122,6 +122,9 @@ The [planner](../../stbl/models/qwen4_moe/metal/wide_f11/wide_f11_replay.h)
 compares the original split with full tiles followed by a control or masked
 tail. Control wins ties. For 33 jobs the example selects a 64, two 16s
 and a scalar, a 32 and a scalar, and control for the unpriced down window.
+The costs only select the plan. `bench-wide-f11` cannot fill a whole row. It
+skips control groups of 2 to 6, uses only global exceptions and packs 19%
+exceptions.
 
 ```sh
 make -C stbl/metal/engine -j2 replay-wide-f11-host TRACE="$TRACE" COSTS="$COSTS"
@@ -144,8 +147,10 @@ input reset and verification are outside the timer. The trace supplies job
 counts and boundaries. Weights, input vectors and rank destinations are
 synthetic. Every replayed expert has about 2.6% exceptions, the
 [average of real checkpoints](phase0-m5pro-baseline.md), and each section
-prints the range it used. This measures isolated projections and cannot qualify a prefill
-default or show a change in end-to-end latency.
+prints the range it used. Run `i` of every submission reads the same
+expert, whose weights can stay in a cache between submissions. A prefill
+moves on to other experts. This measures isolated projections and cannot
+qualify a prefill default or show a change in end-to-end latency.
 
 ## Native checks and timing
 
