@@ -1,0 +1,467 @@
+// Bit checks and the native microbenchmark use the same deterministic jobs.
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+
+#include "metal/compute/benchmark_lock.h"
+#include "models/qwen4_moe/metal/wide_f11/wide_f11_projection.h"
+#include "routed_fixtures.h"
+
+using namespace stbl::metal::compute;
+using namespace stbl::models::qwen4_moe::metal;
+
+namespace {
+
+void require(bool ok, const std::string &why) {
+    if (!ok) throw std::runtime_error(why);
+}
+
+void checked(bool ok, const ComputeError &err) {
+    if (!ok) throw std::runtime_error(err.format());
+}
+
+constexpr uint32_t both = kOutputBf16 | kOutputF32;
+const std::vector<uint32_t> skew{33, 16, 9, 3, 2, 1};
+
+struct Expert {
+    Dispatcher &d;
+    DeviceBuffer weights, exceptions, work;
+    F11KBinding binding;
+    std::vector<ProjectionView> jobs;
+    std::vector<uint8_t> initial, reference;
+    ComputeError err;
+    uint32_t count;
+
+    Expert(Dispatcher &dispatcher, bool down, ExceptionBindingMode mode, uint32_t n, uint32_t id = 0)
+        : d(dispatcher), jobs(n), count(n) {
+        const int rows = down ? 2048 : 1024, k = down ? 512 : 2048;
+        const uint64_t offset = 16, base = 13 + 4 * id;
+        std::vector<uint16_t> dense(rows * k);
+        // The second expert in the skew mix exercises an empty exception list.
+        for (size_t i = 0; i < dense.size(); ++i)
+            dense[i] = fixtures::routed_weight(fixtures::mix64((uint64_t{id} << 32) + i), id == 1 ? 0.0 : 0.19);
+        // Row 5 adds 2^128 to a sum of -2^127, which only a fused multiply-add
+        // keeps finite. The -0 products of row 6 leave a +0 chain at +0. The
+        // extreme exponents of row 5 would give the second expert exceptions.
+        std::fill_n(dense.begin() + 5 * k, 2 * k, 0);
+        if (id != 1) dense[5 * k + 96] = 0xff00, dense[5 * k + 128] = 0x7f00;
+        std::fill_n(dense.begin() + 6 * k, k, 0x8000);
+        std::vector<uint8_t> packed(f11::expert_block_bytes(rows, k)), list(base, 0xab);
+        require(f11::encode_k(dense.data(), rows, k, packed.data(), list, 0) && (list.size() == base) == (id == 1),
+                "F11 fixture");
+        binding = {offset, rows, k, base, list.size() - base};
+        const uint64_t skip = mode == ExceptionBindingMode::kGlobalList ? 0 : base;
+        list.resize(list.size() + (id ? f11::kSlack : f11_k_records_overrun_bytes(k)));
+        checked(d.alloc_shared(offset + packed.size(), weights, err), err);
+        checked(d.alloc_shared(offset + list.size() - skip, exceptions, err), err);
+        std::memcpy(static_cast<uint8_t *>(weights.contents()) + offset, packed.data(), packed.size());
+        std::memcpy(static_cast<uint8_t *>(exceptions.contents()) + offset, list.data() + skip, list.size() - skip);
+        bind(F11KBlockCheck::kFullScan);
+
+        // Independent source and destination permutations, with holes between
+        // vectors. Put a non-word-aligned BF16 destination beside the FP32 trace.
+        const uint64_t in_stride = 2 * k + 16, out_stride = 6 * rows + 16;
+        const uint64_t outputs = 32 + 64 * in_stride;
+        initial.assign(outputs + 64 * out_stride, 0xa5);
+        checked(d.alloc_shared(initial.size(), work, err), err);
+        for (uint32_t i = 0; i < n; ++i) {
+            auto &v = jobs[i];
+            v.layout = WeightLayout::kF11K;
+            v.rows = rows;
+            v.k = k;
+            v.expert_id = id;
+            v.physical_slot = id + 2;
+            v.weights = weights.slice(offset, packed.size());
+            v.exceptions = exceptions.slice(offset, exceptions.bytes() - offset);
+            v.exception_mode = mode;
+            v.exception_base = base;
+            v.exception_length = binding.exception_length;
+            v.input = work.slice(32 + ((37 * i + 5) % 64) * in_stride, k * 2);
+            const auto rank_index = (11 * i + 7) % 64;
+            v.route_rank = rank_index % 8;
+            const auto dst = outputs + rank_index * out_stride;
+            v.output_bf16 = work.slice(dst + 2, rows * 2);
+            v.output_f32 = work.slice(dst + 4 + rows * 2, rows * 4);
+            v.output_flags = both;
+            auto *x = reinterpret_cast<uint16_t *>(initial.data() + v.input.offset_bytes);
+            for (int j = 0; j < k; ++j) x[j] = fixtures::routed_weight(fixtures::mix64(73 + i * k + j), 0.05);
+            // Nonnegative inputs in every SIMD group make all products of row 6 -0.
+            if (i % 4 == 1) for (int j = 0; j < k; ++j) x[j] &= 0x7fff;
+            x[96] = 0x3f80;
+            x[128] = 0x4000;
+        }
+        reference = initial;
+        for (const auto &v : jobs) {
+            gemv_bf16_ref(dense.data(), rows, k, reinterpret_cast<uint16_t *>(initial.data() + v.input.offset_bytes),
+                          reinterpret_cast<float *>(reference.data() + v.output_f32.offset_bytes),
+                          reinterpret_cast<uint16_t *>(reference.data() + v.output_bf16.offset_bytes));
+            const auto *y = reinterpret_cast<uint16_t *>(reference.data() + v.output_bf16.offset_bytes);
+            require(id == 1 || y[5] == 0x7f00, "fused fixture");
+        }
+    }
+
+    void bind(F11KBlockCheck check = F11KBlockCheck::kRecords) {
+        checked(d.bind_f11_k_block(weights, binding, check, err), err);
+    }
+    KernelBuffer marker() { return {&work, work.slice(4, 4), true}; }
+    ProjectionBuffers buffers() {
+        const auto flags = jobs[0].output_flags;
+        return {&weights, &exceptions, &work, flags & kOutputBf16 ? &work : nullptr, flags & kOutputF32 ? &work : nullptr};
+    }
+    void reset() { std::memcpy(work.contents(), initial.data(), initial.size()); }
+    void encode(CommandBatch &batch, bool wide) {
+        checked(d.encode_wide_f11_group(batch, jobs.data(), count, buffers(), wide, marker(), err), err);
+    }
+    uint32_t tile(bool wide) const {
+        return !wide || count <= 8 ? 0 : count <= 16 ? 16 : count <= 32 ? 32 : 64;
+    }
+    void verify(bool wide) {
+        const auto *actual = static_cast<uint8_t *>(work.contents());
+        auto expected = initial;
+        if (const uint32_t selected = tile(wide)) std::memcpy(expected.data() + 4, &selected, 4);
+        require(!std::memcmp(expected.data() + 4, actual + 4, 4), "wrong kernel selection");
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto &v = jobs[i];
+            const auto check = [&](BufferSlice s, const char *what) {
+                auto off = s.offset_bytes;
+                std::memcpy(expected.data() + off, reference.data() + off, s.length_bytes);
+                if (std::memcmp(expected.data() + off, actual + off, s.length_bytes))
+                    throw std::runtime_error(std::string(what) + " mismatch at job " + std::to_string(i) +
+                                             " of " + std::to_string(count) + " rank " + std::to_string(v.route_rank));
+            };
+            if (v.output_flags & kOutputBf16) check(v.output_bf16, "BF16");
+            if (v.output_flags & kOutputF32) check(v.output_f32, "FP32");
+        }
+        require(!std::memcmp(actual, expected.data(), expected.size()), "input, padding or inactive output changed");
+    }
+};
+
+// One submission per workload. Allocation, reset and verification stay
+// outside the interval. The skew workload uses distinct packed experts.
+struct Workload {
+    Dispatcher &d;
+    std::vector<std::unique_ptr<Expert>> experts;
+    explicit Workload(Dispatcher &dispatcher) : d(dispatcher) {}
+
+    GemvTiming run(bool wide) {
+        ComputeError err;
+        CommandBatch batch;
+        GemvTiming timing;
+        uint32_t dispatches = 0;
+        for (auto &e : experts) {
+            e->reset();
+            dispatches += e->tile(wide) ? 1 : (e->count + 7) / 8;
+        }
+#ifndef STBL_WIDE_F11_SIM
+        const auto start = std::chrono::steady_clock::now();
+#endif
+        checked(d.begin_batch(batch, err), err);
+        for (auto &e : experts) e->encode(batch, wide);
+#ifndef STBL_WIDE_F11_SIM
+        const auto encoded = std::chrono::steady_clock::now();
+#endif
+        checked(d.commit(batch, err), err);
+        checked(d.wait(batch, timing, err), err);
+#ifndef STBL_WIDE_F11_SIM
+        const auto done = std::chrono::steady_clock::now();
+        timing.encode_seconds = std::chrono::duration<double>(encoded - start).count();
+        timing.wall_seconds = std::chrono::duration<double>(done - start).count();
+#endif
+        require(timing.dispatches == dispatches, "wrong dispatch count");
+        for (auto &e : experts) e->verify(wide);
+        return timing;
+    }
+};
+
+void guards(Expert &e, Expert &rival) {
+    auto &d = e.d;
+    auto &v = e.jobs;
+    auto &err = e.err;
+    CommandBatch batch;
+    auto reject = [&](const char *field, uint32_t n = 64, bool wide = true, bool missing = false) {
+        checked(d.begin_batch(batch, err), err);
+        // A failed encode must invalidate even a nonempty submission.
+        rival.encode(batch, false);
+        const bool accepted = d.encode_wide_f11_group(batch, missing ? nullptr : v.data(), n, e.buffers(),
+                                                      wide, e.marker(), err);
+        require(!accepted && err.field == field,
+                std::string("expected refusal in ") + field + ", got " + err.format());
+        require(!d.commit(batch, err) && err.field == "batch", "submitted partial batch");
+    };
+    for (bool wide : {false, true}) {
+        reject("jobs", 0, wide);
+        reject("jobs", 65, wide);
+        reject("jobs", 1, wide, true);
+    }
+    const auto good = v.back();
+    // Each changed view stays valid on its own. Only the comparison with the
+    // first job can refuse it before the shader reads one expert for all.
+    using Change = void (*)(ProjectionView &);
+    for (Change change : std::vector<Change>{
+             [](ProjectionView &c) { ++c.physical_slot; },
+             [](ProjectionView &c) { ++c.expert_id; },
+             [](ProjectionView &c) { c.route_rank = 8; },
+             [](ProjectionView &c) { c.output_flags = kOutputBf16; },
+             [](ProjectionView &c) { c.rows -= 4; },
+             [](ProjectionView &c) { c.weights.offset_bytes = 0; },
+             [](ProjectionView &c) {
+                 c.exception_mode = c.exception_mode == ExceptionBindingMode::kGlobalList
+                                        ? ExceptionBindingMode::kBoundedWindow : ExceptionBindingMode::kGlobalList;
+             },
+             [](ProjectionView &c) { ++c.exception_base; },
+             [](ProjectionView &c) { --c.exception_length; },
+             [](ProjectionView &c) { --c.exceptions.length_bytes; }}) {
+        change(v.back());
+        reject("jobs");
+        v.back() = good;
+    }
+    for (auto &job : v) job.exceptions.length_bytes -= 4;
+    v.back().exceptions.offset_bytes += 4;
+    reject("jobs");
+    for (auto &job : v) job.exceptions = good.exceptions;
+    const auto first = v.front();
+    for (Change change : std::vector<Change>{
+             [](ProjectionView &c) { c.layout = WeightLayout::kBf16RowMajor; },
+             [](ProjectionView &c) { c.rows -= 4; },
+             [](ProjectionView &c) { c.expert_id = kQwen4RoutedShape.num_experts; }}) {
+        change(v.front());
+        reject("shape");
+        v.front() = first;
+    }
+    v.back().input.buffer_id = e.weights.id();
+    reject("input");
+    v.back() = good;
+    v.back().input.offset_bytes = UINT64_MAX - 15;
+    reject("input");
+    v.back() = good;
+    v.back().output_bf16.length_bytes--;
+    reject("output_bf16");
+    v.back() = good;
+    v.back().output_f32 = v.front().output_f32;
+    reject("overlap");
+    // Control A stays what production encodes. A barrier orders two dispatches
+    // that write one rank, so no check of the whole group adds to its time.
+    checked(d.begin_batch(batch, err), err);
+    checked(d.encode_wide_f11_group(batch, v.data(), 64, e.buffers(), false, e.marker(), err), err);
+    require(batch.dispatches() == 8, "control did not run in groups of eight");
+    v.back() = good;
+    v.back().output_bf16.offset_bytes = v.front().input.offset_bytes;
+    reject("overlap");
+    v.back() = good;
+    auto reject_marker = [&](KernelBuffer marker, const char *field) {
+        checked(d.begin_batch(batch, err), err);
+        require(!d.encode_wide_f11_group(batch, v.data(), e.count, e.buffers(), true, marker, err) &&
+                err.field == field, "invalid marker accepted");
+    };
+    reject_marker({&e.work, e.work.slice(good.input.offset_bytes, 4), true}, "overlap");
+    reject_marker({&e.work, e.work.slice(2, 4), true}, "selected");
+    reject_marker({&e.work, e.work.slice(4, 4), false}, "selected");
+    reject_marker({&rival.work, e.marker().slice, true}, "selected");
+    for (auto &job : v) --job.exceptions.length_bytes;
+    reject("exceptions");
+    for (auto &job : v) ++job.exceptions.length_bytes;
+    for (auto &job : v) --job.exception_length;
+    reject("f11_binding");
+    for (auto &job : v) ++job.exception_length;
+#ifdef STBL_WIDE_F11_SIM
+    auto &caps = const_cast<DeviceCapabilities &>(d.device_caps());
+    caps.thread_execution_width = 16;
+    reject("device");
+    caps.thread_execution_width = 32;
+    caps.max_threadgroup_memory_bytes = 16383;
+    reject("device");
+    caps.max_threadgroup_memory_bytes = 32768;
+    caps.max_total_threads_per_threadgroup = 255;
+    reject("device");
+    caps.max_total_threads_per_threadgroup = 1024;
+    auto &settings = const_cast<CompilerSettings &>(d.compiler_settings());
+    settings.fast_math_enabled = true;
+    reject("device");
+    settings.fast_math_enabled = false;
+#endif
+    e.reset();
+    // A reader still in flight must hold off each kind of output. A write
+    // declared as a read would also lose the barrier before SwiGLU.
+    for (auto flag : {kOutputBf16, kOutputF32}) {
+        for (auto &job : v) job.output_flags = flag;
+        const auto held = flag == kOutputBf16 ? good.output_bf16 : good.output_f32;
+        auto job = rival.jobs[0];
+        job.input = e.work.slice((held.offset_bytes + 15) & ~15ull, job.k * 2);
+        CommandBatch reader;
+        checked(d.begin_batch(reader, err), err);
+        checked(d.encode_wide_f11_group(reader, &job, 1, {&rival.weights, &rival.exceptions, &e.work, &rival.work, &rival.work},
+                                        false, e.marker(), err), err);
+        checked(d.commit(reader, err), err);
+        checked(d.begin_batch(batch, err), err);
+        e.encode(batch, true);
+        require(!d.commit(batch, err) && err.field == "in_flight", "output not reserved as a write");
+        GemvTiming timing;
+        checked(d.wait(reader, timing, err), err);
+    }
+    for (auto &job : v) job.output_flags = both;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        checked(d.begin_batch(batch, err), err);
+        e.encode(batch, true);
+        e.bind();
+        require(!d.commit(batch, err) && err.field == "f11_binding", "stale generation committed");
+        require(!std::memcmp(e.work.contents(), e.initial.data(), e.initial.size()), "stale job wrote output");
+    }
+    checked(d.begin_batch(batch, err), err);
+    e.encode(batch, true);
+    checked(d.commit(batch, err), err);
+    require(!d.bind_f11_k_block(e.weights, e.binding, F11KBlockCheck::kRecords, err) && err.field == "in_flight",
+            "rebound a live slot");
+    // A four-byte marker isolates each conflict, even for a short input
+    // between two unrelated ranks in one allocation.
+    auto conflict = [&](const DeviceBuffer &buf, BufferSlice held) {
+        CommandBatch other;
+        checked(d.begin_batch(other, err), err);
+        const KernelBuffer writer{&buf, buf.slice((held.offset_bytes + 3) & ~3ull, 4), true};
+        checked(d.encode_wide_f11_group(other, rival.jobs.data(), rival.count, rival.buffers(), true, writer, err), err);
+        require(!d.commit(other, err) && err.field == "in_flight", "missing in-flight reservation");
+    };
+    conflict(e.weights, good.weights);
+    conflict(e.exceptions, good.exceptions);
+    conflict(e.work, e.marker().slice);
+    for (const auto &job : v)
+        for (auto s : {job.input, job.output_bf16, job.output_f32}) conflict(e.work, s);
+    GemvTiming timing;
+    checked(d.wait(batch, timing, err), err);
+    e.verify(true);
+    e.bind();
+
+    // A caller unwinding past a submitted batch still owns all its buffers.
+    // The batch destructor must settle the work before rebinding is possible.
+    rival.reset();
+    {
+        CommandBatch submitted;
+        checked(d.begin_batch(submitted, err), err);
+        rival.encode(submitted, true);
+        checked(d.commit(submitted, err), err);
+    }
+    rival.verify(true);
+    rival.bind(F11KBlockCheck::kFullScan);
+}
+
+void parity(Dispatcher &d, bool down, ExceptionBindingMode mode) {
+    Workload group(d);
+    group.experts.push_back(std::make_unique<Expert>(d, down, mode, 64));
+    auto &e = *group.experts[0];
+    e.bind();
+    Expert rival(d, down, mode, 9, 1);
+    guards(e, rival);
+    for (uint32_t n : {9, 16, 32, 64, 1, 2, 3, 4, 5, 6, 7, 8, 15, 17, 31, 33, 63}) {
+        e.count = n;
+        for (auto &v : e.jobs) v.output_flags = n == 15 ? kOutputBf16 : n == 31 ? kOutputF32 : both;
+        group.run(false);
+        group.run(true);
+    }
+    CommandBatch batch;
+    checked(d.begin_batch(batch, e.err), e.err);
+    e.encode(batch, true);
+    e.weights = DeviceBuffer{};
+    require(!d.commit(batch, e.err) && e.err.field == "f11_binding", "destroyed weights committed");
+
+    Workload mixed(d);
+    for (uint32_t n : skew) {
+        auto &expert = mixed.experts.emplace_back(std::make_unique<Expert>(d, down, mode, n, mixed.experts.size()));
+        for (auto &job : expert->jobs) job.output_flags = kOutputBf16;
+    }
+    mixed.run(false);
+    mixed.run(true);
+    std::cout << "PASS " << (down ? "down " : "gate/up ") << exception_binding_mode_name(mode)
+              << " widths 1..9,15,16,17,31,32,33,63,64, skew and binding guards\n" << std::flush;
+}
+
+#ifndef STBL_WIDE_F11_SIM
+void benchmark(Dispatcher &d, bool down, const std::vector<uint32_t> &counts) {
+    Workload workload(d);
+    std::cout << "shape=" << (down ? "down" : "gate/up") << " groups=";
+    for (uint32_t n : counts) {
+        std::cout << (workload.experts.empty() ? "" : ",") << n;
+        auto &e = workload.experts.emplace_back(std::make_unique<Expert>(
+            d, down, ExceptionBindingMode::kGlobalList, n, workload.experts.size()));
+        for (auto &job : e->jobs) job.output_flags = kOutputBf16;
+    }
+    std::cout << '\n';
+    workload.run(false);
+    workload.run(true);
+    std::vector<double> samples[2];
+    for (int round = 0; round < 3; ++round) {
+        double seconds[4];
+        for (int i = 0; i < 4; ++i) {
+            const bool wide = i == 1 || i == 2;
+            const auto t = workload.run(wide);
+            require(std::isfinite(t.gpu_seconds) && t.gpu_seconds > 0 && t.wall_seconds > 0, "no device timing");
+            seconds[i] = t.wall_seconds;
+            samples[wide].push_back(t.wall_seconds * 1e6);
+            std::cout << "round=" << round << " mode=" << (wide ? 'B' : 'A') << " dispatches=" << t.dispatches
+                      << " encode_us=" << t.encode_seconds * 1e6 << " gpu_us=" << t.gpu_seconds * 1e6
+                      << " wall_us=" << t.wall_seconds * 1e6 << " verified_tiles=";
+            for (size_t j = 0; j < workload.experts.size(); ++j)
+                std::cout << (j ? "," : "") << workload.experts[j]->tile(wide);
+            std::cout << '\n';
+        }
+        std::cout << "gain_ab=" << 1 - seconds[1] / seconds[0] << " gain_ba=" << 1 - seconds[2] / seconds[3] << '\n';
+    }
+    for (bool wide : {false, true}) {
+        auto &times = samples[wide];
+        std::sort(times.begin(), times.end());
+        std::cout << "mode=" << (wide ? 'B' : 'A') << " median_us=" << (times[2] + times[3]) / 2
+                  << " min_us=" << times.front() << " max_us=" << times.back() << '\n';
+    }
+}
+#endif
+
+}  // namespace
+
+int main(int argc, char **argv) try {
+    const bool bench = argc == 5 && std::string(argv[4]) == "--bench";
+    require(argc == 4 || bench, "usage: test_wide_f11 kernels.metal grouped.metal wide.metal [--bench]");
+#ifdef STBL_WIDE_F11_SIM
+    require(!bench, "benchmark requires native Metal");
+#else
+    stbl::metal::BenchmarkLock lock;
+    using Use = stbl::metal::BenchmarkLock::Use;
+    if (!lock.acquire(bench ? Use::Measurement : Use::Checkpoint)) return 75;
+#endif
+    std::unique_ptr<Dispatcher> d;
+    ComputeError err;
+    checked(Dispatcher::create(argv[1], "", d, err), err);
+    checked(d->load_library(Dispatcher::kF11ColumnsLibrary, argv[2], err), err);
+    if (!bench) {
+        Expert probe(*d, false, ExceptionBindingMode::kGlobalList, 9);
+        CommandBatch batch;
+        checked(d->begin_batch(batch, err), err);
+        checked(d->encode_wide_f11_group(batch, probe.jobs.data(), 8, probe.buffers(), true, probe.marker(), err), err);
+        require(!d->encode_wide_f11_group(batch, probe.jobs.data(), 9, probe.buffers(), true, probe.marker(), err) &&
+                err.field == "kernel_function", "silent fallback without wide kernel");
+        require(!d->commit(batch, err) && err.field == "batch", "submitted without wide kernel");
+    }
+    checked(d->load_library(kWideF11Library, argv[3], err), err);
+#ifndef STBL_WIDE_F11_SIM
+    const auto &settings = d->compiler_settings();
+    std::cout << "device=" << d->device_caps().name << " math=" << settings.math_mode
+              << " kernels=" << settings.kernel_sha256 << " grouped=" << d->library_sha256(Dispatcher::kF11ColumnsLibrary)
+              << " wide=" << d->library_sha256(kWideF11Library) << '\n';
+    if (bench) {
+        for (bool down : {false, true}) {
+            for (uint32_t n : {1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64}) benchmark(*d, down, {n});
+            benchmark(*d, down, skew);
+        }
+        return 0;
+    }
+#endif
+    for (bool down : {false, true})
+        for (auto mode : {ExceptionBindingMode::kGlobalList, ExceptionBindingMode::kBoundedWindow})
+            parity(*d, down, mode);
+    return 0;
+} catch (const std::exception &e) {
+    std::cerr << "FAIL wide F11: " << e.what() << '\n';
+    return 1;
+}
