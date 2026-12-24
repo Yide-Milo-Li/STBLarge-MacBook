@@ -61,7 +61,7 @@ struct PfState {
     std::vector<char> ced_on;  // Z: per layer whether it is truncated (its rows and window from ced_floor)
     // STBL_PF_SCHED (its hand-over): the ds_tick at the last prefill request's end (slots the decode path read since carry later ticks), this request's
     // end position, and per (layer, expert) of this request 1 routed, 2 routed in its last p.keep rows, 4 read by the decode path since the
-    // last prefill request, 8 a guess read and kept unrouted
+    // last prefill request, 8 a guess read and kept unrouted (the draft head's groups after the layers, as in ev_freq: always 0)
     uint32_t hand_tick = 0;
     int64_t hand_end = -1;
     std::vector<uint8_t> hand_mark;

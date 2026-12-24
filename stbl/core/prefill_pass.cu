@@ -142,7 +142,8 @@ bool pf_x_async(stbl_model *m) { return pff_part(kPfpKxr) && m->recipe->pf_group
 // comparing the two). Every slot the prefill takes, for a demand read or a read ahead, comes from one order: a free or never used slot;
 // then of the cached experts whose next use is after the pass -- those of the layers it has run, the current layer's that it does not route
 // and, in a pass that does not end the request, those of the layers it routes no row in (STBL_PF_PARTS C: the back layers' experts of
-// earlier requests would hold their slots through the pass while the front layers' put each other out; tier 3's of them stay) -- tier 1
+// earlier requests would hold their slots through the pass while the front layers' put each other out; tier 3's of them stay), and the draft
+// head's (the groups after the layers: no pass routes to them, so all of them are tier 1, those the decode path just read too) -- tier 1
 // those this request (every pass of the prefill call) has not routed and the decode path has not read since the last
 // prefill request, tier 2 those it has routed, tier 3 those the decode path read since the last prefill request and those its last p.keep
 // rows route (its last pass), each tier the coldest first (decayed use counts at the request's end; ties: the least recently used first);
@@ -181,7 +182,7 @@ bool pf_ledger() {
     return on;
 }
 // STBL_PF_SCHED: the cached experts of the MoE layers before il (the pass ran their kernels and routes them no more) and from layer `from` on
-// (it routes no row in them; c.layers: none), the coldest first
+// (it routes no row in them; c.layers: none), and the draft head's, the coldest first
 // (ties: the least recently used first), into out, with their decayed use counts at clock (the request's end) -- the eviction's own score,
 // ev_freq over exp((clock - ev_pos0) / ev_half): the uses it expects in the next ev_half positions. None without decay counts
 // (STBL_EVICT_TAIL 0) or with STBL_SLOT_POOLS.
@@ -192,7 +193,7 @@ void pf_done_cold(const stbl_model *m, int il, int from, int64_t clock, std::vec
     const double f = exp(-(double)(clock - m->ev_pos0) / m->ev_half);
     for (auto it = m->ec.lru.rbegin(); it != m->ec.lru.rend(); ++it) {
         const int layer = (int)(*it >> 32);
-        if (layer >= m->c.layers || (layer >= il && layer < from) || m->L[layer].kind != LayerKind::kMoE) continue;
+        if (layer < m->c.layers && ((layer >= il && layer < from) || m->L[layer].kind != LayerKind::kMoE)) continue;
         const double s = m->ev_freq[(size_t)layer * E + (uint32_t)*it] * f;
         out.push_back({s, *it});
     }
@@ -437,7 +438,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     std::vector<std::shared_ptr<PfReader::Job>> issued;  // STBL_PF_TIMING: the reads this pass queued
     std::vector<uint8_t> routed(p.timing ? (size_t)c.layers * E : 0);  // STBL_PF_TIMING: [layer][expert] 1 when some position routes to it
     // STBL_PF_SCHED: the slots' queue of the cached experts of the layers run and the current one's (through cur_il), and of those from layer
-    // off on, in which this pass routes no row (set below; c.layers: none)
+    // off on, in which this pass routes no row (set below; c.layers: none), and of the draft head's
     int cur_il = 0, off = c.layers;
     std::vector<std::pair<double, uint64_t>> td_cold;  // pf_done_cold's list for layer td_il, the next one td_next
     size_t td_next = 0;
@@ -458,7 +459,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     };
     // STBL_PF_SCHED: whether this pass ends the request (its last p.keep rows are the request's); a cached expert's tier
     const bool hand_last = sched && (int64_t)P0 + n == p.hand_end;
-    if (sched && p.hand_mark.size() != (size_t)c.layers * E) p.hand_mark.assign((size_t)c.layers * E, 0);
+    if (sched && p.hand_mark.size() != m->xg.size() * E) p.hand_mark.assign(m->xg.size() * E, 0);
     unsigned long hd_kept = 0, hd_tier[4] = {0, 0, 0, 0};
     // STBL_PF_SCHED (reports only): tier 3's slots by demand read / read ahead and by mark (the last decode's only, the request's last rows' only,
     // both); per layer the first read ahead refused (layer, take_slot picks left)
@@ -1375,13 +1376,13 @@ void pf_auto_line(stbl_model *m, PfState &p, int ctx);
 __attribute__((noinline)) void pf_hand_begin(stbl_model *m, PfState &p, int n) {
     if (!pf_sched(m)) return;
     const int L = m->c.layers, E = m->c.experts;
-    const bool cont = m->ds_tick == p.hand_tick && m->pos == p.hand_end && p.hand_mark.size() == (size_t)L * E;
+    const bool cont = m->ds_tick == p.hand_tick && m->pos == p.hand_end && p.hand_mark.size() == m->xg.size() * E;
     p.hand_end = m->pos + n;
     if (cont) {
         for (uint8_t &b : p.hand_mark) b &= (uint8_t)~2;
         return;
     }
-    p.hand_mark.assign((size_t)L * E, 0);
+    p.hand_mark.assign(m->xg.size() * E, 0);
     for (auto &kv : m->ec.where)
         if (const uint32_t u = m->ds_use[kv.second.first]; (int)(kv.first >> 32) < L && u > p.hand_tick && u <= m->ds_tick)
             p.hand_mark[(size_t)(kv.first >> 32) * E + (uint32_t)kv.first] |= 4;
