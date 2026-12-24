@@ -9,6 +9,8 @@
 #include <stdexcept>
 #include <vector>
 
+#include <sanitizer/asan_interface.h>
+
 #include "core/f11_format.h"
 #include "metal/compute/reference.h"
 #include "models/qwen4_moe/metal/wide_f11/wide_f11_projection.h"
@@ -97,6 +99,7 @@ struct Dispatcher::Impl {
     bool wide = false;
     uint64_t next = 1;
     InFlightLedger ledger;
+    static void restrict_access(const WideF11Plan &plan, bool on);
     bool matches(const DeviceBuffer *buf, BufferSlice s, const char *field, ComputeError &err) const;
     bool check(CommandBatch::Impl &b, const ProjectionView *const *views, uint32_t count, const ProjectionBuffers &bufs,
                ComputeError &err) const;
@@ -198,6 +201,21 @@ static void project(const WideF11Plan &plan, ProjectionBuffers bufs, KernelBuffe
     }
 }
 
+// Metal's dispatcher places barriers and refuses conflicts from the declared
+// ranges alone. A sanitizer build stops the shader outside them, even where
+// the buffer continues. Other builds compile the macros away.
+void Dispatcher::Impl::restrict_access(const WideF11Plan &plan, bool on) {
+    const auto bytes = [&](size_t i) -> std::vector<uint8_t> & {
+        return reinterpret_cast<DeviceBuffer::Impl *>(plan.uses[i].slice.buffer_id)->bytes;
+    };
+    for (size_t i = 0; i < plan.used; ++i) {
+        if (on) ASAN_POISON_MEMORY_REGION(bytes(i).data(), bytes(i).size());
+        else ASAN_UNPOISON_MEMORY_REGION(bytes(i).data(), bytes(i).size());
+    }
+    for (size_t i = 0; i < plan.used; ++i)
+        ASAN_UNPOISON_MEMORY_REGION(bytes(i).data() + plan.uses[i].slice.offset_bytes, plan.uses[i].slice.length_bytes);
+}
+
 bool Dispatcher::Impl::matches(const DeviceBuffer *buf, BufferSlice s, const char *field, ComputeError &err) const {
     if (buf && buf->valid() && buf->impl_->owner == this && buf->id() == s.buffer_id && buf->bytes() == s.buffer_bytes)
         return true;
@@ -297,7 +315,11 @@ bool Dispatcher::encode_wide_f11_group(CommandBatch &batch, const ProjectionView
     for (uint32_t i = 0; i < count; ++i) views[i] = jobs + i;
     if (!impl_->check(b, views, count, bufs, err)) return false;
     b.uses.insert(b.uses.end(), plan.uses, plan.uses + plan.used);
-    b.operations.emplace_back([=] { project(plan, bufs, selected); });
+    b.operations.emplace_back([=] {
+        Impl::restrict_access(plan, true);
+        project(plan, bufs, selected);
+        Impl::restrict_access(plan, false);
+    });
     ++b.dispatches;
     b.open = true;
     return true;

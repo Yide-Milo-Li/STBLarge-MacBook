@@ -1,4 +1,7 @@
-"""Compile changed copies in isolation. Only the expected runtime rejection counts."""
+"""Compile changed copies in isolation. Only the expected runtime rejection counts.
+
+A read outside a declared range changes no output, so its case runs under AddressSanitizer.
+"""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -41,6 +44,9 @@ CASES = (
      "wrong barrier, tail or FMA count"),
     ("tail store", SHADER, "if (col >= p.count) continue;\n        float4", "if (col > p.count) continue;\n        float4",
      "wrong barrier, tail or FMA count"),
+    ("input past its range", SHADER, "float4 acc[8] = {};",
+     "float4 acc[8] = {};\n    if (((device const ushort *)(inputs + p.offsets[first].input))[p.k] == 1) acc[0][0] = 1;",
+     "AddressSanitizer: use-after-poison"),
     ("wrong entry width", SHADER, "*selected = groups * 8u", "*selected = groups * 4u", "wrong kernel selection"),
     ("input permutation", PLAN, "{c.input.offset_bytes,", "{v.input.offset_bytes,", "BF16 mismatch"),
     ("rank destination", PLAN, "c.output_f32.offset_bytes};", "v.output_f32.offset_bytes};", "FP32 mismatch"),
@@ -82,9 +88,11 @@ def main():
                 raise RuntimeError(f"{label} needs one mutation site")
             (root / file).write_text(original.replace(old, new))
             sources = [SIM / "dispatcher.cpp", planner] if file == SHADER else [dispatcher, root / PLAN]
-            runner = build(root / "run", *sources, *objects, overlay=root)
+            sanitize = ["-fsanitize=address"] if expected.startswith("AddressSanitizer") else []
+            failure = expected if sanitize else f"FAIL wide F11: {expected}"
+            runner = build(root / "run", *sanitize, *sources, *objects, overlay=root)
             result = subprocess.run([runner, "base", "grouped", "wide"], capture_output=True, text=True, timeout=180)
-            if result.returncode != 1 or f"FAIL wide F11: {expected}" not in result.stderr:
+            if result.returncode != 1 or failure not in result.stderr:
                 raise RuntimeError(f"{label} expected {expected!r}, exit {result.returncode}: {result.stderr[-500:]}")
             return f"caught {label}"
 
