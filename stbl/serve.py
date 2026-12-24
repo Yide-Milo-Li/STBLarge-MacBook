@@ -124,7 +124,7 @@ import vision_np  # noqa: E402
 import model_registry  # noqa: E402
 import run  # noqa: E402
 import backends  # noqa: E402
-from run import CKPT, Tok, VerifyCost, apply_reserve, before_stop, drafts_to_verify, reserve_arg, use_model  # noqa: E402
+from run import CKPT, Tok, VerifyCost, apply_reserve, before_stop, drafts_to_verify, first_run, reserve_arg, use_model  # noqa: E402
 
 GiB = 1 << 30
 LIST_MAX = gen_opts.LIST_MAX  # the most stop strings (and bad_words) a request gives: each is looked at for every token
@@ -873,14 +873,20 @@ class Engine:
         os.environ.update(image_load_env(CKPT, getattr(a, "parallel", 1)))  # read at the load (a model's image settings)
         self.fp, self.fp_detail = session_files.fingerprint(CKPT, os.environ)  # the weights and the switches the engine opens with
         self.keep_old_prefixes = bool(getattr(a, "keep_old_prefixes", False))
-        t0 = time.time()
-        self.m = lib.stbl_open(CKPT.encode(), a.ctx, 0, err, 512)
-        if not self.m:
-            sys.exit(f"stbl: {err.value.decode()}")
-        self.load_s = time.time() - t0
-        self.vocab = lib.stbl_vocab(self.m)
+
+        def load():
+            t0 = time.time()
+            m = lib.stbl_open(CKPT.encode(), a.ctx, 0, err, 512)
+            if not m:
+                sys.exit(f"stbl: {err.value.decode()}")
+            self.load_s = time.time() - t0
+            return m
+        self.m = load()
         dsp = os.environ.get("STBL_DSPARK", "")
         self.draft = dsp not in ("", "0")  # the draft head loaded (core/engine_load.cu: STBL_DSPARK set and not 0)
+        if self.draft:
+            self.m = first_run(lib, self.m, self.tok, CKPT, load)  # (a first run measures here, before the server is ready)
+        self.vocab = lib.stbl_vocab(self.m)  # what is read of the model from here on: of the one opened last
         self.lazy = bool(lib.stbl_draft_lazy(self.m))
         self.screen = lib.stbl_head_screen_mode(self.m) == 1
         self.sg_cap = self.sgpu(self.m, 0, None, 0, 0, 1.0, 0, None, None, None, None, None) if self.sgpu else -2

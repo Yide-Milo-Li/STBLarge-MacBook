@@ -273,6 +273,18 @@ def prior_given():
     return (a, s) if math.isfinite(a) and math.isfinite(s) and s >= 0 else None
 
 
+def slope_floor():
+    """The slope, in seconds, of the verify table in effect, which the engine puts in
+    STBL_VERIFY_SLOPE when stbl_open finds a kept one or stbl_verify_table measures it (core/verify_table.cu). None in effect, or STBL_CALIB=0: 0."""
+    if os.environ.get("STBL_CALIB") == "0":
+        return 0.0
+    try:
+        s = float((c_env("STBL_VERIFY_SLOPE") or b"0").decode())
+    except ValueError:
+        return 0.0
+    return s if s > 0 and math.isfinite(s) else 0.0
+
+
 class VerifyCost:
     """Verify seconds ~ a + s * positions: weighted least squares over the run's passes (weights decay by
     `keep` per pass) plus a fixed prior of `prior` passes at 2 and at 4 positions.
@@ -353,6 +365,70 @@ class VerifyCost:
         w, wn, wnn, wt, wnt = (x + y for x, y in zip(self.sums, self.prior))
         s = max((w * wnt - wn * wt) / (w * wnn - wn * wn), 0.0)
         return (wt - s * wn) / w, s
+
+
+VERIFY_TEXT = ("docs/server.md", "docs/server.zh-CN.md", "stbl/run.py")  # the verify table's text (verify_ids), from the repository's top
+
+
+def verify_ids(tok):
+    """The text the verify table is measured on (stbl_verify_table: a new piece of it at every forward, as decoding feeds): the
+    engine's own docs in English and in Chinese and this file's code, each tokenized, then 64 tokens of one, of the next, in turn.
+    None of it is a speed-suite sample."""
+    root, parts = os.path.dirname(HERE), []
+    for rel in VERIFY_TEXT:
+        with open(os.path.join(root, rel), encoding="utf-8") as f:
+            parts.append(tok.encode(f.read(), add_special_tokens=False))
+    return [t for at in range(0, max(map(len, parts)), 64) for p in parts for t in p[at:at + 64]]
+
+
+def verify_floor(lib, m, tok, ckpt):
+    """After stbl_open, before the first request: on a model whose model.json sets "verify_table", a verify table in effect
+    (slope_floor). stbl_open has put a kept one in effect; with none for this machine, checkpoint and library (or STBL_CALIB=redo) it
+    is measured here. When it cannot be, or STBL_CALIB=0 measures nothing, one line says why and the run goes on. Returns whether a
+    forward ran for it (first_run then opens the model again)."""
+    if model_registry.MODELS[model_registry.model_type(ckpt)].get("verify_table") is not True:
+        os.unsetenv("STBL_VERIFY_SLOPE")  # (in the C environment, where slope_floor looks)
+        return False
+    mode, ran, why = os.environ.get("STBL_CALIB"), False, "STBL_CALIB=0"
+    if slope_floor() and mode != "redo":
+        return False
+    try:
+        f = lib.stbl_verify_table
+    except AttributeError:  # a library from before it
+        return False
+    f.argtypes, f.restype = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int], ctypes.c_int
+    try:
+        ids = [] if mode == "0" else verify_ids(tok)
+    except (OSError, UnicodeDecodeError) as e:
+        ids, why = [], str(e)
+    if ids:
+        print("stbl: measuring how long a verify forward of 1 to 8 positions takes, then loading the model once more (only the first "
+              "time this version runs this model on this machine, or with STBL_CALIB=redo)", file=sys.stderr, flush=True)
+        lib.stbl_cache_free_slots.argtypes = [ctypes.c_void_p]
+        free = lib.stbl_cache_free_slots(m)
+        r = f(m, (ctypes.c_int * len(ids))(*ids), len(ids))
+        ran = r >= 0 or lib.stbl_cache_free_slots(m) != free  # (refused before its first forward: nothing read into the cache)
+        if r == 1:
+            return True
+        why = "measured twice, more positions took no longer" if r == 0 else lib.stbl_error(m).decode()
+    print(f"stbl: no verify table ({why})", file=sys.stderr, flush=True)
+    return ran
+
+
+def first_run(lib, m, tok, ckpt, load):
+    """verify_floor, and where a forward ran for it the model closed and opened again, once: the expert cache, the experts' use counts
+    and the draft rule's prices are then those of any start, not the measured text's. load() is the caller's stbl_open (it exits when
+    that fails). Returns the model to use, m or the one opened again. The new open reads the table just kept; one that could not be
+    kept is put in effect again here; after a failed measurement none is, and none is measured."""
+    if not verify_floor(lib, m, tok, ckpt):
+        return m
+    s = slope_floor()
+    lib.stbl_close.argtypes = [ctypes.c_void_p]
+    lib.stbl_close(m)
+    m = load()
+    if s and not slope_floor():
+        os.putenv("STBL_VERIFY_SLOPE", repr(s))  # (in the C environment, as the engine puts it)
+    return m
 
 
 def drafts_to_verify(conf, cost, draft_s):
@@ -475,12 +551,18 @@ def main():
         lib.stbl_stats(m, ctypes.byref(hits), ctypes.byref(misses))
         return list(sec[:n]), hits.value, misses.value
     err = ctypes.create_string_buffer(512)
-    t0 = time.time()
-    m = lib.stbl_open(CKPT.encode(), a.ctx, a.experts, err, 512)
-    if not m:
-        sys.exit(f"stbl: {err.value.decode()}")
+
+    def load():
+        t0 = time.time()
+        m = lib.stbl_open(CKPT.encode(), a.ctx, a.experts, err, 512)
+        if not m:
+            sys.exit(f"stbl: {err.value.decode()}")
+        print(f"stbl: loaded in {time.time() - t0:.0f}s, prompt {len(ids)} tokens", flush=True)
+        return m
+    m = load()
+    if a.spec and auto:
+        m = first_run(lib, m, tok, CKPT, load)  # (a first run measures here, before any timing)
     vocab = lib.stbl_vocab(m)
-    print(f"stbl: loaded in {time.time() - t0:.0f}s, prompt {len(ids)} tokens", flush=True)
 
     logits = np.empty(vocab, np.float32)
     t0 = time.time()

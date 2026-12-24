@@ -104,6 +104,14 @@ int stbl_draft_lazy(const stbl_model *m);
 // the rule; with STBL_CONF_DYN_VER the engine measures the draft's cost itself and draft_s is unused.
 // STBL_DRAFT_EXT=1 (model.cu): up to the drafter's long block (DSpark: 7), so ids / conf need room for 8.
 int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, double s, double draft_s);
+// The verify table (core/verify_table.cu): the milliseconds of a verify forward of 1 .. 8 positions, kept in verify.json in the
+// state directory (STBL_STATE_DIR, beside calib.json) per machine, checkpoint directory and library. Its slope, the seconds a
+// further position adds, is STBL_VERIFY_SLOPE in the process's environment while a table is in effect (run.py
+// slope_floor). stbl_open puts a kept table in effect. This call measures it on ids (n tokens
+// of real text, a new piece of it fed at every forward: 728 tokens, fewer at a context under 568), keeps it and puts it in effect;
+// the sequence starts over, as after stbl_reset. Returns 1; 0 when two measurements found no slope above 0 (nothing kept, none in
+// effect); -1 (stbl_error; none in effect): too little text, a context too short, a forward that failed.
+int stbl_verify_table(stbl_model *m, const int *ids, int n);
 // The draft head's runner-up as a leaf (core/leaf.h; a recipe's switch, e.g. STBL_QW_LEAF): 1 when the last stbl_draft_auto hung one
 // for the forward at the current position, with its depth (1: the runner-up of the first draft) and token, and the caller verifies
 // [token, drafts, leaf]; 0: none. Then stbl_rollback_path in place of stbl_rollback: leaf 1 when the leaf is kept (the drafts before

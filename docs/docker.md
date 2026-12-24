@@ -47,8 +47,8 @@ STBL_MODEL="$M" STBL_MEM="$MEM" STBL_UID=$(id -u) STBL_GID=$(id -g) docker compo
 | `--memory "$MEM" --memory-swap "$MEM"` | The same value twice: the container may not use swap, so the kernel does not swap out the engine's own memory when it allocates the expert cache. `$MEM` is the machine's whole memory, so it is not a limit (see Memory below). Without them the engine says at each start that the container lets it swap, and runs. |
 | `-v "$M:$M:ro"` | The weights, read-only, at the same path as on the host. If the model's files are symbolic links (a Hugging Face cache), also mount the directories they point into, at the same paths. If your files are readable only through a group, add `--group-add GID`. |
 | `-e HF_HUB_OFFLINE=1` | Nothing is downloaded from Hugging Face. |
-| `-v ~/.cache/stblarge:…` | The read-speed calibration (`calib.json`), the expert list the server warms its cache from, and saved prompt prefixes. Without it all three start over each time. |
-| `--hostname stblarge` | The calibration is kept per host name, and Docker gives each container a new one. Without this flag, each start measures again (about 1 s) and adds an entry. |
+| `-v ~/.cache/stblarge:…` | The read-speed calibration (`calib.json`), the verify times the draft rule uses (`verify.json`, DeepSeek-V4.1 only, measured at its first run, after which it loads once more), the expert list the server warms its cache from, and saved prompt prefixes. Without it all four start over each time. |
+| `--hostname stblarge` | The calibration and the verify times are kept per host name, and Docker gives each container a new one. Without this flag, each start measures both again (the read speed in about 1 s; the verify times longer, and the model then loads once more) and adds an entry to each file. |
 | `--user "$(id -u):$(id -g)"` | Files written to the mounts belong to you. |
 | `--init` | `docker stop` ends the server in about 2 s. |
 | `--host 0.0.0.0`, `-p 127.0.0.1:8008:8008` | The server listens on 127.0.0.1 by default, which is the container's own. Publish to 127.0.0.1 on the host; open it wider only with `--api-key`. |

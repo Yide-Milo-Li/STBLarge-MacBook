@@ -34,7 +34,7 @@ Each line is `ok`, `note` (a fact to know), `warn` (the engine runs, with the fa
 | model | `config.json`, a model this engine runs, every shard and file its chat format reads, and each shard as long as its header says | FAIL. |
 | copies | The copies the model's recipe lists (`model.json` `"convert"`) | warn when they are not made yet (`stblarge convert` makes them). Also warn, with the reason and what lets them read the copies, when `run` and `serve` would start without some of them, more slowly: too little free space or a directory that cannot be written to make them, a copy that does not fit the checkpoint, another `stblarge` making them, or a copy's switch set to 0. |
 | direct reads | The checkpoint opens with `O_DIRECT` | warn. Expert reads then go through the page cache. |
-| read speed | `calib.json` in the state directory (`STBL_STATE_DIR`, default `~/.cache/stblarge`): the drive speed the engine measured on this host | note when not measured yet. The first load measures it. |
+| read speed | `calib.json` in the state directory (`STBL_STATE_DIR`, default `~/.cache/stblarge`): the drive speed the engine measured on this host | note when not measured yet. The first load measures it. DeepSeek-V4.1's first load also measures how long a verify forward takes and keeps the times beside it in `verify.json`, then loads once more, so it takes longer; the first load after an engine update does so again. `STBL_CALIB=redo` measures both again, `STBL_CALIB=0` measures neither. |
 
 The thresholds come from the engine's source and the model's files, not from one machine. Where a number cannot be derived, such as the drive's speed or the memory a model needs, the doctor reports it without a verdict.
 

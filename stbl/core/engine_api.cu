@@ -1,6 +1,8 @@
 // split_engine.py: stbl/model.cu lines 5196-5551, moved verbatim (S1 of the generic-engine migration).
 // split_engine.py: not a compile unit: stbl/model.cu includes it in the original order, inside extern "C".
 
+extern "C++" { namespace { void verify_table_open(const stbl_model *m); } }  // core/verify_table.cu
+
 stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, int errlen) {
     stbl_model *m = new stbl_model();
     stbl_ledger_open(m);  // the buffers allocated from here on are m's, for stbl_close (core/close_ledger.h)
@@ -20,6 +22,7 @@ stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, in
         }
         if (const char *u = getenv("STBL_USAGE_FILE"); u && u[0])  // cluster support: count the routed experts, added to this file at close
             m->use_path = u, m->use_cnt.assign((size_t)m->c.layers * m->c.experts, 0);
+        verify_table_open(m);
         return m;
     } catch (const std::exception &e) {
         derived_writeback(false);

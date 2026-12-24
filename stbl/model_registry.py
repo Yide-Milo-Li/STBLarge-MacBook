@@ -3,7 +3,8 @@ architectures[0]) names the model, as it names the engine's recipe (stbl/core/re
 stbl/models/<model_type>/ holds model.json (its architectures[0], default checkpoint directory, Hugging Face repo and
 download size; "default": true for the model without --model / a MODEL argument; "files": the checkpoint's files besides the
 weights that its chat.py reads, checked before a load (missing_files); "images_checked": true where images are taken
-(images_refused); one model_type with several checkpoints
+(images_refused); "verify_table": true: the engine keeps a table of its verify times (run.verify_floor);
+one model_type with several checkpoints
 lists their own keys in "variants": entry()), chat.py (Chat: the chat encoding) and
 tools.py (Tools: a completion's reasoning, content and tool calls); Format(ckpt) puts the two together for run.py,
 serve.py and scripts/bench_suite.py. The models are the directories that have a model.json, found when this module loads."""

@@ -2,6 +2,7 @@
   "architecture": "DeepseekV41ForCausalLM",
   "files": ["encoding/encoding.py"],
   "default": true,
+  "verify_table": true,
   "variants": [
     {"quant_method": "fp8",
      "dir": "~/models/DeepSeek-V4.1-Flash-1214",

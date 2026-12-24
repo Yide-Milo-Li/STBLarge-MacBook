@@ -555,3 +555,6 @@ extern "C" {
 #define STBL_MODEL_PART STBL_PART_API
 #include "build/models.gen.cuh"
 }  // extern "C"
+
+// The verify cost table, measured at a model's first run (stbl_verify_table): last, so that the code before keeps its place
+#include "core/verify_table.cu"

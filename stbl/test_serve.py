@@ -906,6 +906,75 @@ def check_nodraft(ckpt):
     caught("nodraft.draft_called", isinstance(x, str) and "no draft head" in x, x[:80] if isinstance(x, str) else "no error")
 
 
+def check_first_run(ckpt):
+    """A start that measures the verify table: open, measure, close, open; everything after it on the model opened last, whose cache the
+    manifest is read into and written from, and the snapshots as at any start. A start that measures none opens once."""
+    import model_registry as M
+    import serve
+    v, keep = M.MODELS[M.model_type(ckpt)], {k: getattr(FakeLib, k) for k in ("stbl_open", "stbl_close", "stbl_cache_keys", "stbl_cache_warm", "stbl_cache_free_slots", "stbl_state_size")}
+    had, log, cache = v.get("verify_table"), [], {}  # cache: the experts in each model opened
+
+    def opened(self, path, ctx, x, err, n):
+        if refuse and len(cache) == 1:
+            err.value = b"no room"
+            return None
+        m = 101 + len(cache)
+        cache[m] = []
+        log.append(f"open {m}")
+        os.unsetenv("STBL_VERIFY_SLOPE") if not kept else os.putenv("STBL_VERIFY_SLOPE", "0.02")
+        return m
+
+    def table(self, m, ids, n):
+        log.append(f"measure {m}")
+        cache[m] = [7, 7, 7]  # the text's experts
+        os.putenv("STBL_VERIFY_SLOPE", "0.02")
+        kept.append(1)
+        return 1
+
+    def warm(self, m, keys, n):
+        cache[m] += [keys[i] for i in range(n)]
+        return n
+
+    def keys(self, m, out, n):
+        for i in range(min(n, len(cache[m]))):
+            out[i] = cache[m][i]
+        return len(cache[m])
+    new = {"stbl_open": opened, "stbl_close": lambda self, m: log.append(f"close {m}"), "stbl_cache_keys": keys, "stbl_cache_warm": warm,
+           "stbl_cache_free_slots": lambda self, m: 50 - len(cache[m]), "stbl_state_size": lambda self, m: log.append(f"state {m}") or keep["stbl_state_size"](self, m), "stbl_verify_table": table}
+    got = {}
+    try:
+        for k, f in new.items():
+            setattr(FakeLib, k, f)
+        for name, mark, kept, refuse in (("first", True, [], False), ("next", True, [1], False), ("other model", None, [], False), ("no second load", True, [], True)):
+            v["verify_table"] = mark
+            log.clear(), cache.clear()
+            try:
+                e = make_engine(ckpt)
+            except SystemExit as x:
+                got[name] = (list(log), str(x))
+                continue
+            os.makedirs(e.state_dir, exist_ok=True)
+            with open(e.manifest_path(), "w") as f:
+                json.dump({"keys": [1, 2, 3, 4]}, f)
+            e.warm(threading.Event())
+            out = chat(e, {"messages": [{"role": "user", "content": "say it"}], "max_tokens": 20})[0]
+            e.save_state()
+            e.save_manifest()
+            with open(e.manifest_path()) as f:
+                got[name] = (list(dict.fromkeys(log)), json.load(f)["keys"], e.counters["warmed"], out)
+    finally:
+        for k, f in keep.items():
+            setattr(FakeLib, k, f)
+        del FakeLib.stbl_verify_table
+        os.unsetenv("STBL_VERIFY_SLOPE")
+        v.pop("verify_table") if had is None else v.update(verify_table=had)
+    one = got["next"]
+    say("first_run.order", got["first"][0] == ["open 101", "measure 101", "close 101", "open 102", "state 102"] and one[0] == got["other model"][0] == ["open 101", "state 101"], {k: x[0] for k, x in got.items()})
+    say("first_run.manifest_as_at_any_start", got["first"][1:3] == one[1:3] == ([1, 2, 3, 4], 4), [x[1:3] for x in got.values()])
+    say("first_run.same_tokens", got["first"][3] == one[3] == got["other model"][3], len(one[3]))
+    say("first_run.second_load_refused", got["no second load"] == (["open 101", "measure 101", "close 101"], "stbl: no room"), got["no second load"])
+
+
 def check_stop_drafts(ckpt):
     """No verify forward feeds a draft from an end token on (an eos id or a request's stop_token_ids; the scripted answers' drafts
     run into the end token and past it, and every third round a draft is turned into the end token, which the model rejects), nor
@@ -5985,7 +6054,7 @@ def main():
     groups = {"p1": check_p1, "p2": check_p2, "ckpt": check_ckpt, "p3": check_p3, "sample": check_sampling, "io": check_stream_io,
               "tools": check_tools, "defaults": check_defaults, "limits": check_limits, "stop": check_stop, "misc": check_misc, "p4": check_p4, "shift": check_shift,
               "lenient": check_lenient, "light": check_light, "json_cut": check_json_cut,
-              "fastpick": check_fastpick, "sample_gpu": check_sample_gpu, "noleaf": check_noleaf, "nodraft": check_nodraft, "stop_drafts": check_stop_drafts, "forced": check_forced,
+              "fastpick": check_fastpick, "sample_gpu": check_sample_gpu, "noleaf": check_noleaf, "nodraft": check_nodraft, "first_run": check_first_run, "stop_drafts": check_stop_drafts, "forced": check_forced,
               "procs": check_procs, "budget": check_budget, "think_cut": check_think_cut, "cmpl_lp": check_cmpl_lp,
               "prefill": check_prefill, "choice": check_choice, "strict_obj": check_strict_obj,
               "responses": check_responses, "anthropic": check_anthropic, "marks": check_marks, "metrics": check_metrics, "slots": check_slots,
