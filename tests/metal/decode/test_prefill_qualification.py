@@ -422,6 +422,7 @@ class Qualification(unittest.TestCase):
             self.assertIn("capacity", result, result["reasons"])
             self.assertIsNone(result["capacity"]["fits"])
             self.assertIn("Legacy", result["capacity"]["limitation"])
+            self.assertIn("Legacy library and config match only", "\n".join(tool.readable(result)))
         del old[0]["config_sha256"]
         self.assertEqual(tool.report(self.first, capacity=self.write(old))["status"], "failed")
         # The scan records an alarm in the last sample only as the status of the probe.

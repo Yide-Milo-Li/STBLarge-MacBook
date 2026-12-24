@@ -220,7 +220,7 @@ def readable(result):
                f"primary 50 tok/s {milestone}")
     if result.get("capacity"):
         scan = result["capacity"]
-        yield f"Capacity {scan['context']} observed only. No qualified fit. {scan['host_limit']}"
+        yield f"Capacity {scan['context']} observed only. No qualified fit. {scan['limitation']} {scan['host_limit']}"
         for arm, rows in scan["runs"].items():
             for row in rows:
                 yield (f"  {arm} MTP {int(row['mtp'])}, peak RSS {row.get('peak_rss_bytes', 'unknown')} bytes, "
