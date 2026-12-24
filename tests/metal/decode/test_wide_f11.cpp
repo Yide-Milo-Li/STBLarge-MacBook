@@ -45,6 +45,12 @@ struct Expert {
         // The second expert in the skew mix exercises an empty exception list.
         for (size_t i = 0; i < dense.size(); ++i)
             dense[i] = fixtures::routed_weight(fixtures::mix64((uint64_t{id} << 32) + i), id == 1 ? 0.0 : 0.19);
+        // Row 5 adds 2^128 to a sum of -2^127, which only a fused multiply-add
+        // keeps finite. The -0 products of row 6 leave a +0 chain at +0. The
+        // extreme exponents of row 5 would give the second expert exceptions.
+        std::fill_n(dense.begin() + 5 * k, 2 * k, 0);
+        if (id != 1) dense[5 * k + 96] = 0xff00, dense[5 * k + 128] = 0x7f00;
+        std::fill_n(dense.begin() + 6 * k, k, 0x8000);
         std::vector<uint8_t> packed(f11::expert_block_bytes(rows, k)), list(base, 0xab);
         require(f11::encode_k(dense.data(), rows, k, packed.data(), list, 0) && (list.size() == base) == (id == 1),
                 "F11 fixture");
@@ -84,12 +90,18 @@ struct Expert {
             v.output_flags = both;
             auto *x = reinterpret_cast<uint16_t *>(initial.data() + v.input.offset_bytes);
             for (int j = 0; j < k; ++j) x[j] = fixtures::routed_weight(fixtures::mix64(73 + i * k + j), 0.05);
+            // Nonnegative inputs in every SIMD group make all products of row 6 -0.
+            if (i % 4 == 1) for (int j = 0; j < k; ++j) x[j] &= 0x7fff;
+            x[96] = 0x3f80;
+            x[128] = 0x4000;
         }
         reference = initial;
         for (const auto &v : jobs) {
             gemv_bf16_ref(dense.data(), rows, k, reinterpret_cast<uint16_t *>(initial.data() + v.input.offset_bytes),
                           reinterpret_cast<float *>(reference.data() + v.output_f32.offset_bytes),
                           reinterpret_cast<uint16_t *>(reference.data() + v.output_bf16.offset_bytes));
+            const auto *y = reinterpret_cast<uint16_t *>(reference.data() + v.output_bf16.offset_bytes);
+            require(id == 1 || y[5] == 0x7f00, "fused fixture");
         }
     }
 

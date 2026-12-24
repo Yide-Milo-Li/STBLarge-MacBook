@@ -27,6 +27,15 @@ CASES = (
     ("missing barrier", SHADER, "threadgroup_barrier(mem_flags::mem_threadgroup);", "", "wrong barrier"),
     ("shuffle order", SHADER, "simd_shuffle_xor(v, 4)", "simd_shuffle_xor(v, 2)", "wrong SIMD reduction"),
     ("chain order", SHADER, "(v[0] + v[2]) + (v[1] + v[3])", "(v[0] + v[1]) + (v[2] + v[3])", "FP32 mismatch"),
+    ("unfused chain", SHADER, "acc[t] = fma(widen4(x[block * 8u + j]), weight, acc[t]);",
+     """{
+                float4 v = widen4(x[block * 8u + j]);
+                for (uint m = 0; m < 4; ++m) v[m] = v[m] * weight.v[m] + acc[t][m];
+                acc[t] = v;
+                ++products;
+            }""", "BF16 mismatch"),
+    ("chains start at -0", SHADER, "float4 acc[8] = {};",
+     "float4 acc[8];\n    for (uint t = 0; t < 8; ++t) for (uint m = 0; m < 4; ++m) acc[t][m] = -0.0f;", "BF16 mismatch"),
     ("BF16 rounding", SHADER, "0x7fffu +", "0u +", "BF16 rounding boundary"),
     ("tail read", SHADER, "if (col >= p.count) continue;\n            device", "if (col > p.count) continue;\n            device",
      "wrong barrier, tail or FMA count"),
