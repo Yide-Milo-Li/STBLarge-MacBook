@@ -1,0 +1,98 @@
+# Wide F11 expert projections
+
+This standalone Qwen4 experiment compares one wide expert projection with
+[grouped F11](forward-f11-columns.md) on the same jobs. It covers gate/up
+(`1024 × 2048`) and down (`2048 × 512`). The decoder, `LayerPrefill`,
+`F11Policy` and `kForwardWidth` keep their existing behavior.
+
+| Jobs for one expert | Control A | Candidate B |
+| --- | --- | --- |
+| 1 | Single GEMV | Same |
+| 2–8 | One grouped GEMV | Same |
+| 9–16 | Groups of eight and a remainder | One 16-column tile |
+| 17–32 | Groups of eight and a remainder | One 32-column tile |
+| 33–64 | Groups of eight and a remainder | One 64-column tile |
+
+A one-job remainder uses the four-value word decoder for gate/up and the
+byte decoder for down. Both modes cap a submission group at 64 jobs.
+
+## Work per tile
+
+The [shader](../../stbl/models/qwen4_moe/metal/wide_f11/kernels_qwen4_wide_f11.metal)
+assigns four rows to each threadgroup. Its first SIMD group decodes all
+four rows into a 16 KiB threadgroup array of BF16 words. After one barrier,
+each SIMD group reads that panel for up to eight positions. This trades
+shared storage and idle lanes during decode for one pass over the packed
+weights and exception bytes. Short tiles still pay for the full array.
+
+The SIMD lane selects the row and four K residues. Each column keeps four
+FP32 FMA chains, XOR reductions at 4, 2 and 1, and the final sum
+`(x + z) + (y + w)`. The optional FP32 trace precedes BF16 rounding.
+Independent byte offsets preserve the source and rank destination of each
+job. Inactive groups reach the barrier and skip all inputs and stores.
+
+## Binding and lifetime
+
+Only the experiment defines `STBL_WIDE_F11_EXPERIMENT`. Its Objective-C++
+translation unit includes the existing dispatcher once, giving the new
+encoder access to the same block checks and commit ledger as grouped F11.
+The model subdirectory stays outside the installed shader list.
+
+The encoder validates the complete group for aliases, including across
+control dispatches. Every wide job must match one validated binding
+generation. The batch tracks that token, the packed block, exception slice,
+selection word and individual input and output slices through completion.
+An unavailable wide pipeline fails the encode. Discard the failed batch.
+If a rebind invalidates a submission before commit, rebuild from current
+views while the caller still owns the slot.
+
+The runner owns synthetic buffers through the wait and stops on failure.
+It never acquires an evictable cache slot. A future caller using live
+weights must keep its route lease through completion, rebuild at most once
+on a stale binding and quarantine the lease if completion is uncertain.
+
+## Host checks
+
+Run from the repository root with a C++17 compiler and Python 3.
+
+```sh
+make -C stbl/metal/engine -j2 test-wide-f11-host test-wide-f11-host-sanitize
+make -C stbl/metal/engine -j2 test-wide-f11-mutations
+```
+
+The WSL checks on x86-64 Ubuntu 24.04 with GCC 13.3 compile the candidate
+Metal source as C++. The simulator executes the shader lane by lane and
+counts decodes, barriers, vector FMAs and shuffles. It checks every BF16
+payload and the rounding boundaries. The control unpacks to BF16 and runs
+the ordered host GEMV. Both paths must match the original dense fixture
+bit for bit, including padding and inactive ranks. The cases cover both
+exception bindings, empty and nonempty lists, stale generations, conflicting
+submissions and a batch destroyed in flight. The mutation target requires
+each changed source to compile and fail its specific check.
+
+## Native checks and timing
+
+Inspect the native commands on a host without Metal.
+
+```sh
+make -C stbl/metal/engine -n test-wide-f11 bench-wide-f11
+```
+
+On Apple Silicon, run the two targets separately without `-n`, starting
+with `test-wide-f11`. The native control calls the existing dispatcher
+kernels. Every pass checks dispatch counts and the tile width written
+by the GPU. A zero in `verified_tiles` denotes an unchanged control path.
+
+`bench-wide-f11` takes the exclusive Metal benchmark lock. It measures
+individual group sizes and a synthetic 64-job mix of six distinct experts
+with counts 33, 16, 9, 3, 2 and 1. Each shape and workload gets one warmup
+per mode and three A/B/B/A rounds. The workload uses global exceptions and
+BF16 output. Wall time starts before batch creation and ends after the
+wait. Allocation, input reset and verification are outside that interval.
+The runner prints raw encode, GPU and wall microseconds, paired wall gains
+and the wall median and range per mode.
+
+Host simulation cannot establish Metal compilation, GPU parity or speed.
+The synthetic benchmark excludes routing, cache reads, SwiGLU and the rank
+reduction. Production decisions still need measured route distributions
+and an end-to-end prefill comparison on the device.

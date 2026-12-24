@@ -1,0 +1,84 @@
+"""Compile changed copies in isolation. Only the expected runtime rejection counts."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[3]
+STBL = ROOT / "stbl"
+TEST = ROOT / "tests/metal/decode"
+SIM = TEST / "wide_f11_sim"
+MODEL = Path("models/qwen4_moe/metal")
+SHADER = MODEL / "wide_f11/kernels_qwen4_wide_f11.metal"
+PLAN = MODEL / "wide_f11/wide_f11_projection.cpp"
+FLAGS = ["-std=c++17", "-O2", "-pthread", "-ffp-contract=off", "-Wno-attributes", "-Wno-unknown-pragmas",
+         "-DSTBL_WIDE_F11_EXPERIMENT", "-DSTBL_WIDE_F11_SIM"]
+COMMON = [TEST / "test_wide_f11.cpp", STBL / MODEL / "model_shape.cpp", STBL / "metal/compute/validate.cpp",
+          STBL / "metal/compute/reference.cpp", STBL / "metal/weights/catalog.cpp", STBL / "metal/weights/store.cpp",
+          STBL / "safetensors.cpp"]
+
+CASES = (
+    ("exception cursor", SHADER, "cursor += used;", "cursor += (used & 3u);", "F11 unpack bits"),
+    ("exception payload", SHADER, "byte & 127u", "byte & 126u", "F11 unpack bits"),
+    ("decode twice", SHADER, "if (sg == 0u)", "if (sg <= 1u)", "wrong weight decode count"),
+    ("missing barrier", SHADER, "threadgroup_barrier(mem_flags::mem_threadgroup);", "", "wrong barrier"),
+    ("shuffle order", SHADER, "simd_shuffle_xor(v, 4)", "simd_shuffle_xor(v, 2)", "wrong SIMD reduction"),
+    ("chain order", SHADER, "(v[0] + v[2]) + (v[1] + v[3])", "(v[0] + v[1]) + (v[2] + v[3])", "FP32 mismatch"),
+    ("BF16 rounding", SHADER, "0x7fffu +", "0u +", "BF16 rounding boundary"),
+    ("tail read", SHADER, "if (col >= p.count) continue;\n            device", "if (col > p.count) continue;\n            device",
+     "wrong barrier, tail or FMA count"),
+    ("tail store", SHADER, "if (col >= p.count) continue;\n        float4", "if (col > p.count) continue;\n        float4",
+     "wrong barrier, tail or FMA count"),
+    ("wrong entry width", SHADER, "*selected = groups * 8u", "*selected = groups * 4u", "wrong kernel selection"),
+    ("input permutation", PLAN, "{c.input.offset_bytes,", "{v.input.offset_bytes,", "BF16 mismatch"),
+    ("rank destination", PLAN, "c.output_f32.offset_bytes};", "v.output_f32.offset_bytes};", "FP32 mismatch"),
+    ("slot identity", PLAN, "c.physical_slot != v.physical_slot || ", "", "expected refusal in jobs"),
+    ("unguarded input", PLAN, "plan.uses[plan.used++] = {c.input, false};",
+     "if (i) plan.uses[plan.used++] = {c.input, false};", "missing in-flight reservation"),
+    ("fast math", PLAN, " || d.compiler_settings().fast_math_enabled", "", "expected refusal in device"),
+    ("selection alias", PLAN, "if (slices_overlap(selected.slice,", "if (false && slices_overlap(selected.slice,",
+     "invalid marker accepted"),
+)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cxx", default="g++")
+    args = parser.parse_args()
+
+    with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(2) as pool:
+        tmp = Path(tmp)
+
+        def build(output, *inputs, overlay=tmp):
+            includes = [f"-I{p}" for p in (overlay, STBL, TEST.parent / "compute", SIM)]
+            subprocess.run([args.cxx, *FLAGS, *includes, *inputs, "-o", output], check=True)
+            return output
+
+        objects = list(pool.map(lambda p: build(tmp / (p.stem + ".o"), "-c", p), COMMON))
+        dispatcher = build(tmp / "dispatcher.o", "-c", SIM / "dispatcher.cpp")
+        planner = build(tmp / "planner.o", "-c", STBL / PLAN)
+
+        def check(item):
+            index, (label, file, old, new, expected) = item
+            root = tmp / str(index)
+            (root / SHADER.parent).mkdir(parents=True)
+            original = (STBL / file).read_text()
+            if original.count(old) != 1:
+                raise RuntimeError(f"{label} needs one mutation site")
+            (root / file).write_text(original.replace(old, new))
+            sources = [SIM / "dispatcher.cpp", planner] if file == SHADER else [dispatcher, root / PLAN]
+            runner = build(root / "run", *sources, *objects, overlay=root)
+            result = subprocess.run([runner, "base", "grouped", "wide"], capture_output=True, text=True, timeout=180)
+            if result.returncode != 1 or f"FAIL wide F11: {expected}" not in result.stderr:
+                raise RuntimeError(f"{label} expected {expected!r}, exit {result.returncode}: {result.stderr[-500:]}")
+            return f"caught {label}"
+
+        for message in pool.map(check, enumerate(CASES)):
+            print(message, flush=True)
+
+
+if __name__ == "__main__":
+    main()

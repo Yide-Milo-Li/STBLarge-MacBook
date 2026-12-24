@@ -384,6 +384,7 @@ include $(TEST)/prefill.mk
 include $(TEST)/forward_f11_columns.mk
 include $(TEST)/dense_host.mk
 include $(TEST)/wide_gdn.mk
+include $(TEST)/wide_f11.mk
 
 .PHONY: test-phase5-host
 test-phase5-host: test-host test-reference test-prefill test-draft-entry test-draft-experiment test-draft-outcome \
