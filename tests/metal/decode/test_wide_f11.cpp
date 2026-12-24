@@ -299,7 +299,8 @@ void replay_trace(Dispatcher &d, ReplayInput &trace, bool down, ExceptionBinding
     for (size_t i = 0; i < costs.size(); ++i) std::cout << (i ? "," : "") << costs[i];
     double low = 100, high = 0;
     for (const auto &e : workload.experts) {
-        const double share = 100.0 * e->binding.exception_length / (uint64_t{e->binding.rows} * e->binding.k);
+        const auto elements = static_cast<uint64_t>(e->binding.rows) * e->binding.k;
+        const double share = 100.0 * e->binding.exception_length / elements;
         low = std::min(low, share);
         high = std::max(high, share);
     }
