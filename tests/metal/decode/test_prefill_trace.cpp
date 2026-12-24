@@ -91,11 +91,71 @@ static void run(const std::string &path) {
                                              "{\"kind\":\"mtp\"", "{\"positions\":16"}, "wrong labels");
 }
 
+// The owner of a submission is set before the encoder runs, and a flush or a rebuild can come in between.
+static void attribution(const std::string &path) {
+    stbl::models::qwen4_moe::metal::ModelShape shape;
+    shape.qsa = {false, true};
+    CommandBatch batch;
+    PrefillTrace trace(16);
+    trace.model = &shape;
+    trace.call_id = "7";
+    const auto submit = [&](uint32_t attempt, uint8_t part, uint64_t position, uint32_t columns, const char *stage) {
+        encoded = 0;
+        trace.begin(attempt, part, position, columns);
+        trace.mark(batch, stage);
+        encoded = 2;
+        trace.mark(batch, "end");
+        trace.commit_start = trace.wait_start = PrefillTrace::Clock::now();
+        trace.submitted(encoded, 0, 0);
+    };
+    trace.span(40, 16);
+
+    // The front of a split tile keeps the retained rows. The selection between the halves belongs to the back.
+    trace.work("dense", 48, 8, 1, false, 3);
+    submit(0, 1, 48, 8, "qsa");
+    trace.selected(2.5);
+    submit(0, 2, 48, 8, "qsa");
+
+    // A flush between two submissions has its own anchors. It must not replace the owner of the next one.
+    trace.mtp = true;
+    submit(0, 0, 47, 0, "mtp");
+    trace.mtp = false;
+    submit(0, 0, 48, 8, "qsa");
+
+    // A rebuild starts over, including the layer whose experts it runs.
+    trace.work("head", 48, 8);
+    trace.begin(0, 0, 48, 8);
+    trace.routed_layer = 1;
+    submit(1, 0, 48, 8, "head");
+
+    std::ifstream file(path);
+    trace.file.flush();
+    const std::string head = "\"call_id\":\"7\",\"seq\":", span = ",\"span_start\":40,\"span_rows\":16,\"phase\":";
+    const std::string expected[] = {
+        "0" + span + "\"dense\",\"first\":48,\"rows\":8,\"layer\":1,\"layer_type\":\"qsa\",\"routed_layer\":-1,"
+            "\"fold_rows\":3,\"parallel\":0,\"part\":1,\"retry\":0,\"qsa_select_us\":0,",
+        "1" + span + "\"dense\",\"first\":48,\"rows\":8,\"layer\":1,\"layer_type\":\"qsa\",\"routed_layer\":-1,"
+            "\"fold_rows\":0,\"parallel\":0,\"part\":2,\"retry\":0,\"qsa_select_us\":2.5,",
+        "2" + span + "\"mtp\",\"first\":47,\"rows\":1,\"layer\":0,\"layer_type\":\"qsa\",\"routed_layer\":-1,"
+            "\"fold_rows\":0,\"parallel\":0,\"part\":0,\"retry\":0,\"qsa_select_us\":0,",
+        "3" + span + "\"dense\",\"first\":48,\"rows\":8,\"layer\":1,\"layer_type\":\"qsa\",\"routed_layer\":-1,"
+            "\"fold_rows\":3,\"parallel\":0,\"part\":0,\"retry\":0,\"qsa_select_us\":0,",
+        "4" + span + "\"head\",\"first\":48,\"rows\":8,\"layer\":-1,\"layer_type\":\"none\",\"routed_layer\":-1,"
+            "\"fold_rows\":0,\"parallel\":0,\"part\":0,\"retry\":1,\"qsa_select_us\":0,",
+    };
+    for (const auto &fields : expected) {
+        std::string line;
+        expect(bool(std::getline(file, line)) && line.find(head + fields) != std::string::npos, "expected " + fields + " in " + line);
+    }
+}
+
 int main(int argc, char **argv) try {
     expect(argc == 2, "usage: test_prefill_trace FILE");
     std::remove(argv[1]);
     setenv("STBL_METAL_PREFILL_TRACE_FILE", argv[1], 1);
     run(argv[1]);
+    std::remove(argv[1]);
+    attribution(argv[1]);
     expect(!PrefillTrace::active, "a finished trace still observes");
     std::cout << "PASS prefill trace\n";
     return 0;

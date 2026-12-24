@@ -245,6 +245,7 @@ void LayerPrefill::dense(uint32_t first) {
     const auto width = d.columns_;
     const bool parallel = d.parallel_qsa(layer, d.position_, width);
     const bool split = s.qsa[layer] && qsa_selects(s, d.position_ + width - 1) && !parallel;
+    STBL_PREFILL_OBSERVE(trace->work("dense", d.position_, width, layer, parallel));
     const auto select = [&] {
         ComputeError err;
         const auto start = Clock::now();
@@ -252,7 +253,7 @@ void LayerPrefill::dense(uint32_t first) {
             throw std::runtime_error("QSA select: " + err.format());
         const auto us = elapsed(start);
         stats.select_us += us;
-        STBL_PREFILL_OBSERVE(trace->qsa += us);
+        STBL_PREFILL_OBSERVE(trace->selected(us));
     };
     if (s.qsa[layer] && !split && !parallel) select();
     submit([&](CommandBatch &batch, ComputeError &err) {
@@ -459,6 +460,7 @@ void LayerPrefill::lease(const pf::Group *groups, size_t n, const pf::Pair *pair
 }
 
 void LayerPrefill::experts() {
+    STBL_PREFILL_OBSERVE(trace->work("experts", d.position_, routes.size(), layer));
     STBL_PREFILL_OBSERVE(trace->routes(layer, routes.data(), routes.size(), s.experts));
     // The reference scheduler needs only membership to order the union.
     // Its scratch slot numbers never name device slots. ExpertCache owns
@@ -483,6 +485,7 @@ void LayerPrefill::experts() {
 }
 
 void LayerPrefill::reduce(uint32_t first, uint32_t end) {
+    STBL_PREFILL_OBSERVE(trace->work("reduce", d.position_ + first, end - first, layer));
     if (fused_reduce) {
         submit([&](CommandBatch &batch, ComputeError &err) {
             STBL_PREFILL_OBSERVE(trace->mark(batch, "fused_reduce"));
@@ -538,6 +541,7 @@ int LayerPrefill::head(const int *tokens, uint32_t count, bool final_span, bool 
         const auto *views = bind_tile(first);
         const bool final_tile = final_span && first + d.columns_ == count;
         const bool defer = bounded && !final_tile;
+        STBL_PREFILL_OBSERVE(trace->work("head", d.position_, d.columns_));
         // Keep the final streams for every MTP flush. Only a proven finite,
         // unobserved vocabulary projection can be omitted.
         submit([&](CommandBatch &batch, ComputeError &err) { return d.encode_head(batch, err, !defer, views); });
@@ -601,6 +605,7 @@ bool LayerPrefill::run(const int *tokens, uint32_t count, uint64_t budget, Prefi
         const char *coalesce = fused_reduce ? std::getenv("STBL_METAL_PREFILL_COALESCE_REDUCE") : nullptr;
         const bool enabled = coalesce && !std::strcmp(coalesce, "1");
         const uint32_t reduce_rows = kPrefillReduceRows * (enabled ? max_dispatches : 1);
+        STBL_PREFILL_OBSERVE(trace->prepare(d, d.pending_, d.columns_ != 0, d.mtp_ != nullptr, capacity, reduce_rows));
         // From this point state can advance independently at each layer.
         // Any failure requires recovery, even if no logits have been returned.
         if (!d.commit(why)) throw std::runtime_error(why);
@@ -609,6 +614,7 @@ bool LayerPrefill::run(const int *tokens, uint32_t count, uint64_t budget, Prefi
         while (count) {
             const auto base = d.position_;
             const auto n = std::min(capacity, count);
+            STBL_PREFILL_OBSERVE(trace->span(base, n));
             routes.resize(n);
             d.history_.insert(d.history_.end(), tokens, tokens + n);
             for (layer = 0; layer < d.layers_; ++layer) {

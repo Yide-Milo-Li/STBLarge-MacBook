@@ -13,6 +13,7 @@ import capacity_probe
 import run_suite_session as suite
 from draft_experiment_analysis import count, digest, number
 from prefill_arms import COALESCE, switches
+from prefill_attribution import CALL_TIMES, analyze
 from prefill_cases import (MIXES, RESERVED, SCHEMA, TIMING, TRAIN, input_name, labels, read_ids, schedule,
                            selection, settings)
 
@@ -136,6 +137,7 @@ def trace_summary(path, case, model, pf, readers, direct_counter=False, check_gr
     totals, kinds, gpu = Counter(), Counter(), Counter()
     fused_batches = [] if check_groups else None
     summary = None
+    call_id = None
     with path.open(encoding="utf-8") as stream:
         for line in stream:
             row = json.loads(line)
@@ -143,6 +145,11 @@ def trace_summary(path, case, model, pf, readers, direct_counter=False, check_gr
             if "positions" in row:
                 summary = row
                 continue
+            if "call_id" in row or call_id is not None:
+                if not totals["submissions"]:
+                    call_id = row["call_id"]
+                require(isinstance(call_id, str) and call_id and row.get("call_id") == call_id and
+                        count(row["seq"]) == totals["submissions"], "mixed or reordered prefill submissions")
             kinds[row["kind"]] += 1
             totals["submissions"] += 1
             totals["dispatches"] += count(row["dispatches"], 1)
@@ -156,6 +163,23 @@ def trace_summary(path, case, model, pf, readers, direct_counter=False, check_gr
     require(summary and summary["positions"] == n and summary["readers"] == readers and
             summary["spans"] == pf["stats"]["spans"] and summary["tiles"] == (n + 7) // 8,
             "incomplete prefill trace")
+    if "attribution" in summary or call_id is not None:
+        # Correct totals can hide a wrong owner, range or stage. Replay each submission before matching the case.
+        replay = analyze(path)
+        a = replay["attribution"]
+        width = 0 if not layer else 512 if pf.get("settings", {}).get(COALESCE) == "1" else 64
+        require(a["start"] == 0 and a["context"] == case["context"]
+                and a["mtp"] == case["mtp"] and a["span_capacity"] == pf["stats"]["span_capacity"]
+                and a["reduce_rows"] == width
+                and len(a["layer_types"]) == model["layers"] and a["layer_types"].count("Q") == model["qsa_layers"]
+                and a["top_k"] == model["top_k"] and a["experts"] == model["experts"],
+                "trace attribution disagrees with the cold prefill")
+        # The calling thread runs these one after another. A flush replaces the MTP submissions inside it.
+        # Every submission is waited for before the next one, so their GPU times cannot overlap either.
+        host = (sum(row[k] for row in replay["by_span"] if row["phase"] != "mtp"
+                    for k in ("encode_us", "commit_us", "wait_us")) +
+                sum(number(summary[k]) for k in (*CALL_TIMES, "qsa_select_us", "mtp_flush_us")))
+        require(max(host, totals["gpu_us"]) <= pf["seconds"] * 1e6 * (1 + 1e-6), "trace clocks exceed the prefill call")
     count(summary["copies_bytes"], 1, 2**64 - 1)
     count(summary["retries"])
     groups = summary["jobs_per_expert"]
