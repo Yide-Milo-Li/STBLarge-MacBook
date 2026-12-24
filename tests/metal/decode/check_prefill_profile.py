@@ -13,7 +13,7 @@ import capacity_probe
 import run_suite_session as suite
 from draft_experiment_analysis import count, digest, number
 from prefill_arms import COALESCE, switches
-from prefill_attribution import analyze
+from prefill_attribution import CALL_TIMES, analyze
 from prefill_cases import (MIXES, RESERVED, SCHEMA, TIMING, TRAIN, input_name, labels, read_ids, schedule,
                            selection, settings)
 
@@ -165,12 +165,19 @@ def trace_summary(path, case, model, pf, readers, direct_counter=False, check_gr
             "incomplete prefill trace")
     if "attribution" in summary or call_id is not None:
         # Correct totals can hide a wrong owner, range or stage. Replay each submission before matching the case.
-        a = analyze(path)["attribution"]
+        replay = analyze(path)
+        a = replay["attribution"]
         require(a["start"] == 0 and a["context"] == case["context"]
                 and a["mtp"] == case["mtp"] and a["span_capacity"] == pf["stats"]["span_capacity"]
                 and len(a["layer_types"]) == model["layers"] and a["layer_types"].count("Q") == model["qsa_layers"]
                 and a["top_k"] == model["top_k"] and a["experts"] == model["experts"],
                 "trace attribution disagrees with the cold prefill")
+        # The calling thread runs these one after another. A flush replaces the MTP submissions inside it.
+        # Every submission is waited for before the next one, so their GPU times cannot overlap either.
+        host = (sum(row[k] for row in replay["by_span"] if row["phase"] != "mtp"
+                    for k in ("encode_us", "commit_us", "wait_us")) +
+                sum(number(summary[k]) for k in (*CALL_TIMES, "qsa_select_us", "mtp_flush_us")))
+        require(max(host, totals["gpu_us"]) <= pf["seconds"] * 1e6 * (1 + 1e-6), "trace clocks exceed the prefill call")
     count(summary["copies_bytes"], 1, 2**64 - 1)
     count(summary["retries"])
     groups = summary["jobs_per_expert"]

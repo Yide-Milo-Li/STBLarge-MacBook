@@ -57,6 +57,10 @@ inclusive `mtp_flush_us` already covers its submissions. `call_host` holds
 the call-wide row and slot waits, cache lookup, router selection and head
 scan. These measurements have no per-tile attribution.
 
+Both readers reject MTP submissions that take longer than their flush. The
+profile checker also rejects a capture if its host intervals or its GPU
+times add up to more than the timed call.
+
 ## Submission boundaries
 
 Each completed command buffer has one `seq` within a `call_id`. The

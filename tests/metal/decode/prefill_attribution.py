@@ -273,8 +273,11 @@ class Capture:
         require(type(groups) is dict and all(re.fullmatch("[1-9][0-9]*", k) for k in groups) and
                 sum(count(int(k), 1, self.capacity or 8) * count(n, 1) for k, n in groups.items()) ==
                 totals["jobs"] == jobs, "wrong expert histogram")
-        require(count(s["mtp_positions"]) == self.flushed and bool(number(s["mtp_flush_us"])) == bool(self.flushed),
-                "wrong MTP coverage")
+        flush = number(s["mtp_flush_us"])
+        require(count(s["mtp_positions"]) == self.flushed and bool(flush) == bool(self.flushed), "wrong MTP coverage")
+        drafts = sum(group[key] for (_, _, phase), group in self.spans.items() if phase == "mtp"
+                     for key in ("encode_us", "commit_us", "wait_us"))
+        require(drafts <= flush * (1 + 1e-6), "submissions exceed the MTP flush")
         require({k: count(v["dispatches"], 1) for k, v in s["stages"].items()} == self.stages and
                 sum(number(v["encode_us"]) for v in s["stages"].values()) <= totals["encode_us"] * (1 + 1e-6) and
                 math.isclose(number(s["qsa_select_us"]), totals["qsa_select_us"], rel_tol=1e-7, abs_tol=1e-5),

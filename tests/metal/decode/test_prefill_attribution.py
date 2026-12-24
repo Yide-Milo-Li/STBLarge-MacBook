@@ -8,6 +8,7 @@ import tempfile
 import unittest
 
 from check_prefill_profile import trace_summary
+from prefill_arms import SWITCHES
 from prefill_attribution import CALL_TIMES, TIMES, analyze
 
 
@@ -175,9 +176,11 @@ class Attribution(unittest.TestCase):
         self.path.write_text("".join(json.dumps(row) + "\n" for row in data), encoding="utf-8")
         s = data[-1]
         case = dict(n=s["positions"], mtp="mtp" in s["stages"], context=32768)
-        pf = dict(stats=dict(spans=s["spans"], span_capacity=s["positions"] * s["spans"]), seconds=seconds, settings=settings or {},
-                  delta=dict(main=[0, sum(s["jobs_per_expert"].values())],
-                             seconds=[0, 0, 0, s["qsa_select_us"] * 1e-6, 0, 0, 0, 0, 0]))
+        timing = [0, s["row_wait_us"], 0, s["lookup_us"] + s["route_us"] + s["qsa_select_us"], s["slot_wait_us"],
+                  0, 0, s["head_scan_us"], 0]
+        pf = dict(stats=dict(spans=s["spans"], span_capacity=s["positions"] * s["spans"]),
+                  seconds=seconds, settings=settings or {},
+                  delta=dict(main=[0, sum(s["jobs_per_expert"].values())], seconds=[t * 1e-6 for t in timing]))
         return trace_summary(self.path, case, dict(layers=2, experts=1, top_k=1, qsa_layers=1), pf, 8)
 
     def test_profile_identity_and_legacy_trace(self):
@@ -212,6 +215,37 @@ class Attribution(unittest.TestCase):
                 bad = deepcopy(raw)
                 del bad[dense][key]
                 self.profile(bad)
+
+    def test_clocks_fit_the_call(self):
+        # The submissions and other host intervals follow each other. They cannot add up to more than the call.
+        steps = [k for k in TIMES if k != "gpu_us"]
+        for chunked in (True, False):
+            raw = capture(17, start=0, chunked=chunked)
+            settings = {k: "1" for k in SWITCHES.values()}
+            settings[SWITCHES["pipeline"]] = "0"
+            # An MTP flush stands for the submissions inside it.
+            host = raw[-1]["mtp_flush_us"] + sum(r[k] for r in raw[:-1] if r["phase"] != "mtp" for k in steps)
+            self.profile(raw, host * 1e-6, settings)
+            with self.assertRaisesRegex(ValueError, "exceed the prefill call"):
+                self.profile(raw, (host - 1) * 1e-6, settings)
+            with self.assertRaisesRegex(ValueError, "exceed the prefill call"):
+                self.profile([dict(raw[0], gpu_us=host + 1), *raw[1:]], host * 1e-6, settings)
+            for key in (*CALL_TIMES, "mtp_flush_us"):
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, "exceed the prefill call"):
+                    self.profile([*raw[:-1], dict(raw[-1], **{key: raw[-1][key] + 1})], host * 1e-6, settings)
+
+    def test_flush_covers_its_submissions(self):
+        raw = capture()
+        drafts = [r for r in raw if r.get("phase") == "mtp"]
+        spent = sum(r[k] for r in drafts for k in ("encode_us", "commit_us", "wait_us"))
+        raw[-1]["mtp_flush_us"] = spent
+        self.read(raw)
+        for key in ("encode_us", "commit_us", "wait_us"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "MTP flush"):
+                bad = deepcopy(raw)
+                next(r for r in bad if r["phase"] == "mtp")[key] += 1
+                self.read(bad)
+
 
 
 if __name__ == "__main__":
