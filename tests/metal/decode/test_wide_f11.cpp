@@ -183,11 +183,11 @@ void guards(Expert &e, Expert &rival) {
     auto &v = e.jobs;
     auto &err = e.err;
     CommandBatch batch;
-    auto reject = [&](const char *field, uint32_t n = 64, bool wide = true) {
+    auto reject = [&](const char *field, uint32_t n = 64) {
         checked(d.begin_batch(batch, err), err);
         // A failed encode must invalidate even a nonempty submission.
         rival.encode(batch, false);
-        const bool accepted = d.encode_wide_f11_group(batch, v.data(), n, e.buffers(), wide, e.marker(), err);
+        const bool accepted = d.encode_wide_f11_group(batch, v.data(), n, e.buffers(), true, e.marker(), err);
         require(!accepted && err.field == field,
                 std::string("expected refusal in ") + field + ", got " + err.format());
         require(!d.commit(batch, err) && err.field == "batch", "submitted partial batch");
@@ -195,12 +195,40 @@ void guards(Expert &e, Expert &rival) {
     reject("jobs", 0);
     reject("jobs", 65);
     const auto good = v.back();
-    v.back().physical_slot++;
+    // Each changed view stays valid on its own. Only the comparison with the
+    // first job can refuse it before the shader reads one expert for all.
+    using Change = void (*)(ProjectionView &);
+    for (Change change : std::vector<Change>{
+             [](ProjectionView &c) { ++c.physical_slot; },
+             [](ProjectionView &c) { ++c.expert_id; },
+             [](ProjectionView &c) { c.route_rank = 8; },
+             [](ProjectionView &c) { c.output_flags = kOutputBf16; },
+             [](ProjectionView &c) { c.rows -= 4; },
+             [](ProjectionView &c) { c.weights.offset_bytes = 0; },
+             [](ProjectionView &c) {
+                 c.exception_mode = c.exception_mode == ExceptionBindingMode::kGlobalList
+                                        ? ExceptionBindingMode::kBoundedWindow : ExceptionBindingMode::kGlobalList;
+             },
+             [](ProjectionView &c) { ++c.exception_base; },
+             [](ProjectionView &c) { --c.exception_length; },
+             [](ProjectionView &c) { --c.exceptions.length_bytes; }}) {
+        change(v.back());
+        reject("jobs");
+        v.back() = good;
+    }
+    for (auto &job : v) job.exceptions.length_bytes -= 4;
+    v.back().exceptions.offset_bytes += 4;
     reject("jobs");
-    v.back() = good;
-    v.back().route_rank = 8;
-    reject("jobs");
-    v.back() = good;
+    for (auto &job : v) job.exceptions = good.exceptions;
+    const auto first = v.front();
+    for (Change change : std::vector<Change>{
+             [](ProjectionView &c) { c.layout = WeightLayout::kBf16RowMajor; },
+             [](ProjectionView &c) { c.rows -= 4; },
+             [](ProjectionView &c) { c.expert_id = kQwen4RoutedShape.num_experts; }}) {
+        change(v.front());
+        reject("shape");
+        v.front() = first;
+    }
     v.back().input.buffer_id = e.weights.id();
     reject("input");
     v.back() = good;
@@ -241,6 +269,12 @@ void guards(Expert &e, Expert &rival) {
     caps.thread_execution_width = 16;
     reject("device");
     caps.thread_execution_width = 32;
+    caps.max_threadgroup_memory_bytes = 16383;
+    reject("device");
+    caps.max_threadgroup_memory_bytes = 32768;
+    caps.max_total_threads_per_threadgroup = 255;
+    reject("device");
+    caps.max_total_threads_per_threadgroup = 1024;
     auto &settings = const_cast<CompilerSettings &>(d.compiler_settings());
     settings.fast_math_enabled = true;
     reject("device");

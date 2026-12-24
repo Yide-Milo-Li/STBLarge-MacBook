@@ -69,8 +69,11 @@ payload and the rounding boundaries. The control unpacks to BF16 and runs
 the ordered host GEMV. Both paths must match the original dense fixture
 bit for bit, including padding and inactive ranks. The cases cover both
 exception bindings, empty and nonempty lists, stale generations, conflicting
-submissions and a batch destroyed in flight. The mutation target requires
-each changed source to compile and fail its specific check.
+submissions and a batch destroyed in flight. One row stays finite only with
+fused adds and one keeps the sign of a zero sum. Each identity field, shape
+and device limit is refused on its own. The sanitizer build stops the shader
+outside the ranges it declares. The mutation target requires each changed
+source to compile and fail its specific check.
 
 ## Native checks and timing
 
