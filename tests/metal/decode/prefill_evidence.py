@@ -11,6 +11,10 @@ import prefill_latency_evidence as latency
 import run_suite_session as suite
 
 
+# Every reason that capacity_scan.alarm can give.
+ALARMS = ("missing_counters", "pressure", "counter_reset", "swap", "compression")
+
+
 class Contaminated(ValueError):
     """A failed host or VM check invalidates the whole sequence."""
 
@@ -201,7 +205,7 @@ def capacity(paths, base, results):
         require(len(report["runs"]) == 2, "supply one full capacity pair per arm")
         for row in report["runs"]:
             clean(row, "capacity probe")
-            if row["status"] in ("vm_not_quiet", "pressure", "swap", "compression") or row.get("vm", {}).get("alarm"):
+            if row["status"] in ("vm_not_quiet", *ALARMS) or row.get("vm", {}).get("alarm"):
                 raise Contaminated("capacity pressure or VM alarm")
         require(report["model"] == base["model"] and report["physical_bytes"] == base["host"]["memory_bytes"]
                 and report["prefetch_fill"] is False, "capacity model, memory or prefetch differs")

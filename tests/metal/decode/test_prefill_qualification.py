@@ -424,6 +424,12 @@ class Qualification(unittest.TestCase):
             self.assertIn("Legacy", result["capacity"]["limitation"])
         del old[0]["config_sha256"]
         self.assertEqual(tool.report(self.first, capacity=self.write(old))["status"], "failed")
+        # The scan records an alarm in the last sample only as the status of the probe.
+        for alarm in ("compression", "counter_reset", "missing_counters"):
+            with self.subTest(alarm=alarm):
+                late = deepcopy(reports)
+                late[1]["runs"][1]["status"] = alarm
+                self.assertEqual(tool.report(self.first, capacity=self.write(late))["status"], "contaminated")
         reports[1]["runs"][1]["vm"]["alarm"] = True
         self.assertEqual(tool.report(self.first, capacity=self.write(reports))["status"], "contaminated")
         del reports[1]["runs"][1]["vm"]["alarm"]
