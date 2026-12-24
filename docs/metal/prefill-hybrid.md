@@ -103,6 +103,8 @@ after any failure.
   windows with matching tokens across arms. Each window and call reports
   main and draft lookups, `delta.main` and `delta.draft` as hits then misses,
   and `delta.seconds` in `timing_fields` order, including router time.
+  Each interval must start from the counters where the previous one ended,
+  so work outside the reported intervals fails the run.
 - `prefill_seconds` sums only the synchronous calls, each with a last-row
   logits buffer. `between_calls_seconds` includes Python checks, hashing,
   counter reads and switch changes between calls. `comparisons` subtracts

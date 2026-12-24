@@ -133,9 +133,71 @@ class Calls(unittest.TestCase):
         self.assertEqual(self.probe.lib.stbl_prefill.call_count, 2)
 
     def test_counter_refusals(self):
-        for main, draft in (([0, 0], [0, 0]), ([3, -1], [0, 0]), ([1, 2], [1, 0]), ([2, 0], [0, 0])):
-            with self.assertRaises(ValueError):
-                activity(dict(offset=0, delta=dict(main=main, draft=draft)))
+        zero = dict(main=[0, 0], draft=[0, 0], seconds=[0.0] * 9)
+        times = [0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+        for main, draft in (([1, 2], [0, 0]), ([0, 0], [0, 0]), ([3, -1], [0, 0]), ([1, 2], [1, 0]), ([2, 0], [0, 0])):
+            after = dict(main=main, draft=draft, seconds=times)
+            row = dict(before=zero, after=after, delta=after, seconds=1.0)
+            with self.subTest(main=main, draft=draft):
+                if main == [1, 2] and not any(draft):
+                    self.assertEqual(activity(row, None), after)
+                    self.assertEqual((row["lookups"], row["draft_lookups"]), (3, 0))
+                else:
+                    with self.assertRaises(ValueError):
+                        activity(row, None)
+
+    def test_observed_counters(self):
+        """Extra lookups between two calls and a stopped clock must not reach the report."""
+        probe, lib = self.probe, self.probe.lib
+        ordinary = lib.stbl_prefill.side_effect
+        for fault in (None, "opened", "between calls", "before decode", "clock"):
+            self.pos, self.main, self.clock = 0, [0, int(fault == "opened")], 0.0
+            probe.case = dict(CONFIG, prefix=0, pending=False, context=45)
+
+            def work():
+                self.main = [self.main[0] + 8, self.main[1] + 8]
+                self.clock += fault != "clock"
+
+            def prefill(*args):
+                layer = os.environ["STBL_METAL_LAYER_PREFILL"] == "1"
+                self.stats = dict(EMPTY, spans=2, span_capacity=16, span_bytes=1) if layer else EMPTY
+                work()
+                return ordinary(*args)
+
+            def step(*_):
+                self.pos += 1
+                work()
+                return 2
+
+            def stats(_, hits, misses):
+                hits._obj.value, misses._obj.value = self.main
+
+            def draft_stats(_, hits, misses):
+                hits._obj.value = misses._obj.value = 0
+
+            def timing(_, times, n):
+                times[3] = times[5] = self.clock
+                return n
+
+            def position(_):
+                # The worker reads the position before each call, outside the measured snapshots.
+                if (fault, self.pos) in (("between calls", 24), ("before decode", 40)):
+                    self.main[1] += 7
+                return self.pos
+
+            lib.stbl_prefill.side_effect, lib.stbl_step.side_effect = prefill, step
+            lib.stbl_stats.side_effect, lib.stbl_draft_stats.side_effect = stats, draft_stats
+            lib.stbl_timing.side_effect, lib.stbl_pos.side_effect = timing, position
+            lib.stbl_draft.return_value = -1
+            lib.stbl_error.return_value = b"no draft head"
+            probe.proposals, probe.conf = (ct.c_int * 7)(), (ct.c_float * 7)()
+            with self.subTest(fault=fault), patch.dict(os.environ):
+                if fault:
+                    with self.assertRaisesRegex(ValueError, "count|timing"):
+                        probe.observe(schedule(40, [16])[0]["hybrid:16"])
+                else:
+                    row = probe.observe(schedule(40, [16])[0]["hybrid:16"])
+                    self.assertEqual([c["lookups"] for c in row["calls"]], [16, 16])
 
     def test_bitwise_parity(self):
         probe = self.probe

@@ -9,7 +9,7 @@ import threading
 from time import perf_counter
 
 import capacity_probe
-from check_prefill_profile import require
+from check_prefill_profile import counter_delta, require
 from prefill_cases import ROOT, fingerprint
 from prefill_hybrid import settings, validate
 from prefill_worker import Probe, bind, delta, sha
@@ -31,17 +31,18 @@ def selected(env):
                 os.environ[key] = value
 
 
-def activity(row, draft=False):
-    counters = row["delta"]
-    require(all(v >= 0 for values in counters.values() for v in values) and sum(counters["main"]) > 0 and
-            bool(sum(counters["draft"])) == draft, "stale, missing or unexpected expert counters")
-    if row.get("offset") == 0:
-        require(counters["main"][1] > 0, "no demand misses on a cold model")
-    row["lookups"] = sum(counters["main"])
-    row["draft_lookups"] = sum(counters["draft"])
+def activity(row, previous, draft=False):
+    """Account for all work since open. A jump between two calls would belong to no reported interval."""
+    counter_delta(row, cold=previous is None, draft=draft)
+    require(previous is None or row["before"] == previous, "expert counters or timing changed between calls")
+    row["lookups"] = sum(row["delta"]["main"])
+    row["draft_lookups"] = sum(row["delta"]["draft"])
+    return row["after"]
 
 
 class Hybrid(Probe):
+    seen = None  # The last snapshot of an observation. Its first call must start from zero counters.
+
     def position(self, expected):
         require(self.lib.stbl_pos(self.model) == expected, f"expected position {expected}")
 
@@ -76,7 +77,7 @@ class Hybrid(Probe):
             row["target_met"] = spans[-1] <= piece["target"]
         if observe:
             row.update(before=before, after=after, delta=delta(before, after), seconds=end - start)
-            activity(row)
+            self.seen = activity(row, self.seen)
         else:
             require(self.lib.stbl_rollback(model, n - 1) < 0 and b"cannot drop committed" in self.lib.stbl_error(model),
                     "prefill allowed rollback of committed positions")
@@ -96,14 +97,16 @@ class Hybrid(Probe):
             block = (ct.c_int * 5)(*self.ids[n:n + 5])
             if observe:
                 before = self.snapshot()
+                start = perf_counter()
             self.ok(self.lib.stbl_step_n(self.model, block, 5, None, (ct.c_int * 5)()))
             self.position(n + 5)
             self.ok(self.lib.stbl_rollback(self.model, 3))
             if observe:
+                seconds = perf_counter() - start
                 after = self.snapshot()
-                row = dict(path="verify", offset=n, positions=5, kept=3, pos=prefix,
+                row = dict(path="verify", offset=n, positions=5, kept=3, pos=prefix, seconds=seconds,
                            before=before, after=after, delta=delta(before, after))
-                activity(row)
+                self.seen = activity(row, self.seen)
                 rows.append(row)
         self.position(prefix)
         return rows
@@ -190,7 +193,7 @@ class Hybrid(Probe):
         windows = {}
         for i, name in enumerate(("first", "steady"), 1):
             window = self.decode(token, self.case["window"])
-            activity(window, self.case["mtp"])
+            self.seen = activity(window, self.seen, self.case["mtp"])
             require(window["pos"] == len(self.ids) + i * self.case["window"] and
                     all(0 <= t < self.vocab for t in [*window["tokens"], window["next"]]),
                     "invalid decode tokens or position")
