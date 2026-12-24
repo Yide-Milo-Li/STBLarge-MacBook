@@ -88,8 +88,9 @@ def pipeline_trace(summary, enabled, batches):
             "no evidence for the requested lease schedule")
 
 
-def path_trace(summary, env, layer, n, model, submissions, direct_counter):
-    stages = summary["stages"]
+def path_trace(summary, env, capacity, n, model, submissions, direct_counter):
+    """Match the counts with the requested switches. The capacity is the positions per span, or 0 for chunked prefill."""
+    stages, layer = summary["stages"], bool(capacity)
     if layer:
         batches = count(summary["routed_batches"], 1, submissions)
         pipeline_trace(summary, env["STBL_METAL_PREFILL_PIPELINE"] == "1", batches)
@@ -102,6 +103,12 @@ def path_trace(summary, env, layer, n, model, submissions, direct_counter):
     fused = env.get("STBL_METAL_PREFILL_FUSED_REDUCE") == "1"
     require(("reduce" in stages) == (layer and not fused) and ("fused_reduce" in stages) == (layer and fused),
             "wrong reduction stage")
+    if layer:
+        # The split path sums and combines each row. The fused path takes up to 64 rows, all from one span.
+        spans = [min(capacity, n - first) for first in range(0, n, capacity)]
+        each = sum((rows + 63) // 64 for rows in spans) if fused else 2 * n
+        require(count(stages["fused_reduce" if fused else "reduce"]["dispatches"]) == each * model["layers"],
+                "wrong number of reduction dispatches")
     direct = env.get("STBL_METAL_PREFILL_DIRECT_SPAN") == "1"
     # A diagnostic build predating direct span can only describe the older paths.
     if direct_counter or direct or fused or "direct_span_tiles" in summary:
@@ -143,7 +150,8 @@ def trace_summary(path, case, model, pf, readers, direct_counter=False):
             == n * model["layers"] * model["top_k"] and sum(groups.values()) == sum(pf["delta"]["main"]),
             "wrong count of expert jobs")
     stages = summary["stages"]
-    path_trace(summary, pf.get("settings", {}), layer, n, model, totals["submissions"], direct_counter)
+    path_trace(summary, pf.get("settings", {}), pf["stats"]["span_capacity"], n, model, totals["submissions"],
+               direct_counter)
     require({"routed", "head", "vocabulary", "router_shared", "gdn", "qsa", "ple"} <= stages.keys() and
             ("mtp" in stages) == case["mtp"], "missing trace stages")
     require("mixed" in kinds and not (kinds.keys() - stages.keys() - {"mixed"}), "invalid submission labels")

@@ -34,10 +34,14 @@ BUDGET = 64 << 20
 def write_trace(path, arm, pf):
     # Two mixed submissions suffice to exercise the stage and lease checks.
     stages = {k: dict(encode_us=1, dispatches=1) for k in
-              ("routed", "head", "vocabulary", "router_shared", "gdn", "qsa", "ple", "fused_reduce")}
+              ("routed", "head", "vocabulary", "router_shared", "gdn", "qsa", "ple")}
     stages["batch_swiglu"] = dict(encode_us=1, dispatches=2)
-    submit = dict(kind="mixed", dispatches=5, encode_us=8, gpu_us=5, commit_us=1, wait_us=3)
     n = pf["pos"]
+    capacity = pf["stats"]["span_capacity"]
+    rows = [min(capacity, n - first) for first in range(0, n, capacity)]
+    stages["fused_reduce"] = dict(encode_us=1, dispatches=40 * sum((r + 63) // 64 for r in rows))
+    submit = dict(kind="mixed", encode_us=8, gpu_us=5, commit_us=1, wait_us=3)
+    split = sum(s["dispatches"] for s in stages.values()) - 5
     lookups = sum(pf["delta"]["main"])
     group, extra = divmod(n * 40 * 8, lookups)
     summary = dict(positions=n, readers=8, spans=pf["stats"]["spans"], tiles=n // 8,
@@ -46,7 +50,8 @@ def write_trace(path, arm, pf):
                    jobs_per_expert={str(group): lookups - extra, str(group + 1): extra}, stages=stages,
                    lookup_us=31250, route_us=0, qsa_select_us=0, row_wait_us=0, slot_wait_us=0, head_scan_us=0,
                    mtp_flush_us=0, mtp_positions=0, routed_batches=2, ahead_leases=1, deferred_leases=0)
-    path.write_text((json.dumps(submit) + "\n") * 2 + json.dumps(summary) + "\n")
+    path.write_text("".join(json.dumps(row) + "\n" for row in
+                            (dict(submit, dispatches=5), dict(submit, dispatches=split), summary)))
 
 
 def session(path, mode, key, companion=fixture.HASH):
@@ -188,26 +193,48 @@ class Combinations(unittest.TestCase):
 
     def test_dispatch_evidence(self):
         env = arms.arm_settings(ALL, BUDGET)
-        summary = dict(stages={"batch_swiglu": dict(dispatches=4), "fused_reduce": dict(dispatches=2)},
+        summary = dict(stages={"batch_swiglu": dict(dispatches=4), "fused_reduce": dict(dispatches=4)},
                        routed_batches=4, ahead_leases=1, deferred_leases=0, direct_span_tiles=12)
         model = dict(layers=4, top_k=4)
-        checker.path_trace(summary, env, True, 17, model, 8, True)
+        checker.path_trace(summary, env, 17, 17, model, 8, True)
         for key, value in (("direct_span_tiles", 8), ("direct_span_tiles", 0), ("ahead_leases", 0),
                            ("routed_batches", 5), ("stages", dict(summary["stages"], reduce={})),
                            ("stages", dict(summary["stages"], rank_swiglu={})),
+                           ("stages", dict(summary["stages"], fused_reduce=dict(dispatches=1))),
+                           ("stages", dict(summary["stages"], fused_reduce=dict(dispatches=136))),
                            ("stages", dict(batch_swiglu=dict(dispatches=4), reduce={}))):
             with self.subTest(key=key), self.assertRaises(ValueError):
-                checker.path_trace({**summary, key: value}, env, True, 17, model, 8, True)
+                checker.path_trace({**summary, key: value}, env, 17, 17, model, 8, True)
         del summary["direct_span_tiles"]
         with self.assertRaisesRegex(ValueError, "tile"):
-            checker.path_trace(summary, env, True, 17, model, 8, False)
+            checker.path_trace(summary, env, 17, 17, model, 8, False)
         legacy = arms.arm_settings("batch-swiglu+pipeline", BUDGET)
-        summary["stages"]["reduce"] = summary["stages"].pop("fused_reduce")
-        checker.path_trace(summary, legacy, True, 17, model, 8, False)
+        del summary["stages"]["fused_reduce"]
+        summary["stages"]["reduce"] = dict(dispatches=136)
+        checker.path_trace(summary, legacy, 17, 17, model, 8, False)
         with self.assertRaisesRegex(ValueError, "tile"):
-            checker.path_trace(summary, legacy, True, 17, model, 8, True)
+            checker.path_trace(summary, legacy, 17, 17, model, 8, True)
         with self.assertRaisesRegex(ValueError, "tile"):
-            checker.path_trace(dict(summary, direct_span_tiles=12), legacy, True, 17, model, 8, True)
+            checker.path_trace(dict(summary, direct_span_tiles=12), legacy, 17, 17, model, 8, True)
+        summary["stages"]["reduce"]["dispatches"] = 4
+        with self.assertRaisesRegex(ValueError, "reduction"):
+            checker.path_trace(summary, legacy, 17, 17, model, 8, False)
+
+    def test_reduction_counts_follow_each_span(self):
+        # A span is a multiple of eight rows, so its last reduction can be short before the prompt ends.
+        model = dict(layers=40, top_k=8)
+        env = arms.arm_settings("fused-reduce", BUDGET)
+        summary = dict(stages=dict(rank_swiglu=dict(dispatches=4096 * 320)), routed_batches=30000,
+                       ahead_leases=0, deferred_leases=0, direct_span_tiles=0)
+        for n, capacity, per_layer in ((4096, 776, 5 * 13 + 4), (4096, 1080, 3 * 17 + 14), (4096, 4096, 64)):
+            for count, ok in ((per_layer * 40, True), ((n + 63) // 64 * 40, per_layer == 64), (per_layer, False)):
+                with self.subTest(capacity=capacity, count=count):
+                    summary["stages"]["fused_reduce"] = dict(dispatches=count)
+                    if ok:
+                        checker.path_trace(summary, env, capacity, n, model, 30000, True)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "reduction"):
+                            checker.path_trace(summary, env, capacity, n, model, 30000, True)
 
     def test_capacity_child(self):
         case = dict(arm=ALL, layer_prefill_bytes=BUDGET, context=64, capacity=80, mtp=True, prefetch_fill=False)

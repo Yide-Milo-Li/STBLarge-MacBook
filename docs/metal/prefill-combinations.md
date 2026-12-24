@@ -9,7 +9,7 @@ unchanged.
 | --- | --- | --- |
 | `batch-swiglu` | `STBL_METAL_PREFILL_BATCH_SWIGLU` | One `batch_swiglu` dispatch per routed batch. The control has one `rank_swiglu` per job. |
 | `pipeline` | `STBL_METAL_PREFILL_PIPELINE` | At least one successful `ahead_leases` acquisition. Deferred attempts alone fail. |
-| `fused-reduce` | `STBL_METAL_PREFILL_FUSED_REDUCE` | Only `fused_reduce` appears for reduction. The control uses `reduce`. |
+| `fused-reduce` | `STBL_METAL_PREFILL_FUSED_REDUCE` | Only `fused_reduce` appears for reduction, with `ceil(rows / 64)` dispatches per span and layer. The control has two `reduce` dispatches per position and layer. |
 | `direct-span` | `STBL_METAL_PREFILL_DIRECT_SPAN` | `direct_span_tiles` equals the layer count times the number of eight-position tiles, rounding the tail up. |
 
 ## Choose a comparison
