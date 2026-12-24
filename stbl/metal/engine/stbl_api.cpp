@@ -299,6 +299,7 @@ void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, 
     }
     const auto budget = feed == Feed::Prefill && n > int(kForwardWidth) && !m->dump && !m->dump_routes
                             ? layer_prefill_budget() : 0;
+    const auto limits = budget ? layer_prefill_limits() : PrefillSpanLimits{};
     if (budget) use_fused_prefill_reduce(*m->disp);
     const bool verified = feed == Feed::Verify && size_t(n) == m->proposed.size() &&
                           std::equal(m->proposed.begin(), m->proposed.end(), tokens);
@@ -319,7 +320,7 @@ void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, 
     if (budget) {
         DecodeTokenReport report;
         int chosen;
-        if (layer_prefill(*m->decoder, tokens, n, budget, chosen, report)) {
+        if (layer_prefill(*m->decoder, tokens, n, budget, limits, chosen, report)) {
             account(report);
             if (next) *next = chosen;
             if (logits) std::transform(m->decoder->logits(), m->decoder->logits() + m->vocab, logits, bf16_value);
