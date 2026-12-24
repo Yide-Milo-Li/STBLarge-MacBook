@@ -148,15 +148,22 @@ or Metal arithmetic was measured here.
 
 Add `--capture-dir DIR` independently of the experiment. Use a new directory
 under an existing private parent. An existing destination stops the run.
-Each application child writes `stderr` and `trace.jsonl` directly into its
-own subdirectory. Session files and the mock checkpoint stay temporary.
+Each application child writes `stderr`, `trace.jsonl` and `calls.jsonl`
+directly into its own subdirectory. The trace gets one record at open and one
+per turn. `calls.jsonl` gets each prefill call as soon as it returns. That
+write falls between calls, outside their timers but inside `ttft_s`, so use
+the same capture setting for every report in a comparison. Session files and
+the mock checkpoint stay temporary.
 The raw files can contain paths, token IDs and reply text. Keep them local
 and outside the checkout. The JSON report contains file digests and record
 counts for completed captures. It omits raw logs and capture paths.
 
 An ordinary failure leaves the partial files and `report.json` with
 `completed=false`. A child that fails during startup can leave an empty
-trace. A forced kill can leave only the bytes already written, without a
+trace. After `--timeout` the runner kills the child, and the unfinished turn
+is missing from the trace. Its finished calls are the lines of `calls.jsonl`
+after those already listed in the trace. The call that hung is not recorded.
+Killing the runner itself can leave only the bytes already written, without a
 final report. The offline reader checks the capture metadata in the supplied
 report. It does not open the private files. A missing record, incomplete
 child or failed run cannot qualify. Without this option the original

@@ -58,10 +58,11 @@ class PiecePolicies(unittest.TestCase):
             capture = run["capture"]
             self.assertTrue(capture["complete"])
             folder = self.capture / name
-            self.assertEqual({p.name for p in folder.iterdir()}, {"stderr", "trace.jsonl"})
+            self.assertEqual({p.name for p in folder.iterdir()}, {"stderr", "trace.jsonl", "calls.jsonl"})
             self.assertEqual(capture["records"], len(run["turns"]) + 1)
             self.assertEqual(capture["stderr_sha256"], probe.sha256_file(folder / "stderr"))
             self.assertEqual(capture["trace_sha256"], probe.sha256_file(folder / "trace.jsonl"))
+            self.assertEqual(capture["calls_sha256"], probe.sha256_file(folder / "calls.jsonl"))
             self.assertIn("mock stbl_close", (folder / "stderr").read_text())
             for turn in run["turns"]:
                 self.assertTrue(all(c["metal"] is None for c in turn["calls"]))
@@ -226,6 +227,14 @@ child.main()
         self.assertTrue(failed["incomplete"])
         self.assertEqual([c["length"] for c in failed["calls"]], [512, 499])
         self.assertIn("injected engine failure", (self.capture / "chat/stderr").read_text())
+
+    def test_child_killed_during_a_turn(self):
+        # The runner kills a stuck child the same way after --timeout. The turn
+        # never reaches the trace, but its finished calls must survive.
+        opened, = self.failed_turn("os.kill(os.getpid(), 9)", "chat exited")
+        self.assertNotIn("calls", opened)
+        calls = [json.loads(line) for line in (self.capture / "chat/calls.jsonl").read_text().splitlines()]
+        self.assertEqual([(c["offset"], c["length"]) for c in calls], [(0, 512), (512, 499)])
 
     def test_ordinary_capture(self):
         out = subprocess.check_output([sys.executable, "-B", probe.__file__, "--mock", "--arm", "chunked",

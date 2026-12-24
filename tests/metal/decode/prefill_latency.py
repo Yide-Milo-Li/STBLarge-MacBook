@@ -325,9 +325,10 @@ def launch(args, report, name, chunk=None, cancel=False, policy=None):
     if capture:
         directory = capture / name
         directory.mkdir(mode=0o700)
-        trace = directory / "trace.jsonl"
-        trace.touch(mode=0o600, exist_ok=False)
-        options["trace"] = str(trace.absolute())
+        trace, calls = directory / "trace.jsonl", directory / "calls.jsonl"
+        for key, path in (("trace", trace), ("calls", calls)):
+            path.touch(mode=0o600, exist_ok=False)
+            options[key] = str(path.absolute())
         result["capture"] = dict(complete=False)
     if options:
         (state / "observer.json").write_text(json.dumps(options))
@@ -366,6 +367,9 @@ def launch(args, report, name, chunk=None, cancel=False, policy=None):
                     "child prefill settings changed")
             result.update(opened)
             if capture:
+                finished = [c for line in lines[1:] for c in json.loads(line)["calls"]]
+                assert [json.loads(line) for line in calls.read_text().splitlines()] == finished, (
+                    "captured calls differ from the trace")
                 result["capture"].update(complete=True, records=len(lines))
     except BaseException:
         if log.exists() and not capture:
@@ -383,7 +387,8 @@ def launch(args, report, name, chunk=None, cancel=False, policy=None):
             os.close(master)
             os.close(slave)
         if capture and log.exists():
-            result["capture"].update(stderr_sha256=sha256_file(log), trace_sha256=sha256_file(trace))
+            result["capture"].update(stderr_sha256=sha256_file(log), trace_sha256=sha256_file(trace),
+                                     calls_sha256=sha256_file(calls))
         if not args.mock:
             result["vm_end"] = sample(pressure=True)
             result["host_end"] = environment()

@@ -57,6 +57,7 @@ class ObservedEngine(serve.Engine):
         config = self.state / "observer.json"
         options = json.loads(config.read_text()) if config.exists() else {}
         self.trace = Path(options.get("trace", self.state / "trace.jsonl"))
+        self.finished_calls = options.get("calls")
         self.cancel = (self.state / "cancel").exists()
         self.mock = (self.state / "mock").exists()
         self.policy = options.get("piece_policy")
@@ -78,8 +79,8 @@ class ObservedEngine(serve.Engine):
         self.lib.stbl_prefill = self.observed_prefill
         self.lib.stbl_step_n = self.observed_step
 
-    def record(self, row):
-        with self.trace.open("a") as f:
+    def record(self, row, path=None):
+        with open(path or self.trace, "a") as f:
             print(json.dumps(row, allow_nan=False), file=f)
 
     def prefill(self, ids, logits=None):
@@ -127,6 +128,9 @@ class ObservedEngine(serve.Engine):
                 assert h >= hits and m >= misses
                 self.calls[-1].update(expert_hits=h - hits, expert_misses=m - misses)
             self.requested = None
+        if self.finished_calls:
+            # The turn is recorded only when it returns. A child killed before that still leaves these.
+            self.record(self.calls[-1], self.finished_calls)
         self.last_logits = bool(logits)
         return token
 
