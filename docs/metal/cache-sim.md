@@ -171,16 +171,17 @@ make -j2 -C stbl/metal/cache test-cache-replay test-cache-replay-sanitize
 ```
 
 **Input.** Supply one [RouteTrace v1 or v2](route-trace.md#format) starting
-at position zero. The header splits a complete prompt of at least nine
-positions from its continuation. Each record gives the ranked IDs of every
-main layer. The reader checks positions, kinds, IDs and CRC. With v2 tokens,
+at position zero. The header separates the complete prompt from its
+continuation. The default sweep needs at least nine prompt positions.
+An explicit schedule accepts one or more. Each record gives the ranked
+IDs of every main layer. The reader checks positions, kinds, IDs and CRC. With v2 tokens,
 each decode input must match the preceding prediction, including the first.
 The tool cannot infer MTP, prefix restores or call boundaries from these IDs.
 Use a single fresh prompt and ordinary main-model steps. The report assumes
 no MTP, prefetch or other cache users and ignores any look-ahead scores.
 Histograms and draft logs cannot supply this sequence.
 
-**Schedules.** Each capacity gets a cold decode control, a one-position
+**Default sweep.** Each capacity gets a cold decode control, a one-position
 prompt control and the eight-position chunked control. Chunked forwards
 acquire the union in first-use order. The [layer pass](device-prefill.md)
 visits all layers in each span, including a short final span. For each
@@ -213,7 +214,7 @@ This `tail` is not the simulator's [policy](#the-model) of the same name.
 At the boundary each run carries its resident keys and eviction order into
 ordinary single-step LRU. No extra reads restore discarded keys.
 
-**Output.** JSON on stdout or in `--json FILE` uses schema
+**Default output.** JSON on stdout or in `--json FILE` uses schema
 `qwen4-cache-replay` version 1. The trace summary includes the CRC32C of
 all packed little-endian IDs without padding. Each run records the requested
 and effective span and pipeline settings, lease width, and three windows.
@@ -230,9 +231,83 @@ The report counts unused trailing records separately.
 - `resident_by_layer` counts slots at the end of the prompt. `resident_lru`
   lists their keys (`layer * experts + id`) from first to last to evict.
 
-The tests compare hand examples and seeded runs with a separate victim
-scan. Synthetic runs check the mechanics only. The replay assumes successful
-loads and releases. It cannot measure wait time, memory pressure or speed.
+#### Replaying several prefill calls
+
+Use `--schedule` once per invocation. Each comma-separated `layer:N` or
+`chunked:N` consumes the next N prompt records in one call. Use positive
+decimal lengths that add up to the prompt length. The tool rejects empty
+pieces, signs, whitespace and any overlap with decode. Repeated pieces
+are distinct calls. Each starts a new tile or span with the same cache.
+
+With the example trace above, compare one layer call with two layer calls
+to measure the effect of splitting the prompt. Then keep the same split
+and force the last call through chunked prefill. Compare matching
+`capacity`, `retention` and `pipeline_requested` runs. The fourth schedule
+gives a fully chunked control. The last command changes the span plan
+within a single call.
+
+```sh
+replay_schedule() {
+    $B/cache_replay --trace example.trace --spans 1080 --pipeline off --json "$1" --schedule "$2"
+}
+replay_schedule whole.json layer:4096
+replay_schedule split.json layer:4032,layer:64
+replay_schedule hybrid.json layer:4032,chunked:64
+replay_schedule chunked.json chunked:4096
+$B/cache_replay --trace example.trace --schedule layer:4096 --spans 1080 \
+    --span-cap 1024 --short-tail 64 --pipeline off --json short.json
+```
+
+For each positive `--spans` value the replay runs the schedule at that
+position limit. Use the budget limit for the layout under test, before
+applying the cap or tail target. The trace lacks the dimensions needed to
+derive that limit from bytes. `--span-cap` and `--short-tail` take unsigned
+decimal counts through 4294967295, default to zero (off) and require
+`--schedule`. The
+[production planner](prefill-span.md#how-the-planner-chooses-a-capacity)
+clips and rounds the limit for each layer call and tries the requested
+tail. With the last command it chooses four spans of 1,016 and one of 32.
+Check the effective capacities against the capture's prefill stats.
+
+A layer call of eight positions or fewer, or a planned capacity of eight
+or fewer, falls back to chunked prefill. An eight-position suffix in its
+own call therefore has identical scheduling in both modes. An eight-position
+last span **within** a longer layer call still follows layer ordering.
+Chunked calls always use one lease per layer per forward of up to eight
+positions, including a final partial forward. They ignore the layer pool
+and pipeline.
+
+**Schedule output.** Check for `qwen4-cache-replay` version 2. The trace
+version is independent. Each `mode: "schedule"` run gives `span_limit`,
+`span_cap`, `short_tail` and `pipeline_requested`. The four retention rules
+apply across the whole prompt, including chunked calls. Only `lru` has
+`production_retention: true`. Each rule sees the current layer's completed
+span or forward and past accesses. No later call or decode route enters
+the decision. Logical positions and accumulated weights carry across
+calls. The switch to single-step LRU happens once, before `first_decode`.
+
+- Each entry in `pieces` gives `requested_mode`, effective `mode`,
+  `pipeline`, `lease_width`, `span_capacity` (zero for chunked) and the
+  ordered `span_lengths` (forward lengths for chunked). Its `prefill`
+  window uses absolute positions. Its `resident_lru` and `resident_by_layer`
+  describe the cache after that call. The key list follows the current
+  policy's eviction order.
+- The run's `prefill` sums the piece counters and takes the largest peaks.
+  `spans` counts layer spans plus chunked forwards. The ABI reports zero
+  layer spans for a chunked call. The run's resident lists match the
+  last piece. Compare `misses` and `read_bytes` separately
+  in `prefill`, `first_decode` and `steady_decode` to see where reads shift.
+
+The tool validates the schedule before opening `--json`, then streams the
+report. Long schedules can produce large files because every piece lists
+all resident keys. Use the report only if the command exits successfully.
+
+The [tests](../../tests/metal/cache/test_cache_replay.py) compare both
+versions with an independent Python victim scan. On x86-64 WSL with g++
+13.3, synthetic Qwen4 routes (40 layers, 256 experts, top-8) cover matched
+suffixes of 8, 16, 32, 64 and 128 positions at 4,096, 4,608 and 5,120
+slots. The replay assumes successful loads and releases. Measuring wait
+times, memory pressure and speed requires a device run.
 
 ### Exit status and refusals
 

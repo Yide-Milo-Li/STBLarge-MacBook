@@ -13,6 +13,7 @@
 
 #include "core/crc32c.h"
 #include "metal/cache/cache_sim.h"
+#include "models/qwen4_moe/metal/prefill_storage.h"
 #include "models/qwen4_moe/metal/reference/prefill.h"
 
 namespace {
@@ -21,20 +22,51 @@ using namespace stbl::models::qwen4_moe::metal;
 using stbl::metal::cache::RouteTrace;
 namespace pf = reference::prefill;
 
+struct Call {
+    bool layer;
+    uint32_t tokens;
+};
+
 struct Options {
     std::string trace, json, pipeline = "both";
     std::vector<uint32_t> capacities{4096, 4608, 5120}, spans{776, 1080};
+    std::vector<Call> calls;
+    PrefillSpanLimits limits;
     uint32_t first = 128, steady = 128, pool = UINT32_MAX, pinned_routes = 2;
     uint32_t slot_bytes = stbl::metal::cache::kSlotBytes;
 };
 
-uint32_t positive(const std::string &text) {
+uint32_t positions(const std::string &text) {
     uint32_t n = 0;
     const auto end = text.data() + text.size();
     const auto result = std::from_chars(text.data(), end, n);
-    if (result.ec != std::errc{} || result.ptr != end || !n)
-        throw std::invalid_argument("expected a positive uint32, got '" + text + "'");
+    if (result.ec != std::errc{} || result.ptr != end)
+        throw std::invalid_argument("expected a uint32, got '" + text + "'");
     return n;
+}
+
+uint32_t positive(const std::string &text) {
+    const auto n = positions(text);
+    if (!n) throw std::invalid_argument("expected a positive uint32, got '" + text + "'");
+    return n;
+}
+
+// Adjacent calls may have the same mode and length. Each starts a new
+// span plan or forward tile even if it could have continued the last one.
+std::vector<Call> parse_calls(const std::string &text) {
+    std::vector<Call> calls;
+    size_t start = 0;
+    for (;;) {
+        const auto comma = text.find(',', start);
+        const auto part = text.substr(start, comma - start);
+        const auto colon = part.find(':');
+        const auto mode = part.substr(0, colon);
+        if (colon == std::string::npos || (mode != "layer" && mode != "chunked"))
+            throw std::invalid_argument("--schedule expects layer:N or chunked:N for each call");
+        calls.push_back({mode == "layer", positive(part.substr(colon + 1))});
+        if (comma == std::string::npos) return calls;
+        start = comma + 1;
+    }
 }
 
 std::vector<uint32_t> numbers(const std::string &text) {
@@ -64,6 +96,9 @@ Options parse(int argc, char **argv) {
         else if (name == "--json") o.json = value;
         else if (name == "--capacities") o.capacities = numbers(value);
         else if (name == "--spans") o.spans = numbers(value);
+        else if (name == "--schedule") o.calls = parse_calls(value);
+        else if (name == "--span-cap") o.limits.cap = positions(value);
+        else if (name == "--short-tail") o.limits.short_tail = positions(value);
         else if (name == "--pool") o.pool = positive(value);
         else if (name == "--pinned-routes") o.pinned_routes = positive(value);
         else if (name == "--first") o.first = positive(value);
@@ -73,6 +108,8 @@ Options parse(int argc, char **argv) {
         else throw std::invalid_argument("unknown option " + name);
     }
     if (o.trace.empty()) throw std::invalid_argument("missing --trace");
+    if (o.calls.empty() && (seen.count("--span-cap") || seen.count("--short-tail")))
+        throw std::invalid_argument("--span-cap and --short-tail require --schedule");
     std::error_code ec;
     if (!o.json.empty() && std::filesystem::equivalent(o.trace, o.json, ec))
         throw std::invalid_argument("--json would overwrite --trace");
@@ -91,6 +128,20 @@ struct Window {
     std::vector<Counts> layers;
 
     Window(uint64_t start, uint32_t tokens, size_t n) : start(start), tokens(tokens), layers(n) {}
+
+    void append(const Window &piece) {
+        tokens += piece.tokens;
+        spans += piece.spans;
+        leases += piece.leases;
+        ahead_leases += piece.ahead_leases;
+        evictions += piece.evictions;
+        peak_pinned = std::max(peak_pinned, piece.peak_pinned);
+        peak_union = std::max(peak_union, piece.peak_union);
+        for (size_t i = 0; i < layers.size(); ++i) {
+            layers[i].lookups += piece.layers[i].lookups;
+            layers[i].misses += piece.layers[i].misses;
+        }
+    }
 
     void write(std::ostream &out, uint32_t top_k, uint32_t slot_bytes) const {
         Counts total;
@@ -181,30 +232,53 @@ public:
         }
     }
 
-    // Preserve the prompt eviction order as decode's initial LRU stack.
-    // No expert is reloaded or given a persistent frequency bonus.
-    void start_decode(std::ostream &out, const ModelShape &s) {
+    // A call boundary only observes the eviction order. Scores and logical
+    // timestamps must survive until the next call, even across mode changes.
+    void write_residents(std::ostream &out, const ModelShape &s) const {
         if (size != free_to_evict.size()) throw std::logic_error("lease left pinned");
         std::vector<uint32_t> residents(s.qsa.size());
         out << R"(,"resident_lru":[)";
+        size_t count = 0;
+        for (const auto &item : free_to_evict) {
+            const auto key = std::get<2>(item);
+            ++residents[key / s.experts];
+            out << (count++ ? "," : "") << key;
+        }
+        out << R"(],"resident_by_layer":[)";
+        for (size_t i = 0; i < residents.size(); ++i) out << (i ? "," : "") << residents[i];
+        out << ']';
+    }
+
+    // Preserve the prompt eviction order as decode's initial LRU stack.
+    // No expert is reloaded or given a persistent frequency bonus.
+    void start_decode() {
         clock = 0;
         std::set<Priority> lru;
         for (const auto &item : free_to_evict) {
             const auto key = std::get<2>(item);
-            ++residents[key / s.experts];
-            out << (clock ? "," : "") << key;
             entries[key] = {true, 0, ++clock};
             lru.insert(lru.end(), priority(key));
         }
         free_to_evict.swap(lru);
-        out << R"(],"resident_by_layer":[)";
-        for (size_t i = 0; i < residents.size(); ++i) out << (i ? "," : "") << residents[i];
-        out << ']';
     }
 };
 
 enum class Retention { Lru, Recency, Frequency, Tail };
 constexpr const char *names[] = {"lru", "recency", "frequency", "tail"};
+
+// Both schedulers provide the position/rank pairs of one known group.
+// Logical time and tail weights count from the start of the whole prompt.
+Access group_access(const ModelShape &s, uint32_t layer, uint64_t start, uint32_t id,
+                    const pf::Pair *pairs, size_t count, Retention policy) {
+    Access a{layer * s.experts + id};
+    if (policy == Retention::Lru) return a;
+    const auto last = pairs[count - 1];
+    a.last = ((start + last.column) * s.qsa.size() + layer) * s.top_k + last.rank + 1;
+    if (policy == Retention::Frequency) a.weight = count;
+    if (policy == Retention::Tail)
+        for (size_t j = 0; j < count; ++j) a.weight += start + pairs[j].column + 1;
+    return a;
+}
 
 // The schedule's slot table is scratch, as in LayerPrefill::experts.
 // Only initial membership and the ordered groups cross the cache boundary.
@@ -220,52 +294,78 @@ void schedule(const ModelShape &s, const Cache &cache, uint32_t layer, uint64_t 
     pf::schedule(s, layer, 1, rows, slots, batch, [&](const pf::Group *groups, size_t count, const pf::Pair *pairs) {
         for (size_t i = 0; i < count; ++i) {
             const auto &g = groups[i];
-            Access a{base + g.id};
-            if (policy != Retention::Lru) {
-                const auto last = pairs[g.begin + g.count - 1];
-                a.last = ((start + last.column) * s.qsa.size() + layer) * s.top_k + last.rank + 1;
-                if (policy == Retention::Frequency) a.weight = g.count;
-                if (policy == Retention::Tail)
-                    for (size_t j = 0; j < g.count; ++j) a.weight += start + pairs[g.begin + j].column + 1;
-            }
-            keys.push_back(a);
+            keys.push_back(group_access(s, layer, start, g.id, pairs + g.begin, g.count, policy));
         }
     });
 }
 
-void replay(const RouteTrace &t, const ModelShape &s, Cache &cache, Window &w, uint32_t span,
-            uint32_t width, bool pipeline = false, Retention policy = Retention::Lru) {
+struct Pass {
+    uint32_t span, width;
+    bool pipeline = false;
+    Retention policy = Retention::Lru;
+};
+
+void replay(const RouteTrace &t, const ModelShape &s, Cache &cache, Window &w, Pass pass,
+            std::vector<uint32_t> *lengths = nullptr) {
+    const auto [span, width, pipeline, policy] = pass;
     std::vector<RouteSelection> rows;
     std::vector<Access> keys;
     for (uint64_t start = w.start; start < w.start + w.tokens; start += span) {
         ++w.spans;
         rows.resize(std::min<uint64_t>(span, w.start + w.tokens - start));
+        if (lengths) lengths->push_back(rows.size());
         for (uint32_t layer = 0; layer < s.qsa.size(); ++layer) {
             for (size_t j = 0; j < rows.size(); ++j) {
                 rows[j].top_k = s.top_k;
                 std::copy_n(t.route(start + j, layer), s.top_k, rows[j].expert_ids);
             }
             keys.clear();
-            // A short final span still follows the layer pass. Only a
-            // control or decode window uses first occurrence order.
+            // The call's capacity decides the mode even on a short final
+            // span. A separate short call uses first occurrence order.
             if (span > kForwardWidth) {
                 schedule(s, cache, layer, start, rows, pipeline ? s.experts : width, policy, keys);
-            } else if (rows.size() == 1) {
+            } else if (rows.size() == 1 && policy == Retention::Lru) {
                 for (uint32_t rank = 0; rank < s.top_k; ++rank)
                     keys.push_back({layer * s.experts + rows[0].expert_ids[rank]});
             } else {
                 for (const auto &g : forward_routes(rows.data(), rows.size()))
-                    keys.push_back({layer * s.experts + g.id});
+                    keys.push_back(group_access(s, layer, start, g.id, g.pairs.data(), g.pairs.size(), policy));
             }
             cache.layer(keys, width, pipeline, layer, w);
         }
     }
 }
 
-void report(std::ostream &out, const RouteTrace &t, const Options &o) {
+void replay_calls(std::ostream &out, const RouteTrace &t, const Options &o, const ModelShape &s,
+                  Cache &cache, Window &prefill, Pass layer, uint32_t acquire_limit) {
+    out << R"(,"pieces":[)";
+    for (const auto &call : o.calls) {
+        const auto capacity = call.layer ? prefill_span_capacity(call.tokens, layer.span, o.limits) : 0;
+        const Pass pass = capacity ? Pass{capacity, layer.width, layer.pipeline, layer.policy}
+                                   : Pass{kForwardWidth, acquire_limit, false, layer.policy};
+        Window piece(prefill.tokens, call.tokens, s.qsa.size());
+        std::vector<uint32_t> lengths;
+        replay(t, s, cache, piece, pass, &lengths);
+        out << (piece.start ? "," : "") << R"({"requested_mode":")" << (call.layer ? "layer" : "chunked")
+            << R"(","mode":")" << (capacity ? "layer" : "chunked") << R"(","span_capacity":)" << capacity
+            << R"(,"pipeline":)" << pass.pipeline << R"(,"lease_width":)" << pass.width << R"(,"span_lengths":[)";
+        for (size_t i = 0; i < lengths.size(); ++i) out << (i ? "," : "") << lengths[i];
+        out << R"(],"prefill":)";
+        piece.write(out, s.top_k, o.slot_bytes);
+        cache.write_residents(out, s);
+        out << '}';
+        prefill.append(piece);
+    }
+    out << ']';
+}
+
+// Check every requested run before opening the output file.
+uint32_t validate(const RouteTrace &t, const Options &o) {
     const auto &h = t.header;
-    if (h.first_position || t.prefill_records <= kForwardWidth || t.prefill_records > (1u << 30))
-        throw std::runtime_error("need a complete prompt from position zero, 9..2^30 records");
+    const bool scheduled = !o.calls.empty();
+    const uint32_t minimum = scheduled ? 1 : kForwardWidth + 1;
+    if (h.first_position || t.prefill_records < minimum || t.prefill_records > (1u << 30))
+        throw std::runtime_error("need a complete prompt from position zero, " + std::to_string(minimum) + "..2^30 records");
     if (t.decode_records < uint64_t{o.first} + o.steady)
         throw std::runtime_error("insufficient decode records for --first and --steady");
     if (h.top_k > kMaxRoutedExperts || h.experts > kMaxRouterExperts)
@@ -273,21 +373,34 @@ void report(std::ostream &out, const RouteTrace &t, const Options &o) {
     for (uint64_t i = t.prefill_records; i < t.token_fed.size(); ++i)
         if (t.token_chosen[i - 1] < 0 || t.token_fed[i] != t.token_chosen[i - 1])
             throw std::runtime_error("ambiguous decode token chain at record " + std::to_string(i));
+    const uint32_t prompt = t.prefill_records;
+    const uint32_t limit = std::min(h.experts, kForwardWidth * h.top_k);
+    for (auto c : o.capacities)
+        if (c < uint64_t{limit} * o.pinned_routes || c > h.layers * h.experts)
+            throw std::runtime_error("capacity must cover reserved route sets and fit the main expert catalog");
+    if (scheduled) {
+        uint64_t total = 0;
+        for (const auto &call : o.calls) total += call.tokens;
+        if (total != prompt) throw std::runtime_error("--schedule must cover exactly the prefill records");
+    } else {
+        for (auto span : o.spans)
+            if (span <= kForwardWidth || (span < prompt && span % kForwardWidth))
+                throw std::runtime_error("span must exceed eight and a split span must be a multiple of eight");
+    }
+    return limit;
+}
+
+void report(std::ostream &out, const RouteTrace &t, const Options &o, uint32_t limit) {
+    const auto &h = t.header;
+    const bool scheduled = !o.calls.empty();
     ModelShape s;
     s.experts = h.experts;
     s.top_k = h.top_k;
     s.qsa.resize(h.layers);
     const uint32_t prompt = t.prefill_records;
     const uint32_t pool = std::min(o.pool, s.experts);
-    const uint32_t limit = std::min(s.experts, kForwardWidth * s.top_k);
-    for (auto c : o.capacities)
-        if (c < uint64_t{limit} * o.pinned_routes || c > h.layers * h.experts)
-            throw std::runtime_error("capacity must cover reserved route sets and fit the main expert catalog");
-    for (auto span : o.spans)
-        if (span <= kForwardWidth || (span < prompt && span % kForwardWidth))
-            throw std::runtime_error("span must exceed eight and a split span must be a multiple of eight");
-
-    out << std::boolalpha << R"({"schema":"qwen4-cache-replay","version":1,"trace":{"version":)" << t.version()
+    out << std::boolalpha << R"({"schema":"qwen4-cache-replay","version":)" << (scheduled ? 2 : 1)
+        << R"(,"trace":{"version":)" << t.version()
         << R"(,"synthetic":)" << h.synthetic() << R"(,"layers":)" << h.layers << R"(,"experts":)" << s.experts
         << R"(,"top_k":)" << s.top_k << R"(,"prefill_records":)" << prompt << R"(,"decode_records":)" << t.decode_records
         << R"(,"lookahead1":)" << h.has_lookahead(1) << R"(,"lookahead2":)" << h.has_lookahead(2)
@@ -301,33 +414,46 @@ void report(std::ostream &out, const RouteTrace &t, const Options &o) {
         const auto run = [&](const char *mode, uint32_t span, bool requested, Retention policy) {
             const bool pipeline = requested && pool >= 2 && o.pinned_routes >= 2;
             const uint32_t width = span > kForwardWidth ? std::min(limit, pipeline ? pool / 2 : pool) : limit;
+            const Pass pass{span, width, pipeline, policy};
             Cache cache(capacity, h.layers * s.experts);
-            Window prefill(0, span ? prompt : 0, h.layers);
+            Window prefill(0, !scheduled && span ? prompt : 0, h.layers);
             Window first(prompt, o.first, h.layers), steady(uint64_t{prompt} + o.first, o.steady, h.layers);
-            if (span) replay(t, s, cache, prefill, span, width, pipeline, policy);
             out << (comma ? ",\n" : "\n") << R"({"mode":")" << mode << R"(","retention":")"
-                << names[static_cast<int>(policy)] << R"(","capacity":)" << capacity << R"(,"span_cap":)" << span
-                << R"(,"span_capacity":)" << std::min(span, prompt) << R"(,"lease_width":)" << width
-                << R"(,"pipeline_requested":)" << requested << R"(,"pipeline":)" << pipeline << R"(,"prefill":)";
+                << names[static_cast<int>(policy)] << R"(","capacity":)" << capacity;
             comma = true;
+            if (scheduled) {
+                out << R"(,"production_retention":)" << (policy == Retention::Lru)
+                    << R"(,"span_limit":)" << span << R"(,"span_cap":)" << o.limits.cap
+                    << R"(,"short_tail":)" << o.limits.short_tail << R"(,"pipeline_requested":)" << requested;
+                replay_calls(out, t, o, s, cache, prefill, pass, limit);
+            } else {
+                if (span) replay(t, s, cache, prefill, pass);
+                out << R"(,"span_cap":)" << span << R"(,"span_capacity":)" << std::min(span, prompt)
+                    << R"(,"lease_width":)" << width << R"(,"pipeline_requested":)" << requested
+                    << R"(,"pipeline":)" << pipeline;
+            }
+            out << R"(,"prefill":)";
             prefill.write(out, s.top_k, o.slot_bytes);
-            cache.start_decode(out, s);
-            replay(t, s, cache, first, 1, limit);
-            replay(t, s, cache, steady, 1, limit);
+            cache.write_residents(out, s);
+            cache.start_decode();
+            replay(t, s, cache, first, {1, limit});
+            replay(t, s, cache, steady, {1, limit});
             out << R"(,"first_decode":)";
             first.write(out, s.top_k, o.slot_bytes);
             out << R"(,"steady_decode":)";
             steady.write(out, s.top_k, o.slot_bytes);
             out << '}';
         };
-        run("cold", 0, false, Retention::Lru);
-        run("token", 1, false, Retention::Lru);
-        run("chunked", kForwardWidth, false, Retention::Lru);
+        if (!scheduled) {
+            run("cold", 0, false, Retention::Lru);
+            run("token", 1, false, Retention::Lru);
+            run("chunked", kForwardWidth, false, Retention::Lru);
+        }
         for (auto span : o.spans)
             for (bool pipeline : {false, true})
                 if (o.pipeline == "both" || o.pipeline == (pipeline ? "on" : "off"))
                     for (auto policy : {Retention::Lru, Retention::Recency, Retention::Frequency, Retention::Tail})
-                        run("layer", span, pipeline, policy);
+                        run(scheduled ? "schedule" : "layer", span, pipeline, policy);
     }
     out << "\n]}\n";
 }
@@ -340,6 +466,7 @@ int main(int argc, char **argv) {
         o = parse(argc, argv);
     } catch (const std::invalid_argument &e) {
         std::cerr << "cache_replay: " << e.what() << "\nusage: cache_replay --trace FILE [--json FILE] "
+                  << "[--schedule MODE:N,... [--span-cap N] [--short-tail N]] "
                   << "[--capacities N,...] [--spans N,...] [--pipeline off|on|both] [--pool N] "
                   << "[--pinned-routes N] [--first N] [--steady N] [--slot-bytes N]\n";
         return 2;
@@ -348,17 +475,26 @@ int main(int argc, char **argv) {
         RouteTrace trace;
         std::string error;
         if (!stbl::metal::cache::read_route_trace(o.trace, trace, error)) throw std::runtime_error(error);
-        std::ostringstream json;
-        json.exceptions(std::ios::badbit | std::ios::failbit);
-        report(json, trace, o);
-        if (o.json.empty()) {
-            std::cout << json.str() << std::flush;
-            if (!std::cout) throw std::runtime_error("cannot write stdout");
-        } else {
-            std::ofstream file(o.json);
-            file << json.str();
-            file.close();
-            if (!file) throw std::runtime_error("cannot write " + o.json);
+        const auto limit = validate(trace, o);
+        // Keep v1's all-in-memory write. A v2 report has a full set of
+        // resident keys per call, so stream it after validating the schedule.
+        std::ostringstream legacy;
+        if (o.calls.empty()) {
+            legacy.exceptions(std::ios::badbit | std::ios::failbit);
+            report(legacy, trace, o, limit);
+        }
+        std::ofstream file;
+        if (!o.json.empty()) file.open(o.json);
+        std::ostream &out = o.json.empty() ? std::cout : file;
+        try {
+            out.exceptions(std::ios::badbit | std::ios::failbit);
+            if (o.calls.empty()) out << legacy.str();
+            else report(out, trace, o, limit);
+            if (file.is_open()) file.close();
+            else out.flush();
+        } catch (const std::ios_base::failure &) {
+            out.exceptions(std::ios::goodbit);  // stderr may flush a failed stdout
+            throw std::runtime_error("cannot write " + (o.json.empty() ? "stdout" : o.json));
         }
     } catch (const std::exception &e) {
         std::cerr << "cache_replay: " << e.what() << '\n';
