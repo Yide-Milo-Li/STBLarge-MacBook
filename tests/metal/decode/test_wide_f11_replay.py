@@ -52,7 +52,7 @@ def traces(path, producer):
         changed = [*rows[:-1], dict(summary, expert_run_count=16 + len(sizes) - len(rows[i]["expert_runs"]))]
         changed[i] = dict(rows[i], expert_runs=sizes)
         reject(replay.extract, encode(changed), io.StringIO())
-    for groups in ({"65": 7}, {"26": 20}, {"40": 13}, {"520": 1}, {"65": 8.0}, {"-65": -8}, {}, []):
+    for groups in ({"64": 9}, {"65": 7}, {"26": 20}, {"40": 13}, {"520": 1}, {"65": 8.0}, {"-65": -8}, {}, []):
         reject(replay.extract, encode([*rows[:-1], dict(summary, jobs_per_expert=groups)]), io.StringIO())
     # An aborted call can leave dense submissions before the first routed one.
     # A lost line can be dense too. The run totals alone show neither.
