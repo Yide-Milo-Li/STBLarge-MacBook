@@ -376,6 +376,10 @@ def refusals(path):
                           ("--pipeline", "yes"), ("--pool", "0"), ("--pinned-routes", 2**32), ("--slot-bytes", "1.5"),
                           ("--mtp", "on"), ("--prefetch", "oracle"), ("--json", path), ("--trace", path)):
         invoke(path, option, value, status=2)
+    # Only the span limits accept zero. Every other count says it must be positive.
+    for option in ("--capacities", "--spans", "--first", "--steady", "--pool", "--pinned-routes", "--slot-bytes"):
+        for value in ("0", "x"):
+            invoke(path, option, value, status=2, reason=f"expected a positive uint32, got '{value}'")
     for name, value, reason in (("--spans", 8, "span"), ("--spans", 15, "span"), ("--capacities", 7, "capacity"),
                                 ("--capacities", 10, "capacity"), ("--pinned-routes", 2, "capacity"),
                                 ("--first", 2**32 - 1, "insufficient"), ("--steady", 2, "insufficient")):

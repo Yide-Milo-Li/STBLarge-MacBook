@@ -36,20 +36,16 @@ struct Options {
     uint32_t slot_bytes = stbl::metal::cache::kSlotBytes;
 };
 
-uint32_t positions(const std::string &text) {
+uint32_t positions(const std::string &text, bool allow_zero = true) {
     uint32_t n = 0;
     const auto end = text.data() + text.size();
     const auto result = std::from_chars(text.data(), end, n);
-    if (result.ec != std::errc{} || result.ptr != end)
-        throw std::invalid_argument("expected a uint32, got '" + text + "'");
+    if (result.ec != std::errc{} || result.ptr != end || (!n && !allow_zero))
+        throw std::invalid_argument(std::string("expected a ") + (allow_zero ? "" : "positive ") + "uint32, got '" + text + "'");
     return n;
 }
 
-uint32_t positive(const std::string &text) {
-    const auto n = positions(text);
-    if (!n) throw std::invalid_argument("expected a positive uint32, got '" + text + "'");
-    return n;
-}
+uint32_t positive(const std::string &text) { return positions(text, false); }
 
 // Adjacent calls may have the same mode and length. Each starts a new
 // span plan or forward tile even if it could have continued the last one.
