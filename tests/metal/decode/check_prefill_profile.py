@@ -11,7 +11,7 @@ import sys
 import capacity_probe
 import run_suite_session as suite
 from draft_experiment_analysis import count, digest, number
-from prefill_arms import switches
+from prefill_arms import COALESCE, switches
 from prefill_cases import (MIXES, RESERVED, SCHEMA, TIMING, TRAIN, input_name, labels, read_ids, schedule,
                            selection, settings)
 
@@ -91,7 +91,16 @@ def pipeline_trace(summary, enabled, batches):
             "no evidence for the requested lease schedule")
 
 
-def path_trace(summary, env, capacity, n, model, submissions, direct_counter):
+def fused_submissions(spans, layers, coalesce, observed):
+    if coalesce:
+        require(max(spans) > 64, "need a span longer than 64 positions to measure coalescing")
+    width = 512 if coalesce else 64
+    expected = [(min(width, rows - start) + 63) // 64
+                for rows in spans for _ in range(layers) for start in range(0, rows, width)]
+    require(observed == expected, "wrong fused reduction submission boundaries")
+
+
+def path_trace(summary, env, capacity, n, model, submissions, direct_counter, fused_batches=None):
     """Match the counts with the requested switches. The capacity is the positions per span, or 0 for chunked prefill."""
     stages, layer = summary["stages"], bool(capacity)
     if layer:
@@ -112,6 +121,8 @@ def path_trace(summary, env, capacity, n, model, submissions, direct_counter):
         each = sum((rows + 63) // 64 for rows in spans) if fused else 2 * n
         require(count(stages["fused_reduce" if fused else "reduce"]["dispatches"]) == each * model["layers"],
                 "wrong number of reduction dispatches")
+        if fused and fused_batches is not None:
+            fused_submissions(spans, model["layers"], env.get(COALESCE) == "1", fused_batches)
     direct = env.get("STBL_METAL_PREFILL_DIRECT_SPAN") == "1"
     # A diagnostic build predating direct span can only describe the older paths.
     if direct_counter or direct or "direct_span_tiles" in summary:
@@ -120,8 +131,9 @@ def path_trace(summary, env, capacity, n, model, submissions, direct_counter):
                 "wrong or missing direct span tile count")
 
 
-def trace_summary(path, case, model, pf, readers, direct_counter=False):
+def trace_summary(path, case, model, pf, readers, direct_counter=False, check_groups=False):
     totals, kinds, gpu = Counter(), Counter(), Counter()
+    fused_batches = [] if check_groups else None
     summary = None
     with path.open(encoding="utf-8") as stream:
         for line in stream:
@@ -133,6 +145,8 @@ def trace_summary(path, case, model, pf, readers, direct_counter=False):
             kinds[row["kind"]] += 1
             totals["submissions"] += 1
             totals["dispatches"] += count(row["dispatches"], 1)
+            if fused_batches is not None and row["kind"] == "fused_reduce":
+                fused_batches.append(row["dispatches"])
             for key in ("gpu_us", "encode_us", "commit_us", "wait_us"):
                 totals[key] += number(row[key])
             gpu[row["kind"]] += row["gpu_us"]
@@ -154,7 +168,7 @@ def trace_summary(path, case, model, pf, readers, direct_counter=False):
             "wrong count of expert jobs")
     stages = summary["stages"]
     path_trace(summary, pf.get("settings", {}), pf["stats"]["span_capacity"], n, model, totals["submissions"],
-               direct_counter)
+               direct_counter, fused_batches)
     require({"routed", "head", "vocabulary", "router_shared", "gdn", "qsa", "ple"} <= stages.keys() and
             ("mtp" in stages) == case["mtp"], "missing trace stages")
     require("mixed" in kinds and not (kinds.keys() - stages.keys() - {"mixed"}), "invalid submission labels")
@@ -252,8 +266,10 @@ def validate_attempt(out, manifest, seq, row):
             count(t, 0, model["vocab"] - 1)
         prev, token = window, window["next"]
     if trace:
+        # Check both the grouped candidate and its ordinary fused control.
+        check_groups = "coalesce-reduce" in switches(labels(selection(plan))["B"])
         data["trace"] = trace_summary(out / f"{seq:03}.jsonl", case, model, pf, manifest["readers"],
-                                      manifest.get("direct_span_counter", False))
+                                      manifest.get("direct_span_counter", False), check_groups)
     if not mock and (not trace or "arms" in plan):
         health(row["health"], data)
     return data

@@ -35,12 +35,20 @@ def cases(matrix, mib):
             for n, ctx in lengths for mix in mixes for mtp in drafts]
 
 
+def plan_cases(plan):
+    rows = cases(plan["matrix"], plan["mib"])
+    if plan["matrix"] == "smoke" and "coalesce-reduce" in switches(labels(selection(plan))["B"]):
+        # A single reduction dispatch cannot demonstrate command grouping.
+        return [dict(row, n=65, context=128) for row in rows]
+    return rows
+
+
 def schedule(plan):
     mode, switch = plan["mode"], plan["switch"]
     if (switch is not None and switch not in SWITCHES) or (selection(plan) and plan["matrix"] == "budgets"):
         raise ValueError("screen budgets without other switches")
     arms = {"time": "ABBA", "trace": "AB", "parity": "P"}[mode]
-    return [dict(case=case, arm=arm, index=i) for case in cases(plan["matrix"], plan["mib"])
+    return [dict(case=case, arm=arm, index=i) for case in plan_cases(plan)
             for i, arm in enumerate(arms)]
 
 
@@ -118,7 +126,7 @@ def inputs(ckpt, out, plan):
         revision = suite.load(MODEL / "model.json")["revision"]
         version = tokenizers.__version__
     files = {}
-    for case in cases(plan["matrix"], plan["mib"]):
+    for case in plan_cases(plan):
         name = input_name(case)
         if name in files:
             continue

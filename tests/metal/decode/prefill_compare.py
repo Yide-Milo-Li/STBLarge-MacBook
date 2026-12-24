@@ -20,6 +20,7 @@ def diagnostic(trace):
                 host_us={k: trace[k] for k in ("encode_us", "commit_us", "lookup_us", "route_us",
                                                 "qsa_select_us", "head_scan_us", "mtp_flush_us")},
                 gpu_us=trace["gpu_us"], gpu_us_by_kind=trace["gpu_us_by_kind"], stages=trace["stages"],
+                submissions_by_kind=trace["submissions_by_kind"],
                 counts={k: trace.get(k) for k in ("submissions", "dispatches", "spans", "tiles", "copies_bytes",
                                                   "routed_batches", "ahead_leases", "deferred_leases",
                                                   "direct_span_tiles", "retries")})

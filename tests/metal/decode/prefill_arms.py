@@ -13,6 +13,12 @@ LIMITS = {
     "span-cap": "STBL_METAL_PREFILL_SPAN_CAP",
     "short-tail": "STBL_METAL_PREFILL_SHORT_TAIL",
 }
+COALESCE = "STBL_METAL_PREFILL_COALESCE_REDUCE"
+OPTIONS = {"coalesce-reduce": COALESCE, **LIMITS}
+
+
+def valid_group(names):
+    return "coalesce-reduce" not in names or "fused-reduce" in names
 
 
 def switches(arm):
@@ -26,12 +32,14 @@ def switches(arm):
         if name in LIMITS:
             if not re.fullmatch(r"[1-9][0-9]{0,9}", value) or int(value) >= 2**32:
                 raise ValueError(f"expected a positive uint32 for {name}")
-        elif name not in SWITCHES or sep:
+        elif (name not in SWITCHES and name not in OPTIONS) or sep:
             raise ValueError(f"unknown prefill switch in {arm!r}")
         if name in selected:
             raise ValueError(f"duplicate prefill switch {name}")
         selected[name] = option
-    return tuple(selected[k] for k in (*SWITCHES, *LIMITS) if k in selected)
+    if not valid_group(selected):
+        raise ValueError("coalesce-reduce requires fused-reduce")
+    return tuple(selected[k] for k in (*SWITCHES, *OPTIONS) if k in selected)
 
 
 def canonical(arm):
@@ -48,7 +56,7 @@ class Once(argparse.Action):
 def add_arm(parser, option="--arm"):
     parser.add_argument(option, type=canonical, action=Once,
                         help="chunked, layer, or a '+' combination of " +
-                        ", ".join([*SWITCHES, *(k + "=N" for k in LIMITS)]))
+                        ", ".join([*SWITCHES, "coalesce-reduce (needs fused-reduce)", *(k + "=N" for k in LIMITS)]))
 
 
 def pair(a, b):
@@ -65,7 +73,7 @@ def matrix(arm, mib):
     if arm == "chunked":
         raise ValueError("select layer or the switches to combine")
     variants = ["chunked", "layer"] + ["+".join(c) for n in range(1, len(names) + 1)
-                                       for c in combinations(names, n)]
+                                       for c in combinations(names, n) if valid_group(c)]
     rows = []
     for b in variants[1:]:
         active = switches(b)
@@ -73,7 +81,10 @@ def matrix(arm, mib):
         if active:
             parents.append("layer")
         if len(active) > 1:
-            parents.extend("+".join(k for k in active if k != removed) for removed in active)
+            for removed in active:
+                parent = tuple(k for k in active if k != removed)
+                if valid_group(parent):
+                    parents.append("+".join(parent))
         for a in parents:
             rows.append(dict(**pair(a, b), added=[k for k in active if k not in switches(a)],
                              profile=["--against", a, "--arm", b, "--mib", str(mib)]))
@@ -93,23 +104,23 @@ def arm_settings(arm, budget):
     enabled = switches(arm)
     settings = dict(STBL_METAL_LAYER_PREFILL=str(int(bool(budget))), STBL_METAL_LAYER_PREFILL_BYTES=str(budget),
                     **{key: str(int(name in enabled)) for name, key in SWITCHES.items()})
-    # Older captures have no limit keys. Leave those paths byte-for-byte unchanged.
+    # Earlier captures omit these options. Keep their settings unchanged.
     for option in enabled:
         name, _, value = option.partition("=")
-        if name in LIMITS:
-            settings[LIMITS[name]] = value
+        if name in OPTIONS:
+            settings[OPTIONS[name]] = value or "1"
     return settings
 
 
 def observed_settings(env):
     keys = ("STBL_METAL_LAYER_PREFILL", "STBL_METAL_LAYER_PREFILL_BYTES", *SWITCHES.values())
-    return {k: env.get(k) for k in keys} | {k: env[k] for k in LIMITS.values() if k in env}
+    return {k: env.get(k) for k in keys} | {k: env[k] for k in OPTIONS.values() if k in env}
 
 
 def check_library(path, arm):
     """Reject known incompatible builds early. Only the trace can demonstrate activation."""
     binary = path.read_bytes()
-    variables = SWITCHES | LIMITS
+    variables = SWITCHES | OPTIONS
     for option in switches(arm):
         name = option.partition("=")[0]
         if variables[name].encode() not in binary:

@@ -11,6 +11,7 @@ unchanged.
 | `pipeline` | `STBL_METAL_PREFILL_PIPELINE` | At least one successful `ahead_leases` acquisition. Deferred attempts alone fail. |
 | `fused-reduce` | `STBL_METAL_PREFILL_FUSED_REDUCE` | Only `fused_reduce` appears for reduction, with `ceil(rows / 64)` dispatches per span and layer. The control has two `reduce` dispatches per position and layer. |
 | `direct-span` | `STBL_METAL_PREFILL_DIRECT_SPAN` | `direct_span_tiles` equals the layer count times the number of eight-position tiles, rounding the tail up. |
+| `coalesce-reduce` | `STBL_METAL_PREFILL_COALESCE_REDUCE` | Groups up to eight consecutive `fused_reduce` dispatches per submission within each layer and span. Requires `fused-reduce`. |
 
 ## Choose a comparison
 
@@ -36,6 +37,23 @@ incremental effect of one switch, remove just that switch from the candidate
 and use the resulting arm as the control. For example, the commands below
 measure what pipeline adds to batch SwiGLU. The original `--switch pipeline`
 compares pipeline alone with layer. Keep the budget sweep separate.
+
+## Check command grouping
+
+Use `--against fused-reduce --arm fused-reduce+coalesce-reduce` to isolate
+the effect of [grouping reduction submissions](prefill-reduce.md). The
+default matrix still covers the original four switches. To include grouping,
+pass `--arm fused-reduce+coalesce-reduce` to `prefill_compare.py matrix`,
+adding any other switches to the same arm. The matrix omits combinations
+that would enable grouping without fusion.
+
+Both arms dispatch once per 64 positions or remainder. The trace checker
+verifies the dispatch count of each submission, including the last one
+before a layer or span boundary. The grouped arm needs a span longer than
+64 positions to demonstrate grouping. Only the `smoke` fixture changes
+length for this comparison, using 65 tokens in a 128-position context.
+Native input lengths stay fixed. The offline comparison lists submission
+counts by kind alongside the dispatch counts by stage.
 
 ## Separate the span schedule from the computation
 

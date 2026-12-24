@@ -31,7 +31,7 @@ PAIR = dict(A=BASE, B=ALL)
 BUDGET = 64 << 20
 
 
-def write_trace(path, arm, pf):
+def write_trace(path, pf, check_groups):
     # Two mixed submissions suffice to exercise the stage and lease checks.
     stages = {k: dict(encode_us=1, dispatches=1) for k in
               ("routed", "head", "vocabulary", "router_shared", "gdn", "qsa", "ple")}
@@ -41,26 +41,35 @@ def write_trace(path, arm, pf):
     rows = [min(capacity, n - first) for first in range(0, n, capacity)]
     stages["fused_reduce"] = dict(encode_us=1, dispatches=40 * sum((r + 63) // 64 for r in rows))
     submit = dict(kind="mixed", encode_us=8, gpu_us=5, commit_us=1, wait_us=3)
-    split = sum(s["dispatches"] for s in stages.values()) - 5
+    reductions = []
+    if check_groups:
+        width = 8 if pf["settings"].get(arms.COALESCE) == "1" else 1
+        for length in rows:
+            launches = (length + 63) // 64
+            batches = [dict(submit, kind="fused_reduce", dispatches=min(width, launches - start))
+                       for start in range(0, launches, width)]
+            reductions.extend(batches * 40)
+    split = sum(s["dispatches"] for s in stages.values()) - 5 - sum(r["dispatches"] for r in reductions)
     lookups = sum(pf["delta"]["main"])
     group, extra = divmod(n * 40 * 8, lookups)
     summary = dict(positions=n, readers=8, spans=pf["stats"]["spans"], tiles=n // 8,
-                   direct_span_tiles=40 * (n // 8) if arm == "B" else 0, retries=0, copies_bytes=1024,
+                   direct_span_tiles=40 * (n // 8) * int(pf["settings"]["STBL_METAL_PREFILL_DIRECT_SPAN"]),
+                   retries=0, copies_bytes=1024,
                    jobs_by_layer_expert=[n // 32] * (40 * 256),
                    jobs_per_expert={str(group): lookups - extra, str(group + 1): extra}, stages=stages,
                    lookup_us=31250, route_us=0, qsa_select_us=0, row_wait_us=0, slot_wait_us=0, head_scan_us=0,
                    mtp_flush_us=0, mtp_positions=0, routed_batches=2, ahead_leases=1, deferred_leases=0)
     path.write_text("".join(json.dumps(row) + "\n" for row in
-                            (dict(submit, dispatches=5), dict(submit, dispatches=split), summary)))
+                            (dict(submit, dispatches=5), dict(submit, dispatches=split), *reductions, summary)))
 
 
-def session(path, mode, key, companion=fixture.HASH):
+def session(path, mode, key, companion=fixture.HASH, pair=PAIR):
     path.mkdir(exist_ok=True)
     seed = fixture.Profile()
     seed.out = path
     attempts = seed.create(mode=mode, session=key, switch="pipeline")
     manifest = suite.load(path / "manifest.json")
-    manifest["plan"].update(switch=None, arms=PAIR)
+    manifest["plan"].update(switch=None, arms=pair)
     if mode == "trace":
         manifest["build"]["library"] = "f" * 64
         manifest.update(timing_library=companion, direct_span_counter=True)
@@ -76,12 +85,12 @@ def session(path, mode, key, companion=fixture.HASH):
             records[2:2] = deepcopy(records[2:])
             for j, record in enumerate(records):
                 record["arm"] = ("control", "A", "B")[j // 2]
-                record["prefill"]["settings"] = cases.settings(case, record["arm"], PAIR)
+                record["prefill"]["settings"] = cases.settings(case, record["arm"], pair)
         else:
-            data["prefill"]["settings"] = cases.settings(case, arm, PAIR)
+            data["prefill"]["settings"] = cases.settings(case, arm, pair)
             if mode == "trace":
                 trace = raw.with_suffix(".jsonl")
-                write_trace(trace, arm, data["prefill"])
+                write_trace(trace, data["prefill"], "coalesce-reduce" in arms.switches(pair["B"]))
                 row["jsonl"] = suite.sha256_file(trace)
         suite.write(raw, data)
         row["json"] = suite.sha256_file(raw)
@@ -172,6 +181,58 @@ class Combinations(unittest.TestCase):
         for switch, matrix in (("pipeline", "screen"), (None, "budgets")):
             with self.assertRaises(ValueError):
                 cases.schedule(dict(mode="time", switch=switch, arms=PAIR, mib=64, matrix=matrix))
+
+    def test_coalesced_arms(self):
+        name = "fused-reduce+coalesce-reduce"
+        for bad in ("coalesce-reduce", "pipeline+coalesce-reduce", "fused-reduce+coalesce-reduce=1"):
+            with self.assertRaises(ValueError):
+                arms.canonical(bad)
+        pair = arms.pair("fused-reduce", name)
+        case = dict(mode="trace", matrix="smoke", mib=64, switch=None, arms=pair)
+        jobs = cases.schedule(case)
+        self.assertEqual([(j["case"]["n"], j["case"]["context"]) for j in jobs], [(65, 128)] * 4)
+        self.assertEqual(cases.cases("smoke", 64)[0]["n"], 17)
+        for job in jobs:
+            env = prefill_profile.environment(job, pair, True, None)
+            self.assertEqual(env.get("STBL_METAL_PREFILL_COALESCE_REDUCE"), "1" if job["arm"] == "B" else None)
+            self.assertEqual(arms.observed_settings(env), arms.arm_settings(pair[job["arm"]], BUDGET))
+        matrix = arms.matrix(name, 64)
+        self.assertEqual(set(matrix["arms"]), {"chunked", "layer", "fused-reduce", name})
+        self.assertTrue(all(r["A"] in matrix["arms"] and r["B"] in matrix["arms"] for r in matrix["pairs"]))
+        self.assertIn(("fused-reduce", name), [(r["A"], r["B"]) for r in matrix["pairs"]])
+
+    def test_coalesced_submission_boundaries(self):
+        # Two 520-row spans, then 65 rows. Neither layers nor spans can share a submission.
+        rows = [520, 520, 65]
+        expected = [8, 1, 8, 1] * 2 + [2, 2]
+        checker.fused_submissions(rows, 2, True, expected)
+        checker.fused_submissions(rows, 2, False, [1] * sum(expected))
+        for bad in ([], [1] * sum(expected), [7, 2] + expected[2:], [8, 1] * 4 + [4]):
+            with self.assertRaisesRegex(ValueError, "submission"):
+                checker.fused_submissions(rows, 2, True, bad)
+        with self.assertRaisesRegex(ValueError, "submission"):
+            checker.fused_submissions(rows, 2, False, expected)
+        with self.assertRaisesRegex(ValueError, "64"):
+            checker.fused_submissions([64, 1], 2, True, [1] * 4)
+
+    def test_coalesced_capture(self):
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            session(directory, "trace", "a", pair=arms.pair(ALL, ALL + "+coalesce-reduce"))
+            a, b = checker.check(directory)["results"][0]["runs"]
+            self.assertEqual(a["trace"]["submissions_by_kind"]["fused_reduce"], 2760)
+            self.assertEqual(b["trace"]["submissions_by_kind"]["fused_reduce"], 440)
+            # Preserve the total number of dispatches but change the submission boundaries.
+            path = directory / "001.jsonl"
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            rows[2]["dispatches"] -= 1
+            rows[3]["dispatches"] += 1
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            attempts = suite.load(directory / "attempts.json")
+            attempts[1]["jsonl"] = suite.sha256_file(path)
+            suite.write(directory / "attempts.json", attempts)
+            with self.assertRaisesRegex(ValueError, "submission boundaries"):
+                checker.check(directory)
 
     def test_span_limits(self):
         cap = "STBL_METAL_PREFILL_SPAN_CAP"
