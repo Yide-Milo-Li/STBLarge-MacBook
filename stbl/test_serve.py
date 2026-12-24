@@ -7179,6 +7179,245 @@ def check_run_spec(ckpt):
         gen.MAX_POS = keep
 
 
+# ---- freed memory handed back (Handler.trim): once by each POST that worked on the engine, not at all by the others
+def give_back_rows(ckpt, eng, httpd, tag):
+    """Every kind of POST on eng's server, one at a time: how often each called Handler.trim, counted in its own thread."""
+    import http.client
+    import shutil
+    from unittest import mock
+
+    import serve
+    import session_files
+    H, ends, mine, held, lines = httpd.RequestHandlerClass, [], threading.local(), [], []
+    do_post = serve.Handler.do_POST
+    port = httpd.server_address[1]
+
+    def trim(pad):
+        mine.n += 1
+        held.append(bool(getattr(eng, "active", 0) or eng.running))
+
+    def counted(real):
+        def do_POST(self):
+            mine.n = 0
+            try:
+                real(self)
+            finally:
+                ends.append(mine.n)
+        return do_POST
+
+    def wait(n):
+        t0 = time.monotonic()
+        while len(ends) < n and time.monotonic() - t0 < 30:
+            time.sleep(0.005)
+        got, ends[:] = list(ends), []
+        return got
+
+    def post(path, body, leave=None, length=None, reset=False):
+        """The status (None: no reply) of one POST on its own connection; leave: the client goes that many seconds after sending
+        (reset: its connection is reset, so a reply cannot be written)."""
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        with socket.create_connection(("127.0.0.1", port), timeout=30) as c:
+            if reset:
+                c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            c.sendall(f"POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {len(data) if length is None else length}\r\nConnection: close\r\n\r\n".encode() + data)
+            if leave is not None:
+                time.sleep(leave)
+                return None
+            raw = b""
+            while b := c.recv(65536):
+                raw += b
+        return int(raw.split(b" ", 2)[1]) if raw else None
+
+    def row(name, want, code, *a, patch=(), **k):
+        with contextlib.ExitStack() as st:
+            for p in patch:
+                st.enter_context(p)
+            c = post(*a, **k)
+            got = wait(1)
+        say(f"give_back.{tag}.{name}", got == [want] and c == code, f"status {c}, handed back {got}")
+
+    def P(name, value):
+        return mock.patch.object(H, name, value)
+    u = [SYS, {"role": "user", "content": "hello"}]
+    q = {"messages": u, "max_tokens": 6}
+    CHAT, slots = "/v1/chat/completions", os.path.join(tempfile.mkdtemp(prefix="stbl-test-give-"), "slots")
+    short = [mock.patch.object(serve, "mem_left", lambda: 100 << 20), mock.patch.object(eng, "tok_bytes", 1e9)]  # any text is too much
+    img = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:,"}}]}]
+    with contextlib.ExitStack() as st:
+        for p in (P("trim", staticmethod(trim)), P("do_POST", counted(do_post)), P("slot_dir", slots), mock.patch.object(serve, "log", lines.append),
+                  mock.patch.object(serve, "rss", lambda: 0)):  # (rss reads /proc: Linux)
+            st.enter_context(p)
+        # answered
+        row("chat", 1, 200, CHAT, {**q, "conversation_id": "g1"})
+        row("chat_stream", 1, 200, CHAT, {**q, "stream": True})
+        row("chat_tools", 1, 200, CHAT, {**q, "tools": TOOLS})
+        row("completions", 1, 200, "/v1/completions", {"prompt": "hello", "max_tokens": 6})
+        row("messages", 1, 200, "/v1/messages", {"messages": u[1:], "max_tokens": 6})
+        row("messages_stream", 1, 200, "/v1/messages", {"messages": u[1:], "max_tokens": 6, "stream": True})
+        row("responses", 1, 200, "/v1/responses", {"input": "hello", "max_output_tokens": 6})
+        row("turn", 1, 200, "/v1/stbl/turn", {"ids": [BASE + 97, BASE + 98], "max_tokens": 6, "conversation_id": "g2"})
+        # the client leaves while its prompt is prefilled, or in the middle of its answer
+        eng.model.bias[0] = -50.0  # (no end token)
+        for name, delay in (("left_in_prefill", ("prefill_delay", 0.6)), ("left_in_answer", ("step_delay", 0.02))):
+            lines.clear()
+            with mock.patch.object(eng.fake, *delay):
+                post(CHAT, {**q, "max_tokens": 1500, "stream": True}, leave=0.3)
+                got = wait(1)
+            say(f"give_back.{tag}.{name}", got == [1] and any('"stopped": "client left"' in x for x in lines), f"handed back {got}; {str(lines)[-160:]}")
+        # the same, not streamed, its connection reset; or all of its answer made before the reply cannot be written
+        for name, delay, n, patch in (("reset_in_prefill", ("prefill_delay", 0.6), 1500, ()), ("reset_in_answer", ("step_delay", 0.02), 1500, ()),
+                                      ("reply_unwritten", ("step_delay", 0.02), 40, [P("alive", lambda self: True)])):
+            lines.clear()
+            with contextlib.ExitStack() as s2:
+                for p in (mock.patch.object(eng.fake, *delay), *patch):
+                    s2.enter_context(p)
+                post(CHAT, {**q, "max_tokens": n, "conversation_id": "g5"}, leave=0.3, reset=True)
+                got = wait(1)
+            say(f"give_back.{tag}.{name}", got == [1] and any('"stopped": "client left"' in x for x in lines) == (not patch) and eng.store.get("g5") is not None,
+                f"handed back {got}; {str(lines)[-160:]}")
+        eng.model.bias[0] = -1.5
+        # an error once it has the engine
+        row("error_400", 1, 400, CHAT, {**q, "max_tokens": 10 ** 6})
+        row("error_400_image", 1, 400, CHAT, {"messages": img, "max_tokens": 6})
+        row("error_400_temperature", 1, 400, CHAT, {**q, "temperature": "hot"})
+        row("error_400_completions", 1, 400, "/v1/completions", {"prompt": "hello", "logprobs": 50})
+        row("error_400_empty_prompt", 1, 400, "/v1/completions", {"prompt": ""})
+        row("error_400_text_over_ctx", 1, 400, CHAT, {"messages": [{"role": "user", "content": "y" * 5000}]}, patch=[mock.patch.object(eng, "tok_chars", 1)])
+        row("error_400_text_memory", 1, 400, CHAT, q, patch=short)
+        row("error_400_images", 1, 400, CHAT, {"messages": img, "max_tokens": 6}, patch=[mock.patch.object(eng, "max_images", 0)])
+        row("error_500", 1, 500, CHAT, q, patch=[mock.patch.object(eng, "chat", mock.Mock(side_effect=RuntimeError("engine fault")))])
+        # conversations saved, restored, dropped
+        os.makedirs(slots)
+        row("save", 1, 200, "/slots/g1?action=save", {"filename": "s1"})
+        row("save_fails", 1, 500, "/slots/g1?action=save", {"filename": "s4"}, patch=[mock.patch.object(session_files, "save", mock.Mock(side_effect=OSError(28, "no space")))])
+        row("save_fails_engine", 1, 500, "/slots/g1?action=save", {"filename": "s4"}, patch=[mock.patch.object(session_files, "save", mock.Mock(side_effect=RuntimeError("stbl: save_state failed")))])
+        row("save_unknown", 0, 404, "/slots/nobody?action=save", {"filename": "s4"})
+        for f in ("s2", "s3"):
+            for ext in (".json", ".state"):
+                shutil.copyfile(f"{slots}/s1{ext}", f"{slots}/{f}{ext}")
+        data = json.load(open(f"{slots}/s2.json"))
+        with open(f"{slots}/s2.json", "w") as f:
+            json.dump({**data, "lib_md5": "0" * 32}, f)
+        flip_token_byte(f"{slots}/s3.state")
+        row("restore", 1, 200, "/slots/g3?action=restore", {"filename": "s1"})
+        row("restore_other_build", 1, 400, "/slots/g4?action=restore", {"filename": "s2"})
+        row("restore_checksum", 1, 400, "/slots/g4?action=restore", {"filename": "s3"})
+        row("restore_too_long", 1, 400, "/slots/g4?action=restore", {"filename": "s1"}, patch=[mock.patch.object(eng, "max_len", lambda: 1)])
+        row("restore_no_file", 0, 404, "/slots/g4?action=restore", {"filename": "none"})
+        row("slots_action", 0, 400, "/slots/g1?action=jump", {})
+        row("slots_filename", 0, 400, "/slots/g1?action=save", {"filename": "../x"})
+        row("slots_no_dir", 0, 501, "/slots/g1?action=save", {"filename": "s1"}, patch=[P("slot_dir", None)])
+        row("erase", 1, 200, "/slots/g3?action=erase", {})
+        row("erase_unknown", 0, 200, "/slots/g3?action=erase", {})
+        row("drop", 1, 200, "/v1/stbl/drop", {"conversation_id": "g1"})
+        row("drop_unknown", 0, 200, "/v1/stbl/drop", {"conversation_id": "g1"})
+        # the tokenizer alone
+        row("tokenize", 0, 200, "/tokenize", {"content": "hello"})
+        row("tokenize_memory", 0, 400, "/tokenize", {"content": "hello"}, patch=short)
+        row("detokenize", 0, 200, "/detokenize", {"tokens": [BASE + 97]})
+        row("count_tokens", 0, 200, "/v1/messages/count_tokens", {"messages": u[1:], "max_tokens": 6})
+        # never its turn
+        with eng.exclusive(request=False):
+            post(CHAT, q, leave=0.3)
+            got = wait(1)
+        say(f"give_back.{tag}.left_in_queue", got == [0], f"handed back {got}")
+        row("gone_at_its_turn", 0, None, CHAT, q, patch=[P("alive", lambda self: False)])
+        if hasattr(eng, "max_queue"):  # (--parallel N's)
+            row("queue_full", 0, 503, CHAT, q, patch=[mock.patch.object(eng, "busy", lambda: True)])
+        row("loading", 0, 503, CHAT, q, patch=[P("eng", None)])
+        row("closing", 0, 503, CHAT, q, patch=[mock.patch.object(eng, "closing", True)])
+        # refused at the door
+        row("no_key", 0, 401, CHAT, q, patch=[P("api_key", "k")])
+        row("too_big", 0, 413, CHAT, q, patch=[P("max_body", 8)])
+        row("too_big_for_memory", 0, 413, CHAT, q, patch=[mock.patch.object(serve, "mem_left", lambda: 30)])
+        row("too_many_elements", 0, 413, CHAT, {**q, "stop": ["x"] * 1000}, patch=[mock.patch.object(serve, "mem_left", lambda: 50000)])
+        row("not_json", 0, 400, CHAT, b"{")
+        row("not_object", 0, 400, CHAT, [])
+        row("path", 0, 404, "/v1/nothing", q)
+        row("no_messages", 0, 400, CHAT, {"max_tokens": 6})
+        row("empty_messages", 0, 400, CHAT, {"messages": []})
+        row("tools", 0, 400, CHAT, {**q, "tools": ["x"]})
+        post(CHAT, q, leave=0.05, length=10 ** 4)
+        got = wait(1)
+        say(f"give_back.{tag}.body_cut", got == [0], f"handed back {got}")
+        # GET and DELETE
+        n = len(held)
+        for method, path in (("GET", "/health"), ("GET", "/v1/models"), ("GET", "/metrics"), ("GET", "/v1/stbl/stats"), ("DELETE", "/v1/responses/none")):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+            c.request(method, path)
+            c.getresponse().read()
+            c.close()
+        say(f"give_back.{tag}.get_delete", len(held) == n and not ends, f"handed back {len(held) - n}")
+
+        def one_connection():
+            """A question, then five /tokenize, on one connection (one Handler serves them all)."""
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+            socks = set()
+            for path, body in [(CHAT, q)] + [("/tokenize", {"content": "hello"})] * 5:
+                c.request("POST", path, json.dumps(body))
+                socks.add(c.sock.getsockname())
+                c.getresponse().read()
+            got = wait(6)
+            c.close()
+            return got, len(socks)
+        keep_open = P("protocol_version", "HTTP/1.1")  # (serve's own HTTP/1.0 replies end the connection)
+        with keep_open:
+            got = one_connection()
+        say(f"give_back.{tag}.one_connection", got == ([1, 0, 0, 0, 0, 0], 1), f"handed back {got[0]} on {got[1]} connection(s)")
+
+        def not_cleared(self):  # counter-example: the last request's mark kept
+            try:
+                self.take_post()
+            finally:
+                if self.trim and self.worked:
+                    self.trim(0)
+        with keep_open, P("do_POST", counted(not_cleared)):
+            got = one_connection()
+        caught(f"give_back.{tag}.mark_kept", got == ([1] * 6, 1), f"handed back {got[0]}")
+
+        def two_connections():
+            """A question, and five /tokenize on another connection from the middle of its answer on: {path: how often each handed back}."""
+            by = {CHAT: [], "/tokenize": []}
+
+            def told(self):
+                mine.n = 0
+                try:
+                    do_post(self)
+                finally:
+                    by[self.path].append(mine.n)
+            with P("do_POST", told), P("trim", staticmethod(lambda pad: setattr(mine, "n", mine.n + 1))), keep_open, mock.patch.object(eng.fake, "step_delay", 0.02):
+                a = threading.Thread(target=post, args=(CHAT, {**q, "max_tokens": 60, "min_tokens": 60}))
+                a.start()
+                t0 = time.monotonic()
+                while not (getattr(eng, "active", 0) or eng.running) and time.monotonic() - t0 < 30:
+                    time.sleep(0.002)
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+                for _ in range(5):
+                    c.request("POST", "/tokenize", json.dumps({"content": "hello"}))
+                    c.getresponse().read()
+                a.join()
+                while sum(map(len, by.values())) < 6 and time.monotonic() - t0 < 30:
+                    time.sleep(0.005)
+                c.close()
+            return by
+        got = two_connections()
+        say(f"give_back.{tag}.two_connections", got == {CHAT: [1], "/tokenize": [0] * 5}, f"handed back {got}")
+        mark = [False]  # counter-example: one mark for all connections
+        with P("worked", property(lambda self: mark[0], lambda self, v: mark.__setitem__(0, v))):
+            got = two_connections()
+        caught(f"give_back.{tag}.one_mark", got[CHAT] == [0], f"handed back {got}")
+        say(f"give_back.{tag}.engine_free", held and not any(held), f"{len(held)} in all, {sum(held)} of them while a request had the engine")
+
+
+def check_give_back(ckpt):
+    eng = make_engine(ckpt)
+    h = Http(eng)
+    try:
+        give_back_rows(ckpt, eng, h.httpd, "one")
+    finally:
+        h.close()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
@@ -7203,7 +7442,8 @@ def main():
               "prefix_disk": check_prefix_disk, "prefix_fp": check_prefix_fp, "prune": check_prune, "spill": check_spill, "spill_switch": check_spill_switch,
               "switch_fails": check_switch_fails,
               "prefill_mode": check_prefill_mode, "prefill_start": check_prefill_start,
-              "sums": check_checksums, "run_spec": check_run_spec, "body": check_body, "bad_request": check_bad_request}
+              "sums": check_checksums, "run_spec": check_run_spec, "body": check_body, "bad_request": check_bad_request,
+              "give_back": check_give_back}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

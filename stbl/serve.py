@@ -2664,7 +2664,9 @@ class Handler(BaseHTTPRequestHandler):
     resp_store = responses_api.Store(256)  # --responses-store: stored responses (previous_response_id, GET /v1/responses/{id})
     strict_tools = False  # --responses-strict-tools: a tool type /v1/responses cannot hand the model is a 400, not skipped
     slot_dir = None  # --slot-save-path: where POST /slots/{id}?action=save / restore keep conversations
-    trim = None  # malloc_trim, called after each POST (give_back)
+    trim = None  # malloc_trim (give_back), called at the end of each POST that worked
+    worked = False  # this POST had the engine and did something with it: a turn (also one cut short or failed), a conversation
+    #                 dropped or saved, a save read (also one that cannot be restored)
     slow = None  # stblarge serve's line when the model's copies are not read (on /health)
     loopback = False  # --host is a loopback address (cross_site: the Host a request names is checked)
     allow_hosts = frozenset()  # --allow-host: Host values taken on a loopback --host besides localhost and IP addresses
@@ -2809,10 +2811,11 @@ class Handler(BaseHTTPRequestHandler):
                        for n, t, h, v in rows) + e.mets.text(MODEL)
 
     def do_POST(self):
+        self.worked = False  # a Handler serves every request of its connection
         try:
             self.take_post()
         finally:
-            if self.trim:
+            if self.trim and self.worked:
                 self.trim(0)
 
     def take_post(self):
@@ -2898,6 +2901,7 @@ class Handler(BaseHTTPRequestHandler):
         waits for the engine, not for the stream's thread)."""
         if not self.alive():
             return log(f"{sid}: the client left before its turn")
+        self.worked = True
         eng.counters["requests"] += 1
         eng.last_sid = None
         eng.mets.observe("request_queue_time_seconds", time.time() - t_arr)
@@ -2905,7 +2909,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/v1/stbl/drop":
                 eng.hold(sid)
-                return self.reply(200, {"dropped": eng.drop(sid)})
+                self.worked = eng.drop(sid)
+                return self.reply(200, {"dropped": self.worked})
             if path == "/v1/stbl/turn":
                 sess = eng.session(sid, bool(req.get("new")))
                 eng.switch_to(sess)
@@ -2972,7 +2977,7 @@ class Handler(BaseHTTPRequestHandler):
                 eng.hold(sid)
                 s = eng.store.get(sid)
                 n = len(s.hist) if s is not None else 0
-                eng.drop(sid)
+                self.worked = eng.drop(sid)
             return self.reply(200, {"id_slot": sid, "n_erased": n})
         if not self.slot_dir:
             return self.fail(501, "This server does not support slots action (start it with --slot-save-path DIR)")
@@ -2988,6 +2993,7 @@ class Handler(BaseHTTPRequestHandler):
                 if sess is None or not sess.turns or (eng.cur is not sess and sess.state is None):
                     return self.fail(404, f"no conversation {sid!r} with an engine state to save: send a request with this conversation_id "
                                           "first")
+                self.worked = True
                 try:
                     n, nb = session_files.save(eng, sess, base, {"messages": sess.msgs or [], "settings": {}})
                 except Exception as e:  # noqa: BLE001
@@ -2997,9 +3003,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self.fail(500, f"cannot save {req['filename']!r}: {getattr(e, 'strerror', None) or e}")
                 return self.reply(200, {"id_slot": sid, "filename": req["filename"], "n_saved": n, "n_written": nb,
                                         "timings": {"save_ms": round((time.time() - t0) * 1000, 3)}})
+            self.worked = True
             try:
                 data, sess, why = session_files.load(eng, base, Session, sid)
             except OSError as e:
+                self.worked = False
                 return self.fail(404, f"cannot restore {req['filename']!r}: {e.strerror or e}")
             except (ValueError, KeyError) as e:
                 return self.fail(400, f"cannot restore {req['filename']!r}: {e}")

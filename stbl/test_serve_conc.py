@@ -1601,6 +1601,18 @@ def check_features(ckpt, mutants=True):
         caught(f"conc.mutant: {name}", hit, detail.splitlines()[0][:200])
 
 
+def check_give_back(ckpt):
+    """test_serve.py's rows of POSTs that hand freed memory back and those that do not, with two slots."""
+    eng = make_conc(ckpt, 2)
+    srv = Server(eng)
+    try:
+        ts.give_back_rows(ckpt, eng, srv.httpd, "parallel")
+    finally:
+        srv.close()
+    for k, v in ts.RESULTS.items():
+        RESULTS[k] += v
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
@@ -1614,6 +1626,8 @@ def main():
     if a.only in ("", "queue"):
         check_queue_and_errors(a.ckpt)
         check_disconnect(a.ckpt)
+    if a.only in ("", "give_back"):
+        check_give_back(a.ckpt)
     if a.only in ("", "race"):
         check_race(a.ckpt)
     if a.only in ("", "nodraft"):
