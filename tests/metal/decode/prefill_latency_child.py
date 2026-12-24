@@ -19,7 +19,7 @@ import cli
 import serve
 
 
-def mock_library():
+def mock_library(cancel=False):
     import server_http_mock
 
     class LongPromptLibrary(server_http_mock.Library):
@@ -41,7 +41,7 @@ def mock_library():
             return 0
 
         def do_prefill(self, m, tokens, n, logits):
-            if n >= 512:
+            if n >= 512 or (cancel and not self.fed):
                 sleep(0.1)  # allow a heartbeat and an in-flight cancellation
             return super().do_prefill(m, tokens, n, logits)
 
@@ -53,17 +53,24 @@ def mock_library():
 class ObservedEngine(serve.Engine):
     def __init__(self, args):
         super().__init__(args)
-        self.trace = Path(args.state_dir) / "trace.jsonl"
-        self.cancel = (self.trace.parent / "cancel").exists()
-        self.mock = (self.trace.parent / "mock").exists()
-        self.check_history = bool(getattr(args, "slot_save_path", None))
+        self.state = Path(args.state_dir)
+        config = self.state / "observer.json"
+        options = json.loads(config.read_text()) if config.exists() else {}
+        self.trace = Path(options.get("trace", self.state / "trace.jsonl"))
+        self.cancel = (self.state / "cancel").exists()
+        self.mock = (self.state / "mock").exists()
+        self.policy = options.get("piece_policy")
+        self.check_history = bool(self.policy or getattr(args, "slot_save_path", None))
         if not self.mock:
             assert backend(self.lib) == "metal", "expected a native Metal library"
             self.slots = self.lib.stbl_cache_free_slots(self.m) + self.lib.stbl_cache_keys(self.m, None, 0)
         # Engine.draft only repeats STBL_DSPARK. With the other draft settings
         # removed, lazy is the library's own answer: whether it loaded MTP.
-        self.record(dict(open_s=self.load_s, chunk_s=self.chunk_s, streams_only=self.chunk_streams_only,
-                         fingerprint=self.fp, draft=self.lazy, prefill_settings=observed_settings(os.environ)))
+        opened = dict(open_s=self.load_s, chunk_s=self.chunk_s, streams_only=self.chunk_streams_only,
+                      fingerprint=self.fp, draft=self.lazy, prefill_settings=observed_settings(os.environ))
+        if self.policy:
+            opened["piece_policy"] = self.policy
+        self.record(opened)
         # Keep the original ctypes objects (including their signatures). Count
         # actual ABI calls, even for a prefix created outside Engine.turn.
         self.feed = self.lib.stbl_prefill
@@ -75,11 +82,29 @@ class ObservedEngine(serve.Engine):
         with self.trace.open("a") as f:
             print(json.dumps(row, allow_nan=False), file=f)
 
+    def prefill(self, ids, logits=None):
+        # A new Engine.prefill starts at each structural cut (prefix or
+        # history checkpoint). A single such segment can contain many calls.
+        if self.policy:
+            self.segment_end = self.pos() + len(ids)
+            self.requested = None
+        return super().prefill(ids, logits)
+
+    def pf_piece(self):
+        # The production loop still decides eligibility, merges short tails,
+        # polls the real client and updates its adaptive rate.
+        if not self.policy:
+            return super().pf_piece()
+        self.requested = self.policy["tokens"] or super().pf_piece()
+        return self.requested
+
     def observed_prefill(self, model, ids, n, logits):
         start = self.pos()
-        if self.cancel and not self.calls and n >= self.PF_PROBE:
+        if self.policy and not self.mock:
+            hits, misses = self.misses()
+        if self.cancel and not self.calls:
             self.cancel = False
-            (self.trace.parent / "in-flight").touch()
+            (self.state / "in-flight").touch()
         before = monotonic()
         token = self.feed(model, ids, n, logits)
         after = monotonic()
@@ -91,9 +116,17 @@ class ObservedEngine(serve.Engine):
             stats = prefill_stats(self.lib, model)
             assert stats is not None
             budget = int(os.environ.get("STBL_METAL_LAYER_PREFILL_BYTES", "0"))
-            validate_prefill(stats, n, self.slots, budget if n > 8 else 0)
+            validate_prefill(stats, n, self.slots, budget if n > 8 else 0, os.environ)
         self.calls.append(dict(offset=start, length=n, start=before, end=after, metal=stats,
                                prefill_settings=observed_settings(os.environ)))
+        if self.policy:
+            self.calls[-1].update(segment_end=self.segment_end, requested_tokens=self.requested,
+                                  rate_before=self.pf_rate)
+            if not self.mock:
+                h, m = self.misses()
+                assert h >= hits and m >= misses
+                self.calls[-1].update(expert_hits=h - hits, expert_misses=m - misses)
+            self.requested = None
         self.last_logits = bool(logits)
         return token
 
@@ -115,6 +148,13 @@ class ObservedEngine(serve.Engine):
         self.calls, self.fed, self.rows = [], [], {}
         self.verified_drafts = 0
         first = None
+        polls = []
+
+        def poll():
+            ok = alive()
+            polls.append(dict(at=monotonic(), position=self.pos(), alive=ok,
+                              phase="prefill" if self.pf_alive is not None else "decode"))
+            return ok
 
         def observe(out):
             nonlocal first
@@ -124,7 +164,11 @@ class ObservedEngine(serve.Engine):
                 emit(out)
 
         started = monotonic()
-        out, st = super().chat(req, sid, observe, given, alive)
+        try:
+            out, st = super().chat(req, sid, observe, given, poll if self.policy and alive else alive)
+        except BaseException:
+            self.record(dict(incomplete=True, calls=self.calls))
+            raise
         ended = monotonic()
         # A stopped prefill returns a synthetic EOS. It is pending input
         # for recovery, never a generated token or a first-token timestamp.
@@ -136,6 +180,8 @@ class ObservedEngine(serve.Engine):
         prompt = list(self.cur.hist[:total])
         assert prompt[cached:cached + len(self.fed)] == self.fed
         assert self.last_logits or not count
+        if not count:
+            assert self.cur.pending == prompt[self.pos():] + [self.eos]
         # Use the server's existing history checkpoint. Taking a new save
         # during generation would itself flush the MTP layer. A cancelled turn
         # may have no checkpoint, and hashing one would add to its latency.
@@ -143,6 +189,8 @@ class ObservedEngine(serve.Engine):
         self.record(dict(start=started, first=first, end=ended, calls=self.calls, prompt=prompt,
                          how=st["how"], cached_tokens=cached, reported_prefill=st["prefill_tokens"],
                          pending=len(self.cur.pending), position=self.pos(), stopped=st["stopped"],
+                         **({"pending_ids": self.cur.pending, "history_end": len(self.cur.ckpt_ids), "polls": polls}
+                            if self.policy else {}),
                          ids=out if count else [], verified_drafts=self.verified_drafts,
                          content=self.parse(out, "chat").get("content") or "",
                          history_state_sha256=history,
@@ -165,7 +213,7 @@ def main():
 
     serve.listen_queue = announce
     if (state / "mock").exists():
-        with mock_library():
+        with mock_library((state / "cancel").exists()):
             cli.main()
     else:
         cli.main()
