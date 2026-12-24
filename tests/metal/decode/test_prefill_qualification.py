@@ -358,6 +358,13 @@ class Qualification(unittest.TestCase):
                 run["turns"][0]["calls"][0]["metal"]["parallel_crc"] = 1
         self.assertEqual(tool.report(self.first, latency=[self.write(reports)])["status"], "failed")
 
+    def test_scenario_coverage(self):
+        session(self.first, "a")
+        result = tool.report(self.first)
+        self.assertIn("for fresh, sessions, cancel.", "\n".join(result["reasons"]))
+        result = tool.report(self.first, latency=[self.write(app_reports(self.first))])
+        self.assertIn("for sessions, cancel.", "\n".join(result["reasons"]))
+
     def test_capacity_observation(self):
         session(self.first, "a", "confirm")
         manifest = suite.load(self.first / "manifest.json")

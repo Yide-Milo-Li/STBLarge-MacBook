@@ -83,7 +83,8 @@ met while decode still regresses.
 - Repeat `--latency A1.json B1.json B2.json A2.json` for separate
   [application scenarios](prefill-latency.md). Each ABBA group must match
   a profile case, tokenizer, host model, OS, revision, build and cache
-  policy. Chat rendering changes the input IDs. The checker compares
+  policy. The reasons list the `fresh`, `sessions` and `cancel` scenarios that
+  no group covers. Chat rendering changes the input IDs. The checker compares
   application outputs within the group and reports each turn separately.
   Instrumented latency remains diagnostic.
 

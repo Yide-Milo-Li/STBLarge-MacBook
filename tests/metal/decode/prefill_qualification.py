@@ -157,9 +157,11 @@ def qualify(first, *, repeat=None, parity=None, trace=None, revision=None, libra
         reasons.append("No matched diagnostic trace. Switch activation is unverified.")
     if not scan or scan["context"] != 32768:
         reasons.append("Missing matched full 32K memory observations.")
-    if not apps:
-        reasons.append("Missing matched application ABBA diagnostics.")
-    elif any(turn.get("ttft_s", {}).get("regression") for app in apps for turn in app["results"]):
+    scenarios = {app["scenario"] for app in apps}
+    missing = [name for name in ("fresh", "sessions", "cancel") if not scenarios & {name, "all"}]
+    if missing:
+        reasons.append(f"Missing matched application ABBA diagnostics for {', '.join(missing)}.")
+    if any(turn.get("ttft_s", {}).get("regression") for app in apps for turn in app["results"]):
         reasons.append("Instrumented first-token latency regressed beyond noise. Investigate before qualification.")
     return dict(status=status, reasons=reasons, arms=arms, plan=plan, profile_schema=base["schema"],
                 revision=base["host"]["revision"], library=base["build"]["library"],
