@@ -298,7 +298,11 @@ bool Dispatcher::encode_wide_f11_group(CommandBatch &batch, const ProjectionView
                                        ComputeError &err) const {
     auto &b = *batch.impl_;
     if (!b.open) return false;
-    if (!wide) return encode_split_f11(*this, batch, jobs, count, bufs, err);
+    if (!wide) {
+        const bool encoded = encode_split_f11(*this, batch, jobs, count, bufs, err);
+        if (!encoded) b.open = false;
+        return encoded;
+    }
     b.open = false;
     WideF11Plan plan;
     if (!plan_wide_f11(*this, jobs, count, selected, plan, err)) return false;

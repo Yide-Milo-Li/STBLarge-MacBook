@@ -31,8 +31,8 @@ bool plan_wide_f11(const stbl::metal::compute::Dispatcher &dispatcher,
                    stbl::metal::compute::KernelBuffer selected, WideF11Plan &plan,
                    stbl::metal::compute::ComputeError &err);
 
-// Groups of eight and a remainder, encoded as LayerPrefill does. No check or
-// plan precedes the calls, since production would not pay for one either.
+// Check the job range, then dispatch groups of eight and a remainder as
+// LayerPrefill does. The control skips the wide planner.
 bool encode_split_f11(const stbl::metal::compute::Dispatcher &dispatcher, stbl::metal::compute::CommandBatch &batch,
                       const stbl::metal::compute::ProjectionView *jobs, uint32_t count,
                       const stbl::metal::compute::ProjectionBuffers &bufs, stbl::metal::compute::ComputeError &err);

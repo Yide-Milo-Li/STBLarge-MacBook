@@ -15,7 +15,7 @@ bool Dispatcher::encode_wide_f11_group(CommandBatch &batch, const ProjectionView
         b->fail_encoding();
         return false;
     };
-    if (!wide) return encode_split_f11(*this, batch, jobs, count, bufs, err);
+    if (!wide) return encode_split_f11(*this, batch, jobs, count, bufs, err) || fail();
     WideF11Plan plan;
     if (!plan_wide_f11(*this, jobs, count, selected, plan, err)) return fail();
     if (!plan.grid.groups) return encode_split_f11(*this, batch, jobs, count, bufs, err);

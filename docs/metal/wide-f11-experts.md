@@ -38,8 +38,9 @@ translation unit includes the existing dispatcher once, giving the new
 encoder access to the same block checks and commit ledger as grouped F11.
 The model subdirectory stays outside the installed shader list.
 
-The wide encoder validates the complete group for aliases. Control A makes
-the calls of `LayerPrefill::encode_jobs` with no check of the whole group.
+Both encoders require a job array with 1 to 64 entries. The wide encoder
+checks the complete group for aliases. Control A checks each dispatch
+separately, following `LayerPrefill::encode_jobs`.
 A barrier orders control dispatches that share a rank. Every wide job must
 match one validated binding generation. The batch tracks that token, the
 packed block, exception slice, selection word and individual input and

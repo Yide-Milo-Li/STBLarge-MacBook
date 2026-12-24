@@ -183,17 +183,21 @@ void guards(Expert &e, Expert &rival) {
     auto &v = e.jobs;
     auto &err = e.err;
     CommandBatch batch;
-    auto reject = [&](const char *field, uint32_t n = 64) {
+    auto reject = [&](const char *field, uint32_t n = 64, bool wide = true, bool missing = false) {
         checked(d.begin_batch(batch, err), err);
         // A failed encode must invalidate even a nonempty submission.
         rival.encode(batch, false);
-        const bool accepted = d.encode_wide_f11_group(batch, v.data(), n, e.buffers(), true, e.marker(), err);
+        const bool accepted = d.encode_wide_f11_group(batch, missing ? nullptr : v.data(), n, e.buffers(),
+                                                      wide, e.marker(), err);
         require(!accepted && err.field == field,
                 std::string("expected refusal in ") + field + ", got " + err.format());
         require(!d.commit(batch, err) && err.field == "batch", "submitted partial batch");
     };
-    reject("jobs", 0);
-    reject("jobs", 65);
+    for (bool wide : {false, true}) {
+        reject("jobs", 0, wide);
+        reject("jobs", 65, wide);
+        reject("jobs", 1, wide, true);
+    }
     const auto good = v.back();
     // Each changed view stays valid on its own. Only the comparison with the
     // first job can refuse it before the shader reads one expert for all.

@@ -6,13 +6,18 @@ namespace stbl::models::qwen4_moe::metal {
 
 using namespace stbl::metal::compute;
 
-bool plan_wide_f11(const Dispatcher &d, const ProjectionView *jobs, uint32_t count,
-                   KernelBuffer selected, WideF11Plan &plan, ComputeError &err) {
-    plan = WideF11Plan{};
+static bool check_job_range(const ProjectionView *jobs, uint32_t count, ComputeError &err) {
     if (!jobs || !count || count > kWideF11Jobs) {
         err = {"jobs", "expected 1..64 jobs of one expert"};
         return false;
     }
+    return true;
+}
+
+bool plan_wide_f11(const Dispatcher &d, const ProjectionView *jobs, uint32_t count,
+                   KernelBuffer selected, WideF11Plan &plan, ComputeError &err) {
+    plan = WideF11Plan{};
+    if (!check_job_range(jobs, count, err)) return false;
     const auto &v = jobs[0];
     constexpr auto shape = kQwen4RoutedShape;
     if (v.layout != WeightLayout::kF11K || v.expert_id >= shape.num_experts ||
@@ -71,6 +76,7 @@ bool plan_wide_f11(const Dispatcher &d, const ProjectionView *jobs, uint32_t cou
 
 bool encode_split_f11(const Dispatcher &d, CommandBatch &batch, const ProjectionView *jobs, uint32_t count,
                       const ProjectionBuffers &bufs, ComputeError &err) {
+    if (!check_job_range(jobs, count, err)) return false;
     for (uint32_t start = 0; start < count; start += 8) {
         const uint32_t n = std::min<uint32_t>(8, count - start);
         const ProjectionView *columns[8];
