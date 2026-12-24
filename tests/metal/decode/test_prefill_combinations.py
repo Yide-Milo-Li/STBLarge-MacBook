@@ -156,6 +156,22 @@ class Combinations(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "fused-reduce"):
                 arms.check_library(lib, ALL)
 
+    def test_parity_opens_with_the_reduction_shader(self):
+        # The engine loads the fused shader only if stbl_open sees the switch, and refuses to enable it later.
+        case = cases.cases("screen", 64)[0]
+        fused = arms.SWITCHES["fused-reduce"]
+        pairs = [dict(A=p["A"], B=p["B"]) for p in arms.matrix(ALL, 64)["pairs"]]
+        for selected in [None, *arms.SWITCHES, *pairs]:
+            with self.subTest(selected=selected):
+                opened = prefill_profile.environment(dict(case=case, arm="P"), selected, False, None)
+                calls = [cases.settings(case, arm, selected) for arm in ("control", "A", "B")]
+                needed = any(env.get(fused) == "1" for env in calls)
+                self.assertEqual(opened.get(fused) == "1", needed)
+                self.assertNotEqual(calls[0].get(fused), "1")
+                # Nothing else may differ from the forced chunked state.
+                self.assertEqual({k: v for k, v in opened.items() if k in calls[0] and k != fused},
+                                 {k: v for k, v in calls[0].items() if k != fused})
+
     def test_reject_ignored_or_missing_options(self):
         for name, budget in (("chunked", 1), ("layer", 0), ("pipeline", 0), (ALL, 2**64)):
             with self.assertRaises(ValueError):

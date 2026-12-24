@@ -2,7 +2,7 @@
 from pathlib import Path
 
 import run_suite_session as suite
-from prefill_arms import SWITCHES, arm_settings, pair
+from prefill_arms import SWITCHES, arm_settings, pair, switches
 
 ROOT = Path(__file__).resolve().parents[3]
 TRAIN = ROOT / "scripts/prompts_train.json"
@@ -68,6 +68,10 @@ def settings(case, arm, switch):
     if switch in (None, "batch-swiglu", "pipeline"):
         for key in ("fused-reduce", "direct-span"):
             del env[SWITCHES[key]]
+    elif arm == "P" and any("fused-reduce" in switches(name) for name in labels(switch).values()):
+        # The engine loads the reduction shader at open and refuses a later request without it.
+        # The worker sets the switch again for the control, A and B before each prefill.
+        env[SWITCHES["fused-reduce"]] = "1"
     return dict(STBL_DSPARK=str(int(case["mtp"])), STBL_MTP_DRAFTS="7", STBL_METAL_PREFETCH_FILL="0", **env)
 
 

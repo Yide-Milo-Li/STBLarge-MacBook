@@ -60,6 +60,8 @@ and the [profile runner's compiler and host settings](prefill-profile.md#run-a-s
 Use `screen` or `confirm` in place of `smoke`. Time the ordinary build in
 A/B then B/A order and repeat the full sequence in a second session.
 Parity compares both arms and forced chunked prefill within one open.
+If either arm uses `fused-reduce`, the worker opens with that switch on to
+load its shader, then sets it for each prefill call. The control turns it off.
 Only a chunked control gets the 15% comparison. Each case keeps its own
 input, context, MTP setting, repeat noise and first and steady decode windows.
 
