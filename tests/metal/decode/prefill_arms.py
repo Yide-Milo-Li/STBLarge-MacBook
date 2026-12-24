@@ -1,12 +1,17 @@
 """Explicit prefill settings shared by the ABI, capacity and application workers."""
 import argparse
 from itertools import combinations
+import re
 
 SWITCHES = {
     "batch-swiglu": "STBL_METAL_PREFILL_BATCH_SWIGLU",
     "pipeline": "STBL_METAL_PREFILL_PIPELINE",
     "fused-reduce": "STBL_METAL_PREFILL_FUSED_REDUCE",
     "direct-span": "STBL_METAL_PREFILL_DIRECT_SPAN",
+}
+LIMITS = {
+    "span-cap": "STBL_METAL_PREFILL_SPAN_CAP",
+    "short-tail": "STBL_METAL_PREFILL_SHORT_TAIL",
 }
 
 
@@ -15,11 +20,18 @@ def switches(arm):
         raise ValueError("expected a prefill arm name")
     if arm in ("chunked", "layer"):
         return ()
-    names = arm.split("+")
-    selected = tuple(k for k in SWITCHES if k in names)
-    if len(selected) != len(names):
-        raise ValueError(f"unknown, empty or duplicate prefill switch in {arm!r}")
-    return selected
+    selected = {}
+    for option in arm.split("+"):
+        name, sep, value = option.partition("=")
+        if name in LIMITS:
+            if not re.fullmatch(r"[1-9][0-9]{0,9}", value) or int(value) >= 2**32:
+                raise ValueError(f"expected a positive uint32 for {name}")
+        elif name not in SWITCHES or sep:
+            raise ValueError(f"unknown prefill switch in {arm!r}")
+        if name in selected:
+            raise ValueError(f"duplicate prefill switch {name}")
+        selected[name] = option
+    return tuple(selected[k] for k in (*SWITCHES, *LIMITS) if k in selected)
 
 
 def canonical(arm):
@@ -35,7 +47,8 @@ class Once(argparse.Action):
 
 def add_arm(parser, option="--arm"):
     parser.add_argument(option, type=canonical, action=Once,
-                        help="chunked, layer, or a '+' combination of " + ", ".join(SWITCHES))
+                        help="chunked, layer, or a '+' combination of " +
+                        ", ".join([*SWITCHES, *(k + "=N" for k in LIMITS)]))
 
 
 def pair(a, b):
@@ -78,18 +91,27 @@ def arm_settings(arm, budget):
             (arm == "chunked") != (budget == 0) or arm != canonical(arm)):
         raise ValueError("give a positive uint64 byte budget for a layer arm only")
     enabled = switches(arm)
-    return dict(STBL_METAL_LAYER_PREFILL=str(int(bool(budget))), STBL_METAL_LAYER_PREFILL_BYTES=str(budget),
-                **{key: str(int(name in enabled)) for name, key in SWITCHES.items()})
+    settings = dict(STBL_METAL_LAYER_PREFILL=str(int(bool(budget))), STBL_METAL_LAYER_PREFILL_BYTES=str(budget),
+                    **{key: str(int(name in enabled)) for name, key in SWITCHES.items()})
+    # Older captures have no limit keys. Leave those paths byte-for-byte unchanged.
+    for option in enabled:
+        name, _, value = option.partition("=")
+        if name in LIMITS:
+            settings[LIMITS[name]] = value
+    return settings
 
 
 def observed_settings(env):
-    return {k: env.get(k) for k in ("STBL_METAL_LAYER_PREFILL", "STBL_METAL_LAYER_PREFILL_BYTES", *SWITCHES.values())}
+    keys = ("STBL_METAL_LAYER_PREFILL", "STBL_METAL_LAYER_PREFILL_BYTES", *SWITCHES.values())
+    return {k: env.get(k) for k in keys} | {k: env[k] for k in LIMITS.values() if k in env}
 
 
 def check_library(path, arm):
     """Reject known incompatible builds early. Only the trace can demonstrate activation."""
     binary = path.read_bytes()
-    for name in switches(arm):
-        if SWITCHES[name].encode() not in binary:
+    variables = SWITCHES | LIMITS
+    for option in switches(arm):
+        name = option.partition("=")[0]
+        if variables[name].encode() not in binary:
             raise ValueError(f"library does not recognize the requested switch {name}")
     return SWITCHES["direct-span"].encode() in binary

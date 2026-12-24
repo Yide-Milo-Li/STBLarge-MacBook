@@ -150,9 +150,10 @@ def verify_pair(report, context, capacity, growth, *, arm=None):
                 sizes.get("span_budget", 0) != budget_bytes or
                 (budget_bytes and sizes["subtotal"] != sum(v for k, v in sizes.items() if k != "subtotal"))):
             raise ValueError(f"{mode}: inconsistent span budget")
-        validate_prefill(data.get("prefill"), context - WIDTH, capacity, budget_bytes)
+        settings = arm_settings(arm, budget_bytes) if arm else None
+        validate_prefill(data.get("prefill"), context - WIDTH, capacity, budget_bytes, settings)
         if arm:
-            if not data.get("prefill") or data["prefill_settings"] != arm_settings(arm, budget_bytes):
+            if not data.get("prefill") or data["prefill_settings"] != settings:
                 raise ValueError("missing or changed explicit prefill settings")
         elif "prefill_settings" in data:
             raise ValueError("unexpected experimental prefill settings")
@@ -291,9 +292,10 @@ def run_probe(args, report, row, sample, growth):
         return reason
     try:
         measured = json.loads(stdout)
-        validate_prefill(measured.get("prefill"), row["positions"] - WIDTH, row["capacity"], case["layer_prefill_bytes"])
-        if "arm" in case and (not measured.get("prefill") or
-                              measured["prefill_settings"] != arm_settings(case["arm"], case["layer_prefill_bytes"])):
+        budget_bytes = case["layer_prefill_bytes"]
+        settings = arm_settings(case["arm"], budget_bytes) if "arm" in case else None
+        validate_prefill(measured.get("prefill"), row["positions"] - WIDTH, row["capacity"], budget_bytes, settings)
+        if "arm" in case and (not measured.get("prefill") or measured["prefill_settings"] != settings):
             return "invalid_result"
         if not check_cache(row, measured, args.expect_default) or not check_result(row, measured):
             return "invalid_result"

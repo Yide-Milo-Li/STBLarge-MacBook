@@ -47,7 +47,7 @@ def validate_prefill(pf, case, opened, env, model, cold):
     digest(pf["logits"])
     span = pf["stats"]
     require(span and span["parallel_crc"] == opened["parallel_crc"], "missing statistics or CRC changed")
-    capacity_probe.validate_prefill(span, case["n"], opened["slots"], int(env["STBL_METAL_LAYER_PREFILL_BYTES"]))
+    capacity_probe.validate_prefill(span, case["n"], opened["slots"], int(env["STBL_METAL_LAYER_PREFILL_BYTES"]), env)
     counter_delta(pf, cold=cold)
     tiles = span["spans"] or (case["n"] + 7) // 8
     k = model["layers"] * model["top_k"]

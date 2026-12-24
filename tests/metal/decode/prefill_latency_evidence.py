@@ -54,7 +54,7 @@ def checked_turn(turn, settings, mock, policies):
             require(stats is None, "mock cannot provide Metal counters")
         else:
             slots = count(stats["slots"], 1)
-            validate_prefill(stats, n, slots, int(settings["STBL_METAL_LAYER_PREFILL_BYTES"]) if n > 8 else 0)
+            validate_prefill(stats, n, slots, int(settings["STBL_METAL_LAYER_PREFILL_BYTES"]) if n > 8 else 0, settings)
             policies.add((slots, stats["parallel_crc"]))
     require(cursor - turn["cached_tokens"] == count(turn["new_tokens"]) and
             total - cursor == count(turn["unfed_tokens"]), "wrong cached or new token count")

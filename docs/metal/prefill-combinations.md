@@ -22,7 +22,7 @@ python3 -B "$tests/prefill_compare.py" matrix
 python3 -B "$tests/test_prefill_combinations.py"
 ```
 
-The matrix lists 17 arms and 59 distinct pairs. Each pair gives the
+The default matrix lists 17 arms and 59 distinct pairs. Each pair gives the
 [profile](prefill-profile.md) arguments. Each arm gives the corresponding
 capacity and application arguments. Select a smaller set with
 `matrix --arm batch-swiglu+pipeline`. The matrix generator launches no workers.
@@ -36,6 +36,27 @@ incremental effect of one switch, remove just that switch from the candidate
 and use the resulting arm as the control. For example, the commands below
 measure what pipeline adds to batch SwiGLU. The original `--switch pipeline`
 compares pipeline alone with layer. Keep the budget sweep separate.
+
+## Separate the span schedule from the computation
+
+Add `span-cap=N` or `short-tail=N` to an explicit arm. Use a positive decimal
+position count through 4294967295 without leading zeros. Omit a limit to
+disable it. The workers clear inherited settings and record the requested
+limits in each call. For a 4,096-token screen at 64 MiB, try these pairs.
+
+| Question | `--against` | `--arm` |
+| --- | --- | --- |
+| How does packed SwiGLU perform at a common cap? | `span-cap=776` | `batch-swiglu+span-cap=776` |
+| What does a shorter final span cost with packing enabled? | `batch-swiglu` | `batch-swiglu+short-tail=64` |
+
+Check the actual capacities before attributing a difference to packing.
+The byte budget can bind first. The final span has
+`positions - (spans - 1) * span_capacity` tokens. A tail target can add
+one layer pass or leave the schedule unchanged if no aligned split works.
+The checker rejects a capacity above the cap and a missed target reachable
+in one extra pass. Compare first and steady decode misses alongside prefill
+time. See the [span planner](../../stbl/models/qwen4_moe/metal/prefill_storage.h)
+for the layout costs.
 
 ## Collect and verify one pair
 

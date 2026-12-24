@@ -173,6 +173,49 @@ class Combinations(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cases.schedule(dict(mode="time", switch=switch, arms=PAIR, mib=64, matrix=matrix))
 
+    def test_span_limits(self):
+        cap = "STBL_METAL_PREFILL_SPAN_CAP"
+        tail = "STBL_METAL_PREFILL_SHORT_TAIL"
+        name = "batch-swiglu+span-cap=776+short-tail=64"
+        self.assertEqual(arms.canonical("short-tail=64+span-cap=776+batch-swiglu"), name)
+        for bad in ("span-cap", "span-cap=0", "short-tail=01", "span-cap=4294967296", "short-tail=-1",
+                    "span-cap=1_000", "span-cap=64+span-cap=16", "short-tail=1+short-tail=1", "pipeline=1"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                arms.canonical(bad)
+        self.assertEqual(arms.canonical("short-tail=4294967295"), "short-tail=4294967295")
+        with self.assertRaises(ValueError):
+            arms.pair("span-cap=776", "batch-swiglu+span-cap=1080")
+        pair = arms.pair("batch-swiglu+span-cap=776", name)
+        case = cases.cases("screen", 64)[0]
+        with patch.dict(os.environ, {cap: "128", tail: "12"}):
+            for arm, expected in (("P", {}), ("control", {}), ("A", {cap: "776"}), ("B", {cap: "776", tail: "64"})):
+                env = prefill_profile.environment(dict(case=case, arm=arm), pair, False, None)
+                self.assertEqual({k: env[k] for k in (cap, tail) if k in env}, expected)
+                settings = arms.arm_settings(pair.get(arm, "chunked"), BUDGET if arm in pair else 0)
+                self.assertEqual(arms.observed_settings(env), settings)
+        with TemporaryDirectory() as tmp:
+            lib = Path(tmp) / "library"
+            lib.write_text(" ".join([*arms.SWITCHES.values(), cap]))
+            with self.assertRaisesRegex(ValueError, "short-tail"):
+                arms.check_library(lib, name)
+        for row in arms.matrix(name, 64)["pairs"]:
+            self.assertEqual(arms.pair(row["A"], row["B"]), {k: row[k] for k in "AB"})
+
+    def test_span_evidence(self):
+        def check(n, capacity, name):
+            stats = dict(span_capacity=capacity, spans=(n + capacity - 1) // capacity,
+                         span_bytes=123456, slots=4608, parallel_crc=0)
+            capacity_probe.validate_prefill(stats, n, 4608, BUDGET, arms.arm_settings(name, BUDGET))
+
+        check(4096, 776, "batch-swiglu+span-cap=776")
+        check(4096, 1016, "batch-swiglu+short-tail=64")
+        check(33, 16, "span-cap=24+short-tail=1")
+        check(128, 128, "short-tail=1")  # No tile-aligned split leaves a single position.
+        with self.assertRaisesRegex(ValueError, "span cap"):
+            check(4096, 1080, "batch-swiglu+span-cap=776")
+        with self.assertRaisesRegex(ValueError, "tail"):
+            check(4096, 1080, "batch-swiglu+short-tail=64")
+
     def test_no_ambient_settings(self):
         case = cases.cases("screen", 64)[0]
         with patch.dict(os.environ, dict.fromkeys(arms.SWITCHES.values(), "1"), STBL_METAL_PREFILL_TRACE_FILE="old"):
@@ -273,9 +316,11 @@ class Combinations(unittest.TestCase):
             checker.path_trace(summary, env, 17, 17, dict(layers=4, top_k=4), 40, True)
 
     def test_capacity_child(self):
-        case = dict(arm=ALL, layer_prefill_bytes=BUDGET, context=64, capacity=80, mtp=True, prefetch_fill=False)
-        expected = arms.arm_settings(ALL, BUDGET)
-        with (patch.dict(os.environ, dict.fromkeys(arms.SWITCHES.values(), "0")),
+        case = dict(arm=ALL + "+span-cap=32", layer_prefill_bytes=BUDGET, context=64, capacity=80, mtp=True,
+                    prefetch_fill=False)
+        expected = arms.arm_settings(case["arm"], BUDGET)
+        with (patch.dict(os.environ, dict.fromkeys(arms.SWITCHES.values(), "0"),
+                         STBL_METAL_PREFILL_SPAN_CAP="16", STBL_METAL_PREFILL_SHORT_TAIL="1"),
               patch.object(capacity_probe, "bind") as bind, patch.object(capacity_probe, "exercise", return_value={})):
             bind.return_value.stbl_open.side_effect = lambda *_: arms.observed_settings(os.environ)
             data = capacity_probe.probe("mock", "fixture", [0], case)
@@ -332,14 +377,14 @@ class Combinations(unittest.TestCase):
               patch.object(app, "sample", return_value=pre["end"]), patch.dict(os.environ, MTL_HUD_ENABLED="1",
               STBL_METAL_PREFILL_TRACE_FILE="old", STBL_METAL_PREFILL_DIRECT_SPAN="1")):
             args = SimpleNamespace(root=Path(tmp), ckpt="fixture", lib="library", prompt="text", ctx=8192,
-                                   mock=False, mtp=1, layer_bytes=BUDGET, arm=BASE, lock=123)
+                                   mock=False, mtp=1, layer_bytes=BUDGET, arm=BASE + "+short-tail=64", lock=123)
             for name in ("run", "http-json"):
                 # Stop at the OS boundary so this exercises native launch arguments even on Linux.
                 with patch.object(app.subprocess, "Popen", side_effect=OSError) as start, self.assertRaises(OSError):
                     with app.launch(args, dict(runs=[]), name):
                         pass
                 env = start.call_args.kwargs["env"]
-                self.assertEqual(arms.observed_settings(env), arms.arm_settings(BASE, BUDGET))
+                self.assertEqual(arms.observed_settings(env), arms.arm_settings(args.arm, BUDGET))
                 self.assertEqual(env["STBL_DSPARK"], "1")
                 self.assertNotIn("MTL_HUD_ENABLED", env)
                 self.assertNotIn("STBL_METAL_PREFILL_TRACE_FILE", env)
