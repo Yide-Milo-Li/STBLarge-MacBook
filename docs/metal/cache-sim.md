@@ -156,6 +156,84 @@ misses of each. It leaves out hints.
 
 Neither takes the options above. Without `--json` they print their report.
 
+### Qwen4 layer-wise prefill and decode
+
+The standalone [cache_replay](../../stbl/models/qwen4_moe/metal/reference/cache_replay.cpp)
+compares prompt schedules and retention rules on the same ordered routes.
+Run it on Linux or WSL without weights or a GPU.
+
+```sh
+make -j2 -C stbl/metal/cache tools cache-replay
+B=stbl/build/metal/cache
+$B/trace_tool synth --out example.trace --shape 40,256,8 --prefill 4096 --decode 256 --seed 49
+$B/cache_replay --trace example.trace --capacities 4096,4608,5120 --spans 776,1080 --json example.json
+make -j2 -C stbl/metal/cache test-cache-replay test-cache-replay-sanitize
+```
+
+**Input.** Supply one [RouteTrace v1 or v2](route-trace.md#format) starting
+at position zero. The header splits a complete prompt of at least nine
+positions from its continuation. Each record gives the ranked IDs of every
+main layer. The reader checks positions, kinds, IDs and CRC. With v2 tokens,
+each decode input must match the preceding prediction, including the first.
+The tool cannot infer MTP, prefix restores or call boundaries from these IDs.
+Use a single fresh prompt and ordinary main-model steps. The report assumes
+no MTP, prefetch or other cache users and ignores any look-ahead scores.
+Histograms and draft logs cannot supply this sequence.
+
+**Schedules.** Each capacity gets a cold decode control, a one-position
+prompt control and the eight-position chunked control. Chunked forwards
+acquire the union in first-use order. The [layer pass](device-prefill.md)
+visits all layers in each span, including a short final span. For each
+layer it schedules residents first, then misses. Within each set it sorts
+by decreasing use count and ascending ID. A lease protects all hits before
+admitting misses. LRU follows acquisition order.
+
+The example shows the default slot and span lists. Use measured span caps
+in positions. A cap above the prompt length clips to it. A split cap must
+be a multiple of eight above eight. Each slot count must fit the main
+catalog and cover `--pinned-routes` (default 2) times the acquisition
+limit `min(experts, 8 * top_k)`. With drafts off, the engine loads the
+whole catalog at open when the slots hold it and then never misses. At that
+size the replay still starts empty and counts each expert's first use as a
+miss.
+
+The layer pool (`--pool`) defaults to all experts in one layer.
+`--pipeline off|on|both` defaults to both. Sequential leases can use the
+pool up to the acquisition limit. Overlap halves the pool per lease,
+rounding down, and acquires the next batch before releasing the current
+one. A single route set or pool slot forces sequential execution.
+
+**Retention.** Each layer schedule runs four times from empty. Only `lru`
+models the current cache. The other runs change which unpinned key to evict
+as each group is acquired. `recency` keeps the latest logical uses by
+(position, layer, rank). `frequency` counts uses and `tail` sums their
+one-based prompt positions. Both keep higher scores, break ties by logical
+recency and remember counts across evictions. They use only prompt routes.
+This `tail` is not the simulator's [policy](#the-model) of the same name.
+At the boundary each run carries its resident keys and eviction order into
+ordinary single-step LRU. No extra reads restore discarded keys.
+
+**Output.** JSON on stdout or in `--json FILE` uses schema
+`qwen4-cache-replay` version 1. The trace summary includes the CRC32C of
+all packed little-endian IDs without padding. Each run records the requested
+and effective span and pipeline settings, lease width, and three windows.
+`prefill` starts empty. `first_decode` and `steady_decode` cover consecutive
+128-step windows without a reset. For shorter traces set both lengths
+explicitly, for example `--first 16 --steady 8`. Insufficient records fail.
+The report counts unused trailing records separately.
+
+- Each window gives its zero-based start, tokens, spans (forwards for
+  controls and decode), rank pairs, lookups, hits, misses, evictions,
+  lease counts, peak union and peak simultaneous slot reservations.
+  `layers` gives lookups and misses in layer order. `read_bytes` charges
+  one slot per miss (`--slot-bytes`, default 4,374,528).
+- `resident_by_layer` counts slots at the end of the prompt. `resident_lru`
+  lists their keys (`layer * experts + id`) from first to last to evict.
+
+The tests compare hand examples and seeded runs with a separate victim
+scan. Synthetic runs check the mechanics only. The replay assumes successful
+loads and releases. It cannot measure wait time, memory pressure or speed.
+
 ### Exit status and refusals
 
 Exit status: 0 done, 1 refused, 2 bad usage.
