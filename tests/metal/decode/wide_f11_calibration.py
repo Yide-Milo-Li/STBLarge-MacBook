@@ -117,6 +117,8 @@ def price(cells):
     for width in WIDTHS:
         # One replay price covers every reachable occupancy of this kernel.
         # Check each tail the price could win against the original split.
+        # Always check the full tile. The planner can place it ahead of a
+        # cheaper tail even where the tile alone would not beat its split.
         group = cells[width // 2:width]
         cost = max(c["gpu_ns"] for c in group)
         for cell in group:
@@ -125,7 +127,7 @@ def price(cells):
             if noisy(cell):
                 withheld[str(width)] = f"noisy at {n} jobs"
                 break
-            if cost < split and not all(cell[k]["clears_noise"] for k in ("gpu", "wall")):
+            if (n == width or cost < split) and not all(cell[k]["clears_noise"] for k in ("gpu", "wall")):
                 withheld[str(width)] = f"gain did not clear repeat noise at {n} jobs"
                 break
         else:

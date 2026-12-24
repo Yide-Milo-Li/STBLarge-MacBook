@@ -146,6 +146,18 @@ class Calibration(unittest.TestCase):
                 self.assertEqual(set(row), {"control", "32", "64"})
                 self.assertIn("11 jobs", withheld["16"])
 
+    def test_full_tile_ahead_of_a_tail(self):
+        # Seven columns can cost more than eight. A 16 then beats the split at
+        # 15 jobs and ties it at 16, yet the planner puts a full 16 before a tail.
+        cells = deepcopy(self.report["results"][0]["cells"])
+        cells[6]["gpu_ns"] = 1200
+        for cell in cells[8:16]:
+            cell["gpu_ns"] = 2 * cells[7]["gpu_ns"]
+        cells[15]["gpu"]["clears_noise"] = False
+        row, withheld = cal.price(cells)
+        self.assertEqual(set(row), {"control", "32", "64"})
+        self.assertIn("16 jobs", withheld["16"])
+
     def test_noisy_capture(self):
         # Corrupt one slot of a scalar control and one masked 32. Other
         # projections and bindings must retain their independent prices.

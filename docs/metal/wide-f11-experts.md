@@ -211,9 +211,11 @@ Replay adds dispatch costs, so the tool prices single dispatches in GPU
 nanoseconds. Summing wall times would charge a separate command buffer
 and wait for every piece. Each control costs its median rounded down.
 A width costs the largest median across its full tile and all reachable
-masked tails, rounded up. Wherever that price would beat the control split,
-both GPU and wall time must improve in every pair and their median gains
-must exceed their respective noise. Otherwise the width drops out.
+masked tails, rounded up. On the full tile, and wherever that price would
+beat the control split, both GPU and wall time must improve in every pair
+and their median gains must exceed their respective noise. Otherwise the
+width drops out. The full tile always counts because the planner can put it
+ahead of a cheaper tail, even at a price that only ties its own split.
 The original planner keeps control on ties or missing rows.
 
 Only a fresh native run can issue `costs.json`. The check target recomputes
