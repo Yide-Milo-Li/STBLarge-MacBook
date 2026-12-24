@@ -1,6 +1,7 @@
 """Verify prefill artifacts and recompute comparisons without loading the engine or checkpoint."""
 import argparse
 from collections import Counter
+from fractions import Fraction
 import json
 import math
 from pathlib import Path
@@ -279,10 +280,22 @@ def baseline(plan):
     return labels(selection(plan))["A"]
 
 
+def paired_changes(seconds):
+    """Compare decimal ABBA times exactly at the noise and gain thresholds."""
+    values = [Fraction(str(t)) for t in seconds]
+    a = [t for i, t in enumerate(values) if i % 4 in (0, 3)]
+    b = [t for i, t in enumerate(values) if i % 4 in (1, 2)]
+    changes = [y / x - 1 for x, y in zip(a, b, strict=True)]
+    return changes, max((max(t) - min(t)) / median(t) for t in (a, b))
+
+
 def comparison(seconds, n, control="chunked"):
     require(len(seconds) in (4, 8), "expected one or two ABBA sequences")
     a = [s for i, s in enumerate(seconds) if i % 4 in (0, 3)]
     b = [s for i, s in enumerate(seconds) if i % 4 in (1, 2)]
+    changes, spread = paired_changes(seconds)
+    faster, gain = max(changes) < 0, -median(changes)
+    # Preserve the numeric fields of archived summaries. Use exact ratios for decisions.
     gains = [1 - y / x for x, y in zip(a, b)]
     noise = max((max(t) - min(t)) / median(t) for t in (a, b))
 
@@ -292,9 +305,9 @@ def comparison(seconds, n, control="chunked"):
                     saving_needed_s={str(r): m - n / r for r in (50, 100, 200)})
 
     return dict(A=stats(a), B=stats(b), gains=gains, median_gain=median(gains), noise=noise,
-                faster_both=min(gains) > 0, clears_noise=min(gains) > 0 and median(gains) > noise,
+                faster_both=faster, clears_noise=faster and gain > spread,
                 # The rule for a new default needs chunked prefill as its control.
-                meets_15_percent=min(gains) > 0 and median(gains) >= .15 if control == "chunked" else None,
+                meets_15_percent=faster and gain >= Fraction(15, 100) if control == "chunked" else None,
                 meets_50_tokens_s=n / median(b) >= 50)
 
 

@@ -272,10 +272,18 @@ class Combinations(unittest.TestCase):
         check(4096, 1016, "batch-swiglu+short-tail=64")
         check(33, 16, "span-cap=24+short-tail=1")
         check(128, 128, "short-tail=1")  # No tile-aligned split leaves a single position.
+        check(16, 16, "short-tail=8")  # An eight-position span would force chunked prefill.
         with self.assertRaisesRegex(ValueError, "span cap"):
             check(4096, 1080, "batch-swiglu+span-cap=776")
         with self.assertRaisesRegex(ValueError, "tail"):
             check(4096, 1080, "batch-swiglu+short-tail=64")
+
+    def test_profile_rejects_ignored_span_cap(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            session(path, "time", "a", pair=arms.pair(BASE, BASE + "+span-cap=16"))
+            with self.assertRaisesRegex(ValueError, "span cap"):
+                checker.check(path)
 
     def test_no_ambient_settings(self):
         case = cases.cases("screen", 64)[0]
@@ -412,6 +420,12 @@ class Combinations(unittest.TestCase):
                 capacity_scan.verify_pair(report, 32768, 4096, suite.growth)
         a, b = reports
         self.assertEqual(compare.compare_capacity(a, b, 32768, 4096)["activation"], "unverified")
+        uncapped = deepcopy(b)
+        uncapped["arm"] = ALL + "+span-cap=16"
+        for row in uncapped["runs"]:
+            row["measured"]["prefill_settings"] = arms.arm_settings(uncapped["arm"], 384 << 20)
+        with self.assertRaisesRegex(ValueError, "span cap"):
+            capacity_scan.verify_pair(uncapped, 32768, 4096, suite.growth, arm=uncapped["arm"])
         missing = [deepcopy(r) for r in reports]
         for report in missing:
             del report["build"]["shaders"]["kernels_qwen4_prefill_reduce.metal"]
@@ -510,6 +524,12 @@ class Combinations(unittest.TestCase):
                         call["metal"].update(spans=1, span_capacity=call["length"], span_bytes=1024)
         data = latency.compare(reports)
         self.assertEqual(len(data["results"][0]["ttft_s"]["gains"]), 2)
+        uncapped = deepcopy(reports[1]["runs"][0]["turns"][0])
+        capped = arms.arm_settings(ALL + "+span-cap=16", BUDGET)
+        for call in uncapped["calls"]:
+            call["prefill_settings"] = capped
+        with self.assertRaisesRegex(ValueError, "span cap"):
+            latency.checked_turn(uncapped, capped, False, set())
         missing = deepcopy(reports)
         for report in missing:
             report["build"]["shaders"].pop("kernels_qwen4_prefill_reduce.metal", None)
