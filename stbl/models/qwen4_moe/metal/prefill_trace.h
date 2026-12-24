@@ -12,6 +12,7 @@
 #include <string>
 
 #include "models/qwen4_moe/metal/decoder.h"
+#include "models/qwen4_moe/metal/prefill_batch.h"
 
 namespace stbl::models::qwen4_moe::metal {
 
@@ -59,9 +60,25 @@ struct PrefillTrace {
     // the previous dispatch counts if a binding forces a rebuild.
     void begin() {
         stages.clear();
+        pending_jobs = pending_runs = 0;
         first = 0;
         stage = mtp ? "mtp" : "fold";
         start = Clock::now();
+    }
+    // Slot numbers are local to one lease. A full batch can also cut a
+    // single expert in two. Neither boundary can be crossed by a projection.
+    void expert_runs(const std::vector<PrefillJob> &jobs, size_t count, uint32_t top_k, size_t layers) {
+        if (mtp || pending_jobs || !top_k || top_k > kMaxRoutedExperts || !layers ||
+            !count || count > jobs.size() || count > kForwardWidth * top_k)
+            throw std::runtime_error("invalid routed trace batch");
+        for (size_t j = 0; j < count; ++j) {
+            if (jobs[j].pair.rank >= top_k) throw std::runtime_error("invalid routed trace rank");
+            if (!j || jobs[j].slot != jobs[j - 1].slot) runs[pending_runs++] = 0;
+            ++runs[pending_runs - 1];
+        }
+        pending_jobs = count;
+        run_top_k = top_k;
+        run_layers = layers;
     }
     void mark(const Batch &batch, const char *next) {
         // Host work before a stage's first dispatch, such as a lease check, belongs
@@ -88,14 +105,34 @@ struct PrefillTrace {
         }
         file << "{\"kind\":\"" << (kind ? kind : "empty") << "\",\"dispatches\":" << dispatches
              << ",\"gpu_us\":" << gpu << ",\"encode_us\":" << encode << ",\"commit_us\":" << commit
-             << ",\"wait_us\":" << wait << "}\n";
+             << ",\"wait_us\":" << wait;
+        // Only completed submissions reach here. begin() discards a stale
+        // binding attempt before the decoder rebuilds either projection.
+        if (pending_jobs) {
+            file << ",\"expert_jobs\":" << pending_jobs << ",\"expert_runs\":[";
+            for (size_t i = 0; i < pending_runs; ++i) file << (i ? "," : "") << runs[i];
+            file << ']';
+            run_jobs += pending_jobs;
+            run_count += pending_runs;
+            ++run_batches;
+        }
+        file << "}\n";
     }
     void finish(uint32_t readers) {
+        if (spans) {
+            uint64_t routed = 0;
+            for (auto n : by_expert) routed += n;
+            if (!run_jobs || run_jobs != routed || run_batches != routed_batches ||
+                run_jobs != uint64_t(positions) * run_top_k * run_layers)
+                throw std::runtime_error("incomplete routed trace");
+        }
         file << "{\"positions\":" << positions << ",\"spans\":" << spans << ",\"tiles\":" << tiles
              << ",\"readers\":" << readers << ",\"copies_bytes\":" << copies << ",\"retries\":" << retries
              << ",\"direct_span_tiles\":" << direct_span_tiles
-             << ",\"routed_batches\":" << routed_batches
-             << ",\"ahead_leases\":" << ahead_leases << ",\"deferred_leases\":" << deferred_leases
+             << ",\"routed_batches\":" << routed_batches;
+        if (spans) file << ",\"expert_run_count\":" << run_count << ",\"expert_run_jobs\":" << run_jobs
+                        << ",\"expert_top_k\":" << run_top_k << ",\"expert_layers\":" << run_layers;
+        file << ",\"ahead_leases\":" << ahead_leases << ",\"deferred_leases\":" << deferred_leases
              << ",\"row_wait_us\":" << row_wait << ",\"slot_wait_us\":" << slot_wait
              << ",\"lookup_us\":" << lookup << ",\"route_us\":" << selection - qsa
              << ",\"qsa_select_us\":" << qsa << ",\"head_scan_us\":" << scan
@@ -124,6 +161,9 @@ struct PrefillTrace {
     bool mtp = false;
     uint64_t copies = 0, tiles = 0, spans = 0, retries = 0, flushed = 0, routed_batches = 0;
     uint64_t ahead_leases = 0, deferred_leases = 0, direct_span_tiles = 0;
+    uint32_t runs[kForwardWidth * kMaxRoutedExperts]{}, run_top_k = 0;
+    size_t pending_jobs = 0, pending_runs = 0, run_layers = 0;
+    uint64_t run_jobs = 0, run_count = 0, run_batches = 0;
     double row_wait = 0, slot_wait = 0, lookup = 0, selection = 0, scan = 0, qsa = 0, flush = 0;
     std::map<uint32_t, uint64_t> groups;
     std::vector<uint64_t> by_expert;

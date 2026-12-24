@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -10,6 +11,7 @@
 
 #include "metal/compute/benchmark_lock.h"
 #include "models/qwen4_moe/metal/wide_f11/wide_f11_projection.h"
+#include "models/qwen4_moe/metal/wide_f11/wide_f11_replay.h"
 #include "routed_fixtures.h"
 
 using namespace stbl::metal::compute;
@@ -37,7 +39,8 @@ struct Expert {
     ComputeError err;
     uint32_t count;
 
-    Expert(Dispatcher &dispatcher, bool down, ExceptionBindingMode mode, uint32_t n, uint32_t id = 0)
+    Expert(Dispatcher &dispatcher, bool down, ExceptionBindingMode mode, uint32_t n, uint32_t id = 0,
+           bool compact = false)
         : d(dispatcher), jobs(n), count(n) {
         const int rows = down ? 2048 : 1024, k = down ? 512 : 2048;
         const uint64_t offset = 16, base = 13 + 4 * id;
@@ -66,8 +69,12 @@ struct Expert {
         // Independent source and destination permutations, with holes between
         // vectors. Put a non-word-aligned BF16 destination beside the FP32 trace.
         const uint64_t in_stride = 2 * k + 16, out_stride = 6 * rows + 16;
-        const uint64_t outputs = 32 + 64 * in_stride;
-        initial.assign(outputs + 64 * out_stride, 0xa5);
+        // Replaying many sparse runs would reset and check 64 columns for
+        // each one. Both odd strides permute any power-of-two capacity.
+        uint32_t capacity = compact ? 1 : kWideF11Jobs;
+        while (capacity < n) capacity *= 2;
+        const uint64_t outputs = 32 + capacity * in_stride;
+        initial.assign(outputs + capacity * out_stride, 0xa5);
         checked(d.alloc_shared(initial.size(), work, err), err);
         for (uint32_t i = 0; i < n; ++i) {
             auto &v = jobs[i];
@@ -81,8 +88,8 @@ struct Expert {
             v.exception_mode = mode;
             v.exception_base = base;
             v.exception_length = binding.exception_length;
-            v.input = work.slice(32 + ((37 * i + 5) % 64) * in_stride, k * 2);
-            const auto rank_index = (11 * i + 7) % 64;
+            v.input = work.slice(32 + ((37 * i + 5) % capacity) * in_stride, k * 2);
+            const auto rank_index = (11 * i + 7) % capacity;
             v.route_rank = rank_index % 8;
             const auto dst = outputs + rank_index * out_stride;
             v.output_bf16 = work.slice(dst + 2, rows * 2);
@@ -108,7 +115,7 @@ struct Expert {
     void bind(F11KBlockCheck check = F11KBlockCheck::kRecords) {
         checked(d.bind_f11_k_block(weights, binding, check, err), err);
     }
-    KernelBuffer marker() { return {&work, work.slice(4, 4), true}; }
+    KernelBuffer marker(uint32_t piece = 0) { return {&work, work.slice(4 + 4 * piece, 4), true}; }
     ProjectionBuffers buffers() {
         const auto flags = jobs[0].output_flags;
         return {&weights, &exceptions, &work, flags & kOutputBf16 ? &work : nullptr, flags & kOutputF32 ? &work : nullptr};
@@ -117,14 +124,30 @@ struct Expert {
     void encode(CommandBatch &batch, bool wide) {
         checked(d.encode_wide_f11_group(batch, jobs.data(), count, buffers(), wide, marker(), err), err);
     }
+    void encode(CommandBatch &batch, const replay::Plan &plan) {
+        uint32_t first = 0;
+        for (uint32_t i = 0; i < plan.size; ++i) {
+            const auto piece = plan.pieces[i];
+            require(piece.jobs && piece.jobs <= count - first, "invalid replay piece");
+            checked(d.encode_wide_f11_group(batch, jobs.data() + first, piece.jobs, buffers(), piece.width != 0,
+                                             marker(i), err), err);
+            first += piece.jobs;
+        }
+        require(first == count, "missing replay tail");
+    }
     uint32_t tile(bool wide) const {
         return !wide || count <= 8 ? 0 : count <= 16 ? 16 : count <= 32 ? 32 : 64;
     }
-    void verify(bool wide) {
+    void verify(bool wide, const replay::Plan *plan = nullptr) {
         const auto *actual = static_cast<uint8_t *>(work.contents());
         auto expected = initial;
-        if (const uint32_t selected = tile(wide)) std::memcpy(expected.data() + 4, &selected, 4);
-        require(!std::memcmp(expected.data() + 4, actual + 4, 4), "wrong kernel selection");
+        // Give every wide piece a separate GPU witness. A later tail must
+        // not hide an earlier dispatch that ran at the wrong width.
+        for (uint32_t i = 0; i < (plan ? plan->size : 1); ++i) {
+            const auto selected = plan ? plan->pieces[i].width : tile(wide);
+            if (selected) std::memcpy(expected.data() + marker(i).slice.offset_bytes, &selected, 4);
+        }
+        require(!std::memcmp(expected.data(), actual, 32), "wrong kernel selection");
         for (uint32_t i = 0; i < count; ++i) {
             const auto &v = jobs[i];
             const auto check = [&](BufferSlice s, const char *what) {
@@ -148,20 +171,25 @@ struct Workload {
     std::vector<std::unique_ptr<Expert>> experts;
     explicit Workload(Dispatcher &dispatcher) : d(dispatcher) {}
 
-    GemvTiming run(bool wide) {
+    GemvTiming run(bool wide, const replay::Plans *plans = nullptr) {
         ComputeError err;
         CommandBatch batch;
         GemvTiming timing;
         uint32_t dispatches = 0;
         for (auto &e : experts) {
+            if (!e->count) continue;
             e->reset();
-            dispatches += e->tile(wide) ? 1 : (e->count + 7) / 8;
+            dispatches += plans ? (*plans)[e->count].dispatches() : (e->tile(wide) ? 1 : (e->count + 7) / 8);
         }
 #ifndef STBL_WIDE_F11_SIM
         const auto start = std::chrono::steady_clock::now();
 #endif
         checked(d.begin_batch(batch, err), err);
-        for (auto &e : experts) e->encode(batch, wide);
+        for (auto &e : experts) {
+            if (!e->count) continue;
+            if (plans && (*plans)[e->count].pieces[0].width) e->encode(batch, (*plans)[e->count]);
+            else e->encode(batch, wide);
+        }
 #ifndef STBL_WIDE_F11_SIM
         const auto encoded = std::chrono::steady_clock::now();
 #endif
@@ -173,10 +201,149 @@ struct Workload {
         timing.wall_seconds = std::chrono::duration<double>(done - start).count();
 #endif
         require(timing.dispatches == dispatches, "wrong dispatch count");
-        for (auto &e : experts) e->verify(wide);
+        for (auto &e : experts)
+            if (e->count) e->verify(wide, plans ? &(*plans)[e->count] : nullptr);
         return timing;
     }
 };
+
+// The Python reader spools one validated prompt. Keep only the largest
+// fixture needed at each run index, even for a trace with many layers.
+struct ReplayInput {
+    using Counts = std::array<uint32_t, kWideF11Jobs>;
+    std::ifstream in;
+    std::streampos start;
+    replay::Costs costs[4];
+    Counts capacity{};
+    std::array<uint64_t, kWideF11Jobs + 1> frequency{};
+
+    uint64_t read(uint64_t limit) {
+        uint64_t n;
+        require(bool(in >> n) && n <= limit, "invalid replay workload");
+        return n;
+    }
+
+    explicit ReplayInput(const char *path) : in(path) {
+        for (auto &row : costs) for (auto &v : row) v = read(INT32_MAX);
+        start = in.tellg();
+        visit([&](const Counts &counts) {
+            for (size_t i = 0; i < counts.size() && counts[i]; ++i) {
+                capacity[i] = std::max(capacity[i], counts[i]);
+                ++frequency[counts[i]];
+            }
+        });
+    }
+
+    template<class F>
+    void visit(F submit) {
+        in.clear();
+        in.seekg(start);
+        uint64_t batches = 0, runs = 0, jobs = 0;
+        while (const auto count = read(kWideF11Jobs)) {
+            Counts counts{};
+            const auto size = read(count);
+            uint32_t sum = 0;
+            for (size_t i = 0; i < size; ++i) {
+                counts[i] = read(count);
+                require(counts[i] > 0, "empty replay run");
+                sum += counts[i];
+            }
+            require(sum == count, "wrong replay job count");
+            ++batches;
+            runs += size;
+            jobs += count;
+            submit(counts);
+        }
+        require(batches && read(batches) == batches && read(runs) == runs && read(jobs) == jobs &&
+                (in >> std::ws).eof(), "wrong replay totals");
+    }
+};
+
+// Probe on a fresh, uncommitted batch. The native pipeline's thread limit
+// may be lower than the device limit. Never retry a partially encoded replay.
+bool supports(Expert &expert, uint32_t width) {
+    CommandBatch probe;
+    ComputeError err;
+    checked(expert.d.begin_batch(probe, err), err);
+    const uint32_t n = std::min<uint32_t>(width, expert.jobs.size());
+    if (expert.d.encode_wide_f11_group(probe, expert.jobs.data(), n, expert.buffers(), true, expert.marker(), err))
+        return true;
+    if (err.field == "device" || err.field == "kernel_function") return false;
+    throw std::runtime_error(err.format());
+}
+
+replay::Costs available_costs(Expert &largest, replay::Costs costs, bool loaded) {
+    for (uint32_t i = 8, width = 16; i < costs.size(); ++i, width *= 2)
+        if (costs[i] && largest.count > width / 2 && (!loaded || !supports(largest, width))) costs[i] = 0;
+    return costs;
+}
+
+void replay_trace(Dispatcher &d, ReplayInput &trace, bool down, ExceptionBindingMode mode, bool loaded) {
+    Workload workload(d);
+    Expert *largest = nullptr;
+    for (uint32_t n : trace.capacity) {
+        if (!n) break;
+        auto &e = workload.experts.emplace_back(std::make_unique<Expert>(d, down, mode, n, workload.experts.size(), true));
+        for (auto &job : e->jobs) job.output_flags = kOutputBf16;
+        if (!largest || e->count > largest->count) largest = e.get();
+    }
+    const auto &costs = trace.costs[2 * down + (mode == ExceptionBindingMode::kBoundedWindow)];
+    const auto available = available_costs(*largest, costs, loaded);
+    std::cout << "projection=" << (down ? "down" : "gate_up") << " binding=" << exception_binding_mode_name(mode)
+              << " costs_1_to_8_16_32_64=";
+    for (size_t i = 0; i < costs.size(); ++i) std::cout << (i ? "," : "") << costs[i];
+    for (uint32_t i = 8, width = 16; i < costs.size(); ++i, width *= 2)
+        if (costs[i] != available[i]) std::cout << " unsupported=" << width;
+    std::cout << '\n';
+    const auto plans = replay::select(available);
+    for (size_t n = 1; n < trace.frequency.size(); ++n) {
+        if (!trace.frequency[n]) continue;
+        const auto &plan = plans[n];
+        std::cout << "jobs=" << n << " runs=" << trace.frequency[n] << " plan=";
+        for (uint32_t j = 0; j < plan.size; ++j) {
+            const auto p = plan.pieces[j];
+            std::cout << (j ? "+" : "") << p.jobs << "/" << (p.width ? std::to_string(p.width) : "control");
+        }
+        std::cout << " cost=" << (plan.cost ? std::to_string(plan.cost) : "unpriced") << '\n';
+    }
+
+    const auto pass = [&](bool candidate, bool report) {
+        uint64_t dispatches = 0;
+#ifndef STBL_WIDE_F11_SIM
+        double encode = 0, gpu = 0, wall = 0;
+#endif
+        trace.visit([&](const ReplayInput::Counts &counts) {
+            require(workload.experts.size() == counts.size() || !counts[workload.experts.size()], "extra replay run");
+            for (size_t i = 0; i < workload.experts.size(); ++i) {
+                auto &e = *workload.experts[i];
+                require(counts[i] <= e.jobs.size(), "replay input changed");
+                e.count = counts[i];
+            }
+            const auto t = workload.run(false, candidate ? &plans : nullptr);
+            dispatches += t.dispatches;
+#ifndef STBL_WIDE_F11_SIM
+            require(std::isfinite(t.gpu_seconds) && t.gpu_seconds > 0 && t.wall_seconds > 0, "no device timing");
+            encode += t.encode_seconds;
+            gpu += t.gpu_seconds;
+            wall += t.wall_seconds;
+#endif
+        });
+        if (report) {
+            std::cout << "verified=" << (candidate ? 'B' : 'A') << " dispatches=" << dispatches;
+#ifndef STBL_WIDE_F11_SIM
+            std::cout << " encode_us=" << encode * 1e6 << " gpu_us=" << gpu * 1e6 << " wall_us=" << wall * 1e6;
+#endif
+            std::cout << std::endl;
+        }
+    };
+#ifdef STBL_WIDE_F11_SIM
+    pass(false, true);
+    pass(true, true);
+#else
+    for (bool mode_b : {false, true}) pass(mode_b, false);
+    for (bool mode_b : {false, true, true, false}) pass(mode_b, true);
+#endif
+}
 
 void guards(Expert &e, Expert &rival) {
     auto &d = e.d;
@@ -278,6 +445,10 @@ void guards(Expert &e, Expert &rival) {
     caps.max_threadgroup_memory_bytes = 32768;
     caps.max_total_threads_per_threadgroup = 255;
     reject("device");
+    const replay::Costs prices{1, 1, 1, 1, 1, 1, 1, 1, 0, 2, 1};
+    const auto limited = replay::select(available_costs(e, prices, true))[64];
+    require(limited.size == 2 && limited.pieces[0].width == 32, "wrong replay width capability");
+    require(!replay::select(available_costs(e, prices, false))[64].pieces[0].width, "missing library fallback");
     caps.max_total_threads_per_threadgroup = 1024;
     auto &settings = const_cast<CompilerSettings &>(d.compiler_settings());
     settings.fast_math_enabled = true;
@@ -422,20 +593,24 @@ void benchmark(Dispatcher &d, bool down, const std::vector<uint32_t> &counts) {
 
 int main(int argc, char **argv) try {
     const bool bench = argc == 5 && std::string(argv[4]) == "--bench";
-    require(argc == 4 || bench, "usage: test_wide_f11 kernels.metal grouped.metal wide.metal [--bench]");
+    const bool replaying = argc == 6 && std::string(argv[4]) == "--replay";
+    require(argc == 4 || bench || replaying, "usage: test_wide_f11 kernels.metal grouped.metal wide.metal [--bench | --replay WORKLOAD]");
+    std::unique_ptr<ReplayInput> trace;
+    if (replaying) trace = std::make_unique<ReplayInput>(argv[5]);
 #ifdef STBL_WIDE_F11_SIM
     require(!bench, "benchmark requires native Metal");
 #else
     stbl::metal::BenchmarkLock lock;
     using Use = stbl::metal::BenchmarkLock::Use;
-    if (!lock.acquire(bench ? Use::Measurement : Use::Checkpoint)) return 75;
+    if (!lock.acquire(bench || replaying ? Use::Measurement : Use::Checkpoint)) return 75;
 #endif
     std::unique_ptr<Dispatcher> d;
     ComputeError err;
     checked(Dispatcher::create(argv[1], "", d, err), err);
     checked(d->load_library(Dispatcher::kF11ColumnsLibrary, argv[2], err), err);
-    if (!bench) {
+    if (!bench && !replaying) {
         Expert probe(*d, false, ExceptionBindingMode::kGlobalList, 9);
+        require(!supports(probe, 16), "replay accepted a missing pipeline");
         CommandBatch batch;
         checked(d->begin_batch(batch, err), err);
         checked(d->encode_wide_f11_group(batch, probe.jobs.data(), 8, probe.buffers(), true, probe.marker(), err), err);
@@ -443,7 +618,9 @@ int main(int argc, char **argv) try {
                 err.field == "kernel_function", "silent fallback without wide kernel");
         require(!d->commit(batch, err) && err.field == "batch", "submitted without wide kernel");
     }
-    checked(d->load_library(kWideF11Library, argv[3], err), err);
+    const bool loaded = d->load_library(kWideF11Library, argv[3], err);
+    if (!loaded && replaying) std::cout << "wide unavailable: " << err.format() << '\n';
+    else checked(loaded, err);
 #ifndef STBL_WIDE_F11_SIM
     const auto &settings = d->compiler_settings();
     std::cout << "device=" << d->device_caps().name << " math=" << settings.math_mode
@@ -457,6 +634,17 @@ int main(int argc, char **argv) try {
         return 0;
     }
 #endif
+    if (trace) {
+#ifdef STBL_WIDE_F11_SIM
+        std::cout << "host simulation, synthetic buffers, no device timing\n";
+#else
+        std::cout << "native Metal projection replay, synthetic buffers, summed submission times\n";
+#endif
+        for (bool down : {false, true})
+            for (auto mode : {ExceptionBindingMode::kGlobalList, ExceptionBindingMode::kBoundedWindow})
+                replay_trace(*d, *trace, down, mode, loaded);
+        return 0;
+    }
     for (bool down : {false, true})
         for (auto mode : {ExceptionBindingMode::kGlobalList, ExceptionBindingMode::kBoundedWindow})
             parity(*d, down, mode);

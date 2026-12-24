@@ -350,6 +350,7 @@ bool LayerPrefill::encode_jobs(CommandBatch &batch, size_t count, ComputeError &
         for (size_t j = 0; j < count; ++j)
             if (!prepare(jobs[j], err)) return false;
     }
+    STBL_PREFILL_OBSERVE(trace->expert_runs(jobs, count, s.top_k, s.qsa.size()));
     if (!project(false)) return false;
     const size_t activations = storage.workspace_bytes ? 1 : count;
     STBL_PREFILL_OBSERVE(trace->mark(batch, storage.workspace_bytes ? "batch_swiglu" : "rank_swiglu"));

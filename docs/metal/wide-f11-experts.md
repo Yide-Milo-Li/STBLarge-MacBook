@@ -60,6 +60,7 @@ Run from the repository root with a C++17 compiler and Python 3.
 
 ```sh
 make -C stbl/metal/engine -j2 test-wide-f11-host test-wide-f11-host-sanitize
+make -C stbl/metal/engine -j2 test-wide-f11-replay
 make -C stbl/metal/engine -j2 test-wide-f11-mutations
 ```
 
@@ -75,6 +76,71 @@ fused adds and one keeps the sign of a zero sum. Each identity field, shape
 and device limit is refused on its own. The sanitizer build stops the shader
 outside the ranges it declares. The mutation target requires each changed
 source to compile and fail its specific check.
+
+## Replay a layer trace
+
+Use one layer-wise JSONL file from a checked [prefill trace session](prefill-profile.md).
+In a diagnostic build, `LayerPrefill::encode_jobs` counts consecutive jobs
+for the same leased slot before either projection splits them into eights.
+Only a completed submission writes `expert_jobs` and the ordered lengths
+in `expert_runs`. A rebuild starts with empty counters. A new lease or a
+flush at `8 × top_k` jobs starts a new record, even when one expert spans
+two batches. The new fields contain counts only.
+
+The [reader](../../tests/metal/decode/wide_f11_replay.py) checks each batch,
+both projection and activation dispatch counts, and the final
+`expert_run_count`, `expert_run_jobs` and `routed_batches`. Job totals must
+match the per-layer counts and `positions × expert_layers × expert_top_k`.
+It rejects incomplete, concatenated, chunked and older traces.
+`jobs_per_expert` counts a whole span and loses the submission boundaries.
+The reader limits each JSONL record to 4 MiB and spools the counts to a
+temporary file. The runner reuses at most 64 synthetic experts.
+
+Set `TRACE` and `COSTS` to absolute paths. The optional JSON cost file
+accepts `gate_up` and `down`, each with independent `global` and `window`
+entries. Here is a synthetic test input in arbitrary units.
+
+```json
+{
+  "gate_up": {
+    "global": {"control": [2,2,2,2,2,2,2,2], "64": 3},
+    "window": {"control": [2,2,2,2,2,2,2,2], "16": 3}
+  },
+  "down": {"global": {"control": [2,2,2,2,2,2,2,2], "32": 3}}
+}
+```
+
+Each control entry prices one dispatch with 1 through 8 active columns.
+A wide tile costs the same for a partial or full tile. Use positive integers
+up to `2^31 - 1` in consistent units and a file of at most 4096 bytes. Supply
+only widths qualified for the experiment. Missing widths and unsupported
+pipelines drop out before submission. Missing rows or no file keep control.
+The [planner](../../stbl/models/qwen4_moe/metal/wide_f11/wide_f11_replay.h)
+compares the original split with full tiles followed by a control or masked
+tail. Control wins ties. For 33 jobs the example selects a 64, two 16s
+and a scalar, a 32 and a scalar, and control for the unpriced down window.
+
+```sh
+make -C stbl/metal/engine -j2 replay-wide-f11-host TRACE="$TRACE" COSTS="$COSTS"
+make -C stbl/metal/engine -n bench-wide-f11-replay TRACE="$TRACE" COSTS="$COSTS"
+```
+
+The WSL host checks use mock Qwen4 traces and synthetic costs. For native
+timing on Apple Silicon, run `test-wide-f11` first, then omit `-n` on
+`bench-wide-f11-replay`. Keep the trace session, cost inputs and runner
+output together. Use separate training and held-out inputs. The runner
+prints the trace digest, input costs, run frequencies and plans as
+`active jobs/tile width`. Each pass replays every submission in order for
+one projection and binding, using BF16 outputs. It checks dispatches, each
+wide tile's selection word and all results against the dense fixture.
+
+The native runner holds the benchmark lock, warms up each mode and runs
+A/B/B/A. Each sample sums submission times from batch creation through
+completion, with separate encode and GPU totals. File reads, width selection,
+input reset and verification are outside the timer. The trace supplies job
+counts and boundaries. Weights, input vectors and rank destinations are
+synthetic. This measures isolated projections and cannot qualify a prefill
+default or show a change in end-to-end latency.
 
 ## Native checks and timing
 
