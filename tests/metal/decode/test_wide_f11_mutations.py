@@ -17,6 +17,8 @@ SIM = TEST / "wide_f11_sim"
 MODEL = Path("models/qwen4_moe/metal")
 SHADER = MODEL / "wide_f11/kernels_qwen4_wide_f11.metal"
 PLAN = MODEL / "wide_f11/wide_f11_projection.cpp"
+REPLAY = MODEL / "wide_f11/wide_f11_replay.h"
+TRACE = MODEL / "prefill_trace.h"
 FLAGS = ["-std=c++17", "-O2", "-pthread", "-ffp-contract=off", "-Wno-attributes", "-Wno-unknown-pragmas",
          "-DSTBL_WIDE_F11_EXPERIMENT", "-DSTBL_WIDE_F11_SIM"]
 COMMON = [TEST / "test_wide_f11.cpp", STBL / MODEL / "model_shape.cpp", STBL / "metal/compute/validate.cpp",
@@ -24,6 +26,13 @@ COMMON = [TEST / "test_wide_f11.cpp", STBL / MODEL / "model_shape.cpp", STBL / "
           STBL / "safetensors.cpp"]
 
 CASES = (
+    ("stale attempt", TRACE, "pending_jobs = pending_runs = 0;", "", "invalid routed trace batch"),
+    ("invalid rank", TRACE, "jobs[j].pair.rank >= top_k", "false", "invalid job count or rank was accepted"),
+    ("post-split counts", TRACE, "if (!j || jobs[j].slot", "if (!(j % 8) || jobs[j].slot", "retry or flush miscount"),
+    ("wrong submission total", TRACE, "run_batches != routed_batches", "false", "wrong batch total was accepted"),
+    ("replay scalar tail", REPLAY, "plans[n - used]", "plans[n == 33 ? 0 : n - used]", "priced scalar tail"),
+    ("replay tie", REPLAY, "cost >= best.cost", "cost > best.cost", "sparse group or tie changed"),
+    ("missing cost", REPLAY, "std::all_of", "std::any_of", "unqualified fallback"),
     ("exception cursor", SHADER, "cursor += used;", "cursor += (used & 3u);", "F11 unpack bits"),
     ("exception payload", SHADER, "byte & 127u", "byte & 126u", "F11 unpack bits"),
     ("decode twice", SHADER, "if (sg == 0u)", "if (sg <= 1u)", "wrong weight decode count"),
@@ -104,6 +113,12 @@ def main():
             if original.count(old) != 1:
                 raise RuntimeError(f"{label} needs one mutation site")
             (root / file).write_text(original.replace(old, new))
+            if file in (TRACE, REPLAY):
+                runner = build(root / "run", "-DSTBL_METAL_PREFILL_TRACE", TEST / "test_wide_f11_trace.cpp", overlay=root)
+                result = subprocess.run([runner, root / "trace"], capture_output=True, text=True, timeout=30)
+                if result.returncode != 1 or expected not in result.stderr:
+                    raise RuntimeError(f"{label} expected {expected!r}, exit {result.returncode}: {result.stderr[-500:]}")
+                return f"caught {label}"
             sources = [SIM / "dispatcher.cpp", planner] if file == SHADER else [dispatcher, root / PLAN]
             sanitize = ["-fsanitize=address"] if expected.startswith("AddressSanitizer") else []
             failure = expected if sanitize else f"FAIL wide F11: {expected}"
