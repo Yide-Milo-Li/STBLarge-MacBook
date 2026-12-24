@@ -41,10 +41,12 @@ def layout(scenario):
 
 
 def checked_turn(turn, settings, mock, policies):
+    require("pending_sha256" not in turn and "history_end" not in turn, "experimental application turn")
     cursor = count(turn["cached_tokens"])
     total = count(turn["prompt_tokens"], 1)
     require(turn["calls"], "missing application prefill calls")
     for call in turn["calls"]:
+        require("requested_tokens" not in call and "segment_end" not in call, "experimental application call")
         n = count(call["length"], 1)
         require(call["offset"] == cursor and call["prefill_settings"] == settings, "wrong call offset or settings")
         cursor += n
@@ -78,9 +80,30 @@ def checked_turn(turn, settings, mock, policies):
                 "invalid cancellation time")
 
 
+def official(report):
+    # Keep legacy reports without local captures readable. Renaming the
+    # scenario on an experimental file must never make it ABBA evidence.
+    require("piece_experiment" not in report and "comparison" not in report and
+            report.get("qualification") is not False and report.get("scenario") != "piece-experiment",
+            "experimental piece policies cannot qualify an application run")
+    require(report.get("completed") is True and report.get("activation") == "unverified", "incomplete application run")
+    if "capture" in report:
+        require(report["capture"] is True, "invalid application capture marker")
+    for run in report["runs"]:
+        require("piece_policy" not in run, "experimental application process")
+        require(("capture" in run) == ("capture" in report), "missing application capture")
+        if "capture" in run:
+            entry = run["capture"]
+            require(isinstance(entry, dict) and entry.get("complete") is True and
+                    count(entry.get("records"), 2) == len(run["turns"]) + 1, "incomplete application capture")
+            digest(entry.get("stderr_sha256"))
+            digest(entry.get("trace_sha256"))
+            digest(entry.get("calls_sha256"))
+
+
 def checked_runs(report, mock, policies, hosts):
+    official(report)
     settings = arm_settings(report["arm"], report["layer_bytes"])
-    require(report["completed"] is True and report["activation"] == "unverified", "incomplete application run")
     rows = {}
     for run, (name, turns, chunk) in zip(report["runs"], layout(report["scenario"]), strict=True):
         require(run["name"] == name and run["exit"] == 0 and run["draft"] is bool(report["mtp"]) and
@@ -148,6 +171,8 @@ def compare(reports):
             "application builds, budgets or inputs differ")
     policies, hosts = set(), set()
     runs = [checked_runs(r, mock, policies, hosts) for r in reports]
+    # Writing calls.jsonl falls outside the prefill timer but inside time to first token.
+    require(all(("capture" in r) == ("capture" in first) for r in reports), "application capture settings differ")
     require(len(policies) <= 1 and len(hosts) <= 1, "application cache settings or hosts differ")
     # Without MTP the saved state depends only on the tokens. With it the image also
     # holds draft costs that each process measures for itself.
