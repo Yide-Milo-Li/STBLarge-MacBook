@@ -4,6 +4,7 @@ from argparse import Namespace
 from copy import deepcopy
 from fractions import Fraction
 import io
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -129,22 +130,40 @@ class Calibration(unittest.TestCase):
         self.assertFalse(loss["clears_noise"])
         self.assertFalse(cal.compare(list(map(Fraction, (100, 100, 100, 110) * 3)), True)["noisy"])
         self.assertTrue(cal.compare(list(map(Fraction, (100, 100, 100, 111) * 3)), True)["noisy"])
+        # Either arm alone can make a wide cell noisy.
+        for noisy in ((100, 90, 90, 111), (111, 90, 100, 111)):
+            self.assertTrue(cal.compare(list(map(Fraction, noisy * 3)), False)["noisy"])
         samples = [[80, 803, 900]] * 12
         self.assertEqual(cal.summarize(samples, 1)["gpu_ns"], 100)
         self.assertEqual(cal.summarize(samples, 9)["gpu_ns"], 101)
+        samples = [[80, 640, 900], *samples[1:]]  # the price is the median, not the best slot
+        self.assertEqual(cal.summarize(samples, 1)["gpu_ns"], 100)
+        self.assertEqual(cal.summarize([samples[1], samples[0], *samples[2:]], 9)["gpu_ns"], 101)
 
     def test_withholding(self):
         original = self.report["results"][0]["cells"]
         for metric in ("gpu", "wall"):
-            cells = deepcopy(original)
-            cells[1][metric]["noisy"] = True
-            self.assertIsNone(cal.price(cells)[0])
+            for i in range(8):
+                cells = deepcopy(original)
+                cells[i][metric]["noisy"] = True
+                self.assertIsNone(cal.price(cells)[0])
             for flag, value in (("noisy", True), ("clears_noise", False)):
                 cells = deepcopy(original)
                 cells[10][metric][flag] = value
                 row, withheld = cal.price(cells)
                 self.assertEqual(set(row), {"control", "32", "64"})
                 self.assertIn("11 jobs", withheld["16"])
+
+    def test_price_boundaries(self):
+        # The full tile can be the slowest. One nanosecond under the split at
+        # 9 jobs needs a clear gain there. An exact tie stays with the control.
+        for scalar, widths in ((820, {"control", "32", "64"}), (819, {"control", "16", "32", "64"})):
+            cells = deepcopy(self.report["results"][0]["cells"])
+            cells[0]["gpu_ns"], cells[15]["gpu_ns"] = scalar, 1080 + 819
+            cells[8]["gpu"]["clears_noise"] = False
+            row, _ = cal.price(cells)
+            self.assertEqual(set(row), widths)
+            self.assertEqual(row.get("16", 1899), 1899)
 
     def test_full_tile_ahead_of_a_tail(self):
         # Seven columns can cost more than eight. A 16 then beats the split at
@@ -188,6 +207,10 @@ class Calibration(unittest.TestCase):
             record["vm_preflight"][key] = 1
             with self.assertRaises(ValueError):
                 cal.validate_health(record)
+        record = health()
+        del record["vm_preflight"]["end"]["pressure_level"]  # an unread level is not a quiet one
+        with self.assertRaises(KeyError):
+            cal.validate_health(record)
 
     @patch.object(cal.suite, "host", host)
     def test_capture_and_read_only_check(self):
@@ -196,10 +219,13 @@ class Calibration(unittest.TestCase):
         def fake_measurement(a, command, env, log):
             manifest = cal.load(a.out / "manifest.json")
             self.assertEqual(command, [*self.runner, "--calibrate", cal.suite.digest(manifest)])
+            self.assertIn("PATH", env)
+            self.assertNotIn("MTL_SHADER_VALIDATION", env)
             log.write_bytes(synthetic(manifest))
             return health(), ""
 
-        with patch.object(cal.suite, "measured", fake_measurement):
+        with patch.object(cal.suite, "measured", fake_measurement), \
+                patch.dict(os.environ, {"MTL_SHADER_VALIDATION": "1"}):
             self.assertEqual(cal.measure(args), self.costs)
             self.assertEqual(cal.check(args), self.costs)
             with self.assertRaises(FileExistsError):
@@ -220,6 +246,13 @@ class Calibration(unittest.TestCase):
                 cal.check(args)
             self.assertNotEqual(p.read_bytes(), saved)
             p.write_bytes(saved)
+        # A slower repeat in the same session keeps every price. Only the digest shows the edit.
+        p, saved = args.out / "raw.tsv", (args.out / "raw.tsv").read_bytes()
+        p.write_bytes(saved.replace(b"\t30\t1010\t1110\n", b"\t31\t1010\t1110\n", 1))
+        with self.assertRaisesRegex(ValueError, "changed raw capture"):
+            cal.check(args)
+        p.write_bytes(saved)
+        self.assertEqual(cal.check(args), self.costs)
         (args.out / "costs.json").write_bytes(b'{"down":{},"down":{}}')
         with self.assertRaisesRegex(ValueError, "duplicate"):
             cal.check(args)
@@ -234,6 +267,27 @@ class Calibration(unittest.TestCase):
                 with self.assertRaises((ValueError, TypeError, AttributeError)):
                     cal.measure(args)
                 self.assertFalse(args.out.exists())
+
+    @patch.object(cal.suite, "host", host)
+    def test_changes_during_measurement(self):
+        # A valid capture issues no prices once its runner or manifest changes.
+        for name in ("runner", "manifest"):
+            runner = Path(self.tmp.name) / f"runner-{name}"
+            runner.write_text("synthetic runner")
+            args = Namespace(runner=[runner, *cal.SHADERS], flags="fixture", out=Path(self.tmp.name) / f"changed-{name}")
+
+            def changed(a, command, env, log):
+                manifest = cal.load(a.out / "manifest.json")
+                log.write_bytes(synthetic(manifest))
+                if name == "runner":
+                    runner.write_text("rebuilt")
+                else:
+                    cal.suite.write(a.out / "manifest.json", dict(manifest, session="e" * 32))
+                return health(), ""
+
+            with patch.object(cal.suite, "measured", changed), self.assertRaisesRegex(ValueError, "attempt changed"):
+                cal.measure(args)
+            self.assertFalse((args.out / "costs.json").exists())
 
     @patch.object(cal.suite, "host", host)
     def test_failures_keep_raw_without_prices(self):
