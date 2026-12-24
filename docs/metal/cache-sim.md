@@ -209,6 +209,7 @@ as each group is acquired. `recency` keeps the latest logical uses by
 (position, layer, rank). `frequency` counts uses and `tail` sums their
 one-based prompt positions. Both keep higher scores, break ties by logical
 recency and remember counts across evictions. They use only prompt routes.
+This `tail` is not the simulator's [policy](#the-model) of the same name.
 At the boundary each run carries its resident keys and eviction order into
 ordinary single-step LRU. No extra reads restore discarded keys.
 
