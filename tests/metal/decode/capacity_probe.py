@@ -9,6 +9,7 @@ import threading
 import time
 
 from prefill_arms import LIMITS, arm_settings, observed_settings
+import prefill_bf16 as bf16
 
 WIDTH = 8
 SAMPLE_SECONDS = 1.0  # between the supervisor's memory samples
@@ -225,13 +226,14 @@ def probe(path, ckpt, ids, case):
     # exercise() checks free + ready slots at open against the requested
     # capacity, including when the production policy picks that number.
     slots = 0 if case.get("expect_default") else case["capacity"]
+    request = bf16.observe(case) if bf16.FIELD in case else {}
     model = lib.stbl_open(os.fsencode(ckpt), case["context"], slots, error, len(error))
     if not model:
         raise ValueError("stbl_open failed: " + error.value.decode(errors="replace"))
     try:
         # The parent needs the argument itself: an explicit request for the
         # default size leaves the same cache as the automatic policy.
-        result = dict(exercise(lib, model, ids, case), slots_argument=slots, backend=backend(lib))
+        result = dict(exercise(lib, model, ids, case), slots_argument=slots, backend=backend(lib), **request)
         if "arm" in case:
             result["prefill_settings"] = observed_settings(os.environ)
         if sys.platform == "darwin":

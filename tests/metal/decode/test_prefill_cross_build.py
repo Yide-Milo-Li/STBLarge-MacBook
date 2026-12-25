@@ -138,6 +138,11 @@ class CrossBuild(unittest.TestCase):
                 checker.check(self.first, self.repeat, **{key: EMPTY})
 
     def test_distinct_builds_and_one_checkpoint(self):
+        a = Capture()
+        a.m["build"]["A"]["shaders"]["kernels_bf16_tiles.metal"] = HASH
+        a.m["build"]["B"]["shaders"].pop("kernels_bf16_tiles.metal", None)
+        a.rebind()
+        self.reject(a, reason="BF16")
         for key in ("revision", "root", "shader_root", "library_path", "library"):
             a = Capture()
             a.m["build"]["B"][key] = a.m["build"]["A"][key]
@@ -519,7 +524,8 @@ class CrossBuild(unittest.TestCase):
             self.assertEqual(env["STBL_METAL_ROOT"], str(root / "stbl"))
             launched.append(side)
             log.write_bytes(b"")
-            suite.write(log.with_suffix(".json"), dict(a.rows[i], manifest=job["manifest"]))
+            self.assertNotIn("STBL_METAL_BF16_TILES", env)
+            suite.write(log.with_suffix(".json"), dict(a.rows[i], manifest=job["manifest"], bf16_tiles_requested=None))
             return a.attempts[i]["health"], ""
 
         wall, clock = ([x[k] for x in a.attempts for k in keys]

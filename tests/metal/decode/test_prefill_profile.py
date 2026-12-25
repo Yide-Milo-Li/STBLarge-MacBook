@@ -1,5 +1,8 @@
 """Offline tests. Construct a complete session, then corrupt one fact at a time."""
+import argparse
+from contextlib import redirect_stderr
 from copy import deepcopy
+import io
 import json
 import os
 from pathlib import Path
@@ -9,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import check_prefill_profile as check
+import prefill_bf16 as bf16
 import prefill_cases as cases
 import prefill_profile
 from prefill_profile import environment
@@ -39,9 +43,9 @@ def measurement(job, i, manifest, switch=None, session="a"):
     case = job["case"]
     opened = OPENED.copy()
     if case["context"] > 16384:
-        opened.update(slots=3840 if cases.SCHEMA == "stbl-metal-prefill-3" else 4096, parallel_crc=0)
+        opened.update(slots=3840 if check.PROFILE_POLICIES[cases.SCHEMA] == 3 else 4096, parallel_crc=0)
     pf = dict(interval(0, [100, 80, 81, 101][i % 4]), token=1, logits=HASH, pos=case["n"],
-              settings=cases.settings(case, job["arm"], switch), stats=opened.copy())
+              settings=cases.settings(case, job["arm"], switch, job), stats=opened.copy())
     # Two mixes of the same length route to different experts.
     other = 500 * (case["mix"] == "code")
     pf["after"]["main"] = pf["delta"]["main"] = [50 * case["n"] + other, 21000]
@@ -62,7 +66,7 @@ def measurement(job, i, manifest, switch=None, session="a"):
         w["after"]["draft"] = [w["before"]["draft"][0] + 900 * case["mtp"], 0]
     return dict(seq=i, pid=i + 1, job=job, manifest=manifest, prefill=pf, open_seconds=10, backend="metal",
                 peak_rss_bytes=1024, ready=0, free=opened["slots"], slots_argument=0, opened=opened,
-                first=first, steady=steady, open_to_token_seconds=111)
+                first=first, steady=steady, open_to_token_seconds=111, **bf16.fields(job))
 
 
 class Profile(unittest.TestCase):
@@ -71,8 +75,10 @@ class Profile(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.out = Path(tmp.name)
 
-    def create(self, matrix="screen", mode="time", session="a", switch=None):
+    def create(self, matrix="screen", mode="time", session="a", switch=None, tiles=None):
         plan = dict(matrix=matrix, mode=mode, switch=switch, mib=64)
+        if cases.SCHEMA == check.SCHEMA:
+            plan[bf16.FIELD] = tiles
         jobs = cases.schedule(plan)
         host = dict(power="AC", thermal_warning=False, processes_listed=True, local_changes=False,
                     chip="Apple M5 Pro", memory_bytes=48 << 30, machine="host", os="os", revision="0" * 40,
@@ -98,6 +104,8 @@ class Profile(unittest.TestCase):
             data = measurement(job, i, suite.digest(manifest), switch, session)
             if mode == "parity":
                 data["parity"] = self.parity_records()
+                for record in data["parity"]:
+                    record["prefill"]["settings"].update(bf16.settings(plan))
                 for key in ("prefill", "first", "steady"):
                     del data[key]
             log, raw = self.out / f"{i:03}.log", self.out / f"{i:03}.json"
@@ -205,13 +213,15 @@ class Profile(unittest.TestCase):
         self.assertTrue(all("comparison" in r for r in results))
 
     def test_historical_profiles(self):
-        for schema, short, crc in (("stbl-metal-prefill-1", 5120, 1), ("stbl-metal-prefill-2", 4608, 0)):
+        for schema, short, crc in (("stbl-metal-prefill-1", 5120, 1), ("stbl-metal-prefill-2", 4608, 0),
+                                   ("stbl-metal-prefill-3", 4608, 0)):
             with patch.dict(OPENED, slots=short, parallel_crc=crc), patch.object(cases, "SCHEMA", schema):
                 self.create("confirm")
             result = check.check(self.out)
             self.assertEqual(result["profile_schema"], schema)
             for row in result["results"]:
-                expected = (short, crc) if row["case"]["context"] <= 16384 else (4096, 0)
+                long = 3840 if schema == "stbl-metal-prefill-3" else 4096
+                expected = (short, crc) if row["case"]["context"] <= 16384 else (long, 0)
                 self.assertEqual({(r["slots"], r["parallel_crc"]) for r in row["runs"]}, {expected})
             del result["profile_schema"]
             summary = self.out / "summary.json"
@@ -312,6 +322,88 @@ class Profile(unittest.TestCase):
             env = environment(job, None, False, None)
         kept = {k for k in env if k.startswith(("METAL_", "MTL_", "STBL_"))}
         self.assertEqual(kept, set(cases.settings(job["case"], "A", None)) | {"STBL_METAL_ROOT"})
+
+    def test_bf16_cli(self):
+        def parse(*values):
+            parser = argparse.ArgumentParser()
+            bf16.add_option(parser)
+            args = parser.parse_args([s for value in values for s in ("--bf16-tiles", value)])
+            bf16.resolve(parser, args)
+            return vars(args)
+
+        with patch.dict(os.environ, {bf16.VARIABLE: "1"}):
+            self.assertIs(parse()[bf16.FIELD], True)
+            self.assertIs(parse("0")[bf16.FIELD], False)
+            self.assertIsNone(parse("auto")[bf16.FIELD])
+            os.environ[bf16.VARIABLE] = ""
+            self.assertIsNone(parse()[bf16.FIELD])
+            os.environ[bf16.VARIABLE] = "invalid"
+            for values in ((), ("-1",), ("1", "0"), ("auto", "auto")):
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    parse(*values)
+        path = self.out / "library"
+        path.write_bytes(b"old")
+        with self.assertRaisesRegex(ValueError, bf16.VARIABLE):
+            bf16.check_library(parse("1"), path)
+        path.write_bytes(bf16.VARIABLE.encode())
+        bf16.check_library(parse("0"), path)
+
+    def test_bf16_at_every_open(self):
+        for request, expected in ((False, "0"), (True, "1"), (None, None)):
+            for mode, size in (("time", 48), ("trace", 24), ("parity", 12)):
+                plan = dict(matrix="confirm", mib=64, mode=mode, switch="pipeline", bf16_tiles_requested=request)
+                jobs = cases.schedule(plan)
+                self.assertEqual(len(jobs), size)
+                with patch.dict(os.environ, {bf16.VARIABLE: "0" if request else "1", "STBL_DUMP": "old"}):
+                    with self.assertRaises(ValueError):
+                        bf16.observe(plan)
+                    for job in jobs:
+                        env = environment(job, plan["switch"], False, "path" if mode == "trace" else None)
+                        self.assertNotIn("STBL_DUMP", env)
+                        self.assertEqual(env.get(bf16.VARIABLE), expected)
+                        with patch.dict(os.environ, env, clear=True):
+                            self.assertIs(bf16.observe(job)[bf16.FIELD], request)
+
+    def test_bf16_raw_evidence(self):
+        root = self.out
+        for mode in ("time", "parity"):
+            self.out = root / mode
+            self.out.mkdir()
+            rows = self.create(mode=mode, tiles=True)
+            self.assertIs(check.check(self.out)[bf16.FIELD], True)
+            raw = self.out / "000.json"
+            original = suite.load(raw)
+            for value in (None, False, 1, "1", "absent", "call"):
+                data = deepcopy(original)
+                if value == "absent":
+                    del data[bf16.FIELD]
+                elif value == "call":
+                    call = data["parity"][-1] if mode == "parity" else data
+                    call["prefill"]["settings"][bf16.VARIABLE] = "0"
+                else:
+                    data[bf16.FIELD] = value
+                suite.write(raw, data)
+                rows[0]["json"] = suite.sha256_file(raw)
+                suite.write(self.out / "attempts.json", rows)
+                with self.subTest(mode=mode, value=value), self.assertRaises(ValueError):
+                    check.check(self.out)
+
+    def test_bf16_session_alignment(self):
+        first, repeat, parity = [self.out / key for key in "abc"]
+        for out, key, mode in ((first, "a", "time"), (repeat, "b", "time"), (parity, "c", "parity")):
+            out.mkdir()
+            self.out = out
+            self.create(mode=mode, session=key, tiles=False)
+        self.assertIs(check.confirm(first, repeat, parity)[bf16.FIELD], False)
+        for tiles in (True, None):
+            self.create(mode="parity", session="c", tiles=tiles)
+            with self.assertRaisesRegex(ValueError, "BF16"):
+                check.confirm(first, repeat, parity)
+        with patch.object(cases, "SCHEMA", "stbl-metal-prefill-3"):
+            self.create(mode="parity", session="c")
+        self.assertNotIn(bf16.FIELD, check.check(parity))
+        with self.assertRaisesRegex(ValueError, "BF16"):
+            check.confirm(first, repeat, parity)
 
     def test_busy_lock(self):
         # Another measurement holds the lock. The retry can then use the same --out.

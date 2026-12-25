@@ -10,6 +10,7 @@ from statistics import median
 import sys
 
 import capacity_probe
+import prefill_bf16 as bf16
 from cache_policy import OTHER_SLOTS, PROFILE_POLICIES, m5_defaults, m5_pro_48g
 import run_suite_session as suite
 from draft_experiment_analysis import count, digest, number
@@ -59,13 +60,13 @@ def validate_prefill(pf, case, opened, env, model, cold):
     require(not cold or pf["delta"]["main"][1] >= k, "too few misses for a cold prefill")
 
 
-def parity(records, case, switch, opened, model):
+def parity(records, case, switch, opened, model, job=None):
     arms = ("control", "A", "B") if labels(switch)["A"] != "chunked" else ("A", "B")
     expected = [(a, r) for a in arms for r in (False, True)]
     require([(r["arm"], r["restored"]) for r in records] == expected, "incomplete same-open comparison")
     for i, record in enumerate(records):
         pf = record["prefill"]
-        validate_prefill(pf, case, opened, settings(case, record["arm"], switch), model, not i)
+        validate_prefill(pf, case, opened, settings(case, record["arm"], switch, job), model, not i)
         if record["restored"]:
             require(digest(record["state"]) == records[1]["state"], "serialized prompt differs")
         more = record["continuation"]
@@ -261,8 +262,10 @@ def validate_attempt(out, manifest, seq, row):
     require("trace" not in data and ("parity" in data) == (arm == "P") and ("prefill" in data) == (arm != "P"),
             "mixed worker evidence")
     for evidence in (row, data):
+        bf16.match(plan, evidence["job"])
         require(evidence["seq"] == seq and evidence["job"] == job and evidence["manifest"] == suite.digest(manifest),
                 "wrong run order or changed manifest")
+    bf16.match(plan, data)
     count(data["pid"], 1)
     count(data["peak_rss_bytes"], 1, 2**63 - 1)
     number(data["open_seconds"], positive=True)
@@ -282,12 +285,12 @@ def validate_attempt(out, manifest, seq, row):
     else:
         require(slots == OTHER_SLOTS, "unexpected default capacity for this device")
     if arm == "P":
-        parity(data["parity"], case, selection(plan), opened, model)
+        parity(data["parity"], case, selection(plan), opened, model, job)
         if not mock and "arms" in plan:
             health(row["health"], data)
         return data
     pf = data["prefill"]
-    validate_prefill(pf, case, opened, settings(case, arm, selection(plan)), model, True)
+    validate_prefill(pf, case, opened, settings(case, arm, selection(plan), job), model, True)
     require(number(data["open_to_token_seconds"]) >= data["open_seconds"] + pf["seconds"], "invalid TTFT")
     prev, token, pos = pf, pf["token"], case["n"]
     width = 2 if mock else 128
@@ -451,6 +454,7 @@ def check(out, *, role="first", seen=None):
         seen = set()
     m = suite.load(out / "manifest.json")
     plan, source = m["plan"], m["source"]
+    require((bf16.FIELD in plan) == (m["schema"] == SCHEMA), "wrong BF16 tile evidence for profile schema")
     mock = plan["matrix"] == "smoke"
     timed = plan["mode"] == "time" and not mock
     require(m["schema"] in PROFILE_POLICIES and suite.digest(m["jobs"]) == suite.digest(schedule(plan)) and
@@ -521,15 +525,17 @@ def check(out, *, role="first", seen=None):
         sizes = [held[b] for b in sorted(held)]
         require(all(a < b or a == b == case["n"] for a, b in zip(sizes, sizes[1:])), "spans do not follow the budget")
     report = dict(session=m["session"], label="mock " + plan["mode"] if mock else plan["mode"],
-                  baseline=baseline(plan), switch=plan["switch"], results=results)
+                  baseline=baseline(plan), switch=plan["switch"], results=results, **bf16.fields(plan))
     report["profile_schema"] = m["schema"]
     if "arms" in plan:
         report.update(arms=plan["arms"], activation="trace only" if plan["mode"] == "trace" else "unverified")
     summary = out / "summary.json"
     has_summary = summary.exists()
     saved = suite.load(summary) if has_summary else None
-    if has_summary and m["schema"] != SCHEMA and isinstance(saved, dict):
-        saved.setdefault("profile_schema", m["schema"])
+    if has_summary and isinstance(saved, dict):
+        require(bf16.fields(plan) == bf16.fields(saved), "summary changed the BF16 tile request")
+        if m["schema"] != SCHEMA:
+            saved.setdefault("profile_schema", m["schema"])
     # Verify pre-screen archives exactly, but never carry their prefill-only winner forward.
     if timed and has_summary and plan["matrix"] == "budgets":
         report["screen_budget_bytes"] = _pick_budget(results)
@@ -542,6 +548,7 @@ def check(out, *, role="first", seen=None):
 
 
 def match_session(reference, other):
+    bf16.match(reference["plan"], other["plan"])
     require(all(other[k] == reference[k] for k in ("schema", "build", "model", "source", "compiler", "readers")) and
             dict(other["plan"], mode="time") == reference["plan"], "experiment changed between sessions")
     require(all(other["host"][k] == reference["host"][k] for k in
@@ -591,7 +598,7 @@ def confirm(out, repeat, parity_dir, *, mock=False):
     report = dict(label="mock replay with parity" if mock else "repeated native timing with parity",
                   profile_schema=reference["schema"],
                   plan=reference["plan"], baseline=baseline(reference["plan"]),
-                  sessions=[r["session"] for r in reports], results=results)
+                  sessions=[r["session"] for r in reports], results=results, **bf16.fields(reference["plan"]))
     if "arms" in reference["plan"]:
         report["activation"] = "unverified"
     if not mock:

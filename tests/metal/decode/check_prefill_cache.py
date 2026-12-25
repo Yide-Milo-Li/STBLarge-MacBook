@@ -11,6 +11,7 @@ from capacity_probe import WIDTH, validate_prefill
 from check_prefill_profile import WINDOWS, require, validate_build
 from draft_experiment_analysis import count, digest
 from prefill_arms import OPTIONS, SWITCHES, arm_settings
+import prefill_bf16 as bf16
 from prefill_cache_replay import Cache, aggregate, ordered_trace, replay, same, verify_trace
 import prefill_cases as cases
 from prefill_evidence import read
@@ -22,12 +23,14 @@ ROLES = ("control", "observed")
 HISTORY = dict(start="cold", mtp=False, prefetch=False, preload=False, prefix=0, resets=0, decode="single_step")
 
 
-def fields(stage, row, expected):
-    require(isinstance(row, dict) and set(row) == set(expected.split()), f"{stage}: missing or unexpected fields")
+def fields(stage, row, expected, extra=()):
+    require(isinstance(row, dict) and set(row) == set(expected.split()).union(extra),
+            f"{stage}: missing or unexpected fields")
 
 
 def settings(plan, mode):
     env = arm_settings(plan["arm"], plan["budget"])
+    env.update(bf16.settings(plan))
     for key in OPTIONS.values():
         env.setdefault(key, "0")
     return dict(env, STBL_DSPARK="0", STBL_METAL_PREFETCH_FILL="0",
@@ -43,7 +46,8 @@ def calls(plan, control=False):
 
 
 def validate_plan(plan, raw_ids):
-    fields("plan", plan, "schema model build input ids schedule arm budget span_limit first steady context capacity")
+    fields("plan", plan, "schema model build input ids schedule arm budget span_limit first steady context capacity",
+           bf16.fields(plan))
     same("schema", plan["schema"], SCHEMA)
     m, ids, source = plan["model"], plan["ids"], plan["input"]
     fields("model", m, "layers experts top_k vocab qsa_layers slot_bytes main_weights mtp_weights exception_bytes")
@@ -106,7 +110,8 @@ def crosscheck(plan, role, run, reference, routes, replay_run):
     control = role == "control"
     spec = list(calls(plan, control))
     cache = Cache(plan, routes)
-    fields(role, run, "plan history backend dump_routes opened calls first steady continued_state")
+    fields(role, run, "plan history backend dump_routes opened calls first steady continued_state", bf16.fields(plan))
+    bf16.match(plan, run)
     same(role + ".plan", run["plan"], suite.digest(plan))
     same(role + ".history", run["history"], HISTORY)
     same(role + ".backend", run["backend"], "simulated" if plan["input"]["source"] == "fixture" else "metal")
@@ -208,7 +213,7 @@ def check(directory, binary):
                 fields=["hits", "misses"], prefill=[r["delta"] for r in observed["calls"]],
                 first=observed["first"]["delta"], steady=observed["steady"]["delta"],
                 library_sha256=plan["build"]["library"], trace_sha256=complete["trace"],
-                replay_sha256=suite.sha256_file(binary))
+                replay_sha256=suite.sha256_file(binary), **bf16.fields(plan))
 
 
 if __name__ == "__main__":

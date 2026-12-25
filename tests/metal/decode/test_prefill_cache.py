@@ -16,6 +16,7 @@ import unittest
 from unittest.mock import patch
 
 import check_prefill_cache as check
+import prefill_bf16 as bf16
 from prefill_cache_replay import Cache, crc32c, ordered_trace, verify_trace
 import run_suite_session as suite
 
@@ -64,7 +65,7 @@ def observation(p, control):
              before=a, after=b, delta=[6, 0], spans=[1], stats=opened),
     ]
     return dict(plan=suite.digest(p), history=check.HISTORY.copy(), backend="simulated", dump_routes=control,
-                opened=opened, calls=calls, continued_state=SHA,
+                opened=opened, calls=calls, continued_state=SHA, **bf16.fields(p),
                 first=dict(tokens=[5], next=6, logits=[SHA], before=b, after=c, delta=[3, 3]),
                 steady=dict(tokens=[6], next=7, logits=[SHA], before=c, after=d, delta=[3, 3]))
 
@@ -177,8 +178,9 @@ class Offline(unittest.TestCase):
     def test_complete_bundle(self):
         if REPLAY is None:
             self.skipTest("pass --replay to exercise the compiled C++ tool")
-        p = plan()
+        p = dict(plan(), bf16_tiles_requested=False)
         control, observed = (observation(p, role) for role in (True, False))
+        self.assertEqual(control["calls"][0]["settings"]["STBL_METAL_BF16_TILES"], "0")
         data, _, _ = ordered_trace(p, control, RAW)
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)

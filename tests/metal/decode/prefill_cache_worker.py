@@ -8,6 +8,7 @@ import threading
 import capacity_probe
 from check_prefill_cache import HISTORY, ROLES, calls, settings, validate_plan
 from check_prefill_profile import WINDOWS, require
+import prefill_bf16 as bf16
 from prefill_cases import ROOT, fingerprint
 from prefill_evidence import read
 from prefill_worker import Probe, bind, sha
@@ -82,10 +83,12 @@ def worker(ckpt, library, out, role):
     lib = bind(library)
     require((capacity_probe.backend(lib) == "simulated") == fixture, "backend does not match input source")
     error = ct.create_string_buffer(4096)
+    request = bf16.observe(plan)
     model = lib.stbl_open(os.fsencode(ckpt), plan["context"], plan["capacity"], error, len(error))
     require(model, error.value.decode(errors="replace"))
     try:
         result = observe(lib, model, plan, control)
+        result.update(request)
     finally:
         lib.stbl_close(model)
     suite.write(out / f"{role}.json", result)

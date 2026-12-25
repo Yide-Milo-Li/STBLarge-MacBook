@@ -8,6 +8,7 @@ import sys
 import check_prefill_profile as profile
 from check_prefill_profile import WINDOWS, slowdown
 from prefill_arms import Once, switches
+import prefill_bf16 as bf16
 import prefill_cases as cases
 import prefill_evidence as evidence
 import run_suite_session as suite
@@ -94,7 +95,7 @@ def qualify(first, *, repeat=None, parity=None, trace=None, revision=None, libra
     arms = cases.labels(cases.selection(plan))
     if plan["matrix"] == "smoke":
         profile.require(not capacity and not latency, "mock profiles cannot bind device evidence")
-        return dict(status="incomplete", sessions=sessions, arms=arms, cases=[],
+        return dict(status="incomplete", sessions=sessions, arms=arms, cases=[], **bf16.fields(plan),
                     reasons=["Mock replay only. No performance, milestone or capacity evidence."])
     scan = evidence.capacity(capacity, base, raw) if capacity else None
     used = {entry["session"] for entry in sessions.values()}
@@ -146,6 +147,7 @@ def qualify(first, *, repeat=None, parity=None, trace=None, revision=None, libra
         reasons.append(f"Instrumented application latency regressed beyond noise in {', '.join(slower)}. "
                        "Investigate before qualification.")
     return dict(status=status, reasons=reasons, arms=arms, plan=plan, profile_schema=base["schema"],
+                **bf16.fields(plan),
                 revision=base["host"]["revision"], library=base["build"]["library"],
                 build_sha256=suite.digest(base["build"]), host_sha256=suite.digest(base["host"]),
                 sessions=sessions, cases=results, coverage=groups, capacity=scan, latency=apps,
@@ -175,7 +177,7 @@ def readable(result):
     yield f"{result['status'].upper()} | Timing screen only. Default unqualified."
     if "revision" in result:
         yield (f"{result['revision']} | {result['profile_schema']} | "
-               f"{result['arms']['B']} vs {result['arms']['A']} | {result['activation']}")
+               f"{result['arms']['B']} vs {result['arms']['A']} | {bf16.label(result)} | {result['activation']}")
     for row in result["cases"]:
         c, run = row["case"], row["runs"][0]
         yield (f"{c['mix']} {c['n']}/{c['context']} MTP {int(c['mtp'])} {c['budget'] >> 20} MiB "

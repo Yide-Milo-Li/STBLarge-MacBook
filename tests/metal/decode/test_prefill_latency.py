@@ -166,18 +166,23 @@ class Latency(unittest.TestCase):
     def test_library_reports_mtp(self):
         # A library that ignores STBL_DSPARK must not be filed under the requested mode.
         for requested in (False, True):
-            with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, STBL_DSPARK=str(int(requested))),
+            with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, STBL_DSPARK=str(int(requested)),
+                                                                 STBL_METAL_BF16_TILES="0"),
                   patch.object(child.cli, "metal_copies"), patch.object(child.serve, "log"),
                   patch.object(server_http_mock.Library, "do_draft_lazy", lambda *_: not requested)):
                 root = Path(tmp)
                 server_http_mock.checkpoint(root / "fixture")
                 (root / "mock").touch()
+                (root / "observer.json").write_text(json.dumps(dict(bf16_tiles_requested=False)))
                 args = SimpleNamespace(lib=server_http_mock.API, ctx=256, state_dir=tmp, session_budget_gib=1,
                                        max_prefixes=1, prefix_min=64)
                 with patch.object(child.serve, "CKPT", str(root / "fixture")), child.mock_library():
                     child.ObservedEngine(args)
                 opened = json.loads((root / "trace.jsonl").read_text())
                 self.assertEqual(opened["draft"], not requested)
+                self.assertIs(opened["bf16_tiles_requested"], False)
+                with patch.dict(os.environ, STBL_METAL_BF16_TILES="1"), self.assertRaisesRegex(ValueError, "BF16"):
+                    child.ObservedEngine(args)
 
     def test_metal_settings_stay_out(self):
         with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, STBL_CTX_X="1", MTL_SHADER_VALIDATION="1",

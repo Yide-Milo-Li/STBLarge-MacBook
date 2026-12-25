@@ -13,6 +13,7 @@ import capacity_scan
 import check_prefill_profile as profile
 import prefill_arms as arms
 import prefill_cases as cases
+import prefill_bf16 as bf16
 import prefill_latency_evidence as latency
 import prefill_qualification as tool
 import run_suite_session as suite
@@ -65,12 +66,13 @@ def session(directory, key, matrix="screen", mode="time", switch=None):
 
 def app_reports(first):
     base = suite.load(first / "manifest.json")
+    request = bf16.fields(base["plan"])
     build, host = base["build"], base["host"]
     digest = build.pop("tokenizer")
     reports = []
     for i, arm in enumerate(("chunked", "layer", "layer", "chunked")):
         budget = 0 if arm == "chunked" else 64 << 20
-        settings = arms.arm_settings(arm, budget)
+        settings = arms.arm_settings(arm, budget) | bf16.settings(request)
         runs = []
         for name, _, chunk in latency.layout("fresh"):
             pre = fixture.health()["vm_preflight"]
@@ -84,13 +86,13 @@ def app_reports(first):
                         history_state_sha256=None, pending=0, engine_ttft_s=1, ttft_s=2, first_text_s=3, elapsed_s=4)
             runs.append(dict(name=name, exit=0, draft=False, chunk_s=chunk, streams_only=name.startswith("http"),
                              prefill_settings=settings, turns=[turn], preflight=pre, vm_end=pre["end"].copy(),
-                             flags=[], host=host, host_end=host.copy()))
+                             flags=[], host=host, host_end=host.copy(), **request))
         reports.append(dict(arm=arm, session=str(i + 2) * 32, backend="metal", completed=True, activation="unverified",
                             scenario="fresh", tokens=4096, ctx=8192, mtp=0, layer_bytes=budget, runs=runs,
                             mix=["en-story-2", "en-story-4", "en-essay-1"], started_ns=10*i+1, finished_ns=10*i+2,
                             tokenizer_sha256=digest, tokenizer_pin=base["source"]["registry_revision"],
                             revision=host["revision"], local_changes=False, build=build, library_sha256=build["library"],
-                            shaders=build["shaders"], stores={k: build[k] for k in ("f11", "f11res")}))
+                            shaders=build["shaders"], stores={k: build[k] for k in ("f11", "f11res")}, **request))
     return reports
 
 
@@ -447,6 +449,15 @@ class Qualification(unittest.TestCase):
         result = tool.report(self.first, latency=[paths])
         self.assertIn("latency", result, result["reasons"])
         self.assertEqual(len(result["latency"][0]["results"]), 7)
+        mixed = deepcopy(reports)
+        for report in mixed:
+            report[bf16.FIELD] = True
+            for run in report["runs"]:
+                run[bf16.FIELD] = True
+                run["prefill_settings"][bf16.VARIABLE] = "1"
+        latency.compare(mixed)
+        self.assertEqual(tool.report(self.first, latency=[self.write(mixed)])["status"], "failed")
+        self.write(reports)
         self.assertFalse(result["latency"][0]["results"][0]["ttft_s"]["regression"])
         self.assertEqual(tool.report(self.first, latency=[paths, paths])["status"], "failed")
         for field, value in (("ctx", 16384), ("mix", ["code-c-1"]), ("tokenizer_sha256", "2" * 64),

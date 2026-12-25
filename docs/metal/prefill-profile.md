@@ -26,6 +26,40 @@ A forces chunked prefill. B enables layer prefill at 64 MiB unless `--mib` selec
 
 [Input generation](../../tests/metal/decode/prefill_cases.py) uses only [training prompts](../../scripts/prompts_train.json). The code mix takes the `code-` prompts and the prose mix all others, except the reserved ones. Encode each string followed by two newlines with the local tokenizer, without special tokens. Repeat the concatenated cycle and truncate at the requested count. The file is short: all 91 prompts gave [1,923 IDs](device-prefill.md#m5-pro-span-measurements), so the code cycle repeats many times in a long input and reuses more experts than real code would. Each result reports its `cycle` in tokens and the number of `repeats`. The manifest records key order, reserved keys, the model registry revision, tokenizer version and file digest, cycle lengths and ID digests. Keep the reserved prompts and suite samples out of tuning.
 
+## Pin BF16 tiles before opening the model
+
+Use the same `--bf16-tiles` value for the control, candidate, parity,
+trace and repeat. The decoder reads `STBL_METAL_BF16_TILES` when the
+model opens. Changing it between calls on one model cannot switch kernels.
+
+| Option | Worker environment | `bf16_tiles_requested` |
+| --- | --- | --- |
+| `--bf16-tiles 1` | `STBL_METAL_BF16_TILES=1` | `true` |
+| `--bf16-tiles 0` | `STBL_METAL_BF16_TILES=0` | `false` |
+| `--bf16-tiles auto` | Variable absent | `null` |
+
+The option overrides the shell. If omitted, the runner reads the variable
+once. An empty or absent value selects `auto`. Other values besides
+`0` and `1` are rejected. Use `1` to establish the M5 Pro baseline on a
+build that supports the tiles. Measure `0` in a separate session.
+
+The [matrix generator](prefill-combinations.md), hybrid runners,
+cross-build comparison, cache capture, capacity scan (`--lib`) and
+CLI/HTTP probe accept the same option. Explicit requests require the
+switch in each supplied library, including the ordinary companion to a
+trace. Cross-build runs also require matching tile support.
+
+Profile schema 4 records the request in the plan and jobs. Each worker
+checks its environment before open and saves the observed request.
+The summary and joined reports carry it forward. The checker rejects
+mixed settings even when outputs match. Schemas 1–3 lack this evidence.
+Keep those archives separate from new sessions, including `auto`.
+
+The Qwen4 CPU fixture on x86-64 WSL exercised both values with MTP off
+and on. The checks run outside the prefill timer. The recorded request
+does not establish which projections used a tiled kernel or how fast
+they ran on Metal.
+
 ## Choose the evidence
 
 - `time` starts four processes per case in A/B then B/A order. Each opens once at position zero with an empty expert cache. IDs and the last-row FP32 buffer are ready before the timer. The worker reads the counters and hashes the logits after return. Open time and open-to-first-token time are separate. The latter includes ABI setup between open and prefill. It excludes application startup, tokenization and streaming.
@@ -38,7 +72,8 @@ On the 48 GiB M5 Pro the requested context selects the cache size, even for shor
 
 | Profile | Through 16,384 positions | Above 16,384 positions |
 | --- | --- | --- |
-| `stbl-metal-prefill-3` (current) | 4,608, serial CRC | 3,840, serial CRC |
+| `stbl-metal-prefill-4` (current) | 4,608, serial CRC | 3,840, serial CRC |
+| `stbl-metal-prefill-3` | 4,608, serial CRC | 3,840, serial CRC |
 | `stbl-metal-prefill-2` | 4,608, serial CRC | 4,096, serial CRC |
 | `stbl-metal-prefill-1` | 5,120, parallel CRC | 4,096, serial CRC |
 

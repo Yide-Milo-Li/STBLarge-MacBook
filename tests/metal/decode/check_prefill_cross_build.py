@@ -9,6 +9,7 @@ import sys
 
 import capacity_model
 import capacity_probe
+import prefill_bf16 as bf16
 from cache_policy import OTHER_SLOTS, m5_defaults, m5_pro_48g
 import check_prefill_hybrid as abba
 from check_prefill_hybrid import MAX_NS, explain, same
@@ -50,6 +51,8 @@ def validate_builds(m, fixture):
         else:
             require(count(policy) in runner.POLICIES, "missing default policy")
     a, b = m["build"]["A"], m["build"]["B"]
+    require(("kernels_bf16_tiles.metal" in a["shaders"]) == ("kernels_bf16_tiles.metal" in b["shaders"]),
+            "BF16 tile support differs across builds")
     for key in ("root", "shader_root", "library_path", "library"):
         require(a[key] != b[key], f"same {key} on both sides")
     require(fixture or a["revision"] != b["revision"], "same git revision on both sides")
@@ -83,7 +86,7 @@ def manifest(out):
     count(model["qsa_layers"], 0, model["layers"])
     count(model["exception_bytes"], 0, MAX_NS)
     capacity = count(cfg["capacity"])
-    same(cfg, runner.config(count(cfg["context"], 1), 80 if fixture else capacity, cfg["mtp"], fixture),
+    same(cfg, runner.config(count(cfg["context"], 1), 80 if fixture else capacity, cfg["mtp"], fixture) | bf16.fields(cfg),
          "unexpected capture settings")
     if capacity:
         for mtp in runner.MODES[cfg["mtp"]]:
@@ -122,6 +125,7 @@ class Session(abba.Session):
             self.match_host(m["host"])
 
     def check_open(self, row):
+        bf16.match(self.config, row)
         mtp, side = row["mtp"], row["job"]["side"]
         build = self.m["build"][side]
         require(row["build"] == suite.digest(build) and row["shader_root"] == build["shader_root"],

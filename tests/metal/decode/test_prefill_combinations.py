@@ -63,11 +63,11 @@ def write_trace(path, pf, check_groups):
                             (dict(submit, dispatches=5), dict(submit, dispatches=split), *reductions, summary)))
 
 
-def session(path, mode, key, companion=fixture.HASH, pair=PAIR):
+def session(path, mode, key, companion=fixture.HASH, pair=PAIR, tiles=None):
     path.mkdir(exist_ok=True)
     seed = fixture.Profile()
     seed.out = path
-    attempts = seed.create(mode=mode, session=key, switch="pipeline")
+    attempts = seed.create(mode=mode, session=key, switch="pipeline", tiles=tiles)
     manifest = suite.load(path / "manifest.json")
     manifest["plan"].update(switch=None, arms=pair)
     if mode == "trace":
@@ -85,9 +85,9 @@ def session(path, mode, key, companion=fixture.HASH, pair=PAIR):
             records[2:2] = deepcopy(records[2:])
             for j, record in enumerate(records):
                 record["arm"] = ("control", "A", "B")[j // 2]
-                record["prefill"]["settings"] = cases.settings(case, record["arm"], pair)
+                record["prefill"]["settings"] = cases.settings(case, record["arm"], pair, row["job"])
         else:
-            data["prefill"]["settings"] = cases.settings(case, arm, pair)
+            data["prefill"]["settings"] = cases.settings(case, arm, pair, row["job"])
             if mode == "trace":
                 trace = raw.with_suffix(".jsonl")
                 write_trace(trace, data["prefill"], "coalesce-reduce" in arms.switches(pair["B"]))
@@ -109,6 +109,16 @@ class Combinations(unittest.TestCase):
             suite.write(path, manifest)
             with self.assertRaisesRegex(ValueError, "missing fused reduction shader"):
                 checker.check(directory)
+
+    def test_bf16_trace_must_match_timing(self):
+        with TemporaryDirectory() as tmp:
+            dirs = [Path(tmp) / k for k in "abcd"]
+            for path, mode in zip(dirs, ("time", "time", "parity", "trace")):
+                session(path, mode, path.name, tiles=False)
+            self.assertIs(compare.compare_profile(*dirs)["bf16_tiles_requested"], False)
+            session(dirs[-1], "trace", "d", tiles=True)
+            with self.assertRaisesRegex(ValueError, "BF16"):
+                compare.compare_profile(*dirs)
 
     def test_joined_profile(self):
         with TemporaryDirectory() as tmp:
@@ -137,7 +147,7 @@ class Combinations(unittest.TestCase):
                 compare.compare_profile(*dirs)
             session(dirs[2], "parity", "c")
             manifest = suite.load(dirs[0] / "manifest.json")
-            candidate = dict(build=manifest["build"], revision=manifest["host"]["revision"],
+            candidate = dict(build=manifest["build"], revision=manifest["host"]["revision"], bf16_tiles_requested=None,
                              runs=[dict(host=manifest["host"], host_end=manifest["host"])])
             del candidate["build"]["tokenizer"]
             candidate["ctx"] = 8192
@@ -158,10 +168,10 @@ class Combinations(unittest.TestCase):
                 compare.match_profile(dirs[0], link, candidate, BUDGET)
             candidate["runs"].pop()
             scan = dict(build=candidate["build"], physical_bytes=48 << 30, model=manifest["model"],
-                        chip="Apple M5 Pro", schema_version=5)
+                        chip="Apple M5 Pro", schema_version=5, bf16_tiles_requested=None)
             observation = dict(arms=PAIR, context=8192, capacity=4608, runs={"A": [dict(prefill=fixture.OPENED)]})
             compare.match_profile(dirs[0], observation, scan, BUDGET)
-            self.assertEqual(observation["profile_schema"], "stbl-metal-prefill-3")
+            self.assertEqual(observation["profile_schema"], cases.SCHEMA)
             for changed in (dict(scan, schema_version=3), dict(scan, chip="Other")):
                 with self.assertRaisesRegex(ValueError, "capacity"):
                     compare.match_profile(dirs[0], observation, changed, BUDGET)
@@ -182,6 +192,12 @@ class Combinations(unittest.TestCase):
 
     def test_matrix(self):
         cmd = [sys.executable, "-B", compare.__file__, "matrix"]
+        pinned = json.loads(subprocess.check_output([*cmd, "--bf16-tiles", "1"]))
+        self.assertIs(pinned["bf16_tiles_requested"], True)
+        flags = [row["profile"] for row in pinned["pairs"]]
+        flags.extend(args for arm in pinned["arms"].values() for args in arm.values())
+        for args in flags:
+            self.assertEqual(args[args.index("--bf16-tiles") + 1], "1")
         default = json.loads(subprocess.check_output(cmd))
         self.assertEqual(default, arms.matrix("pipeline", 64))
         self.assertEqual(set(default["arms"]), {"chunked", "layer", "pipeline"})
@@ -486,6 +502,8 @@ class Combinations(unittest.TestCase):
                 capacity_scan.verify_pair(report, 32768, 4096, suite.growth)
         a, b = reports
         self.assertEqual(compare.compare_capacity(a, b, 32768, 4096)["activation"], "unverified")
+        with self.assertRaisesRegex(ValueError, "BF16"):
+            compare.compare_capacity(a, dict(b, bf16_tiles_requested=False), 32768, 4096)
         previous = [scan_fixture.previous(r) for r in reports]
         self.assertEqual(compare.compare_capacity(*previous, 32768, 4096)["schema_version"], 3)
         with self.assertRaisesRegex(ValueError, "schemas"):
@@ -540,16 +558,20 @@ class Combinations(unittest.TestCase):
         for key in "ABBA":
             out = subprocess.check_output([sys.executable, "-B", Path(__file__).with_name("prefill_latency.py"),
                                            "--mock", "--scenario", "fresh", "--tokens", "128",
-                                           "--arm", PAIR[key], "--layer-bytes", str(BUDGET)],
-                                          env=dict(os.environ, STBL_METAL_PREFILL_DIRECT_SPAN="1"))
+                                           "--arm", PAIR[key], "--layer-bytes", str(BUDGET), "--bf16-tiles", "0"],
+                                          env=dict(os.environ, STBL_METAL_PREFILL_DIRECT_SPAN="1", STBL_METAL_BF16_TILES="1"))
             reports.append(json.loads(out))
         result = latency.compare(reports)
+        self.assertIs(result["bf16_tiles_requested"], False)
+        self.assertEqual(reports[0]["runs"][0]["prefill_settings"]["STBL_METAL_BF16_TILES"], "0")
         self.assertEqual(len(result["results"]), 7)
         self.assertIsNone(result["cache"])
         self.assertFalse(any("ttft_s" in r for r in result["results"]))
         with self.assertRaisesRegex(ValueError, "reordered"):
             latency.compare(reports[::-1])
-        for mutate in (lambda d: d.update(session=reports[0]["session"]), lambda d: d.update(completed=False),
+        for mutate in (lambda d: d.update(bf16_tiles_requested=True),
+                       lambda d: d["runs"][0].pop("bf16_tiles_requested"),
+                       lambda d: d.update(session=reports[0]["session"]), lambda d: d.update(completed=False),
                        lambda d: d.update(arm=BASE), lambda d: d["runs"].pop(),
                        lambda d: d["runs"][2]["turns"][0].update(logits_sha256="0" * 64),
                        lambda d: d["runs"][1]["turns"][0]["calls"][0]["prefill_settings"].update(

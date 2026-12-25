@@ -9,6 +9,7 @@ import threading
 from time import perf_counter, time_ns
 
 import capacity_probe
+import prefill_bf16 as bf16
 from check_prefill_profile import counter_delta, require
 from prefill_cases import ROOT, fingerprint
 from prefill_hybrid import settings, validate
@@ -234,6 +235,7 @@ def worker(ckpt, library, out, index):
             fingerprint(ckpt, library, fixture) == manifest["build"], "input, checkpoint or build changed")
     config = dict(manifest["config"], mtp=mtp)
     strict = config["mode"] == "abba"
+    request = bf16.observe(config)
     if strict:
         from prefill_hybrid_abba import expected_launch, launch_settings, plan
         launch = launch_settings(os.environ)
@@ -261,7 +263,7 @@ def worker(ckpt, library, out, index):
         require(not config["capacity"] or probe.free == config["capacity"], "unexpected cache capacity")
         row = dict(pid=os.getpid(), manifest=suite.digest(manifest), input=suite.digest(ids), arm=arm, mtp=mtp,
                    backend=capacity_probe.backend(lib), opened=probe.opened, free=probe.free, ready=probe.ready,
-                   open_seconds=opened - start)
+                   open_seconds=opened - start, **request)
         if arm == "parity":
             row.update(probe.same_open(arms))
         else:

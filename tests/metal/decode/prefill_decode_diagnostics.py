@@ -12,6 +12,7 @@ from check_prefill_profile import WINDOWS, require
 from draft_experiment_analysis import count
 from prefill_arms import Once, switches
 import prefill_cases as cases
+import prefill_bf16 as bf16
 import prefill_evidence as evidence
 import run_suite_session as suite
 
@@ -149,6 +150,7 @@ def diagnose(first, *, repeat=None, parity=None, trace=None, revision=None, libr
     # One regression settles the question. Its absence needs the complete evidence.
     settled = direct and status != "incomplete"
     return dict(status=status, reasons=missing, arms=arms, matrix=plan["matrix"], profile_schema=base["schema"],
+                **bf16.fields(plan),
                 revision=base["host"]["revision"], library=base["build"]["library"], sessions=sessions,
                 activation="diagnostic build only" if trace else "unverified", cases=reports,
                 regression=regression, direct_chunked_regression=regression if settled else None)
@@ -181,7 +183,7 @@ def readable(result):
     if not result["cases"]:
         return
     arms = result["arms"]
-    yield f"{result['revision']} | {result['profile_schema']} | A {arms['A']} vs B {arms['B']}"
+    yield f"{result['revision']} | {result['profile_schema']} | A {arms['A']} vs B {arms['B']} | {bf16.label(result)}"
     yield f"Switch activation {result['activation']} | Changes are median paired B - A per 128 retained tokens."
     for row in result["cases"]:
         c = row["case"]

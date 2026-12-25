@@ -6,6 +6,7 @@ from capacity_probe import validate_prefill
 from check_prefill_profile import require, validate_build
 from draft_experiment_analysis import count, digest, number
 from prefill_arms import arm_settings, pair
+import prefill_bf16 as bf16
 
 
 def host_flags(result):
@@ -103,9 +104,10 @@ def official(report):
 
 def checked_runs(report, mock, policies, hosts):
     official(report)
-    settings = arm_settings(report["arm"], report["layer_bytes"])
+    settings = arm_settings(report["arm"], report["layer_bytes"]) | bf16.settings(report)
     rows = {}
     for run, (name, turns, chunk) in zip(report["runs"], layout(report["scenario"]), strict=True):
+        bf16.match(report, run)
         require(run["name"] == name and run["exit"] == 0 and run["draft"] is bool(report["mtp"]) and
                 run["chunk_s"] == chunk and run["streams_only"] is name.startswith("http") and
                 run["prefill_settings"] == settings and [t["case"] for t in run["turns"]] == turns,
@@ -149,6 +151,7 @@ def compare(reports):
     # ABBA is an acquisition order. Sorting saved reports by arm cannot create a second run order.
     end = 0
     for report in reports:
+        bf16.match(first, report)
         start = count(report["started_ns"], 1, 2**63 - 1)
         require(start >= end, "overlapping or reordered application sessions")
         end = count(report["finished_ns"], start + 1, 2**63 - 1)
@@ -197,6 +200,6 @@ def compare(reports):
                 if all(v is not None for v in values):
                     result[key] = times(values)
         results.append(result)
-    return dict(arms=arms, backend=first["backend"], order="ABBA", results=results, activation="unverified",
+    return dict(arms=arms, backend=first["backend"], order="ABBA", results=results, activation="unverified", **bf16.fields(first),
                 cache=cache, library=first.get("library_sha256"), sessions=[r["session"] for r in reports],
                 limitation="Instrumented application diagnostics only. Mock timings have no performance meaning.")

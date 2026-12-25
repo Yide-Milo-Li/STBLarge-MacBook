@@ -22,8 +22,12 @@ From the repository root, print the matrix or run the offline tests.
 ```sh
 tests=tests/metal/decode
 python3 -B "$tests/prefill_compare.py" matrix
+python3 -B "$tests/prefill_compare.py" matrix --bf16-tiles 1
 python3 -B "$tests/test_prefill_combinations.py"
 ```
+
+The matrix includes the [BF16 tile request](prefill-profile.md#pin-bf16-tiles-before-opening-the-model)
+in every generated command. It stays fixed while the prefill arm changes.
 
 The default matrix lists `chunked`, `layer` and standalone `pipeline` at
 64 MiB for the layer paths. These are comparisons to run. Keep chunked

@@ -7,6 +7,7 @@ import sys
 from cache_policy import CURRENT_POLICY, PROFILE_POLICIES, m5_defaults, m5_pro_48g
 from capacity_scan import ARM_SCHEMA, SCAN_SCHEMA, verify_pair
 import check_prefill_profile as profile
+import prefill_bf16 as bf16
 from check_prefill_profile import require, validate_build
 from draft_experiment_analysis import count, number
 from prefill_arms import HOST_COUNTERS, add_arm, matrix, pair
@@ -65,6 +66,7 @@ def compare_capacity(a, b, context, capacity):
     arms = pair(a["arm"], b["arm"])
     require(a["schema_version"] == b["schema_version"] and a.get("chip") == b.get("chip"),
             "capacity schemas or chips differ")
+    bf16.match(a, b)
     for key in ("build", "library_sha256", "config_sha256", "ids_sha256", "model", "physical_bytes",
                 "prefetch_fill", "expect_default", "warm_seconds", "max_seconds", "vm_quiet_seconds"):
         require(a[key] == b[key], f"capacity reports differ in {key}")
@@ -94,7 +96,7 @@ def compare_capacity(a, b, context, capacity):
     require(runs["A"][0]["continuation"] == runs["B"][0]["continuation"] and
             runs["A"][0]["prefill"]["parallel_crc"] == runs["B"][0]["prefill"]["parallel_crc"],
             "capacity continuations or CRC differ")
-    return dict(arms=arms, context=context, capacity=capacity, runs=runs, activation="unverified",
+    return dict(arms=arms, context=context, capacity=capacity, runs=runs, activation="unverified", **bf16.fields(a),
                 expect_default=a["expect_default"], schema_version=a["schema_version"],
                 vm_quiet_seconds=a["vm_quiet_seconds"], library=a["library_sha256"],
                 limitation="Full-context memory observations only. The ABI cannot verify switch activation.")
@@ -122,6 +124,7 @@ def match_profile(directory, result, candidate, budget):
     """Join identities only. Application prompts and full-context probes have different call boundaries."""
     timing = profile.check(directory)
     manifest = suite.load(directory / "manifest.json")
+    bf16.match(manifest["plan"], candidate)
     build = {k: v for k, v in manifest["build"].items() if k != "tokenizer"}
     require(timing["label"] == "time" and timing["arms"] == result["arms"] and
             build == candidate["build"] and budget == manifest["plan"]["mib"] << 20,
@@ -149,6 +152,7 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     generate = sub.add_parser("matrix", help="compare pipeline with chunked and layer, or select switches with --arm")
     add_arm(generate)
+    bf16.add_option(generate)
     generate.add_argument("--mib", choices=BUDGETS, type=int, default=64)
     prof = sub.add_parser("profile", help="compare explicit ABBA runs, same-open parity and diagnostic trace")
     for key in ("first", "repeat", "parity", "trace"):
@@ -163,7 +167,8 @@ def main():
         command.add_argument("--profile", type=Path, help="also match this ordinary native timing directory")
     args = parser.parse_args()
     if args.command == "matrix":
-        result = matrix(args.arm or "pipeline", args.mib)
+        bf16.resolve(parser, args)
+        result = matrix(args.arm or "pipeline", args.mib, args.bf16_tiles_requested)
     elif args.command == "profile":
         result = compare_profile(args.first, args.repeat, args.parity, args.trace)
     else:

@@ -20,6 +20,7 @@ import uuid
 
 from run_suite_session import BUSY, busy, environment, local_changes, revision, sample, sha256_file, wait_for_vm_quiet
 from prefill_arms import Once, add_arm, arm_settings, check_library
+import prefill_bf16 as bf16
 from prefill_latency_evidence import host_flags
 import prefill_latency_pieces as pieces
 from test_server_http import CHAT, HERE, HOST, MODEL, STATS, STBL, events, ready, user
@@ -308,8 +309,9 @@ def launch(args, report, name, chunk=None, cancel=False, policy=None):
         env["STBL_METAL_LAYER_PREFILL_BYTES"] = str(args.layer_bytes)
     if getattr(args, "arm", None):
         env.update(arm_settings(args.arm, args.layer_bytes))
+    env.update(bf16.settings(report))
     result = dict(name=name, turns=[])
-    options = {}
+    options = bf16.fields(report)
     if policy:
         options["piece_policy"] = result["piece_policy"] = policy
     report["runs"].append(result)
@@ -357,11 +359,12 @@ def launch(args, report, name, chunk=None, cancel=False, policy=None):
             lines = run.trace.read_text().splitlines()
             assert len(lines) == len(result["turns"]) + 1
             opened = json.loads(lines[0])
+            bf16.match(report, opened)
             assert opened.get("piece_policy") == policy, "wrong child piece policy"
             assert opened["chunk_s"] == (chunk if chunk is not None else 0 if server else 3)
             assert opened["streams_only"] == server and opened["draft"] == bool(args.mtp)
             if getattr(args, "arm", None):
-                expected = arm_settings(args.arm, args.layer_bytes)
+                expected = arm_settings(args.arm, args.layer_bytes) | bf16.settings(report)
                 assert opened["prefill_settings"] == expected, "child opened under different prefill settings"
                 assert all(c["prefill_settings"] == expected for t in result["turns"] for c in t["calls"]), (
                     "child prefill settings changed")
@@ -633,7 +636,7 @@ def main():
                         help="compare single, adaptive, fixed and budget-derived span requests (experimental)")
     parser.add_argument("--capture-dir", type=Path, action=Once, help="new private directory for child logs and traces")
     parser.add_argument("--timeout", type=int, default=900)
-    args = parser.parse_args()
+    args = bf16.parse_args(parser)
     if not __debug__ or args.timeout <= 0 or args.tokens < 128 or args.ctx < max(1024, args.tokens + 128):
         parser.error("enable assertions, use a positive timeout, at least 128 tokens and ctx >= max(1024, tokens + 128)")
     if args.scenario in ("all", "cancel") and args.tokens < 1024:
@@ -654,9 +657,11 @@ def main():
         args.compare_pieces = int(n)
     if not args.mock and (not args.ckpt or not args.lib.is_file() or sys.platform != "darwin"):
         parser.error("native runs require macOS, --lib FILE and --ckpt DIR")
-    if args.arm and not args.mock:
+    if not args.mock:
         try:
-            check_library(args.lib, args.arm)
+            bf16.check_library(vars(args), args.lib)
+            if args.arm:
+                check_library(args.lib, args.arm)
         except ValueError as exc:
             parser.error(str(exc))
     signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
@@ -683,7 +688,7 @@ def main():
         report = dict(backend="mock" if args.mock else "metal", **measured,
                       tokenizer_pin=model_registry.entry("qwen4_moe")["revision"] if not args.mock else None,
                       mix=MIXES[args.mix], tokens=args.tokens, ctx=args.ctx, mtp=args.mtp, layer_bytes=args.layer_bytes,
-                      scenario=args.scenario, runs=[], completed=False)
+                      scenario=args.scenario, runs=[], completed=False, **bf16.fields(vars(args)))
         if args.arm:
             report.update(arm=args.arm, session=uuid.uuid4().hex, activation="unverified", started_ns=time_ns())
         if args.compare_pieces:

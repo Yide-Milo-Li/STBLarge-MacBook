@@ -9,6 +9,7 @@ import threading
 from time import perf_counter
 
 import capacity_probe
+import prefill_bf16 as bf16
 import run_suite_session as suite
 from prefill_cases import ROOT, TIMING, fingerprint, labels, read_ids, selection, settings
 
@@ -138,13 +139,13 @@ class Probe:
             steps.append([token, sha(self.logits)])
         return dict(drafts=drafts, steps=steps, state=sha(self.save()), pos=self.lib.stbl_pos(self.model))
 
-    def parity(self, switch):
+    def parity(self, switch, job):
         # Saving folds GDN and flushes MTP. Exercise a live continuation first,
         # then replay the prompt from the same initial image for the restore test.
         initial = self.save()
         records = []
         for arm in ("control", "A", "B") if labels(switch)["A"] != "chunked" else ("A", "B"):
-            env = settings(self.case, arm, switch)
+            env = settings(self.case, arm, switch, job)
             os.environ.update(env)
             for restore in (False, True):
                 self.restore(initial)
@@ -183,6 +184,8 @@ def worker(ckpt, lib_path, out, seq):
     error = ct.create_string_buffer(2048)
     slots = 80 if mock else 0
     path = os.fsencode(ckpt)
+    bf16.match(plan, job)
+    request = bf16.observe(plan)
     start = perf_counter()
     model = lib.stbl_open(path, case["context"], slots, error, len(error))
     opened = perf_counter()
@@ -192,11 +195,11 @@ def worker(ckpt, lib_path, out, seq):
         probe = Probe(lib, model, ids, case, manifest["model"]["vocab"])
         result = dict(pid=os.getpid(), job=job, seq=seq, manifest=suite.digest(manifest),
                       backend=capacity_probe.backend(lib), slots_argument=slots, free=probe.free,
-                      ready=probe.ready, opened=probe.opened, open_seconds=opened - start)
+                      ready=probe.ready, opened=probe.opened, open_seconds=opened - start, **request)
         if arm == "P":
-            result["parity"] = probe.parity(selection(plan))
+            result["parity"] = probe.parity(selection(plan), job)
         else:
-            pf, end = probe.prefill(settings(case, arm, selection(plan)))
+            pf, end = probe.prefill(settings(case, arm, selection(plan), job))
             result.update(prefill=pf, open_to_token_seconds=end - start)
             if not case["mtp"]:
                 probe.drafts(pf["token"])

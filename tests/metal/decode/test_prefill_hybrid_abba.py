@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import check_prefill_hybrid as checker
+import prefill_bf16 as bf16
 import prefill_cases as cases
 import prefill_hybrid as hybrid
 import prefill_hybrid_abba as runner
@@ -95,7 +96,7 @@ class Archive:
                        launch=runner.expected_launch(cfg, mtp, fixture), backend="simulated" if fixture else "metal",
                        opened=self.opened.copy(), ready=0, free=self.opened["slots"], peak_rss_bytes=1024,
                        slots_argument=cfg["capacity"], open_start=start + 62, open_end=start + 64, open_seconds=2,
-                       **clocks(start + 61, start + 300, wall))
+                       **bf16.fields(cfg), **clocks(start + 61, start + 300, wall))
             if not fixture:
                 row["prefetch"] = dict(reads=0, early_hits=0, late_hits=0, cancelled=0)
             if arm == "parity":
@@ -213,6 +214,17 @@ class HybridABBA(unittest.TestCase):
                        dict(capacity=80), dict(pending=True), dict(prefix=1), dict(arm="short-tail=16")):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 runner.plan([1] * 41, MODEL, config(**change), False)
+
+    def test_bf16_is_fixed_across_opens(self):
+        a = Archive(1, bf16_tiles_requested=True)
+        b = Archive(2, bf16_tiles_requested=False)
+        self.assertTrue(all(row["launch"]["STBL_METAL_BF16_TILES"] == "1" for row in a.rows))
+        checker.check(a.write(self.first))
+        with self.assertRaisesRegex(ValueError, "config"):
+            checker.check(self.first, b.write(self.repeat))
+        b.rows[0]["launch"].pop("STBL_METAL_BF16_TILES")
+        with self.assertRaisesRegex(ValueError, "launch settings"):
+            checker.check(b.write(self.repeat))
 
     def test_independent_groups(self):
         a, b = (Archive(i, tails=[8, 16, 32], mtp="both", arm="pipeline") for i in (1, 2))

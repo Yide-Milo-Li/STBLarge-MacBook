@@ -8,6 +8,7 @@ import sys
 import uuid
 
 import capacity_model
+import prefill_bf16 as bf16
 import run_suite_session as suite
 from prefill_arms import Once, add_arm, check_library, pair
 from prefill_cases import (BUDGETS, MATRICES, ROOT, SCHEMA, SWITCHES, fingerprint, inputs, schedule,
@@ -34,7 +35,7 @@ def benchmark_lock():
 def environment(job, switch, mock, trace):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("STBL_", "P5_", "MOCK_", "DYLD_", "METAL_", "MTL_", "SUITE_"))}
-    env.update(settings(job["case"], job["arm"], switch))
+    env.update(settings(job["case"], job["arm"], switch, job))
     env.update(STBL_METAL_ROOT=str(ROOT / "stbl"), OPENBLAS_NUM_THREADS="1")
     if mock:
         env.update(STBL_METAL_ANY_SHAPE="1", MOCK_KERNEL_SHA="1")
@@ -47,10 +48,11 @@ def capture(a, lock):
     from check_prefill_profile import check, validate_attempt
     out, ckpt, lib = a.out, a.ckpt, a.lib
     mock = a.matrix == "smoke"
-    plan = dict(matrix=a.matrix, mib=a.mib, switch=a.switch, mode=a.mode)
+    plan = dict(matrix=a.matrix, mib=a.mib, switch=a.switch, mode=a.mode, **bf16.fields(vars(a)))
     if a.arm:
         plan["arms"] = pair(a.against or "chunked", a.arm)
     jobs = schedule(plan)
+    bf16.check_library(plan, lib)
     direct = check_library(lib, a.arm or a.switch or "layer")
     host = suite.host(a)
     if not mock and (host["power"] != "AC" or host["thermal_warning"] is not False or not host["processes_listed"]):
@@ -60,6 +62,7 @@ def capture(a, lock):
                     source=inputs(ckpt, out, plan), build=fingerprint(ckpt, lib, mock), readers=8,
                     compiler=a.compiler, os_file_cache="uncontrolled")
     if a.mode == "trace" and a.arm:
+        bf16.check_library(plan, a.timing_lib)
         if check_library(a.timing_lib, a.arm) != direct:
             raise ValueError("trace and timing builds disagree on direct span support")
         manifest["timing_library"] = suite.sha256_file(a.timing_lib)
@@ -117,7 +120,7 @@ def main():
     add_arm(p, "--against")
     p.add_argument("--timing-lib", type=Path, action=Once, help="ordinary build paired with an explicit --arm trace")
     p.add_argument("--compiler", help="compiler version and build flags used for this library, without local paths")
-    a = p.parse_args()
+    a = bf16.parse_args(p)
     if a.against and not a.arm:
         p.error("--against needs --arm")
     if bool(a.timing_lib) != bool(a.arm and a.mode == "trace"):

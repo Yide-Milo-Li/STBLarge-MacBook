@@ -4,6 +4,7 @@ from pathlib import Path
 
 import capacity_scan
 import check_prefill_profile as profile
+import prefill_bf16 as bf16
 from check_prefill_profile import require
 from draft_experiment_analysis import count
 import prefill_cases as cases
@@ -198,6 +199,7 @@ def capacity(paths, base, results):
     matches = [r for r in results if r["case"]["context"] == context]
     require(matches, "capacity context absent from the profile")
     for report in (a, b):
+        bf16.match(base["plan"], report)
         clean(report, "capacity")
         require(len(report["runs"]) == 2, "supply one full capacity pair per arm")
         for row in report["runs"]:
@@ -243,6 +245,7 @@ def application(paths, base, results, used):
     reports = list(map(read, paths))
     a, b = reports[:2]
     for report in reports:
+        bf16.match(base["plan"], report)
         clean(report, "application")
         require(report["backend"] == "metal", "mock application timing")
         for run in report["runs"]:

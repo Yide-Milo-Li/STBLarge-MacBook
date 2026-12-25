@@ -1,6 +1,7 @@
 """Fixed training inputs and experiment definitions for the Qwen4 prefill measurements."""
 from pathlib import Path
 
+import prefill_bf16 as bf16
 import run_suite_session as suite
 from prefill_arms import SWITCHES, arm_settings, pair, switches
 
@@ -14,7 +15,7 @@ RESERVED = ["zh-essay-8", "en-story-6", "code-py-2", "code-swift-1"]
 # route to few distinct experts, which can understate the misses of a real prompt.
 MIXES = {mix: [key for key in suite.load(TRAIN) if key not in RESERVED and key.startswith("code-") == (mix == "code")]
          for mix in ("prose", "code")}
-SCHEMA = "stbl-metal-prefill-3"
+SCHEMA = "stbl-metal-prefill-4"
 TIMING = ("norm", "row_wait", "attention", "router", "expert_read", "compute", "shared", "head", "per_position")
 
 
@@ -48,7 +49,7 @@ def schedule(plan):
     if (switch is not None and switch not in SWITCHES) or (selection(plan) and plan["matrix"] == "budgets"):
         raise ValueError("screen budgets without other switches")
     arms = {"time": "ABBA", "trace": "AB", "parity": "P"}[mode]
-    return [dict(case=case, arm=arm, index=i) for case in plan_cases(plan)
+    return [dict(case=case, arm=arm, index=i, **bf16.fields(plan)) for case in plan_cases(plan)
             for i, arm in enumerate(arms)]
 
 
@@ -67,7 +68,7 @@ def labels(switch):
     return pair("layer", switch) if switch else pair("chunked", "layer")
 
 
-def settings(case, arm, switch):
+def settings(case, arm, switch, job=None):
     # Same-open parity starts from a forced chunked state.
     name = "chunked" if arm in ("P", "control") else labels(switch)[arm]
     env = arm_settings(name, 0 if name == "chunked" else case["budget"])
@@ -80,7 +81,8 @@ def settings(case, arm, switch):
         # The engine loads the reduction shader at open and refuses a later request without it.
         # The worker sets the switch again for the control, A and B before each prefill.
         env[SWITCHES["fused-reduce"]] = "1"
-    return dict(STBL_DSPARK=str(int(case["mtp"])), STBL_MTP_DRAFTS="7", STBL_METAL_PREFETCH_FILL="0", **env)
+    return dict(STBL_DSPARK=str(int(case["mtp"])), STBL_MTP_DRAFTS="7", STBL_METAL_PREFETCH_FILL="0",
+                **env, **bf16.settings(job or {}))
 
 
 def tokenizer_path(ckpt):

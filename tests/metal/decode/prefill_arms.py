@@ -3,6 +3,8 @@ import argparse
 from itertools import combinations
 import re
 
+import prefill_bf16 as bf16
+
 SWITCHES = {
     "batch-swiglu": "STBL_METAL_PREFILL_BATCH_SWIGLU",
     "pipeline": "STBL_METAL_PREFILL_PIPELINE",
@@ -74,7 +76,9 @@ def pair(a, b):
     return dict(A=a, B=b)
 
 
-def matrix(arm, mib):
+def matrix(arm, mib, tiles=None):
+    request = bf16.fields({bf16.FIELD: tiles})
+    common = ["--bf16-tiles", bf16.option(request)]
     names = switches(arm)
     if arm == "chunked":
         raise ValueError("select layer or the switches to combine")
@@ -93,14 +97,14 @@ def matrix(arm, mib):
                     parents.append("+".join(parent))
         for a in parents:
             rows.append(dict(**pair(a, b), added=[k for k in active if k not in switches(a)],
-                             profile=["--against", a, "--arm", b, "--mib", str(mib)]))
+                             profile=["--against", a, "--arm", b, "--mib", str(mib), *common]))
     arms = {}
     for name in variants:
-        args = ["--arm", name]
+        args = ["--arm", name, *common]
         budget = [] if name == "chunked" else [str(mib << 20)]
         arms[name] = dict(capacity=args + (["--layer-prefill-bytes"] + budget if budget else []),
                           latency=args + (["--layer-bytes"] + budget if budget else []))
-    return dict(arms=arms, pairs=rows, order=dict(time="ABBA", latency="ABBA", trace="AB", capacity="AB"))
+    return dict(arms=arms, pairs=rows, order=dict(time="ABBA", latency="ABBA", trace="AB", capacity="AB"), **request)
 
 
 def arm_settings(arm, budget):
@@ -120,7 +124,7 @@ def arm_settings(arm, budget):
 
 def observed_settings(env):
     keys = ("STBL_METAL_LAYER_PREFILL", "STBL_METAL_LAYER_PREFILL_BYTES", *SWITCHES.values())
-    return {k: env.get(k) for k in keys} | {k: env[k] for k in OPTIONS.values() if k in env}
+    return {k: env.get(k) for k in keys} | {k: env[k] for k in (*OPTIONS.values(), bf16.VARIABLE) if k in env}
 
 
 def check_library(path, arm):

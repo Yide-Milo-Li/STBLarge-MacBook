@@ -96,8 +96,10 @@ met while decode still regresses.
 - `--capacity A.json B.json` takes one full-context MTP off/on pair per arm
   from the [capacity scan](phase5-capacity.md). Choose a context in the
   profile and match slots, CRC, prefetch and budget. On the 48 GiB M5 Pro
-  use capacity schemas 4 and 5 with profile schema 3. Keep historical
-  scans with historical profiles. An explicit slot request only measures
+  use capacity schemas 4 and 5 with profile schema 4. Match the
+  [BF16 tile request](prefill-profile.md#pin-bf16-tiles-before-opening-the-model)
+  across profiles, scans and application reports. Keep scans without that
+  field with historical profiles. An explicit slot request only measures
   that size. Use `--expect-default` on both scans to test automatic selection.
   Explicit arms (capacity schemas 3 and 5) require a 60-second VM preflight.
   Ordinary chunked/layer pairs need

@@ -8,6 +8,7 @@ import subprocess
 import sys
 
 import capacity_model
+import prefill_bf16 as bf16
 from check_prefill_cache import ROLES, SCHEMA, validate_plan
 from check_prefill_profile import require
 from prefill_arms import Once, canonical, check_library
@@ -26,10 +27,11 @@ def capture(args):
     model, _ = capacity_model.read_model(ckpt)
     check_library(library, args.arm)
     build = fingerprint(ckpt, library, fixture)
-    plan = dict(schema=SCHEMA, input=source, ids=ids, build=build, model=model, schedule=args.schedule,
+    plan = dict(schema=SCHEMA, input=source, ids=ids, build=build, model=model, schedule=args.schedule, **bf16.fields(vars(args)),
                 capacity=args.capacity, context=args.context, first=args.first, steady=args.steady,
                 budget=args.budget, arm=args.arm, span_limit=args.span_limit if args.span_limit is not None else len(ids))
     raw_ids = args.ids.read_bytes()
+    bf16.check_library(plan, library)
     validate_plan(plan, raw_ids)
     out.mkdir(parents=True, exist_ok=False)
     (out / "input.ids").write_bytes(raw_ids)
@@ -65,7 +67,7 @@ def main():
                         "(fixture default: prompt length)")
     parser.add_argument("--arm", type=canonical, action=Once,
                         help="common layer settings, e.g. pipeline+span-cap=16+short-tail=1 (default: layer)")
-    args = parser.parse_args()
+    args = bf16.parse_args(parser)
     args.arm = args.arm or "layer"
     if args.span_limit is None and args.source != "fixture":
         # The plan seals this limit. A wrong one is found only after both opens.

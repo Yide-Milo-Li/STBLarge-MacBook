@@ -14,6 +14,7 @@ from capacity_model import budget, estimate, read_model
 from capacity_probe import SAMPLE_SECONDS, WIDTH, validate_prefill
 from cache_policy import OTHER_SLOTS, m5_defaults, m5_pro_48g
 from prefill_arms import arm_settings, check_library
+import prefill_bf16 as bf16
 from vm_quiet import wait_for_vm_quiet
 
 CONTEXTS = (4096, 8192, 16384, 32768)
@@ -197,7 +198,8 @@ def verify_pair(report, context, capacity, growth, *, arm=None):
                 sizes.get("span_budget", 0) != budget_bytes or
                 (budget_bytes and sizes["subtotal"] != sum(v for k, v in sizes.items() if k != "subtotal"))):
             raise ValueError(f"{mode}: inconsistent span budget")
-        settings = arm_settings(arm, budget_bytes) if arm else None
+        bf16.match(report, data)
+        settings = arm_settings(arm, budget_bytes) | bf16.settings(report) if arm else None
         validate_prefill(data.get("prefill"), context - WIDTH, capacity, budget_bytes, settings)
         if arm:
             if not data.get("prefill") or data["prefill_settings"] != settings:
@@ -242,6 +244,7 @@ def verify_comparison(control, layer, context, capacity, growth):
     b = verify_pair(layer, context, capacity, growth)
     if control["schema_version"] != layer["schema_version"] or control.get("chip") != layer.get("chip"):
         raise ValueError("mismatched capacity schema or chip across prefill scans")
+    bf16.match(control, layer)
     for key in ("library_sha256", "config_sha256", "ids_sha256", "model", "physical_bytes",
                 "expect_default", "prefetch_fill", "warm_seconds", "max_seconds"):
         if (key.endswith("_sha256") and not re.fullmatch("[0-9a-f]{64}", control.get(key, ""))) or control[key] != layer[key]:
@@ -257,10 +260,13 @@ def run_probe(args, report, row, sample, growth):
     case = {key: row[key] for key in ("context", "positions", "capacity", "mtp")}
     case["expect_default"] = args.expect_default
     case["layer_prefill_bytes"] = args.layer_prefill_bytes or 0
-    env = None
+    case.update(bf16.fields(report))
+    env = os.environ.copy()
     if "arm" in report:
         case["arm"] = report["arm"]
         env = {k: v for k, v in os.environ.items() if not k.startswith(("STBL_", "MTL_", "METAL_", "DYLD_", "MOCK_"))}
+    env.pop(bf16.VARIABLE, None)
+    env.update(bf16.settings(report))
     case.update(supervisor=os.getpid(), total_slots=row["cache"]["total_slots"], prefetch_fill=args.prefetch_fill,
                 ids_sha256=report["ids_sha256"], **{key: report["model"][key] for key in ("vocab", "layers", "experts")})
     cmd = [sys.executable, "-B", str(Path(__file__).with_name("capacity_probe.py")), str(args.lib),
@@ -342,8 +348,9 @@ def run_probe(args, report, row, sample, growth):
         return reason
     try:
         measured = json.loads(stdout)
+        bf16.match(report, measured)
         budget_bytes = case["layer_prefill_bytes"]
-        settings = arm_settings(case["arm"], budget_bytes) if "arm" in case else None
+        settings = arm_settings(case["arm"], budget_bytes) | bf16.settings(case) if "arm" in case else None
         validate_prefill(measured.get("prefill"), row["positions"] - WIDTH, row["capacity"], budget_bytes, settings)
         verify_default(report, row, measured.get("prefill"))
         if "arm" in case and (not measured.get("prefill") or measured["prefill_settings"] != settings):
@@ -430,6 +437,7 @@ def scan(args, sample, output, growth):
     if not args.plan_only:
         if not args.lib.is_file():
             raise ValueError("missing Metal --lib")
+        bf16.check_library(vars(args), args.lib)
         # Hash before planning, so that a config replaced since then cannot
         # leave budgets that belong to another model than the recorded one.
         hashes = {key: file_hash(path) for key, path in input_files(args).items()}
@@ -456,7 +464,7 @@ def scan(args, sample, output, growth):
                   layer_prefill_bytes=args.layer_prefill_bytes or 0,
                   prefetch_fill=args.prefetch_fill, warm_seconds=args.warm_seconds, max_seconds=args.max_seconds,
                   most_slots=args.most_slots, expect_default=args.expect_default, runs=runs, largest_fit={},
-                  **hashes)
+                  **hashes, **bf16.fields(vars(args)))
     if args.arm:
         report.update(schema_version=ARM_SCHEMA, arm=args.arm, activation="unverified", vm_quiet_seconds=args.vm_quiet_seconds)
     args.json.touch(exist_ok=False)

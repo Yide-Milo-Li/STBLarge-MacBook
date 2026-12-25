@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 
 import capacity_model
+import prefill_bf16 as bf16
 from capacity_probe import WIDTH
 from check_prefill_profile import health, require
 from prefill_arms import COALESCE, LIMITS, add_arm, arm_settings, check_library, switches
@@ -47,6 +48,7 @@ def schedule(n, tails):
 def settings(config, mtp, path="chunked", target=0):
     # Keep even the inactive budget and switches identical on a forced chunked call.
     env = arm_settings(config["arm"], config["budget"])
+    env.update(bf16.settings(config))
     env.setdefault(COALESCE, "0")
     env.update(STBL_DSPARK=str(int(mtp)), STBL_MTP_DRAFTS="7", STBL_METAL_PREFETCH_FILL="0",
                STBL_METAL_LAYER_PREFILL=str(int(path == "layer")),
@@ -173,6 +175,7 @@ def capture(a, config, lock):
         print(f"SKIP {name}: {reason}")
     fixture = a.source == "fixture"
     check_library(a.lib, config["arm"])
+    bf16.check_library(config, a.lib)
     check_library(a.lib, "short-tail=1+span-cap=16")
     host = suite.host(a)
     if not fixture:
@@ -208,6 +211,7 @@ def capture(a, config, lock):
             suite.write(a.out / "attempts.json", attempts)
         require(job["health"]["exit"] == 0, f"{arm} failed, see {log.name}")
         data = suite.load(a.out / f"{index:03}.json")
+        bf16.match(config, data)
         require(data["arm"] == arm and data["mtp"] == mtp and data["manifest"] == suite.digest(manifest) and
                 data["input"] == source["sha256"] and cases.fingerprint(a.ckpt, a.lib, fixture) == build,
                 "worker, input or build changed during capture")
@@ -256,7 +260,7 @@ def main():
     p.add_argument("--mtp", choices=("off", "on", "both"), default="both")
     p.add_argument("--mode", choices=("parity", "observe", "both"), default="both")
     p.add_argument("--compiler", help="compiler and build flags, without local paths")
-    a = p.parse_args()
+    a = bf16.parse_args(p)
     fixture = a.source == "fixture"
     if not fixture and (sys.platform != "darwin" or not a.compiler):
         p.error("production training inputs require macOS and --compiler")

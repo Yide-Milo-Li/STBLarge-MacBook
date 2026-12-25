@@ -9,6 +9,7 @@ from time import perf_counter, time_ns
 
 import capacity_probe
 from check_prefill_profile import require
+import prefill_bf16 as bf16
 from prefill_cross_build import fingerprint, launch
 from prefill_evidence import read
 from prefill_hybrid_abba import launch_settings
@@ -39,6 +40,7 @@ def worker(root, lib_path, ckpt, out, seq):
     backend = capacity_probe.backend(lib)
     require(backend == ("simulated" if fixture else "metal"), "unexpected backend")
     error = ct.create_string_buffer(2048)
+    request = bf16.observe(cfg)
     start = perf_counter()
     model = lib.stbl_open(os.fsencode(ckpt), cfg["context"], cfg["capacity"], error, len(error))
     opened = perf_counter()
@@ -47,7 +49,7 @@ def worker(root, lib_path, ckpt, out, seq):
     try:
         probe = Hybrid(lib, model, ids, cfg, m["model"]["vocab"])
         row = dict(seq=seq, job=job, pid=os.getpid(), manifest=suite.digest(m), input=suite.digest(ids),
-                   arm=arm, mtp=mtp, backend=backend, launch=settings, build=suite.digest(build),
+                   arm=arm, mtp=mtp, backend=backend, launch=settings, build=suite.digest(build), **request,
                    shader_root=suite.digest(os.environ["STBL_METAL_ROOT"]), slots_argument=cfg["capacity"],
                    opened=probe.opened, free=probe.free, ready=probe.ready,
                    open_start=start, open_end=opened, open_seconds=opened - start, **started)

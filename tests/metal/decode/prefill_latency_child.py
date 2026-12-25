@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from capacity_probe import backend, follow, prefill_stats, validate_prefill
 from prefill_arms import observed_settings
+import prefill_bf16 as bf16
 from test_server_http import STBL
 
 sys.path.insert(0, str(STBL))
@@ -52,10 +53,11 @@ def mock_library(cancel=False):
 
 class ObservedEngine(serve.Engine):
     def __init__(self, args):
+        config = Path(args.state_dir) / "observer.json"
+        options = json.loads(config.read_text()) if config.exists() else {}
+        request = bf16.observe(options)
         super().__init__(args)
         self.state = Path(args.state_dir)
-        config = self.state / "observer.json"
-        options = json.loads(config.read_text()) if config.exists() else {}
         self.trace = Path(options.get("trace", self.state / "trace.jsonl"))
         self.finished_calls = options.get("calls")
         self.cancel = (self.state / "cancel").exists()
@@ -68,7 +70,7 @@ class ObservedEngine(serve.Engine):
         # Engine.draft only repeats STBL_DSPARK. With the other draft settings
         # removed, lazy is the library's own answer: whether it loaded MTP.
         opened = dict(open_s=self.load_s, chunk_s=self.chunk_s, streams_only=self.chunk_streams_only,
-                      fingerprint=self.fp, draft=self.lazy, prefill_settings=observed_settings(os.environ))
+                      fingerprint=self.fp, draft=self.lazy, prefill_settings=observed_settings(os.environ), **request)
         if self.policy:
             opened["piece_policy"] = self.policy
         self.record(opened)

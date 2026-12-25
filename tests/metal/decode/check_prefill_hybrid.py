@@ -8,6 +8,7 @@ import sys
 
 import capacity_model
 import capacity_probe
+import prefill_bf16 as bf16
 from cache_policy import HYBRID_POLICIES, OTHER_SLOTS, m5_defaults, m5_pro_48g
 import check_prefill_profile as profile
 from check_prefill_profile import WINDOWS, require
@@ -73,7 +74,8 @@ def manifest(out):
     source, model, config = m["input"], m["model"], m["config"]
     fixture = source["source"] == "fixture"
     require(set(config) == {"mode", "window", "capacity", "prefix", "pending", "context", "budget", "tails",
-                            "mtp", "arm", "span_cap"} and "trace" not in m, "unexpected capture settings")
+                            "mtp", "arm", "span_cap"} | bf16.fields(config).keys()
+            and "trace" not in m, "unexpected capture settings")
     require(m["schema"] in HYBRID_POLICIES and re.fullmatch("[a-f0-9]{32}", m["session"]) and
             m["compiler"].strip() and count(m["readers"]) == 8 and m["timing_fields"] == list(cases.TIMING)
             and m["os_file_cache"] == "uncontrolled", "invalid ABBA manifest or build settings")
@@ -222,6 +224,7 @@ class Session:
         same(self.routes.setdefault(key, value), value, f"changed spans, predictions or lookups for {key}")
 
     def check_open(self, row):
+        bf16.match(self.config, row)
         mtp = row["mtp"]
         require(row["backend"] == ("simulated" if self.fixture else "metal") and
                 count(row["slots_argument"]) == self.config["capacity"] and count(row["ready"]) == 0 and

@@ -8,6 +8,7 @@ from time import perf_counter, time_ns
 import uuid
 
 import capacity_model
+import prefill_bf16 as bf16
 from check_prefill_profile import require
 from draft_experiment_analysis import count
 from prefill_arms import Once, add_arm, check_library
@@ -73,9 +74,10 @@ def manifest(a, fixture):
     ids, source = hybrid.read_input(a.ckpt, a.ids, a.source)
     config = dict(mode="abba", window=2 if fixture else 128, capacity=80 if fixture else 0, prefix=0,
                   pending=False, context=a.context, budget=a.budget, tails=a.tails, mtp=a.mtp,
-                  arm=a.arm or "layer", span_cap=a.span_cap)
+                  arm=a.arm or "layer", span_cap=a.span_cap, **bf16.fields(vars(a)))
     schedule = plan(ids, model, config, fixture)
     check_library(a.lib, config["arm"])
+    bf16.check_library(config, a.lib)
     check_library(a.lib, "short-tail=1+span-cap=16")
     require(b"STBL_METAL_PREFILL_TRACE_FILE" not in a.lib.read_bytes(), "use the ordinary library without tracing")
     build = cases.fingerprint(a.ckpt, a.lib, fixture)
@@ -161,7 +163,7 @@ def main():
     p.add_argument("--span-cap", type=hybrid.decimal, action=Once)
     p.add_argument("--compiler", action=Once, help="compiler version and build flags without local paths")
     add_arm(p)
-    a = p.parse_args()
+    a = bf16.parse_args(p)
     fixture = a.source == "fixture"
     if sys.platform == "win32":
         p.error("capture needs Linux or macOS. Use WSL for the fixture")

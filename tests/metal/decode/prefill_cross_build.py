@@ -10,6 +10,7 @@ from time import perf_counter, time_ns
 import uuid
 
 import capacity_model
+import prefill_bf16 as bf16
 from cache_policy import PROFILE_POLICIES
 from check_prefill_profile import require
 from prefill_arms import HOST_PATHS, Once
@@ -80,6 +81,8 @@ def fingerprint(root, lib, ckpt, fixture):
     require(b"STBL_METAL_PREFILL_TRACE_FILE" not in binary and b"STBL_METAL_LAYER_PREFILL" in binary and
             (b"STBL_METAL_ANY_SHAPE" in binary) == fixture, "expected an ordinary library for this backend")
     match_source(binary, model)
+    require((bf16.VARIABLE.encode() in binary) == (stbl / "metal/compute/kernels_bf16_tiles.metal").is_file(),
+            "library and checkout disagree on BF16 tile support")
     shaders = {}
     for base in (stbl / "metal/compute", model):
         for path in sorted(base.glob("*.metal")):
@@ -119,6 +122,9 @@ def prepare(a, fixture):
     model, _ = capacity_model.read_model(a.ckpt)
     ids, source = hybrid.read_input(a.ckpt, a.ids, a.source)
     cfg = config(a.context, a.capacity, a.mtp, fixture)
+    cfg.update(bf16.fields(vars(a)))
+    for _, lib in a.paths.values():
+        bf16.check_library(cfg, lib)
     build = builds(a, fixture)
     m = dict(schema=SCHEMA, session=uuid.uuid4().hex, config=cfg, input=source, model=model,
              build=build, jobs=schedule(build, a.mtp), host=suite.host(a), compiler=a.compiler,
@@ -208,7 +214,7 @@ def main():
     p.add_argument("--capacity", type=hybrid.decimal, action=Once, help="force the same positive slots on both sides")
     p.add_argument("--mtp", choices=MODES, action=Once)
     p.add_argument("--compiler", action=Once, help="common compiler version and flags without local paths")
-    a = p.parse_args()
+    a = bf16.parse_args(p)
     fixture = a.source == "fixture"
     if sys.platform == "win32":
         p.error("use WSL for fixture capture")

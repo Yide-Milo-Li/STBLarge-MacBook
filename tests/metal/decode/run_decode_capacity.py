@@ -38,6 +38,7 @@ import time
 from pathlib import Path
 
 from prefill_arms import add_arm, arm_settings
+import prefill_bf16 as bf16
 
 COUNTERS = {"pageins": "Pageins", "pageouts": "Pageouts", "swapins": "Swapins", "swapouts": "Swapouts",
             "compressions": "Compressions", "decompressions": "Decompressions",
@@ -173,7 +174,12 @@ def main(argv=None):
     p.add_argument("--hog")
     p.add_argument("--hog-gib", type=float, default=0.0)
     p.add_argument("--json", type=Path, required=True)
+    bf16.add_option(p)
     args = p.parse_args(argv)
+    if args.lib:
+        bf16.resolve(p, args)
+    elif args.bf16_tiles is not None:
+        p.error("--bf16-tiles requires --lib")
     if args.arm:
         if not args.lib:
             p.error("--arm requires --lib")

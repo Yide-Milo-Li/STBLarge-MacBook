@@ -17,6 +17,7 @@ from unittest.mock import Mock, patch
 import capacity_model as model
 import capacity_probe as probe
 import capacity_scan as scan
+import prefill_bf16 as bf16
 import run_decode_capacity as runner
 import vm_quiet
 
@@ -46,6 +47,9 @@ def fixture(root):
 
 def previous(report):
     old = deepcopy(report)
+    old.pop(bf16.FIELD, None)
+    for row in old["runs"]:
+        row.get("measured", {}).pop(bf16.FIELD, None)
     old["schema_version"] = 3 if "arm" in report else 2
     for name in ("chip", "contexts", "capacities"):
         old.pop(name, None)
@@ -90,7 +94,8 @@ class ScanTests(unittest.TestCase):
                         main=dict(hits=2, misses=0), mtp=dict(hits=enabled, misses=0),
                         continuation_sha256=("1" if mismatch == "continuation" and enabled else "0") * 64,
                         draft_rounds=enabled, verified_proposals=7 * enabled, process_peak_rss_bytes=777,
-                        backend=backend)
+                        backend=backend, **bf16.fields(case))
+            self.assertEqual(kwargs["env"].get(bf16.VARIABLE), bf16.settings(case).get(bf16.VARIABLE))
             if case["layer_prefill_bytes"]:
                 data["prefill"] = dict(spans=8, span_capacity=4096, span_bytes=340000000,
                                        slots=slots, parallel_crc=enabled if mismatch == "crc" else 0)
@@ -139,6 +144,17 @@ class ScanTests(unittest.TestCase):
             self.assertEqual((c["main_qsa"] + c["main_gdn"] + ring, c["mtp_qsa"] + ring), (main, draft))
         self.assertEqual(on["measured"]["process_peak_rss_bytes"], 777)
         self.assertTrue(all(row["fits"] for row in report["runs"]))
+
+    def test_bf16_launch(self):
+        lib = self.root / "library"
+        lib.write_bytes(b"STBL_METAL_BF16_TILES")
+        self.argv[1] = str(lib)
+        with patch.dict(os.environ, STBL_METAL_BF16_TILES="1"):
+            code, calls, report = self.invoke("--contexts", "4096", "--capacities", "4608", "--bf16-tiles", "0")
+        self.assertEqual((code, len(calls)), (0, 2))
+        self.assertIs(report[bf16.FIELD], False)
+        for run in report["runs"]:
+            self.assertIs(run["measured"][bf16.FIELD], False)
 
     def test_union_and_prefetch(self):
         small = dict(layers=4, experts=24, top_k=4)
@@ -688,7 +704,7 @@ class ScanTests(unittest.TestCase):
         warm = dict(QUIET, free_pages=50, compressions=12)
         end = dict(warm, free_pages=501)
         data = dict(positions=16, main=dict(hits=9, misses=3), mtp=dict(hits=0, misses=0),
-                    slots_argument=128, at_open=dict(ready_slots=0, free_slots=128),
+                    bf16_tiles_requested=None, slots_argument=128, at_open=dict(ready_slots=0, free_slots=128),
                     at_end=dict(ready_slots=128, free_slots=0), ready_main=128, ready_mtp=0, draft_rounds=0,
                     verified_proposals=0, continuation_sha256="0" * 64, backend="metal")
         proc = Mock(returncode=0)
