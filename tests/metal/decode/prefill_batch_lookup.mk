@@ -20,3 +20,12 @@ $(BUILD)/san_prefill_batch_lookup: LOOKUP_FLAGS := -O1 -g -fno-omit-frame-pointe
 $(BUILD)/tsan_prefill_batch_lookup: LOOKUP_FLAGS := -O1 -g -fno-omit-frame-pointer -fsanitize=thread
 $(BUILD)/test_prefill_batch_lookup $(BUILD)/san_prefill_batch_lookup $(BUILD)/tsan_prefill_batch_lookup: $(LOOKUP_DEPS) | $(BUILD)
 	$(CXX) $(FLAGS) $(LOOKUP_FLAGS) $(LOOKUP_SRCS) -o "$@"
+
+.PHONY: test-prefill-batch-lookup-fixture
+test-prefill-batch-lookup-fixture: $(DENSE_KERNELS) $(FORWARD_KERNELS) | $(BUILD)
+	test -n "$(CKPT)"
+	$(CXX) $(FLAGS) -DSTBL_DECODE_FIXTURE $(if $(MOCK_DISPATCHER),$(MOCK_FLAGS),-fobjc-arc) \
+	    $(TEST)/test_prefill_batch_lookup_fixture.cpp $(DECODER) \
+	    $(if $(MOCK_DISPATCHER),"$(MOCK_DISPATCHER)",../compute/dispatcher.mm -framework Foundation -framework Metal) \
+	    -o "$(BUILD)/test_prefill_batch_lookup_fixture"
+	$(if $(MOCK_DISPATCHER),MOCK_KERNEL_SHA=1) "$(BUILD)/test_prefill_batch_lookup_fixture" $(DENSE_KERNELS) "$(CKPT)"

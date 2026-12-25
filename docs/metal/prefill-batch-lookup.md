@@ -23,6 +23,15 @@ make -C stbl/metal/engine -f Makefile -f ../../../tests/metal/decode/prefill_bat
 
 The [host test](../../tests/metal/decode/test_prefill_batch_lookup.cpp) checks bounds, allocation failure injection, group and layer isolation, policy order and ownership. It pauses a read and a bind before failing each one, then retries. During concurrent eviction, exactly one of two keys must hold the only slot in every snapshot.
 
+The [fixture test](../../tests/metal/decode/test_prefill_batch_lookup_fixture.cpp) runs a full span and a one-position tail through the real layer pass on a converted `decode --write-fixture` checkpoint. With and without the pipeline, both lookups must give the same leases, slot generations, LRU order, cache counters, logits and first decoded token. Set `FIXTURE` to the checkpoint. On Linux, set `MOCK_DISPATCHER` and `MOCK_FLAGS` to a CPU dispatcher as well.
+
+```sh
+make -C stbl/metal/engine -f Makefile -f ../../../tests/metal/decode/prefill_batch_lookup.mk \
+  BUILD="$build" CKPT="$FIXTURE" test-prefill-batch-lookup-fixture
+```
+
+This fixture has run only on a CPU dispatcher. Both lookups are meant to agree, so it cannot tell which one ran.
+
 The microbenchmark reports host nanoseconds per layer for an idle cache with zero, half and all experts present. Each sample scans one layer 20,000 times. Both arms build the same resident entries and check their contents. The order is find, batch, batch, find. Timings exclude setup, environment parsing, scheduling, I/O and device work.
 
 ## Device decision
