@@ -15,7 +15,7 @@ import sys
 import tempfile
 from unittest.mock import patch
 
-from test_prefill_attribution import capture
+from test_prefill_attribution import capture as attribution_capture
 from test_wide_f11_calibration import health, host
 import wide_f11_calibration as cal
 import wide_f11_pool as replay
@@ -235,7 +235,7 @@ def write_rows(path, rows):
 def layer_tests(root, cli):
     path = root / "layer.jsonl"
     args = [*cli, "--trace", path, "--pool", "4", "--seed", "0"]
-    rows = capture()
+    rows = attribution_capture()
     write_rows(path, rows)
     text = subprocess.check_output(args, text=True)
     records = []
