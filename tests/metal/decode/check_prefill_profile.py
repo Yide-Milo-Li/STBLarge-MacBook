@@ -18,6 +18,7 @@ from prefill_cases import (MIXES, RESERVED, SCHEMA, TIMING, TRAIN, input_name, l
                            selection, settings)
 
 LEGACY_SCHEMA = "stbl-metal-prefill-1"
+WINDOWS = ("first", "steady")
 
 
 def require(ok, message):
@@ -278,7 +279,7 @@ def validate_attempt(out, manifest, seq, row):
     require(number(data["open_to_token_seconds"]) >= data["open_seconds"] + pf["seconds"], "invalid TTFT")
     prev, token, pos = pf, pf["token"], case["n"]
     width = 2 if mock else 128
-    for key in ("first", "steady"):
+    for key in WINDOWS:
         window = data[key]
         counter_delta(window, draft=case["mtp"])
         if not case["mtp"]:
@@ -313,6 +314,21 @@ def paired_changes(seconds):
     return changes, max((max(t) - min(t)) / median(t) for t in (a, b))
 
 
+def slowdown(seconds):
+    changes, noise = paired_changes(seconds)
+    return dict(paired_slowdowns=list(map(float, changes)), median_slowdown=float(median(changes)),
+                noise=float(noise), regression=median(changes) > noise)
+
+
+def timing_groups(runs):
+    # Between-session drift can inflate pooled noise and hide a regression in either session.
+    require(len(runs) in (4, 8), "expected one or two ABBA sequences")
+    yield "first ABBA", runs[:4]
+    if len(runs) == 8:
+        yield "repeat ABBA", runs[4:]
+        yield "pooled", runs
+
+
 def comparison(seconds, n, control="chunked"):
     require(len(seconds) in (4, 8), "expected one or two ABBA sequences")
     a = [s for i, s in enumerate(seconds) if i % 4 in (0, 3)]
@@ -335,13 +351,39 @@ def comparison(seconds, n, control="chunked"):
                 meets_50_tokens_s=n / median(b) >= 50)
 
 
+def _pick_budget(results):
+    if not results:
+        return None
+    best = min(results, key=lambda r: r["comparison"]["B"]["median_s"])["comparison"]
+    return next((r["case"]["budget"] for r in results
+                 if r["comparison"]["faster_both"] and r["comparison"]["B"]["median_s"] <=
+                 best["B"]["median_s"] * (1 + best["noise"])), None)
+
+
+def screen_timing(report, plan):
+    eligible = []
+    for result in report["results"]:
+        groups = list(timing_groups(result["runs"]))
+        result["decode_regressions"] = [
+            f"{label} {window}" for label, rows in groups for window in WINDOWS
+            if slowdown([r[window]["seconds"] for r in rows])["regression"]
+        ]
+        if plan["matrix"] != "budgets" or result["decode_regressions"]:
+            continue
+        if all(comparison([r["seconds"] for r in rows], result["case"]["n"])["clears_noise"]
+               for _, rows in groups):
+            eligible.append(result)
+    if plan["matrix"] == "budgets":
+        report["screen_budget_bytes"] = _pick_budget(eligible)
+
+
 def summarize(data, row):
     pf = data["prefill"]
     sample = dict(arm=row["job"]["arm"], seconds=pf["seconds"], tokens_s=pf["pos"] / pf["seconds"],
                   open_s=data["open_seconds"], open_to_token_s=data["open_to_token_seconds"],
                   peak_rss_bytes=data["peak_rss_bytes"], vm_growth=row["health"]["memory_growth"],
                   lookups=sum(pf["delta"]["main"]), misses=pf["delta"]["main"][1], **pf["stats"])
-    for key in ("first", "steady"):
+    for key in WINDOWS:
         w = data[key]
         sample[key] = dict(seconds=w["seconds"], tokens_s=len(w["tokens"]) / w["seconds"],
                            misses=w["delta"]["main"][1], draft_misses=w["delta"]["draft"][1])
@@ -437,14 +479,17 @@ def check(out):
                   baseline=baseline(plan), switch=plan["switch"], results=results)
     if "arms" in plan:
         report.update(arms=plan["arms"], activation="trace only" if plan["mode"] == "trace" else "unverified")
-    if timed and plan["matrix"] == "budgets":
-        best = min(results, key=lambda r: r["comparison"]["B"]["median_s"])["comparison"]
-        report["screen_budget_bytes"] = next((r["case"]["budget"] for r in results
-            if r["comparison"]["faster_both"] and r["comparison"]["B"]["median_s"] <=
-            best["B"]["median_s"] * (1 + best["noise"])), None)
     summary = out / "summary.json"
-    if summary.exists():
-        require(suite.load(summary) == report, "saved summary differs from raw evidence")
+    has_summary = summary.exists()
+    saved = suite.load(summary) if has_summary else None
+    # Verify pre-screen archives exactly, but never carry their prefill-only winner forward.
+    if timed and has_summary and plan["matrix"] == "budgets":
+        report["screen_budget_bytes"] = _pick_budget(results)
+    archived = saved == report
+    if timed:
+        screen_timing(report, plan)
+    if has_summary:
+        require(archived or saved == report, "saved summary differs from raw evidence")
     return report
 
 
@@ -498,6 +543,8 @@ def confirm(out, repeat, parity_dir, *, mock=False):
                   sessions=[r["session"] for r in reports], results=results)
     if "arms" in reference["plan"]:
         report["activation"] = "unverified"
+    if not mock:
+        screen_timing(report, reference["plan"])
     return report
 
 

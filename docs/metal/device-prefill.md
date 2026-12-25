@@ -2,6 +2,8 @@
 
 `STBL_METAL_LAYER_PREFILL=1` enables a prototype in `stbl_prefill` for prompts longer than eight tokens. The library reads the switch at each call. Any other value keeps the default chunked forward. Short prompts, stream or route dumps, single steps and verification blocks keep their existing paths.
 
+Keep chunked prefill for normal use. A faster prompt can leave the expert cache in a state that slows subsequent decode. Before adopting a layer configuration, [compare both decode windows](prefill-qualification.md) directly with chunked on the target build and cache policy. A slowdown beyond repeat noise in either window disqualifies the configuration.
+
 ## What runs on the device
 
 The [pass](../../stbl/models/qwen4_moe/metal/layer_prefill.cpp) visits each main layer once per span. It feeds up to eight positions at a time through the existing Metal encoders. Each tile folds its GDN deltas and advances the QSA and PLE rings before the next tile uses them. Where the host selects the QSA blocks, it reads the scores only after the front submission completes. The M5 Pro's [parallel attention](m5pro-attention.md#attention) selects in the same submission. It also reads the router logits and keeps each position's ranked routes.

@@ -6,14 +6,14 @@ from statistics import median
 import sys
 
 import check_prefill_profile as profile
+from check_prefill_profile import WINDOWS, slowdown
 from prefill_arms import Once, switches
 import prefill_cases as cases
 import prefill_evidence as evidence
 import run_suite_session as suite
 
 
-SCHEMA = "stbl-metal-prefill-qualification-1"
-WINDOWS = ("first", "steady")
+SCHEMA = "stbl-metal-prefill-qualification-2"
 APPLICATION = ("ttft_s", "engine_ttft_s", "first_text_s", "cancel_engine_s", "cancel_ready_s")
 EXTERNAL = [
     "Frozen policy, held-out output and state parity, and unmodified Checks 1-3 on both builds.",
@@ -29,12 +29,6 @@ def by_arm(rows, field):
 
 def distribution(values):
     return dict(median=median(values), range=[min(values), max(values)])
-
-
-def slowdown(seconds):
-    changes, noise = profile.paired_changes(seconds)
-    return dict(paired_slowdowns=list(map(float, changes)), median_slowdown=float(median(changes)),
-                noise=float(noise), regression=median(changes) > noise)
 
 
 def decode(rows, window):
@@ -60,17 +54,16 @@ def comparison(rows, n, control):
 
 def assess(result, base, arms, repeated):
     case, rows = result["case"], result["runs"]
-    sessions = [comparison(rows[i:i+4], case["n"], arms["A"]) for i in range(0, len(rows), 4)]
-    pooled = comparison(rows, case["n"], arms["A"]) if len(sessions) == 2 else sessions[0]
-    checks = [*sessions, pooled] if len(sessions) == 2 else sessions
-    # Between-session drift can inflate pooled noise and hide a clean regression.
-    regressions = [f"{label} {key}" for label, check in zip(("first ABBA", "repeat ABBA", "pooled"), checks)
+    checks = {label: comparison(group, case["n"], arms["A"]) for label, group in profile.timing_groups(rows)}
+    sessions = [check for label, check in checks.items() if label != "pooled"]
+    pooled = checks.get("pooled", sessions[0])
+    regressions = [f"{label} {key}" for label, check in checks.items()
                    for key in ("prefill", *WINDOWS) if check[key]["regression"]]
-    clears = all(check["prefill"]["clears_noise"] for check in checks)
+    clears = all(check["prefill"]["clears_noise"] for check in checks.values())
     status = "failed" if regressions else "promising" if clears and repeated else "incomplete"
     return dict(case=case, input=dict(result["input"], sha256=base["source"]["files"][cases.input_name(case)]["sha256"]),
                 status=status, regressions=regressions, clears_prefill_noise=clears,
-                meets_50_tokens_s=all(c["prefill"]["meets_50_tokens_s"] for c in checks),
+                meets_50_tokens_s=all(c["prefill"]["meets_50_tokens_s"] for c in checks.values()),
                 meets_15_percent=pooled["prefill"]["meets_15_percent"],
                 health="clean", runs=rows, sessions=sessions, pooled=pooled)
 
@@ -124,22 +117,21 @@ def qualify(first, *, repeat=None, parity=None, trace=None, revision=None, libra
         reasons.append("Missing independent ABBA repeat.")
     if parity is None:
         reasons.append("Missing same-open parity and restore comparison.")
-    # The verdict applies to these timing cases. Coverage and the remaining
-    # qualification gates below can still be open even for a promising pair.
+    if plan["matrix"] != "confirm" or any(g["missing"] for g in groups):
+        reasons.append("Incomplete confirmation matrix. Decode must pass in all 12 cases.")
+    if arms["A"] != "chunked":
+        reasons.append("Missing comparison against chunked. A parent comparison cannot establish decode safety.")
+    if switches(arms["B"]) and not trace:
+        reasons.append("No matched diagnostic trace. Switch activation is unverified.")
+    # A timing pass leaves performance targets and the separate default checks open.
     status = "failed" if failed else "incomplete" if reasons else "promising"
-    if any(g["missing"] for g in groups):
-        reasons.append("Incomplete confirmation matrix. The 50 tokens/s milestone remains open.")
     if any(g["primary_50_tokens_s"] is False for g in groups):
         reasons.append("At least one primary input missed 50 tokens/s.")
-    if arms["A"] != "chunked":
-        reasons.append("Missing comparison against chunked. The 15% gate does not apply to this control.")
-    elif any(g["misses_15_percent"] for g in groups):
+    if arms["A"] == "chunked" and any(g["misses_15_percent"] for g in groups):
         reasons.append("At least one confirmation case missed the chunked 15% gate or lost a run order.")
     added = set(switches(arms["B"])) - set(switches(arms["A"]))
     if added and (arms["A"] == "chunked" or len(added) > 1):
         reasons.append("Missing an immediate layer parent to isolate one switch.")
-    if not trace:
-        reasons.append("No matched diagnostic trace. Switch activation is unverified.")
     if not scan or scan["context"] != 32768:
         reasons.append("Missing matched full 32K memory observations.")
     scenarios = {app["scenario"] for app in apps}

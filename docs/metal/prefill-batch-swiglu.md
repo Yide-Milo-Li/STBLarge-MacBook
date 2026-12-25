@@ -1,9 +1,16 @@
 # Batched routed SwiGLU for Qwen4 Metal prefill
 
-Set both `STBL_METAL_LAYER_PREFILL=1` and `STBL_METAL_PREFILL_BATCH_SWIGLU=1` for
+Leave this experiment disabled for normal use. On a 48 GiB M5 Pro with
+Qwen4-35B-A3B at `e340dd0f`, the first 128 decode tokens took longer with
+batched SwiGLU than with the original layer pass. Batched SwiGLU plus
+pipeline also slowed both decode windows against chunked. These screens
+used 4,096 input tokens, an 8,192-token context, MTP off and a 64 MiB budget.
+
+To reproduce the experiment, set both `STBL_METAL_LAYER_PREFILL=1` and `STBL_METAL_PREFILL_BATCH_SWIGLU=1` for
 [layer-wise prefill](device-prefill.md). The library reads the switches on each
 call. Any other value of the second switch keeps one routed activation per
-job. It has no effect on chunked prefill, verification or single steps.
+job. Chunked prefill, verification and single steps use their existing kernels.
+The cache contents after prefill can still affect decode time.
 
 Each nonempty expert submission packs its gate/up vectors in job order, runs
 one SwiGLU over the active jobs and writes each down result to its original

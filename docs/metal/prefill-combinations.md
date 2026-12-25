@@ -23,10 +23,14 @@ python3 -B "$tests/prefill_compare.py" matrix
 python3 -B "$tests/test_prefill_combinations.py"
 ```
 
-The default matrix lists 17 arms and 59 distinct pairs. Each pair gives the
+The default matrix lists `chunked`, `layer` and standalone `pipeline` at
+64 MiB for the layer paths. These are comparisons to run. Keep chunked
+as the default until the [decode checks](prefill-qualification.md) and
+the other qualification gates pass. Each pair gives the
 [profile](prefill-profile.md) arguments. Each arm gives the corresponding
-capacity and application arguments. Select a smaller set with
-`matrix --arm batch-swiglu+pipeline`. The matrix generator launches no workers.
+capacity and application arguments. To reproduce the original 17 arms
+and 59 pairs, request `matrix --arm batch-swiglu+pipeline+fused-reduce+direct-span`
+explicitly. The matrix generator launches no workers.
 Use `--mib` to choose a common budget. Both layer arms must use the same
 budget. Chunked takes no budget in the capacity or application commands.
 For profiles, `--arm` selects B. The control A defaults to chunked.
@@ -34,15 +38,14 @@ For profiles, `--arm` selects B. The control A defaults to chunked.
 Compare the combination with `--against chunked` for total prefill gain and
 with `--against layer` for the gain over grouping alone. To measure the
 incremental effect of one switch, remove just that switch from the candidate
-and use the resulting arm as the control. For example, the commands below
-measure what pipeline adds to batch SwiGLU. The original `--switch pipeline`
+and use the resulting arm as the control. The commands below compare
+standalone pipeline with chunked. The original `--switch pipeline`
 compares pipeline alone with layer. Keep the budget sweep separate.
 
 ## Check command grouping
 
 Use `--against fused-reduce --arm fused-reduce+coalesce-reduce` to isolate
-the effect of [grouping reduction submissions](prefill-reduce.md). The
-default matrix still covers the original four switches. To include grouping,
+the effect of [grouping reduction submissions](prefill-reduce.md). To include grouping,
 pass `--arm fused-reduce+coalesce-reduce` to `prefill_compare.py matrix`,
 adding any other switches to the same arm. The matrix omits combinations
 that would enable grouping without fusion.
@@ -78,18 +81,18 @@ for the layout costs.
 
 ## Collect and verify one pair
 
-The following Bash commands ran on x86-64 WSL with Python 3.12, the four-layer
-Qwen4 CPU fixture and the two switches present in its libraries. Set `CKPT`
+Use the following Bash commands with the four-layer Qwen4 CPU fixture
+and libraries that support pipeline. Set `CKPT`
 to the fixture beside its converted stores, `LIB` to the ordinary CPU library,
 `TRACE` to its separate diagnostic build and `OUT` to an empty directory outside
 the checkout. Keep each failed or flagged attempt and use fresh paths for a retry.
 
 ```bash
-python3 -B "$tests/prefill_profile.py" --ckpt "$CKPT" --lib "$TRACE" --out "$OUT/trace" --matrix smoke --mode trace --timing-lib "$LIB" --against batch-swiglu --arm batch-swiglu+pipeline
+python3 -B "$tests/prefill_profile.py" --ckpt "$CKPT" --lib "$TRACE" --out "$OUT/trace" --matrix smoke --mode trace --timing-lib "$LIB" --against chunked --arm pipeline
 for run in first repeat parity; do
   mode=time
   if [ "$run" = parity ]; then mode=parity; fi
-  python3 -B "$tests/prefill_profile.py" --ckpt "$CKPT" --lib "$LIB" --out "$OUT/$run" --matrix smoke --mode "$mode" --against batch-swiglu --arm batch-swiglu+pipeline
+  python3 -B "$tests/prefill_profile.py" --ckpt "$CKPT" --lib "$LIB" --out "$OUT/$run" --matrix smoke --mode "$mode" --against chunked --arm pipeline
 done
 python3 -B "$tests/prefill_compare.py" profile "$OUT/first" "$OUT/repeat" "$OUT/parity" "$OUT/trace" > "$OUT/comparison.json"
 ```
@@ -125,7 +128,7 @@ the same intervals.
 This capacity plan reads the fixture metadata without opening a library.
 
 ```sh
-python3 -B "$tests/run_decode_capacity.py" --lib "$LIB" --ckpt "$CKPT" --ids "$CKPT/ids.txt" --capacities 80 --contexts 64 --layer-prefill-bytes 67108864 --arm batch-swiglu+pipeline --plan-only --json "$OUT/capacity-plan.json"
+python3 -B "$tests/run_decode_capacity.py" --lib "$LIB" --ckpt "$CKPT" --ids "$CKPT/ids.txt" --capacities 80 --contexts 64 --layer-prefill-bytes 67108864 --arm pipeline --plan-only --json "$OUT/capacity-plan.json"
 ```
 
 For a native [scan](phase5-capacity.md), use production IDs, the target capacity
@@ -142,9 +145,9 @@ server, including cancellation, session restore and prefix reuse.
 
 ```bash
 for i in 0 1 2 3; do
-  arm=batch-swiglu
-  if [ "$i" = 1 ] || [ "$i" = 2 ]; then arm=batch-swiglu+pipeline; fi
-  python3 -B "$tests/prefill_latency.py" --mock --arm "$arm" --layer-bytes 67108864 > "$OUT/latency-$i.json"
+  args=(--arm chunked)
+  if [ "$i" = 1 ] || [ "$i" = 2 ]; then args=(--arm pipeline --layer-bytes 67108864); fi
+  python3 -B "$tests/prefill_latency.py" --mock "${args[@]}" > "$OUT/latency-$i.json"
 done
 python3 -B "$tests/prefill_compare.py" latency "$OUT"/latency-{0,1,2,3}.json > "$OUT/latency.json"
 ```

@@ -28,14 +28,24 @@ The checkout running the checker can differ from the capture revision.
 | --- | --- |
 | `failed` | A window regressed beyond noise, a worker failed or the evidence disagrees. Invalid evidence yields no timings. |
 | `contaminated` | A host flag, refusal or VM alarm invalidated the comparison. Keep the attempts and collect a new sequence. |
-| `incomplete` | Missing evidence, a mock replay or an inconclusive prefill gain. |
-| `promising` | The measured cases beat prefill noise in both sessions and together, with matching same-open parity and no measured decode regression. |
+| `incomplete` | Missing evidence, a partial matrix, a parent-only comparison, a mock replay or an inconclusive prefill gain. |
+| `promising` | All 12 `confirm` cases beat prefill noise against chunked in both sessions and together, with matching same-open parity and no measured decode regression. Explicit switches also require a matched trace. |
 
 Only `promising` exits 0. A usage error exits 2. Every report leaves
 `default_qualified` false. Check `reasons`, `coverage` and `external_gates`
 even after exit 0. The tool compares one candidate with one control at a
 time. It does not rank budgets or assign a gain to an individual switch
 when several changed.
+
+Use the top-level status to decide which candidates to keep testing.
+Rerun older captures to produce `stbl-metal-prefill-qualification-2`.
+Version 1 could report a successful screen for a subset of cases or
+for a comparison against a layer parent alone.
+An individual case can be `promising` against its own control while the
+overall report remains `incomplete`. For a pipeline candidate, capture
+`--against chunked --arm pipeline` for the verdict. A separate
+`--against layer --arm pipeline` comparison isolates the switch.
+Never combine gains or decode timings across those controls.
 
 Each case keeps its input digest, mix, length, context, MTP mode, byte
 budget, slots and CRC. JSON includes raw timings in acquisition order,

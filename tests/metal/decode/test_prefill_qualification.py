@@ -169,7 +169,8 @@ class Qualification(unittest.TestCase):
                 summary = tool.profile.comparison(seconds, 4096)
                 self.assertTrue(summary["meets_15_percent"])
                 self.assertIs(summary["clears_noise"], clears)
-                self.assertEqual(result["status"], "promising" if clears else "incomplete")
+                self.assertEqual(case["status"], "promising" if clears else "incomplete")
+                self.assertEqual(result["status"], "incomplete")
 
     def test_pooled_noise_cannot_erase_first_session(self):
         session(self.first, "a")
@@ -182,6 +183,81 @@ class Qualification(unittest.TestCase):
         case, = result["cases"]
         self.assertEqual(case["regressions"], ["first ABBA steady"])
         self.assertFalse(case["pooled"]["steady"]["regression"])
+        checked = profile.confirm(self.first, self.repeat, self.parity)
+        self.assertEqual(checked["results"][0]["decode_regressions"], case["regressions"])
+
+    def test_parent_only_cannot_pass_even_with_full_coverage(self):
+        session(self.first, "a", "confirm", switch="pipeline")
+        session(self.repeat, "b", "confirm", switch="pipeline")
+        session(self.parity, "c", "confirm", "parity", switch="pipeline")
+        result = tool.report(self.first, repeat=self.repeat, parity=self.parity)
+        self.assertTrue(result["coverage"][0]["primary_50_tokens_s"])
+        self.assertEqual(result["status"], "incomplete")
+        self.assertIn("Missing comparison against chunked", result["reasons"][0])
+
+    def test_switch_needs_activation_evidence(self):
+        pair = arms.pair("chunked", "pipeline")
+
+        def explicit(row, manifest):
+            manifest["plan"].update(switch=None, arms=pair)
+            for call in row.get("parity", [row]):
+                arm = call.get("arm", row["job"]["arm"])
+                call["prefill"]["settings"] = cases.settings(row["job"]["case"], arm, pair)
+
+        for path, mode in ((self.first, "time"), (self.repeat, "time"), (self.parity, "parity")):
+            session(path, path.name, "confirm", mode)
+            edit(path, explicit)
+        result = tool.report(self.first, repeat=self.repeat, parity=self.parity)
+        self.assertEqual(result["status"], "incomplete", result["reasons"])
+        self.assertIn("Switch activation is unverified", result["reasons"][0])
+
+    def test_fast_candidate_loses_one_decode_window_in_repeat(self):
+        session(self.first, "a", "confirm")
+        session(self.repeat, "b", "confirm")
+        session(self.parity, "c", "confirm", "parity")
+        for window, seconds in (("first", 2.15), ("steady", 2.0284)):
+            with self.subTest(window=window):
+                def regress(row, manifest):
+                    case = row["job"]["case"]
+                    if case["context"] == 32768 and case["mix"] == "code" and case["mtp"] and row["job"]["arm"] == "B":
+                        row["first"]["seconds"] = row["steady"]["seconds"] = 2
+                        row[window]["seconds"] = seconds
+
+                edit(self.repeat, regress)
+                result = tool.report(self.first, repeat=self.repeat, parity=self.parity)
+                self.assertTrue(result["coverage"][0]["primary_50_tokens_s"])
+                self.assertEqual(result["status"], "failed")
+                self.assertEqual(result["cases"][-1]["regressions"], [f"repeat ABBA {window}"])
+
+    def test_screen_excludes_regressions_before_ranking_and_rechecks_archives(self):
+        session(self.first, "a", "budgets")
+
+        def faster(row, manifest):
+            if row["job"]["arm"] == "B" and row["job"]["case"]["budget"] == 192 << 20:
+                row["prefill"]["seconds"] -= 10
+                row["first"]["seconds"] = 2.15
+
+        edit(self.first, faster)
+        report = profile.check(self.first)
+        self.assertEqual(report["screen_budget_bytes"], 64 << 20)
+        self.assertEqual(report["results"][2]["decode_regressions"], ["first ABBA first"])
+        saved = self.first / "summary.json"
+        archive = deepcopy(report)
+        for row in archive["results"]:
+            del row["decode_regressions"]
+        archive["screen_budget_bytes"] = 192 << 20
+        suite.write(saved, archive)
+        self.assertEqual(profile.check(self.first), report)
+        for bad in (dict(archive, screen_budget_bytes=64 << 20), dict(report, screen_budget_bytes=192 << 20)):
+            suite.write(saved, bad)
+            with self.assertRaisesRegex(ValueError, "saved summary"):
+                profile.check(self.first)
+        suite.write(saved, report)
+        session(self.repeat, "b", "budgets")
+        session(self.parity, "c", "budgets", "parity")
+        edit(self.repeat, lambda r, m: r["steady"].update(seconds=2.0284 if r["job"]["arm"] == "B" else 2))
+        self.assertIsNone(profile.check(self.repeat)["screen_budget_bytes"])
+        self.assertIsNone(profile.confirm(self.first, self.repeat, self.parity)["screen_budget_bytes"])
 
     def test_full_matrix_with_one_miss(self):
         session(self.first, "a", "confirm")
@@ -189,10 +265,13 @@ class Qualification(unittest.TestCase):
         session(self.parity, "c", "confirm", "parity")
         result = tool.report(self.first, repeat=self.repeat, parity=self.parity)
         self.assertEqual(result["status"], "promising", result["reasons"])
+        self.assertEqual(result["schema"], "stbl-metal-prefill-qualification-2")
         group, = result["coverage"]
         self.assertEqual((group["covered"], group["missing"]), (12, []))
         self.assertTrue(group["primary_50_tokens_s"])
         self.assertFalse(result["default_qualified"])
+        cmd = [sys.executable, "-B", tool.__file__, self.first, "--repeat", self.repeat, "--parity", self.parity]
+        self.assertIn("PROMISING", subprocess.check_output(cmd, text=True))
         missed = dict(n=4096, context=8192, mix="code", mtp=True, budget=64 << 20)
         for directory in (self.first, self.repeat):
             edit(directory, lambda r, m: r["prefill"].update(seconds=90 + r["seq"] / 100)
@@ -208,7 +287,8 @@ class Qualification(unittest.TestCase):
             session(self.repeat, "b")
             session(self.parity, "c", mode="parity")
         result = tool.report(self.first, repeat=self.repeat, parity=self.parity)
-        self.assertEqual(result["status"], "promising", result["reasons"])
+        self.assertEqual(result["status"], "incomplete", result["reasons"])
+        self.assertEqual(result["cases"][0]["status"], "promising")
         self.assertIsNone(result["coverage"][0]["primary_50_tokens_s"])
         session(self.repeat, "b")
         self.assertEqual(tool.report(self.first, repeat=self.repeat)["status"], "failed")
@@ -316,7 +396,9 @@ class Qualification(unittest.TestCase):
         rows = [suite.load(self.first / f"{i:03}.json") for i in range(4)]
         session(self.repeat, "b")
         session(self.parity, "c", mode="parity")
-        self.assertEqual(tool.report(self.first, repeat=self.repeat, parity=self.parity)["status"], "promising")
+        clean = tool.report(self.first, repeat=self.repeat, parity=self.parity)
+        self.assertEqual(clean["status"], "incomplete")
+        self.assertEqual(clean["cases"][0]["status"], "promising")
         for directory, order in ((self.repeat, (0, 1, 2, 3)), (self.repeat, (3, 2, 1, 0)), (self.first, (0, 1, 1, 0))):
             with self.subTest(directory=directory.name, order=order):
                 session(self.first, "a")
@@ -335,11 +417,14 @@ class Qualification(unittest.TestCase):
         edit(self.repeat, lambda r, m: r.update(pid=r["pid"] + 10, open_seconds=9.99))
         cmd = [sys.executable, "-B", Path(tool.__file__), self.first, "--repeat", self.repeat,
                "--parity", self.parity, "--trace", self.trace]
-        text = subprocess.check_output(cmd, text=True)
-        self.assertIn("diagnostic build only", text)
-        data = subprocess.check_output([*cmd, "--json"])
-        self.assertEqual(data, subprocess.check_output([*cmd, "--json"]))
-        result = json.loads(data)
+        text = subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
+        self.assertEqual(text.returncode, 1)
+        self.assertIn("diagnostic build only", text.stdout)
+        data = subprocess.run([*cmd, "--json"], stdout=subprocess.PIPE)
+        self.assertEqual(data.returncode, 1)
+        self.assertEqual(data.stdout, subprocess.run([*cmd, "--json"], stdout=subprocess.PIPE).stdout)
+        result = json.loads(data.stdout)
+        self.assertEqual(result["status"], "incomplete")
         self.assertEqual(len(result["cases"][0]["pooled"]["prefill"]["gains"]), 4)
         self.assertIsNone(result["cases"][0]["meets_15_percent"])
         self.assertFalse(result["default_qualified"])

@@ -48,7 +48,11 @@ Native timing uses the shared Metal benchmark lock, suite host checks, a clean c
 
 The offline checker recomputes the order, hashes, counters, outputs and summary. Add `--require-timing` to reject mock, trace or parity evidence. On a first timing directory, `--confirm REPEAT PARITY` also checks a second independent timing directory and the matching same-open parity directory. Use the same build and experiment settings throughout.
 
-For each case the gain is `1 - B / A` in adjacent pairs. Each report names its `baseline`, which is `chunked` or, for `--switch`, the `layer` parent. The 15% rule compares with chunked prefill, so `meets_15_percent` is null for a switch. Divide each arm's range by its median and take the larger ratio as repeat noise. Throughput uses input length divided by median seconds. The report gives the saving needed for each target as `median_seconds - positions / target_rate`. The budget screen suggests the smallest size faster in both orders within the fastest candidate's repeat noise. A screen alone cannot establish memory fit, decode safety or a new default.
+For each case the gain is `1 - B / A` in adjacent pairs. Each report names its `baseline`. The 15% rule requires a chunked control, so `meets_15_percent` is null for a layer or switch parent. Divide each arm's range by its median and take the larger ratio as repeat noise. Throughput uses input length divided by median seconds. The report gives the saving needed for each target as `median_seconds - positions / target_rate`.
+
+Each timed case lists `decode_regressions` by session and window. The budget screen first excludes any budget that slows the first or next 128 decode tokens beyond noise, loses a run order or fails to beat prefill noise. With `--confirm`, each session and the pooled measurements must pass. Of the remaining budgets, `screen_budget_bytes` picks the smallest within the fastest one's repeat noise, or returns `null` if none pass. The checker verifies archived summaries against the original measurements and recomputes the selection even for older captures.
+
+`--require-timing` verifies the evidence format. Use [the qualification report](prefill-qualification.md) for the verdict across inputs and MTP modes. A budget screen alone cannot establish memory fit, decode safety or a new default.
 
 ## Host coverage
 

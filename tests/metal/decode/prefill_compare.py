@@ -8,7 +8,7 @@ from capacity_scan import verify_pair
 import check_prefill_profile as profile
 from check_prefill_profile import require, validate_build
 from draft_experiment_analysis import count, number
-from prefill_arms import SWITCHES, add_arm, matrix, pair
+from prefill_arms import add_arm, matrix, pair
 from prefill_cases import BUDGETS
 import prefill_latency_evidence as latency
 import run_suite_session as suite
@@ -118,7 +118,7 @@ def match_profile(directory, result, candidate, budget):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    generate = sub.add_parser("matrix", help="emit argument lists for every subset and immediate parent")
+    generate = sub.add_parser("matrix", help="compare pipeline with chunked and layer, or select switches with --arm")
     add_arm(generate)
     generate.add_argument("--mib", choices=BUDGETS, type=int, default=64)
     prof = sub.add_parser("profile", help="compare explicit ABBA runs, same-open parity and diagnostic trace")
@@ -134,7 +134,7 @@ def main():
         command.add_argument("--profile", type=Path, help="also match this ordinary native timing directory")
     args = parser.parse_args()
     if args.command == "matrix":
-        result = matrix(args.arm or "+".join(SWITCHES), args.mib)
+        result = matrix(args.arm or "pipeline", args.mib)
     elif args.command == "profile":
         result = compare_profile(args.first, args.repeat, args.parity, args.trace)
     else:

@@ -161,7 +161,12 @@ class Combinations(unittest.TestCase):
                 compare.compare_profile(*dirs)
 
     def test_matrix(self):
+        cmd = [sys.executable, "-B", compare.__file__, "matrix"]
+        default = json.loads(subprocess.check_output(cmd))
+        self.assertEqual(default, arms.matrix("pipeline", 64))
+        self.assertEqual(set(default["arms"]), {"chunked", "layer", "pipeline"})
         matrix = arms.matrix(ALL, 64)
+        self.assertEqual(json.loads(subprocess.check_output([*cmd, "--arm", ALL])), matrix)
         self.assertEqual(len(matrix["arms"]), 17)
         self.assertEqual(len(matrix["pairs"]), 59)
         edges = {(p["A"], p["B"]) for p in matrix["pairs"]}
