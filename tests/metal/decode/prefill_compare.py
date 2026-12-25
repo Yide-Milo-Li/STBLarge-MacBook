@@ -8,7 +8,7 @@ from capacity_scan import verify_pair
 import check_prefill_profile as profile
 from check_prefill_profile import require, validate_build
 from draft_experiment_analysis import count, number
-from prefill_arms import add_arm, matrix, pair
+from prefill_arms import HOST_COUNTERS, add_arm, matrix, pair
 from prefill_cases import BUDGETS
 import prefill_latency_evidence as latency
 import run_suite_session as suite
@@ -23,7 +23,7 @@ def diagnostic(trace):
                 submissions_by_kind=trace["submissions_by_kind"],
                 counts={k: trace.get(k) for k in ("submissions", "dispatches", "spans", "tiles", "copies_bytes",
                                                   "routed_batches", "ahead_leases", "deferred_leases",
-                                                  "direct_span_tiles", "retries")})
+                                                  "direct_span_tiles", *HOST_COUNTERS, "retries")})
 
 
 def compare_profile(first, repeat, parity, trace):

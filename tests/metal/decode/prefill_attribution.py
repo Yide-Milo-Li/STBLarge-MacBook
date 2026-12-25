@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 
 from draft_experiment_analysis import count, number
+from prefill_arms import HOST_COUNTERS
 
 
 TIMES = ("encode_us", "commit_us", "wait_us", "gpu_us", "qsa_select_us")
@@ -261,6 +262,9 @@ class Capture:
                 count(s["spans"]) == spans and count(s["tiles"]) == tiles and count(s["routed_batches"]) == self.batches
                 and count(s["direct_span_tiles"]) in (0, tiles * len(self.types) if spans else 0), "stale counters")
         require(count(s["ahead_leases"]) + count(s["deferred_leases"]) < max(1, self.batches), "stale lease counts")
+        if HOST_COUNTERS.keys() & s.keys():
+            require(all(key in s and count(s[key]) in (0, spans * len(self.types)) for key in HOST_COUNTERS),
+                    "incomplete host planner counters")
         if spans:
             require(count(s["expert_top_k"]) == self.k and count(s["expert_layers"]) == len(self.types) and
                     count(s["expert_run_count"]) == self.runs and count(s["expert_run_jobs"]) == jobs,

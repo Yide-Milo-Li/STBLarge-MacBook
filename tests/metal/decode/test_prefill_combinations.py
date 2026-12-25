@@ -292,7 +292,8 @@ class Combinations(unittest.TestCase):
 
     def test_no_ambient_settings(self):
         case = cases.cases("screen", 64)[0]
-        with patch.dict(os.environ, dict.fromkeys(arms.SWITCHES.values(), "1"), STBL_METAL_PREFILL_TRACE_FILE="old"):
+        inherited = dict.fromkeys((*arms.SWITCHES.values(), *arms.OPTIONS.values()), "1")
+        with patch.dict(os.environ, inherited, STBL_METAL_PREFILL_TRACE_FILE="old"):
             for arm in ("A", "B", "control"):
                 env = prefill_profile.environment(dict(case=case, arm=arm), PAIR, False, None)
                 name = PAIR.get(arm, "chunked")
@@ -334,6 +335,46 @@ class Combinations(unittest.TestCase):
         for flags in (["--arm", ALL], ["--arm", "chunked", "--layer-prefill-bytes", "1"]):
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 run_decode_capacity.main(["--lib", ".", "--ckpt", ".", "--ids", ".", "--json", ".", *flags])
+
+    def test_host_paths(self):
+        both = "batch-lookup+fast-plan"
+        self.assertEqual(arms.canonical("fast-plan+batch-lookup"), both)
+        plan = arms.matrix(both, 64)
+        self.assertEqual(set(plan["arms"]), {"chunked", "layer", "batch-lookup", "fast-plan", both})
+        self.assertEqual({p["A"] for p in plan["pairs"] if p["B"] == both},
+                         {"chunked", "layer", "batch-lookup", "fast-plan"})
+        model = dict(layers=4, top_k=4)
+        stats = dict(routed_batches=8, ahead_leases=0, deferred_leases=0, direct_span_tiles=0,
+                     stages=dict(rank_swiglu=dict(dispatches=17 * 4 * 4), reduce=dict(dispatches=17 * 4 * 2)))
+        for name in ("layer", "batch-lookup", "fast-plan", both):
+            env = arms.arm_settings(name, BUDGET)
+            self.assertEqual(arms.observed_settings(env), env)
+            # Sixteen rows followed by a one-row tail still visit every layer twice.
+            counts = dict(batch_lookup_layers=8 if "batch-lookup" in name else 0,
+                          fast_plan_layers=8 if "fast-plan" in name else 0)
+            checker.path_trace(stats | counts, env, 16, 17, model, 8, True)
+            for key in counts:
+                for bad in (4, 8 - counts[key], True):
+                    with self.subTest(arm=name, key=key, bad=bad), self.assertRaises(ValueError):
+                        checker.path_trace(stats | counts | {key: bad}, env, 16, 17, model, 8, True)
+        with self.assertRaisesRegex(ValueError, "batch_lookup_layers"):
+            checker.path_trace(stats, arms.arm_settings(both, BUDGET), 16, 17, model, 8, True)
+
+    def test_host_control_needs_counters(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            session(path, "trace", "a", pair=arms.pair(ALL, ALL + "+fast-plan"))
+            with self.assertRaisesRegex(ValueError, "missing host planner counters"):
+                checker.check(path)
+            attempts = suite.load(path / "attempts.json")
+            for i, row in enumerate(attempts):
+                trace = path / f"{i:03}.jsonl"
+                records = [json.loads(line) for line in trace.read_text().splitlines()]
+                records[-1].update(batch_lookup_layers=0, fast_plan_layers=40 * records[-1]["spans"] if i else 0)
+                trace.write_text("".join(json.dumps(record) + "\n" for record in records))
+                row["jsonl"] = suite.sha256_file(trace)
+            suite.write(path / "attempts.json", attempts)
+            self.assertEqual(checker.check(path)["arms"]["B"], ALL + "+fast-plan")
 
     def test_dispatch_evidence(self):
         env = arms.arm_settings(ALL, BUDGET)

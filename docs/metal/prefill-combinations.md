@@ -12,6 +12,8 @@ unchanged.
 | `fused-reduce` | `STBL_METAL_PREFILL_FUSED_REDUCE` | Only `fused_reduce` appears for reduction, with `ceil(rows / 64)` dispatches per span and layer. The control has two `reduce` dispatches per position and layer. |
 | `direct-span` | `STBL_METAL_PREFILL_DIRECT_SPAN` | `direct_span_tiles` equals the layer count times the number of eight-position tiles, rounding the tail up. |
 | `coalesce-reduce` | `STBL_METAL_PREFILL_COALESCE_REDUCE` | Groups up to eight consecutive `fused_reduce` dispatches per submission within each layer and span. Requires `fused-reduce`. |
+| `batch-lookup` | `STBL_METAL_PREFILL_BATCH_LOOKUP` | One batched residency query per layer and span in `batch_lookup_layers`. |
+| `fast-plan` | `STBL_METAL_PREFILL_FAST_PLAN` | One call to the reusable planner per layer and span in `fast_plan_layers`. |
 
 ## Choose a comparison
 
@@ -34,6 +36,14 @@ explicitly. The matrix generator launches no workers.
 Use `--mib` to choose a common budget. Both layer arms must use the same
 budget. Chunked takes no budget in the capacity or application commands.
 For profiles, `--arm` selects B. The control A defaults to chunked.
+
+To isolate the host work, run `matrix --arm batch-lookup+fast-plan`.
+Test each option separately and together. The trace must show zero for
+each inactive path, including both counters on the chunked control. An
+active path must cover every layer of every span, including a partial
+final span. The checker still accepts older traces without these counters
+for comparisons that use neither option. Check the two decode windows
+against chunked before retaining a candidate.
 
 Compare the combination with `--against chunked` for total prefill gain and
 with `--against layer` for the gain over grouping alone. To measure the

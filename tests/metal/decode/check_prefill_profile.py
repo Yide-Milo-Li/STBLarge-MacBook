@@ -12,7 +12,7 @@ import sys
 import capacity_probe
 import run_suite_session as suite
 from draft_experiment_analysis import count, digest, number
-from prefill_arms import COALESCE, switches
+from prefill_arms import COALESCE, HOST_COUNTERS, HOST_PATHS, switches
 from prefill_attribution import CALL_TIMES, analyze
 from prefill_cases import (MIXES, RESERVED, SCHEMA, TIMING, TRAIN, input_name, labels, read_ids, schedule,
                            selection, settings)
@@ -132,6 +132,9 @@ def path_trace(summary, env, capacity, n, model, submissions, direct_counter, fu
         tiles = model["layers"] * ((n + 7) // 8) if layer and direct else 0
         require("direct_span_tiles" in summary and count(summary["direct_span_tiles"]) == tiles,
                 "wrong or missing direct span tile count")
+    for key, variable in HOST_COUNTERS.items():
+        expected = len(spans) * model["layers"] if layer and env.get(variable) == "1" else 0
+        require(count(summary.get(key, 0)) == expected, f"wrong or missing {key}")
 
 
 def trace_summary(path, case, model, pf, readers, direct_counter=False, check_groups=False):
@@ -292,10 +295,12 @@ def validate_attempt(out, manifest, seq, row):
             count(t, 0, model["vocab"] - 1)
         prev, token = window, window["next"]
     if trace:
-        # Check both the grouped candidate and its ordinary fused control.
-        check_groups = "coalesce-reduce" in switches(labels(selection(plan))["B"])
+        candidate = switches(labels(selection(plan))["B"])
         data["trace"] = trace_summary(out / f"{seq:03}.jsonl", case, model, pf, manifest["readers"],
-                                      manifest.get("direct_span_counter", False), check_groups)
+                                      manifest.get("direct_span_counter", False), "coalesce-reduce" in candidate)
+        # A new comparison needs explicit zeros on its control, even for chunked prefill.
+        if HOST_PATHS.keys() & set(candidate):
+            require(HOST_COUNTERS.keys() <= data["trace"].keys(), "missing host planner counters")
     if not mock and (not trace or "arms" in plan):
         health(row["health"], data)
     return data

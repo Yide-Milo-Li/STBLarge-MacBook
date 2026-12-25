@@ -169,6 +169,19 @@ class Attribution(unittest.TestCase):
             with self.subTest(target=target), self.assertRaisesRegex(ValueError, "host QSA selection"):
                 self.read(raw)
 
+    def test_host_planner_counts(self):
+        for chunked in (False, True):
+            trace = capture(chunked=chunked)
+            self.read(trace)  # Archived captures predate both counters.
+            trace[-1].update(batch_lookup_layers=0, fast_plan_layers=0 if chunked else 2)
+            self.read(trace)
+            for bad in (2 if chunked else 1, None, False):
+                with self.subTest(chunked=chunked, bad=bad), self.assertRaises(ValueError):
+                    self.read([*trace[:-1], dict(trace[-1], batch_lookup_layers=bad)])
+            del trace[-1]["fast_plan_layers"]
+            with self.assertRaisesRegex(ValueError, "host planner"):
+                self.read(trace)
+
     def test_stale_summary_and_split(self):
         for key in ("retries", "tiles", "spans", "mtp_positions", "qsa_select_us", "routed_batches",
                     "expert_run_jobs", "expert_run_count", "direct_span_tiles"):

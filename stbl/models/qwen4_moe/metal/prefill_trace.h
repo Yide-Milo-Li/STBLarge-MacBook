@@ -193,6 +193,8 @@ struct PrefillTrace {
         file << "{\"positions\":" << positions << ",\"spans\":" << spans << ",\"tiles\":" << tiles
              << ",\"readers\":" << readers << ",\"copies_bytes\":" << copies << ",\"retries\":" << retries
              << ",\"direct_span_tiles\":" << direct_span_tiles
+             << ",\"batch_lookup_layers\":" << batch_lookup_layers
+             << ",\"fast_plan_layers\":" << fast_plan_layers
              << ",\"routed_batches\":" << routed_batches;
         if (model) {
             file << ",\"attribution\":{\"version\":1,\"call_id\":\"" << call_id << "\",\"count\":" << submissions
@@ -253,6 +255,7 @@ struct PrefillTrace {
     bool mtp = false;
     uint64_t copies = 0, tiles = 0, spans = 0, retries = 0, flushed = 0, routed_batches = 0;
     uint64_t ahead_leases = 0, deferred_leases = 0, direct_span_tiles = 0;
+    uint64_t batch_lookup_layers = 0, fast_plan_layers = 0;
     uint32_t runs[kForwardWidth * kMaxRoutedExperts]{}, run_top_k = 0;
     size_t pending_jobs = 0, pending_runs = 0, run_layers = 0;
     uint64_t run_jobs = 0, run_count = 0, run_batches = 0;

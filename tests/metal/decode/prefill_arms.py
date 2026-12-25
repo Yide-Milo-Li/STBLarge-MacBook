@@ -14,7 +14,12 @@ LIMITS = {
     "short-tail": "STBL_METAL_PREFILL_SHORT_TAIL",
 }
 COALESCE = "STBL_METAL_PREFILL_COALESCE_REDUCE"
-OPTIONS = {"coalesce-reduce": COALESCE, **LIMITS}
+HOST_PATHS = {
+    "batch-lookup": "STBL_METAL_PREFILL_BATCH_LOOKUP",
+    "fast-plan": "STBL_METAL_PREFILL_FAST_PLAN",
+}
+HOST_COUNTERS = {name.replace("-", "_") + "_layers": key for name, key in HOST_PATHS.items()}
+OPTIONS = {"coalesce-reduce": COALESCE, **HOST_PATHS, **LIMITS}
 
 
 def valid_group(names):
@@ -56,7 +61,8 @@ class Once(argparse.Action):
 def add_arm(parser, option="--arm"):
     parser.add_argument(option, type=canonical, action=Once,
                         help="chunked, layer, or a '+' combination of " +
-                        ", ".join([*SWITCHES, "coalesce-reduce (needs fused-reduce)", *(k + "=N" for k in LIMITS)]))
+                        ", ".join([*SWITCHES, "coalesce-reduce (needs fused-reduce)", *HOST_PATHS,
+                                   *(k + "=N" for k in LIMITS)]))
 
 
 def pair(a, b):
