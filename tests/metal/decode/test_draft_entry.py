@@ -273,6 +273,7 @@ def server(root, lib, mode):
                 assert max(widths) > 1, widths
             widths.clear()
             eng.lib.stbl_reset(eng.m)
+            eng.eos_ids = frozenset()  # all 100 tokens, because a slow step can put the retry off to round 50
             choice = serve.Choice(sampler=serve.Sampler(0.8, top_k=4, seed=29))
             third, _ = eng.turn(serve.Session("three"), PROMPT, 100, ch=choice)
             if mode == "retry":

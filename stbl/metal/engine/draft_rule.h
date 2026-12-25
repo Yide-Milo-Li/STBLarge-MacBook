@@ -61,8 +61,9 @@ public:
     };
 
     Round start(VerifyPrice price, double flush_seconds) {
-        if (!std::isfinite(price.fixed) || !std::isfinite(price.slope) || !std::isfinite(price.draft) ||
-            price.draft < 0) throw std::invalid_argument("invalid verify price");
+        if (!std::isfinite(price.fixed) || !std::isfinite(price.slope) || !std::isfinite(price.draft))
+            throw std::invalid_argument("invalid verify price");
+        price.draft = std::max(0.0, price.draft);  // negative after the caller's wall clock was set back
         update(fixed_, flush_seconds);
         Round r{price, std::max(0.0, first_ - later_), 0};
         r.best = cost(r, 0, 1);

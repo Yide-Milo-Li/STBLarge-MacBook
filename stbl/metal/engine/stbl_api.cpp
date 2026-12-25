@@ -462,8 +462,8 @@ int predict(stbl_model *m, int token, int *ids, float *conf, const VerifyPrice *
         if (!m->mtp) throw std::runtime_error("no draft head: open with STBL_DSPARK=1");
         if (!ids || !conf || !m->decoder->position() || token < 0 || token >= m->vocab)
             throw std::runtime_error("draft requires a prefix, token and output buffers");
-        if (price && (!std::isfinite(price->fixed) || !std::isfinite(price->slope) ||
-                      !std::isfinite(price->draft) || price->draft < 0)) throw std::runtime_error("invalid verify price");
+        if (price && (!std::isfinite(price->fixed) || !std::isfinite(price->slope) || !std::isfinite(price->draft)))
+            throw std::runtime_error("invalid verify price");
         end_block(m);
         // A zero-draft decision or a failed projection can leave the hint
         // unclaimed. A main-layer acquire cannot retire group 1 holds.

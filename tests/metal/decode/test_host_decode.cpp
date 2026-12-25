@@ -1379,6 +1379,10 @@ static void test_rule_retry() {
         // Without margins the chance is 48%, which this price still refuses.
         CHECK(wait(other, 0, {0.02, 0.02, 0}, margin) == 50 && go(other, 0, {0.02, 0.02, 0}, margin) == 0);
     }
+    // The callers time a draft with the wall clock. One that was set back gives a negative time, which counts as none.
+    config.dynamic = 0;
+    DraftRule back(config), zero(config);
+    CHECK(back.start({0.03, 0.01, -0.07}, 0).best == zero.start({0.03, 0.01, 0}, 0).best);
 }
 
 static void test_draft(Model &m) {
