@@ -1,0 +1,61 @@
+// Host stand-ins for the operations used by kernels_qwen4_wide_f11.metal.
+#define device
+#define constant const
+#define kernel
+#define thread
+#define threadgroup static
+
+namespace metal {
+using uint = uint32_t;
+using ushort = uint16_t;
+using uchar = uint8_t;
+using ulong = uint64_t;
+
+// Only unpack4 writes individual BF16 components. Count each vector once
+// so a second SIMD group decoding the same weights fails even with parity.
+static uint decoded;
+struct ushort4 {
+    ushort v[4];
+    ushort operator[](uint i) const { return v[i]; }
+    ushort &operator[](uint i) {
+        if (!i) ++decoded;
+        return v[i];
+    }
+};
+
+struct float4 {
+    float v[4];
+    float &operator[](uint i) { return v[i]; }
+    void operator+=(float4 other) {
+        for (uint i = 0; i < 4; ++i) v[i] += other[i];
+    }
+};
+
+template <typename To, typename From>
+To as_type(From value) {
+    static_assert(sizeof(To) == sizeof(From));
+    To result;
+    std::memcpy(&result, &value, sizeof result);
+    return result;
+}
+
+enum class mem_flags { mem_threadgroup };
+static uint barriers, products, current_lane, step;
+inline void threadgroup_barrier(mem_flags) { ++barriers; }
+
+inline float4 fma(float4 x, float4 w, float4 sum) {
+    ++products;
+    for (uint i = 0; i < 4; ++i) sum[i] = std::fma(x[i], w[i], sum[i]);
+    return sum;
+}
+
+// Visit lanes in descending order. Only residues below mask feed the
+// eventual residue-zero store. Their partners have saved each pre-add value.
+inline float4 simd_shuffle_xor(float4 value, uint mask) {
+    static float4 operands[24][32];
+    if (step >= 24 || mask != (4u >> (step % 3))) throw std::runtime_error("wrong SIMD reduction order");
+    auto &saved = operands[step++];
+    saved[current_lane] = value;
+    return (current_lane & 7u) < mask ? saved[current_lane ^ mask] : float4{};
+}
+}  // namespace metal

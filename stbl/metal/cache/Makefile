@@ -73,6 +73,28 @@ $(BUILD_DIR)/tsan/test_cache: $(TEST_DIR)/test_cache.cpp $(CACHE_DEPS) | $(BUILD
 
 tools: $(BUILD_DIR)/trace_tool $(BUILD_DIR)/cache_sim
 
+# Standalone Qwen4 layer-wise replay. The engine and the generic simulator
+# have no dependency on the model's prefill scheduler.
+REPLAY_MODEL := $(STBL_DIR)/models/qwen4_moe/metal
+REPLAY_SRCS := $(REPLAY_MODEL)/reference/cache_replay.cpp route_trace.cpp
+REPLAY_DEPS := $(REPLAY_SRCS) $(REPLAY_MODEL)/reference/prefill.h $(wildcard $(REPLAY_MODEL)/*.h \
+	*.h ../compute/*.h ../weights/*.h $(STBL_DIR)/core/*.h $(STBL_DIR)/*.h) Makefile
+
+.PHONY: cache-replay test-cache-replay test-cache-replay-sanitize
+cache-replay: $(BUILD_DIR)/cache_replay
+
+$(BUILD_DIR)/cache_replay: $(REPLAY_DEPS) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(REPLAY_SRCS) -o "$@"
+
+$(BUILD_DIR)/san/cache_replay: $(REPLAY_DEPS) | $(BUILD_DIR)/san
+	$(CXX) $(SAN_CXXFLAGS) $(REPLAY_SRCS) -o "$@"
+
+test-cache-replay: $(BUILD_DIR)/cache_replay $(BUILD_DIR)/trace_tool
+	python3 -B "$(TEST_DIR)/test_cache_replay.py" "$<" "$(BUILD_DIR)/trace_tool"
+
+test-cache-replay-sanitize: $(BUILD_DIR)/san/cache_replay $(BUILD_DIR)/trace_tool
+	$(SAN_ENV) python3 -B "$(TEST_DIR)/test_cache_replay.py" "$<" "$(BUILD_DIR)/trace_tool"
+
 # The unit tests, then the command line: a synthetic trace made, checked and summarized, and the
 # exit status of a refusal (1) and of bad usage (2).
 define RUN_TESTS

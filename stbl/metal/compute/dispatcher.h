@@ -286,6 +286,11 @@ public:
     static constexpr const char *kF11ColumnsLibrary = "f11_columns";
     bool encode_gemv_f11_columns(CommandBatch &batch, const ProjectionView *const *columns, uint32_t count,
                                  const ProjectionBuffers &bufs, ComputeError &err) const;
+#ifdef STBL_WIDE_F11_EXPERIMENT
+    // Standalone target only. Keep the binding token in the normal commit ledger.
+    bool encode_wide_f11_group(CommandBatch &batch, const ProjectionView *jobs, uint32_t count,
+                               const ProjectionBuffers &bufs, bool wide, KernelBuffer selected, ComputeError &err) const;
+#endif
     bool encode_swiglu(CommandBatch &batch, const SwiGluView &view, const SwiGluBuffers &bufs, ComputeError &err) const;
     bool encode_weighted_sum(CommandBatch &batch,
                              const WeightedSumView &view,

@@ -86,7 +86,8 @@ bool Qwen4Decoder::commit(std::string &error) {
     return true;
 }
 
-bool Qwen4Decoder::encode_shared_columns(uint32_t layer, bool ahead, CommandBatch &batch, ComputeError &err) const {
+bool Qwen4Decoder::encode_shared_columns(uint32_t layer, bool ahead, CommandBatch &batch, ComputeError &err,
+                                        const PrefillTile *tile) const {
     const auto &s = shape();
     const auto &sh = shareds_[layer];
     const auto &a = layout_.layers[layer];
@@ -96,18 +97,20 @@ bool Qwen4Decoder::encode_shared_columns(uint32_t layer, bool ahead, CommandBatc
         return encode_projection_columns(disp_, batch, {rows, k, {w.weights, w.weights_slice.offset_bytes}, x, out, {}},
                                    columns_, err);
     };
-    const auto x = at(a.mlp.x);
+    const auto x = tile ? tile->x : at(a.mlp.x);
+    const auto gate = tile ? tile->gate : field(m.shared_gate_bf16);
+    const auto down = tile ? tile->shared : field(m.shared_down_bf16);
     const auto gu = field(m.shared_gate_up_bf16), mid = field(m.shared_mid_bf16);
     if (!project(routers_[layer].weights, s.experts, s.hidden, x, field(m.logits_bf16)) ||
         !project(sh.gate_up, 2 * s.shared_inter, s.hidden, x, gu) ||
-        !project(sh.gate_row, kSharedGateRows, s.hidden, x, field(m.shared_gate_bf16))) return false;
+        !project(sh.gate_row, kSharedGateRows, s.hidden, x, gate)) return false;
     SwiGluView sw;
     sw.inter = static_cast<int32_t>(s.shared_inter);
     sw.count = columns_;
     sw.gate_up_bf16 = work_.slice(gu.offset_bytes, uint64_t{columns_} * s.shared_inter * 4);
     sw.mid_bf16 = work_.slice(mid.offset_bytes, uint64_t{columns_} * s.shared_inter * 2);
     return disp_.encode_swiglu(batch, sw, {&work_, &work_, nullptr, nullptr}, err) &&
-           project(sh.down, s.hidden, s.shared_inter, mid, field(m.shared_down_bf16)) &&
+           project(sh.down, s.hidden, s.shared_inter, mid, down) &&
            (!ahead || project(routers_[layer + 1].weights, s.experts, s.hidden, x, at(a.ahead)));
 }
 

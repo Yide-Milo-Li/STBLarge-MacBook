@@ -313,6 +313,11 @@ private:
         GdnWeights gdn;
         QsaWeights qsa;
     };
+    // Borrowed for one layer-prefill tile. Entry reads the previous layer's
+    // res, coeff and out before exit replaces res and coeff for these columns.
+    struct PrefillTile {
+        stbl::metal::compute::DeviceSpan res, coeff, x, shared, gate, out;
+    };
     using Encode = std::function<bool(stbl::metal::compute::CommandBatch &, stbl::metal::compute::ComputeError &)>;
 
     Qwen4Decoder(const stbl::metal::compute::Dispatcher &dispatcher, ExpertStream &stream);
@@ -329,14 +334,16 @@ private:
     bool prepare_fold(std::string &error);
     bool encode_fold(uint32_t keep, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err) const;
     bool encode_shared_columns(uint32_t layer, bool ahead, stbl::metal::compute::CommandBatch &batch,
-                               stbl::metal::compute::ComputeError &err) const;
-    bool encode_entry(uint32_t layer, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err) const;
+                               stbl::metal::compute::ComputeError &err, const PrefillTile *tile) const;
+    HcCombineView writeback(const LayerArea &previous, uint64_t dest, const PrefillTile *tile) const;
+    bool encode_entry(uint32_t layer, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err,
+                      const PrefillTile *tile = nullptr) const;
     bool encode_attention(uint32_t layer, bool front, bool back, stbl::metal::compute::CommandBatch &batch,
                           stbl::metal::compute::ComputeError &err, bool parallel = false);
     bool encode_exit(uint32_t layer, bool project_next, stbl::metal::compute::CommandBatch &batch,
-                     stbl::metal::compute::ComputeError &err) const;
+                     stbl::metal::compute::ComputeError &err, const PrefillTile *tile = nullptr) const;
     bool encode_head(stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err,
-                     bool project = true) const;
+                     bool project = true, const PrefillTile *tile = nullptr) const;
     bool bounded_head() const;
     bool bounded_head_input(uint32_t count) const;
     bool project_head(stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err) const;

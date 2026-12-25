@@ -48,6 +48,7 @@
 #include "models/qwen4_moe/metal/draft_config.h"
 #include "models/qwen4_moe/metal/mtp_decoder.h"
 #include "models/qwen4_moe/metal/layer_prefill.h"
+#include "models/qwen4_moe/metal/prefill_trace.h"
 
 namespace {
 
@@ -298,6 +299,8 @@ void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, 
     }
     const auto budget = feed == Feed::Prefill && n > int(kForwardWidth) && !m->dump && !m->dump_routes
                             ? layer_prefill_budget() : 0;
+    const auto limits = budget ? layer_prefill_limits() : PrefillSpanLimits{};
+    if (budget) use_fused_prefill_reduce(*m->disp);
     const bool verified = feed == Feed::Verify && size_t(n) == m->proposed.size() &&
                           std::equal(m->proposed.begin(), m->proposed.end(), tokens);
     m->proposed.clear();
@@ -305,6 +308,7 @@ void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, 
     m->reversible = false;
     m->last_positions = 0;
     const auto account = [&](const DecodeTokenReport &report) {
+        STBL_PREFILL_OBSERVE(trace->account(report));
         m->hits += report.hits + report.prefetch_hits;
         m->misses += report.demand_misses;
         m->seconds[kNgram] += report.row_wait_us * 1e-6;
@@ -316,7 +320,7 @@ void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, 
     if (budget) {
         DecodeTokenReport report;
         int chosen;
-        if (layer_prefill(*m->decoder, tokens, n, budget, chosen, report)) {
+        if (layer_prefill(*m->decoder, tokens, n, budget, limits, chosen, report)) {
             account(report);
             if (next) *next = chosen;
             if (logits) std::transform(m->decoder->logits(), m->decoder->logits() + m->vocab, logits, bf16_value);
@@ -473,7 +477,13 @@ int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
     return guarded(m, [&] {
         m->prefill_spans = m->span_capacity = m->span_bytes = 0;
         int next = -1;
+#ifdef STBL_METAL_PREFILL_TRACE
+        PrefillTrace trace(n);
+#endif
         forward(m, tokens, n, Feed::Prefill, logits, &next);
+#ifdef STBL_METAL_PREFILL_TRACE
+        trace.finish(m->stream->config().readers);
+#endif
         return next;
     });
 }

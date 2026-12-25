@@ -19,6 +19,8 @@ For an Apple Silicon run, build the `../../build/metal/decode/libstbl_metal.so` 
 * `--max-seconds` limits each child process, including model open and prefill. The default is 1800 seconds. Long contexts can require a larger limit. A short probe can still read an entire cache of experts.
 * By default the worker forces chunked prefill, even if the parent shell enables layer-wise prefill. For a separate [layer-wise scan](device-prefill.md#span-budgets), pass `--layer-prefill-bytes` with a positive byte count. The plan adds that entire budget to the subtotal. The scan requires more than 16 total positions and rejects a missing diagnostic, a chunked fallback or inconsistent span counts. Use a separate JSON path for each budget.
 
+The worker clears the inherited [prefill switches](prefill-combinations.md) and trace path before opening the library. Without `--arm`, a layer-wise scan measures the original workspace layout, sequential leases, split reductions and tile copies. It cannot establish memory fit for an experimental path.
+
 ## What a case exercises
 
 The [worker](../../tests/metal/decode/capacity_probe.py) sets `STBL_DSPARK` and `STBL_METAL_PREFETCH_FILL` before open. It cycles the IDs through a width-eight prefill, leaving eight positions for greedy decoding. If the prompt leaves unoccupied slots, `stbl_cache_warm` fills them from the enabled groups. A cancelled prefetch read releases its slot only when it lands, so the worker repeats the call until every slot is ready. After decoding it holds the full cache and context for 2.5 seconds, long enough for a live sample. The worker exits if the scan that started it dies.
@@ -43,7 +45,9 @@ A lookup count does not show that the verifier saw a proposal, so the scan also 
 
 ## Verify the M5 Pro scan offline
 
-The Metal library uses 5,120 slots. On the 48 GiB M5 Pro profile it uses 4,096 above 16,384 positions, which saves 4.17 GiB at 4,374,528 bytes per slot. A positive slot request still takes precedence. The cache never exceeds the number of enabled experts. The smaller pool reads more experts and checks them with the serial CRC, since the [parallel one](expert-cache.md#loads-and-failures) is on by default only at 2,048 and 5,120 slots.
+On the 48 GiB M5 Pro, the Metal library selects **4,608 slots through 16,384 positions and 4,096 above that**. Both sizes use serial CRC. Other devices keep the 5,120-slot default. A positive slot request takes precedence. The cache never exceeds the number of enabled experts.
+
+At 4,374,528 bytes per slot, the two sizes save 2.09 GiB and 4.17 GiB relative to 5,120 slots. The [training comparison and suite results](phase5-suite.md#4608-slots-on-the-48-gib-m5-pro) cover the trade-off between throughput and memory pressure. The [parallel CRC policy](expert-cache.md#loads-and-failures) still applies to eligible 2,048- and 5,120-slot configurations.
 
 `ab5826e` used 4,096 slots at every context length. That build passed strict timing in the second of two full sessions, but short contexts lost [7 to 11% of their throughput](phase5-suite.md#throughput-against-f0a7f9b). `ec842dd` returned to 5,120 slots there and kept the uncached staging described below. Its [short suite](phase5-suite.md#5120-slots-again-at-ec842dd) passed strict timing at the speed of `f0a7f9b`.
 
@@ -104,7 +108,7 @@ With CRC fixed to serial, reducing the cache from 5,120 to 4,096 slots added 9.4
 
 ## Compare cache sizes and CRC modes
 
-At 4,374,528 bytes per expert, 4,608 slots save 2.09 GiB relative to 5,120, and 4,864 save 1.04 GiB. Try 4,608 only after both automatic 4,096-slot probes fit, then 4,864 only if both 4,608-slot probes fit. For each step repeat the command above with the explicit count, omit `--expect-default` and choose a fresh output file. Keep the same IDs, CRC mode and memory limits. Check a proposed layer budget separately at the selected size with `--layer-prefill-bytes`. The paired suite accepts only the chunked control as evidence for the default.
+At 4,374,528 bytes per expert, 4,608 slots save 2.09 GiB relative to 5,120, and 4,864 save 1.04 GiB. For a 32K scan, try 4,608 only after both automatic 4,096-slot probes fit, then 4,864 only if both 4,608-slot probes fit. For each step repeat the command above with the explicit count, omit `--expect-default` and choose a fresh output file. Keep the same IDs, CRC mode and memory limits. Check a proposed layer budget separately at the selected size with `--layer-prefill-bytes`. The paired suite accepts only the chunked control as evidence for the default.
 
 The [historical archive](phase5-m5pro-draft-length.json) gives a rough estimate of the cost of a miss. Across 44 runs without speculation, a linear fit of generation time per token against main cache misses per token gives 39.13 ms plus 0.621 ms per miss. The [8.3](phase4-device-comparison.md) and [16.4](phase4-suite.md) misses per token came from different sessions. Their projected difference of about 5 ms per token does not measure the effect of changing the slot count.
 

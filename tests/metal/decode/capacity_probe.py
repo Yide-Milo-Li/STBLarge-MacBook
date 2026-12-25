@@ -8,6 +8,8 @@ import sys
 import threading
 import time
 
+from prefill_arms import LIMITS, arm_settings, observed_settings
+
 WIDTH = 8
 SAMPLE_SECONDS = 1.0  # between the supervisor's memory samples
 FILL_POLLS = 600  # a tenth of a second each, for reads in flight
@@ -41,7 +43,7 @@ def prefill_stats(lib, model):
     return dict(zip(fields, values))
 
 
-def validate_prefill(stats, positions, slots, budget):
+def validate_prefill(stats, positions, slots, budget, settings=None):
     """Do not count a chunked fallback as a successful layer-wise measurement."""
     if stats is None:
         if budget:
@@ -58,6 +60,18 @@ def validate_prefill(stats, positions, slots, budget):
     elif (not WIDTH < n <= positions or (n < positions and n % WIDTH) or
           stats["spans"] != (positions + n - 1) // n or not 0 < stats["span_bytes"] <= budget):
         raise ValueError("missing or inconsistent layer-wise spans")
+    elif settings is not None:
+        cap = int(settings.get(LIMITS["span-cap"], "0"))
+        target = int(settings.get(LIMITS["short-tail"], "0"))
+        if cap and n > cap:
+            raise ValueError("reported capacity exceeds the requested span cap")
+        passes = stats["spans"]
+        if target and positions - (passes - 1) * n > target:
+            # The planner can miss an impossible target. Reject a long tail
+            # if one extra pass with a smaller, aligned span could meet it.
+            candidate = (positions - 1) // passes // WIDTH * WIDTH
+            if candidate > WIDTH and positions - passes * candidate <= target:
+                raise ValueError("reported spans missed a reachable short tail")
 
 
 def backend(lib):
@@ -111,7 +125,7 @@ def exercise(lib, model, ids, case):
     if lib.stbl_pos(model) != pos:
         raise ValueError("prefill position differs")
     spans = prefill_stats(lib, model)
-    validate_prefill(spans, pos, slots, case.get("layer_prefill_bytes", 0))
+    validate_prefill(spans, pos, slots, case.get("layer_prefill_bytes", 0), os.environ)
 
     # A repeated prompt may use very few distinct experts. Touch the rest
     # before measuring the continuation so unused slots cannot hide pressure.
@@ -198,8 +212,12 @@ def probe(path, ckpt, ids, case):
     os.environ.update(STBL_METAL_LAYER_PREFILL=str(int(bool(budget))), STBL_METAL_LAYER_PREFILL_BYTES=str(budget))
     os.environ.update(STBL_DSPARK=str(int(case["mtp"])), STBL_MTP_DRAFTS=str(WIDTH - 1),
                       STBL_METAL_PREFETCH_FILL=str(int(case["prefetch_fill"])))
-    for key in ("STBL_DUMP", "STBL_DUMP_ROUTES", "STBL_DRAFT_TOPK"):
-        os.environ.pop(key, None)
+    # A default scan inherits the shell, including experiments outside the arm matrix.
+    for key in tuple(os.environ):
+        if key.startswith("STBL_METAL_PREFILL_") or key in ("STBL_DUMP", "STBL_DUMP_ROUTES", "STBL_DRAFT_TOPK"):
+            del os.environ[key]
+    if "arm" in case:
+        os.environ.update(arm_settings(case["arm"], budget))
     if not os.environ.get("STBL_METAL_ROOT"):
         os.environ["STBL_METAL_ROOT"] = str(Path(__file__).resolve().parents[3] / "stbl")
     lib = bind(path)
@@ -214,6 +232,8 @@ def probe(path, ckpt, ids, case):
         # The parent needs the argument itself: an explicit request for the
         # default size leaves the same cache as the automatic policy.
         result = dict(exercise(lib, model, ids, case), slots_argument=slots, backend=backend(lib))
+        if "arm" in case:
+            result["prefill_settings"] = observed_settings(os.environ)
         if sys.platform == "darwin":
             import resource
             result["process_peak_rss_bytes"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss

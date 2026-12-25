@@ -18,7 +18,7 @@ Two things are not done. The decode time is 7 to 9 ms above the Phase 3 estimate
 | [`decode.cpp`](../../tests/metal/decode/decode.cpp) | `--trace` captures a trace with look-ahead scores, `--passes` times later passes on the cache the first one left, and every submission's time is kept |
 | [`prompt_ids.py`](../../tests/metal/decode/prompt_ids.py) | A chat prompt as the token IDs `run.py` feeds |
 
-`make -C stbl/metal/engine install` builds the library and copies it to `stbl/libstbl.so`, where `run.py` looked at these revisions. It now installs `stbl/libstbl-metal.dylib`, the name `stbl/backends.py` looks for first, and leaves `stbl/libstbl.so` alone. It opens with 5,120 slots when the caller names no capacity, and since Phase 5 with [4,096 above 16,384 positions](phase5-capacity.md#verify-the-m5-pro-scan-offline) on this machine. `STBL_METAL_ROOT` names the directory of the kernels when the library is moved away from its source tree.
+`make -C stbl/metal/engine install` builds the library and copies it to `stbl/libstbl.so`, where `run.py` looked at these revisions. It now installs `stbl/libstbl-metal.dylib`, the name `stbl/backends.py` looks for first, and leaves `stbl/libstbl.so` alone. The [current defaults](phase5-capacity.md#verify-the-m5-pro-scan-offline) on this 48 GiB M5 Pro are 4,608 slots through 16,384 positions and 4,096 above that. `STBL_METAL_ROOT` names the directory of the kernels when the library is moved away from its source tree.
 
 ## Check 1
 

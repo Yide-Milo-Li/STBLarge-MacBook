@@ -845,6 +845,21 @@ uint32_t ExpertCache::find(const ExpertKey &key) const {
     return m.table.find(m.index(key));
 }
 
+bool ExpertCache::layer_membership(uint32_t group, uint32_t layer, uint8_t *present, size_t bytes) const {
+    const Impl &m = *impl_;
+    if (!present || bytes < m.cfg.experts) return false;
+    // Check the group-local layer before flattening so a bad main key cannot name a draft layer.
+    if (group > 1 || layer >= (group ? m.cfg.mtp_layers : m.cfg.layers)) {
+        std::fill_n(present, m.cfg.experts, 0);
+        return true;
+    }
+    const uint64_t first = m.index({group, layer, 0});
+    std::lock_guard<std::mutex> lock(m.mu);
+    for (uint32_t id = 0; id < m.cfg.experts; ++id)
+        present[id] = m.table.find(first + id) != kNoSlot;
+    return true;
+}
+
 void ExpertCache::set_eviction_log(std::vector<uint32_t> *log) {
     Impl &m = *impl_;
     std::lock_guard<std::mutex> lock(m.mu);

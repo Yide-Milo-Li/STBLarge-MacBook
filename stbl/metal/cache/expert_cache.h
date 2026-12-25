@@ -247,6 +247,10 @@ public:
     SlotInfo slot(uint32_t slot) const;
     // The slot that holds key, or kNoSlot.
     uint32_t find(const ExpertKey &key) const;
+    // Snapshot find({group, layer, id}) != kNoSlot for each expert into one byte per ID.
+    // Reading and binding count as present. Invalid groups or layers give all zeros.
+    // Refuses a null or short buffer without writing. No slots are pinned by this hint.
+    bool layer_membership(uint32_t group, uint32_t layer, uint8_t *present, size_t bytes) const;
     // Every evicted key (layer x experts + expert) is appended to `log`, which must outlive the
     // cache or be reset to null.
     void set_eviction_log(std::vector<uint32_t> *log);

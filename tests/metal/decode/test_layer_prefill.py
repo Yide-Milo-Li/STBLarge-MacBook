@@ -10,7 +10,7 @@ from capacity_probe import prefill_stats, validate_prefill
 from check_forward import bind
 
 
-def check(lib, model, prompt, draft, budget, guards):
+def check(lib, model, prompt, draft, budget, guards, batch_swiglu=False):
     lib.stbl_stats.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_void_p]
     lib.stbl_stats.restype = None
     n = len(prompt)
@@ -37,6 +37,8 @@ def check(lib, model, prompt, draft, budget, guards):
 
     initial = save()
     opened = prefill_stats(lib, model)
+    if batch_swiglu and opened is None:
+        raise ValueError("batch SwiGLU comparison requires Metal prefill statistics")
     slots = 0
     if opened is not None:
         lib.stbl_cache_free_slots.argtypes = [ct.c_void_p]
@@ -48,6 +50,20 @@ def check(lib, model, prompt, draft, budget, guards):
         ok(lib.stbl_state_load(model, initial, len(initial)))
         if prefill_stats(lib, model) != opened:
             raise ValueError("state restore retained stale span statistics")
+
+    def continuation(choice):
+        result = {}
+        if draft:
+            proposals = (ct.c_int * 7)()
+            depth = ok(lib.stbl_draft(model, choice, proposals, (ct.c_float * 7)()))
+            if not 1 <= depth <= 7:
+                raise ValueError("missing fixed drafts")
+            result["draft"] = proposals[:depth]
+        for i in range(2):
+            choice = ok(lib.stbl_step(model, choice, logits))
+            result[f"continuation {i}"] = (choice, bytes(logits))
+        result["continued state"] = save()
+        return result
 
     def run(enabled, limit):
         restore()
@@ -68,23 +84,41 @@ def check(lib, model, prompt, draft, budget, guards):
             raise ValueError("wrong committed prompt length")
         ok(lib.stbl_rollback(model, n))
         result = {"token": choice, "logits": bytes(logits), "state": save()}
-        if draft:
-            proposals = (ct.c_int * 7)()
-            depth = ok(lib.stbl_draft(model, choice, proposals, (ct.c_float * 7)()))
-            if not 1 <= depth <= 7:
-                raise ValueError("missing fixed drafts")
-            result["draft"] = proposals[:depth]
-        for i in range(2):
-            choice = ok(lib.stbl_step(model, choice, logits))
-            result[f"continuation {i}"] = (choice, bytes(logits))
-        result["continued state"] = save()
+        result.update(continuation(choice))
         if prefill_stats(lib, model) != stats:
             raise ValueError("continuation changed the last prefill statistics")
         return total, result, stats
 
     baseline, expected, control = run("0", "")
+    if batch_swiglu:
+        # First hold the span fixed, then let the two layouts split at the same byte limit.
+        for limit in [""] + ([budget] if budget else []):
+            spans = []
+            for packed in ("0", "1"):
+                with patch.dict(os.environ, STBL_METAL_PREFILL_BATCH_SWIGLU=packed):
+                    _, actual, observed = run("1", limit)
+                if any(observed[k] != control[k] for k in ("slots", "parallel_crc")):
+                    raise ValueError("batch SwiGLU changed cache settings")
+                for field in expected:
+                    if actual[field] != expected[field]:
+                        raise ValueError(f"{field} differs for batch SwiGLU {packed}, budget {limit or 'default'}")
+                image = actual["state"]
+                ok(lib.stbl_state_load(model, image, len(image)))
+                if save() != image or any(actual[k] != v for k, v in continuation(actual["token"]).items()):
+                    raise ValueError("prefill state or continuation changed after restore")
+                spans.append((observed["span_capacity"], observed["span_bytes"]))
+            if not limit and (spans[0][0] != n or spans[1][0] != n or spans[1][1] >= spans[0][1]):
+                raise ValueError(f"expected a smaller allocation at the same span length, got {spans}")
+            if limit and spans[1][0] <= spans[0][0]:
+                raise ValueError(f"choose a budget that fits a longer packed span, got {spans}")
+            print(f"PASS batch SwiGLU, draft={draft}, budget={limit or 'default'}, "
+                  f"(capacity, bytes) {spans}, equal token, logits, session and restored continuation", flush=True)
+        if not guards:
+            restore()
+            return
     for flag, limit in [("1", budget)] + ([("1", "1"), ("01", "")] if guards else []):
-        accessed, actual, observed = run(flag, limit)
+        with patch.dict(os.environ, {"STBL_METAL_PREFILL_BATCH_SWIGLU": "1"} if batch_swiglu else {}):
+            accessed, actual, observed = run(flag, limit)
         for field in expected:
             if expected[field] != actual[field]:
                 raise ValueError(f"{field} differs for flag {flag}, budget {limit or 'default'}")
@@ -119,6 +153,8 @@ def main():
     parser.add_argument("--capacity", type=int, default=0)
     parser.add_argument("--draft", action="store_true")
     parser.add_argument("--guards", action="store_true")
+    parser.add_argument("--batch-swiglu", action="store_true",
+                        help="compare both layer layouts in one span, then with a budget that splits them differently")
     parser.add_argument("--budget", default="", help="byte limit for the enabled pass, large enough for multiple tiles")
     a = parser.parse_args()
     ids = [int(word) for word in a.ids.read_text().split()]
@@ -132,7 +168,7 @@ def main():
         if not model:
             parser.error(error.value.decode(errors="replace"))
         try:
-            check(lib, model, prompt, a.draft, a.budget, a.guards)
+            check(lib, model, prompt, a.draft, a.budget, a.guards, a.batch_swiglu)
         finally:
             lib.stbl_close(model)
 

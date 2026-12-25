@@ -395,9 +395,16 @@ check3:
 	python3 -B $(TEST)/run_suite_session.py check "$(FULL_SESSION)" --require-valid-timing
 
 include $(TEST)/layer_prefill.mk
+include $(TEST)/prefill_batch_lookup.mk
+include $(TEST)/prefill_fast_plan.mk
+include $(TEST)/prefill_span.mk
+include $(TEST)/prefill_reduce.mk
 include $(TEST)/prefill.mk
 include $(TEST)/forward_f11_columns.mk
 include $(TEST)/dense_host.mk
+include $(TEST)/wide_gdn.mk
+include $(TEST)/wide_f11.mk
+include $(TEST)/wide_gdn_schedule.mk
 
 .PHONY: test-phase5-host
 test-phase5-host: test-host test-reference test-prefill test-draft-entry test-draft-experiment test-draft-outcome \
