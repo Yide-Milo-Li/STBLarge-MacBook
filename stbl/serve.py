@@ -227,11 +227,6 @@ class Session:
         self.disk = None
 
 
-def in_memory(ckpt):
-    """a session's checkpoint held in memory (not None, not on disk: session_files.OnDisk)"""
-    return ckpt is not None and not isinstance(ckpt, session_files.OnDisk)
-
-
 class Sessions:
     """The conversations and the prefix snapshots kept in host memory between requests, least recently used first, within
     `budget` bytes of saved states (and at most max_prefixes snapshots). Plain data: it does no locking and calls no engine
@@ -250,7 +245,6 @@ class Sessions:
         old = self.items.get(sess.sid)
         if self.spill and old is not None and old is not sess:
             self.spill.forget(old)
-            self.spill.drop_ckpt(old)
         self.items[sess.sid] = sess
         self.items.move_to_end(sess.sid)
         return sess
@@ -259,7 +253,6 @@ class Sessions:
         s = self.items.pop(sid, None)
         if self.spill and s is not None:
             self.spill.forget(s)
-            self.spill.drop_ckpt(s)
         return s
 
     def by_tokens(self, ids, among=None, imgs=()):
@@ -285,20 +278,8 @@ class Sessions:
 
     def stored_bytes(self):
         return (sum(s.state.nbytes for s in self.items.values() if s.state is not None)
-                + sum(s.ckpt.nbytes for s in self.items.values() if in_memory(s.ckpt)) + sum(p.nbytes for p in self.prefixes.values())
+                + sum(s.ckpt.nbytes for s in self.items.values() if s.ckpt is not None) + sum(p.nbytes for p in self.prefixes.values())
                 + sum(mk[1].nbytes for s in self.items.values() for mk in s.marks))
-
-    def ckpt_to_disk(self, keep, nbytes, save):
-        """keep's history-end checkpoint (nbytes, larger than the whole memory budget) on disk (Spill.put_ckpt), the least recently
-        used sessions on disk dropped while it does not fit the disk budget: (whether it is kept, sessions dropped)."""
-        dropped = 0
-        while self.spill.used + nbytes > self.spill.budget:
-            far = next((s for s in self.items.values() if s is not keep and (s.disk or not in_memory(s.ckpt) and s.ckpt is not None)), None)
-            if far is None:
-                break
-            self.pop(far.sid)
-            dropped += 1
-        return self.spill.put_ckpt(keep, nbytes, save), dropped
 
     def trim(self, keep):
         """Drops the least recently used snapshots past max_prefixes; then, past the budget: message checkpoints (all of the least
@@ -316,11 +297,9 @@ class Sessions:
                 keep.marks.pop(0)
                 continue
             if self.spill:  # the least recently used session holding memory goes to disk, the one past the disk budget is dropped
-                old = next((s for s in self.items.values() if s is not keep and (s.state is not None or in_memory(s.ckpt))), None)
+                old = next((s for s in self.items.values() if s is not keep and (s.state is not None or s.ckpt is not None)), None)
                 if old is not None and old.state is not None and self.spill.put(old):
-                    old.state = None
-                    if in_memory(old.ckpt):  # (one on disk stays)
-                        old.ckpt, old.ckpt_ids, old.ckpt_imgs = None, array("i"), []
+                    old.state, old.ckpt, old.ckpt_ids, old.ckpt_imgs = None, None, array("i"), []
                     while self.spill.used > self.spill.budget:
                         far = next((s for s in self.items.values() if s.disk and s is not keep), None)
                         if far is None:
@@ -854,7 +833,6 @@ class Engine:
             log(f"removed {n} session state{'s' if n != 1 else ''} that server processes no longer running had pushed to disk "
                 f"({size_text(size)}, in {os.path.join(a.state_dir, 'sessions')})")
         self.prompt_ckpt = not getattr(a, "no_prompt_checkpoint", False)
-        self.ckpt_said = False  # save_ckpt's line said
         self.default_kwargs = getattr(a, "default_chat_template_kwargs", None) or {}  # thinking when the request does not say
         self.default_gen = getattr(a, "override_generation_config", None) or {}      # sampling when the request does not say
         self.repeat = getattr(a, "repetition_stop", (64, 1024))                      # (period, span) or None: looping()
@@ -929,51 +907,15 @@ class Engine:
         return self.lib.stbl_pos(self.m)
 
     def save_state(self):
-        buf = np.empty(self.lib.stbl_state_size(self.m), np.uint8)
-        self.save_into(buf)
-        return buf
-
-    def save_into(self, buf):
         t0 = time.time()
-        self.check(self.lib.stbl_state_save(self.m, buf.ctypes.data, buf.nbytes))
+        n = self.lib.stbl_state_size(self.m)
+        buf = np.empty(n, np.uint8)
+        self.check(self.lib.stbl_state_save(self.m, buf.ctypes.data, n))
         self.counters["state_save_s"] += time.time() - t0
         self.counters["saves"] += 1
-
-    def save_ckpt(self, sess):
-        """sess.ckpt = the engine's state now (save_state). One larger than the whole --session-budget-gib (a long context's:
-        DeepSeek-V4.1 keeps about 6.9 KB a position, 6.8 GiB at a million) is not held in memory: with --session-disk-gib it goes
-        straight into a file under the state directory (Sessions.ckpt_to_disk; mapped back when the conversation resumes at it),
-        without it none is kept (a line says so, once)."""
-        if self.store.spill is not None:
-            self.store.spill.drop_ckpt(sess)
-        sess.ckpt = None
-        n = self.lib.stbl_state_size(self.m)
-        if n <= self.budget:
-            sess.ckpt = self.save_state()
-            return
-        kept = False
-        if self.store.spill is not None:
-            kept, dropped = self.store.ckpt_to_disk(sess, n, self.save_into)
-            self.counters["dropped"] += dropped
-        if not kept:
-            self.counters["ckpts_not_kept"] = self.counters.get("ckpts_not_kept", 0) + 1
-            if not self.ckpt_said:
-                self.ckpt_said = True
-                log(f"{sess.sid}: no checkpoint kept at the end of its history ({size_text(n)}, more than --session-budget-gib "
-                    f"{self.budget / GiB:g}" + (f" and the room left of --session-disk-gib {self.store.spill.budget / GiB:g}" if self.store.spill
-                                                 else "; --session-disk-gib keeps it on disk") + "): a prompt that rewrites the last answer is "
-                    "prefilled whole (said once)")
+        return buf
 
     def load_state(self, buf):
-        if isinstance(buf, session_files.OnDisk):  # a checkpoint on disk (save_ckpt): mapped for this call, its pages dropped after
-            if not os.path.isfile(buf.path):
-                raise RuntimeError(f"stbl: the checkpoint's file {buf.path} is gone")
-            mm = np.memmap(buf.path, np.uint8, "r")
-            try:
-                return self.load_state(mm)
-            finally:
-                del mm
-                session_files.drop_pages(buf.path)
         t0 = time.time()
         self.check(self.lib.stbl_state_load(self.m, buf.ctypes.data, buf.nbytes))
         self.counters["state_load_s"] += time.time() - t0
@@ -1369,8 +1311,8 @@ class Engine:
                     prev, t1, ids_c = c, time.time(), sess.hist[:pos0] + array("i", feed[:c])
                     imgs_c = [x for x in all_imgs if x[0] + x[1] <= len(ids_c)]
                     if c == ckpt_at:
-                        sess.ckpt_ids, sess.ckpt_imgs = ids_c, imgs_c
-                        self.save_ckpt(sess)
+                        sess.ckpt, sess.ckpt_ids, sess.ckpt_imgs = None, ids_c, imgs_c
+                        sess.ckpt = self.save_state()
                     else:
                         buf = self.save_state()
                         sess.marks = sorted([mk for mk in sess.marks if mk[0] != ids_c] + [(ids_c, buf, imgs_c)], key=lambda mk: len(mk[0]))
@@ -1386,9 +1328,9 @@ class Engine:
             elif 0 < ckpt_at < len(feed):
                 self.prefill(feed[:ckpt_at])
                 t1 = time.time()
-                sess.ckpt_ids = sess.hist[:pos0] + array("i", feed[:ckpt_at])
+                sess.ckpt, sess.ckpt_ids = None, sess.hist[:pos0] + array("i", feed[:ckpt_at])
                 sess.ckpt_imgs = [x for x in all_imgs if x[0] + x[1] <= len(sess.ckpt_ids)]
-                self.save_ckpt(sess)
+                sess.ckpt = self.save_state()
                 self.trim()
                 ck_s = time.time() - t1
                 out = [prefill(feed[ckpt_at:])]
