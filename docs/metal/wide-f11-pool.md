@@ -49,13 +49,16 @@ position and rank against the file and requires complete prefill coverage.
 
 JSONL replay keeps the [existing checks](wide-f11-experts.md#replay-a-layer-trace).
 When positions are present it also checks the complete attribution schedule
-and compares both reads by SHA-256. Each submission starts at a rotating
-synthetic expert ID. The assignment skips IDs already used in the batch or
-at any of the run's positions. If it runs out, increase `POOL`. Without
+and compares both reads by SHA-256. Synthetic expert IDs rotate through the
+pool, one per run, and continue from one submission to the next. The
+assignment skips IDs already used in the batch or at any of the run's
+positions. If it runs out, increase `POOL`. A synthetic 776-position
+capture with 256 experts and top-8 did not fit 32 slots but fit 64. Without
 attribution, each batch gets a local span large enough for its longest run
 and its jobs at the recorded top-k. No attempt is made to infer whether a
 run in the next batch continues an expert. The rank at a position rotates
-with the number of jobs already assigned there.
+with the number of jobs already assigned there. The report marks these
+labels as synthetic, and the positions too for a count-only trace.
 
 ## Weight reuse and bindings
 
@@ -67,6 +70,12 @@ layers may share a weight. Compare `logical_keys` with `cold_slots` to
 see how much sharing occurred. Bin zero of `reuse_distance` counts back-to-back
 uses. Bin d counts returns after d other distinct slots, in run order
 over one pass. These counts describe weight accesses, not hardware cache hits.
+
+For a layer trace, `POOL` sets the reuse distance. A weight returns after
+about `POOL - 1` other slots, sooner where the assignment skips IDs or a
+new span goes back to layer zero. An expert split across two submissions
+would read its weights again at once, which these labels miss. Use a route
+file to replay reuse by expert ID.
 
 Each slot holds a deterministic synthetic BF16 matrix packed losslessly as
 F11. Gate/up cycles through outlier probabilities of 0, 0.5, 1.5, 2.6, 5,
@@ -113,8 +122,10 @@ make -C stbl/metal/engine BUILD="$OUT" -n bench-wide-f11-pool ROUTES="$OUT/demo.
 Native measurements require a clean Apple Silicon checkout and a new
 absolute `POOL_OUT` directory. Run the native Wide F11 parity checks first.
 The wrapper applies the suite's AC, competing process and 60-second quiet
-VM checks. Keep the input, costs, build, `raw.txt` and `attempt.json`
-together. Discard timing conclusions from any failed or flagged run.
+VM checks. The target rebuilds the runner for each session. The wrapper
+refuses output that names another device, revision or set of shader hashes.
+Keep the input, costs, build, `raw.txt` and `attempt.json` together.
+Discard timing conclusions from any failed or flagged run.
 
 The native runner holds the benchmark lock, warms both arms and measures
 A/B/B/A. A uses the original grouped split. B uses the existing planner.

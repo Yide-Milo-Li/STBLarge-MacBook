@@ -71,8 +71,12 @@ $(BUILD)/test_wide_f11_pool_host $(BUILD)/san_wide_f11_pool: $(WIDE_POOL_DEPS) $
 	$(CXX) $(WIDE_F11_FLAGS) $(WIDE_F11_SAN) -DSTBL_WIDE_F11_SIM -Wno-attributes -Wno-unknown-pragmas \
 	    -I$(WIDE_F11_SIM) $(WIDE_POOL_SRC) $(WIDE_F11_SIM)/dispatcher.cpp -o "$@"
 
+# Rebuild for each native session, as for calibration. A shared BUILD can hold
+# another checkout's runner that is newer than these sources.
+.PHONY: $(BUILD)/test_wide_f11_pool
 $(BUILD)/test_wide_f11_pool: $(WIDE_POOL_DEPS) $(WIDE_F11_MODEL)/wide_f11_dispatch.mm ../compute/dispatcher.mm | $(BUILD)
-	$(CXX) $(WIDE_F11_NATIVE) $(WIDE_POOL_SRC) $(WIDE_F11_MODEL)/wide_f11_dispatch.mm \
+	$(CXX) $(WIDE_F11_NATIVE) -DSTBL_WIDE_F11_POOL_REVISION=\"$$(git rev-parse --verify HEAD)\" \
+	    $(WIDE_POOL_SRC) $(WIDE_F11_MODEL)/wide_f11_dispatch.mm \
 	    -framework Foundation -framework Metal -o "$@"
 
 .PHONY: replay-wide-f11-pool-host bench-wide-f11-pool test-wide-f11-pool test-wide-f11-pool-sanitize

@@ -36,7 +36,7 @@ struct PoolTrace {
     std::vector<Job> jobs;
     std::vector<Submission> batches;
     uint32_t runs = 0;
-    const char *source = nullptr;
+    const char *source = nullptr, *provenance = "batches=modeled";
 
     // All IDs of a layer have distinct weights. Different layers may wrap
     // onto the same synthetic pool. The logical ID stays in the view.
@@ -149,11 +149,14 @@ private:
               (!capacity ? !origin : capacity <= positions && positions - 1 <= UINT32_MAX - origin),
               "invalid layer workload shape");
         source = capacity ? "trace_positions" : "trace_counts";
+        provenance = capacity ? "batches=trace ids_and_ranks=synthetic"
+                              : "batches=trace ids_and_ranks=synthetic positions=synthetic";
         const auto total = positions * layers * top_k;
         std::vector<std::bitset<max_pool>> used;
-        uint32_t completed = 0, layer = 0, pending = 0;
+        uint32_t completed = 0, layer = 0, pending = 0, next = seed % pool;
         while (const auto count = read(in, 8 * top_k, 0)) {
-            const auto size = read(in, std::min(count, pool));
+            const auto size = read(in, count);
+            check(size <= pool, "increase pool for distinct synthetic routes");
             std::array<uint32_t, kWideF11Jobs> lengths{};
             uint32_t sum = 0, rows = (count + top_k - 1) / top_k, base = 0;
             for (uint32_t i = 0; i < size; ++i) {
@@ -181,14 +184,16 @@ private:
                 const auto begin = columns.begin() + offset;
                 const auto end = begin + lengths[i];
                 if (!capacity) std::sort(begin, end);
-                // Rotate across submissions, excluding earlier ranks of every
-                // position in this run. A small pool can make this impossible.
+                // Carry the rotation into the next submission. Starting again near
+                // the last one would keep its weights in use at any pool size.
+                // Exclude earlier ranks of every position in this run. A small
+                // pool can make this impossible.
                 auto forbidden = leased;
                 for (auto p = begin; p != end; ++p) forbidden |= used[*p];
-                uint32_t id = (seed + batches.size() + i) % pool;
-                uint32_t attempt = 0;
+                uint32_t id = next, attempt = 0;
                 while (forbidden[id] && ++attempt < pool) id = (id + 1) % pool;
                 check(!forbidden[id], "increase pool for distinct synthetic routes");
+                next = (id + 1) % pool;
                 leased.set(id);
                 for (auto p = begin; p != end; ++p) {
                     auto &seen = used[*p];

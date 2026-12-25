@@ -1,17 +1,23 @@
 """Exercise the real pool runner and compare the bound jobs to independently scheduled route bytes."""
 
+from argparse import Namespace
 from collections import defaultdict
+from contextlib import redirect_stdout
 from copy import deepcopy
 import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
 from test_prefill_attribution import capture
+from test_wide_f11_calibration import health, host
+import wide_f11_calibration as cal
 import wide_f11_pool as replay
 
 
@@ -44,6 +50,32 @@ def checksum(records):
     return crc ^ 0xffffffff
 
 
+def reuse(slots, pool):
+    recent, histogram = [], [0] * pool
+    for slot in slots:
+        if slot in recent:
+            histogram[recent.index(slot)] += 1
+            recent.remove(slot)
+        recent.insert(0, slot)
+    return histogram
+
+
+def labeled(batches, pool, seed, k, *, attributed=True):
+    """Checksum and reuse of trace batches, given as (start, rows, layer, [(expert, columns), ...])."""
+    records, visits, seen = [], [], defaultdict(int)
+    for start, rows, layer, runs in batches:
+        if not attributed:
+            seen.clear()  # Positions are local to each batch.
+        records.append((start, rows, layer, sum(len(columns) for _, columns in runs)))
+        for expert, columns in runs:
+            visits.append((seed + layer + expert) % pool)
+            for column in columns:
+                rank = (seen[start, layer, column] + column + seed) % k
+                seen[start, layer, column] += 1
+                records.append((start + column, rank, expert, visits[-1]))
+    return checksum(records), reuse(visits, pool)
+
+
 def schedule(raw, span, pool, seed):
     # The test producer writes v1 with no lookahead. Read IDs directly to
     # catch a replay that keeps the right histogram but changes job order.
@@ -54,8 +86,8 @@ def schedule(raw, span, pool, seed):
         offset += 4 + struct.unpack_from("<I", raw, offset)[0]
     offset += layers * experts * 4
     stride = 8 + ((layers * k * 2 + 3) // 4 * 4)
-    records, recent, histogram = [], [], [0] * pool
-    runs = batches = 0
+    records, visits = [], []
+    batches = 0
     for base in range(0, n, span):
         rows = min(span, n - base)
         for layer in range(layers):
@@ -74,15 +106,10 @@ def schedule(raw, span, pool, seed):
                     batches += 1
                     last = None
                     for _, _, expert, slot in batch:
-                        if expert == last:
-                            continue
-                        runs += 1
-                        if slot in recent:
-                            histogram[recent.index(slot)] += 1
-                            recent.remove(slot)
-                        recent.insert(0, slot)
+                        if expert != last:
+                            visits.append(slot)
                         last = expert
-    return checksum(records), batches, runs, n * layers * k, histogram
+    return checksum(records), batches, len(visits), n * layers * k, reuse(visits, pool)
 
 
 def prices(path):
@@ -147,6 +174,58 @@ def route_tests(root, tool, cli):
     subprocess.run([tool, "synth", "--out", trace, "--shape", "1,2,2", "--decode", "1"], check=True,
                    stdout=subprocess.DEVNULL)
     fails(args, "invalid prefill shape")
+    return text
+
+
+def native_tests(root, text):
+    """Walk the measurement wrapper with a stand-in capture. Only the format of a native run is real."""
+    shaders = [hashlib.sha256(p.read_bytes()).hexdigest() for p in cal.SHADERS]
+    device = "device=Apple Synthetic Test math=safe kernels={} grouped={} wide={} revision={}\n"
+    timing = " encode_us=1 gpu_us=2 wall_us=4\n"
+    runner = "source=" + text.split("source=", 1)[1]
+    runner = re.sub(r"(verified=A .*)\n(verified=B .*)\n", rf"\1{timing}\2{timing}\2{timing}\1{timing}", runner)
+    first = runner.index("projection=")
+
+    def native(identity, body=runner, note=""):
+        return body[:first] + note + "native Metal projection replay\n" + identity + body[first:]
+
+    good = native(device.format(*shaders, "a" * 40))
+    config = root / "native.cfg"
+    config.write_text("workload")
+    replay.check_output(good, True)
+
+    def measure(name, capture, record):
+        def measured(args, command, env, raw):
+            raw.write_text(capture)
+            return record, capture
+
+        args = Namespace(bench=root / name, routes=None, pool=7, seed=0, runner=[config, *cal.SHADERS])
+        with (patch.object(replay.sys, "platform", "darwin"), patch.object(replay.platform, "machine", lambda: "arm64"),
+              patch.object(cal.suite, "host", host), patch.object(cal.suite, "measured", measured),
+              redirect_stdout(io.StringIO())):
+            replay.measure(args, [*args.runner, "--bench", config], config, "0")
+
+    measure("good", good, health())
+    attempt = json.loads((root / "good/attempt.json").read_text())
+    check("refused" not in attempt and attempt["raw_sha256"] == hashlib.sha256(good.encode()).hexdigest() and
+          attempt["revision"] == "a" * 40, "wrong native evidence")
+    # Without the wide library, B repeats the control and has no shader hash.
+    measure("control", native(device.format(*shaders[:2], "", "a" * 40), note="wide unavailable: no pipeline\n"), health())
+    bad = dict(mock=good.replace("device=Apple Synthetic Test", "device=Mock"), simulation=text,
+               revision=good.replace("a" * 40, "unknown"), shader=good.replace(shaders[1], shaders[0]),
+               silent=native(device.format(*shaders[:2], "", "a" * 40)), nan=good.replace("gpu_us=2", "gpu_us=nan", 1),
+               zero=good.replace("wall_us=4", "wall_us=0", 1), partial=good.replace("complete pool replay\n", ""))
+    for name, capture in bad.items():
+        check(capture != good, f"unchanged {name} capture")
+        refused(measure, name, capture, health())
+        check("refused" in json.loads((root / name / "attempt.json").read_text()), f"unmarked {name} capture")
+    for name, change in (("failed", dict(exit=1)), ("busy", dict(busy=["other"])), ("hot", dict(thermal_warning=True))):
+        refused(measure, name, good, dict(health(), **change))
+    try:
+        measure("good", good, health())
+    except FileExistsError:
+        return
+    raise RuntimeError("overwrote native evidence")
 
 
 def write_rows(path, rows):
@@ -165,7 +244,7 @@ def layer_tests(root, cli):
         records.append((row["span_start"], row["span_rows"], layer, row["expert_jobs"]))
         records.extend((p, 0, i, (i + layer) % 4) for p in row["job_positions"])
     sections(text, checksum(records))
-    check("source=trace_positions" in text and "batches=trace ids_and_ranks=synthetic" in text, "invented IDs")
+    check("source=trace_positions" in text and "batches=trace ids_and_ranks=synthetic\n" in text, "invented IDs")
     for field, value in (("call_id", "5"), ("layer", 1), ("seq", 0), ("job_positions", [2042] * 8),
                          ("job_positions", [2042.0] * 8)):
         bad = deepcopy(rows)
@@ -186,7 +265,8 @@ def layer_tests(root, cli):
         records.append((0, 9, 0, 9))
         records.extend((p, p % 2, expert, expert) for p in range(9))
     sections(text, checksum(records))
-    check("source=trace_counts" in text and "packed=0" in text and "cold_slots=2" in text and
+    check("source=trace_counts" in text and "batches=trace ids_and_ranks=synthetic positions=synthetic\n" in text and
+          "packed=0" in text and "cold_slots=2" in text and
           text.count("dispatches=4 verified_tiles=0") == 8, "wrong unpriced control")
     check(text == subprocess.check_output(args, text=True), "nondeterministic layer replay")
     costs = root / "rank.json"
@@ -199,6 +279,23 @@ def layer_tests(root, cli):
     rows[-1]["expert_run_jobs"] -= 1
     write_rows(path, rows)
     fails(args, "wrong run totals")
+
+    # Three experts share each submission. The next one moves on to three
+    # others, so a weight returns only after the rest of the pool.
+    rows = [dict(kind="mixed", expert_jobs=16, expert_runs=[9, 5, 2], dispatches=9)] * 3
+    rows.append(dict(positions=24, spans=1, expert_layers=1, expert_top_k=2, expert_run_count=9, routed_batches=3,
+                     stages={"routed": {"dispatches": 24}, "batch_swiglu": {"dispatches": 3}}, expert_run_jobs=48,
+                     jobs_per_expert={"9": 3, "5": 3, "2": 3}, jobs_by_layer_expert=[24, 24]))
+    write_rows(path, rows)
+    batches = []
+    for i in range(3):
+        columns = [(16 * i + j) % 9 for j in range(16)]
+        parts = (columns[:9], columns[9:14], columns[14:])
+        batches.append((0, 9, 0, [((3 * i + j) % 6, sorted(part)) for j, part in enumerate(parts)]))
+    text = subprocess.check_output([*cli, "--trace", path, "--pool", "6", "--seed", "0"], text=True)
+    for part in sections(text, labeled(batches, 6, 0, 2, attributed=False)[0]):
+        check("reuse_distance=0,0,0,0,0,3 " in part, "weights stayed in use across submissions")
+    fails([*cli, "--trace", path, "--pool", "2"], "increase pool")
 
 
 def spool_tests(root, runner):
@@ -214,12 +311,40 @@ def spool_tests(root, runner):
         fails([*runner, "--verify", path], "FAIL wide F11 pool")
     fails([*runner, "--bench", path], "requires native Metal")
 
+    def attributed(pool, seed, shape, batches):
+        lines = [f"{pool} {seed} 0", costs, shape]
+        for start, rows, layer, runs in batches:
+            columns = [column for _, run in runs for column in run]
+            lines += [f"{len(columns)} {len(runs)} " + " ".join(str(len(run)) for _, run in runs),
+                      f"{layer} {start} {rows} " + " ".join(str(start + column) for column in columns)]
+        jobs = sum(len(run) for batch in batches for _, run in batch[3])
+        lines.append(f"0 {len(batches)} {sum(len(batch[3]) for batch in batches)} {jobs}")
+        path.write_text("\n".join(lines))
+        return [*runner, "--verify", path]
+
+    # Two layers and a one-position tail. Each position holds two experts and
+    # both ranks, and the experts keep rotating across layers and spans.
+    whole, front, back, one = range(16), range(9), range(9, 16), range(1)
+    batches = [(5, 16, 0, [(3, whole)]), (5, 16, 0, [(4, front), (0, back)]),
+               (5, 16, 1, [(1, front), (2, back)]), (5, 16, 1, [(3, whole)]),
+               (21, 1, 0, [(4, one), (0, one)]), (21, 1, 1, [(1, one), (2, one)])]
+    crc, distances = labeled(batches, 5, 3, 2)
+    text = subprocess.check_output(attributed(5, 3, "17 2 2 1 5 16", batches), text=True)
+    for part in sections(text, crc):
+        check("reuse_distance=" + ",".join(map(str, distances)) + " " in part, "wrong attributed reuse")
+    # The last run skips expert 0, already at its positions. Two experts
+    # cannot cover a run that meets both of them.
+    batches = [(0, 9, 0, [(0, front)]), (0, 9, 0, [(1, range(5))]), (0, 9, 0, [(1, range(5, 9))])]
+    sections(subprocess.check_output(attributed(2, 0, "9 1 2 1 0 9", batches), text=True), labeled(batches, 2, 0, 2)[0])
+    fails(attributed(2, 0, "9 1 2 1 0 9", [(0, 9, 0, [(0, range(5)), (1, range(5, 9))]), (0, 9, 0, [(0, front)])]),
+          "increase pool")
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         command = [sys.executable, "-B", replay.__file__, *sys.argv[2:]]
         spool_tests(root, sys.argv[2:])
-        route_tests(root, sys.argv[1], command)
+        native_tests(root, route_tests(root, sys.argv[1], command))
         layer_tests(root, command)
-    print("PASS ordered F11 pool replay, position and count traces, selection, parity and refusals")
+    print("PASS ordered F11 pool replay, position and count traces, selection, parity, native evidence and refusals")

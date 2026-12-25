@@ -11,6 +11,11 @@
 #include "routed_fixtures.h"
 #include "wide_f11_workload.h"
 
+// The native make target supplies this. The driver refuses any other build.
+#ifndef STBL_WIDE_F11_POOL_REVISION
+#define STBL_WIDE_F11_POOL_REVISION "unknown"
+#endif
+
 using namespace stbl::metal::compute;
 using namespace stbl::models::qwen4_moe::metal;
 using namespace stbl::models::qwen4_moe::metal::replay;
@@ -360,7 +365,7 @@ int main(int argc, char **argv) try {
     std::cout << "source=" << trace.source << " pool=" << trace.pool << " seed=" << trace.seed
               << " top_k=" << trace.top_k << " packed=" << trace.packed << " max_span=" << trace.span
               << " submissions=" << trace.batches.size() << " runs=" << trace.runs << " jobs=" << trace.jobs.size()
-              << (argc == 7 ? " batches=modeled" : " batches=trace ids_and_ranks=synthetic") << '\n';
+              << ' ' << trace.provenance << '\n';
     std::unique_ptr<Dispatcher> dispatcher;
     ComputeError err;
     checked(Dispatcher::create(argv[1], "", dispatcher, err), err);
@@ -374,7 +379,7 @@ int main(int argc, char **argv) try {
     std::cout << "native Metal projection replay, synthetic buffers, summed submission times\n"
               << "device=" << d.device_caps().name << " math=" << settings.math_mode
               << " kernels=" << settings.kernel_sha256 << " grouped=" << d.library_sha256(Dispatcher::kF11ColumnsLibrary)
-              << " wide=" << d.library_sha256(kWideF11Library) << '\n';
+              << " wide=" << d.library_sha256(kWideF11Library) << " revision=" << STBL_WIDE_F11_POOL_REVISION << '\n';
 #endif
     const auto control = replay::select({});
     for (bool down : {false, true}) {

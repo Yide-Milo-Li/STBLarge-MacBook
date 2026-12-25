@@ -133,6 +133,17 @@ def check_output(text, native):
                 order == list("ABBA" if native else "AB"), "wrong pool totals or pass order")
 
 
+def check_identity(text, host, shaders):
+    """Tie a native run to this device, this revision and the shader bytes it loaded."""
+    line, = [line for line in text.splitlines() if line.startswith("device=")]
+    kernels, grouped, wide = shaders
+    if "\nwide unavailable: " in text:
+        wide = ""  # B kept the control split throughout.
+    require(line.startswith(f"device={host['chip']} math=") and
+            line.endswith(f" kernels={kernels} grouped={grouped} wide={wide} revision={host['revision']}"),
+            "expected matching native device, revision and shaders")
+
+
 def measure(args, command, config, digest):
     from wide_f11_calibration import ROOT, SHADERS, suite, validate_health
 
@@ -157,6 +168,7 @@ def measure(args, command, config, digest):
         attempt["health"], text = suite.measured(args, command, env, raw)
         validate_health(attempt["health"])
         check_output(text, True)
+        check_identity(text, host, attempt["build"][1:])
         require(suite.sha256_file(config) == attempt["workload"] and
                 (not args.routes or suite.sha256_file(command[-1]) == digest), "changed pool input")
         require(suite.host(args)["revision"] == host["revision"] and
