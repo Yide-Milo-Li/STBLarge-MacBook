@@ -162,6 +162,11 @@ The standalone [cache_replay](../../stbl/models/qwen4_moe/metal/reference/cache_
 compares prompt schedules and retention rules on the same ordered routes.
 Run it on Linux or WSL without weights or a GPU.
 
+To isolate eviction order at the start of decode, use
+[`--boundary-tails` with a call schedule](prefill-retention.md). This
+offline experiment reorders only the experts still resident after prefill
+and compares both decode windows with the original LRU and chunked controls.
+
 ```sh
 make -j2 -C stbl/metal/cache tools cache-replay
 B=stbl/build/metal/cache
