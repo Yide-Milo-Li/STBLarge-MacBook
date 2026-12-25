@@ -5,6 +5,10 @@ decode step's experts in cache? [This standalone experiment](../../tests/metal/d
 uses the existing Metal C API. It changes no engine, serving or suite settings
 outside its own processes.
 
+For paired measurements, use the [strict ABBA runner and offline checker](prefill-hybrid-abba.md).
+The commands below still collect individual observations and exercise
+nonzero history, pending verification and short-tail targets.
+
 For each suffix length `T`, the runner uses these controls on the same `N`
 new IDs. The initial history, if any, precedes all of them.
 

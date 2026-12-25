@@ -234,6 +234,13 @@ def health(record, data):
     require(not flags, f"flagged timing: {flags}")
 
 
+def validate_decode_clock(window):
+    # Decode accounts for the main forward in successive host intervals, including the logit scan.
+    times = window["delta"]["seconds"]
+    require(times[TIMING.index("head")] > 0, "stale head timing")
+    require(sum(times) <= window["seconds"] * (1 + 1e-6), "stbl_timing slots exceed the decode window")
+
+
 def validate_attempt(out, manifest, seq, row):
     plan, model = manifest["plan"], manifest["model"]
     mock = plan["matrix"] == "smoke"
@@ -286,10 +293,7 @@ def validate_attempt(out, manifest, seq, row):
         window = data[key]
         counter_delta(window, draft=case["mtp"])
         if not mock:
-            # Decode accounts for the main forward in successive host intervals, including the logit scan.
-            times = window["delta"]["seconds"]
-            require(times[TIMING.index("head")] > 0, "stale head timing")
-            require(sum(times) <= window["seconds"] * (1 + 1e-6), "stbl_timing slots exceed the decode window")
+            validate_decode_clock(window)
         if not case["mtp"]:
             require(sum(window["delta"]["main"]) == width * model["layers"] * model["top_k"],
                     "wrong number of single-step lookups")
@@ -427,12 +431,16 @@ def record_timing(data, seen, role):
     worker = suite.digest(dict(data, job=job, manifest=None, pid=None, seq=None))
     require(worker not in seen, f"duplicate timing worker in {role} worker {data['seq']}")
     seen.add(worker)
+    record_decode_windows(data, seen, f"{role} worker {data['seq']}")
+
+
+def record_decode_windows(data, seen, where):
     for name in WINDOWS:
         delta = data[name]["delta"]
         # Rebasing cumulative snapshots changes their low bits. Compare the measured
         # counters at nanosecond precision, independently of labels and wall time.
         key = suite.digest([delta["main"], delta["draft"], [round(float(t), 9) for t in delta["seconds"]]])
-        require(key not in seen, f"duplicate decode window in {role} worker {data['seq']} ({name})")
+        require(key not in seen, f"duplicate decode window in {where} ({name})")
         seen.add(key)
 
 

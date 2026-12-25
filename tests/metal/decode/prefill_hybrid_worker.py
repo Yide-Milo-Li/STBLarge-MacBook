@@ -6,7 +6,7 @@ from pathlib import Path
 import resource
 import sys
 import threading
-from time import perf_counter
+from time import perf_counter, time_ns
 
 import capacity_probe
 from check_prefill_profile import counter_delta, require
@@ -77,6 +77,8 @@ class Hybrid(Probe):
             row["target_met"] = spans[-1] <= piece["target"]
         if observe:
             row.update(before=before, after=after, delta=delta(before, after), seconds=end - start)
+            if self.case["mode"] == "abba":
+                row.update(start=start, end=end)
             self.seen = activity(row, self.seen)
         else:
             require(self.lib.stbl_rollback(model, n - 1) < 0 and b"cannot drop committed" in self.lib.stbl_error(model),
@@ -155,6 +157,7 @@ class Hybrid(Probe):
     def same_open(self, arms):
         initial = self.save()
         calls, fault = {}, None
+        passes = []
         expected = prompt = None
         for arm, pieces in arms.items():
             if arm.startswith("hybrid:") and fault is None:
@@ -177,13 +180,22 @@ class Hybrid(Probe):
                     require(self.save().raw == prompt, f"{arm}: prompt changed after reload")
                     del image
                 result = token, logits, self.advance(token)
+                if self.case["mode"] == "abba":
+                    # The measured MTP price belongs to this open. Compare state bytes only within it.
+                    drafts, confidence, steps, continued = result[2]
+                    passes.append(dict(arm=arm, restored=reload, calls=rows, state=sha(prompt) if reload else None,
+                                       drafts=drafts, confidence=sha(confidence),
+                                       steps=[[t, sha(bits)] for t, bits in steps], continued=sha(continued)))
                 if expected is None:
                     expected = result
                 require(result == expected, f"{arm}: token, logit bits, drafts or continuation differ (reload={reload})")
         token, logits, (drafts, confidence, steps, continued) = expected
         output = dict(pos=len(self.ids), token=token, logits=sha(logits), state=sha(prompt), drafts=drafts,
                       confidence=sha(confidence), steps=[[t, sha(bits)] for t, bits in steps], continued=sha(continued))
-        return dict(output=output, calls=calls, fault=fault)
+        parity = dict(output=output, calls=calls, fault=fault)
+        if passes:
+            parity["passes"] = passes
+        return parity
 
     def observe(self, pieces):
         setup, calls, gap = self.feed(pieces, observe=True)
@@ -192,7 +204,11 @@ class Hybrid(Probe):
             self.drafts(token)
         windows = {}
         for i, name in enumerate(("first", "steady"), 1):
+            start = perf_counter()
             window = self.decode(token, self.case["window"])
+            if self.case["mode"] == "abba":
+                # This outer interval includes the counter snapshots around the retained-token loop.
+                window.update(start=start, end=perf_counter())
             self.seen = activity(window, self.seen, self.case["mtp"])
             require(window["pos"] == len(self.ids) + i * self.case["window"] and
                     all(0 <= t < self.vocab for t in [*window["tokens"], window["next"]]),
@@ -207,14 +223,23 @@ class Hybrid(Probe):
 
 
 def worker(ckpt, library, out, index):
+    launched = dict(started_ns=time_ns(), start=perf_counter())
     manifest = suite.load(out / "manifest.json")
     job = suite.load(out / "attempts.json")[index]
-    mtp, arm = job["mtp"], job["arm"]
+    assignment = job.get("job", job)
+    mtp, arm = assignment["mtp"], assignment["arm"]
     ids = suite.load(out / "ids.json")
     fixture = manifest["input"]["source"] == "fixture"
     require(suite.digest(ids) == manifest["input"]["sha256"] and
             fingerprint(ckpt, library, fixture) == manifest["build"], "input, checkpoint or build changed")
     config = dict(manifest["config"], mtp=mtp)
+    strict = config["mode"] == "abba"
+    if strict:
+        from prefill_hybrid_abba import expected_launch, launch_settings, plan
+        launch = launch_settings(os.environ)
+        require(launch == expected_launch(config, mtp, fixture), "unexpected worker environment")
+        require(index == job["seq"] and manifest["jobs"][index] == job["job"] and
+                job["manifest"] == suite.digest(manifest), "changed worker assignment")
     require(os.environ["STBL_METAL_ROOT"] == str(ROOT / "stbl") and
             all(os.environ.get(k) == v for k, v in settings(config, mtp).items()), "wrong worker settings")
     lib = bind(library)
@@ -228,7 +253,10 @@ def worker(ckpt, library, out, index):
         raise ValueError(error.value.decode(errors="replace"))
     try:
         probe = Hybrid(lib, model, ids, config, manifest["model"]["vocab"])
-        arms, _ = validate(ids, probe.vocab, config)
+        if strict:
+            arms = plan(ids, manifest["model"], manifest["config"], fixture)["arms"]
+        else:
+            arms, _ = validate(ids, probe.vocab, config)
         require(arms == manifest["arms"], "changed experiment plan")
         require(not config["capacity"] or probe.free == config["capacity"], "unexpected cache capacity")
         row = dict(pid=os.getpid(), manifest=suite.digest(manifest), input=suite.digest(ids), arm=arm, mtp=mtp,
@@ -239,10 +267,24 @@ def worker(ckpt, library, out, index):
         else:
             require(not any(any(v) for v in probe.snapshot().values()), "nonempty counters at open")
             row.update(probe.observe(arms[arm]))
+            if strict:
+                first, last = row["calls"][0]["start"], row["calls"][-1]["end"]
+                row.update(prefill_wall_seconds=last - first, open_to_token_seconds=last - start,
+                           through_decode_seconds=row["steady"]["end"] - first)
+        if strict:
+            row.update(seq=index, job=job["job"], launch=launch, slots_argument=config["capacity"],
+                       open_start=start, open_end=opened, **launched)
+            if not fixture:
+                # Native timing also needs evidence that the disabled fill path issued no speculative reads.
+                counts = (ct.c_uint64 * 4)()
+                lib.stbl_prefetch(model, counts)
+                row["prefetch"] = dict(zip(("reads", "early_hits", "late_hits", "cancelled"), counts))
     finally:
         lib.stbl_close(model)
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     row["peak_rss_bytes"] = rss if sys.platform == "darwin" else rss * 1024
+    if strict:
+        row.update(finished_ns=time_ns(), end=perf_counter())
     suite.write(out / f"{index:03}.json", row)
 
 
