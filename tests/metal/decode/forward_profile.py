@@ -19,6 +19,8 @@ SHADERS = ("metal/compute/kernels.metal", "metal/compute/kernels_dense.metal",
 # A forward loads this source by default on the M5 Pro. The runner always sets the option to 0 or 1.
 F11_OPTION = "STBL_METAL_F11_COLUMNS"
 F11_SHADER = "metal/compute/kernels_f11_columns.metal"
+# Also loaded by default there. Checkouts from before this source do not have it.
+TILES_SHADER = "metal/compute/kernels_bf16_tiles.metal"
 
 
 def checksum(path):
@@ -66,7 +68,7 @@ def schedule(plan):
         raise ValueError("expected build a or builds a and b")
     for build in plan["builds"].values():
         digest(build["binary"])
-        if set(build["shaders"]) - {F11_SHADER} != set(SHADERS):
+        if set(build["shaders"]) - {F11_SHADER, TILES_SHADER} != set(SHADERS):
             raise ValueError("unexpected shader set")
         # The decoder refuses this pair of options. Stop before the serial runs, which would pass.
         if plan["pair"] == "scalar" and F11_SHADER in build["shaders"]:
@@ -105,6 +107,8 @@ def capture(args):
             continue
         grouped = arm in args.f11_columns
         shaders = {name: root / "stbl" / name for name in SHADERS + ((F11_SHADER,) if grouped else ())}
+        if (root / "stbl" / TILES_SHADER).exists():
+            shaders[TILES_SHADER] = root / "stbl" / TILES_SHADER
         envs[arm] = child_env(grouped)
         inputs[arm] = binary, shaders
         plan["builds"][arm] = fingerprint(binary, shaders)

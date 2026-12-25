@@ -129,12 +129,13 @@ def main():
         "2": [{"medians": [46.0, 41.0], "p99": 200}, {"medians": [46.1, 41.1], "p99": 220}],  # faster, with a worse tail
     }
     modes = ["base=--readers 8", "fast=--readers 4", "slow=--readers 12", "edge=--readers 6", "tail=--readers 2"]
-    with patch.dict(os.environ, STBL_METAL_F11_COLUMNS="1"):
+    with patch.dict(os.environ, STBL_METAL_F11_COLUMNS="1", STBL_METAL_BF16_TILES="0"):
         done, report, calls = run(plan, modes)
     expect(done.returncode == 0, f"the session failed: {done.stderr.strip()}")
     if done.returncode != 0:
         return 1
     expect(report["environment"]["f11_columns_requested"] is True, "record the requested F11 column path")
+    expect(report["environment"]["bf16_tiles_requested"] is False, "record that the BF16 tiles were turned off")
     expect(calls == ["8", "4", "12", "6", "2", "2", "6", "12", "4", "8"], f"the rounds alternate their order: {calls}")
     expect([(r["mode"], r["round"], r["order"]) for r in report["runs"]][:6] ==
            [("base", 0, 0), ("fast", 0, 1), ("slow", 0, 2), ("edge", 0, 3), ("tail", 0, 4), ("tail", 1, 5)], "the runs are recorded in order")
@@ -241,8 +242,10 @@ def main():
     other["4"][1]["digest"] = "0 1 3 abd\n"
     with patch.dict(os.environ):
         os.environ.pop("STBL_METAL_F11_COLUMNS", None)
+        os.environ.pop("STBL_METAL_BF16_TILES", None)
         done, report2, _ = run(other, modes[:2], name="digest")
     expect(report2["environment"]["f11_columns_requested"] is None, "an unset F11 option is not a request")
+    expect(report2["environment"]["bf16_tiles_requested"] is None, "an unset tile option is not a request")
     expect(done.returncode == 0 and not report2["same_tokens"] and report2["verdicts"][0]["verdict"] == "keep baseline" and
            report2["verdicts"][0]["reasons"] == ["the session's runs did not all give the same tokens"] and
            report2["verdicts"][0]["windows"]["steady"]["passes"], "runs of different tokens")

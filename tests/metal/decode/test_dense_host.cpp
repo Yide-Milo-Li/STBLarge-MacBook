@@ -39,6 +39,7 @@ struct Dispatcher::Impl {
     DeviceCapabilities caps;
     CompilerSettings settings;
     std::string dense_sha256;
+    bool tiles = false;
 };
 
 namespace {
@@ -90,7 +91,12 @@ bool Dispatcher::create(const std::string &device, const std::string &dense_sha2
 const DeviceCapabilities &Dispatcher::device_caps() const { return impl_->caps; }
 const CompilerSettings &Dispatcher::compiler_settings() const { return impl_->settings; }
 std::string Dispatcher::library_sha256(const std::string &name) const {
-    return name == kDenseLibrary ? impl_->dense_sha256 : "";
+    return name == kDenseLibrary ? impl_->dense_sha256 : name == kBf16TilesLibrary && impl_->tiles ? "loaded" : "";
+}
+// The stand-in loads the tile kernels by name alone.
+bool Dispatcher::load_library(const std::string &name, const std::string &, ComputeError &) {
+    impl_->tiles |= name == kBf16TilesLibrary;
+    return true;
 }
 
 bool Dispatcher::alloc_shared(uint64_t bytes, DeviceBuffer &out, ComputeError &) const {
@@ -105,7 +111,7 @@ bool Dispatcher::begin_batch(CommandBatch &batch, ComputeError &) const {
     return true;
 }
 
-bool Dispatcher::encode_kernel(CommandBatch &batch, const std::string &, const std::string &function,
+bool Dispatcher::encode_kernel(CommandBatch &batch, const std::string &library, const std::string &function,
                                const KernelBuffer *buffers, size_t count, const void *params, size_t param_bytes,
                                KernelGrid, ComputeError &err) const {
     auto &b = *batch.impl_;
@@ -125,6 +131,7 @@ bool Dispatcher::encode_kernel(CommandBatch &batch, const std::string &, const s
     uint32_t shape[3] = {0, 0, 1};  // rows, k and, for the shared read, the columns
     if (param_bytes > sizeof shape) return refuse(err, "arguments", "unknown parameters");
     memcpy(shape, params, param_bytes);
+    if (library == kBf16TilesLibrary) shape[2] = static_cast<uint32_t>(function.back() - '0');  // each width is a kernel
     b.work.push_back(projection(*buffers[0].buffer, buffers[0].slice.offset_bytes, *buffers[1].buffer,
                                 buffers[1].slice.offset_bytes, *buffers[2].buffer, buffers[2].slice.offset_bytes,
                                 shape[0], shape[1], shape[2]));
@@ -184,6 +191,48 @@ void measured_kernels(const Dispatcher &d) {
     std::cout << "PASS measured kernels\n";
 }
 
+// The first width that runs each matrix of a production forward with the tile kernels, 0 for
+// none, as measured on the M5 Pro (docs/metal/bf16-tiles.md).
+void tile_selection(const Dispatcher &d, bool measured) {
+    const struct { uint32_t rows, k, from; } shapes[] = {
+        {1, 2048, 2},    {4, 8192, 0},    {32, 2048, 0},   {256, 2048, 0},  {256, 8192, 0},
+        {512, 2048, 6},  {640, 2048, 5},  {1024, 2048, 5}, {2048, 512, 4},  {2048, 2048, 3},
+        {2048, 4096, 3}, {4096, 2048, 2}, {8192, 256, 2},  {8192, 2048, 2}, {248320, 2048, 2},
+    };
+    for (const auto &s : shapes)
+        for (uint32_t n = 1; n <= 8; ++n)
+            expect(selects_bf16_tiles(d, s.rows, s.k, n) == (s.from && n >= s.from),
+                   shape_name(s.rows, s.k) + " selection at width " + std::to_string(n));
+    ComputeError err;
+    DeviceBuffer w, x, y;
+    ready(d.alloc_shared(uint64_t{2048} * 2048 * 2, w, err) && d.alloc_shared(8 * 2048 * 2, x, err) &&
+          d.alloc_shared(8 * 2048 * 2, y, err), err);
+    const auto kernels = [&](uint32_t rows, uint32_t n) {
+        CommandBatch batch;
+        ready(d.begin_batch(batch, err), err);
+        encoded.clear();
+        ready(encode_projection_columns(d, batch, {rows, 2048, {&w, 0}, {&x, 0}, {&y, 0}, {}}, n, err), err);
+        return encoded;
+    };
+    using Names = std::vector<std::string>;
+    expect(kernels(2048, 4) == Names{"gemv_bf16_lanes_c4"}, "lanes through width four");
+    expect(kernels(2048, 5) == Names{"gemv_bf16_tile8_c5"}, "tiles from width five");
+    expect(kernels(1024, 4) == (measured ? Names(4, "gemv_bf16_k_view") : Names{"gemv_bf16_columns"}), "a matrix below the limit");
+    expect(kernels(1024, 5) == Names{"gemv_bf16_tile8_c5"}, "the lower limit from width five");
+    // Offsets of 8 bytes and an odd row count are fine for the tiles.
+    expect(run_layout(d, 1, 2048, 2, 8, 8, 4) == 1 && run_layout(d, 2049, 512, 4, 8, 8, 4) == 1 &&
+           run_layout(d, 2049, 512, 8, 8, 8, 4) == 1, "tile layouts");
+    // The refusals are the same whichever kernel a view gets.
+    CommandBatch batch;
+    ready(d.begin_batch(batch, err), err);
+    expect(!encode_projection_columns(d, batch, {2048, 2048, {&w, 0}, {&x, 0}, {&x, 2048 * 2}, {}}, 8, err) &&
+           batch.dispatches() == 0 && !d.commit(batch, err), "an output over an input");
+    ready(d.begin_batch(batch, err), err);
+    expect(!encode_projection_columns(d, batch, {2048, 2048, {&w, 0}, {&x, 0}, {}, {&y, 0}}, 8, err) && err.field == "output",
+           "an FP32 output");
+    std::cout << "PASS tile selection\n";
+}
+
 }  // namespace
 
 int main() try {
@@ -200,6 +249,10 @@ int main() try {
         std::cout << p.device << (p.measured ? ", one dispatch a column\n" : ", shared read\n");
         column_layout_cases(*d);
         if (p.measured) measured_kernels(*d);
+        // The tiles run wherever their library is loaded. Without it nothing above selects them.
+        ready(d->load_library(kBf16TilesLibrary, "", err), err);
+        column_layout_cases(*d);
+        tile_selection(*d, p.measured);
     }
     return 0;
 } catch (const std::exception &e) {
