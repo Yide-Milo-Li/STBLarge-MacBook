@@ -1,6 +1,7 @@
 """Causality, matched controls and vetoes for the synthetic adaptive screen."""
 
 from copy import deepcopy
+import json
 from pathlib import Path
 import struct
 import subprocess
@@ -23,6 +24,9 @@ class Pilot(unittest.TestCase):
         rows = adaptive.observe(data)
         self.assertEqual([r["distinct_keys"] for r in rows], [[5120, 2560, 5120, 5120], [5120, 5120], [5120]])
         self.assertEqual(adaptive.decide(rows, 4608), dict(admitted=True, arm="pilot-hybrid:256"))
+        # Covering exactly the slot count is enough. One more slot rejects every size.
+        self.assertEqual(adaptive.decide(rows, 5120), dict(admitted=True, arm="pilot-hybrid:256"))
+        self.assertEqual(adaptive.decide(rows, 5121), dict(admitted=False, arm="pilot-chunked"))
         for wrong in (data[:-1], data + bytes(648)):
             with self.assertRaisesRegex(ValueError, "exactly one pilot"):
                 adaptive.observe(wrong)
@@ -50,6 +54,14 @@ class Pilot(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertFalse(out.exists())
+            # A tool that kills its worker breaks the pool. That must also stop without a report.
+            killer = Path(work) / "killer"
+            killer.write_text("#!/bin/sh\nkill -9 $PPID\n")
+            killer.chmod(0o755)
+            result = subprocess.run(cmd + ["--trace-tool", killer], text=True, capture_output=True, timeout=30)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue(result.stderr.startswith("hybrid_adaptive: "), result.stderr)
+            self.assertFalse(out.exists())
             out.write_bytes(b"keep")
             result = subprocess.run(cmd + ["--trace-tool", TOOL], text=True, capture_output=True, timeout=10)
             self.assertIn("new --json", result.stderr)
@@ -67,8 +79,86 @@ class Pilot(unittest.TestCase):
             source.write_bytes(source.read_bytes()[:-648])
             with self.assertRaisesRegex(ValueError, "size"):
                 adaptive.evaluate(REPLAY, case, source, Path(work) / "short")
+            # An extra decode step would shift the pilot, and scores are not part of the rule.
+            for name, decode, extra, error in (("steps", 257, [], "decode_records"),
+                                               ("scores", 256, ["--lookahead", "0.6"], "lookahead1")):
+                subprocess.run([TOOL, "synth", "--out", source, "--shape", "40,256,8", "--prefill", "17",
+                                "--decode", str(decode), *extra], stdout=subprocess.DEVNULL, check=True)
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, error):
+                    adaptive.evaluate(REPLAY, Case(17, 1, 1, .5), source, Path(work) / name)
         with self.assertRaisesRegex(ValueError, "layer call"):
             adaptive.schedules(1039)
+        adaptive.schedules(1040)
+
+    def test_edited_records(self):
+        n = 1041
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "trace"
+
+            def records(mutation):
+                adaptive.generate(TOOL, Case(n, 51, 1, .5, mutation), path)
+                data = path.read_bytes()
+                start = len(data) - 4 - (n + 256) * 648
+                return data[:start], [data[at:at + 648] for at in range(start, len(data) - 4, 648)]
+
+            header, normal = records("none")
+            for mutation, end in ("frozen-tail", n), ("frozen-tail-and-first", n + 128):
+                edited = range(n - 512, end)
+                start, rows = records(mutation)
+                self.assertTrue(start == header, "changed header")
+                # Compare indexes. A unittest diff of whole records takes minutes.
+                self.assertEqual([i for i, (row, was) in enumerate(zip(rows, normal, strict=True))
+                                  if row != was[:8] + (normal[n - 1] if i in edited else was)[8:]], [])
+
+    def test_generator_settings(self):
+        real = subprocess.run
+        with tempfile.TemporaryDirectory() as work:
+            for option in ("--seed", "--zipf", "--reuse"):
+                def ignore(cmd, **kwargs):
+                    if "synth" in cmd:
+                        cmd = list(cmd)
+                        cmd[cmd.index(option) + 1] = "0"
+                    return real(cmd, **kwargs)
+                for mutation in ("none", "frozen-tail"):
+                    with self.subTest(option=option, mutation=mutation), patch.object(subprocess, "run", ignore), \
+                            self.assertRaisesRegex(ValueError, "generator settings"):
+                        adaptive.generate(TOOL, Case(1041, 51, 1, .5, mutation), Path(work) / "trace")
+
+    def test_report(self):
+        # Fresh interpreters keep each worker pool apart. Only the parent process reads the matrix.
+        code = ("import hybrid_adaptive as a\n"
+                "a.matrix = lambda: [a.Case(1048, 51, 1, .5), a.Case(1041, 52, 1, .85)]\n"
+                "a.main()")
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            changing = root / "tool"
+            changing.write_text(f'#!/bin/sh\necho "# changed" >> "$0"\nexec "{TOOL}" "$@"\n')
+            changing.chmod(0o755)
+
+            def start(name, tool, jobs):
+                return subprocess.Popen([sys.executable, "-B", "-c", code, "--replay", REPLAY, "--trace-tool", tool,
+                                         "--jobs", jobs, "--json", root / name], cwd=Path(adaptive.__file__).parent,
+                                        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+            runs = [start("one", TOOL, "1"), start("two", TOOL, "2"), start("changed", changing, "1")]
+            results = [(*run.communicate(timeout=120), run.returncode) for run in runs]
+            for out, err, status in results[:2]:
+                self.assertEqual((err, status), ("", 0))
+                self.assertIn("No recommendation.", out)
+            self.assertIn("binary changed during screen", results[2][1])
+            self.assertNotEqual(results[2][2], 0)
+            self.assertFalse((root / "changed").exists())
+            text = (root / "one").read_text()
+            self.assertEqual(text, (root / "two").read_text())
+        self.assertNotIn("/", text)  # no local paths
+        report = json.loads(text)
+        self.assertEqual((report["replay_sha256"], report["trace_tool_sha256"]),
+                         (screen.sha256(REPLAY), screen.sha256(TOOL)))
+        self.assertEqual([t["case"]["tokens"] for t in report["traces"]], [1048, 1041])
+        case = Case(1048, 51, 1, .5)
+        for bad in ([], [case, case]):
+            with patch.object(adaptive, "matrix", return_value=bad), self.assertRaisesRegex(ValueError, "stress case"):
+                adaptive.run(REPLAY, TOOL, 1)
 
 
 class Replay(unittest.TestCase):
@@ -76,9 +166,10 @@ class Replay(unittest.TestCase):
     def setUpClass(cls):
         cls.cases = [Case(4096, 49, 1, r) for r in (.5, .85, .95)] + [
             Case(4096, 49, 1, .5, "frozen-tail"), Case(4096, 49, 1, .5, "frozen-tail-and-first"),
-            Case(4097, 13007, 1, .5), Case(8191, 25013, 1, .85), Case(4096, 51, 1, 1)]
+            Case(4097, 13007, 1, .5), Case(8191, 25013, 1, .85), Case(4096, 51, 1, 1),
+            Case(4096, 1008, 1, .7), Case(4096, 1011, 0, .93)]
         with patch.object(adaptive, "matrix", return_value=cls.cases):
-            cls.report = adaptive.run(REPLAY, TOOL, 2)
+            cls.report = adaptive.run(REPLAY, TOOL, 4)
         cls.traces = cls.report["traces"]
 
     def test_known_deltas(self):
@@ -150,6 +241,21 @@ class Replay(unittest.TestCase):
         self.assertTrue(all(any(f["trace"] == i and f["capacity"] == s for f in failures)
                             for i in (3, 4) for s in SLOTS))
 
+    def test_unedited_routes(self):
+        # Two generated prompts barely clear 4,608 keys in the pilot, then fall short at the end.
+        for index, tail in ((8, 128), (9, 256)):
+            trace = self.traces[index]
+            self.assertEqual(trace["case"]["mutation"], "none")
+            covered, = [r["distinct_keys"] for r in trace["coverage"] if r["tokens"] == tail]
+            self.assertIn(min(covered), range(4608, 4640))
+            row = trace["scenarios"][-1]
+            arm = f"pilot-hybrid:{tail}"
+            self.assertEqual((row["capacity"], row["decision"]["arm"]), (4608, arm))
+            diff = row["arms"][arm]["vs_chunked"]
+            self.assertEqual([diff[w]["misses"] for w in WINDOWS[1:]], [1, 0])
+            self.assertIn(dict(trace=index, capacity=4608, arm=arm, reasons=["first_decode"]),
+                          self.report["candidates"]["adaptive"]["failures"])
+
     def test_exact_decision_boundary(self):
         with tempfile.TemporaryDirectory() as work:
             source = Path(work) / "trace"
@@ -219,6 +325,11 @@ class Replay(unittest.TestCase):
             arms = deepcopy(self.traces[0]["scenarios"][0]["arms"])
             arms[name]["pieces"][index]["lru_sha256"] = "0" * 64
             with self.assertRaisesRegex(ValueError, "pilot"):
+                adaptive.compare(arms)
+        for w in WINDOWS:
+            arms = deepcopy(self.traces[0]["scenarios"][0]["arms"])
+            arms["pilot-chunked"][w]["lookups"] += 1
+            with self.subTest(window=w), self.assertRaisesRegex(ValueError, "pilot fallback"):
                 adaptive.compare(arms)
 
 

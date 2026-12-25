@@ -19,6 +19,7 @@ PILOT = 512
 SPAN = 776
 DECODE = 2 * WINDOW
 RECORD = struct.Struct(f"<8x{LAYERS * K}H")
+SOURCE = 48 + 2 * (4 + len("synthetic"))  # the generator's settings follow the header and two labels
 FIXED = tuple(f"hybrid:{t}" for t in TAILS)
 PILOT_FIXED = tuple(f"pilot-hybrid:{t}" for t in TAILS)
 
@@ -74,6 +75,12 @@ def generate(tool, case, path):
                     "--prefill", str(case.tokens), "--decode", str(DECODE), "--seed", str(case.seed),
                     "--zipf", str(case.zipf), "--reuse", str(case.reuse)],
                    stdout=subprocess.DEVNULL, check=True, timeout=300)
+    # The report repeats these settings, so the generator must have recorded the same ones.
+    label = f"stbl synthetic generator v1; zipf_s {case.zipf:.17g}; reuse {case.reuse:.17g}; seed {case.seed}".encode()
+    with path.open("rb") as trace:
+        trace.seek(SOURCE)
+        require(trace.read(4 + len(label)) == struct.pack("<I", len(label)) + label,
+                "generator settings differ from the stress case")
     if case.mutation == "none":
         return
     require(case.mutation in ("frozen-tail", "frozen-tail-and-first"), "unknown route mutation")
@@ -225,6 +232,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError,
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError,
             ImportError, subprocess.SubprocessError) as error:
         sys.exit(f"hybrid_adaptive: {error}")

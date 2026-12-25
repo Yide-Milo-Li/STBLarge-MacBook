@@ -22,7 +22,8 @@ At the end of the call, before any layer pass, take these steps.
 3. For a prompt of known length N, set S to `T + N % 8`. Run
    `N - 512 - S` positions through layer prefill, then S through chunked
    prefill. The suffix starts at the same eight-position tile boundary
-   as in the full chunked call.
+   as in the full chunked call. The screen runs every T, so it refuses
+   prompts under 1,040 positions, where T = 512 leaves no layer call.
 
 The idea is to displace old residents with a common sequence of chunked
 acquisitions. The pilot can only estimate how many different keys the
@@ -66,11 +67,17 @@ The layer span limit is 776, with no cap, short-tail target or pipeline.
 | Two changes of workload | 4,096 | 49 | 1 | 0.5 before editing the routes as described below |
 
 `--jobs` accepts 1 to 4 workers and defaults to 1. Reports keep the
-matrix order. The screen checks input dimensions, CRCs, replay schedules
+matrix order. The screen compares the settings recorded in each generated
+file with its case. It checks input dimensions, CRCs, replay schedules
 and counts through the [existing screen](prefill-hybrid-screen.md).
 It rejects missing or duplicate cases, repeated consumed routes,
 incomplete comparisons, changed binaries and an existing output path.
 Exit zero means the simulation completed. Read the vetoes even on success.
+
+The cases are not independent samples. A seed fixes how popular each
+expert is in each layer, so traces that share a seed share that order.
+Each additional seed runs at one reuse value, so the matrix cannot
+separate the two effects.
 
 ## Read a comparison
 
@@ -156,7 +163,7 @@ cost more prefill reads. With Zipf exponent 2 and seed 13007 the selected
 
 ### Two continuations with the same decision
 
-The generator copies the final prompt route to the last 512 prompt
+The screen copies the final prompt route to the last 512 prompt
 positions in traces 28 and 29. In trace 29 it also copies that route to
 the first 128 decode positions. All other routes match trace 0.
 Both pilots still select 128 at every capacity. These are all six
@@ -173,6 +180,25 @@ and 122,985 with chunked. In trace 29, repeating the final route left
 other residents untouched. The different cache states still affected
 misses after 128 decode steps. The prefill saving cannot offset that
 regression.
+
+### Generated routes near the threshold
+
+The rule can also fail on unedited routes. The
+[tests](../../tests/metal/cache/test_hybrid_adaptive.py) keep two
+4,096-position cases from a separate search. Both miss once more than
+full chunked in the first window at 4,608 slots and match it in the
+second.
+
+| Seed | Zipf exponent | Reuse | Choice | Fewest keys in a pilot block | Keys in the last T positions |
+| --- | --- | --- | --- | ---: | ---: |
+| 1008 | 1 | 0.7 | `pilot-hybrid:128` | 4,610 | 4,578 |
+| 1011 | 0 | 0.93 | `pilot-hybrid:256` | 4,637 | 4,557 |
+
+The search crossed seeds 1001 through 1012 with reuse 0.6, 0.65, 0.7,
+0.75, 0.8, 0.83, 0.85, 0.87 and 0.9 at Zipf exponent 1, with 0.5 and 0.7
+at 1.5, and with 0.9, 0.93 and 0.95 at 0. The other 502 of its 504 trace
+and capacity pairs had no veto. These cases stay out of the fixed matrix
+because the search picked them for their result.
 
 This uses production LRU in [scheduled replay v2](cache-sim.md#replaying-several-prefill-calls).
 Read bytes charge 4,374,528 bytes per miss. The replay omits physical
