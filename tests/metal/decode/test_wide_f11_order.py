@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -72,8 +73,19 @@ def order_tests(root, tool, cli, runner):
                 "observed_crc32c", "verified_tiles", "plan",
                 "costs_1_to_8_16_32_64", "exceptions_by_slot"):
         refused(replay.check_output, text.replace(tag + "=", tag + "=99", 1), False, expected, rows)
+    # Either binding of either projection may report a different matrix.
+    counts = text.split("exceptions_by_slot=")
+    for index in range(1, 5):
+        count, rest = counts[index].split(",", 1)
+        changed = [*counts[:index], f"{int(count) + 1},{rest}", *counts[index + 1:]]
+        refused(replay.check_output, "exceptions_by_slot=".join(changed), False, expected, rows)
     refused(replay.check_output, text.replace("verified=A", "stale\nverified=A", 1), False, expected, rows)
     refused(replay.check_output, text.replace("16/16", "16/control"), False, expected, rows)
+    # Matching totals cannot hide a B arm that skipped its priced tiles.
+    skipped = re.sub(r"^(jobs=(\d+) .*plan=).*$", r"\1\2/control", text, flags=re.M)
+    skipped = re.sub(r"verified=A (.*)\nverified=B .*", r"verified=A \1\nverified=B \1", skipped)
+    replay.check_output(re.sub(r"^order=.*\n", "", skipped, flags=re.M), False)
+    refused(replay.check_output, skipped, False, expected, rows)
     refused(replay.check_output, text.replace("projection=gate_up", "wide unavailable: missing\nprojection=gate_up", 1),
             False, expected, rows)
     refused(replay.check_output, schedule.replace("complete pool", "gpu_us=1\ncomplete pool"), False, expected, rows, True)
@@ -106,6 +118,19 @@ def order_tests(root, tool, cli, runner):
     subprocess.run([tool, "synth", "--out", trace, "--shape", "3,9,2", "--prefill", "17", "--decode", "2",
                     "--lookahead", "0.5"], check=True, stdout=subprocess.DEVNULL)
     fails([*cache, "--schedule-only"], "lookahead histories")
+
+    # At 64 MiB the packed layout holds more than the 1,024 rows of a layer trace.
+    subprocess.run([tool, "synth", "--out", trace, "--shape", "2,9,2", "--prefill", "2049", "--decode", "1"],
+                   check=True, stdout=subprocess.DEVNULL)
+    for more, limit, spans in (([], "776", "3"), (["--layout", "batch"], "1080", "2"), (["--span", "2048"], "2048", "2")):
+        text = subprocess.check_output([*cli, "--routes", trace, "--pool", "9", "--order", "production", "--capacity",
+                                        "18", "--schedule-only", *more], text=True)
+        check(fields(text, "source")["max_span"] == limit and fields(text, "order")["spans"] == spans, "wrong default span")
+    for span, message in (("2049", "out of range"), ("8", "whole tiles")):
+        fails([*cache, "--span", span, "--schedule-only"], message)
+    subprocess.run([tool, "synth", "--out", trace, "--shape", "2,9,2", "--prefill", "8", "--decode", "1"],
+                   check=True, stdout=subprocess.DEVNULL)
+    fails([*cache, "--schedule-only"], "one layer prompt")
 
     # A one-lease rank layout cuts expert 1 after seven jobs and expert 2
     # again in the following submission. Keep the slot and rank on both sides.

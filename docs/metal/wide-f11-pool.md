@@ -98,6 +98,7 @@ multiple calls, MTP, prefetch, retries and deferred reads.
 | `LEASE_POOL` | Limit on simultaneously leased experts, from 1 through the layer's expert count, default all. |
 | `PIPELINE` | `off` by default. `on` requires at least two reserved sets and two lease slots, otherwise the model stays sequential. |
 | `LAYOUT` | `rank` by default. `batch` packs temporary vectors in submission order. |
+| `SPAN` | Defaults to the [64 MiB spans](prefill-span.md#how-the-planner-chooses-a-capacity) of the production shape, 776 for `rank` and 1,080 for `batch`. At most 2,048. |
 | `POOL` | Synthetic weight slots, independent of cache capacity and lease width. Use 256 for the production shape. |
 
 At each layer, [PrefillFastPlan](../../stbl/models/qwen4_moe/metal/prefill_fast_plan.h)
@@ -153,11 +154,12 @@ down, with an offset for span start and layer. The projections run
 independently, without a SwiGLU or rank reduction.
 
 The runner limits a route file to 64 MiB, a JSONL line to 4 MiB, a span
-to 1,024 positions, and the frozen schedule to 8,388,608 jobs and 524,288
-submissions. It charges up to one exception byte per weight before
-allocation and caps packed buffers, reference vectors, inputs and two
-copies of the work area at 1,536 MiB. The schedule, route parser, one
-temporary dense matrix, packing scratch and driver overhead are separate.
+to 1,024 positions (2,048 in production order), and the frozen schedule
+to 8,388,608 jobs and 524,288 submissions. It charges up to one exception
+byte per weight before allocation and caps packed buffers, reference
+vectors, inputs and two copies of the work area at 1,536 MiB. The schedule,
+route parser, one temporary dense matrix, packing scratch and driver
+overhead are separate.
 Only one projection and binding live at a time. Byte counts in the report
 describe payloads and do not measure process or device memory.
 

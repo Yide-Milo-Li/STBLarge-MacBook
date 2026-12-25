@@ -124,10 +124,9 @@ def check_output(text, native, expected=None, prices=None, schedule_only=False):
             for count in counts:
                 if count != "-":
                     integer(int(count), 2048 * (1024 if index < 2 else 512), 0)
-            if index % 2:
-                require(counts == global_counts, "binding changed weights")
-            else:
-                global_counts = counts
+            if index % 2 == 0:
+                global_counts = counts  # The bounded window that follows reads the same matrices.
+            require(counts == global_counts, "binding changed weights")
         runs = jobs = control = candidate = tiles = 0
         order = []
         for row in rows[1:]:
@@ -235,7 +234,7 @@ def main():
     source.add_argument("--routes", type=Path)
     parser.add_argument("--pool", required=True, type=int)
     parser.add_argument("--seed", type=int, default=1)
-    parser.add_argument("--span", type=int, help="positions per modeled route span (default 776)")
+    parser.add_argument("--span", type=int, help="positions per modeled route span (default 776, 1080 for --layout batch)")
     parser.add_argument("--order", choices=("cold", "production"), help="route scheduling model (default cold)")
     parser.add_argument("--capacity", type=int, help="logical main-model cache slots, required for production order")
     parser.add_argument("--lease-pool", type=int, help="LayerPrefill pool limit (default all experts in a layer)")
@@ -262,7 +261,10 @@ def main():
         else:
             require(not args.schedule_only and all(v is None for v in (args.capacity, args.lease_pool,
                     args.pinned_routes, args.pipeline, args.layout)), "cache options require --order production")
-        args.span = integer(776 if args.span is None else args.span, 1024) if args.routes else 0
+        if args.span is None:
+            # Production spans of the Qwen4 shape under the default 64 MiB budget.
+            args.span = 1080 if args.layout == "batch" else 776
+        args.span = integer(args.span, 2048 if production else 1024) if args.routes else 0
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "workload"
             routes = Path(tmp) / "routes"

@@ -25,6 +25,7 @@ struct Submission {
 
 struct PoolTrace {
     static constexpr uint32_t max_jobs = 1 << 23, max_batches = 1 << 19, max_span = 1024;
+    static constexpr uint32_t max_production_span = 2048;  // batch SwiGLU fits 1,080 rows in 64 MiB
     static constexpr uint32_t max_pool = kQwen4RoutedShape.num_experts;
     uint32_t pool, seed, top_k, span = 0;
     bool packed = true;
@@ -59,7 +60,7 @@ struct PoolTrace {
         }
         pool = read(in, max_pool);
         seed = read(in, UINT32_MAX, 0);
-        const auto width = read(in, max_span, 0);
+        const auto width = read(in, leases.capacity ? max_production_span : max_span, 0);
         for (auto &row : prices) {
             for (auto &price : row) price = read(in, INT32_MAX, 0);
             const bool empty = std::all_of(row.begin(), row.end(), [](auto n) { return !n; });
