@@ -173,7 +173,9 @@ first-token, first-text and cancellation times where present. Add
 `--profile "$OUT/first"` to either offline comparison to check its build,
 arms and budget against the ordinary native timing session. For capacity
 comparisons, choose a context covered by that profile and match the cache
-policy, effective slots and CRC.
+policy, effective slots and CRC. Application runs always open the default
+cache, so their slots and CRC must match the profile's recorded policy at
+the application context.
 
 The capacity and application workers record the settings they received
 and check native spans. The ordinary ABI cannot identify the selected

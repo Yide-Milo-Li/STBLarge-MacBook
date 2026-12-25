@@ -174,6 +174,7 @@ def compare(reports):
     # Writing calls.jsonl falls outside the prefill timer but inside time to first token.
     require(all(("capture" in r) == ("capture" in first) for r in reports), "application capture settings differ")
     require(len(policies) <= 1 and len(hosts) <= 1, "application cache settings or hosts differ")
+    cache = dict(zip(("slots", "parallel_crc"), *policies)) if policies else None
     # Without MTP the saved state depends only on the tokens. With it the image also
     # holds draft costs that each process measures for itself.
     stable = () if first["mtp"] else ("history_state_sha256",)
@@ -197,5 +198,5 @@ def compare(reports):
                     result[key] = times(values)
         results.append(result)
     return dict(arms=arms, backend=first["backend"], order="ABBA", results=results, activation="unverified",
-                library=first.get("library_sha256"), sessions=[r["session"] for r in reports],
+                cache=cache, library=first.get("library_sha256"), sessions=[r["session"] for r in reports],
                 limitation="Instrumented application diagnostics only. Mock timings have no performance meaning.")

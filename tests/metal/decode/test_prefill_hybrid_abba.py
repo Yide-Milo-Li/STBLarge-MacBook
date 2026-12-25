@@ -246,6 +246,14 @@ class HybridABBA(unittest.TestCase):
         override = Archive(context=32768, slots=3840, mtp="both")
         override.rows[-1]["slots_argument"] = 3840
         self.reject(override)
+        # Other devices open 5,120 slots, so a changed chip cannot hide another size.
+        for slots, status in ((3840, "failed"), (5120, "single")):
+            other = Archive(context=32768, slots=slots, mtp="both")
+            for host in (other.m["host"], *(a[k] for a in other.attempts for k in ("host_before", "host_after"))):
+                host["chip"] = "Other"
+            result = checker.report(other.write(self.first))
+            self.assertEqual(result["status"], status, result.get("reason"))
+            self.assertIn("default slots", result.get("reason", "default slots"))
         # Even at a short context with identical settings, a repeat must use the same schema.
         first, second = Archive(mtp="both"), Archive(2, mtp="both")
         first.m["schema"] = old

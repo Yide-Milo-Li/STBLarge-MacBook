@@ -1,6 +1,7 @@
 """Exercise the unchanged upstream CLI in a temporary checkout with a CPU stand-in."""
 import argparse
 import contextlib
+from copy import deepcopy
 import io
 import json
 import os
@@ -11,6 +12,8 @@ import sys
 import tempfile
 from unittest.mock import patch
 
+from cache_policy import m5_defaults
+import capacity_scan
 import run_suite_session as session
 from test_capacity_scan import ScanTests, legacy, previous
 from test_suite_entry import bench_suite
@@ -125,8 +128,10 @@ def check_capacity(invoke, short, full):
             scans.invoke("--contexts", "32768", *options, memory=memory)[2]
             for options in (("--capacities", "3840", "--expect-default"), ("--capacities", "3840"),
                             ("--capacities", "5120"), ("65536", "--capacities", "3840", "--expect-default")))
-        older = previous(scans.invoke("--contexts", "32768", "--capacities", "4096", "--expect-default",
-                                      memory=memory, chip="Earlier build")[2])
+        sweep = scans.invoke("--contexts", "32768", "--capacities", "4096", "4608", "5120", memory=memory)[2]
+        with patch.object(capacity_scan, "m5_defaults", lambda context: m5_defaults(context, 2)):
+            older = previous(scans.invoke("--contexts", "32768", "--capacities", "4096", "--expect-default",
+                                          memory=memory)[2])
     finally:
         scans.doCleanups()
 
@@ -134,12 +139,18 @@ def check_capacity(invoke, short, full):
         session.write(path, {**report, "platform": "darwin"})
         return invoke("check-phase5", short, full, "--capacity-report", path, **options)
 
-    for report in (automatic, older, explicit, control, long):
+    for report in (automatic, older, explicit, control, long, sweep):
         report.update({key: suite[key] for key in ("library_sha256", "config_sha256")})
     assert "32K at 3840 slots (automatic) passed with matching" in verify(automatic)
     assert "32K at 4096 slots (historical automatic) passed with matching" in verify(older)
     assert "32K and 64K at 3840 slots (automatic) passed with matching" in verify(long)
     assert "32K at 5120 slots (explicit) passed with matching" in verify(control)
+    # An explicit scan can try several sizes. Only its 5,120-slot pair is the baseline.
+    for report in (sweep, previous(sweep), legacy(sweep)):
+        assert "32K at 5120 slots (explicit) passed with matching" in verify(report)
+    failed = deepcopy(sweep)
+    failed["runs"][5].update(status="swap", fits=False)
+    verify(failed, error="no full-context fit (swap)")
     off, on, off64, on64 = long["runs"]
     verify(dict(long, runs=[off, on, off64, dict(on64, status="swap", fits=False)]), error="no full-context fit")
     verify(dict(long, runs=[off, on]), error="missing or invalid off/on pair")
@@ -148,7 +159,7 @@ def check_capacity(invoke, short, full):
     verify(dict(long, chip="Other"), error="different chip")
     verify(dict(older, schema_version=4), error="expected automatic capacity of 3840")
     verify(previous(automatic), error="expected historical automatic capacity of 4096")
-    verify(explicit, error="expected explicit capacity of 5120")
+    verify(explicit, error="expected one MTP off/on pair at context 32768, capacity 5120")
     for report in (automatic, older):
         for row in report["runs"]:
             row["measured"]["prefill"]["parallel_crc"] = 1

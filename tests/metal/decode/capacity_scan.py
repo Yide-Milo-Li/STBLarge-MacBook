@@ -12,7 +12,7 @@ import time
 
 from capacity_model import budget, estimate, read_model
 from capacity_probe import SAMPLE_SECONDS, WIDTH, validate_prefill
-from cache_policy import m5_defaults, m5_pro_48g
+from cache_policy import OTHER_SLOTS, m5_defaults, m5_pro_48g
 from prefill_arms import arm_settings, check_library
 from vm_quiet import wait_for_vm_quiet
 
@@ -141,20 +141,21 @@ def verify_plan(report):
 def verify_default(report, row, stats):
     if not report.get("expect_default"):
         return
-    total = row["cache"]["total_slots"]
+    total, memory = row["cache"]["total_slots"], report["physical_bytes"]
+    other = row["capacity"] == min(total, OTHER_SLOTS)
     if report["schema_version"] in (2, 3):
         # No chip field. Allow the generic default and both historical M5 Pro
         # policies here. A matched suite or profile supplies the host identity.
-        if report["physical_bytes"] == 48 << 30 and row["capacity"] != min(total, 5120):
-            historical = [m5_defaults(row["context"], p) for p in (1, 2)]
-            if not any(row["capacity"] == min(total, n) and (not stats or stats["parallel_crc"] == crc)
-                       for n, crc in historical):
-                raise ValueError("unexpected historical automatic capacity or CRC policy")
-        return
-    if m5_pro_48g(dict(chip=report["chip"], memory_bytes=report["physical_bytes"])):
+        historical = [m5_defaults(row["context"], p) for p in (1, 2)] if memory == 48 << 30 else []
+        if not other and not any(row["capacity"] == min(total, n) and (not stats or stats["parallel_crc"] == crc)
+                                 for n, crc in historical):
+            raise ValueError("unexpected historical automatic capacity or CRC policy")
+    elif m5_pro_48g(dict(chip=report["chip"], memory_bytes=memory)):
         slots, crc = m5_defaults(row["context"])
         if row["capacity"] != min(slots, total) or not stats or stats["parallel_crc"] != crc:
             raise ValueError("wrong or unverified M5 Pro automatic capacity or CRC policy")
+    elif not other:
+        raise ValueError(f"unexpected automatic capacity for {report['chip']}, which opens {OTHER_SLOTS} slots")
 
 
 def verify_pair(report, context, capacity, growth, *, arm=None):

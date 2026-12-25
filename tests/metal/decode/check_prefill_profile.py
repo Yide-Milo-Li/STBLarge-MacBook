@@ -10,7 +10,7 @@ from statistics import median
 import sys
 
 import capacity_probe
-from cache_policy import PROFILE_POLICIES, m5_defaults, m5_pro_48g
+from cache_policy import OTHER_SLOTS, PROFILE_POLICIES, m5_defaults, m5_pro_48g
 import run_suite_session as suite
 from draft_experiment_analysis import count, digest, number
 from prefill_arms import COALESCE, HOST_COUNTERS, HOST_PATHS, switches
@@ -279,6 +279,8 @@ def validate_attempt(out, manifest, seq, row):
         expected, crc = m5_defaults(case["context"], PROFILE_POLICIES[manifest["schema"]])
         require(slots == expected, "unexpected M5 Pro default capacity")
         require(opened["parallel_crc"] == crc, "unexpected M5 Pro default CRC")
+    else:
+        require(slots == OTHER_SLOTS, "unexpected default capacity for this device")
     if arm == "P":
         parity(data["parity"], case, selection(plan), opened, model)
         if not mock and "arms" in plan:

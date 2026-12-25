@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import sys
 
-from cache_policy import CURRENT_POLICY, PROFILE_POLICIES, m5_pro_48g
+from cache_policy import CURRENT_POLICY, PROFILE_POLICIES, m5_defaults, m5_pro_48g
 from capacity_scan import ARM_SCHEMA, SCAN_SCHEMA, verify_pair
 import check_prefill_profile as profile
 from check_prefill_profile import require, validate_build
@@ -108,6 +108,16 @@ def match_capacity_policy(manifest, scan):
         require(current == (scan["schema_version"] in (SCAN_SCHEMA, ARM_SCHEMA)), "capacity policy versions differ")
 
 
+def match_application_cache(manifest, results, cache, context):
+    """The app opens zero slots. A profile can cover other contexts, but its M5 Pro policy covers them all."""
+    runs = [r["runs"][0] for r in results if r["case"]["context"] == context]
+    expected = [(r["slots"], r["parallel_crc"]) for r in runs]
+    if m5_pro_48g(manifest["host"]):
+        expected.append(m5_defaults(context, PROFILE_POLICIES[manifest["schema"]]))
+    require(all((cache["slots"], cache["parallel_crc"]) == e for e in expected),
+            "application slots or CRC differ from the profile policy")
+
+
 def match_profile(directory, result, candidate, budget):
     """Join identities only. Application prompts and full-context probes have different call boundaries."""
     timing = profile.check(directory)
@@ -121,6 +131,7 @@ def match_profile(directory, result, candidate, budget):
         require(host["revision"] == candidate["revision"], "application revision differs")
         require(all((h["machine"], h["os"]) == (host["machine"], host["os"]) for run in candidate["runs"]
                     for h in (run["host"], run["host_end"])), "application host differs from the profile")
+        match_application_cache(manifest, timing["results"], result["cache"], candidate["ctx"])
     else:
         require(manifest["model"] == candidate["model"] and manifest["host"]["memory_bytes"] == candidate["physical_bytes"],
                 "capacity model or physical memory differs")

@@ -8,7 +8,7 @@ import sys
 
 import capacity_model
 import capacity_probe
-from cache_policy import HYBRID_POLICIES, m5_defaults, m5_pro_48g
+from cache_policy import HYBRID_POLICIES, OTHER_SLOTS, m5_defaults, m5_pro_48g
 import check_prefill_profile as profile
 from check_prefill_profile import WINDOWS, require
 from draft_experiment_analysis import count, digest, number
@@ -238,6 +238,8 @@ class Session:
         elif m5_pro_48g(host):
             expected = m5_defaults(self.config["context"], HYBRID_POLICIES[self.m["schema"]])
             require((slots, opened["parallel_crc"]) == expected, "wrong M5 Pro slots or CRC")
+        else:
+            require(slots == OTHER_SLOTS, "wrong default slots for this device")
         self.opened = self.opened or opened
         same(self.opened, opened, "different cache settings")
         require(number(row["open_seconds"], positive=True) == number(row["open_end"]) - number(row["open_start"]),

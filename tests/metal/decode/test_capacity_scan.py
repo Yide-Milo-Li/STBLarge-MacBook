@@ -224,9 +224,11 @@ class ScanTests(unittest.TestCase):
 
     def test_preloaded_cache_evidence(self):
         # The capacity that holds every expert differs between the modes. Its
-        # cache must already be full at open, for either selection mode.
+        # cache must already be full at open, for either selection mode. No
+        # device selects this size yet, so give the default a stand-in policy.
         for option in ([], ["--expect-default"]):
-            code, _, report = self.invoke("--contexts", "16", "--capacities", "10496", *option)
+            with patch.object(scan, "OTHER_SLOTS", 10496):
+                code, _, report = self.invoke("--contexts", "16", "--capacities", "10496", *option)
             self.assertEqual(code, 0)
             self.assertEqual(report["runs"][1]["measured"]["at_open"], dict(ready_slots=10496, free_slots=0))
         code, _, report = self.invoke("--contexts", "16", "--capacities", "10496",
@@ -461,8 +463,43 @@ class ScanTests(unittest.TestCase):
         args = ("--contexts", "32768", "--capacities", "4096", "--expect-default")
         self.assertEqual(self.invoke(*args, memory=48 << 30)[0], 1)
         self.assertEqual(self.invoke(*args[:-1], memory=48 << 30)[0], 0)
-        self.assertEqual(self.invoke("--contexts", "32768", "--capacities", "5120", "--expect-default",
-                                     memory=48 << 30, chip="Other")[0], 0)
+        # Every other device keeps 5,120 slots, including an M5 Pro with more memory.
+        for chip, memory in (("Other", 48 << 30), ("Apple M5 Pro", 64 << 30)):
+            for slots, expected in ((5120, 0), (4608, 1), (3840, 1)):
+                code, _, report = self.invoke("--contexts", "32768", "--capacities", str(slots), "--expect-default",
+                                              memory=memory, chip=chip)
+                status = "invalid_result" if expected else "fit"
+                self.assertEqual((code, report["runs"][0]["status"]), (expected, status), (chip, slots))
+
+    def test_edited_device_identity(self):
+        # A changed chip or memory size must not turn a policy failure into an unchecked device.
+        args = ("--contexts", "32768", "--capacities", "3840", "--expect-default")
+        _, _, report = self.invoke(*args, memory=48 << 30)
+        report["platform"] = "darwin"
+        for change in (dict(chip="Other"), dict(chip="Apple M5 Pro "), dict(physical_bytes=64 << 30)):
+            for edited in (dict(report, **change), dict(previous(report), physical_bytes=64 << 30)):
+                with self.assertRaisesRegex(ValueError, "automatic capacity"):
+                    scan.verify_pair(edited, 32768, 3840, runner.growth)
+
+    def test_historical_policies(self):
+        def recorded(context, slots, crc, memory=48 << 30):
+            # The current policy refuses these sizes, so give the scan an explicit
+            # request and then restore the zero argument of the older worker.
+            _, _, report = self.invoke("--contexts", str(context), "--capacities", str(slots), memory=memory)
+            report = previous(report)
+            report.update(platform="darwin", expect_default=True)
+            for row in report["runs"]:
+                row["measured"]["slots_argument"] = 0
+                row["measured"]["prefill"] = dict(spans=0, span_capacity=0, span_bytes=0, slots=slots, parallel_crc=crc)
+            return report
+
+        for context, slots, crc in ((16384, 5120, 1), (16384, 4608, 0), (16385, 4096, 0), (32768, 4096, 0)):
+            scan.verify_pair(recorded(context, slots, crc), context, slots, runner.growth)
+        for context, slots, crc in ((16384, 4608, 1), (16385, 4608, 0), (32768, 4096, 1), (32768, 3840, 0)):
+            with self.assertRaisesRegex(ValueError, "historical automatic"):
+                scan.verify_pair(recorded(context, slots, crc), context, slots, runner.growth)
+        with self.assertRaisesRegex(ValueError, "historical automatic"):
+            scan.verify_pair(recorded(32768, 4096, 0, 64 << 30), 32768, 4096, runner.growth)
 
     def test_long_sweep(self):
         code, calls, report = self.invoke("--contexts", "32768", "65536", "--capacities", "3840",

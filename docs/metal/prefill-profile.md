@@ -34,7 +34,7 @@ A forces chunked prefill. B enables layer prefill at 64 MiB unless `--mib` selec
 
 Each timed worker continues greedily for two windows of 128 retained tokens. Drafts use seven fixed proposals and keep the matching prefix. The fixture uses two tokens per window. The raw output keeps snapshots and deltas for main and draft hits and misses and the nine `stbl_timing` slots in [TIMING order](../../tests/metal/decode/prefill_cases.py). Lookups include cache hits. Each report also records the observed slot count, parallel CRC mode, span size, process peak RSS and VM counter changes. The manifest pins the build's eight-reader default. Trace mode checks it against the live stream.
 
-On the 48 GiB M5 Pro the requested context selects the cache size, even for short prompts. The checker requires a zero slot argument and verifies the effective slots and CRC against the recorded schema. A confirmation must use the same schema across sessions.
+On the 48 GiB M5 Pro the requested context selects the cache size, even for short prompts. The checker requires a zero slot argument and verifies the effective slots and CRC against the recorded schema. On other devices it requires 5,120 slots. A confirmation must use the same schema across sessions.
 
 | Profile | Through 16,384 positions | Above 16,384 positions |
 | --- | --- | --- |

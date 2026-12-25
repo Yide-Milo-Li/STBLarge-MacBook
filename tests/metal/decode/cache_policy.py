@@ -1,6 +1,7 @@
 """Automatic cache settings for production Qwen4 captures on the 48 GiB M5 Pro."""
 
 CURRENT_POLICY = 3
+OTHER_SLOTS = 5120  # every other device, at any context
 PROFILE_POLICIES = {"stbl-metal-prefill-1": 1, "stbl-metal-prefill-2": 2, "stbl-metal-prefill-3": 3}
 HYBRID_POLICIES = {"stbl-metal-prefill-hybrid-abba-1": 2, "stbl-metal-prefill-hybrid-abba-2": 3}
 

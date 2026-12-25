@@ -8,6 +8,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from cache_policy import m5_defaults
+import capacity_scan
 import check_prefill_profile as profile
 import prefill_arms as arms
 import prefill_cases as cases
@@ -477,6 +479,20 @@ class Qualification(unittest.TestCase):
                 line, = (t for t in tool.readable(result) if "(regression)" in t)
                 self.assertIn(key, line)
 
+    def test_edited_host_keeps_a_cache_policy(self):
+        # Without a policy for other devices, a changed host would skip the check of the recorded slots.
+        for change in (dict(chip="Other"), dict(chip="Apple M5 Pro "), dict(memory_bytes=64 << 30)):
+            session(self.first, "a")
+            edit(self.first, lambda row, manifest: manifest["host"].update(change))
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "default capacity"):
+                profile.check(self.first)
+        with patch.dict(fixture.OPENED, slots=5120):
+            session(self.first, "a")
+            with self.assertRaisesRegex(ValueError, "default capacity"):
+                profile.check(self.first)
+            edit(self.first, lambda row, manifest: manifest["host"].update(chip="Other"))
+            self.assertEqual(profile.check(self.first)["results"][0]["runs"][0]["slots"], 5120)
+
     def test_capacity_observation(self):
         session(self.first, "a", "confirm")
         manifest = suite.load(self.first / "manifest.json")
@@ -487,8 +503,10 @@ class Qualification(unittest.TestCase):
         self.addCleanup(scan.doCleanups)
 
         def observation(arm, slots=3840):
-            _, _, data = scan.invoke("--capacities", str(slots), "--contexts", "32768", "--expect-default",
-                                     memory=48 << 30, chip="Apple M5 Pro" if slots == 3840 else "Earlier build")
+            policy = 3 if slots == 3840 else 2
+            with patch.object(capacity_scan, "m5_defaults", lambda context: m5_defaults(context, policy)):
+                _, _, data = scan.invoke("--capacities", str(slots), "--contexts", "32768", "--expect-default",
+                                         memory=48 << 30)
             budget = 0 if arm == "chunked" else 64 << 20
             data.update(platform="darwin", schema_version=5, model=manifest["model"], arm=arm, build=build,
                         activation="unverified", layer_prefill_bytes=budget, library_sha256=build["library"],

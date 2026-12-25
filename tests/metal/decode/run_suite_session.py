@@ -1185,7 +1185,8 @@ def check_phase5(a):
                 raise Refused("invalid scan context")
             if context >= 32768:
                 contexts.add(context)
-                if row["capacity"] != slots:
+                # An explicit scan can try other sizes next to the baseline.
+                if default and row["capacity"] != slots:
                     raise Refused(f"expected {selection} capacity of {slots} at {context} positions")
         for context in sorted(contexts):
             verify_pair(scan, context, slots, growth)

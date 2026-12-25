@@ -140,9 +140,19 @@ class Combinations(unittest.TestCase):
             candidate = dict(build=manifest["build"], revision=manifest["host"]["revision"],
                              runs=[dict(host=manifest["host"], host_end=manifest["host"])])
             del candidate["build"]["tokenizer"]
-            link = dict(arms=PAIR)
+            candidate["ctx"] = 8192
+            link = dict(arms=PAIR, cache=dict(slots=4608, parallel_crc=0))
             compare.match_profile(dirs[0], link, candidate, BUDGET)
             self.assertEqual(link["profile_session"], "a" * 32)
+            # The app opens zero slots. Without a profile case at its context, the recorded policy still applies.
+            for ctx, slots, crc, ok in ((8192, 5120, 1, False), (8192, 4608, 1, False), (16384, 4608, 0, True),
+                                        (16385, 3840, 0, True), (32768, 4096, 0, False), (65536, 3840, 0, True)):
+                app = dict(candidate, ctx=ctx), dict(arms=PAIR, cache=dict(slots=slots, parallel_crc=crc))
+                if ok:
+                    compare.match_profile(dirs[0], app[1], app[0], BUDGET)
+                else:
+                    with self.assertRaisesRegex(ValueError, "application slots or CRC"):
+                        compare.match_profile(dirs[0], app[1], app[0], BUDGET)
             candidate["runs"].append(dict(host=manifest["host"], host_end=dict(manifest["host"], machine="other")))
             with self.assertRaisesRegex(ValueError, "application host"):
                 compare.match_profile(dirs[0], link, candidate, BUDGET)
@@ -535,6 +545,7 @@ class Combinations(unittest.TestCase):
             reports.append(json.loads(out))
         result = latency.compare(reports)
         self.assertEqual(len(result["results"]), 7)
+        self.assertIsNone(result["cache"])
         self.assertFalse(any("ttft_s" in r for r in result["results"]))
         with self.assertRaisesRegex(ValueError, "reordered"):
             latency.compare(reports[::-1])
@@ -584,6 +595,7 @@ class Combinations(unittest.TestCase):
                         call["metal"].update(spans=1, span_capacity=call["length"], span_bytes=1024)
         data = latency.compare(reports)
         self.assertEqual(len(data["results"][0]["ttft_s"]["gains"]), 2)
+        self.assertEqual(data["cache"], dict(slots=4608, parallel_crc=0))
         uncapped = deepcopy(reports[1]["runs"][0]["turns"][0])
         capped = arms.arm_settings(ALL + "+span-cap=16", BUDGET)
         for call in uncapped["calls"]:
