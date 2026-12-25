@@ -6,17 +6,13 @@
 #include <array>
 #include <bitset>
 #include <fstream>
-#include <stdexcept>
+#include <optional>
 
 #include "metal/cache/route_trace.h"
-#include "models/qwen4_moe/metal/reference/prefill.h"
 #include "models/qwen4_moe/metal/wide_f11/wide_f11_replay.h"
+#include "wide_f11_leases.h"
 
 namespace stbl::models::qwen4_moe::metal::replay {
-
-inline void check(bool ok, const std::string &why) {
-    if (!ok) throw std::runtime_error(why);
-}
 
 struct Job {
     uint16_t column, id;
@@ -36,6 +32,10 @@ struct PoolTrace {
     std::vector<Job> jobs;
     std::vector<Submission> batches;
     uint32_t runs = 0;
+    Record workload;
+    LeaseStats leases;
+    uint32_t route_crc = 0, version = 0, layers = 0, experts = 0;
+    uint64_t prefill = 0, decode = 0;
     const char *source = nullptr, *provenance = "batches=modeled";
 
     // All IDs of a layer have distinct weights. Different layers may wrap
@@ -46,6 +46,17 @@ struct PoolTrace {
 
     explicit PoolTrace(const char *path, const char *routes) {
         std::ifstream in(path);
+        if ((in >> std::ws).peek() == 'p') {
+            std::string tag;
+            in.width(14);
+            check(routes && (in >> tag) && tag == "production-v1", "expected production routes");
+            leases.capacity = read(in, 1024 * max_pool);
+            leases.pool = read(in, max_pool, 0);
+            leases.pinned_routes = read(in, 1024 * max_pool);
+            leases.requested = read(in, 1, 0);
+            packed = read(in, 1, 0);
+            route_crc = read(in, UINT32_MAX, 0);
+        }
         pool = read(in, max_pool);
         seed = read(in, UINT32_MAX, 0);
         const auto width = read(in, max_span, 0);
@@ -73,11 +84,13 @@ private:
         const uint32_t count = static_cast<uint32_t>(jobs.size()) - first;
         check(count && count <= kForwardWidth * top_k && batches.size() < max_batches, "invalid pool batch");
         batches.push_back({base, rows, layer, first, count});
+        workload.add(base, rows, layer, count);
         span = std::max(span, rows);
         std::bitset<max_pool> seen;
         for (uint32_t i = first; i < jobs.size(); ++i) {
             const auto &j = jobs[i];
             check(j.column < rows && j.rank < top_k && j.id < pool, "job outside pool span");
+            workload.add(base + j.column, j.rank, j.id, slot(layer, j.id));
             if (i == first || j.id != jobs[i - 1].id) {
                 check(!seen.test(j.id), "repeated expert in submission");
                 seen.set(j.id);
@@ -103,9 +116,30 @@ private:
         shape.experts = h.experts;
         shape.top_k = h.top_k;
         shape.qsa.resize(h.layers);
+        std::optional<LeaseCache> cache;
+        std::optional<PrefillFastPlan> plan;
+        if (leases.capacity) {
+            std::ifstream file(path, std::ios::binary);
+            uint32_t crc;
+            file.seekg(-4, std::ios::end);
+            check(file.read(reinterpret_cast<char *>(&crc), sizeof crc) && crc == route_crc, "changed route identity");
+            check(!h.first_position && trace.prefill_records > kForwardWidth && width > kForwardWidth &&
+                  (width >= trace.prefill_records || !(width % kForwardWidth)),
+                  "need one layer prompt from zero and whole tiles before the tail");
+            check(!h.has_lookahead(1) && !h.has_lookahead(2), "lookahead histories unsupported");
+            for (size_t i = trace.prefill_records; i < trace.token_fed.size(); ++i)
+                check(trace.token_chosen[i - 1] == trace.token_fed[i], "ambiguous decode token chain");
+            version = trace.version();
+            layers = h.layers;
+            experts = h.experts;
+            prefill = trace.prefill_records;
+            decode = trace.decode_records;
+            cache.emplace(leases, shape);
+            plan.emplace(shape, width);
+            provenance = "batches=modeled routes=file leases=modeled residency=modeled_lru history=cold_single_call "
+                         "mtp=unsupported prefetch=unsupported capture_settings=unverified";
+        }
         jobs.reserve(trace.prefill_records * h.layers * top_k);
-        // STBLRTRC has rank order but no cache membership or command buffers.
-        // Model a cold union and top_k-sized leases for each layer and span.
         for (uint32_t first = 0; first < trace.prefill_records; first += width) {
             const auto rows = std::min(width, uint32_t(trace.prefill_records - first));
             for (uint32_t layer = 0; layer < h.layers; ++layer) {
@@ -116,27 +150,33 @@ private:
                 }
                 std::vector<reference::PrefillSlot> slots(h.experts);
                 std::vector<uint8_t> served(rows);
-                reference::prefill::schedule(shape, layer, 0, routes, slots, top_k,
-                    [&](const auto *groups, size_t n, const auto *pairs) {
-                        uint32_t pending = 0;
-                        for (size_t i = 0; i < n; ++i) {
-                            const auto &group = groups[i];
-                            for (size_t j = 0; j < group.count; ++j) {
-                                const auto [col, rank] = pairs[group.begin + j];
-                                check(col < rows && rank < top_k && !(served[col] & (1u << rank)) &&
-                                      trace.route(first + col, layer)[rank] == group.id, "route or rank changed");
-                                served[col] |= 1u << rank;
-                                jobs.push_back({uint16_t(col), uint16_t(group.id), uint8_t(rank)});
-                                if (++pending == kForwardWidth * top_k) {
-                                    submit(h.first_position + first, rows, layer);
-                                    pending = 0;
-                                }
+                // A lease can span many submissions. Never carry its partial
+                // batch into the next lease, even on a one-position tail.
+                const auto emit = [&](const auto *groups, size_t n, const auto *pairs) {
+                    uint32_t pending = 0;
+                    for (size_t i = 0; i < n; ++i) {
+                        const auto &group = groups[i];
+                        for (size_t j = 0; j < group.count; ++j) {
+                            const auto [col, rank] = pairs[group.begin + j];
+                            check(col < rows && rank < top_k && !(served[col] & (1u << rank)) &&
+                                  trace.route(first + col, layer)[rank] == group.id, "route or rank changed");
+                            served[col] |= 1u << rank;
+                            jobs.push_back({uint16_t(col), uint16_t(group.id), uint8_t(rank)});
+                            if (++pending == kForwardWidth * top_k) {
+                                submit(h.first_position + first, rows, layer);
+                                pending = 0;
                             }
                         }
-                        if (pending) submit(h.first_position + first, rows, layer);
-                    });
+                    }
+                    if (pending) submit(h.first_position + first, rows, layer);
+                };
+                if (cache) cache->layer(*plan, shape, first, layer, routes, slots, emit);
+                else reference::prefill::schedule(shape, layer, 0, routes, slots, top_k, emit);
+                check(std::all_of(served.begin(), served.end(), [&](auto mask) { return mask == (1u << top_k) - 1; }),
+                      "incomplete span ranks");
             }
         }
+        if (cache) cache->finish();
         check(jobs.size() == trace.prefill_records * h.layers * top_k, "missing prefill routes");
     }
 

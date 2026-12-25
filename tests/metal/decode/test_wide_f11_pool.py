@@ -177,7 +177,7 @@ def route_tests(root, tool, cli):
     return text
 
 
-def native_tests(root, text):
+def native_tests(root, text, trace=None, options=None, prices=None):
     """Walk the measurement wrapper with a stand-in capture. Only the format of a native run is real."""
     shaders = [hashlib.sha256(p.read_bytes()).hexdigest() for p in cal.SHADERS]
     device = "device=Apple Synthetic Test math=safe kernels={} grouped={} wide={} revision={}\n"
@@ -192,25 +192,49 @@ def native_tests(root, text):
     good = native(device.format(*shaders, "a" * 40))
     config = root / "native.cfg"
     config.write_text("workload")
-    replay.check_output(good, True)
+    digest = hashlib.sha256(trace.read_bytes()).hexdigest() if trace else "0"
 
     def measure(name, capture, record):
         def measured(args, command, env, raw):
             raw.write_text(capture)
             return record, capture
 
-        args = Namespace(bench=root / name, routes=None, pool=7, seed=0, runner=[config, *cal.SHADERS])
+        args = Namespace(bench=root / name, routes=trace, order="production" if trace else None,
+                         schedule_only=False, prices=prices, runner=[config, *cal.SHADERS],
+                         **(vars(options) if trace else dict(pool=7, seed=0)))
+        command = [*args.runner, "--bench", config]
+        if trace:
+            command.append(trace)
         with (patch.object(replay.sys, "platform", "darwin"), patch.object(replay.platform, "machine", lambda: "arm64"),
               patch.object(cal.suite, "host", host), patch.object(cal.suite, "measured", measured),
               redirect_stdout(io.StringIO())):
-            replay.measure(args, [*args.runner, "--bench", config], config, "0")
+            replay.measure(args, command, config, digest)
 
     measure("good", good, health())
     attempt = json.loads((root / "good/attempt.json").read_text())
     check("refused" not in attempt and attempt["raw_sha256"] == hashlib.sha256(good.encode()).hexdigest() and
           attempt["revision"] == "a" * 40, "wrong native evidence")
-    # Without the wide library, B repeats the control and has no shader hash.
-    measure("control", native(device.format(*shaders[:2], "", "a" * 40), note="wide unavailable: no pipeline\n"), health())
+    missing = native(device.format(*shaders[:2], "", "a" * 40), note="wide unavailable: no pipeline\n")
+    refused(measure, "missing", missing, health())
+    if trace:
+        check(attempt["production_order"]["prices"] == prices and attempt["sha256"] == digest, "wrong order evidence")
+        refused(measure, "stale", good.replace("leases_crc32c=", "leases_crc32c=3", 1), health())
+    # A missing library must drop all reachable widths and run A on both arms.
+    fallback = []
+    longest = max(map(int, re.findall(r"^jobs=(\d+)", missing, re.M)))
+    for line in missing.splitlines():
+        if line.startswith("costs_"):
+            for width, cost in zip((16, 32, 64), line.split(",")[-3:]):
+                if int(cost) and longest > width // 2:
+                    line += f" unsupported={width}"
+        if line.startswith("jobs="):
+            line = line.split(" plan=")[0] + " plan=" + line.split()[0][5:] + "/control"
+        if line.startswith("verified=A"):
+            control = line.replace("verified=A", "verified=B")
+        if line.startswith("verified=B"):
+            line = control
+        fallback.append(line)
+    measure("control", "\n".join(fallback) + "\n", health())
     bad = dict(mock=good.replace("device=Apple Synthetic Test", "device=Mock"), simulation=text,
                revision=good.replace("a" * 40, "unknown"), shader=good.replace(shaders[1], shaders[0]),
                silent=native(device.format(*shaders[:2], "", "a" * 40)), nan=good.replace("gpu_us=2", "gpu_us=nan", 1),

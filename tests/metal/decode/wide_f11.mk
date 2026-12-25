@@ -79,12 +79,16 @@ $(BUILD)/test_wide_f11_pool: $(WIDE_POOL_DEPS) $(WIDE_F11_MODEL)/wide_f11_dispat
 	    $(WIDE_POOL_SRC) $(WIDE_F11_MODEL)/wide_f11_dispatch.mm \
 	    -framework Foundation -framework Metal -o "$@"
 
-.PHONY: replay-wide-f11-pool-host bench-wide-f11-pool test-wide-f11-pool test-wide-f11-pool-sanitize
-replay-wide-f11-pool-host: $(BUILD)/test_wide_f11_pool_host
+.PHONY: replay-wide-f11-pool-host schedule-wide-f11-pool bench-wide-f11-pool test-wide-f11-pool test-wide-f11-pool-sanitize
+replay-wide-f11-pool-host schedule-wide-f11-pool: $(BUILD)/test_wide_f11_pool_host
 bench-wide-f11-pool: $(BUILD)/test_wide_f11_pool
-replay-wide-f11-pool-host bench-wide-f11-pool:
+replay-wide-f11-pool-host schedule-wide-f11-pool bench-wide-f11-pool:
 	python3 -B $(TEST)/wide_f11_pool.py --pool "$(POOL)" $(if $(TRACE),--trace "$(TRACE)") \
 	    $(if $(ROUTES),--routes "$(ROUTES)") $(if $(COSTS),--costs "$(COSTS)") $(if $(SPAN),--span "$(SPAN)") \
+	    $(if $(ORDER),--order "$(ORDER)") $(if $(CAPACITY),--capacity "$(CAPACITY)") \
+	    $(if $(LEASE_POOL),--lease-pool "$(LEASE_POOL)") $(if $(PINNED_ROUTES),--pinned-routes "$(PINNED_ROUTES)") \
+	    $(if $(PIPELINE),--pipeline "$(PIPELINE)") $(if $(LAYOUT),--layout "$(LAYOUT)") \
+	    $(if $(filter schedule-wide-f11-pool,$@),--schedule-only) \
 	    $(if $(SEED),--seed "$(SEED)") $(if $(filter bench-wide-f11-pool,$@),--bench "$(POOL_OUT)") "$<" $(WIDE_F11_ARGS)
 
 $(BUILD)/wide_f11_trace_tool: ../cache/trace_tool.cpp ../cache/route_trace.cpp ../cache/guess_log.cpp \
@@ -95,3 +99,10 @@ test-wide-f11-pool: $(BUILD)/test_wide_f11_pool_host $(BUILD)/wide_f11_trace_too
 test-wide-f11-pool-sanitize: $(BUILD)/san_wide_f11_pool $(BUILD)/wide_f11_trace_tool
 test-wide-f11-pool test-wide-f11-pool-sanitize:
 	python3 -B $(TEST)/test_wide_f11_pool.py "$(BUILD)/wide_f11_trace_tool" "$<" $(WIDE_F11_ARGS)
+	python3 -B $(TEST)/test_wide_f11_order.py "$(BUILD)/wide_f11_trace_tool" "$<" $(WIDE_F11_ARGS)
+
+.PHONY: test-wide-f11-order
+test-wide-f11-order: $(BUILD)/test_wide_f11_pool_host $(BUILD)/wide_f11_trace_tool
+	$(MAKE) -C ../cache BUILD_DIR="$(abspath $(BUILD))/wide_f11_cache" cache-replay
+	python3 -B $(TEST)/test_wide_f11_order.py "$(BUILD)/wide_f11_trace_tool" "$<" $(WIDE_F11_ARGS) \
+	    --stock "$(BUILD)/wide_f11_cache/cache_replay"
