@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from forward_profile import F11_OPTION, F11_SHADER, SHADERS, capture, checksum, run_decode, schedule
+from forward_profile import F11_OPTION, F11_SHADER, SHADERS, TILES_SHADER, capture, checksum, run_decode, schedule
 from forward_profile_analysis import analyze, draft_price
 
 
@@ -285,6 +285,15 @@ class ProfileTests(unittest.TestCase):
         with patch("forward_profile.subprocess.run", side_effect=decode), patch("builtins.print"):
             capture(args)
         return json.loads((self.root / out / "plan.json").read_text())["builds"], seen
+
+    def test_tile_shader_of_the_checkout(self):
+        builds, _ = self.capture("before", [])
+        self.assertEqual(set(builds["a"]["shaders"]), set(SHADERS))
+        tiles = self.root / "checkout/stbl" / TILES_SHADER
+        tiles.write_text("tiles")
+        builds, _ = self.capture("after", [])
+        self.assertEqual(set(builds["a"]["shaders"]), {*SHADERS, TILES_SHADER})
+        self.assertEqual(builds["a"]["shaders"][TILES_SHADER], checksum(tiles))
 
     def test_f11_option_per_build(self):
         with patch.dict(os.environ, {"STBL_METAL_OTHER": "1"}):

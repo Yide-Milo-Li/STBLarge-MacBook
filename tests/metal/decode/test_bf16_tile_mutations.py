@@ -15,8 +15,8 @@ KERNELS = (COMPUTE / "kernels.metal", COMPUTE / "kernels_dense.metal",
 # Name, source text, its replacement and a part of the failure it must cause. A compile error,
 # a timeout or another failure does not count.
 CASES = (
-    ("tile reduction order", "fold<2, L>(sums, lane);\n    fold<1, L>(sums, lane);",
-     "fold<1, L>(sums, lane);\n    fold<2, L>(sums, lane);", "tile8 cancelling"),
+    ("tile reduction order", "fold<2>(sums, lane);\n    fold<1>(sums, lane);",
+     "fold<1>(sums, lane);\n    fold<2>(sums, lane);", "tile8 cancelling"),
     ("tile chain order", "const uint at = t * 32u", "const uint at = (tiles - 1u - t) * 32u", "tile8 cancelling"),
     ("tile input column", "x[column * pitch + at + b * 8u]", "x[at + b * 8u]", "differs in column 1"),
     ("tile rows past the end", "if (first + i < p.rows) y[", "y[", "tile8 "),
@@ -28,9 +28,10 @@ CASES = (
 )
 # A missing barrier is a race. The CPU simulator always shows it, a device may not.
 RACES = (
-    ("one bank without its second barrier", "if (Banks == 1) threadgroup_barrier(mem_flags::mem_threadgroup);", "",
-     "tile8 "),
-    ("two banks used as one", "const uint bank = t % Banks;", "const uint bank = 0;", "tile8x2 "),
+    ("tile without its first barrier", "        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n        #pragma unroll",
+     "        }\n        #pragma unroll", "tile8 "),
+    ("tile without its second barrier", "        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n",
+     "        }\n    }\n", "tile8 "),
 )
 
 

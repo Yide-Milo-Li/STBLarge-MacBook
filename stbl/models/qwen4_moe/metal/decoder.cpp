@@ -60,6 +60,13 @@ bool choose_f11_columns(const Dispatcher &d, F11Grouping grouping, bool &grouped
     return true;
 }
 
+// The shared kernels for the large BF16 projections of several positions. They are on where they
+// were measured. STBL_METAL_BF16_TILES=1 turns them on elsewhere and any other value turns them off.
+bool choose_bf16_tiles(const Dispatcher &d) {
+    const char *option = std::getenv("STBL_METAL_BF16_TILES");
+    return option && *option ? !strcmp(option, "1") : measured_dense(d);
+}
+
 }  // namespace
 
 bool load_forward_libraries(Dispatcher &d, const std::string &dense_path, const std::string &qwen_path,
@@ -70,6 +77,8 @@ bool load_forward_libraries(Dispatcher &d, const std::string &dense_path, const 
     const auto model = dir(qwen_path);
     if (grouped &&
         !d.load_library(Dispatcher::kF11ColumnsLibrary, dir(dense_path) + "kernels_f11_columns.metal", err)) return false;
+    if (choose_bf16_tiles(d) &&
+        !d.load_library(kBf16TilesLibrary, dir(dense_path) + "kernels_bf16_tiles.metal", err)) return false;
     if (fused_reduce_requested() &&
         !d.load_library(kPrefillReduceLibrary, model + "kernels_qwen4_prefill_reduce.metal", err)) return false;
     return load_column_libraries(d, dir(dense_path) + "kernels_columns.metal", model + "kernels_qwen4_columns.metal", err) &&

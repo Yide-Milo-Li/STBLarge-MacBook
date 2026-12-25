@@ -1,5 +1,7 @@
 #include "metal/compute/dense.h"
 
+#include <string>
+
 #include "metal/compute/validate.h"
 
 namespace stbl::metal::compute {
@@ -19,16 +21,6 @@ struct GemvRowsParams {
 };
 
 constexpr uint32_t kThreadsPerGroup = 256;
-
-// The device, compiler settings and auxiliary source of the dense measurements.
-bool measured_dense(const Dispatcher &d) {
-    const auto &caps = d.device_caps();
-    const auto &settings = d.compiler_settings();
-    return caps.name == "Apple M5 Pro" && caps.has_unified_memory && caps.thread_execution_width == 32 &&
-           settings.language_version == "MTLLanguageVersion3_2" && settings.math_mode == "MTLMathModeSafe" &&
-           settings.math_floating_point_functions == "MTLMathFloatingPointFunctionsPrecise" &&
-           !settings.fast_math_enabled && d.library_sha256(kDenseLibrary) == kDensePairsSha256;
-}
 
 // The auxiliary library is optional for the regular K512 projections.
 // Keep the original encoder for an absent or different library or device.
@@ -78,6 +70,15 @@ bool encode_pairs(const Dispatcher &d, CommandBatch &batch, uint32_t rows, uint3
 }
 
 }  // namespace
+
+bool measured_dense(const Dispatcher &d) {
+    const auto &caps = d.device_caps();
+    const auto &settings = d.compiler_settings();
+    return caps.name == "Apple M5 Pro" && caps.has_unified_memory && caps.thread_execution_width == 32 &&
+           settings.language_version == "MTLLanguageVersion3_2" && settings.math_mode == "MTLMathModeSafe" &&
+           settings.math_floating_point_functions == "MTLMathFloatingPointFunctionsPrecise" &&
+           !settings.fast_math_enabled && d.library_sha256(kDenseLibrary) == kDensePairsSha256;
+}
 
 KernelBuffer kernel_arg(const DeviceSpan &span, uint64_t bytes, bool write) {
     if (!span.buffer) return {nullptr, BufferSlice{}, write};
@@ -134,6 +135,28 @@ bool encode_gemv_columns(const Dispatcher &d, CommandBatch &batch, const GemvRow
                            {(v.rows + 3) / 4, 128}, err);
 }
 
+bool bf16_tiles_take(uint32_t k, uint32_t columns) {
+    return k != 0 && columns >= 2 && columns <= 8 && k % (columns <= 4 ? 32 : 128) == 0;
+}
+
+bool encode_bf16_tiles(const Dispatcher &d, CommandBatch &batch, const GemvRowsView &v, uint32_t columns,
+                       ComputeError &err) {
+    if (!check_gemv_rows(v, err)) return false;
+    // The kernels index the inputs and outputs of all columns with 32 bits.
+    if (!bf16_tiles_take(v.k, columns) || v.k > UINT32_MAX / columns || v.rows > UINT32_MAX / columns ||
+        d.device_caps().thread_execution_width != 32)
+        return refuse(err, "columns", "no tile kernel for this k, number of columns or SIMD width");
+    if (v.output_f32.buffer) return refuse(err, "output", "column projections write BF16 only");
+    const KernelBuffer args[] = {
+        kernel_arg(v.weights, uint64_t{v.rows} * v.k * 2, false),
+        kernel_arg(v.input, uint64_t{columns} * v.k * 2, false),
+        kernel_arg(v.output_bf16, uint64_t{columns} * v.rows * 2, true),
+    };
+    const uint32_t params[] = {v.rows, v.k};
+    const std::string kernel = (columns <= 4 ? "gemv_bf16_lanes_c" : "gemv_bf16_tile8_c") + std::to_string(columns);
+    return d.encode_kernel(batch, kBf16TilesLibrary, kernel, args, 3, params, sizeof params, {(v.rows + 7) / 8, 64}, err);
+}
+
 bool encode_projection(const Dispatcher &dispatcher, CommandBatch &batch, uint32_t rows, uint32_t k,
                        const DeviceSpan &w, const DeviceSpan &x, const DeviceSpan &y, ComputeError &err) {
     if (!w.buffer || !x.buffer || !y.buffer) return refuse(err, "buffers", "projection without a buffer");
@@ -158,10 +181,25 @@ bool encode_projection(const Dispatcher &dispatcher, CommandBatch &batch, uint32
     return dispatcher.encode_gemv(batch, v, {w.buffer, nullptr, x.buffer, y.buffer, nullptr}, kF11ControlVariant, err);
 }
 
+bool selects_bf16_tiles(const Dispatcher &d, uint32_t rows, uint32_t k, uint32_t columns) {
+    if (!bf16_tiles_take(k, columns) || d.library_sha256(kBf16TilesLibrary).empty()) return false;
+#ifdef STBL_DECODE_FIXTURE
+    // The matrices of a fixture are all below the limit, so its decoder runs the tiles wherever it can.
+    (void)rows;
+    return true;
+#else
+    // One threadgroup walks all of k in order, so a matrix with few rows does not fill the GPU, and
+    // separate dispatches finish first. On the M5 Pro this limit splits every shape of the model as
+    // measured at every width. The one-row matrix would otherwise run the shared read.
+    return rows == 1 || uint64_t{rows} * columns >= (k > 512 ? 6144 : 8192);
+#endif
+}
+
 bool splits_projection_columns(const Dispatcher &d, uint32_t rows) { return rows % 2 == 0 && measured_dense(d); }
 
 bool encode_projection_columns(const Dispatcher &d, CommandBatch &batch, const GemvRowsView &v, uint32_t columns,
                                ComputeError &err) {
+    if (selects_bf16_tiles(d, v.rows, v.k, columns)) return encode_bf16_tiles(d, batch, v, columns, err);
     // The shared read runs the views only it can take. It also refuses the invalid ones, so
     // the error and the state of the batch are the same on every device.
     if (!splits_projection_columns(d, v.rows) || !columns_can_split(v, columns))

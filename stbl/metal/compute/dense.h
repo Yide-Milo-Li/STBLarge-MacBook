@@ -12,9 +12,14 @@ namespace stbl::metal::compute {
 
 inline constexpr char kDenseLibrary[] = "dense";
 inline constexpr char kColumnsLibrary[] = "columns";
+inline constexpr char kBf16TilesLibrary[] = "bf16_tiles";
 
 // Only the measured auxiliary source may replace a general projection.
 inline constexpr char kDensePairsSha256[] = "ee6cc8f5ae42fb36e13b9783feb2d79be4f312587a5efcaaf25362b07c083493";
+
+// Whether the device, the compiler settings and the dense library are those of the dense
+// measurements on the M5 Pro.
+bool measured_dense(const Dispatcher &dispatcher);
 
 // A run of bytes in a DeviceBuffer, from offset_bytes on. Its length follows from the shape of
 // the call that takes it.
@@ -50,6 +55,14 @@ bool encode_gemv_rows(const Dispatcher &dispatcher, CommandBatch &batch, const G
 bool encode_gemv_columns(const Dispatcher &dispatcher, CommandBatch &batch, const GemvRowsView &view, uint32_t columns,
                          ComputeError &err);
 
+// The arguments and bits of encode_gemv_columns with the kernels of kernels_bf16_tiles.metal,
+// loaded under kBf16TilesLibrary. One dispatch reads each weight once. bf16_tiles_take: 2 to 4
+// columns with k a multiple of 32, 5 to 8 with k a multiple of 128. Refuses other sizes with
+// field "columns".
+bool bf16_tiles_take(uint32_t k, uint32_t columns);
+bool encode_bf16_tiles(const Dispatcher &dispatcher, CommandBatch &batch, const GemvRowsView &view, uint32_t columns,
+                       ComputeError &err);
+
 // y = B(W x) in the order of gemv_bf16_ref. Selected M5 Pro shapes use 16 lanes per row.
 // The fallback is gemv_bf16_k_view for rows divisible by 4 and k divisible by 512,
 // and gemv_bf16_rows for the other shapes.
@@ -58,15 +71,21 @@ bool encode_projection(const Dispatcher &dispatcher, CommandBatch &batch, uint32
                        const DeviceSpan &weights, const DeviceSpan &input, const DeviceSpan &output_bf16,
                        ComputeError &err);
 
-// The arguments and bits of encode_gemv_columns, as one encode_projection a column where that
-// is faster. On the measured M5 Pro configuration eight separate dispatches beat the shared
-// read for every matrix of the model. The columns do not depend on one another, so the
-// concurrent encoder overlaps them. Outputs with an odd row count keep the shared read, since
-// a column could start at a two-byte offset. So does a view whose weights or input are at a
-// multiple of 8 but not of 16 bytes, in the shapes where encode_projection needs 16.
+// The arguments and bits of encode_gemv_columns, with the kernels measured fastest.
+//
+// With the tile library loaded, selects_bf16_tiles gives the large matrices to encode_bf16_tiles.
+//
+// The others run as one encode_projection a column on the measured M5 Pro configuration, where
+// that beats the shared read of encode_gemv_columns for every matrix of the model. The columns do
+// not depend on one another, so the concurrent encoder overlaps them. Outputs with an odd row
+// count keep the shared read, since a column could start at a two-byte offset. So does a view
+// whose weights or input are at a multiple of 8 but not of 16 bytes, in the shapes where
+// encode_projection needs 16. splits_projection_columns answers for the device and the row
+// count, not for the offsets.
+//
 // The ranges of all columns are checked before the first dispatch: the output may not overlap
 // the weights or the input of any column.
-// splits_projection_columns answers for the device and the row count, not for the offsets.
+bool selects_bf16_tiles(const Dispatcher &dispatcher, uint32_t rows, uint32_t k, uint32_t columns);
 bool splits_projection_columns(const Dispatcher &dispatcher, uint32_t rows);
 bool encode_projection_columns(const Dispatcher &dispatcher, CommandBatch &batch, const GemvRowsView &view,
                                uint32_t columns, ComputeError &err);

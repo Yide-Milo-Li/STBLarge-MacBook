@@ -348,6 +348,8 @@ def run(a):
     # Null leaves the choice to the decoder, which groups by default on the M5 Pro.
     option = os.environ.get("STBL_METAL_F11_COLUMNS")
     env["f11_columns_requested"] = option == "1" if option else None
+    option = os.environ.get("STBL_METAL_BF16_TILES")
+    env["bf16_tiles_requested"] = option == "1" if option else None
     if env["power"] == "battery" and not a.allow_battery:
         raise Refused("the machine is on battery power")
     os.makedirs(a.work, exist_ok=True)

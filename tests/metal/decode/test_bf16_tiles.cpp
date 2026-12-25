@@ -1,4 +1,4 @@
-// The candidate kernels of kernels_bf16_tiles.metal against one projection a column.
+// The kernels of kernels_bf16_tiles.metal against one projection a column.
 //
 //   test_bf16_tiles KERNELS DENSE QWEN4 COLUMNS TILES [--ckpt DIR [--any-shape]] [--mock]
 //                   [--time [--rounds N] [--json FILE]]
@@ -7,7 +7,8 @@
 // and kernels_bf16_tiles.metal. Every kernel must give the bits of the single projections at every
 // width it takes. --ckpt adds one matrix of each shape from the checkpoint.
 //
-// --time compares GPU times instead and takes the measurement lock. It needs no checkpoint: the
+// --time compares GPU times instead: separate projections, the tile kernels, and what
+// encode_projection_columns selects. It takes the measurement lock and needs no checkpoint: the
 // time does not depend on the words. Each matrix of a batch is one the GPU has not read for about
 // 1 GiB, as in a decode, where every matrix is read once a forward. Successive operations are
 // dependent, and the arms of a round follow each other so that the clock stays up.
@@ -26,7 +27,7 @@
 #include <vector>
 
 #include "metal/compute/benchmark_lock.h"
-#include "metal/compute/bf16_tiles.h"
+#include "metal/compute/dense.h"
 #include "metal/compute/reference.h"
 #include "models/qwen4_moe/metal/gated_residual.h"
 #include "models/qwen4_moe/metal/model_shape.h"
@@ -97,26 +98,24 @@ void compare(Dispatcher &d, const std::string &name, const uint16_t *w, const Wo
         check(zero * 2 < want.size(), name + " " + shape_name(rows, k) + " has no rounding error in " + std::to_string(zero) +
                                            " of " + std::to_string(want.size()) + " outputs");
     }
-    for (const auto kind : kBf16TileKinds) {
-        for (uint32_t n = 2; n <= kWidth; ++n) {
-            if (!bf16_tiles_take(kind, k, n)) continue;
-            const std::string label = std::string(bf16_tile_name(kind)) + " " + name + " " + shape_name(rows, k) +
-                                      " at width " + std::to_string(n);
-            CommandBatch batch;
-            memset(yb.contents(), 0xee, yb.bytes());
-            REQUIRE(d.begin_batch(batch, err));
-            REQUIRE(encode_bf16_tiles(d, batch, kind, v, n, err));
-            check(batch.dispatches() == 1, label + " dispatches");
-            REQUIRE(d.commit(batch, err));
-            REQUIRE(d.wait(batch, timing, err));
-            const auto *p = static_cast<const uint8_t *>(yb.contents());
-            const size_t end = guard + size_t{n} * rows * 2;
-            const auto intact = [](uint8_t b) { return b == 0xee; };
-            check(std::all_of(p, p + guard, intact) && std::all_of(p + end, p + yb.bytes(), intact), label + " output bounds");
-            for (uint32_t c = 0; c < n; ++c)
-                check(!memcmp(p + guard + size_t{c} * rows * 2, want.data() + size_t{c} * rows, size_t{rows} * 2),
-                      label + " differs in column " + std::to_string(c));
-        }
+    for (uint32_t n = 2; n <= kWidth; ++n) {
+        if (!bf16_tiles_take(k, n)) continue;
+        const std::string label = std::string(n <= 4 ? "lanes " : "tile8 ") + name + " " + shape_name(rows, k) + " at width " +
+                                  std::to_string(n);
+        CommandBatch batch;
+        memset(yb.contents(), 0xee, yb.bytes());
+        REQUIRE(d.begin_batch(batch, err));
+        REQUIRE(encode_bf16_tiles(d, batch, v, n, err));
+        check(batch.dispatches() == 1, label + " dispatches");
+        REQUIRE(d.commit(batch, err));
+        REQUIRE(d.wait(batch, timing, err));
+        const auto *p = static_cast<const uint8_t *>(yb.contents());
+        const size_t end = guard + size_t{n} * rows * 2;
+        const auto intact = [](uint8_t b) { return b == 0xee; };
+        check(std::all_of(p, p + guard, intact) && std::all_of(p + end, p + yb.bytes(), intact), label + " output bounds");
+        for (uint32_t c = 0; c < n; ++c)
+            check(!memcmp(p + guard + size_t{c} * rows * 2, want.data() + size_t{c} * rows, size_t{rows} * 2),
+                  label + " differs in column " + std::to_string(c));
     }
 }
 
@@ -127,29 +126,28 @@ void refusals(const Dispatcher &d) {
     REQUIRE(d.alloc_shared(1 << 12, x, err));
     REQUIRE(d.alloc_shared(1 << 12, y, err));
     const GemvRowsView good{16, 256, {&w, 0}, {&x, 0}, {&y, 0}, {}};
-    const auto refused = [&](const std::string &what, Bf16TileKind kind, const GemvRowsView &v, uint32_t n, const char *field) {
+    const auto refused = [&](const std::string &what, const GemvRowsView &v, uint32_t n, const char *field) {
         CommandBatch batch;
         REQUIRE(d.begin_batch(batch, err));
-        check(!encode_bf16_tiles(d, batch, kind, v, n, err) && err.field == field, what + " gave [" + err.field + "]");
+        check(!encode_bf16_tiles(d, batch, v, n, err) && err.field == field, what + " gave [" + err.field + "]");
     };
-    for (const auto kind : kBf16TileKinds) {
-        for (const uint32_t n : {0u, 1u, 9u}) refused("width " + std::to_string(n), kind, good, n, "columns");
+    for (const uint32_t n : {0u, 1u, 9u}) refused("width " + std::to_string(n), good, n, "columns");
+    for (const uint32_t n : {2u, 8u}) {
         auto v = good;
         v.output_f32 = {&y, 0};
-        refused("FP32 output", kind, v, 2, "output");
+        refused("FP32 output", v, n, "output");
         v = good, v.weights.offset_bytes = 4;
-        refused("misaligned weights", kind, v, 2, "weights");
+        refused("misaligned weights", v, n, "weights");
         v = good, v.input.offset_bytes = x.bytes() - 256 * 2;
-        refused("short input", kind, v, 2, "buffer");
+        refused("short input", v, n, "buffer");
         v = good, v.output_bf16 = {&x, 256 * 2};
-        refused("output over the second input", kind, v, 2, "overlap");
+        refused("output over the second input", v, n, "overlap");
         v = good, v.k = 48;
-        refused("k 48", kind, v, 2, "shape");
+        refused("k 48", v, n, "shape");
     }
-    refused("five columns without a tile", Bf16TileKind::kLanes, good, 5, "columns");
     auto v = good;
     v.k = 192;
-    refused("a partial tile", Bf16TileKind::kTile8, v, 2, "columns");
+    refused("a partial tile", v, 5, "columns");
 }
 
 void correctness(Dispatcher &d, const std::string &ckpt, bool any_shape, bool mock) {
@@ -157,7 +155,7 @@ void correctness(Dispatcher &d, const std::string &ckpt, bool any_shape, bool mo
     uint64_t seed = 400;
     size_t matrices = 0;
     const auto random = [&](size_t n, float scale) { return make_dense_bf16_vec(n, ++seed, scale); };
-    // Every k the model has, rows that end inside a group of four, a tile of 8 and one of 16.
+    // Every k the model has, rows that end inside a group of four and a tile of 8.
     const std::pair<uint32_t, uint32_t> shapes[] = {{1, 2048}, {4, 8192}, {5, 256}, {8, 128}, {13, 512},
                                                     {16, 4096}, {37, 256}, {640, 256}, {40, 2048}, {7, 96}};
     for (const auto &[rows, k] : shapes) {
@@ -231,18 +229,21 @@ std::vector<Shape> forward_shapes(const ModelShape &s) {
     return out;
 }
 
+using Encode = bool (*)(const Dispatcher &, CommandBatch &, const GemvRowsView &, uint32_t, ComputeError &);
+
 struct Arm {
     std::string name;
-    bool (*takes)(uint32_t k, uint32_t columns);
-    bool (*encode)(const Dispatcher &, CommandBatch &, const GemvRowsView &, uint32_t, ComputeError &);
+    Encode encode;
 };
 
-template <Bf16TileKind Kind>
-Arm tile_arm() {
-    return {bf16_tile_name(Kind), [](uint32_t k, uint32_t n) { return bf16_tiles_take(Kind, k, n); },
-            [](const Dispatcher &d, CommandBatch &b, const GemvRowsView &v, uint32_t n, ComputeError &e) {
-                return encode_bf16_tiles(d, b, Kind, v, n, e);
-            }};
+// What encode_projection_columns runs on the M5 Pro without the tile library.
+bool encode_separate(const Dispatcher &d, CommandBatch &batch, const GemvRowsView &v, uint32_t columns, ComputeError &err) {
+    if (!splits_projection_columns(d, v.rows)) return encode_gemv_columns(d, batch, v, columns, err);
+    for (uint32_t c = 0; c < columns; ++c) {
+        if (!encode_projection(d, batch, v.rows, v.k, v.weights, {v.input.buffer, v.input.offset_bytes + uint64_t{c} * v.k * 2},
+                               {v.output_bf16.buffer, v.output_bf16.offset_bytes + uint64_t{c} * v.rows * 2}, err)) return false;
+    }
+    return true;
 }
 
 double quantile(const std::vector<double> &sorted, double q) {
@@ -261,16 +262,7 @@ void timings(Dispatcher &d, const std::string &ckpt, bool any_shape, bool mock, 
         REQUIRE(any_shape ? config_shape(meta, shape, err) : model_shape(meta, shape, err));
     }
     const auto shapes = forward_shapes(shape);
-    // The first two are what the decoder can run today: a dispatch a column on the M5 Pro, the
-    // shared read elsewhere.
-    const auto always = [](uint32_t, uint32_t) { return true; };
-    const std::vector<Arm> arms = {{"separate", always, encode_projection_columns},
-                                   {"shared", always, encode_gemv_columns},
-                                   tile_arm<Bf16TileKind::kLanes>(),
-                                   tile_arm<Bf16TileKind::kTile8>(),
-                                   tile_arm<Bf16TileKind::kTile8x2>(),
-                                   tile_arm<Bf16TileKind::kTile16>(),
-                                   tile_arm<Bf16TileKind::kTile16x2>()};
+    const std::vector<Arm> arms = {{"separate", encode_separate}, {"tiles", encode_bf16_tiles}, {"selected", encode_projection_columns}};
     uint64_t pool = mock ? 1 << 20 : 1 << 30, inputs = 0, outputs = 0, read = 0;
     for (const auto &s : shapes) {
         read += uint64_t{s.rows} * s.k * 2 * s.uses;
@@ -318,14 +310,14 @@ void timings(Dispatcher &d, const std::string &ckpt, bool any_shape, bool mock, 
     cells << std::fixed << std::setprecision(3);
     std::cout << std::fixed << std::setprecision(2);
     for (uint32_t n = 2; n <= kWidth; ++n) {
-        // Milliseconds a forward by arm, then with the fastest arm of every shape. An arm without a
-        // kernel for a shape leaves it to separate dispatches.
-        std::vector<double> body(arms.size() + 1), head(arms.size() + 1);
+        // Milliseconds a forward by arm.
+        std::vector<double> body(arms.size()), head(arms.size());
         for (const auto &s : shapes) {
             const int count = uint64_t{s.rows} * s.k * 2 > (256u << 20) ? std::max(1, rounds / 4) : rounds;
-            std::vector<size_t> active;
-            for (size_t a = 0; a < arms.size(); ++a)
-                if (arms[a].takes(s.k, n)) active.push_back(a);
+            // A fixture has shapes without a tile kernel.
+            std::vector<size_t> active = {0};
+            if (bf16_tiles_take(s.k, n)) active.push_back(1);
+            active.push_back(2);
             std::vector<std::vector<double>> us(arms.size());
             for (int r = mock ? 0 : -4; r < count; ++r) {
                 for (size_t i = 0; i < active.size(); ++i) {
@@ -336,32 +328,28 @@ void timings(Dispatcher &d, const std::string &ckpt, bool any_shape, bool mock, 
                 }
             }
             std::cout << "timing " << n << " " << shape_name(s.rows, s.k) << " uses " << s.uses;
-            size_t best = 0;
             for (const size_t a : active) {
                 std::sort(us[a].begin(), us[a].end());
                 std::cout << " " << arms[a].name << " " << quantile(us[a], 0.5);
-                if (quantile(us[a], 0.5) < quantile(us[best], 0.5)) best = a;
                 cells << (cells.tellp() > 0 ? ",\n" : "") << "  [" << n << ", " << s.rows << ", " << s.k << ", " << s.uses << ", "
                       << (s.head ? "true" : "false") << ", \"" << arms[a].name << "\", " << quantile(us[a], 0.1) << ", "
                       << quantile(us[a], 0.5) << ", " << quantile(us[a], 0.9) << "]";
             }
-            std::cout << " best " << arms[best].name << "\n";
-            for (size_t a = 0; a <= arms.size(); ++a) {
-                const size_t from = a == arms.size() ? best : us[a].empty() ? 0 : a;
-                (s.head ? head : body)[a] += quantile(us[from], 0.5) * s.uses / 1e3;
-            }
+            std::cout << " runs " << (selects_bf16_tiles(d, s.rows, s.k, n) ? "tiles" : "separate") << "\n";
+            for (size_t a = 0; a < arms.size(); ++a)
+                (s.head ? head : body)[a] += quantile(us[us[a].empty() ? 0 : a], 0.5) * s.uses / 1e3;
         }
         for (const bool with_head : {false, true}) {
             std::cout << "forward " << n << (with_head ? " with head" : " without head");
-            for (size_t a = 0; a <= arms.size(); ++a)
-                std::cout << " " << (a == arms.size() ? "best" : arms[a].name) << " " << body[a] + (with_head ? head[a] : 0);
+            for (size_t a = 0; a < arms.size(); ++a)
+                std::cout << " " << arms[a].name << " " << body[a] + (with_head ? head[a] : 0);
             std::cout << "\n";
         }
         std::cout << std::flush;
     }
     if (json.empty()) return;
     std::ofstream out(json);
-    out << "{\n\"format\": \"bf16-tiles-v1\",\n\"device\": \"" << d.device_caps().name << "\",\n\"simulated\": "
+    out << "{\n\"format\": \"bf16-tiles-v2\",\n\"device\": \"" << d.device_caps().name << "\",\n\"simulated\": "
         << (mock ? "true" : "false") << ",\n\"tiles_sha256\": \"" << d.library_sha256(kBf16TilesLibrary)
         << "\",\n\"columns_sha256\": \"" << d.library_sha256(kColumnsLibrary) << "\",\n\"rounds\": " << rounds
         << ",\n\"columns\": [\"width\", \"rows\", \"k\", \"uses\", \"head\", \"arm\", \"gpu_us_p10\", \"gpu_us_p50\", \"gpu_us_p90\"],"

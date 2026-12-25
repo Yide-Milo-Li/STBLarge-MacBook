@@ -1,5 +1,5 @@
-// Candidates for a BF16 projection of 2 to 8 columns that reads each weight once. Only
-// test_bf16_tiles loads this file. The decoder still runs one projection a column.
+// BF16 projections of 2 to 8 columns that read each weight once: `lanes` for 2 to 4 columns,
+// `tile8` for 5 to 8. encode_projection_columns uses them where they beat one projection a column.
 //
 // Every kernel keeps the order of gemv_bf16_ref for each output: 32 FMA chains by column
 // residue, added in pairs at residue distances 16, 8, 4, 2 and 1, then one rounding to BF16.
@@ -35,9 +35,9 @@ inline void store_transposed(threadgroup ushort4* tile, uint lane, ushort4 v) {
 
 // Adds the partial sums at one residue distance. While a lane holds several outputs, the two
 // lanes of a pair split them, so each addition runs once.
-template <uint step, uint L>
-inline void fold(thread float4 (&sums)[L], uint lane) {
-    constexpr uint count = L * step / 32u;
+template <uint step>
+inline void fold(thread float4 (&sums)[8], uint lane) {
+    constexpr uint count = step / 4u;
     if (count) {
         #pragma unroll
         for (uint i = 0; i < count; ++i) {
@@ -51,53 +51,47 @@ inline void fold(thread float4 (&sums)[L], uint lane) {
     }
 }
 
-// C columns by 4 * R rows a threadgroup, one SIMD group for every four rows. Each step stages
-// 128 values of K of the weights and of the inputs in threadgroup memory. With one bank a second
-// barrier keeps the next step from overwriting a tile in use. With two, the barrier that
-// publishes one bank also ends all reads of the other.
-template <uint C, uint R, uint Banks>
+// C columns, 5 to 8, by 8 rows a threadgroup. Each of the two SIMD groups computes four rows.
+// Each step stages 128 values of K of the weights and of the inputs in threadgroup memory. The
+// second barrier keeps the next step from overwriting a tile in use.
+template <uint C>
 inline void project_tiles(device const ushort4* w, device const ushort4* x, device ushort* y,
                           constant TileParams& p, uint group, uint sg, uint lane,
                           threadgroup ushort4* weights, threadgroup ushort4* inputs) {
-    constexpr uint XGroups = (C + 3) / 4;
-    constexpr uint L = C <= 2 ? 2 : C <= 4 ? 4 : 8;
-    const uint first = (group * R + sg) * 4u;
+    const uint first = group * 8u + sg * 4u;
     // Rows past the end repeat the last one. They are computed and not written.
     const uint row = min(first + (lane >> 3u), p.rows - 1u);
     const uint column = min(sg * 4u + (lane >> 3u), C - 1u);
     const uint pitch = p.k / 4u, tiles = p.k / 128u;
-    float4 sums[L] = {};
+    float4 sums[8] = {};
     for (uint t = 0; t < tiles; ++t) {
-        const uint bank = t % Banks;
-        threadgroup ushort4* wt = weights + bank * R * 128u;
-        threadgroup ushort4* xt = inputs + bank * XGroups * 128u;
         const uint at = t * 32u + (lane & 7u);
         #pragma unroll
         for (uint b = 0; b < 4; ++b) {
-            if (sg < XGroups) store_transposed(xt + (sg * 4u + b) * 32u, lane, x[column * pitch + at + b * 8u]);
-            store_transposed(wt + (sg * 4u + b) * 32u, lane, w[row * pitch + at + b * 8u]);
+            store_transposed(inputs + (sg * 4u + b) * 32u, lane, x[column * pitch + at + b * 8u]);
+            store_transposed(weights + (sg * 4u + b) * 32u, lane, w[row * pitch + at + b * 8u]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for (uint b = 0; b < 4; ++b) {
-            const float4 a = widen_bf16(wt[(sg * 4u + b) * 32u + lane]);
+            const float4 a = widen_bf16(weights[(sg * 4u + b) * 32u + lane]);
             #pragma unroll
-            for (uint g = 0; g < XGroups; ++g) {
-                const float4 v = widen_bf16(xt[(g * 4u + b) * 32u + lane]);
+            for (uint g = 0; g < 2; ++g) {
+                const float4 v = widen_bf16(inputs[(g * 4u + b) * 32u + lane]);
                 #pragma unroll
                 for (uint i = 0; i < 4u && 4u * g + i < C; ++i)
                     sums[4u * g + i] = fma(float4(v[i]), a, sums[4u * g + i]);
             }
         }
-        if (Banks == 1) threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    fold<16, L>(sums, lane);
-    fold<8, L>(sums, lane);
-    fold<4, L>(sums, lane);
-    fold<2, L>(sums, lane);
-    fold<1, L>(sums, lane);
-    const uint c = lane / (32u / L);
-    if (lane % (32u / L) != 0u || c >= C) return;
+    fold<16>(sums, lane);
+    fold<8>(sums, lane);
+    fold<4>(sums, lane);
+    fold<2>(sums, lane);
+    fold<1>(sums, lane);
+    const uint c = lane / 4u;
+    if (lane % 4u != 0u || c >= C) return;
     #pragma unroll
     for (uint i = 0; i < 4; ++i)
         if (first + i < p.rows) y[c * p.rows + first + i] = f32_to_bf16_rne(sums[0][i]);
@@ -129,7 +123,7 @@ inline void project_lanes(device const ushort4* w, device const ushort4* x, devi
     }
 }
 
-#define STBL_TILES(NAME, C, R, BANKS)                                                      \
+#define STBL_TILES(NAME, C)                                                                \
 kernel void NAME(device const ushort4* w [[buffer(0)]],                                   \
                  device const ushort4* x [[buffer(1)]],                                   \
                  device ushort* y [[buffer(2)]],                                          \
@@ -137,9 +131,9 @@ kernel void NAME(device const ushort4* w [[buffer(0)]],                         
                  uint group [[threadgroup_position_in_grid]],                             \
                  uint sg [[simdgroup_index_in_threadgroup]],                              \
                  uint lane [[thread_index_in_simdgroup]]) {                               \
-    threadgroup ushort4 weights[BANKS * R * 128];                                         \
-    threadgroup ushort4 inputs[BANKS * ((C + 3) / 4) * 128];                              \
-    project_tiles<C, R, BANKS>(w, x, y, p, group, sg, lane, weights, inputs);             \
+    threadgroup ushort4 weights[256];                                                     \
+    threadgroup ushort4 inputs[256];                                                      \
+    project_tiles<C>(w, x, y, p, group, sg, lane, weights, inputs);                       \
 }
 
 #define STBL_LANES(NAME, C)                                                                \
@@ -157,34 +151,7 @@ STBL_LANES(gemv_bf16_lanes_c2, 2)
 STBL_LANES(gemv_bf16_lanes_c3, 3)
 STBL_LANES(gemv_bf16_lanes_c4, 4)
 
-STBL_TILES(gemv_bf16_tile8_c2, 2, 2, 1)
-STBL_TILES(gemv_bf16_tile8_c3, 3, 2, 1)
-STBL_TILES(gemv_bf16_tile8_c4, 4, 2, 1)
-STBL_TILES(gemv_bf16_tile8_c5, 5, 2, 1)
-STBL_TILES(gemv_bf16_tile8_c6, 6, 2, 1)
-STBL_TILES(gemv_bf16_tile8_c7, 7, 2, 1)
-STBL_TILES(gemv_bf16_tile8_c8, 8, 2, 1)
-
-STBL_TILES(gemv_bf16_tile8x2_c2, 2, 2, 2)
-STBL_TILES(gemv_bf16_tile8x2_c3, 3, 2, 2)
-STBL_TILES(gemv_bf16_tile8x2_c4, 4, 2, 2)
-STBL_TILES(gemv_bf16_tile8x2_c5, 5, 2, 2)
-STBL_TILES(gemv_bf16_tile8x2_c6, 6, 2, 2)
-STBL_TILES(gemv_bf16_tile8x2_c7, 7, 2, 2)
-STBL_TILES(gemv_bf16_tile8x2_c8, 8, 2, 2)
-
-STBL_TILES(gemv_bf16_tile16_c2, 2, 4, 1)
-STBL_TILES(gemv_bf16_tile16_c3, 3, 4, 1)
-STBL_TILES(gemv_bf16_tile16_c4, 4, 4, 1)
-STBL_TILES(gemv_bf16_tile16_c5, 5, 4, 1)
-STBL_TILES(gemv_bf16_tile16_c6, 6, 4, 1)
-STBL_TILES(gemv_bf16_tile16_c7, 7, 4, 1)
-STBL_TILES(gemv_bf16_tile16_c8, 8, 4, 1)
-
-STBL_TILES(gemv_bf16_tile16x2_c2, 2, 4, 2)
-STBL_TILES(gemv_bf16_tile16x2_c3, 3, 4, 2)
-STBL_TILES(gemv_bf16_tile16x2_c4, 4, 4, 2)
-STBL_TILES(gemv_bf16_tile16x2_c5, 5, 4, 2)
-STBL_TILES(gemv_bf16_tile16x2_c6, 6, 4, 2)
-STBL_TILES(gemv_bf16_tile16x2_c7, 7, 4, 2)
-STBL_TILES(gemv_bf16_tile16x2_c8, 8, 4, 2)
+STBL_TILES(gemv_bf16_tile8_c5, 5)
+STBL_TILES(gemv_bf16_tile8_c6, 6)
+STBL_TILES(gemv_bf16_tile8_c7, 7)
+STBL_TILES(gemv_bf16_tile8_c8, 8)
