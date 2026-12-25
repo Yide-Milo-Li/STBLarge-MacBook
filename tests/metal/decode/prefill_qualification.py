@@ -160,7 +160,7 @@ def report(first, **options):
         status, reason = "contaminated", str(exc)
     except (FileNotFoundError, evidence.Incomplete) as exc:
         status = "incomplete"
-        reason = f"Missing {Path(exc.filename).name}" if isinstance(exc, FileNotFoundError) else str(exc)
+        reason = evidence.missing_file(exc, first, options) if isinstance(exc, FileNotFoundError) else str(exc)
     except (OSError, ValueError, TypeError, KeyError, IndexError, ArithmeticError, AttributeError, RecursionError,
             suite.Refused) as exc:
         status = "failed"

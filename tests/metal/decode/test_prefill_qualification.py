@@ -367,6 +367,11 @@ class Qualification(unittest.TestCase):
 
     def test_stale_repeat_and_policy_changes(self):
         session(self.first, "a")
+
+        def relabel(row, manifest):
+            source = suite.load(self.first / f"{row['seq']:03}.json")
+            row.update(open_seconds=source["open_seconds"], first=source["first"], steady=source["steady"])
+
         self.assertEqual(tool.report(self.first, repeat=self.first)["status"], "failed")
         self.assertEqual(tool.report(self.first, revision="f" * 40)["status"], "failed")
         self.assertEqual(tool.report(self.first, library="f" * 64)["status"], "failed")
@@ -379,7 +384,7 @@ class Qualification(unittest.TestCase):
             "arm": lambda r, m: m["plan"].update(switch="pipeline"),
             "slots": lambda r, m: r["opened"].update(slots=5120),
             "CRC": lambda r, m: r["prefill"]["stats"].update(parallel_crc=1),
-            "relabel": lambda r, m: r.update(open_seconds=9.99),
+            "relabel": relabel,
             "counter": lambda r, m: r["first"]["before"].update(main=[100, 1]),
             "output": lambda r, m: r["steady"].update(next=2),
             "backend": lambda r, m: r.update(backend="simulated"),

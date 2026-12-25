@@ -1,5 +1,6 @@
 """Bind optional prefill evidence to one ordinary ABBA capture, without loading a library."""
 import json
+from pathlib import Path
 
 import capacity_scan
 import check_prefill_profile as profile
@@ -41,8 +42,17 @@ def clean(record, where):
         raise Contaminated(f"{where} was flagged or busy")
 
 
-def workers(directory, manifest, mode):
+def missing_file(exc, first, options):
+    # Session directories reuse the same names. Keep the local path out of the report.
+    path = Path(exc.filename)
+    sessions = dict(first=first, **{k: options.get(k) for k in ("repeat", "parity", "trace")})
+    where = next((f" in the {role} session" for role, directory in sessions.items() if directory == path.parent), "")
+    return f"Missing {path.name}{where}"
+
+
+def workers(directory, manifest, role, observed):
     """Retain the worker rows for cross-session checks, including partial sets of sessions."""
+    mode = "time" if role in ("first", "repeat") else role
     mock = manifest["plan"]["matrix"] == "smoke"
     attempts = read(directory / "attempts.json")
     expected = cases.schedule(manifest["plan"])
@@ -58,7 +68,7 @@ def workers(directory, manifest, mode):
     require(len(attempts) <= len(expected), f"duplicate or extra {mode} attempts")
     rows = []
     for i, attempt in enumerate(attempts):
-        where = f"{mode} worker {i}"
+        where = f"{role} worker {i}"
         require(attempt["seq"] == i and attempt["job"] == expected[i], f"{where} out of order")
         if "refused" in attempt:
             raise Contaminated(f"{where} refused launch")
@@ -85,12 +95,12 @@ def workers(directory, manifest, mode):
                     suite.digest(json.loads(line, object_pairs_hook=unique_fields))
         rows.append(row)
     if len(rows) < len(expected):
-        raise Incomplete(f"{mode} has {len(rows)} of {len(expected)} required workers")
+        raise Incomplete(f"{role} has {len(rows)} of {len(expected)} required workers")
     if (directory / "summary.json").exists():
         read(directory / "summary.json")
     # This verifies hashes, the complete schedule, counters, cache policy, inputs,
     # outputs, saved summary and (for traces) dispatch and activation evidence.
-    report = profile.check(directory)
+    report = profile.check(directory, role=role, seen=observed)
     if not mock and mode == "time":
         samples = (r for result in report["results"] for r in result["runs"])
         for run, attempt in zip(samples, attempts, strict=True):
@@ -125,12 +135,6 @@ def match_calls(reference, rows, role):
                 f"{role} outputs, settings, spans or lookups differ")
 
 
-def observation(row):
-    """Identify the measurements of a worker without the labels of its session, process and slot."""
-    job = {k: v for k, v in row["job"].items() if k != "index"}
-    return suite.digest(dict(row, job=job, manifest=None, pid=None, seq=None))
-
-
 def sessions(first, repeat=None, parity=None, trace=None, revision=None, library=None):
     directories = dict(first=first, repeat=repeat, parity=parity, trace=trace)
     evidence, observed = {}, set()
@@ -138,7 +142,6 @@ def sessions(first, repeat=None, parity=None, trace=None, revision=None, library
         if directory is None:
             continue
         manifest = read(directory / "manifest.json")
-        mode = "time" if role in ("first", "repeat") else role
         if role == "first":
             base = manifest
             if revision is not None:
@@ -154,17 +157,11 @@ def sessions(first, repeat=None, parity=None, trace=None, revision=None, library
             profile.match_session(base, other)
         require(manifest["session"] not in [r["session"] for r in evidence.values()], "reused session")
         clean(manifest, role)
-        rows, attempts, results = workers(directory, manifest, mode)
+        rows, attempts, results = workers(directory, manifest, role, observed)
         if role == "first":
             first_rows = rows
         else:
             match_calls(first_rows, rows, role)
-        if mode == "time":
-            # A copied worker adds no observation, even in another ABBA slot, and can shrink the noise.
-            for row in rows:
-                key = observation(row)
-                require(key not in observed, "duplicate timing worker")
-                observed.add(key)
         evidence[role] = dict(session=manifest["session"], manifest_sha256=suite.digest(manifest),
                               attempts_sha256=suite.digest(attempts), library=manifest["build"]["library"])
         if role == "first":

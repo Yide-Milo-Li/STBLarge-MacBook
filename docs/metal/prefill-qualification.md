@@ -53,9 +53,11 @@ main and draft misses, span statistics, model open, open-to-token time,
 process peak RSS and VM changes. OS file cache state remains uncontrolled.
 The checker also records session IDs and hashes of the parsed manifests
 and attempts. It rejects repeated session IDs and timing workers copied
-with new labels, in the same or another ABBA slot. The
-profile format has no acquisition timestamps to prove how far apart two
-sessions ran.
+with new labels. Each timed decode window must have its own main and draft
+counter deltas and timing readings as a set. Changing elapsed time or
+shifting cumulative snapshots cannot turn a copied window into a repeat.
+The profile format has no acquisition timestamps to prove how far apart
+two sessions ran.
 
 Pair adjacent runs in each ABBA sequence. Prefill gain is `1 - B/A`.
 Decode slowdown is `B/A - 1`, separately for the first 128 retained tokens
@@ -66,6 +68,13 @@ The checker compares exact decimal ratios, so a change equal to noise does
 not exceed it. Check each session and the pooled measurements so that drift
 between sessions cannot hide a regression. Raw peaks can inform a separate
 memory investigation. They cannot establish a memory fit.
+
+Chunked prefill can leave the last tile's state fold and MTP flush to
+the first decode window. Layer prefill finishes that work before returning.
+The extra work in the chunked control can mask a slowdown in the candidate.
+Inspect the second window and a separate layer comparison. The
+[decode diagnostic](prefill-decode-diagnostics.md) breaks down each window's
+cache misses and host timings.
 
 The 15% test uses the pooled median paired prefill gain and requires a
 positive gain in every pair against chunked. A layer or immediate parent

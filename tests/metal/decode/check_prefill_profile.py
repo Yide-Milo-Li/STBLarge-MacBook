@@ -285,6 +285,11 @@ def validate_attempt(out, manifest, seq, row):
     for key in WINDOWS:
         window = data[key]
         counter_delta(window, draft=case["mtp"])
+        if not mock:
+            # Decode accounts for the main forward in successive host intervals, including the logit scan.
+            times = window["delta"]["seconds"]
+            require(times[TIMING.index("head")] > 0, "stale head timing")
+            require(sum(times) <= window["seconds"] * (1 + 1e-6), "stbl_timing slots exceed the decode window")
         if not case["mtp"]:
             require(sum(window["delta"]["main"]) == width * model["layers"] * model["top_k"],
                     "wrong number of single-step lookups")
@@ -294,6 +299,10 @@ def validate_attempt(out, manifest, seq, row):
         for t in window["tokens"] + [window["next"]]:
             count(t, 0, model["vocab"] - 1)
         prev, token = window, window["next"]
+    if not mock:
+        # The supervisor rounds process time to tenths. All three intervals run in sequence.
+        wall = data["open_to_token_seconds"] + sum(data[w]["seconds"] for w in WINDOWS)
+        require(wall <= number(row["health"]["seconds"]) + .05, "open and decode exceed recorded worker time")
     if trace:
         candidate = switches(labels(selection(plan))["B"])
         data["trace"] = trace_summary(out / f"{seq:03}.jsonl", case, model, pf, manifest["readers"],
@@ -412,7 +421,24 @@ def validate_build(build, candidate):
         digest(value)
 
 
-def check(out):
+def record_timing(data, seen, role):
+    """Reject reused measurements before screening a budget or qualifying a candidate."""
+    job = {k: v for k, v in data["job"].items() if k != "index"}
+    worker = suite.digest(dict(data, job=job, manifest=None, pid=None, seq=None))
+    require(worker not in seen, f"duplicate timing worker in {role} worker {data['seq']}")
+    seen.add(worker)
+    for name in WINDOWS:
+        delta = data[name]["delta"]
+        # Rebasing cumulative snapshots changes their low bits. Compare the measured
+        # counters at nanosecond precision, independently of labels and wall time.
+        key = suite.digest([delta["main"], delta["draft"], [round(float(t), 9) for t in delta["seconds"]]])
+        require(key not in seen, f"duplicate decode window in {role} worker {data['seq']} ({name})")
+        seen.add(key)
+
+
+def check(out, *, role="first", seen=None):
+    if seen is None:
+        seen = set()
     m = suite.load(out / "manifest.json")
     plan, source = m["plan"], m["source"]
     mock = plan["matrix"] == "smoke"
@@ -445,6 +471,8 @@ def check(out):
             "missing or unexpected run artifacts")
     for seq, row in enumerate(attempts):
         data = validate_attempt(out, m, seq, row)
+        if timed:
+            record_timing(data, seen, role)
         case = data["job"]["case"]
         require(data["pid"] not in pids, "reused worker")
         pids.add(data["pid"])
@@ -509,13 +537,15 @@ def match_session(reference, other):
 def confirm(out, repeat, parity_dir, *, mock=False):
     """Join two independent timing sessions and the matching same-open comparison."""
     dirs = [out, repeat, parity_dir]
-    reports = [check(path) for path in dirs]
+    manifests = [suite.load(path / "manifest.json") for path in dirs]
+    require(len({m["session"] for m in manifests}) == 3, "reused session")
+    seen = set()
+    reports = [check(path, role=role, seen=seen) for path, role in zip(dirs, ("first", "repeat", "parity"))]
     labels_needed = ["time", "time", "parity"]
     if mock:
         labels_needed = ["mock " + k for k in labels_needed]
     require([r["label"] for r in reports] == labels_needed, "need matching timing, repeat and parity sessions")
-    require(len({r["session"] for r in reports}) == 3, "reused session")
-    manifests = [suite.load(path / "manifest.json") for path in dirs]
+    require([r["session"] for r in reports] == [m["session"] for m in manifests], "session changed during confirmation")
     reference = manifests[0]
     for m in manifests[1:]:
         match_session(reference, m)

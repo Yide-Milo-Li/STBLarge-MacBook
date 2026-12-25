@@ -28,14 +28,14 @@ def interval(start, seconds):
 
 def health():
     vm = dict(swap_used_mb=0, swapouts=1, swapins=1, compressions=1, pageouts=0)
-    return dict(exit=0, memory=[vm.copy(), vm.copy()], memory_growth=suite.growth(vm, vm),
+    return dict(exit=0, seconds=300, memory=[vm.copy(), vm.copy()], memory_growth=suite.growth(vm, vm),
                 most_swap_used_mb=0, busy=[], power="AC", power_at_end="AC",
                 thermal_warning=False, thermal_warning_at_end=False,
                 vm_preflight=dict(requested_seconds=60, stable_seconds=60, waited_seconds=61, samples=13,
                                   end=dict(vm, pressure_level=1)))
 
 
-def measurement(job, i, manifest, switch=None):
+def measurement(job, i, manifest, switch=None, session="a"):
     case = job["case"]
     opened = OPENED.copy()
     if case["context"] > 16384:
@@ -52,8 +52,11 @@ def measurement(job, i, manifest, switch=None):
         pf["after"]["main"] = pf["delta"]["main"] = [2000 * pf["stats"]["spans"] + other, 3200]
     first = dict(interval(1, 2), tokens=[1] * 128, next=1, pos=case["n"] + 128)
     steady = dict(interval(2, 2), tokens=[1] * 128, next=1, pos=case["n"] + 256)
-    for prev, w in ((pf, first), (first, steady)):
+    for j, (prev, w) in enumerate(((pf, first), (first, steady)), 1):
         w["before"] = prev["after"]
+        # Distinct, exactly representable head times identify independent synthetic windows.
+        w["delta"]["seconds"][7] = (128 * int(session, 16) + 2 * i + j) / 65536
+        w["after"]["seconds"][7] = w["before"]["seconds"][7] + w["delta"]["seconds"][7]
         w["after"]["main"] = [a + b for a, b in zip(w["before"]["main"], w["delta"]["main"])]
         w["delta"]["draft"] = [900 * case["mtp"], 0]
         w["after"]["draft"] = [w["before"]["draft"][0] + 900 * case["mtp"], 0]
@@ -92,7 +95,7 @@ class Profile(unittest.TestCase):
         suite.write(self.out / "manifest.json", manifest)
         attempts = []
         for i, job in enumerate(jobs):
-            data = measurement(job, i, suite.digest(manifest), switch)
+            data = measurement(job, i, suite.digest(manifest), switch, session)
             if mode == "parity":
                 data["parity"] = self.parity_records()
                 for key in ("prefill", "first", "steady"):
