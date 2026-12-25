@@ -50,6 +50,13 @@
 #include "models/qwen4_moe/metal/layer_prefill.h"
 #include "models/qwen4_moe/metal/prefill_trace.h"
 
+#ifdef STBL_EXPERIMENTAL_HYBRID_SINGLE
+#include <charconv>
+#ifdef STBL_METAL_PREFILL_TRACE
+#error "Hybrid spans cannot be represented by the ordinary prefill trace"
+#endif
+#endif
+
 namespace {
 
 using namespace stbl::metal::compute;
@@ -286,6 +293,22 @@ void write_dumps(stbl_model *m, uint32_t column) {
     }
 }
 
+#ifdef STBL_EXPERIMENTAL_HYBRID_SINGLE
+// Require an explicit control (0) even for chunked calls in this diagnostic
+// library. Ordinary profiling workers strip this setting before launch.
+uint32_t hybrid_tail() {
+    constexpr auto name = "STBL_METAL_PREFILL_HYBRID_TAIL";
+    const char *value = getenv(name);
+    if (!value) throw std::invalid_argument(std::string("experimental build needs ") + name + " (0 for controls)");
+    const auto end = value + strlen(value);
+    uint32_t tail = 0;
+    const auto parsed = std::from_chars(value, end, tail);
+    if (parsed.ec != std::errc{} || parsed.ptr != end)
+        throw std::invalid_argument(std::string(name) + " requires an unsigned 32-bit position count");
+    return tail;
+}
+#endif
+
 // The output arrays cover the last `rows` positions. A prompt needs only its last prediction.
 enum class Feed { Step, Verify, Prefill };
 void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, int *next) {
@@ -301,6 +324,11 @@ void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, 
                             ? layer_prefill_budget() : 0;
     const auto limits = budget ? layer_prefill_limits() : PrefillSpanLimits{};
     if (budget) use_fused_prefill_reduce(*m->disp);
+#ifdef STBL_EXPERIMENTAL_HYBRID_SINGLE
+    const uint32_t tail = feed == Feed::Prefill && !m->dump && !m->dump_routes ? hybrid_tail() : 0;
+    if (budget && tail && tail >= uint32_t(n) - kForwardWidth)
+        throw std::invalid_argument("STBL_METAL_PREFILL_HYBRID_TAIL must leave more than eight layer positions");
+#endif
     const bool verified = feed == Feed::Verify && size_t(n) == m->proposed.size() &&
                           std::equal(m->proposed.begin(), m->proposed.end(), tokens);
     m->proposed.clear();
@@ -317,6 +345,20 @@ void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, 
         m->seconds[kCompute] += (report.batch_us + report.encode_us) * 1e-6;
         m->seconds[kHead] += report.head_us * 1e-6;
     };
+#ifdef STBL_EXPERIMENTAL_HYBRID_SINGLE
+    DecodeTokenReport layer;
+    const int positions = n;
+    if (budget && tail) {
+        const int cut = n - static_cast<int>(tail);
+        // Only an initial reservation failure can run the entire prompt
+        // chunked. Once the layer pass starts, every error propagates.
+        if (layer_prefill_prefix(*m->decoder, tokens, cut, budget, limits, layer)) {
+            account(layer);
+            tokens += cut;
+            n = static_cast<int>(tail);  // keep the suffix's own 64-position threshold
+        }
+    } else
+#endif
     if (budget) {
         DecodeTokenReport report;
         int chosen;
@@ -360,8 +402,20 @@ void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, 
                 for (int i = 0; i < m->vocab; ++i) row[i] = bf16_value(words[i]);
             }
         }
+#ifdef STBL_EXPERIMENTAL_HYBRID_SINGLE
+        if (layer.prefill_spans) continue;
+#endif
         m->last_positions = feed == Feed::Verify ? count : n;
     }
+#ifdef STBL_EXPERIMENTAL_HYBRID_SINGLE
+    // Publish prefix spans only after the last suffix prediction succeeds.
+    if (layer.prefill_spans) {
+        m->prefill_spans = layer.prefill_spans;
+        m->span_capacity = layer.span_capacity;
+        m->span_bytes = layer.span_bytes;
+        m->last_positions = positions;
+    }
+#endif
     m->reversible = feed == Feed::Verify;
     m->verified = verified;
 }
