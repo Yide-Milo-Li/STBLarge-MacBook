@@ -485,9 +485,9 @@ void LayerPrefill::experts() {
             lease(groups + first, n, pairs, std::min(width, count - first - n));
         }
     };
-    const size_t batch = pipeline ? s.experts : width;
-    if (fast_plan) fast_plan->schedule(s, layer, routes, residents, batch, run);
-    else pf::schedule(s, layer, 1, routes, residents, batch, run);
+    const size_t group_limit = pipeline ? s.experts : width;
+    if (fast_plan) fast_plan->schedule(s, layer, routes, residents, group_limit, run);
+    else pf::schedule(s, layer, 1, routes, residents, group_limit, run);
 }
 
 void LayerPrefill::reduce(uint32_t first, uint32_t end) {
