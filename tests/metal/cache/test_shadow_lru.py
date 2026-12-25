@@ -16,6 +16,7 @@ from prefill_cache_replay import Cache, crc32c
 SLOT_BYTES = 4374528
 COUNTS = ("lookups", "hits", "misses", "read_bytes", "evictions", "leases")
 WINDOWS = ("first_decode", "steady_decode")
+SYNTHETIC = (b"synthetic", b"synthetic", b"", b"", b"", b"")
 
 
 def call(*args, refusal=None):
@@ -118,11 +119,11 @@ def compare(args, path, capacity, span=776, window=128):
     return report
 
 
-def fixture(path, routes, experts, n, *, offset=0, chain=True, synthetic=True):
+def fixture(path, routes, experts, n, *, offset=0, chain=True, synthetic=True, labels=SYNTHETIC):
     layers, k = len(routes[0]), len(routes[0][0])
     data = bytearray(struct.pack("<8s6I2Q", b"STBLRTRC", 2, synthetic, layers, experts, k,
                                  offset, n, len(routes) - n))
-    for value in (b"synthetic", b"synthetic", b"", b"", b"", b""):
+    for value in labels:
         data += struct.pack("<I", len(value)) + value
     data += bytes(4 * layers * experts)
     for i, row in enumerate(routes):
@@ -163,6 +164,13 @@ def small(args, path):
     assert [result[m]["prefill"]["misses"] for m in ("layer", "chunked", "aligned")] == [18, 19, 20]
     assert result["aligned"]["alignment"]["victims"] == [4, 6]
 
+    # Matching chunked can also make decode worse. This continuation asks
+    # for the two keys that alignment has just evicted.
+    fixture(path, prompt + [[[4], [0], [0]], [[6], [0], [0]]] * 128, 8, 10)
+    result = compare(args, path, 16)
+    assert [result[m]["first_decode"]["misses"] for m in ("layer", "aligned")] == [0, 2]
+    assert net_reads(result) == 4
+
     # Alter only the future, first the second window and then both.
     n = 41
     routes = [[rng.sample(range(19), 2) for _ in range(4)] for _ in range(n + 256)]
@@ -188,6 +196,13 @@ def small(args, path):
     reject("cold prompt", offset=1)
     reject("two decode windows", "--window", 127)
     reject("synthetic", synthetic=False)
+    reject("1..128", "--window", 129)
+    reject("1..32768", "--span-limit", 32769)
+    dump = [b"revision", b"fixture", b"STBL_DUMP_ROUTES:0", b"library", b"plan", b"ids"]
+    fixture(path, routes, 19, n, labels=dump)
+    assert compare(args, path, 32, span=16)["workload"] == "fixture"
+    dump[2] = b"other"
+    reject("synthetic or fixture", labels=dump)
     reject("two route sets", capacity=31)
     reject("preload", capacity=76)
     reject("unsupported option", "--mtp", 1)
@@ -203,14 +218,30 @@ def small(args, path):
     call(args.generator, "synth", "--shape", "4,19,2", "--prefill", n, "--decode", 256,
          "--lookahead", 0.5, "--seed", 12, "--out", path)
     call(args.shadow, "--trace", path, refusal="lookahead")
+
+    # The largest prompt runs. One more position or byte is refused.
+    for n in (32768, 32769):
+        fixture(path, [[[i % 2]] * 3 for i in range(n + 2)], 2, n)
+        if n == 32768:
+            compare(args, path, 4, window=1)
+        else:
+            call(args.shadow, "--trace", path, "--capacity", 4, "--window", 1, refusal="cold prompt")
+    with path.open("wb") as f:
+        f.truncate((32 << 20) + 1)
+    call(args.shadow, "--trace", path, refusal="32 MiB")
     print("checked boundaries, duplicate ranks, causal suffix changes, lease faults and refusals")
+
+
+def net_reads(r):
+    """Misses alignment adds to the layer arm, counting both decode windows."""
+    return sum(r["aligned"][w]["misses"] - r["layer"][w]["misses"] for w in ("prefill", *WINDOWS))
 
 
 def summary(r):
     aligned = r["aligned"]
     print(r["ids_crc32c"], r["capacity"], *(r[m]["prefill"]["misses"] for m in ("chunked", "layer", "aligned")),
           *(aligned["alignment"][k] for k in ("misses", "lookups", "leases", "read_bytes")),
-          *(r[m][w]["misses"] for m in ("chunked", "layer") for w in WINDOWS),
+          *(r[m][w]["misses"] for m in ("chunked", "layer") for w in WINDOWS), net_reads(r),
           "more" if aligned["prefill"]["more_misses_than_chunked"] else "")
 
 
@@ -221,6 +252,7 @@ def matrix(args, path):
         for capacity in (3840, 4096, 4608):
             r = compare(args, path, capacity)
             summary(r)
+            assert net_reads(r) > 0
             if capacity == 4608 and seed == 49:
                 expected = (140155, 57403, 1768) if reuse == 0.5 else (16029, 22337, 589)
                 assert (r["chunked"]["prefill"]["misses"], r["layer"]["prefill"]["misses"],
@@ -241,7 +273,7 @@ def main():
     args = parser.parse_args()
     if args.check or not args.small:
         print("ids_crc32c slots chunked layer aligned reloads extra_lookups extra_leases extra_bytes",
-              "chunked_first chunked_steady layer_first layer_steady more_than_chunked")
+              "chunked_first chunked_steady layer_first layer_steady net_reads more_than_chunked")
     if args.check:
         summary(compare(args, args.check, args.capacity, args.span_limit, args.window))
         return

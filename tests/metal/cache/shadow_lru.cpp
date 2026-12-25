@@ -80,6 +80,8 @@ void self_test() {
     auto &c = *host.c;
     Operations{}.run(c, initial);
     expect_failure([&] { align(c, {0, 1, 1, 3}); }, "invalid target");
+    expect_failure([&] { align(c, {0, 1, 2, cfg.layers * cfg.experts}); }, "invalid target");
+    expect_failure([&] { align(c, {0, 1, 2}); }, "incompatible occupancy");
     const auto slot = c.find({0, 0, 2});
     const auto gen = c.slot(slot).generation;
     std::string error;
@@ -109,6 +111,9 @@ void self_test() {
         if (info.pins || info.waiters || info.holds) throw std::logic_error("leaked reference");
     }
     expect_failure([&] { align(*broken.c, target); }, "unsupported cache history");
+    Host partial(cfg);
+    Operations{}.run(*partial.c, {0, 1});
+    expect_failure([&] { align(*partial.c, {0, 2}); }, "incompatible cold histories");
     Host warm(cfg);
     const uint64_t preload = 0;
     if (warm.c->warm(&preload, 1, error) != 1) throw std::logic_error(error);
@@ -128,8 +133,18 @@ void self_test() {
     incomplete.observe(0, 0, row);
     expect_failure([&] { incomplete.target(4); }, "missing prompt");
     expect_failure([&] { incomplete.observe(0, 2, row); }, "out-of-order");
-    row.expert_ids[1] = 1;
-    expect_failure([&] { incomplete.observe(0, 1, row); }, "duplicate");
+    // The first rank of each refused row is valid and must leave no stamp.
+    for (const auto &bad : {model::RouteSelection{2, {5, 5}}, model::RouteSelection{2, {5, 8}}})
+        expect_failure([&] { incomplete.observe(0, 1, bad); }, "bad or duplicate");
+    expect_failure([&] { incomplete.observe(0, 1, {1, {5}}); }, "out-of-order");
+    incomplete.observe(0, 1, {2, {3, 1}});
+    if (incomplete.target(4) != Keys{1, 2, 3} || incomplete.touches != 3) throw std::logic_error("refused row left a stamp");
+
+    Shadow(32768, 40, 256, 8);
+    expect_failure([] { Shadow(32769, 40, 256, 8); }, "unsupported shadow");
+    expect_failure([] { Shadow(32768, 41, 256, 8); }, "unsupported shadow");
+    expect_failure([] { Shadow(32768, 40, 257, 8); }, "unsupported shadow");
+    expect_failure([] { Shadow(32768, 40, 256, 9); }, "unsupported shadow");
 }
 
 struct Options {

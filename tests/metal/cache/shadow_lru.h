@@ -37,10 +37,12 @@ public:
             throw std::invalid_argument("incomplete or out-of-order prompt");
         constexpr auto width = model::kForwardWidth;
         const auto base = (pos / width * layers + layer) * width * ranks;
-        for (uint32_t r = 0; r < ranks; ++r) {
-            const auto *ids = row.expert_ids;
+        const auto *ids = row.expert_ids;
+        // Check every rank before stamping. A refused row leaves no key behind.
+        for (uint32_t r = 0; r < ranks; ++r)
             if (ids[r] >= experts || std::find(ids, ids + r, ids[r]) != ids + r)
                 throw std::invalid_argument("bad or duplicate ranked expert");
+        for (uint32_t r = 0; r < ranks; ++r) {
             // A chunk acquires a key at its first (column, rank) only.
             // The absolute tile index is independent of layer span splits.
             auto &last = stamp[layer * experts + ids[r]];

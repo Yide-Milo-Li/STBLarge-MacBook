@@ -8,7 +8,8 @@ step. [Boundary recency](prefill-retention.md) moves only resident keys.
 Restoring missing keys costs reads.
 At 4,608 slots the two 4,096-position examples below needed 1,768 and 589
 extra loads. The second example already cost more than chunked before
-alignment.
+alignment. In all ten rows below, the reload cost more reads than it saved
+over the next 256 decode steps.
 
 ## Reproduce the comparison
 
@@ -136,6 +137,18 @@ the final resident order.
 | 8193 | 0.80 | 4608 | 187732 | 104584 | 106661 | 2077 | 7139 | 999 | 2869 / 2960 | 3366 / 2960 |
 | 32768 | 0.95 | 4096 | 127653 | 197668 | 198365 | 697 | 7495 | 3793 | 492 / 518 | 535 / 534 |
 
+Counting prefill and both decode windows, alignment added between 526 and
+1,583 misses to the plain layer arm in every row. In the six rows with
+reuse 0.50 or 0.80, the layer arm reached the exact chunked order by itself
+within the first 128 steps. Its later misses are identical, so a longer
+continuation cannot repay the reload there. In the four 0.95 rows the two
+orders still differed after 256 steps.
+
+Matching chunked can also make decode worse. The ten-position test below
+has a second continuation that alternates keys 4 and 6. The layer arm
+misses neither in the first window. The aligned arm has just evicted both
+and misses twice, for four more reads in total.
+
 All four 0.95 rows cost more reads than chunked. A ten-position test
 shows how the handoff alone can reverse a gain. With 16 slots, layer
 prefill missed 18 times and chunked missed 19 times. Alignment evicted
@@ -171,6 +184,8 @@ prefetch, overlapping leases, concurrent cache users and preload are
 outside this model. Capacity must cover two forward unions and stay
 below the full catalog.
 
+The shadow checks a whole row before recording any of it, so a refused
+row leaves no stamp.
 A busy, quarantined or failed cache cannot enter alignment. A failed
 acquire, wait, allocation or generation check aborts the run. The host
 releases any acquired lease and discards the cache, since a partial
