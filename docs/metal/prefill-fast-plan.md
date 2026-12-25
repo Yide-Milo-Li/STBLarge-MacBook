@@ -35,9 +35,10 @@ make -C stbl/metal/engine CXX=g++ -f Makefile -f ../../../tests/metal/decode/pre
 
 The [differential test](../../tests/metal/decode/test_prefill_fast_plan.cpp)
 compares callback boundaries, groups, lease splits and every job with the
-reference. It also checks malformed routes, callback failures and reuse
-with allocations disabled. To exercise real cache ownership on a converted
-four-layer fixture, set `CKPT` to its absolute path and run on Apple Silicon.
+reference. It also checks malformed routes, residents of other layers,
+callback failures and reuse with allocations disabled. To exercise real
+cache ownership on a converted four-layer fixture, set `CKPT` to its
+absolute path and run on Apple Silicon.
 
 ```sh
 STBL_METAL_PREFILL_FAST_PLAN=1 make -C stbl/metal/engine CKPT="$CKPT" \
@@ -62,5 +63,11 @@ callback without issuing reads.
 Across three WSL runs with 776 positions, 50% resident probability and skewed
 routes, sequential medians ranged from 49.15 to 61.20 µs for the reference
 and from 20.90 to 31.72 µs for the experiment. Host load was uncontrolled.
+
+A 4,096-position prompt at the default 64 MiB budget needs six spans, or
+240 plans over 40 layers. Saving about 28 µs on each would take roughly 7 ms
+off a prompt whose layer pass took [about 84 s](device-prefill.md#m5-pro-span-measurements)
+on the M5 Pro. That is far below the spread between repeated runs.
+
 Native Metal correctness, prompt latency and
 [both decode windows](prefill-qualification.md) still need device checks.
