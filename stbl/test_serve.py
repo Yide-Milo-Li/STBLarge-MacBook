@@ -5916,9 +5916,9 @@ def check_spill(ckpt):
     want, how_ref, _, _ = go(0.5)
     tiny = 1500 / 2**30  # room for one conversation's state
     got, how, spilled, e = go(tiny, disk=1 << 20)
-    files = sorted(os.listdir(e.store.spill.dir))  # c1's read back and removed; c2's written when c1 took the room
-    say("spill.resumed", spilled and how == "resumed" and got == want and e.store.spill.counts["spill_loads"] == 1 and len(files) == 1
-        and e.store.get("c2").disk is not None and e.store.spill.used == e.store.get("c2").disk[1],
+    files, c2 = sorted(os.listdir(e.store.spill.dir)), e.store.get("c2")  # c1's removed, its state read back; c2's two written before
+    say("spill.resumed", spilled and how == "resumed" and got == want and e.store.spill.counts["spill_loads"] == 1 and len(files) == 2
+        and c2.disk and c2.ckpt_disk and e.store.spill.used == c2.disk[1] + c2.ckpt_disk[1],
         f"spilled {spilled}, then {how!r} (with room: {how_ref!r}), ids equal {got == want}, counts {e.store.spill.counts}, files {files}")
     got2, how2, sp2, e2 = go(tiny, disk=16)
     say("spill.past_disk_budget", sp2 is False and how2 != "resumed" and got2 == want and e2.store.spill.used == 0,
@@ -5938,6 +5938,171 @@ def check_spill(ckpt):
         dflt = [serve.session_disk(None, 1), serve.session_disk(None, 4), serve.session_disk(0.0, 1), serve.session_disk(2.0, 4)]
     say("spill.default", dflt[0] == (16.0, None) and dflt[1] == (0.0, None) and dflt[2] == (0.0, None) and dflt[3][1] is not None
         and len(lines) == 1 and "--parallel N" in lines[0], f"unset: {dflt[0]}, unset with --parallel 4: {dflt[1]} ({lines}), 0: {dflt[2]}, 2 with --parallel 4: {dflt[3]}")
+
+
+def check_spill_switch(ckpt):
+    """Conversations longer than the memory budget, switched between (serve --session-disk-gib): the one left is on disk, its
+    checkpoint and its state one after the other, before the other one is read back: never two saved states in memory at once;
+    the one that comes back goes on from its state or from its checkpoint, the ids those of the whole prompt fed."""
+    import weakref
+    from unittest import mock
+
+    import serve
+    import session_files
+    user = lambda t: {"role": "user", "content": t}  # noqa: E731
+
+    class Talk:
+        """An engine with the budgets given (bytes), and the most saved states alive at once."""
+
+        def __init__(self, budget=64, disk=1 << 20):
+            e = self.e = make_engine(ckpt, budget_gib=budget / 2**30, prefix_min=10**6)
+            self.spill = e.store.spill = session_files.Spill(os.path.join(tempfile.mkdtemp(prefix="stbl-test-switch-"), "sessions"), disk)
+            self.live, self.most, self.msgs = [], 0, {}
+            save, read = e.save_state, np.fromfile
+            e.save_state = lambda: self.seen(save())
+            self.read = lambda *a, **k: self.seen(read(*a, **k))
+
+        def seen(self, buf):
+            self.live = [r for r in self.live if r() is not None] + [weakref.ref(buf)]
+            self.most = max(self.most, len(self.live))
+            return buf
+
+        def say(self, sid, msg, text=None, back=("content",)):
+            """One turn of sid in thinking mode, answered text (None: the model's own answer); back: what the client sends back of the
+            answer. (stats, whether the ids are those of the whole prompt fed to a new engine)"""
+            m = self.msgs.get(sid, [SYS]) + [msg]
+            req = {"messages": m, "max_tokens": 200 if text else 24, "thinking_mode": "thinking", "tools": TOOLS}
+            script(self.e, text)
+            with mock.patch.object(np, "fromfile", self.read):
+                o, st = self.e.chat(dict(req), sid, None)
+            script(self.e, None)
+            a = self.e.parse(o, "thinking", TOOLS)
+            self.msgs[sid] = m + [{"role": "assistant", **{k: a[k] for k in back if a.get(k)}}]
+            return st, text is not None or o == fresh_ids(ckpt, req)
+
+        def files(self):
+            return sorted(os.listdir(self.spill.dir))
+
+    def there_and_back(t, rounds=2):
+        hows = []
+        for sid in "ab":
+            t.say(sid, user(f"a long question of {sid} " * 8), "hmm\n</think>\n\nAn answer.")
+        for i in range(rounds):
+            for sid in "ab":
+                st, same = t.say(sid, user(f"question {i}"))
+                n = len(t.e.tok.encode(t.e.enc(t.e.with_tools(t.msgs[sid][:-1], TOOLS)[0], "thinking")))
+                hows.append((st["how"], same, st["prefill_tokens"] < 120 < n and st["cached_tokens"] + st["prefill_tokens"] == n))
+        return hows
+    t = Talk()
+    hows = there_and_back(t)
+    say("switch.one_copy", t.most == 1 and all(h == ("resumed at checkpoint", True, True) for h in hows) and len(t.files()) == 2,
+        f"two conversations past the budget, there and back twice: at most {t.most} saved states in memory, {hows[0]}, on disk {len(t.files())} files")
+    t = Talk(budget=9000)  # room for one of a conversation's two, not for both: neither stays
+    there_and_back(t, 1)
+    size = t.e.store.get("a").disk[1]
+    say("switch.one_of_two_fits", size < 9000 < 2 * size and t.most == 1 and len(t.files()) == 2 and t.e.store.get("a").ckpt_disk, f"a state of {size} bytes, budget 9000: at most {t.most} in memory, {len(t.files())} files")
+    t = Talk(budget=9000)
+    t.e.store.to_disk = lambda old, keep, room, real=t.e.store.to_disk: 0 if old.state is not None and old is t.e.cur else real(old, keep, room)
+    there_and_back(t, 1)
+    caught("switch.state_stays", t.most == 2, f"the state that fits kept in memory: {t.most} at once")
+    t = Talk()
+    real = t.e.store.trim
+    t.e.store.trim = lambda keep, room=None: 0 if room is not None else real(keep)  # only after the other one is loaded
+    there_and_back(t)
+    caught("switch.trim_after_load", t.most == 3, f"the one left let go of after the other is loaded: {t.most} saved states at once")
+
+    call = "hmm\n</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nIrvine\n</parameter>\n</function>\n</tool_call>"
+    def tool_back(t):
+        t.say("a", user("the weather? " * 20), call, ("reasoning_content", "content", "tool_calls"))
+        t.say("b", user("something else"))
+        n = len(t.files())
+        return n, *t.say("a", {"role": "tool", "tool_call_id": t.msgs["a"][-1]["tool_calls"][0]["id"], "content": "20 C"})
+    t = Talk()
+    n, st, same = tool_back(t)
+    say("switch.tool_result", n == 2 and st["how"] == "resumed" and same and st["prefill_tokens"] < 80 and t.e.store.get("a").disk is None
+        and t.e.store.get("a").ckpt_disk is None and len(t.files()) == 2 and t.spill.used == sum(os.path.getsize(os.path.join(t.spill.dir, f)) for f in t.files()),
+        f"{n} files, a tool result: {st['how']!r}, fed {st['prefill_tokens']}, then {len(t.files())} files (the other conversation's)")
+
+    def plain_back(t, lose=lambda t: None):
+        t.say("a", user("a long question " * 20))
+        t.say("b", user("something else"))
+        lose(t)
+        return t.say("a", user("and then?"))
+    t = Talk()
+    st, same = plain_back(t, lambda t: t.spill.forget(t.e.store.get("a"), ("ckpt_disk",)))
+    caught("switch.without_checkpoint", st["how"].startswith("fresh") and same, f"no checkpoint on disk, a plain question: {st['how']!r}")
+
+    t = Talk()
+    for i in range(10):
+        t.say("a", user(f"question {i} " * 9))
+    say("switch.same_conversation", t.spill.counts["spilled"] == 0 and not t.files() and t.most == 1, f"ten turns of one conversation: {t.spill.counts}, {t.files()}")
+    t.say("b", user("something else"))
+    caught("switch.leaving_writes", t.spill.counts["spilled"] == 2, f"then another one: {t.spill.counts}")
+    t = Talk(budget=1 << 20)
+    hows = there_and_back(t)
+    say("switch.within_budget", t.spill.counts["spilled"] == 0 and all(h[:2] == ("resumed at checkpoint", True) for h in hows), f"room for both: {t.spill.counts}, {hows[0]}")
+    t = Talk(budget=1 << 20)
+    t.e.store.budget = 64
+    there_and_back(t)
+    caught("switch.past_budget", t.spill.counts["spilled"] > 0, f"no room: {t.spill.counts}")
+
+    t = Talk()  # the disk's room: checkpoints go first, then the least recently used conversation
+    t.say("a", user("a long question " * 20))
+    t.say("b", user("another long question " * 20))
+    a = t.e.store.get("a")
+    t.spill.budget = t.spill.used + t.e.lib.stbl_state_size(t.e.m) // 2  # a's two, and not one more
+    t.say("c", user("a third"))
+    b = t.e.store.get("b")
+    first = (a.ckpt_disk, bool(a.disk), b.ckpt_disk, bool(b.disk), t.spill.used <= t.spill.budget)
+    t.spill.budget = t.spill.used
+    t.say("d", user("a fourth"))
+    say("switch.disk_full", first == (None, True, None, True, True) and t.e.store.get("a") is None and t.e.store.get("b") is b and t.e.store.get("c").disk
+        and t.spill.used <= t.spill.budget and len(t.files()) == 2, f"a's checkpoint, a's state, b's checkpoint, b's state, within the room: {first}; then a dropped, {len(t.files())} files")
+    t = Talk(disk=1 << 20)
+    plain_back(t)
+    caught("switch.disk_not_full", len(t.files()) == 2 and t.e.store.get("b").ckpt_disk is not None, f"with room the checkpoint is kept: {t.files()}")
+
+    def full(*a):
+        raise OSError(28, "No space left on device")
+    t = Talk()
+    with mock.patch.object(os, "fsync", full):
+        st, same = plain_back(t)
+    say("switch.write_fails", st["how"].startswith("fresh") and same and not t.files() and t.spill.used == 0, f"{st['how']!r}, ids equal {same}, files {t.files()}, counted {t.spill.used}")
+    t = Talk()
+    with mock.patch.object(os, "fsync", full), mock.patch.object(session_files.Spill, "put", lambda self, buf: full()):
+        caught("switch.write_raises", "No space" in str(run(lambda: plain_back(t))), "an error of the drive not caught reaches the request")
+    gone = lambda t: os.remove(t.e.store.get("a").ckpt_disk[0])  # noqa: E731
+    t = Talk()
+    st, same = plain_back(t, gone)
+    say("switch.checkpoint_gone", same and st["cached_tokens"] == 0 and t.spill.counts["spill_lost"] == 1 and t.e.store.get("a").disk is None and len(t.files()) == 2,
+        f"its file removed: cached {st['cached_tokens']}, ids equal {same}, {t.spill.counts}")
+    t = Talk()
+    with mock.patch.object(session_files.Spill, "take", lambda self, sess, at=False: np.fromfile(sess.ckpt_disk[0], np.uint8)):
+        caught("switch.gone_not_looked_at", "No such file" in str(run(lambda: plain_back(t, gone))), "read without a look whether it is there: an error")
+
+    for both in (True, False):
+        t = Talk()
+        t.say("a", user("a long question " * 20))
+        t.say("b", user("something else"))
+        n, real = len(t.files()), t.spill.forget
+        if not both:
+            t.spill.forget = lambda sess: real(sess, ("disk",))
+        t.e.drop("a")
+        ok = n == 2 and not t.files() and t.spill.used == 0
+        (say if both else caught)("switch.dropped" if both else "switch.dropped_state_only", ok is both, f"{n} files, dropped: {t.files()}, counted {t.spill.used}")
+    root = os.path.join(tempfile.mkdtemp(prefix="stbl-test-switch-gone-"), "sessions")
+    t = Talk()
+    t.say("a", user("a long question " * 20))
+    t.say("b", user("something else"))
+    os.makedirs(root)
+    os.rename(t.spill.dir, os.path.join(root, "999999999"))  # (a process id no process has)
+    n = len(os.listdir(os.path.join(root, "999999999")))
+    sp = session_files.Spill(root, 1 << 20)
+    say("switch.restart", n == 2 and sp.cleared[0] == 2 and os.listdir(root) == [str(os.getpid())] and not os.listdir(sp.dir), f"{n} files of a gone process, at start {sp.cleared} removed")
+    os.makedirs(os.path.join(root, str(os.getppid())))
+    open(os.path.join(root, str(os.getppid()), "1.state"), "wb").write(b"x")
+    session_files.Spill(root, 1 << 20)
+    caught("switch.restart_running", os.path.exists(os.path.join(root, str(os.getppid()), "1.state")), "a running process's files stay")
 
 
 def flip_token_byte(path):
@@ -6071,7 +6236,7 @@ def main():
               "resume_models": check_resume_models, "session_files": check_session_files,
               "mid_system": check_mid_system,
               "queue": check_queue, "stream_end": check_stream_end, "native_ids": check_native_ids,
-              "prefix_disk": check_prefix_disk, "prefix_fp": check_prefix_fp, "prune": check_prune, "spill": check_spill,
+              "prefix_disk": check_prefix_disk, "prefix_fp": check_prefix_fp, "prune": check_prune, "spill": check_spill, "spill_switch": check_spill_switch,
               "sums": check_checksums}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():

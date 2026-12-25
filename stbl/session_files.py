@@ -123,11 +123,11 @@ def prune_prefixes(root, model, fp, lib_md5):
 
 
 class Spill:
-    """Sessions past the memory budget on disk instead of dropped (serve --session-disk-gib): a session's state is written to
-    <dir>/<n>.state and read back (then removed) when the conversation goes on; at most `budget` bytes on disk, the least recently
-    used session past it dropped as before. dir is this process's own (<state dir>/sessions/<pid>); at start the directories of
-    processes no longer running are emptied (their *.state files) and removed; cleared: (states removed, their bytes), for the
-    line serve prints."""
+    """Sessions past the memory budget on disk instead of dropped (serve --session-disk-gib): a session's checkpoint and its state are
+    each written to a <dir>/<n>.state, and the one the conversation goes on from is read back (then both are removed); at most
+    `budget` bytes on disk: past it the checkpoints go first, then the least recently used session (Sessions.to_disk). dir is
+    this process's own (<state dir>/sessions/<pid>); at start the directories of processes no longer running are emptied (their
+    *.state files) and removed; cleared: (states removed, their bytes), for the line serve prints."""
 
     def __init__(self, root, budget):
         self.dir, self.budget, self.used, self.n = os.path.join(root, str(os.getpid())), budget, 0, 0
@@ -147,43 +147,54 @@ class Spill:
                     pass
         os.makedirs(self.dir, exist_ok=True)
 
-    def put(self, sess):
-        """sess.state to disk (sess.disk = (path, bytes)); False when it cannot be written (then dropped as before)."""
+    def put(self, buf):
+        """A state to disk: its (path, bytes), or None when it cannot be written. On the drive when this returns, and out of the page
+        cache: what the caller lets go of is free memory, not pages still to be written."""
         self.n += 1
         path = os.path.join(self.dir, f"{self.n}.state")
         try:
-            sess.state.tofile(path + ".part")
+            with open(path + ".part", "wb") as f:
+                buf.tofile(f)
+                f.flush()
+                os.fsync(f.fileno())
+                if hasattr(os, "posix_fadvise"):
+                    os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
             os.replace(path + ".part", path)
         except OSError:
-            return False
-        sess.disk = (path, int(sess.state.nbytes))
-        self.used += sess.disk[1]
+            try:
+                os.remove(path + ".part")
+            except OSError:
+                pass
+            return None
+        self.used += int(buf.nbytes)
         self.counts["spilled"] += 1
-        return True
+        return path, int(buf.nbytes)
 
-    def take(self, sess):
-        """sess's state read back (its file removed), or None when it is gone or of another size."""
-        path, nbytes = sess.disk
+    def take(self, sess, at_checkpoint=False):
+        """sess's state (its checkpoint's) read back, both its files removed, or None when it is gone or of another size."""
+        path, nbytes = sess.ckpt_disk if at_checkpoint else sess.disk
         try:
             buf = np.fromfile(path, np.uint8)
         except OSError:
             buf = None
-        self.forget(sess)  # (removes the file)
+        self.forget(sess)  # (removes the files)
         if buf is None or buf.nbytes != nbytes:
             self.counts["spill_lost"] += 1
             return None
         self.counts["spill_loads"] += 1
         return buf
 
-    def forget(self, sess):
-        """sess's file no longer counted (and removed when it is still there)."""
-        if getattr(sess, "disk", None):
-            path, nbytes = sess.disk
-            sess.disk, self.used = None, self.used - nbytes
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+    def forget(self, sess, which=("disk", "ckpt_disk")):
+        """sess's files no longer counted (and removed when they are still there)."""
+        for k in which:
+            if getattr(sess, k, None):
+                path, nbytes = getattr(sess, k)
+                setattr(sess, k, None)
+                self.used -= nbytes
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
 
 
 def alive(pid):

@@ -39,8 +39,9 @@ the state where its prompt's history ends (before the generation prompt), so a r
 other than the model's tokens (without its reasoning, tool calls written anew, a cut answer stripped) goes on from there:
 only that answer as the template renders it and the new messages are fed. Any other request starts over. Idle sessions are
 saved to host memory (stbl_state_save) and the least recently used are dropped when their states and checkpoints pass
---session-budget-gib (with --session-disk-gib G, by default 16: their states go to disk in --state-dir instead, up to G GiB,
-and are read back when the conversation goes on; 0, and with --parallel N: dropped). Prefix reuse: a new conversation whose first message is a system message (with its tools) restores a
+--session-budget-gib (with --session-disk-gib G, by default 16: their states and checkpoints go to disk in --state-dir instead, up to
+G GiB, one at a time and before another conversation's state is loaded, and the one a conversation goes on from is read back;
+0, and with --parallel N: dropped). Prefix reuse: a new conversation whose first message is a system message (with its tools) restores a
 saved state of exactly that prefix (made the first time it is seen, kept across restarts in --state-dir), so only the rest is
 prefilled; the state after a prefix is bit for bit the same as when prefilling the whole prompt, so is the output. A saved
 state belongs to its engine build, its checkpoint's weights and config, and the engine switches (STBL_* variables) it was made
@@ -217,14 +218,15 @@ class Session:
     state at the end of its last prompt's history (before the generation prompt), of the tokens ckpt_ids (None: none); marks
     (--message-checkpoints): saved states at earlier message boundaries, [(tokens, state, imgs)] shortest first. imgs /
     ckpt_imgs (and a mark's imgs): the images among hist / ckpt_ids (a mark's tokens), spans (slot, n, key, grid) in slot order
-    (vision_serve.py). disk: (path, bytes) of its state on disk (--session-disk-gib; state None then), else None."""
+    (vision_serve.py). disk, ckpt_disk: (path, bytes) of its state and of its checkpoint on disk (--session-disk-gib; state, ckpt
+    None then), else None."""
 
     def __init__(self, sid):
         self.sid, self.msgs, self.tools, self.think = sid, None, None, "chat"
         self.pending, self.state, self.turns, self.hist = [], None, 0, array("i")
         self.ckpt, self.ckpt_ids, self.marks = None, array("i"), []
         self.imgs, self.ckpt_imgs = [], []
-        self.disk = None
+        self.disk = self.ckpt_disk = None
 
 
 class Sessions:
@@ -268,7 +270,7 @@ class Sessions:
             if s.pending and n_best < n <= len(ids) and ids[:n] == s.hist and same(s.imgs, n):
                 best, n_best, at = s, n, False
             n = len(s.ckpt_ids)
-            if s.ckpt is not None and n_best < n < len(ids) and ids[:n] == s.ckpt_ids and same(s.ckpt_imgs, n):
+            if (s.ckpt is not None or s.ckpt_disk) and n_best < n < len(ids) and ids[:n] == s.ckpt_ids and same(s.ckpt_imgs, n):
                 best, n_best, at = s, n, True
             for mk in s.marks:
                 n = len(mk[0])
@@ -281,38 +283,60 @@ class Sessions:
                 + sum(s.ckpt.nbytes for s in self.items.values() if s.ckpt is not None) + sum(p.nbytes for p in self.prefixes.values())
                 + sum(mk[1].nbytes for s in self.items.values() for mk in s.marks))
 
-    def trim(self, keep):
+    def to_disk(self, old, keep, room):
+        """old's checkpoint, then its state, from memory to disk, each let go before the next (one that cannot be kept there: the
+        checkpoint is lost, with the state the session). Past the disk budget the other checkpoints go first, then, for a state, the
+        least recently used sessions; never keep's. room: bytes of old's state still to be saved. Returns how many sessions it
+        dropped."""
+        dropped = 0
+        for k, at in (("ckpt", "ckpt_disk"), ("state", "disk")):
+            if getattr(old, k) is None:
+                continue
+            need = getattr(old, k).nbytes + (0 if k == "state" else room if old.state is None else old.state.nbytes)
+            while self.spill.used + need > self.spill.budget:
+                far = next((s for s in self.items.values() if s.ckpt_disk and s is not keep), None)
+                if far is not None:
+                    self.spill.forget(far, ("ckpt_disk",))
+                    continue
+                far = next((s for s in self.items.values() if s.disk and s is not keep), None) if k == "state" else None
+                if far is None:
+                    break
+                self.pop(far.sid)
+                dropped += 1
+            if self.spill.used + need <= self.spill.budget:
+                setattr(old, at, self.spill.put(getattr(old, k)))
+            setattr(old, k, None)
+            if k == "state" and not old.disk:
+                self.pop(old.sid)
+                dropped += 1
+        return dropped
+
+    def trim(self, keep, room=0):
         """Drops the least recently used snapshots past max_prefixes; then, past the budget: message checkpoints (all of the least
         recently used session's that has any, `keep`'s last, its earliest first), then sessions (never `keep`) and snapshots;
-        returns how many sessions it dropped."""
+        returns how many sessions it dropped. room: bytes about to come (> 0: only the other sessions make way for them) or to go."""
         dropped = 0
         while len(self.prefixes) > self.max_prefixes:
             self.prefixes.popitem(last=False)
-        while self.stored_bytes() > self.budget:
+        while self.stored_bytes() + room > self.budget:
             mk = next((s for s in self.items.values() if s.marks and s is not keep), None)
             if mk is not None:
                 mk.marks = []
                 continue
-            if keep is not None and keep.marks:
+            if keep is not None and keep.marks and room <= 0:
                 keep.marks.pop(0)
                 continue
-            if self.spill:  # the least recently used session holding memory goes to disk, the one past the disk budget is dropped
+            if self.spill:  # the least recently used session holding memory goes to disk
                 old = next((s for s in self.items.values() if s is not keep and (s.state is not None or s.ckpt is not None)), None)
-                if old is not None and old.state is not None and self.spill.put(old):
-                    old.state, old.ckpt, old.ckpt_ids, old.ckpt_imgs = None, None, array("i"), []
-                    while self.spill.used > self.spill.budget:
-                        far = next((s for s in self.items.values() if s.disk and s is not keep), None)
-                        if far is None:
-                            break
-                        self.pop(far.sid)
-                        dropped += 1
+                if old is not None:
+                    dropped += self.to_disk(old, keep, room)
                     continue
             else:
                 old = next((s for s in self.items.values() if s is not keep), None)
             if old is not None:
                 self.pop(old.sid)
                 dropped += 1
-            elif self.prefixes:
+            elif self.prefixes and room <= 0:
                 self.prefixes.popitem(last=False)
             else:
                 break
@@ -1120,32 +1144,46 @@ class Engine:
         at_checkpoint: sess goes back to its checkpoint (its tokens after it and its saved state are dropped)."""
         if self.cur is sess and not at_checkpoint:
             return
+        spill = self.store.spill
         if self.cur is not None and self.cur is not sess and self.sessions.get(self.cur.sid) is self.cur:
+            if spill:  # past the budget the one left goes to disk before the other comes: its checkpoint, then its state
+                spill.forget(sess, ("disk",) if at_checkpoint else ("ckpt_disk",))  # (the file sess does not go on from)
+                gone, had = sess.state.nbytes if sess.state is not None else 0, self.cur.ckpt is not None  # (gone: let go of below)
+                self.counters["dropped"] += self.store.trim(sess, max(self.lib.stbl_state_size(self.m) - gone, 0))
             self.cur.state = self.save_state()
+            if spill:
+                if had and self.cur.ckpt is None:  # its checkpoint did not fit: neither copy stays
+                    self.counters["dropped"] += self.store.to_disk(self.cur, sess, 0)
+                self.counters["dropped"] += self.store.trim(sess, -gone)
         self.cur = None
         if isinstance(at_checkpoint, tuple):  # a message checkpoint (tokens, state, imgs)
             self.load_state(at_checkpoint[1])
             sess.state, sess.hist, sess.pending = None, array("i", at_checkpoint[0]), []
             sess.imgs = list(at_checkpoint[2])
-        elif at_checkpoint:
+        elif at_checkpoint and sess.ckpt is not None:
             self.load_state(sess.ckpt)
             sess.state, sess.hist, sess.pending = None, array("i", sess.ckpt_ids), []
             sess.imgs = list(sess.ckpt_imgs)
-        elif sess.state is not None:
+        elif sess.state is not None and not at_checkpoint:
             self.load_state(sess.state)
             sess.state = None
-        elif sess.disk:  # --session-disk-gib: its state from disk; gone (or refused): the conversation is fed whole again
-            buf = self.store.spill.take(sess)
+        elif sess.disk or at_checkpoint:  # --session-disk-gib: from disk; gone (or refused): the conversation is fed whole again
+            sess.state, buf = None, spill.take(sess, at_checkpoint)
             try:
                 if buf is None:
                     raise RuntimeError("its state file is gone")
                 self.load_state(buf)
+                if at_checkpoint:
+                    sess.hist, sess.pending, sess.imgs = array("i", sess.ckpt_ids), [], list(sess.ckpt_imgs)
             except RuntimeError as e:
                 log(f"{sess.sid}: state from disk not used ({e}): fed again")
                 self.lib.stbl_reset(self.m)
-                sess.hist, sess.pending = array("i"), []
+                sess.hist, sess.pending, sess.imgs = array("i"), [], []
+            buf = None
         else:
             self.lib.stbl_reset(self.m)
+        if spill:
+            spill.forget(sess)  # the copy it did not go on from
         if sess.imgs and self.vis is None:  # a conversation restored from its files (session_files.py) before any image request
             self.vis = model_registry.vision_module(CKPT).Images(CKPT, self.lib, self.m)
             getattr(self.vis, "set_ctx", lambda c: None)(self.ctx)  # the images' memory bounds (vision_mem.py)
