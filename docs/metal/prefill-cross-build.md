@@ -18,7 +18,11 @@ Keep the order A, B, B, A in each session.
 For native timing use a quiet Apple Silicon Mac on AC and clean checkouts.
 Build and install each ordinary Metal library in its own tree using the
 same compiler and flags. Record the full commit and library SHA-256 at
-build time. Use these arguments with the capture script.
+build time, and rebuild after moving a checkout to another commit. The
+runner rejects a library whose opt-in prefill variables differ from those
+in its own sources. That catches the two example libraries swapped or left
+stale. Between commits with the same variables, only the digest recorded at
+build time can. Use these arguments with the capture script.
 
 | Arguments | Value |
 | --- | --- |
@@ -53,9 +57,13 @@ The other entries use serial CRC.
 
 A 32K comparison of policies 2 and 3 gives `ineligible` even if the
 predictions agree. Inspect `cache.expected`, `cache.observed` and
-`cache.reasons`. Run the fixed-capacity comparison separately. The
-checker withholds timing comparisons whenever effective slots or CRC
-differ between builds or disagree with the requested settings.
+`cache.reasons`. The policy numbers in `cache.versions` are the ones you
+supplied. `cache.matching_versions` lists every policy that opens the
+observed cache at this context. Policies 2 and 3 both match through 16,384,
+so a short context cannot tell which one a build has. Run the
+fixed-capacity comparison separately. The checker withholds timing
+comparisons whenever effective slots or CRC differ between builds or
+disagree with the requested settings.
 
 ## Reproduce the CPU check
 
@@ -131,8 +139,12 @@ separate revision under `builds`.
 Keep the manifest, ID files, attempts, logs, raw worker JSON and completion
 hashes together. Redirect reports outside both directories. A flagged or
 failed worker stops capture. Preserve its directory and start a fresh
-sequence. The checker rejects incomplete, overlapping and reused sessions,
-including copied decode windows with new wall times or rebased counters.
+sequence. The checker rejects incomplete, overlapping and reused sessions.
+It also compares the engine timers of every prefill and decode window with
+all others in both sessions. Two intervals that share three timers to the
+nanosecond count as one measurement, even after changing the wall time,
+hits and misses, one or two timers or the cumulative counters. An archive
+with every timer rewritten still looks like a new measurement.
 
 Each MTP group reports individual runs and separate comparisons for each
 ABBA and the pool. The [noise rule](prefill-qualification.md#read-the-verdict)
@@ -150,7 +162,9 @@ exits 1. Usage errors exit 2. A successful capture of one clean session
 exits 0 so a script can collect the repeat.
 
 A result covers only the supplied case. Check `coverage.native_cases`
-and `coverage.missing_repeated_cases`. Repeat both mixes and both MTP
+and `coverage.missing_repeated_cases`. A `capacity` of zero there means a
+default open. A fixed-capacity run never closes one of those cases, even if
+the default has the same slots. Repeat both mixes and both MTP
 modes at 4096/8192, 8192/16384 and 8192/32768 input/context separately.
 The checker always leaves `default_qualified` false. The unmodified
 [project checks](../../CONTRIBUTING.md), full-context capacity, application

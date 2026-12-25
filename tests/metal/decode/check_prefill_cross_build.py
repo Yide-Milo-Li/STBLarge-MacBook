@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -20,6 +21,20 @@ from prefill_evidence import Contaminated, Incomplete, clean, read
 import prefill_hybrid as hybrid
 from prefill_qualification import comparison
 import run_suite_session as suite
+
+
+# Slots of a zero-slot open on the 48 GiB M5 Pro, through 16,384 positions and above.
+DEFAULTS = {1: (5120, 4096), 2: (4608, 4096), 3: (4608, 3840)}
+
+
+def copied(a, b):
+    """Whether two intervals share most of their engine timers to the nanosecond.
+
+    Lookups and misses can repeat in separate runs. Three independent timers cannot, so an edited
+    counter, wall time or single timer does not turn a copy into a new measurement. A small tolerance
+    absorbs the rounding of rebased cumulative snapshots."""
+    shared = sum(i in b and math.isclose(t, b[i], rel_tol=0, abs_tol=1e-9) for i, t in a.items())
+    return shared >= min(3, len(a), len(b))
 
 
 def validate_builds(m, fixture):
@@ -103,6 +118,7 @@ class Session(abba.Session):
         self.fixture = m["input"]["source"] == "fixture"
         self.n, self.model, self.config = m["input"]["count"], m["model"], m["config"]
         self.pids, self.measurements, self.decode_windows = set(), set(), set()
+        self.intervals = []
         self.parity, self.routes, self.rows = {}, {}, []
         self.last, self.opened = None, {}
         if not self.fixture:
@@ -157,25 +173,25 @@ class Session(abba.Session):
     def check_cold(self, row):
         super().check_cold(row)
         if not self.fixture:
-            # A cold prefill starts from zero, so its counters need no rebasing tolerance.
-            key = suite.digest(row["calls"][0]["delta"])
-            require(key not in self.measurements, "duplicate prefill measurement")
-            self.measurements.add(key)
+            for name, part in (("prefill", row["calls"][0]), *((w, row[w]) for w in WINDOWS)):
+                timers = {i: t for i, t in enumerate(part["delta"]["seconds"]) if t}
+                self.independent(f"{name} in worker {row['seq']}", timers)
+
+    def independent(self, where, timers):
+        for other, seen in self.intervals:
+            require(not copied(timers, seen), f"duplicate measurement, {where} repeats {other}")
+        self.intervals.append((where, timers))
 
 
 def policy(m, opened):
     """Keep the historical defaults explicit even when the current checkout changes its policy."""
     host, cfg = m["host"], m["config"]
     m5 = host["chip"] == "Apple M5 Pro"
+    small = m5 and host["memory_bytes"] == 48 << 30
+    defaults = {v: pair[cfg["context"] > 16384] if small else 5120 for v, pair in DEFAULTS.items()}
     expected, reasons = {}, []
     for side, version in m["policies"].items():
-        slots = cfg["capacity"]
-        if not slots:
-            if m5 and host["memory_bytes"] == 48 << 30:
-                short, long = {1: (5120, 4096), 2: (4608, 4096), 3: (4608, 3840)}[version]
-                slots = short if cfg["context"] <= 16384 else long
-            else:
-                slots = 5120
+        slots = cfg["capacity"] or defaults[version]
         parallel = int(m5 and slots in (2048, 5120))
         expected[side] = dict(slots=slots, parallel_crc=parallel)
         if any(opened[side][k] != value for k, value in expected[side].items()):
@@ -183,7 +199,10 @@ def policy(m, opened):
     for key in ("slots", "parallel_crc"):
         if opened["A"][key] != opened["B"][key]:
             reasons.append(f"different effective {key}")
-    return dict(mode="fixed" if cfg["capacity"] else "default", versions=m["policies"],
+    # The supplied number is only a label where several policies open the same cache.
+    matching = {side: [] if cfg["capacity"] else [v for v, slots in defaults.items() if slots == opened[side]["slots"]]
+                for side in opened}
+    return dict(mode="fixed" if cfg["capacity"] else "default", versions=m["policies"], matching_versions=matching,
                 expected=expected, observed=opened, reasons=reasons)
 
 
@@ -202,10 +221,12 @@ def assess(batch, n, mtp):
 
 
 def coverage(m, groups, repeated):
-    def case(mix, n, context, mtp):
-        return dict(mix=mix, n=n, context=context, mtp=mtp)
+    def case(mix, n, context, mtp, capacity=0):
+        # The matrix confirms default opens. A fixed capacity never exercises one, even with the same slots.
+        return dict(mix=mix, n=n, context=context, mtp=mtp, capacity=capacity)
 
-    observed = [case(m["input"]["source"], m["input"]["count"], m["config"]["context"], g["mtp"]) for g in groups]
+    cfg = m["config"]
+    observed = [case(m["input"]["source"], m["input"]["count"], cfg["context"], g["mtp"], cfg["capacity"]) for g in groups]
     matrix = [case(r["mix"], r["n"], r["context"], r["mtp"]) for r in cases.cases("confirm", 64)]
     return dict(native_cases=observed, missing_repeated_cases=[r for r in matrix if not repeated or r not in observed],
                 capacity_qualified=False, application_latency_measured=False, project_checks_verified=False)
@@ -226,6 +247,8 @@ def check(out, repeat=None, input_sha256=None, require_timing=False, **pins):
         other = Session(repeat).verify()
         abba.match(first, other)
         same(m["policies"], other.m["policies"], "changed policy between sessions")
+        for where, timers in other.intervals:
+            first.independent(f"repeat {where}", timers)
         sessions.append(other)
     cache = policy(m, first.opened)
     eligible = not first.fixture and not cache["reasons"]

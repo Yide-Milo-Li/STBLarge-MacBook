@@ -51,6 +51,17 @@ def environment(root, cfg, mtp, fixture):
     return dict(env, STBL_METAL_ROOT=str(root / "stbl"), **launch(cfg, mtp, fixture))
 
 
+def match_source(binary, model):
+    """Catch a library left over from another revision, or installed in the other checkout.
+
+    A clean tree says nothing about an untracked binary. Each opt-in prefill path is read by its own
+    variable, so the names compiled in must be those in the sources beside it."""
+    name = rb"STBL_METAL_PREFILL_[A-Z0-9_]+"
+    source = b"".join(p.read_bytes() for p in (model / "layer_prefill.cpp", *model.glob("prefill_*.h")))
+    expected = set(re.findall(b'"(%s)"' % name, source)) - {b"STBL_METAL_PREFILL_TRACE_FILE"}
+    require(set(re.findall(name, binary)) == expected, "library was not built from its own checkout")
+
+
 def fingerprint(root, lib, ckpt, fixture):
     """Resolve engine inputs from this build, never from the checkout running the harness."""
     stbl = root / "stbl"
@@ -67,6 +78,7 @@ def fingerprint(root, lib, ckpt, fixture):
     binary = lib.read_bytes()
     require(b"STBL_METAL_PREFILL_TRACE_FILE" not in binary and b"STBL_METAL_LAYER_PREFILL" in binary and
             (b"STBL_METAL_ANY_SHAPE" in binary) == fixture, "expected an ordinary library for this backend")
+    match_source(binary, model)
     shaders = {}
     for base in (stbl / "metal/compute", model):
         for path in sorted(base.glob("*.metal")):

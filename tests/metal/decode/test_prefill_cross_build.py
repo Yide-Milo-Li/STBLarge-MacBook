@@ -12,7 +12,19 @@ from unittest.mock import patch
 import check_prefill_cross_build as checker
 import prefill_cross_build as runner
 import run_suite_session as suite
-from test_prefill_hybrid_abba import Archive, EMPTY, HASH, HOST, clocks, health, retime
+from test_prefill_hybrid_abba import Archive, EMPTY, HASH, HOST, clocks, copy_samples, health, retime
+
+
+def samples(row):
+    return row["calls"][0], row["first"], row["steady"]
+
+
+def rebase(row):
+    """Rebuild the cumulative snapshots after a change to any interval's counters."""
+    previous = row["calls"][0]["before"]
+    for part in samples(row):
+        part["before"] = previous
+        previous = part["after"] = {k: [x + y for x, y in zip(previous[k], delta)] for k, delta in part["delta"].items()}
 
 
 class Capture(Archive):
@@ -59,6 +71,11 @@ class Capture(Archive):
                            output=dict(pos=len(self.ids), logits=HASH, state=image, token=1, **more))
             else:
                 self.cold(row)
+                for j, part in enumerate(samples(row)):
+                    # Five timers advance on a device. Exact binary fractions keep them distinct and additive.
+                    unit = ((serial * 1000 + i) * 3 + j) / 2**20
+                    part["delta"]["seconds"] = [0, .125 + unit, 0, .25 + unit, .5 + unit, 1 + unit, 0, .0625 + unit, 0]
+                rebase(row)
             self.rows.append(row)
             self.attempts.append(dict(seq=i, job=job.copy(), host_before=HOST.copy(), host_after=HOST.copy(),
                                       busy_after=0, health=dict(health(), waited_for_quiet_seconds=61, seconds=240),
@@ -183,12 +200,28 @@ class CrossBuild(unittest.TestCase):
         b = Capture(2, capacity=3840, context=32768)
         result = checker.check(a.write(self.first), b.write(self.repeat))
         self.assertEqual((result["status"], result["cache"]["mode"]), ("no_regression_detected", "fixed"))
+        # A fixed capacity leaves the default case of the same length and context open.
+        a.m["input"]["count"] = 8192
+        self.assertEqual(len(checker.coverage(a.m, result["groups"], True)["missing_repeated_cases"]), 12)
+        a = Capture(capacity=3840, context=32768)
         a.cache("A", 4096, 0)
         self.reject(a, "ineligible")
         a.m["policies"]["B"] = 3
         self.reject(a)
         a = Capture(context=32768, policies=(3, 3))
         self.reject(a, "ineligible")  # Both opens are wrong even though their cache settings agree.
+
+    def test_policies_that_open_the_same_cache(self):
+        for context, policies, slots, matching in ((8192, (2, 3), 4608, [2, 3]), (32768, (1, 2), 4096, [1, 2]),
+                                                   (32768, (3, 3), 3840, [3]), (8192, (1, 1), 5120, [1])):
+            a = Capture(context=context, policies=policies)
+            for side in "AB":
+                a.cache(side, slots, int(slots == 5120))
+            result = checker.check(a.write(self.first))
+            self.assertEqual(result["status"], "single")
+            self.assertEqual(result["cache"]["matching_versions"], dict(A=matching, B=matching))
+        a = Capture(capacity=3840, context=32768)
+        self.assertEqual(checker.check(a.write(self.first))["cache"]["matching_versions"], dict(A=[], B=[]))
 
     def test_veto_by_window_by_session_and_pooled(self):
         for name, seconds, expected in (
@@ -216,11 +249,7 @@ class CrossBuild(unittest.TestCase):
             a, b = Capture(), Capture(2)
             source, row = (a if cross else b).rows[2], b.rows[3]
             row["first"]["delta"] = deepcopy(source["steady"]["delta"])
-            previous = row["calls"][0]["after"]
-            for part in (row["first"], row["steady"]):
-                part["before"] = previous
-                previous = part["after"] = {k: [x + y for x, y in zip(previous[k], delta)]
-                                            for k, delta in part["delta"].items()}
+            rebase(row)
             retime(row, "first", 11)
             with self.assertRaisesRegex(ValueError, "duplicate decode window"):
                 checker.check(a.write(self.first), b.write(self.repeat))
@@ -247,12 +276,47 @@ class CrossBuild(unittest.TestCase):
         shift = row["open_start"] - source["open_start"]
         for key in ("start", "end"):
             row["calls"][0][key] += shift
-        previous = row["calls"][0]["after"]
-        for part in (row["first"], row["steady"]):
-            part["before"] = previous
-            previous = part["after"] = {k: [x + y for x, y in zip(previous[k], delta)]
-                                        for k, delta in part["delta"].items()}
-        self.reject(a, reason="duplicate prefill")
+        rebase(row)
+        self.reject(a, reason="prefill in worker 3 repeats prefill in worker 2")
+
+    def test_edited_copies(self):
+        def miss(delta):
+            delta["main"][0] -= 1
+            delta["main"][1] += 1
+
+        def timers(delta):
+            for i in (3, 5):
+                delta["seconds"][i] += 1 / 1024
+
+        for edit in (miss, timers):
+            for name in ("calls", "first", "steady"):
+                a = Capture()
+                source, row = ((r["calls"][0] if name == "calls" else r[name])["delta"] for r in a.rows[2:4])
+                row.update(deepcopy(source))
+                edit(row)
+                rebase(a.rows[3])
+                with self.subTest(edit=edit.__name__, name=name):
+                    self.reject(a, reason="duplicate measurement")
+            # A new session ID, new clocks and one edit per interval do not make an independent repeat.
+            a, b = Capture(mtp="both"), Capture(2, mtp="both")
+            for source, row in zip(a.rows, b.rows):
+                if row["arm"] != "parity":
+                    copy_samples(source, row)
+                    for part in samples(row):
+                        edit(part["delta"])
+                    rebase(row)
+            self.assertEqual(checker.check(b.write(self.repeat))["status"], "single")
+            with self.assertRaisesRegex(ValueError, "duplicate measurement, repeat prefill in worker 2"):
+                checker.check(a.write(self.first), self.repeat)
+
+    def test_counters_can_repeat(self):
+        # Identical hits, misses and one coarse timer are plausible in honest runs.
+        a = Capture()
+        for part, source in zip(samples(a.rows[3]), samples(a.rows[2])):
+            part["delta"].update(main=source["delta"]["main"].copy())
+            part["delta"]["seconds"][1:4:2] = source["delta"]["seconds"][1:4:2]
+        rebase(a.rows[3])
+        self.assertEqual(checker.check(a.write(self.first))["status"], "single")
 
     def test_mtp_and_continuation(self):
         for key, value in (("steps", [[1, HASH], [1, EMPTY]]), ("drafts", [2] * 7), ("confidence", EMPTY)):
@@ -380,6 +444,21 @@ class CrossBuild(unittest.TestCase):
                 lib.write_bytes(b"STBL_METAL_LAYER_PREFILL " + marker)
                 with self.assertRaisesRegex(ValueError, "ordinary"):
                     runner.fingerprint(root, lib, ckpt, False)
+            # The baseline has one prefill option and the candidate has two. Neither accepts the other's library.
+            model = root / "stbl/models/qwen4_moe/metal"
+            old, new = b"STBL_METAL_PREFILL_PIPELINE\0", b"STBL_METAL_PREFILL_FAST_PLAN\0"
+            (model / "layer_prefill.cpp").write_bytes(b'getenv("STBL_METAL_PREFILL_PIPELINE")')
+            (model / "prefill_trace.h").write_bytes(b'getenv("STBL_METAL_PREFILL_TRACE_FILE")')
+            for names, header, good in ((old, b"", True), (old + new, b"", False), (b"", b"", False),
+                                        (old + new, b'getenv("STBL_METAL_PREFILL_FAST_PLAN")', True),
+                                        (old, b'getenv("STBL_METAL_PREFILL_FAST_PLAN")', False)):
+                (model / "prefill_fast_plan.h").write_bytes(header)
+                lib.write_bytes(b"STBL_METAL_LAYER_PREFILL\0" + names)
+                if good:
+                    self.assertEqual(runner.fingerprint(root, lib, ckpt, False)["library"], suite.sha256_file(lib))
+                else:
+                    with self.assertRaisesRegex(ValueError, "own checkout"):
+                        runner.fingerprint(root, lib, ckpt, False)
 
     def test_native_supervision(self):
         self.supervise()
