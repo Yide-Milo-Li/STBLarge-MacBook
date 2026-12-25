@@ -19,12 +19,16 @@ static void test_capacity() {
     caps.max_buffer_length_bytes = 30150672384ULL;
     assert(expert_capacity(caps, 1024, 0, 10240) == 4608);
     assert(expert_capacity(caps, 8192, 0, 10496) == 4608);
-    assert(expert_capacity(caps, 16384, 0, 10240) == 4608);
+    for (uint64_t total : {10240, 10496}) {  // MTP off and on
+        assert(expert_capacity(caps, 16384, 0, total) == 4608);
+        assert(expert_capacity(caps, 16385, 0, total) == 3840);
+        assert(expert_capacity(caps, 32768, 0, total) == 3840);
+        assert(expert_capacity(caps, 65536, 0, total) == 3840);
+        assert(expert_capacity(caps, 32768, 4096, total) == 4096);
+    }
     assert(expert_capacity(caps, 16384, 0, 160) == 160);
     assert(expert_capacity(caps, 8192, 5120, 10496) == 5120);
     assert(expert_capacity(caps, 8192, 4096, 10496) == 4096);
-    assert(expert_capacity(caps, 16385, 0, 10240) == 4096);
-    assert(expert_capacity(caps, 32768, 0, 10496) == 4096);
     assert(expert_capacity(caps, 32768, 5120, 10496) == 5120);
     assert(expert_capacity(caps, 32768, 2048, 10240) == 2048);
     assert(expert_capacity(caps, 32768, 0, 160) == 160);

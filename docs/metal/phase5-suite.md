@@ -4,9 +4,9 @@ The [session runner](../../tests/metal/decode/run_suite_session.py) compares dra
 
 ## 4,608 slots on the 48 GiB M5 Pro
 
-The [library default](phase5-capacity.md#verify-the-m5-pro-scan-offline) uses 4,608 slots through 16,384 positions and 4,096 above that. The choice came from two [training prompts](../../scripts/prompts_train.json), `code-c-1` and `en-story-2`, at an 8,192-position context on `60c1254`. Each size ran twice in opposite order with drafts off and on. The 4,608-slot runs beat the matching 4,096-slot runs in all eight cases. Both sizes had eight valid timings. At 5,120 slots, pageouts or compression flagged five of eight timings. Only that size used parallel CRC. In a separate standalone decoder test, one of two 4,608-slot runs recorded compression after warm-up.
+The [library default](phase5-capacity.md#verify-the-m5-pro-scan-offline) uses 4,608 slots through 16,384 positions and 3,840 above that. The short-context choice came from two [training prompts](../../scripts/prompts_train.json), `code-c-1` and `en-story-2`, at an 8,192-position context on `60c1254`. Each size ran twice in opposite order with drafts off and on. The 4,608-slot runs beat the matching 4,096-slot runs in all eight cases. Both sizes had eight valid timings. At 5,120 slots, pageouts or compression flagged five of eight timings. Only that size used parallel CRC. In a separate standalone decoder test, one of two 4,608-slot runs recorded compression after warm-up.
 
-The candidate `0f4659a4` then ran the unmodified suite with a 60-second VM preflight per cold process. Check 1 matched all 256 IDs and every FP32 logit across draft modes. The IDs and stored top-two arrays from all 34 speed runs matched `ab5826e` and `f0a7f9b`. Both speed checks passed strict timing.
+The candidate `0f4659a4` still used 4,096 slots above 16K. It ran the unmodified suite with a 60-second VM preflight per cold process. Check 1 matched all 256 IDs and every FP32 logit across draft modes. The IDs and stored top-two arrays from all 34 speed runs matched `ab5826e` and `f0a7f9b`. Both speed checks passed strict timing.
 
 | Check | Slots | Cold runs | Verified drafts | Drafts off, tok/s | Drafts on, tok/s |
 | --- | --- | ---: | ---: | ---: | ---: |

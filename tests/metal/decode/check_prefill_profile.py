@@ -10,6 +10,7 @@ from statistics import median
 import sys
 
 import capacity_probe
+from cache_policy import OTHER_SLOTS, PROFILE_POLICIES, m5_defaults, m5_pro_48g
 import run_suite_session as suite
 from draft_experiment_analysis import count, digest, number
 from prefill_arms import COALESCE, HOST_COUNTERS, HOST_PATHS, switches
@@ -267,18 +268,19 @@ def validate_attempt(out, manifest, seq, row):
     number(data["open_seconds"], positive=True)
     opened = data["opened"]
     slots = count(data["free"], 1)
-    require(data["backend"] == ("simulated" if mock else "metal") and data["slots_argument"] == (80 if mock else 0)
-            and data["ready"] == 0 and slots < model["experts"] * (model["layers"] + case["mtp"]),
+    require(data["backend"] == ("simulated" if mock else "metal") and count(data["slots_argument"]) == (80 if mock else 0)
+            and count(data["ready"]) == 0 and slots < model["experts"] * (model["layers"] + case["mtp"]),
             "wrong backend, slots argument or initial cache")
     require(opened, "missing effective settings")
     capacity_probe.validate_prefill(opened, case["n"], slots, 0)
     if mock:
         require(slots == 80, "wrong fixture capacity")
-    elif manifest["host"]["chip"] == "Apple M5 Pro" and manifest["host"]["memory_bytes"] == 48 << 30:
-        # Older captures used the larger cache and parallel CRC through 16K.
-        short_slots = 5120 if manifest["schema"] == LEGACY_SCHEMA else 4608
-        require(slots == (4096 if case["context"] > 16384 else short_slots), "unexpected M5 Pro default capacity")
-        require(opened["parallel_crc"] == int(slots == 5120), "unexpected M5 Pro default CRC")
+    elif m5_pro_48g(manifest["host"]):
+        expected, crc = m5_defaults(case["context"], PROFILE_POLICIES[manifest["schema"]])
+        require(slots == expected, "unexpected M5 Pro default capacity")
+        require(opened["parallel_crc"] == crc, "unexpected M5 Pro default CRC")
+    else:
+        require(slots == OTHER_SLOTS, "unexpected default capacity for this device")
     if arm == "P":
         parity(data["parity"], case, selection(plan), opened, model)
         if not mock and "arms" in plan:
@@ -451,7 +453,8 @@ def check(out, *, role="first", seen=None):
     plan, source = m["plan"], m["source"]
     mock = plan["matrix"] == "smoke"
     timed = plan["mode"] == "time" and not mock
-    require(m["schema"] in (SCHEMA, LEGACY_SCHEMA) and m["jobs"] == schedule(plan) and m["readers"] == 8 and
+    require(m["schema"] in PROFILE_POLICIES and suite.digest(m["jobs"]) == suite.digest(schedule(plan)) and
+            count(m["readers"]) == 8 and
             m["compiler"].strip() and m["os_file_cache"] == "uncontrolled", "invalid plan or settings")
     require(re.fullmatch("[0-9a-f]{32}", m["session"]), "invalid session ID")
     build = m["build"]
@@ -464,7 +467,8 @@ def check(out, *, role="first", seen=None):
     if not mock:
         h = m["host"]
         require(h["power"] == "AC" and h["processes_listed"] is True and h["thermal_warning"] is False and
-                h["local_changes"] is False and h["chip"] and h["machine"] and h["os"] and h["memory_bytes"] and
+                h["local_changes"] is False and isinstance(h["chip"], str) and h["chip"].strip() and h["machine"] and h["os"] and
+                count(h["memory_bytes"], 1, 2**63 - 1) and
                 re.fullmatch("[0-9a-f]{40}", h["revision"]), "missing clean host identity")
         require(re.fullmatch("[0-9a-f]{40}", source["registry_revision"]) and source["tokenizer_version"],
                 "missing tokenizer revision")
@@ -518,11 +522,14 @@ def check(out, *, role="first", seen=None):
         require(all(a < b or a == b == case["n"] for a, b in zip(sizes, sizes[1:])), "spans do not follow the budget")
     report = dict(session=m["session"], label="mock " + plan["mode"] if mock else plan["mode"],
                   baseline=baseline(plan), switch=plan["switch"], results=results)
+    report["profile_schema"] = m["schema"]
     if "arms" in plan:
         report.update(arms=plan["arms"], activation="trace only" if plan["mode"] == "trace" else "unverified")
     summary = out / "summary.json"
     has_summary = summary.exists()
     saved = suite.load(summary) if has_summary else None
+    if has_summary and m["schema"] != SCHEMA and isinstance(saved, dict):
+        saved.setdefault("profile_schema", m["schema"])
     # Verify pre-screen archives exactly, but never carry their prefill-only winner forward.
     if timed and has_summary and plan["matrix"] == "budgets":
         report["screen_budget_bytes"] = _pick_budget(results)
@@ -582,6 +589,7 @@ def confirm(out, repeat, parity_dir, *, mock=False):
             result["comparison"] = comparison([r["seconds"] for r in runs], case["n"], baseline(reference["plan"]))
         results.append(result)
     report = dict(label="mock replay with parity" if mock else "repeated native timing with parity",
+                  profile_schema=reference["schema"],
                   plan=reference["plan"], baseline=baseline(reference["plan"]),
                   sessions=[r["session"] for r in reports], results=results)
     if "arms" in reference["plan"]:

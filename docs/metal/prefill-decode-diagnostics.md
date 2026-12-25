@@ -40,10 +40,11 @@ with status `observed`. It is null otherwise. `regression` covers just the
 supplied windows, so false in an `incomplete` report clears nothing.
 
 Keep budgets, prompt mixes, lengths, contexts and MTP modes separate. Each
-case reports effective slots and parallel CRC. On the 48 GiB M5 Pro the older schema 1 used
-5,120 slots and parallel CRC through 16K. Schema 2 uses 4,608 and serial
-CRC there. Both use 4,096 and serial CRC above 16K. Sessions from different
-schemas cannot be combined.
+case reports effective slots and parallel CRC. On the 48 GiB M5 Pro the
+current [profile schema](prefill-profile.md) uses 4,608 slots through
+16,384 positions and 3,840 above, both with serial CRC. Schemas 1 and 2
+used 4,096 slots above 16K and differed at shorter contexts. Sessions
+from different schemas cannot be combined.
 
 `first` covers retained tokens 1 through 128 and `steady` covers 129 through
 256. Each window has its own wall clock. Pair adjacent runs in ABBA order,

@@ -145,7 +145,8 @@ For a native [scan](phase5-capacity.md), use production IDs, the target capacity
 and context, a 60-second VM preflight and separate JSON paths for A and B.
 Omit `--plan-only` and run both MTP modes to the context limit. Pass the files
 in A/B order to `prefill_compare.py capacity` with `--capacity` and `--context`.
-Explicit arms use capacity schema 3. A completed native pair records memory
+Explicit arms use capacity schema 5. Historical schema 3 pairs remain
+readable separately. A completed native pair records memory
 observations with `fits: null`. Keep the original default-capacity checks
 separate. They do not accept these experimental scans.
 
@@ -170,7 +171,11 @@ between processes. With MTP on that state includes draft costs measured in
 each process, so use the same-open parity session. Native runs also report
 first-token, first-text and cancellation times where present. Add
 `--profile "$OUT/first"` to either offline comparison to check its build,
-arms and budget against the ordinary native timing session.
+arms and budget against the ordinary native timing session. For capacity
+comparisons, choose a context covered by that profile and match the cache
+policy, effective slots and CRC. Application runs always open the default
+cache, so their slots and CRC must match the profile's recorded policy at
+the application context.
 
 The capacity and application workers record the settings they received
 and check native spans. The ordinary ABI cannot identify the selected

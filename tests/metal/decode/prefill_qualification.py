@@ -134,6 +134,8 @@ def qualify(first, *, repeat=None, parity=None, trace=None, revision=None, libra
         reasons.append("Missing an immediate layer parent to isolate one switch.")
     if not scan or scan["context"] != 32768:
         reasons.append("Missing matched full 32K memory observations.")
+    elif not scan["expect_default"]:
+        reasons.append("Explicit slot requests do not verify automatic 32K capacity.")
     scenarios = {app["scenario"] for app in apps}
     missing = [name for name in ("fresh", "sessions", "cancel") if not scenarios & {name, "all"}]
     if missing:
@@ -172,7 +174,8 @@ def report(first, **options):
 def readable(result):
     yield f"{result['status'].upper()} | Timing screen only. Default unqualified."
     if "revision" in result:
-        yield f"{result['revision']} | {result['arms']['B']} vs {result['arms']['A']} | {result['activation']}"
+        yield (f"{result['revision']} | {result['profile_schema']} | "
+               f"{result['arms']['B']} vs {result['arms']['A']} | {result['activation']}")
     for row in result["cases"]:
         c, run = row["case"], row["runs"][0]
         yield (f"{c['mix']} {c['n']}/{c['context']} MTP {int(c['mtp'])} {c['budget'] >> 20} MiB "
@@ -198,7 +201,9 @@ def readable(result):
                f"primary 50 tok/s {milestone}")
     if result.get("capacity"):
         scan = result["capacity"]
-        yield f"Capacity {scan['context']} observed only. No qualified fit. {scan['limitation']} {scan['host_limit']}"
+        mode = "automatic" if scan["expect_default"] else "explicit"
+        yield (f"Capacity {scan['context']} ({mode}) observed only. No qualified fit. "
+               f"{scan['limitation']} {scan['host_limit']}")
         for arm, rows in scan["runs"].items():
             for row in rows:
                 yield (f"  {arm} MTP {int(row['mtp'])}, peak RSS {row.get('peak_rss_bytes', 'unknown')} bytes, "

@@ -12,18 +12,22 @@ import time
 
 from capacity_model import budget, estimate, read_model
 from capacity_probe import SAMPLE_SECONDS, WIDTH, validate_prefill
+from cache_policy import OTHER_SLOTS, m5_defaults, m5_pro_48g
 from prefill_arms import arm_settings, check_library
 from vm_quiet import wait_for_vm_quiet
 
 CONTEXTS = (4096, 8192, 16384, 32768)
+MAX_CONTEXT = 65536  # Opt in to the server context. Keep the default sweep unchanged.
+SCAN_SCHEMA = 4
+ARM_SCHEMA = 5
 REQUIRED = {"swapins", "swapouts", "swap_used_mb", "compressions", "pressure_level"}
 COMPLETE = ("fit", "short_probe", "simulated", "observed")
 
 
 def plan(args, model, config):
     contexts = sorted(set(args.contexts or CONTEXTS))
-    if not 2 * WIDTH <= contexts[0] <= contexts[-1] <= CONTEXTS[-1]:
-        raise ValueError("--contexts must be between 16 and 32768")
+    if not 2 * WIDTH <= contexts[0] <= contexts[-1] <= MAX_CONTEXT:
+        raise ValueError(f"--contexts must be between {2 * WIDTH} and {MAX_CONTEXT}")
     if args.tokens is not None and not 2 * WIDTH <= args.tokens <= contexts[0]:
         raise ValueError("--tokens must be between 16 and the smallest context")
     if min(args.capacities) <= 0 or max(args.capacities) >= 2**31 or args.most_slots < 0:
@@ -112,13 +116,56 @@ def check_result(row, data):
              not data["draft_rounds"] and not data["verified_proposals"]))
 
 
+def verify_plan(report):
+    """A missing pair must not shorten the recorded sweep, even if both workers disappeared."""
+    if report["schema_version"] in (1, 2, 3):
+        if any(k in report for k in ("chip", "contexts", "capacities")):
+            raise ValueError("legacy capacity scan with unexpected current settings")
+        return
+    contexts, capacities = report["contexts"], report["capacities"]
+    if (not isinstance(report["chip"], str) or not report["chip"].strip() or
+            type(report["physical_bytes"]) is not int or report["physical_bytes"] <= 0 or
+            not contexts or not capacities or contexts != sorted(set(contexts)) or capacities != sorted(set(capacities)) or
+            any(type(c) is not int or not 2 * WIDTH <= c <= MAX_CONTEXT for c in contexts) or
+            any(type(n) is not int or not 0 < n < 2**31 for n in capacities) or
+            (report["expect_default"] and len(capacities) != 1) or
+            len(report["runs"]) != 2 * len(contexts) * len(capacities)):
+        raise ValueError("missing or invalid off/on pair in capacity scan plan")
+    order = ((n, c, m) for n in capacities for c in contexts for m in (False, True))
+    for row, (slots, context, mtp) in zip(report["runs"], order, strict=True):
+        if (type(row["capacity"]) is not int or row["capacity"] != slots or type(row["context"]) is not int
+                or row["context"] != context or row["mtp"] is not mtp):
+            raise ValueError("capacity scan differs from its recorded off/on pairs")
+
+
+def verify_default(report, row, stats):
+    if not report.get("expect_default"):
+        return
+    total, memory = row["cache"]["total_slots"], report["physical_bytes"]
+    other = row["capacity"] == min(total, OTHER_SLOTS)
+    if report["schema_version"] in (2, 3):
+        # No chip field. Allow the generic default and both historical M5 Pro
+        # policies here. A matched suite or profile supplies the host identity.
+        historical = [m5_defaults(row["context"], p) for p in (1, 2)] if memory == 48 << 30 else []
+        if not other and not any(row["capacity"] == min(total, n) and (not stats or stats["parallel_crc"] == crc)
+                                 for n, crc in historical):
+            raise ValueError("unexpected historical automatic capacity or CRC policy")
+    elif m5_pro_48g(dict(chip=report["chip"], memory_bytes=memory)):
+        slots, crc = m5_defaults(row["context"])
+        if row["capacity"] != min(slots, total) or not stats or stats["parallel_crc"] != crc:
+            raise ValueError("wrong or unverified M5 Pro automatic capacity or CRC policy")
+    elif not other:
+        raise ValueError(f"unexpected automatic capacity for {report['chip']}, which opens {OTHER_SLOTS} slots")
+
+
 def verify_pair(report, context, capacity, growth, *, arm=None):
     """Recheck one full-context pair offline, using the samples retained by the supervisor."""
-    versions = (3,) if arm else (1, 2)
-    if (report["schema_version"] not in versions or report.get("arm") != arm or
+    versions = (3, ARM_SCHEMA) if arm else (1, 2, SCAN_SCHEMA)
+    if (type(report["schema_version"]) is not int or report["schema_version"] not in versions or report.get("arm") != arm or
             report["mode"] != "metal_abi" or report["platform"] != "darwin" or
             not re.fullmatch("[0-9a-f]{64}", report["ids_sha256"]) or type(report["prefetch_fill"]) is not bool):
         raise ValueError("expected a recorded macOS ABI capacity scan")
+    verify_plan(report)
     default = report.get("expect_default", False)
     if type(default) is not bool:
         raise ValueError("invalid capacity selection mode")
@@ -160,6 +207,7 @@ def verify_pair(report, context, capacity, growth, *, arm=None):
         if not check_cache(row, data, default, legacy):
             raise ValueError(f"{mode}: the slots argument or cache inventory does not match "
                              f"{'an automatic' if default else 'an explicit'} capacity of {capacity}")
+        verify_default(report, row, data.get("prefill"))
         if data["backend"] != "metal" or not check_result(row, data):
             raise ValueError(f"{mode}: invalid Metal measurements")
         vm = row["vm"]
@@ -192,6 +240,8 @@ def verify_comparison(control, layer, context, capacity, growth):
         raise ValueError("expected a chunked control and a layer-wise scan")
     a = verify_pair(control, context, capacity, growth)
     b = verify_pair(layer, context, capacity, growth)
+    if control["schema_version"] != layer["schema_version"] or control.get("chip") != layer.get("chip"):
+        raise ValueError("mismatched capacity schema or chip across prefill scans")
     for key in ("library_sha256", "config_sha256", "ids_sha256", "model", "physical_bytes",
                 "expect_default", "prefetch_fill", "warm_seconds", "max_seconds"):
         if (key.endswith("_sha256") and not re.fullmatch("[0-9a-f]{64}", control.get(key, ""))) or control[key] != layer[key]:
@@ -295,6 +345,7 @@ def run_probe(args, report, row, sample, growth):
         budget_bytes = case["layer_prefill_bytes"]
         settings = arm_settings(case["arm"], budget_bytes) if "arm" in case else None
         validate_prefill(measured.get("prefill"), row["positions"] - WIDTH, row["capacity"], budget_bytes, settings)
+        verify_default(report, row, measured.get("prefill"))
         if "arm" in case and (not measured.get("prefill") or measured["prefill_settings"] != settings):
             return "invalid_result"
         if not check_cache(row, measured, args.expect_default) or not check_result(row, measured):
@@ -395,14 +446,19 @@ def scan(args, sample, output, growth):
         raise ValueError("expected nonempty in-vocabulary --ids")
     physical = "" if args.plan_only else output(["sysctl", "-n", "hw.memsize"]).strip()
     memory = int(physical) if physical.isdigit() else None
-    report = dict(schema_version=2, mode="plan" if args.plan_only else "metal_abi", model=model, physical_bytes=memory,
+    chip = None if args.plan_only else output(["sysctl", "-n", "machdep.cpu.brand_string"]).strip()
+    if memory and not chip:
+        raise ValueError("missing chip identity for the capacity scan")
+    report = dict(schema_version=SCAN_SCHEMA, mode="plan" if args.plan_only else "metal_abi", model=model,
+                  physical_bytes=memory, chip=chip, contexts=sorted(set(args.contexts or CONTEXTS)),
+                  capacities=sorted(set(args.capacities)),
                   platform=sys.platform, ids_sha256=hashlib.sha256(source).hexdigest(),
                   layer_prefill_bytes=args.layer_prefill_bytes or 0,
                   prefetch_fill=args.prefetch_fill, warm_seconds=args.warm_seconds, max_seconds=args.max_seconds,
                   most_slots=args.most_slots, expect_default=args.expect_default, runs=runs, largest_fit={},
                   **hashes)
     if args.arm:
-        report.update(schema_version=3, arm=args.arm, activation="unverified", vm_quiet_seconds=args.vm_quiet_seconds)
+        report.update(schema_version=ARM_SCHEMA, arm=args.arm, activation="unverified", vm_quiet_seconds=args.vm_quiet_seconds)
     args.json.touch(exist_ok=False)
     save(args.json, report)
     stop = None
