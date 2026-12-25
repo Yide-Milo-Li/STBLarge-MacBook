@@ -26,7 +26,7 @@ Every number below was measured on one GB10 (the DGX Spark's chip), CUDA 13.0, w
   prompts). Without the draft head, decode was 23.1 tok/s on the same samples with an earlier build; the draft head was
   1.06x to 1.82x faster a sample, never slower.
 - Prefill is exact by default: each position's values are bit for bit what decoding it gives (the routed experts run on
-  the tensor cores through exact integer sums). `--prefill fast` trades that for speed ([below](#stbl_pf_fast)).
+  the tensor cores through exact integer sums). `--prefill fast` trades that for speed ([below](#fast-prefill)).
 
 ## Weights
 
@@ -51,28 +51,22 @@ experts (MXFP4) and every other weight keep their published bits.
 | `STBL_URING=0 STBL_CALIB=0` | For a container whose seccomp profile blocks io_uring: `STBL_URING=0` reads without io_uring, `STBL_CALIB=0` skips the start-up read calibration (which uses it). | Every number in this file was measured with these two set (the test machine's container blocks io_uring). |
 | `STBL_DSPARK=0` | Turns the MTP draft head off (`stblarge run`, `serve` and `scripts/bench_suite.py` load it by default). | Decode 23.1 tok/s on average on the 13 speed samples (an earlier build, without the head), against 34.7 with it; greedy output the same token for token. Saves the head's memory (one layer). |
 | `STBL_MTP_DRAFTS=N` | Drafts proposed per verify step, 1 to 7 (default 3, as the official `num_speculative_tokens`). | The speeds in this file are with the default, 3. |
-| `stblarge serve --prefill fast` (mode 2) | The fast prefill ([below](#stbl_pf_fast)). Off by default. | Output no longer bit for bit the exact path's. |
+| `stblarge serve --prefill fast` | The fast prefill ([below](#fast-prefill)). Off by default. | Output no longer bit for bit the exact path's. |
 
-## `STBL_PF_FAST`
+## Fast prefill
 
-The opt-in fast prefill ([fast-prefill.md](fast-prefill.md)), on this model's
-layer-wise prefill:
+On this model `stblarge serve --prefill fast` ([fast-prefill.md](fast-prefill.md)) runs two groups of products in the
+layer-wise prefill through cuBLAS. The MXFP8 trunk weights (attention wq / wk / wv / wo, indexer
+wq_b, dense FFN and shared expert w1 / w2, and the draft head's mtp_linear) run as BF16 GEMMs: their served values are exact in
+BF16, and their inputs are MXFP8-quantized by the model's own rule. The BF16 matrices (GDP in-proj and wo, latent down / up,
+indexer wk / weights_proj) run as FP32 GEMMs on the weights widened to FP32.
 
-| Mode | What goes through cuBLAS GEMMs on the tensor cores |
-|---|---|
-| 1 | The MXFP8 trunk weights (attention wq / wk / wv / wo, indexer wq_b, dense FFN and shared expert w1 / w2, and the draft head's mtp_linear): their served values (exact in BF16) as a BF16 GEMM, their inputs MXFP8-quantized by the model's own rule. |
-| 2 | Also the BF16 matrices (GDP in-proj and wo, latent down / up, indexer wk / weights_proj) as FP32 GEMMs on the weights widened to FP32. |
-| 3, 4 | Those as BF16 GEMMs (their inputs are BF16 values). Mode 4 is mode 3 here: the routed experts are already on the tensor cores in the exact path. |
-
-- A pass of fewer than 32 positions (a short prompt, a turn's few new tokens) and a weight that the arena
-  (`STBL_PF_FAST_GIB`) cannot hold take the exact kernels. The attention, the DSA indexer and the routed experts always
-  keep their exact kernels.
-- Speed with the draft head on: 16K positions in 15.5 s in mode 3 (1,031 tok/s) against 30.3 s exact (526 tok/s); 8K
-  positions 8.0 s against 15.7 s; 2K positions 2.2 s against 4.1 s. Modes 1 and 2 lie between (measured before the draft
-  head's prompt pass was made faster: 520 and 590 tok/s at 16K against 450 exact).
+- A pass of fewer than 32 positions (a short prompt, a turn's few new tokens) and a weight that the fast prefill's working
+  memory cannot hold take the exact kernels. The attention, the DSA indexer and the routed experts always keep their exact
+  kernels.
+- Speed at 16K positions with the draft head on: 590 tok/s against 450 exact, measured on an earlier build, before the draft
+  head's prompt pass was made faster.
 - The output then can differ from the exact path, first at near ties.
-- `STBL_PF_FAST_CHECK=N`: the first N products also run the fast path into scratch, and a line says how the two outputs
-  differ; the exact outputs are used.
 
 ## For checks only
 
