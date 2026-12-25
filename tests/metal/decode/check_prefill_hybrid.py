@@ -26,6 +26,11 @@ BOUNDARIES = ("prefill_seconds", "prefill_wall_seconds", "open_to_token_seconds"
 MAX_NS = 2**63 - 1
 # suite.measured rounds elapsed and quiet times to tenths, VM preflight to milliseconds.
 CLOCK_TOLERANCE = .051
+# Only host and build checks run outside the recorded waits and workers. They take seconds, not a minute.
+IDLE_SECONDS = 60
+# Clock synchronization can move the wall clock against the monotonic one. Allow this plus 0.1% of the interval.
+WALL_SECONDS = 2
+SYNTHETIC = ("synthetic", "simulated", "mock", "fixture", "fake")
 
 
 def seal(out):
@@ -35,6 +40,28 @@ def seal(out):
 def same(left, right, reason):
     # Equality in Python alone would accept true for 1, including in recorded counters and job indices.
     require(suite.digest(left) == suite.digest(right), reason)
+
+
+def reject_synthetic(value):
+    """Refuse a simulation marker anywhere in native evidence, including fields that no other check reads."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            require(not item or not any(word in key.lower() for word in SYNTHETIC),
+                    f"synthetic marker {key} in native evidence")
+            reject_synthetic(item)
+    elif isinstance(value, list):
+        for item in value:
+            reject_synthetic(item)
+    else:
+        require(not isinstance(value, str) or value.strip().lower() not in SYNTHETIC,
+                "synthetic label in native evidence")
+
+
+def explain(exc):
+    """Name the file or field without the local directory."""
+    if isinstance(exc, OSError) and exc.strerror:
+        return f"{exc.strerror}: {Path(exc.filename).name}" if isinstance(exc.filename, (str, Path)) else exc.strerror
+    return f"missing field {exc}" if isinstance(exc, KeyError) else str(exc)
 
 
 def manifest(out):
@@ -57,6 +84,7 @@ def manifest(out):
     count(model["qsa_layers"], 0, model["layers"])
     count(model["exception_bytes"], 0, MAX_NS)
     if not fixture:
+        reject_synthetic(m)
         # Match the production shape accepted by Qwen4's Metal loader without STBL_METAL_ANY_SHAPE.
         require((model["layers"], model["experts"], model["top_k"], model["vocab"]) == (40, 256, 8, 248320)
                 and m["compiler"].strip() != "mock", "expected the production Qwen4 build")
@@ -96,9 +124,6 @@ def native_health(record, row):
         profile.health(record, sample)
     except (ValueError, suite.Refused) as exc:
         raise Contaminated(str(exc)) from exc
-    end = row["open_end"] if row["arm"] == "parity" else row["steady"]["end"]
-    require(end - row["open_start"] <= number(record["seconds"]) + CLOCK_TOLERANCE,
-            "worker clocks exceed process lifetime")
 
 
 def counters(row, previous, draft=False):
@@ -107,6 +132,10 @@ def counters(row, previous, draft=False):
     profile.counter_delta(row, cold=previous is None, draft=draft)
     if previous is not None:
         same(row["before"], previous, "gap between consecutive counter snapshots")
+    # A slot sums consecutive waits of the calling thread, so none can exceed the interval that contains it.
+    # Check each slot alone. The engine does not promise that different slots never overlap.
+    require(max(row["delta"]["seconds"]) <= row["seconds"] * (1 + 1e-6),
+            "an engine clock exceeds its measured interval")
     for field, key in (("lookups", "main"), ("draft_lookups", "draft")):
         require(count(row[field], 0, MAX_NS) == sum(row["delta"][key]), "lookup total differs from counters")
     return row["after"]
@@ -122,7 +151,9 @@ def check_clock(row):
         if "path" in part:
             require(part["seconds"] == elapsed, "wrong synchronous call time")
         else:
-            require(part["seconds"] <= elapsed, "decode exceeds its outer interval")
+            # Only the two counter snapshots separate the loop from its outer interval.
+            require(0 <= elapsed - part["seconds"] <= max(CLOCK_TOLERANCE, part["seconds"] / 100),
+                    "decode time disagrees with its outer interval")
         previous = part["end"]
     gap = sum(b["start"] - a["end"] for a, b in zip(calls, calls[1:]))
     require(number(row["between_calls_seconds"]) == gap and (len(calls) == 1 or gap > 0) and
@@ -143,7 +174,7 @@ class Session:
         self.n, self.model, self.config = m["input"]["count"], m["model"], m["config"]
         self.pids, self.measurements = set(), set()
         self.parity, self.routes, self.rows = {}, {}, []
-        self.end = 0
+        self.last = None
         self.opened = None
         if not self.fixture:
             self.match_host(m["host"])
@@ -158,6 +189,33 @@ class Session:
         require(re.fullmatch("[a-f0-9]{40}", host["revision"]) and all(
             host[k].strip() for k in ("chip", "machine", "os", "python", "kernel")), "missing host identity")
         same([host[k] for k in HOST], [self.m["host"][k] for k in HOST], "changed host or revision")
+
+    def check_lifetime(self, attempt, row):
+        """Place each worker inside its supervisor's interval on the monotonic clock that both processes read."""
+        points = [(number(r[k]), count(r[ns], 1, MAX_NS)) for r, k, ns in (
+            (attempt, "start", "started_ns"), (row, "start", "started_ns"),
+            (row, "end", "finished_ns"), (attempt, "end", "finished_ns"))]
+        begin, start, end, done = (clock for clock, _ in points)
+        steps = [self.last, *points] if self.last else points
+        idle = begin - steps[0][0]
+        for (a, wall), (b, later) in zip(steps, steps[1:]):
+            require(a < b, "out-of-order worker clocks")
+            if self.fixture:
+                continue  # A virtual machine can set its wall clock back during a fixture run.
+            require(wall < later, "out-of-order wall clocks")
+            # The monotonic clock can stop while the host sleeps.
+            if abs((later - wall) / 1e9 - (b - a)) > WALL_SECONDS + (b - a) / 1000:
+                raise Contaminated("the wall clock stepped or the host slept")
+        self.last = points[-1]
+        waited, ran = (number(attempt["health"][k]) for k in ("waited_for_quiet_seconds", "seconds"))
+        last = row["open_end"] if row["arm"] == "parity" else row["steady"]["end"]
+        require(start <= number(row["open_start"]) and number(last) <= end, "model clocks outside the worker")
+        require(start - begin + CLOCK_TOLERANCE >= waited, "worker started before the recorded wait ended")
+        require(end - start <= ran + CLOCK_TOLERANCE, "worker clocks exceed process lifetime")
+        rest = done - begin - waited - ran
+        require(rest + 2 * CLOCK_TOLERANCE >= 0, "attempt is shorter than its wait and process lifetime")
+        if not self.fixture and max(idle, rest) > IDLE_SECONDS:
+            raise Contaminated("unexplained pause in the ABBA sequence")
 
     def stable(self, key, value):
         same(self.routes.setdefault(key, value), value, f"changed spans, predictions or lookups for {key}")
@@ -280,19 +338,20 @@ class Session:
         row = read(self.out / f"{i:03}.json")
         for data in (attempt, row):
             clean(data, f"worker {i}")
+            if not self.fixture:
+                reject_synthetic(data)
             same(data["job"], job, "wrong job or order")
             require(count(data["seq"]) == i and data["manifest"] == self.identity and "trace" not in data,
                     "wrong index, manifest or trace evidence")
         require(row["input"] == self.m["input"]["sha256"] and row["mtp"] is job["mtp"] and
                 row["arm"] == job["arm"] and attempt["verified_build"] == suite.digest(self.m["build"]),
                 "wrong worker input, arm, MTP mode or build")
-        require(self.end < count(attempt["started_ns"], 1, MAX_NS) < count(row["started_ns"], 1, MAX_NS)
-                < count(row["finished_ns"], 1, MAX_NS) < count(attempt["finished_ns"], 1, MAX_NS),
-                "out-of-order worker clocks")
-        self.end = attempt["finished_ns"]
+        self.check_lifetime(attempt, row)
         require(count(row["pid"], 1) not in self.pids, "reused worker")
         self.pids.add(row["pid"])
         if not self.fixture:
+            if count(attempt["busy_after"]):
+                raise Contaminated("a competing process started during the worker")
             for side in ("host_before", "host_after"):
                 self.match_host(attempt[side])
             native_health(health, row)
@@ -315,7 +374,8 @@ class Session:
         self.start = attempts[0]["started_ns"]
         same(read(self.out / "complete.json"), seal(self.out), "changed session files")
         expected = {f"{i:03}.{ext}" for i in range(len(attempts)) for ext in ("log", "json")}
-        require({p.name for p in self.out.iterdir()} == expected | set(FILES) | {"complete.json"},
+        # Finder writes .DS_Store into a directory it shows.
+        require({p.name for p in self.out.iterdir()} - {".DS_Store"} == expected | set(FILES) | {"complete.json"},
                 "missing or unexpected session artifacts")
         return self
 
@@ -323,7 +383,7 @@ class Session:
 def match(first, repeat):
     require(first.m["session"] != repeat.m["session"], "reused session")
     require(not first.measurements.intersection(repeat.measurements), "duplicate timing worker across sessions")
-    require(first.end < repeat.start, "overlapping or reversed sessions")
+    require(first.last[1] < repeat.start, "overlapping or reversed sessions")
     for key in ("config", "input", "build", "compiler", "model", "jobs"):
         same(first.m[key], repeat.m[key], f"changed {key} between sessions")
     same([first.m["host"][k] for k in HOST], [repeat.m["host"][k] for k in HOST], "different repeat host")
@@ -404,12 +464,12 @@ def report(out, **options):
         suite.digest(result)
         return result
     except Contaminated as exc:
-        status, reason = "contaminated", str(exc)
+        status, reason = "contaminated", explain(exc)
     except (FileNotFoundError, Incomplete) as exc:
-        status, reason = "incomplete", str(exc)
+        status, reason = "incomplete", explain(exc)
     except (OSError, ValueError, TypeError, KeyError, IndexError, ArithmeticError, AttributeError, RecursionError,
             suite.Refused) as exc:
-        status, reason = "failed", str(exc)
+        status, reason = "failed", explain(exc)
     return dict(status=status, reason=reason, groups=[], default_qualified=False)
 
 

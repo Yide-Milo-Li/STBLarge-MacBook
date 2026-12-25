@@ -223,7 +223,7 @@ class Hybrid(Probe):
 
 
 def worker(ckpt, library, out, index):
-    started = time_ns()
+    launched = dict(started_ns=time_ns(), start=perf_counter())
     manifest = suite.load(out / "manifest.json")
     job = suite.load(out / "attempts.json")[index]
     assignment = job.get("job", job)
@@ -273,7 +273,7 @@ def worker(ckpt, library, out, index):
                            through_decode_seconds=row["steady"]["end"] - first)
         if strict:
             row.update(seq=index, job=job["job"], launch=launch, slots_argument=config["capacity"],
-                       open_start=start, open_end=opened, started_ns=started)
+                       open_start=start, open_end=opened, **launched)
             if not fixture:
                 # Native timing also needs evidence that the disabled fill path issued no speculative reads.
                 counts = (ct.c_uint64 * 4)()
@@ -284,7 +284,7 @@ def worker(ckpt, library, out, index):
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     row["peak_rss_bytes"] = rss if sys.platform == "darwin" else rss * 1024
     if strict:
-        row["finished_ns"] = time_ns()
+        row.update(finished_ns=time_ns(), end=perf_counter())
     suite.write(out / f"{index:03}.json", row)
 
 

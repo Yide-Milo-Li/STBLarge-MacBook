@@ -33,8 +33,37 @@ def config(**options):
     return defaults | options
 
 
+SNAPSHOTS = 1 / 64  # between a decode loop and its outer interval, exact in binary
+
+
+def clocks(start, end, ahead=0):
+    return dict(start=start, end=end, started_ns=(start + ahead) * 10**9, finished_ns=(end + ahead) * 10**9)
+
+
+def retime(row, name, seconds):
+    """Change one decode loop and move every later boundary with it, as a slower worker would."""
+    change = seconds - row[name]["seconds"]
+    row[name]["seconds"] = seconds
+    row[name]["end"] += change
+    if name == "first":
+        for side in ("start", "end"):
+            row["steady"][side] += change
+    row["through_decode_seconds"] += change
+
+
+def copy_samples(source, row):
+    """Relabel another worker's measurements with this worker's own clock."""
+    shift = row["open_start"] - source["open_start"]
+    for key in ("calls", "first", "steady"):
+        row[key] = deepcopy(source[key])
+    for part in (*row["calls"], row["first"], row["steady"]):
+        part["start"] += shift
+        part["end"] += shift
+
+
 class Archive:
-    def __init__(self, serial=1, fixture=False, **options):
+    def __init__(self, serial=1, fixture=False, pause=0, ahead=0, **options):
+        """Optionally pause before the fourth worker, or set the wall clock ahead from there on."""
         self.serial = serial
         self.fixture = fixture
         self.ids = [1] * (18 if fixture else 41)
@@ -60,12 +89,13 @@ class Archive:
         self.rows, self.attempts = [], []
         for i, job in enumerate(self.m["jobs"]):
             mtp, arm = job["mtp"], job["arm"]
-            start = (serial * 1000 + i) * 1000_000_000_000
-            row = dict(seq=i, job=job.copy(), pid=i + 10, arm=arm, mtp=mtp, started_ns=start + 61_000_000_000,
-                       finished_ns=start + 300_000_000_000, input=source["sha256"], slots_argument=cfg["capacity"],
+            start = (serial * 1000 + i) * 302 + pause * (i > 2)
+            wall = ahead * (i > 2)
+            row = dict(seq=i, job=job.copy(), pid=i + 10, arm=arm, mtp=mtp, input=source["sha256"],
                        launch=runner.expected_launch(cfg, mtp, fixture), backend="simulated" if fixture else "metal",
                        opened=self.opened.copy(), ready=0, free=self.opened["slots"], peak_rss_bytes=1024,
-                       open_start=1, open_end=3, open_seconds=2)
+                       slots_argument=cfg["capacity"], open_start=start + 62, open_end=start + 64, open_seconds=2,
+                       **clocks(start + 61, start + 300, wall))
             if not fixture:
                 row["prefetch"] = dict(reads=0, early_hits=0, late_hits=0, cancelled=0)
             if arm == "parity":
@@ -73,9 +103,9 @@ class Archive:
             else:
                 self.cold(row)
             self.rows.append(row)
-            self.attempts.append(dict(seq=i, job=job.copy(), started_ns=start, finished_ns=start + 301_000_000_000,
-                                      host_before=HOST.copy(), host_after=HOST.copy(),
-                                      health=dict(health(), waited_for_quiet_seconds=61, seconds=240)))
+            self.attempts.append(dict(seq=i, job=job.copy(), host_before=HOST.copy(), host_after=HOST.copy(),
+                                      busy_after=0, health=dict(health(), waited_for_quiet_seconds=61, seconds=240),
+                                      **clocks(start, start + 301, wall)))
 
     def calls(self, arm, mtp):
         calls, offset = [], 0
@@ -116,20 +146,21 @@ class Archive:
 
         calls = self.calls(row["arm"], row["mtp"])
         seconds = 40 if len(calls) == 2 else 100
-        cursor = 5
+        first = cursor = row["open_end"] + 2
         for part in calls:
             part.update(start=cursor, seconds=seconds, end=cursor + seconds)
             record(part, k * len(part["spans"]))
             cursor += seconds + 25
         end = calls[-1]["end"]
         row.update(calls=calls, setup=[], prefill_seconds=seconds * len(calls), between_calls_seconds=25 * (len(calls) - 1),
-                   prefill_wall_seconds=end - 5, open_to_token_seconds=end - 1, context_refusal=self.fixture)
+                   prefill_wall_seconds=end - first, open_to_token_seconds=end - row["open_start"],
+                   context_refusal=self.fixture)
         for j, name in enumerate(("first", "steady"), 1):
             row[name] = dict(tokens=[1] * width, next=1, pos=len(self.ids) + width * j,
-                             start=cursor, seconds=10, end=cursor + 32)
+                             start=cursor, seconds=10, end=cursor + 10 + SNAPSHOTS)
             record(row[name], width * k, 7 * model["top_k"] * width * row["mtp"])
-            cursor += 33
-        row["through_decode_seconds"] = row["steady"]["end"] - 5
+            cursor += 11
+        row["through_decode_seconds"] = row["steady"]["end"] - first
 
     def prepare(self, options, fixture):
         assert self.fixture == fixture
@@ -209,7 +240,7 @@ class HybridABBA(unittest.TestCase):
         ):
             a, b = Archive(), Archive(2)
             for r, t in zip(a.rows[1:5] + b.rows[1:5], seconds):
-                r[name]["seconds"] = t
+                retime(r, name, t)
             result = checker.check(a.write(self.first), b.write(self.repeat))
             self.assertEqual(result["status"], "regression")
             self.assertEqual([g["decode_regressions"] for g in result["groups"]], [expected, [], []])
@@ -222,10 +253,11 @@ class HybridABBA(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "simulated"):
             checker.check(self.first, require_timing=True)
 
-    def reject(self, archive, status=None):
+    def reject(self, archive, status=None, reason=""):
         result = checker.report(archive.write(self.first))
         self.assertEqual(result["groups"], [], result.get("reason"))
         self.assertEqual(result["status"], status or "failed", result)
+        self.assertIn(reason, result["reason"])
 
     def test_corrupted_measurements(self):
         for mutate in (
@@ -284,7 +316,7 @@ class HybridABBA(unittest.TestCase):
             lambda x: x["health"].update(thermal_warning_at_end=True), lambda x: x["health"].update(power="battery"),
             lambda x: x["health"].update(busy=["benchmark"]), lambda x: x["health"]["memory"][0].update(compressions=2),
             lambda x: x["health"]["vm_preflight"].update(stable_seconds=59),
-            lambda x: x["health"]["memory"][-1].update(pressure_level=2),
+            lambda x: x["health"]["memory"][-1].update(pressure_level=2), lambda x: x.update(busy_after=1),
         ):
             a = Archive()
             mutate(a.attempts[0])
@@ -314,14 +346,88 @@ class HybridABBA(unittest.TestCase):
             with self.assertRaises(ValueError):
                 checker.check(self.first, b.write(self.repeat))
         b = Archive(2)
-        for key in ("calls", "first", "steady"):
-            b.rows[1][key] = a.rows[1][key]
+        copy_samples(a.rows[1], b.rows[1])
         with self.assertRaisesRegex(ValueError, "duplicate timing"):
             checker.check(self.first, b.write(self.repeat))
         b = Archive(2)
-        b.rows[3]["calls"] = b.rows[2]["calls"]
-        b.rows[3]["first"], b.rows[3]["steady"] = b.rows[2]["first"], b.rows[2]["steady"]
-        self.reject(b)
+        copy_samples(b.rows[2], b.rows[3])
+        self.reject(b, reason="duplicate timing")
+        # A parity worker has no timing samples. Its clocks still belong to the session that ran it.
+        b = Archive(2)
+        b.rows[0] = dict(a.rows[0], **{k: b.rows[0][k] for k in ("started_ns", "finished_ns")})
+        self.reject(b, reason="out-of-order")
+
+    def test_reconciled_clocks(self):
+        def update(*records, **fields):
+            for record in records:
+                record.update(fields)
+
+        def slept(a):
+            update(a.rows[2], a.attempts[2], finished_ns=a.rows[3]["started_ns"] - 61 * 10**9 - 1)
+
+        for mutate, status, reason, options in (
+            # The engine counted .25 s of compute inside both B windows.
+            (lambda a: [retime(r, "first", .01) for r in a.rows[2:4]], None, "engine clock", {}),
+            (lambda a: update(a.rows[2]["calls"][0], seconds=.01), None, "engine clock", {}),
+            # The outer intervals show B taking twice as long while both arms claim the same loop time.
+            (lambda a: [retime(r, "steady", 20) or r["steady"].update(seconds=10) for r in a.rows[2:4]],
+             None, "outer interval", {}),
+            (lambda a: update(a.rows[2], finished_ns=a.rows[2]["started_ns"] + 1), "contaminated", "wall clock", {}),
+            (lambda a: update(a.attempts[2], started_ns=a.rows[2]["started_ns"] - 1), "contaminated", "wall clock", {}),
+            (lambda a: update(a.attempts[2], start=a.rows[2]["start"] - 1), "contaminated", "wall clock", {}),
+            (slept, "contaminated", "wall clock", dict(ahead=3600)),
+            (lambda a: None, "contaminated", "wall clock", dict(ahead=3600)),
+            (lambda a: None, None, "out-of-order wall", dict(ahead=-2)),
+            (lambda a: None, "contaminated", "pause", dict(pause=3 * 3600)),
+            # Move both clocks together so that only the recorded durations disagree.
+            (lambda a: update(a.attempts[2], **clocks(a.rows[2]["start"] - 60, a.attempts[2]["end"])),
+             None, "wait ended", {}),
+            (lambda a: update(a.attempts[2]["health"], seconds=238.9), None, "process lifetime", {}),
+            (lambda a: update(a.attempts[2]["health"], seconds=240.2), None, "shorter", {}),
+            (lambda a: update(a.rows[0], open_start=a.rows[0]["start"] - 1), None, "outside the worker", {}),
+            (lambda a: update(a.rows[2], **clocks(a.rows[2]["start"], int(a.rows[2]["steady"]["end"]) - 1)),
+             None, "outside the worker", {}),
+        ):
+            with self.subTest(line=mutate.__code__.co_firstlineno, reason=reason):
+                a = Archive(**options)
+                mutate(a)
+                self.reject(a, status, reason)
+        # Rounding to a tenth and small clock corrections must not reject an honest session.
+        a = Archive(ahead=1)
+        update(a.attempts[2]["health"], seconds=240.05, waited_for_quiet_seconds=61.05)
+        update(a.attempts[3]["health"], seconds=238.95)
+        self.assertEqual(checker.check(a.write(self.first))["status"], "single")
+
+    def test_fixture_wall_clock_can_step(self):
+        """WSL can set its wall clock back during every run. Only the monotonic clock orders these workers."""
+        a = Archive(fixture=True, ahead=-10)
+        self.assertLess(a.attempts[3]["started_ns"], a.attempts[2]["finished_ns"])
+        self.assertEqual(checker.check(a.write(self.first))["status"], "diagnostic")
+        a.attempts[3]["start"] = a.attempts[2]["end"]
+        self.reject(a, reason="out-of-order worker")
+
+    def test_synthetic_markers(self):
+        for mutate in (
+            lambda a: a.rows[2].update(synthetic=True), lambda a: a.attempts[2].update(is_synthetic=1),
+            lambda a: a.rows[2]["first"].update(mock="yes"), lambda a: a.attempts[2]["health"].update(simulated=True),
+            lambda a: a.rows[0]["passes"][1].update(Fixture=dict(ids=1)), lambda a: a.m.update(origin="Synthetic"),
+            lambda a: a.m["host"].update(simulated=True),
+        ):
+            with self.subTest(line=mutate.__code__.co_firstlineno):
+                a = Archive()
+                mutate(a)
+                self.reject(a, reason="synthetic")
+        a = Archive()
+        a.rows[2].update(synthetic=False)
+        self.assertEqual(checker.check(a.write(self.first))["status"], "single")
+
+    def test_local_files(self):
+        a = Archive()
+        (a.write(self.first) / ".DS_Store").write_bytes(b"")
+        self.assertEqual(checker.check(self.first)["status"], "single")
+        (self.first / "001.json").unlink()
+        result = checker.report(self.first)
+        self.assertEqual((result["status"], result["reason"]), ("incomplete", "No such file or directory: 001.json"))
 
     def test_files_inputs_and_order(self):
         a = Archive()
@@ -354,6 +460,18 @@ class HybridABBA(unittest.TestCase):
 
     def test_strict_supervisor(self):
         # Exercise the CLI, journal and exact launch order without invoking the library or a host command.
+        self.supervise([[]] * 13)
+        self.assertEqual(checker.check(self.first)["status"], "single")
+
+    def test_competitor_during_worker(self):
+        with self.assertRaisesRegex(ValueError, "competing"):
+            self.supervise([[], ["python3 stbl/run.py private"]])
+        attempts = suite.load(self.first / "attempts.json")
+        self.assertEqual([x["busy_after"] for x in attempts], [0, 1])
+        self.assertNotIn("private", (self.first / "attempts.json").read_text())
+        self.assertEqual(checker.report(self.first)["status"], "contaminated")
+
+    def supervise(self, competitors):
         a = Archive()
         ids = self.first.with_suffix(".ids")
         ids.write_bytes(a.raw)
@@ -373,17 +491,19 @@ class HybridABBA(unittest.TestCase):
             suite.write(log.with_suffix(".json"), dict(a.rows[i], manifest=job["manifest"]))
             return a.attempts[i]["health"], ""
 
-        clocks = [x[k] for x in a.attempts for k in ("started_ns", "finished_ns")]
+        wall, clock = ([x[k] for x in a.attempts for k in keys]
+                       for keys in (("started_ns", "finished_ns"), ("start", "end")))
         with (patch.object(sys, "argv", args), patch.object(sys, "platform", "darwin"), redirect_stdout(StringIO()),
               patch.dict(os.environ, {"STBL_DUMP": "1", "STBL_METAL_PREFILL_TRACE_FILE": "unused", "MOCK_BAD": "1"}),
               patch.object(runner, "manifest", a.prepare), patch.object(cases, "fingerprint", return_value=a.m["build"]),
-              patch.object(runner, "benchmark_lock") as shared, patch.object(runner, "time_ns", side_effect=clocks),
+              patch.object(runner, "benchmark_lock") as shared, patch.object(runner, "time_ns", side_effect=wall),
+              patch.object(runner, "perf_counter", side_effect=clock),
+              patch.object(suite, "busy", side_effect=competitors),
               patch.object(suite, "measured", side_effect=measure), patch.object(suite, "host", return_value=HOST)):
             runner.main()
             shared.assert_called_once_with()
             with self.assertRaises(FileExistsError):
                 runner.main()
-        self.assertEqual(checker.check(self.first)["status"], "single")
 
 
 if __name__ == "__main__":

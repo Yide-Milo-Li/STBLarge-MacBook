@@ -4,7 +4,7 @@ from contextlib import nullcontext
 import os
 from pathlib import Path
 import sys
-from time import time_ns
+from time import perf_counter, time_ns
 import uuid
 
 import capacity_model
@@ -89,7 +89,7 @@ def manifest(a, fixture):
 
 
 def capture(a, lock):
-    from check_prefill_hybrid import Session, check, seal
+    from check_prefill_hybrid import Session, check, explain, seal
     fixture = a.source == "fixture"
     attempts = []
     a.out.mkdir(parents=True, exist_ok=False)
@@ -100,14 +100,14 @@ def capture(a, lock):
         session = Session(a.out)
         require(suite.digest(m) == session.identity, "changed manifest")
     except (OSError, ValueError, KeyError, suite.Refused) as exc:
-        suite.write(a.out / "refused.json", dict(refused=str(exc)))
+        suite.write(a.out / "refused.json", dict(refused=explain(exc)))
         raise
 
     for arm, reason in m["skipped"].items():
         print(f"SKIP {arm}: {reason}")
     for i, job in enumerate(m["jobs"]):
         print(f"{i + 1}/{len(m['jobs'])} {job}", flush=True)
-        row = dict(seq=i, job=job, manifest=session.identity, started_ns=time_ns())
+        row = dict(seq=i, job=job, manifest=session.identity, started_ns=time_ns(), start=perf_counter())
         attempts.append(row)
         suite.write(journal, attempts)
         env = environment(dict(case=dict(m["config"], mtp=job["mtp"]), arm="P"), None, fixture, None)
@@ -124,15 +124,18 @@ def capture(a, lock):
         try:
             row["health"], _ = suite.measured(a, cmd, env, log, ready=ready, lock=lock)
             if not fixture:
+                # The next worker would wait for a competitor that started during this one and leave no trace of it.
+                # Count the processes. Their command lines can hold private paths.
+                row["busy_after"] = len(suite.busy(a.busy))
                 row["host_after"] = suite.host(a)
             require(cases.fingerprint(a.ckpt, a.lib, fixture) == m["build"] and
                     suite.sha256_file(a.ids) == m["input"]["file_sha256"], "build, checkpoint or input changed")
             row["verified_build"] = suite.digest(m["build"])
         except (OSError, ValueError, suite.Refused) as exc:
-            row["refused"] = str(exc)
+            row["refused"] = explain(exc)
             raise
         finally:
-            row["finished_ns"] = time_ns()
+            row.update(finished_ns=time_ns(), end=perf_counter())
             for path in (log, raw):
                 if path.is_file():
                     row[path.suffix[1:]] = suite.sha256_file(path)

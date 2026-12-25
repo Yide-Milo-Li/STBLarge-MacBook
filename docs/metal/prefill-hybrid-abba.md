@@ -83,8 +83,10 @@ suite prompts out of tuning.
 - One supervisor holds the shared benchmark lock across the session.
   Each worker inherits it and needs AC power, a clean host check and
   a 60-second quiet VM preflight. The supervisor records VM samples
-  through exit. Each timed open starts at position zero with an empty
-  expert cache. OS file cache state remains uncontrolled.
+  through exit, then looks for competing processes again. A process
+  that both starts and ends during one worker leaves no record. Each
+  timed open starts at position zero with an empty expert cache. OS
+  file cache state remains uncontrolled.
 - Use a new directory for each independent run. Keep the manifest,
   original ID bytes, parsed IDs, attempts, logs, worker JSON and
   completion hashes together. Keep logs private. A failed or flagged
@@ -100,7 +102,32 @@ order, actual slices, spans, counters and comparisons. It checks
 independence using session IDs, launch times, process IDs within each
 session and duplicate measurements across both. File hashes detect
 edits against the recorded evidence. They cannot authenticate a
-wholly regenerated archive.
+wholly regenerated archive. Keep every session you ran, including
+the ones you do not pass to the checker. It cannot tell that others
+exist.
+
+The supervisor and its workers record each boundary on the wall clock
+and on the system-wide monotonic clock (`start`, `end`). The checker
+rejects a session in any of these cases:
+
+- The monotonic boundaries are out of order, or a worker does not fit
+  inside the recorded wait and process lifetime. Both durations are
+  rounded to 0.1 s, so each comparison allows 0.051 s per duration.
+- An engine timing slot exceeds the call or decode loop around it. The
+  checker tests each slot alone and never adds them up.
+- A decode loop is shorter than its outer interval by more than 0.051 s
+  or 1%, whichever is larger.
+- In a native session, the wall clock runs backwards, the two clocks
+  disagree by more than 2 s plus 0.1% of an interval, or more than 60 s
+  passes outside the recorded waits and workers. A host that slept, a
+  stopped supervisor and a removed attempt all look like this.
+- A native record has a field or label that marks it as synthetic,
+  simulated, mock, fixture or fake.
+
+Fixture sessions skip the last two checks and the wall clock order
+within a session. A virtual machine can set its wall clock back
+during a run. On the WSL2 host used here it stepped back by about 0.9 s
+every 32 s.
 
 ## Read the comparisons
 
