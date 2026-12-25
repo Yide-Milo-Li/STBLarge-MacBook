@@ -70,7 +70,8 @@ The same link observes `MtpDecoder::flush` and `draft`, plus the main
 decoder's `step`, `forward` and `rollback`. For steps and batched
 forwards it reads the decoder's returned route table by column. This
 checks rank order even when swapping two later ranks would leave the
-union unchanged. Layer prefill exposes the selection calls alone.
+union unchanged. Layer prefill exposes the selection calls alone, so the
+checker cannot confirm rank order within its rows.
 
 The test-only `mtp_cache_events` drains numbered events at ABI boundaries.
 Each record includes the call, phase, index, inputs or results, and
