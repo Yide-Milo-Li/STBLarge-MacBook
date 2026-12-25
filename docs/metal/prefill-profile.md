@@ -34,7 +34,13 @@ A forces chunked prefill. B enables layer prefill at 64 MiB unless `--mib` selec
 
 Each timed worker continues greedily for two windows of 128 retained tokens. Drafts use seven fixed proposals and keep the matching prefix. The fixture uses two tokens per window. The raw output keeps snapshots and deltas for main and draft hits and misses and the nine `stbl_timing` slots in [TIMING order](../../tests/metal/decode/prefill_cases.py). Lookups include cache hits. Each report also records the observed slot count, parallel CRC mode, span size, process peak RSS and VM counter changes. The manifest pins the build's eight-reader default. Trace mode checks it against the live stream.
 
-On the 48 GiB M5 Pro, `stbl-metal-prefill-2` expects 4,608 slots through 16,384 positions and 4,096 above, both with serial CRC. The checker reads older `stbl-metal-prefill-1` captures with their original short-context policy of 5,120 slots and parallel CRC. A confirmation must use the same schema across sessions.
+On the 48 GiB M5 Pro the requested context selects the cache size, even for short prompts. The checker requires a zero slot argument and verifies the effective slots and CRC against the recorded schema. A confirmation must use the same schema across sessions.
+
+| Profile | Through 16,384 positions | Above 16,384 positions |
+| --- | --- | --- |
+| `stbl-metal-prefill-3` (current) | 4,608, serial CRC | 3,840, serial CRC |
+| `stbl-metal-prefill-2` | 4,608, serial CRC | 4,096, serial CRC |
+| `stbl-metal-prefill-1` | 5,120, parallel CRC | 4,096, serial CRC |
 
 Each trace line gives one submission's dispatch count and host encode, commit, wait and GPU microseconds. A submission covering several stages is `mixed`. The last line gives stage encoding costs, exposed row and slot waits, route and QSA selection, lookup and head costs, logical tiles, spans, the group-size histogram and job totals in layer-major expert order. Stage costs leave out opening each batch and any attempt dropped for a lost binding. Copy bytes cover embedding replication, span transfers, the final layer-path logit move and MTP carry transfers. They exclude ring updates, device memory traffic and format conversion. MTP flush includes its own submissions. Chunked prefill can leave the final tile pending until the next call. Never add GPU, host wait and MTP intervals together.
 

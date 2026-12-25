@@ -39,7 +39,7 @@ def measurement(job, i, manifest, switch=None, session="a"):
     case = job["case"]
     opened = OPENED.copy()
     if case["context"] > 16384:
-        opened.update(slots=4096, parallel_crc=0)
+        opened.update(slots=3840 if cases.SCHEMA == "stbl-metal-prefill-3" else 4096, parallel_crc=0)
     pf = dict(interval(0, [100, 80, 81, 101][i % 4]), token=1, logits=HASH, pos=case["n"],
               settings=cases.settings(case, job["arm"], switch), stats=opened.copy())
     # Two mixes of the same length route to different experts.
@@ -139,6 +139,8 @@ class Profile(unittest.TestCase):
             "decode": lambda d: d["steady"]["tokens"].__setitem__(-1, 0),
             "reused": lambda d: d.update(pid=1),
             "mock": lambda d: d.update(backend="simulated"),
+            "explicit": lambda d: d.update(slots_argument=d["free"]),
+            "false zero": lambda d: d.update(slots_argument=False),
             "stale": lambda d: d["prefill"]["before"].update(main=[100, 1]),
             "timing": lambda d: d["prefill"]["delta"].update(seconds=[0] * 9),
             "fallback": lambda d: d["prefill"].update(stats=OPENED),
@@ -201,6 +203,21 @@ class Profile(unittest.TestCase):
         self.assertEqual({(r["case"]["mix"], r["case"]["mtp"]) for r in results},
                          {(mix, mtp) for mix in cases.MIXES for mtp in (False, True)})
         self.assertTrue(all("comparison" in r for r in results))
+
+    def test_historical_profiles(self):
+        for schema, short, crc in (("stbl-metal-prefill-1", 5120, 1), ("stbl-metal-prefill-2", 4608, 0)):
+            with patch.dict(OPENED, slots=short, parallel_crc=crc), patch.object(cases, "SCHEMA", schema):
+                self.create("confirm")
+            result = check.check(self.out)
+            self.assertEqual(result["profile_schema"], schema)
+            for row in result["results"]:
+                expected = (short, crc) if row["case"]["context"] <= 16384 else (4096, 0)
+                self.assertEqual({(r["slots"], r["parallel_crc"]) for r in row["runs"]}, {expected})
+            del result["profile_schema"]
+            summary = self.out / "summary.json"
+            suite.write(summary, result)
+            check.check(self.out)
+            summary.unlink()
 
     def test_budget_reaches_the_engine(self):
         # Every run of the sweep reports the 64 MiB span, as a library that ignores the budget would.

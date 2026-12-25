@@ -62,6 +62,12 @@ timing comparisons. The checker rejects this evidence with
 
 ## Collect native evidence
 
+Native workers pass zero slots to `stbl_open`. On the 48 GiB M5 Pro,
+`stbl-metal-prefill-hybrid-abba-2` requires 4,608 slots through 16,384
+positions and 3,840 above, both with serial CRC. Schema 1 used 4,096
+above 16,384. Both sessions must use the same schema, even at contexts
+where the settings agree.
+
 Use an ordinary Metal library on macOS and a clean checkout. Supply
 `--source prose` or `--source code`, the corresponding
 [training ID file](prefill-profile.md#run-a-session), `--context` with

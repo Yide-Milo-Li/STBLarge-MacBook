@@ -1109,7 +1109,9 @@ def check_capacity(a):
         print(f"Layer-wise and chunked continuations match at {stats['spans']} spans, {stats['span_bytes']} buffer bytes.")
     else:
         verify_pair(control, a.context, a.capacity, growth)
-    print(f"Verified MTP off/on fit at {a.context} positions and {a.capacity} slots.")
+    selection = "automatic" if control.get("expect_default") else "explicit"
+    print(f"Verified MTP off/on fit at {a.context} positions and {a.capacity} slots "
+          f"({selection}, scan schema {control['schema_version']}).")
 
 
 def check_phase5(a):
@@ -1151,7 +1153,8 @@ def check_phase5(a):
                 left["gen_ids"][0] != right["gen_ids"][0][:short["tokens"]]):
             raise Refused(f"{name}: generated prefix or prompt differs across Checks 2 and 3")
     if a.capacity_report:
-        from capacity_scan import verify_pair
+        from cache_policy import CURRENT_POLICY, m5_defaults, m5_pro_48g
+        from capacity_scan import MAX_CONTEXT, SCAN_SCHEMA, verify_pair
         scan = load(a.capacity_report)
         if scan.get("layer_prefill_bytes"):
             raise Refused("check the optional layer prefill scan separately from default capacity")
@@ -1160,11 +1163,34 @@ def check_phase5(a):
         default = scan.get("expect_default", False)
         if type(default) is not bool:
             raise Refused("invalid capacity selection mode")
-        slots = 4096 if default else 5120
-        verify_pair(scan, 32768, slots, growth)
-        label = f"32K at {slots} slots ({'automatic' if default else 'explicit'})"
-        if scan["physical_bytes"] != short["environment"]["memory_bytes"] or scan["prefetch_fill"]:
+        if default and scan["schema_version"] == 1:
+            raise Refused("schema 1 automatic capacity is unverified")
+        host = short["environment"]
+        if scan["physical_bytes"] != host["memory_bytes"] or scan["prefetch_fill"]:
             raise Refused("expected the same memory size and default prefetch setting for the capacity scan")
+        if scan.get("chip", host["chip"]) != host["chip"]:
+            raise Refused("the capacity scan used a different chip")
+        # The two earlier policies shared the same long-context cache. Never
+        # decide which policy ran from the number of slots under test.
+        current = scan["schema_version"] == SCAN_SCHEMA
+        slots, selection = 5120, "explicit"
+        if default:
+            selection = "automatic" if current else "historical automatic"
+            if m5_pro_48g(host):
+                slots, _ = m5_defaults(32768, CURRENT_POLICY if current else 2)
+        contexts = {32768}
+        for row in scan["runs"]:
+            context = row["context"]
+            if type(context) is not int or not 16 <= context <= MAX_CONTEXT:
+                raise Refused("invalid scan context")
+            if context >= 32768:
+                contexts.add(context)
+                if row["capacity"] != slots:
+                    raise Refused(f"expected {selection} capacity of {slots} at {context} positions")
+        for context in sorted(contexts):
+            verify_pair(scan, context, slots, growth)
+        label = (" and ".join(f"{context / 1024:g}K" for context in sorted(contexts)) +
+                 f" at {slots} slots ({selection})")
         hashes = ("library_sha256", "config_sha256")
         if not any(key in scan for key in hashes):
             if default:

@@ -147,6 +147,16 @@ class Combinations(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "application host"):
                 compare.match_profile(dirs[0], link, candidate, BUDGET)
             candidate["runs"].pop()
+            scan = dict(build=candidate["build"], physical_bytes=48 << 30, model=manifest["model"],
+                        chip="Apple M5 Pro", schema_version=5)
+            observation = dict(arms=PAIR, context=8192, capacity=4608, runs={"A": [dict(prefill=fixture.OPENED)]})
+            compare.match_profile(dirs[0], observation, scan, BUDGET)
+            self.assertEqual(observation["profile_schema"], "stbl-metal-prefill-3")
+            for changed in (dict(scan, schema_version=3), dict(scan, chip="Other")):
+                with self.assertRaisesRegex(ValueError, "capacity"):
+                    compare.match_profile(dirs[0], observation, changed, BUDGET)
+            with self.assertRaisesRegex(ValueError, "capacity context"):
+                compare.match_profile(dirs[0], dict(observation, context=32768), scan, BUDGET)
             candidate["build"]["library"] = "2" * 64
             with self.assertRaisesRegex(ValueError, "profile build"):
                 compare.match_profile(dirs[0], link, candidate, BUDGET)
@@ -466,6 +476,10 @@ class Combinations(unittest.TestCase):
                 capacity_scan.verify_pair(report, 32768, 4096, suite.growth)
         a, b = reports
         self.assertEqual(compare.compare_capacity(a, b, 32768, 4096)["activation"], "unverified")
+        previous = [scan_fixture.previous(r) for r in reports]
+        self.assertEqual(compare.compare_capacity(*previous, 32768, 4096)["schema_version"], 3)
+        with self.assertRaisesRegex(ValueError, "schemas"):
+            compare.compare_capacity(a, previous[1], 32768, 4096)
         uncapped = deepcopy(b)
         uncapped["arm"] = ALL + "+span-cap=16"
         for row in uncapped["runs"]:

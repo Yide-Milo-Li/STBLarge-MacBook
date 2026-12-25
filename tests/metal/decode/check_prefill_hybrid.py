@@ -8,6 +8,7 @@ import sys
 
 import capacity_model
 import capacity_probe
+from cache_policy import HYBRID_POLICIES, m5_defaults, m5_pro_48g
 import check_prefill_profile as profile
 from check_prefill_profile import WINDOWS, require
 from draft_experiment_analysis import count, digest, number
@@ -15,7 +16,7 @@ from prefill_arms import Once
 import prefill_cases as cases
 from prefill_evidence import Contaminated, Incomplete, clean, read
 import prefill_hybrid as hybrid
-from prefill_hybrid_abba import SCHEMA, expected_launch, plan
+from prefill_hybrid_abba import expected_launch, plan
 from prefill_qualification import decode
 import run_suite_session as suite
 
@@ -73,7 +74,7 @@ def manifest(out):
     fixture = source["source"] == "fixture"
     require(set(config) == {"mode", "window", "capacity", "prefix", "pending", "context", "budget", "tails",
                             "mtp", "arm", "span_cap"} and "trace" not in m, "unexpected capture settings")
-    require(m["schema"] == SCHEMA and re.fullmatch("[a-f0-9]{32}", m["session"]) and
+    require(m["schema"] in HYBRID_POLICIES and re.fullmatch("[a-f0-9]{32}", m["session"]) and
             m["compiler"].strip() and count(m["readers"]) == 8 and m["timing_fields"] == list(cases.TIMING)
             and m["os_file_cache"] == "uncontrolled", "invalid ABBA manifest or build settings")
     profile.validate_build(m["build"], config["arm"])
@@ -234,9 +235,9 @@ class Session:
         host = self.m["host"]
         if self.fixture:
             require(slots == 80, "wrong fixture capacity")
-        elif host["chip"] == "Apple M5 Pro" and host["memory_bytes"] == 48 << 30:
-            require(slots == (4096 if self.config["context"] > 16384 else 4608) and not opened["parallel_crc"],
-                    "wrong M5 Pro slots or CRC")
+        elif m5_pro_48g(host):
+            expected = m5_defaults(self.config["context"], HYBRID_POLICIES[self.m["schema"]])
+            require((slots, opened["parallel_crc"]) == expected, "wrong M5 Pro slots or CRC")
         self.opened = self.opened or opened
         same(self.opened, opened, "different cache settings")
         require(number(row["open_seconds"], positive=True) == number(row["open_end"]) - number(row["open_start"]),
@@ -389,7 +390,7 @@ def match(first, repeat):
     require(not first.measurements.intersection(repeat.measurements), "duplicate timing worker across sessions")
     require(first.decode_windows.isdisjoint(repeat.decode_windows), "duplicate decode window across sessions")
     require(first.last[1] < repeat.start, "overlapping or reversed sessions")
-    for key in ("config", "input", "build", "compiler", "model", "jobs"):
+    for key in ("schema", "config", "input", "build", "compiler", "model", "jobs"):
         same(first.m[key], repeat.m[key], f"changed {key} between sessions")
     same([first.m["host"][k] for k in HOST], [repeat.m["host"][k] for k in HOST], "different repeat host")
     same(first.opened, repeat.opened, "changed effective settings")
@@ -455,7 +456,8 @@ def check(out, repeat=None, revision=None, library=None, input_sha256=None, requ
     failed = any(g.get("decode_regressions") for g in groups)
     status = ("diagnostic" if first.fixture else "regression" if failed else
               "single" if repeat is None else "no_decode_regression_detected")
-    return dict(status=status, groups=groups, skipped=m["skipped"], config=m["config"], input=m["input"],
+    return dict(status=status, profile_schema=m["schema"], groups=groups, skipped=m["skipped"],
+                config=m["config"], input=m["input"],
                 revision=m["host"]["revision"], library=m["build"]["library"], opened=first.opened,
                 activation="unverified", os_file_cache=m["os_file_cache"], default_qualified=False,
                 sessions=[dict(id=s.m["session"], manifest=s.identity, attempts=seal(s.out)["attempts.json"],

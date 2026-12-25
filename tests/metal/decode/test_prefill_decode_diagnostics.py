@@ -134,7 +134,7 @@ class Diagnostics(unittest.TestCase):
         self.assertEqual([r["case"] for r in result["cases"]], cases.cases("confirm", 64))
         for row in result["cases"]:
             c = row["case"]
-            self.assertEqual(row["slots"], 4096 if c["context"] == 32768 else 4608)
+            self.assertEqual(row["slots"], 3840 if c["context"] == 32768 else 4608)
             values = row["groups"]["pooled"]["first"]["metrics"]
             self.assertEqual(values["draft_lookups"]["A"], 1120 if c["mtp"] else 0)
             self.assertEqual(values["draft_hits"]["median_B_minus_A"], -30 if c["mtp"] else 0)
@@ -231,10 +231,21 @@ class Diagnostics(unittest.TestCase):
         suite.write(self.first / "summary.json", summary)
         self.rejected(tool.report(self.first))
 
+    def test_previous_serial_policy(self):
+        with patch.object(cases, "SCHEMA", "stbl-metal-prefill-2"):
+            capture(self.first, "a", "confirm")
+        result = tool.report(self.first)
+        self.assertEqual({r["slots"] for r in result["cases"]}, {4096, 4608})
+        capture(self.repeat, "b", "confirm")
+        self.rejected(tool.report(self.first, repeat=self.repeat))
+        edit(self.first, lambda r, m: m.update(schema=cases.SCHEMA))
+        self.rejected(tool.report(self.first))
+
     def test_resealed_inconsistencies(self):
         capture(self.first, "a")
         for name, change in {
             "compiler": lambda r, m: m.update(compiler="other"),
+            "explicit": lambda r, m: r.update(slots_argument=r["free"]),
             "outputs": lambda r, m: r["steady"].update(next=2),
             "cache": lambda r, m: r["opened"].update(parallel_crc=1),
             "counter": lambda r, m: r["first"]["delta"].update(main=[40960, 0]),

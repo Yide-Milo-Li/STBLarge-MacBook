@@ -485,30 +485,49 @@ class Qualification(unittest.TestCase):
         scan = scans.ScanTests()
         scan.setUp()
         self.addCleanup(scan.doCleanups)
-        reports = []
-        for arm in ("chunked", "layer"):
-            _, _, data = scan.invoke("--capacities", "4096", "--contexts", "32768", memory=48 << 30)
+
+        def observation(arm, slots=3840):
+            _, _, data = scan.invoke("--capacities", str(slots), "--contexts", "32768", "--expect-default",
+                                     memory=48 << 30, chip="Apple M5 Pro" if slots == 3840 else "Earlier build")
             budget = 0 if arm == "chunked" else 64 << 20
-            data.update(platform="darwin", schema_version=3, model=manifest["model"], arm=arm, build=build,
+            data.update(platform="darwin", schema_version=5, model=manifest["model"], arm=arm, build=build,
                         activation="unverified", layer_prefill_bytes=budget, library_sha256=build["library"],
                         config_sha256=build["checkpoint"]["config_sha256"], largest_fit={}, vm_quiet_seconds=60)
             for row in data["runs"]:
                 row.update(status="observed", fits=None, vm_preflight=fixture.health()["vm_preflight"])
-                stats = dict(fixture.OPENED, slots=4096)
+                stats = dict(fixture.OPENED, slots=slots)
                 if budget:
                     row["estimated_bytes"]["span_budget"] = budget
                     row["estimated_bytes"]["subtotal"] += budget
                     stats.update(spans=43, span_capacity=776, span_bytes=66760832)
                 row["measured"].update(prefill_settings=arms.arm_settings(arm, budget), prefill=stats)
-            reports.append(data)
+            return data
+
+        reports = [observation(arm) for arm in ("chunked", "layer")]
         result = tool.report(self.first, capacity=self.write(reports))
         self.assertIn("capacity", result, result["reasons"])
         self.assertEqual(result["capacity"]["status"], "observed")
         self.assertIsNone(result["capacity"]["fits"])
         self.assertFalse(result["default_qualified"])
+        self.assertTrue(result["capacity"]["expect_default"])
+        explicit = deepcopy(reports)
+        for report in explicit:
+            report["expect_default"] = False
+            for row in report["runs"]:
+                row["measured"]["slots_argument"] = 3840
+        result = tool.report(self.first, capacity=self.write(explicit))
+        self.assertFalse(result["capacity"]["expect_default"])
+        self.assertIn("Explicit slot requests", " ".join(result["reasons"]))
+        for pair in ((reports[0], explicit[1]), (reports[0], scans.previous(reports[1])),
+                     list(map(scans.previous, reports)), (dict(reports[0], chip="Other"), reports[1])):
+            self.assertEqual(tool.report(self.first, capacity=self.write(pair))["status"], "failed")
         # A historical fit with library and config hashes still lacks the complete
         # build identity and cannot qualify a default in this report.
-        old = deepcopy(reports)
+        with patch.object(cases, "SCHEMA", "stbl-metal-prefill-2"):
+            session(self.repeat, "b", "confirm")
+        old = [scans.previous(observation(arm, 4096)) for arm in ("chunked", "layer")]
+        result = tool.report(self.repeat, capacity=self.write(old))
+        self.assertEqual(result["capacity"]["schema_version"], 3)
         for report in old:
             for key in ("arm", "activation", "build", "vm_quiet_seconds"):
                 del report[key]
@@ -516,14 +535,15 @@ class Qualification(unittest.TestCase):
             for row in report["runs"]:
                 row.update(status="fit", fits=True)
                 del row["measured"]["prefill_settings"]
-        for pair in (old, list(map(scans.legacy, old))):
-            result = tool.report(self.first, capacity=self.write(pair))
+        explicit_old = [dict(scans.legacy(r), expect_default=False) for r in old]
+        for pair in (old, explicit_old):
+            result = tool.report(self.repeat, capacity=self.write(pair))
             self.assertIn("capacity", result, result["reasons"])
             self.assertIsNone(result["capacity"]["fits"])
             self.assertIn("Legacy", result["capacity"]["limitation"])
             self.assertIn("Legacy library and config match only", "\n".join(tool.readable(result)))
         del old[0]["config_sha256"]
-        self.assertEqual(tool.report(self.first, capacity=self.write(old))["status"], "failed")
+        self.assertEqual(tool.report(self.repeat, capacity=self.write(old))["status"], "failed")
         # The scan records an alarm in the last sample only as the status of the probe.
         for alarm in ("compression", "counter_reset", "missing_counters"):
             with self.subTest(alarm=alarm):
