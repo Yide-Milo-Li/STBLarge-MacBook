@@ -6080,6 +6080,33 @@ def check_spill_switch(ckpt):
     with mock.patch.object(session_files.Spill, "take", lambda self, sess, at=False: np.fromfile(sess.ckpt_disk[0], np.uint8)):
         caught("switch.gone_not_looked_at", "No such file" in str(run(lambda: plain_back(t, gone))), "read without a look whether it is there: an error")
 
+    def failed_save(t):
+        """Saving a's state fails once, its checkpoint written already; a goes on from where it is, is left again and comes back."""
+        t.say("a", user("the weather? " * 20), call, ("reasoning_content", "content", "tool_calls"))
+        save = t.e.save_state
+
+        def once():
+            t.e.save_state = save
+            raise RuntimeError("stbl: state not saved")
+        t.e.save_state = once
+        err = str(run(lambda: t.say("b", user("something else"))))
+        after = len(t.files())
+        t.say("a", {"role": "tool", "tool_call_id": t.msgs["a"][-1]["tool_calls"][0]["id"], "content": "20 C"})
+        t.say("b", user("something else"))
+        n, a = t.files(), t.e.store.get("a")
+        kept = len(n) == 2 and t.spill.used == sum(os.path.getsize(os.path.join(t.spill.dir, f)) for f in n) == a.disk[1] + a.ckpt_disk[1]
+        at = len(a.ckpt_ids)
+        st, same = t.say("a", user("and now?"))
+        return err, after, n, kept, st["how"] == "resumed at checkpoint" and st["cached_tokens"] == at and same
+    t = Talk()
+    err, after, n, kept, back = failed_save(t)
+    say("switch.save_fails", "not saved" in err and after == 1 and kept and back, f"{err!r}, {after} file; left again: {n}, counted {kept}; back from its checkpoint {back}")
+    t = Talk()
+    forget = t.spill.forget
+    t.spill.forget = lambda sess, which=("disk", "ckpt_disk"): None if which == ("ckpt_disk",) and sess is t.e.cur else forget(sess, which)
+    _, _, n, kept, _ = failed_save(t)
+    caught("switch.save_fails_old_kept", len(n) == 3 and not kept, f"the older checkpoint not forgotten: {n}")
+
     for both in (True, False):
         t = Talk()
         t.say("a", user("a long question " * 20))

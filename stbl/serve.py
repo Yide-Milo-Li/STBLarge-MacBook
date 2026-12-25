@@ -292,6 +292,7 @@ class Sessions:
         for k, at in (("ckpt", "ckpt_disk"), ("state", "disk")):
             if getattr(old, k) is None:
                 continue
+            self.spill.forget(old, (at,))  # (an older one: a switch that failed after writing it left old in place)
             need = getattr(old, k).nbytes + (0 if k == "state" else room if old.state is None else old.state.nbytes)
             while self.spill.used + need > self.spill.budget:
                 far = next((s for s in self.items.values() if s.ckpt_disk and s is not keep), None)
