@@ -6,6 +6,16 @@ endif
 MTP_CACHE_OBJS ?= $(addprefix $(O)/,$(notdir $(API:.cpp=.o))) $(O)/mock_dispatcher.o
 MTP_CACHE_DIR := $(O)/mtp-cache
 -include $(MTP_CACHE_DIR)/probe.d
+
+# The fixture build owns the object recipes. Its .d files tell make when an object
+# is older than this checkout, so the probe cannot certify code that was replaced.
+# A copied object's .d still names the old directory and would hide its headers.
+$(foreach o,$(MTP_CACHE_OBJS),$(if $(filter $(o):,$(file <$(o:.o=.d))),,\
+    $(error $(o) needs the .d file of a build in this directory. Rebuild the fixture objects)))
+include $(MTP_CACHE_OBJS:.o=.d)
+$(MTP_CACHE_OBJS):
+	@echo "$@ is missing or older than its sources. Rebuild the fixture objects" >&2; false
+
 .PHONY: mtp-cache-probe
 mtp-cache-probe: $(MTP_CACHE_DIR)/probe.so
 

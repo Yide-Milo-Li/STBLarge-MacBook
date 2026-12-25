@@ -5,12 +5,18 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import check_mtp_cache as check
+
+
+MK = Path(__file__).with_name("mtp_cache.mk").resolve()
 
 
 def example():
@@ -183,6 +189,29 @@ class Offline(unittest.TestCase):
         rows[2][2].reverse()  # Rejected row repeats four earlier hits.
         with self.assertRaisesRegex(ValueError, "columns"):
             check.replay(t)
+
+
+@unittest.skipUnless(sys.platform == "linux" and shutil.which("make"), "needs GNU make on Linux")
+class Build(unittest.TestCase):
+    def test_stale_objects(self):
+        # Linking objects of replaced sources would certify a cache that is no longer in the checkout.
+        with tempfile.TemporaryDirectory() as directory:
+            obj, source = Path(directory) / "a.o", Path(directory) / "a.cpp"
+            obj.touch()
+            source.touch()
+
+            def make(target, age):
+                obj.with_suffix(".d").write_text(f"{target}: \\\n {source}\n", encoding="ascii")
+                os.utime(source, (obj.stat().st_mtime + age,) * 2)
+                return subprocess.run(["make", "-C", MK.parents[3] / "stbl/metal/engine", "-f", "Makefile", "-f", MK,
+                                       f"O={directory}", f"MTP_CACHE_OBJS={obj}", f"{directory}/a.o"], capture_output=True, text=True)
+
+            self.assertEqual(make(obj, -9).returncode, 0)
+            for target, age, message in ((obj, 9, "older than its sources"), ("/old/a.o", -9, "needs the .d file")):
+                with self.subTest(target=target, age=age):
+                    result = make(target, age)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(message, result.stderr)
 
 
 class Fixture(unittest.TestCase):

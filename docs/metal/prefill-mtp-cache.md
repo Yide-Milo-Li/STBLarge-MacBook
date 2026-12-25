@@ -15,9 +15,15 @@ with its converted F11 stores and the **object files** of its dispatcher
 build. Set `CKPT` to the fixture directory, `OUT` to a fresh directory and
 `O` to the absolute path of the PIC objects. The
 [make fragment](../../tests/metal/decode/mtp_cache.mk) expects the engine
-`API` objects by basename and `mock_dispatcher.o` there. The local CPU
-dispatcher and fixture weights are separate prerequisites. A finished
-shared library alone cannot supply the link-time probes.
+`API` objects by basename and `mock_dispatcher.o` there, each beside the
+`.d` file that `-MMD -MP` wrote for it. The local CPU dispatcher and
+fixture weights are separate prerequisites. A finished shared library
+alone cannot supply the link-time probes.
+
+The build stops if an object is missing, older than its sources or copied
+from another directory. Make compares only timestamps. A `git archive` or
+a copy can date changed sources before the objects. Before relying on a
+capture, compile the objects from this checkout into an empty `O`.
 
 Clear inherited `STBL_`, `P5_` and `MOCK_` variables. Keep the capture
 private because it includes token IDs, expert choices and prompt logits.
@@ -35,7 +41,8 @@ The default consumes the first six IDs from `ids.txt`, uses 80 slots and
 retains eight tokens in `first` and two more in `steady`. Each window
 accepts 1–128 retained tokens. Context equals the prompt length plus both
 windows. The optional fixture test expects the partial match described
-below. Without arguments the tests run offline and skip the fixture cases.
+below. Without arguments the tests skip the fixture cases. The check for
+stale objects needs GNU make on Linux.
 
 Each schedule piece makes one ABI call on the same model. These two cases
 exercise pending chunked work before a layer call, a chunked suffix and
@@ -79,7 +86,9 @@ The capture prints a SHA-256 digest of the plan and records. Keep it
 separately and pass it to the checker with `--sha256` to pin the recording.
 The plan includes digests of the probe library, fixture IDs, config and
 both store manifests. The digest detects edits against a known capture.
-It cannot authenticate the producer or recover missing events. A
+It cannot authenticate the producer or recover missing events. The library
+digest identifies the linked binary and says nothing about which sources
+its objects came from. A
 [main-only RouteTrace](cache-sim.md#qwen4-layer-wise-prefill-and-decode)
 lacks draft accesses and rollback boundaries and cannot be used here.
 
