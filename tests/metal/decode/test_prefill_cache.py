@@ -3,10 +3,15 @@ import argparse
 from copy import deepcopy
 import hashlib
 import json
+import os
 from pathlib import Path
+import runpy
+import signal
 import struct
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -112,6 +117,47 @@ class Offline(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "position 11"):
             ordered_trace(p, control, RAW)
 
+    def test_capture_refusals(self):
+        script = str(Path(__file__).with_name("prefill_cache.py"))
+        argv = [script, "--source", "prose", "--schedule", "layer:4096", "--capacity", "4608", "--context", "4352"]
+        for name in ("lib", "ckpt", "ids", "out"):
+            argv += ["--" + name, "missing"]
+        with patch("prefill_profile.benchmark_lock", side_effect=suite.Refused("lock is held")):
+            with patch.object(sys, "argv", argv), patch("sys.stderr"), self.assertRaises(SystemExit) as refused:
+                runpy.run_path(script, run_name="__main__")
+            self.assertEqual(refused.exception.code, 2)
+            with patch.object(sys, "argv", argv + ["--span-limit", "776"]), self.assertRaisesRegex(SystemExit, "lock is held"):
+                runpy.run_path(script, run_name="__main__")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "the worker needs Linux or macOS")
+    def test_worker_follows_supervisor(self):
+        worker = Path(__file__).with_name("prefill_cache_worker.py")
+        launch = ("import os, subprocess, sys; p = subprocess.Popen([sys.executable, '-B', *sys.argv[1:], str(os.getpid())]); "
+                  "print(p.pid, flush=True); p.wait()")
+        with tempfile.TemporaryDirectory() as tmp:
+            # Opening a FIFO without a writer holds the worker before it needs a model.
+            os.mkfifo(Path(tmp, "plan.json"))
+            supervisor = subprocess.Popen([sys.executable, "-c", launch, worker, "ckpt", "lib", tmp, "control"],
+                                          stdout=subprocess.PIPE, text=True)
+            pid = int(supervisor.stdout.readline())
+            try:
+                time.sleep(2)
+                os.kill(pid, 0)
+                supervisor.kill()
+                supervisor.wait()
+                deadline = time.monotonic() + 20
+                with self.assertRaises(ProcessLookupError):
+                    while time.monotonic() < deadline:
+                        os.kill(pid, 0)
+                        time.sleep(0.1)
+                pid = None
+            finally:
+                supervisor.kill()
+                supervisor.wait()
+                supervisor.stdout.close()
+                if pid is not None:
+                    os.kill(pid, signal.SIGKILL)
+
     def test_complete_bundle(self):
         if REPLAY is None:
             self.skipTest("pass --replay to exercise the compiled C++ tool")
@@ -164,7 +210,19 @@ class Offline(unittest.TestCase):
             row[path[-1]] = value
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, reason):
                 check.crosscheck(p, "observed", record, control, ROUTES, report["runs"][1])
+        # A real divergence moves counters and keys together. Report the key,
+        # unless prefetch or MTP already explains both.
+        record = deepcopy(observed)
+        after = record["calls"][0]["after"]
+        record["calls"][0]["delta"] = after["main"] = [1, 5]
+        after["ready_mru"][0] = 1 << 33 | 3
+        for reads, reason in ((0, r"prefill\[0\]@0.after.resident_lru\[5\]: expected 9, got 11"),
+                              (1, r"prefill\[0\]@0.after.prefetch\[0\]")):
+            after["prefetch"][0] = reads
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                check.crosscheck(p, "observed", record, control, ROUTES, report["runs"][1])
         for change, reason in [
+            (lambda r: r["runs"][1]["pieces"][0].update(span_capacity=8), "--span-limit 10 gives"),
             (lambda r: r["trace"].update(ids_crc32c=1), "ids_crc32c"),
             (lambda r: r["assumptions"].update(mtp=True), "mtp"),
             (lambda r: r["runs"][1].update(capacity=9), "capacity"),

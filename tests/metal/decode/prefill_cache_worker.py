@@ -3,6 +3,7 @@ import ctypes as ct
 import os
 from pathlib import Path
 import sys
+import threading
 
 import capacity_probe
 from check_prefill_cache import HISTORY, ROLES, calls, settings, validate_plan
@@ -91,4 +92,6 @@ def worker(ckpt, library, out, role):
 
 
 if __name__ == "__main__":
+    # The supervisor's death releases the benchmark lock. Do not keep the model open after it.
+    threading.Thread(target=capacity_probe.follow, args=(int(sys.argv[5]),), daemon=True).start()
     worker(*map(Path, sys.argv[1:4]), sys.argv[4])

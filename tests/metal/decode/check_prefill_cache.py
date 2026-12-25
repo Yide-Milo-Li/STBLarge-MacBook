@@ -84,6 +84,9 @@ def validate_plan(plan, raw_ids):
 
 
 def snapshot(stage, snap, pos, main, cache):
+    # Name unsupported activity before the cache changes that it causes.
+    idle = dict(pos=pos, draft=[0, 0], prefetch=[0] * 4)
+    same(stage, {key: snap[key] for key in idle}, idle)
     keys = snap["ready_mru"]
     experts = cache.model["experts"]
     require(type(keys) is list and len(keys) <= cache.capacity, f"{stage}: invalid READY count")
@@ -95,8 +98,7 @@ def snapshot(stage, snap, pos, main, cache):
         require(layer < cache.model["layers"] and expert < experts, f"{stage}: invalid READY key {layer}/{expert}")
         lru.append(layer * experts + expert)
     same(stage + ".resident_lru", lru, list(cache.keys))
-    same(stage, snap, dict(pos=pos, main=main, draft=[0, 0], prefetch=[0] * 4, ready_mru=keys,
-                           free=cache.capacity - len(lru)))
+    same(stage, snap, dict(idle, main=main, ready_mru=keys, free=cache.capacity - len(lru)))
 
 
 def crosscheck(plan, role, run, reference, routes, replay_run):
@@ -119,10 +121,11 @@ def crosscheck(plan, role, run, reference, routes, replay_run):
     def compare(row, expected, actual):
         nonlocal pos, main
         delta = [expected["hits"], expected["misses"]]
-        same(stage + ".hits_misses", row["delta"], delta)
         main = [a + b for a, b in zip(main, delta)]
         pos += expected["tokens"]
+        # Counters cannot identify a key, so compare the resident order first.
         snapshot(stage + ".after", row["after"], pos, main, cache)
+        same(stage + ".hits_misses", row["delta"], delta)
         same(stage + ".replay", actual, expected)
 
     for i, (mode, n) in enumerate(spec):
@@ -149,6 +152,9 @@ def crosscheck(plan, role, run, reference, routes, replay_run):
         width = stats["span_capacity"] or WIDTH
         lengths = [min(width, n - j) for j in range(0, n, width)]
         same(stage + ".spans", row["spans"], lengths)
+        require(piece["span_capacity"] == stats["span_capacity"],
+                f"{stage}: --span-limit {plan['span_limit']} gives a span capacity of {piece['span_capacity']}, "
+                f"but the engine used {stats['span_capacity']}")
         pipeline = layer and env[SWITCHES["pipeline"]] == "1"
         m = cache.model
         lease = min(WIDTH * m["top_k"], m["experts"] // 2 if pipeline else m["experts"])

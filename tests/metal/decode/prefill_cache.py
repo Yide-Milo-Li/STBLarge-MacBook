@@ -39,7 +39,7 @@ def capture(args):
            if not k.startswith(("STBL_", "MOCK_", "P5_", "DYLD_", "MTL_", "METAL_", "SUITE_"))}
     records = {}
     for role in ROLES:
-        subprocess.run([sys.executable, "-B", worker, ckpt, library, out, role], env=env, check=True)
+        subprocess.run([sys.executable, "-B", worker, ckpt, library, out, role, str(os.getpid())], env=env, check=True)
         require(build == fingerprint(ckpt, library, fixture), f"{role}: build or checkpoint changed")
         records[role] = read(out / f"{role}.json")
         require(records[role]["plan"] == suite.digest(plan), f"{role}: plan changed")
@@ -61,11 +61,15 @@ def main():
     parser.add_argument("--first", type=int, default=128)
     parser.add_argument("--steady", type=int, default=128)
     parser.add_argument("--budget", type=int, default=64 << 20, help="layer budget in bytes")
-    parser.add_argument("--span-limit", type=int, help="budget limit in positions before cap and tail (default: prompt length)")
+    parser.add_argument("--span-limit", type=int, help="budget limit in positions before cap and tail, required for training inputs "
+                        "(fixture default: prompt length)")
     parser.add_argument("--arm", type=canonical, action=Once,
                         help="common layer settings, e.g. pipeline+span-cap=16+short-tail=1 (default: layer)")
     args = parser.parse_args()
     args.arm = args.arm or "layer"
+    if args.span_limit is None and args.source != "fixture":
+        # The plan seals this limit. A wrong one is found only after both opens.
+        parser.error("training inputs need --span-limit, the positions that --budget allows per span")
     with nullcontext() if args.source == "fixture" else benchmark_lock():
         capture(args)
     print("Captured both opens. Run check_prefill_cache.py for the offline comparison.")
@@ -74,5 +78,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, suite.Refused, subprocess.CalledProcessError) as exc:
         sys.exit(f"Cache capture refused: {exc}")

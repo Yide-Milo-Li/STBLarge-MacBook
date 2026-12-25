@@ -46,9 +46,13 @@ expert catalog. Both windows must fit after the prompt.
 `pipeline`, `span-cap=N` and `short-tail=N`. The default is `layer` with
 a 64 MiB byte budget. The replay needs the budget limit **in positions**
 before the planner applies either span option. It defaults to the prompt
-length for small fixtures. For a budget-limited run, supply `--budget` in
-bytes and the matching `--span-limit` in positions. The checker compares the
-resulting plan with each call's ABI counters. It rejects a mismatched split.
+length for small fixtures and is required for training inputs. For a
+budget-limited run, supply `--budget` in bytes and the matching
+`--span-limit` in positions. The [planner table](prefill-span.md#how-the-planner-chooses-a-capacity)
+gives 776 for `layer` and 1,080 for `batch-swiglu` at 64 MiB without a cap
+or tail. The checker compares the resulting plan with each call's ABI
+counters. It rejects a mismatched split, and the limit is part of the plan,
+so correcting it takes a new capture.
 
 `--source fixture` checks the ID file against the fixture's `ids.txt`.
 The `prose` and `code` inputs require a Metal backend and the corresponding
@@ -72,7 +76,9 @@ leases.
 
 Copy the whole capture directory to recheck it offline with
 [check_prefill_cache.py](../../tests/metal/decode/check_prefill_cache.py).
-No checkpoint or engine library is needed for this step.
+No checkpoint or engine library is needed for this step. A capture of a
+training input also needs a checkout with the same training prompts and
+model registry revision.
 
 - `plan.json` binds the IDs, model shape, slot size, settings, library and
   shader hashes, checkpoint metadata and store manifest hashes.
@@ -94,7 +100,9 @@ No checkpoint or engine library is needed for this step.
   The checker reverses it and converts each key to
   `layer * experts + expert` for comparison, oldest first. For example,
   `observed.steady@39.after.resident_lru[0]` identifies the next eviction
-  candidate after the steady window starting at position 39.
+  candidate after the steady window starting at position 39. At each
+  boundary the checker compares MTP and prefetch activity first, then the
+  resident keys, then the counters.
 
 A successful check prints `cache_agreement` with the observed counts and
 build and trace hashes. Missing evidence, unexpected MTP or prefetch,
