@@ -622,8 +622,13 @@ def smoke(path):
     for group, old in zip(result["runs"], controls, strict=True):
         assert group["capacity"] == old["capacity"] and group["prefill"] == old["prefill"]
         assert len(group["pieces"][0]["prefill"]["victims"]) == old["prefill"]["evictions"]
+        if old["mode"] == "chunked":
+            chunked = old["resident_lru"]
         expected = [0] if old["mode"] == "chunked" else [0, *tails]
         for policy, tail in zip(group["policies"], expected, strict=True):
+            # Each capacity compares with its own chunked control, taken here from v1.
+            assert policy["vs_lru"] == difference(policy["resident_lru"], old["resident_lru"])
+            assert policy["vs_chunked"] == difference(policy["resident_lru"], chunked)
             assert policy["tail_positions"] == tail and policy["resident_by_layer"] == old["resident_by_layer"]
             assert sorted(policy["resident_lru"]) == sorted(old["resident_lru"])
             if not tail:
