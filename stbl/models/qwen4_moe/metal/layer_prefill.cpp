@@ -4,12 +4,14 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
 #include "models/qwen4_moe/metal/gdn_columns.h"
 #include "models/qwen4_moe/metal/mtp_decoder.h"
 #include "models/qwen4_moe/metal/ple_columns.h"
+#include "models/qwen4_moe/metal/prefill_fast_plan.h"
 #include "models/qwen4_moe/metal/prefill_reduce.h"
 #include "models/qwen4_moe/metal/prefill_storage.h"
 #include "models/qwen4_moe/metal/prefill_trace.h"
@@ -103,6 +105,7 @@ private:
     Qwen4Decoder::PrefillTile tile;
     std::vector<RouteSelection> routes;
     std::vector<reference::PrefillSlot> residents;
+    std::optional<PrefillFastPlan> fast_plan;
     std::vector<PrefillJob> jobs;
     std::string why;
 
@@ -158,6 +161,7 @@ bool LayerPrefill::reserve(uint32_t count, uint64_t budget, PrefillSpanLimits li
     if (!d.disp_.alloc_shared(bytes, span, err)) return false;
     routes.reserve(capacity);
     residents.resize(s.experts);
+    if (prefill_fast_plan_requested()) fast_plan.emplace(s, capacity);
     jobs.resize(size_t{kForwardWidth} * s.top_k);
     d.history_.reserve(d.position_ + count);
     d.late_rows_.reserve(1);
@@ -481,7 +485,9 @@ void LayerPrefill::experts() {
             lease(groups + first, n, pairs, std::min(width, count - first - n));
         }
     };
-    pf::schedule(s, layer, 1, routes, residents, pipeline ? s.experts : width, run);
+    const size_t batch = pipeline ? s.experts : width;
+    if (fast_plan) fast_plan->schedule(s, layer, routes, residents, batch, run);
+    else pf::schedule(s, layer, 1, routes, residents, batch, run);
 }
 
 void LayerPrefill::reduce(uint32_t first, uint32_t end) {
