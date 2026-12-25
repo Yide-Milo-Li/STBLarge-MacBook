@@ -26,17 +26,21 @@ ordinary library SHA-256 to pin a particular build.
 
 The [evidence checks](../../tests/metal/decode/prefill_evidence.py) verify
 the raw profiles and match the sessions. The diagnostic reads the worker
-bytes against those same hashes. It rejects copied decode windows even
-when process details differ. Smoke runs supply no timings. Hashes cannot
-authenticate the source or establish how far apart the sessions ran.
+bytes against those same hashes. It rejects a decode window that repeats
+another's counters, even with a changed wall time or shifted snapshots.
+Smoke runs supply no timings. Hashes cannot authenticate the source or
+establish how far apart the sessions ran.
 
 ## Read the comparison
 
 Start with the control A. A layer or switch parent measures the change
-from that parent alone. Only a direct chunked control sets
-`direct_chunked_regression` to a boolean. Keep budgets, prompt mixes,
-lengths, contexts and MTP modes separate. Each case reports effective
-slots and parallel CRC. On the 48 GiB M5 Pro the older schema 1 used
+from that parent alone. With a direct chunked control,
+`direct_chunked_regression` is true after any regression and false only
+with status `observed`. It is null otherwise. `regression` covers just the
+supplied windows, so false in an `incomplete` report clears nothing.
+
+Keep budgets, prompt mixes, lengths, contexts and MTP modes separate. Each
+case reports effective slots and parallel CRC. On the 48 GiB M5 Pro the older schema 1 used
 5,120 slots and parallel CRC through 16K. Schema 2 uses 4,608 and serial
 CRC there. Both use 4,096 and serial CRC above 16K. Sessions from different
 schemas cannot be combined.
@@ -64,8 +68,13 @@ The [worker](../../tests/metal/decode/prefill_worker.py) records cumulative
 lookups each equal hits plus misses. With MTP on, every round scores seven
 proposals. Main verification looks up the union of routed experts per
 layer before rollback. Rejected positions can therefore contribute work.
-The wall clock includes drafting and rollback. A chunked prompt can also
-leave a final MTP flush for the first window.
+The wall clock includes drafting and rollback.
+
+Chunked prefill leaves the state fold of its last tile of up to eight
+positions pending, and its flush with MTP on. The first window pays for
+both. Layer prefill finishes them before it returns. A comparison against
+chunked can therefore understate a slowdown in `first`. Check `steady` too,
+and a layer parent, which has no such difference.
 
 The five populated [stbl_timing slots](../../stbl/metal/engine/stbl_api.cpp)
 describe main forward calls. Their `delta.seconds` values already use seconds.
@@ -79,15 +88,17 @@ describe main forward calls. Their `delta.seconds` values already use seconds.
 | `head_s` | Host logit scan and head checks |
 
 These observations can suggest what to investigate. They cannot establish
-why decode slowed. Work can overlap, and the slots leave some work
-unmeasured. Do not add them or infer GPU execution time, disk bandwidth,
-or a separate draft cost. OS file cache state was uncontrolled.
+why decode slowed. The calling thread times the five slots one after
+another, so the diagnostic rejects slots that together exceed the window.
+Background reads and GPU work can still overlap them, and they leave out
+drafting and other host work. Do not add them or infer GPU execution time,
+disk bandwidth or a separate draft cost. OS file cache state was uncontrolled.
 
 ## Exit status and coverage
 
 - `regression` means at least one window exceeded noise against the supplied control.
 - `incomplete` lists missing evidence. A single sequence can still reveal a regression.
-- `failed` or `contaminated` withholds all timings. A missing input file also leaves `cases` empty.
+- `failed` or `contaminated` withholds all timings. A missing input file also leaves `cases` empty, and the reason names its session.
 - `observed` means no decode regression in both sessions and the pooled data across the full direct `confirm` matrix, with matched parity and a trace for explicit switches.
 
 Only `observed` exits 0. Other reports exit 1 and usage errors exit 2.

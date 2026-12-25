@@ -20,9 +20,11 @@ SCHEMA = "stbl-metal-prefill-decode-diagnostics-1"
 RETAINED = 128
 SLOTS = ("expert_read", "router", "row_wait", "compute", "head")
 LIMITS = [
-    "Observations only. Intervals can overlap. Do not add them or infer a cause.",
+    "Observations only. Reads and GPU work can overlap these host intervals. Do not add them or infer a cause.",
     "Expert read is exposed wait. Router includes lookup. Compute includes encoding and batch wall time.",
     "No isolated GPU or draft times and no bandwidth measurement. OS file cache state was uncontrolled.",
+    "Chunked prefill leaves its last tile to fold, and flush with MTP on, in the first window. "
+    "Against chunked, that can understate a first-window slowdown.",
     "Capture hashes check consistency. They cannot authenticate the source or time between sessions.",
 ]
 
@@ -30,6 +32,13 @@ LIMITS = [
 def check_origin(record):
     require(not any(record.get(k) for k in ("synthetic", "mock", "simulated", "fixture")) and
             record.get("backend", "metal") == "metal", "synthetic or mixed evidence")
+
+
+def measurement(window):
+    """Identify the counters of a window without its wall time or cumulative snapshots."""
+    delta = window["delta"]
+    # The slots sum nanosecond clock readings. Rounding absorbs the last bits lost when a copy is rebased.
+    return suite.digest([delta["main"], delta["draft"], [round(t, 9) for t in delta["seconds"]]])
 
 
 def workers(directory, identity, role, seen):
@@ -59,15 +68,15 @@ def workers(directory, identity, role, seen):
             continue
         check_origin(row["prefill"])
         # The supervisor rounds process time to tenths. These three wall intervals run in sequence.
-        if "seconds" in health:
-            wall = row["open_to_token_seconds"] + sum(row[w]["seconds"] for w in WINDOWS)
-            require(wall <= number(health["seconds"]) + .05, "open and decode exceed recorded worker time")
+        wall = row["open_to_token_seconds"] + sum(row[w]["seconds"] for w in WINDOWS)
+        require(wall <= number(health["seconds"]) + .05, "open and decode exceed recorded worker time")
         values = {w: window_values(row[w], manifest["model"], job["case"]["mtp"]) for w in WINDOWS}
         if role == "trace":
             continue
-        # Replaying even one window can shrink its noise despite different open times or RSS.
+        # Replaying even one window can shrink its noise or hide a slowdown, even with a changed
+        # wall time and snapshots shifted to follow another prefill.
         for w in WINDOWS:
-            key = suite.digest(row[w])
+            key = measurement(row[w])
             require(key not in seen, f"duplicate decode window in {role} worker {i} ({w})")
             seen.add(key)
         yield dict(session=role, seq=i, arm=job["arm"], **values)
@@ -97,7 +106,10 @@ def window_values(window, model, mtp):
         require(rounds * layers * k <= values["main_lookups"] <= layers * upper,
                 "impossible verification lookup count")
     times = dict(zip(cases.TIMING, delta["seconds"], strict=True))
-    require(max(times.values()) <= values["wall_s"] * (1 + 1e-6), "stbl_timing slot exceeds decode window")
+    # Every forward scans its logits. A decode forward times its slots one after another on the calling
+    # thread, so together they must fit in the window.
+    require(times["head"] > 0, "stale head timing")
+    require(sum(times.values()) <= values["wall_s"] * (1 + 1e-6), "stbl_timing slots exceed the decode window")
     values.update({name + "_s": times[name] for name in SLOTS})
     return values
 
@@ -154,10 +166,12 @@ def diagnose(first, *, repeat=None, parity=None, trace=None, revision=None, libr
     if switches(arms["B"]) and trace is None:
         missing.append("Missing matched diagnostic trace for switch activation.")
     status = "regression" if regression else "incomplete" if missing else "observed"
+    # One regression settles the question. Its absence needs the complete evidence.
+    settled = direct and status != "incomplete"
     return dict(status=status, reasons=missing, arms=arms, matrix=plan["matrix"], profile_schema=base["schema"],
                 revision=base["host"]["revision"], library=base["build"]["library"], sessions=sessions,
                 activation="diagnostic build only" if trace else "unverified", cases=reports,
-                regression=regression, direct_chunked_regression=regression if direct else None)
+                regression=regression, direct_chunked_regression=regression if settled else None)
 
 
 def report(first, **options):
@@ -168,9 +182,14 @@ def report(first, **options):
         return result
     except evidence.Contaminated as exc:
         status, reason = "contaminated", str(exc)
-    except (FileNotFoundError, evidence.Incomplete) as exc:
-        status = "incomplete"
-        reason = f"Missing {Path(exc.filename).name}" if isinstance(exc, FileNotFoundError) else str(exc)
+    except FileNotFoundError as exc:
+        # Every session uses the same file names. Name the session without its local path.
+        path = Path(exc.filename)
+        roles = dict(first=first, **{k: options.get(k) for k in ("repeat", "parity", "trace")})
+        where = next((f" in the {role} session" for role, d in roles.items() if d == path.parent), "")
+        status, reason = "incomplete", f"Missing {path.name}{where}"
+    except evidence.Incomplete as exc:
+        status, reason = "incomplete", str(exc)
     except (OSError, ValueError, TypeError, KeyError, IndexError, ArithmeticError, AttributeError, RecursionError,
             suite.Refused) as exc:
         status = "failed"

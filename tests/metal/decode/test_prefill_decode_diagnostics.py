@@ -39,9 +39,28 @@ def counters(row, manifest):
         previous = window
 
 
+def seal(path):
+    edit(path, counters)
+    # The supervisor always records the process time, which the shared fixture omits.
+    rows = suite.load(path / "attempts.json")
+    for row in rows:
+        row["health"]["seconds"] = 200
+    suite.write(path / "attempts.json", rows)
+
+
 def capture(path, key, matrix="screen", mode="time", switch=None):
     session(path, key, matrix, mode, switch)
-    edit(path, counters)
+    seal(path)
+
+
+def rebase(row, deltas):
+    """Give both windows new deltas and shift their snapshots to follow the row's own prefill."""
+    before = row["prefill"]["after"]
+    for key, delta in zip(profile.WINDOWS, deltas, strict=True):
+        after = {k: [x + y for x, y in zip(before[k], delta[k], strict=True)] for k in before}
+        row[key].update(before=before, after=after,
+                        delta={k: [y - x for x, y in zip(before[k], after[k])] for k in before})
+        before = after
 
 
 class Diagnostics(unittest.TestCase):
@@ -97,6 +116,16 @@ class Diagnostics(unittest.TestCase):
         text = "\n".join(tool.readable(result))
         for note in ("7.50%", "1.42%", "expert_read +46.875", "REGRESSION", "overlap", "Missing matched"):
             self.assertIn(note, text)
+        args = [sys.executable, "-B", tool.__file__, self.first, "--repeat", self.repeat]
+        self.assertEqual(subprocess.run(args, capture_output=True).returncode, 1)
+
+    def test_partial_matrix_is_never_observed(self):
+        for key, path, mode in (("a", self.first, "time"), ("b", self.repeat, "time"), ("c", self.parity, "parity")):
+            capture(path, key, mode=mode)
+        result = tool.report(self.first, repeat=self.repeat, parity=self.parity)
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(result["reasons"], ["Missing the full 12-case confirmation matrix."])
+        self.assertIsNone(result["direct_chunked_regression"])
 
     def test_confirm_keeps_mtp_and_32k_separate(self):
         for key, path, mode in (("a", self.first, "time"), ("b", self.repeat, "time"), ("c", self.parity, "parity")):
@@ -107,7 +136,9 @@ class Diagnostics(unittest.TestCase):
         result = json.loads(data)
         self.assertEqual(result["status"], "observed")
         self.assertFalse(result["default_qualified"])
-        self.assertFalse(result["regression"])
+        self.assertIs(result["regression"], False)
+        self.assertIs(result["direct_chunked_regression"], False)
+        self.assertIsNone(tool.report(self.first, repeat=self.repeat)["direct_chunked_regression"])
         self.assertEqual([r["case"] for r in result["cases"]], cases.cases("confirm", 64))
         for row in result["cases"]:
             c = row["case"]
@@ -178,7 +209,7 @@ class Diagnostics(unittest.TestCase):
     def test_matched_trace_and_parity_are_never_timing_samples(self):
         for path, mode in ((self.first, "time"), (self.parity, "parity"), (self.trace, "trace")):
             combo.session(path, mode, path.name)
-            edit(path, counters)
+            seal(path)
         result = tool.report(self.first, parity=self.parity, trace=self.trace)
         self.assertEqual(result["status"], "incomplete", result["reasons"])
         self.assertEqual(result["activation"], "diagnostic build only")
@@ -233,7 +264,7 @@ class Diagnostics(unittest.TestCase):
 
     def test_impossible_mtp_counters(self):
         capture(self.first, "a", "confirm")
-        for group, hits in (("draft", 1), ("draft", 7 * 8 * 129), ("main", 1), ("main", 10**6)):
+        for group, hits in (("draft", 1), ("draft", 1121), ("draft", 7 * 8 * 129), ("main", 1), ("main", 10**6)):
             with self.subTest(group=group, hits=hits):
                 def change(row, manifest):
                     if row["seq"] == 4:
@@ -275,6 +306,9 @@ class Diagnostics(unittest.TestCase):
         rows[0]["health"]["seconds"] = 114.9
         suite.write(path, rows)
         self.rejected(tool.report(self.first))
+        del rows[0]["health"]["seconds"]
+        suite.write(path, rows)
+        self.assertIn("missing field 'seconds'", tool.report(self.first)["reasons"][0])
         suite.write(path, original[:-1])
         self.rejected(tool.report(self.first), "incomplete")
         suite.write(path, original + original)
@@ -287,6 +321,53 @@ class Diagnostics(unittest.TestCase):
         path.write_text('[{"seconds":1e999}]')
         self.rejected(tool.report(self.first))
 
+    def test_rebased_window_cannot_hide_regression(self):
+        capture(self.first, "a")
+        edit(self.first, lambda r, m: r["first"].update(seconds=2.3 if r["job"]["arm"] == "B" else 2))
+        result = tool.report(self.first)
+        self.assertEqual(result["cases"][0]["regressions"], ["first ABBA first"])
+        source = suite.load(self.first / "000.json")
+
+        def replay(row, manifest):
+            if row["seq"] == 1:
+                rebase(row, [source[k]["delta"] for k in profile.WINDOWS])
+                self.assertNotEqual(row["first"]["before"], source["first"]["before"])
+                row["first"]["seconds"] = 2.0001
+
+        edit(self.first, replay)
+        result = tool.report(self.first)
+        self.rejected(result)
+        self.assertEqual(result["reasons"], ["duplicate decode window in first worker 1 (first)"])
+
+    def test_slots_fit_in_window(self):
+        for change, reason in (({5: 1.75}, "slots exceed"), ({7: 0}, "stale head")):
+            capture(self.first, "a")
+
+            def slots(row, manifest):
+                deltas = [row[k]["delta"] for k in profile.WINDOWS]
+                for i, value in change.items():
+                    deltas[1]["seconds"][i] = value
+                rebase(row, deltas)
+                self.assertLess(max(deltas[1]["seconds"]), row["steady"]["seconds"])
+
+            edit(self.first, slots)
+            result = tool.report(self.first)
+            self.rejected(result)
+            self.assertIn(reason, result["reasons"][0])
+
+    def test_missing_sessions_are_named(self):
+        capture(self.first, "a")
+        self.assertEqual(tool.report(self.repeat)["reasons"], ["Missing manifest.json in the first session"])
+        for role, path in (("repeat", self.repeat), ("parity", self.parity), ("trace", self.trace)):
+            result = tool.report(self.first, **{role: path})
+            self.rejected(result, "incomplete")
+            self.assertEqual(result["reasons"], [f"Missing manifest.json in the {role} session"])
+        capture(self.repeat, "b")
+        (self.repeat / "002.json").unlink()
+        result = tool.report(self.first, repeat=self.repeat)
+        self.rejected(result, "incomplete")
+        self.assertEqual(result["reasons"], ["Missing 002.json in the repeat session"])
+
     def test_changed_worker_after_session_checks(self):
         capture(self.first, "a")
         verified = tool.evidence.sessions(self.first)
@@ -297,7 +378,16 @@ class Diagnostics(unittest.TestCase):
         with patch.object(tool.evidence, "sessions", return_value=verified):
             result = tool.report(self.first)
         self.rejected(result)
-        self.assertIn("changed during analysis", result["reasons"][0])
+        self.assertIn("worker 0 changed during analysis", result["reasons"][0])
+        for name in ("manifest.json", "attempts.json"):
+            capture(self.first, "a")
+            data = suite.load(self.first / name)
+            (data if name == "manifest.json" else data[0]).update(note="changed")
+            suite.write(self.first / name, data)
+            with patch.object(tool.evidence, "sessions", return_value=verified):
+                result = tool.report(self.first)
+            self.rejected(result)
+            self.assertIn("session changed during analysis", result["reasons"][0])
 
     def test_fixture_cannot_supply_performance(self):
         session(self.first, "a")
