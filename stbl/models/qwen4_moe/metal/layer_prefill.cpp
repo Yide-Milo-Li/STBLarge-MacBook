@@ -465,10 +465,16 @@ void LayerPrefill::experts() {
     // The reference scheduler needs only membership to order the union.
     // Its scratch slot numbers never name device slots. ExpertCache owns
     // admission, eviction, generations and pins for each actual lease.
+    const char *flag = std::getenv("STBL_METAL_PREFILL_BATCH_LOOKUP");
+    const bool batch = flag && !std::strcmp(flag, "1");
+    uint8_t present[kMaxRouterExperts];
+    if (batch && (s.experts != cache_.config().experts ||
+                  !cache_.layer_membership(0, layer, present, sizeof present)))
+        throw std::logic_error("layer prefill expert count does not fit the cache membership table");
     for (uint32_t id = 0; id < s.experts; ++id) {
         auto &r = residents[id];
         r.key = {0, layer, id};
-        r.last_use = cache_.find(r.key) != cache::kNoSlot;
+        r.last_use = batch ? present[id] : cache_.find(r.key) != cache::kNoSlot;
     }
     // The scratch table has one entry per expert, so the pipeline can see
     // the entire sorted union in one callback. Both real leases together
