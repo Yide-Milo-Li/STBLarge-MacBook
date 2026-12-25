@@ -82,7 +82,7 @@ def aggregate(pieces):
 
 
 def oracle(routes, experts, prompt, first, steady, capacity, span, policy, pool, pinned, requested, slot_bytes,
-           *, calls=None, cap=0, tail=0):
+           *, calls=None, cap=0, tail=0, boundary=None):
     """Keep resident keys in a dict. Scan all unprotected keys on every replacement."""
     layers, k = len(routes[0]), len(routes[0][0])
     limit = min(8 * k, experts)
@@ -95,6 +95,8 @@ def oracle(routes, experts, prompt, first, steady, capacity, span, policy, pool,
         nonlocal clock
         stats = dict(start=start, tokens=length, pairs=length * layers * k, spans=0, leases=0, ahead_leases=0,
                      peak_union=0, peak_pinned=0, evictions=0, layers=[dict(lookups=0, misses=0) for _ in range(layers)])
+        if boundary is not None:
+            stats["victims"] = []
         for left in range(start, start + length, step):
             stats["spans"] += 1
             for layer, counts in enumerate(stats["layers"]):
@@ -120,6 +122,8 @@ def oracle(routes, experts, prompt, first, steady, capacity, span, policy, pool,
                             counts["misses"] += 1
                             if len(cache) == capacity:
                                 victim = min(cache.keys() - protected, key=cache.get)
+                                if boundary is not None:
+                                    stats["victims"].append(victim)
                                 del cache[victim]
                                 stats["evictions"] += 1
                         clock += 1
@@ -163,6 +167,13 @@ def oracle(routes, experts, prompt, first, steady, capacity, span, policy, pool,
         run.update(mode="schedule", production_retention=policy == "lru", span_limit=span, span_cap=cap,
                    short_tail=tail, pieces=pieces, prefill=aggregate(pieces))
     run.update(snapshot())
+    if boundary:
+        # Sort only the final residents. Python's stable sort leaves all
+        # keys absent from the suffix in the scheduler's original order.
+        last = {layer * experts + expert: (i, layer, rank)
+                for i in range(prompt - boundary, prompt)
+                for layer, row in enumerate(routes[i]) for rank, expert in enumerate(row)}
+        run["resident_lru"].sort(key=lambda key: last.get(key, ()))
     cache = {key: i for i, key in enumerate(run["resident_lru"])}
     run["first_decode"] = window(prompt, first, 1, "lru", False)
     run["steady_decode"] = window(prompt + first, steady, 1, "lru", False)
@@ -353,6 +364,131 @@ def scheduled_comparisons(path):
     print(f"matched {comparisons} scheduled runs against an independent victim scan")
 
 
+def boundary_examples(path):
+    # Layer 0's key 0 was used at the very last position, but layer 1
+    # displaced it. Reordering may evict 7 sooner and must never restore 0.
+    routes = [[[a], [b]] for a, b in zip([2] * 6 + [1, 0, 0], [3] * 6 + [2, 1, 1])]
+    routes += [[[0], [3]], [[1], [2]], [[0], [3]]]
+    write_trace(path, routes, 4, 9, tokens=True)
+    args = ["--capacities", 4, "--spans", 9, "--pool", 2, "--pinned-routes", 1, "--first", 1, "--steady", 2,
+            "--schedule", "layer:9", "--pipeline", "off"]
+    report = invoke(path, *args, "--boundary-tails", "3,1,9")
+    control, group = report["runs"]
+    assert control["pieces"][0]["prefill"]["victims"] == [2, 1]
+    assert group["pieces"][0]["prefill"]["victims"] == [2, 0]
+    lru, three, one, whole = group["policies"]
+    assert lru["resident_lru"] == [1, 7, 5, 6] and one["resident_lru"] == [1, 7, 6, 5]
+    assert whole["resident_lru"] == three["resident_lru"] == [7, 1, 6, 5]
+    assert three["vs_chunked"] == dict(common=3, run_only=1, control_only=1, common_positions_changed=0)
+    assert lru["first_decode"]["victims"] == one["first_decode"]["victims"] == [1]
+    assert three["first_decode"]["victims"] == [7, 1]
+    assert lru["steady_decode"]["victims"] == [5] and one["steady_decode"]["victims"] == [6, 5]
+    legacy, recent = invoke(path, *args)["runs"][:2]
+    assert set(recent["resident_lru"]) != set(whole["resident_lru"])
+    assert legacy["prefill"] == group["prefill"]
+    assert invoke(path, *args, "--boundary-tails", 1)["runs"][1]["policies"][1] == one
+
+    # Reverse the ranks of a repeated pair. The next miss must skip a
+    # protected hit even when it is the oldest key in the original order.
+    routes = [[[i, i + 1]] for i in range(0, 16, 2)] + [[[1, 0]], [[16, 0]], [[1, 2]]]
+    write_trace(path, routes, 20, 9)
+    result = invoke(path, "--capacities", 16, "--spans", 9, "--pinned-routes", 1, "--first", 1, "--steady", 1,
+                    "--schedule", "layer:9", "--boundary-tails", 1)
+    lru, one = result["runs"][1]["policies"]
+    assert one["resident_lru"] == [*range(2, 16), 1, 0]
+    assert lru["first_decode"]["victims"] == [1] and one["first_decode"]["victims"] == [2]
+
+    # Changing a later call, the continuation, or only its second window
+    # must leave everything computed before that cut identical.
+    rng = random.Random(4831)
+    routes = [[rng.sample(range(16), 2) for _ in range(3)] for _ in range(66)]
+    args = ["--capacities", 32, "--spans", 25, "--schedule", "layer:33,chunked:9,layer:17,chunked:1",
+            "--first", 3, "--steady", 3, "--span-cap", 24, "--short-tail", 1, "--boundary-tails", "1,8,32,60"]
+    write_trace(path, routes, 16, 60, tokens=True)
+    before = invoke(path, *args)
+    output = path.with_suffix(".json")
+    invoke(path, *args, "--json", output)
+    assert json.loads(output.read_text()) == before
+    # Compare the actual v2 LRU runs too, including each piece before the
+    # boundary. The last call is shorter than most of the requested tails.
+    legacy = invoke(path, *args[:-2])
+    for group, old in zip(before["runs"][1:], legacy["runs"][::len(POLICIES)], strict=True):
+        assert group["prefill"] == old["prefill"]
+        for piece, original in zip(group["pieces"], old["pieces"], strict=True):
+            assert piece == dict(original, prefill=dict(original["prefill"], victims=piece["prefill"]["victims"]))
+        lru = group["policies"][0]
+        for key in ("first_decode", "steady_decode"):
+            assert lru[key] == dict(old[key], victims=lru[key]["victims"])
+    for cut in (33, 60, 63):
+        write_trace(path, routes[:cut] + [[[0, 1]] * 3] * (66 - cut), 16, 60, tokens=True)
+        after = invoke(path, *args)
+        assert before["runs"] != after["runs"]
+        for old, new in zip(before["runs"], after["runs"], strict=True):
+            assert old["pieces"][0] == new["pieces"][0]
+            if cut >= 60:
+                assert old["pieces"] == new["pieces"] and old["prefill"] == new["prefill"]
+                for a, b in zip(old["policies"], new["policies"], strict=True):
+                    for key in ("resident_lru", "resident_by_layer", "vs_lru", "vs_chunked"):
+                        assert a[key] == b[key]
+                    if cut == 63:
+                        assert a["first_decode"] == b["first_decode"]
+
+
+def difference(order, baseline):
+    common = set(order).intersection(baseline)
+    a, b = ([key for key in keys if key in common] for keys in (order, baseline))
+    return dict(common=len(common), run_only=len(order) - len(common), control_only=len(baseline) - len(common),
+                common_positions_changed=sum(x != y for x, y in zip(a, b, strict=True)))
+
+
+def boundary_comparisons(path):
+    rng = random.Random(9046)
+    comparisons = 0
+    for case in range(48):
+        lengths = [1, 7, 8, 9, 16, 17, 33, 65]
+        sizes = [lengths[case]] if case < 4 else rng.choices(lengths, k=case % 5 + 1)
+        calls = [("layer" if (case + i) % 3 else "chunked", n) for i, n in enumerate(sizes)]
+        prompt, first, steady = sum(sizes), rng.randint(1, 7), rng.randint(1, 7)
+        tails = list(dict.fromkeys([prompt, 1, rng.randint(1, prompt), min(8, prompt)]))
+        layers, experts, k = rng.randint(2, 4), rng.randint(8, 32), rng.randint(1, 3)
+        pinned, pool = rng.choice([1, 2]), rng.choice([1, 2, 7, 13, experts])
+        minimum = pinned * min(8 * k, experts)
+        capacity = [minimum, rng.randint(minimum, layers * experts), layers * experts][case % 3]
+        cap, short = rng.choice([0, 15, 24, 2**32 - 1]), rng.choice([0, 1, 8, 16])
+        slot_bytes = rng.choice([1, 29, 2**32 - 1])
+        routes = [[rng.sample(range(experts), k) for _ in range(layers)] for _ in range(prompt + first + steady + 1)]
+        crc = write_trace(path, routes, experts, prompt, tokens=case % 2 == 0)
+        result = invoke(path, "--schedule", ",".join(f"{mode}:{n}" for mode, n in calls),
+                        "--capacities", capacity, "--spans", "16,65", "--span-cap", cap, "--short-tail", short,
+                        "--pool", pool, "--pinned-routes", pinned, "--first", first, "--steady", steady,
+                        "--slot-bytes", slot_bytes, "--boundary-tails", ",".join(map(str, tails)))
+        assert result["schema"] == "qwen4-cache-replay" and result["version"] == 3
+        assert result["trace"]["ids_crc32c"] == crc and result["unused_decode_records"] == 1
+        assert result["assumptions"]["mtp"] is False and result["slot_bytes"] == slot_bytes
+        settings = [(0, False)] + [(span, pipeline) for span in (16, 65) for pipeline in (False, True)]
+        for group, (span, requested) in zip(result["runs"], settings, strict=True):
+            schedule = calls if span else [("chunked", n) for n in sizes]
+            policies = group.pop("policies")
+            for policy, tail in zip(policies, [0, *tails] if span else [0], strict=True):
+                want = oracle(routes, experts, prompt, first, steady, capacity, span, "lru", min(pool, experts),
+                              pinned, requested, slot_bytes, calls=schedule, cap=cap, tail=short, boundary=tail)
+                if not span:
+                    want["mode"] = "chunked_control"
+                    chunked = want["resident_lru"]
+                lru = want["pieces"][-1]["resident_lru"]
+                order = want["resident_lru"]
+                expected = {key: want.pop(key) for key in ("resident_lru", "resident_by_layer", "first_decode",
+                                                            "steady_decode")}
+                expected.update(retention="boundary_recency" if tail else "lru", tail_positions=tail,
+                                production_retention=not tail, vs_lru=difference(order, lru),
+                                vs_chunked=difference(order, chunked))
+                assert group == want, (case, calls, group, want)
+                assert policy == expected, (case, calls, policy, expected)
+                assert sorted(policy["resident_lru"]) == sorted(lru)
+                comparisons += 1
+    print(f"matched {comparisons} boundary runs including every victim against a stable-sort oracle")
+
+
 def refusals(path):
     routes = [[[i % 9]] for i in range(19)]
     args = ["--capacities", 8, "--spans", 16, "--first", 1, "--steady", 1, "--pinned-routes", 1]
@@ -374,7 +510,8 @@ def refusals(path):
     # These reports can fit in the output buffer, where only the final flush can fail.
     full = Path("/dev/full")
     if full.exists():
-        for extra in ([], ["--schedule", "layer:17", "--pipeline", "off"]):
+        for extra in ([], ["--schedule", "layer:17", "--pipeline", "off"],
+                      ["--schedule", "layer:17", "--boundary-tails", "1,17"]):
             invoke(path, *args, *extra, "--json", full, status=1, reason="cannot write /dev/full")
             with full.open("w") as stdout:
                 result = subprocess.run([REPLAY, "--trace", str(path), *map(str, args + extra)], text=True,
@@ -382,6 +519,16 @@ def refusals(path):
             assert (result.returncode, result.stderr) == (1, "cache_replay: cannot write stdout\n"), result
     output = path.with_suffix(".json")
     output.write_text("untouched")
+    boundary = [*args, "--schedule", "layer:17", "--json", output, "--boundary-tails"]
+    invoke(path, *args, "--boundary-tails", 1, status=2, reason="requires --schedule")
+    for bad in ("", "0", "1,0", "2,02", "1,", ",1", "1,,2", "-1", "+1", "1.5", " 2", "2 ", "4294967296"):
+        invoke(path, *boundary, bad, status=2)
+    invoke(path, *boundary, 1, "--boundary-tails", 2, status=2, reason="repeated")
+    for bad in ("18", "1,17,18", "4294967295"):
+        invoke(path, *boundary, bad, status=1, reason="cannot exceed")
+    invoke(path, *args, "--schedule", "layer:17", "--boundary-tails", 1, "--json", path, status=2, reason="overwrite")
+    invoke(path, *args, "--schedule", "layer:16", "--boundary-tails", 1, "--json", output, status=1, reason="cover exactly")
+    assert path.read_bytes() == captured and output.read_text() == "untouched"
     for bad in ("layer:16", "chunked:18", "layer:17,chunked:1", "layer:4294967295,chunked:18"):
         invoke(path, *args, "--schedule", bad, "--json", output, status=1, reason="cover exactly")
         assert output.read_text() == "untouched"
@@ -434,11 +581,14 @@ def smoke(path):
     scored = invoke(path, *options)
     schedule = ["--schedule", "layer:9,chunked:8"]
     scored_calls = invoke(path, *options, *schedule)
+    boundary = [*schedule, "--boundary-tails", "1,8,17"]
+    scored_boundary = invoke(path, *options, *boundary)
     assert scored["trace"]["lookahead1"] and scored["assumptions"]["lookahead"] == "ignored"
     assert all(not run["pipeline"] for run in scored["runs"])
     synth("--shape", "3,16,2", "--prefill", "17", "--decode", "256")
     assert invoke(path, *options)["runs"] == scored["runs"]
     assert invoke(path, *options, *schedule)["runs"] == scored_calls["runs"]
+    assert invoke(path, *options, *boundary)["runs"] == scored_boundary["runs"]
 
     synth("--shape", "40,256,8", "--prefill", "4096", "--decode", "256")
     output = path.with_suffix(".json")
@@ -460,6 +610,31 @@ def smoke(path):
             assert d["lookups"] == d["hits"] + d["misses"] == 128 * 40 * 8
             assert d["read_bytes"] == d["misses"] * SLOT_BYTES
     print("checked 57 production-shape synthetic runs")
+
+    # Match the unchanged v1 controls, down to every layer and lease.
+    # Every tail starts from the same LRU prompt before branching to decode.
+    tails = [1, 8, 16, 32, 64, 128]
+    result = invoke(path, "--schedule", "layer:4096", "--spans", 776, "--pipeline", "off",
+                    "--boundary-tails", ",".join(map(str, tails)))
+    assert result["trace"] == report["trace"] and result["assumptions"] == report["assumptions"]
+    controls = [r for r in report["runs"] if r["mode"] == "chunked" or
+                (r["mode"] == "layer" and r["span_cap"] == 776 and not r["pipeline"] and r["retention"] == "lru")]
+    for group, old in zip(result["runs"], controls, strict=True):
+        assert group["capacity"] == old["capacity"] and group["prefill"] == old["prefill"]
+        assert len(group["pieces"][0]["prefill"]["victims"]) == old["prefill"]["evictions"]
+        expected = [0] if old["mode"] == "chunked" else [0, *tails]
+        for policy, tail in zip(group["policies"], expected, strict=True):
+            assert policy["tail_positions"] == tail and policy["resident_by_layer"] == old["resident_by_layer"]
+            assert sorted(policy["resident_lru"]) == sorted(old["resident_lru"])
+            if not tail:
+                assert policy["resident_lru"] == old["resident_lru"]
+            for key in ("first_decode", "steady_decode"):
+                window = policy[key]
+                assert len(window["victims"]) == window["evictions"]
+                assert window["read_bytes"] == window["misses"] * SLOT_BYTES
+                if not tail:
+                    assert window == dict(old[key], victims=window["victims"])
+    print("checked boundary tails against both v1 controls at 4096/4608/5120 slots")
 
     # Keep the prefix, slot count, policy and route IDs fixed across
     # each split control and forced suffix. Only the last call may differ.
@@ -510,5 +685,7 @@ with tempfile.TemporaryDirectory() as directory:
     seeded_comparisons(trace)
     scheduled_examples(trace)
     scheduled_comparisons(trace)
+    boundary_examples(trace)
+    boundary_comparisons(trace)
     refusals(trace)
     smoke(trace)
