@@ -178,6 +178,16 @@ def image_load_env(ckpt, parallel=1):
     return dict(fn(ckpt)) if fn else {}
 
 
+def set_prefill(choice, ckpt):
+    """--prefill's STBL_PF_FAST (core/pf_fast.cu), set before the load of ckpt; without --prefill (None) the environment's stays. fast:
+    12, every part, on DeepSeek-V4.1; 2 on another model and with a second machine (a split prefill takes modes 0 to 2)."""
+    if choice == "exact":
+        os.environ["STBL_PF_FAST"] = "0"
+    elif choice == "fast":
+        full = model_registry.model_type(ckpt) == "deepseek_v41" and not os.environ.get("STBL_CLUSTER_WORKER")
+        os.environ["STBL_PF_FAST"] = "12" if full else "2"
+
+
 def media_parts(msgs):
     """The types of the image, video and audio parts in the messages' content lists (a part of such a type, or one with an image /
     image_url key as the chat templates test), in order."""
@@ -3210,9 +3220,8 @@ def main(prepare=None):
     ap.add_argument("--host", default="127.0.0.1", help="address to listen on (0.0.0.0: all interfaces)")
     ap.add_argument("--port", type=int, default=8008)
     ap.add_argument("--ctx", type=int, default=65536)
-    ap.add_argument("--prefill", choices=["exact", "fast"], help="how a prompt's dense layers are computed: exact, bit for "
-                    "bit the decode path (the default); fast, tensor-core GEMMs, 1.3 times as fast on long prompts and not bit for bit "
-                    "(STBL_PF_FAST=2). Without it, STBL_PF_FAST in the environment decides")
+    ap.add_argument("--prefill", choices=["exact", "fast"], help="how a prompt is computed: exact, bit for bit the "
+                    "decode path (the default); fast, faster on long prompts, and the output can change (docs/fast-prefill.md)")
     ap.add_argument("--headroom", type=float,
                     help="GiB of memory left free when sizing the expert cache, in place of the engine's own headroom (--reserve adds to it)")
     ap.add_argument("--cache-max-gib", type=float, help="upper bound of the expert cache")
@@ -3320,8 +3329,6 @@ def main(prepare=None):
     if a.cache_max_gib is not None:
         os.environ["STBL_CACHE_MAX_GIB"] = str(a.cache_max_gib)
     reserve = apply_reserve(a.reserve, a.mode, a.ctx, "agent")
-    if a.prefill:  # core/pf_fast.cu
-        os.environ["STBL_PF_FAST"] = "2" if a.prefill == "fast" else "0"
     os.environ.setdefault("STBL_CACHE_RESERVE_GIB", str(a.session_budget_gib))  # the saved sessions live in host memory
     Handler.api_key, Handler.heartbeat_s = a.api_key, a.heartbeat_s
     Handler.loopback = a.host == "localhost" or is_loopback(a.host)
@@ -3359,6 +3366,7 @@ def main(prepare=None):
             if prepare is not None:
                 CKPT = prepare()
                 Handler.slow = getattr(prepare, "slow", None)
+            set_prefill(a.prefill, CKPT)
             if a.parallel > 1:
                 import serve_conc
                 eng = serve_conc.conc_engine(sys.modules[__name__])(a)

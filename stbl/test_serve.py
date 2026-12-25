@@ -5940,6 +5940,40 @@ def check_spill(ckpt):
         and len(lines) == 1 and "--parallel N" in lines[0], f"unset: {dflt[0]}, unset with --parallel 4: {dflt[1]} ({lines}), 0: {dflt[2]}, 2 with --parallel 4: {dflt[3]}")
 
 
+def check_prefill_mode(ckpt):
+    """--prefill's STBL_PF_FAST by model: fast is 12 on DeepSeek-V4.1 and 2 on every other model and with a second machine, exact is 0,
+    and without --prefill the environment's stays."""
+    from unittest import mock
+
+    import model_registry
+    import serve
+    root = tempfile.mkdtemp(prefix="stbl-test-prefill-")
+
+    def got(choice, t, fn=serve.set_prefill, **env):
+        d = os.path.join(root, t)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "config.json"), "w") as f:
+            json.dump({"model_type": t}, f)
+        with mock.patch.dict(os.environ, env):
+            for k in {"STBL_PF_FAST", "STBL_CLUSTER_WORKER"} - set(env):
+                os.environ.pop(k, None)
+            fn(choice, d)
+            return os.environ.get("STBL_PF_FAST")
+    ds, others = "deepseek_v41", sorted(set(model_registry.MODELS) - {"deepseek_v41"})
+    fast = {t: got("fast", t) for t in [ds, *others]}
+    say("prefill_mode.fast", fast == {ds: "12", **{t: "2" for t in others}} and len(others) > 1, f"{fast}")
+    two = got("fast", ds, STBL_CLUSTER_WORKER="worker:18700")
+    say("prefill_mode.two_machines", two == "2", f"{two}")
+    ex = {t: got("exact", t, STBL_PF_FAST="10") for t in [ds, *others]}
+    say("prefill_mode.exact", set(ex.values()) == {"0"}, f"{ex}")
+    env = [got(None, ds), got(None, ds, STBL_PF_FAST="10"), got("fast", ds, STBL_PF_FAST="3")]
+    say("prefill_mode.environment", env == [None, "10", "12"], f"not set, 10, and 3 with --prefill fast: {env}")
+
+    def one_for_all(choice, d):
+        os.environ["STBL_PF_FAST"] = "12" if choice == "fast" else "0"
+    caught("prefill_mode.one_for_all", got("fast", others[0], one_for_all) != "2" and got("fast", ds, one_for_all, STBL_CLUSTER_WORKER="h:1") != "2")
+
+
 def check_spill_switch(ckpt):
     """Conversations longer than the memory budget, switched between (serve --session-disk-gib): the one left is on disk, its
     checkpoint and its state one after the other, before the other one is read back: never two saved states in memory at once;
@@ -6264,6 +6298,7 @@ def main():
               "mid_system": check_mid_system,
               "queue": check_queue, "stream_end": check_stream_end, "native_ids": check_native_ids,
               "prefix_disk": check_prefix_disk, "prefix_fp": check_prefix_fp, "prune": check_prune, "spill": check_spill, "spill_switch": check_spill_switch,
+              "prefill_mode": check_prefill_mode,
               "sums": check_checksums}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
