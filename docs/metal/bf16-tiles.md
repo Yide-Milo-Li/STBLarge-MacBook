@@ -15,7 +15,7 @@ A forward of several positions multiplies every BF16 matrix by one input a posit
 
 Both compute eight rows a threadgroup and keep the order of the single projection for each output: 32 FMA chains by column residue, the additions at residue distances 16, 8, 4, 2 and 1, and one rounding to BF16. So the tokens, logits and session state do not depend on the choice.
 
-[encode_projection_columns](../../stbl/metal/compute/dense.h) chooses by size. It takes the tiles for one row, and from 6,144 rows times positions (8,192 for k up to 512). Every projection of a forward, a layer-wise prompt and the draft layer goes through it. The other matrices keep one dispatch a position.
+[encode_projection_columns](../../stbl/metal/compute/dense.h) chooses by size. It takes the tiles for one row, and otherwise from a number of rows times positions: 6,144 up to width four (8,192 for k up to 512) and 3,072 above. Every projection of a forward, a layer-wise prompt and the draft layer goes through it. The other matrices keep one dispatch a position.
 
 ## Check the bits
 

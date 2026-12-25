@@ -189,9 +189,10 @@ bool selects_bf16_tiles(const Dispatcher &d, uint32_t rows, uint32_t k, uint32_t
     return true;
 #else
     // One threadgroup walks all of k in order, so a matrix with few rows does not fill the GPU, and
-    // separate dispatches finish first. The limit comes from the M5 Pro (docs/metal/bf16-tiles.md).
-    // The one-row matrix would otherwise run the shared read.
-    return rows == 1 || uint64_t{rows} * columns >= (k > 512 ? 6144 : 8192);
+    // separate dispatches finish first. The limits split every shape of the model as measured on the
+    // M5 Pro (docs/metal/bf16-tiles.md). The one-row matrix would otherwise run the shared read.
+    const uint64_t limit = columns > 4 ? 3072 : k > 512 ? 6144 : 8192;
+    return rows == 1 || uint64_t{rows} * columns >= limit;
 #endif
 }
 

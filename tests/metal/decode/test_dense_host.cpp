@@ -192,11 +192,11 @@ void measured_kernels(const Dispatcher &d) {
 }
 
 // The first width that runs each matrix of a production forward with the tile kernels, 0 for
-// none (docs/metal/bf16-tiles.md).
+// none, as measured on the M5 Pro (docs/metal/bf16-tiles.md).
 void tile_selection(const Dispatcher &d, bool measured) {
     const struct { uint32_t rows, k, from; } shapes[] = {
         {1, 2048, 2},    {4, 8192, 0},    {32, 2048, 0},   {256, 2048, 0},  {256, 8192, 0},
-        {512, 2048, 0},  {640, 2048, 0},  {1024, 2048, 6}, {2048, 512, 4},  {2048, 2048, 3},
+        {512, 2048, 6},  {640, 2048, 5},  {1024, 2048, 5}, {2048, 512, 4},  {2048, 2048, 3},
         {2048, 4096, 3}, {4096, 2048, 2}, {8192, 256, 2},  {8192, 2048, 2}, {248320, 2048, 2},
     };
     for (const auto &s : shapes)
@@ -217,7 +217,8 @@ void tile_selection(const Dispatcher &d, bool measured) {
     using Names = std::vector<std::string>;
     expect(kernels(2048, 4) == Names{"gemv_bf16_lanes_c4"}, "lanes through width four");
     expect(kernels(2048, 5) == Names{"gemv_bf16_tile8_c5"}, "tiles from width five");
-    expect(kernels(1024, 5) == (measured ? Names(5, "gemv_bf16_k_view") : Names{"gemv_bf16_columns"}), "a matrix below the limit");
+    expect(kernels(1024, 4) == (measured ? Names(4, "gemv_bf16_k_view") : Names{"gemv_bf16_columns"}), "a matrix below the limit");
+    expect(kernels(1024, 5) == Names{"gemv_bf16_tile8_c5"}, "the lower limit from width five");
     // Offsets of 8 bytes and an odd row count are fine for the tiles.
     expect(run_layout(d, 1, 2048, 2, 8, 8, 4) == 1 && run_layout(d, 2049, 512, 4, 8, 8, 4) == 1 &&
            run_layout(d, 2049, 512, 8, 8, 8, 4) == 1, "tile layouts");
