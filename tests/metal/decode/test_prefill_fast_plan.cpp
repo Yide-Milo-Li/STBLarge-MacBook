@@ -124,8 +124,12 @@ void randomized() {
                 const uint32_t pool = 1 + rng() % e;
                 const bool pipeline = pool >= 2 && rng() % 2;
                 const uint32_t width = std::min(k * kForwardWidth, pipeline ? pool / 2 : pool);
-                for (uint32_t id = 0; id < e; ++id)
-                    residents[id] = {{0, layer, id}, rng() % 2, false};
+                // Only a live main-expert slot of this layer is a hit. Mix in empty
+                // slots, other layers and the MTP group under the same expert IDs.
+                for (uint32_t id = 0; id < e; ++id) {
+                    const uint32_t row = rng() % 3 ? layer : rng() % s.qsa.size();
+                    residents[id] = {{rng() % 4 ? 0u : 1u, row, id}, rng() % 2, false};
+                }
                 Routes routes(1 + rng() % 129);
                 for (auto &row : routes) {
                     row.top_k = k;
@@ -168,7 +172,14 @@ void failures() {
         auto invalid = shape(32, k);
         throws<std::invalid_argument>([&] { PrefillFastPlan other(invalid, 17); });
         compare(plan, invalid, 0, routes, residents, 1, false, bad);
+        // One row fits the reserved pairs, so only the rank check can refuse it.
+        compare(plan, invalid, 0, {routes.front()}, residents, 1, false, bad);
     }
+    auto empty = shape(0, 4);
+    throws<std::invalid_argument>([&] { PrefillFastPlan other(empty, 17); });
+    empty = shape(32, 4);
+    empty.qsa.clear();
+    throws<std::invalid_argument>([&] { PrefillFastPlan other(empty, 17); });
     const auto unexpected = [](auto, auto, auto) { throw std::runtime_error("unreserved schedule"); };
     throws<std::invalid_argument>([&] { plan.schedule(s, 0, Routes(18, routes.front()), residents, 1, unexpected); });
     throws<std::invalid_argument>([&] { plan.schedule(shape(64, 4), 0, routes, residents, 1, unexpected); });
@@ -183,6 +194,14 @@ void failures() {
         }
         routes[j] = valid;
     }
+    // Both planners bound a resident key of this layer before any callback.
+    auto outside = residents;
+    outside[5] = {{0, 0, s.experts}, 1, false};
+    throws<std::out_of_range>([&] { plan.schedule(s, 0, routes, outside, 1, unexpected); });
+    throws<std::out_of_range>([&] { pf::schedule(s, 0, 1, routes, outside, 1, unexpected); });
+    outside[5].key.layer = 1;
+    compare(plan, s, 0, routes, outside, 1);
+
     struct Abort {};
     unsigned calls = 0;
     throws<Abort>([&] {
