@@ -54,7 +54,9 @@ def ordered_trace(plan, control, raw):
     require(len(raw) == (prompt + decode) * stride * 4, "incomplete or trailing STBL_DUMP_ROUTES records")
     synthetic = plan["input"]["source"] == "fixture"
     data = bytearray(struct.pack("<8s6I2Q", b"STBLRTRC", 2, synthetic, layers, experts, k, 0, prompt, decode))
-    for value in (suite.digest(plan["build"]["checkpoint"]), plan["input"]["source"],
+    # Training screens match the model registry revision. The plan digest still binds the local checkpoint.
+    revision = suite.digest(plan["build"]["checkpoint"]) if synthetic else plan["input"]["revision"]
+    for value in (revision, plan["input"]["source"],
                   "STBL_DUMP_ROUTES:" + hashlib.sha256(raw).hexdigest(), plan["build"]["library"],
                   suite.digest(plan), plan["input"]["sha256"]):
         data.extend(struct.pack("<I", len(value)) + value.encode("ascii"))

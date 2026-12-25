@@ -87,8 +87,11 @@ model registry revision.
   The supervisor writes `complete.json` after both workers exit successfully.
 - The checker rebuilds [RouteTrace v2](route-trace.md#format) from the
   dump, ID stream and control predictions. It checks `ordered.trace` byte
-  for byte, including provenance, rank order, token chain and CRC. A loose
-  trace or a partial directory cannot pass. The hashes detect changes
+  for byte, including provenance, rank order, token chain and CRC. For
+  training inputs the trace records the model registry revision so that
+  a screen can match it to the training mix. The plan digest binds the
+  checkpoint metadata separately. A loose trace or a partial directory
+  cannot pass. The hashes detect changes
   within a bundle. They do not authenticate its producer.
 - The checker runs [cache_replay v3](prefill-retention.md) with
   `--boundary-tails 1` to obtain ordered victims and the matched chunked

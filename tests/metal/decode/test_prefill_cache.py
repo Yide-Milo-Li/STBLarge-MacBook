@@ -117,6 +117,22 @@ class Offline(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "position 11"):
             ordered_trace(p, control, RAW)
 
+    def test_training_trace_binds_revision_and_checkpoint(self):
+        p = plan()
+        for source in ("code", "prose"):
+            with self.subTest(source=source):
+                p["input"].update(source=source, revision="b" * 40)
+                data, _, _ = ordered_trace(p, observation(p, True), RAW)
+                offset = struct.calcsize("<8s6I2Q")
+                size, = struct.unpack_from("<I", data, offset)
+                self.assertEqual(data[offset + 4:offset + 4 + size], p["input"]["revision"].encode())
+                self.assertIn(suite.digest(p).encode(), data)
+                changed = deepcopy(p)
+                changed["build"]["checkpoint"]["config_sha256"] = "c" * 64
+                other, _, _ = ordered_trace(changed, observation(changed, True), RAW)
+                with self.assertRaisesRegex(ValueError, "provenance"):
+                    verify_trace(other, data, p["model"], len(ROUTES))
+
     def test_capture_refusals(self):
         script = str(Path(__file__).with_name("prefill_cache.py"))
         argv = [script, "--source", "prose", "--schedule", "layer:4096", "--capacity", "4608", "--context", "4352"]
