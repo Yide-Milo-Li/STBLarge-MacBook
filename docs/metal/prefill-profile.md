@@ -67,7 +67,11 @@ Each timed case lists `decode_regressions` by session and window. The budget scr
 | Did a rebuild slow down chunked prefill or decode with the switches off? | [Compare two builds](prefill-cross-build.md) at matching slots and CRC. Check each 128-token decode window separately. |
 | Do the routes explain a change in cache misses? | [Compare the engine with replay](prefill-cache-crosscheck.md) in separate diagnostic processes. The chunked control supplies the ranked routes. |
 | Which tail lengths warrant a device run? | [Screen hybrid schedules](prefill-hybrid-screen.md) against full chunked prefill. A single extra miss in either window rules out a candidate for that workload. |
-| How does expert reuse affect projection replay? | [Replay Wide F11 with a weight pool](wide-f11-pool.md). The weights are synthetic even when the expert IDs come from a capture. |
+| Can the first 512 positions predict a safe tail? | [Compare prompts with the same pilot](prefill-hybrid-adaptive.md). Later routes can cause extra misses in either decode window. |
+| Would restoring the chunked cache order pay off? | [Count the reloads](prefill-shadow-lru.md) along with the misses in both decode windows. |
+| Does a single hybrid call preserve the two-call result? | [Check the split and MTP state](prefill-hybrid-single.md) in the separate experimental build. |
+| Which cache accesses survive an MTP rollback? | [Replay the CPU fixture leases](prefill-mtp-cache.md). Rejected positions can evict experts even though the decoder discards those positions. |
+| How does expert reuse affect projection replay? | [Model Wide F11 leases in production order](wide-f11-pool.md#model-production-lease-order). The weights are synthetic even when the expert IDs come from a capture. |
 
 ## Host coverage
 
