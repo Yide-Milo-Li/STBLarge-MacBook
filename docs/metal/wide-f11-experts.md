@@ -153,6 +153,11 @@ expert, whose weights can stay in a cache between submissions. A prefill
 moves on to other experts. This measures isolated projections and cannot
 qualify a prefill default or show a change in end-to-end latency.
 
+For changing weights across submissions, use the separate
+[expert pool replay](wide-f11-pool.md). It accepts the same layer traces
+and cost rows. It can also schedule a route file that supplies actual
+expert IDs, positions and ranks, including files flagged as synthetic.
+
 ## Calibrate replay costs
 
 The [calibration tool](../../tests/metal/decode/wide_f11_calibration.py)
