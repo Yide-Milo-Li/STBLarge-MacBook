@@ -86,6 +86,9 @@ public:
           vec(uint64_t{s.hidden} * 2), streams(vec * s.streams), inj(uint64_t{s.streams} * 2) {}
 
     bool run(const int *tokens, uint32_t count, uint64_t budget, PrefillSpanLimits limits, int &next);
+#ifdef STBL_EXPERIMENTAL_HYBRID_SINGLE
+    bool prefix_only = false;
+#endif
 
 private:
     Qwen4Decoder &d;
@@ -547,6 +550,11 @@ void LayerPrefill::reduce(uint32_t first, uint32_t end) {
 }
 
 int LayerPrefill::head(const int *tokens, uint32_t count, bool final_span, bool bounded) {
+#ifdef STBL_EXPERIMENTAL_HYBRID_SINGLE
+    // The suffix owns the prediction. Treat the cut like any other
+    // intermediate tile, including both range checks and the MTP flush.
+    if (prefix_only) final_span = false;
+#endif
     const uint64_t base = d.position_;
     int next = -1;
     // Flush one tile at a time. Each successor must see exactly the prefix
@@ -693,5 +701,15 @@ bool layer_prefill(Qwen4Decoder &decoder, const int *tokens, uint32_t count, uin
                    PrefillSpanLimits limits, int &next, DecodeTokenReport &report, uint32_t pool_slots) {
     return LayerPrefill(decoder, report, pool_slots).run(tokens, count, budget, limits, next);
 }
+
+#ifdef STBL_EXPERIMENTAL_HYBRID_SINGLE
+bool layer_prefill_prefix(Qwen4Decoder &decoder, const int *tokens, uint32_t count, uint64_t budget,
+                          PrefillSpanLimits limits, DecodeTokenReport &report) {
+    LayerPrefill pass(decoder, report, UINT32_MAX);
+    pass.prefix_only = true;
+    int unused;
+    return pass.run(tokens, count, budget, limits, unused);
+}
+#endif
 
 }  // namespace stbl::models::qwen4_moe::metal

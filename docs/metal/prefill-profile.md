@@ -34,7 +34,13 @@ A forces chunked prefill. B enables layer prefill at 64 MiB unless `--mib` selec
 
 Each timed worker continues greedily for two windows of 128 retained tokens. Drafts use seven fixed proposals and keep the matching prefix. The fixture uses two tokens per window. The raw output keeps snapshots and deltas for main and draft hits and misses and the nine `stbl_timing` slots in [TIMING order](../../tests/metal/decode/prefill_cases.py). Lookups include cache hits. Each report also records the observed slot count, parallel CRC mode, span size, process peak RSS and VM counter changes. The manifest pins the build's eight-reader default. Trace mode checks it against the live stream.
 
-On the 48 GiB M5 Pro, `stbl-metal-prefill-2` expects 4,608 slots through 16,384 positions and 4,096 above, both with serial CRC. The checker reads older `stbl-metal-prefill-1` captures with their original short-context policy of 5,120 slots and parallel CRC. A confirmation must use the same schema across sessions.
+On the 48 GiB M5 Pro the requested context selects the cache size, even for short prompts. The checker requires a zero slot argument and verifies the effective slots and CRC against the recorded schema. On other devices it requires 5,120 slots. A confirmation must use the same schema across sessions.
+
+| Profile | Through 16,384 positions | Above 16,384 positions |
+| --- | --- | --- |
+| `stbl-metal-prefill-3` (current) | 4,608, serial CRC | 3,840, serial CRC |
+| `stbl-metal-prefill-2` | 4,608, serial CRC | 4,096, serial CRC |
+| `stbl-metal-prefill-1` | 5,120, parallel CRC | 4,096, serial CRC |
 
 Each trace line gives one submission's dispatch count and host encode, commit, wait and GPU microseconds. A submission covering several stages is `mixed`. The last line gives stage encoding costs, exposed row and slot waits, route and QSA selection, lookup and head costs, logical tiles, spans, the group-size histogram and job totals in layer-major expert order. Stage costs leave out opening each batch and any attempt dropped for a lost binding. Copy bytes cover embedding replication, span transfers, the final layer-path logit move and MTP carry transfers. They exclude ring updates, device memory traffic and format conversion. MTP flush includes its own submissions. Chunked prefill can leave the final tile pending until the next call. Never add GPU, host wait and MTP intervals together.
 
@@ -53,6 +59,19 @@ For each case the gain is `1 - B / A` in adjacent pairs. Each report names its `
 Each timed case lists `decode_regressions` by session and window. The budget screen first excludes any budget that slows the first or next 128 decode tokens beyond noise, loses a run order or fails to beat prefill noise. With `--confirm`, each session and the pooled measurements must pass. Of the remaining budgets, `screen_budget_bytes` picks the smallest within the fastest one's repeat noise, or returns `null` if none pass. The checker verifies archived summaries against the original measurements and recomputes the selection even for older captures.
 
 `--require-timing` verifies the evidence format. Use [the qualification report](prefill-qualification.md) for the verdict across inputs and MTP modes. A budget screen alone cannot establish memory fit, decode safety or a new default.
+
+## Follow-up checks
+
+| Question | Check |
+| --- | --- |
+| Did a rebuild slow down chunked prefill or decode with the switches off? | [Compare two builds](prefill-cross-build.md) at matching slots and CRC. Check each 128-token decode window separately. |
+| Do the routes explain a change in cache misses? | [Compare the engine with replay](prefill-cache-crosscheck.md) in separate diagnostic processes. The chunked control supplies the ranked routes. |
+| Which tail lengths warrant a device run? | [Screen hybrid schedules](prefill-hybrid-screen.md) against full chunked prefill. A single extra miss in either window rules out a candidate for that workload. |
+| Can the first 512 positions predict a safe tail? | [Compare prompts with the same pilot](prefill-hybrid-adaptive.md). Later routes can cause extra misses in either decode window. |
+| Would restoring the chunked cache order pay off? | [Count the reloads](prefill-shadow-lru.md) along with the misses in both decode windows. |
+| Does a single hybrid call preserve the two-call result? | [Check the split and MTP state](prefill-hybrid-single.md) in the separate experimental build. |
+| Which cache accesses survive an MTP rollback? | [Replay the CPU fixture leases](prefill-mtp-cache.md). Rejected positions can evict experts even though the decoder discards those positions. |
+| How does expert reuse affect projection replay? | [Model Wide F11 leases in production order](wide-f11-pool.md#model-production-lease-order). The weights are synthetic even when the expert IDs come from a capture. |
 
 ## Host coverage
 

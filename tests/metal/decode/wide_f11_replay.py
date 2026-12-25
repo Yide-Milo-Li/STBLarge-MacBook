@@ -50,7 +50,7 @@ def read_costs(path, output):
             print(*row, file=output)
 
 
-def extract(stream, output):
+def extract(stream, output, *, batch_metadata=None):
     # Only the final summary grows with model size. Do not retain the
     # submissions in memory or start the runner before seeing that summary.
     digest = hashlib.sha256()
@@ -85,6 +85,8 @@ def extract(stream, output):
         require(modes, "wrong routed dispatch count")
         grouped_total += grouped
         print(count, len(sizes), *sizes, file=output)
+        if batch_metadata:
+            batch_metadata(row, output)
         jobs += count
         batch_jobs[count] += 1
         runs += len(sizes)
@@ -128,6 +130,7 @@ def extract(stream, output):
     print(0, batches, runs, jobs, file=output)
     print(f"trace_sha256={digest.hexdigest()} positions={n} layers={layers} top_k={k} "
           f"submissions={batches} runs={runs} jobs={jobs}", flush=True)
+    return summary, digest.hexdigest()
 
 
 def main():

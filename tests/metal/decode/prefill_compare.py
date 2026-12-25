@@ -4,7 +4,8 @@ import json
 from pathlib import Path
 import sys
 
-from capacity_scan import verify_pair
+from cache_policy import CURRENT_POLICY, PROFILE_POLICIES, m5_defaults, m5_pro_48g
+from capacity_scan import ARM_SCHEMA, SCAN_SCHEMA, verify_pair
 import check_prefill_profile as profile
 from check_prefill_profile import require, validate_build
 from draft_experiment_analysis import count, number
@@ -62,6 +63,8 @@ def compare_profile(first, repeat, parity, trace):
 
 def compare_capacity(a, b, context, capacity):
     arms = pair(a["arm"], b["arm"])
+    require(a["schema_version"] == b["schema_version"] and a.get("chip") == b.get("chip"),
+            "capacity schemas or chips differ")
     for key in ("build", "library_sha256", "config_sha256", "ids_sha256", "model", "physical_bytes",
                 "prefetch_fill", "expect_default", "warm_seconds", "max_seconds", "vm_quiet_seconds"):
         require(a[key] == b[key], f"capacity reports differ in {key}")
@@ -92,8 +95,27 @@ def compare_capacity(a, b, context, capacity):
             runs["A"][0]["prefill"]["parallel_crc"] == runs["B"][0]["prefill"]["parallel_crc"],
             "capacity continuations or CRC differ")
     return dict(arms=arms, context=context, capacity=capacity, runs=runs, activation="unverified",
+                expect_default=a["expect_default"], schema_version=a["schema_version"],
                 vm_quiet_seconds=a["vm_quiet_seconds"], library=a["library_sha256"],
                 limitation="Full-context memory observations only. The ABI cannot verify switch activation.")
+
+
+def match_capacity_policy(manifest, scan):
+    host = manifest["host"]
+    require(scan.get("chip", host["chip"]) == host["chip"], "capacity chip differs")
+    if m5_pro_48g(host):
+        current = PROFILE_POLICIES[manifest["schema"]] == CURRENT_POLICY
+        require(current == (scan["schema_version"] in (SCAN_SCHEMA, ARM_SCHEMA)), "capacity policy versions differ")
+
+
+def match_application_cache(manifest, results, cache, context):
+    """The app opens zero slots. A profile can cover other contexts, but its M5 Pro policy covers them all."""
+    runs = [r["runs"][0] for r in results if r["case"]["context"] == context]
+    expected = [(r["slots"], r["parallel_crc"]) for r in runs]
+    if m5_pro_48g(manifest["host"]):
+        expected.append(m5_defaults(context, PROFILE_POLICIES[manifest["schema"]]))
+    require(all((cache["slots"], cache["parallel_crc"]) == e for e in expected),
+            "application slots or CRC differ from the profile policy")
 
 
 def match_profile(directory, result, candidate, budget):
@@ -104,15 +126,22 @@ def match_profile(directory, result, candidate, budget):
     require(timing["label"] == "time" and timing["arms"] == result["arms"] and
             build == candidate["build"] and budget == manifest["plan"]["mib"] << 20,
             "ordinary profile build, arms or budget differ")
-    if "revision" in candidate:
+    if "capacity" not in result:
         host = manifest["host"]
         require(host["revision"] == candidate["revision"], "application revision differs")
         require(all((h["machine"], h["os"]) == (host["machine"], host["os"]) for run in candidate["runs"]
                     for h in (run["host"], run["host_end"])), "application host differs from the profile")
+        match_application_cache(manifest, timing["results"], result["cache"], candidate["ctx"])
     else:
         require(manifest["model"] == candidate["model"] and manifest["host"]["memory_bytes"] == candidate["physical_bytes"],
                 "capacity model or physical memory differs")
+        match_capacity_policy(manifest, candidate)
+        samples = [r["runs"][0] for r in timing["results"] if r["case"]["context"] == result["context"]]
+        stats = result["runs"]["A"][0]["prefill"]
+        require(samples and all(samples[0][key] == stats[key] for key in ("slots", "parallel_crc")),
+                "capacity context, slots or CRC differ from the profile")
     result["profile_session"] = timing["session"]
+    result["profile_schema"] = manifest["schema"]
 
 
 def main():

@@ -14,7 +14,7 @@ python3 -B tests/metal/decode/run_decode_capacity.py \
 
 For an Apple Silicon run, build the `../../build/metal/decode/libstbl_metal.so` target in `stbl/metal/engine`. The probe defaults to the kernels in this checkout's `stbl` directory. If set, `STBL_METAL_ROOT` must point to matching sources. Remove `--plan-only` and use a new output path. Each scan reserves its JSON file and replaces it after each case. Keep other memory-intensive jobs off the machine.
 
-* The default contexts are 4096, 8192, 16384 and 32768. Use `--contexts` for a subset. Each run fills its context. For a shorter probe, `--tokens` limits total positions, including prefill, to a value between 16 and the smallest context.
+* The default contexts are 4096, 8192, 16384 and 32768. Use `--contexts` to select lengths from 16 through 65536. Each run fills its context. For a shorter probe, `--tokens` limits total positions, including prefill, to a value between 16 and the smallest context.
 * Supply one or more integers after `--capacities`. The scan tries distinct capacities in ascending order, then ascending contexts, with MTP off first. `--most-slots` sets a hard ceiling. Omit `--prefetch-fill` for a separate scan with fill disabled.
 * `--max-seconds` limits each child process, including model open and prefill. The default is 1800 seconds. Long contexts can require a larger limit. A short probe can still read an entire cache of experts.
 * By default the worker forces chunked prefill, even if the parent shell enables layer-wise prefill. For a separate [layer-wise scan](device-prefill.md#span-budgets), pass `--layer-prefill-bytes` with a positive byte count. The plan adds that entire budget to the subtotal. The scan requires more than 16 total positions and rejects a missing diagnostic, a chunked fallback or inconsistent span counts. Use a separate JSON path for each budget.
@@ -45,17 +45,17 @@ A lookup count does not show that the verifier saw a proposal, so the scan also 
 
 ## Verify the M5 Pro scan offline
 
-On the 48 GiB M5 Pro, the Metal library selects **4,608 slots through 16,384 positions and 4,096 above that**. Both sizes use serial CRC. Other devices keep the 5,120-slot default. A positive slot request takes precedence. The cache never exceeds the number of enabled experts.
+On the 48 GiB M5 Pro, the Metal library selects **4,608 slots through 16,384 positions and 3,840 above that**. Both sizes use serial CRC. Other devices keep the 5,120-slot default. A positive slot request takes precedence. The cache never exceeds the number of enabled experts.
 
-At 4,374,528 bytes per slot, the two sizes save 2.09 GiB and 4.17 GiB relative to 5,120 slots. The [training comparison and suite results](phase5-suite.md#4608-slots-on-the-48-gib-m5-pro) cover the trade-off between throughput and memory pressure. The [parallel CRC policy](expert-cache.md#loads-and-failures) still applies to eligible 2,048- and 5,120-slot configurations.
+At 4,374,528 bytes per slot, the two sizes save 2.09 GiB and 5.21 GiB relative to 5,120 slots. The [training comparison and suite results](phase5-suite.md#4608-slots-on-the-48-gib-m5-pro) cover the trade-off between throughput and memory pressure. The [parallel CRC policy](expert-cache.md#loads-and-failures) still applies to eligible 2,048- and 5,120-slot configurations.
 
 `ab5826e` used 4,096 slots at every context length. That build passed strict timing in the second of two full sessions, but short contexts lost [7 to 11% of their throughput](phase5-suite.md#throughput-against-f0a7f9b). `ec842dd` returned to 5,120 slots there and kept the uncached staging described below. Its [short suite](phase5-suite.md#5120-slots-again-at-ec842dd) passed strict timing at the speed of `f0a7f9b`.
 
 On the same M5 Pro profile, the library asks macOS to skip file caching and read-ahead on the weight store descriptors before verifying and staging weights. The store still checks the same source words and block CRCs. This can increase cold load time. A repeated open can no longer rely on the file cache for these reads. The open log records the effective slot count and context. The standalone decoder's explicit settings are unchanged.
 
-At `8e9dbb4`, 5,120 slots on the 48 GiB M5 Pro triggered 2,637 compressions after warm-up with MTP off. The worker stopped before completing the context. MTP on did not run. The current policy, 4,096 slots above 16,384 positions, dates from that run.
+At `8e9dbb4`, 5,120 slots on the 48 GiB M5 Pro triggered 2,637 compressions after warm-up with MTP off. The worker stopped before completing the context. MTP on did not run. That run led to the previous default of 4,096 slots above 16,384 positions.
 
-The [run command](../../stbl/cli.py) defaults to 32,768 positions. The [server](../../stbl/serve.py) defaults to 65,536. Both open 4,096 slots on this profile. **65,536 positions remain untested.** The scan stops at 32,768.
+The [run command](../../stbl/cli.py) defaults to 32,768 positions. The [server](../../stbl/serve.py) defaults to 65,536. Both select 3,840 slots on this profile. **65,536 positions remain unqualified.** The default sweep stops at 32,768.
 
 At `a7c9d00`, fresh opens on the same machine confirmed 5,120 automatic slots at 16,384 positions and 4,096 at 32,768. An explicit request for 5,120 at 32,768 still opened 5,120. **The automatic 32K run did not pass.** After the 60-second warm-up, four system-wide swap-ins stopped the MTP-off worker at 239.429 seconds. There were no compressions, pageouts or swap-outs, and pressure stayed at level 1. The counters cannot identify which process caused the swap-ins. MTP on and both larger candidate sizes were skipped. Opening the cache alone does not establish a fit.
 
@@ -69,21 +69,40 @@ The [recorded counters](phase5-m5pro-f0a7f9b.json) show that the guard stopped b
 
 The machine started with zero swap in use. Each probe waited for 60 seconds of stable VM counters before launch. The earlier scans at `f0a7f9b` already used 4,096 slots at 32K. Uncached weight staging, the preflight and a fresh boot all differ from those attempts. A separate short probe honored an explicit 5,120-slot request without testing 32K at that size.
 
-For the paired suite, use its installed library and default prefetch setting. Give the scan a fresh output file and leave `--tokens` unset. With `--expect-default` the probe passes zero to `stbl_open`, checks the actual slot count before prefill and verifies the full inventory after decoding. An explicit request for 4,096 slots leaves the same cache but does not test the policy.
+For the paired suite, use its installed library and default prefetch setting. Give the scan a fresh output file and leave `--tokens` unset. With `--expect-default` the probe passes zero to `stbl_open`, checks the actual slot count before prefill and verifies the full inventory after decoding. An explicit request for 3,840 slots leaves the same cache but does not test the policy.
 
 For an idle start, add [`--vm-quiet-seconds 60`](phase5-suite.md#run-on-apple-silicon) to a live ABI scan. The supervisor checks each mode separately before it launches a worker. A `vm_not_quiet` result records a preflight failure with no capacity verdict. The warm-up clock starts at launch. Any swap-in during the scan still stops it.
 
 ```sh
 python3 -B tests/metal/decode/run_decode_capacity.py \
   --lib stbl/libstbl-metal.dylib --ckpt "$CKPT" --ids "$IDS" \
-  --contexts 32768 --capacities 4096 --expect-default --warm-seconds 60 --max-seconds 5400 --json "$OUT/capacity.json"
+  --contexts 32768 --capacities 3840 --expect-default --vm-quiet-seconds 60 --warm-seconds 60 --max-seconds 5400 --json "$OUT/capacity.json"
 ```
 
-The [paired archive check](phase5-suite.md#verify-a-pair-of-archives-on-windows-or-linux) accepts this report with `--capacity-report`. It distinguishes the automatic 4,096-slot result from the explicit 5,120-slot control. It rechecks both full-context fits, slot budgets, the slots argument, initial and final slot counts, draft totals, continuation hashes and the stored memory samples and peaks. The report retains the start, warm and end samples, so the offline check cannot replay every observation the supervisor made.
+The [paired archive check](phase5-suite.md#verify-a-pair-of-archives-on-windows-or-linux) accepts this report with `--capacity-report`. It requires the 32K pair and a passing pair at every longer context in the report. An explicit scan can also cover other sizes, but only its 5,120-slot pairs count. It distinguishes the current automatic 3,840-slot result from historical automatic 4,096-slot results and the explicit 5,120-slot control. It rechecks both full-context fits, slot budgets, the slots argument, initial and final slot counts, draft totals, continuation hashes and the stored memory samples and peaks. The report retains the start, warm and end samples, so the offline check cannot replay every observation the supervisor made.
 
-Scans now write `schema_version` 2, which requires the slots argument, both inventories and both hashes. The supervisor applies the same cache and draft checks before it records a fit. Schema 1 scans recorded neither the slots argument nor the free counts. The verifier still accepts their explicit results after checking the ready count at open, the ready experts by group and the draft totals. It rejects an automatic result from schema 1, because nothing in the file shows that the worker passed zero. Run that scan again.
+New scans write `schema_version` 4 for ordinary probes and 5 for experimental arms. Both record the chip, contexts and capacities alongside the slots argument, inventories and hashes. The checker reconstructs the planned MTP pairs and requires serial CRC evidence for automatic M5 Pro opens on this profile. An automatic scan on any other device must show 5,120 slots. Versions 2 and 3 predate the new long-context policy. Their reports lack a chip and sweep plan. Only ordinary scans can establish a fit. Schema 1 scans recorded neither the slots argument nor the free counts. The verifier still accepts their explicit results after checking the ready count at open, the ready experts by group and the draft totals. It rejects an automatic result from schema 1, because nothing in the file shows that the worker passed zero. Run that scan again.
 
 Scans record the library and model config hashes before planning and check both files around every case. The verifier compares them with the suite and rejects a mismatch or a missing member of the pair. Older scans with neither hash are identified separately. They can show a fit on that machine but cannot tie it to the suite build.
+
+## Why the long-context cache changed
+
+The measurements recorded for `eb7af586` on the 48 GiB M5 Pro showed memory pressure at 32,768 positions with 4,096 slots. The MTP-off probe completed in the first session. The MTP-on probe stopped after 1,985 compressions and two pageouts after warm-up. After a restart, MTP off stopped when 16 pages swapped out during warm-up.
+
+The same session after the restart also tested **explicit** requests for 3,840 slots. MTP off and on completed in 683.5 and 689.5 seconds without compression, pageouts or swap activity. These runs motivated the extra 1.04 GiB of headroom. They do not verify automatic selection, performance or memory fit on this build.
+
+## Include the server context
+
+To test 65,536 positions, include both contexts in a fresh scan. A 64K pair alone cannot satisfy the paired suite's 32K requirement. The ABI probe does not exercise the server's saved sessions.
+
+```sh
+python3 -B tests/metal/decode/run_decode_capacity.py \
+  --lib stbl/libstbl-metal.dylib --ckpt "$CKPT" --ids "$IDS" \
+  --contexts 32768 65536 --capacities 3840 --expect-default --vm-quiet-seconds 60 \
+  --warm-seconds 60 --max-seconds 7200 --json "$OUT/capacity-64k.json"
+python3 -B tests/metal/decode/run_suite_session.py check-capacity "$OUT/capacity-64k.json" \
+  --capacity 3840 --context 65536
+```
 
 ## M5 Pro cache and CRC results
 
@@ -108,7 +127,7 @@ With CRC fixed to serial, reducing the cache from 5,120 to 4,096 slots added 9.4
 
 ## Compare cache sizes and CRC modes
 
-At 4,374,528 bytes per expert, 4,608 slots save 2.09 GiB relative to 5,120, and 4,864 save 1.04 GiB. For a 32K scan, try 4,608 only after both automatic 4,096-slot probes fit, then 4,864 only if both 4,608-slot probes fit. For each step repeat the command above with the explicit count, omit `--expect-default` and choose a fresh output file. Keep the same IDs, CRC mode and memory limits. Check a proposed layer budget separately at the selected size with `--layer-prefill-bytes`. The paired suite accepts only the chunked control as evidence for the default.
+At 4,374,528 bytes per expert, 4,608 slots save 2.09 GiB relative to 5,120, and 4,864 save 1.04 GiB. For a 32K scan, start with both automatic 3,840-slot probes. If both fit, try 4,096, then 4,608 and 4,864, stopping at the first failure. For each step repeat the command above with the explicit count, omit `--expect-default` and choose a fresh output file. Keep the same IDs, CRC mode and memory limits. Check a proposed layer budget separately at the selected size with `--layer-prefill-bytes`. The paired suite accepts only the chunked control as evidence for the default.
 
 The [historical archive](phase5-m5pro-draft-length.json) gives a rough estimate of the cost of a miss. Across 44 runs without speculation, a linear fit of generation time per token against main cache misses per token gives 39.13 ms plus 0.621 ms per miss. The [8.3](phase4-device-comparison.md) and [16.4](phase4-suite.md) misses per token came from different sessions. Their projected difference of about 5 ms per token does not measure the effect of changing the slot count.
 

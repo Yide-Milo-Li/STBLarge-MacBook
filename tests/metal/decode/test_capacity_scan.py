@@ -44,9 +44,17 @@ def fixture(root):
         + "".join(f"layer {i} L{i} 0 0\n" for i in range(41)) + "end\n")
 
 
+def previous(report):
+    old = deepcopy(report)
+    old["schema_version"] = 3 if "arm" in report else 2
+    for name in ("chip", "contexts", "capacities"):
+        old.pop(name, None)
+    return old
+
+
 def legacy(report):
     """The schema 1 form of a scan: the same run by a probe that reported less of what it checked."""
-    old = deepcopy(report)
+    old = previous(report)
     old["schema_version"] = 1
     for row in old["runs"]:
         data = row["measured"]
@@ -64,7 +72,7 @@ class ScanTests(unittest.TestCase):
         self.argv = ["--lib", __file__, "--ckpt", str(self.root), "--ids", str(self.root / "ids"), "--json", str(self.out)]
 
     def invoke(self, *options, counters=None, memory=64 << 30, error="", malformed=False, mismatch=False,
-               backend="metal", exit_code=1, during=None, alter=None):
+               backend="metal", exit_code=1, during=None, alter=None, chip="Apple M5 Pro"):
         """Scan with fake workers. during(n) runs while the nth worker holds the model, alter(data) edits its report."""
         calls = []
         self.out.unlink(missing_ok=True)
@@ -86,6 +94,8 @@ class ScanTests(unittest.TestCase):
             if case["layer_prefill_bytes"]:
                 data["prefill"] = dict(spans=8, span_capacity=4096, span_bytes=340000000,
                                        slots=slots, parallel_crc=enabled if mismatch == "crc" else 0)
+            elif case["expect_default"] or memory == 48 << 30:
+                data["prefill"] = dict(spans=0, span_capacity=0, span_bytes=0, slots=slots, parallel_crc=0)
             if alter:
                 alter(data)
             proc = Mock(returncode=exit_code if error or exit_code < 0 else 0)
@@ -99,7 +109,7 @@ class ScanTests(unittest.TestCase):
             proc.poll.return_value = proc.returncode
             return proc
 
-        with (patch.object(runner, "output", return_value=str(memory)),
+        with (patch.object(runner, "output", side_effect=lambda cmd: str(memory) if cmd[-1] == "hw.memsize" else chip),
               patch.object(runner, "sample", return_value=QUIET, side_effect=counters),
               patch.object(subprocess, "Popen", side_effect=launch), contextlib.redirect_stdout(io.StringIO())):
             code = runner.main(self.argv + list(options))
@@ -214,9 +224,11 @@ class ScanTests(unittest.TestCase):
 
     def test_preloaded_cache_evidence(self):
         # The capacity that holds every expert differs between the modes. Its
-        # cache must already be full at open, for either selection mode.
+        # cache must already be full at open, for either selection mode. No
+        # device selects this size yet, so give the default a stand-in policy.
         for option in ([], ["--expect-default"]):
-            code, _, report = self.invoke("--contexts", "16", "--capacities", "10496", *option)
+            with patch.object(scan, "OTHER_SLOTS", 10496):
+                code, _, report = self.invoke("--contexts", "16", "--capacities", "10496", *option)
             self.assertEqual(code, 0)
             self.assertEqual(report["runs"][1]["measured"]["at_open"], dict(ready_slots=10496, free_slots=0))
         code, _, report = self.invoke("--contexts", "16", "--capacities", "10496",
@@ -376,26 +388,30 @@ class ScanTests(unittest.TestCase):
         self.assertFalse(files.keys() & report.keys())
 
     def test_default_pair(self):
-        code, calls, report = self.invoke("--contexts", "32768", "--capacities", "4096", "--expect-default")
+        code, calls, report = self.invoke("--contexts", "32768", "--capacities", "3840", "--expect-default", memory=48 << 30)
         self.assertEqual(code, 0)
         self.assertTrue(report["expect_default"])
-        self.assertEqual([(c["capacity"], c["expect_default"]) for c in calls], [(4096, True)] * 2)
+        self.assertEqual([(c["capacity"], c["expect_default"]) for c in calls], [(3840, True)] * 2)
         report["platform"] = "darwin"
-        scan.verify_pair(report, 32768, 4096, runner.growth)
+        scan.verify_pair(report, 32768, 3840, runner.growth)
         with self.assertRaisesRegex(ValueError, "off/on pair"):
             scan.verify_pair(report, 32768, 5120, runner.growth)
         # An explicit request for the default size gives the same cache, but
         # it says nothing about the policy that picks that size.
-        _, _, explicit = self.invoke("--contexts", "32768", "--capacities", "4096")
+        _, _, explicit = self.invoke("--contexts", "32768", "--capacities", "3840", memory=48 << 30)
         explicit["platform"] = "darwin"
-        scan.verify_pair(explicit, 32768, 4096, runner.growth)
+        scan.verify_pair(explicit, 32768, 3840, runner.growth)
         for changed in (dict(report, expect_default=False), dict(explicit, expect_default=True)):
             with self.assertRaisesRegex(ValueError, "slots argument"):
-                scan.verify_pair(changed, 32768, 4096, runner.growth)
+                scan.verify_pair(changed, 32768, 3840, runner.growth)
         with self.assertRaisesRegex(ValueError, "automatic capacity is unverified"):
-            scan.verify_pair(legacy(report), 32768, 4096, runner.growth)
+            scan.verify_pair(legacy(report), 32768, 3840, runner.growth)
+        with self.assertRaisesRegex(ValueError, "historical automatic"):
+            scan.verify_pair(previous(report), 32768, 3840, runner.growth)
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            self.invoke("--capacities", "4096", "5120", "--expect-default")
+            self.invoke("--contexts", "32768", "--capacities", "3840", "--expect-default", memory=48 << 30, chip="")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.invoke("--capacities", "3840", "5120", "--expect-default")
 
     def test_layer_budget_and_actual_spans(self):
         args = ("--contexts", "32768", "--capacities", "4608")
@@ -426,43 +442,122 @@ class ScanTests(unittest.TestCase):
             probe.validate_prefill(None, 4096, 4608, 384 << 20)
         self.assertEqual(self.invoke(*args, "--layer-prefill-bytes", "1")[2]["runs"][0]["status"], "invalid_result")
 
+    def test_m5_default_policy(self):
+        for context, slots in ((16384, 4608), (16385, 3840), (32768, 3840), (65536, 3840)):
+            args = ("--contexts", str(context), "--capacities", str(slots), "--expect-default")
+            code, calls, report = self.invoke(*args, memory=48 << 30)
+            self.assertEqual(code, 0)
+            self.assertEqual([(c["context"], c["mtp"]) for c in calls], [(context, False), (context, True)])
+            self.assertEqual(report["schema_version"], 4)
+            report["platform"] = "darwin"
+            scan.verify_pair(report, context, slots, runner.growth)
+            for change in (lambda d: d["prefill"].update(parallel_crc=1), lambda d: d.pop("prefill")):
+                invalid = deepcopy(report)
+                for row in invalid["runs"]:
+                    change(row["measured"])
+                with self.assertRaisesRegex(ValueError, "CRC policy"):
+                    scan.verify_pair(invalid, context, slots, runner.growth)
+                code, _, invalid = self.invoke(*args, memory=48 << 30, alter=change)
+                self.assertEqual((code, invalid["runs"][0]["status"]), (1, "invalid_result"))
+        # An older library may still open the old size for a zero argument.
+        args = ("--contexts", "32768", "--capacities", "4096", "--expect-default")
+        self.assertEqual(self.invoke(*args, memory=48 << 30)[0], 1)
+        self.assertEqual(self.invoke(*args[:-1], memory=48 << 30)[0], 0)
+        # Every other device keeps 5,120 slots, including an M5 Pro with more memory.
+        for chip, memory in (("Other", 48 << 30), ("Apple M5 Pro", 64 << 30)):
+            for slots, expected in ((5120, 0), (4608, 1), (3840, 1)):
+                code, _, report = self.invoke("--contexts", "32768", "--capacities", str(slots), "--expect-default",
+                                              memory=memory, chip=chip)
+                status = "invalid_result" if expected else "fit"
+                self.assertEqual((code, report["runs"][0]["status"]), (expected, status), (chip, slots))
+
+    def test_edited_device_identity(self):
+        # A changed chip or memory size must not turn a policy failure into an unchecked device.
+        args = ("--contexts", "32768", "--capacities", "3840", "--expect-default")
+        _, _, report = self.invoke(*args, memory=48 << 30)
+        report["platform"] = "darwin"
+        for change in (dict(chip="Other"), dict(chip="Apple M5 Pro "), dict(physical_bytes=64 << 30)):
+            for edited in (dict(report, **change), dict(previous(report), physical_bytes=64 << 30)):
+                with self.assertRaisesRegex(ValueError, "automatic capacity"):
+                    scan.verify_pair(edited, 32768, 3840, runner.growth)
+
+    def test_historical_policies(self):
+        def recorded(context, slots, crc, memory=48 << 30):
+            # The current policy refuses these sizes, so give the scan an explicit
+            # request and then restore the zero argument of the older worker.
+            _, _, report = self.invoke("--contexts", str(context), "--capacities", str(slots), memory=memory)
+            report = previous(report)
+            report.update(platform="darwin", expect_default=True)
+            for row in report["runs"]:
+                row["measured"]["slots_argument"] = 0
+                row["measured"]["prefill"] = dict(spans=0, span_capacity=0, span_bytes=0, slots=slots, parallel_crc=crc)
+            return report
+
+        for context, slots, crc in ((16384, 5120, 1), (16384, 4608, 0), (16385, 4096, 0), (32768, 4096, 0)):
+            scan.verify_pair(recorded(context, slots, crc), context, slots, runner.growth)
+        for context, slots, crc in ((16384, 4608, 1), (16385, 4608, 0), (32768, 4096, 1), (32768, 3840, 0)):
+            with self.assertRaisesRegex(ValueError, "historical automatic"):
+                scan.verify_pair(recorded(context, slots, crc), context, slots, runner.growth)
+        with self.assertRaisesRegex(ValueError, "historical automatic"):
+            scan.verify_pair(recorded(32768, 4096, 0, 64 << 30), 32768, 4096, runner.growth)
+
+    def test_long_sweep(self):
+        code, calls, report = self.invoke("--contexts", "32768", "65536", "--capacities", "3840",
+                                          "--expect-default", memory=48 << 30)
+        self.assertEqual(code, 0)
+        self.assertEqual([(c["positions"], c["context"], c["mtp"]) for c in calls],
+                         [(n, n, mtp) for n in (32768, 65536) for mtp in (False, True)])
+        self.assertEqual(report["largest_fit"]["65536"], {"mtp_off": 3840, "mtp_on": 3840})
+        long = report["runs"][3]["estimated_bytes"]
+        ring = long["ple_rings"] // 2
+        self.assertEqual((long["main_qsa"] + long["main_gdn"] + ring, long["mtp_qsa"] + ring),
+                         (1448727040, 138593792))
+        report["platform"] = "darwin"
+        for change in (lambda r: r["runs"].pop(), lambda r: r["contexts"].pop(),
+                       lambda r: r["capacities"].append(4096), lambda r: r.update(schema_version=2),
+                       lambda r: r["runs"][3].update(positions=32768),
+                       lambda r: r["runs"][3]["measured"].update(slots_argument=3840),
+                       lambda r: r["runs"][2]["measured"].update(positions=65535)):
+            invalid = deepcopy(report)
+            change(invalid)
+            with self.assertRaises(ValueError):
+                scan.verify_pair(invalid, 65536, 3840, runner.growth)
+
     def test_compare_prefill_scans(self):
-        args = ("--contexts", "32768", "--capacities", "4096")
+        args = ("--contexts", "32768", "--capacities", "3840")
         budget = ("--layer-prefill-bytes", str(384 << 20))
-        _, _, control = self.invoke(*args, "--expect-default")
-        _, _, layer = self.invoke(*args, "--expect-default", *budget)
+        _, _, control = self.invoke(*args, "--expect-default", memory=48 << 30)
+        _, _, layer = self.invoke(*args, "--expect-default", *budget, memory=48 << 30)
         control["platform"] = layer["platform"] = "darwin"
-        for row in control["runs"]:
-            row["measured"]["prefill"] = dict(spans=0, span_capacity=0, span_bytes=0, slots=4096, parallel_crc=0)
         baseline = self.out.with_name("control.json")
         baseline.write_text(json.dumps(control))
         self.out.write_text(json.dumps(layer))
         command = [sys.executable, "-B", Path(__file__).with_name("run_suite_session.py"), "check-capacity",
-                   baseline, "--capacity", "4096", "--layer-report", self.out]
+                   baseline, "--capacity", "3840", "--layer-report", self.out]
         result = subprocess.run(command, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("8 spans", result.stdout)
         for key, value in (("library_sha256", "1" * 64), ("config_sha256", "2" * 64), ("ids_sha256", "3" * 64),
                            ("max_seconds", 3600)):
             with self.assertRaisesRegex(ValueError, key):
-                scan.verify_comparison(control, {**layer, key: value}, 32768, 4096, runner.growth)
+                scan.verify_comparison(control, {**layer, key: value}, 32768, 3840, runner.growth)
         # A mislabeled scan fails on its own. Two valid scans can still differ
         # in how they selected the same number of slots.
         with self.assertRaisesRegex(ValueError, "slots argument"):
-            scan.verify_comparison(control, {**layer, "expect_default": False}, 32768, 4096, runner.growth)
-        _, _, explicit = self.invoke(*args, *budget)
+            scan.verify_comparison(control, {**layer, "expect_default": False}, 32768, 3840, runner.growth)
+        _, _, explicit = self.invoke(*args, *budget, memory=48 << 30)
         explicit["platform"] = "darwin"
-        scan.verify_pair(explicit, 32768, 4096, runner.growth)
+        scan.verify_pair(explicit, 32768, 3840, runner.growth)
         with self.assertRaisesRegex(ValueError, "expect_default"):
-            scan.verify_comparison(control, explicit, 32768, 4096, runner.growth)
+            scan.verify_comparison(control, explicit, 32768, 3840, runner.growth)
         for row in layer["runs"]:
             row["measured"]["continuation_sha256"] = "4" * 64
         with self.assertRaisesRegex(ValueError, "continuations differ"):
-            scan.verify_comparison(control, layer, 32768, 4096, runner.growth)
+            scan.verify_comparison(control, layer, 32768, 3840, runner.growth)
         for row in control["runs"]:
             row["measured"]["prefill"]["parallel_crc"] = 1
         with self.assertRaisesRegex(ValueError, "CRC policy"):
-            scan.verify_comparison(control, layer, 32768, 4096, runner.growth)
+            scan.verify_comparison(control, layer, 32768, 3840, runner.growth)
 
     def test_simulated_backend_is_not_a_fit(self):
         code, calls, report = self.invoke("--capacities", "144", backend="simulated")
@@ -614,7 +709,8 @@ class ScanTests(unittest.TestCase):
 
     def test_bad_inputs(self):
         for bad in (["--capacities", "0"], ["--capacities", "2147483648"], ["--tokens", "15"],
-                    ["--contexts", "0"], ["--args=--draft"], ["--max-seconds", "nan"], ["--warm-seconds", "-1"]):
+                    ["--contexts", "0"], ["--contexts", "65537"], ["--args=--draft"], ["--max-seconds", "nan"],
+                    ["--warm-seconds", "-1"]):
             with self.subTest(bad=bad), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
                 self.invoke("--capacities", "144", *bad)
             self.assertEqual(exc.exception.code, 2)

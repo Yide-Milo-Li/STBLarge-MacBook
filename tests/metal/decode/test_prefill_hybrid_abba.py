@@ -62,13 +62,13 @@ def copy_samples(source, row):
 
 
 class Archive:
-    def __init__(self, serial=1, fixture=False, pause=0, ahead=0, **options):
+    def __init__(self, serial=1, fixture=False, pause=0, ahead=0, slots=4608, crc=0, **options):
         """Optionally pause before the fourth worker, or set the wall clock ahead from there on."""
         self.serial = serial
         self.fixture = fixture
         self.ids = [1] * (18 if fixture else 41)
         self.raw = b"1\n" * len(self.ids)
-        self.opened = dict(slots=80 if fixture else 4608, parallel_crc=0, spans=0, span_capacity=0, span_bytes=0)
+        self.opened = dict(slots=80 if fixture else slots, parallel_crc=crc, spans=0, span_capacity=0, span_bytes=0)
         source = dict(source="fixture" if fixture else "prose", sha256=suite.digest(self.ids), cycle=1,
                       count=len(self.ids), file_sha256=hashlib.sha256(self.raw).hexdigest())
         model = MODEL.copy()
@@ -231,6 +231,34 @@ class HybridABBA(unittest.TestCase):
         self.assertTrue(first["open_to_token_seconds"]["regression"])
         self.assertTrue(first["through_decode_seconds"]["regression"])
         self.assertIsNone(result["groups"][1]["comparisons"]["pooled"]["prefill_seconds"]["meets_15_percent"])
+
+    def test_cache_policy_versions(self):
+        old = "stbl-metal-prefill-hybrid-abba-1"
+        for context, slots, schema in ((16384, 4608, runner.SCHEMA), (16385, 3840, runner.SCHEMA),
+                                       (32768, 4096, old)):
+            archive = Archive(context=context, slots=slots, mtp="both")
+            archive.m["schema"] = schema
+            result = checker.check(archive.write(self.first))
+            self.assertEqual((result["opened"]["slots"], result["profile_schema"]), (slots, schema))
+            archive.m["schema"] = "unknown" if context == 16384 else old if schema == runner.SCHEMA else runner.SCHEMA
+            self.reject(archive)
+        self.reject(Archive(context=32768, slots=3840, crc=1, mtp="both"))
+        override = Archive(context=32768, slots=3840, mtp="both")
+        override.rows[-1]["slots_argument"] = 3840
+        self.reject(override)
+        # Other devices open 5,120 slots, so a changed chip cannot hide another size.
+        for slots, status in ((3840, "failed"), (5120, "single")):
+            other = Archive(context=32768, slots=slots, mtp="both")
+            for host in (other.m["host"], *(a[k] for a in other.attempts for k in ("host_before", "host_after"))):
+                host["chip"] = "Other"
+            result = checker.report(other.write(self.first))
+            self.assertEqual(result["status"], status, result.get("reason"))
+            self.assertIn("default slots", result.get("reason", "default slots"))
+        # Even at a short context with identical settings, a repeat must use the same schema.
+        first, second = Archive(mtp="both"), Archive(2, mtp="both")
+        first.m["schema"] = old
+        with self.assertRaisesRegex(ValueError, "changed schema"):
+            checker.check(first.write(self.first), second.write(self.repeat))
 
     def test_each_window_and_session_can_veto(self):
         for name, seconds, expected in (

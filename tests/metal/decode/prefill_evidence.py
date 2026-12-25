@@ -206,26 +206,28 @@ def capacity(paths, base, results):
                 raise Contaminated("capacity pressure or VM alarm")
         require(report["model"] == base["model"] and report["physical_bytes"] == base["host"]["memory_bytes"]
                 and report["prefetch_fill"] is False, "capacity model, memory or prefetch differs")
+        compare.match_capacity_policy(base, report)
         if "revision" in report:
             require(report["revision"] == base["host"]["revision"], "capacity revision differs")
         if "host" in report:
             match_host(base["host"], report["host"])
     require(a["schema_version"] == b["schema_version"], "capacity schemas differ")
-    if a["schema_version"] == 3:
+    if a["schema_version"] in (3, capacity_scan.ARM_SCHEMA):
         result = compare.compare_capacity(a, b, context, slots)
         require(result["arms"] == arms, "capacity arms differ")
         match_build(base, b, b["layer_prefill_bytes"])
         if result["vm_quiet_seconds"] < 60:
             raise Contaminated("capacity needs a 60 s VM preflight")
     else:
-        # Older scans can only identify chunked vs layer. No switch or store identity.
+        # Ordinary scans identify chunked vs layer, without switch or store identity.
         require(arms == dict(A="chunked", B="layer") and base["plan"]["matrix"] != "budgets" and
                 b["layer_prefill_bytes"] == base["plan"]["mib"] << 20 and
                 b["library_sha256"] == base["build"]["library"] and
                 b["config_sha256"] == base["build"]["checkpoint"]["config_sha256"], "unmatched legacy scan")
         capacity_scan.verify_comparison(a, b, context, slots, suite.growth)
+        label = "Ordinary" if a["schema_version"] == capacity_scan.SCAN_SCHEMA else "Legacy"
         result = dict(arms=arms, context=context, capacity=slots, activation="unverified",
-                      limitation="Legacy library and config match only. Store and preflight identity unavailable.",
+                      limitation=f"{label} library and config match only. Store and preflight identity unavailable.",
                       runs={key: [dict(mtp=r["mtp"], prefill=r["measured"]["prefill"],
                                       vm_growth=r["vm"]["growth_whole_run"]) for r in report["runs"]]
                             for key, report in zip("AB", (a, b))})
@@ -233,7 +235,7 @@ def capacity(paths, base, results):
     result.update(status="observed", fits=None, expect_default=a.get("expect_default", False),
                   schema_version=a["schema_version"], ids_sha256=a["ids_sha256"],
                   reports_sha256=list(map(suite.digest, (a, b))),
-                  host_limit="The scan has no host or revision pin. Physical memory alone cannot identify a Mac.")
+                  host_limit="The scan does not identify the physical Mac or pin the revision.")
     return result
 
 

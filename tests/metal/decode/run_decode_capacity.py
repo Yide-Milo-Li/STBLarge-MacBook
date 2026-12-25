@@ -152,7 +152,7 @@ def main(argv=None):
     p.add_argument("--ids", required=True)
     p.add_argument("--tokens", type=int)
     p.add_argument("--context", type=int)
-    p.add_argument("--contexts", type=int, nargs="+", help="ABI contexts, default 4096 8192 16384 32768")
+    p.add_argument("--contexts", type=int, nargs="+", help="ABI contexts up to 65536, default 4096 8192 16384 32768")
     p.add_argument("--prefetch-fill", action="store_true", help="reserve and enable one shared ABI prefetch round")
     p.add_argument("--layer-prefill-bytes", type=int, help="require layer-wise ABI prefill with this span budget")
     add_arm(p)

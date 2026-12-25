@@ -17,7 +17,7 @@ from prefill_profile import benchmark_lock, environment
 import run_suite_session as suite
 
 
-SCHEMA = "stbl-metal-prefill-hybrid-abba-1"
+SCHEMA = "stbl-metal-prefill-hybrid-abba-2"
 TAILS = (8, 16, 32, 64, 128)
 MODES = {"off": [False], "on": [True], "both": [False, True]}
 CONTROLS = ("STBL_", "P5_", "MOCK_", "DYLD_", "METAL_", "MTL_", "SUITE_")

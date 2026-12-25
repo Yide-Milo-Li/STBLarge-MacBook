@@ -44,12 +44,12 @@ inline bool m5_pro_48g(const stbl::metal::compute::DeviceCapabilities &caps) {
 }
 
 // On the 48 GiB M5 Pro, leave 2.09 GiB more headroom than a 5,120-slot
-// cache at short contexts and 4.17 GiB more above 16K.
+// cache at short contexts and 5.21 GiB more above 16K.
 inline uint32_t expert_capacity(const stbl::metal::compute::DeviceCapabilities &caps,
                                 uint32_t context, int requested, uint64_t total) {
     uint32_t slots = 5120;
     if (requested > 0) slots = static_cast<uint32_t>(requested);
-    else if (m5_pro_48g(caps)) slots = context <= 16384 ? 4608 : 4096;
+    else if (m5_pro_48g(caps)) slots = context <= 16384 ? 4608 : 3840;
     return total < slots ? static_cast<uint32_t>(total) : slots;
 }
 
