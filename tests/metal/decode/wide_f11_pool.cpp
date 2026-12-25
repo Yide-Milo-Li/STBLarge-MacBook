@@ -6,7 +6,6 @@
 #include <iostream>
 #include <memory>
 
-#include "core/crc32c.h"
 #include "metal/compute/benchmark_lock.h"
 #include "routed_fixtures.h"
 #include "wide_f11_workload.h"
@@ -80,14 +79,6 @@ uint32_t run_size(const Job *jobs, uint32_t left) {
     return n;
 }
 
-struct Record {
-    uint32_t crc = 0;
-    void add(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
-        const uint32_t fields[]{a, b, c, d};
-        crc = stblcrc::crc32c(crc, fields, sizeof fields);
-    }
-};
-
 struct Projection {
     Dispatcher &d;
     const PoolTrace &trace;
@@ -99,7 +90,6 @@ struct Projection {
     std::vector<uint8_t> expected;
     std::array<ProjectionView, kWideF11Jobs> views;
     std::array<uint32_t, kWideF11Jobs + 1> frequency{};
-    Record schedule;
     uint64_t ranks;
     static constexpr uint64_t markers = kWideF11Jobs * 4;
     static constexpr uint64_t x = 4096, gate = 2048, mid = 1024, stride = gate + mid + x;
@@ -134,7 +124,6 @@ struct Projection {
         const Submission *probe = nullptr;
         uint32_t probe_first = 0;
         for (const auto &b : t.batches) {
-            schedule.add(b.start, b.rows, b.layer, b.count);
             for (uint32_t first = 0; first < b.count;) {
                 const auto *jobs = &t.jobs[b.first + first];
                 const auto n = run_size(jobs, b.count - first);
@@ -150,15 +139,12 @@ struct Projection {
                     recent.erase(found);
                 }
                 recent.insert(recent.begin(), slot);
-                for (uint32_t j = 0; j < n; ++j) {
-                    needed[slot].set(code(b, first + j));
-                    schedule.add(b.start + jobs[j].column, jobs[j].rank, jobs[j].id, slot);
-                }
+                for (uint32_t j = 0; j < n; ++j) needed[slot].set(code(b, first + j));
                 first += n;
             }
         }
         std::cout << "projection=" << (down ? "down" : "gate_up") << " binding=" << exception_binding_mode_name(mode)
-                  << " workload_crc32c=" << schedule.crc << " logical_keys=" << logical
+                  << " workload_crc32c=" << t.workload.crc << " logical_keys=" << logical
                   << " cold_slots=" << recent.size() << " reuse_distance=";
         for (size_t i = 0; i < distances.size(); ++i) std::cout << (i ? "," : "") << distances[i];
         std::cout << " exceptions_by_slot=";
@@ -261,6 +247,10 @@ struct Projection {
             }
             check(v.route_rank == job.rank && v.expert_id == job.id && v.physical_slot == slot &&
                   v.weights.buffer_id == w.block.id() && v.exceptions.buffer_id == w.exceptions.id() &&
+                  v.weights.offset_bytes == w.view.weights.offset_bytes &&
+                  v.weights.length_bytes == w.view.weights.length_bytes &&
+                  v.exceptions.offset_bytes == w.view.exceptions.offset_bytes &&
+                  v.exceptions.length_bytes == w.view.exceptions.length_bytes && v.exception_base == w.view.exception_base &&
                   v.exception_length == w.view.exception_length && v.exception_mode == mode, "wrong pool weight binding");
             const auto &ref = w.reference[code(b, i)];
             check(ref.size() == size_t(v.rows), "missing pool reference");
@@ -337,7 +327,7 @@ struct Projection {
             dispatches += timing.dispatches;
             verify(b, observed);
         }
-        check(observed.crc == schedule.crc, "pool workload changed");
+        check(observed.crc == trace.workload.crc, "pool workload changed");
         if (report) {
             std::cout << "verified=" << (candidate ? 'B' : 'A') << " dispatches=" << dispatches
                       << " verified_tiles=" << tiles << " observed_crc32c=" << observed.crc;
@@ -352,10 +342,12 @@ struct Projection {
 }  // namespace
 
 int main(int argc, char **argv) try {
-    check(argc == 6 || argc == 7, "expected three shaders, --verify or --bench, workload and optional routes");
+    check(argc == 6 || argc == 7, "expected three shaders, mode, workload and optional routes");
 #ifdef STBL_WIDE_F11_SIM
-    check(std::string(argv[4]) == "--verify", "pool timing requires native Metal");
-    std::cout << "host simulation, synthetic buffers, no device timing\n";
+    const bool schedule_only = std::string(argv[4]) == "--schedule-only";
+    check(schedule_only || std::string(argv[4]) == "--verify", "pool timing requires native Metal");
+    std::cout << (schedule_only ? "host schedule only, no dispatch or timing\n"
+                                : "host simulation, synthetic buffers, no device timing\n");
 #else
     check(std::string(argv[4]) == "--bench", "use --bench for native Metal");
     stbl::metal::BenchmarkLock lock;
@@ -366,6 +358,28 @@ int main(int argc, char **argv) try {
               << " top_k=" << trace.top_k << " packed=" << trace.packed << " max_span=" << trace.span
               << " submissions=" << trace.batches.size() << " runs=" << trace.runs << " jobs=" << trace.jobs.size()
               << ' ' << trace.provenance << '\n';
+    const auto &s = trace.leases;
+    if (s.capacity) {
+        std::cout << "order=production route_crc32c=" << trace.route_crc << " version=" << trace.version
+                  << " layers=" << trace.layers << " experts=" << trace.experts << " prefill_records=" << trace.prefill
+                  << " skipped_decode=" << trace.decode << " spans=" << (trace.prefill + trace.span - 1) / trace.span
+                  << " capacity=" << s.capacity
+                  << " lease_pool=" << s.pool << " pinned_routes=" << s.pinned_routes << " acquire_limit=" << s.limit
+                  << " pipeline_requested=" << s.requested << " pipeline=" << s.pipeline << " lease_width=" << s.width
+                  << " leases=" << s.leases << " ahead_leases=" << s.ahead << " peak_pinned=" << s.peak_pinned
+                  << " peak_union=" << s.peak_union << " lookups=" << s.lookups << " hits=" << s.lookups - s.misses
+                  << " misses=" << s.misses << " evictions=" << s.evictions << " victims_crc32c=" << s.victims_crc
+                  << " resident_crc32c=" << s.resident_crc << " leases_crc32c=" << s.order.crc
+                  << " schedule_crc32c=" << trace.workload.crc << '\n';
+    }
+#ifdef STBL_WIDE_F11_SIM
+    if (schedule_only) {
+        check(s.capacity, "schedule only requires production order");
+        for (const auto &prices : trace.prices) check(prices == Costs{}, "schedule only takes no prices");
+        std::cout << "complete pool schedule\n";
+        return 0;
+    }
+#endif
     std::unique_ptr<Dispatcher> dispatcher;
     ComputeError err;
     checked(Dispatcher::create(argv[1], "", dispatcher, err), err);
