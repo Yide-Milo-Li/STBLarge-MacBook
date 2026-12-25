@@ -26,7 +26,7 @@ Every number below was measured on one GB10 (the DGX Spark's chip), CUDA 13.0, w
   prompts). Without the draft head, decode was 23.1 tok/s on the same samples with an earlier build; the draft head was
   1.06x to 1.82x faster a sample, never slower.
 - Prefill is exact by default: each position's values are bit for bit what decoding it gives (the routed experts run on
-  the tensor cores through exact integer sums). `STBL_PF_FAST` trades that for speed ([below](#stbl_pf_fast)).
+  the tensor cores through exact integer sums). `--prefill fast` trades that for speed ([below](#stbl_pf_fast)).
 
 ## Weights
 
@@ -51,7 +51,7 @@ experts (MXFP4) and every other weight keep their published bits.
 | `STBL_URING=0 STBL_CALIB=0` | For a container whose seccomp profile blocks io_uring: `STBL_URING=0` reads without io_uring, `STBL_CALIB=0` skips the start-up read calibration (which uses it). | Every number in this file was measured with these two set (the test machine's container blocks io_uring). |
 | `STBL_DSPARK=0` | Turns the MTP draft head off (`stblarge run`, `serve` and `scripts/bench_suite.py` load it by default). | Decode 23.1 tok/s on average on the 13 speed samples (an earlier build, without the head), against 34.7 with it; greedy output the same token for token. Saves the head's memory (one layer). |
 | `STBL_MTP_DRAFTS=N` | Drafts proposed per verify step, 1 to 7 (default 3, as the official `num_speculative_tokens`). | The speeds in this file are with the default, 3. |
-| `STBL_PF_FAST=1\|2\|3\|4`, `stblarge serve --prefill fast` (mode 2) | The fast prefill ([below](#stbl_pf_fast)). Off by default. | Output no longer bit for bit the exact path's. |
+| `stblarge serve --prefill fast` (mode 2) | The fast prefill ([below](#stbl_pf_fast)). Off by default. | Output no longer bit for bit the exact path's. |
 
 ## `STBL_PF_FAST`
 

@@ -18,8 +18,8 @@ The figures in these documents were measured on 2026-12-09 and 2026-12-10 on the
 DeepSeek-V4.1-Flash-1017 at revision `1bae0e1`; a table measured on another setup says which. Splitting a prefill
 between the machines (document 7) works with DeepSeek-V4.1-Flash only; where other code is written for DeepSeek's
 expert layout only, the document says so. The fast prefill also runs on one machine with Hy4-flash, GLM-5.3-Flash,
-Qwen3.8-Flash-Next and the other models: [its page](../fast-prefill.md#the-modes) lists what each mode does on which
-model.
+Qwen3.8-Flash-Next and the other models ([its page](../fast-prefill.md)). "Fast" in these documents is mode 2, which
+`--prefill fast` takes when there is a worker.
 
 ## Trust
 

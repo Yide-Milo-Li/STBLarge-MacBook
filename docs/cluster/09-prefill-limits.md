@@ -60,7 +60,7 @@ does not lower a long prefill's reads: 9,554 experts read with 4,302 warmed, aga
 
 ## Constraint 2: long prompts are bound by the total GPU work
 
-For the 15,834-token prompt in fast mode the stages sum to 41.6 GPU-seconds on one machine ([fast prefill](../fast-prefill.md#speed-by-part)). Split in two, the
+For the 15,834-token prompt in fast mode the stages sum to 41.6 GPU-seconds on one machine. Split in two, the
 work grows by the context the worker recomputes (1.0 s) and the packing and transfers (about 4 s), to about 46.5
 GPU-seconds: **23 s (about 680 tokens/s) is the best a perfect two-way balance could give with today's kernels**. The
 measured 30.4 s has the worker idle for about 10 s of the pass. 1,000 tokens/s (15.8 s) would need both a perfect balance
