@@ -195,7 +195,9 @@ class CrossBuild(unittest.TestCase):
         a = Capture()
         a.cache("B", 4608, 1)
         self.reject(a, "ineligible")
-        self.assertIn("different effective parallel_crc", checker.check(self.first)["cache"]["reasons"])
+        cache = checker.check(self.first)["cache"]
+        self.assertIn("different effective parallel_crc", cache["reasons"])
+        self.assertEqual(cache["matching_versions"], dict(A=[2, 3], B=[]))
         a = Capture(capacity=3840, context=32768)
         b = Capture(2, capacity=3840, context=32768)
         result = checker.check(a.write(self.first), b.write(self.repeat))
@@ -222,6 +224,18 @@ class CrossBuild(unittest.TestCase):
             self.assertEqual(result["cache"]["matching_versions"], dict(A=matching, B=matching))
         a = Capture(capacity=3840, context=32768)
         self.assertEqual(checker.check(a.write(self.first))["cache"]["matching_versions"], dict(A=[], B=[]))
+
+    def test_other_devices_and_fixed_crc(self):
+        for chip, parallel in (("Apple M5 Pro", 1), ("Apple M5 Max", 0)):
+            host = dict(chip=chip, memory_bytes=64 << 30)
+            for fixed in (0, 2048, 3840):
+                with self.subTest(chip=chip, fixed=fixed):
+                    manifest = dict(host=host, config=dict(context=32768, capacity=fixed),
+                                    policies=dict.fromkeys("AB", None if fixed else 3))
+                    stats = dict(slots=fixed or 5120, parallel_crc=0 if fixed == 3840 else parallel)
+                    cache = checker.policy(manifest, dict.fromkeys("AB", stats))
+                    self.assertEqual(cache["reasons"], [])
+                    self.assertEqual(cache["matching_versions"], dict.fromkeys("AB", [] if fixed else [1, 2, 3]))
 
     def test_veto_by_window_by_session_and_pooled(self):
         for name, seconds, expected in (

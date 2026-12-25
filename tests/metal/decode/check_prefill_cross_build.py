@@ -9,6 +9,7 @@ import sys
 
 import capacity_model
 import capacity_probe
+from cache_policy import OTHER_SLOTS, m5_defaults, m5_pro_48g
 import check_prefill_hybrid as abba
 from check_prefill_hybrid import MAX_NS, explain, same
 import check_prefill_profile as profile
@@ -21,10 +22,6 @@ from prefill_evidence import Contaminated, Incomplete, clean, read
 import prefill_hybrid as hybrid
 from prefill_qualification import comparison
 import run_suite_session as suite
-
-
-# Slots of a zero-slot open on the 48 GiB M5 Pro, through 16,384 positions and above.
-DEFAULTS = {1: (5120, 4096), 2: (4608, 4096), 3: (4608, 3840)}
 
 
 def copied(a, b):
@@ -187,21 +184,25 @@ def policy(m, opened):
     """Keep the historical defaults explicit even when the current checkout changes its policy."""
     host, cfg = m["host"], m["config"]
     m5 = host["chip"] == "Apple M5 Pro"
-    small = m5 and host["memory_bytes"] == 48 << 30
-    defaults = {v: pair[cfg["context"] > 16384] if small else 5120 for v, pair in DEFAULTS.items()}
-    expected, reasons = {}, []
+    defaults = {v: m5_defaults(cfg["context"], v) if m5_pro_48g(host) else (OTHER_SLOTS, int(m5))
+                for v in runner.POLICIES}
+    expected, matching, reasons = {}, {}, []
     for side, version in m["policies"].items():
-        slots = cfg["capacity"] or defaults[version]
-        parallel = int(m5 and slots in (2048, 5120))
+        actual = opened[side]["slots"], opened[side]["parallel_crc"]
+        if cfg["capacity"]:
+            slots = cfg["capacity"]
+            parallel = int(m5 and slots in (2048, 5120))
+            matching[side] = []
+        else:
+            slots, parallel = defaults[version]
+            # Several versions can select the same settings at this context.
+            matching[side] = [v for v, pair in defaults.items() if pair == actual]
         expected[side] = dict(slots=slots, parallel_crc=parallel)
-        if any(opened[side][k] != value for k, value in expected[side].items()):
+        if actual != (slots, parallel):
             reasons.append(f"{side} effective slots or CRC differ from the requested policy")
     for key in ("slots", "parallel_crc"):
         if opened["A"][key] != opened["B"][key]:
             reasons.append(f"different effective {key}")
-    # The supplied number is only a label where several policies open the same cache.
-    matching = {side: [] if cfg["capacity"] else [v for v, slots in defaults.items() if slots == opened[side]["slots"]]
-                for side in opened}
     return dict(mode="fixed" if cfg["capacity"] else "default", versions=m["policies"], matching_versions=matching,
                 expected=expected, observed=opened, reasons=reasons)
 

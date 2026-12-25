@@ -10,6 +10,7 @@ from time import perf_counter, time_ns
 import uuid
 
 import capacity_model
+from cache_policy import PROFILE_POLICIES
 from check_prefill_profile import require
 from prefill_arms import HOST_PATHS, Once
 import prefill_cases as cases
@@ -20,7 +21,7 @@ import run_suite_session as suite
 
 
 SCHEMA = "stbl-metal-prefill-cross-build-1"
-POLICIES = (1, 2, 3)
+POLICIES = tuple(sorted(set(PROFILE_POLICIES.values())))
 
 
 def schedule(build, mtp):

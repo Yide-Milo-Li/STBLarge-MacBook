@@ -58,8 +58,9 @@ The other entries use serial CRC.
 A 32K comparison of policies 2 and 3 gives `ineligible` even if the
 predictions agree. Inspect `cache.expected`, `cache.observed` and
 `cache.reasons`. The policy numbers in `cache.versions` are the ones you
-supplied. `cache.matching_versions` lists every policy that opens the
-observed cache at this context. Policies 2 and 3 both match through 16,384,
+supplied. For an automatic open, `cache.matching_versions` lists the policies
+that match both the observed slot count and CRC mode at this context.
+Fixed-capacity runs leave the list empty. Policies 2 and 3 both match through 16,384,
 so a short context cannot tell which one a build has. Run the
 fixed-capacity comparison separately. The checker withholds timing
 comparisons whenever effective slots or CRC differ between builds or
