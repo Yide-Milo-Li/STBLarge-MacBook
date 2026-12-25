@@ -1,6 +1,6 @@
 # Batch expert lookups during layer-wise prefill
 
-Set both `STBL_METAL_LAYER_PREFILL=1` and `STBL_METAL_PREFILL_BATCH_LOOKUP=1` to try the batched lookup on an eligible Qwen4 prompt. Only the exact string `1` enables it. Unset the second variable to keep layer-wise prefill with one `find` per expert. Unset both to return to the chunked default. The lookup switch has no effect on path selection, chunked prefill or decode.
+Set both `STBL_METAL_LAYER_PREFILL=1` and `STBL_METAL_PREFILL_BATCH_LOOKUP=1` to try the batched lookup on an eligible Qwen4 prompt. Only the exact string `1` enables it, and each eligible pass reads it once before its first span. Unset the second variable to keep layer-wise prefill with one `find` per expert. Unset both to return to the chunked default. The lookup switch has no effect on path selection, chunked prefill or decode.
 
 ## What the scheduler sees
 

@@ -92,7 +92,7 @@ private:
     DecodeTokenReport &stats;
     const uint32_t pool;
     const bool pipeline;
-    bool fused_reduce = false;
+    bool fused_reduce = false, batch_lookup = false;
     const uint64_t vec, streams, inj;
     uint32_t capacity = 0, layer = 0;
     uint64_t res = 0, coeff = 0, x = 0, shared = 0, gate = 0, out = 0, ranks = 0;
@@ -138,6 +138,8 @@ bool LayerPrefill::reserve(uint32_t count, uint64_t budget, PrefillSpanLimits li
     const char *views = std::getenv("STBL_METAL_PREFILL_DIRECT_SPAN");
     direct = views && !std::strcmp(views, "1");
     fused_reduce = use_fused_prefill_reduce(d.disp_);
+    const char *lookup = std::getenv("STBL_METAL_PREFILL_BATCH_LOOKUP");
+    batch_lookup = lookup && !std::strcmp(lookup, "1");
     uint64_t bytes = 0;
     const auto take = [&](uint64_t width) {
         const auto offset = bytes;
@@ -465,16 +467,14 @@ void LayerPrefill::experts() {
     // The reference scheduler needs only membership to order the union.
     // Its scratch slot numbers never name device slots. ExpertCache owns
     // admission, eviction, generations and pins for each actual lease.
-    const char *flag = std::getenv("STBL_METAL_PREFILL_BATCH_LOOKUP");
-    const bool batch = flag && !std::strcmp(flag, "1");
     uint8_t present[kMaxRouterExperts];
-    if (batch && (s.experts != cache_.config().experts ||
-                  !cache_.layer_membership(0, layer, present, sizeof present)))
+    if (batch_lookup && (s.experts != cache_.config().experts ||
+                         !cache_.layer_membership(0, layer, present, sizeof present)))
         throw std::logic_error("layer prefill expert count does not fit the cache membership table");
     for (uint32_t id = 0; id < s.experts; ++id) {
         auto &r = residents[id];
         r.key = {0, layer, id};
-        r.last_use = batch ? present[id] : cache_.find(r.key) != cache::kNoSlot;
+        r.last_use = batch_lookup ? present[id] : cache_.find(r.key) != cache::kNoSlot;
     }
     // The scratch table has one entry per expert, so the pipeline can see
     // the entire sorted union in one callback. Both real leases together
