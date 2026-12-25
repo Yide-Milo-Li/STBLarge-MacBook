@@ -12,12 +12,14 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "decode"))
 import prefill_cases as cases
+from check_prefill_hybrid import SYNTHETIC
 from prefill_hybrid import schedule
 
 
 SLOTS = (3840, 4096, 4608)
 PROMPTS = (4096, 8192, 16384, 32768)
 TAILS = (8, 16, 32, 64, 128)
+SOURCES = ("synthetic", *cases.MIXES)
 LAYERS, EXPERTS, K, WIDTH = 40, 256, 8, 8
 SLOT_BYTES = 4374528
 WINDOW = 128
@@ -100,6 +102,9 @@ def prepare(path, source, ckpt, staged):
                     (version == 1 or strings[-1] in (b"", b"synthetic")), "expected synthetic workload")
         else:
             require(version == 2 and ckpt is not None, "training requires RouteTrace v2 and --ckpt")
+            # A cleared flag alone cannot turn a trace that names a generator or mock into a capture.
+            require(not any(word.encode() in s.lower() for s in strings for word in SYNTHETIC),
+                    "synthetic label in a training trace")
             cycle, extra = training(ckpt, source)
             require(strings[0] == extra["revision"].encode(), "wrong training model revision")
 
@@ -168,21 +173,23 @@ def match(row, **expected):
         require(type(row[field]) is type(value) and row[field] == value, f"wrong replay {field}")
 
 
-def window(w, start, tokens, spans, pipeline=False):
+def window(w, start, tokens, spans, layer=False, pipeline=False):
     match(w, start=start, tokens=tokens, spans=spans, pairs=tokens * LAYERS * K)
     fields = (*METRICS, "hits", "leases", "ahead_leases", "evictions", "spans")
     require(all(type(w[k]) is int and 0 <= w[k] < 2**64 for k in fields), "invalid replay count")
     require(len(w["layers"]) == LAYERS, "wrong layer count")
-    for layer in w["layers"]:
-        require(type(layer["misses"]) is type(layer["lookups"]) is int and
-                0 <= layer["misses"] <= layer["lookups"] <= min(tokens * K, spans * EXPERTS)
-                and layer["lookups"] >= spans * K, "invalid layer counts")
-    require(all(w[k] == sum(layer[k] for layer in w["layers"]) for k in ("lookups", "misses")),
+    for row in w["layers"]:
+        require(type(row["misses"]) is type(row["lookups"]) is int and
+                0 <= row["misses"] <= row["lookups"] <= min(tokens * K, spans * EXPERTS)
+                and row["lookups"] >= spans * K, "invalid layer counts")
+    require(all(w[k] == sum(row[k] for row in w["layers"]) for k in ("lookups", "misses")),
             "inconsistent layer totals")
     require(w["lookups"] == w["hits"] + w["misses"] and w["read_bytes"] == w["misses"] * SLOT_BYTES
             and w["evictions"] <= w["misses"], "inconsistent replay costs")
-    require(spans * LAYERS <= w["leases"] <= w["lookups"] and
-            w["ahead_leases"] == (w["leases"] - spans * LAYERS if pipeline else 0), "inconsistent leases")
+    # Each layer of a span or forward ends with one lease. Only a layer span can fill others before it.
+    extra = w["leases"] - spans * LAYERS
+    require(0 <= extra * WIDTH * K < w["lookups"] <= w["leases"] * WIDTH * K and (layer or not extra) and
+            w["ahead_leases"] == (extra if pipeline else 0), "inconsistent leases")
     return {k: w[k] for k in fields}
 
 
@@ -199,7 +206,7 @@ def reduce_run(run, calls, limit, cap, pipeline, n):
         match(raw, requested_mode=mode, mode=mode, pipeline=layer and pipeline, span_capacity=width,
               lease_width=WIDTH * K, span_lengths=[step] * (passes - 1) + [last])
         require(all(type(length) is int for length in raw["span_lengths"]), "noninteger span length")
-        costs = window(raw["prefill"], start, size, passes, layer and pipeline)
+        costs = window(raw["prefill"], start, size, passes, layer, layer and pipeline)
         require(costs["evictions"] == max(0, resident + costs["misses"] - run["capacity"]),
                 "inconsistent prefill evictions")
         resident += costs["misses"] - costs["evictions"]
@@ -218,9 +225,8 @@ def reduce_run(run, calls, limit, cap, pipeline, n):
     row = dict(pieces=pieces, prefill=prefill)
     for i, name in enumerate(WINDOWS[1:]):
         costs = window(run[name], n + i * WINDOW, WINDOW, WINDOW)
-        require(costs["leases"] == WINDOW * LAYERS and
-                costs["evictions"] == max(0, resident + costs["misses"] - run["capacity"]),
-                "inconsistent decode leases or evictions")
+        require(costs["evictions"] == max(0, resident + costs["misses"] - run["capacity"]),
+                "inconsistent decode evictions")
         resident += costs["misses"] - costs["evictions"]
         row[name] = costs
     return row
@@ -355,7 +361,7 @@ def run(args):
     traces = []
     inputs = [spec.partition("=") for spec in args.trace]
     for source, _, file in inputs:
-        require(source in ("synthetic", "prose", "code") and file, "use --trace synthetic=FILE, prose=FILE or code=FILE")
+        require(source in SOURCES and file, "use --trace synthetic=FILE, prose=FILE or code=FILE")
     for source, _, file in inputs:
         with tempfile.TemporaryDirectory() as scratch:
             path = Path(scratch) / "input.trace"
@@ -366,14 +372,19 @@ def run(args):
         traces.append(evidence)
     require(binary == sha256(args.replay), "cache_replay changed during screen")
     results = verdict(traces, args.tails)
-    missing = sorted(set(PROMPTS) - {t["trace"]["prefill_records"] for t in traces})
+    # One workload's prompt lengths say nothing about another's.
+    missing = {source: sorted(set(PROMPTS) - {t["trace"]["prefill_records"] for t in traces if t["source"] == source})
+               for source in SOURCES}
+    slots = sorted(set(SLOTS) - set(args.capacities))
     return dict(schema="qwen4-prefill-hybrid-screen", version=1, simulation=True, replay_sha256=binary,
                 replay_version=2, assumptions=ASSUMPTIONS, retention="lru", slot_bytes=SLOT_BYTES,
                 pool=EXPERTS, pinned_routes=2, acquire_limit=WIDTH * K,
                 window_tokens=WINDOW, span_limit=args.span_limit, span_caps=args.span_caps, pipeline=args.pipeline,
                 capacities=args.capacities, tails=args.tails, traces=traces, candidates=results,
-                missing_prompt_lengths=missing, missing_capacities=sorted(set(SLOTS) - set(args.capacities)),
-                missing_tails=sorted(set(TAILS) - set(args.tails)), recommendation=None, default_qualified=False)
+                missing_prompt_lengths=missing, missing_capacities=slots,
+                missing_tails=sorted(set(TAILS) - set(args.tails)),
+                partial_matrix=bool(slots) or any(missing[t["source"]] for t in traces),
+                recommendation=None, default_qualified=False)
 
 
 def uint(text):
@@ -412,7 +423,8 @@ def main():
         json.dump(report, out, separators=(",", ":"), allow_nan=False)
         out.write("\n")
     survivors = sum(c["survives"] for c in report["candidates"])
-    print(f"{survivors}/{len(report['candidates'])} candidates survived the supplied simulations. No recommendation.")
+    print(f"{survivors}/{len(report['candidates'])} candidates survived the supplied simulations. "
+          f"{'Partial matrix. ' if report['partial_matrix'] else ''}No recommendation.")
 
 
 if __name__ == "__main__":

@@ -60,7 +60,9 @@ Use only the following [RouteTrace](route-trace.md#format) sources.
   to the matching Qwen4 checkpoint. The script uses the project's
   `tokenizers` dependency and checks the model revision and every prompt
   ID against the ordered [training mix](../../tests/metal/decode/prefill_cases.py).
-  It skips the reserved training keys. Never feed suite samples to a screen.
+  It skips the reserved training keys and refuses a header label that
+  contains `synthetic`, `simulated`, `mock`, `fixture` or `fake`, even if
+  the synthetic flag is clear. Never feed suite samples to a screen.
 
 Use a fresh prompt starting at zero, 40 main layers, 256 experts and
 top-8 routes. A trace needs 9–32,768 prompt records, 256–32,768 decode
@@ -87,6 +89,10 @@ before moving to the next schedule. Each child has a 300-second timeout
 and its JSON must fit in 8 MiB. A failed replay, malformed input or
 existing output path exits nonzero. Exit zero means that the screen
 completed, including when every candidate failed.
+
+Traces from `decode --trace` carry look-ahead scores. On the host below,
+checking and stripping one score array took 17 s for 4,096 + 256
+records. That time grows with the record count.
 
 ## Read the report
 
@@ -115,9 +121,15 @@ and carries through both calls and both decode windows without a reset.
 
 Each entry in `candidates` fixes arm, cap and pipeline. Its `failures`
 list gives the zero-based trace index, capacity and reasons for every
-veto. Check `missing_prompt_lengths`, `missing_capacities` and
-`missing_tails` before interpreting a subset. The screen always reports
-`recommendation: null` and `default_qualified: false`.
+veto. `survives` covers only the supplied traces and capacities.
+
+`missing_prompt_lengths` lists the absent default lengths separately for
+`synthetic`, `prose` and `code`, since one workload's lengths say nothing
+about another's. `partial_matrix` is true if a supplied source lacks a
+default length or the run lacks a default capacity. The last line on
+stdout then says so too. Check these fields and `missing_tails` before
+interpreting a subset. The screen always reports `recommendation: null`
+and `default_qualified: false`.
 
 ```bash
 python3 -B - "$B/screen.json" <<'PY'
@@ -161,7 +173,8 @@ lookups against the split-layer control.
 The [tests](../../tests/metal/cache/test_hybrid_screen.py) also repeat
 the final prompt route throughout the first decode window. At T = 8 both
 arms then miss zero times in that window, but the next 128 steps veto
-the hybrid at all three capacities.
+the hybrid at all three capacities, with 284, 311 and 340 extra misses
+in increasing capacity order.
 
 These results cover synthetic routes. The tests use a stub for the
 training tokenizer. Replay omits MTP traffic and verification, prefetch,

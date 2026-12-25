@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -24,6 +25,21 @@ def records(data):
     for _ in range(5):
         at += 4 + struct.unpack_from("<I", data, at)[0]
     return at + 40 * 256 * 4
+
+
+def capture(raw, labels, tokens):
+    """Rebuild a synthetic v1 trace as an unflagged v2 capture. Return the offset of its records too."""
+    at = records(raw)
+    data = bytearray(raw[:48])
+    struct.pack_into("<II", data, 8, 2, 0)
+    for label in labels:
+        data += struct.pack("<I", len(label)) + label
+    data += bytes(40 * 256 * 4)
+    start = len(data)
+    for i in range(sum(struct.unpack_from("<2Q", raw, 32))):
+        pos = at + i * 648
+        data += raw[pos:pos + 8] + struct.pack("<ii", *tokens[i:i + 2]) + raw[pos + 8:pos + 648]
+    return data, start
 
 
 def write(path, data):
@@ -61,7 +77,8 @@ class HybridScreen(unittest.TestCase):
         self.assertNotIn(str(self.root), self.out.read_text())
         self.assertFalse(report["default_qualified"])
         self.assertIsNone(report["recommendation"])
-        self.assertEqual(report["missing_prompt_lengths"], list(screen.PROMPTS))
+        self.assertEqual(report["missing_prompt_lengths"], dict.fromkeys(screen.SOURCES, list(screen.PROMPTS)))
+        self.assertTrue(report["partial_matrix"])
         trace, = report["traces"]
         self.assertEqual(trace["unused_decode_records"], 1)
         self.assertEqual(set(trace["skipped"]), {"split-layer:8", "hybrid:57", "split-layer:57",
@@ -90,6 +107,15 @@ class HybridScreen(unittest.TestCase):
                                      ("vs_split_layer", "split-layer:16")):
                     diff = arms["hybrid:16"][w]["misses"] - arms[control][w]["misses"]
                     self.assertEqual(arms["hybrid:16"][key][w]["misses"], diff)
+
+        # An arm that never ran, or that repeats the layer plan, cannot survive on its miss counts.
+        reasons = {(c["pipeline"], c["arm"]): [r for f in c["failures"] for r in f["reasons"] if "decode" not in r]
+                   for c in report["candidates"]}
+        for pipeline in (False, True):
+            self.assertEqual(reasons[pipeline, "hybrid:57"], ["ineligible"])
+            self.assertEqual(reasons[pipeline, "short-tail:8"], ["target_missed", "unchanged_span"])
+            self.assertEqual(reasons[pipeline, "hybrid:16"], [])
+        self.assertFalse(any(c["survives"] for c in report["candidates"] if reasons[c["pipeline"], c["arm"]]))
 
     def test_caps_and_duplicate_routes(self):
         synth(self.path, 33)
@@ -172,6 +198,31 @@ class HybridScreen(unittest.TestCase):
 
         actual = replay(json.dumps(data).encode())[4096, True]
         self.assertEqual(actual["first_decode"]["misses"], data["runs"][0]["first_decode"]["misses"])
+        # Move the run's totals with each call, so that only the call's own lease bounds can object.
+        wide = self.root / "wide.trace"
+        synth(wide, 137)
+        split = [dict(path="layer", positions=128), dict(path="chunked", positions=9)]
+        report = json.loads(subprocess.check_output([REPLAY, "--trace", wide, "--schedule", "layer:128,chunked:9",
+                                                     "--capacities", "4096", "--pipeline", "on", "--spans", "776"]))
+        mixed = report["runs"][0]
+        screen.reduce_run(mixed, split, 776, 0, True, 137)
+        layer, chunked = (piece["prefill"] for piece in mixed["pieces"])
+        self.assertGreater(layer["lookups"], 40 * 64)
+        for index, leases, ahead in [(0, 40, 0), (0, layer["lookups"], layer["lookups"] - 40),
+                                     (1, chunked["leases"] + 1, 0)]:
+            changed = deepcopy(mixed)
+            piece = changed["pieces"][index]["prefill"]
+            for key, value in (("leases", leases), ("ahead_leases", ahead)):
+                changed["prefill"][key] += value - piece[key]
+                piece[key] = value
+            with self.subTest(index=index, leases=leases), self.assertRaisesRegex(ValueError, "inconsistent leases"):
+                screen.reduce_run(changed, split, 776, 0, True, 137)
+        for name in ("prefill", "first_decode"):
+            changed = deepcopy(mixed)
+            for w in [changed[name], changed["pieces"][0]["prefill"]][:1 + (name == "prefill")]:
+                w["evictions"] -= 1
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "evictions"):
+                screen.reduce_run(changed, split, 776, 0, True, 137)
         # JSON true compares equal to a one-position final span in Python.
         one = deepcopy(data["runs"][0])
         one["pieces"][0].update(span_capacity=16, span_lengths=[16, 16, True])
@@ -196,7 +247,8 @@ class HybridScreen(unittest.TestCase):
             obj[path[-1]] = value
             with self.subTest(path=path), self.assertRaises(ValueError):
                 replay(json.dumps(changed).encode())
-        for payload in (b"{", b'{"version":2,"version":2}', b'{"version":NaN}', b" " * ((8 << 20) + 1)):
+        for payload in (b"{", b'{"version":2,"version":2}', b'{"version":NaN}',
+                        json.dumps(data).encode() + b" " * (8 << 20)):
             with self.assertRaises(ValueError):
                 replay(payload)
 
@@ -217,7 +269,8 @@ class HybridScreen(unittest.TestCase):
         for position, fmt, value, error in [
                 (28, "I", 1, "complete prompt"), (32, "Q", 2**64 - 1, "complete prompt"),
                 (40, "Q", 255, "256"), (40, "Q", 2**64 - 1, "256"), (20, "I", 64, "shape"),
-                (12, "I", 0, "synthetic flag"), (48, "I", 4097, "string"),
+                (12, "I", 0, "synthetic flag"), (52, "9s", b"c93e56b88", "synthetic workload"),
+                (65, "9s", b"recording", "synthetic workload"), (48, "I", 4097, "string"),
                 (records(raw) + 8, "H", 256, "not below"), (records(raw) + 4, "I", 1, "kind")]:
             data = bytearray(raw[:-4])
             struct.pack_into("<" + fmt, data, position, value)
@@ -254,30 +307,90 @@ class HybridScreen(unittest.TestCase):
 
     def test_training_requires_tokens(self):
         synth(self.path, 17)
-        raw = self.path.read_bytes()
-        at = records(raw)
-        data = bytearray(raw[:at - 40 * 256 * 4] + bytes(4 + 40 * 256 * 4))
-        struct.pack_into("<II", data, 8, 2, 0)
-        for i in range(17 + 256):
-            pos = at + i * 648
-            data += raw[pos:pos + 8] + struct.pack("<ii", i, i + 1) + raw[pos + 8:pos + 648]
+        data, at = capture(self.path.read_bytes(), [b"revision", b"", b"", b"", b"", b""], range(17 + 256 + 1))
         write(self.path, data)
         with self.assertRaisesRegex(ValueError, "requires RouteTrace v2 and --ckpt"):
             screen.prepare(self.path, "code", None, self.root / "no-tokenizer")
         # Use a stub for the checkpoint tokenizer. No training or suite capture is needed.
-        with patch.object(screen, "training", return_value=(list(range(17)), dict(revision="synthetic"))):
+        with patch.object(screen, "training", return_value=(list(range(17)), dict(revision="revision"))):
             screen.prepare(self.path, "code", self.root, self.root / "accepted")
             bad = bytearray(data)
-            struct.pack_into("<i", bad, at + 4 + 8, 1)
+            struct.pack_into("<i", bad, at + 8, 1)
             write(self.path, bad)
             with self.assertRaisesRegex(ValueError, "ordered code"):
                 screen.prepare(self.path, "code", self.root, self.root / "wrong")
-            struct.pack_into("<i", data, at + 4 + 17 * 656 + 8, 18)
+            struct.pack_into("<i", data, at + 17 * 656 + 8, 18)
             write(self.path, data)
             args = Namespace(trace=[f"code={self.path}"], ckpt=self.root, replay=REPLAY, pipeline="off",
                              tails=[8], capacities=[3840], span_limit=776, span_caps=[0])
             with self.assertRaisesRegex(ValueError, "decode token chain"):
                 screen.run(args)
+
+    def test_training_admission(self):
+        # One token per byte stands in for the checkpoint tokenizer. The prompts and revision are the project's own.
+        (self.root / "tokenizer.json").write_bytes(b"{}")
+        fake = SimpleNamespace(encode=lambda text, add_special_tokens: SimpleNamespace(ids=list(text.encode())))
+        module = SimpleNamespace(__version__="0", Tokenizer=SimpleNamespace(from_file=lambda path: fake))
+        root = Path(screen.__file__).resolve().parents[3]
+        prompts = json.loads((root / "scripts/prompts_train.json").read_bytes())
+        revision = json.loads((root / "stbl/models/qwen4_moe/model.json").read_bytes())["revision"].encode()
+        labels = [revision, b"prose", b"tests/metal/decode/decode.cpp, IDs prose.ids", b"0" * 40, b"prefetch=none",
+                  b"prose"]
+        synth(self.path, 17)
+        raw = self.path.read_bytes()
+
+        def prepare(name, labels, key):
+            data, _ = capture(raw, labels, [*prompts[key].encode()[:17], *range(257)])
+            write(self.path, data)
+            return screen.prepare(self.path, name, self.root, Path(tempfile.mkdtemp(dir=self.root)) / "copy")
+
+        with patch.dict(sys.modules, tokenizers=module):
+            for name, key in ("prose", "math-1"), ("code", "code-c-1"):
+                evidence = prepare(name, labels, key)
+                self.assertEqual(evidence["revision"].encode(), revision)
+                self.assertEqual(evidence["keys"][0], key)
+                self.assertFalse(evidence["trace"]["synthetic"])
+                self.assertFalse({"zh-essay-8", "en-story-6", "code-py-2", "code-swift-1"} & set(evidence["keys"]))
+            for name, key in ("prose", "code-c-1"), ("code", "math-1"), ("prose", "zh-essay-8"), ("code", "code-py-2"):
+                with self.subTest(name=name, key=key), self.assertRaisesRegex(ValueError, f"ordered {name}"):
+                    prepare(name, labels, key)
+            with self.assertRaisesRegex(ValueError, "model revision"):
+                prepare("prose", [b"0" * 40, *labels[1:]], "math-1")
+            for i, label in [(1, b"synthetic"), (1, b"Mock"), (2, b"stbl synthetic generator v1; seed 49"),
+                             (4, b"backend=simulated"), (5, b"fixture"), (5, b"fake")]:
+                changed = [*labels]
+                changed[i] = label
+                with self.subTest(label=label), self.assertRaisesRegex(ValueError, "synthetic label"):
+                    prepare("prose", changed, "math-1")
+
+    def test_coverage_by_source(self):
+        # Four lengths spread over two workloads leave gaps in both.
+        binary = self.root / "replay"
+        binary.write_bytes(b"first")
+
+        def coverage(*inputs, slots=screen.SLOTS, result=lambda *_: dict(scenarios=[])):
+            evidence = [dict(source=source, trace=dict(prefill_records=n), consumed_ids_sha256=str(i))
+                        for i, (source, n) in enumerate(inputs)]
+            args = Namespace(trace=[f"{source}=FILE" for source, _ in inputs], ckpt=None, replay=binary, pipeline="off",
+                             tails=[8], capacities=slots, span_limit=776, span_caps=[0])
+            with patch.object(screen, "prepare", side_effect=evidence), \
+                    patch.object(screen, "screen", side_effect=result):
+                report = screen.run(args)
+            return report["missing_prompt_lengths"], report["partial_matrix"]
+
+        every = list(screen.PROMPTS)
+        self.assertEqual(coverage(("synthetic", 4096), ("prose", 8192), ("synthetic", 16384), ("prose", 32768)),
+                         (dict(synthetic=[8192, 32768], prose=[4096, 16384], code=every), True))
+        complete = [("prose", n) for n in every]
+        self.assertEqual(coverage(*complete), (dict(synthetic=every, prose=[], code=every), False))
+        self.assertTrue(coverage(*complete, slots=[4096])[1])
+
+        def rebuild(*_):
+            binary.write_bytes(b"second")
+            return dict(scenarios=[])
+
+        with self.assertRaisesRegex(ValueError, "changed during screen"):
+            coverage(*complete, result=rebuild)
 
 
 if __name__ == "__main__":
