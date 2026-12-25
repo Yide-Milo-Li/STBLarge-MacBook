@@ -2,7 +2,7 @@
 
 A forward of several positions multiplies every BF16 matrix by one input a position. On the M5 Pro it ran one dispatch a position, because the first shared kernel was [slower than separate dispatches](phase5-host.md#forward-and-session-checks-on-the-host) at every shape and width. That kernel, [`gemv_bf16_columns`](../../stbl/metal/compute/kernels_columns.metal), loads one weight and one input word at a time.
 
-[kernels_bf16_tiles.metal](../../stbl/metal/compute/kernels_bf16_tiles.metal) loads four adjacent words a lane instead. For the large matrices it is up to six times as fast as separate dispatches. The decoder now uses it for those by default on the M5 Pro. The kernels were timed on their own. **Prompt and draft times of the decoder with them are not measured yet.**
+[kernels_bf16_tiles.metal](../../stbl/metal/compute/kernels_bf16_tiles.metal) loads four adjacent words a lane instead. For the large matrices it is up to 7.7 times as fast as separate dispatches, and the decoder uses it for those by default on the M5 Pro. There [a prompt of 4,080 tokens took 20 to 30% less time and decoding with drafts ran 7 to 31% faster](#the-whole-decoder), with equal output.
 
 `STBL_METAL_BF16_TILES=0` turns them off and `1` turns them on for another device. An empty value counts as unset, and any other value turns them off. The variable is read when a model opens. While the kernels are on, a missing or invalid shader source fails the open. Single-position steps do not change.
 
@@ -39,6 +39,8 @@ The benchmark takes the measurement lock and needs no checkpoint. For widths 2 t
 
 ## Results on the M5 Pro
 
+### The first comparison
+
 `bfe263df` held five kinds of kernel: `lanes`, `tile8` also for 2 to 4 columns, and three variants of it with 16 rows or two banks. It ran twice on 2026-12-24, on AC power, with no thermal warning, compression or swap. The rule was fixed before the first run: a kernel replaces separate dispatches at a shape and width only if its median is lower in both runs by more than either arm differs between them. The table gives the fastest kind that passes. A dash leaves the shape to separate dispatches. The one-row matrix ran the shared kernel before, so that is its baseline.
 
 | Shape | Uses a forward | Width 2 | 3 | 4 | 5 | 6 to 8 |
@@ -54,20 +56,46 @@ The benchmark takes the measurement lock and needs no checkpoint. For widths 2 t
 | 1024 × 2048 | 40 | - | - | - | - | `tile16x2` |
 | 640, 512, 256 and 32 × 2048, 256 and 4 × 8192 | 291 | - | - | - | - | - |
 
-At width eight the head takes 4.45 ms instead of 27.1 ms, about 1.8 TFLOP/s. The small matrices lose, probably because one threadgroup walks all of k in order: 256 × 8192 takes 127 µs with `tile8` and 39 µs as eight separate dispatches.
+The decoder has only `lanes` through width four and `tile8` above, each where it passed the rule.
 
-The decoder has only `lanes` through width four and `tile8` above, each where it passes the rule. The other kinds would save about 0.3 ms a forward or less. The sums below are the means of both runs in milliseconds of GPU time. They cover the BF16 projections only.
+### The two kinds alone
 
-| Width | Prompt, separate | Prompt, two kinds | Verification, separate | Verification, two kinds |
+The shader of the decoder, without the other variants, was timed twice at `3d918f79` on 2026-12-25. `tile8` takes 20 to 66% less time than in the first comparison, most at the small matrices. Separate dispatches took the same time as before. The cause was not looked into. The sums are the means of both runs in milliseconds of GPU time. The runs differ by 0.1 ms or less. They cover the BF16 projections only.
+
+| Width | Prompt, separate | Prompt, as selected | Verification, separate | Verification, as selected |
 | ---: | ---: | ---: | ---: | ---: |
-| 2 | 22.4 | 19.1 | 29.2 | 23.4 |
-| 3 | 30.0 | 19.9 | 40.1 | 24.2 |
-| 4 | 37.4 | 20.4 | 51.0 | 24.8 |
-| 5 | 45.1 | 22.3 | 62.0 | 26.7 |
-| 6 | 52.7 | 23.0 | 73.0 | 27.4 |
-| 7 | 60.3 | 23.4 | 83.9 | 27.9 |
-| 8 | 67.9 | 24.0 | 95.0 | 28.4 |
+| 2 | 22.5 | 19.2 | 29.3 | 23.6 |
+| 3 | 30.0 | 20.0 | 40.2 | 24.4 |
+| 4 | 37.5 | 20.6 | 51.1 | 25.0 |
+| 5 | 45.2 | 16.7 | 62.2 | 20.2 |
+| 6 | 52.8 | 16.6 | 73.1 | 20.1 |
+| 7 | 60.3 | 17.3 | 84.1 | 20.8 |
+| 8 | 68.1 | 17.9 | 95.3 | 21.4 |
 
-A verification grows by 0.9 ms a position instead of 11.0 ms. Width one is unchanged.
+At width eight the head takes 3.5 ms instead of 27.2 ms, about 2.3 TFLOP/s. Matrices with few rows still lose, probably because one threadgroup walks all of k in order.
 
-These are times of dependent dispatches over synthetic words. A forward overlaps some projections with each other and with expert reads, so it can save less. The shader has lost its unused variants since then, so these timings have to be repeated together with the decoder.
+With the faster `tile8` the limit is no longer exact. Tiles would now also win at 1024 × 2048 for width five, 640 × 2048 from width five and 512 × 2048 from width six. A limit of 3,072 rows times positions for five columns and more would split every shape as measured here. It would save 0.7 ms at width five and 0.1 to 0.2 ms above.
+
+### The whole decoder
+
+The same revision answered five prompts in each of four new processes, in the order off, on, on, off. Each prompt started with an empty cache of 4,608 experts. Drafts were on. The first two rows are the same 4,080 tokens, once in blocks of eight and once [layer by layer](device-prefill.md).
+
+| Measurement | Off, both runs | On, both runs | Change |
+| --- | ---: | ---: | ---: |
+| Prefill in blocks (s) | 137.6, 137.1 | 109.4, 110.0 | -20% |
+| Prefill by layers (s) | 88.3, 87.8 | 62.0, 61.6 | -30% |
+| Decode, code edit after that prompt (tok/s) | 22.7, 22.8 | 28.5, 28.6 | +25% |
+| Decode, C hash table (tok/s) | 26.9, 27.1 | 35.4, 35.5 | +31% |
+| Decode, English story (tok/s) | 24.3, 24.0 | 25.9, 25.9 | +7% |
+| Decode, Chinese chat (tok/s) | 24.6, 24.4 | 27.2, 27.2 | +11% |
+
+All four processes gave the same tokens and top logits. Separate runs compared every logit at widths two to eight with rollback, and the saved session, with the kernels on and off and for both prompt paths. They were equal, and so were forwards and drafts against single steps.
+
+The draft policy prices a verification by its measured time, so it verifies more drafts once wide forwards are cheaper: 3.9 instead of 3.2 a round for the hash table. The decode gains include that. The medians below are over all rounds of a width, in milliseconds. They include expert reads, and the two arms did not verify the same rounds.
+
+| Width | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Off | 41.3 | 60.6 | 84.9 | 119.0 | 144.1 | 182.8 | 221.1 | 253.8 |
+| On | 42.1 | 53.6 | 64.9 | 88.8 | 98.5 | 127.0 | 141.1 | 173.6 |
+
+The machine was on AC power without a thermal warning or swap, but every process carries the flag `memory pressure`, which any page compression sets. In order the four counted 269,432, 84,633, 793 and 1,414 compressions. The last two, one with the kernels and one without, differ from the first two by less than 2% in every row, so the compression does not explain the gains.

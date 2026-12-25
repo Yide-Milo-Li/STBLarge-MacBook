@@ -192,7 +192,7 @@ void measured_kernels(const Dispatcher &d) {
 }
 
 // The first width that runs each matrix of a production forward with the tile kernels, 0 for
-// none, as measured on the M5 Pro (docs/metal/bf16-tiles.md).
+// none (docs/metal/bf16-tiles.md).
 void tile_selection(const Dispatcher &d, bool measured) {
     const struct { uint32_t rows, k, from; } shapes[] = {
         {1, 2048, 2},    {4, 8192, 0},    {32, 2048, 0},   {256, 2048, 0},  {256, 8192, 0},
