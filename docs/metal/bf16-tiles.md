@@ -38,7 +38,7 @@ Fixed before the first run: a candidate replaces separate dispatches at a shape 
 
 ## Results on the M5 Pro
 
-Two runs of `bfe263df` on 2026-12-24, on AC power, with no thermal warning, compression or swap. The table gives the kinds that pass the rule above, the fastest first where several do. A dash leaves the shape to separate dispatches.
+Two runs of `bfe263df` on 2026-12-24, on AC power, with no thermal warning, compression or swap. The table gives the fastest kind that passes the rule above. A dash leaves the shape to separate dispatches. The one-row matrix already runs the shared kernel today, so that is its baseline.
 
 | Shape | Uses a forward | Width 2 | 3 | 4 | 5 | 6 to 8 |
 | --- | ---: | --- | --- | --- | --- | --- |
@@ -47,15 +47,15 @@ Two runs of `bfe263df` on 2026-12-24, on AC power, with no thermal warning, comp
 | 8192 × 256 | 81 | `lanes` | `lanes` | `lanes` | `tile8` | `tile8` |
 | 4096 × 2048 | 30 | `lanes` | `lanes` | `lanes` | `tile16` | `tile8` |
 | 1 × 2048 | 40 | `lanes` | `lanes` | `lanes` | `tile16x2` | `tile16x2` |
-| 2048 × 4096 | 40 | - | `lanes` | `lanes` | `tile16` | `tile16`, `tile16x2` |
+| 2048 × 4096 | 40 | - | `lanes` | `lanes` | `tile16` | `tile16` (`tile16x2` at 7) |
 | 2048 × 2048 | 1 | - | `lanes` | `lanes` | `tile16x2` | `tile16x2` |
 | 2048 × 512 | 40 | - | - | `lanes` | `tile16x2` | `tile16x2` |
 | 1024 × 2048 | 40 | - | - | - | - | `tile16x2` |
 | 640, 512, 256 and 32 × 2048, 256 and 4 × 8192 | 291 | - | - | - | - | - |
 
-At width eight the head takes 4.45 ms instead of 27.1 ms, about 1.8 TFLOP/s. The small matrices lose because one threadgroup walks all of k in order: 256 × 8192 takes 127 µs with `tile8` and 39 µs as eight separate dispatches.
+At width eight the head takes 4.45 ms instead of 27.1 ms, about 1.8 TFLOP/s. The small matrices lose, probably because one threadgroup walks all of k in order: 256 × 8192 takes 127 µs with `tile8` and 39 µs as eight separate dispatches.
 
-Two kinds are enough: `lanes` through width four and `tile8` above, each only where it passes the rule. That costs at most 0.3 ms a forward against the fastest kind of every shape. The sums below are the means of both runs in milliseconds of GPU time. They cover the BF16 projections only.
+Two kinds are enough: `lanes` through width four and `tile8` above, each only where it passes the rule. That costs about 0.3 ms a forward or less against the fastest kind of every shape. The sums below are the means of both runs in milliseconds of GPU time. They cover the BF16 projections only.
 
 | Width | Prompt, separate | Prompt, two kinds | Verification, separate | Verification, two kinds |
 | ---: | ---: | ---: | ---: | ---: |
