@@ -60,6 +60,15 @@ Each timed case lists `decode_regressions` by session and window. The budget scr
 
 `--require-timing` verifies the evidence format. Use [the qualification report](prefill-qualification.md) for the verdict across inputs and MTP modes. A budget screen alone cannot establish memory fit, decode safety or a new default.
 
+## Follow-up checks
+
+| Question | Check |
+| --- | --- |
+| Did a rebuild slow down chunked prefill or decode with the switches off? | [Compare two builds](prefill-cross-build.md) at matching slots and CRC. Check each 128-token decode window separately. |
+| Do the routes explain a change in cache misses? | [Compare the engine with replay](prefill-cache-crosscheck.md) in separate diagnostic processes. The chunked control supplies the ranked routes. |
+| Which tail lengths warrant a device run? | [Screen hybrid schedules](prefill-hybrid-screen.md) against full chunked prefill. A single extra miss in either window rules out a candidate for that workload. |
+| How does expert reuse affect projection replay? | [Replay Wide F11 with a weight pool](wide-f11-pool.md). The weights are synthetic even when the expert IDs come from a capture. |
+
 ## Host coverage
 
 ```sh
