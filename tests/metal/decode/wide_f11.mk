@@ -62,3 +62,32 @@ check-wide-f11-calibration:
 	test -n "$(CALIBRATION)"
 	python3 -B $(TEST)/wide_f11_calibration.py check --out "$(CALIBRATION)" --flags="$(WIDE_F11_NATIVE)" \
 	    "$(WIDE_F11_CAL)" $(WIDE_F11_ARGS)
+
+WIDE_POOL_SRC := $(TEST)/wide_f11_pool.cpp $(filter-out $(TEST)/test_wide_f11.cpp,$(WIDE_F11_SRC)) ../cache/route_trace.cpp
+WIDE_POOL_DEPS := $(WIDE_POOL_SRC) $(WIDE_F11_DEPS) $(MODEL)/reference/prefill.h $(TEST)/wide_f11_workload.h
+$(BUILD)/san_wide_f11_pool: WIDE_F11_SAN := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
+$(BUILD)/test_wide_f11_pool_host $(BUILD)/san_wide_f11_pool: $(WIDE_POOL_DEPS) $(WIDE_F11_SIM)/dispatcher.cpp \
+    $(WIDE_F11_SIM)/metal_stdlib | $(BUILD)
+	$(CXX) $(WIDE_F11_FLAGS) $(WIDE_F11_SAN) -DSTBL_WIDE_F11_SIM -Wno-attributes -Wno-unknown-pragmas \
+	    -I$(WIDE_F11_SIM) $(WIDE_POOL_SRC) $(WIDE_F11_SIM)/dispatcher.cpp -o "$@"
+
+$(BUILD)/test_wide_f11_pool: $(WIDE_POOL_DEPS) $(WIDE_F11_MODEL)/wide_f11_dispatch.mm ../compute/dispatcher.mm | $(BUILD)
+	$(CXX) $(WIDE_F11_NATIVE) $(WIDE_POOL_SRC) $(WIDE_F11_MODEL)/wide_f11_dispatch.mm \
+	    -framework Foundation -framework Metal -o "$@"
+
+.PHONY: replay-wide-f11-pool-host bench-wide-f11-pool test-wide-f11-pool test-wide-f11-pool-sanitize
+replay-wide-f11-pool-host: $(BUILD)/test_wide_f11_pool_host
+bench-wide-f11-pool: $(BUILD)/test_wide_f11_pool
+replay-wide-f11-pool-host bench-wide-f11-pool:
+	python3 -B $(TEST)/wide_f11_pool.py --pool "$(POOL)" $(if $(TRACE),--trace "$(TRACE)") \
+	    $(if $(ROUTES),--routes "$(ROUTES)") $(if $(COSTS),--costs "$(COSTS)") $(if $(SPAN),--span "$(SPAN)") \
+	    $(if $(SEED),--seed "$(SEED)") $(if $(filter bench-wide-f11-pool,$@),--bench "$(POOL_OUT)") "$<" $(WIDE_F11_ARGS)
+
+$(BUILD)/wide_f11_trace_tool: ../cache/trace_tool.cpp ../cache/route_trace.cpp ../cache/guess_log.cpp \
+    ../cache/synth_trace.cpp ../cache/trace_stats.cpp $(HEADERS) $(TEST)/wide_f11.mk | $(BUILD)
+	$(CXX) $(FLAGS) $(filter %.cpp,$^) -o "$@"
+
+test-wide-f11-pool: $(BUILD)/test_wide_f11_pool_host $(BUILD)/wide_f11_trace_tool
+test-wide-f11-pool-sanitize: $(BUILD)/san_wide_f11_pool $(BUILD)/wide_f11_trace_tool
+test-wide-f11-pool test-wide-f11-pool-sanitize:
+	python3 -B $(TEST)/test_wide_f11_pool.py "$(BUILD)/wide_f11_trace_tool" "$<" $(WIDE_F11_ARGS)
