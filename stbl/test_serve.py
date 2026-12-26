@@ -6311,6 +6311,55 @@ def check_prefill_mode(ckpt):
     caught("prefill_mode.arena_for_all", all(v == {"0.05"} for v in left.values()), f"{left}")
 
 
+def check_prefill_start(ckpt):
+    """serve.main() has --prefill's STBL_PF_FAST in the process's environment, where the engine reads it, when it opens the engine: by
+    the model given with --model, and by the one a prepare() finds in the loading thread. Each start is a process of its own, its
+    engine a stand-in that prints what it finds and exits."""
+    import subprocess
+
+    import model_registry
+    root = tempfile.mkdtemp(prefix="stbl-test-start-")
+    dirs = {t: os.path.join(root, t) for t in ("deepseek_v41", "qwen4_moe")}
+    for t, d in dirs.items():
+        for name in model_registry.MODELS[t].get("files", []):  # (that they are there is all that is looked at)
+            os.makedirs(os.path.dirname(os.path.join(d, name)), exist_ok=True)
+            open(os.path.join(d, name), "w").close()
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "config.json"), "w") as f:
+            json.dump({"model_type": t}, f)
+    code = """if True:
+        import os, sys
+        here, found, unset = sys.argv[1:4]
+        sys.path.insert(0, here)
+        import backends, run, serve
+        backends.choose = lambda *a: "lib"
+        run.check_lib = run.noswap = run.raise_memlock = lambda *a: None
+        serve.tokenizer_bounds = lambda d: (0, 1.0, True)
+        if unset:
+            serve.set_prefill = lambda *a: None
+        class Engine:
+            def __init__(self, a):
+                v = run.c_env("STBL_PF_FAST")
+                print("opened with", v and v.decode(), flush=True)
+                os._exit(0)
+        serve.Engine = Engine
+        sys.argv = ["serve", "--port", "0", *sys.argv[4:]]
+        serve.main((lambda: found) if found else None)
+    """
+
+    def start(t, *args, prepare=False, unset="", **env):
+        e = {k: v for k, v in os.environ.items() if k not in ("STBL_PF_FAST", "STBL_CLUSTER_WORKER")}
+        r = subprocess.run([sys.executable, "-c", code, os.path.dirname(os.path.abspath(__file__)), dirs[t] if prepare else "", unset,
+                            *([] if prepare else ["--model", dirs[t]]), "--state-dir", root, *args], capture_output=True, text=True, timeout=120, env={**e, **env})
+        return r.stdout.strip().removeprefix("opened with ") if r.returncode == 0 else r.stderr[-300:]
+    ds, moe = dirs
+    got = {"fast": start(ds, "--prefill", "fast"), "fast, another model": start(moe, "--prefill", "fast"), "fast, found by prepare": start(ds, "--prefill", "fast", prepare=True),
+           "exact": start(ds, "--prefill", "exact", STBL_PF_FAST="10"), "not given": start(ds), "not given, 10 in the environment": start(ds, STBL_PF_FAST="10")}
+    say("prefill_start.engine_sees", list(got.values()) == ["12", "2", "12", "0", "None", "10"], f"STBL_PF_FAST when the engine opens: {got}")
+    v = start(ds, "--prefill", "fast", unset="1")
+    caught("prefill_start.not_set", v == "None", f"main() without set_prefill: {v}")
+
+
 def check_spill_switch(ckpt):
     """Conversations longer than the memory budget, switched between (serve --session-disk-gib): the one left is on disk, its
     checkpoint and its state one after the other, before the other one is read back: never two saved states in memory at once;
@@ -7131,7 +7180,7 @@ def main():
               "queue": check_queue, "stream_end": check_stream_end, "native_ids": check_native_ids,
               "prefix_disk": check_prefix_disk, "prefix_fp": check_prefix_fp, "prune": check_prune, "spill": check_spill, "spill_switch": check_spill_switch,
               "switch_fails": check_switch_fails,
-              "prefill_mode": check_prefill_mode,
+              "prefill_mode": check_prefill_mode, "prefill_start": check_prefill_start,
               "sums": check_checksums, "run_spec": check_run_spec, "body": check_body, "bad_request": check_bad_request}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
