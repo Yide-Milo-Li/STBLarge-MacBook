@@ -6333,6 +6333,7 @@ def check_prefill_start(ckpt):
         sys.path.insert(0, here)
         import backends, run, serve
         backends.choose = lambda *a: "lib"
+        backends.SYSTEM = "Linux"  # the stand-in is a CUDA library: on macOS it would count as Metal's, which refuses --prefill fast
         run.check_lib = run.noswap = run.raise_memlock = lambda *a: None
         serve.tokenizer_bounds = lambda d: (0, 1.0, True)
         if unset:
