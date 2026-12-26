@@ -11,6 +11,14 @@
 stblarge serve deepseek-ai/DeepSeek-V4.1-Flash-1214 --prefill fast
 ```
 
+## Speed
+
+With `--prefill fast` on one DGX Spark, DeepSeek-V4.1-Flash-1214 reads a 15,834-token document at 918 tok/s right after
+the start, and a 31,798-token repetitive text at 3,844 tok/s when it reads it a second time.
+
+The default reads the 15,834-token document at 451 tok/s right after the start, and at 514 tok/s when it reads it a second
+time.
+
 ## What changes in the output
 
 - **DeepSeek-V4.1**: the prompt's matrix products run on the GPU's tensor cores, which add the same terms in another order and

@@ -186,7 +186,7 @@ stblarge run mistralai/NemoChonk-Nano-95B-A7B-Preview
 - `--format json`: 用 JSON 回答。
 - `--ctx N`: 上下文长度，单位 token（默认 32768）。
 - `--reserve GIB`: 给别的程序留多少内存（默认 0，最快）。回答不变。
-- `--prefill-chunk-s S`: 对话里的长提示词按约 S 秒一块分块预填，按 Ctrl+C 约 S 秒内就能停下。回答与一次喂完相同，但每块多一点固定开销，预填会略慢（默认 3；0 表示一次喂完）。用 `-p`、写在模型后面或从管道读入的提示词总是一次喂完。
+- `--prefill-chunk-s S`: 对话里的长提示词按约 S 秒一块分块预填，按 Ctrl+C 后，手上这一块做完就停。用默认的预填时，回答与一次喂完相同，但预填更慢。默认 0：一次喂完，按 Ctrl+C 要等整段提示词读完才停。用 `-p`、写在模型后面或从管道读入的提示词总是一次喂完。
 - `--revision REV`: Hugging Face 仓库的版本（默认是这一版引擎检查过的版本；本机只有另一个完整版本时，直接用那一份并打一行提示，不下载；上游有新版本时只提示）。
 - `--state-dir DIR`: 引擎存放本机测量结果的目录（默认 `~/.cache/stblarge`）。
 
@@ -243,7 +243,7 @@ stblarge run mistralai/NemoChonk-Nano-95B-A7B-Preview
 - `--repetition-stop PERIOD,SPAN`: 生成的最后 SPAN 个 token 在重复一段不超过 PERIOD 个 token 的内容时就停止，此时 `finish_reason` 为 `length`（默认 64,1024；0 表示关闭）。
 - `--heartbeat-s S`: 流式输出等待期间，每 S 秒发一行注释（默认 15）。
 - `--mid-system inline|merge|reject`: 对话中途的 system 消息留在原处（聊天模板放不下时改成原处的 user 消息，包在 `<system-reminder>` 标签里）、并进开头的 system 消息，或返回 400（默认 inline）。
-- `--prefill-chunk-s S`: 流式请求的长提示词按约 S 秒一块分块预填，客户端断开时在下一块就停下。输出不变，但预填会略慢。不带 `stream` 的请求一次喂完（默认 0，不分块）。
+- `--prefill-chunk-s S`: 流式请求的长提示词按约 S 秒一块分块预填，客户端断开时在下一块就停下。用默认的预填时，输出不变，但预填更慢。不带 `stream` 的请求一次喂完（默认 0，不分块）。
 - `--no-prompt-checkpoint`: 不在每段提示词的历史末尾保存对话状态（默认保存）。
 - `--message-checkpoints`: 在更早的消息边界上也保存对话状态，这样改了中段历史时，只从改动之前最近的边界起重新预填。它与会话共用 `--session-budget-gib`。第一份同时用来量状态大小；预算放不下三份满上下文的状态时，之后不再存，日志会写明（默认关）。
 - `--responses-store N`: 在内存里保留 `/v1/responses` 最近的 N 个回答，供 `previous_response_id` 与 `GET /v1/responses/{id}` 使用。最久没用的先丢，重启后全部丢失（默认 256；0 表示不留）。
@@ -282,8 +282,6 @@ docker run --rm --gpus all --init --hostname stblarge --user "$(id -u):$(id -g)"
 
 ## 进行中
 
-- Bug：内存紧张时解码速度保持稳定（引擎自己的内存不进交换区）
-- 更快的预填与 `STBL_PF_FAST` 模式
 - 多轮 agent 会话更快
 - 随对话增长的上下文内存
 - Inkling 2 Small，官方权重，单台 DGX Spark
