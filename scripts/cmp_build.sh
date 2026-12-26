@@ -12,10 +12,11 @@
 # Two builds of the same source are not byte for byte the same: nvcc gives each compile unit's anonymous namespace a
 # random id (_GLOBAL__N__<8 hex>_8_model_cu_..., _INTERNAL_<8 hex>_...; in the kernel names, their registration strings
 # and the symbols), and
-# the linker's order of the .got slots moves with it. So V0 passes when
+# the linker's order of the .got slots and the .plt stubs moves with it. So V0 passes when
 #   - .text has the same size and every instruction is the same once each adrp-based address is replaced by what it
 #     points to (a .got slot by its dynamic relocation's target, any other address by symbol + offset; the random ids
-#     taken out of the names): the same code, calling and loading the same things;
+#     taken out of the names) and each call of a .plt stub by the function's name: the same code, calling and loading
+#     the same things;
 #   - the .got holds the same targets (in any order), and .rodata / .data.rel.ro / .data are the same bytes once the
 #     random ids are masked;
 #   - every kernel's SASS is the same, kernel names compared with the random id taken out.
@@ -73,7 +74,9 @@ import bisect, collections, re, sys
 a, b = sys.argv[1:3]
 rd = lambda d, f: open(f"{d}/{f}", errors="replace").read()
 # (with the length the mangling puts before it, which follows the compile unit's file name: N43_GLOBAL__N__… and N49_…)
-RID = re.compile(r"\d*_(?:GLOBAL__N__|INTERNAL_)[0-9a-f]{8}_\d+_\w+?_[0-9a-f]{8}|tmpxft_[0-9a-f]+_[0-9a-f]+")
+# (the name ends in a second id, or in a symbol when the unit defines one outside a namespace: …_kernels_xfast_cu_ik_xs_hw)
+RID = re.compile(r"\d*_(?:GLOBAL__N__|INTERNAL_)[0-9a-f]{8}_\d+_\w+?(?:_[0-9a-f]{8}|_cu(?=_)(?!_[0-9a-f]{8}))"
+                 r"|tmpxft_[0-9a-f]+_[0-9a-f]+")
 RIDB = re.compile(RID.pattern.encode())
 unid = lambda s: RID.sub("<id>", s)
 import os
@@ -118,7 +121,7 @@ class Build:
         return f"{self.names[i]}+{ea - self.addrs[i]:#x}" if i >= 0 else f"{ea:#x}"
 
     def insns(self):
-        """[(address, instruction)] of .text, adrp-based addresses resolved (aarch64)."""
+        """[(address, instruction)] of .text, adrp-based addresses and .plt calls resolved (aarch64)."""
         res, page = [], {}
         nodest = ("st", "cmp", "cmn", "tst", "b", "cb", "tb", "ret", "br", "prfm", "fcmp", "ccmp", "dmb", "dsb", "isb", "nop")
         for ln in open(f"{self.d}/text.asm"):
@@ -126,6 +129,9 @@ class Build:
             if not m:
                 continue
             addr, op, args = int(m.group(1), 16), m.group(2), re.sub(r"\s*<[^>]*>$", "", re.sub(r"\s*//.*$", "", m.group(3))).strip()
+            stub = re.match(r"[0-9a-f]+ <(\S+@plt)>$", m.group(3)) if op in ("b", "bl") else None
+            if stub:  # the stubs' order moves with the ids: the function's name, not the stub's address
+                args = unid(stub.group(1))
             if addr in self.funcs:
                 page = {}
             if op in ("bl", "blr"):
@@ -172,7 +178,7 @@ else:
                        + "".join(f"\n    {p:x}: {i}  |  {j}" for p, i, j in dif[:20]))
         else:
             out.append(f"host .text: {len(ta)} bytes, {nd} bytes differ, all in address operands; with every adrp-based "
-                       f"address resolved, all {len(ia)} instructions are the same (layout only)")
+                       f"address and .plt call resolved, all {len(ia)} instructions are the same (layout only)")
     ga, gb = collections.Counter(A.got.values()), collections.Counter(B.got.values())
     moved = sum(1 for k in A.got if A.got[k] != B.got.get(k))
     if ga != gb:
@@ -258,8 +264,8 @@ EOF
 case "${1:-}" in
     build) [ $# -eq 3 ] || exit 2; build "$2" "$3" ;;
     cmp) [ $# -eq 3 ] || exit 2; cmp_builds "$2" "$3" ;;
-    "" | -h | --help) sed -n '2,24p' "$0"; exit 2 ;;
-    *) [ $# -eq 3 ] || { sed -n '2,24p' "$0"; exit 2; }
+    "" | -h | --help) sed -n '2,25p' "$0"; exit 2 ;;
+    *) [ $# -eq 3 ] || { sed -n '2,25p' "$0"; exit 2; }
        build "$1" "$3/A" || exit 2
        build "$2" "$3/B" || exit 2
        cmp_builds "$3/A" "$3/B" | tee "$3/report.txt"
