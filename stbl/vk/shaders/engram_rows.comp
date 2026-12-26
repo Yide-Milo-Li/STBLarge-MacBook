@@ -1,0 +1,57 @@
+#version 450
+
+// Engram SSD row dequantization (matching stbl/models/deepseek_v41/kernels_engram.cu):
+// Each row on disk is 264 bytes = 256 F8_E4M3 bytes + 8 F8_E8M0 scales (1 per 32 values).
+// Packed as uint[] (66 uint32s per row). Output: bf16r(e4m3(r[c]) * e8m0(r[256 + c/32])).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer RawRowsBuf { uint raw_rows[]; };
+layout(std430, binding = 1) writeonly buffer OutBuf { float out_buf[]; };
+
+layout(push_constant) uniform PC {
+    uint n_rows;
+} pc;
+
+shared float e4m3_lut[256];
+
+float decode_e4m3(uint c) {
+    uint sign = (c & 0x80u) << 24u;
+    uint exp  = (c >> 3u) & 0x0fu;
+    uint mant = c & 0x07u;
+    if (exp == 0u) {
+        if (mant == 0u) return uintBitsToFloat(sign);
+        return (sign != 0u ? -1.0 : 1.0) * float(mant) * exp2(-9.0);
+    }
+    if (exp == 15u && mant == 7u) return uintBitsToFloat(sign | 0x7fc00000u);
+    return uintBitsToFloat(sign | ((exp + 120u) << 23u) | (mant << 20u));
+}
+
+float bf16r(float x) {
+    uint u = floatBitsToUint(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return uintBitsToFloat(u | 0x00400000u);
+    uint lsb = (u >> 16u) & 1u;
+    u += 0x7fffu + lsb;
+    return uintBitsToFloat(u & 0xffff0000u);
+}
+
+uint load_byte(uint byte_idx) {
+    uint w = raw_rows[byte_idx >> 2u];
+    return (w >> ((byte_idx & 3u) * 8u)) & 0xffu;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    e4m3_lut[tid] = decode_e4m3(tid);
+    barrier();
+
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n_rows * 256u) return;
+
+    uint row = i >> 8u;
+    uint col = i & 255u;
+    uint row_byte = row * 264u;
+    uint code = load_byte(row_byte + col);
+    uint sb = load_byte(row_byte + 256u + (col >> 5u));
+    float scale = uintBitsToFloat(sb << 23u);
+    out_buf[i] = bf16r(e4m3_lut[code] * scale);
+}

@@ -4,6 +4,7 @@ __pycache__/
 /.venv/
 *.egg-info/
 /stbl/build/
+/stbl/vk/build/
 /stbl/entconv
 /stbl/f12conv
 /stbl/ent_decode.o

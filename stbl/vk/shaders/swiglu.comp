@@ -1,0 +1,41 @@
+#version 450
+
+// Clamped SwiGLU with per-expert routing weights (matching stbl/ops/swiglu.cu):
+//   gv = min(g, limit); uv = clamp(u, -limit, limit);
+//   out = bf16r(gv / (1 + exp(-gv)) * uv * weight[seg])
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer GBuf { float g_in[]; };
+layout(std430, binding = 1) readonly buffer UBuf { float u_in[]; };
+layout(std430, binding = 2) readonly buffer WBuf { float weights[]; };
+layout(std430, binding = 3) writeonly buffer OutBuf { float out_buf[]; };
+
+layout(push_constant) uniform PC {
+    uint n;       // elements per segment (moe_intermediate_size = 2304)
+    uint count;   // number of segments (e.g. K experts)
+    float limit;  // swiglu_limit = 10.0
+} pc;
+
+float bf16r(float x) {
+    uint u = floatBitsToUint(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return uintBitsToFloat(u | 0x00400000u);
+    uint lsb = (u >> 16u) & 1u;
+    u += 0x7fffu + lsb;
+    return uintBitsToFloat(u & 0xffff0000u);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint seg = gl_WorkGroupID.y;
+    if (i >= pc.n || seg >= pc.count) return;
+
+    uint idx = seg * pc.n + i;
+    float gv = g_in[idx];
+    float uv = u_in[idx];
+    if (pc.limit > 0.0) {
+        uv = clamp(uv, -pc.limit, pc.limit);
+        gv = min(gv, pc.limit);
+    }
+    float w = weights[seg];
+    out_buf[idx] = bf16r((gv / (1.0 + exp(-gv))) * uv * w);
+}

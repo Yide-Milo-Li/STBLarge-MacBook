@@ -1,0 +1,36 @@
+#version 450
+
+// bf16r(mean of hc copies), matching stbl/ops/hc_mean.cu for DSpark target-layer capture.
+// Dispatch: gx = div_up(dim, 256), gy = npos.
+// Writes into out[pos * out_stride + out_offset + i].
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer HInBuf  { float h_in[]; };
+layout(std430, binding = 1) writeonly buffer OutBuf { float out_buf[]; };
+
+layout(push_constant) uniform PC {
+    uint dim;
+    uint hc;
+    uint out_stride;  // e.g. num_targets * dim
+    uint out_offset;  // e.g. target_idx * dim
+} pc;
+
+float bf16r(float x) {
+    uint u = floatBitsToUint(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return uintBitsToFloat(u | 0x00400000u);
+    uint lsb = (u >> 16u) & 1u;
+    u += 0x7fffu + lsb;
+    return uintBitsToFloat(u & 0xffff0000u);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.dim) return;
+    uint pos = gl_WorkGroupID.y;
+    uint hbase = pos * pc.hc * pc.dim;
+    float s = 0.0;
+    for (uint k = 0u; k < pc.hc; k++) {
+        s += h_in[hbase + k * pc.dim + i];
+    }
+    out_buf[pos * pc.out_stride + pc.out_offset + i] = bf16r(s / float(pc.hc));
+}

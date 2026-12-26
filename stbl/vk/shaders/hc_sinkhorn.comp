@@ -1,0 +1,117 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// DeepSeek-V4.1 Hyper-Connection (mHC) mixes + Sinkhorn-Knopp (hc_mult=4, 20 iters).
+// Matches stbl/ops/hc_mhc.cuh bit-for-bit.
+// Dispatch: gx = npos (one 256-thread workgroup per position).
+// Buffers:
+//   0: x     [npos, hc * dim]
+//   1: fn    [mix, hc * dim]  where mix = (2 + hc) * hc (= 24 for hc=4)
+//   2: scale [3]
+//   3: base  [mix]
+//   4: pre   [npos, hc]
+//   5: post  [npos, hc]
+//   6: comb  [npos, hc * hc]
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer XBuf     { vec4  x[]; };
+layout(std430, binding = 1) readonly buffer FnBuf    { vec4  fn[]; };
+layout(std430, binding = 2) readonly buffer ScaleBuf { float scale[]; };
+layout(std430, binding = 3) readonly buffer BaseBuf  { float base_v[]; };
+layout(std430, binding = 4) writeonly buffer PreBuf  { float pre_out[]; };
+layout(std430, binding = 5) writeonly buffer PostBuf { float post_out[]; };
+layout(std430, binding = 6) writeonly buffer CombBuf { float comb_out[]; };
+
+layout(push_constant) uniform PC {
+    uint hc;        // 4
+    uint dim;       // 5120 (or synthetic, multiple of 4)
+    uint iters;     // 20
+    float norm_eps; // 1e-20
+    float hc_eps;   // 1e-6
+} pc;
+
+shared float s_mixes[65];
+shared float s_part[8];
+
+void main() {
+    uint pos = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = gl_SubgroupInvocationID;
+    uint warp = gl_SubgroupID;
+
+    uint n = pc.hc * pc.dim;
+    uint n4 = n >> 2u;
+    uint mix_cnt = (2u + pc.hc) * pc.hc;
+    uint xbase = pos * n4;
+
+    // 1. Sum of squares of x (vectorized vec4 loads)
+    float sq_part = 0.0;
+    for (uint i = tid; i < n4; i += 256u) {
+        vec4 v = x[xbase + i];
+        sq_part += dot(v, v);
+    }
+    sq_part = subgroupAdd(sq_part);
+    if (lane == 0u) s_part[warp] = sq_part;
+    barrier();
+    if (tid == 0u) {
+        float tot = 0.0;
+        for (uint w = 0u; w < gl_NumSubgroups; w++) tot += s_part[w];
+        s_mixes[mix_cnt] = tot;
+    }
+
+    // 2. Dot products fn[m] . x for m in 0..mix_cnt-1 (1 subgroup per row in waves of 8, vec4 loads)
+    for (uint m = warp; m < mix_cnt; m += gl_NumSubgroups) {
+        uint fbase = m * n4;
+        float a = 0.0;
+        for (uint i = lane; i < n4; i += 32u) {
+            a += dot(fn[fbase + i], x[xbase + i]);
+        }
+        a = subgroupAdd(a);
+        if (lane == 0u) s_mixes[m] = a;
+    }
+    barrier();
+
+    // 3. Sinkhorn-Knopp in subgroup 0 (exact match to hc_sinkhorn_warp in hc_mhc.cuh)
+    if (warp != 0u) return;
+
+    uint hc = pc.hc;
+    uint j = lane / hc;
+    uint k = lane % hc;
+    float sq = inversesqrt(s_mixes[mix_cnt] / float(n) + pc.norm_eps);
+
+    if (lane < hc) {
+        pre_out[pos * hc + lane] =
+            1.0 / (1.0 + exp(-(s_mixes[lane] * sq * scale[0] + base_v[lane]))) + pc.hc_eps;
+        post_out[pos * hc + lane] =
+            2.0 / (1.0 + exp(-(s_mixes[lane + hc] * sq * scale[1] + base_v[lane + hc])));
+    }
+
+    bool on = (lane < hc * hc);
+    float c = on ? (s_mixes[2u * hc + lane] * sq * scale[2] + base_v[2u * hc + lane]) : 0.0;
+
+    float mx = -3.402823466e+38;
+    for (uint q = 0u; q < hc; q++) {
+        mx = max(mx, subgroupShuffle(c, j * hc + q));
+    }
+    c = exp(c - mx);
+
+    float sum = 0.0;
+    for (uint q = 0u; q < hc; q++) {
+        sum += subgroupShuffle(c, j * hc + q);
+    }
+    c = c / sum + pc.hc_eps;
+
+    for (uint it = 0u; it < pc.iters; it++) {
+        if (it > 0u) {
+            sum = 0.0;
+            for (uint q = 0u; q < hc; q++) sum += subgroupShuffle(c, j * hc + q);
+            c /= (sum + pc.hc_eps);
+        }
+        sum = 0.0;
+        for (uint q = 0u; q < hc; q++) sum += subgroupShuffle(c, q * hc + k);
+        c /= (sum + pc.hc_eps);
+    }
+
+    if (on) comb_out[pos * hc * hc + lane] = c;
+}

@@ -1,0 +1,50 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// RMSNorm: out[r, i] = bf16r(weight[i] * (x[r, i] * inversesqrt(mean(x^2) + eps)))
+// One workgroup (256 threads) per row. Matches stbl/ops/norm.cu.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer XBuf { float x_in[]; };
+layout(std430, binding = 1) readonly buffer WBuf { float weight[]; };
+layout(std430, binding = 2) writeonly buffer OutBuf { float out_buf[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint dim;
+    float eps;
+} pc;
+
+shared float s_part[8];
+
+float bf16r(float x) {
+    uint u = floatBitsToUint(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return uintBitsToFloat(u | 0x00400000u);
+    uint lsb = (u >> 16u) & 1u;
+    u += 0x7fffu + lsb;
+    return uintBitsToFloat(u & 0xffff0000u);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = row * pc.dim;
+
+    float s = 0.0;
+    for (uint i = tid; i < pc.dim; i += 256u) {
+        float v = x_in[base + i];
+        s += v * v;
+    }
+    s = subgroupAdd(s);
+    if (gl_SubgroupInvocationID == 0u) s_part[gl_SubgroupID] = s;
+    barrier();
+
+    float total = 0.0;
+    for (uint w = 0u; w < gl_NumSubgroups; w++) total += s_part[w];
+    float r = inversesqrt(total / float(pc.dim) + pc.eps);
+
+    for (uint i = tid; i < pc.dim; i += 256u) {
+        out_buf[base + i] = bf16r(weight[i] * (x_in[base + i] * r));
+    }
+}

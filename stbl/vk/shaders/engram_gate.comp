@@ -1,0 +1,83 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Engram gate (matching stbl/models/deepseek_v41/kernels_engram.cu), multi-position via gy = npos:
+// Dispatch: gx = hc, gy = npos (one 256-thread workgroup per (pos, hc copy j)).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer HBuf { float h[]; };
+layout(std430, binding = 1) readonly buffer KvBuf { float kv[]; };
+layout(std430, binding = 2) readonly buffer QwBuf { float qw[]; };
+layout(std430, binding = 3) readonly buffer KwBuf { float kw[]; };
+
+layout(push_constant) uniform PC {
+    uint dim;
+    uint hc;
+    float eps;
+    float inv_sqrt_dim;
+} pc;
+
+shared float s_part[3][8];
+shared float s_gate;
+
+float bf16r(float x) {
+    uint u = floatBitsToUint(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return uintBitsToFloat(u | 0x00400000u);
+    uint lsb = (u >> 16u) & 1u;
+    u += 0x7fffu + lsb;
+    return uintBitsToFloat(u & 0xffff0000u);
+}
+
+void main() {
+    uint j = gl_WorkGroupID.x;
+    if (j >= pc.hc) return;
+    uint pos = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = gl_SubgroupInvocationID;
+    uint warp = gl_SubgroupID;
+
+    uint hbase = pos * pc.hc * pc.dim + j * pc.dim;
+    uint kbase = pos * (pc.hc + 1u) * pc.dim + j * pc.dim;
+    uint vbase = pos * (pc.hc + 1u) * pc.dim + pc.hc * pc.dim;
+    uint wbase = j * pc.dim;
+
+    float hh = 0.0, kk = 0.0, dt = 0.0;
+    for (uint i = tid; i < pc.dim; i += 256u) {
+        float hj = h[hbase + i];
+        float ky = kv[kbase + i];
+        float w = qw[wbase + i] * kw[wbase + i];
+        hh += hj * hj;
+        kk += ky * ky;
+        dt += hj * w * ky;
+    }
+    hh = subgroupAdd(hh);
+    kk = subgroupAdd(kk);
+    dt = subgroupAdd(dt);
+    if (lane == 0u) {
+        s_part[0][warp] = hh;
+        s_part[1][warp] = kk;
+        s_part[2][warp] = dt;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float a = 0.0, b = 0.0, c = 0.0;
+        for (uint w = 0u; w < gl_NumSubgroups; w++) {
+            a += s_part[0][w];
+            b += s_part[1][w];
+            c += s_part[2][w];
+        }
+        float rstd = inversesqrt(a / float(pc.dim) + pc.eps) *
+                     inversesqrt(b / float(pc.dim) + pc.eps);
+        float d = c * rstd * pc.inv_sqrt_dim;
+        float sd = sqrt(max(abs(d), 1e-6));
+        float signed_sd = (d < 0.0) ? -sd : sd;
+        s_gate = 1.0 / (1.0 + exp(-signed_sd));
+    }
+    barrier();
+
+    float g = s_gate;
+    for (uint i = tid; i < pc.dim; i += 256u) {
+        h[hbase + i] = bf16r(h[hbase + i] + g * kv[vbase + i]);
+    }
+}

@@ -1,0 +1,107 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Official DeepSeek-V4.1-Flash-1214 MXFP4 GEMV (checkpoint split layout), low-register multi-col:
+//   w_codes: I8 [rows][k/2] packed as uvec4 (each 16 bytes = 1 block of 32 FP4 values;
+//            byte b holds value 2*b in low nibble, 2*b+1 in high nibble)
+//   w_scales: F8_E8M0 [rows][k/32] packed in uint[] (1 byte per 32 weights)
+//   x: float [ncol][k]
+//   y: float [ncol][rows], rounded to BF16 (matching STBLarge expert_cols.cu)
+//
+// Decodes 1 uint32 (8 FP4 weights) at a time to keep register footprint minimal so
+// multi-column DSpark verification (ncol=1..8) stays at high GPU occupancy without spilling.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WCodeBuf  { uvec4 w_codes[]; };
+layout(std430, binding = 1) readonly buffer WScaleBuf { uint  w_scales[]; };
+layout(std430, binding = 2) readonly buffer XBuf      { vec4  x_in[]; };
+layout(std430, binding = 3) writeonly buffer YBuf     { float y_out[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint k;
+    uint ncol;      // 1..8
+    uint round_out; // 1 = bf16r, 0 = fp32
+} pc;
+
+shared float fp4_lut[16];
+
+float bf16r(float x) {
+    uint u = floatBitsToUint(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return uintBitsToFloat(u | 0x00400000u);
+    uint lsb = (u >> 16u) & 1u;
+    u += 0x7fffu + lsb;
+    return uintBitsToFloat(u & 0xffff0000u);
+}
+
+float e8m0_scale(uint byte_idx) {
+    uint word = w_scales[byte_idx >> 2u];
+    uint s = (word >> ((byte_idx & 3u) * 8u)) & 0xffu;
+    return uintBitsToFloat(s << 23u);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (tid < 16u) {
+        const float kFp4[16] = float[16](
+            0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+           -0.0,-0.5,-1.0,-1.5,-2.0,-3.0,-4.0,-6.0
+        );
+        fp4_lut[tid] = kFp4[tid];
+    }
+    barrier();
+
+    uint warp = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint r = gl_WorkGroupID.x * gl_NumSubgroups + warp;
+    if (r >= pc.rows) return;
+
+    uint nblk = pc.k >> 5u;
+    uint row_wbase = r * nblk;
+    uint row_sbase = r * nblk;
+    uint k_v4 = pc.k >> 2u;
+    uint nc = min(pc.ncol, 8u);
+
+    float acc[8];
+    for (uint c = 0u; c < 8u; c++) acc[c] = 0.0;
+
+    for (uint kb = lane; kb < nblk; kb += 32u) {
+        uvec4 cw = w_codes[row_wbase + kb];
+        float s = e8m0_scale(row_sbase + kb);
+
+        // Decode 8 weights (2 vec4s) per word and dot with all active columns
+        vec4 w0 = vec4(fp4_lut[ cw.x        & 15u], fp4_lut[(cw.x >>  4u) & 15u],
+                       fp4_lut[(cw.x >> 8u) & 15u], fp4_lut[(cw.x >> 12u) & 15u]);
+        vec4 w1 = vec4(fp4_lut[(cw.x >> 16u) & 15u], fp4_lut[(cw.x >> 20u) & 15u],
+                       fp4_lut[(cw.x >> 24u) & 15u], fp4_lut[(cw.x >> 28u) & 15u]);
+        vec4 w2 = vec4(fp4_lut[ cw.y        & 15u], fp4_lut[(cw.y >>  4u) & 15u],
+                       fp4_lut[(cw.y >> 8u) & 15u], fp4_lut[(cw.y >> 12u) & 15u]);
+        vec4 w3 = vec4(fp4_lut[(cw.y >> 16u) & 15u], fp4_lut[(cw.y >> 20u) & 15u],
+                       fp4_lut[(cw.y >> 24u) & 15u], fp4_lut[(cw.y >> 28u) & 15u]);
+        vec4 w4 = vec4(fp4_lut[ cw.z        & 15u], fp4_lut[(cw.z >>  4u) & 15u],
+                       fp4_lut[(cw.z >> 8u) & 15u], fp4_lut[(cw.z >> 12u) & 15u]);
+        vec4 w5 = vec4(fp4_lut[(cw.z >> 16u) & 15u], fp4_lut[(cw.z >> 20u) & 15u],
+                       fp4_lut[(cw.z >> 24u) & 15u], fp4_lut[(cw.z >> 28u) & 15u]);
+        vec4 w6 = vec4(fp4_lut[ cw.w        & 15u], fp4_lut[(cw.w >>  4u) & 15u],
+                       fp4_lut[(cw.w >> 8u) & 15u], fp4_lut[(cw.w >> 12u) & 15u]);
+        vec4 w7 = vec4(fp4_lut[(cw.w >> 16u) & 15u], fp4_lut[(cw.w >> 20u) & 15u],
+                       fp4_lut[(cw.w >> 24u) & 15u], fp4_lut[(cw.w >> 28u) & 15u]);
+
+        for (uint c = 0u; c < nc; c++) {
+            uint xb = c * k_v4 + kb * 8u;
+            float bsum = dot(x_in[xb + 0u], w0) + dot(x_in[xb + 1u], w1) +
+                         dot(x_in[xb + 2u], w2) + dot(x_in[xb + 3u], w3) +
+                         dot(x_in[xb + 4u], w4) + dot(x_in[xb + 5u], w5) +
+                         dot(x_in[xb + 6u], w6) + dot(x_in[xb + 7u], w7);
+            acc[c] += bsum * s;
+        }
+    }
+
+    for (uint c = 0u; c < nc; c++) {
+        float tot = subgroupAdd(acc[c]);
+        if (lane == 0u) {
+            y_out[c * pc.rows + r] = (pc.round_out != 0u) ? bf16r(tot) : tot;
+        }
+    }
+}

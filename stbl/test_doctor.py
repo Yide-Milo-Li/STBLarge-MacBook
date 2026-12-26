@@ -47,6 +47,8 @@ class Fake(doctor.Host):
         os.makedirs(where, exist_ok=True)
         if kw.pop("built", True):
             open(os.path.join(where, "libstbl.so"), "wb").close()
+        if kw.pop("built_vk", False):
+            open(os.path.join(where, "libstbl-vulkan.so"), "wb").close()
         super().__init__(root, {"HOME": TMP, "STBL_STATE_DIR": state, "CUDA_HOME": cuda, **kw.pop("env", {})})
         self.where, self.state = where, state
         files = {"proc/meminfo": MEMINFO.format(t=121 * 2**20, a=115 * 2**20), "proc/sys/kernel/io_uring_disabled": "0\n",
@@ -61,7 +63,7 @@ class Fake(doctor.Host):
                 with open(os.path.join(root, p), "w") as f:
                     f.write(text)
         self.a = {"sys": ("Linux", "6.17.0-test", "aarch64"), "page": 4096, "memlock": (-1, -1), "uring": 0,
-                  "smi": [("NVIDIA GB10", "12.1", "580.178.04")], "cudav": 13000, "lib_error": None, "odirect": 0,
+                  "smi": [("NVIDIA GB10", "12.1", "580.178.04")], "vk": "vulkaninfo not found", "cudav": 13000, "lib_error": None, "odirect": 0,
                   "py": (3, 12, 3), "pkgs": {"tokenizers": "0.22.2", "numpy": "2.5.3", "huggingface_hub": "0.36.2", "torch": "2.15.0",
                                              "transformers": "4.57.6", "sympy": "1.14.0", "safetensors": "0.8.0", "pillow": "12.3.0"},
                   "host": "spark-test", "user": "someone", "scope": None, **kw}
@@ -72,7 +74,11 @@ class Fake(doctor.Host):
     def memlock(self): return self.a["memlock"]
     def uring(self): return self.a["uring"]
     def smi(self): return self.a["smi"]
-    def probe(self, b): return doctor.backends.nvidia(self.a["smi"])
+    def vulkan_devices(self): return self.a["vk"]
+    def probe(self, b):
+        if b["name"] == "vulkan":
+            return doctor.backends.vulkan(self.a["vk"])
+        return doctor.backends.nvidia(self.a["smi"])
     def scope(self): return self.a["scope"]
     def cuda_driver(self): return self.a["cudav"]
     def lib_error(self, lib): return self.a["lib_error"]
@@ -245,9 +251,19 @@ check("library not built: FAIL, make", c == 2 and r["engine"]["status"] == "FAIL
       and "CUDA: not built, NVIDIA GPU: NVIDIA GB10" in r["engine"]["now"] and "engine library" not in r, r["engine"])
 c, r, _ = rows(Fake("cudaenv", env={"STBL_BACKEND": "cuda"}))
 check("STBL_BACKEND=cuda: picked, said", c == 0 and r["engine"]["now"].endswith("Picked: CUDA (STBL_BACKEND=cuda)"), r["engine"])
-c, r, _ = rows(Fake("vkenv", env={"STBL_BACKEND": "vulkan"}))
+c, r, _ = rows(Fake("hipenv", env={"STBL_BACKEND": "hip"}))
 check("STBL_BACKEND of no backend here: FAIL, not another", c == 2 and r["engine"]["status"] == "FAIL" and "no such backend" in r["engine"]["now"]
       and "engine library" not in r, r["engine"])
+h_vk = Fake("vkgpu", built=False, built_vk=True, smi="nvidia-smi not found", vk=[("Test Unified GPU", "1.4.363", "Mesa 26.3.0")])
+calib(h_vk, "spark-test")
+c, r, _ = rows(h_vk)
+check("Vulkan-only Linux machine: exit 0, Vulkan GPU and libstbl-vulkan.so ok",
+      c == 0 and r["GPU"]["status"] == "ok" and "Vulkan 1.4.363" in r["GPU"]["now"]
+      and r["engine"]["now"].endswith("Picked: Vulkan") and r["engine library"]["now"].endswith("libstbl-vulkan.so"), r)
+c, r, _ = rows(Fake("vk12", built=False, built_vk=True, smi="nvidia-smi not found", vk=[("Old GPU", "1.2.199", "Mesa 22.0")]))
+check("Vulkan 1.2 GPU: FAIL below Vulkan 1.3", c == 2 and r["GPU"]["status"] == "FAIL" and "below Vulkan 1.3" in r["GPU"]["now"], r["GPU"])
+c, r, _ = rows(Fake("vknodev", built=False, built_vk=True, smi="nvidia-smi not found", vk="vulkaninfo not found", env={"STBL_BACKEND": "vulkan"}))
+check("STBL_BACKEND=vulkan with no Vulkan GPU: FAIL", c == 2 and r["GPU"]["status"] == "FAIL" and r["engine"]["status"] == "FAIL", (r["GPU"], r["engine"]))
 c, r, _ = rows(Fake("badlib", lib_error="libcudart.so.13: cannot open shared object file"))
 check("library does not load: FAIL with the loader's words", c == 2 and "libcudart" in r["engine library"]["now"], r["engine library"])
 

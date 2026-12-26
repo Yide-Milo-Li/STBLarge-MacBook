@@ -20,8 +20,11 @@ the others. --lib PATH, else --backend NAME, else STBL_BACKEND=NAME: that librar
 
 import ctypes
 import functools
+import glob
+import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -65,9 +68,154 @@ def nvcc_hint(tree, built):
             f"its directory as make -C {tree} CUDA_HOME=DIR")
 
 
+_VK_SW = ("llvmpipe", "lavapipe", "swiftshader", "lvp_icd")
+
+
+def _parse_vulkaninfo_summary(text):
+    """Parse GPU entries from `vulkaninfo --summary` into [(name, api_version, driver, device_type)]."""
+    gpus = []
+    cur = None
+    in_devices = False
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        if s == "Devices:":
+            in_devices = True
+            continue
+        if re.match(r"^GPU\d+:$", s):
+            in_devices = True
+            if cur is not None:
+                gpus.append(cur)
+            cur = {}
+            continue
+        if not in_devices or cur is None or "=" not in s:
+            continue
+        k, _, v = s.partition("=")
+        k, v = k.strip(), v.strip()
+        if k == "apiVersion":
+            m = re.search(r"\b(\d+\.\d+\.\d+)\b", v)
+            cur["api"] = m.group(1) if m else v.split()[0]
+        elif k == "deviceType":
+            cur["type"] = v
+        elif k == "deviceName":
+            cur["name"] = v
+        elif k == "driverInfo":
+            cur["driver_info"] = v
+        elif k == "driverName":
+            cur["driver_name"] = v
+    if cur is not None:
+        gpus.append(cur)
+    out = []
+    for g in gpus:
+        name = g.get("name")
+        if not name:
+            continue
+        drv = g.get("driver_info") or g.get("driver_name") or ""
+        out.append((name, g.get("api", ""), drv, g.get("type", "")))
+    return out
+
+
+def _vulkan_icd_devices(env=None, icd_dirs=("/etc/vulkan/icd.d", "/usr/share/vulkan/icd.d", "/usr/local/share/vulkan/icd.d"),
+                        dev_globs=("/dev/dri/renderD*", "/dev/nvidia[0-9]*")):
+    """Fallback out-of-process Vulkan probe via ICD JSON manifests + GPU device nodes (never loads libvulkan)."""
+    env = os.environ if env is None else env
+    dri_nodes = glob.glob(dev_globs[0]) if len(dev_globs) > 0 else []
+    nv_nodes = glob.glob(dev_globs[1]) if len(dev_globs) > 1 else []
+    if not dri_nodes and not nv_nodes:
+        return None
+    paths = []
+    for var in ("VK_DRIVER_FILES", "VK_ICD_FILENAMES"):
+        val = env.get(var)
+        if val:
+            for item in val.split(os.pathsep):
+                if os.path.isdir(item):
+                    paths.extend(sorted(glob.glob(os.path.join(item, "*.json"))))
+                elif os.path.isfile(item):
+                    paths.append(item)
+            break
+    if not paths:
+        for d in icd_dirs:
+            if os.path.isdir(d):
+                paths.extend(sorted(glob.glob(os.path.join(d, "*.json"))))
+    found = []
+    for p in paths:
+        base = os.path.basename(p).lower()
+        if any(sw in base for sw in _VK_SW):
+            continue
+        try:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                icd = json.load(f).get("ICD", {})
+        except (OSError, ValueError, AttributeError):
+            continue
+        lib_path = str(icd.get("library_path") or "")
+        if not lib_path or any(sw in lib_path.lower() for sw in _VK_SW):
+            continue
+        is_nv = "nvidia" in base or "nvidia" in lib_path.lower()
+        if (is_nv and not nv_nodes) or (not is_nv and not dri_nodes):
+            continue
+        api = str(icd.get("api_version") or "")
+        name = os.path.splitext(os.path.basename(p))[0]
+        found.append((name, api, lib_path))
+    return found or None
+
+
+@functools.cache
+def vulkan_devices():
+    """[(name, api_version, driver)] of hardware Vulkan GPUs via vulkaninfo --summary (or ICD manifest fallback),
+    or a reason string. Runs out of process and never initializes a Vulkan instance in Python."""
+    exe = shutil.which("vulkaninfo")
+    reason = None
+    if exe:
+        try:
+            r = subprocess.run([exe, "--summary"], capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            reason = f"vulkaninfo: {type(e).__name__}"
+        else:
+            if r.returncode == 0:
+                parsed = _parse_vulkaninfo_summary(r.stdout)
+                hw = [(name, api, drv) for name, api, drv, dtype in parsed
+                      if dtype != "PHYSICAL_DEVICE_TYPE_CPU" and not any(sw in name.lower() for sw in _VK_SW)]
+                if hw:
+                    return hw
+                if parsed:
+                    return "vulkaninfo lists only software Vulkan devices (CPU/llvmpipe)"
+                reason = "vulkaninfo lists no Vulkan GPU"
+            else:
+                reason = f"vulkaninfo exited {r.returncode}: {(r.stdout + r.stderr).strip().splitlines()[:1]}"
+    else:
+        reason = "vulkaninfo not found"
+    icd = _vulkan_icd_devices()
+    if icd:
+        return icd
+    return reason
+
+
+def vulkan(devs=None):
+    """Vulkan's probe: the first hardware Vulkan GPU (devs: its answer, else vulkan_devices() is run)."""
+    gpus = vulkan_devices() if devs is None else devs
+    if isinstance(gpus, list) and gpus:
+        name, api, drv = gpus[0]
+        extra = ", ".join(x for x in (f"Vulkan {api}" if api else "", drv) if x)
+        return True, f"{name} ({extra})" if extra else name
+    container = any(os.path.exists(p) for p in ("/.dockerenv", "/run/.containerenv"))
+    return False, (gpus or "no hardware Vulkan GPU found") + ("; in a container: pass --device /dev/dri" if container else "")
+
+
+def vk_hint(tree, built):
+    if built:
+        return "it needs a Vulkan 1.3 driver (libvulkan.so.1) and liburing"
+    miss = [tool for tool in ("g++", "glslangValidator") if not shutil.which(tool)]
+    if not miss:
+        return None
+    return f"it needs {', '.join(miss)} (plus Vulkan headers and liburing-dev) on PATH to build {tree}/vk"
+
+
 BACKENDS = [
     {"name": "cuda", "label": "CUDA", "system": "Linux", "lib": "libstbl.so", "build": "make -C {stbl}", "device": "NVIDIA GPU",
      "models": None, "probe": nvidia, "doctor": lambda d: d.gpu(), "hint": nvcc_hint},
+    {"name": "vulkan", "label": "Vulkan", "system": "Linux", "lib": "libstbl-vulkan.so", "build": "make -C {stbl}/vk lib",
+     "device": "Vulkan GPU", "models": ("deepseek_v41",), "probe": vulkan, "doctor": lambda d: d.vulkan_gpu(), "hint": vk_hint},
 ]
 
 

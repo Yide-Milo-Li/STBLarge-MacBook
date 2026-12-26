@@ -1,0 +1,25 @@
+#version 450
+
+// Scale a float buffer in-place with bf16r rounding: x[i] = bf16r(x[i] * factor).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer XBuf { float x[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    float factor;
+} pc;
+
+float bf16r(float v) {
+    uint u = floatBitsToUint(v);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return uintBitsToFloat(u | 0x00400000u);
+    uint lsb = (u >> 16u) & 1u;
+    u += 0x7fffu + lsb;
+    return uintBitsToFloat(u & 0xffff0000u);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    x[i] = bf16r(x[i] * pc.factor);
+}

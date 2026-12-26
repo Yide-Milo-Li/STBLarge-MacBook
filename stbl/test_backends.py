@@ -19,6 +19,7 @@ import backends  # noqa: E402
 import doctor  # noqa: E402
 
 FAILED = []
+ORIG = list(backends.BACKENDS)
 CUDA = backends.BACKENDS[0]
 VK = {"name": "vulkan", "label": "Vulkan", "system": "Linux", "lib": "libstbl-vulkan.so", "build": "make -C {stbl}/vk lib",
       "device": "Vulkan device", "models": None, "probe": lambda: (False, "a row added by the test"),
@@ -60,7 +61,7 @@ def pick(d, probes, rows=(CUDA, VK), env=None, **kw):
     try:
         return backends.pick(env=env or {}, where=d, system=kw.pop("system", "Linux"), probe=probes, **kw)
     finally:
-        backends.BACKENDS[:] = [CUDA]
+        backends.BACKENDS[:] = list(ORIG)
 
 
 def model_dir(name, model_type):
@@ -194,7 +195,7 @@ def choose(d, rows):
     except SystemExit as e:
         return None, str(e.code)
     finally:
-        backends.BACKENDS[:], (backends.HERE, backends.SYSTEM) = [CUDA], keep
+        backends.BACKENDS[:], (backends.HERE, backends.SYSTEM) = list(ORIG), keep
 
 
 here = {"probe": lambda: (True, "stand-in")}
@@ -235,7 +236,7 @@ os.rename(bad, os.path.join(TMP, "bad", "libstbl-vulkan.so"))
 s = stop(os.path.join(TMP, "bad", "libstbl-vulkan.so"))
 check("check: a Vulkan library that does not load, its device here: build it again", "build it again on this machine, with make -C" in (s or "")
       and "/vk lib" in s, s)
-backends.BACKENDS[:] = [CUDA]
+backends.BACKENDS[:] = list(ORIG)
 os.environ.clear()
 os.environ.update(ENV)
 backends.nvidia_smi.cache_clear()
@@ -263,7 +264,7 @@ def doc(h, rows, *argv):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             code = doctor.main(["--json", *argv], h)
     finally:
-        backends.BACKENDS[:] = [CUDA]
+        backends.BACKENDS[:] = list(ORIG)
     j = json.loads(out.getvalue())
     return code, {r["check"]: r for r in j["checks"]}, [r["check"] for r in j["checks"]]
 
@@ -271,7 +272,7 @@ def doc(h, rows, *argv):
 d = doctor.Doctor(Host(tree("two"), "Linux", {"vulkan": True}))
 backends.BACKENDS[:] = [CUDA, VK]
 d.engine()
-backends.BACKENDS[:] = [CUDA]
+backends.BACKENDS[:] = list(ORIG)
 r = {x["check"]: x for x in d.rows}
 check("doctor, both built, no NVIDIA GPU: Vulkan picked, its own GPU line, each backend in the engine line",
       r.get("GPU", {}).get("now") == "the Vulkan row's own GPU line" and r["engine"]["status"] == "ok"
@@ -293,6 +294,43 @@ order = ["cuda", "hip", "vulkan", "metal"]
 names = [b["name"] for b in backends.BACKENDS]
 check("rows in the order they are tried: CUDA, HIP, Vulkan (Metal: macOS)", names == [n for n in order if n in names], names)
 
+# ---- the real Vulkan row: parser, software-device filtering, ICD fallback, and real CLI behavior
+vk_summary_hw = """==========
+VULKANINFO
+==========
+
+Devices:
+========
+GPU0:
+\tapiVersion         = 1.4.363 (4211051)
+\tdriverVersion      = 26.3.0 (109064192)
+\tdeviceType         = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+\tdeviceName         = Test Unified GPU
+\tdriverName         = Mesa Vulkan
+\tdriverInfo         = Mesa 26.3.0
+GPU1:
+\tapiVersion         = 1.3.289 (4206881)
+\tdeviceType         = PHYSICAL_DEVICE_TYPE_CPU
+\tdeviceName         = llvmpipe (LLVM 19.1.0, 256 bits)
+"""
+parsed_hw = backends._parse_vulkaninfo_summary(vk_summary_hw)
+check("vulkaninfo parser: reads hardware GPU and CPU entry", len(parsed_hw) == 2 and parsed_hw[0][0] == "Test Unified GPU"
+      and parsed_hw[0][1] == "1.4.363" and parsed_hw[1][3] == "PHYSICAL_DEVICE_TYPE_CPU", parsed_hw)
+check("vulkan probe: formats hardware device", backends.vulkan([("Test Unified GPU", "1.4.363", "Mesa 26.3.0")])
+      == (True, "Test Unified GPU (Vulkan 1.4.363, Mesa 26.3.0)"))
+check("vulkan probe: rejects missing/reason string", backends.vulkan("vulkaninfo not found")[0] is False)
+icd_dir = os.path.join(TMP, "vk-icd")
+os.makedirs(icd_dir, exist_ok=True)
+with open(os.path.join(icd_dir, "lvp_icd.json"), "w") as f:
+    json.dump({"ICD": {"library_path": "/usr/lib/libvulkan_lvp.so", "api_version": "1.3.289"}}, f)
+with open(os.path.join(icd_dir, "radeon_icd.json"), "w") as f:
+    json.dump({"ICD": {"library_path": "/usr/lib/libvulkan_radeon.so", "api_version": "1.4.300"}}, f)
+fake_dri = os.path.join(TMP, "renderD128")
+open(fake_dri, "w").close()
+icd_found = backends._vulkan_icd_devices(env={"VK_DRIVER_FILES": icd_dir}, dev_globs=(fake_dri, os.path.join(TMP, "no-nv*")))
+check("vulkan ICD fallback: ignores llvmpipe/lvp and finds hardware ICD", icd_found == [("radeon_icd", "1.4.300", "/usr/lib/libvulkan_radeon.so")], icd_found)
+check("real table includes vulkan row for deepseek_v41 only", any(b["name"] == "vulkan" and b["models"] == ("deepseek_v41",) for b in backends.BACKENDS))
+
 # ---- the commands: --backend, STBL_BACKEND, the list line (fresh processes, as the stblarge entry point runs)
 
 
@@ -304,15 +342,19 @@ def cli(args, **env):
 
 
 ds = model_dir("DeepSeek-V4.1-Flash-1214", "deepseek_v41")
-rc, out = cli(["run", ds, "-p", "x", "--backend", "vulkan"])
-check("stblarge run --backend vulkan (no such row): a stop before anything else, no traceback", rc != 0 and "--backend vulkan: no such backend" in out
+rc, out = cli(["run", ds, "-p", "x", "--backend", "hip"])
+check("stblarge run --backend hip (no such row): a stop before anything else, no traceback", rc != 0 and "--backend hip: no such backend" in out
       and "Traceback" not in out, out[-600:])
-rc, out = cli(["serve", ds, "--port", "1"], STBL_BACKEND="vulkan")
-check("stblarge serve with STBL_BACKEND=vulkan: the same stop", rc != 0 and "STBL_BACKEND=vulkan: no such backend" in out and "Traceback" not in out,
+rc, out = cli(["serve", ds, "--port", "1"], STBL_BACKEND="hip")
+check("stblarge serve with STBL_BACKEND=hip: the same stop", rc != 0 and "STBL_BACKEND=hip: no such backend" in out and "Traceback" not in out,
       out[-600:])
-rc, out = cli(["list"], STBL_BACKEND="vulkan")
-check("stblarge list: the engine line last", rc == 0 and out.strip().splitlines()[-1].startswith("engine: STBL_BACKEND=vulkan: no such backend"),
+rc, out = cli(["list"], STBL_BACKEND="hip")
+check("stblarge list: the engine line last", rc == 0 and out.strip().splitlines()[-1].startswith("engine: STBL_BACKEND=hip: no such backend"),
       out[-600:])
+q_cli = model_dir("Qwen4-35B-A3B", "qwen4_moe")
+rc, out = cli(["run", q_cli, "-p", "x", "--backend", "vulkan"])
+check("stblarge run --backend vulkan on Qwen: stops cleanly naming deepseek_v41 or build step, no traceback",
+      rc != 0 and "--backend vulkan:" in out and ("deepseek_v41" in out or "make -C" in out) and "Traceback" not in out, out[-600:])
 rc, out = cli(["run", "--help"])
 check("stblarge run --help: --backend", rc == 0 and "--backend NAME" in out and "--lib SO" in out, out[-600:])
 

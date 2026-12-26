@@ -1,0 +1,53 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_bfloat16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float32 : require
+
+// Hardware BF16 Cooperative Matrix GEMM on Apple M4 Max Borealis Vulkan:
+//   C[M, N] = A[M, K] * B[K, N]
+//   A: bfloat16_t [M, K] (row-major, stride K)
+//   B: bfloat16_t [K, N] (row-major, stride N)  -- or B^T[N, K] loaded with ColumnMajor!
+//   C: float32    [M, N] (row-major, stride N)
+//
+// Uses Borealis's native 8x8x8 subgroup cooperative matrix (M=8, N=8, K=8, A=BF16, B=BF16, C=FP32).
+// Workgroup = 128 threads = 4 subgroups of 32, computing a 16x16 output tile (2x2 grid of 8x8 tiles).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer ABuf { bfloat16_t A[]; };
+layout(std430, binding = 1) readonly buffer BBuf { bfloat16_t B[]; };
+layout(std430, binding = 2) writeonly buffer CBuf { float C[]; };
+
+layout(push_constant) uniform PC {
+    uint M;          // multiple of 16
+    uint N;          // multiple of 16
+    uint K;          // multiple of 8
+    uint b_trans;    // 0 = B is [K, N] row-major; 1 = B is [N, K] row-major (standard weight matrix!)
+} pc;
+
+void main() {
+    uint sg = gl_SubgroupID; // 0..3 -> 2x2 subtiles of 8x8 inside a 16x16 workgroup tile
+    uint row0 = gl_WorkGroupID.y * 16u + (sg >> 1u) * 8u;
+    uint col0 = gl_WorkGroupID.x * 16u + (sg & 1u) * 8u;
+    if (row0 >= pc.M || col0 >= pc.N) return;
+
+    coopmat<float32_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc =
+        coopmat<float32_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 8u) {
+        coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> matA;
+        coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> matB;
+
+        coopMatLoad(matA, A, row0 * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
+        if (pc.b_trans != 0u) {
+            // B is stored [N, K] row-major -> transposed [K, N] is column-major with stride K
+            coopMatLoad(matB, B, col0 * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutColumnMajor);
+        } else {
+            coopMatLoad(matB, B, k0 * pc.N + col0, pc.N, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        acc = coopMatMulAdd(matA, matB, acc);
+    }
+
+    coopMatStore(acc, C, row0 * pc.N + col0, pc.N, gl_CooperativeMatrixLayoutRowMajor);
+}

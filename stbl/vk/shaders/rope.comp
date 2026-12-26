@@ -1,0 +1,49 @@
+#version 450
+
+// Adjacent-pair RoPE on the last `rope` dims of each of `heads` rows of width `width`
+// across `npos` consecutive positions (matching stbl/ops/rope.cu).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer XBuf { float x[]; };
+layout(std430, binding = 1) readonly buffer CosSinBuf { float cos_sin[]; };
+
+layout(push_constant) uniform PC {
+    uint heads;
+    uint width;
+    uint rope;
+    uint inverse;
+    uint xstride; // float stride between positions
+    uint pos0;    // starting position index in cos_sin table
+} pc;
+
+float bf16r(float v) {
+    uint u = floatBitsToUint(v);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return uintBitsToFloat(u | 0x00400000u);
+    uint lsb = (u >> 16u) & 1u;
+    u += 0x7fffu + lsb;
+    return uintBitsToFloat(u & 0xffff0000u);
+}
+
+void main() {
+    uint pairs = pc.rope >> 1u;
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.heads * pairs) return;
+
+    uint pos_off = gl_WorkGroupID.y;
+    uint h = i / pairs;
+    uint p = i % pairs;
+
+    uint cs_base = (pc.pos0 + pos_off) * pc.rope + 2u * p;
+    float c = cos_sin[cs_base + 0u];
+    float s = (pc.inverse != 0u) ? -cos_sin[cs_base + 1u] : cos_sin[cs_base + 1u];
+
+    uint v_base = pos_off * pc.xstride + h * pc.width + (pc.width - pc.rope) + 2u * p;
+    float a = x[v_base + 0u];
+    float b = x[v_base + 1u];
+    precise float ac = a * c;
+    precise float bs = b * s;
+    precise float as = a * s;
+    precise float bc = b * c;
+    x[v_base + 0u] = bf16r(ac - bs);
+    x[v_base + 1u] = bf16r(as + bc);
+}

@@ -1,0 +1,35 @@
+#version 450
+
+// Sums K routed expert down-projection outputs + shared expert output (matching stbl/ops/moe_sum.cu).
+// Supports multi-position batching via gl_WorkGroupID.y (pos in 0..n-1):
+//   out[pos, i] = bf16r(shared_out[pos, i] + sum_{k=0..K-1} experts_out[(pos*K + k) * dim + i])
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer ExpBuf    { float exp_out[]; };
+layout(std430, binding = 1) readonly buffer SharedBuf { float sh_out[]; };
+layout(std430, binding = 2) writeonly buffer OutBuf   { float out_buf[]; };
+
+layout(push_constant) uniform PC {
+    uint dim;
+    uint K;
+} pc;
+
+float bf16r(float x) {
+    uint u = floatBitsToUint(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return uintBitsToFloat(u | 0x00400000u);
+    uint lsb = (u >> 16u) & 1u;
+    u += 0x7fffu + lsb;
+    return uintBitsToFloat(u & 0xffff0000u);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.dim) return;
+    uint pos = gl_WorkGroupID.y;
+    uint ebase = pos * pc.K * pc.dim;
+    float acc = sh_out[pos * pc.dim + i];
+    for (uint k = 0u; k < pc.K; k++) {
+        acc += exp_out[ebase + k * pc.dim + i];
+    }
+    out_buf[pos * pc.dim + i] = bf16r(acc);
+}

@@ -1,0 +1,120 @@
+#version 450
+#extension GL_KHR_shader_subgroup_ballot : enable
+
+// DeepSeek-V4.1 DSA exact 4-pass radix top-k (matching stbl/ops/topk.cu):
+//   picks[0..min(n, k)) = offset + indices of the k largest scores
+//   (lowest index first among equal scores, output in ascending index order).
+// Single workgroup of 256 threads (8 subgroups of 32). Zero uint64/ulong dependency.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer ScoreBuf { float s[]; };
+layout(std430, binding = 1) writeonly buffer PickBuf { int picks[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    int offset;
+} pc;
+
+shared uint s_hist[256];
+shared uint s_wg[8];
+shared uint s_we[8];
+shared uint s_prefix;
+shared uint s_need;
+
+// Order-preserving float -> uint32 key (NaN mapped below -inf, matching stbl/ops/topk.cuh)
+uint fkey(float v) {
+    uint b = floatBitsToUint(v);
+    if ((b & 0x7fffffffu) > 0x7f800000u) return 0u;
+    return ((b & 0x80000000u) != 0u) ? ~b : (b | 0x80000000u);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (pc.n <= pc.k) {
+        for (uint i = tid; i < pc.n; i += 256u) {
+            picks[i] = pc.offset + int(i);
+        }
+        return;
+    }
+
+    if (tid == 0u) {
+        s_prefix = 0u;
+        s_need = pc.k;
+    }
+    barrier();
+
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        s_hist[tid] = 0u;
+        barrier();
+
+        uint hi = (shift == 24) ? 0u : (0xffffffffu << uint(shift + 8));
+        uint cur_prefix = s_prefix;
+        for (uint i = tid; i < pc.n; i += 256u) {
+            uint key = fkey(s[i]);
+            if ((key & hi) == cur_prefix) {
+                atomicAdd(s_hist[(key >> uint(shift)) & 255u], 1u);
+            }
+        }
+        barrier();
+
+        if (tid == 0u) {
+            int b = 255;
+            uint need = s_need;
+            while (b > 0 && s_hist[b] < need) {
+                need -= s_hist[b];
+                b--;
+            }
+            s_need = need;
+            s_prefix = cur_prefix | (uint(b) << uint(shift));
+        }
+        barrier();
+    }
+
+    uint T = s_prefix;
+    uint quota = s_need;
+    uint lane = gl_SubgroupInvocationID;
+    uint w = gl_SubgroupID;
+    uint nw = gl_NumSubgroups;
+    uint below = (lane == 0u) ? 0u : ((1u << lane) - 1u);
+
+    uint base_g = 0u;
+    uint base_e = 0u;
+
+    for (uint c0 = 0u; c0 < pc.n; c0 += 256u) {
+        uint i = c0 + tid;
+        uint key = (i < pc.n) ? fkey(s[i]) : 0u;
+        bool gt = (i < pc.n) && (key > T);
+        bool eq = (i < pc.n) && (key == T);
+
+        uvec4 bg4 = subgroupBallot(gt);
+        uvec4 be4 = subgroupBallot(eq);
+        uint bg = bg4.x;
+        uint be = be4.x;
+
+        if (lane == 0u) {
+            s_wg[w] = bitCount(bg);
+            s_we[w] = bitCount(be);
+        }
+        barrier();
+
+        uint g = base_g;
+        uint e = base_e;
+        for (uint v = 0u; v < w; v++) {
+            g += s_wg[v];
+            e += s_we[v];
+        }
+        g += bitCount(bg & below);
+        e += bitCount(be & below);
+
+        if (gt || (eq && e < quota)) {
+            picks[g + min(e, quota)] = pc.offset + int(i);
+        }
+
+        for (uint v = 0u; v < nw; v++) {
+            base_g += s_wg[v];
+            base_e += s_we[v];
+        }
+        barrier();
+    }
+}
