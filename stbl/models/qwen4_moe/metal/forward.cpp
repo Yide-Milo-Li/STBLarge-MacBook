@@ -15,6 +15,7 @@ bool Qwen4Decoder::rollback(uint32_t keep, std::string &error) {
         error = "cannot drop positions outside the last forward";
         return false;
     }
+    if (config_.kv_trace) config_.kv_trace->event("rollback", position_ - pending_ + keep, pending_ - keep);
     position_ -= pending_ - keep;
     history_.resize(position_);
     pending_ = keep;
@@ -44,13 +45,19 @@ bool Qwen4Decoder::prepare_fold(std::string &error) {
             return fail(layers_, "draft flush", e.what(), error);
         }
     }
-    if (!columns_) return true;
     const uint64_t start = position_ - pending_;
+    try {
+        if (!kv_.empty()) {
+            for (uint32_t i = 0; i < layers_; ++i) commit_kv(i, start, pending_);
+        }
+        if (config_.kv_trace) config_.kv_trace->event("commit", position_, pending_);
+    } catch (const std::exception &e) {
+        return fail(layers_, "KV commit", e.what(), error);
+    }
+    if (!columns_) return true;
     for (uint32_t i = 0; i < layers_; ++i) {
         if (!s.qsa[i]) continue;
-        auto v = qsa_view(i);
-        v.position = start;
-        fold_qsa_columns(s, v, pending_);
+        fold_qsa_columns(s, qsa_view(i, start), pending_);
     }
     PleView p;
     p.position = start;

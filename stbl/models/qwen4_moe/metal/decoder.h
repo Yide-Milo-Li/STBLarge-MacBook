@@ -45,6 +45,8 @@
 #include "models/qwen4_moe/metal/forward_routes.h"
 #include "models/qwen4_moe/metal/gated_residual.h"
 #include "models/qwen4_moe/metal/gdn.h"
+#include "models/qwen4_moe/metal/kv_attention.h"
+#include "models/qwen4_moe/metal/kv_trace.h"
 #include "models/qwen4_moe/metal/moe_sublayer.h"
 #include "models/qwen4_moe/metal/ple.h"
 #include "models/qwen4_moe/metal/qsa.h"
@@ -87,6 +89,8 @@ struct Qwen4DecoderConfig {
     // Speculate on the next layer only while a whole round fits in free slots.
     // An explicit RouteGuess takes precedence. Independent of full route capture.
     bool prefetch_on_fill = false;
+    KvSettings kv;
+    std::shared_ptr<KvTrace> kv_trace;
 };
 
 // Where one site of the gated residual keeps its vectors, as byte offsets into the work buffer.
@@ -278,6 +282,8 @@ public:
     const ModelShape &shape() const { return weights_.shape; }
     const Qwen4DecoderConfig &config() const { return config_; }
     const DecodeLayout &layout() const { return layout_; }
+    std::array<uint64_t, 8> kv_stats() const;
+    void trace_feed(const char *phase) { trace_feed_ = phase; }
     // The vectors of the last step and the state after it. Read them between steps only.
     const stbl::metal::compute::DeviceBuffer &work() const { return work_; }
     const stbl::metal::compute::DeviceBuffer &state() const { return state_; }
@@ -286,7 +292,7 @@ public:
     uint32_t qsa_entries(uint32_t layer, uint32_t column = 0) const { return qsa_entries_[layer][column]; }
     // Whether a QSA layer selects and attends by block in one submission for these positions.
     bool parallel_qsa(uint32_t layer, uint64_t position, uint32_t count) const {
-        return weights_.shape.qsa[layer] && layout_.qsa_workspace && parallel_qsa_position(position) &&
+        return weights_.shape.qsa[layer] && layout_.qsa_workspace && !gather_kv(layer) && parallel_qsa_position(position) &&
                parallel_qsa_position(position + count - 1);
     }
     // With lookahead: layer + 1's router logits on layer's MoE input at the last step, shape().experts
@@ -324,6 +330,17 @@ private:
 
     bool bind_weights(std::string &error, bool mtp = false);
     bool lay_out(std::string &error, bool mtp = false);
+    void bind_kv(std::shared_ptr<KvAttention> workspace = {});
+    bool gather_kv(uint32_t layer) const { return !kv_.empty() && kv_[layer] && kv_[layer]->cold(); }
+    bool encode_selected(uint32_t layer, const QsaView &view, stbl::metal::compute::CommandBatch &batch,
+                         stbl::metal::compute::ComputeError &err);
+    void trace_selection(const char *phase, uint32_t layer) const;
+    // Records a restart or a load, which has already replaced the sequence and must not fail any more.
+    // A trace that cannot be written ends here for both decoders. Without its trailer no replay accepts it.
+    void trace_new_sequence(const char *event);
+    void commit_kv(uint32_t layer, uint64_t first, uint32_t keep);
+    void reset_kv();
+    void session_kv(stbl::metal::engine::SessionState &file, uint32_t layer, size_t positions) const;
     stbl::metal::engine::SessionState session(size_t positions) const;
     uint64_t model_id_ = 0;
     stbl::metal::compute::DeviceSpan at(uint64_t offset) const { return {&work_, offset}; }
@@ -347,7 +364,8 @@ private:
     bool project_head(stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err) const;
     bool run(const int64_t *tokens, uint32_t count, int32_t *next, DecodeTokenReport &report, std::string &error,
              bool columns, PromptPrefix *prefix);
-    QsaView qsa_view(uint32_t layer) const;
+    QsaView qsa_view(uint32_t layer) const { return qsa_view(layer, position_); }
+    QsaView qsa_view(uint32_t layer, uint64_t position) const;
     // Records the block counts a completed parallel batch left for `count` positions.
     bool read_parallel_blocks(uint32_t layer, uint32_t count, std::string &why);
 
@@ -376,6 +394,9 @@ private:
     std::vector<ReadyRouter> routers_;
     std::vector<ReadySharedExpert> shareds_;
     stbl::metal::compute::DeviceBuffer residents_, work_, state_, logits_;
+    std::vector<std::unique_ptr<KvCache>> kv_;
+    std::shared_ptr<KvAttention> kv_attention_;
+    const char *trace_feed_ = nullptr;
     // Keep the pass buffer alive if a routed submission lost completion.
     stbl::metal::compute::DeviceBuffer uncertain_prefill_;
 

@@ -8,6 +8,7 @@
 #include "metal/compute/reference.h"
 #include "metal/compute/validate.h"
 #include "models/qwen4_moe/metal/gated_residual.h"
+#include "models/qwen4_moe/metal/kv_selection.h"
 
 namespace stbl::models::qwen4_moe::metal {
 
@@ -94,7 +95,9 @@ struct Spans {
 };
 
 bool layouts(const ModelShape &s, const QsaView &view, Spans &out, ComputeError &err) {
-    if (!qsa_layout(s, view.context, out.lay, err) || !qsa_state_layout(s, view.context, out.keep, err)) return false;
+    if (!qsa_layout(s, view.context, out.lay, err, view.kv_rows != 0) ||
+        !qsa_state_layout(s, view.context, out.keep, err, view.kv_rows)) return false;
+    if (view.kv_rows && view.kv_position >= view.kv_rows) return refuse(err, "kv", "invalid QSA write row");
     if (view.position >= view.context) return refuse(err, "context", "the position is past the context the layer was laid out for");
     if (!view.scratch.buffer || view.scratch.offset_bytes % 16 != 0) return refuse(err, "scratch", "missing, or not at a multiple of 16 bytes");
     if (!view.state.buffer || view.state.offset_bytes % 16 != 0) return refuse(err, "state", "missing, or not at a multiple of 16 bytes");
@@ -158,14 +161,16 @@ void qsa_select(const ModelShape &s, uint64_t position, const float *scores, std
     std::fill(selected.begin() + groups * 4, selected.end(), uint8_t{1});
 }
 
-bool qsa_state_layout(const ModelShape &s, uint64_t context, QsaStateLayout &out, ComputeError &err) {
+bool qsa_state_layout(const ModelShape &s, uint64_t context, QsaStateLayout &out, ComputeError &err, uint64_t kv_rows) {
     out = {};
     if (!check_qsa_shape(s, err) || !check_context(context, err)) return false;
     Cursor c;
     QsaStateLayout lay;
     const uint64_t row = uint64_t{s.kv_heads} * s.head_dim * 2;
-    lay.keys = c.take(context * row);
-    lay.values = c.take(context * row);
+    if (!kv_rows) kv_rows = context;
+    if (kv_rows > (uint64_t{1} << 30) + 20) return refuse(err, "kv", "invalid QSA cache size");
+    lay.keys = c.take(kv_rows * row);
+    lay.values = c.take(kv_rows * row);
     lay.ring = c.take(4 * ring_slot_words(s) * 2);
     lay.pooled = c.take((context / 4 + 1) * s.index_dim * 2);
     lay.total_bytes = c.next;
@@ -173,13 +178,16 @@ bool qsa_state_layout(const ModelShape &s, uint64_t context, QsaStateLayout &out
     return true;
 }
 
-bool qsa_layout(const ModelShape &s, uint64_t context, QsaLayout &out, ComputeError &err) {
+bool qsa_layout(const ModelShape &s, uint64_t context, QsaLayout &out, ComputeError &err, bool tiered) {
     out = {};
     if (!check_qsa_shape(s, err) || !check_context(context, err)) return false;
     Cursor c;
     QsaLayout lay;
     const uint64_t q = uint64_t{s.heads} * s.head_dim;
     lay.max_entries = static_cast<uint32_t>((context + kQsaKeyBlock - 1) / kQsaKeyBlock);
+    // The parallel selector uses a dense range through block 255. Later
+    // queries keep only the selected blocks and a possible empty closing block.
+    if (tiered) lay.max_entries = std::min(lay.max_entries, std::max(kParallelQsaBlocks, kv_block_bound(s.index_budget)));
     lay.qraw = c.take(2 * q * 2);
     lay.kraw = c.take(uint64_t{s.kv_heads} * s.head_dim * 2);
     lay.q = c.take(q * 2);
@@ -221,8 +229,8 @@ bool encode_qsa_front(const Dispatcher &d, CommandBatch &batch, const ModelShape
     const DeviceSpan qraw = at(view.scratch, lay.qraw), kraw = at(view.scratch, lay.kraw);
     const DeviceSpan rope = at(view.scratch, lay.rope), inv_rms = at(view.scratch, lay.inv_rms);
     const DeviceSpan slot = at(view.state, keep.ring + (pos % 4) * slot_words * 2);
-    const DeviceSpan key_row = at(view.state, keep.keys + pos * kvrow * 2);
-    const DeviceSpan value_row = at(view.state, keep.values + pos * kvrow * 2);
+    const DeviceSpan key_row = at(view.state, keep.keys + view.write_row() * kvrow * 2);
+    const DeviceSpan value_row = at(view.state, keep.values + view.write_row() * kvrow * 2);
 
     const bool query = mode != QsaFront::kCacheOnly, index = mode != QsaFront::kExtendAnchor;
     if ((query && !encode_projection(d, batch, 2 * qrow, s.hidden, w.q, view.x, qraw, err)) ||
@@ -277,6 +285,14 @@ bool qsa_write_blocks(const ModelShape &s, const QsaView &view, uint32_t &entrie
     if (!layouts(s, view, sp, err)) return false;
     auto *scratch = static_cast<uint8_t *>(view.scratch.buffer->contents()) + view.scratch.offset_bytes;
     const uint64_t pos = view.position;
+    if (view.kv_rows && qsa_selects(s, pos)) {
+        uint32_t bad = 0;
+        entries = kv_select_blocks(scratch + sp.lay.scores, static_cast<uint32_t>(pos + 1), s.index_budget,
+                                   scratch + sp.lay.blocks, sp.lay.max_entries, bad);
+        if (entries) return true;
+        const auto why = "indexer score " + std::to_string(bad) + " is not finite";
+        return refuse(err, "scores", why.c_str());
+    }
     std::vector<float> scores;
     if (qsa_selects(s, pos)) {
         scores.resize((pos + 1) / 4);
@@ -316,6 +332,7 @@ bool encode_qsa_attention(const Dispatcher &d, CommandBatch &batch, const ModelS
     if (entries == 0 || entries > lay.max_entries) return refuse(err, "blocks", "the block list is empty or longer than the context allows");
     const uint32_t hd = s.head_dim, qrow = s.heads * hd, kvrow = s.kv_heads * hd;
     const uint64_t cached = (view.position + 1) * kvrow * 2;
+    if (view.kv_rows && view.kv_position != view.position) return refuse(err, "kv", "QSA needs gathered rows");
     const DeviceSpan o = at(view.scratch, lay.o);
     const KernelBuffer args[9] = {
         kernel_arg(at(view.scratch, lay.q), uint64_t{qrow} * 2, false),
@@ -398,7 +415,9 @@ bool encode_parallel_qsa(const Dispatcher &d, CommandBatch &batch, const ModelSh
 bool encode_parallel_qsa_stage(const Dispatcher &d, CommandBatch &batch, const ModelShape &s, const QsaView &view,
                                const ParallelQsaSpans &v, ParallelQsaStage stage, ComputeError &err) {
     QsaStateLayout keep;
-    if (!qsa_state_layout(s, view.context, keep, err)) return false;
+    if (!qsa_state_layout(s, view.context, keep, err, view.kv_rows)) return false;
+    if (view.kv_rows && (view.kv_position != view.position || view.position >= view.kv_rows))
+        return refuse(err, "kv", "parallel QSA needs resident rows");
     const uint32_t cap = static_cast<uint32_t>(view.position / kQsaKeyBlock + 1);
     const uint32_t hd = s.head_dim, qrow = s.heads * hd, pairs = s.heads * cap;
     const uint64_t cached = (view.position + 1) * s.kv_heads * hd * 2;

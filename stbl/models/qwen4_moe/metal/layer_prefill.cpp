@@ -235,7 +235,11 @@ void LayerPrefill::dense(uint32_t first) {
             return d.encode_attention(layer, false, true, batch, err) && d.encode_exit(layer, false, batch, err);
         }, false, 2);
     }
-    if (s.qsa[layer]) fold_qsa_columns(s, d.qsa_view(layer), width);
+    if (s.qsa[layer]) {
+        if (d.config_.kv_trace) d.trace_selection("layer_prefill", layer);
+        d.commit_kv(layer, d.position_, width);
+        fold_qsa_columns(s, d.qsa_view(layer), width);
+    }
     if (layer == s.ple_layer) {
         PleView v;
         v.position = d.position_;
@@ -554,7 +558,10 @@ bool LayerPrefill::run(const int *tokens, uint32_t count, uint64_t budget, int &
                     dense(first);
                 }
                 d.position_ = base;
+                const auto read_before = d.config_.kv_trace ? cache_.stats().read_bytes : 0;
                 experts();
+                if (d.config_.kv_trace)
+                    d.config_.kv_trace->experts("layer_prefill_experts", base, read_before, cache_.stats().read_bytes);
                 // Reduction reads only span storage, independent of tile state.
                 constexpr uint32_t batch_rows = kForwardWidth * kMaxRoutedExperts;
                 for (uint32_t first = 0; first < n; first += batch_rows)
@@ -562,6 +569,7 @@ bool LayerPrefill::run(const int *tokens, uint32_t count, uint64_t budget, int &
             }
             d.position_ = base;
             const auto prediction = head(tokens, n, count == n, bounded);
+            if (d.config_.kv_trace) d.config_.kv_trace->event("commit", d.position_, n);
             ++stats.prefill_spans;
             if (count == n) next = prediction;
             tokens += n;

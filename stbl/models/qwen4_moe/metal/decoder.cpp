@@ -2,6 +2,7 @@
 #include "models/qwen4_moe/metal/forward_profile.h"
 #include "models/qwen4_moe/metal/prefill_trace.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include <algorithm>
@@ -134,6 +135,13 @@ bool Qwen4Decoder::open(const Dispatcher &dispatcher,
     }
     if (config.context == 0) return refuse(error, "a context of no positions");
     if (config.row_threads == 0) return refuse(error, "the row reader needs a thread");
+    if (config.kv.hot) {
+        // The window is first used at an eviction, perhaps thousands of tokens into a sequence.
+        if (config.kv.hot % 4) return refuse(error, "the tiered KV window must be a multiple of four positions");
+        if (config.kv.directory.empty()) return refuse(error, "the tiered KV window needs a scratch directory");
+        if (dispatcher.library_sha256(kTieredLibrary).empty())
+            return refuse(error, std::string("the tiered KV window needs the kernel library ") + kTieredLibrary);
+    }
 
     ComputeError cerr;
     LayerResidentOffsets resident;
@@ -203,6 +211,16 @@ bool Qwen4Decoder::open(const Dispatcher &dispatcher,
 
     r->routes_.resize(r->layers_ * stream.config().forward_width);
     r->qsa_entries_.resize(r->layers_);
+    r->bind_kv();
+    // The final row can attend to at most context - 1 committed positions.
+    // Draft projections beyond the main context never become committed.
+    if (r->kv_attention_ &&
+        !r->kv_attention_->prepare(dispatcher, s, (config.context - 1 - config.kv.hot) / 4, cerr))
+        return refuse(error, "the tiered KV workspace: " + cerr.format());
+    if (config.kv_trace) {
+        config.kv_trace->event("shape", 4ull * s.kv_heads * s.head_dim, s.index_budget / 4);
+        config.kv_trace->event("layers", std::count(s.qsa.begin(), s.qsa.end(), true), stream.config().include_mtp);
+    }
     // Include the store's content checks as well as its source identity. Paths
     // and context length may differ when the same checkpoint is reopened.
     const auto &catalog = store.catalog();
@@ -301,10 +319,12 @@ bool Qwen4Decoder::lay_out(std::string &error, bool mtp) {
     ComputeError cerr;
     const bool any_qsa = std::find(s.qsa.begin(), s.qsa.end(), true) != s.qsa.end();
     const bool any_gdn = std::find(s.qsa.begin(), s.qsa.end(), false) != s.qsa.end();
+    const bool tiered = config_.kv.hot && config_.kv.hot < config_.context;
     if (!hc_mix_layout(s, layout_.mix, cerr) || !ple_layout(s, layout_.ple, cerr) ||
         (any_gdn && (!gdn_layout(s, layout_.gdn, cerr) || !gdn_state_layout(s, layout_.gdn_state, cerr))) ||
-        (any_qsa && (!qsa_layout(s, config_.context, layout_.qsa, cerr) ||
-                     !qsa_state_layout(s, config_.context, layout_.qsa_state, cerr)))) {
+        (any_qsa && (!qsa_layout(s, config_.context, layout_.qsa, cerr, tiered) ||
+                     !qsa_state_layout(s, config_.context, layout_.qsa_state, cerr,
+                                       tiered ? KvCache::rows(config_.kv.hot) : 0)))) {
         return refuse(error, cerr.format());
     }
     const uint32_t width = stream_.config().forward_width;
@@ -313,7 +333,7 @@ bool Qwen4Decoder::lay_out(std::string &error, bool mtp) {
     QsaLayout qsa;
     if (!ple_columns_layout(s, ple, cerr) ||
         (any_gdn && !gdn_columns_layout(s, gdn, cerr)) ||
-        (any_qsa && !qsa_columns_layout(s, config_.context, qsa, cerr))) return refuse(error, cerr.format());
+        (any_qsa && !qsa_columns_layout(s, config_.context, qsa, cerr, tiered))) return refuse(error, cerr.format());
     uint64_t next = 0;
     const auto take = [&](uint64_t bytes) {
         const uint64_t offset = next;
@@ -368,6 +388,49 @@ bool Qwen4Decoder::lay_out(std::string &error, bool mtp) {
     return true;
 }
 
+void Qwen4Decoder::bind_kv(std::shared_ptr<KvAttention> workspace) {
+    if (!config_.kv.hot || config_.kv.hot >= config_.context) return;
+    const auto &s = shape();
+    const auto &q = layout_.qsa_state;
+    kv_attention_ = workspace ? std::move(workspace) : std::make_shared<KvAttention>();
+    kv_.resize(layers_);
+    for (uint32_t i = 0; i < layers_; ++i) {
+        if (!s.qsa[i]) continue;
+        auto *base = static_cast<uint8_t *>(state_.contents()) + layout_.state[i];
+        kv_[i] = std::make_unique<KvCache>(config_.kv, config_.context, size_t{s.kv_heads} * s.head_dim * 2,
+                                           base + q.keys, base + q.values, config_.kv_trace != nullptr);
+    }
+}
+
+std::array<uint64_t, 8> Qwen4Decoder::kv_stats() const {
+    std::array<uint64_t, 8> out{config_.kv.hot};
+    const auto add = [&](const Qwen4Decoder &d) {
+        const auto &s = d.shape();
+        const auto rows = d.kv_.empty() ? d.config_.context : KvCache::rows(d.config_.kv.hot);
+        out[4] += rows * s.kv_heads * s.head_dim * 4 * std::count(s.qsa.begin(), s.qsa.end(), true);
+        if (d.kv_attention_) out[5] = d.kv_attention_->bytes();
+        for (const auto &kv : d.kv_) {
+            if (!kv) continue;
+            out[1] += kv->cold();
+            out[2] += kv->reads();
+            out[3] += kv->writes();
+            out[6] += kv->read_ns();
+            out[7] += kv->write_ns();
+        }
+    };
+    add(*this);
+    if (mtp_) add(mtp_->layer_);
+    return out;
+}
+
+void Qwen4Decoder::reset_kv() {
+    for (const auto &kv : kv_) if (kv) kv->reset();
+}
+
+void Qwen4Decoder::commit_kv(uint32_t layer, uint64_t first, uint32_t keep) {
+    if (!kv_.empty() && kv_[layer]) kv_[layer]->commit(first, keep);
+}
+
 void Qwen4Decoder::abandon_rows(uint64_t ticket) {
     if (rows_->cancel(ticket, 0) == engine::RowWait::kTimedOut) late_rows_.push_back(ticket);
 }
@@ -395,6 +458,7 @@ void Qwen4Decoder::restart() {
     }
     const ModelShape &s = weights_.shape;
     uint8_t *state = static_cast<uint8_t *>(state_.contents());
+    reset_kv();
     // The QSA caches are written before they are read. The recurrent states, the convolution
     // histories and the n-gram ring are read from the first position on.
     for (uint32_t i = 0; i < layers_; ++i) {
@@ -405,6 +469,7 @@ void Qwen4Decoder::restart() {
     history_.clear();
     columns_ = pending_ = 0;
     reversible_ = false;
+    trace_new_sequence("reset");
 }
 
 void Qwen4Decoder::attach_mtp(std::unique_ptr<MtpDecoder> mtp, bool norm_per_stream) {
@@ -412,10 +477,24 @@ void Qwen4Decoder::attach_mtp(std::unique_ptr<MtpDecoder> mtp, bool norm_per_str
     session_layout_ = norm_per_stream ? 3 : 2;
 }
 
+void Qwen4Decoder::session_kv(engine::SessionState &file, uint32_t layer, size_t positions) const {
+    const auto &s = shape();
+    const auto &q = layout_.qsa_state;
+    auto *base = static_cast<uint8_t *>(state_.contents()) + layout_.state[layer];
+    if (!kv_.empty()) kv_[layer]->session(file, positions);
+    else {
+        const auto bytes = positions * s.kv_heads * s.head_dim * 2;
+        file.add(base + q.keys, bytes);
+        file.add(base + q.values, bytes);
+    }
+    // Only the partial group's projections survive. Older rows are pooled.
+    file.add(base + q.ring, (positions % s.index_ratio) * (s.index_heads + 1) * s.index_dim * 2);
+    file.add(base + q.pooled, (positions / s.index_ratio) * s.index_dim * 2);
+}
+
 engine::SessionState Qwen4Decoder::session(size_t positions) const {
     if (failed_ || !lease_.empty()) throw std::runtime_error("decoder is not idle or failed during a step");
     const auto &s = shape();
-    const auto &q = layout_.qsa_state;
     auto *base = static_cast<uint8_t *>(state_.contents());
     engine::SessionState file(session_layout_, model_id_);
     for (uint32_t i = 0; i < layers_; ++i) {
@@ -424,13 +503,7 @@ engine::SessionState Qwen4Decoder::session(size_t positions) const {
             file.add(layer, layout_.gdn_state.total_bytes);
             continue;
         }
-        const size_t kv = positions * s.kv_heads * s.head_dim * 2;
-        file.add(layer + q.keys, kv);
-        file.add(layer + q.values, kv);
-        // Only the partial group's index projections survive. Older rows
-        // are pooled, and unused slots may still contain a previous session.
-        file.add(layer + q.ring, (positions % s.index_ratio) * (s.index_heads + 1) * s.index_dim * 2);
-        file.add(layer + q.pooled, (positions / s.index_ratio) * s.index_dim * 2);
+        session_kv(file, i, positions);
     }
     file.add(base + layout_.ple_ring, ple_ring_bytes(s));
     if (mtp_) mtp_->session(file, positions);
@@ -457,6 +530,7 @@ void Qwen4Decoder::load_state(const void *src, size_t length) {
     columns_ = pending_ = 0;
     reversible_ = false;
     position_ = pos;
+    trace_new_sequence("load");
 }
 
 bool Qwen4Decoder::encode_routed(uint32_t layer, CommandBatch &batch, ComputeError &err) {
@@ -535,13 +609,45 @@ bool Qwen4Decoder::encode_entry(uint32_t layer, CommandBatch &batch, ComputeErro
     return columns_ ? encode_hc_mix_columns(disp_, batch, s, m, columns_, err) : encode_hc_mix(disp_, batch, s, m, err);
 }
 
-QsaView Qwen4Decoder::qsa_view(uint32_t layer) const {
+QsaView Qwen4Decoder::qsa_view(uint32_t layer, uint64_t position) const {
     const LayerArea &a = layout_.layers[layer];
     QsaView v;
     v.weights = layer_weights_[layer].qsa;
     v.x = at(a.attn.x), v.state = {&state_, layout_.state[layer]}, v.scratch = at(a.body), v.out = at(a.att);
-    v.position = position_, v.context = config_.context;
+    v.position = position, v.context = config_.context;
+    if (!kv_.empty()) {
+        v.kv_rows = KvCache::rows(config_.kv.hot);
+        v.kv_position = kv_[layer]->offset(position);
+    }
     return v;
+}
+
+void Qwen4Decoder::trace_selection(const char *phase, uint32_t layer) const {
+    const auto *scratch = static_cast<const uint8_t *>(work_.contents()) + layout_.layers[layer].body;
+    const auto width = columns_ ? columns_ : 1;
+    for (uint32_t i = 0; i < width; ++i) {
+        const auto at = qsa_blocks_offset(layout_.qsa, columns_ != 0, i);
+        config_.kv_trace->selection(phase, layer, position_ + i, i, width,
+                                    reinterpret_cast<const uint32_t *>(scratch + at), qsa_entries_[layer][i]);
+    }
+}
+
+void Qwen4Decoder::trace_new_sequence(const char *event) {
+    if (!config_.kv_trace) return;
+    try {
+        config_.kv_trace->event(event, position_, 0);
+    } catch (const std::exception &e) {
+        fprintf(stderr, "stbl: the KV trace is incomplete and stops here: %s\n", e.what());
+        config_.kv_trace.reset();
+        if (mtp_) mtp_->layer_.config_.kv_trace.reset();
+    }
+}
+
+bool Qwen4Decoder::encode_selected(uint32_t layer, const QsaView &v, CommandBatch &batch, ComputeError &err) {
+    const auto *counts = qsa_entries_[layer].data();
+    if (gather_kv(layer)) return kv_attention_->encode(disp_, batch, shape(), v, *kv_[layer], columns_, counts, err);
+    if (columns_) return encode_qsa_attention_columns(disp_, batch, shape(), v, columns_, counts, err);
+    return encode_qsa_attention(disp_, batch, shape(), v, counts[0], err);
 }
 
 bool Qwen4Decoder::read_parallel_blocks(uint32_t layer, uint32_t count, std::string &why) {
@@ -575,14 +681,14 @@ bool Qwen4Decoder::encode_attention(uint32_t layer, bool front, bool back, Comma
         if (front && !encode_qsa_front_columns(disp_, batch, s, v, columns_, err)) return false;
         if (!back) return true;
         if (parallel) return encode_parallel_qsa_columns(disp_, batch, s, v, columns_, at(layout_.qsa_workspace), err);
-        return encode_qsa_attention_columns(disp_, batch, s, v, columns_, qsa_entries_[layer].data(), err);
+        return encode_selected(layer, v, batch, err);
     }
     if (front && !encode_qsa_front(disp_, batch, s, v, err)) return false;
     if (!back) return true;
     if (parallel) return encode_parallel_qsa(disp_, batch, s, v, at(layout_.qsa_workspace), err);
     // A split submission already has the list written by the host.
     if (front && !qsa_write_blocks(s, v, qsa_entries_[layer][0], err)) return false;
-    return encode_qsa_attention(disp_, batch, s, v, qsa_entries_[layer][0], err);
+    return encode_selected(layer, v, batch, err);
 }
 
 bool Qwen4Decoder::encode_exit(uint32_t layer, bool project_next, CommandBatch &batch, ComputeError &err) const {
@@ -818,6 +924,8 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
     columns_ = columns ? count : 0;
     pending_ = 0;
     cache::ExpertCache &slots_cache = stream_.cache();
+    const uint64_t read_before = config_.kv_trace ? slots_cache.stats().read_bytes : 0;
+    const char *phase = trace_feed_ ? trace_feed_ : prefix ? "prefill" : columns ? "verify" : "main";
     uint8_t *work = static_cast<uint8_t *>(work_.contents());
     const uint64_t vec = uint64_t{s.hidden} * 2;
 
@@ -875,7 +983,10 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
         if (layer == s.ple_layer && !await_rows(tickets.ngram, layer)) return false;
         const LayerArea &a = layout_.layers[layer];
         const bool parallel = parallel_qsa(layer, position_, count);
-        const bool split = s.qsa[layer] && qsa_selects(s, position_ + count - 1) && !parallel;
+        // Even a dense query can need cold rows with a tiny window. Keep
+        // the gather out of the previous layer's retryable expert batch.
+        const bool split = s.qsa[layer] && !parallel &&
+                           (qsa_selects(s, position_ + count - 1) || (layer && gather_kv(layer)));
         const uint32_t round = slots_cache.config().prefetch_round;
         const bool fill = config_.prefetch_on_fill && !guess_ && layer + 1 < layers_ &&
                           slots_cache.free_slots() >= round;
@@ -911,6 +1022,7 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
             };
             if (!submit(layer, 2, false, second, report, error)) return false;
         }
+        if (config_.kv_trace && s.qsa[layer]) trace_selection(phase, layer);
 
         start = Clock::now();
         const uint16_t *logits = reinterpret_cast<const uint16_t *>(work + (columns ? a.shared : a.moe) + layout_.moe.logits_bf16);
@@ -980,6 +1092,10 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
         }
     }
 
+    if (config_.kv_trace) {
+        const auto event = std::string(phase) + "_experts";
+        config_.kv_trace->experts(event.c_str(), position_, read_before, slots_cache.stats().read_bytes);
+    }
     if (prefix && !prefix->checked_) {
         const auto start = Clock::now();
         prefix->bounded_ = bounded_head();

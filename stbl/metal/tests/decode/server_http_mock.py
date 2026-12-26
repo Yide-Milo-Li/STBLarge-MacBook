@@ -48,6 +48,10 @@ class Library(ServerLibrary):
         # Different histories of the same length must affect the next token.
         return 4 + zlib.crc32(bytes([*self.fed, token])) % 50
 
+    def do_metal_kv_stats(self, *args):
+        # This stand-in exercises the server's file transfers only.
+        raise AssertionError("the HTTP stand-in cannot measure decoder KV reads")
+
     def feed(self, token):
         if not self.keys:
             self.keys.extend([5, (2 << 32) | 7])

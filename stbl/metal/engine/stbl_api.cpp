@@ -20,6 +20,11 @@
 // STBL_METAL_ROOT. STBL_METAL_PREFETCH_FILL=1 allows the next layer's
 // predicted experts to occupy free cache slots. It can increase I/O.
 //
+// STBL_METAL_KV_HOT=N keeps the attention keys and values of the last N positions in memory, a multiple
+// of four, and spills older ones to private unlinked files in STBL_METAL_KV_DIR (TMPDIR or /tmp by
+// default). The output does not change. 0, the default, and N at or above ctx keep them all resident.
+// STBL_METAL_KV_TRACE=FILE records the selected groups for docs/metal/kv-replay.md.
+//
 // STBL_DUMP=FILE and STBL_DUMP_ROUTES=FILE write what the CUDA engine writes under those names for
 // this model: after every layer of every position the four streams as FP32 (hc x dim), and the
 // layer's routed experts as int32 in rank order.
@@ -31,8 +36,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <charconv>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -128,9 +136,29 @@ VerifyPrice measure_price(stbl_model *m) {
     return draft_bytes(s, m->stream->catalog().slot_bytes(), rows).price(head->bytes() / seconds);
 }
 
+KvSettings kv_settings() {
+    KvSettings kv;
+    const char *value = getenv("STBL_METAL_KV_HOT");
+    if (!value || !*value || !strcmp(value, "0")) return kv;
+    const auto *end = value + strlen(value);
+    const auto result = std::from_chars(value, end, kv.hot);
+    if (result.ec != std::errc{} || result.ptr != end || !kv.hot || kv.hot % 4 || kv.hot > (1u << 30))
+        throw std::invalid_argument("STBL_METAL_KV_HOT must be 0 or a multiple of four up to 2^30");
+    const char *dir = getenv("STBL_METAL_KV_DIR");
+    if (!dir || !*dir) dir = getenv("TMPDIR");
+    // The first eviction opens it, perhaps after the caller has changed directories.
+    char path[PATH_MAX];
+    struct stat st;
+    if (!realpath(dir && *dir ? dir : "/tmp", path) || stat(path, &st) || !S_ISDIR(st.st_mode) || access(path, W_OK | X_OK))
+        throw std::invalid_argument("STBL_METAL_KV_DIR must name a writable scratch directory");
+    kv.directory = path;
+    return kv;
+}
+
 void open_model(stbl_model *m, const char *path, int ctx, int expert_slots) {
     if (!path || !path[0]) throw std::runtime_error("no checkpoint directory");
     if (ctx < 1) throw std::runtime_error("bad context");
+    const auto kv = kv_settings();
     const char *fill = getenv("STBL_METAL_PREFETCH_FILL");
     if (fill && *fill && strcmp(fill, "0") && strcmp(fill, "1"))
         throw std::runtime_error("STBL_METAL_PREFETCH_FILL must be 0 or 1");
@@ -165,6 +193,8 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots) {
                                 root + "/models/qwen4_moe/metal/kernels_qwen4.metal", drafts, err)) {
         throw std::runtime_error("the Metal kernels under " + root + ": " + err.format());
     }
+    if (kv.hot && !m->disp->load_library(kTieredLibrary, root + "/models/qwen4_moe/metal/kernels_qwen4_tiered.metal", err))
+        throw std::runtime_error("tiered KV shader: " + err.format());
 
     weights::Error werr;
     DecodeWeights staged;
@@ -199,6 +229,15 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots) {
         throw std::runtime_error("staging the weights: " + err.format());
     }
     const ModelShape &s = staged.shape;
+    if (kv.hot && static_cast<uint32_t>(ctx) > kv.hot) {
+        const uint64_t groups = (static_cast<uint32_t>(ctx) - kv.hot) / 4;
+        const auto layers = std::count(s.qsa.begin(), s.qsa.end(), true) + drafts;
+        const uint64_t bytes = groups * (16ull * s.kv_heads * s.head_dim + sizeof(uint32_t)) * layers;
+        struct statvfs fs;
+        if (statvfs(kv.directory.c_str(), &fs) || !fs.f_frsize ||
+            (bytes && fs.f_bavail < (bytes - 1) / fs.f_frsize + 1))
+            throw std::runtime_error("STBL_METAL_KV_DIR lacks space for the requested context");
+    }
     m->ctx = ctx;
     m->vocab = static_cast<int>(s.vocab);
 
@@ -232,6 +271,9 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots) {
 
     Qwen4DecoderConfig config;
     config.context = static_cast<uint64_t>(ctx);
+    config.kv = kv;
+    if (const char *trace = getenv("STBL_METAL_KV_TRACE"); trace && *trace)
+        config.kv_trace = std::make_shared<KvTrace>(trace);
     config.prefetch_on_fill = prefetch_on_fill;
     config.gate_up_variant = probe.gate_up_variant;
     config.down_variant = probe.down_variant;
@@ -266,6 +308,12 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots) {
     if (dump && dump[0] && !(m->dump = fopen(dump, "wb"))) throw std::runtime_error("cannot open STBL_DUMP");
     const char *routes = getenv("STBL_DUMP_ROUTES");
     if (routes && routes[0] && !(m->dump_routes = fopen(routes, "wb"))) throw std::runtime_error("cannot open STBL_DUMP_ROUTES");
+    if (kv.hot) {
+        const auto stats = m->decoder->kv_stats();
+        fprintf(stderr, "stbl: KV window %u tokens, ctx %d, %.2f MiB keys and values, %.2f MiB staging, %s\n",
+                kv.hot, ctx, stats[4] / 1048576.0, stats[5] / 1048576.0,
+                kv.hot < static_cast<uint32_t>(ctx) ? "tiered" : "fully resident");
+    }
 }
 
 float bf16_value(uint16_t word) {
@@ -311,6 +359,8 @@ void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, 
     }
     const auto budget = feed == Feed::Prefill && n > int(kForwardWidth) && !m->dump && !m->dump_routes
                             ? layer_prefill_budget() : 0;
+    if (m->decoder->config().kv_trace)
+        m->decoder->trace_feed(feed == Feed::Prefill ? "prefill" : feed == Feed::Verify ? "verify" : "main");
     const bool verified = feed == Feed::Verify && size_t(n) == m->proposed.size() &&
                           std::equal(m->proposed.begin(), m->proposed.end(), tokens);
     m->proposed.clear();
@@ -465,6 +515,19 @@ stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, in
 }
 
 void stbl_close(stbl_model *m) { delete m; }
+
+// Capacity in tokens, live cold groups, attention reads, published writes,
+// allocated K/V bytes and shared staging bytes. A group contains four rows.
+// Two optional words give cumulative store read and write times in nanoseconds
+// for a model opened with selection tracing. Snapshot exports are excluded.
+int stbl_metal_kv_stats(stbl_model *m, uint64_t *out, size_t count) {
+    return guarded(m, [&] {
+        const auto stats = m->decoder->kv_stats();
+        if (!out || count < 6) throw std::invalid_argument("KV statistics need at least six words");
+        std::copy_n(stats.begin(), std::min(count, stats.size()), out);
+        return 0;
+    });
+}
 
 int stbl_step(stbl_model *m, int token, float *logits) {
     return guarded(m, [&] {

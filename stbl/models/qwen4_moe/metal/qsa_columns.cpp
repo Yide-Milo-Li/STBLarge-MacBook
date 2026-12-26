@@ -29,8 +29,8 @@ struct Layouts {
     uint64_t selection_stride() const { return step.o - step.scores; }
 };
 
-bool scratch_layout(const ModelShape &s, uint64_t context, Layouts &l, ComputeError &err) {
-    if (!qsa_layout(s, context, l.step, err)) return false;
+bool scratch_layout(const ModelShape &s, uint64_t context, Layouts &l, ComputeError &err, bool tiered) {
+    if (!qsa_layout(s, context, l.step, err, tiered)) return false;
     const auto &one = l.step;
     auto &a = l.columns;
     a = one;
@@ -56,13 +56,18 @@ bool scratch_layout(const ModelShape &s, uint64_t context, Layouts &l, ComputeEr
 }
 
 bool layouts(const ModelShape &s, const QsaView &v, uint32_t columns, Layouts &l, ComputeError &err) {
-    if (!scratch_layout(s, v.context, l, err) || !qsa_state_layout(s, v.context, l.state, err)) return false;
+    if (!scratch_layout(s, v.context, l, err, v.kv_rows != 0) ||
+        !qsa_state_layout(s, v.context, l.state, err, v.kv_rows)) return false;
     if (!columns || columns > kForwardWidth) {
         err = {"columns", "QSA needs 1..8 positions"};
         return false;
     }
     if (v.position >= v.context || columns > v.context - v.position) {
         err = {"context", "QSA columns extend beyond the context"};
+        return false;
+    }
+    if (v.kv_rows && (v.kv_position >= v.kv_rows || columns > v.kv_rows - v.kv_position)) {
+        err = {"kv", "QSA columns extend beyond the hot cache"};
         return false;
     }
     const BufferSlice scratch = kernel_arg(v.scratch, l.columns.total_bytes, true).slice;
@@ -94,6 +99,7 @@ struct ParallelPart {
 QsaView column_view(const QsaView &v, const Layouts &l, uint32_t i) {
     QsaView row = v;
     row.position += i;
+    row.kv_position += i;
     row.scratch = at(v.scratch, l.columns.scores - l.step.scores + i * l.selection_stride());
     return row;
 }
@@ -118,9 +124,9 @@ bool norm_rope(const Dispatcher &d, CommandBatch &batch, const ModelShape &s, ui
 
 }  // namespace
 
-bool qsa_columns_layout(const ModelShape &s, uint64_t context, QsaLayout &out, ComputeError &err) {
+bool qsa_columns_layout(const ModelShape &s, uint64_t context, QsaLayout &out, ComputeError &err, bool tiered) {
     Layouts l;
-    const bool ok = scratch_layout(s, context, l, err);
+    const bool ok = scratch_layout(s, context, l, err, tiered);
     out = l.columns;
     return ok;
 }
@@ -139,7 +145,7 @@ bool encode_qsa_front_columns(const Dispatcher &d, CommandBatch &batch, const Mo
     const uint32_t hd = s.head_dim, id = s.index_dim, qrow = s.heads * hd, kvrow = s.kv_heads * hd;
     const uint64_t slot = uint64_t{slot_words(s)} * 2;
     const DeviceSpan pending = at(v.scratch, a.total_bytes - kForwardWidth * slot);
-    const DeviceSpan values = at(v.state, l.state.values + v.position * kvrow * 2);
+    const DeviceSpan values = at(v.state, l.state.values + v.write_row() * kvrow * 2);
     const auto project = [&](uint32_t rows, DeviceSpan weights, DeviceSpan out) {
         return encode_projection_columns(d, batch, {rows, s.hidden, weights, v.x, out, {}}, columns, err);
     };
@@ -155,7 +161,7 @@ bool encode_qsa_front_columns(const Dispatcher &d, CommandBatch &batch, const Mo
         const DeviceSpan rope = at(v.scratch, a.rope + i * 2 * a.rope_stride);
         const DeviceSpan inv = at(v.scratch, a.inv_rms + i * (l.step.scores - l.step.inv_rms));
         const DeviceSpan iq = at(v.scratch, a.iq + i * s.index_heads * id * 2);
-        const DeviceSpan key = at(v.state, l.state.keys + pos * kvrow * 2);
+        const DeviceSpan key = at(v.state, l.state.keys + (v.write_row() + i) * kvrow * 2);
         qsa_rope_row(s, pos, reinterpret_cast<uint16_t *>(data(rope)));
         if ((query && !norm_rope(d, batch, s, s.heads, hd, at(v.scratch, a.qraw + i * qrow * 4), 2 * hd, w.q_norm, rope,
                                  at(v.scratch, a.q + i * qrow * 2), inv, err)) ||
@@ -219,6 +225,10 @@ bool encode_qsa_attention_columns(const Dispatcher &d, CommandBatch &batch, cons
         err = {"overlap", "QSA output overlaps state or scratch"};
         return false;
     }
+    if (v.kv_rows && v.kv_position != v.position) {
+        err = {"kv", "QSA columns need gathered rows"};
+        return false;
+    }
     const uint32_t hd = s.head_dim, qrow = s.heads * hd, kvrow = s.kv_heads * hd;
     const DeviceSpan o = at(v.scratch, a.o);
     for (uint32_t i = 0; i < columns; ++i) {
@@ -226,7 +236,7 @@ bool encode_qsa_attention_columns(const Dispatcher &d, CommandBatch &batch, cons
         row.position = v.position + i;
         row.scratch = at(v.scratch, a.scores - l.step.scores + i * l.selection_stride());
         const uint32_t entries = counts[i];
-        if (!entries || entries > row.position / kQsaKeyBlock + 1) {
+        if (!entries || entries > row.position / kQsaKeyBlock + 1 || entries > l.step.max_entries) {
             err = {"entries", "invalid QSA column block count"};
             return false;
         }

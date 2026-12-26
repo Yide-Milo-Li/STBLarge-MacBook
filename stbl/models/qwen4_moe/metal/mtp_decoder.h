@@ -37,6 +37,7 @@ public:
     void loaded(size_t positions);
 
 private:
+    friend class Qwen4Decoder;
     bool encode_mtp_step(stbl::metal::compute::CommandBatch &batch, QsaFront mode,
                          stbl::metal::compute::ComputeError &err);
     void read_embeddings(const int64_t *tokens, uint32_t count);

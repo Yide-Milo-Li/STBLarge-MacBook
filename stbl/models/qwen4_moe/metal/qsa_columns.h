@@ -7,7 +7,7 @@ namespace stbl::models::qwen4_moe::metal {
 // Space for eight columns and the indexer's pending rows. The state still uses
 // qsa_state_layout. The attention dispatches share one set of FP32 traces.
 bool qsa_columns_layout(const ModelShape &shape, uint64_t context, QsaLayout &out,
-                        stbl::metal::compute::ComputeError &err);
+                        stbl::metal::compute::ComputeError &err, bool tiered = false);
 
 // x and out contain contiguous vectors starting at view.position. The host reads the
 // committed partial group and writes rotary rows, so the ring and scratch must be idle.
