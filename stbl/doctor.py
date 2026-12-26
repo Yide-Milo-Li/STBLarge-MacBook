@@ -103,6 +103,9 @@ class Host:
             return str(e)
         return None if r.returncode == 0 else (r.stderr.strip().splitlines() or [f"exit status {r.returncode}"])[-1]
 
+    def mac_memory(self):
+        return backends.mac_memory()
+
     def cuda_driver(self):
         """The CUDA version the driver supports (cuDriverGetVersion: 13000 = 13.0), or None."""
         try:
@@ -113,7 +116,7 @@ class Host:
 
     def lib_error(self, lib):
         try:
-            ctypes.CDLL(lib)
+            backends.load_library(lib)
             return None
         except OSError as e:
             return str(e)
@@ -165,6 +168,7 @@ class Host:
 class Doctor:
     def __init__(self, host):
         self.h, self.rows = host, []
+        self.metal = False
         self.container = any(os.path.exists(host.path(p)) for p in ("/.dockerenv", "/run/.containerenv"))
 
     def add(self, status, name, now, fix=None, why=None):
@@ -283,17 +287,22 @@ class Doctor:
     def engine(self, model=None):
         """The picked backend's GPU line and machine checks (its row's doctor; none picked: those of the backends whose device
         is here, else of the first), then which engine library run and serve use (backends.pick) and whether it loads."""
-        p = backends.pick(model=model, env=self.h.env, where=self.h.where, system=self.h.system()[0], probe=self.h.probe, look=True)
+        p = backends.pick(model=model, env=self.h.env, where=self.h.where, system=self.h.system()[0], probe=self.h.probe, look=True,
+                          any_model=model is None)
+        self.metal = backends.METAL in p.rows and p.runs(backends.METAL)  # built or not: without the stores there is no load
         for b in [p.row] if p.row else [b for b in p.rows if p.hw(b)[0]] or p.rows[:1]:
             b["doctor"](self)
         if not p.lib:
             return self.add("FAIL", "engine", p.summary() + (f". {p.stop}" if p.stop else ""), p.fixes(), "stbl/backends.py")
         self.add("ok", "engine", p.summary())
-        lib, build = p.lib, p.row["build"].format(stbl=p.where)
+        lib, build = p.lib, p.build(p.row) if self.metal else p.row["build"].format(stbl=p.where)
         e = self.h.lib_error(lib)
         if e:
             return self.add("FAIL", "engine library", f"{lib} does not load ({e})", f"{build} (on this machine)", "stbl/backends.py: check")
         self.add("ok", "engine library", lib)
+        if self.metal:
+            problem = backends.shader_error(lib, self.h.env)
+            self.add("FAIL" if problem else "ok", "Metal shaders", problem or "kernel sources found")
 
     def memory(self):
         kv = {}
@@ -359,7 +368,8 @@ class Doctor:
             self.add("FAIL", "python", f"{'.'.join(map(str, v))}", "Python 3.12 or later", "pyproject.toml: requires-python >= 3.12")
         root = os.path.dirname(HERE)
         try:
-            reqs = [ln.strip() for ln in open(os.path.join(root, "requirements.txt")) if ln.strip() and not ln.startswith("#")]
+            with open(os.path.join(root, "requirements.txt")) as f:
+                reqs = [ln.strip() for ln in f if ln.strip() and not ln.startswith("#")]
         except OSError:
             reqs = []
         try:
@@ -437,8 +447,10 @@ class Doctor:
         import cli
         import model_registry
         path = os.path.expanduser(model)
+        on_metal = self.h.system()[0] == backends.METAL["system"]
         if not os.path.isdir(path) and not model.startswith((".", "/", "~")) and model.count("/") == 1:
-            found = cli.locate(model, None)
+            metal = on_metal and model_registry.by_repo(model)[0] in backends.METAL["models"]
+            found = cli.locate(model, None, metal=True) if metal else cli.locate(model, None)
             if not found[0]:
                 return self.add("FAIL", "model", f"{model} is not here whole (looked in {', '.join(found[1])})",
                                 f"stblarge run {model} (downloads it; a stopped download resumes)"), None
@@ -453,6 +465,9 @@ class Doctor:
             v = model_registry.entry(t, path)
         except SystemExit as e:
             return self.add("FAIL", "model", str(e)), None
+        other = cli.other_revision(path, v) if on_metal and t in backends.METAL["models"] else None
+        if other:
+            return self.add("FAIL", "model", f"{path} {other}", f"stblarge run {v['repo']} (uses a copy of that revision, or downloads one)"), None
         miss = cli.missing_files(path)
         if miss:
             return self.add("FAIL", "model", f"{path} lacks {len(miss)} files: {', '.join(miss[:4])}" + (" ..." if len(miss) > 4 else ""),
@@ -462,7 +477,12 @@ class Doctor:
         if cut:
             return self.add("FAIL", "model", f"{len(cut)} shards end early: {'; '.join(cut[:3])}",
                             "download those files again (a stopped download leaves them short)"), None
-        self.add("ok", "model", f"{t} at {path}: {len(shards)} shards whole (their headers' sizes)")
+        whole = f"{t} at {path}: {len(shards)} shards whole (their headers' sizes)"
+        doubt = cli.unconfirmed_revision(path, v) if on_metal and t in backends.METAL["models"] else None
+        if doubt:  # its copies are still looked at: settling the revision leaves files that match as they are
+            self.add("FAIL", "model", f"{whole}. {doubt[0]}", doubt[1])
+        else:
+            self.add("ok", "model", whole)
         return path, (t, v, shards)
 
     def copies(self, path, t, v):
@@ -471,7 +491,7 @@ class Doctor:
         if not steps:
             return self.add("ok", "copies", f"{t} reads its checkpoint as is")
         ckpt = os.path.abspath(path).rstrip("/")
-        state = cli.copies_state(ckpt, steps)
+        state = cli.copies_state(ckpt, steps, metal=self.metal)
         stale = [s for s, st, _ in state if st == "stale" and not cli._elsewhere(s)]
         todo = [s for s, st, _ in state if st == "to do" and not cli._elsewhere(s)]
         made = [s["name"] for s, st, _ in state if st == "done"]
@@ -480,9 +500,15 @@ class Doctor:
         if todo and not stale:  # another stblarge making them: its lock held (tried, not kept)
             fd = cli.try_lock(ckpt)
             busy = cli.progress(ckpt, todo) if fd is None else os.close(fd)
-        slow = cli.slow_reasons(ckpt, state, free, path, None, busy, self.h.writable)
+        slow = cli.slow_reasons(ckpt, state, free, path, None, busy, self.h.writable, metal=self.metal)
         if not todo and not slow:
             return self.add("ok", "copies", f"made: {', '.join(made)}")
+        if self.metal:
+            if slow:
+                return self.add("FAIL", "copies", "Metal requires both stores. " + "; ".join(w for w, _ in slow),
+                                "; ".join(h.replace("the same command", f"stblarge run {path}") for _, h in slow))
+            return self.add("note", "copies", f"run and serve prepare {cli._copies(todo)} before loading",
+                            cli.again("convert", path, None))
         now = []
         if todo:
             need, gb = cli.space_gb(todo)
@@ -547,7 +573,8 @@ class Doctor:
                 drive = f"{os.major(d)}:{os.minor(d)}"
             except OSError:
                 pass
-        self.calibration(drive)
+        if linux:
+            self.calibration(drive)
         return self.rows
 
 

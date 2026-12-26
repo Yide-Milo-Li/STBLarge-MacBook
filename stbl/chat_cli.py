@@ -205,11 +205,11 @@ class Pictures:
     """The images of a message (ollama run's file paths in the prompt). On a model that takes images (model_registry.images_refused
     None) each named file with an image extension whose header is a PNG's, JPEG's, GIF's or WebP's goes with the message as a data
     URL image part, the parts before the text and the paths taken out of it; it is refused with serve's words for an image serve
-    would refuse before decoding it (its size, its pixels). Everything else stays text; on a model that takes none the text goes
-    as typed."""
+    would refuse before decoding it (its size, its pixels). Everything else stays text; on a model that takes none, or an engine
+    library that takes none (no_images: backends.no_images), the text goes as typed."""
 
-    def __init__(self, ckpt):
-        self.why = model_registry.images_refused(ckpt)
+    def __init__(self, ckpt, no_images=None):
+        self.why = no_images or model_registry.images_refused(ckpt)
         if self.why is None:
             try:
                 vm = model_registry.vision_module(ckpt)
@@ -483,7 +483,7 @@ class Chat:
         self.pos = 0  # tokens of the conversation in the engine after the last turn (st["pos"])
         self.armed = False  # the last key at the prompt (or the one that stopped the last answer) was Ctrl+C
         self.rl = None
-        self.pics = Pictures(ckpt)
+        self.pics = Pictures(ckpt, getattr(a, "no_images", None))
         self.extra = list(getattr(a, "image", None) or [])  # --image's parts: with the first message sent
         self.startup = getattr(a, "startup_s", None)  # the load's seconds (cli.py), for --verbose's line after the first answer
 

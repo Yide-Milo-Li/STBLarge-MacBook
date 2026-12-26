@@ -499,6 +499,7 @@ def main():
     ap.add_argument("--model", default=CKPT, help=f"official checkpoint directory (default: STBL_OFFICIAL or {CKPT})")
     a = ap.parse_args()
     use_model(a.model)
+    limits = backends.given_limits(a.reserve, a.mode)  # before the defaults set below
     apply_reserve(a.reserve, a.mode, a.ctx)
     auto = a.conf == "auto"
     a.conf = 0.0 if auto else float(a.conf)
@@ -540,7 +541,9 @@ def main():
         messages = ([{"role": "system", "content": a.system}] if a.system else []) + [{"role": "user", "content": a.prompt}]
         ids = fmt.encode_ids(messages, "chat", tok)
 
-    lib = ctypes.CDLL(backends.choose(model=CKPT))  # (STBL_BACKEND names one)
+    path = backends.choose(model=CKPT)  # (STBL_BACKEND names one)
+    backends.refuse_limits(path, None, limits, "--experts N sets its size in experts")
+    lib = ctypes.CDLL(path)
     lib.stbl_open.restype = ctypes.c_void_p
     lib.stbl_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
     lib.stbl_step.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
@@ -741,10 +744,15 @@ def main():
             print(f"stbl: dsguess top {os.environ['STBL_DSGUESS']} layers {a0}-{min(a0 + 10, nl) - 1}: draft guesses {t[0]}, routed {t[1]}"
                   f" ({t[1] / max(t[0], 1):.0%}), covering {t[1] / max(t[2], 1):.0%} of {t[2]} routed; stale guesses {t[3]},"
                   f" routed {t[4]} ({t[4] / max(t[3], 1):.0%}); either covers {t[5] / max(t[2], 1):.0%}", flush=True)
-    if os.environ.get("STBL_PREFETCH", "5") not in ("", "0"):
+    if sys.platform == "darwin":
+        policy = "during cache fill" if os.environ.get("STBL_METAL_PREFETCH_FILL") == "1" else None
+    else:
+        top = os.environ.get("STBL_PREFETCH", "5")
+        policy = f"top {top}" if top not in ("", "0") else None
+    if policy:
         pf = (ctypes.c_uint64 * 4)()
         lib.stbl_prefetch(m, pf)
-        print(f"stbl: prefetch top {os.environ.get("STBL_PREFETCH", "5")}: issued {pf[0]}, routed and landed {pf[1]},"
+        print(f"stbl: prefetch {policy}: issued {pf[0]}, routed and landed {pf[1]},"
               f" routed while reading {pf[2]}, cancelled {pf[3]}", flush=True)
     with open(a.out, "wb") as f:  # a file object: np.savez keeps the name as given
         np.savez(f, prompt_ids=np.array(ids, np.int64), ids=np.array(out_ids, np.int64), logits=np.stack(all_logits),

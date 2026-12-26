@@ -58,6 +58,7 @@ def child(args):
     V.setup(args[1])
     import cli
     import chat_cli
+    cli.backends.SYSTEM = "Linux"  # the stand-in is a CUDA library: on macOS --lib would pick Metal
     lib = V.FakeLibV(V.TS.Model())
     lib.leaf_every = 2
     proxy, so, real = V.TS.LibProxy(lib), os.environ["CLI_SO"], ctypes.CDLL

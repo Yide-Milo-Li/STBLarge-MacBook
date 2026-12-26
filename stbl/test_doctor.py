@@ -294,11 +294,26 @@ calib(h, "spark-test")
 c, r, _ = rows(h)
 check("STBL_CALIB=0: note", r["read speed"]["status"] == "note" and "STBL_CALIB=0" in r["read speed"]["now"], r["read speed"])
 
-c, text = run(Fake("mac", sys=("Darwin", "25.6.0", "arm64")))
-check("not Linux: exit 2, says what it runs on", c == 2 and "runs on Linux" in text and "nothing was checked" in text, text)
+mac = Fake("mac", sys=("Darwin", "25.6.0", "arm64"))
+open(os.path.join(mac.where, "libstbl-metal-qwen4.dylib"), "wb").close()
+mac.env["STBL_METAL_ROOT"] = HERE
+mac.probe = lambda b: (True, "Darwin arm64")
+mac.mac_memory = lambda: 48 << 30
+c, r, _ = rows(mac)
+check("Apple Silicon selects Metal", r["Apple Silicon"]["status"] == "ok" and "Picked: Metal" in r["engine"]["now"], r)
+check("a 48 GiB Mac: memory ok", r["memory"]["status"] == "ok" and "48 GiB" in r["memory"]["now"], r["memory"])
+check("Metal checks its shaders and skips CUDA calibration", r["Metal shaders"]["status"] == "ok" and "read speed" not in r, r)
+mac.mac_memory = lambda: 32 << 30
+c, r, _ = rows(mac)
+check("a 32 GiB Mac: warn, fewer experts", r["memory"]["status"] == "warn" and r["memory"]["now"].startswith("32 GiB")
+      and "--experts" in r["memory"]["fix"], r["memory"])
+mac.mac_memory = lambda: None
+c, r, _ = rows(mac)
+check("a Mac whose memory cannot be read: note", r["memory"]["status"] == "note", r["memory"])
+c, text = run(Fake("unsupported", sys=("FreeBSD", "14", "amd64")))
+check("unsupported OS: exit 2, says what it runs on", c == 2 and "runs on Linux" in text and "nothing was checked" in text, text)
 c, text = run(doctor.Host())
-check(f"this machine ({os.uname().sysname}): " + ("not Linux, exit 2" if os.uname().sysname != "Linux" else "runs"),
-      c == 2 if os.uname().sysname != "Linux" else c in (0, 1, 2), text)
+check(f"this machine ({os.uname().sysname}) runs doctor", c in (0, 1, 2) and "stblarge doctor" in text, text)
 
 # ---- a model's files
 ds = checkpoint("DeepSeek-V4.1-Flash-1214", "deepseek_v41", ["encoding/encoding.py"])

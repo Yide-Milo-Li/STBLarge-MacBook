@@ -21,7 +21,9 @@ the others. --lib PATH, else --backend NAME, else STBL_BACKEND=NAME: that librar
 import ctypes
 import functools
 import os
+from pathlib import Path
 import platform
+import shlex
 import shutil
 import subprocess
 import sys
@@ -65,9 +67,96 @@ def nvcc_hint(tree, built):
             f"its directory as make -C {tree} CUDA_HOME=DIR")
 
 
+@functools.cache
+def apple_gpu():
+    machine = platform.machine()
+    if SYSTEM != "Darwin" or machine != "arm64":
+        return False, f"{SYSTEM} {machine}"
+    version = platform.mac_ver()[0]
+    if version.split(".")[0].isdigit() and int(version.split(".")[0]) < 15:
+        return False, f"macOS {version}, and Metal Shading Language 3.2 needs macOS 15 or later"
+    # Keep Metal initialization out of the CLI process, even for doctor.
+    try:
+        # -I: with -c alone Python also imports from the current directory, where a file can be named ctypes.py.
+        r = subprocess.run([sys.executable, "-I", "-c",
+                            "import ctypes as c, sys; "
+                            "device = c.CDLL('/System/Library/Frameworks/Metal.framework/Metal').MTLCreateSystemDefaultDevice; "
+                            "device.restype = c.c_void_p; sys.exit(0 if device() else 1)"],
+                           capture_output=True, timeout=30)  # as nvidia_smi: a loaded machine is slow to start Python and Metal
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f"Metal device probe: {type(e).__name__}"
+    if r.returncode:
+        return False, f"no default Metal device on macOS {version}"
+    try:
+        chip = subprocess.check_output(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"],
+                                       stderr=subprocess.DEVNULL, text=True, timeout=1).strip()
+    except (OSError, subprocess.SubprocessError):
+        chip = machine
+    return True, f"{chip}, default Metal device, macOS {version}"
+
+
+def shader_error(lib, env):
+    tree = os.path.dirname(os.path.realpath(lib))
+    root = Path(env.get("STBL_METAL_ROOT") or tree)
+    # An install records its sources so a missing file is visible even in the original checkout. The library's own install
+    # comes first: --lib can name another checkout's, with other shaders. A library copied away is checked against this one's.
+    lists = [Path(d) / "build/metal/decode/shaders.list" for d in (tree, HERE)]
+    try:
+        files = next(f for f in lists if f.exists()).read_text().splitlines()
+    except StopIteration:
+        files = [str(shader.relative_to(HERE)) for part in ("metal/compute", "models/qwen4_moe/metal")
+                 for shader in (Path(HERE) / part).glob("*.metal")]
+    except (OSError, ValueError) as e:
+        return f"cannot read the Metal shader list: {e}"
+    if not files:
+        return "no Metal shader sources found. Run make -C stbl/metal/engine install"
+    for name in files:
+        path = root / name
+        if not path.is_file():
+            return (f"missing {path}. Install the library again (make -C stbl/metal/engine install) or set STBL_METAL_ROOT to the "
+                    "matching stbl directory")
+
+
+def mac_memory():
+    """The Mac's memory in bytes, or None."""
+    try:
+        return int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.memsize"], stderr=subprocess.DEVNULL, text=True, timeout=1))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def metal_doctor(d):
+    found, detail = d.h.probe(METAL)
+    d.add("ok" if found else "FAIL", "Apple Silicon", f"{detail}. Requires Apple Silicon and Metal Shading Language 3.2",
+          None if found else "use native arm64 Python on an Apple Silicon Mac with an up-to-date macOS")
+    size = d.h.mac_memory()
+    if size is None:
+        d.add("note", "memory", "sysctl hw.memsize gives no size")
+    else:
+        # 5,120 slots of 4,374,528 bytes (expert_capacity in models/qwen4_moe/metal/expert_stream.h). Only a 48 GiB Mac was measured.
+        small = size < 48 << 30
+        d.add("warn" if small else "ok", "memory", f"{size / 2**30:.0f} GiB. The Metal engine was tested with 48 GiB. Its expert cache is one "
+              "buffer of up to 22.4 GB, and the resident weights and the context need memory beside it",
+              "with less, the engine may not open or may swap: stbl/run.py --experts N holds fewer experts" if small else None)
+    tools = Path(d.h.where) / "build/metal/weights"
+    missing = [name for name in ("f12conv", "f12resconv", "verify") if not os.access(tools / name, os.X_OK)]
+    if missing:
+        d.add("note", "Metal converters", "run and serve build missing tools on first conversion: " + ", ".join(missing),
+              METAL["build"].format(stbl=shlex.quote(d.h.where)))
+    else:
+        d.add("ok", "Metal converters", str(tools))
+
+
+# Named after its model, so that an engine for another model can be installed beside it.
+METAL = {"name": "metal-qwen4", "label": "Metal", "system": "Darwin", "lib": "libstbl-metal-qwen4.dylib",
+         "build": "make -C {stbl}/metal/engine install", "device": "Apple Silicon",
+         "models": ("qwen4_moe",), "probe": apple_gpu, "doctor": metal_doctor}
+
+
 BACKENDS = [
     {"name": "cuda", "label": "CUDA", "system": "Linux", "lib": "libstbl.so", "build": "make -C {stbl}", "device": "NVIDIA GPU",
      "models": None, "probe": nvidia, "doctor": lambda d: d.gpu(), "hint": nvcc_hint},
+    METAL,
 ]
 
 
@@ -84,10 +173,11 @@ def model_type(model):
         return None
 
 
-def row_of(lib, name=None):
-    """The backend of library file lib: the one named, else the one whose file name it has, else the first."""
-    return (next((b for b in BACKENDS if b["name"] == name), None) or next((b for b in BACKENDS if b["lib"] == os.path.basename(lib)), None)
-            or BACKENDS[0])
+def row_of(lib, name=None, system=None):
+    """For --lib, use the named backend on this system, else match the file name, else take the first local backend."""
+    here = [b for b in BACKENDS if b["system"] == (system or SYSTEM)] or BACKENDS
+    return (next((b for b in here if b["name"] == name), None) or next((b for b in here if b["lib"] == os.path.basename(lib)), None)
+            or here[0])
 
 
 class Pick:
@@ -121,7 +211,7 @@ class Pick:
 
     def build(self, b):
         hint = b.get("hint") and b["hint"](self.where, False)
-        return b["build"].format(stbl=self.where) + (f"; {hint}" if hint else "")
+        return b["build"].format(stbl=shlex.quote(self.where)) + (f"; {hint}" if hint else "")
 
     def device(self, b):
         found, detail = self.hw(b)
@@ -147,7 +237,7 @@ class Pick:
     def fixes(self):
         """What to run when none was picked: building the libraries of the devices found here, else of every backend here."""
         if self.stop:
-            b = next((x for x in self.rows if x["name"] == self.named[1]), None)
+            b = next((x for x in self.rows if self.named and x["name"] == self.named[1]), None)
             return self.build(b) if b and not self.built(b) else None
         todo = [b for b in self.rows if not self.built(b) and self.runs(b)]
         todo = [b for b in todo if self.hw(b)[0]] or todo
@@ -170,17 +260,23 @@ class Pick:
         return ". ".join(each) if each else f"no backend runs on {self.system}"
 
 
-def pick(lib=None, backend=None, model=None, env=None, where=None, system=None, probe=None, look=False):
+def pick(lib=None, backend=None, model=None, env=None, where=None, system=None, probe=None, look=False, any_model=False):
     """The engine library to use: lib (--lib) as given; else the backend named (--backend, else env's STBL_BACKEND), when it is
     built, runs the model and its device is here; else of the libraries built for this system that run the model, the only
     one, or the first whose device is here. model: MODEL as run and serve take it (its model_type found when a row lists
     models). where: the libraries' directory (default stbl/); probe: (row) -> (found, detail), default the row's; look: probe
-    every backend (doctor)."""
+    every backend (doctor); any_model: no MODEL was given and none is about to load, so the default checkpoint rules out no
+    backend (list, doctor)."""
     env = os.environ if env is None else env
     p = Pick(where or HERE, system or SYSTEM, model, probe or (lambda b: b["probe"]()))
+    if any_model:
+        p._t = None
     name = backend or env.get("STBL_BACKEND") or None
     if lib:
-        p.lib, p.row = lib, row_of(lib, name)
+        p.lib, p.row = lib, row_of(lib, name, p.system)
+        if p.row is METAL and not p.runs(p.row):
+            p.stop = f"{lib}: {p.only(p.row)}"
+            p.lib = p.row = None
         return p
     if name:
         src = f"--backend {name}" if backend else f"STBL_BACKEND={name}"
@@ -231,14 +327,46 @@ def choose(lib=None, backend=None, model=None):
     return p.lib
 
 
+# The entry points serve.Engine, which both run and serve load, binds on every library. The others it uses are optional: it
+# goes on without stbl_draft_leaf, stbl_logit_at, stbl_top1, stbl_sample_gpu, and the image and sequence slot ones.
+ENGINE_SYMBOLS = (
+    "stbl_open", "stbl_close", "stbl_error", "stbl_vocab", "stbl_stats", "stbl_step_n", "stbl_prefill", "stbl_rollback", "stbl_reset",
+    "stbl_pos", "stbl_head_screen_mode", "stbl_draft", "stbl_draft_lazy", "stbl_draft_auto", "stbl_state_size", "stbl_state_save",
+    "stbl_state_load", "stbl_cache_keys", "stbl_cache_warm", "stbl_cache_free_slots")
+
+
+class OldLibrary(OSError):
+    """An engine library that loads, but lacks entry points run and serve need."""
+
+
+def missing_symbols(engine):
+    need = [*ENGINE_SYMBOLS]
+    if hasattr(engine, "stbl_draft_leaf"):  # serve.Engine then ends every round with stbl_rollback_path
+        need.append("stbl_rollback_path")
+    return [name for name in need if not hasattr(engine, name)]
+
+
+def load_library(lib, backend=None):
+    engine = ctypes.CDLL(lib)
+    if row_of(lib, backend) is METAL:
+        missing = missing_symbols(engine)
+        if missing:
+            raise OldLibrary(f"an older build, without {', '.join(missing)}, which run and serve need")
+
+
 def check(lib, backend=None):
     """Before a model is fetched, converted or loaded: the engine library is there and loads; else why, and what to do
     (SystemExit), in the words of its backend (row_of)."""
     try:
-        ctypes.CDLL(lib)
+        load_library(lib, backend)
+    except OldLibrary as e:
+        # Built from this checkout, whose serve.py needs them: --lib can name another checkout's, which would come out the same.
+        new = os.path.join(HERE, METAL["lib"])
+        sys.exit(f"stblarge: the engine library {lib} is {e}: install it again with {METAL['build'].format(stbl=shlex.quote(HERE))}"
+                 + ("" if os.path.abspath(lib) == new else f", then leave --lib out or name {new}") + " (nothing was downloaded or loaded)")
     except OSError as e:
         b, tree = row_of(lib, backend), os.path.dirname(os.path.abspath(lib))
-        build = b["build"].format(stbl=tree)
+        build = b["build"].format(stbl=shlex.quote(tree))
         hint = b.get("hint") and b["hint"](tree, os.path.isfile(lib))
         if not os.path.isfile(lib):
             sys.exit(f"stblarge: the engine library {lib} is not built: build it with {build} (nothing was downloaded or loaded)"
@@ -249,3 +377,59 @@ def check(lib, backend=None):
                      + (f" ({hint})" if hint else ""))
         sys.exit(f"stblarge: the engine library {lib} does not load ({e}); no {b['device']} found ({detail}), which the {b['label']} "
                  f"engine runs on. If one is there, build it again on this machine, with {build}")
+    if row_of(lib, backend) is METAL:
+        problem = shader_error(lib, os.environ)
+        if problem:
+            sys.exit("stblarge: " + problem)
+
+
+def given_limits(reserve=None, mode=None, headroom=None, cache_max_gib=None, env=None):
+    """The memory limits the user gave, by option or environment, as the messages name them. Called before run and serve put
+    their own defaults into the same STBL_CACHE_* variables. A value that limits nothing on CUDA either (--reserve 0,
+    --mode turbo, a bound of 0) is not one; a headroom of 0 is, as it replaces the engine's own."""
+    env = os.environ if env is None else env
+
+    def positive(v):
+        try:
+            return float(v) > 0
+        except ValueError:
+            return True  # not a number: refused with the others rather than dropped
+    given = [f"--reserve {reserve:g}"] if reserve else []
+    given += ["--mode agent"] if mode == "agent" else []
+    given += [f"--headroom {headroom:g}"] if headroom is not None else []
+    given += [f"--cache-max-gib {cache_max_gib:g}"] if cache_max_gib is not None and cache_max_gib > 0 else []
+    given += [f"{k}={env[k]}" for k in ("STBL_CACHE_HEADROOM_GIB", "STBL_CACHE_RESERVE_GIB", "STBL_CACHE_MAX_GIB")
+              if env.get(k) and (k == "STBL_CACHE_HEADROOM_GIB" or positive(env[k]))]
+    return given
+
+
+def given_features(parallel=1, prefill=None, images=None, env=None):
+    """What the user asked for that the Metal engine does not have, by option or environment, as the messages name it. Called
+    before serve puts --prefill into STBL_PF_FAST, which it replaces."""
+    env = os.environ if env is None else env
+    given = [f"--parallel {parallel}"] if parallel > 1 else []
+    given += ["--prefill fast"] if prefill == "fast" else []
+    given += ["--image"] if images else []
+    return given + [f"{k}={env[k]}" for k in ("STBL_PF_FAST", "STBL_QW_LEAF")
+                    if env.get(k) not in (None, "", "0") and not (k == "STBL_PF_FAST" and prefill)]
+
+
+def refuse_features(lib, backend, given):
+    """A stop (SystemExit) when given (given_features) has something the library does not do."""
+    if given and row_of(lib, backend) is METAL:
+        sys.exit(f"stblarge: not supported on Metal: {', '.join(given)}. Leave {'it' if len(given) == 1 else 'them'} out "
+                 "(nothing was downloaded or loaded)")
+
+
+def no_images(lib, backend=None):
+    """Why the library takes no images, whatever the model; None when that is the model's to say (model_registry.images_refused)."""
+    return "the Metal engine takes text only" if row_of(lib, backend) is METAL else None
+
+
+def refuse_limits(lib, backend, given, instead=None):
+    """A stop (SystemExit) when given (given_limits) has a limit the library does not apply: Metal's expert cache is sized by the
+    device, on some devices also by the context (expert_capacity in models/qwen4_moe/metal/expert_stream.h). instead: what the caller has there."""
+    if given and row_of(lib, backend) is METAL:
+        sys.exit(f"stblarge: not supported on Metal: {', '.join(given)}. The size of its expert cache is fixed by the device, "
+                 f"on some devices also by the context, and not by free memory. Leave {'it' if len(given) == 1 else 'them'} out" + (f"; {instead}" if instead else "")
+                 + " (nothing was downloaded or loaded)")

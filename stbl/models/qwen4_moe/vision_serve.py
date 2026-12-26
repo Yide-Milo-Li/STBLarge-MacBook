@@ -12,8 +12,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location("stbl_models_qwen4_moe_vision_base", os.path.join(HERE, "..", "qwen4_exp", "vision_serve.py"))
 _BASE = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_BASE)
-VP, Image, Images, missing, source_of, image_config = _BASE.VP, _BASE.Image, _BASE.Images, _BASE.missing, _BASE.source_of, _BASE.image_config
+VP, Image, missing, source_of, image_config = _BASE.VP, _BASE.Image, _BASE.missing, _BASE.source_of, _BASE.image_config
 IMAGE_TYPES, OTHER_MEDIA = ("image", "image_url"), ("video", "video_url", "audio", "audio_url")
+
+
+class Images(_BASE.Images):
+    def __init__(self, ckpt, lib, m, *args, **kwargs):
+        if not hasattr(lib, "stbl_qv_open"):
+            raise ValueError("images: this engine library has no stbl_qv_open and takes text only")
+        super().__init__(ckpt, lib, m, *args, **kwargs)
 
 
 def _encoder():

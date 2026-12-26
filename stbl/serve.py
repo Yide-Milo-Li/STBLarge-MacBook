@@ -1988,9 +1988,13 @@ class Engine:
 
 
 def rss():
-    for line in open("/proc/self/status"):
-        if line.startswith("VmRSS:"):
-            return int(line.split()[1]) * 1024
+    try:
+        with open("/proc/self/status") as status:
+            for line in status:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:  # no procfs on macOS
+        pass
     return 0
 
 
@@ -3396,6 +3400,10 @@ def main(prepare=None):
         CKPT = use_model(a.model)
     NAMES = a.served_model_name or [os.path.basename(os.path.expanduser(a.model).rstrip("/"))]
     MODEL = NAMES[0]
+    # noswap may re-exec on Linux. A restarted process would mistake the defaults below for user limits.
+    run.noswap()
+    limits = backends.given_limits(a.reserve, a.mode, a.headroom, a.cache_max_gib)  # before the defaults set below
+    features = backends.given_features(a.parallel, a.prefill)
     if a.headroom is not None:
         os.environ["STBL_CACHE_HEADROOM_GIB"] = str(a.headroom)
     if a.cache_max_gib is not None:
@@ -3408,9 +3416,10 @@ def main(prepare=None):
     Handler.max_body, Handler.max_n, Handler.timeout = int(a.max_body_mib * (1 << 20)), a.max_n, a.socket_timeout_s or None
     Handler.resp_store, Handler.strict_tools = responses_api.Store(a.responses_store), a.responses_strict_tools
     Handler.slot_dir = a.slot_save_path
-    run.noswap()  # out of swap, before the library opens (stblarge serve: done already)
     a.lib = backends.choose(a.lib, a.backend, a.model)
     run.check_lib(a.lib, a.backend)  # before the port opens and anything is fetched
+    backends.refuse_limits(a.lib, a.backend, limits)
+    backends.refuse_features(a.lib, a.backend, features)
     run.raise_memlock()  # before any thread (stblarge serve: done already)
     Handler.trim = give_back()  # after noswap, which may run this process again
     try:  # before the load: a port in use costs no memory
@@ -3436,6 +3445,8 @@ def main(prepare=None):
         global CKPT
         try:
             if prepare is not None:
+                if hasattr(prepare, "backend"):
+                    prepare.backend = backends.row_of(a.lib, a.backend)
                 CKPT = prepare()
                 Handler.slow = getattr(prepare, "slow", None)
             set_prefill(a.prefill, CKPT)
@@ -3445,13 +3456,17 @@ def main(prepare=None):
             else:
                 eng = Engine(a)
         except BaseException as e:  # noqa: BLE001  (stbl_open failing exits with its reason)
+            if stop.is_set():  # shutdown cancelled preparation and owns the exit status
+                return
             log(f"load failed: {e}")
             os._exit(1)
         eng.t_start = time.time()
         Handler.eng = eng
         if not a.no_warm:
             threading.Thread(target=eng.warm, args=(stop,), daemon=True).start()
-        log(f"listening on {a.host}:{a.port}, reserve {reserve:.17g} GiB" + (f"; {Handler.slow}" if Handler.slow else ""))
+        # Metal sizes its cache without the headroom apply_reserve set, so it keeps no such reserve.
+        kept = "not applied on Metal" if backends.row_of(a.lib, a.backend) is backends.METAL else f"{reserve:.17g} GiB"
+        log(f"listening on {a.host}:{a.port}, reserve {kept}" + (f"; {Handler.slow}" if Handler.slow else ""))
     threading.Thread(target=load, daemon=True).start()
     log(f"port {a.host}:{a.port} open, loading the model (503 until it is ready)")
     httpd.serve_forever()
