@@ -329,6 +329,34 @@ fake_dri = os.path.join(TMP, "renderD128")
 open(fake_dri, "w").close()
 icd_found = backends._vulkan_icd_devices(env={"VK_DRIVER_FILES": icd_dir}, dev_globs=(fake_dri, os.path.join(TMP, "no-nv*")))
 check("vulkan ICD fallback: ignores llvmpipe/lvp and finds hardware ICD", icd_found == [("radeon_icd", "1.4.300", "/usr/lib/libvulkan_radeon.so")], icd_found)
+# vulkaninfo missing, failing, working, over a machine whose first driver manifest is another GPU's: a manifest's name is never the GPU's
+
+
+def probed(info=None):
+    """backends.vulkan() with that vulkaninfo script alone on PATH (None: none)"""
+    d = tempfile.mkdtemp(dir=TMP)
+    if info:
+        with open(os.path.join(d, "vulkaninfo"), "w") as f:
+            f.write("#!/bin/sh\n" + info)
+        os.chmod(os.path.join(d, "vulkaninfo"), 0o755)
+    old = os.environ["PATH"], backends._vulkan_icd_devices
+    os.environ["PATH"], backends._vulkan_icd_devices = d, lambda: [("asahi_icd", "1.4.318", "libvulkan_asahi.so"), ("nvidia_icd", "1.4.312", "libGLX_nvidia.so.0")]
+    backends.vulkan_devices.cache_clear()
+    try:
+        return backends.vulkan()
+    finally:
+        os.environ["PATH"], backends._vulkan_icd_devices = old
+        backends.vulkan_devices.cache_clear()
+
+
+got = probed()
+check("vulkan probe, manifests only: still found, not named after a manifest, what to install", got == (
+    True, "not identified, a driver is installed (Vulkan 1.4.318, vulkaninfo not found: install vulkan-tools to see which GPU)"), got)
+got = probed("echo no display >&2; exit 1\n")
+check("vulkan probe, vulkaninfo fails: still found, not named after a manifest, its error", got == (
+    True, "not identified, a driver is installed (Vulkan 1.4.318, vulkaninfo exited 1: ['no display'])"), got)
+got = probed("while IFS= read -r l; do echo \"$l\"; done <<'EOF'\n" + vk_summary_hw + "EOF\n")
+check("vulkan probe, vulkaninfo works: the GPU it names", got == (True, "Test Unified GPU (Vulkan 1.4.363, Mesa 26.3.0)"), got)
 check("real table includes vulkan row for deepseek_v41 only", any(b["name"] == "vulkan" and b["models"] == ("deepseek_v41",) for b in backends.BACKENDS))
 
 # ---- the commands: --backend, STBL_BACKEND, the list line (fresh processes, as the stblarge entry point runs)

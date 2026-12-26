@@ -186,8 +186,8 @@ def vulkan_devices():
     else:
         reason = "vulkaninfo not found"
     icd = _vulkan_icd_devices()
-    if icd:
-        return icd
+    if icd:  # a manifest names a driver, not the GPU: say so in the name's place
+        return [("not identified, a driver is installed", icd[0][1], reason + ("" if exe else ": install vulkan-tools to see which GPU"))]
     return reason
 
 
