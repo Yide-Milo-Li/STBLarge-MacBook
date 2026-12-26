@@ -240,7 +240,7 @@ class Session:
 
     def saved(self):
         """Whether a state of it is kept outside the engine: in memory, on disk or at a checkpoint."""
-        return self.state is not None or self.disk is not None or self.ckpt is not None or bool(self.marks)
+        return self.state is not None or self.disk is not None or self.ckpt is not None or self.ckpt_disk is not None or bool(self.marks)
 
 
 class Sessions:
@@ -306,7 +306,7 @@ class Sessions:
         for k, at in (("ckpt", "ckpt_disk"), ("state", "disk")):
             if getattr(old, k) is None:
                 continue
-            self.spill.forget(old, (at,))  # (an older one: a switch that failed after writing it left old in place)
+            self.spill.forget(old, (at,))  # (never two files of one)
             need = getattr(old, k).nbytes + (0 if k == "state" else room if old.state is None else old.state.nbytes)
             while self.spill.used + need > self.spill.budget:
                 far = next((s for s in self.items.values() if s.ckpt_disk and s is not keep), None)
@@ -788,8 +788,9 @@ class PrefillStopped(Exception):
 
 
 class SwitchFailed(RuntimeError):
-    """The engine could not leave the sequence it held, or cannot take another one. The request's own conversation was not touched:
-    the states saved of it are as they were."""
+    """The engine could not leave the sequence it held, or cannot take another one. The request's own conversation is still there: what
+    was saved of it is as it was, except when it was going back to its checkpoint and its state was on disk. That file is removed
+    before the switch; the checkpoint stays."""
 
 
 class Stopper:
@@ -1174,39 +1175,46 @@ class Engine:
     def lose(self, sess):
         """sess's sequence in the engine cannot be kept. The states saved earlier in it (its checkpoints) are still good: they stay
         under its id, for a prompt that starts with their tokens; without any the session goes."""
+        file = None
+        if sess.ckpt is None:  # its checkpoint's file, which the drop would remove
+            file, sess.ckpt_disk = sess.ckpt_disk, None
         self.drop(sess.sid)
-        if sess.ckpt is not None or sess.marks:
+        if sess.ckpt is not None or file or sess.marks:
             kept = self.store.put(Session(sess.sid))
             kept.ckpt, kept.ckpt_ids, kept.ckpt_imgs, kept.marks = sess.ckpt, sess.ckpt_ids, sess.ckpt_imgs, sess.marks
+            kept.ckpt_disk = file
 
-    def park(self):
-        """The current sequence saved to its session, so that another can have the engine. One the engine cannot save is lost there
-        and then: left current, it would be saved again, and fail again, before every other conversation's turn."""
+    def park(self, to=None, at_checkpoint=False):
+        """The current sequence saved to its session, so that another can have the engine: session `to`, at_checkpoint as in switch_to
+        (None: a new one). Past the memory budget it goes to disk before the other comes: its checkpoint, then its state. One the
+        engine cannot save is lost there and then: left current, it would be saved again, and fail again, before every other
+        conversation's turn."""
         s, self.cur = self.cur, None
         if s is None or self.sessions.get(s.sid) is not s:
             return
+        spill, gone, had = self.store.spill, 0, s.ckpt is not None
+        if spill:
+            if to is not None:
+                spill.forget(to, ("disk",) if at_checkpoint else ("ckpt_disk",))  # (the file `to` does not go on from)
+                gone = to.state.nbytes if to.state is not None else 0  # (let go of in switch_to)
+            self.counters["dropped"] += self.store.trim(to, max(self.lib.stbl_state_size(self.m) - gone, 0))
         try:
             s.state = self.save_state()
         except Exception as e:  # (MemoryError too: what cannot be saved cannot make room)
             self.lose(s)
             log(f"{s.sid}: its engine state could not be saved and is dropped: {e}")
             raise SwitchFailed(str(e)) from e
+        if spill:
+            if had and s.ckpt is None:  # its checkpoint did not fit: neither copy stays
+                self.counters["dropped"] += self.store.to_disk(s, to, 0)
+            self.counters["dropped"] += self.store.trim(to, -gone)
 
     def switch_to(self, sess, at_checkpoint=False):
         """Makes sess's sequence the engine's (saving the current one first); a session without saved state starts empty.
         at_checkpoint: sess goes back to its checkpoint (its tokens after it and its saved state are dropped)."""
-        spill, left = self.store.spill, self.cur
-        if left is not sess:
-            room = spill and left is not None and self.sessions.get(left.sid) is left
-            if room:  # past the budget the one left goes to disk before the other comes: its checkpoint, then its state
-                spill.forget(sess, ("disk",) if at_checkpoint else ("ckpt_disk",))  # (the file sess does not go on from)
-                gone, had = sess.state.nbytes if sess.state is not None else 0, left.ckpt is not None  # (gone: let go of below)
-                self.counters["dropped"] += self.store.trim(sess, max(self.lib.stbl_state_size(self.m) - gone, 0))
-            self.park()
-            if room:
-                if had and left.ckpt is None:  # its checkpoint did not fit: neither copy stays
-                    self.counters["dropped"] += self.store.to_disk(left, sess, 0)
-                self.counters["dropped"] += self.store.trim(sess, -gone)
+        spill = self.store.spill
+        if self.cur is not sess:
+            self.park(sess, at_checkpoint)
         elif not at_checkpoint:
             return
         else:  # its sequence goes now: were the checkpoint's load to fail, its tokens would be taken for ones the engine has
@@ -1230,8 +1238,8 @@ class Engine:
                 self.load_state(buf)
                 if at_checkpoint:
                     sess.hist, sess.pending, sess.imgs = array("i", sess.ckpt_ids), [], list(sess.ckpt_imgs)
-            except SwitchFailed:
-                sess.state = buf  # its file is removed by now: the state stays in memory
+            except SwitchFailed:  # its files are removed by now: what was read stays in memory
+                setattr(sess, "ckpt" if at_checkpoint else "state", buf)
                 raise
             except RuntimeError as e:
                 log(f"{sess.sid}: state from disk not used ({e}): fed again")

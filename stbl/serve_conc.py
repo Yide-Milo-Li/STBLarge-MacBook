@@ -803,10 +803,25 @@ def conc_engine(srv):
                 lane.slot = keep
 
         def to_host(self, live, k):
-            """(under scv) The session living in slot k (claimed by this request) leaves it: its state to host memory."""
+            """(under scv) The session living in slot k (this request's, or an idle one) leaves it: its state to host memory. One the
+            engine cannot save is lost there and then (as in srv.Engine.park)."""
             if self.sessions.get(live.sid) is live and live.state is None:
-                live.state = self.save_state()
-            live.slot = None
+                try:
+                    live.state = self.on_slot(k, self.save_state)
+                except Exception as e:
+                    self.lose(live)
+                    self.slot_sess[k], live.slot = None, None
+                    srv.log(f"{live.sid}: its engine state could not be saved and is dropped: {e}")
+                    raise srv.SwitchFailed(str(e)) from e
+            self.slot_sess[k], live.slot = None, None
+
+        def vacate(self, sess):
+            """(under scv) This request's slot (claimed now when it has none yet), without another session than sess in it."""
+            lane = self.lane()
+            k = lane.slot if lane.slot is not None else self.claim(lane, sess)
+            if self.slot_sess[k] is not None and self.slot_sess[k] is not sess:
+                self.to_host(self.slot_sess[k], k)
+            return k
 
         def switch_to(self, sess, at_checkpoint=False):
             if sess.imgs:  # restored from files a server without --parallel saved (images_of refuses any other way in)
@@ -818,18 +833,15 @@ def conc_engine(srv):
                     self.scv.wait()
                 sess.lane = lane
                 lane.sessions.add(sess)
-                k = lane.slot if lane.slot is not None else self.claim(lane, sess)
-                live = self.slot_sess[k]
-                if live is sess and getattr(sess, "slot", None) == k and not at_checkpoint:
+                k = self.vacate(sess)
+                if self.slot_sess[k] is sess and getattr(sess, "slot", None) == k and not at_checkpoint:
                     self.trim()
                     return
-                if live is not None and live is not sess:
-                    self.to_host(live, k)
                 self.slot_sess[k] = None
                 j = getattr(sess, "slot", None)
-                if j is not None and j != k:  # its state is in another idle slot: through host memory
-                    if sess.state is None and not at_checkpoint:
-                        sess.state = self.on_slot(j, self.save_state)
+                if j is not None and j != k and not at_checkpoint:  # its state is in another idle slot: through host memory
+                    self.to_host(sess, j)
+                elif j is not None and j != k:
                     self.slot_sess[j], sess.slot = None, None
                 elif at_checkpoint:  # its sequence in slot k goes, also when the checkpoint is not loaded
                     sess.slot = None
@@ -845,7 +857,7 @@ def conc_engine(srv):
                     self.load_state(sess.state)
                     sess.state = None
                 else:  # no state of it anywhere (a new one, or an earlier switch failed): nor any tokens to go on from
-                    self.lib.stbl_reset(self.m)
+                    self.reset()
                     sess.hist, sess.pending = array("i"), []
                 self.slot_sess[k], sess.slot = sess, k
                 self.trim()
@@ -858,6 +870,7 @@ def conc_engine(srv):
                     self.scv.wait()
                     old = self.store.get(sid)
                 if fresh or old is None:
+                    self.vacate(old)  # before old goes: if this fails, so does the request, and old is still there
                     return self.store.put(srv.Session(sid))
                 return self.store.put(old)
 

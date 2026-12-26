@@ -6210,7 +6210,9 @@ def check_spill_switch(ckpt):
     size = t.e.store.get("a").disk[1]
     say("switch.one_of_two_fits", size < 9000 < 2 * size and t.most == 1 and len(t.files()) == 2 and t.e.store.get("a").ckpt_disk, f"a state of {size} bytes, budget 9000: at most {t.most} in memory, {len(t.files())} files")
     t = Talk(budget=9000)
-    t.e.store.to_disk = lambda old, keep, room, real=t.e.store.to_disk: 0 if old.state is not None and old is t.e.cur else real(old, keep, room)
+    left, park = [None], t.e.park  # (the one being left)
+    t.e.park = lambda *to: (left.__setitem__(0, t.e.cur), park(*to), left.__setitem__(0, None))
+    t.e.store.to_disk = lambda old, keep, room, real=t.e.store.to_disk: 0 if old.state is not None and old is left[0] else real(old, keep, room)
     there_and_back(t, 1)
     caught("switch.state_stays", t.most == 2, f"the state that fits kept in memory: {t.most} at once")
     t = Talk()
@@ -6218,6 +6220,26 @@ def check_spill_switch(ckpt):
     t.e.store.trim = lambda keep, room=None: 0 if room is not None else real(keep)  # only after the other one is loaded
     there_and_back(t)
     caught("switch.trim_after_load", t.most == 3, f"the one left let go of after the other is loaded: {t.most} saved states at once")
+
+    def new_one(t):  # a new conversation, and one started anew under its id
+        for sid, text in (("a", "a long question "), ("b", "something else "), ("a", "a long question ")):
+            t.msgs.pop(sid, None)
+            t.say(sid, user(text * 20))
+        return t.most
+    n = new_one(Talk())
+    say("switch.new_one_copy", n == 1, f"left for a new conversation: at most {n} saved states in memory")
+    t = Talk()
+    park = t.e.park
+
+    def late(to=None, at_checkpoint=False):  # counter-example: room is made only when the new one is there
+        spill, t.e.store.spill = t.e.store.spill, None if to is None else t.e.store.spill
+        try:
+            park(to, at_checkpoint)
+        finally:
+            t.e.store.spill = spill
+    t.e.park = late
+    n = new_one(t)
+    caught("switch.new_one_late", n == 2, f"{n} saved states at once")
 
     call = "hmm\n</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nIrvine\n</parameter>\n</function>\n</tool_call>"
     def tool_back(t):
@@ -6289,7 +6311,8 @@ def check_spill_switch(ckpt):
         caught("switch.gone_not_looked_at", "No such file" in str(run(lambda: plain_back(t, gone))), "read without a look whether it is there: an error")
 
     def failed_save(t):
-        """Saving a's state fails once, its checkpoint written already; a goes on from where it is, is left again and comes back."""
+        """Saving a's state fails once, its checkpoint written already; a goes on from its checkpoint, is left again and comes back:
+        (the error, files after it, files at the end, whether they are a's two, whether a came back both times)"""
         t.say("a", user("the weather? " * 20), call, ("reasoning_content", "content", "tool_calls"))
         save = t.e.save_state
 
@@ -6299,21 +6322,21 @@ def check_spill_switch(ckpt):
         t.e.save_state = once
         err = str(run(lambda: t.say("b", user("something else"))))
         after = len(t.files())
-        t.say("a", {"role": "tool", "tool_call_id": t.msgs["a"][-1]["tool_calls"][0]["id"], "content": "20 C"})
+        st, same = t.say("a", {"role": "tool", "tool_call_id": t.msgs["a"][-1]["tool_calls"][0]["id"], "content": "20 C"})
+        first = st["how"] == "resumed at checkpoint" and same
         t.say("b", user("something else"))
         n, a = t.files(), t.e.store.get("a")
         kept = len(n) == 2 and t.spill.used == sum(os.path.getsize(os.path.join(t.spill.dir, f)) for f in n) == a.disk[1] + a.ckpt_disk[1]
         at = len(a.ckpt_ids)
         st, same = t.say("a", user("and now?"))
-        return err, after, n, kept, st["how"] == "resumed at checkpoint" and st["cached_tokens"] == at and same
+        return err, after, n, kept, first and st["how"] == "resumed at checkpoint" and st["cached_tokens"] == at and same
     t = Talk()
     err, after, n, kept, back = failed_save(t)
     say("switch.save_fails", "not saved" in err and after == 1 and kept and back, f"{err!r}, {after} file; left again: {n}, counted {kept}; back from its checkpoint {back}")
     t = Talk()
-    forget = t.spill.forget
-    t.spill.forget = lambda sess, which=("disk", "ckpt_disk"): None if which == ("ckpt_disk",) and sess is t.e.cur else forget(sess, which)
-    _, _, n, kept, _ = failed_save(t)
-    caught("switch.save_fails_old_kept", len(n) == 3 and not kept, f"the older checkpoint not forgotten: {n}")
+    t.e.lose = lambda sess: t.e.drop(sess.sid)  # counter-example: its checkpoint's file goes with it
+    _, after, _, _, back = failed_save(t)
+    caught("switch.save_fails_file_lost", after == 0 and not back, f"{after} files; back from its checkpoint {back}")
 
     for both in (True, False):
         t = Talk()
@@ -6340,56 +6363,62 @@ def check_spill_switch(ckpt):
     caught("switch.restart_running", os.path.exists(os.path.join(root, str(os.getppid()), "1.state")), "a running process's files stay")
 
 
-def without_line(switch_to, line, names, instead=""):
-    """Counter-example: switch_to (a function) without the last `line` of its source; names: what the source refers to."""
+def without_line(switch_to, names, *lines):
+    """Counter-example: switch_to (a function) without the last of each of `lines` of its source, a (line, other) with the other in
+    its place; names: what the source refers to."""
     import inspect
     import textwrap
-    head, found, tail = textwrap.dedent(inspect.getsource(switch_to)).rpartition("\n" + line)
-    assert found
-    exec(head + "\n" + instead + tail, names)
+    src = textwrap.dedent(inspect.getsource(switch_to))
+    for x in lines:
+        line, instead = x if isinstance(x, tuple) else (x, "")
+        head, found, tail = src.rpartition("\n" + line)
+        assert found
+        src = head + "\n" + instead + tail
+    exec(src, names)
     return names["switch_to"]
 
 
-def switch_fails(ckpt, make, fails, again=False):
-    """Requests without conversation ids. a's turn (fails "save": then b's, a and its checkpoint on disk), then one that goes back to
-    a's checkpoint and gets an error of the engine's: b's state not saved, or a's checkpoint not loaded; again: the same request once
-    more. Then the prompt that goes on from a's last token, whose state is gone. (the error's code, the repeated request's ids and the
-    last one's equal to those of the whole prompt fed to a new engine, how that one went on, its tokens fed here and there)"""
+def switch_fails(ckpt, make, fails, again=False, named=False):
+    """Requests without conversation ids (named: with them). a's turn (fails "save", "read": then b's, a and its checkpoint on disk), then
+    one that goes back to a's checkpoint and gets an error of the engine's: b's state not saved, a's checkpoint not loaded, or ("read")
+    the one read from disk not loaded by an engine that takes no state; again: the same request once more. Then the prompt that goes
+    on from a's last token, whose state is gone. (the error's code, the repeated request's ids and the last one's equal to those of
+    the whole prompt fed to a new engine, how that one went on, its tokens fed here and there, how the repeated one did)"""
     import serve
     import session_files
     user = lambda t: {"role": "user", "content": t}  # noqa: E731
     opts = {"max_tokens": 24, "thinking_mode": "thinking", "tools": TOOLS, "stbl_ids": True}
     call = "hmm\n</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nIrvine\n</parameter>\n</function>\n</tool_call>"
     e = make()
-    if fails == "save":
+    if fails != "load":
         e.store.budget = 64
         e.store.spill = session_files.Spill(os.path.join(tempfile.mkdtemp(prefix="stbl-test-fails-"), "sessions"), 1 << 20)
     keep, h = serve.Handler.eng, Http(e)
     try:
-        def ask(msgs, **kw):
-            c, r = h.post("/v1/chat/completions", {"messages": msgs, **opts, **kw})
+        def ask(msgs, sid="a", **kw):
+            c, r = h.post("/v1/chat/completions", {"messages": msgs, **opts, **({"conversation_id": sid} if named else {}), **kw})
             ids, st = chat(make_engine(ckpt, prefix_min=10**6), {"messages": msgs, **opts})
             return c, r, c == 200 and r["stbl"]["ids"] == ids, st["prefill_tokens"]
         a = [SYS, user("the weather? " * 20)]
         script(e, call)
         m = ask(a, max_tokens=200)[1]["choices"][0]["message"]
         script(e, None)
-        if fails == "save":
-            ask([SYS, user("something else")])
-        name = f"{fails}_state"
+        if fails != "load":
+            ask([SYS, user("something else")], "b")
+        name = "save_state" if fails == "save" else "load_state"
         real = getattr(e, name)
 
         def once(*args):
             setattr(e, name, real)
             if fails == "load":  # (what the engine held is overwritten by then)
                 e.lib.stbl_reset(e.m)
-            raise RuntimeError(f"stbl: {name} failed")
+            raise (serve.SwitchFailed if fails == "read" else RuntimeError)(f"stbl: {name} failed")
         setattr(e, name, once)
         back = a + [{"role": "assistant", "content": "An answer."}, user("and then?")]
         code = ask(back)[0]
-        same = not again or ask(back)[2]
+        _, r2, same, _ = ask(back) if again else (0, None, True, 0)
         _, r, last, whole = ask(a + [m, {"role": "tool", "tool_call_id": m["tool_calls"][0]["id"], "content": "20 C"}])
-        return code, same, last, r["stbl"]["how"], r["stbl"]["prefill_tokens"], whole
+        return code, same, last, r["stbl"]["how"], r["stbl"]["prefill_tokens"], whole, r2 and r2["stbl"]["how"]
     finally:
         serve.Handler.eng = keep
         h.close()
@@ -6399,21 +6428,36 @@ def check_switch_fails(ckpt):
     from unittest import mock
 
     import serve
-    kept = without_line(serve.Engine.switch_to, '        sess.hist, sess.pending, sess.imgs = array("i"), [], []\n', dict(vars(serve)))
+
+    def without(*lines):
+        return mock.patch.object(serve.Engine, "switch_to", without_line(serve.Engine.switch_to, dict(vars(serve)), *lines))
+    go = '        sess.hist, sess.pending, sess.imgs = array("i"), [], []\n'
+    kept = {"save": (go,), "load": (go, ('        self.cur, sess.hist, sess.pending, sess.imgs = None, array("i"), [], []\n', "        self.cur = None\n"))}
     # (the checkpoint's tokens: read back from disk, from memory)
     at = {"save": '                sess.hist, sess.pending, sess.imgs = array("i", sess.ckpt_ids), [], list(sess.ckpt_imgs)\n',
           "load": '        sess.state, sess.hist, sess.pending = None, array("i", sess.ckpt_ids), []\n'}
     for fails in ("save", "load"):
         r = switch_fails(ckpt, lambda: make_engine(ckpt, prefix_min=10**6), fails)
-        say(f"switch_fails.{fails}", r[0] == 500 and r[2] and r[4] == r[5], r)
-        with mock.patch.object(serve.Engine, "switch_to", kept):
+        say(f"switch_fails.{fails}", r[0] == 500 and r[2] and (r[4] == r[5] if fails == "save" else r[3] == "resumed at checkpoint"), r)
+        with without(*kept[fails]):
             r = switch_fails(ckpt, lambda: make_engine(ckpt, prefix_min=10**6), fails)
         caught(f"switch_fails.{fails}_tokens_kept", r[0] == 500 and not r[2] and r[4] < r[5], r)
         r = switch_fails(ckpt, lambda: make_engine(ckpt, prefix_min=10**6), fails, True)
         say(f"switch_fails.{fails}_sent_again", r[0] == 500 and r[1] and r[2], r)
-        with mock.patch.object(serve.Engine, "switch_to", without_line(serve.Engine.switch_to, at[fails], dict(vars(serve)), " " * 16 + "pass\n" if fails == "save" else "")):
+        with without((at[fails], " " * 16 + "pass\n" if fails == "save" else "")):
             r = switch_fails(ckpt, lambda: make_engine(ckpt, prefix_min=10**6), fails, True)
         caught(f"switch_fails.{fails}_sent_again_other_tokens", not r[1], r)
+    make = lambda: make_engine(ckpt, prefix_min=10**6)  # noqa: E731
+    r = switch_fails(ckpt, make, "save", True, True)
+    say("switch_fails.save_named", r[0] == 500 and r[1] and r[2] and r[6] == "resumed at checkpoint", r)
+    with mock.patch.object(serve.Session, "saved", lambda self: self.state is not None or self.disk is not None or self.ckpt is not None):
+        r = switch_fails(ckpt, make, "save", True, True)
+    caught("switch_fails.save_named_dropped", r[0] == 500 and r[6].startswith("fresh"), f"its checkpoint on disk not counted: {r}")
+    r = switch_fails(ckpt, make, "read")
+    say("switch_fails.read", r[0] == 500 and r[2], r)
+    with without(('            setattr(sess, "ckpt" if at_checkpoint else "state", buf)\n', "            sess.state = buf\n")):
+        r = switch_fails(ckpt, make, "read")
+    caught("switch_fails.read_checkpoint_as_state", r[0] == 500 and not r[2], r)
 
 
 def flip_token_byte(path):
