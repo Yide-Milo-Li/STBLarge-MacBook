@@ -218,6 +218,10 @@ def child(tree, argv):
     elif broken == "extra_call":  # one library call more (the position asked as a prompt is rendered)
         real_enc = serve.Engine.enc
         serve.Engine.enc = lambda self, msgs, think: (self.lib.stbl_pos(self.m), real_enc(self, msgs, think))[1]
+    elif broken == "chunk_default":  # a prompt in pieces where --prefill-chunk-s is not given
+        argv = [*argv, "--prefill-chunk-s", "3"]
+    elif broken == "waits":  # nothing said while the prompt is read
+        chat_cli.Stop.waits = property(lambda self: lambda: False, lambda self, v: None)
     elif broken == "load":  # /load keeps the messages, not the engine state
         real_load = chat_cli.Chat.load
         chat_cli.Chat.load = lambda self, name: (real_load(self, name), self.eng.drop(self.sid))[0]
@@ -1246,6 +1250,78 @@ def check_chat(ckpt, root):
     caught("P8.load_without_the_state", m2 is not None and m2.group(2) != "resumed",
            f"prefilled {m2.group(1) if m2 else '?'} tokens ({m2.group(2) if m2 else '?'})")
 
+    # P12: a long prompt goes in one piece where --prefill-chunk-s is not given, on each model and with a second machine; a value
+    # given is taken. (The history's last tokens are a call of their own: the checkpoint.)
+    ds = X.ts.standin_ckpt(root, "deepseek_v41", X.ts.DS_ENCODING)
+    with open(os.path.join(ds, "config.json"), "w") as f:
+        json.dump({"model_type": "deepseek_v41", "quantization_config": {"quant_method": "fp8"}}, f)
+    long = [f"row {i}: the keeper logs the tide." for i in range(60)]
+
+    def pieces(ck, *args, **env):
+        """The tokens of each prefill call of the first message (one of more than 1,500 tokens)."""
+        tr = os.path.join(root, f"p12-{len(os.listdir(root))}.json")
+        t = Term(tree, ["run", ck, "-n", "8", "--state-dir", os.path.join(root, "chat-state"), *args], {**base_env, "FAKE_TRACE": tr, **env})
+        t.expect(r">>> ")
+        t.wait_quiet(1)
+        t.send('"""\r')
+        for x in long:
+            t.expect(r"\.\.\. ", 10)
+            t.send(x + "\r")
+        t.expect(r"\.\.\. ", 10)
+        t.send('"""\r')
+        t.expect(r">>> ", 60)
+        t.send("/bye\r")
+        rc = t.wait()
+        calls = [c[3] for c in json.load(open(tr)) if c[0] == "stbl_prefill"] if os.path.isfile(tr) else []
+        return (rc, sum(calls) > 1500, sum(n >= 64 for n in calls))
+    two, s3 = {"STBL_CLUSTER_WORKER": "worker:18700"}, ("--prefill-chunk-s", "3")
+    got = {"DeepSeek-V4.1": pieces(ds), "two machines": pieces(ds, **two), "Qwen": pieces(ckpt)}
+    say("P12.one_piece", set(got.values()) == {(0, True, 1)}, f"(exit code, the whole prompt, calls of 64 tokens or more): {got}")
+    got = {"DeepSeek-V4.1": pieces(ds, *s3), "two machines": pieces(ds, *s3, **two), "Qwen": pieces(ckpt, *s3)}
+    say("P12.in_pieces_when_asked", all(g[:2] == (0, True) and g[2] > 1 for g in got.values()), f"--prefill-chunk-s 3: {got}")
+    g = pieces(ds, FAKE_BROKEN="chunk_default")
+    caught("P12.pieces_by_default", g[2] > 1, g)
+
+    # P13: Ctrl+C while such a prompt is read (each prefill one C call of 2 s): said at once, a second one changes nothing, the turn
+    # ends when the prompt is read, with the prefill's own token and no verify forward; the next message goes on from it
+    def ctrl_c_whole(ck, *args, n_keys=1, **env):
+        mark = os.path.join(root, f"p13-{len(os.listdir(root))}")
+        t = Term(tree, ["run", ck, "-n", "40", "--verbose", "--state-dir", os.path.join(root, "chat-state"), *args],
+                 {**base_env, "FAKE_PREFILL_C": "2", "FAKE_PREFILL_MARK": mark, **env})
+        t.expect(r">>> ")
+        t.wait_quiet(3)
+        calls = lambda: open(mark).read().count("\n") if os.path.isfile(mark) else 0  # noqa: E731
+        n0 = calls()
+        t.send("tell me\r")
+        t.expect(r"tell me", 10)
+        t1 = time.monotonic()
+        while calls() == n0 and time.monotonic() - t1 < 60:
+            t.pump(0.05)
+        t0 = time.monotonic()
+        for _ in range(n_keys):
+            t.wait_quiet(0.3)  # (read meanwhile: a key flushes what the terminal has not given yet)
+            t.send("\x03")
+        said = t.expect(r"stopping once the whole prompt is read \(Ctrl\+C\)", 1.2) is not None
+        dt = time.monotonic() - t0
+        m = t.expect(r"generation (\d+) tokens .*?\((\d+) forwards\).*?stopped \(Ctrl\+C\)", 30)
+        t.expect(r">>> ", 10)
+        t.send("go on\r")
+        ok = t.expect(r"prefill (\d+) tokens in [\d.]+ s \([\d.]+ tok/s, (resumed[^)]*)\)", 60)
+        t.expect(r">>> ", 10)
+        t.send("/bye\r")
+        rc = t.wait()
+        return {"said": said, "after_s": round(dt, 1), "tokens, forwards": m and (int(m[1]), int(m[2])), "next": ok and (int(ok[1]), ok[2]), "rc": rc,
+                "times": t.text.count("stopping once"), "trace": "Traceback" in t.text}
+    r = ctrl_c_whole(ds)  # (the stand-in encoding ends no answer with its end token: its next message is fed whole)
+    say("P13.said_at_once_and_stops_when_read", r["said"] and r["after_s"] < 1.5 and r["tokens, forwards"] == (1, 0) and r["rc"] == 0 and r["times"] == 1
+        and not r["trace"], r)
+    r = ctrl_c_whole(ckpt, n_keys=3)
+    say("P13.three_keys_as_one", r["said"] and r["tokens, forwards"] == (1, 0) and r["next"] is not None and r["rc"] == 0 and r["times"] == 1 and not r["trace"], r)
+    r = ctrl_c_whole(ckpt, *s3)
+    say("P13.in_pieces_nothing_said", not r["said"] and r["times"] == 0 and r["next"] is not None and r["rc"] == 0, r)
+    r = ctrl_c_whole(ds, FAKE_BROKEN="waits")
+    caught("P13.nothing_said", not r["said"], r)
+
     # P9: the load's progress line (in place, one line) and Ctrl+C while loading
     t = Term(tree, [*run, "hi"], {**base_env, "FAKE_OPEN_DELAY": "2.5"})
     ok = t.expect(r"loading the model \.\.\. [12] s", 10) is not None and t.expect(r"loaded in \d+ s", 10) is not None
@@ -1461,10 +1537,10 @@ def check_resume(ckpt, root):
              ("think about it", 4), ("more", None), ("/set nothink", None), ("plain again", None), ("/save t1", None), ("/clear", None),
              ("after clear", None), ("/load t1", None), ("after load", None)]
 
-    def run():
+    def run(steps=steps, chunk=1e-9):
         with contextlib.redirect_stderr(io.StringIO()):
             eng = ts.make_engine(ckpt, ctx=16384)
-        eng.fake.leaf_every, eng.chunk_s = 2, 1e-9  # the prefill in pieces of PF_PROBE tokens, Ctrl+C checked between them
+        eng.fake.leaf_every, eng.chunk_s = 2, chunk  # (1e-9: the prefill in pieces of PF_PROBE tokens, Ctrl+C checked between them; 0: one piece)
         eng.held, real = [], eng.lib.stbl_prefill
         eng.lib.stbl_prefill = lambda m, arr, n, lg: (real(m, arr, n, lg), eng.held.append(list(eng.fake.seq)))[0]
         reqs, sts, real_chat = [], [], eng.chat
@@ -1501,6 +1577,8 @@ def check_resume(ckpt, root):
         return res
     res = run()
     say("resume.chat_turns_hold_a_new_request", all(ok for _, ok in res), ", ".join(f"{t!r} {'=' if ok else '!='}" for t, ok in res))
+    res = run([(long, 0), ("go on", None), ("more", 0), ("and now?", None)], 0)  # 0: Ctrl+C while the prompt was read, seen before the first verify forward
+    say("resume.after_a_prompt_in_one_piece", all(ok for _, ok in res), ", ".join(f"{t!r} {'=' if ok else '!='}" for t, ok in res))
     real = serve.Engine.chat
     serve.Engine.chat = ts.text_after_history(real)  # counter-example: a named conversation fed as before
     try:

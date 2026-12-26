@@ -427,10 +427,12 @@ class Stop:
     """Ctrl+C while an answer streams: the turn ends at the engine's next verify forward. t: when Python's handler ran (the turn
     stops from then); key: when the signal arrived. Python runs a handler only once the C call in progress returns (a verify
     forward, or a whole prefill), so the key's time is taken apart: signal.set_wakeup_fd has the signal's C handler write its
-    number to a pipe at once, and a thread reading the pipe notes the time."""
+    number to a pipe at once, and a thread reading the pipe notes the time. waits: whether the prompt is still being read in one
+    piece (Chat.answer sets it), which the stop has to wait for: the thread then says so at once."""
 
     def __init__(self):
         self.t = self.key = None
+        self.waits, self.said = lambda: False, False
 
     def __enter__(self):
         self.old = signal.signal(signal.SIGINT, self.on)
@@ -446,6 +448,9 @@ class Stop:
             while b := os.read(self.r, 1):
                 if b[0] == signal.SIGINT and self.key is None:
                     self.key = time.monotonic()
+                if b[0] == signal.SIGINT and not self.said and self.waits():
+                    self.said = True
+                    print("\nstblarge: stopping once the whole prompt is read (Ctrl+C)", file=TERM or sys.stderr, flush=True)
         except OSError:
             pass
 
@@ -511,6 +516,8 @@ class Chat:
         t0 = time.monotonic()
         while True:
             pr = Printer(self.srv, eng, think, self.s["hidethinking"])
+            if stop and eng.chunk_s <= 0:
+                stop.waits = lambda pr=pr: pr.t_first is None
             try:
                 out, st = eng.chat(self.request(cap), self.sid, pr.emit, True, stop.alive if stop else None)
                 break
