@@ -1,0 +1,2 @@
+# The engine pins kernels.metal and others by the SHA-256 of their bytes.
+*.metal text eol=lf

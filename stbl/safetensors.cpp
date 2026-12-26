@@ -256,6 +256,7 @@ bool StDir::open(const std::string &dir, std::string &err) {
                 });
                 StTensor t;
                 t.type = dtype_id(dtype);
+                t.is_i64 = dtype == "I64";
                 t.dims.assign(shape.rbegin(), shape.rend());
                 t.shard = sh;
                 if (offs.size() != 2 || offs[1] < offs[0]) throw std::runtime_error("bad data_offsets for " + name);
@@ -307,6 +308,7 @@ void StDir::add_file(const std::string &path) {
         });
         StTensor t;
         t.type = dtype_id(dtype);
+        t.is_i64 = dtype == "I64";
         t.dims.assign(shape.rbegin(), shape.rend());
         t.shard = sh;
         if (offs.size() != 2 || offs[1] < offs[0]) throw std::runtime_error("bad data_offsets for " + name);

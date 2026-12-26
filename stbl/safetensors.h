@@ -14,6 +14,7 @@ struct StTensor {
     uint32_t type = 0;           // DT_*
     std::vector<uint64_t> dims;  // innermost first: dims[0] is the contiguous (last safetensors) dimension
     int shard = 0;
+    bool is_i64 = false;         // type is ~0u for I64 as for any other type without a DT_* code
     uint64_t offset = 0;         // absolute offset of the data in the shard file
     uint64_t nbytes = 0;
 };
