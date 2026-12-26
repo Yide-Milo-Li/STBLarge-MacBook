@@ -314,10 +314,11 @@ int main(int argc, char **argv) try {
         std::vector<int> input(first + 1);
         for (size_t i = 0; i < input.size(); ++i) input[i] = ids[i % ids.size()];
         // Keep demand loading enabled while avoiding repeated evictions
-        // on the way to the first selected group.
+        // on the way to the first selected group. This is the smallest default
+        // capacity: a Mac with 48 GiB swapped during a run with 5,120 slots.
         const uint64_t all = uint64_t{shape.experts} * shape.qsa.size();
         check(all > 64, "the model has too few experts for a demand-loaded cache");
-        const int slots = static_cast<int>(std::min<uint64_t>(all - 1, 5120));
+        const int slots = static_cast<int>(std::min<uint64_t>(all - 1, 3840));
         test_state(ckpt, input, first - 1, slots);
         test_state(ckpt, input, first, slots);
         std::cout << "PASS state before and after index selection at " << first << " visible rows\n";
