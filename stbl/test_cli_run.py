@@ -221,6 +221,11 @@ def child(tree, argv):
     elif broken == "load":  # /load keeps the messages, not the engine state
         real_load = chat_cli.Chat.load
         chat_cli.Chat.load = lambda self, name: (real_load(self, name), self.eng.drop(self.sid))[0]
+    elif broken == "startup_again":  # the startup time after every answer
+        chat_cli.Chat.startup = property(lambda self: self.a.startup_s, lambda self, v: None)
+    elif broken == "startup_counted":  # the load's seconds in the prefill's
+        real_stats = chat_cli.Chat.stats
+        chat_cli.Chat.stats = lambda self, st, *a: real_stats(self, {**st, "prefill_s": st["prefill_s"] + self.a.startup_s}, *a)
     if argv and argv[0] in ("run", "serve") and "--lib" not in argv:
         argv = [*argv, "--lib", so]
     sys.argv = ["stblarge", *argv]
@@ -1274,6 +1279,31 @@ def check_chat(ckpt, root):
     rc = t.wait()
     say("P10.context_full", warned and full and ok and rc == 0, f"warned {warned}, did not fit {full}, rc {rc}")
 
+    # P11: --verbose: the first answer's line starts with the startup time (the seconds of "loaded in"), no later one has it, nor
+    # one after /set verbose in a conversation that has an answer already
+    def lines(before, *args, **env):
+        """The verbose lines of two messages (`before`: commands sent before the first and before the second), the screen."""
+        t = term(*args, **env)
+        t.expect(r">>> ")
+        for text, cmd in zip(("hello", "go on"), before):
+            for c in (*cmd, text):
+                t.send(c + "\r")
+                t.expect(r">>> ", 30)
+        t.send("/bye\r")
+        t.wait()
+        return re.findall(r"^stblarge: ((?:startup .*?; )?first token after .*)$", t.text.replace("\r", ""), re.M), t.text
+    up = re.compile(r"startup (\d+\.\d) s \(not counted in the speeds\); first token after ")
+    got, text = lines(((), ()), "--verbose", FAKE_OPEN_DELAY="1.5")
+    m, ld = up.match(got[0]) if got else None, re.search(r"loaded in (\d+) s", text)
+    say("P11.startup_on_the_first_answer_only", len(got) == 2 and m is not None and ld is not None and float(m[1]) >= 1.5
+        and abs(float(m[1]) - int(ld[1])) <= 0.56 and "startup" not in got[1], f"loaded in {ld and ld[1]} s; {got}")
+    got, _ = lines((("/set verbose",), ()))
+    say("P11.set_before_the_first_answer", len(got) == 2 and up.match(got[0]) is not None and "startup" not in got[1], got)
+    got, _ = lines(((), ("/set verbose",)))
+    say("P11.set_after_the_first_answer", len(got) == 1 and "startup" not in got[0], got)
+    got, _ = lines(((), ()), "--verbose", FAKE_BROKEN="startup_again")
+    caught("P11.startup_after_every_answer", len(got) == 2 and "startup" in got[1], got)
+
 
 def check_pipe(ckpt, root):
     X = Expect(ckpt)
@@ -1289,6 +1319,23 @@ def check_pipe(ckpt, root):
     r = subprocess.run(["nice", "-n", "15", PY, "-B", THIS, "--child", tree, "run", ckpt, "-p", "hello", "-n", "40"], input=b"ignored",
                        capture_output=True, env=env, timeout=120)
     say("pipe: -p does not read stdin", r.returncode == 0 and r.stdout.decode() == X.conv(["hello"])[0] + "\n", "")
+
+    def timed(delay, *args, **extra):
+        """One prompt with a load of `delay` seconds and a second in each prefill call: its lines on stderr, and --verbose's
+        startup, first token and prefill seconds and prefill speed."""
+        r = subprocess.run(["nice", "-n", "15", PY, "-B", THIS, "--child", tree, "run", ckpt, "-p", "hello", "-n", "40", *args], stdin=subprocess.DEVNULL,
+                           capture_output=True, env={**env, "FAKE_OPEN_DELAY": str(delay), "FAKE_PREFILL_C": "1", **extra}, timeout=120)
+        err = r.stderr.decode().splitlines()
+        m = re.search(r"^stblarge: startup ([\d.]+) s \(not counted in the speeds\); first token after ([\d.]+) s; prefill \d+ tokens in ([\d.]+) s "
+                      r"\(([\d.]+) tok/s, fresh\)", "\n".join(err), re.M)
+        return err, [float(x) for x in m.groups()] if m else [0.0] * 4
+    (_, a), (err, b), (plain, _), (_, c) = timed(0, "--verbose"), timed(4, "--verbose"), timed(4), timed(4, "--verbose", FAKE_BROKEN="startup_counted")
+    near = lambda x: abs(x[1] - a[1]) < 1 and abs(x[2] - a[2]) < 1 and abs(x[3] - a[3]) < 0.4 * a[3]  # noqa: E731
+    say("pipe: a slow load is the startup time, not in the speeds", a[2] >= 1 and b[0] >= 4 > a[0] + 1 and near(b),
+        f"startup, first token, prefill seconds and tok/s: {a} with no delay, {b} with 4 s")
+    caught("pipe: the load counted in the prefill", b[0] >= 4 and c[0] >= 4 and not near(c), c)
+    script = [[x for x in e if re.fullmatch(r"stblarge: \d+ tokens, [\d.]+ tok/s, prefill \d+ tokens [\d.]+ s", x)] for e in (err, plain)]
+    say("pipe: the line scripts read, with --verbose and without", [len(x) for x in script] == [1, 1] and "startup" not in "\n".join(plain), script)
 
 
 def check_memlock(ckpt, root):

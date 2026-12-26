@@ -669,7 +669,7 @@ def chat(argv):
                     "low; --think=off: none); the reasoning shows in grey")
     ap.add_argument("--hidethinking", action="store_true", help="do not show the reasoning")
     ap.add_argument("--verbose", action="store_true", help="after each answer: time to the first token, prefill and generation "
-                    "speeds, tokens per verify forward")
+                    "speeds, tokens per verify forward; after the first one also the startup time, which is in none of them")
     ap.add_argument("--format", choices=["json"], help="answer in JSON")
     ap.add_argument("--image", action="append", metavar="PATH", help="an image sent with the first message (again for more); on a "
                     "model that takes images, image files named in a message go with it too")
@@ -737,8 +737,9 @@ def chat(argv):
         finally:
             if tk:
                 tk.stop()
+        a.startup_s = time.monotonic() - t0  # (--verbose's first answer shows it)
         if tk:
-            chat_cli.say(f"{srv.MODEL} loaded in {time.monotonic() - t0:.0f} s")
+            chat_cli.say(f"{srv.MODEL} loaded in {a.startup_s:.0f} s")
         chat_cli.run(srv, eng, srv.CKPT, a, think, prompt)
     except BaseException as e:
         if quiet:

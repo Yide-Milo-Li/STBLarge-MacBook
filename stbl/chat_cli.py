@@ -480,6 +480,7 @@ class Chat:
         self.rl = None
         self.pics = Pictures(ckpt)
         self.extra = list(getattr(a, "image", None) or [])  # --image's parts: with the first message sent
+        self.startup = getattr(a, "startup_s", None)  # the load's seconds (cli.py), for --verbose's line after the first answer
 
     # ---- one turn
     def request(self, cap):
@@ -538,6 +539,7 @@ class Chat:
             say(self.stats(st, pr, t0, stop))
         elif stop is not None and stop.t is not None:
             say(f"stopped (Ctrl+C) after {st['gen_tokens']} tokens")
+        self.startup = None
         self.msgs.append({"role": "assistant", "content": msg.get("content") or "", **({"reasoning_content": msg["reasoning_content"]}
                                                                                         if msg.get("reasoning_content") else {})})
         if stop is not None and self.pos >= 0.9 * eng.max_len():
@@ -546,13 +548,16 @@ class Chat:
         return True
 
     def stats(self, st, pr, t0, stop):
-        """--verbose's line: the time to the first token, prefill and generation speeds, tokens per verify forward."""
+        """--verbose's line: the time to the first token, prefill and generation speeds, tokens per verify forward; after the
+        first answer the startup time before them, which none of them counts."""
         pf = st["prefill_tokens"] / st["prefill_s"] if st["prefill_s"] else 0.0
         per = (st["gen_tokens"] - 1) / st["passes"] if st["passes"] else 0.0
         line = (f"first token after {(pr.t_first or time.monotonic()) - t0:.2f} s; prefill {st['prefill_tokens']} tokens in "
                 f"{st['prefill_s']:.2f} s ({pf:.1f} tok/s, {st['how']}); generation {st['gen_tokens']} tokens at "
                 f"{st['decode_tok_s'] or 0:.2f} tok/s, {per:.2f} tokens per verify forward ({st['passes']} forwards); "
                 f"context {st['pos']} of {self.eng.max_len()}")
+        if self.startup is not None:
+            line = f"startup {self.startup:.1f} s (not counted in the speeds); " + line
         if "lenient_tokens" in st:
             line += f"; {st['lenient_tokens']} tokens accepted leniently (accept {st['draft_accept_ratio']:g})"
         if st.get("context_shift"):
