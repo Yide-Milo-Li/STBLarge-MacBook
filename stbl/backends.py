@@ -328,6 +328,25 @@ def row_of(lib, name=None, system=None):
             or here[0])
 
 
+def metal_kv(path, lib, backend=None):
+    """Check explicit KV requests before an older Metal engine can silently ignore them."""
+    hot = os.environ.get("STBL_METAL_KV_HOT")
+    enabled = hot not in (None, "", "0")
+    if not enabled and not os.environ.get("STBL_METAL_KV_TRACE"):
+        return False
+    if row_of(path, backend) is not METAL:
+        return False
+    if enabled:
+        # Match kv_settings() even when Python is given more digits than int() accepts.
+        digits = hot.lstrip("0")
+        n = int(digits) if digits.isascii() and digits.isdecimal() and len(digits) <= 10 else 0
+        if not n or n % 4 or n > 1 << 30:
+            raise SystemExit("STBL_METAL_KV_HOT must be 0 or a positive multiple of 4 up to 2^30")
+    if not hasattr(lib, "stbl_metal_kv_stats"):
+        raise SystemExit(f"stbl: {path} lacks tiered KV and selection tracing. Rebuild with make -C stbl/metal/engine install")
+    return enabled
+
+
 class Pick:
     """What pick() found: row and lib (None: none to use, why() says why and fixes() what to do); note, the line to print when
     the library picked is not the only one that runs here."""
@@ -500,13 +519,14 @@ def load_library(lib, backend=None):
         missing = missing_symbols(engine)
         if missing:
             raise OldLibrary(f"an older build, without {', '.join(missing)}, which run and serve need")
+    return engine
 
 
 def check(lib, backend=None):
     """Before a model is fetched, converted or loaded: the engine library is there and loads; else why, and what to do
     (SystemExit), in the words of its backend (row_of)."""
     try:
-        load_library(lib, backend)
+        engine = load_library(lib, backend)
     except OldLibrary as e:
         # Built from this checkout, whose serve.py needs them: --lib can name another checkout's, which would come out the same.
         new = os.path.join(HERE, METAL["lib"])
@@ -526,6 +546,7 @@ def check(lib, backend=None):
         sys.exit(f"stblarge: the engine library {lib} does not load ({e}); no {b['device']} found ({detail}), which the {b['label']} "
                  f"engine runs on. If one is there, build it again on this machine, with {build}")
     if row_of(lib, backend) is METAL:
+        metal_kv(lib, engine, backend)
         problem = shader_error(lib, os.environ)
         if problem:
             sys.exit("stblarge: " + problem)

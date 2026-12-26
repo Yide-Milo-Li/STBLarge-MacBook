@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import sys
+from unittest.mock import patch
 
 import numpy as np
 
@@ -303,6 +304,11 @@ def main():
     expect(isinstance(error, SystemExit) and "no draft head" in str(error.code), f"a run with drafts ended with {error!r}")
 
     # The test sees a library that lacks an entry point the suite binds beside another one.
+    with patch.object(bench_suite.backends, "SYSTEM", "Darwin"):
+        for setting, value in (("STBL_METAL_KV_HOT", "4"), ("STBL_METAL_KV_TRACE", "trace.jsonl")):
+            lib, _, _, _, error = suite(a.tmp, setting, [prompt], 6, names - {"stbl_metal_kv_stats"}, {**nospec, setting: value})
+            expect(isinstance(error, SystemExit) and "lacks tiered KV" in str(error) and lib.ctx is None,
+                   f"old library opened with {setting}: {error!r}")
     lib, stats, ids, top, error = suite(a.tmp, "lacks", [prompt], 6, names - {"stbl_leaf_stats"}, nospec)
     expect(isinstance(error, AttributeError) and "stbl_leaf_stats" in str(error), f"without stbl_leaf_stats the run ended with {error!r}")
     lib, stats, ids, top, error = suite(a.tmp, "lacks2", [prompt], 6, names - {"stbl_prefetch"}, nospec)

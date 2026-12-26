@@ -246,6 +246,7 @@ def run(out_path, name, bench, lib_path, tokens=0):
     os.environ.setdefault("STBL_DSPARK", "1")
 
     lib = ctypes.CDLL(lib_path)
+    backends.metal_kv(lib_path, lib)
     lib.stbl_open.restype = ctypes.c_void_p
     lib.stbl_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
     lib.stbl_vocab.argtypes = [ctypes.c_void_p]

@@ -3,21 +3,27 @@ restore (llama.cpp server's slot save / restore). A save is two files beside eac
 session's tokens) and <name>.state (the engine state, stbl_state_save's bytes). A state is read back only by the same engine build
 (lib md5) and model; otherwise the record alone is read (the conversation is then prefilled again)."""
 
+import errno
 import hashlib
 import json
+import mmap
 import os
 import re
+import sys
+import tempfile
 import time
 from array import array
+from contextlib import contextmanager
 
 import numpy as np
 
 FORMAT = "stblarge-chat 1"
 NAME_RX = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # no path separator, no leading dot
 SHA_RX = re.compile(r"[0-9a-f]{64}")
-# engine switches that do not change what a saved state holds: where the engine's files go and how much memory the expert cache
-# leaves (serve sets them itself); every other STBL_* variable is part of a state's fingerprint
-NOT_STATE = ("STBL_STATE_DIR", "STBL_CACHE_RESERVE_GIB", "STBL_CACHE_HEADROOM_GIB", "STBL_CACHE_MAX_GIB", "STBL_OFFICIAL")
+# Storage, expert cache headroom and diagnostics do not affect state. Metal serializes the same logical keys
+# and values for every hot window and trace range.
+NOT_STATE = ("STBL_STATE_DIR", "STBL_CACHE_RESERVE_GIB", "STBL_CACHE_HEADROOM_GIB", "STBL_CACHE_MAX_GIB", "STBL_OFFICIAL",
+             "STBL_METAL_KV_HOT", "STBL_METAL_KV_DIR", "STBL_METAL_KV_TRACE", "STBL_METAL_KV_TRACE_BEGIN", "STBL_METAL_KV_TRACE_END")
 
 
 def content_id(ckpt, name):
@@ -56,19 +62,23 @@ def durable_write(path, data):
     """data (bytes, or a contiguous numpy array) to path through path.part: the file synced, renamed, then its directory synced, so
     that after a power loss or a kernel crash path is the old file or the whole new one, not a renamed file whose data never
     reached the disk. Returns data's sha256 (hex). For the files kept across restarts: prefix snapshots and /slots saves."""
-    mv = memoryview(data).cast("B")
-    digest = hashlib.sha256(mv).hexdigest()
-    with open(path + ".part", "wb") as f:
-        f.write(mv)
-        f.flush()
-        os.fsync(f.fileno())
+    with memoryview(data).cast("B") as mv:
+        digest = hashlib.sha256(mv).hexdigest()
+        with open(path + ".part", "wb") as f:
+            f.write(mv)
+            f.flush()
+            os.fsync(f.fileno())
     os.replace(path + ".part", path)
+    sync_directory(path)
+    return digest
+
+
+def sync_directory(path):
     fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
-    return digest
 
 
 def sha256_of(buf):
@@ -122,6 +132,54 @@ def prune_prefixes(root, model, fp, lib_md5):
     return out
 
 
+def reserve_state(fd, size):
+    """Back every page before a native store. Extending a sparse file alone can turn ENOSPC into SIGBUS."""
+    if not 0 < size <= sys.maxsize:
+        raise OSError(f"invalid engine state size {size}")
+    if hasattr(os, "posix_fallocate"):
+        os.posix_fallocate(fd, 0, size)
+    elif sys.platform == "darwin":
+        import fcntl
+        import struct
+        # Darwin <sys/fcntl.h>, fstore_t: allocate the entire range starting at the physical EOF of this new file.
+        F_PREALLOCATE, F_ALLOCATEALL, F_PEOFPOSMODE = 42, 4, 3
+        request = struct.Struct("=Iiqqq")
+        result = fcntl.fcntl(fd, F_PREALLOCATE, request.pack(F_ALLOCATEALL, F_PEOFPOSMODE, 0, size, 0))
+        if request.unpack(result)[-1] < size:
+            raise OSError(errno.ENOSPC, "incomplete state file reservation")
+        os.ftruncate(fd, size)
+    else:
+        raise OSError("safe state file preallocation is unavailable")
+    st = os.fstat(fd)
+    if st.st_size != size or getattr(st, "st_blocks", 0) * 512 < size:
+        raise OSError(errno.ENOSPC, "incomplete state file reservation")
+
+
+def write_mapped(f, size, save, checksum=False):
+    """The mapping is valid only for the duration of the synchronous transfer."""
+    fd = f.fileno()
+    reserve_state(fd, size)
+    with mmap.mmap(fd, size, access=mmap.ACCESS_WRITE) as buf:
+        save(buf)
+        digest = sha256_of(buf) if checksum else None
+        buf.flush()
+    os.fsync(fd)
+    if hasattr(os, "posix_fadvise"):
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    return digest
+
+
+@contextmanager
+def mapped_state(disk):
+    """Only this process's own spill files are mapped. A named save can be truncated by its owner during a read."""
+    path, size = disk
+    with open(path, "rb") as f:
+        if os.fstat(f.fileno()).st_size != size:
+            raise OSError("state file is of another size")
+        with mmap.mmap(f.fileno(), size, access=mmap.ACCESS_READ) as buf:
+            yield buf
+
+
 class Spill:
     """Sessions past the memory budget on disk instead of dropped (serve --session-disk-gib): a session's checkpoint and its state are
     each written to a <dir>/<n>.state, and the one the conversation goes on from is read back (then both are removed); at most
@@ -146,6 +204,23 @@ class Spill:
                 except OSError:
                     pass
         os.makedirs(self.dir, exist_ok=True)
+
+    def put_mapped(self, size, save):
+        """A state written by save(buffer) straight to its file: its (path, bytes), charged only once it is complete. The file is not
+        kept open: many short conversations would take the descriptors (256 by default on macOS) that connections need."""
+        if size > self.budget - self.used:
+            raise OSError(f"--session-disk-gib has {self.budget - self.used} bytes free for a {size}-byte state")
+        self.n += 1
+        path = os.path.join(self.dir, f"{self.n}.state")
+        with open(path, "x+b") as f:
+            try:
+                write_mapped(f, size, save)
+            except BaseException:
+                os.remove(path)
+                raise
+        self.used += size
+        self.counts["spilled"] += 1
+        return path, size
 
     def put(self, buf):
         """A state to disk: its (path, bytes), or None when it cannot be written. On the drive when this returns, and out of the page
@@ -221,19 +296,94 @@ def save(eng, sess, base, record):
     """Writes the record (a dict: what the caller keeps, e.g. its messages and settings) and, when sess has an engine state (it is
     the engine's or saved in memory), that state and the session's tokens. Returns (tokens saved, state bytes written)."""
     os.makedirs(os.path.dirname(base), exist_ok=True)
+    if not getattr(eng, "tiered_kv", False):
+        return save_files(eng, sess, base, record)
+    # Finish both writes before publishing either file. A failed allocation or metadata write keeps the previous save.
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(base)) as tmp:
+        stage, old, state = os.path.join(tmp, "new"), os.path.join(tmp, "old.state"), base + ".state"
+        n, size = save_files(eng, sess, stage, record)
+        try:
+            if size:
+                if os.path.lexists(state):
+                    os.replace(state, old)
+                os.replace(stage + ".state", state)
+            os.replace(stage + ".json", base + ".json")
+        except BaseException:  # an interrupt too: the previous state must leave tmp before tmp is removed
+            if os.path.exists(stage + ".json"):
+                if os.path.lexists(old):
+                    os.replace(old, state)
+                elif size and not os.path.exists(stage + ".state"):
+                    os.remove(state)
+            raise
+        sync_directory(base)
+        return n, size
+
+
+def save_files(eng, sess, base, record):
     data = {"format": FORMAT, "model": os.path.abspath(eng.ckpt_path), "lib_md5": eng.lib_md5, "fp": getattr(eng, "fp", None), "ctx": eng.ctx,
             "time": time.time(), **record}
     n, nbytes = 0, 0
-    if sess is not None and sess.turns and (eng.cur is sess or sess.state is not None):
-        buf = eng.save_state() if eng.cur is sess else sess.state
-        digest = durable_write(base + ".state", buf)
+    tiered = getattr(eng, "tiered_kv", False)
+    if sess is not None and sess.turns and (eng.cur is sess or sess.state is not None or (tiered and sess.disk)):
+        if tiered and eng.cur is sess:
+            # This is the requested output itself, independent of the idle-session spill quota.
+            nbytes = eng.lib.stbl_state_size(eng.m) or eng.check(-1)  # 0: the engine failed, and stbl_error says why
+            with open(base + ".state", "x+b") as f:
+                digest = write_mapped(f, nbytes, eng.save_state, checksum=True)
+        elif tiered and sess.disk:
+            with mapped_state(sess.disk) as buf:
+                digest, nbytes = durable_write(base + ".state", buf), len(buf)
+        else:
+            buf = eng.save_state() if eng.cur is sess else sess.state
+            digest, nbytes = durable_write(base + ".state", buf), int(buf.nbytes)
         data["session"] = {"msgs": sess.msgs, "tools": sess.tools, "think": sess.think, "pending": list(sess.pending),
-                           "hist": list(sess.hist), "state_bytes": int(buf.nbytes), "state_sha256": digest}
+                           "hist": list(sess.hist), "state_bytes": nbytes, "state_sha256": digest}
         if getattr(sess, "imgs", None):  # the images among its tokens (their positions: the state holds none)
             data["session"]["imgs"] = [[s, n, key, list(grid)] for s, n, key, grid in sess.imgs]
-        n, nbytes = len(sess.hist), int(buf.nbytes)
+        n = len(sess.hist)
     durable_write(base + ".json", json.dumps(data, ensure_ascii=False).encode())
     return n, nbytes
+
+
+def restore_tiered(eng, sess, path, ses):
+    """Validate a stable copy before replacing the destination session. Never map a user-controlled path."""
+    wrong_size = "its state file is missing or of another size"
+    if not os.path.isfile(path):
+        return wrong_size
+    with open(path, "rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        if not size or size != ses["state_bytes"]:
+            return wrong_size
+
+        def read(buf):
+            # Keep individual I/O calls below the host's transfer limit even for multi-GiB images.
+            with memoryview(buf) as view:
+                for start in range(0, size, 1 << 20):
+                    with view[start:start + (1 << 20)] as chunk:
+                        if f.readinto(chunk) != len(chunk):
+                            raise ValueError(wrong_size)
+                if f.read(1):
+                    raise ValueError(wrong_size)
+            if "state_sha256" in ses and sha256_of(buf) != ses["state_sha256"]:
+                raise ValueError("its state file does not match its checksum")
+        try:
+            if size <= eng.store.budget - eng.stored_bytes():
+                try:
+                    sess.state = np.empty(size, np.uint8)
+                except MemoryError:
+                    if not eng.store.spill:
+                        raise
+            if sess.state is not None:
+                read(sess.state)
+            elif eng.store.spill:
+                # Idle sessions make way as for any other state, except the one this save is to replace.
+                eng.counters["dropped"] += eng.store.disk_room(size, eng.store.get(sess.sid), True, None)
+                sess.disk = eng.store.spill.put_mapped(size, read)
+            else:
+                return f"{size} bytes exceed the remaining --session-budget-gib and disk spill is disabled"
+        except (OSError, MemoryError, OverflowError, ValueError) as e:
+            return getattr(e, "strerror", None) or str(e) or "cannot allocate the saved state"
+    return None
 
 
 def load(eng, base, Session, sid):
@@ -253,16 +403,24 @@ def load(eng, base, Session, sid):
         return data, None, "saved by another engine build"
     if data.get("fp") != getattr(eng, "fp", None):
         return data, None, "saved with other weights or engine switches"
-    buf = np.fromfile(base + ".state", np.uint8) if os.path.isfile(base + ".state") else None
-    if buf is None or buf.nbytes != ses["state_bytes"]:
-        return data, None, "its state file is missing or of another size"
-    if "state_sha256" in ses and sha256_of(buf) != ses["state_sha256"]:  # (a save made before the checksum: read as it is; the caller says so)
-        return data, None, "its state file does not match its checksum"
+    tiered = getattr(eng, "tiered_kv", False)
+    if not tiered:
+        buf = np.fromfile(base + ".state", np.uint8) if os.path.isfile(base + ".state") else None
+        if buf is None or buf.nbytes != ses["state_bytes"]:
+            return data, None, "its state file is missing or of another size"
+        if "state_sha256" in ses and sha256_of(buf) != ses["state_sha256"]:  # before the checksum: read as it is
+            return data, None, "its state file does not match its checksum"
     if len(ses["hist"]) >= eng.max_len():
         return data, None, "longer than this server's context"
-    eng.drop(sid)  # only now: a save that cannot be restored leaves the conversation sid as it was
-    sess = eng.store.put(Session(sid))
+    sess = Session(sid)
     sess.msgs, sess.tools, sess.think = ses["msgs"], ses["tools"], ses["think"]
-    sess.pending, sess.hist, sess.state, sess.turns = list(ses["pending"]), array("i", ses["hist"]), buf, 1
+    sess.pending, sess.hist, sess.turns = list(ses["pending"]), array("i", ses["hist"]), 1
     sess.imgs = [(int(s), int(n), str(key), tuple(int(v) for v in grid)) for s, n, key, grid in ses.get("imgs", [])]
+    if tiered:
+        if why := restore_tiered(eng, sess, base + ".state", ses):
+            return data, None, why
+    else:
+        sess.state = buf
+    eng.drop(sid)  # only now: a save that cannot be restored leaves the conversation sid as it was
+    eng.store.put(sess)
     return data, sess, None

@@ -544,6 +544,7 @@ def main():
     path = backends.choose(model=CKPT)  # (STBL_BACKEND names one)
     backends.refuse_limits(path, None, limits, "--experts N sets its size in experts")
     lib = ctypes.CDLL(path)
+    backends.metal_kv(path, lib)
     lib.stbl_open.restype = ctypes.c_void_p
     lib.stbl_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
     lib.stbl_step.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
