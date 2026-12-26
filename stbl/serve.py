@@ -121,6 +121,7 @@ import json_constraint  # noqa: E402
 import responses_api  # noqa: E402
 import session_files  # noqa: E402
 import metrics_hist  # noqa: E402
+import vision_mem  # noqa: E402
 import vision_np  # noqa: E402
 import model_registry  # noqa: E402
 import run  # noqa: E402
@@ -136,6 +137,31 @@ def parse_body(body):
     """A request body's JSON, read as UTF-8 (RFC 8259), a leading byte order mark ignored: not an encoding json.loads would
     guess from the bytes. UnicodeDecodeError: not UTF-8; ValueError: not JSON."""
     return json.loads(body.decode("utf-8-sig") if body else "{}")
+
+
+# What a request may take of the host memory, which is the engine's too (one pool), judged when it comes.
+MEM_ALWAYS = 512 << 20  # a request that takes less is taken whatever is free
+BODY_LEAST = 256 << 20  # the body limit does not fall below this for a short --ctx, only for want of memory
+JSON_ESCAPE = 6         # the most bytes JSON writes a character's byte in (\u0061)
+BODY_BYTES = 3          # memory a byte of a body: the bytes, their text, the strings parsed (measured on a DGX Spark: 3.0)
+ELEM_BYTES = 128        # memory a JSON element parsed, at most (test_serve.py's body group measures it: lists, objects, short strings)
+
+
+def mem_left():
+    """The bytes a request may take now: MemAvailable less the line under which the machine is about to run out
+    (vision_mem.GUARD), MEM_ALWAYS at least; None where there is no /proc/meminfo (no bound)."""
+    a = vision_mem.AVAILABLE()
+    return None if a is None else max(a - vision_mem.GUARD, MEM_ALWAYS)
+
+
+def json_over(texts):
+    """The memory parsing these JSON texts (str or bytes) takes when that is more than mem_left(), else 0. Elements are counted by
+    the characters that open or part them, those inside strings too: never too few, at the speed of a search."""
+    left, n = mem_left(), sum(map(len, texts))
+    if left is None or (2 + ELEM_BYTES) * n <= left:
+        return 0
+    need = 2 * n + ELEM_BYTES * sum(t.count(c if isinstance(t, str) else c.encode()) for t in texts for c in "[{,:")
+    return need if need > left else 0
 
 
 def is_loopback(host):
@@ -200,7 +226,9 @@ def media_parts(msgs):
 
 
 def check_calls(msgs):
-    """A ValueError (400) for an assistant tool call whose id, type or function name is not a string (OpenAI's types)."""
+    """A ValueError (400) for an assistant tool call whose id, type or function name is not a string (OpenAI's types), and for calls
+    whose arguments, JSON texts the chat formats parse again, take more memory parsed than is left now."""
+    args = []
     for i, m in enumerate(msgs):
         calls = m.get("tool_calls") if isinstance(m, dict) else None
         for j, t in enumerate(calls if isinstance(calls, list) else []):
@@ -209,6 +237,11 @@ def check_calls(msgs):
             for k, v in (("id", t.get("id")), ("type", t.get("type")), ("function.name", f.get("name"))):
                 if v is not None and not isinstance(v, str):
                     raise ValueError(f"messages[{i}].tool_calls[{j}].{k}: expected a string, got {type(v).__name__}")
+            if isinstance(f.get("arguments"), str):
+                args.append(f["arguments"])
+    if need := json_over(args):
+        raise ValueError(f"the tool calls' arguments take about {need / GiB:.2f} GiB of memory parsed, {mem_left() / GiB:.2f} GiB may be "
+                         "taken now; a larger --reserve leaves more")
 
 
 MODEL = os.path.basename(CKPT.rstrip("/"))
@@ -834,7 +867,39 @@ class Stopper:
         return None
 
 
+TOKENIZE_PROBE = r"""
+import os, resource, sys
+sys.path.insert(0, sys.argv[1])
+import run
+def peak():  # this process's own: on Linux ru_maxrss starts at the parent's peak (kept through exec), VmHWM at exec
+    if os.path.exists("/proc/self/status"):
+        return next(int(ln.split()[1]) * 1024 for ln in open("/proc/self/status") if ln.startswith("VmHWM:"))
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+t = run.Tok(sys.argv[2])
+chars = max(map(len, t.t.get_vocab())) if hasattr(t.t, "get_vocab") else 0
+text, before = "a1" * (1 << 19), peak()
+t.encode(text)
+print(chars, (peak() - before) / len(text))
+"""
+TOKENIZE_BYTES = 520.0  # where it cannot be measured: the most measured (Qwen3.5's tokenizer, tokenizers 0.22.2, 4 MiB of "a1")
+
+
+def tokenizer_bounds(ckpt):
+    """(the characters of the longest token, 0: not known; the memory tokenizing takes a byte of text; whether that was measured),
+    from a child process, before the engine takes its memory: the growth of its peak resident memory over 1 MiB of letters and
+    digits in turn, a token each (the most tokens a byte)."""
+    import subprocess
+    try:
+        r = subprocess.run([sys.executable, "-c", TOKENIZE_PROBE, HERE, ckpt], capture_output=True, text=True, timeout=120)
+        chars, cost = int(r.stdout.split()[-2]), float(r.stdout.split()[-1])
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        chars, cost = 0, 0.0
+    return chars, cost if cost > 0 else TOKENIZE_BYTES, cost > 0
+
+
 class Engine:
+    tok_chars, tok_bytes = 0, 0.0  # tokenizer_bounds (the server's load sets them; 0, as in the terminal: no bound)
+
     def __init__(self, a):
         self.E, self.tok = model_registry.Format(CKPT), Tok(CKPT)  # the model's chat format
         self.ids_lock = threading.Lock()  # native(): the model's own id encoder, one call at a time
@@ -1652,6 +1717,19 @@ class Engine:
             raise ValueError(f"draft_accept_ratio must be a number in (0, 1], got {v!r}")
         return float(v) if v < 1 else None
 
+    def check_text(self, text, ctx=True):
+        """A ValueError (400) for a prompt's text not to be tokenized, whose memory grows with it: with ctx, one longer than --ctx
+        tokens can cover (vLLM's check and its words); one that takes more memory than is left now (mem_left)."""
+        n, left = self.max_len(), mem_left()
+        if ctx and self.tok_chars and len(text) > n * self.tok_chars:
+            raise ValueError(f"This model's maximum context length is {n} tokens. However, your request has at least "
+                             f"{-(-len(text) // self.tok_chars)} input tokens ({len(text)} characters). Please reduce the length of the input messages.")
+        if left is not None and 4 * len(text) * self.tok_bytes > left:
+            need = len(text.encode("utf-8", "surrogatepass")) * self.tok_bytes
+            if need > left:
+                raise ValueError(f"the request's text ({len(text)} characters) takes about {need / GiB:.2f} GiB of memory to tokenize, "
+                                 f"{left / GiB:.2f} GiB may be taken now; a larger --reserve leaves more")
+
     def enc(self, msgs, think):
         try:
             return self.E.encode(msgs, think)
@@ -1684,7 +1762,8 @@ class Engine:
     def placed(self, msgs):
         """msgs with their system messages placed for this model's template (place_system, --mid-system). A developer message
         (OpenAI's newer name for a system message) goes to a template that takes that role as it is (keeps_developer), and is
-        a system message for one that refuses it."""
+        a system message for one that refuses it. Their tool calls are checked first (check_calls)."""
+        check_calls(msgs)
         try:
             msgs = [{k: v for k, v in m.items() if k not in INTERNAL_KEYS} if isinstance(m, dict) and not INTERNAL_KEYS.isdisjoint(m)
                     else m for m in msgs]  # a client's message carries none of serve's own keys
@@ -1732,7 +1811,6 @@ class Engine:
         tokens start with its tokens or a checkpoint's; not given: from the kept session whose tokens (or a checkpoint's) the
         prompt starts with (the longest), if any. Otherwise a new sequence, from a prefix snapshot when one fits.
         st["conversation_id"]: the session used."""
-        check_calls(req["messages"])
         msgs, tools = self.placed(req["messages"]), req.get("tools") or None
         think = self.think_of(req)
         cap = self.cap_of(req)
@@ -1768,10 +1846,11 @@ class Engine:
             if not msgs or msgs[-1].get("role") != "assistant" or i < 0:
                 raise ValueError("continue_final_message: the last message must be the assistant's")
             text = text[:i]
+        on = self.shift_on if req.get("context_shift") is None else bool(req["context_shift"])
+        self.check_text(text, ctx=not on)
         # the model's own encoder's ids (its segments tokenized one by one) where it makes them, not the text's
         full = self.expand(self.native_prompt(M, think, cont) if nat else self.tok.encode(text), imgs)
         shift = None
-        on = self.shift_on if req.get("context_shift") is None else bool(req["context_shift"])
         if on and len(full) + (cap or 0) > self.max_len():
             msgs, shift = self.shift_turns(msgs, tools, think, cap, len(full))
             if shift:
@@ -2585,7 +2664,7 @@ class Handler(BaseHTTPRequestHandler):
     slow = None  # stblarge serve's line when the model's copies are not read (on /health)
     loopback = False  # --host is a loopback address (cross_site: the Host a request names is checked)
     allow_hosts = frozenset()  # --allow-host: Host values taken on a loopback --host besides localhost and IP addresses
-    max_body = 256 << 20  # --max-body-mib: a larger request body is a 413, not read
+    max_body = None  # --max-body-mib: a larger request body is a 413, not read (None: body_limit's)
     max_n = 32  # --max-n: the most choices (n) a chat request asks for
     timeout = 300  # --socket-timeout-s (socketserver's): a client that sends or reads nothing for this long is let go
 
@@ -2629,6 +2708,18 @@ class Handler(BaseHTTPRequestHandler):
         self.fail(code, why)
         self.linger(body)
         return True
+
+    def body_limit(self):
+        """(the most bytes a request body may have now, why): --max-body-mib; else the longest prompt --ctx holds, written in JSON
+        (BODY_LEAST at least), or less when the memory free now does not take that much read and parsed."""
+        if self.max_body:
+            return self.max_body, "--max-body-mib"
+        most, left = BODY_LEAST, mem_left()
+        if self.eng is not None:
+            most = max(most, JSON_ESCAPE * self.eng.max_len() * self.eng.tok_chars)
+        if left is not None and left // BODY_BYTES < most:
+            return left // BODY_BYTES, "the memory free now; a larger --reserve leaves more"
+        return most, "--ctx; --max-body-mib sets it"
 
     def linger(self, body):
         """After an error reply to a request whose body is not read: at most 1 MiB of it read, for 2 s at most (a socket closed
@@ -2725,14 +2816,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.fail(400, f"Content-Length {self.headers.get('Content-Length', '')[:40]!r} is not a number")
         if self.refused(n):  # before the body is read: a client without the key sends no body into memory
             return
-        if n > self.max_body:
-            self.fail(413, f"the request body is {n} bytes, above this server's {self.max_body} (--max-body-mib)")
+        most, why = self.body_limit()
+        if n > most:
+            self.fail(413, f"the request body is {n} bytes, above this server's {most} ({why})")
             return self.linger(n)
         try:
             body = self.rfile.read(n)
         except OSError:  # (TimeoutError: --socket-timeout-s) the client stopped sending
             self.close_connection = True
             return
+        if need := json_over([body]):
+            return self.fail(413, f"the request body's JSON takes about {need / GiB:.2f} GiB of memory parsed, {mem_left() / GiB:.2f} GiB "
+                                  "may be taken now; a larger --reserve leaves more")
         try:
             req = parse_body(body)
         except UnicodeDecodeError as e:
@@ -2918,7 +3013,9 @@ class Handler(BaseHTTPRequestHandler):
         anthropic_format(req)
         M = e.with_tools(e.placed(msgs), tools)[0]
         imgs = e.images_of(M)
-        return self.reply(200, {"input_tokens": len(e.expand(e.msgs_ids(M, think, e.enc(M, think)), imgs))})
+        text = e.enc(M, think)
+        e.check_text(text, ctx=False)
+        return self.reply(200, {"input_tokens": len(e.expand(e.msgs_ids(M, think, text), imgs))})
 
     def tokenize(self, req, path):
         """/tokenize: llama.cpp's {"content", "add_special" (default false)} or vLLM's {"prompt", "add_special_tokens"
@@ -2935,11 +3032,14 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(req.get("messages"), list):
             M, think = e.with_tools(e.placed(req["messages"]), req.get("tools") or None)[0], e.think_of(req)
             imgs = e.images_of(M)
-            ids = e.expand(e.msgs_ids(M, think, e.enc(M, think)), imgs)
+            text = e.enc(M, think)
+            e.check_text(text, ctx=False)
+            ids = e.expand(e.msgs_ids(M, think, text), imgs)
         else:
             text = req.get("content", req.get("prompt"))
             if not isinstance(text, str):
                 return self.fail(400, "content (or prompt, or messages) required")
+            e.check_text(text, ctx=False)
             special = req.get("add_special", req.get("add_special_tokens", "content" not in req))
             ids = tok.encode(text, add_special_tokens=bool(special))
         return self.reply(200, {"tokens": ids, "count": len(ids), "max_model_len": e.max_len()})
@@ -3138,6 +3238,7 @@ class Handler(BaseHTTPRequestHandler):
                              "guided_json, grammar and json_schema, /v1/responses each but response_format (text.format there): send "
                              "the prompt as a user message to /v1/chat/completions")
         sess = eng.session(sid, True)
+        eng.check_text(req["prompt"])
         ids, _ = eng.start(sess, eng.tok.encode(req["prompt"]), None)
         sampler, ratio = eng.sampler_of(req), eng.ratio_of(req)
         if sampler is not None and (sampler.miro or sampler.xtc_p) and ratio:
@@ -3364,8 +3465,9 @@ def main(prepare=None):
                     help="requests served at once (default 1: one at a time). N > 1 (at most 64): N sequence slots of --ctx positions each, "
                          "on a model that has them (Qwen3.8-Flash-Next, Qwen4-35B-A3B); each request's output is the one "
                          "it gets alone (draft_accept_ratio 1: a lower ratio's output follows the drafts by its definition)")
-    ap.add_argument("--max-body-mib", type=float, default=256, metavar="MIB",
-                    help="a request body above MIB MiB is a 413, not read (default 256)")
+    ap.add_argument("--max-body-mib", type=float, metavar="MIB",
+                    help="a request body above MIB MiB is a 413, not read (default: 256, more for a --ctx whose longest prompt takes more "
+                         "in JSON, less while the free memory does not take that much read and parsed)")
     ap.add_argument("--max-n", type=int, default=32, metavar="N",
                     help="the most choices a chat request's n asks for (generated one after another; default 32)")
     ap.add_argument("--socket-timeout-s", type=float, default=300, metavar="S",
@@ -3379,7 +3481,7 @@ def main(prepare=None):
     a = ap.parse_args()
     if not 1 <= a.parallel <= 64 or a.max_queue < 0:
         ap.error("--parallel N: 1 <= N <= 64 (the engine's most sequence slots); --max-queue N: N >= 0")
-    if a.max_body_mib <= 0 or a.max_n < 1 or a.socket_timeout_s < 0:
+    if (a.max_body_mib is not None and a.max_body_mib <= 0) or a.max_n < 1 or a.socket_timeout_s < 0:
         ap.error("--max-body-mib MIB: above 0; --max-n N: N >= 1; --socket-timeout-s S: S >= 0")
     a.session_disk_gib, why = session_disk(a.session_disk_gib, a.parallel)
     if why:
@@ -3401,7 +3503,7 @@ def main(prepare=None):
     Handler.api_key, Handler.heartbeat_s = a.api_key, a.heartbeat_s
     Handler.loopback = a.host == "localhost" or is_loopback(a.host)
     Handler.allow_hosts = frozenset(h.strip().lower() for h in a.allow_host)
-    Handler.max_body, Handler.max_n, Handler.timeout = int(a.max_body_mib * (1 << 20)), a.max_n, a.socket_timeout_s or None
+    Handler.max_body, Handler.max_n, Handler.timeout = a.max_body_mib and int(a.max_body_mib * (1 << 20)), a.max_n, a.socket_timeout_s or None
     Handler.resp_store, Handler.strict_tools = responses_api.Store(a.responses_store), a.responses_strict_tools
     Handler.slot_dir = a.slot_save_path
     run.noswap()  # out of swap, before the library opens (stblarge serve: done already)
@@ -3435,6 +3537,9 @@ def main(prepare=None):
                 CKPT = prepare()
                 Handler.slow = getattr(prepare, "slow", None)
             set_prefill(a.prefill, CKPT)
+            Engine.tok_chars, Engine.tok_bytes, known = tokenizer_bounds(CKPT)
+            log(f"tokenizing takes {Engine.tok_bytes:.0f} bytes of memory a byte of text ({'measured' if known else 'not measured: the most known'}), "
+                f"a token covers at most {Engine.tok_chars or 'an unknown number of'} characters")
             if a.parallel > 1:
                 import serve_conc
                 eng = serve_conc.conc_engine(sys.modules[__name__])(a)

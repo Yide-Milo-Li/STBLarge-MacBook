@@ -14,6 +14,7 @@ import contextlib
 import ctypes
 import json
 import os
+import re
 import sys
 import socket
 import tempfile
@@ -6485,6 +6486,153 @@ def check_switch_fails(ckpt):
     caught("switch_fails.read_checkpoint_as_state", r[0] == 500 and not r[2], r)
 
 
+PI_OVERFLOW = re.compile(r"maximum context length is \d+ tokens", re.I)  # how pi's agent knows a prompt too long (it compacts, sends again)
+
+
+def check_body(ckpt):
+    """What a request may take of the memory: the body limit without --max-body-mib (from --ctx, the free memory, --max-body-mib
+    over both), JSON of many elements, a prompt's text before it is tokenized (longer than --ctx tokens cover; more memory than is
+    free), and tokenizer_bounds' measurement."""
+    import tracemalloc
+    from unittest import mock
+
+    import serve
+    import vision_mem
+    MiB = 1 << 20
+
+    def free(n):  # MemAvailable n bytes above the line kept
+        return mock.patch.object(vision_mem, "AVAILABLE", lambda: vision_mem.GUARD + n)
+    eng = make_engine(ckpt)
+    eng.repeat = None
+    hd = serve.Handler.__new__(serve.Handler)  # body_limit alone, no connection
+    hd.eng, hd.max_body = eng, None
+    with mock.patch.object(vision_mem, "AVAILABLE", lambda: None):
+        a = hd.body_limit()[0]
+        eng.tok_chars = 128
+        b = hd.body_limit()[0]
+        eng.ctx, ctx = 1 << 20, eng.ctx
+        c = hd.body_limit()[0]
+        with free(3000 * MiB), mock.patch.object(serve, "BODY_LEAST", 1):
+            d = hd.body_limit()[0]
+        eng.ctx = ctx
+    say("body.from_ctx", a == b == 256 * MiB and c == 6 * ((1 << 20) - 8) * 128 and d == c, f"ctx 4096: {b}, ctx 2^20: {c} bytes")
+    with free(600 * MiB):
+        d, why = hd.body_limit()
+    with free(-(1 << 30)):
+        low = hd.body_limit()[0]
+    hd.max_body = 7
+    say("body.from_memory", d == 200 * MiB and "free now" in why and low == serve.MEM_ALWAYS // 3 and hd.body_limit() == (7, "--max-body-mib"),
+        f"600 MiB free: {d}; none free: {low}; --max-body-mib: {hd.body_limit()[0]}")
+
+    # what json.loads takes an element, as json_over counts them, on this interpreter
+    n, per = 20000, {}
+    for name, one in {"lists": "[]", "dicts": "{}", "nested": "[[0]]", "keys": '{"k%d":"v%d"}', "strings": '"%d"', "floats": "%d.5", "deep": '{"a":{"b":[]}}'}.items():
+        t = "[" + ",".join(one.replace("%d", str(i)) for i in range(n)) + "]"
+        tracemalloc.start()
+        x = json.loads(t)
+        per[name] = tracemalloc.get_traced_memory()[1] / sum(map(t.count, "[{,:"))
+        tracemalloc.stop()
+        del x
+    say("body.element_bytes", max(per.values()) <= serve.ELEM_BYTES, f"at most {serve.ELEM_BYTES}: " + ", ".join(f"{k} {v:.0f}" for k, v in per.items()))
+
+    h = Http(eng)
+    m = [{"role": "user", "content": "hello"}]
+    small = mock.patch.object(serve, "MEM_ALWAYS", 4 * MiB)
+    try:
+        lists = {"messages": m, "max_tokens": 4, "x": [[]] * 100000}  # 0.4 MB of JSON, 12.8 MB or more counted
+        prose = {"messages": m, "max_tokens": 4, "x": "a" * 400000}
+        with small, free(0):
+            c1, r1 = h.post("/v1/chat/completions", lists)
+            c2, _ = h.post("/v1/chat/completions", prose)
+            with mock.patch.object(serve, "json_over", lambda texts: 0):
+                c3, _ = h.post("/v1/chat/completions", lists)
+        c4, _ = h.post("/v1/chat/completions", lists)
+        say("body.elements", c1 == 413 and "parsed" in r1["error"]["message"] and c2 == 200 and c4 == 200, f"many lists {c1}, as many bytes of text {c2}, memory enough {c4}")
+        caught("body.elements_not_counted", c3 == 200, f"without the count: {c3}")
+
+        # the prompt's text, before the tokenizer has it (the stand-in's tokens are a character each: tok_chars 1)
+        eng.tok_chars = 1
+        seen, enc = [], eng.tok.encode
+        eng.tok.encode = lambda t, *x, **k: (seen.append(len(t)), enc(t, *x, **k))[1]
+        n = eng.max_len()
+        long = {"messages": [{"role": "user", "content": "y" * n}], "max_tokens": 4}
+        got = {}
+        for name, path, req in (("chat", "/v1/chat/completions", long), ("completions", "/v1/completions", {"prompt": "y" * (n + 1), "max_tokens": 4}),
+                                ("messages", "/v1/messages", long)):
+            seen.clear()
+            c, r = h.post(path, req)
+            msg = (r.get("error") or {}).get("message", "")
+            got[name] = (c, bool(PI_OVERFLOW.search(msg)) and "at least" in msg, max(seen, default=0) < n)
+        say("body.text_over_ctx", all(v == (400, True, True) for v in got.values()), f"(status, words, not tokenized): {got}")
+        seen.clear()
+        c, r = h.post("/v1/completions", {"prompt": "y" * n, "max_tokens": 4})  # as long as the tokens cover: counted exactly
+        c5, r5 = h.post("/tokenize", {"content": "y" * (n + 1)})
+        c6, r6 = h.post("/v1/chat/completions", {**long, "context_shift": True, "messages": [m[0], {"role": "assistant", "content": "a"}] * 2 + [
+            long["messages"][0], {"role": "assistant", "content": "b"}, m[0]]})
+        say("body.text_at_ctx", c == 400 and "at least" not in r["error"]["message"] and n in seen and c5 == 200 and r5["count"] == n + 1
+            and c6 == 200 and r6["usage"].get("context_shift"), f"at the limit {r['error']['message'][:90]!r}; /tokenize {c5}; context_shift {c6}")
+        e = make_engine(ckpt, ctx=1 << 20)  # as the terminal's, which measures no tokenizer
+        with free(-(1 << 30)):
+            r = run(lambda: chat(e, {"messages": [{"role": "user", "content": "y" * (1 << 20)}], "max_tokens": 4, "context_shift": True}))
+        say("body.no_bound_in_the_terminal", serve.MEM_ALWAYS < serve.TOKENIZE_BYTES * (1 << 20) and "to tokenize" not in str(r)[:300], str(r)[:120])
+        eng.tok_chars, eng.tok_bytes = 0, 3000.0
+        with small, free(0):
+            seen.clear()
+            c1, r1 = h.post("/v1/completions", {"prompt": "y" * 2000, "max_tokens": 4})
+            c2, _ = h.post("/tokenize", {"content": "y" * 2000})
+            c3, _ = h.post("/v1/completions", {"prompt": "y" * 1000, "max_tokens": 4})
+            none = max(seen, default=0) < 2000
+            eng.tok_bytes = 0.0
+            c4, _ = h.post("/v1/completions", {"prompt": "y" * 2000, "max_tokens": 4})
+        say("body.text_memory", c1 == c2 == 400 and "to tokenize" in r1["error"]["message"] and none and c3 == 200, f"2000 characters {c1}, /tokenize {c2}, 1000 {c3}")
+        caught("body.text_memory_zero", c4 == 200, f"a cost measured as 0 bounds nothing: {c4}")
+    finally:
+        h.close()
+
+    # tool calls' arguments, JSON the chat format parses again: judged before it does, however the body wrote them
+    inner = '{"a":[' + ",".join(["[]"] * 100000) + "]}"
+    req = {"messages": m + [{"role": "assistant", "content": "", "tool_calls": [{"id": "c", "type": "function", "function": {"name": "f", "arguments": inner}}]},
+                            {"role": "tool", "tool_call_id": "c", "content": "ok"}] + m, "max_tokens": 4}
+    eng = make_engine(ckpt, ctx=1 << 20)
+    eng.tok_bytes = 0.0  # (the text's own check aside)
+
+    def outcomes():
+        r = [run(lambda: chat(eng, req)), run(lambda: eng.placed(req["messages"]))]
+        return ["refused" if isinstance(x, str) and x.startswith("ValueError: the tool calls' arguments") else "taken" if not isinstance(x, str) else x[:80] for x in r]
+    with small, free(0):
+        a = outcomes()
+        with mock.patch.object(serve, "json_over", lambda texts: 0):
+            b = outcomes()
+        esc = json.dumps(req).replace("[]", "\\u005b\\u005d").encode()  # (the body's own count misses these)
+        c = (serve.json_over([esc]) < serve.json_over([inner]), outcomes())
+    d = outcomes()
+    say("body.arguments", a == ["refused"] * 2 and c == (True, a) and d == ["taken"] * 2, f"100,000 lists in the arguments: {a}, memory enough: {d}")
+    caught("body.arguments_not_counted", b == ["taken"] * 2, f"without the count: {b}")
+
+    # tokenizer_bounds on a tokenizer of single bytes
+    try:
+        from tokenizers import Tokenizer, models, pre_tokenizers
+    except ImportError:
+        return print("SKIP body.tokenizer_bounds: no tokenizers package")
+    d = tempfile.mkdtemp(prefix="stbl-test-tok-")
+    t = Tokenizer(models.BPE(vocab={c: i for i, c in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}, merges=[]))
+    t.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    t.add_special_tokens(["<|endoftext|>"])
+    t.save(os.path.join(d, "tokenizer.json"))
+    with open(os.path.join(d, "tokenizer_config.json"), "w") as f:
+        json.dump({"eos_token": "<|endoftext|>"}, f)
+    held = np.ones(1 << 30, np.uint8)  # more than the child takes: what ru_maxrss would start at
+    chars, cost, known = serve.tokenizer_bounds(d)
+    say("body.tokenizer_bounds", known and chars == len("<|endoftext|>") and 50 < cost < 5000 and serve.tokenizer_bounds(d + "-none") == (0, serve.TOKENIZE_BYTES, False),
+        f"{chars} characters, {cost:.0f} bytes a byte with {held.nbytes >> 20} MiB held here; no tokenizer: the constant, said so")
+    if os.path.exists("/proc/self/status"):
+        with mock.patch.object(serve, "TOKENIZE_PROBE", serve.TOKENIZE_PROBE.replace('os.path.exists("/proc/self/status")', "False")):
+            r = serve.tokenizer_bounds(d)
+        caught("body.parents_peak", not r[2], f"by ru_maxrss, which starts at this process's peak: {r}")
+    else:
+        print("SKIP body.parents_peak: ru_maxrss starts at the parent's peak on Linux only")
+
+
 def flip_token_byte(path):
     """One byte of a saved stand-in state changed, in the middle of its token ids (its header and length unchanged)."""
     b = bytearray(open(path, "rb").read())
@@ -6784,7 +6932,7 @@ def main():
               "prefix_disk": check_prefix_disk, "prefix_fp": check_prefix_fp, "prune": check_prune, "spill": check_spill, "spill_switch": check_spill_switch,
               "switch_fails": check_switch_fails,
               "prefill_mode": check_prefill_mode,
-              "sums": check_checksums, "run_spec": check_run_spec}
+              "sums": check_checksums, "run_spec": check_run_spec, "body": check_body}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):
