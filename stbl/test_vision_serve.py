@@ -25,7 +25,7 @@ Checks (PASS / FAIL) and counter-examples (caught / NOT CAUGHT; each turns one r
                prompt would; with another picture of the same size it does not resume
   switch       sessions with and without images taking turns: the engine's set always the sequence's, the answers and the sequence
                as without the other session between
-  forms        Anthropic base64 blocks = data URLs; two images in template order; an http URL a 400
+  forms        Anthropic base64 blocks = data URLs; two images in template order; an http URL a 400; --max-images
   tool_result  Anthropic tool_result blocks -> tool messages (image and text) and a user message; rendered = the template; end to
                end = the OpenAI tool message with the same picture; is_error and text blocks joined by newlines around an image; a
                model without images keeps the text-only 400; over HTTP
@@ -557,6 +557,20 @@ def main():
     say("forms: two images in template order", ks == [ga[1] * ga[2] // 4, gc[1] * gc[2] // 4] and not e.fake.bad, f"{ks}")
     r = run(lambda: chat(make_(), [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}]))
     say("forms: an http URL is a 400 (ValueError)", isinstance(r, ValueError), repr(r)[:100])
+
+    # ---- --max-images
+    got = {}
+    for lim in (None, 0, 1, 2):
+        e = make_()
+        e.max_images = lim
+        r = run(lambda: chat(e, two))
+        t = run(lambda: chat(e, [{"role": "user", "content": "text only"}]))
+        later = run(lambda: chat(e, [convs[0][0], {"role": "assistant", "content": "a"}, {"role": "user", "content": [img(C)]}]))
+        got[lim] = ["400" if isinstance(x, ValueError) and "image(s) may be provided in one prompt" in str(x) else "ok" if isinstance(x, tuple) else repr(x) for x in (r, t, later)]
+        if lim == 1:
+            opened = e.vis is not None
+    say("forms: --max-images bounds a request's images, earlier turns' too; none by default", got == {
+        None: ["ok"] * 3, 0: ["400", "ok", "400"], 1: ["400", "ok", "400"], 2: ["ok"] * 3} and not opened, f"(two images, text, one a turn) {got}; opened for a refused one {opened}")
 
     # ---- Anthropic tool_result with an image (a screenshot tool's result)
     def b64(d):

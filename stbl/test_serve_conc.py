@@ -836,9 +836,43 @@ def check_race(ckpt):
     caught("conc.found_session_taken_unclaimed", not same, detail)
 
 
+def hangup(ckpt):
+    """A request that is not streamed, its client gone before the reply, then the same one again: (how it starts, tokens prefilled)."""
+    model = ts.Model()
+    model.bias[0] = -50.0
+    eng = make_conc(ckpt, 2, model=model)
+    srv = Server(eng)
+    body = {"messages": [{"role": "user", "content": "a long question " * 20}], "max_tokens": 40, "conversation_id": "c"}
+    try:
+        eng.fake.step_delay = 0.02
+        ts.leave_reset(f"http://127.0.0.1:{srv.port}", "/v1/chat/completions", body, 0.15)
+        with eng.exclusive(request=False):  # it has ended
+            eng.fake.step_delay = 0.0
+        st = json.loads(http(srv.port, "/v1/chat/completions", body)[1])["stbl"]
+        return st["how"], st["prefill_tokens"]
+    finally:
+        srv.close()
+
+
 def check_disconnect(ckpt):
+    import serve
     same, one_left, detail = disconnect(ckpt)
     say("conc.disconnect_one", same and one_left, detail)
+    how, n = hangup(ckpt)
+    say("conc.hangup_kept", how == "resumed at checkpoint" and n < 30, f"{how!r}, {n} tokens prefilled")
+
+    def raising(self, code, obj, ctype="application/json"):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    keep, serve.Handler.reply = serve.Handler.reply, raising
+    try:
+        how, n = hangup(ckpt)
+    finally:
+        serve.Handler.reply = keep
+    caught("conc.hangup_dropped", how == "fresh" and n > 300, f"{how!r}, {n} tokens prefilled")
     same, chunked, detail = chunked_sampled(ckpt)
     say("conc.chunked_prefill_sampled", same and chunked, detail)
 
@@ -849,6 +883,19 @@ def check_queue_and_errors(ckpt):
     serve.log = lambda m: None
     try:
         queue_and_errors(ckpt)
+        eng = make_conc(ckpt, 2)
+        srv = Server(eng)
+
+        def post(b):
+            c, raw = http(srv.port, "/v1/chat/completions", b)
+            return c, json.loads(raw)
+        try:
+            got, how = ts.bad_requests(eng, post)
+            late = ts.late_requests(eng, post)
+        finally:
+            srv.close()
+        say("conc.bad_request_kept", all(g == (400, True) for g in got.values()) and how.startswith("resumed"), f"(code, kept) {got}, then {how!r}")
+        say("conc.bad_request_later_dropped", set(late.values()) == {(400, False)}, f"(code, kept) {late}")
     finally:
         serve.log = keep_log
 
@@ -1209,6 +1256,89 @@ def slots_conc(ckpt, eng, port):
     return res
 
 
+def check_switch_fails(ckpt):
+    """test_serve.py's switch_fails with --parallel 2: a checkpoint that is not loaded."""
+    import types
+
+    import serve
+    import serve_conc
+
+    def make(line=None):
+        eng = make_conc(ckpt, 2)
+        if line:
+            eng.switch_to = types.MethodType(ts.without_line(type(eng).switch_to, {**vars(serve_conc), "srv": serve}, line), eng)
+        return eng
+    r = ts.switch_fails(ckpt, make, "load")
+    say("switch_fails.load", r[0] == 500 and r[2] and r[4] == r[5], r)
+    for line, name in (('            sess.hist, sess.pending = array("i"), []\n', "the tokens kept without their state"),
+                       ("        elif at_checkpoint:  # its sequence in slot k goes, also when the checkpoint is not loaded\n            sess.slot = None\n",
+                        "a conversation whose checkpoint is not loaded still in its slot")):
+        r = ts.switch_fails(ckpt, lambda: make(line), "load")
+        caught(f"conc.mutant: {name}", r[0] == 500 and not r[2] and r[4] < r[5], r)
+
+
+def state_fails(ckpt, what, patch=None):
+    """One engine error with --parallel 2, then the conversations' next turns, whose ids are those of the whole prompt fed. "save": the
+    state of the idle conversation a, which leaves its slot for c (its state in host memory), is not saved: c keeps its state, a goes
+    on from its checkpoint, b from its slot. "anew": the same as c is started anew: c is still there as it was."""
+    u = lambda t: {"role": "user", "content": t}  # noqa: E731
+    call = "hmm\n</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nIrvine\n</parameter>\n</function>\n</tool_call>"
+    eng = make_conc(ckpt, 2)
+    eng.fake.leaf_every = 2
+    srv = Server(eng)
+    try:
+        with contextlib.ExitStack() as stack:
+            if patch:
+                patch(stack, eng)
+            opts = {"max_tokens": 24, "thinking_mode": "thinking", "tools": ts.TOOLS, "stbl_ids": True}
+
+            def ask(sid, msgs, **kw):
+                c, b = http(srv.port, "/v1/chat/completions", {"messages": msgs, **opts, "conversation_id": sid, **kw})
+                return c, json.loads(b)
+            first, then = {s: [SYS, u(f"{s}: the weather? " * 9)] for s in "cab"}, {}
+            ts.script(eng, call)
+            for s, m in first.items():
+                a = ask(s, m, max_tokens=200)[1]["choices"][0]["message"]
+                then[s] = m + [a, {"role": "tool", "tool_call_id": a["tool_calls"][0]["id"], "content": "20 C"}]
+            ts.script(eng, None)
+            real, old = eng.save_state, eng.store.get("c")
+
+            def once():
+                eng.save_state = real
+                raise RuntimeError("stbl: save_state failed")
+            eng.save_state = once
+            c, _ = ask("c", then["c"] if what == "save" else [SYS, u("anew")])
+            here = eng.store.get("c") is old and old.state is not None
+            hows, same = {}, []
+            for s in "cab":
+                _, r = ask(s, then[s])
+                hows[s] = r["stbl"]["how"]
+                same.append(r["stbl"]["ids"] == ts.fresh_ids(ckpt, {"messages": then[s], **opts}))
+            free = all(x is None for x in eng.slot_claim)
+        want = {"c": "resumed", "a": "resumed at checkpoint", "b": "resumed"}
+        return c == 500 and here and hows == want and all(same) and free, f"{c}, c still there {here}; then {hows}, ids equal {same}, slots free {free}"
+    finally:
+        srv.close()
+
+
+def check_state_fails(ckpt):
+    import serve
+    from unittest import mock
+
+    def late(eng):  # vacate left to switch_to
+        real = eng.vacate
+        return lambda sess: real(sess) if sys._getframe(1).f_code.co_name == "switch_to" else None
+    for what in ("save", "anew"):
+        ok, detail = state_fails(ckpt, what)
+        say(f"state_fails.{what}", ok, detail)
+    for name, patch in (
+            ("the request's own conversation dropped", lambda eng: mock.patch.object(serve.Session, "saved", lambda self: False)),
+            ("the one that cannot be saved dropped whole", lambda eng: mock.patch.object(serve.Engine, "lose", lambda self, s: self.drop(s.sid))),
+            ("room for a new conversation made after the old one is gone", lambda eng: mock.patch.object(eng, "vacate", late(eng)))):
+        ok, detail = state_fails(ckpt, "anew" if "new" in name else "save", lambda stack, eng: stack.enter_context(patch(eng)))
+        caught(f"conc.mutant: {name}", not ok, detail)
+
+
 def responses_chains(ckpt, port):
     """Three /v1/responses conversations at once, each two requests (the second with the first's previous_response_id): the second
     answers equal to the same chain alone."""
@@ -1488,6 +1618,10 @@ def main():
         check_race(a.ckpt)
     if a.only in ("", "nodraft"):
         check_nodraft(a.ckpt)
+    if a.only in ("", "state_fails"):
+        check_state_fails(a.ckpt)
+    if a.only in ("", "switch_fails"):
+        check_switch_fails(a.ckpt)
     if a.only in ("", "features"):
         check_features(a.ckpt, mutants=a.only == "features" or not a.only)
     if a.only in ("", "mutants"):

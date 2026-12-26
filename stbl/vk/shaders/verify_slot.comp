@@ -1,0 +1,75 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Reads uvec4 words from a mapped VkBuffer on the GPU, checks each uint32 word
+// against the deterministic file pattern (word_idx ^ seed) * 0x9e3779b1u + 0x85ebca6bu,
+// and accumulates an XOR checksum + mismatch count per workgroup.
+// Also serves as a pure streaming memory-bandwidth probe when mode == 1.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer DataBuf { uvec4 data[]; };
+layout(std430, binding = 1) writeonly buffer OutBuf { uint out_vals[]; };
+
+layout(push_constant) uniform PC {
+    uint num_uvec4;
+    uint seed;
+    uint mode;       // 0 = verify known pattern, 1 = pure BW sum
+    uint base_word;  // starting uint32 index in file
+} pc;
+
+shared uint s_xor[8];
+shared uint s_bad[8];
+
+uint expected_word(uint idx, uint seed) {
+    uint x = (idx ^ seed) * 0x9e3779b1u + 0x85ebca6bu;
+    x ^= (x >> 13u);
+    x *= 0xc2b2ae35u;
+    x ^= (x >> 16u);
+    return x;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint gid = gl_WorkGroupID.x;
+    uint stride = gl_NumWorkGroups.x * 256u;
+    uint idx0 = gid * 256u + tid;
+
+    uint local_xor = 0u;
+    uint local_bad = 0u;
+
+    if (pc.mode == 0u) {
+        for (uint i = idx0; i < pc.num_uvec4; i += stride) {
+            uvec4 v = data[i];
+            uint w = pc.base_word + i * 4u;
+            local_xor ^= v.x ^ v.y ^ v.z ^ v.w;
+            if (v.x != expected_word(w + 0u, pc.seed)) local_bad++;
+            if (v.y != expected_word(w + 1u, pc.seed)) local_bad++;
+            if (v.z != expected_word(w + 2u, pc.seed)) local_bad++;
+            if (v.w != expected_word(w + 3u, pc.seed)) local_bad++;
+        }
+    } else {
+        for (uint i = idx0; i < pc.num_uvec4; i += stride) {
+            uvec4 v = data[i];
+            local_xor ^= v.x ^ v.y ^ v.z ^ v.w;
+        }
+    }
+
+    uint sg_xor = subgroupXor(local_xor);
+    uint sg_bad = subgroupAdd(local_bad);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_xor[gl_SubgroupID] = sg_xor;
+        s_bad[gl_SubgroupID] = sg_bad;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        uint tx = 0u;
+        uint tb = 0u;
+        for (uint s = 0u; s < gl_NumSubgroups; s++) {
+            tx ^= s_xor[s];
+            tb += s_bad[s];
+        }
+        out_vals[gid * 2u + 0u] = tx;
+        out_vals[gid * 2u + 1u] = tb;
+    }
+}

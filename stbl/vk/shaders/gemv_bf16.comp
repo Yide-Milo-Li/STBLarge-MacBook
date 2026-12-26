@@ -1,0 +1,86 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// BF16 GEMV specialized by SPEC_NCOL (1..8, or 0 for dynamic):
+//   - Zero local arrays -> 100% scalar register accumulators, zero stack spilling on AGX
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_NCOL = 0u;
+
+layout(std430, binding = 0) readonly buffer WBf16Buf { uvec4 w_bf16[]; };
+layout(std430, binding = 1) readonly buffer XBuf     { vec4  x_in[]; };
+layout(std430, binding = 2) writeonly buffer YBuf    { float y_out[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint k;
+    uint ncol;      // 1..8
+    uint round_out; // 1 = bf16r, 0 = fp32
+} pc;
+
+float bf16r(float x) {
+    uint u = floatBitsToUint(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return uintBitsToFloat(u | 0x00400000u);
+    uint lsb = (u >> 16u) & 1u;
+    u += 0x7fffu + lsb;
+    return uintBitsToFloat(u & 0xffff0000u);
+}
+
+#define EN(c) ((SPEC_NCOL == 0u) ? ((c) < nc) : ((c) < SPEC_NCOL))
+
+void main() {
+    uint warp = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint r = gl_WorkGroupID.x * gl_NumSubgroups + warp;
+    if (r >= pc.rows) return;
+
+    uint k_v8 = pc.k >> 3u;
+    uint k_v4 = pc.k >> 2u;
+    uint row_base = r * k_v8;
+    uint nc = min(pc.ncol, 8u);
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+
+    for (uint i = lane; i < k_v8; i += 32u) {
+        uvec4 w = w_bf16[row_base + i];
+        vec4 w_lo = vec4(
+            uintBitsToFloat((w.x & 0xffffu) << 16u),
+            uintBitsToFloat(w.x & 0xffff0000u),
+            uintBitsToFloat((w.y & 0xffffu) << 16u),
+            uintBitsToFloat(w.y & 0xffff0000u)
+        );
+        vec4 w_hi = vec4(
+            uintBitsToFloat((w.z & 0xffffu) << 16u),
+            uintBitsToFloat(w.z & 0xffff0000u),
+            uintBitsToFloat((w.w & 0xffffu) << 16u),
+            uintBitsToFloat(w.w & 0xffff0000u)
+        );
+        uint io = i * 2u;
+        if (EN(0u)) a0 += dot(x_in[0u * k_v4 + io], w_lo) + dot(x_in[0u * k_v4 + io + 1u], w_hi);
+        if (EN(1u)) a1 += dot(x_in[1u * k_v4 + io], w_lo) + dot(x_in[1u * k_v4 + io + 1u], w_hi);
+        if (EN(2u)) a2 += dot(x_in[2u * k_v4 + io], w_lo) + dot(x_in[2u * k_v4 + io + 1u], w_hi);
+        if (EN(3u)) a3 += dot(x_in[3u * k_v4 + io], w_lo) + dot(x_in[3u * k_v4 + io + 1u], w_hi);
+        if (EN(4u)) a4 += dot(x_in[4u * k_v4 + io], w_lo) + dot(x_in[4u * k_v4 + io + 1u], w_hi);
+        if (EN(5u)) a5 += dot(x_in[5u * k_v4 + io], w_lo) + dot(x_in[5u * k_v4 + io + 1u], w_hi);
+        if (EN(6u)) a6 += dot(x_in[6u * k_v4 + io], w_lo) + dot(x_in[6u * k_v4 + io + 1u], w_hi);
+        if (EN(7u)) a7 += dot(x_in[7u * k_v4 + io], w_lo) + dot(x_in[7u * k_v4 + io + 1u], w_hi);
+    }
+
+    #define STORE_COL(c, acc) \
+        if (EN(c)) { \
+            float s = subgroupAdd(acc); \
+            if (lane == 0u) { \
+                y_out[(c) * pc.rows + r] = (pc.round_out != 0u) ? bf16r(s) : s; \
+            } \
+        }
+
+    STORE_COL(0u, a0)
+    STORE_COL(1u, a1)
+    STORE_COL(2u, a2)
+    STORE_COL(3u, a3)
+    STORE_COL(4u, a4)
+    STORE_COL(5u, a5)
+    STORE_COL(6u, a6)
+    STORE_COL(7u, a7)
+}

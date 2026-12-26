@@ -1,0 +1,136 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Grouped-expert indexed MXFP4 GEMV specialized by SPEC_NCOL (1..8, or 0 for dynamic):
+//   - Zero local arrays -> 100% scalar register accumulators, zero stack spilling on AGX
+//   - 16-byte coalesced uvec4 loads (1 load per 32-weight block)
+//   - Vectorized branchless ALU E2M1 FP4 decode (zero shared memory, zero barrier)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_NCOL = 0u;
+
+layout(std430, binding = 0) readonly buffer WCodeBuf  { uvec2 w_codes[]; };
+layout(std430, binding = 1) readonly buffer WScaleBuf { uint  w_scales[]; };
+layout(std430, binding = 2) readonly buffer XBuf      { vec4  x_in[]; };
+layout(std430, binding = 3) writeonly buffer YBuf     { float y_out[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint k;
+    uint ncol;      // 1..8
+    uint round_out; // 1 = bf16r, 0 = fp32
+    uint x_idx_lo;  // bytes 0..3: x row index for col 0..3
+    uint x_idx_hi;  // bytes 4..7: x row index for col 4..7
+    uint y_idx_lo;  // bytes 0..3: y row index for col 0..3
+    uint y_idx_hi;  // bytes 4..7: y row index for col 4..7
+} pc;
+
+float bf16r(float x) {
+    uint u = floatBitsToUint(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return uintBitsToFloat(u | 0x00400000u);
+    uint lsb = (u >> 16u) & 1u;
+    u += 0x7fffu + lsb;
+    return uintBitsToFloat(u & 0xffff0000u);
+}
+
+float e8m0_scale(uint byte_idx) {
+    uint word = w_scales[byte_idx >> 2u];
+    uint s = (word >> ((byte_idx & 3u) * 8u)) & 0xffu;
+    return uintBitsToFloat(s << 23u);
+}
+
+uint unpack_byte(uint lo, uint hi, uint c) {
+    return (c < 4u) ? ((lo >> (c * 8u)) & 0xffu) : ((hi >> ((c - 4u) * 8u)) & 0xffu);
+}
+
+vec4 decode_fp4_4(uint w) {
+    uvec4 n = (uvec4(w) >> uvec4(0u, 4u, 8u, 12u)) & 15u;
+    uvec4 m = n & 7u;
+    uvec4 norm = (((m >> 1u) + 126u) << 23u) | ((m & 1u) << 22u);
+    uvec4 sub  = m * 0x3f000000u;
+    uvec4 bits = mix(norm, sub, lessThanEqual(m, uvec4(1u))) | ((n & 8u) << 28u);
+    return uintBitsToFloat(bits);
+}
+
+#define EN(c) ((SPEC_NCOL == 0u) ? ((c) < nc) : ((c) < SPEC_NCOL))
+
+#define DOT_PAIR(o0, o1, wa, wb) \
+    if (EN(0u)) b0 += dot(x_in[xb0 + (o0)], wa) + dot(x_in[xb0 + (o1)], wb); \
+    if (EN(1u)) b1 += dot(x_in[xb1 + (o0)], wa) + dot(x_in[xb1 + (o1)], wb); \
+    if (EN(2u)) b2 += dot(x_in[xb2 + (o0)], wa) + dot(x_in[xb2 + (o1)], wb); \
+    if (EN(3u)) b3 += dot(x_in[xb3 + (o0)], wa) + dot(x_in[xb3 + (o1)], wb); \
+    if (EN(4u)) b4 += dot(x_in[xb4 + (o0)], wa) + dot(x_in[xb4 + (o1)], wb); \
+    if (EN(5u)) b5 += dot(x_in[xb5 + (o0)], wa) + dot(x_in[xb5 + (o1)], wb); \
+    if (EN(6u)) b6 += dot(x_in[xb6 + (o0)], wa) + dot(x_in[xb6 + (o1)], wb); \
+    if (EN(7u)) b7 += dot(x_in[xb7 + (o0)], wa) + dot(x_in[xb7 + (o1)], wb);
+
+void main() {
+    uint warp = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint r = gl_WorkGroupID.x * gl_NumSubgroups + warp;
+    if (r >= pc.rows) return;
+
+    uint nblk = pc.k >> 5u;
+    uint row_wbase = r * (nblk * 2u);
+    uint row_sbase = r * nblk;
+    uint k_v4 = pc.k >> 2u;
+    uint nc = min(pc.ncol, 8u);
+
+    uint x0 = EN(0u) ? (unpack_byte(pc.x_idx_lo, pc.x_idx_hi, 0u) * k_v4) : 0u;
+    uint x1 = EN(1u) ? (unpack_byte(pc.x_idx_lo, pc.x_idx_hi, 1u) * k_v4) : 0u;
+    uint x2 = EN(2u) ? (unpack_byte(pc.x_idx_lo, pc.x_idx_hi, 2u) * k_v4) : 0u;
+    uint x3 = EN(3u) ? (unpack_byte(pc.x_idx_lo, pc.x_idx_hi, 3u) * k_v4) : 0u;
+    uint x4 = EN(4u) ? (unpack_byte(pc.x_idx_lo, pc.x_idx_hi, 4u) * k_v4) : 0u;
+    uint x5 = EN(5u) ? (unpack_byte(pc.x_idx_lo, pc.x_idx_hi, 5u) * k_v4) : 0u;
+    uint x6 = EN(6u) ? (unpack_byte(pc.x_idx_lo, pc.x_idx_hi, 6u) * k_v4) : 0u;
+    uint x7 = EN(7u) ? (unpack_byte(pc.x_idx_lo, pc.x_idx_hi, 7u) * k_v4) : 0u;
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+
+    for (uint kb = lane; kb < nblk; kb += 32u) {
+        uvec2 cw0 = w_codes[row_wbase + kb * 2u + 0u];
+        uvec2 cw1 = w_codes[row_wbase + kb * 2u + 1u];
+        float s = e8m0_scale(row_sbase + kb);
+        uint k_off = kb * 8u;
+
+        uint xb0 = x0 + k_off, xb1 = x1 + k_off, xb2 = x2 + k_off, xb3 = x3 + k_off;
+        uint xb4 = x4 + k_off, xb5 = x5 + k_off, xb6 = x6 + k_off, xb7 = x7 + k_off;
+
+        float b0 = 0.0, b1 = 0.0, b2 = 0.0, b3 = 0.0;
+        float b4 = 0.0, b5 = 0.0, b6 = 0.0, b7 = 0.0;
+
+        { vec4 wa = decode_fp4_4(cw0.x); vec4 wb = decode_fp4_4(cw0.x >> 16u); DOT_PAIR(0u, 1u, wa, wb); }
+        { vec4 wa = decode_fp4_4(cw0.y); vec4 wb = decode_fp4_4(cw0.y >> 16u); DOT_PAIR(2u, 3u, wa, wb); }
+        { vec4 wa = decode_fp4_4(cw1.x); vec4 wb = decode_fp4_4(cw1.x >> 16u); DOT_PAIR(4u, 5u, wa, wb); }
+        { vec4 wa = decode_fp4_4(cw1.y); vec4 wb = decode_fp4_4(cw1.y >> 16u); DOT_PAIR(6u, 7u, wa, wb); }
+
+        if (EN(0u)) a0 += b0 * s;
+        if (EN(1u)) a1 += b1 * s;
+        if (EN(2u)) a2 += b2 * s;
+        if (EN(3u)) a3 += b3 * s;
+        if (EN(4u)) a4 += b4 * s;
+        if (EN(5u)) a5 += b5 * s;
+        if (EN(6u)) a6 += b6 * s;
+        if (EN(7u)) a7 += b7 * s;
+    }
+
+    #define STORE_COL(c, acc) \
+        if (EN(c)) { \
+            float tot = subgroupAdd(acc); \
+            if (lane == 0u) { \
+                uint yi = unpack_byte(pc.y_idx_lo, pc.y_idx_hi, c); \
+                y_out[yi * pc.rows + r] = (pc.round_out != 0u) ? bf16r(tot) : tot; \
+            } \
+        }
+
+    STORE_COL(0u, a0)
+    STORE_COL(1u, a1)
+    STORE_COL(2u, a2)
+    STORE_COL(3u, a3)
+    STORE_COL(4u, a4)
+    STORE_COL(5u, a5)
+    STORE_COL(6u, a6)
+    STORE_COL(7u, a7)
+}

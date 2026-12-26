@@ -37,15 +37,16 @@ request's prompt in pieces (`--prefill-chunk-s`) can change the output too.
 - **Decoding after it can be slower.** The reply can be a different text, with its drafts accepted at a different rate.
   Where experts are read from the drive, more of them can be read while the answer is written: the expert cache is smaller,
   and on DeepSeek-V4.1 the prefill reads fewer experts.
-- **Memory.** The load keeps 3.75 GiB out of the expert cache. DeepSeek-V4.1 on one machine keeps out 1 KiB more for each
-  position of `--ctx` (0.06 GiB at the default 65,536).
+- **Memory.** The load keeps 3.75 GiB out of the expert cache. DeepSeek-V4.1 on one machine keeps out 1.80 GiB instead, and
+  1 KiB more for each position of `--ctx` (0.06 GiB at the default 65,536).
 
 ## When it is refused
 
 - **No cuBLAS.** Fast prefill needs NVIDIA's cuBLAS: `cublas_v2.h` when the engine is built, and `libcublas.so.13` (about 690 MB
   with `libcublasLt.so.13`) beside `libstbl.so` or on the system's library path when it runs. Without either, the server
   stops at the load and says which is missing. The default needs neither.
-- **No room at the load.** If its 2 GiB of working memory cannot be allocated, the server stops at the load with that reason.
+- **No room at the load.** If its working memory (2 GiB, or 0.05 GiB for DeepSeek-V4.1 on one machine) cannot be allocated, the
+  server stops at the load with that reason.
 - **An expert cache too small for the prompt.** On DeepSeek-V4.1, GLM-5.3-Flash and some other models, a prefill borrows up to
   a quarter of the expert cache for its buffers, and a request that needs more fails with an error that gives the cache size it
   needs. The default has the same limit. With DeepSeek-V4.1 on one machine the fast prefill's buffers are larger.

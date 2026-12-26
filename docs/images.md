@@ -24,6 +24,7 @@ curl -s http://127.0.0.1:8008/v1/chat/completions -H 'Content-Type: application/
 **Limits.**
 
 - Images are taken one request at a time, with `--parallel 1` (the default). `--parallel` above 1 runs only on the models with sequence slots, Qwen3.8-Flash-Next (`Qwen/Qwen3.8-Flash-Next` and `local-inference-lab/Qwen3.8-Flash-Next-NVFP4`) and Qwen4-35B-A3B; there, a request with an image is a 400 that names `--parallel`.
+- `--max-images N` bounds the images of one request, those in its earlier turns included: more is a 400. There is no bound by default.
 - Video and audio parts are a 400.
 - An image's base64 is at most 33,554,432 characters, and an animated GIF or WebP is a 400.
 - An image larger than what the model's image processor gives the model is resized down, as the official processor does. The server takes it when the memory free at that moment holds its decoding and resizing; otherwise it is a 400 that says how much the image needs and how much is free. A larger `--reserve` leaves more memory free.

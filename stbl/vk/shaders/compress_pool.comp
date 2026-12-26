@@ -1,0 +1,40 @@
+#version 450
+
+// Compressor pooling over a completed ratio-token group (matching kernels_dsa.cu k_compress_pool):
+//   out[c] = bf16r(sum_{r=0..ratio-1} kv[r * width + c] * softmax_r(score[r * width + c]))
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer KvBuf    { float kv[]; };
+layout(std430, binding = 1) readonly buffer ScoreBuf { float sc[]; };
+layout(std430, binding = 2) writeonly buffer OutBuf  { float out_buf[]; };
+
+layout(push_constant) uniform PC {
+    uint ratio;
+    uint width;
+} pc;
+
+float bf16r(float v) {
+    uint u = floatBitsToUint(v);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return uintBitsToFloat(u | 0x00400000u);
+    uint lsb = (u >> 16u) & 1u;
+    u += 0x7fffu + lsb;
+    return uintBitsToFloat(u & 0xffff0000u);
+}
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.width) return;
+    float mx = -3.402823466e+38;
+    for (uint r = 0u; r < pc.ratio; r++) {
+        mx = max(mx, sc[r * pc.width + c]);
+    }
+    float sum = 0.0;
+    for (uint r = 0u; r < pc.ratio; r++) {
+        sum += exp(sc[r * pc.width + c] - mx);
+    }
+    float acc = 0.0;
+    for (uint r = 0u; r < pc.ratio; r++) {
+        acc += kv[r * pc.width + c] * (exp(sc[r * pc.width + c] - mx) / sum);
+    }
+    out_buf[c] = bf16r(acc);
+}

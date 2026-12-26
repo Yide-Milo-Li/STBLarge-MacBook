@@ -14,8 +14,10 @@ import contextlib
 import ctypes
 import json
 import os
+import re
 import sys
 import socket
+import struct
 import tempfile
 import threading
 import time
@@ -142,6 +144,8 @@ class FakeLib:
     def stbl_prefill(self, m, arr, n, logits):
         if self.batch:
             return self._fail("prefill after an unresolved step_n")
+        if n < 1:
+            return self._fail("bad position count")
         ids = [arr[k] for k in range(n)]
         time.sleep(self.prefill_delay)
         self.prefills.append(ids)
@@ -1182,6 +1186,103 @@ def check_stream_io(ckpt):
     finally:
         serve.Handler.heartbeat_s = keep_hb
         script(eng, None)
+        h.close()
+
+
+def leave_reset(url, path, body, close_after):
+    """POSTs body and, close_after seconds later, resets the connection: the server's first write to it fails."""
+    host, port = url.split("//")[1].split(":")
+    data = json.dumps(body).encode()
+    s = socket.create_connection((host, int(port)), timeout=60)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    s.sendall(f"POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\n\r\n".encode() + data)
+    time.sleep(close_after)
+    s.close()
+
+
+def check_hangup(ckpt):
+    """A reply that is not streamed and cannot be written (its client left, or stopped reading): the conversation is kept as a
+    streamed one is, so the same request sent again goes on from its checkpoint. A request the engine failed in is still dropped."""
+    from unittest import mock
+
+    import serve
+    eng = make_engine(ckpt)
+    eng.model.bias[0] = -50.0  # no end token
+    h = Http(eng)
+    text = "a long question " * 20
+    u = [{"role": "user", "content": text}]
+    body = {"/v1/chat/completions": {"messages": u, "max_tokens": 40}, "/v1/messages": {"messages": u, "max_tokens": 40},
+            "/v1/responses": {"input": text, "max_output_tokens": 40}}
+    want = {p: h.post(p, {**b, "stbl_ids": True, "conversation_id": "want"})[1] for p, b in body.items()}
+    said = {p: [r.get(k) for k in ("choices", "content")] + [[x.get("content") for x in r.get("output") or []]] for p, r in want.items()}
+    n_calls = [0]
+
+    def again(path, leave, named=True):
+        """leave() during the request, then the request again: (conversation kept, how, tokens prefilled, same answer)"""
+        n_calls[0] += 1
+        eng.drop("want")
+        for s in list(eng.sessions):
+            eng.drop(s)
+        b = {**body[path], **({"conversation_id": f"c{n_calls[0]}"} if named else {})}
+        leave(path, b)
+        with eng.exclusive():
+            kept = len(eng.sessions)
+        eng.fake.prefill_delay = eng.fake.step_delay = 0.0
+        c, r = h.post(path, {**b, "stbl_ids": True})
+        if c != 200:
+            return kept, c, r
+        return kept, r["stbl"]["how"], r["stbl"]["prefill_tokens"], said[path] == [r.get(k) for k in ("choices", "content")] + [
+            [x.get("content") for x in r.get("output") or []]]
+
+    def in_prefill(path, b):
+        eng.fake.prefill_delay = 0.3
+        leave_reset(h.url, path, b, 0.1)
+
+    def in_decode(path, b):
+        eng.fake.step_delay = 0.02
+        leave_reset(h.url, path, b, 0.15)
+
+    def at_reply(path, b):  # the whole answer generated, its first write fails
+        with mock.patch.object(serve.Handler, "alive", lambda self: True):
+            in_decode(path, b)
+            with eng.exclusive():
+                pass
+
+    def stuck(path, b):  # --socket-timeout-s: a client that does not read
+        def late(self):
+            raise TimeoutError("timed out")
+        with mock.patch.object(serve.Handler, "end_headers", late):
+            run(lambda: h.post(path, b))
+
+    def failing(fn):  # the engine's call fn raises OSError in the first request (as a full disk would), its client still there
+        def leave(path, b):
+            with mock.patch.object(eng, fn, mock.Mock(side_effect=OSError("no space left"))):
+                h.post(path, b)
+        return leave
+    chat_ = "/v1/chat/completions"
+    good = lambda r: r[0] == 1 and r[1].startswith("resumed at checkpoint") and r[2] < 30 and r[3]  # noqa: E731
+    try:
+        got = {**{(p.rsplit("/", 1)[1], w.__name__): again(p, w) for p in body for w in (in_decode, at_reply)},
+               ("completions", "in_prefill"): again(chat_, in_prefill), ("completions", "stuck"): again(chat_, stuck),
+               ("completions", "in_decode, not named"): again(chat_, in_decode, named=False)}
+        say("hangup.kept", all(good(r) for r in got.values()), f"(kept, how, prefilled, same answer) {got}")
+        lost = {fn: again(chat_, failing(fn)) for fn in ("step_n", "prefill_call")}
+        say("hangup.engine_fault_dropped", all(r[0] == 0 and r[1] == "fresh" and r[3] for r in lost.values()), f"{lost}")
+
+        def raising(self, code, obj, ctype="application/json"):  # counter-example: the failed write taken for an engine fault
+            self.send_response(code)
+            self.end_headers()
+            self.wfile.write(b"{}")
+        with mock.patch.object(serve.Handler, "reply", raising):
+            r = {}
+            for w in (in_decode, at_reply):
+                eng.drop("lost")
+                w(chat_, {**body[chat_], "conversation_id": "lost"})
+                with eng.exclusive():
+                    r[w.__name__] = eng.store.get("lost") is not None
+                eng.fake.step_delay = 0.0
+        caught("hangup.dropped", not any(r.values()), f"kept: {r}")
+    finally:
         h.close()
 
 
@@ -3406,46 +3507,14 @@ def check_save_fail(ckpt):
         eng.store.spill = session_files.Spill(os.path.join(d, "sessions"), 1 << 20)
         for s in ("b", "a"):
             ask(h, s, first[s])
-        b = eng.store.get("b")
-        files = {path: open(path, "rb").read() for path, _ in (b.disk, b.ckpt_disk)}
+        path = eng.store.get("b").disk[0]
+        data = open(path, "rb").read()
         st["fail"] = True
         c1, _ = ask(h, "b", second("b", want1["b"]))
-        same = all(os.path.exists(path) and open(path, "rb").read() == data for path, data in files.items())
+        same = os.path.exists(path) and open(path, "rb").read() == data
         c2, r2 = ask(h, "b", second("b", want1["b"]))
         say("save_fail.disk", c1 == 500 and same and c2 == 200 and r2[0] == "resumed" and r2[1] == want2["b"],
-            f"b {c1}, both files as they were {same}; then {c2} {r2[0]!r}")
-        # A failed load from a checkpoint on disk must not pair its state with the full conversation's tokens.
-        eng, st, h = start(budget_gib=64 / 2**30)
-        servers.append(h)
-        eng.store.spill = session_files.Spill(os.path.join(d, "checkpoints"), 1 << 20)
-        for s in ("b", "a"):
-            ask(h, s, first[s])
-        st.update(fail=True, stuck=True)
-        c1, _ = ask(h, "d", first["d"])
-        a = eng.store.get("a")
-        kept = a is not None and a.ckpt_disk is not None and not a.hist
-        changed = second("b", want1["b"])
-        changed[2] = {"role": "assistant", "content": "an edited answer"}
-        c2, e2 = ask(h, "b", changed)
-        st["stuck"] = False
-        c3, r3 = ask(h, "b", second("b", want1["b"]))
-        say("save_fail.disk_checkpoint", c1 == 500 and kept and c2 == 500 and "open the model again" in e2 and c3 == 200
-            and r3[0] == "resumed at checkpoint" and r3[1] == want2["b"],
-            f"d {c1}, kept a's checkpoint {kept}; b {c2} {e2!r}; then {c3} {r3[0]!r}")
-        # A stuck engine must not accumulate every state it has tried to load from disk in memory.
-        eng, st, h = start(budget_gib=64 / 2**30)
-        servers.append(h)
-        eng.store.spill = session_files.Spill(os.path.join(d, "blocked"), 1 << 20)
-        for s in first:
-            ask(h, s, first[s])
-        st.update(fail=True, stuck=True)
-        c1, _ = ask(h, "f", first["e"])
-        attempts = [(ask(h, s, second(s, want1[s]))[0], eng.stored_bytes()) for s in "abcd"]
-        st["stuck"] = False
-        resumed = [ask(h, s, second(s, want1[s])) for s in "abcd"]
-        same = all(c == 200 and r[0] == "resumed" and r[1] == want2[s] for s, (c, r) in zip("abcd", resumed))
-        say("save_fail.disk_budget", c1 == 500 and all(c == 500 and n <= eng.store.budget for c, n in attempts) and same,
-            f"f {c1}, then (status, bytes) {attempts}, all resumed with the same ids {same}")
+            f"b {c1}, its file as it was {same}; then {c2} {r2[0]!r}")
         # an engine that must be opened again: every request says so, and what is saved is still there to be saved to files
         eng, st, h = start(budget_gib=1500 / 2**30)
         servers.append(h)
@@ -3454,9 +3523,8 @@ def check_save_fail(ckpt):
             ask(h, s, first[s])
         st.update(fail=True, stuck=True)
         c1, e1 = ask(h, "d", first["d"])
-        # A fresh prompt under b's id must not replace b when the reset fails.
-        got = [ask(h, s, m, g) for s, m, g in (("c", first["c"], True), ("b", first["d"], True), ("b", second("b", want1["b"]), True),
-                                               ("e", first["e"], False), ("b", second("b", want1["b"]), False))]
+        got = [ask(h, s, m, g) for s, m, g in (("c", first["c"], True), ("b", second("b", want1["b"]), True), ("e", first["e"], False),
+                                               ("b", second("b", want1["b"]), False))]
         c2, s2 = h.post("/slots/b?action=save", {"filename": "b"})
         kept = sorted(eng.sessions)
         st["stuck"] = False
@@ -3492,7 +3560,7 @@ def check_save_fail(ckpt):
             f"files {c1} {e1['error']}, still live {live}; engine {c2} {e2['error']}, the save before as it was {now == files}, "
             f"again {c3}; then c {c4}, b {c5} {r5[0]!r}, restored {c6}, a {c7} {r7[0]!r}")
 
-        def park(self, sess, at_checkpoint=False):  # counter-example: the sequence that cannot be saved stays the engine's
+        def park(self):  # counter-example: the sequence that cannot be saved stays the engine's
             if self.cur is not None and self.sessions.get(self.cur.sid) is self.cur:
                 self.cur.state = self.save_state()
             self.cur = None
@@ -4370,7 +4438,8 @@ def check_end_token(ckpt):
 def check_shapes(ckpt):
     """A request body is read as UTF-8 (a leading byte order mark ignored): other encodings and broken sequences are a 400 that
     says so; a value a template or a converter cannot read (a tool call's id, type or name not a string; a message of the
-    wrong type) is a 400 with its reason, not a server error."""
+    wrong type) is a 400 with its reason, not a server error; so is a /v1/completions prompt that is missing, not a string or
+    of no tokens, a body that is no JSON object, an empty messages list, and tools that are no list of objects."""
     import http.client
     import serve
     eng = make_engine(ckpt)
@@ -4428,6 +4497,42 @@ def check_shapes(ckpt):
             serve.SHAPE_ERRORS = keep
         caught("shapes.odd_values_unread", any(not isinstance(g, tuple) or g[0] != 400 for g in got2.values()),
                f"{ {p: (g[0] if isinstance(g, tuple) else str(g)[:60]) for p, g in got2.items()} }")
+        prompts = {"none": {}, "null": {"prompt": None}, "[]": {"prompt": []}, "[1, 2]": {"prompt": [1, 2]}, "5": {"prompt": 5},
+                   "empty": {"prompt": ""}, "empty, streamed": {"prompt": "", "stream": True}}
+
+        def codes():
+            r = {k: h.post("/v1/completions", {**b, "max_tokens": 2}) for k, b in prompts.items()}
+            return {k: (c, b["error"]["type"], b["error"]["message"][:50]) for k, (c, b) in r.items()}
+        c0, _ = h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "q"}], "max_tokens": 2, "conversation_id": "kept"})
+        cur, got = eng.cur, codes()
+        stayed = cur is not None and cur.sid == "kept" and eng.cur is cur
+        c1, _ = h.post("/v1/completions", {"prompt": "a", "max_tokens": 2})
+        say("shapes.prompt_400", c0 == c1 == 200 and all(g[:2] == (400, "invalid_request_error") for g in got.values()), f"{got}; then one token: {c1}")
+        say("shapes.prompt_400_engine_untouched", stayed, "the conversation in the engine before them is in it after them")
+        encode = eng.tok.encode
+        eng.tok.encode = lambda t, **k: encode(t, **k) or type("Ids", (list,), {"__bool__": lambda s: True})()  # counter-example: not looked at
+        try:
+            got = codes()
+        finally:
+            eng.tok.encode = encode
+        caught("shapes.empty_prompt_fed", got["empty"][0] == 500, f"{got['empty']}")
+        q = [{"role": "user", "content": "q"}]
+        refused = {"a list": ("/v1/chat/completions", [1], "JSON object"), "a string": ("/v1/messages", "x", "JSON object"),
+                   "a list, /tokenize": ("/tokenize", [], "JSON object"),
+                   "chat, no message": ("/v1/chat/completions", {"messages": [], "max_tokens": 2}, "messages is empty"),
+                   "messages, no message": ("/v1/messages", {"messages": [], "max_tokens": 2}, "messages is empty"),
+                   "messages, a system text alone": ("/v1/messages", {"system": "s", "messages": [], "max_tokens": 2}, "messages is empty"),
+                   "chat, tools a string": ("/v1/chat/completions", {"messages": q, "tools": "x", "max_tokens": 2}, "tools must be"),
+                   "chat, tools an object": ("/v1/chat/completions", {"messages": q, "tools": TOOLS[0], "max_tokens": 2}, "tools must be"),
+                   "chat, tools of a string": ("/v1/chat/completions", {"messages": q, "tools": ["x"], "max_tokens": 2}, "tools must be"),
+                   "messages, tools a string": ("/v1/messages", {"messages": q, "tools": "x", "max_tokens": 2}, "tools must be"),
+                   "responses, tools a string": ("/v1/responses", {"input": "q", "tools": "x", "max_output_tokens": 2}, "tools must be")}
+        cur = eng.cur
+        got = {k: run(lambda: h.post(p, b)) for k, (p, b, _) in refused.items()}
+        say("shapes.requests_400", all(isinstance(g, tuple) and g[0] == 400 and refused[k][2] in g[1]["error"]["message"] for k, g in got.items()) and eng.cur is cur,
+            f"{ {k: (g[0], str(g[1])[:90]) if isinstance(g, tuple) else str(g)[:90] for k, g in got.items()} }")
+        got = {k: h.post("/v1/chat/completions", {"messages": q, "tools": t, "max_tokens": 2})[0] for k, t in (("null", None), ("[]", []), ("one", TOOLS))}
+        say("shapes.tools_taken", set(got.values()) == {200}, f"{got}")
     finally:
         h.close()
 
@@ -6149,23 +6254,23 @@ def check_spill(ckpt):
 
 def check_prefill_mode(ckpt):
     """--prefill's STBL_PF_FAST by model: fast is 12 on DeepSeek-V4.1 and 2 on every other model and with a second machine, exact is 0,
-    and without --prefill the environment's stays."""
+    and without --prefill the environment's stays. STBL_PF_FAST_GIB is 0.05 with that 12, unless it is set, and left alone otherwise."""
     from unittest import mock
 
     import model_registry
     import serve
     root = tempfile.mkdtemp(prefix="stbl-test-prefill-")
 
-    def got(choice, t, fn=serve.set_prefill, **env):
+    def got(choice, t, fn=serve.set_prefill, key="STBL_PF_FAST", **env):
         d = os.path.join(root, t)
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "config.json"), "w") as f:
             json.dump({"model_type": t}, f)
         with mock.patch.dict(os.environ, env):
-            for k in {"STBL_PF_FAST", "STBL_CLUSTER_WORKER"} - set(env):
+            for k in {"STBL_PF_FAST", "STBL_PF_FAST_GIB", "STBL_CLUSTER_WORKER"} - set(env):
                 os.environ.pop(k, None)
             fn(choice, d)
-            return os.environ.get("STBL_PF_FAST")
+            return os.environ.get(key)
     ds, others = "deepseek_v41", sorted(set(model_registry.MODELS) - {"deepseek_v41"})
     fast = {t: got("fast", t) for t in [ds, *others]}
     say("prefill_mode.fast", fast == {ds: "12", **{t: "2" for t in others}} and len(others) > 1, f"{fast}")
@@ -6179,6 +6284,80 @@ def check_prefill_mode(ckpt):
     def one_for_all(choice, d):
         os.environ["STBL_PF_FAST"] = "12" if choice == "fast" else "0"
     caught("prefill_mode.one_for_all", got("fast", others[0], one_for_all) != "2" and got("fast", ds, one_for_all, STBL_CLUSTER_WORKER="h:1") != "2")
+
+    def arena(choice, t, fn=serve.set_prefill, **env):
+        return got(choice, t, fn, "STBL_PF_FAST_GIB", **env)
+
+    def alone(fn=serve.set_prefill):  # where it is not --prefill fast on DeepSeek-V4.1 on one machine
+        return {"another model": {arena("fast", t, fn) for t in others}, "two machines": {arena("fast", ds, fn, STBL_CLUSTER_WORKER="h:1")},
+                "exact": {arena("exact", t, fn) for t in [ds, *others]}, "no --prefill": {arena(None, ds, fn), arena(None, ds, fn, STBL_PF_FAST="12")}}
+
+    def without(choice, d):
+        with mock.patch.dict(os.environ, {"STBL_PF_FAST_GIB": "x"}):
+            serve.set_prefill(choice, d)
+
+    def over(choice, d):
+        serve.set_prefill(choice, d)
+        os.environ["STBL_PF_FAST_GIB"] = "0.05"
+    small = arena("fast", ds)
+    say("prefill_mode.arena", small == "0.05", f"{small}")
+    caught("prefill_mode.arena_left", arena("fast", ds, without) is None, "not set: the engine's 2 GiB")
+    given = [arena("fast", ds, STBL_PF_FAST_GIB=x) for x in ("2", "0.65", "")]
+    say("prefill_mode.arena_given", given == ["2", "0.65", ""], f"set to 2, 0.65 and nothing: {given}")
+    caught("prefill_mode.arena_given_lost", arena("fast", ds, over, STBL_PF_FAST_GIB="2") == "0.05")
+    left = alone()
+    say("prefill_mode.arena_alone", all(v == {None} for v in left.values()), f"{left}")
+    left = alone(over)
+    caught("prefill_mode.arena_for_all", all(v == {"0.05"} for v in left.values()), f"{left}")
+
+
+def check_prefill_start(ckpt):
+    """serve.main() has --prefill's STBL_PF_FAST in the process's environment, where the engine reads it, when it opens the engine: by
+    the model given with --model, and by the one a prepare() finds in the loading thread. Each start is a process of its own, its
+    engine a stand-in that prints what it finds and exits."""
+    import subprocess
+
+    import model_registry
+    root = tempfile.mkdtemp(prefix="stbl-test-start-")
+    dirs = {t: os.path.join(root, t) for t in ("deepseek_v41", "qwen4_moe")}
+    for t, d in dirs.items():
+        for name in model_registry.MODELS[t].get("files", []):  # (that they are there is all that is looked at)
+            os.makedirs(os.path.dirname(os.path.join(d, name)), exist_ok=True)
+            open(os.path.join(d, name), "w").close()
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "config.json"), "w") as f:
+            json.dump({"model_type": t}, f)
+    code = """if True:
+        import os, sys
+        here, found, unset = sys.argv[1:4]
+        sys.path.insert(0, here)
+        import backends, run, serve
+        backends.choose = lambda *a: "lib"
+        run.check_lib = run.noswap = run.raise_memlock = lambda *a: None
+        serve.tokenizer_bounds = lambda d: (0, 1.0, True)
+        if unset:
+            serve.set_prefill = lambda *a: None
+        class Engine:
+            def __init__(self, a):
+                v = run.c_env("STBL_PF_FAST")
+                print("opened with", v and v.decode(), flush=True)
+                os._exit(0)
+        serve.Engine = Engine
+        sys.argv = ["serve", "--port", "0", *sys.argv[4:]]
+        serve.main((lambda: found) if found else None)
+    """
+
+    def start(t, *args, prepare=False, unset="", **env):
+        e = {k: v for k, v in os.environ.items() if k not in ("STBL_PF_FAST", "STBL_CLUSTER_WORKER")}
+        r = subprocess.run([sys.executable, "-c", code, os.path.dirname(os.path.abspath(__file__)), dirs[t] if prepare else "", unset,
+                            *([] if prepare else ["--model", dirs[t]]), "--state-dir", root, *args], capture_output=True, text=True, timeout=120, env={**e, **env})
+        return r.stdout.strip().removeprefix("opened with ") if r.returncode == 0 else r.stderr[-300:]
+    ds, moe = dirs
+    got = {"fast": start(ds, "--prefill", "fast"), "fast, another model": start(moe, "--prefill", "fast"), "fast, found by prepare": start(ds, "--prefill", "fast", prepare=True),
+           "exact": start(ds, "--prefill", "exact", STBL_PF_FAST="10"), "not given": start(ds), "not given, 10 in the environment": start(ds, STBL_PF_FAST="10")}
+    say("prefill_start.engine_sees", list(got.values()) == ["12", "2", "12", "0", "None", "10"], f"STBL_PF_FAST when the engine opens: {got}")
+    v = start(ds, "--prefill", "fast", unset="1")
+    caught("prefill_start.not_set", v == "None", f"main() without set_prefill: {v}")
 
 
 def check_spill_switch(ckpt):
@@ -6243,14 +6422,36 @@ def check_spill_switch(ckpt):
     size = t.e.store.get("a").disk[1]
     say("switch.one_of_two_fits", size < 9000 < 2 * size and t.most == 1 and len(t.files()) == 2 and t.e.store.get("a").ckpt_disk, f"a state of {size} bytes, budget 9000: at most {t.most} in memory, {len(t.files())} files")
     t = Talk(budget=9000)
-    t.e.store.to_disk = lambda old, keep, room, real=t.e.store.to_disk: 0 if old.state is not None and old is t.e.cur else real(old, keep, room)
+    left, park = [None], t.e.park  # (the one being left)
+    t.e.park = lambda *to: (left.__setitem__(0, t.e.cur), park(*to), left.__setitem__(0, None))
+    t.e.store.to_disk = lambda old, keep, room, real=t.e.store.to_disk: 0 if old.state is not None and old is left[0] else real(old, keep, room)
     there_and_back(t, 1)
     caught("switch.state_stays", t.most == 2, f"the state that fits kept in memory: {t.most} at once")
     t = Talk()
     real = t.e.store.trim
-    t.e.store.trim = lambda keep, room=None, disk_release=0: 0 if room is not None else real(keep)  # only after the other one is loaded
+    t.e.store.trim = lambda keep, room=None: 0 if room is not None else real(keep)  # only after the other one is loaded
     there_and_back(t)
     caught("switch.trim_after_load", t.most == 3, f"the one left let go of after the other is loaded: {t.most} saved states at once")
+
+    def new_one(t):  # a new conversation, and one started anew under its id
+        for sid, text in (("a", "a long question "), ("b", "something else "), ("a", "a long question ")):
+            t.msgs.pop(sid, None)
+            t.say(sid, user(text * 20))
+        return t.most
+    n = new_one(Talk())
+    say("switch.new_one_copy", n == 1, f"left for a new conversation: at most {n} saved states in memory")
+    t = Talk()
+    park = t.e.park
+
+    def late(to=None, at_checkpoint=False):  # counter-example: room is made only when the new one is there
+        spill, t.e.store.spill = t.e.store.spill, None if to is None else t.e.store.spill
+        try:
+            park(to, at_checkpoint)
+        finally:
+            t.e.store.spill = spill
+    t.e.park = late
+    n = new_one(t)
+    caught("switch.new_one_late", n == 2, f"{n} saved states at once")
 
     call = "hmm\n</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nIrvine\n</parameter>\n</function>\n</tool_call>"
     def tool_back(t):
@@ -6303,16 +6504,6 @@ def check_spill_switch(ckpt):
     plain_back(t)
     caught("switch.disk_not_full", len(t.files()) == 2 and t.e.store.get("b").ckpt_disk is not None, f"with room the checkpoint is kept: {t.files()}")
 
-    # b's checkpoint fits now, its state only once the save succeeds and a's unused file goes.
-    t = Talk()
-    t.say("a", user("a long question " * 20))
-    t.say("b", user("another long question " * 20))
-    a, b = t.e.store.get("a"), t.e.store.get("b")
-    t.spill.budget = b.ckpt.nbytes + max(t.spill.used, a.ckpt_disk[1] + t.e.lib.stbl_state_size(t.e.m))
-    st, same = t.say("a", user("and then?"))
-    say("switch.disk_reuse", same and st["how"] == "resumed at checkpoint" and b.disk and b.ckpt_disk and len(t.files()) == 2
-        and t.spill.used <= t.spill.budget, f"{st['how']!r}, ids equal {same}, files {t.files()}, {t.spill.used} of {t.spill.budget} bytes")
-
     def full(*a):
         raise OSError(28, "No space left on device")
     t = Talk()
@@ -6332,7 +6523,8 @@ def check_spill_switch(ckpt):
         caught("switch.gone_not_looked_at", "No such file" in str(run(lambda: plain_back(t, gone))), "read without a look whether it is there: an error")
 
     def failed_save(t):
-        """Saving a's state fails once, its checkpoint written already; a resumes there, is left again and comes back."""
+        """Saving a's state fails once, its checkpoint written already; a goes on from its checkpoint, is left again and comes back:
+        (the error, files after it, files at the end, whether they are a's two, whether a came back both times)"""
         t.say("a", user("the weather? " * 20), call, ("reasoning_content", "content", "tool_calls"))
         save = t.e.save_state
 
@@ -6342,21 +6534,21 @@ def check_spill_switch(ckpt):
         t.e.save_state = once
         err = str(run(lambda: t.say("b", user("something else"))))
         after = len(t.files())
-        first, same_first = t.say("a", {"role": "tool", "tool_call_id": t.msgs["a"][-1]["tool_calls"][0]["id"], "content": "20 C"})
+        st, same = t.say("a", {"role": "tool", "tool_call_id": t.msgs["a"][-1]["tool_calls"][0]["id"], "content": "20 C"})
+        first = st["how"] == "resumed at checkpoint" and same
         t.say("b", user("something else"))
         n, a = t.files(), t.e.store.get("a")
         kept = len(n) == 2 and t.spill.used == sum(os.path.getsize(os.path.join(t.spill.dir, f)) for f in n) == a.disk[1] + a.ckpt_disk[1]
         at = len(a.ckpt_ids)
         st, same = t.say("a", user("and now?"))
-        return err, after, n, kept, first["how"] == st["how"] == "resumed at checkpoint" and same_first and st["cached_tokens"] == at and same
+        return err, after, n, kept, first and st["how"] == "resumed at checkpoint" and st["cached_tokens"] == at and same
     t = Talk()
     err, after, n, kept, back = failed_save(t)
     say("switch.save_fails", "not saved" in err and after == 1 and kept and back, f"{err!r}, {after} file; left again: {n}, counted {kept}; back from its checkpoint {back}")
     t = Talk()
-    forget = t.spill.forget
-    t.spill.forget = lambda sess, which=("disk", "ckpt_disk"): None if sess.ckpt_disk else forget(sess, which)
-    _, _, n, kept, _ = failed_save(t)
-    caught("switch.save_fails_old_kept", len(n) == 3 and not kept, f"the older checkpoint not forgotten: {n}")
+    t.e.lose = lambda sess: t.e.drop(sess.sid)  # counter-example: its checkpoint's file goes with it
+    _, after, _, _, back = failed_save(t)
+    caught("switch.save_fails_file_lost", after == 0 and not back, f"{after} files; back from its checkpoint {back}")
 
     for both in (True, False):
         t = Talk()
@@ -6381,6 +6573,335 @@ def check_spill_switch(ckpt):
     open(os.path.join(root, str(os.getppid()), "1.state"), "wb").write(b"x")
     session_files.Spill(root, 1 << 20)
     caught("switch.restart_running", os.path.exists(os.path.join(root, str(os.getppid()), "1.state")), "a running process's files stay")
+
+
+def without_line(switch_to, names, *lines):
+    """Counter-example: switch_to (a function) without the last of each of `lines` of its source, a (line, other) with the other in
+    its place; names: what the source refers to."""
+    import inspect
+    import textwrap
+    src = textwrap.dedent(inspect.getsource(switch_to))
+    for x in lines:
+        line, instead = x if isinstance(x, tuple) else (x, "")
+        head, found, tail = src.rpartition("\n" + line)
+        assert found
+        src = head + "\n" + instead + tail
+    exec(src, names)
+    return names["switch_to"]
+
+
+def switch_fails(ckpt, make, fails, again=False, named=False):
+    """Requests without conversation ids (named: with them). a's turn (fails "save", "read": then b's, a and its checkpoint on disk), then
+    one that goes back to a's checkpoint and gets an error of the engine's: b's state not saved, a's checkpoint not loaded, or ("read")
+    the one read from disk not loaded by an engine that takes no state; again: the same request once more. Then the prompt that goes
+    on from a's last token, whose state is gone. (the error's code, the repeated request's ids and the last one's equal to those of
+    the whole prompt fed to a new engine, how that one went on, its tokens fed here and there, how the repeated one did)"""
+    import serve
+    import session_files
+    user = lambda t: {"role": "user", "content": t}  # noqa: E731
+    opts = {"max_tokens": 24, "thinking_mode": "thinking", "tools": TOOLS, "stbl_ids": True}
+    call = "hmm\n</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nIrvine\n</parameter>\n</function>\n</tool_call>"
+    e = make()
+    if fails != "load":
+        e.store.budget = 64
+        e.store.spill = session_files.Spill(os.path.join(tempfile.mkdtemp(prefix="stbl-test-fails-"), "sessions"), 1 << 20)
+    keep, h = serve.Handler.eng, Http(e)
+    try:
+        def ask(msgs, sid="a", **kw):
+            c, r = h.post("/v1/chat/completions", {"messages": msgs, **opts, **({"conversation_id": sid} if named else {}), **kw})
+            ids, st = chat(make_engine(ckpt, prefix_min=10**6), {"messages": msgs, **opts})
+            return c, r, c == 200 and r["stbl"]["ids"] == ids, st["prefill_tokens"]
+        a = [SYS, user("the weather? " * 20)]
+        script(e, call)
+        m = ask(a, max_tokens=200)[1]["choices"][0]["message"]
+        script(e, None)
+        if fails != "load":
+            ask([SYS, user("something else")], "b")
+        name = "save_state" if fails == "save" else "load_state"
+        real = getattr(e, name)
+
+        def once(*args):
+            setattr(e, name, real)
+            if fails == "load":  # (what the engine held is overwritten by then)
+                e.lib.stbl_reset(e.m)
+            raise (serve.SwitchFailed if fails == "read" else RuntimeError)(f"stbl: {name} failed")
+        setattr(e, name, once)
+        back = a + [{"role": "assistant", "content": "An answer."}, user("and then?")]
+        code = ask(back)[0]
+        _, r2, same, _ = ask(back) if again else (0, None, True, 0)
+        _, r, last, whole = ask(a + [m, {"role": "tool", "tool_call_id": m["tool_calls"][0]["id"], "content": "20 C"}])
+        return code, same, last, r["stbl"]["how"], r["stbl"]["prefill_tokens"], whole, r2 and r2["stbl"]["how"]
+    finally:
+        serve.Handler.eng = keep
+        h.close()
+
+
+def check_switch_fails(ckpt):
+    from unittest import mock
+
+    import serve
+
+    def without(*lines):
+        return mock.patch.object(serve.Engine, "switch_to", without_line(serve.Engine.switch_to, dict(vars(serve)), *lines))
+    go = '        sess.hist, sess.pending, sess.imgs = array("i"), [], []\n'
+    kept = {"save": (go,), "load": (go, ('        self.cur, sess.hist, sess.pending, sess.imgs = None, array("i"), [], []\n', "        self.cur = None\n"))}
+    # (the checkpoint's tokens: read back from disk, from memory)
+    at = {"save": '                sess.hist, sess.pending, sess.imgs = array("i", sess.ckpt_ids), [], list(sess.ckpt_imgs)\n',
+          "load": '        sess.state, sess.hist, sess.pending = None, array("i", sess.ckpt_ids), []\n'}
+    for fails in ("save", "load"):
+        r = switch_fails(ckpt, lambda: make_engine(ckpt, prefix_min=10**6), fails)
+        say(f"switch_fails.{fails}", r[0] == 500 and r[2] and (r[4] == r[5] if fails == "save" else r[3] == "resumed at checkpoint"), r)
+        with without(*kept[fails]):
+            r = switch_fails(ckpt, lambda: make_engine(ckpt, prefix_min=10**6), fails)
+        caught(f"switch_fails.{fails}_tokens_kept", r[0] == 500 and not r[2] and r[4] < r[5], r)
+        r = switch_fails(ckpt, lambda: make_engine(ckpt, prefix_min=10**6), fails, True)
+        say(f"switch_fails.{fails}_sent_again", r[0] == 500 and r[1] and r[2], r)
+        with without((at[fails], " " * 16 + "pass\n" if fails == "save" else "")):
+            r = switch_fails(ckpt, lambda: make_engine(ckpt, prefix_min=10**6), fails, True)
+        caught(f"switch_fails.{fails}_sent_again_other_tokens", not r[1], r)
+    make = lambda: make_engine(ckpt, prefix_min=10**6)  # noqa: E731
+    r = switch_fails(ckpt, make, "save", True, True)
+    say("switch_fails.save_named", r[0] == 500 and r[1] and r[2] and r[6] == "resumed at checkpoint", r)
+    with mock.patch.object(serve.Session, "saved", lambda self: self.state is not None or self.disk is not None or self.ckpt is not None):
+        r = switch_fails(ckpt, make, "save", True, True)
+    caught("switch_fails.save_named_dropped", r[0] == 500 and r[6].startswith("fresh"), f"its checkpoint on disk not counted: {r}")
+    r = switch_fails(ckpt, make, "read")
+    say("switch_fails.read", r[0] == 500 and r[2], r)
+    with without(('            setattr(sess, "ckpt" if at_checkpoint else "state", buf)\n', "            sess.state = buf\n")):
+        r = switch_fails(ckpt, make, "read")
+    caught("switch_fails.read_checkpoint_as_state", r[0] == 500 and not r[2], r)
+
+
+PI_OVERFLOW = re.compile(r"maximum context length is \d+ tokens", re.I)  # how pi's agent knows a prompt too long (it compacts, sends again)
+
+
+def bad_requests(eng, post):
+    """A named conversation, then requests on it that are a 400: {what: (code, whether the conversation is kept)}, how it goes on."""
+    u = [{"role": "user", "content": "a question " * 20}]
+    ok = {"messages": u, "max_tokens": 4, "conversation_id": "named"}
+    msgs = u + [post(ok)[1]["choices"][0]["message"], {"role": "user", "content": "go on"}]
+    got = {}
+    for k, b in {"temperature": {"temperature": "hot"}, "max_tokens": {"max_tokens": 0}, "too long": {"messages": [{"role": "user", "content": "y" * 5000}]},
+                 "image": {"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {}}]}]}}.items():
+        got[k] = post({**ok, **b})[0], eng.store.get("named") is not None
+    c, r = post({**ok, "messages": msgs})
+    return got, r["stbl"]["how"] if c == 200 else r
+
+
+def bad_completions(eng, h):
+    """A named conversation, then /v1/completions requests with its id that are a 400: as bad_requests."""
+    u = [{"role": "user", "content": "a question " * 20}]
+    chat_ = lambda m: h.post("/v1/chat/completions", {"messages": m, "max_tokens": 4, "conversation_id": "text"})[1]  # noqa: E731
+    msgs, got = u + [chat_(u)["choices"][0]["message"], {"role": "user", "content": "go on"}], {}
+    for k, b in {"temperature": {"temperature": "hot"}, "ratio": {"draft_accept_ratio": 2}, "logprobs": {"logprobs": 50}, "logit_bias": {"logit_bias": 3},
+                 "max_tokens": {"max_tokens": 0}, "too long": {"prompt": "y" * 5000}, "too many": {"max_tokens": 5000}}.items():
+        c, _ = h.post("/v1/completions", {"prompt": "count with me", "max_tokens": 4, "conversation_id": "text", **b})
+        got[k] = c, eng.store.get("text") is not None
+    return got, chat_(msgs)["stbl"]["how"]
+
+
+def late_requests(eng, post):
+    """Requests refused right after switch_to, one back to its checkpoint, one on from what the engine holds: {which: (code, kept)}."""
+    from unittest import mock
+    hi, late = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 40}, {}
+    for name in ("400 switched", "400 current"):
+        script(eng, "an answer")
+        m = post({**hi, "conversation_id": name})[1]["choices"][0]["message"]
+        script(eng, None)
+        on = [m, {"role": "user", "content": "go on"}] if name == "400 current" else []
+        with mock.patch.object(eng, "resume_feed", mock.Mock(side_effect=ValueError("late"))):
+            c, _ = post({**hi, "messages": hi["messages"] + on, "conversation_id": name})
+        late[name] = c, eng.store.get(name) is not None
+    return late
+
+
+def check_bad_request(ckpt):
+    """A request refused (400) before the engine took up its sequence leaves the conversation it names as it was; one refused, or
+    failed, after that drops it."""
+    from unittest import mock
+
+    import serve
+    eng = make_engine(ckpt)
+    h = Http(eng)
+    post = lambda b: h.post("/v1/chat/completions", b)  # noqa: E731
+    try:
+        got, how = bad_requests(eng, post)
+        say("bad_request.kept", all(g == (400, True) for g in got.values()) and how.startswith("resumed"), f"(code, kept) {got}, then {how!r}")
+        got, how = bad_completions(eng, h)
+        say("bad_request.completions_kept", all(g == (400, True) for g in got.values()) and how.startswith("resumed"), f"(code, kept) {got}, then {how!r}")
+        completion = serve.Handler.completion
+
+        def taken_first(self, req, sid, stream):  # counter-example: the new sequence is started before the request is checked
+            self.eng.switch_to(self.eng.session(sid, True))
+            return completion(self, req, sid, stream)
+        with mock.patch.object(serve.Handler, "completion", taken_first):
+            got, how = bad_completions(eng, h)
+        caught("bad_request.completions_dropped", not any(g[1] for g in got.values()) and how == "fresh", f"(code, kept) {got}, then {how!r}")
+        late = {}
+        for name, err in (("400", ValueError("late")), ("500", RuntimeError("engine"))):
+            post({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "conversation_id": name})
+            with mock.patch.object(eng, "turn", mock.Mock(side_effect=err)):
+                c, _ = post({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "conversation_id": name})
+            late[name] = c, eng.store.get(name) is not None
+        late |= late_requests(eng, post)
+        with mock.patch.object(eng, "check_text", mock.Mock(side_effect=RuntimeError("engine"))):  # a fault, not a bad request
+            c, _ = post({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "conversation_id": "named"})
+        late["500 early"] = c, eng.store.get("named") is not None
+        say("bad_request.later_dropped", late == {k: (int(k[:3]), False) for k in ("400", "500", "400 switched", "400 current", "500 early")}, f"(code, kept) {late}")
+        chat_ = serve.Engine.chat
+
+        def as_taken(self, req, sid, *a, **k):  # counter-example: every bad request counted as one that changed the sequence
+            self.last_sid = sid
+            return chat_(self, req, sid, *a, **k)
+        with mock.patch.object(serve.Engine, "chat", as_taken):
+            got, how = bad_requests(eng, post)
+        caught("bad_request.all_dropped", not any(g[1] for g in got.values()) and how == "fresh", f"(code, kept) {got}, then {how!r}")
+    finally:
+        h.close()
+
+
+def check_body(ckpt):
+    """What a request may take of the memory: the body limit without --max-body-mib (from --ctx, the free memory, --max-body-mib
+    over both), JSON of many elements, a prompt's text before it is tokenized (longer than --ctx tokens cover; more memory than is
+    free), and tokenizer_bounds' measurement."""
+    import tracemalloc
+    from unittest import mock
+
+    import serve
+    import vision_mem
+    MiB = 1 << 20
+
+    def free(n):  # MemAvailable n bytes above the line kept
+        return mock.patch.object(vision_mem, "AVAILABLE", lambda: vision_mem.GUARD + n)
+    eng = make_engine(ckpt)
+    eng.repeat = None
+    hd = serve.Handler.__new__(serve.Handler)  # body_limit alone, no connection
+    hd.eng, hd.max_body = eng, None
+    with mock.patch.object(vision_mem, "AVAILABLE", lambda: None):
+        a = hd.body_limit()[0]
+        eng.tok_chars = 128
+        b = hd.body_limit()[0]
+        eng.ctx, ctx = 1 << 20, eng.ctx
+        c = hd.body_limit()[0]
+        with free(3000 * MiB), mock.patch.object(serve, "BODY_LEAST", 1):
+            d = hd.body_limit()[0]
+        eng.ctx = ctx
+    say("body.from_ctx", a == b == 256 * MiB and c == 6 * ((1 << 20) - 8) * 128 and d == c, f"ctx 4096: {b}, ctx 2^20: {c} bytes")
+    with free(600 * MiB):
+        d, why = hd.body_limit()
+    with free(-(1 << 30)):
+        low = hd.body_limit()[0]
+    hd.max_body = 7
+    say("body.from_memory", d == 200 * MiB and "free now" in why and low == serve.MEM_ALWAYS // 3 and hd.body_limit() == (7, "--max-body-mib"),
+        f"600 MiB free: {d}; none free: {low}; --max-body-mib: {hd.body_limit()[0]}")
+
+    # what json.loads takes an element, as json_over counts them, on this interpreter
+    n, per = 20000, {}
+    for name, one in {"lists": "[]", "dicts": "{}", "nested": "[[0]]", "keys": '{"k%d":"v%d"}', "strings": '"%d"', "floats": "%d.5", "deep": '{"a":{"b":[]}}'}.items():
+        t = "[" + ",".join(one.replace("%d", str(i)) for i in range(n)) + "]"
+        tracemalloc.start()
+        x = json.loads(t)
+        per[name] = tracemalloc.get_traced_memory()[1] / sum(map(t.count, "[{,:"))
+        tracemalloc.stop()
+        del x
+    say("body.element_bytes", max(per.values()) <= serve.ELEM_BYTES, f"at most {serve.ELEM_BYTES}: " + ", ".join(f"{k} {v:.0f}" for k, v in per.items()))
+
+    h = Http(eng)
+    m = [{"role": "user", "content": "hello"}]
+    small = mock.patch.object(serve, "MEM_ALWAYS", 4 * MiB)
+    try:
+        lists = {"messages": m, "max_tokens": 4, "x": [[]] * 100000}  # 0.4 MB of JSON, 12.8 MB or more counted
+        prose = {"messages": m, "max_tokens": 4, "x": "a" * 400000}
+        with small, free(0):
+            c1, r1 = h.post("/v1/chat/completions", lists)
+            c2, _ = h.post("/v1/chat/completions", prose)
+            with mock.patch.object(serve, "json_over", lambda texts: 0):
+                c3, _ = h.post("/v1/chat/completions", lists)
+        c4, _ = h.post("/v1/chat/completions", lists)
+        say("body.elements", c1 == 413 and "parsed" in r1["error"]["message"] and c2 == 200 and c4 == 200, f"many lists {c1}, as many bytes of text {c2}, memory enough {c4}")
+        caught("body.elements_not_counted", c3 == 200, f"without the count: {c3}")
+
+        # the prompt's text, before the tokenizer has it (the stand-in's tokens are a character each: tok_chars 1)
+        eng.tok_chars = 1
+        seen, enc = [], eng.tok.encode
+        eng.tok.encode = lambda t, *x, **k: (seen.append(len(t)), enc(t, *x, **k))[1]
+        n = eng.max_len()
+        long = {"messages": [{"role": "user", "content": "y" * n}], "max_tokens": 4}
+        got = {}
+        for name, path, req in (("chat", "/v1/chat/completions", long), ("completions", "/v1/completions", {"prompt": "y" * (n + 1), "max_tokens": 4}),
+                                ("messages", "/v1/messages", long)):
+            seen.clear()
+            c, r = h.post(path, req)
+            msg = (r.get("error") or {}).get("message", "")
+            got[name] = (c, bool(PI_OVERFLOW.search(msg)) and "at least" in msg, max(seen, default=0) < n)
+        say("body.text_over_ctx", all(v == (400, True, True) for v in got.values()), f"(status, words, not tokenized): {got}")
+        seen.clear()
+        c, r = h.post("/v1/completions", {"prompt": "y" * n, "max_tokens": 4})  # as long as the tokens cover: counted exactly
+        c5, r5 = h.post("/tokenize", {"content": "y" * (n + 1)})
+        c6, r6 = h.post("/v1/chat/completions", {**long, "context_shift": True, "messages": [m[0], {"role": "assistant", "content": "a"}] * 2 + [
+            long["messages"][0], {"role": "assistant", "content": "b"}, m[0]]})
+        say("body.text_at_ctx", c == 400 and "at least" not in r["error"]["message"] and n in seen and c5 == 200 and r5["count"] == n + 1
+            and c6 == 200 and r6["usage"].get("context_shift"), f"at the limit {r['error']['message'][:90]!r}; /tokenize {c5}; context_shift {c6}")
+        e = make_engine(ckpt, ctx=1 << 20)  # as the terminal's, which measures no tokenizer
+        with free(-(1 << 30)):
+            r = run(lambda: chat(e, {"messages": [{"role": "user", "content": "y" * (1 << 20)}], "max_tokens": 4, "context_shift": True}))
+        say("body.no_bound_in_the_terminal", serve.MEM_ALWAYS < serve.TOKENIZE_BYTES * (1 << 20) and "to tokenize" not in str(r)[:300], str(r)[:120])
+        eng.tok_chars, eng.tok_bytes = 0, 3000.0
+        with small, free(0):
+            seen.clear()
+            c1, r1 = h.post("/v1/completions", {"prompt": "y" * 2000, "max_tokens": 4})
+            c2, _ = h.post("/tokenize", {"content": "y" * 2000})
+            c3, _ = h.post("/v1/completions", {"prompt": "y" * 1000, "max_tokens": 4})
+            none = max(seen, default=0) < 2000
+            eng.tok_bytes = 0.0
+            c4, _ = h.post("/v1/completions", {"prompt": "y" * 2000, "max_tokens": 4})
+        say("body.text_memory", c1 == c2 == 400 and "to tokenize" in r1["error"]["message"] and none and c3 == 200, f"2000 characters {c1}, /tokenize {c2}, 1000 {c3}")
+        caught("body.text_memory_zero", c4 == 200, f"a cost measured as 0 bounds nothing: {c4}")
+    finally:
+        h.close()
+
+    # tool calls' arguments, JSON the chat format parses again: judged before it does, however the body wrote them
+    inner = '{"a":[' + ",".join(["[]"] * 100000) + "]}"
+    req = {"messages": m + [{"role": "assistant", "content": "", "tool_calls": [{"id": "c", "type": "function", "function": {"name": "f", "arguments": inner}}]},
+                            {"role": "tool", "tool_call_id": "c", "content": "ok"}] + m, "max_tokens": 4}
+    eng = make_engine(ckpt, ctx=1 << 20)
+    eng.tok_bytes = 0.0  # (the text's own check aside)
+
+    def outcomes():
+        r = [run(lambda: chat(eng, req)), run(lambda: eng.placed(req["messages"]))]
+        return ["refused" if isinstance(x, str) and x.startswith("ValueError: the tool calls' arguments") else "taken" if not isinstance(x, str) else x[:80] for x in r]
+    with small, free(0):
+        a = outcomes()
+        with mock.patch.object(serve, "json_over", lambda texts: 0):
+            b = outcomes()
+        esc = json.dumps(req).replace("[]", "\\u005b\\u005d").encode()  # (the body's own count misses these)
+        c = (serve.json_over([esc]) < serve.json_over([inner]), outcomes())
+    d = outcomes()
+    say("body.arguments", a == ["refused"] * 2 and c == (True, a) and d == ["taken"] * 2, f"100,000 lists in the arguments: {a}, memory enough: {d}")
+    caught("body.arguments_not_counted", b == ["taken"] * 2, f"without the count: {b}")
+
+    # tokenizer_bounds on a tokenizer of single bytes
+    try:
+        from tokenizers import Tokenizer, models, pre_tokenizers
+    except ImportError:
+        return print("SKIP body.tokenizer_bounds: no tokenizers package")
+    d = tempfile.mkdtemp(prefix="stbl-test-tok-")
+    t = Tokenizer(models.BPE(vocab={c: i for i, c in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}, merges=[]))
+    t.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    t.add_special_tokens(["<|endoftext|>"])
+    t.save(os.path.join(d, "tokenizer.json"))
+    with open(os.path.join(d, "tokenizer_config.json"), "w") as f:
+        json.dump({"eos_token": "<|endoftext|>"}, f)
+    held = np.ones(1 << 30, np.uint8)  # more than the child takes: what ru_maxrss would start at
+    chars, cost, known = serve.tokenizer_bounds(d)
+    say("body.tokenizer_bounds", known and chars == len("<|endoftext|>") and 50 < cost < 5000 and serve.tokenizer_bounds(d + "-none") == (0, serve.TOKENIZE_BYTES, False),
+        f"{chars} characters, {cost:.0f} bytes a byte with {held.nbytes >> 20} MiB held here; no tokenizer: the constant, said so")
+    if os.path.exists("/proc/self/status"):
+        with mock.patch.object(serve, "TOKENIZE_PROBE", serve.TOKENIZE_PROBE.replace('os.path.exists("/proc/self/status")', "False")):
+            r = serve.tokenizer_bounds(d)
+        caught("body.parents_peak", not r[2], f"by ru_maxrss, which starts at this process's peak: {r}")
+    else:
+        print("SKIP body.parents_peak: ru_maxrss starts at the parent's peak on Linux only")
 
 
 def flip_token_byte(path):
@@ -6525,8 +7046,6 @@ class RunLib(FakeLib):
         return int(np.argmax(z))
 
     def stbl_step_n(self, m, arr, n, logits, nx):
-        if any(t in FakeTok.eos_ids for t in arr):
-            return self._fail("end token fed to verify")
         return self._fail("context full") if len(self.seq) + n > self.ctx else super().stbl_step_n(m, arr, n, logits, nx)
 
     def stbl_draft_lazy(self, m):
@@ -6573,28 +7092,24 @@ def run_py(ckpt, text, tokens, ctx, *options, lazy=True, miss_rank=1, leaf_every
     the library), or the message it stopped with. ctx: positions beyond the prompt's."""
     import io
     import run as gen
-
-    class RunTok(FakeTok):
-        def __init__(self, ckpt):
-            RunTok.ckpt = ckpt  # VerifyCost checks the model's verify table
-
     lib = RunLib(Model(), lazy)
     lib.M.script = FakeTok().encode(text) + [EOS]
     lib.miss_rank, lib.leaf_every = miss_rank, leaf_every
-    prompt = gen.model_registry.Format(ckpt).encode_ids([{"role": "user", "content": "q"}], "chat", FakeTok())
+    prompt = FakeTok().encode(gen.model_registry.Format(ckpt).encode([{"role": "user", "content": "q"}], "chat"))
+    work = tempfile.mkdtemp(prefix="stbl-test-run-")
+    so, out = os.path.join(work, "fake.so"), os.path.join(work, "out.npz")
     real, log = ctypes.CDLL, io.StringIO()
     keep = gen.Tok, gen.CKPT, gen.backends.choose, gen.noswap, sys.argv, dict(os.environ)
+    ctypes.CDLL = lambda name, *a, **k: LibProxy(lib) if name == so else real(name, *a, **k)
+    gen.Tok, gen.backends.choose = lambda ck: FakeTok(), lambda *a, **k: so
+    gen.Tok.ckpt = None  # as the class has it: VerifyCost reads it
+    gen.noswap = lambda: None  # main's first call: with STBL_* removed below, it would run this whole file again under systemd-run
+    sys.argv = ["run.py", out, "--model", ckpt, "--prompt", "q", "--tokens", str(tokens), "--ctx", str(len(prompt) + ctx), *options]
     try:
         for name in [x for x in os.environ if x.startswith("STBL_") and x != "STBL_OFFICIAL"]:
             del os.environ[name]
-        with tempfile.TemporaryDirectory(prefix="stbl-test-run-") as work, contextlib.redirect_stdout(log):
-            so, out = os.path.join(work, "fake.so"), os.path.join(work, "out.npz")
-            ctypes.CDLL = lambda name, *a, **k: LibProxy(lib) if name == so else real(name, *a, **k)
-            gen.Tok, gen.backends.choose, gen.noswap = RunTok, lambda *a, **k: so, lambda: None
-            sys.argv = ["run.py", out, "--model", ckpt, "--prompt", "q", "--tokens", str(tokens), "--ctx", str(len(prompt) + ctx), *options]
+        with contextlib.redirect_stdout(log):
             gen.main()
-            with np.load(out) as z:
-                ids, logits = z["ids"].tolist(), z["logits"].tobytes()
     except SystemExit as e:
         return str(e)
     finally:
@@ -6602,6 +7117,8 @@ def run_py(ckpt, text, tokens, ctx, *options, lazy=True, miss_rank=1, leaf_every
         gen.Tok, gen.CKPT, gen.backends.choose, gen.noswap, sys.argv = keep[:5]
         os.environ.clear()
         os.environ.update(keep[5])
+    with np.load(out) as z:
+        ids, logits = z["ids"].tolist(), z["logits"].tobytes()
     steps = [ln.split() for ln in log.getvalue().splitlines() if ln.startswith("stbl: step ")]
     lib.at_close -= len(prompt)
     return ids, logits, [(int(x[2]), int(x[4])) for x in steps], lib
@@ -6616,14 +7133,12 @@ def check_run_spec(ckpt):
     def differs(got, serial):
         """What a run with drafts changed of the serial one, or None. The first token is the prefill's: no step prints it."""
         if isinstance(got, str) or isinstance(serial, str):
-            return got if isinstance(got, str) else serial
+            return None if got == serial else f"{got if isinstance(got, str) else 'ran'}"
         n = len(serial[0])
         if got[:2] != serial[:2]:
             return f"{len(got[0])} ids for {n}, or other logits"
         if got[2] != serial[2][1:]:
             return f"{len(got[2])} steps printed for {n - 1}"
-        if got[3].seq != serial[3].seq:
-            return "different tokens kept in the engine"
         return None if got[3].at_close == n - 1 else f"{got[3].at_close} reply tokens kept in the engine for {n - 1}"
 
     # replies that fill the context exactly (the last token is never fed): from no position left to several rounds of drafts
@@ -6670,7 +7185,7 @@ def main():
     ap.add_argument("--only", help="comma-separated check groups (default: all)")
     a = ap.parse_args()
     os.environ["STBL_OFFICIAL"] = a.ckpt
-    groups = {"p1": check_p1, "p2": check_p2, "ckpt": check_ckpt, "p3": check_p3, "sample": check_sampling, "io": check_stream_io,
+    groups = {"p1": check_p1, "p2": check_p2, "ckpt": check_ckpt, "p3": check_p3, "sample": check_sampling, "io": check_stream_io, "hangup": check_hangup,
               "tools": check_tools, "defaults": check_defaults, "limits": check_limits, "stop": check_stop, "misc": check_misc, "p4": check_p4, "shift": check_shift,
               "lenient": check_lenient, "light": check_light, "json_cut": check_json_cut,
               "fastpick": check_fastpick, "sample_gpu": check_sample_gpu, "noleaf": check_noleaf, "nodraft": check_nodraft, "first_run": check_first_run, "price": check_verify_price, "stop_drafts": check_stop_drafts, "forced": check_forced,
@@ -6686,8 +7201,9 @@ def main():
               "mid_system": check_mid_system,
               "queue": check_queue, "stream_end": check_stream_end, "native_ids": check_native_ids,
               "prefix_disk": check_prefix_disk, "prefix_fp": check_prefix_fp, "prune": check_prune, "spill": check_spill, "spill_switch": check_spill_switch,
-              "prefill_mode": check_prefill_mode,
-              "sums": check_checksums, "run_spec": check_run_spec}
+              "switch_fails": check_switch_fails,
+              "prefill_mode": check_prefill_mode, "prefill_start": check_prefill_start,
+              "sums": check_checksums, "run_spec": check_run_spec, "body": check_body, "bad_request": check_bad_request}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

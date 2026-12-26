@@ -1,0 +1,74 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// DeepSeek-V4.1 FP4 activation quantization (matching stbl/ops/act_quant.cu k_act_quant_fp4):
+//   block == 32, e4m3_scale == 0: E8M0 scale (indexer idx_q / idx_k)
+//   block == 16, e4m3_scale == 1: E4M3 scale (compressed KV comp_kv)
+// Rounds values in-place to bf16r(fp4_round(clamp(v/s, -6, 6)) * s).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer XBuf { float x[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint block_sz;    // 16 or 32
+    uint e4m3_scale;  // 0 or 1
+} pc;
+
+float bf16r(float v) {
+    uint u = floatBitsToUint(v);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return uintBitsToFloat(u | 0x00400000u);
+    uint lsb = (u >> 16u) & 1u;
+    u += 0x7fffu + lsb;
+    return uintBitsToFloat(u & 0xffff0000u);
+}
+
+float pow2_ceil(float t) {
+    uint b = floatBitsToUint(t);
+    int e = int((b >> 23u) & 0xffu) - 127 + (((b & 0x7fffffu) != 0u) ? 1 : 0);
+    return uintBitsToFloat(uint(e + 127) << 23u);
+}
+
+float e4m3_round(float v) {
+    uint u = floatBitsToUint(v);
+    uint sign = u & 0x80000000u;
+    float ax = abs(v);
+    if (ax == 0.0) return uintBitsToFloat(sign);
+    if (ax >= 448.0) return uintBitsToFloat(sign | floatBitsToUint(448.0));
+    if (ax < 0.015625) {
+        return uintBitsToFloat(sign | floatBitsToUint(roundEven(ax * 512.0) * exp2(-9.0)));
+    }
+    uint abs_u = u & 0x7fffffffu;
+    uint lsb = (abs_u >> 20u) & 1u;
+    abs_u += 0x7ffffu + lsb;
+    abs_u &= 0xfff00000u;
+    float res = min(uintBitsToFloat(abs_u), 448.0);
+    return uintBitsToFloat(sign | floatBitsToUint(res));
+}
+
+float fp4_round(float v) {
+    float a = abs(v);
+    float step = (a < 2.0) ? 0.5 : ((a < 4.0) ? 1.0 : 2.0);
+    float q = roundEven(a / step) * step;
+    return (v < 0.0) ? -q : q;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    float v = (i < pc.n) ? x[i] : 0.0;
+    float a = abs(v);
+    for (uint o = pc.block_sz >> 1u; o > 0u; o >>= 1u) {
+        a = max(a, subgroupShuffleXor(a, o));
+    }
+    float s;
+    if (pc.e4m3_scale != 0u) {
+        a = max(a, 6.0 * exp2(-9.0));
+        s = e4m3_round(a / 6.0);
+    } else {
+        a = max(a, 6.0 * exp2(-126.0));
+        s = pow2_ceil(a * (1.0 / 6.0));
+    }
+    if (i < pc.n) {
+        x[i] = bf16r(fp4_round(clamp(v / s, -6.0, 6.0)) * s);
+    }
+}

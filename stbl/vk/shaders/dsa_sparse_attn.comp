@@ -1,0 +1,138 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// DeepSeek-V4.1 DSA Sparse MQA Attention (matching stbl/ops/attn_mqa.cu k_attn_out):
+//   q:    float [heads, d]
+//   kv1:  float [n1, d]      (sliding window ring slots)
+//   kv2:  float [n2, d]      (compressed sparse KV slots)
+//   idx:  int   [n_idx]      (< 0 masked, < n1 -> kv1[r], >= n1 -> kv2[r - n1])
+//   sink: float [heads]      (attention sink logit per head)
+//   out:  float [heads, d]
+//
+// Dispatch: gx = heads, local_size_x = 256 (8 subgroups of 32).
+// Computes scores (q[h] . kv[r]) * scale, softmax with sink denominator
+//   denom = sum_t exp(s[t] - mx) + exp(sink[h] - mx),
+// rounds weights to bf16r(exp), and accumulates out[h, i] = bf16r(sum_t p[t] * kv[r, i] / denom).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QBuf    { float q[]; };
+layout(std430, binding = 1) readonly buffer Kv1Buf  { float kv1[]; };
+layout(std430, binding = 2) readonly buffer Kv2Buf  { float kv2[]; };
+layout(std430, binding = 3) readonly buffer IdxBuf  { int   idx[]; };
+layout(std430, binding = 4) readonly buffer SinkBuf { float sink[]; };
+layout(std430, binding = 5) writeonly buffer OutBuf { float out_buf[]; };
+
+layout(push_constant) uniform PC {
+    uint heads;
+    uint d;       // head_dim = 512 (or synthetic)
+    uint n1;      // window slots (128)
+    uint n_idx;   // total indexed positions (<= 1024: window + topk)
+    float scale;  // 1 / sqrt(head_dim)
+} pc;
+
+shared float s_sc[1024];
+shared float s_pr[1024];
+shared int   s_idx[1024];
+shared float s_q[512];
+shared float s_red[8];
+shared float s_mx;
+shared float s_denom;
+
+float bf16r(float x) {
+    uint u = floatBitsToUint(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return uintBitsToFloat(u | 0x00400000u);
+    uint lsb = (u >> 16u) & 1u;
+    u += 0x7fffu + lsb;
+    return uintBitsToFloat(u & 0xffff0000u);
+}
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    if (h >= pc.heads) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = gl_SubgroupInvocationID;
+    uint warp = gl_SubgroupID;
+    uint qbase = h * pc.d;
+
+    // Cache q[h, 0..d) and idx[0..n_idx) in shared memory once per head (bit-exact order)
+    for (uint t = tid; t < pc.n_idx; t += 256u) s_idx[t] = idx[t];
+    if (pc.d <= 512u) {
+        for (uint i = tid; i < pc.d; i += 256u) s_q[i] = q[qbase + i];
+    }
+    barrier();
+
+    // 1. Compute attention scores for each indexed KV row (8 subgroups handle 8 rows in parallel)
+    for (uint t = warp; t < pc.n_idx; t += gl_NumSubgroups) {
+        int r = s_idx[t];
+        float acc = 0.0;
+        if (r >= 0) {
+            if (uint(r) < pc.n1) {
+                uint kbase = uint(r) * pc.d;
+                if (pc.d <= 512u) {
+                    for (uint i = lane; i < pc.d; i += 32u) acc += s_q[i] * kv1[kbase + i];
+                } else {
+                    for (uint i = lane; i < pc.d; i += 32u) acc += q[qbase + i] * kv1[kbase + i];
+                }
+            } else {
+                uint kbase = (uint(r) - pc.n1) * pc.d;
+                if (pc.d <= 512u) {
+                    for (uint i = lane; i < pc.d; i += 32u) acc += s_q[i] * kv2[kbase + i];
+                } else {
+                    for (uint i = lane; i < pc.d; i += 32u) acc += q[qbase + i] * kv2[kbase + i];
+                }
+            }
+            acc = subgroupAdd(acc) * pc.scale;
+        } else {
+            acc = -3.402823466e+38;
+        }
+        if (lane == 0u) s_sc[t] = acc;
+    }
+    barrier();
+
+    // 2. Max score across n_idx
+    float lmx = -1e30;
+    for (uint t = tid; t < pc.n_idx; t += 256u) lmx = max(lmx, s_sc[t]);
+    lmx = subgroupMax(lmx);
+    if (lane == 0u) s_red[warp] = lmx;
+    barrier();
+    if (tid == 0u) {
+        float mx = -1e30;
+        for (uint w = 0u; w < gl_NumSubgroups; w++) mx = max(mx, s_red[w]);
+        s_mx = mx;
+    }
+    barrier();
+
+    // 3. Exponentials, bf16r(exp), and sum + exp(sink[h] - mx)
+    float mx = s_mx;
+    float lsum = 0.0;
+    for (uint t = tid; t < pc.n_idx; t += 256u) {
+        int r = s_idx[t];
+        float e = (r >= 0) ? exp(s_sc[t] - mx) : 0.0;
+        s_pr[t] = bf16r(e);
+        lsum += e;
+    }
+    lsum = subgroupAdd(lsum);
+    if (lane == 0u) s_red[warp] = lsum;
+    barrier();
+    if (tid == 0u) {
+        float tot = 0.0;
+        for (uint w = 0u; w < gl_NumSubgroups; w++) tot += s_red[w];
+        s_denom = tot + exp(sink[h] - mx);
+    }
+    barrier();
+
+    // 4. Weighted value sum across head_dim
+    float denom = s_denom;
+    for (uint i = tid; i < pc.d; i += 256u) {
+        float acc = 0.0;
+        for (uint t = 0u; t < pc.n_idx; t++) {
+            int r = s_idx[t];
+            if (r < 0) continue;
+            float v = (uint(r) < pc.n1) ? kv1[uint(r) * pc.d + i]
+                                        : kv2[(uint(r) - pc.n1) * pc.d + i];
+            acc += s_pr[t] * v;
+        }
+        out_buf[qbase + i] = bf16r(acc / denom);
+    }
+}

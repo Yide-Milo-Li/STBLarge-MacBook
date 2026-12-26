@@ -1,0 +1,113 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Official DeepSeek-V4.1-Flash-1214 FP8 block-32 GEMV (standard + grouped wo_a):
+//   w_fp8:    F8_E4M3 [rows][k] packed as uvec4 (2 uvec4 = 32 bytes = 1 block of 32 FP8 values)
+//   w_scales: F8_E8M0 [ceil(rows/32)][k/32] packed in uint[] (1 byte per 32x32 block)
+//   x:        float [ncol][x_stride] (when group_rows > 0, row r reads x at offset (r / group_rows) * k)
+//   y:        float [ncol][rows]
+//
+// Low-register streaming design: decodes 1 uint (4 FP8 weights) at a time into a vec4
+// and uses a single subgroupAdd at the end for high occupancy on Apple M4 Max AGX.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WFp8Buf   { uvec4 w_fp8[]; };
+layout(std430, binding = 1) readonly buffer WScaleBuf { uint  w_scales[]; };
+layout(std430, binding = 2) readonly buffer XBuf      { vec4  x_in[]; };
+layout(std430, binding = 3) writeonly buffer YBuf     { float y_out[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint k;
+    uint ncol;       // 1..8
+    uint round_out;  // 1 = bf16r, 0 = fp32
+    uint group_rows; // 0 = standard, >0 = grouped (e.g. wo_a: 1024)
+    uint x_stride;   // 0 = k, else float stride between columns
+} pc;
+
+shared float e4m3_lut[256];
+
+float decode_e4m3(uint c) {
+    uint sign = (c & 0x80u) << 24u;
+    uint exp  = (c >> 3u) & 0x0fu;
+    uint mant = c & 0x07u;
+    if (exp == 0u) {
+        if (mant == 0u) return uintBitsToFloat(sign);
+        return (sign != 0u ? -1.0 : 1.0) * float(mant) * exp2(-9.0);
+    }
+    if (exp == 15u && mant == 7u) return uintBitsToFloat(sign | 0x7fc00000u);
+    return uintBitsToFloat(sign | ((exp + 120u) << 23u) | (mant << 20u));
+}
+
+float bf16r(float x) {
+    uint u = floatBitsToUint(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return uintBitsToFloat(u | 0x00400000u);
+    uint lsb = (u >> 16u) & 1u;
+    u += 0x7fffu + lsb;
+    return uintBitsToFloat(u & 0xffff0000u);
+}
+
+float e8m0_scale(uint byte_idx) {
+    uint word = w_scales[byte_idx >> 2u];
+    uint s = (word >> ((byte_idx & 3u) * 8u)) & 0xffu;
+    return uintBitsToFloat(s << 23u);
+}
+
+vec4 unpack_e4m3_4(uint ww) {
+    return vec4(
+        e4m3_lut[ ww         & 0xffu],
+        e4m3_lut[(ww >>  8u) & 0xffu],
+        e4m3_lut[(ww >> 16u) & 0xffu],
+        e4m3_lut[(ww >> 24u) & 0xffu]
+    );
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    e4m3_lut[tid] = decode_e4m3(tid);
+    barrier();
+
+    uint warp = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint r = gl_WorkGroupID.x * gl_NumSubgroups + warp;
+    if (r >= pc.rows) return;
+
+    uint nblk = pc.k >> 5u;
+    uint row_wbase = r * (nblk * 2u);
+    uint row_sbase = (r >> 5u) * nblk;
+    uint xs = (pc.x_stride != 0u) ? pc.x_stride : pc.k;
+    uint xs_v4 = xs >> 2u;
+    uint g_off_v4 = (pc.group_rows != 0u) ? ((r / pc.group_rows) * (pc.k >> 2u)) : 0u;
+    uint nc = min(pc.ncol, 8u);
+
+    float acc[8];
+    for (uint c = 0u; c < 8u; c++) acc[c] = 0.0;
+
+    for (uint kb = lane; kb < nblk; kb += 32u) {
+        uvec4 w0 = w_fp8[row_wbase + kb * 2u + 0u];
+        uvec4 w1 = w_fp8[row_wbase + kb * 2u + 1u];
+        float s = e8m0_scale(row_sbase + kb);
+        uint x_koff = g_off_v4 + kb * 8u;
+
+        float bsum[8];
+        for (uint c = 0u; c < nc; c++) bsum[c] = 0.0;
+
+        { vec4 wv = unpack_e4m3_4(w0.x); for (uint c = 0u; c < nc; c++) bsum[c] += dot(x_in[c * xs_v4 + x_koff + 0u], wv); }
+        { vec4 wv = unpack_e4m3_4(w0.y); for (uint c = 0u; c < nc; c++) bsum[c] += dot(x_in[c * xs_v4 + x_koff + 1u], wv); }
+        { vec4 wv = unpack_e4m3_4(w0.z); for (uint c = 0u; c < nc; c++) bsum[c] += dot(x_in[c * xs_v4 + x_koff + 2u], wv); }
+        { vec4 wv = unpack_e4m3_4(w0.w); for (uint c = 0u; c < nc; c++) bsum[c] += dot(x_in[c * xs_v4 + x_koff + 3u], wv); }
+        { vec4 wv = unpack_e4m3_4(w1.x); for (uint c = 0u; c < nc; c++) bsum[c] += dot(x_in[c * xs_v4 + x_koff + 4u], wv); }
+        { vec4 wv = unpack_e4m3_4(w1.y); for (uint c = 0u; c < nc; c++) bsum[c] += dot(x_in[c * xs_v4 + x_koff + 5u], wv); }
+        { vec4 wv = unpack_e4m3_4(w1.z); for (uint c = 0u; c < nc; c++) bsum[c] += dot(x_in[c * xs_v4 + x_koff + 6u], wv); }
+        { vec4 wv = unpack_e4m3_4(w1.w); for (uint c = 0u; c < nc; c++) bsum[c] += dot(x_in[c * xs_v4 + x_koff + 7u], wv); }
+
+        for (uint c = 0u; c < nc; c++) acc[c] += bsum[c] * s;
+    }
+
+    for (uint c = 0u; c < nc; c++) {
+        float tot = subgroupAdd(acc[c]);
+        if (lane == 0u) {
+            y_out[c * pc.rows + r] = (pc.round_out != 0u) ? bf16r(tot) : tot;
+        }
+    }
+}

@@ -31,6 +31,7 @@ K_PIECE, K_ALIGN = 2 << 20, 4096
 K_STAGE = K_PIECE + 2 * K_ALIGN + K_PIECE // 16 + 2 * K_ALIGN
 URING_SETUP, CAP_IPC_LOCK = 425, 14  # io_uring_setup's system call number (every architecture); capability(7)
 MIN_CC = (9, 0)  # stbl/Makefile:3-4: the kernels need sm_90 or later
+MIN_VK = (1, 3)  # stbl/vk/Makefile: shaders target vulkan1.3
 TURBO_BASE_GIB, HOST_PER_POS, CTX = 4.0, 4096, 32768  # core/engine_types.h:44; cli.py: --ctx's default
 
 
@@ -89,6 +90,10 @@ class Host:
     def smi(self):
         """[(name, compute capability, driver version)] of nvidia-smi, or a reason string."""
         return backends.nvidia_smi()
+
+    def vulkan_devices(self):
+        """[(name, api_version, driver)] of hardware Vulkan GPUs, or a reason string."""
+        return backends.vulkan_devices()
 
     def probe(self, b):
         """Backend b's probe (stbl/backends.py): (found, detail)."""
@@ -283,6 +288,23 @@ class Doctor:
                             "a driver of CUDA " + tk.split(".")[0] + " or later, or build with the toolkit of the driver's CUDA version "
                             "(make -C stbl CUDA_HOME=DIR)", "stbl/run.py:73-74: the library needs the CUDA runtime it was built against")
         self.add("ok", "GPU", now + (f"; CUDA toolkit {tk} in {home}" if tk else ""))
+
+    def vulkan_gpu(self):
+        devs = self.h.vulkan_devices()
+        if isinstance(devs, str) or not devs:
+            fix = "docker run ... --device /dev/dri" if self.container else "a Vulkan 1.3 GPU driver and vulkan-tools (vulkaninfo)"
+            return self.add("FAIL", "GPU", devs or "no hardware Vulkan GPU found", fix,
+                            "the Vulkan engine runs on a Vulkan 1.3 GPU (stbl/vk/Makefile)")
+        name, api, drv = devs[0]
+        now = f"{name}, Vulkan {api}" + (f", {drv}" if drv else "") if api else f"{name}" + (f", {drv}" if drv else "")
+        try:
+            vk_ver = tuple(int(x) for x in api.split(".")[:2]) if api else None
+        except ValueError:
+            vk_ver = None
+        if vk_ver is not None and vk_ver < MIN_VK:
+            return self.add("FAIL", "GPU", now + f": below Vulkan {MIN_VK[0]}.{MIN_VK[1]}", "a Vulkan 1.3 or later driver",
+                            "stbl/vk/Makefile: shaders target vulkan1.3")
+        self.add("ok", "GPU", now)
 
     def engine(self, model=None):
         """The picked backend's GPU line and machine checks (its row's doctor; none picked: those of the backends whose device

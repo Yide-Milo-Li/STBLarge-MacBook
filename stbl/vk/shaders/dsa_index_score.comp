@@ -1,0 +1,45 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// DeepSeek-V4.1 DSA indexer scores (matching stbl/models/deepseek_v41/kernels_dsa.cu):
+//   score[t] = bf16r(sum_h bf16r(relu(bf16r(q_h . k_t)) * w_h))
+// 1 subgroup (32 threads) per position t, 8 subgroups per 256-thread workgroup.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QBuf { float q[]; };
+layout(std430, binding = 1) readonly buffer KBuf { float k[]; };
+layout(std430, binding = 2) readonly buffer WBuf { float w[]; };
+layout(std430, binding = 3) writeonly buffer ScoreBuf { float scores[]; };
+
+layout(push_constant) uniform PC {
+    uint n;     // number of key positions
+    uint heads; // index_n_heads = 32
+    uint d;     // index_head_dim = 128
+} pc;
+
+float bf16r(float x) {
+    uint u = floatBitsToUint(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return uintBitsToFloat(u | 0x00400000u);
+    uint lsb = (u >> 16u) & 1u;
+    u += 0x7fffu + lsb;
+    return uintBitsToFloat(u & 0xffff0000u);
+}
+
+void main() {
+    uint t = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    if (t >= pc.n) return;
+
+    uint kbase = t * pc.d;
+    float acc = 0.0;
+    for (uint h = 0u; h < pc.heads; h++) {
+        uint qbase = h * pc.d;
+        float a = 0.0;
+        for (uint i = lane; i < pc.d; i += 32u) {
+            a += q[qbase + i] * k[kbase + i];
+        }
+        a = bf16r(subgroupAdd(a));
+        acc += bf16r(max(a, 0.0) * w[h]);
+    }
+    if (lane == 0u) scores[t] = bf16r(acc);
+}
