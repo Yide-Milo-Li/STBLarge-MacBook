@@ -6116,23 +6116,23 @@ def check_spill(ckpt):
 
 def check_prefill_mode(ckpt):
     """--prefill's STBL_PF_FAST by model: fast is 12 on DeepSeek-V4.1 and 2 on every other model and with a second machine, exact is 0,
-    and without --prefill the environment's stays."""
+    and without --prefill the environment's stays. STBL_PF_FAST_GIB is 0.05 with that 12, unless it is set, and left alone otherwise."""
     from unittest import mock
 
     import model_registry
     import serve
     root = tempfile.mkdtemp(prefix="stbl-test-prefill-")
 
-    def got(choice, t, fn=serve.set_prefill, **env):
+    def got(choice, t, fn=serve.set_prefill, key="STBL_PF_FAST", **env):
         d = os.path.join(root, t)
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "config.json"), "w") as f:
             json.dump({"model_type": t}, f)
         with mock.patch.dict(os.environ, env):
-            for k in {"STBL_PF_FAST", "STBL_CLUSTER_WORKER"} - set(env):
+            for k in {"STBL_PF_FAST", "STBL_PF_FAST_GIB", "STBL_CLUSTER_WORKER"} - set(env):
                 os.environ.pop(k, None)
             fn(choice, d)
-            return os.environ.get("STBL_PF_FAST")
+            return os.environ.get(key)
     ds, others = "deepseek_v41", sorted(set(model_registry.MODELS) - {"deepseek_v41"})
     fast = {t: got("fast", t) for t in [ds, *others]}
     say("prefill_mode.fast", fast == {ds: "12", **{t: "2" for t in others}} and len(others) > 1, f"{fast}")
@@ -6146,6 +6146,31 @@ def check_prefill_mode(ckpt):
     def one_for_all(choice, d):
         os.environ["STBL_PF_FAST"] = "12" if choice == "fast" else "0"
     caught("prefill_mode.one_for_all", got("fast", others[0], one_for_all) != "2" and got("fast", ds, one_for_all, STBL_CLUSTER_WORKER="h:1") != "2")
+
+    def arena(choice, t, fn=serve.set_prefill, **env):
+        return got(choice, t, fn, "STBL_PF_FAST_GIB", **env)
+
+    def alone(fn=serve.set_prefill):  # where it is not --prefill fast on DeepSeek-V4.1 on one machine
+        return {"another model": {arena("fast", t, fn) for t in others}, "two machines": {arena("fast", ds, fn, STBL_CLUSTER_WORKER="h:1")},
+                "exact": {arena("exact", t, fn) for t in [ds, *others]}, "no --prefill": {arena(None, ds, fn), arena(None, ds, fn, STBL_PF_FAST="12")}}
+
+    def without(choice, d):
+        with mock.patch.dict(os.environ, {"STBL_PF_FAST_GIB": "x"}):
+            serve.set_prefill(choice, d)
+
+    def over(choice, d):
+        serve.set_prefill(choice, d)
+        os.environ["STBL_PF_FAST_GIB"] = "0.05"
+    small = arena("fast", ds)
+    say("prefill_mode.arena", small == "0.05", f"{small}")
+    caught("prefill_mode.arena_left", arena("fast", ds, without) is None, "not set: the engine's 2 GiB")
+    given = [arena("fast", ds, STBL_PF_FAST_GIB=x) for x in ("2", "0.65", "")]
+    say("prefill_mode.arena_given", given == ["2", "0.65", ""], f"set to 2, 0.65 and nothing: {given}")
+    caught("prefill_mode.arena_given_lost", arena("fast", ds, over, STBL_PF_FAST_GIB="2") == "0.05")
+    left = alone()
+    say("prefill_mode.arena_alone", all(v == {None} for v in left.values()), f"{left}")
+    left = alone(over)
+    caught("prefill_mode.arena_for_all", all(v == {"0.05"} for v in left.values()), f"{left}")
 
 
 def check_spill_switch(ckpt):

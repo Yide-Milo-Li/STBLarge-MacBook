@@ -180,12 +180,15 @@ def image_load_env(ckpt, parallel=1):
 
 def set_prefill(choice, ckpt):
     """--prefill's STBL_PF_FAST (core/pf_fast.cu), set before the load of ckpt; without --prefill (None) the environment's stays. fast:
-    12, every part, on DeepSeek-V4.1; 2 on another model and with a second machine (a split prefill takes modes 0 to 2)."""
+    12, every part, on DeepSeek-V4.1; 2 on another model and with a second machine (a split prefill takes modes 0 to 2). 12 leaves
+    the arena for converted weights empty: it gets 0.05 GiB, not the engine's default of 2, unless STBL_PF_FAST_GIB is set."""
     if choice == "exact":
         os.environ["STBL_PF_FAST"] = "0"
     elif choice == "fast":
         full = model_registry.model_type(ckpt) == "deepseek_v41" and not os.environ.get("STBL_CLUSTER_WORKER")
         os.environ["STBL_PF_FAST"] = "12" if full else "2"
+        if full:
+            os.environ.setdefault("STBL_PF_FAST_GIB", "0.05")
 
 
 def media_parts(msgs):
