@@ -46,7 +46,7 @@ The experts share one buffer of slots, 4,374,528 bytes each. Its size does not d
 
 | Machine | Context | Slots | Buffer |
 | --- | --- | ---: | ---: |
-| M5 Pro, 48 GiB | up to 16,384 positions | 4,608 | 20.2 GB |
+| M5 Pro, 48 GiB | up to 16,384 positions | 4,096 | 17.9 GB |
 | M5 Pro, 48 GiB | above | 3,840 | 16.8 GB |
 | Others | any | 5,120 | 22.4 GB |
 

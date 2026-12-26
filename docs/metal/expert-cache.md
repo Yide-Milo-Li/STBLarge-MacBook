@@ -86,7 +86,7 @@ Only LRU is implemented. The eviction order sits behind [EvictionPolicy](../../s
 ```cpp
 std::unique_ptr<ExpertStream> stream;
 ExpertStreamConfig cfg;
-cfg.capacity = 4608;
+cfg.capacity = 4096;
 if (!ExpertStream::open(dispatcher, store, cfg, stream, error)) fail(error);
 
 RouteLease lease;
