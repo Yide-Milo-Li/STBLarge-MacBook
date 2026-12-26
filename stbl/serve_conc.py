@@ -835,6 +835,7 @@ def conc_engine(srv):
                 lane.sessions.add(sess)
                 k = self.vacate(sess)
                 if self.slot_sess[k] is sess and getattr(sess, "slot", None) == k and not at_checkpoint:
+                    self.last_sid = sess.sid
                     self.trim()
                     return
                 self.slot_sess[k] = None
@@ -859,7 +860,7 @@ def conc_engine(srv):
                 else:  # no state of it anywhere (a new one, or an earlier switch failed): nor any tokens to go on from
                     self.reset()
                     sess.hist, sess.pending = array("i"), []
-                self.slot_sess[k], sess.slot = sess, k
+                self.slot_sess[k], sess.slot, self.last_sid = sess, k, sess.sid
                 self.trim()
 
         def session(self, sid, fresh):

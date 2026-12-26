@@ -836,9 +836,43 @@ def check_race(ckpt):
     caught("conc.found_session_taken_unclaimed", not same, detail)
 
 
+def hangup(ckpt):
+    """A request that is not streamed, its client gone before the reply, then the same one again: (how it starts, tokens prefilled)."""
+    model = ts.Model()
+    model.bias[0] = -50.0
+    eng = make_conc(ckpt, 2, model=model)
+    srv = Server(eng)
+    body = {"messages": [{"role": "user", "content": "a long question " * 20}], "max_tokens": 40, "conversation_id": "c"}
+    try:
+        eng.fake.step_delay = 0.02
+        ts.leave_reset(f"http://127.0.0.1:{srv.port}", "/v1/chat/completions", body, 0.15)
+        with eng.exclusive(request=False):  # it has ended
+            eng.fake.step_delay = 0.0
+        st = json.loads(http(srv.port, "/v1/chat/completions", body)[1])["stbl"]
+        return st["how"], st["prefill_tokens"]
+    finally:
+        srv.close()
+
+
 def check_disconnect(ckpt):
+    import serve
     same, one_left, detail = disconnect(ckpt)
     say("conc.disconnect_one", same and one_left, detail)
+    how, n = hangup(ckpt)
+    say("conc.hangup_kept", how == "resumed at checkpoint" and n < 30, f"{how!r}, {n} tokens prefilled")
+
+    def raising(self, code, obj, ctype="application/json"):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    keep, serve.Handler.reply = serve.Handler.reply, raising
+    try:
+        how, n = hangup(ckpt)
+    finally:
+        serve.Handler.reply = keep
+    caught("conc.hangup_dropped", how == "fresh" and n > 300, f"{how!r}, {n} tokens prefilled")
     same, chunked, detail = chunked_sampled(ckpt)
     say("conc.chunked_prefill_sampled", same and chunked, detail)
 
@@ -849,6 +883,19 @@ def check_queue_and_errors(ckpt):
     serve.log = lambda m: None
     try:
         queue_and_errors(ckpt)
+        eng = make_conc(ckpt, 2)
+        srv = Server(eng)
+
+        def post(b):
+            c, raw = http(srv.port, "/v1/chat/completions", b)
+            return c, json.loads(raw)
+        try:
+            got, how = ts.bad_requests(eng, post)
+            late = ts.late_requests(eng, post)
+        finally:
+            srv.close()
+        say("conc.bad_request_kept", all(g == (400, True) for g in got.values()) and how.startswith("resumed"), f"(code, kept) {got}, then {how!r}")
+        say("conc.bad_request_later_dropped", set(late.values()) == {(400, False)}, f"(code, kept) {late}")
     finally:
         serve.log = keep_log
 

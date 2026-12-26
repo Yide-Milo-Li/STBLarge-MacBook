@@ -17,6 +17,7 @@ import os
 import re
 import sys
 import socket
+import struct
 import tempfile
 import threading
 import time
@@ -1185,6 +1186,103 @@ def check_stream_io(ckpt):
     finally:
         serve.Handler.heartbeat_s = keep_hb
         script(eng, None)
+        h.close()
+
+
+def leave_reset(url, path, body, close_after):
+    """POSTs body and, close_after seconds later, resets the connection: the server's first write to it fails."""
+    host, port = url.split("//")[1].split(":")
+    data = json.dumps(body).encode()
+    s = socket.create_connection((host, int(port)), timeout=60)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    s.sendall(f"POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\n\r\n".encode() + data)
+    time.sleep(close_after)
+    s.close()
+
+
+def check_hangup(ckpt):
+    """A reply that is not streamed and cannot be written (its client left, or stopped reading): the conversation is kept as a
+    streamed one is, so the same request sent again goes on from its checkpoint. A request the engine failed in is still dropped."""
+    from unittest import mock
+
+    import serve
+    eng = make_engine(ckpt)
+    eng.model.bias[0] = -50.0  # no end token
+    h = Http(eng)
+    text = "a long question " * 20
+    u = [{"role": "user", "content": text}]
+    body = {"/v1/chat/completions": {"messages": u, "max_tokens": 40}, "/v1/messages": {"messages": u, "max_tokens": 40},
+            "/v1/responses": {"input": text, "max_output_tokens": 40}}
+    want = {p: h.post(p, {**b, "stbl_ids": True, "conversation_id": "want"})[1] for p, b in body.items()}
+    said = {p: [r.get(k) for k in ("choices", "content")] + [[x.get("content") for x in r.get("output") or []]] for p, r in want.items()}
+    n_calls = [0]
+
+    def again(path, leave, named=True):
+        """leave() during the request, then the request again: (conversation kept, how, tokens prefilled, same answer)"""
+        n_calls[0] += 1
+        eng.drop("want")
+        for s in list(eng.sessions):
+            eng.drop(s)
+        b = {**body[path], **({"conversation_id": f"c{n_calls[0]}"} if named else {})}
+        leave(path, b)
+        with eng.exclusive():
+            kept = len(eng.sessions)
+        eng.fake.prefill_delay = eng.fake.step_delay = 0.0
+        c, r = h.post(path, {**b, "stbl_ids": True})
+        if c != 200:
+            return kept, c, r
+        return kept, r["stbl"]["how"], r["stbl"]["prefill_tokens"], said[path] == [r.get(k) for k in ("choices", "content")] + [
+            [x.get("content") for x in r.get("output") or []]]
+
+    def in_prefill(path, b):
+        eng.fake.prefill_delay = 0.3
+        leave_reset(h.url, path, b, 0.1)
+
+    def in_decode(path, b):
+        eng.fake.step_delay = 0.02
+        leave_reset(h.url, path, b, 0.15)
+
+    def at_reply(path, b):  # the whole answer generated, its first write fails
+        with mock.patch.object(serve.Handler, "alive", lambda self: True):
+            in_decode(path, b)
+            with eng.exclusive():
+                pass
+
+    def stuck(path, b):  # --socket-timeout-s: a client that does not read
+        def late(self):
+            raise TimeoutError("timed out")
+        with mock.patch.object(serve.Handler, "end_headers", late):
+            run(lambda: h.post(path, b))
+
+    def failing(fn):  # the engine's call fn raises OSError in the first request (as a full disk would), its client still there
+        def leave(path, b):
+            with mock.patch.object(eng, fn, mock.Mock(side_effect=OSError("no space left"))):
+                h.post(path, b)
+        return leave
+    chat_ = "/v1/chat/completions"
+    good = lambda r: r[0] == 1 and r[1].startswith("resumed at checkpoint") and r[2] < 30 and r[3]  # noqa: E731
+    try:
+        got = {**{(p.rsplit("/", 1)[1], w.__name__): again(p, w) for p in body for w in (in_decode, at_reply)},
+               ("completions", "in_prefill"): again(chat_, in_prefill), ("completions", "stuck"): again(chat_, stuck),
+               ("completions", "in_decode, not named"): again(chat_, in_decode, named=False)}
+        say("hangup.kept", all(good(r) for r in got.values()), f"(kept, how, prefilled, same answer) {got}")
+        lost = {fn: again(chat_, failing(fn)) for fn in ("step_n", "prefill_call")}
+        say("hangup.engine_fault_dropped", all(r[0] == 0 and r[1] == "fresh" and r[3] for r in lost.values()), f"{lost}")
+
+        def raising(self, code, obj, ctype="application/json"):  # counter-example: the failed write taken for an engine fault
+            self.send_response(code)
+            self.end_headers()
+            self.wfile.write(b"{}")
+        with mock.patch.object(serve.Handler, "reply", raising):
+            r = {}
+            for w in (in_decode, at_reply):
+                eng.drop("lost")
+                w(chat_, {**body[chat_], "conversation_id": "lost"})
+                with eng.exclusive():
+                    r[w.__name__] = eng.store.get("lost") is not None
+                eng.fake.step_delay = 0.0
+        caught("hangup.dropped", not any(r.values()), f"kept: {r}")
+    finally:
         h.close()
 
 
@@ -6528,6 +6626,69 @@ def check_switch_fails(ckpt):
 PI_OVERFLOW = re.compile(r"maximum context length is \d+ tokens", re.I)  # how pi's agent knows a prompt too long (it compacts, sends again)
 
 
+def bad_requests(eng, post):
+    """A named conversation, then requests on it that are a 400: {what: (code, whether the conversation is kept)}, how it goes on."""
+    u = [{"role": "user", "content": "a question " * 20}]
+    ok = {"messages": u, "max_tokens": 4, "conversation_id": "named"}
+    msgs = u + [post(ok)[1]["choices"][0]["message"], {"role": "user", "content": "go on"}]
+    got = {}
+    for k, b in {"temperature": {"temperature": "hot"}, "max_tokens": {"max_tokens": 0}, "too long": {"messages": [{"role": "user", "content": "y" * 5000}]},
+                 "image": {"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {}}]}]}}.items():
+        got[k] = post({**ok, **b})[0], eng.store.get("named") is not None
+    c, r = post({**ok, "messages": msgs})
+    return got, r["stbl"]["how"] if c == 200 else r
+
+
+def late_requests(eng, post):
+    """Requests refused right after switch_to, one back to its checkpoint, one on from what the engine holds: {which: (code, kept)}."""
+    from unittest import mock
+    hi, late = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 40}, {}
+    for name in ("400 switched", "400 current"):
+        script(eng, "an answer")
+        m = post({**hi, "conversation_id": name})[1]["choices"][0]["message"]
+        script(eng, None)
+        on = [m, {"role": "user", "content": "go on"}] if name == "400 current" else []
+        with mock.patch.object(eng, "resume_feed", mock.Mock(side_effect=ValueError("late"))):
+            c, _ = post({**hi, "messages": hi["messages"] + on, "conversation_id": name})
+        late[name] = c, eng.store.get(name) is not None
+    return late
+
+
+def check_bad_request(ckpt):
+    """A request refused (400) before the engine took up its sequence leaves the conversation it names as it was; one refused, or
+    failed, after that drops it."""
+    from unittest import mock
+
+    import serve
+    eng = make_engine(ckpt)
+    h = Http(eng)
+    post = lambda b: h.post("/v1/chat/completions", b)  # noqa: E731
+    try:
+        got, how = bad_requests(eng, post)
+        say("bad_request.kept", all(g == (400, True) for g in got.values()) and how.startswith("resumed"), f"(code, kept) {got}, then {how!r}")
+        late = {}
+        for name, err in (("400", ValueError("late")), ("500", RuntimeError("engine"))):
+            post({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "conversation_id": name})
+            with mock.patch.object(eng, "turn", mock.Mock(side_effect=err)):
+                c, _ = post({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "conversation_id": name})
+            late[name] = c, eng.store.get(name) is not None
+        late |= late_requests(eng, post)
+        with mock.patch.object(eng, "check_text", mock.Mock(side_effect=RuntimeError("engine"))):  # a fault, not a bad request
+            c, _ = post({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "conversation_id": "named"})
+        late["500 early"] = c, eng.store.get("named") is not None
+        say("bad_request.later_dropped", late == {k: (int(k[:3]), False) for k in ("400", "500", "400 switched", "400 current", "500 early")}, f"(code, kept) {late}")
+        chat_ = serve.Engine.chat
+
+        def as_taken(self, req, sid, *a, **k):  # counter-example: every bad request counted as one that changed the sequence
+            self.last_sid = sid
+            return chat_(self, req, sid, *a, **k)
+        with mock.patch.object(serve.Engine, "chat", as_taken):
+            got, how = bad_requests(eng, post)
+        caught("bad_request.all_dropped", not any(g[1] for g in got.values()) and how == "fresh", f"(code, kept) {got}, then {how!r}")
+    finally:
+        h.close()
+
+
 def check_body(ckpt):
     """What a request may take of the memory: the body limit without --max-body-mib (from --ctx, the free memory, --max-body-mib
     over both), JSON of many elements, a prompt's text before it is tokenized (longer than --ctx tokens cover; more memory than is
@@ -6953,7 +7114,7 @@ def main():
     ap.add_argument("--only", help="comma-separated check groups (default: all)")
     a = ap.parse_args()
     os.environ["STBL_OFFICIAL"] = a.ckpt
-    groups = {"p1": check_p1, "p2": check_p2, "ckpt": check_ckpt, "p3": check_p3, "sample": check_sampling, "io": check_stream_io,
+    groups = {"p1": check_p1, "p2": check_p2, "ckpt": check_ckpt, "p3": check_p3, "sample": check_sampling, "io": check_stream_io, "hangup": check_hangup,
               "tools": check_tools, "defaults": check_defaults, "limits": check_limits, "stop": check_stop, "misc": check_misc, "p4": check_p4, "shift": check_shift,
               "lenient": check_lenient, "light": check_light, "json_cut": check_json_cut,
               "fastpick": check_fastpick, "sample_gpu": check_sample_gpu, "noleaf": check_noleaf, "nodraft": check_nodraft, "first_run": check_first_run, "price": check_verify_price, "stop_drafts": check_stop_drafts, "forced": check_forced,
@@ -6971,7 +7132,7 @@ def main():
               "prefix_disk": check_prefix_disk, "prefix_fp": check_prefix_fp, "prune": check_prune, "spill": check_spill, "spill_switch": check_spill_switch,
               "switch_fails": check_switch_fails,
               "prefill_mode": check_prefill_mode,
-              "sums": check_checksums, "run_spec": check_run_spec, "body": check_body}
+              "sums": check_checksums, "run_spec": check_run_spec, "body": check_body, "bad_request": check_bad_request}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

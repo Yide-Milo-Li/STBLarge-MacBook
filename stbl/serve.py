@@ -994,7 +994,7 @@ class Engine:
         self.sessions, self.prefixes = self.store.items, self.store.prefixes
         self.adm = threading.Condition()  # exclusive(): the requests' queue (their numbers, first come first served)
         self.queue, self.next_no, self.running, self.closing = deque(), 0, False, False
-        self.last_sid = None            # the session the current request uses (dropped when the request fails)
+        self.last_sid = None            # the session the current request has in the engine (dropped when the request fails), None before
         self.last_choice = None         # the current request's Choice (its logprobs, read while streaming)
         self.mets, self.req_t0 = metrics_hist.Metrics(), None  # /metrics' histograms; the current request's arrival time
         self.counters = {"requests": 0, "resumed": 0, "fresh": 0, "prefix_hits": 0, "prefix_new": 0, "dropped": 0,
@@ -1285,6 +1285,7 @@ class Engine:
         if self.cur is not sess:
             self.park(sess, at_checkpoint)
         elif not at_checkpoint:
+            self.last_sid = sess.sid
             return
         else:  # its sequence goes now: were the checkpoint's load to fail, its tokens would be taken for ones the engine has
             self.cur, sess.hist, sess.pending, sess.imgs = None, array("i"), [], []
@@ -1325,7 +1326,7 @@ class Engine:
             getattr(self.vis, "set_ctx", lambda c: None)(self.ctx)  # the images' memory bounds (vision_mem.py)
         if self.vis is not None:
             self.vis.sync(sess.imgs)  # the engine's image set follows its sequence (a saved state holds none)
-        self.cur = sess
+        self.cur, self.last_sid = sess, sess.sid
         self.trim()
 
     def session(self, sid, fresh):
@@ -2676,11 +2677,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def reply(self, code, obj, ctype="application/json"):
         body = obj.encode() if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError:  # the client left, as in write(): no fault of the engine's, so the conversation is kept (engine_turn)
+            self.dead = self.close_connection = True
 
     def fail(self, code, msg):
         """An error reply in the format of the endpoint's API (Anthropic for /v1/messages, OpenAI otherwise)."""
@@ -2895,7 +2899,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.alive():
             return log(f"{sid}: the client left before its turn")
         eng.counters["requests"] += 1
-        eng.last_sid = sid
+        eng.last_sid = None
         eng.mets.observe("request_queue_time_seconds", time.time() - t_arr)
         eng.req_t0 = t_arr
         try:
@@ -2918,12 +2922,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.chat(req, sid, stream, bool(given))
             self.end_stream()
         except Exception as e:  # noqa: BLE001
+            bad = isinstance(e, (ValueError, NotImplementedError))  # NotImplementedError: images
             untouched = isinstance(e, SwitchFailed)  # the engine never got to the request's conversation
-            for s in (sid, eng.last_sid):  # its engine state may be half way: start it over next time
-                if not (untouched and (sess := eng.store.get(s)) is not None and sess.saved()):
-                    eng.drop(s)
+            if not bad or eng.last_sid is not None:  # (a bad request found before the engine took up a sequence for it changed nothing)
+                for s in (sid, eng.last_sid):  # its engine state may be half way: start it over next time
+                    if not (untouched and (sess := eng.store.get(s)) is not None and sess.saved()):
+                        eng.drop(s)
             log(f"{sid} error: {e!r}")
-            self.error_out(path, 400 if isinstance(e, (ValueError, NotImplementedError)) else 500, str(e))  # NotImplementedError: images
+            self.error_out(path, 400 if bad else 500, str(e))
         finally:
             eng.req_t0 = None
             eng.mets.observe("e2e_request_latency_seconds", time.time() - t_arr)
