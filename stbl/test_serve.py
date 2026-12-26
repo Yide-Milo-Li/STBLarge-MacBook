@@ -143,6 +143,8 @@ class FakeLib:
     def stbl_prefill(self, m, arr, n, logits):
         if self.batch:
             return self._fail("prefill after an unresolved step_n")
+        if n < 1:
+            return self._fail("bad position count")
         ids = [arr[k] for k in range(n)]
         time.sleep(self.prefill_delay)
         self.prefills.append(ids)
@@ -4338,7 +4340,8 @@ def check_end_token(ckpt):
 def check_shapes(ckpt):
     """A request body is read as UTF-8 (a leading byte order mark ignored): other encodings and broken sequences are a 400 that
     says so; a value a template or a converter cannot read (a tool call's id, type or name not a string; a message of the
-    wrong type) is a 400 with its reason, not a server error."""
+    wrong type) is a 400 with its reason, not a server error; so is a /v1/completions prompt that is missing, not a string or
+    of no tokens, a body that is no JSON object, an empty messages list, and tools that are no list of objects."""
     import http.client
     import serve
     eng = make_engine(ckpt)
@@ -4396,6 +4399,42 @@ def check_shapes(ckpt):
             serve.SHAPE_ERRORS = keep
         caught("shapes.odd_values_unread", any(not isinstance(g, tuple) or g[0] != 400 for g in got2.values()),
                f"{ {p: (g[0] if isinstance(g, tuple) else str(g)[:60]) for p, g in got2.items()} }")
+        prompts = {"none": {}, "null": {"prompt": None}, "[]": {"prompt": []}, "[1, 2]": {"prompt": [1, 2]}, "5": {"prompt": 5},
+                   "empty": {"prompt": ""}, "empty, streamed": {"prompt": "", "stream": True}}
+
+        def codes():
+            r = {k: h.post("/v1/completions", {**b, "max_tokens": 2}) for k, b in prompts.items()}
+            return {k: (c, b["error"]["type"], b["error"]["message"][:50]) for k, (c, b) in r.items()}
+        c0, _ = h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "q"}], "max_tokens": 2, "conversation_id": "kept"})
+        cur, got = eng.cur, codes()
+        stayed = cur is not None and cur.sid == "kept" and eng.cur is cur
+        c1, _ = h.post("/v1/completions", {"prompt": "a", "max_tokens": 2})
+        say("shapes.prompt_400", c0 == c1 == 200 and all(g[:2] == (400, "invalid_request_error") for g in got.values()), f"{got}; then one token: {c1}")
+        say("shapes.prompt_400_engine_untouched", stayed, "the conversation in the engine before them is in it after them")
+        encode = eng.tok.encode
+        eng.tok.encode = lambda t, **k: encode(t, **k) or type("Ids", (list,), {"__bool__": lambda s: True})()  # counter-example: not looked at
+        try:
+            got = codes()
+        finally:
+            eng.tok.encode = encode
+        caught("shapes.empty_prompt_fed", got["empty"][0] == 500, f"{got['empty']}")
+        q = [{"role": "user", "content": "q"}]
+        refused = {"a list": ("/v1/chat/completions", [1], "JSON object"), "a string": ("/v1/messages", "x", "JSON object"),
+                   "a list, /tokenize": ("/tokenize", [], "JSON object"),
+                   "chat, no message": ("/v1/chat/completions", {"messages": [], "max_tokens": 2}, "messages is empty"),
+                   "messages, no message": ("/v1/messages", {"messages": [], "max_tokens": 2}, "messages is empty"),
+                   "messages, a system text alone": ("/v1/messages", {"system": "s", "messages": [], "max_tokens": 2}, "messages is empty"),
+                   "chat, tools a string": ("/v1/chat/completions", {"messages": q, "tools": "x", "max_tokens": 2}, "tools must be"),
+                   "chat, tools an object": ("/v1/chat/completions", {"messages": q, "tools": TOOLS[0], "max_tokens": 2}, "tools must be"),
+                   "chat, tools of a string": ("/v1/chat/completions", {"messages": q, "tools": ["x"], "max_tokens": 2}, "tools must be"),
+                   "messages, tools a string": ("/v1/messages", {"messages": q, "tools": "x", "max_tokens": 2}, "tools must be"),
+                   "responses, tools a string": ("/v1/responses", {"input": "q", "tools": "x", "max_output_tokens": 2}, "tools must be")}
+        cur = eng.cur
+        got = {k: run(lambda: h.post(p, b)) for k, (p, b, _) in refused.items()}
+        say("shapes.requests_400", all(isinstance(g, tuple) and g[0] == 400 and refused[k][2] in g[1]["error"]["message"] for k, g in got.items()) and eng.cur is cur,
+            f"{ {k: (g[0], str(g[1])[:90]) if isinstance(g, tuple) else str(g)[:90] for k, g in got.items()} }")
+        got = {k: h.post("/v1/chat/completions", {"messages": q, "tools": t, "max_tokens": 2})[0] for k, t in (("null", None), ("[]", []), ("one", TOOLS))}
+        say("shapes.tools_taken", set(got.values()) == {200}, f"{got}")
     finally:
         h.close()
 

@@ -2839,6 +2839,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.fail(400, "bad JSON")
         if not self.gate():
             return
+        if not isinstance(req, dict):
+            return self.fail(400, f"the request body must be a JSON object, got {type(req).__name__}")
         eng, path = self.eng, self.path.split("?")[0]
         given = req.get("conversation_id") or self.headers.get("X-Conversation-Id")
         sid = str(given or f"conv-{uuid.uuid4().hex[:16]}")
@@ -2851,6 +2853,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.fail(404, "not found")
         if path in ("/v1/chat/completions", "/v1/messages") and not isinstance(req.get("messages"), list):
             return self.fail(400, "messages required")
+        if path in ("/v1/chat/completions", "/v1/messages") and not req["messages"]:
+            return self.fail(400, "messages is empty: at least one message is required")
+        tools = req.get("tools") or []
+        if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses") and not (isinstance(tools, list) and all(isinstance(t, dict) for t in tools)):
+            return self.fail(400, "tools must be a list of objects")
         if path == "/v1/completions" and not isinstance(req.get("prompt"), str):
             return self.fail(400, "prompt (one string) required")
         if path in ("/v1/chat/completions", "/v1/completions", "/v1/responses") and req.get("model") and req["model"] not in names():
@@ -3240,9 +3247,12 @@ class Handler(BaseHTTPRequestHandler):
                              "/v1/messages take each of response_format, structured_outputs, guided_choice, guided_regex, guided_grammar, "
                              "guided_json, grammar and json_schema, /v1/responses each but response_format (text.format there): send "
                              "the prompt as a user message to /v1/chat/completions")
-        sess = eng.session(sid, True)
         eng.check_text(req["prompt"])
-        ids, _ = eng.start(sess, eng.tok.encode(req["prompt"]), None)
+        ids = eng.tok.encode(req["prompt"])
+        if not ids:  # "" where the tokenizer adds no start token: before any session is touched
+            raise ValueError("prompt is empty: at least one token is required")
+        sess = eng.session(sid, True)
+        ids, _ = eng.start(sess, ids, None)
         sampler, ratio = eng.sampler_of(req), eng.ratio_of(req)
         if sampler is not None and (sampler.miro or sampler.xtc_p) and ratio:
             raise ValueError("mirostat / xtc_probability do not go with draft_accept_ratio below 1")
