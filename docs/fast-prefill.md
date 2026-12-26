@@ -34,9 +34,8 @@ request's prompt in pieces (`--prefill-chunk-s`) can change the output too.
 
 ## What it costs
 
-- **Decoding after it can be slower.** The reply can be a different text, with its drafts accepted at a different rate.
-  Where experts are read from the drive, more of them can be read while the answer is written: the expert cache is smaller,
-  and on DeepSeek-V4.1 the prefill reads fewer experts.
+- **Decoding after it is slower on DeepSeek-V4.1**: 0.9% on one DGX Spark, for the same text (0.2% to 1.6%, 95% range over 16
+  documents).
 - **Memory.** The load keeps 3.75 GiB out of the expert cache. DeepSeek-V4.1 on one machine keeps out 1.80 GiB instead, and
   1 KiB more for each position of `--ctx` (0.06 GiB at the default 65,536).
 
