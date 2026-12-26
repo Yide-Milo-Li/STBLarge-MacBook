@@ -3445,8 +3445,8 @@ def main(prepare=None):
                          "output may differ: usage.lenient_tokens counts the tokens taken that way)")
     ap.add_argument("--prefill-chunk-s", type=float, default=0.0, metavar="S",
                     help="a streamed request's long prefill goes in pieces of about S seconds (sized by the prefill rate measured on the "
-                         "pieces before), so a client that leaves stops it within about S seconds; the state is bit for bit the same as "
-                         "one call, and each piece adds a fixed part of a prefill pass (0, the default: one call, and a client that "
+                         "pieces before), so a client that leaves stops it within about S seconds; with the default prefill the state is bit "
+                         "for bit the same as one call, and each piece adds a fixed part of a prefill pass (0, the default: one call, and a client that "
                          "leaves stops the turn after its prefill; a request that does not stream: always one call)")
     ap.add_argument("--heartbeat-s", type=float, default=15.0,
                     help="a stream that has sent nothing for this long (waiting for the engine, prefilling) gets a comment line (0: none)")
