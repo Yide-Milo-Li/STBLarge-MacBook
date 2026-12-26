@@ -6655,9 +6655,11 @@ def run_py(ckpt, text, tokens, ctx, *options, lazy=True, miss_rank=1, leaf_every
     work = tempfile.mkdtemp(prefix="stbl-test-run-")
     so, out = os.path.join(work, "fake.so"), os.path.join(work, "out.npz")
     real, log = ctypes.CDLL, io.StringIO()
-    keep = gen.Tok, gen.CKPT, gen.backends.choose, sys.argv, dict(os.environ)
+    keep = gen.Tok, gen.CKPT, gen.backends.choose, gen.noswap, sys.argv, dict(os.environ)
     ctypes.CDLL = lambda name, *a, **k: LibProxy(lib) if name == so else real(name, *a, **k)
     gen.Tok, gen.backends.choose = lambda ck: FakeTok(), lambda *a, **k: so
+    gen.Tok.ckpt = None  # as the class has it: VerifyCost reads it
+    gen.noswap = lambda: None  # main's first call: with STBL_* removed below, it would run this whole file again under systemd-run
     sys.argv = ["run.py", out, "--model", ckpt, "--prompt", "q", "--tokens", str(tokens), "--ctx", str(len(prompt) + ctx), *options]
     try:
         for name in [x for x in os.environ if x.startswith("STBL_") and x != "STBL_OFFICIAL"]:
@@ -6668,9 +6670,9 @@ def run_py(ckpt, text, tokens, ctx, *options, lazy=True, miss_rank=1, leaf_every
         return str(e)
     finally:
         ctypes.CDLL = real
-        gen.Tok, gen.CKPT, gen.backends.choose, sys.argv = keep[:4]
+        gen.Tok, gen.CKPT, gen.backends.choose, gen.noswap, sys.argv = keep[:5]
         os.environ.clear()
-        os.environ.update(keep[4])
+        os.environ.update(keep[5])
     with np.load(out) as z:
         ids, logits = z["ids"].tolist(), z["logits"].tobytes()
     steps = [ln.split() for ln in log.getvalue().splitlines() if ln.startswith("stbl: step ")]
