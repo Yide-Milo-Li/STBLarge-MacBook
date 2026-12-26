@@ -5,7 +5,9 @@
 #include <stdint.h>
 #include <string.h>
 
+#include <functional>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "core/crc32c.h"
@@ -20,8 +22,19 @@ public:
         layout_crc_ = stblcrc::crc32c(layout_crc_, &bytes, sizeof bytes);
         if (!bytes) return;
         if (!data || bytes > SIZE_MAX - size_) throw std::runtime_error("invalid state block");
-        blocks_.push_back({data, bytes});
+        blocks_.push_back({data, bytes, {}, {}});
         size_ += bytes;
+    }
+
+    // Two planes may live partly on disk. Their lengths must enter the layout CRC
+    // separately, just as in a resident image. Prepare may throw, publish must not.
+    using Publish = std::function<void()>;
+    using Prepare = std::function<Publish(const uint8_t *)>;
+    void add_pair(size_t bytes, std::function<void(uint8_t *)> save, Prepare prepare) {
+        if (!save || !prepare || bytes > (SIZE_MAX - size_) / 2) throw std::runtime_error("invalid state pair");
+        for (unsigned i = 0; i < 2; ++i) layout_crc_ = stblcrc::crc32c(layout_crc_, &bytes, sizeof bytes);
+        blocks_.push_back({nullptr, bytes * 2, std::move(save), std::move(prepare)});
+        size_ += bytes * 2;
     }
 
     size_t bytes(size_t positions) const {
@@ -39,7 +52,8 @@ public:
         if (!history.empty()) memcpy(p, history.data(), history.size() * sizeof(int64_t));
         p += history.size() * sizeof(int64_t);
         for (const auto &block : blocks_) {
-            memcpy(p, block.data, block.bytes);
+            if (block.save) block.save(p);
+            else memcpy(p, block.data, block.bytes);
             p += block.bytes;
         }
         const uint32_t crc = stblcrc::crc32c(0, dst, n - sizeof(uint32_t));
@@ -78,9 +92,17 @@ public:
         for (int64_t token : tokens)
             if (token < 0 || token >= vocab) throw std::runtime_error("state token outside the vocabulary");
 
-        // No fallible operation follows the first write to the live sequence.
+        // All cold prefixes, including the draft's, must be ready before replacing
+        // any of the old sequence. Failure destroys only the new temporary stores.
+        std::vector<Publish> pending;
+        const auto *cursor = p;
         for (const auto &block : blocks_) {
-            memcpy(block.data, p, block.bytes);
+            if (block.prepare) pending.push_back(block.prepare(cursor));
+            cursor += block.bytes;
+        }
+        for (auto &publish : pending) publish();
+        for (const auto &block : blocks_) {
+            if (block.data) memcpy(block.data, p, block.bytes);
             p += block.bytes;
         }
         history.swap(tokens);
@@ -91,6 +113,8 @@ private:
     struct Block {
         void *data;
         size_t bytes;
+        std::function<void(uint8_t *)> save;
+        Prepare prepare;
     };
     uint64_t layout_, model_;
     uint32_t layout_crc_ = 0;
