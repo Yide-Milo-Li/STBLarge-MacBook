@@ -1,0 +1,2 @@
+# The engine pins kernels_qwen4.metal by the SHA-256 of its bytes.
+*.metal text eol=lf
