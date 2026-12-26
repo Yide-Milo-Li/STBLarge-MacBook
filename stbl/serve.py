@@ -3257,8 +3257,6 @@ class Handler(BaseHTTPRequestHandler):
         ids = eng.tok.encode(req["prompt"])
         if not ids:  # "" where the tokenizer adds no start token: before any session is touched
             raise ValueError("prompt is empty: at least one token is required")
-        sess = eng.session(sid, True)
-        ids, _ = eng.start(sess, ids, None)
         sampler, ratio = eng.sampler_of(req), eng.ratio_of(req)
         if sampler is not None and (sampler.miro or sampler.xtc_p) and ratio:
             raise ValueError("mirostat / xtc_probability do not go with draft_accept_ratio below 1")
@@ -3267,7 +3265,10 @@ class Handler(BaseHTTPRequestHandler):
         if k is not None and (isinstance(k, bool) or not isinstance(k, int) or not 0 <= k <= 20):
             raise ValueError(f"logprobs must be an integer from 0 to 20, got {k!r}")
         ch = Choice(sampler, k, ratio=ratio, eos=eng.eos_ids, proc=proc) if sampler or ratio or proc or k is not None else None
-        out, st = eng.turn(sess, ids, eng.cap_of(req, 16), emit, ch=ch, alive=self.alive, stopper=stopper, stream=stream)  # max_tokens: vLLM's 16
+        cap = eng.limit(len(ids), eng.cap_of(req, 16))  # max_tokens: vLLM's 16
+        sess = eng.session(sid, True)  # after every check of the request: a bad one leaves the conversation it names as it was
+        ids, _ = eng.start(sess, ids, None)
+        out, st = eng.turn(sess, ids, cap, emit, ch=ch, alive=self.alive, stopper=stopper, stream=stream)
         finish = "stop" if st["eos"] or st["stop_reason"] is not None else "length"
         usage = usage_of(st, len(out))
         log(f"{sid} completion: {json.dumps(st)}")

@@ -6688,6 +6688,18 @@ def bad_requests(eng, post):
     return got, r["stbl"]["how"] if c == 200 else r
 
 
+def bad_completions(eng, h):
+    """A named conversation, then /v1/completions requests with its id that are a 400: as bad_requests."""
+    u = [{"role": "user", "content": "a question " * 20}]
+    chat_ = lambda m: h.post("/v1/chat/completions", {"messages": m, "max_tokens": 4, "conversation_id": "text"})[1]  # noqa: E731
+    msgs, got = u + [chat_(u)["choices"][0]["message"], {"role": "user", "content": "go on"}], {}
+    for k, b in {"temperature": {"temperature": "hot"}, "ratio": {"draft_accept_ratio": 2}, "logprobs": {"logprobs": 50}, "logit_bias": {"logit_bias": 3},
+                 "max_tokens": {"max_tokens": 0}, "too long": {"prompt": "y" * 5000}, "too many": {"max_tokens": 5000}}.items():
+        c, _ = h.post("/v1/completions", {"prompt": "count with me", "max_tokens": 4, "conversation_id": "text", **b})
+        got[k] = c, eng.store.get("text") is not None
+    return got, chat_(msgs)["stbl"]["how"]
+
+
 def late_requests(eng, post):
     """Requests refused right after switch_to, one back to its checkpoint, one on from what the engine holds: {which: (code, kept)}."""
     from unittest import mock
@@ -6715,6 +6727,16 @@ def check_bad_request(ckpt):
     try:
         got, how = bad_requests(eng, post)
         say("bad_request.kept", all(g == (400, True) for g in got.values()) and how.startswith("resumed"), f"(code, kept) {got}, then {how!r}")
+        got, how = bad_completions(eng, h)
+        say("bad_request.completions_kept", all(g == (400, True) for g in got.values()) and how.startswith("resumed"), f"(code, kept) {got}, then {how!r}")
+        completion = serve.Handler.completion
+
+        def taken_first(self, req, sid, stream):  # counter-example: the new sequence is started before the request is checked
+            self.eng.switch_to(self.eng.session(sid, True))
+            return completion(self, req, sid, stream)
+        with mock.patch.object(serve.Handler, "completion", taken_first):
+            got, how = bad_completions(eng, h)
+        caught("bad_request.completions_dropped", not any(g[1] for g in got.values()) and how == "fresh", f"(code, kept) {got}, then {how!r}")
         late = {}
         for name, err in (("400", ValueError("late")), ("500", RuntimeError("engine"))):
             post({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "conversation_id": name})
