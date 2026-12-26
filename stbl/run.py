@@ -16,6 +16,7 @@ model's recipe gives at load from its bytes and the read rate, STBL_VPRIOR_AS), 
 whose model.json sets "verify_table" (DeepSeek-V4.1) s is not below the slope of the table the engine measured at the model's
 first run on this machine (verify_floor). The engine applies that
 rule draft by draft (stbl_draft_auto; STBL_DRAFT_LAZY=0: here, after a full draft) and skips the drafts it will not verify.
+With fewer than 8 positions of --ctx left (the widest forward), a pass verifies its token alone, without drafts.
 """
 
 import argparse
@@ -39,6 +40,7 @@ CKPT = model_registry.default_dir()
 # core/engine_types.h) and less --reserve GiB more. Same output either way. --mode is the older form: turbo = --reserve 0;
 # agent (15 GiB left free in all, serve.py's default) = --reserve 11 GiB less 4 KiB per position of ctx (agent_reserve).
 TURBO_BASE_GIB, HOST_PER_POS = 4.0, 4096  # = kTurboBaseGiB, kHostPerPos
+MAX_POS = 8  # = kMaxPos (core/engine_types.h): the positions of the widest forward, a round's token, drafts and leaf
 
 
 def use_model(path):
@@ -633,14 +635,20 @@ def main():
     passes, t_draft, t_verify, pass_log = 0, 0.0, 0.0, []
     cost, draft_avg = VerifyCost(), 0.022
     lazy = auto and lib.stbl_draft_lazy(m)
+    if a.spec and a.tokens > 0:  # the prefill chose the first token: --tokens 1 needs no round
+        out_ids.append(nxt), all_logits.append(logits.copy())
     while a.spec and len(out_ids) < a.tokens:  # out_ids[-1] / logits: the newest token and what chose it
-        if not out_ids:
-            out_ids.append(nxt), all_logits.append(logits.copy())
         if out_ids[-1] in tok.eos_ids:
             break
         d, conf = (ctypes.c_int * 7)(), (ctypes.c_float * 7)()  # 7: DSpark's long block (STBL_DRAFT_EXT); the json keeps 7
+        nb = n_d = 0
+        room = a.ctx - (len(ids) + len(out_ids) - 1)  # the positions left; the newest token is not fed yet
         t1 = time.time()
-        if lazy:
+        # Near the context's end the token is verified alone. Drafting there and cutting the block to fit is not safe: a draft
+        # head may write its whole block's rows into caches of ctx rows, and a leaf's column is fixed by the drafts before it.
+        if room < MAX_POS:
+            pass
+        elif lazy:
             n_d = lib.stbl_draft_auto(m, out_ids[-1], d, conf, *cost.fit(), draft_avg)
             if n_d < 0:
                 sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
@@ -648,17 +656,17 @@ def main():
         elif (nb := lib.stbl_draft(m, out_ids[-1], d, conf)) < 0:  # nb: the drafter's block (DSpark: 5)
             sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
         t2 = time.time()
-        if auto and not lazy:
+        if nb and auto:
             draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
             n_d = drafts_to_verify(list(conf)[:nb], cost, draft_avg)
-        elif not auto:
+        elif nb:
             n_d = 1
             while n_d < nb and conf[n_d] >= a.conf:
                 n_d += 1
             if conf[0] < a.conf:
                 n_d = 1
         ld, lt = ctypes.c_int(0), ctypes.c_int(-1)  # the leaf the round hung (core/leaf.h): verify [token, drafts, leaf]
-        leaf = lazy and lib.stbl_draft_leaf(m, ctypes.byref(ld), ctypes.byref(lt)) == 1
+        leaf = lazy and room >= MAX_POS and lib.stbl_draft_leaf(m, ctypes.byref(ld), ctypes.byref(lt)) == 1
         # no draft from an end token on (before_stop), nor a leaf then (its column follows the drafts it was hung with) or one that is
         # an end token (the row of its depth gives that token)
         if (n_s := before_stop(d, n_d, tok.eos_ids)) < n_d or leaf and lt.value in tok.eos_ids:
@@ -680,16 +688,15 @@ def main():
             pass_log.append((list(conf), n_d, k))
         kept = leaf and k == ld.value - 1 and g[k] == lt.value  # the leaf kept: its depth's tokens, then its own next one
         rows = list(range(ld.value)) + [n_d + 1] if kept else list(range(k + 1))
-        if lib.stbl_rollback_path(m, len(rows), int(kept), k, g[k] if k < n_d else -1) < 0:
+        # up to an end token or --tokens; a leaf whose own next token is cut off is not kept, its token is only output
+        keep = min(next((i + 1 for i, q in enumerate(rows) if g[q] in tok.eos_ids), len(rows)), a.tokens - len(out_ids))
+        if lib.stbl_rollback_path(m, keep, int(kept and keep == len(rows)), k, g[k] if k < n_d else -1) < 0:
             sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
         passes += 1
-        for q in rows:
+        for q in rows[:keep]:
             out_ids.append(g[q]), all_logits.append(buf[q].copy())
             print(f"stbl: step {len(out_ids) - 1} token {g[q]} {tok.decode([g[q]])!r}", flush=True)
-            if g[q] in tok.eos_ids:
-                break
     if a.spec:
-        del out_ids[a.tokens:], all_logits[a.tokens:]
         print(f"stbl: spec {passes} passes, {(len(out_ids) - 1) / max(passes, 1):.2f} tokens per pass; per pass "
               f"draft {t_draft / max(passes, 1) * 1000:.0f} ms, verify {t_verify / max(passes, 1) * 1000:.0f} ms", flush=True)
         dh, dm = ctypes.c_uint64(), ctypes.c_uint64()
