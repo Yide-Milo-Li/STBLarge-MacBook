@@ -56,6 +56,9 @@ The experts share one buffer of slots, 4,374,528 bytes each. Its size does not d
 
 ## Options
 
+The experimental [tiered KV cache](tiered-kv.md) keeps recent BF16 rows in memory and reads selected older rows from
+a private file. `STBL_METAL_KV_HOT` sets the window in tokens. Leave it unset for the resident cache.
+
 `stblarge run` and `stblarge serve` draft with the checkpoint's MTP layer, as on CUDA. The output is the same with and without
 drafts. The library also reads these variables. The two marked with a star are on for the M5 Pro, the others are off by default.
 Set to `1` they turn on, and to `0` they turn off. The output is the same either way.
