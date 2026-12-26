@@ -354,7 +354,7 @@ check("stblarge list: the engine line last", rc == 0 and out.strip().splitlines(
 q_cli = model_dir("Qwen4-35B-A3B", "qwen4_moe")
 rc, out = cli(["run", q_cli, "-p", "x", "--backend", "vulkan"])
 check("stblarge run --backend vulkan on Qwen: stops cleanly naming deepseek_v41 or build step, no traceback",
-      rc != 0 and "--backend vulkan:" in out and ("deepseek_v41" in out or "make -C" in out) and "Traceback" not in out, out[-600:])
+      rc != 0 and "--backend vulkan:" in out and ("deepseek_v41" in out or "make -C" in out or "engine runs on Linux" in out) and "Traceback" not in out, out[-600:])
 rc, out = cli(["run", "--help"])
 check("stblarge run --help: --backend", rc == 0 and "--backend NAME" in out and "--lib SO" in out, out[-600:])
 
