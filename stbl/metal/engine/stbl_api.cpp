@@ -1,0 +1,636 @@
+// The C entry points of the engine library on Apple Silicon: the symbols stbl/run.py binds from
+// libstbl-metal-qwen4.dylib, over the Metal decoder of Qwen4 (models/qwen4_moe/metal/decoder.h). The signatures
+// are those of the CUDA engine (core/engine_api.cu), so the Python side runs unchanged.
+//
+//   stbl_open, stbl_close         the store, the staged weights, the expert cache and the decoder
+//   stbl_step, stbl_step_n, stbl_prefill   single steps and chunks of up to eight positions
+//   stbl_vocab, stbl_error, stbl_stats, stbl_timing, stbl_prefetch, stbl_lookahead
+//   stbl_reset, stbl_pos, stbl_state_*, stbl_cache_*, stbl_head_screen_mode
+//   stbl_rollback, stbl_rollback_path      keep a prefix of the last verification block; a block of
+//                                 one position runs as stbl_step does and cannot be dropped. The
+//                                 second also tells the draft rule how many drafts were right
+//   stbl_draft*                   an optional Qwen4 MTP layer sharing the cache
+//
+// stbl_open's expert_slots is the capacity of the expert cache (0: device and context default). At or above
+// the model's expert count every expert is loaded before stbl_open returns, and no step reads
+// one from the store afterwards; one line on stderr says how long that took.
+//
+// The checkpoint's stores are read from DIR.f11 and DIR.f11res beside the checkpoint directory.
+// The kernel sources are read at open from the directory this library is in (stbl/), or from
+// STBL_METAL_ROOT. STBL_METAL_PREFETCH_FILL=1 allows the next layer's
+// predicted experts to occupy free cache slots. It can increase I/O.
+//
+// STBL_DUMP=FILE and STBL_DUMP_ROUTES=FILE write what the CUDA engine writes under those names for
+// this model: after every layer of every position the four streams as FP32 (hc x dim), and the
+// layer's routed experts as int32 in rank order.
+
+#include <dlfcn.h>
+#include <limits.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "metal/compute/dispatcher.h"
+#include "stbl.h"
+#include "metal/weights/store.h"
+#include "models/qwen4_moe/metal/decode_weights.h"
+#include "models/qwen4_moe/metal/decoder.h"
+#include "models/qwen4_moe/metal/f11_policy.h"
+#include "models/qwen4_moe/metal/draft_config.h"
+#include "models/qwen4_moe/metal/mtp_decoder.h"
+#include "models/qwen4_moe/metal/layer_prefill.h"
+#include "models/qwen4_moe/metal/prefill_trace.h"
+
+namespace {
+
+using namespace stbl::metal::compute;
+using namespace stbl::models::qwen4_moe::metal;
+namespace weights = stbl::metal::weights;
+using stbl::metal::engine::DraftRule;
+using stbl::metal::engine::VerifyPrice;
+
+// The seconds stbl_timing reports, in the order stbl/run.py names them. A command buffer holds
+// a whole layer, so the GPU's work cannot be told apart by part: all of it, with the host's
+// encoding, is under kCompute. The parts with no time of their own stay zero.
+enum Timing { kNorm = 0, kNgram = 1, kAttention = 2, kRouter = 3, kExpertRead = 4, kCompute = 5, kShared = 6, kHead = 7, kPerPosition = 8, kTimings = 9 };
+
+}  // namespace
+
+struct stbl_model {
+    std::string err;
+    // In the order they are made; destroyed last to first.
+    std::unique_ptr<Dispatcher> disp;
+    std::unique_ptr<weights::WeightStore> store;
+    std::unique_ptr<ExpertStream> stream;
+    std::unique_ptr<Qwen4Decoder> decoder;
+    int ctx = 0;
+    int vocab = 0;
+    int last_positions = 0;
+    uint64_t prefill_spans = 0, span_capacity = 0, span_bytes = 0;
+    bool reversible = false, lazy = false;
+    DraftEnvironment environment;
+    MtpDecoder *mtp = nullptr;  // owned by decoder
+    std::vector<reference::DraftPrediction> predictions;
+    std::vector<int> proposed;
+    bool verified = false;
+    bool drafting = false;
+    uint64_t hits = 0, misses = 0;
+    double seconds[kTimings] = {};
+    FILE *dump = nullptr, *dump_routes = nullptr;
+
+    ~stbl_model() {
+        if (dump) fclose(dump);
+        if (dump_routes) fclose(dump_routes);
+    }
+};
+
+namespace {
+
+// Resolve a relative dlopen path and any symlinks before the caller can change directories.
+std::string library_dir() {
+    Dl_info info;
+    char path[PATH_MAX];
+    if (!dladdr(reinterpret_cast<const void *>(&library_dir), &info) || !info.dli_fname || !realpath(info.dli_fname, path))
+        return {};
+    return std::string(path, strrchr(path, '/') - path);
+}
+const std::string installed_dir = library_dir();
+
+// Price matrix traffic from a timed read of the staged output head. The
+// first command builds the pipeline. Only the second enters the prior.
+VerifyPrice measure_price(stbl_model *m) {
+    const auto &s = m->decoder->shape();
+    const auto *head = m->decoder->tensor("lm_head.weight");
+    DeviceBuffer x, y;
+    ComputeError err;
+    if (!m->disp->alloc_shared(s.hidden * 2ull, x, err) || !m->disp->alloc_shared(s.vocab * 2ull, y, err))
+        throw std::runtime_error(err.format());
+    memset(x.contents(), 0, s.hidden * 2ull);
+    GemvTiming t;
+    for (int run = 0; run < 2; ++run) {
+        CommandBatch b;
+        if (!m->disp->begin_batch(b, err) ||
+            !encode_projection_columns(*m->disp, b, {s.vocab, s.hidden, {head, 0}, {&x, 0}, {&y, 0}, {}}, 1, err) ||
+            !m->disp->commit(b, err) || !m->disp->wait(b, t, err)) throw std::runtime_error("MTP prior: " + err.format());
+    }
+    const double seconds = t.gpu_seconds > 0 ? t.gpu_seconds : t.wall_seconds;
+    const auto rows = draft_option("STBL_QW_DRAFT_ROWS", 1) ? reference::draft_rows(s, {}) : s.vocab;
+    return draft_bytes(s, m->stream->catalog().slot_bytes(), rows).price(head->bytes() / seconds);
+}
+
+void open_model(stbl_model *m, const char *path, int ctx, int expert_slots) {
+    if (!path || !path[0]) throw std::runtime_error("no checkpoint directory");
+    if (ctx < 1) throw std::runtime_error("bad context");
+    const char *fill = getenv("STBL_METAL_PREFETCH_FILL");
+    if (fill && *fill && strcmp(fill, "0") && strcmp(fill, "1"))
+        throw std::runtime_error("STBL_METAL_PREFETCH_FILL must be 0 or 1");
+    const bool prefetch_on_fill = fill && !strcmp(fill, "1");
+    const bool drafts = draft_option("STBL_DSPARK", 0);
+    for (const char *option : {"STBL_QW_LEAF", "STBL_PF_FAST"}) {
+        const char *value = getenv(option);
+        if (value && *value && strcmp(value, "0")) throw std::runtime_error(std::string(option) + " is unavailable on Metal");
+    }
+    // Its value names a file, so "0" asks for a dump as well.
+    if (const char *file = getenv("STBL_DRAFT_TOPK"); file && *file)
+        throw std::runtime_error("STBL_DRAFT_TOPK is unavailable on Metal: nothing writes the draft candidates to its file");
+    check_layer_prefill_switches();
+    const char *root_env = getenv("STBL_METAL_ROOT");
+    const std::string root = root_env && root_env[0] ? root_env : installed_dir;
+    if (root.empty()) throw std::runtime_error("cannot locate the Metal library; set STBL_METAL_ROOT to its shader directory");
+    const std::string ckpt = path;
+    // convert.py keeps this file in a store until it has verified it. A store whose verification failed is whole and
+    // would open, and only the stblarge commands look for the file themselves.
+    constexpr char kPending[] = "/.stbl_run_meta.json";
+    for (const char *suffix : {".f11", ".f11res"}) {
+        const std::string store = ckpt + suffix;
+        struct stat st;
+        if (lstat((store + kPending).c_str(), &st) == 0)
+            throw std::runtime_error("the weight store " + store + " is not verified (it holds " + (kPending + 1) +
+                                     "): run stblarge convert on the checkpoint. If that fails, move the store away and repeat it");
+    }
+    ComputeError err;
+    if (!Dispatcher::create(root + "/metal/compute/kernels.metal", "", m->disp, err) ||
+        !load_decode_libraries(*m->disp, root + "/metal/compute/kernels_dense.metal", root + "/models/qwen4_moe/metal/kernels_qwen4.metal", err) ||
+        !load_forward_libraries(*m->disp, root + "/metal/compute/kernels_dense.metal",
+                                root + "/models/qwen4_moe/metal/kernels_qwen4.metal", drafts, err)) {
+        throw std::runtime_error("the Metal kernels under " + root + ": " + err.format());
+    }
+
+    weights::Error werr;
+    DecodeWeights staged;
+    bool fixture = false;
+#ifdef STBL_DECODE_FIXTURE
+    // A host test's small model: the shape of its config.json instead of the pinned one.
+    const char *any = getenv("STBL_METAL_ANY_SHAPE");
+    fixture = any && any[0] && any[0] != '0';
+#endif
+    const weights::ExpectedSpec spec = fixture ? weights::qwen4_moe_registry_spec() : weights::qwen4_moe_production_spec();
+    if (!weights::WeightStore::open(ckpt, weights::StorePaths{ckpt + ".f11", ckpt + ".f11res"}, spec, m->store, werr)) {
+        throw std::runtime_error("the weight store of " + ckpt + ": " + werr.format());
+    }
+    const bool stream_weights = m5_pro_48g(m->disp->device_caps());
+    if (stream_weights && !m->store->use_uncached_reads(werr))
+        throw std::runtime_error("the weight store: " + werr.format());
+    if (fixture) {
+#ifdef STBL_DECODE_FIXTURE
+        std::string why;
+        CkptMeta meta;
+        ModelShape shape;
+        StDir files;
+        if (!meta.open(ckpt, why) || !files.open(ckpt, why)) throw std::runtime_error(why);
+        if (!config_shape(meta, shape, err)) throw std::runtime_error(err.format());
+        const StTensor *shard = files.tensor("model.language_model.layers." + std::to_string(shape.ple_layer) +
+                                             ".ple.ple_embedding.ngram_embedding.shard_0.weight");
+        if (!shard || shard->dims.size() != 2) throw std::runtime_error("unexpected n-gram shard");
+        shape.ngram_rows = static_cast<uint32_t>(shard->dims[1]);
+        if (!stage_decode_fixture(*m->disp, *m->store, shape, staged, err)) throw std::runtime_error(err.format());
+#endif
+    } else if (!stage_decode_weights(*m->disp, *m->store, staged, err)) {
+        throw std::runtime_error("staging the weights: " + err.format());
+    }
+    const ModelShape &s = staged.shape;
+    m->ctx = ctx;
+    m->vocab = static_cast<int>(s.vocab);
+
+    MoeSublayerRequest probe;
+    probe.shape.routed.hidden = static_cast<int32_t>(s.hidden), probe.shape.routed.inter = static_cast<int32_t>(s.inter);
+    probe.shape.routed.num_experts = s.experts, probe.shape.routed.top_k = s.top_k;
+    probe.shape.shared_inter = static_cast<int32_t>(s.shared_inter);
+    F11Policy::selected(*m->disp).bind(probe);
+    if (!fixture && probe.gate_up_variant.decode == kF11ControlVariant.decode)
+        fprintf(stderr, "stbl: %s with these Metal settings is not the profile the faster F11 kernels were qualified on: "
+                        "experts run the scalar kernels, with the same results\n", m->disp->device_caps().name.c_str());
+
+    ExpertStreamConfig stream_config;
+    stream_config.shape = probe.shape.routed;
+    stream_config.prefetch_round = prefetch_on_fill ? s.top_k : 0;
+    stream_config.forward_width = kForwardWidth;
+    stream_config.include_mtp = drafts;
+    const uint64_t all = uint64_t{s.experts} * (s.qsa.size() + drafts);
+    stream_config.capacity = expert_capacity(m->disp->device_caps(), ctx, expert_slots, all);
+    stream_config.sample_store = false;  // the staging has just verified the sample
+    std::string why;
+    if (!ExpertStream::open(*m->disp, *m->store, stream_config, m->stream, why)) throw std::runtime_error("the expert cache: " + why);
+    if (stream_weights)
+        fprintf(stderr, "stbl: uncached weight staging, %u expert slots, ctx %d\n", stream_config.capacity, ctx);
+    if (stream_config.capacity == all) {
+        LoadAllReport loaded;
+        if (!m->stream->load_all(-1, loaded, why)) throw std::runtime_error("loading every expert: " + why);
+        fprintf(stderr, "stbl: every expert is resident: %llu slots, %.2f GiB read in %.2f s\n",
+                static_cast<unsigned long long>(loaded.slots), static_cast<double>(loaded.read_bytes) / 1073741824.0, loaded.seconds);
+    }
+
+    Qwen4DecoderConfig config;
+    config.context = static_cast<uint64_t>(ctx);
+    config.prefetch_on_fill = prefetch_on_fill;
+    config.gate_up_variant = probe.gate_up_variant;
+    config.down_variant = probe.down_variant;
+    if (!Qwen4Decoder::open(*m->disp, *m->store, *m->stream, std::move(staged), config, m->decoder, why)) {
+        throw std::runtime_error("the decoder: " + why);
+    }
+    if (drafts) {
+        const auto price = measure_price(m);
+        auto options = draft_config(price.draft);
+        if (prefetch_on_fill) {
+            options.hint = [m](int64_t pos, const std::vector<uint32_t> &ids) {
+                // Main and MTP share a single outstanding prefetch round.
+                // Only the newest true successor predicts the next draft.
+                if (!m->drafting || uint64_t(pos) + 2 != m->decoder->position()) return;
+                namespace cache = stbl::metal::cache;
+                auto &slots = m->stream->cache();
+                if (slots.free_slots() < ids.size()) return;
+                std::vector<cache::ExpertKey> keys;
+                for (auto id : ids) keys.push_back({1, 0, id});
+                std::string error;
+                if (!slots.prefetch(keys.data(), keys.size(), error, cache::ExpertCache::Admission::kFreeOnly))
+                    throw std::runtime_error("MTP hint: " + error);
+            };
+        }
+        auto layer = std::make_unique<MtpDecoder>(*m->decoder, *m->store, options);
+        m->mtp = layer.get();
+        m->decoder->attach_mtp(std::move(layer), options.norm_per_stream);
+        m->lazy = draft_option("STBL_DRAFT_LAZY", 1) && !draft_option("STBL_DRAFT_ALT", 0);
+        m->environment.publish(price);
+    }
+    const char *dump = getenv("STBL_DUMP");
+    if (dump && dump[0] && !(m->dump = fopen(dump, "wb"))) throw std::runtime_error("cannot open STBL_DUMP");
+    const char *routes = getenv("STBL_DUMP_ROUTES");
+    if (routes && routes[0] && !(m->dump_routes = fopen(routes, "wb"))) throw std::runtime_error("cannot open STBL_DUMP_ROUTES");
+}
+
+float bf16_value(uint16_t word) {
+    const uint32_t bits = static_cast<uint32_t>(word) << 16;
+    float value;
+    memcpy(&value, &bits, sizeof value);
+    return value;
+}
+
+// The streams after every layer of the last step, and its routes.
+void write_dumps(stbl_model *m, uint32_t column) {
+    const Qwen4Decoder &d = *m->decoder;
+    const ModelShape &s = d.shape();
+    const DecodeLayout &lay = d.layout();
+    const size_t layers = s.qsa.size(), all = size_t{s.streams} * s.hidden;
+    const uint8_t *work = static_cast<const uint8_t *>(d.work().contents());
+    std::vector<float> stream(all);
+    for (size_t il = 0; il < layers; ++il) {
+        if (m->dump) {
+            // A layer's write-back lands in the next layer's streams, the last one's before the mixer.
+            const uint16_t *h = reinterpret_cast<const uint16_t *>(work + (il + 1 == layers ? lay.final_h : lay.layers[il + 1].h));
+            for (size_t i = 0; i < all; ++i) stream[i] = bf16_value(h[column * all + i]);
+            if (fwrite(stream.data(), 4, all, m->dump) != all) throw std::runtime_error("short write to STBL_DUMP");
+        }
+        if (m->dump_routes) {
+            int32_t ids[kMaxRoutedExperts];
+            for (uint32_t rank = 0; rank < s.top_k; ++rank) ids[rank] = static_cast<int32_t>(d.routes(static_cast<uint32_t>(il), column).expert_ids[rank]);
+            if (fwrite(ids, 4, s.top_k, m->dump_routes) != s.top_k) throw std::runtime_error("short write to STBL_DUMP_ROUTES");
+        }
+    }
+}
+
+// The output arrays cover the last `rows` positions. A prompt needs only its last prediction.
+enum class Feed { Step, Verify, Prefill };
+void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, int *next) {
+    const int rows = feed == Feed::Prefill ? 1 : n;
+    if (!m->decoder) throw std::runtime_error("the model is not open");
+    if (n < 1 || n > (1 << 30)) throw std::runtime_error("bad position count");
+    if (!tokens) throw std::runtime_error("no tokens");
+    if (m->decoder->position() + static_cast<uint64_t>(n) > static_cast<uint64_t>(m->ctx)) throw std::runtime_error("context full");
+    for (int j = 0; j < n; ++j) {
+        if (tokens[j] < 0 || tokens[j] >= m->vocab) throw std::runtime_error("token out of range");
+    }
+    const auto budget = feed == Feed::Prefill && n > int(kForwardWidth) && !m->dump && !m->dump_routes
+                            ? layer_prefill_budget() : 0;
+    const bool verified = feed == Feed::Verify && size_t(n) == m->proposed.size() &&
+                          std::equal(m->proposed.begin(), m->proposed.end(), tokens);
+    m->proposed.clear();
+    m->verified = false;
+    m->reversible = false;
+    m->last_positions = 0;
+    const auto account = [&](const DecodeTokenReport &report) {
+        STBL_PREFILL_OBSERVE(trace->account(report));
+        m->hits += report.hits + report.prefetch_hits;
+        m->misses += report.demand_misses;
+        m->seconds[kNgram] += report.row_wait_us * 1e-6;
+        m->seconds[kRouter] += (report.select_us + report.lookup_us) * 1e-6;
+        m->seconds[kExpertRead] += report.read_wait_us * 1e-6;
+        m->seconds[kCompute] += (report.batch_us + report.encode_us) * 1e-6;
+        m->seconds[kHead] += report.head_us * 1e-6;
+    };
+    if (budget) {
+        DecodeTokenReport report;
+        int chosen;
+        if (layer_prefill(*m->decoder, tokens, n, budget, chosen, report)) {
+            account(report);
+            if (next) *next = chosen;
+            if (logits) std::transform(m->decoder->logits(), m->decoder->logits() + m->vocab, logits, bf16_value);
+            m->prefill_spans = report.prefill_spans;
+            m->span_capacity = report.span_capacity;
+            m->span_bytes = report.span_bytes;
+            m->last_positions = n;
+            return;
+        }
+    }
+    Qwen4Decoder::PromptPrefix prefix(*m->decoder);
+    for (int j = 0; j < n; j += kForwardWidth) {
+        DecodeTokenReport report;
+        std::string why;
+        const int count = std::min<int>(kForwardWidth, n - j);
+        int64_t input[kForwardWidth];
+        int32_t chosen[kForwardWidth];
+        std::copy_n(tokens + j, count, input);
+        if (feed == Feed::Prefill && n >= 64 && j + count < n) {
+            if (!prefix.forward(input, count, report, why)) throw std::runtime_error(why);
+        } else if (count == 1) {
+            // The measured path of a single position. Its attention and selection stay in one submission a
+            // layer, which the column kernels do not offer. A greedy round always keeps its first position.
+            if (!m->decoder->step(input[0], chosen[0], report, why)) throw std::runtime_error(why);
+        } else if (!m->decoder->forward(input, count, chosen, report, why)) {
+            throw std::runtime_error(why);
+        }
+        account(report);
+        for (int c = 0; c < count; ++c) {
+            if (m->dump || m->dump_routes) write_dumps(m, c);
+            const int index = j + c - (n - rows);
+            if (index < 0) continue;
+            if (next) next[index] = chosen[c];
+            if (logits) {
+                float *row = logits + static_cast<size_t>(index) * m->vocab;
+                const uint16_t *words = m->decoder->logits() + static_cast<size_t>(c) * m->vocab;
+                for (int i = 0; i < m->vocab; ++i) row[i] = bf16_value(words[i]);
+            }
+        }
+        m->last_positions = feed == Feed::Verify ? count : n;
+    }
+    m->reversible = feed == Feed::Verify;
+    m->verified = verified;
+}
+
+// Runs `call` and turns what it throws into the model's error and -1.
+template <class F>
+int guarded(stbl_model *m, F call) {
+    if (!m) return -1;
+    try {
+        return call();
+    } catch (const std::exception &e) {
+        m->err = e.what();
+        return -1;
+    }
+}
+
+void end_block(stbl_model *m) {
+    m->verified = m->reversible = false;
+    m->last_positions = 0;
+    m->proposed.clear();
+    m->predictions.clear();
+}
+
+// matched: the drafts that were right, or nothing when the caller only knows what it keeps.
+int keep_prefix(stbl_model *m, int keep, std::optional<size_t> matched) {
+    return guarded(m, [&] {
+        // Check before the decoder drops anything, so the caller can still correct the call.
+        if (m->verified && matched && !DraftRule::consistent(m->predictions.size(), keep, *matched))
+            throw std::runtime_error("kept positions and matched drafts contradict the verified round");
+        if (keep != m->last_positions) {
+            std::string why;
+            if (!m->reversible) throw std::runtime_error("cannot drop committed positions");
+            if (!m->decoder->rollback(keep, why)) throw std::runtime_error(why);
+        }
+        if (m->verified) m->mtp->verdict(keep, matched);
+        m->verified = false;
+        m->last_positions = keep;
+        return 0;
+    });
+}
+
+int predict(stbl_model *m, int token, int *ids, float *conf, const VerifyPrice *price) {
+    return guarded(m, [&] {
+        if (!m->mtp) throw std::runtime_error("no draft head: open with STBL_DSPARK=1");
+        if (!ids || !conf || !m->decoder->position() || token < 0 || token >= m->vocab)
+            throw std::runtime_error("draft requires a prefix, token and output buffers");
+        if (price && (!std::isfinite(price->fixed) || !std::isfinite(price->slope) || !std::isfinite(price->draft)))
+            throw std::runtime_error("invalid verify price");
+        end_block(m);
+        // A zero-draft decision or a failed projection can leave the hint
+        // unclaimed. A main-layer acquire cannot retire group 1 holds.
+        struct DraftScope {
+            stbl_model *model;
+            ~DraftScope() {
+                model->drafting = false;
+                if (model->decoder->config().prefetch_on_fill) model->stream->cache().drop_prefetch();
+            }
+        } scope{m};
+        m->drafting = true;
+        std::string why;
+        if (!m->decoder->commit(why)) throw std::runtime_error(why);
+        m->predictions = m->mtp->draft(m->decoder->history(), token, price);
+        if (price) m->proposed.push_back(token);
+        const auto n = m->predictions.size();
+        // run.py and bench_suite.py allocate seven entries. The verifier
+        // supplies the eighth position (the anchor) itself.
+        for (size_t i = 0; i < kForwardWidth - 1; ++i) {
+            ids[i] = i < n ? m->predictions[i].token : -1;
+            conf[i] = i <= n ? 0.0f : std::numeric_limits<float>::quiet_NaN();
+            if (price && i < n) m->proposed.push_back(ids[i]);
+        }
+        return static_cast<int>(n);
+    });
+}
+
+}  // namespace
+
+extern "C" {
+
+stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, int errlen) {
+    stbl_model *m = new stbl_model();
+    try {
+        open_model(m, path, ctx, expert_slots);
+        return m;
+    } catch (const std::exception &e) {
+        if (err && errlen > 0) snprintf(err, static_cast<size_t>(errlen), "%s", e.what());
+        fprintf(stderr, "stbl: open failed (%s)\n", e.what());
+        delete m;
+        return nullptr;
+    }
+}
+
+void stbl_close(stbl_model *m) { delete m; }
+
+int stbl_step(stbl_model *m, int token, float *logits) {
+    return guarded(m, [&] {
+        int next = -1;
+        forward(m, &token, 1, Feed::Step, logits, &next);
+        return next;
+    });
+}
+
+// logits: n rows of vocab values. next: the greedy token after each position.
+int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *next) {
+    return guarded(m, [&] {
+        forward(m, tokens, n, Feed::Verify, logits, next);
+        return 0;
+    });
+}
+
+// logits: the last position's. Returns the greedy token after it.
+int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
+    return guarded(m, [&] {
+        m->prefill_spans = m->span_capacity = m->span_bytes = 0;
+        int next = -1;
+#ifdef STBL_METAL_PREFILL_TRACE
+        PrefillTrace trace(n);
+#endif
+        forward(m, tokens, n, Feed::Prefill, logits, &next);
+#ifdef STBL_METAL_PREFILL_TRACE
+        trace.finish(m->stream->config().readers);
+#endif
+        return next;
+    });
+}
+
+// Optional Metal diagnostics. A fallback or failed prefill leaves no span
+// evidence. Report the effective cache settings, including device defaults.
+int stbl_metal_prefill_stats(const stbl_model *m, uint64_t *out, int n) {
+    if (!m || !m->stream) return 0;
+    const uint64_t values[] = {m->prefill_spans, m->span_capacity, m->span_bytes,
+                               m->stream->config().capacity, m->stream->parallel_crc()};
+    constexpr int count = sizeof values / sizeof values[0];
+    if (out && n > 0) std::copy_n(values, std::min(n, count), out);
+    return count;
+}
+
+// A long call commits each full chunk before starting the next one.
+int stbl_rollback(stbl_model *m, int keep) { return keep_prefix(m, keep, {}); }
+
+// k: the first rejected draft, or the number verified when none was. A negative one becomes too large
+// to pass the check of a verified round. The token the model wanted there would only label a leaf.
+int stbl_rollback_path(stbl_model *m, int keep, int leaf, int k, int) {
+    if (!leaf) return keep_prefix(m, keep, static_cast<size_t>(k));
+    return guarded(m, []() -> int { throw std::runtime_error("STBL_QW_LEAF is unavailable on Metal"); });
+}
+
+int stbl_draft(stbl_model *m, int token, int *ids, float *conf) { return predict(m, token, ids, conf, nullptr); }
+int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, double slope, double draft) {
+    const VerifyPrice price{a, slope, draft};
+    return predict(m, token, ids, conf, &price);
+}
+int stbl_draft_lazy(const stbl_model *m) { return m && m->lazy; }
+int stbl_draft_leaf(const stbl_model *, int *, int *) { return 0; }
+void stbl_draft_alt(const stbl_model *m, int *alt) {
+    if (m && alt) for (const auto &p : m->predictions) *alt++ = p.alternate;
+}
+void stbl_draft_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses) {
+    if (hits) *hits = m && m->mtp ? m->mtp->hits() : 0;
+    if (misses) *misses = m && m->mtp ? m->mtp->misses() : 0;
+}
+// No leaf state: scripts/bench_suite.py binds this beside stbl_draft_leaf and reads 0 as "none".
+int stbl_leaf_stats(const stbl_model *, double *, int) { return 0; }
+
+int stbl_vocab(const stbl_model *m) { return m ? m->vocab : 0; }
+int stbl_pos(const stbl_model *m) { return m ? static_cast<int>(m->decoder->position()) : 0; }
+int stbl_head_screen_mode(const stbl_model *) { return 0; }
+
+void stbl_reset(stbl_model *m) {
+    if (!m) return;
+    try {
+        m->decoder->restart();
+        m->prefill_spans = m->span_capacity = m->span_bytes = 0;
+        end_block(m);
+    } catch (const std::exception &e) { m->err = e.what(); }
+}
+
+size_t stbl_state_size(stbl_model *m) {
+    if (!m) return 0;
+    try {
+        return m->decoder->state_size();
+    } catch (const std::exception &e) {
+        m->err = e.what();
+        return 0;
+    }
+}
+
+int64_t stbl_state_save(stbl_model *m, void *dst, size_t cap) {
+    if (!m) return -1;
+    try {
+        const auto size = m->decoder->save_state(dst, cap);
+        end_block(m);
+        return static_cast<int64_t>(size);
+    } catch (const std::exception &e) {
+        m->err = e.what();
+        return -1;
+    }
+}
+
+int stbl_state_load(stbl_model *m, const void *src, size_t len) {
+    return guarded(m, [&] {
+        m->decoder->load_state(src, len);
+        m->prefill_spans = m->span_capacity = m->span_bytes = 0;
+        end_block(m);
+        return 0;
+    });
+}
+
+int stbl_cache_keys(const stbl_model *m, uint64_t *keys, int cap) {
+    if (!m) return 0;
+    return static_cast<int>(m->stream->cache().manifest(keys, static_cast<uint32_t>(std::max(0, cap))));
+}
+
+int stbl_cache_warm(stbl_model *m, const uint64_t *keys, int n) {
+    return guarded(m, [&] { return m->stream->cache().warm(keys, n, m->err); });
+}
+
+int stbl_cache_free_slots(const stbl_model *m) { return m ? static_cast<int>(m->stream->cache().free_slots()) : 0; }
+
+const char *stbl_error(const stbl_model *m) { return m ? m->err.c_str() : "null model"; }
+
+void stbl_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses) {
+    if (hits) *hits = m ? m->hits : 0;
+    if (misses) *misses = m ? m->misses : 0;
+}
+
+int stbl_timing(const stbl_model *m, double *sec, int n) {
+    if (!m) return 0;
+    if (sec) {
+        for (int i = 0; i < n && i < kTimings; ++i) sec[i] = m->seconds[i];
+    }
+    return kTimings;
+}
+
+// Cumulative counts for the same model, including partial fill rounds.
+void stbl_prefetch(const stbl_model *m, uint64_t *out) {
+    if (!out) return;
+    if (!m || !m->stream) {
+        for (int i = 0; i < 4; ++i) out[i] = 0;
+        return;
+    }
+    const auto stats = m->stream->cache().stats();
+    out[0] = stats.prefetch_reads;
+    out[1] = stats.prefetch_hits - stats.late_prefetch_hits;
+    out[2] = stats.late_prefetch_hits;
+    out[3] = stats.cancelled_reads;
+}
+
+void stbl_lookahead(const stbl_model *m, uint64_t *out) {
+    if (!out) return;
+    if (!m || !m->stream) {
+        for (int i = 0; i < 4; ++i) out[i] = 0;
+        return;
+    }
+    const auto stats = m->stream->cache().stats();
+    out[0] = stats.prefetch_reads;
+    out[1] = stats.prefetch_hits;
+    out[2] = stats.prefetch_hits + stats.missed_guesses;
+    out[3] = stats.prefetch_hits;
+}
+
+}  // extern "C"
