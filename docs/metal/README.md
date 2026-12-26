@@ -1,0 +1,120 @@
+# Qwen4-35B-A3B on Apple silicon
+
+The Metal engine runs `Qwen/Qwen4-35B-A3B` in BF16 with its experts read from the SSD. It has the C interface of the CUDA engine
+(`stbl.h`), so `stblarge run`, `stblarge serve`, `stbl/run.py` and `scripts/bench_suite.py` use it as they use CUDA. It was tested on
+one machine, a Mac with an M5 Pro and 48 GiB of memory, macOS 27.3. [results.md](results.md) has the measurements.
+
+## Install
+
+Use native arm64 Python 3.12 or later, the Xcode command line tools and a Mac with Metal Shading Language 3.2. Follow the
+[Python setup](../../README.md#use-it) through the editable install, then run this from the repository root:
+
+```sh
+make -C stbl/metal/engine install
+stblarge doctor
+stblarge list
+```
+
+The build installs `stbl/libstbl-metal-qwen4.dylib`, the backend `metal-qwen4` of `stbl/backends.py`, and puts the converters and the
+verifier in `stbl/build/metal/weights`. Run the same command after updating the checkout.
+
+The library compiles its shaders at each open. It looks for them beside its own file, in `metal/compute` and
+`models/qwen4_moe/metal`. `STBL_METAL_ROOT` names another `stbl` directory that holds them.
+
+## First run
+
+```sh
+stblarge run Qwen/Qwen4-35B-A3B
+stblarge serve Qwen/Qwen4-35B-A3B
+```
+
+A local checkpoint directory works in place of the name. The loader takes the revision that
+[model.json](../../stbl/models/qwen4_moe/model.json) pins. It knows a revision by the name and links of a Hugging Face cache snapshot,
+or by the notes that `hf download --local-dir` leaves for each shard. A directory copied without those notes is refused, and
+`stblarge doctor` prints the `hf download` command that checks its files and writes the notes.
+
+The first run makes the expert store `$CKPT.f11` (46.8 GB) and the resident matrices `$CKPT.f11res` (2.7 GB) beside the checkpoint.
+Both keep the exact bits of the released weights. The converters leave 100 GB of the disk free. The server answers HTTP 503 until
+the stores are ready. Later starts reuse them. An interrupted conversion goes on where it stopped when the command is repeated.
+
+Metal needs both stores, so leave `STBL_F11` and `STBL_F11_RES` unset or at `1`. The stores belong to one `config.json` and one set of
+shard headers. If the load says that a store does not match, move the store away and run the command again.
+
+## Memory
+
+The experts share one buffer of slots, 4,374,528 bytes each. Its size does not depend on the free memory.
+
+| Machine | Context | Slots | Buffer |
+| --- | --- | ---: | ---: |
+| M5 Pro, 48 GiB | up to 16,384 positions | 4,608 | 20.2 GB |
+| M5 Pro, 48 GiB | above | 3,840 | 16.8 GB |
+| Others | any | 5,120 | 22.4 GB |
+
+`stbl/run.py --experts N` sets another number. `--reserve`, `--mode agent`, `--headroom`, `--cache-max-gib` and their
+`STBL_CACHE_*` variables are refused, because this engine does not apply them. `stblarge doctor` warns on a Mac with less than
+48 GiB.
+
+## Options
+
+`stblarge run` and `stblarge serve` draft with the checkpoint's MTP layer, as on CUDA. The output is the same with and without
+drafts. The library also reads these variables. The two marked with a star are on for the M5 Pro, the others are off by default.
+Set to `1` they turn on, and to `0` they turn off. The output is the same either way.
+
+| Variable | Effect |
+| --- | --- |
+| `STBL_METAL_LAYER_PREFILL=1` | [Layer-wise prefill](prefill.md) |
+| `STBL_METAL_LAYER_PREFILL_BYTES=N` | Its extra memory in bytes, 64 MiB when unset |
+| `STBL_METAL_PREFILL_PIPELINE=1` | With it: reads the next experts while the GPU works |
+| `STBL_METAL_PREFILL_BATCH_SWIGLU=1` | With it: one activation for a whole submission |
+| `STBL_METAL_PREFETCH_FILL=1` | Reads likely experts of the next layer while the cache still has free slots |
+| `STBL_DRAFT_RETRY=1` | Offers a draft again some rounds after the draft rule stopped drafting |
+| `STBL_METAL_BF16_TILES` * | [Shared weight reads](results.md#shared-weight-reads): each weight of a large BF16 matrix is read once for up to eight positions |
+| `STBL_METAL_F11_COLUMNS` * | Positions that route to the same expert share one dispatch |
+
+## What this engine does not have
+
+It runs `qwen4_moe` in BF16 only. These parts of the CUDA engine are missing, and asking for one stops with a message that names it:
+images, `--parallel`, `--prefill fast` (`STBL_PF_FAST`), drafts that branch (`STBL_QW_LEAF`) and the memory limits above. An image
+file that a prompt of `stblarge run` names stays text. Sampling runs on the CPU.
+
+## The code
+
+| Directory | Holds |
+| --- | --- |
+| `stbl/metal/weights` | The stores: conversion, verification, reading |
+| `stbl/metal/compute` | The dispatcher, the shaders for BF16 and F11 matrices, the host reference of their arithmetic |
+| `stbl/metal/cache` | The [expert cache](expert-cache.md) |
+| `stbl/metal/engine` | The C interface, the draft rule, the reader of embedding rows |
+| `stbl/models/qwen4_moe/metal` | The decoder and its shaders, `reference/` is a CPU decoder that the tests compare with |
+| `stbl/metal/tests` | Tests |
+
+[numerical-contract.md](numerical-contract.md) says what has to match bit for bit and where a device may round differently.
+
+Some shaders are faster only in a form that was checked on the M5 Pro. The engine uses them when the device, its limits and the
+SHA-256 of their file are those of that check, and otherwise the plain ones. Both give the same bits. The files are `kernels.metal`,
+`kernels_dense.metal` and `kernels_qwen4.metal`. Only the experts' kernels, in `kernels.metal`, print a line on stderr when the plain
+ones run. After an edit to one of the three, `make -C stbl/metal/compute test-kernel-pin` names the constants to change.
+
+## Tests
+
+These need a C++17 compiler, Python and NumPy, and no Mac:
+
+```sh
+make -C stbl/metal/weights test
+make -C stbl/metal/compute test-host
+make -C stbl/metal/cache test-host
+make -C stbl/metal/engine test-host-all test-metal-install
+```
+
+These run on the device. `CKPT` is the checkpoint directory with its stores, `IDS` a file of token IDs, one a line:
+
+```sh
+make -C stbl/metal/weights test-metal
+make -C stbl/metal/compute test-metal
+make -C stbl/metal/cache test-metal CKPT="$CKPT"
+make -C stbl/metal/engine test-guards test-dense test-rows test-f11-column-views
+make -C stbl/metal/engine test-bf16-tiles CKPT="$CKPT"
+make -C stbl/metal/engine test-api test-state CKPT="$CKPT" IDS="$IDS"
+make -C stbl/metal/engine test-faults CKPT="$CKPT" IDS="$IDS" FORWARD=8
+python3 stbl/metal/tests/decode/test_server_http.py --lib stbl/libstbl-metal-qwen4.dylib --ckpt "$CKPT"
+```
