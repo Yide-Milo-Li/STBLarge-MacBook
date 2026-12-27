@@ -61,7 +61,7 @@ After loading the main weights, Metal estimates available memory from free and f
 remaining decoder buffers (including the full context and any draft layer), the engine's headroom (4 GiB plus 4 KiB
 per context position), the requested reserve and any session budget. It fits whole slots into what remains, up to
 the default above. A small reserve can leave the slot count unchanged. A smaller cache can mean more SSD reads.
-If even the [minimum set of slots](expert-cache.md) will not fit, startup fails with the required count.
+If even the [minimum set of slots](expert-cache.md#capacity) will not fit, startup fails with the required count.
 
 The engine reports the budget and slot count at startup. It does not resize the cache later or guarantee that macOS
 will keep that much memory free. Other applications and temporary allocations can still cause swapping.
@@ -72,7 +72,8 @@ will keep that much memory free. Other applications and temporary allocations ca
   also caps the slot buffer. When only a cap is supplied, `serve` uses its usual agent headroom.
 - The corresponding variables are `STBL_CACHE_HEADROOM_GIB` and `STBL_CACHE_MAX_GIB`. With limits active,
   interactive chat and the server also budget 2 GiB for sessions by default (`serve --session-budget-gib`).
-  `STBL_CACHE_RESERVE_GIB` overrides that session allowance.
+  `STBL_CACHE_RESERVE_GIB` overrides that session allowance. Use finite, nonnegative values for all budgets,
+  including `--session-budget-gib` when no other limit is set.
 - A positive `stbl/run.py --experts N` fixes the slot count and takes precedence over automatic limits.
   Rebuild an older Metal library before using limits. Without them, older builds still work.
 
@@ -139,4 +140,5 @@ make -C stbl/metal/engine test-bf16-tiles CKPT="$CKPT"
 make -C stbl/metal/engine test-api test-state CKPT="$CKPT" IDS="$IDS"
 make -C stbl/metal/engine test-faults CKPT="$CKPT" IDS="$IDS" FORWARD=8
 python3 stbl/metal/tests/decode/test_server_http.py --lib stbl/libstbl-metal-qwen4.dylib --ckpt "$CKPT"
+python3 stbl/metal/tests/decode/test_server_http.py --lib stbl/libstbl-metal-qwen4.dylib --ckpt "$CKPT" --reserve 4
 ```

@@ -15,6 +15,24 @@ namespace weights = stbl::metal::weights;
 namespace cache = stbl::metal::cache;
 namespace engine = stbl::metal::engine;
 
+namespace stbl::models::qwen4_moe::metal {
+struct DecoderFaultTest {
+    static uint64_t resident_bytes(const DecodeWeights &weights) {
+        uint64_t bytes = 0;
+        for (const auto &entry : weights.resident) bytes += entry.second.bytes();
+        return bytes;
+    }
+
+    static uint64_t allocated(const Qwen4Decoder &d) {
+        return resident_bytes(d.weights_) + d.residents_.bytes() + d.work_.bytes() + d.state_.bytes() + d.logits_.bytes();
+    }
+
+    static uint64_t allocated(const MtpDecoder &d) {
+        return allocated(d.layer_) + d.carry_.size() * sizeof(uint16_t);
+    }
+};
+}  // namespace stbl::models::qwen4_moe::metal
+
 namespace {
 
 void require(bool ok, const std::string &why) {
@@ -519,7 +537,25 @@ int main(int argc, char **argv) try {
     options.context = s.vocab == 4096 ? 136 : 13;
     cache::FaultSource faults;
     options.row_fault_source = &faults;
+    const uint64_t staged_bytes = DecoderFaultTest::resident_bytes(staged);
     require(Qwen4Decoder::open(*d, *store, *stream, std::move(staged), options, main, why), why);
+
+    // The budget starts after staging. Compare the net increase, including the padding
+    // added when the decoder replaces the separate MoE tensors with packed residents.
+    for (uint32_t drafts : {0u, 1u, 7u}) {
+        uint64_t budget = 0;
+        require(decoder_budget_bytes(*d, s, options, config.forward_width, drafts, budget, why), why);
+        uint64_t actual = DecoderFaultTest::allocated(*main) - staged_bytes;
+        if (drafts) {
+            reference::MtpConfig cfg;
+            cfg.drafts = drafts;
+            MtpDecoder head(*main, *store, cfg);
+            actual += DecoderFaultTest::allocated(head);
+        }
+        require(budget == actual, "decoder budget with " + std::to_string(drafts) + " drafts: expected " +
+                                  std::to_string(actual) + " bytes, got " + std::to_string(budget));
+    }
+
     auto source = reference::open_checkpoint(dir, why);
     require(bool(source), why);
     for (bool per_stream : {false, true}) check_head(*main, *store, *source, per_stream);

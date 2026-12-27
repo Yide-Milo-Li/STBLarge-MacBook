@@ -49,11 +49,25 @@ uint64_t span_limit() {
     return bytes;
 }
 
+PrefillStorage plan_span(const ModelShape &s, RoutedShape one, uint32_t count, uint64_t budget) {
+    ComputeError err;
+    one.top_k = 1;
+    RoutedScratchLayout rank;
+    if (!routed_scratch_layout(one, kRoutedTraceNone, rank, err)) throw std::runtime_error(err.format());
+    const char *flag = std::getenv("STBL_METAL_PREFILL_BATCH_SWIGLU");
+    return prefill_storage(s, rank, count, budget, flag && !std::strcmp(flag, "1"));
+}
+
 }  // namespace
 
 uint64_t layer_prefill_budget() {
     const char *flag = std::getenv("STBL_METAL_LAYER_PREFILL");
     return flag && !std::strcmp(flag, "1") ? span_limit() : 0;
+}
+
+uint64_t layer_prefill_max_bytes(const ModelShape &s, RoutedShape routed, uint32_t context) {
+    const uint64_t limit = layer_prefill_budget();
+    return limit && context > kForwardWidth ? plan_span(s, routed, context, limit).max_bytes : 0;
 }
 
 void check_layer_prefill_switches() {
@@ -112,12 +126,7 @@ bool LayerPrefill::reserve(uint32_t count, uint64_t budget) {
     if (!pool || count <= kForwardWidth || d.stream_.config().forward_width != kForwardWidth ||
         d.config_.moe_trace || d.config_.lookahead || d.guess_) return false;
     ComputeError err;
-    auto one = d.moe_shape().routed;
-    one.top_k = 1;
-    RoutedScratchLayout rank;
-    if (!routed_scratch_layout(one, kRoutedTraceNone, rank, err)) throw std::runtime_error(err.format());
-    const char *flag = std::getenv("STBL_METAL_PREFILL_BATCH_SWIGLU");
-    storage = prefill_storage(s, rank, count, budget, flag && !std::strcmp(flag, "1"));
+    storage = plan_span(s, d.moe_shape().routed, count, budget);
     capacity = storage.capacity;
     if (!capacity) return false;
     uint64_t bytes = 0;

@@ -283,7 +283,8 @@ def metal_doctor(d):
         small = size < 48 << 30
         d.add("warn" if small else "ok", "memory", f"{size / 2**30:.0f} GiB. The Metal engine was tested with 48 GiB. Its expert cache is one "
               "buffer of up to 22.4 GB, and the resident weights and the context need memory beside it",
-              "with less, the engine may not open or may swap. Use --reserve GIB to limit its cache at startup" if small else None)
+              "with less, the engine may not open or may swap. Use --reserve GIB for automatic sizing or "
+              "stbl/run.py --experts N for a fixed slot count" if small else None)
     tools = Path(d.h.where) / "build/metal/weights"
     missing = [name for name in ("f12conv", "f12resconv", "verify") if not os.access(tools / name, os.X_OK)]
     if missing:

@@ -77,6 +77,24 @@ The `acquire` of the guessed layer settles its guesses:
 
 A caller may keep two route sets pinned at once, so `pinned_routes` defaults to 2, and the cache refuses a capacity below `top_k × pinned_routes + mtp_pins + prefetch_round`. `top_k` is the most keys one `acquire` takes. `ExpertStream` sets it to the model's top-k times the positions of a forward, 64 for the engine library's eight. `mtp_pins` is zero unless the stream includes the draft layer, which then reserves the model's top-k slots for a draft lease held beside the main routes.
 
+The Qwen4 Metal library needs at least 128 slots, 136 with the draft layer. Prefetch on fill adds eight to either minimum.
+For [explicit limits](README.md#memory), the clients call `stbl_metal_open_with_limits`, which takes the same arguments as
+`stbl_open`. Older clients can set CUDA's server defaults even on a Mac, so the original entry point ignores those variables.
+Both entry points honor a positive fixed slot count.
+
+The budgeted path samples free pages plus pageable file-backed pages after staging the main weights. It counts speculative
+pages once and excludes anonymous pages that would need compression or swap. It subtracts buffers still to be allocated,
+including the expert exception list, decoder state and workspaces, MTP weights and any layer-wise prefill allowance.
+The latter is bounded by the storage for one full context. With automatic limits active, an environment change
+after open cannot enlarge the prefill span beyond the allowance counted at startup.
+It then deducts headroom and the host session allowance. The resulting slot buffer also has to fit the device's buffer
+limit, the requested cache maximum and the default capacity. Rounding down to whole slots keeps the buffer within budget.
+
+For diagnostics, `stbl_metal_cache_budget(model, uint64_t *out, size_t n)` returns 8 for an open model and writes up to
+`n` values in order. They are available bytes, pending bytes, headroom including the requested reserve, session allowance,
+bytes per slot, selected slots, minimum slots and the user cap in bytes (zero if unset). Without automatic limits only
+the three slot fields are set. The values describe the decision at open, even after the cache fills.
+
 Only LRU is implemented. The eviction order sits behind [EvictionPolicy](../../stbl/metal/cache/eviction.h).
 
 ## Metal side

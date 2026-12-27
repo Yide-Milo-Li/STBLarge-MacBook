@@ -249,6 +249,10 @@ class MetalInstall(unittest.TestCase):
                              {"STBL_CACHE_HEADROOM_GIB": "8.0", "STBL_CACHE_MAX_GIB": "20.0", "STBL_CACHE_RESERVE_GIB": "2.0"})
             for flag in ("--reserve", "--headroom", "--cache-max-gib", "--session-budget-gib"):
                 with self.subTest(flag=flag):
+                    if flag == "--reserve":
+                        self.assertEqual(client("serve", flag, "-1"), "2")
+                    else:
+                        self.assertIn("must be", client("serve", flag, "-1"))
                     self.assertIn("must be", client("serve", flag, "1e100"))
                     self.assertEqual(client("serve", flag, "1e-325"), "2")  # argparse rejects underflow
                     self.assertIsInstance(client("serve", flag, "0e9"), dict)

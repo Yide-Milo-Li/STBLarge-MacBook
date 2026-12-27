@@ -12,6 +12,7 @@ namespace stbl::models::qwen4_moe::metal {
 // covers the span and the scheduler tables live during expert execution.
 struct PrefillStorage {
     uint64_t rank_stride = 0, down_offset = 0, workspace_bytes = 0;
+    uint64_t max_bytes = 0;  // Upper bound for any prompt of at most count positions.
     uint32_t capacity = 0;
 };
 
@@ -34,10 +35,13 @@ inline PrefillStorage prefill_storage(const ModelShape &s, const RoutedScratchLa
     p.capacity = static_cast<uint32_t>(std::min<uint64_t>(count, (budget - fixed) / stride));
     // All projection strides are multiples of 16. Only these two fields
     // can require padding, and only on a partial final tile.
-    if (packed && p.capacity == count) {
-        const auto padding = [count](uint64_t width) { return (16 - width * count % 16) % 16; };
-        if (padding(inj) + padding(gate) > budget - fixed - stride * count) --p.capacity;
-    }
+    const auto padding = [count](uint64_t width) { return (16 - width * count % 16) % 16; };
+    const uint64_t extra = packed ? padding(inj) + padding(gate) : 0;
+    if (p.capacity == count && extra > budget - fixed - stride * count) --p.capacity;
+    // A shorter prompt can fit an unrounded final tile. Bound it before
+    // rounding the capacity for a split prompt down to a complete tile.
+    if (p.capacity > kForwardWidth)
+        p.max_bytes = p.capacity == count ? fixed + stride * count + extra : budget;
     if (p.capacity < count) p.capacity -= p.capacity % kForwardWidth;
     if (p.capacity <= kForwardWidth) p.capacity = 0;
     return p;

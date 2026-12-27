@@ -37,6 +37,12 @@ void check_storage() {
     require(control.capacity == 776 && packed.capacity == 1080 && packed.workspace_bytes == 192 * 1024 &&
             packed.rank_stride == vec && !packed.down_offset && (control.rank_stride - packed.rank_stride) * shape.top_k == 24576,
             "unexpected Qwen4 span capacity or scratch cost");
+    const auto full = prefill_storage(model, rank, 4096, 16ull << 30, false);
+    require(control.max_bytes == budget && packed.max_bytes == budget && full.max_bytes < (1ull << 29) &&
+            prefill_storage(model, rank, 4096, full.max_bytes, false).capacity == 4096 &&
+            prefill_storage(model, rank, 4096, full.max_bytes - 1, false).capacity < 4096 &&
+            !prefill_storage(model, rank, 8, budget, false).max_bytes,
+            "cache budget must use at most one full context of layer prefill storage");
     // Count the host and device allocations independently at an odd tail.
     const auto charge = [](uint64_t n) {
         const auto aligned = [](uint64_t bytes) { return (bytes + 15) & ~15ull; };
@@ -48,7 +54,8 @@ void check_storage() {
     for (uint32_t n : {9u, 16u, 17u, 63u, 64u, 65u, 776u, 1080u}) {
         auto smaller = (n - 1) / kForwardWidth * kForwardWidth;
         if (smaller <= kForwardWidth) smaller = 0;
-        require(prefill_storage(model, rank, n, charge(n), true).capacity == n &&
+        require(prefill_storage(model, rank, n, UINT64_MAX, true).max_bytes == charge(n) &&
+                prefill_storage(model, rank, n, charge(n), true).capacity == n &&
                 prefill_storage(model, rank, n, charge(n) - 1, true).capacity == smaller,
                 "incorrect packed capacity at a byte boundary");
     }

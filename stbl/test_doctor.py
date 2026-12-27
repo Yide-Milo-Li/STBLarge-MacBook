@@ -321,8 +321,9 @@ check("a 48 GiB Mac: memory ok", r["memory"]["status"] == "ok" and "48 GiB" in r
 check("Metal checks its shaders and skips CUDA calibration", r["Metal shaders"]["status"] == "ok" and "read speed" not in r, r)
 mac.mac_memory = lambda: 32 << 30
 c, r, _ = rows(mac)
-check("a 32 GiB Mac: warn, fewer experts", r["memory"]["status"] == "warn" and r["memory"]["now"].startswith("32 GiB")
-      and "--experts" in r["memory"]["fix"], r["memory"])
+check("a 32 GiB Mac: warn and offer automatic or fixed cache sizing",
+      r["memory"]["status"] == "warn" and r["memory"]["now"].startswith("32 GiB")
+      and "--reserve" in r["memory"]["fix"] and "--experts" in r["memory"]["fix"], r["memory"])
 mac.mac_memory = lambda: None
 c, r, _ = rows(mac)
 check("a Mac whose memory cannot be read: note", r["memory"]["status"] == "note", r["memory"])

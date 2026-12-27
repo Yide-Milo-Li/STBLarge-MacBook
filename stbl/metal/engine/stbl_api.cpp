@@ -80,6 +80,7 @@ struct stbl_model {
     std::unique_ptr<ExpertStream> stream;
     std::unique_ptr<Qwen4Decoder> decoder;
     stbl::metal::cache::CacheBudget budget;
+    uint64_t prefill_limit = UINT64_MAX;
     int ctx = 0;
     int vocab = 0;
     int last_positions = 0;
@@ -273,7 +274,9 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
         auto &b = m->budget;
         if (!decoder_budget_bytes(*m->disp, s, config, stream_config.forward_width, depth, b.pending, why))
             throw std::runtime_error("the decoder memory budget: " + why);
-        if (ctx > int(kForwardWidth) && !checked_add_u64(b.pending, layer_prefill_budget(), b.pending))
+        const char *dump = getenv("STBL_DUMP"), *routes = getenv("STBL_DUMP_ROUTES");
+        m->prefill_limit = (dump && *dump) || (routes && *routes) ? 0 : layer_prefill_max_bytes(s, stream_config.shape, ctx);
+        if (!checked_add_u64(b.pending, m->prefill_limit, b.pending))
             throw std::runtime_error("the layer prefill memory budget overflows uint64");
         b.available = available_memory(fixture);
     }
@@ -372,7 +375,7 @@ void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, 
         if (tokens[j] < 0 || tokens[j] >= m->vocab) throw std::runtime_error("token out of range");
     }
     const auto budget = feed == Feed::Prefill && n > int(kForwardWidth) && !m->dump && !m->dump_routes
-                            ? layer_prefill_budget() : 0;
+                            ? std::min(m->prefill_limit, layer_prefill_budget()) : 0;
     const bool verified = feed == Feed::Verify && size_t(n) == m->proposed.size() &&
                           std::equal(m->proposed.begin(), m->proposed.end(), tokens);
     m->proposed.clear();
