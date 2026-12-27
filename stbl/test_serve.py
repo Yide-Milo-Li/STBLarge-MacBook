@@ -5121,9 +5121,9 @@ def check_slot_disk(ckpt):
                 f.truncate(20)
         real = open
 
-        def full(p, mode="r", *a, **k):  # half of the state written, then the disk is full
+        def full(p, mode="r", *a, what=".state.part", **k):  # half of the file written, then the disk is full
             f = real(p, mode, *a, **k)
-            if "w" in mode and p.endswith(".state.part"):
+            if "w" in mode and p.endswith(what):
                 write = f.write
                 f = mock.MagicMock(wraps=f)
                 f.__enter__.return_value = f
@@ -5145,6 +5145,25 @@ def check_slot_disk(ckpt):
             say(f"slot_disk.{name}", c == 500 and word in r["error"]["message"] and same and ids == want[1] and n == (want[0] if name == "full" else 0) and again == 200,
                 f"{c} {(r.get('error') or {}).get('message', '')[:150]!r}, the earlier save kept, nothing left beside it {same}; then {n} tokens cached, ids equal {ids == want[1]}, save {again}")
             h.close()
+        h, m2, s, d = spilled()  # an earlier save, the conversation going on, then a save whose state is written and its record is not
+        c0, old = save(h)[0], files(d)
+        go_on(h, m2)
+        with mock.patch.object(session_files, "open", lambda *a, **k: full(*a, what=".json.part", **k), create=True):
+            c, r = save(h)
+        now = files(d)
+        back = h.post("/slots/c9?action=restore", {"filename": "a"})[0]
+        say("slot_disk.record_fails", c0 == 200 and c == 500 and back == 200 and go_on(h, m2, "c9") == want,
+            f"saves {c0}, {c} {(r.get('error') or {}).get('message', '')[:60]!r}; the earlier one: restore {back}, goes on as it did")
+        say("slot_disk.record_fails_files", now == old and sorted(now) == ["a.json", "a.state"], f"both files as they were {now == old}, {sorted(now)}")
+        h.close()
+        h, m2, s, d = spilled()  # a record that is no text: half of a surrogate pair in a message's field the model does not see
+        c0, old = save(h)[0], files(d)
+        ch = h.post("/v1/chat/completions", {"messages": [*m2[:-1], {**m2[-1], "x_note": "\ud800"}], "conversation_id": "c1", **ask})[0]
+        c, r = save(h)
+        now, back = files(d), h.post("/slots/c9?action=restore", {"filename": "a"})[0]
+        say("slot_disk.record_no_text", (c0, ch, c, back) == (200, 200, 500, 200) and now == old and go_on(h, m2, "c9") == want,
+            f"answered {ch}, save {c} {(r.get('error') or {}).get('message', '')[:60]!r}; {sorted(now)}, as they were {now == old}, restore {back}")
+        h.close()
         h, m2, s, d = spilled()
         s.disk, on = None, s.disk  # counter-example: only the engine's state and those in memory looked at
         c, r = save(h)

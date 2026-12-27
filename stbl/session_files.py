@@ -53,10 +53,16 @@ def fingerprint(ckpt, env):
 
 
 def durable_write(path, data):
-    """data (bytes, a contiguous numpy array, or a file read in blocks) to path through path.part: the file synced, renamed, then its
-    directory synced, so that after a power loss or a kernel crash path is the old file or the whole new one, not a renamed file whose
-    data never reached the disk. Written in part (a full disk), path.part is removed and path is as it was. Returns data's sha256
+    """data to path through path.part: the file synced, renamed, then its directory synced, so that after a power loss or a kernel
+    crash path is the old file or the whole new one, not a renamed file whose data never reached the disk. Returns data's sha256
     (hex). For the files kept across restarts: prefix snapshots and /slots saves."""
+    digest = write_part(path, data)
+    rename_parts(path)
+    return digest
+
+
+def write_part(path, data):
+    """data (bytes, a contiguous numpy array, or a file read in blocks) to path.part, synced (removed if that fails); its sha256 (hex)."""
     digest = hashlib.sha256()
     try:
         with open(path + ".part", "wb") as f:
@@ -65,16 +71,22 @@ def durable_write(path, data):
                 f.write(b)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(path + ".part", path)
-    except OSError:
+    except BaseException:
         remove_snapshot(path + ".part")
         raise
-    fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+    return digest.hexdigest()
+
+
+def rename_parts(*paths):
+    """Each path.part to path, one after the other, then their directory synced. A crash between two renames leaves the first file
+    new and the next one old: a save whose state does not match its checksum, which load refuses."""
+    for path in paths:
+        os.replace(path + ".part", path)
+    fd = os.open(os.path.dirname(paths[0]) or ".", os.O_RDONLY)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
-    return digest.hexdigest()
 
 
 def sha256_of(buf):
@@ -234,19 +246,24 @@ def save(eng, sess, base, record):
     if sess is not None and sess.turns and (eng.cur is sess or sess.state is not None or sess.disk):
         if eng.cur is sess or sess.state is not None:
             buf = eng.save_state() if eng.cur is sess else sess.state
-            digest, nbytes = durable_write(base + ".state", buf), int(buf.nbytes)
+            digest, nbytes = write_part(base + ".state", buf), int(buf.nbytes)
         else:  # Spill's file
             path, nbytes = sess.disk
             if not os.path.isfile(path) or os.path.getsize(path) != nbytes:
                 raise OSError("its state on disk is missing or of another size: send another request with this conversation_id, then save")
             with open(path, "rb") as f:
-                digest = durable_write(base + ".state", f)
+                digest = write_part(base + ".state", f)
         data["session"] = {"msgs": sess.msgs, "tools": sess.tools, "think": sess.think, "pending": list(sess.pending),
                            "hist": list(sess.hist), "state_bytes": nbytes, "state_sha256": digest}
         if getattr(sess, "imgs", None):  # the images among its tokens (their positions: the state holds none)
             data["session"]["imgs"] = [[s, n, key, list(grid)] for s, n, key, grid in sess.imgs]
         n = len(sess.hist)
-    durable_write(base + ".json", json.dumps(data, ensure_ascii=False).encode())
+    try:
+        write_part(base + ".json", json.dumps(data, ensure_ascii=False).encode())
+    except BaseException:
+        remove_snapshot(base + ".state.part")
+        raise
+    rename_parts(*[base + x for x in (".state", ".json") if x == ".json" or "session" in data])  # (both written by now)
     return n, nbytes
 
 
