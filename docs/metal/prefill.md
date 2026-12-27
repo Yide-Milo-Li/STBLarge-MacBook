@@ -10,22 +10,26 @@ not hold more than eight positions, the prompt runs the default way. The library
 - `STBL_METAL_PREFILL_PIPELINE=1` starts the reads of the next group of experts while the GPU works on the current one. It pins two
   groups in the cache in place of one.
 - `STBL_METAL_PREFILL_BATCH_SWIGLU=1` packs the activations of one submission into one dispatch.
+  The default budget then holds 1,080 positions.
 
 ## What it costs
 
-One prompt of 4,096 tokens on the M5 Pro with 48 GiB, drafts off. It ran with 5,120 slots, more than the engine takes there now, and
-before the [shared weight reads](results.md#shared-weight-reads), with which both ways are faster:
+The first 4,096 tokens of `lbv2-66f39aa7` on the M5 Pro with 48 GiB, drafts off, 4,096 slots, each setting twice. The numbers are the
+means of the two runs. The last two columns are the speed of the first 128 tokens after the prompt and of the 128 after those:
 
-| Setting | Prefill, tok/s |
-| --- | ---: |
-| Default | 41.33 |
-| Layer-wise, 64 MiB | 48.46 |
-| And the pipeline | 53.31 |
-| And the pipeline and one activation | 56.42 |
+| Setting | Prefill, s | Prefill, tok/s | First 128, tok/s | Next 128, tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Default | 95.2 | 43.0 | 17.7 | 18.4 |
+| Layer-wise, 64 MiB | 58.5 | 70.0 | 17.2 | 18.4 |
+| And the pipeline | 49.7 | 82.4 | 17.3 | 18.6 |
+| And the pipeline and one activation | 46.2 | 88.6 | 16.8 | 18.4 |
 
-**The last setting makes the decode that follows slower**, by 7.5% over the first 128 tokens and by 1.4% after that. Larger
-budgets do so too: with 128, 192 and 384 MiB the first 128 tokens were 11%, 17% and 21% slower. All of this is off by default. The
-pipeline was timed on this one prompt length only.
+**All three make the first 128 tokens after the prompt slower**, by 3%, 2% and 5%. After that the difference is within 1%. Larger
+budgets cost more there: with 128, 192 and 384 MiB the first 128 tokens were 11%, 17% and 21% slower. Those runs are from an earlier
+session with 5,120 slots, before the [shared weight reads](results.md#shared-weight-reads).
+
+All of this is off by default. The table is from one prompt. Longer comparisons on more prompts gave no valid result, because macOS
+compressed memory during them.
 
 `stbl_metal_prefill_stats(model, out, count)` writes up to five numbers about the last prompt: spans, positions of a full span, bytes
 of the shared buffer, cache slots, and whether the block checks ran in parallel. The first three are zero after a default prefill.

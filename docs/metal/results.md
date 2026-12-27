@@ -1,7 +1,7 @@
 # Measurements
 
 One machine: M5 Pro, 48 GiB of memory, macOS 27.3, page size 16384, AC power. `Qwen/Qwen4-35B-A3B` in BF16, greedy.
-The slot counts are the defaults of the [README](README.md#memory).
+Unless a section names another number, the slot counts are the defaults of the [README](README.md#memory).
 
 ## Output
 
@@ -34,32 +34,29 @@ run, the eager forms bring the KL at step 2 down from 0.365 to 0.044. They do no
 
 ## Speed
 
-`scripts/bench_suite.py`, its 13 samples, one cold start for each run. Drafts come from the checkpoint's MTP layer.
+`scripts/bench_suite.py`, its 13 samples, one cold start for each run, once in each mode. Drafts come from the checkpoint's MTP
+layer. The numbers are decode speeds.
 
-| Sample | Drafts off, tok/s | Drafts on, tok/s |
-| --- | ---: | ---: |
-| `c-hashtable` | 20.88 | 27.18 |
-| `py-lru` | 20.31 | 24.49 |
-| `en-story` | 23.69 | 24.18 |
-| `zh-essay` | 23.27 | 23.03 |
-| `chat` | 22.54 | 24.62 |
-| `bfcl-simple_python_0` | 20.35 | 26.32 |
-| `bfcl-multiple_0` | 17.85 | 22.99 |
-| `bfcl-parallel_0` | 20.18 | 26.97 |
-| `tau-airline-113` * | 18.88 | 21.17 |
-| `lbv2-66f39aa7` * | 17.77 | 17.82 |
-| `lbv2-66fcf2f2` * | 16.43 | 18.38 |
-| `lbw-en-98` | 23.79 | 24.16 |
-| `lbw-zh-95` | 22.86 | 22.73 |
-| Mean | 20.67 | 23.39 |
+| Sample | Drafts off, tok/s | Drafts on, tok/s | Change |
+| --- | ---: | ---: | ---: |
+| `c-hashtable` | 19.50 | 32.78 | +68% |
+| `py-lru` | 18.97 | 28.34 | +49% |
+| `en-story` | 23.08 | 25.32 | +10% |
+| `zh-essay` | 22.81 | 24.07 | +6% |
+| `chat` | 21.98 | 26.46 | +20% |
+| `bfcl-simple_python_0` | 19.37 | 31.88 | +65% |
+| `bfcl-multiple_0` | 16.01 | 25.72 | +61% |
+| `bfcl-parallel_0` | 18.73 | 31.76 | +70% |
+| `tau-airline-113` * | 18.79 | 24.50 | +30% |
+| `lbv2-66f39aa7` * | 17.63 | 21.66 | +23% |
+| `lbv2-66fcf2f2` * | 16.58 | 20.79 | +25% |
+| `lbw-en-98` | 23.10 | 25.79 | +12% |
+| `lbw-zh-95` | 22.14 | 23.82 | +8% |
+| Mean | 19.90 | 26.38 | +33% |
 
-- The three samples marked with a star need more than 16,384 positions, so they run with 3,840 slots. They were run in a
-  session of their own, twice in each mode, and the table has the first run. The second was within 2.6%.
-- The other ten ran once in each mode, with 4,608 slots.
-- macOS compressed memory during the drafts runs of `lbw-en-98` and `lbw-zh-95`, 288 and 4,172 pages. No other run in the table was
-  flagged for memory pressure or heat.
-- Drafts make most samples faster and two of them slower. The tokens are the same in all 13.
-- The table was measured before the kernels of the next section and has not been repeated with them.
+- The three samples marked with a star need more than 16,384 positions, so they run with 3,840 slots. The other ten run with 4,096.
+- Every sample gives the same tokens and the same top logits with and without drafts.
+- During the runs macOS compressed no memory, wrote no pages out and swapped nothing.
 
 ## Shared weight reads
 
@@ -68,8 +65,8 @@ A forward of two to eight positions multiplies each BF16 matrix by one input a p
 of the additions, so the bits are those of one projection a position. `selects_bf16_tiles` in
 [dense.cpp](../../stbl/metal/compute/dense.cpp) gives them the large matrices. Small ones are faster as separate dispatches.
 
-Four processes, in the order off, on, on, off (`STBL_METAL_BF16_TILES`), each with drafts and 4,608 slots, every prompt from an
-empty cache:
+Four processes, in the order off, on, on, off (`STBL_METAL_BF16_TILES`), each with drafts and 4,608 slots, the default at that
+time, every prompt from an empty cache:
 
 | Measurement | Off, both runs | On, both runs | Change |
 | --- | ---: | ---: | ---: |
@@ -96,14 +93,18 @@ seconds.
 
 | Context | Slots | Drafts | Seconds | Main experts read | Least free memory, GiB |
 | ---: | ---: | --- | ---: | ---: | ---: |
-| 16,384 | 4,608 | Off | 304.9 | 17,088 | 0.13 |
-| 16,384 | 4,608 | On | 313.1 | 17,148 | 0.12 |
+| 16,384 | 4,096 | Off | 217.7 | 52,321 | 3.00 |
+| 16,384 | 4,096 | On | 220.6 | 52,321 | 2.74 |
 | 32,768 | 3,840 | Off | 682.8 | 113,189 | 5.26 |
 | 32,768 | 3,840 | On | 686.8 | 113,604 | 4.82 |
 | 65,536 | 3,840 | Off | 2,934.2 | 247,550 | 3.99 |
 | 65,536 | 3,840 | On | 2,946.9 | 248,636 | 3.56 |
 
-All six passed, once each, and at each context both modes gave the same tokens. The least free memory depends on what else the Mac
-is doing: in an earlier session 32,768 positions with 3,840 slots passed with 0.60 GiB. 4,096 slots failed at that context in two
-sessions, so the default above 16,384 positions is lower. The server also keeps saved sessions in memory, up to 2 GiB by default,
-and these runs do not cover them.
+All six passed, once each, and at each context both modes gave the same tokens. The runs above 16,384 positions are from before the
+[shared weight reads](#shared-weight-reads), which make the prompt faster.
+
+The least free memory depends on what else the Mac is doing: in an earlier session 32,768 positions with 3,840 slots passed with
+0.60 GiB. The defaults leave room for that. With 4,608 slots a filled context of 16,384 positions passed with 0.45 GiB, but in one of
+eight shorter runs macOS compressed memory, so the default there is 4,096. 4,096 slots failed at 32,768 positions in two sessions, so
+the default above 16,384 positions is lower still. The server also keeps saved sessions in memory, up to 2 GiB by default, and these
+runs do not cover them.
