@@ -114,6 +114,10 @@ continuing. Reopen the model if a device completion was lost.
 The server's `--session-budget-gib` and `--session-disk-gib` govern saved
 conversations separately from the active ring. In tiered mode, a snapshot too
 large for the remaining memory budget can go directly to a preallocated file.
+For example, add `--session-budget-gib 0 --session-disk-gib 8` to `serve`
+to allow 8 GiB of file-backed idle states and no RAM budget for them. A
+[long session](results.md#restoring-a-saved-session) needed 1.34 GiB
+for the state alone. Import can temporarily require a second copy.
 With disk spill disabled or out of space, the server can drop an idle session.
 Keep the conversation history so it can be sent again. Explicit slot saves need
 space in the chosen save directory, including space for the old and new files

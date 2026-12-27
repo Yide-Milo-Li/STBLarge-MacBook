@@ -112,6 +112,11 @@ still. The server also keeps saved sessions in memory, up to 2 GiB by default, a
 
 ## Optional tiered KV
 
+For the Check 1 prompt with `--experts 1024`, a four-position window forced cold reads during prefill.
+Resident and tiered runs with drafts off and on matched the original engine on the prompt, the 256 generated
+IDs and every exported logit. The default-slot speed suite above belongs to the earlier resident engine.
+The available memory during these tests was too low to repeat that suite safely.
+
 These [engine probes](tiered-kv.md#repeat-the-64k-fill) used an independent sequence of survey records, an empty
 expert cache in each process, chunked prefill and no tracing. Each process filled 65,536 positions with 65,280
 input IDs and 256 more steps. Both modes used the same library and shaders. Each pair ran the 32,768-position
@@ -140,3 +145,31 @@ parallel limit. A single pair with different draft decisions cannot establish a 
 Short contexts can favor resident K/V. In a separate test with 4,096 input IDs, 256 steps, an 8,192-position
 context, 2,304 slots and drafts off, median decode speed was 11.09 tok/s resident and 10.49 tok/s with
 2,048 hot positions. Each median covers four fresh processes in two balanced sessions. All outputs matched.
+
+### Restoring a saved session
+
+An engine with 768 expert slots, drafts off and 32,768 hot positions saved the same 65,280-position prefix
+in 2.06 seconds. The named session occupied 1,443,788,836 bytes.
+Four fresh processes reopened it with 256 slots. The resident control and all three windows below reproduced
+the original state, the next 256 steps of logits and IDs and the final saved state byte for byte.
+
+Separate timing runs used the server's session code, no HTTP and no tokenization. The expert cache started
+empty and missed on all 81,920 expert lookups in each continuation. The KV file pages had just been written
+at restore. The server had zero RAM budget for idle sessions and 8 GiB of disk space for them.
+
+| Hot positions | Import and switch s | Decode tok/s | Import, switch and 256 steps s | Peak footprint MiB | Peak RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Resident | 0.70 | 4.15 | 62.45 | 9,736 | 9,513 |
+| 32,768 | 1.72 | 4.97 | 53.23 | 7,752 | 7,810 |
+| 16,384 | 1.91 | 4.95 | 53.57 | 7,431 | 7,488 |
+| 8,192 | 2.01 | 4.95 | 53.74 | 7,274 | 7,331 |
+
+Each value is a median over four processes in two balanced sessions. Times exclude opening the engine.
+All 16 timing runs passed the memory, power and thermal checks. At 32,768 hot positions, decode throughput
+rose 19.9% and peak footprint fell by 1,983 MiB. This includes the cost of importing 1.34 GiB of session
+data in RAM in the resident control. The tiered server staged it on disk. Import and switch took about
+one second longer. The 8,192-position window needed roughly twice as many logical KV reads as the
+32,768-position window. Their measured throughput differed by less than 0.5%.
+
+The largest verified full-model context here is 65,536 positions. An attempt to extend the saved prefix to
+131,072 stopped when the machine returned to interactive use. It did not complete prefill.
