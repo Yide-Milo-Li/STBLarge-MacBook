@@ -821,6 +821,8 @@ def serve(argv):
         rest.extend(["--lib", a.lib])
     if a.backend:
         rest.extend(["--backend", a.backend])
+    if a.metal_experts:
+        rest.extend(["--experts", str(a.metal_experts)])
     import serve as srv
     if "-h" in rest or "--help" in rest:  # before resolve: no download, no load
         print("usage: stblarge serve [MODEL] [--revision REV] [the serve.py options below]\n\n"
@@ -959,8 +961,9 @@ def chat(argv):
     prompt = chat_cli.prompt_of(a)  # before the load: an empty pipe is said at once
     import run
     a.lib = backends.choose(a.lib, a.backend, a.model)
+    slots = backends.metal_expert_slots(a)
     run.check_lib(a.lib, a.backend)  # before a download or a conversion
-    backends.refuse_limits(a.lib, a.backend, backends.given_limits(a.reserve, a.mode))
+    backends.refuse_limits(a.lib, a.backend, backends.given_limits(a.reserve, a.mode), "--experts N sets its size in experts")
     backends.refuse_features(a.lib, a.backend, backends.given_features(images=a.image))
     a.no_images = backends.no_images(a.lib, a.backend)
     import serve as srv
@@ -1010,7 +1013,8 @@ def chat(argv):
         term = chat_cli.TERM or sys.stderr
         tk = Ticker(lambda: f"{srv.MODEL}: loading the model ... {time.monotonic() - t0:.0f} s", out=term) if term.isatty() else None
         try:
-            eng = srv.Engine(argparse.Namespace(lib=a.lib, ctx=a.ctx, state_dir=a.state_dir, session_budget_gib=2.0,
+            eng = srv.Engine(argparse.Namespace(lib=a.lib, backend=a.backend, metal_experts=slots, ctx=a.ctx,
+                                                state_dir=a.state_dir, session_budget_gib=2.0,
                                                 max_prefixes=8, prefix_min=64, prefill_chunk_s=a.prefill_chunk_s))
         finally:
             if tk:

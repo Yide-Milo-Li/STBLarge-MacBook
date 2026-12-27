@@ -50,7 +50,9 @@ The experts share one buffer of slots, 4,374,528 bytes each. Its size does not d
 | M5 Pro, 48 GiB | above | 3,840 | 16.8 GB |
 | Others | any | 5,120 | 22.4 GB |
 
-`stbl/run.py --experts N` sets another number. `--reserve`, `--mode agent`, `--headroom`, `--cache-max-gib` and their
+`stblarge run`, `stblarge serve` and `stbl/run.py` take `--experts N` to set the number of slots. Zero uses the table.
+Each 256 slots cost 1,068 MiB. A smaller cache can increase expert reads.
+`--reserve`, `--mode agent`, `--headroom`, `--cache-max-gib` and their
 `STBL_CACHE_*` variables are refused, because this engine does not apply them. `stblarge doctor` warns on a Mac with less than
 48 GiB.
 

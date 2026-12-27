@@ -30,6 +30,20 @@ and whether the window covers the whole context. An older Metal library cannot
 honor an explicit window or trace request. To disable tiering, unset
 `STBL_METAL_KV_HOT` and reopen the model.
 
+If the machine still compresses memory, the expert cache is a separate
+control. On the 48 GiB M5 Pro, reducing the default for long contexts
+from 3,840 slots to 2,304 frees 6,408 MiB of buffer space. More expert
+misses can slow both prefill and decode. Use the same count for both
+arms of a KV comparison. Omit `--experts` or use zero for the default.
+These commands use an existing local checkpoint and the Python entry
+point in this checkout. Run one at a time. For `serve`, put the checkpoint
+before `--ctx` and `--port`.
+
+```sh
+STBL_METAL_KV_HOT=32768 python3 -B -m stbl.cli run "$CKPT" --ctx 65536 --experts 2304
+STBL_METAL_KV_HOT=32768 python3 -B -m stbl.cli serve "$CKPT" --ctx 65536 --experts 2304
+```
+
 ## What stays in memory
 
 Qwen4-35B-A3B has ten QSA layers and one extra QSA layer when drafting. Each layer
@@ -68,6 +82,12 @@ require room for both generations. The space check at open covers one active
 spill. Other writers, including the server's idle sessions, can still fill the
 volume. Leave room for both or set `STBL_METAL_KV_DIR` on a separate volume.
 
+Nearby queries often read the same groups. On macOS the temporary files
+use the filesystem cache with read-ahead disabled. The system can reclaim
+cached pages. A smaller Metal allocation can reduce physical footprint
+without reducing peak RSS or freeing the same amount of system memory.
+Check compression, pageouts and swap activity across the whole run.
+
 The indexer still scores the complete prefix. Equal scores keep the earlier
 group. The decoder reads the union of the selected cold groups once per layer
 and forward and keeps the original logical masks for each query. Block zero,
@@ -76,6 +96,12 @@ points stay the same. Draft extensions reuse the anchor's selection and its stag
 cold rows. A new draft, another layer or a restored session gathers its own rows.
 Only accepted rows can enter the file. A small window can move selection to the host at
 positions where the resident path uses a single GPU submission.
+
+After the first eviction, the main decoder on the M5 Pro can reuse the
+parallel QSA workspace. It computes logits and value products by block
+and reduces them in the original order, even beyond 32,768 positions.
+The draft layer, other devices and runs without enough workspace use
+the serial kernel for gathered rows.
 
 The portable Metal session image still contains all live rows in logical order.
 It is independent of the window and the lifetime of the temporary files. A load
@@ -136,11 +162,15 @@ at the same context length.
 
 For a fixed-length engine probe use the same training IDs, context, slot count
 and draft mode in separate processes with `--hot 0` and the candidate window.
+The probe's `--capacity` sets the expert count that the clients call `--experts`.
 The example needs at least 4,096 input IDs and a fresh output path.
 
 ```sh
-python3 -B "$tests/kv_probe.py" --lib "$lib" --ckpt "$CKPT" --ids "$IDS" \
-    --context 8192 --prompt 4096 --tokens 256 --hot 2048 --drafts 1 --out tiered.json
+for hot in 0 2048; do
+    python3 -B "$tests/kv_probe.py" --lib "$lib" --ckpt "$CKPT" --ids "$IDS" \
+        --context 8192 --prompt 4096 --tokens 256 --hot "$hot" --capacity 2304 --drafts 0 \
+        --out "kv-$hot.json" || exit 1
+done
 ```
 
 Compare token hashes and effective slots before using the times. Check the

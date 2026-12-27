@@ -928,6 +928,7 @@ class Engine:
     tok_chars, tok_bytes = 0, 0.0  # tokenizer_bounds (the server's load sets them; 0, as in the terminal: no bound)
 
     def __init__(self, a):
+        slots = backends.metal_expert_slots(a)
         self.E, self.tok = model_registry.Format(CKPT), Tok(CKPT)  # the model's chat format
         self.ids_lock = threading.Lock()  # native(): the model's own id encoder, one call at a time
         self.ckpt_path = CKPT  # the model a saved session (session_files.py) belongs to
@@ -1003,7 +1004,7 @@ class Engine:
 
         def load():
             t0 = time.time()
-            m = lib.stbl_open(CKPT.encode(), a.ctx, 0, err, 512)
+            m = lib.stbl_open(CKPT.encode(), a.ctx, slots, err, 512)
             if not m:
                 sys.exit(f"stbl: {err.value.decode()}")
             self.load_s = time.time() - t0
@@ -3682,8 +3683,9 @@ def main(prepare=None):
     Handler.resp_store, Handler.strict_tools = responses_api.Store(a.responses_store), a.responses_strict_tools
     Handler.slot_dir = a.slot_save_path
     a.lib = backends.choose(a.lib, a.backend, a.model)
+    backends.metal_expert_slots(a)
     run.check_lib(a.lib, a.backend)  # before the port opens and anything is fetched
-    backends.refuse_limits(a.lib, a.backend, limits)
+    backends.refuse_limits(a.lib, a.backend, limits, "--experts N sets its size in experts")
     backends.refuse_features(a.lib, a.backend, features)
     run.raise_memlock()  # before any thread (stblarge serve: done already)
     Handler.trim = give_back()  # after noswap, which may run this process again

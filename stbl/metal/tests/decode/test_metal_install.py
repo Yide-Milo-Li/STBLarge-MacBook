@@ -49,11 +49,14 @@ def small_converters():
 
 def load_child():
     import serve
+    slots = int(sys.argv[sys.argv.index("--experts") + 1]) if "--experts" in sys.argv else 0
 
     def opened(args):
         path = os.environ["STBL_OFFICIAL"]
         if serve.CKPT != path or not all(Path(path + name).is_file() for name in (".f11/f11.manifest", ".f11res/res.manifest")):
             os._exit(10)
+        if args.metal_experts != slots:
+            os._exit(11)
         os._exit(0)  # Also ends the server's main thread after a successful prepare.
 
     sys.argv.pop(1)
@@ -219,6 +222,9 @@ class MetalInstall(unittest.TestCase):
                 with self.subTest(client=name, args=args):
                     self.assertIn(f"not supported on Metal: {named}. Leave it out (nothing was downloaded", client(name, *args))
             for name in ("run", "serve"):
+                self.assertIsInstance(client(name, "--experts", "2304"), dict)
+                for count in ("-1", "2147483648", "4294967296"):
+                    self.assertIn("--experts", client(name, "--experts", count))
                 for variable, value in (("STBL_PF_FAST", "2"), ("STBL_QW_LEAF", "1")):
                     with self.subTest(client=name, variable=variable), patch.dict(os.environ, {variable: value}):
                         self.assertIn(f"not supported on Metal: {variable}={value}.", client(name))
@@ -232,6 +238,8 @@ class MetalInstall(unittest.TestCase):
 
             self.cuda.touch()
             with patch.object(backends, "SYSTEM", "Linux"):
+                for name in ("run", "serve"):
+                    self.assertIn("--experts", client(name, "--experts", "2304"))
                 for name, args, _ in features:
                     self.assertIsInstance(client(name, *args), dict)
                 self.assertEqual(client("serve", "--headroom", "6", "--reserve", "2", "--cache-max-gib", "20"),
@@ -326,9 +334,11 @@ class MetalInstall(unittest.TestCase):
         for sub, extra in (("run", ["-p", "hello"]), ("serve", ["--port", "0"])):
             path = self.root / (sub + " model")
             shutil.copytree(self.ckpt, path)
-            args = [sys.executable, "-B", str(Path(__file__).resolve()), "--load", sub, "--lib", str(self.lib),
-                    str(path) + "/", *extra]
             for reload in (False, True):
+                # The serve wrapper must consume the count before parsing the positional model.
+                slots = ["--experts", "2304"] if reload else []
+                args = [sys.executable, "-B", str(Path(__file__).resolve()), "--load", sub, "--lib", str(self.lib),
+                        *slots, str(path) + "/", *extra]
                 result = subprocess.run(args, env=dict(os.environ, STBL_OFFICIAL=str(path)), timeout=60,
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr[-1500:])

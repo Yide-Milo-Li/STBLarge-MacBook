@@ -54,9 +54,10 @@ class TieredSessions(unittest.TestCase):
         self.first = [fake.SYS, user("A long question. " * 12)]
         self.other = [fake.SYS, user("A different conversation.")]
 
-    def engine(self, budget=0, disk=1 << 20, hot="4", metal=True, prefix=1000000, marks=False, name="state"):
+    def engine(self, budget=0, disk=1 << 20, hot="4", metal=True, prefix=1000000, marks=False, name="state", slots=0):
         a = SimpleNamespace(lib=self.lib, ctx=4096, state_dir=str(self.root / name), session_budget_gib=budget / serve.GiB,
-                            session_disk_gib=disk / serve.GiB, max_prefixes=8, prefix_min=prefix, message_checkpoints=marks)
+                            session_disk_gib=disk / serve.GiB, max_prefixes=8, prefix_min=prefix, message_checkpoints=marks,
+                            metal_experts=slots)
         lib = fake.FakeLib(fake.Model())
         lib.stbl_metal_kv_stats = lambda *args: 0
         with mock.patch.object(ctypes, "CDLL", return_value=fake.LibProxy(lib)), \
@@ -76,6 +77,26 @@ class TieredSessions(unittest.TestCase):
 
     def reference(self, messages):
         return ask(self.engine(budget=1 << 20, disk=0, hot="0", name="reference"), messages)[0]
+
+    def test_expert_slots_reach_the_native_open(self):
+        with mock.patch.object(fake.FakeLib, "stbl_open", autospec=True, return_value=1) as opened:
+            for hot in ("0", "4"):
+                for count in (0, 2304):
+                    opened.reset_mock()
+                    self.engine(hot=hot, slots=count, disk=0)
+                    self.assertEqual([call.args[3] for call in opened.call_args_list], [count])
+                    # A first run that measures the verify table closes the model and opens it again.
+                    opened.reset_mock()
+                    with mock.patch.object(serve, "first_run", lambda lib, m, tok, ckpt, load: load()):
+                        self.engine(hot=hot, slots=count, disk=0)
+                    self.assertEqual([call.args[3] for call in opened.call_args_list], [count, count])
+            opened.reset_mock()
+            for count in (-1, 1 << 31, 1 << 32):
+                with self.assertRaisesRegex(SystemExit, "--experts"):
+                    self.engine(slots=count)
+            with self.assertRaisesRegex(SystemExit, "--experts"):
+                self.engine(metal=False, slots=2304)
+            opened.assert_not_called()
 
     def test_gate_and_fingerprint(self):
         for hot in ("-4", "1", "6", "4.0", "4x", "00", str((1 << 30) + 4), "5" * 5000):

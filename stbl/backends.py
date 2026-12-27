@@ -283,7 +283,7 @@ def metal_doctor(d):
         small = size < 48 << 30
         d.add("warn" if small else "ok", "memory", f"{size / 2**30:.0f} GiB. The Metal engine was tested with 48 GiB. Its expert cache is one "
               "buffer of up to 22.4 GB, and the resident weights and the context need memory beside it",
-              "with less, the engine may not open or may swap: stbl/run.py --experts N holds fewer experts" if small else None)
+              "with less, the engine may not open or may swap. Use --experts N with stblarge run or serve to reduce the cache" if small else None)
     tools = Path(d.h.where) / "build/metal/weights"
     missing = [name for name in ("f12conv", "f12resconv", "verify") if not os.access(tools / name, os.X_OK)]
     if missing:
@@ -478,10 +478,22 @@ def pick(lib=None, backend=None, model=None, env=None, where=None, system=None, 
 
 
 def add_args(ap):
-    """run's and serve's --lib and --backend."""
+    """Engine options shared by run and serve."""
     ap.add_argument("--lib", metavar="SO", help="the engine library to load (default: the one this machine uses, stbl/backends.py)")
     ap.add_argument("--backend", metavar="NAME", help=f"the engine library of this backend ({', '.join(b['name'] for b in BACKENDS)}): "
                     "it, or a stop that says why (default: STBL_BACKEND, else the one built for this machine's device)")
+    ap.add_argument("--experts", dest="metal_experts", type=int, default=0, metavar="N",
+                    help="Metal expert cache slots (0 uses the device and context default). Fewer slots can increase SSD reads.")
+
+
+def metal_expert_slots(a):
+    """Check the explicit slot count before a fetch and before conversion to stbl_open's signed int."""
+    count = getattr(a, "metal_experts", 0)
+    if not isinstance(count, int) or not 0 <= count < 1 << 31:
+        sys.exit("stblarge: --experts must be between 0 and 2147483647")
+    if count and row_of(a.lib, getattr(a, "backend", None)) is not METAL:
+        sys.exit("stblarge: --experts is available on Metal only")
+    return count
 
 
 def choose(lib=None, backend=None, model=None):
