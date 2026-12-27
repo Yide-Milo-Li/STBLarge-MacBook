@@ -1,8 +1,9 @@
 """DeepSeek-V4.1's chat format (models/deepseek_v41/chat.py, tools.py) against the checkpoint's own encoding/encoding.py: the
 reasoning efforts as encode_messages renders them; the histories serve.py keeps a checkpoint at, each the start of its prompt and
-of every later prompt of the conversation (as text, and as ids with the checkpoint's tokenizer.json); the tool calls of a growing
-completion. Then serve.py on test_serve.py's stand-in library with this encoding: requests with each effort, Anthropic's
-output_config.effort, a conversation resumed at its history checkpoints and at a message checkpoint, streamed tool calls.
+of every later prompt of the conversation (as text, and as ids with the checkpoint's tokenizer.json); the request's tools, as
+DeepSeek's own conversion library writes them; the tool calls of a growing completion. Then serve.py on test_serve.py's stand-in
+library with this encoding: requests with each effort, Anthropic's output_config.effort, a conversation resumed at its history
+checkpoints and at a message checkpoint, streamed tool calls.
 
 No GPU, no weights, no port. Each check prints PASS / FAIL; a counter-example (the earlier code or a broken variant) must make its
 check fail ("caught"). Exit status 0 only when every check passes and every counter-example is caught.
@@ -169,6 +170,90 @@ def check_history():
     caught("history.with_generation_prompt", not chat.encode(p[:4], "thinking").startswith(gen), "the prompt's <think> is not in the next one")
     caught("history.answer_as_rendered_alone", not chat.encode(p[:4], "thinking").startswith(E.encode_messages(p[:3], thinking_mode="thinking")),
            "the answer's reasoning is dropped later")
+
+
+# ---- the tools as deepseek-recipe writes them, the conversion library DeepSeek publishes (version 0.2.0): in
+# deepseek-recipe-encoding/src/v4/mod.rs, tool_definition_json,
+#   46: fn tool_definition_json(tool: &ToolDefinition) -> serde_json::Value {
+#   47:     serde_json::json!({
+#   48:         "name": tool.name,
+#   49:         "description": tool.description.as_deref().unwrap_or_default(),
+#   50:         "parameters": tool.parameters,
+#   51:     })
+#   52: }
+# in deepseek-recipe/src/protocol/client_tools.rs, "parameters: parameters.unwrap_or_else(|| serde_json::json!({}))" (78), and in
+# deepseek-recipe-core/src/json.rs, stringify_python_style (", ", ": ", text not escaped to ASCII). What is expected is written out.
+W = '{"type": "object", "properties": {"city": {"type": "string"}}}'
+P = json.loads(W)
+D = '{"name": "f", "description": "d", "parameters": ' + W + "}"
+RECIPE = {  # case: (the request's function, its line in the prompt)
+    "three": ({"name": "f", "description": "d", "parameters": P}, D),
+    "strict_false": ({"name": "f", "description": "d", "parameters": P, "strict": False}, D),
+    "strict_first": ({"strict": False, "name": "f", "description": "d", "parameters": P}, D),
+    "other_order": ({"parameters": P, "description": "d", "name": "f"}, D),
+    "other_fields": ({"name": "f", "description": "d", "parameters": P, "cache_control": {"type": "ephemeral"}, "title": "F"}, D),
+    "no_description": ({"name": "f", "parameters": P}, '{"name": "f", "description": "", "parameters": ' + W + "}"),
+    "null_description": ({"name": "f", "description": None, "parameters": P}, '{"name": "f", "description": "", "parameters": ' + W + "}"),
+    "no_parameters": ({"name": "f", "description": "d"}, '{"name": "f", "description": "d", "parameters": {}}'),
+    "null_parameters": ({"name": "f", "description": "d", "parameters": None}, '{"name": "f", "description": "d", "parameters": {}}'),
+    "name_only": ({"name": "f"}, '{"name": "f", "description": "", "parameters": {}}'),
+    "keys_and_text": ({"name": "f", "description": 'a/b \\ "q"\n\t\x01 \u4e2d\u6587', "parameters": {"z": 1.0, "a": [True, None, 1e-05, {}, []], "type": "object"}},
+                      '{"name": "f", "description": "a/b \\\\ \\"q\\"\\n\\t\\u0001 \u4e2d\u6587", "parameters": {"z": 1.0, "a": [true, null, 1e-05, {}, []], "type": "object"}}'),
+}
+# Not as the library, on purpose. strict true: it rewrites the parameters (every object closed, every property required); here they
+# are as sent. Long numbers: its JSON reader rounds a float of 16 or 17 digits and an integer past 64 bits; here they are as sent.
+OURS = {
+    "strict_true": ({"name": "f", "description": "d", "parameters": P, "strict": True}, D),
+    "long_float": ({"name": "f", "description": "d", "parameters": {"type": "object", "default": 96759732.47741477}},
+                   '{"name": "f", "description": "d", "parameters": {"type": "object", "default": 96759732.47741477}}'),  # its: ...476
+    "long_integer": ({"name": "f", "description": "d", "parameters": {"type": "object", "default": 18446744073709551616}},
+                     '{"name": "f", "description": "d", "parameters": {"type": "object", "default": 18446744073709551616}}'),  # its: 1.8446744073709552e+19
+}
+
+
+def tool_lines(encode, fns, mode="chat", **top):
+    """The tools' lines in the prompt encode makes for a request with the functions fns."""
+    text = encode([{**SYS, "tools": [{"type": "function", "function": f, **top} for f in fns]}, u("q")], mode)
+    return text.split("### Available Tool Schemas\n\n")[1].split("\n\nYou MUST strictly follow")[0].split("\n")
+
+
+def check_tools():
+    import serve
+    for name, cases in (("tools.as_the_recipe", RECIPE), ("tools.as_sent_on_purpose", OURS)):
+        before = json.dumps([f for f, _ in cases.values()])
+        bad = [k for k, (f, want) in cases.items() for mode in MODES if tool_lines(chat.encode, [f], mode) != [want]]
+        bad += [] if tool_lines(chat.encode, [f for f, _ in cases.values()]) == [w for _, w in cases.values()] else ["together"]
+        bad += [] if before == json.dumps([f for f, _ in cases.values()]) else ["the request was changed"]
+        say(name, not bad, f"{len(cases)} tools, {len(MODES)} modes; differ: {bad}")
+    old = [k for k, (f, want) in {**RECIPE, **OURS}.items() if tool_lines(official, [f]) != [want]]
+    caught("tools.earlier_as_sent", old == [k for k in (*RECIPE, *OURS) if k not in ("three", "keys_and_text", "long_float", "long_integer")], f"{old}")
+    # a tool with the three fields in this order, and a request without tools: the prompt is the encoder's own, as before
+    conv = [{**SYS, "tools": [{"type": "function", "function": RECIPE[k][0]} for k in ("three", "keys_and_text")]}, *CONVS["tools"][1:]]
+    say("tools.others_unchanged", all(chat.encode(p, m) == official(p, m) for c in (conv, CONVS["plain"], CONVS["no_system"]) for p in prompts(c) for m in MODES),
+        "three fields in order, no tools")
+    # a namespace, beside the function or in it: encoding.py's name and description, as before
+    f, spaces = RECIPE["three"][0], ("ns", {"name": "ns", "description": "about ns"})
+    got = [(tool_lines(chat.encode, [f], namespace=n), tool_lines(chat.encode, [{**f, "namespace": n}])) for n in spaces]
+    want = [(tool_lines(official, [f], namespace=n), tool_lines(official, [{**f, "namespace": n}])) for n in spaces]
+    say("tools.namespace", got == want and all('"name": "ns::f"' in x[0] and '"namespace"' not in x[0] for g in got for x in g), f"{got[1][0]}")
+    d = standin()
+    with T.special_tokens(DS_SPECIALS, (1,)):
+        e, seen, real_enc = T.make_engine(d), [], serve.Engine.enc
+        serve.Engine.enc = lambda self, msgs, think: (lambda t: (seen.append(t), t)[1])(real_enc(self, msgs, think))
+        tool_of = lambda p: {"type": "function", "function": {"name": "f", "description": "d", "parameters": p, "strict": True}}  # noqa: E731
+        try:
+            r = [T.run(lambda: T.chat(e, {"messages": [u("q")], "tools": [tool_of(p)], "max_tokens": 4})) for p in (P, {"type": "object", "properties": 3})]
+        finally:
+            serve.Engine.enc = real_enc
+    say("tools.strict_still_checked", not isinstance(r[0], str) and D in seen[0] and '"strict"' not in seen[0] and isinstance(r[1], str) and r[1].startswith("SchemaError"),
+        f"strict true: not in the prompt; parameters that are no schema: {r[1][:60] if isinstance(r[1], str) else 'taken'}")
+    # counter-examples: only "strict" left out, a namespace left out with the rest, the check given the tools as the prompt has them
+    names = lambda fn: [k for k, (f, w) in RECIPE.items() if tool_lines(lambda m, mode: official([{**m[0], "tools": [fn(t) for t in m[0]["tools"]]}, *m[1:]], mode), [f]) != [w]]  # noqa: E731
+    only = names(lambda t: {**t, "function": {k: v for k, v in t["function"].items() if k != "strict"}})
+    caught("tools.only_strict_left_out", only and not names(C._tool), f"{only}")
+    bare = [{"type": "function", "function": {k: v for k, v in C._tool({"function": {**f, "namespace": "ns"}})["function"].items() if k != "namespace"}}]
+    caught("tools.namespace_left_out", '"ns::f"' not in official([{**SYS, "tools": bare}, u("q")], "chat"), "the name without it")
+    caught("tools.check_of_the_prompts_tools", not isinstance(T.run(lambda: serve.gen_opts.check_schemas([C._tool(tool_of({"type": "object", "properties": 3}))])), str), "not refused")
 
 
 # ---- a growing completion's tool calls: what serve.Streamer sends of them is the start of the final message's arguments
@@ -432,7 +517,7 @@ def check_streamer(d):
 
 def main():
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
-        for fn in (check_efforts, check_parse, check_history, check_stream, check_serve, check_merge):
+        for fn in (check_efforts, check_parse, check_history, check_tools, check_stream, check_serve, check_merge):
             r = T.run(fn)
             if isinstance(r, str):  # a check that could not run
                 say(fn.__name__, False, r)
