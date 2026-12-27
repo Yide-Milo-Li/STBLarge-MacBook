@@ -89,6 +89,13 @@ struct Qwen4DecoderConfig {
     bool prefetch_on_fill = false;
 };
 
+// Decoder buffers still to budget after staging the main weights. Includes full-context state,
+// optional MTP (drafts > 0) and the parallel QSA workspace, without allocating device buffers.
+// The caller accounts for the expert stream, layer-wise prefill and host headroom separately.
+bool decoder_budget_bytes(const stbl::metal::compute::Dispatcher &dispatcher, const ModelShape &shape,
+                          const Qwen4DecoderConfig &config, uint32_t width, uint32_t drafts,
+                          uint64_t &bytes, std::string &error);
+
 // Where one site of the gated residual keeps its vectors, as byte offsets into the work buffer.
 struct SiteArea {
     uint64_t n = 0;      // [streams][hidden]: the norm

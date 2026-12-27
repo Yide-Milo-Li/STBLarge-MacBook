@@ -1,7 +1,7 @@
 """stbl/backends.py, which engine library this machine uses, on stand-in directories of built libraries and stand-in probes:
 one library built, two, none, the one named not built or not usable, a backend that does not run the model, the order of
---lib, --backend and STBL_BACKEND, and the messages; the entry points a Metal library must have and the memory limits it
-refuses; stblarge doctor's engine line and a backend's own checks; the rows' fields. A second backend is a row added here (as
+--lib, --backend and STBL_BACKEND, and the messages; the entry points a Metal library must have with and without memory
+limits; stblarge doctor's engine line and a backend's own checks; the rows' fields. A second backend is a row added here (as
 a contributor adds one). No GPU, no engine, no network (python3 stbl/test_backends.py)."""
 
 import contextlib
@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import types
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -295,39 +296,48 @@ s = doctor.Host().lib_error("libstbl-metal-qwen4.dylib")
 backends.SYSTEM, backends.ctypes.CDLL = keep
 check("doctor on that library: what it lacks", "stbl_head_screen_mode" in (s or ""), s)
 
-# ---- the memory limits a user gives, which Metal's fixed expert cache does not apply
+# ---- the memory limits a user gives, before a client adds its own defaults
 
+LIMITED = "stbl_metal_open_with_limits"
 ENV3 = {"STBL_CACHE_HEADROOM_GIB": "15", "STBL_CACHE_RESERVE_GIB": "2", "STBL_CACHE_MAX_GIB": "20"}
-for kw, want in (({}, []), ({"reserve": 0.0}, []), ({"mode": "turbo"}, []), ({"cache_max_gib": 0.0}, []),
-                 ({"env": dict.fromkeys(ENV3, "")}, []), ({"env": {"STBL_CACHE_RESERVE_GIB": "0", "STBL_CACHE_MAX_GIB": "0"}}, []),
-                 ({"reserve": 4.5}, ["--reserve 4.5"]), ({"mode": "agent"}, ["--mode agent"]), ({"headroom": 0.0}, ["--headroom 0"]),
-                 ({"cache_max_gib": 20.0}, ["--cache-max-gib 20"]), ({"env": {"STBL_CACHE_HEADROOM_GIB": "0"}}, ["STBL_CACHE_HEADROOM_GIB=0"]),
-                 ({"env": {"STBL_CACHE_MAX_GIB": "20G"}}, ["STBL_CACHE_MAX_GIB=20G"]), ({"env": ENV3}, [f"{k}={v}" for k, v in ENV3.items()])):
-    got = backends.given_limits(**{"env": {}, **kw})
-    check(f"limits given by {kw}: {want or 'none'}", got == want, got)
 
 
-def refused(lib, given, system, **kw):
-    keep, backends.SYSTEM = backends.SYSTEM, system
-    try:
-        return backends.refuse_limits(lib, None, given, **kw)
-    except SystemExit as e:
-        return str(e.code)
-    finally:
-        backends.SYSTEM = keep
+def entry(lib="/x/custom.so", system="Darwin", names=NEED, env=None, ctx=32768, **kw):
+    with patch.object(backends, "SYSTEM", system), patch.dict(os.environ, env or {}, clear=True):
+        try:
+            return backends.open_entry(lib, None, Exports(names), ctx=ctx, **kw)
+        except SystemExit as e:
+            return str(e.code)
 
 
-s = refused("/x/custom.so", ["--reserve 4", "STBL_CACHE_MAX_GIB=20"], "Darwin", instead="--experts N")
-check("Metal refuses each limit by name, also with a library of another name", "not supported on Metal: --reserve 4, STBL_CACHE_MAX_GIB=20."
-      in (s or "") and "fixed by the device, on some devices also by the context, and not by free memory." in s
-      and "Leave them out; --experts N" in s and "nothing was downloaded" in s, s)
+for kw in ({}, {"reserve": 0.0}, {"mode": "turbo"}, {"session_budget": 2}, {"env": dict.fromkeys(ENV3, "")},
+           {"env": {"STBL_CACHE_RESERVE_GIB": "0", "STBL_CACHE_MAX_GIB": "0e9"}}):
+    check(f"Metal defaults, also on the older library: {kw}", entry(**kw) == entry(names=NEED | {LIMITED}, **kw) == "stbl_open")
+for kw in ({"reserve": 4.5}, {"mode": "agent"}, {"env": {"STBL_CACHE_HEADROOM_GIB": "0"}},
+           {"env": {"STBL_CACHE_RESERVE_GIB": "2"}}, {"env": {"STBL_CACHE_MAX_GIB": "20"}}, {"env": ENV3}):
+    s = entry(**kw)
+    check(f"Metal cache budget: {kw}", entry(names=NEED | {LIMITED}, **kw) == LIMITED)
+    check(f"Metal old library with {kw}: reinstall", LIMITED in s and "metal/engine install" in s, s)
+for key in ENV3:
+    for bad in ("-1", "nan", "inf", "3G", "0_0", str(2**34), "1e-325", "-1e-999"):
+        s = entry(names=NEED | {LIMITED}, env={key: bad})
+        check(f"invalid Metal budget: {key}={bad}", key in s and "GiB" in s, s)
+s = entry(names=NEED | {LIMITED}, env={"STBL_CACHE_MAX_GIB": "1e-10"})
+check("a positive cache cap cannot round to no limit", "smaller than one byte" in s, s)
+with contextlib.redirect_stderr(io.StringIO()) as log:
+    s = entry(reserve=4, experts=256)
+check("Metal: explicit slots override automatic sizing, also on an old library", s == "stbl_open" and "--experts" in log.getvalue())
+check("Metal: nonpositive expert count uses automatic sizing", entry(names=NEED | {LIMITED}, reserve=4, experts=-1) == LIMITED)
+check("Metal: expert count cannot wrap to zero", "--experts" in entry(reserve=4, experts=2**32))
+for ctx in (0, -1, 2**32 + 4096):
+    check(f"Metal: invalid or wrapped context {ctx}", "--ctx" in entry(reserve=4, ctx=ctx))
 got = [backends.given_features(**{"env": {}, **kw}) for kw in (
     {}, {"parallel": 4, "prefill": "fast", "images": ["a.png"]}, {"env": {"STBL_PF_FAST": "2", "STBL_QW_LEAF": "1"}},
     {"env": {"STBL_PF_FAST": "2"}, "prefill": "exact"}, {"env": {"STBL_PF_FAST": "0", "STBL_QW_LEAF": ""}})]
 check("the features given, which --prefill exact and values that turn one off are not",
       got == [[], ["--parallel 4", "--prefill fast", "--image"], ["STBL_PF_FAST=2", "STBL_QW_LEAF=1"], [], []], got)
-check("Metal without a limit, CUDA with one: no stop", refused("/x/custom.so", [], "Darwin") is None
-      and refused("/x/libstbl.so", ["--reserve 4"], "Linux") is None)
+for b in (CUDA, VK):
+    check(f"{b['label']} with a reserve keeps stbl_open", entry(b["lib"], "Linux", reserve=4, env=ENV3) == "stbl_open")
 
 # ---- the Metal device probe
 
@@ -421,12 +431,12 @@ for rows in ((CUDA, QW, MTL), (CUDA, MTL, QW)):
     keep, backends.SYSTEM, backends.BACKENDS[:] = backends.SYSTEM, "Darwin", list(rows)
     try:
         got = [backends.row_of(os.path.join(both, b["lib"]))["name"] for b in (QW, MTL)]
-        limits = refused(os.path.join(both, MTL["lib"]), ["--reserve 4"], "Darwin")
+        limits = entry(os.path.join(both, MTL["lib"]), reserve=4)
         other = backends.row_of("/x/custom.dylib")
     finally:
         backends.SYSTEM, backends.BACKENDS[:] = keep, ORIG
     check(f"{which}: a library is known by its file name", got == [QW["name"], "metal"], got)
-    check(f"{which}: the other one's library keeps its memory limits", limits is None, limits)
+    check(f"{which}: the other one's library keeps its memory limits", limits == "stbl_open", limits)
     check(f"{which}: a library of another name on macOS is no CUDA library", other is rows[1], other["name"])
 
 # ---- the rows: the fields a contributor fills in, the file names, the order

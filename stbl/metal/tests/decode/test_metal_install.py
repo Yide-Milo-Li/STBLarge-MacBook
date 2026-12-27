@@ -162,8 +162,7 @@ class MetalInstall(unittest.TestCase):
             cli.resolve("unlisted/unknown", metal=True)
 
     def test_limits(self):
-        """A memory limit or a feature that Metal does not have stops each client before a download, the port or a load. CUDA
-        still takes it."""
+        """An older Metal library must reject a cache budget before a download, a listen or an open."""
         self.enterContext(patch.object(sys, "path", [*sys.path, str(STBL.parent / "scripts")]))
         import bench_suite
         import run
@@ -171,6 +170,8 @@ class MetalInstall(unittest.TestCase):
         self.lib.touch()
         self.ckpt.mkdir()
         (self.ckpt / "config.json").write_text('{"model_type": "qwen4_moe"}')
+        (self.root / "inputs").mkdir()
+        (self.root / "inputs/sample.json").write_text('{"turns":[{"ids":[1]}],"tokens":4}')
 
         class Reached(Exception):
             pass
@@ -182,7 +183,7 @@ class MetalInstall(unittest.TestCase):
                     "serve": lambda: cli.serve([str(self.ckpt), "--port", "0", *args]), "run.py": run.main,
                     "bench_suite.py": bench_suite.main}[name]
             if name == "bench_suite.py":
-                argv = [name, "run", str(self.root), "sample", "--model", str(self.ckpt), *args]
+                argv = [name, "run", str(self.root), "sample", "--bench", str(self.root), "--model", str(self.ckpt), *args]
             with patch.dict(os.environ), patch.object(sys, "argv", argv), contextlib.redirect_stderr(io.StringIO()):
                 try:
                     call()
@@ -193,22 +194,27 @@ class MetalInstall(unittest.TestCase):
 
         self.enterContext(patch.object(cli, "resolve", side_effect=Reached))
         self.enterContext(patch.object(serve, "ThreadingHTTPServer", side_effect=Reached))
-        self.enterContext(patch.object(bench_suite, "run", side_effect=Reached))
+        self.enterContext(patch.object(bench_suite, "CKPT", str(self.ckpt)))
+        self.enterContext(patch.object(bench_suite, "machine_state", return_value={}))
         self.enterContext(patch.object(run, "raise_memlock"))
         self.enterContext(patch.object(run, "use_model", lambda path: path))
         self.enterContext(patch.object(run, "Tok"))
         self.enterContext(patch.object(run.model_registry, "Format"))
-        with patch.object(backends, "load_library"), patch.object(backends, "shader_error", return_value=None), \
-                patch.object(run.ctypes, "CDLL", side_effect=Reached):
+        lib = MagicMock()
+        lib.stbl_open.side_effect = Reached
+        del lib.stbl_metal_open_with_limits
+        with patch.object(backends, "shader_error", return_value=None), patch.object(run.ctypes, "CDLL", return_value=lib):
             limits = [["--reserve", "4"], ["--mode", "agent"]]
             for name, options in (("run", limits), ("run.py", limits), ("bench_suite.py", []),
                                   ("serve", [*limits, ["--headroom", "0"], ["--cache-max-gib", "20"]])):
                 for args in options:
                     with self.subTest(client=name, args=args):
-                        self.assertIn("not supported on Metal: " + " ".join(args), client(name, *args))
+                        self.assertIn("lacks stbl_metal_open_with_limits", client(name, *args))
                 for variable in ("STBL_CACHE_HEADROOM_GIB", "STBL_CACHE_RESERVE_GIB", "STBL_CACHE_MAX_GIB"):
                     with self.subTest(client=name, variable=variable), patch.dict(os.environ, {variable: "3"}):
-                        self.assertIn(f"not supported on Metal: {variable}=3.", client(name))
+                        self.assertIn("lacks stbl_metal_open_with_limits", client(name))
+                    with self.subTest(client=name, variable=variable), patch.dict(os.environ, {variable: "broken"}):
+                        self.assertIn(variable + " must be", client(name, "--reserve", "2") if options else client(name))
                 # The clients' own defaults are no limit of the user's, nor are the options that ask for none.
                 for args in ([], ["--reserve", "0"], ["--mode", "turbo"]) if options else ([],):
                     with self.subTest(client=name, args=args):
@@ -226,9 +232,26 @@ class MetalInstall(unittest.TestCase):
                     self.assertIsInstance(client(name), dict)
             with patch.dict(os.environ, STBL_PF_FAST="2"):  # which --prefill replaces
                 self.assertIsInstance(client("serve", "--prefill", "exact"), dict)
-            self.assertIn("--experts N", client("run.py", "--reserve", "4"))
+            self.assertIsInstance(client("run.py", "--experts", "512", "--reserve", "4"), dict)
+            self.assertEqual(lib.stbl_open.call_args.args[2], 512)
             self.assertEqual(client("serve", "--session-budget-gib", "3"),
                              {"STBL_CACHE_HEADROOM_GIB": "15.0", "STBL_CACHE_RESERVE_GIB": "3.0"})
+
+            lib.stbl_metal_open_with_limits = MagicMock(side_effect=Reached)
+            self.assertEqual(client("run.py", "--reserve", "4.5", "--ctx", "16384"), {"STBL_CACHE_HEADROOM_GIB": "8.5625"})
+            self.assertEqual(client("run.py", "--mode", "agent"), {"STBL_CACHE_HEADROOM_GIB": "15.0"})
+            with patch.dict(os.environ, STBL_CACHE_RESERVE_GIB="1.5"):
+                self.assertEqual(client("bench_suite.py"), {"STBL_CACHE_RESERVE_GIB": "1.5"})
+                self.assertEqual(client("serve", "--reserve", "4", "--ctx", "32768", "--session-budget-gib", "3"),
+                                 {"STBL_CACHE_HEADROOM_GIB": "8.125", "STBL_CACHE_RESERVE_GIB": "1.5"})
+            self.assertEqual(lib.stbl_metal_open_with_limits.call_count, 3)
+            self.assertEqual(client("serve", "--headroom", "6", "--reserve", "2", "--cache-max-gib", "20"),
+                             {"STBL_CACHE_HEADROOM_GIB": "8.0", "STBL_CACHE_MAX_GIB": "20.0", "STBL_CACHE_RESERVE_GIB": "2.0"})
+            for flag in ("--reserve", "--headroom", "--cache-max-gib", "--session-budget-gib"):
+                with self.subTest(flag=flag):
+                    self.assertIn("must be", client("serve", flag, "1e100"))
+                    self.assertEqual(client("serve", flag, "1e-325"), "2")  # argparse rejects underflow
+                    self.assertIsInstance(client("serve", flag, "0e9"), dict)
 
             self.cuda.touch()
             with patch.object(backends, "SYSTEM", "Linux"):
@@ -240,6 +263,37 @@ class MetalInstall(unittest.TestCase):
                     for name in ("run", "run.py"):
                         self.assertNotIsInstance(client(name, "--reserve", "2"), str)
                     self.assertEqual(client("run.py", "--reserve", "2"), {"STBL_CACHE_HEADROOM_GIB": "8.0"})
+            self.assertEqual(lib.stbl_metal_open_with_limits.call_count, 3)
+
+    def test_chat_cache_budget(self):
+        """The real terminal-to-Engine path, including the reopen after draft calibration."""
+        import run
+        import serve
+
+        class Reopened(Exception):
+            pass
+
+        self.lib.touch()
+        self.ckpt.mkdir()
+        (self.ckpt / "config.json").write_text('{"model_type": "qwen4_moe"}')
+        with patch.object(cli, "prepare_metal", return_value=(str(self.ckpt), REPO)), patch.object(sys, "stdin", None), \
+                patch.object(backends, "shader_error", return_value=None), patch.object(serve.model_registry, "Format"), \
+                patch.object(serve, "Tok"), patch.object(run, "verify_floor", return_value=True), \
+                patch.object(run, "slope_floor", return_value=0), patch.object(serve, "CKPT", str(self.ckpt)):
+            for args, head, host in (([], None, "2"), (["--reserve", "0"], None, "2"),
+                                     (["--reserve", "4"], "8.125", "2"), (["--reserve", "4", "-p", "hi"], "8.125", None)):
+                lib = MagicMock()
+                opened = lib.stbl_metal_open_with_limits if head else lib.stbl_open
+                other = lib.stbl_open if head else lib.stbl_metal_open_with_limits
+                opened.side_effect = [1, Reopened]
+                other.side_effect = AssertionError("wrong cache entry point")
+                with self.subTest(args=args), patch.dict(os.environ), patch.object(run.ctypes, "CDLL", return_value=lib):
+                    with self.assertRaises(Reopened):
+                        cli.chat([str(self.ckpt), "--ctx", "32768", "--log", *args])
+                    self.assertEqual(opened.call_count, 2)
+                    self.assertEqual(opened.call_args.args[1:3], (32768, 0))
+                    self.assertEqual(os.environ.get("STBL_CACHE_HEADROOM_GIB"), head)
+                    self.assertEqual(os.environ.get("STBL_CACHE_RESERVE_GIB"), host)
 
     def test_image_path_stays_text(self):
         """A prompt that names an image file goes to Metal as typed, on a checkpoint whose images the CUDA engine takes."""
@@ -285,6 +339,7 @@ class MetalInstall(unittest.TestCase):
                 patch.object(backends, "load_library"), patch.object(backends, "shader_error", return_value=None):
             server.return_value.serve_forever = serve_forever
             for system, args, reserve in (("Darwin", [], "not applied on Metal"), ("Darwin", ["--reserve", "0"], "not applied on Metal"),
+                                          ("Darwin", ["--reserve", "4"], "4 GiB"), ("Darwin", ["--mode", "agent"], "10.75 GiB"),
                                           ("Linux", [], "10.75 GiB"), ("Linux", ["--reserve", "2"], "2 GiB")):
                 lines.clear()
                 listening.clear()
@@ -293,6 +348,8 @@ class MetalInstall(unittest.TestCase):
                         patch.object(sys, "argv", argv), self.assertRaises(Served):
                     serve.main()
                 self.assertIn(f"listening on 127.0.0.1:1, reserve {reserve}", lines)
+                limited = system == "Darwin" and reserve.endswith(" GiB")
+                self.assertEqual(serve.Engine.call_args.args[0].open_entry, "stbl_metal_open_with_limits" if limited else "stbl_open")
 
     def test_old_library(self):
         """The Metal library of an older checkout stops run and serve before a download, whichever way it was named."""

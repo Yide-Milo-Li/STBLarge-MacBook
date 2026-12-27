@@ -71,7 +71,7 @@ def use_model(path):
 def check_lib(lib, backend=None):
     """Before a model is fetched, converted or loaded: the engine library is there and loads; else why, and what to do
     (SystemExit), in its backend's words (stbl/backends.py)."""
-    backends.check(lib, backend)
+    return backends.check(lib, backend)
 
 
 def raise_memlock():
@@ -232,7 +232,7 @@ def agent_reserve(ctx):
 def reserve_arg(s):
     """--reserve's type: GiB, a finite number >= 0."""
     try:
-        v = float(s)
+        v = backends.cache_gib(s)
     except ValueError:
         v = math.nan
     if not (v >= 0 and math.isfinite(v)):
@@ -488,7 +488,8 @@ def main():
     ap.add_argument("--image", action="append", default=[], help="local image file path(s) for vision prefill (DeepSeek-V4.1)")
     ap.add_argument("--tokens", type=int, default=32)
     ap.add_argument("--ctx", type=int, default=4096)
-    ap.add_argument("--experts", type=int, default=0)  # 0: sized from free memory
+    ap.add_argument("--experts", type=int, default=0,
+                    help="a positive count fixes the expert cache size and overrides --reserve (default 0: automatic)")
     ap.add_argument("--spec", action="store_true")
     ap.add_argument("--conf", default="auto",
                     help="--spec: verify drafts only while the draft head's confidence logit is >= this (at least one), or auto")
@@ -499,8 +500,6 @@ def main():
     ap.add_argument("--model", default=CKPT, help=f"official checkpoint directory (default: STBL_OFFICIAL or {CKPT})")
     a = ap.parse_args()
     use_model(a.model)
-    limits = backends.given_limits(a.reserve, a.mode)  # before the defaults set below
-    apply_reserve(a.reserve, a.mode, a.ctx)
     auto = a.conf == "auto"
     a.conf = 0.0 if auto else float(a.conf)
     if a.spec:
@@ -542,10 +541,12 @@ def main():
         ids = fmt.encode_ids(messages, "chat", tok)
 
     path = backends.choose(model=CKPT)  # (STBL_BACKEND names one)
-    backends.refuse_limits(path, None, limits, "--experts N sets its size in experts")
     lib = ctypes.CDLL(path)
-    lib.stbl_open.restype = ctypes.c_void_p
-    lib.stbl_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+    entry = backends.open_entry(path, None, lib, a.reserve, a.mode, ctx=a.ctx, experts=a.experts)
+    apply_reserve(a.reserve, a.mode, a.ctx)
+    open_model = getattr(lib, entry)
+    open_model.restype = ctypes.c_void_p
+    open_model.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
     lib.stbl_step.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
     lib.stbl_vocab.argtypes = [ctypes.c_void_p]
     lib.stbl_error.restype = ctypes.c_char_p
@@ -582,7 +583,7 @@ def main():
 
     def load():
         t0 = time.time()
-        m = lib.stbl_open(CKPT.encode(), a.ctx, a.experts, err, 512)
+        m = open_model(CKPT.encode(), a.ctx, a.experts, err, 512)
         if not m:
             sys.exit(f"stbl: {err.value.decode()}")
         print(f"stbl: loaded in {time.time() - t0:.0f}s, prompt {len(ids)} tokens", flush=True)

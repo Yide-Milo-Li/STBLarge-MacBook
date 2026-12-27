@@ -42,7 +42,7 @@ shard headers. If the load says that a store does not match, move the store away
 
 ## Memory
 
-The experts share one buffer of slots, 4,374,528 bytes each. Its size does not depend on the free memory.
+The experts share one buffer with 4,374,528 bytes per slot. Without a cache limit, both `run` and `serve` use these defaults.
 
 | Machine | Context | Slots | Buffer |
 | --- | --- | ---: | ---: |
@@ -50,9 +50,31 @@ The experts share one buffer of slots, 4,374,528 bytes each. Its size does not d
 | M5 Pro, 48 GiB | above | 3,840 | 16.8 GB |
 | Others | any | 5,120 | 22.4 GB |
 
-`stbl/run.py --experts N` sets another number. `--reserve`, `--mode agent`, `--headroom`, `--cache-max-gib` and their
-`STBL_CACHE_*` variables are refused, because this engine does not apply them. `stblarge doctor` warns on a Mac with less than
-48 GiB.
+Use `--reserve 4` to leave an extra 4 GiB in the startup budget for other applications. For example,
+
+```sh
+stblarge run Qwen/Qwen4-35B-A3B --reserve 4
+stblarge serve Qwen/Qwen4-35B-A3B --reserve 4
+```
+
+After loading the main weights, Metal estimates available memory from free and file-backed pages. It subtracts the
+remaining decoder buffers (including the full context and any draft layer), the engine's headroom (4 GiB plus 4 KiB
+per context position), the requested reserve and any session budget. It fits whole slots into what remains, up to
+the default above. A small reserve can leave the slot count unchanged. A smaller cache can mean more SSD reads.
+If even the [minimum set of slots](expert-cache.md) will not fit, startup fails with the required count.
+
+The engine reports the budget and slot count at startup. It does not resize the cache later or guarantee that macOS
+will keep that much memory free. Other applications and temporary allocations can still cause swapping.
+
+- `--reserve 0` and `--mode turbo` keep the default slots unless another limit is set. Explicit `--mode agent` targets
+  15 GiB including the engine's headroom, as on CUDA, unless a headroom was supplied.
+- `serve --headroom GIB` replaces the engine's own headroom. `--reserve` adds to it. A positive `--cache-max-gib GIB`
+  also caps the slot buffer. When only a cap is supplied, `serve` uses its usual agent headroom.
+- The corresponding variables are `STBL_CACHE_HEADROOM_GIB` and `STBL_CACHE_MAX_GIB`. With limits active,
+  interactive chat and the server also budget 2 GiB for sessions by default (`serve --session-budget-gib`).
+  `STBL_CACHE_RESERVE_GIB` overrides that session allowance.
+- A positive `stbl/run.py --experts N` fixes the slot count and takes precedence over automatic limits.
+  Rebuild an older Metal library before using limits. Without them, older builds still work.
 
 ## Options
 
@@ -74,7 +96,7 @@ Set to `1` they turn on, and to `0` they turn off. The output is the same either
 ## What this engine does not have
 
 It runs `qwen4_moe` in BF16 only. These parts of the CUDA engine are missing, and asking for one stops with a message that names it:
-images, `--parallel`, `--prefill fast` (`STBL_PF_FAST`), drafts that branch (`STBL_QW_LEAF`) and the memory limits above. An image
+images, `--parallel`, `--prefill fast` (`STBL_PF_FAST`) and drafts that branch (`STBL_QW_LEAF`). An image
 file that a prompt of `stblarge run` names stays text. Sampling runs on the CPU.
 
 ## The code

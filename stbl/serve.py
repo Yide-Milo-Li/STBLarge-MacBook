@@ -51,6 +51,7 @@ with a line (--keep-old-prefixes: kept), and so is a snapshot of this build that
 --reserve GIB (run.py): memory left to other programs beyond the engine's own headroom; by default 15 GiB left free in all
 (--mode agent: 11 GiB less 4 KiB per position of ctx, 10.75 at ctx 65536); --reserve 0 gives the expert cache all it can
 (--mode turbo). --headroom replaces the engine's own headroom (--reserve adds to it); --cache-max-gib bounds the cache.
+Metal keeps its default slot count unless an explicit cache limit is given.
 On exit (SIGTERM / SIGINT) the server writes the expert cache manifest (the cached experts, most used first) to --state-dir;
 on start it reads them back into free cache slots between requests.
 
@@ -910,7 +911,8 @@ class Engine:
         vision_np.LIB = os.path.abspath(a.lib)  # the image loops from this same library (not an STBL_* variable: those are the state's fingerprint)
         lib = self.lib = ctypes.CDLL(a.lib)
         V, I, P, U64 = ctypes.c_void_p, ctypes.c_int, ctypes.POINTER, ctypes.c_uint64
-        sig = {"stbl_open": ([ctypes.c_char_p, I, I, ctypes.c_char_p, I], V), "stbl_vocab": ([V], I),
+        entry = getattr(a, "open_entry", "stbl_open")
+        sig = {entry: ([ctypes.c_char_p, I, I, ctypes.c_char_p, I], V), "stbl_vocab": ([V], I),
                "stbl_error": ([V], ctypes.c_char_p), "stbl_stats": ([V, P(U64), P(U64)], None),
                "stbl_step_n": ([V, V, I, V, V], I), "stbl_rollback": ([V, I], I), "stbl_draft": ([V, I, V, V], I),
                "stbl_draft_lazy": ([V], I), "stbl_draft_auto": ([V, I, V, V, ctypes.c_double, ctypes.c_double, ctypes.c_double], I),
@@ -968,7 +970,7 @@ class Engine:
 
         def load():
             t0 = time.time()
-            m = lib.stbl_open(CKPT.encode(), a.ctx, 0, err, 512)
+            m = getattr(lib, entry)(CKPT.encode(), a.ctx, 0, err, 512)
             if not m:
                 sys.exit(f"stbl: {err.value.decode()}")
             self.load_s = time.time() - t0
@@ -3408,17 +3410,17 @@ def main(prepare=None):
     ap = argparse.ArgumentParser()
     mem = ap.add_mutually_exclusive_group()
     mem.add_argument("--reserve", type=reserve_arg, metavar="GIB", help="GiB of memory left to other programs beyond the engine's "
-                     "own headroom (default: --mode agent's, 15 GiB free in all)")
+                     "own headroom (default: --mode agent's, 15 GiB free in all; Metal keeps its default slot count)")
     mem.add_argument("--mode", choices=["turbo", "agent"], help="older form of --reserve: turbo = 0, agent = 11 less 4 KiB per position of ctx")
     ap.add_argument("--host", default="127.0.0.1", help="address to listen on (0.0.0.0: all interfaces)")
     ap.add_argument("--port", type=int, default=8008)
     ap.add_argument("--ctx", type=int, default=65536)
     ap.add_argument("--prefill", choices=["exact", "fast"], help="how a prompt is computed: exact, bit for bit the "
                     "decode path (the default); fast, faster on long prompts, and the output can change (docs/fast-prefill.md)")
-    ap.add_argument("--headroom", type=float,
+    ap.add_argument("--headroom", type=backends.cache_gib,
                     help="GiB of memory left free when sizing the expert cache, in place of the engine's own headroom (--reserve adds to it)")
-    ap.add_argument("--cache-max-gib", type=float, help="upper bound of the expert cache")
-    ap.add_argument("--session-budget-gib", type=float, default=2.0, help="host memory for saved sessions and prefix snapshots")
+    ap.add_argument("--cache-max-gib", type=backends.cache_gib, help="upper bound of the expert cache")
+    ap.add_argument("--session-budget-gib", type=backends.cache_gib, default=2.0, help="host memory for saved sessions and prefix snapshots")
     ap.add_argument("--session-disk-gib", type=float, default=None,
                     help="disk in --state-dir for the sessions past --session-budget-gib, read back when they go on (default 16; 0, and with "
                          "--parallel N: dropped)")
@@ -3524,14 +3526,11 @@ def main(prepare=None):
     MODEL = NAMES[0]
     # noswap may re-exec on Linux. A restarted process would mistake the defaults below for user limits.
     run.noswap()
-    limits = backends.given_limits(a.reserve, a.mode, a.headroom, a.cache_max_gib)  # before the defaults set below
     features = backends.given_features(a.parallel, a.prefill)
     if a.headroom is not None:
         os.environ["STBL_CACHE_HEADROOM_GIB"] = str(a.headroom)
     if a.cache_max_gib is not None:
         os.environ["STBL_CACHE_MAX_GIB"] = str(a.cache_max_gib)
-    reserve = apply_reserve(a.reserve, a.mode, a.ctx, "agent")
-    os.environ.setdefault("STBL_CACHE_RESERVE_GIB", str(a.session_budget_gib))  # the saved sessions live in host memory
     Handler.api_key, Handler.heartbeat_s = a.api_key, a.heartbeat_s
     Handler.loopback = a.host == "localhost" or is_loopback(a.host)
     Handler.allow_hosts = frozenset(h.strip().lower() for h in a.allow_host)
@@ -3539,9 +3538,11 @@ def main(prepare=None):
     Handler.resp_store, Handler.strict_tools = responses_api.Store(a.responses_store), a.responses_strict_tools
     Handler.slot_dir = a.slot_save_path
     a.lib = backends.choose(a.lib, a.backend, a.model)
-    run.check_lib(a.lib, a.backend)  # before the port opens and anything is fetched
-    backends.refuse_limits(a.lib, a.backend, limits)
+    engine = run.check_lib(a.lib, a.backend)  # before the port opens and anything is fetched
+    a.open_entry = backends.open_entry(a.lib, a.backend, engine, a.reserve, a.mode, ctx=a.ctx, session_budget=a.session_budget_gib)
     backends.refuse_features(a.lib, a.backend, features)
+    reserve = apply_reserve(a.reserve, a.mode, a.ctx, "agent")
+    os.environ.setdefault("STBL_CACHE_RESERVE_GIB", str(a.session_budget_gib))  # the saved sessions live in host memory
     run.raise_memlock()  # before any thread (stblarge serve: done already)
     Handler.trim = give_back()  # after noswap, which may run this process again
     try:  # before the load: a port in use costs no memory
@@ -3589,8 +3590,8 @@ def main(prepare=None):
         Handler.eng = eng
         if not a.no_warm:
             threading.Thread(target=eng.warm, args=(stop,), daemon=True).start()
-        # Metal sizes its cache without the headroom apply_reserve set, so it keeps no such reserve.
-        kept = "not applied on Metal" if backends.row_of(a.lib, a.backend) is backends.METAL else f"{reserve:.17g} GiB"
+        fixed = a.open_entry == "stbl_open" and backends.row_of(a.lib, a.backend) is backends.METAL
+        kept = "not applied on Metal" if fixed else f"{reserve:.17g} GiB"
         log(f"listening on {a.host}:{a.port}, reserve {kept}" + (f"; {Handler.slow}" if Handler.slow else ""))
     threading.Thread(target=load, daemon=True).start()
     log(f"port {a.host}:{a.port} open, loading the model (503 until it is ready)")

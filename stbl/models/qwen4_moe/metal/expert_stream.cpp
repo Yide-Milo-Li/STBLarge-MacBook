@@ -197,7 +197,8 @@ bool ExpertStream::open(const Dispatcher &dispatcher,
                         const weights::WeightStore &store,
                         const ExpertStreamConfig &config,
                         std::unique_ptr<ExpertStream> &out,
-                        std::string &error) {
+                        std::string &error,
+                        cache::CacheBudget *budget) {
     out.reset();
     error.clear();
     if (!known_check(config.block_check)) {
@@ -226,12 +227,30 @@ bool ExpertStream::open(const Dispatcher &dispatcher,
         }
     }
 
+    cache::CacheConfig cc;
+    cc.capacity = config.capacity;
+    cc.slot_bytes = s->catalog_.slot_bytes();
+    cc.layers = s->catalog_.layers();
+    cc.mtp_layers = s->catalog_.mtp_layers();
+    cc.mtp_pins = config.include_mtp ? config.shape.top_k : 0;
+    cc.experts = s->catalog_.experts();
+    cc.top_k = static_cast<uint32_t>(std::min<uint64_t>(cc.experts, uint64_t{config.shape.top_k} * config.forward_width));
+    cc.pinned_routes = config.pinned_routes;
+    cc.prefetch_round = config.prefetch_round;
+    cc.readers = config.readers;
+
     const uint64_t guard = exception_list_guard_bytes(config.shape);
     uint64_t slot_total = 0, exception_total = 0;
-    if (!checked_mul_u64(config.capacity, s->catalog_.slot_bytes(), slot_total) ||
-        !checked_add_u64(s->catalog_.exception_bytes(), guard, exception_total)) {
-        return refuse(error, "the cache buffer or the exception list overflows uint64");
+    if (!checked_add_u64(s->catalog_.exception_bytes(), guard, exception_total))
+        return refuse(error, "the exception list overflows uint64");
+    if (budget) {
+        if (!checked_add_u64(budget->pending, exception_total, budget->pending))
+            return refuse(error, "the pending memory budget overflows uint64");
+        if (!budget->limit(cc, dispatcher.device_caps().max_buffer_length_bytes, error)) return false;
+        s->config_.capacity = cc.capacity;
     }
+    if (!checked_mul_u64(cc.capacity, cc.slot_bytes, slot_total))
+        return refuse(error, "the cache buffer overflows uint64");
     ComputeError cerr;
     if (!dispatcher.alloc_shared(slot_total, s->slots_, cerr)) {
         return refuse(error, "cache buffer of " + std::to_string(slot_total) + " bytes: " + cerr.format());
@@ -253,17 +272,6 @@ bool ExpertStream::open(const Dispatcher &dispatcher,
     if (!s->files_.open(s->catalog_.file_paths(), config.uncached_reads, error)) return false;
     s->binder_.reset(new MetalSlotBinder(dispatcher, s->slots_, s->catalog_, config.block_check));
 
-    cache::CacheConfig cc;
-    cc.capacity = config.capacity;
-    cc.slot_bytes = s->catalog_.slot_bytes();
-    cc.layers = s->catalog_.layers();
-    cc.mtp_layers = s->catalog_.mtp_layers();
-    cc.mtp_pins = config.include_mtp ? config.shape.top_k : 0;
-    cc.experts = s->catalog_.experts();
-    cc.top_k = static_cast<uint32_t>(std::min<uint64_t>(cc.experts, uint64_t{config.shape.top_k} * config.forward_width));
-    cc.pinned_routes = config.pinned_routes;
-    cc.prefetch_round = config.prefetch_round;
-    cc.readers = config.readers;
     // Never off here: a bind by records relies on the bytes being the store's.
     cc.verify_crc = true;
     // Unless a caller chooses, limit concurrent checks to the two measured M5 Pro cache configurations.

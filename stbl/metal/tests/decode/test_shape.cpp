@@ -1,6 +1,7 @@
 #include "models/qwen4_moe/metal/model_shape.h"
 #include "models/qwen4_moe/metal/draft_config.h"
 #include "models/qwen4_moe/metal/expert_stream.h"
+#include "metal/engine/cache_limits.h"
 #include "metal/compute/validate.h"
 #include <cstring>
 #include "core/f11_format.h"
@@ -41,6 +42,81 @@ static void test_capacity() {
     caps.name = "other";
     assert(expert_capacity(caps, 8192, 0, 10240) == 5120);
     assert(expert_capacity(caps, 32768, 0, 10240) == 5120);
+}
+
+static void test_cache_budget() {
+    using namespace stbl::metal;
+    constexpr uint64_t gib = 1ull << 30, slot = 4374528;
+    assert(engine::available_bytes(120, 20, 50, 16384) == 150 * 16384);
+    for (const auto &bad : {"-1", "inf", "nan", "4GiB", "1e309", "17179869184", " ", "1e-325", "-1e-999"}) {
+        try {
+            engine::limit_bytes("test", bad);
+            assert(false);
+        } catch (const std::invalid_argument &) {}
+    }
+    assert(engine::limit_bytes("test", "4.125") == 4 * gib + gib / 8);
+    assert(engine::limit_bytes("test", "0.0e9", true) == 0);
+    assert(engine::limit_bytes("test", "1e-10") == 1);
+    try {
+        engine::limit_bytes("test", "1e-10", true);
+        assert(false);
+    } catch (const std::invalid_argument &) {}
+    try {
+        engine::available_bytes(120, 140, 50, 4096);
+        assert(false);
+    } catch (const std::runtime_error &) {}
+
+    cache::CacheBudget b;
+    unsetenv("STBL_CACHE_HEADROOM_GIB");
+    unsetenv("STBL_CACHE_RESERVE_GIB");
+    unsetenv("STBL_CACHE_MAX_GIB");
+    assert(!engine::read_cache_limits(16384, b));
+    setenv("STBL_CACHE_RESERVE_GIB", "2", 1);
+    assert(engine::read_cache_limits(16384, b));
+    assert(b.headroom == 4 * gib + 16384ull * 4096 && b.host_reserve == 2 * gib);
+    setenv("STBL_CACHE_HEADROOM_GIB", "8.25", 1);
+    setenv("STBL_CACHE_MAX_GIB", "10.5", 1);
+    assert(engine::read_cache_limits(65536, b));
+    assert(b.headroom == 8 * gib + gib / 4 && b.host_reserve == 2 * gib && b.cache_max == 10 * gib + gib / 2);
+    setenv("STBL_CACHE_HEADROOM_GIB", "0", 1);
+    unsetenv("STBL_CACHE_RESERVE_GIB");
+    unsetenv("STBL_CACHE_MAX_GIB");
+    assert(engine::read_cache_limits(16384, b) && !b.headroom && !b.host_reserve && !b.cache_max);
+    unsetenv("STBL_CACHE_HEADROOM_GIB");
+
+    cache::CacheConfig cc;
+    cc.slot_bytes = slot;
+    cc.top_k = 64;
+    std::string error;
+    for (const uint32_t pins : {0u, 8u}) {
+        cc.mtp_pins = pins;
+        for (const uint32_t prefetch : {0u, 8u}) {
+            cc.prefetch_round = prefetch;
+            const uint32_t minimum = 128 + pins + prefetch;
+            assert(cc.minimum_slots() == minimum);
+            b.pending = 2 * gib;
+            b.headroom = 8 * gib;
+            b.host_reserve = gib;
+            b.available = 11 * gib + minimum * slot;
+            cc.capacity = 4096;
+            assert(b.limit(cc, UINT64_MAX, error) && cc.capacity == minimum);
+            // One byte short must fail before any slot allocation, never select the default.
+            cc.capacity = 4096;
+            --b.available;
+            assert(!b.limit(cc, UINT64_MAX, error) && cc.capacity == 4096);
+        }
+    }
+    b.available = 48 * gib;
+    assert(b.limit(cc, UINT64_MAX, error) && cc.capacity == 4096);
+    b.cache_max = 200 * slot + slot - 1;
+    assert(b.limit(cc, UINT64_MAX, error) && cc.capacity == 200);
+    assert(b.limit(cc, 180 * slot, error) && cc.capacity == 180);
+    b.cache_max = 0;
+    b.headroom = UINT64_MAX;
+    assert(!b.limit(cc, UINT64_MAX, error));
+    b.pending = UINT64_MAX;
+    b.available = 0;
+    assert(!b.limit(cc, UINT64_MAX, error));
 }
 
 static void test_bf16_metadata() {
@@ -114,6 +190,7 @@ int main(int argc, char **argv) {
     test_bindings();
     test_bf16_metadata();
     test_capacity();
+    test_cache_budget();
     test_retry_setting();
     CkptMeta g;
     std::string why;

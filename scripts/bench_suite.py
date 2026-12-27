@@ -246,8 +246,9 @@ def run(out_path, name, bench, lib_path, tokens=0):
     os.environ.setdefault("STBL_DSPARK", "1")
 
     lib = ctypes.CDLL(lib_path)
-    lib.stbl_open.restype = ctypes.c_void_p
-    lib.stbl_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+    open_model = getattr(lib, backends.open_entry(lib_path, None, lib, ctx=ctx))
+    open_model.restype = ctypes.c_void_p
+    open_model.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
     lib.stbl_vocab.argtypes = [ctypes.c_void_p]
     lib.stbl_error.restype = ctypes.c_char_p
     lib.stbl_error.argtypes = [ctypes.c_void_p]
@@ -412,7 +413,7 @@ def run(out_path, name, bench, lib_path, tokens=0):
     os.environ.setdefault("STBL_BW_PROBE", "2")
     err = ctypes.create_string_buffer(512)
     t0 = time.time()
-    m = lib.stbl_open(CKPT.encode(), ctx, 0, err, 512)
+    m = open_model(CKPT.encode(), ctx, 0, err, 512)
     if not m:
         sys.exit(f"stbl: {err.value.decode()}")
     if hasattr(lib, "stbl_bw_state"):
@@ -628,7 +629,6 @@ def main():
         build(a.bench)
     elif a.cmd == "run":
         lib = a.lib or backends.choose(model=CKPT)
-        backends.refuse_limits(lib, None, backends.given_limits())
         run(out_dir(a.args[0]), a.args[1], a.bench, lib, a.tokens)
     else:
         print(summary(a.args[0]))

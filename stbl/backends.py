@@ -283,7 +283,7 @@ def metal_doctor(d):
         small = size < 48 << 30
         d.add("warn" if small else "ok", "memory", f"{size / 2**30:.0f} GiB. The Metal engine was tested with 48 GiB. Its expert cache is one "
               "buffer of up to 22.4 GB, and the resident weights and the context need memory beside it",
-              "with less, the engine may not open or may swap: stbl/run.py --experts N holds fewer experts" if small else None)
+              "with less, the engine may not open or may swap. Use --reserve GIB to limit its cache at startup" if small else None)
     tools = Path(d.h.where) / "build/metal/weights"
     missing = [name for name in ("f12conv", "f12resconv", "verify") if not os.access(tools / name, os.X_OK)]
     if missing:
@@ -500,13 +500,14 @@ def load_library(lib, backend=None):
         missing = missing_symbols(engine)
         if missing:
             raise OldLibrary(f"an older build, without {', '.join(missing)}, which run and serve need")
+    return engine
 
 
 def check(lib, backend=None):
     """Before a model is fetched, converted or loaded: the engine library is there and loads; else why, and what to do
     (SystemExit), in the words of its backend (row_of)."""
     try:
-        load_library(lib, backend)
+        engine = load_library(lib, backend)
     except OldLibrary as e:
         # Built from this checkout, whose serve.py needs them: --lib can name another checkout's, which would come out the same.
         new = os.path.join(HERE, METAL["lib"])
@@ -529,26 +530,57 @@ def check(lib, backend=None):
         problem = shader_error(lib, os.environ)
         if problem:
             sys.exit("stblarge: " + problem)
+    return engine
 
 
-def given_limits(reserve=None, mode=None, headroom=None, cache_max_gib=None, env=None):
-    """The memory limits the user gave, by option or environment, as the messages name them. Called before run and serve put
-    their own defaults into the same STBL_CACHE_* variables. A value that limits nothing on CUDA either (--reserve 0,
-    --mode turbo, a bound of 0) is not one; a headroom of 0 is, as it replaces the engine's own."""
-    env = os.environ if env is None else env
+def cache_gib(value):
+    """Do not let a nonzero amount underflow to the no-limit sentinel before reaching the engine."""
+    amount = float(value)
+    if amount == 0 and isinstance(value, str) and re.search("[1-9]", value.lower().partition("e")[0]):
+        raise ValueError("budget too small to represent")
+    return amount
 
-    def positive(v):
+
+def open_entry(lib, backend, engine, reserve=None, mode=None, *, ctx, experts=0, session_budget=None):
+    """Choose before run and serve set their own headroom and session defaults. Metal's original stbl_open ignores
+    those variables. Only an explicit limit requests automatic sizing and needs the new entry point."""
+    if row_of(lib, backend) is not METAL:
+        return "stbl_open"
+    if ctx < 1 or ctypes.c_int(ctx).value != ctx:
+        sys.exit("stblarge: --ctx must be positive and fit in a signed C int on Metal")
+    if ctypes.c_int(experts).value != experts:  # A wrapped count can switch between fixed and automatic sizing.
+        sys.exit("stblarge: --experts must fit in a signed C int on Metal")
+
+    def gib(name, value):
         try:
-            return float(v) > 0
+            # The native parser accepts neither digit separators nor non-ASCII digits.
+            if isinstance(value, str) and ("_" in value or not value.isascii()):
+                raise ValueError
+            amount = cache_gib(value)
         except ValueError:
-            return True  # not a number: refused with the others rather than dropped
-    given = [f"--reserve {reserve:g}"] if reserve else []
-    given += ["--mode agent"] if mode == "agent" else []
-    given += [f"--headroom {headroom:g}"] if headroom is not None else []
-    given += [f"--cache-max-gib {cache_max_gib:g}"] if cache_max_gib is not None and cache_max_gib > 0 else []
-    given += [f"{k}={env[k]}" for k in ("STBL_CACHE_HEADROOM_GIB", "STBL_CACHE_RESERVE_GIB", "STBL_CACHE_MAX_GIB")
-              if env.get(k) and (k == "STBL_CACHE_HEADROOM_GIB" or positive(env[k]))]
-    return given
+            amount = -1
+        if not 0 <= amount < 2**34:  # GiB must fit in a uint64_t byte count.
+            sys.exit(f"stblarge: {name} must be a finite, non-negative number of GiB below {2**34} on Metal")
+        if name == "STBL_CACHE_MAX_GIB" and 0 < amount < 2**-30:
+            sys.exit(f"stblarge: {name} is smaller than one byte")
+        return amount
+
+    if session_budget is not None:
+        gib("--session-budget-gib", session_budget)
+    requested = gib("--reserve", reserve or 0) > 0 or mode == "agent"
+    for name in ("STBL_CACHE_HEADROOM_GIB", "STBL_CACHE_RESERVE_GIB", "STBL_CACHE_MAX_GIB"):
+        value = os.environ.get(name)
+        if value and (gib(name, value) or name == "STBL_CACHE_HEADROOM_GIB"):
+            requested = True  # A zero headroom replaces the engine's own, unlike a zero bound or reserve.
+    if not requested:
+        return "stbl_open"
+    if experts > 0:
+        print("stbl: --experts fixes the slot count, so automatic cache limits do not apply", file=sys.stderr)
+        return "stbl_open"
+    if not hasattr(engine, "stbl_metal_open_with_limits"):
+        sys.exit(f"stblarge: {lib} lacks stbl_metal_open_with_limits for --reserve and other cache limits. "
+                 f"Rebuild with {METAL['build'].format(stbl=shlex.quote(HERE))} (nothing was downloaded or loaded)")
+    return "stbl_metal_open_with_limits"
 
 
 def given_features(parallel=1, prefill=None, images=None, env=None):
@@ -572,12 +604,3 @@ def refuse_features(lib, backend, given):
 def no_images(lib, backend=None):
     """Why the library takes no images, whatever the model; None when that is the model's to say (model_registry.images_refused)."""
     return "the Metal engine takes text only" if row_of(lib, backend) is METAL else None
-
-
-def refuse_limits(lib, backend, given, instead=None):
-    """A stop (SystemExit) when given (given_limits) has a limit the library does not apply: Metal's expert cache is sized by the
-    device, on some devices also by the context (expert_capacity in models/qwen4_moe/metal/expert_stream.h). instead: what the caller has there."""
-    if given and row_of(lib, backend) is METAL:
-        sys.exit(f"stblarge: not supported on Metal: {', '.join(given)}. The size of its expert cache is fixed by the device, "
-                 f"on some devices also by the context, and not by free memory. Leave {'it' if len(given) == 1 else 'them'} out" + (f"; {instead}" if instead else "")
-                 + " (nothing was downloaded or loaded)")

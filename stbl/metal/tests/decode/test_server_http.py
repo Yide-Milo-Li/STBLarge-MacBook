@@ -119,6 +119,8 @@ def launch(args, state, draft):
     # Naming the backend runs the Metal startup checks on every host, as macOS does.
     # The mock's --lib is stbl_api.cpp, and no shaders lie beside that source file.
     cmd.extend(["--backend", "metal-qwen4"] if args.mock else ["--lib", args.lib])
+    if args.reserve is not None:
+        cmd.extend(["--reserve", str(args.reserve)])
     env = {k: v for k, v in os.environ.items() if not k.startswith("STBL_")}
     env["STBL_METAL_ROOT"] = str(STBL) if args.mock else os.environ.get("STBL_METAL_ROOT", str(STBL))
     env["STBL_DSPARK"] = str(int(draft))
@@ -149,6 +151,10 @@ def server(args, state, draft):
             assert process.wait(args.timeout) == 0
             text = log.read_text()
             assert "exit: cache manifest" in text and "Traceback" not in text
+            if args.reserve is not None:
+                assert ("stbl: Metal expert cache " in text) == (args.reserve > 0), text
+                if args.reserve > 0:
+                    assert f"reserve {args.reserve:.17g} GiB" in text, text
             if args.mock:
                 assert text.count("mock stbl_close") == 1
         except BaseException:
@@ -389,12 +395,15 @@ def main():
     mode.add_argument("--mock", action="store_true", help="use a tiny CPU stand-in for the Metal library")
     mode.add_argument("--lib", type=Path, help="the built Metal engine library")
     parser.add_argument("--ckpt", type=Path, help="local Qwen4 checkpoint for --lib")
+    parser.add_argument("--reserve", type=float, metavar="GIB", help="pass a reserve to the supplied Metal library")
     parser.add_argument("--timeout", type=int, default=300, help="seconds for startup, socket I/O, warming and exit")
     args = parser.parse_args()
     if args.timeout < 1 or not __debug__:
         parser.error("use a positive timeout and run Python with assertions enabled")
     if (args.mock and args.ckpt) or (args.lib and not args.ckpt):
         parser.error("pass --mock alone or --lib and --ckpt together")
+    if args.reserve is not None and (args.mock or not 0 <= args.reserve < float("inf")):
+        parser.error("--reserve needs --lib and a finite, non-negative number of GiB")
     # Unwind through server() when stopped, or the child keeps running with the model loaded.
     signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
     with tempfile.TemporaryDirectory() as tmp:

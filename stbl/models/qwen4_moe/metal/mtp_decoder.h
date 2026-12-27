@@ -7,6 +7,14 @@ namespace stbl::models::qwen4_moe::metal {
 
 inline constexpr char kQwen4MtpLibrary[] = "qwen4_mtp";
 
+// A fixed draft round can run past the parent's last position. The draft has one QSA layer and no PLE.
+inline void configure_mtp_layer(const ModelShape &parent, uint32_t drafts, ModelShape &shape, Qwen4DecoderConfig &config) {
+    shape = parent;
+    shape.qsa = {true};
+    shape.ple_layer = 1;
+    config.context += drafts - 1;
+}
+
 // Shares the parent's embedding source, BF16 head and expert cache. The
 // single QSA layer has its own streams, attention rows and routed lease.
 class MtpDecoder {

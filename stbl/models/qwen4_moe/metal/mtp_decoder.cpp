@@ -64,13 +64,9 @@ MtpDecoder::MtpDecoder(Qwen4Decoder &parent, const stbl::metal::weights::WeightS
     };
     auto &m = layer_;
     m.config_ = parent.config_;
-    // A fixed round still returns the full block near the context limit.
-    // Only the main decoder decides how many predictions it can verify.
-    m.config_.context += config.drafts - 1;
     auto &s = m.weights_.shape;
-    s = parent.shape();
-    s.qsa = {true};
-    s.ple_layer = m.layers_ = 1;
+    configure_mtp_layer(parent.shape(), config.drafts, s, m.config_);
+    m.layers_ = static_cast<uint32_t>(s.qsa.size());
     m.head_ = parent.head_;
     m.routes_.resize(1);
     m.qsa_entries_.resize(1);

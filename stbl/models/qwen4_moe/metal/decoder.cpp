@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <utility>
 
+#include "metal/compute/validate.h"
 #include "models/qwen4_moe/metal/f11_policy.h"
 #include "models/qwen4_moe/metal/resident_stage.h"
 #include "models/qwen4_moe/metal/gated_residual_columns.h"
@@ -86,8 +87,7 @@ bool load_forward_libraries(Dispatcher &d, const std::string &dense_path, const 
 Qwen4Decoder::Qwen4Decoder(const Dispatcher &dispatcher, ExpertStream &stream) : disp_(dispatcher), stream_(stream) {}
 Qwen4Decoder::~Qwen4Decoder() = default;
 
-MoeSublayerShape Qwen4Decoder::moe_shape() const {
-    const ModelShape &s = weights_.shape;
+static MoeSublayerShape decoder_moe_shape(const ModelShape &s) {
     MoeSublayerShape shape;
     shape.routed.hidden = static_cast<int32_t>(s.hidden);
     shape.routed.inter = static_cast<int32_t>(s.inter);
@@ -100,6 +100,10 @@ MoeSublayerShape Qwen4Decoder::moe_shape() const {
 const DeviceBuffer *Qwen4Decoder::tensor(const std::string &name) const {
     const auto it = weights_.resident.find(name);
     return it == weights_.resident.end() ? nullptr : &it->second;
+}
+
+MoeSublayerShape Qwen4Decoder::moe_shape() const {
+    return decoder_moe_shape(weights_.shape);
 }
 
 bool Qwen4Decoder::open(const Dispatcher &dispatcher,
@@ -296,28 +300,29 @@ bool Qwen4Decoder::bind_weights(std::string &error, bool mtp) {
     return ok;
 }
 
-bool Qwen4Decoder::lay_out(std::string &error, bool mtp) {
-    const ModelShape &s = weights_.shape;
+static bool decoder_layout(const Dispatcher &dispatcher, const ModelShape &s, const Qwen4DecoderConfig &config,
+                           uint32_t width, bool mtp, DecodeLayout &layout, std::string &error) {
+    const auto layers = s.qsa.size();
     ComputeError cerr;
     const bool any_qsa = std::find(s.qsa.begin(), s.qsa.end(), true) != s.qsa.end();
     const bool any_gdn = std::find(s.qsa.begin(), s.qsa.end(), false) != s.qsa.end();
-    if (!hc_mix_layout(s, layout_.mix, cerr) || !ple_layout(s, layout_.ple, cerr) ||
-        (any_gdn && (!gdn_layout(s, layout_.gdn, cerr) || !gdn_state_layout(s, layout_.gdn_state, cerr))) ||
-        (any_qsa && (!qsa_layout(s, config_.context, layout_.qsa, cerr) ||
-                     !qsa_state_layout(s, config_.context, layout_.qsa_state, cerr)))) {
+    if (!hc_mix_layout(s, layout.mix, cerr) || !ple_layout(s, layout.ple, cerr) ||
+        (any_gdn && (!gdn_layout(s, layout.gdn, cerr) || !gdn_state_layout(s, layout.gdn_state, cerr))) ||
+        (any_qsa && (!qsa_layout(s, config.context, layout.qsa, cerr) ||
+                     !qsa_state_layout(s, config.context, layout.qsa_state, cerr)))) {
         return refuse(error, cerr.format());
     }
-    const uint32_t width = stream_.config().forward_width;
     PleLayout ple;
     GdnLayout gdn;
     QsaLayout qsa;
     if (!ple_columns_layout(s, ple, cerr) ||
         (any_gdn && !gdn_columns_layout(s, gdn, cerr)) ||
-        (any_qsa && !qsa_columns_layout(s, config_.context, qsa, cerr))) return refuse(error, cerr.format());
+        (any_qsa && !qsa_columns_layout(s, config.context, qsa, cerr))) return refuse(error, cerr.format());
     uint64_t next = 0;
+    bool overflow = false;
     const auto take = [&](uint64_t bytes) {
         const uint64_t offset = next;
-        next += align16(bytes);
+        if (bytes > UINT64_MAX - 15 || !checked_add_u64(next, align16(bytes), next)) overflow = true;
         return offset;
     };
     const uint64_t vec = uint64_t{s.hidden} * 2 * width, streams = vec * s.streams;
@@ -325,14 +330,14 @@ bool Qwen4Decoder::lay_out(std::string &error, bool mtp) {
         SiteArea a;
         a.n = take(streams);
         a.trace = take(kHcTraceBytes * width);
-        a.mix = take(layout_.mix.total_bytes * width);
+        a.mix = take(layout.mix.total_bytes * width);
         a.x = take(vec);
         if (inject) a.inj = take(uint64_t{s.streams} * 2 * width);
         return a;
     };
-    layout_.layers.resize(layers_);
-    for (uint32_t i = 0; i < layers_; ++i) {
-        LayerArea &a = layout_.layers[i];
+    layout.layers.resize(layers);
+    for (size_t i = 0; i < layers; ++i) {
+        LayerArea &a = layout.layers[i];
         a.h = take(streams);
         if (i == s.ple_layer) {
             a.rows = take(vec);
@@ -344,27 +349,75 @@ bool Qwen4Decoder::lay_out(std::string &error, bool mtp) {
         a.att = take(vec);
         a.res = take(streams);
         a.mlp = site(true);
-        a.moe = take(layout_.moe.total_bytes * width);
-        a.shared = take(layout_.moe.routed * width);
+        a.moe = take(layout.moe.total_bytes * width);
+        a.shared = take(layout.moe.routed * width);
         a.moe_out = take(vec);
-        if ((config_.lookahead || config_.prefetch_on_fill) && i + 1 < layers_) a.ahead = take(uint64_t{s.experts} * 2 * width);
+        if ((config.lookahead || config.prefetch_on_fill) && i + 1 < layers) a.ahead = take(uint64_t{s.experts} * 2 * width);
     }
-    layout_.final_h = take(streams);
-    layout_.final_site = site(false);
+    layout.final_h = take(streams);
+    layout.final_site = site(false);
     // The draft layer selects its blocks on the host at every position (MtpDecoder::project).
-    if (!mtp && any_qsa && config_.context > kFirstParallelQsaPosition && supports_parallel_qsa(disp_, s)) {
+    if (!mtp && any_qsa && config.context > kFirstParallelQsaPosition && supports_parallel_qsa(dispatcher, s)) {
         // A step uses only the start of the first position's part.
-        layout_.qsa_workspace = take(width * parallel_qsa_column_bytes(s, layout_.qsa.max_entries));
+        layout.qsa_workspace = take(width * parallel_qsa_column_bytes(s, layout.qsa.max_entries));
     }
-    layout_.work_bytes = next;
+    layout.work_bytes = next;
 
     next = 0;
-    layout_.state.resize(layers_);
-    for (uint32_t i = 0; i < layers_; ++i) {
-        layout_.state[i] = take(s.qsa[i] ? layout_.qsa_state.total_bytes : layout_.gdn_state.total_bytes);
+    layout.state.resize(layers);
+    for (size_t i = 0; i < layers; ++i) {
+        layout.state[i] = take(s.qsa[i] ? layout.qsa_state.total_bytes : layout.gdn_state.total_bytes);
     }
-    layout_.ple_ring = take(ple_ring_bytes(s));
-    layout_.state_bytes = next;
+    layout.ple_ring = take(ple_ring_bytes(s));
+    layout.state_bytes = next;
+    return !overflow || refuse(error, "decoder layout size overflow");
+}
+
+bool Qwen4Decoder::lay_out(std::string &error, bool mtp) {
+    return decoder_layout(disp_, weights_.shape, config_, stream_.config().forward_width, mtp, layout_, error);
+}
+
+bool decoder_budget_bytes(const Dispatcher &dispatcher, const ModelShape &shape, const Qwen4DecoderConfig &config,
+                          uint32_t width, uint32_t drafts, uint64_t &bytes, std::string &error) {
+    bytes = 0;
+    if (!width || width > kForwardWidth || drafts >= kForwardWidth || shape.qsa.empty() || !config.context ||
+        config.context > (uint64_t{1} << 30))
+        return refuse(error, "invalid decoder budget dimensions");
+    DecodeLayout layout;
+    ComputeError err;
+    if (!moe_sublayer_layout(decoder_moe_shape(shape), config.moe_trace, layout.moe, err)) return refuse(error, err.format());
+
+    uint64_t total = 0;
+    const auto add = [&](uint64_t n) {
+        return checked_add_u64(total, n, total) || refuse(error, "decoder budget overflow");
+    };
+    // Repacking the five MoE tensors replaces their staged copies. Only the extra
+    // rows of the padded shared gate increase the resident bytes.
+    const uint64_t padding = uint64_t{shape.hidden} * 2 * (kSharedGateRows - 1);
+    const auto count = [&](const ModelShape &s, const Qwen4DecoderConfig &cfg, bool mtp) {
+        if (!decoder_layout(dispatcher, s, cfg, width, mtp, layout, error)) return false;
+        const uint64_t logits = uint64_t{s.vocab} * 2;
+        uint64_t extra;
+        if (!checked_mul_u64(s.qsa.size(), padding, extra)) return refuse(error, "decoder padding overflow");
+        return add(layout.work_bytes) && add(layout.state_bytes) && add(mtp ? logits : align16(logits * width)) && add(extra);
+    };
+    if (!count(shape, config, false)) return false;
+    if (drafts) {
+        ModelShape layer;
+        auto cfg = config;
+        configure_mtp_layer(shape, drafts, layer, cfg);
+        if (!count(layer, cfg, true) || !add(uint64_t{shape.hidden} * shape.streams * 2)) return false;
+
+        // The MTP inventory omits the shared embedding and head. Experts use the same slot pool.
+        for (const auto &t : mtp_tensors(layer)) {
+            if (t.kind == WeightKind::kExpert) continue;
+            uint64_t size = 2;
+            for (uint32_t dim : t.shape)
+                if (!checked_mul_u64(size, dim, size)) return refuse(error, "MTP weight size overflow");
+            if (!add(size)) return false;
+        }
+    }
+    bytes = total;
     return true;
 }
 

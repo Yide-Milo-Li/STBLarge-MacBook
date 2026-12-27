@@ -38,6 +38,9 @@
 
 #include "stbl.h"
 
+extern "C" stbl_model *stbl_metal_open_with_limits(const char *, int, int, char *, int);
+extern "C" int stbl_metal_cache_budget(const stbl_model *, uint64_t *, size_t);
+
 using namespace stbl::models::qwen4_moe::metal;
 namespace ref = stbl::models::qwen4_moe::metal::reference;
 
@@ -76,9 +79,10 @@ struct HostDump : ref::StageSink {
 
 struct Opened {
     stbl_model *m = nullptr;
-    Opened(const std::string &ckpt, int ctx, int slots) {
+    Opened(const std::string &ckpt, int ctx, int slots, bool limited = false) {
         char err[512] = "";
-        m = stbl_open(ckpt.c_str(), ctx, slots, err, sizeof err);
+        auto open = limited ? stbl_metal_open_with_limits : stbl_open;
+        m = open(ckpt.c_str(), ctx, slots, err, sizeof err);
         check(m != nullptr, std::string("stbl_open: ") + err);
     }
     ~Opened() { stbl_close(m); }
@@ -353,6 +357,7 @@ int main(int argc, char **argv) try {
     check(stbl_step(nullptr, ids[0], nullptr) == -1 && stbl_vocab(nullptr) == 0 && has(stbl_error(nullptr), "null"),
           "null model guards");
     check(stbl_timing(nullptr, nullptr, 9) == 0, "stbl_timing null model");
+    check(!stbl_metal_cache_budget(nullptr, nullptr, 0), "cache budget null model");
     stbl_stats(nullptr, nullptr, nullptr);
     stbl_draft_stats(nullptr, nullptr, nullptr);
     stbl_prefetch(nullptr, nullptr);
@@ -381,9 +386,12 @@ int main(int argc, char **argv) try {
     std::vector<int> next(ctx, -1);
     int vocab = 0;
     uint64_t lookups = 0, batched = 0;
+    uint64_t budget[9] = {};
     {
         Opened a(ckpt, ctx, slots);
         stbl_model *m = a.m;
+        check(stbl_metal_cache_budget(m, budget, 8) == 8 && !budget[0] && budget[4] && budget[5] == uint64_t(slots),
+              "fixed slots should skip memory sampling");
         vocab = stbl_vocab(m);
         check(vocab > 0, "no vocabulary");
         for (auto &row : logits) row.assign(static_cast<size_t>(vocab), -1.0f);
@@ -451,12 +459,28 @@ int main(int argc, char **argv) try {
     unsetenv("STBL_DUMP");
     unsetenv("STBL_DUMP_ROUTES");
 
-    // Model B: the same tokens in one stbl_step_n give the same logits and predictions.
+    // Model B: size the cache automatically with the same ceiling as A. The
+    // same tokens in one stbl_step_n must give the same logits and predictions.
     std::vector<float> all(static_cast<size_t>(ctx) * vocab);
     std::vector<int> nx(ctx, -1);
     {
         setenv("STBL_METAL_PREFETCH_FILL", "0", 1);
-        Opened b(ckpt, ctx, slots);
+        if (any_shape) setenv("STBL_METAL_TEST_AVAILABLE_BYTES", "17179869184", 1);
+        setenv("STBL_CACHE_HEADROOM_GIB", "0.5", 1);
+        setenv("STBL_CACHE_RESERVE_GIB", "0.25", 1);
+        char cap[64];
+        snprintf(cap, sizeof cap, "%.17g", budget[4] * (slots + 0.5) / (1ULL << 30));
+        setenv("STBL_CACHE_MAX_GIB", cap, 1);
+        Opened b(ckpt, ctx, 0, true);
+        unsetenv("STBL_CACHE_MAX_GIB");
+        unsetenv("STBL_CACHE_RESERVE_GIB");
+        unsetenv("STBL_CACHE_HEADROOM_GIB");
+        if (any_shape) unsetenv("STBL_METAL_TEST_AVAILABLE_BYTES");
+        budget[8] = 42;
+        check(stbl_metal_cache_budget(b.m, budget, 9) == 8 && budget[0] && budget[1] &&
+              budget[2] == (1ULL << 29) && budget[3] == (1ULL << 28) && budget[5] == uint64_t(slots) &&
+              budget[6] && budget[7] / budget[4] == uint64_t(slots) && budget[8] == 42 &&
+              stbl_cache_free_slots(b.m) == slots, "budgeted cache capacity");
         check(stbl_step_n(b.m, ids.data(), ctx, all.data(), nx.data()) == 0, std::string("stbl_step_n: ") + stbl_error(b.m));
         for (int pos = 4; pos < ctx; ++pos) {
             check(nx[pos] == next[pos], "the prediction at position " + std::to_string(pos) + " depends on how the tokens were fed");

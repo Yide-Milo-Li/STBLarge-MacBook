@@ -1,6 +1,6 @@
 // The C entry points of the engine library on Apple Silicon: the symbols stbl/run.py binds from
 // libstbl-metal-qwen4.dylib, over the Metal decoder of Qwen4 (models/qwen4_moe/metal/decoder.h). The signatures
-// are those of the CUDA engine (core/engine_api.cu), so the Python side runs unchanged.
+// match the CUDA engine (core/engine_api.cu). The budgeted open is optional.
 //
 //   stbl_open, stbl_close         the store, the staged weights, the expert cache and the decoder
 //   stbl_step, stbl_step_n, stbl_prefill   single steps and chunks of up to eight positions
@@ -14,6 +14,7 @@
 // stbl_open's expert_slots is the capacity of the expert cache (0: device and context default). At or above
 // the model's expert count every expert is loaded before stbl_open returns, and no step reads
 // one from the store afterwards; one line on stderr says how long that took.
+// stbl_metal_open_with_limits applies the STBL_CACHE_* limits to automatic sizing only.
 //
 // The checkpoint's stores are read from DIR.f11 and DIR.f11res beside the checkpoint directory.
 // The kernel sources are read at open from the directory this library is in (stbl/), or from
@@ -31,6 +32,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 
 #include <algorithm>
 #include <limits>
@@ -41,6 +45,8 @@
 #include <vector>
 
 #include "metal/compute/dispatcher.h"
+#include "metal/compute/validate.h"
+#include "metal/engine/cache_limits.h"
 #include "stbl.h"
 #include "metal/weights/store.h"
 #include "models/qwen4_moe/metal/decode_weights.h"
@@ -73,6 +79,7 @@ struct stbl_model {
     std::unique_ptr<weights::WeightStore> store;
     std::unique_ptr<ExpertStream> stream;
     std::unique_ptr<Qwen4Decoder> decoder;
+    stbl::metal::cache::CacheBudget budget;
     int ctx = 0;
     int vocab = 0;
     int last_positions = 0;
@@ -128,9 +135,43 @@ VerifyPrice measure_price(stbl_model *m) {
     return draft_bytes(s, m->stream->catalog().slot_bytes(), rows).price(head->bytes() / seconds);
 }
 
-void open_model(stbl_model *m, const char *path, int ctx, int expert_slots) {
+uint64_t available_memory(bool fixture) {
+#ifdef __APPLE__
+    (void)fixture;
+    const host_t host = mach_host_self();
+    vm_size_t page_size = 0;
+    vm_statistics64_data_t vm{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    const bool ok = host_page_size(host, &page_size) == KERN_SUCCESS &&
+                    host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count) == KERN_SUCCESS;
+    mach_port_deallocate(mach_task_self(), host);
+    if (!ok || count < HOST_VM_INFO64_REV1_COUNT)
+        throw std::runtime_error("cannot read host VM counters for the Metal expert cache");
+    return stbl::metal::engine::available_bytes(vm.free_count, vm.speculative_count, vm.external_page_count, page_size);
+#else
+#ifdef STBL_DECODE_FIXTURE
+    if (fixture) {
+        if (const char *value = getenv("STBL_METAL_TEST_AVAILABLE_BYTES")) {
+            uint64_t bytes = 0;
+            if (!*value) throw std::invalid_argument("empty test memory size");
+            for (; *value; ++value) {
+                if (*value < '0' || *value > '9' || bytes > (UINT64_MAX - (*value - '0')) / 10)
+                    throw std::invalid_argument("invalid test memory size");
+                bytes = bytes * 10 + (*value - '0');
+            }
+            return bytes;
+        }
+    }
+#endif
+    (void)fixture;
+    throw std::runtime_error("Metal expert cache limits require macOS VM counters");
+#endif
+}
+
+void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool with_limits) {
     if (!path || !path[0]) throw std::runtime_error("no checkpoint directory");
     if (ctx < 1) throw std::runtime_error("bad context");
+    const bool limited = with_limits && expert_slots <= 0 && stbl::metal::engine::read_cache_limits(ctx, m->budget);
     const char *fill = getenv("STBL_METAL_PREFETCH_FILL");
     if (fill && *fill && strcmp(fill, "0") && strcmp(fill, "1"))
         throw std::runtime_error("STBL_METAL_PREFETCH_FILL must be 0 or 1");
@@ -211,6 +252,11 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots) {
         fprintf(stderr, "stbl: %s with these Metal settings is not the profile the faster F11 kernels were qualified on: "
                         "experts run the scalar kernels, with the same results\n", m->disp->device_caps().name.c_str());
 
+    Qwen4DecoderConfig config;
+    config.context = static_cast<uint64_t>(ctx);
+    config.prefetch_on_fill = prefetch_on_fill;
+    config.gate_up_variant = probe.gate_up_variant;
+    config.down_variant = probe.down_variant;
     ExpertStreamConfig stream_config;
     stream_config.shape = probe.shape.routed;
     stream_config.prefetch_round = prefetch_on_fill ? s.top_k : 0;
@@ -220,21 +266,37 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots) {
     stream_config.capacity = expert_capacity(m->disp->device_caps(), ctx, expert_slots, all);
     stream_config.sample_store = false;  // the staging has just verified the sample
     std::string why;
-    if (!ExpertStream::open(*m->disp, *m->store, stream_config, m->stream, why)) throw std::runtime_error("the expert cache: " + why);
+    if (limited) {
+        // CUDA measures after allocating KV. Here KV, workspace and draft buffers
+        // come after the cache, and an untouched KV page need not count as resident.
+        const uint32_t depth = drafts ? draft_option("STBL_MTP_DRAFTS", 7, 1, 7) : 0;
+        auto &b = m->budget;
+        if (!decoder_budget_bytes(*m->disp, s, config, stream_config.forward_width, depth, b.pending, why))
+            throw std::runtime_error("the decoder memory budget: " + why);
+        if (ctx > int(kForwardWidth) && !checked_add_u64(b.pending, layer_prefill_budget(), b.pending))
+            throw std::runtime_error("the layer prefill memory budget overflows uint64");
+        b.available = available_memory(fixture);
+    }
+    if (!ExpertStream::open(*m->disp, *m->store, stream_config, m->stream, why, limited ? &m->budget : nullptr))
+        throw std::runtime_error("the expert cache: " + why);
+    const uint32_t capacity = m->stream->config().capacity;
+    if (limited) {
+        const auto &b = m->budget;
+        constexpr double gib = 1ULL << 30;
+        fprintf(stderr, "stbl: Metal expert cache %u slots (%.2f GiB), estimated available %.2f GiB, "
+                        "pending %.2f GiB, headroom including --reserve %.3f GiB, host reserve %.3f GiB\n",
+                capacity, capacity * m->stream->catalog().slot_bytes() / gib, b.available / gib, b.pending / gib,
+                b.headroom / gib, b.host_reserve / gib);
+    }
     if (stream_weights)
-        fprintf(stderr, "stbl: uncached weight staging, %u expert slots, ctx %d\n", stream_config.capacity, ctx);
-    if (stream_config.capacity == all) {
+        fprintf(stderr, "stbl: uncached weight staging, %u expert slots, ctx %d\n", capacity, ctx);
+    if (capacity == all) {
         LoadAllReport loaded;
         if (!m->stream->load_all(-1, loaded, why)) throw std::runtime_error("loading every expert: " + why);
         fprintf(stderr, "stbl: every expert is resident: %llu slots, %.2f GiB read in %.2f s\n",
                 static_cast<unsigned long long>(loaded.slots), static_cast<double>(loaded.read_bytes) / 1073741824.0, loaded.seconds);
     }
 
-    Qwen4DecoderConfig config;
-    config.context = static_cast<uint64_t>(ctx);
-    config.prefetch_on_fill = prefetch_on_fill;
-    config.gate_up_variant = probe.gate_up_variant;
-    config.down_variant = probe.down_variant;
     if (!Qwen4Decoder::open(*m->disp, *m->store, *m->stream, std::move(staged), config, m->decoder, why)) {
         throw std::runtime_error("the decoder: " + why);
     }
@@ -447,21 +509,41 @@ int predict(stbl_model *m, int token, int *ids, float *conf, const VerifyPrice *
     });
 }
 
+stbl_model *open_library(const char *path, int ctx, int expert_slots, char *err, int errlen, bool with_limits) {
+    try {
+        auto m = std::make_unique<stbl_model>();
+        open_model(m.get(), path, ctx, expert_slots, with_limits);
+        return m.release();
+    } catch (const std::exception &e) {
+        if (err && errlen > 0) snprintf(err, static_cast<size_t>(errlen), "%s", e.what());
+        fprintf(stderr, "stbl: open failed (%s)\n", e.what());
+        return nullptr;
+    }
+}
+
 }  // namespace
 
 extern "C" {
 
 stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, int errlen) {
-    stbl_model *m = new stbl_model();
-    try {
-        open_model(m, path, ctx, expert_slots);
-        return m;
-    } catch (const std::exception &e) {
-        if (err && errlen > 0) snprintf(err, static_cast<size_t>(errlen), "%s", e.what());
-        fprintf(stderr, "stbl: open failed (%s)\n", e.what());
-        delete m;
-        return nullptr;
-    }
+    return open_library(path, ctx, expert_slots, err, errlen, false);
+}
+
+// Older clients set CUDA's implicit 15 GiB server budget even on Metal.
+// Only a caller that explicitly asks for limits selects this entry point.
+stbl_model *stbl_metal_open_with_limits(const char *path, int ctx, int expert_slots, char *err, int errlen) {
+    return open_library(path, ctx, expert_slots, err, errlen, true);
+}
+
+int stbl_metal_cache_budget(const stbl_model *m, uint64_t *out, size_t n) {
+    if (!m || !m->stream) return 0;
+    const auto &b = m->budget;
+    const auto &cc = m->stream->cache().config();
+    const uint64_t values[] = {b.available, b.pending, b.headroom, b.host_reserve, cc.slot_bytes,
+                               cc.capacity, cc.minimum_slots(), b.cache_max};
+    constexpr size_t count = sizeof values / sizeof values[0];
+    if (out) std::copy_n(values, std::min(n, count), out);
+    return count;
 }
 
 void stbl_close(stbl_model *m) { delete m; }

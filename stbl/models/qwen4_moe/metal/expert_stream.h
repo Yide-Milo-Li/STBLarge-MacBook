@@ -29,6 +29,7 @@
 #include <string>
 #include <vector>
 
+#include "metal/cache/cache_budget.h"
 #include "metal/cache/expert_cache.h"
 #include "metal/cache/fault_source.h"
 #include "metal/cache/posix_files.h"
@@ -161,11 +162,13 @@ public:
     // (capacity * slot_bytes) and the exception list with its guard, reads the list, opens the
     // layer files and starts the cache with LRU eviction. `dispatcher` and `store` must outlive
     // the stream. Refuses a shape whose expert count differs from the store's.
+    // With a budget, count the guarded exception list and limit the slots before allocating either buffer.
     static bool open(const stbl::metal::compute::Dispatcher &dispatcher,
                      const stbl::metal::weights::WeightStore &store,
                      const ExpertStreamConfig &config,
                      std::unique_ptr<ExpertStream> &out,
-                     std::string &error);
+                     std::string &error,
+                     stbl::metal::cache::CacheBudget *budget = nullptr);
     // Waits for the loads in progress.
     ~ExpertStream();
 

@@ -117,6 +117,9 @@ struct CacheConfig {
     uint32_t mtp_layers = 0;      // zero keeps main-only caches and manifests unchanged
     uint32_t mtp_pins = 0;        // draft experts held alongside the main unions, independent of hints
     bool parallel_crc = false;  // Allow independent checks of a slot's two blocks on Apple platforms.
+
+    uint64_t pinned_slots() const { return uint64_t{top_k} * pinned_routes + mtp_pins; }
+    uint64_t minimum_slots() const { return pinned_slots() + prefetch_round; }
 };
 
 struct CacheStats {
