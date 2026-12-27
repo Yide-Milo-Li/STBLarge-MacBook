@@ -95,16 +95,17 @@ seconds.
 | ---: | ---: | --- | ---: | ---: | ---: |
 | 16,384 | 4,096 | Off | 217.7 | 52,321 | 3.00 |
 | 16,384 | 4,096 | On | 220.6 | 52,321 | 2.74 |
-| 32,768 | 3,840 | Off | 682.8 | 113,189 | 5.26 |
-| 32,768 | 3,840 | On | 686.8 | 113,604 | 4.82 |
+| 32,768 | 3,840 | Off | 445.2 | 79,439 | 1.78 |
+| 32,768 | 3,840 | On | 448.9 | 79,439 | 1.60 |
 | 65,536 | 3,840 | Off | 2,934.2 | 247,550 | 3.99 |
 | 65,536 | 3,840 | On | 2,946.9 | 248,636 | 3.56 |
 
-All six passed, once each, and at each context both modes gave the same tokens. The runs above 16,384 positions are from before the
-[shared weight reads](#shared-weight-reads), which make the prompt faster.
+All six passed, and at each context both modes gave the same tokens. The runs at 65,536 positions are from an earlier session, before
+the [shared weight reads](#shared-weight-reads), which make the prompt faster.
 
-The least free memory depends on what else the Mac is doing: in an earlier session 32,768 positions with 3,840 slots passed with
-0.60 GiB. The defaults leave room for that. With 4,608 slots a filled context of 16,384 positions passed with 0.45 GiB, but in one of
-eight shorter runs macOS compressed memory, so the default there is 4,096. 4,096 slots failed at 32,768 positions in two sessions, so
-the default above 16,384 positions is lower still. The server also keeps saved sessions in memory, up to 2 GiB by default, and these
-runs do not cover them.
+The least free memory depends on what else the Mac is doing. 32,768 positions with 3,840 slots passed in two more sessions, once with
+0.60 GiB and once with 4.82 GiB. The runs at 65,536 positions are from the second of these, so expect less there on a busier Mac.
+
+With 4,608 slots a filled context of 16,384 positions passed with 0.45 GiB, but in one of eight shorter runs macOS compressed memory,
+so the default there is 4,096. 4,096 slots failed at 32,768 positions in two sessions, so the default above 16,384 positions is lower
+still. The server also keeps saved sessions in memory, up to 2 GiB by default, and these runs do not cover them.
