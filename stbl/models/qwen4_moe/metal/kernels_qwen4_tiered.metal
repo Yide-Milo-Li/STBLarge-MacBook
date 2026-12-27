@@ -178,3 +178,105 @@ kernel void qw_tiered_attention(device const ushort *q [[buffer(0)]],
         o[i] = f32_to_bf16_rne(bf16_round(d_out) * bf16_round(s));
     }
 }
+
+// The host has compacted the masks and gathered all selected groups. A
+// threadgroup owns one head and entry, independent of the absolute prefix
+// length. Use the resident reducer's count, trace and partial-sum layout.
+kernel void qw_tiered_block_logits(device const ushort *q [[buffer(0)]],
+                                   device const ushort *keys [[buffer(1)]],
+                                   device const ushort *cold [[buffer(2)]],
+                                   device const uint *rows [[buffer(3)]],
+                                   device const uint *blocks [[buffer(4)]],
+                                   device float *trace [[buffer(5)]],
+                                   device float *maxima [[buffer(6)]],
+                                   device uint *used [[buffer(7)]],
+                                   constant AttentionParams &p [[buffer(8)]],
+                                   uint pair [[threadgroup_position_in_grid]],
+                                   uint t [[thread_index_in_threadgroup]]) {
+    const uint head = pair / p.entries, index = pair % p.entries;
+    device const uint *entry = blocks + QW_BLOCK_WORDS * index;
+    const bool occupied = (entry[1] | entry[2] | entry[3] | entry[4]) != 0u;
+    threadgroup float logits[QW_KEY_BLOCK];
+    float y = -INFINITY;
+    if (((entry[1u + (t >> 5u)] >> (t & 31u)) & 1u) != 0u) {
+        const ulong stride = ulong(p.kv_heads) * p.head_dim;
+        device const ushort *key = kv_row(keys, cold, rows, index, t, stride) + ulong(head / p.per_kv) * p.head_dim;
+        device const ushort *query = q + head * p.head_dim;
+        float score = 0.0f;
+        #pragma unroll(8)
+        for (uint c = 0u; c < p.head_dim; ++c) {
+            score = fma(bf16_to_f32(query[c]), bf16_to_f32(key[c]), score);
+        }
+        const float scaled = score * p.scale;
+        y = (scaled + 0.0f) * 1.4426950408889634074f;
+    }
+    logits[t] = y;
+    if (occupied) trace[pair * QW_ATTN_TRACE + 1u + t] = y;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t == 0u) {
+        float m = -INFINITY;
+        for (uint i = 0u; i < QW_KEY_BLOCK; ++i) m = fmax(m, logits[i]);
+        maxima[pair] = m;
+        if (pair == 0u) used[0] = p.entries;
+    }
+}
+
+// Each block uses the maximum over the preceding blocks of its own head.
+// Preserve both the four grouped sums and the ascending value FMA chain.
+kernel void qw_tiered_block_products(device const ushort *values [[buffer(0)]],
+                                     device const ushort *cold [[buffer(1)]],
+                                     device const uint *rows [[buffer(2)]],
+                                     device const uint *blocks [[buffer(3)]],
+                                     device const float *maxima [[buffer(4)]],
+                                     device float *trace [[buffer(5)]],
+                                     device float *partial [[buffer(6)]],
+                                     constant AttentionParams &p [[buffer(7)]],
+                                     uint pair [[threadgroup_position_in_grid]],
+                                     uint t [[thread_index_in_threadgroup]]) {
+    const uint head = pair / p.entries, index = pair % p.entries;
+    device const uint *entry = blocks + QW_BLOCK_WORDS * index;
+    if ((entry[1] | entry[2] | entry[3] | entry[4]) == 0u) return;
+    device float *tr = trace + pair * QW_ATTN_TRACE;
+    device float *dst = partial + pair * (p.head_dim + 8u);
+    float running = -INFINITY;
+    for (uint j = head * p.entries; j < pair; ++j) running = fmax(running, maxima[j]);
+    const float new_max = fmax(running, maxima[pair]);
+    const float shift = new_max == -INFINITY ? 0.0f : new_max;
+    threadgroup float prob[QW_KEY_BLOCK];
+    if (t == 0u) {
+        const bool rises = running < new_max;
+        tr[0] = rises ? exp2(running - new_max) : 1.0f;
+        dst[4] = rises ? 1.0f : 0.0f;
+    }
+    if (t < QW_KEY_BLOCK) {
+        const float v = exp2(tr[1u + t] - shift);
+        prob[t] = v;
+        tr[1u + t] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < 4u) {
+        float part[4];
+        for (uint j = 0u; j < 4u; ++j) {
+            float acc = 0.0f;
+            for (uint c = 2u * j; c < 32u; c += 8u) {
+                acc = acc + prob[32u * t + c];
+                acc = acc + prob[32u * t + c + 1u];
+            }
+            part[j] = acc;
+        }
+        dst[t] = (part[0] + part[1]) + (part[2] + part[3]);
+    }
+    const ulong stride = ulong(p.kv_heads) * p.head_dim;
+    const ulong channel = ulong(head / p.per_kv) * p.head_dim + t;
+    float result = 0.0f;
+    for (uint word = 0u; word < 4u; ++word) {
+        uint bits = entry[word + 1u];
+        while (bits) {
+            const uint c = word * 32u + ctz(bits);
+            device const ushort *value = kv_row(values, cold, rows, index, c, stride);
+            result = fma(bf16_round(prob[c]), bf16_to_f32(value[channel]), result);
+            bits &= bits - 1u;
+        }
+    }
+    dst[8u + t] = result;
+}

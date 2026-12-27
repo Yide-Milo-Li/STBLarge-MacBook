@@ -7,6 +7,12 @@ namespace stbl::models::qwen4_moe::metal {
 
 inline constexpr char kTieredLibrary[] = "qwen4_tiered";
 
+// One compact block list at a time, even for a multi-column tile. The
+// aligned count, maxima and partial sums have qw_block_reduce's layout.
+inline uint64_t kv_parallel_bytes(const ModelShape &s, uint32_t entries) {
+    return 16 + uint64_t{s.heads} * entries * (s.head_dim + 9) * sizeof(float);
+}
+
 // The main decoder and MTP use this workspace one submission at a time.
 // The caller waits for completion before reusing it for the next layer.
 class KvAttention {
@@ -18,7 +24,8 @@ public:
     // first dispatch. False also reports a failed read or an invalid block list.
     bool encode(const stbl::metal::compute::Dispatcher &dispatcher, stbl::metal::compute::CommandBatch &batch,
                 const ModelShape &shape, const QsaView &view, KvCache &cache, uint32_t columns,
-                const uint32_t *entries, stbl::metal::compute::ComputeError &err);
+                const uint32_t *entries, stbl::metal::compute::ComputeError &err,
+                const stbl::metal::compute::DeviceSpan &parallel = {});
     uint64_t bytes() const { return storage_.valid() ? storage_.bytes() : 0; }
 
 private:

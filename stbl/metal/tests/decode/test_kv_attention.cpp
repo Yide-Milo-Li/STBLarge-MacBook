@@ -32,11 +32,11 @@ void refusals(Dispatcher &d, const ModelShape &s, const QsaView &good, const Qsa
     uint32_t counts[kForwardWidth]{};
     if (columns) REQUIRE(qsa_write_column_blocks(s, good, width, counts, err));
     else REQUIRE(qsa_write_blocks(s, good, counts[0], err));
-    const auto encodes = [&](const QsaView &v) {
+    const auto encodes = [&](const QsaView &v, DeviceSpan parallel = {}) {
         CommandBatch batch;
         REQUIRE(d.begin_batch(batch, err));
         err = {};
-        const bool ok = stage.encode(d, batch, s, v, cache, columns, counts, err);
+        const bool ok = stage.encode(d, batch, s, v, cache, columns, counts, err, parallel);
         if (!ok && err.message.empty()) throw std::runtime_error("refusal without a reason");
         return ok;
     };
@@ -47,7 +47,28 @@ void refusals(Dispatcher &d, const ModelShape &s, const QsaView &good, const Qsa
     REQUIRE(!stage.bytes() && err.field == "tiered KV");
     REQUIRE(stage.prepare(d, s, cache.cold(), err));
     REQUIRE(encodes(good));
+    // This workspace is valid, so only an unmeasured device or shape refuses it.
+    const bool by_block = supports_parallel_qsa(d, s);
+    const auto needed = kv_parallel_bytes(s, a.max_entries);
+    DeviceBuffer region;
+    REQUIRE(d.alloc_shared(needed + 16, region, err));
+    REQUIRE(encodes(good, {&region, 0}) == by_block);
     const auto reads = cache.reads();
+    // A small ring can end before the requested workspace. Only a full
+    // slice reaches the overlap check.
+    const auto rejected = [&](const QsaView &v, DeviceSpan parallel) {
+        const bool fits = needed <= parallel.buffer->bytes() - parallel.offset_bytes;
+        return !encodes(v, parallel) && (!by_block || err.field == (fits ? "overlap" : "parallel KV attention"));
+    };
+    REQUIRE(rejected(good, good.weights.o));
+    REQUIRE(rejected(good, good.state));
+    QsaView inside = good;
+    inside.out = {&region, 0};
+    REQUIRE(rejected(inside, {&region, 0}));
+    REQUIRE(rejected(good, good.scratch));
+    REQUIRE(rejected(good, {good.out.buffer, good.out.buffer->bytes() - 16}));
+    REQUIRE(!encodes(good, {&region, 4}));
+    REQUIRE(cache.reads() == reads);
     const auto refused = [&](const char *what, auto change) {
         QsaView v = good;
         change(v);
@@ -186,6 +207,12 @@ void compare(Dispatcher &d, uint32_t first, uint32_t columns, uint32_t hot, bool
     REQUIRE(stage.prepare(d, s, max_cold, err));
     REQUIRE(stage.bytes() == groups * 8 * row + kForwardWidth * (s.index_budget / 4 + 2) * 128);
     REQUIRE(!stage.prepare(d, s, max_cold, err));
+    const bool by_block = large && supports_parallel_qsa(d, s);
+    DeviceBuffer partials;
+    if (by_block) {
+        REQUIRE(d.alloc_shared(kv_parallel_bytes(s, one.max_entries) + 32, partials, err));
+        memset(partials.contents(), 0x5a, partials.bytes());
+    }
     for (unsigned mode = sparse ? 3u : 0u; mode < (sparse ? 4u : 3u); ++mode) {
         // Ties leave an empty closing block, increasing scores omit block
         // zero, and scattered winners share only some groups across columns.
@@ -222,7 +249,8 @@ void compare(Dispatcher &d, uint32_t first, uint32_t columns, uint32_t hot, bool
             CommandBatch batch;
             GemvTiming timing;
             REQUIRE(d.begin_batch(batch, err));
-            if (tiered) REQUIRE(stage.encode(d, batch, s, trial, cache, columns, counts, err));
+            if (tiered) REQUIRE(stage.encode(d, batch, s, trial, cache, columns, counts, err,
+                                             parallel ? DeviceSpan{parallel, 16} : DeviceSpan{}));
             else if (parallel) REQUIRE(encode_parallel_qsa(d, batch, s, v, {parallel, 0}, err));
             else if (columns) REQUIRE(encode_qsa_attention_columns(d, batch, s, v, width, counts, err));
             else REQUIRE(encode_qsa_attention(d, batch, s, v, counts[0], err));
@@ -244,19 +272,35 @@ void compare(Dispatcher &d, uint32_t first, uint32_t columns, uint32_t hot, bool
             REQUIRE(!memcmp(bytes(v.scratch) + step.blocks, bytes(trial.scratch) + one.blocks, entries * kQsaBlockWords * 4));
             REQUIRE(!memcmp(bytes(v.out), out.data(), out.size()));
         }
+        const auto verify = [&] {
+            REQUIRE(!memcmp(bytes(v.scratch) + a.o, bytes(trial.scratch) + compact.o, width * qrow));
+            REQUIRE(!memcmp(bytes(v.scratch) + a.trace, bytes(trial.scratch) + compact.trace,
+                            uint64_t{s.heads} * counts[width - 1] * kQsaTraceValues * 4));
+            REQUIRE(!memcmp(bytes(v.scratch) + a.sig, bytes(trial.scratch) + compact.sig, compact.total_bytes - compact.sig));
+            REQUIRE(!memcmp(bytes(v.out), out.data(), out.size()));
+        };
+        const auto before = cache.reads();
         run(true);
-        REQUIRE(!memcmp(bytes(v.scratch) + a.o, bytes(trial.scratch) + compact.o, width * qrow));
-        REQUIRE(!memcmp(bytes(v.scratch) + a.trace, bytes(trial.scratch) + compact.trace,
-                        uint64_t{s.heads} * counts[width - 1] * kQsaTraceValues * 4));
-        REQUIRE(!memcmp(bytes(v.scratch) + a.sig, bytes(trial.scratch) + compact.sig, compact.total_bytes - compact.sig));
-        REQUIRE(!memcmp(bytes(v.out), out.data(), out.size()));
+        verify();
+        if (by_block) {
+            const auto after = cache.reads();
+            run(true, &partials);
+            verify();
+            REQUIRE(cache.reads() - after == after - before);
+            const auto *p = static_cast<const uint8_t *>(partials.contents());
+            uint32_t used;
+            memcpy(&used, p + 16, sizeof used);
+            REQUIRE(used == counts[width - 1]);
+            for (size_t i = 0; i < 16; ++i) REQUIRE(p[i] == 0x5a && p[partials.bytes() - i - 1] == 0x5a);
+        }
         for (auto &b : buffers) {
             const auto *p = static_cast<const uint8_t *>(b.contents());
             for (size_t i = 0; i < 16; ++i) REQUIRE(p[i] == 0x5a && p[b.bytes() - i - 1] == 0x5a);
         }
     }
     REQUIRE(cache.reads() && stage.bytes() <= (64u << 20));
-    if (sparse) REQUIRE(cache.reads() == width * 512);
+    if (sparse) REQUIRE(cache.reads() == width * 512 * (by_block ? 2 : 1));
+    if (by_block) std::cout << "PASS parallel QSA after eviction, first " << first << ", columns " << columns << std::endl;
     refusals(d, s, trial, compact, qsa_blocks_offset(one, columns != 0, 0), cache, columns);
     std::cout << "PASS tiered QSA, first " << first << (extended ? " extended" : "") << ", columns " << columns << ", hot " << hot
               << ", reads " << cache.reads() << ", stage " << stage.bytes() << std::endl;
@@ -353,6 +397,11 @@ int main(int argc, char **argv) try {
     compare(*d, 131072, 0, 8, false, true);
     if (supports_parallel_qsa(*d, shape_of(true))) {
         for (uint32_t columns : {0u, 8u}) for (uint32_t first : {2047u, 4093u, 32760u}) compare_parallel(*d, first, columns);
+        // The compact list can exceed 256 entries even though selection
+        // on the GPU stops at 32K. Include both a tile and the extra closing entry.
+        compare(*d, 4093, 8, 2048, true);
+        compare(*d, 66048, 8, 8, true);
+        compare(*d, 66048, 0, 8, true, true);
     } else std::cout << "skipped parallel QSA: not the measured device" << std::endl;
     // Optional because the small synthetic layer still writes over 260,000
     // groups. This exercises the final absolute row of a full 1M cache.

@@ -645,7 +645,15 @@ void Qwen4Decoder::trace_new_sequence(const char *event) {
 
 bool Qwen4Decoder::encode_selected(uint32_t layer, const QsaView &v, CommandBatch &batch, ComputeError &err) {
     const auto *counts = qsa_entries_[layer].data();
-    if (gather_kv(layer)) return kv_attention_->encode(disp_, batch, shape(), v, *kv_[layer], columns_, counts, err);
+    if (gather_kv(layer)) {
+        // The GPU selector is limited by absolute position. Once the host
+        // selects, only the number of selected blocks limits the partials.
+        DeviceSpan parallel;
+        if (layout_.qsa_workspace && v.position >= kFirstParallelQsaPosition &&
+            kv_parallel_bytes(shape(), layout_.qsa.max_entries) <= layout_.work_bytes - layout_.qsa_workspace)
+            parallel = at(layout_.qsa_workspace);
+        return kv_attention_->encode(disp_, batch, shape(), v, *kv_[layer], columns_, counts, err, parallel);
+    }
     if (columns_) return encode_qsa_attention_columns(disp_, batch, shape(), v, columns_, counts, err);
     return encode_qsa_attention(disp_, batch, shape(), v, counts[0], err);
 }

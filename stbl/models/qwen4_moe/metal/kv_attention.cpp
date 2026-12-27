@@ -47,7 +47,8 @@ bool KvAttention::prepare(const Dispatcher &d, const ModelShape &s, uint64_t max
 }
 
 bool KvAttention::encode(const Dispatcher &d, CommandBatch &batch, const ModelShape &s, const QsaView &v,
-                         KvCache &cache, uint32_t columns, const uint32_t *counts, ComputeError &err) {
+                         KvCache &cache, uint32_t columns, const uint32_t *counts, ComputeError &err,
+                         const DeviceSpan &parallel) {
     QsaLayout step, a;
     QsaStateLayout state;
     if (!qsa_layout(s, v.context, step, err, true) || !qsa_state_layout(s, v.context, state, err, v.kv_rows)) return false;
@@ -87,6 +88,20 @@ bool KvAttention::encode(const Dispatcher &d, CommandBatch &batch, const ModelSh
         err = {"overlap", "tiered QSA output, scratch and state must be disjoint"};
         return false;
     }
+    if (parallel.buffer) {
+        if (!supports_parallel_qsa(d, s)) {
+            err = {"tiered KV", "parallel attention needs the measured device, shader and shape"};
+            return false;
+        }
+        const uint64_t size = kv_parallel_bytes(s, step.max_entries);
+        const auto region = kernel_arg(parallel, size, true).slice;
+        if (!validate_buffer_slice(region, size, 16, "parallel KV attention", err)) return false;
+        if (slices_overlap(region, work) || slices_overlap(region, kept) || slices_overlap(region, out) ||
+            slices_overlap(region, kernel_arg(v.weights.o, uint64_t{s.hidden} * qrow * 2, false).slice)) {
+            err = {"overlap", "parallel KV attention needs separate block storage"};
+            return false;
+        }
+    }
     // Adjacent layers can have identical shapes and cursors. Their hot
     // planes must still belong to the cache that supplies the cold rows.
     const auto *base = static_cast<const uint8_t *>(v.state.buffer->contents());
@@ -115,27 +130,48 @@ bool KvAttention::encode(const Dispatcher &d, CommandBatch &batch, const ModelSh
     const auto o = at(v.scratch, a.o);
     for (uint32_t i = 0; i < width; ++i) {
         const uint32_t n = counts[i];
-        const KernelBuffer args[] = {
-            kernel_arg(at(v.scratch, a.q + i * qrow * 2), qrow * 2, false),
-            kernel_arg(at(v.scratch, a.qraw + i * qrow * 4), qrow * 4, false),
-            kernel_arg(at(v.state, state.keys), v.kv_rows * row_bytes, false),
-            kernel_arg(at(v.state, state.values), v.kv_rows * row_bytes, false),
-            kernel_arg(at(v.scratch, qsa_blocks_offset(step, columns != 0, i)), n * kQsaBlockWords * 4, false),
-            kernel_arg(at(o, i * qrow * 2), qrow * 2, true),
-            kernel_arg(at(v.scratch, a.trace), uint64_t{s.heads} * n * kQsaTraceValues * 4, true),
-            kernel_arg(at(v.scratch, a.sig), qrow * 4, true),
-            kernel_arg(at(v.scratch, a.closed), (qrow + s.heads) * 4, true),
-            kernel_arg({&storage_, 0}, plane, false),
-            kernel_arg({&storage_, plane}, plane, false),
-            kernel_arg({&storage_, 2 * plane + i * map_stride}, n * 32 * sizeof(uint32_t), false),
-        };
+        const auto q = kernel_arg(at(v.scratch, a.q + i * qrow * 2), qrow * 2, false);
+        const auto raw = kernel_arg(at(v.scratch, a.qraw + i * qrow * 4), qrow * 4, false);
+        const auto keys = kernel_arg(at(v.state, state.keys), v.kv_rows * row_bytes, false);
+        const auto values = kernel_arg(at(v.state, state.values), v.kv_rows * row_bytes, false);
+        const auto blocks = kernel_arg(at(v.scratch, qsa_blocks_offset(step, columns != 0, i)), n * kQsaBlockWords * 4, false);
+        const auto attention = kernel_arg(at(o, i * qrow * 2), qrow * 2, true);
+        const auto sig = kernel_arg(at(v.scratch, a.sig), qrow * 4, true);
+        const auto closed = kernel_arg(at(v.scratch, a.closed), (qrow + s.heads) * 4, true);
+        const auto cold_k = kernel_arg({&storage_, 0}, plane, false);
+        const auto cold_v = kernel_arg({&storage_, plane}, plane, false);
+        const auto rows = kernel_arg({&storage_, 2 * plane + i * map_stride}, n * 32 * sizeof(uint32_t), false);
+        const uint32_t pairs = s.heads * n;
+        const auto trace = at(v.scratch, a.trace);
+        const uint64_t traces = uint64_t{pairs} * kQsaTraceValues * 4;
         const struct {
             uint32_t head_dim, kv_heads, per_kv, entries, last;
             float scale;
         } params{hd, s.kv_heads, s.heads / s.kv_heads, n, static_cast<uint32_t>((v.position + i) / kQsaKeyBlock),
                  1.0f / std::sqrt(static_cast<float>(hd))};
-        if (!d.encode_kernel(batch, kTieredLibrary, "qw_tiered_attention", args, 12, &params, sizeof params,
-                             {s.heads, std::max(hd, kQsaKeyBlock)}, err)) return false;
+        if (!parallel.buffer) {
+            const KernelBuffer args[] = {q, raw, keys, values, blocks, attention, kernel_arg(trace, traces, true),
+                                         sig, closed, cold_k, cold_v, rows};
+            if (!d.encode_kernel(batch, kTieredLibrary, "qw_tiered_attention", args, 12, &params, sizeof params,
+                                 {s.heads, std::max(hd, kQsaKeyBlock)}, err)) return false;
+            continue;
+        }
+        // Dispatches are ordered. Reuse the existing parallel workspace
+        // and the trace only after the preceding column's reduction.
+        const uint64_t maxima_bytes = uint64_t{pairs} * 4, products_bytes = maxima_bytes * (hd + 8);
+        const auto maxima = at(parallel, 16), products = at(maxima, maxima_bytes);
+        const KernelBuffer logits[] = {q, keys, cold_k, rows, blocks, kernel_arg(trace, traces, true),
+                                       kernel_arg(maxima, maxima_bytes, true), kernel_arg(parallel, 4, true)};
+        const KernelBuffer partials[] = {values, cold_v, rows, blocks, kernel_arg(maxima, maxima_bytes, false),
+                                         kernel_arg(trace, traces, true), kernel_arg(products, products_bytes, true)};
+        const KernelBuffer reduce[] = {raw, blocks, kernel_arg(trace, traces, false), kernel_arg(products, products_bytes, false),
+                                       attention, sig, closed, kernel_arg(parallel, 4, false)};
+        if (!d.encode_kernel(batch, kTieredLibrary, "qw_tiered_block_logits", logits, 8, &params, sizeof params,
+                             {pairs, kQsaKeyBlock}, err) ||
+            !d.encode_kernel(batch, kTieredLibrary, "qw_tiered_block_products", partials, 7, &params, sizeof params,
+                             {pairs, hd}, err) ||
+            !d.encode_kernel(batch, kQwen4Library, "qw_block_reduce", reduce, 8, &params, sizeof params,
+                             {s.heads, hd}, err)) return false;
     }
     if (!columns) return encode_projection(d, batch, s.hidden, qrow, v.weights.o, o, v.out, err);
     return encode_projection_columns(d, batch, {s.hidden, qrow, v.weights.o, o, v.out, {}}, columns, err);
