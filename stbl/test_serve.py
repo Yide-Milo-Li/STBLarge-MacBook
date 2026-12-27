@@ -5069,6 +5069,96 @@ def check_session_files(ckpt):
         h.close()
 
 
+def check_slot_disk(ckpt):
+    """POST /slots/{id}?action=save of a conversation whose state is on disk (--session-disk-gib): its file is copied and stays; the
+    save restores to the ids of a server with room for it, and the conversation goes on. A file gone or cut short, or a save that
+    cannot be written: an error, the earlier save of that name and the conversation as they were."""
+    from unittest import mock
+
+    import serve
+    import session_files
+    m1, m3 = [SYS, {"role": "user", "content": "first question about the weather"}], [SYS, {"role": "user", "content": "something else entirely"}]
+    keep_dir, ask = serve.Handler.slot_dir, {"max_tokens": 24, "stbl_ids": True}
+
+    def spilled(budget_gib=1500 / 2**30):
+        """(server, c1's next request, c1's session on a server whose memory holds one conversation, the saves' directory)"""
+        e = make_engine(ckpt, budget_gib=budget_gib, prefix_min=10**6)
+        d = tempfile.mkdtemp(prefix="stbl-test-slot-disk-")
+        e.store.spill, serve.Handler.slot_dir = session_files.Spill(os.path.join(d, "sessions"), 1 << 20), os.path.join(d, "saves")
+        h = Http(e)
+        r = h.post("/v1/chat/completions", {"messages": m1, "conversation_id": "c1", **ask})[1]
+        m2 = m1 + [r["choices"][0]["message"], {"role": "user", "content": "and the second question"}]
+        h.post("/v1/chat/completions", {"messages": m3, "conversation_id": "c2", **ask})
+        return h, m2, e.store.get("c1"), serve.Handler.slot_dir
+
+    def go_on(h, m2, sid="c1"):
+        r = h.post("/v1/chat/completions", {"messages": m2, "conversation_id": sid, **ask})[1]
+        return r["stbl"]["cached_tokens"], r["stbl"]["ids"]
+    save = lambda h: h.post("/slots/c1?action=save", {"filename": "a"})  # noqa: E731
+    files = lambda d: {f: open(os.path.join(d, f), "rb").read() for f in sorted(os.listdir(d))} if os.path.isdir(d) else {}  # noqa: E731
+    try:
+        h, m2, _, _ = spilled(0.5)
+        want = go_on(h, m2)
+        h.close()
+        h, m2, s, d = spilled()
+        on, state = s.disk, s.state
+        src = open(on[0], "rb").read() if on else b""
+        c, r = save(h)
+        got = files(d)
+        say("slot_disk.saved", bool(on) and state is None and c == 200 and r["n_written"] == on[1] == len(src) and got.get("a.state") == src
+            and sorted(got) == ["a.json", "a.state"] and s.disk == on and os.path.isfile(on[0]), f"on disk {bool(on)}: {c}, {sorted(got)}, its own file kept {s.disk == on}")
+        back = h.post("/slots/c9?action=restore", {"filename": "a"})[0], go_on(h, m2, "c9")
+        say("slot_disk.restored", back == (200, want) and want[0] > 0, f"restore {back[0]}, then {back[1][0]} tokens cached, ids as with room for it {back[1][1] == want[1]}")
+        h.close()
+        h, m2, s, d = spilled()
+        c = save(h)[0]
+        n, ids = go_on(h, m2)
+        say("slot_disk.goes_on", c == 200 and (n, ids) == want, f"save {c}, then {n} tokens cached, ids equal {ids == want[1]}")
+        h.close()
+
+        def cut(p):
+            with open(p, "r+b") as f:
+                f.truncate(20)
+        real = open
+
+        def full(p, mode="r", *a, **k):  # half of the state written, then the disk is full
+            f = real(p, mode, *a, **k)
+            if "w" in mode and p.endswith(".state.part"):
+                write = f.write
+                f = mock.MagicMock(wraps=f)
+                f.__enter__.return_value = f
+                f.write.side_effect = lambda b: (write(b[:len(b) // 2]), exec("raise OSError(28, 'No space left on device')"))
+            return f
+        for name, spoil, patch, word in (("gone", os.remove, None, "send another request"), ("short", cut, None, "send another request"), ("full", None, full, "No space left")):
+            h, m2, s, d = spilled()
+            os.makedirs(d)
+            for f in ("a.json", "a.state"):  # an earlier save
+                open(os.path.join(d, f), "w").write("earlier")
+            old = files(d)
+            if spoil and s.disk:
+                spoil(s.disk[0])
+            with mock.patch.object(session_files, "open", patch or real, create=True):
+                c, r = save(h)
+            same = files(d) == old
+            n, ids = go_on(h, m2)
+            again = save(h)[0]
+            say(f"slot_disk.{name}", c == 500 and word in r["error"]["message"] and same and ids == want[1] and n == (want[0] if name == "full" else 0) and again == 200,
+                f"{c} {(r.get('error') or {}).get('message', '')[:150]!r}, the earlier save kept, nothing left beside it {same}; then {n} tokens cached, ids equal {ids == want[1]}, save {again}")
+            h.close()
+        h, m2, s, d = spilled()
+        s.disk, on = None, s.disk  # counter-example: only the engine's state and those in memory looked at
+        c, r = save(h)
+        s.disk = on
+        caught("slot_disk.memory_only", c == 404, f"{c} {(r.get('error') or {}).get('message', '')[:60]!r}")
+        h.close()
+    finally:
+        serve.Handler.slot_dir = keep_dir
+    p, most = os.path.join(tempfile.mkdtemp(prefix="stbl-test-blocks-"), "f"), []
+    blocks = [b"x" * 100, b"y" * 50, b""]
+    dg = run(lambda: session_files.durable_write(p, mock.Mock(read=lambda n: (most.append(n), blocks.pop(0))[1])))
+    say("slot_disk.in_blocks", bool(most) and open(p, "rb").read() == b"x" * 100 + b"y" * 50 and dg == session_files.sha256_of(b"x" * 100 + b"y" * 50) and max(most) <= 1 << 24, f"read at most {max(most, default=0)} bytes at a time")
+
+
 # ---- system messages after the conversation has started (--mid-system): inline (where they stand; a user message
 # <system-reminder>...</system-reminder> when the template refuses a system turn there), merge, reject; the same on /v1/messages
 # (Claude Code's shape), /v1/chat/completions and /v1/responses and their token counts; a resent history's cache; the other
@@ -7597,6 +7687,7 @@ def main():
               "thinks": check_thinks, "anthropic_tools": check_anthropic_tools, "shapes": check_shapes, "end_token": check_end_token,
               "resume_seq": check_resume_seq,
               "resume_models": check_resume_models, "ckpt_merge": check_ckpt_merge, "session_files": check_session_files,
+              "slot_disk": check_slot_disk,
               "mid_system": check_mid_system,
               "queue": check_queue, "stream_end": check_stream_end, "native_ids": check_native_ids,
               "prefix_disk": check_prefix_disk, "prefix_fp": check_prefix_fp, "prune": check_prune, "spill": check_spill, "spill_switch": check_spill_switch,

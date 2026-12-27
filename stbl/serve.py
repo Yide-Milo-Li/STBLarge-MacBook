@@ -2990,7 +2990,7 @@ class Handler(BaseHTTPRequestHandler):
             eng.hold(sid)
             if action == "save":
                 sess = eng.store.get(sid)
-                if sess is None or not sess.turns or (eng.cur is not sess and sess.state is None):
+                if sess is None or not sess.turns or (eng.cur is not sess and sess.state is None and not sess.disk):
                     return self.fail(404, f"no conversation {sid!r} with an engine state to save: send a request with this conversation_id "
                                           "first")
                 self.worked = True

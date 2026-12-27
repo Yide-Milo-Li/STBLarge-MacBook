@@ -53,22 +53,28 @@ def fingerprint(ckpt, env):
 
 
 def durable_write(path, data):
-    """data (bytes, or a contiguous numpy array) to path through path.part: the file synced, renamed, then its directory synced, so
-    that after a power loss or a kernel crash path is the old file or the whole new one, not a renamed file whose data never
-    reached the disk. Returns data's sha256 (hex). For the files kept across restarts: prefix snapshots and /slots saves."""
-    mv = memoryview(data).cast("B")
-    digest = hashlib.sha256(mv).hexdigest()
-    with open(path + ".part", "wb") as f:
-        f.write(mv)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(path + ".part", path)
+    """data (bytes, a contiguous numpy array, or a file read in blocks) to path through path.part: the file synced, renamed, then its
+    directory synced, so that after a power loss or a kernel crash path is the old file or the whole new one, not a renamed file whose
+    data never reached the disk. Written in part (a full disk), path.part is removed and path is as it was. Returns data's sha256
+    (hex). For the files kept across restarts: prefix snapshots and /slots saves."""
+    digest = hashlib.sha256()
+    try:
+        with open(path + ".part", "wb") as f:
+            for b in iter(lambda: data.read(1 << 24), b"") if hasattr(data, "read") else [memoryview(data).cast("B")]:
+                digest.update(b)
+                f.write(b)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(path + ".part", path)
+    except OSError:
+        remove_snapshot(path + ".part")
+        raise
     fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
-    return digest
+    return digest.hexdigest()
 
 
 def sha256_of(buf):
@@ -98,7 +104,7 @@ def old_prefixes(root, model, fp, lib_md5):
 
 
 def remove_snapshot(path):
-    """A prefix snapshot file of this build that cannot be used (no checksum, or one it does not match): a cache file, removed."""
+    """A prefix snapshot file of this build that cannot be used (no checksum, or one it does not match), or a file written in part."""
     try:
         os.remove(path)
     except OSError:
@@ -219,19 +225,27 @@ def path_of(d, name):
 
 def save(eng, sess, base, record):
     """Writes the record (a dict: what the caller keeps, e.g. its messages and settings) and, when sess has an engine state (it is
-    the engine's or saved in memory), that state and the session's tokens. Returns (tokens saved, state bytes written)."""
+    the engine's, or saved in memory or on disk: then copied from there, where it stays), that state and the session's tokens.
+    Returns (tokens saved, state bytes written). OSError, an earlier save of that name kept, when the state cannot be read or written."""
     os.makedirs(os.path.dirname(base), exist_ok=True)
     data = {"format": FORMAT, "model": os.path.abspath(eng.ckpt_path), "lib_md5": eng.lib_md5, "fp": getattr(eng, "fp", None), "ctx": eng.ctx,
             "time": time.time(), **record}
     n, nbytes = 0, 0
-    if sess is not None and sess.turns and (eng.cur is sess or sess.state is not None):
-        buf = eng.save_state() if eng.cur is sess else sess.state
-        digest = durable_write(base + ".state", buf)
+    if sess is not None and sess.turns and (eng.cur is sess or sess.state is not None or sess.disk):
+        if eng.cur is sess or sess.state is not None:
+            buf = eng.save_state() if eng.cur is sess else sess.state
+            digest, nbytes = durable_write(base + ".state", buf), int(buf.nbytes)
+        else:  # Spill's file
+            path, nbytes = sess.disk
+            if not os.path.isfile(path) or os.path.getsize(path) != nbytes:
+                raise OSError("its state on disk is missing or of another size: send another request with this conversation_id, then save")
+            with open(path, "rb") as f:
+                digest = durable_write(base + ".state", f)
         data["session"] = {"msgs": sess.msgs, "tools": sess.tools, "think": sess.think, "pending": list(sess.pending),
-                           "hist": list(sess.hist), "state_bytes": int(buf.nbytes), "state_sha256": digest}
+                           "hist": list(sess.hist), "state_bytes": nbytes, "state_sha256": digest}
         if getattr(sess, "imgs", None):  # the images among its tokens (their positions: the state holds none)
             data["session"]["imgs"] = [[s, n, key, list(grid)] for s, n, key, grid in sess.imgs]
-        n, nbytes = len(sess.hist), int(buf.nbytes)
+        n = len(sess.hist)
     durable_write(base + ".json", json.dumps(data, ensure_ascii=False).encode())
     return n, nbytes
 
