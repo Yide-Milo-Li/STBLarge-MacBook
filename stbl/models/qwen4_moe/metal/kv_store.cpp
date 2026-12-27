@@ -137,12 +137,10 @@ KvStore::KvStore(const std::string &directory, uint64_t max_groups, size_t row_b
     if (retry_interrupted([&] { return ::unlinkat(dir.fd, name.c_str(), 0); }) < 0)
         throw std::system_error(errno, std::generic_category(), "KV store cannot unlink private spill file");
 #if defined(__APPLE__)
-    // A cached spill would compete with the hot window, and read-ahead is wasted
-    // on sparse groups. The trailing CRC leaves most records off a page boundary,
-    // so the kernel may still pass them through its cache.
-    if (retry_interrupted([&] { return ::fcntl(file.fd, F_NOCACHE, 1); }) < 0 ||
-        retry_interrupted([&] { return ::fcntl(file.fd, F_RDAHEAD, 0); }) < 0)
-        throw std::system_error(errno, std::generic_category(), "KV store cannot turn off file caching");
+    // Nearby queries often select the same immutable groups. Let macOS reuse
+    // their file pages, but avoid reading ahead across gaps in the selection.
+    if (retry_interrupted([&] { return ::fcntl(file.fd, F_RDAHEAD, 0); }) < 0)
+        throw std::system_error(errno, std::generic_category(), "KV store cannot turn off read-ahead");
 #endif
     check_space(file.fd, max_groups * record_bytes_);
     // The OS can reuse both a descriptor and an unlinked file's name.
