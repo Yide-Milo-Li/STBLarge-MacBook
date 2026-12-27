@@ -12,7 +12,8 @@ max_model_len: --ctx less 8); a request that does not fit gets vLLM's 400 ("This
 too): a conversation that does not fit drops its earliest turns (usage.context_shift says how many) and is prefilled again from
 the system prefix; its output then answers the shorter conversation. stop (strings, also across tokens) and stop_token_ids end it
 with the token that completes one: the text ends before the string (a stream never shows it), finish_reason "stop",
-stop_reason the string or the id. n choices run one after the other; logprobs / top_logprobs (<= 20) give the model's own
+stop_reason the string or the id. A stop string counts only in the answer: not in the reasoning, the line breaks before the
+answer, a tool call, or the end token. n choices run one after the other; logprobs / top_logprobs (<= 20) give the model's own
 log probabilities (before temperature); a "model" that is not one of --served-model-name's is a 404. Images (image parts as
 data URLs or base64) on a model whose directory has a vision_serve.py (models/qwen4_exp, models/qwen4_moe), one request at a time; a 400 that says
 why on any other model, on a checkpoint its model.json does not mark images_checked, with --parallel N above 1, and for an
@@ -831,16 +832,44 @@ class SwitchFailed(RuntimeError):
     before the switch; the checkpoint stays."""
 
 
+def answer_at(text, after):
+    """Where a request's stop strings start to count in the output text: past the end of the thinking `after` and the line breaks
+    that follow it (the end of text while there is none); after "": past the line breaks text starts with; after None: at 0.
+    Stopper, Engine.parse and Streamer all go by it."""
+    return 0 if after is None else len(text) - len((text.partition(after)[2] if after else text).lstrip("\n"))
+
+
 class Stopper:
     """A request's stop strings and stop_token_ids. cut() tells how many of a round's tokens to keep: through the token that
-    completes a stop string (also one that began in earlier tokens) or that is a stop id; `hit` is what stopped it."""
+    completes a stop string (also one that began in earlier tokens) or that is a stop id; `hit` is what stopped it. A stop string
+    counts when all of it lies in the answer's text: from answer_at on, before the first of `tools` (the strings that open a tool
+    call), after which none counts, and before the end token, whose own characters are no text. A stop id counts anywhere."""
 
-    def __init__(self, tok, strings, ids):
-        self.tok, self.strings, self.ids, self.hit = tok, strings, frozenset(ids), None
-        self.window = max(map(len, strings), default=0) + 8  # tokens of the output before the round decoded with it
+    def __init__(self, tok, strings, ids, after=None, tools=()):
+        self.tok, self.strings, self.ids, self.after, self.tools, self.hit = tok, strings, frozenset(ids), after, tools, None
+        self.window = max(map(len, [*strings, *tools, after or ""])) + 8  # tokens of the output before the round decoded with it
+        # the output's token that what follows the thinking starts in, and that token's characters before it; the same of the
+        # answer's first character past the line breaks (answer_at); None: not there yet
+        self.begin, self.first = None if after else (0, 0), (0, 0) if after is None else None
+        self.called, self.ends = False, tok.eos_ids  # a tool call has begun; the tokens that end the output by themselves
+
+    def answer(self):
+        """The thinking was ended for the model (Engine.close_thinking): what it writes from here on, a new output, follows it."""
+        self.begin = (0, 0)
+
+    def begins(self, seen, n):
+        """Whether the thinking has ended with the last of the tokens seen (the first of them the output's token n)."""
+        text = self.tok.decode(seen)
+        if self.after in text:
+            self.begin = self.place(seen, n, len(text) - text.index(self.after) - len(self.after))
+        return self.begin is not None
+
+    def place(self, seen, n, rest):
+        """(token, its characters before) of the text's last `rest` characters, which begin in the last of the tokens seen."""
+        return n + len(seen) - 1, max(0, len(self.tok.decode(seen[-1:])) - rest)
 
     @staticmethod
-    def of(req, tok):
+    def of(req, tok, after=None, tools=()):
         s, ids = req.get("stop"), req.get("stop_token_ids") or []
         strings = [s] if isinstance(s, str) else s if isinstance(s, list) else [] if s is None else None
         if strings is None or not all(isinstance(x, str) for x in strings):
@@ -850,22 +879,35 @@ class Stopper:
         strings = [x for x in strings if x]
         if len(strings) > LIST_MAX:  # each is looked for at every token
             raise ValueError(f"stop takes at most {LIST_MAX} strings, got {len(strings)}")
-        return Stopper(tok, strings, ids) if strings or ids else None
+        return Stopper(tok, strings, ids, after, tools) if strings or ids else None
 
     def cut(self, out, new):
-        tail = out[-self.window:] if self.strings else []
-        prev = self.tok.decode(tail) if self.strings else ""
+        n = max(0, len(out) - self.window)
+        if self.begin and not self.first:  # line breaks so far: all of them are looked at again
+            n = min(n, self.begin[0])
+        buf, prev = out[n:] + new if self.strings else [], None  # the output from its token n on
         for q, t in enumerate(new):
             if t in self.ids:
                 self.hit = t
                 return q + 1
-            if self.strings:
-                text = self.tok.decode(tail + new[:q + 1])
+            if self.strings and not self.called and t not in self.ends:
+                e = len(out) - n + q + 1
+                if self.begin is None and not self.begins(buf[:e], n):
+                    continue
+                i, skip = (self.begin[0] - n, self.begin[1]) if self.begin[0] >= n else (0, 0)
+                prev = self.tok.decode(buf[i:e - 1]) if prev is None else prev
+                text = self.tok.decode(buf[i:e])
+                if self.first:
+                    at = len(self.tok.decode(buf[i:self.first[0] - n])) + self.first[1] if self.first[0] >= n else 0
+                else:
+                    at = skip + answer_at(text[skip:], "")
+                    self.first = self.place(buf[:e], n, len(text) - at) if at < len(text) else None
+                calls = [k for s in self.tools if (k := text.find(s, skip)) >= 0]
                 for s in self.strings:
-                    if s in text[max(0, len(prev) - len(s) + 1):]:  # it ends in this token
+                    if s in text[max(at, len(prev) - len(s) + 1):min(calls, default=None)]:  # it ends in this token
                         self.hit = s
                         return q + 1
-                prev = text
+                prev, self.called = text, bool(calls)
         return None
 
 
@@ -1718,6 +1760,22 @@ class Engine:
         return ids[0]
 
     # ---- chat
+    def stops_after(self, req, think):
+        """What a request's stop strings count after (answer_at's `after`): the marker the model opens its answer with, else the end
+        of the thinking, "" without thinking; None, from the start of the output, where the reply goes on with the last message (its
+        thinking closed, its answer begun in the prompt)."""
+        if req.get("continue_final_message"):
+            return None
+        return self.E.answer_open or (self.E.thinking_end if self.E.thinks(think) else "")
+
+    def stopper_of(self, req, think):
+        """A chat request's Stopper. A forced call (tool_choice "required" / a named function) is all tool call: only its stop ids."""
+        forced = req.get("tool_choice") not in (None, "auto", "none")
+        s = Stopper.of(req, self.tok, self.stops_after(req, think), self.E.tool_stops if tool_choice(req) else ())
+        if s and forced:
+            s.strings = []
+        return s
+
     def think_of(self, req):
         return think_mode(req, self.default_kwargs)
 
@@ -1856,7 +1914,7 @@ class Engine:
         ratio = self.ratio_of(req)
         if sampler is not None and (sampler.miro or sampler.xtc_p) and (ratio or (cons and sampler.miro)):
             raise ValueError("mirostat / xtc_probability do not go with draft_accept_ratio below 1, nor mirostat with a constrained reply")
-        stopper = Stopper.of(req, self.tok)
+        stopper = self.stopper_of(req, think)
         proc = gen_opts.LogitProc.of(req, self.tok, self.eos_ids, stopper.ids if stopper else ())
         ch = self.last_choice = (Choice(sampler, k, cons, ratio, self.eos_ids, proc) if sampler or k is not None or cons or ratio or proc
                                  else None)
@@ -1954,26 +2012,29 @@ class Engine:
             return out, st
         if ch is not None and ch.cons is not None:
             ch.cons.state = ch.cons.g.start  # the end of the thinking is in: a response_format starts here
+        if stopper and stopper.after == self.E.thinking_end:  # (not a marker the model is still to open its answer with)
+            stopper.answer()
         head = out + close
         out2, st2 = self.turn(sess, close, left, (lambda o: emit(head + o)) if emit else None, None, ch=ch, alive=alive, stopper=stopper)
         st2.update({k: st[k] for k in ("prompt_tokens", "cached_tokens", "prefill_tokens", "prefill_s", "checkpoint_s")},
                    gen_tokens=len(head) + len(out2), think_budget=info)
         return head + out2, st2
 
-    def parse(self, out, think, tools=None, calls=True, stop=None):
+    def parse(self, out, think, tools=None, calls=True, stop=None, after=None):
         """The completion out as a message; tools (the request's) type the call arguments; calls False (tool_choice "none"):
-        no calls, their text stays in the content; stop (st["stop_reason"]): the text ends before that stop string, or
-        without that stop token."""
+        no calls, their text stays in the content; stop (st["stop_reason"]): the text ends before that stop string (the first from
+        answer_at on; after: stops_after's), or without that stop token."""
         text = self.tok.decode(out[:-1] if isinstance(stop, int) else out)
         eos = self.E.eos_token
-        if isinstance(stop, str) and stop in text:
-            text = text[:text.index(stop)]
+        if isinstance(stop, str) and (i := text.find(stop, answer_at(text, after))) >= 0:
+            text = text[:i]
         try:
             msg = self.E.parse(text if out[-1] in self.eos_ids else text + eos, think, tools)
         except Exception:  # noqa: BLE001  (not the model's format: the raw text)
             msg = {"role": "assistant", "content": text[:-len(eos)] if text.endswith(eos) else text, "reasoning_content": "", "tool_calls": []}
-        if self.E.thinks(think) and self.E.thinking_end not in text:  # the thinking never closed (cut by max_tokens or a
-            # stop): all of it is reasoning, as the stream (Streamer.deltas) and vLLM's reasoning parsers give it
+        if self.E.thinks(think) and self.E.thinking_end not in text and not (isinstance(stop, str) and after and after in text):
+            # the thinking never closed (cut by max_tokens or a stop token): all of it is reasoning, as the stream
+            # (Streamer.deltas) and vLLM's reasoning parsers give it
             body = text[:-len(eos)] if text.endswith(eos) else text
             # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
             body = body.removeprefix(getattr(getattr(self.E, "chat", None), "thinking_start_token", ""))  # a model that opens it
@@ -2601,16 +2662,17 @@ class Streamer:
     """Content (and reasoning) deltas of a growing completion, holding back what may still turn into the tool calls block
     (DeepSeek-V4.1: DSML), a special token or an unfinished character."""
 
-    def __init__(self, eng, think, tools=None, calls=True, stops=(), stop_ids=(), edges=False):
+    def __init__(self, eng, think, tools=None, calls=True, stopper=None, edges=False):
         self.eng, self.think, self.sent, self.first = eng, think, {"reasoning_content": 0, "content": 0}, True
         E = eng.E
         # edges: the reasoning and the answer without the white space the chat template writes around them (Format.edges), as
         # the parsed message has them (Engine.parse); what may still be that white space waits; the rest of their white space is sent
         self.edges = E.edges if edges else ("", "", "")
-        self.stops = [*(E.tool_stops if calls else []), E.eos_token, *stops]  # stops: the request's stop strings
+        self.stops = [*(E.tool_stops if calls else []), E.eos_token]
         if calls and self.edges[2]:
             self.stops = [self.edges[2] + s for s in E.tool_stops] + self.stops
-        self.stop_ids = frozenset(stop_ids)  # the request's stop tokens: the last token, not shown
+        # the request's (its Stopper): the stop strings, what they count after, and the stop tokens (the last token, not shown)
+        self.asked, self.after, self.stop_ids = (stopper.strings, stopper.after, stopper.ids) if stopper else ([], None, frozenset())
         self.tools, self.calls, self.ids, self.args = tools, calls, [], []  # tool calls: their ids, the arguments sent
 
     def _call_delta(self, i, name, target):
@@ -2646,13 +2708,15 @@ class Streamer:
         return res
 
     @staticmethod
-    def hold(text, stops):
-        """text up to its first stop (all of it final); without one, less what may be the start of a stop or of a character."""
-        cut = [text.find(s) for s in stops if s in text]
-        if cut:
-            return text[:min(cut)]
-        for s in stops:
-            for n in range(min(len(s) - 1, len(text)), 0, -1):
+    def hold(text, stops, asked=(), at=0):
+        """text up to its first stop (all of it final); without one, less what may be the start of a stop or of a character. asked:
+        more stops, that count from character `at` on and before the first of the others."""
+        end = min((text.find(s) for s in stops if s in text), default=None)
+        cut = [i for s in asked if (i := text.find(s, at, end)) >= 0]
+        if cut or end is not None:
+            return text[:min(cut, default=end)]
+        for s, a in [*((s, 0) for s in stops), *((s, at) for s in asked)]:
+            for n in range(min(len(s) - 1, len(text) - a), 0, -1):
                 if text.endswith(s[:n]):
                     return text[:-n]
         return text.rstrip("�")
@@ -2674,7 +2738,10 @@ class Streamer:
                 parts = {"reasoning_content": self.hold(r, [before + end]) if not sep else r.removesuffix(before), "content": c if sep else ""}
         res = []
         for k, v in parts.items():
-            v = self.hold(v, self.stops)
+            if self.after is None:
+                v = self.hold(v, self.stops, self.asked)
+            else:  # the request's stop strings in the answer alone, from where answer_at has it
+                v = self.hold(v, self.stops, self.asked if k == "content" else (), answer_at(v, ""))
             if len(v) > self.sent[k]:
                 res.append((k, v[self.sent[k]:]))
                 self.sent[k] = len(v)
@@ -3210,8 +3277,7 @@ class Handler(BaseHTTPRequestHandler):
         def chunk(delta, finish=None, **more):
             return {**base, "choices": [{"index": i, "delta": delta, "finish_reason": finish, **more}]}
         if stream:
-            stopper = Stopper.of(req, eng.tok)
-            sm = Streamer(eng, think, tools, calls, stopper.strings if stopper else (), stopper.ids if stopper else (), edges=True)
+            sm = Streamer(eng, think, tools, calls, eng.stopper_of(req, think), edges=True)
 
             def emit(out):
                 if sm.first:  # the session is known once the prompt is in: the conversation the request went on with
@@ -3228,7 +3294,7 @@ class Handler(BaseHTTPRequestHandler):
                     lp_sent[0] = len(ch.lp)
         out, st = eng.chat(req, sid, emit, given, self.alive)
         lp = eng.last_choice.lp if eng.last_choice is not None and eng.last_choice.k is not None else None
-        msg = eng.parse(out, think, tools, calls, st["stop_reason"])
+        msg = eng.parse(out, think, tools, calls, st["stop_reason"], eng.stops_after(req, think))
         if forced:  # the JSON reply read as the calls (none when it was cut short)
             msg["tool_calls"] = gen_opts.forced_calls(msg.get("content") or "", forced[1])
             for j, c in enumerate(msg["tool_calls"]):
@@ -3337,8 +3403,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.event("content_block_stop", {"type": "content_block_stop", "index": cur[1]})
                 cur[0] = None
         if stream:
-            stopper = Stopper.of(creq, eng.tok)
-            sm = Streamer(eng, think, tools, calls_on, stopper.strings if stopper else (), edges=True)
+            sm = Streamer(eng, think, tools, calls_on, eng.stopper_of(creq, think), edges=True)
 
             def emit(out):
                 if sm.first:
@@ -3358,7 +3423,7 @@ class Handler(BaseHTTPRequestHandler):
                                                            "content_block": {"type": block, field: "", **({"signature": ""} if block == "thinking" else {})}})
                     self.event("content_block_delta", {"type": "content_block_delta", "index": cur[1], "delta": {"type": delta, field: v}})
         out, st = eng.chat(creq, sid, emit, given, self.alive)
-        msg = eng.parse(out, think, tools, calls_on, st["stop_reason"])
+        msg = eng.parse(out, think, tools, calls_on, st["stop_reason"], eng.stops_after(creq, think))
         if forced:
             read_forced(msg, forced)
         log(f"{sid} messages {st['how']}: {json.dumps(st)}")

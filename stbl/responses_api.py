@@ -534,8 +534,7 @@ def handle(h, S, req, sid, stream, given):
     emit, ev = None, None
     if stream:
         ev = h.resp_events = Events(h, resp, tm)
-        stopper = S.Stopper.of(chat, eng.tok)
-        sm = S.Streamer(eng, think, tools, calls, stopper.strings if stopper else (), stopper.ids if stopper else (), edges=True)
+        sm = S.Streamer(eng, think, tools, calls, eng.stopper_of(chat, think), edges=True)
         lp_sent = [0]
 
         def emit(out):
@@ -562,7 +561,7 @@ def handle(h, S, req, sid, stream, given):
     out, st = eng.chat(chat, sid, emit, given, h.alive)
     ch = eng.last_choice
     lp = ch.lp if ch is not None and ch.k is not None else None
-    msg = eng.parse(out, think, tools, calls, st["stop_reason"])
+    msg = eng.parse(out, think, tools, calls, st["stop_reason"], eng.stops_after(chat, think))
     if forced:  # the JSON reply read as the calls (none when it was cut short)
         msg["tool_calls"] = S.gen_opts.forced_calls(msg.get("content") or "", forced[1])
         for j, c in enumerate(msg["tool_calls"]):

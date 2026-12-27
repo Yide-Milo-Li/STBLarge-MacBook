@@ -26,6 +26,7 @@ class Tools:
     def __init__(self, chat):
         self.C = chat.S  # chat.py's special strings
         self.stops = [self.C.CONTENT_INVOKE_TOOL_JSON]  # where streamed text turns into tool calls
+        self.answer_open = self.C.CONTENT_TEXT  # what the model writes before an answer, after its thinking or without any
 
     def _strip(self, text):
         for end in self.C.END_TOKENS:

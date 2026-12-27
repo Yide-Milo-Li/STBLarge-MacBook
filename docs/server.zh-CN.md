@@ -47,7 +47,7 @@
 | 参数 | 作用 | 不带时 |
 |---|---|---|
 | `max_tokens` | 最多生成多少 token。 | 上下文剩下的长度（`/v1/models` 里的 `max_model_len` 是 `--ctx` 减 8） |
-| `stop`、`stop_token_ids` | 遇到其中任何一个就停；停止字符串可以跨 token。`finish_reason` 为 `stop`，`stop_reason` 给出命中的那个。 | 无 |
+| `stop`、`stop_token_ids` | 遇到其中任何一个就停；停止字符串可以跨 token。开思考时，停止字符串只在正文里算，思考里不算。`finish_reason` 为 `stop`，`stop_reason` 给出命中的那个。 | 无 |
 | `logprobs`、`top_logprobs` | 每个输出 token 的对数概率，取模型在温度之前的原值；`top_logprobs` 最多 20。`/v1/completions` 也接受 `logprobs`。 | 无 |
 | `response_format` | `json_object` 或 `json_schema`：内容限定在 schema 允许的 JSON 里。schema 用了不支持的关键字时返回 400；支持哪些见 `stbl/json_constraint.py`。思考模式下从思考结束处开始约束。 | 不约束 |
 | `structured_outputs.json`、`guided_json`、`json_schema` | 内容限定在这个 schema 允许的 JSON 里；空 schema 表示任意对象。 | 无 |

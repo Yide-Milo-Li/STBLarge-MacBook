@@ -166,6 +166,7 @@ class Format:
         # the white space the chat template writes before the end of thinking, after it and before the first tool call (tools.py's
         # edges; none without): the parsed message's texts are without it, and so are the streamed ones (serve.Streamer)
         self.edges = getattr(self.tools, "edges", ("", "", ""))
+        self.answer_open = getattr(self.tools, "answer_open", None)  # a marker the model opens its answer with (None: it has none)
 
     def encode(self, msgs, thinking_mode="chat"):
         return self.chat.encode(msgs, thinking_mode)

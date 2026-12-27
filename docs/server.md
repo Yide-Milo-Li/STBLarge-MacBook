@@ -48,7 +48,7 @@ Some requests are generated more slowly, with the same output. Sampling is slowe
 | Parameter | What it does | Not set |
 |---|---|---|
 | `max_tokens` | Tokens to generate at most. | The rest of the context (`max_model_len` in `/v1/models` is `--ctx` minus 8) |
-| `stop`, `stop_token_ids` | Generation stops at any of these; a stop string may span tokens. `finish_reason` is `stop`, and `stop_reason` gives the match. | None |
+| `stop`, `stop_token_ids` | Generation stops at any of these; a stop string may span tokens. In thinking mode, a stop string counts only in the answer, not in the reasoning. `finish_reason` is `stop`, and `stop_reason` gives the match. | None |
 | `logprobs`, `top_logprobs` | The log probability of each output token, from the model before temperature; `top_logprobs` is at most 20. `/v1/completions` takes `logprobs` too. | None |
 | `response_format` | `json_object` or `json_schema`: the content is JSON that the schema allows. A schema keyword that is not supported is a 400; `stbl/json_constraint.py` lists the supported ones. In thinking mode, the constraint starts where the thinking ends. | Free text |
 | `structured_outputs.json`, `guided_json`, `json_schema` | The content is JSON that this schema allows; an empty schema allows any object. | None |

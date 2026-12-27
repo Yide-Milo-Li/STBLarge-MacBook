@@ -372,6 +372,44 @@ def check_serve():
         check_streamer(d)
 
 
+def check_stop_at_end():
+    """A stop string made of the end token's own characters: the reply is the one without it (this encoding's parse, streamed or
+    not, with thinking and without)."""
+    import serve
+    d = standin()
+    with T.special_tokens(DS_SPECIALS, (1,)):
+        def ask(think, stop, stream):
+            e = T.make_engine(d)
+            h = T.Http(e)
+            try:
+                T.script(e, ("I add two and two." + E.thinking_end_token + "\n\n" if think else "") + "Four.")
+                req = {"messages": [SYS, u("2 + 2?")], "max_tokens": 200, "chat_template_kwargs": {"enable_thinking": think}, **({"stop": stop} if stop else {})}
+                if not stream:
+                    c = h.post("/v1/chat/completions", req)[1]["choices"][0]
+                    return c["message"].get("reasoning_content") or "", c["message"]["content"], c["finish_reason"], c["stop_reason"]
+                ch = [x["choices"][0] for x in h.stream(req)[1] if isinstance(x, dict) and x.get("choices")]
+                return (*("".join(c["delta"].get(k) or "" for c in ch) for k in ("reasoning_content", "content")), ch[-1]["finish_reason"], ch[-1]["stop_reason"])
+            finally:
+                h.close()
+
+        def differ():
+            rows = {(t, s, w): (ask(t, s, w), ask(t, None, w)) for t in (True, False) for s in (E.eos_token, "end", "<") for w in (False, True)}
+            return {k: a for k, (a, b) in rows.items() if a != b or a[2:] != ("stop", None) or "Four." not in a[1]}
+        bad = differ()
+        say("serve.stop_at_the_end_token", not bad, f"12 cases; differ: {bad}")
+        real = serve.Stopper.cut
+
+        def cut(self, out, new):  # counter-example: the end token's characters count
+            self.ends = frozenset()
+            return real(self, out, new)
+        serve.Stopper.cut = cut
+        try:
+            bad = differ()
+        finally:
+            serve.Stopper.cut = real
+        caught("serve.stop_counts_in_the_end_token", (True, E.eos_token, False) in bad, f"{len(bad)} differ: {list(bad.items())[:1]}")
+
+
 class Earlier:
     """Engine e's chat.py as before (a counter-example): no history(); encode (old_encode) passing the thinking_mode on as is."""
 
@@ -517,7 +555,7 @@ def check_streamer(d):
 
 def main():
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
-        for fn in (check_efforts, check_parse, check_history, check_tools, check_stream, check_serve, check_merge):
+        for fn in (check_efforts, check_parse, check_history, check_tools, check_stream, check_serve, check_stop_at_end, check_merge):
             r = T.run(fn)
             if isinstance(r, str):  # a check that could not run
                 say(fn.__name__, False, r)

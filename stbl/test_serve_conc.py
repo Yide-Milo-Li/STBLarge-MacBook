@@ -302,6 +302,8 @@ def requests_set():
          ("tools_auto_stream", "/v1/chat/completions", {"messages": u("weather?"), "tools": ts.TOOLS, "max_tokens": 50}, True, None),
          ("logprobs", "/v1/chat/completions", {"messages": u("count"), "max_tokens": 30, "logprobs": True, "top_logprobs": 3}, False, None),
          ("stop", "/v1/chat/completions", {"messages": u("say e"), "max_tokens": 60, "stop": ["e"]}, True, None),
+         ("stop_thinking", "/v1/chat/completions", {"messages": u("think of e"), "max_tokens": 160, "stop": ["e"], "thinking_budget": 12,
+                                                    "chat_template_kwargs": {"enable_thinking": True}}, True, None),
          ("system_prefix", "/v1/chat/completions", {"messages": [SYS] + u("short one"), "max_tokens": 45}, False, None),
          ("too_long_400", "/v1/chat/completions", {"messages": u("y" * 5000), "max_tokens": 10}, False, None),
          ("leaves", "/v1/chat/completions", {"messages": u("a long answer please"), "max_tokens": 400}, True, 0.15),
@@ -349,7 +351,7 @@ def second_wave(first_res, reqs, eng_for_parse):
     out = []
     for name, path, body, stream, close_after in reqs:
         if path != "/v1/chat/completions" or name in ("too_long_400", "leaves", "n2_sampled", "tools_required", "conv_a1", "conv_a2",
-                                                      "json_schema", "logprobs", "stop", "lenient"):
+                                                      "json_schema", "logprobs", "stop", "stop_thinking", "lenient"):
             continue
         r = first_res.get(name)
         if not r or r[0] != "ids" or not r[1] or r[1][0] is None:

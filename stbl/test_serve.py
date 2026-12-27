@@ -1518,7 +1518,7 @@ def check_stop(ckpt):
         want = fresh_ids(ckpt, {"messages": m2, "max_tokens": 30})
         say("stop.next_turn", s2["how"].startswith("resumed") and o2 == want, f"how {s2['how']!r}, ids equal {o2 == want}")
         keep = serve.Stopper.__dict__["of"]
-        serve.Stopper.of = staticmethod(lambda req, tok: None)
+        serve.Stopper.of = staticmethod(lambda *a: None)
         try:
             script(eng, text)
             _, r = h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "ignored"}], "stop": ["END"], "max_tokens": 100})
@@ -2255,6 +2255,350 @@ def check_think_cut(ckpt):
     e = make_engine(ckpt)
     cut = e.E.parse(thought + e.E.eos_token, "thinking")  # counter-example: the model's parse alone, as serve took it before the rule
     caught("think_cut.not_moved", cut["reasoning_content"] != thought, f"the model's parse alone: content {cut['content'][:20]!r}")
+
+
+# ---- stop strings count in the answer alone: not in the reasoning, the line breaks before the answer, or a tool call
+class Pieces:
+    """A tokenizer whose tokens are given strings (ids: their numbers)."""
+
+    eos_ids = frozenset()
+
+    def __init__(self, pieces):
+        self.pieces, self.read = pieces, 0  # read: the tokens decoded in all
+
+    def decode(self, ids):
+        self.read += len(ids)
+        return "".join(self.pieces[t] for t in ids)
+
+
+def stop_cut(pieces, stops, after, tools):
+    """The definition, token by token: how many tokens are kept (through the first one that completes a stop string in the answer
+    as far as it is written), or None."""
+    for k in range(1, len(pieces) + 1):
+        text = "".join(pieces[:k])
+        if after:
+            if after not in text:
+                continue
+            text = text[text.index(after) + len(after):]
+        at = 0
+        while after is not None and text[at:at + 1] == "\n":
+            at += 1
+        end = min([text.index(x) for x in tools if x in text], default=len(text))
+        if any(s in text[at:end] for s in stops):
+            return k
+    return None
+
+
+def check_stop_think(ckpt):
+    import serve
+    TK = {"chat_template_kwargs": {"enable_thinking": True}}
+    m = [{"role": "user", "content": "think, then answer"}]
+
+    def ask(api, req, text, stream):
+        """(reasoning, content, finish, what stopped it) of one request on a new engine scripted to say text."""
+        e = make_engine(ckpt)
+        e.fake.leaf_every = 2
+        h = Http(e)
+        req = dict(req)
+        think = TK if req.pop("think", True) else {}
+        try:
+            script(e, text)
+            if api == "chat":
+                req = {"messages": m, **think, **req}
+                if not stream:
+                    c = h.post("/v1/chat/completions", req)[1]["choices"][0]
+                    return c["message"].get("reasoning_content") or "", c["message"]["content"], c["finish_reason"], c["stop_reason"]
+                ch = [x["choices"][0] for x in h.stream(req)[1] if isinstance(x, dict) and x.get("choices")]
+                return (*("".join(c["delta"].get(k) or "" for c in ch) for k in ("reasoning_content", "content")), ch[-1]["finish_reason"], ch[-1]["stop_reason"])
+            if api == "messages":
+                req = {"messages": m, "thinking": {"type": "enabled", "budget_tokens": 4000} if think else {"type": "disabled"}, "stop_sequences": req["stop"], "max_tokens": req["max_tokens"]}
+                r = h.post("/v1/messages", {**req, "stream": stream}, raw=stream)[1]
+                if stream:
+                    ev = [d for _, d in sse_events(r)]
+                    ds = [d["delta"] for d in ev if d["type"] == "content_block_delta"]
+                    parts, r = ["".join(d.get(k, "") for d in ds) for k in ("thinking", "text")], next(d["delta"] for d in ev if d["type"] == "message_delta")
+                else:
+                    parts = ["".join(b.get(k, "") for b in r["content"]) for k in ("thinking", "text")]
+                return (*parts, {"stop_sequence": "stop", "end_turn": "stop", "max_tokens": "length"}[r["stop_reason"]], r["stop_sequence"])
+            req = {"input": "think, then answer", "stop": req["stop"], "max_output_tokens": req["max_tokens"], **think, "stream": stream}
+            r = h.post("/v1/responses", req, raw=stream)[1]
+            ev = [d for _, d in sse_events(r)] if stream else None
+            r = ev[-1]["response"] if stream else r
+            parts = ["".join(c["text"] for it in r["output"] if it["type"] == t for c in it["content"]) for t in ("reasoning", "message")]
+            if stream and parts != ["".join(d["delta"] for d in ev if d["type"] == f"response.{t}.delta") for t in ("reasoning_text", "output_text")]:
+                return ("the deltas are not the items",)
+            return (*parts, "stop" if r["status"] == "completed" else "length", None)
+        finally:
+            h.close()
+
+    def differ(cases, apis=("chat", "messages", "responses")):
+        bad = []
+        for name, (req, text, want) in cases.items():
+            for api in apis:
+                for stream in (False, True):
+                    got = run(lambda: ask(api, req, text, stream))
+                    if (got[:3] if api == "responses" else got) != (want[:3] if api == "responses" else want):
+                        bad.append((name, api, stream, got))
+        return bad
+    NN, L = "\n\n", 200
+    cases = {
+        "blank_line": ({"stop": [NN], "max_tokens": L}, "plan a\n\nplan b\n</think>\n\nOne.\n\nTwo.", ("plan a\n\nplan b", "One.", "stop", NN)),
+        "word_in_both": ({"stop": ["END"], "max_tokens": L}, "to the END then\n</think>\n\nOne END two", ("to the END then", "One ", "stop", "END")),
+        "in_the_reasoning_only": ({"stop": ["END"], "max_tokens": L}, "to the END then\n</think>\n\nOne two", ("to the END then", "One two", "stop", None)),
+        "across_the_border": ({"stop": ["\n\nOne", "\n</think>"], "max_tokens": L}, "plan\n</think>\n\nOne two", ("plan", "One two", "stop", None)),
+        "a_space_counts": ({"stop": [" "], "max_tokens": L}, "plan it\n</think>\n\n One two", ("plan it", "", "stop", " ")),
+        "more_line_breaks": ({"stop": [NN], "max_tokens": L}, "plan\n</think>\n\n\n\n One\n\ntwo", ("plan", "\n\n One", "stop", NN)),
+        "at_the_first_character": ({"stop": ["One"], "max_tokens": L}, "plan\n</think>\n\nOne two", ("plan", "", "stop", "One")),
+        "cut_in_the_reasoning": ({"stop": ["END"], "max_tokens": 12}, "to the END then\n</think>\n\nOne", ("to the END t", "", "length", None)),
+    }
+    # an answer that starts with a line break, two, a space; a stop string of one and of two; with thinking and without
+    for start in ("\n", NN, " "):
+        for s in ("\n", NN):
+            kept = (start + "One\nTwo\n\nThree").partition("One")
+            kept = kept[0] + "One" + kept[2][:kept[2].index(s)]
+            cases[f"starts_{start!r}_stop_{s!r}"] = ({"stop": [s], "max_tokens": L}, "plan\n</think>" + start + "One\nTwo\n\nThree", ("plan", kept.removeprefix(NN), "stop", s))
+            cases[f"starts_{start!r}_stop_{s!r}_no_thinking"] = ({"stop": [s], "max_tokens": L, "think": False}, start + "One\nTwo\n\nThree", ("", kept, "stop", s))
+    bad = differ(cases)
+    say("stop_think.three_apis", not bad, f"{len(cases)} cases, chat, messages, responses, streamed or not; differ: {bad[:2]}")
+    # the end token's own characters: a stop string that is they, or a part, or reaches into them, changes nothing
+    ends = {}
+    for s in ("<|im_end|>", "end", "<", "two<|"):
+        ends[f"thinking_{s}"] = ({"stop": [s], "max_tokens": L}, "plan\n</think>\n\nOne two", ("plan", "One two", "stop", None))
+        ends[f"no_thinking_{s}"] = ({"stop": [s], "max_tokens": L, "think": False}, "One two", ("", "One two", "stop", None))
+    bad = differ(ends)
+
+    def completed(**stop):
+        e = make_engine(ckpt)
+        h = Http(e)
+        try:
+            script(e, "One two")
+            return h.post("/v1/completions", {"prompt": "abc", "max_tokens": L, **stop})[1]["choices"][0]["text"]
+        finally:
+            h.close()
+    texts = [completed(), *(completed(stop=[s]) for s in ("<|im_end|>", "end", "<"))]
+    say("stop_think.end_token", not bad and texts == ["One two"] * 4, f"{len(ends)} cases, the three APIs, streamed or not; differ: {bad[:2]}; /v1/completions {texts}")
+    of = serve.Stopper.__dict__["of"]
+
+    def counted(*a):
+        s = of.__func__(*a)
+        s.ends = frozenset()
+        return s
+    serve.Stopper.of = staticmethod(counted)
+    try:
+        bad = differ(ends, ("chat",))
+        caught("stop_think.counted_in_the_end_token", len(bad) >= 6, f"{len(bad)} differ: {bad[:1]}")
+    finally:
+        serve.Stopper.of = of
+    first = {"blank_line": cases["blank_line"]}
+    keep = {k: serve.Engine.__dict__[k] for k in ("stops_after", "parse")} | {"answer_at": serve.answer_at, "init": serve.Streamer.__init__}
+
+    def broken(name, put, which=first):
+        put()
+        try:
+            got = differ(which, ("chat",))
+            caught("stop_think." + name, bool(got), f"{got[:1]}")
+        finally:
+            serve.Engine.stops_after, serve.Engine.parse, serve.answer_at, serve.Streamer.__init__ = (keep[k] for k in ("stops_after", "parse", "answer_at", "init"))
+
+    def held_in_both(self, *a, **k):
+        keep["init"](self, *a, **k)
+        self.after = None
+    broken("counted_in_the_reasoning", lambda: setattr(serve.Engine, "stops_after", lambda self, req, think: None))
+    broken("text_cut_at_the_first", lambda: setattr(serve.Engine, "parse", lambda self, out, think, tools=None, calls=True, stop=None, after=None: keep["parse"](self, out, think, tools, calls, stop)))
+    broken("stream_held_in_the_reasoning", lambda: setattr(serve.Streamer, "__init__", held_in_both))
+    broken("line_breaks_not_skipped", lambda: setattr(serve, "answer_at", lambda text, after: 0 if not after else text.find(after) + len(after) if after in text else len(text)))
+    # a tool call: no stop string counts from its opening on, with thinking or without, called by the model or forced; without calls
+    # (tool_choice "none") its text is the answer's; a stop string before it ends the answer there
+    call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call>"
+    named = {"tool_choice": {"type": "function", "function": {"name": "get_weather"}}}
+    whole, plan = [("get_weather", {"city": "Rome"})], "plan\n</think>\n\n"
+    tools_cases = {
+        "in_the_arguments": (dict(stop=["Rome", "\n"], **TK), plan + call, (None, whole, "tool_calls", None)),
+        "no_thinking": (dict(stop=["Rome", "\n"]), call, (None, whole, "tool_calls", None)),
+        "after_text": (dict(stop=["Rome", "<func"], **TK), plan + "Look.\n\n" + call, ("Look.", whole, "tool_calls", None)),
+        "named": (dict(stop=["Rome", '"'], **named), '{"city": "Rome"}', (None, whole, "tool_calls", None)),
+        "required": (dict(stop=["Rome"], tool_choice="required"), '[{"name": "get_weather", "parameters": {"city": "Rome"}}]', (None, whole, "tool_calls", None)),
+        "none": (dict(stop=["Rome"], tool_choice="none", **TK), plan + call, (call[:call.index("Rome")], [], "stop", "Rome")),
+        "before_the_call": (dict(stop=[NN], **TK), plan + "Look.\n\n" + call, ("Look.", [], "stop", NN))}
+
+    def called(req, text, stream):
+        e = make_engine(ckpt)
+        e.fake.leaf_every = 2
+        h = Http(e)
+        try:
+            script(e, text)
+            req = {"messages": m, "tools": TOOLS, "max_tokens": L, **req}
+            if stream:
+                ch = [x["choices"][0] for x in h.stream(req)[1] if isinstance(x, dict) and x.get("choices")]
+                calls = {}
+                for c in ch:
+                    for d in c["delta"].get("tool_calls") or []:
+                        f = calls.setdefault(d["index"], ["", ""])
+                        f[0] += d["function"].get("name") or ""
+                        f[1] += d["function"].get("arguments") or ""
+                return "".join(c["delta"].get("content") or "" for c in ch) or None, [(n, json.loads(a)) for n, a in calls.values()], ch[-1]["finish_reason"], ch[-1]["stop_reason"]
+            c = h.post("/v1/chat/completions", req)[1]["choices"][0]
+            calls = [(x["function"]["name"], json.loads(x["function"]["arguments"])) for x in c["message"].get("tool_calls") or []]
+            return c["message"]["content"] or None, calls, c["finish_reason"], c["stop_reason"]
+        finally:
+            h.close()
+
+    def tools_bad():
+        got = {(k, s): run(lambda: called(req, text, s)) for k, (req, text, _) in tools_cases.items() for s in (False, True)}
+        return [(k, g) for k, g in got.items() if g != tools_cases[k[0]][2]]
+    bad = tools_bad()
+    say("stop_think.tool_calls", not bad, f"{len(tools_cases)} cases, streamed or not; differ: {bad[:2]}")
+    real = serve.Engine.stopper_of
+
+    def counted(self, req, think):  # counter-example: the stop strings count in a tool call too
+        return serve.Stopper.of(req, self.tok, self.stops_after(req, think))
+    serve.Engine.stopper_of = counted
+    try:
+        bad = tools_bad()
+        caught("stop_think.counted_in_a_call", {k for (k, _), _ in bad} >= {"in_the_arguments", "no_thinking", "after_text", "named", "required"}, f"{len(bad)} differ: {bad[:1]}")
+    finally:
+        serve.Engine.stopper_of = real
+    # what does not change: a stop token counts everywhere; the output without a stop string is the one with a stop string that
+    # does not come
+    e = make_engine(ckpt)
+    e.fake.leaf_every = 2
+
+    def ids(text, **req):
+        script(e, text)
+        out, st = chat(e, {"messages": m, "max_tokens": L, **req})
+        return FakeTok().decode(out), st["stop_reason"]
+    rows = {"stop_token": (ids("a! b</think>c", stop_token_ids=[BASE + ord("!")], stop="b", **TK), ("a!", BASE + ord("!"))),
+            "stop_token_in_a_call": (ids(plan + call, stop_token_ids=[BASE + ord("R")], tools=TOOLS, **TK), ((plan + call)[:len(plan) + call.index("R") + 1], BASE + ord("R"))),
+            "no_stop": (ids(cases["blank_line"][1], **TK), ids(cases["blank_line"][1], stop="zzz", **TK))}
+    say("stop_think.others_unchanged", all(a == b for a, b in rows.values()), f"{[(k, a) for k, (a, b) in rows.items() if a != b] or list(rows)}")
+    # the thinking ended for the model (thinking_budget): the second turn's output is the answer
+    said = NN + "ab" + NN + "cd"  # (the script starts over after the closing)
+
+    def budget():
+        script(e, said)
+        out, st = chat(e, {"messages": m, "max_tokens": L, "thinking_budget": 5, "stop": NN, **TK})
+        msg = e.parse(out, "thinking", stop=st["stop_reason"], after="</think>")
+        return msg["reasoning_content"][:5], msg["content"].strip(), st["stop_reason"], out[-6:] == FakeTok().encode(NN + "ab" + NN)
+    got = budget()
+    say("stop_think.after_the_budget", got == (said[:5], "ab", NN, True), f"{got}")
+    real = serve.Stopper.answer
+    serve.Stopper.answer = lambda self: None
+    try:
+        got = budget()
+        caught("stop_think.budget_waits_for_the_end", got[1:3] != ("ab", NN), f"{got}")
+    finally:
+        serve.Stopper.answer = real
+    # the reply that goes on with the last message: its thinking is closed in the prompt, a stop string counts at once
+    go = m + [{"role": "assistant", "content": "One", "reasoning_content": "plan"}]
+    script(e, NN + "Two")
+    out, st = chat(e, {"messages": go, "max_tokens": L, "continue_final_message": True, "stop": NN, **TK})
+    say("stop_think.continued_message", FakeTok().decode(out) == NN and st["stop_reason"] == NN, f"{FakeTok().decode(out)!r}, stopped by {st['stop_reason']!r}")
+    # the next turn of a conversation stopped in its answer goes on as a new engine's would
+    e2 = held_engine(ckpt)
+    script(e2, cases["blank_line"][1])
+    r1 = {"messages": [SYS, *m], "max_tokens": L, "stop": NN, **TK}
+    out, st = e2.chat(r1, "conv", None)
+    msg = e2.parse(out, "thinking", stop=st["stop_reason"], after="</think>")
+    script(e2, None)
+    r2 = {"messages": r1["messages"] + [{"role": "assistant", "content": msg["content"], "reasoning_content": msg["reasoning_content"]}, {"role": "user", "content": "more"}],
+          "max_tokens": 20, **TK}
+    out, st, held, _ = held_turn(e2, r2, "conv")
+    f = held_engine(ckpt, prefix_min=10 ** 6)
+    fo, _, fheld, _ = held_turn(f, r2, "new")
+    say("stop_think.next_turn", msg["content"] == "One." and st["how"].startswith("resumed") and out == fo and held == fheld, f"{st['how']}, as a new engine {out == fo and held == fheld}")
+    # each model's format: the text cut and streamed in the same place (one character a token: the end of the thinking is many)
+    work, fmts = tempfile.mkdtemp(prefix="stbl-test-stop-"), {"qwen4_exp": ckpt}
+    for t in ("qwen4_moe", "glm5_next", "hy_v4_flash", "deepseek_v41"):
+        fmts[t] = os.path.join(work, t)
+        os.makedirs(os.path.join(fmts[t], "encoding"))
+        json.dump({"model_type": t}, open(os.path.join(fmts[t], "config.json"), "w"))
+        if t == "deepseek_v41":
+            open(os.path.join(fmts[t], "encoding", "encoding.py"), "w").write(DS_STANDIN)
+    tok, engs = FakeTok(), {t: make_engine(d) for t, d in fmts.items()}
+
+    own = ()  # the modes in which text's special strings are one token each
+
+    def said(e, text, stops, mode="thinking"):
+        """(the output kept, the message, the stream's parts) of text, three tokens a round."""
+        out, end = tok.encode(text) if mode in own else [BASE + ord(c) for c in text], e.stops_after({}, mode)
+        s, sm = (serve.Stopper(tok, stops, [], end, e.E.tool_stops) for _ in range(2))
+        sm, got, kept = serve.Streamer(e, mode, None, True, sm, edges=True), {"reasoning_content": "", "content": ""}, 0
+        while kept < len(out) and s.hit is None:
+            q = s.cut(out[:kept], out[kept:kept + 3])
+            kept += q or 3
+            for k, v in sm.deltas(out[:kept]):
+                got[k] += v
+        return tok.decode(out[:kept]), e.parse(out[:kept], mode, stop=s.hit, after=end), got
+
+    def formats():
+        rows = {}
+        for t, e in engs.items():
+            text = "a\n\nb\n" + e.E.thinking_end + "\n\nOne.\n\nTwo."
+            kept, msg, got = said(e, text, [NN])
+            _, m0, g0 = said(e, text, [])
+            alone = e.E.parse(text + e.E.eos_token, "thinking")  # the model's own parse: its line breaks stay as they are
+            rows[t] = kept.endswith("One." + NN) and [x[k].strip() for x in (msg, got) for k in got] == ["a\n\nb", "One."] * 2 \
+                and m0["content"] == alone["content"] and g0["content"].strip() == alone["content"].strip() and alone["content"].startswith(msg["content"])
+        return rows
+    rows = formats()
+    say("stop_think.each_format", all(rows.values()), f"{rows}")
+    keep_parse = serve.Engine.parse
+    serve.Engine.parse = lambda self, *a, **k: (lambda x: {**x, "content": x["content"].lstrip("\n")})(keep_parse(self, *a, **k))
+    try:
+        rows = formats()
+        caught("stop_think.line_breaks_taken_off_the_text", not all(rows.values()), f"{rows}")
+    finally:
+        serve.Engine.parse = keep_parse
+    # a model that opens its answer with a marker of its own (Inkling 2 Small): from that on, also where it answers without thinking
+    import model_registry
+    d = os.path.join(work, "inkling2")
+    os.makedirs(d)
+    json.dump({"model_type": "inkling2"}, open(os.path.join(d, "config.json"), "w"))
+    ik, module = model_registry._module("inkling2", "chat"), model_registry._module
+    ik.encoder_of = lambda path: None  # (its prompts are not used here)
+    model_registry._module = lambda t, name: ik if (t, name) == ("inkling2", "chat") else module(t, name)
+    try:
+        e = make_engine(d)
+    finally:
+        model_registry._module = module
+    M, X, K, Z = ik.MESSAGE_MODEL, ik.CONTENT_TEXT, ik.CONTENT_THINKING, ik.END_MESSAGE
+    texts = {("thinks", "thinking"): (M + K + "a\n\nb" + Z + M + X + "\n\nOne\n\nTwo" + Z, "a\n\nb"),
+             ("answers_at_once", "thinking"): (M + X + "One\n\nTwo" + Z, ""), ("no_thinking", "chat"): (M + X + "\nOne\n\nTwo" + Z, "")}
+    rows, own = {}, ("thinking", "chat")
+    with special_tokens([M, ik.END_SAMPLING, "<|endoftext|>", X, K, Z], (1, 2)):
+        for (name, mode), (text, plan_) in texts.items():
+            kept, msg, got = said(e, text, [NN], mode)
+            rows[name] = kept.endswith("One" + NN) and [x[k].strip() for x in (msg, got) for k in got] == [plan_, "One"] * 2
+        say("stop_think.own_marker", all(rows.values()), f"{rows}")
+        e.E.answer_open = None  # counter-example: the end of the thinking alone
+        kept, _, _ = said(e, texts["answers_at_once", "thinking"][0], [NN])
+        caught("stop_think.own_marker_not_known", kept.endswith("Two" + Z), f"{kept[-30:]!r}")
+    # Stopper against the definition: random texts, tokens and rounds (the end of the thinking within a token, across tokens, in one
+    # round with the stop string)
+    rng, bad, hits, one_round = np.random.default_rng(3), [], 0, 0
+    for _ in range(4000):
+        pieces = [str(x) for x in rng.choice(["\n", "\n\n", " ", "a", "b", "ab", "a\n", "</think>", "</th", "ink>", ">\n\na", "b</think>\n", "\n b", "<t>", "\n\n<", "t>", "<"], 24)]
+        after = [None, "", "</think>", "</think>"][rng.integers(4)]
+        tools = [[], ["<t>"], ["\n\n<t>"]][rng.integers(3)]
+        stops = [str(x) for x in rng.choice(["\n\n", "ab", "a\nb", "\n", " ", "b\n\na", "<"], 2)]
+        t, s, kept, ended = Pieces(pieces), None, 0, None
+        s = serve.Stopper(t, stops, [], after, tools)
+        while kept < len(pieces) and s.hit is None:
+            new = list(range(kept, min(len(pieces), kept + int(rng.integers(1, 9)))))
+            q = s.cut(list(range(kept)), new)
+            before, kept = kept, kept + (q or len(new))
+            ended = before if ended is None and after and after in "".join(pieces[:kept]) else ended
+            one_round += s.hit is not None and ended == before
+        want = stop_cut(pieces, stops, after, tools)
+        hits += want is not None
+        if (s.hit is None) != (want is None) or want is not None and kept != want:
+            bad.append((pieces, stops, after, tools, kept, want))
+    say("stop_think.as_defined", not bad and hits > 500 and one_round > 100, f"4000 random outputs, {hits} stopped, {one_round} in the round that ends the thinking; differ: {bad[:1]}")
+    t = Pieces(["word "] * 3000 + ["</think>"] + ["more "] * 1000)
+    s = serve.Stopper(t, ["zz"], [], "</think>")
+    for i in range(0, 4001, 4):
+        s.cut(list(range(i)), list(range(i, min(4001, i + 4))))
+    say("stop_think.cost", t.read < 4001 * 60, f"4,001 tokens of output, 4 a round: {t.read} tokens decoded")
 
 
 # ---- /v1/completions logprobs (an integer: the top alternatives per token)
@@ -7862,7 +8206,7 @@ def main():
     a = ap.parse_args()
     os.environ["STBL_OFFICIAL"] = a.ckpt
     groups = {"p1": check_p1, "p2": check_p2, "ckpt": check_ckpt, "p3": check_p3, "sample": check_sampling, "io": check_stream_io, "hangup": check_hangup,
-              "tools": check_tools, "defaults": check_defaults, "limits": check_limits, "stop": check_stop, "misc": check_misc, "p4": check_p4, "shift": check_shift,
+              "tools": check_tools, "defaults": check_defaults, "limits": check_limits, "stop": check_stop, "stop_think": check_stop_think, "misc": check_misc, "p4": check_p4, "shift": check_shift,
               "lenient": check_lenient, "light": check_light, "json_cut": check_json_cut,
               "fastpick": check_fastpick, "sample_gpu": check_sample_gpu, "noleaf": check_noleaf, "nodraft": check_nodraft, "first_run": check_first_run, "price": check_verify_price, "stop_drafts": check_stop_drafts, "forced": check_forced,
               "procs": check_procs, "budget": check_budget, "think_cut": check_think_cut, "cmpl_lp": check_cmpl_lp,
