@@ -1601,6 +1601,42 @@ def check_features(ckpt, mutants=True):
         caught(f"conc.mutant: {name}", hit, detail.splitlines()[0][:200])
 
 
+def time_parts(ckpt, patch=None):
+    """B comes while A's prompt is one prefill call of 0.8 s, C while both slots are taken: st["setup_s"] of B and of C, how long B
+    waited for the engine and C for a slot."""
+    eng = make_conc(ckpt, 2)
+    st, real = {}, eng.chat
+
+    def chat(req, sid, *a, **k):
+        r = real(req, sid, *a, **k)
+        st[sid] = r[1]
+        return r
+    eng.chat = chat
+    srv = Server(eng)
+    ask = lambda sid, text, n: http(srv.port, "/v1/chat/completions", {"messages": [SYS][:sid == "A"] + [{"role": "user", "content": text}],  # noqa: E731
+                                                                       "max_tokens": n, "min_tokens": n, "conversation_id": sid})
+    with contextlib.ExitStack() as stack:
+        if patch:
+            patch(stack, eng)
+        stack.callback(srv.close)
+        T = [threading.Thread(target=ask, args=x) for x in (("A", "a long message " * 60, 40), ("B", "hi", 40), ("C", "hello", 4))]
+        eng.fake.prefill_delay, eng.fake.step_delay = 0.8, 0.03
+        for t in T:
+            t.start()
+            time.sleep(0.2)
+        for t in T:
+            t.join(TIMEOUT)
+    return st["B"].get("setup_s", 9), st["C"].get("setup_s", 9), st["C"]["conc"]["queue_s"], st
+
+
+def check_time_parts(ckpt):
+    b, c, q, st = time_parts(ckpt)
+    say("conc.time_parts", b < 0.3 and c < 0.3 < q and st["A"]["how"] == "fresh, prefix new" and all(x.get("fed_tokens") == x["prompt_tokens"] for x in st.values()),
+        f"setup {b} s behind another request's prefill of 0.8 s, {c} s after {q} s in the queue")
+    b, *_ = time_parts(ckpt, lambda stack, eng: setattr_ctx(stack, type(eng), "waited", lambda self: 0.0))
+    caught("conc.time_parts_with_the_wait", b >= 0.3, f"setup {b} s")
+
+
 def check_give_back(ckpt):
     """test_serve.py's rows of POSTs that hand freed memory back and those that do not, with two slots."""
     eng = make_conc(ckpt, 2)
@@ -1628,6 +1664,8 @@ def main():
         check_disconnect(a.ckpt)
     if a.only in ("", "give_back"):
         check_give_back(a.ckpt)
+    if a.only in ("", "time_parts"):
+        check_time_parts(a.ckpt)
     if a.only in ("", "race"):
         check_race(a.ckpt)
     if a.only in ("", "nodraft"):

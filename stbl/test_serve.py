@@ -7687,6 +7687,103 @@ def check_give_back(ckpt):
         h.close()
 
 
+def check_time_parts(ckpt):
+    """st["setup_s"] + st["fed_s"] is the time to the first token, each what the calls made before it took: serve's clock moves
+    only in the template (0.25 s a call), the tokenizer (0.5 s), a state saved (3 s) or loaded (5 s) and a prefill (7 s and 10 ms a token)."""
+    import serve
+    from unittest import mock
+
+    def engine(**kw):
+        e = make_engine(ckpt, **kw)
+        e.now, e.calls = [1000.0], []
+
+        def timed(obj, name, kind, secs):
+            real = getattr(obj, name)
+
+            def call(*a, **k):
+                s = secs(*a)
+                e.now[0] += s
+                e.calls.append((kind, s, a[2] if kind == "fed" else 0))
+                return real(*a, **k)
+            setattr(obj, name, call)
+        timed(e, "enc", "setup", lambda *a: 0.25)
+        timed(e.tok, "encode", "setup", lambda *a: 0.5)
+        timed(e.lib, "stbl_state_save", "setup", lambda *a: 3.0)
+        timed(e.lib, "stbl_state_load", "setup", lambda *a: 5.0)
+        timed(e.lib, "stbl_prefill", "fed", lambda m, arr, n, lg: 7.0 + 0.01 * n)
+        return e
+
+    saves = lambda calls: sum(s == 3.0 for _, s, _ in calls)  # noqa: E731
+
+    def ask(e, msgs, sid, alive=None, patch=contextlib.nullcontext(), wait=0.0, **kw):
+        """(whether the parts are those of the calls, how the turn went on, what was seen, the message to send back); wait: of
+        each state saved, the seconds that went by waiting for other requests"""
+        first, n0, t0 = [], len(e.calls), e.now[0]
+        clock = argparse.Namespace(**{**{k: getattr(time, k) for k in dir(time) if k[0] != "_"}, "time": lambda: e.now[0]})
+        req = {"messages": msgs, "max_tokens": 12, **kw}
+        with mock.patch.object(serve, "time", clock), patch:
+            out, st = e.chat(req, sid, lambda o: first or first.append((e.now[0], len(e.calls))), True, alive)
+        t1, n1 = first[0] if first else (e.now[0], len(e.calls))  # (a turn stopped in its prefill gives no token)
+        did = e.calls[n0:n1]
+        want = [sum(s for k, s, _ in did if k == kind) for kind in ("setup", "fed")]
+        want[0] -= wait * saves(did)
+        got = [st.get("setup_s", -1), st.get("fed_s", -1)]
+        ok = (all(abs(g - w) < 0.002 for g, w in zip(got, want)) and abs(sum(got) + wait * saves(did) - (t1 - t0)) < 0.003
+              and st.get("fed_tokens") == sum(n for _, _, n in did) and st["prefill_s"] >= st["checkpoint_s"])
+        msg = e.parse(out, e.think_of(req))
+        return (ok, st["how"], f"{st['how']}: setup, fed {got} s of {want}, in all {t1 - t0:.2f} s, {st.get('fed_tokens')} tokens fed "
+                f"(prefill_tokens {st['prefill_tokens']}, prefill_s {st['prefill_s']}, checkpoint_s {st['checkpoint_s']})",
+                {"role": "assistant", "content": msg.get("content") or ""}, st)
+    u = lambda t: {"role": "user", "content": t}  # noqa: E731
+
+    def turns(e, think="thinking"):
+        """[(name, how expected, ask's)]: a new conversation, its next message, another conversation, back to the first."""
+        script(e, "hmm\n</think>\n\nAnswer one.")
+        m = [SYS, u("question one")]
+        a = ask(e, m, "a", thinking_mode=think, max_tokens=40)
+        script(e, None)
+        m = m + [a[3], u("question two")]  # (without its reasoning: the history goes on from the checkpoint)
+        b = ask(e, m, "a", thinking_mode=think)
+        c = ask(e, [SYS, u("another conversation")], "b", thinking_mode=think)
+        d = ask(e, m + [b[3], u("question three")], "a", thinking_mode=think)
+        return [("new", "fresh, prefix new", a), ("checkpoint", "resumed at checkpoint", b), ("prefix_hit", "fresh, prefix hit", c),
+                ("back_to_the_first", "resumed", d)]
+    e = engine()
+    for name, how, r in turns(e):
+        say(f"time_parts.{name}", r[0] and r[1].startswith(how), r[2])
+    e, left = engine(), iter((True, True, False))  # the client leaves before the third piece
+    e.chunk_s = 1.0
+    r = ask(e, [u("a long message " * 200)], "s", lambda: next(left))
+    say("time_parts.stopped_in_the_prefill", r[0] and 0 < r[4].get("prefill_stopped", 0) == r[4].get("fed_tokens"), r[2])
+    r = ask(e, [u("a long message " * 200), {"role": "assistant", "content": ""}, u("go on")], "s")
+    say("time_parts.after_the_stop", r[0], r[2])
+    e = engine()
+    script(e, "a long thought " * 8)
+    r = ask(e, [SYS, u("think")], "t", thinking_mode="thinking", thinking_budget=6, max_tokens=30)
+    say("time_parts.thinking_budget", r[0] and "think_budget" in r[4], r[2])
+    e = engine(marks=True)  # several checkpoints in one prefill (the first conversation measures how far apart)
+    for sid, text in (("m", "first"), ("n", "second")):
+        n0 = len(e.calls)
+        r = ask(e, [u(f"{text} {i}") if i % 2 == 0 else {"role": "assistant", "content": f"answer {i}"} for i in range(7)], sid, wait=1.0,
+                patch=mock.patch.object(serve.Engine, "waited", lambda self: 1.0 * saves(e.calls), create=True))
+    say("time_parts.several_checkpoints", r[0] and saves(e.calls[n0:]) >= 4, f"{saves(e.calls[n0:])} states saved; {r[2]}")
+    # counter-examples: the system prompt's feeding left out; the checkpoint among the tokens' seconds; a part twice, a part missing
+    zero = mock.patch.object(serve.Session, "prefix_fed", property(lambda self: (0, 0.0), lambda self, v: None), create=True)
+    r = ask(engine(), [SYS, u("question one")], "a", patch=zero)
+    caught("time_parts.system_prompt_left_out", not r[0], r[2])
+    real = serve.Engine.turn
+
+    def no_checkpoint(self, *a, **k):
+        out, st = real(self, *a, **k)
+        return out, {**st, "checkpoint_s": 0.0}
+    r = ask(engine(), [SYS, u("question one")], "a", patch=mock.patch.object(serve.Engine, "turn", no_checkpoint))
+    caught("time_parts.checkpoint_as_prefill", not r[0], r[2])
+    for name, by in (("a_part_twice", -3.0), ("a_part_missing", 3.0)):
+        at = iter((0.0, by, by, by))
+        r = ask(engine(), [SYS, u("question one")], "a", patch=mock.patch.object(serve.Engine, "waited", lambda self: next(at), create=True))
+        caught(f"time_parts.{name}", not r[0], r[2])
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
@@ -7713,7 +7810,7 @@ def main():
               "switch_fails": check_switch_fails,
               "prefill_mode": check_prefill_mode, "prefill_start": check_prefill_start,
               "sums": check_checksums, "run_spec": check_run_spec, "body": check_body, "bad_request": check_bad_request,
-              "give_back": check_give_back}
+              "give_back": check_give_back, "time_parts": check_time_parts}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

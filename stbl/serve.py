@@ -273,6 +273,8 @@ class Session:
         self.ckpt, self.ckpt_ids, self.marks = None, array("i"), []
         self.imgs, self.ckpt_imgs = [], []
         self.disk = self.ckpt_disk = None
+        self.prefix_fed = (0, 0.0)  # the system prompt's tokens Engine.start fed for it (a new prefix snapshot), and their seconds
+        self.ckpt_wait = 0.0  # of the last turn's checkpoint_s, the wait for other requests (Engine.waited)
 
     def saved(self):
         """Whether a state of it is kept outside the engine: in memory, on disk or at a checkpoint."""
@@ -1220,6 +1222,10 @@ class Engine:
         """True when a request is to be turned away (503) before it waits (serve_conc.py: --max-queue)."""
         return False
 
+    def waited(self):
+        """Seconds this request has waited for other requests' calls into the engine (serve_conc.py)."""
+        return 0.0
+
     def hold(self, sid):
         """(inside exclusive()) Conversation sid for this request alone, before it is read or dropped outside a turn (serve_conc.py:
         a request on it is waited for, and the slot it lives in becomes this request's)."""
@@ -1358,7 +1364,9 @@ class Engine:
                 log(f"prefix snapshot {key} dropped: {e}")
                 del self.prefixes[key]
                 self.lib.stbl_reset(self.m)
+        t0 = time.time()
         self.prefill(prefix)
+        sess.prefix_fed = (len(prefix), time.time() - t0)
         self.prefixes[key] = self.save_state()
         self.counters["prefix_new"] += 1
         self.trim()
@@ -1477,14 +1485,14 @@ class Engine:
         todo = [x for x in all_imgs if x[0] + x[1] > pos0]  # the images not wholly in the engine yet
         if todo:
             self.vis.feed(todo, imgs)
-        ck_s = 0.0
+        ck_s, sess.ckpt_wait = 0.0, 0.0
         self.pf_alive, self.pf_stream = alive, stream  # a long prefill goes in pieces, alive() asked between them
         try:
             if marks:
                 prev = 0
                 for c in sorted({c for c in marks if 0 < c < len(feed)} | ({ckpt_at} if 0 < ckpt_at < len(feed) else set())):
                     self.prefill(feed[prev:c])
-                    prev, t1, ids_c = c, time.time(), sess.hist[:pos0] + array("i", feed[:c])
+                    prev, t1, w1, ids_c = c, time.time(), self.waited(), sess.hist[:pos0] + array("i", feed[:c])
                     imgs_c = [x for x in all_imgs if x[0] + x[1] <= len(ids_c)]
                     if c == ckpt_at:
                         sess.ckpt, sess.ckpt_ids, sess.ckpt_imgs = None, ids_c, imgs_c
@@ -1500,15 +1508,16 @@ class Engine:
                         self.mark_n[0] += 1
                     self.trim()
                     ck_s += time.time() - t1
+                    sess.ckpt_wait += self.waited() - w1
                 out = [prefill(feed[prev:])]
             elif 0 < ckpt_at < len(feed):
                 self.prefill(feed[:ckpt_at])
-                t1 = time.time()
+                t1, w1 = time.time(), self.waited()
                 sess.ckpt, sess.ckpt_ids = None, sess.hist[:pos0] + array("i", feed[:ckpt_at])
                 sess.ckpt_imgs = [x for x in all_imgs if x[0] + x[1] <= len(sess.ckpt_ids)]
                 sess.ckpt = self.save_state()
                 self.trim()
-                ck_s = time.time() - t1
+                ck_s, sess.ckpt_wait = time.time() - t1, self.waited() - w1
                 out = [prefill(feed[ckpt_at:])]
             else:
                 out = [prefill(feed)]
@@ -1814,7 +1823,11 @@ class Engine:
         """One chat turn in conversation sid. given (the request named it): it goes on from sid's session when the prompt's
         tokens start with its tokens or a checkpoint's; not given: from the kept session whose tokens (or a checkpoint's) the
         prompt starts with (the longest), if any. Otherwise a new sequence, from a prefix snapshot when one fits.
-        st["conversation_id"]: the session used."""
+        st["conversation_id"]: the session used. The time to the first token, in parts: st["setup_s"], what the request takes
+        besides feeding tokens (the prompt's template and tokens, finding the sequence it goes on from and its state, the
+        checkpoint; not the wait for other requests); st["fed_tokens"], st["fed_s"], the tokens fed and their seconds, a new
+        system prompt snapshot's included, the checkpoint's (part of prefill_s) not."""
+        t_in, w_in = time.time(), self.waited()
         msgs, tools = self.placed(req["messages"]), req.get("tools") or None
         think = self.think_of(req)
         cap = self.cap_of(req)
@@ -1908,12 +1921,17 @@ class Engine:
         new = [x for x in spans if x[0] >= len(sess.hist)]  # the images this turn feeds
         if [x[2] for x in sess.imgs + new] != [x[2] for x in spans]:  # the images the sequence holds and the prompt's
             raise RuntimeError(f"{sess.sid}: the sequence's images do not match the prompt's")
+        n_pre, s_pre = sess.prefix_fed if how == "fresh, prefix new" else (0, 0.0)
+        setup = time.time() - t_in - s_pre - (self.waited() - w_in)
         out, st = self.turn(sess, ids, cap, emit, len(sess.hist) if how == "fresh, prefix new" else 0, ckpt_at, ch, alive, stopper, budget,
                             marks, bool(req.get("stream")), new, imgs)
+        parts = {"setup_s": round(setup + st["checkpoint_s"] - sess.ckpt_wait, 3), "fed_tokens": n_pre + st["prefill_tokens"],
+                 "fed_s": round(s_pre + st["prefill_s"] - st["checkpoint_s"], 3)}
         if st["stopped"] == "think_budget":
             out, st = self.close_thinking(sess, out, st, cap, emit, ch, alive, stopper)
         sess.msgs, sess.tools, sess.think = [dict(m) for m in msgs], tools, think
         st["how"], st["conversation_id"], st["context_shift"] = how, sess.sid, shift
+        st.update(parts)
         if sampler:
             st["seed"] = sampler.seed
         return out, st

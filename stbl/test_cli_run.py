@@ -99,8 +99,8 @@ def child(tree, argv):
     """`stblarge ARGV` with TREE's cli.py, the engine library and the tokenizer replaced by test_serve.py's stand-ins (this file's
     directory), FAKE_* from the environment: STEP_DELAY / OPEN_DELAY (seconds), SCRIPT (the model's answer), LEAF_EVERY, TRACE
     (a file for the library calls), FREE_GB (what statvfs reports), PREFILL_C (whole seconds each prefill spends in one C call first,
-    as the real library's prefill: Python runs no signal handler meanwhile), STDERR_LINE (a line the library writes to file
-    descriptor 2 itself at its third verify forward, as the real one does), OPEN_FAIL (stbl_open writes a line to descriptor 2,
+    as the real library's prefill: Python runs no signal handler meanwhile), TOK_DELAY (seconds a tokenizer call takes),
+    STDERR_LINE (a line the library writes to file descriptor 2 itself at its third verify forward, as the real one does), OPEN_FAIL (stbl_open writes a line to descriptor 2,
     then fails with this text)."""
     sys.path.insert(0, os.path.join(tree, "stbl"))
     import serve  # noqa: F401  (TREE's, before test_serve puts its own directory first)
@@ -180,6 +180,9 @@ def child(tree, argv):
         return Tracer(proxy, log) if os.environ.get("FAKE_TRACE") else proxy
     ctypes.CDLL = cdll
     serve.Tok = lambda ck: ts.FakeTok()
+    if os.environ.get("FAKE_TOK_DELAY"):
+        real_encode = ts.FakeTok.encode
+        ts.FakeTok.encode = lambda *a, **k: (time.sleep(float(os.environ["FAKE_TOK_DELAY"])), real_encode(*a, **k))[1]
     if os.environ.get("FAKE_FREE_GB"):
         st = os.statvfs
         gb = float(os.environ["FAKE_FREE_GB"])
@@ -225,11 +228,16 @@ def child(tree, argv):
     elif broken == "load":  # /load keeps the messages, not the engine state
         real_load = chat_cli.Chat.load
         chat_cli.Chat.load = lambda self, name: (real_load(self, name), self.eng.drop(self.sid))[0]
-    elif broken == "startup_again":  # the startup time after every answer
-        chat_cli.Chat.startup = property(lambda self: self.a.startup_s, lambda self, v: None)
-    elif broken == "startup_counted":  # the load's seconds in the prefill's
+    elif broken == "load_again":  # the load's seconds after every answer
+        chat_cli.Chat.load_s = property(lambda self: self.a.load_s, lambda self, v: None)
+    elif broken == "setup_note":  # words after the setup time
         real_stats = chat_cli.Chat.stats
-        chat_cli.Chat.stats = lambda self, st, *a: real_stats(self, {**st, "prefill_s": st["prefill_s"] + self.a.startup_s}, *a)
+        chat_cli.Chat.stats = lambda self, *a: real_stats(self, *a).replace(" s; ", " s (not counted in the speeds); ", 1)
+    elif broken in ("load_counted", "setup_left_out", "setup_twice"):  # the load's seconds in the prefill's; the request's own left out / twice
+        real_stats = chat_cli.Chat.stats
+        bad = {"load_counted": lambda self, st: {"fed_s": st["fed_s"] + self.a.load_s}, "setup_left_out": lambda self, st: {"setup_s": 0.0},
+               "setup_twice": lambda self, st: {"setup_s": 2 * st["setup_s"]}}[broken]
+        chat_cli.Chat.stats = lambda self, st, *a: real_stats(self, {**st, **bad(self, st)}, *a)
     if argv and argv[0] in ("run", "serve") and "--lib" not in argv:
         argv = [*argv, "--lib", so]
     sys.argv = ["stblarge", *argv]
@@ -1355,8 +1363,9 @@ def check_chat(ckpt, root):
     rc = t.wait()
     say("P10.context_full", warned and full and ok and rc == 0, f"warned {warned}, did not fit {full}, rc {rc}")
 
-    # P11: --verbose: the first answer's line starts with the startup time (the seconds of "loaded in"), no later one has it, nor
-    # one after /set verbose in a conversation that has an answer already
+    # P11: --verbose: every answer's line starts with the setup time: what the request took besides feeding tokens, with the
+    # seconds of "loaded in" on the first answer and on no later one, nor on one after /set verbose in a conversation that has an
+    # answer already. Without the load it and the prefill's seconds are the time to the first token
     def lines(before, *args, **env):
         """The verbose lines of two messages (`before`: commands sent before the first and before the second), the screen."""
         t = term(*args, **env)
@@ -1367,18 +1376,32 @@ def check_chat(ckpt, root):
                 t.expect(r">>> ", 30)
         t.send("/bye\r")
         t.wait()
-        return re.findall(r"^stblarge: ((?:startup .*?; )?first token after .*)$", t.text.replace("\r", ""), re.M), t.text
-    up = re.compile(r"startup (\d+\.\d) s \(not counted in the speeds\); first token after ")
+        return re.findall(r"^stblarge: ((?:setup .*?; )?first token after .*)$", t.text.replace("\r", ""), re.M), t.text
+
+    def secs(line):
+        """The setup, first token and prefill seconds of a verbose line."""
+        m = re.match(r"setup (\d+\.\d) s; first token after ([\d.]+) s; prefill \d+ tokens in ([\d.]+) s ", line)
+        return [float(x) for x in m.groups()] if m else [-1.0] * 3
+    up = re.compile(r"setup (\d+\.\d) s; first token after ")
     got, text = lines(((), ()), "--verbose", FAKE_OPEN_DELAY="1.5")
     m, ld = up.match(got[0]) if got else None, re.search(r"loaded in (\d+) s", text)
-    say("P11.startup_on_the_first_answer_only", len(got) == 2 and m is not None and ld is not None and float(m[1]) >= 1.5
-        and abs(float(m[1]) - int(ld[1])) <= 0.56 and "startup" not in got[1], f"loaded in {ld and ld[1]} s; {got}")
+    say("P11.load_on_the_first_answer_only", len(got) == 2 and m is not None and ld is not None and float(m[1]) >= 1.5
+        and abs(float(m[1]) - int(ld[1])) <= 0.7 and 0 <= secs(got[1])[0] < 1, f"loaded in {ld and ld[1]} s; {got}")
     got, _ = lines((("/set verbose",), ()))
-    say("P11.set_before_the_first_answer", len(got) == 2 and up.match(got[0]) is not None and "startup" not in got[1], got)
-    got, _ = lines(((), ("/set verbose",)))
-    say("P11.set_after_the_first_answer", len(got) == 1 and "startup" not in got[0], got)
-    got, _ = lines(((), ()), "--verbose", FAKE_BROKEN="startup_again")
-    caught("P11.startup_after_every_answer", len(got) == 2 and "startup" in got[1], got)
+    say("P11.set_before_the_first_answer", len(got) == 2 and up.match(got[0]) is not None and up.match(got[1]) is not None, got)
+    got, _ = lines(((), ("/set verbose",)), FAKE_OPEN_DELAY="1.5")
+    say("P11.set_after_the_first_answer", len(got) == 1 and 0 <= secs(got[0])[0] < 1, got)
+    got, _ = lines(((), ()), "--verbose", FAKE_BROKEN="load_again", FAKE_OPEN_DELAY="1.5")
+    caught("P11.load_after_every_answer", len(got) == 2 and secs(got[1])[0] >= 1.5, got)
+    got, _ = lines(((), ()), "--verbose", FAKE_BROKEN="setup_note")
+    caught("P11.setup_with_a_note", len(got) == 2 and up.match(got[0]) is None and secs(got[1])[0] < 0, got)
+    slow = {"FAKE_TOK_DELAY": "0.4", "FAKE_PREFILL_C": "1"}
+    adds_up = lambda x: x[0] >= 0.4 and x[2] >= 1 and abs(x[0] + x[2] - x[1]) <= 0.25  # noqa: E731
+    got, _ = lines(((), ()), "--verbose", **slow)
+    say("P11.the_parts_add_up", len(got) == 2 and adds_up(secs(got[1])), got)
+    for broken in ("setup_left_out", "setup_twice"):
+        got, _ = lines(((), ()), "--verbose", FAKE_BROKEN=broken, **slow)
+        caught(f"P11.{broken}", len(got) == 2 and not adds_up(secs(got[1])), got)
 
 
 def check_pipe(ckpt, root):
@@ -1398,20 +1421,20 @@ def check_pipe(ckpt, root):
 
     def timed(delay, *args, **extra):
         """One prompt with a load of `delay` seconds and a second in each prefill call: its lines on stderr, and --verbose's
-        startup, first token and prefill seconds and prefill speed."""
+        setup, first token and prefill seconds and prefill speed."""
         r = subprocess.run(["nice", "-n", "15", PY, "-B", THIS, "--child", tree, "run", ckpt, "-p", "hello", "-n", "40", *args], stdin=subprocess.DEVNULL,
                            capture_output=True, env={**env, "FAKE_OPEN_DELAY": str(delay), "FAKE_PREFILL_C": "1", **extra}, timeout=120)
         err = r.stderr.decode().splitlines()
-        m = re.search(r"^stblarge: startup ([\d.]+) s \(not counted in the speeds\); first token after ([\d.]+) s; prefill \d+ tokens in ([\d.]+) s "
+        m = re.search(r"^stblarge: setup ([\d.]+) s; first token after ([\d.]+) s; prefill \d+ tokens in ([\d.]+) s "
                       r"\(([\d.]+) tok/s, fresh\)", "\n".join(err), re.M)
         return err, [float(x) for x in m.groups()] if m else [0.0] * 4
-    (_, a), (err, b), (plain, _), (_, c) = timed(0, "--verbose"), timed(4, "--verbose"), timed(4), timed(4, "--verbose", FAKE_BROKEN="startup_counted")
+    (_, a), (err, b), (plain, _), (_, c) = timed(0, "--verbose"), timed(4, "--verbose"), timed(4), timed(4, "--verbose", FAKE_BROKEN="load_counted")
     near = lambda x: abs(x[1] - a[1]) < 1 and abs(x[2] - a[2]) < 1 and abs(x[3] - a[3]) < 0.4 * a[3]  # noqa: E731
-    say("pipe: a slow load is the startup time, not in the speeds", a[2] >= 1 and b[0] >= 4 > a[0] + 1 and near(b),
-        f"startup, first token, prefill seconds and tok/s: {a} with no delay, {b} with 4 s")
+    say("pipe: a slow load is in the setup time, not in the speeds", a[2] >= 1 and b[0] >= 4 > a[0] + 1 and near(b),
+        f"setup, first token, prefill seconds and tok/s: {a} with no delay, {b} with 4 s")
     caught("pipe: the load counted in the prefill", b[0] >= 4 and c[0] >= 4 and not near(c), c)
     script = [[x for x in e if re.fullmatch(r"stblarge: \d+ tokens, [\d.]+ tok/s, prefill \d+ tokens [\d.]+ s", x)] for e in (err, plain)]
-    say("pipe: the line scripts read, with --verbose and without", [len(x) for x in script] == [1, 1] and "startup" not in "\n".join(plain), script)
+    say("pipe: the line scripts read, with --verbose and without", [len(x) for x in script] == [1, 1] and "setup" not in "\n".join(plain), script)
 
 
 def check_memlock(ckpt, root):
