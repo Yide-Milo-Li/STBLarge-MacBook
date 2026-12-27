@@ -4852,6 +4852,166 @@ def check_resume_models(ckpt):
     caught("resume_models.text_after_history", not missed, f"models whose turns all still match: {missed}")
 
 
+# ---- DeepSeek-V4.1-Flash-1214's encoder makes its own ids and writes a user message or tool result after another into the same
+# block, after a blank line, whose newlines the last token before them takes in: the history checkpoint ends before that token
+DS_MERGE = """import re
+eos_token, thinking_start_token, thinking_end_token = "<eos>", "<think>", "</think>"
+USER_SP_TOKEN, ASSISTANT_SP_TOKEN, IMAGE = "<user>", "<assistant>", "<image>"
+dsml_token, tool_calls_block_name = "|DSML|", "function_calls"
+REASONING_EFFORT_MAPPINGS = {"low": 50, "high": 75, "max": 100}
+SPECIAL = ["<system>", eos_token, USER_SP_TOKEN, ASSISTANT_SP_TOKEN, thinking_start_token, thinking_end_token, dsml_token, IMAGE]
+
+
+class Prompt(str):  # the text, special_spans: the template's own markers in it
+    special_spans = ()
+
+
+def encode_messages(msgs, thinking_mode="chat", reasoning_effort=None):
+    parts, block = [], False  # (text, a marker)
+    for m in msgs:
+        r, c = m["role"], m.get("content") or ""
+        if r in ("user", "tool"):
+            parts.append(("\\n\\n", False) if block else (USER_SP_TOKEN, True))
+            for x in [{"text": c}] if isinstance(c, str) else c:
+                parts.append((x["text"], False) if "text" in x else (IMAGE, True))
+            if r == "tool":
+                parts[-1:] = [("<tool_result>" + parts[-1][0] + "</tool_result>", False)]
+        elif r == "assistant":
+            parts += [(ASSISTANT_SP_TOKEN, True), (thinking_end_token, True), (c, False), (eos_token, True)]
+        else:
+            parts += [("<system>", True), (c, False)]
+        block = r in ("user", "tool")
+    if block:
+        parts += [(ASSISTANT_SP_TOKEN, True), (thinking_start_token if thinking_mode == "thinking" else thinking_end_token, True)]
+    p, n, spans = Prompt("".join(t for t, _ in parts)), 0, []
+    for t, marker in parts:
+        spans += [(n, n + len(t))] if marker else []
+        n += len(t)
+    p.special_spans = tuple(spans)
+    return p
+
+
+def tokenize_prompt(p, tokenizer):  # one id per character; punctuation and the blank line after it are one
+    ids, at = [], 0
+    for a, b in p.special_spans + ((len(p), len(p)),):
+        ids += [1000 + ord(x[0]) + (0x4000 if len(x) > 1 else 0) for x in re.findall(r"[^\\w\\s]\\n\\n|.", p[at:a], re.S)]
+        ids += [SPECIAL.index(p[a:b])] if b > a else []
+        at = b
+    return ids
+
+
+def parse_message_from_completion_text(text, thinking_mode):
+    r, sep, c = text.partition(thinking_end_token)
+    return {"role": "assistant", "content": (c if sep else text).removesuffix(eos_token), "reasoning_content": r if sep else "", "tool_calls": []}
+"""
+
+
+def merge_rows(new, earlier, user, tool, answer):
+    """[(name, ok, detail)], a counter-example's name after "!": new() is an engine of a DeepSeek encoding that makes its own ids,
+    earlier() one whose checkpoint is the prompt without its two last markers; user(text), tool(text): messages; answer(k): a
+    scripted answer's tokens that calls a tool."""
+    SYS_, T_ = {"role": "system", "content": "You are an agent."}, {"thinking_mode": "chat", "max_tokens": 400}
+    long = "a line of the output\n" * 40
+
+    def ask(e, msgs, scr=None):  # (how, the tokens fed, as a new engine: the tokens held and the answer), the message sent back
+        e.model.script = scr
+        out, st, held, back = held_turn(e, {"messages": msgs, **T_}, "conv")
+        f = new()
+        f.model.script = scr
+        fo, _, fheld, _ = held_turn(f, {"messages": msgs, **T_}, "new")
+        return (st["how"], st["prefill_tokens"], held == fheld and out == fo), back
+
+    def loop(e, turns=3):  # an agent's turns, each answer sent back as it came
+        msgs, rows = [SYS_, user("list the files.")], []
+        for k in range(turns):
+            r, back = ask(e, msgs, answer(k))
+            rows.append(r + (len(e.store.get("conv").ckpt_ids),))
+            msgs = msgs + [back, tool(long + str(k))]
+        return msgs, rows
+
+    def then(e, first, *more):  # first asked, then each of more added to the messages without an answer between
+        rows = [ask(e, first)[0]]
+        for m in more:
+            first = first + [m]
+            rows.append(ask(e, first)[0])
+        return rows
+    near = lambda r: r[0] == "resumed at checkpoint" and r[1] < 40 and r[2]  # noqa: E731
+    res = []
+    for name, mk in (("one_more_message", new), ("!earlier_reads_it_all_again", earlier)):
+        e = mk()
+        msgs, _ = loop(e)
+        a, b = then(e, msgs, user("go on, please"))
+        res.append((name, near(b) if mk is new else b[0] == "fresh" and b[1] > 500 and b[2],
+                    f"after a tool result: {b[0]}, {b[1]} tokens read, as a new engine {b[2]}"))
+    ends = {"empty": "", "newline": "three files\n", "chinese": "\u5171\u4e09\u4e2a\u6587\u4ef6", "period": "done.", "blank lines": "x\n\n"}
+    rows = {k: then(new(), [SYS_, user(long), tool(t)], user("go on"), tool("late")) for k, t in ends.items()}
+    res.append(("result_ends", all(near(r) for x in rows.values() for r in x[1:]), f"{ {k: [r[:2] for r in x[1:]] for k, x in rows.items()} }"))
+    rows = {k: then(new(), [SYS_, user(long + t)], user("more")) for k, t in {"letter": "end", "period": "end.", "chinese": "\u5b8c"}.items()}
+    res.append(("two_user_messages", all(near(x[1]) for x in rows.values()), f"{ {k: x[1][:2] for k, x in rows.items()} }"))
+    # nothing new before the generation prompt but the token left out: the checkpoint in place stays, and serves the next one
+    rows = then(new(), [SYS_, user(long), tool("ok")], user(""), user("go on"))
+    res.append(("checkpoint_at_feed_start", all(near(r) for r in rows[1:]), f"an empty message, then another: {[r[:2] for r in rows[1:]]}"))
+    e = new()
+    rows = then(e, [SYS_, user("a")], user("b"))
+    res.append(("one_token_message", all(r[2] for r in rows) and near(rows[1]), f"{[r[:2] for r in rows]}"))
+    chat = e.E.chat  # how many of the prompt's tokens come after the checkpoint
+    img = {"role": "user", "content": [{"type": "text", "text": "what is this?"}, {"type": "image_url", "image_url": {"url": "a.png"}}]}
+    left = {k: len(chat.encode_ids(m, "chat")) - len(chat.history_ids(m, "chat")) for k, m in
+            {"text": [SYS_, user("hi")], "tool": [SYS_, user("hi"), tool("ok")], "image": [SYS_, img], "empty": [SYS_, user("")]}.items()}
+    res.append(("place", left == {"text": 3, "tool": 3, "image": 2, "empty": 2}, f"tokens after the checkpoint: {left}"))
+    a, b = loop(new())[1], loop(earlier())[1]
+    res.append(("tool_loop_unchanged", [r[:3] for r in a] == [r[:3] for r in b] and all(r[0] == "resumed" and r[2] for r in a[1:])
+                and all(x[3] == y[3] - 1 for x, y in zip(a, b)), f"(how, read) {[r[:2] for r in a]}, as before; its checkpoint one token earlier"))
+    # --message-checkpoints: the boundaries come from the same ids, each of them once, before the checkpoint and the start of the prompt
+    e = new(marks=True)
+    msgs, _ = loop(e)
+    msgs = msgs + [tool(long + "late")]  # two results in a row
+    rows = then(e, msgs, user("go on, please"))
+    s, full = e.store.get("conv"), chat.encode_ids(msgs + [user("go on, please")], "chat")
+    at = [len(mk[0]) for mk in s.marks]
+    ends = [len(chat.history_ids(msgs[:j], "chat")) for j in range(2, len(msgs))]
+    places = len(set(at)) == len(at) and set(at) <= set(ends) and max(at) < len(s.ckpt_ids) and all(list(mk[0]) == full[:len(mk[0])] for mk in s.marks)
+    res.append(("message_checkpoints", near(rows[1]) and len(at) > 1 and places, f"{rows[1][:2]}; saved at {at}, the checkpoint at {len(s.ckpt_ids)}"))
+    r = ask(e, msgs[:-1] + [tool("another result"), user("go on")])[0]  # the last result anew: from the boundary before it
+    res.append(("message_checkpoint_between_results", r[0] == "resumed at message checkpoint" and r[1] < 60 and r[2], f"{r[:2]}, as a new engine {r[2]}"))
+    return res
+
+
+def earlier_history(e):
+    """Engine e with DeepSeek's history ids as they were: the prompt's without its two last markers (a counter-example)."""
+    chat, real = e.E.chat, e.E.chat.history_ids
+    chat.history_ids = lambda M, think="chat": (real(M, think) if M[-1].get("role") == "assistant" else chat.encode_ids(M, think)[:-2])
+    return e
+
+
+def check_ckpt_merge(ckpt):
+    d = os.path.join(tempfile.mkdtemp(prefix="stbl-test-ckpt-merge-"), "deepseek_v41")
+    os.makedirs(os.path.join(d, "encoding"))
+    json.dump({"model_type": "deepseek_v41"}, open(os.path.join(d, "config.json"), "w"))
+    open(os.path.join(d, "encoding", "encoding.py"), "w").write(DS_MERGE)
+    open(os.path.join(d, "tokenizer.json"), "w").write("{}")  # (the stand-in encoder reads none)
+    keep = sys.modules.pop("encoding", None)
+
+    def new(**kw):
+        e = held_engine(d, ctx=16384, prefix_min=10 ** 6, **kw)
+        e.E.chat._fast = True
+        return e
+    try:
+        with special_tokens(["<system>", "<eos>", "<user>", "<assistant>", "<think>", "</think>", "|DSML|", "<image>"], (1,)):
+            for name, ok, detail in merge_rows(new, lambda: earlier_history(new()), lambda t: {"role": "user", "content": t},
+                                               lambda t: {"role": "tool", "content": t}, lambda k: FakeTok().encode(f"look {k}") + [1]):
+                (caught if name[0] == "!" else say)("ckpt_merge." + name.lstrip("!"), ok, detail)
+    finally:
+        sys.modules.pop("encoding", None)
+        if keep is not None:
+            sys.modules["encoding"] = keep
+    e = held_engine(ckpt, ctx=16384)  # another model: the checkpoint is the whole history
+    m = [{"role": "user", "content": "one. "}, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "two."}]
+    held_turn(e, {"messages": m, "max_tokens": 4}, "conv")
+    want = FakeTok().encode(e.E.history(m, "chat"))
+    say("ckpt_merge.qwen_place_unchanged", list(e.store.get("conv").ckpt_ids) == want, f"the checkpoint is the history's {len(want)} tokens")
+
+
 # ---- a saved conversation (/slots, the terminal's /save) restored whole, or not at all when its state file is cut or the
 # record is of another version or build: then the next request under that id starts over, as a new request of the same messages
 def check_session_files(ckpt):
@@ -7436,7 +7596,7 @@ def main():
               "endpoint_keys": check_endpoint_keys, "anthropic_effort": check_anthropic_effort,
               "thinks": check_thinks, "anthropic_tools": check_anthropic_tools, "shapes": check_shapes, "end_token": check_end_token,
               "resume_seq": check_resume_seq,
-              "resume_models": check_resume_models, "session_files": check_session_files,
+              "resume_models": check_resume_models, "ckpt_merge": check_ckpt_merge, "session_files": check_session_files,
               "mid_system": check_mid_system,
               "queue": check_queue, "stream_end": check_stream_end, "native_ids": check_native_ids,
               "prefix_disk": check_prefix_disk, "prefix_fp": check_prefix_fp, "prune": check_prune, "spill": check_spill, "spill_switch": check_spill_switch,

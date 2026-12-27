@@ -32,6 +32,9 @@ def load(name):
     return mod
 
 
+if not os.path.isfile(os.path.join(CKPT, "encoding", "encoding.py")):
+    print("SKIP every check: no official encoding", flush=True)
+    sys.exit(f"{CKPT}: no encoding/encoding.py (the DeepSeek-V4.1 checkpoint directory)")
 C, TL = load("chat"), load("tools")
 chat = C.Chat(CKPT)
 tools = TL.Tools(chat)
@@ -65,6 +68,8 @@ CONVS = {
     "no_system": [u("hello"), a("hi there", "greet"), u("and now?")],
     "tools": [{**SYS, "tools": TOOLS}, u("weather in Paris?"), a("Let me look.", "need the tool", CALLS), tool(0, "sunny"), tool(1, "found"),
               a("It is sunny.", "read the results"), u("tomorrow?")],
+    "tool_then_user": [{**SYS, "tools": TOOLS}, u("weather in Paris?"), a("Let me look.", "need the tool", CALLS), tool(0, "sunny"), tool(1, "found"),
+                       u("never mind, tell me a joke"), a("Knock knock.", "a joke"), u("who is there?")],
     "mid_system": [SYS, u("one"), a("ans one", "r1"), {"role": "system", "content": "be terse"}, u("two")],
 }
 MODES = ["chat", "thinking", "thinking:low", "thinking:high", "thinking:max", "thinking:60"]
@@ -135,12 +140,12 @@ def ids_of():
 
 
 def check_history():
-    ids = ids_of()
+    ids, native = ids_of(), hasattr(chat, "history_ids")  # native: the encoder makes the ids, a history's end where any message may follow
     rows, bad, bad_ids, none = 0, [], [], []
     for name, conv in CONVS.items():
         for mode in MODES:
             texts = [chat.encode(p, mode) for p in prompts(conv)]
-            tids = [ids(t) for t in texts] if ids else None
+            tids = [chat.encode_ids(p, mode) for p in prompts(conv)] if native else [ids(t) for t in texts] if ids else None
             for j in range(1, len(conv) + 1):
                 h = chat.history(conv[:j], mode)
                 later = [k for k, p in enumerate(prompts(conv)) if len(p) >= j]
@@ -150,8 +155,8 @@ def check_history():
                 rows += 1
                 if not all(texts[k].startswith(h) and len(texts[k]) > len(h) for k in later):
                     bad.append((name, mode, j))
-                if ids and not (j < len(conv) and conv[j]["role"] == "tool" == conv[j - 1]["role"]):  # (within a run of tool results:
-                    hi = ids(h)  # one user message to the encoder, the next result joined to it as text; serve takes no checkpoint there)
+                if ids and (native or not (j < len(conv) and {conv[j]["role"], conv[j - 1]["role"]} <= {"user", "tool"})):  # (else a tool
+                    hi = chat.history_ids(conv[:j], mode) if native else ids(h)  # result's block goes on as text: no checkpoint there)
                     if not all(tids[k][:len(hi)] == hi for k in later):
                         bad_ids.append((name, mode, j))
     say("history.starts_every_later_prompt", rows > 0 and not bad and not none,
@@ -356,6 +361,45 @@ def check_marks(d):
         f"{len(marks)} marks; message {j} changed: {st['how']}, held and answer as a new request {held == fheld and out == fo}")
 
 
+def check_merge():
+    """test_serve.py's merge_rows with this checkpoint's own encoder and tokenizer.json."""
+    if not hasattr(chat, "history_ids"):
+        print("SKIP serve.merge: this checkpoint's encoding makes no ids of its own (tokenize_prompt, tokenizer.json)", flush=True)
+        return
+    sys.modules.pop("encoding", None)
+    eos = chat.prompt_ids(E.encode_messages([u("a"), a("b")], thinking_mode="chat"))[-1]
+    tk = chat._fast.backend_tokenizer
+
+    class Tok(T.FakeTok):  # the checkpoint's own tokenizer, so that an answer sent back has the ids it was generated with
+        eos_token_id, eos_ids = eos, frozenset([eos])
+
+        def encode(self, text, add_special_tokens=True):
+            return tk.encode(text, add_special_tokens=False).ids
+
+        def decode(self, ids):
+            return tk.decode(list(ids), skip_special_tokens=False)
+
+    def new(**kw):
+        e = T.held_engine(CKPT, ctx=16384, prefix_min=10 ** 6, **kw)
+        e.tok = Tok()
+        return e
+    say_k = lambda k: Tok().encode(str(k)) + [eos]  # noqa: E731  (a digit: an id the stand-in model's vocabulary has)
+    # an agent's turn cut off: the calls' results, then the user's next message instead of an answer, the tools and the thinking on
+    rows = []
+    for mk in (new, lambda: T.earlier_history(new())):
+        e, conv = mk(), [SYS] + CONVS["tool_then_user"][1:]
+        req = [{"messages": conv[:k], "tools": TOOLS, "max_tokens": 8, "thinking_mode": "thinking"} for k in (5, 6)]
+        T.held_turn(e, req[0], "conv")
+        out, st, held, _ = T.held_turn(e, req[1], "conv")
+        fo, _, fheld, _ = T.held_turn(new(), req[1], "new")
+        rows.append((st["how"], st["prefill_tokens"], st["prompt_tokens"], held == fheld and out == fo))
+    say("serve.tool_then_user", rows[0][0] == "resumed at checkpoint" and rows[0][1] < 30 and rows[0][3],
+        f"{rows[0][0]}, {rows[0][1]} of {rows[0][2]} tokens read, the tokens held and the answer as without a checkpoint {rows[0][3]}")
+    caught("serve.earlier_tool_then_user", rows[1][0] != "resumed at checkpoint" and rows[1][3], f"{rows[1][:3]}")
+    for name, ok, detail in T.merge_rows(new, lambda: T.earlier_history(new()), u, lambda t: tool(0, t), say_k):
+        (caught if name[0] == "!" else say)("serve.merge." + name.lstrip("!"), ok, detail)
+
+
 def check_streamer(d):
     import serve
     e = T.make_engine(d)
@@ -387,10 +431,8 @@ def check_streamer(d):
 
 
 def main():
-    if not os.path.isfile(os.path.join(CKPT, "encoding", "encoding.py")):
-        sys.exit(f"{CKPT}: no encoding/encoding.py (the DeepSeek-V4.1 checkpoint directory)")
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
-        for fn in (check_efforts, check_parse, check_history, check_stream, check_serve):
+        for fn in (check_efforts, check_parse, check_history, check_stream, check_serve, check_merge):
             r = T.run(fn)
             if isinstance(r, str):  # a check that could not run
                 say(fn.__name__, False, r)

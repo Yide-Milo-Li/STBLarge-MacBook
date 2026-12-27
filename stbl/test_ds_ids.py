@@ -8,7 +8,7 @@ rendered text tokenized whole (the engine's ids before, that checkpoint's own wa
 The tokenizer of the official side: transformers' AutoTokenizer of the checkpoint (a Hugging Face fast tokenizer, as the official
 inference/generate.py loads it) when transformers imports, else its backend alone (tokenizers, tokenizer.json) -- printed.
 Counter-examples (each must make its check fail, "caught"): the rendered text tokenized whole on the tokenize_prompt checkpoint
-(the earlier engine); a history one id short.
+(the earlier engine); a history that keeps the last token of its text, or leaves out one more.
 No GPU, no weights. Exit status 0 only when every check passes and every counter-example is caught.
 usage: test_ds_ids.py CHECKPOINT_DIR [CHECKPOINT_DIR_WITHOUT_TOKENIZE_PROMPT]   (encoding/encoding.py, config.json, tokenizer.json)
 """
@@ -99,6 +99,13 @@ CASES = [
     ("assistant_history", [u("q"), a("so </think> is a tag and <｜ref｜>x<｜/ref｜> a ref"), u("and then?")], "chat"),
     ("reasoning_history", [u("q"), a("ans", "think <｜User｜> here"), u("again")], "thinking"),
     ("tool_call_argument", [{**SYS, "tools": TOOLS}, u("w?"), a("", None, [("get_weather", {"city": "a </think> b"})]), tool(0, "ok"), u("thanks")], "chat"),
+    ("tool_then_user", [{**SYS, "tools": TOOLS}, u("weather?"), a("", "need it", [("get_weather", {"city": "Paris"})]), tool(0, "sunny"),
+                        u("never mind, thanks"), a("ok"), u("bye")], "thinking"),
+    ("two_results_then_user", [{**SYS, "tools": TOOLS}, u("w?"), a("", None, [("get_weather", {"city": x}) for x in "ab"]), tool(0, "sunny\n"), tool(1, ""),
+                               u("\u7ee7\u7eed"), u("go on")], "chat"),
+    ("image_then_user", [SYS, u([{"type": "text", "text": "what is this?"}, {"type": "image_url", "image_url": {"url": "a.png"}}]), u("tell me"),
+                         a("a cat"), u("sure?")], "chat"),
+    ("empty_user", [SYS, u(""), a("yes?"), u("hi")], "chat"),
     ("response_format", [{"role": "system", "content": "s", "response_format": {"type": "object", "description": "no </think> here"}}, u("json")], "chat"),
 ]
 
@@ -107,6 +114,29 @@ def mode_args(mode):
     base, _, eff = mode.partition(":")
     eff = int(eff) if eff.isdigit() else eff or None
     return base, ({"reasoning_effort": eff} if eff is not None else {})
+
+
+def histories(fmt, E, tok, otok, history_ids):
+    """([(case, messages, whether the history ends in text)], those whose history_ids(messages, mode) are wrong): at each boundary they
+    are the official tokenization of the later prompt cut where history()'s text ends (its template markers up to there), less the
+    last token where that is the caller's text (a user message or tool result after it takes that token into the blank line between
+    them) and whole after an answer, an image or an empty message; and they begin the later prompt's ids."""
+    rows, bad = [], []
+    for name, msgs, mode in [c for c in CASES if len(c[1]) >= 3]:
+        base, kw = mode_args(mode)
+        pf = E.encode_messages(msgs, thinking_mode=base, **kw)
+        full = fmt.encode_ids(msgs, mode, tok)
+        for j in range(1, len(msgs)):
+            h, ht, m = history_ids(msgs[:j], mode), fmt.history(msgs[:j], mode), msgs[j - 1]
+            if h is None or ht is None or not pf.startswith(ht):
+                continue
+            c, cut = m["content"], len(ht)
+            text = m["role"] == "tool" or m["role"] != "assistant" and (bool(c) if isinstance(c, str) else c[-1]["type"] == "text")
+            rows.append((name, j, text))
+            ref = E.tokenize_prompt(E._Prompt(str(pf)[:cut], tuple((s, e) for s, e in pf.special_spans if e <= cut)), otok)
+            if any(s < cut < e for s, e in pf.special_spans) or h != ref[:len(ref) - text] or full[:len(h)] != h:
+                bad.append((name, j))
+    return rows, bad
 
 
 def check_native(ckpt):
@@ -130,36 +160,21 @@ def check_native(ckpt):
     say("ids.as_official", rows == len(CASES) and not bad, f"{rows} prompts; differ: {bad}")
     # the earlier engine: the rendered text tokenized whole -- must part from the official ids on the marker cases
     caught("ids.text_tokenized_whole", len(text_differ) >= 10, f"{len(text_differ)} of {rows} differ: {text_differ}")
-    # histories: at each boundary the history's ids are the official tokenization of the later prompt cut where history()'s text
-    # ends (its template markers up to there, nothing straddling the cut), and begin the later prompt's ids; the prefix begins its
-    # prompt's
-    hb, hrows, short = [], 0, 0
-    for name, msgs, mode in [c for c in CASES if len(c[1]) >= 3]:
-        base, kw = mode_args(mode)
-        pf = E.encode_messages(msgs, thinking_mode=base, **kw)
-        full = fmt.encode_ids(msgs, mode, tok)
-        for j in range(1, len(msgs)):
-            h, ht = fmt.history_ids(msgs[:j], mode, tok), fmt.history(msgs[:j], mode)
-            if h is None or ht is None or not pf.startswith(ht):
-                continue
-            cut = len(ht)
-            if any(s < cut < e for s, e in pf.special_spans):
-                hb.append((name, j, "a marker across the cut"))
-                continue
-            ref = E.tokenize_prompt(E._Prompt(str(pf)[:cut], tuple((s, e) for s, e in pf.special_spans if e <= cut)), otok)
-            hrows += 1
-            # a cut at a template marker: the text before it is tokenized up to there in the later prompt too, so the ids begin it;
-            # elsewhere (a tool result's turn the next user text joins) they need not, and serve takes no checkpoint there (it checks)
-            at_marker = any(s == cut for s, e in pf.special_spans)
-            if h != ref or (at_marker and full[:len(h)] != h):
-                hb.append((name, j))
-            short += h[:-1] != ref  # counter-example: a history one id short
-        if msgs[0].get("role") == "system":  # the prefix (a snapshot only where it begins the prompt: serve.start checks)
-            p = fmt.prefix_ids(msgs, mode, tok)
-            if p != E.tokenize_prompt(E.encode_messages(msgs[:1], thinking_mode=base, **kw), otok):
-                hb.append((name, "prefix"))
-    say("history.ids_as_official_cut", hrows > 0 and not hb, f"{hrows} histories; differ: {hb}")
-    caught("history.one_id_short", short == hrows and hrows > 0, f"{short} of {hrows} histories one id short differ from the official cut")
+    # the prefix begins its prompt's
+    hb = []
+    for name, msgs, mode in [c for c in CASES if len(c[1]) >= 3 and c[1][0].get("role") == "system"]:  # (a snapshot only where it
+        base, kw = mode_args(mode)  # begins the prompt: serve.start checks)
+        if fmt.prefix_ids(msgs, mode, tok) != E.tokenize_prompt(E.encode_messages(msgs[:1], thinking_mode=base, **kw), otok):
+            hb.append((name, "prefix"))
+    rows, bad = histories(fmt, E, tok, otok, lambda M, mode: fmt.history_ids(M, mode, tok))
+    text = [x[:2] for x in rows if x[2]]
+    say("history.ids_as_official_cut", bool(text) and len(text) < len(rows) and not bad and not hb,
+        f"{len(rows)} histories, {len(text)} of them end in text (one id short of the cut); differ: {bad + hb}")
+    kept = histories(fmt, E, tok, otok, lambda M, mode: fmt.history_ids(M, mode, tok) if M[-1]["role"] == "assistant" else
+                     fmt.encode_ids(M, mode, tok)[:-2])[1]  # the prompt without its two last markers
+    caught("history.last_token_kept", kept == text, f"{len(kept)} of the {len(text)} that end in text")
+    short = histories(fmt, E, tok, otok, lambda M, mode: (fmt.history_ids(M, mode, tok) or [])[:-1] or None)[1]
+    caught("history.one_more_left_out", short == [x[:2] for x in rows], f"{len(short)} of {len(rows)} histories")
     # continue_final_message (serve.native_prompt): the ids up to the last end-of-sentence, which the official prompt has there
     msgs = [u("write"), a("partial answer <think> kept as text")]
     ids = fmt.encode_ids(msgs, "chat", tok)

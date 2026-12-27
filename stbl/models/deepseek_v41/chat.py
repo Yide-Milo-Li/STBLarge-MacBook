@@ -119,7 +119,10 @@ class Chat:
                 spans = [s for s in getattr(p, "special_spans", ()) if s[1] > cut]
                 if [p[a:b] for a, b in spans] != list(tail) or spans[0][0] != cut:
                     return None  # not the template's own markers
-                return self.prompt_ids(p)[:-len(tail)]
+                # A later user message or tool result is written into the same block, after a blank line: the block's last token then
+                # takes the newlines in (">" "\n\n" is one token), so the history ends one token before it, not after an image's marker.
+                more = head == (asst,) and max((s[1] for s in getattr(p, "special_spans", ()) if s[1] <= cut), default=0) < cut
+                return self.prompt_ids(p)[:-len(tail) - more]
         return None
 
     def _prefix_ids(self, msgs, thinking_mode="chat"):
