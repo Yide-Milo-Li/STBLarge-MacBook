@@ -315,7 +315,10 @@ bool fails_at(int64_t allocation, F call) {
         ok = call();
     } catch (const std::exception &) {
     }
+    const bool injected = allocations_left < 0;
     allocations_left = -1;
+    if (allocation >= 0)
+        require(injected == !ok, "operation result disagrees with allocation fault at " + std::to_string(allocation));
     return !ok;
 }
 
@@ -397,16 +400,27 @@ void check_step_memory(Fixture &f, const Expected &e) {
     feed(*d, 0, 2 * kHot - 1);
     const auto full = save(*d);
     require(!d->kv_stats()[1], "an eviction came early");
+    const auto &qsa = d->shape().qsa;
+    const auto layers = std::count(qsa.begin(), qsa.end(), true);
+    std::vector<bool> interrupted(layers);
     int64_t failed = 0;
     for (;; ++failed) {
         load(*d, full);
         feed(*d, 2 * kHot - 1, 1);
-        if (!fails_at(failed, [&] { return d->commit(why); }) || !recovers("eviction")) break;
+        why.clear();  // an exception leaves it alone, and the last failure's text would pass below
+        if (!fails_at(failed, [&] { return d->commit(why); })) break;
+        // The number of allocations per file varies across standard libraries.
+        // Each earlier QSA layer has published exactly one group at this point.
+        const auto published = d->kv_stats()[1];
+        require(why.find("KV commit") != std::string::npos && published < interrupted.size(),
+                "allocation failed outside the first eviction: " + why);
+        interrupted[published] = true;
+        require(recovers("eviction"), "a failed eviction left a submission pending");
     }
-    require(failed > 2, "the first eviction allocated nothing");
+    require(layers && std::count(interrupted.begin(), interrupted.end(), true) == layers,
+            "missed a layer while injecting first-eviction failures");
     const auto evicted = save(*d);
-    const auto &qsa = d->shape().qsa;
-    require(d->kv_stats()[1] == uint64_t(std::count(qsa.begin(), qsa.end(), true)), "not one eviction a layer");
+    require(d->kv_stats()[1] == uint64_t(layers), "not one eviction a layer");
     d->restart();
     feed(*d, 0, 2 * kHot);
     require(save(*d) == evicted, "a failed eviction changed the next sequence");
