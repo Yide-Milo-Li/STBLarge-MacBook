@@ -109,3 +109,34 @@ The least free memory depends on what else the Mac is doing. 32,768 positions wi
 With 4,608 slots a filled context of 16,384 positions passed with 0.45 GiB, but in one of eight shorter runs macOS compressed memory,
 so the default there is 4,096. 4,096 slots failed at 32,768 positions in two sessions, so the default above 16,384 positions is lower
 still. The server also keeps saved sessions in memory, up to 2 GiB by default, and these runs do not cover them.
+
+## Optional tiered KV
+
+These [engine probes](tiered-kv.md#repeat-the-64k-fill) used an independent sequence of survey records, an empty
+expert cache in each process, chunked prefill and no tracing. Each process filled 65,536 positions with 65,280
+input IDs and 256 more steps. Both modes used the same library and shaders. Each pair ran the 32,768-position
+window first and resident K/V second. The slot counts below are explicit overrides on the 48 GiB M5 Pro.
+
+| Slots | Drafts | KV | Prefill s | Decode tok/s | Peak footprint MiB | Peak RSS MiB | Least free GiB |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 2,304 | Off | Tiered | 2,612.65 | 11.42 | 16,242 | 15,920 | 1.32 |
+| 2,304 | Off | Resident | Excluded | Excluded | 16,850 | 15,270 | 0.10 |
+| 1,792 | On | Tiered | 3,121.28 | 14.25 | 14,283 | 13,950 | 2.06 |
+| 1,792 | On | Resident | 4,273.23 | 9.12 | 14,955 | 13,236 | 0.30 |
+
+All four continuations matched. The resident run at 2,304 slots had 4,955 compressions and 23 pageouts after
+the first minute. It failed the capacity check. The other three had no new compression, pageouts or swap activity.
+Free memory after the last pair left little headroom for another resident run, so the draft-off pair at 1,792
+slots was deferred. A previous 3,840-slot tiered run with only 32,784 inputs also had compression and pageouts.
+
+The window reduced peak process footprint by 607 MiB without drafts and 671 MiB with drafts. In the same
+pairs, peak RSS rose by 650 and 714 MiB. Cached file pages count toward system memory use. Free memory also
+reflects other programs. A smaller allocation alone cannot predict whether macOS will compress pages.
+
+At 1,792 slots the tiered and resident runs used 50 and 44 adaptive verification rounds respectively.
+The tiered decoder can still process gathered blocks in parallel beyond the resident path's 32,768-position
+parallel limit. A single pair with different draft decisions cannot establish a repeatable speedup.
+
+Short contexts can favor resident K/V. In a separate test with 4,096 input IDs, 256 steps, an 8,192-position
+context, 2,304 slots and drafts off, median decode speed was 11.09 tok/s resident and 10.49 tok/s with
+2,048 hot positions. Each median covers four fresh processes in two balanced sessions. All outputs matched.

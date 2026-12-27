@@ -35,13 +35,14 @@ control. On the 48 GiB M5 Pro, reducing the default for long contexts
 from 3,840 slots to 2,304 frees 6,408 MiB of buffer space. More expert
 misses can slow both prefill and decode. Use the same count for both
 arms of a KV comparison. Omit `--experts` or use zero for the default.
-These commands use an existing local checkpoint and the Python entry
+The [64K measurements](results.md#optional-tiered-kv) used 1,792 slots
+with drafts on. These commands use that budget, a local checkpoint and the Python entry
 point in this checkout. Run one at a time. For `serve`, put the checkpoint
 before `--ctx` and `--port`.
 
 ```sh
-STBL_METAL_KV_HOT=32768 python3 -B -m stbl.cli run "$CKPT" --ctx 65536 --experts 2304
-STBL_METAL_KV_HOT=32768 python3 -B -m stbl.cli serve "$CKPT" --ctx 65536 --experts 2304
+STBL_METAL_KV_HOT=32768 python3 -B -m stbl.cli run "$CKPT" --ctx 65536 --experts 1792
+STBL_METAL_KV_HOT=32768 python3 -B -m stbl.cli serve "$CKPT" --ctx 65536 --experts 1792
 ```
 
 ## What stays in memory
@@ -178,3 +179,54 @@ memory counters, power and thermal state. Preserve rejected runs and repeat
 in both orders. Use a trace to check group counts and replay selections.
 Leave tracing off for performance comparisons. The probe measures the engine
 and excludes tokenization and client rendering.
+
+## Repeat the 64K fill
+
+Use the checkpoint, library and test directory above. This generates the
+independent input for the [measured runs](results.md#optional-tiered-kv).
+Each record is tokenized separately. The sequence tests exact output and
+memory use. It does not measure retrieval quality.
+
+```sh
+work=$(mktemp -d) || exit 1
+python3 -B - "$CKPT" "$work/ids.txt" <<'PY'
+import sys
+sys.path.insert(0, "stbl")
+from run import Tok
+
+tok = Tok(sys.argv[1])
+ids = []
+for i in range(100000):
+    area = ("oak", "pine", "maple", "beech", "elm", "spruce", "cedar")[i % 7]
+    text = (f"Survey record {i + 1}. In sector {(59 * i + 47) % 953} at station {area}-{i % 163}, "
+            f"the team counted {(13 * i + 89) % 157} seedlings and logged {1 + (293 * i + 13) % 701} "
+            f"litres of water. The comparison record is {1 + (37 * i + 5) % max(1, i)}.\n")
+    ids.extend(tok.encode(text, add_special_tokens=False))
+    if len(ids) >= 65280:
+        break
+else:
+    raise ValueError("not enough input IDs")
+with open(sys.argv[2], "x") as out:
+    out.writelines(f"{t}\n" for t in ids[:65280])
+PY
+hot=32768
+python3 -B "$tests/kv_probe.py" --lib "$lib" --ckpt "$CKPT" --ids "$work/ids.txt" \
+    --context 65536 --prompt 65280 --tokens 256 --hot "$hot" --capacity 1792 --drafts 1 \
+    --out "$work/kv-$hot.json"
+```
+
+Run the probe again with `hot=0` only when there is room for the resident
+control. Both runs can take over an hour. Compare the following SHA-256
+values from each report. The output includes the first choice at prefill
+and a prediction at every subsequent step.
+
+| Field | Value |
+| --- | --- |
+| `input_sha256` | `458857b8691f1dc878b10f55fd1e27ab5570505171eee552b3f52da1d497f659` |
+| `output_sha256` | `a907872936333c6dc08b5924894c5466171d519e91b27090f753e15596dcf765` |
+
+The probe checks the final position. The capacity measurements also
+sampled system memory throughout each process. They required normal
+pressure and no swap growth from the start, with a 60-second allowance
+only for compression. Timing excludes any compression, pageout or swap
+activity, including during that first minute.
