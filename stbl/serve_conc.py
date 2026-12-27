@@ -923,7 +923,7 @@ def conc_engine(srv):
                     self.lib.stbl_reset(self.m)
             t0 = time.time()
             self.prefill(prefix)
-            sess.prefix_fed = (len(prefix), time.time() - t0)
+            sess.prefix_s = time.time() - t0
             snap = self.save_state()
             with self.slk:
                 self.prefixes[key] = snap

@@ -7688,7 +7688,7 @@ def check_give_back(ckpt):
 
 
 def check_time_parts(ckpt):
-    """st["setup_s"] + st["fed_s"] is the time to the first token, each what the calls made before it took: serve's clock moves
+    """st["setup_s"] + st["prefill_s"] is the time to the first token, each what the calls made before it took: serve's clock moves
     only in the template (0.25 s a call), the tokenizer (0.5 s), a state saved (3 s) or loaded (5 s) and a prefill (7 s and 10 ms a token)."""
     import serve
     from unittest import mock
@@ -7727,12 +7727,12 @@ def check_time_parts(ckpt):
         did = e.calls[n0:n1]
         want = [sum(s for k, s, _ in did if k == kind) for kind in ("setup", "fed")]
         want[0] -= wait * saves(did)
-        got = [st.get("setup_s", -1), st.get("fed_s", -1)]
+        got = [st.get("setup_s", -1), st["prefill_s"]]
         ok = (all(abs(g - w) < 0.002 for g, w in zip(got, want)) and abs(sum(got) + wait * saves(did) - (t1 - t0)) < 0.003
-              and st.get("fed_tokens") == sum(n for _, _, n in did) and st["prefill_s"] >= st["checkpoint_s"])
+              and st["prefill_tokens"] == sum(n for _, _, n in did))
         msg = e.parse(out, e.think_of(req))
-        return (ok, st["how"], f"{st['how']}: setup, fed {got} s of {want}, in all {t1 - t0:.2f} s, {st.get('fed_tokens')} tokens fed "
-                f"(prefill_tokens {st['prefill_tokens']}, prefill_s {st['prefill_s']}, checkpoint_s {st['checkpoint_s']})",
+        return (ok, st["how"], f"{st['how']}: setup, fed {got} s of {want}, in all {t1 - t0:.2f} s, {st['prefill_tokens']} tokens fed "
+                f"(checkpoint_s {st['checkpoint_s']})",
                 {"role": "assistant", "content": msg.get("content") or ""}, st)
     u = lambda t: {"role": "user", "content": t}  # noqa: E731
 
@@ -7751,16 +7751,16 @@ def check_time_parts(ckpt):
     e = engine()
     for name, how, r in turns(e):
         say(f"time_parts.{name}", r[0] and r[1].startswith(how), r[2])
-    e, left = engine(), iter((True, True, False))  # the client leaves before the third piece
+    e = engine()  # the client leaves once the checkpoint is saved (the second state: the system prompt's is the first), before the last piece
     e.chunk_s = 1.0
-    r = ask(e, [u("a long message " * 200)], "s", lambda: next(left))
-    say("time_parts.stopped_in_the_prefill", r[0] and 0 < r[4].get("prefill_stopped", 0) == r[4].get("fed_tokens"), r[2])
-    r = ask(e, [u("a long message " * 200), {"role": "assistant", "content": ""}, u("go on")], "s")
+    r = ask(e, [SYS, u("a long message " * 200)], "s", lambda: saves(e.calls) < 2)
+    say("time_parts.stopped_in_the_prefill", r[0] and r[4]["checkpoint_s"] == 3 and 0 < r[4].get("prefill_stopped", 0) < r[4]["prefill_tokens"], r[2])
+    r = ask(e, [SYS, u("a long message " * 200), {"role": "assistant", "content": ""}, u("go on")], "s")
     say("time_parts.after_the_stop", r[0], r[2])
     e = engine()
     script(e, "a long thought " * 8)
-    r = ask(e, [SYS, u("think")], "t", thinking_mode="thinking", thinking_budget=6, max_tokens=30)
-    say("time_parts.thinking_budget", r[0] and "think_budget" in r[4], r[2])
+    r = ask(e, [SYS, u("think")], "t", thinking_mode="thinking", thinking_budget=6, max_tokens=300)
+    say("time_parts.thinking_budget", r[0] and r[4]["think_budget"]["closed"], r[2])
     e = engine(marks=True)  # several checkpoints in one prefill (the first conversation measures how far apart)
     for sid, text in (("m", "first"), ("n", "second")):
         n0 = len(e.calls)
@@ -7768,20 +7768,91 @@ def check_time_parts(ckpt):
                 patch=mock.patch.object(serve.Engine, "waited", lambda self: 1.0 * saves(e.calls), create=True))
     say("time_parts.several_checkpoints", r[0] and saves(e.calls[n0:]) >= 4, f"{saves(e.calls[n0:])} states saved; {r[2]}")
     # counter-examples: the system prompt's feeding left out; the checkpoint among the tokens' seconds; a part twice, a part missing
-    zero = mock.patch.object(serve.Session, "prefix_fed", property(lambda self: (0, 0.0), lambda self, v: None), create=True)
+    zero = mock.patch.object(serve.Session, "prefix_s", property(lambda self: 0.0, lambda self, v: None), create=True)
     r = ask(engine(), [SYS, u("question one")], "a", patch=zero)
     caught("time_parts.system_prompt_left_out", not r[0], r[2])
-    real = serve.Engine.turn
-
-    def no_checkpoint(self, *a, **k):
-        out, st = real(self, *a, **k)
-        return out, {**st, "checkpoint_s": 0.0}
-    r = ask(engine(), [SYS, u("question one")], "a", patch=mock.patch.object(serve.Engine, "turn", no_checkpoint))
+    real = serve.Engine.prefilled
+    counted = mock.patch.object(serve.Engine, "prefilled", lambda self, sess, n, pre_s, ck_s, before: real(self, sess, n, pre_s + ck_s, ck_s, before))
+    r = ask(engine(), [SYS, u("question one")], "a", patch=counted)
     caught("time_parts.checkpoint_as_prefill", not r[0], r[2])
     for name, by in (("a_part_twice", -3.0), ("a_part_missing", 3.0)):
         at = iter((0.0, by, by, by))
         r = ask(engine(), [SYS, u("question one")], "a", patch=mock.patch.object(serve.Engine, "waited", lambda self: next(at), create=True))
         caught(f"time_parts.{name}", not r[0], r[2])
+
+
+def check_one_prefill(ckpt):
+    """The tokens and seconds a request prefilled are one pair of numbers: over requests of every kind, the prefill_tokens and
+    prefill_s of the log lines add up to /metrics' totals, and those are what the library was given and took."""
+    import serve
+    import urllib.request
+    from unittest import mock
+    P, u = mock.patch.object, lambda t: {"role": "user", "content": t}
+
+    def totals(patch=contextlib.nullcontext()):
+        eng, logs, did = make_engine(ckpt), [], []
+        real, save, asked = eng.lib.stbl_prefill, eng.lib.stbl_state_save, []
+
+        def prefill(m, arr, n, lg):
+            t0 = time.time()
+            time.sleep(0.01)
+            r = real(m, arr, n, lg)
+            did.append((n, time.time() - t0))
+            return r
+        eng.lib.stbl_prefill = prefill
+        eng.lib.stbl_state_save = lambda *a: (time.sleep(0.1), save(*a))[1]
+        h = Http(eng)
+        try:
+            with P(serve, "log", logs.append), P(serve, "rss", lambda: 0), patch:
+                m = [SYS, u("one")]
+                for path, body in (("/v1/chat/completions", {"messages": m, "conversation_id": "a"}),  # a new system prompt snapshot
+                                   ("/v1/chat/completions", {"messages": m + [{"role": "assistant", "content": "x"}, u("two")], "conversation_id": "a"}),
+                                   ("/v1/chat/completions", {"messages": [SYS, u("three")]}), ("/v1/messages", {"messages": [u("four")]}),
+                                   ("/v1/responses", {"input": "five", "max_output_tokens": 8}), ("/v1/completions", {"prompt": "six"}),
+                                   ("/v1/stbl/turn", {"ids": FakeTok().encode("seven"), "conversation_id": "t", "new": True})):
+                    c, r = h.post(path, {**({} if "input" in body else {"max_tokens": 8}), **body})
+                    assert c == 200, (path, c, r)
+                n0 = len(did)
+                script(eng, "a long thought " * 8)
+                c, r = h.post("/v1/chat/completions", {"messages": [u("think")], "thinking_mode": "thinking", "thinking_budget": 6, "max_tokens": 300})
+                assert c == 200 and r["stbl"]["think_budget"]["closed"], r
+                script(eng, None)
+                closing = did.pop()  # the end of the thinking, fed as if written: no prompt
+                eng.chunk_s = 1.0
+                with P(serve.Handler, "alive", lambda self: asked.append(1) or len(asked) < 4):  # the client leaves in the prefill
+                    h.post("/v1/chat/completions", {"messages": [{"role": "system", "content": "another system prompt " * 9}, u("a long message " * 200)], "max_tokens": 8})
+                with urllib.request.urlopen(h.url + "/metrics", timeout=30) as r:
+                    got = prom(r.read().decode())
+        finally:
+            h.close()
+        val = lambda n: next((v for (k, _), v in got.items() if k == n), -1)  # noqa: E731
+        sts = [json.loads(x[x.index("{"):]) for x in logs if '"prefill_tokens"' in x]
+        whole = [s for s in sts if "prefill_stopped" not in s]
+        n, s, tol = sum(x["prefill_tokens"] for x in sts), sum(x["prefill_s"] for x in sts), 0.001 * len(sts)
+        N, S, hn, hs = (val(k) for k in ("stblarge_prompt_tokens_total", "stblarge_prefill_seconds_total", "stblarge:request_prefill_time_seconds_count",
+                                         "stblarge:request_prefill_time_seconds_sum"))
+        ok = {"requests": len(sts) == 9 and len(whole) == 8 and n0 < len(did) and closing[0] < 200, "log and totals": n == N and abs(s - S) <= tol,
+              "histogram": hn == len(whole) == val("stblarge:prefill_tokens_per_second_count") and abs(hs - sum(x["prefill_s"] for x in whole)) <= tol,
+              "tokens fed": N == sum(k for k, _ in did), "their seconds": abs(S - sum(t for _, t in did)) < 0.1, "names": not any(k.startswith("fed_") for x in sts for k in x)}
+        return [k for k, v in ok.items() if not v], (f"{len(sts)} requests: log {n} tokens, {s:.3f} s; /metrics {N:g}, {S:.3f}; the library {sum(k for k, _ in did)}, "
+                                                      f"{sum(t for _, t in did):.3f}; histogram {hn:g}, {hs:.3f}")
+    bad, detail = totals()
+    say("one_prefill.log_and_metrics", not bad, f"{detail}{'; wrong: ' + ', '.join(bad) if bad else ''}")
+    real, chat0 = serve.Engine.prefilled, serve.Engine.chat
+
+    def two_ways(self, sess, n, pre_s, ck_s, before):
+        self.counters["prefill_s"] += ck_s
+        return real(self, sess, n, pre_s, ck_s, before)
+
+    def old_names(self, *a, **k):
+        out, st = chat0(self, *a, **k)
+        return out, {**st, "fed_tokens": st["prefill_tokens"]}
+    for name, patch, want in (("checkpoint_counted", P(serve.Engine, "prefilled", lambda self, sess, n, pre_s, ck_s, b: real(self, sess, n, pre_s + ck_s, ck_s, b)), "their seconds"),
+                              ("system_prompt_left_out", P(serve.Engine, "prefilled", lambda self, sess, n, pre_s, ck_s, b: real(self, sess, n, pre_s, ck_s, b and 0)), "tokens fed"),
+                              ("closing_counted", P(serve.Engine, "prefilled", lambda self, sess, n, pre_s, ck_s, b: real(self, sess, n, pre_s, ck_s, b or 0)), "tokens fed"),
+                              ("totals_of_their_own", P(serve.Engine, "prefilled", two_ways), "log and totals"), ("a_second_name", P(serve.Engine, "chat", old_names), "names")):
+        bad, detail = totals(patch)
+        caught(f"one_prefill.{name}", want in bad, f"wrong: {', '.join(bad)}; {detail}")
 
 
 def main():
@@ -7810,7 +7881,7 @@ def main():
               "switch_fails": check_switch_fails,
               "prefill_mode": check_prefill_mode, "prefill_start": check_prefill_start,
               "sums": check_checksums, "run_spec": check_run_spec, "body": check_body, "bad_request": check_bad_request,
-              "give_back": check_give_back, "time_parts": check_time_parts}
+              "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

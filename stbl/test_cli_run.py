@@ -235,7 +235,7 @@ def child(tree, argv):
         chat_cli.Chat.stats = lambda self, *a: real_stats(self, *a).replace(" s; ", " s (not counted in the speeds); ", 1)
     elif broken in ("load_counted", "setup_left_out", "setup_twice"):  # the load's seconds in the prefill's; the request's own left out / twice
         real_stats = chat_cli.Chat.stats
-        bad = {"load_counted": lambda self, st: {"fed_s": st["fed_s"] + self.a.load_s}, "setup_left_out": lambda self, st: {"setup_s": 0.0},
+        bad = {"load_counted": lambda self, st: {"prefill_s": st["prefill_s"] + self.a.load_s}, "setup_left_out": lambda self, st: {"setup_s": 0.0},
                "setup_twice": lambda self, st: {"setup_s": 2 * st["setup_s"]}}[broken]
         chat_cli.Chat.stats = lambda self, st, *a: real_stats(self, {**st, **bad(self, st)}, *a)
     if argv and argv[0] in ("run", "serve") and "--lib" not in argv:
@@ -1435,6 +1435,8 @@ def check_pipe(ckpt, root):
     caught("pipe: the load counted in the prefill", b[0] >= 4 and c[0] >= 4 and not near(c), c)
     script = [[x for x in e if re.fullmatch(r"stblarge: \d+ tokens, [\d.]+ tok/s, prefill \d+ tokens [\d.]+ s", x)] for e in (err, plain)]
     say("pipe: the line scripts read, with --verbose and without", [len(x) for x in script] == [1, 1] and "setup" not in "\n".join(plain), script)
+    two = [re.search(r"prefill (\d+) tokens (?:in )?([\d.]+) s", "\n".join(x for x in err if ("; prefill" in x) == v)) for v in (False, True)]
+    say("pipe: one prefill in both lines", all(two) and two[0][1] == two[1][1] and abs(float(two[0][2]) - float(two[1][2])) < 0.006, [m and m[0] for m in two])
 
 
 def check_memlock(ckpt, root):

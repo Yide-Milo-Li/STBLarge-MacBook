@@ -558,11 +558,11 @@ class Chat:
         """--verbose's line: the setup time (what the request took besides feeding tokens, st["setup_s"]; with the first answer
         the load too), which the speeds do not count, the time to the first token (without the load), prefill and generation
         speeds, tokens per verify forward."""
-        pf = st["fed_tokens"] / st["fed_s"] if st["fed_s"] else 0.0
+        pf = st["prefill_tokens"] / st["prefill_s"] if st["prefill_s"] else 0.0
         per = (st["gen_tokens"] - 1) / st["passes"] if st["passes"] else 0.0
         line = (f"setup {(self.load_s or 0.0) + st['setup_s']:.1f} s; "
-                f"first token after {(pr.t_first or time.monotonic()) - t0:.2f} s; prefill {st['fed_tokens']} tokens in "
-                f"{st['fed_s']:.2f} s ({pf:.1f} tok/s, {st['how']}); generation {st['gen_tokens']} tokens at "
+                f"first token after {(pr.t_first or time.monotonic()) - t0:.2f} s; prefill {st['prefill_tokens']} tokens in "
+                f"{st['prefill_s']:.2f} s ({pf:.1f} tok/s, {st['how']}); generation {st['gen_tokens']} tokens at "
                 f"{st['decode_tok_s'] or 0:.2f} tok/s, {per:.2f} tokens per verify forward ({st['passes']} forwards); "
                 f"context {st['pos']} of {self.eng.max_len()}")
         if "lenient_tokens" in st:

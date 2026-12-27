@@ -273,7 +273,7 @@ class Session:
         self.ckpt, self.ckpt_ids, self.marks = None, array("i"), []
         self.imgs, self.ckpt_imgs = [], []
         self.disk = self.ckpt_disk = None
-        self.prefix_fed = (0, 0.0)  # the system prompt's tokens Engine.start fed for it (a new prefix snapshot), and their seconds
+        self.prefix_s = 0.0  # the seconds Engine.start fed its system prompt in (a new prefix snapshot)
         self.ckpt_wait = 0.0  # of the last turn's checkpoint_s, the wait for other requests (Engine.waited)
 
     def saved(self):
@@ -1366,7 +1366,7 @@ class Engine:
                 self.lib.stbl_reset(self.m)
         t0 = time.time()
         self.prefill(prefix)
-        sess.prefix_fed = (len(prefix), time.time() - t0)
+        sess.prefix_s = time.time() - t0
         self.prefixes[key] = self.save_state()
         self.counters["prefix_new"] += 1
         self.trim()
@@ -1456,7 +1456,8 @@ class Engine:
     # ---- one turn: prefill pending + ids, then decode as bench_suite.py run (greedy, DSpark drafts, conf auto)
     def turn(self, sess, ids, cap, emit=None, fed_before=0, ckpt_at=0, ch=None, alive=None, stopper=None, budget=None, marks=(), stream=False,
              spans=(), imgs=()):
-        """fed_before: tokens of the sequence this request prefilled before the turn (a new prefix snapshot), not reused.
+        """fed_before: tokens of the sequence this request prefilled before the turn (a new prefix snapshot), not reused; None: the
+        turn goes on with an answer already begun (close_thinking), and what it feeds is no prefill of its own (prefilled).
         marks (--message-checkpoints): cuts in the tokens fed (message boundaries) where the state is saved as one of sess's
         message checkpoints, the prefill going on from there (as with ckpt_at).
         ckpt_at (0 < ckpt_at < the tokens fed): the first ckpt_at tokens fed are prefilled, the state saved as sess's checkpoint,
@@ -1540,7 +1541,7 @@ class Engine:
             self.vis.done(self.pos())  # their features are in the caches now
         h0, m0 = self.misses()
         passes, cost, draft_avg = 0, VerifyCost(), 0.022
-        self.turn_prompt = (pos0 + len(feed), pos0 - fed_before)  # (prompt tokens, cached), for a stream's first event
+        self.turn_prompt = (pos0 + len(feed), pos0 - (fed_before or 0))  # (prompt tokens, cached), for a stream's first event
         if emit:
             emit(out)
         t0 = time.time()
@@ -1598,17 +1599,17 @@ class Engine:
                 log(f"{sess.sid}: stopped after {len(out)} tokens: the last {self.repeat[1]} repeat with a period of at most {self.repeat[0]}")
                 break
         dec_s = time.time() - t0
-        for name, v in (("request_prefill_time_seconds", pre_s), ("request_decode_time_seconds", dec_s),
+        fed = self.prefilled(sess, len(feed), pre_s, ck_s, fed_before)
+        for name, v in (("request_prefill_time_seconds", fed["prefill_s"] if fed_before is not None else None),
+                        ("request_decode_time_seconds", dec_s),
                         ("request_prompt_tokens", pos0 + len(feed)), ("request_generation_tokens", len(out)),
-                        ("prefill_tokens_per_second", len(feed) / pre_s if pre_s > 0 and feed else None),
+                        ("prefill_tokens_per_second", fed["prefill_tokens"] / fed["prefill_s"] if fed["prefill_s"] > 0 else None),
                         ("decode_tokens_per_second", (len(out) - 1) / dec_s if dec_s > 0 and len(out) > 1 else None)):
             if v is not None:
                 self.mets.observe(name, v)
         h1, m1 = self.misses()
         c = self.counters  # for /metrics
-        c["prompt_tokens"] += len(feed)
         c["gen_tokens"] += len(out)
-        c["prefill_s"] += pre_s
         c["decode_s"] += dec_s
         self.hits_misses, self.last_tok_s = (h1, m1), (len(out) - 1) / dec_s if dec_s > 0 else 0.0
         sess.pending = [out[-1]] + ([] if out[-1] in self.eos_ids or stopped == "think_budget" else [self.eos])  # as bench_suite.py:
@@ -1616,8 +1617,7 @@ class Engine:
         sess.hist.extend(ids)
         sess.hist.extend(out + sess.pending[1:])
         sess.turns += 1
-        st = {"prompt_tokens": pos0 + len(feed), "cached_tokens": pos0 - fed_before,
-              "prefill_tokens": len(feed), "prefill_s": round(pre_s, 3), "checkpoint_s": round(ck_s, 3),
+        st = {"prompt_tokens": pos0 + len(feed), "cached_tokens": pos0 - (fed_before or 0), **fed,
               "gen_tokens": len(out), "decode_s": round(dec_s, 3),
               "decode_tok_s": round((len(out) - 1) / dec_s, 3) if dec_s > 0 else None, "passes": passes,
               "misses_per_token": round((m1 - m0) / max(len(out) - 1, 1), 2), "eos": out[-1] in self.eos_ids, "stopped": stopped,
@@ -1630,6 +1630,15 @@ class Engine:
             log(f"{sess.sid}: draft accept ratio {ch.r:g}: {ch.lenient} of {len(out)} tokens taken leniently, {passes} verify forwards")
         return out, st
 
+    def prefilled(self, sess, n, pre_s, ck_s, fed_before):
+        """What a request prefilled, counted here alone for its statistics, the log and /metrics: the tokens fed, a new system
+        prompt snapshot's (fed_before) with the turn's n, and the seconds they took, without the ck_s of pre_s that saved
+        checkpoints. fed_before None: nothing."""
+        n, s = (0, 0.0) if fed_before is None else (n + fed_before, pre_s - ck_s + (sess.prefix_s if fed_before else 0.0))
+        self.counters["prompt_tokens"] += n
+        self.counters["prefill_s"] += s
+        return {"prefill_tokens": n, "prefill_s": round(s, 3), "checkpoint_s": round(ck_s, 3)}
+
     def prefill_stopped(self, sess, feed, ids, pos0, fed_before, pre_s, ck_s):
         """A turn stopped in its prefill, between two pieces, kept as a turn cut in its answer is: the session goes on from
         what the engine has (the prompt fed so far), the rest of the prompt pending (fed first by the next turn) and the answer
@@ -1639,12 +1648,10 @@ class Engine:
         sess.hist.extend(ids)
         sess.hist.append(self.eos)
         sess.turns += 1
-        c = self.counters
-        c["prompt_tokens"] += k
-        c["prefill_s"] += pre_s
         log(f"{sess.sid}: stopped in the prefill after {k} of {len(feed)} tokens")
-        st = {"prompt_tokens": pos0 + len(feed), "cached_tokens": pos0 - fed_before, "prefill_tokens": k, "prefill_s": round(pre_s, 3),
-              "checkpoint_s": round(ck_s, 3), "gen_tokens": 0, "decode_s": 0.0, "decode_tok_s": None, "passes": 0, "misses_per_token": 0.0,
+        st = {"prompt_tokens": pos0 + len(feed), "cached_tokens": pos0 - (fed_before or 0),
+              **self.prefilled(sess, k, pre_s, ck_s, fed_before),
+              "gen_tokens": 0, "decode_s": 0.0, "decode_tok_s": None, "passes": 0, "misses_per_token": 0.0,
               "eos": False, "stopped": "client left", "stop_reason": None, "pos": self.pos() + len(sess.pending), "prefill_stopped": k}
         return [self.eos], st
 
@@ -1825,8 +1832,8 @@ class Engine:
         prompt starts with (the longest), if any. Otherwise a new sequence, from a prefix snapshot when one fits.
         st["conversation_id"]: the session used. The time to the first token, in parts: st["setup_s"], what the request takes
         besides feeding tokens (the prompt's template and tokens, finding the sequence it goes on from and its state, the
-        checkpoint; not the wait for other requests); st["fed_tokens"], st["fed_s"], the tokens fed and their seconds, a new
-        system prompt snapshot's included, the checkpoint's (part of prefill_s) not."""
+        checkpoint, st["checkpoint_s"]; not the wait for other requests), and st["prefill_s"], the seconds the
+        st["prefill_tokens"] tokens took (prefilled)."""
         t_in, w_in = time.time(), self.waited()
         msgs, tools = self.placed(req["messages"]), req.get("tools") or None
         think = self.think_of(req)
@@ -1921,17 +1928,14 @@ class Engine:
         new = [x for x in spans if x[0] >= len(sess.hist)]  # the images this turn feeds
         if [x[2] for x in sess.imgs + new] != [x[2] for x in spans]:  # the images the sequence holds and the prompt's
             raise RuntimeError(f"{sess.sid}: the sequence's images do not match the prompt's")
-        n_pre, s_pre = sess.prefix_fed if how == "fresh, prefix new" else (0, 0.0)
-        setup = time.time() - t_in - s_pre - (self.waited() - w_in)
+        setup = time.time() - t_in - sess.prefix_s * (how == "fresh, prefix new") - (self.waited() - w_in)
         out, st = self.turn(sess, ids, cap, emit, len(sess.hist) if how == "fresh, prefix new" else 0, ckpt_at, ch, alive, stopper, budget,
                             marks, bool(req.get("stream")), new, imgs)
-        parts = {"setup_s": round(setup + st["checkpoint_s"] - sess.ckpt_wait, 3), "fed_tokens": n_pre + st["prefill_tokens"],
-                 "fed_s": round(s_pre + st["prefill_s"] - st["checkpoint_s"], 3)}
+        setup += st["checkpoint_s"] - sess.ckpt_wait
         if st["stopped"] == "think_budget":
             out, st = self.close_thinking(sess, out, st, cap, emit, ch, alive, stopper)
         sess.msgs, sess.tools, sess.think = [dict(m) for m in msgs], tools, think
-        st["how"], st["conversation_id"], st["context_shift"] = how, sess.sid, shift
-        st.update(parts)
+        st["how"], st["conversation_id"], st["context_shift"], st["setup_s"] = how, sess.sid, shift, round(setup, 3)
         if sampler:
             st["seed"] = sampler.seed
         return out, st
@@ -1951,8 +1955,9 @@ class Engine:
         if ch is not None and ch.cons is not None:
             ch.cons.state = ch.cons.g.start  # the end of the thinking is in: a response_format starts here
         head = out + close
-        out2, st2 = self.turn(sess, close, left, (lambda o: emit(head + o)) if emit else None, ch=ch, alive=alive, stopper=stopper)
-        st2.update({k: st[k] for k in ("prompt_tokens", "cached_tokens")}, gen_tokens=len(head) + len(out2), think_budget=info)
+        out2, st2 = self.turn(sess, close, left, (lambda o: emit(head + o)) if emit else None, None, ch=ch, alive=alive, stopper=stopper)
+        st2.update({k: st[k] for k in ("prompt_tokens", "cached_tokens", "prefill_tokens", "prefill_s", "checkpoint_s")},
+                   gen_tokens=len(head) + len(out2), think_budget=info)
         return head + out2, st2
 
     def parse(self, out, think, tools=None, calls=True, stop=None):

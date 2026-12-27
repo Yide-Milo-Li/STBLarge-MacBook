@@ -1626,12 +1626,13 @@ def time_parts(ckpt, patch=None):
             time.sleep(0.2)
         for t in T:
             t.join(TIMEOUT)
-    return st["B"].get("setup_s", 9), st["C"].get("setup_s", 9), st["C"]["conc"]["queue_s"], st
+    return st["B"].get("setup_s", 9), st["C"].get("setup_s", 9), st["C"]["conc"]["queue_s"], st, eng
 
 
 def check_time_parts(ckpt):
-    b, c, q, st = time_parts(ckpt)
-    say("conc.time_parts", b < 0.3 and c < 0.3 < q and st["A"]["how"] == "fresh, prefix new" and all(x.get("fed_tokens") == x["prompt_tokens"] for x in st.values()),
+    b, c, q, st, eng = time_parts(ckpt)
+    say("conc.time_parts", b < 0.3 and c < 0.3 < q and st["A"]["how"] == "fresh, prefix new" and all(x["prefill_tokens"] == x["prompt_tokens"] for x in st.values())
+        and eng.counters["prompt_tokens"] == sum(x["prefill_tokens"] for x in st.values()) and abs(eng.counters["prefill_s"] - sum(x["prefill_s"] for x in st.values())) < 0.01,
         f"setup {b} s behind another request's prefill of 0.8 s, {c} s after {q} s in the queue")
     b, *_ = time_parts(ckpt, lambda stack, eng: setattr_ctx(stack, type(eng), "waited", lambda self: 0.0))
     caught("conc.time_parts_with_the_wait", b >= 0.3, f"setup {b} s")
