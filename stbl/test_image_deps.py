@@ -13,14 +13,18 @@ Checks (PASS / FAIL) and counter-examples (caught / NOT CAUGHT):
   failed     the installer fails: a line with its last words and the pip command; False
   none       no pip and no uv: a line saying so; False
   text only  a model that takes no images (images_refused not None): nothing done
+  pins       what a build takes is bounded: docker/Dockerfile's images by digest, its apt-get from a dated Ubuntu snapshot in each
+             stage, and an upper bound on every package of pyproject.toml, the build's own (setuptools) included
 usage: test_image_deps.py   (exit 0 when every check passes and every counter-example is caught)"""
 import importlib
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -104,6 +108,28 @@ say_("groups: every *-images group's Pillow requirement is the dev group's, uppe
 caught("groups counter-example: an image group with no upper bound", not pillow_as_dev(dict(image_groups, **{"ds-images": ["pillow>=12.3.0"]})),
        dev_pillow)
 
+def unpinned(docker, project):
+    """The lines of a Dockerfile and the packages of a pyproject.toml that nothing pins or bounds."""
+    stages = re.split(r"^(?=FROM )", docker, flags=re.M)
+    bad = [s.split("\n")[0] for s in stages[1:] if not re.match(r"FROM \S+@sha256:[0-9a-f]{64}( AS \w+)?\n", s)]
+    dated = re.search(r"^ARG UBUNTU_SNAPSHOT=\d{8}T\d{6}Z$", stages[0], re.M)
+    for s in stages[1:]:
+        steps = re.findall(r"^RUN (?:.*\\\n)*.*", s, re.M)
+        bad += [x for x in steps if "apt-get update" in x and not (dated and "\nARG UBUNTU_SNAPSHOT\n" in s and re.search(
+            r"snapshot\.ubuntu\.com/ubuntu/\$\{UBUNTU_SNAPSHOT\}/.*ubuntu\.sources && \\\n.*apt-get update", x))]
+    p = tomllib.loads(project)
+    return bad + [r for g in [p["build-system"]["requires"], *p["project"]["optional-dependencies"].values()] for r in g if ",<" not in r]
+
+
+TOP = os.path.dirname(HERE)
+if os.path.isfile(os.path.join(TOP, "docker", "Dockerfile")):
+    DF, PP = (open(os.path.join(TOP, *x)).read() for x in (("docker", "Dockerfile"), ("pyproject.toml",)))
+    say_("pins.bounded", unpinned(DF, PP) == [] and DF.count("@sha256:") == 2 and DF.count("apt-get update") == 2, f"{unpinned(DF, PP)}")
+    for what, d, p in (("a_tag_alone", re.sub(r"@sha256:\w+", "", DF, count=1), PP),
+                       ("no_date_in_the_second_stage", "ARG X\n".join(DF.rsplit("ARG UBUNTU_SNAPSHOT\n", 1)), PP),
+                       ("ubuntus_moving_archive", DF.replace("snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}", "ports.ubuntu.com/ubuntu-ports", 1), PP),
+                       ("setuptools_open", DF, PP.replace("setuptools>=64,<85", "setuptools>=64"))):
+        caught(f"pins.{what}", (d, p) != (DF, PP) and len(unpinned(d, p)) == 1, f"{[x[:60] for x in unpinned(d, p)]}")
 D.group_requirements = lambda g: ["pillow>=1.0"] if g == "present" else [f"{PKG}>=1.0"]
 stand_in("present")
 out = Lines()
