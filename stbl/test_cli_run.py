@@ -1615,7 +1615,7 @@ def check_resume(ckpt, root):
 
 def check_load_part(ckpt, root):
     """/load with memory for the checkpoint alone (session_files.load), then /save: before the next answer nothing is written, under
-    any name, and the message says what to do; after it, also one stopped in its prefill, the file has a state and goes on from it. A
+    any name, and the message says what to do (nor when the state was not read at all: another build's, longer than the context, ...); after it, also one stopped in its prefill, the file has a state and goes on from it. A
     conversation not loaded is saved as ever: with nothing said, with its first message stopped."""
     import contextlib
     import inspect
@@ -1681,6 +1681,43 @@ def check_load_part(ckpt, root):
         caught("load_part.saved_without_a_state", len(bad) == 3, f"{bad[:1]}")
     finally:
         chat_cli.Chat.save = real
+    # a state that is not read at all: the save it came from stays as it is until the next answer, or /clear
+    def edit(d, **kw):
+        p = os.path.join(d, "chats", "a.json")
+        js = json.load(open(p))
+        js.update({k: v for k, v in kw.items() if k != "session"})
+        js["session"].update(kw.get("session", {}))
+        json.dump(js, open(p, "w"))
+    spoil = {"another_build": lambda d: edit(d, lib_md5="0" * 32), "other_weights": lambda d: edit(d, fp="other"), "bad_checksum": lambda d: edit(d, session={"state_sha256": "0" * 64}),
+             "cut_short": lambda d: os.truncate(os.path.join(d, "chats", "a.state"), 8), "longer_than_the_context": None}
+
+    def not_read():
+        bad = []
+        for what, how in spoil.items():
+            for name, then in (("a", None), ("b", None), ("a", "word " * 9000), ("a", "next question"), ("a", "/clear")):
+                d, _ = saved()
+                (how or (lambda d: None))(d)
+                old, c = files(d), new(d)
+                if how is None:
+                    c.eng.max_len = lambda: 8
+                do(c, "/load a")
+                if how is None:
+                    del c.eng.max_len
+                if then:
+                    do(c, then)
+                said, now = do(c, f"/save {name}"), files(d)
+                want = "Saved session" in said and now != old if then in ("next question", "/clear") else now == old and "Send a message" in said and "not read" in said
+                if not want or then == "next question" and "it goes on from its saved state" not in do(new(d), "/load a"):
+                    bad.append((what, name, (then or "")[:9], said[:90]))
+        return bad
+    bad = not_read()
+    say("load_part.state_not_read", not bad, f"{len(spoil)} reasons, 5 cases each; {len(bad)} {bad[:2]}")
+    d = tempfile.mkdtemp(prefix="load-part-", dir=root)
+    do(new(d), "/save a")  # a save without a state, loaded and saved again
+    c = new(d)
+    do(c, "/load a")
+    said = [do(c, "/save a"), do(c, "/save b")]
+    say("load_part.no_state_to_lose", all("Saved session" in x for x in said) and list(files(d)) == ["a.json", "b.json"], f"{said}")
     rows = {}
     for what, text, key in (("answered", "next question", 10 ** 9), ("stopped_in_the_prefill", "word " * 400, 1), ("stopped_at_once", "next", 0)):
         d, _ = saved()
