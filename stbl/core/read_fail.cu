@@ -47,10 +47,13 @@ constexpr std::chrono::milliseconds kLateWait{1000};
 // A call failed with experts of its layer in the cache's map whose bytes never came (a miss is mapped before it is read), and maybe with
 // prefetches its layer had taken over still being read. Every expert the layer touched leaves the cache, and so does every prefetch not
 // landed; the slots are free once no read is in flight, at the latest at a later reset, prefill or lease (late_back).
-// First both streams run dry: a forward that throws skips moe()'s wait for the stall-time guess (sp_t1), which shares buffers with the
+// First what the call had pointed elsewhere is put back (stbl_model::put_back): a guess that throws leaves the forward on its stream and
+// buffers, and every later call would run there.
+// Then both streams run dry: a forward that throws skips moe()'s wait for the stall-time guess (sp_t1), which shares buffers with the
 // main stream and puts the next layer's cache rows back as they were, over what the next sequence writes there. A stream's error is
 // not looked at: the call has failed already.
 void reads_failed(stbl_model *m) {
+    for (const auto &f : m->put_back) f();
     if (m->sp_st) cudaStreamSynchronize(m->sp_st);
     cudaStreamSynchronize(m->st);
     const auto until = std::chrono::steady_clock::now() + kLateWait;

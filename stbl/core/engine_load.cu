@@ -393,6 +393,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     }
     CU(cuMemAlloc(&m->d_pos, 4));
     state_build(m);  // every state buffer exists now (the draft head's too)
+    m->put_back.push_back([m, st = m->st, h = m->h, res = m->res, t0 = m->t0] { m->st = st, m->h = h, m->res = res, m->t0 = t0; });
     {
         size_t ulog, uring;
         state_undo_sizes(m, ulog, uring);

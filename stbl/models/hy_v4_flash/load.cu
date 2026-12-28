@@ -515,6 +515,7 @@ void HyRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
     case LoadStep::kLate: {  // the MoE's latent buffers, the dense FFN's, Engram's; Hy4-flash's eviction switches
         hy_evict_switches(m);
         s.lat = dalloc(NP * std::max(c.xw, c.dim)), s.up = dalloc(NP * c.dim);
+        m->put_back.push_back([&s, pre = s.pre, post = s.post, up = s.up] { s.pre = pre, s.post = post, s.up = up, s.q4_now = false; });
         s.dg = dalloc(NP * h.dense_inter), s.du = dalloc(NP * h.dense_inter);
         if (!h.eng_layers.empty()) {
             const size_t width = (size_t)(h.eng_ngram - 1) * h.eng_heads * h.eng_hd;
