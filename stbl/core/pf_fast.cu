@@ -433,7 +433,14 @@ void pff_layer(stbl_model *m) {
 
 void *pff_take(size_t bytes) {
     bytes = (bytes + 255) & ~(size_t)255;
-    if (g_pff.used + bytes > g_pff.cap) return nullptr;
+    if (g_pff.used + bytes > g_pff.cap) {
+        static bool said = false;
+        if (!said)
+            fprintf(stderr, "stbl: STBL_PF_FAST=%d: a layer's converted weights do not fit in the %.2f GiB arena: the matrices left out take the "
+                    "exact kernels, which are slower; STBL_PF_FAST_GIB makes it larger (said once)\n", g_pff.mode, g_pff.cap / (double)(1 << 30));
+        said = true;
+        return nullptr;
+    }
     void *p = g_pff.arena + g_pff.used;
     g_pff.used += bytes;
     return p;
