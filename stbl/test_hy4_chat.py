@@ -157,6 +157,7 @@ for name, msgs in (("no system", [ask]), ("empty system", [{"role": "system", "c
 # serve.py's prompt for developer messages and later system messages (Engine.placed, its default --mid-system inline): the
 # template's text of the messages as sent (a developer turn, a system turn where it stands)
 import serve  # noqa: E402
+import tool_calls  # noqa: E402
 import types  # noqa: E402
 fmt = types.SimpleNamespace(encode=chat.encode)
 eng = types.SimpleNamespace(dev_keeps=serve.keeps_developer(fmt)[0], mid_keeps=serve.keeps_mid_system(fmt), mid_system="inline")
@@ -273,7 +274,7 @@ print(f"{'caught' if caught else 'NOT CAUGHT'} prefix: the system message's own 
 nfails += not caught
 
 # the arguments typed by the tool's schema (vLLM's hy_v4 parser _parse_value @ 926d5b1; this table its typings, tuples as JSON
-# arrays), streamed in pieces (serve.Streamer on stream_calls) that add up to the final arguments
+# arrays), streamed (serve.Streamer) one call at a time
 PROPS = {"s": {"type": "string"}, "i": {"type": "integer"}, "n": {"type": "number"}, "b": {"type": "boolean"}, "o": {"type": "object"},
          "a": {"type": "array"}, "u": {"type": ["integer", "null"]}, "e": {"enum": [1, "a"]}, "x": {"description": "no type"},
          "r": {"$ref": "#/$defs/n"}, "w": {"anyOf": [{"type": "boolean"}, {"type": "string"}]}}
@@ -303,14 +304,12 @@ nfails += not caught
 
 def stream(tl, completion, tls, pieces):
     """The tool call deltas serve.Streamer sends for completion, grown piece by piece, and its final message's calls."""
-    E = types.SimpleNamespace(stream_calls=getattr(tl, "stream_calls", lambda text, tools=None: None), edges=("", "", ""),
-                              tool_stops=tl.stops, eos_token=chat.eos_token)
-    sm = serve.Streamer(types.SimpleNamespace(E=E, tok=types.SimpleNamespace(decode="".join)), "chat", tls)
-    early = [d for k in range(1, len(pieces) + 1) for d in sm.tool_deltas(pieces[:k])]
+    E = types.SimpleNamespace(stream_parts=lambda text, mode: None, thinks=lambda mode: False, eos_token=chat.eos_token,
+                              read=lambda text, how, tools=None, on=True, seen=None: (tool_calls.read if hasattr(tl, "call_at") else tool_calls.read_whole)(tl, text, "ended" if how == "cut" else how, tools))
+    sm = serve.Streamer(types.SimpleNamespace(E=E, eos_ids=(), tok=types.SimpleNamespace(decode="".join)), "chat", tls)
+    early = [d for n in range(1, len(pieces)) for k, d in sm.deltas(pieces[:n]) if k == "tool_calls"]
     msg = tl.parse(completion, "chat", tools=tls)
-    for c in msg["tool_calls"]:
-        c["function"]["arguments"] = json.dumps(c["function"]["arguments"], ensure_ascii=False)
-    return early, sm.final_tool_deltas(msg), msg["tool_calls"]
+    return early, early + [d for k, d in sm.deltas(pieces, final=True) if k == "tool_calls"], msg["tool_calls"]
 
 
 specials = sorted((v for k, v in vars(C).items() if k.isupper() and isinstance(v, str) and v.startswith("<")), key=len, reverse=True)
@@ -329,15 +328,12 @@ completion = (C.THINK_BEGIN + C.THINK_END + "Calling." + C.TOOLCALLS_BEGIN + C.T
               + C.ARGKEY_END + C.ARGVALUE_BEGIN + "北京 \"x\"" + C.ARGVALUE_END + C.ARGKEY_BEGIN + "days" + C.ARGKEY_END + C.ARGVALUE_BEGIN + "3"
               + C.ARGVALUE_END + C.TOOLCALL_END + C.TOOLCALL_BEGIN + "bare_tool" + C.TOOLCALL_END + C.TOOLCALLS_END + C.END)
 early, final, calls = stream(tools, completion, TOOLS, pieces_of(completion))
-sent = {}
-for d in early + final:
-    sent[d["index"]] = sent.get(d["index"], "") + d["function"].get("arguments", "")
-names = [d["function"]["name"] for d in early if "name" in d["function"]]
-check(names == ["get_weather", "bare_tool"] and [sent[i] for i in range(len(calls))] == [c["function"]["arguments"] for c in calls]
-      and sum(1 for d in early if d["function"].get("arguments")) >= 3 and json.loads(calls[0]["function"]["arguments"]) == {"city": "北京 \"x\"", "days": 3},
-      f"streamed arguments: {len(early)} deltas before the end, names {names}, the pieces add up to the final arguments")
+names = [d["function"]["name"] for d in early]
+check(names == ["get_weather", "bare_tool"] and [(d["index"], json.loads(d["function"]["arguments"])) for d in final] == [(i, c["function"]["arguments"]) for i, c in enumerate(calls)]
+      and len(early) == 2 and calls[0]["function"]["arguments"] == {"city": "北京 \"x\"", "days": 3},
+      f"streamed arguments: {len(early)} calls before the end, {names}, each whole")
 early0, _, _ = stream(types.SimpleNamespace(parse=T.Tools(chat).parse, stops=tools.stops), completion, TOOLS, pieces_of(completion))
-print(f"{'caught' if not early0 else 'NOT CAUGHT'} streamed arguments: without stream_calls nothing comes before the end")
+print(f"{'caught' if not early0 else 'NOT CAUGHT'} streamed arguments: a format read at its end alone gives none before it")
 nfails += bool(early0)
 # serve.py on test_serve's stand-in library (one id per character, the special strings one id each) with this chat.py: each
 # request held the tokens a new engine prefills for it (serve_checks)

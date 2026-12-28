@@ -24,6 +24,7 @@ positions at once gives the tokens one position at a time would.
 """
 
 import json
+import re
 
 import numpy as np
 
@@ -56,15 +57,18 @@ def forced_tools(tools, tool_choice, parallel=True):
 
 
 def forced_calls(text, mode):
-    """The tool calls of a forced reply (the JSON text): [{"type", "function": {"name", "arguments"}}]; [] when it does not parse
-    (cut by max_tokens)."""
+    """The tool calls of a forced reply (the JSON text): [{"type", "function": {"name", "arguments"}}], the whole ones of a reply that
+    was cut."""
+    dec, calls, at = json.JSONDecoder(), [], 0
     try:
-        v = json.loads(text)
-    except ValueError:
-        return []
-    if mode != "required":
-        return [{"type": "function", "function": {"name": mode, "arguments": json.dumps(v, ensure_ascii=False)}}]
-    return [{"type": "function", "function": {"name": c["name"], "arguments": json.dumps(c["parameters"], ensure_ascii=False)}} for c in v]
+        if mode != "required":
+            calls.append((mode, dec.raw_decode(text.lstrip())[0]))
+        while mode == "required" and (m := re.compile(r"\s*[\[,]\s*").match(text, at)):
+            v, at = dec.raw_decode(text, m.end())
+            calls.append((v["name"], v["parameters"]))
+    except ValueError:  # the one it was cut in
+        pass
+    return [{"type": "function", "function": {"name": n, "arguments": json.dumps(a, ensure_ascii=False)}} for n, a in calls]
 
 
 def check_schemas(tools):

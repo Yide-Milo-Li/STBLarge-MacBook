@@ -6,7 +6,7 @@
 - `/v1/responses` 是 Responses 接口。输入可以是字符串或消息、工具调用、工具结果、思考项；输出是 reasoning、message、function_call 项，流式事件照该接口的格式。`previous_response_id` 接着一个存下的回答继续；`GET`、`DELETE /v1/responses/{id}` 读取或删除一个；`"store": false` 的回答不存。工具可以是 `function`、`custom`（以 `custom_tool_call` 返回）或 `namespace`（其中的函数以 `<namespace>__<name>` 交给模型）。托管工具（如 `web_search`、`file_search`、`mcp`）会被跳过并记日志。`background`、`conversation`、`prompt`、`tool_choice` 里的 `allowed_tools`、`input_file` 返回 400。JSON 格式可以写在 `text.format` 里（`json_object` 或 `json_schema`），`structured_outputs` 与 `guided_choice` 在这里同样可用。
 - `/v1/messages`（Messages 接口）接受 `thinking`（`{"type": "enabled", "budget_tokens": N}` 思考满 N 个 token 就收尾作答；`adaptive` 开思考；`disabled` 关思考）、`tool_choice`（`auto`、`any`、`tool` 或 `none`）与 `disable_parallel_tool_use`、`stop_sequences`（此时 `stop_reason` 为 `stop_sequence`）、`temperature`、`top_p`、`top_k`。`budget_tokens` 至少 1024、`temperature` 至多 1 这些限制不强制。流式输出时，`message_start` 里的 usage 给出真实的输入 token 数。
 - `/v1/responses` 与 `/v1/messages` 也接受 `/v1/chat/completions` 的这些参数，名字与校验都相同：`seed`、`top_k`、`min_p`、`stop_token_ids`、三种惩罚、`logit_bias`、`min_tokens`、`bad_words`、DRY、XTC、mirostat、`draft_accept_ratio`、`context_shift`，以及用于输出约束的 `structured_outputs` 和 `guided_choice`。`/v1/responses` 另接受 `stop`、`chat_template_kwargs`、`thinking_budget`；在 `/v1/messages` 上，这些由 `stop_sequences` 与 `thinking` 来表达。没给端点自己的字段（`max_output_tokens`、`max_tokens`）时，两个端点都把 `max_completion_tokens` 当输出上限。
-- `POST /slots/{会话 id}?action=save|restore|erase` 把一个会话的引擎状态存进文件、从文件读回，或丢掉。存盘与读回要带 `{"filename": 名字}`，并要开 `--slot-save-path`；丢掉不需要。名字只能用字母、数字、`.`、`_`、`-`，最多 64 个字符，不以 `.` 开头。文件只能在同一个引擎构建、同一个模型上读回；别的构建存的文件（包括上一版发布的）返回 400。文件不存在或读不了时返回 404 或 400 并说明原因，会话保持原样。带 `--parallel` 时，这个请求要等到有空槽、且这个会话上正在跑的请求做完。
+- `POST /slots/{会话 id}?action=save|restore|erase` 把一个会话的引擎状态存进文件、从文件读回，或丢掉。存盘与读回要带 `{"filename": 名字}`，并要开 `--slot-save-path`；丢掉不需要。名字只能用字母、数字、`.`、`_`、`-`，最多 64 个字符，不以 `.` 开头。文件只能在同一个引擎构建、同一个模型上读回；别的构建存的文件（包括上一版发布的）返回 400。文件不存在或读不了时返回 404 或 400 并说明原因，会话保持原样。带 `--parallel` 时，这个请求要等到有空槽、且这个会话上正在跑的请求做完。存档里还有最后一句提问结束处的检查点，所以读回后接得上的 token 和存以前一样多；文件约大一倍。旧版本存的文件里可能留有别的对话的内容，升级后可以删掉。
 - `/metrics` 以 Prometheus 文本格式输出。新增直方图，前缀为 `stblarge:`：首个 token 的等待时间、排队时间、端到端时间、每轮的预填与解码时间和速度、每轮的提示与生成 token 数、每次验证确认的 token 数。另有投机解码的计数：草稿数、草稿 token 数、接受的 token 数，以及各草稿位置的接受数与接受率。原有的行保留前缀 `stblarge_`；带 `--parallel` 时多一行 `stblarge_requests_running`。
 - DeepSeek-V4.1 在一台机器上第一次启动、以及更新引擎后的第一次启动，要多等一会 `/health` 才返回 200：服务要先量一次验证前向的耗时，存进 `--state-dir` 下的 `verify.json`，再重新载入一次模型。想重量，启动时设 `STBL_CALIB=redo`；`STBL_CALIB=0` 什么都不量。
 - 限制：请求体超过 `--max-body-mib` 返回 413；不给这个选项时上限是 256 MiB，`--ctx` 的最长提示写成 JSON 更大时随之放宽，空闲内存放不下这么大的请求体读入与解析时随之收紧。提示的文字比 `--ctx` 个 token 能覆盖的还长，或分词要的内存超过空闲内存，都在分词之前返回 400。连接上一次收或发卡住 `--socket-timeout-s` 秒（默认 300；0 为不限）就关闭，预填与生成花的时间不算；`n` 最多 `--max-n`（默认 32）；`stop` 和 `bad_words` 各最多 1024 个字符串。没有 `--api-key` 时，来自别的网站页面的请求（`Origin` 不是其 `Host`）返回 403；`--host` 为回环地址时，用别的主机名发来的请求也是 403：`localhost` 与 IP 地址照收，`--allow-host 名字`（可重复；`名字:端口` 只收那个端口）放行反向代理转来的那个名字。
@@ -47,7 +47,7 @@
 | 参数 | 作用 | 不带时 |
 |---|---|---|
 | `max_tokens` | 最多生成多少 token。 | 上下文剩下的长度（`/v1/models` 里的 `max_model_len` 是 `--ctx` 减 8） |
-| `stop`、`stop_token_ids` | 遇到其中任何一个就停；停止字符串可以跨 token。`finish_reason` 为 `stop`，`stop_reason` 给出命中的那个。 | 无 |
+| `stop`、`stop_token_ids` | 遇到其中任何一个就停；停止字符串可以跨 token。停止字在思考里不算，思考以外都算。写在工具调用里时，回复到那里停下，没写完的调用不返回。`finish_reason` 为 `stop`，`stop_reason` 给出命中的那个。 | 无 |
 | `logprobs`、`top_logprobs` | 每个输出 token 的对数概率，取模型在温度之前的原值；`top_logprobs` 最多 20。`/v1/completions` 也接受 `logprobs`。 | 无 |
 | `response_format` | `json_object` 或 `json_schema`：内容限定在 schema 允许的 JSON 里。schema 用了不支持的关键字时返回 400；支持哪些见 `stbl/json_constraint.py`。思考模式下从思考结束处开始约束。 | 不约束 |
 | `structured_outputs.json`、`guided_json`、`json_schema` | 内容限定在这个 schema 允许的 JSON 里；空 schema 表示任意对象。 | 无 |
@@ -57,7 +57,7 @@
 | `structured_outputs.grammar`、`guided_grammar`、`grammar` | 回答遵循一份 GBNF 或 EBNF 文法，从 `root` 开始。直接左递归可以用。Lark 文法、lookahead、间接左递归等不支持的写法返回 400，并点名是哪一处。 | 无 |
 | `tool_choice` | `auto`、`none`、`required` 或指定一个函数。后两种按工具的 schema 把回答限定为 JSON，作为 `tool_calls` 返回。 | `auto` |
 | `parallel_tool_calls` | `false`：强制调用工具时只出一个调用。 | — |
-| 工具调用的参数 | 类型按工具的 schema 定；流式输出时分段送出。 | — |
+| 工具调用的参数 | 类型按工具的 schema 定；流式输出时，一个调用写完整了才一次送出。 | — |
 | `continue_final_message` | 把最后一条 assistant 消息当作回答的开头，接着往下写。 | 关 |
 
 **思考与引擎选项。**

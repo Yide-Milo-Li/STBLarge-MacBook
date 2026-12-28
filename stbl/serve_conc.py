@@ -57,6 +57,7 @@ class Lane:
 
     def __init__(self, no, t_arrive):
         self.no, self.t_arrive, self.queue_s = no, t_arrive, 0.0
+        self.wait_s = 0.0  # seconds waited for other requests: at its calls outside rounds and prefills (a state saved, ...), for scv
         self.slot, self.sessions, self.sids = None, set(), set()
         self.batchable, self.phase, self.t_between, self.gap, self.last_round = False, "other", 0.0, None, 0.0
         self.err, self.gone, self.stopped = b"", False, None
@@ -328,6 +329,8 @@ class Sched:
         getattr(self, "run_" + kind)(work)
 
     def run_raw(self, job):
+        if job.lane is not None:
+            job.lane.wait_s += time.time() - job.t
         r = self.call_raw(job)
         rd = self.round
         if rd is not None and rd.kind == "single" and job.lane in rd.lanes and job.name == "stbl_rollback_path":
@@ -676,6 +679,9 @@ def conc_engine(srv):
         def lane(self):
             return getattr(self.tl, "lane", None)
 
+        def waited(self):
+            return self.lane().wait_s
+
         def round_start(self):
             """A round without a draft head opens as a single round (no other request's call until its rollback)."""
             return self.sched.call(self.lane(), "stbl_draft", lambda *x: 0, ())
@@ -758,6 +764,14 @@ def conc_engine(srv):
                 self.scv.notify_all()
 
         # ---- sessions and slots
+        @contextmanager
+        def conversations(self):
+            """scv held; the time until another request lets go of it is not this request's own (waited)."""
+            t0 = time.time()
+            with self.scv:
+                self.lane().wait_s += time.time() - t0
+                yield
+
         def hold_sid(self, sid):
             """(under scv) Conversation sid for this request alone: another request on it is waited for."""
             lane = self.lane()
@@ -824,11 +838,11 @@ def conc_engine(srv):
             return k
 
         def switch_to(self, sess, at_checkpoint=False):
-            if sess.imgs:  # restored from files a server without --parallel saved (images_of refuses any other way in)
+            if sess.imgs or sess.ckpt_imgs:  # restored from files a server without --parallel saved (images_of refuses any other way in)
                 raise ValueError(f"conversation {sess.sid} holds images, which are not taken with --parallel {self.nslots}: restore it "
                                  "on a server with --parallel 1")
             lane = self.lane()
-            with self.scv:
+            with self.conversations():
                 while getattr(sess, "lane", None) not in (None, lane):
                     self.scv.wait()
                 sess.lane = lane
@@ -864,7 +878,7 @@ def conc_engine(srv):
                 self.trim()
 
         def session(self, sid, fresh):
-            with self.scv:
+            with self.conversations():
                 self.hold_sid(sid)
                 old = self.store.get(sid)
                 while old is not None and getattr(old, "lane", None) not in (None, self.lane()):
@@ -907,7 +921,9 @@ def conc_engine(srv):
                     with self.slk:
                         self.prefixes.pop(key, None)
                     self.lib.stbl_reset(self.m)
+            t0 = time.time()
             self.prefill(prefix)
+            sess.prefix_s = time.time() - t0
             snap = self.save_state()
             with self.slk:
                 self.prefixes[key] = snap
@@ -982,7 +998,7 @@ def conc_engine(srv):
             """serve.py's, less the one sequence's position and session, with the slots, the queue and the rounds."""
             with self.slk:
                 st = super().stats()
-                slots = [{"slot": k, "pos": self.lib.stbl_conc_seq_pos(self.c, k), "session": s.sid if s else None,
+                slots = [{"slot": k, "pos": self.lib.stbl_conc_seq_pos(self.c, k), "session": s is not None,
                           "busy": self.slot_claim[k] is not None} for k, s in enumerate(self.slot_sess)]
             st.pop("pos", None)
             st.pop("current", None)

@@ -14,6 +14,7 @@ import inspect
 import json
 import os
 
+import tool_calls
 # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 import ckpt_native  # Mistral native checkpoints (params.json, no config.json)
 
@@ -166,6 +167,8 @@ class Format:
         # the white space the chat template writes before the end of thinking, after it and before the first tool call (tools.py's
         # edges; none without): the parsed message's texts are without it, and so are the streamed ones (serve.Streamer)
         self.edges = getattr(self.tools, "edges", ("", "", ""))
+        self.trims = getattr(self.tools, "trims", False)  # a reply's texts are given without the white space around them (a stream's are not)
+        self.answer_open = getattr(self.tools, "answer_open", None)  # a marker the model opens its answer with (None: it has none)
 
     def encode(self, msgs, thinking_mode="chat"):
         return self.chat.encode(msgs, thinking_mode)
@@ -230,6 +233,9 @@ class Format:
         written with protocol markers); else None (the stream splits the text at thinking_end)."""
         return self.tools.stream_parts(text, thinking_mode) if hasattr(self.tools, "stream_parts") else None
 
-    def stream_calls(self, text, tools=None):
-        """The tool calls of a growing completion so far, when tools.py can tell them (stream_calls); else None."""
-        return self.tools.stream_calls(text, tools) if hasattr(self.tools, "stream_calls") else None
+    def read(self, text, how, tools=None, calls=True, seen=None):
+        """What follows the thinking as [("content", text) or ("tool_calls", call)] (tool_calls.read); text of a model written with
+        protocol markers: all of it."""
+        if getattr(self.tools, "call_at", None):
+            return tool_calls.read(self.tools, text, how, tools, calls, seen)
+        return tool_calls.read_whole(self.tools, text, how, tools, calls, self.thinking_end)

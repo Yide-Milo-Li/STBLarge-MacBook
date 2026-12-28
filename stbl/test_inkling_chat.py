@@ -29,6 +29,7 @@ path = arg if arg.endswith(".jinja") else os.path.join(arg, "chat_template.jinja
 import jinja2  # noqa: E402
 import jinja2.ext  # noqa: E402
 import jinja2.sandbox  # noqa: E402
+import tool_calls  # noqa: E402
 
 
 def raise_exception(msg):
@@ -198,22 +199,20 @@ for msg in ({"role": "assistant", "content": "calling", "reasoning_content": "r"
     r = T.Tools(chat).parse(text, "thinking")
     want_calls = [{"type": "function", "function": {"name": c["function"]["name"], "arguments": c["function"]["arguments"]}}
                   for c in msg.get("tool_calls", [])]
-    sc = T.Tools(chat).stream_calls(text)
-    if r["tool_calls"] != want_calls or r["content"] != msg["content"] or r["reasoning_content"] != msg.get("reasoning_content", "") \
-            or [(c["name"], dict(c["params"]), c["closed"]) for c in sc] != [(c["function"]["name"], c["function"]["arguments"], True)
-                                                                              for c in msg.get("tool_calls", [])]:
+    sc = [v for k, v in tool_calls.read(T.Tools(chat), text, "grows") if k == "tool_calls"]
+    if r["tool_calls"] != want_calls or r["content"] != msg["content"] or r["reasoning_content"] != msg.get("reasoning_content", "") or sc != want_calls:
         bad += 1
         print("DIFF parser:", r, sc)
     else:
         print(f"ok   parser ({len(want_calls)} calls)")
-part = T.Tools(chat).stream_calls("<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_wea")
-if part != [{"name": "get_weather", "params": [], "closed": False}]:
+part = tool_calls.read(T.Tools(chat), "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_wea", "grows")
+if part:
     bad += 1
-    print("DIFF stream_calls on a call not closed yet:", part)
+    print("DIFF a call not closed yet:", part)
 # stream_parts on every prefix of a turn that a decode can give (a special string is one token: never cut inside one): no markers,
 # each part only grows, and at the end the parse's (stripped) reasoning and content
 turn = official(U + [{"role": "assistant", "content": " calling ", "reasoning_content": "r1 r2", "tool_calls": CALLS}], TOOLS, "none")
-text = turn[len(official(U, TOOLS, "none")):] + chat.S.END_SAMPLING
+text = turn[len(official(U, TOOLS, "none")):]
 inside = set()
 for s in {v for k, v in vars(chat.S).items() if isinstance(v, str) and v.startswith("<|") and v.endswith("|>")}:
     j = text.find(s)

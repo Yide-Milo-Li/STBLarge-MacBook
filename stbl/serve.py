@@ -12,7 +12,8 @@ max_model_len: --ctx less 8); a request that does not fit gets vLLM's 400 ("This
 too): a conversation that does not fit drops its earliest turns (usage.context_shift says how many) and is prefilled again from
 the system prefix; its output then answers the shorter conversation. stop (strings, also across tokens) and stop_token_ids end it
 with the token that completes one: the text ends before the string (a stream never shows it), finish_reason "stop",
-stop_reason the string or the id. n choices run one after the other; logprobs / top_logprobs (<= 20) give the model's own
+stop_reason the string or the id. A stop string counts only in the answer: not in the reasoning, the line breaks before the
+answer, a tool call, or the end token. n choices run one after the other; logprobs / top_logprobs (<= 20) give the model's own
 log probabilities (before temperature); a "model" that is not one of --served-model-name's is a 404. Images (image parts as
 data URLs or base64) on a model whose directory has a vision_serve.py (models/qwen4_exp, models/qwen4_moe), one request at a time; a 400 that says
 why on any other model, on a checkpoint its model.json does not mark images_checked, with --parallel N above 1, and for an
@@ -87,8 +88,9 @@ as tool_calls (gen_opts.forced_tools).
 POST /slots/{conversation id}?action=save | restore | erase {"filename"} (llama.cpp's slot actions; save and restore need
 --slot-save-path, erase only drops the conversation from memory).
 Also: GET /health, GET /v1/models, GET /metrics (Prometheus text, with histograms: metrics_hist.py), POST /tokenize and /detokenize (llama.cpp's "content"
-or vLLM's "prompt" / "messages"), GET /v1/stbl/stats; POST /v1/stbl/turn {"conversation_id", "ids", "max_tokens", "new"}
-feeds token ids as a turn (for tests: the same turn loop as bench_suite.py), POST /v1/stbl/drop {"conversation_id"}.
+or vLLM's "prompt" / "messages"), POST /v1/stbl/drop {"conversation_id"}. With --server-dev-mode, for tests, not on a server
+others can reach (without it: a 404, as any path that is not there): GET /v1/stbl/stats; POST /v1/stbl/turn {"conversation_id",
+"ids", "max_tokens", "new"} feeds token ids as a turn (the same turn loop as bench_suite.py).
 The port opens before the model loads: until then every endpoint answers 503 "Loading model" (as llama-server), and
 "listening on" is logged once it is ready. --api-key KEY: every endpoint but /health wants "Authorization: Bearer KEY"
 (or "x-api-key: KEY", as Anthropic clients send). Binds 127.0.0.1 unless --host says otherwise.
@@ -100,6 +102,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import select
 import signal
 import socket
@@ -120,6 +123,7 @@ import gen_opts  # noqa: E402
 import grammar_constraint  # noqa: E402
 import json_constraint  # noqa: E402
 import responses_api  # noqa: E402
+import tool_calls  # noqa: E402
 import session_files  # noqa: E402
 import metrics_hist  # noqa: E402
 import vision_mem  # noqa: E402
@@ -274,6 +278,8 @@ class Session:
         self.ckpt, self.ckpt_ids, self.marks = None, array("i"), []
         self.imgs, self.ckpt_imgs = [], []
         self.disk = self.ckpt_disk = None
+        self.prefix_s = 0.0  # the seconds Engine.start fed its system prompt in (a new prefix snapshot)
+        self.ckpt_wait = 0.0  # of the last turn's checkpoint_s, the wait for other requests (Engine.waited)
 
     def saved(self):
         """Whether a state of it is kept outside the engine: in memory, on disk or at a checkpoint."""
@@ -830,16 +836,99 @@ class SwitchFailed(RuntimeError):
     before the switch; the checkpoint stays."""
 
 
+def past(text, after):
+    """The place in text just past the first `after` (a string, or the pattern a model's tools.py has: answer_open); None: not there."""
+    m = re.search(after if isinstance(after, re.Pattern) else re.escape(after), text)
+    return m and m.end()
+
+
+def answer_at(text, after):
+    """Where a request's stop strings start to count in the output text: past the end of the thinking `after` and the line breaks
+    that follow it (the end of text while there is none); after "": past the line breaks text starts with; after None: at 0.
+    Stopper, Engine.parse and Streamer all go by it."""
+    if after is None:
+        return 0
+    i = past(text, after)
+    return len(text) if i is None else len(text) - len(text[i:].lstrip("\n"))
+
+
+def first_stop(text, strings, at, end=None, done=0):
+    """(where it begins, the stop string) of the one in text[at:end] that is complete first, of those complete at the same
+    character the first in the list; None: none. done: the characters of text looked at before (it is not all in them)."""
+    hits = [(i + len(s), k, i) for k, s in enumerate(strings) if (i := text.find(s, max(at, done - len(s) + 1), end)) >= 0]
+    if not hits:
+        return None
+    _, k, i = min(hits)
+    return i, strings[k]
+
+
+def held_back(text, strings, at=0):
+    """text less an unfinished character at its end and the most of its end, from character `at` on, that a stop string may
+    begin with."""
+    return text[:at].rstrip("�") if at >= len(text.rstrip("�")) else text[:at] + tool_calls.held(text[at:], strings)
+
+
+def said(tok, eos_ids, out, stop_ids=()):
+    """(the text of the tokens out, whether the model ended it): without the token it ended with, an end token or a stop token."""
+    ended = bool(out) and out[-1] in eos_ids
+    return tok.decode(out[:-1] if ended or out and out[-1] in stop_ids else out), ended
+
+
+def sections(E, text, how, think, thinks, tools=None, calls=True, seen=None, edges=True):
+    """(the reasoning of a completion's text, whether it is complete, what follows it: tool_calls.read's parts). how, seen: read's;
+    thinks: the text starts with the reasoning; edges: the texts without the white space the chat template writes around them."""
+    own = E.stream_parts(text + E.eos_token, think)  # the model's tools.py, for turns written with protocol markers
+    if own is not None:  # complete when a next character would not be in it
+        r = own["reasoning_content"]
+        over = how != "grows" or not (E.stream_parts(text + "\0", think) or {}).get("reasoning_content", "").endswith("\0")
+        return r if over else tool_calls.held(r, [E.thinking_end]), over, E.read(text, how, tools, calls, seen)
+    if not thinks:
+        return "", True, E.read(text, how, tools, calls, seen)
+    before, after, _ = E.edges if edges else ("", "", "")
+    r, end, rest = text.partition(E.thinking_end)
+    if not end:  # the thinking never closed: all of it is reasoning
+        return (r, True, []) if how != "grows" else (tool_calls.held(r, [before + E.thinking_end, E.thinking_end]), False, [])
+    r, skip = r.removesuffix(before), len(r) + len(end)
+    if how == "grows" and after.startswith(rest) and rest != after:
+        return r, True, []
+    skip += len(after) if rest.startswith(after) else 0
+    return r, True, E.read(text[skip:], how, tools, calls, seen and seen[skip:])
+
+
 class Stopper:
     """A request's stop strings and stop_token_ids. cut() tells how many of a round's tokens to keep: through the token that
-    completes a stop string (also one that began in earlier tokens) or that is a stop id; `hit` is what stopped it."""
+    completes a stop string (also one that began in earlier tokens) or that is a stop id; `hit` is what stopped it (first_stop:
+    the string complete first). A character spread over several tokens is there with its last one. An end token given as a stop id
+    ends the output as it does by itself: it is none of `ids`. A stop string counts when all of it lies in what follows the
+    thinking, a tool call as well as the answer: from answer_at on, and before the end token, whose own characters are no text.
+    A stop id counts anywhere."""
 
-    def __init__(self, tok, strings, ids):
-        self.tok, self.strings, self.ids, self.hit = tok, strings, frozenset(ids), None
-        self.window = max(map(len, strings), default=0) + 8  # tokens of the output before the round decoded with it
+    def __init__(self, tok, strings, ids, after=None):
+        self.tok, self.strings, self.ids, self.after, self.hit = tok, strings, frozenset(ids) - tok.eos_ids, after, None
+        # tokens of the output before the round decoded with it: a token is a byte of text at least (a pattern: its markers and a tool's name)
+        self.window = max(256 if isinstance(s, re.Pattern) else len(s.encode(errors="replace")) for s in [*strings, after or ""]) + 8
+        # the output's token that what follows the thinking starts in, and that token's characters before it; the same of the
+        # answer's first character past the line breaks (answer_at); None: not there yet
+        self.begin, self.first = None if after else (0, 0), (0, 0) if after is None else None
+        self.ends = tok.eos_ids  # the tokens that end the output by themselves
+
+    def answer(self):
+        """The thinking was ended for the model (Engine.close_thinking): what it writes from here on, a new output, follows it."""
+        self.begin = (0, 0)
+
+    def begins(self, seen, n):
+        """Whether the thinking has ended with the last of the tokens seen (the first of them the output's token n)."""
+        text = self.tok.decode(seen)
+        if (i := past(text, self.after)) is not None:
+            self.begin = self.place(seen, n, len(text) - i)
+        return self.begin is not None
+
+    def place(self, seen, n, rest):
+        """(token, its characters before) of the text's last `rest` characters, which begin in the last of the tokens seen."""
+        return n + len(seen) - 1, max(0, len(self.tok.decode(seen[-1:])) - rest)
 
     @staticmethod
-    def of(req, tok):
+    def of(req, tok, after=None):
         s, ids = req.get("stop"), req.get("stop_token_ids") or []
         strings = [s] if isinstance(s, str) else s if isinstance(s, list) else [] if s is None else None
         if strings is None or not all(isinstance(x, str) for x in strings):
@@ -849,21 +938,34 @@ class Stopper:
         strings = [x for x in strings if x]
         if len(strings) > LIST_MAX:  # each is looked for at every token
             raise ValueError(f"stop takes at most {LIST_MAX} strings, got {len(strings)}")
-        return Stopper(tok, strings, ids) if strings or ids else None
+        return Stopper(tok, strings, ids, after) if strings or ids else None
 
     def cut(self, out, new):
-        tail = out[-self.window:] if self.strings else []
-        prev = self.tok.decode(tail) if self.strings else ""
+        n = max(0, len(out) - self.window)
+        if self.begin and not self.first:  # line breaks so far: all of them are looked at again
+            n = min(n, self.begin[0])
+        buf, prev = out[n:] + new if self.strings else [], None  # the output from its token n on
         for q, t in enumerate(new):
             if t in self.ids:
                 self.hit = t
                 return q + 1
-            if self.strings:
-                text = self.tok.decode(tail + new[:q + 1])
-                for s in self.strings:
-                    if s in text[max(0, len(prev) - len(s) + 1):]:  # it ends in this token
-                        self.hit = s
-                        return q + 1
+            if self.strings and t not in self.ends:
+                e = len(out) - n + q + 1
+                if self.begin is None and not self.begins(buf[:e], n):
+                    continue
+                i, skip = (self.begin[0] - n, self.begin[1]) if self.begin[0] >= n else (0, 0)
+                prev = self.tok.decode(buf[i:e - 1]) if prev is None else prev
+                text = self.tok.decode(buf[i:e])
+                if self.first:
+                    at = len(self.tok.decode(buf[i:self.first[0] - n])) + self.first[1] if self.first[0] >= n else 0
+                else:
+                    at = skip + answer_at(text[skip:], "")
+                    self.first = self.place(buf[:e], n, len(text) - at) if at < len(text) else None
+                whole = len(text.rstrip("�"))  # without a character this token leaves unfinished
+                hit = first_stop(text, self.strings, at, whole, len(prev.rstrip("�")))  # it ends in this token
+                if hit:
+                    self.hit = hit[1]
+                    return q + 1
                 prev = text
         return None
 
@@ -900,6 +1002,7 @@ def tokenizer_bounds(ckpt):
 
 class Engine:
     tok_chars, tok_bytes = 0, 0.0  # tokenizer_bounds (the server's load sets them; 0, as in the terminal: no bound)
+    mem_left = staticmethod(mem_left)
 
     def __init__(self, a):
         self.E, self.tok = model_registry.Format(CKPT), Tok(CKPT)  # the model's chat format
@@ -1222,6 +1325,10 @@ class Engine:
         """True when a request is to be turned away (503) before it waits (serve_conc.py: --max-queue)."""
         return False
 
+    def waited(self):
+        """Seconds this request has waited for other requests' calls into the engine (serve_conc.py)."""
+        return 0.0
+
     def hold(self, sid):
         """(inside exclusive()) Conversation sid for this request alone, before it is read or dropped outside a turn (serve_conc.py:
         a request on it is waited for, and the slot it lives in becomes this request's)."""
@@ -1360,7 +1467,9 @@ class Engine:
                 log(f"prefix snapshot {key} dropped: {e}")
                 del self.prefixes[key]
                 self.lib.stbl_reset(self.m)
+        t0 = time.time()
         self.prefill(prefix)
+        sess.prefix_s = time.time() - t0
         self.prefixes[key] = self.save_state()
         self.counters["prefix_new"] += 1
         self.trim()
@@ -1450,7 +1559,8 @@ class Engine:
     # ---- one turn: prefill pending + ids, then decode as bench_suite.py run (greedy, DSpark drafts, conf auto)
     def turn(self, sess, ids, cap, emit=None, fed_before=0, ckpt_at=0, ch=None, alive=None, stopper=None, budget=None, marks=(), stream=False,
              spans=(), imgs=()):
-        """fed_before: tokens of the sequence this request prefilled before the turn (a new prefix snapshot), not reused.
+        """fed_before: tokens of the sequence this request prefilled before the turn (a new prefix snapshot), not reused; None: the
+        turn goes on with an answer already begun (close_thinking), and what it feeds is no prefill of its own (prefilled).
         marks (--message-checkpoints): cuts in the tokens fed (message boundaries) where the state is saved as one of sess's
         message checkpoints, the prefill going on from there (as with ckpt_at).
         ckpt_at (0 < ckpt_at < the tokens fed): the first ckpt_at tokens fed are prefilled, the state saved as sess's checkpoint,
@@ -1479,14 +1589,14 @@ class Engine:
         todo = [x for x in all_imgs if x[0] + x[1] > pos0]  # the images not wholly in the engine yet
         if todo:
             self.vis.feed(todo, imgs)
-        ck_s = 0.0
+        ck_s, sess.ckpt_wait = 0.0, 0.0
         self.pf_alive, self.pf_stream = alive, stream  # a long prefill goes in pieces, alive() asked between them
         try:
             if marks:
                 prev = 0
                 for c in sorted({c for c in marks if 0 < c < len(feed)} | ({ckpt_at} if 0 < ckpt_at < len(feed) else set())):
                     self.prefill(feed[prev:c])
-                    prev, t1, ids_c = c, time.time(), sess.hist[:pos0] + array("i", feed[:c])
+                    prev, t1, w1, ids_c = c, time.time(), self.waited(), sess.hist[:pos0] + array("i", feed[:c])
                     imgs_c = [x for x in all_imgs if x[0] + x[1] <= len(ids_c)]
                     if c == ckpt_at:
                         sess.ckpt, sess.ckpt_ids, sess.ckpt_imgs = None, ids_c, imgs_c
@@ -1502,15 +1612,16 @@ class Engine:
                         self.mark_n[0] += 1
                     self.trim()
                     ck_s += time.time() - t1
+                    sess.ckpt_wait += self.waited() - w1
                 out = [prefill(feed[prev:])]
             elif 0 < ckpt_at < len(feed):
                 self.prefill(feed[:ckpt_at])
-                t1 = time.time()
+                t1, w1 = time.time(), self.waited()
                 sess.ckpt, sess.ckpt_ids = None, sess.hist[:pos0] + array("i", feed[:ckpt_at])
                 sess.ckpt_imgs = [x for x in all_imgs if x[0] + x[1] <= len(sess.ckpt_ids)]
                 sess.ckpt = self.save_state()
                 self.trim()
-                ck_s = time.time() - t1
+                ck_s, sess.ckpt_wait = time.time() - t1, self.waited() - w1
                 out = [prefill(feed[ckpt_at:])]
             else:
                 out = [prefill(feed)]
@@ -1533,7 +1644,7 @@ class Engine:
             self.vis.done(self.pos())  # their features are in the caches now
         h0, m0 = self.misses()
         passes, cost, draft_avg = 0, VerifyCost(), 0.022
-        self.turn_prompt = (pos0 + len(feed), pos0 - fed_before)  # (prompt tokens, cached), for a stream's first event
+        self.turn_prompt = (pos0 + len(feed), pos0 - (fed_before or 0))  # (prompt tokens, cached), for a stream's first event
         if emit:
             emit(out)
         t0 = time.time()
@@ -1591,17 +1702,17 @@ class Engine:
                 log(f"{sess.sid}: stopped after {len(out)} tokens: the last {self.repeat[1]} repeat with a period of at most {self.repeat[0]}")
                 break
         dec_s = time.time() - t0
-        for name, v in (("request_prefill_time_seconds", pre_s), ("request_decode_time_seconds", dec_s),
+        fed = self.prefilled(sess, len(feed), pre_s, ck_s, fed_before)
+        for name, v in (("request_prefill_time_seconds", fed["prefill_s"] if fed_before is not None else None),
+                        ("request_decode_time_seconds", dec_s),
                         ("request_prompt_tokens", pos0 + len(feed)), ("request_generation_tokens", len(out)),
-                        ("prefill_tokens_per_second", len(feed) / pre_s if pre_s > 0 and feed else None),
+                        ("prefill_tokens_per_second", fed["prefill_tokens"] / fed["prefill_s"] if fed["prefill_s"] > 0 else None),
                         ("decode_tokens_per_second", (len(out) - 1) / dec_s if dec_s > 0 and len(out) > 1 else None)):
             if v is not None:
                 self.mets.observe(name, v)
         h1, m1 = self.misses()
         c = self.counters  # for /metrics
-        c["prompt_tokens"] += len(feed)
         c["gen_tokens"] += len(out)
-        c["prefill_s"] += pre_s
         c["decode_s"] += dec_s
         self.hits_misses, self.last_tok_s = (h1, m1), (len(out) - 1) / dec_s if dec_s > 0 else 0.0
         sess.pending = [out[-1]] + ([] if out[-1] in self.eos_ids or stopped == "think_budget" else [self.eos])  # as bench_suite.py:
@@ -1609,8 +1720,7 @@ class Engine:
         sess.hist.extend(ids)
         sess.hist.extend(out + sess.pending[1:])
         sess.turns += 1
-        st = {"prompt_tokens": pos0 + len(feed), "cached_tokens": pos0 - fed_before,
-              "prefill_tokens": len(feed), "prefill_s": round(pre_s, 3), "checkpoint_s": round(ck_s, 3),
+        st = {"prompt_tokens": pos0 + len(feed), "cached_tokens": pos0 - (fed_before or 0), **fed,
               "gen_tokens": len(out), "decode_s": round(dec_s, 3),
               "decode_tok_s": round((len(out) - 1) / dec_s, 3) if dec_s > 0 else None, "passes": passes,
               "misses_per_token": round((m1 - m0) / max(len(out) - 1, 1), 2), "eos": out[-1] in self.eos_ids, "stopped": stopped,
@@ -1623,6 +1733,15 @@ class Engine:
             log(f"{sess.sid}: draft accept ratio {ch.r:g}: {ch.lenient} of {len(out)} tokens taken leniently, {passes} verify forwards")
         return out, st
 
+    def prefilled(self, sess, n, pre_s, ck_s, fed_before):
+        """What a request prefilled, counted here alone for its statistics, the log and /metrics: the tokens fed, a new system
+        prompt snapshot's (fed_before) with the turn's n, and the seconds they took, without the ck_s of pre_s that saved
+        checkpoints. fed_before None: nothing."""
+        n, s = (0, 0.0) if fed_before is None else (n + fed_before, pre_s - ck_s + (sess.prefix_s if fed_before else 0.0))
+        self.counters["prompt_tokens"] += n
+        self.counters["prefill_s"] += s
+        return {"prefill_tokens": n, "prefill_s": round(s, 3), "checkpoint_s": round(ck_s, 3)}
+
     def prefill_stopped(self, sess, feed, ids, pos0, fed_before, pre_s, ck_s):
         """A turn stopped in its prefill, between two pieces, kept as a turn cut in its answer is: the session goes on from
         what the engine has (the prompt fed so far), the rest of the prompt pending (fed first by the next turn) and the answer
@@ -1632,12 +1751,10 @@ class Engine:
         sess.hist.extend(ids)
         sess.hist.append(self.eos)
         sess.turns += 1
-        c = self.counters
-        c["prompt_tokens"] += k
-        c["prefill_s"] += pre_s
         log(f"{sess.sid}: stopped in the prefill after {k} of {len(feed)} tokens")
-        st = {"prompt_tokens": pos0 + len(feed), "cached_tokens": pos0 - fed_before, "prefill_tokens": k, "prefill_s": round(pre_s, 3),
-              "checkpoint_s": round(ck_s, 3), "gen_tokens": 0, "decode_s": 0.0, "decode_tok_s": None, "passes": 0, "misses_per_token": 0.0,
+        st = {"prompt_tokens": pos0 + len(feed), "cached_tokens": pos0 - (fed_before or 0),
+              **self.prefilled(sess, k, pre_s, ck_s, fed_before),
+              "gen_tokens": 0, "decode_s": 0.0, "decode_tok_s": None, "passes": 0, "misses_per_token": 0.0,
               "eos": False, "stopped": "client left", "stop_reason": None, "pos": self.pos() + len(sess.pending), "prefill_stopped": k}
         return [self.eos], st
 
@@ -1704,6 +1821,18 @@ class Engine:
         return ids[0]
 
     # ---- chat
+    def stops_after(self, req, think):
+        """What a request's stop strings count after (answer_at's `after`): the marker the model opens its answer with, else the end
+        of the thinking, "" without thinking; None, from the start of the output, where the reply goes on with the last message (its
+        thinking closed, its answer begun in the prompt)."""
+        if req.get("continue_final_message"):
+            return None
+        return self.E.answer_open or (self.E.thinking_end if self.E.thinks(think) else "")
+
+    def stopper_of(self, req, think):
+        """A chat request's Stopper."""
+        return Stopper.of(req, self.tok, self.stops_after(req, think))
+
     def think_of(self, req):
         return think_mode(req, self.default_kwargs)
 
@@ -1816,7 +1945,11 @@ class Engine:
         """One chat turn in conversation sid. given (the request named it): it goes on from sid's session when the prompt's
         tokens start with its tokens or a checkpoint's; not given: from the kept session whose tokens (or a checkpoint's) the
         prompt starts with (the longest), if any. Otherwise a new sequence, from a prefix snapshot when one fits.
-        st["conversation_id"]: the session used."""
+        st["conversation_id"]: the session used. The time to the first token, in parts: st["setup_s"], what the request takes
+        besides feeding tokens (the prompt's template and tokens, finding the sequence it goes on from and its state, the
+        checkpoint, st["checkpoint_s"]; not the wait for other requests), and st["prefill_s"], the seconds the
+        st["prefill_tokens"] tokens took (prefilled)."""
+        t_in, w_in = time.time(), self.waited()
         msgs, tools = self.placed(req["messages"]), req.get("tools") or None
         think = self.think_of(req)
         cap = self.cap_of(req)
@@ -1838,10 +1971,11 @@ class Engine:
         ratio = self.ratio_of(req)
         if sampler is not None and (sampler.miro or sampler.xtc_p) and (ratio or (cons and sampler.miro)):
             raise ValueError("mirostat / xtc_probability do not go with draft_accept_ratio below 1, nor mirostat with a constrained reply")
-        stopper = Stopper.of(req, self.tok)
+        stopper = self.stopper_of(req, think)
         proc = gen_opts.LogitProc.of(req, self.tok, self.eos_ids, stopper.ids if stopper else ())
         ch = self.last_choice = (Choice(sampler, k, cons, ratio, self.eos_ids, proc) if sampler or k is not None or cons or ratio or proc
                                  else None)
+        tools = prompt_tools(req)
         M, off = self.with_tools(msgs, tools)
         old = self.store.get(sid) if given else None
         imgs = self.images_of(M)  # before the template renders them: a model without images refuses them all alike
@@ -1910,12 +2044,14 @@ class Engine:
         new = [x for x in spans if x[0] >= len(sess.hist)]  # the images this turn feeds
         if [x[2] for x in sess.imgs + new] != [x[2] for x in spans]:  # the images the sequence holds and the prompt's
             raise RuntimeError(f"{sess.sid}: the sequence's images do not match the prompt's")
+        setup = time.time() - t_in - sess.prefix_s * (how == "fresh, prefix new") - (self.waited() - w_in)
         out, st = self.turn(sess, ids, cap, emit, len(sess.hist) if how == "fresh, prefix new" else 0, ckpt_at, ch, alive, stopper, budget,
                             marks, bool(req.get("stream")), new, imgs)
+        setup += st["checkpoint_s"] - sess.ckpt_wait
         if st["stopped"] == "think_budget":
             out, st = self.close_thinking(sess, out, st, cap, emit, ch, alive, stopper)
         sess.msgs, sess.tools, sess.think = [dict(m) for m in msgs], tools, think
-        st["how"], st["conversation_id"], st["context_shift"] = how, sess.sid, shift
+        st["how"], st["conversation_id"], st["context_shift"], st["setup_s"] = how, sess.sid, shift, round(setup, 3)
         if sampler:
             st["seed"] = sampler.seed
         return out, st
@@ -1934,37 +2070,39 @@ class Engine:
             return out, st
         if ch is not None and ch.cons is not None:
             ch.cons.state = ch.cons.g.start  # the end of the thinking is in: a response_format starts here
+        if stopper and stopper.after == self.E.thinking_end:  # (not a marker the model is still to open its answer with)
+            stopper.answer()
         head = out + close
-        out2, st2 = self.turn(sess, close, left, (lambda o: emit(head + o)) if emit else None, ch=ch, alive=alive, stopper=stopper)
-        st2.update({k: st[k] for k in ("prompt_tokens", "cached_tokens")}, gen_tokens=len(head) + len(out2), think_budget=info)
+        out2, st2 = self.turn(sess, close, left, (lambda o: emit(head + o)) if emit else None, None, ch=ch, alive=alive, stopper=stopper)
+        st2.update({k: st[k] for k in ("prompt_tokens", "cached_tokens", "prefill_tokens", "prefill_s", "checkpoint_s")},
+                   gen_tokens=len(head) + len(out2), think_budget=info)
         return head + out2, st2
 
-    def parse(self, out, think, tools=None, calls=True, stop=None):
+    def parse(self, out, think, tools=None, calls=True, stop=None, after=None):
         """The completion out as a message; tools (the request's) type the call arguments; calls False (tool_choice "none"):
-        no calls, their text stays in the content; stop (st["stop_reason"]): the text ends before that stop string, or
-        without that stop token."""
-        text = self.tok.decode(out[:-1] if isinstance(stop, int) else out)
-        eos = self.E.eos_token
-        if isinstance(stop, str) and stop in text:
-            text = text[:text.index(stop)]
-        try:
-            msg = self.E.parse(text if out[-1] in self.eos_ids else text + eos, think, tools)
-        except Exception:  # noqa: BLE001  (not the model's format: the raw text)
-            msg = {"role": "assistant", "content": text[:-len(eos)] if text.endswith(eos) else text, "reasoning_content": "", "tool_calls": []}
-        if self.E.thinks(think) and self.E.thinking_end not in text:  # the thinking never closed (cut by max_tokens or a
-            # stop): all of it is reasoning, as the stream (Streamer.deltas) and vLLM's reasoning parsers give it
-            body = text[:-len(eos)] if text.endswith(eos) else text
-            # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-            body = body.removeprefix(getattr(getattr(self.E, "chat", None), "thinking_start_token", ""))  # a model that opens it
-            msg = {"role": "assistant", "content": "", "reasoning_content": body, "tool_calls": []}
-        if not calls and msg.get("tool_calls"):  # the text after the thinking (and the template's white space after it)
-            body, end = text[:-len(eos)] if text.endswith(eos) else text, self.E.thinking_end
-            msg["content"], msg["tool_calls"] = body.partition(end)[2].removeprefix(self.E.edges[1]) if end in body else body, []
-        for i, c in enumerate(msg.get("tool_calls") or []):
-            c["id"], c["index"] = f"call_{uuid.uuid4().hex[:24]}", i
-            if not isinstance(c["function"].get("arguments"), str):
-                c["function"]["arguments"] = json.dumps(c["function"]["arguments"], ensure_ascii=False)
-        return msg
+        no calls, their text stays in the content; stop (st["stop_reason"]): the text ends before that stop string (the first from
+        answer_at on; after: stops_after's), or without that stop token. The reasoning is text up to the end of the thinking, whatever
+        it says: a marker of the format in it is not read as one. What a call is and what is left of one that was cut:
+        tool_calls.read."""
+        E, seen = self.E, None
+        text, ended = said(self.tok, self.eos_ids, out, (stop,) if isinstance(stop, int) else ())
+        if isinstance(stop, str) and (i := text.find(stop, answer_at(text, after))) >= 0:
+            text, seen = text[:i], text
+        own, thinks, given = E.stream_parts(text + E.eos_token, think) is not None, E.thinks(think), None
+        if not own and E.thinking_end in text:  # the reasoning as the model's own parser gives it (its white space)
+            try:
+                given = E.parse(text[:text.index(E.thinking_end)] + E.thinking_end + E.eos_token, think)["reasoning_content"]
+                thinks = True  # (a thinking the model closed with thinking off is one to its parser too)
+            except Exception:  # noqa: BLE001  (DeepSeek's refuses a marker in the reasoning)
+                pass
+        r, _, parts = sections(E, text, "ended" if ended and seen is None else "cut", think, thinks, tools, calls, seen)
+        content, r = "".join(v for k, v in parts if k == "content"), r if given is None else given
+        if E.trims:
+            content, r = content.strip(), r.strip()
+        found = [v for k, v in parts if k == "tool_calls"]
+        return {"role": "assistant", "content": content, "reasoning_content": r,
+                "tool_calls": [{**c, "function": {**c["function"], "arguments": tool_calls.arguments_text(c)}, "id": f"call_{uuid.uuid4().hex[:24]}", "index": i}
+                               for i, c in enumerate(found)]}
 
     # ---- cache manifest, prefix snapshots on disk
     def manifest_path(self):
@@ -2058,7 +2196,7 @@ class Engine:
 
     def stats(self):
         h, mi = self.misses()
-        return {"model": MODEL, "ctx": self.ctx, "load_s": round(self.load_s, 1), "pos": self.pos(), "current": self.cur.sid if self.cur else None,
+        return {"model": MODEL, "ctx": self.ctx, "load_s": round(self.load_s, 1), "pos": self.pos(), "current": self.cur is not None,
                 "sessions": len(self.sessions), "prefixes": len(self.prefixes), "stored_mib": round(self.stored_bytes() / 2**20, 1),
                 "budget_mib": round(self.budget / 2**20), "expert_hits": h, "expert_misses": mi,
                 "free_cache_slots": self.lib.stbl_cache_free_slots(self.m), "rss_gib": round(rss() / GiB, 2),
@@ -2446,13 +2584,17 @@ def anthropic_format(req):
 
 
 def read_forced(msg, forced):
-    """A forced reply (tool_choice required / named: JSON) read as its tool calls; none when it was cut short (its text stays)."""
+    """A forced reply (tool_choice required / named: JSON) read as its tool calls, the whole ones when it was cut short."""
     msg["tool_calls"] = gen_opts.forced_calls(msg.get("content") or "", forced[1])
     for j, c in enumerate(msg["tool_calls"]):
         c["id"], c["index"] = f"call_{uuid.uuid4().hex[:24]}", j
-    if msg["tool_calls"]:
-        msg["content"] = ""
+    msg["content"] = ""
     return msg
+
+
+def finish_of(st, calls):
+    """A reply's finish_reason: "length" when max_tokens (or a repetition) ended it, whatever it has; else "tool_calls" with a call."""
+    return "length" if not st["eos"] and st["stop_reason"] is None else "tool_calls" if calls else "stop"
 
 
 SAMPLING_KEYS = ("temperature", "top_k", "top_p", "min_p", "xtc_probability", "xtc_threshold", "mirostat", "mirostat_tau", "mirostat_eta")
@@ -2566,6 +2708,11 @@ def tool_choice(req):
     return req.get("tool_choice") in (None, "auto")
 
 
+def prompt_tools(req):
+    """The tools a request's prompt lists: its own, none of them with tool_choice "none" (the prompt is that of a request without tools)."""
+    return None if req.get("tool_choice") == "none" else req.get("tools") or None
+
+
 def usage_of(st, n_out, n_lenient=None):
     """OpenAI usage: the whole prompt (the reused part included, as prompt_tokens_details.cached_tokens) and the completion;
     with a draft_accept_ratio below 1, lenient_tokens: the completion's tokens taken leniently (n_lenient, else st's)."""
@@ -2581,86 +2728,37 @@ def log(msg):
 
 
 class Streamer:
-    """Content (and reasoning) deltas of a growing completion, holding back what may still turn into the tool calls block
-    (DeepSeek-V4.1: DSML), a special token or an unfinished character."""
+    """What a growing completion adds to its reply: ("reasoning_content", text), ("content", text) and ("tool_calls", the delta of a
+    call), in the order the model wrote them. A call comes in one piece once it is whole (tool_calls.read); what may still become a
+    call, a marker, a stop string or a character waits."""
 
-    def __init__(self, eng, think, tools=None, calls=True, stops=(), stop_ids=(), edges=False):
-        self.eng, self.think, self.sent, self.first = eng, think, {"reasoning_content": 0, "content": 0}, True
-        E = eng.E
-        # edges: the reasoning and the answer without the white space the chat template writes around them (Format.edges), as
-        # the parsed message has them (Engine.parse); what may still be that white space waits; the rest of their white space is sent
-        self.edges = E.edges if edges else ("", "", "")
-        self.stops = [*(E.tool_stops if calls else []), E.eos_token, *stops]  # stops: the request's stop strings
-        if calls and self.edges[2]:
-            self.stops = [self.edges[2] + s for s in E.tool_stops] + self.stops
-        self.stop_ids = frozenset(stop_ids)  # the request's stop tokens: the last token, not shown
-        self.tools, self.calls, self.ids, self.args = tools, calls, [], []  # tool calls: their ids, the arguments sent
+    def __init__(self, eng, think, tools=None, calls=True, stopper=None, edges=False):
+        self.eng, self.think, self.tools, self.calls, self.edges, self.first = eng, think, tools, calls, edges, True
+        # the request's (its Stopper): the stop strings, what they count after, and the stop tokens (the last token, not shown)
+        self.asked, self.after, self.stop_ids = (stopper.strings, stopper.after, stopper.ids) if stopper else ([], None, frozenset())
+        self.sent = {"reasoning_content": 0, "content": 0, "tool_calls": 0}  # characters, characters, calls
 
-    def _call_delta(self, i, name, target):
-        """The deltas that bring call i to its name and arguments text `target` (a header delta first, as vLLM streams
-        them: index, id, type, name and empty arguments; then argument pieces, which concatenate to the arguments)."""
-        res = []
-        if i >= len(self.ids):
-            self.ids.append(f"call_{uuid.uuid4().hex[:24]}")
-            self.args.append("")
-            res.append({"index": i, "id": self.ids[i], "type": "function", "function": {"name": name, "arguments": ""}})
-        if len(target) > len(self.args[i]) and target.startswith(self.args[i]):
-            res.append({"index": i, "function": {"arguments": target[len(self.args[i]):]}})
-            self.args[i] = target
-        return res
-
-    def tool_deltas(self, out):
-        """Tool call deltas of a growing completion: a call's header once its name is complete, each parameter once its
-        value is ("{" or ", " then "key": value as JSON), the "}" once the call is closed."""
-        sc = self.eng.E.stream_calls(self.eng.tok.decode(out), self.tools) if self.calls else None
-        res = []
-        for i, c in enumerate(sc or []):
-            items = ", ".join(f"{json.dumps(k, ensure_ascii=False)}: {json.dumps(v, ensure_ascii=False)}" for k, v in c["params"])
-            target = ("{" + items if c["params"] else "") + ("}" if c["closed"] and c["params"] else "{}" if c["closed"] else "")
-            res += self._call_delta(i, c["name"], target)
-        return res
-
-    def final_tool_deltas(self, msg):
-        """The rest of the calls of the final message (ending them: their arguments text in all equals the message's)."""
-        res = []
-        for i, c in enumerate(msg.get("tool_calls") or []):
-            res += self._call_delta(i, c["function"]["name"], c["function"]["arguments"])
-            c["id"] = self.ids[i]
-        return res
-
-    @staticmethod
-    def hold(text, stops):
-        """text up to its first stop (all of it final); without one, less what may be the start of a stop or of a character."""
-        cut = [text.find(s) for s in stops if s in text]
-        if cut:
-            return text[:min(cut)]
-        for s in stops:
-            for n in range(min(len(s) - 1, len(text)), 0, -1):
-                if text.endswith(s[:n]):
-                    return text[:-n]
-        return text.rstrip("�")
-
-    def deltas(self, out):
-        # any end token reads as the chat format's own (a stop string: the text before it final, it never sent), as in the reply
-        # not streamed
-        ends, eos = set(self.eng.eos_ids), self.eng.eos
-        text = self.eng.tok.decode([eos if t in ends else t for t in out if t not in self.stop_ids])
-        sp = getattr(self.eng.E, "stream_parts", None)
-        parts = sp(text, self.think) if sp else None  # the model's tools.py, for turns written with protocol markers
-        if parts is None:
-            parts = {"content": text}
-            if self.eng.E.thinks(self.think):  # the model's chat.py says which thinking_modes think
-                end, (before, after, _) = self.eng.E.thinking_end, self.edges
-                r, sep, c = text.partition(end)
-                if sep:
-                    c = "" if len(c) < len(after) and after.startswith(c) else c.removeprefix(after)
-                parts = {"reasoning_content": self.hold(r, [before + end]) if not sep else r.removesuffix(before), "content": c if sep else ""}
-        res = []
-        for k, v in parts.items():
-            v = self.hold(v, self.stops)
-            if len(v) > self.sent[k]:
-                res.append((k, v[self.sent[k]:]))
-                self.sent[k] = len(v)
+    def deltas(self, out, final=False):
+        """What the tokens out add to what was sent. final: no more of them come."""
+        text, ended = said(self.eng.tok, self.eng.eos_ids, out, self.stop_ids)
+        seen, how, at = None, "ended" if ended else "cut" if final else "grows", answer_at(text, self.after)
+        if hit := first_stop(text, self.asked, at):
+            text, seen, how = text[:hit[0]], text, "cut"
+        elif how == "grows":
+            text = held_back(text, self.asked, at)
+        E = self.eng.E
+        r, _, parts = sections(E, text, how, self.think, E.thinks(self.think), self.tools, self.calls, seen, self.edges)
+        res, have = [], dict.fromkeys(self.sent, 0)
+        for k, v in [("reasoning_content", r), *parts]:
+            old, have[k] = have[k], have[k] + (1 if k == "tool_calls" else len(v))
+            if have[k] > self.sent[k]:
+                if k == "tool_calls":
+                    v = {"index": old, "id": f"call_{uuid.uuid4().hex[:24]}", "type": "function",
+                         "function": {"name": v["function"]["name"], "arguments": tool_calls.arguments_text(v)}}
+                else:
+                    v = v[max(0, self.sent[k] - old):]
+                res.append((k, v))
+                self.sent[k] = have[k]
         return res
 
 
@@ -2669,8 +2767,11 @@ class Handler(BaseHTTPRequestHandler):
     api_key = None
     resp_store = responses_api.Store(256)  # --responses-store: stored responses (previous_response_id, GET /v1/responses/{id})
     strict_tools = False  # --responses-strict-tools: a tool type /v1/responses cannot hand the model is a 400, not skipped
+    dev_mode = False  # --server-dev-mode: /v1/stbl/stats and /v1/stbl/turn, else paths that are not there
     slot_dir = None  # --slot-save-path: where POST /slots/{id}?action=save / restore keep conversations
-    trim = None  # malloc_trim, called after each POST (give_back)
+    trim = None  # malloc_trim (give_back), called at the end of each POST that worked
+    worked = False  # this POST had the engine and did something with it: a turn (also one cut short or failed), a conversation
+    #                 dropped or saved, a save read (also one that cannot be restored)
     slow = None  # stblarge serve's line when the model's copies are not read (on /health)
     loopback = False  # --host is a loopback address (cross_site: the Host a request names is checked)
     allow_hosts = frozenset()  # --allow-host: Host values taken on a loopback --host besides localhost and IP addresses
@@ -2775,7 +2876,7 @@ class Handler(BaseHTTPRequestHandler):
                                                                     "owned_by": "stblarge", "max_model_len": self.eng.max_len()} for x in names()]})
         if path == "/metrics":
             return self.reply(200, self.metrics(), "text/plain; version=0.0.4")
-        if path == "/v1/stbl/stats":
+        if path == "/v1/stbl/stats" and self.dev_mode:
             with self.eng.shared():
                 return self.reply(200, self.eng.stats())
         if path.startswith("/v1/responses/"):  # a stored response
@@ -2815,10 +2916,11 @@ class Handler(BaseHTTPRequestHandler):
                        for n, t, h, v in rows) + e.mets.text(MODEL)
 
     def do_POST(self):
+        self.worked = False  # a Handler serves every request of its connection
         try:
             self.take_post()
         finally:
-            if self.trim:
+            if self.trim and self.worked:
                 self.trim(0)
 
     def take_post(self):
@@ -2859,7 +2961,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.answered(self.tokenize, req, path)
         if path.startswith("/slots/"):
             return self.slots(path[len("/slots/"):], req)
-        if path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses", "/v1/stbl/turn", "/v1/stbl/drop"):
+        if path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses", "/v1/stbl/drop", *(("/v1/stbl/turn",) if self.dev_mode else ())):
             return self.fail(404, "not found")
         if path in ("/v1/chat/completions", "/v1/messages") and not isinstance(req.get("messages"), list):
             return self.fail(400, "messages required")
@@ -2904,6 +3006,7 @@ class Handler(BaseHTTPRequestHandler):
         waits for the engine, not for the stream's thread)."""
         if not self.alive():
             return log(f"{sid}: the client left before its turn")
+        self.worked = True
         eng.counters["requests"] += 1
         eng.last_sid = None
         eng.mets.observe("request_queue_time_seconds", time.time() - t_arr)
@@ -2911,7 +3014,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/v1/stbl/drop":
                 eng.hold(sid)
-                return self.reply(200, {"dropped": eng.drop(sid)})
+                self.worked = eng.drop(sid)
+                return self.reply(200, {"dropped": self.worked})
             if path == "/v1/stbl/turn":
                 sess = eng.session(sid, bool(req.get("new")))
                 eng.switch_to(sess)
@@ -2966,8 +3070,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def slots(self, sid, req):
         """POST /slots/{id}?action=save | restore | erase, as llama.cpp server's (its slot is a conversation id here):
-        save {"filename"}: conversation id's engine state and tokens to files in --slot-save-path (session_files.py, the terminal
-        chat's /save format); restore {"filename"}: they become conversation id's (a request with that conversation_id, or
+        save {"filename"}: conversation id's engine state, its checkpoint's and their tokens to files in --slot-save-path
+        (session_files.py, the terminal chat's /save format); restore {"filename"}: they become conversation id's (a request with that conversation_id, or
         whose prompt starts with its tokens, goes on from there); erase: the conversation is dropped from memory."""
         from urllib.parse import parse_qs, urlsplit
         eng, action = self.eng, (parse_qs(urlsplit(self.path).query).get("action") or [None])[0]
@@ -2978,7 +3082,7 @@ class Handler(BaseHTTPRequestHandler):
                 eng.hold(sid)
                 s = eng.store.get(sid)
                 n = len(s.hist) if s is not None else 0
-                eng.drop(sid)
+                self.worked = eng.drop(sid)
             return self.reply(200, {"id_slot": sid, "n_erased": n})
         if not self.slot_dir:
             return self.fail(501, "This server does not support slots action (start it with --slot-save-path DIR)")
@@ -2991,9 +3095,10 @@ class Handler(BaseHTTPRequestHandler):
             eng.hold(sid)
             if action == "save":
                 sess = eng.store.get(sid)
-                if sess is None or not sess.turns or (eng.cur is not sess and sess.state is None):
+                if sess is None or not sess.turns or (eng.cur is not sess and sess.state is None and not sess.disk):
                     return self.fail(404, f"no conversation {sid!r} with an engine state to save: send a request with this conversation_id "
                                           "first")
+                self.worked = True
                 try:
                     n, nb = session_files.save(eng, sess, base, {"messages": sess.msgs or [], "settings": {}})
                 except Exception as e:  # noqa: BLE001
@@ -3003,9 +3108,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self.fail(500, f"cannot save {req['filename']!r}: {getattr(e, 'strerror', None) or e}")
                 return self.reply(200, {"id_slot": sid, "filename": req["filename"], "n_saved": n, "n_written": nb,
                                         "timings": {"save_ms": round((time.time() - t0) * 1000, 3)}})
+            self.worked = True
             try:
                 data, sess, why = session_files.load(eng, base, Session, sid)
             except OSError as e:
+                self.worked = False
                 return self.fail(404, f"cannot restore {req['filename']!r}: {e.strerror or e}")
             except (ValueError, KeyError) as e:
                 return self.fail(400, f"cannot restore {req['filename']!r}: {e}")
@@ -3015,7 +3122,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.fail(400, f"cannot restore {req['filename']!r}: {why}{RESTORE_NEXT.get(why, '')}")
             if "state_sha256" not in (data.get("session") or {}):
                 log(f"slot restore: {base}.state has no checksum (saved before saves were checked): restored as it is")
-            return self.reply(200, {"id_slot": sid, "filename": req["filename"], "n_restored": len(sess.hist), "n_read": int(sess.state.nbytes),
+            if why:  # one of its two states left out
+                log(f"slot restore: {base}.state: {why}")
+            return self.reply(200, {"id_slot": sid, "filename": req["filename"], "n_restored": len(sess.hist) or len(sess.ckpt_ids),
+                                    "n_read": sum(int(b.nbytes) for b in (sess.state, sess.ckpt) if b is not None),
                                     "timings": {"restore_ms": round((time.time() - t0) * 1000, 3)}})
 
     def answered(self, fn, *a):
@@ -3031,9 +3141,9 @@ class Handler(BaseHTTPRequestHandler):
         refusals, anthropic_format's), counted (an image: its placeholders)."""
         e = self.eng
         msgs, tools = from_anthropic(req, model_registry.vision_module(CKPT) is not None)
-        _, think = anthropic_request(e, req)
+        opts, think = anthropic_request(e, req)
         anthropic_format(req)
-        M = e.with_tools(e.placed(msgs), tools)[0]
+        M = e.with_tools(e.placed(msgs), prompt_tools({"tools": tools, **opts}))[0]
         imgs = e.images_of(M)
         text = e.enc(M, think)
         e.check_text(text, ctx=False)
@@ -3052,7 +3162,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/v1/messages/count_tokens":
             return self.count_tokens(req)
         if isinstance(req.get("messages"), list):
-            M, think = e.with_tools(e.placed(req["messages"]), req.get("tools") or None)[0], e.think_of(req)
+            M, think = e.with_tools(e.placed(req["messages"]), prompt_tools(req))[0], e.think_of(req)
             imgs = e.images_of(M)
             text = e.enc(M, think)
             e.check_text(text, ctx=False)
@@ -3185,32 +3295,28 @@ class Handler(BaseHTTPRequestHandler):
         def chunk(delta, finish=None, **more):
             return {**base, "choices": [{"index": i, "delta": delta, "finish_reason": finish, **more}]}
         if stream:
-            stopper = Stopper.of(req, eng.tok)
-            sm = Streamer(eng, think, tools, calls, stopper.strings if stopper else (), stopper.ids if stopper else (), edges=True)
+            sm = Streamer(eng, think, tools, calls, eng.stopper_of(req, think), edges=True)
+
+            def send(ds):
+                for k, v in ds:
+                    if not (forced and k == "content"):  # a forced call's JSON comes as the call, at the end
+                        self.sse(chunk({"tool_calls": [v]} if k == "tool_calls" else reasoning_both(k, v)))
 
             def emit(out):
                 if sm.first:  # the session is known once the prompt is in: the conversation the request went on with
                     sm.first, base["conversation_id"] = False, eng.last_sid
                     self.sse(chunk({"role": "assistant", "content": ""}))
-                for k, v in sm.deltas(out):
-                    if not (forced and k == "content"):  # a forced call's JSON comes as the call, at the end
-                        self.sse(chunk(reasoning_both(k, v)))
-                for tc in sm.tool_deltas(out):
-                    self.sse(chunk({"tool_calls": [tc]}))
+                send(sm.deltas(out))
                 ch = eng.last_choice
                 if ch is not None and ch.k is not None and len(ch.lp) > lp_sent[0]:  # the log probabilities of the new tokens
                     self.sse(chunk({}, logprobs={"content": logprob_entries(eng.tok, ch.lp[lp_sent[0]:])}))
                     lp_sent[0] = len(ch.lp)
         out, st = eng.chat(req, sid, emit, given, self.alive)
         lp = eng.last_choice.lp if eng.last_choice is not None and eng.last_choice.k is not None else None
-        msg = eng.parse(out, think, tools, calls, st["stop_reason"])
-        if forced:  # the JSON reply read as the calls (none when it was cut short)
-            msg["tool_calls"] = gen_opts.forced_calls(msg.get("content") or "", forced[1])
-            for j, c in enumerate(msg["tool_calls"]):
-                c["id"], c["index"] = f"call_{uuid.uuid4().hex[:24]}", j
-            if msg["tool_calls"]:
-                msg["content"] = ""
-        finish = "tool_calls" if msg.get("tool_calls") else ("stop" if st["eos"] or st["stop_reason"] is not None else "length")
+        msg = eng.parse(out, think, tools, calls, st["stop_reason"], eng.stops_after(req, think))
+        if forced:
+            read_forced(msg, forced)
+        finish = finish_of(st, msg["tool_calls"])
         log(f"{st['conversation_id']} {st['how']}: {json.dumps(st)}")
         if req.get("stbl_ids"):
             st = {**st, "ids": out}
@@ -3222,13 +3328,9 @@ class Handler(BaseHTTPRequestHandler):
                 m["tool_calls"] = msg["tool_calls"]
             return {"index": i, "message": m, "logprobs": {"content": logprob_entries(eng.tok, lp)} if lp is not None else None,
                     "finish_reason": finish, "stop_reason": st["stop_reason"]}, st
-        for k, v in sm.deltas(out + ([] if out[-1] in eng.eos_ids else [eng.eos])):  # what was held back, now final
-            if not (forced and k == "content"):
-                self.sse(chunk(reasoning_both(k, v)))
-        if forced and not msg["tool_calls"] and msg.get("content"):  # cut short: the JSON so far, as content
-            self.sse(chunk({"content": msg["content"]}))
-        for tc in sm.final_tool_deltas(msg):
-            self.sse(chunk({"tool_calls": [tc]}))
+        send(sm.deltas(out, final=True))  # what was held back
+        if forced:
+            send([("tool_calls", {k: c[k] for k in ("index", "id", "type", "function")}) for c in msg["tool_calls"]])
         self.sse({**chunk({}, finish, stop_reason=st["stop_reason"]), "stbl": st})
         return None, st
 
@@ -3248,7 +3350,7 @@ class Handler(BaseHTTPRequestHandler):
             return t[:t.index(hit)] if isinstance(hit, str) and hit in t else t
         if stream:
             def emit(out, final=False):
-                t = text(out) if final else Streamer.hold(text(out), stops)  # an unfinished character or stop string waits
+                t = text(out) if final else held_back(text(out), stops)  # an unfinished character or stop string waits
                 if len(t) > sent[0]:
                     self.sse({**base, "choices": [{"index": 0, "text": t[sent[0]:], "logprobs": None, "finish_reason": None}]})
                     sent[0] = len(t)
@@ -3312,18 +3414,17 @@ class Handler(BaseHTTPRequestHandler):
                 self.event("content_block_stop", {"type": "content_block_stop", "index": cur[1]})
                 cur[0] = None
         if stream:
-            stopper = Stopper.of(creq, eng.tok)
-            sm = Streamer(eng, think, tools, calls_on, stopper.strings if stopper else (), edges=True)
+            sm = Streamer(eng, think, tools, calls_on, eng.stopper_of(creq, think), edges=True)
 
-            def emit(out):
+            def emit(out, final=False):
                 if sm.first:
                     sm.first = False
                     n, cached = getattr(eng, "turn_prompt", (0, 0))
                     self.event("message_start", {"type": "message_start", "message": {**head, "content": [], "stop_reason": None,
                                                                                      "stop_sequence": None, "usage": {"input_tokens": n - cached,
                                                                                                                       "cache_read_input_tokens": cached, "output_tokens": len(out)}}})
-                for k, v in sm.deltas(out):
-                    if forced and k == "content":  # a forced call's JSON comes as the tool_use block
+                for k, v in sm.deltas(out, final):
+                    if k == "tool_calls" or forced and k == "content":  # the calls come at the end, a forced one's JSON as the tool_use block
                         continue
                     block, delta, field = kinds[k]
                     if cur[0] != block:
@@ -3333,7 +3434,7 @@ class Handler(BaseHTTPRequestHandler):
                                                            "content_block": {"type": block, field: "", **({"signature": ""} if block == "thinking" else {})}})
                     self.event("content_block_delta", {"type": "content_block_delta", "index": cur[1], "delta": {"type": delta, field: v}})
         out, st = eng.chat(creq, sid, emit, given, self.alive)
-        msg = eng.parse(out, think, tools, calls_on, st["stop_reason"])
+        msg = eng.parse(out, think, tools, calls_on, st["stop_reason"], eng.stops_after(creq, think))
         if forced:
             read_forced(msg, forced)
         log(f"{sid} messages {st['how']}: {json.dumps(st)}")
@@ -3347,7 +3448,8 @@ class Handler(BaseHTTPRequestHandler):
         if opts.get("parallel_tool_calls") is False:
             calls = calls[:1]  # disable_parallel_tool_use: at most one
         seq = st["stop_reason"] if isinstance(st["stop_reason"], str) else None
-        stop = "tool_use" if calls else ("stop_sequence" if seq is not None else "end_turn" if st["eos"] else "max_tokens")
+        # a stop token (stop_token_ids, not in this API) is the request's own stop too: "stop_sequence", with no string to name
+        stop = {"length": "max_tokens", "tool_calls": "tool_use"}.get(finish_of(st, calls), "stop_sequence" if st["stop_reason"] is not None else "end_turn")
         usage = {"input_tokens": st["prompt_tokens"] - st["cached_tokens"], "cache_read_input_tokens": st["cached_tokens"],
                  "output_tokens": st["gen_tokens"]}  # Anthropic counts cache reads apart from input_tokens
         if "lenient_tokens" in st:
@@ -3356,13 +3458,7 @@ class Handler(BaseHTTPRequestHandler):
             content = ([{"type": "thinking", "thinking": msg["reasoning_content"], "signature": ""}] if msg.get("reasoning_content") else []) + \
                       ([{"type": "text", "text": msg["content"]}] if msg.get("content") else []) + calls
             return self.reply(200, {**head, "content": content, "stop_reason": stop, "stop_sequence": seq, "usage": usage, "stbl": st})
-        emit(out + ([] if out[-1] in eng.eos_ids else [eng.eos]))  # what was held back, now final
-        if forced and not calls and msg.get("content"):  # cut short: the JSON so far, as text
-            sm.first = False
-            close()
-            cur[0], cur[1] = "text", cur[1] + 1
-            self.event("content_block_start", {"type": "content_block_start", "index": cur[1], "content_block": {"type": "text", "text": ""}})
-            self.event("content_block_delta", {"type": "content_block_delta", "index": cur[1], "delta": {"type": "text_delta", "text": msg["content"]}})
+        emit(out, final=True)  # what was held back
         close()
         for c in calls:
             cur[1] += 1
@@ -3486,6 +3582,9 @@ def main(prepare=None):
     ap.add_argument("--slot-save-path", metavar="DIR",
                     help="POST /slots/{conversation id}?action=save / restore {\"filename\": NAME} keep a conversation's engine "
                          "state in DIR (llama.cpp server's option; default: off)")
+    ap.add_argument("--server-dev-mode", action="store_true",
+                    help="for tests: also answer GET /v1/stbl/stats and POST /v1/stbl/turn (token ids fed to a conversation as they are); "
+                         "not for a server others can reach (default: off, both are a 404)")
     ap.add_argument("--api-key", help="require this key (Authorization: Bearer KEY, or x-api-key) on every endpoint but /health")
     ap.add_argument("--parallel", type=int, default=1, metavar="N",
                     help="requests served at once (default 1: one at a time). N > 1 (at most 64): N sequence slots of --ctx positions each, "
@@ -3536,7 +3635,7 @@ def main(prepare=None):
     Handler.allow_hosts = frozenset(h.strip().lower() for h in a.allow_host)
     Handler.max_body, Handler.max_n, Handler.timeout = a.max_body_mib and int(a.max_body_mib * (1 << 20)), a.max_n, a.socket_timeout_s or None
     Handler.resp_store, Handler.strict_tools = responses_api.Store(a.responses_store), a.responses_strict_tools
-    Handler.slot_dir = a.slot_save_path
+    Handler.slot_dir, Handler.dev_mode = a.slot_save_path, a.server_dev_mode
     a.lib = backends.choose(a.lib, a.backend, a.model)
     engine = run.check_lib(a.lib, a.backend)  # before the port opens and anything is fetched
     a.open_entry = backends.open_entry(a.lib, a.backend, engine, a.reserve, a.mode, ctx=a.ctx, session_budget=a.session_budget_gib)
@@ -3545,6 +3644,8 @@ def main(prepare=None):
     os.environ.setdefault("STBL_CACHE_RESERVE_GIB", str(a.session_budget_gib))  # the saved sessions live in host memory
     run.raise_memlock()  # before any thread (stblarge serve: done already)
     Handler.trim = give_back()  # after noswap, which may run this process again
+    if a.server_dev_mode:
+        log("--server-dev-mode: the test endpoints /v1/stbl/stats and /v1/stbl/turn answer; do not use it on a server others can reach")
     try:  # before the load: a port in use costs no memory
         httpd = ThreadingHTTPServer((a.host, a.port), Handler)
     except OSError as e:

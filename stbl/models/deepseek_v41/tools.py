@@ -1,77 +1,51 @@
 """DeepSeek-V4.1's completions: reasoning, content and DSML tool calls, by the checkpoint's own parser
 (encoding.parse_message_from_completion_text).
 
-stream_calls reads the calls of a growing completion by the parser's own rules (parse_tool_calls: its tags, its two patterns,
-">\\n" between tags), a call once the tag after its name has begun, a parameter once its closing tag has. The parser gives a
-call's arguments as text: each parameter "key": value, a string one as JSON, another as the model wrote it; serve streams them
-as JSON, so a parameter is streamed only while its JSON is that text (else the rest comes with the final message), and a
-completion the parser would refuse (a duplicate parameter, a malformed tag) streams nothing more."""
+A call that is not finished, or that the parser refuses, is not to take the others with it: call_at finds where each one ends by
+the parser's own rules (parse_tool_calls: its tags, ">\\n" between them) and gives it to the parser alone."""
 
-import json
 import re
+
+import tool_calls
 
 
 class Tools:
     def __init__(self, chat):
         self.E = chat.E
-        self.stops = [f"\n\n<{self.E.dsml_token}{self.E.tool_calls_block_name}"]  # where the tool calls block starts
+        E = self.E
+        self.stops = [f"\n\n<{E.dsml_token}{E.tool_calls_block_name}"]  # where the tool calls block starts
+        self.opens, self.sure = self.stops[0], "\n\n<"
+        call, par = (getattr(E, n, "") for n in ("tool_call_tag_name", "tool_parameter_tag_name"))
+        if not call:  # (an encoder that does not name its tags: its parser reads the reply as a whole)
+            self.call_at = None
+        self.call_o, self.call_c, self.block_c = f"<{E.dsml_token}{call}", f"</{E.dsml_token}{call}>", f"</{E.dsml_token}{E.tool_calls_block_name}>"
+        self.par_c, par_o = f"</{E.dsml_token}{par}>", re.escape(f"<{E.dsml_token}{par}")
+        self.tag, self.par = re.compile(f"{par_o}|{re.escape(self.call_c)}"), re.compile(f'({par_o} name="[^"\\n]*" string="(?:true|false)">)|{re.escape(self.par_c)}')
 
     def parse(self, text, thinking_mode):
         return self.E.parse_message_from_completion_text(text, (thinking_mode or "chat").partition(":")[0])
 
-    def stream_calls(self, text, tools=None):
-        """[{"name", "params": [(key, value)], "closed"}] of a growing completion (after its thinking, when closed)."""
-        E = self.E
-        if not all(hasattr(E, n) for n in ("tool_call_tag_name", "tool_parameter_tag_name", "_split_tool_name")):
-            return None
-        text = text.partition(E.thinking_end_token)[2] if E.thinking_end_token in text else text
-        i = text.find(self.stops[0])
-        if i < 0:
-            return []
-        d = E.dsml_token
-        call_o, call_c = f"<{d}{E.tool_call_tag_name}", f"</{d}{E.tool_call_tag_name}"
-        par_o, par_c = f"<{d}{E.tool_parameter_tag_name}", f"/{d}{E.tool_parameter_tag_name}"
+    def call_at(self, text, i, tools, over):
+        """tool_calls.read's: the block's tag, then the calls, each after a new line, then its closing tag."""
+        at = tool_calls.follows(text, i, self.opens, ">\n", self.call_o, ' name="')
+        if at is None or at < 0:
+            return None if at is None else False
+        return tool_calls.block(text, i + len(self.opens) + 2, self._call, self.call_o, self.block_c, "\n")
 
-        def next_tag(at, tags):  # (position, tag) of the first of tags from at; (-1, None) for none yet
-            found = [(p, t) for t in tags for p in [text.find(t, at)] if p >= 0]
-            return min(found) if found else (-1, None)
-        calls, at = [], i + len(self.stops[0])
-        while True:
-            j = text.find(call_o, at)
-            if j < 0 or text[at:j] != ">\n":  # the block's end, not there yet or malformed
-                return calls
-            at = j + len(call_o)
-            k, tag = next_tag(at, (par_o, call_c))
-            name = re.findall(r'^\s*name="(.*?)">\n$', text[at:k], flags=re.DOTALL) if k >= 0 else []
-            if len(name) != 1:
-                return calls
-            try:
-                name = E._split_tool_name(name[0])[1]
-            except AssertionError:
-                return calls
-            call = {"name": name, "params": [], "closed": False}
-            calls.append(call)
-            at = k + len(tag)
-            while tag == par_o:
-                q = text.find(par_c, at)
-                if q < 0:
-                    return calls
-                kv = re.findall(r'^ name="(.*?)" string="(true|false)">(.*?)<$', text[at:q], flags=re.DOTALL)
-                if len(kv) != 1 or kv[0][0] in dict(call["params"]):
-                    return calls
-                key, is_str, v = kv[0]
-                if is_str == "false":
-                    try:
-                        val = json.loads(v)
-                    except ValueError:
-                        return calls
-                    if json.dumps(val, ensure_ascii=False) != v:  # not its JSON as written: the rest with the final message
-                        return calls
-                    v = val
-                call["params"].append((key, v))
-                at = q + len(par_c)
-                k, tag = next_tag(at, (par_o, call_c))
-                if k < 0 or text[at:k] != ">\n":
-                    return calls
-                at = k + len(tag)
-            call["closed"] = True
+    def _call(self, text, at):
+        """The call that starts with the tag at text[at], as the parser reads it."""
+        E, m, odd = self.E, self.tag.search(text, at + len(self.call_o)), False
+        while m and m[0] != self.call_c:  # a parameter: its value is all up to its closing tag, unless one is written in it
+            first = text.find(self.par_c, m.end())
+            end = first + len(self.par_c) if first >= 0 else None
+            if first >= 0 and text.find(self.call_o + ' name="', m.end(), first) >= 0:  # a call is written in it
+                end = tool_calls.closing(text, m.end(), self.par)
+                odd |= end != first + len(self.par_c)
+            m = self.tag.search(text, end) if end else None
+        if not m or odd:
+            return m and (m.end(), None)
+        try:
+            got = E.parse_message_from_completion_text(f"{self.opens}>\n{text[at:m.end()]}\n{self.block_c}{E.eos_token}", "chat")["tool_calls"]
+        except Exception:  # noqa: BLE001  (the parser's own refusal)
+            got = []
+        return m.end(), got[0] if len(got) == 1 and got[0]["function"]["name"] else None

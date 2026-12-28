@@ -398,10 +398,12 @@ class Printer:
     def grey(self, s):
         return f"{GREY}{s}{RESET}" if self.tty else s
 
-    def emit(self, out):
+    def emit(self, out, final=False):
         if self.t_first is None:
             self.t_first = time.monotonic()
-        for k, v in self.sm.deltas(out):
+        for k, v in self.sm.deltas(out, final):
+            if k == "tool_calls":  # (no tools here: a call is not shown)
+                continue
             if k == "reasoning_content":
                 if self.hide:
                     continue
@@ -485,7 +487,7 @@ class Chat:
         self.rl = None
         self.pics = Pictures(ckpt, getattr(a, "no_images", None))
         self.extra = list(getattr(a, "image", None) or [])  # --image's parts: with the first message sent
-        self.startup = getattr(a, "startup_s", None)  # the load's seconds (cli.py), for --verbose's line after the first answer
+        self.load_s = getattr(a, "load_s", None)  # the load's seconds (cli.py), for --verbose's line after the first answer
 
     # ---- one turn
     def request(self, cap):
@@ -536,7 +538,7 @@ class Chat:
                 say(f"{e}" + (" (the conversation is fed again with the next message)" if stop else ""))
                 return False
         self.extra = []
-        pr.emit(out + ([] if out[-1] in eng.eos_ids else [eng.eos]))  # what was held back, now final
+        pr.emit(out, final=True)  # what was held back
         msg = eng.parse(out, think)
         print(flush=True)
         self.pos = st["pos"]
@@ -546,7 +548,7 @@ class Chat:
             say(self.stats(st, pr, t0, stop))
         elif stop is not None and stop.t is not None:
             say(f"stopped (Ctrl+C) after {st['gen_tokens']} tokens")
-        self.startup = None
+        self.load_s = None
         self.msgs.append({"role": "assistant", "content": msg.get("content") or "", **({"reasoning_content": msg["reasoning_content"]}
                                                                                         if msg.get("reasoning_content") else {})})
         if stop is not None and self.pos >= 0.9 * eng.max_len():
@@ -555,16 +557,16 @@ class Chat:
         return True
 
     def stats(self, st, pr, t0, stop):
-        """--verbose's line: the time to the first token, prefill and generation speeds, tokens per verify forward; after the
-        first answer the startup time before them, which none of them counts."""
+        """--verbose's line: the setup time (what the request took besides feeding tokens, st["setup_s"]; with the first answer
+        the load too), which the speeds do not count, the time to the first token (without the load), prefill and generation
+        speeds, tokens per verify forward."""
         pf = st["prefill_tokens"] / st["prefill_s"] if st["prefill_s"] else 0.0
         per = (st["gen_tokens"] - 1) / st["passes"] if st["passes"] else 0.0
-        line = (f"first token after {(pr.t_first or time.monotonic()) - t0:.2f} s; prefill {st['prefill_tokens']} tokens in "
+        line = (f"setup {(self.load_s or 0.0) + st['setup_s']:.1f} s; "
+                f"first token after {(pr.t_first or time.monotonic()) - t0:.2f} s; prefill {st['prefill_tokens']} tokens in "
                 f"{st['prefill_s']:.2f} s ({pf:.1f} tok/s, {st['how']}); generation {st['gen_tokens']} tokens at "
                 f"{st['decode_tok_s'] or 0:.2f} tok/s, {per:.2f} tokens per verify forward ({st['passes']} forwards); "
                 f"context {st['pos']} of {self.eng.max_len()}")
-        if self.startup is not None:
-            line = f"startup {self.startup:.1f} s (not counted in the speeds); " + line
         if "lenient_tokens" in st:
             line += f"; {st['lenient_tokens']} tokens accepted leniently (accept {st['draft_accept_ratio']:g})"
         if st.get("context_shift"):
@@ -774,7 +776,11 @@ class Chat:
         if not NAME_RX.fullmatch(name or ""):
             return print("Usage:\n  /save <name>   (letters, digits, '.', '_', '-')")
         eng, d = self.eng, self.chats_dir()
-        n, _ = session_files.save(eng, eng.store.get(self.sid), os.path.join(d, name), {"messages": self.msgs, "settings": self.s})
+        sess = eng.store.get(self.sid)
+        if sess is not None and not sess.turns and (sess.ckpt is not None or sess.ckpt_disk):
+            # /load read its checkpoint alone (session_files.load), and no answer since: a save would have no state, the file it came from has
+            return print(f"Couldn't save session '{name}': only a part of the loaded session was read, for want of memory. Send a message, then save it.")
+        n, _ = session_files.save(eng, sess, os.path.join(d, name), {"messages": self.msgs, "settings": self.s})
         print(f"Saved session '{name}' ({len(self.msgs)} messages, {n} tokens) in {d}")
 
     def load(self, name):
@@ -791,7 +797,7 @@ class Chat:
         self.new_sid()
         self.msgs = data["messages"]
         self.s.update({k: v for k, v in data["settings"].items() if k in self.s and k not in ("verbose", "hidethinking")})
-        self.pos, how = (len(sess.hist), "it goes on from its saved state") if sess else (0, "the whole conversation is fed with the next message")
+        self.pos, how = (len(sess.hist) or len(sess.ckpt_ids), "it goes on from its saved state") if sess else (0, "the whole conversation is fed with the next message")
         if why == "saved by another engine build":
             how = "saved by another engine build: " + how
         print(f"Loaded session '{name}' ({len(self.msgs)} messages, {self.pos} tokens): {how}")

@@ -67,6 +67,18 @@ def _normalize_media(msgs):
     return msgs if out is None else out
 
 
+def _tool(tool):
+    """A request's tool as deepseek-recipe, the conversion library DeepSeek publishes, writes one in the prompt: its name, description
+    and parameters, in this order; "" for no description, {} for no parameters; no other field (a client's "strict", say). A
+    "namespace" stays: encoding.py reads it into the name and the description, and does not write it."""
+    f = tool.get("function") if isinstance(tool, dict) else None
+    if not isinstance(f, dict):
+        return tool
+    desc, params = f.get("description"), f.get("parameters")
+    return {**tool, "function": {"name": f["name"], "description": "" if desc is None else desc, "parameters": {} if params is None else params,
+                                 **({"namespace": f["namespace"]} if "namespace" in f else {})}}
+
+
 def mode_of(thinking_mode):
     """(encode_messages' thinking_mode, its reasoning_effort or None) of the engine's thinking_mode."""
     mode, sep, eff = (thinking_mode or "chat").partition(":")
@@ -119,7 +131,10 @@ class Chat:
                 spans = [s for s in getattr(p, "special_spans", ()) if s[1] > cut]
                 if [p[a:b] for a, b in spans] != list(tail) or spans[0][0] != cut:
                     return None  # not the template's own markers
-                return self.prompt_ids(p)[:-len(tail)]
+                # A later user message or tool result is written into the same block, after a blank line: the block's last token then
+                # takes the newlines in (">" "\n\n" is one token), so the history ends one token before it, not after an image's marker.
+                more = head == (asst,) and max((s[1] for s in getattr(p, "special_spans", ()) if s[1] <= cut), default=0) < cut
+                return self.prompt_ids(p)[:-len(tail) - more]
         return None
 
     def _prefix_ids(self, msgs, thinking_mode="chat"):
@@ -141,7 +156,7 @@ class Chat:
 
     def encode(self, msgs, thinking_mode="chat"):
         mode, eff = self._mode(thinking_mode)
-        msgs = _normalize_media(msgs)
+        msgs = [{**m, "tools": [_tool(t) for t in m["tools"]]} if m.get("tools") else m for m in _normalize_media(msgs)]
         return self.E.encode_messages(msgs, thinking_mode=mode, **({"reasoning_effort": eff} if eff is not None else {}))
 
     def history(self, msgs, thinking_mode="chat"):

@@ -211,9 +211,9 @@ def make_conc(ckpt, slots, sgpu=False, max_queue=0, model=None, lib=None, ctx=40
 class Server:
     """serve's HTTP handler on eng (a Handler class of its own, so servers of earlier scenarios keep theirs)."""
 
-    def __init__(self, eng):
+    def __init__(self, eng, dev=False):  # dev: --server-dev-mode
         import serve
-        H = type("H", (serve.Handler,), {"eng": eng})
+        H = type("H", (serve.Handler,), {"eng": eng, "dev_mode": dev})
         self.httpd = serve.ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.httpd.daemon_threads = True
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
@@ -302,6 +302,8 @@ def requests_set():
          ("tools_auto_stream", "/v1/chat/completions", {"messages": u("weather?"), "tools": ts.TOOLS, "max_tokens": 50}, True, None),
          ("logprobs", "/v1/chat/completions", {"messages": u("count"), "max_tokens": 30, "logprobs": True, "top_logprobs": 3}, False, None),
          ("stop", "/v1/chat/completions", {"messages": u("say e"), "max_tokens": 60, "stop": ["e"]}, True, None),
+         ("stop_thinking", "/v1/chat/completions", {"messages": u("think of e"), "max_tokens": 160, "stop": ["e"], "thinking_budget": 12,
+                                                    "chat_template_kwargs": {"enable_thinking": True}}, True, None),
          ("system_prefix", "/v1/chat/completions", {"messages": [SYS] + u("short one"), "max_tokens": 45}, False, None),
          ("too_long_400", "/v1/chat/completions", {"messages": u("y" * 5000), "max_tokens": 10}, False, None),
          ("leaves", "/v1/chat/completions", {"messages": u("a long answer please"), "max_tokens": 400}, True, 0.15),
@@ -349,7 +351,7 @@ def second_wave(first_res, reqs, eng_for_parse):
     out = []
     for name, path, body, stream, close_after in reqs:
         if path != "/v1/chat/completions" or name in ("too_long_400", "leaves", "n2_sampled", "tools_required", "conv_a1", "conv_a2",
-                                                      "json_schema", "logprobs", "stop", "lenient"):
+                                                      "json_schema", "logprobs", "stop", "stop_thinking", "lenient"):
             continue
         r = first_res.get(name)
         if not r or r[0] != "ids" or not r[1] or r[1][0] is None:
@@ -1132,7 +1134,7 @@ def features(ckpt, patch=None):
     stack = contextlib.ExitStack()
     if patch:
         patch(stack, eng)
-    srv = Server(eng)
+    srv = Server(eng, dev=True)
     H = srv.httpd.RequestHandlerClass
     H.slot_dir = tempfile.mkdtemp(prefix="stbl-test-conc-slots-")
     H.resp_store = serve.responses_api.Store(16)
@@ -1145,7 +1147,7 @@ def features(ckpt, patch=None):
         for r in reqs:
             e = ts.make_engine(ckpt)
             e.fake.leaf_every = 2
-            s1 = Server(e)
+            s1 = Server(e, dev=True)
             try:
                 ref[r[0]] = one_any(s1.port, r)
             finally:
@@ -1169,8 +1171,11 @@ def features(ckpt, patch=None):
         out["features.stats"] = (st.get("parallel") == 3 and len(st.get("slots", [])) == 3 and "pos" not in st and "message_checkpoints" in st
                                  and "rss_gib" in st, f"parallel {st.get('parallel')}, slots {len(st.get('slots', []))}, "
                                  f"message checkpoints {st.get('message_checkpoints')}, saved {st.get('message_checkpoints_saved')}")
+        ids, held = [s.sid for s in eng.slot_sess if s], [x["session"] for x in st["slots"]]
+        out["features.stats_names_none"] = (bool(ids) and held == [s is not None for s in eng.slot_sess] and not any(i in json.dumps(st) for i in ids),
+                                            f"{len(ids)} conversations in the slots; the stats say {held}")
         out.update(marks_two(ckpt, srv.port, logs))
-        out.update(slots_conc(ckpt, eng, srv.port))
+        out.update(slots_conc(ckpt, eng, srv.port, H.slot_dir))
         out.update(responses_chains(ckpt, srv.port))
         out.update(marks_trim(eng))
     finally:
@@ -1214,7 +1219,7 @@ def marks_two(ckpt, port, logs):
                                           f"turns by how {hows}; outputs equal to the whole prompt alone {got == want}")}
 
 
-def slots_conc(ckpt, eng, port):
+def slots_conc(ckpt, eng, port, slot_dir):
     """/slots on a server with 3 slots while other requests run: c1 (two turns) saved from the slot it is idle in, erased, restored as
     c2, which goes on as the never-saved conversation does; a save of c3 sent while c3's turn runs waits for it (the whole turn saved)."""
     u = lambda t: {"role": "user", "content": t}  # noqa: E731
@@ -1252,6 +1257,23 @@ def slots_conc(ckpt, eng, port):
         t.result(timeout=TIMEOUT)
     s3 = json.loads(s3)
     h3 = len(eng.store.get("c3").hist)
+    # its checkpoint too: a next question without the answer's reasoning, on a new engine and a conversation never saved
+    think = {"max_tokens": 20, "thinking_mode": "thinking", "stbl_ids": True}
+    k1 = [SYS, u("think first")]
+    k2 = k1 + [{"role": "assistant", "content": "an answer"}, u("and then?")]
+    http(port, "/v1/chat/completions", {"messages": k1, "conversation_id": "k1", **think})
+    n_ck, both = len(eng.store.get("k1").ckpt_ids), json.loads(http(port, "/slots/k1?action=save", {"filename": "k"})[1])
+    e2, never = make_conc(ckpt, 2), ts.make_engine(ckpt)
+    s2 = Server(e2)
+    s2.httpd.RequestHandlerClass.slot_dir = slot_dir
+    try:
+        ck, _ = http(s2.port, "/slots/k2?action=restore", {"filename": "k"})
+        r2 = json.loads(http(s2.port, "/v1/chat/completions", {"messages": k2, "conversation_id": "k2", **think})[1])["stbl"]
+    finally:
+        s2.close()
+    want2 = never.chat({"messages": k2, **think}, "n", None)[0]
+    res["features.slots_checkpoint"] = (ck == 200 and r2["how"] == "resumed at checkpoint" and r2["cached_tokens"] == n_ck > 0 and r2["ids"] == want2,
+                                        f"save {both}, restore {ck}, then {r2['how']!r} at {r2['cached_tokens']} of {n_ck}, ids as never saved {r2['ids'] == want2}")
     res["features.slots_save_waits"] = (cs3 == 200 and s3.get("n_saved") == h3, f"save during the turn: {cs3} {s3}; the turn's tokens {h3}")
     return res
 
@@ -1319,6 +1341,52 @@ def state_fails(ckpt, what, patch=None):
         return c == 500 and here and hows == want and all(same) and free, f"{c}, c still there {here}; then {hows}, ids equal {same}, slots free {free}"
     finally:
         srv.close()
+
+
+class Scripted(ts.Model):
+    """The stand-in model with one answer for every sequence, counted from the end of its prompt's thinking block."""
+    said = []
+
+    def logits(self, ctx):
+        z = super().logits(ctx)
+        ctx = [int(t) for t in ctx]
+        if ts.SPECIAL.index("</think>") not in ctx:  # (a prompt fed in pieces)
+            return z
+        n = len(ctx) - (len(ctx) - 1 - ctx[::-1].index(ts.SPECIAL.index("</think>"))) - 3  # ("</think>\n\n")
+        if 0 <= n < len(self.said):
+            z[self.said[n]] = z.max() + 40
+        return z
+
+
+def check_calls(ckpt):
+    """Tool calls with --parallel 3: six replies at once, whole, cut by max_tokens or by a stop string, streamed or not, as alone."""
+    w = ["<tool_call>\n<function=get_weather>\n<parameter=city>\n" + c + "\n</parameter>\n</function>\n</tool_call>" for c in ("Rome", "Oslo")]
+    text, model = "Look.\n\n" + "\n".join(w), Scripted()
+    model.said = ts.FakeTok().encode(text) + [ts.EOS]
+    eng = make_conc(ckpt, 3, model=model)
+    eng.fake.leaf_every = 2
+    srv, got = Server(eng), {}
+    cases = {"whole": ({"max_tokens": 400}, (["Rome", "Oslo"], "tool_calls")), "cut": ({"max_tokens": text.index("Oslo") + 2 - 11 * 2}, (["Rome"], "length")), "stopped": ({"max_tokens": 400, "stop": ["Oslo"]}, (["Rome"], "tool_calls"))}
+
+    def ask(name, stream):
+        c, b = http(srv.port, "/v1/chat/completions", {"messages": [{"role": "user", "content": f"{name} {stream}"}], "tools": ts.TOOLS, "stream": stream, **cases[name][0]})
+        if stream:
+            ch = [json.loads(x[6:])["choices"][0] for x in b.decode().split("\n") if x.startswith("data: {")]
+            calls, text_, end = [q for x in ch for q in x["delta"].get("tool_calls") or []], "".join(x["delta"].get("content") or "" for x in ch), ch[-1]["finish_reason"]
+        else:
+            x = json.loads(b)["choices"][0]
+            calls, text_, end = x["message"].get("tool_calls") or [], x["message"]["content"], x["finish_reason"]
+        got[name, stream] = text_, [json.loads(q["function"]["arguments"])["city"] for q in calls], end
+    try:
+        ts_ = [threading.Thread(target=ask, args=(n, s)) for n in cases for s in (False, True)]
+        for t in ts_:
+            t.start()
+        for t in ts_:
+            t.join(TIMEOUT)
+    finally:
+        srv.close()
+    bad = {k: v for k, v in got.items() if v != ("Look.", *cases[k[0]][1])}
+    say("calls.at_once", len(got) == 6 and not bad, f"{len(got)} replies on 3 slots; differ: {bad}")
 
 
 def check_state_fails(ckpt):
@@ -1523,6 +1591,16 @@ def fmutant(name, check):
     return reg
 
 
+@fmutant("the stats name the conversations in the slots", "features.stats_names_none")
+def m_stats_names(stack, eng):
+    real = eng.stats
+
+    def stats():
+        st = real()
+        return {**st, "slots": [{**x, "session": s.sid if s else None} for x, s in zip(st["slots"], eng.slot_sess)]}
+    setattr_ctx(stack, eng, "stats", stats)
+
+
 @fmutant("message checkpoints not looked up with --parallel", "features.marks_mid_change")
 def m_marks_lookup(stack, eng):
     real = eng.store.by_tokens
@@ -1601,6 +1679,55 @@ def check_features(ckpt, mutants=True):
         caught(f"conc.mutant: {name}", hit, detail.splitlines()[0][:200])
 
 
+def time_parts(ckpt, patch=None):
+    """B comes while A's prompt is one prefill call of 0.8 s, C while both slots are taken: st["setup_s"] of B and of C, how long B
+    waited for the engine and C for a slot."""
+    eng = make_conc(ckpt, 2)
+    st, real = {}, eng.chat
+
+    def chat(req, sid, *a, **k):
+        r = real(req, sid, *a, **k)
+        st[sid] = r[1]
+        return r
+    eng.chat = chat
+    srv = Server(eng)
+    ask = lambda sid, text, n: http(srv.port, "/v1/chat/completions", {"messages": [SYS][:sid == "A"] + [{"role": "user", "content": text}],  # noqa: E731
+                                                                       "max_tokens": n, "min_tokens": n, "conversation_id": sid})
+    with contextlib.ExitStack() as stack:
+        if patch:
+            patch(stack, eng)
+        stack.callback(srv.close)
+        T = [threading.Thread(target=ask, args=x) for x in (("A", "a long message " * 60, 40), ("B", "hi", 40), ("C", "hello", 4))]
+        eng.fake.prefill_delay, eng.fake.step_delay = 0.8, 0.03
+        for t in T:
+            t.start()
+            time.sleep(0.2)
+        for t in T:
+            t.join(TIMEOUT)
+    return st["B"].get("setup_s", 9), st["C"].get("setup_s", 9), st["C"]["conc"]["queue_s"], st, eng
+
+
+def check_time_parts(ckpt):
+    b, c, q, st, eng = time_parts(ckpt)
+    say("conc.time_parts", b < 0.3 and c < 0.3 < q and st["A"]["how"] == "fresh, prefix new" and all(x["prefill_tokens"] == x["prompt_tokens"] for x in st.values())
+        and eng.counters["prompt_tokens"] == sum(x["prefill_tokens"] for x in st.values()) and abs(eng.counters["prefill_s"] - sum(x["prefill_s"] for x in st.values())) < 0.01,
+        f"setup {b} s behind another request's prefill of 0.8 s, {c} s after {q} s in the queue")
+    b, *_ = time_parts(ckpt, lambda stack, eng: setattr_ctx(stack, type(eng), "waited", lambda self: 0.0))
+    caught("conc.time_parts_with_the_wait", b >= 0.3, f"setup {b} s")
+
+
+def check_give_back(ckpt):
+    """test_serve.py's rows of POSTs that hand freed memory back and those that do not, with two slots."""
+    eng = make_conc(ckpt, 2)
+    srv = Server(eng)
+    try:
+        ts.give_back_rows(ckpt, eng, srv.httpd, "parallel")
+    finally:
+        srv.close()
+    for k, v in ts.RESULTS.items():
+        RESULTS[k] += v
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
@@ -1614,10 +1741,16 @@ def main():
     if a.only in ("", "queue"):
         check_queue_and_errors(a.ckpt)
         check_disconnect(a.ckpt)
+    if a.only in ("", "give_back"):
+        check_give_back(a.ckpt)
+    if a.only in ("", "time_parts"):
+        check_time_parts(a.ckpt)
     if a.only in ("", "race"):
         check_race(a.ckpt)
     if a.only in ("", "nodraft"):
         check_nodraft(a.ckpt)
+    if a.only in ("", "calls"):
+        check_calls(a.ckpt)
     if a.only in ("", "state_fails"):
         check_state_fails(a.ckpt)
     if a.only in ("", "switch_fails"):

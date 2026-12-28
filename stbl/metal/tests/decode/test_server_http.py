@@ -115,7 +115,8 @@ def launch(args, state, draft):
     state.mkdir(exist_ok=True)
     cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "--mock-child" if args.mock else "--child",
            "--model", args.ckpt, "--served-model-name", MODEL, "--ctx", str(CTX), "--host", HOST, "--port", "0",
-           "--state-dir", state, "--slot-save-path", state / "slots", "--session-disk-gib", "0"]
+           "--state-dir", state, "--slot-save-path", state / "slots", "--session-disk-gib", "0",
+           "--server-dev-mode"]  # answers STATS
     # Naming the backend runs the Metal startup checks on every host, as macOS does.
     # The mock's --lib is stbl_api.cpp, and no shaders lie beside that source file.
     cmd.extend(["--backend", "metal-qwen4"] if args.mock else ["--lib", args.lib])
@@ -264,18 +265,18 @@ def exercise(args, state, draft):
         assert answer == "A" and a["ids"] == [letter] and a["how"] == "fresh", a
         history = first + [{"role": "assistant", "content": answer}, user("List ten more letters.")]
         before = client.json(STATS)
-        assert before["model"] == MODEL and before["ctx"] == CTX and before["current"] == "a"
+        assert before["model"] == MODEL and before["ctx"] == CTX and before["current"] is True
         assert before["pos"] == a["prompt_tokens"] and before["sessions"] == 1
         content, b = chat(client, "b", other, 10, streamed=True, min_tokens=10)
         switched = client.json(STATS)
-        assert switched["current"] == "b" and switched["sessions"] == 2 and switched["saves"] > before["saves"]
+        assert switched["current"] is True and switched["sessions"] == 2 and switched["saves"] > before["saves"]
         assert b["how"] == "fresh" and b["cached_tokens"] == 0 and switched["pos"] == b["prompt_tokens"] + b["gen_tokens"] - 1
         saved = client.json("/slots/a?action=save", {"filename": "first"})
         assert saved["n_saved"] == a["pos"] and saved["n_written"] > 0
         continuation, resumed = chat(client, "a", history, 8, **sample)
         assert resumed["how"] == "resumed" and resumed["cached_tokens"] == before["pos"], resumed
         restored = client.json(STATS)
-        assert restored["current"] == "a" and restored["resumed"] == 1 and restored["loads"] > switched["loads"]
+        assert restored["current"] is True and restored["resumed"] == 1 and restored["loads"] > switched["loads"]
         assert restored["gen_tokens"] == sum(s["gen_tokens"] for s in (a, b, resumed))
         assert restored["prompt_tokens"] == sum(s["prefill_tokens"] for s in (a, b, resumed))
         assert restored["expert_hits"] + restored["expert_misses"] > 0
@@ -286,7 +287,7 @@ def exercise(args, state, draft):
         # after closing the stream is final, even when a forward was in flight.
         stream(client, dict(conversation_id="cut", messages=other, max_tokens=64, min_tokens=64), disconnect=True)
         cut = client.json(STATS)
-        assert cut["current"] == "cut" and 0 < cut["gen_tokens"] - restored["gen_tokens"] < 64, cut
+        assert cut["current"] is True and 0 < cut["gen_tokens"] - restored["gen_tokens"] < 64, cut
         # Every turn so far had an option that makes the server pick from the
         # logits. Without one it takes the library's own greedy tokens, which
         # must give the same reply, with drafts verified on that path too.
@@ -344,7 +345,7 @@ def save_failures(args, state):
         def spoil(sid):
             """Leave the engine with a conversation it cannot save."""
             assert chat(client, sid, other, 2, logit_bias={letter: 100})[0] == UNSAVABLE * 2
-            assert client.json(STATS)["current"] == sid
+            assert client.json(STATS)["current"] is True
 
         answer, kept = chat(client, "kept", first, 4)
         saved = client.json("/slots/kept?action=save", {"filename": "kept"})
@@ -354,7 +355,7 @@ def save_failures(args, state):
             spoil("spoiled")
             error = client.json(CHAT, dict(body, stream=streamed), 500)["error"]
             assert error["type"] == "server_error" and error["message"] == f"stbl: {SAVE_ERROR}", error
-            assert client.json(STATS)["current"] is None
+            assert client.json(STATS)["current"] is False
             chat(client, f"independent-{streamed}", other, 4)
         _, resumed = chat(client, "kept", history, 4)
         assert resumed["how"] == "resumed" and resumed["cached_tokens"] == kept["prompt_tokens"] + kept["gen_tokens"] - 1, resumed

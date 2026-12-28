@@ -814,6 +814,18 @@ def main():
     got2, st_r = e2.chat({"messages": q2, "max_tokens": 8}, "c1", None, True)
     say("slots: restored into another server, the conversation goes on as in the first", why is None and got2 == want2
         and st_r["how"] == "resumed" and not e2.fake.bad, f"{st_r['how']}, equal {got2 == want2}, imgs {s_r.imgs if s_r else None}")
+    # a next question that does not start with all the tokens goes on from the saved checkpoint, its image with it; so does one whose
+    # whole state was not read for want of memory
+    q2x = q1 + [{"role": "assistant", "content": "another answer"}, q2[-1]]
+    wantx, _ = make_().chat({"messages": q2x, "max_tokens": 8}, "n", None, True)
+    rows = []
+    for q_, want_, left in ((q2x, wantx, None), (q2, want2, 1), (q2x, wantx, 1)):
+        e4 = make_()
+        e4.mem_left = lambda: left  # noqa: B023
+        _, s4, why4 = session_files.load(e4, base_s, serve.Session, "c1")
+        got4, st4 = e4.chat({"messages": q_, "max_tokens": 8}, "c1", None, True)
+        rows.append((got4 == want_, st4["how"], bool(s4.ckpt_imgs), bool(why4) == (left is not None), not e4.fake.bad))
+    say("slots: restored, a next question goes on from the checkpoint and its image", all(x == (True, "resumed at checkpoint", True, True, True) for x in rows), rows)
     keep_load = session_files.load
 
     def load_no_imgs(*a, **k):
@@ -890,8 +902,10 @@ def main():
     held = serve.Session("z")
     held.imgs = [(3, 4, "k", (1, 4, 4))]
     r = run(lambda: ec.switch_to(held))
+    held.imgs, held.ckpt_imgs = [], held.imgs  # (only its checkpoint restored)
+    r2 = run(lambda: ec.switch_to(held))
     say("parallel: a restored image conversation is a 400 (its next request; and a session holding images is never bound to a slot)",
-        cp4 == 200 and cp5 == 400 and b"--parallel 2" in bp5 and isinstance(r, ValueError) and "holds images" in str(r),
+        cp4 == 200 and cp5 == 400 and b"--parallel 2" in bp5 and isinstance(r, ValueError) and "holds images" in str(r) == str(r2),
         f"{cp4} {cp5} {bp5[:100]!r}; {r!r}"[:300])
 
     # ---- text-only: no "images" key, no vision call on the endpoints

@@ -14,7 +14,10 @@ template writes non-string values with tojson) and as the raw string otherwise.
 import ast
 import copy
 import json
+import re
 from urllib.parse import unquote
+
+import tool_calls
 
 ALIASES = {"str": "string", "text": "string", "varchar": "string", "char": "string", "enum": "string", "bool": "boolean",
            "binary": "boolean", "int": "integer", "float": "number", "double": "number", "list": "array", "dict": "object",
@@ -156,37 +159,12 @@ def typed(v, schema):
         return v
 
 
-def split_calls(C, block, tools=None, partial=False):
-    """The calls of the text between <tool_calls> and </tool_calls>: [{"name", "params": [(key, value)], "closed"}]. partial:
-    a call's name only once an <arg_key> or its </tool_call> follows it, its arguments only once their </arg_value> is there
-    (a growing completion)."""
-    calls = []
-    for part in block.split(C.TOOLCALL_BEGIN)[1:]:
-        closed = C.TOOLCALL_END in part
-        part = part.split(C.TOOLCALL_END)[0]
-        name, at, rest = part.partition(C.ARGKEY_BEGIN)
-        if partial and not at and not closed:
-            break
-        name, params = name.strip(), []
-        for kv in (C.ARGKEY_BEGIN + rest if rest else "").split(C.ARGKEY_BEGIN)[1:]:
-            key, _, val = kv.partition(C.ARGKEY_END)
-            val, end, _ = val.partition(C.ARGVALUE_BEGIN)[2].partition(C.ARGVALUE_END)
-            if partial and not end:
-                break
-            params.append((key, _value(val) if tools is None else typed(val, arg_schema(tools, name, key))))
-        calls.append({"name": name, "params": params, "closed": closed})
-    return calls
-
-
-def parse_calls(C, block, tools=None):
-    """The tool calls of the text between <tool_calls> and </tool_calls> (C: chat.py's special strings)."""
-    return [{"type": "function", "function": {"name": c["name"], "arguments": dict(c["params"])}} for c in split_calls(C, block, tools)]
-
-
 class Tools:
     def __init__(self, chat):
         self.C = C = chat.S  # chat.py's special strings
-        self.stops = [C.TOOLCALLS_BEGIN]  # where streamed text turns into tool calls
+        self.stops, self.opens = [C.TOOLCALLS_BEGIN], C.TOOLCALLS_BEGIN  # where text turns into tool calls
+        self.mark = re.compile("|".join(map(re.escape, (C.ARGKEY_BEGIN, C.TOOLCALL_END, C.TOOLCALL_BEGIN))))
+        self.value = re.compile(rf"({re.escape(C.ARGKEY_END)}\s*{re.escape(C.ARGVALUE_BEGIN)})|{re.escape(C.ARGVALUE_END)}")
 
     def _split(self, text):
         """(reasoning, text after it) of a completion, without its end token."""
@@ -202,17 +180,42 @@ class Tools:
     def parse(self, text, thinking_mode, tools=None):
         """{"role", "content", "reasoning_content", "tool_calls"} of a completion (the text after the prompt, ending with the
         end-of-turn token when the model ended it); tools: the request's, to type the arguments."""
-        C = self.C
         reasoning, text = self._split(text)
-        calls = []
-        if C.TOOLCALLS_BEGIN in text:
-            text, _, block = text.partition(C.TOOLCALLS_BEGIN)
-            calls = parse_calls(C, block.partition(C.TOOLCALLS_END)[0], tools)
-        return {"role": "assistant", "content": text, "reasoning_content": reasoning, "tool_calls": calls}
+        content, calls = tool_calls.message(self, text, tools)
+        return {"role": "assistant", "content": content, "reasoning_content": reasoning, "tool_calls": calls}
 
-    def stream_calls(self, text, tools=None):
-        """The calls of a growing completion so far (split_calls, partial), for streaming them as they complete."""
-        _, text = self._split(text)
+    def call_at(self, text, i, tools, over):
+        """tool_calls.read's: <tool_calls>, then <tool_call>s, then </tool_calls>."""
         C = self.C
-        return split_calls(C, text.partition(C.TOOLCALLS_BEGIN)[2].partition(C.TOOLCALLS_END)[0], tools, partial=True) \
-            if C.TOOLCALLS_BEGIN in text else []
+        at = tool_calls.follows(text, i, C.TOOLCALLS_BEGIN, None, C.TOOLCALL_BEGIN)
+        if at is None or at < 0:
+            return None if at is None else False
+        return tool_calls.block(text, at - len(C.TOOLCALL_BEGIN), lambda t, k: self._call(t, k, tools), C.TOOLCALL_BEGIN, C.TOOLCALLS_END)
+
+    def _call(self, text, at, tools):
+        """The call that starts with the <tool_call> at text[at]: its name, then <arg_key>K</arg_key><arg_value>V</arg_value>s."""
+        C, at = self.C, at + len(self.C.TOOLCALL_BEGIN)
+        m = self.mark.search(text, at)
+        name = text[at:m.start() if m else len(text)].strip()
+        if re.search(r"\s|<(?![^<>]*$)", name) or m and (not name or m[0] == C.TOOLCALL_BEGIN):
+            return False  # not a name: the tag was only mentioned
+        params, odd = {}, False
+        while m and m[0] == C.ARGKEY_BEGIN:
+            k = text.find(C.ARGKEY_END, m.end())
+            v = tool_calls.follows(text, k + len(C.ARGKEY_END), None, C.ARGVALUE_BEGIN) if k >= 0 else None
+            end = text.find(C.ARGVALUE_END, v) if v is not None and v >= 0 else -1
+            if v == -1:  # a key without its value
+                end = text.find(C.TOOLCALL_END, k)
+                return (end + len(C.TOOLCALL_END), None) if end >= 0 else None
+            shut = end + len(C.ARGVALUE_END) if end >= 0 else None
+            if end >= 0 and text.find(C.TOOLCALL_BEGIN, v, end) >= 0:  # a call is written in this one
+                shut = tool_calls.closing(text, v, self.value)
+                odd |= shut != end + len(C.ARGVALUE_END)
+            if not shut:
+                return None
+            key, val, end = text[m.end():k], text[v:end], shut
+            params[key] = _value(val) if tools is None else typed(val, arg_schema(tools, name, key))
+            m = self.mark.search(text, end)
+        if not m:
+            return None
+        return (m.end(), None if odd else tool_calls.call(name, params)) if m[0] == C.TOOLCALL_END else (m.start(), None)
