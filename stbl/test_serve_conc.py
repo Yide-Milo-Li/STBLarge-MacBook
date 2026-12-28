@@ -1340,6 +1340,52 @@ def state_fails(ckpt, what, patch=None):
         srv.close()
 
 
+class Scripted(ts.Model):
+    """The stand-in model with one answer for every sequence, counted from the end of its prompt's thinking block."""
+    said = []
+
+    def logits(self, ctx):
+        z = super().logits(ctx)
+        ctx = [int(t) for t in ctx]
+        if ts.SPECIAL.index("</think>") not in ctx:  # (a prompt fed in pieces)
+            return z
+        n = len(ctx) - (len(ctx) - 1 - ctx[::-1].index(ts.SPECIAL.index("</think>"))) - 3  # ("</think>\n\n")
+        if 0 <= n < len(self.said):
+            z[self.said[n]] = z.max() + 40
+        return z
+
+
+def check_calls(ckpt):
+    """Tool calls with --parallel 3: six replies at once, whole, cut by max_tokens or by a stop string, streamed or not, as alone."""
+    w = ["<tool_call>\n<function=get_weather>\n<parameter=city>\n" + c + "\n</parameter>\n</function>\n</tool_call>" for c in ("Rome", "Oslo")]
+    text, model = "Look.\n\n" + "\n".join(w), Scripted()
+    model.said = ts.FakeTok().encode(text) + [ts.EOS]
+    eng = make_conc(ckpt, 3, model=model)
+    eng.fake.leaf_every = 2
+    srv, got = Server(eng), {}
+    cases = {"whole": ({"max_tokens": 400}, (["Rome", "Oslo"], "tool_calls")), "cut": ({"max_tokens": text.index("Oslo") + 2 - 11 * 2}, (["Rome"], "length")), "stopped": ({"max_tokens": 400, "stop": ["Oslo"]}, (["Rome"], "tool_calls"))}
+
+    def ask(name, stream):
+        c, b = http(srv.port, "/v1/chat/completions", {"messages": [{"role": "user", "content": f"{name} {stream}"}], "tools": ts.TOOLS, "stream": stream, **cases[name][0]})
+        if stream:
+            ch = [json.loads(x[6:])["choices"][0] for x in b.decode().split("\n") if x.startswith("data: {")]
+            calls, text_, end = [q for x in ch for q in x["delta"].get("tool_calls") or []], "".join(x["delta"].get("content") or "" for x in ch), ch[-1]["finish_reason"]
+        else:
+            x = json.loads(b)["choices"][0]
+            calls, text_, end = x["message"].get("tool_calls") or [], x["message"]["content"], x["finish_reason"]
+        got[name, stream] = text_, [json.loads(q["function"]["arguments"])["city"] for q in calls], end
+    try:
+        ts_ = [threading.Thread(target=ask, args=(n, s)) for n in cases for s in (False, True)]
+        for t in ts_:
+            t.start()
+        for t in ts_:
+            t.join(TIMEOUT)
+    finally:
+        srv.close()
+    bad = {k: v for k, v in got.items() if v != ("Look.", *cases[k[0]][1])}
+    say("calls.at_once", len(got) == 6 and not bad, f"{len(got)} replies on 3 slots; differ: {bad}")
+
+
 def check_state_fails(ckpt):
     import serve
     from unittest import mock
@@ -1690,6 +1736,8 @@ def main():
         check_race(a.ckpt)
     if a.only in ("", "nodraft"):
         check_nodraft(a.ckpt)
+    if a.only in ("", "calls"):
+        check_calls(a.ckpt)
     if a.only in ("", "state_fails"):
         check_state_fails(a.ckpt)
     if a.only in ("", "switch_fails"):

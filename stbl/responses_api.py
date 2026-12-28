@@ -470,7 +470,7 @@ class Events:
         else:
             self.send("response.function_call_arguments.done", item_id=it["id"], output_index=oi, arguments=it["arguments"])
         if it["type"] != "custom_tool_call":
-            it["status"] = status if it["type"] != "reasoning" else "completed"
+            it["status"] = status if it["type"] == "message" else "completed"  # (a call is whole, whatever ends the reply)
         self.send("response.output_item.done", output_index=oi, item=it)
 
 
@@ -537,6 +537,17 @@ def handle(h, S, req, sid, stream, given):
         sm = S.Streamer(eng, think, tools, calls, eng.stopper_of(chat, think), edges=True)
         lp_sent = [0]
 
+        def send(ds, lp=None):
+            for k, v in ds:
+                if k == "reasoning_content":
+                    ev.delta("reasoning", v)
+                elif k == "tool_calls":
+                    ev.item("function_call", call_id=v["id"], name=v["function"]["name"])
+                    ev.args(v["function"]["arguments"])
+                elif not forced:
+                    ev.delta("message", v, lp)
+                    lp = None
+
         def emit(out):
             if sm.first:
                 sm.first = False
@@ -546,29 +557,15 @@ def handle(h, S, req, sid, stream, given):
             if ch is not None and ch.k is not None and len(ch.lp) > lp_sent[0]:
                 lp = S.logprob_entries(eng.tok, ch.lp[lp_sent[0]:])
                 lp_sent[0] = len(ch.lp)
-            for k, v in sm.deltas(out):
-                if k == "reasoning_content":
-                    ev.delta("reasoning", v)
-                elif not forced:
-                    ev.delta("message", v, lp)
-                    lp = None
-            for tc in sm.tool_deltas(out):
-                if "id" in tc:
-                    ev.item("function_call", call_id=tc["id"], name=tc["function"]["name"])
-                if tc["function"].get("arguments"):
-                    ev.args(tc["function"]["arguments"])
+            send(sm.deltas(out), lp)
     chat["stream"] = stream  # the request's own: a stream's long prefill goes in pieces (Engine.turn)
     out, st = eng.chat(chat, sid, emit, given, h.alive)
     ch = eng.last_choice
     lp = ch.lp if ch is not None and ch.k is not None else None
     msg = eng.parse(out, think, tools, calls, st["stop_reason"], eng.stops_after(chat, think))
-    if forced:  # the JSON reply read as the calls (none when it was cut short)
-        msg["tool_calls"] = S.gen_opts.forced_calls(msg.get("content") or "", forced[1])
-        for j, c in enumerate(msg["tool_calls"]):
-            c["id"], c["index"] = f"call_{uuid.uuid4().hex[:24]}", j
-        if msg["tool_calls"]:
-            msg["content"] = ""
-    finish = "tool_calls" if msg.get("tool_calls") else ("stop" if st["eos"] or st["stop_reason"] is not None else "length")
+    if forced:
+        S.read_forced(msg, forced)
+    finish = S.finish_of(st, msg["tool_calls"])
     S.log(f"{st['conversation_id']} response {st['how']}: {json.dumps(st)}")
     te = eng.think_end_id() if eng.E.thinks(think) else None
     usage = {"input_tokens": st["prompt_tokens"], "input_tokens_details": {"cached_tokens": st["cached_tokens"]},
@@ -579,22 +576,9 @@ def handle(h, S, req, sid, stream, given):
     if not stream:
         items = output_items(msg, finish, S.logprob_entries(eng.tok, lp) if lp is not None else None, tm)
     else:
-        for k, v in sm.deltas(out + ([] if out[-1] in eng.eos_ids else [eng.eos])):  # what was held back, now final
-            if k == "reasoning_content":
-                ev.delta("reasoning", v)
-            elif not forced:
-                ev.delta("message", v)
-        if forced and not msg["tool_calls"] and msg.get("content"):  # cut short: the JSON so far, as text
-            ev.delta("message", msg["content"])
-        for tc in sm.final_tool_deltas(msg):
-            if "id" in tc:
-                ev.item("function_call", call_id=tc["id"], name=tc["function"]["name"])
-            if tc["function"].get("arguments"):
-                ev.args(tc["function"]["arguments"])
+        send(sm.deltas(out, final=True))  # what was held back
         if forced:
-            for c in msg["tool_calls"]:
-                ev.item("function_call", call_id=c["id"], name=c["function"]["name"])
-                ev.args(c["function"]["arguments"])
+            send([("tool_calls", c) for c in msg["tool_calls"]])
         if not any(it["type"] in ("message", "function_call", "custom_tool_call") for it in ev.items):  # an empty answer: an empty message, as not streamed
             ev.item("message")
         if lp is not None and ev.open is not None and ev.open["type"] == "message":

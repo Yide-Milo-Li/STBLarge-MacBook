@@ -122,6 +122,7 @@ import gen_opts  # noqa: E402
 import grammar_constraint  # noqa: E402
 import json_constraint  # noqa: E402
 import responses_api  # noqa: E402
+import tool_calls  # noqa: E402
 import session_files  # noqa: E402
 import metrics_hist  # noqa: E402
 import vision_mem  # noqa: E402
@@ -863,9 +864,34 @@ def first_stop(text, strings, at, end=None, done=0):
 def held_back(text, strings, at=0):
     """text less an unfinished character at its end and the most of its end, from character `at` on, that a stop string may
     begin with."""
-    text = text.rstrip("�")
-    n = max((next((n for n in range(min(len(s) - 1, len(text) - at), 0, -1) if text.endswith(s[:n])), 0) for s in strings), default=0)
-    return text[:len(text) - n]
+    return text[:at].rstrip("�") if at >= len(text.rstrip("�")) else text[:at] + tool_calls.held(text[at:], strings)
+
+
+def said(tok, eos_ids, out, stop_ids=()):
+    """(the text of the tokens out, whether the model ended it): without the token it ended with, an end token or a stop token."""
+    ended = bool(out) and out[-1] in eos_ids
+    return tok.decode(out[:-1] if ended or out and out[-1] in stop_ids else out), ended
+
+
+def sections(E, text, how, think, thinks, tools=None, calls=True, seen=None, edges=True):
+    """(the reasoning of a completion's text, whether it is complete, what follows it: tool_calls.read's parts). how, seen: read's;
+    thinks: the text starts with the reasoning; edges: the texts without the white space the chat template writes around them."""
+    own = E.stream_parts(text + E.eos_token, think)  # the model's tools.py, for turns written with protocol markers
+    if own is not None:  # complete when a next character would not be in it
+        r = own["reasoning_content"]
+        over = how != "grows" or not (E.stream_parts(text + "\0", think) or {}).get("reasoning_content", "").endswith("\0")
+        return r if over else tool_calls.held(r, [E.thinking_end]), over, E.read(text, how, tools, calls, seen)
+    if not thinks:
+        return "", True, E.read(text, how, tools, calls, seen)
+    before, after, _ = E.edges if edges else ("", "", "")
+    r, end, rest = text.partition(E.thinking_end)
+    if not end:  # the thinking never closed: all of it is reasoning
+        return (r, True, []) if how != "grows" else (tool_calls.held(r, [before + E.thinking_end, E.thinking_end]), False, [])
+    r, skip = r.removesuffix(before), len(r) + len(end)
+    if how == "grows" and after.startswith(rest) and rest != after:
+        return r, True, []
+    skip += len(after) if rest.startswith(after) else 0
+    return r, True, E.read(text[skip:], how, tools, calls, seen and seen[skip:])
 
 
 class Stopper:
@@ -2053,41 +2079,27 @@ class Engine:
         """The completion out as a message; tools (the request's) type the call arguments; calls False (tool_choice "none"):
         no calls, their text stays in the content; stop (st["stop_reason"]): the text ends before that stop string (the first from
         answer_at on; after: stops_after's), or without that stop token. The reasoning is text up to the end of the thinking, whatever
-        it says: a marker of the format in it is not read as one."""
-        text = self.tok.decode(out[:-1] if isinstance(stop, int) else out)
-        eos = self.E.eos_token
+        it says: a marker of the format in it is not read as one. What a call is and what is left of one that was cut:
+        tool_calls.read."""
+        E, seen = self.E, None
+        text, ended = said(self.tok, self.eos_ids, out, (stop,) if isinstance(stop, int) else ())
         if isinstance(stop, str) and (i := text.find(stop, answer_at(text, after))) >= 0:
-            text = text[:i]
-
-        def read(t):
+            text, seen = text[:i], text
+        own, thinks, given = E.stream_parts(text + E.eos_token, think) is not None, E.thinks(think), None
+        if not own and E.thinking_end in text:  # the reasoning as the model's own parser gives it (its white space)
             try:
-                return self.E.parse(t if out[-1] in self.eos_ids else t + eos, think, tools)
-            except Exception:  # noqa: BLE001  (not the model's format)
-                return None
-        msg, reasoning, rest = read(text), "", text
-        if msg is None and self.E.thinks(think) and self.E.thinking_end in text and not hasattr(self.E.tools, "stream_parts"):
-            # DeepSeek's parser refuses a marker in the reasoning too: the rest read after an empty one, the reasoning put back
-            reasoning, end, rest = text.partition(self.E.thinking_end)
-            msg = read(end + rest)
-        if msg is None:  # the raw text
-            msg = {"role": "assistant", "content": rest[:-len(eos)] if rest.endswith(eos) else rest, "reasoning_content": "", "tool_calls": []}
-        if reasoning:
-            msg["reasoning_content"] = reasoning
-        if self.E.thinks(think) and self.E.thinking_end not in text and not (isinstance(stop, str) and after and past(text, after) is not None):
-            # the thinking never closed (cut by max_tokens or a stop token): all of it is reasoning, as the stream
-            # (Streamer.deltas) and vLLM's reasoning parsers give it
-            body = text[:-len(eos)] if text.endswith(eos) and out[-1] in self.eos_ids else text
-            # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-            body = body.removeprefix(getattr(getattr(self.E, "chat", None), "thinking_start_token", ""))  # a model that opens it
-            msg = {"role": "assistant", "content": "", "reasoning_content": body, "tool_calls": []}
-        if not calls and msg.get("tool_calls"):  # the text after the thinking (and the template's white space after it)
-            body, end = text[:-len(eos)] if text.endswith(eos) else text, self.E.thinking_end
-            msg["content"], msg["tool_calls"] = body.partition(end)[2].removeprefix(self.E.edges[1]) if end in body else body, []
-        for i, c in enumerate(msg.get("tool_calls") or []):
-            c["id"], c["index"] = f"call_{uuid.uuid4().hex[:24]}", i
-            if not isinstance(c["function"].get("arguments"), str):
-                c["function"]["arguments"] = json.dumps(c["function"]["arguments"], ensure_ascii=False)
-        return msg
+                given = E.parse(text[:text.index(E.thinking_end)] + E.thinking_end + E.eos_token, think)["reasoning_content"]
+                thinks = True  # (a thinking the model closed with thinking off is one to its parser too)
+            except Exception:  # noqa: BLE001  (DeepSeek's refuses a marker in the reasoning)
+                pass
+        r, _, parts = sections(E, text, "ended" if ended and seen is None else "cut", think, thinks, tools, calls, seen)
+        content, r = "".join(v for k, v in parts if k == "content"), r if given is None else given
+        if E.trims:
+            content, r = content.strip(), r.strip()
+        found = [v for k, v in parts if k == "tool_calls"]
+        return {"role": "assistant", "content": content, "reasoning_content": r,
+                "tool_calls": [{**c, "function": {**c["function"], "arguments": tool_calls.arguments_text(c)}, "id": f"call_{uuid.uuid4().hex[:24]}", "index": i}
+                               for i, c in enumerate(found)]}
 
     # ---- cache manifest, prefix snapshots on disk
     def manifest_path(self):
@@ -2565,13 +2577,17 @@ def anthropic_format(req):
 
 
 def read_forced(msg, forced):
-    """A forced reply (tool_choice required / named: JSON) read as its tool calls; none when it was cut short (its text stays)."""
+    """A forced reply (tool_choice required / named: JSON) read as its tool calls, the whole ones when it was cut short."""
     msg["tool_calls"] = gen_opts.forced_calls(msg.get("content") or "", forced[1])
     for j, c in enumerate(msg["tool_calls"]):
         c["id"], c["index"] = f"call_{uuid.uuid4().hex[:24]}", j
-    if msg["tool_calls"]:
-        msg["content"] = ""
+    msg["content"] = ""
     return msg
+
+
+def finish_of(st, calls):
+    """A reply's finish_reason: "length" when max_tokens (or a repetition) ended it, whatever it has; else "tool_calls" with a call."""
+    return "length" if not st["eos"] and st["stop_reason"] is None else "tool_calls" if calls else "stop"
 
 
 SAMPLING_KEYS = ("temperature", "top_k", "top_p", "min_p", "xtc_probability", "xtc_threshold", "mirostat", "mirostat_tau", "mirostat_eta")
@@ -2700,112 +2716,37 @@ def log(msg):
 
 
 class Streamer:
-    """Content (and reasoning) deltas of a growing completion, holding back what may still turn into the tool calls block
-    (DeepSeek-V4.1: DSML), a special token or an unfinished character."""
+    """What a growing completion adds to its reply: ("reasoning_content", text), ("content", text) and ("tool_calls", the delta of a
+    call), in the order the model wrote them. A call comes in one piece once it is whole (tool_calls.read); what may still become a
+    call, a marker, a stop string or a character waits."""
 
     def __init__(self, eng, think, tools=None, calls=True, stopper=None, edges=False):
-        self.eng, self.think, self.sent, self.first = eng, think, {"reasoning_content": 0, "content": 0}, True
-        E = eng.E
-        # edges: the reasoning and the answer without the white space the chat template writes around them (Format.edges), as
-        # the parsed message has them (Engine.parse); what may still be that white space waits; the rest of their white space is sent
-        self.edges = E.edges if edges else ("", "", "")
-        self.stops = [*(E.tool_stops if calls else []), E.eos_token]
-        if calls and self.edges[2]:
-            self.stops = [self.edges[2] + s for s in E.tool_stops] + self.stops
+        self.eng, self.think, self.tools, self.calls, self.edges, self.first = eng, think, tools, calls, edges, True
         # the request's (its Stopper): the stop strings, what they count after, and the stop tokens (the last token, not shown)
         self.asked, self.after, self.stop_ids = (stopper.strings, stopper.after, stopper.ids) if stopper else ([], None, frozenset())
-        self.tools, self.calls, self.ids, self.args = tools, calls, [], []  # tool calls: their ids, the arguments sent
-        # the output starts with reasoning, up to thinking_end (a format with markers of its own tells its parts: stream_parts)
-        self.thinks = E.thinks(think) and not hasattr(E.tools, "stream_parts")
+        self.sent = {"reasoning_content": 0, "content": 0, "tool_calls": 0}  # characters, characters, calls
 
-    def _call_delta(self, i, name, target):
-        """The deltas that bring call i to its name and arguments text `target` (a header delta first, as vLLM streams
-        them: index, id, type, name and empty arguments; then argument pieces, which concatenate to the arguments)."""
-        res = []
-        if i >= len(self.ids):
-            self.ids.append(f"call_{uuid.uuid4().hex[:24]}")
-            self.args.append("")
-            res.append({"index": i, "id": self.ids[i], "type": "function", "function": {"name": name, "arguments": ""}})
-        if len(target) > len(self.args[i]) and target.startswith(self.args[i]):
-            res.append({"index": i, "function": {"arguments": target[len(self.args[i]):]}})
-            self.args[i] = target
-        return res
-
-    def tool_deltas(self, out):
-        """Tool call deltas of a growing completion: a call's header once its name is complete, each parameter once its
-        value is ("{" or ", " then "key": value as JSON), the "}" once the call is closed. A call written in the reasoning is none."""
-        text = self.eng.tok.decode(out) if self.calls else ""
-        if self.asked:
-            text = self.before_stop(text, self.eng.E.eos_token)
-        if not self.calls or self.thinks and self.eng.E.thinking_end not in text:
-            return []
-        sc = self.eng.E.stream_calls(text, self.tools)
-        res = []
-        for i, c in enumerate(sc or []):
-            items = ", ".join(f"{json.dumps(k, ensure_ascii=False)}: {json.dumps(v, ensure_ascii=False)}" for k, v in c["params"])
-            target = ("{" + items if c["params"] else "") + ("}" if c["closed"] and c["params"] else "{}" if c["closed"] else "")
-            res += self._call_delta(i, c["name"], target)
-        return res
-
-    def final_tool_deltas(self, msg):
-        """The rest of the calls of the final message (ending them: their arguments text in all equals the message's)."""
-        res = []
-        for i, c in enumerate(msg.get("tool_calls") or []):
-            res += self._call_delta(i, c["function"]["name"], c["function"]["arguments"])
-            c["id"] = self.ids[i]
-        return res
-
-    @staticmethod
-    def hold(text, stops):
-        """text up to its first stop (all of it final); without one, less what may be the start of a stop or of a character."""
-        cut = min((text.find(s) for s in stops if s in text), default=None)
-        if cut is not None:
-            return text[:cut]
-        for s in stops:
-            for n in range(min(len(s) - 1, len(text)), 0, -1):
-                if text.endswith(s[:n]):
-                    return text[:-n]
-        return text.rstrip("�")
-
-    def before_stop(self, text, eos):
-        """The output's text up to the request's stop string, ended there, where the Stopper has it; without one, and while text
-        goes on in the answer, less what may be the start of one (held_back)."""
-        at, ended = answer_at(text, self.after), text.endswith(eos)
-        hit = first_stop(text, self.asked, at, len(text) - (len(eos) if ended else 0))
-        return text[:hit[0]] + eos if hit else text if ended else held_back(text, self.asked, at)
-
-    def deltas(self, out):
-        # any end token reads as the chat format's own (the text before it final, it never sent), as in the reply not streamed
-        ends, eos = set(self.eng.eos_ids), self.eng.eos
-        text = self.eng.tok.decode([eos if t in ends else t for t in out if t not in self.stop_ids])
-        if self.asked:
-            text = self.before_stop(text, self.eng.E.eos_token)
-        sp, over = getattr(self.eng.E, "stream_parts", None), bool(out) and out[-1] in ends  # over: the reasoning is complete
-        parts = sp(text, self.think) if sp else None  # the model's tools.py, for turns written with protocol markers
-        if parts is not None:  # complete when a next character would not be in it
-            over = over or not (sp(text + "\0", self.think) or {}).get("reasoning_content", "").endswith("\0")
-        # they come without the end token: with a stop string, the answer of a text that has it is final
-        final = parts is not None and self.asked and text.endswith(self.eng.E.eos_token)
-        if parts is None:
-            parts = {"content": text}
-            if self.eng.E.thinks(self.think):  # the model's chat.py says which thinking_modes think
-                end, (before, after, _) = self.eng.E.thinking_end, self.edges
-                r, sep, c = text.partition(end)
-                if sep:
-                    c = "" if len(c) < len(after) and after.startswith(c) else c.removeprefix(after)
-                r = r.removesuffix(before) if sep else r.removesuffix(self.eng.E.eos_token) if over else self.hold(r, [before + end])
-                parts, over = {"reasoning_content": r, "content": c}, over or bool(sep)
-        res = []
-        for k, v in parts.items():
-            if k == "reasoning_content":  # nothing in it ends it: while it grows, only what may be the start of a marker waits
-                if not over:
-                    at = max((v.rfind(s) + len(s) for s in self.stops if s in v), default=0)
-                    v = v[:at] + self.hold(v[at:], self.stops)
-            elif not final:
-                v = self.hold(v, self.stops)
-            if len(v) > self.sent[k]:
-                res.append((k, v[self.sent[k]:]))
-                self.sent[k] = len(v)
+    def deltas(self, out, final=False):
+        """What the tokens out add to what was sent. final: no more of them come."""
+        text, ended = said(self.eng.tok, self.eng.eos_ids, out, self.stop_ids)
+        seen, how, at = None, "ended" if ended else "cut" if final else "grows", answer_at(text, self.after)
+        if hit := first_stop(text, self.asked, at):
+            text, seen, how = text[:hit[0]], text, "cut"
+        elif how == "grows":
+            text = held_back(text, self.asked, at)
+        E = self.eng.E
+        r, _, parts = sections(E, text, how, self.think, E.thinks(self.think), self.tools, self.calls, seen, self.edges)
+        res, have = [], dict.fromkeys(self.sent, 0)
+        for k, v in [("reasoning_content", r), *parts]:
+            old, have[k] = have[k], have[k] + (1 if k == "tool_calls" else len(v))
+            if have[k] > self.sent[k]:
+                if k == "tool_calls":
+                    v = {"index": old, "id": f"call_{uuid.uuid4().hex[:24]}", "type": "function",
+                         "function": {"name": v["function"]["name"], "arguments": tool_calls.arguments_text(v)}}
+                else:
+                    v = v[max(0, self.sent[k] - old):]
+                res.append((k, v))
+                self.sent[k] = have[k]
         return res
 
 
@@ -3344,15 +3285,16 @@ class Handler(BaseHTTPRequestHandler):
         if stream:
             sm = Streamer(eng, think, tools, calls, eng.stopper_of(req, think), edges=True)
 
+            def send(ds):
+                for k, v in ds:
+                    if not (forced and k == "content"):  # a forced call's JSON comes as the call, at the end
+                        self.sse(chunk({"tool_calls": [v]} if k == "tool_calls" else reasoning_both(k, v)))
+
             def emit(out):
                 if sm.first:  # the session is known once the prompt is in: the conversation the request went on with
                     sm.first, base["conversation_id"] = False, eng.last_sid
                     self.sse(chunk({"role": "assistant", "content": ""}))
-                for k, v in sm.deltas(out):
-                    if not (forced and k == "content"):  # a forced call's JSON comes as the call, at the end
-                        self.sse(chunk(reasoning_both(k, v)))
-                for tc in sm.tool_deltas(out):
-                    self.sse(chunk({"tool_calls": [tc]}))
+                send(sm.deltas(out))
                 ch = eng.last_choice
                 if ch is not None and ch.k is not None and len(ch.lp) > lp_sent[0]:  # the log probabilities of the new tokens
                     self.sse(chunk({}, logprobs={"content": logprob_entries(eng.tok, ch.lp[lp_sent[0]:])}))
@@ -3360,13 +3302,9 @@ class Handler(BaseHTTPRequestHandler):
         out, st = eng.chat(req, sid, emit, given, self.alive)
         lp = eng.last_choice.lp if eng.last_choice is not None and eng.last_choice.k is not None else None
         msg = eng.parse(out, think, tools, calls, st["stop_reason"], eng.stops_after(req, think))
-        if forced:  # the JSON reply read as the calls (none when it was cut short)
-            msg["tool_calls"] = gen_opts.forced_calls(msg.get("content") or "", forced[1])
-            for j, c in enumerate(msg["tool_calls"]):
-                c["id"], c["index"] = f"call_{uuid.uuid4().hex[:24]}", j
-            if msg["tool_calls"]:
-                msg["content"] = ""
-        finish = "tool_calls" if msg.get("tool_calls") else ("stop" if st["eos"] or st["stop_reason"] is not None else "length")
+        if forced:
+            read_forced(msg, forced)
+        finish = finish_of(st, msg["tool_calls"])
         log(f"{st['conversation_id']} {st['how']}: {json.dumps(st)}")
         if req.get("stbl_ids"):
             st = {**st, "ids": out}
@@ -3378,13 +3316,9 @@ class Handler(BaseHTTPRequestHandler):
                 m["tool_calls"] = msg["tool_calls"]
             return {"index": i, "message": m, "logprobs": {"content": logprob_entries(eng.tok, lp)} if lp is not None else None,
                     "finish_reason": finish, "stop_reason": st["stop_reason"]}, st
-        for k, v in sm.deltas(out + ([] if out[-1] in eng.eos_ids else [eng.eos])):  # what was held back, now final
-            if not (forced and k == "content"):
-                self.sse(chunk(reasoning_both(k, v)))
-        if forced and not msg["tool_calls"] and msg.get("content"):  # cut short: the JSON so far, as content
-            self.sse(chunk({"content": msg["content"]}))
-        for tc in sm.final_tool_deltas(msg):
-            self.sse(chunk({"tool_calls": [tc]}))
+        send(sm.deltas(out, final=True))  # what was held back
+        if forced:
+            send([("tool_calls", {k: c[k] for k in ("index", "id", "type", "function")}) for c in msg["tool_calls"]])
         self.sse({**chunk({}, finish, stop_reason=st["stop_reason"]), "stbl": st})
         return None, st
 
@@ -3470,15 +3404,15 @@ class Handler(BaseHTTPRequestHandler):
         if stream:
             sm = Streamer(eng, think, tools, calls_on, eng.stopper_of(creq, think), edges=True)
 
-            def emit(out):
+            def emit(out, final=False):
                 if sm.first:
                     sm.first = False
                     n, cached = getattr(eng, "turn_prompt", (0, 0))
                     self.event("message_start", {"type": "message_start", "message": {**head, "content": [], "stop_reason": None,
                                                                                      "stop_sequence": None, "usage": {"input_tokens": n - cached,
                                                                                                                       "cache_read_input_tokens": cached, "output_tokens": len(out)}}})
-                for k, v in sm.deltas(out):
-                    if forced and k == "content":  # a forced call's JSON comes as the tool_use block
+                for k, v in sm.deltas(out, final):
+                    if k == "tool_calls" or forced and k == "content":  # the calls come at the end, a forced one's JSON as the tool_use block
                         continue
                     block, delta, field = kinds[k]
                     if cur[0] != block:
@@ -3503,7 +3437,7 @@ class Handler(BaseHTTPRequestHandler):
             calls = calls[:1]  # disable_parallel_tool_use: at most one
         seq = st["stop_reason"] if isinstance(st["stop_reason"], str) else None
         # a stop token (stop_token_ids, not in this API) is the request's own stop too: "stop_sequence", with no string to name
-        stop = "tool_use" if calls else "stop_sequence" if st["stop_reason"] is not None else "end_turn" if st["eos"] else "max_tokens"
+        stop = {"length": "max_tokens", "tool_calls": "tool_use"}.get(finish_of(st, calls), "stop_sequence" if st["stop_reason"] is not None else "end_turn")
         usage = {"input_tokens": st["prompt_tokens"] - st["cached_tokens"], "cache_read_input_tokens": st["cached_tokens"],
                  "output_tokens": st["gen_tokens"]}  # Anthropic counts cache reads apart from input_tokens
         if "lenient_tokens" in st:
@@ -3512,13 +3446,7 @@ class Handler(BaseHTTPRequestHandler):
             content = ([{"type": "thinking", "thinking": msg["reasoning_content"], "signature": ""}] if msg.get("reasoning_content") else []) + \
                       ([{"type": "text", "text": msg["content"]}] if msg.get("content") else []) + calls
             return self.reply(200, {**head, "content": content, "stop_reason": stop, "stop_sequence": seq, "usage": usage, "stbl": st})
-        emit(out + ([] if out[-1] in eng.eos_ids else [eng.eos]))  # what was held back, now final
-        if forced and not calls and msg.get("content"):  # cut short: the JSON so far, as text
-            sm.first = False
-            close()
-            cur[0], cur[1] = "text", cur[1] + 1
-            self.event("content_block_start", {"type": "content_block_start", "index": cur[1], "content_block": {"type": "text", "text": ""}})
-            self.event("content_block_delta", {"type": "content_block_delta", "index": cur[1], "delta": {"type": "text_delta", "text": msg["content"]}})
+        emit(out, final=True)  # what was held back
         close()
         for c in calls:
             cur[1] += 1

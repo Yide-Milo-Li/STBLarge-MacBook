@@ -1320,12 +1320,10 @@ def check_tools(ckpt):
         last_content = max((k for k, o in enumerate(objs) if isinstance(o, dict) and o.get("choices") and o["choices"][0]["delta"].get("content")), default=-1)
         heads = [d for d in deltas if "id" in d]
         joined = ["".join(d["function"].get("arguments", "") for d in deltas if d["index"] == i) for i in range(2)]
-        pieces = sum(1 for d in deltas if d["index"] == 0 and d["function"].get("arguments"))
-        say("tools.stream_pieces", len(heads) == 2 and all(hd["function"]["arguments"] == "" and hd["type"] == "function" for hd in heads)
-            and heads[0]["id"] != heads[1]["id"] and joined == [x["function"]["arguments"] for x in tc] and pieces >= len(p) and last_content >= 0,
-            f"{len(deltas)} tool call deltas (the first call's arguments in {pieces} pieces), headers "
-            f"{[(hd['index'], hd['function']['name']) for hd in heads]}, arguments joined equal the non-stream ones "
-            f"{joined == [x['function']['arguments'] for x in tc]}")
+        say("tools.stream_whole", len(heads) == len(deltas) == 2 and all(set(hd) == {"index", "id", "type", "function"} and hd["type"] == "function" for hd in heads)
+            and heads[0]["id"] != heads[1]["id"] and joined == [x["function"]["arguments"] for x in tc] and last_content >= 0,
+            f"{len(deltas)} tool call deltas, {[(hd['index'], hd['function']['name']) for hd in heads]}, each with all its arguments, equal to the "
+            f"non-stream ones {joined == [x['function']['arguments'] for x in tc]}")
         script(eng, text)
         c, r = h.post("/v1/chat/completions", {**body, "tool_choice": "none"})
         m = r["choices"][0]["message"]
@@ -1333,7 +1331,7 @@ def check_tools(ckpt):
             and r["choices"][0]["finish_reason"] == "stop", f"content {str(m.get('content'))[:40]!r}, finish {r['choices'][0]['finish_reason']}")
         c, r = h.post("/v1/chat/completions", {**body, "tool_choice": {"type": "function", "function": {"name": "nope"}}})
         say("tools.choice_unknown_refused", c == 400, f"code {c} {(r.get('error') or {}).get('message', '')[:80]!r}")
-        # counter-examples: the old typing (JSON when it parses); the calls only at the end of the stream
+        # counter-example: the old typing (JSON when it parses)
         g = eng.E.tools.parse.__globals__
         keep = g["convert"]
         g["convert"] = lambda v, name, props: g["_value"](v)
@@ -1344,16 +1342,6 @@ def check_tools(ckpt):
             caught("tools.json_when_it_parses", a0 != want, f"city {a0.get('city')!r}, note {a0.get('note')!r}")
         finally:
             g["convert"] = keep
-        keep = serve.Streamer.tool_deltas
-        serve.Streamer.tool_deltas = lambda self, out: []
-        try:
-            script(eng, text)
-            _, objs, _ = h.stream(body)
-            n = sum(1 for o in objs if isinstance(o, dict) and o.get("choices") for d in o["choices"][0]["delta"].get("tool_calls", [])
-                    if d["index"] == 0 and d["function"].get("arguments"))
-            caught("tools.calls_only_at_end", n < len(p), f"the first call's arguments in {n} piece(s)")
-        finally:
-            serve.Streamer.tool_deltas = keep
     finally:
         script(eng, None)
         h.close()
@@ -2197,7 +2185,7 @@ def encode_messages(msgs, thinking_mode="chat", reasoning_effort=None):
 def parse_message_from_completion_text(text, thinking_mode):
     text = text.removesuffix(eos_token)
     r, sep, c = text.partition(thinking_end_token)
-    return {"role": "assistant", "content": (c if sep else text).strip(), "reasoning_content": r.strip() if sep else "", "tool_calls": []}
+    return {"role": "assistant", "content": c if sep else text, "reasoning_content": r if sep else "", "tool_calls": []}
 '''
 
 
@@ -2640,10 +2628,12 @@ def check_stop_think(ckpt):
             q = s.cut(out[:kept], out[kept:kept + 3])
             kept += q or 3
             for k, v in sm.deltas(out[:kept]):
-                got[k] += v
+                if k in got:
+                    got[k] += v
         kept = min(kept, len(out))
-        for k, v in sm.deltas(out[:kept] + ([] if out[kept - 1] in e.eos_ids else [e.eos])) if whole else ():
-            got[k] += v
+        for k, v in sm.deltas(out[:kept], final=True) if whole else ():
+            if k in got:
+                got[k] += v
         return tok.decode(out[:kept]), e.parse(out[:kept], mode, stop=s.hit, after=end), got
 
     def formats():
@@ -2701,16 +2691,10 @@ def check_stop_think(ckpt):
         say("stop_think.own_marker_ends", all(rows.values()), f"{rows}")
         real_deltas = serve.Streamer.deltas
 
-        def not_final(self, out):  # counter-example: the end of the output not seen in the text without the markers
-            text, self.eng.E.eos_token = self.eng.E.eos_token, "<|not_it|>"
-            try:
-                return real_deltas(self, out)
-            finally:
-                self.eng.E.eos_token = text
-        serve.Streamer.deltas = not_final
+        serve.Streamer.deltas = lambda self, out, final=False: real_deltas(self, out)  # counter-example: what waits is never sent
         try:
             rows = ends()
-            caught("stop_think.own_marker_end_not_seen", not rows["stopped"], f"{rows}")
+            caught("stop_think.own_marker_end_not_seen", not rows["cut"], f"{rows}")
         finally:
             serve.Streamer.deltas = real_deltas
         at = [said(e, (M + K + "Rome" + Z if think else "") + call, ["Rome"], "thinking" if think else "chat")[0].endswith('"city": "Rome') for think in (True, False)]
@@ -2761,7 +2745,7 @@ def check_stop_think(ckpt):
                 kept += s.cut(list(range(kept)), new) or len(new)
                 ds.append(sm.deltas(list(range(kept))))
             out = list(range(kept))
-            ds.append(sm.deltas(out + ([] if out[-1] in e.eos_ids else [e.eos])))
+            ds.append(sm.deltas(out, final=True))
             for k, v in sum(ds, []):
                 got[k] += v
             return s.hit, kept, e.parse(out, mode, stop=s.hit, after=after), got, ds
@@ -2845,7 +2829,7 @@ def parse_message_from_completion_text(text, thinking_mode):  # as strict as the
     assert not any(x in c or x in r for x in (eos_token, thinking_start_token, thinking_end_token, dsml_token))
     assert not sep or calls.endswith(f"</{dsml_token}{tool_calls_block_name}>")
     res = []
-    for name, body in re.findall(r'<\\|DSML\\|invoke name="(.*?)">\\n(.*?)</\\|DSML\\|invoke>', calls, re.S):
+    for name, body in re.findall(r'<\\|DSML\\|invoke name="(.*?)">\\n((?:<\\|DSML\\|parameter .*?</\\|DSML\\|parameter>\\n)*)</\\|DSML\\|invoke>', calls, re.S):
         ps = re.findall(r'<\\|DSML\\|parameter name="(.*?)" string="(true|false)">(.*?)</\\|DSML\\|parameter>', body, re.S)
         res.append({"type": "function", "function": {"name": name, "arguments": json.dumps({k: v if s == "true" else json.loads(v) for k, s, v in ps})}})
     return {"role": "assistant", "content": c, "reasoning_content": r, "tool_calls": res}
@@ -2859,7 +2843,7 @@ def written_calls(e, calls, quoted=False):
     the two markers that open and end a message, which are never text)."""
     t, js = e.E.model_type, lambda v: v if isinstance(v, str) else json.dumps(v)
     if t.startswith("qwen4"):
-        return e.E.edges[2] + "\n".join(f"<tool_call>\n<function={n}>\n" + "".join(f"<parameter={k}>\n{js(v)}\n</parameter>\n" for k, v in a.items()) + "</function>\n</tool_call>" for n, a in calls)
+        return e.E.edges[2] + ("\n" * (t == "qwen4_exp")).join(f"<tool_call>\n<function={n}>\n" + "".join(f"<parameter={k}>\n{js(v)}\n</parameter>\n" for k, v in a.items()) + "</function>\n</tool_call>" for n, a in calls)
     if t == "deepseek_v41":
         E = e.E.tools.E
         d, block, inv, par = E.dsml_token, E.tool_calls_block_name, E.tool_call_tag_name, E.tool_parameter_tag_name
@@ -2906,29 +2890,25 @@ def reply_parts(e, out, tools=True, steps=(1,), calls_on=True):
     """((reasoning, content, calls) of the message of tokens out, the same of its stream, whether the stream's reasoning ended before its
     first other part): the stream reads steps tokens a round, in turn."""
     import serve
-    tl, ended = TOOLS if tools else None, out[-1] in e.eos_ids
-    sm, got, args, order, k, j = serve.Streamer(e, "thinking", tl, calls_on, edges=True), {"reasoning_content": "", "content": ""}, {}, [], 0, 0
+    tl = TOOLS if tools else None
+    sm, got, args, order, k, j = serve.Streamer(e, "thinking", tl, calls_on, edges=True), {"reasoning_content": "", "content": ""}, [], [], 0, 0
 
-    def take(o, last=None):
-        for a, b in sm.deltas(o):
-            got[a] += b
+    def take(ds):
+        for a, b in ds:
             order.append(a)
-        for c in sm.tool_deltas(o) if last is None else sm.final_tool_deltas(last):
-            q = args.setdefault(c["index"], ["", ""])
-            q[0], q[1] = q[0] + c["function"].get("name", ""), q[1] + c["function"].get("arguments", "")
-            order.append("tool_calls")
+            if a == "tool_calls":
+                args.append((b["function"]["name"], b["function"]["arguments"]))
+            else:
+                got[a] += b
     while k < len(out):
         k, j = min(len(out), k + steps[j % len(steps)]), j + 1
-        take(out[:k])
+        take(sm.deltas(out[:k]))
+    take(sm.deltas(out, final=True))
     msg = e.parse(out, "thinking", tl, calls_on)
-    if not ended:
-        for a, b in sm.deltas(out + [e.eos]):
-            got[a] += b
-    take(out, msg)
     first = next((i for i, x in enumerate(order) if x != "reasoning_content"), len(order))
     calls = lambda rows: [(n, json.loads(a)) for n, a in rows]  # noqa: E731
     return ((msg["reasoning_content"], msg["content"], calls((c["function"]["name"], c["function"]["arguments"]) for c in msg["tool_calls"])),
-            (got["reasoning_content"], got["content"], calls(args[i] for i in sorted(args))), "reasoning_content" not in order[first:])
+            (got["reasoning_content"], got["content"], calls(args)), "reasoning_content" not in order[first:])
 
 
 def quoting_differ(e, cases, steps=(1,)):
@@ -2942,8 +2922,6 @@ def quoting_differ(e, cases, steps=(1,)):
             continue
         want, own = (r, c, [(n, a) for n, a in calls]), e.E.model_type in ("inkling2", "qwen4_moe")
         whole = [x.strip() if own and isinstance(x, str) else x for x in got[0]]
-        if own and cut:  # (Inkling's markers are left in a reply cut in its reasoning)
-            whole[0] = whole[0].replace("<|message_model|><|content_thinking|>", "")
         if tuple(whole) != tuple(x.strip() if own and isinstance(x, str) else x for x in want) or got[1] != want or not got[2]:
             bad.append((name, got, want))
     return bad
@@ -2969,22 +2947,38 @@ def quoting_random(e, n, seed):
     return bad
 
 
-def broken_streamer(name, a, b):
-    """serve.Streamer's method name with a in its source replaced by b (a counter-example)."""
-    import inspect
-    import serve
-    names, src = dict(vars(serve)), inspect.getsource(getattr(serve.Streamer, name))
-    assert a in src
-    exec("class Before(Streamer):\n" + src.replace(a, b), names)
-    return names["Before"].__dict__[name]
+@contextlib.contextmanager
+def put(obj, **kw):
+    """obj's attributes replaced for a while (a counter-example)."""
+    keep = {k: obj.__dict__[k] for k in kw}
+    for k, v in kw.items():
+        setattr(obj, k, v)
+    try:
+        yield
+    finally:
+        for k, v in keep.items():
+            setattr(obj, k, v)
 
 
-def check_reasoning(ckpt):
+def refused_whole(real):
+    """serve.Engine.parse (real) as when the model's own parser read the whole reply: one it refuses is all content."""
+    def parse(self, out, think, *a, **k):
+        text = self.tok.decode(out) + ("" if out[-1] in self.eos_ids else self.E.eos_token)
+        try:
+            self.E.parse(text, think)
+        except Exception:  # noqa: BLE001
+            return {"role": "assistant", "content": text.removesuffix(self.E.eos_token), "reasoning_content": "", "tool_calls": []}
+        return real(self, out, think, *a, **k)
+    return parse
+
+
+def on_each_format(checks, ckpt):
+    """checks(engs), engs {model_type: (an engine of its format, its special strings, its end tokens)}, on stand-in checkpoints."""
     global VOCAB
     keep, VOCAB = VOCAB, BASE + 0x10000  # (Hy4's end token has characters past ASCII)
     encoding = sys.modules.pop("encoding", None)  # (another check's stand-in for DeepSeek's)
     try:
-        reasoning_checks(ckpt)
+        checks(format_engines(ckpt))
     finally:
         VOCAB = keep
         sys.modules.pop("encoding", None)
@@ -2992,13 +2986,12 @@ def check_reasoning(ckpt):
             sys.modules["encoding"] = encoding
 
 
-def reasoning_checks(ckpt):
-    """A tool call, a tag, an end token or the start of one written in the reasoning is the reasoning's text: the reply and its stream have
-    the whole reasoning, the answer and the calls after it, on each model's format and on the three APIs; the tokens do not change."""
-    import inspect
+def check_reasoning(ckpt):
+    on_each_format(reasoning_checks, ckpt)
 
+
+def format_engines(ckpt):
     import model_registry
-    import serve
     work, ik, module = tempfile.mkdtemp(prefix="stbl-test-reasoning-"), model_registry._module("inkling2", "chat"), model_registry._module
     ik.encoder_of = lambda path: None  # (its prompts are not used here)
     ink = [ik.MESSAGE_MODEL, ik.END_SAMPLING, ik.CONTENT_TEXT, ik.CONTENT_THINKING, ik.END_MESSAGE, ik.CONTENT_INVOKE_TOOL_JSON]
@@ -3017,6 +3010,13 @@ def reasoning_checks(ckpt):
                 engs[t][0].E.chat._tok = FakeSegments()
     finally:
         model_registry._module = module
+    return engs
+
+
+def reasoning_checks(engs):
+    """A tool call, a tag, an end token or the start of one written in the reasoning is the reasoning's text: the reply and its stream have
+    the whole reasoning, the answer and the calls after it, on each model's format and on the three APIs; the tokens do not change."""
+    import serve
 
     def differ(fn):
         rows = {}
@@ -3064,24 +3064,25 @@ def reasoning_checks(ckpt):
     bad, n = apis()
     say("reasoning.three_apis", not bad, f"{n} replies, {len(four)} formats; differ: {len(bad)} {bad[:2]}")
     # counter-examples: calls looked for in the reasoning, the reasoning ended by a tag or an end token, a reply refused for its reasoning
-    real, S = {k: getattr(serve.Streamer, k) for k in ("tool_deltas", "deltas")}, serve.Streamer
-    for name, method, a, b, hit in (("calls_in_the_reasoning", "tool_deltas", "self.thinks and", "False and", set(four) | {"glm5_next"}),
-                                    ("ended_by_a_tag", "deltas", 'if k == "reasoning_content":', 'if k == "reasoning_content" and [v := self.hold(v, self.stops)] and False:', set(engs))):
-        setattr(S, method, broken_streamer(method, a, b))
-        try:
+    real = serve.sections
+
+    def looked_for(E, text, how, *a, **k):
+        r, over, parts = real(E, text, how, *a, **k)
+        if E.stream_parts(text, "thinking") is None and E.thinking_end not in text:
+            parts = [x for x in E.read(text, how, TOOLS) if x[0] == "tool_calls"]
+        return r, over, parts
+
+    def ended_by(E, text, how, *a, **k):
+        r, over, parts = real(E, text, how, *a, **k)
+        return r[:min((k for x in (*E.tool_stops, E.eos_token) if (k := r.find(x)) >= 0), default=None)], over, parts
+    for name, fn, hit in (("calls_in_the_reasoning", looked_for, set(engs) - {"inkling2"}), ("ended_by_a_tag", ended_by, set(engs))):
+        with put(serve, sections=fn):
             rows = each()
             more = {x[2] for x in apis()[0]}
             caught(f"reasoning.{name}", {t for t, x in rows.items() if x} == hit and more >= {"chat", "responses"}, f"{({t: len(x) for t, x in rows.items()})}; APIs {sorted(more)}")
-        finally:
-            setattr(S, method, real[method])
-    keep, names = serve.Engine.parse, dict(vars(serve))
-    exec("class Whole(Engine):\n" + inspect.getsource(keep).replace("if msg is None and", "if False and"), names)
-    serve.Engine.parse = names["Whole"].parse
-    try:
+    with put(serve.Engine, parse=refused_whole(serve.Engine.parse)):
         rows = each()
         caught("reasoning.refused_whole", [t for t, x in rows.items() if x] == ["deepseek_v41"], f"{({t: len(x) for t, x in rows.items()})}")
-    finally:
-        serve.Engine.parse = keep
 
 
 def api_reply(h, api, stream, limit, **kw):
@@ -3103,6 +3104,8 @@ def api_reply(h, api, stream, limit, **kw):
         return r, c, [(a, json.loads(b)) for a, b in calls], {"tool_calls": "calls"}.get(end, end)
     if api == "messages":
         req = {"messages": m, "tools": [{"name": "get_weather", "input_schema": TOOLS[0]["function"]["parameters"]}], "max_tokens": limit, "thinking": {"type": "adaptive"}, "stream": stream}
+        tc = kw.get("tool_choice")
+        req.update({"stop_sequences": kw["stop"]} if "stop" in kw else {}, **({"tool_choice": {"type": {"required": "any"}.get(tc, tc)} if isinstance(tc, str) else {"type": "tool", "name": tc["function"]["name"]}} if tc else {}))
         x = h.post("/v1/messages", req, raw=stream)[1]
         if stream:
             ev = [d for _, d in sse_events(x)]
@@ -3114,8 +3117,10 @@ def api_reply(h, api, stream, limit, **kw):
             x = {"content": [{**b, **({"input": json.loads(b["json"])} if b["type"] == "tool_use" else {})} for b in blocks.values()],
                  "stop_reason": next(d["delta"]["stop_reason"] for d in ev if d["type"] == "message_delta")}
         return (*("".join(b.get(k, "") for b in x["content"]) for k in ("thinking", "text")), [(b["name"], b["input"]) for b in x["content"] if b["type"] == "tool_use"],
-                {"tool_use": "calls", "end_turn": "stop", "max_tokens": "length"}[x["stop_reason"]])
-    x = h.post("/v1/responses", {"input": "think, then answer", "tools": RTOOLS, "max_output_tokens": limit, **TK, "stream": stream}, raw=stream)[1]
+                {"tool_use": "calls", "end_turn": "stop", "stop_sequence": "stop", "max_tokens": "length"}[x["stop_reason"]])
+    if isinstance(kw.get("tool_choice"), dict):
+        kw["tool_choice"] = {"type": "function", "name": kw["tool_choice"]["function"]["name"]}
+    x = h.post("/v1/responses", {"input": "think, then answer", "tools": RTOOLS, "max_output_tokens": limit, **TK, "stream": stream, **kw}, raw=stream)[1]
     if stream:
         ev = [d for _, d in sse_events(x)]
         x = ev[-1]["response"]
@@ -3125,6 +3130,274 @@ def api_reply(h, api, stream, limit, **kw):
     calls = [(i["name"], json.loads(i["arguments"])) for i in x["output"] if i["type"] == "function_call"]
     r, c = ("".join(p["text"] for i in x["output"] if i["type"] == k for p in i["content"]) for k in ("reasoning", "message"))
     return r, c, calls, "length" if x["status"] == "incomplete" else "calls" if calls else "stop"
+
+
+# ---- a tool call is given when it is whole, and only then: not one cut by max_tokens, a stop string or a stop token, not a tag
+# that the answer only mentions, not one that cannot be read
+FIVE = ("qwen4_exp", "qwen4_moe", "hy_v4_flash", "deepseek_v41", "inkling2")
+ROME, OSLO, NOW = ("get_weather", {"city": "Rome", "days": 3}), ("get_weather", {"city": "Oslo\nnorth", "days": 1}), ("now", {})
+CALL_ENDS = {"qwen4_exp": "</function>", "qwen4_moe": "</function>", "hy_v4_flash": "</tool_call:opensource>", "deepseek_v41": "</|DSML|invoke>", "inkling2": "<|end_message|>"}
+
+
+def played(e, out, think, on=True, req=(), steps=(1,)):
+    """(what stopped it, the tokens kept, the message and the stream as (reasoning, content, calls)) of an output, as a request gives it."""
+    import serve
+    req, mode = dict(req), "thinking" if think else "chat"
+    after = e.stops_after(req, mode)
+    s, s2 = (serve.Stopper.of(req, e.tok, after) for _ in range(2))
+    sm, k, j, ds = serve.Streamer(e, mode, TOOLS, on, s2, edges=True), 0, 0, []
+    while k < len(out) and not (s and s.hit is not None) and not (k and out[k - 1] in e.eos_ids):
+        new = out[k:k + steps[j % len(steps)]]
+        new = new[:next((i + 1 for i, t in enumerate(new) if t in e.eos_ids), len(new))]
+        k, j = k + ((s.cut(out[:k], new) if s else None) or len(new)), j + 1
+        ds += sm.deltas(out[:k])
+    ds += sm.deltas(out[:k], final=True)
+    m, trim = e.parse(out[:k], mode, TOOLS, on, s.hit if s else None, after), (lambda x: x.strip()) if e.E.trims else lambda x: x
+    calls = lambda cs: [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in cs]  # noqa: E731
+    return s and s.hit, k, (trim(m["reasoning_content"]), trim(m["content"]), calls(m["tool_calls"])), \
+        (*(trim("".join(v for a, v in ds if a == b)) for b in ("reasoning_content", "content")), calls(v for a, v in ds if a == "tool_calls"))
+
+
+def answer_text(e, content, calls=(), think=False):
+    """The text of a reply as e's model writes it (think: with a short reasoning)."""
+    E, C = e.E, getattr(e.E.tools, "C", None)
+    if E.model_type == "inkling2":
+        return (C.MESSAGE_MODEL + C.CONTENT_THINKING + "plan" + C.END_MESSAGE if think else "") + (C.MESSAGE_MODEL + C.CONTENT_TEXT + content + C.END_MESSAGE if content else "") + written_calls(e, calls)
+    return ("plan" + E.edges[0] + E.thinking_end + E.edges[1] if think else "") + content + (written_calls(e, calls) if calls else "")
+
+
+def calls_cut(e):
+    """([what is wrong], how many outputs): replies with calls, cut at each token, and by a stop string at each character of the calls."""
+    bad, n, t = [], 0, e.E.model_type
+    for think in (True, False):
+        for content, calls in (("Look.", [ROME]), ("", [ROME, OSLO]), ("Look at it.\n\nNow", [ROME, NOW, OSLO])):
+            text, w = answer_text(e, content, calls, think), written_calls(e, calls)
+            ids, start, marks = e.tok.encode(text), len(text) - len(w), set(re.findall(r"<[^<>\n]*>", w))
+            opens = start + w.index("{") if t == "inkling2" else start  # (Inkling's: a stop string counts from the call's arguments on)
+            begin = text.rindex(content, 0, start) if content else opens
+            stops = [next((text[k:q] for q in range(k + 1, len(text) + 1) if text.find(text[k:q], begin) == k), None) for k in range(opens, len(text))]
+            for req, out in [((), ids[:k]) for k in range(1, len(ids) + 1)] + [({"stop": [z]}, ids + [e.eos]) for z in stops if z and not z.startswith("\n")]:
+                hit, kept, m, s = played(e, out, think, True, req)
+                n += 1
+                seen = text[:text.index(hit, begin)] if hit else e.tok.decode(out[:kept])
+                whole = calls[:seen[start:].count(CALL_ENDS[t])]
+                if m != s or m[2] != whole or any(x in m[1] for x in marks) or not content.startswith(m[1].strip()) or req and hit != req["stop"][0]:
+                    bad.append((t, think, req or len(out), m, s, whole))
+    return bad, n
+
+
+def calls_mentioned(e):
+    """{name: (text, content, calls)} of answers that mention the tag that opens a call, or a call that is broken off or has no name."""
+    E, t = e.E, e.E.model_type
+    op = E.tool_stops[0].strip() + (">" if t == "deepseek_v41" else "")
+    say_ = lambda c, *calls: answer_text(e, c) + (written_calls(e, calls) if calls else "")  # noqa: E731
+    res = {"alone": (say_(f"The {op} tag"), f"The {op} tag", []), "last": (say_(f"It is {op}"), f"It is {op}", []),
+           "after_a_line": (say_(f"It is\n\n{op} here.\n\nMore."), f"It is\n\n{op} here.\n\nMore.", []),
+           "then_a_call": (say_(f"The\n\n{op} tag. Now:", OSLO), f"The\n\n{op} tag. Now:", [OSLO]),
+           "in_a_code_block": (say_(f"```\n{op}\nNAME\n```\nThat."), f"```\n{op}\nNAME\n```\nThat.", [])}
+    w = written_calls(e, [ROME])
+    if t == "inkling2":
+        res["text_after_a_call"] = (say_("Look.", ROME) + say_("Done."), "Look.Done.", [ROME])
+        broken = w.replace("}}", "}")
+    else:
+        res["text_after_a_call"] = (say_("Look.", ROME) + "\nDone.", "Look.\nDone.", [ROME])
+        broken = w[:w.index("Rome") + 2]
+        res["no_name"] = (say_("Look.") + w.replace("get_weather", ""), "Look." + w.replace("get_weather", ""), [])
+    res["broken_off"] = (say_("Look.") + broken, "Look." + broken, [])
+    return res
+
+
+def calls_said(e):
+    """[what differs] of calls_mentioned, with calls and with tool_choice "none" (all of it text), with thinking and without."""
+    import tool_calls
+    bad = []
+    for name, (text, content, calls) in calls_mentioned(e).items():
+        for think in (True, False):
+            out = e.tok.encode(answer_text(e, "", (), True) * think + text) + [e.eos]
+            for steps in ((1,), (3, 2)):
+                _, _, m, s = played(e, out, think, True, (), steps)
+                if m != s or m[1:] != (content.strip() if e.E.trims else content, calls):
+                    bad.append((e.E.model_type, name, think, m, s))
+                _, _, m, s = played(e, out, think, False, (), steps)
+                if m != s or m[2] or m[1] != (tool_calls.read(e.E.tools, text, "ended", None, False)[0][1] if e.E.model_type == "inkling2" and not calls else m[1] if e.E.model_type == "inkling2" else text.strip() if e.E.trims else text):
+                    bad.append((e.E.model_type, name, "none", think, m, s))
+    return bad
+
+
+def calls_random(e, n, seed):
+    """[what differs between the message and the stream, or raises] of n random mixtures of the format's markers, calls and text, ended,
+    cut, or with a stop string."""
+    rng, bad, E = np.random.default_rng(seed), [], e.E
+    w = [written_calls(e, x) for x in ([ROME], [ROME, OSLO], [OSLO])]
+    bits = sorted(set(re.findall(r"<[^<>\n]*>", w[1]))) * 3 + [*w, w[0][:len(w[0]) // 2], w[0][len(w[0]) // 2:], "\n", "\n\n", "word", " a < b", "<", "{", '"x"', "get_weather", "\nRome\n", ">", 'name="x"', "</", E.thinking_end]
+    if E.model_type == "inkling2":
+        bits += [answer_text(e, "One"), E.tools.C.CONTENT_TEXT, E.tools.C.CONTENT_THINKING]
+    for _ in range(n):
+        think, text = bool(rng.integers(2)), "".join(str(x) for x in rng.choice(bits, int(rng.integers(1, 9))))
+        if not think and E.model_type != "inkling2":
+            text = text.replace(E.thinking_end, "")
+        out, kind = e.tok.encode(answer_text(e, "", (), True) * think + text), int(rng.integers(3))
+        if not out or any(t in e.eos_ids for t in out):
+            continue
+        req = {"stop": [str(rng.choice(["Rome", "\n\n", "<", "word", "get", "name", ">", "DSML", "tool"]))]} if kind == 2 else ()
+        got = run(lambda: played(e, out + [e.eos] * (kind > 0), think, bool(rng.integers(6)), req, [int(x) for x in rng.integers(1, 5, 4)]))  # noqa: B023
+        if isinstance(got, str) or got[2] != got[3] or any(not name for name, _ in got[2][2]):
+            bad.append((E.model_type, think, text, req or ("cut", "ended")[kind > 0], got))
+    return bad
+
+
+def calls_quoted(e):
+    """([what is wrong], how many outputs): replies with a call that has the format's own markers written in an argument, ended, cut at each
+    token and by stop strings. A call is given as it was written or not at all, one from the example never; ended, all of it is there."""
+    t, bad, n = e.E.model_type, [], 0
+    w, close = lambda *c: written_calls(e, c), CALL_ENDS[t]  # noqa: E731
+    begin = re.search(r"(<[^<>]*parameter[^<>]*>|<arg_key.*<arg_value[^<>]*>)\n?x", w(("add", {"a": "x"})))[1]  # what an argument starts with (alone in one, Qwen3.8's is read as one more)
+    for name, value in (("an_end", f"Close it with {close}, then go on."), *([("a_beginning", f"It is {begin}, then go on.")] if t != "qwen4_exp" else []), *([("both_ends", f"They are\n{close}\n</tool_call>\nthen")] if t == "qwen4_moe" else []), ("an_example", f"Example:{w(('add', {'a': 'x'}))}\nEnd."), ("no_arguments", f"Example:{w(NOW)}\nEnd."),
+                        ("two", f"Example:{w(('add', {'a': 'x', 'b': 'y'}), ('delete_all', {'a': 'x'}))}\nEnd."), ("part_of_one", f"It is{w(('add', {'a': 'x'}), NOW).split('x')[0]}")):
+        calls = [ROME, ("write_file", {"path": "a.md", "text": value}), OSLO]
+        text, ids = answer_text(e, "Look.", calls), e.tok.encode(answer_text(e, "Look.", calls))
+        stops = [next((text[k:q] for q in range(k + 1, len(text) + 1) if text.find(text[k:q]) == k), None) for k in range(5, len(text), 4)]
+        for req, out in [((), ids + [e.eos])] + [((), ids[:k]) for k in range(1, len(ids) + 1)] + [((), ids[:k] + [e.eos]) for k in range(1, len(ids), 5)] + [({"stop": [z]}, ids + [e.eos]) for z in stops if z and not z.startswith("\n")]:
+            _, _, m, s = played(e, out, False, True, req, (1,) if len(out) % 2 else (3, 2))
+            n += 1
+            flat = lambda x: "".join(x.split())  # noqa: E731
+            if m != s or any(c not in calls for c in m[2]) or len(m[2]) > len(calls) or not req and out == ids + [e.eos] and (
+                    m[2][:1] != [ROME] or name in ("an_end", "a_beginning") and m[2] != calls or name in ("an_example", "both_ends") and m[2] != [ROME, OSLO] or calls[1] not in m[2] and flat(value) not in flat(m[1])):
+                bad.append((t, name, req or len(out), m, s))
+    return bad, n
+
+
+def check_calls(ckpt):
+    on_each_format(calls_checks, ckpt)
+
+
+def calls_checks(engs):
+    from unittest import mock
+    import serve
+    import tool_calls
+
+    def differ(fn, which=FIVE):
+        res = []
+        for t in which:
+            e, sp, ends = engs[t]
+            with special_tokens(sp, ends):
+                res += fn(e)
+        return res
+    count = [0]
+
+    def cut(e):
+        bad, n = calls_cut(e)
+        count[0] += n
+        return bad
+    bad = differ(cut)
+    say("calls.cut_anywhere", not bad and count[0] > 5000, f"{count[0]} outputs, {len(FIVE)} formats; differ: {len(bad)} {bad[:1]}")
+    four = [t for t in FIVE if t != "inkling2"]
+    count[0] = 0
+
+    def quoted(e):
+        bad, n = calls_quoted(e)
+        count[0] += n
+        return bad
+    bad = differ(quoted, four)
+    say("calls.markers_in_an_argument", not bad and count[0] > 3000, f"{count[0]} outputs, {len(four)} formats; differ: {len(bad)} {bad[:1]}")
+    # counter-examples: an argument ends at the first closing marker; Qwen4-35B-A3B's calls taken without a look at their arguments
+    first = lambda text, at, mark, deep=1: next((m.end() for m in mark.finditer(text, at) if not m[1]), None)  # noqa: E731
+    with put(tool_calls, closing=first, example=lambda *a: None):
+        bad = differ(quoted, four)
+        caught("calls.argument_ended_by_an_example", {b[0] for b in bad} == set(four), f"{len(bad)} differ: {bad[:1]}")
+    with mock.patch.dict(type(engs["qwen4_moe"][0].E.tools).call_at.__globals__, VALUE_END=re.compile("")):
+        bad = differ(quoted, ["qwen4_moe"])
+        caught("calls.argument_not_finished", {b[1] for b in bad} >= {"an_end", "an_example"}, f"{len(bad)} differ: {bad[:1]}")
+    bad = differ(calls_said)
+    say("calls.mentioned", not bad, f"{len(calls_mentioned(engs['qwen4_exp'][0]))} answers each; differ: {len(bad)} {bad[:1]}")
+    bad = differ(lambda e: calls_random(e, 1200, 5))
+    say("calls.random", not bad, f"1200 each; differ: {len(bad)} {bad[:1]}")
+    # the APIs: (tool_choice and other keys, the reply's text, its tokens less those at its end that max_tokens cuts, a stop string) and
+    # what comes back: content, calls, how it ended ("calls", "stop", "length") and by what
+
+    def cases(e):
+        w, fj = written_calls(e, [ROME, OSLO]), json.dumps([{"name": n, "parameters": a} for n, a in (ROME, OSLO)])
+        one, named = json.dumps(ROME[1]), {"tool_choice": {"type": "function", "function": {"name": "get_weather"}}}
+        part = len(e.tok.encode(w[w.index("north"):]))
+        op = e.E.tool_stops[0].strip() + (">" if e.E.model_type == "deepseek_v41" else "")
+        return {"whole": ({}, "Look." + w, 0, None, ("Look.", [ROME, OSLO], "calls")), "cut_in_the_second": ({}, "Look." + w, part, None, ("Look.", [ROME], "length")),
+                "cut_in_the_first": ({}, "Look." + written_calls(e, [OSLO]), part, None, ("Look.", [], "length")), "cut_after_the_last": ({}, w, 0.5, None, ("", [ROME, OSLO], "length")),
+                "stopped_in_the_second": ({}, "Look." + w, 0, "north", ("Look.", [ROME], "calls")), "stopped_in_the_first": ({}, "Look." + w, 0, "Rome", ("Look.", [], "stop")),
+                "stopped_after": ({}, w + "\nEND", 0, "END", ("", [ROME, OSLO], "calls")), "mentioned": ({}, f"The {op} tag.", 0, None, (f"The {op} tag.", [], "stop")),
+                "mentioned_then_called": ({}, f"The {op} tag." + written_calls(e, [ROME]), 0, None, (f"The {op} tag.", [ROME], "calls")),
+                "required": ({"tool_choice": "required"}, fj, 0, None, ("", [ROME, OSLO], "calls")), "required_cut": ({"tool_choice": "required"}, fj, 12, None, ("", [ROME], "length")),
+                "required_stopped": ({"tool_choice": "required"}, fj, 0, "north", ("", [ROME], "calls")), "required_cut_in_the_first": ({"tool_choice": "required"}, fj, len(fj) - 30, None, ("", [], "length")),
+                "named": (named, one, 0, None, ("", [ROME], "calls")), "named_cut": (named, one, 3, None, ("", [], "length")), "named_stopped": (named, one, 0, "Rome", ("", [], "stop"))}
+
+    def apis(e):
+        bad, h = [], Http(e)
+        e.fake.leaf_every = 2
+        try:
+            for name, (kw, text, less, stop, want) in cases(e).items():
+                ids = e.tok.encode(answer_text(e, "", (), True) + text)
+                for api in ("chat", "messages", "responses"):
+                    for stream in (False, True):
+                        e.model.script = ids + [e.eos]
+                        got = run(lambda: api_reply(h, api, stream, len(ids) - int(less) if less else 900, **kw, **({"stop": [stop]} if stop else {})))  # noqa: B023
+                        if isinstance(got, str) or (got[0].strip(), *got[1:]) != ("plan", *want):
+                            bad.append((e.E.model_type, name, api, stream, got))
+        finally:
+            script(e, None)
+            h.close()
+        return bad
+    bad = differ(apis, four)
+    say("calls.three_apis", not bad, f"{len(cases(engs['qwen4_exp'][0]))} replies, {len(four)} formats, streamed or not; differ: {len(bad)} {bad[:2]}")
+    # /v1/messages with one tool at most, a reply that goes on with the last message, and the next turn of a conversation: after a whole call
+    # it goes on from the reply, after one that was dropped from the checkpoint before it
+    def others(e):
+        res, h, t = {}, Http(e), e.E.model_type
+        e.fake.leaf_every = 2
+        two, u = written_calls(e, [ROME, OSLO]), {"role": "user", "content": "weather?"}
+        one = {"messages": [u], "tools": [{"name": "get_weather", "input_schema": TOOLS[0]["function"]["parameters"]}], "tool_choice": {"type": "auto", "disable_parallel_tool_use": True}}
+        try:
+            for less, want in ((0, ("tool_use", [ROME[1]])), (len(e.tok.encode(two[two.index("north"):])), ("max_tokens", [ROME[1]])), (len(e.tok.encode(two[two.index("Rome"):])), ("max_tokens", []))):
+                ids = e.tok.encode("Look." + two)
+                e.model.script = ids + [e.eos]
+                r = h.post("/v1/messages", {**one, "max_tokens": len(ids) - less if less else 900})[1]
+                res["one_tool", less] = (r["stop_reason"], [b["input"] for b in r["content"] if b["type"] == "tool_use"]) == want
+            for less, want in ((0, [ROME, OSLO]), (len(e.tok.encode(two[two.index("north"):])), [ROME])) if t != "deepseek_v41" else ():  # (its stand-in encoder ends no turn)
+                ids = e.tok.encode(" it is." + two)
+                e.model.script = ids + [e.eos]
+                m = h.post("/v1/chat/completions", {"messages": [u, {"role": "assistant", "content": "Look"}], "tools": TOOLS, "continue_final_message": True, "max_tokens": len(ids) - less if less else 900})[1]["choices"][0]
+                res["continued", less] = (m["message"]["content"].strip(), [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in m["message"]["tool_calls"]], m["finish_reason"]) == ("it is.", want, "length" if less else "tool_calls")
+            for less, how in ((0, "resumed"), (len(e.tok.encode(two[two.index("north"):])), "resumed at checkpoint")):
+                ids, sid = e.tok.encode("Look." + two), f"{t}-{less}"
+                e.model.script = ids + [e.eos]
+                a = h.post("/v1/chat/completions", {"messages": [u], "tools": TOOLS, "max_tokens": len(ids) - less if less else 900, "conversation_id": sid})[1]["choices"][0]["message"]
+                script(e, "Fine.")
+                r = h.post("/v1/chat/completions", {"messages": [u, a, *({"role": "tool", "tool_call_id": c["id"], "content": "sunny"} for c in a["tool_calls"])], "tools": TOOLS, "max_tokens": 9, "conversation_id": sid})[1]
+                res["next_turn", less] = r["stbl"]["how"] if r["stbl"]["how"] != how and t != "deepseek_v41" else True  # (DeepSeek's stand-in encoder writes no calls)
+        finally:
+            script(e, None)
+            h.close()
+        return [(t, k, v) for k, v in res.items() if v is not True]
+    bad = differ(others, four)
+    say("calls.one_tool_continued_next_turn", not bad, f"{len(four)} formats; differ: {bad[:3]}")
+    # counter-examples
+    real, two = tool_calls.read, ("qwen4_exp", "hy_v4_flash")
+
+    def with_the_half(fmt, text, how, *a, **k):  # what is left of a cut call is given as text
+        return real(fmt, text, "ended" if how == "cut" else how, *a, **k)
+
+    def tag_alone(fmt, text, how, *a, **k):  # the tag alone is a call, without a name
+        call_at = fmt.call_at
+        fmt.call_at = lambda t, i, *b: ([(i, len(t), tool_calls.call("", {}))], len(t), False) if (got := call_at(t, i, *b)) is False else got
+        try:
+            return real(fmt, text, how, *a, **k)
+        finally:
+            del fmt.call_at
+    for name, fn, test, hit in (("half_of_a_call_kept", with_the_half, lambda e: calls_cut(e)[0], two), ("tag_alone_is_a_call", tag_alone, calls_said, two)):
+        with put(tool_calls, read=fn):
+            bad = differ(test, two)
+            caught(f"calls.{name}", {b[0] for b in bad} == set(hit), f"{len(bad)} differ: {bad[:1]}")
+    with put(serve, finish_of=lambda st, calls: "tool_calls" if calls else "stop" if st["eos"] or st["stop_reason"] is not None else "length"):
+        bad = differ(apis, four[:1])
+        caught("calls.length_not_told", {b[1] for b in bad} == {"cut_in_the_second", "cut_after_the_last", "required_cut"}, f"{sorted({b[1] for b in bad})}")
 
 
 # ---- /v1/completions logprobs (an integer: the top alternatives per token)
@@ -5303,15 +5576,8 @@ def check_end_token(ckpt):
         return out
     r = texts()
     say("end_token.not_text", all(c == 200 and t == "" for c, t in r.values()), f"{r}")
-    real = serve.Streamer.deltas
-    src = inspect.getsource(real).replace("[eos if t in ends else t for t in out", "[t for t in out")
-    ns = {}
-    exec(compile("\n".join(ln[4:] for ln in src.splitlines()), serve.__file__, "exec"), serve.__dict__, ns)
-    serve.Streamer.deltas = ns["deltas"]  # counter-example: only the request's stop ids left out of the streamed text
-    try:
+    with put(serve, said=lambda tok, eos_ids, out, stop_ids=(): (tok.decode([t for t in out if t not in stop_ids]), False)):  # counter-example: only the request's stop ids left out
         r2 = texts()
-    finally:
-        serve.Streamer.deltas = real
     caught("end_token.streamed_as_text", any("<|endoftext|>" in t for _, t in r2.values()), f"{r2}")
 
 
@@ -6521,7 +6787,7 @@ def check_mid_system(ckpt):
                     msgs = msgs + [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": last and last["id"], "content": "sunny"}]}]
                 elif after == "thanks":
                     msgs = msgs + [ms_u("thanks"), ms_s(f"Reminder {j}: keep it short.")]
-                body = {"system": top, "messages": msgs, "tools": ATOOLS, "max_tokens": 60}
+                body = {"system": top, "messages": msgs, "tools": ATOOLS, "max_tokens": 200}
                 script(e, scr)
                 n0 = len(e.held)
                 c, r = h.post("/v1/messages", body)
@@ -7290,7 +7556,7 @@ def check_native_ids(ckpt):
     caught("native.qwen_as_segments", q[0][0] != NativeChat(e.E.chat).encode_ids(e.placed(groups["literal"][0][0]), "chat"),
            "the segments' ids differ from Qwen's own")
     r = run(lambda: check_q35_prefix_calls(ckpt))
-    if isinstance(r, str):  # (a chat.py without prefix_ids, a tools.py without stream_calls)
+    if isinstance(r, str):  # (a chat.py without prefix_ids)
         say("q35", False, r)
 
 
@@ -7315,11 +7581,32 @@ def q35_engine(**kw):
     return e
 
 
+def calls_grow(E, text, want, tools=None):
+    """(whether the calls of every start of text are the first of want, [(name, arguments)], those of the whole text)"""
+    import tool_calls
+    ok, got = True, []
+    for n in range(1, len(text) + 1):
+        got = [(v["function"]["name"], tool_calls.arguments_text(v)) for k, v in E.read(text[:n], "grows", tools) if k == "tool_calls"]
+        ok &= got == want[:len(got)]
+    return ok, got
+
+
+def calls_streamed(e, out, mode="chat", tools=TOOLS):
+    """(calls the stream of the tokens out gives before its last token, all of them, those of the message)"""
+    import serve
+    sm, rows = serve.Streamer(e, mode, tools), []
+    for n in range(1, len(out)):
+        rows += [v for k, v in sm.deltas(out[:n]) if k == "tool_calls"]
+    early = len(rows)
+    rows += [v for k, v in sm.deltas(out, final=True) if k == "tool_calls"]
+    fn = lambda cs: [(c["index"], c["function"]["name"], c["function"]["arguments"]) for c in cs]  # noqa: E731
+    return early, fn(rows), fn(e.parse(out, mode, tools)["tool_calls"])
+
+
 def check_q35_prefix_calls(ckpt):
     """Qwen4-35B-A3B (models/qwen4_moe): prefix_ids, the ids of the prompt's leading system turns (the encoder's reasoning-effort
     turn with the tools, the system message's), are the start of its encode_ids and the same for every conversation with that
-    system message, tools and thinking mode; serve takes a prefix snapshot at them. stream_calls: what serve streams of a growing
-    completion's tool calls is the start of the final message's arguments."""
+    system message, tools and thinking mode; serve takes a prefix snapshot at them. Each call of a growing completion is given whole."""
     import re
     import serve
     e = q35_engine()
@@ -7356,7 +7643,7 @@ def check_q35_prefix_calls(ckpt):
         and [g[0] for g in got] == [o[0] for o in old], f"{[g[1]['how'] for g in got]}; held = the encoder's ids {[g[2] for g in got] == w}; "
         f"answers as without the snapshot {[g[0] for g in got] == [o[0] for o in old]}")
     caught("q35.no_prefix_ids", [o[1]["how"] for o in old] != ["fresh, prefix new", "fresh, prefix hit"], f"{[o[1]['how'] for o in old]}")
-    # stream_calls on the encoder's own rendering of answers with tool calls, at every length of the text
+    # the calls of the encoder's own rendering of answers with tool calls, at every length of the text: each is whole
     off = c.official.Qwen4ChatEncoder(None)
     calls = [{"type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris\nnorth", "days": 3, "deep": {"k": [1, 2]}}}},
              {"type": "function", "function": {"name": "search", "arguments": {"q": "x <b>", "n": None, "ok": True}}},
@@ -7369,42 +7656,23 @@ def check_q35_prefix_calls(ckpt):
         text = text[text.rindex("<|im_start|>assistant\n") + len("<|im_start|>assistant\n"):].removesuffix("\n")
         final = e.E.tools.parse(text, "thinking")["tool_calls"]
         want = [(x["function"]["name"], json.dumps(x["function"]["arguments"], ensure_ascii=False)) for x in final]
-        ok, steps, last = True, 0, None
-        for n in range(1, len(text) + 1):
-            sc = e.E.stream_calls(text[:n])
-            got_t = [(x["name"], ("{" + ", ".join(f"{json.dumps(k, ensure_ascii=False)}: {json.dumps(v, ensure_ascii=False)}" for k, v in x["params"])
-                                  if x["params"] else "") + ("}" if x["closed"] and x["params"] else "{}" if x["closed"] else "")) for x in sc]
-            ok &= len(got_t) <= len(want) and all(g[0] == w_[0] and w_[1].startswith(g[1]) for g, w_ in zip(got_t, want))
-            steps += got_t != last
-            last = got_t
-        rows.append(f"{name}: {len(want)} calls, {steps} steps")
-        bad += [] if ok and last == want and (steps > len(want) or not want) else [name]
-    say("q35.stream_calls", not bad, "; ".join(rows) + (f"; bad {bad}" if bad else ""))
-    # serve's stream of a scripted answer: deltas before the end, the arguments joined = the message's
+        ok, last = calls_grow(e.E, text, want, TOOLS)
+        rows.append(f"{name}: {len(want)} calls")
+        bad += [] if ok and last == want else [name]
+    say("q35.calls_grow", not bad, "; ".join(rows) + (f"; bad {bad}" if bad else ""))
+    # serve's stream of a scripted answer: each call as soon as it is whole, as the message has it
     msg = {"role": "assistant", "content": "Checking.", "tool_calls": calls[:2]}
     text = off.render_string([ask, msg], None)
     text = text[text.rindex("<|im_start|>assistant\n") + len("<|im_start|>assistant\n"):].removesuffix("<|im_end|>\n")
 
-    def streamed(fmt_stream=True):
-        real = e.E.tools
-        if not fmt_stream:  # counter-example: tools.py without stream_calls (as before)
-            e.E.tools = type("NoStream", (), {"parse": staticmethod(real.parse), "stops": real.stops})()
-        try:
-            sm = serve.Streamer(e, "chat", TOOLS)
-            out = FakeTok().encode(text) + [EOS]
-            early = [x for n in range(1, len(out)) for x in sm.tool_deltas(out[:n])]
-            m = e.parse(out, "chat", TOOLS, True, None)
-            late = sm.final_tool_deltas(m)
-        finally:
-            e.E.tools = real
-        args = {}
-        for x in early + late:
-            args[x["index"]] = args.get(x["index"], "") + x["function"].get("arguments", "")
-        return len(early), [args[i] for i in sorted(args)], [x["function"]["arguments"] for x in m["tool_calls"]]
-    n, joined, want = streamed()
-    say("q35.stream_deltas", n > 4 and joined == want and len(want) == 2, f"{n} deltas before the end; joined = the message's {joined == want}")
-    n, joined, want = streamed(False)
-    caught("q35.arguments_at_the_end", not n > 4, f"{n} deltas before the end without stream_calls")
+    n, got, want = calls_streamed(e, FakeTok().encode(text) + [EOS])
+    say("q35.stream_deltas", n == 2 and got == want and len(want) == 2, f"{n} calls before the end; the message's {got == want}")
+    real, e.E.tools = e.E.tools, type("Whole", (), {"parse": staticmethod(e.E.tools.parse), "stops": e.E.tools.stops})()  # counter-example: read at the end alone
+    try:
+        n, got, want = calls_streamed(e, FakeTok().encode(text) + [EOS])
+    finally:
+        e.E.tools = real
+    caught("q35.calls_at_the_end", not n, f"{n} calls before the end")
 
 
 def check_prefix_disk(ckpt):
@@ -9027,7 +9295,7 @@ def main():
     a = ap.parse_args()
     os.environ["STBL_OFFICIAL"] = a.ckpt
     groups = {"p1": check_p1, "p2": check_p2, "ckpt": check_ckpt, "p3": check_p3, "sample": check_sampling, "io": check_stream_io, "hangup": check_hangup,
-              "tools": check_tools, "defaults": check_defaults, "limits": check_limits, "stop": check_stop, "stop_think": check_stop_think, "reasoning": check_reasoning, "misc": check_misc, "p4": check_p4, "shift": check_shift,
+              "tools": check_tools, "defaults": check_defaults, "limits": check_limits, "stop": check_stop, "stop_think": check_stop_think, "reasoning": check_reasoning, "calls": check_calls, "misc": check_misc, "p4": check_p4, "shift": check_shift,
               "lenient": check_lenient, "light": check_light, "json_cut": check_json_cut,
               "fastpick": check_fastpick, "sample_gpu": check_sample_gpu, "noleaf": check_noleaf, "nodraft": check_nodraft, "first_run": check_first_run, "price": check_verify_price, "stop_drafts": check_stop_drafts, "forced": check_forced,
               "procs": check_procs, "budget": check_budget, "think_cut": check_think_cut, "cmpl_lp": check_cmpl_lp,

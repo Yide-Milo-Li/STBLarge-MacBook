@@ -7,10 +7,15 @@ qwen3_coder parser does (convert): "null" is null; string types stay strings; in
 integral one as an int), boolean types true / false, object / array types JSON, anything else a Python literal; a value that
 does not convert, a parameter the schema does not name, and a call of a tool not in the list stay strings. Without the tools
 (tools None) a value is taken as JSON when it parses and as the raw string otherwise.
+
+A call is whole with its </function> (or </tool_call>): </tool_call> only closes what is around it.
 """
 
 import ast
 import json
+import re
+
+import tool_calls
 
 
 def _value(v):
@@ -64,40 +69,14 @@ def _props(tools, name):
     return {}
 
 
-def split_calls(C, text, tools=None, partial=False):
-    """The calls in text from its first <tool_call>: [{"name", "params": [(key, value)], "closed"}]. partial: a call's name
-    only once its ">" is there, its parameters only once their </parameter> is (a growing completion)."""
-    calls = []
-    for part in text.split(C.TOOLCALL_BEGIN)[1:]:
-        closed = C.FUNCTION_END in part or C.TOOLCALL_END in part
-        part = part.split(C.TOOLCALL_END)[0]
-        fn = part.partition(C.FUNCTION_BEGIN)[2]
-        name, gt, body = fn.partition(">")
-        if partial and not gt:
-            break
-        name = name.strip()
-        body = body.partition(C.FUNCTION_END)[0]
-        props, params = _props(tools, name), []
-        for p in body.split(C.PARAMETER_BEGIN)[1:]:
-            key, _, val = p.partition(">")
-            val, end, _ = val.partition(C.PARAMETER_END)
-            if partial and not end:
-                break
-            val = val[1:] if val.startswith("\n") else val
-            val = val[:-1] if val.endswith("\n") else val
-            params.append((key.strip(), _value(val) if tools is None else convert(val, key.strip(), props)))
-        calls.append({"name": name, "params": params, "closed": closed})
-    return calls
-
-
-def parse_calls(C, text, tools=None):
-    return [{"type": "function", "function": {"name": c["name"], "arguments": dict(c["params"])}} for c in split_calls(C, text, tools)]
+MARK = re.compile(r"<parameter=|</function>|</?tool_call>")
+VALUE_END = re.compile(r"</parameter>|<parameter=|</function>\s*</tool_call>")  # (the last two: the model left </parameter> out)
 
 
 class Tools:
     def __init__(self, chat):
         self.C = C = chat.S  # chat.py's special strings
-        self.stops = [C.TOOLCALL_BEGIN]  # where streamed text turns into tool calls
+        self.stops, self.opens = [C.TOOLCALL_BEGIN], C.TOOLCALL_BEGIN  # where text turns into tool calls
         # the white space the chat template writes around an answer's parts (<think>\n R \n</think>\n\n C \n\n<tool_call>): before
         # the end of the thinking, after it, before the first tool call; taken off the parts, the rest of their white space kept
         self.edges = ("\n", "\n\n", "\n\n")
@@ -119,19 +98,36 @@ class Tools:
     def parse(self, text, thinking_mode, tools=None):
         """{"role", "content", "reasoning_content", "tool_calls"} of a completion (the text after the prompt, ending with one of
         the end tokens when the model ended it); tools: the request's, to type the arguments."""
-        C = self.C
-        closed = C.THINK_END in text
+        closed = self.C.THINK_END in text
         reasoning, text = self._split(text)
         if closed:
             reasoning, text = reasoning.removesuffix(self.edges[0]), text.removeprefix(self.edges[1])
-        calls = []
-        if C.TOOLCALL_BEGIN in text:
-            text, _, block = text.partition(C.TOOLCALL_BEGIN)
-            text = text.removesuffix(self.edges[2])
-            calls = parse_calls(C, C.TOOLCALL_BEGIN + block, tools)
-        return {"role": "assistant", "content": text, "reasoning_content": reasoning, "tool_calls": calls}
+        content, calls = tool_calls.message(self, text, tools)
+        return {"role": "assistant", "content": content, "reasoning_content": reasoning, "tool_calls": calls}
 
-    def stream_calls(self, text, tools=None):
-        """The calls of a growing completion so far (split_calls, partial), for streaming them as they complete."""
-        _, text = self._split(text)
-        return split_calls(self.C, text, tools, partial=True) if self.C.TOOLCALL_BEGIN in text else []
+    def call_at(self, text, i, tools, over):
+        """tool_calls.read's: <tool_call>, <function=NAME>, the parameters, </function>, </tool_call>."""
+        at = tool_calls.function_name(text, i)
+        if not at:
+            return at
+        name, at = at
+        props, params = _props(tools, name), {}
+        while m := MARK.search(text, at):
+            if m[0] == "<tool_call>":  # another one before this one has a parameter: the first was only mentioned
+                return False
+            if m[0] != "<parameter=":
+                end = m.end() if m[0] == "</tool_call>" else tool_calls.follows(text, m.end(), None, "</tool_call>")
+                whole = tool_calls.call(name, params)
+                return [(i, m.end(), whole)], m.end() if end in (None, -1) else end, end is None
+            gt = text.find(">", m.end())
+            v = VALUE_END.search(text, gt + 1) if gt >= 0 else None
+            if not v:
+                break
+            if v[0] != "</parameter>" and (odd := tool_calls.example(text, i, gt + 1, v.start())):
+                return odd
+            key, val = text[m.end():gt].strip(), text[gt + 1:v.start()]
+            val = val[1:] if val.startswith("\n") else val
+            val = val[:-1] if val.endswith("\n") else val
+            params[key] = _value(val) if tools is None else convert(val, key, props)
+            at = v.end() if v[0] == "</parameter>" else v.start()
+        return [], i, True

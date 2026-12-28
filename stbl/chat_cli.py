@@ -398,10 +398,12 @@ class Printer:
     def grey(self, s):
         return f"{GREY}{s}{RESET}" if self.tty else s
 
-    def emit(self, out):
+    def emit(self, out, final=False):
         if self.t_first is None:
             self.t_first = time.monotonic()
-        for k, v in self.sm.deltas(out):
+        for k, v in self.sm.deltas(out, final):
+            if k == "tool_calls":  # (no tools here: a call is not shown)
+                continue
             if k == "reasoning_content":
                 if self.hide:
                     continue
@@ -536,7 +538,7 @@ class Chat:
                 say(f"{e}" + (" (the conversation is fed again with the next message)" if stop else ""))
                 return False
         self.extra = []
-        pr.emit(out + ([] if out[-1] in eng.eos_ids else [eng.eos]))  # what was held back, now final
+        pr.emit(out, final=True)  # what was held back
         msg = eng.parse(out, think)
         print(flush=True)
         self.pos = st["pos"]

@@ -17,10 +17,12 @@ import os
 import shutil
 import sys
 import tempfile
+import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import test_serve as T  # noqa: E402  (its stand-in library, say / caught)
+import tool_calls  # noqa: E402
 
 say, caught = T.say, T.caught
 CKPT = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser(os.environ.get("STBL_DS", "~/models/DeepSeek-V4.1-Flash-1214"))
@@ -40,6 +42,7 @@ C, TL = load("chat"), load("tools")
 chat = C.Chat(CKPT)
 tools = TL.Tools(chat)
 E = chat.E
+FORMAT = types.SimpleNamespace(read=lambda text, how, *a: tool_calls.read(tools, text, how, *a))
 TOOLS = [{"type": "function", "function": {"name": "get_weather", "description": "the weather of a city",
                                            "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}}}},
          {"type": "function", "function": {"name": "ns::lookup", "description": "a namespaced tool", "parameters": {"type": "object"}}}]
@@ -256,16 +259,7 @@ def check_tools():
     caught("tools.check_of_the_prompts_tools", not isinstance(T.run(lambda: serve.gen_opts.check_schemas([C._tool(tool_of({"type": "object", "properties": 3}))])), str), "not refused")
 
 
-# ---- a growing completion's tool calls: what serve.Streamer sends of them is the start of the final message's arguments
-def targets(calls):
-    """serve.Streamer.tool_deltas's text of each call so far."""
-    out = []
-    for c in calls or []:
-        items = ", ".join(f"{json.dumps(k, ensure_ascii=False)}: {json.dumps(v, ensure_ascii=False)}" for k, v in c["params"])
-        out.append((c["name"], ("{" + items if c["params"] else "") + ("}" if c["closed"] and c["params"] else "{}" if c["closed"] else "")))
-    return out
-
-
+# ---- a growing completion's tool calls: each is given once it is whole, as the parser has it
 def completion(mode, msg):
     """The model's text for an answer msg: the encoder's own rendering of it."""
     return E.render_message(1, [u("q"), msg], thinking_mode=mode, drop_thinking=False)
@@ -274,55 +268,30 @@ def completion(mode, msg):
 VALUES = {"city": "Paris 中文\nnext \"line\"", "n": 3, "x": 2.5, "ok": True, "none": None, "list": [1, "a", {"b": False}], "obj": {"k": [1, 2]}}
 
 
-def stream_rows(st, text):
-    """(each call's streamed text is the start of the final one, the final calls were streamed whole, prefixes that streamed)"""
-    final = tools.parse(text, "thinking" if E.thinking_end_token in text else "chat")["tool_calls"]
-    want = [(c["function"]["name"], c["function"]["arguments"]) for c in final]
-    ok, grew, last = True, 0, None
-    for n in range(1, len(text) + 1):
-        got = targets(st(text[:n]))
-        ok &= len(got) <= len(want) and all(w[0] == g[0] and w[1].startswith(g[1]) for g, w in zip(got, want))
-        grew += got != last
-        last = got
-    return ok, last == want, grew, want
+def grow(text):
+    """(whether every start of the answer text gives the first of the parser's own calls, whole; all given with the last one; how many)"""
+    want = [(c["function"]["name"], c["function"]["arguments"]) for c in tools.parse(text, "thinking" if E.thinking_end_token in text else "chat")["tool_calls"]]
+    ok, got = T.calls_grow(FORMAT, text.partition(E.thinking_end_token)[2] or text, want)
+    return ok, got == want, want
 
 
 def check_stream():
     cases = {"one_call": a("Let me check.", "need it", [("get_weather", VALUES)]),
              "two_calls": a("", "both", CALLS + [("get_weather", {})]),
              "no_content": a("", None, [("get_weather", {"city": "Rome"})])}
-    rows, bad = [], []
-    for name, msg in cases.items():
-        for mode in ("chat", "thinking"):
-            text = completion(mode, msg)
-            ok, whole, grew, want = stream_rows(tools.stream_calls, text)
-            rows.append(f"{name} {mode} {len(want)} calls {grew} steps")
-            bad += [] if ok and whole and grew > 2 * len(want) else [f"{name} {mode} ok {ok} whole {whole} steps {grew}"]
-    say("stream.prefix_of_final", not bad, "; ".join(rows) + ("; BAD " + "; ".join(bad) if bad else ""))
-    # a value not written as its JSON (no space after the colon): streamed up to it, the rest with the final message
+    rows = {(name, mode): grow(completion(mode, msg)) for name, msg in cases.items() for mode in ("chat", "thinking")}
+    say("stream.the_parsers_calls", all(x and y and z for x, y, z in rows.values()), f"{({k: len(z) for k, (_, _, z) in rows.items()})}")
+    # a value not written as its JSON (no space after the colon) is given as written
     text = completion("chat", a("", None, [("get_weather", VALUES)]))
     odd = text.replace(json.dumps(VALUES["obj"], ensure_ascii=False), '{"k":[1,2]}')
-    ok, whole, grew, want = stream_rows(tools.stream_calls, odd)
-    got = targets(tools.stream_calls(odd))
-    say("stream.as_written_only", odd != text and ok and not whole and '"obj"' not in got[0][1] and '{"k":[1,2]}' in want[0][1],
-        f"streamed {got[0][1][-30:]!r}; final ends {want[0][1][-30:]!r}")
-
-    class Same(str):  # counter-example: a value streamed as its JSON whatever was written
-        def __ne__(self, o):
-            return False
-    real = TL.json.dumps
-    TL.json.dumps = lambda *x, **k: Same("")
-    try:
-        bad_ok = stream_rows(tools.stream_calls, odd)[0]
-    finally:
-        TL.json.dumps = real
-    caught("stream.json_whatever_written", not bad_ok, "the streamed text left the final one")
-    # counter-example: a parameter the parser refuses (a duplicate name) streams nothing more
-    dup = text.replace("</｜DSML｜ invoke>", '<｜DSML｜ parameter name="n" string="false">4</｜DSML｜ parameter>\n</｜DSML｜ invoke>', 1)
-    sc = tools.stream_calls(dup)
-    refused = T.run(lambda: tools.parse(dup, "chat"))
-    say("stream.refused_stops", isinstance(refused, str) and sc and not sc[0]["closed"] and [k for k, _ in sc[0]["params"]].count("n") == 1,
-        f"the parser: {refused if isinstance(refused, str) else 'took it'}; streamed {[k for k, _ in sc[0]['params']] if sc else sc}")
+    ok, whole, want = grow(odd)
+    say("stream.as_written", odd != text and ok and whole and '{"k":[1,2]}' in want[0][1], f"{want[0][1][-30:]!r}")
+    # a call the parser refuses (a parameter's name twice) does not take the one after it along; its text stays
+    two = completion("chat", a("Now.", None, [("get_weather", VALUES), ("get_weather", {"city": "Oslo"})]))
+    dup = two.replace("</｜DSML｜ invoke>", '<｜DSML｜ parameter name="n" string="false">4</｜DSML｜ parameter>\n</｜DSML｜ invoke>', 1)
+    refused, parts = T.run(lambda: tools.parse(dup, "chat")), FORMAT.read(dup.removesuffix(E.eos_token), "ended")
+    say("stream.refused_alone", isinstance(refused, str) and [k for k, _ in parts] == ["content", "content", "tool_calls"] and parts[2][1]["function"]["arguments"] == '{"city": "Oslo"}'
+        and parts[1][1].count('name="n"') == 2, f"the parser: {refused if isinstance(refused, str) else 'took it'}; {[k for k, _ in parts]}")
 
 
 # ---- serve.py with this encoding (test_serve's stand-in library; the stand-in tokenizer with DeepSeek's special strings)
@@ -418,7 +387,7 @@ def check_stop_at_end():
             bad = differ()
         finally:
             serve.Stopper.__init__ = init
-        caught("serve.end_token_counted_as_a_stop_token", (True, (1,), False) in bad and "I add" in bad[True, (1,), False][1], f"{len(bad)} differ: {list(bad.items())[:1]}")
+        caught("serve.end_token_counted_as_a_stop_token", bad.get((True, (1,), False), (None,) * 4)[3] == 1, f"{len(bad)} differ: {list(bad.items())[:1]}")
 
 
 class Earlier:
@@ -539,29 +508,8 @@ def check_streamer(d):
     e = T.make_engine(d)
     msg = a("Checking.", None, [("get_weather", {"city": "Rome", "days": 2}), ("ns::lookup", {"q": "ab", "deep": {"k": [1, 2]}})])
     text = completion("chat", msg)
-    out = T.FakeTok().encode(text)
-    req_tools = TOOLS
-
-    def stream(fmt_calls=True):
-        sm = serve.Streamer(e, "chat", req_tools)
-        if not fmt_calls:
-            sm.eng = type("Eng", (), {"E": type("F", (), {"stream_calls": staticmethod(lambda *x: None), **{k: getattr(e.E, k) for k in
-                                                                                                         ("tool_stops", "eos_token", "edges")}})(), "tok": e.tok})()
-        early, n_early = [], 0
-        for n in range(1, len(out)):
-            ds = sm.tool_deltas(out[:n])
-            early += ds
-        m = e.parse(out, "chat", req_tools, True, None)
-        late = sm.final_tool_deltas(m)
-        args = {}
-        for x in early + late:
-            args[x["index"]] = args.get(x["index"], "") + x["function"].get("arguments", "")
-        return early, args, [c["function"]["arguments"] for c in m["tool_calls"]]
-    early, args, want = stream()
-    say("serve.stream_tool_calls", len(early) > 4 and [args[i] for i in sorted(args)] == want,
-        f"{len(early)} deltas before the end; arguments joined = the message's {[args[i] for i in sorted(args)] == want}")
-    early, args, want = stream(False)
-    caught("serve.earlier_arguments_at_the_end", not len(early) > 4, f"{len(early)} deltas before the end without stream_calls")
+    n, got, want = T.calls_streamed(e, T.FakeTok().encode(text), "chat", TOOLS)
+    say("serve.stream_tool_calls", n == 2 and got == want and len(want) == 2, f"{n} calls before the end; the message's {got == want}")
 
 
 def check_reasoning():
@@ -573,12 +521,9 @@ def check_reasoning():
         rows = lambda: (T.quoting_differ(e, T.quoting_cases(e)), T.quoting_random(e, 300, 7))  # noqa: E731
         bad, rand = rows()
         say("serve.reasoning", not bad and not rand, f"{len(T.quoting_cases(e))} replies, 300 random; differ: {len(bad)}, {len(rand)} {(bad + rand)[:1]}")
-        real, serve.hasattr = hasattr, lambda o, name: name == "stream_parts" or real(o, name)  # as for a format with parts of its own
-        try:
+        with T.put(serve.Engine, parse=T.refused_whole(serve.Engine.parse)):
             bad, rand = rows()
             caught("serve.reasoning_refused", len(bad) > 10 and len(rand) > 100, f"{len(bad)}, {len(rand)} differ")
-        finally:
-            del serve.hasattr
 
 
 def main():

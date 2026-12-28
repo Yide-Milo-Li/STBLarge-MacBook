@@ -74,6 +74,7 @@ class Tools:
     def __init__(self, chat):
         self.C = chat.S  # chat.py's special strings
         self.stops = [self.C.TOOL_CALLS]  # where streamed text turns into tool calls
+        self.trims = True  # a reply's texts are given without the white space around them
 
     def parse(self, text, thinking_mode, tools=None):
         """{"role", "content", "reasoning_content", "tool_calls"} of a completion (the text after the prompt, ending with </s>
