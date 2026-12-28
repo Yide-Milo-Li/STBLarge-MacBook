@@ -22,6 +22,44 @@ import ckpt_native  # Mistral native checkpoints (params.json, no config.json)
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
+NEEDED = {"architecture": 'the "architectures" entry of the checkpoint\'s config.json, e.g. "Qwen4MoeForConditionalGeneration"',
+          "dir": 'where the checkpoint goes on this machine, e.g. "~/models/Qwen4-35B-A3B"',
+          "repo": 'the checkpoint\'s Hugging Face repo id, e.g. "Qwen/Qwen4-35B-A3B"', "download": 'the size of its download, e.g. "about 114 GB"'}
+NEEDED_STEP = {"name": (str, "the copy's name, as stblarge convert prints it"), "copy": (str, 'what the copy\'s directory adds to the checkpoint\'s, e.g. ".f11"'),
+               "run": (list, "the command that makes the copy, a list of its words"), "gb": ((int, float), "the copy's size in GB, a number"),
+               "need_gb": ((int, float), "the free space that making it takes in GB, a number")}
+
+
+def check_entry(path, v):
+    """SystemExit with one line when a model.json (v, read from path) lacks a key the engine needs: which key, and what goes there.
+    With "variants", each of them has its own dir, repo and download. "convert" may be left out; each step in it has NEEDED_STEP's
+    keys, and "done" or "check"."""
+    def need(o, k, kind, what, where):
+        if not isinstance(o, dict) or not isinstance(o.get(k), kind) or o[k] in ("", []):
+            raise SystemExit(f'stbl: {path}{where}: "{k}" is missing or of the wrong kind; it is {what}')
+
+    def lists(o, k, where):
+        if not isinstance(o.get(k, []), list) or o.get(k) == [] and k == "variants":
+            raise SystemExit(f'stbl: {path}{where}: "{k}" is not a list of entries; leave it out when there are none')
+        return o.get(k, [])
+
+    def checkpoint(o, where):
+        for k in ("dir", "repo", "download"):
+            need(o, k, str, NEEDED[k], where)
+        for i, s in enumerate(lists(o, "convert", where), 1):
+            at = f'{where}, "convert" step {i}'
+            for k, (kind, what) in NEEDED_STEP.items():
+                need(s, k, kind, what, at)
+            if not s.get("done") and not s.get("check"):
+                raise SystemExit(f'stbl: {path}{at}: it needs "done", the file whose presence says the copy is whole, or "check", a command')
+
+    need(v, "architecture", str, NEEDED["architecture"], "")
+    for i, x in enumerate(lists(v, "variants", ""), 1):
+        checkpoint(x, f', "variants" entry {i}')
+    if "variants" not in v:
+        checkpoint(v, "")
+
+
 def _models():
     """model_type -> its model.json, the directories in name order."""
     found, root = {}, os.path.join(HERE, "models")
@@ -29,7 +67,11 @@ def _models():
         path = os.path.join(root, t, "model.json")
         if os.path.isfile(path):
             with open(path) as f:
-                found[t] = json.load(f)
+                try:
+                    found[t] = json.load(f)
+                except ValueError as e:
+                    raise SystemExit(f"stbl: {path} is not valid JSON: {e}") from None
+            check_entry(path, found[t])
     return found
 
 
