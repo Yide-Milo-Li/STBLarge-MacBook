@@ -490,7 +490,7 @@ void qw_config(stbl_model *m, const CkptMeta &g, const char *type, const std::ve
     h.ple_kw = g.u32("ple_conv_kernel_size");
     h.ngram = g.u32("ngram_size"), h.ngram_heads = g.u32("heads_per_ngram"), h.ngram_parts = g.u32("split_ngram_parts");
     h.eos = (int)g.u32("eos_token_id");
-    h.mtp = g.u32("mtp_num_hidden_layers");
+    h.mtp = g.kv.count("mtp_num_hidden_layers") ? g.u32("mtp_num_hidden_layers") : 0;  // a checkpoint without a draft head may not have it
     for (const std::string &t : g.strs("layer_types")) h.qsa.push_back(t == "full_attention");
     if ((int)h.qsa.size() < c.layers) throw std::runtime_error("qwen4_exp: short layer_types");
     h.qsa.resize(c.layers);
