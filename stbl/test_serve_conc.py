@@ -1171,6 +1171,9 @@ def features(ckpt, patch=None):
         out["features.stats"] = (st.get("parallel") == 3 and len(st.get("slots", [])) == 3 and "pos" not in st and "message_checkpoints" in st
                                  and "rss_gib" in st, f"parallel {st.get('parallel')}, slots {len(st.get('slots', []))}, "
                                  f"message checkpoints {st.get('message_checkpoints')}, saved {st.get('message_checkpoints_saved')}")
+        ids, held = [s.sid for s in eng.slot_sess if s], [x["session"] for x in st["slots"]]
+        out["features.stats_names_none"] = (bool(ids) and held == [s is not None for s in eng.slot_sess] and not any(i in json.dumps(st) for i in ids),
+                                            f"{len(ids)} conversations in the slots; the stats say {held}")
         out.update(marks_two(ckpt, srv.port, logs))
         out.update(slots_conc(ckpt, eng, srv.port, H.slot_dir))
         out.update(responses_chains(ckpt, srv.port))
@@ -1586,6 +1589,16 @@ def fmutant(name, check):
         FEATURE_MUTANTS[name] = (f, check)
         return f
     return reg
+
+
+@fmutant("the stats name the conversations in the slots", "features.stats_names_none")
+def m_stats_names(stack, eng):
+    real = eng.stats
+
+    def stats():
+        st = real()
+        return {**st, "slots": [{**x, "session": s.sid if s else None} for x, s in zip(st["slots"], eng.slot_sess)]}
+    setattr_ctx(stack, eng, "stats", stats)
 
 
 @fmutant("message checkpoints not looked up with --parallel", "features.marks_mid_change")

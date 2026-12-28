@@ -998,7 +998,7 @@ def conc_engine(srv):
             """serve.py's, less the one sequence's position and session, with the slots, the queue and the rounds."""
             with self.slk:
                 st = super().stats()
-                slots = [{"slot": k, "pos": self.lib.stbl_conc_seq_pos(self.c, k), "session": s.sid if s else None,
+                slots = [{"slot": k, "pos": self.lib.stbl_conc_seq_pos(self.c, k), "session": s is not None,
                           "busy": self.slot_claim[k] is not None} for k, s in enumerate(self.slot_sess)]
             st.pop("pos", None)
             st.pop("current", None)
