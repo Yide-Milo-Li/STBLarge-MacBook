@@ -6,7 +6,8 @@ weights that its chat.py reads, checked before a load (missing_files); "images_c
 (images_refused); "verify_table": true: the slope of its verify cost is not below the measured table's (run.verify_floor);
 one model_type with several checkpoints
 lists their own keys in "variants": entry()), chat.py (Chat: the chat encoding) and
-tools.py (Tools: a completion's reasoning, content and tool calls); Format(ckpt) puts the two together for run.py,
+tools.py (Tools: a completion's reasoning, content and tool calls), and, for a model with a draft head, draft.py (refused():
+which draft heads its recipe loads; no_draft()); Format(ckpt) puts the two together for run.py,
 serve.py and scripts/bench_suite.py. The models are the directories that have a model.json, found when this module loads."""
 
 import importlib.util
@@ -115,6 +116,29 @@ def _module(t, name):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def no_draft(ckpt):
+    """Why the engine cannot draft on ckpt: its model has no draft.py here, or draft.py's refused(ckpt, config, tensor names)
+    does not know the draft head in ckpt. None when it can, and when ckpt's config or tensor list cannot be read (what is wrong
+    there is the load's to say)."""
+    try:
+        t, native = model_type(ckpt), ckpt_native.is_native(ckpt)
+        with open(os.path.join(ckpt, "params.json" if native else "config.json")) as f:
+            cfg = json.load(f)
+        with open(os.path.join(ckpt, ckpt_native.INDEX if native else "model.safetensors.index.json")) as f:
+            names = set(json.load(f)["weight_map"])
+    except (OSError, ValueError, KeyError, TypeError, SystemExit):
+        return None
+    if not os.path.isfile(os.path.join(HERE, "models", t, "draft.py")):
+        return "the engine has no draft head for this model"
+    try:
+        # (a text-only config has no "text_config": its keys are at the top, where the engine reads them too, safetensors.cpp)
+        return _module(t, "draft").refused(ckpt, cfg if native else {**cfg, "text_config": cfg.get("text_config", cfg)}, names)
+    except KeyError as e:
+        return f"its config gives no {e.args[0]}"
+    except (TypeError, ValueError, IndexError):
+        return "its config describes the draft head in a form the engine does not know"
 
 
 _VISION = {}

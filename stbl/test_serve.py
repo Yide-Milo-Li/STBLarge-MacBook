@@ -867,6 +867,211 @@ def check_nodraft(ckpt):
     caught("nodraft.draft_called", isinstance(x, str) and "no draft head" in x, x[:80] if isinstance(x, str) else "no error")
 
 
+DRAFT_HEADS = {  # model_type -> (the draft head's part of the official config, tensor names its draft.py asks for)
+    "deepseek_v41": ({"text_config": {"num_hidden_layers": 40, "num_nextn_predict_layers": 3, "dspark_block_size": 5, "dspark_noise_token_id": 128799,
+                      "dspark_target_layer_ids": [37, 38, 39], "dspark_markov_rank": 256, "dspark_n_routed_experts": 128,
+                      "dspark_num_experts_per_tok": 3}}, [f"mtp.{s}.attn_norm.weight" for s in range(3)]),
+    "glm5_next": ({"text_config": {"num_hidden_layers": 45, "num_nextn_predict_layers": 1}}, ["model.language_model.layers.45.enorm.weight"]),
+    "hy_v4_flash": ({"text_config": {"num_hidden_layers": 42, "layer_types": ["deepseek_sparse_attention"] * 2 + (["sliding_attention"] * 3 + ["indexed"]) * 10,
+                                     "compressed_indexer_group_topk": 512, "compressed_indexer_compress_ratio": 4},
+                     "speculative_config": {"num_speculative_tokens": 5}, "dfly_mtp_fusion": "slot0", "dfly_target_index_topk": 2048,
+                     "dfly_enable_hidden_correction": True, "dfly_num_hidden_layers": 5, "dfly_mask_token_id": 120009,
+                     "dfly_target_index_layer": [25, 29, 33, 37, 41], "dfly_target_kv_layers": [25, 29, 33, 37, 41]},
+                    [f"model.dfly_layers.{t}.weight" for t in [f"{i}.{x}" for i in range(5) for x in (
+                        "self_attn.q_b_proj", "self_attn.linear_gate", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")] + [
+                        "mtp_fusion.eh_proj", "hidden_correction.gate_proj", "hidden_correction.up_proj", "hidden_correction.down_proj"]]),
+    "inkling2": ({"text_config": {"num_hidden_layers": 48, "hidden_size": 4608}, "mtp_config": {
+        "hidden_size": 4608, "num_attention_heads": 48, "num_key_value_heads": 8, "head_dim": 128, "q_bias": False, "o_bias": False,
+        "sliding_window_size": 1024, "block_size": 8, "markov_rank": 256, "markov_head_type": "rnn_hidden",
+        "target_layer_ids": [5, 11, 17, 23, 29, 35, 41, 48]}}, []),
+    "mistral_large5": ({"hybrid_layer_pattern": [], "gdp": {}, "dsa": {"topk": 2048, "n_heads": 4, "head_dim": 128, "norm_eps": 1e-06},
+                        "mtp": {"n_layers": 1, "norm_strategy": "megatron", "is_moe": True, "nope": "nope", "shortcut_moe": True,
+                                "dsa": {"topk": 2048, "n_heads": 4, "head_dim": 128, "norm_eps": 1e-06}}},
+                       ["mtp_layers.0.attention_norm.weight", "mtp_norm.weight"]),
+    "qwen4_exp": ({"text_config": {"mtp_num_hidden_layers": 1}}, ["mtp.pre_fc_norm_embedding.weight"]),
+    "qwen4_moe": ({"text_config": {"mtp_num_hidden_layers": 1}}, ["mtp.pre_fc_norm_embedding.weight"])}
+
+
+def check_draft_head(ckpt):
+    """run.use_draft (run.py, serve, chat, bench_suite.py: before stbl_open): the draft head is asked for on every model that has the
+    one its draft.py describes; without it, with another one, or on a model without draft.py, STBL_DSPARK is 0 with a line; a
+    checkpoint whose config or tensor list cannot be read, and STBL_DSPARK=0, are left as they are."""
+    import copy
+    import io
+
+    from unittest import mock
+
+    import model_registry as M
+    import run as R
+    had = os.environ.get("STBL_DSPARK")
+
+    def ask(d, given=None):  # -> (use_draft, STBL_DSPARK after it, its line)
+        os.environ.pop("STBL_DSPARK", None) if given is None else os.environ.update(STBL_DSPARK=given)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            r = R.use_draft(d)
+        return r, os.environ.get("STBL_DSPARK"), err.getvalue()
+
+    def write(d, t, cfg, names, mtp=True):
+        os.makedirs(d, exist_ok=True)
+        native = t == "mistral_large5"
+        with open(os.path.join(d, "params.json" if native else "config.json"), "w") as f:
+            json.dump(cfg if native else {"model_type": t, **cfg}, f)
+        with open(os.path.join(d, ("consolidated" if native else "model") + ".safetensors.index.json"), "w") as f:
+            json.dump({"weight_map": {n: "a.safetensors" for n in ["model.embed_tokens.weight", *names]}}, f)
+        if t == "inkling2" and mtp:
+            open(os.path.join(d, "mtp.safetensors"), "w").close()
+        return d
+
+    def holders(o, path=()):  # every key of the draft head's part of the config, as a path
+        for k, v in o.items():
+            yield path + (k,)
+            if isinstance(v, dict):
+                yield from holders(v, path + (k,))
+
+    off = lambda r: r[:2] == (False, "0") and r[2].startswith("stbl: no draft head: ") and r[2].count("\n") == 1
+    try:
+        with tempfile.TemporaryDirectory(prefix="stbl-test-draft-head-") as tmp:
+            bad = [] if set(DRAFT_HEADS) == set(M.MODELS) else [f"models without a case here: {sorted(set(M.MODELS) ^ set(DRAFT_HEADS))}"]
+            n = 0
+            for t, (cfg, names) in DRAFT_HEADS.items():
+                r = ask(write(os.path.join(tmp, t), t, cfg, names))
+                if r != (True, "1", ""):
+                    bad.append(f"{t}: {r}")
+                cases = [("no tensors", cfg, [], False)] + [(f"no {x}", cfg, [y for y in names if y != x], True) for x in names]
+                for path in holders(cfg):
+                    if path[-1] in ("text_config", "hybrid_layer_pattern", "gdp"):
+                        continue
+                    c = copy.deepcopy(cfg)
+                    o = c
+                    for k in path[:-1]:
+                        o = o[k]
+                    del o[path[-1]]
+                    cases.append((f"no {'.'.join(path)}", c, names, True))
+                for i, (what, c, ns, mtp) in enumerate(cases):
+                    r, n = ask(write(os.path.join(tmp, f"{t}-{i}"), t, c, ns, mtp)), n + 1
+                    if not off(r):
+                        bad.append(f"{t}, {what}: {r}")
+            flat = {}  # a text-only checkpoint's config: the same keys without "text_config"
+            for t in ("deepseek_v41", "qwen4_exp", "qwen4_moe", "hy_v4_flash"):
+                cfg, names = DRAFT_HEADS[t]
+                top = {**{k: v for k, v in cfg.items() if k != "text_config"}, **cfg["text_config"]}
+                flat[t] = ask(write(os.path.join(tmp, f"{t}-flat"), t, top, names)), ask(write(os.path.join(tmp, f"{t}-flat-none"), t, top, []))
+            say("draft_head.text_only_config", all(a == (True, "1", "") and off(b) for a, b in flat.values()), f"{flat}")
+            say("draft_head.known_or_off", not bad, f"{len(DRAFT_HEADS)} models draft; {n} without a part of the draft head decode without it {bad[:3]}")
+            cfg, names = DRAFT_HEADS["hy_v4_flash"]
+            other = [write(os.path.join(tmp, f"other-{i}"), "hy_v4_flash", {**cfg, **c}, names) for i, c in enumerate((
+                {"dfly_mtp_fusion": "slot1"}, {"speculative_config": {"num_speculative_tokens": 7}}, {"dfly_target_kv_layers": [24, 29, 33, 37, 41]},
+                {"dfly_target_index_layer": [24, 29, 33, 37, 41], "dfly_target_kv_layers": [24, 29, 33, 37, 41]}, {"dfly_enable_hidden_correction": False}))]
+            say("draft_head.another_kind", all(off(ask(d)) for d in other), f"{[ask(d)[2][:90] for d in other]}")
+            plain = write(os.path.join(tmp, "plain"), "qwen4_exp", *DRAFT_HEADS["qwen4_exp"])
+            M.MODELS["no_draft_here"] = {"architecture": "X"}
+            try:
+                new = ask(write(os.path.join(tmp, "new"), "no_draft_here", {}, []))
+            finally:
+                del M.MODELS["no_draft_here"]
+            none = os.path.join(tmp, "none")
+            os.makedirs(none)
+            broken = write(os.path.join(tmp, "broken"), "qwen4_exp", {"text_config": {}}, [])
+            with open(os.path.join(broken, "model.safetensors.index.json"), "w") as f:
+                f.write("{")
+            left = [ask(none), ask(broken), ask(ckpt), ask(plain, "2")]
+            say("draft_head.left_alone", off(new) and [r[0] for r in left] == [True] * 4 and [r[1] for r in left] == ["1"] * 3 + ["2"]
+                and ask(plain, "0") == ask(other[0], "0") == (False, "0", ""), f"a model without draft.py: {new}; unreadable, no tensor list: {left}")
+            seen = []
+            keep = FakeLib.stbl_open
+            FakeLib.stbl_open = lambda self, *a: seen.append(os.environ.get("STBL_DSPARK")) or keep(self, *a)
+            try:
+                import serve
+                real, serve.run.use_draft = serve.run.use_draft, lambda c: real(other[0])
+                try:
+                    os.environ.pop("STBL_DSPARK", None)
+                    e = make_engine(ckpt)
+                finally:
+                    serve.run.use_draft = real
+            finally:
+                FakeLib.stbl_open = keep
+            with mock.patch.object(M, "no_draft", lambda c: "none here"):  # run.py --spec: the plain loop, no draft call
+                os.environ.pop("STBL_DSPARK", None)
+                a = run_py(ckpt, "abcdefghijklmnopqrstuvwxyz", 20, 60, "--spec")
+            os.environ.pop("STBL_DSPARK", None)
+            b = run_py(ckpt, "abcdefghijklmnopqrstuvwxyz", 20, 60)
+            say("draft_head.run_py", not isinstance(a, str) and a[:3] == b[:3] and not a[3].kept_rows, f"{a if isinstance(a, str) else a[0][:4]}")
+            say("draft_head.off_before_open", seen == ["0"] and e.draft is False, f"STBL_DSPARK at stbl_open {seen}, the server drafts: {e.draft}")
+    finally:
+        os.environ.pop("STBL_DSPARK", None) if had is None else os.environ.update(STBL_DSPARK=had)
+
+
+def bench_run(ckpt, why):
+    """bench_suite.run on the stand-in library, no_draft giving why: (its text, its json, the draft calls made, STBL_DSPARK at the end)."""
+    import io
+    from unittest import mock
+
+    import bench_suite as B
+    import run as R
+    calls = []
+
+    class Lib(FakeLib):
+        """FakeLib for bench_suite: it passes pointers as ctypes objects and arrays of 7 drafts, reads a few counters more, and does not
+        roll back a forward of one position."""
+        def _write(self, addr, rows):
+            super()._write(addr.value if isinstance(addr, ctypes.c_void_p) else addr, rows)
+
+        def stbl_head_screen_mode(self, m):
+            return 0
+
+        def stbl_draft_auto(self, m, token, d, conf, *x):
+            calls.append(1)
+            if os.environ.get("STBL_DSPARK") == "0":
+                return self._fail("no draft head loaded (STBL_DSPARK)")
+            D, K = [0] * 8, [0.0] * 8
+            r = super().stbl_draft_auto(m, token, D, K, *x)
+            d[:], conf[:] = D[:len(d)], K[:len(conf)]
+            return r
+
+        def stbl_step_n(self, m, arr, n, logits, nx):
+            if self.batch and self.batch[1] == 1:
+                self.seq, self.batch = self.seq + self.batch[2], None
+            return super().stbl_step_n(m, arr, n, logits, nx)
+
+        def __getattr__(self, name):  # its counters and statistics: nothing counted
+            if not name.startswith("stbl_") or name == "stbl_bw_state":
+                raise AttributeError(name)
+            return lambda *a: 0
+    lib, real, work = Lib(Model()), ctypes.CDLL, tempfile.mkdtemp(prefix="stbl-test-bench-")
+    os.makedirs(os.path.join(work, "inputs"))
+    os.makedirs(os.path.join(work, "out"))
+    with open(os.path.join(work, "inputs", "a.json"), "w") as f:
+        json.dump({"turns": [{"ids": FakeTok().encode("sample something")}], "tokens": 60, "cat": "x"}, f)
+    so = os.path.join(work, "fake.so")
+    tok = type("Tok", (FakeTok,), {"__init__": lambda self, ck: None, "ckpt": None})
+    P = mock.patch.object
+    with P(ctypes, "CDLL", lambda n, *a, **k: LibProxy(lib) if n == so else real(n, *a, **k)), P(B, "CKPT", ckpt), P(B, "machine_state", dict), \
+            P(R, "Tok", tok), P(R, "noswap", lambda: None), P(R.model_registry, "no_draft", lambda c: why), P(sys, "path", list(sys.path)), \
+            mock.patch.dict(os.environ), contextlib.redirect_stdout(io.StringIO()):
+        for k in ("STBL_DSPARK", "SUITE_NOSPEC"):
+            os.environ.pop(k, None)
+        B.run(os.path.join(work, "out"), "a", work, so)
+        dsp = os.environ.get("STBL_DSPARK")
+    with open(os.path.join(work, "out", "a.ids.json")) as f, open(os.path.join(work, "out", "a.json")) as g:
+        return json.load(f)["text"], json.load(g), len(calls), dsp
+
+
+def check_bench_draft(ckpt):
+    """scripts/bench_suite.py drafts on a checkpoint whose draft head the engine takes, and decodes one token a forward, with no draft
+    call and the same text, on one without."""
+    scripts = os.path.join(os.path.dirname(HERE), "scripts")
+    if not os.path.isfile(os.path.join(scripts, "bench_suite.py")):
+        return print("SKIP bench_draft: no scripts/bench_suite.py beside stbl/", flush=True)
+    sys.path.append(scripts)
+    a, b = (run(lambda: bench_run(ckpt, why)) for why in (None, "none here"))
+    if isinstance(a, str) or isinstance(b, str):
+        return say("bench_draft.runs", False, f"{a if isinstance(a, str) else b}")
+    drafted = [r[1]["turns"][0]["drafts_verified_per_pass"] for r in (a, b)]
+    say("bench_draft.drafts", a[2] > 0 and a[3] == "1" and "nospec" not in a[1] and drafted[0] > 0, f"{a[2]} draft calls, {drafted[0]} drafts a pass")
+    say("bench_draft.no_draft_head", b[2] == 0 and b[3] == "0" and b[1].get("nospec") is True and drafted[1] == 0 and a[0] == b[0] and len(a[0][0]) > 10,
+        f"{b[2]} draft calls, STBL_DSPARK {b[3]}, the same text {a[0] == b[0]}")
+
+
 def check_first_run(ckpt):
     """A start that measures the verify table: open, measure, close, open; everything after it on the model opened last, whose cache the
     manifest is read into and written from, and the snapshots as at any start. A start that measures none opens once."""
@@ -9434,7 +9639,7 @@ def main():
     groups = {"p1": check_p1, "p2": check_p2, "ckpt": check_ckpt, "p3": check_p3, "sample": check_sampling, "io": check_stream_io, "hangup": check_hangup,
               "tools": check_tools, "defaults": check_defaults, "limits": check_limits, "stop": check_stop, "stop_think": check_stop_think, "reasoning": check_reasoning, "calls": check_calls, "no_tools": check_no_tools, "end_tokens": check_end_tokens, "misc": check_misc, "p4": check_p4, "shift": check_shift,
               "lenient": check_lenient, "light": check_light, "json_cut": check_json_cut,
-              "fastpick": check_fastpick, "sample_gpu": check_sample_gpu, "noleaf": check_noleaf, "nodraft": check_nodraft, "first_run": check_first_run, "price": check_verify_price, "stop_drafts": check_stop_drafts, "forced": check_forced,
+              "fastpick": check_fastpick, "sample_gpu": check_sample_gpu, "noleaf": check_noleaf, "nodraft": check_nodraft, "draft_head": check_draft_head, "bench_draft": check_bench_draft, "first_run": check_first_run, "price": check_verify_price, "stop_drafts": check_stop_drafts, "forced": check_forced,
               "procs": check_procs, "budget": check_budget, "think_cut": check_think_cut, "cmpl_lp": check_cmpl_lp,
               "prefill": check_prefill, "choice": check_choice, "strict_obj": check_strict_obj,
               "responses": check_responses, "anthropic": check_anthropic, "marks": check_marks, "metrics": check_metrics, "slots": check_slots,

@@ -456,6 +456,18 @@ def first_run(lib, m, tok, ckpt, load):
     return m
 
 
+def use_draft(ckpt):
+    """Before stbl_open: whether ckpt's draft head is loaded. STBL_DSPARK says so (unset: yes); a checkpoint without a draft head the
+    engine takes (model_registry.no_draft) turns it off, with a line that says why, and decodes one token at a time."""
+    if os.environ.setdefault("STBL_DSPARK", "1") in ("", "0"):
+        return False
+    why = model_registry.no_draft(ckpt)
+    if why:
+        print(f"stbl: no draft head: {why}; decoding one token at a time", file=sys.stderr, flush=True)
+        os.environ["STBL_DSPARK"] = "0"
+    return not why
+
+
 def drafts_to_verify(conf, cost, draft_s):
     """The draft count 0..len(conf) (the drafts stbl_draft gave) with the least expected seconds per generated token.
     Acceptance sigmoid(1.15 conf - 0.1): DSpark's fit, the engine's DraftCalib acc_a / acc_b."""
@@ -503,7 +515,7 @@ def main():
     auto = a.conf == "auto"
     a.conf = 0.0 if auto else float(a.conf)
     if a.spec:
-        os.environ.setdefault("STBL_DSPARK", "1")
+        a.spec = use_draft(CKPT)
 
     fmt = model_registry.Format(CKPT)
     tok = Tok(CKPT)

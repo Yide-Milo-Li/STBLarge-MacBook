@@ -240,6 +240,8 @@ def run(out_path, name, bench, lib_path, tokens=0):
     if nospec:  # 不载入草稿头；输出头筛选照常（默认它跟着草稿头开）
         os.environ["STBL_DSPARK"] = "0"
         os.environ.setdefault("STBL_HEAD_SCREEN", "1")
+    if hasattr(sys.modules["run"], "use_draft"):  # 没有草稿头的检查点：同 SUITE_NOSPEC，每轮只解一个 token
+        nospec = not sys.modules["run"].use_draft(CKPT)
     os.environ.setdefault("STBL_DSPARK", "1")
 
     lib = ctypes.CDLL(lib_path)
