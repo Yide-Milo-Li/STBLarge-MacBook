@@ -1,5 +1,6 @@
 {
   "architecture": "Qwen4MoeForConditionalGeneration",
+  "efforts": ["low", "high", "xhigh"],
   "files": ["tokenizer-compat/tokenizer.json"],
   "dir": "~/models/Qwen4-35B-A3B",
   "repo": "Qwen/Qwen4-35B-A3B",

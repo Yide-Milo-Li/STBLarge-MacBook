@@ -90,7 +90,7 @@ def check_thinks(d):
     rows, bad, fake_eos = 0, [], ts.FakeTok().decode([ts.EOS])
     e = ts.make_engine(d)
     end = e.E.thinking_end
-    levels = serve.TEMPLATE_EFFORTS.get(T, ((), ""))[0]
+    levels = tuple(serve.model_registry.MODELS[T].get("efforts", ()))
     say("thinks.levels", levels == ("low", "high", "max"), f"{levels}")
     routes = [("messages", f"effort {x}", {"thinking": {"type": "adaptive"}, "output_config": {"effort": x}}) for x in serve.ANTHROPIC_EFFORTS]
     routes += [("messages", "adaptive", {"thinking": {"type": "adaptive"}})]

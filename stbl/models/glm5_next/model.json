@@ -1,5 +1,6 @@
 {
   "architecture": "Glm5NextForConditionalGeneration",
+  "efforts": ["low", "high", "max"],
   "dir": "~/models/GLM-5.3-Flash",
   "repo": "zai-org/GLM-5.3-Flash",
   "revision": "46a050bec13002ad29ee795c16e61cf4fa3c4a9c",

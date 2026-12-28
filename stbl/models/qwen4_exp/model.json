@@ -1,5 +1,6 @@
 {
   "architecture": "Qwen4ExpForConditionalGeneration",
+  "efforts": ["low", "medium", "xhigh"],
   "files": ["chat_template.jinja"],
   "variants": [
     {"quant_method": "modelopt",

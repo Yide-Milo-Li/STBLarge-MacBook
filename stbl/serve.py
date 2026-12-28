@@ -60,7 +60,7 @@ POST /v1/responses (OpenAI Responses API; GET / DELETE /v1/responses/{id}): on t
 takes); previous_response_id reads the conversation of a response kept in memory (--responses-store).
 POST /v1/messages (Anthropic Messages API: system, messages with text / image / tool_use / tool_result blocks, tools, thinking,
 tool_choice, stop_sequences, temperature / top_p / top_k, output_config format (or output_format) json_schema and effort (as
-the template's level: TEMPLATE_EFFORTS), stream; serve's own keys as on /v1/responses: seed, min_p, penalties, DRY / XTC /
+the template's level: template_effort), stream; serve's own keys as on /v1/responses: seed, min_p, penalties, DRY / XTC /
 mirostat, structured outputs, ...; chat's response_format and reasoning_effort) and /v1/messages/count_tokens go through the
 same chat path; chat's max_completion_tokens is the output limit when max_tokens is not given. The keys of other APIs with a
 field here (stop, chat_template_kwargs, thinking_budget, parallel_tool_calls), log probabilities and n above 1 are a 400 that
@@ -1061,6 +1061,7 @@ class Engine:
         self.accept_ratio = getattr(a, "draft_accept_ratio", 1.0)                    # ratio_of() when the request does not say
         self.mid_system = getattr(a, "mid_system", "inline")                         # place_system()
         self.mid_keeps = keeps_mid_system(self.E)
+        self.said_no_levels = False                                                  # with_levels()
         self.max_images = getattr(a, "max_images", None)                             # images_of(): None, no bound
         self.dev_keeps, dev_how = keeps_developer(self.E)                            # placed()
         err = ctypes.create_string_buffer(512)
@@ -1832,7 +1833,18 @@ class Engine:
         return Stopper.of(req, self.tok, self.stops_after(req, think))
 
     def think_of(self, req):
-        return think_mode(req, self.default_kwargs)
+        return self.with_levels(think_mode(req, self.default_kwargs))
+
+    def with_levels(self, think):
+        """thinking_mode think; on a model without reasoning efforts (its model.json lists no "efforts") without the level, so thinking
+        stays on, said once."""
+        mode, _, effort = think.partition(":")
+        if not effort or model_registry.MODELS[self.E.model_type].get("efforts"):
+            return think
+        if not self.said_no_levels:
+            self.said_no_levels = True
+            log(f"this model has no reasoning efforts: {effort!r} is read as thinking on, without a level")
+        return mode
 
     def sampler_of(self, req, choice=0):
         """The request's Sampler (None: greedy), its sampling keys over the server's --override-generation-config."""
@@ -2500,28 +2512,16 @@ RESTORE_NEXT = {"saved by another engine build": ": save it again on a server of
                 "its state file does not match its checksum": ": save it again"}
 
 
-ANTHROPIC_EFFORTS = ("low", "medium", "high", "xhigh", "max")  # output_config.effort, lowest first
-# The reasoning efforts each model's chat template takes (models/<type>/chat.py), lowest first, and the engine's thinking_mode
-# that asks for one. Anthropic's output_config.effort becomes the template's level of the same name, else the next higher one it
-# has, else its highest: Qwen3.8-Flash-Next high, xhigh, max -> xhigh (its default), GLM-5.3-Flash medium -> high, xhigh -> max,
-# Hunyuan low, medium -> high, xhigh -> max, DeepSeek-V4.1 medium -> high, xhigh -> max (its encoding's named levels; it also takes
-# 1 to 100), Qwen4-35B-A3B medium -> high, max -> xhigh, Inkling 2 Small each to its own (its template has all five). A model not
-# here has no levels: the effort changes nothing there.
-# Whether the turn then thinks is the model's chat.py's to say (Format.thinks), as for every thinking_mode.
-TEMPLATE_EFFORTS = {"qwen4_exp": (("low", "medium", "xhigh"), "thinking:{}"), "glm5_next": (("low", "high", "max"), "thinking:{}"),
-                    "hy_v4_flash": (("high", "max"), "thinking:{}"), "deepseek_v41": (("low", "high", "max"), "thinking:{}"),
-                    "qwen4_moe": (("low", "high", "xhigh"), "thinking:{}"),
-                    "inkling2": (("low", "medium", "high", "xhigh", "max"), "thinking:{}"),
-                    "mistral_large5": (("low", "high", "max"), "thinking:{}")}  # NemoChonk-Nano: its tekken.json's levels
+ANTHROPIC_EFFORTS = model_registry.EFFORTS  # output_config.effort, lowest first
 
 
 def template_effort(model_type, effort):
-    """The thinking_mode of Anthropic's output_config.effort on model_type (TEMPLATE_EFFORTS); None when it has no levels."""
-    levels, form = TEMPLATE_EFFORTS.get(model_type, ((), ""))
-    if not levels:
-        return None
+    """The thinking_mode of Anthropic's output_config.effort on model_type: the level of that name that its chat template takes (its
+    model.json's "efforts"), else the next higher one, else its highest; None when it has no levels. Whether the turn then thinks is
+    the model's chat.py's to say (Format.thinks), as for every thinking_mode."""
+    levels = model_registry.MODELS[model_type].get("efforts")
     r = ANTHROPIC_EFFORTS.index
-    return form.format(next((lv for lv in levels if r(lv) >= r(effort)), levels[-1]))
+    return "thinking:" + next((lv for lv in levels if r(lv) >= r(effort)), levels[-1]) if levels else None
 
 
 def anthropic_request(eng, req):
@@ -2547,11 +2547,11 @@ def anthropic_request(eng, req):
     if not eng.E.thinks(think) or think.startswith("thinking:") and (eff or aeff is None):
         return opts, think  # no thinking, or its effort already set (reasoning_effort, the server's default)
     if eff:
-        return opts, f"thinking:{eff}"
+        return opts, eng.with_levels(f"thinking:{eff}")
     if aeff is not None:
-        return opts, template_effort(eng.E.model_type, aeff) or think
+        return opts, template_effort(eng.E.model_type, aeff) or eng.with_levels(f"thinking:{aeff}")
     d = eng.default_kwargs.get("reasoning_effort")
-    return opts, f"thinking:{d}" if d and think == "thinking" else think
+    return opts, eng.with_levels(f"thinking:{d}") if d and think == "thinking" else think
 
 
 def anthropic_format(req):

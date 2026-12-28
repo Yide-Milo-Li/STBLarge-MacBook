@@ -3,7 +3,8 @@ architectures[0]) names the model, as it names the engine's recipe (stbl/core/re
 stbl/models/<model_type>/ holds model.json (its architectures[0], default checkpoint directory, Hugging Face repo and
 download size; "default": true for the model without --model / a MODEL argument; "files": the checkpoint's files besides the
 weights that its chat.py reads, checked before a load (missing_files); "images_checked": true where images are taken
-(images_refused); "verify_table": true: the slope of its verify cost is not below the measured table's (run.verify_floor);
+(images_refused); "verify_table": true: the slope of its verify cost is not below the measured table's (run.verify_floor); "efforts": the
+reasoning efforts its chat template takes, lowest first, by EFFORTS' names (serve.template_effort), none without it;
 one model_type with several checkpoints
 lists their own keys in "variants": entry()), chat.py (Chat: the chat encoding) and
 tools.py (Tools: a completion's reasoning, content and tool calls), and, for a model with a draft head, draft.py (refused():
@@ -30,6 +31,9 @@ NEEDED_STEP = {"name": (str, "the copy's name, as stblarge convert prints it"), 
                "need_gb": ((int, float), "the free space that making it takes in GB, a number")}
 
 
+EFFORTS = ("low", "medium", "high", "xhigh", "max")  # the names of reasoning efforts, lowest first
+
+
 def check_entry(path, v):
     """SystemExit with one line when a model.json (v, read from path) lacks a key the engine needs: which key, and what goes there.
     With "variants", each of them has its own dir, repo and download. "convert" may be left out; each step in it has NEEDED_STEP's
@@ -54,6 +58,8 @@ def check_entry(path, v):
                 raise SystemExit(f'stbl: {path}{at}: it needs "done", the file whose presence says the copy is whole, or "check", a command')
 
     need(v, "architecture", str, NEEDED["architecture"], "")
+    if [e for e in EFFORTS if e in lists(v, "efforts", "")] != v.get("efforts", []):
+        raise SystemExit(f'stbl: {path}: "efforts" lists the chat template\'s reasoning efforts, lowest first, out of {", ".join(EFFORTS)}')
     for i, x in enumerate(lists(v, "variants", ""), 1):
         checkpoint(x, f', "variants" entry {i}')
     if "variants" not in v:

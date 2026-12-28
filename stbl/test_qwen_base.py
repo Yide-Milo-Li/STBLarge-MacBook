@@ -115,6 +115,7 @@ def entries_part(root):
     cases += [("a convert step without done and check", cut(v, "convert", 0, "done"), '"convert" step 1', '"done"'), ("dir a number", {**v, "dir": 3}, '"dir"', "wrong kind"),
               ("dir empty", {**v, "dir": ""}, '"dir"', "missing"), ("variants empty", {**w, "variants": []}, '"variants"', "not a list"),
               ("variants an object", {**w, "variants": {}}, '"variants"', "not a list"), ("a list", [], '"architecture"', "missing")]
+    cases += [(f"efforts {x}", {**v, "efforts": x}, '"efforts"') for x in (["high", "low"], ["low", "huge"], "low")]
     bad = {n: got for n, x, *want in cases for got in [refused(x)] if not got or "\n" in got or not all(s in got for s in ("stbl/models/x/model.json", *want))}
     check(f"{len(cases)} broken ones, each named in one line", not bad, str(bad)[:300] or refused(cases[1][1]))
     tree = os.path.join(root, "tree")  # as a user meets it: stblarge list on a tree with one broken model.json

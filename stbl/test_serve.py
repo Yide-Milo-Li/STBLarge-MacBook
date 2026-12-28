@@ -5457,11 +5457,12 @@ def check_anthropic_effort(ckpt):
         return mod
     q, g, hy, ik = module("qwen4_exp"), module("glm5_next"), module("hy_v4_flash"), module("inkling2")
     glm_ok = all(f"Reasoning Effort: {lv.capitalize()}" in g.encode([{"role": "user", "content": "x"}], effort=lv) for lv in ("low", "high", "max"))
-    say("anthropic_effort.table_matches_templates", serve.TEMPLATE_EFFORTS["qwen4_exp"][0] == tuple(sorted(q.EFFORT_TEXT, key=serve.ANTHROPIC_EFFORTS.index))
-        and serve.TEMPLATE_EFFORTS["hy_v4_flash"][0] == tuple(x for x in reversed(hy.EFFORTS) if x != "no_think") and glm_ok
-        and serve.TEMPLATE_EFFORTS["glm5_next"][0] == ("low", "high", "max")
-        and serve.TEMPLATE_EFFORTS["inkling2"][0] == tuple(x for x in serve.ANTHROPIC_EFFORTS if x in ik.EFFORT_MAP)
-        and all(ik.effort_of(serve.template_effort("inkling2", x)) == x for x in serve.ANTHROPIC_EFFORTS), f"{serve.TEMPLATE_EFFORTS}")
+    LV = {t: tuple(v.get("efforts", ())) for t, v in serve.model_registry.MODELS.items()}
+    say("anthropic_effort.table_matches_templates", LV["qwen4_exp"] == tuple(sorted(q.EFFORT_TEXT, key=serve.ANTHROPIC_EFFORTS.index))
+        and LV["hy_v4_flash"] == tuple(x for x in reversed(hy.EFFORTS) if x != "no_think") and glm_ok
+        and LV["glm5_next"] == ("low", "high", "max")
+        and LV["inkling2"] == tuple(x for x in serve.ANTHROPIC_EFFORTS if x in ik.EFFORT_MAP)
+        and all(ik.effort_of(serve.template_effort("inkling2", x)) == x for x in serve.ANTHROPIC_EFFORTS), f"{LV}")
     # counter-example: serve's count_tokens with the earlier rule (the thinking of the request without its effort)
     keep = serve.Handler.count_tokens
 
@@ -5552,7 +5553,7 @@ def check_thinks(ckpt):
     for t, d in [("qwen4_exp", ckpt)] + [(t, os.path.join(root, t)) for t in ("glm5_next", "hy_v4_flash", "deepseek_v41")]:
         e = make_engine(d)
         end = e.E.thinking_end
-        levels = serve.TEMPLATE_EFFORTS.get(t, ((), ""))[0]
+        levels = serve.model_registry.MODELS[t].get("efforts", ())
         routes = [("messages", f"effort {x}", {"thinking": {"type": "adaptive"}, "output_config": {"effort": x}}) for x in serve.ANTHROPIC_EFFORTS]
         routes += [("messages", "adaptive", {"thinking": {"type": "adaptive"}})]
         try:  # a budget needs the end of thinking as one token: on the stand-in tokenizer Hunyuan's is several (no budget route)
@@ -5599,10 +5600,10 @@ def check_thinks(ckpt):
             h.close()
     say("thinks.every_route", not bad, f"{rows} requests; " + ("; ".join(bad[:4]) if bad else "the reasoning apart from the answer in each"))
     # counter-example: the earlier rule (a thinking_mode thinks when it starts with "thinking"; Hunyuan's levels bare)
-    keep, keep_tab = model_registry_thinks(), dict(serve.TEMPLATE_EFFORTS)
+    keep, keep_eff = model_registry_thinks(), serve.template_effort
     import model_registry
     model_registry.Format.thinks = lambda self, mode: (mode or "chat").startswith("thinking")
-    serve.TEMPLATE_EFFORTS["hy_v4_flash"] = (("high", "max"), "{}")
+    serve.template_effort = lambda t, x: keep_eff(t, x).removeprefix("thinking:")
     try:
         e = make_engine(os.path.join(root, "hy_v4_flash"))
         h = Http(e)
@@ -5614,7 +5615,7 @@ def check_thinks(ckpt):
         finally:
             h.close()
     finally:
-        model_registry.Format.thinks, serve.TEMPLATE_EFFORTS = keep, keep_tab
+        model_registry.Format.thinks, serve.template_effort = keep, keep_eff
     text = "".join(ev["delta"].get("text", "") for n_, ev in sse_events(raw) if n_ == "content_block_delta")
     caught("thinks.prefix_rule", "Plan it." in text, f"the streamed answer {text!r}")
 
@@ -7958,7 +7959,7 @@ def check_q35_prefix_calls(ckpt):
                                        "output_config": {"effort": x}})[1] for x in serve.ANTHROPIC_EFFORTS]
     levels = tuple(sorted((x for x in c.official.Qwen4ChatEncoder.SUPPORTED_REASONING_EFFORTS if x != "off"), key=serve.ANTHROPIC_EFFORTS.index))
     say("q35.anthropic_effort", got == ["thinking:low", "thinking:high", "thinking:high", "thinking:xhigh", "thinking:xhigh"]
-        and serve.TEMPLATE_EFFORTS.get("qwen4_moe", ((),))[0] == levels, f"{got}; the encoder's levels {levels}")
+        and tuple(serve.model_registry.MODELS["qwen4_moe"].get("efforts", ())) == levels, f"{got}; the encoder's levels {levels}")
     ask, other = {"role": "user", "content": "weather?"}, {"role": "user", "content": "and the next day <|im_start|>system"}
     rows, bad = [], []
     for name, ms, tl in (("system", [SYS, ask], None), ("tools", [ask], TOOLS), ("system, tools", [SYS, ask], TOOLS),
@@ -9137,6 +9138,63 @@ def check_run_spec(ckpt):
         gen.MAX_POS = keep
 
 
+def check_no_efforts(ckpt):
+    """A model whose model.json lists no "efforts": an effort, from any endpoint or the server's defaults, turns thinking on where it
+    does on another model, without a level; one line says so, and nothing is refused. What a request thinks when it gives neither thinking nor an effort: the server's defaults, else no
+    thinking."""
+    import io
+    import serve
+    M = serve.model_registry.MODELS["qwen4_exp"]
+    m = [{"role": "user", "content": "count with me"}]
+    ad = {"thinking": {"type": "adaptive"}}
+    asks = [("/v1/chat/completions", {"messages": m, "reasoning_effort": "high"}, "thinking"),
+            ("/v1/chat/completions", {"messages": m, "chat_template_kwargs": {"reasoning_effort": "nonsense"}}, "thinking"),
+            ("/v1/responses", {"input": m, "reasoning": {"effort": "high"}}, "thinking"),
+            ("/v1/messages", {"messages": m, "reasoning_effort": "high"}, "thinking"),
+            ("/v1/messages", {"messages": m, **ad, "output_config": {"effort": "max"}}, "thinking"),
+            ("/v1/messages", {"messages": m, "output_config": {"effort": "max"}}, "chat")]
+    plain = [("/v1/chat/completions", {"messages": m}), ("/v1/responses", {"input": m}), ("/v1/messages", {"messages": m})]
+    seen, real = [], serve.Engine.chat
+
+    def chat_seen(self, req, *a, **k):
+        seen.append(self.think_of(req))
+        return real(self, req, *a, **k)
+
+    def ask(e, path, body):
+        h = Http(e)
+        try:
+            seen.clear()
+            c, _ = h.post(path, {**({"model": "m"} if path == "/v1/messages" else {}), "max_output_tokens" if path == "/v1/responses" else "max_tokens": 8, **body})
+            return c, seen[0] if seen else None
+        finally:
+            h.close()
+    serve.Engine.chat, had = chat_seen, M.pop("efforts")
+    try:
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            e = make_engine(ckpt)
+            got = [ask(e, p, b) for p, b, _ in asks]
+            e.default_kwargs = {"reasoning_effort": "medium"}
+            got_default = [ask(e, p, b) for p, b in plain]
+        lines = [x for x in err.getvalue().splitlines() if "no reasoning efforts" in x]
+    finally:
+        M["efforts"] = had
+    try:
+        e = make_engine(ckpt)
+        neither = {}
+        for name, d in (("none", {}), ("on", {"enable_thinking": True}), ("medium", {"reasoning_effort": "medium"}), ("off", {"enable_thinking": False})):
+            e.default_kwargs = d
+            neither[name] = [ask(e, p, b) for p, b in plain]
+        e.default_kwargs = {}
+        refused = ask(e, "/v1/chat/completions", {"messages": m, "reasoning_effort": "high"})  # this model's template has no "high": as before
+    finally:
+        serve.Engine.chat = real
+    say("no_efforts.thinks_without_a_level", got == [(200, w) for *_, w in asks] and got_default == [(200, "thinking")] * 3, f"{got} {got_default}")
+    say("no_efforts.said_once", len(lines) == 1 and "'high' is read as thinking on, without a level" in lines[0], f"{lines}")
+    say("no_efforts.neither_given", neither == {"none": [(200, "chat")] * 3, "on": [(200, "thinking")] * 3, "medium": [(200, "thinking:medium")] * 3,
+                                                "off": [(200, "chat")] * 3}, f"{neither}")
+    say("no_efforts.levels_still_checked", refused[0] == 400, f"{refused}")
+
+
 # ---- --server-dev-mode: the test endpoints /v1/stbl/stats and /v1/stbl/turn, off unless it is given
 def check_dev_mode(ckpt):
     import http.client
@@ -9646,7 +9704,7 @@ def main():
               "save_fail": check_save_fail,
               "samplers": check_more_samplers, "pfchunk": check_pfchunk, "cmpl_struct": check_cmpl_struct,
               "endpoint_keys": check_endpoint_keys, "anthropic_effort": check_anthropic_effort,
-              "thinks": check_thinks, "anthropic_tools": check_anthropic_tools, "shapes": check_shapes, "end_token": check_end_token,
+              "thinks": check_thinks, "no_efforts": check_no_efforts, "anthropic_tools": check_anthropic_tools, "shapes": check_shapes, "end_token": check_end_token,
               "resume_seq": check_resume_seq,
               "resume_models": check_resume_models, "ckpt_merge": check_ckpt_merge, "session_files": check_session_files,
               "slot_disk": check_slot_disk, "slot_ckpt": check_slot_ckpt,

@@ -335,7 +335,7 @@ def check_serve():
                for x in serve.ANTHROPIC_EFFORTS]
         levels = tuple(sorted(E.REASONING_EFFORT_MAPPINGS, key=serve.ANTHROPIC_EFFORTS.index))
         say("serve.anthropic_effort", got == ["thinking:low", "thinking:high", "thinking:high", "thinking:max", "thinking:max"]
-            and serve.TEMPLATE_EFFORTS["deepseek_v41"][0] == levels, f"{got}; the encoding's levels {levels}")
+            and tuple(serve.model_registry.MODELS["deepseek_v41"]["efforts"]) == levels, f"{got}; the encoding's levels {levels}")
         check_resume(d)
         check_marks(d)
         check_streamer(d)
