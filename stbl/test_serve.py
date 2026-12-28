@@ -4935,6 +4935,88 @@ def check_slots(ckpt):
         h.close()
 
 
+def wrong_types(js):
+    """[(the place, the record js with the value there of another type)] of a save's .json, its places in turn."""
+    out = []
+
+    def walk(x, path):
+        for k in (x if isinstance(x, dict) else range(min(len(x), 1))):  # (of a list its first)
+            for v in (None, True, 7, 2.5, "x", [], {}, [None], ["x"], {"a": 1}):
+                if type(v) is not type(x[k]) or v in ([None], ["x"]):
+                    new = json.loads(json.dumps(js))
+                    at = new
+                    for q in path:
+                        at = at[q]
+                    at[k] = v
+                    out.append((".".join(map(str, [*path, k])), v, new))
+            if isinstance(x[k], (dict, list)):
+                walk(x[k], [*path, k])
+    walk(js, [])
+    return out + [("(the record)", v, v) for v in (None, 7, "x", [], [1], {})]
+
+
+def check_slot_types(ckpt):
+    """A save whose .json has a value of another type, at every place: restore answers (400, or 200 where the value is not used), the
+    conversation of that id and the others go on as they were, and one that was restored goes on as the one saved. erase counts what
+    restore read."""
+    import serve
+    import session_files
+    from unittest import mock
+    d, keep_dir, eng = tempfile.mkdtemp(prefix="stbl-test-types-"), serve.Handler.slot_dir, make_engine(ckpt)
+    eng.fake.leaf_every = 2
+    h, p = Http(eng), os.path.join(d, "s.json")
+    serve.Handler.slot_dir = d
+    talk = lambda sid, msgs, n=8: h.post("/v1/chat/completions", {"messages": msgs, "max_tokens": n, "conversation_id": sid, "stbl_ids": True})[1]  # noqa: E731
+    m1, HELD = [SYS, {"role": "user", "content": "first question"}], "the engine not given back in 10 s"
+    try:
+        m2 = m1 + [talk("a", m1)["choices"][0]["message"], {"role": "user", "content": "second question"}]
+        h.post("/slots/a?action=save", {"filename": "s"})
+        js = json.load(open(p))
+        want = talk("a", m2)["stbl"]["ids"]
+
+        def sweep():
+            bad, codes, places = [], {}, set()
+            for where, v, new in wrong_types(js):
+                json.dump(new, open(p, "w"))
+                for sid in ("c", "o"):
+                    talk(sid, m1)
+                had = {sid: list(eng.store.get(sid).hist) for sid in ("c", "o")}
+                got = run(lambda: h.post("/slots/c?action=restore", {"filename": "s"}))
+                code = got[0] if isinstance(got, tuple) else type(got).__name__
+                codes[code] = codes.get(code, 0) + 1
+                if code == 200:
+                    places.add(where)
+                with eng.adm:  # (the engine is given back just after the reply is sent)
+                    free = eng.adm.wait_for(lambda: not eng.running, 10)
+                other = [sid for sid in ("c", "o") if (sid == "o" or code != 200) and list(eng.store.get(sid).hist) != had[sid]]
+                wrong = ([] if code in (200, 400) else ["not a 200 or a 400"]) + ([f"changed: {other}"] if other else []) + ([] if free else [HELD])
+                if free and talk("c", m2).get("stbl", {}).get("ids") != want:
+                    wrong.append("the next answer differs")
+                if wrong:
+                    bad.append((where, v, code, wrong))
+                if not free:  # (the next request would wait for good)
+                    break
+            return bad, codes, sorted(places)
+        bad, codes, places = sweep()
+        say("slot_types.answered", not bad and codes[400] > 100, f"{codes}; restored with another value at {places}; {len(bad)} {bad[:3]}")
+        if bad and HELD in bad[-1][3]:
+            return
+        json.dump(js, open(p, "w"))
+        c, r = h.post("/slots/n?action=restore", {"filename": "s"})
+        say("slot_types.whole_one_restored", c == 200 and talk("n", m2)["stbl"]["ids"] == want, f"{c} {r}")
+        with mock.patch.object(serve, "SHAPE_ERRORS", (KeyError,)):
+            bad = sweep()[0]
+        caught("slot_types.connection_closed", any(x[2] not in (200, 400) for x in bad), f"{len(bad)} {bad[:1]}")
+        json.dump(js, open(p, "w"))
+        with mock.patch.object(eng, "mem_left", lambda: 1):  # its checkpoint alone
+            c, r = h.post("/slots/part?action=restore", {"filename": "s"})
+        n = h.post("/slots/part?action=erase", {})[1]["n_erased"]
+        say("slot_types.erase_counts_a_part", c == 200 and 0 < r["n_restored"] == n < len(js["session"]["hist"]), f"restored {r.get('n_restored')} of {len(js['session']['hist'])}, erased {n}")
+    finally:
+        serve.Handler.slot_dir = keep_dir
+        h.close()
+
+
 # ---- a state the engine cannot save: the sequence it holds is lost, no other conversation is, and the next request goes on
 SAVE_ERROR = "MTP acquire: the expert read failed"
 
@@ -9798,7 +9880,7 @@ def main():
               "thinks": check_thinks, "no_efforts": check_no_efforts, "anthropic_tools": check_anthropic_tools, "shapes": check_shapes, "end_token": check_end_token,
               "resume_seq": check_resume_seq,
               "resume_models": check_resume_models, "ckpt_merge": check_ckpt_merge, "session_files": check_session_files,
-              "slot_disk": check_slot_disk, "slot_ckpt": check_slot_ckpt,
+              "slot_disk": check_slot_disk, "slot_ckpt": check_slot_ckpt, "slot_types": check_slot_types,
               "mid_system": check_mid_system,
               "queue": check_queue, "stream_end": check_stream_end, "native_ids": check_native_ids,
               "prefix_disk": check_prefix_disk, "prefix_fp": check_prefix_fp, "prune": check_prune, "spill": check_spill, "spill_switch": check_spill_switch,

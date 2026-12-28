@@ -791,15 +791,19 @@ class Chat:
         if not name:
             have = sorted(f[:-5] for f in os.listdir(d) if f.endswith(".json")) if os.path.isdir(d) else []
             return print("Usage:\n  /load <name>" + (f"\nSaved sessions: {', '.join(have)}" if have else f"\nNo saved sessions in {d}"))
-        eng = self.eng
+        eng, sid = self.eng, f"cli-{self.n_sid + 1}"
         try:
-            data, sess, why = session_files.load(eng, os.path.join(d, name), self.srv.Session, f"cli-{self.n_sid + 1}")
-        except (OSError, ValueError) as e:
-            return print(f"Couldn't load session '{name}': {getattr(e, 'strerror', None) or e}")
+            data, sess, why = session_files.load(eng, os.path.join(d, name), self.srv.Session, sid)
+            msgs, s = data["messages"], {**self.s, **{k: v for k, v in data["settings"].items() if k in self.s and k not in ("verbose", "hidethinking")}}
+            eng.enc(eng.placed(msgs + [{"role": "user", "content": "x"}]), s["think"])  # the next request will read them
+            self.srv.Sampler.of({k: s[k] for k in SAMPLING})
+            eng.ratio_of({"draft_accept_ratio": 1.0 if s["accept"] is None else s["accept"]})
+        except (OSError, ValueError, *self.srv.SHAPE_ERRORS) as e:
+            eng.drop(sid)
+            return print(f"Couldn't load session '{name}': {session_files.said(e)}")
         eng.drop(self.sid)
         self.new_sid()
-        self.msgs = data["messages"]
-        self.s.update({k: v for k, v in data["settings"].items() if k in self.s and k not in ("verbose", "hidethinking")})
+        self.msgs, self.s = msgs, s
         self.pos, how = (len(sess.hist) or len(sess.ckpt_ids), "it goes on from its saved state") if sess else (0, "the whole conversation is fed with the next message")
         self.unread = why if sess is None and why != "no engine state saved" else None
         if why == "saved by another engine build":

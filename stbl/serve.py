@@ -3078,7 +3078,7 @@ class Handler(BaseHTTPRequestHandler):
             with eng.exclusive():
                 eng.hold(sid)
                 s = eng.store.get(sid)
-                n = len(s.hist) if s is not None else 0
+                n = (len(s.hist) or len(s.ckpt_ids)) if s is not None else 0
                 self.worked = eng.drop(sid)
             return self.reply(200, {"id_slot": sid, "n_erased": n})
         if not self.slot_dir:
@@ -3111,8 +3111,8 @@ class Handler(BaseHTTPRequestHandler):
             except OSError as e:
                 self.worked = False
                 return self.fail(404, f"cannot restore {req['filename']!r}: {e.strerror or e}")
-            except (ValueError, KeyError) as e:
-                return self.fail(400, f"cannot restore {req['filename']!r}: {e}")
+            except (ValueError, *SHAPE_ERRORS) as e:
+                return self.fail(400, f"cannot restore {req['filename']!r}: {session_files.said(e)}")
             if sess is None:  # the conversation sid is left as it was
                 if why == "its state file does not match its checksum":
                     log(f"slot restore: {base}.state does not match its checksum: not restored")

@@ -1712,6 +1712,29 @@ def check_load_part(ckpt, root):
         return bad
     bad = not_read()
     say("load_part.state_not_read", not bad, f"{len(spoil)} reasons, 5 cases each; {len(bad)} {bad[:2]}")
+    # a save whose .json has a value of another type, at every place: /load says why, and the conversation goes on as it was; or it is
+    # loaded, and the next message is answered
+    d, old = saved()
+    p, js, tried, bad = os.path.join(d, "chats", "a.json"), json.loads(old["a.json"]), {}, []
+    for where, v, wrong in ts.wrong_types(js):
+        if where == "settings.temperature" and v == 7:  # one that is taken (so hot that the stand-in model writes tokens its tokenizer has not)
+            continue
+        json.dump(wrong, open(p, "w"))
+        c = new(d)
+        do(c, "first question")
+        had = c.sid, list(c.msgs), dict(c.s), list(c.eng.store.get(c.sid).hist), sorted(c.eng.sessions)
+        try:
+            said = do(c, "/load a")
+            same = had == (c.sid, c.msgs, c.s, list(c.eng.store.get(c.sid).hist), sorted(c.eng.sessions)) if "Couldn't load" in said else "Loaded session" in said
+            n = len(c.msgs)
+            do(c, "next")
+            ok = same and len(c.msgs) == n + 2
+        except Exception as e:  # noqa: BLE001
+            said, ok = repr(e), False
+        tried[said[:8]] = tried.get(said[:8], 0) + 1
+        if not ok:
+            bad.append((where, v, said[:120]))
+    say("load_part.another_type", not bad and tried.get("Couldn't", 0) > 100, f"{tried}; {len(bad)} {bad[:3]}")
     d = tempfile.mkdtemp(prefix="load-part-", dir=root)
     do(new(d), "/save a")  # a save without a state, loaded and saved again
     c = new(d)
