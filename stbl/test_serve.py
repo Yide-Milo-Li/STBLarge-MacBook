@@ -3450,6 +3450,93 @@ def no_tools_checks(engs):
         caught("no_tools.listed_all_the_same", not any(got.values()), f"{sum(not x for x in got.values())} of {len(got)} differ")
 
 
+# ---- end tokens other than the format's own
+def format_strings(e):
+    """(the special strings the chat format's module names, its end tokens: the format's own first)"""
+    names = e.E.chat.encode.__func__.__globals__
+    strs = [x for v in names.values() for x in (v if isinstance(v, tuple) else (v,)) if isinstance(x, str) and re.fullmatch(r"<[^ <>\n]+>|\[/?[A-Z_]+\]", x)]
+    own = e.E.eos_token
+    return {*strs, own, e.E.thinking_end, *e.E.tool_stops}, [own, *(x for x in names.get("END_TOKENS", ()) if x != own)]
+
+
+def end_tokens(e, name, ends, texts):
+    """(how many, [what differs]) of outputs that end with each of the format's end tokens (ends, its own first): texts {what: (thinking,
+    text)}. The reply is the one of the format's own end token, streamed or not, that token in stop_token_ids or not, with tool calls
+    or tool_choice "none"; it has none of the end tokens in it, and the stream's text is the reply's."""
+    import serve
+    bad, n, marks = [], 0, sorted(format_strings(e)[0], key=len, reverse=True)
+    for what, (think, text) in texts.items():
+        body = [y for x in re.split(f"({'|'.join(map(re.escape, marks))})", text) for y in ([x] if x in marks else x)]
+        e.tok = Pieces([*body, *ends])
+        e.eos, e.eos_ids, mode = len(body), frozenset(range(len(body), len(body) + len(ends))), "thinking" if think else "chat"
+        for calls in (True, False):
+            own = None
+            for i, end in enumerate(ends):
+                for given in (False, True):
+                    out, q = [*range(len(body)), len(body) + i], {"stop_token_ids": [len(body) + i]} if given else {}
+                    after = e.stops_after(q, mode)
+                    s, s2 = (serve.Stopper.of(q, e.tok, after) for _ in range(2))
+                    if s:
+                        s.cut([], out)
+                    m = e.parse(out, mode, TOOLS, calls, s.hit if s else None, after)
+                    sm, got = serve.Streamer(e, mode, TOOLS, calls, s2, edges=True), {"reasoning_content": "", "content": ""}
+                    for k in [*range(1, len(out), 3), len(out)]:
+                        for a, b in sm.deltas(out[:k]):
+                            if a in got:
+                                got[a] += b
+                    reply = {a: m.get(a) or "" for a in got}, [c["function"] for c in m.get("tool_calls") or []]
+                    own, n = own or (reply, got), n + 1
+                    if (reply, got) != own or any(x in y for x in ends for y in (*reply[0].values(), *got.values())) \
+                            or any(reply[0][a].strip() != got[a].strip() for a in got):
+                        bad.append((name, what, calls, end, given, reply, got))
+    return n, bad
+
+
+def check_end_tokens(ckpt):
+    on_each_format(lambda engs: end_token_checks(engs, ckpt), ckpt)
+
+
+def end_token_checks(engs, ckpt):
+    """A reply that ends with an end token other than the chat format's own (Qwen's <|endoftext|>, GLM's <|user|>): end_tokens on each
+    format, then the APIs with the thinking not finished."""
+    import serve
+
+    def differ():
+        rows = {}
+        for t, (e, _, _) in engs.items():
+            texts = {"thinking_cut": (True, answer_text(e, "", (), True).split("plan")[0] + "plan it"), "answer": (True, answer_text(e, "One line.", (), True)), "no_thinking": (False, answer_text(e, "One line.")),
+                     "empty": (True, ""), "empty_no_thinking": (False, ""), "call": (True, answer_text(e, "One line.", [ROME], True)), "call_no_thinking": (False, answer_text(e, "One line.", [ROME]))}
+            rows[t] = end_tokens(e, t, [*format_strings(e)[1], "<|another_end|>"], texts)
+        return rows
+    rows = differ()
+    say("end_tokens.each_format", not any(b for _, b in rows.values()), f"{({t: n for t, (n, _) in rows.items()})}; differ: {[b[0] for _, b in rows.values() if b][:2]}")
+    # counter-example: only the format's own end token (the first of them) is one
+    with put(serve, said=lambda tok, eos_ids, out, stop_ids=(): (tok.decode(out[:-1] if out[-1] == min(eos_ids) else out), True) if out else ("", False)):
+        rows = differ()
+        caught("end_tokens.read_as_text", all(any(x[1] == "thinking_cut" for x in b) for _, b in rows.values()), f"{[b[0] for _, b in rows.values() if b][:1]}")
+    e = make_engine(ckpt)
+    e.fake.leaf_every = 2
+    h, rows, m = Http(e), {}, [{"role": "user", "content": "think, then answer"}]
+    try:
+        for path, body, think in (("/v1/chat/completions", {"messages": m}, {"chat_template_kwargs": {"enable_thinking": True}}), ("/v1/messages", {"messages": m}, {"thinking": {"type": "enabled", "budget_tokens": 4000}}),
+                                  ("/v1/responses", {"input": "think, then answer"}, {"chat_template_kwargs": {"enable_thinking": True}})):
+            for what, text, on in (("cut", "plan it", True), ("answer", "plan it\n</think>\n\nOne.", True), ("no_thinking", "One.", False)):
+                got = []
+                for end in (EOS, 2):
+                    for ids in ([], [end]):
+                        for stream in (False, True):
+                            e.model.script = FakeTok().encode(text) + [end]
+                            raw = h.post(path, {**body, **(think if on else {}), "max_output_tokens" if "responses" in path else "max_tokens": 200, "stream": stream, **({"stop_token_ids": ids} if ids else {})}, raw=True)[1]
+                            # without the times, the ids and the request itself
+                            raw = re.sub(r'"(stbl|usage)": \{[^{}]*(\{[^{}]*\}[^{}]*)*\}|"(id|item_id|response_id|conversation_id)": "[^"]*"|"(created|created_at|completed_at)": [0-9.]+|"stop_token_ids": \[[^]]*\]', "", raw)
+                            got.append((stream, raw))
+                rows[path, what] = len({r for s, r in got if s}) == len({r for s, r in got if not s}) == 1 and not any(x in r for x in ("<|endoftext|>", "<|im_end|>") for _, r in got)
+    finally:
+        script(e, None)
+        h.close()
+    say("end_tokens.three_apis", all(rows.values()), f"{[k for k, ok in rows.items() if not ok] or len(rows)}")
+
+
 # ---- /v1/completions logprobs (an integer: the top alternatives per token)
 def check_cmpl_lp(ckpt):
     import serve
@@ -9345,7 +9432,7 @@ def main():
     a = ap.parse_args()
     os.environ["STBL_OFFICIAL"] = a.ckpt
     groups = {"p1": check_p1, "p2": check_p2, "ckpt": check_ckpt, "p3": check_p3, "sample": check_sampling, "io": check_stream_io, "hangup": check_hangup,
-              "tools": check_tools, "defaults": check_defaults, "limits": check_limits, "stop": check_stop, "stop_think": check_stop_think, "reasoning": check_reasoning, "calls": check_calls, "no_tools": check_no_tools, "misc": check_misc, "p4": check_p4, "shift": check_shift,
+              "tools": check_tools, "defaults": check_defaults, "limits": check_limits, "stop": check_stop, "stop_think": check_stop_think, "reasoning": check_reasoning, "calls": check_calls, "no_tools": check_no_tools, "end_tokens": check_end_tokens, "misc": check_misc, "p4": check_p4, "shift": check_shift,
               "lenient": check_lenient, "light": check_light, "json_cut": check_json_cut,
               "fastpick": check_fastpick, "sample_gpu": check_sample_gpu, "noleaf": check_noleaf, "nodraft": check_nodraft, "first_run": check_first_run, "price": check_verify_price, "stop_drafts": check_stop_drafts, "forced": check_forced,
               "procs": check_procs, "budget": check_budget, "think_cut": check_think_cut, "cmpl_lp": check_cmpl_lp,
