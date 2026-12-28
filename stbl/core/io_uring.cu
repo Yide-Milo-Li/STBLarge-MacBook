@@ -269,6 +269,10 @@ bool land_piece(stbl_model *m, uint8_t *stage, const Piece &pc, cudaStream_t st)
 struct UrWait {
     std::atomic<int> left{0};
     std::atomic<bool> ok{true};
+    // left by an exception with pieces still queued or in flight: the reader thread counts them down here, in the caller's frame
+    ~UrWait() {
+        while (left.load()) std::this_thread::yield();
+    }
 };
 
 void uring_submit(stbl_model *m, const std::vector<Piece> &ps, UrWait &w, const std::vector<std::atomic<int> *> *per = nullptr,
