@@ -440,8 +440,13 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     const bool sched = pf_sched(m);  // the one slot order (its pool_left: take_slot's picks still allowed)
     std::vector<int> pool_free;
     int pool_left = p.lazy || sched ? p.pool_n : 0;  // STBL_PF_LAZY: slots still to take from the cache, one per read that needs it
-    if (!p.lazy && !sched)
-        for (int i = 0; i < p.pool_n; i++) pool_free.push_back(m->sp ? sp_take(m, m->sp->big) : take_slot(m));  // (pools: the largest slots)
+    if (!p.lazy && !sched) try {
+            for (int i = 0; i < p.pool_n; i++) pool_free.push_back(m->sp ? sp_take(m, m->sp->big) : take_slot(m));  // (pools: the largest slots)
+        } catch (...) {  // (no slot left to take: the ones taken go back, as at the pass's end below)
+            for (int s : pool_free) m->free_slots.push_back(s);
+            m->recipe->pf_end(m, p, false);
+            throw;
+        }
     // the pool: released pool slots whose expert is still intact (key, slot), the oldest first; reads take them
     // after the empty ones, and the ones left at the end join the cache (its least recently used end)
     struct Stale {
