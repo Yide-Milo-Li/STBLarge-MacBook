@@ -5,6 +5,7 @@ arguments come typed as the model wrote them).
 """
 
 import json
+import re
 
 
 def messages(C, text):
@@ -26,7 +27,8 @@ class Tools:
     def __init__(self, chat):
         self.C = chat.S  # chat.py's special strings
         self.stops = [self.C.CONTENT_INVOKE_TOOL_JSON]  # where streamed text turns into tool calls
-        self.answer_open = self.C.CONTENT_TEXT  # what the model writes before an answer, after its thinking or without any
+        # what the model writes before an answer or a tool call's arguments, after its thinking or without any
+        self.answer_open = re.compile(f"{re.escape(self.C.CONTENT_TEXT)}|{re.escape(self.C.MESSAGE_MODEL)}[^<]*{re.escape(self.C.CONTENT_INVOKE_TOOL_JSON)}")
 
     def _strip(self, text):
         for end in self.C.END_TOKENS:

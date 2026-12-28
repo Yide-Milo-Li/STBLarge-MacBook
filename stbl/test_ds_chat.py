@@ -373,8 +373,8 @@ def check_serve():
 
 
 def check_stop_at_end():
-    """A stop string made of the end token's own characters: the reply is the one without it (this encoding's parse, streamed or
-    not, with thinking and without)."""
+    """A stop string made of the end token's own characters, or the end token as a stop token: the reply is the one without it (this
+    encoding's parse, streamed or not, with thinking and without)."""
     import serve
     d = standin()
     with T.special_tokens(DS_SPECIALS, (1,)):
@@ -383,7 +383,7 @@ def check_stop_at_end():
             h = T.Http(e)
             try:
                 T.script(e, ("I add two and two." + E.thinking_end_token + "\n\n" if think else "") + "Four.")
-                req = {"messages": [SYS, u("2 + 2?")], "max_tokens": 200, "chat_template_kwargs": {"enable_thinking": think}, **({"stop": stop} if stop else {})}
+                req = {"messages": [SYS, u("2 + 2?")], "max_tokens": 200, "chat_template_kwargs": {"enable_thinking": think}, **({"stop_token_ids": stop} if isinstance(stop, list) else {"stop": stop} if stop else {})}
                 if not stream:
                     c = h.post("/v1/chat/completions", req)[1]["choices"][0]
                     return c["message"].get("reasoning_content") or "", c["message"]["content"], c["finish_reason"], c["stop_reason"]
@@ -393,10 +393,10 @@ def check_stop_at_end():
                 h.close()
 
         def differ():
-            rows = {(t, s, w): (ask(t, s, w), ask(t, None, w)) for t in (True, False) for s in (E.eos_token, "end", "<") for w in (False, True)}
+            rows = {(t, s, w): (ask(t, list(s) if isinstance(s, tuple) else s, w), ask(t, None, w)) for t in (True, False) for s in (E.eos_token, "end", "<", (1,)) for w in (False, True)}
             return {k: a for k, (a, b) in rows.items() if a != b or a[2:] != ("stop", None) or "Four." not in a[1]}
         bad = differ()
-        say("serve.stop_at_the_end_token", not bad, f"12 cases; differ: {bad}")
+        say("serve.stop_at_the_end_token", not bad, f"16 cases; differ: {bad}")
         real = serve.Stopper.cut
 
         def cut(self, out, new):  # counter-example: the end token's characters count
@@ -408,6 +408,17 @@ def check_stop_at_end():
         finally:
             serve.Stopper.cut = real
         caught("serve.stop_counts_in_the_end_token", (True, E.eos_token, False) in bad, f"{len(bad)} differ: {list(bad.items())[:1]}")
+        init = serve.Stopper.__init__
+
+        def with_the_end(self, tok, strings, ids, *a):  # counter-example: the end token as one of the stop tokens
+            init(self, tok, strings, ids, *a)
+            self.ids = frozenset(ids)
+        serve.Stopper.__init__ = with_the_end
+        try:
+            bad = differ()
+        finally:
+            serve.Stopper.__init__ = init
+        caught("serve.end_token_counted_as_a_stop_token", (True, (1,), False) in bad and "I add" in bad[True, (1,), False][1], f"{len(bad)} differ: {list(bad.items())[:1]}")
 
 
 class Earlier:
