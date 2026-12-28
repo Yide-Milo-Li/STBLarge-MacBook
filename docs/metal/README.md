@@ -50,18 +50,24 @@ The experts share one buffer with 4,374,528 bytes per slot. Without a cache limi
 | M5 Pro, 48 GiB | above | 3,840 | 16.8 GB |
 | Others | any | 5,120 | 22.4 GB |
 
-Use `--reserve 4` to leave an extra 4 GiB in the startup budget for other applications. For example,
+Use `--reserve GIB` to leave more memory in the startup budget for other applications. For example,
 
 ```sh
-stblarge run Qwen/Qwen4-35B-A3B --reserve 4
-stblarge serve Qwen/Qwen4-35B-A3B --reserve 4
+stblarge run Qwen/Qwen4-35B-A3B --reserve 12
+stblarge serve Qwen/Qwen4-35B-A3B --reserve 12
 ```
 
 After loading the main weights, Metal estimates available memory from free and file-backed pages. It subtracts the
 remaining decoder buffers (including the full context and any draft layer), the engine's headroom (4 GiB plus 4 KiB
 per context position), the requested reserve and any session budget. It fits whole slots into what remains, up to
-the default above. A small reserve can leave the slot count unchanged. A smaller cache can mean more SSD reads.
+the default above. A smaller cache can mean more SSD reads.
 If even the [minimum set of slots](expert-cache.md#capacity) will not fit, startup fails with the required count.
+
+A small reserve can leave the slot count unchanged, because the default slots may already leave that much. By the memory
+measured on the idle 48 GiB M5 Pro, the budget starts to shrink the cache at about 8 GiB for a chat with the default
+context, and at about 10 GiB for one prompt at 16,384 or 32,768 positions. A smaller `--reserve` changes nothing there.
+With `--reserve 12`, one prompt had 3,551 slots at 16,384 positions and 3,432 at 32,768. When other applications
+already hold memory, the cache shrinks at a smaller reserve.
 
 The engine reports the budget and slot count at startup. It does not resize the cache later or guarantee that macOS
 will keep that much memory free. Other applications and temporary allocations can still cause swapping.
