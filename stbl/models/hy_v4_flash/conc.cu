@@ -170,9 +170,7 @@ void hy_conc_engram_read(stbl_model *m, void *const *seqs, const ConcBatch &b) {
             for (size_t i; ok && (i = next++) < items->size();)
                 if (!row_read(*(*items)[i].t, (*items)[i].row, (*items)[i].dst)) ok = false;
         };
-        std::vector<std::thread> pool;
-        for (int t = 0; t < 16; t++) pool.emplace_back(work);
-        for (auto &t : pool) t.join();
+        run_pool(16, work);
         if (!ok) throw std::runtime_error("engram row read failed");
     });
 }

@@ -319,7 +319,10 @@ void read_pieces(stbl_model *m, const std::vector<Piece> &ps) {
     };
     std::vector<std::thread> pool;
     const int n = (int)std::min(m->rstage.size(), ps.size());
-    for (int w = 1; w < n; w++) pool.emplace_back(work, w);
+    try {
+        for (int w = 1; w < n; w++) pool.emplace_back(work, w);
+    } catch (const std::system_error &) {  // (a limit on threads: the ones that started and this one do all of the reads)
+    }
     work(0);
     for (auto &t : pool) t.join();
     if (!ok) throw std::runtime_error("expert read failed");

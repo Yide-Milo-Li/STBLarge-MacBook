@@ -72,9 +72,7 @@ void read_engram(stbl_model *m, int n) {
             if (!row_read(ds_of(w.l)->eng_rows, w.row, w.dst)) ok = false;
         }
     };
-    std::vector<std::thread> pool;
-    for (int t = 0; t < 32; t++) pool.emplace_back(work);  // two small reads per row (32 threads: 5.7 -> 2.2 ms/token waited)
-    for (auto &t : pool) t.join();
+    run_pool(32, work);  // two small reads per row (32 threads: 5.7 -> 2.2 ms/token waited)
     if (!ok) throw std::runtime_error("engram row read failed");
 }
 
