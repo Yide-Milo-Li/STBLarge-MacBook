@@ -1,4 +1,4 @@
-// The calls that read experts through the cache (a forward, a draft, a prefill, a state save's flush). Not a compile unit:
+// The calls that read experts through the cache (a forward, a draft, a prefill, a state save's flush, the block test). Not a compile unit:
 // stbl/model.cu includes it last in its second anonymous namespace, so that the code before keeps its place.
 
 // STBL_TEST_READ_FAIL=K[:N] (a test of the error path, default off): the expert reads queued by the K-th such call since the load (and by
