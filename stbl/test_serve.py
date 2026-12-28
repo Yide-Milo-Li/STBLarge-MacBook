@@ -2811,7 +2811,7 @@ def check_stop_think(ckpt):
 
 
 # ---- the reasoning is text, whatever it says: a tool call, a tag or an end token written in it is none
-DS_STRICT = DS_STANDIN[:DS_STANDIN.index("def parse_message")] + """tool_call_tag_name, tool_parameter_tag_name, thinking_start_token = "invoke", "parameter", "<think>"
+DS_STRICT = DS_STANDIN[:DS_STANDIN.index("def parse_message")].replace("{m['content']}", "{m.get('tools') or ''}{m.get('content')}{m.get('tool_calls') or ''}") + """tool_call_tag_name, tool_parameter_tag_name, thinking_start_token = "invoke", "parameter", "<think>"
 
 
 def _split_tool_name(name):
@@ -2993,7 +2993,7 @@ def check_reasoning(ckpt):
 def format_engines(ckpt):
     import model_registry
     work, ik, module = tempfile.mkdtemp(prefix="stbl-test-reasoning-"), model_registry._module("inkling2", "chat"), model_registry._module
-    ik.encoder_of = lambda path: None  # (its prompts are not used here)
+    ik.encoder_of = lambda path: ik.encode_885d78b
     ink = [ik.MESSAGE_MODEL, ik.END_SAMPLING, ik.CONTENT_TEXT, ik.CONTENT_THINKING, ik.END_MESSAGE, ik.CONTENT_INVOKE_TOOL_JSON]
     ds = ["<system>", "<|end_of_sentence|>", "<|User|>", "<|Assistant|>", "<think>", "</think>", "|DSML|"]
     engs = {"qwen4_exp": (make_engine(ckpt), list(SPECIAL), (1, 2))}
@@ -3398,6 +3398,56 @@ def calls_checks(engs):
     with put(serve, finish_of=lambda st, calls: "tool_calls" if calls else "stop" if st["eos"] or st["stop_reason"] is not None else "length"):
         bad = differ(apis, four[:1])
         caught("calls.length_not_told", {b[1] for b in bad} == {"cut_in_the_second", "cut_after_the_last", "required_cut"}, f"{sorted({b[1] for b in bad})}")
+
+
+
+def check_no_tools(ckpt):
+    on_each_format(no_tools_checks, ckpt)
+
+
+def no_tools_checks(engs):
+    """tool_choice "none": the prompt is the one of the same request without tools, token by token, earlier calls and results in it, on the
+    three APIs; /v1/messages/count_tokens and /tokenize count that one."""
+    import serve
+    fn, args = {"name": "get_weather", "arguments": '{"city": "Rome"}'}, TOOLS[0]["function"]["parameters"]
+    paths = {"/v1/chat/completions": ({"messages": [SYS, {"role": "user", "content": "weather?"}, {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": fn}]},
+                                                    {"role": "tool", "tool_call_id": "c1", "content": "sunny"}, {"role": "user", "content": "thanks"}], "max_tokens": 9}, TOOLS, "none"),
+             "/v1/messages": ({"system": SYS["content"], "messages": [{"role": "user", "content": "weather?"}, {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "get_weather", "input": {"city": "Rome"}}]},
+                                                                       {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "sunny"}, {"type": "text", "text": "thanks"}]}], "max_tokens": 9},
+                              [{"name": "get_weather", "input_schema": args}], {"type": "none"}),
+             "/v1/responses": ({"instructions": SYS["content"], "input": [{"role": "user", "content": "weather?"}, {"type": "function_call", "call_id": "c1", **fn}, {"type": "function_call_output", "call_id": "c1", "output": "sunny"},
+                                                                            {"role": "user", "content": "thanks"}], "max_output_tokens": 9}, RTOOLS, "none")}
+
+    def rows():
+        res = {}
+        for t in FIVE:
+            e, sp, ends = engs[t]
+            with special_tokens(sp, ends):
+                h = Http(e)
+                try:
+                    for path, (body, tools, none) in paths.items():
+                        got = []
+                        for k, more in enumerate(({}, {"tools": tools, "tool_choice": none}, {"tools": tools})):
+                            script(e, "Fine.")
+                            sid = f"{t}-{path}-{k}"
+                            c, r = h.post(path, {**body, **more, "conversation_id": sid})
+                            got.append(list(e.store.get(sid).hist) if c == 200 else (c, str(r)[:200]))
+                        res[t, path] = got[0] == got[1] != got[2] and isinstance(got[0], list)
+                    body, tools, none = paths["/v1/messages"]
+                    got = [h.post("/v1/messages/count_tokens", {**{k: v for k, v in body.items() if k != "max_tokens"}, **more})[1].get("input_tokens") for more in ({}, {"tools": tools, "tool_choice": none}, {"tools": tools})]
+                    res[t, "count_tokens"] = got[0] == got[1] != got[2] and got[0] is not None
+                    body, tools, none = paths["/v1/chat/completions"]
+                    got = [h.post("/tokenize", {"messages": body["messages"], **more})[1].get("tokens") for more in ({}, {"tools": tools, "tool_choice": none}, {"tools": tools})]
+                    res[t, "tokenize"] = got[0] == got[1] != got[2] and got[0] is not None
+                finally:
+                    script(e, None)
+                    h.close()
+        return res
+    got = rows()
+    say("no_tools.prompt", all(got.values()), f"{len(got)} cases; differ: {[k for k, ok in got.items() if not ok]}")
+    with put(serve, prompt_tools=lambda req: req.get("tools") or None):
+        got = rows()
+        caught("no_tools.listed_all_the_same", not any(got.values()), f"{sum(not x for x in got.values())} of {len(got)} differ")
 
 
 # ---- /v1/completions logprobs (an integer: the top alternatives per token)
@@ -9295,7 +9345,7 @@ def main():
     a = ap.parse_args()
     os.environ["STBL_OFFICIAL"] = a.ckpt
     groups = {"p1": check_p1, "p2": check_p2, "ckpt": check_ckpt, "p3": check_p3, "sample": check_sampling, "io": check_stream_io, "hangup": check_hangup,
-              "tools": check_tools, "defaults": check_defaults, "limits": check_limits, "stop": check_stop, "stop_think": check_stop_think, "reasoning": check_reasoning, "calls": check_calls, "misc": check_misc, "p4": check_p4, "shift": check_shift,
+              "tools": check_tools, "defaults": check_defaults, "limits": check_limits, "stop": check_stop, "stop_think": check_stop_think, "reasoning": check_reasoning, "calls": check_calls, "no_tools": check_no_tools, "misc": check_misc, "p4": check_p4, "shift": check_shift,
               "lenient": check_lenient, "light": check_light, "json_cut": check_json_cut,
               "fastpick": check_fastpick, "sample_gpu": check_sample_gpu, "noleaf": check_noleaf, "nodraft": check_nodraft, "first_run": check_first_run, "price": check_verify_price, "stop_drafts": check_stop_drafts, "forced": check_forced,
               "procs": check_procs, "budget": check_budget, "think_cut": check_think_cut, "cmpl_lp": check_cmpl_lp,

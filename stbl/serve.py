@@ -1973,6 +1973,7 @@ class Engine:
         proc = gen_opts.LogitProc.of(req, self.tok, self.eos_ids, stopper.ids if stopper else ())
         ch = self.last_choice = (Choice(sampler, k, cons, ratio, self.eos_ids, proc) if sampler or k is not None or cons or ratio or proc
                                  else None)
+        tools = prompt_tools(req)
         M, off = self.with_tools(msgs, tools)
         old = self.store.get(sid) if given else None
         imgs = self.images_of(M)  # before the template renders them: a model without images refuses them all alike
@@ -2701,6 +2702,11 @@ def tool_choice(req):
     return req.get("tool_choice") in (None, "auto")
 
 
+def prompt_tools(req):
+    """The tools a request's prompt lists: its own, none of them with tool_choice "none" (the prompt is that of a request without tools)."""
+    return None if req.get("tool_choice") == "none" else req.get("tools") or None
+
+
 def usage_of(st, n_out, n_lenient=None):
     """OpenAI usage: the whole prompt (the reused part included, as prompt_tokens_details.cached_tokens) and the completion;
     with a draft_accept_ratio below 1, lenient_tokens: the completion's tokens taken leniently (n_lenient, else st's)."""
@@ -3129,9 +3135,9 @@ class Handler(BaseHTTPRequestHandler):
         refusals, anthropic_format's), counted (an image: its placeholders)."""
         e = self.eng
         msgs, tools = from_anthropic(req, model_registry.vision_module(CKPT) is not None)
-        _, think = anthropic_request(e, req)
+        opts, think = anthropic_request(e, req)
         anthropic_format(req)
-        M = e.with_tools(e.placed(msgs), tools)[0]
+        M = e.with_tools(e.placed(msgs), prompt_tools({"tools": tools, **opts}))[0]
         imgs = e.images_of(M)
         text = e.enc(M, think)
         e.check_text(text, ctx=False)
@@ -3150,7 +3156,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/v1/messages/count_tokens":
             return self.count_tokens(req)
         if isinstance(req.get("messages"), list):
-            M, think = e.with_tools(e.placed(req["messages"]), req.get("tools") or None)[0], e.think_of(req)
+            M, think = e.with_tools(e.placed(req["messages"]), prompt_tools(req))[0], e.think_of(req)
             imgs = e.images_of(M)
             text = e.enc(M, think)
             e.check_text(text, ctx=False)
