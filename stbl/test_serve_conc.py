@@ -211,9 +211,9 @@ def make_conc(ckpt, slots, sgpu=False, max_queue=0, model=None, lib=None, ctx=40
 class Server:
     """serve's HTTP handler on eng (a Handler class of its own, so servers of earlier scenarios keep theirs)."""
 
-    def __init__(self, eng):
+    def __init__(self, eng, dev=False):  # dev: --server-dev-mode
         import serve
-        H = type("H", (serve.Handler,), {"eng": eng})
+        H = type("H", (serve.Handler,), {"eng": eng, "dev_mode": dev})
         self.httpd = serve.ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.httpd.daemon_threads = True
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
@@ -1134,7 +1134,7 @@ def features(ckpt, patch=None):
     stack = contextlib.ExitStack()
     if patch:
         patch(stack, eng)
-    srv = Server(eng)
+    srv = Server(eng, dev=True)
     H = srv.httpd.RequestHandlerClass
     H.slot_dir = tempfile.mkdtemp(prefix="stbl-test-conc-slots-")
     H.resp_store = serve.responses_api.Store(16)
@@ -1147,7 +1147,7 @@ def features(ckpt, patch=None):
         for r in reqs:
             e = ts.make_engine(ckpt)
             e.fake.leaf_every = 2
-            s1 = Server(e)
+            s1 = Server(e, dev=True)
             try:
                 ref[r[0]] = one_any(s1.port, r)
             finally:

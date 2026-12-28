@@ -87,8 +87,9 @@ as tool_calls (gen_opts.forced_tools).
 POST /slots/{conversation id}?action=save | restore | erase {"filename"} (llama.cpp's slot actions; save and restore need
 --slot-save-path, erase only drops the conversation from memory).
 Also: GET /health, GET /v1/models, GET /metrics (Prometheus text, with histograms: metrics_hist.py), POST /tokenize and /detokenize (llama.cpp's "content"
-or vLLM's "prompt" / "messages"), GET /v1/stbl/stats; POST /v1/stbl/turn {"conversation_id", "ids", "max_tokens", "new"}
-feeds token ids as a turn (for tests: the same turn loop as bench_suite.py), POST /v1/stbl/drop {"conversation_id"}.
+or vLLM's "prompt" / "messages"), POST /v1/stbl/drop {"conversation_id"}. With --server-dev-mode, for tests, not on a server
+others can reach (without it: a 404, as any path that is not there): GET /v1/stbl/stats; POST /v1/stbl/turn {"conversation_id",
+"ids", "max_tokens", "new"} feeds token ids as a turn (the same turn loop as bench_suite.py).
 The port opens before the model loads: until then every endpoint answers 503 "Loading model" (as llama-server), and
 "listening on" is logged once it is ready. --api-key KEY: every endpoint but /health wants "Authorization: Bearer KEY"
 (or "x-api-key: KEY", as Anthropic clients send). Binds 127.0.0.1 unless --host says otherwise.
@@ -2140,7 +2141,7 @@ class Engine:
 
     def stats(self):
         h, mi = self.misses()
-        return {"model": MODEL, "ctx": self.ctx, "load_s": round(self.load_s, 1), "pos": self.pos(), "current": self.cur.sid if self.cur else None,
+        return {"model": MODEL, "ctx": self.ctx, "load_s": round(self.load_s, 1), "pos": self.pos(), "current": self.cur is not None,
                 "sessions": len(self.sessions), "prefixes": len(self.prefixes), "stored_mib": round(self.stored_bytes() / 2**20, 1),
                 "budget_mib": round(self.budget / 2**20), "expert_hits": h, "expert_misses": mi,
                 "free_cache_slots": self.lib.stbl_cache_free_slots(self.m), "rss_gib": round(rss() / GiB, 2),
@@ -2753,6 +2754,7 @@ class Handler(BaseHTTPRequestHandler):
     api_key = None
     resp_store = responses_api.Store(256)  # --responses-store: stored responses (previous_response_id, GET /v1/responses/{id})
     strict_tools = False  # --responses-strict-tools: a tool type /v1/responses cannot hand the model is a 400, not skipped
+    dev_mode = False  # --server-dev-mode: /v1/stbl/stats and /v1/stbl/turn, else paths that are not there
     slot_dir = None  # --slot-save-path: where POST /slots/{id}?action=save / restore keep conversations
     trim = None  # malloc_trim (give_back), called at the end of each POST that worked
     worked = False  # this POST had the engine and did something with it: a turn (also one cut short or failed), a conversation
@@ -2861,7 +2863,7 @@ class Handler(BaseHTTPRequestHandler):
                                                                     "owned_by": "stblarge", "max_model_len": self.eng.max_len()} for x in names()]})
         if path == "/metrics":
             return self.reply(200, self.metrics(), "text/plain; version=0.0.4")
-        if path == "/v1/stbl/stats":
+        if path == "/v1/stbl/stats" and self.dev_mode:
             with self.eng.shared():
                 return self.reply(200, self.eng.stats())
         if path.startswith("/v1/responses/"):  # a stored response
@@ -2946,7 +2948,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.answered(self.tokenize, req, path)
         if path.startswith("/slots/"):
             return self.slots(path[len("/slots/"):], req)
-        if path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses", "/v1/stbl/turn", "/v1/stbl/drop"):
+        if path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses", "/v1/stbl/drop", *(("/v1/stbl/turn",) if self.dev_mode else ())):
             return self.fail(404, "not found")
         if path in ("/v1/chat/completions", "/v1/messages") and not isinstance(req.get("messages"), list):
             return self.fail(400, "messages required")
@@ -3576,6 +3578,9 @@ def main(prepare=None):
     ap.add_argument("--slot-save-path", metavar="DIR",
                     help="POST /slots/{conversation id}?action=save / restore {\"filename\": NAME} keep a conversation's engine "
                          "state in DIR (llama.cpp server's option; default: off)")
+    ap.add_argument("--server-dev-mode", action="store_true",
+                    help="for tests: also answer GET /v1/stbl/stats and POST /v1/stbl/turn (token ids fed to a conversation as they are); "
+                         "not for a server others can reach (default: off, both are a 404)")
     ap.add_argument("--api-key", help="require this key (Authorization: Bearer KEY, or x-api-key) on every endpoint but /health")
     ap.add_argument("--parallel", type=int, default=1, metavar="N",
                     help="requests served at once (default 1: one at a time). N > 1 (at most 64): N sequence slots of --ctx positions each, "
@@ -3625,12 +3630,14 @@ def main(prepare=None):
     Handler.allow_hosts = frozenset(h.strip().lower() for h in a.allow_host)
     Handler.max_body, Handler.max_n, Handler.timeout = a.max_body_mib and int(a.max_body_mib * (1 << 20)), a.max_n, a.socket_timeout_s or None
     Handler.resp_store, Handler.strict_tools = responses_api.Store(a.responses_store), a.responses_strict_tools
-    Handler.slot_dir = a.slot_save_path
+    Handler.slot_dir, Handler.dev_mode = a.slot_save_path, a.server_dev_mode
     run.noswap()  # out of swap, before the library opens (stblarge serve: done already)
     a.lib = backends.choose(a.lib, a.backend, a.model)
     run.check_lib(a.lib, a.backend)  # before the port opens and anything is fetched
     run.raise_memlock()  # before any thread (stblarge serve: done already)
     Handler.trim = give_back()  # after noswap, which may run this process again
+    if a.server_dev_mode:
+        log("--server-dev-mode: the test endpoints /v1/stbl/stats and /v1/stbl/turn answer; do not use it on a server others can reach")
     try:  # before the load: a port in use costs no memory
         httpd = ThreadingHTTPServer((a.host, a.port), Handler)
     except OSError as e:

@@ -7792,6 +7792,92 @@ def check_run_spec(ckpt):
         gen.MAX_POS = keep
 
 
+# ---- --server-dev-mode: the test endpoints /v1/stbl/stats and /v1/stbl/turn, off unless it is given
+def check_dev_mode(ckpt):
+    import http.client
+    import serve
+    from unittest import mock
+    P, H = mock.patch.object, serve.Handler
+    m = [SYS, {"role": "user", "content": "hello"}]
+
+    def ask(h, method, path, body=None, headers=None):
+        """(status, headers but the date, body) of one request."""
+        c = http.client.HTTPConnection("127.0.0.1", h.httpd.server_address[1], timeout=30)
+        c.request(method, path, body if isinstance(body, bytes) or body is None else json.dumps(body), headers or {})
+        r = c.getresponse()
+        got = r.status, sorted((k, v) for k, v in r.getheaders() if k != "Date"), r.read()
+        c.close()
+        return got
+
+    def rows(h, headers=None):
+        """What each of the two answers to every body, and what a path that is not there answers to it; what they did to the engine."""
+        e = h.eng_
+        before = list(e.fake.seq), dict(e.counters), sorted(e.sessions), e.cur and e.cur.sid
+        turn = [{"ids": [BASE + 97], "conversation_id": "c1"}, {"ids": [BASE + 97], "conversation_id": "c1", "new": True, "max_tokens": 4}, {"ids": "x"}, {}, [], b"{"]
+        got = [(ask(h, "GET", p, None, headers), ask(h, "GET", "/v1/nothing", None, headers)) for p in ("/v1/stbl/stats", "/v1/stbl/stats?a=1")]
+        got += [(ask(h, "POST", "/v1/stbl/turn", b, headers), ask(h, "POST", "/v1/nothing", b, headers)) for b in turn]
+        return got, before == (list(e.fake.seq), dict(e.counters), sorted(e.sessions), e.cur and e.cur.sid)
+
+    def server():
+        e = make_engine(ckpt)
+        h = Http(e)
+        h.eng_ = e
+        ask(h, "POST", "/v1/chat/completions", {"messages": m, "max_tokens": 6, "conversation_id": "c1"})
+        return e, h
+    with P(serve, "rss", lambda: 0):  # (rss reads /proc: Linux)
+        e, h = server()
+        try:
+            got, same = rows(h)
+            say("dev_mode.off_not_there", same and all(a == b for a, b in got) and [a[0] for a, _ in got] == [404] * 6 + [400] * 2,
+                f"{[a[0] for a, _ in got]}, as /v1/nothing {[a == b for a, b in got]}; the engine and the conversation as they were {same}")
+            with P(H, "api_key", "k"):
+                no, _ = rows(h)
+                key, same = rows(h, {"Authorization": "Bearer k"})
+            say("dev_mode.off_with_a_key", same and all(a == b for a, b in no + key) and {a[0] for a, _ in no} == {401} and key[0][0][0] == key[2][0][0] == 404,
+                f"without the key {sorted({a[0] for a, _ in no})}, with it {[a[0] for a, _ in key]}")
+            ans = json.loads(ask(h, "POST", "/v1/chat/completions", {"messages": m + [{"role": "assistant", "content": "x"}, {"role": "user", "content": "more"}],
+                                                                      "max_tokens": 6, "conversation_id": "c1"})[2])
+            drop = [json.loads(ask(h, "POST", "/v1/stbl/drop", {"conversation_id": "c1"})[2]) for _ in range(2)]
+            say("dev_mode.off_others", ans["stbl"]["how"].startswith("resumed") and drop == [{"dropped": True}, {"dropped": False}],
+                f"the conversation goes on: {ans['stbl']['how']}; /v1/stbl/drop twice: {drop}")
+        finally:
+            h.close()
+        e, h = server()
+        try:
+            with P(H, "dev_mode", True):
+                caught("dev_mode.always_there", not all(a == b for a, b in rows(h)[0]), "with the switch, not as a path that is not there")
+                ask(h, "POST", "/v1/chat/completions", {"messages": m, "max_tokens": 6, "conversation_id": "a-secret-id"})
+                c, _, stats = ask(h, "GET", "/v1/stbl/stats")
+                t = json.loads(ask(h, "POST", "/v1/stbl/turn", {"ids": [BASE + 97], "max_tokens": 4, "conversation_id": "a-secret-id"})[2])
+                empty = (e.drop("a-secret-id"), json.loads(ask(h, "GET", "/v1/stbl/stats")[2])["current"])[1]
+            say("dev_mode.on", c == 200 and json.loads(stats)["current"] is True and b"a-secret-id" not in stats and empty is False and t["conversation_id"] == "a-secret-id" and t["ids"],
+                f"stats {c}, current {json.loads(stats)['current']}, none held {empty}, its id in them {b'a-secret-id' in stats}; turn {len(t['ids'])} tokens")
+        finally:
+            h.close()
+    # the command line: main() up to the port
+    seen, keep = {}, {k: H.__dict__[k] for k in ("api_key", "heartbeat_s", "loopback", "allow_hosts", "max_body", "max_n", "timeout", "resp_store", "strict_tools",
+                                                 "slot_dir", "dev_mode", "trim")}
+    for flag in ([], ["--server-dev-mode"]):
+        lines = []
+
+        def port(addr, handler):
+            seen[bool(flag)] = handler.dev_mode, [x for x in lines if "dev-mode" in x]
+            raise OSError(1, "stop here")
+        with P(serve, "ThreadingHTTPServer", port), P(serve, "log", lines.append), P(serve.run, "noswap", lambda: None), P(serve.run, "check_lib", lambda *a: None), \
+                P(serve.run, "raise_memlock", lambda: None), P(serve.backends, "choose", lambda *a: "x.so"), P(serve, "give_back", lambda: None), \
+                P(sys, "argv", ["serve.py", "--model", ckpt, *flag]), mock.patch.dict(os.environ), P(serve, "NAMES", None), P(serve, "MODEL", None), P(serve, "CKPT", ckpt):
+            env = {k for k in os.environ if k.startswith("STBL_")}
+            try:
+                serve.main()
+            except SystemExit:
+                pass
+            seen["env", bool(flag)] = {k for k in os.environ if k.startswith("STBL_")} - env
+    for k, v in keep.items():
+        setattr(H, k, v)
+    say("dev_mode.option", seen[False] == (False, []) and seen[True][0] is True and len(seen[True][1]) == 1 and seen["env", False] == seen["env", True],
+        f"default {seen[False]}; given {seen[True]}; no STBL_ variable of its own {seen['env', False] == seen['env', True]}")
+
+
 # ---- freed memory handed back (Handler.trim): once by each POST that worked on the engine, not at all by the others
 def give_back_rows(ckpt, eng, httpd, tag):
     """Every kind of POST on eng's server, one at a time: how often each called Handler.trim, counted in its own thread."""
@@ -7857,7 +7943,7 @@ def give_back_rows(ckpt, eng, httpd, tag):
     short = [mock.patch.object(serve, "mem_left", lambda: 100 << 20), mock.patch.object(eng, "tok_bytes", 1e9)]  # any text is too much
     img = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:,"}}]}]
     with contextlib.ExitStack() as st:
-        for p in (P("trim", staticmethod(trim)), P("do_POST", counted(do_post)), P("slot_dir", slots), mock.patch.object(serve, "log", lines.append),
+        for p in (P("dev_mode", True), P("trim", staticmethod(trim)), P("do_POST", counted(do_post)), P("slot_dir", slots), mock.patch.object(serve, "log", lines.append),
                   mock.patch.object(serve, "rss", lambda: 0)):  # (rss reads /proc: Linux)
             st.enter_context(p)
         # answered
@@ -8147,7 +8233,7 @@ def check_one_prefill(ckpt):
         eng.lib.stbl_state_save = lambda *a: (time.sleep(0.1), save(*a))[1]
         h = Http(eng)
         try:
-            with P(serve, "log", logs.append), P(serve, "rss", lambda: 0), patch:
+            with P(serve.Handler, "dev_mode", True), P(serve, "log", logs.append), P(serve, "rss", lambda: 0), patch:
                 m = [SYS, u("one")]
                 for path, body in (("/v1/chat/completions", {"messages": m, "conversation_id": "a"}),  # a new system prompt snapshot
                                    ("/v1/chat/completions", {"messages": m + [{"role": "assistant", "content": "x"}, u("two")], "conversation_id": "a"}),
@@ -8225,7 +8311,7 @@ def main():
               "switch_fails": check_switch_fails,
               "prefill_mode": check_prefill_mode, "prefill_start": check_prefill_start,
               "sums": check_checksums, "run_spec": check_run_spec, "body": check_body, "bad_request": check_bad_request,
-              "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
+              "dev_mode": check_dev_mode, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):
