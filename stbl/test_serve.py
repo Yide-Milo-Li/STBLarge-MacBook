@@ -2390,7 +2390,7 @@ def check_stop_think(ckpt):
     finally:
         serve.Stopper.of = of
     first = {"blank_line": cases["blank_line"]}
-    keep = {k: serve.Engine.__dict__[k] for k in ("stops_after", "parse")} | {"answer_at": serve.answer_at, "init": serve.Streamer.__init__}
+    keep = {k: serve.Engine.__dict__[k] for k in ("stops_after", "parse")} | {"answer_at": serve.answer_at, "deltas": serve.Streamer.deltas}
 
     def broken(name, put, which=first):
         put()
@@ -2398,14 +2398,10 @@ def check_stop_think(ckpt):
             got = differ(which, ("chat",))
             caught("stop_think." + name, bool(got), f"{got[:1]}")
         finally:
-            serve.Engine.stops_after, serve.Engine.parse, serve.answer_at, serve.Streamer.__init__ = (keep[k] for k in ("stops_after", "parse", "answer_at", "init"))
-
-    def held_in_both(self, *a, **k):
-        keep["init"](self, *a, **k)
-        self.after = None
+            serve.Engine.stops_after, serve.Engine.parse, serve.answer_at, serve.Streamer.deltas = (keep[k] for k in ("stops_after", "parse", "answer_at", "deltas"))
     broken("counted_in_the_reasoning", lambda: setattr(serve.Engine, "stops_after", lambda self, req, think: None))
     broken("text_cut_at_the_first", lambda: setattr(serve.Engine, "parse", lambda self, out, think, tools=None, calls=True, stop=None, after=None: keep["parse"](self, out, think, tools, calls, stop)))
-    broken("stream_held_in_the_reasoning", lambda: setattr(serve.Streamer, "__init__", held_in_both))
+    broken("stream_held_in_the_reasoning", lambda: setattr(serve.Streamer, "deltas", broken_streamer("deltas", 'if k == "reasoning_content":', "if False:")))
     broken("line_breaks_not_skipped", lambda: setattr(serve, "answer_at", lambda text, after: 0 if not after else text.find(after) + len(after) if after in text else len(text)))
     # a tool call: no stop string counts from its opening on, with thinking or without, called by the model or forced; without calls
     # (tool_choice "none") its text is the answer's; a stop string before it ends the answer there
@@ -2599,6 +2595,307 @@ def check_stop_think(ckpt):
     for i in range(0, 4001, 4):
         s.cut(list(range(i)), list(range(i, min(4001, i + 4))))
     say("stop_think.cost", t.read < 4001 * 60, f"4,001 tokens of output, 4 a round: {t.read} tokens decoded")
+
+
+# ---- the reasoning is text, whatever it says: a tool call, a tag or an end token written in it is none
+DS_STRICT = DS_STANDIN[:DS_STANDIN.index("def parse_message")] + """tool_call_tag_name, tool_parameter_tag_name, thinking_start_token = "invoke", "parameter", "<think>"
+
+
+def _split_tool_name(name):
+    return None, name
+
+
+def parse_message_from_completion_text(text, thinking_mode):  # as strict as the checkpoint's: a marker out of its place raises
+    import json, re
+    assert text.endswith(eos_token)
+    text, r, block = text[:-len(eos_token)], "", f"\\n\\n<{dsml_token}{tool_calls_block_name}"
+    if thinking_mode == "thinking":
+        r, sep, text = text.partition(thinking_end_token)
+        assert sep and block not in r
+    c, sep, calls = text.partition(block)
+    assert not any(x in c or x in r for x in (eos_token, thinking_start_token, thinking_end_token, dsml_token))
+    assert not sep or calls.endswith(f"</{dsml_token}{tool_calls_block_name}>")
+    res = []
+    for name, body in re.findall(r'<\\|DSML\\|invoke name="(.*?)">\\n(.*?)</\\|DSML\\|invoke>', calls, re.S):
+        ps = re.findall(r'<\\|DSML\\|parameter name="(.*?)" string="(true|false)">(.*?)</\\|DSML\\|parameter>', body, re.S)
+        res.append({"type": "function", "function": {"name": name, "arguments": json.dumps({k: v if s == "true" else json.loads(v) for k, s, v in ps})}})
+    return {"role": "assistant", "content": c, "reasoning_content": r, "tool_calls": res}
+"""
+GLM_SPECIALS = ["<|system|>", "<|endoftext|>", "<|user|>", "<|assistant|>", "<|observation|>", "<think>", "</think>", "<tool_call>", "</tool_call>",
+                "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"]
+
+
+def written_calls(e, calls, quoted=False):
+    """The text of calls [(name, arguments)] as e's model writes them after an answer; quoted: as its reasoning may (Inkling's: without
+    the two markers that open and end a message, which are never text)."""
+    t, js = e.E.model_type, lambda v: v if isinstance(v, str) else json.dumps(v)
+    if t.startswith("qwen4"):
+        return e.E.edges[2] + "\n".join(f"<tool_call>\n<function={n}>\n" + "".join(f"<parameter={k}>\n{js(v)}\n</parameter>\n" for k, v in a.items()) + "</function>\n</tool_call>" for n, a in calls)
+    if t == "deepseek_v41":
+        E = e.E.tools.E
+        d, block, inv, par = E.dsml_token, E.tool_calls_block_name, E.tool_call_tag_name, E.tool_parameter_tag_name
+        return f"\n\n<{d}{block}>\n" + "\n".join(f'<{d}{inv} name="{n}">\n' + "".join(f'<{d}{par} name="{k}" string="{str(isinstance(v, str)).lower()}">{js(v)}</{d}{par}>\n' for k, v in a.items())
+                                                 + f"</{d}{inv}>" for n, a in calls) + f"\n</{d}{block}>"
+    C = e.E.tools.C
+    if t == "inkling2":
+        a, b = ("", "") if quoted else (C.MESSAGE_MODEL, C.END_MESSAGE)
+        return "".join(a + n + C.CONTENT_INVOKE_TOOL_JSON + json.dumps({"name": n, "args": x}) + b for n, x in calls)
+    one = "".join(C.TOOLCALL_BEGIN + n + "".join(C.ARGKEY_BEGIN + k + C.ARGKEY_END + C.ARGVALUE_BEGIN + js(v) + C.ARGVALUE_END for k, v in a.items()) + C.TOOLCALL_END for n, a in calls)
+    return C.TOOLCALLS_BEGIN + one + C.TOOLCALLS_END if t == "hy_v4_flash" else one
+
+
+def written_reply(e, reasoning, content="", calls=(), cut=False):
+    """The tokens of a reply that thinks; cut: it ends within the reasoning, without its end token. The reasoning is one token a character
+    (a marker in it is never the token), but the start of a tool call, which is one."""
+    E, tok = e.E, e.tok
+    op = E.tool_stops[0].strip()
+    said = [t for x in reasoning.split(op) for t in tok.encode(op) + [BASE + ord(c) for c in x]][len(tok.encode(op)):]
+    if E.model_type == "inkling2":
+        C = E.tools.C
+        return tok.encode(C.MESSAGE_MODEL + C.CONTENT_THINKING) + said + ([] if cut else tok.encode(C.END_MESSAGE + (C.MESSAGE_MODEL + C.CONTENT_TEXT + content + C.END_MESSAGE if content else "") + written_calls(e, calls)) + [e.eos])
+    return said + ([] if cut else tok.encode(E.edges[0] + E.thinking_end + E.edges[1] + content + (written_calls(e, calls) if calls else "")) + [e.eos])
+
+
+def quoting_cases(e):
+    """{name: (reasoning, content, calls, cut)} of replies that write the format's own markers in their reasoning."""
+    rome, oslo, city = ("get_weather", {"city": "Rome", "days": 3}), ("get_weather", {"city": "Oslo", "days": 1}), ("get_weather", {"city": "Rome"})
+    w = lambda *c: written_calls(e, c, True)  # noqa: E731
+    one, op = w(rome), e.E.tool_stops[0]
+    begin = "<|content_thinking|>" if e.E.model_type == "inkling2" else e.E.thinking_end.replace("/", "")
+    return {"tag": (f"The {op} tag wraps a call.", "Done.", (), False), "tag_last": (f"It is {op}", "Done.", (), False),
+            "example": ("For example:" + one + "\nThat is the form.", "Done.", (), False), "example_cut": ("For example:" + one + "\n", "", (), True),
+            "other_call": ("Draft:" + one + "\nNo, Oslo.", "Look.", (oslo,), False), "same_call": ("Draft:" + one + "\nYes.", "Look.", (rome,), False),
+            "less": ("Draft:" + w(city) + "\nAnd days.", "Look.", (rome,), False), "other_tool": ("Never:" + w(("delete_all", {"city": "Rome"})) + "\nRight.", "Look.", (oslo,), False),
+            "two": ("Draft:" + w(rome, oslo) + "\nOne is enough.", "Look.", (oslo,), False), "half": ("Draft:" + one[:one.index("Rome") + 4] + " ... no.", "Done.", (), False),
+            "half_then_call": ("Draft:" + one[:one.index("days")] + " ... no.", "Look.", (rome,), False), "no_answer": ("Draft:" + one, "", (oslo,), False),
+            "think_tag": (f"The {begin} tag.", "Look.", (oslo,), False), "end_token": (f"It writes {e.E.eos_token} at the end.", "Look.", (oslo,), False),
+            "marker_name": (f"The {getattr(e.E.tools, 'E', None) and e.E.tools.E.dsml_token} word.", "Look.", (oslo,), False),
+            **{f"ends_in_{x!r}": ("So a " + x, "Look.", (oslo,), False) for x in ("<", "</", op[:-1], e.E.eos_token[:4], "\n\n")}}
+
+
+def reply_parts(e, out, tools=True, steps=(1,), calls_on=True):
+    """((reasoning, content, calls) of the message of tokens out, the same of its stream, whether the stream's reasoning ended before its
+    first other part): the stream reads steps tokens a round, in turn."""
+    import serve
+    tl, ended = TOOLS if tools else None, out[-1] in e.eos_ids
+    sm, got, args, order, k, j = serve.Streamer(e, "thinking", tl, calls_on, edges=True), {"reasoning_content": "", "content": ""}, {}, [], 0, 0
+
+    def take(o, last=None):
+        for a, b in sm.deltas(o):
+            got[a] += b
+            order.append(a)
+        for c in sm.tool_deltas(o) if last is None else sm.final_tool_deltas(last):
+            q = args.setdefault(c["index"], ["", ""])
+            q[0], q[1] = q[0] + c["function"].get("name", ""), q[1] + c["function"].get("arguments", "")
+            order.append("tool_calls")
+    while k < len(out):
+        k, j = min(len(out), k + steps[j % len(steps)]), j + 1
+        take(out[:k])
+    msg = e.parse(out, "thinking", tl, calls_on)
+    if not ended:
+        for a, b in sm.deltas(out + [e.eos]):
+            got[a] += b
+    take(out, msg)
+    first = next((i for i, x in enumerate(order) if x != "reasoning_content"), len(order))
+    calls = lambda rows: [(n, json.loads(a)) for n, a in rows]  # noqa: E731
+    return ((msg["reasoning_content"], msg["content"], calls((c["function"]["name"], c["function"]["arguments"]) for c in msg["tool_calls"])),
+            (got["reasoning_content"], got["content"], calls(args[i] for i in sorted(args))), "reasoning_content" not in order[first:])
+
+
+def quoting_differ(e, cases, steps=(1,)):
+    """[what differs] of quoting_cases (or some): the message and the stream against what the reply was written from."""
+    bad = []
+    for name, (r, c, calls, cut) in cases.items():
+        out = written_reply(e, r, c, calls, cut)
+        got = run(lambda: reply_parts(e, out, steps=steps))
+        if isinstance(got, str):
+            bad.append((name, got))
+            continue
+        want, own = (r, c, [(n, a) for n, a in calls]), e.E.model_type in ("inkling2", "qwen4_moe")
+        whole = [x.strip() if own and isinstance(x, str) else x for x in got[0]]
+        if own and cut:  # (Inkling's markers are left in a reply cut in its reasoning)
+            whole[0] = whole[0].replace("<|message_model|><|content_thinking|>", "")
+        if tuple(whole) != tuple(x.strip() if own and isinstance(x, str) else x for x in want) or got[1] != want or not got[2]:
+            bad.append((name, got, want))
+    return bad
+
+
+def quoting_random(e, n, seed):
+    """n random replies whose reasoning mixes markers, halves of them, tag names, a call and words, some cut in it: quoting_differ's."""
+    rng, bad, E = np.random.default_rng(seed), [], e.E
+    call = [written_calls(e, [("get_weather", a)], True) for a in ({"city": "Rome", "days": 3}, {"city": "Oslo"}, {})]
+    marks = [*E.tool_stops, E.eos_token, *re.findall(r"<[^<>\n]*>", call[0] + E.thinking_end.replace("/", "") * (E.model_type != "inkling2"))]
+    for i in range(n):
+        bits = []
+        for _ in range(int(rng.integers(1, 9))):
+            m = str(rng.choice(marks))
+            bits.append([m, m[:int(rng.integers(1, len(m)))], m[int(rng.integers(1, len(m))):], str(rng.choice(call)), str(rng.choice(["word", " a < b", "\n", "\n\n", "\u4e2d\u6587", " tool_call"]))][rng.integers(5)])
+        r = "R" + "".join(bits)  # (what opens the reasoning is not looked at here)
+        while E.thinking_end in r:
+            r = r.replace(E.thinking_end, "")
+        kind = int(rng.integers(4))
+        args = [("get_weather", {"city": str(rng.choice(["Rome", "Oslo", "Kyiv"])), "days": int(rng.integers(9))}) for _ in range(int(rng.integers(1, 3)))]
+        case = {f"random {i}": (r, "" if kind == 0 else "Look.", args if kind == 1 or kind == 2 else (), kind == 0)}
+        bad += quoting_differ(e, case, [int(x) for x in rng.integers(1, 6, 7)])
+    return bad
+
+
+def broken_streamer(name, a, b):
+    """serve.Streamer's method name with a in its source replaced by b (a counter-example)."""
+    import inspect
+    import serve
+    names, src = dict(vars(serve)), inspect.getsource(getattr(serve.Streamer, name))
+    assert a in src
+    exec("class Before(Streamer):\n" + src.replace(a, b), names)
+    return names["Before"].__dict__[name]
+
+
+def check_reasoning(ckpt):
+    global VOCAB
+    keep, VOCAB = VOCAB, BASE + 0x10000  # (Hy4's end token has characters past ASCII)
+    encoding = sys.modules.pop("encoding", None)  # (another check's stand-in for DeepSeek's)
+    try:
+        reasoning_checks(ckpt)
+    finally:
+        VOCAB = keep
+        sys.modules.pop("encoding", None)
+        if encoding is not None:
+            sys.modules["encoding"] = encoding
+
+
+def reasoning_checks(ckpt):
+    """A tool call, a tag, an end token or the start of one written in the reasoning is the reasoning's text: the reply and its stream have
+    the whole reasoning, the answer and the calls after it, on each model's format and on the three APIs; the tokens do not change."""
+    import inspect
+
+    import model_registry
+    import serve
+    work, ik, module = tempfile.mkdtemp(prefix="stbl-test-reasoning-"), model_registry._module("inkling2", "chat"), model_registry._module
+    ik.encoder_of = lambda path: None  # (its prompts are not used here)
+    ink = [ik.MESSAGE_MODEL, ik.END_SAMPLING, ik.CONTENT_TEXT, ik.CONTENT_THINKING, ik.END_MESSAGE, ik.CONTENT_INVOKE_TOOL_JSON]
+    ds = ["<system>", "<|end_of_sentence|>", "<|User|>", "<|Assistant|>", "<think>", "</think>", "|DSML|"]
+    engs = {"qwen4_exp": (make_engine(ckpt), list(SPECIAL), (1, 2))}
+    model_registry._module = lambda t, name: ik if (t, name) == ("inkling2", "chat") else module(t, name)
+    try:
+        for t, sp, ends in (("qwen4_moe", list(SPECIAL), (1, 2)), ("hy_v4_flash", HY_SPECIALS, (1,)), ("deepseek_v41", ds, (1,)), ("glm5_next", GLM_SPECIALS, (1, 2, 4)), ("inkling2", ink, (1,))):
+            d = os.path.join(work, t)
+            os.makedirs(os.path.join(d, "encoding"))
+            json.dump({"model_type": t}, open(os.path.join(d, "config.json"), "w"))
+            open(os.path.join(d, "encoding", "encoding.py"), "w").write(DS_STRICT)
+            with special_tokens(sp, ends):
+                engs[t] = make_engine(d), sp, ends
+            if t == "qwen4_moe":
+                engs[t][0].E.chat._tok = FakeSegments()
+    finally:
+        model_registry._module = module
+
+    def differ(fn):
+        rows = {}
+        for t, (e, sp, ends) in engs.items():
+            with special_tokens(sp, ends):
+                rows[t] = fn(e)
+        return rows
+    n = {t: len(x) for t, x in differ(quoting_cases).items()}
+    each = lambda: differ(lambda e: quoting_differ(e, quoting_cases(e)) + quoting_differ(e, quoting_cases(e), (3, 7, 2)))  # noqa: E731
+    rows = each()
+    say("reasoning.each_format", not any(rows.values()), f"{n} replies; differ: {[(t, len(x), x[0]) for t, x in rows.items() if x][:2]}")
+    rows = differ(lambda e: quoting_random(e, 300, 11))
+    say("reasoning.random", not any(rows.values()), f"300 replies each; differ: {[(t, len(x), x[0]) for t, x in rows.items() if x][:2]}")
+    four = [t for t in engs if t not in ("inkling2", "glm5_next")]
+
+    def apis():
+        """[what differs] of quoting_cases on the three APIs, streamed or not, and a call that is asked for; how many replies."""
+        bad, n = [], 0
+        for t in four:
+            e, sp, ends = engs[t]
+            with special_tokens(sp, ends):
+                e.fake.leaf_every = 2
+                h = Http(e)
+                try:
+                    for name, (r, c, calls, cut) in quoting_cases(e).items():
+                        out, w = written_reply(e, r, c, calls, cut), lambda x: x.strip() if t == "qwen4_moe" else x  # noqa: E731, B023
+                        end = "length" if cut else "calls" if calls else "stop"
+                        for api in ("chat", "messages", "responses"):
+                            for stream in (False, True):
+                                e.model.script, n = out, n + 1
+                                got = run(lambda: api_reply(h, api, stream, len(out) if cut else 900))  # noqa: B023
+                                if isinstance(got, str) or (w(got[0]), w(got[1]), *got[2:]) != (w(r), c, [(a, b) for a, b in calls], end):
+                                    bad.append((t, name, api, stream, got))
+                    r, js = quoting_cases(e)["example"][0], json.dumps([{"name": "get_weather", "parameters": {"city": "Rome"}}])
+                    for kw, text, want in (({"tool_choice": "required"}, js, ("", [("get_weather", {"city": "Rome"})], "calls")), ({"tool_choice": "none"}, "Done.", ("Done.", [], "stop")), ({"tools": None}, "Done.", ("Done.", [], "stop"))):
+                        for stream in (False, True):
+                            e.model.script, n = written_reply(e, r, text), n + 1
+                            got = run(lambda: api_reply(h, "chat", stream, 900, **kw))  # noqa: B023
+                            if isinstance(got, str) or (got[0].strip(), *got[1:]) != (r.strip(), *want):
+                                bad.append((t, str(kw), "chat", stream, got))
+                finally:
+                    script(e, None)
+                    h.close()
+        return bad, n
+    bad, n = apis()
+    say("reasoning.three_apis", not bad, f"{n} replies, {len(four)} formats; differ: {len(bad)} {bad[:2]}")
+    # counter-examples: calls looked for in the reasoning, the reasoning ended by a tag or an end token, a reply refused for its reasoning
+    real, S = {k: getattr(serve.Streamer, k) for k in ("tool_deltas", "deltas")}, serve.Streamer
+    for name, method, a, b, hit in (("calls_in_the_reasoning", "tool_deltas", "self.thinks and", "False and", set(four) | {"glm5_next"}),
+                                    ("ended_by_a_tag", "deltas", 'if k == "reasoning_content":', 'if k == "reasoning_content" and [v := self.hold(v, self.stops)] and False:', set(engs))):
+        setattr(S, method, broken_streamer(method, a, b))
+        try:
+            rows = each()
+            more = {x[2] for x in apis()[0]}
+            caught(f"reasoning.{name}", {t for t, x in rows.items() if x} == hit and more >= {"chat", "responses"}, f"{({t: len(x) for t, x in rows.items()})}; APIs {sorted(more)}")
+        finally:
+            setattr(S, method, real[method])
+    keep, names = serve.Engine.parse, dict(vars(serve))
+    exec("class Whole(Engine):\n" + inspect.getsource(keep).replace("if msg is None and", "if False and"), names)
+    serve.Engine.parse = names["Whole"].parse
+    try:
+        rows = each()
+        caught("reasoning.refused_whole", [t for t, x in rows.items() if x] == ["deepseek_v41"], f"{({t: len(x) for t, x in rows.items()})}")
+    finally:
+        serve.Engine.parse = keep
+
+
+def api_reply(h, api, stream, limit, **kw):
+    """(reasoning, content, [(name, arguments)], "calls" / "stop" / "length") of one thinking request with TOOLS, as a client reads it."""
+    TK, m = {"chat_template_kwargs": {"enable_thinking": True}}, [{"role": "user", "content": "think, then answer"}]
+    if api == "chat":
+        req = {k: v for k, v in {"messages": m, "tools": TOOLS, "max_tokens": limit, **TK, **kw}.items() if v is not None}
+        if stream:
+            ch, calls = [x["choices"][0] for x in h.stream(req)[1] if isinstance(x, dict) and x.get("choices")], {}
+            for c in (c for x in ch for c in x["delta"].get("tool_calls") or []):
+                q = calls.setdefault(c["index"], ["", ""])
+                q[0], q[1] = q[0] + c["function"].get("name", ""), q[1] + c["function"].get("arguments", "")
+            r, c = ("".join(x["delta"].get(k) or "" for x in ch) for k in ("reasoning_content", "content"))
+            calls, end = [calls[i] for i in sorted(calls)], ch[-1]["finish_reason"]
+        else:
+            x = h.post("/v1/chat/completions", req)[1]["choices"][0]
+            r, c, end = x["message"].get("reasoning_content") or "", x["message"]["content"] or "", x["finish_reason"]
+            calls = [(q["function"]["name"], q["function"]["arguments"]) for q in x["message"].get("tool_calls") or []]
+        return r, c, [(a, json.loads(b)) for a, b in calls], {"tool_calls": "calls"}.get(end, end)
+    if api == "messages":
+        req = {"messages": m, "tools": [{"name": "get_weather", "input_schema": TOOLS[0]["function"]["parameters"]}], "max_tokens": limit, "thinking": {"type": "adaptive"}, "stream": stream}
+        x = h.post("/v1/messages", req, raw=stream)[1]
+        if stream:
+            ev = [d for _, d in sse_events(x)]
+            blocks = {d["index"]: dict(d["content_block"], json="") for d in ev if d["type"] == "content_block_start"}
+            for d in (d for d in ev if d["type"] == "content_block_delta"):
+                for a, b in (("thinking", "thinking"), ("text", "text"), ("partial_json", "json")):
+                    if a in d["delta"]:
+                        blocks[d["index"]][b] += d["delta"][a]
+            x = {"content": [{**b, **({"input": json.loads(b["json"])} if b["type"] == "tool_use" else {})} for b in blocks.values()],
+                 "stop_reason": next(d["delta"]["stop_reason"] for d in ev if d["type"] == "message_delta")}
+        return (*("".join(b.get(k, "") for b in x["content"]) for k in ("thinking", "text")), [(b["name"], b["input"]) for b in x["content"] if b["type"] == "tool_use"],
+                {"tool_use": "calls", "end_turn": "stop", "max_tokens": "length"}[x["stop_reason"]])
+    x = h.post("/v1/responses", {"input": "think, then answer", "tools": RTOOLS, "max_output_tokens": limit, **TK, "stream": stream}, raw=stream)[1]
+    if stream:
+        ev = [d for _, d in sse_events(x)]
+        x = ev[-1]["response"]
+        said = ["".join(d["delta"] for d in ev if d["type"] == f"response.{k}.delta") for k in ("reasoning_text", "output_text", "function_call_arguments")]
+        if said != ["".join(p["text"] for i in x["output"] if i["type"] == k for p in i["content"]) for k in ("reasoning", "message")] + ["".join(i["arguments"] for i in x["output"] if i["type"] == "function_call")]:
+            return "the deltas are not the items"
+    calls = [(i["name"], json.loads(i["arguments"])) for i in x["output"] if i["type"] == "function_call"]
+    r, c = ("".join(p["text"] for i in x["output"] if i["type"] == k for p in i["content"]) for k in ("reasoning", "message"))
+    return r, c, calls, "length" if x["status"] == "incomplete" else "calls" if calls else "stop"
 
 
 # ---- /v1/completions logprobs (an integer: the top alternatives per token)
@@ -8491,7 +8788,7 @@ def main():
     a = ap.parse_args()
     os.environ["STBL_OFFICIAL"] = a.ckpt
     groups = {"p1": check_p1, "p2": check_p2, "ckpt": check_ckpt, "p3": check_p3, "sample": check_sampling, "io": check_stream_io, "hangup": check_hangup,
-              "tools": check_tools, "defaults": check_defaults, "limits": check_limits, "stop": check_stop, "stop_think": check_stop_think, "misc": check_misc, "p4": check_p4, "shift": check_shift,
+              "tools": check_tools, "defaults": check_defaults, "limits": check_limits, "stop": check_stop, "stop_think": check_stop_think, "reasoning": check_reasoning, "misc": check_misc, "p4": check_p4, "shift": check_shift,
               "lenient": check_lenient, "light": check_light, "json_cut": check_json_cut,
               "fastpick": check_fastpick, "sample_gpu": check_sample_gpu, "noleaf": check_noleaf, "nodraft": check_nodraft, "first_run": check_first_run, "price": check_verify_price, "stop_drafts": check_stop_drafts, "forced": check_forced,
               "procs": check_procs, "budget": check_budget, "think_cut": check_think_cut, "cmpl_lp": check_cmpl_lp,

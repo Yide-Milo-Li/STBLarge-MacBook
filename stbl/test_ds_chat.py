@@ -553,9 +553,26 @@ def check_streamer(d):
     caught("serve.earlier_arguments_at_the_end", not len(early) > 4, f"{len(early)} deltas before the end without stream_calls")
 
 
+def check_reasoning():
+    """The checkpoint's own parser refuses a reply whose reasoning has one of its markers: serve reads the rest without it."""
+    import serve
+    d = standin()
+    with T.special_tokens(DS_SPECIALS, (1,)):
+        e = T.make_engine(d)
+        rows = lambda: (T.quoting_differ(e, T.quoting_cases(e)), T.quoting_random(e, 300, 7))  # noqa: E731
+        bad, rand = rows()
+        say("serve.reasoning", not bad and not rand, f"{len(T.quoting_cases(e))} replies, 300 random; differ: {len(bad)}, {len(rand)} {(bad + rand)[:1]}")
+        real, serve.hasattr = hasattr, lambda o, name: name == "stream_parts" or real(o, name)  # as for a format with parts of its own
+        try:
+            bad, rand = rows()
+            caught("serve.reasoning_refused", len(bad) > 10 and len(rand) > 100, f"{len(bad)}, {len(rand)} differ")
+        finally:
+            del serve.hasattr
+
+
 def main():
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
-        for fn in (check_efforts, check_parse, check_history, check_tools, check_stream, check_serve, check_stop_at_end, check_merge):
+        for fn in (check_efforts, check_parse, check_history, check_tools, check_stream, check_serve, check_stop_at_end, check_merge, check_reasoning):
             r = T.run(fn)
             if isinstance(r, str):  # a check that could not run
                 say(fn.__name__, False, r)

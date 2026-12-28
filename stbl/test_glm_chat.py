@@ -276,7 +276,7 @@ bad += not caught
 def stream(tl, completion, tools, pieces):
     """The tool call deltas serve.Streamer sends for completion, grown piece by piece, and its final message's calls."""
     E = types.SimpleNamespace(stream_calls=getattr(tl, "stream_calls", lambda text, tools=None: None), edges=("", "", ""),
-                              tool_stops=tl.stops, eos_token=chat.eos_token)
+                              tool_stops=tl.stops, eos_token=chat.eos_token, thinks=lambda mode: False)
     sm = serve.Streamer(types.SimpleNamespace(E=E, tok=types.SimpleNamespace(decode="".join)), "chat", tools)
     early = [d for k in range(1, len(pieces) + 1) for d in sm.tool_deltas(pieces[:k])]
     msg = tl.parse(completion, "chat", tools=tools)
