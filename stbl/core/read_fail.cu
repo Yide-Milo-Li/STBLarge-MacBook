@@ -40,8 +40,10 @@ bool late_back(stbl_model *m) {
     return true;
 }
 
-// A failed call waits this long for the reads in flight. A drive that works lands everything in flight (at most 64 pieces of 2 MiB) in
-// well under a second; one that does not gives a command back after 30 s at the earliest (Linux's nvme timeout), which is not waited for.
+// How long a failed call waits for the prefetches in flight. Its own reads have ended before it gets here, however long the drive took
+// (UrWait's destructor, core/io_uring.cu). A drive that works lands the prefetches (at most 64 pieces of 2 MiB) in well under a second; one
+// that does not gives a command back after 30 s at the earliest (Linux's nvme timeout), which is not waited for here: the slots come back at
+// a later call (late_back).
 constexpr std::chrono::milliseconds kLateWait{1000};
 
 // A call failed with experts of its layer in the cache's map whose bytes never came (a miss is mapped before it is read), and maybe with

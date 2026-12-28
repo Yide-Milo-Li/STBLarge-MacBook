@@ -198,8 +198,9 @@ int stbl_block_test(stbl_model *m, int il, int pos, int token, const float *h_in
 int stbl_timing(const stbl_model *m, double *sec, int n);
 // Routed expert ids of the last MoE call, top-k order; returns top-k.
 int stbl_last_route(const stbl_model *m, int *ids);
-// STBL_PF_FAST at run time (docs/fast-prefill.md): 0 exact, 1 .. 12 fast (not bit for bit), < 0 no change;
-// returns the mode in use, or -1 (stbl_error says why).
+// STBL_PF_FAST at run time, for every model of the process: 0 exact, 1 .. 12 fast (not bit for bit; core/pf_fast.cu lists them), < 0 no
+// change. The first fast mode starts cuBLAS and allocates its arena (STBL_PF_FAST_GIB). Returns the mode in use, or -1 (stbl_error says
+// why; the mode stays as it was).
 int stbl_prefill_fast(stbl_model *m, int mode);
 // Cluster support (core/cluster.h): a worker's cache filled from another machine's drive, and an expert worker's loop.
 // STBL_CLUSTER_WORKER=ADDR:PORT at stbl_open makes a head.
