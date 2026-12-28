@@ -306,10 +306,10 @@ class Pictures:
             elif not r[0]:
                 raise ValueError(f"'{p}': {r[1]}")
             else:
+                self.paths.append(p)  # (before it is read: Chat.answer's Stop looks)
                 part, line = self.take(p)
                 say(line)
                 parts.append(part)
-                self.paths.append(p)
                 cut.append((s, e))
         if not parts:
             return text
@@ -429,12 +429,13 @@ class Stop:
     """Ctrl+C while an answer streams: the turn ends at the engine's next verify forward. t: when Python's handler ran (the turn
     stops from then); key: when the signal arrived. Python runs a handler only once the C call in progress returns (a verify
     forward, or a whole prefill), so the key's time is taken apart: signal.set_wakeup_fd has the signal's C handler write its
-    number to a pipe at once, and a thread reading the pipe notes the time. waits: whether the prompt is still being read in one
-    piece (Chat.answer sets it), which the stop has to wait for: the thread then says so at once."""
+    number to a pipe at once, and a thread reading the pipe notes the time. waits: what the stop has to wait for (Chat.answer
+    sets it: the whole prompt read, where it is read in one piece; else the message's images), None for nothing: the thread then
+    says so at once. asked: whether alive() was asked, as it is before each piece of a prompt and each verify forward."""
 
     def __init__(self):
         self.t = self.key = None
-        self.waits, self.said = lambda: False, False
+        self.waits, self.said, self.asked = lambda: None, False, False
 
     def __enter__(self):
         self.old = signal.signal(signal.SIGINT, self.on)
@@ -450,9 +451,9 @@ class Stop:
             while b := os.read(self.r, 1):
                 if b[0] == signal.SIGINT and self.key is None:
                     self.key = time.monotonic()
-                if b[0] == signal.SIGINT and not self.said and self.waits():
+                if b[0] == signal.SIGINT and not self.said and (what := self.waits()):
                     self.said = True
-                    print("\nstblarge: stopping once the whole prompt is read (Ctrl+C)", file=TERM or sys.stderr, flush=True)
+                    print(f"\nstblarge: stopping once {what} (Ctrl+C)", file=TERM or sys.stderr, flush=True)
         except OSError:
             pass
 
@@ -463,6 +464,7 @@ class Stop:
                 self.key = self.t
 
     def alive(self):
+        self.asked = True
         return self.t is None
 
     def __exit__(self, *exc):
@@ -507,7 +509,11 @@ class Chat:
     def answer(self, text, stop=None, content=None):
         """One turn: the answer streamed on stdout; False when it could not run (the reason said on stderr). content: the
         message's content made already (Pictures.message), else made here from text."""
-        eng, think = self.eng, self.s["think"]
+        eng, think, pr = self.eng, self.s["think"], None
+        if stop and eng.chunk_s <= 0:
+            stop.waits = lambda: "the whole prompt is read" if pr is None or pr.t_first is None else None
+        elif stop:
+            stop.waits = lambda: "the images are ready" if (self.extra or self.pics.paths) and not stop.asked else None
         if content is None:
             try:
                 content = self.pics.message(text, self.extra)
@@ -515,12 +521,10 @@ class Chat:
                 say(str(e))
                 return False
         self.msgs.append({"role": "user", "content": content})
-        cap, pr = self.a.max_tokens, None
+        cap = self.a.max_tokens
         t0 = time.monotonic()
         while True:
             pr = Printer(self.srv, eng, think, self.s["hidethinking"])
-            if stop and eng.chunk_s <= 0:
-                stop.waits = lambda pr=pr: pr.t_first is None
             try:
                 out, st = eng.chat(self.request(cap), self.sid, pr.emit, True, stop.alive if stop else None)
                 break

@@ -65,6 +65,22 @@ def child(args):
     V.serve.Tok = lambda c: V.tok()
     if os.environ.get("CLI_BROKEN") == "first":  # a line starting with a dropped file read as a / command
         chat_cli.Pictures.first_is_file = lambda self, t: False
+    slow = os.environ.get("CLI_SLOW")  # what takes 2 s: "take" (a picture's file read) or "prepare" (the images made ready); its start in that file
+    if slow:
+        name, mark = slow.split(":", 1)
+        cls = chat_cli.Pictures if name == "take" else V.setup(args[1]).Images
+        real_slow = getattr(cls, name)
+
+        def slowly(self, *a, **k):
+            r = real_slow(self, *a, **k)
+            open(mark, "a").write("x")
+            t = time.monotonic()
+            while time.monotonic() - t < 2:
+                time.sleep(0.05)
+            return r
+        setattr(cls, name, slowly)
+    if os.environ.get("CLI_BROKEN") == "waits":  # nothing said
+        chat_cli.Stop.waits = property(lambda self: lambda: None, lambda self, v: None)
     if os.environ.get("CLI_BROKEN") == "preload":  # one prompt's images not decoded before the load
         chat_cli.Pictures.decode = lambda self, parts, paths: None
     sys.argv = ["stblarge", *args, "--lib", so]
@@ -1060,6 +1076,46 @@ say("terminal: --image that does not decode: exit 2 before the load", rc == 2 an
 t = term(CK, "-p", f"what about {P['trunc.png']}", CLI_BROKEN="preload")
 rc = t.wait(60)
 caught("terminal counter-example: -p's images not decoded before the load (the model loads first)", " loaded" in t.text, f"rc {rc}; {t.text[-160:]!r}")
+
+
+def ctrl_c_images(where, *args, n_keys=2, **env):
+    """Ctrl+C (n_keys times) while a message's picture is read or made ready: (said how often and what, at once, then: the turn stopped, how
+    many tokens it gave; the next message answered)"""
+    mark = os.path.join(OUT, f"slow-{len(os.listdir(OUT))}")
+    t = term(CK, "--verbose", *args, CLI_SLOW=f"{where}:{mark}", **env)
+    t.expect(r">>> ")
+    t.wait_quiet(3)
+    t.send(esc(P["a.png"]) + "describe\r")
+    t0 = time.monotonic()
+    while not os.path.isfile(mark) and time.monotonic() - t0 < 60:
+        t.pump(0.05)
+    t0 = time.monotonic()
+    for _ in range(n_keys):
+        t.wait_quiet(0.3)
+        t.send("\x03")
+    m = t.expect(r"stopping once ([a-z ]+) \(Ctrl\+C\)", 1) if n_keys else None
+    dt = time.monotonic() - t0
+    g = t.expect(r"generation (\d+) tokens", 60)
+    stopped = t.expect(r"stopped \(Ctrl\+C\)", 1) is not None
+    t.expect(r">>> ", 30)
+    t.send("go on\r")
+    after = t.expect(r"generation (\d+) tokens", 60)
+    t.expect(r">>> ", 30)
+    t.send("/bye\r")
+    rc = t.wait()
+    return {"said": t.text.count("stopping once"), "what": m and m[1], "at_once": dt < 1.6, "tokens": g and int(g[1]), "stopped": stopped,
+            "next": bool(after and int(after[1]) > 1), "rc": rc, "trace": "Traceback" in t.text}
+
+
+for args, what in (((), "the whole prompt is read"), (("--prefill-chunk-s", "3"), "the images are ready")):
+    for where in ("take", "prepare"):
+        r = ctrl_c_images(where, *args)
+        say(f"terminal: Ctrl+C twice while a picture is {'read' if where == 'take' else 'made ready'} {' '.join(args)}: said once, at once; the turn stops, the next message is answered",
+            r["said"] == 1 and r["what"] == what and r["at_once"] and r["stopped"] and r["tokens"] in (0, 1) and r["next"] and r["rc"] == 0 and not r["trace"], r)
+r = ctrl_c_images("take", n_keys=0)
+say("terminal: no Ctrl+C: nothing said", r["said"] == 0 and not r["stopped"] and r["next"] and r["rc"] == 0, r)
+r = ctrl_c_images("take", n_keys=1, CLI_BROKEN="waits")
+caught("terminal counter-example: nothing said while a picture is read", r["what"] is None and r["stopped"], r)
 ref_n = reference([f"describe {P['a.png']}"], ck=NV)
 t = term(NV, "-p", f"describe {P['a.png']}")
 rc = t.wait(60)
