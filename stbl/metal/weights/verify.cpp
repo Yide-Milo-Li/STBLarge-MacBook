@@ -163,6 +163,40 @@ std::string totals_json(const std::map<std::string, Totals> &groups) {
     return j + "}";
 }
 
+// Logical lengths of the opened stores' binary files, independent of how many blocks verification read.
+// An expert miss reads one slot. exc.bin is loaded separately. Resident exceptions are already in res.bin.
+std::string store_bytes_json(const WeightCatalog &cat) {
+    std::string expert = "null", resident = "null";
+    if (cat.has_expert_store) {
+        const auto &es = cat.expert_store;
+        const uint64_t slots = es.layers.size() * uint64_t{es.experts};
+        const uint64_t index = es.index_entries.size() * sizeof(ExpertIndexEntry);
+        uint64_t total;
+        const bool fits = checked_add_u64(es.f11_total, es.esc_total, total) && checked_add_u64(total, index, total);
+        expert = "{\"raw_bf16\": " + std::to_string(es.raw_total) +
+                 ", \"raw_bf16_per_slot\": " + std::to_string(es.raw_total / slots) +
+                 ", \"f11_per_slot\": " + std::to_string(es.expert_bytes) +
+                 ", \"layer_files\": " + std::to_string(es.f11_total) +
+                 ", \"exc_bin\": " + std::to_string(es.esc_total) +
+                 ", \"index_bin\": " + std::to_string(index) +
+                 ", \"binary_total\": " + (fits ? std::to_string(total) : "null") + "}";
+    }
+    if (cat.has_resident_store) {
+        const auto &rs = cat.resident_store;
+        uint64_t skipped = 0;
+        bool fits = true;
+        for (const auto &entry : rs.entries) {
+            if (entry.storage == ResidentStorageKind::kSkippedBf16)
+                fits = fits && checked_add_u64(skipped, entry.raw_bf16_bytes, skipped);
+        }
+        resident = "{\"converted_bf16\": " + std::to_string(rs.raw_total) +
+                   ", \"res_bin\": " + std::to_string(rs.res_bin_size) +
+                   ", \"exceptions_in_res_bin\": " + std::to_string(rs.esc_total) +
+                   ", \"skipped_bf16\": " + (fits ? std::to_string(skipped) : "null") + "}";
+    }
+    return "{\"expert\": " + expert + ", \"resident\": " + resident + "}";
+}
+
 std::string report_to_json(const VerifyReport &r, const WeightCatalog &cat, Clock::time_point start) {
     std::map<std::string, Totals> experts, residents;
     const auto &es = cat.expert_store;
@@ -183,6 +217,7 @@ std::string report_to_json(const VerifyReport &r, const WeightCatalog &cat, Cloc
     std::string j = "{\n" + run_fields(cat, start);
     j += "  \"expert_tag\": " + json_escape(es.tag) + ",\n";
     j += "  \"resident_tag\": " + json_escape(cat.resident_store.tag) + ",\n";
+    j += "  \"store_bytes\": " + store_bytes_json(cat) + ",\n";
     j += "  \"expert_blocks_by_group\": " + totals_json(experts) + ",\n";
     j += "  \"resident_matrices_by_layout\": " + totals_json(residents) + ",\n";
     j += "  \"mode\": " + json_escape(verify_mode_name(r.mode)) + ",\n";

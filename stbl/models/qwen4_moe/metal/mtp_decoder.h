@@ -24,6 +24,7 @@ public:
     // Throws where Qwen4Decoder::restart() would.
     void restart();
     bool failed() const { return layer_.failed_; }
+    bool hints_enabled() const { return static_cast<bool>(config_.hint); }
 
     // Only the kept prefix of the last main forward may enter the cache.
     // streams contains the final four streams for each of history's last count inputs.

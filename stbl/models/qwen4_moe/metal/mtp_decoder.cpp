@@ -79,25 +79,16 @@ MtpDecoder::MtpDecoder(Qwen4Decoder &parent, const stbl::metal::weights::WeightS
     if (!stage_mtp_weights(m.disp_, store, s, staged, err)) throw std::runtime_error("MTP weights: " + err.format());
     m.weights_.resident = std::move(staged.resident);
     const auto moe = m.moe_shape();
-    const std::string prefix = "mtp.layers.0.mlp.";
-    const auto words = [&](const char *name) {
-        return static_cast<const uint16_t *>(m.tensor(prefix + name)->contents());
-    };
-    LayerResidentSources src{words("gate.weight"), words("shared_expert.gate_proj.weight"),
-                             words("shared_expert.up_proj.weight"), words("shared_expert.down_proj.weight"),
-                             words("shared_expert_gate.weight")};
     LayerResidents residents;
     LayerResidentOffsets offsets;
-    if (!assemble_layer_residents(moe, src, 0, residents, err) || !layer_resident_offsets(moe, offsets, err) ||
+    if (!take_layer_residents(m.weights_, "mtp.layers.0.mlp.", 0, moe, residents, err) ||
+        !layer_resident_offsets(moe, offsets, err) ||
         !m.disp_.alloc_shared(offsets.total_bytes, m.residents_, err) ||
         !copy_layer_residents(residents, moe, static_cast<uint8_t *>(m.residents_.contents()), offsets.total_bytes, err) ||
         !describe_layer_residents(m.residents_, 0, moe, m.routers_[0], m.shareds_[0], err) ||
         !moe_sublayer_layout(moe, m.config_.moe_trace, m.layout_.moe, err)) {
         throw std::runtime_error("MTP residents: " + err.format());
     }
-    for (auto name : {"gate.weight", "shared_expert.gate_proj.weight", "shared_expert.up_proj.weight",
-                      "shared_expert.down_proj.weight", "shared_expert_gate.weight"})
-        m.weights_.resident.erase(prefix + name);
     std::string why;
     if (!m.bind_weights(why, true) || !m.lay_out(why, true)) throw std::runtime_error("MTP layer: " + why);
     if (!m.disp_.alloc_shared(m.layout_.work_bytes, m.work_, err) ||

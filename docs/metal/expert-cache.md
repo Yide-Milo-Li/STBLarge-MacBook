@@ -85,8 +85,8 @@ Both entry points honor a positive fixed slot count.
 The budgeted path samples free pages plus pageable file-backed pages after staging the main weights. It counts speculative
 pages once and excludes anonymous pages that would need compression or swap. It subtracts buffers still to be allocated,
 including the expert exception list, decoder state and workspaces, MTP weights and any layer-wise prefill allowance.
-The latter is bounded by the storage for one full context. With automatic limits active, an environment change
-after open cannot enlarge the prefill span beyond the allowance counted at startup.
+The span needs at most one full context. After sizing the cache, optional recency records may use the remaining
+space up to the configured prefill limit. An environment change after open cannot enlarge the prefill allowance.
 It then deducts headroom and the host session allowance. The resulting slot buffer also has to fit the device's buffer
 limit, the requested cache maximum and the default capacity. Rounding down to whole slots keeps the buffer within budget.
 
@@ -116,7 +116,7 @@ if (!stream->ready_slots(lease, slots, error)) fail(error);
 stream->cache().release(lease);
 ```
 
-`ready_slot` checks each one: the slot must be ready and pinned, hold the lease's key and be of the lease's generation. Both projections get the global exception list and its full slice.
+`ready_slot` checks each one: the slot must be ready and pinned, hold the lease's key and be of the lease's generation. Both projections share the exception list up to the last enabled projection. With drafts off, the loader skips the MTP suffix.
 
 ### What is checked, and when
 
@@ -126,7 +126,7 @@ This follows the CUDA engine ([f11_store.cu](../../stbl/core/f11_store.cu)), whi
 |---|---|---|
 | Conversion | `make -C stbl/metal/weights verify MODE=full`: every block decoded and compared with the checkpoint | once per store |
 | `ExpertStream::open` | `WeightStore::verify` in sample mode: one random expert of every layer file, both blocks, against the checkpoint's words | once per run |
-| `ExpertStream::open` | `exc.bin`, the exception list, is read whole into memory. The store checks the file's size. Its bytes have no checksum, and nothing checks them at open except the ranges of the sampled experts | once per run |
+| `ExpertStream::open` | The store checks the size of `exc.bin`. The loader reads the prefix used by the enabled layers. Only the sampled ranges get a word comparison at open. The block CRCs exclude this file | once per run |
 | Every load, reader thread | CRC32C of each block against the store's index | 0.39 ms per slot |
 | Every load, reader thread | bind by the row records alone (`F11KBlockCheck::kRecords`): shape, bounds, records chained over exactly the block's exception range | O(rows) |
 

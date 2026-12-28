@@ -14,8 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixture
 
 
-def independent_layout_audit(ckpt_dir: Path, f11_dir: Path, res_dir: Path, suite: str) -> None:
-    """Independently check manifests, index.bin, alignment, zero padding, and numbering."""
+def independent_layout_audit(ckpt_dir: Path, f11_dir: Path, res_dir: Path, suite: str) -> dict[str, dict[str, int]]:
+    """Check the layouts and count bytes from source headers and file sizes."""
     st_meta = fixture.parse_safetensors_headers(ckpt_dir)
 
     f11_lines = (f11_dir / "f11.manifest").read_text(encoding="utf-8").splitlines()
@@ -98,13 +98,40 @@ def independent_layout_audit(ckpt_dir: Path, f11_dir: Path, res_dir: Path, suite
     assert res_lines[-1] == "end", res_lines[-1]
     res_bin_size = (res_dir / "res.bin").stat().st_size
     end_max = 0
+    converted = skipped = inline = 0
     for ln in res_lines:
         w = ln.split()
         if w and w[0] == "mat":
             at, bsz = int(w[6]), int(w[7])
             assert at % 4096 == 0 and bsz % 4096 == 0
             end_max = max(end_max, at + bsz)
+            converted += st_meta[w[1]][4]
+            inline += int(w[8])
+        elif w and w[0] == "skip":
+            skipped += st_meta[w[1]][4]
     assert res_bin_size == end_max
+    raw = sum(st_meta[s[2]][4] for s in srcs)
+    layer_bytes = sum((f11_dir / fn).stat().st_size for _, fn, _, _ in layers)
+    slots = len(layers) * experts
+    if suite == "qwen-shapes":
+        assert raw == slots * 6_291_456
+    return {
+        "expert": {
+            "raw_bf16": raw,
+            "raw_bf16_per_slot": raw // slots,
+            "f11_per_slot": layer_bytes // slots,
+            "layer_files": layer_bytes,
+            "exc_bin": exc_size,
+            "index_bin": len(idx_bytes),
+            "binary_total": layer_bytes + exc_size + len(idx_bytes),
+        },
+        "resident": {
+            "converted_bf16": converted,
+            "res_bin": res_bin_size,
+            "exceptions_in_res_bin": inline,
+            "skipped_bf16": skipped,
+        },
+    }
 
 
 def run_verify(
@@ -196,12 +223,13 @@ def test_suite(build_dir: Path, suite: str) -> None:
 
         f11_dir = Path(str(ckpt) + ".f11")
         res_dir = Path(str(ckpt) + ".f11res")
-        independent_layout_audit(ckpt, f11_dir, res_dir, suite)
+        sizes = independent_layout_audit(ckpt, f11_dir, res_dir, suite)
 
         # 1) Metadata mode on plain dir (must report missing SHA-256 evidence and 0 payload comparisons)
         rc, meta, stderr = run_verify(verify_bin, ckpt, f11_dir, res_dir, "metadata")
         assert rc == 0 and meta["passed"], f"metadata failed: {stderr}"
         assert meta["expert_blocks_compared"] == 0 and meta["resident_mats_compared"] == 0
+        assert meta["store_bytes"] == sizes
         assert meta["all_shards_sha256_verified"] is False
         assert all(s["evidence"] == "missing_both_sha256" for s in meta["shard_identities"])
 
@@ -229,6 +257,7 @@ def test_suite(build_dir: Path, suite: str) -> None:
             assert pf.returncode == 0, pf.stderr
             pf_data = json.loads(pf.stdout)
             assert pf_data["mode"] == "preflight" and pf_data["passed"] is True
+            assert "store_bytes" not in pf_data and pf_data["expert_f11_bytes"] == sizes["expert"]["layer_files"]
             assert pf_data["expert_tensors"] == 6 and pf_data["resident_tensors"] == 9
             assert pf_data["out_of_scope_tensors"] == 2 and pf_data["all_shards_have_sha256"] is False
 
@@ -242,6 +271,16 @@ def test_suite(build_dir: Path, suite: str) -> None:
             assert pf_data["source_revision_evidence"] == pf_data["source_revision"] == "unknown"
 
             # CLI & preflight spec enforcement checks
+            for flag, absent in (("--no-f11", "expert"), ("--no-f11res", "resident")):
+                single = subprocess.run(
+                    [verify_bin, "--ckpt", ckpt, flag, "--spec", "registry", "--json", "-"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                assert json.loads(single.stdout)["store_bytes"] == {**sizes, absent: None}
+
             for mode in ("metadata", "sample", "full"):
                 r_none = subprocess.run(
                     [str(verify_bin), "--ckpt", str(ckpt), "--no-f11", "--no-f11res", "--mode", mode],
@@ -436,6 +475,8 @@ def test_suite(build_dir: Path, suite: str) -> None:
         rc2, s2, _ = run_verify(verify_bin, ckpt, f11_dir, res_dir, "sample", seed=42)
         assert rc1 == 0 and s1["passed"], f"sample failed: {stderr1}"
         assert rc2 == 0 and s2["passed"]
+        assert s1["store_bytes"] == s2["store_bytes"] == sizes
+        assert 0 < s1["expert_packed_bytes_read"] < sizes["expert"]["layer_files"]
         assert s1["seed"] == 42 and s1["sampled_items"] == s2["sampled_items"]
         # Every expert layer and both resident layouts (K and W) must be covered.
         exp_items = [x for x in s1["sampled_items"] if x.startswith("expert:")]
@@ -446,6 +487,12 @@ def test_suite(build_dir: Path, suite: str) -> None:
         # 3) Full verification mode
         rc, full, stderr = run_verify(verify_bin, ckpt, f11_dir, res_dir, "full")
         assert rc == 0 and full["passed"], f"full failed: {stderr}"
+        assert full["store_bytes"] == sizes
+        assert full["expert_packed_bytes_read"] == sizes["expert"]["layer_files"]
+        assert full["expert_exc_bytes_read"] == sizes["expert"]["exc_bin"]
+        assert full["expert_raw_bytes_compared"] == sizes["expert"]["raw_bf16"]
+        assert full["resident_packed_bytes_read"] == sizes["resident"]["res_bin"]
+        assert full["resident_raw_bytes_compared"] == sizes["resident"]["converted_bf16"]
         assert full["expert_blocks_compared"] == full["total_expert_blocks"]
         assert full["resident_mats_compared"] == full["total_resident_mats"]
         assert full["resident_skips_verified"] == 0
@@ -506,6 +553,9 @@ def test_suite(build_dir: Path, suite: str) -> None:
             assert rr.returncode == 0, rr.stdout + rr.stderr
             rc_sk, full_sk, err_sk = run_verify(verify_bin, ckpt, f11_dir, skip_res, "full")
             assert rc_sk == 0 and full_sk["passed"], err_sk
+            assert full_sk["store_bytes"] == independent_layout_audit(ckpt, f11_dir, skip_res, suite)
+            assert full_sk["store_bytes"]["resident"]["skipped_bf16"] == 8 * 32 * 2
+            assert full_sk["resident_raw_bytes_compared"] == sizes["resident"]["converted_bf16"] - 8 * 32 * 2
             assert full_sk["total_resident_skips"] == 1
             assert full_sk["resident_matrices_by_layout"]["BF16"]["exception_rate"] is None
             assert full_sk["resident_skips_verified"] == 1

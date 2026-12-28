@@ -40,6 +40,17 @@ the stores are ready. Later starts reuse them. An interrupted conversion goes on
 Metal needs both stores, so leave `STBL_F11` and `STBL_F11_RES` unset or at `1`. The stores belong to one `config.json` and one set of
 shard headers. If the load says that a store does not match, move the store away and run the command again.
 
+F11 preserves the original BF16 words. Keep the checkpoint for verification and raw tensors. A routed expert takes
+4,374,528 bytes to read on a cache miss, down from 6,291,456 bytes in BF16. The shared exception list and index
+also take space. To check the data and measure the stores, set `CKPT` to the absolute checkpoint path and run
+
+```sh
+make -C stbl/metal/weights verify CKPT="$CKPT" MODE=full JSON="$PWD/f11-full.json"
+```
+
+Check `passed` and the coverage counts. The report's `store_bytes.expert.binary_total` includes the layers, index and
+exception list. Resident matrices expand to BF16 on load. The router and shared expert reuse the verified copies.
+
 ## Memory
 
 The experts share one buffer with 4,374,528 bytes per slot. Without a cache limit, both `run` and `serve` use these defaults.
@@ -94,6 +105,7 @@ Set to `1` they turn on, and to `0` they turn off. The output is the same either
 | `STBL_METAL_LAYER_PREFILL=1` | [Layer-wise prefill](prefill.md) |
 | `STBL_METAL_LAYER_PREFILL_BYTES=N` | Its extra memory in bytes, 64 MiB when unset |
 | `STBL_METAL_PREFILL_PIPELINE=1` | With it: reads the next experts while the GPU works |
+| `STBL_METAL_PREFILL_RETAIN=1` | With layer-wise prefill, keeps recently routed experts across spans and into decode |
 | `STBL_METAL_PREFILL_BATCH_SWIGLU=1` | With it: one activation for a whole submission |
 | `STBL_METAL_PREFETCH_FILL=1` | Reads likely experts of the next layer while the cache still has free slots |
 | `STBL_DRAFT_RETRY=1` | Offers a draft again some rounds after the draft rule stopped drafting |

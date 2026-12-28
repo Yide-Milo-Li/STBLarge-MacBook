@@ -61,6 +61,38 @@ bool stage_resident(const Dispatcher &device, const WeightStore &store, const De
     return true;
 }
 
+bool take_layer_residents(DecodeWeights &weights, const std::string &mlp, uint32_t layer,
+                          const MoeSublayerShape &shape, LayerResidents &out, ComputeError &err) {
+    LayerResidentOffsets layout;
+    if (!layer_resident_offsets(shape, layout, err)) return false;
+    const auto row = static_cast<uint64_t>(shape.routed.hidden) * 2;
+    const auto projection = row * shape.shared_inter;
+    LayerResidentSources src;
+    struct Input {
+        const char *name;
+        uint64_t bytes;
+        const uint16_t *&words;
+    };
+    const Input inputs[] = {
+        {"gate.weight", row * shape.routed.num_experts, src.router},
+        {"shared_expert.gate_proj.weight", projection, src.shared_gate},
+        {"shared_expert.up_proj.weight", projection, src.shared_up},
+        {"shared_expert.down_proj.weight", projection, src.shared_down},
+        {"shared_expert_gate.weight", row, src.gate_row},
+    };
+    for (const auto &input : inputs) {
+        const auto it = weights.resident.find(mlp + input.name);
+        if (it == weights.resident.end() || it->second.bytes() != input.bytes || !it->second.contents()) {
+            err = {"residents", "missing or wrong-sized staged tensor " + mlp + input.name};
+            return false;
+        }
+        input.words = static_cast<const uint16_t *>(it->second.contents());
+    }
+    if (!assemble_layer_residents(shape, src, layer, out, err)) return false;
+    for (const auto &input : inputs) weights.resident.erase(mlp + input.name);
+    return true;
+}
+
 bool stage_mtp_weights(const Dispatcher &device, const WeightStore &store, const ModelShape &shape,
                        MtpWeights &out, ComputeError &err) {
     const auto &catalog = store.catalog();

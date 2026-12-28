@@ -798,6 +798,19 @@ uint32_t ExpertCache::manifest(uint64_t *keys, uint32_t capacity) const {
     return n;
 }
 
+bool ExpertCache::idle_order(std::vector<uint32_t> &keys) const {
+    Impl &m = *impl_;
+    keys.clear();
+    if (keys.capacity() < m.cfg.capacity) return false;
+    std::lock_guard<std::mutex> lock(m.mu);
+    m.policy->visit([&](uint32_t slot) {
+        if (m.table.evictable(slot)) keys.push_back(static_cast<uint32_t>(m.table.at(slot).key));
+    });
+    if (keys.size() + m.table.free_slots() == m.cfg.capacity) return true;
+    keys.clear();
+    return false;
+}
+
 int ExpertCache::warm(const uint64_t *keys, int count, std::string &error) {
     if (count < 0 || (count && !keys)) {
         error = "bad cache manifest";
@@ -843,6 +856,18 @@ uint32_t ExpertCache::find(const ExpertKey &key) const {
     if (!m.check_key(key, ignored)) return kNoSlot;
     std::lock_guard<std::mutex> lock(m.mu);
     return m.table.find(m.index(key));
+}
+
+bool ExpertCache::set_recency(const ExpertKey &key, Recency recency) {
+    Impl &m = *impl_;
+    std::string ignored;
+    if (!m.check_key(key, ignored)) return false;
+    std::lock_guard<std::mutex> lock(m.mu);
+    const uint32_t slot = m.table.find(m.index(key));
+    if (!m.table.evictable(slot)) return false;
+    if (recency == Recency::kMostRecent) m.policy->used(slot);
+    else m.policy->demoted(slot);
+    return true;
 }
 
 void ExpertCache::set_eviction_log(std::vector<uint32_t> *log) {

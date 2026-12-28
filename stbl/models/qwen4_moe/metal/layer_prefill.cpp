@@ -4,12 +4,14 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
 #include "models/qwen4_moe/metal/gdn_columns.h"
 #include "models/qwen4_moe/metal/mtp_decoder.h"
 #include "models/qwen4_moe/metal/ple_columns.h"
+#include "models/qwen4_moe/metal/prefill_retention.h"
 #include "models/qwen4_moe/metal/prefill_storage.h"
 #include "models/qwen4_moe/metal/prefill_trace.h"
 #include "models/qwen4_moe/metal/qsa_columns.h"
@@ -35,6 +37,15 @@ bool pipeline_enabled(const cache::CacheConfig &cfg, uint32_t pool) {
     // ExpertCache reserves each route set in addition to MTP pins and a
     // prefetch round. Spare slots alone do not grant a second route set.
     return flag && !std::strcmp(flag, "1") && cfg.pinned_routes >= 2 && pool >= 2;
+}
+
+uint32_t group_width(const cache::CacheConfig &cfg, uint32_t pool, bool pipeline) {
+    return std::min(cfg.top_k, pipeline ? pool / 2 : pool);
+}
+
+bool retention_enabled() {
+    const char *flag = std::getenv("STBL_METAL_PREFILL_RETAIN");
+    return flag && !std::strcmp(flag, "1");
 }
 
 uint64_t span_limit() {
@@ -70,8 +81,19 @@ uint64_t layer_prefill_max_bytes(const ModelShape &s, RoutedShape routed, uint32
     return limit && context > kForwardWidth ? plan_span(s, routed, context, limit).max_bytes : 0;
 }
 
+uint64_t layer_prefill_retention_bytes(const cache::CacheConfig &cfg, uint32_t ranks, uint64_t span) {
+    if (!span || !retention_enabled()) return 0;
+    const uint64_t limit = span_limit();
+    if (span >= limit) return 0;
+    const bool pipeline = pipeline_enabled(cfg, cfg.experts);
+    const uint32_t width = group_width(cfg, cfg.experts, pipeline);
+    if (!PrefillRetention::target_slots(cfg, ranks, width, pipeline)) return 0;
+    // The context can cap span storage below the configured byte limit.
+    return std::min(limit - span, PrefillRetention::bytes(cfg.layers + cfg.mtp_layers, cfg.experts));
+}
+
 void check_layer_prefill_switches() {
-    for (const char *name : {"STBL_METAL_LAYER_PREFILL", "STBL_METAL_PREFILL_PIPELINE", "STBL_METAL_PREFILL_BATCH_SWIGLU"}) {
+    for (const char *name : {"STBL_METAL_LAYER_PREFILL", "STBL_METAL_PREFILL_PIPELINE", "STBL_METAL_PREFILL_RETAIN", "STBL_METAL_PREFILL_BATCH_SWIGLU"}) {
         const char *v = std::getenv(name);
         if (v && *v && std::strcmp(v, "0") && std::strcmp(v, "1")) throw std::invalid_argument(std::string(name) + " must be 0 or 1");
     }
@@ -98,6 +120,7 @@ private:
     uint32_t capacity = 0, layer = 0;
     uint64_t res = 0, coeff = 0, x = 0, shared = 0, gate = 0, out = 0, ranks = 0;
     PrefillStorage storage;
+    std::optional<PrefillRetention> retention;
     uint64_t workspace = 0;
     DeviceBuffer span;
     std::vector<RouteSelection> routes;
@@ -114,6 +137,7 @@ private:
     void dense(uint32_t first);
     void experts();
     bool acquire(const pf::Group *groups, size_t n, cache::RouteLease &lease, bool optional = false);
+    uint32_t lease_width() const { return group_width(cache_.config(), pool, pipeline); }
     void lease(const pf::Group *groups, size_t n, const pf::Pair *pairs, size_t next);
     [[noreturn]] void abort_pass(uint64_t original, const char *message);
     bool prepare(PrefillJob &job, ComputeError &err);
@@ -129,6 +153,18 @@ bool LayerPrefill::reserve(uint32_t count, uint64_t budget) {
     storage = plan_span(s, d.moe_shape().routed, count, budget);
     capacity = storage.capacity;
     if (!capacity) return false;
+    // Even a single span can change which experts survive into decode.
+    if (retention_enabled() && !d.position_ && !d.pending_ &&
+        !d.config_.prefetch_on_fill && (!d.mtp_ || !d.mtp_->hints_enabled())) {
+        const auto target = PrefillRetention::target_slots(cache_.config(), s.top_k, lease_width(), pipeline);
+        const auto draft_layers = cache_.config().mtp_layers;
+        const auto extra = PrefillRetention::bytes(d.layers_ + draft_layers, s.experts);
+        // Do not change the user's span boundaries to make room for the policy.
+        if (target && extra < budget && plan_span(s, d.moe_shape().routed, count, budget - extra).capacity == capacity) {
+            retention.emplace(d.layers_, s.experts, s.top_k, target, draft_layers);
+            if (!retention->seed(cache_)) retention.reset();
+        }
+    }
     uint64_t bytes = 0;
     const auto take = [&](uint64_t width) {
         const auto offset = bytes;
@@ -345,8 +381,13 @@ bool LayerPrefill::acquire(const pf::Group *groups, size_t n, cache::RouteLease 
     cache::ExpertKey keys[kForwardWidth * kMaxRoutedExperts];
     for (size_t i = 0; i < n; ++i) keys[i] = {0, layer, groups[i].id};
     const auto start = Clock::now();
+    if (retention) {
+        const auto misses = std::count_if(groups, groups + n, [](const auto &g) { return !g.hit; });
+        retention->prepare(cache_, static_cast<uint32_t>(misses));
+    }
     const bool ok = cache_.acquire(keys, n, lease, why);
-    if (!ok && !optional) throw std::runtime_error("acquire: " + why);
+    // A failed reservation may have consumed some of the planned victims.
+    if (!ok && (!optional || retention)) throw std::runtime_error("acquire: " + why);
     for (const auto &slot : lease.slots()) {
         if (!slot.cached) ++stats.demand_misses;
         else if (slot.prefetched) ++stats.prefetch_hits;
@@ -417,6 +458,7 @@ void LayerPrefill::lease(const pf::Group *groups, size_t n, const pf::Pair *pair
     }
     if (count) flush();
     start = Clock::now();
+    if (retention) retention->completed(d.lease_);
     if (!d.release_routes(why)) throw std::runtime_error("release: " + why);
     stats.lookup_us += elapsed(start);
     if (ahead) std::swap(d.lease_, pending.lease);
@@ -425,6 +467,11 @@ void LayerPrefill::lease(const pf::Group *groups, size_t n, const pf::Pair *pair
 
 void LayerPrefill::experts() {
     STBL_PREFILL_OBSERVE(trace->routes(layer, routes.data(), routes.size(), s.experts));
+    if (retention) {
+        const auto start = Clock::now();
+        retention->observe(layer, d.position_, routes);
+        stats.lookup_us += elapsed(start);
+    }
     // The reference scheduler needs only membership to order the union.
     // Its scratch slot numbers never name device slots. ExpertCache owns
     // admission, eviction, generations and pins for each actual lease.
@@ -436,7 +483,7 @@ void LayerPrefill::experts() {
     // The scratch table has one entry per expert, so the pipeline can see
     // the entire sorted union in one callback. Both real leases together
     // must fit the caller's pool, and each must fit one acquisition.
-    const size_t width = std::min(cache_.config().top_k, pipeline ? pool / 2 : pool);
+    const size_t width = lease_width();
     const auto run = [&](const pf::Group *groups, size_t count, const pf::Pair *pairs) {
         acquire(groups, std::min(width, count), d.lease_);
         for (size_t first = 0; first < count; first += width) {
@@ -577,6 +624,12 @@ bool LayerPrefill::run(const int *tokens, uint32_t count, uint64_t budget, int &
             count -= n;
         }
         d.columns_ = 0;
+        if (retention) {
+            const auto before = Clock::now();
+            stats.handoff_gaps = retention->restore(cache_);
+            stats.retention_slots = retention->slots();
+            stats.lookup_us += elapsed(before);
+        }
         if (d.mtp_) d.mtp_->discard_flush_time();  // part of the prompt, not of the first draft
         stats.wall_us = elapsed(start);
         return true;

@@ -3,6 +3,7 @@
 #include <iostream>
 #include <stdexcept>
 
+#include "models/qwen4_moe/metal/prefill_retention.h"
 #include "models/qwen4_moe/metal/prefill_storage.h"
 
 using namespace stbl::metal::compute;
@@ -37,6 +38,14 @@ void check_storage() {
     require(control.capacity == 776 && packed.capacity == 1080 && packed.workspace_bytes == 192 * 1024 &&
             packed.rank_stride == vec && !packed.down_offset && (control.rank_stride - packed.rank_stride) * shape.top_k == 24576,
             "unexpected Qwen4 span capacity or scratch cost");
+    const auto extra = PrefillRetention::bytes(41, shape.num_experts);
+    require(PrefillRetention::bytes(40, shape.num_experts) == 120 * 1024 && extra == 123 * 1024 &&
+            prefill_storage(model, rank, 4096, budget - extra, false).capacity == control.capacity &&
+            prefill_storage(model, rank, 4096, budget - extra, true).capacity == packed.capacity,
+            "retention tables should fit both Qwen4 schedules without changing their spans");
+    require(prefill_storage(model, rank, 65, 3ull << 20, false).capacity == 32 &&
+            prefill_storage(model, rank, 65, (3ull << 20) - extra, false).capacity == 32,
+            "multi-span retention check needs two full spans and a tail");
     const auto full = prefill_storage(model, rank, 4096, 16ull << 30, false);
     require(control.max_bytes == budget && packed.max_bytes == budget && full.max_bytes < (1ull << 29) &&
             prefill_storage(model, rank, 4096, full.max_bytes, false).capacity == 4096 &&

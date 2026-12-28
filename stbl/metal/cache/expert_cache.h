@@ -244,10 +244,17 @@ public:
     // inserts at the cold end. Neither operation changes demand hit counters.
     uint32_t manifest(uint64_t *keys, uint32_t capacity) const;
     int warm(const uint64_t *keys, int count, std::string &error);
+    // Like the eviction log, use layer ordinal * experts + expert. Requires
+    // space for capacity keys. A busy or quarantined slot invalidates the snapshot.
+    bool idle_order(std::vector<uint32_t> &keys) const;
     // The slot's state now.
     SlotInfo slot(uint32_t slot) const;
     // The slot that holds key, or kNoSlot.
     uint32_t find(const ExpertKey &key) const;
+    // Reorder an evictable key without reading it or counting a lookup.
+    // A missing or busy key stays untouched and returns false.
+    enum class Recency { kMostRecent, kLeastRecent };
+    bool set_recency(const ExpertKey &key, Recency recency);
     // Every evicted key (layer x experts + expert) is appended to `log`, which must outlive the
     // cache or be reset to null.
     void set_eviction_log(std::vector<uint32_t> *log);

@@ -84,7 +84,7 @@ struct Fixture {
     DecodeTokenReport report;
     std::string why;
 
-    void open(uint32_t sets, bool full = false) {
+    void open(uint32_t sets, bool full = false, bool prefetch = true) {
         decoder.reset();
         stream.reset();
         faults.disarm();
@@ -92,7 +92,7 @@ struct Fixture {
         cfg.shape = {int32_t(s.hidden), int32_t(s.inter), s.experts, s.top_k};
         cfg.forward_width = kForwardWidth;
         cfg.pinned_routes = sets;
-        cfg.prefetch_round = s.top_k;
+        cfg.prefetch_round = prefetch ? s.top_k : 0;
         cfg.include_mtp = true;
         cfg.capacity = full ? (s.qsa.size() + 1) * s.experts : (sets * kForwardWidth + 2) * s.top_k;
         cfg.sample_store = false;
@@ -104,7 +104,7 @@ struct Fixture {
         Qwen4DecoderConfig options;
         options.context = 32;
         options.slot_wait_ms = 2000;
-        options.prefetch_on_fill = true;
+        options.prefetch_on_fill = prefetch;
         require(Qwen4Decoder::open(device, store, *stream, std::move(staged), options, decoder, why), why);
         decoder->attach_mtp(std::make_unique<MtpDecoder>(*decoder, store, reference::MtpConfig{}), false);
     }
@@ -254,8 +254,11 @@ void check_pipeline(Fixture &f) {
     // Regression: slots outside the pass can take the room of the second
     // lease, as reads left by a timed-out pass do. Leave one lease and one
     // slot, so the read ahead starts a load before it runs out of slots.
-    f.open(2);
+    f.open(2, false, false);
     {
+        // Disable prefetch so the held leases alone prevent retention.
+        constexpr char retain[] = "STBL_METAL_PREFILL_RETAIN";
+        require(!setenv(retain, "1", 1), "setting retention option");
         auto &c = f.stream->cache();
         std::vector<cache::RouteLease> held;
         uint32_t left = c.config().capacity - kWidth - 1;
@@ -270,9 +273,13 @@ void check_pipeline(Fixture &f) {
                     c.wait(held.back(), -1, f.why) == cache::WaitResult::kReady, f.why);
         }
         const auto actual = f.run();
+        require(!f.report.retention_slots && !f.report.handoff_gaps, "retention used a busy cache");
         require(f.report.hits + f.report.demand_misses == total, "a refused read ahead lost a route");
         for (auto &lease : held) c.release(lease);
         f.check(expected, actual);
+        f.check(expected, f.run());
+        require(f.report.retention_slots == c.config().capacity - 2 * kWidth, "idle warm cache skipped retention");
+        require(!unsetenv(retain), "clearing retention option");
     }
 
     // At the cache floor, keep a full MTP lease and a disjoint prefetch

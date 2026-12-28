@@ -40,10 +40,6 @@ bool refuse(std::string &error, const std::string &why) {
     return false;
 }
 
-// The five tensors of a layer that load_layer_residents stages in the MoE sublayer's own form.
-const char *const kMoeResidents[] = {"gate.weight", "shared_expert_gate.weight", "shared_expert.gate_proj.weight",
-                                     "shared_expert.up_proj.weight", "shared_expert.down_proj.weight"};
-
 // One dispatch for all positions that route to the same F11 expert. It uses the four-value
 // decoder, so it is on where F11Policy qualifies that decoder. STBL_METAL_F11_COLUMNS=1 turns
 // it on elsewhere and any other value turns it off.
@@ -154,14 +150,12 @@ bool Qwen4Decoder::open(const Dispatcher &dispatcher,
     for (uint32_t layer = 0; layer < r->layers_; ++layer) {
         LayerResidents residents;
         const uint64_t offset = layer * resident_stride;
-        if (!load_layer_residents(store, layer, moe, residents, cerr) ||
+        const std::string mlp = "model.language_model.layers." + std::to_string(layer) + ".mlp.";
+        if (!take_layer_residents(r->weights_, mlp, layer, moe, residents, cerr) ||
             !copy_layer_residents(residents, moe, staged + offset, resident_stride, cerr) ||
             !describe_layer_residents(r->residents_, offset, moe, r->routers_[layer], r->shareds_[layer], cerr)) {
             return refuse(error, "the residents of layer " + std::to_string(layer) + ": " + cerr.format());
         }
-        // The sublayer reads the copies above, so the tensors staged one by one are dropped.
-        const std::string mlp = "model.language_model.layers." + std::to_string(layer) + ".mlp.";
-        for (const char *name : kMoeResidents) r->weights_.resident.erase(mlp + name);
     }
     if (!r->bind_weights(error) || !r->lay_out(error)) return false;
     r->weight_bytes_ = r->residents_.bytes();
