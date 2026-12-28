@@ -71,8 +71,8 @@ void row_submit(RowRing &rr, unsigned tail, unsigned count) {
     }
 }
 
-// Reaps the ring's completions until group g's reads (g < 0: all) are in.
-void row_reap(RowRing &rr, int g) {
+// Takes the ring's completions until group g's reads (g < 0: all) are in; rr.bad: one of the batch failed.
+void row_land(RowRing &rr, int g) {
     Uring &u = *rr.ur;
     for (;;) {
         unsigned head = *u.cq_head;
@@ -92,7 +92,23 @@ void row_reap(RowRing &rr, int g) {
         if (syscall(__NR_io_uring_enter, u.fd, 0, 1, IORING_ENTER_GETEVENTS, nullptr, 0) < 0 && errno != EINTR)
             throw std::runtime_error("io_uring_enter failed");
     }
-    if (rr.bad) throw std::runtime_error("engram row read failed");
+}
+
+// Group g's rows (g < 0: every row) of the batch, about to be used. When a read of the batch failed: the call fails, with none of its
+// reads left in flight, and the next batch starts clean.
+void row_reap(RowRing &rr, int g) {
+    row_land(rr, g);
+    if (!rr.bad) return;
+    row_land(rr, -1);
+    rr.bad = false;
+    throw std::runtime_error("engram row read failed");
+}
+
+// Before the stage is written again from its start: an earlier batch's reads still in flight (its forward failed, or did not want them)
+// land first, and are forgotten, failed or not. Not where a row already staged is kept: a failed one would pass for read.
+void row_drop(RowRing &rr) {
+    row_land(rr, -1);
+    rr.bad = false;
 }
 
 // Starts reading batch b (core/row_table.h) in the background, groups first to last, positions in order; the future throws

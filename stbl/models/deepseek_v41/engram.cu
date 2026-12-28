@@ -57,7 +57,7 @@ void read_engram(stbl_model *m, int n) {
     }
     if (ds_of(m)->eng_ring.ur) {
         RowRing &rr = ds_of(m)->eng_ring;
-        row_reap(rr, -1);  // the last forward's reads (its engram layers have reaped them unless it failed)
+        row_drop(rr);  // the last forward's reads (its engram layers have reaped them unless it failed)
         unsigned tail = *rr.ur->sq_tail, queued = 0;
         for (size_t i = 0; i < todo.size(); i++)  // its 256 E4M3 bytes, its 8 E8M0 scales
             queued += row_queue(rr, ds_of(todo[i].l)->eng_rows, todo[i].row, todo[i].dst, (uint32_t)todo[i].li, i, m->dio_align, tail);

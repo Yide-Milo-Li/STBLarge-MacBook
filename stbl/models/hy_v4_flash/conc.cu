@@ -154,7 +154,7 @@ void hy_conc_engram_read(stbl_model *m, void *const *seqs, const ConcBatch &b) {
     }
     if (s.eng_ring.ur) {
         RowRing &rr = s.eng_ring;
-        row_reap(rr, -1);  // the last forward's reads (its Engram layers have reaped them unless it failed)
+        row_drop(rr);  // the last forward's reads (its Engram layers have reaped them unless it failed)
         unsigned tail = *rr.ur->sq_tail, queued = 0;
         for (size_t i = 0; i < items->size(); i++) {
             const Item &it = (*items)[i];

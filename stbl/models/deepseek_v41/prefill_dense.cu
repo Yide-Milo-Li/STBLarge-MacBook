@@ -80,7 +80,7 @@ void DsRecipe::pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) {
     const int erows = (ds_of(m)->eng_ngram - 1) * ds_of(m)->eng_heads, nl = (int)ds_of(m)->eng_layers.size();
     d.eng_done.reset(new std::atomic<uint8_t>[std::max(1, nl * n)]());
     if (nl) {
-        if (ds_of(m)->eng_ring.ur) row_reap(ds_of(m)->eng_ring, -1);
+        if (ds_of(m)->eng_ring.ur) row_drop(ds_of(m)->eng_ring);
         RowBatch rb;  // STBL_ENG_DIRECT & 1: O_DIRECT
         for (int li = 0; li < nl; li++) rb.tab.push_back(&ds_of(m->L[ds_of(m)->eng_layers[li]])->eng_rows);
         rb.n = n, rb.rows = erows, rb.ncap = (size_t)p.ncap, rb.stage = d.eng_stage;
