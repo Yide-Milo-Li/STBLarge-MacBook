@@ -40,24 +40,24 @@ New kernels go in a new `kernels_*.cu` file in the model's directory, and new ho
 ### A new model
 
 - **Its directory.** The model goes in `stbl/models/NAME/`, where `NAME` is the `model_type` in the checkpoint's `config.json`. The directory holds:
-  - `model.json`, with `architecture`, `dir`, `repo`, `revision`, and `download`. The existing models show the optional keys.
+  - `model.json`, with `architecture`, `dir`, `repo`, `revision`, and `download`, and `efforts` if the model has thinking levels. The existing models show the optional keys.
   - `chat.py`, whose `Chat` class turns the messages into the prompt, with the tools and the thinking modes.
   - `tools.py`, whose `Tools` class parses the reply into text, reasoning, and tool calls.
   - `model.cuh`, which registers the model and its subclass of `Recipe` (`stbl/core/recipe.h`).
-- **The tables that name each model.** Add the model to `MODEL_PINS` in `stbl/test_cli_run.py`. If it has no variants, add it to the list of models without variants in `stbl/test_qwen_base.py`. If it has thinking levels, add it to `TEMPLATE_EFFORTS` in `stbl/serve.py`. If it supports `--parallel`, add it to `SLOTS_MODELS` in `stbl/serve_conc.py`. If it takes images, add its packages to the image extras in `pyproject.toml`.
+- **The tables that name each model.** Add the model to `MODEL_PINS` in `stbl/test_cli_run.py`. If it has no variants, add it to the list of models without variants in `stbl/test_qwen_base.py`. If it supports `--parallel`, add it to `SLOTS_MODELS` in `stbl/serve_conc.py`. If it takes images, add its packages to the image extras in `pyproject.toml`.
 - **The common features.** Every model in the engine supports these. If one of them cannot work on your model, please say which and why in the pull request.
   - The server's endpoints, with streaming.
   - The chat template: system messages, several turns, tool results, assistant messages with tool calls, and the end-of-turn token. `chat.py` renders them.
   - The thinking modes and their levels: `chat.py` renders them, and a request with a level it does not know gets a 400 error. `tools.py` splits the reasoning from the answer.
   - Tool calls: `chat.py` puts the `"tools"` of the first system message into the prompt, and `tools.py` returns the calls it parses from the reply.
-  - A draft head, from the recipe's `drafter()`. `stblarge run` and `stblarge serve` use it by default, and a model without one does not load unless `STBL_DSPARK=0` is set.
 - **Optional features.** A model can also have these.
+  - A draft head: the recipe's `drafter()`, and `draft.py`, which says which draft heads it loads. `stblarge run` and `stblarge serve` use it by default. Without one, or with a draft head that `draft.py` does not know, the model decodes one token at a time.
   - Saved conversation states: `chat.py`'s `history` and `prefix` let the server keep checkpoints at message boundaries and snapshots of the system prompt. Continuing a conversation works without them, but a history that was changed in the middle is then prefilled from the start.
   - Layer-wise prefill: the recipe's `pf_layerwise()`. When it returns false, the prompt goes in a few positions at a time, with the same result but slower.
   - Images: `vision_serve.py`, and `"images_checked": true` in `model.json`. Image support does not need PyTorch at run time; its Python packages go in an optional extra in `pyproject.toml`, which `stblarge run` installs the first time it starts the model. Without them, a request with an image gets a 400 error that says why.
   - `--parallel`: a batched forward (`ConcOps`), and the model's name in `SLOTS_MODELS`. Without them, the server stops at start when `--parallel` is above 1, and says why.
-  - Fast prefill (`STBL_PF_FAST`), as [docs/cluster/06-fast-dense-prefill.md](docs/cluster/06-fast-dense-prefill.md) describes.
-- **The checks.** `main` does not have the model, so all three checks run on your branch alone. In check 1, compare the model with its official implementation, as that check describes. For a model without a draft head, run checks 2 and 3 with `SUITE_NOSPEC=1`.
+  - Fast prefill (`STBL_PF_FAST`), as [docs/fast-prefill.md](docs/fast-prefill.md) describes, and `"fast_prefill": true` in `model.json`. Without it, `--prefill fast` prints one line and reads the prompt as usual.
+- **The checks.** `main` does not have the model, so all three checks run on your branch alone. In check 1, compare the model with its official implementation, as that check describes. The checks also run on a model without a draft head.
 
 We check ourselves that the existing models stay unchanged, and the README credits the model to you with your numbers.
 
