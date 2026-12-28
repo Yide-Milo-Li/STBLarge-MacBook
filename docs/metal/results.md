@@ -39,23 +39,25 @@ layer. The numbers are decode speeds.
 
 | Sample | Drafts off, tok/s | Drafts on, tok/s | Change |
 | --- | ---: | ---: | ---: |
-| `c-hashtable` | 19.50 | 32.78 | +68% |
-| `py-lru` | 18.97 | 28.34 | +49% |
-| `en-story` | 23.08 | 25.32 | +10% |
-| `zh-essay` | 22.81 | 24.07 | +6% |
-| `chat` | 21.98 | 26.46 | +20% |
-| `bfcl-simple_python_0` | 19.37 | 31.88 | +65% |
-| `bfcl-multiple_0` | 16.01 | 25.72 | +61% |
-| `bfcl-parallel_0` | 18.73 | 31.76 | +70% |
-| `tau-airline-113` * | 18.79 | 24.50 | +30% |
-| `lbv2-66f39aa7` * | 17.63 | 21.66 | +23% |
-| `lbv2-66fcf2f2` * | 16.58 | 20.79 | +25% |
-| `lbw-en-98` | 23.10 | 25.79 | +12% |
-| `lbw-zh-95` | 22.14 | 23.82 | +8% |
-| Mean | 19.90 | 26.38 | +33% |
+| `c-hashtable` | 18.43 | 32.12 | +74% |
+| `py-lru` | 18.55 | 28.11 | +52% |
+| `en-story` | 22.96 | 25.24 | +10% |
+| `zh-essay` | 22.92 | 24.14 | +5% |
+| `chat` | 21.84 | 26.40 | +21% |
+| `bfcl-simple_python_0` | 18.48 | 31.57 | +71% |
+| `bfcl-multiple_0` | 16.75 | 25.31 | +51% |
+| `bfcl-parallel_0` | 18.25 | 30.87 | +69% |
+| `tau-airline-113` * | 18.64 | 24.42 | +31% |
+| `lbv2-66f39aa7` * | 17.27 | 21.17 | +23% |
+| `lbv2-66fcf2f2` * | 15.71 | 20.81 | +32% |
+| `lbw-en-98` | 23.29 | 25.81 | +11% |
+| `lbw-zh-95` | 22.12 | 23.85 | +8% |
+| Mean | 19.63 | 26.14 | +33% |
 
 - The three samples marked with a star need more than 16,384 positions, so they run with 3,840 slots. The other ten run with 4,096.
 - Every sample gives the same tokens and the same top logits with and without drafts.
+- Three samples ran twice more with drafts off: `c-hashtable` at 18.59 and 18.74 tok/s, `bfcl-simple_python_0` at 18.19 and 17.40,
+  `lbv2-66fcf2f2` at 16.38 and 16.37. The table keeps the first runs.
 - During the runs macOS compressed no memory, wrote no pages out and swapped nothing.
 
 ## Shared weight reads
