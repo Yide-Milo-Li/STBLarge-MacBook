@@ -10,7 +10,7 @@ docker build -f docker/Dockerfile -t stblarge .
 
 The Docker files are in `docker/`; the build context is the repository's directory. To record the source revision in the copies the container converts, add `--build-arg STBL_REVISION=$(git rev-parse --short=12 HEAD)`.
 
-Two stages: `nvidia/cuda:13.0.3-devel-ubuntu24.04` builds `stbl/libstbl.so`, the converters and the Python package; the image you run is `nvidia/cuda:13.0.3-base-ubuntu24.04` with Python and the built tree. The CUDA runtime is linked into `libstbl.so`; the driver comes from the host.
+Two stages: `nvidia/cuda:13.0.3-devel-ubuntu24.04` builds `stbl/libstbl.so`, the converters and the Python package; the image you run is `nvidia/cuda:13.0.3-base-ubuntu24.04` with Python and the built tree. The CUDA runtime is linked into `libstbl.so`; the driver comes from the host. Both NVIDIA images are pinned by digest, and Ubuntu's packages come from the archive's snapshot of December 27, 2026, so a later build gets the same Ubuntu packages. For newer ones, add `--build-arg UBUNTU_SNAPSHOT=YYYYMMDDTHHMMSSZ`.
 
 ## Run the server
 
