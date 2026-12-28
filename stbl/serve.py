@@ -2103,8 +2103,9 @@ class Engine:
         own, thinks, given = E.stream_parts(text + E.eos_token, think) is not None, E.thinks(think), None
         if not own and E.thinking_end in text:  # the reasoning as the model's own parser gives it (its white space)
             try:
-                given = E.parse(text[:text.index(E.thinking_end)] + E.thinking_end + E.eos_token, think)["reasoning_content"]
-                thinks = True  # (a thinking the model closed with thinking off is one to its parser too)
+                m = E.parse(text[:text.index(E.thinking_end)] + E.thinking_end + E.eos_token, think)
+                if thinks or E.thinking_end not in (m["content"] or ""):  # (with thinking off: when the model's parser takes it for the end of one)
+                    given, thinks = m["reasoning_content"], True
             except Exception:  # noqa: BLE001  (DeepSeek's refuses a marker in the reasoning)
                 pass
         r, _, parts = sections(E, text, "ended" if ended and seen is None else "cut", think, thinks, tools, calls, seen)

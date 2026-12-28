@@ -174,6 +174,14 @@ if r["tool_calls"] != want_calls or r["content"] != "calling" or r["reasoning_co
     print("DIFF parser:", r)
 else:
     print("ok   parser")
+# with thinking off a </think> in the answer or in an argument is text; with thinking on the first one ends the reasoning
+CALL = [{"type": "function", "function": {"name": "f", "arguments": {"x": "a </think> b"}}}]
+text = "One </think> two\n\n<tool_call>\n<function=f>\n<parameter=x>\na </think> b\n</parameter>\n</function>\n</tool_call><|im_end|>"
+for mode, head, want in (("chat", "", ("", "One </think> two", CALL)), ("thinking", "r\n</think>\n\n", ("r", "One </think> two", CALL)), ("thinking:low", "r\n</think>\n\n", ("r", "One </think> two", CALL))):
+    r = T.Tools(chat).parse(head + text, mode)
+    same = (r["reasoning_content"], r["content"], r["tool_calls"]) == want
+    bad += not same
+    print("ok  " if same else "DIFF", f"</think> in the answer and in an argument, {mode}" + ("" if same else f": {r}"))
 # the multi-turn replay's segments (scripts/bench_suite.py build): every history extends the last; after an assistant turn the next
 # segment starts with the newline after <|im_end|> (the model generated <|im_end|> itself)
 traj = [{"role": "system", "content": "sys", "tools": TOOLS}, {"role": "user", "content": "go"},

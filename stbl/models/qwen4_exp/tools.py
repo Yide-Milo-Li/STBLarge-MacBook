@@ -81,15 +81,15 @@ class Tools:
         # the end of the thinking, after it, before the first tool call; taken off the parts, the rest of their white space kept
         self.edges = ("\n", "\n\n", "\n\n")
 
-    def _split(self, text):
-        """(reasoning, text after it) of a completion, without its end token."""
+    def _split(self, text, thinks):
+        """(reasoning, text after it) of a completion, without its end token; thinks False: a </think> in it is text."""
         C = self.C
         for end in C.END_TOKENS:
             if text.endswith(end):
                 text = text[:-len(end)]
                 break
         reasoning = ""
-        if C.THINK_END in text:
+        if thinks and C.THINK_END in text:
             reasoning, _, text = text.partition(C.THINK_END)
             if reasoning.startswith(C.THINK_BEGIN):  # the template writes <think>\n
                 reasoning = reasoning[len(C.THINK_BEGIN):].removeprefix("\n")
@@ -98,8 +98,9 @@ class Tools:
     def parse(self, text, thinking_mode, tools=None):
         """{"role", "content", "reasoning_content", "tool_calls"} of a completion (the text after the prompt, ending with one of
         the end tokens when the model ended it); tools: the request's, to type the arguments."""
-        closed = self.C.THINK_END in text
-        reasoning, text = self._split(text)
+        thinks = (thinking_mode or "chat").partition(":")[0] == "thinking"
+        closed = thinks and self.C.THINK_END in text
+        reasoning, text = self._split(text, thinks)
         if closed:
             reasoning, text = reasoning.removesuffix(self.edges[0]), text.removeprefix(self.edges[1])
         content, calls = tool_calls.message(self, text, tools)

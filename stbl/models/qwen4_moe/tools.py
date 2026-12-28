@@ -19,14 +19,14 @@ class Tools:
         self.trims = True  # a reply's texts are given without the white space around them
 
     def parse(self, text, thinking_mode, tools=None):
-        """{"role", "content", "reasoning_content", "tool_calls"} of a completion."""
+        """{"role", "content", "reasoning_content", "tool_calls"} of a completion; with thinking off a </think> in it is text."""
         C = self.C
         for end in C.END_TOKENS:
             if text.endswith(end):
                 text = text[:-len(end)]
                 break
         reasoning = ""
-        if C.THINK_END in text:
+        if (thinking_mode or "chat").partition(":")[0] == "thinking" and C.THINK_END in text:
             reasoning, _, text = text.partition(C.THINK_END)
             reasoning = reasoning.removeprefix(C.THINK_BEGIN)
         content, calls = tool_calls.message(self, text)

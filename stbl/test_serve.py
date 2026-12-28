@@ -3308,7 +3308,7 @@ def api_reply(h, api, stream, limit, **kw):
             calls = [(q["function"]["name"], q["function"]["arguments"]) for q in x["message"].get("tool_calls") or []]
         return r, c, [(a, json.loads(b)) for a, b in calls], {"tool_calls": "calls"}.get(end, end)
     if api == "messages":
-        req = {"messages": m, "tools": [{"name": "get_weather", "input_schema": TOOLS[0]["function"]["parameters"]}], "max_tokens": limit, "thinking": {"type": "adaptive"}, "stream": stream}
+        req = {"messages": m, "tools": [{"name": "get_weather", "input_schema": TOOLS[0]["function"]["parameters"]}], "max_tokens": limit, "thinking": {"type": "adaptive" if {**TK, **kw}["chat_template_kwargs"]["enable_thinking"] else "disabled"}, "stream": stream}
         tc = kw.get("tool_choice")
         req.update({"stop_sequences": kw["stop"]} if "stop" in kw else {}, **({"tool_choice": {"type": {"required": "any"}.get(tc, tc)} if isinstance(tc, str) else {"type": "tool", "name": tc["function"]["name"]}} if tc else {}))
         x = h.post("/v1/messages", req, raw=stream)[1]
@@ -3552,6 +3552,36 @@ def calls_checks(engs):
         return bad
     bad = differ(apis, four)
     say("calls.three_apis", not bad, f"{len(cases(engs['qwen4_exp'][0]))} replies, {len(four)} formats, streamed or not; differ: {len(bad)} {bad[:2]}")
+    # thinking off, </think> written in the answer or in an argument: text, on the three APIs, streamed or not, and the next turn goes on
+    OFF, tag = {"chat_template_kwargs": {"enable_thinking": False}}, ("get_weather", {"city": "the </think> tag", "days": 3})
+    tags = {"argument": ("Look.", [tag, OSLO]), "answer": ("A </think> tag.", []), "answer_then_call": ("Look.\n</think>\n\nNow.", [ROME]), "both": ("A </think> tag.", [tag])}
+
+    def tag_apis(e):
+        bad, h = [], Http(e)
+        e.fake.leaf_every = 2
+        try:
+            for name, (content, calls) in tags.items():
+                ids = e.tok.encode(answer_text(e, content, calls)) + [e.eos]
+                for api in ("chat", "messages", "responses"):
+                    for stream in (False, True):
+                        e.model.script = ids
+                        got = run(lambda: api_reply(h, api, stream, 900, **OFF))  # noqa: B023
+                        if got != ("", content, calls, "calls" if calls else "stop"):
+                            bad.append((e.E.model_type, name, api, stream, got))
+                e.model.script, sid = ids, f"tag-{name}"
+                req = {"tools": TOOLS, "max_tokens": 900, "conversation_id": sid}
+                a = h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "q"}], **req})[1]["choices"][0]["message"]
+                script(e, "Fine.")
+                then = [{"role": "tool", "tool_call_id": c["id"], "content": "sunny"} for c in a.get("tool_calls") or []] or [{"role": "user", "content": "and?"}]
+                r = h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "q"}, a, *then], **req})[1]
+                if r["stbl"]["how"] != ("resumed" if e.E.model_type == "qwen4_exp" else "resumed at checkpoint"):  # (Qwen4-35B-A3B's encoder writes a tag in an answer as characters, not as the token)
+                    bad.append((e.E.model_type, name, "next turn", r["stbl"]["how"]))
+        finally:
+            script(e, None)
+            h.close()
+        return bad
+    bad = differ(tag_apis, ["qwen4_exp", "qwen4_moe"])
+    say("calls.think_tag_with_thinking_off", not bad, f"{len(tags)} replies, 2 formats; differ: {len(bad)} {bad[:2]}")
     # /v1/messages with one tool at most, a reply that goes on with the last message, and the next turn of a conversation: after a whole call
     # it goes on from the reply, after one that was dropped from the checkpoint before it
     def others(e):
