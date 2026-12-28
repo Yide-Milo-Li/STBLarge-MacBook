@@ -468,6 +468,16 @@ def use_draft(ckpt):
     return not why
 
 
+def use_fast_prefill(ckpt):
+    """Before stbl_open: STBL_PF_FAST (serve's --prefill fast sets it) on a model without a fast prefill (its model.json does not set
+    "fast_prefill") is turned off, with a line: the engine then keeps no memory for it and starts no cuBLAS."""
+    if os.environ.get("STBL_PF_FAST", "") in ("", "0") or model_registry.MODELS[model_registry.model_type(ckpt)].get("fast_prefill") is True:
+        return
+    print("stbl: this model has no fast prefill: its prompts are read as without --prefill fast (STBL_PF_FAST)", file=sys.stderr, flush=True)
+    os.environ["STBL_PF_FAST"] = "0"
+    os.environ.pop("STBL_PF_PARTS", None)  # its parts: refused without a fast mode
+
+
 def drafts_to_verify(conf, cost, draft_s):
     """The draft count 0..len(conf) (the drafts stbl_draft gave) with the least expected seconds per generated token.
     Acceptance sigmoid(1.15 conf - 0.1): DSpark's fit, the engine's DraftCalib acc_a / acc_b."""
@@ -516,6 +526,7 @@ def main():
     a.conf = 0.0 if auto else float(a.conf)
     if a.spec:
         a.spec = use_draft(CKPT)
+    use_fast_prefill(CKPT)
 
     fmt = model_registry.Format(CKPT)
     tok = Tok(CKPT)

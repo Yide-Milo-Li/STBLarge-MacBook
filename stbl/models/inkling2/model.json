@@ -1,6 +1,7 @@
 {
   "architecture": "Inkling2ForConditionalGeneration",
   "efforts": ["low", "medium", "high", "xhigh", "max"],
+  "fast_prefill": true,
   "files": ["chat_template.jinja"],
   "dir": "~/models/Inkling-2-Small",
   "repo": "thinkingmachines/Inkling-2-Small",

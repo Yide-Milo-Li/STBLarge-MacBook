@@ -242,6 +242,7 @@ def run(out_path, name, bench, lib_path, tokens=0):
         os.environ.setdefault("STBL_HEAD_SCREEN", "1")
     if hasattr(sys.modules["run"], "use_draft"):  # 没有草稿头的检查点：同 SUITE_NOSPEC，每轮只解一个 token
         nospec = not sys.modules["run"].use_draft(CKPT)
+    getattr(sys.modules["run"], "use_fast_prefill", lambda c: None)(CKPT)  # 没接快速预填的模型：关掉 STBL_PF_FAST
     os.environ.setdefault("STBL_DSPARK", "1")
 
     lib = ctypes.CDLL(lib_path)

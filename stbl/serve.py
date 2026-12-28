@@ -1009,6 +1009,7 @@ class Engine:
         self.ckpt_path = CKPT  # the model a saved session (session_files.py) belongs to
         self.eos, self.eos_ids = self.tok.eos_token_id, self.tok.eos_ids  # closes a cut turn; any of them ends a generation
         run.use_draft(CKPT)
+        run.use_fast_prefill(CKPT)
         self.lib_md5 = hashlib.md5(open(a.lib, "rb").read()).hexdigest()
         vision_np.LIB = os.path.abspath(a.lib)  # the image loops from this same library (not an STBL_* variable: those are the state's fingerprint)
         lib = self.lib = ctypes.CDLL(a.lib)

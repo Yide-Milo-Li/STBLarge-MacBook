@@ -8211,6 +8211,67 @@ def check_spill(ckpt):
         and len(lines) == 1 and "--parallel N" in lines[0], f"unset: {dflt[0]}, unset with --parallel 4: {dflt[1]} ({lines}), 0: {dflt[2]}, 2 with --parallel 4: {dflt[3]}")
 
 
+def check_no_fast_prefill(ckpt):
+    """STBL_PF_FAST (--prefill fast) on a model whose model.json does not set "fast_prefill": off, with one line, before stbl_open, from
+    serve and from run.py, and its STBL_PF_PARTS with it; on the models here, and without it, the environment is left as it is."""
+    import io
+    from unittest import mock
+
+    import run as R
+    import serve
+    M = serve.model_registry.MODELS
+    K = ("STBL_PF_FAST", "STBL_PF_PARTS", "STBL_PF_FAST_GIB")
+    root = tempfile.mkdtemp(prefix="stbl-test-no-fast-")
+
+    def after(fn, **env):  # -> (STBL_PF_FAST, STBL_PF_PARTS, STBL_PF_FAST_GIB) after fn, its lines on it
+        with mock.patch.dict(os.environ, env), contextlib.redirect_stderr(io.StringIO()) as err:
+            for k in set(K) - set(env):
+                os.environ.pop(k, None)
+            r = fn()
+            return tuple(os.environ.get(k) for k in K) if r is None else r, [x for x in err.getvalue().splitlines() if "fast prefill" in x]
+    same = []
+    for t in M:
+        os.makedirs(os.path.join(root, t))
+        with open(os.path.join(root, t, "config.json"), "w") as f:
+            json.dump({"model_type": t}, f)
+        for env in ({}, {"STBL_PF_FAST": "0"}, {"STBL_PF_FAST": "12", "STBL_PF_PARTS": "al", "STBL_PF_FAST_GIB": "1"}):
+            r = after(lambda: R.use_fast_prefill(os.path.join(root, t)), **env)
+            if r != (tuple(env.get(k) for k in K), []):
+                same.append((t, env, r))
+    say("no_fast_prefill.the_models_here", not same, f"{len(M)} models, STBL_PF_FAST not set, 0 and 12: left as they are {same[:2]}")
+    seen, keep = [], {c: c.stbl_open for c in (FakeLib, RunLib)}  # (RunLib: run.py's)
+    for c, real in keep.items():
+        c.stbl_open = lambda self, *a, real=real: seen.append(tuple(os.environ.get(k) for k in K[:2])) or real(self, *a)
+    v = M["qwen4_exp"]
+    had = v.pop("fast_prefill")
+    try:
+        def opened(fn):
+            def go():
+                seen.clear()
+                fn()
+                return seen[0]
+            return go
+
+        def server():
+            serve.set_prefill("fast", ckpt)
+            make_engine(ckpt)
+
+        def by_run():  # (run_py clears the STBL_* it finds: set once its main has started)
+            with mock.patch.object(R, "use_model", lambda p, real=R.use_model: (os.environ.update(on), real(p))[1]):
+                run_py(ckpt, "abc", 2, 9)
+        on = {"STBL_PF_FAST": "3", "STBL_PF_PARTS": "al"}
+        got = {"serve --prefill fast": after(opened(server)), "serve, STBL_PF_FAST=3": after(opened(lambda: make_engine(ckpt)), **on),
+               "run.py": after(opened(by_run))}
+        quiet = after(opened(lambda: make_engine(ckpt)))
+        exact = after(opened(lambda: make_engine(ckpt)), STBL_PF_FAST="0")
+    finally:
+        v["fast_prefill"] = had
+        for c, real in keep.items():
+            c.stbl_open = real
+    say("no_fast_prefill.off_before_open", all(e == ("0", None) and len(x) == 1 for e, x in got.values()), f"{got}")
+    say("no_fast_prefill.not_asked_for", quiet == ((None, None), []) and exact == (("0", None), []), f"{quiet} {exact}")
+
+
 def check_prefill_mode(ckpt):
     """--prefill's STBL_PF_FAST by model: fast is 12 on DeepSeek-V4.1 and 2 on every other model and with a second machine, exact is 0,
     and without --prefill the environment's stays. STBL_PF_FAST_GIB is 0.05 with that 12, unless it is set, and left alone otherwise."""
@@ -9712,7 +9773,7 @@ def main():
               "queue": check_queue, "stream_end": check_stream_end, "native_ids": check_native_ids,
               "prefix_disk": check_prefix_disk, "prefix_fp": check_prefix_fp, "prune": check_prune, "spill": check_spill, "spill_switch": check_spill_switch,
               "switch_fails": check_switch_fails,
-              "prefill_mode": check_prefill_mode, "prefill_start": check_prefill_start,
+              "prefill_mode": check_prefill_mode, "no_fast_prefill": check_no_fast_prefill, "prefill_start": check_prefill_start,
               "sums": check_checksums, "run_spec": check_run_spec, "body": check_body, "bad_request": check_bad_request,
               "dev_mode": check_dev_mode, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines

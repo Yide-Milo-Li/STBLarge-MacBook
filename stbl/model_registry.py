@@ -5,6 +5,7 @@ download size; "default": true for the model without --model / a MODEL argument;
 weights that its chat.py reads, checked before a load (missing_files); "images_checked": true where images are taken
 (images_refused); "verify_table": true: the slope of its verify cost is not below the measured table's (run.verify_floor); "efforts": the
 reasoning efforts its chat template takes, lowest first, by EFFORTS' names (serve.template_effort), none without it;
+"fast_prefill": true: its recipe takes STBL_PF_FAST (run.use_fast_prefill);
 one model_type with several checkpoints
 lists their own keys in "variants": entry()), chat.py (Chat: the chat encoding) and
 tools.py (Tools: a completion's reasoning, content and tool calls), and, for a model with a draft head, draft.py (refused():
