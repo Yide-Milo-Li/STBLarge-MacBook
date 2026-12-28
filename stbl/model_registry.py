@@ -288,6 +288,11 @@ class Format:
         """The prompt for msgs without its generation prompt (chat.py's history()); None when the model's chat.py has none."""
         return self.chat.history(msgs, thinking_mode) if hasattr(self.chat, "history") else None
 
+    def held_tools(self, tools):
+        """The request's tools with the parameters a call is held to: as sent, or as chat.py's held_tools writes them (DeepSeek-V4.1:
+        a strict tool's, as in its prompt)."""
+        return self.chat.held_tools(tools) if tools and hasattr(self.chat, "held_tools") else tools
+
     def prefix(self, msgs, thinking_mode="chat"):
         """The text a prompt for msgs starts with that later conversations with the same leading system message (and tools)
         share: chat.py's prefix() when the model has one, else the encoding of that system message alone; None without one."""

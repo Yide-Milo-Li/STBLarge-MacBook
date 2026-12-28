@@ -7,7 +7,9 @@ import os
 import sys
 import types
 
+import model_registry
 
+STRICT = model_registry._module("deepseek_v41", "strict")
 OTHER_MEDIA = ("video", "video_url", "audio", "audio_url", "input_audio")
 
 
@@ -67,14 +69,24 @@ def _normalize_media(msgs):
     return msgs if out is None else out
 
 
+def held_tools(tools):
+    """The tools with a strict one's parameters rewritten (strict.py), as the prompt has them; the others as they are."""
+    f = lambda t: t["function"] if isinstance(t, dict) and isinstance(t.get("function"), dict) else {}  # noqa: E731
+    return [{**t, "function": {**f(t), "parameters": STRICT.parameters(f(t).get("name"), f(t).get("parameters"))}} if f(t).get("strict") is True else t
+            for t in tools]
+
+
 def _tool(tool):
     """A request's tool as deepseek-recipe, the conversion library DeepSeek publishes, writes one in the prompt: its name, description
-    and parameters, in this order; "" for no description, {} for no parameters; no other field (a client's "strict", say). A
-    "namespace" stays: encoding.py reads it into the name and the description, and does not write it."""
+    and parameters, in this order; "" for no description, {} for no parameters; no other field. "strict" is not written either; with
+    "strict": true the parameters are rewritten (strict.py; a ValueError for those it refuses). A "namespace" stays: encoding.py
+    reads it into the name and the description, and does not write it."""
     f = tool.get("function") if isinstance(tool, dict) else None
     if not isinstance(f, dict):
         return tool
     desc, params = f.get("description"), f.get("parameters")
+    if f.get("strict") is True:
+        params = STRICT.parameters(f["name"], params)
     return {**tool, "function": {"name": f["name"], "description": "" if desc is None else desc, "parameters": {} if params is None else params,
                                  **({"namespace": f["namespace"]} if "namespace" in f else {})}}
 
@@ -153,6 +165,8 @@ class Chat:
         if eff is not None and not (isinstance(eff, int) and 1 <= eff <= 100 or eff in levels):
             raise ValueError(f"reasoning_effort {eff!r}: {', '.join(levels)} or an integer from 1 to 100")
         return mode, eff
+
+    held_tools = staticmethod(held_tools)
 
     def encode(self, msgs, thinking_mode="chat"):
         mode, eff = self._mode(thinking_mode)

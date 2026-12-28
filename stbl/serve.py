@@ -1972,8 +1972,9 @@ class Engine:
             if gram:
                 raise ValueError("structured outputs (choice, regex, grammar, json) do not go with response_format")
             gram = so
-        gen_opts.check_schemas(tools)
-        forced = gen_opts.forced_tools(tools, req.get("tool_choice"), req.get("parallel_tool_calls", True))
+        held = self.E.held_tools(prompt_tools(req))  # what a call is held to; with "none" there is none, and no tool is looked at
+        gen_opts.check_schemas(held)
+        forced = gen_opts.forced_tools(held, req.get("tool_choice"), req.get("parallel_tool_calls", True))
         if forced:  # the reply is JSON for the calls
             if gram:
                 raise ValueError("tool_choice that forces a call does not go with response_format")
