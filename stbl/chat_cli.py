@@ -774,7 +774,11 @@ class Chat:
         if not NAME_RX.fullmatch(name or ""):
             return print("Usage:\n  /save <name>   (letters, digits, '.', '_', '-')")
         eng, d = self.eng, self.chats_dir()
-        n, _ = session_files.save(eng, eng.store.get(self.sid), os.path.join(d, name), {"messages": self.msgs, "settings": self.s})
+        sess = eng.store.get(self.sid)
+        if sess is not None and not sess.turns and (sess.ckpt is not None or sess.ckpt_disk):
+            # /load read its checkpoint alone (session_files.load), and no answer since: a save would have no state, the file it came from has
+            return print(f"Couldn't save session '{name}': only a part of the loaded session was read, for want of memory. Send a message, then save it.")
+        n, _ = session_files.save(eng, sess, os.path.join(d, name), {"messages": self.msgs, "settings": self.s})
         print(f"Saved session '{name}' ({len(self.msgs)} messages, {n} tokens) in {d}")
 
     def load(self, name):
@@ -791,7 +795,7 @@ class Chat:
         self.new_sid()
         self.msgs = data["messages"]
         self.s.update({k: v for k, v in data["settings"].items() if k in self.s and k not in ("verbose", "hidethinking")})
-        self.pos, how = (len(sess.hist), "it goes on from its saved state") if sess else (0, "the whole conversation is fed with the next message")
+        self.pos, how = (len(sess.hist) or len(sess.ckpt_ids), "it goes on from its saved state") if sess else (0, "the whole conversation is fed with the next message")
         if why == "saved by another engine build":
             how = "saved by another engine build: " + how
         print(f"Loaded session '{name}' ({len(self.msgs)} messages, {self.pos} tokens): {how}")

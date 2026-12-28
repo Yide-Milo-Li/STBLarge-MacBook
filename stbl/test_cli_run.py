@@ -1613,6 +1613,102 @@ def check_resume(ckpt, root):
     caught("resume.text_after_history", not all(ok for _, ok in res), ", ".join(f"{t!r} {'=' if ok else '!='}" for t, ok in res))
 
 
+def check_load_part(ckpt, root):
+    """/load with memory for the checkpoint alone (session_files.load), then /save: before the next answer nothing is written, under
+    any name, and the message says what to do; after it, also one stopped in its prefill, the file has a state and goes on from it. A
+    conversation not loaded is saved as ever: with nothing said, with its first message stopped."""
+    import contextlib
+    import inspect
+    import io
+    ts = Expect(ckpt).ts
+    import chat_cli
+    import serve
+
+    class Key:  # Ctrl+C before the n-th call of alive()
+        def __init__(self, n):
+            self.n, self.t, self.key = n, None, None
+
+        def alive(self):
+            self.n -= 1
+            if self.n < 0 and self.t is None:
+                self.t = self.key = time.monotonic()
+            return self.t is None
+
+    def new(d, left=None):
+        with contextlib.redirect_stderr(io.StringIO()):
+            e = ts.make_engine(ckpt, ctx=16384, prefix_min=10 ** 6)
+        e.fake.leaf_every, e.chunk_s, e.mem_left = 2, 1e-9, lambda: left
+        return chat_cli.Chat(serve, e, ckpt, argparse.Namespace(system=None, format=None, verbose=False, hidethinking=False, max_tokens=40, state_dir=d), "thinking")
+
+    def do(c, line, key=10 ** 9):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            c.command(line) if line.startswith("/") else c.answer(line, Key(key))
+        return out.getvalue()
+
+    def files(d):
+        d = os.path.join(d, "chats")
+        return {f: open(os.path.join(d, f), "rb").read() for f in sorted(os.listdir(d))}
+
+    def saved():
+        d = tempfile.mkdtemp(prefix="load-part-", dir=root)
+        c = new(d)
+        do(c, "first question")
+        do(c, "/save a")
+        return d, files(d)
+
+    def at_once():
+        bad = []
+        for name, before in (("a", None), ("b", None), ("a", "word " * 9000)):  # (the last: a message that does not fit, not sent)
+            d, old = saved()
+            c = new(d, 1)
+            do(c, "/load a")
+            if before:
+                do(c, before)
+            said = do(c, f"/save {name}")
+            if files(d) != old or "Send a message" not in said:
+                bad.append((name, bool(before), said[:80]))
+        return bad
+    bad = at_once()
+    say("load_part.nothing_written", not bad, f"3 cases; {bad}")
+    src = inspect.getsource(chat_cli.Chat.save).replace("not sess.turns and", "False and")
+    names = dict(vars(chat_cli))
+    exec("class Before(Chat):\n" + src, names)
+    real = chat_cli.Chat.save
+    chat_cli.Chat.save = names["Before"].save
+    try:
+        bad = at_once()
+        caught("load_part.saved_without_a_state", len(bad) == 3, f"{bad[:1]}")
+    finally:
+        chat_cli.Chat.save = real
+    rows = {}
+    for what, text, key in (("answered", "next question", 10 ** 9), ("stopped_in_the_prefill", "word " * 400, 1), ("stopped_at_once", "next", 0)):
+        d, _ = saved()
+        c = new(d, 1)
+        do(c, "/load a")
+        do(c, text, key)
+        do(c, "/save a")
+        c2 = new(d)
+        do(c2, "/load a")
+        s = c2.eng.store.get(c2.sid)
+        held = s is not None and s.state is not None and s.hist == c.eng.store.get(c.sid).hist and c2.msgs == c.msgs
+        do(c, "more"), do(c2, "more")
+        ref = new(d)
+        with contextlib.redirect_stderr(io.StringIO()):
+            out, _ = ref.eng.chat({**c2.request(40), "messages": c2.msgs[:-1]}, "n", None)
+        rows[what] = held and c2.msgs == c.msgs and c2.msgs[-1]["content"] == (ref.eng.parse(out, "thinking").get("content") or "")
+    say("load_part.then_saved", all(rows.values()), f"{rows}")
+    rows = {}
+    for what, text, key in (("nothing_said", None, 0), ("first_stopped_in_the_prefill", "word " * 400, 1), ("first_stopped_at_once", "hi", 0), ("first_stopped_in_the_answer", "hi", 3)):
+        d = tempfile.mkdtemp(prefix="load-part-", dir=root)
+        c = new(d)
+        if text:
+            do(c, text, key)
+        said = do(c, "/save a")
+        rows[what] = "Saved session 'a'" in said and list(files(d)) == (["a.json", "a.state"] if text else ["a.json"])
+    say("load_part.others_saved", all(rows.values()), f"{rows}")
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--child":
         # Background launchers can leave SIGINT ignored across exec, even
@@ -1646,6 +1742,7 @@ def main():
         check_trace(ckpt, root, a.base)
     if "resume" in only:
         check_resume(ckpt, root)
+        check_load_part(ckpt, root)
     print(f"test_cli_run: {RESULTS['fail']} failed, {RESULTS['uncaught']} counter-examples not caught")
     sys.exit(1 if RESULTS["fail"] or RESULTS["uncaught"] else 0)
 

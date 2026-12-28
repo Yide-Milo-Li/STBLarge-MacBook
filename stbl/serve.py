@@ -944,6 +944,7 @@ def tokenizer_bounds(ckpt):
 
 class Engine:
     tok_chars, tok_bytes = 0, 0.0  # tokenizer_bounds (the server's load sets them; 0, as in the terminal: no bound)
+    mem_left = staticmethod(mem_left)
 
     def __init__(self, a):
         self.E, self.tok = model_registry.Format(CKPT), Tok(CKPT)  # the model's chat format
@@ -3057,8 +3058,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def slots(self, sid, req):
         """POST /slots/{id}?action=save | restore | erase, as llama.cpp server's (its slot is a conversation id here):
-        save {"filename"}: conversation id's engine state and tokens to files in --slot-save-path (session_files.py, the terminal
-        chat's /save format); restore {"filename"}: they become conversation id's (a request with that conversation_id, or
+        save {"filename"}: conversation id's engine state, its checkpoint's and their tokens to files in --slot-save-path
+        (session_files.py, the terminal chat's /save format); restore {"filename"}: they become conversation id's (a request with that conversation_id, or
         whose prompt starts with its tokens, goes on from there); erase: the conversation is dropped from memory."""
         from urllib.parse import parse_qs, urlsplit
         eng, action = self.eng, (parse_qs(urlsplit(self.path).query).get("action") or [None])[0]
@@ -3109,7 +3110,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.fail(400, f"cannot restore {req['filename']!r}: {why}{RESTORE_NEXT.get(why, '')}")
             if "state_sha256" not in (data.get("session") or {}):
                 log(f"slot restore: {base}.state has no checksum (saved before saves were checked): restored as it is")
-            return self.reply(200, {"id_slot": sid, "filename": req["filename"], "n_restored": len(sess.hist), "n_read": int(sess.state.nbytes),
+            if why:  # one of its two states left out
+                log(f"slot restore: {base}.state: {why}")
+            return self.reply(200, {"id_slot": sid, "filename": req["filename"], "n_restored": len(sess.hist) or len(sess.ckpt_ids),
+                                    "n_read": sum(int(b.nbytes) for b in (sess.state, sess.ckpt) if b is not None),
                                     "timings": {"restore_ms": round((time.time() - t0) * 1000, 3)}})
 
     def answered(self, fn, *a):

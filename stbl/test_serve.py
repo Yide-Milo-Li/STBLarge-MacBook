@@ -5372,7 +5372,7 @@ def check_session_files(ckpt):
         p = os.path.join(d, name)
         st, js = open(p + ".state", "rb").read(), json.load(open(p + ".json"))
         if how == "cut":
-            open(p + ".state", "wb").write(st[:-8])
+            open(p + ".state", "wb").write(st[:js["session"]["state_bytes"] - 8])
         elif how == "format":
             js["format"] = "stblarge-chat 0"
         elif how == "build":
@@ -5446,10 +5446,10 @@ def check_slot_disk(ckpt):
         h.close()
         h, m2, s, d = spilled()
         on, state = s.disk, s.state
-        src = open(on[0], "rb").read() if on else b""
+        src = b"".join(open(x[0], "rb").read() for x in (on, s.ckpt_disk) if x)  # (its checkpoint after it)
         c, r = save(h)
         got = files(d)
-        say("slot_disk.saved", bool(on) and state is None and c == 200 and r["n_written"] == on[1] == len(src) and got.get("a.state") == src
+        say("slot_disk.saved", bool(on) and state is None and c == 200 and r["n_written"] == len(src) > on[1] and got.get("a.state") == src
             and sorted(got) == ["a.json", "a.state"] and s.disk == on and os.path.isfile(on[0]), f"on disk {bool(on)}: {c}, {sorted(got)}, its own file kept {s.disk == on}")
         back = h.post("/slots/c9?action=restore", {"filename": "a"})[0], go_on(h, m2, "c9")
         say("slot_disk.restored", back == (200, want) and want[0] > 0, f"restore {back[0]}, then {back[1][0]} tokens cached, ids as with room for it {back[1][1] == want[1]}")
@@ -5520,6 +5520,205 @@ def check_slot_disk(ckpt):
     blocks = [b"x" * 100, b"y" * 50, b""]
     dg = run(lambda: session_files.durable_write(p, mock.Mock(read=lambda n: (most.append(n), blocks.pop(0))[1])))
     say("slot_disk.in_blocks", bool(most) and open(p, "rb").read() == b"x" * 100 + b"y" * 50 and dg == session_files.sha256_of(b"x" * 100 + b"y" * 50) and max(most) <= 1 << 24, f"read at most {max(most, default=0)} bytes at a time")
+
+
+def check_slot_ckpt(ckpt):
+    """A /slots save holds the conversation's checkpoint (the end of its last prompt's history) beside its whole state: restored into
+    a new engine, the next question goes on from as many tokens as in the engine that saved it, with the ids of a conversation never
+    saved, also when it does not start with all the tokens held (the client sends the answer back without its reasoning). Without a
+    checkpoint the files are as before; a save of before is read as before; what is damaged or does not fit is left out."""
+    from unittest import mock
+
+    import serve
+    import session_files
+    keep_dir, keep_log, logs = serve.Handler.slot_dir, serve.log, []
+    d = serve.Handler.slot_dir = tempfile.mkdtemp(prefix="stbl-test-slot-ckpt-")
+    p = lambda f: os.path.join(d, f)  # noqa: E731
+    read = lambda f: open(p(f), "rb").read()  # noqa: E731
+    record = lambda name: json.loads(read(name + ".json"))  # noqa: E731
+    opts = {"max_tokens": 24, "chat_template_kwargs": {"enable_thinking": True}, "stbl_ids": True}
+    q1 = [SYS, {"role": "user", "content": "why is the sky blue?"}]
+    q2 = q1 + [{"role": "assistant", "content": "It scatters."}, {"role": "user", "content": "and at sunset?"}]  # without its reasoning
+    long_way = lambda text: "plan a while\n</think>\n\n" + text  # noqa: E731
+    servers = []
+
+    def server(**kw):
+        e = make_engine(ckpt, prefix_min=10 ** 6, **kw)
+        e.fake.leaf_every = 2
+        h = Http(e)
+        servers.append(h)
+        h.eng, post = e, h.post
+        h.post = lambda *a, **k: (setattr(serve.Handler, "eng", e), post(*a, **k))[1]  # (one Handler for all of them)
+        return h
+
+    def ask(h, msgs, sid="c1", said=None, plain=False, **kw):
+        """(tokens gone on from, the ids, how) of one request; plain: without thinking (the next question starts with all the tokens)"""
+        script(h.eng, said)
+        kw = {**kw, "chat_template_kwargs": {}} if plain else kw
+        r = h.post("/v1/chat/completions", {"messages": msgs, "conversation_id": sid, **opts, **kw})[1]
+        return r["stbl"]["cached_tokens"], r["stbl"]["ids"], r["stbl"]["how"]
+
+    def begun(plain=False, **kw):
+        h = server(**kw)
+        ask(h, q1, said="It scatters." if plain else long_way("It scatters."), plain=plain)
+        return h
+    save = lambda h, name, sid="c1": h.post(f"/slots/{sid}?action=save", {"filename": name})  # noqa: E731
+    restore = lambda h, name, sid="c1": h.post(f"/slots/{sid}?action=restore", {"filename": name})  # noqa: E731
+
+    def back(name, plain=False, msgs=q2, **kw):
+        """(code, the reply, ask's of the next question, the log's lines) of save `name` restored into a new engine"""
+        h = server()
+        with mock.patch.object(h.eng, "mem_left", lambda: kw.get("left")):
+            logs.clear()
+            c, r = restore(h, name)
+        return c, r, ask(h, msgs, plain=plain) if c == 200 else None, [x for x in logs if "slot restore" in x]
+    try:
+        serve.log = logs.append
+        want = ask(server(), q2)[1]  # never saved, the whole prompt fed
+        h = begun()
+        s = h.eng.store.get("c1")
+        n_ck, held = len(s.ckpt_ids), len(s.hist)
+        c, r = save(h, "a")
+        js, st = record("a")["session"], read("a.state")
+        live = ask(h, q2)
+        say("slot_ckpt.two_states", c == 200 and sorted(os.listdir(d)) == ["a.json", "a.state"] and len(st) == js["state_bytes"] + js["ckpt"]["state_bytes"] == r["n_written"]
+            and r["n_saved"] == held and js["ckpt"]["hist"] == js["hist"][:n_ck] and js["ckpt"]["state_sha256"] == session_files.sha256_of(st[js["state_bytes"]:]),
+            f"{c} {r}; {js['state_bytes']} and {js.get('ckpt', {}).get('state_bytes')} bytes")
+        c, r, got, said = back("a")
+        say("slot_ckpt.goes_on", live[0] == n_ck and got == live and got[1] == want and got[2] == "resumed at checkpoint" and r["n_restored"] == held and r["n_read"] == len(st) and not said,
+            f"{r}; in the engine that saved it {live[0]} tokens, restored {got[0]} ({got[2]}), ids as never saved {got[1] == want}")
+        # restored and saved again at once, and after the next question: the same files, and the conversation goes on
+        h = server()
+        restore(h, "a")
+        save(h, "b")
+        ask(h, q2, said=long_way("It is a longer way."))
+        save(h, "c")
+        q3 = q2 + [{"role": "assistant", "content": "It is a longer way."}, {"role": "user", "content": "thanks"}]
+        same, live3 = read("a.state") == read("b.state") and js == record("b")["session"], ask(h, q3)
+        c, r, got, _ = back("c", msgs=q3)
+        say("slot_ckpt.saved_again", same and got == live3 and got[1] == ask(server(), q3)[1] and got[0] > n_ck, f"the same files {same}; then {got[0]} tokens, {got[2]}")
+        # none without a checkpoint: the files as before
+        rows = {}
+        for name, first in (("off", {"no": True}), ("completion", {})):
+            h = server()
+            if first:
+                h.eng.prompt_ckpt = False
+                ask(h, q1, said=long_way("It scatters."))
+            else:
+                h.post("/v1/completions", {"prompt": "abc", "max_tokens": 8, "conversation_id": "c1"})
+            sid = next(iter(h.eng.sessions))
+            c, r = save(h, name, sid)
+            j = record(name)["session"]
+            rows[name] = c == 200 and r["n_written"] == j["state_bytes"] == len(read(name + ".state")) and list(j) == ["msgs", "tools", "think", "pending", "hist", "state_bytes", "state_sha256"]
+        say("slot_ckpt.without_one", all(rows.values()), f"{rows}")
+        # a save of before (no checkpoint in it) is read as it was; the longer file is another size to a server of before
+        h = begun(True)
+        save(h, "w")
+        whole, jw, sw = ask(h, q2, plain=True), record("w")["session"], read("w.state")
+        for f, of, j, data in (("old", "a", js, st[:js["state_bytes"]]), ("oldw", "w", jw, sw[:jw["state_bytes"]]), ("longer", "a", js, st)):
+            old = record(of)
+            del old["session"]["ckpt"]
+            json.dump(old, open(p(f + ".json"), "w"))
+            open(p(f + ".state"), "wb").write(data)
+        a, b = back("old"), back("oldw", True)
+        say("slot_ckpt.save_of_before", a[0] == b[0] == 200 and a[1]["n_read"] == js["state_bytes"] and a[2][1:] == (want, "fresh") and b[2] == whole and whole[2] == "resumed" and back("longer")[0] == 400,
+            f"with thinking {a[2][2]!r}, without {b[2][2]!r} at {b[2][0]} tokens")
+        # what is damaged: the checkpoint is left out, the whole state read; a damaged whole state is a 400
+        flip = lambda b, i: b[:i] + bytes([b[i] ^ 1]) + b[i + 1:]  # noqa: E731
+        n, m, rows = js["state_bytes"], jw["state_bytes"], {}
+        for name, data, code in (("ckpt_flipped", flip(sw, len(sw) - 1), 200), ("ckpt_cut", sw[:-4], 200), ("ckpt_gone", sw[:m], 200), ("longer", sw + b"0", 200),
+                                 ("whole_flipped", flip(sw, m - 1), 400), ("whole_cut", sw[:m - 4], 400)):
+            open(p("x.state"), "wb").write(data)
+            open(p("x.json"), "wb").write(read("w.json"))
+            for left in (None, 1):  # (with no memory for both: the same)
+                c, r, got, said = back("x", True, left=left)
+                rows[name, left] = c == code and (code == 400 or got == whole and r["n_restored"] == len(jw["hist"]) and r["n_read"] == m and len(said) == 1 and "its checkpoint" in said[0])
+        say("slot_ckpt.damaged", all(rows.values()), f"{[k for k, ok in rows.items() if not ok] or len(rows)}")
+        # memory for one of the two: the checkpoint alone
+        both = len(st)
+        c, r, got, said = back("a", left=both - 1)
+        c2, r2, got2, _ = back("w", True, left=len(sw) - 1)
+        enough = back("a", left=both)
+        say("slot_ckpt.memory_for_one", c == c2 == 200 and r["n_restored"] == n_ck and r["n_read"] == both - n and got == live and got2[0] == len(jw["ckpt"]["hist"]) and got2[1] == whole[1]
+            and len(said) == 1 and "--reserve" in said[0] and enough[1]["n_read"] == both and not enough[3], f"{r}; then {got[2]!r}, {got2[2]!r}; {said}")
+        # both on disk (--session-disk-gib); the checkpoint's file gone; the disk full in the second state, or when the record is written
+        rows = {}
+
+        def spilled():
+            h = begun(budget_gib=900 / 2**30)
+            h.eng.store.spill = session_files.Spill(tempfile.mkdtemp(prefix="stbl-test-slot-spill-"), 1 << 20)
+            ask(h, [SYS, {"role": "user", "content": "something else " * 20}], "c2")
+            s = h.eng.store.get("c1")
+            return h, s, s is not None and s.state is None and s.ckpt is None and s.disk and s.ckpt_disk
+        h, s, on = spilled()
+        c, r = save(h, "d")
+        rows["both"] = bool(on) and c == 200 and read("d.state") == st and record("d")["session"] == js and s.disk and os.path.isfile(s.ckpt_disk[0])
+        rows["both_go_on"] = back("d")[2] == live and ask(h, q2)[:2] == live[:2]
+        h, s, on = spilled()
+        os.remove(s.ckpt_disk[0])
+        c, r = save(h, "e")
+        rows["file_gone"] = bool(on) and c == 200 and read("e.state") == st[:n] and "ckpt" not in record("e")["session"]
+        earlier, real_open, seen = {f: read(f) for f in sorted(os.listdir(d))}, open, []
+
+        def full_disk(f, mode="r", *a, **k):
+            g = real_open(f, mode, *a, **k)
+            if "w" in mode and str(f).endswith(".state.part"):
+                write, g = g.write, mock.MagicMock(wraps=g)
+                g.__enter__.return_value = g
+                g.write.side_effect = lambda b: (seen.append(len(b)), write(b), exec("raise OSError(28, 'No space left on device')") if len(seen) == 2 else None)
+            return g
+        h = begun()
+        with mock.patch.object(session_files, "open", full_disk, create=True):
+            c, r = save(h, "a")
+        rows["disk_full"] = c == 500 and seen == [n, both - n] and {f: read(f) for f in sorted(os.listdir(d))} == earlier and ask(h, q2) == live
+        say("slot_ckpt.on_disk", all(rows.values()), f"{[k for k, ok in rows.items() if not ok] or list(rows)}")
+        # Qwen's closing request (the answer sent back without its reasoning, continued, one token) before the save, and the earliest
+        # turns dropped (context_shift)
+        h = begun()
+        ask(h, q2[:-1], said="", continue_final_message=True, max_tokens=1)
+        save(h, "f")
+        live_, got = ask(h, q2), back("f")[2]
+        h = server(ctx=700)
+        talk = [SYS] + [{"role": r, "content": f"{r} {i} " + "w" * 40} for i in range(8) for r in ("user", "assistant")] + [{"role": "user", "content": "the last question"}]
+        ask(h, talk, context_shift=True, max_tokens=50)
+        sh = h.eng.store.get("c1")
+        save(h, "g")
+        h2 = server(ctx=700)
+        restore(h2, "g")
+        s2 = h2.eng.store.get("c1")
+        nxt = sh.msgs + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "more"}]
+        shifted = len(sh.msgs) < len(talk) and s2.ckpt_ids == sh.ckpt_ids and ask(h, nxt) == ask(h2, nxt)
+        say("slot_ckpt.closed_or_shifted", got == live_ and live_[0] > n_ck and got[1] == want and shifted, f"closed {got[2]!r} at {got[0]} tokens; shifted {shifted}")
+        # counter-examples
+        real_save, real_load = session_files.save, session_files.load
+
+        def no_ckpt(eng, sess, base, rec):
+            with mock.patch.object(sess, "ckpt", None):
+                return real_save(eng, sess, base, rec)
+
+        def one_off(eng, sess, base, rec):
+            with mock.patch.object(sess, "ckpt_ids", sess.ckpt_ids[:-1]):
+                return real_save(eng, sess, base, rec)
+
+        def turned(eng, sess, base, rec):
+            whole = eng.save_state()
+            with mock.patch.object(eng, "save_state", lambda: sess.ckpt), mock.patch.object(sess, "ckpt", whole):
+                return real_save(eng, sess, base, rec)
+
+        def whole_only(eng, base, S, sid):
+            data, sess, why = real_load(eng, base, S, sid)
+            if sess is not None:
+                sess.ckpt = None
+            return data, sess, why
+        for name, attr, put in (("ckpt_not_written", "save", no_ckpt), ("ckpt_tokens_one_off", "save", one_off), ("states_turned", "save", turned), ("only_the_whole_read", "load", whole_only)):
+            with mock.patch.object(session_files, attr, put):
+                c0 = save(begun(), "m")[0]
+                c, _, got, _ = back("m")
+            caught("slot_ckpt." + name, c0 == c == 200 and got != live, f"{got[2]!r} at {got[0]} tokens, ids {got[1] == want}")
+    finally:
+        serve.Handler.slot_dir, serve.log = keep_dir, keep_log
+        for h in servers:
+            h.close()
 
 
 # ---- system messages after the conversation has started (--mid-system): inline (where they stand; a user message
@@ -7605,7 +7804,7 @@ def check_checksums(ckpt):
         with mock.patch.object(serve, "log", lambda msg: lines.append(msg)):
             c2, e2r = h.post("/slots/c2?action=restore", {"filename": "s1"})
         said = [x for x in lines if "does not match its checksum" in x and base in x]
-        say("sums.slot_changed", c1 == 200 and rec["session"].get("state_sha256") == hashlib.sha256(good).hexdigest() and c2 == 400
+        say("sums.slot_changed", c1 == 200 and rec["session"].get("state_sha256") == hashlib.sha256(good[:rec["session"]["state_bytes"]]).hexdigest() and c2 == 400
             and "does not match its checksum: save it again" in e2r["error"]["message"] and len(said) == 1 and eng.store.get("c2") is None,
             f"save {c1}, sha256 recorded {rec['session'].get('state_sha256', '')[:12]}; after one byte changed: restore {c2} "
             f"{e2r.get('error', {}).get('message', '')[:90]!r}, {said}")
@@ -8304,7 +8503,7 @@ def main():
               "thinks": check_thinks, "anthropic_tools": check_anthropic_tools, "shapes": check_shapes, "end_token": check_end_token,
               "resume_seq": check_resume_seq,
               "resume_models": check_resume_models, "ckpt_merge": check_ckpt_merge, "session_files": check_session_files,
-              "slot_disk": check_slot_disk,
+              "slot_disk": check_slot_disk, "slot_ckpt": check_slot_ckpt,
               "mid_system": check_mid_system,
               "queue": check_queue, "stream_end": check_stream_end, "native_ids": check_native_ids,
               "prefix_disk": check_prefix_disk, "prefix_fp": check_prefix_fp, "prune": check_prune, "spill": check_spill, "spill_switch": check_spill_switch,

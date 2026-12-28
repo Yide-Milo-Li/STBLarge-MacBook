@@ -1172,7 +1172,7 @@ def features(ckpt, patch=None):
                                  and "rss_gib" in st, f"parallel {st.get('parallel')}, slots {len(st.get('slots', []))}, "
                                  f"message checkpoints {st.get('message_checkpoints')}, saved {st.get('message_checkpoints_saved')}")
         out.update(marks_two(ckpt, srv.port, logs))
-        out.update(slots_conc(ckpt, eng, srv.port))
+        out.update(slots_conc(ckpt, eng, srv.port, H.slot_dir))
         out.update(responses_chains(ckpt, srv.port))
         out.update(marks_trim(eng))
     finally:
@@ -1216,7 +1216,7 @@ def marks_two(ckpt, port, logs):
                                           f"turns by how {hows}; outputs equal to the whole prompt alone {got == want}")}
 
 
-def slots_conc(ckpt, eng, port):
+def slots_conc(ckpt, eng, port, slot_dir):
     """/slots on a server with 3 slots while other requests run: c1 (two turns) saved from the slot it is idle in, erased, restored as
     c2, which goes on as the never-saved conversation does; a save of c3 sent while c3's turn runs waits for it (the whole turn saved)."""
     u = lambda t: {"role": "user", "content": t}  # noqa: E731
@@ -1254,6 +1254,23 @@ def slots_conc(ckpt, eng, port):
         t.result(timeout=TIMEOUT)
     s3 = json.loads(s3)
     h3 = len(eng.store.get("c3").hist)
+    # its checkpoint too: a next question without the answer's reasoning, on a new engine and a conversation never saved
+    think = {"max_tokens": 20, "thinking_mode": "thinking", "stbl_ids": True}
+    k1 = [SYS, u("think first")]
+    k2 = k1 + [{"role": "assistant", "content": "an answer"}, u("and then?")]
+    http(port, "/v1/chat/completions", {"messages": k1, "conversation_id": "k1", **think})
+    n_ck, both = len(eng.store.get("k1").ckpt_ids), json.loads(http(port, "/slots/k1?action=save", {"filename": "k"})[1])
+    e2, never = make_conc(ckpt, 2), ts.make_engine(ckpt)
+    s2 = Server(e2)
+    s2.httpd.RequestHandlerClass.slot_dir = slot_dir
+    try:
+        ck, _ = http(s2.port, "/slots/k2?action=restore", {"filename": "k"})
+        r2 = json.loads(http(s2.port, "/v1/chat/completions", {"messages": k2, "conversation_id": "k2", **think})[1])["stbl"]
+    finally:
+        s2.close()
+    want2 = never.chat({"messages": k2, **think}, "n", None)[0]
+    res["features.slots_checkpoint"] = (ck == 200 and r2["how"] == "resumed at checkpoint" and r2["cached_tokens"] == n_ck > 0 and r2["ids"] == want2,
+                                        f"save {both}, restore {ck}, then {r2['how']!r} at {r2['cached_tokens']} of {n_ck}, ids as never saved {r2['ids'] == want2}")
     res["features.slots_save_waits"] = (cs3 == 200 and s3.get("n_saved") == h3, f"save during the turn: {cs3} {s3}; the turn's tokens {h3}")
     return res
 

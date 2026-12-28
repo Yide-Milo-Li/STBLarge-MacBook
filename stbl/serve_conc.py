@@ -838,7 +838,7 @@ def conc_engine(srv):
             return k
 
         def switch_to(self, sess, at_checkpoint=False):
-            if sess.imgs:  # restored from files a server without --parallel saved (images_of refuses any other way in)
+            if sess.imgs or sess.ckpt_imgs:  # restored from files a server without --parallel saved (images_of refuses any other way in)
                 raise ValueError(f"conversation {sess.sid} holds images, which are not taken with --parallel {self.nslots}: restore it "
                                  "on a server with --parallel 1")
             lane = self.lane()

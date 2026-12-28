@@ -1,8 +1,11 @@
 """A conversation's engine state on disk, for the terminal chat's /save and /load and serve's POST /slots/{id}?action=save /
 restore (llama.cpp server's slot save / restore). A save is two files beside each other: <name>.json (the conversation and its
-session's tokens) and <name>.state (the engine state, stbl_state_save's bytes). A state is read back only by the same engine build
-(lib md5) and model; otherwise the record alone is read (the conversation is then prefilled again)."""
+session's tokens) and <name>.state (the engine state, stbl_state_save's bytes, and after it the state of the session's checkpoint,
+where its last prompt's history ends, when it has one: the next prompt goes on from there when it does not start with all of the
+session's tokens). A state is read back only by the same engine build (lib md5) and model; otherwise the record alone is read (the
+conversation is then prefilled again)."""
 
+import contextlib
 import hashlib
 import json
 import os
@@ -61,20 +64,22 @@ def durable_write(path, data):
     return digest
 
 
-def write_part(path, data):
-    """data (bytes, a contiguous numpy array, or a file read in blocks) to path.part, synced (removed if that fails); its sha256 (hex)."""
-    digest = hashlib.sha256()
+def write_part(path, *data):
+    """data (each bytes, a contiguous numpy array, or a file read in blocks), one after the other, to path.part, synced (removed if
+    that fails); the sha256 (hex) of the one, or of each of several."""
+    digests = [hashlib.sha256() for _ in data]
     try:
         with open(path + ".part", "wb") as f:
-            for b in iter(lambda: data.read(1 << 24), b"") if hasattr(data, "read") else [memoryview(data).cast("B")]:
-                digest.update(b)
-                f.write(b)
+            for d, digest in zip(data, digests):
+                for b in iter(lambda: d.read(1 << 24), b"") if hasattr(d, "read") else [memoryview(d).cast("B")]:  # noqa: B023
+                    digest.update(b)
+                    f.write(b)
             f.flush()
             os.fsync(f.fileno())
     except BaseException:
         remove_snapshot(path + ".part")
         raise
-    return digest.hexdigest()
+    return digests[0].hexdigest() if len(data) == 1 else [d.hexdigest() for d in digests]
 
 
 def rename_parts(*paths):
@@ -91,6 +96,16 @@ def rename_parts(*paths):
 
 def sha256_of(buf):
     return hashlib.sha256(memoryview(buf).cast("B")).hexdigest()
+
+
+def sha256_in(path, n):
+    """The sha256 (hex) of a file's first n bytes, read in blocks."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        while n > 0 and (b := f.read(min(n, 1 << 24))):
+            digest.update(b)
+            n -= len(b)
+    return digest.hexdigest()
 
 
 def old_prefixes(root, model, fp, lib_md5):
@@ -237,27 +252,34 @@ def path_of(d, name):
 
 def save(eng, sess, base, record):
     """Writes the record (a dict: what the caller keeps, e.g. its messages and settings) and, when sess has an engine state (it is
-    the engine's, or saved in memory or on disk: then copied from there, where it stays), that state and the session's tokens.
-    Returns (tokens saved, state bytes written). OSError, an earlier save of that name kept, when the state cannot be read or written."""
+    the engine's, or saved in memory or on disk: then copied from there, where it stays), that state and the session's tokens, then its
+    checkpoint's state and tokens (none without one, or when its file on disk is gone). Returns (tokens saved, state bytes written,
+    the checkpoint's too). OSError, an earlier save of that name kept, when the state cannot be read or written."""
     os.makedirs(os.path.dirname(base), exist_ok=True)
     data = {"format": FORMAT, "model": os.path.abspath(eng.ckpt_path), "lib_md5": eng.lib_md5, "fp": getattr(eng, "fp", None), "ctx": eng.ctx,
             "time": time.time(), **record}
     n, nbytes = 0, 0
     if sess is not None and sess.turns and (eng.cur is sess or sess.state is not None or sess.disk):
-        if eng.cur is sess or sess.state is not None:
-            buf = eng.save_state() if eng.cur is sess else sess.state
-            digest, nbytes = write_part(base + ".state", buf), int(buf.nbytes)
-        else:  # Spill's file
-            path, nbytes = sess.disk
-            if not os.path.isfile(path) or os.path.getsize(path) != nbytes:
-                raise OSError("its state on disk is missing or of another size: send another request with this conversation_id, then save")
-            with open(path, "rb") as f:
-                digest = write_part(base + ".state", f)
+        there = lambda disk: os.path.isfile(disk[0]) and os.path.getsize(disk[0]) == disk[1]  # noqa: E731  (Spill's file)
+        images = lambda imgs: {"imgs": [[s, n, key, list(grid)] for s, n, key, grid in imgs]} if imgs else {}  # noqa: E731
+        with contextlib.ExitStack() as files:
+            state = eng.save_state() if eng.cur is sess else sess.state
+            if state is None:
+                if not there(sess.disk):
+                    raise OSError("its state on disk is missing or of another size: send another request with this conversation_id, then save")
+                state = files.enter_context(open(sess.disk[0], "rb"))
+            ckpt = sess.ckpt
+            if ckpt is None and sess.ckpt_disk and there(sess.ckpt_disk):
+                ckpt = files.enter_context(open(sess.ckpt_disk[0], "rb"))
+            parts = [state] if ckpt is None else [state, ckpt]
+            sizes = [os.fstat(x.fileno()).st_size if hasattr(x, "read") else int(x.nbytes) for x in parts]
+            digests = write_part(base + ".state", *parts)
+        digests, n, nbytes = digests if len(parts) > 1 else [digests], len(sess.hist), sum(sizes)
         data["session"] = {"msgs": sess.msgs, "tools": sess.tools, "think": sess.think, "pending": list(sess.pending),
-                           "hist": list(sess.hist), "state_bytes": nbytes, "state_sha256": digest}
-        if getattr(sess, "imgs", None):  # the images among its tokens (their positions: the state holds none)
-            data["session"]["imgs"] = [[s, n, key, list(grid)] for s, n, key, grid in sess.imgs]
-        n = len(sess.hist)
+                           "hist": list(sess.hist), "state_bytes": sizes[0], "state_sha256": digests[0],
+                           **images(sess.imgs)}  # the images among its tokens (their positions: the state holds none)
+        if len(parts) > 1:  # (state_bytes is the first state's alone: a version that reads no checkpoint refuses the longer file)
+            data["session"]["ckpt"] = {"hist": list(sess.ckpt_ids), "state_bytes": sizes[1], "state_sha256": digests[1], **images(sess.ckpt_imgs)}
     try:
         write_part(base + ".json", json.dumps(data, ensure_ascii=False).encode())
     except BaseException:
@@ -268,8 +290,11 @@ def save(eng, sess, base, record):
 
 
 def load(eng, base, Session, sid):
-    """(record, session or None, why not): the saved record; with its state readable by this engine, a Session `sid` holding it
-    (put in eng's store: the conversation goes on from there). OSError / ValueError when there is no such save or it is not one."""
+    """(record, session or None, why not): the saved record; with its state readable by this engine, a Session `sid` holding it and
+    its checkpoint (put in eng's store: the conversation goes on from there). A checkpoint that cannot be read is left out (why:
+    what is missing). When the two do not fit in the memory free now, the checkpoint alone is read: the smaller one, and one that
+    every next prompt that keeps the history starts with, where the whole state can turn out to be of no use; the last answer is
+    then prefilled again. OSError / ValueError when there is no such save or it is not one."""
     with open(base + ".json") as f:
         data = json.load(f)
     if data.get("format") != FORMAT:
@@ -284,16 +309,35 @@ def load(eng, base, Session, sid):
         return data, None, "saved by another engine build"
     if data.get("fp") != getattr(eng, "fp", None):
         return data, None, "saved with other weights or engine switches"
-    buf = np.fromfile(base + ".state", np.uint8) if os.path.isfile(base + ".state") else None
-    if buf is None or buf.nbytes != ses["state_bytes"]:
+    path, n, ck = base + ".state", ses["state_bytes"], ses.get("ckpt")
+    size = os.path.getsize(path) if os.path.isfile(path) else -1
+    if size < n or not ck and size != n:
         return data, None, "its state file is missing or of another size"
-    if "state_sha256" in ses and sha256_of(buf) != ses["state_sha256"]:  # (a save made before the checksum: read as it is; the caller says so)
+    note, both = None, n + ck["state_bytes"] if ck else n
+    if ck and size != both:
+        note, ck = "its checkpoint is cut short or of another size: left out", None
+    left = eng.mem_left() if ck else None
+    whole = left is None or both <= left
+    buf = np.fromfile(path, np.uint8, n) if whole else None
+    # (a save made before the checksum: read as it is; the caller says so)
+    if "state_sha256" in ses and (sha256_of(buf) if whole else sha256_in(path, n)) != ses["state_sha256"]:
         return data, None, "its state file does not match its checksum"
     if len(ses["hist"]) >= eng.max_len():
         return data, None, "longer than this server's context"
+    cbuf = np.fromfile(path, np.uint8, offset=n) if ck else None
+    if ck and sha256_of(cbuf) != ck["state_sha256"]:
+        note, ck, cbuf = "its checkpoint does not match its checksum: left out", None, None
+        buf = np.fromfile(path, np.uint8, n) if buf is None else buf
+    elif not whole:
+        note = (f"its state and its checkpoint take {both / 2**30:.2f} GiB, {left / 2**30:.2f} GiB may be taken now: only the checkpoint "
+                f"({len(ck['hist'])} of {len(ses['hist'])} tokens) is read; a larger --reserve leaves more")
+    images = lambda x: [(int(s), int(n), str(key), tuple(int(v) for v in grid)) for s, n, key, grid in x.get("imgs", [])]  # noqa: E731
+    new = Session(sid)
+    if buf is not None:
+        new.msgs, new.tools, new.think = ses["msgs"], ses["tools"], ses["think"]
+        new.pending, new.hist, new.state, new.turns = list(ses["pending"]), array("i", ses["hist"]), buf, 1
+        new.imgs = images(ses)
+    if ck:
+        new.ckpt, new.ckpt_ids, new.ckpt_imgs = cbuf, array("i", ck["hist"]), images(ck)
     eng.drop(sid)  # only now: a save that cannot be restored leaves the conversation sid as it was
-    sess = eng.store.put(Session(sid))
-    sess.msgs, sess.tools, sess.think = ses["msgs"], ses["tools"], ses["think"]
-    sess.pending, sess.hist, sess.state, sess.turns = list(ses["pending"]), array("i", ses["hist"]), buf, 1
-    sess.imgs = [(int(s), int(n), str(key), tuple(int(v) for v in grid)) for s, n, key, grid in ses.get("imgs", [])]
-    return data, sess, None
+    return data, eng.store.put(new), note
