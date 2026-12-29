@@ -25,6 +25,11 @@ struct MtpWeights {
     std::map<std::string, stbl::metal::compute::DeviceBuffer> resident;
 };
 
+// Assemble the five already verified MoE tensors and release their individual buffers on success.
+bool take_layer_residents(DecodeWeights &weights, const std::string &mlp, uint32_t layer,
+                          const MoeSublayerShape &shape, LayerResidents &out,
+                          stbl::metal::compute::ComputeError &err);
+
 bool stage_mtp_weights(const stbl::metal::compute::Dispatcher &device,
                        const stbl::metal::weights::WeightStore &store, const ModelShape &shape,
                        MtpWeights &out, stbl::metal::compute::ComputeError &err);

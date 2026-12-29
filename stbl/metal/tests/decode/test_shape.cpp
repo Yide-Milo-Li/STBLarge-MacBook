@@ -100,6 +100,10 @@ static void test_cache_budget() {
             b.available = 11 * gib + minimum * slot;
             cc.capacity = 4096;
             assert(b.limit(cc, UINT64_MAX, error) && cc.capacity == minimum);
+            assert(!b.remaining(cc.capacity * slot));
+            b.available += 120 * 1024;
+            assert(b.remaining(cc.capacity * slot) == 120 * 1024);
+            b.available -= 120 * 1024;
             // One byte short must fail before any slot allocation, never select the default.
             cc.capacity = 4096;
             --b.available;
@@ -116,7 +120,7 @@ static void test_cache_budget() {
     assert(!b.limit(cc, UINT64_MAX, error));
     b.pending = UINT64_MAX;
     b.available = 0;
-    assert(!b.limit(cc, UINT64_MAX, error));
+    assert(!b.limit(cc, UINT64_MAX, error) && !b.remaining(UINT64_MAX));
 }
 
 static void test_bf16_metadata() {

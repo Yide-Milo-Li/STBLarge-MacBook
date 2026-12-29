@@ -1,6 +1,7 @@
 // Only allocation is simulated. The converters, file reads, verification and publication use the real store.
 #include "models/qwen4_moe/metal/decode_weights.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <iostream>
@@ -52,6 +53,40 @@ static ModelShape small_shape() {
     s.ngram_parts = 2;
     s.ngram_rows = 128;
     return s;
+}
+
+static void check_staged_moe(const Dispatcher &d) {
+    // The file fixture has only two experts. Use a complete 32-row router for the sublayer.
+    DecodeWeights staged;
+    const MoeSublayerShape shape{{512, 512, 32, 1}, 512};
+    const std::string prefix = "model.language_model.layers.1.mlp.";
+    ComputeError err;
+    auto add = [&](const char *name, size_t rows, uint16_t word) {
+        auto &b = staged.resident[prefix + name];
+        assert(d.alloc_shared(rows * 512 * 2, b, err));
+        std::fill_n(static_cast<uint16_t *>(b.contents()), rows * 512, word);
+    };
+    add("gate.weight", 32, 0x3f01);
+    add("shared_expert.gate_proj.weight", 512, 0x3f02);
+    add("shared_expert.up_proj.weight", 512, 0x3f03);
+    add("shared_expert.down_proj.weight", 512, 0x3f04);
+    LayerResidents result;
+    assert(!take_layer_residents(staged, prefix, 1, shape, result, err) && err.field == "residents");
+    add("shared_expert_gate.weight", 2, 0x3f05);
+    assert(!take_layer_residents(staged, prefix, 1, shape, result, err) && err.field == "residents");
+    add("shared_expert_gate.weight", 1, 0x7fc1);
+    assert(!take_layer_residents(staged, prefix, 1, shape, result, err) && err.field == "nonfinite");
+    assert(staged.resident.size() == 5);
+    add("shared_expert_gate.weight", 1, 0x8000);
+    assert(take_layer_residents(staged, prefix, 1, shape, result, err));
+    assert(staged.resident.empty() && result.store_bytes_read == 0 && result.layer == 1);
+    assert(result.router == std::vector<uint16_t>(32 * 512, 0x3f01));
+    std::vector<uint16_t> gate_up(512 * 512, 0x3f02);
+    gate_up.resize(2 * 512 * 512, 0x3f03);
+    assert(result.shared_gate_up == gate_up && result.shared_down == std::vector<uint16_t>(512 * 512, 0x3f04));
+    std::vector<uint16_t> gate_row(512, 0x8000);
+    gate_row.resize(kSharedGateRows * 512, 0);
+    assert(result.gate_row == gate_row);
 }
 
 int main(int argc, char **argv) try {
@@ -112,6 +147,7 @@ int main(int argc, char **argv) try {
         return 0;
     }
     if (!ok) throw std::runtime_error(err.format());
+    check_staged_moe(*d);
     assert(out.shape.qsa == shape.qsa && out.ngrams.size() == 2);
     assert(out.mult[0] == 3 && out.mult[1] == 5 && out.mult[2] == 7);
     for (size_t i = 0; i < 16; ++i) assert(out.sizes[i] == 16 && out.offsets[i] == int64_t(i * 16));

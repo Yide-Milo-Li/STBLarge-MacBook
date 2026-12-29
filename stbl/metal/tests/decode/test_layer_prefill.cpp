@@ -34,6 +34,64 @@ void require(bool condition, const std::string &message) {
     if (!condition) throw std::runtime_error(message);
 }
 
+void check_retention_budget(const ModelShape &s, RoutedShape routed, cache::CacheConfig config) {
+    constexpr char retain[] = "STBL_METAL_PREFILL_RETAIN";
+    constexpr char limit[] = "STBL_METAL_LAYER_PREFILL_BYTES";
+    require(!setenv("STBL_METAL_LAYER_PREFILL", "1", 1), "enable layer prefill");
+    for (bool mtp : {false, true}) {
+        config.mtp_layers = mtp;
+        config.prefetch_round = 0;
+        require(!setenv(limit, "67108864", 1) && !setenv(retain, "0", 1), "set prefill budget");
+        const uint64_t span = layer_prefill_max_bytes(s, routed, 17);
+        const auto extra = [&] { return layer_prefill_retention_bytes(config, s.top_k, span); };
+        const uint64_t table = 12ull * (s.qsa.size() + mtp) * s.experts;
+        require(span && !extra() && !layer_prefill_max_bytes(s, routed, kForwardWidth), "control span budget");
+        require(!setenv(retain, "1", 1), "enable retention");
+        require(extra() == table && !layer_prefill_retention_bytes(config, s.top_k, 0), "short-context retention budget");
+        require(!setenv(limit, std::to_string(span + table - 1).c_str(), 1) && extra() == table - 1,
+                "retention exceeded the span limit");
+        config.prefetch_round = s.top_k;
+        require(!extra(), "prefetch charged for disabled retention");
+    }
+}
+
+void check_exception_prefix(const weights::WeightStore &store, const ExpertStream &stream, bool mtp) {
+    const auto &es = store.catalog().expert_store;
+    const auto &draft = es.layers.back();
+    require(draft.group == weights::ExpertGroup::kMtp && draft.esc_n > 0, "fixture needs a nonempty MTP suffix");
+    const auto &catalog = stream.catalog();
+    const uint64_t end = mtp ? es.esc_total : draft.esc_first;
+    const uint64_t guard = exception_list_guard_bytes(stream.config().shape);
+    require(catalog.exception_bytes() == end && stream.exceptions().bytes() == end + guard,
+            "wrong exc.bin prefix or buffer size");
+    const auto *data = static_cast<const uint8_t *>(stream.exceptions().contents());
+    require(std::all_of(data + end, data + end + guard, [](uint8_t b) { return b == 0; }), "nonzero exception guard");
+
+    // The last expert in each layer keeps both absolute index.bin offsets, even at the cut before MTP.
+    for (const auto &layer : es.layers) {
+        const bool draft_layer = layer.group == weights::ExpertGroup::kMtp;
+        const auto *entry = catalog.entry({draft_layer ? 1u : 0u, layer.group_layer, es.experts - 1});
+        if (draft_layer && !mtp) {
+            require(!entry, "disabled MTP expert is still addressable");
+            continue;
+        }
+        require(entry, "missing last expert");
+        const size_t first = ((size_t{layer.manifest_ordinal} + 1) * es.experts - 1) * es.blocks;
+        for (uint32_t b = 0; b < cache::kSlotBlocks; ++b) {
+            const auto &index = es.index_entries.at(first + b);
+            const auto &block = entry->blocks[b];
+            require(block.exception_base == index.first && block.exception_length == index.esc, "exception cursor changed");
+        }
+        const uint64_t limit = layer.esc_first + layer.esc_n;
+        uint8_t tail[64];
+        require(limit >= sizeof tail && limit <= end, "layer tail outside the enabled prefix");
+        weights::Error err;
+        if (!store.read_into({catalog.exception_file(), limit - sizeof tail, sizeof tail}, tail, sizeof tail, err))
+            throw std::runtime_error(err.format());
+        require(!std::memcmp(data + limit - sizeof tail, tail, sizeof tail), "loaded exception tail differs from exc.bin");
+    }
+}
+
 template <class F>
 void refused(F call, const std::string &reason) {
     try {
@@ -548,14 +606,21 @@ int main(int argc, char **argv) try {
     if (!stage_decode_fixture(*device, *store, s, staged, err)) throw std::runtime_error(err.format());
     ExpertStreamConfig config;
     config.shape = {static_cast<int32_t>(s.hidden), static_cast<int32_t>(s.inter), s.experts, s.top_k};
+    config.sample_store = false;
+    {
+        std::unique_ptr<ExpertStream> main_only;
+        config.capacity = config.pinned_routes * s.top_k;
+        require(ExpertStream::open(*device, *store, config, main_only, why), why);
+        check_exception_prefix(*store, *main_only, false);
+    }
     config.forward_width = kForwardWidth;
     config.capacity = (2 * kForwardWidth + 1) * s.top_k;
     config.include_mtp = true;
-    config.sample_store = false;
     cache::FaultSource faults, expert_faults;
     config.fault_source = &expert_faults;
     std::unique_ptr<ExpertStream> stream;
     require(ExpertStream::open(*device, *store, config, stream, why), why);
+    check_exception_prefix(*store, *stream, true);
     std::unique_ptr<Qwen4Decoder> decoder;
     Qwen4DecoderConfig options;
     options.context = 80;
@@ -580,6 +645,7 @@ int main(int argc, char **argv) try {
         require(Qwen4Decoder::open(*device, *store, *stream, std::move(again), options, decoder, why), why);
         check_lost_wait(caller, *decoder, *store, *stream);
     }
+    check_retention_budget(s, config.shape, stream->cache().config());
     std::cout << "PASS layer prefill flush charges, failed drafts, preflight, single-slot unions, binding retries, row and expert faults, recovery and quarantine\n";
     return 0;
 } catch (const std::exception &e) {

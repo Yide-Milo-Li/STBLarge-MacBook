@@ -40,6 +40,7 @@
 
 extern "C" stbl_model *stbl_metal_open_with_limits(const char *, int, int, char *, int);
 extern "C" int stbl_metal_cache_budget(const stbl_model *, uint64_t *, size_t);
+extern "C" int stbl_metal_expert_io(const stbl_model *, uint64_t *, int);
 
 using namespace stbl::models::qwen4_moe::metal;
 namespace ref = stbl::models::qwen4_moe::metal::reference;
@@ -107,6 +108,74 @@ static std::vector<uint8_t> save(stbl_model *m) {
     std::vector<uint8_t> bytes(stbl_state_size(m));
     check(!bytes.empty() && stbl_state_save(m, bytes.data(), bytes.size()) == int64_t(bytes.size()), "state_save");
     return bytes;
+}
+
+#if defined(STBL_DECODE_FIXTURE) && !defined(__APPLE__)
+// Only the host fixture accepts a synthetic available-memory snapshot.
+static void test_slot_boundary(const std::string &ckpt, int context) {
+    setenv("STBL_CACHE_HEADROOM_GIB", "0.5", 1);
+    setenv("STBL_CACHE_RESERVE_GIB", "0.25", 1);
+    setenv("STBL_METAL_PREFILL_RETAIN", "0", 1);
+    uint64_t b[8] = {};
+    {
+        Opened baseline(ckpt, context, 0, true);
+        check(stbl_metal_cache_budget(baseline.m, b, 8) == 8 && b[6] && b[6] < b[5], "minimum slot budget");
+    }
+    const uint64_t exact = b[1] + b[2] + b[3] + b[6] * b[4];
+    for (const char *retain : {"0", "1"}) {
+        setenv("STBL_METAL_PREFILL_RETAIN", retain, 1);
+        setenv("STBL_METAL_TEST_AVAILABLE_BYTES", std::to_string(exact).c_str(), 1);
+        {
+            Opened fit(ckpt, context, 0, true);
+            uint64_t actual[8] = {};
+            check(stbl_metal_cache_budget(fit.m, actual, 8) == 8 && actual[1] == b[1] && actual[5] == b[6],
+                  "optional history displaced a required slot");
+        }
+        setenv("STBL_METAL_TEST_AVAILABLE_BYTES", std::to_string(exact - 1).c_str(), 1);
+        char why[512] = {};
+        auto *too_small = stbl_metal_open_with_limits(ckpt.c_str(), context, 0, why, sizeof why);
+        if (too_small) {
+            stbl_close(too_small);
+            throw std::runtime_error("opened one byte below minimum cache boundary");
+        }
+        check(has(why, "not enough memory"), "wrong refusal at minimum cache boundary");
+    }
+    setenv("STBL_METAL_TEST_AVAILABLE_BYTES", "17179869184", 1);
+    std::cout << "PASS minimum cache boundary with retention off and on\n";
+}
+#endif
+
+// Run last. A context exactly as long as the prompt used to leave no
+// allowance for the recency table even when the cache hit the user's cap.
+static void test_limited_retention(const std::string &ckpt, const std::vector<int> &ids, uint64_t slot, bool fixture) {
+    constexpr int n = 17;
+    int prompt[n];
+    for (int i = 0; i < n; ++i) prompt[i] = ids[i % ids.size()];
+    char cap[64];
+    snprintf(cap, sizeof cap, "%.17g", slot * (fixture ? 96.5 : 512.5) / (1ULL << 30));
+    setenv("STBL_CACHE_MAX_GIB", cap, 1);
+    if (fixture) setenv("STBL_METAL_TEST_AVAILABLE_BYTES", "17179869184", 1);
+    setenv("STBL_METAL_PREFETCH_FILL", "0", 1);
+    setenv("STBL_METAL_LAYER_PREFILL_BYTES", "67108864", 1);
+    setenv("STBL_METAL_LAYER_PREFILL", "1", 1);
+#if defined(STBL_DECODE_FIXTURE) && !defined(__APPLE__)
+    if (fixture) test_slot_boundary(ckpt, n);
+#endif
+    setenv("STBL_METAL_PREFILL_RETAIN", "1", 1);
+    Opened limited(ckpt, n, 0, true);
+    auto *m = limited.m;
+    std::vector<float> logits(stbl_vocab(m)), control(logits.size());
+    setenv("STBL_METAL_LAYER_PREFILL", "0", 1);
+    const int expected = stbl_prefill(m, prompt, n, control.data());
+    check(expected >= 0, "chunked full context");
+    const auto state = save(m);
+    stbl_reset(m);
+    setenv("STBL_METAL_LAYER_PREFILL", "1", 1);
+    check(stbl_prefill(m, prompt, n, logits.data()) == expected && save(m) == state &&
+          !memcmp(control.data(), logits.data(), logits.size() * sizeof(float)), "budgeted retention changed the output");
+    uint64_t io[6] = {};
+    check(stbl_metal_expert_io(m, io, 6) == 6 && io[4] && !io[3], "budgeted full-context retention did not run");
+    std::cout << "PASS retained full context with automatic cache limits\n";
 }
 
 // `slots` is the expert cache's capacity. It must stay below the model's expert count: the
@@ -293,7 +362,8 @@ int main(int argc, char **argv) try {
     }
     const std::pair<const char *, const char *> malformed[] = {
         {"STBL_METAL_LAYER_PREFILL", "on"}, {"STBL_METAL_LAYER_PREFILL_BYTES", "64M"},
-        {"STBL_METAL_PREFILL_PIPELINE", "2"}, {"STBL_METAL_PREFILL_BATCH_SWIGLU", "yes"}};
+        {"STBL_METAL_PREFILL_PIPELINE", "2"}, {"STBL_METAL_PREFILL_RETAIN", "bad"},
+        {"STBL_METAL_PREFILL_BATCH_SWIGLU", "yes"}};
     for (const auto &[opt, value] : malformed) {
         const char *given = getenv(opt);
         const std::string kept = given ? given : "";
@@ -358,6 +428,7 @@ int main(int argc, char **argv) try {
           "null model guards");
     check(stbl_timing(nullptr, nullptr, 9) == 0, "stbl_timing null model");
     check(!stbl_metal_cache_budget(nullptr, nullptr, 0), "cache budget null model");
+    check(!stbl_metal_expert_io(nullptr, nullptr, 0), "expert I/O null model");
     stbl_stats(nullptr, nullptr, nullptr);
     stbl_draft_stats(nullptr, nullptr, nullptr);
     stbl_prefetch(nullptr, nullptr);
@@ -449,6 +520,12 @@ int main(int argc, char **argv) try {
         stbl_stats(m, &hits, &misses);
         lookups = hits + misses;
         check(misses > 0 && lookups > 0, "no expert reads");
+        uint64_t io[7] = {};
+        io[6] = 42;
+        check(stbl_metal_expert_io(m, io, 7) == 6 && io[0] == budget[4] && io[2] == misses * io[0] &&
+              !io[3] && !io[4] && !io[5] && io[6] == 42, "expert I/O for demand reads");
+        io[1] = 42;
+        check(stbl_metal_expert_io(m, io, 1) == 6 && io[1] == 42, "expert I/O wrote past its count");
         check(stbl_timing(m, sec, 16) == 9 && sec[5] > 0.0 && sec[9] == 0.0, "stbl_timing");
         double two[2] = {-1.0, -1.0};
         check(stbl_timing(m, two, 1) == 9 && two[0] >= 0.0 && two[1] == -1.0, "stbl_timing wrote past its count");
@@ -644,6 +721,8 @@ int main(int argc, char **argv) try {
     unlink(dump_path.c_str());
     unlink(routes_path.c_str());
     rmdir(dir.c_str());
+    const char *retain = getenv("STBL_METAL_PREFILL_RETAIN");
+    if (any_shape || (retain && !strcmp(retain, "1"))) test_limited_retention(ckpt, ids, budget[4], any_shape);
     std::cout << "PASS engine entry points: " << ctx << " positions fed three ways" << (with_host ? ", equal to the host decode" : "") << "\n";
     return 0;
 } catch (const std::exception &e) {

@@ -174,6 +174,8 @@ struct DecodeTokenReport {
     uint32_t prefill_spans = 0;
     uint32_t span_capacity = 0;
     uint64_t span_bytes = 0;
+    uint32_t retention_slots = 0;
+    uint32_t handoff_gaps = 0;  // absent Chunked keys, loaded only on demand
 
     uint32_t hits = 0;
     uint32_t prefetch_hits = 0;
@@ -192,8 +194,8 @@ public:
     using CommitHook = std::function<void(uint64_t position, uint32_t layer, uint32_t attempt,
                                           const std::vector<ReadyExpertSlot> &slots)>;
 
-    // Takes the staged tensors, stages the router and the shared expert of every layer as the
-    // MoE sublayer reads them (load_layer_residents) and drops their separate copies, lays out
+    // Takes the staged tensors, packs each verified router and shared expert into the
+    // MoE sublayer layout and drops their separate copies, lays out
     // the work and state buffers and opens the checkpoint's files for the row reads. The
     // dispatcher must hold the decode libraries (load_decode_libraries). `dispatcher`, `store`
     // and `stream` must outlive the decoder. Refuses a stream of another routed shape and a

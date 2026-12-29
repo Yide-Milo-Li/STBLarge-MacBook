@@ -85,6 +85,7 @@ struct stbl_model {
     int vocab = 0;
     int last_positions = 0;
     uint64_t prefill_spans = 0, span_capacity = 0, span_bytes = 0;
+    uint32_t retention_slots = 0, handoff_gaps = 0;
     bool reversible = false, lazy = false;
     DraftEnvironment environment;
     MtpDecoder *mtp = nullptr;  // owned by decoder
@@ -284,7 +285,14 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
         throw std::runtime_error("the expert cache: " + why);
     const uint32_t capacity = m->stream->config().capacity;
     if (limited) {
-        const auto &b = m->budget;
+        auto &b = m->budget;
+        // Charge optional history only after sizing the cache. At an exact
+        // slot boundary it must not evict a slot or prevent the model opening.
+        const auto &cc = m->stream->cache().config();
+        const uint64_t extra = std::min(b.remaining(cc.slot_bytes * capacity),
+                                        layer_prefill_retention_bytes(cc, s.top_k, m->prefill_limit));
+        b.pending += extra;
+        m->prefill_limit += extra;
         constexpr double gib = 1ULL << 30;
         fprintf(stderr, "stbl: Metal expert cache %u slots (%.2f GiB), estimated available %.2f GiB, "
                         "pending %.2f GiB, headroom including --reserve %.3f GiB, host reserve %.3f GiB\n",
@@ -402,6 +410,8 @@ void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, 
             m->prefill_spans = report.prefill_spans;
             m->span_capacity = report.span_capacity;
             m->span_bytes = report.span_bytes;
+            m->retention_slots = report.retention_slots;
+            m->handoff_gaps = report.handoff_gaps;
             m->last_positions = n;
             return;
         }
@@ -571,6 +581,7 @@ int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *nex
 int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
     return guarded(m, [&] {
         m->prefill_spans = m->span_capacity = m->span_bytes = 0;
+        m->retention_slots = m->handoff_gaps = 0;
         int next = -1;
 #ifdef STBL_METAL_PREFILL_TRACE
         PrefillTrace trace(n);
@@ -589,6 +600,19 @@ int stbl_metal_prefill_stats(const stbl_model *m, uint64_t *out, int n) {
     if (!m || !m->stream) return 0;
     const uint64_t values[] = {m->prefill_spans, m->span_capacity, m->span_bytes,
                                m->stream->config().capacity, m->stream->parallel_crc()};
+    constexpr int count = sizeof values / sizeof values[0];
+    if (out && n > 0) std::copy_n(values, std::min(n, count), out);
+    return count;
+}
+
+// Expert read bytes include preloads and prefetches. Only the last two
+// fields describe the most recent prefill. Gaps are not reads.
+int stbl_metal_expert_io(const stbl_model *m, uint64_t *out, int n) {
+    if (!m || !m->stream) return 0;
+    const auto &catalog = m->stream->catalog();
+    const auto stats = m->stream->cache().stats();
+    const uint64_t values[] = {catalog.slot_bytes(), catalog.exception_bytes(), stats.read_bytes,
+                               stats.failed_loads, m->retention_slots, m->handoff_gaps};
     constexpr int count = sizeof values / sizeof values[0];
     if (out && n > 0) std::copy_n(values, std::min(n, count), out);
     return count;
@@ -630,6 +654,7 @@ void stbl_reset(stbl_model *m) {
     try {
         m->decoder->restart();
         m->prefill_spans = m->span_capacity = m->span_bytes = 0;
+        m->retention_slots = m->handoff_gaps = 0;
         end_block(m);
     } catch (const std::exception &e) { m->err = e.what(); }
 }
@@ -660,6 +685,7 @@ int stbl_state_load(stbl_model *m, const void *src, size_t len) {
     return guarded(m, [&] {
         m->decoder->load_state(src, len);
         m->prefill_spans = m->span_capacity = m->span_bytes = 0;
+        m->retention_slots = m->handoff_gaps = 0;
         end_block(m);
         return 0;
     });

@@ -23,6 +23,10 @@ CACHE_SRCS := expert_cache.cpp slot_table.cpp eviction.cpp posix_files.cpp fault
 # Every product lists this file, so a change to a flag or a recipe rebuilds it.
 CACHE_DEPS := $(CACHE_SRCS) $(wildcard *.h) $(STBL_DIR)/core/crc32c.h Makefile
 CACHE_TEST_SRCS := "$(TEST_DIR)/test_cache.cpp" $(CACHE_SRCS)
+RETENTION_SRCS := $(TEST_DIR)/test_prefill_retention.cpp expert_cache.cpp slot_table.cpp eviction.cpp
+MODEL := $(STBL_DIR)/models/qwen4_moe/metal
+RETENTION_DEPS := $(RETENTION_SRCS) $(CACHE_DEPS) $(MODEL)/reference/prefill.h $(STBL_DIR)/safetensors.h \
+	$(wildcard $(MODEL)/*.h ../compute/*.h ../weights/*.h)
 
 .PHONY: all test-host test-sanitize san-run tsan-run test-metal clean
 
@@ -40,17 +44,28 @@ $(BUILD_DIR)/san/test_cache: $(TEST_DIR)/test_cache.cpp $(CACHE_DEPS) | $(BUILD_
 $(BUILD_DIR)/tsan/test_cache: $(TEST_DIR)/test_cache.cpp $(CACHE_DEPS) | $(BUILD_DIR)/tsan
 	$(CXX) $(TSAN_CXXFLAGS) $(CACHE_TEST_SRCS) -o "$@"
 
+$(BUILD_DIR)/test_prefill_retention: $(RETENTION_DEPS) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(RETENTION_SRCS) -o "$@"
+
+$(BUILD_DIR)/san/test_prefill_retention: $(RETENTION_DEPS) | $(BUILD_DIR)/san
+	$(CXX) $(SAN_CXXFLAGS) $(RETENTION_SRCS) -o "$@"
+
+$(BUILD_DIR)/tsan/test_prefill_retention: $(RETENTION_DEPS) | $(BUILD_DIR)/tsan
+	$(CXX) $(TSAN_CXXFLAGS) $(RETENTION_SRCS) -o "$@"
+
 # The expert cache's unit tests, with the directory its real-file test writes to. The second
 # argument, if any, is a command to run the test under.
 define RUN_CACHE_TESTS
 	$(2) "$(1)/test_cache" --tmp "$(BUILD_DIR)/tmp"
+	$(2) "$(1)/test_prefill_retention"
 endef
 
-test-host: $(BUILD_DIR)/test_cache | $(BUILD_DIR)/tmp
+test-host: $(BUILD_DIR)/test_cache $(BUILD_DIR)/test_prefill_retention | $(BUILD_DIR)/tmp
 	$(call RUN_CACHE_TESTS,$(BUILD_DIR))
 
 # The address and undefined-behavior build, then the thread build.
-test-sanitize: $(BUILD_DIR)/san/test_cache $(BUILD_DIR)/tsan/test_cache | $(BUILD_DIR)/tmp
+test-sanitize: $(BUILD_DIR)/san/test_cache $(BUILD_DIR)/tsan/test_cache $(BUILD_DIR)/san/test_prefill_retention \
+		$(BUILD_DIR)/tsan/test_prefill_retention | $(BUILD_DIR)/tmp
 	$(SAN_ENV) $(MAKE) --no-print-directory san-run
 	$(TSAN_ENV) $(MAKE) --no-print-directory tsan-run
 

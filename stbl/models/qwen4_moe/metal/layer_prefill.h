@@ -4,9 +4,11 @@
 
 namespace stbl::models::qwen4_moe::metal {
 
-// The additional span storage, independent of the decoder's existing tile buffers.
+// Span storage excludes the decoder's tile buffers. For an automatically
+// sized cache, charge optional recency records only from the space left.
 uint64_t layer_prefill_budget();
 uint64_t layer_prefill_max_bytes(const ModelShape &s, RoutedShape routed, uint32_t context);
+uint64_t layer_prefill_retention_bytes(const stbl::metal::cache::CacheConfig &cfg, uint32_t ranks, uint64_t span);
 
 // Throws for a switch of the layer-wise prefill whose value means nothing. stbl_open calls it: each
 // prefill reads the switches again, and there a wrong value passes for off or ends a long prompt.

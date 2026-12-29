@@ -83,6 +83,7 @@ bool StoreSlotCatalog::load(const weights::WeightStore &store, const RoutedShape
     std::vector<std::string> paths;
     std::map<weights::FileId, uint32_t> file_index;
     weights::FileId exception_file = weights::kInvalidFileId;
+    uint64_t exception_bytes = 0;
     for (uint32_t layer = 0; layer < layers + mtp_layers; ++layer) {
         const auto group = layer < layers ? weights::ExpertGroup::kMain : weights::ExpertGroup::kMtp;
         const uint32_t local = layer < layers ? layer : layer - layers;
@@ -120,6 +121,9 @@ bool StoreSlotCatalog::load(const weights::WeightStore &store, const RoutedShape
                                              std::to_string(p.exception_range.length) + ") outside a list of " +
                                              std::to_string(es.esc_total) + " bytes");
                 }
+                // Row records use absolute cursors, including empty ranges. Only a suffix
+                // unused by every enabled block can be left out of the shared buffer.
+                exception_bytes = std::max(exception_bytes, p.exception_range.offset + p.exception_range.length);
                 entry.source.blocks[b] = cache::BlockSpec{at, block_bytes[b], p.crc_block};
                 entry.blocks[b] = Block{rows[b], ks[b], p.exception_range.offset, p.exception_range.length};
                 at += block_bytes[b];
@@ -143,7 +147,7 @@ bool StoreSlotCatalog::load(const weights::WeightStore &store, const RoutedShape
     entries_.swap(entries);
     file_paths_.swap(paths);
     exception_file_ = exception_file;
-    exception_bytes_ = es.esc_total;
+    exception_bytes_ = exception_bytes;
     return true;
 }
 

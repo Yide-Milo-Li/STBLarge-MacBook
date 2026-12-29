@@ -41,7 +41,7 @@ def validate_prefill(stats, positions, slots, budget):
         raise ValueError("missing or inconsistent layer-wise spans")
 
 
-def check(lib, model, prompt, draft, budget, guards, batch_swiglu=False):
+def check(lib, model, prompt, draft, budget, guards, batch_swiglu=False, retain=False):
     lib.stbl_stats.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_void_p]
     lib.stbl_stats.restype = None
     n = len(prompt)
@@ -68,8 +68,11 @@ def check(lib, model, prompt, draft, budget, guards, batch_swiglu=False):
 
     initial = save()
     opened = prefill_stats(lib, model)
-    if batch_swiglu and opened is None:
-        raise ValueError("batch SwiGLU comparison requires Metal prefill statistics")
+    if (batch_swiglu or retain) and opened is None:
+        raise ValueError("comparison requires Metal prefill statistics")
+    if retain:
+        get_io = lib.stbl_metal_expert_io
+        get_io.argtypes, get_io.restype = [ct.c_void_p, ct.c_void_p, ct.c_int], ct.c_int
     slots = 0
     if opened is not None:
         lib.stbl_cache_free_slots.argtypes = [ct.c_void_p]
@@ -98,20 +101,29 @@ def check(lib, model, prompt, draft, budget, guards, batch_swiglu=False):
 
     def run(enabled, limit):
         restore()
-        # Enter with a partial verification block. Its kept suffix has not
-        # reached the GDN matrices, rings or MTP successor cache yet.
-        block = (ct.c_int * 5)(*prompt[:5])
-        ok(lib.stbl_step_n(model, block, 5, None, (ct.c_int * 5)()))
-        ok(lib.stbl_rollback(model, 3))
+        if not retain:
+            # The ordinary test enters with a partial verification block.
+            # Retention requires the prompt to start at position zero.
+            block = (ct.c_int * 5)(*prompt[:5])
+            ok(lib.stbl_step_n(model, block, 5, None, (ct.c_int * 5)()))
+            ok(lib.stbl_rollback(model, 3))
         before = lookups()
         with patch.dict(os.environ, STBL_METAL_LAYER_PREFILL=enabled, STBL_METAL_LAYER_PREFILL_BYTES=limit):
             choice = ok(lib.stbl_prefill(model, tokens, n, logits))
         total = lookups() - before
         stats = prefill_stats(lib, model)
+        requested = int(limit or (64 << 20)) if enabled == "1" and limit != "1" else 0
         if stats is not None:
-            requested = int(limit or (64 << 20)) if enabled == "1" and limit != "1" else 0
             validate_prefill(stats, n, slots, requested)
-        if lib.stbl_pos(model) != n + 3 or lib.stbl_rollback(model, n - 1) >= 0:
+        if retain:
+            io = (ct.c_uint64 * 6)()
+            if get_io(model, io, len(io)) != len(io) or io[3] or bool(io[4]) != bool(requested):
+                raise ValueError(f"unexpected retention or failed loads: {tuple(io)}")
+            if requested and stats["spans"] < 2:
+                raise ValueError("retention check needs multiple spans, lower --budget or raise --positions")
+            if requested:
+                print(f"Retention target {io[4]} slots, {io[5]} missing at handoff", flush=True)
+        if lib.stbl_pos(model) != n + (0 if retain else 3) or lib.stbl_rollback(model, n - 1) >= 0:
             raise ValueError("wrong committed prompt length")
         ok(lib.stbl_rollback(model, n))
         result = {"token": choice, "logits": bytes(logits), "state": save()}
@@ -184,22 +196,28 @@ def main():
     parser.add_argument("--capacity", type=int, default=0)
     parser.add_argument("--draft", action="store_true")
     parser.add_argument("--guards", action="store_true")
-    parser.add_argument("--batch-swiglu", action="store_true",
-                        help="compare both layer layouts in one span, then with a budget that splits them differently")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--batch-swiglu", action="store_true",
+                       help="compare both layer layouts in one span, then with a budget that splits them differently")
+    modes.add_argument("--retain", action="store_true",
+                       help="require a retained multi-span pass starting at position zero")
     parser.add_argument("--budget", default="", help="byte limit for the enabled pass, large enough for multiple tiles")
     a = parser.parse_args()
+    if a.retain and a.budget and (not a.budget.isdecimal() or int(a.budget) <= 1):
+        parser.error("--retain needs a budget large enough for at least two tiles")
     ids = [int(word) for word in a.ids.read_text().split()]
     if not ids or a.positions <= 8:
         parser.error("need token IDs and a prompt longer than one tile")
     prompt = [ids[i % len(ids)] for i in range(a.positions)]
     lib = bind(a.lib)
     error = ct.create_string_buffer(1024)
-    with patch.dict(os.environ, STBL_DSPARK=str(int(a.draft)), STBL_DUMP="", STBL_DUMP_ROUTES=""):
+    settings = {"STBL_METAL_PREFILL_RETAIN": "1", "STBL_METAL_PREFETCH_FILL": "0"} if a.retain else {}
+    with patch.dict(os.environ, settings, STBL_DSPARK=str(int(a.draft)), STBL_DUMP="", STBL_DUMP_ROUTES=""):
         model = lib.stbl_open(os.fsencode(a.ckpt), 2 * a.positions + 16, a.capacity, error, len(error))
         if not model:
             parser.error(error.value.decode(errors="replace"))
         try:
-            check(lib, model, prompt, a.draft, a.budget, a.guards, a.batch_swiglu)
+            check(lib, model, prompt, a.draft, a.budget, a.guards, a.batch_swiglu, a.retain)
         finally:
             lib.stbl_close(model)
 

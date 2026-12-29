@@ -11,11 +11,34 @@ not hold more than eight positions, the prompt runs the default way. The library
   groups in the cache in place of one.
 - `STBL_METAL_PREFILL_BATCH_SWIGLU=1` packs the activations of one submission into one dispatch.
   The default budget then holds 1,080 positions.
+- `STBL_METAL_PREFILL_RETAIN=1` ranks experts by when each layer last used them. This can avoid rereading early
+  layers on the next span and on the first decode steps. It does no extra reads at the handoff.
+
+Set retention before opening the model, especially with `--reserve`. The recency table uses 120 KiB of the span budget,
+or 123 KiB with MTP. Automatic cache sizing takes priority. If the table would cost a cache slot or shorten the span,
+prefill keeps the original schedule and skips retention.
+The same fallback applies on append, with prefetch enabled, with active leases or reads, or if the cache already fits
+all main experts. The policy needs room for one position across all layers beyond its live leases.
+
+The optional `stbl_metal_expert_io` query returns slot bytes, resident exception bytes, cumulative expert read bytes
+and failed loads, then the retention target and missing keys at the last prefill handoff. Read bytes include preloads
+and prefetches. A missing key costs a read only if a subsequent step requests it.
+
+To compare retention with eight-position prefill on Qwen4, use a matching library and a text file of token IDs.
+The 3 MiB limit below produces two 32-position spans and a one-position tail. The test checks that retention ran
+and compares the token, logits, saved session and continuation. Add `--draft` to check fixed-width MTP as well.
+
+```sh
+STBL_METAL_ROOT="$PWD/stbl" STBL_METAL_PREFILL_PIPELINE=1 STBL_METAL_PREFILL_BATCH_SWIGLU=0 \
+  python3 -B stbl/metal/tests/decode/test_layer_prefill.py --retain --lib stbl/libstbl-metal-qwen4.dylib \
+    --ckpt "$CKPT" --ids "$IDS" --positions 65 --capacity 512 --budget 3145728
+```
 
 ## What it costs
 
 The first 4,096 tokens of `lbv2-66f39aa7` on the M5 Pro with 48 GiB, drafts off, 4,096 slots, each setting twice. The numbers are the
-means of the two runs. The last two columns are the speed of the first 128 tokens after the prompt and of the 128 after those:
+means of the two runs. The last two columns give the speed of the first 128 tokens after the prompt and the next 128.
+These runs predate retention. They do not measure its effect on this build.
 
 | Setting | Prefill, s | Prefill, tok/s | First 128, tok/s | Next 128, tok/s |
 | --- | ---: | ---: | ---: | ---: |

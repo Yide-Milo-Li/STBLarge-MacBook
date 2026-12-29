@@ -87,8 +87,9 @@ public:
     uint64_t slot_bytes() const { return slot_bytes_; }
     // The layer files, in the order SlotSource::file numbers them.
     const std::vector<std::string> &file_paths() const { return file_paths_; }
-    // The store's exception list: its file and its length without slack.
+    // The shared exception file retains the converter's absolute offsets.
     stbl::metal::weights::FileId exception_file() const { return exception_file_; }
+    // Length of the exc.bin prefix addressed by the enabled groups, before the zero guard.
     uint64_t exception_bytes() const { return exception_bytes_; }
 
 private:
@@ -182,7 +183,7 @@ public:
     // What config().slot_crc came to on this device.
     bool parallel_crc() const { return parallel_crc_; }
     const stbl::metal::compute::DeviceBuffer &slots() const { return slots_; }
-    // The store's whole exception list, then the guard.
+    // The enabled exception prefix followed by the zero guard.
     const stbl::metal::compute::DeviceBuffer &exceptions() const { return exceptions_; }
     uint64_t exception_guard_bytes() const { return exceptions_.bytes() - catalog_.exception_bytes(); }
     // What the sample verification at open covered; mode kMetadata and passed false if it was off.
