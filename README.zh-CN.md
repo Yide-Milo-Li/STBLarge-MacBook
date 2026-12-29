@@ -16,22 +16,33 @@
 
 <p align="center"><sub><a href="README.md">English</a>&ensp;·&ensp;<b>简体中文</b></sub></p>
 
-**单台 NVIDIA DGX Spark • 131 GB 内存 • 单流 • 冷启动**
+**单台 NVIDIA DGX Spark • 131 GB 内存 • 单流 • 冷启动 • 贪心解码**
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/speed-dark.zh-CN.png">
-    <img src=".github/assets/speed.zh-CN.png" alt="各个模型在一台 DGX Spark 上每个样本的速度与平均" width="880">
+    <img src=".github/assets/speed.zh-CN.png" alt="DeepSeek-V4.1-Flash-1214、Qwen3.8-Flash-Next 与 Qwen4-35B-A3B 在一台 DGX Spark 上每个样本的速度与平均" width="880">
   </picture>
 </p>
 
 <details>
-<summary>NemoChonk-Nano-95B-A7B-Preview（由 <a href="https://github.com/yhayato">yhayato</a> 贡献）、GLM-5.3-Flash</summary>
+<summary>NemoChonk-Nano-95B-A7B-Preview（由 <a href="https://github.com/yhayato">yhayato</a> 贡献）</summary>
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/speed-glm-dark.zh-CN.png">
-    <img src=".github/assets/speed-glm.zh-CN.png" alt="NemoChonk-Nano-95B-A7B-Preview 与 GLM-5.3-Flash 在一台 DGX Spark 上每个样本的速度与平均" width="880">
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/speed-nemo-dark.zh-CN.png">
+    <img src=".github/assets/speed-nemo.zh-CN.png" alt="NemoChonk-Nano-95B-A7B-Preview 在一台 DGX Spark 上每个样本的速度与平均" width="880">
+  </picture>
+</p>
+</details>
+
+<details>
+<summary>之前支持的旧模型（DeepSeek-V4.1-Flash-1017、Hy4-flash、GLM-5.3-Flash）</summary>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/speed-old-dark.zh-CN.png">
+    <img src=".github/assets/speed-old.zh-CN.png" alt="DeepSeek-V4.1-Flash-1017、Hy4-flash 与 GLM-5.3-Flash 在一台 DGX Spark 上每个样本的速度与平均" width="880">
   </picture>
 </p>
 </details>
@@ -119,24 +130,6 @@ python3 -m venv .venv && . .venv/bin/activate && pip install -e . && make -C stb
 stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1214
 ```
 
-**[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)**（下载 510 GB）
-
-```bash
-stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017
-```
-
-**[Hy4-flash](https://huggingface.co/tencent/Hy4-flash)**（下载 441 GB；转换只做一次，约 4 分钟；盘上一共要有约 776 GB 空闲）
-
-```bash
-stblarge run tencent/Hy4-flash
-```
-
-**[GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash)**（下载 328 GB；转换只做一次，约 30 分钟；盘上一共要有约 954 GB 空闲，其中 257 GB 是中间副本，做完可以删掉）
-
-```bash
-stblarge run zai-org/GLM-5.3-Flash
-```
-
 **[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)**（下载 360 GB，转换只做一次；盘上一共要有约 646 GB 空闲）
 
 ```bash
@@ -166,6 +159,31 @@ stblarge run Qwen/Qwen4-35B-A3B
 ```bash
 stblarge run mistralai/NemoChonk-Nano-95B-A7B-Preview
 ```
+
+<details>
+<summary>之前支持的旧模型（DeepSeek-V4.1-Flash-1017、Hy4-flash、GLM-5.3-Flash）</summary>
+
+这些旧模型留在这里供参考，不再积极维护，可能会有 bug，建议运行上面正在支持的模型。
+
+**[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)**（下载 510 GB）
+
+```bash
+stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017
+```
+
+**[Hy4-flash](https://huggingface.co/tencent/Hy4-flash)**（下载 441 GB；转换只做一次，约 4 分钟；盘上一共要有约 776 GB 空闲）
+
+```bash
+stblarge run tencent/Hy4-flash
+```
+
+**[GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash)**（下载 328 GB；转换只做一次，约 30 分钟；盘上一共要有约 954 GB 空闲，其中 257 GB 是中间副本，做完可以删掉）
+
+```bash
+stblarge run zai-org/GLM-5.3-Flash
+```
+
+</details>
 
 `stblarge run` 开始前会先检查盘上的空闲空间。`stblarge list` 列出本机已有的模型，以及那份中间副本的路径。对需要转换的模型，`stblarge convert 模型` 只下载和转换，不进入对话。
 
@@ -284,10 +302,11 @@ docker run --rm --gpus all --init --hostname stblarge --user "$(id -u):$(id -g)"
 
 - 多轮 agent 会话更快
 - 随对话增长的上下文内存
+- Hy4.1-flash
 - Inkling 2 Small，官方权重，单台 DGX Spark
 - GLM-5.3-Flash，NVFP4 权重
 - AMD 与 macOS 端的适配，社区在做
-- Kimi K3.1 Pro，四台 DGX Spark，社区在做
+- Kimi K3.1 Pro，官方权重，四台 DGX Spark，社区在做
 
 ## 许可证
 
