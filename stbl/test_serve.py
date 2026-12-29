@@ -21,6 +21,7 @@ import struct
 import tempfile
 import threading
 import time
+import types
 import zlib
 
 import numpy as np
@@ -10192,6 +10193,62 @@ def reasoning_name_checks(engs):
         E.encode_messages = real
 
 
+class ByteTok(PartTok):
+    """PartTok with the bytes of its two tokens of one character."""
+
+    def token_bytes(self, t):
+        return {BASE + 1: b"\xf0\x9f", BASE + 2: b"\x98\x80"}.get(t) or super().token_bytes(t)
+
+
+def check_lp_bytes(ckpt):
+    import json_constraint
+    import serve
+    from tokenizers import Tokenizer, decoders, models
+    chars = json_constraint._bytes_of_unicode()
+    t = Tokenizer(models.BPE({c: b for c, b in chars.items()}, []))  # a token a byte, as a byte-level vocabulary writes them
+    t.decoder = decoders.ByteLevel()
+    t.add_special_tokens(["<|im_end|>"])
+    byte = types.SimpleNamespace(t=t, decode=lambda ids: t.decode(list(ids), skip_special_tokens=False))
+    e = make_engine(ckpt)
+    e.tok = ByteTok()
+    text = "a\x01\x02b"
+
+    def got():
+        bad = []
+        for s in ("\u4f60\u597d", "\U0001f600!", "\U00020bb7 a"):
+            ids = list(s.encode()) + [256]
+            lp = serve.logprob_entries(byte, [(i, -0.5, [(i, -0.5), (0xE4, -2.0)]) for i in ids])
+            if b"".join(bytes(x["bytes"]) for x in lp[:-1]).decode("utf-8", "replace") != s or bytes(lp[-1]["bytes"]) != b"<|im_end|>" or \
+                    any(x["top_logprobs"][0]["bytes"] != x["bytes"] or x["top_logprobs"][1]["bytes"] != [0xE4] for x in lp):
+                bad.append((s, [x["bytes"] for x in lp]))
+        h = Http(e)
+        try:
+            script(e, text)
+            req = {"messages": [{"role": "user", "content": "smile"}], "max_tokens": 20, "logprobs": True, "top_logprobs": 2}
+            c = h.post("/v1/chat/completions", req)[1]["choices"][0]
+            chunks = [x["choices"][0] for x in h.stream(req)[1] if isinstance(x, dict) and x.get("choices")]
+            r = h.post("/v1/responses", {"input": "smile", "max_output_tokens": 20, "top_logprobs": 2})[1]["output"][-1]["content"][0]
+        finally:
+            script(e, None)
+            h.close()
+        for name, said, lp in (("chat", c["message"]["content"], c["logprobs"]["content"]),
+                               ("stream", "".join(x["delta"].get("content") or "" for x in chunks), [y for x in chunks if x.get("logprobs") for y in x["logprobs"]["content"]]),
+                               ("responses", r["text"], r["logprobs"])):
+            lp = [x for x in lp if x["token"] != SPECIAL[EOS]]
+            if said != "a\U0001f600b" or any(b"".join(bytes(b) for b in bs) != said.encode() for bs in ([x["bytes"] for x in lp], [x["top_logprobs"][0]["bytes"] for x in lp])):
+                bad.append((name, said, [x["bytes"] for x in lp]))
+        return bad
+    bad = got()
+    say("lp_bytes.the_text", not bad, f"3 texts of a byte-level vocabulary, 3 replies; {bad}")
+
+    def earlier(tok, lp):
+        one = lambda t, v: {"token": tok.decode([t]), "logprob": max(v, -9999.0), "bytes": list(tok.decode([t]).encode("utf-8", "replace"))}  # noqa: E731
+        return [{**one(t, v), "top_logprobs": [one(i, w) for i, w in top]} for t, v, top in lp]
+    with put(serve, logprob_entries=earlier):
+        bad = got()
+    caught("lp_bytes.of_the_decoded_token", len(bad) == 6, f"{len(bad)} of 6; {bad[:1]}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
@@ -10218,7 +10275,7 @@ def main():
               "switch_fails": check_switch_fails, "ckpt_room": check_ckpt_room,
               "prefill_mode": check_prefill_mode, "no_fast_prefill": check_no_fast_prefill, "prefill_start": check_prefill_start,
               "sums": check_checksums, "run_spec": check_run_spec, "body": check_body, "bad_request": check_bad_request,
-              "reasoning_name": check_reasoning_name, "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
+              "reasoning_name": check_reasoning_name, "lp_bytes": check_lp_bytes, "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

@@ -2691,10 +2691,11 @@ def logprobs_of(req):
 
 
 def logprob_entries(tok, lp):
-    """OpenAI's chat logprobs "content" entries of Choice.lp (a log probability of -inf as vLLM gives it, -9999.0)."""
+    """OpenAI's chat logprobs "content" entries of Choice.lp (a log probability of -inf as vLLM gives it, -9999.0). bytes: the
+    token's own, so that those of a character's tokens put together are the character's."""
     def one(t, v):
-        s = tok.decode([t])
-        return {"token": s, "logprob": max(v, -9999.0), "bytes": list(s.encode("utf-8", "replace"))}
+        s, b = tok.decode([t]), json_constraint.token_bytes(tok, t)  # (None: a special token, its text's)
+        return {"token": s, "logprob": max(v, -9999.0), "bytes": list(s.encode("utf-8", "replace") if b is None else b)}
     return [{**one(t, v), "top_logprobs": [one(i, w) for i, w in top]} for t, v, top in lp]
 
 
